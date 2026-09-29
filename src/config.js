@@ -11,6 +11,20 @@ function bool(v, d = false) {
 
 const dataDir = resolve(env.DATA_DIR || './data');
 
+// 代理信任：默认只信任最近一跳（Caddy），不信任客户端自带的 X-Forwarded-For 链
+// 可填 false、跳数，或逗号分隔的代理地址/网段
+function trustProxy(v) {
+  if (v === undefined || v === '') return 1;
+  if (['false', '0', 'no', 'off'].includes(String(v).toLowerCase())) return false;
+  if (['true', 'yes', 'on'].includes(String(v).toLowerCase())) return 1;
+  if (/^\d+$/.test(v)) return Number(v);
+  return String(v).split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function list(v) {
+  return String(v || '').split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+}
+
 export const config = {
   port: Number(env.PORT || 3000),
   host: env.HOST || '0.0.0.0',
@@ -37,7 +51,19 @@ export const config = {
   publishToken: env.PUBLISH_TOKEN || '',
   // HTTPS 部署时 Cookie 带 Secure 标记
   secureCookies: bool(env.SECURE_COOKIES, env.NODE_ENV === 'production'),
-  trustProxy: bool(env.TRUST_PROXY, true),
+  trustProxy: trustProxy(env.TRUST_PROXY),
+  // 后台与发布接口的来源地址白名单（IP 或 CIDR，逗号分隔）；为空表示不限制
+  adminAllowedIps: list(env.ADMIN_ALLOWED_IPS),
+  // 后台会话：空闲超时（小时）与绝对有效期（天）
+  sessionIdleHours: Number(env.SESSION_IDLE_HOURS || 12),
+  sessionMaxDays: Number(env.SESSION_MAX_DAYS || 7),
+  // 请求超时（毫秒），防止慢速请求长期占用连接
+  requestTimeoutMs: Number(env.REQUEST_TIMEOUT_MS || 120000),
+  // 公开页面每个来源每分钟的请求上限；搜索单独限流
+  publicRatePerMin: Number(env.PUBLIC_RATE_PER_MIN || 240),
+  searchRatePerMin: Number(env.SEARCH_RATE_PER_MIN || 30),
+  // 操作记录保留天数
+  auditRetentionDays: Number(env.AUDIT_RETENTION_DAYS || 365),
   maxUploadMB: Number(env.MAX_UPLOAD_MB || 15),
   draftTtlDays: Number(env.DRAFT_TTL_DAYS || 14),
   logLevel: env.LOG_LEVEL || 'info',

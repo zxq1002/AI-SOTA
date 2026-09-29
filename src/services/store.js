@@ -19,11 +19,18 @@ export class UserError extends Error {
 
 // 报告类型由数据库维护，见 lib/categories.js
 export { normCategory } from '../lib/categories.js';
+// 私密报告访问口令最短长度
+export const REPORT_PASSWORD_MIN = 8;
 export const STATUS_LABEL = { draft: '未上架', published: '已上架', unpublished: '已下架' };
 
 export function normTags(v) {
   const list = Array.isArray(v) ? v : String(v || '').split(/[,，、\n]/);
   return [...new Set(list.map((s) => String(s).trim()).filter(Boolean).map((s) => s.slice(0, 24)))].slice(0, 12).join(',');
+}
+
+function checkReportPassword(pw) {
+  if (String(pw).length < REPORT_PASSWORD_MIN) throw new UserError(`访问口令至少 ${REPORT_PASSWORD_MIN} 个字符`);
+  return String(pw);
 }
 
 function likeEscape(s) {
@@ -282,6 +289,61 @@ export function createStore(db, { localConfig = {} } = {}) {
     if (!st.policy.enabled) return null;
     if (st.last && Date.now() - st.last < st.policy.intervalHours * 3600000) return null;
     return backup(dir);
+  }
+
+  // ---------- 后台会话 ----------
+  // Cookie 中只保存签名后的随机会话 ID，数据库只存其 SHA-256；退出、改密、退出所有设备即作废
+  function createSession(user, { ip, userAgent, maxDays }) {
+    const id = randomBytes(32).toString('base64url');
+    const t = new Date();
+    db.run(`INSERT INTO sessions(id_hash, user, created_at, last_seen_at, expires_at, ip, user_agent)
+            VALUES(:h, :user, :t, :t, :exp, :ip, :ua)`, {
+      h: sha256(id), user, t: t.toISOString(), exp: new Date(t.getTime() + maxDays * 86400000).toISOString(),
+      ip: String(ip || '').slice(0, 64), ua: String(userAgent || '').slice(0, 200),
+    });
+    return id;
+  }
+
+  // 校验会话：过期或空闲超时即删除；最近活动时间每分钟最多更新一次
+  function getSession(id, { idleHours }) {
+    if (!id) return null;
+    const h = sha256(id);
+    const row = db.get('SELECT * FROM sessions WHERE id_hash = :h', { h });
+    if (!row) return null;
+    const now = Date.now();
+    if (Date.parse(row.expires_at) < now || Date.parse(row.last_seen_at) < now - idleHours * 3600000) {
+      db.run('DELETE FROM sessions WHERE id_hash = :h', { h });
+      return null;
+    }
+    if (now - Date.parse(row.last_seen_at) > 60000) {
+      db.run('UPDATE sessions SET last_seen_at = :t WHERE id_hash = :h', { t: new Date(now).toISOString(), h });
+    }
+    return { ...row, idHash: h };
+  }
+
+  function deleteSession(id) {
+    if (id) db.run('DELETE FROM sessions WHERE id_hash = :h', { h: sha256(id) });
+  }
+
+  // 删除全部会话；keepId 为要保留的当前会话
+  function deleteAllSessions(keepId = null) {
+    return Number(db.run('DELETE FROM sessions WHERE id_hash != :keep', { keep: keepId ? sha256(keepId) : '' }).changes);
+  }
+
+  function listSessions() {
+    return db.all('SELECT id_hash, user, created_at, last_seen_at, expires_at, ip, user_agent FROM sessions ORDER BY last_seen_at DESC');
+  }
+
+  function purgeSessions(idleHours) {
+    const now = new Date();
+    return Number(db.run('DELETE FROM sessions WHERE expires_at < :now OR last_seen_at < :idle', {
+      now: now.toISOString(), idle: new Date(now.getTime() - idleHours * 3600000).toISOString(),
+    }).changes);
+  }
+
+  function purgeAudit(days) {
+    if (!days || days <= 0) return 0;
+    return Number(db.run('DELETE FROM audit WHERE at < :cutoff', { cutoff: new Date(Date.now() - days * 86400000).toISOString() }).changes);
   }
 
   // ---------- 审计 ----------
@@ -665,7 +727,7 @@ export function createStore(db, { localConfig = {} } = {}) {
       next.slug = s;
     }
     if (patch.password) {
-      if (String(patch.password).length < 4) throw new UserError('访问口令至少 4 个字符');
+      if (String(patch.password).length < REPORT_PASSWORD_MIN) throw new UserError(`访问口令至少 ${REPORT_PASSWORD_MIN} 个字符`);
       next.password_hash = hashPassword(patch.password);
     }
     if (patch.clearPassword) next.password_hash = null;
@@ -820,7 +882,7 @@ export function createStore(db, { localConfig = {} } = {}) {
             password_hash, created_at, updated_at) VALUES(:slug, :key, :title, :summary, :category, :tags, 'draft', :vis, :pw, :t, :t)`, {
           slug, key: meta.sourceKey || slug, title: String(meta.title || '未命名报告').slice(0, 200), summary: String(meta.summary || '').slice(0, 400),
           category: normCategory(meta.category) || fallbackCategory(), tags: normTags(meta.tags),
-          vis: meta.visibility === 'private' ? 'private' : 'public', pw: input.password ? hashPassword(input.password) : null, t,
+          vis: meta.visibility === 'private' ? 'private' : 'public', pw: input.password ? hashPassword(checkReportPassword(input.password)) : null, t,
         }).lastInsertRowid);
         report = getReport(rid);
         created = true;
@@ -981,7 +1043,8 @@ export function createStore(db, { localConfig = {} } = {}) {
   seedDefaults();
 
   return {
-    db, audit, listAudit,
+    db, audit, listAudit, purgeAudit,
+    createSession, getSession, deleteSession, deleteAllSessions, listSessions, purgeSessions,
     listRules, saveRule, deleteRule, listWhitelist, addWhitelist, removeWhitelist, scanText,
     getReport, getReportBySlug, listReports, listFolded, snippet, publicTags, publicCounts, stats,
     listVersions, getVersion, getVersionById, publicVersions, setVersionVisible, deleteVersion, restoreVersion,

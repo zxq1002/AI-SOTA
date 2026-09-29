@@ -72,10 +72,24 @@ function inferCategory(file, sources) {
   return undefined;
 }
 
+let warnedHttp = false;
+// 非本机地址使用明文 HTTP 时提醒：令牌会以明文传输
+function warnPlainHttp(url) {
+  if (warnedHttp) return;
+  try {
+    const u = new URL(url);
+    if (u.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)) {
+      warnedHttp = true;
+      console.error(yellow(`注意：${u.host} 使用明文 HTTP，发布令牌与报告内容可能被截获，建议改用 HTTPS`));
+    }
+  } catch { /* 地址格式错误由 fetch 报告 */ }
+}
+
 async function api(cfg, method, path, body) {
   if (!cfg.url || !cfg.token) {
     throw new Error(`尚未配置站点地址或令牌，请先运行：publish.sh login <站点地址> <令牌>`);
   }
+  warnPlainHttp(cfg.url);
   let res;
   try {
     res = await fetch(cfg.url + path, {

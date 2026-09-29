@@ -1,18 +1,18 @@
 # syntax=docker/dockerfile:1
 # 构建阶段：安装全部依赖，拷贝前端第三方库（mermaid 为开发依赖，只取打包产物）
-FROM node:26-alpine AS build
+FROM node:26.10.0-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY scripts ./scripts
 RUN npm ci --no-audit --no-fund
 
 # 运行依赖：只装生产依赖
-FROM node:26-alpine AS prod-deps
+FROM node:26.10.0-alpine AS prod-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && npm cache clean --force
 
-FROM node:26-alpine
+FROM node:26.10.0-alpine
 ENV NODE_ENV=production \
     DATA_DIR=/data \
     PORT=3000 \

@@ -78,7 +78,7 @@ ${nav ? html`<nav class="admin-nav" aria-label="后台导航"><div class="wrap">
 }
 
 // ---------- 登录 ----------
-export function loginPage({ error, next, assetVer }) {
+export function loginPage({ error, next, totp = false, assetVer }) {
   const body = html`<div class="narrow" style="margin-top:40px">
     <h1>登录后台</h1>
     <p>管理报告的上架、版本与脱敏规则。</p>
@@ -87,10 +87,35 @@ export function loginPage({ error, next, assetVer }) {
       <input type="hidden" name="next" value="${next || ''}">
       <div class="field"><label for="u">用户名</label><input id="u" name="username" autocomplete="username" required autofocus></div>
       <div class="field"><label for="p">密码</label><input id="p" name="password" type="password" autocomplete="current-password" required></div>
+      ${totp ? html`<div class="field"><label for="c">验证码</label><input id="c" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7" required placeholder="验证器应用中的 6 位数字"></div>` : ''}
       <button class="btn primary" type="submit">登录</button>
     </form>
   </div>`;
   return adminLayout({ title: '登录', body, assetVer });
+}
+
+// ---------- 两步验证设置 ----------
+export function totpSetupPage({ secret, uri, error, csrf, ...rest }) {
+  const grouped = secret.replace(/(.{4})/g, '$1 ').trim();
+  const body = html`
+  <div class="page-head"><div><h1>启用两步验证</h1><p>用手机上的验证器应用添加账户，再输入它显示的 6 位验证码完成启用。</p></div></div>
+  <section class="panel">
+    ${error ? html`<div class="flash error" role="alert">${error}</div>` : ''}
+    <h2>第 1 步：在验证器应用中添加账户</h2>
+    <p class="desc">选择“手动输入密钥”，账户名任意，密钥如下（基于时间，6 位，30 秒）：</p>
+    <div class="token-once" style="font-size:1.1rem;letter-spacing:.08em">${grouped}</div>
+    <p class="desc" style="margin-top:12px">也可以复制以下链接到支持的应用中导入：</p>
+    <div class="token-once">${uri}</div>
+    <h2 style="margin-top:24px">第 2 步：输入验证码确认</h2>
+    <form class="form-actions" method="post" action="/admin/settings/2fa/confirm">
+      ${csrfField(csrf)}
+      <input class="input" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7" required placeholder="6 位验证码" style="width:auto;flex:0 1 180px" aria-label="验证码" autofocus>
+      <button class="btn primary" type="submit">确认启用</button>
+      <a class="btn" href="/admin/settings#security">取消</a>
+    </form>
+    <p class="desc" style="margin-top:16px">密钥只显示在此页面。手机丢失时，可在服务器上执行 <code class="inline">docker compose exec app node src/tasks.js disable-2fa</code> 停用。</p>
+  </section>`;
+  return adminLayout({ title: '启用两步验证', body, nav: 'settings', csrf, ...rest });
 }
 
 // ---------- 报告列表 ----------
@@ -282,7 +307,7 @@ export function draftReviewPage({ draft, reports, csrf, ...rest }) {
             <option value="public" ${meta.visibility !== 'private' ? raw('selected') : ''}>公开</option>
             <option value="private" ${meta.visibility === 'private' ? raw('selected') : ''}>私密（凭口令访问）</option>
           </select></div>
-        <div class="field" data-new-only><label for="password">访问口令</label><input id="password" name="password" type="text" autocomplete="off" placeholder="私密报告必填，至少 4 位"></div>
+        <div class="field" data-new-only><label for="password">访问口令</label><input id="password" name="password" type="text" autocomplete="off" placeholder="私密报告必填，至少 8 位"></div>
         <div class="field"><label for="note">版本备注</label><input id="note" name="note" maxlength="200" placeholder="例如：第 4 轮复审定稿"></div>
       </div>
       <div class="field"><label for="summary">摘要</label><textarea id="summary" name="summary" maxlength="400">${meta.summary}</textarea></div>
@@ -578,7 +603,7 @@ const AUDIT_LABEL = {
   'category.create': '新增报告类型', 'category.update': '修改报告类型', 'category.delete': '删除报告类型',
   'group.primary': '设置主报告', 'group.create': '新建分组', 'group.update': '修改分组', 'group.delete': '删除分组', 'group.assign': '加入分组', 'group.remove': '移出分组', 'group.reorder': '调整组内顺序',
   'backup.policy': '修改备份策略', 'backup.delete': '删除备份',
-  'login.ok': '登录', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'backup.create': '手动备份',
+  'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'backup.create': '手动备份',
 };
 
 export function auditPage({ rows, ...rest }) {
@@ -594,7 +619,7 @@ export function auditPage({ rows, ...rest }) {
 const mb = (n) => `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 2 : 1)} MB`;
 const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
-export function settingsPage({ csrf, backup, info, ...rest }) {
+export function settingsPage({ csrf, backup, info, security, ...rest }) {
   const body = html`
   <div class="page-head"><div><h1>设置</h1></div></div>
   <form class="panel" method="post" action="/admin/settings/password">
@@ -642,10 +667,34 @@ export function settingsPage({ csrf, backup, info, ...rest }) {
     </tbody></table></div>` : ''}
   </section>
 
-  <section class="panel">
-    <h2>会话</h2>
-    <p class="desc">如果怀疑密码泄露，可以让所有已登录设备（包括当前设备）退出。</p>
-    ${postForm('/admin/settings/logout-all', csrf, confirmBtn('退出所有设备', '确认退出所有设备', 'btn danger'))}
+  <section class="panel" id="security">
+    <h2>登录安全</h2>
+    <p class="desc">会话空闲 ${security.idleHours} 小时自动失效，最长保持 ${security.maxDays} 天；退出登录、修改密码后对应会话立即作废。${security.allowList.length ? html`后台与发布接口仅允许以下来源访问：<code class="inline">${security.allowList.join('、')}</code>。` : html`后台未限制来源地址，可在服务器 .env 中设置 <code class="inline">ADMIN_ALLOWED_IPS</code>（IP 或网段，逗号分隔）。`}</p>
+    <h3 style="font-size:var(--fs-md);margin:18px 0 8px">两步验证</h3>
+    ${security.totp
+      ? html`<p class="desc"><span class="badge ok">已启用</span> 登录时需要输入验证器应用中的 6 位验证码。停用需要当前密码和一个有效验证码。</p>
+        <form class="form-actions" method="post" action="/admin/settings/2fa/disable">
+          ${csrfField(csrf)}
+          <input class="input" name="current" type="password" autocomplete="current-password" placeholder="当前密码" required style="width:auto;flex:1 1 180px" aria-label="当前密码">
+          <input class="input" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位验证码" required style="width:auto;flex:0 1 140px" aria-label="验证码">
+          ${confirmBtn('停用两步验证', '确认停用', 'btn danger')}
+        </form>`
+      : html`<p class="desc"><span class="badge warn">未启用</span> 站点面向互联网时建议启用：即使密码泄露，没有手机上的验证码也无法登录。支持 Google Authenticator、Microsoft Authenticator、1Password 等验证器应用。</p>
+        ${postForm('/admin/settings/2fa/start', csrf, html`<button class="btn primary" type="submit">启用两步验证</button>`)}`}
+    <h3 style="font-size:var(--fs-md);margin:22px 0 8px">当前会话</h3>
+    <div class="tbl-wrap"><table class="tbl"><thead><tr><th>登录时间</th><th>最近活动</th><th>来源</th><th>浏览器</th><th></th></tr></thead><tbody>
+      ${security.sessions.map((x) => html`<tr>
+        <td class="nowrap">${dateTime(x.created_at)}${x.id_hash === security.currentHash ? html` <span class="badge ok">当前</span>` : ''}</td>
+        <td class="nowrap">${dateTime(x.last_seen_at)}</td>
+        <td class="nowrap">${x.ip || ''}</td>
+        <td><span class="sub" style="margin:0">${x.user_agent || ''}</span></td>
+        <td>${x.id_hash !== security.currentHash ? postForm(`/admin/sessions/${x.id_hash}/revoke`, csrf, confirmBtn('退出', '确认退出')) : ''}</td>
+      </tr>`)}
+    </tbody></table></div>
+    <div class="form-actions" style="margin-top:12px">
+      ${postForm('/admin/settings/logout-all', csrf, confirmBtn('退出所有设备', '确认退出所有设备', 'btn danger'))}
+      <span class="muted" style="font-size:var(--fs-sm)">怀疑密码泄露时使用，包括当前设备。</span>
+    </div>
   </section>
 
   <section class="panel">

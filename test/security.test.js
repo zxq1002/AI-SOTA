@@ -1,0 +1,228 @@
+// 安全相关测试：每条对应安全审查中的一项修复
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDb } from '../src/db.js';
+import { buildApp, safeNext } from '../src/app.js';
+import {
+  createRateLimiter, clientKey, createSigner, hashPassword, verifyPassword, needsRehash,
+  base32Encode, totpCode, verifyTotp,
+} from '../src/lib/auth.js';
+import { renderMarkdown } from '../src/lib/markdown.js';
+import { validatePattern } from '../src/lib/scanner.js';
+
+const tmp = mkdtempSync(join(tmpdir(), 'report-sec-'));
+const base = {
+  siteTitle: '测试站点', siteTagline: '测试', publicUrl: 'https://reports.test', adminUser: 'admin', adminPassword: 'pass-for-test-1',
+  sessionSecret: 'secret', publishToken: 'env-token-xyz', secureCookies: false, maxUploadMB: 5, draftTtlDays: 14,
+  dbPath: ':memory:', backupDir: join(tmp, 'backups'), dataDir: tmp, localConfigPath: join(tmp, 'none.json'),
+};
+const form = { 'content-type': 'application/x-www-form-urlencoded', host: 'reports.test' };
+const apps = [];
+async function makeApp(extra = {}) {
+  const db = openDb(':memory:');
+  const app = buildApp({ config: { ...base, ...extra }, db });
+  await app.ready();
+  apps.push({ app, db });
+  return { app, db };
+}
+async function login(app, { code, ip = '127.0.0.1' } = {}) {
+  const res = await app.inject({
+    method: 'POST', url: '/admin/login', remoteAddress: ip, headers: form,
+    payload: new URLSearchParams({ username: 'admin', password: 'pass-for-test-1', ...(code ? { code } : {}) }).toString(),
+  });
+  const c = res.cookies.find((x) => x.name === 'rs_sess');
+  return { res, cookie: c ? c.value : null };
+}
+async function csrfOf(app, cookie) {
+  const page = await app.inject({ url: '/admin', cookies: { rs_sess: cookie } });
+  return page.body.match(/name="_csrf" value="([^"]+)"/)[1];
+}
+
+after(async () => {
+  for (const { app, db } of apps) { await app.close(); db.close(); }
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+// ---------- 纯函数 ----------
+test('登录后跳转只允许站内后台路径（开放重定向）', () => {
+  assert.equal(safeNext('/admin/rules?x=1'), '/admin/rules?x=1');
+  for (const bad of ['/\\evil.com', '//evil.com', 'https://evil.com', '/admin\\@evil', '/%2F%2Fevil.com', '/login', null, '/admin\n']) {
+    assert.ok(safeNext(bad) === '/admin' || safeNext(bad).startsWith('/admin'), String(bad));
+    assert.ok(!/evil/.test(safeNext(bad)) || safeNext(bad).startsWith('/admin'), String(bad));
+  }
+  assert.equal(safeNext('/\\evil.com'), '/admin');
+  assert.equal(safeNext('//evil.com'), '/admin');
+});
+
+test('TOTP 符合 RFC 6238 测试向量，验证码不可重放', () => {
+  const secret = base32Encode(Buffer.from('12345678901234567890'));
+  assert.equal(totpCode(secret, 1), '287082');          // T=59s
+  assert.equal(totpCode(secret, 37037036), '081804');   // T=1111111109s
+  const step = Math.floor(Date.now() / 30000);
+  const code = totpCode(secret, step);
+  const used = verifyTotp(secret, code, 0);
+  assert.equal(used, step);
+  assert.equal(verifyTotp(secret, code, used), 0, '同一步长不能再次使用');
+  assert.equal(verifyTotp(secret, '000000x', 0), 0);
+});
+
+test('限流：超过容量淘汰最早记录而非整体清空；IPv6 按 /64 归并', () => {
+  const lim = createRateLimiter({ max: 3, maxKeys: 5 });
+  for (let i = 0; i < 3; i++) lim.fail('attacker');
+  assert.ok(lim.blocked('attacker'));
+  for (let i = 0; i < 3; i++) lim.fail(`noise-${i}`);
+  assert.ok(lim.blocked('attacker'), '少量新记录不会重置攻击者的计数');
+  assert.equal(clientKey('2001:db8:1:2:aaaa::1'), clientKey('2001:db8:1:2:ffff::9'));
+  assert.notEqual(clientKey('2001:db8:1:2::1'), clientKey('2001:db8:1:3::1'));
+  assert.equal(clientKey('::ffff:10.0.0.1'), '10.0.0.1');
+});
+
+test('签名值按用途隔离；口令哈希参数升级', () => {
+  const s = createSigner('k');
+  const unlock = s.seal('unlock', { r: 1 }, 60);
+  assert.equal(s.unseal('sess', unlock), null, '解锁凭证不能当会话使用');
+  assert.equal(s.unseal('unlock', unlock).r, 1);
+  assert.equal(s.unseal('unlock', unlock.replace(/.$/, (c) => (c === 'A' ? 'B' : 'A'))), null);
+  const h = hashPassword('correct horse');
+  assert.ok(verifyPassword('correct horse', h) && !verifyPassword('wrong', h));
+  assert.equal(needsRehash(h), false);
+  assert.equal(needsRehash('scrypt$16384$8$1$c2FsdA$aGFzaA'), true);
+  assert.equal(verifyPassword('x', 'scrypt$99999999$8$1$c2FsdA$aGFzaA'), false, '异常参数直接拒绝');
+});
+
+test('正文 class / id 受限，无法伪造页面元素', () => {
+  const { html } = renderMarkdown('<div class="lightbox notice">x</div><a id="toc-panel" class="btn" href="#a">y</a><span class="hljs-string evil">z</span>\n\n## main');
+  assert.ok(!/lightbox|notice|class="btn"|id="toc-panel"|evil/.test(html));
+  assert.ok(html.includes('class="hljs-string"'));
+  assert.ok(html.includes('id="sec-main"'), '与页面元素同名的标题锚点加前缀');
+});
+
+test('自定义正则拒绝灾难性回溯写法', () => {
+  assert.match(validatePattern('regex', '(a+)+b'), /嵌套量词/);
+  assert.match(validatePattern('regex', '(\\w+\\s?)*x'), /嵌套量词/);
+  assert.ok(validatePattern('regex', '(\\w+\\s?)*$'), '可匹配空串的写法同样被拒绝');
+  assert.match(validatePattern('regex', '(ab)\\1'), /反向引用/);
+  assert.equal(validatePattern('regex', 'EMP\\d{6}'), null);
+});
+
+// ---------- 应用层 ----------
+test('退出登录即吊销会话；空闲超时后会话失效', async () => {
+  const { app, db } = await makeApp();
+  const { cookie } = await login(app);
+  assert.equal((await app.inject({ url: '/admin', cookies: { rs_sess: cookie } })).statusCode, 200);
+  const csrf = await csrfOf(app, cookie);
+  await app.inject({ method: 'POST', url: '/admin/logout', cookies: { rs_sess: cookie }, headers: form, payload: `_csrf=${csrf}` });
+  assert.equal((await app.inject({ url: '/admin', cookies: { rs_sess: cookie } })).statusCode, 302, '退出后旧 Cookie 失效');
+  const { cookie: c2 } = await login(app);
+  db.run("UPDATE sessions SET last_seen_at = '2000-01-01T00:00:00.000Z'");
+  assert.equal((await app.inject({ url: '/admin', cookies: { rs_sess: c2 } })).statusCode, 302, '空闲超时');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM sessions').n, 0);
+});
+
+test('修改密码与退出所有设备会吊销其他会话', async () => {
+  const { app } = await makeApp();
+  const a = (await login(app)).cookie;
+  const b = (await login(app, { ip: '10.0.0.2' })).cookie;
+  const csrf = await csrfOf(app, a);
+  const res = await app.inject({ method: 'POST', url: '/admin/settings/password', cookies: { rs_sess: a }, headers: form, payload: `_csrf=${csrf}&current=pass-for-test-1&next=new-password-123` });
+  assert.equal(res.statusCode, 303);
+  assert.equal((await app.inject({ url: '/admin', cookies: { rs_sess: a } })).statusCode, 200, '当前会话保留');
+  assert.equal((await app.inject({ url: '/admin', cookies: { rs_sess: b } })).statusCode, 302, '其他会话失效');
+});
+
+test('后台来源白名单：名单外返回 404', async () => {
+  const { app } = await makeApp({ adminAllowedIps: ['10.1.0.0/16', '2001:db8::/32'] });
+  assert.equal((await app.inject({ url: '/admin/login', remoteAddress: '8.8.8.8' })).statusCode, 404);
+  assert.equal((await app.inject({ url: '/api/v1/ping', remoteAddress: '8.8.8.8' })).statusCode, 404);
+  assert.equal((await app.inject({ url: '/admin/login', remoteAddress: '10.1.2.3' })).statusCode, 200);
+  assert.equal((await app.inject({ url: '/admin/login', remoteAddress: '2001:db8:5::1' })).statusCode, 200);
+  assert.equal((await app.inject({ url: '/', remoteAddress: '8.8.8.8' })).statusCode, 200, '前台不受影响');
+});
+
+test('伪造 X-Forwarded-For 无法绕过登录限流（只信任最近一跳）', async () => {
+  const { app } = await makeApp();
+  let last;
+  for (let i = 0; i < 11; i++) {
+    last = await app.inject({
+      method: 'POST', url: '/admin/login', remoteAddress: '127.0.0.1',
+      headers: { ...form, 'x-forwarded-for': `9.9.9.${i}, 5.5.5.5` }, payload: 'username=admin&password=wrong',
+    });
+  }
+  assert.equal(last.statusCode, 429);
+});
+
+test('登录：跨站提交被拒，跳转地址被净化', async () => {
+  const { app } = await makeApp();
+  const cross = await app.inject({ method: 'POST', url: '/admin/login', headers: { ...form, origin: 'https://evil.test' }, payload: 'username=admin&password=pass-for-test-1' });
+  assert.equal(cross.statusCode, 403);
+  const ok = await app.inject({ method: 'POST', url: '/admin/login', headers: form, payload: 'username=admin&password=pass-for-test-1&next=%2F%5Cevil.com' });
+  assert.equal(ok.headers.location, '/admin');
+});
+
+test('安全响应头与缓存策略', async () => {
+  const { app } = await makeApp();
+  const home = await app.inject('/');
+  for (const h of ['cross-origin-opener-policy', 'cross-origin-resource-policy', 'permissions-policy', 'x-frame-options']) assert.ok(home.headers[h], h);
+  assert.ok(!home.headers['content-security-policy'].includes('https:'), '不允许外部图片');
+  const { cookie } = await login(app);
+  assert.equal((await app.inject({ url: '/admin', cookies: { rs_sess: cookie } })).headers['cache-control'], 'no-store');
+  assert.equal((await app.inject({ url: '/api/v1/ping', headers: { authorization: 'Bearer env-token-xyz' } })).headers['cache-control'], 'no-store');
+  const health = await app.inject('/healthz');
+  assert.deepEqual(health.json(), { ok: true }, '健康检查不暴露版本');
+});
+
+test('私密报告：口令至少 8 位，口令页不显示标题且不缓存，单篇失败达上限后暂停解锁', async () => {
+  const { app, db } = await makeApp();
+  const r = (await app.inject({ method: 'POST', url: '/api/v1/publish', headers: { authorization: 'Bearer env-token-xyz' }, payload: { filename: '机密方案-v1.0.md', content: '# 机密方案标题\n\n' + '正文内容。'.repeat(10) } })).json();
+  const id = db.get('SELECT id FROM reports WHERE slug = :s', { s: r.slug }).id;
+  const { cookie } = await login(app);
+  const csrf = await csrfOf(app, cookie);
+  const save = (pw) => app.inject({ method: 'POST', url: `/admin/reports/${id}`, cookies: { rs_sess: cookie }, headers: form, payload: new URLSearchParams({ _csrf: csrf, title: '机密方案标题', slug: r.slug, category: 'external', visibility: 'private', password: pw, summary: 's' }).toString() });
+  await save('short12');
+  assert.equal(db.get('SELECT password_hash FROM reports WHERE id = :id', { id }).password_hash, null, '7 位口令被拒绝');
+  await save('long-enough-pass');
+  const page = await app.inject(`/r/${encodeURIComponent(r.slug)}`);
+  assert.ok(!page.body.includes('机密方案标题'), '口令页不泄露标题');
+  assert.match(page.headers['cache-control'], /no-store/);
+  let res;
+  for (let i = 0; i < 61; i++) {
+    res = await app.inject({ method: 'POST', url: `/r/${encodeURIComponent(r.slug)}/unlock`, remoteAddress: `10.9.${Math.floor(i / 200)}.${i % 200}`, headers: form, payload: 'password=wrong-guess' });
+  }
+  assert.equal(res.statusCode, 429, '分布式猜测也会被单篇上限拦截');
+});
+
+test('公开搜索与接口认证失败限流', async () => {
+  const { app } = await makeApp({ searchRatePerMin: 3 });
+  const codes = [];
+  for (let i = 0; i < 5; i++) codes.push((await app.inject({ url: `/?q=test${i}`, remoteAddress: '7.7.7.7' })).statusCode);
+  assert.deepEqual(codes, [200, 200, 200, 429, 429]);
+  assert.equal((await app.inject({ url: '/', remoteAddress: '7.7.7.8' })).statusCode, 200);
+  let last;
+  for (let i = 0; i < 21; i++) last = await app.inject({ url: '/api/v1/ping', remoteAddress: '6.6.6.6', headers: { authorization: `Bearer wrong-${i}` } });
+  assert.equal(last.statusCode, 429);
+});
+
+test('两步验证：启用后登录需要验证码，验证码不可重放', async () => {
+  const { app, db } = await makeApp();
+  const { cookie } = await login(app);
+  const csrf = await csrfOf(app, cookie);
+  const start = await app.inject({ method: 'POST', url: '/admin/settings/2fa/start', cookies: { rs_sess: cookie }, headers: form, payload: `_csrf=${csrf}` });
+  assert.equal(start.statusCode, 200);
+  const secret = db.getMeta('totp_pending');
+  assert.ok(secret && start.body.includes(secret.slice(0, 4)));
+  const bad = await app.inject({ method: 'POST', url: '/admin/settings/2fa/confirm', cookies: { rs_sess: cookie }, headers: form, payload: `_csrf=${csrf}&code=000000` });
+  assert.ok(bad.body.includes('验证码不正确'));
+  const code = totpCode(secret);
+  await app.inject({ method: 'POST', url: '/admin/settings/2fa/confirm', cookies: { rs_sess: cookie }, headers: form, payload: `_csrf=${csrf}&code=${code}` });
+  assert.equal(db.getMeta('totp_secret'), secret);
+  // 没有验证码无法登录；刚用过的验证码不能重放
+  assert.equal((await login(app)).res.statusCode, 401);
+  assert.equal((await login(app, { code })).res.statusCode, 401, '重放被拒绝');
+  const next = totpCode(secret, Math.floor(Date.now() / 30000) + 1);
+  const ok = await login(app, { code: next });
+  assert.equal(ok.res.statusCode, 303);
+  assert.ok((await app.inject('/admin/login')).body.includes('name="code"'));
+});

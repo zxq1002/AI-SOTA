@@ -21,6 +21,10 @@ export function validatePattern(kind, pattern) {
     } catch (e) {
       return '正则语法错误：' + e.message;
     }
+    // 拒绝可能引发灾难性回溯的写法（嵌套量词、带量词的重复分支）：Node 正则没有超时，一旦卡住会拖垮整个站点
+    if (/\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*[+*{]/.test(pattern)) return '正则含有嵌套量词（如 (a+)+），可能导致服务卡死，请改写';
+    if (/\(([^()|]+)\|\1\)\s*[+*{]/.test(pattern)) return '正则含有重复的可选分支（如 (a|a)*），可能导致服务卡死，请改写';
+    if (/\\[1-9]/.test(pattern)) return '不支持反向引用';
   }
   return null;
 }

@@ -407,8 +407,8 @@ export function groupPage({ group, members, primaryId = null, isAdmin, assetVer 
 export function unlockPage({ report, error, assetVer }) {
   const body = html`<div class="narrow">
     ${logoMark({ size: 44 })}
-    <h1>${report.title}</h1>
-    <p>这是一篇私密报告，输入访问口令后可以阅读。</p>
+    <h1>私密报告</h1>
+    <p>这篇报告需要访问口令才能阅读。</p>
     <form class="card-form" method="post" action="/r/${encodeURIComponent(report.slug)}/unlock">
       ${error ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
       <div class="field">

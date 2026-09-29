@@ -5,12 +5,16 @@ import formbody from '@fastify/formbody';
 import multipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import { createHash } from 'node:crypto';
+import { BlockList, isIP } from 'node:net';
 import { readFileSync, readdirSync, statSync, existsSync, createReadStream } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createStore, UserError, normTags, normCategory } from './services/store.js';
-import { createSigner, createRateLimiter, safeEqual, verifyPassword, hashPassword, sha256 } from './lib/auth.js';
+import { createStore, UserError, normTags, normCategory, REPORT_PASSWORD_MIN } from './services/store.js';
+import {
+  createSigner, createRateLimiter, createThrottle, clientKey, safeEqual, verifyPassword, hashPassword, needsRehash, sha256,
+  newTotpSecret, verifyTotp, totpUri,
+} from './lib/auth.js';
 import { applyDecisions } from './lib/scanner.js';
 import { renderMarkdown } from './lib/markdown.js';
 import { lineDiff } from './lib/diff.js';
@@ -21,9 +25,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = join(ROOT, 'public');
 const PKG = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 
-const SESSION_COOKIE = 'rs_sess';
 const FLASH_COOKIE = 'rs_flash';
-const SESSION_TTL = 7 * 24 * 3600;
 const UNLOCK_TTL = 30 * 24 * 3600;
 
 // 静态资源版本号：按文件内容计算，变更后浏览器自动拉取新文件
@@ -43,7 +45,8 @@ const CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: https:",
+  // 不加载外部图片：避免读者 IP 与阅读行为泄露给第三方
+  "img-src 'self' data:",
   "font-src 'self' data:",
   "connect-src 'self'",
   "object-src 'none'",
@@ -51,6 +54,37 @@ const CSP = [
   "form-action 'self'",
   "frame-ancestors 'none'",
 ].join('; ');
+
+// 解析 IP/CIDR 白名单
+function buildAllowList(items) {
+  if (!items || !items.length) return null;
+  const bl = new BlockList();
+  for (const it of items) {
+    const [addr, bits] = it.split('/');
+    const type = isIP(addr) === 6 ? 'ipv6' : isIP(addr) === 4 ? 'ipv4' : null;
+    if (!type) throw new Error(`ADMIN_ALLOWED_IPS 中的地址无效：${it}`);
+    if (bits !== undefined) bl.addSubnet(addr, Number(bits), type);
+    else bl.addAddress(addr, type);
+  }
+  return {
+    check(ip) {
+      const a = String(ip || '').replace(/^::ffff:(?=\d+\.)/i, '');
+      const t = isIP(a);
+      return t ? bl.check(a, t === 6 ? 'ipv6' : 'ipv4') : false;
+    },
+  };
+}
+
+// 登录后跳转地址只允许站内后台路径，防止开放重定向（如 /\evil.com、//evil.com）
+export function safeNext(next) {
+  if (typeof next !== 'string' || next.length > 512 || !next.startsWith('/admin') || /[\\\x00-\x1f]/.test(next)) return '/admin';
+  try {
+    const u = new URL(next, 'http://site.invalid');
+    return u.origin === 'http://site.invalid' && u.pathname.startsWith('/admin') ? u.pathname + u.search : '/admin';
+  } catch {
+    return '/admin';
+  }
+}
 
 // 读取本地配置文件（不入库）；不存在或格式错误时按空配置处理
 function readLocalConfig(path) {
@@ -63,17 +97,33 @@ function readLocalConfig(path) {
   }
 }
 
-export function buildApp({ config, db, logger = false }) {
+// 安全相关配置的默认值：调用方未提供时按安全取值补齐
+const SECURITY_DEFAULTS = {
+  trustProxy: 1, adminAllowedIps: [], sessionIdleHours: 12, sessionMaxDays: 7, requestTimeoutMs: 120000,
+  publicRatePerMin: 240, searchRatePerMin: 30, auditRetentionDays: 365, maxUploadMB: 15,
+};
+
+export function buildApp({ config: rawConfig, db, logger = false }) {
+  const config = { ...SECURITY_DEFAULTS };
+  for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
   const store = createStore(db, { localConfig: readLocalConfig(config.localConfigPath) });
   const signer = createSigner(config.sessionSecret);
+  const SESSION_COOKIE = config.secureCookies ? '__Host-rs_sess' : 'rs_sess';
   const loginLimiter = createRateLimiter({ max: 10 });
   const unlockLimiter = createRateLimiter({ max: 20 });
+  // 单篇私密报告跨所有来源的失败上限：防止分布式猜测口令
+  const unlockReportLimiter = createRateLimiter({ max: 60, windowMs: 60 * 60 * 1000 });
+  const apiAuthLimiter = createRateLimiter({ max: 20 });
+  const publicThrottle = createThrottle({ max: config.publicRatePerMin });
+  const searchThrottle = createThrottle({ max: config.searchRatePerMin });
+  const allowList = buildAllowList(config.adminAllowedIps);
   const assetVer = computeAssetVersion();
   const startedAt = new Date().toISOString();
 
   const app = Fastify({
     logger,
     trustProxy: config.trustProxy,
+    requestTimeout: config.requestTimeoutMs,
     bodyLimit: config.maxUploadMB * 1024 * 1024 * 1.4,
     logController: new LogController({ disableRequestLogging: true }),
   });
@@ -98,19 +148,42 @@ export function buildApp({ config, db, logger = false }) {
     path: '/', httpOnly: true, sameSite: 'lax', secure: config.secureCookies, maxAge,
   });
 
+  // 站点对外地址：优先使用配置的 PUBLIC_URL；未配置时用请求主机（经 trustProxy 处理，不直接读 X-Forwarded-Host）
   function baseUrl(req) {
     if (config.publicUrl) return config.publicUrl;
-    return `${req.protocol}://${req.headers['x-forwarded-host'] || req.headers.host}`;
+    return `${req.protocol}://${req.host}`;
   }
 
-  function sessionEpoch() {
-    return db.getMeta('session_epoch') || '0';
+  function siteHost(req) {
+    if (config.publicUrl) {
+      try { return new URL(config.publicUrl).host; } catch { /* 配置错误时回落到请求主机 */ }
+    }
+    return req.host;
+  }
+
+  // 同源校验：请求带 Origin 时必须与站点一致
+  function sameOrigin(req) {
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    try { return new URL(origin).host === siteHost(req); } catch { return false; }
   }
 
   function readSession(req) {
-    const s = signer.unseal(req.cookies[SESSION_COOKIE]);
-    if (!s || s.e !== sessionEpoch()) return null;
-    return { user: s.u, csrf: signer.sign(`csrf:${req.cookies[SESSION_COOKIE]}`).slice(0, 32) };
+    const s = signer.unseal('sess', req.cookies[SESSION_COOKIE]);
+    if (!s || !s.sid) return null;
+    const row = store.getSession(s.sid, { idleHours: config.sessionIdleHours });
+    if (!row) return null;
+    return { user: row.user, sid: s.sid, csrf: signer.sign(`csrf:${s.sid}`).slice(0, 32) };
+  }
+
+  function startSession(req, reply, user) {
+    const sid = store.createSession(user, { ip: req.ip, userAgent: req.headers['user-agent'], maxDays: config.sessionMaxDays });
+    reply.setCookie(SESSION_COOKIE, signer.seal('sess', { sid }, config.sessionMaxDays * 86400), cookieOpts(config.sessionMaxDays * 86400));
+    return sid;
+  }
+
+  function clearSessionCookie(reply) {
+    reply.clearCookie(SESSION_COOKIE, { path: '/', secure: config.secureCookies, httpOnly: true, sameSite: 'lax' });
   }
 
   function setFlash(reply, type, text) {
@@ -144,16 +217,32 @@ export function buildApp({ config, db, logger = false }) {
 
   function isUnlocked(req, report) {
     if (!report.password_hash) return false;
-    const s = signer.unseal(req.cookies[`rs_u${report.id}`]);
+    const s = signer.unseal('unlock', req.cookies[`rs_u${report.id}`]);
     return !!s && s.r === report.id && s.h === unlockValue(report);
   }
 
   function checkAdminPassword(user, pw) {
     if (!safeEqual(user || '', config.adminUser)) return false;
     const stored = db.getMeta('admin_password_hash');
-    if (stored) return verifyPassword(pw, stored);
+    if (stored) {
+      if (!verifyPassword(pw, stored)) return false;
+      // 旧参数的哈希在验证成功后升级
+      if (needsRehash(stored)) db.setMeta('admin_password_hash', hashPassword(pw));
+      return true;
+    }
     if (!config.adminPassword) return false;
     return safeEqual(pw || '', config.adminPassword);
+  }
+
+  const totpSecret = () => db.getMeta('totp_secret') || '';
+  // 校验两步验证码并记录已用步长（同一验证码不可重复使用）
+  function checkTotp(code) {
+    const secret = totpSecret();
+    if (!secret) return true;
+    const step = verifyTotp(secret, code, Number(db.getMeta('totp_last_step') || 0));
+    if (!step) return false;
+    db.setMeta('totp_last_step', String(step));
+    return true;
   }
 
   // ---------- 安全响应头 ----------
@@ -161,16 +250,33 @@ export function buildApp({ config, db, logger = false }) {
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
     reply.header('X-Frame-Options', 'DENY');
+    reply.header('Cross-Origin-Opener-Policy', 'same-origin');
+    reply.header('Cross-Origin-Resource-Policy', 'same-origin');
+    reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()');
+    reply.header('X-Permitted-Cross-Domain-Policies', 'none');
     const type = String(reply.getHeader('content-type') || '');
-    if (type.startsWith('text/html')) {
-      reply.header('Content-Security-Policy', CSP);
-      if (!reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
-    }
+    if (type.startsWith('text/html')) reply.header('Content-Security-Policy', CSP);
+    // 后台与接口响应一律不缓存（含令牌、审核原文等敏感内容）
+    if (req.url.startsWith('/admin') || req.url.startsWith('/api/')) reply.header('Cache-Control', 'no-store');
+    else if (type.startsWith('text/html') && !reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
     return payload;
   });
 
-  app.addHook('onRequest', async (req) => {
-    req.admin = readSession(req);
+  app.addHook('onRequest', async (req, reply) => {
+    const url = req.url;
+    const isAdminArea = url.startsWith('/admin') || url.startsWith('/api/');
+    // 后台与发布接口的来源白名单：不在名单内一律按不存在处理
+    if (isAdminArea && allowList && !allowList.check(req.ip)) {
+      return reply.code(404).type('text/plain; charset=utf-8').send('Not Found');
+    }
+    // 公开页面按来源限流（静态资源与健康检查除外）；搜索单独限流
+    if (!isAdminArea && !url.startsWith('/static/') && url !== '/healthz') {
+      const key = clientKey(req.ip);
+      if (!publicThrottle(key) || (req.query && req.query.q && !searchThrottle(key))) {
+        return reply.code(429).header('Retry-After', '60').type('text/plain; charset=utf-8').send('请求过于频繁，请稍后再试');
+      }
+    }
+    req.admin = url.startsWith('/admin') ? readSession(req) : (req.cookies[SESSION_COOKIE] ? readSession(req) : null);
   });
 
   app.setErrorHandler((err, req, reply) => {
@@ -224,6 +330,7 @@ export function buildApp({ config, db, logger = false }) {
     const report = store.getReportBySlug(req.params.slug);
     if (!report || !report.current_version_id) return { stop: true };
     if (report.status !== 'published' && !req.admin) return { stop: true };
+    if (report.visibility === 'private' || report.status !== 'published') reply.header('Cache-Control', 'private, no-store');
     if (report.visibility === 'private' && !req.admin && !isUnlocked(req, report)) {
       sendHtml(reply, pub.unlockPage({ report, assetVer }));
       return { stop: true, handled: true };
@@ -306,17 +413,22 @@ export function buildApp({ config, db, logger = false }) {
   app.post('/r/:slug/unlock', async (req, reply) => {
     const report = store.getReportBySlug(req.params.slug);
     if (!report || report.status !== 'published' || report.visibility !== 'private') return notFound(reply, req);
-    const key = `${req.ip}:${report.id}`;
-    if (unlockLimiter.blocked(key)) {
-      return sendHtml(reply, pub.unlockPage({ report, error: '尝试次数过多，请 15 分钟后再试。', assetVer }), 429);
+    reply.header('Cache-Control', 'private, no-store');
+    if (!sameOrigin(req)) return sendHtml(reply, pub.unlockPage({ report, error: '来源校验失败，请刷新页面后重试。', assetVer }), 403);
+    const key = `${clientKey(req.ip)}#${report.id}`;
+    const rkey = `report#${report.id}`;
+    if (unlockLimiter.blocked(key) || unlockReportLimiter.blocked(rkey)) {
+      return sendHtml(reply, pub.unlockPage({ report, error: '尝试次数过多，请稍后再试。', assetVer }), 429);
     }
-    const pw = String((req.body && req.body.password) || '');
+    const pw = String((req.body && req.body.password) || '').slice(0, 256);
     if (!report.password_hash || !verifyPassword(pw, report.password_hash)) {
       unlockLimiter.fail(key);
+      unlockReportLimiter.fail(rkey);
+      if (unlockReportLimiter.count(rkey) === 60) store.audit('system', 'unlock.locked', report.slug, '私密报告 1 小时内口令错误达 60 次，暂停解锁');
       return sendHtml(reply, pub.unlockPage({ report, error: '口令不正确。', assetVer }), 401);
     }
     unlockLimiter.reset(key);
-    reply.setCookie(`rs_u${report.id}`, signer.seal({ r: report.id, h: unlockValue(report) }, UNLOCK_TTL), cookieOpts(UNLOCK_TTL));
+    reply.setCookie(`rs_u${report.id}`, signer.seal('unlock', { r: report.id, h: unlockValue(report) }, UNLOCK_TTL), cookieOpts(UNLOCK_TTL));
     return reply.redirect(`/r/${encodeURIComponent(report.slug)}`, 303);
   });
 
@@ -328,9 +440,10 @@ export function buildApp({ config, db, logger = false }) {
 
   app.get('/robots.txt', async (req, reply) => reply.type('text/plain').send('User-agent: *\nDisallow: /admin\nDisallow: /api\n'));
 
+  // 健康检查不暴露版本信息
   app.get('/healthz', async () => {
     db.get('SELECT 1 AS ok');
-    return { ok: true, version: PKG.version };
+    return { ok: true };
   });
 
   // ============================================================
@@ -340,26 +453,31 @@ export function buildApp({ config, db, logger = false }) {
     if (req.admin) return reply.redirect('/admin');
     const configured = !!(db.getMeta('admin_password_hash') || config.adminPassword);
     return sendHtml(reply, adm.loginPage({
-      next: req.query.next, assetVer,
+      next: safeNext(req.query.next), assetVer, totp: !!totpSecret(),
       error: configured ? null : '尚未配置管理员密码：请在服务器 .env 中设置 ADMIN_PASSWORD 后重启服务。',
     }));
   });
 
   app.post('/admin/login', async (req, reply) => {
     const ip = req.ip;
+    const key = clientKey(ip);
     const b = req.body || {};
-    if (loginLimiter.blocked(ip)) {
-      return sendHtml(reply, adm.loginPage({ error: '失败次数过多，请 15 分钟后再试。', assetVer }), 429);
+    const totp = !!totpSecret();
+    const next = safeNext(b.next);
+    if (!sameOrigin(req)) return sendHtml(reply, adm.loginPage({ error: '来源校验失败，请刷新页面后重试。', next, totp, assetVer }), 403);
+    if (loginLimiter.blocked(key)) {
+      return sendHtml(reply, adm.loginPage({ error: '失败次数过多，请 15 分钟后再试。', next, totp, assetVer }), 429);
     }
-    if (!checkAdminPassword(String(b.username || ''), String(b.password || ''))) {
-      loginLimiter.fail(ip);
-      store.audit(String(b.username || '?').slice(0, 40), 'login.fail', ip);
-      return sendHtml(reply, adm.loginPage({ error: '用户名或密码不正确。', next: b.next, assetVer }), 401);
+    const okPw = checkAdminPassword(String(b.username || '').slice(0, 64), String(b.password || '').slice(0, 256));
+    const okCode = okPw && checkTotp(b.code);
+    if (!okPw || !okCode) {
+      loginLimiter.fail(key);
+      store.audit(String(b.username || '?').slice(0, 40), okPw ? 'login.fail.2fa' : 'login.fail', ip);
+      return sendHtml(reply, adm.loginPage({ error: okPw ? '验证码不正确或已使用。' : '用户名或密码不正确。', next, totp, assetVer }), 401);
     }
-    loginLimiter.reset(ip);
-    reply.setCookie(SESSION_COOKIE, signer.seal({ u: config.adminUser, e: sessionEpoch() }, SESSION_TTL), cookieOpts(SESSION_TTL));
+    loginLimiter.reset(key);
+    startSession(req, reply, config.adminUser);
     store.audit(config.adminUser, 'login.ok', ip);
-    const next = typeof b.next === 'string' && /^\/(?!\/)/.test(b.next) ? b.next : '/admin';
     return reply.redirect(next, 303);
   });
 
@@ -371,13 +489,7 @@ export function buildApp({ config, db, logger = false }) {
         return reply.code(401).type('text/plain; charset=utf-8').send('登录已过期，请重新登录');
       }
       if (req.method === 'POST') {
-        const origin = req.headers.origin;
-        if (origin) {
-          const host = req.headers['x-forwarded-host'] || req.headers.host;
-          let ok = false;
-          try { ok = new URL(origin).host === host; } catch { ok = false; }
-          if (!ok) return reply.code(403).type('text/plain; charset=utf-8').send('来源校验失败');
-        }
+        if (!sameOrigin(req)) return reply.code(403).type('text/plain; charset=utf-8').send('来源校验失败');
         const token = (req.body && req.body._csrf) || req.headers['x-csrf-token'];
         if (!req.isMultipart() && !safeEqual(String(token || ''), req.admin.csrf)) {
           return reply.code(403).type('text/plain; charset=utf-8').send('表单已过期，请刷新页面后重试');
@@ -389,7 +501,9 @@ export function buildApp({ config, db, logger = false }) {
     const redirectBack = (reply, url) => reply.redirect(url, 303);
 
     admin.post('/admin/logout', async (req, reply) => {
-      reply.clearCookie(SESSION_COOKIE, { path: '/' });
+      store.deleteSession(req.admin.sid);
+      clearSessionCookie(reply);
+      store.audit(actor(req), 'logout');
       return redirectBack(reply, '/admin/login');
     });
 
@@ -626,7 +740,7 @@ export function buildApp({ config, db, logger = false }) {
       const decisions = {};
       for (const [k, v] of Object.entries(b)) if (k.startsWith('d:') && ['mask', 'keep', 'allow'].includes(v)) decisions[k.slice(2)] = v;
       const isNew = b.target === 'new';
-      if (isNew && b.visibility === 'private' && b.password && String(b.password).length < 4) throw new UserError('访问口令至少 4 个字符');
+      if (isNew && b.visibility === 'private' && b.password && String(b.password).length < REPORT_PASSWORD_MIN) throw new UserError(`访问口令至少 ${REPORT_PASSWORD_MIN} 个字符`);
       const res = store.commitDraft(req.params.id, {
         meta: {
           title: b.title, summary: b.summary, category: b.category, tags: normTags(b.tags), target: b.target || undefined,
@@ -723,6 +837,10 @@ export function buildApp({ config, db, logger = false }) {
       if (existsSync(config.dbPath)) dbSize = `${(statSync(config.dbPath).size / 1024 / 1024).toFixed(2)} MB`;
       return sendHtml(reply, adm.settingsPage({
         backup: store.backupStatus(config.backupDir),
+        security: {
+          totp: !!totpSecret(), sessions: store.listSessions(), currentHash: sha256(req.admin.sid),
+          allowList: config.adminAllowedIps, idleHours: config.sessionIdleHours, maxDays: config.sessionMaxDays,
+        },
         info: { version: PKG.version, node: process.version, dbPath: config.dbPath, dbSize, publicUrl: config.publicUrl, startedAt, backupDir: config.backupDir },
         ...ctx(req, reply),
       }));
@@ -732,11 +850,11 @@ export function buildApp({ config, db, logger = false }) {
       const b = req.body || {};
       if (!checkAdminPassword(config.adminUser, String(b.current || ''))) throw new UserError('当前密码不正确');
       if (String(b.next || '').length < 10) throw new UserError('新密码至少 10 个字符');
+      if (String(b.next).length > 256) throw new UserError('新密码过长');
       db.setMeta('admin_password_hash', hashPassword(String(b.next)));
-      db.setMeta('session_epoch', String(Number(sessionEpoch()) + 1));
-      store.audit(actor(req), 'password.change');
-      reply.setCookie(SESSION_COOKIE, signer.seal({ u: config.adminUser, e: sessionEpoch() }, SESSION_TTL), cookieOpts(SESSION_TTL));
-      setFlash(reply, 'ok', '密码已修改，其他设备需要重新登录');
+      const n = store.deleteAllSessions(req.admin.sid);
+      store.audit(actor(req), 'password.change', '', { revokedSessions: n });
+      setFlash(reply, 'ok', `密码已修改，其他 ${n} 个会话已退出`);
       return redirectBack(reply, '/admin/settings');
     });
 
@@ -762,10 +880,47 @@ export function buildApp({ config, db, logger = false }) {
     });
 
     admin.post('/admin/settings/logout-all', async (req, reply) => {
-      db.setMeta('session_epoch', String(Number(sessionEpoch()) + 1));
-      store.audit(actor(req), 'logout.all');
-      reply.clearCookie(SESSION_COOKIE, { path: '/' });
+      const n = store.deleteAllSessions();
+      store.audit(actor(req), 'logout.all', '', { revokedSessions: n });
+      clearSessionCookie(reply);
       return redirectBack(reply, '/admin/login');
+    });
+
+    // 两步验证：生成密钥 → 用验证码确认后启用；停用需当前密码与验证码
+    admin.post('/admin/settings/2fa/start', async (req, reply) => {
+      if (totpSecret()) throw new UserError('两步验证已启用');
+      const secret = newTotpSecret();
+      db.setMeta('totp_pending', secret);
+      return sendHtml(reply, adm.totpSetupPage({ secret, uri: totpUri(secret, config.adminUser, config.siteTitle), ...ctx(req, reply) }));
+    });
+    admin.post('/admin/settings/2fa/confirm', async (req, reply) => {
+      const pending = db.getMeta('totp_pending');
+      if (!pending) throw new UserError('请重新开始设置两步验证');
+      const step = verifyTotp(pending, req.body.code, 0);
+      if (!step) {
+        return sendHtml(reply, adm.totpSetupPage({ secret: pending, uri: totpUri(pending, config.adminUser, config.siteTitle), error: '验证码不正确，请核对手机时间后重试', ...ctx(req, reply) }));
+      }
+      db.setMeta('totp_secret', pending);
+      db.setMeta('totp_last_step', String(step));
+      db.setMeta('totp_pending', '');
+      const n = store.deleteAllSessions(req.admin.sid);
+      store.audit(actor(req), '2fa.enable', '', { revokedSessions: n });
+      setFlash(reply, 'ok', '两步验证已启用，下次登录需要输入验证码');
+      return redirectBack(reply, '/admin/settings#security');
+    });
+    admin.post('/admin/settings/2fa/disable', async (req, reply) => {
+      if (!checkAdminPassword(config.adminUser, String(req.body.current || ''))) throw new UserError('当前密码不正确');
+      if (!checkTotp(req.body.code)) throw new UserError('验证码不正确或已使用');
+      db.setMeta('totp_secret', '');
+      store.audit(actor(req), '2fa.disable');
+      setFlash(reply, 'ok', '两步验证已停用');
+      return redirectBack(reply, '/admin/settings#security');
+    });
+    admin.post('/admin/sessions/:hash/revoke', async (req, reply) => {
+      db.run('DELETE FROM sessions WHERE id_hash = :h', { h: String(req.params.hash) });
+      store.audit(actor(req), 'session.revoke', String(req.params.hash).slice(0, 12));
+      setFlash(reply, 'ok', '该会话已退出');
+      return redirectBack(reply, '/admin/settings#security');
     });
 
     admin.get('/admin/backups/:name', async (req, reply) => {
@@ -782,14 +937,20 @@ export function buildApp({ config, db, logger = false }) {
   // ============================================================
   app.register(async (api) => {
     api.addHook('preHandler', async (req, reply) => {
+      const key = clientKey(req.ip);
+      if (apiAuthLimiter.blocked(key)) return reply.code(429).send({ error: '认证失败次数过多，请稍后再试' });
       const h = String(req.headers.authorization || '');
-      const token = h.startsWith('Bearer ') ? h.slice(7).trim() : '';
+      const token = h.startsWith('Bearer ') ? h.slice(7).trim().slice(0, 200) : '';
       if (token && config.publishToken && safeEqual(token, config.publishToken)) {
         req.apiActor = 'token:env';
         return;
       }
-      const row = store.verifyToken(token);
-      if (!row) return reply.code(401).send({ error: '令牌无效或已吊销' });
+      const row = token ? store.verifyToken(token) : null;
+      if (!row) {
+        apiAuthLimiter.fail(key);
+        return reply.code(401).send({ error: '令牌无效或已吊销' });
+      }
+      apiAuthLimiter.reset(key);
       req.apiActor = `token:${row.name}`;
     });
 

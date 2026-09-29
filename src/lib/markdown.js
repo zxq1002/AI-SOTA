@@ -9,7 +9,10 @@ import { esc } from './html.js';
 import { plainText, countWords } from './meta.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
-export const RENDER_REV = 3;
+export const RENDER_REV = 4;
+
+// 页面自身使用的元素 ID，正文标题不得占用（否则会干扰页面脚本）
+const RESERVED_IDS = new Set(['main', 'toc-panel', 'ver-select', 'q', 'reports', 'hero-dial', 'band-dial', 'about-dial', 'pw', 'mermaid']);
 
 function headingSlug(s) {
   const slug = String(s)
@@ -20,7 +23,8 @@ function headingSlug(s) {
     .replace(/[^\p{L}\p{N}\-_]/gu, '')
     .replace(/-{2,}/g, '-')
     .replace(/^-|-$/g, '');
-  return slug || 'section';
+  const out = slug || 'section';
+  return RESERVED_IDS.has(out) ? `sec-${out}` : out;
 }
 
 function createMd() {
@@ -86,6 +90,14 @@ function createMd() {
 const md = createMd();
 
 // 白名单过滤：未列出的标签转义为文本（报告里常见 `<name>` 这类占位写法，不能直接删掉）
+function keepId(attribs, re) {
+  if (attribs.id !== undefined && !re.test(attribs.id)) {
+    const { id, ...rest } = attribs;
+    return rest;
+  }
+  return attribs;
+}
+
 const SANITIZE = {
   allowedTags: [
     'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'blockquote', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
@@ -95,24 +107,32 @@ const SANITIZE = {
     'details', 'summary', 'section', 'input',
   ],
   allowedAttributes: {
-    a: ['href', 'name', 'id', 'target', 'rel', 'title', 'class', 'aria-hidden'],
+    a: ['href', 'id', 'target', 'rel', 'title', 'aria-hidden'],
     img: ['src', 'alt', 'title', 'width', 'height', 'loading'],
     h1: ['id'], h2: ['id'], h3: ['id'], h4: ['id'], h5: ['id'], h6: ['id'],
     td: ['style', 'colspan', 'rowspan', 'align'],
     th: ['style', 'colspan', 'rowspan', 'align'],
-    pre: ['class', 'data-lang'],
-    code: ['class'],
-    span: ['class'],
-    div: ['class'],
-    figure: ['class'],
-    section: ['class'],
-    li: ['id', 'class'],
-    sup: ['class', 'id'],
-    ol: ['start', 'class'],
-    hr: ['class'],
+    pre: ['data-lang'],
+    li: ['id'],
+    sup: ['id'],
+    ol: ['start'],
     abbr: ['title'],
     details: ['open'],
     input: ['type', 'checked', 'disabled'],
+  },
+  // class 只允许渲染器自身产生的取值，正文无法借用站点样式伪造页面元素（如全屏遮罩、提示条）
+  allowedClasses: {
+    a: ['h-anchor', 'footnote-backref'],
+    pre: ['code', 'mermaid-src'],
+    code: ['hljs', 'language-*'],
+    span: ['hljs-*', 'language-*'],
+    div: ['table-wrap'],
+    figure: ['diagram'],
+    section: ['footnotes'],
+    ol: ['footnotes-list'],
+    li: ['footnote-item'],
+    sup: ['footnote-ref'],
+    hr: ['footnotes-sep'],
   },
   allowedStyles: {
     td: { 'text-align': [/^(left|right|center)$/] },
@@ -123,6 +143,15 @@ const SANITIZE = {
   allowProtocolRelative: false,
   disallowedTagsMode: 'escape',
   transformTags: {
+    // id 只保留脚注产生的格式，其余一律去掉
+    a: (tagName, attribs) => {
+      const out = keepId(attribs, /^fnref\d+(?::\d+)?$/);
+      // 新窗口打开的链接一律加 noopener，防止被打开页面反向控制本页
+      if (out.target) { out.target = '_blank'; out.rel = 'noopener noreferrer'; }
+      return { tagName, attribs: out };
+    },
+    li: (tagName, attribs) => ({ tagName, attribs: keepId(attribs, /^fn\d+$/) }),
+    sup: (tagName, attribs) => ({ tagName, attribs: keepId(attribs, /^fnref\d+(?::\d+)?$/) }),
     img: (tagName, attribs) => ({ tagName, attribs: { ...attribs, loading: 'lazy' } }),
     input: (tagName, attribs) => ({ tagName, attribs: { type: 'checkbox', disabled: 'disabled', ...(attribs.checked !== undefined ? { checked: 'checked' } : {}) } }),
   },

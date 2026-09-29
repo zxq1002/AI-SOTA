@@ -1,4 +1,6 @@
 // 服务入口
+// 新建文件（数据库、备份、WAL）仅属主可读写
+process.umask(0o077);
 import { config } from './config.js';
 import { openDb } from './db.js';
 import { buildApp } from './app.js';
@@ -15,6 +17,8 @@ const rerendered = store.rerenderStale();
 if (rerendered) app.log.info(`已按新渲染规则重渲染 ${rerendered} 个版本`);
 if (!config.adminPassword && !db.getMeta('admin_password_hash')) app.log.warn('未配置 ADMIN_PASSWORD，后台无法登录');
 if (config.sessionSecretEphemeral) app.log.warn('未配置 SESSION_SECRET，重启后需要重新登录');
+if (process.env.NODE_ENV === 'production' && !config.publicUrl) app.log.warn('未配置 PUBLIC_URL：订阅与接口返回的链接将按请求主机生成，建议在 .env 中设置');
+if (process.env.NODE_ENV === 'production' && !config.secureCookies) app.log.warn('Cookie 未启用 Secure（HTTP 模式）：登录凭证以明文传输，仅建议内网临时使用');
 
 // 定时维护：每 10 分钟检查一次，按后台设置的备份策略到期才备份；每天清理一次过期待审稿
 let lastPurge = 0;
@@ -24,6 +28,10 @@ function maintenance() {
       lastPurge = Date.now();
       const purged = store.purgeExpiredDrafts(config.draftTtlDays);
       if (purged) app.log.info(`已清理 ${purged} 个过期待审稿`);
+      const sessions = store.purgeSessions(config.sessionIdleHours);
+      if (sessions) app.log.info(`已清理 ${sessions} 个过期会话`);
+      const audits = store.purgeAudit(config.auditRetentionDays);
+      if (audits) app.log.info(`已清理 ${audits} 条超过保留期的操作记录`);
     }
     if (config.dbPath !== ':memory:') {
       const file = store.backupIfDue(config.backupDir);

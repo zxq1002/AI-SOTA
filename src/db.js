@@ -136,6 +136,19 @@ const MIGRATIONS = [
   `
   ALTER TABLE report_groups ADD COLUMN primary_report_id INTEGER REFERENCES reports(id) ON DELETE SET NULL;
   `,
+  // v4：服务端会话（可吊销、空闲超时）
+  `
+  CREATE TABLE sessions (
+    id_hash TEXT PRIMARY KEY,              -- 会话 ID 的 SHA-256，Cookie 中只有签名后的原始 ID
+    user TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    ip TEXT,
+    user_agent TEXT
+  );
+  CREATE INDEX idx_sessions_expires ON sessions(expires_at);
+  `,
 ];
 
 export function openDb(path) {

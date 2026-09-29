@@ -21,7 +21,7 @@ CMD="deploy"
 SKIP_TESTS=false
 ASSUME_YES=false
 IMAGE=ai-report-site
-CADDY_IMAGE=caddy:2-alpine
+CADDY_IMAGE=caddy:2.11.4-alpine
 KEEP_IMAGES=3
 
 while [ $# -gt 0 ]; do
@@ -51,7 +51,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   val="${line#*=}"
   key="$(printf '%s' "$key" | tr -d '[:space:]')"
   case "$key" in
-    DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL) ;;
+    DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -68,6 +68,7 @@ SITE_TAGLINE="${SITE_TAGLINE:-}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-false}"
 DOCKER_MIRROR="${DOCKER_MIRROR:-}"
 CHECK_URL="${CHECK_URL:-}"
+ADMIN_ALLOWED_IPS="${ADMIN_ALLOWED_IPS:-}"
 
 if [ "$DOMAIN" = ":80" ] || [ "${DOMAIN#http://}" != "$DOMAIN" ]; then
   HTTPS=false; SITE_ADDRESS=":80"; PUBLIC_URL=""
@@ -82,6 +83,8 @@ if [ -n "$DEPLOY_PORT" ]; then SSH_OPTS+=(-p "$DEPLOY_PORT"); SCP_OPTS+=(-P "$DE
 if [ -n "${SSH_KEY:-}" ]; then SSH_OPTS+=(-i "${SSH_KEY/#\~/$HOME}"); SCP_OPTS+=(-i "${SSH_KEY/#\~/$HOME}"); fi
 rsh() { ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" "$@"; }
 rcp() { scp "${SCP_OPTS[@]}" "$1" "$DEPLOY_HOST:$2"; }
+# 敏感文件：以 umask 077 直接写入目标（不经过可被他人读取的中间状态）
+rcp_secret() { rsh "umask 077 && cat > '$2'" < "$1"; }
 
 # 远端 root 权限与 docker 调用方式
 SUDO=""
@@ -108,13 +111,16 @@ confirm() {
 render_caddyfile() {
   {
     echo "# 由 deploy.sh 生成，请勿手工修改"
-    if [ -n "$ACME_EMAIL" ]; then printf '{\n\temail %s\n}\n\n' "$ACME_EMAIL"; fi
+    # 全局选项：证书邮箱；读取超时防止慢速连接长期占用
+    printf '{\n'
+    if [ -n "$ACME_EMAIL" ]; then printf '\temail %s\n' "$ACME_EMAIL"; fi
+    printf '\tservers {\n\t\ttimeouts {\n\t\t\tread_header 10s\n\t\t\tread_body 120s\n\t\t\tidle 2m\n\t\t}\n\t}\n}\n\n'
     echo "$SITE_ADDRESS {"
     printf '\tencode zstd gzip\n'
     printf '\trequest_body {\n\t\tmax_size 25MB\n\t}\n'
     printf '\theader {\n'
     $HTTPS && printf '\t\tStrict-Transport-Security "max-age=31536000"\n'
-    printf '\t\t-Server\n\t}\n'
+    printf '\t\t-Server\n\t\tX-Content-Type-Options nosniff\n\t}\n'
     printf '\treverse_proxy app:3000\n'
     echo "}"
   }
@@ -254,7 +260,8 @@ cmd_deploy() {
   docker images "$IMAGE" --format '{{.Tag}}' | grep -E '^[0-9]{8}-' | sort -r | tail -n +3 | while read -r t; do docker rmi "$IMAGE:$t" >/dev/null 2>&1 || true; done
 
   step "准备部署目录 $DEPLOY_DIR"
-  rsh "$SUDO mkdir -p '$DEPLOY_DIR/data' && $SUDO chown -R 1000:1000 '$DEPLOY_DIR/data'"
+  # 数据目录只允许容器内的应用用户（uid 1000）访问
+  rsh "$SUDO mkdir -p '$DEPLOY_DIR/data' && $SUDO chown -R 1000:1000 '$DEPLOY_DIR/data' && $SUDO chmod 700 '$DEPLOY_DIR/data'"
   [ -n "$SUDO" ] && rsh "$SUDO chown \$(id -u):\$(id -g) '$DEPLOY_DIR'"
   local tmpc
   tmpc=$(mktemp)
@@ -265,8 +272,8 @@ cmd_deploy() {
   ok "已上传 docker-compose.yml 与 Caddyfile（站点地址 ${SITE_ADDRESS}）"
   # 本地配置（机构名等敏感关键词、内部标签词表）不入库，存在时随部署上传
   if [ -f "$ROOT/deploy/site.local.json" ]; then
-    rcp "$ROOT/deploy/site.local.json" "/tmp/site.local.json"
-    rsh "$SUDO mv /tmp/site.local.json '$DEPLOY_DIR/data/site.local.json' && $SUDO chown 1000:1000 '$DEPLOY_DIR/data/site.local.json' && $SUDO chmod 600 '$DEPLOY_DIR/data/site.local.json'"
+    rcp_secret "$ROOT/deploy/site.local.json" "$DEPLOY_DIR/.site.local.json.tmp"
+    rsh "$SUDO mv '$DEPLOY_DIR/.site.local.json.tmp' '$DEPLOY_DIR/data/site.local.json' && $SUDO chown 1000:1000 '$DEPLOY_DIR/data/site.local.json' && $SUDO chmod 600 '$DEPLOY_DIR/data/site.local.json'"
     ok "已上传本地配置 site.local.json"
   fi
 
@@ -290,10 +297,17 @@ PUBLISH_TOKEN=$publish_token
 SECURE_COOKIES=$HTTPS
 LOG_LEVEL=info
 EOF
-    rcp "$envf" "$DEPLOY_DIR/.env"
+    rcp_secret "$envf" "$DEPLOY_DIR/.env"
     rm -f "$envf"
     rsh "chmod 600 '$DEPLOY_DIR/.env'"
     ok "已生成 .env"
+  fi
+
+  # 后台来源白名单：配置了就同步到服务器 .env（只接受 IP、网段、逗号与空格）
+  if [ -n "$ADMIN_ALLOWED_IPS" ]; then
+    case "$ADMIN_ALLOWED_IPS" in *[!0-9A-Fa-f:.,/\ ]*) die "ADMIN_ALLOWED_IPS 只能包含 IP 地址或网段，用逗号分隔" ;; esac
+    rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^ADMIN_ALLOWED_IPS=' .env; echo 'ADMIN_ALLOWED_IPS=$ADMIN_ALLOWED_IPS'; } > .env.new && mv .env.new .env && chmod 600 .env"
+    ok "后台来源白名单：$ADMIN_ALLOWED_IPS"
   fi
 
   if rsh "$DOCKER ps --format '{{.Names}}' | grep -qx ai-report-site"; then
