@@ -2,6 +2,17 @@
 (function () {
   'use strict';
 
+  // 手机卡片布局：把表头文字写到每个单元格的 data-label
+  document.querySelectorAll('table.tbl').forEach(function (t) {
+    var heads = Array.prototype.map.call(t.querySelectorAll('thead th'), function (th) { return th.textContent.trim(); });
+    if (!heads.length) return;
+    t.querySelectorAll('tbody tr').forEach(function (tr) {
+      Array.prototype.forEach.call(tr.children, function (td, i) {
+        if (td.tagName === 'TD' && !td.hasAttribute('colspan') && heads[i] !== undefined) td.setAttribute('data-label', heads[i]);
+      });
+    });
+  });
+
   // 二次确认：第一次点击进入确认态，4 秒内再次点击才提交
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('button[data-confirm]');

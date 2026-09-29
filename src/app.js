@@ -117,7 +117,9 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
   const publicThrottle = createThrottle({ max: config.publicRatePerMin });
   const searchThrottle = createThrottle({ max: config.searchRatePerMin });
   const allowList = buildAllowList(config.adminAllowedIps);
-  const assetVer = computeAssetVersion();
+  // 静态资源版本号：生产环境启动时计算一次；开发环境每次请求重新计算，改完样式刷新即生效
+  let assetVer = computeAssetVersion();
+  const devAssets = process.env.NODE_ENV !== 'production';
   const startedAt = new Date().toISOString();
 
   const app = Fastify({
@@ -264,6 +266,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
 
   app.addHook('onRequest', async (req, reply) => {
     const url = req.url;
+    if (devAssets && !url.startsWith('/static/')) assetVer = computeAssetVersion();
     const isAdminArea = url.startsWith('/admin') || url.startsWith('/api/');
     // 后台与发布接口的来源白名单：不在名单内一律按不存在处理
     if (isAdminArea && allowList && !allowList.check(req.ip)) {

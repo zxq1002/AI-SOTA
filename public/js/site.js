@@ -270,6 +270,8 @@
 
   // 宽图不再整体缩小到栏宽（字会过小），保留至少 80% 原始宽度并允许横向滚动
   function fitDiagram(fig, svg) {
+    // 窄屏按栏宽缩放显示全貌，细节通过右上角放大查看
+    if (window.innerWidth < 720) return;
     var vb = (svg.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number);
     var w = vb.length === 4 ? vb[2] : 0;
     var avail = fig.clientWidth - 34;

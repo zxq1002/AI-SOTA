@@ -69,6 +69,7 @@ function entryRow(r, { q, snippet, attach = null, group = null, snippets = {} })
         <div class="meta">
           ${r.pinned ? html`<span class="pin">置顶</span>` : ''}
           <span class="cat" title="${catDesc(r.category)}">${isD ? triad() : ''}${catName(r.category)}</span>
+          ${r.cur_label ? html`<span class="meta-ver">${r.cur_label}</span>` : ''}
           <time class="meta-date" datetime="${r.cur_doc_date || r.published_at || r.created_at}">${date}</time>
           ${r.cur_words ? html`<span>${fmtWords(r.cur_words)}</span>` : ''}
           ${!attach && g ? html`<span class="grp-tag">关联分组：${g.title}</span>` : ''}
@@ -107,7 +108,7 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
   const hero = html`<section class="hero">
     <div class="wrap">
       <div>
-        <h1>${config.siteHeadline}</h1>
+        <h1>${config.siteHeadline.split(/(?<=[，,；;：:])/).map((seg) => html`<span class="hl-seg">${seg}</span>`)}</h1>
         <p class="lead">${config.siteTagline}</p>
         <ul class="legend" aria-label="讨论组的工作方式">
           ${GROUP.points.map((p) => html`<li style="--c:var(--${p.color})">${p.text} <b>${p.strong}</b></li>`)}
@@ -391,6 +392,7 @@ export function groupPage({ group, members, primaryId = null, isAdmin, assetVer 
         <h3>${r.title}</h3>
         ${r.summary ? html`<p class="summary">${r.summary}</p>` : ''}
         <div class="meta">
+          <span class="meta-part">第 ${r.group_order || i + 1} 篇</span>
           ${r.id === primaryId ? html`<span class="pin">主报告</span>` : ''}
           <span class="cat">${isConsensus(r.category) ? triad() : ''}${catName(r.category)}</span>
           ${r.cur_doc_date ? html`<span>${r.cur_doc_date}</span>` : ''}

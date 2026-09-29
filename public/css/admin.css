@@ -110,8 +110,10 @@ details.fold[open] > summary { margin-bottom: 12px; }
 @media (max-width: 860px) {
   .rule-row { grid-template-columns: 1fr; }
   .rule-row .ctrls { justify-content: flex-start; }
-  .rule-edit, .rule-edit-head { grid-template-columns: 1fr 1fr; }
+  .rule-edit, .rule-edit-head { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .rule-edit-head { display: none; }
+  .rule-edit > input, .rule-edit > select { width: 100%; min-width: 0; height: 38px; }
+  .rule-edit > .pattern, .rule-edit > div { grid-column: 1 / -1; }
 }
 
 /* 差异对比 */
@@ -136,10 +138,34 @@ details.fold[open] > summary { margin-bottom: 12px; }
 .muted { color: var(--muted); }
 code.inline { font-family: var(--font-mono); font-size: .85em; background: var(--code-bg); padding: .1em .35em; border-radius: 4px; }
 .tbl .row-actions { flex-wrap: nowrap; }
+/* 手机：表格改为逐行卡片，每个字段显示“列名 + 内容”（列名由 admin.js 从表头填入 data-label） */
 @media (max-width: 720px) {
   .hide-sm { display: none; }
-  .tbl { min-width: 720px; }
-  .tbl.hits { min-width: 820px; }
+  .tbl-wrap { overflow: visible; border: 0; background: transparent; }
+  .tbl, .tbl tbody, .tbl tr, .tbl td { display: block; width: 100%; }
+  .tbl thead { display: none; }
+  .tbl tr { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 6px 14px; margin-bottom: 10px; }
+  .tbl tbody tr:hover td { background: transparent; }
+  .tbl tr.is-current { border-color: var(--accent); }
+  .tbl tr.is-current td { background: transparent; }
+  .tbl td { position: relative; min-height: 2.4em; padding: 8px 0 8px 6.2em; border-bottom: 1px dashed var(--line); text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  .tbl td:last-child { border-bottom: 0; }
+  .tbl td::before { content: attr(data-label); position: absolute; left: 0; top: 8px; width: 5.6em; color: var(--muted); font-size: var(--fs-xs); line-height: 1.9; }
+  .tbl td:not([data-label]), .tbl td[data-label=""] { padding-left: 0; }
+  .tbl td:not([data-label])::before, .tbl td[data-label=""]::before { content: none; }
+  .tbl .num { text-align: left; }
+  .tbl .row-actions { flex-wrap: wrap; }
+  .hits .ctx { max-width: none; }
+}
+
+/* 触屏设备（手机、平板）：加大点按目标，不依赖屏幕宽度 */
+@media (pointer: coarse) {
+  .decide span { padding: 7px 12px; font-size: var(--fs-sm); }
+  .rule-bulk select { height: 36px; }
+  .btn.sm { height: 32px; padding: 0 12px; }
+  .check { min-height: 32px; }
+  .check input { width: 22px; height: 22px; }
+  .tbl .title-cell a { display: inline-block; padding: 5px 0; }
 }
 
 /* 报告类型 */

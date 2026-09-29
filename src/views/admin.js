@@ -797,7 +797,7 @@ export function groupEditPage({ group, members, candidates, primaryId = null, cs
     </form>` : html`<p class="muted" style="margin:0">分组里还没有报告。</p>`}
     <form class="form-actions" method="post" action="/admin/groups/${group.id}/add" style="margin-top:16px">
       ${csrfField(csrf)}
-      <select name="report_id" class="input" style="width:auto;min-width:320px;flex:1 1 320px" required aria-label="添加报告">
+      <select name="report_id" class="input" style="width:auto;min-width:0;flex:1 1 240px" required aria-label="添加报告">
         <option value="">选择要加入的报告</option>
         ${candidates.map((r) => html`<option value="${r.id}">${r.title}${r.group_id ? '（将从原分组移出）' : ''}</option>`)}
       </select>
