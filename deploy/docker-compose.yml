@@ -1,0 +1,43 @@
+# 由 deploy.sh 上传到服务器部署目录；镜像通过 docker save/load 传输，不依赖镜像仓库
+services:
+  app:
+    image: ai-report-site:latest
+    container_name: ai-report-site
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      PORT: "3000"
+      NODE_ENV: production
+      TRUST_PROXY: "true"
+    volumes:
+      - ./data:/data
+    expose:
+      - "3000"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: ai-report-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  caddy_data:
+  caddy_config:

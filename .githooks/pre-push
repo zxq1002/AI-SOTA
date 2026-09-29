@@ -1,0 +1,3 @@
+#!/bin/sh
+# 推送前再检查一次全部已跟踪文件
+exec node scripts/check-sensitive.mjs --all

@@ -1,0 +1,360 @@
+#!/usr/bin/env bash
+# AI 讨论组共识报告站点：一键部署到 ARM64 Linux 服务器
+#
+# 在本机（macOS / Linux，需 Docker）执行：
+#   ./deploy/deploy.sh                 构建并部署（首次部署会初始化服务器）
+#   ./deploy/deploy.sh rollback        回滚到上一个版本
+#   ./deploy/deploy.sh backup          在服务器上立即备份数据库，并下载到本地 backups/
+#   ./deploy/deploy.sh status          查看服务状态
+#   ./deploy/deploy.sh logs            查看最近日志
+#   ./deploy/deploy.sh reset-password  重置后台管理员密码
+#
+# 选项：
+#   --config <文件>   指定配置文件，默认 deploy/deploy.env
+#   --skip-tests      跳过本地测试
+#   --yes             不询问确认
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONFIG="$ROOT/deploy/deploy.env"
+CMD="deploy"
+SKIP_TESTS=false
+ASSUME_YES=false
+IMAGE=ai-report-site
+CADDY_IMAGE=caddy:2-alpine
+KEEP_IMAGES=3
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config) CONFIG="$2"; shift 2 ;;
+    --skip-tests) SKIP_TESTS=true; shift ;;
+    --yes|-y) ASSUME_YES=true; shift ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    deploy|rollback|backup|status|logs|reset-password) CMD="$1"; shift ;;
+    *) echo "未知参数：$1" >&2; exit 2 ;;
+  esac
+done
+
+# ---------- 输出 ----------
+if [ -t 1 ]; then B=$'\033[1m'; G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; C=$'\033[36m'; N=$'\033[0m'; else B=; G=; Y=; R=; C=; N=; fi
+step() { printf '\n%s==>%s %s%s%s\n' "$C" "$N" "$B" "$*" "$N"; }
+ok()   { printf '%s  ✓%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s  !%s %s\n' "$Y" "$N" "$*"; }
+die()  { printf '%s  ✗ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+
+# ---------- 配置 ----------
+[ -f "$CONFIG" ] || die "找不到配置文件 ${CONFIG}，请先执行：cp deploy/deploy.env.example deploy/deploy.env 并填写"
+# 逐行解析 KEY=VALUE（值可含空格，可用引号包裹），不执行任何命令
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in ''|\#*) continue ;; esac
+  key="${line%%=*}"
+  val="${line#*=}"
+  key="$(printf '%s' "$key" | tr -d '[:space:]')"
+  case "$key" in
+    DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL) ;;
+    *) warn "忽略未知配置项：$key"; continue ;;
+  esac
+  val="${val%$'\r'}"
+  case "$val" in \"*\") val="${val#\"}"; val="${val%\"}" ;; \'*\') val="${val#\'}"; val="${val%\'}" ;; esac
+  printf -v "$key" '%s' "$val"
+done < "$CONFIG"
+: "${DEPLOY_HOST:?请在 $CONFIG 中设置 DEPLOY_HOST}"
+: "${DOMAIN:?请在 $CONFIG 中设置 DOMAIN（暂无域名可填 :80）}"
+DEPLOY_PORT="${DEPLOY_PORT:-}"
+DEPLOY_DIR="${DEPLOY_DIR:-/opt/ai-report-site}"
+ACME_EMAIL="${ACME_EMAIL:-}"
+SITE_TITLE="${SITE_TITLE:-AI 讨论组共识报告}"
+SITE_TAGLINE="${SITE_TAGLINE:-}"
+INSTALL_DOCKER="${INSTALL_DOCKER:-false}"
+DOCKER_MIRROR="${DOCKER_MIRROR:-}"
+CHECK_URL="${CHECK_URL:-}"
+
+if [ "$DOMAIN" = ":80" ] || [ "${DOMAIN#http://}" != "$DOMAIN" ]; then
+  HTTPS=false; SITE_ADDRESS=":80"; PUBLIC_URL=""
+else
+  HTTPS=true; SITE_ADDRESS="$DOMAIN"; PUBLIC_URL="https://$DOMAIN"
+fi
+
+# 端口与私钥未配置时沿用 ~/.ssh/config
+SSH_OPTS=(-o ConnectTimeout=10 -o ServerAliveInterval=30 -o BatchMode=yes)
+SCP_OPTS=(-q -o BatchMode=yes)
+if [ -n "$DEPLOY_PORT" ]; then SSH_OPTS+=(-p "$DEPLOY_PORT"); SCP_OPTS+=(-P "$DEPLOY_PORT"); fi
+if [ -n "${SSH_KEY:-}" ]; then SSH_OPTS+=(-i "${SSH_KEY/#\~/$HOME}"); SCP_OPTS+=(-i "${SSH_KEY/#\~/$HOME}"); fi
+rsh() { ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" "$@"; }
+rcp() { scp "${SCP_OPTS[@]}" "$1" "$DEPLOY_HOST:$2"; }
+
+# 远端 root 权限与 docker 调用方式
+SUDO=""
+DOCKER="docker"
+detect_remote() {
+  rsh true 2>/dev/null || die "无法通过 SSH 连接 ${DEPLOY_HOST}${DEPLOY_PORT:+（端口 ${DEPLOY_PORT}）}，请确认已配置免密登录并接受过主机指纹"
+  if [ "$(rsh id -u)" != "0" ]; then
+    rsh sudo -n true 2>/dev/null && SUDO="sudo -n" || SUDO=""
+  fi
+  if rsh docker info >/dev/null 2>&1; then DOCKER="docker"
+  elif [ -n "$SUDO" ] && rsh "$SUDO docker info" >/dev/null 2>&1; then DOCKER="$SUDO docker"
+  else DOCKER=""; fi
+}
+
+compose() { rsh "cd '$DEPLOY_DIR' && $DOCKER compose $*"; }
+
+confirm() {
+  $ASSUME_YES && return 0
+  printf '%s [y/N] ' "$1"
+  read -r ans
+  [ "$ans" = "y" ] || [ "$ans" = "Y" ]
+}
+
+render_caddyfile() {
+  {
+    echo "# 由 deploy.sh 生成，请勿手工修改"
+    if [ -n "$ACME_EMAIL" ]; then printf '{\n\temail %s\n}\n\n' "$ACME_EMAIL"; fi
+    echo "$SITE_ADDRESS {"
+    printf '\tencode zstd gzip\n'
+    printf '\trequest_body {\n\t\tmax_size 25MB\n\t}\n'
+    printf '\theader {\n'
+    $HTTPS && printf '\t\tStrict-Transport-Security "max-age=31536000"\n'
+    printf '\t\t-Server\n\t}\n'
+    printf '\treverse_proxy app:3000\n'
+    echo "}"
+  }
+}
+
+# head 读够后 tr 会收到 SIGPIPE，在 pipefail 下需显式忽略
+gen_secret() { (set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c "${1:-32}"); }
+
+wait_healthy() {
+  local i status
+  for i in $(seq 1 40); do
+    status=$(rsh "$DOCKER inspect --format '{{.State.Health.Status}}' ai-report-site 2>/dev/null" || true)
+    [ "$status" = "healthy" ] && return 0
+    [ "$status" = "unhealthy" ] && return 1
+    sleep 3
+  done
+  return 1
+}
+
+# ============================================================
+# 各命令
+# ============================================================
+cmd_status() {
+  detect_remote
+  [ -n "$DOCKER" ] || die "服务器上没有可用的 Docker"
+  compose ps
+  echo
+  rsh "cat '$DEPLOY_DIR/releases' 2>/dev/null | tail -5" | sed 's/^/  已部署版本：/' || true
+}
+
+cmd_logs() {
+  detect_remote
+  compose logs --tail 200 app caddy
+}
+
+cmd_backup() {
+  detect_remote
+  step "在服务器上备份数据库"
+  local file
+  file=$(compose exec -T app node src/tasks.js backup | tail -1)
+  ok "服务器备份：$file"
+  mkdir -p "$ROOT/backups"
+  local name="${file##*/}"
+  rsh "$SUDO cat '$DEPLOY_DIR/data/backups/$name'" > "$ROOT/backups/$name"
+  ok "已下载到 backups/${name}（$(du -h "$ROOT/backups/$name" | cut -f1)）"
+}
+
+cmd_reset_password() {
+  detect_remote
+  local pw
+  pw=$(gen_secret 20)
+  compose exec -T app node src/tasks.js reset-password "$pw" >/dev/null
+  ok "管理员密码已重置为：${B}$pw${N}（所有已登录会话已失效，请登录后在“设置”中修改）"
+}
+
+cmd_rollback() {
+  detect_remote
+  local prev
+  prev=$(rsh "tail -2 '$DEPLOY_DIR/releases' 2>/dev/null | head -1" || true)
+  local cur
+  cur=$(rsh "tail -1 '$DEPLOY_DIR/releases' 2>/dev/null" || true)
+  [ -n "$prev" ] && [ "$prev" != "$cur" ] || die "没有可回滚的上一个版本"
+  confirm "将从 $cur 回滚到 ${prev}，确认？" || exit 1
+  step "回滚到 $prev"
+  compose exec -T app node src/tasks.js backup >/dev/null 2>&1 && ok "回滚前已备份数据库" || warn "回滚前备份失败，继续回滚"
+  rsh "$DOCKER tag $IMAGE:$prev $IMAGE:latest"
+  compose up -d --remove-orphans
+  wait_healthy && ok "已回滚到 $prev" || die "回滚后服务仍不健康，请执行 ./deploy/deploy.sh logs 排查"
+  rsh "echo '$prev' >> '$DEPLOY_DIR/releases'"
+}
+
+cmd_deploy() {
+  step "检查本机环境"
+  command -v docker >/dev/null || die "本机未安装 Docker"
+  docker buildx version >/dev/null 2>&1 || die "本机 Docker 缺少 buildx 插件"
+  ok "Docker $(docker version --format '{{.Client.Version}}')"
+
+  step "检查服务器 $DEPLOY_HOST"
+  detect_remote
+  local arch
+  arch=$(rsh uname -m)
+  case "$arch" in
+    aarch64|arm64) ok "架构 $arch" ;;
+    *) die "服务器架构为 ${arch}，本脚本构建的是 linux/arm64 镜像" ;;
+  esac
+  ok "系统 $(rsh "sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '\"'" || echo 未知)"
+  if [ "$(rsh id -u)" != "0" ] && [ -z "$SUDO" ]; then
+    warn "当前用户没有免密 sudo，将只能使用其有权限的目录与 Docker"
+  fi
+
+  if [ -z "$DOCKER" ]; then
+    if [ "$INSTALL_DOCKER" = "true" ]; then
+      [ "$(rsh id -u)" = "0" ] || [ -n "$SUDO" ] || die "安装 Docker 需要 root 或免密 sudo"
+      step "安装 Docker（get.docker.com${DOCKER_MIRROR:+，镜像源 $DOCKER_MIRROR}）"
+      rsh "curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && $SUDO sh /tmp/get-docker.sh ${DOCKER_MIRROR:+--mirror $DOCKER_MIRROR} >/tmp/get-docker.log 2>&1 && $SUDO systemctl enable --now docker >/dev/null 2>&1" \
+        || { rsh "tail -20 /tmp/get-docker.log" || true; die "Docker 安装失败（服务器日志 /tmp/get-docker.log）"; }
+      detect_remote
+      [ -n "$DOCKER" ] || die "Docker 安装后仍不可用"
+    else
+      die "服务器未安装 Docker（或当前用户无权使用）。可在配置中设置 INSTALL_DOCKER=true 自动安装"
+    fi
+  fi
+  rsh "$DOCKER compose version" >/dev/null 2>&1 || die "服务器缺少 docker compose v2 插件（apt install docker-compose-plugin）"
+  ok "Docker $(rsh "$DOCKER version --format '{{.Server.Version}}'")，compose $(rsh "$DOCKER compose version --short")"
+
+  local first=false
+  rsh "test -f '$DEPLOY_DIR/.env'" || first=true
+  $first && warn "首次部署：将初始化 $DEPLOY_DIR 并生成管理员密码"
+
+  if ! $SKIP_TESTS; then
+    step "运行本地测试"
+    (cd "$ROOT" && npm test >/tmp/ai-report-site-test.log 2>&1) || { tail -30 /tmp/ai-report-site-test.log; die "测试未通过，已中止部署（跳过测试可加 --skip-tests）"; }
+    ok "$(grep -E '^ℹ pass' /tmp/ai-report-site-test.log | sed 's/ℹ //')"
+  fi
+
+  local tag
+  tag="$(date +%Y%m%d-%H%M%S)"
+  if git -C "$ROOT" rev-parse --short HEAD >/dev/null 2>&1; then tag="$tag-$(git -C "$ROOT" rev-parse --short HEAD)"; fi
+
+  step "构建镜像 $IMAGE:${tag}（linux/arm64）"
+  docker buildx build --platform linux/arm64 -t "$IMAGE:$tag" --load "$ROOT" 2>&1 | tail -3
+  ok "镜像大小 $(docker image inspect "$IMAGE:$tag" --format '{{.Size}}' | awk '{printf "%.0f MB", $1/1024/1024}')"
+
+  step "传输镜像到服务器"
+  docker save "$IMAGE:$tag" | gzip -1 | rsh "gunzip | $DOCKER load" | tail -1
+  if ! rsh "$DOCKER image inspect $CADDY_IMAGE" >/dev/null 2>&1; then
+    if rsh "$DOCKER pull $CADDY_IMAGE" >/dev/null 2>&1; then
+      ok "服务器已拉取 $CADDY_IMAGE"
+    else
+      warn "服务器无法拉取 ${CADDY_IMAGE}，改为从本机传输"
+      docker pull --platform linux/arm64 "$CADDY_IMAGE" >/dev/null
+      docker save "$CADDY_IMAGE" | gzip -1 | rsh "gunzip | $DOCKER load" | tail -1
+    fi
+  fi
+  ok "镜像已就绪"
+  # 本机只保留最近两个构建，避免镜像堆积
+  docker images "$IMAGE" --format '{{.Tag}}' | grep -E '^[0-9]{8}-' | sort -r | tail -n +3 | while read -r t; do docker rmi "$IMAGE:$t" >/dev/null 2>&1 || true; done
+
+  step "准备部署目录 $DEPLOY_DIR"
+  rsh "$SUDO mkdir -p '$DEPLOY_DIR/data' && $SUDO chown -R 1000:1000 '$DEPLOY_DIR/data'"
+  [ -n "$SUDO" ] && rsh "$SUDO chown \$(id -u):\$(id -g) '$DEPLOY_DIR'"
+  local tmpc
+  tmpc=$(mktemp)
+  render_caddyfile > "$tmpc"
+  rcp "$ROOT/deploy/docker-compose.yml" "$DEPLOY_DIR/docker-compose.yml"
+  rcp "$tmpc" "$DEPLOY_DIR/Caddyfile"
+  rm -f "$tmpc"
+  ok "已上传 docker-compose.yml 与 Caddyfile（站点地址 ${SITE_ADDRESS}）"
+  # 本地配置（机构名等敏感关键词、内部标签词表）不入库，存在时随部署上传
+  if [ -f "$ROOT/deploy/site.local.json" ]; then
+    rcp "$ROOT/deploy/site.local.json" "/tmp/site.local.json"
+    rsh "$SUDO mv /tmp/site.local.json '$DEPLOY_DIR/data/site.local.json' && $SUDO chown 1000:1000 '$DEPLOY_DIR/data/site.local.json' && $SUDO chmod 600 '$DEPLOY_DIR/data/site.local.json'"
+    ok "已上传本地配置 site.local.json"
+  fi
+
+  local admin_pw="" publish_token=""
+  if $first; then
+    admin_pw=$(gen_secret 20)
+    publish_token="rs_$(gen_secret 40)"
+    local envf
+    envf=$(mktemp)
+    cat > "$envf" <<EOF
+# 站点运行配置（由 deploy.sh 首次部署时生成；修改后执行 docker compose up -d 生效）
+SITE_TITLE=$SITE_TITLE
+SITE_TAGLINE=$SITE_TAGLINE
+PUBLIC_URL=$PUBLIC_URL
+ADMIN_USER=admin
+# 初始管理员密码；在后台“设置”中修改后，以数据库中的新密码为准
+ADMIN_PASSWORD=$admin_pw
+SESSION_SECRET=$(gen_secret 64)
+# 引导发布令牌，供本地 publish.sh 使用；也可在后台“发布令牌”页另建并删除此行
+PUBLISH_TOKEN=$publish_token
+SECURE_COOKIES=$HTTPS
+LOG_LEVEL=info
+EOF
+    rcp "$envf" "$DEPLOY_DIR/.env"
+    rm -f "$envf"
+    rsh "chmod 600 '$DEPLOY_DIR/.env'"
+    ok "已生成 .env"
+  fi
+
+  if rsh "$DOCKER ps --format '{{.Names}}' | grep -qx ai-report-site"; then
+    step "升级前备份数据库"
+    compose exec -T app node src/tasks.js backup | tail -1 | sed 's/^/  /' || warn "备份失败，继续部署"
+  fi
+
+  step "启动服务"
+  local prev
+  prev=$(rsh "tail -1 '$DEPLOY_DIR/releases' 2>/dev/null" || true)
+  rsh "$DOCKER tag $IMAGE:$tag $IMAGE:latest"
+  compose up -d --remove-orphans 2>&1 | tail -4
+  if wait_healthy; then
+    rsh "echo '$tag' >> '$DEPLOY_DIR/releases'"
+    ok "服务健康"
+  else
+    warn "新版本健康检查未通过，最近日志："
+    compose logs --tail 40 app || true
+    if [ -n "$prev" ]; then
+      warn "自动回滚到 $prev"
+      rsh "$DOCKER tag $IMAGE:$prev $IMAGE:latest"
+      compose up -d --remove-orphans >/dev/null 2>&1
+      wait_healthy && die "已回滚到 ${prev}，新版本 $tag 部署失败" || die "回滚后仍不健康，请登录服务器排查"
+    fi
+    die "部署失败"
+  fi
+
+  step "清理旧镜像（保留最近 $KEEP_IMAGES 个）"
+  rsh "$DOCKER images $IMAGE --format '{{.Tag}}' | grep -v '^latest$' | sort -r | tail -n +$((KEEP_IMAGES + 1)) | xargs -r -I{} $DOCKER rmi $IMAGE:{}" >/dev/null 2>&1 || true
+  rsh "$DOCKER image prune -f" >/dev/null 2>&1 || true
+  ok "完成"
+
+  step "外部访问检查"
+  local url
+  if [ -n "$CHECK_URL" ]; then url="${CHECK_URL%/}"
+  elif $HTTPS; then url="https://$DOMAIN"; else url="http://$(echo "$DEPLOY_HOST" | sed 's/.*@//')"; fi
+  local code=""
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$url/healthz" || true)
+    [ "$code" = "200" ] && break
+    sleep 6
+  done
+  if [ "$code" = "200" ]; then ok "$url/healthz 可访问"
+  else warn "暂时无法从本机访问 ${url}（HTTP ${code:-无响应}）。请确认 DNS 已解析到服务器、安全组放行 80/443；首次申请证书可能需要一两分钟"; fi
+
+  printf '\n%s部署完成%s  版本 %s\n' "$G$B" "$N" "$tag"
+  printf '  站点      %s\n' "$url"
+  printf '  后台      %s/admin\n' "$url"
+  if $first; then
+    printf '\n%s首次部署生成的凭据（只显示这一次，请妥善保存）%s\n' "$Y$B" "$N"
+    printf '  管理员    admin / %s\n' "$admin_pw"
+    printf '  发布令牌  %s\n' "$publish_token"
+    printf '\n  配置本机发布命令：\n    ./cli/publish.sh login %s %s\n' "$url" "$publish_token"
+  fi
+}
+
+case "$CMD" in
+  deploy) cmd_deploy ;;
+  rollback) cmd_rollback ;;
+  backup) cmd_backup ;;
+  status) cmd_status ;;
+  logs) cmd_logs ;;
+  reset-password) cmd_reset_password ;;
+esac

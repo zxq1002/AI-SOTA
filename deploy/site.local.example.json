@@ -1,0 +1,10 @@
+{
+  "_说明": "复制为 deploy/site.local.json 后填写（该文件不入库）。部署时上传到服务器 data/site.local.json；本地开发放在 DATA_DIR/site.local.json。",
+  "keywordRules": [
+    { "name": "机构名：示例机构", "pattern": "示例机构", "replacement": "某机构" },
+    { "name": "机构名：EXAMPLE", "pattern": "EXAMPLE-ORG", "replacement": "ORG" }
+  ],
+  "tags": [
+    { "tag": "某内部平台", "pattern": "某内部平台|内部平台简称" }
+  ]
+}

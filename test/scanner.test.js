@@ -1,0 +1,74 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { compileRules, scan, applyDecisions, validatePattern } from '../src/lib/scanner.js';
+import { BUILTIN_RULES } from '../src/lib/rules-builtin.js';
+
+const builtin = compileRules(BUILTIN_RULES.map((r, i) => ({ id: i + 1, builtin_key: r.key, kind: 'builtin', name: r.name, action: r.action, enabled: 1 })));
+const keys = (text, rules = builtin, wl = []) => scan(text, rules, wl).hits.map((h) => h.ruleKey);
+const masked = (text, rules = builtin, wl = []) => { const r = scan(text, rules, wl); return applyDecisions(text, r.hits).content; };
+
+test('标准规则：个人信息', () => {
+  assert.equal(masked('电话 13812345678。'), '电话 138****5678。');
+  assert.equal(masked('+86 13812345678'), '+86 138****5678');
+  assert.equal(masked('身份证 11010519491231002X'), '身份证 110***********002X');
+  assert.deepEqual(keys('身份证 110105194912310021'), [], '校验位错误不计');
+  assert.equal(masked('卡 6222 0212 3456 7890 128'), '卡 6222***********0128');
+  assert.equal(masked('卡3 6225-8801-2345-6783 止'), '卡3 6225********6783 止');
+  assert.deepEqual(keys('编号 6222021234567890'), [], 'Luhn 不通过不计');
+  assert.equal(masked('mail zhangsan@corp.cn'), 'mail z***@corp.cn');
+  assert.deepEqual(keys('git@github.com:org/repo.git noreply@x.com a@example.com'), []);
+});
+
+test('标准规则：凭据', () => {
+  assert.equal(masked('AKIAIOSFODNN7EXAMPLE'), 'AKIA[已脱敏]');
+  // 伪造的令牌样例在运行时拼接，避免被代码托管平台的密钥扫描误报
+  const fakeGh = 'ghp' + '_' + 'abcdefghijklmnopqrstuvwxyz0123456789';
+  assert.equal(masked(fakeGh), 'ghp_[已脱敏]');
+  const fakeAnt = 'sk' + '-ant-' + 'abcdefghijklmnopqrstuvwxyz0123';
+  assert.equal(masked(`key ${fakeAnt}`), 'key sk-[已脱敏]');
+  assert.equal(masked('mysql://root:S3cret!@10.0.0.9:3306/db'), 'mysql://root:****@10.*.*.*:3306/db');
+  assert.equal(masked('-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----'), '[已脱敏:私钥]');
+  assert.equal(masked('password: Hunter2024!'), 'password: ******');
+  assert.equal(masked('密码：abc12345'), '密码：******');
+  // 占位符与代码标识符不计
+  assert.deepEqual(keys('token: ${TOKEN}\npassword: <your-password>\ntoken = ctx.Value\npassword=changeme'), []);
+  assert.deepEqual(keys('连接串示例 scheme://user:pass@host'), [], '文档中的占位口令不计');
+});
+
+test('IPv4 自动脱敏，只保留第一段；排除回环、网段、文档地址与路径中的版本号', () => {
+  const r = scan('10.1.2.3 127.0.0.1 10.0.0.0/8 192.0.2.10 0.0.0.0 999.1.1.1 docs/1.0.0.2/x v1.2.3.4', builtin).hits;
+  assert.deepEqual(r.map((h) => h.text), ['10.1.2.3']);
+  assert.equal(r[0].action, 'mask');
+  assert.equal(masked('连接 10.66.20.31:35548 与 52.40.18.7'), '连接 10.*.*.*:35548 与 52.*.*.*');
+  assert.equal(masked('http://10.20.30.40/api'), 'http://10.*.*.*/api', 'URL 主机位置仍计入');
+});
+
+test('自定义关键词、正则与白名单', () => {
+  const rules = compileRules([
+    { id: 101, kind: 'keyword', name: '公司名', pattern: 'ACME银行', ignore_case: 1, action: 'mask', replacement: '某银行', enabled: 1 },
+    { id: 102, kind: 'regex', name: '工号', pattern: 'EMP\\d{6}', ignore_case: 0, action: 'block', replacement: '', enabled: 1 },
+    { id: 103, kind: 'keyword', name: '停用', pattern: '不生效', ignore_case: 1, action: 'mask', replacement: '', enabled: 0 },
+  ]);
+  const text = 'acme银行 员工 EMP123456 与 emp654321，不生效';
+  const r = scan(text, rules);
+  assert.deepEqual(r.hits.map((h) => h.ruleKey), ['custom:101', 'custom:102']);
+  assert.equal(applyDecisions(text, r.hits).content, '某银行 员工 *** 与 emp654321，不生效');
+  // 白名单覆盖的位置不命中
+  assert.deepEqual(scan('联系 service@corp.cn', builtin, ['service@corp.cn']).hits, []);
+  // 人工决定保留
+  const h = scan('电话 13812345678', builtin).hits;
+  assert.equal(applyDecisions('电话 13812345678', h, { [h[0].fp]: 'keep' }).content, '电话 13812345678');
+});
+
+test('重叠命中只保留一个，替换不重复', () => {
+  const t = 'mysql://admin:13812345678@db';
+  const r = scan(t, builtin);
+  assert.equal(r.hits.length, 1);
+  assert.equal(applyDecisions(t, r.hits).content, 'mysql://admin:****@db');
+});
+
+test('正则校验', () => {
+  assert.match(validatePattern('regex', '('), /正则语法错误/);
+  assert.match(validatePattern('regex', 'a*'), /空字符串/);
+  assert.equal(validatePattern('keyword', 'abc'), null);
+});

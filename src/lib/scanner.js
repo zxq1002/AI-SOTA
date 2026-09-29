@@ -1,0 +1,199 @@
+// 敏感信息检测与脱敏
+import { createHash } from 'node:crypto';
+import { BUILTIN_BY_KEY } from './rules-builtin.js';
+
+const MAX_HITS = 5000;
+export const ACTIONS = ['mask', 'block', 'warn'];
+export const ACTION_LABEL = { mask: '自动脱敏', block: '人工确认', warn: '仅提示' };
+
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// 校验自定义正则，返回错误信息或 null
+export function validatePattern(kind, pattern) {
+  if (!pattern || !String(pattern).trim()) return '规则内容不能为空';
+  if (String(pattern).length > 500) return '规则内容不能超过 500 个字符';
+  if (kind === 'regex') {
+    try {
+      const re = new RegExp(pattern, 'g');
+      if (re.test('')) return '正则会匹配空字符串，请收紧表达式';
+    } catch (e) {
+      return '正则语法错误：' + e.message;
+    }
+  }
+  return null;
+}
+
+/**
+ * 把数据库规则行编译成可执行规则
+ * row: { id, builtin_key, kind, name, pattern, ignore_case, action, replacement, enabled }
+ */
+export function compileRules(rows) {
+  const out = [];
+  for (const row of rows) {
+    if (!row.enabled) continue;
+    if (row.kind === 'builtin') {
+      const def = BUILTIN_BY_KEY[row.builtin_key];
+      if (!def) continue;
+      out.push({
+        id: row.id, key: row.builtin_key, name: row.name || def.name, action: row.action || def.action,
+        re: def.re, validate: def.validate, span: def.span, replace: def.replace,
+      });
+      continue;
+    }
+    if (validatePattern(row.kind, row.pattern)) continue;
+    const flags = 'g' + (row.ignore_case ? 'i' : '') + 'u';
+    let re;
+    try {
+      re = row.kind === 'keyword' ? new RegExp(escapeRegex(row.pattern), flags) : new RegExp(row.pattern, flags);
+    } catch {
+      continue;
+    }
+    const rep = row.replacement ?? '';
+    out.push({
+      id: row.id, key: `custom:${row.id}`, name: row.name, action: row.action,
+      re, replace: () => (rep === '' ? '***' : rep),
+    });
+  }
+  return out;
+}
+
+function lineIndex(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) starts.push(i + 1);
+  return (pos) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= pos) lo = mid; else hi = mid - 1;
+    }
+    return { line: lo + 1, col: pos - starts[lo] + 1 };
+  };
+}
+
+// 白名单：原文中白名单词出现的区间内的命中一律忽略
+function whitelistSpans(text, whitelist) {
+  const spans = [];
+  const lower = text.toLowerCase();
+  for (const w of whitelist) {
+    const v = String(w || '').toLowerCase();
+    if (!v) continue;
+    let i = lower.indexOf(v);
+    while (i !== -1) {
+      spans.push([i, i + v.length]);
+      i = lower.indexOf(v, i + Math.max(1, v.length));
+    }
+  }
+  return spans;
+}
+
+const PRIORITY = { mask: 3, block: 2, warn: 1 };
+
+function fingerprint(key, start, text) {
+  return `${key}:${start}:${createHash('sha1').update(text).digest('hex').slice(0, 10)}`;
+}
+
+function oneLine(s) {
+  return s.replace(/\s+/g, ' ');
+}
+
+/**
+ * 扫描文本，返回命中列表（已去重叠、按位置排序）
+ */
+export function scan(text, rules, whitelist = []) {
+  const src = String(text || '');
+  const wl = whitelistSpans(src, whitelist);
+  const inWhitelist = (s, e) => wl.some(([a, b]) => s >= a && e <= b);
+  const candidates = [];
+  let truncated = false;
+
+  for (const rule of rules) {
+    const re = new RegExp(rule.re.source, rule.re.flags.includes('g') ? rule.re.flags : rule.re.flags + 'g');
+    let m;
+    let guard = 0;
+    while ((m = re.exec(src)) !== null) {
+      if (m[0] === '') { re.lastIndex++; continue; }
+      if (++guard > MAX_HITS) { truncated = true; break; }
+      const groups = [...m];
+      // 校验失败时从下一个字符重试，避免较长的误匹配吞掉紧随其后的真实命中
+      if (rule.validate && !rule.validate(m[0], groups)) { re.lastIndex = m.index + 1; continue; }
+      const [start, end] = rule.span ? rule.span(m[0], groups, m.index) : [m.index, m.index + m[0].length];
+      const matched = src.slice(start, end);
+      if (inWhitelist(start, end)) continue;
+      candidates.push({
+        ruleId: rule.id, ruleKey: rule.key, ruleName: rule.name, action: rule.action,
+        start, end, text: matched, replacement: rule.replace(m[0], groups),
+      });
+    }
+  }
+
+  // 重叠消解：位置靠前优先；同位置时处置更严格、跨度更长的优先
+  candidates.sort((a, b) => a.start - b.start || PRIORITY[b.action] - PRIORITY[a.action] || (b.end - b.start) - (a.end - a.start));
+  const kept = [];
+  let lastEnd = -1;
+  for (const c of candidates) {
+    if (c.start < lastEnd) {
+      // 与已保留命中重叠：若当前更严格且完全覆盖前者，则替换
+      const prev = kept[kept.length - 1];
+      if (prev && PRIORITY[c.action] > PRIORITY[prev.action] && c.start <= prev.start && c.end >= prev.end) {
+        kept[kept.length - 1] = c;
+        lastEnd = c.end;
+      }
+      continue;
+    }
+    kept.push(c);
+    lastEnd = c.end;
+  }
+
+  const pos = lineIndex(src);
+  return {
+    truncated,
+    hits: kept.map((h, i) => {
+      const { line, col } = pos(h.start);
+      return {
+        ...h,
+        idx: i,
+        fp: fingerprint(h.ruleKey, h.start, h.text),
+        line,
+        col,
+        before: oneLine(src.slice(Math.max(0, h.start - 36), h.start)),
+        after: oneLine(src.slice(h.end, h.end + 36)),
+      };
+    }),
+  };
+}
+
+// 命中的默认处置：mask/block 默认脱敏，warn 默认保留
+export function defaultDecision(hit) {
+  return hit.action === 'warn' ? 'keep' : 'mask';
+}
+
+/**
+ * 按处置决定生成脱敏后文本
+ * decisions: { [fp]: 'mask' | 'keep' }，未给出的按默认处置
+ */
+export function applyDecisions(text, hits, decisions = {}) {
+  const src = String(text || '');
+  const toMask = hits.filter((h) => (decisions[h.fp] || defaultDecision(h)) === 'mask');
+  let out = '';
+  let cursor = 0;
+  for (const h of [...toMask].sort((a, b) => a.start - b.start)) {
+    if (h.start < cursor) continue;
+    out += src.slice(cursor, h.start) + h.replacement;
+    cursor = h.end;
+  }
+  out += src.slice(cursor);
+  return { content: out, masked: toMask.length };
+}
+
+export function summarize(hits) {
+  const byRule = {};
+  const byAction = { mask: 0, block: 0, warn: 0 };
+  for (const h of hits) {
+    byRule[h.ruleName] = (byRule[h.ruleName] || 0) + 1;
+    byAction[h.action] = (byAction[h.action] || 0) + 1;
+  }
+  return { total: hits.length, byRule, byAction };
+}

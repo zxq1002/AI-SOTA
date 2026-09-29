@@ -1,0 +1,996 @@
+// 业务核心：报告、版本、待审稿、脱敏规则、白名单、令牌、审计
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, readdirSync, rmSync, statSync, statfsSync } from 'node:fs';
+import { join } from 'node:path';
+import { now } from '../db.js';
+import { BUILTIN_RULES } from '../lib/rules-builtin.js';
+import { compileRules, scan, applyDecisions, summarize, validatePattern, ACTIONS } from '../lib/scanner.js';
+import { extractMeta, slugify, suggestTags } from '../lib/meta.js';
+import { renderMarkdown, RENDER_REV } from '../lib/markdown.js';
+import { sha256, hashPassword, newToken } from '../lib/auth.js';
+import { setCategories, categories, getCategory, normCategory, fallbackCategory, KEY_RE } from '../lib/categories.js';
+
+export class UserError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// 报告类型由数据库维护，见 lib/categories.js
+export { normCategory } from '../lib/categories.js';
+export const STATUS_LABEL = { draft: '未上架', published: '已上架', unpublished: '已下架' };
+
+export function normTags(v) {
+  const list = Array.isArray(v) ? v : String(v || '').split(/[,，、\n]/);
+  return [...new Set(list.map((s) => String(s).trim()).filter(Boolean).map((s) => s.slice(0, 24)))].slice(0, 12).join(',');
+}
+
+function likeEscape(s) {
+  return String(s).replace(/[\\%_]/g, (c) => '\\' + c);
+}
+
+/**
+ * @param {object} db
+ * @param {object} [opts]
+ * @param {object} [opts.localConfig] 本地配置（不入库）：{ keywordRules: [{name, pattern, replacement, action}], tags: [{tag, pattern}] }
+ */
+export function createStore(db, { localConfig = {} } = {}) {
+  const extraTags = Array.isArray(localConfig.tags) ? localConfig.tags : [];
+  let compiledCache = null;
+  const invalidateRules = () => { compiledCache = null; };
+
+  // ---------- 报告类型 ----------
+  function loadCategories() {
+    setCategories(db.all('SELECT * FROM categories'));
+  }
+
+  function listCategories() {
+    const counts = Object.fromEntries(db.all('SELECT category, COUNT(*) AS n FROM reports GROUP BY category').map((r) => [r.category, r.n]));
+    return categories().map((c) => ({ ...c, reports: counts[c.key] || 0 }));
+  }
+
+  function saveCategory(input, actor) {
+    const key = String(input.key || '').trim().toLowerCase();
+    const existing = getCategory(key);
+    const name = String(input.name || '').trim().slice(0, 20);
+    if (!name) throw new UserError('类型名称不能为空');
+    const dup = db.get('SELECT key FROM categories WHERE name = :name AND key != :key', { name, key });
+    if (dup) throw new UserError(`已存在名为“${name}”的类型`);
+    const row = {
+      key, name,
+      description: String(input.description || '').trim().slice(0, 300),
+      style: input.style === 'consensus' ? 'consensus' : 'default',
+      sort: Number.isFinite(Number(input.sort)) ? Math.trunc(Number(input.sort)) : 0,
+      t: now(),
+    };
+    if (input.isNew) {
+      if (!KEY_RE.test(key)) throw new UserError('标识须以小写字母开头，只含小写字母、数字和短横线，2–32 个字符');
+      if (existing || key === 'research') throw new UserError(`标识“${key}”已被使用`);
+      db.run(`INSERT INTO categories(key, name, description, style, sort, system, created_at, updated_at)
+              VALUES(:key, :name, :description, :style, :sort, 0, :t, :t)`, row);
+      audit(actor, 'category.create', key, { name });
+    } else {
+      if (!existing) throw new UserError('类型不存在', 404);
+      db.run('UPDATE categories SET name = :name, description = :description, style = :style, sort = :sort, updated_at = :t WHERE key = :key', row);
+      audit(actor, 'category.update', key, { name });
+    }
+    loadCategories();
+  }
+
+  function deleteCategory(key, actor) {
+    const c = getCategory(key);
+    if (!c) throw new UserError('类型不存在', 404);
+    if (c.system) throw new UserError(`“${c.name}”是系统类型，发布命令依赖它，不能删除`);
+    const n = db.get('SELECT COUNT(*) AS n FROM reports WHERE category = :key', { key }).n;
+    if (n) throw new UserError(`“${c.name}”下还有 ${n} 篇报告，请先把它们改到其他类型`);
+    db.run('DELETE FROM categories WHERE key = :key', { key });
+    audit(actor, 'category.delete', key, { name: c.name });
+    loadCategories();
+  }
+
+  // ---------- 关联分组 ----------
+  function listGroups() {
+    return db.all(`SELECT g.*, (SELECT COUNT(*) FROM reports r WHERE r.group_id = g.id) AS members
+      FROM report_groups g ORDER BY g.updated_at DESC`);
+  }
+
+  function getGroup(idOrSlug) {
+    const g = typeof idOrSlug === 'number' || /^\d+$/.test(String(idOrSlug))
+      ? db.get('SELECT * FROM report_groups WHERE id = :id', { id: Number(idOrSlug) })
+      : db.get('SELECT * FROM report_groups WHERE slug = :slug', { slug: String(idOrSlug) });
+    return g || null;
+  }
+
+  // 组内报告按 group_order 排序；publicOnly 时只含读者可见的
+  function groupMembers(groupId, { publicOnly = false } = {}) {
+    return db.all(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+      WHERE r.group_id = :id ${publicOnly ? "AND r.status = 'published' AND r.visibility = 'public'" : ''}
+      ORDER BY r.group_order, r.id`, { id: Number(groupId) });
+  }
+
+  function saveGroup(input, actor) {
+    const title = String(input.title || '').trim().slice(0, 80);
+    if (!title) throw new UserError('分组名称不能为空');
+    const description = String(input.description || '').trim().slice(0, 400);
+    const t = now();
+    if (input.id) {
+      const g = getGroup(Number(input.id));
+      if (!g) throw new UserError('分组不存在', 404);
+      let slug = g.slug;
+      if (input.slug !== undefined && String(input.slug).trim() && slugify(input.slug) !== g.slug) {
+        slug = slugify(input.slug);
+        const hit = db.get('SELECT id FROM report_groups WHERE slug = :slug AND id != :id', { slug, id: g.id });
+        if (hit) throw new UserError(`分组标识“${slug}”已被使用`);
+      }
+      db.run('UPDATE report_groups SET title = :title, description = :description, slug = :slug, updated_at = :t WHERE id = :id', { title, description, slug, t, id: g.id });
+      audit(actor, 'group.update', slug, { title });
+      return g.id;
+    }
+    let slug = slugify(input.slug || title);
+    for (let n = 2; db.get('SELECT id FROM report_groups WHERE slug = :slug', { slug }); n++) slug = `${slugify(input.slug || title)}-${n}`;
+    const id = Number(db.run('INSERT INTO report_groups(slug, title, description, created_at, updated_at) VALUES(:slug, :title, :description, :t, :t)',
+      { slug, title, description, t }).lastInsertRowid);
+    audit(actor, 'group.create', slug, { title });
+    return id;
+  }
+
+  function deleteGroup(id, actor) {
+    const g = getGroup(Number(id));
+    if (!g) throw new UserError('分组不存在', 404);
+    db.tx(() => {
+      db.run('UPDATE reports SET group_id = NULL, group_order = 0 WHERE group_id = :id', { id: g.id });
+      db.run('DELETE FROM report_groups WHERE id = :id', { id: g.id });
+    });
+    audit(actor, 'group.delete', g.slug, { title: g.title });
+  }
+
+  // 设置报告所属分组；order 缺省时排到组内最后
+  function setReportGroup(reportId, groupId, order, actor) {
+    const r = db.get('SELECT id, slug, group_id FROM reports WHERE id = :id', { id: Number(reportId) });
+    if (!r) throw new UserError('报告不存在', 404);
+    if (r.group_id && Number(groupId || 0) !== r.group_id) {
+      db.run('UPDATE report_groups SET primary_report_id = NULL WHERE id = :g AND primary_report_id = :rid', { g: r.group_id, rid: r.id });
+    }
+    if (!groupId) {
+      db.run('UPDATE reports SET group_id = NULL, group_order = 0 WHERE id = :id', { id: r.id });
+      if (r.group_id) audit(actor, 'group.remove', r.slug);
+      return;
+    }
+    const g = getGroup(Number(groupId));
+    if (!g) throw new UserError('分组不存在', 404);
+    let ord = Number(order);
+    if (!Number.isFinite(ord) || ord <= 0) {
+      ord = r.group_id === g.id
+        ? db.get('SELECT group_order AS o FROM reports WHERE id = :id', { id: r.id }).o
+        : (db.get('SELECT MAX(group_order) AS m FROM reports WHERE group_id = :g', { g: g.id }).m || 0) + 1;
+    }
+    db.run('UPDATE reports SET group_id = :g, group_order = :o WHERE id = :id', { g: g.id, o: Math.trunc(ord), id: r.id });
+    db.run('UPDATE report_groups SET updated_at = :t WHERE id = :g', { t: now(), g: g.id });
+    audit(actor, 'group.assign', r.slug, { group: g.slug, order: Math.trunc(ord) });
+  }
+
+  // 批量保存组内顺序：orders = { reportId: order }
+  function reorderGroup(groupId, orders, actor, primaryId) {
+    const g = getGroup(Number(groupId));
+    if (!g) throw new UserError('分组不存在', 404);
+    db.tx(() => {
+      for (const [rid, o] of Object.entries(orders)) {
+        db.run('UPDATE reports SET group_order = :o WHERE id = :id AND group_id = :g', { o: Math.trunc(Number(o) || 0), id: Number(rid), g: g.id });
+      }
+      db.run('UPDATE report_groups SET updated_at = :t WHERE id = :g', { t: now(), g: g.id });
+      if (primaryId !== undefined) setGroupPrimary(g.id, primaryId, actor);
+    });
+    audit(actor, 'group.reorder', g.slug);
+  }
+
+  // 指定分组主报告；传空则恢复默认（组内顺序第一篇）
+  function setGroupPrimary(groupId, reportId, actor) {
+    const g = getGroup(Number(groupId));
+    if (!g) throw new UserError('分组不存在', 404);
+    let rid = reportId ? Number(reportId) : null;
+    if (rid && !db.get('SELECT id FROM reports WHERE id = :id AND group_id = :g', { id: rid, g: g.id })) {
+      throw new UserError('主报告必须是组内的报告');
+    }
+    if ((g.primary_report_id || null) === rid) return;
+    db.run('UPDATE report_groups SET primary_report_id = :rid, updated_at = :t WHERE id = :g', { rid, t: now(), g: g.id });
+    audit(actor, 'group.primary', g.slug, { report: rid });
+  }
+
+  // 实际生效的主报告：指定的主报告在候选中则用它，否则取组内顺序第一篇
+  function pickPrimary(group, members) {
+    return members.find((m) => m.id === group.primary_report_id)
+      || [...members].sort((a, b) => a.group_order - b.group_order || a.id - b.id)[0];
+  }
+
+  // ---------- 备份策略 ----------
+  const BACKUP_DEFAULTS = { enabled: 1, intervalHours: 24, keepCount: 14, keepDays: 30, maxMB: 1024 };
+  function backupPolicy() {
+    const raw = db.getMeta('backup_policy');
+    let p = {};
+    try { p = raw ? JSON.parse(raw) : {}; } catch { p = {}; }
+    return { ...BACKUP_DEFAULTS, ...p };
+  }
+
+  function saveBackupPolicy(input, actor) {
+    const int = (v, min, max, d) => { const n = Math.trunc(Number(v)); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d; };
+    const p = {
+      enabled: input.enabled ? 1 : 0,
+      intervalHours: int(input.intervalHours, 1, 24 * 30, BACKUP_DEFAULTS.intervalHours),
+      keepCount: int(input.keepCount, 0, 1000, BACKUP_DEFAULTS.keepCount),
+      keepDays: int(input.keepDays, 0, 3650, BACKUP_DEFAULTS.keepDays),
+      maxMB: int(input.maxMB, 0, 1024 * 1024, BACKUP_DEFAULTS.maxMB),
+    };
+    db.setMeta('backup_policy', JSON.stringify(p));
+    audit(actor, 'backup.policy', '', p);
+    return p;
+  }
+
+  const BACKUP_RE = /^site-\d{8}-\d{6}\.db$/;
+  function listBackupFiles(dir) {
+    let names = [];
+    try { names = readdirSync(dir).filter((f) => BACKUP_RE.test(f)); } catch { return []; }
+    return names.map((name) => {
+      const st = statSync(join(dir, name));
+      return { name, size: st.size, mtime: st.mtimeMs };
+    }).sort((a, b) => b.name.localeCompare(a.name));
+  }
+
+  // 按策略清理：始终保留最新一份；超出数量、超过天数、总量超过上限的从最旧开始删除
+  function pruneBackups(dir, policy = backupPolicy()) {
+    const files = listBackupFiles(dir);
+    const removed = [];
+    const keep = files.slice(0, 1);
+    const rest = files.slice(1);
+    const cutoff = Date.now() - policy.keepDays * 86400000;
+    let total = files.reduce((n, f) => n + f.size, 0);
+    const limit = policy.maxMB * 1024 * 1024;
+    for (let i = rest.length - 1; i >= 0; i--) {
+      const f = rest[i];
+      const overCount = policy.keepCount > 0 && keep.length + i + 1 > policy.keepCount;
+      const tooOld = policy.keepDays > 0 && f.mtime < cutoff;
+      const overSize = policy.maxMB > 0 && total > limit;
+      if (overCount || tooOld || overSize) {
+        rmSync(join(dir, f.name), { force: true });
+        total -= f.size;
+        removed.push(f.name);
+      }
+    }
+    return removed;
+  }
+
+  function backupStatus(dir) {
+    const files = listBackupFiles(dir);
+    let disk = null;
+    try {
+      const fs = statfsSync(files.length ? dir : join(dir, '..'));
+      disk = { free: fs.bavail * fs.bsize, total: fs.blocks * fs.bsize };
+    } catch { disk = null; }
+    const policy = backupPolicy();
+    const last = files[0] ? files[0].mtime : null;
+    return {
+      policy, files, disk,
+      totalSize: files.reduce((n, f) => n + f.size, 0),
+      last,
+      next: policy.enabled ? (last ? last + policy.intervalHours * 3600000 : Date.now()) : null,
+    };
+  }
+
+  // 定时任务调用：到期才备份
+  function backupIfDue(dir) {
+    const st = backupStatus(dir);
+    if (!st.policy.enabled) return null;
+    if (st.last && Date.now() - st.last < st.policy.intervalHours * 3600000) return null;
+    return backup(dir);
+  }
+
+  // ---------- 审计 ----------
+  function audit(actor, action, target = '', detail = '') {
+    db.run('INSERT INTO audit(at, actor, action, target, detail) VALUES(:at, :actor, :action, :target, :detail)', {
+      at: now(), actor: actor || 'system', action, target: String(target || ''),
+      detail: typeof detail === 'string' ? detail : JSON.stringify(detail),
+    });
+  }
+
+  function listAudit(limit = 200) {
+    return db.all('SELECT * FROM audit ORDER BY id DESC LIMIT :limit', { limit });
+  }
+
+  // ---------- 规则 ----------
+  function seedBuiltinRules() {
+    const t = now();
+    for (const r of BUILTIN_RULES) {
+      db.run(`INSERT INTO rules(builtin_key, kind, name, action, enabled, note, created_at, updated_at)
+              VALUES(:key, 'builtin', :name, :action, 1, :note, :t, :t)
+              ON CONFLICT(builtin_key) DO UPDATE SET name = excluded.name, note = excluded.note`,
+      { key: r.key, name: r.name, action: r.action, note: r.note || '', t });
+    }
+  }
+
+  // 一次性升级：每项只执行一次（记录在 meta），之后管理员的修改与删除都会被保留
+  function seedDefaults() {
+    const t = now();
+    if (!db.getMeta('seed_ipv4_mask')) {
+      // 仍为旧默认值“仅提示”的改为自动脱敏；管理员改过的保持不变
+      db.run("UPDATE rules SET action = 'mask', updated_at = :t WHERE builtin_key = 'ipv4' AND action = 'warn'", { t });
+      db.setMeta('seed_ipv4_mask', t);
+    }
+    // 本地配置中的关键词规则：每条只写入一次（记录在 meta），之后管理员修改或删除都会保留
+    const rules = Array.isArray(localConfig.keywordRules) ? localConfig.keywordRules : [];
+    let seeded = [];
+    try { seeded = JSON.parse(db.getMeta('seeded_keywords') || '[]'); } catch { seeded = []; }
+    let changed = false;
+    for (const k of rules) {
+      const pattern = String(k.pattern || '').trim();
+      if (!pattern || seeded.includes(pattern.toLowerCase())) continue;
+      const exists = db.get("SELECT id FROM rules WHERE kind = 'keyword' AND lower(pattern) = lower(:p)", { p: pattern });
+      if (!exists) {
+        db.run(`INSERT INTO rules(kind, name, pattern, ignore_case, action, replacement, enabled, note, created_at, updated_at)
+                VALUES('keyword', :name, :pattern, 1, :action, :rep, 1, '本地配置', :t, :t)`, {
+          name: String(k.name || `关键词：${pattern}`).slice(0, 60), pattern,
+          action: ACTIONS.includes(k.action) ? k.action : 'mask', rep: String(k.replacement ?? '').slice(0, 60), t,
+        });
+      }
+      seeded.push(pattern.toLowerCase());
+      changed = true;
+    }
+    if (changed) db.setMeta('seeded_keywords', JSON.stringify(seeded));
+  }
+
+  function listRules() {
+    return db.all("SELECT * FROM rules ORDER BY CASE kind WHEN 'builtin' THEN 0 ELSE 1 END, id");
+  }
+
+  function listWhitelist() {
+    return db.all('SELECT * FROM whitelist ORDER BY id DESC');
+  }
+
+  function ruleContext() {
+    if (!compiledCache) {
+      compiledCache = {
+        rules: compileRules(listRules()),
+        whitelist: listWhitelist().map((w) => w.value),
+      };
+    }
+    return compiledCache;
+  }
+
+  function scanText(text) {
+    const { rules, whitelist } = ruleContext();
+    const r = scan(text, rules, whitelist);
+    return { ...r, summary: summarize(r.hits) };
+  }
+
+  // 标题、摘要、标签等元数据不经过正文审核界面，按默认处置（脱敏/人工确认项替换，提示项保留）直接脱敏
+  function maskText(text) {
+    const src = String(text ?? '');
+    if (!src) return src;
+    const r = scanText(src);
+    return r.hits.length ? applyDecisions(src, r.hits, {}).content : src;
+  }
+
+  function saveRule(input, actor) {
+    const id = input.id ? Number(input.id) : null;
+    const existing = id ? db.get('SELECT * FROM rules WHERE id = :id', { id }) : null;
+    if (id && !existing) throw new UserError('规则不存在', 404);
+    const action = ACTIONS.includes(input.action) ? input.action : 'mask';
+    const t = now();
+    if (existing && existing.kind === 'builtin') {
+      db.run('UPDATE rules SET action = :action, enabled = :enabled, updated_at = :t WHERE id = :id', {
+        id, action, enabled: input.enabled ? 1 : 0, t,
+      });
+      audit(actor, 'rule.update', existing.name, { action, enabled: !!input.enabled });
+      invalidateRules();
+      return id;
+    }
+    const kind = input.kind === 'regex' ? 'regex' : 'keyword';
+    const pattern = String(input.pattern || '').trim();
+    const err = validatePattern(kind, pattern);
+    if (err) throw new UserError(err);
+    const name = String(input.name || '').trim() || (kind === 'keyword' ? `关键词：${pattern.slice(0, 20)}` : '自定义正则');
+    const row = {
+      kind, name: name.slice(0, 60), pattern, ignore_case: input.ignore_case ? 1 : 0, action,
+      replacement: String(input.replacement ?? '').slice(0, 60), enabled: input.enabled ? 1 : 0,
+      note: String(input.note || '').slice(0, 200), t,
+    };
+    let rid = id;
+    if (existing) {
+      db.run(`UPDATE rules SET kind=:kind, name=:name, pattern=:pattern, ignore_case=:ignore_case, action=:action,
+              replacement=:replacement, enabled=:enabled, note=:note, updated_at=:t WHERE id=:id`, { ...row, id });
+      audit(actor, 'rule.update', name, { kind, pattern, action });
+    } else {
+      rid = Number(db.run(`INSERT INTO rules(kind, name, pattern, ignore_case, action, replacement, enabled, note, created_at, updated_at)
+              VALUES(:kind, :name, :pattern, :ignore_case, :action, :replacement, :enabled, :note, :t, :t)`, row).lastInsertRowid);
+      audit(actor, 'rule.create', name, { kind, pattern, action });
+    }
+    invalidateRules();
+    return rid;
+  }
+
+  function deleteRule(id, actor) {
+    const r = db.get('SELECT * FROM rules WHERE id = :id', { id });
+    if (!r) throw new UserError('规则不存在', 404);
+    if (r.kind === 'builtin') throw new UserError('内置规则不能删除，可以停用');
+    db.run('DELETE FROM rules WHERE id = :id', { id });
+    audit(actor, 'rule.delete', r.name);
+    invalidateRules();
+  }
+
+  function addWhitelist(value, note, actor) {
+    const v = String(value || '').trim();
+    if (!v) throw new UserError('白名单内容不能为空');
+    if (v.length > 200) throw new UserError('白名单内容不能超过 200 个字符');
+    db.run('INSERT INTO whitelist(value, note, created_at) VALUES(:v, :note, :t) ON CONFLICT(value) DO NOTHING', {
+      v, note: String(note || '').slice(0, 200), t: now(),
+    });
+    audit(actor, 'whitelist.add', v);
+    invalidateRules();
+  }
+
+  function removeWhitelist(id, actor) {
+    const w = db.get('SELECT * FROM whitelist WHERE id = :id', { id });
+    if (!w) return;
+    db.run('DELETE FROM whitelist WHERE id = :id', { id });
+    audit(actor, 'whitelist.remove', w.value);
+    invalidateRules();
+  }
+
+  // ---------- 报告查询 ----------
+  const REPORT_COLS = `r.*, v.seq AS cur_seq, v.label AS cur_label, v.doc_date AS cur_doc_date, v.words AS cur_words,
+    v.created_at AS cur_created_at, v.source_sha256 AS cur_source_sha256,
+    (SELECT COUNT(*) FROM versions x WHERE x.report_id = r.id) AS version_count`;
+
+  function getReport(id) {
+    return db.get(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id`, { id: Number(id) }) || null;
+  }
+
+  function getReportBySlug(slug) {
+    return db.get(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id WHERE r.slug = :slug`, { slug: String(slug) }) || null;
+  }
+
+  function findBySourceKey(key) {
+    return db.get('SELECT * FROM reports WHERE source_key = :key ORDER BY updated_at DESC LIMIT 1', { key }) || null;
+  }
+
+  /**
+   * 报告列表
+   * opts: { publicOnly, status, category, tag, q, page, pageSize }
+   */
+  function listReports(opts = {}) {
+    const where = [];
+    const p = {};
+    if (opts.publicOnly) where.push("r.status = 'published' AND r.visibility = 'public'");
+    if (opts.status) { where.push('r.status = :status'); p.status = opts.status; }
+    const cat = normCategory(opts.category);
+    if (cat) { where.push('r.category = :category'); p.category = cat; }
+    if (opts.tag) { where.push("(',' || r.tags || ',') LIKE :tag ESCAPE '\\'"); p.tag = `%,${likeEscape(opts.tag)},%`; }
+    if (opts.q) {
+      const terms = String(opts.q).trim().split(/\s+/).filter(Boolean).slice(0, 5);
+      terms.forEach((t, i) => {
+        where.push(`(r.title LIKE :q${i} ESCAPE '\\' OR r.summary LIKE :q${i} ESCAPE '\\' OR r.tags LIKE :q${i} ESCAPE '\\' OR v.content LIKE :q${i} ESCAPE '\\')`);
+        p[`q${i}`] = `%${likeEscape(t)}%`;
+      });
+    }
+    const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
+    const pageSize = Math.min(Math.max(Number(opts.pageSize) || 20, 1), 2000);
+    const page = Math.max(Number(opts.page) || 1, 1);
+    const total = db.get(`SELECT COUNT(*) AS n FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id ${whereSql}`, p).n;
+    const order = opts.latest
+      ? 'v.created_at DESC'
+      : opts.publicOnly
+        // 文档未标注日期时按首次上架日期排序；不用 updated_at，否则补充脱敏、改标签都会让旧报告跳到最前
+        ? 'r.pinned DESC, COALESCE(v.doc_date, substr(COALESCE(r.published_at, r.created_at), 1, 10)) DESC, r.created_at DESC'
+        : 'r.updated_at DESC';
+    const rows = db.all(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+      ${whereSql} ORDER BY ${order} LIMIT :limit OFFSET :offset`, { ...p, limit: pageSize, offset: (page - 1) * pageSize });
+    return { rows, total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)) };
+  }
+
+  // 若查询命中正文，返回一小段上下文供列表展示
+  function snippet(reportId, q) {
+    const term = String(q || '').trim().split(/\s+/)[0];
+    if (!term) return '';
+    const row = db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: reportId });
+    if (!row) return '';
+    const i = row.content.toLowerCase().indexOf(term.toLowerCase());
+    if (i < 0) return '';
+    const s = row.content.slice(Math.max(0, i - 40), i + term.length + 60).replace(/[#>*`|_\-\n\r]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return (i > 40 ? '…' : '') + s + '…';
+  }
+
+  function publicTags(category) {
+    const cat = normCategory(category);
+    const rows = cat
+      ? db.all("SELECT tags FROM reports WHERE status = 'published' AND visibility = 'public' AND tags != '' AND category = :cat", { cat })
+      : db.all("SELECT tags FROM reports WHERE status = 'published' AND visibility = 'public' AND tags != ''");
+    const count = {};
+    for (const r of rows) for (const t of r.tags.split(',')) if (t) count[t] = (count[t] || 0) + 1;
+    return Object.entries(count).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh')).map(([name, n]) => ({ name, n }));
+  }
+
+  // 前台公开报告的分类计数
+  function publicCounts() {
+    const rows = db.all("SELECT category, COUNT(*) AS n FROM reports WHERE status = 'published' AND visibility = 'public' GROUP BY category");
+    const byCat = {};
+    let all = 0;
+    for (const r of rows) { byCat[r.category] = r.n; all += r.n; }
+    const last = db.get(`SELECT MAX(v.created_at) AS t FROM reports r JOIN versions v ON v.id = r.current_version_id
+      WHERE r.status = 'published' AND r.visibility = 'public'`);
+    return { all, byCat, lastUpdated: last ? last.t : null };
+  }
+
+  /**
+   * 首页清单
+   * 分组呈现（默认）：每组以主报告代表，放在主报告的排序位置；同组其他命中的报告依附其下
+   * 平铺呈现（opts.flat）：逐篇列出，附带所属分组信息
+   * 返回 { items: [{ type: 'report', report, group? } | { type: 'group', group, main, attached, total }], total, reports, page, pages }
+   */
+  function listFolded(opts = {}) {
+    const all = listReports({ ...opts, page: 1, pageSize: 2000 }).rows;
+    const groups = new Map();
+    const groupOf = (gid) => {
+      if (!groups.has(gid)) groups.set(gid, getGroup(gid));
+      return groups.get(gid);
+    };
+    let items;
+    if (opts.flat) {
+      items = all.map((r) => ({ type: 'report', report: r, group: r.group_id ? groupOf(r.group_id) : null }));
+    } else {
+      const matched = new Map();
+      for (const r of all) if (r.group_id) (matched.get(r.group_id) || matched.set(r.group_id, []).get(r.group_id)).push(r);
+      const mains = new Map([...matched].map(([gid, ms]) => [gid, pickPrimary(groupOf(gid), ms)]));
+      items = [];
+      for (const r of all) {
+        if (!r.group_id) { items.push({ type: 'report', report: r }); continue; }
+        if (mains.get(r.group_id).id !== r.id) continue;
+        const group = groupOf(r.group_id);
+        const attached = matched.get(r.group_id).filter((m) => m.id !== r.id)
+          .sort((a, b) => a.group_order - b.group_order || a.id - b.id);
+        const total = opts.publicOnly
+          ? db.get("SELECT COUNT(*) AS n FROM reports WHERE group_id = :g AND status = 'published' AND visibility = 'public'", { g: group.id }).n
+          : db.get('SELECT COUNT(*) AS n FROM reports WHERE group_id = :g', { g: group.id }).n;
+        items.push({ type: 'group', group, main: r, attached, total });
+      }
+    }
+    const pageSize = Math.min(Math.max(Number(opts.pageSize) || 20, 1), 200);
+    const pages = Math.max(1, Math.ceil(items.length / pageSize));
+    const page = Math.min(Math.max(Number(opts.page) || 1, 1), pages);
+    return { items: items.slice((page - 1) * pageSize, page * pageSize), total: items.length, reports: all.length, page, pages, pageSize };
+  }
+
+  function stats() {
+    return db.get(`SELECT
+      (SELECT COUNT(*) FROM reports) AS reports,
+      (SELECT COUNT(*) FROM reports WHERE status = 'published') AS published,
+      (SELECT COUNT(*) FROM versions) AS versions,
+      (SELECT COUNT(*) FROM drafts) AS drafts,
+      (SELECT COUNT(*) FROM reports WHERE tags = '') AS untagged`);
+  }
+
+  // ---------- 版本 ----------
+  function listVersions(reportId) {
+    return db.all(`SELECT id, report_id, seq, label, doc_date, words, source_name, source_sha256, content_sha256, redactions,
+      scan_summary, note, public_visible, created_at, created_by FROM versions WHERE report_id = :id ORDER BY seq DESC`, { id: Number(reportId) });
+  }
+
+  function getVersion(reportId, seq) {
+    return db.get('SELECT * FROM versions WHERE report_id = :id AND seq = :seq', { id: Number(reportId), seq: Number(seq) }) || null;
+  }
+
+  function getVersionById(id) {
+    return db.get('SELECT * FROM versions WHERE id = :id', { id: Number(id) }) || null;
+  }
+
+  function publicVersions(reportId) {
+    return db.all(`SELECT v.seq, v.label, v.doc_date, v.created_at FROM versions v JOIN reports r ON r.id = v.report_id
+      WHERE v.report_id = :id AND (v.public_visible = 1 OR v.id = r.current_version_id) ORDER BY v.seq DESC`, { id: Number(reportId) });
+  }
+
+  function insertVersion(report, { content, label, docDate, sourceName, sourceSha, redactions, scanSummary, note, actor }) {
+    const r = renderMarkdown(content, { title: report.title });
+    const seq = (db.get('SELECT MAX(seq) AS m FROM versions WHERE report_id = :id', { id: report.id }).m || 0) + 1;
+    const t = now();
+    const vid = Number(db.run(`INSERT INTO versions(report_id, seq, label, doc_date, content, html, toc, render_rev, words,
+        source_name, source_sha256, content_sha256, redactions, scan_summary, note, public_visible, created_at, created_by)
+      VALUES(:rid, :seq, :label, :docDate, :content, :html, :toc, :rev, :words, :sourceName, :sourceSha, :contentSha,
+        :redactions, :scanSummary, :note, 0, :t, :actor)`, {
+      rid: report.id, seq, label: label || null, docDate: docDate || null, content, html: r.html, toc: JSON.stringify(r.toc),
+      rev: RENDER_REV, words: r.words, sourceName: sourceName || null, sourceSha: sourceSha || null, contentSha: sha256(content),
+      redactions: redactions || 0, scanSummary: JSON.stringify(scanSummary || {}), note: note || null, t, actor: actor || null,
+    }).lastInsertRowid);
+    db.run('UPDATE reports SET current_version_id = :vid, updated_at = :t WHERE id = :rid', { vid, t, rid: report.id });
+    return { id: vid, seq };
+  }
+
+  function setVersionVisible(versionId, visible, actor) {
+    const v = getVersionById(versionId);
+    if (!v) throw new UserError('版本不存在', 404);
+    db.run('UPDATE versions SET public_visible = :vis WHERE id = :id', { vis: visible ? 1 : 0, id: v.id });
+    audit(actor, visible ? 'version.show' : 'version.hide', `report#${v.report_id} r${v.seq}`);
+  }
+
+  function deleteVersion(versionId, actor) {
+    const v = getVersionById(versionId);
+    if (!v) throw new UserError('版本不存在', 404);
+    const r = getReport(v.report_id);
+    if (r.current_version_id === v.id) throw new UserError('当前版本不能删除；请先恢复其他版本或删除整篇报告');
+    db.run('DELETE FROM versions WHERE id = :id', { id: v.id });
+    audit(actor, 'version.delete', `${r.slug} r${v.seq}`);
+  }
+
+  // 恢复旧版本：以旧内容生成一个新版本，历史保持线性可追溯
+  function restoreVersion(versionId, actor) {
+    return db.tx(() => {
+      const v = getVersionById(versionId);
+      if (!v) throw new UserError('版本不存在', 404);
+      const r = getReport(v.report_id);
+      if (r.current_version_id === v.id) throw new UserError('该版本已是当前版本');
+      const nv = insertVersion(r, {
+        content: v.content, label: v.label, docDate: v.doc_date, sourceName: v.source_name, sourceSha: v.source_sha256,
+        redactions: v.redactions, scanSummary: JSON.parse(v.scan_summary || '{}'), note: `恢复自 r${v.seq}`, actor,
+      });
+      audit(actor, 'version.restore', r.slug, `r${v.seq} → r${nv.seq}`);
+      return nv;
+    });
+  }
+
+  // ---------- 报告维护 ----------
+  function uniqueSlug(base, exceptId = null) {
+    let slug = slugify(base);
+    let n = 2;
+    while (true) {
+      const hit = db.get('SELECT id FROM reports WHERE slug = :slug', { slug });
+      if (!hit || hit.id === exceptId) return slug;
+      slug = `${slugify(base)}-${n++}`;
+    }
+  }
+
+  function updateReport(id, patch, actor) {
+    const r = getReport(id);
+    if (!r) throw new UserError('报告不存在', 404);
+    const next = {
+      title: patch.title !== undefined ? maskText(String(patch.title).trim().slice(0, 200)) || r.title : r.title,
+      summary: patch.summary !== undefined ? maskText(String(patch.summary).trim().slice(0, 400)) : r.summary,
+      category: normCategory(patch.category) || r.category,
+      tags: patch.tags !== undefined ? normTags(maskText(normTags(patch.tags))) : r.tags,
+      visibility: ['public', 'private'].includes(patch.visibility) ? patch.visibility : r.visibility,
+      pinned: patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : r.pinned,
+      slug: r.slug,
+      password_hash: r.password_hash,
+    };
+    if (patch.slug !== undefined && String(patch.slug).trim() && slugify(patch.slug) !== r.slug) {
+      const s = slugify(patch.slug);
+      const hit = db.get('SELECT id FROM reports WHERE slug = :s', { s });
+      if (hit && hit.id !== r.id) throw new UserError(`链接标识“${s}”已被其他报告使用`);
+      next.slug = s;
+    }
+    if (patch.password) {
+      if (String(patch.password).length < 4) throw new UserError('访问口令至少 4 个字符');
+      next.password_hash = hashPassword(patch.password);
+    }
+    if (patch.clearPassword) next.password_hash = null;
+    db.run(`UPDATE reports SET title=:title, summary=:summary, category=:category, tags=:tags, visibility=:visibility,
+      pinned=:pinned, slug=:slug, password_hash=:password_hash, updated_at=:t WHERE id=:id`, { ...next, t: now(), id: r.id });
+    audit(actor, 'report.update', next.slug, {
+      fields: Object.keys(patch).filter((k) => k !== 'password'), password: patch.password ? 'changed' : undefined,
+    });
+    return getReport(r.id);
+  }
+
+  function setStatus(id, status, actor) {
+    const r = getReport(id);
+    if (!r) throw new UserError('报告不存在', 404);
+    if (!['published', 'unpublished'].includes(status)) throw new UserError('无效状态');
+    if (!r.current_version_id) throw new UserError('报告没有可发布的版本');
+    const t = now();
+    db.run('UPDATE reports SET status = :status, published_at = COALESCE(published_at, :pub), updated_at = :t WHERE id = :id', {
+      status, pub: status === 'published' ? t : null, t, id: r.id,
+    });
+    audit(actor, status === 'published' ? 'report.publish' : 'report.unpublish', r.slug);
+    return getReport(r.id);
+  }
+
+  function deleteReport(id, actor) {
+    const r = getReport(id);
+    if (!r) throw new UserError('报告不存在', 404);
+    db.tx(() => {
+      db.run('UPDATE reports SET current_version_id = NULL WHERE id = :id', { id: r.id });
+      db.run('DELETE FROM versions WHERE report_id = :id', { id: r.id });
+      db.run('DELETE FROM reports WHERE id = :id', { id: r.id });
+      db.run('UPDATE drafts SET target_report_id = NULL WHERE target_report_id = :id', { id: r.id });
+    });
+    audit(actor, 'report.delete', r.slug, { title: r.title, versions: r.version_count });
+  }
+
+  // ---------- 待审稿 ----------
+  function draftView(row) {
+    if (!row) return null;
+    const meta = JSON.parse(row.meta);
+    const target = row.target_report_id ? getReport(row.target_report_id) : null;
+    const result = scanText(row.raw);
+    return { ...row, meta, target, scan: result };
+  }
+
+  /**
+   * 新建待审稿
+   * overrides: { slug, category, tags, title, summary, visibility, target: 'new' | reportId }
+   */
+  function createDraft({ sourceName, raw, origin = 'web', actor, overrides = {} }) {
+    const text = String(raw || '').replace(/^﻿/, '').replace(/\r\n/g, '\n');
+    if (!text.trim()) throw new UserError(`${sourceName || '内容'} 为空`);
+    if (text.includes('\u0000')) throw new UserError(`${sourceName || '内容'} 不是文本文件`);
+    const m = extractMeta(text, sourceName || '');
+    let target = null;
+    if (overrides.target && overrides.target !== 'new') target = getReport(overrides.target);
+    else if (overrides.target !== 'new') {
+      target = overrides.slug ? getReportBySlug(slugify(overrides.slug)) : null;
+      if (!target) target = findBySourceKey(m.sourceKey);
+    }
+    const meta = {
+      title: maskText(overrides.title || m.title),
+      summary: maskText(overrides.summary || m.summary),
+      label: m.label,
+      docDate: m.docDate,
+      sourceKey: target ? target.source_key : m.sourceKey,
+      slug: target ? target.slug : (overrides.slug ? slugify(overrides.slug) : m.slug),
+      category: normCategory(overrides.category) || (target ? target.category : (normCategory(m.category) || fallbackCategory())),
+      // 标签优先级：上传时指定 > 已有报告的标签 > 正文 front matter > 按内容建议
+      tags: overrides.tags !== undefined ? normTags(overrides.tags)
+        : (target && target.tags ? target.tags : normTags(m.tags.length ? m.tags : suggestTags(m.title, text, { extra: extraTags }))),
+      visibility: ['public', 'private'].includes(overrides.visibility) ? overrides.visibility : (target ? target.visibility : 'public'),
+      sourceSha: sha256(text),
+      // 发布时指定的关联分组（名称或标识），提交时加入；没有则新建
+      group: overrides.group ? String(overrides.group).trim().slice(0, 80) : undefined,
+      groupOrder: overrides.groupOrder ? Number(overrides.groupOrder) : undefined,
+      groupPrimary: overrides.groupPrimary ? true : undefined,
+    };
+    const id = randomBytes(9).toString('base64url');
+    const t = now();
+    db.run(`INSERT INTO drafts(id, source_name, raw, meta, target_report_id, origin, created_at, updated_at, created_by)
+      VALUES(:id, :sourceName, :raw, :meta, :target, :origin, :t, :t, :actor)`, {
+      id, sourceName: sourceName || null, raw: text, meta: JSON.stringify(meta), target: target ? target.id : null, origin, t, actor: actor || null,
+    });
+    audit(actor, 'draft.create', sourceName || id, { origin, target: target ? target.slug : null });
+    return draftView(db.get('SELECT * FROM drafts WHERE id = :id', { id }));
+  }
+
+  function getDraft(id) {
+    return draftView(db.get('SELECT * FROM drafts WHERE id = :id', { id: String(id) }));
+  }
+
+  function listDrafts() {
+    return db.all('SELECT id, source_name, meta, target_report_id, origin, created_at, updated_at, created_by FROM drafts ORDER BY created_at DESC')
+      .map((d) => ({ ...d, meta: JSON.parse(d.meta), target: d.target_report_id ? getReport(d.target_report_id) : null }));
+  }
+
+  function updateDraftContent(id, raw, actor) {
+    const d = db.get('SELECT * FROM drafts WHERE id = :id', { id });
+    if (!d) throw new UserError('待审稿不存在或已处理', 404);
+    const text = String(raw || '').replace(/\r\n/g, '\n');
+    if (!text.trim()) throw new UserError('内容不能为空');
+    db.run('UPDATE drafts SET raw = :raw, updated_at = :t WHERE id = :id', { raw: text, t: now(), id });
+    audit(actor, 'draft.edit', d.source_name || id);
+  }
+
+  function deleteDraft(id, actor) {
+    const d = db.get('SELECT source_name FROM drafts WHERE id = :id', { id });
+    db.run('DELETE FROM drafts WHERE id = :id', { id });
+    if (d) audit(actor, 'draft.discard', d.source_name || id);
+  }
+
+  /**
+   * 提交待审稿：按处置决定脱敏，生成新报告或新版本
+   * input: { meta: {...}, decisions: {fp: 'mask'|'keep'|'allow'}, publish: boolean, note, requireDecisions, password }
+   */
+  function commitDraft(id, input = {}, actor) {
+    return db.tx(() => {
+      const row = db.get('SELECT * FROM drafts WHERE id = :id', { id: String(id) });
+      if (!row) throw new UserError('待审稿不存在或已处理', 404);
+      const meta = { ...JSON.parse(row.meta), ...(input.meta || {}) };
+      meta.title = maskText(meta.title);
+      meta.summary = maskText(meta.summary);
+      if (meta.tags !== undefined) meta.tags = normTags(maskText(normTags(meta.tags)));
+      const decisions = { ...(input.decisions || {}) };
+
+      // “加入白名单”先入库，再以最新规则重新扫描
+      const pre = scanText(row.raw);
+      const allowed = pre.hits.filter((h) => decisions[h.fp] === 'allow');
+      for (const h of allowed) addWhitelist(h.text, `审核 ${row.source_name || id} 时加入`, actor);
+      const result = allowed.length ? scanText(row.raw) : pre;
+      for (const k of Object.keys(decisions)) if (decisions[k] === 'allow') decisions[k] = 'keep';
+
+      if (input.requireDecisions) {
+        const pending = result.hits.filter((h) => h.action === 'block' && !decisions[h.fp]);
+        if (pending.length) throw new UserError(`还有 ${pending.length} 处须人工确认的敏感信息未处理`, 409);
+      }
+      const { content, masked } = applyDecisions(row.raw, result.hits, decisions);
+      const contentSha = sha256(content);
+
+      let targetId = row.target_report_id;
+      if (meta.target === 'new') targetId = null;
+      else if (meta.target) targetId = Number(meta.target);
+      let report = targetId ? getReport(targetId) : null;
+      if (targetId && !report) throw new UserError('目标报告不存在', 404);
+
+      const t = now();
+      let created = false;
+      if (!report) {
+        const slug = uniqueSlug(meta.slug || meta.sourceKey || meta.title);
+        const rid = Number(db.run(`INSERT INTO reports(slug, source_key, title, summary, category, tags, status, visibility,
+            password_hash, created_at, updated_at) VALUES(:slug, :key, :title, :summary, :category, :tags, 'draft', :vis, :pw, :t, :t)`, {
+          slug, key: meta.sourceKey || slug, title: String(meta.title || '未命名报告').slice(0, 200), summary: String(meta.summary || '').slice(0, 400),
+          category: normCategory(meta.category) || fallbackCategory(), tags: normTags(meta.tags),
+          vis: meta.visibility === 'private' ? 'private' : 'public', pw: input.password ? hashPassword(input.password) : null, t,
+        }).lastInsertRowid);
+        report = getReport(rid);
+        created = true;
+      } else {
+        db.run(`UPDATE reports SET title = :title, summary = :summary, category = :category, tags = :tags, updated_at = :t WHERE id = :id`, {
+          title: String(meta.title || report.title).slice(0, 200), summary: String(meta.summary ?? report.summary).slice(0, 400),
+          category: normCategory(meta.category) || report.category,
+          tags: meta.tags !== undefined ? normTags(meta.tags) : report.tags, t, id: report.id,
+        });
+        report = getReport(report.id);
+      }
+
+      const current = report.current_version_id ? getVersionById(report.current_version_id) : null;
+      let version;
+      let unchanged = false;
+      if (current && current.content_sha256 === contentSha) {
+        unchanged = true;
+        version = { id: current.id, seq: current.seq };
+      } else {
+        version = insertVersion(report, {
+          content, label: meta.label, docDate: meta.docDate, sourceName: row.source_name, sourceSha: meta.sourceSha,
+          redactions: masked, scanSummary: result.summary, note: input.note, actor,
+        });
+      }
+      if (input.publish) {
+        db.run("UPDATE reports SET status = 'published', published_at = COALESCE(published_at, :t), updated_at = :t WHERE id = :id", { t, id: report.id });
+      }
+      if (meta.group) {
+        const g = db.get('SELECT id FROM report_groups WHERE slug = :slug OR title = :title', { slug: slugify(meta.group), title: meta.group });
+        const gid = g ? g.id : saveGroup({ title: meta.group }, actor);
+        setReportGroup(report.id, gid, meta.groupOrder, actor);
+        if (meta.groupPrimary) setGroupPrimary(gid, report.id, actor);
+      }
+      db.run('DELETE FROM drafts WHERE id = :id', { id: row.id });
+      audit(actor, created ? 'report.create' : 'version.create', report.slug, {
+        seq: version.seq, label: meta.label, masked, unchanged, publish: !!input.publish,
+      });
+      return { report: getReport(report.id), version, unchanged, created, masked };
+    });
+  }
+
+  // 为没有标签的报告按当前版本内容补充建议标签
+  function autoTagReports(actor) {
+    const rows = db.all("SELECT r.id, r.slug, r.title, v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.tags = ''");
+    let n = 0;
+    for (const r of rows) {
+      const tags = normTags(suggestTags(r.title, r.content, { extra: extraTags }));
+      if (!tags) continue;
+      db.run('UPDATE reports SET tags = :tags, updated_at = :t WHERE id = :id', { tags, t: now(), id: r.id });
+      audit(actor, 'report.update', r.slug, { fields: ['tags'], tags, reason: 'auto-tag' });
+      n++;
+    }
+    return { updated: n, scanned: rows.length };
+  }
+
+  // ---------- 全量复查：用当前规则扫描所有报告的当前版本 ----------
+  function rescanAll() {
+    const rows = db.all(`SELECT r.id, r.slug, r.title, r.summary AS abstract, r.tags, r.status, v.content FROM reports r JOIN versions v ON v.id = r.current_version_id ORDER BY r.updated_at DESC`);
+    return rows.map((r) => {
+      const res = scanText(r.content);
+      const metaHits = scanText(`${r.title}\n${r.abstract}\n${r.tags}`).hits.filter((h) => h.action !== 'warn');
+      return { id: r.id, slug: r.slug, title: r.title, status: r.status, hits: res.hits, metaHits: metaHits.length, summary: res.summary };
+    }).filter((r) => r.hits.length || r.metaHits);
+  }
+
+  // 对某报告当前版本按默认处置脱敏，生成新版本
+  function applyRescan(reportId, actor) {
+    return db.tx(() => {
+      const r = getReport(reportId);
+      if (!r || !r.current_version_id) throw new UserError('报告不存在', 404);
+      const v = getVersionById(r.current_version_id);
+      const res = scanText(v.content);
+      const { content, masked } = applyDecisions(v.content, res.hits, {});
+      const title = maskText(r.title), summary = maskText(r.summary), tags = normTags(maskText(r.tags));
+      const metaChanged = title !== r.title || summary !== r.summary || tags !== r.tags;
+      if (metaChanged) {
+        db.run('UPDATE reports SET title = :title, summary = :summary, tags = :tags, updated_at = :t WHERE id = :id', { title, summary, tags, t: now(), id: r.id });
+        audit(actor, 'report.update', r.slug, { fields: ['title', 'summary', 'tags'], reason: 'rescan' });
+      }
+      if (!masked) return { masked: 0, metaChanged };
+      const nv = insertVersion(r, {
+        content, label: v.label, docDate: v.doc_date, sourceName: v.source_name, sourceSha: v.source_sha256,
+        redactions: v.redactions + masked, scanSummary: res.summary, note: `按新规则补充脱敏 ${masked} 处`, actor,
+      });
+      audit(actor, 'version.redact', r.slug, { seq: nv.seq, masked });
+      return { masked, seq: nv.seq, metaChanged };
+    });
+  }
+
+  // ---------- 发布令牌 ----------
+  function listTokens() {
+    return db.all('SELECT id, name, prefix, created_at, last_used_at FROM tokens ORDER BY id DESC');
+  }
+
+  function createToken(name, actor) {
+    const token = newToken('rs');
+    db.run('INSERT INTO tokens(name, token_hash, prefix, created_at) VALUES(:name, :hash, :prefix, :t)', {
+      name: String(name || '未命名').slice(0, 60), hash: sha256(token), prefix: token.slice(0, 7), t: now(),
+    });
+    audit(actor, 'token.create', name);
+    return token;
+  }
+
+  function deleteToken(id, actor) {
+    const t = db.get('SELECT name FROM tokens WHERE id = :id', { id });
+    db.run('DELETE FROM tokens WHERE id = :id', { id });
+    if (t) audit(actor, 'token.delete', t.name);
+  }
+
+  function verifyToken(token) {
+    if (!token) return null;
+    const row = db.get('SELECT id, name FROM tokens WHERE token_hash = :h', { h: sha256(token) });
+    if (row) db.run('UPDATE tokens SET last_used_at = :t WHERE id = :id', { t: now(), id: row.id });
+    return row || null;
+  }
+
+  // ---------- 维护 ----------
+  function rerenderStale() {
+    const rows = db.all(`SELECT v.id, v.content, r.title FROM versions v JOIN reports r ON r.id = v.report_id WHERE v.render_rev < :rev`, { rev: RENDER_REV });
+    for (const row of rows) {
+      const r = renderMarkdown(row.content, { title: row.title });
+      db.run('UPDATE versions SET html = :html, toc = :toc, words = :words, render_rev = :rev WHERE id = :id', {
+        html: r.html, toc: JSON.stringify(r.toc), words: r.words, rev: RENDER_REV, id: row.id,
+      });
+    }
+    return rows.length;
+  }
+
+  function purgeExpiredDrafts(days) {
+    const cutoff = new Date(Date.now() - days * 86400000).toISOString();
+    return Number(db.run('DELETE FROM drafts WHERE updated_at < :cutoff', { cutoff }).changes);
+  }
+
+  // 在线备份：VACUUM INTO 生成一致性快照，之后按保留策略清理
+  function backup(dir) {
+    mkdirSync(dir, { recursive: true });
+    // 文件名使用本地时间（容器时区由 TZ 指定）
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+    const file = join(dir, `site-${stamp}.db`);
+    rmSync(file, { force: true });
+    db.raw.prepare('VACUUM INTO ?').run(file);
+    pruneBackups(dir);
+    return file;
+  }
+
+  function deleteBackup(dir, name, actor) {
+    if (!BACKUP_RE.test(name)) throw new UserError('文件名无效');
+    const files = listBackupFiles(dir);
+    if (!files.some((f) => f.name === name)) throw new UserError('备份不存在', 404);
+    rmSync(join(dir, name), { force: true });
+    audit(actor, 'backup.delete', name);
+  }
+
+  loadCategories();
+  seedBuiltinRules();
+  seedDefaults();
+
+  return {
+    db, audit, listAudit,
+    listRules, saveRule, deleteRule, listWhitelist, addWhitelist, removeWhitelist, scanText,
+    getReport, getReportBySlug, listReports, listFolded, snippet, publicTags, publicCounts, stats,
+    listVersions, getVersion, getVersionById, publicVersions, setVersionVisible, deleteVersion, restoreVersion,
+    updateReport, setStatus, deleteReport,
+    createDraft, getDraft, listDrafts, updateDraftContent, deleteDraft, commitDraft,
+    rescanAll, applyRescan, autoTagReports,
+    listTokens, createToken, deleteToken, verifyToken,
+    rerenderStale, purgeExpiredDrafts, backup, deleteBackup, pruneBackups, backupStatus, backupIfDue, backupPolicy, saveBackupPolicy, listBackupFiles,
+    listCategories, saveCategory, deleteCategory,
+    listGroups, getGroup, groupMembers, saveGroup, deleteGroup, setReportGroup, reorderGroup, setGroupPrimary, pickPrimary,
+  };
+}

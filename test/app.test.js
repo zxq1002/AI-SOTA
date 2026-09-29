@@ -1,0 +1,394 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDb } from '../src/db.js';
+import { buildApp } from '../src/app.js';
+
+const tmp = mkdtempSync(join(tmpdir(), 'report-site-'));
+// 本地配置（不入库）的测试替身：通用示例关键词与标签
+writeFileSync(join(tmp, 'site.local.json'), JSON.stringify({
+  keywordRules: [
+    { name: '机构名：示例银行', pattern: '示例银行', replacement: '某银行' },
+    { name: '机构名：示例行', pattern: '示例行', replacement: '某银行' },
+    { name: '机构名：EXBANK', pattern: 'EXBANK', replacement: 'BANK' },
+  ],
+  tags: [{ tag: '示例平台', pattern: '示例平台' }],
+}));
+const config = {
+  siteTitle: '测试站点', siteTagline: '测试', publicUrl: 'https://reports.test', adminUser: 'admin', adminPassword: 'pass-for-test',
+  sessionSecret: 'secret', publishToken: 'env-token', secureCookies: false, trustProxy: false, maxUploadMB: 5,
+  draftTtlDays: 14, dbPath: ':memory:', backupDir: join(tmp, 'backups'), dataDir: tmp, localConfigPath: join(tmp, 'site.local.json'),
+};
+let app;
+let db;
+const api = (method, url, payload, token = 'env-token') => app.inject({ method, url, payload, headers: { authorization: `Bearer ${token}` } });
+
+// 管理员会话：登录后取 Cookie 与 CSRF 令牌
+let adminCookie = '';
+let csrf = '';
+async function login() {
+  const res = await app.inject({ method: 'POST', url: '/admin/login', payload: 'username=admin&password=pass-for-test', headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+  assert.equal(res.statusCode, 303);
+  adminCookie = res.cookies.find((c) => c.name === 'rs_sess').value;
+  const page = await adminGet('/admin');
+  csrf = page.body.match(/name="_csrf" value="([^"]+)"/)[1];
+}
+const adminGet = (url) => app.inject({ method: 'GET', url, cookies: { rs_sess: adminCookie } });
+const adminPost = (url, form, extra = {}) => app.inject({
+  method: 'POST', url, cookies: { rs_sess: adminCookie }, headers: { 'content-type': 'application/x-www-form-urlencoded', ...extra },
+  payload: new URLSearchParams({ _csrf: csrf, ...form }).toString(),
+});
+
+before(async () => {
+  db = openDb(':memory:');
+  app = buildApp({ config, db });
+  await app.ready();
+  await login();
+});
+after(async () => {
+  await app.close();
+  db.close();
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+const DOC = (v, extra = '') => `# 测试报告\n\n| 项目 | 内容 |\n|---|---|\n| 版本 | ${v} |\n| 更新日期 | 2026-09-2${v.slice(-1)} |\n\n这是一段足够长的正文摘要，用于验证站点发布流程是否正常。${extra}\n\n## 第一章\n\n内容 ${v}\n`;
+
+test('接口令牌校验', async () => {
+  assert.equal((await api('GET', '/api/v1/ping', undefined, 'wrong')).statusCode, 401);
+  assert.equal((await api('GET', '/api/v1/ping')).json().ok, true);
+});
+
+test('发布、自动识别新版本、历史版本默认隐藏', async () => {
+  const r1 = (await api('POST', '/api/v1/publish', { filename: '测试报告-v1.0.md', content: DOC('v1.0'), category: 'discussion', tags: 'A,B' })).json();
+  assert.equal(r1.status, 'created');
+  assert.equal(r1.published, true);
+  assert.equal(r1.url, 'https://reports.test/r/测试报告'.replace('测试报告', encodeURIComponent('测试报告')));
+  const r2 = (await api('POST', '/api/v1/publish', { filename: '测试报告-v1.1.md', content: DOC('v1.1') })).json();
+  assert.equal(r2.status, 'updated');
+  assert.equal(r2.seq, 2);
+  assert.equal(r2.label, 'v1.1');
+  // 相同内容不重复生成版本
+  assert.equal((await api('POST', '/api/v1/publish', { filename: '测试报告-v1.1.md', content: DOC('v1.1') })).json().status, 'unchanged');
+
+  const slug = encodeURIComponent('测试报告');
+  const page = await app.inject(`/r/${slug}`);
+  assert.equal(page.statusCode, 200);
+  assert.ok(page.body.includes('内容 v1.1'));
+  assert.ok(!page.body.includes('data-version-select'), '历史版本未公开时不显示版本切换');
+  assert.equal((await app.inject(`/r/${slug}/v/1`)).statusCode, 404, '历史版本默认对读者不可见');
+  assert.equal((await adminGet(`/r/${slug}/v/1`)).statusCode, 200, '管理员可查看历史版本');
+
+  // 公开历史版本后读者可见
+  const v1 = db.get("SELECT v.id FROM versions v JOIN reports r ON r.id = v.report_id WHERE r.slug = '测试报告' AND v.seq = 1");
+  assert.equal((await adminPost(`/admin/versions/${v1.id}/visibility`, { visible: '1' })).statusCode, 303);
+  const hist = await app.inject(`/r/${slug}/v/1`);
+  assert.equal(hist.statusCode, 200);
+  assert.ok(hist.body.includes('内容 v1.0'));
+  assert.ok((await app.inject(`/r/${slug}`)).body.includes('data-version-select'));
+  // 下载 Markdown
+  const raw = await app.inject(`/r/${slug}/raw.md`);
+  assert.equal(raw.headers['content-type'], 'text/markdown; charset=utf-8');
+  assert.ok(raw.body.includes('内容 v1.1'));
+});
+
+test('须人工确认的敏感信息转入待审核，元数据同样脱敏', async () => {
+  const content = DOC('v1.0', '联系电话 13812345678。') + '\n```\npassword: Hunter2024!\n```\n';
+  const res = await api('POST', '/api/v1/publish', { filename: '敏感-v1.0.md', content });
+  assert.equal(res.statusCode, 202);
+  const body = res.json();
+  assert.equal(body.status, 'pending');
+  assert.equal(body.summary.byAction.block, 1);
+  const draftId = body.reviewUrl.split('/').pop();
+  // 摘要来自原文，也必须脱敏
+  const review = await adminGet(`/admin/drafts/${draftId}`);
+  assert.ok(review.body.includes('138****5678'));
+  assert.ok(!/<textarea id="summary"[^>]*>[^<]*13812345678/.test(review.body), '摘要不应含原始手机号');
+  // 提交：人工确认项选择脱敏
+  const fps = [...review.body.matchAll(/name="d:([^"]+)" value="mask"/g)].map((m) => m[1]);
+  const form = { title: '敏感报告', target: 'new', category: 'external', tags: '', slug: 'sensitive', visibility: 'public', summary: '摘要 13900001111', publish: '1' };
+  for (const fp of fps) form[`d:${fp}`] = 'mask';
+  assert.equal((await adminPost(`/admin/drafts/${draftId}/commit`, form)).statusCode, 303);
+  const r = db.get("SELECT r.summary, v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.slug = 'sensitive'");
+  assert.ok(!r.content.includes('13812345678') && !r.content.includes('Hunter2024!'));
+  assert.equal(r.summary, '摘要 139****1111', '管理员填写的摘要也会脱敏');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0, '提交后删除原文');
+  // 首页与 RSS 不含原文
+  const feed = await app.inject('/feed.xml');
+  assert.ok(!feed.body.includes('13900001111'));
+});
+
+test('下架后读者 404，管理员可预览', async () => {
+  const r = db.get("SELECT id FROM reports WHERE slug = 'sensitive'");
+  await adminPost(`/admin/reports/${r.id}/status`, { status: 'unpublished' });
+  assert.equal((await app.inject('/r/sensitive')).statusCode, 404);
+  assert.ok(!(await app.inject('/')).body.includes('敏感报告'));
+  const preview = await adminGet('/r/sensitive');
+  assert.equal(preview.statusCode, 200);
+  assert.ok(preview.body.includes('已下架'));
+  // 命令行重新上架
+  assert.equal((await api('POST', '/api/v1/reports/sensitive/status', { status: 'published' })).json().status, 'published');
+  assert.equal((await app.inject('/r/sensitive')).statusCode, 200);
+});
+
+test('私密报告需要口令，不出现在列表中', async () => {
+  const r = db.get("SELECT id FROM reports WHERE slug = 'sensitive'");
+  await adminPost(`/admin/reports/${r.id}`, { title: '敏感报告', slug: 'sensitive', category: 'external', tags: '', visibility: 'private', password: 'open-sesame', summary: 's' });
+  assert.ok(!(await app.inject('/')).body.includes('敏感报告'));
+  const locked = await app.inject('/r/sensitive');
+  assert.ok(locked.body.includes('访问口令'));
+  assert.ok(!locked.body.includes('data-prose'));
+  const lockedRaw = await app.inject('/r/sensitive/raw.md');
+  assert.match(lockedRaw.headers['content-type'], /^text\/html/, '未解锁时下载地址返回口令页而非 Markdown');
+  assert.ok(!lockedRaw.body.includes('第一章'));
+  const bad = await app.inject({ method: 'POST', url: '/r/sensitive/unlock', payload: 'password=wrong', headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+  assert.equal(bad.statusCode, 401);
+  const ok = await app.inject({ method: 'POST', url: '/r/sensitive/unlock', payload: 'password=open-sesame', headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+  assert.equal(ok.statusCode, 303);
+  const cookie = ok.cookies.find((c) => c.name === `rs_u${r.id}`);
+  const opened = await app.inject({ url: '/r/sensitive', cookies: { [cookie.name]: cookie.value } });
+  assert.ok(opened.body.includes('data-prose'));
+  // 修改口令后旧凭证失效
+  await adminPost(`/admin/reports/${r.id}`, { visibility: 'private', password: 'new-pass', title: '敏感报告', slug: 'sensitive', category: 'external', tags: '', summary: 's' });
+  const again = await app.inject({ url: '/r/sensitive', cookies: { [cookie.name]: cookie.value } });
+  assert.ok(!again.body.includes('data-prose'));
+});
+
+test('后台鉴权与 CSRF', async () => {
+  const anon = await app.inject('/admin');
+  assert.equal(anon.statusCode, 302);
+  const noCsrf = await app.inject({ method: 'POST', url: '/admin/rules', cookies: { rs_sess: adminCookie }, payload: 'pattern=x', headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+  assert.equal(noCsrf.statusCode, 403);
+  const badOrigin = await adminPost('/admin/rules', { pattern: 'x', kind: 'keyword', action: 'mask', enabled: '1' }, { origin: 'https://evil.test' });
+  assert.equal(badOrigin.statusCode, 403);
+  const badLogin = await app.inject({ method: 'POST', url: '/admin/login', payload: 'username=admin&password=nope', headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+  assert.equal(badLogin.statusCode, 401);
+  // 伪造的会话 Cookie 无效
+  assert.equal((await app.inject({ url: '/admin', cookies: { rs_sess: adminCookie.replace(/.$/, (c) => (c === 'a' ? 'b' : 'a')) } })).statusCode, 302);
+});
+
+test('新增关键词规则后全量复查并补充脱敏', async () => {
+  assert.equal((await adminPost('/admin/rules', { name: '内部代号', kind: 'keyword', pattern: '第一章', replacement: '[代号]', action: 'mask', enabled: '1', ignore_case: '1' })).statusCode, 303);
+  const rescan = await adminGet('/admin/rescan');
+  assert.ok(rescan.body.includes('测试报告'));
+  const r = db.get("SELECT id, current_version_id FROM reports WHERE slug = '测试报告'");
+  await adminPost(`/admin/rescan/${r.id}/apply`, {});
+  const after = db.get("SELECT v.seq, v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.slug = '测试报告'");
+  assert.equal(after.seq, 3);
+  assert.ok(after.content.includes('## [代号]') && !after.content.includes('第一章'));
+});
+
+test('恢复旧版本生成新版本，差异对比可用', async () => {
+  const r = db.get("SELECT id FROM reports WHERE slug = '测试报告'");
+  const v1 = db.get('SELECT id FROM versions WHERE report_id = :id AND seq = 1', { id: r.id });
+  await adminPost(`/admin/versions/${v1.id}/restore`, {});
+  const cur = db.get('SELECT v.seq, v.content, v.note FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: r.id });
+  assert.equal(cur.seq, 4);
+  assert.ok(cur.content.includes('内容 v1.0'));
+  assert.equal(cur.note, '恢复自 r1');
+  const diff = await adminGet(`/admin/reports/${r.id}/diff?from=2&to=4`);
+  assert.equal(diff.statusCode, 200);
+  assert.ok(diff.body.includes('行新增'));
+  // 当前版本不能删除
+  const curRow = db.get('SELECT current_version_id AS id FROM reports WHERE id = :id', { id: r.id });
+  await adminPost(`/admin/versions/${curRow.id}/delete`, {});
+  assert.ok(db.get('SELECT id FROM versions WHERE id = :id', { id: curRow.id }));
+});
+
+test('后台上传：multipart 需要 CSRF，上传后进入审核', async () => {
+  const boundary = '----t';
+  const part = (name, value, filename) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"${filename ? `; filename="${filename}"` : ''}\r\n${filename ? 'Content-Type: text/markdown\r\n' : ''}\r\n${value}\r\n`;
+  const payload = (withCsrf) => (withCsrf ? part('_csrf', csrf) : '') + part('files', DOC('v2.0'), '测试报告-v2.0.md') + `--${boundary}--\r\n`;
+  const headers = { 'content-type': `multipart/form-data; boundary=${boundary}` };
+  const denied = await app.inject({ method: 'POST', url: '/admin/upload', cookies: { rs_sess: adminCookie }, headers, payload: payload(false) });
+  assert.notEqual(denied.statusCode, 200);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0);
+  const ok = await app.inject({ method: 'POST', url: '/admin/upload', cookies: { rs_sess: adminCookie }, headers, payload: payload(true) });
+  assert.equal(ok.statusCode, 303);
+  assert.match(ok.headers.location, /^\/admin\/drafts\//);
+  const d = db.get('SELECT target_report_id FROM drafts');
+  assert.ok(d.target_report_id, '自动识别为已有报告的新版本');
+});
+
+test('备份与安全响应头', async () => {
+  assert.equal((await adminPost('/admin/settings/backup', {})).statusCode, 303);
+  const settings = await adminGet('/admin/settings');
+  assert.match(settings.body, /site-\d{8}-\d{6}\.db/);
+  const home = await app.inject('/');
+  assert.match(home.headers['content-security-policy'], /script-src 'self'/);
+  assert.equal(home.headers['x-frame-options'], 'DENY');
+  assert.equal((await app.inject('/admin/backups/..%2Fsite.db')).statusCode, 302, '未登录重定向');
+  assert.equal((await adminGet('/admin/backups/..%2Fetc%2Fpasswd')).statusCode, 404);
+});
+
+test('本地配置的关键词规则与 IPv4 升级只执行一次，且保留管理员修改', async () => {
+  const kw = db.all("SELECT pattern, action, replacement FROM rules WHERE kind = 'keyword' AND note = '本地配置' ORDER BY id");
+  assert.deepEqual(kw.map((k) => k.pattern), ['示例银行', '示例行', 'EXBANK']);
+  assert.ok(kw.every((k) => k.action === 'mask'));
+  assert.deepEqual(kw.map((k) => k.replacement), ['某银行', '某银行', 'BANK']);
+  assert.equal(db.get("SELECT action FROM rules WHERE builtin_key = 'ipv4'").action, 'mask');
+  const res = (await api('POST', '/api/v1/scan', { content: '示例银行（EXBANK）与示例行，服务器 10.1.2.3' })).json();
+  assert.equal(res.summary.total, 4);
+  // 管理员删除一条、把 IPv4 改回仅提示后，再次按同一本地配置启动不会被还原
+  const ex = db.get("SELECT id FROM rules WHERE pattern = 'EXBANK'");
+  await adminPost(`/admin/rules/${ex.id}/delete`, {});
+  const ip = db.get("SELECT id FROM rules WHERE builtin_key = 'ipv4'");
+  await adminPost(`/admin/rules/${ip.id}`, { action: 'warn', enabled: '1' });
+  const { createStore } = await import('../src/services/store.js');
+  const { readFileSync } = await import('node:fs');
+  createStore(db, { localConfig: JSON.parse(readFileSync(join(tmp, 'site.local.json'), 'utf8')) });
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM rules WHERE pattern = 'EXBANK'").n, 0);
+  assert.equal(db.get("SELECT action FROM rules WHERE builtin_key = 'ipv4'").action, 'warn');
+  // 本地配置中的标签词表参与标签建议
+  const r = (await api('POST', '/api/v1/publish', { filename: '示例平台说明-v1.0.md', content: '# 示例平台说明\n\n' + '这是一段关于内部系统的正文内容，用来测试本地标签词表。'.repeat(3) })).json();
+  assert.match(db.get('SELECT tags FROM reports WHERE slug = :s', { s: r.slug }).tags, /示例平台/);
+});
+
+test('分类名称与标签补充', async () => {
+  const home = await app.inject('/');
+  assert.ok(home.body.includes('技术研究') && !home.body.includes('其他报告'));
+  assert.ok((await app.inject('/?cat=research')).statusCode === 200);
+  // 上传时未带标签则按内容建议
+  const r = (await api('POST', '/api/v1/publish', { filename: 'GitOps 演进-v1.0.md', content: '# GitOps 演进\n\n' + '这是一段关于 GitOps 与 Argo CD 的正文内容。'.repeat(3) })).json();
+  assert.equal(r.status, 'created');
+  assert.match(db.get('SELECT tags FROM reports WHERE slug = :s', { s: r.slug }).tags, /GitOps/);
+  const about = await app.inject('/about');
+  assert.equal(about.statusCode, 200);
+  assert.ok(about.body.includes('质疑席') && about.body.includes('三票取二'));
+});
+
+test('报告类型：默认三类，可增删改，系统类型与有报告的类型不可删除', async () => {
+  const cats = db.all('SELECT key, name, system FROM categories ORDER BY sort');
+  assert.deepEqual(cats.map((c) => c.name), ['讨论组共识', '技术研究', '报告解读']);
+  const home = await app.inject('/');
+  assert.ok(home.body.includes('报告解读'));
+  const empty = await app.inject('/?cat=interpretation');
+  assert.equal(empty.statusCode, 200);
+  assert.ok(empty.body.includes('“报告解读”下暂无文章'));
+  // 新增、修改、非法标识
+  assert.equal((await adminPost('/admin/categories', { key: 'review', name: '复盘总结', description: '事后复盘', style: 'default', sort: '40' })).statusCode, 303);
+  assert.equal(db.get("SELECT name FROM categories WHERE key = 'review'").name, '复盘总结');
+  await adminPost('/admin/categories/review', { name: '复盘', description: '改', style: 'default', sort: '5' });
+  assert.equal(db.get("SELECT name, sort FROM categories WHERE key = 'review'").sort, 5);
+  await adminPost('/admin/categories', { key: 'Bad Key', name: 'x' });
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM categories WHERE name = 'x'").n, 0);
+  // 系统类型、有报告的类型不能删
+  await adminPost('/admin/categories/external/delete', {});
+  assert.ok(db.get("SELECT key FROM categories WHERE key = 'external'"));
+  const r = (await api('POST', '/api/v1/publish', { filename: '复盘-v1.0.md', content: '# 复盘\n\n一段足够长的正文内容，用来测试报告类型删除保护是否生效。', category: 'review' })).json();
+  await adminPost('/admin/categories/review/delete', {});
+  assert.ok(db.get("SELECT key FROM categories WHERE key = 'review'"), '有报告时不可删除');
+  // 改到其他类型后可以删除
+  const rid = db.get('SELECT id FROM reports WHERE slug = :s', { s: r.slug }).id;
+  await adminPost(`/admin/reports/${rid}`, { title: '复盘', slug: r.slug, category: 'interpretation', tags: '', summary: 's' });
+  await adminPost('/admin/categories/review/delete', {});
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM categories WHERE key = 'review'").n, 0);
+  assert.ok((await app.inject('/?cat=interpretation')).body.includes('复盘'));
+});
+
+test('关联分组：首页合并展示，报告页组内导航与上下篇，分组页', async () => {
+  const pub = async (name, body) => (await api('POST', '/api/v1/publish', { filename: name, content: `# ${name.replace(/-v.*$/, '')}\n\n${body}`.padEnd(120, '。') })).json();
+  const a = await pub('主题A-1_总览-v1.0.md', '总览部分正文，用于测试关联分组展示效果。');
+  const b = await pub('主题A-2_细节-v1.0.md', '细节部分正文，用于测试关联分组展示效果。');
+  const c = (await api('POST', '/api/v1/publish', { filename: '主题A-3_附录-v1.0.md', content: '# 主题A-3_附录\n\n附录部分正文，用于测试发布时直接指定分组。'.padEnd(120, '。'), group: '主题 A 系列', groupOrder: 3 })).json();
+  const g = db.get("SELECT id, slug FROM report_groups WHERE title = '主题 A 系列'");
+  assert.ok(g, '发布时指定的分组会自动创建');
+  const idOf = (x) => db.get('SELECT id FROM reports WHERE slug = :s', { s: x.slug }).id;
+  await adminPost(`/admin/groups/${g.id}/add`, { report_id: String(idOf(b)) });
+  await adminPost(`/admin/groups/${g.id}/add`, { report_id: String(idOf(a)) });
+  await adminPost(`/admin/groups/${g.id}/order`, { [`o:${idOf(a)}`]: '1', [`o:${idOf(b)}`]: '2', [`o:${idOf(c)}`]: '3' });
+  const members = db.all('SELECT slug FROM reports WHERE group_id = :g ORDER BY group_order', { g: g.id }).map((r) => r.slug);
+  assert.deepEqual(members, [a.slug, b.slug, c.slug]);
+
+  // 分组呈现：主报告（默认组内第一篇）与其他报告同样呈现，同组其他报告依附其下
+  const home = await app.inject('/');
+  const entryOf = (body, slug) => {
+    const i = body.indexOf(`<a class="row" href="/r/${encodeURIComponent(slug)}"`);
+    return i < 0 ? '' : body.slice(body.lastIndexOf('<li class="entry', i), body.indexOf('</li>', body.indexOf('att-list', i) > 0 ? body.indexOf('</ol>', i) : i));
+  };
+  assert.ok(home.body.includes(`<a class="row" href="/r/${encodeURIComponent(a.slug)}"`), '主报告以普通报告行呈现');
+  assert.ok(!home.body.includes(`<a class="row" href="/r/${encodeURIComponent(b.slug)}"`), '非主报告不单独成行');
+  const main = entryOf(home.body, a.slug);
+  assert.ok(main.includes('has-attached') && main.includes('同组还有 2 篇'));
+  assert.ok(main.indexOf('细节') < main.indexOf('附录'), '依附列表按组内顺序');
+
+  // 指定主报告后，由它代表整组
+  await adminPost(`/admin/groups/${g.id}/order`, { [`o:${idOf(a)}`]: '1', [`o:${idOf(b)}`]: '2', [`o:${idOf(c)}`]: '3', primary: String(idOf(b)) });
+  assert.equal(db.get('SELECT primary_report_id AS p FROM report_groups WHERE id = :id', { id: g.id }).p, idOf(b));
+  const home2 = await app.inject('/');
+  assert.ok(home2.body.includes(`<a class="row" href="/r/${encodeURIComponent(b.slug)}"`));
+  assert.ok(!home2.body.includes(`<a class="row" href="/r/${encodeURIComponent(a.slug)}"`));
+
+  // 平铺呈现：逐篇列出并标注所属分组，选择会被记住
+  const flat = await app.inject('/?view=flat');
+  for (const x of [a, b, c]) assert.ok(flat.body.includes(`<a class="row" href="/r/${encodeURIComponent(x.slug)}"`));
+  assert.ok(flat.body.includes('关联分组：主题 A 系列') && !flat.body.includes('has-attached'));
+  const viewCookie = flat.cookies.find((ck) => ck.name === 'rs_view');
+  assert.equal(viewCookie.value, 'flat');
+  const remembered = await app.inject({ url: '/', cookies: { rs_view: 'flat' } });
+  assert.ok(!remembered.body.includes('has-attached'));
+  assert.ok((await app.inject('/?view=group')).body.includes('has-attached'));
+
+  // 主报告移出分组后自动恢复默认
+  await adminPost(`/admin/groups/${g.id}/remove/${idOf(b)}`, {});
+  assert.equal(db.get('SELECT primary_report_id AS p FROM report_groups WHERE id = :id', { id: g.id }).p, null);
+  await adminPost(`/admin/groups/${g.id}/add`, { report_id: String(idOf(b)) });
+  await adminPost(`/admin/groups/${g.id}/order`, { [`o:${idOf(a)}`]: '1', [`o:${idOf(b)}`]: '2', [`o:${idOf(c)}`]: '3' });
+
+  const page = await app.inject(`/r/${encodeURIComponent(b.slug)}`);
+  assert.ok(page.body.includes('class="group-nav"') && page.body.includes('第 2 篇，共 3 篇'));
+  assert.ok(page.body.includes('上一篇') && page.body.includes('下一篇'));
+  const gp = await app.inject(`/g/${encodeURIComponent(g.slug)}`);
+  assert.equal(gp.statusCode, 200);
+  assert.ok(gp.body.includes('共 3 篇'));
+
+  // 下架一篇后，读者看到的组内导航只剩两篇
+  await adminPost(`/admin/reports/${idOf(c)}/status`, { status: 'unpublished' });
+  const page2 = await app.inject(`/r/${encodeURIComponent(b.slug)}`);
+  assert.ok(page2.body.includes('共 2 篇') && !page2.body.includes('主题A-3_附录</span>'));
+  // 删除分组后恢复独立展示
+  await adminPost(`/admin/groups/${g.id}/delete`, {});
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM reports WHERE group_id IS NOT NULL').n, 0);
+  assert.ok(!(await app.inject('/')).body.includes('has-attached'));
+});
+
+test('备份保留策略：数量、天数、总量', async () => {
+  const { mkdirSync, writeFileSync, utimesSync, readdirSync } = await import('node:fs');
+  const dir = join(tmp, 'policy');
+  mkdirSync(dir, { recursive: true });
+  const { createStore } = await import('../src/services/store.js');
+  const s = createStore(db);
+  const make = (i, daysAgo, kb) => {
+    const f = join(dir, `site-2026090${i}-120000.db`);
+    writeFileSync(f, Buffer.alloc(kb * 1024));
+    const t = (Date.now() - daysAgo * 86400000) / 1000;
+    utimesSync(f, t, t);
+  };
+  const list = () => readdirSync(dir).sort();
+  // 数量
+  for (let i = 1; i <= 6; i++) make(i, 7 - i, 400);
+  s.pruneBackups(dir, { keepCount: 3, keepDays: 0, maxMB: 0 });
+  assert.deepEqual(list(), ['site-20260904-120000.db', 'site-20260905-120000.db', 'site-20260906-120000.db']);
+  // 天数：各文件 6.5…1.5 天前，保留 3 天内的（避开边界，文件时间只精确到秒）
+  for (let i = 1; i <= 6; i++) make(i, 7.5 - i, 400);
+  s.pruneBackups(dir, { keepCount: 0, keepDays: 3, maxMB: 0 });
+  assert.deepEqual(list(), ['site-20260905-120000.db', 'site-20260906-120000.db']);
+  // 总量：6 × 400KB，上限 1MB 只能留 2 份
+  for (let i = 1; i <= 6; i++) make(i, 7 - i, 400);
+  s.pruneBackups(dir, { keepCount: 0, keepDays: 0, maxMB: 1 });
+  assert.deepEqual(list(), ['site-20260905-120000.db', 'site-20260906-120000.db']);
+  // 全部超标时也保留最新一份
+  s.pruneBackups(dir, { keepCount: 1, keepDays: 0, maxMB: 0 });
+  assert.deepEqual(list(), ['site-20260906-120000.db']);
+  // 后台保存策略
+  assert.equal((await adminPost('/admin/settings/backup-policy', { enabled: '1', intervalHours: '12', keepCount: '5', keepDays: '10', maxMB: '200' })).statusCode, 303);
+  assert.deepEqual(JSON.parse(db.getMeta('backup_policy')), { enabled: 1, intervalHours: 12, keepCount: 5, keepDays: 10, maxMB: 200 });
+  const settings = await adminGet('/admin/settings');
+  assert.ok(settings.body.includes('每 12 小时') && settings.body.includes('磁盘可用'));
+});
+
+test('关于页链接到 claude-octopus 仓库', async () => {
+  const about = await app.inject('/about');
+  assert.ok(about.body.includes('href="https://github.com/nyldn/claude-octopus"'));
+});

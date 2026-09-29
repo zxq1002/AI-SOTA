@@ -1,0 +1,212 @@
+// SQLite 存储层：使用 Node 内置 node:sqlite，无原生编译依赖，便于 ARM 部署
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+// 迁移按顺序追加，已执行的版本号记录在 meta.schema_version
+const MIGRATIONS = [
+  `
+  CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+
+  CREATE TABLE reports (
+    id INTEGER PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    source_key TEXT NOT NULL,              -- 由文件名去掉版本号得到，用于把新上传匹配到已有报告
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'external',   -- discussion 讨论组共识 | external 其他报告
+    tags TEXT NOT NULL DEFAULT '',               -- 逗号分隔
+    status TEXT NOT NULL DEFAULT 'draft',        -- draft 未上架过 | published 已上架 | unpublished 已下架
+    visibility TEXT NOT NULL DEFAULT 'public',   -- public 公开 | private 需口令
+    password_hash TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    current_version_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    published_at TEXT
+  );
+  CREATE INDEX idx_reports_source_key ON reports(source_key);
+
+  CREATE TABLE versions (
+    id INTEGER PRIMARY KEY,
+    report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,                  -- 站内修订序号，从 1 递增
+    label TEXT,                            -- 文档自述版本号，如 v1.4
+    doc_date TEXT,                         -- 文档自述更新日期
+    content TEXT NOT NULL,                 -- 脱敏后的 Markdown（原文不落库）
+    html TEXT NOT NULL,
+    toc TEXT NOT NULL DEFAULT '[]',
+    render_rev INTEGER NOT NULL DEFAULT 0,
+    words INTEGER NOT NULL DEFAULT 0,
+    source_name TEXT,
+    source_sha256 TEXT,                    -- 上传原文的摘要，用于判断本地文件是否已发布
+    content_sha256 TEXT NOT NULL,
+    redactions INTEGER NOT NULL DEFAULT 0,
+    scan_summary TEXT NOT NULL DEFAULT '{}',
+    note TEXT,
+    public_visible INTEGER NOT NULL DEFAULT 0,   -- 归档版本是否对读者可见，默认不可见
+    created_at TEXT NOT NULL,
+    created_by TEXT,
+    UNIQUE (report_id, seq)
+  );
+
+  CREATE TABLE drafts (
+    id TEXT PRIMARY KEY,
+    source_name TEXT,
+    raw TEXT NOT NULL,                     -- 待审原文，提交或过期后删除
+    meta TEXT NOT NULL,
+    target_report_id INTEGER,
+    origin TEXT NOT NULL DEFAULT 'web',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    created_by TEXT
+  );
+
+  CREATE TABLE rules (
+    id INTEGER PRIMARY KEY,
+    builtin_key TEXT UNIQUE,               -- 内置规则标识；自定义规则为空
+    kind TEXT NOT NULL,                    -- builtin | keyword | regex
+    name TEXT NOT NULL,
+    pattern TEXT,
+    ignore_case INTEGER NOT NULL DEFAULT 1,
+    action TEXT NOT NULL DEFAULT 'mask',   -- mask 自动脱敏 | block 须人工确认 | warn 仅提示
+    replacement TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE whitelist (
+    id INTEGER PRIMARY KEY,
+    value TEXT NOT NULL UNIQUE,
+    note TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE tokens (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    prefix TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT
+  );
+
+  CREATE TABLE audit (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT,
+    detail TEXT
+  );
+  CREATE INDEX idx_audit_at ON audit(at);
+  `,
+  // v2：报告类型可维护；报告关联分组
+  `
+  CREATE TABLE categories (
+    key TEXT PRIMARY KEY,                  -- 链接中使用的标识（?cat=key），创建后不可修改
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',  -- 分类说明，前台悬浮提示
+    style TEXT NOT NULL DEFAULT 'default', -- consensus：讨论组样式（三色标记、讨论组说明）| default
+    sort INTEGER NOT NULL DEFAULT 0,
+    system INTEGER NOT NULL DEFAULT 0,     -- 系统分类不可删除（发布命令依赖）
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  INSERT INTO categories(key, name, description, style, sort, system, created_at, updated_at) VALUES
+    ('discussion', '讨论组共识', 'Claude、Codex、Antigravity 三家模型各持一票，独立作答、交叉质询，经多轮复审、三票取二通过，且强模型提出的阻塞项全部闭环后定稿的报告。', 'consensus', 10, 1, datetime('now'), datetime('now')),
+    ('external', '技术研究', '围绕具体技术问题的调研、方案与故障分析报告，未经讨论组表决。', 'default', 20, 1, datetime('now'), datetime('now')),
+    ('interpretation', '报告解读', '对已发布报告的导读与解读，帮助读者快速把握结论与要点。', 'default', 30, 0, datetime('now'), datetime('now'));
+
+  CREATE TABLE report_groups (
+    id INTEGER PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ALTER TABLE reports ADD COLUMN group_id INTEGER REFERENCES report_groups(id) ON DELETE SET NULL;
+  ALTER TABLE reports ADD COLUMN group_order INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX idx_reports_group ON reports(group_id);
+  `,
+  // v3：分组主报告（首页分组呈现时代表整组；为空则取组内顺序第一篇）
+  `
+  ALTER TABLE report_groups ADD COLUMN primary_report_id INTEGER REFERENCES reports(id) ON DELETE SET NULL;
+  `,
+];
+
+export function openDb(path) {
+  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
+  migrate(db);
+  return wrap(db);
+}
+
+function migrate(db) {
+  const hasMeta = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
+  let current = 0;
+  if (hasMeta) {
+    const row = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get();
+    current = row ? Number(row.value) : 0;
+  }
+  for (let i = current; i < MIGRATIONS.length; i++) {
+    db.exec('BEGIN');
+    try {
+      db.exec(MIGRATIONS[i]);
+      db.prepare("INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .run(String(i + 1));
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+}
+
+// 轻量封装：语句缓存 + 事务
+function wrap(db) {
+  const cache = new Map();
+  const stmt = (sql) => {
+    let s = cache.get(sql);
+    if (!s) { s = db.prepare(sql); cache.set(sql, s); }
+    return s;
+  };
+  let depth = 0;
+  return {
+    raw: db,
+    get: (sql, params = {}) => stmt(sql).get(params),
+    all: (sql, params = {}) => stmt(sql).all(params),
+    run: (sql, params = {}) => stmt(sql).run(params),
+    exec: (sql) => db.exec(sql),
+    tx(fn) {
+      if (depth > 0) return fn();
+      db.exec('BEGIN IMMEDIATE');
+      depth++;
+      try {
+        const r = fn();
+        db.exec('COMMIT');
+        return r;
+      } catch (e) {
+        db.exec('ROLLBACK');
+        throw e;
+      } finally {
+        depth--;
+      }
+    },
+    getMeta(key) {
+      const r = stmt('SELECT value FROM meta WHERE key = :key').get({ key });
+      return r ? r.value : null;
+    },
+    setMeta(key, value) {
+      stmt('INSERT INTO meta(key, value) VALUES(:key, :value) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .run({ key, value: String(value) });
+    },
+    close: () => db.close(),
+  };
+}
+
+export const now = () => new Date().toISOString();

@@ -1,0 +1,774 @@
+// 后台页面
+import { html, raw, esc, day, dateTime } from '../lib/html.js';
+import { themeToggle, brand } from './layout.js';
+import { config } from '../config.js';
+import { STATUS_LABEL } from '../services/store.js';
+import { categories, catName } from '../lib/categories.js';
+import { ACTION_LABEL } from '../lib/scanner.js';
+import { fmtWords } from './public.js';
+
+const NAV = [
+  ['reports', '/admin', '报告'],
+  ['upload', '/admin/upload', '上传'],
+  ['groups', '/admin/groups', '关联分组'],
+  ['categories', '/admin/categories', '报告类型'],
+  ['drafts', '/admin/drafts', '待审核'],
+  ['rules', '/admin/rules', '脱敏规则'],
+  ['rescan', '/admin/rescan', '全量复查'],
+  ['tokens', '/admin/tokens', '发布令牌'],
+  ['audit', '/admin/audit', '操作记录'],
+  ['settings', '/admin/settings', '设置'],
+];
+
+const csrfField = (t) => html`<input type="hidden" name="_csrf" value="${t}">`;
+
+function statusBadge(s) {
+  const cls = s === 'published' ? 'ok' : s === 'unpublished' ? 'warn' : 'off';
+  return html`<span class="badge ${cls}">${STATUS_LABEL[s] || s}</span>`;
+}
+
+function actionBadge(a) {
+  return html`<span class="badge act-${a}">${ACTION_LABEL[a] || a}</span>`;
+}
+
+// 二次确认按钮：第一次点击变为确认态，4 秒内再次点击才提交（不使用浏览器原生弹窗）
+function confirmBtn(label, confirmLabel, cls = 'btn sm danger') {
+  return html`<button type="submit" class="${cls}" data-confirm="${confirmLabel}">${label}</button>`;
+}
+
+function postForm(action, csrf, inner, cls = 'inline') {
+  return html`<form method="post" action="${action}" class="${cls}">${csrfField(csrf)}${inner}</form>`;
+}
+
+export function adminLayout({ title, body, nav, csrf, flash, assetVer, draftCount = 0 }) {
+  const v = assetVer || '1';
+  return html`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<title>${title} | 后台 | ${config.siteTitle}</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<script src="/static/js/theme-init.js?v=${v}"></script>
+<link rel="stylesheet" href="/static/css/site.css?v=${v}">
+<link rel="stylesheet" href="/static/css/admin.css?v=${v}">
+</head>
+<body class="is-admin">
+<header class="topbar">
+  <div class="wrap">
+    ${brand('/admin', '后台')}
+    <span class="spacer"></span>
+    <a class="btn hide-sm" href="/" target="_blank" rel="noopener">查看站点</a>
+    ${csrf ? postForm('/admin/logout', csrf, html`<button class="btn" type="submit">退出</button>`) : ''}
+    ${themeToggle()}
+  </div>
+</header>
+${nav ? html`<nav class="admin-nav" aria-label="后台导航"><div class="wrap">
+  ${NAV.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${k === 'drafts' && draftCount ? html`<span class="badge warn">${draftCount}</span>` : ''}</a>`)}
+</div></nav>` : ''}
+<main class="admin-main"><div class="wrap">
+  ${flash ? html`<div class="flash ${flash.type || ''}" role="status">${flash.text}</div>` : ''}
+  ${body}
+</div></main>
+<script src="/static/js/site.js?v=${v}" defer></script>
+<script src="/static/js/admin.js?v=${v}" defer></script>
+</body>
+</html>`;
+}
+
+// ---------- 登录 ----------
+export function loginPage({ error, next, assetVer }) {
+  const body = html`<div class="narrow" style="margin-top:40px">
+    <h1>登录后台</h1>
+    <p>管理报告的上架、版本与脱敏规则。</p>
+    ${error ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
+    <form method="post" action="/admin/login">
+      <input type="hidden" name="next" value="${next || ''}">
+      <div class="field"><label for="u">用户名</label><input id="u" name="username" autocomplete="username" required autofocus></div>
+      <div class="field"><label for="p">密码</label><input id="p" name="password" type="password" autocomplete="current-password" required></div>
+      <button class="btn primary" type="submit">登录</button>
+    </form>
+  </div>`;
+  return adminLayout({ title: '登录', body, assetVer });
+}
+
+// ---------- 报告列表 ----------
+export function dashboardPage({ list, stats, filter, q, csrf, ...rest }) {
+  const tabs = [['', '全部'], ['published', '已上架'], ['unpublished', '已下架'], ['draft', '未上架']];
+  const body = html`
+  <div class="page-head">
+    <div><h1>报告</h1><p>上架后读者可见；每次上传新内容会自动归档旧版本。</p></div>
+    <div class="actions">
+      ${stats.untagged ? postForm('/admin/reports/auto-tag', csrf, html`<button class="btn" type="submit" title="按正文内容为没有标签的报告补充建议标签">为 ${stats.untagged} 篇无标签报告补充标签</button>`) : ''}
+      <a class="btn primary" href="/admin/upload">上传报告</a>
+    </div>
+  </div>
+  <div class="stats">
+    <div class="stat"><b>${stats.reports}</b><span>报告总数</span></div>
+    <div class="stat"><b>${stats.published}</b><span>已上架</span></div>
+    <div class="stat"><b>${stats.versions}</b><span>版本总数</span></div>
+    <div class="stat"><a href="/admin/drafts"><b>${stats.drafts}</b><span>待审核</span></a></div>
+  </div>
+  <div class="controls" style="border-top-width:1px;margin-bottom:16px">
+    <nav class="seg">${tabs.map(([k, l]) => html`<a href="/admin${k ? `?status=${k}` : ''}${q ? `${k ? '&' : '?'}q=${encodeURIComponent(q)}` : ''}" aria-current="${(filter || '') === k ? 'true' : 'false'}">${l}</a>`)}</nav>
+    <form class="search" method="get" action="/admin">
+      ${filter ? html`<input type="hidden" name="status" value="${filter}">` : ''}
+      <input name="q" type="search" value="${q || ''}" placeholder="搜索标题或正文" aria-label="搜索报告">
+      <button type="submit">搜索</button>
+    </form>
+  </div>
+  ${list.rows.length ? html`<div class="tbl-wrap"><table class="tbl">
+    <thead><tr><th>报告</th><th>状态</th><th>分类</th><th class="num">文档版本</th><th class="num">站内版本</th><th>最近更新</th><th>操作</th></tr></thead>
+    <tbody>
+    ${list.rows.map((r) => html`<tr>
+      <td class="title-cell"><a href="/admin/reports/${r.id}">${r.title}</a>
+        <span class="sub">/r/${r.slug}${r.visibility === 'private' ? '（私密）' : ''}${r.pinned ? '（置顶）' : ''}</span></td>
+      <td>${statusBadge(r.status)}</td>
+      <td class="nowrap">${catName(r.category)}</td>
+      <td class="num">${r.cur_label || '—'}</td>
+      <td class="num">r${r.cur_seq || 0} / ${r.version_count}</td>
+      <td class="nowrap">${dateTime(r.updated_at)}</td>
+      <td><div class="row-actions">
+        <a class="btn sm" href="/r/${encodeURIComponent(r.slug)}" target="_blank" rel="noopener">查看</a>
+        ${r.status === 'published'
+          ? postForm(`/admin/reports/${r.id}/status`, csrf, html`<input type="hidden" name="status" value="unpublished"><button class="btn sm" type="submit">下架</button>`)
+          : postForm(`/admin/reports/${r.id}/status`, csrf, html`<input type="hidden" name="status" value="published"><button class="btn sm primary" type="submit">上架</button>`)}
+      </div></td>
+    </tr>`)}
+    </tbody></table></div>
+    ${list.pages > 1 ? html`<nav class="pager">
+      ${list.page > 1 ? html`<a href="?page=${list.page - 1}${filter ? `&status=${filter}` : ''}">上一页</a>` : html`<span></span>`}
+      <span>第 ${list.page} / ${list.pages} 页，共 ${list.total} 篇</span>
+      ${list.page < list.pages ? html`<a href="?page=${list.page + 1}${filter ? `&status=${filter}` : ''}">下一页</a>` : html`<span></span>`}
+    </nav>` : ''}`
+    : html`<div class="panel empty"><strong>${q || filter ? '没有符合条件的报告' : '还没有报告'}</strong>${q || filter ? '' : html`<a href="/admin/upload">上传第一篇报告</a>，或用本地命令 <code class="inline">publish.sh</code> 发布。`}</div>`}`;
+  return adminLayout({ title: '报告', body, nav: 'reports', csrf, ...rest });
+}
+
+// ---------- 上传 ----------
+export function uploadPage({ csrf, reports, target, maxMB, ...rest }) {
+  const body = html`
+  <div class="page-head"><div><h1>上传报告</h1><p>支持 Markdown（.md）。上传后先进入敏感信息审核，确认后才会生成版本。</p></div></div>
+  <form class="panel" method="post" action="/admin/upload" enctype="multipart/form-data" data-upload-form>
+    ${csrfField(csrf)}
+    <label class="dropzone" data-dropzone>
+      <strong>拖入 Markdown 文件，或点击选择</strong>
+      <span>可一次选择多个文件，单个不超过 ${maxMB} MB。同名报告（忽略文件名中的版本号）会自动识别为新版本。</span>
+      <input type="file" name="files" accept=".md,.markdown,text/markdown,text/plain" multiple class="visually-hidden" data-file-input>
+    </label>
+    <ul class="file-list" data-file-list></ul>
+    <div class="grid-2" style="margin-top:16px">
+      <div class="field"><label for="category">分类</label>
+        <select id="category" name="category">
+          <option value="">自动（沿用已有报告，新报告为“技术研究”）</option>
+          ${categories().map((c) => html`<option value="${c.key}">${c.name}</option>`)}
+        </select></div>
+      <div class="field"><label for="target">归入报告</label>
+        <select id="target" name="target">
+          <option value="">自动识别</option>
+          <option value="new">作为新报告</option>
+          ${reports.map((r) => html`<option value="${r.id}" ${String(target) === String(r.id) ? raw('selected') : ''}>更新：${r.title}</option>`)}
+        </select>
+        <span class="hint">多文件上传时，指定报告只对第一个文件生效。</span></div>
+      <div class="field"><label for="tags">标签</label><input id="tags" name="tags" placeholder="用逗号分隔，留空则沿用"></div>
+    </div>
+    <details class="fold"><summary>或直接粘贴 Markdown</summary>
+      <div class="field"><label for="paste-name">文件名</label><input id="paste-name" name="paste_name" placeholder="例如：某某分析报告-v1.0.md"></div>
+      <div class="field"><label for="paste">内容</label><textarea id="paste" name="paste" class="editor" style="min-height:220px"></textarea></div>
+    </details>
+    <div class="form-actions"><button class="btn primary" type="submit">上传并检查</button></div>
+  </form>`;
+  return adminLayout({ title: '上传报告', body, nav: 'upload', csrf, ...rest });
+}
+
+// ---------- 待审列表 ----------
+export function draftsPage({ drafts, csrf, ...rest }) {
+  const body = html`
+  <div class="page-head"><div><h1>待审核</h1><p>待审稿保存原文，提交或丢弃后删除；${config.draftTtlDays} 天未处理的会自动清理。</p></div>
+    <div class="actions"><a class="btn primary" href="/admin/upload">上传报告</a></div></div>
+  ${drafts.length ? html`<div class="tbl-wrap"><table class="tbl">
+    <thead><tr><th>文件</th><th>归入</th><th>来源</th><th>上传时间</th><th>操作</th></tr></thead>
+    <tbody>${drafts.map((d) => html`<tr>
+      <td class="title-cell"><a href="/admin/drafts/${d.id}">${d.meta.title}</a><span class="sub">${d.source_name || '粘贴内容'}${d.meta.label ? `，${d.meta.label}` : ''}</span></td>
+      <td>${d.target ? html`更新 <a href="/admin/reports/${d.target.id}">${d.target.title}</a>` : html`<span class="badge">新报告</span>`}</td>
+      <td class="nowrap">${d.origin === 'api' ? `命令行（${d.created_by || ''}）` : '后台上传'}</td>
+      <td class="nowrap">${dateTime(d.created_at)}</td>
+      <td><div class="row-actions"><a class="btn sm primary" href="/admin/drafts/${d.id}">审核</a>
+        ${postForm(`/admin/drafts/${d.id}/discard`, csrf, confirmBtn('丢弃', '确认丢弃'))}</div></td>
+    </tr>`)}</tbody></table></div>`
+    : html`<div class="panel empty"><strong>没有待审核的稿件</strong>上传的报告检查通过后会直接出现在报告列表。</div>`}`;
+  return adminLayout({ title: '待审核', body, nav: 'drafts', csrf, ...rest });
+}
+
+// ---------- 审核页 ----------
+export function draftReviewPage({ draft, reports, csrf, ...rest }) {
+  const { meta, scan, target } = draft;
+  const hits = scan.hits;
+  const s = scan.summary;
+  const rulesInHits = [...new Set(hits.map((h) => h.ruleName))];
+  const isNew = !target;
+  const body = html`
+  <div class="page-head">
+    <div><h1>审核：${meta.title}</h1>
+      <p>${draft.source_name || '粘贴内容'}${meta.label ? `，文档版本 ${meta.label}` : ''}${meta.docDate ? `，文档日期 ${meta.docDate}` : ''}。
+      ${target ? html`将作为 <a href="/admin/reports/${target.id}">${target.title}</a> 的新版本（当前 ${target.cur_label || ''} r${target.cur_seq || 0}）。` : '将创建新报告。'}</p></div>
+    <div class="actions">
+      <a class="btn" href="/admin/drafts/${draft.id}/preview" target="_blank" rel="noopener">预览（按默认处置）</a>
+      ${postForm(`/admin/drafts/${draft.id}/discard`, csrf, confirmBtn('丢弃', '确认丢弃', 'btn danger'))}
+    </div>
+  </div>
+
+  <form method="post" action="/admin/drafts/${draft.id}/commit" data-review-form>
+    ${csrfField(csrf)}
+    <section class="panel">
+      <h2>敏感信息检查</h2>
+      ${hits.length ? html`
+        <p class="desc">共 ${s.total} 处命中。“自动脱敏”和“人工确认”默认替换，“仅提示”默认保留。选择“白名单”会保留原文，并把该内容加入白名单，以后不再提示。</p>
+        <div class="scan-summary">
+          ${s.byAction.mask ? html`<span class="badge act-mask">自动脱敏 ${s.byAction.mask}</span>` : ''}
+          ${s.byAction.block ? html`<span class="badge act-block">人工确认 ${s.byAction.block}</span>` : ''}
+          ${s.byAction.warn ? html`<span class="badge act-warn">仅提示 ${s.byAction.warn}</span>` : ''}
+          ${Object.entries(s.byRule).map(([k, n]) => html`<span class="badge">${k} ${n}</span>`)}
+        </div>
+        ${scan.truncated ? html`<div class="flash warn" style="margin-top:12px">命中过多，已截断显示。建议检查规则是否过宽。</div>` : ''}
+        <div class="rule-bulk" style="margin-top:16px">
+          <span class="muted">批量处置：</span>
+          <select data-bulk-rule aria-label="选择规则">
+            <option value="*">全部命中</option>
+            ${rulesInHits.map((r) => html`<option value="${r}">${r}</option>`)}
+          </select>
+          <button type="button" class="btn sm" data-bulk="mask">全部脱敏</button>
+          <button type="button" class="btn sm" data-bulk="keep">全部保留</button>
+        </div>
+        <div class="tbl-wrap"><table class="tbl hits">
+          <thead><tr><th class="num">行</th><th>规则</th><th>上下文</th><th>替换为</th><th>处置</th></tr></thead>
+          <tbody>${hits.map((h) => {
+            const def = h.action === 'warn' ? 'keep' : 'mask';
+            return html`<tr data-rule="${h.ruleName}">
+              <td class="num">${h.line}</td>
+              <td class="nowrap">${h.ruleName}<br>${actionBadge(h.action)}</td>
+              <td><div class="ctx">${h.before}<mark>${h.text}</mark>${h.after}</div></td>
+              <td><div class="rep">${h.replacement}</div></td>
+              <td><div class="decide" role="radiogroup" aria-label="第 ${h.line} 行处置">
+                <label><input type="radio" name="d:${h.fp}" value="mask" ${def === 'mask' ? raw('checked') : ''}><span>脱敏</span></label>
+                <label><input type="radio" name="d:${h.fp}" value="keep" ${def === 'keep' ? raw('checked') : ''}><span>保留</span></label>
+                <label><input type="radio" name="d:${h.fp}" value="allow"><span>白名单</span></label>
+              </div></td>
+            </tr>`;
+          })}</tbody></table></div>`
+        : html`<p class="desc" style="margin:0">未发现敏感信息。</p>`}
+    </section>
+
+    <section class="panel">
+      <h2>报告信息</h2>
+      <p class="desc">已按正文自动识别，可以修改。</p>
+      <div class="grid-2">
+        <div class="field"><label for="title">标题</label><input id="title" name="title" value="${meta.title}" required maxlength="200"></div>
+        <div class="field"><label for="target">归入报告</label>
+          <select id="target" name="target">
+            <option value="new" ${isNew ? raw('selected') : ''}>作为新报告</option>
+            ${reports.map((r) => html`<option value="${r.id}" ${target && target.id === r.id ? raw('selected') : ''}>更新：${r.title}</option>`)}
+          </select></div>
+        <div class="field"><label for="category">分类</label>
+          <select id="category" name="category">
+            ${categories().map((c) => html`<option value="${c.key}" ${meta.category === c.key ? raw('selected') : ''}>${c.name}</option>`)}
+          </select></div>
+        <div class="field"><label for="tags">标签</label><input id="tags" name="tags" value="${meta.tags}" placeholder="用逗号分隔"></div>
+        <div class="field" data-new-only><label for="slug">链接标识</label><input id="slug" name="slug" value="${meta.slug}" maxlength="80">
+          <span class="hint">访问地址为 /r/链接标识；仅新报告生效。</span></div>
+        <div class="field" data-new-only><label for="visibility">可见范围</label>
+          <select id="visibility" name="visibility">
+            <option value="public" ${meta.visibility !== 'private' ? raw('selected') : ''}>公开</option>
+            <option value="private" ${meta.visibility === 'private' ? raw('selected') : ''}>私密（凭口令访问）</option>
+          </select></div>
+        <div class="field" data-new-only><label for="password">访问口令</label><input id="password" name="password" type="text" autocomplete="off" placeholder="私密报告必填，至少 4 位"></div>
+        <div class="field"><label for="note">版本备注</label><input id="note" name="note" maxlength="200" placeholder="例如：第 4 轮复审定稿"></div>
+      </div>
+      <div class="field"><label for="summary">摘要</label><textarea id="summary" name="summary" maxlength="400">${meta.summary}</textarea></div>
+      <div class="form-actions">
+        <label class="check"><input type="checkbox" name="publish" value="1" ${!target || target.status === 'published' ? raw('checked') : ''}> 提交后上架</label>
+        <button class="btn primary" type="submit">提交</button>
+        <span class="muted" style="font-size:var(--fs-sm)">${target && target.status === 'published' ? '该报告已上架，新版本提交后立即对读者生效。' : ''}</span>
+      </div>
+    </section>
+  </form>
+
+  <section class="panel">
+    <details class="fold"><summary>编辑原文后重新检查</summary>
+      <form method="post" action="/admin/drafts/${draft.id}/content">
+        ${csrfField(csrf)}
+        <textarea name="raw" class="editor" spellcheck="false" aria-label="Markdown 原文">${draft.raw}</textarea>
+        <div class="form-actions"><button class="btn" type="submit">保存并重新检查</button></div>
+      </form>
+    </details>
+  </section>`;
+  return adminLayout({ title: '审核', body, nav: 'drafts', csrf, ...rest });
+}
+
+// ---------- 报告详情 ----------
+export function reportAdminPage({ report, versions, groups = [], group = null, csrf, ...rest }) {
+  const base = `/r/${encodeURIComponent(report.slug)}`;
+  const body = html`
+  <div class="page-head">
+    <div><h1>${report.title}</h1>
+      <p>${statusBadge(report.status)} ${report.visibility === 'private' ? html`<span class="badge warn">私密</span>` : ''}
+        ${catName(report.category)}，${report.version_count} 个版本，创建于 ${day(report.created_at)}${report.published_at ? `，首次上架 ${day(report.published_at)}` : ''}</p></div>
+    <div class="actions">
+      <a class="btn" href="${base}" target="_blank" rel="noopener">查看</a>
+      <a class="btn" href="/admin/upload?target=${report.id}">上传新版本</a>
+      ${report.status === 'published'
+        ? postForm(`/admin/reports/${report.id}/status`, csrf, html`<input type="hidden" name="status" value="unpublished"><button class="btn" type="submit">下架</button>`)
+        : postForm(`/admin/reports/${report.id}/status`, csrf, html`<input type="hidden" name="status" value="published"><button class="btn primary" type="submit">上架</button>`)}
+    </div>
+  </div>
+
+  <section class="panel">
+    <h2>版本</h2>
+    <p class="desc">上传新内容会生成新版本，旧版本自动归档。归档版本默认不对读者公开，可逐个设为公开；恢复会以旧内容生成一个新版本。</p>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th>站内版本</th><th>文档版本</th><th>归档时间</th><th class="num">字数</th><th class="num">脱敏</th><th>备注</th><th>读者可见</th><th>操作</th></tr></thead>
+      <tbody>${versions.map((v, i) => {
+        const isCur = v.id === report.current_version_id;
+        const prev = versions[i + 1];
+        return html`<tr class="${isCur ? 'is-current' : ''}">
+          <td class="nowrap"><b>r${v.seq}</b> ${isCur ? html`<span class="badge ok">当前</span>` : ''}</td>
+          <td class="nowrap">${v.label || '—'}${v.doc_date ? html`<span class="sub">${v.doc_date}</span>` : ''}</td>
+          <td class="nowrap">${dateTime(v.created_at)}<span class="sub">${v.created_by || ''}</span></td>
+          <td class="num">${fmtWords(v.words)}</td>
+          <td class="num">${v.redactions || 0}</td>
+          <td>${v.note || ''}<span class="sub">${v.source_name || ''}</span></td>
+          <td>${isCur ? html`<span class="muted">当前版本始终随报告可见</span>` : postForm(`/admin/versions/${v.id}/visibility`, csrf,
+            html`<input type="hidden" name="visible" value="${v.public_visible ? '0' : '1'}"><button class="btn sm" type="submit" title="点击切换">${v.public_visible ? '已公开' : '未公开'}</button>`)}</td>
+          <td><div class="row-actions">
+            <a class="btn sm" href="${base}/v/${v.seq}" target="_blank" rel="noopener">查看</a>
+            ${prev ? html`<a class="btn sm" href="/admin/reports/${report.id}/diff?from=${prev.seq}&to=${v.seq}">与上一版对比</a>` : ''}
+            ${!isCur ? postForm(`/admin/versions/${v.id}/restore`, csrf, confirmBtn('恢复', '确认恢复', 'btn sm')) : ''}
+            ${!isCur ? postForm(`/admin/versions/${v.id}/delete`, csrf, confirmBtn('删除', '确认删除')) : ''}
+          </div></td>
+        </tr>`;
+      })}</tbody></table></div>
+    ${versions.length > 1 ? html`<form method="get" action="/admin/reports/${report.id}/diff" class="form-actions" style="margin-top:12px">
+      <span class="muted" style="font-size:var(--fs-sm)">任选两版对比：</span>
+      <select name="from" class="ver-select" aria-label="旧版本">${versions.map((v, i) => html`<option value="${v.seq}" ${i === 1 ? raw('selected') : ''}>r${v.seq} ${v.label || ''}</option>`)}</select>
+      <select name="to" class="ver-select" aria-label="新版本">${versions.map((v, i) => html`<option value="${v.seq}" ${i === 0 ? raw('selected') : ''}>r${v.seq} ${v.label || ''}</option>`)}</select>
+      <button class="btn sm" type="submit">对比</button>
+    </form>` : ''}
+  </section>
+
+  <form class="panel" method="post" action="/admin/reports/${report.id}">
+    ${csrfField(csrf)}
+    <h2>报告信息</h2>
+    <p class="desc">修改标题、摘要和访问方式。上传新版本时，标题和摘要会按新正文刷新。</p>
+    <div class="grid-2">
+      <div class="field"><label for="title">标题</label><input id="title" name="title" value="${report.title}" required maxlength="200"></div>
+      <div class="field"><label for="slug">链接标识</label><input id="slug" name="slug" value="${report.slug}" maxlength="80"><span class="hint">修改后旧链接失效。</span></div>
+      <div class="field"><label for="category">分类</label>
+        <select id="category" name="category">${categories().map((c) => html`<option value="${c.key}" ${report.category === c.key ? raw('selected') : ''}>${c.name}</option>`)}</select></div>
+      <div class="field"><label for="tags">标签</label><input id="tags" name="tags" value="${report.tags}" placeholder="用逗号分隔"></div>
+      <div class="field"><label for="visibility">可见范围</label>
+        <select id="visibility" name="visibility">
+          <option value="public" ${report.visibility === 'public' ? raw('selected') : ''}>公开</option>
+          <option value="private" ${report.visibility === 'private' ? raw('selected') : ''}>私密（凭口令访问，不出现在列表和订阅中）</option>
+        </select></div>
+      <div class="field"><label for="password">访问口令</label><input id="password" name="password" type="text" autocomplete="off" placeholder="${report.password_hash ? '已设置，留空则不修改' : '未设置'}">
+        ${report.password_hash ? html`<label class="check"><input type="checkbox" name="clear_password" value="1"> 清除口令</label>` : ''}</div>
+    </div>
+    <div class="field"><label for="summary">摘要</label><textarea id="summary" name="summary" maxlength="400">${report.summary}</textarea></div>
+    <div class="form-actions">
+      <label class="check"><input type="checkbox" name="pinned" value="1" ${report.pinned ? raw('checked') : ''}> 在首页置顶</label>
+      <button class="btn primary" type="submit">保存</button>
+    </div>
+  </form>
+
+  <form class="panel" method="post" action="/admin/reports/${report.id}/group">
+    ${csrfField(csrf)}
+    <h2>关联分组</h2>
+    <p class="desc">同一主题拆分成的多篇报告放进同一分组，前台会合并展示，并在报告页提供组内导航。${group ? html`当前属于 <a href="/admin/groups/${group.id}">${group.title}</a>。` : ''}</p>
+    <div class="form-actions">
+      <select name="group_id" class="input" style="width:auto;min-width:240px" aria-label="所属分组">
+        <option value="">不属于任何分组</option>
+        ${groups.map((g) => html`<option value="${g.id}" ${report.group_id === g.id ? raw('selected') : ''}>${g.title}（${g.members} 篇）</option>`)}
+      </select>
+      <label class="check">组内顺序 <input class="input" type="number" name="group_order" min="1" max="99" value="${report.group_order || ''}" placeholder="末尾" style="width:84px"></label>
+      <label class="check"><input type="checkbox" name="primary" value="1" ${group && group.primary_report_id === report.id ? raw('checked') : ''}> 设为主报告</label>
+      <button class="btn" type="submit">保存</button>
+      <a class="btn" href="/admin/groups">管理分组</a>
+    </div>
+  </form>
+
+  <section class="panel warn-zone">
+    <h2>删除报告</h2>
+    <p class="desc">删除报告及其全部 ${report.version_count} 个版本，无法恢复。只想暂时不让读者看到的话，请用“下架”。</p>
+    ${postForm(`/admin/reports/${report.id}/delete`, csrf, confirmBtn('删除报告', '再次点击确认删除', 'btn danger'))}
+  </section>`;
+  return adminLayout({ title: report.title, body, nav: 'reports', csrf, ...rest });
+}
+
+// ---------- 差异对比 ----------
+export function diffPage({ report, from, to, rows, stat, ...rest }) {
+  const body = html`
+  <div class="page-head">
+    <div><h1>版本对比</h1><p><a href="/admin/reports/${report.id}">${report.title}</a>：r${from.seq} ${from.label || ''} → r${to.seq} ${to.label || ''}</p></div>
+  </div>
+  <div class="diff-stat"><span class="add">+${stat.add}</span> 行新增，<span class="del">-${stat.del}</span> 行删除</div>
+  ${rows.length ? html`<div class="diff"><table><tbody>
+    ${rows.map((r) => r.type === 'gap'
+      ? html`<tr class="gap"><td colspan="4">省略 ${r.count} 行未改动内容</td></tr>`
+      : html`<tr class="${r.type}"><td class="ln">${r.a || ''}</td><td class="ln">${r.b || ''}</td><td class="mark">${r.type === 'add' ? '+' : r.type === 'del' ? '-' : ' '}</td><td class="code">${r.text}</td></tr>`)}
+  </tbody></table></div>` : html`<div class="panel empty"><strong>两个版本内容相同</strong></div>`}`;
+  return adminLayout({ title: '版本对比', body, nav: 'reports', ...rest });
+}
+
+// ---------- 规则 ----------
+export function rulesPage({ rules, whitelist, csrf, test, ...rest }) {
+  const builtin = rules.filter((r) => r.kind === 'builtin');
+  const custom = rules.filter((r) => r.kind !== 'builtin');
+  const actionSelect = (name, val, form) => html`<select name="${name}" ${form ? raw(`form="${esc(form)}"`) : ''} aria-label="处置动作">
+    ${Object.entries(ACTION_LABEL).map(([k, l]) => html`<option value="${k}" ${val === k ? raw('selected') : ''}>${l}</option>`)}</select>`;
+  const body = html`
+  <div class="page-head"><div><h1>脱敏规则</h1>
+    <p>上传和发布时按以下规则检查。“自动脱敏”直接替换；“人工确认”会拦截命令行发布，转入待审核；“仅提示”默认保留原文。</p></div>
+    <div class="actions"><a class="btn" href="/admin/rescan">用当前规则复查已发布报告</a></div></div>
+
+  <section class="panel">
+    <h2>标准规则</h2>
+    <p class="desc">内置的标准脱敏规则，匹配逻辑不可修改，可以调整处置方式或停用。</p>
+    ${builtin.map((r) => html`<form class="rule-row" method="post" action="/admin/rules/${r.id}">
+      ${csrfField(csrf)}
+      <div><div class="name">${r.name}</div></div>
+      <div class="note">${r.note}</div>
+      <div class="ctrls">
+        ${actionSelect('action', r.action)}
+        <label class="check"><input type="checkbox" name="enabled" value="1" ${r.enabled ? raw('checked') : ''}> 启用</label>
+        <button class="btn sm" type="submit">保存</button>
+      </div>
+    </form>`)}
+  </section>
+
+  <section class="panel">
+    <h2>自定义规则</h2>
+    <p class="desc">关键词按字面匹配（例如公司名、内部系统名、人名）；正则使用 JavaScript 语法。替换文本留空时替换为 ***。</p>
+    <div class="rule-edit-head"><span>名称</span><span>类型</span><span>关键词或正则</span><span>替换为</span><span>处置</span><span></span></div>
+    ${custom.map((r) => html`<div class="rule-edit">
+      <form id="rule-${r.id}" method="post" action="/admin/rules/${r.id}" hidden>${csrfField(csrf)}</form>
+      <input type="text" name="name" value="${r.name}" form="rule-${r.id}" aria-label="名称">
+      <select name="kind" form="rule-${r.id}" aria-label="类型"><option value="keyword" ${r.kind === 'keyword' ? raw('selected') : ''}>关键词</option><option value="regex" ${r.kind === 'regex' ? raw('selected') : ''}>正则</option></select>
+      <input type="text" class="pattern" name="pattern" value="${r.pattern}" form="rule-${r.id}" aria-label="关键词或正则" required>
+      <input type="text" name="replacement" value="${r.replacement || ''}" form="rule-${r.id}" placeholder="***" aria-label="替换为">
+      ${actionSelect('action', r.action, `rule-${r.id}`)}
+      <div class="row-actions" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <label class="check" title="忽略大小写"><input type="checkbox" name="ignore_case" value="1" form="rule-${r.id}" ${r.ignore_case ? raw('checked') : ''}> Aa</label>
+        <label class="check"><input type="checkbox" name="enabled" value="1" form="rule-${r.id}" ${r.enabled ? raw('checked') : ''}> 启用</label>
+        <button class="btn sm" type="submit" form="rule-${r.id}">保存</button>
+        ${postForm(`/admin/rules/${r.id}/delete`, csrf, confirmBtn('删除', '确认删除'))}
+      </div>
+    </div>`)}
+    <form class="rule-edit" method="post" action="/admin/rules">
+      ${csrfField(csrf)}
+      <input type="text" name="name" placeholder="名称（可选）" aria-label="新规则名称">
+      <select name="kind" aria-label="新规则类型"><option value="keyword">关键词</option><option value="regex">正则</option></select>
+      <input type="text" class="pattern" name="pattern" placeholder="例如：某某银行" required aria-label="新规则内容">
+      <input type="text" name="replacement" placeholder="***" aria-label="新规则替换文本">
+      ${actionSelect('action', 'mask')}
+      <div style="display:flex;gap:6px;align-items:center">
+        <input type="hidden" name="enabled" value="1">
+        <label class="check" title="忽略大小写"><input type="checkbox" name="ignore_case" value="1" checked> Aa</label>
+        <button class="btn sm primary" type="submit">添加</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>白名单</h2>
+    <p class="desc">原文中出现白名单内容的位置不会被任何规则命中，例如公开的客服邮箱、文档示例地址。</p>
+    <form class="form-actions" method="post" action="/admin/whitelist" style="margin-bottom:12px">
+      ${csrfField(csrf)}
+      <input class="input" name="value" placeholder="白名单内容" required style="flex:1 1 220px;width:auto" aria-label="白名单内容">
+      <input class="input" name="note" placeholder="说明（可选）" style="flex:1 1 180px;width:auto" aria-label="说明">
+      <button class="btn primary" type="submit">加入</button>
+    </form>
+    ${whitelist.length ? html`<div class="tbl-wrap"><table class="tbl"><thead><tr><th>内容</th><th>说明</th><th>加入时间</th><th></th></tr></thead><tbody>
+      ${whitelist.map((w) => html`<tr><td><code class="inline">${w.value}</code></td><td>${w.note || ''}</td><td class="nowrap">${dateTime(w.created_at)}</td>
+        <td>${postForm(`/admin/whitelist/${w.id}/delete`, csrf, confirmBtn('移除', '确认移除'))}</td></tr>`)}
+    </tbody></table></div>` : html`<p class="muted" style="margin:0;font-size:var(--fs-sm)">白名单为空。</p>`}
+  </section>
+
+  <section class="panel" id="test">
+    <h2>规则测试</h2>
+    <p class="desc">粘贴一段文字，查看当前规则的命中和替换效果，不会保存任何内容。</p>
+    <form method="post" action="/admin/rules/test#test">
+      ${csrfField(csrf)}
+      <textarea name="text" class="editor" style="min-height:140px" aria-label="测试文本">${test ? test.text : ''}</textarea>
+      <div class="form-actions"><button class="btn" type="submit">测试</button></div>
+    </form>
+    ${test ? html`<div style="margin-top:16px">
+      ${test.hits.length ? html`<div class="tbl-wrap"><table class="tbl hits"><thead><tr><th class="num">行</th><th>规则</th><th>命中</th><th>替换为</th></tr></thead><tbody>
+        ${test.hits.map((h) => html`<tr><td class="num">${h.line}</td><td>${h.ruleName} ${actionBadge(h.action)}</td><td><div class="ctx">${h.before}<mark>${h.text}</mark>${h.after}</div></td><td class="rep">${h.replacement}</td></tr>`)}
+      </tbody></table></div>
+      <h3 style="font-size:var(--fs-md);margin:16px 0 8px">按默认处置的结果</h3>
+      <pre class="token-once" style="white-space:pre-wrap">${test.output}</pre>` : html`<p class="muted">没有命中。</p>`}
+    </div>` : ''}
+  </section>`;
+  return adminLayout({ title: '脱敏规则', body, nav: 'rules', csrf, ...rest });
+}
+
+// ---------- 全量复查 ----------
+export function rescanPage({ results, csrf, ...rest }) {
+  const body = html`
+  <div class="page-head"><div><h1>全量复查</h1><p>用当前规则检查所有报告的当前版本。新增关键词后，可以在这里找出已发布报告中的遗漏。</p></div></div>
+  ${results.length ? results.map((r) => html`<section class="panel">
+    <div class="page-head" style="margin-bottom:8px">
+      <div><h2 style="font-family:var(--font-serif);font-size:var(--fs-lg);margin:0"><a href="/admin/reports/${r.id}">${r.title}</a></h2>
+        <div class="scan-summary">${statusBadge(r.status)}
+          ${r.summary.byAction.mask ? html`<span class="badge act-mask">自动脱敏 ${r.summary.byAction.mask}</span>` : ''}
+          ${r.summary.byAction.block ? html`<span class="badge act-block">人工确认 ${r.summary.byAction.block}</span>` : ''}
+          ${r.summary.byAction.warn ? html`<span class="badge act-warn">仅提示 ${r.summary.byAction.warn}</span>` : ''}
+          ${r.metaHits ? html`<span class="badge act-block">标题/摘要/标签 ${r.metaHits}</span>` : ''}</div></div>
+      ${(r.summary.byAction.mask || r.summary.byAction.block || r.metaHits)
+        ? postForm(`/admin/rescan/${r.id}/apply`, csrf, confirmBtn('脱敏并生成新版本', '确认生成新版本', 'btn primary'))
+        : html`<span class="muted" style="font-size:var(--fs-sm)">只有提示项，无需处理</span>`}
+    </div>
+    ${r.hits.length ? html`<details class="fold"><summary>查看正文 ${r.hits.length} 处命中</summary>
+      <div class="tbl-wrap"><table class="tbl hits"><thead><tr><th class="num">行</th><th>规则</th><th>上下文</th><th>替换为</th></tr></thead><tbody>
+        ${r.hits.slice(0, 300).map((h) => html`<tr><td class="num">${h.line}</td><td class="nowrap">${h.ruleName}<br>${actionBadge(h.action)}</td><td><div class="ctx">${h.before}<mark>${h.text}</mark>${h.after}</div></td><td class="rep">${h.action === 'warn' ? '（保留）' : h.replacement}</td></tr>`)}
+      </tbody></table></div>
+    </details>` : ''}
+  </section>`) : html`<div class="panel empty"><strong>没有发现需要处理的内容</strong>所有报告的当前版本都通过了当前规则。</div>`}`;
+  return adminLayout({ title: '全量复查', body, nav: 'rescan', csrf, ...rest });
+}
+
+// ---------- 令牌 ----------
+export function tokensPage({ tokens, created, csrf, baseUrl, envToken, ...rest }) {
+  const body = html`
+  <div class="page-head"><div><h1>发布令牌</h1><p>本地命令 <code class="inline">publish.sh</code> 通过令牌调用发布接口。令牌只在创建时显示一次。</p></div></div>
+  ${created ? html`<section class="panel">
+    <h2>新令牌已创建</h2>
+    <p class="desc">请立即复制保存，离开本页后无法再次查看。</p>
+    <div class="token-once">${created}</div>
+    <p class="desc" style="margin-top:12px">在本机配置：</p>
+    <pre class="token-once" style="white-space:pre-wrap">./cli/publish.sh login ${baseUrl} ${created}</pre>
+  </section>` : ''}
+  <section class="panel">
+    <h2>创建令牌</h2>
+    <form class="form-actions" method="post" action="/admin/tokens">
+      ${csrfField(csrf)}
+      <input class="input" name="name" placeholder="用途，例如：MacBook 发布" required style="flex:1 1 260px;width:auto" aria-label="令牌用途">
+      <button class="btn primary" type="submit">创建</button>
+    </form>
+  </section>
+  <section class="panel">
+    <h2>已有令牌</h2>
+    ${envToken ? html`<p class="desc">另有一个由部署配置 <code class="inline">PUBLISH_TOKEN</code> 提供的引导令牌，如需停用，请从服务器 .env 删除后重启。</p>` : ''}
+    ${tokens.length ? html`<div class="tbl-wrap"><table class="tbl"><thead><tr><th>用途</th><th>前缀</th><th>创建时间</th><th>最近使用</th><th></th></tr></thead><tbody>
+      ${tokens.map((t) => html`<tr><td>${t.name}</td><td><code class="inline">${t.prefix}…</code></td><td class="nowrap">${dateTime(t.created_at)}</td><td class="nowrap">${t.last_used_at ? dateTime(t.last_used_at) : '从未使用'}</td>
+        <td>${postForm(`/admin/tokens/${t.id}/delete`, csrf, confirmBtn('吊销', '确认吊销'))}</td></tr>`)}
+    </tbody></table></div>` : html`<p class="muted" style="margin:0;font-size:var(--fs-sm)">还没有令牌。</p>`}
+  </section>`;
+  return adminLayout({ title: '发布令牌', body, nav: 'tokens', csrf, ...rest });
+}
+
+// ---------- 操作记录 ----------
+const AUDIT_LABEL = {
+  'report.create': '新建报告', 'version.create': '新增版本', 'report.publish': '上架', 'report.unpublish': '下架',
+  'report.update': '修改报告信息', 'report.delete': '删除报告', 'version.show': '公开历史版本', 'version.hide': '隐藏历史版本',
+  'version.delete': '删除版本', 'version.restore': '恢复版本', 'version.redact': '补充脱敏', 'draft.create': '上传待审',
+  'draft.edit': '编辑待审稿', 'draft.discard': '丢弃待审稿', 'rule.create': '新增规则', 'rule.update': '修改规则', 'rule.delete': '删除规则',
+  'whitelist.add': '加入白名单', 'whitelist.remove': '移出白名单', 'token.create': '创建令牌', 'token.delete': '吊销令牌',
+  'category.create': '新增报告类型', 'category.update': '修改报告类型', 'category.delete': '删除报告类型',
+  'group.primary': '设置主报告', 'group.create': '新建分组', 'group.update': '修改分组', 'group.delete': '删除分组', 'group.assign': '加入分组', 'group.remove': '移出分组', 'group.reorder': '调整组内顺序',
+  'backup.policy': '修改备份策略', 'backup.delete': '删除备份',
+  'login.ok': '登录', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'backup.create': '手动备份',
+};
+
+export function auditPage({ rows, ...rest }) {
+  const body = html`
+  <div class="page-head"><div><h1>操作记录</h1><p>最近 300 条后台和发布接口操作。</p></div></div>
+  <div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>操作人</th><th>操作</th><th>对象</th><th>详情</th></tr></thead><tbody>
+    ${rows.map((r) => html`<tr><td class="nowrap">${dateTime(r.at)}</td><td class="nowrap">${r.actor}</td><td class="nowrap">${AUDIT_LABEL[r.action] || r.action}</td><td>${r.target}</td><td><span class="sub" style="margin:0">${r.detail}</span></td></tr>`)}
+  </tbody></table></div>`;
+  return adminLayout({ title: '操作记录', body, nav: 'audit', ...rest });
+}
+
+// ---------- 设置 ----------
+const mb = (n) => `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 2 : 1)} MB`;
+const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
+
+export function settingsPage({ csrf, backup, info, ...rest }) {
+  const body = html`
+  <div class="page-head"><div><h1>设置</h1></div></div>
+  <form class="panel" method="post" action="/admin/settings/password">
+    ${csrfField(csrf)}
+    <h2>修改管理员密码</h2>
+    <p class="desc">修改后其他设备上的登录会失效。新密码保存在数据库中，优先于部署配置中的初始密码。</p>
+    <div class="grid-2">
+      <div class="field"><label for="cur">当前密码</label><input id="cur" name="current" type="password" autocomplete="current-password" required></div>
+      <div class="field"><label for="new">新密码</label><input id="new" name="next" type="password" autocomplete="new-password" minlength="10" required><span class="hint">至少 10 个字符。</span></div>
+    </div>
+    <button class="btn primary" type="submit">修改密码</button>
+  </form>
+
+  <section class="panel" id="backup">
+    <h2>数据备份</h2>
+    <p class="desc">按下列策略自动备份到服务器 <code class="inline">${info.backupDir}</code>；部署升级前也会备份一次。每次备份后按保留规则清理旧文件，始终保留最新一份。</p>
+    <div class="stats" style="margin-bottom:16px">
+      <div class="stat"><b>${backup.files.length}</b><span>现有备份</span></div>
+      <div class="stat"><b>${mb(backup.totalSize)}</b><span>备份占用</span></div>
+      <div class="stat"><b>${backup.disk ? gb(backup.disk.free) : '—'}</b><span>磁盘可用${backup.disk ? `（共 ${gb(backup.disk.total)}）` : ''}</span></div>
+      <div class="stat"><b style="font-size:var(--fs-lg)">${backup.last ? dateTime(new Date(backup.last).toISOString()) : '尚无'}</b><span>最近备份</span></div>
+      <div class="stat"><b style="font-size:var(--fs-lg)">${backup.policy.enabled ? (backup.next <= Date.now() ? '即将执行' : dateTime(new Date(backup.next).toISOString())) : '已停用'}</b><span>下次自动备份</span></div>
+    </div>
+    <form method="post" action="/admin/settings/backup-policy">
+      ${csrfField(csrf)}
+      <div class="grid-2">
+        <div class="field"><label for="bk-int">备份周期</label>
+          <select id="bk-int" name="intervalHours">
+            ${[[6, '每 6 小时'], [12, '每 12 小时'], [24, '每天'], [48, '每 2 天'], [72, '每 3 天'], [168, '每周'], [720, '每 30 天']].map(([v, l]) => html`<option value="${v}" ${backup.policy.intervalHours === v ? raw('selected') : ''}>${l}</option>`)}
+            ${![6, 12, 24, 48, 72, 168, 720].includes(backup.policy.intervalHours) ? html`<option value="${backup.policy.intervalHours}" selected>每 ${backup.policy.intervalHours} 小时</option>` : ''}
+          </select></div>
+        <div class="field"><label for="bk-count">最多保留份数</label><input id="bk-count" name="keepCount" type="number" min="0" max="1000" value="${backup.policy.keepCount}"><span class="hint">0 表示不限。</span></div>
+        <div class="field"><label for="bk-days">最长保留天数</label><input id="bk-days" name="keepDays" type="number" min="0" max="3650" value="${backup.policy.keepDays}"><span class="hint">0 表示不限。</span></div>
+        <div class="field"><label for="bk-mb">备份总量上限（MB）</label><input id="bk-mb" name="maxMB" type="number" min="0" value="${backup.policy.maxMB}"><span class="hint">超出时从最旧的开始删除；0 表示不限。</span></div>
+      </div>
+      <div class="form-actions">
+        <label class="check"><input type="checkbox" name="enabled" value="1" ${backup.policy.enabled ? raw('checked') : ''}> 启用自动备份</label>
+        <button class="btn primary" type="submit">保存策略并清理</button>
+      </div>
+    </form>
+    <div class="form-actions" style="margin-top:16px">${postForm('/admin/settings/backup', csrf, html`<button class="btn" type="submit">立即备份</button>`)}</div>
+    ${backup.files.length ? html`<div class="tbl-wrap" style="margin-top:12px"><table class="tbl"><thead><tr><th>文件</th><th>时间</th><th class="num">大小</th><th></th></tr></thead><tbody>
+      ${backup.files.map((b, i) => html`<tr><td><code class="inline">${b.name}</code>${i === 0 ? html` <span class="badge ok">最新</span>` : ''}</td><td class="nowrap">${dateTime(new Date(b.mtime).toISOString())}</td><td class="num">${mb(b.size)}</td>
+        <td><div class="row-actions"><a class="btn sm" href="/admin/backups/${b.name}">下载</a>${i > 0 ? postForm(`/admin/backups/${b.name}/delete`, csrf, confirmBtn('删除', '确认删除')) : ''}</div></td></tr>`)}
+    </tbody></table></div>` : ''}
+  </section>
+
+  <section class="panel">
+    <h2>会话</h2>
+    <p class="desc">如果怀疑密码泄露，可以让所有已登录设备（包括当前设备）退出。</p>
+    ${postForm('/admin/settings/logout-all', csrf, confirmBtn('退出所有设备', '确认退出所有设备', 'btn danger'))}
+  </section>
+
+  <section class="panel">
+    <h2>运行信息</h2>
+    <dl class="kv">
+      <dt>程序版本</dt><dd>${info.version}</dd>
+      <dt>Node.js</dt><dd>${info.node}</dd>
+      <dt>数据库</dt><dd>${info.dbPath}（${info.dbSize}）</dd>
+      <dt>对外地址</dt><dd>${info.publicUrl || '未配置，按请求推断'}</dd>
+      <dt>启动时间</dt><dd>${dateTime(info.startedAt)}</dd>
+    </dl>
+  </section>`;
+  return adminLayout({ title: '设置', body, nav: 'settings', csrf, ...rest });
+}
+
+// ---------- 报告类型 ----------
+const STYLE_LABEL = { default: '普通', consensus: '讨论组样式' };
+
+export function categoriesPage({ cats, csrf, ...rest }) {
+  const body = html`
+  <div class="page-head"><div><h1>报告类型</h1><p>类型决定前台的分类筛选与悬浮说明。标识用于链接（/?cat=标识），创建后不可修改；“讨论组样式”会显示三色标记与讨论组介绍。</p></div></div>
+  <section class="panel">
+    <h2>现有类型</h2>
+    <p class="desc">系统类型被发布命令使用，不能删除；其他类型在没有报告时可以删除。</p>
+    <div class="cat-head"><span>标识</span><span>名称</span><span>说明（前台悬浮提示）</span><span>样式</span><span>排序</span><span></span></div>
+    ${cats.map((c) => html`<div class="cat-row">
+      <form id="cat-${c.key}" method="post" action="/admin/categories/${c.key}" hidden>${csrfField(csrf)}</form>
+      <div><code class="inline">${c.key}</code><span class="sub">${c.reports} 篇报告${c.system ? '，系统类型' : ''}</span></div>
+      <input class="input" name="name" value="${c.name}" form="cat-${c.key}" required maxlength="20" aria-label="名称">
+      <textarea class="input" name="description" form="cat-${c.key}" rows="3" maxlength="300" aria-label="说明">${c.description}</textarea>
+      <select class="input" name="style" form="cat-${c.key}" aria-label="样式">${Object.entries(STYLE_LABEL).map(([k, l]) => html`<option value="${k}" ${c.style === k ? raw('selected') : ''}>${l}</option>`)}</select>
+      <input class="input" name="sort" type="number" value="${c.sort}" form="cat-${c.key}" aria-label="排序">
+      <div class="row-actions">
+        <button class="btn sm" type="submit" form="cat-${c.key}">保存</button>
+        ${!c.system && !c.reports ? postForm(`/admin/categories/${c.key}/delete`, csrf, confirmBtn('删除', '确认删除')) : ''}
+      </div>
+    </div>`)}
+  </section>
+  <form class="panel" method="post" action="/admin/categories">
+    ${csrfField(csrf)}
+    <h2>新增类型</h2>
+    <div class="grid-2">
+      <div class="field"><label for="c-key">标识</label><input id="c-key" name="key" required pattern="[a-z][a-z0-9-]{1,31}" placeholder="例如：review"><span class="hint">小写字母开头，只含小写字母、数字、短横线。</span></div>
+      <div class="field"><label for="c-name">名称</label><input id="c-name" name="name" required maxlength="20" placeholder="例如：复盘总结"></div>
+      <div class="field"><label for="c-style">样式</label><select id="c-style" name="style">${Object.entries(STYLE_LABEL).map(([k, l]) => html`<option value="${k}">${l}</option>`)}</select></div>
+      <div class="field"><label for="c-sort">排序</label><input id="c-sort" name="sort" type="number" value="${(cats.length + 1) * 10}"><span class="hint">数字小的排在前面。</span></div>
+    </div>
+    <div class="field"><label for="c-desc">说明</label><textarea id="c-desc" name="description" maxlength="300" placeholder="一两句话说明这类报告是什么，显示在前台分类的悬浮提示中"></textarea></div>
+    <button class="btn primary" type="submit">新增</button>
+  </form>`;
+  return adminLayout({ title: '报告类型', body, nav: 'categories', csrf, ...rest });
+}
+
+// ---------- 关联分组 ----------
+export function groupsPage({ groups, csrf, ...rest }) {
+  const body = html`
+  <div class="page-head"><div><h1>关联分组</h1><p>同一主题拆分成的多篇报告放进一个分组：前台清单合并为一组展示，报告页显示组内导航与上一篇、下一篇。</p></div></div>
+  ${groups.length ? html`<div class="tbl-wrap" style="margin-bottom:20px"><table class="tbl">
+    <thead><tr><th>分组</th><th class="num">报告数</th><th>最近更新</th><th>操作</th></tr></thead>
+    <tbody>${groups.map((g) => html`<tr>
+      <td class="title-cell"><a href="/admin/groups/${g.id}">${g.title}</a><span class="sub">/g/${g.slug}${g.description ? `，${g.description}` : ''}</span></td>
+      <td class="num">${g.members}</td>
+      <td class="nowrap">${dateTime(g.updated_at)}</td>
+      <td><div class="row-actions"><a class="btn sm" href="/admin/groups/${g.id}">编辑</a><a class="btn sm" href="/g/${encodeURIComponent(g.slug)}" target="_blank" rel="noopener">查看</a></div></td>
+    </tr>`)}</tbody></table></div>` : html`<div class="panel empty"><strong>还没有分组</strong>在下方新建，或在报告详情页加入分组。</div>`}
+  <form class="panel" method="post" action="/admin/groups">
+    ${csrfField(csrf)}
+    <h2>新建分组</h2>
+    <div class="grid-2">
+      <div class="field"><label for="g-title">名称</label><input id="g-title" name="title" required maxlength="80" placeholder="例如：某平台演进"></div>
+      <div class="field"><label for="g-slug">链接标识</label><input id="g-slug" name="slug" maxlength="80" placeholder="留空则按名称生成"></div>
+    </div>
+    <div class="field"><label for="g-desc">说明</label><textarea id="g-desc" name="description" maxlength="400" placeholder="这组报告共同回答的问题、建议的阅读顺序"></textarea></div>
+    <button class="btn primary" type="submit">新建并添加报告</button>
+  </form>`;
+  return adminLayout({ title: '关联分组', body, nav: 'groups', csrf, ...rest });
+}
+
+export function groupEditPage({ group, members, candidates, primaryId = null, csrf, ...rest }) {
+  const body = html`
+  <div class="page-head">
+    <div><h1>${group.title}</h1><p>关联分组，${members.length} 篇报告。前台地址 <a href="/g/${encodeURIComponent(group.slug)}" target="_blank" rel="noopener">/g/${group.slug}</a></p></div>
+  </div>
+  <section class="panel">
+    <h2>组内报告与顺序</h2>
+    <p class="desc">顺序决定组内排列与上一篇、下一篇。主报告在首页“分组呈现”时代表整组，与其他报告同样展示，同组其他报告依附在它下方；未指定时取顺序第一篇。只有已上架且公开的报告会出现在前台。</p>
+    ${members.length ? html`<form method="post" action="/admin/groups/${group.id}/order">
+      ${csrfField(csrf)}
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th style="width:90px">顺序</th><th style="width:80px">主报告</th><th>报告</th><th>类型</th><th>状态</th><th></th></tr></thead>
+        <tbody>${members.map((r) => html`<tr>
+          <td><input class="input" type="number" min="1" max="99" name="o:${r.id}" value="${r.group_order || ''}" style="width:72px" aria-label="${r.title} 的顺序"></td>
+          <td><label class="check" title="设为主报告"><input type="radio" name="primary" value="${r.id}" ${r.id === primaryId ? raw('checked') : ''} aria-label="将 ${r.title} 设为主报告">${r.id === primaryId && !group.primary_report_id ? html`<span class="muted" style="font-size:var(--fs-xs);white-space:nowrap">默认</span>` : ''}</label></td>
+          <td class="title-cell"><a href="/admin/reports/${r.id}">${r.title}</a><span class="sub">${r.cur_label || ''}</span></td>
+          <td class="nowrap">${catName(r.category)}</td>
+          <td>${statusBadge(r.status)}${r.visibility === 'private' ? html` <span class="badge warn">私密</span>` : ''}</td>
+          <td><button class="btn sm danger" type="submit" formaction="/admin/groups/${group.id}/remove/${r.id}">移出</button></td>
+        </tr>`)}</tbody></table></div>
+      <div class="form-actions" style="margin-top:12px"><button class="btn primary" type="submit">保存顺序与主报告</button></div>
+    </form>` : html`<p class="muted" style="margin:0">分组里还没有报告。</p>`}
+    <form class="form-actions" method="post" action="/admin/groups/${group.id}/add" style="margin-top:16px">
+      ${csrfField(csrf)}
+      <select name="report_id" class="input" style="width:auto;min-width:320px;flex:1 1 320px" required aria-label="添加报告">
+        <option value="">选择要加入的报告</option>
+        ${candidates.map((r) => html`<option value="${r.id}">${r.title}${r.group_id ? '（将从原分组移出）' : ''}</option>`)}
+      </select>
+      <button class="btn" type="submit">加入分组</button>
+    </form>
+  </section>
+  <form class="panel" method="post" action="/admin/groups/${group.id}">
+    ${csrfField(csrf)}
+    <h2>分组信息</h2>
+    <div class="grid-2">
+      <div class="field"><label for="g-title">名称</label><input id="g-title" name="title" value="${group.title}" required maxlength="80"></div>
+      <div class="field"><label for="g-slug">链接标识</label><input id="g-slug" name="slug" value="${group.slug}" maxlength="80"><span class="hint">修改后旧链接失效。</span></div>
+    </div>
+    <div class="field"><label for="g-desc">说明</label><textarea id="g-desc" name="description" maxlength="400">${group.description}</textarea></div>
+    <button class="btn primary" type="submit">保存</button>
+  </form>
+  <section class="panel warn-zone">
+    <h2>删除分组</h2>
+    <p class="desc">只删除分组本身，组内报告保留，恢复为独立展示。</p>
+    ${postForm(`/admin/groups/${group.id}/delete`, csrf, confirmBtn('删除分组', '再次点击确认删除', 'btn danger'))}
+  </section>`;
+  return adminLayout({ title: group.title, body, nav: 'groups', csrf, ...rest });
+}

@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+// 提交前敏感信息检查
+//   node scripts/check-sensitive.mjs --staged   检查暂存区（pre-commit 钩子使用）
+//   node scripts/check-sensitive.mjs --all      检查全部已跟踪文件（pre-push 钩子与 npm run check:sensitive 使用）
+// 拦截三类内容：不允许入库的路径与文件类型、真实凭据、本地敏感词
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { BUILTIN_RULES } from '../src/lib/rules-builtin.js';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const mode = process.argv.includes('--all') ? 'all' : 'staged';
+const git = (...args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+
+// 1. 不允许入库的路径与类型
+const FORBIDDEN = [
+  [/^(data|backups|reports)\//, '数据、备份或报告目录'],
+  [/\.(db|db-wal|db-shm|sqlite3?)$/i, '数据库文件'],
+  [/(^|\/)\.env(\..+)?$/, '环境变量文件'],
+  [/(^|\/)(deploy\.env|\.deploy\.env)$/, '部署配置'],
+  [/(^|\/)site\.local\.json$/, '本地配置（敏感关键词）'],
+  [/(^|\/)\.sensitive-words$/, '本地敏感词表'],
+  [/\.(pem|key|p12|pfx)$/i, '私钥或证书'],
+  [/(^|\/)id_(rsa|ed25519)/, 'SSH 私钥'],
+  [/\.(html?|pdf|docx?|pptx|xlsx)$/i, '报告类文件'],
+];
+const MD_ALLOWED = new Set(['README.md', 'public/fonts/README.md']);
+
+// 2. 真实凭据：复用站点的内置规则；test/ 下是构造样例，不查这一类
+const SECRET_KEYS = ['private_key', 'cloud_access_key', 'vcs_token', 'llm_api_key', 'slack_token', 'jwt', 'url_credential'];
+const SECRET_RULES = BUILTIN_RULES.filter((r) => SECRET_KEYS.includes(r.key));
+const SECRET_ALLOW = ['AKIAIOSFODNN7EXAMPLE'];
+
+// 3. 本地敏感词：site.local.json 中的关键词 + .sensitive-words（每行一个，# 开头为注释）
+function loadWords() {
+  const words = new Set();
+  for (const p of ['deploy/site.local.json', 'site.local.json']) {
+    const f = join(ROOT, p);
+    if (!existsSync(f)) continue;
+    try {
+      const cfg = JSON.parse(readFileSync(f, 'utf8'));
+      for (const k of cfg.keywordRules || []) if (k.pattern) words.add(String(k.pattern));
+    } catch { /* 格式错误时忽略 */ }
+  }
+  const sw = join(ROOT, '.sensitive-words');
+  if (existsSync(sw)) {
+    for (const line of readFileSync(sw, 'utf8').split(/\r?\n/)) {
+      const w = line.trim();
+      if (w && !w.startsWith('#')) words.add(w);
+    }
+  }
+  return [...words];
+}
+
+const files = (mode === 'staged'
+  ? git('diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z')
+  : git('ls-files', '-z')).split('\0').filter(Boolean);
+const read = (f) => (mode === 'staged' ? git('show', `:${f}`) : readFileSync(join(ROOT, f), 'utf8'));
+const words = loadWords();
+const problems = [];
+
+const mask = (s) => (s.length <= 4 ? '*'.repeat(s.length) : s.slice(0, 2) + '*'.repeat(Math.min(8, s.length - 4)) + s.slice(-2));
+const lineOf = (text, idx) => text.slice(0, idx).split('\n').length;
+
+for (const f of files) {
+  const hit = FORBIDDEN.find(([re]) => re.test(f));
+  if (hit) { problems.push(`${f}：${hit[1]}不允许入库`); continue; }
+  if (/\.md$/i.test(f) && !MD_ALLOWED.has(f)) { problems.push(`${f}：项目文档以外的 Markdown 视为报告文件，不允许入库`); continue; }
+  if (/\.(ttf|otf|woff2?|png|jpe?g|gif|ico|webp)$/i.test(f)) continue;
+  let text;
+  try { text = read(f); } catch { continue; }
+  if (text.includes('\0')) continue;
+  if (!f.startsWith('test/')) {
+    for (const rule of SECRET_RULES) {
+      const re = new RegExp(rule.re.source, rule.re.flags.includes('g') ? rule.re.flags : rule.re.flags + 'g');
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        if (rule.validate && !rule.validate(m[0], [...m])) continue;
+        if (SECRET_ALLOW.some((a) => m[0].includes(a))) continue;
+        problems.push(`${f}:${lineOf(text, m.index)}：疑似${rule.name}（${mask(m[0])}）`);
+      }
+    }
+  }
+  const lower = text.toLowerCase();
+  for (const w of words) {
+    const i = lower.indexOf(w.toLowerCase());
+    if (i >= 0) problems.push(`${f}:${lineOf(text, i)}：含本地敏感词“${mask(w)}”`);
+  }
+}
+
+if (problems.length) {
+  console.error(`敏感信息检查未通过（${mode === 'staged' ? '暂存区' : '全部已跟踪文件'}，${problems.length} 处）：`);
+  for (const p of problems.slice(0, 50)) console.error('  ' + p);
+  if (problems.length > 50) console.error(`  …另有 ${problems.length - 50} 处`);
+  console.error('请移除上述内容后再提交；报告、敏感词与环境配置应放在本地配置或服务器上，见 README 第 10 节。');
+  process.exit(1);
+}
+console.log(`敏感信息检查通过（${files.length} 个文件，本地敏感词 ${words.length} 个）`);

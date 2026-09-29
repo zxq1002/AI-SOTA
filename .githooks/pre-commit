@@ -1,0 +1,3 @@
+#!/bin/sh
+# 提交前检查暂存区：拦截报告文件、敏感信息与实际环境配置
+exec node scripts/check-sensitive.mjs --staged

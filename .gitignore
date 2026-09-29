@@ -1,0 +1,47 @@
+# 依赖与构建产物
+node_modules/
+public/vendor/
+dist/
+
+# 数据库、备份（含报告正文）
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# 报告文件：项目内不存放报告，误放也不会被提交
+reports/
+*.html
+*.pdf
+*.docx
+*.doc
+*.pptx
+*.xlsx
+*.md
+!README.md
+!public/fonts/README.md
+
+# 实际环境配置、敏感词表与密钥
+.env
+.env.*
+!.env.example
+.deploy.env
+deploy/deploy.env
+site.local.json
+deploy/site.local.json
+.sensitive-words
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+
+# 系统与编辑器
+.DS_Store
+*.log
+.idea/
+.vscode/

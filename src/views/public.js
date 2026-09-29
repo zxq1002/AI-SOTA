@@ -1,0 +1,453 @@
+// 前台页面：首页、报告阅读、关于讨论组、口令页、错误页
+import { html, raw, esc, day, dateTime } from '../lib/html.js';
+import { layout, icons } from './layout.js';
+import { logoMark, dial } from './mark.js';
+import { config } from '../config.js';
+import { categories, catName, catDesc, isConsensus } from '../lib/categories.js';
+import { GROUP } from '../content/group.js';
+
+export function fmtWords(n) {
+  if (!n) return '';
+  return n >= 10000 ? `${(n / 10000).toFixed(1).replace(/\.0$/, '')} 万字` : `${n.toLocaleString('zh-CN')} 字`;
+}
+
+export function readMinutes(n) {
+  const m = Math.max(1, Math.round((n || 0) / 400));
+  return m >= 60 ? `约 ${Math.floor(m / 60)} 小时${m % 60 ? ` ${m % 60} 分钟` : ''}` : `约 ${m} 分钟`;
+}
+
+function qs(base, params) {
+  const u = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v) u.set(k, v);
+  const s = u.toString();
+  return s ? `${base}?${s}` : base;
+}
+
+function highlight(text, q) {
+  const term = String(q || '').trim().split(/\s+/)[0];
+  const s = esc(text);
+  if (!term) return raw(s);
+  const t = esc(term).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return raw(s.replace(new RegExp(t, 'gi'), (m) => `<mark>${m}</mark>`));
+}
+
+const triad = () => raw('<span class="triad" aria-hidden="true"><i></i><i></i><i></i></span>');
+
+let tipSeq = 0;
+/**
+ * 分类说明悬浮提示：鼠标悬停或键盘聚焦触发，触屏可点按 ⓘ
+ * @param {string} kind discussion | external
+ * @param {*} trigger 触发元素（通常是分类链接）
+ * @param {object} o { align: 'right' }
+ */
+export function categoryTip(kind, trigger, o = {}) {
+  if (!catDesc(kind)) return trigger;
+  const id = `tip-${kind}-${++tipSeq}`;
+  const cons = isConsensus(kind);
+  return html`<span class="tip-wrap">${trigger}<button type="button" class="tip-btn" aria-describedby="${id}" aria-label="${catName(kind)}是什么">i</button><span class="tip ${o.align === 'right' ? 'right' : ''}" role="tooltip" id="${id}">
+    <strong>${cons ? triad() : ''}${catName(kind)}</strong>${catDesc(kind)}
+    ${cons ? html`<br><a href="/about">了解 AI 讨论组的运行机制</a>` : ''}
+  </span></span>`;
+}
+
+
+// 报告行：分组呈现时主报告也用这一模板，同组其他报告以依附列表挂在行下
+function entryRow(r, { q, snippet, attach = null, group = null, snippets = {} }) {
+  const isD = isConsensus(r.category);
+  const date = r.cur_doc_date || day(r.published_at || r.created_at);
+  const g = attach ? attach.group : group;
+  return html`<li class="entry ${isD ? 'is-discussion' : ''} ${attach ? 'has-attached' : ''}">
+    <a class="row" href="/r/${encodeURIComponent(r.slug)}">
+      <div class="folio">
+        ${r.cur_label ? html`<span class="ver" title="文档版本">${r.cur_label}</span>` : html`<span class="ver none" title="文档未标注版本">—</span>`}
+        <time datetime="${r.cur_doc_date || r.published_at || r.created_at}">${date}</time>
+      </div>
+      <div>
+        <h3>${r.title}</h3>
+        ${r.summary ? html`<p class="summary">${r.summary}</p>` : ''}
+        ${snippet ? html`<p class="hit">${highlight(snippet, q)}</p>` : ''}
+        <div class="meta">
+          ${r.pinned ? html`<span class="pin">置顶</span>` : ''}
+          <span class="cat" title="${catDesc(r.category)}">${isD ? triad() : ''}${catName(r.category)}</span>
+          <time class="meta-date" datetime="${r.cur_doc_date || r.published_at || r.created_at}">${date}</time>
+          ${r.cur_words ? html`<span>${fmtWords(r.cur_words)}</span>` : ''}
+          ${!attach && g ? html`<span class="grp-tag">关联分组：${g.title}</span>` : ''}
+          ${r.tags ? r.tags.split(',').map((t) => html`<span class="tag">${t}</span>`) : ''}
+        </div>
+      </div>
+    </a>
+    ${attach ? attachedBlock(attach, { q, snippets }) : ''}
+  </li>`;
+}
+
+// 依附列表：同组其他报告，每篇一行，视觉上从属于主报告
+function attachedBlock(it, { q, snippets }) {
+  const g = it.group;
+  const hidden = it.total - 1 - it.attached.length;
+  if (!it.attached.length && hidden <= 0) return '';
+  return html`<div class="attached">
+    <p class="att-head">关联分组 <a href="/g/${encodeURIComponent(g.slug)}">${g.title}</a><span>${it.attached.length ? `同组还有 ${it.attached.length} 篇` : ''}${hidden > 0 ? `${it.attached.length ? '，' : ''}另有 ${hidden} 篇不在当前筛选中` : ''}</span></p>
+    ${it.attached.length ? html`<ol class="att-list">
+      ${it.attached.map((m) => html`<li class="${isConsensus(m.category) ? 'is-discussion' : ''}">
+        <a href="/r/${encodeURIComponent(m.slug)}">
+          <span class="t">${m.title}</span>
+          <span class="c">${isConsensus(m.category) ? triad() : ''}${catName(m.category)}</span>
+          ${m.cur_label ? html`<span class="v">${m.cur_label}</span>` : ''}
+        </a>
+        ${snippets[m.id] ? html`<p class="hit">${highlight(snippets[m.id], q)}</p>` : ''}
+      </li>`)}
+    </ol>` : ''}
+  </div>`;
+}
+
+export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, view = 'group', isAdmin, assetVer }) {
+  const filtered = !!(q || cat || tag);
+  const showHero = !filtered && list.page === 1;
+
+  const hero = html`<section class="hero">
+    <div class="wrap">
+      <div>
+        <h1>${config.siteHeadline}</h1>
+        <p class="lead">${config.siteTagline}</p>
+        <ul class="legend" aria-label="讨论组的工作方式">
+          ${GROUP.points.map((p) => html`<li style="--c:var(--${p.color})">${p.text} <b>${p.strong}</b></li>`)}
+        </ul>
+        ${counts.all ? html`<dl class="hero-stats">
+          ${categories().filter((c) => counts.byCat[c.key]).slice(0, 3).map((c) => html`<div><dt>篇${c.name}</dt><dd>${counts.byCat[c.key]}</dd></div>`)}
+          ${counts.lastUpdated ? html`<div><dt>最近更新（${day(counts.lastUpdated).slice(0, 4)} 年）</dt><dd>${day(counts.lastUpdated).slice(5)}</dd></div>` : ''}
+        </dl>` : ''}
+        <div class="hero-actions">
+          <a class="btn primary lg" href="/about">了解 AI 讨论组</a>
+          <a class="btn lg" href="#reports">浏览报告</a>
+        </div>
+      </div>
+      <div class="hero-art">${dial({ size: 440, animate: true, id: 'hero-dial' })}</div>
+    </div>
+  </section>`;
+
+  const featureBlock = showHero && feature ? html`<a class="feature" href="/r/${encodeURIComponent(feature.slug)}">
+    <div class="kicker">${triad()}<b>最新讨论组共识</b><span>${feature.cur_doc_date || day(feature.published_at || feature.created_at)}</span></div>
+    <div>
+      <h2>${feature.title}</h2>
+      ${feature.summary ? html`<p>${feature.summary}</p>` : ''}
+      <div class="fmeta">
+        ${feature.cur_words ? html`<span>${fmtWords(feature.cur_words)}，${readMinutes(feature.cur_words)}</span>` : ''}
+        ${feature.tags ? html`<span>${feature.tags.split(',').join('、')}</span>` : ''}
+      </div>
+    </div>
+    ${feature.cur_label ? html`<div class="big-ver" aria-label="文档版本 ${feature.cur_label}">${feature.cur_label}</div>` : ''}
+  </a>` : '';
+
+  const heading = q ? `搜索“${q}”` : tag ? `标签：${tag}` : cat ? catName(cat) : '全部报告';
+  const cats = categories();
+  const segItem = (k, label, n) => {
+    const a = html`<a href="${qs('/', { cat: k, q, tag })}#reports" aria-current="${(cat || '') === k ? 'true' : 'false'}">${label}<small>${n}</small></a>`;
+    return k ? categoryTip(k, a, { align: k === cats[cats.length - 1].key ? 'right' : '' }) : a;
+  };
+
+  const body = html`
+${showHero ? hero : ''}
+<div class="wrap" id="reports">
+  ${!showHero ? html`<section class="page-intro">
+    ${cat && !q && !tag ? html`<h1>${isConsensus(cat) ? logoMark({ size: 42 }) : ''}${catName(cat)}</h1>
+      <p>${catDesc(cat)}${isConsensus(cat) ? html` <a href="/about">了解讨论组如何运作</a>` : ''}</p>` : ''}
+  </section>` : ''}
+  ${featureBlock}
+  <div class="list-head">
+    <div class="lh-left">
+      <h2>${heading}<small>${list.reports}</small></h2>
+      <nav class="view-toggle" aria-label="呈现方式">
+        <a href="${qs('/', { cat, q, tag, view: 'group' })}#reports" aria-current="${view === 'group' ? 'true' : 'false'}" title="同组报告依附在主报告下方">分组呈现</a>
+        <a href="${qs('/', { cat, q, tag, view: 'flat' })}#reports" aria-current="${view === 'flat' ? 'true' : 'false'}" title="每篇报告单独列出">平铺呈现</a>
+      </nav>
+    </div>
+    <div class="controls" role="search">
+      <nav class="seg" aria-label="报告分类">
+        ${segItem('', '全部', counts.all)}
+        ${cats.map((c) => segItem(c.key, c.name, counts.byCat[c.key] || 0))}
+      </nav>
+      <form class="search" method="get" action="/#reports">
+        ${cat ? html`<input type="hidden" name="cat" value="${cat}">` : ''}
+        ${tag ? html`<input type="hidden" name="tag" value="${tag}">` : ''}
+        <label class="visually-hidden" for="q">搜索报告</label>
+        <input id="q" name="q" type="search" value="${q || ''}" placeholder="搜索标题、摘要或正文" autocomplete="off">
+        <button type="submit">搜索</button>
+      </form>
+    </div>
+  </div>
+  ${tags.length ? html`<nav class="tags-row" aria-label="标签">
+    ${tag ? html`<a class="chip" href="${qs('/', { cat, q })}#reports">全部标签</a>` : ''}
+    ${tags.map((t) => html`<a class="chip" href="${qs('/', { cat, q, tag: t.name === tag ? '' : t.name })}#reports" aria-current="${t.name === tag ? 'true' : 'false'}">${t.name}<small>${t.n}</small></a>`)}
+  </nav>` : ''}
+
+  ${list.items.length ? html`<ol class="ledger">${list.items.map((it) => (it.type === 'group'
+    ? entryRow(it.main, { q, snippet: snippets[it.main.id], attach: it, snippets })
+    : entryRow(it.report, { q, snippet: snippets[it.report.id], group: it.group })))}</ol>`
+    : html`<div class="empty">
+    ${filtered
+      ? (cat && !q && !tag
+        ? html`<strong>“${catName(cat)}”下暂无文章</strong>这一类报告发布后会出现在这里。<a href="/">查看全部报告</a>`
+        : html`<strong>没有找到匹配的报告</strong>换个关键词，或 <a href="/">查看全部报告</a>。`)
+      : html`<strong>还没有上架的报告</strong>${isAdmin ? html`前往 <a href="/admin/upload">后台上传</a> 第一篇报告。` : '报告上架后会出现在这里。'}`}
+  </div>`}
+
+  ${list.pages > 1 ? html`<nav class="pager" aria-label="分页">
+    ${list.page > 1 ? html`<a href="${qs('/', { cat, q, tag, page: list.page - 1 })}#reports">上一页</a>` : html`<span></span>`}
+    <span>第 ${list.page} / ${list.pages} 页</span>
+    ${list.page < list.pages ? html`<a href="${qs('/', { cat, q, tag, page: list.page + 1 })}#reports">下一页</a>` : html`<span></span>`}
+  </nav>` : ''}
+  <div class="list-end"></div>
+</div>`;
+  return layout({ title: q ? `搜索：${q}` : cat ? catName(cat) : '', body, isAdmin, assetVer, noindex: !!(q || tag), nav: 'reports' });
+}
+
+export function reportPage({ report, version, versions, isAdmin, isHistory, canDownload, assetVer, group = null, members = [], primaryId = null }) {
+  const toc = JSON.parse(version.toc || '[]');
+  const base = `/r/${encodeURIComponent(report.slug)}`;
+  const isD = isConsensus(report.category);
+  const statusNote = report.status !== 'published'
+    ? html`<div class="notice">管理员预览：这篇报告${report.status === 'unpublished' ? '已下架' : '尚未上架'}，读者无法访问。</div>`
+    : '';
+  const privateNote = report.visibility === 'private' && isAdmin
+    ? html`<div class="notice info">私密报告：读者需要输入访问口令才能阅读${report.password_hash ? '' : '（尚未设置口令，读者无法访问）'}。</div>`
+    : '';
+  const historyNote = isHistory
+    ? html`<div class="notice">你正在查看历史版本 ${version.label || `r${version.seq}`}（${day(version.created_at)} 归档）。<a href="${base}">查看当前版本</a>${isAdmin && !version.public_visible ? '。该版本未对读者公开。' : ''}</div>`
+    : '';
+
+  const catBadge = isD
+    ? categoryTip(report.category, html`<a class="badge-consensus" href="/?cat=${report.category}">${logoMark({ size: 22 })}${catName(report.category)}</a>`)
+    : categoryTip(report.category, html`<a class="badge-research" href="/?cat=${report.category}">${catName(report.category)}</a>`);
+
+  // 关联分组：组内导航 + 上一篇 / 下一篇
+  const idx = group ? members.findIndex((m) => m.id === report.id) : -1;
+  const prev = idx > 0 ? members[idx - 1] : null;
+  const next = idx >= 0 && idx < members.length - 1 ? members[idx + 1] : null;
+  const groupNav = group && members.length ? html`<nav class="group-nav" aria-label="关联分组：${group.title}">
+    <p class="gn-head">关联分组 <a href="/g/${encodeURIComponent(group.slug)}">${group.title}</a>${idx >= 0 ? html`<span>第 ${idx + 1} 篇，共 ${members.length} 篇</span>` : html`<span>共 ${members.length} 篇</span>`}</p>
+    <ol class="rail compact">
+      ${members.map((m, i) => html`<li class="${m.id === report.id ? 'current' : ''}">${m.id === report.id
+        ? html`<span class="row-in" aria-current="page"><span class="n">${m.group_order || i + 1}</span><span class="t">${m.title}${m.id === primaryId ? html`<em class="primary-mark">主报告</em>` : ''}</span><span class="v">正在阅读</span></span>`
+        : html`<a href="/r/${encodeURIComponent(m.slug)}"><span class="n">${m.group_order || i + 1}</span><span class="t">${m.title}${m.id === primaryId ? html`<em class="primary-mark">主报告</em>` : ''}</span>${m.cur_label ? html`<span class="v">${m.cur_label}</span>` : ''}</a>`}</li>`)}
+    </ol>
+  </nav>` : '';
+  const pager = prev || next ? html`<nav class="doc-pager" aria-label="同组上一篇、下一篇">
+    ${prev ? html`<a class="dp prev" href="/r/${encodeURIComponent(prev.slug)}"><span class="dir">上一篇</span><span class="t">${prev.title}</span></a>` : html`<span></span>`}
+    ${next ? html`<a class="dp next" href="/r/${encodeURIComponent(next.slug)}"><span class="dir">下一篇</span><span class="t">${next.title}</span></a>` : html`<span></span>`}
+  </nav>` : '';
+
+  const body = html`
+<div class="doc-band">
+  ${isD ? html`<div class="band-art" aria-hidden="true">${dial({ size: 460, id: 'band-dial' })}</div>` : ''}
+  <div class="doc-layout">
+    <header class="doc-head">
+      <div class="crumbs">
+        <a href="/">全部报告</a><span aria-hidden="true">/</span>
+        ${catBadge}
+        ${report.visibility === 'private' ? html`<span title="私密报告">${icons.lock} 私密</span>` : ''}
+      </div>
+      <h1>${report.title}</h1>
+      <dl class="spec">
+        <div><dt>文档版本</dt><dd class="ver">${version.label || `r${version.seq}`}</dd></div>
+        <div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div>
+        <div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div>
+        <div><dt>篇幅</dt><dd>${version.words ? `${fmtWords(version.words)}，${readMinutes(version.words)}` : '—'}</dd></div>
+      </dl>
+      ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
+      <div class="doc-actions">
+        ${versions.length > 1 ? html`<label class="visually-hidden" for="ver-select">切换版本</label>
+          <select id="ver-select" class="ver-select" data-version-select>
+            ${versions.map((v, i) => html`<option value="${i === 0 ? base : `${base}/v/${v.seq}`}" ${v.seq === version.seq ? raw('selected') : ''}>${i === 0 ? '当前版本' : '历史版本'} ${v.label || `r${v.seq}`}（${day(v.created_at)}）</option>`)}
+          </select>` : ''}
+        ${canDownload ? html`<a class="btn" href="${isHistory ? `${base}/v/${version.seq}/raw.md` : `${base}/raw.md`}" download>${icons.download} 下载 Markdown</a>` : ''}
+        ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
+      </div>
+      ${statusNote}${privateNote}${historyNote}
+      ${groupNav}
+    </header>
+  </div>
+</div>
+
+<div class="doc-layout">
+  <aside class="toc-panel" id="toc-panel" aria-label="目录">
+    <div class="toc-inner">
+      <button type="button" class="icon-btn toc-close" data-toc-close aria-label="关闭目录">${icons.close}</button>
+      ${toc.length ? html`<p class="toc-title">目录<span data-read-pct>0%</span></p>
+      <div class="toc-meter" aria-hidden="true"><i data-read-bar></i></div>
+      <ol class="toc">
+        ${toc.map((t) => html`<li class="l${t.level}"><a href="#${t.id}" data-toc-link>${t.text}</a></li>`)}
+      </ol>` : html`<p class="toc-title">本文没有章节标题</p>`}
+    </div>
+  </aside>
+  <div class="scrim" data-scrim hidden></div>
+
+  <article class="doc-main">
+    <div class="prose" data-prose>${raw(version.html)}</div>
+    ${pager}
+    ${isD ? html`<aside class="doc-end" aria-label="关于这份报告">
+      ${logoMark({ size: 44 })}
+      <div>
+        <h2>这是一份讨论组共识报告</h2>
+        <p>${catDesc(report.category)}</p>
+        <div class="links"><a class="btn primary" href="/about">了解 AI 讨论组</a><a class="btn" href="/?cat=${report.category}#reports">更多${catName(report.category)}报告</a></div>
+      </div>
+    </aside>` : html`<aside class="doc-end plain" aria-label="继续阅读">
+      <div class="links" style="margin:0"><a class="btn" href="/#reports">${icons.arrowLeft} 返回全部报告</a><a class="btn" href="/?cat=${report.category}#reports">更多${catName(report.category)}</a></div>
+    </aside>`}
+  </article>
+</div>
+${toc.length ? html`<button type="button" class="toc-fab" data-toc-open aria-controls="toc-panel" aria-expanded="false">${icons.list} 目录</button>` : ''}
+<div class="lightbox" data-lightbox hidden role="dialog" aria-modal="true" aria-label="图表放大查看">
+  <div class="lightbox-bar">
+    <div class="lightbox-tools">
+      <button type="button" class="btn" data-zoom="out" aria-label="缩小">缩小</button>
+      <button type="button" class="btn" data-zoom="fit">适应屏幕</button>
+      <button type="button" class="btn" data-zoom="in" aria-label="放大">放大</button>
+    </div>
+    <button type="button" class="icon-btn" data-lightbox-close aria-label="关闭">${icons.close}</button>
+  </div>
+  <div class="lightbox-body" data-lightbox-body></div>
+</div>`;
+
+  return layout({
+    title: report.title,
+    description: report.summary,
+    body,
+    isAdmin,
+    assetVer,
+    progress: true,
+    bodyClass: 'is-doc',
+    nav: 'reports',
+    noindex: report.visibility === 'private' || report.status !== 'published' || isHistory,
+    head: version.html.includes('mermaid-src') ? raw(`<link rel="preload" href="/static/vendor/mermaid.min.js?v=${esc(assetVer)}" as="script">`) : '',
+  });
+}
+
+export function aboutPage({ counts, isAdmin, assetVer }) {
+  const g = GROUP;
+  const body = html`
+<section class="about-hero">
+  <div class="wrap">
+    <div>
+      <h1>AI 专家<span>讨论组</span></h1>
+      <p class="motto">${g.motto}</p>
+      <p class="lead">${g.intro}</p>
+      <ul class="legend">${g.points.map((p) => html`<li style="--c:var(--${p.color})">${p.text} <b>${p.strong}</b></li>`)}</ul>
+      <div class="hero-actions">
+        <a class="btn primary lg" href="/?cat=discussion#reports">阅读共识报告${counts.byCat.discussion ? `（${counts.byCat.discussion} 篇）` : ''}</a>
+      </div>
+    </div>
+    <div>${dial({ size: 500, labels: true, animate: true, id: 'about-dial' })}</div>
+  </div>
+</section>
+
+<div class="wrap">
+  <section class="section">
+    <div class="sec-h"><h2>成员分工</h2><p>五个席位，三家模型各持一票</p></div>
+    <div class="members">
+      ${g.members.map((m) => html`<article class="member" style="--c:var(--${m.key})">
+        <div class="who"><span class="name">${m.name}</span><span class="model">${m.model}</span></div>
+        <div class="seat">${m.seat}</div>
+        <p>${m.desc}</p>
+      </article>`)}
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="sec-h"><h2>运行机制</h2><p>默认三轮，第四轮为硬上限</p></div>
+    <ol class="flow">
+      ${g.rounds.map((r) => html`<li class="st ${r.kind || ''}">
+        <div class="h"><span class="k">${r.k}</span><span class="t">${r.t}</span></div>
+        <div class="d">${r.d}</div>
+        ${(r.rules || []).map(([tag, color, text]) => html`<div class="rule"><span class="tag" style="--c:var(--${color})">${tag}</span>${text}</div>`)}
+      </li>`)}
+    </ol>
+  </section>
+
+  <div class="about-foot">
+    <span>引擎 <a href="${g.engine.url}" target="_blank" rel="noopener noreferrer">${g.engine.name}</a> ${g.engine.version}，${g.footnote}</span>
+    <span>${g.source}</span>
+  </div>
+</div>`;
+  return layout({ title: '关于 AI 讨论组', description: g.intro, body, isAdmin, assetVer, nav: 'about' });
+}
+
+// 关联分组页：组说明 + 按顺序列出成员
+export function groupPage({ group, members, primaryId = null, isAdmin, assetVer }) {
+  const body = html`
+<section class="page-intro group-intro">
+  <div class="wrap">
+    <div class="crumbs"><a href="/">全部报告</a><span aria-hidden="true">/</span><span>关联分组</span></div>
+    <h1>${group.title}</h1>
+    ${group.description ? html`<p>${group.description}</p>` : ''}
+    <p class="muted-line">共 ${members.length} 篇，建议按顺序阅读。${isAdmin ? html` <a href="/admin/groups/${group.id}">在后台管理</a>` : ''}</p>
+  </div>
+</section>
+<div class="wrap">
+  ${members.length ? html`<ol class="ledger group-page-list">${members.map((r, i) => html`<li class="entry ${isConsensus(r.category) ? 'is-discussion' : ''}">
+    <a class="row" href="/r/${encodeURIComponent(r.slug)}">
+      <div class="folio"><span class="ver part-no">${String(r.group_order || i + 1).padStart(2, '0')}</span><time>${r.cur_label || ''}</time></div>
+      <div>
+        <h3>${r.title}</h3>
+        ${r.summary ? html`<p class="summary">${r.summary}</p>` : ''}
+        <div class="meta">
+          ${r.id === primaryId ? html`<span class="pin">主报告</span>` : ''}
+          <span class="cat">${isConsensus(r.category) ? triad() : ''}${catName(r.category)}</span>
+          ${r.cur_doc_date ? html`<span>${r.cur_doc_date}</span>` : ''}
+          ${r.cur_words ? html`<span>${fmtWords(r.cur_words)}，${readMinutes(r.cur_words)}</span>` : ''}
+        </div>
+      </div>
+    </a>
+  </li>`)}</ol>` : html`<div class="empty"><strong>这个分组还没有公开的报告</strong></div>`}
+  <div class="list-end"></div>
+</div>`;
+  return layout({ title: group.title, description: group.description, body, isAdmin, assetVer, nav: 'reports' });
+}
+
+export function unlockPage({ report, error, assetVer }) {
+  const body = html`<div class="narrow">
+    ${logoMark({ size: 44 })}
+    <h1>${report.title}</h1>
+    <p>这是一篇私密报告，输入访问口令后可以阅读。</p>
+    <form class="card-form" method="post" action="/r/${encodeURIComponent(report.slug)}/unlock">
+      ${error ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
+      <div class="field">
+        <label for="pw">访问口令</label>
+        <input id="pw" name="password" type="password" required autocomplete="current-password" autofocus>
+      </div>
+      <button class="btn primary" type="submit">打开报告</button>
+    </form>
+  </div>`;
+  return layout({ title: '需要访问口令', body, noindex: true, assetVer });
+}
+
+export function messagePage({ title, message, assetVer, isAdmin }) {
+  const body = html`<div class="narrow">
+    ${logoMark({ size: 44 })}
+    <h1>${title}</h1>
+    <p>${message}</p>
+    <a class="btn primary" href="/">返回全部报告</a>
+  </div>`;
+  return layout({ title, body, noindex: true, assetVer, isAdmin });
+}
+
+export function rssFeed({ rows, baseUrl }) {
+  const items = rows.map((r) => `<item>
+  <title>${esc(r.title)}${r.cur_label ? ' ' + esc(r.cur_label) : ''}</title>
+  <link>${esc(baseUrl)}/r/${encodeURIComponent(r.slug)}</link>
+  <guid isPermaLink="false">${esc(r.slug)}#${r.cur_seq}</guid>
+  <pubDate>${new Date(r.cur_created_at || r.updated_at).toUTCString()}</pubDate>
+  <category>${esc(catName(r.category))}</category>
+  <description>${esc(r.summary)}</description>
+</item>`).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+<title>${esc(config.siteTitle)}</title>
+<link>${esc(baseUrl)}/</link>
+<description>${esc(config.siteTagline)}</description>
+<language>zh-CN</language>
+${items}
+</channel>
+</rss>`;
+}

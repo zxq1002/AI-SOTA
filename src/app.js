@@ -1,0 +1,865 @@
+// 应用装配：插件、认证钩子、路由
+import Fastify, { LogController } from 'fastify';
+import cookie from '@fastify/cookie';
+import formbody from '@fastify/formbody';
+import multipart from '@fastify/multipart';
+import fastifyStatic from '@fastify/static';
+import { createHash } from 'node:crypto';
+import { readFileSync, readdirSync, statSync, existsSync, createReadStream } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { createStore, UserError, normTags, normCategory } from './services/store.js';
+import { createSigner, createRateLimiter, safeEqual, verifyPassword, hashPassword, sha256 } from './lib/auth.js';
+import { applyDecisions } from './lib/scanner.js';
+import { renderMarkdown } from './lib/markdown.js';
+import { lineDiff } from './lib/diff.js';
+import * as pub from './views/public.js';
+import * as adm from './views/admin.js';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const PUBLIC_DIR = join(ROOT, 'public');
+const PKG = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+
+const SESSION_COOKIE = 'rs_sess';
+const FLASH_COOKIE = 'rs_flash';
+const SESSION_TTL = 7 * 24 * 3600;
+const UNLOCK_TTL = 30 * 24 * 3600;
+
+// 静态资源版本号：按文件内容计算，变更后浏览器自动拉取新文件
+function computeAssetVersion() {
+  const h = createHash('sha1');
+  for (const dir of ['css', 'js']) {
+    const p = join(PUBLIC_DIR, dir);
+    if (!existsSync(p)) continue;
+    for (const f of readdirSync(p).sort()) h.update(readFileSync(join(p, f)));
+  }
+  const m = join(PUBLIC_DIR, 'vendor', 'mermaid.min.js');
+  if (existsSync(m)) h.update(String(statSync(m).size));
+  return h.digest('hex').slice(0, 10);
+}
+
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+// 读取本地配置文件（不入库）；不存在或格式错误时按空配置处理
+function readLocalConfig(path) {
+  if (!path || !existsSync(path)) return {};
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch (e) {
+    console.error(`本地配置 ${path} 解析失败，已忽略：${e.message}`);
+    return {};
+  }
+}
+
+export function buildApp({ config, db, logger = false }) {
+  const store = createStore(db, { localConfig: readLocalConfig(config.localConfigPath) });
+  const signer = createSigner(config.sessionSecret);
+  const loginLimiter = createRateLimiter({ max: 10 });
+  const unlockLimiter = createRateLimiter({ max: 20 });
+  const assetVer = computeAssetVersion();
+  const startedAt = new Date().toISOString();
+
+  const app = Fastify({
+    logger,
+    trustProxy: config.trustProxy,
+    bodyLimit: config.maxUploadMB * 1024 * 1024 * 1.4,
+    logController: new LogController({ disableRequestLogging: true }),
+  });
+  app.decorate('store', store);
+
+  app.register(cookie);
+  app.register(formbody, { bodyLimit: config.maxUploadMB * 1024 * 1024 * 1.4 });
+  app.register(multipart, { limits: { fileSize: config.maxUploadMB * 1024 * 1024, files: 30, fields: 20 } });
+  app.register(fastifyStatic, {
+    root: PUBLIC_DIR,
+    prefix: '/static/',
+    index: false,
+    // v10 起回调收到的是 fastify reply
+    setHeaders(reply, path) {
+      reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+      if (path.endsWith('.svg')) reply.header('Content-Type', 'image/svg+xml');
+    },
+  });
+
+  // ---------- 通用工具 ----------
+  const cookieOpts = (maxAge) => ({
+    path: '/', httpOnly: true, sameSite: 'lax', secure: config.secureCookies, maxAge,
+  });
+
+  function baseUrl(req) {
+    if (config.publicUrl) return config.publicUrl;
+    return `${req.protocol}://${req.headers['x-forwarded-host'] || req.headers.host}`;
+  }
+
+  function sessionEpoch() {
+    return db.getMeta('session_epoch') || '0';
+  }
+
+  function readSession(req) {
+    const s = signer.unseal(req.cookies[SESSION_COOKIE]);
+    if (!s || s.e !== sessionEpoch()) return null;
+    return { user: s.u, csrf: signer.sign(`csrf:${req.cookies[SESSION_COOKIE]}`).slice(0, 32) };
+  }
+
+  function setFlash(reply, type, text) {
+    reply.setCookie(FLASH_COOKIE, Buffer.from(JSON.stringify({ type, text })).toString('base64url'), cookieOpts(60));
+  }
+
+  function takeFlash(req, reply) {
+    const v = req.cookies[FLASH_COOKIE];
+    if (!v) return null;
+    reply.clearCookie(FLASH_COOKIE, { path: '/' });
+    try { return JSON.parse(Buffer.from(v, 'base64url').toString()); } catch { return null; }
+  }
+
+  function sendHtml(reply, content, status = 200) {
+    return reply.code(status).type('text/html; charset=utf-8').send(String(content));
+  }
+
+  // 后台页面公共参数
+  function ctx(req, reply) {
+    return {
+      csrf: req.admin.csrf,
+      flash: takeFlash(req, reply),
+      assetVer,
+      draftCount: db.get('SELECT COUNT(*) AS n FROM drafts').n,
+    };
+  }
+
+  function unlockValue(report) {
+    return sha256(`${report.id}:${report.password_hash}`).slice(0, 24);
+  }
+
+  function isUnlocked(req, report) {
+    if (!report.password_hash) return false;
+    const s = signer.unseal(req.cookies[`rs_u${report.id}`]);
+    return !!s && s.r === report.id && s.h === unlockValue(report);
+  }
+
+  function checkAdminPassword(user, pw) {
+    if (!safeEqual(user || '', config.adminUser)) return false;
+    const stored = db.getMeta('admin_password_hash');
+    if (stored) return verifyPassword(pw, stored);
+    if (!config.adminPassword) return false;
+    return safeEqual(pw || '', config.adminPassword);
+  }
+
+  // ---------- 安全响应头 ----------
+  app.addHook('onSend', async (req, reply, payload) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+    reply.header('X-Frame-Options', 'DENY');
+    const type = String(reply.getHeader('content-type') || '');
+    if (type.startsWith('text/html')) {
+      reply.header('Content-Security-Policy', CSP);
+      if (!reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
+    }
+    return payload;
+  });
+
+  app.addHook('onRequest', async (req) => {
+    req.admin = readSession(req);
+  });
+
+  app.setErrorHandler((err, req, reply) => {
+    const status = err instanceof UserError ? err.status : (err.statusCode && err.statusCode < 500 ? err.statusCode : 500);
+    if (status >= 500) req.log.error(err);
+    const message = status >= 500 ? '服务器内部错误，请查看日志' : (err.code === 'FST_REQ_FILE_TOO_LARGE' ? `文件超过 ${config.maxUploadMB} MB 限制` : err.message);
+    if (req.url.startsWith('/api/')) return reply.code(status).send({ error: message });
+    if (req.admin && req.url.startsWith('/admin') && req.method === 'POST' && status < 500) {
+      setFlash(reply, 'error', message);
+      const back = req.headers.referer && new URL(req.headers.referer, 'http://x').pathname.startsWith('/admin') ? new URL(req.headers.referer, 'http://x').pathname : '/admin';
+      return reply.redirect(back, 303);
+    }
+    return sendHtml(reply, pub.messagePage({ title: status >= 500 ? '出错了' : '请求无法完成', message, assetVer, isAdmin: !!req.admin }), status);
+  });
+
+  app.setNotFoundHandler((req, reply) => {
+    if (req.url.startsWith('/api/')) return reply.code(404).send({ error: '接口不存在' });
+    return sendHtml(reply, pub.messagePage({ title: '页面不存在', message: '链接可能已失效，或报告已下架。', assetVer, isAdmin: !!req.admin }), 404);
+  });
+
+  // ============================================================
+  // 前台
+  // ============================================================
+  app.get('/', async (req, reply) => {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    const cat = normCategory(req.query.cat) || '';
+    const tag = String(req.query.tag || '').trim().slice(0, 24);
+    // 呈现方式：链接参数优先并记住选择（Cookie），默认分组呈现
+    let view = req.query.view === 'flat' || req.query.view === 'group' ? req.query.view : (req.cookies.rs_view === 'flat' ? 'flat' : 'group');
+    if (req.query.view === 'flat' || req.query.view === 'group') {
+      reply.setCookie('rs_view', view, { path: '/', sameSite: 'lax', secure: config.secureCookies, maxAge: 365 * 24 * 3600 });
+    }
+    const list = store.listFolded({ publicOnly: true, q, category: cat, tag, page: req.query.page, pageSize: 20, flat: view === 'flat' });
+    const snippets = {};
+    if (q) {
+      for (const it of list.items) {
+        for (const r of it.type === 'group' ? [it.main, ...it.attached] : [it.report]) snippets[r.id] = store.snippet(r.id, q);
+      }
+    }
+    const feature = store.listReports({ publicOnly: true, category: 'discussion', pageSize: 1, latest: true }).rows[0] || null;
+    return sendHtml(reply, pub.homePage({
+      list, tags: store.publicTags(cat), q, cat, tag, snippets, counts: store.publicCounts(), feature, view,
+      isAdmin: !!req.admin, assetVer,
+    }));
+  });
+
+  app.get('/about', async (req, reply) => sendHtml(reply, pub.aboutPage({ counts: store.publicCounts(), isAdmin: !!req.admin, assetVer })));
+
+  // 访问控制：未上架仅管理员可见；私密需口令
+  function resolveReport(req, reply) {
+    const report = store.getReportBySlug(req.params.slug);
+    if (!report || !report.current_version_id) return { stop: true };
+    if (report.status !== 'published' && !req.admin) return { stop: true };
+    if (report.visibility === 'private' && !req.admin && !isUnlocked(req, report)) {
+      sendHtml(reply, pub.unlockPage({ report, assetVer }));
+      return { stop: true, handled: true };
+    }
+    return { report };
+  }
+
+  function notFound(reply, req) {
+    return sendHtml(reply, pub.messagePage({ title: '页面不存在', message: '链接可能已失效，或报告已下架。', assetVer, isAdmin: !!req.admin }), 404);
+  }
+
+  // 报告页的关联分组信息：组内只列读者可见的报告（管理员预览时列全部）
+  function groupContext(report, isAdmin) {
+    if (!report.group_id) return {};
+    const group = store.getGroup(report.group_id);
+    if (!group) return {};
+    const members = store.groupMembers(group.id, { publicOnly: !isAdmin });
+    if (!members.length) return {};
+    return members.length > 1 || isAdmin ? { group, members, primaryId: store.pickPrimary(group, members).id } : {};
+  }
+
+  app.get('/g/:slug', async (req, reply) => {
+    const group = store.getGroup(String(req.params.slug));
+    if (!group || /^\d+$/.test(String(req.params.slug))) return notFound(reply, req);
+    const members = store.groupMembers(group.id, { publicOnly: !req.admin });
+    if (!members.length && !req.admin) return notFound(reply, req);
+    return sendHtml(reply, pub.groupPage({ group, members, primaryId: members.length ? store.pickPrimary(group, members).id : null, isAdmin: !!req.admin, assetVer }));
+  });
+
+  app.get('/r/:slug', async (req, reply) => {
+    const r = resolveReport(req, reply);
+    if (r.handled) return reply;
+    if (r.stop) return notFound(reply, req);
+    const version = store.getVersionById(r.report.current_version_id);
+    return sendHtml(reply, pub.reportPage({
+      report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
+      isHistory: false, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
+    }));
+  });
+
+  app.get('/r/:slug/v/:seq', async (req, reply) => {
+    const r = resolveReport(req, reply);
+    if (r.handled) return reply;
+    if (r.stop) return notFound(reply, req);
+    const version = store.getVersion(r.report.id, req.params.seq);
+    if (!version) return notFound(reply, req);
+    if (version.id === r.report.current_version_id) return reply.redirect(`/r/${encodeURIComponent(r.report.slug)}`);
+    if (!version.public_visible && !req.admin) return notFound(reply, req);
+    return sendHtml(reply, pub.reportPage({
+      report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
+      isHistory: true, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
+    }));
+  });
+
+  function sendMarkdown(reply, report, version) {
+    const name = `${report.slug}${version.label ? '-' + version.label : ''}.md`;
+    return reply
+      .type('text/markdown; charset=utf-8')
+      .header('Content-Disposition', `attachment; filename="report.md"; filename*=UTF-8''${encodeURIComponent(name)}`)
+      .header('Cache-Control', 'no-cache')
+      .send(version.content);
+  }
+
+  app.get('/r/:slug/raw.md', async (req, reply) => {
+    const r = resolveReport(req, reply);
+    if (r.handled) return reply;
+    if (r.stop) return notFound(reply, req);
+    return sendMarkdown(reply, r.report, store.getVersionById(r.report.current_version_id));
+  });
+
+  app.get('/r/:slug/v/:seq/raw.md', async (req, reply) => {
+    const r = resolveReport(req, reply);
+    if (r.handled) return reply;
+    if (r.stop) return notFound(reply, req);
+    const version = store.getVersion(r.report.id, req.params.seq);
+    if (!version || (!version.public_visible && !req.admin && version.id !== r.report.current_version_id)) return notFound(reply, req);
+    return sendMarkdown(reply, r.report, version);
+  });
+
+  app.post('/r/:slug/unlock', async (req, reply) => {
+    const report = store.getReportBySlug(req.params.slug);
+    if (!report || report.status !== 'published' || report.visibility !== 'private') return notFound(reply, req);
+    const key = `${req.ip}:${report.id}`;
+    if (unlockLimiter.blocked(key)) {
+      return sendHtml(reply, pub.unlockPage({ report, error: '尝试次数过多，请 15 分钟后再试。', assetVer }), 429);
+    }
+    const pw = String((req.body && req.body.password) || '');
+    if (!report.password_hash || !verifyPassword(pw, report.password_hash)) {
+      unlockLimiter.fail(key);
+      return sendHtml(reply, pub.unlockPage({ report, error: '口令不正确。', assetVer }), 401);
+    }
+    unlockLimiter.reset(key);
+    reply.setCookie(`rs_u${report.id}`, signer.seal({ r: report.id, h: unlockValue(report) }, UNLOCK_TTL), cookieOpts(UNLOCK_TTL));
+    return reply.redirect(`/r/${encodeURIComponent(report.slug)}`, 303);
+  });
+
+  app.get('/feed.xml', async (req, reply) => {
+    const list = store.listReports({ publicOnly: true, pageSize: 50 });
+    return reply.type('application/rss+xml; charset=utf-8').header('Cache-Control', 'public, max-age=600')
+      .send(pub.rssFeed({ rows: list.rows, baseUrl: baseUrl(req) }));
+  });
+
+  app.get('/robots.txt', async (req, reply) => reply.type('text/plain').send('User-agent: *\nDisallow: /admin\nDisallow: /api\n'));
+
+  app.get('/healthz', async () => {
+    db.get('SELECT 1 AS ok');
+    return { ok: true, version: PKG.version };
+  });
+
+  // ============================================================
+  // 后台
+  // ============================================================
+  app.get('/admin/login', async (req, reply) => {
+    if (req.admin) return reply.redirect('/admin');
+    const configured = !!(db.getMeta('admin_password_hash') || config.adminPassword);
+    return sendHtml(reply, adm.loginPage({
+      next: req.query.next, assetVer,
+      error: configured ? null : '尚未配置管理员密码：请在服务器 .env 中设置 ADMIN_PASSWORD 后重启服务。',
+    }));
+  });
+
+  app.post('/admin/login', async (req, reply) => {
+    const ip = req.ip;
+    const b = req.body || {};
+    if (loginLimiter.blocked(ip)) {
+      return sendHtml(reply, adm.loginPage({ error: '失败次数过多，请 15 分钟后再试。', assetVer }), 429);
+    }
+    if (!checkAdminPassword(String(b.username || ''), String(b.password || ''))) {
+      loginLimiter.fail(ip);
+      store.audit(String(b.username || '?').slice(0, 40), 'login.fail', ip);
+      return sendHtml(reply, adm.loginPage({ error: '用户名或密码不正确。', next: b.next, assetVer }), 401);
+    }
+    loginLimiter.reset(ip);
+    reply.setCookie(SESSION_COOKIE, signer.seal({ u: config.adminUser, e: sessionEpoch() }, SESSION_TTL), cookieOpts(SESSION_TTL));
+    store.audit(config.adminUser, 'login.ok', ip);
+    const next = typeof b.next === 'string' && /^\/(?!\/)/.test(b.next) ? b.next : '/admin';
+    return reply.redirect(next, 303);
+  });
+
+  // 后台鉴权 + CSRF 校验
+  app.register(async (admin) => {
+    admin.addHook('preHandler', async (req, reply) => {
+      if (!req.admin) {
+        if (req.method === 'GET') return reply.redirect(`/admin/login?next=${encodeURIComponent(req.url)}`);
+        return reply.code(401).type('text/plain; charset=utf-8').send('登录已过期，请重新登录');
+      }
+      if (req.method === 'POST') {
+        const origin = req.headers.origin;
+        if (origin) {
+          const host = req.headers['x-forwarded-host'] || req.headers.host;
+          let ok = false;
+          try { ok = new URL(origin).host === host; } catch { ok = false; }
+          if (!ok) return reply.code(403).type('text/plain; charset=utf-8').send('来源校验失败');
+        }
+        const token = (req.body && req.body._csrf) || req.headers['x-csrf-token'];
+        if (!req.isMultipart() && !safeEqual(String(token || ''), req.admin.csrf)) {
+          return reply.code(403).type('text/plain; charset=utf-8').send('表单已过期，请刷新页面后重试');
+        }
+      }
+    });
+
+    const actor = (req) => req.admin.user;
+    const redirectBack = (reply, url) => reply.redirect(url, 303);
+
+    admin.post('/admin/logout', async (req, reply) => {
+      reply.clearCookie(SESSION_COOKIE, { path: '/' });
+      return redirectBack(reply, '/admin/login');
+    });
+
+    // ----- 报告 -----
+    admin.get('/admin', async (req, reply) => {
+      const status = ['published', 'unpublished', 'draft'].includes(req.query.status) ? req.query.status : '';
+      const q = String(req.query.q || '').trim().slice(0, 80);
+      const list = store.listReports({ status, q, page: req.query.page, pageSize: 50 });
+      return sendHtml(reply, adm.dashboardPage({ list, stats: store.stats(), filter: status, q, ...ctx(req, reply) }));
+    });
+
+    admin.get('/admin/reports/:id', async (req, reply) => {
+      const report = store.getReport(req.params.id);
+      if (!report) return notFound(reply, req);
+      return sendHtml(reply, adm.reportAdminPage({
+        report, versions: store.listVersions(report.id), groups: store.listGroups(),
+        group: report.group_id ? store.getGroup(report.group_id) : null, ...ctx(req, reply),
+      }));
+    });
+
+    admin.post('/admin/reports/:id', async (req, reply) => {
+      const b = req.body || {};
+      const r = store.updateReport(req.params.id, {
+        title: b.title, summary: b.summary, category: b.category, tags: b.tags, slug: b.slug,
+        visibility: b.visibility, pinned: b.pinned === '1', password: b.password ? String(b.password) : undefined,
+        clearPassword: b.clear_password === '1',
+      }, actor(req));
+      setFlash(reply, r.visibility === 'private' && !r.password_hash ? 'warn' : 'ok',
+        r.visibility === 'private' && !r.password_hash ? '已保存。私密报告尚未设置访问口令，读者暂时无法访问。' : '已保存');
+      return redirectBack(reply, `/admin/reports/${r.id}`);
+    });
+
+    admin.post('/admin/reports/auto-tag', async (req, reply) => {
+      const r = store.autoTagReports(actor(req));
+      setFlash(reply, 'ok', r.updated ? `已为 ${r.updated} 篇报告补充标签，可在各报告详情中调整` : '没有可以自动补充标签的报告');
+      return redirectBack(reply, '/admin');
+    });
+
+    admin.post('/admin/reports/:id/status', async (req, reply) => {
+      const r = store.setStatus(req.params.id, req.body.status, actor(req));
+      setFlash(reply, 'ok', r.status === 'published' ? `已上架：${r.title}` : `已下架：${r.title}`);
+      const ref = req.headers.referer ? new URL(req.headers.referer, 'http://x') : null;
+      return redirectBack(reply, ref && ref.pathname.startsWith('/admin') ? ref.pathname + ref.search : '/admin');
+    });
+
+    admin.post('/admin/reports/:id/group', async (req, reply) => {
+      const b = req.body || {};
+      store.setReportGroup(req.params.id, b.group_id ? Number(b.group_id) : null, b.group_order, actor(req));
+      if (b.group_id && b.primary === '1') store.setGroupPrimary(Number(b.group_id), Number(req.params.id), actor(req));
+      setFlash(reply, 'ok', b.group_id ? (b.primary === '1' ? '已加入分组并设为主报告' : '已保存分组设置') : '已移出分组');
+      return redirectBack(reply, `/admin/reports/${req.params.id}`);
+    });
+
+    // ----- 报告类型 -----
+    admin.get('/admin/categories', async (req, reply) => sendHtml(reply, adm.categoriesPage({ cats: store.listCategories(), ...ctx(req, reply) })));
+    admin.post('/admin/categories', async (req, reply) => {
+      store.saveCategory({ ...(req.body || {}), isNew: true }, actor(req));
+      setFlash(reply, 'ok', `已新增类型：${req.body.name}`);
+      return redirectBack(reply, '/admin/categories');
+    });
+    admin.post('/admin/categories/:key', async (req, reply) => {
+      store.saveCategory({ ...(req.body || {}), key: req.params.key }, actor(req));
+      setFlash(reply, 'ok', '已保存');
+      return redirectBack(reply, '/admin/categories');
+    });
+    admin.post('/admin/categories/:key/delete', async (req, reply) => {
+      store.deleteCategory(req.params.key, actor(req));
+      setFlash(reply, 'ok', '已删除');
+      return redirectBack(reply, '/admin/categories');
+    });
+
+    // ----- 关联分组 -----
+    admin.get('/admin/groups', async (req, reply) => sendHtml(reply, adm.groupsPage({ groups: store.listGroups(), ...ctx(req, reply) })));
+    admin.post('/admin/groups', async (req, reply) => {
+      const id = store.saveGroup(req.body || {}, actor(req));
+      setFlash(reply, 'ok', '分组已创建，请添加报告');
+      return redirectBack(reply, `/admin/groups/${id}`);
+    });
+    admin.get('/admin/groups/:id', async (req, reply) => {
+      const group = store.getGroup(Number(req.params.id));
+      if (!group) return notFound(reply, req);
+      const members = store.groupMembers(group.id);
+      const candidates = store.listReports({ pageSize: 2000 }).rows.filter((r) => r.group_id !== group.id);
+      const primaryId = members.length ? store.pickPrimary(group, members).id : null;
+      return sendHtml(reply, adm.groupEditPage({ group, members, candidates, primaryId, ...ctx(req, reply) }));
+    });
+    admin.post('/admin/groups/:id', async (req, reply) => {
+      store.saveGroup({ ...(req.body || {}), id: req.params.id }, actor(req));
+      setFlash(reply, 'ok', '已保存');
+      return redirectBack(reply, `/admin/groups/${req.params.id}`);
+    });
+    admin.post('/admin/groups/:id/add', async (req, reply) => {
+      if (!req.body.report_id) throw new UserError('请选择报告');
+      store.setReportGroup(Number(req.body.report_id), Number(req.params.id), null, actor(req));
+      setFlash(reply, 'ok', '已加入分组');
+      return redirectBack(reply, `/admin/groups/${req.params.id}`);
+    });
+    admin.post('/admin/groups/:id/order', async (req, reply) => {
+      const orders = {};
+      for (const [k, v] of Object.entries(req.body || {})) if (k.startsWith('o:')) orders[k.slice(2)] = v;
+      store.reorderGroup(Number(req.params.id), orders, actor(req), req.body.primary ? Number(req.body.primary) : null);
+      setFlash(reply, 'ok', '顺序与主报告已保存');
+      return redirectBack(reply, `/admin/groups/${req.params.id}`);
+    });
+    admin.post('/admin/groups/:id/remove/:rid', async (req, reply) => {
+      store.setReportGroup(Number(req.params.rid), null, null, actor(req));
+      setFlash(reply, 'ok', '已移出分组');
+      return redirectBack(reply, `/admin/groups/${req.params.id}`);
+    });
+    admin.post('/admin/groups/:id/delete', async (req, reply) => {
+      store.deleteGroup(Number(req.params.id), actor(req));
+      setFlash(reply, 'ok', '分组已删除，组内报告已恢复独立展示');
+      return redirectBack(reply, '/admin/groups');
+    });
+
+    admin.post('/admin/reports/:id/delete', async (req, reply) => {
+      const r = store.getReport(req.params.id);
+      store.deleteReport(req.params.id, actor(req));
+      setFlash(reply, 'ok', `已删除：${r ? r.title : ''}`);
+      return redirectBack(reply, '/admin');
+    });
+
+    admin.get('/admin/reports/:id/diff', async (req, reply) => {
+      const report = store.getReport(req.params.id);
+      if (!report) return notFound(reply, req);
+      const from = store.getVersion(report.id, req.query.from);
+      const to = store.getVersion(report.id, req.query.to);
+      if (!from || !to) throw new UserError('请选择两个存在的版本', 404);
+      const { rows, stat } = lineDiff(from.content, to.content);
+      return sendHtml(reply, adm.diffPage({ report, from, to, rows, stat, ...ctx(req, reply) }));
+    });
+
+    // ----- 版本 -----
+    admin.post('/admin/versions/:id/visibility', async (req, reply) => {
+      const v = store.getVersionById(req.params.id);
+      store.setVersionVisible(req.params.id, req.body.visible === '1', actor(req));
+      setFlash(reply, 'ok', req.body.visible === '1' ? `r${v.seq} 已对读者公开` : `r${v.seq} 已对读者隐藏`);
+      return redirectBack(reply, `/admin/reports/${v.report_id}`);
+    });
+
+    admin.post('/admin/versions/:id/restore', async (req, reply) => {
+      const v = store.getVersionById(req.params.id);
+      const nv = store.restoreVersion(req.params.id, actor(req));
+      setFlash(reply, 'ok', `已将 r${v.seq} 的内容恢复为新版本 r${nv.seq}`);
+      return redirectBack(reply, `/admin/reports/${v.report_id}`);
+    });
+
+    admin.post('/admin/versions/:id/delete', async (req, reply) => {
+      const v = store.getVersionById(req.params.id);
+      if (!v) throw new UserError('版本不存在', 404);
+      store.deleteVersion(req.params.id, actor(req));
+      setFlash(reply, 'ok', `已删除 r${v.seq}`);
+      return redirectBack(reply, `/admin/reports/${v.report_id}`);
+    });
+
+    // ----- 上传与审核 -----
+    const reportOptions = () => store.listReports({ pageSize: 200 }).rows;
+
+    admin.get('/admin/upload', async (req, reply) => sendHtml(reply, adm.uploadPage({
+      reports: reportOptions(), target: req.query.target, maxMB: config.maxUploadMB, ...ctx(req, reply),
+    })));
+
+    admin.post('/admin/upload', async (req, reply) => {
+      const fields = {};
+      const files = [];
+      for await (const part of req.parts()) {
+        if (part.type === 'file') {
+          const buf = await part.toBuffer();
+          if (part.filename) files.push({ name: part.filename, buf });
+        } else {
+          fields[part.fieldname] = part.value;
+        }
+      }
+      if (!safeEqual(String(fields._csrf || ''), req.admin.csrf)) throw new UserError('表单已过期，请刷新页面后重试', 403);
+      if (fields.paste && String(fields.paste).trim()) {
+        files.push({ name: String(fields.paste_name || '').trim() || '粘贴内容.md', buf: Buffer.from(String(fields.paste)) });
+      }
+      if (!files.length) throw new UserError('请选择文件或粘贴内容');
+      const created = [];
+      const errors = [];
+      files.forEach((f, i) => {
+        if (!/\.(md|markdown|txt)$/i.test(f.name)) { errors.push(`${f.name}：只支持 Markdown 文件`); return; }
+        try {
+          created.push(store.createDraft({
+            sourceName: f.name, raw: f.buf.toString('utf8'), origin: 'web', actor: actor(req),
+            overrides: {
+              category: fields.category || undefined,
+              tags: fields.tags && fields.tags.trim() ? fields.tags : undefined,
+              target: i === 0 && fields.target ? fields.target : undefined,
+            },
+          }));
+        } catch (e) {
+          errors.push(`${f.name}：${e.message}`);
+        }
+      });
+      if (errors.length) setFlash(reply, created.length ? 'warn' : 'error', `${created.length ? `已上传 ${created.length} 个，` : ''}以下文件未处理：${errors.join('；')}`);
+      if (created.length === 1) return redirectBack(reply, `/admin/drafts/${created[0].id}`);
+      if (created.length > 1 && !errors.length) setFlash(reply, 'ok', `已上传 ${created.length} 个文件，请逐个审核`);
+      return redirectBack(reply, created.length ? '/admin/drafts' : '/admin/upload');
+    });
+
+    admin.get('/admin/drafts', async (req, reply) => sendHtml(reply, adm.draftsPage({ drafts: store.listDrafts(), ...ctx(req, reply) })));
+
+    admin.get('/admin/drafts/:id', async (req, reply) => {
+      const draft = store.getDraft(req.params.id);
+      if (!draft) { setFlash(reply, 'warn', '待审稿不存在或已处理'); return reply.redirect('/admin/drafts'); }
+      return sendHtml(reply, adm.draftReviewPage({ draft, reports: reportOptions(), ...ctx(req, reply) }));
+    });
+
+    admin.get('/admin/drafts/:id/preview', async (req, reply) => {
+      const draft = store.getDraft(req.params.id);
+      if (!draft) return notFound(reply, req);
+      const { content } = applyDecisions(draft.raw, draft.scan.hits, {});
+      const r = renderMarkdown(content, { title: draft.meta.title });
+      const report = { id: 0, slug: 'preview', title: draft.meta.title, category: draft.meta.category, tags: draft.meta.tags, status: 'draft', visibility: 'public', summary: draft.meta.summary };
+      const version = { seq: 0, label: draft.meta.label, doc_date: draft.meta.docDate, created_at: new Date().toISOString(), words: r.words, html: r.html, toc: JSON.stringify(r.toc) };
+      return sendHtml(reply, pub.reportPage({ report, version, versions: [], isAdmin: false, isHistory: false, canDownload: false, assetVer }));
+    });
+
+    admin.post('/admin/drafts/:id/content', async (req, reply) => {
+      store.updateDraftContent(req.params.id, req.body.raw, actor(req));
+      setFlash(reply, 'ok', '已保存并重新检查');
+      return redirectBack(reply, `/admin/drafts/${req.params.id}`);
+    });
+
+    admin.post('/admin/drafts/:id/discard', async (req, reply) => {
+      store.deleteDraft(req.params.id, actor(req));
+      setFlash(reply, 'ok', '已丢弃');
+      return redirectBack(reply, '/admin/drafts');
+    });
+
+    admin.post('/admin/drafts/:id/commit', async (req, reply) => {
+      const b = req.body || {};
+      const decisions = {};
+      for (const [k, v] of Object.entries(b)) if (k.startsWith('d:') && ['mask', 'keep', 'allow'].includes(v)) decisions[k.slice(2)] = v;
+      const isNew = b.target === 'new';
+      if (isNew && b.visibility === 'private' && b.password && String(b.password).length < 4) throw new UserError('访问口令至少 4 个字符');
+      const res = store.commitDraft(req.params.id, {
+        meta: {
+          title: b.title, summary: b.summary, category: b.category, tags: normTags(b.tags), target: b.target || undefined,
+          ...(isNew ? { slug: b.slug, visibility: b.visibility } : {}),
+        },
+        decisions,
+        publish: b.publish === '1',
+        note: b.note ? String(b.note).slice(0, 200) : null,
+        password: isNew && b.visibility === 'private' && b.password ? String(b.password) : null,
+      }, actor(req));
+      const r = res.report;
+      const parts = [];
+      if (res.unchanged) parts.push('内容与当前版本相同，未生成新版本');
+      else parts.push(res.created ? `已创建报告，版本 r${res.version.seq}` : `已生成新版本 r${res.version.seq}`);
+      if (res.masked) parts.push(`脱敏 ${res.masked} 处`);
+      parts.push(r.status === 'published' ? '已上架' : '未上架');
+      if (r.visibility === 'private' && !r.password_hash) parts.push('私密报告尚未设置口令');
+      setFlash(reply, 'ok', parts.join('，'));
+      return redirectBack(reply, `/admin/reports/${r.id}`);
+    });
+
+    // ----- 规则 -----
+    const rulesView = (req, reply, test) => adm.rulesPage({ rules: store.listRules(), whitelist: store.listWhitelist(), test, ...ctx(req, reply) });
+    admin.get('/admin/rules', async (req, reply) => sendHtml(reply, rulesView(req, reply)));
+
+    const ruleInput = (b) => ({
+      name: b.name, kind: b.kind, pattern: b.pattern, replacement: b.replacement, action: b.action,
+      enabled: b.enabled === '1', ignore_case: b.ignore_case === '1',
+    });
+    admin.post('/admin/rules', async (req, reply) => {
+      store.saveRule(ruleInput(req.body || {}), actor(req));
+      setFlash(reply, 'ok', '规则已添加');
+      return redirectBack(reply, '/admin/rules');
+    });
+    admin.post('/admin/rules/test', async (req, reply) => {
+      const text = String((req.body && req.body.text) || '').slice(0, 200000);
+      const res = store.scanText(text);
+      const { content } = applyDecisions(text, res.hits, {});
+      return sendHtml(reply, rulesView(req, reply, { text, hits: res.hits, output: content }));
+    });
+    admin.post('/admin/rules/:id', async (req, reply) => {
+      store.saveRule({ id: req.params.id, ...ruleInput(req.body || {}) }, actor(req));
+      setFlash(reply, 'ok', '规则已保存');
+      return redirectBack(reply, '/admin/rules');
+    });
+    admin.post('/admin/rules/:id/delete', async (req, reply) => {
+      store.deleteRule(Number(req.params.id), actor(req));
+      setFlash(reply, 'ok', '规则已删除');
+      return redirectBack(reply, '/admin/rules');
+    });
+    admin.post('/admin/whitelist', async (req, reply) => {
+      store.addWhitelist(req.body.value, req.body.note, actor(req));
+      setFlash(reply, 'ok', '已加入白名单');
+      return redirectBack(reply, '/admin/rules');
+    });
+    admin.post('/admin/whitelist/:id/delete', async (req, reply) => {
+      store.removeWhitelist(Number(req.params.id), actor(req));
+      setFlash(reply, 'ok', '已移出白名单');
+      return redirectBack(reply, '/admin/rules');
+    });
+
+    // ----- 全量复查 -----
+    admin.get('/admin/rescan', async (req, reply) => sendHtml(reply, adm.rescanPage({ results: store.rescanAll(), ...ctx(req, reply) })));
+    admin.post('/admin/rescan/:id/apply', async (req, reply) => {
+      const res = store.applyRescan(Number(req.params.id), actor(req));
+      const msg = [];
+      if (res.masked) msg.push(`正文脱敏 ${res.masked} 处，生成新版本 r${res.seq}`);
+      if (res.metaChanged) msg.push('标题、摘要或标签已脱敏');
+      setFlash(reply, 'ok', msg.length ? msg.join('；') : '没有需要脱敏的内容');
+      return redirectBack(reply, '/admin/rescan');
+    });
+
+    // ----- 令牌 -----
+    admin.get('/admin/tokens', async (req, reply) => sendHtml(reply, adm.tokensPage({
+      tokens: store.listTokens(), baseUrl: baseUrl(req), envToken: !!config.publishToken, ...ctx(req, reply),
+    })));
+    admin.post('/admin/tokens', async (req, reply) => {
+      const token = store.createToken(String(req.body.name || '').trim() || '未命名', actor(req));
+      return sendHtml(reply, adm.tokensPage({
+        tokens: store.listTokens(), created: token, baseUrl: baseUrl(req), envToken: !!config.publishToken, ...ctx(req, reply),
+      }));
+    });
+    admin.post('/admin/tokens/:id/delete', async (req, reply) => {
+      store.deleteToken(Number(req.params.id), actor(req));
+      setFlash(reply, 'ok', '令牌已吊销');
+      return redirectBack(reply, '/admin/tokens');
+    });
+
+    // ----- 操作记录与设置 -----
+    admin.get('/admin/audit', async (req, reply) => sendHtml(reply, adm.auditPage({ rows: store.listAudit(300), ...ctx(req, reply) })));
+
+    admin.get('/admin/settings', async (req, reply) => {
+      let dbSize = '内存数据库';
+      if (existsSync(config.dbPath)) dbSize = `${(statSync(config.dbPath).size / 1024 / 1024).toFixed(2)} MB`;
+      return sendHtml(reply, adm.settingsPage({
+        backup: store.backupStatus(config.backupDir),
+        info: { version: PKG.version, node: process.version, dbPath: config.dbPath, dbSize, publicUrl: config.publicUrl, startedAt, backupDir: config.backupDir },
+        ...ctx(req, reply),
+      }));
+    });
+
+    admin.post('/admin/settings/password', async (req, reply) => {
+      const b = req.body || {};
+      if (!checkAdminPassword(config.adminUser, String(b.current || ''))) throw new UserError('当前密码不正确');
+      if (String(b.next || '').length < 10) throw new UserError('新密码至少 10 个字符');
+      db.setMeta('admin_password_hash', hashPassword(String(b.next)));
+      db.setMeta('session_epoch', String(Number(sessionEpoch()) + 1));
+      store.audit(actor(req), 'password.change');
+      reply.setCookie(SESSION_COOKIE, signer.seal({ u: config.adminUser, e: sessionEpoch() }, SESSION_TTL), cookieOpts(SESSION_TTL));
+      setFlash(reply, 'ok', '密码已修改，其他设备需要重新登录');
+      return redirectBack(reply, '/admin/settings');
+    });
+
+    admin.post('/admin/settings/backup', async (req, reply) => {
+      const file = store.backup(config.backupDir);
+      store.audit(actor(req), 'backup.create', file);
+      setFlash(reply, 'ok', `已备份：${file.split('/').pop()}`);
+      return redirectBack(reply, '/admin/settings');
+    });
+
+    admin.post('/admin/settings/backup-policy', async (req, reply) => {
+      const b = req.body || {};
+      store.saveBackupPolicy({ enabled: b.enabled === '1', intervalHours: b.intervalHours, keepCount: b.keepCount, keepDays: b.keepDays, maxMB: b.maxMB }, actor(req));
+      const removed = store.pruneBackups(config.backupDir);
+      setFlash(reply, 'ok', `备份策略已保存${removed.length ? `，按新策略清理了 ${removed.length} 份旧备份` : ''}`);
+      return redirectBack(reply, '/admin/settings#backup');
+    });
+
+    admin.post('/admin/backups/:name/delete', async (req, reply) => {
+      store.deleteBackup(config.backupDir, String(req.params.name), actor(req));
+      setFlash(reply, 'ok', '已删除备份');
+      return redirectBack(reply, '/admin/settings#backup');
+    });
+
+    admin.post('/admin/settings/logout-all', async (req, reply) => {
+      db.setMeta('session_epoch', String(Number(sessionEpoch()) + 1));
+      store.audit(actor(req), 'logout.all');
+      reply.clearCookie(SESSION_COOKIE, { path: '/' });
+      return redirectBack(reply, '/admin/login');
+    });
+
+    admin.get('/admin/backups/:name', async (req, reply) => {
+      const name = String(req.params.name);
+      if (!/^site-\d{8}-\d{6}\.db$/.test(name)) return notFound(reply, req);
+      const p = join(config.backupDir, name);
+      if (!existsSync(p)) return notFound(reply, req);
+      return reply.type('application/octet-stream').header('Content-Disposition', `attachment; filename="${name}"`).send(createReadStream(p));
+    });
+  });
+
+  // ============================================================
+  // 发布接口（CLI 使用）
+  // ============================================================
+  app.register(async (api) => {
+    api.addHook('preHandler', async (req, reply) => {
+      const h = String(req.headers.authorization || '');
+      const token = h.startsWith('Bearer ') ? h.slice(7).trim() : '';
+      if (token && config.publishToken && safeEqual(token, config.publishToken)) {
+        req.apiActor = 'token:env';
+        return;
+      }
+      const row = store.verifyToken(token);
+      if (!row) return reply.code(401).send({ error: '令牌无效或已吊销' });
+      req.apiActor = `token:${row.name}`;
+    });
+
+    api.get('/api/v1/ping', async (req) => ({ ok: true, site: config.siteTitle, version: PKG.version, actor: req.apiActor }));
+
+    api.get('/api/v1/reports', async (req) => {
+      const rows = store.listReports({ pageSize: 200 }).rows;
+      return {
+        reports: rows.map((r) => ({
+          id: r.id, slug: r.slug, sourceKey: r.source_key, title: r.title, status: r.status, visibility: r.visibility, groupId: r.group_id,
+          category: r.category, label: r.cur_label, seq: r.cur_seq, versions: r.version_count, updatedAt: r.updated_at,
+          currentSourceSha: r.cur_source_sha256,
+          sourceShas: db.all('SELECT source_sha256 AS s FROM versions WHERE report_id = :id AND source_sha256 IS NOT NULL', { id: r.id }).map((x) => x.s),
+          url: `${baseUrl(req)}/r/${encodeURIComponent(r.slug)}`,
+        })),
+      };
+    });
+
+    api.post('/api/v1/scan', async (req) => {
+      const b = req.body || {};
+      const res = store.scanText(String(b.content || ''));
+      return {
+        summary: res.summary, truncated: res.truncated,
+        hits: res.hits.map((h) => ({ line: h.line, rule: h.ruleName, action: h.action, text: h.text, replacement: h.replacement })),
+      };
+    });
+
+    api.post('/api/v1/publish', async (req, reply) => {
+      const b = req.body || {};
+      if (!b.content || typeof b.content !== 'string') throw new UserError('缺少 content');
+      const filename = String(b.filename || 'report.md').slice(0, 200);
+      const draft = store.createDraft({
+        sourceName: filename, raw: b.content, origin: 'api', actor: req.apiActor,
+        overrides: {
+          category: b.category, tags: b.tags !== undefined ? b.tags : undefined, slug: b.slug, title: b.title,
+          target: b.target, visibility: b.visibility, group: b.group, groupOrder: b.groupOrder, groupPrimary: b.groupPrimary,
+        },
+      });
+      const s = draft.scan.summary;
+      const reviewUrl = `${baseUrl(req)}/admin/drafts/${draft.id}`;
+      const hitsBrief = draft.scan.hits.slice(0, 50).map((h) => ({ line: h.line, rule: h.ruleName, action: h.action, text: h.text }));
+      if (b.draft || s.byAction.block > 0) {
+        return reply.code(202).send({
+          status: 'pending', reason: b.draft ? 'requested' : 'needs-review', reviewUrl, summary: s, hits: hitsBrief,
+          target: draft.target ? draft.target.slug : null,
+        });
+      }
+      const res = store.commitDraft(draft.id, { publish: b.publish !== false, note: b.note ? String(b.note).slice(0, 200) : null }, req.apiActor);
+      return {
+        status: res.unchanged ? 'unchanged' : (res.created ? 'created' : 'updated'),
+        published: res.report.status === 'published',
+        slug: res.report.slug,
+        title: res.report.title,
+        seq: res.version.seq,
+        label: res.report.cur_label,
+        masked: res.masked,
+        summary: s,
+        hits: hitsBrief,
+        url: `${baseUrl(req)}/r/${encodeURIComponent(res.report.slug)}`,
+        adminUrl: `${baseUrl(req)}/admin/reports/${res.report.id}`,
+      };
+    });
+
+    api.post('/api/v1/reports/:slug/status', async (req) => {
+      const r = store.getReportBySlug(req.params.slug);
+      if (!r) throw new UserError('报告不存在', 404);
+      const res = store.setStatus(r.id, (req.body || {}).status, req.apiActor);
+      return { slug: res.slug, status: res.status };
+    });
+  });
+
+  return app;
+}

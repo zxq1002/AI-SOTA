@@ -1,0 +1,86 @@
+// 后台交互
+(function () {
+  'use strict';
+
+  // 二次确认：第一次点击进入确认态，4 秒内再次点击才提交
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-confirm]');
+    if (!btn) return;
+    if (btn.dataset.armed === '1') return;
+    e.preventDefault();
+    var original = btn.textContent;
+    btn.dataset.armed = '1';
+    btn.classList.add('armed');
+    btn.textContent = btn.getAttribute('data-confirm');
+    setTimeout(function () {
+      btn.dataset.armed = '';
+      btn.classList.remove('armed');
+      btn.textContent = original;
+    }, 4000);
+  });
+
+  // 表单提交后禁用按钮，避免重复提交
+  document.addEventListener('submit', function (e) {
+    var f = e.target;
+    setTimeout(function () {
+      f.querySelectorAll('button[type=submit]').forEach(function (b) { b.disabled = true; });
+    }, 0);
+  });
+
+  // 上传：拖放与文件列表
+  var dz = document.querySelector('[data-dropzone]');
+  var input = document.querySelector('[data-file-input]');
+  var list = document.querySelector('[data-file-list]');
+  function showFiles(files) {
+    if (!list) return;
+    list.innerHTML = '';
+    Array.prototype.forEach.call(files, function (f) {
+      var li = document.createElement('li');
+      var name = document.createElement('span');
+      name.textContent = f.name;
+      var size = document.createElement('span');
+      size.className = 'muted';
+      size.textContent = (f.size / 1024).toFixed(1) + ' KB';
+      li.appendChild(name);
+      li.appendChild(size);
+      list.appendChild(li);
+    });
+  }
+  if (dz && input) {
+    ['dragenter', 'dragover'].forEach(function (ev) {
+      dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.add('drag'); });
+    });
+    ['dragleave', 'drop'].forEach(function (ev) {
+      dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.remove('drag'); });
+    });
+    dz.addEventListener('drop', function (e) {
+      if (e.dataTransfer && e.dataTransfer.files.length) {
+        input.files = e.dataTransfer.files;
+        showFiles(input.files);
+      }
+    });
+    input.addEventListener('change', function () { showFiles(input.files); });
+  }
+
+  // 审核：批量处置
+  var bulkRule = document.querySelector('[data-bulk-rule]');
+  document.querySelectorAll('[data-bulk]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var val = b.getAttribute('data-bulk');
+      var rule = bulkRule ? bulkRule.value : '*';
+      document.querySelectorAll('.hits tbody tr').forEach(function (tr) {
+        if (rule !== '*' && tr.getAttribute('data-rule') !== rule) return;
+        var r = tr.querySelector('input[type=radio][value="' + val + '"]');
+        if (r) r.checked = true;
+      });
+    });
+  });
+
+  // 审核：归入已有报告时，隐藏仅对新报告生效的字段
+  var target = document.querySelector('[data-review-form] select[name=target]');
+  function syncTarget() {
+    var isNew = target.value === 'new';
+    document.querySelectorAll('[data-new-only]').forEach(function (el) { el.hidden = !isNew; });
+  }
+  if (target) { target.addEventListener('change', syncTarget); syncTarget(); }
+})();
