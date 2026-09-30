@@ -405,3 +405,13 @@ test('关于页链接到 claude-octopus 仓库', async () => {
   const about = await app.inject('/about');
   assert.ok(about.body.includes('href="https://github.com/nyldn/claude-octopus"'));
 });
+
+test('报告页摘要：与正文重复时不显示，手工改写后显示', async () => {
+  const r = (await api('POST', '/api/v1/publish', { filename: '摘要去重-v1.0.md', content: '# 摘要去重\n\n| 版本 | v1.0 |\n|---|---|\n\n## 概述\n\n**这是一段自动提取的摘要**，内容足够长，会同时出现在正文中。\n' })).json();
+  const url = `/r/${encodeURIComponent(r.slug)}`;
+  assert.ok(!(await app.inject(url)).body.includes('class="doc-summary"'), '自动提取的摘要不重复显示');
+  const id = db.get('SELECT id FROM reports WHERE slug = :s', { s: r.slug }).id;
+  await adminPost(`/admin/reports/${id}`, { title: '摘要去重', slug: r.slug, category: 'external', tags: '', summary: '管理员手工写的导语，正文中没有这句话' });
+  const page = await app.inject(url);
+  assert.ok(page.body.includes('class="doc-summary">管理员手工写的导语'), '手工改写的摘要显示在标题下');
+});

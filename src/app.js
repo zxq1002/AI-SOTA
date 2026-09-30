@@ -722,7 +722,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
       const { content } = applyDecisions(draft.raw, draft.scan.hits, {});
       const r = renderMarkdown(content, { title: draft.meta.title });
       const report = { id: 0, slug: 'preview', title: draft.meta.title, category: draft.meta.category, tags: draft.meta.tags, status: 'draft', visibility: 'public', summary: draft.meta.summary };
-      const version = { seq: 0, label: draft.meta.label, doc_date: draft.meta.docDate, created_at: new Date().toISOString(), words: r.words, html: r.html, toc: JSON.stringify(r.toc) };
+      const version = { seq: 0, label: draft.meta.label, doc_date: draft.meta.docDate, created_at: new Date().toISOString(), words: r.words, html: r.html, toc: JSON.stringify(r.toc), content };
       return sendHtml(reply, pub.reportPage({ report, version, versions: [], isAdmin: false, isHistory: false, canDownload: false, assetVer }));
     });
 

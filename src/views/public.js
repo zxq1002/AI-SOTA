@@ -5,6 +5,17 @@ import { logoMark, dial } from './mark.js';
 import { config } from '../config.js';
 import { categories, catName, catDesc, isConsensus } from '../lib/categories.js';
 import { GROUP } from '../content/group.js';
+import { plainText } from '../lib/meta.js';
+
+// 比较用的归一化：去掉 Markdown 标记、空白与标点，只保留文字
+const normForCompare = (s) => plainText(s).replace(/[\s>#*_`|~\-—…·，。、；：:,.;!?！？“”"'‘’()（）\[\]【】《》<>]/g, '').toLowerCase();
+
+// 摘要是否原样出现在正文中（自动提取的摘要都会命中）；命中则报告页不再重复显示
+export function summaryInBody(summary, content) {
+  const s = normForCompare(String(summary || '').replace(/…$/, ''));
+  if (!s) return true;
+  return normForCompare(content).includes(s);
+}
 
 export function fmtWords(n) {
   if (!n) return '';
@@ -261,7 +272,7 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
         ${report.visibility === 'private' ? html`<span title="私密报告">${icons.lock} 私密</span>` : ''}
       </div>
       <h1>${report.title}</h1>
-      ${report.summary ? html`<p class="doc-summary">${report.summary}</p>` : ''}
+      ${report.summary && !summaryInBody(report.summary, version.content || '') ? html`<p class="doc-summary">${report.summary}</p>` : ''}
       <dl class="spec">
         <div><dt>文档版本</dt><dd class="ver">${version.label || `r${version.seq}`}</dd></div>
         <div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div>
