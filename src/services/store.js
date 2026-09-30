@@ -9,6 +9,7 @@ import { extractMeta, slugify, suggestTags } from '../lib/meta.js';
 import { renderMarkdown, RENDER_REV } from '../lib/markdown.js';
 import { sha256, hashPassword, newToken } from '../lib/auth.js';
 import { setCategories, categories, getCategory, normCategory, fallbackCategory, KEY_RE } from '../lib/categories.js';
+import { isIconKey, DEFAULT_ICON } from '../views/cat-icons.js';
 
 export class UserError extends Error {
   constructor(message, status = 400) {
@@ -68,18 +69,19 @@ export function createStore(db, { localConfig = {} } = {}) {
       key, name,
       description: String(input.description || '').trim().slice(0, 300),
       style: input.style === 'consensus' ? 'consensus' : 'default',
+      icon: isIconKey(input.icon) ? input.icon : (existing && existing.icon) || DEFAULT_ICON,
       sort: Number.isFinite(Number(input.sort)) ? Math.trunc(Number(input.sort)) : 0,
       t: now(),
     };
     if (input.isNew) {
       if (!KEY_RE.test(key)) throw new UserError('标识须以小写字母开头，只含小写字母、数字和短横线，2–32 个字符');
       if (existing || key === 'research') throw new UserError(`标识“${key}”已被使用`);
-      db.run(`INSERT INTO categories(key, name, description, style, sort, system, created_at, updated_at)
-              VALUES(:key, :name, :description, :style, :sort, 0, :t, :t)`, row);
+      db.run(`INSERT INTO categories(key, name, description, style, icon, sort, system, created_at, updated_at)
+              VALUES(:key, :name, :description, :style, :icon, :sort, 0, :t, :t)`, row);
       audit(actor, 'category.create', key, { name });
     } else {
       if (!existing) throw new UserError('类型不存在', 404);
-      db.run('UPDATE categories SET name = :name, description = :description, style = :style, sort = :sort, updated_at = :t WHERE key = :key', row);
+      db.run('UPDATE categories SET name = :name, description = :description, style = :style, icon = :icon, sort = :sort, updated_at = :t WHERE key = :key', row);
       audit(actor, 'category.update', key, { name });
     }
     loadCategories();

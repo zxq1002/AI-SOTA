@@ -183,18 +183,47 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
   .tbl .title-cell a { display: inline-block; padding: 5px 0; }
 }
 
-/* 报告类型 */
-.cat-head, .cat-row { display: grid; gap: 10px; grid-template-columns: 1.1fr 1fr 2.6fr .9fr .6fr 132px; align-items: start; }
+/* 报告类型：宽屏一行七列；1240px 以下改为两列，保证名称、排序等输入框可用 */
+.cat-head, .cat-row { display: grid; gap: 10px; grid-template-columns: .9fr 150px 1.3fr 2fr 1fr 72px 132px; align-items: start; }
 .cat-head { font-size: var(--fs-xs); color: var(--muted); padding-bottom: 6px; border-bottom: 1px solid var(--line); }
 .cat-row { padding: 12px 0; border-bottom: 1px solid var(--line); }
 .cat-row:last-child { border-bottom: 0; }
 .cat-row .input { min-height: 36px; padding: 6px 10px; font-size: var(--fs-sm); }
 .cat-row textarea.input { resize: vertical; line-height: 1.5; }
 .cat-row .sub { display: block; color: var(--muted); font-size: var(--fs-xs); margin-top: 4px; }
-@media (max-width: 860px) {
+@media (max-width: 1240px) {
   .cat-head { display: none; }
-  .cat-row { grid-template-columns: 1fr 1fr; }
-  .cat-row textarea.input { grid-column: 1 / -1; }
+  .cat-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-auto-flow: row dense; gap: 10px 14px; }
+  .cat-row textarea.input, .cat-row .row-actions { grid-column: 1 / -1; }
+  .cat-row .input { min-height: 40px; }
 }
 
 .field select { height: 42px; }
+
+/* 图标选择：选项 44px（触屏最小点按尺寸），选中项名称显示在折叠按钮与选项下方 */
+.field-label { font-size: var(--fs-sm); font-weight: 600; color: var(--ink-2); }
+.icon-grid { display: grid; grid-template-columns: repeat(6, 44px); gap: 6px; }
+.icon-opt { position: relative; cursor: pointer; }
+.icon-opt input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.icon-opt > span:first-of-type { display: grid; place-items: center; width: 44px; height: 44px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink-2); }
+.icon-opt input:checked + span { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.icon-opt input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
+.icon-caption { margin: 8px 0 0; font-size: var(--fs-sm); color: var(--muted); }
+.icon-caption b { color: var(--ink); font-weight: 600; }
+.icon-pick { position: relative; }
+.icon-pick > summary {
+  display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--surface); color: var(--ink-2); cursor: pointer; list-style: none; font-size: var(--fs-sm);
+}
+.icon-pick > summary::-webkit-details-marker { display: none; }
+.icon-pick .ip-ico { display: grid; line-height: 0; flex: none; }
+.icon-pick .ip-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.icon-pick .ip-hint { flex: none; font-size: var(--fs-xs); color: var(--accent); }
+.icon-pick[open] > .icon-panel { position: absolute; z-index: 20; top: calc(100% + 6px); left: 0; padding: 10px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-lg); }
+@media (max-width: 1240px) {
+  .icon-pick[open] > .icon-panel { position: static; margin-top: 8px; box-shadow: none; }
+}
+@media (max-width: 480px) {
+  .icon-grid { grid-template-columns: repeat(auto-fill, 44px); }
+  .icon-pick { grid-column: 1 / -1; }
+}

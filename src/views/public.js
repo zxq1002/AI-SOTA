@@ -3,18 +3,22 @@ import { html, raw, esc, day, dateTime } from '../lib/html.js';
 import { layout, icons } from './layout.js';
 import { logoMark, dial } from './mark.js';
 import { config } from '../config.js';
-import { categories, catName, catDesc, isConsensus } from '../lib/categories.js';
+import { categories, catName, catDesc, isConsensus, catIconKey } from '../lib/categories.js';
+import { catIcon } from './cat-icons.js';
 import { GROUP } from '../content/group.js';
 import { plainText } from '../lib/meta.js';
 
 // 比较用的归一化：去掉 Markdown 标记、空白与标点，只保留文字
 const normForCompare = (s) => plainText(s).replace(/[\s>#*_`|~\-—…·，。、；：:,.;!?！？“”"'‘’()（）\[\]【】《》<>]/g, '').toLowerCase();
 
-// 摘要是否原样出现在正文中（自动提取的摘要都会命中）；命中则报告页不再重复显示
-export function summaryInBody(summary, content) {
+// 摘要是否就是正文开头的内容：在正文前 300 个字（去掉标记、空白与标点后）内原样出现才算
+// 命中时报告页不再重复显示；摘要出现在长表格、目录之后时，标题下的摘要仍作为导读显示
+export const SUMMARY_LEAD_CHARS = 300;
+export function summaryAtStart(summary, content) {
   const s = normForCompare(String(summary || '').replace(/…$/, ''));
   if (!s) return true;
-  return normForCompare(content).includes(s);
+  const i = normForCompare(content).indexOf(s);
+  return i >= 0 && i < SUMMARY_LEAD_CHARS;
 }
 
 export function fmtWords(n) {
@@ -43,6 +47,10 @@ function highlight(text, q) {
 }
 
 const triad = () => raw('<span class="triad" aria-hidden="true"><i></i><i></i><i></i></span>');
+
+// 分类标记：分类图标 + 分类名。宽屏时标题左侧另有悬挂图标，此处图标由样式隐藏
+const catLabel = (key, size = 16) => html`${catIcon(catIconKey(key), { size, cls: 'meta-ico' })}${catName(key)}`;
+const hangIcon = (key) => html`<span class="hang-ico" title="${catName(key)}">${catIcon(catIconKey(key), { size: 22 })}</span>`;
 
 let tipSeq = 0;
 /**
@@ -73,13 +81,14 @@ function entryRow(r, { q, snippet, attach = null, group = null, snippets = {} })
         ${r.cur_label ? html`<span class="ver" title="文档版本">${r.cur_label}</span>` : html`<span class="ver none" title="文档未标注版本">—</span>`}
         <time datetime="${r.cur_doc_date || r.published_at || r.created_at}">${date}</time>
       </div>
-      <div>
+      <div class="row-main">
+        ${hangIcon(r.category)}
         <h3>${q ? highlight(r.title, q) : r.title}</h3>
         ${r.summary ? html`<p class="summary">${q ? highlight(r.summary, q) : r.summary}</p>` : ''}
         ${snippet ? html`<p class="hit"><span class="hit-label">正文命中</span>${highlight(snippet, q)}</p>` : ''}
         <div class="meta">
           ${r.pinned ? html`<span class="pin">置顶</span>` : ''}
-          <span class="cat" title="${catDesc(r.category)}">${isD ? triad() : ''}${catName(r.category)}</span>
+          <span class="cat" title="${catDesc(r.category)}">${catLabel(r.category)}</span>
           ${r.cur_label ? html`<span class="meta-ver">${r.cur_label}</span>` : ''}
           <time class="meta-date" datetime="${r.cur_doc_date || r.published_at || r.created_at}">${date}</time>
           ${r.cur_words ? html`<span>${fmtWords(r.cur_words)}</span>` : ''}
@@ -103,7 +112,7 @@ function attachedBlock(it, { q, snippets }) {
       ${it.attached.map((m) => html`<li class="${isConsensus(m.category) ? 'is-discussion' : ''}">
         <a href="/r/${encodeURIComponent(m.slug)}">
           <span class="t">${q ? highlight(m.title, q) : m.title}</span>
-          <span class="c">${isConsensus(m.category) ? triad() : ''}${catName(m.category)}</span>
+          <span class="c">${catIcon(catIconKey(m.category), { size: 14 })}${catName(m.category)}</span>
           ${m.cur_label ? html`<span class="v">${m.cur_label}</span>` : ''}
         </a>
         ${snippets[m.id] ? html`<p class="hit"><span class="hit-label">正文命中</span>${highlight(snippets[m.id], q)}</p>` : ''}
@@ -238,8 +247,8 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
     : '';
 
   const catBadge = isD
-    ? categoryTip(report.category, html`<a class="badge-consensus" href="/?cat=${report.category}">${logoMark({ size: 22 })}${catName(report.category)}</a>`)
-    : categoryTip(report.category, html`<a class="badge-research" href="/?cat=${report.category}">${catName(report.category)}</a>`);
+    ? categoryTip(report.category, html`<a class="badge-consensus" href="/?cat=${report.category}">${catLabel(report.category, 20)}</a>`)
+    : categoryTip(report.category, html`<a class="badge-research" href="/?cat=${report.category}">${catLabel(report.category, 18)}</a>`);
 
   // 关联分组：组内导航 + 上一篇 / 下一篇
   const idx = group ? members.findIndex((m) => m.id === report.id) : -1;
@@ -272,7 +281,7 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
         ${report.visibility === 'private' ? html`<span title="私密报告">${icons.lock} 私密</span>` : ''}
       </div>
       <h1>${report.title}</h1>
-      ${report.summary && !summaryInBody(report.summary, version.content || '') ? html`<p class="doc-summary">${report.summary}</p>` : ''}
+      ${report.summary && !summaryAtStart(report.summary, version.content || '') ? html`<p class="doc-summary">${report.summary}</p>` : ''}
       <dl class="spec">
         <div><dt>文档版本</dt><dd class="ver">${version.label || `r${version.seq}`}</dd></div>
         <div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div>
@@ -417,13 +426,14 @@ export function groupPage({ group, members, primaryId = null, isAdmin, assetVer 
   ${members.length ? html`<ol class="ledger group-page-list">${members.map((r, i) => html`<li class="entry ${isConsensus(r.category) ? 'is-discussion' : ''}">
     <a class="row" href="/r/${encodeURIComponent(r.slug)}">
       <div class="folio"><span class="ver part-no">${String(r.group_order || i + 1).padStart(2, '0')}</span><time>${r.cur_label || ''}</time></div>
-      <div>
+      <div class="row-main">
+        ${hangIcon(r.category)}
         <h3>${r.title}</h3>
         ${r.summary ? html`<p class="summary">${r.summary}</p>` : ''}
         <div class="meta">
           <span class="meta-part">第 ${r.group_order || i + 1} 篇</span>
           ${r.id === primaryId ? html`<span class="pin">主报告</span>` : ''}
-          <span class="cat">${isConsensus(r.category) ? triad() : ''}${catName(r.category)}</span>
+          <span class="cat">${catLabel(r.category)}</span>
           ${r.cur_doc_date ? html`<span>${r.cur_doc_date}</span>` : ''}
           ${r.cur_words ? html`<span>${fmtWords(r.cur_words)}，${readMinutes(r.cur_words)}</span>` : ''}
         </div>

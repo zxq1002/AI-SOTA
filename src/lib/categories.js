@@ -39,6 +39,12 @@ export function catDesc(key) {
   return c ? c.description : '';
 }
 
+// 分类图标键（取值见 views/cat-icons.js）
+export function catIconKey(key) {
+  const c = byKey.get(key);
+  return c && c.icon ? c.icon : 'document';
+}
+
 // 讨论组样式：三色标记、讨论组说明卡片、关于页链接
 export function isConsensus(key) {
   const c = byKey.get(key);

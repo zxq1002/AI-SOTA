@@ -4,6 +4,7 @@ import { themeToggle, brand } from './layout.js';
 import { config } from '../config.js';
 import { STATUS_LABEL } from '../services/store.js';
 import { categories, catName } from '../lib/categories.js';
+import { CAT_ICONS, catIcon } from './cat-icons.js';
 import { ACTION_LABEL } from '../lib/scanner.js';
 import { fmtWords } from './public.js';
 
@@ -721,16 +722,34 @@ export function settingsPage({ csrf, backup, info, security, ...rest }) {
 // ---------- 报告类型 ----------
 const STYLE_LABEL = { default: '普通', consensus: '讨论组样式' };
 
+// 图标选择：单选按钮网格，form 为空时属于所在表单
+function iconPicker(current, form = '', idPrefix = 'ico') {
+  const cur = CAT_ICONS[current] || CAT_ICONS.document;
+  return html`<div class="icon-panel">
+    <div class="icon-grid" role="radiogroup" aria-label="选择图标">
+      ${Object.entries(CAT_ICONS).map(([k, ic]) => html`<label class="icon-opt" title="${ic.name}">
+        <input type="radio" name="icon" value="${k}" data-name="${ic.name}" ${form ? raw(`form="${esc(form)}"`) : ''} ${k === current ? raw('checked') : ''} id="${idPrefix}-${k}">
+        <span>${catIcon(k, { size: 22 })}</span><span class="visually-hidden">${ic.name}</span>
+      </label>`)}
+    </div>
+    <p class="icon-caption" aria-live="polite">当前选择：<b data-icon-name>${cur.name}</b></p>
+  </div>`;
+}
+
 export function categoriesPage({ cats, csrf, ...rest }) {
   const body = html`
   <div class="page-head"><div><h1>报告类型</h1><p>类型决定前台的分类筛选与悬浮说明。标识用于链接（/?cat=标识），创建后不可修改；“讨论组样式”会显示三色标记与讨论组介绍。</p></div></div>
   <section class="panel">
     <h2>现有类型</h2>
     <p class="desc">系统类型被发布命令使用，不能删除；其他类型在没有报告时可以删除。</p>
-    <div class="cat-head"><span>标识</span><span>名称</span><span>说明（前台悬浮提示）</span><span>样式</span><span>排序</span><span></span></div>
+    <div class="cat-head"><span>标识</span><span>图标</span><span>名称</span><span>说明（前台悬浮提示）</span><span>样式</span><span>排序</span><span></span></div>
     ${cats.map((c) => html`<div class="cat-row">
       <form id="cat-${c.key}" method="post" action="/admin/categories/${c.key}" hidden>${csrfField(csrf)}</form>
       <div><code class="inline">${c.key}</code><span class="sub">${c.reports} 篇报告${c.system ? '，系统类型' : ''}</span></div>
+      <details class="icon-pick">
+        <summary title="更换图标"><span class="ip-ico" data-icon-preview>${catIcon(c.icon, { size: 22 })}</span><span class="ip-name" data-icon-name>${(CAT_ICONS[c.icon] || CAT_ICONS.document).name}</span><span class="ip-hint">更换</span></summary>
+        ${iconPicker(c.icon, `cat-${c.key}`, `ico-${c.key}`)}
+      </details>
       <input class="input" name="name" value="${c.name}" form="cat-${c.key}" required maxlength="20" aria-label="名称">
       <textarea class="input" name="description" form="cat-${c.key}" rows="3" maxlength="300" aria-label="说明">${c.description}</textarea>
       <select class="input" name="style" form="cat-${c.key}" aria-label="样式">${Object.entries(STYLE_LABEL).map(([k, l]) => html`<option value="${k}" ${c.style === k ? raw('selected') : ''}>${l}</option>`)}</select>
@@ -747,6 +766,7 @@ export function categoriesPage({ cats, csrf, ...rest }) {
     <div class="grid-2">
       <div class="field"><label for="c-key">标识</label><input id="c-key" name="key" required pattern="[a-z][a-z0-9-]{1,31}" placeholder="例如：review"><span class="hint">小写字母开头，只含小写字母、数字、短横线。</span></div>
       <div class="field"><label for="c-name">名称</label><input id="c-name" name="name" required maxlength="20" placeholder="例如：复盘总结"></div>
+      <div class="field"><span class="field-label">图标</span>${iconPicker('document', '', 'ico-new')}<span class="hint">前台列表中标题左侧与分类名前显示。</span></div>
       <div class="field"><label for="c-style">样式</label><select id="c-style" name="style">${Object.entries(STYLE_LABEL).map(([k, l]) => html`<option value="${k}">${l}</option>`)}</select></div>
       <div class="field"><label for="c-sort">排序</label><input id="c-sort" name="sort" type="number" value="${(cats.length + 1) * 10}"><span class="hint">数字小的排在前面。</span></div>
     </div>

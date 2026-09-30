@@ -149,6 +149,13 @@ const MIGRATIONS = [
   );
   CREATE INDEX idx_sessions_expires ON sessions(expires_at);
   `,
+  // v5：报告类型图标（取值见 views/cat-icons.js）
+  `
+  ALTER TABLE categories ADD COLUMN icon TEXT NOT NULL DEFAULT 'document';
+  UPDATE categories SET icon = 'consensus' WHERE key = 'discussion';
+  UPDATE categories SET icon = 'research' WHERE key = 'external';
+  UPDATE categories SET icon = 'interpret' WHERE key = 'interpretation';
+  `,
 ];
 
 export function openDb(path) {

@@ -415,3 +415,42 @@ test('报告页摘要：与正文重复时不显示，手工改写后显示', as
   const page = await app.inject(url);
   assert.ok(page.body.includes('class="doc-summary">管理员手工写的导语'), '手工改写的摘要显示在标题下');
 });
+
+test('报告类型图标：默认值、后台更换、非法值回退，列表中按分类显示', async () => {
+  const icons = Object.fromEntries(db.all('SELECT key, icon FROM categories').map((c) => [c.key, c.icon]));
+  assert.equal(icons.discussion, 'consensus');
+  assert.equal(icons.external, 'research');
+  assert.equal(icons.interpretation, 'interpret');
+  // 列表：每篇报告都有标题悬挂图标与信息行图标
+  const home = await app.inject('/?view=flat');
+  const rows = (home.body.match(/<li class="entry/g) || []).length;
+  assert.ok(rows > 0);
+  assert.equal((home.body.match(/class="hang-ico"/g) || []).length, rows, '每篇报告都有悬挂图标');
+  assert.ok(home.body.includes('class="ci-claude"'), '讨论组共识使用三角测定图标');
+  // 更换图标
+  await adminPost('/admin/categories/external', { name: '技术研究', description: 'd', style: 'default', sort: '20', icon: 'chart' });
+  assert.equal(db.get("SELECT icon FROM categories WHERE key = 'external'").icon, 'chart');
+  // 非法值保留原图标；新建类型未选图标时用默认文档图标
+  await adminPost('/admin/categories/external', { name: '技术研究', description: 'd', style: 'default', sort: '20', icon: '<script>' });
+  assert.equal(db.get("SELECT icon FROM categories WHERE key = 'external'").icon, 'chart');
+  await adminPost('/admin/categories', { key: 'memo', name: '备忘', description: '', style: 'default', sort: '50' });
+  assert.equal(db.get("SELECT icon FROM categories WHERE key = 'memo'").icon, 'document');
+  await adminPost('/admin/categories/memo/delete', {});
+  await adminPost('/admin/categories/external', { name: '技术研究', description: 'd', style: 'default', sort: '20', icon: 'research' });
+});
+
+test('报告页摘要：出现在长表格之后时仍作为导读显示；讨论组分类标记跟随分类图标', async () => {
+  const rows = Array.from({ length: 12 }, (_, i) => `| 字段${i} | 这是版本信息表中的一行较长说明文字，用来占据正文开头的篇幅 |`).join('\n');
+  const content = `# 长表格开头\n\n| 项目 | 内容 |\n|---|---|\n${rows}\n\n## 概述\n\n这是位于长表格之后的第一段正文，会被自动提取为摘要。\n`;
+  const r = (await api('POST', '/api/v1/publish', { filename: '长表格开头-v1.0.md', content, category: 'discussion' })).json();
+  const page = await app.inject(`/r/${encodeURIComponent(r.slug)}`);
+  assert.ok(page.body.includes('class="doc-summary">这是位于长表格之后的第一段正文'), '摘要不在正文开头时显示导读');
+  // 讨论组分类标记读取分类图标：换成灯泡图标后报告页随之变化
+  const bulb = 'M9 18h6M10 21h4';
+  assert.ok(!page.body.includes(bulb));
+  await adminPost('/admin/categories/discussion', { name: '讨论组共识', description: 'd', style: 'consensus', sort: '10', icon: 'lightbulb' });
+  const page2 = await app.inject(`/r/${encodeURIComponent(r.slug)}`);
+  const badge = page2.body.slice(page2.body.indexOf('class="badge-consensus"'), page2.body.indexOf('</a>', page2.body.indexOf('class="badge-consensus"')));
+  assert.ok(badge.includes(bulb), '报告页分类标记使用分类图标');
+  await adminPost('/admin/categories/discussion', { name: '讨论组共识', description: 'd', style: 'consensus', sort: '10', icon: 'consensus' });
+});

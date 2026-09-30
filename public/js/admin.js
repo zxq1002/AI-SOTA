@@ -13,6 +13,18 @@
     });
   });
 
+  // 图标选择：选中后同步更新名称与折叠按钮上的预览
+  document.addEventListener('change', function (e) {
+    var r = e.target;
+    if (!r.matches || !r.matches('.icon-opt input[type=radio]')) return;
+    var box = r.closest('.icon-pick') || r.closest('.icon-panel');
+    if (!box) return;
+    box.querySelectorAll('[data-icon-name]').forEach(function (el) { el.textContent = r.getAttribute('data-name'); });
+    var preview = box.querySelector('[data-icon-preview]');
+    var svg = r.parentNode.querySelector('svg');
+    if (preview && svg) { preview.replaceChildren(svg.cloneNode(true)); }
+  });
+
   // 二次确认：第一次点击进入确认态，4 秒内再次点击才提交
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('button[data-confirm]');
