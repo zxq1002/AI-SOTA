@@ -548,16 +548,30 @@ export function createStore(db, { localConfig = {} } = {}) {
     return { rows, total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)) };
   }
 
-  // 若查询命中正文，返回一小段上下文供列表展示
+  // 若查询命中正文，优先选取能解释最多查询词的片段
   function snippet(reportId, q) {
-    const term = String(q || '').trim().split(/\s+/)[0];
-    if (!term) return '';
+    const terms = [...new Set(String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5))];
+    if (!terms.length) return '';
     const row = db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: reportId });
     if (!row) return '';
-    const i = row.content.toLowerCase().indexOf(term.toLowerCase());
-    if (i < 0) return '';
-    const s = row.content.slice(Math.max(0, i - 40), i + term.length + 60).replace(/[#>*`|_\-\n\r]+/g, ' ').replace(/\s+/g, ' ').trim();
-    return (i > 40 ? '…' : '') + s + '…';
+    const content = row.content.toLowerCase();
+    let best = null;
+    for (const term of terms) {
+      let from = 0;
+      for (let n = 0; n < 4; n++) {
+        const i = content.indexOf(term, from);
+        if (i < 0) break;
+        const start = Math.max(0, i - 45);
+        const end = Math.min(content.length, start + 170);
+        const window = content.slice(start, end);
+        const score = terms.filter((t) => window.includes(t)).length;
+        if (!best || score > best.score) best = { start, end, score };
+        from = i + term.length;
+      }
+    }
+    if (!best) return '';
+    const s = row.content.slice(best.start, best.end).replace(/[#>*`|_\-\n\r]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return (best.start ? '…' : '') + s + (best.end < content.length ? '…' : '');
   }
 
   function publicTags(category) {

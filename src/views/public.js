@@ -24,11 +24,11 @@ function qs(base, params) {
 }
 
 function highlight(text, q) {
-  const term = String(q || '').trim().split(/\s+/)[0];
-  const s = esc(text);
-  if (!term) return raw(s);
-  const t = esc(term).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return raw(s.replace(new RegExp(t, 'gi'), (m) => `<mark>${m}</mark>`));
+  const terms = [...new Set(String(q || '').trim().split(/\s+/).filter(Boolean).slice(0, 5))]
+    .sort((a, b) => b.length - a.length);
+  if (!terms.length) return raw(esc(text));
+  const pattern = new RegExp(`(${terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'gi');
+  return raw(String(text).split(pattern).map((part, i) => i % 2 ? `<mark>${esc(part)}</mark>` : esc(part)).join(''));
 }
 
 const triad = () => raw('<span class="triad" aria-hidden="true"><i></i><i></i><i></i></span>');
@@ -44,7 +44,7 @@ export function categoryTip(kind, trigger, o = {}) {
   if (!catDesc(kind)) return trigger;
   const id = `tip-${kind}-${++tipSeq}`;
   const cons = isConsensus(kind);
-  return html`<span class="tip-wrap">${trigger}<button type="button" class="tip-btn" aria-describedby="${id}" aria-label="${catName(kind)}是什么">i</button><span class="tip ${o.align === 'right' ? 'right' : ''}" role="tooltip" id="${id}">
+  return html`<span class="tip-wrap">${trigger}<button type="button" class="tip-btn" aria-describedby="${id}" aria-label="${catName(kind)}是什么">说明</button><span class="tip ${o.align === 'right' ? 'right' : ''}" role="tooltip" id="${id}">
     <strong>${cons ? triad() : ''}${catName(kind)}</strong>${catDesc(kind)}
     ${cons ? html`<br><a href="/about">了解 AI 讨论组的运行机制</a>` : ''}
   </span></span>`;
@@ -63,9 +63,9 @@ function entryRow(r, { q, snippet, attach = null, group = null, snippets = {} })
         <time datetime="${r.cur_doc_date || r.published_at || r.created_at}">${date}</time>
       </div>
       <div>
-        <h3>${r.title}</h3>
-        ${r.summary ? html`<p class="summary">${r.summary}</p>` : ''}
-        ${snippet ? html`<p class="hit">${highlight(snippet, q)}</p>` : ''}
+        <h3>${q ? highlight(r.title, q) : r.title}</h3>
+        ${r.summary ? html`<p class="summary">${q ? highlight(r.summary, q) : r.summary}</p>` : ''}
+        ${snippet ? html`<p class="hit"><span class="hit-label">正文命中</span>${highlight(snippet, q)}</p>` : ''}
         <div class="meta">
           ${r.pinned ? html`<span class="pin">置顶</span>` : ''}
           <span class="cat" title="${catDesc(r.category)}">${isD ? triad() : ''}${catName(r.category)}</span>
@@ -91,11 +91,11 @@ function attachedBlock(it, { q, snippets }) {
     ${it.attached.length ? html`<ol class="att-list">
       ${it.attached.map((m) => html`<li class="${isConsensus(m.category) ? 'is-discussion' : ''}">
         <a href="/r/${encodeURIComponent(m.slug)}">
-          <span class="t">${m.title}</span>
+          <span class="t">${q ? highlight(m.title, q) : m.title}</span>
           <span class="c">${isConsensus(m.category) ? triad() : ''}${catName(m.category)}</span>
           ${m.cur_label ? html`<span class="v">${m.cur_label}</span>` : ''}
         </a>
-        ${snippets[m.id] ? html`<p class="hit">${highlight(snippets[m.id], q)}</p>` : ''}
+        ${snippets[m.id] ? html`<p class="hit"><span class="hit-label">正文命中</span>${highlight(snippets[m.id], q)}</p>` : ''}
       </li>`)}
     </ol>` : ''}
   </div>`;
@@ -118,8 +118,8 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
           ${counts.lastUpdated ? html`<div><dt>最近更新（${day(counts.lastUpdated).slice(0, 4)} 年）</dt><dd>${day(counts.lastUpdated).slice(5)}</dd></div>` : ''}
         </dl>` : ''}
         <div class="hero-actions">
-          <a class="btn primary lg" href="/about">了解 AI 讨论组</a>
-          <a class="btn lg" href="#reports">浏览报告</a>
+          <a class="btn primary lg" href="#reports">浏览报告</a>
+          <a class="btn lg" href="/about">了解 AI 讨论组</a>
         </div>
       </div>
       <div class="hero-art">${dial({ size: 440, animate: true, id: 'hero-dial' })}</div>
@@ -127,7 +127,7 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
   </section>`;
 
   const featureBlock = showHero && feature ? html`<a class="feature" href="/r/${encodeURIComponent(feature.slug)}">
-    <div class="kicker">${triad()}<b>最新讨论组共识</b><span>${feature.cur_doc_date || day(feature.published_at || feature.created_at)}</span></div>
+    <div class="kicker">${triad()}<b>最近更新的讨论组共识</b><span>${day(feature.cur_created_at)}</span></div>
     <div>
       <h2>${feature.title}</h2>
       ${feature.summary ? html`<p>${feature.summary}</p>` : ''}
@@ -140,10 +140,10 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
   </a>` : '';
 
   const heading = q ? `搜索“${q}”` : tag ? `标签：${tag}` : cat ? catName(cat) : '全部报告';
-  const cats = categories();
+  const cats = categories().filter((c) => counts.byCat[c.key] || c.key === cat);
   const segItem = (k, label, n) => {
     const a = html`<a href="${qs('/', { cat: k, q, tag })}#reports" aria-current="${(cat || '') === k ? 'true' : 'false'}">${label}<small>${n}</small></a>`;
-    return k ? categoryTip(k, a, { align: k === cats[cats.length - 1].key ? 'right' : '' }) : a;
+    return k ? categoryTip(k, a, { align: k === cats[cats.length - 1]?.key ? 'right' : '' }) : a;
   };
 
   const body = html`
@@ -163,10 +163,10 @@ ${showHero ? hero : ''}
       </nav>
     </div>
     <div class="controls" role="search">
-      <nav class="seg" aria-label="报告分类">
+      ${counts.all ? html`<nav class="seg" aria-label="报告分类">
         ${segItem('', '全部', counts.all)}
         ${cats.map((c) => segItem(c.key, c.name, counts.byCat[c.key] || 0))}
-      </nav>
+      </nav>` : ''}
       <form class="search" method="get" action="/#reports">
         ${cat ? html`<input type="hidden" name="cat" value="${cat}">` : ''}
         ${tag ? html`<input type="hidden" name="tag" value="${tag}">` : ''}
@@ -176,10 +176,20 @@ ${showHero ? hero : ''}
       </form>
     </div>
   </div>
-  ${tags.length ? html`<nav class="tags-row" aria-label="标签">
+  ${filtered ? html`<div class="active-filters" aria-label="当前筛选">
+    ${q ? html`<span>关键词：${q}</span>` : ''}
+    ${cat ? html`<span>分类：${catName(cat)}</span>` : ''}
+    ${tag ? html`<span>标签：${tag}</span>` : ''}
+    <a href="/#reports">清除全部条件</a>
+  </div>` : ''}
+  ${tags.length ? html`<details class="tag-filters" ${tag ? raw('open') : ''}>
+    <summary>按标签筛选${tag ? `：${tag}` : ''}<span>共 ${tags.length} 个标签</span></summary>
+    <nav class="tags-row" aria-label="标签">
     ${tag ? html`<a class="chip" href="${qs('/', { cat, q })}#reports">全部标签</a>` : ''}
     ${tags.map((t) => html`<a class="chip" href="${qs('/', { cat, q, tag: t.name === tag ? '' : t.name })}#reports" aria-current="${t.name === tag ? 'true' : 'false'}">${t.name}<small>${t.n}</small></a>`)}
-  </nav>` : ''}
+    </nav>
+  </details>` : ''}
+  ${counts.all ? html`<p class="sort-note">置顶报告优先，其余按文档日期排序。${showHero && feature ? '上方展示最近更新的讨论组共识。' : ''}</p>` : ''}
 
   ${list.items.length ? html`<ol class="ledger">${list.items.map((it) => (it.type === 'group'
     ? entryRow(it.main, { q, snippet: snippets[it.main.id], attach: it, snippets })
@@ -224,14 +234,17 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
   const idx = group ? members.findIndex((m) => m.id === report.id) : -1;
   const prev = idx > 0 ? members[idx - 1] : null;
   const next = idx >= 0 && idx < members.length - 1 ? members[idx + 1] : null;
-  const groupNav = group && members.length ? html`<nav class="group-nav" aria-label="关联分组：${group.title}">
-    <p class="gn-head">关联分组 <a href="/g/${encodeURIComponent(group.slug)}">${group.title}</a>${idx >= 0 ? html`<span>第 ${idx + 1} 篇，共 ${members.length} 篇</span>` : html`<span>共 ${members.length} 篇</span>`}</p>
-    <ol class="rail compact">
+  const groupNav = group && members.length ? html`<details class="group-nav">
+    <summary>关联分组 <strong>${group.title}</strong>${idx >= 0 ? html`<span>第 ${idx + 1} 篇，共 ${members.length} 篇</span>` : html`<span>共 ${members.length} 篇</span>`}</summary>
+    <nav aria-label="关联分组：${group.title}">
+      <a class="group-page-link" href="/g/${encodeURIComponent(group.slug)}">查看分组介绍</a>
+      <ol class="rail compact">
       ${members.map((m, i) => html`<li class="${m.id === report.id ? 'current' : ''}">${m.id === report.id
         ? html`<span class="row-in" aria-current="page"><span class="n">${m.group_order || i + 1}</span><span class="t">${m.title}${m.id === primaryId ? html`<em class="primary-mark">主报告</em>` : ''}</span><span class="v">正在阅读</span></span>`
         : html`<a href="/r/${encodeURIComponent(m.slug)}"><span class="n">${m.group_order || i + 1}</span><span class="t">${m.title}${m.id === primaryId ? html`<em class="primary-mark">主报告</em>` : ''}</span>${m.cur_label ? html`<span class="v">${m.cur_label}</span>` : ''}</a>`}</li>`)}
-    </ol>
-  </nav>` : '';
+      </ol>
+    </nav>
+  </details>` : '';
   const pager = prev || next ? html`<nav class="doc-pager" aria-label="同组上一篇、下一篇">
     ${prev ? html`<a class="dp prev" href="/r/${encodeURIComponent(prev.slug)}"><span class="dir">上一篇</span><span class="t">${prev.title}</span></a>` : html`<span></span>`}
     ${next ? html`<a class="dp next" href="/r/${encodeURIComponent(next.slug)}"><span class="dir">下一篇</span><span class="t">${next.title}</span></a>` : html`<span></span>`}
@@ -248,12 +261,17 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
         ${report.visibility === 'private' ? html`<span title="私密报告">${icons.lock} 私密</span>` : ''}
       </div>
       <h1>${report.title}</h1>
+      ${report.summary ? html`<p class="doc-summary">${report.summary}</p>` : ''}
       <dl class="spec">
         <div><dt>文档版本</dt><dd class="ver">${version.label || `r${version.seq}`}</dd></div>
         <div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div>
         <div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div>
         <div><dt>篇幅</dt><dd>${version.words ? `${fmtWords(version.words)}，${readMinutes(version.words)}` : '—'}</dd></div>
       </dl>
+      <details class="doc-dates">
+        <summary>文档日期与站内更新时间</summary>
+        <dl><div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div><div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div></dl>
+      </details>
       ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
       <div class="doc-actions">
         ${versions.length > 1 ? html`<label class="visually-hidden" for="ver-select">切换版本</label>

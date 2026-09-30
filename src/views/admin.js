@@ -19,6 +19,11 @@ const NAV = [
   ['audit', '/admin/audit', '操作记录'],
   ['settings', '/admin/settings', '设置'],
 ];
+const NAV_GROUPS = [
+  ['报告与发布', NAV.slice(0, 5)],
+  ['内容治理', NAV.slice(5, 7)],
+  ['系统管理', NAV.slice(7)],
+];
 
 const csrfField = (t) => html`<input type="hidden" name="_csrf" value="${t}">`;
 
@@ -66,7 +71,10 @@ export function adminLayout({ title, body, nav, csrf, flash, assetVer, draftCoun
 </header>
 ${nav ? html`<nav class="admin-nav" aria-label="后台导航"><div class="wrap">
   ${NAV.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${k === 'drafts' && draftCount ? html`<span class="badge warn">${draftCount}</span>` : ''}</a>`)}
-</div></nav>` : ''}
+</div></nav><details class="admin-menu"><summary>后台菜单 <strong>${NAV.find(([k]) => k === nav)?.[2] || '报告'}</strong></summary>
+  <nav aria-label="后台功能菜单">${NAV_GROUPS.map(([heading, links]) => html`<div class="admin-menu-group"><h2>${heading}</h2>
+    ${links.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${k === 'drafts' && draftCount ? html`<span class="badge warn">${draftCount}</span>` : ''}</a>`)}</div>`)}</nav>
+</details>` : ''}
 <main class="admin-main"><div class="wrap">
   ${flash ? html`<div class="flash ${flash.type || ''}" role="status">${flash.text}</div>` : ''}
   ${body}

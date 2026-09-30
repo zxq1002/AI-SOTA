@@ -93,6 +93,19 @@ test('发布、自动识别新版本、历史版本默认隐藏', async () => {
   assert.ok(raw.body.includes('内容 v1.1'));
 });
 
+test('多词搜索同时标出关键词并展示包含两词的正文片段', async () => {
+  const content = '# 多词检索示例\n\n这是用于验证检索片段的公开报告。\n\n## 观察\n\n苍穹信号与琥珀链路在同一次分析中相互关联。\n';
+  const published = await api('POST', '/api/v1/publish', {
+    filename: '多词检索示例-v1.0.md', content, category: 'external', tags: '检索',
+  });
+  assert.equal(published.statusCode, 200);
+  const page = await app.inject('/?q=%E8%8B%8D%E7%A9%B9%20%E7%90%A5%E7%8F%80');
+  assert.equal(page.statusCode, 200);
+  assert.match(page.body, /正文命中/);
+  assert.match(page.body, /<mark>苍穹<\/mark>/);
+  assert.match(page.body, /<mark>琥珀<\/mark>/);
+});
+
 test('须人工确认的敏感信息转入待审核，元数据同样脱敏', async () => {
   const content = DOC('v1.0', '联系电话 13812345678。') + '\n```\npassword: Hunter2024!\n```\n';
   const res = await api('POST', '/api/v1/publish', { filename: '敏感-v1.0.md', content });
