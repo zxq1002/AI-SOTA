@@ -16,6 +16,7 @@ import {
   newTotpSecret, verifyTotp, totpUri,
 } from './lib/auth.js';
 import { applyDecisions } from './lib/scanner.js';
+import { DEFAULT_TRUSTED_PROXIES } from './config.js';
 import { renderMarkdown } from './lib/markdown.js';
 import { lineDiff } from './lib/diff.js';
 import * as pub from './views/public.js';
@@ -99,7 +100,7 @@ function readLocalConfig(path) {
 
 // 安全相关配置的默认值：调用方未提供时按安全取值补齐
 const SECURITY_DEFAULTS = {
-  trustProxy: 1, adminAllowedIps: [], sessionIdleHours: 12, sessionMaxDays: 7, requestTimeoutMs: 120000,
+  trustProxy: DEFAULT_TRUSTED_PROXIES, adminAllowedIps: [], sessionIdleHours: 12, sessionMaxDays: 7, requestTimeoutMs: 120000,
   publicRatePerMin: 240, searchRatePerMin: 30, auditRetentionDays: 365, maxUploadMB: 15,
 };
 
@@ -851,12 +852,14 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
 
     admin.post('/admin/settings/password', async (req, reply) => {
       const b = req.body || {};
-      if (!checkAdminPassword(config.adminUser, String(b.current || ''))) throw new UserError('当前密码不正确');
-      if (String(b.next || '').length < 10) throw new UserError('新密码至少 10 个字符');
-      if (String(b.next).length > 256) throw new UserError('新密码过长');
+      // 失败也留痕，便于排查“提示与实际不符”一类问题
+      const reject = (msg) => { store.audit(actor(req), 'password.change.fail', req.ip, { reason: msg }); throw new UserError(msg); };
+      if (!checkAdminPassword(config.adminUser, String(b.current || ''))) reject('当前密码不正确');
+      if (String(b.next || '').length < 10) reject('新密码至少 10 个字符');
+      if (String(b.next).length > 256) reject('新密码过长');
       db.setMeta('admin_password_hash', hashPassword(String(b.next)));
       const n = store.deleteAllSessions(req.admin.sid);
-      store.audit(actor(req), 'password.change', '', { revokedSessions: n });
+      store.audit(actor(req), 'password.change', req.ip, { revokedSessions: n });
       setFlash(reply, 'ok', `密码已修改，其他 ${n} 个会话已退出`);
       return redirectBack(reply, '/admin/settings');
     });

@@ -7,6 +7,7 @@ import { categories, catName } from '../lib/categories.js';
 import { CAT_ICONS, catIcon } from './cat-icons.js';
 import { ACTION_LABEL } from '../lib/scanner.js';
 import { fmtWords } from './public.js';
+import { qrSvg } from '../lib/qr.js';
 
 const NAV = [
   ['reports', '/admin', '报告'],
@@ -111,10 +112,18 @@ export function totpSetupPage({ secret, uri, error, csrf, ...rest }) {
   <section class="panel">
     ${error ? html`<div class="flash error" role="alert">${error}</div>` : ''}
     <h2>第 1 步：在验证器应用中添加账户</h2>
-    <p class="desc">选择“手动输入密钥”，账户名任意，密钥如下（基于时间，6 位，30 秒）：</p>
-    <div class="token-once" style="font-size:1.1rem;letter-spacing:.08em">${grouped}</div>
-    <p class="desc" style="margin-top:12px">也可以复制以下链接到支持的应用中导入：</p>
-    <div class="token-once">${uri}</div>
+    <div class="totp-setup">
+      <figure class="totp-qr">
+        ${raw(qrSvg(uri, { size: 200, label: '两步验证密钥二维码，请用验证器应用扫描' }))}
+        <figcaption>用验证器应用扫描</figcaption>
+      </figure>
+      <div class="totp-manual">
+        <p class="desc">打开 Google Authenticator、Microsoft Authenticator、1Password 等验证器应用，选择“扫描二维码”添加账户。</p>
+        <p class="desc">无法扫码时，选择“手动输入密钥”，账户名任意，密钥如下（基于时间，6 位，30 秒）：</p>
+        <div class="token-once" style="font-size:1.1rem;letter-spacing:.08em">${grouped}</div>
+        <details class="totp-uri"><summary>显示导入链接</summary><div class="token-once">${uri}</div></details>
+      </div>
+    </div>
     <h2 style="margin-top:24px">第 2 步：输入验证码确认</h2>
     <form class="form-actions" method="post" action="/admin/settings/2fa/confirm">
       ${csrfField(csrf)}
@@ -122,7 +131,7 @@ export function totpSetupPage({ secret, uri, error, csrf, ...rest }) {
       <button class="btn primary" type="submit">确认启用</button>
       <a class="btn" href="/admin/settings#security">取消</a>
     </form>
-    <p class="desc" style="margin-top:16px">密钥只显示在此页面。手机丢失时，可在服务器上执行 <code class="inline">docker compose exec app node src/tasks.js disable-2fa</code> 停用。</p>
+    <p class="desc" style="margin-top:16px">二维码与密钥只显示在此页面，请勿截图外传。手机丢失时，可在服务器上执行 <code class="inline">docker compose exec app node src/tasks.js disable-2fa</code> 停用。</p>
   </section>`;
   return adminLayout({ title: '启用两步验证', body, nav: 'settings', csrf, ...rest });
 }
@@ -612,7 +621,7 @@ const AUDIT_LABEL = {
   'category.create': '新增报告类型', 'category.update': '修改报告类型', 'category.delete': '删除报告类型',
   'group.primary': '设置主报告', 'group.create': '新建分组', 'group.update': '修改分组', 'group.delete': '删除分组', 'group.assign': '加入分组', 'group.remove': '移出分组', 'group.reorder': '调整组内顺序',
   'backup.policy': '修改备份策略', 'backup.delete': '删除备份',
-  'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'backup.create': '手动备份',
+  'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'password.change.fail': '修改密码失败', 'backup.create': '手动备份',
 };
 
 export function auditPage({ rows, ...rest }) {

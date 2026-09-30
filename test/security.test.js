@@ -154,6 +154,18 @@ test('伪造 X-Forwarded-For 无法绕过登录限流（只信任最近一跳）
   assert.equal(last.statusCode, 429);
 });
 
+test('真实客户端 IP：只采信私有网段代理（Caddy）转发的地址，公网直连伪造无效', async () => {
+  const { app } = await makeApp({ adminAllowedIps: ['203.0.113.9'] });
+  const via = (remoteAddress, xff) => app.inject({ url: '/admin/login', remoteAddress, headers: { 'x-forwarded-for': xff } });
+  assert.equal((await via('172.20.0.3', '203.0.113.9')).statusCode, 200, '经容器网络中的代理转发，按真实 IP 放行');
+  assert.equal((await via('172.20.0.3', '8.8.8.8')).statusCode, 404, '真实 IP 不在白名单');
+  assert.equal((await via('8.8.8.8', '203.0.113.9')).statusCode, 404, '公网直连伪造转发头无效');
+  // 审计记录中是真实 IP，而不是代理地址
+  const { app: app2, db: db2 } = await makeApp();
+  await app2.inject({ method: 'POST', url: '/admin/login', remoteAddress: '172.20.0.3', headers: { ...form, 'x-forwarded-for': '198.51.100.7' }, payload: 'username=admin&password=wrong' });
+  assert.equal(db2.get("SELECT target FROM audit WHERE action = 'login.fail'").target, '198.51.100.7');
+});
+
 test('登录：跨站提交被拒，跳转地址被净化', async () => {
   const { app } = await makeApp();
   const cross = await app.inject({ method: 'POST', url: '/admin/login', headers: { ...form, origin: 'https://evil.test' }, payload: 'username=admin&password=pass-for-test-1' });
@@ -213,6 +225,8 @@ test('两步验证：启用后登录需要验证码，验证码不可重放', as
   assert.equal(start.statusCode, 200);
   const secret = db.getMeta('totp_pending');
   assert.ok(secret && start.body.includes(secret.slice(0, 4)));
+  assert.match(start.body, /<svg class="qr"[^>]*viewBox="0 0 \d+ \d+"/, '设置页内联二维码');
+  assert.ok(!/<img[^>]+src="https?:/.test(start.body), '二维码不依赖外部图片');
   const bad = await app.inject({ method: 'POST', url: '/admin/settings/2fa/confirm', cookies: { rs_sess: cookie }, headers: form, payload: `_csrf=${csrf}&code=000000` });
   assert.ok(bad.body.includes('验证码不正确'));
   const code = totpCode(secret);

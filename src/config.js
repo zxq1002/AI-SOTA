@@ -11,13 +11,14 @@ function bool(v, d = false) {
 
 const dataDir = resolve(env.DATA_DIR || './data');
 
-// 代理信任：默认只信任最近一跳（Caddy），不信任客户端自带的 X-Forwarded-For 链
-// 可填 false、跳数，或逗号分隔的代理地址/网段
+// 代理信任：按来源地址信任反向代理，只采信可信代理发来的 X-Forwarded-*
+// 默认信任本机回环与私有网段（容器网络中的 Caddy；应用端口不对外暴露）
+// Fastify 5.12 起纯跳数（如 1）不再信任任何代理，这里把 true 与跳数统一换成默认网段
+export const DEFAULT_TRUSTED_PROXIES = ['loopback', 'uniquelocal'];
 function trustProxy(v) {
-  if (v === undefined || v === '') return 1;
+  if (v === undefined || v === '') return DEFAULT_TRUSTED_PROXIES;
   if (['false', '0', 'no', 'off'].includes(String(v).toLowerCase())) return false;
-  if (['true', 'yes', 'on'].includes(String(v).toLowerCase())) return 1;
-  if (/^\d+$/.test(v)) return Number(v);
+  if (['true', 'yes', 'on'].includes(String(v).toLowerCase()) || /^\d+$/.test(v)) return DEFAULT_TRUSTED_PROXIES;
   return String(v).split(',').map((s) => s.trim()).filter(Boolean);
 }
 

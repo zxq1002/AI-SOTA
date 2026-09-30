@@ -147,6 +147,19 @@ details.fold[open] > summary { margin-bottom: 12px; }
 .diff-stat .del { color: var(--danger); font-weight: 600; }
 
 .token-once { font-family: var(--font-mono); font-size: var(--fs-sm); padding: 12px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; word-break: break-all; user-select: all; }
+.totp-setup { display: flex; gap: 24px; align-items: flex-start; margin-top: 8px; }
+.totp-qr { margin: 0; flex: none; text-align: center; }
+.totp-qr .qr { display: block; width: 200px; height: 200px; padding: 8px; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-sizing: content-box; }
+.totp-qr figcaption { margin-top: 6px; font-size: var(--fs-sm); color: var(--muted); }
+.totp-manual { flex: 1; min-width: 0; }
+.totp-manual .desc:first-child { margin-top: 0; }
+.totp-uri { margin-top: 12px; }
+.totp-uri summary { cursor: pointer; font-size: var(--fs-sm); color: var(--ink-2); }
+.totp-uri .token-once { margin-top: 8px; }
+@media (max-width: 640px) {
+  .totp-setup { flex-direction: column; align-items: center; }
+  .totp-manual { width: 100%; }
+}
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; font-size: var(--fs-sm); margin: 0; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; word-break: break-all; }
