@@ -281,6 +281,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 /* 大标题按标点分句换行，避免把词语拆到两行 */
 .hero h1 .hl-seg { display: inline-block; max-width: 100%; }
+.hero h1 .hl-line { display: block; }
 .hero .lead { margin: 18px 0 0; color: var(--ink-2); font-size: 1.12rem; line-height: 1.8; max-width: 34em; }
 .legend { display: grid; grid-template-columns: repeat(2, max-content); gap: 8px 28px; margin: 22px 0 0; padding: 0; list-style: none; font-size: .95rem; color: var(--ink-2); }
 .legend li { display: flex; align-items: center; gap: 10px; }

@@ -5,7 +5,8 @@
 #   ./deploy/deploy.sh                 构建并部署（首次部署会初始化服务器）
 #   ./deploy/deploy.sh rollback        回滚到上一个版本
 #   ./deploy/deploy.sh backup          在服务器上立即备份数据库，并下载到本地 backups/
-#   ./deploy/deploy.sh status          查看服务状态
+#   ./deploy/deploy.sh status          查看服务状态（含证书有效期）
+#   ./deploy/deploy.sh cert            检查 HTTPS 证书有效期与最近的续期记录
 #   ./deploy/deploy.sh logs            查看最近日志
 #   ./deploy/deploy.sh reset-password  重置后台管理员密码
 #
@@ -29,8 +30,8 @@ while [ $# -gt 0 ]; do
     --config) CONFIG="$2"; shift 2 ;;
     --skip-tests) SKIP_TESTS=true; shift ;;
     --yes|-y) ASSUME_YES=true; shift ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    deploy|rollback|backup|status|logs|reset-password) CMD="$1"; shift ;;
+    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    deploy|rollback|backup|status|logs|reset-password|cert) CMD="$1"; shift ;;
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
 done
@@ -51,7 +52,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   val="${line#*=}"
   key="$(printf '%s' "$key" | tr -d '[:space:]')"
   case "$key" in
-    DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS) ;;
+    DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -69,6 +70,11 @@ INSTALL_DOCKER="${INSTALL_DOCKER:-false}"
 DOCKER_MIRROR="${DOCKER_MIRROR:-}"
 CHECK_URL="${CHECK_URL:-}"
 ADMIN_ALLOWED_IPS="${ADMIN_ALLOWED_IPS:-}"
+BRAND_NAME="${BRAND_NAME:-}"
+BRAND_SUB="${BRAND_SUB:-}"
+SITE_HEADLINE="${SITE_HEADLINE:-}"
+CLOUDFLARE_PROXY="${CLOUDFLARE_PROXY:-false}"
+CF_RANGES=""
 
 if [ "$DOMAIN" = ":80" ] || [ "${DOMAIN#http://}" != "$DOMAIN" ]; then
   HTTPS=false; SITE_ADDRESS=":80"; PUBLIC_URL=""
@@ -108,20 +114,43 @@ confirm() {
   [ "$ans" = "y" ] || [ "$ans" = "Y" ]
 }
 
+# Cloudflare 回源 IP 段：部署时从官方地址获取，失败时用内置列表（来源 https://www.cloudflare.com/ips/）
+CF_FALLBACK="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32"
+load_cf_ranges() {
+  local v4 v6 list
+  v4=$(curl -fsS --max-time 10 https://www.cloudflare.com/ips-v4 2>/dev/null || true)
+  v6=$(curl -fsS --max-time 10 https://www.cloudflare.com/ips-v6 2>/dev/null || true)
+  list=$(printf '%s\n%s\n' "$v4" "$v6" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
+  # 只接受网段格式，且 IPv4、IPv6 都要有，否则视为获取失败
+  if [ -n "$v4" ] && [ -n "$v6" ] && ! printf '%s' "$list" | grep -q '[^0-9A-Fa-f:./ ]'; then
+    CF_RANGES="$list"; ok "Cloudflare 回源 IP 段 $(printf '%s' "$list" | wc -w | tr -d ' ') 个（官方最新）"
+  else
+    CF_RANGES="$CF_FALLBACK"; warn "无法获取 Cloudflare 最新 IP 段，使用内置列表"
+  fi
+}
+
 render_caddyfile() {
   {
     echo "# 由 deploy.sh 生成，请勿手工修改"
     # 全局选项：证书邮箱；读取超时防止慢速连接长期占用
     printf '{\n'
     if [ -n "$ACME_EMAIL" ]; then printf '\temail %s\n' "$ACME_EMAIL"; fi
-    printf '\tservers {\n\t\ttimeouts {\n\t\t\tread_header 10s\n\t\t\tread_body 120s\n\t\t\tidle 2m\n\t\t}\n\t}\n}\n\n'
+    printf '\tservers {\n\t\ttimeouts {\n\t\t\tread_header 10s\n\t\t\tread_body 120s\n\t\t\tidle 2m\n\t\t}\n'
+    # 经 Cloudflare 代理时：只信任来自其回源 IP 段的 CF-Connecting-IP；
+    # 不使用 X-Forwarded-For，因为 Cloudflare 会保留客户端自带的该头，可被伪造
+    if [ "$CLOUDFLARE_PROXY" = "true" ]; then
+      printf '\t\ttrusted_proxies static %s\n' "$CF_RANGES"
+      printf '\t\tclient_ip_headers CF-Connecting-IP\n'
+    fi
+    printf '\t}\n}\n\n'
     echo "$SITE_ADDRESS {"
     printf '\tencode zstd gzip\n'
     printf '\trequest_body {\n\t\tmax_size 25MB\n\t}\n'
     printf '\theader {\n'
     $HTTPS && printf '\t\tStrict-Transport-Security "max-age=31536000"\n'
     printf '\t\t-Server\n\t\tX-Content-Type-Options nosniff\n\t}\n'
-    printf '\treverse_proxy app:3000\n'
+    # 应用只信任一跳代理，这里把 X-Forwarded-For 整体替换为 Caddy 判定的客户端 IP
+    printf '\treverse_proxy app:3000 {\n\t\theader_up X-Forwarded-For {client_ip}\n\t}\n'
     echo "}"
   }
 }
@@ -149,6 +178,50 @@ cmd_status() {
   compose ps
   echo
   rsh "cat '$DEPLOY_DIR/releases' 2>/dev/null | tail -5" | sed 's/^/  已部署版本：/' || true
+  if $HTTPS; then echo; cert_expiry || true; fi
+}
+
+# 证书有效期：剩余不足 14 天时告警（Caddy 默认在剩余 1/3 寿命时开始续期）
+# 源站证书（Caddy 管理）在服务器本机经 127.0.0.1:443 读取；经 Cloudflare 代理时另读访客看到的边缘证书
+report_cert() { # $1 名称 $2 PEM
+  local end issuer end_ts days
+  end=$(printf '%s\n' "$2" | openssl x509 -noout -enddate | sed 's/^notAfter=//')
+  issuer=$(printf '%s\n' "$2" | openssl x509 -noout -issuer | sed 's/^issuer= *//')
+  end_ts=$(date -j -f '%b %e %T %Y %Z' "$end" +%s 2>/dev/null || date -d "$end" +%s 2>/dev/null || echo "")
+  if [ -n "$end_ts" ]; then
+    days=$(( (end_ts - $(date +%s)) / 86400 ))
+    if [ "$days" -lt 14 ]; then warn "$1剩余 ${days} 天（到期 ${end}），自动续期可能失败，请执行 ./deploy/deploy.sh cert 查看续期日志"
+    else ok "$1剩余 ${days} 天（到期 ${end}）"; fi
+  else
+    ok "$1到期 $end"
+  fi
+  printf '    签发者 %s\n' "$issuer"
+}
+
+cert_expiry() {
+  command -v openssl >/dev/null || { warn "本机缺少 openssl，无法检查证书"; return 1; }
+  local pem
+  [ -n "$DOCKER" ] || detect_remote
+  pem=$(rsh "openssl s_client -connect 127.0.0.1:443 -servername '$DOMAIN' </dev/null 2>/dev/null | openssl x509 2>/dev/null" || true)
+  if [ -n "$pem" ]; then report_cert "源站证书（Caddy 自动续期）" "$pem"
+  else warn "无法在服务器上读取源站证书（Caddy 未运行、证书尚未签发或服务器缺少 openssl）"; fi
+  if [ "$CLOUDFLARE_PROXY" = "true" ]; then
+    pem=$(openssl s_client -connect "$DOMAIN:443" -servername "$DOMAIN" </dev/null 2>/dev/null | openssl x509 2>/dev/null || true)
+    if [ -n "$pem" ]; then report_cert "Cloudflare 边缘证书（Cloudflare 自动续期）" "$pem"
+    else warn "无法从本机获取 $DOMAIN 的边缘证书"; fi
+  fi
+}
+
+cmd_cert() {
+  $HTTPS || die "当前为 HTTP 模式（DOMAIN=${DOMAIN}），没有证书"
+  detect_remote
+  step "证书有效期（${DOMAIN}）"
+  cert_expiry || true
+  step "Caddy 最近 7 天的证书申请与续期记录"
+  compose logs --no-log-prefix --since 168h caddy 2>/dev/null \
+    | grep -E '"(certificate obtained successfully|renewing certificate|certificate renewed successfully|obtaining certificate|could not get certificate from issuer|job failed)"|"level":"error"' \
+    | tail -20 || true
+  echo "  （无输出表示近期没有续期动作或错误；证书剩余约 1/3 寿命时 Caddy 才会开始续期）"
 }
 
 cmd_logs() {
@@ -263,12 +336,15 @@ cmd_deploy() {
   # 数据目录只允许容器内的应用用户（uid 1000）访问
   rsh "$SUDO mkdir -p '$DEPLOY_DIR/data' && $SUDO chown -R 1000:1000 '$DEPLOY_DIR/data' && $SUDO chmod 700 '$DEPLOY_DIR/data'"
   [ -n "$SUDO" ] && rsh "$SUDO chown \$(id -u):\$(id -g) '$DEPLOY_DIR'"
+  [ "$CLOUDFLARE_PROXY" = "true" ] && load_cf_ranges
   local tmpc
   tmpc=$(mktemp)
   render_caddyfile > "$tmpc"
   rcp "$ROOT/deploy/docker-compose.yml" "$DEPLOY_DIR/docker-compose.yml"
   rcp "$tmpc" "$DEPLOY_DIR/Caddyfile"
   rm -f "$tmpc"
+  # mktemp 生成的文件为 600；Caddy 容器去掉了 DAC_OVERRIDE，属主非 root 时须可被其他用户读取（内容不含密钥）
+  rsh "chmod 644 '$DEPLOY_DIR/Caddyfile' '$DEPLOY_DIR/docker-compose.yml'"
   ok "已上传 docker-compose.yml 与 Caddyfile（站点地址 ${SITE_ADDRESS}）"
   # 本地配置（机构名等敏感关键词、内部标签词表）不入库，存在时随部署上传
   if [ -f "$ROOT/deploy/site.local.json" ]; then
@@ -303,12 +379,20 @@ EOF
     ok "已生成 .env"
   fi
 
-  # 后台来源白名单：配置了就同步到服务器 .env（只接受 IP、网段、逗号与空格）
-  if [ -n "$ADMIN_ALLOWED_IPS" ]; then
-    case "$ADMIN_ALLOWED_IPS" in *[!0-9A-Fa-f:.,/\ ]*) die "ADMIN_ALLOWED_IPS 只能包含 IP 地址或网段，用逗号分隔" ;; esac
-    rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^ADMIN_ALLOWED_IPS=' .env; echo 'ADMIN_ALLOWED_IPS=$ADMIN_ALLOWED_IPS'; } > .env.new && mv .env.new .env && chmod 600 .env"
-    ok "后台来源白名单：$ADMIN_ALLOWED_IPS"
-  fi
+  # 后台来源白名单：以 deploy.env 为准，每次部署同步到服务器 .env；留空则删除（不限制）
+  case "$ADMIN_ALLOWED_IPS" in *[!0-9A-Fa-f:.,/\ ]*) die "ADMIN_ALLOWED_IPS 只能包含 IP 地址或网段，用逗号分隔" ;; esac
+  rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^ADMIN_ALLOWED_IPS=' .env; ${ADMIN_ALLOWED_IPS:+echo 'ADMIN_ALLOWED_IPS=$ADMIN_ALLOWED_IPS';} } > .env.new && mv .env.new .env && chmod 600 .env"
+  if [ -n "$ADMIN_ALLOWED_IPS" ]; then ok "后台来源白名单：$ADMIN_ALLOWED_IPS"; else warn "未设置后台来源白名单，请在后台启用两步验证"; fi
+
+  # 标志文字与首页大标题：deploy.env 中设置了才同步（未设置时保留服务器 .env 现有值或程序默认值）
+  local k v
+  for k in BRAND_NAME BRAND_SUB SITE_HEADLINE; do
+    v="${!k}"
+    [ -n "$v" ] || continue
+    case "$v" in *[\'\"\$\`\\]*) die "$k 不能包含引号、\$、反引号或反斜杠" ;; esac
+    rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^$k=' .env; printf '%s\\n' '$k=$v'; } > .env.new && mv .env.new .env && chmod 600 .env"
+    ok "$k=$v"
+  done
 
   if rsh "$DOCKER ps --format '{{.Names}}' | grep -qx ai-report-site"; then
     step "升级前备份数据库"
@@ -371,4 +455,5 @@ case "$CMD" in
   status) cmd_status ;;
   logs) cmd_logs ;;
   reset-password) cmd_reset_password ;;
+  cert) cmd_cert ;;
 esac

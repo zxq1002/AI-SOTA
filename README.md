@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.5.0 |
+| 版本 | v1.5.1 |
 | 更新日期 | 2026-09-30 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -145,7 +145,8 @@ vi deploy/deploy.env          # 填写 DEPLOY_HOST、DOMAIN 等
 | `./deploy/deploy.sh` | 升级：先备份数据库，再切换到新镜像；新版本健康检查失败时自动回滚 |
 | `./deploy/deploy.sh rollback` | 回滚到上一个版本（回滚前自动备份） |
 | `./deploy/deploy.sh backup` | 在服务器立即备份，并下载到本机 `backups/` |
-| `./deploy/deploy.sh status` / `logs` | 查看容器状态、最近部署版本、日志 |
+| `./deploy/deploy.sh status` / `logs` | 查看容器状态、最近部署版本、证书有效期、日志 |
+| `./deploy/deploy.sh cert` | 检查证书剩余天数与签发者，并列出 Caddy 最近 7 天的证书申请、续期与错误记录 |
 | `./deploy/deploy.sh reset-password` | 忘记后台密码时重置，所有会话随之失效 |
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
 
@@ -162,13 +163,40 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 修改站点名称等配置：编辑服务器上的 `.env`，然后在部署目录执行 `docker compose up -d`。
 
-### 4.4 环境变量
+### 4.4 HTTPS 证书与自动续期
+
+证书由 Caddy 自动申请和续期，不需要 cron 或手工操作：
+
+- **续期时机**：Caddy 每 10 分钟检查一次已管理的证书，剩余寿命不足约 1/3 时开始续期（90 天证书约在到期前 30 天）；CA 支持 ARI（RFC 9773）时按 CA 给出的续期窗口执行。续期失败会自动重试。（来源：Caddy 文档 `caddyfile/options.md` 的 `renew_interval`、`renewal_window_ratio`）
+- **签发机构**：默认使用 Let's Encrypt 与 ZeroSSL 生产环境（来源：同上，`acme_ca`），一家失败时换另一家。
+- **验证方式**：HTTP-01（需要公网可访问 80 端口）与 TLS-ALPN-01（需要 443 端口），默认同时启用（来源：Caddy 文档 `automatic-https.md`）。
+- **证书存放**：Docker 命名卷 `caddy_data`，容器重建、升级、回滚都不会丢失。
+
+续期要持续成功，需要保持以下条件：
+
+| 条件 | 说明 |
+|---|---|
+| 域名解析 | A/AAAA 记录一直指向服务器；更换服务器 IP 后先改 DNS。AAAA 记录若指向不可达的 IPv6 地址，会导致验证失败，没有 IPv6 就不要配置 AAAA |
+| 端口 | 安全组、防火墙长期放行 80 与 443（TCP）；不要为了“只走 HTTPS”关闭 80 |
+| 证书卷 | 不要执行 `docker compose down -v` 或 `docker volume rm`，否则证书与 ACME 账号会被删除，重新申请可能触发 Let's Encrypt 的频率限制 |
+| 中国大陆服务器 | 域名需完成 ICP 备案，否则 80/443 访问会被拦截，证书无法签发或续期 |
+
+**域名经 Cloudflare 代理（橙云）时**，在 `deploy.env` 设置 `CLOUDFLARE_PROXY=true`：
+
+- 证书分两层，都自动续期：访客看到的是 Cloudflare 边缘证书，由 Cloudflare 管理；Cloudflare 到源站之间用 Caddy 申请的证书，经 HTTP-01 验证续期（验证请求经 Cloudflare 回源到 80 端口，TLS-ALPN-01 在代理下不可用）。
+- Cloudflare 侧设置：SSL/TLS 加密模式选 **Full (strict)**（Flexible 会与源站的 HTTPS 跳转形成循环），**关闭 Always Use HTTPS**（否则验证请求会被跳转到 HTTPS，源站首次签发前没有证书，申请失败）。HTTP 到 HTTPS 的跳转由 Caddy 完成。
+- 真实客户端 IP：部署时从 `https://www.cloudflare.com/ips-v4`、`ips-v6` 获取回源 IP 段（失败时用脚本内置列表），Caddy 只对来自这些网段的请求读取 `CF-Connecting-IP`，并把转给应用的 `X-Forwarded-For` 替换为该 IP。不使用 `X-Forwarded-For` 取 IP，是因为 Cloudflare 会保留客户端自带的该头，可被伪造（Caddy 文档 `reverse_proxy` 章节有同样提示）。绕过 Cloudflare 直连源站的请求，伪造的头一律无效，按连接地址计。限流、后台来源白名单、审计记录因此都基于访客真实 IP。
+- Cloudflare 回源 IP 段偶有变化，重新部署即可更新。
+
+`ACME_EMAIL` 可选，用于 ACME 账号联系与账号找回；Let's Encrypt 已于 2025 年停止发送到期提醒邮件（来源：Let's Encrypt 官方博客公告），所以建议定期执行 `./deploy/deploy.sh status` 或 `cert` 查看剩余天数，剩余不足 14 天时脚本会告警（正常情况下不会出现）。
+
+### 4.5 环境变量
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `SITE_TITLE` / `SITE_TAGLINE` | AI 讨论组共识报告 / 一句简介 | 站点名称（浏览器标题、RSS）与简介 |
-| `BRAND_NAME` / `BRAND_SUB` | 共识报告 / AI Discussion Group | 标志旁的中文字标与英文副标 |
-| `SITE_HEADLINE` | 三家模型独立入席，给出一个可核查的结论 | 首页大标题 |
+| `BRAND_NAME` / `BRAND_SUB` | 共识报告 / AI Discussion Group | 标志旁的中文字标与英文副标；也可在 `deploy/deploy.env` 中设置，部署时同步 |
+| `SITE_HEADLINE` | 三家模型独立入席，给出一个可核查的结论 | 首页大标题，`\|` 处强制换行（不显示），中文逗号、分号、冒号处允许分行；也可在 `deploy/deploy.env` 中设置，部署时同步 |
 | `PUBLIC_URL` | 空（按请求推断） | 对外地址，用于 RSS 与命令行回显的链接 |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | admin / 空 | 初始管理员账号；在后台修改密码后，以数据库中的新密码为准 |
 | `SESSION_SECRET` | 启动时随机 | 会话签名密钥；未设置则重启后需重新登录 |
@@ -359,6 +387,7 @@ test/                  node:test 测试
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.5.1 | 2026-09-30 | 部署脚本新增 `cert` 命令，`status` 同时显示证书剩余天数与签发者；补充 HTTPS 证书自动续期机制与维护条件说明；支持 Cloudflare 代理（`CLOUDFLARE_PROXY`）：只信任 Cloudflare 回源 IP 段的 `CF-Connecting-IP`，转给应用的 `X-Forwarded-For` 统一改写为 Caddy 判定的客户端 IP；`ADMIN_ALLOWED_IPS` 以 `deploy.env` 为准，留空时从服务器删除；`BRAND_NAME`、`BRAND_SUB`、`SITE_HEADLINE` 可在 `deploy.env` 设置并随部署同步；首页大标题支持用 `\|` 指定换行位置 |
 | v1.5.0 | 2026-09-30 | 报告分类图标：每个类型可选图标（内置 12 个），列表、附属列表、分组页、报告页统一显示，替代原三色圆点标记；数据库升级到第 5 版（报告类型增加图标字段）；报告页摘要仅在其就是正文开头内容（前 300 字内）时不重复显示，出现在长表格、目录之后时仍作为导读显示；报告页分类标记统一读取分类图标 |
 | v1.4.0 | 2026-09-29 | 面向互联网的安全审查与加固（25 项，见下方“v1.4.0 安全审查”）：服务端会话、可选两步验证与后台来源白名单、开放重定向修复、正文样式伪造防护、限流绕过修复、私密报告防分布式猜测、响应头与缓存策略、容器与数据文件权限加固等；数据库升级到第 4 版（新增会话表） |
 | v1.3.1 | 2026-09-29 | 代码仓库去敏：机构名关键词与内部标签词表改为本地配置 `site.local.json`（不入库，部署时上传）；发布命令不再内置本机目录；README 与测试去除真实报告名、内部系统名与统计数据；新增提交前敏感信息检查与更严格的 `.gitignore` |

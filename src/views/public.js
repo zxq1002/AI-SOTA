@@ -31,6 +31,14 @@ export function readMinutes(n) {
   return m >= 60 ? `约 ${Math.floor(m / 60)} 小时${m % 60 ? ` ${m % 60} 分钟` : ''}` : `约 ${m} 分钟`;
 }
 
+// 首页大标题：“|” 为强制换行（不显示）；每行内在中文逗号、分号、冒号后允许断行
+export function headlineHtml(text) {
+  const lines = String(text).split('|').map((s) => s.trim()).filter(Boolean);
+  const segs = (line) => line.split(/(?<=[，,；;：:])/).map((seg) => html`<span class="hl-seg">${seg}</span>`);
+  if (lines.length <= 1) return segs(lines[0] || '');
+  return lines.map((line) => html`<span class="hl-line">${segs(line)}</span>`);
+}
+
 function qs(base, params) {
   const u = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) if (v) u.set(k, v);
@@ -128,7 +136,7 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
   const hero = html`<section class="hero">
     <div class="wrap">
       <div>
-        <h1>${config.siteHeadline.split(/(?<=[，,；;：:])/).map((seg) => html`<span class="hl-seg">${seg}</span>`)}</h1>
+        <h1>${headlineHtml(config.siteHeadline)}</h1>
         <p class="lead">${config.siteTagline}</p>
         <ul class="legend" aria-label="讨论组的工作方式">
           ${GROUP.points.map((p) => html`<li style="--c:var(--${p.color})">${p.text} <b>${p.strong}</b></li>`)}
