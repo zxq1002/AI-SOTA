@@ -52,7 +52,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   val="${line#*=}"
   key="$(printf '%s' "$key" | tr -d '[:space:]')"
   case "$key" in
-    DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE) ;;
+    DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|CF_WEB_ANALYTICS) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -73,6 +73,7 @@ ADMIN_ALLOWED_IPS="${ADMIN_ALLOWED_IPS:-}"
 BRAND_NAME="${BRAND_NAME:-}"
 BRAND_SUB="${BRAND_SUB:-}"
 SITE_HEADLINE="${SITE_HEADLINE:-}"
+CF_WEB_ANALYTICS="${CF_WEB_ANALYTICS:-}"
 CLOUDFLARE_PROXY="${CLOUDFLARE_PROXY:-false}"
 CF_RANGES=""
 
@@ -384,9 +385,9 @@ EOF
   rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^ADMIN_ALLOWED_IPS=' .env; ${ADMIN_ALLOWED_IPS:+echo 'ADMIN_ALLOWED_IPS=$ADMIN_ALLOWED_IPS';} } > .env.new && mv .env.new .env && chmod 600 .env"
   if [ -n "$ADMIN_ALLOWED_IPS" ]; then ok "后台来源白名单：$ADMIN_ALLOWED_IPS"; else warn "未设置后台来源白名单，请在后台启用两步验证"; fi
 
-  # 标志文字与首页大标题：deploy.env 中设置了才同步（未设置时保留服务器 .env 现有值或程序默认值）
+  # 标志文字、首页大标题与统计脚本开关：deploy.env 中设置了才同步（未设置时保留服务器 .env 现有值或程序默认值）
   local k v
-  for k in BRAND_NAME BRAND_SUB SITE_HEADLINE; do
+  for k in BRAND_NAME BRAND_SUB SITE_HEADLINE CF_WEB_ANALYTICS; do
     v="${!k}"
     [ -n "$v" ] || continue
     case "$v" in *[\'\"\$\`\\]*) die "$k 不能包含引号、\$、反引号或反斜杠" ;; esac

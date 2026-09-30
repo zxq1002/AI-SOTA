@@ -166,6 +166,16 @@ test('真实客户端 IP：只采信私有网段代理（Caddy）转发的地址
   assert.equal(db2.get("SELECT target FROM audit WHERE action = 'login.fail'").target, '198.51.100.7');
 });
 
+test('CSP：默认只允许本站脚本，开启 cfWebAnalytics 后仅额外放行 Cloudflare 统计脚本', async () => {
+  const csp = async (extra) => (await (await makeApp(extra)).app.inject({ url: '/' })).headers['content-security-policy'];
+  const off = await csp();
+  assert.match(off, /script-src 'self';/);
+  assert.ok(!off.includes('cloudflareinsights'));
+  const on = await csp({ cfWebAnalytics: true });
+  assert.match(on, /script-src 'self' https:\/\/static\.cloudflareinsights\.com;/);
+  assert.match(on, /connect-src 'self';/, '统计数据回传本站 /cdn-cgi/rum，无需放行其他地址');
+});
+
 test('登录：跨站提交被拒，跳转地址被净化', async () => {
   const { app } = await makeApp();
   const cross = await app.inject({ method: 'POST', url: '/admin/login', headers: { ...form, origin: 'https://evil.test' }, payload: 'username=admin&password=pass-for-test-1' });

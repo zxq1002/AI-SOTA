@@ -52,6 +52,8 @@ export const config = {
   publishToken: env.PUBLISH_TOKEN || '',
   // HTTPS 部署时 Cookie 带 Secure 标记
   secureCookies: bool(env.SECURE_COOKIES, env.NODE_ENV === 'production'),
+  // 放行 Cloudflare Web Analytics 统计脚本（站点经 Cloudflare 代理且开启该功能时）
+  cfWebAnalytics: ['1', 'true', 'yes', 'on'].includes(String(env.CF_WEB_ANALYTICS || '').toLowerCase()),
   trustProxy: trustProxy(env.TRUST_PROXY),
   // 后台与发布接口的来源地址白名单（IP 或 CIDR，逗号分隔）；为空表示不限制
   adminAllowedIps: list(env.ADMIN_ALLOWED_IPS),

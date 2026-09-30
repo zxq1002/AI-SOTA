@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.5.3 |
+| 版本 | v1.5.4 |
 | 更新日期 | 2026-09-30 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -207,6 +207,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `ADMIN_ALLOWED_IPS` | 空（不限制） | 后台与发布接口的来源白名单，IP 或网段，逗号分隔；也可在 `deploy/deploy.env` 中设置，部署时同步 |
 | `SESSION_IDLE_HOURS` / `SESSION_MAX_DAYS` | 12 / 7 | 后台会话空闲超时与最长有效期 |
 | `TRUST_PROXY` | `loopback,uniquelocal` | 可信反向代理的地址或网段（逗号分隔，支持 `loopback`、`uniquelocal` 等名称）：只采信来自这些地址的 `X-Forwarded-*`。应用端口只在容器网络内可达，默认值即信任 Caddy。Fastify 5.12 起纯跳数不再信任任何代理，填 `true` 或数字时按默认网段处理；填 `false` 则不信任任何代理 |
+| `CF_WEB_ANALYTICS` | false | 放行 Cloudflare Web Analytics 自动注入的统计脚本（`static.cloudflareinsights.com`），用于观察各地区访问性能；统计数据回传本站 `/cdn-cgi/rum`。需域名经 Cloudflare 代理并在其控制台开启 Web Analytics。也可在 `deploy/deploy.env` 中设置，部署时同步 |
 | `PUBLIC_RATE_PER_MIN` / `SEARCH_RATE_PER_MIN` | 240 / 30 | 公开页面与搜索每来源每分钟请求上限 |
 | `AUDIT_RETENTION_DAYS` | 365 | 操作记录保留天数 |
 | `REQUEST_TIMEOUT_MS` | 120000 | 单个请求的超时时间 |
@@ -309,7 +310,7 @@ flowchart LR
 | 方面 | 措施 |
 |---|---|
 | 内容安全 | Markdown 服务端渲染后按标签、属性白名单过滤；`class` 只允许渲染器自身产生的取值，`id` 只允许脚注格式，正文无法借用站点样式伪造页面元素；链接只允许 http、https、mailto，新窗口链接强制 `noopener`；Mermaid 以 `securityLevel: strict` 渲染 |
-| 响应头 | CSP 禁止内联与第三方脚本、禁止加载外部图片（避免读者 IP 泄露给第三方）；`X-Frame-Options`、`frame-ancestors` 防嵌入；COOP、CORP、`Permissions-Policy`、`nosniff`；后台、接口与私密报告页 `Cache-Control: no-store` |
+| 响应头 | CSP 禁止内联与第三方脚本（唯一可选例外：`CF_WEB_ANALYTICS=true` 时放行 Cloudflare Web Analytics 统计脚本）、禁止加载外部图片（避免读者 IP 泄露给第三方）；`X-Frame-Options`、`frame-ancestors` 防嵌入；COOP、CORP、`Permissions-Policy`、`nosniff`；后台、接口与私密报告页 `Cache-Control: no-store` |
 | 后台会话 | 服务端会话：Cookie 中只有签名的随机会话 ID，数据库只存其摘要；空闲 12 小时失效、最长 7 天；退出登录、修改密码、启用两步验证、退出所有设备即作废对应会话；设置页可查看并单独退出各会话；HTTPS 下 Cookie 名带 `__Host-` 前缀（HttpOnly、SameSite=Lax、Secure） |
 | 登录 | 用户名与密码恒定时间比较；scrypt（N=2¹⁵）存储，旧参数哈希登录后自动升级；按来源限流（IPv6 按 /64 归并，15 分钟 10 次）；登录表单校验同源；登录后跳转只允许站内后台路径 |
 | 两步验证 | 可选，RFC 6238 TOTP，兼容常见验证器应用；设置页显示服务端生成的内联 SVG 二维码（不经第三方服务，页面不缓存），也可手动输入密钥；同一验证码不可重复使用；手机丢失时在服务器执行 `node src/tasks.js disable-2fa` |
@@ -387,6 +388,7 @@ test/                  node:test 测试
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.5.4 | 2026-09-30 | 可选放行 Cloudflare Web Analytics 统计脚本（`CF_WEB_ANALYTICS`，默认关闭）：CSP 仅在 `script-src` 增加 `https://static.cloudflareinsights.com`，数据回传本站，`connect-src` 不变；部署脚本随 `deploy.env` 同步该开关 |
 | v1.5.3 | 2026-09-30 | 修复真实客户端 IP 识别：Fastify 5.12 起数字型 `trustProxy`（原配置 `1`）不再信任任何代理，线上所有请求的 IP 都被识别为 Caddy 容器地址，导致限流全站共享、后台来源白名单无法按真实 IP 生效、审计记录缺少真实 IP；改为按来源地址信任回环与私有网段（`TRUST_PROXY=loopback,uniquelocal`），新增对应安全测试；修改密码失败也写入操作记录 |
 | v1.5.2 | 2026-09-30 | 两步验证设置页显示二维码：服务端用零依赖的 `qrcode-generator`（MIT）生成内联 SVG，深色主题下保持白底黑码；密钥手动输入与导入链接保留为备选 |
 | v1.5.1 | 2026-09-30 | 部署脚本新增 `cert` 命令，`status` 同时显示证书剩余天数与签发者；补充 HTTPS 证书自动续期机制与维护条件说明；支持 Cloudflare 代理（`CLOUDFLARE_PROXY`）：只信任 Cloudflare 回源 IP 段的 `CF-Connecting-IP`，转给应用的 `X-Forwarded-For` 统一改写为 Caddy 判定的客户端 IP；`ADMIN_ALLOWED_IPS` 以 `deploy.env` 为准，留空时从服务器删除；`BRAND_NAME`、`BRAND_SUB`、`SITE_HEADLINE` 可在 `deploy.env` 设置并随部署同步；首页大标题支持用 `\|` 指定换行位置 |

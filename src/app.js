@@ -42,9 +42,12 @@ function computeAssetVersion() {
   return h.digest('hex').slice(0, 10);
 }
 
-const CSP = [
+// cfWebAnalytics：放行 Cloudflare Web Analytics 自动注入的统计脚本（数据回传本站 /cdn-cgi/rum，connect-src 'self' 已覆盖）
+// 注入地址带版本路径（/beacon.min.js/<版本>），CSP 中不以 / 结尾的路径只精确匹配，故按主机放行
+// 来源：https://developers.cloudflare.com/web-analytics/faq/
+const buildCsp = ({ cfWebAnalytics = false } = {}) => [
   "default-src 'self'",
-  "script-src 'self'",
+  `script-src 'self'${cfWebAnalytics ? ' https://static.cloudflareinsights.com' : ''}`,
   "style-src 'self' 'unsafe-inline'",
   // 不加载外部图片：避免读者 IP 与阅读行为泄露给第三方
   "img-src 'self' data:",
@@ -122,6 +125,8 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
   let assetVer = computeAssetVersion();
   const devAssets = process.env.NODE_ENV !== 'production';
   const startedAt = new Date().toISOString();
+
+  const CSP = buildCsp(config);
 
   const app = Fastify({
     logger,
