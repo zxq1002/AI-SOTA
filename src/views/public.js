@@ -310,23 +310,25 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
         <div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div>
         <div><dt>篇幅</dt><dd>${version.words ? `${fmtWords(version.words)}，${readMinutes(version.words)}` : '—'}</dd></div>
       </dl>
-      <div class="doc-actions">
         ${versions.length > 1 ? html`<label class="visually-hidden" for="ver-select">切换版本</label>
           <select id="ver-select" class="ver-select" data-version-select>
             ${versions.map((v, i) => html`<option value="${i === 0 ? base : `${base}/v/${v.seq}`}" ${v.seq === version.seq ? raw('selected') : ''}>${i === 0 ? '当前版本' : '历史版本'} ${v.label || `r${v.seq}`}（${day(v.created_at)}）</option>`)}
           </select>` : ''}
-        ${canDownload ? html`<a class="btn" href="${isHistory ? `${base}/v/${version.seq}/raw.md` : `${base}/raw.md`}" download>${icons.download} 下载 Markdown</a>` : ''}
-        ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
-      </div>
       </div>
       <details class="doc-dates">
         <summary>文档日期与站内更新时间</summary>
         <dl><div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div><div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div></dl>
       </details>
       ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
-      <div class="reading-tools" hidden>
-        ${toc.length ? html`<button type="button" class="btn" data-toc-toggle aria-controls="toc-panel" aria-expanded="true">收起目录</button>` : ''}
-        <button type="button" class="btn" data-reading-wide aria-pressed="false">切换宽幅阅读</button>
+      <div class="doc-toolbar" role="group" aria-label="报告操作">
+        <div class="reading-tools" hidden>
+          ${toc.length ? html`<button type="button" class="btn" data-toc-toggle aria-controls="toc-panel" aria-expanded="true">收起目录</button>` : ''}
+          <button type="button" class="btn" data-reading-wide aria-pressed="false">切换宽幅阅读</button>
+        </div>
+        ${canDownload || (isAdmin && report.id) ? html`<div class="doc-actions">
+          ${canDownload ? html`<a class="btn" href="${isHistory ? `${base}/v/${version.seq}/raw.md` : `${base}/raw.md`}" download>${icons.download} 下载 Markdown</a>` : ''}
+          ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
+        </div>` : ''}
       </div>
       ${statusNote}${privateNote}${historyNote}
       ${groupNav}
