@@ -595,7 +595,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
       const group = store.getGroup(Number(req.params.id));
       if (!group) return notFound(reply, req);
       const members = store.groupMembers(group.id);
-      const candidates = store.listReports({ pageSize: 2000 }).rows.filter((r) => r.group_id !== group.id);
+      const candidates = store.groupCandidates(group.id);
       const primaryId = members.length ? store.pickPrimary(group, members).id : null;
       return sendHtml(reply, adm.groupEditPage({ group, members, candidates, primaryId, ...ctx(req, reply) }));
     });

@@ -123,6 +123,13 @@ export function createStore(db, { localConfig = {} } = {}) {
       ORDER BY r.group_order, r.id`, { id: Number(groupId) });
   }
 
+  // 后台添加报告下拉框：完整读取本组之外的报告，只取选项所需字段
+  function groupCandidates(groupId) {
+    return db.all(`SELECT id, title, group_id FROM reports
+      WHERE group_id IS NULL OR group_id != :id
+      ORDER BY updated_at DESC, id DESC`, { id: Number(groupId) });
+  }
+
   function saveGroup(input, actor) {
     const title = String(input.title || '').trim().slice(0, 80);
     if (!title) throw new UserError('分组名称不能为空');
@@ -1111,6 +1118,6 @@ export function createStore(db, { localConfig = {} } = {}) {
     listTokens, createToken, deleteToken, verifyToken,
     rerenderStale, purgeExpiredDrafts, backup, deleteBackup, pruneBackups, backupStatus, backupIfDue, backupPolicy, saveBackupPolicy, listBackupFiles,
     listCategories, saveCategory, deleteCategory,
-    listGroups, getGroup, groupMembers, saveGroup, deleteGroup, setReportGroup, reorderGroup, setGroupPrimary, pickPrimary,
+    listGroups, getGroup, groupMembers, groupCandidates, saveGroup, deleteGroup, setReportGroup, reorderGroup, setGroupPrimary, pickPrimary,
   };
 }

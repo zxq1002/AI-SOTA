@@ -132,3 +132,19 @@ test('首页查询数量不随当前页分组数量增长，仅加载当前页�
   const details = calls.filter((call) => call.sql.includes('version_count'));
   assert.ok(details.reduce((n, call) => n + call.rows, 0) <= 60, '报告详情只读取当前页的主报告及组内成员');
 });
+
+test('后台分组候选完整读取超过 2000 篇的报告，仅排除本组成员', (t) => {
+  const { db, store, group } = fixture(t, 2205);
+  const gid = group([1, 2205]);
+  const other = group([2, 3]);
+  db.run("UPDATE reports SET visibility = 'private' WHERE id = 2");
+  db.run("UPDATE reports SET status = 'unpublished' WHERE id = 3");
+  const candidates = store.groupCandidates(gid);
+  assert.equal(candidates.length, 2203);
+  assert.equal(candidates[0].id, 2204);
+  assert.equal(candidates.at(-1).id, 2, '较旧报告仍可选');
+  assert.ok(!candidates.some((r) => r.group_id === gid));
+  assert.equal(candidates.find((r) => r.id === 2).group_id, other, '其他分组的私密报告仍可由管理员移入');
+  assert.ok(candidates.some((r) => r.id === 3), '下架报告仍可加入分组');
+  assert.deepEqual(Object.keys(candidates[0]).sort(), ['group_id', 'id', 'title'], '只加载下拉框所需字段');
+});
