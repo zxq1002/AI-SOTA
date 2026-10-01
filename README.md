@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.5.6 |
+| 版本 | v1.5.7 |
 | 更新日期 | 2026-10-01 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -214,6 +214,25 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `REQUEST_TIMEOUT_MS` | 120000 | 单个请求的超时时间 |
 | `DATA_DIR` / `PORT` | `/data` / 3000 | 容器内数据目录与端口，一般无需修改 |
 
+### 4.6 通过 GitHub Actions 部署
+
+除了在本机执行 `./deploy/deploy.sh`，也可以在 GitHub 上手动触发工作流 `.github/workflows/deploy.yml` 完成同样的部署：Actions 页选择 **deploy** → **Run workflow**，或在本机执行 `gh workflow run deploy`。
+
+- **执行过程**：在 GitHub 托管的 ARM64 运行器（`ubuntu-24.04-arm`）上安装依赖，由 Secrets 生成 `deploy/deploy.env` 与 `deploy/site.local.json`，再调用 `./deploy/deploy.sh --yes`。测试、升级前备份、健康检查与失败自动回滚都与本机部署相同；镜像在 ARM64 上原生构建，无需模拟。
+- **只能手动触发**：合并到 main 不会自动上线。同一时间只运行一个部署，后触发的排队等待。
+- **仓库 Secrets**（Settings → Secrets and variables → Actions）：
+
+| Secret | 内容 |
+|---|---|
+| `DEPLOY_ENV` | `deploy/deploy.env` 的完整内容 |
+| `DEPLOY_SSH_KEY` | 专用部署私钥。服务器 `authorized_keys` 中对应公钥带 `no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty` 限制，注释为 `ai-sota-github-actions-deploy` |
+| `DEPLOY_KNOWN_HOSTS` | 服务器主机指纹（`ssh-keygen -F <主机>` 的输出）；工作流开启严格指纹校验，指纹不符即中止 |
+| `SITE_LOCAL_JSON` | 可选，`deploy/site.local.json` 的内容；不设置则沿用服务器上已有的文件 |
+
+- **配置变更**：修改本机 `deploy/deploy.env` 或 `site.local.json` 后，需同步更新对应 Secret，例如 `gh secret set DEPLOY_ENV < deploy/deploy.env`。
+- **撤销**：删除服务器 `~/.ssh/authorized_keys` 中注释为 `ai-sota-github-actions-deploy` 的一行，并删除仓库中的 `DEPLOY_SSH_KEY`，即可停用该通道，不影响本机部署。
+- **注意**：部署账号具备免密 sudo，持有部署私钥即可控制服务器；仓库写权限等同于部署权限，请只授予可信成员。运行器出口 IP 不固定，SSH 端口需对外开放。
+
 ## 5. 日常使用
 
 ### 5.1 发布命令
@@ -389,6 +408,7 @@ test/                  node:test 测试
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.5.7 | 2026-10-01 | 新增 GitHub Actions 手动部署工作流：ARM64 托管运行器原生构建，复用 `deploy.sh` 的测试、备份、健康检查与自动回滚；部署配置与专用部署密钥存放在仓库 Secrets，严格校验服务器指纹；Actions 固定到提交 SHA |
 | v1.5.6 | 2026-10-01 | 首页分组与平铺改为 SQLite 分页，修复超过 2,000 篇报告时的截断与旧主报告选错；分组信息和成员数量批量查询，只加载当前页报告详情；页码归一并限制在有效页数内，同日期排序保持稳定；后台分组编辑页完整列出本组之外的候选报告，仅加载下拉框所需字段；测试命令兼容 Node.js 24，补充大规模分页与候选报告回归测试 |
 | v1.5.5 | 2026-10-01 | 支持作者手写锚点：`<a id="ref-1">` 等含连字符的锚点不再被过滤，参考文献引用 `[[1]](#ref-1)` 可正常跳转；旧式 `<a name>` 转为 `id`；渲染版本升至 5，部署后已发布报告自动重渲染 |
 | v1.5.4 | 2026-09-30 | 可选放行 Cloudflare Web Analytics 统计脚本（`CF_WEB_ANALYTICS`，默认关闭）：CSP 仅在 `script-src` 增加 `https://static.cloudflareinsights.com`，数据回传本站，`connect-src` 不变；部署脚本随 `deploy.env` 同步该开关 |
