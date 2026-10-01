@@ -9,7 +9,7 @@ import { esc } from './html.js';
 import { plainText, countWords } from './meta.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
-export const RENDER_REV = 4;
+export const RENDER_REV = 5;
 
 // 页面自身使用的元素 ID，正文标题不得占用（否则会干扰页面脚本）
 const RESERVED_IDS = new Set(['main', 'toc-panel', 'ver-select', 'q', 'reports', 'hero-dial', 'band-dial', 'about-dial', 'pw', 'mermaid']);
@@ -98,6 +98,19 @@ function keepId(attribs, re) {
   return attribs;
 }
 
+// 作者手写的锚点（如参考文献 <a id="ref-1"></a>）：只接受含连字符的名称。
+// 含连字符的名称不能作为 JS 标识符被直接访问，不会经 window 命名属性覆盖页面脚本的全局对象；页面自身占用的 ID 一律去掉
+const AUTHOR_ANCHOR = /^[A-Za-z][\w]*(?:-[\w]+)+$/;
+function authorAnchor(attribs) {
+  const { name, ...rest } = attribs;
+  // 旧式 <a name="x"> 转为 id
+  const id = rest.id !== undefined ? rest.id : name;
+  if (id === undefined) return rest;
+  delete rest.id;
+  if (/^fnref\d+(?::\d+)?$/.test(id) || (id.length <= 64 && AUTHOR_ANCHOR.test(id) && !RESERVED_IDS.has(id))) rest.id = id;
+  return rest;
+}
+
 const SANITIZE = {
   allowedTags: [
     'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'blockquote', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
@@ -107,7 +120,7 @@ const SANITIZE = {
     'details', 'summary', 'section', 'input',
   ],
   allowedAttributes: {
-    a: ['href', 'id', 'target', 'rel', 'title', 'aria-hidden'],
+    a: ['href', 'id', 'name', 'target', 'rel', 'title', 'aria-hidden'],
     img: ['src', 'alt', 'title', 'width', 'height', 'loading'],
     h1: ['id'], h2: ['id'], h3: ['id'], h4: ['id'], h5: ['id'], h6: ['id'],
     td: ['style', 'colspan', 'rowspan', 'align'],
@@ -143,9 +156,9 @@ const SANITIZE = {
   allowProtocolRelative: false,
   disallowedTagsMode: 'escape',
   transformTags: {
-    // id 只保留脚注产生的格式，其余一律去掉
+    // a 的 id：脚注产生的格式，或作者手写的含连字符锚点；其他元素只保留脚注 id
     a: (tagName, attribs) => {
-      const out = keepId(attribs, /^fnref\d+(?::\d+)?$/);
+      const out = authorAnchor(attribs);
       // 新窗口打开的链接一律加 noopener，防止被打开页面反向控制本页
       if (out.target) { out.target = '_blank'; out.rel = 'noopener noreferrer'; }
       return { tagName, attribs: out };

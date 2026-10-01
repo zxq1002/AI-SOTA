@@ -31,3 +31,22 @@ test('外链新窗口打开', () => {
   assert.ok(html.includes('target="_blank"') && html.includes('rel="noopener noreferrer"'));
   assert.equal((html.match(/target="_blank"/g) || []).length, 1);
 });
+
+test('作者手写锚点：含连字符的 id 保留（参考文献跳转可用），页面保留名与非连字符名去掉', () => {
+  const { html } = renderMarkdown([
+    '见文献 [[1]](#ref-1)。',
+    '',
+    '<a id="ref-1"></a>[1] 某文献',
+    '<a name="ref-2"></a>[2] 旧式写法',
+    '<a id="toc-panel"></a>冒名页面元素',
+    '<a id="mermaid"></a>覆盖全局对象',
+    '<a id="note"></a>无连字符',
+    '<a id="x-1&quot; onclick=&quot;alert(1)"></a>注入尝试',
+  ].join('\n'));
+  assert.match(html, /href="#ref-1"/);
+  assert.match(html, /<a id="ref-1"><\/a>/);
+  assert.match(html, /<a id="ref-2"><\/a>/, '旧式 name 转为 id');
+  assert.ok(!/name="/.test(html), '不输出 name 属性');
+  assert.ok(!/id="toc-panel"/.test(html) && !/id="mermaid"/.test(html) && !/id="note"/.test(html));
+  assert.ok(!/onclick/.test(html.replace(/&quot;/g, '"').match(/<a [^>]*>/g).join('')), '属性注入无效');
+});
