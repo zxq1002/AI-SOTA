@@ -466,3 +466,31 @@ test('首页与后台列表接受小数、无穷大及超大页码，不返回�
     assert.equal(admin.statusCode, 200, `后台 / ${page}`);
   }
 });
+
+test('后台分组编辑页可选择 2000 篇之外的报告，且排除本组成员', async () => {
+  const { createStore } = await import('../src/services/store.js');
+  const store = createStore(db);
+  const gid = store.saveGroup({ title: '候选数量回归测试' }, 'test');
+  const ids = [];
+  try {
+    db.tx(() => {
+      for (let i = 1; i <= 2005; i++) {
+        const created = new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString();
+        ids.push(Number(db.run(`INSERT INTO reports(slug, source_key, title, created_at, updated_at)
+          VALUES(:slug, 'candidate-regression', :title, :created, :created)`,
+        { slug: `candidate-${i}`, title: `候选报告 ${i}`, created }).lastInsertRowid));
+      }
+    });
+    store.setReportGroup(ids.at(-1), gid, 1, 'test');
+    const page = await adminGet(`/admin/groups/${gid}`);
+    assert.equal(page.statusCode, 200);
+    const select = page.body.match(/<select name="report_id"[\s\S]*?<\/select>/)[0];
+    for (let i = 0; i < ids.length - 1; i++) {
+      assert.ok(select.includes(`<option value="${ids[i]}">候选报告 ${i + 1}</option>`), `候选报告 ${i + 1} 应可选`);
+    }
+    assert.ok(!select.includes(`<option value="${ids.at(-1)}">`), '本组成员不重复列入候选');
+  } finally {
+    db.run("DELETE FROM reports WHERE source_key = 'candidate-regression'");
+    store.deleteGroup(gid, 'test');
+  }
+});
