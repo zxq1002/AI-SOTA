@@ -38,6 +38,11 @@ function likeEscape(s) {
   return String(s).replace(/[\\%_]/g, (c) => '\\' + c);
 }
 
+function pageInteger(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n !== 0 ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.trunc(n))) : fallback;
+}
+
 /**
  * @param {object} db
  * @param {object} [opts]
@@ -516,11 +521,8 @@ export function createStore(db, { localConfig = {} } = {}) {
     return db.get('SELECT * FROM reports WHERE source_key = :key ORDER BY updated_at DESC LIMIT 1', { key }) || null;
   }
 
-  /**
-   * 报告列表
-   * opts: { publicOnly, status, category, tag, q, page, pageSize }
-   */
-  function listReports(opts = {}) {
+  // 分组和平铺查询共用筛选条件，避免搜索、标签与可见性范围不一致
+  function reportFilter(opts) {
     const where = [];
     const p = {};
     if (opts.publicOnly) where.push("r.status = 'published' AND r.visibility = 'public'");
@@ -535,19 +537,31 @@ export function createStore(db, { localConfig = {} } = {}) {
         p[`q${i}`] = `%${likeEscape(t)}%`;
       });
     }
-    const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
-    const pageSize = Math.min(Math.max(Number(opts.pageSize) || 20, 1), 2000);
-    const page = Math.max(Number(opts.page) || 1, 1);
-    const total = db.get(`SELECT COUNT(*) AS n FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id ${whereSql}`, p).n;
-    const order = opts.latest
-      ? 'v.created_at DESC'
+    return { whereSql: where.length ? 'WHERE ' + where.join(' AND ') : '', params: p };
+  }
+
+  function reportOrder(opts) {
+    return opts.latest
+      ? 'v.created_at DESC, r.id DESC'
       : opts.publicOnly
         // 文档未标注日期时按首次上架日期排序；不用 updated_at，否则补充脱敏、改标签都会让旧报告跳到最前
-        ? 'r.pinned DESC, COALESCE(v.doc_date, substr(COALESCE(r.published_at, r.created_at), 1, 10)) DESC, r.created_at DESC'
-        : 'r.updated_at DESC';
+        ? 'r.pinned DESC, COALESCE(v.doc_date, substr(COALESCE(r.published_at, r.created_at), 1, 10)) DESC, r.created_at DESC, r.id DESC'
+        : 'r.updated_at DESC, r.id DESC';
+  }
+
+  /**
+   * 报告列表
+   * opts: { publicOnly, status, category, tag, q, page, pageSize }
+   */
+  function listReports(opts = {}) {
+    const { whereSql, params } = reportFilter(opts);
+    const pageSize = Math.min(pageInteger(opts.pageSize, 20), 2000);
+    const total = db.get(`SELECT COUNT(*) AS n FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id ${whereSql}`, params).n;
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(pageInteger(opts.page, 1), pages);
     const rows = db.all(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
-      ${whereSql} ORDER BY ${order} LIMIT :limit OFFSET :offset`, { ...p, limit: pageSize, offset: (page - 1) * pageSize });
-    return { rows, total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)) };
+      ${whereSql} ORDER BY ${reportOrder(opts)} LIMIT :limit OFFSET :offset`, { ...params, limit: pageSize, offset: (page - 1) * pageSize });
+    return { rows, total, page, pageSize, pages };
   }
 
   // 若查询命中正文，优先选取能解释最多查询词的片段
@@ -604,36 +618,63 @@ export function createStore(db, { localConfig = {} } = {}) {
    * 返回 { items: [{ type: 'report', report, group? } | { type: 'group', group, main, attached, total }], total, reports, page, pages }
    */
   function listFolded(opts = {}) {
-    const all = listReports({ ...opts, page: 1, pageSize: 2000 }).rows;
+    const { whereSql, params } = reportFilter(opts);
+    const counts = db.get(`SELECT COUNT(*) AS reports,
+      COUNT(DISTINCT r.group_id) + COALESCE(SUM(r.group_id IS NULL), 0) AS folded
+      FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id ${whereSql}`, params);
+    const total = opts.flat ? counts.reports : counts.folded;
+    const pageSize = Math.min(pageInteger(opts.pageSize, 20), 200);
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(pageInteger(opts.page, 1), pages);
+    const pageParams = { ...params, limit: pageSize, offset: (page - 1) * pageSize };
+
+    // 先在完整筛选结果中选主报告，再按主报告位置分页；只读取当前页的报告详情
+    // 主报告未命中或不可见时，与 pickPrimary 一样回退到组内顺序第一篇
+    const rows = opts.flat
+      ? db.all(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+          ${whereSql} ORDER BY ${reportOrder(opts)} LIMIT :limit OFFSET :offset`, pageParams)
+      : db.all(`WITH candidates AS (
+          SELECT r.id, r.group_id,
+            ROW_NUMBER() OVER (PARTITION BY r.group_id ORDER BY
+              CASE WHEN r.id = g.primary_report_id THEN 0 ELSE 1 END, r.group_order, r.id) AS group_rank
+          FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+          LEFT JOIN report_groups g ON g.id = r.group_id ${whereSql}
+        )
+        SELECT ${REPORT_COLS} FROM candidates c JOIN reports r ON r.id = c.id
+        LEFT JOIN versions v ON v.id = r.current_version_id
+        WHERE c.group_id IS NULL OR c.group_rank = 1
+        ORDER BY ${reportOrder(opts)} LIMIT :limit OFFSET :offset`, pageParams);
+
+    const gids = [...new Set(rows.map((r) => r.group_id).filter(Boolean))];
+    const groupParams = Object.fromEntries(gids.map((id, i) => [`g${i}`, id]));
+    const groupIdsSql = gids.map((_, i) => `:g${i}`).join(',');
     const groups = new Map();
-    const groupOf = (gid) => {
-      if (!groups.has(gid)) groups.set(gid, getGroup(gid));
-      return groups.get(gid);
-    };
-    let items;
-    if (opts.flat) {
-      items = all.map((r) => ({ type: 'report', report: r, group: r.group_id ? groupOf(r.group_id) : null }));
-    } else {
-      const matched = new Map();
-      for (const r of all) if (r.group_id) (matched.get(r.group_id) || matched.set(r.group_id, []).get(r.group_id)).push(r);
-      const mains = new Map([...matched].map(([gid, ms]) => [gid, pickPrimary(groupOf(gid), ms)]));
-      items = [];
-      for (const r of all) {
-        if (!r.group_id) { items.push({ type: 'report', report: r }); continue; }
-        if (mains.get(r.group_id).id !== r.id) continue;
-        const group = groupOf(r.group_id);
-        const attached = matched.get(r.group_id).filter((m) => m.id !== r.id)
-          .sort((a, b) => a.group_order - b.group_order || a.id - b.id);
-        const total = opts.publicOnly
-          ? db.get("SELECT COUNT(*) AS n FROM reports WHERE group_id = :g AND status = 'published' AND visibility = 'public'", { g: group.id }).n
-          : db.get('SELECT COUNT(*) AS n FROM reports WHERE group_id = :g', { g: group.id }).n;
-        items.push({ type: 'group', group, main: r, attached, total });
+    const matched = new Map();
+    if (gids.length) {
+      if (opts.flat) {
+        for (const g of db.all(`SELECT * FROM report_groups WHERE id IN (${groupIdsSql})`, groupParams)) groups.set(g.id, g);
+      } else {
+        // 一次查询当前页所有分组及完整可见成员数量，数量不受搜索/标签/分类筛选影响
+        const groupRows = db.all(`SELECT g.*, COUNT(r.id) AS member_count FROM report_groups g
+          LEFT JOIN reports r ON r.group_id = g.id ${opts.publicOnly ? "AND r.status = 'published' AND r.visibility = 'public'" : ''}
+          WHERE g.id IN (${groupIdsSql}) GROUP BY g.id`, groupParams);
+        for (const { member_count, ...g } of groupRows) groups.set(g.id, { group: g, total: member_count });
+        const members = db.all(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id
+          ${whereSql} ${whereSql ? 'AND' : 'WHERE'} r.group_id IN (${groupIdsSql})
+          ORDER BY r.group_order, r.id`, { ...params, ...groupParams });
+        for (const r of members) {
+          if (!matched.has(r.group_id)) matched.set(r.group_id, []);
+          matched.get(r.group_id).push(r);
+        }
       }
     }
-    const pageSize = Math.min(Math.max(Number(opts.pageSize) || 20, 1), 200);
-    const pages = Math.max(1, Math.ceil(items.length / pageSize));
-    const page = Math.min(Math.max(Number(opts.page) || 1, 1), pages);
-    return { items: items.slice((page - 1) * pageSize, page * pageSize), total: items.length, reports: all.length, page, pages, pageSize };
+    const items = rows.map((r) => {
+      if (opts.flat) return { type: 'report', report: r, group: groups.get(r.group_id) || null };
+      if (!r.group_id) return { type: 'report', report: r };
+      const { group, total } = groups.get(r.group_id);
+      return { type: 'group', group, main: r, attached: matched.get(r.group_id).filter((m) => m.id !== r.id), total };
+    });
+    return { items, total, reports: counts.reports, page, pages, pageSize };
   }
 
   function stats() {
