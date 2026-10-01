@@ -52,7 +52,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   val="${line#*=}"
   key="$(printf '%s' "$key" | tr -d '[:space:]')"
   case "$key" in
-    DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|CF_WEB_ANALYTICS) ;;
+    DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|CF_WEB_ANALYTICS|ADMIN_USER) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -74,6 +74,11 @@ BRAND_NAME="${BRAND_NAME:-}"
 BRAND_SUB="${BRAND_SUB:-}"
 SITE_HEADLINE="${SITE_HEADLINE:-}"
 CF_WEB_ANALYTICS="${CF_WEB_ANALYTICS:-}"
+ADMIN_USER="${ADMIN_USER:-}"
+# 管理员用户名：3–32 位，字母或数字开头，只能包含字母、数字与 . _ -（首次部署写入 .env 前即校验）
+if [ -n "$ADMIN_USER" ] && ! [[ "$ADMIN_USER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$ ]]; then
+  die "ADMIN_USER 须为 3–32 位，以字母或数字开头，只能包含字母、数字和 . _ -"
+fi
 CLOUDFLARE_PROXY="${CLOUDFLARE_PROXY:-false}"
 CF_RANGES=""
 
@@ -246,8 +251,11 @@ cmd_reset_password() {
   detect_remote
   local pw
   pw=$(gen_secret 20)
-  compose exec -T app node src/tasks.js reset-password "$pw" >/dev/null
+  local out user
+  out=$(compose exec -T app node src/tasks.js reset-password "$pw")
+  user=$(printf '%s\n' "$out" | sed -n 's/^管理员用户名：//p')
   ok "管理员密码已重置为：${B}$pw${N}（所有已登录会话已失效，请登录后在“设置”中修改）"
+  if [ -n "$user" ]; then ok "管理员用户名：${B}${user}${N}"; fi
 }
 
 cmd_rollback() {
@@ -365,7 +373,7 @@ cmd_deploy() {
 SITE_TITLE=$SITE_TITLE
 SITE_TAGLINE=$SITE_TAGLINE
 PUBLIC_URL=$PUBLIC_URL
-ADMIN_USER=admin
+ADMIN_USER=${ADMIN_USER:-admin}
 # 初始管理员密码；在后台“设置”中修改后，以数据库中的新密码为准
 ADMIN_PASSWORD=$admin_pw
 SESSION_SECRET=$(gen_secret 64)
@@ -384,6 +392,16 @@ EOF
   case "$ADMIN_ALLOWED_IPS" in *[!0-9A-Fa-f:.,/\ ]*) die "ADMIN_ALLOWED_IPS 只能包含 IP 地址或网段，用逗号分隔" ;; esac
   rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^ADMIN_ALLOWED_IPS=' .env; ${ADMIN_ALLOWED_IPS:+echo 'ADMIN_ALLOWED_IPS=$ADMIN_ALLOWED_IPS';} } > .env.new && mv .env.new .env && chmod 600 .env"
   if [ -n "$ADMIN_ALLOWED_IPS" ]; then ok "后台来源白名单：$ADMIN_ALLOWED_IPS"; else warn "未设置后台来源白名单，请在后台启用两步验证"; fi
+
+  # 管理员用户名：deploy.env 中设置了才同步（格式已在读取配置时校验）
+  if [ -n "$ADMIN_USER" ]; then
+    local cur_user
+    cur_user=$(rsh "sed -n 's/^ADMIN_USER=//p' '$DEPLOY_DIR/.env'" || true)
+    if [ "$cur_user" != "$ADMIN_USER" ]; then
+      rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^ADMIN_USER=' .env; printf '%s\\n' 'ADMIN_USER=$ADMIN_USER'; } > .env.new && mv .env.new .env && chmod 600 .env"
+      ok "管理员用户名：${cur_user:-（未设置）} → ${ADMIN_USER}（密码不变，下次登录使用新用户名）"
+    fi
+  fi
 
   # 标志文字、首页大标题与统计脚本开关：deploy.env 中设置了才同步（未设置时保留服务器 .env 现有值或程序默认值）
   local k v

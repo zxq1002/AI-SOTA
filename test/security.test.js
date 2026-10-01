@@ -28,10 +28,10 @@ async function makeApp(extra = {}) {
   apps.push({ app, db });
   return { app, db };
 }
-async function login(app, { code, ip = '127.0.0.1' } = {}) {
+async function login(app, { code, ip = '127.0.0.1', user = 'admin', password = 'pass-for-test-1' } = {}) {
   const res = await app.inject({
     method: 'POST', url: '/admin/login', remoteAddress: ip, headers: form,
-    payload: new URLSearchParams({ username: 'admin', password: 'pass-for-test-1', ...(code ? { code } : {}) }).toString(),
+    payload: new URLSearchParams({ username: user, password, ...(code ? { code } : {}) }).toString(),
   });
   const c = res.cookies.find((x) => x.name === 'rs_sess');
   return { res, cookie: c ? c.value : null };
@@ -127,10 +127,26 @@ test('修改密码与退出所有设备会吊销其他会话', async () => {
   const a = (await login(app)).cookie;
   const b = (await login(app, { ip: '10.0.0.2' })).cookie;
   const csrf = await csrfOf(app, a);
-  const res = await app.inject({ method: 'POST', url: '/admin/settings/password', cookies: { rs_sess: a }, headers: form, payload: `_csrf=${csrf}&current=pass-for-test-1&next=new-password-123` });
+  const res = await app.inject({ method: 'POST', url: '/admin/settings/password', cookies: { rs_sess: a }, headers: form, payload: `_csrf=${csrf}&current=pass-for-test-1&next=new-password-123&confirm=new-password-123` });
   assert.equal(res.statusCode, 303);
   assert.equal((await app.inject({ url: '/admin', cookies: { rs_sess: a } })).statusCode, 200, '当前会话保留');
   assert.equal((await app.inject({ url: '/admin', cookies: { rs_sess: b } })).statusCode, 302, '其他会话失效');
+});
+
+test('修改密码：两次输入不一致、与当前密码相同均被拒绝，并记录失败原因', async () => {
+  const { app, db } = await makeApp();
+  const { cookie } = await login(app);
+  const csrf = await csrfOf(app, cookie);
+  const change = (body) => app.inject({ method: 'POST', url: '/admin/settings/password', cookies: { rs_sess: cookie }, headers: form, payload: `_csrf=${csrf}&${body}` });
+  await change('current=pass-for-test-1&next=new-password-123&confirm=new-password-124');
+  await change('current=pass-for-test-1&next=new-password-123');
+  await change('current=pass-for-test-1&next=pass-for-test-1&confirm=pass-for-test-1');
+  assert.equal(db.getMeta('admin_password_hash'), null, '均未保存新密码');
+  const reasons = db.all("SELECT detail FROM audit WHERE action = 'password.change.fail' ORDER BY id").map((r) => JSON.parse(r.detail).reason);
+  assert.deepEqual(reasons, ['两次输入的新密码不一致', '两次输入的新密码不一致', '新密码不能与当前密码相同']);
+  await change('current=pass-for-test-1&next=new-password-123&confirm=new-password-123');
+  assert.ok(db.getMeta('admin_password_hash'), '两次一致时修改成功');
+  assert.equal((await login(app, { password: 'new-password-123' })).res.statusCode, 303);
 });
 
 test('后台来源白名单：名单外返回 404', async () => {

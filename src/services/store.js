@@ -22,6 +22,7 @@ export class UserError extends Error {
 export { normCategory } from '../lib/categories.js';
 // 私密报告访问口令最短长度
 export const REPORT_PASSWORD_MIN = 8;
+export const ADMIN_PASSWORD_MIN = 10;
 export const STATUS_LABEL = { draft: '未上架', published: '已上架', unpublished: '已下架' };
 
 export function normTags(v) {

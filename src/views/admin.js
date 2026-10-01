@@ -637,16 +637,18 @@ export function auditPage({ rows, ...rest }) {
 const mb = (n) => `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 2 : 1)} MB`;
 const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
-export function settingsPage({ csrf, backup, info, security, ...rest }) {
+export function settingsPage({ csrf, backup, info, security, adminUser = '', ...rest }) {
   const body = html`
   <div class="page-head"><div><h1>设置</h1></div></div>
   <form class="panel" method="post" action="/admin/settings/password">
     ${csrfField(csrf)}
     <h2>修改管理员密码</h2>
-    <p class="desc">修改后其他设备上的登录会失效。新密码保存在数据库中，优先于部署配置中的初始密码。</p>
+    <p class="desc">管理员用户名：<b>${adminUser}</b>（由部署配置 <code class="inline">ADMIN_USER</code> 指定）。修改密码后其他设备上的登录会失效。新密码保存在数据库中，优先于部署配置中的初始密码。</p>
+    <input type="text" name="username" value="${adminUser}" autocomplete="username" hidden>
     <div class="grid-2">
       <div class="field"><label for="cur">当前密码</label><input id="cur" name="current" type="password" autocomplete="current-password" required></div>
-      <div class="field"><label for="new">新密码</label><input id="new" name="next" type="password" autocomplete="new-password" minlength="10" required><span class="hint">至少 10 个字符。</span></div>
+      <div class="field"><label for="new">新密码</label><input id="new" name="next" type="password" autocomplete="new-password" minlength="10" maxlength="256" required><span class="hint">至少 10 个字符，且不能与当前密码相同。</span></div>
+      <div class="field"><label for="new2">确认新密码</label><input id="new2" name="confirm" type="password" autocomplete="new-password" minlength="10" maxlength="256" required data-match="new" data-match-msg="两次输入的新密码不一致"><span class="hint">再输入一遍新密码。</span></div>
     </div>
     <button class="btn primary" type="submit">修改密码</button>
   </form>

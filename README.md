@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.6.0 |
+| 版本 | v1.6.1 |
 | 更新日期 | 2026-10-01 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -149,7 +149,7 @@ vi deploy/deploy.env          # 填写 DEPLOY_HOST、DOMAIN 等
 | `./deploy/deploy.sh backup` | 在服务器立即备份，并下载到本机 `backups/` |
 | `./deploy/deploy.sh status` / `logs` | 查看容器状态、最近部署版本、证书有效期、日志 |
 | `./deploy/deploy.sh cert` | 检查证书剩余天数与签发者，并列出 Caddy 最近 7 天的证书申请、续期与错误记录 |
-| `./deploy/deploy.sh reset-password` | 忘记后台密码时重置，所有会话随之失效 |
+| `./deploy/deploy.sh reset-password` | 忘记后台密码时重置，所有会话随之失效；同时显示当前管理员用户名 |
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
 
 服务器目录（默认 `/opt/ai-report-site`）：
@@ -200,7 +200,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `BRAND_NAME` / `BRAND_SUB` | 共识报告 / AI Discussion Group | 标志旁的中文字标与英文副标；也可在 `deploy/deploy.env` 中设置，部署时同步 |
 | `SITE_HEADLINE` | 三家模型独立入席，给出一个可核查的结论 | 首页大标题，`\|` 处强制换行（不显示），中文逗号、分号、冒号处允许分行；也可在 `deploy/deploy.env` 中设置，部署时同步 |
 | `PUBLIC_URL` | 空（按请求推断） | 对外地址，用于 RSS 与命令行回显的链接 |
-| `ADMIN_USER` / `ADMIN_PASSWORD` | admin / 空 | 初始管理员账号；在后台修改密码后，以数据库中的新密码为准 |
+| `ADMIN_USER` / `ADMIN_PASSWORD` | admin / 空 | 管理员用户名与初始密码。用户名可在 `deploy/deploy.env` 中设置 `ADMIN_USER`，每次部署同步到服务器，修改后重新部署即生效（密码不变）；密码在后台“设置”中修改后以数据库中的值为准 |
 | `SESSION_SECRET` | 启动时随机 | 会话签名密钥；未设置则重启后需重新登录 |
 | `PUBLISH_TOKEN` | 空 | 引导发布令牌；后台“发布令牌”页可另建、吊销 |
 | `SECURE_COOKIES` | 生产环境为 true | HTTPS 部署时 Cookie 带 Secure 标记 |
@@ -334,6 +334,7 @@ flowchart LR
 | 响应头 | CSP 禁止内联与第三方脚本（唯一可选例外：`CF_WEB_ANALYTICS=true` 时放行 Cloudflare Web Analytics 统计脚本）、禁止加载外部图片（避免读者 IP 泄露给第三方）；`X-Frame-Options`、`frame-ancestors` 防嵌入；COOP、CORP、`Permissions-Policy`、`nosniff`；后台、接口与私密报告页 `Cache-Control: no-store` |
 | 后台会话 | 服务端会话：Cookie 中只有签名的随机会话 ID，数据库只存其摘要；空闲 12 小时失效、最长 7 天；退出登录、修改密码、启用两步验证、退出所有设备即作废对应会话；设置页可查看并单独退出各会话；HTTPS 下 Cookie 名带 `__Host-` 前缀（HttpOnly、SameSite=Lax、Secure） |
 | 登录 | 用户名与密码恒定时间比较；scrypt（N=2¹⁵）存储，旧参数哈希登录后自动升级；按来源限流（IPv6 按 /64 归并，15 分钟 10 次）；登录表单校验同源；登录后跳转只允许站内后台路径 |
+| 账号修改 | 修改密码须输入当前密码，新密码需输入两遍且不得与当前密码相同（浏览器即时提示，服务端同样校验），成功与失败均写入操作记录（含失败原因）；用户名由部署配置 `ADMIN_USER` 指定，部署脚本校验格式（3–32 位字母、数字与 `. _ -`） |
 | 两步验证 | 可选，RFC 6238 TOTP，兼容常见验证器应用；设置页显示服务端生成的内联 SVG 二维码（不经第三方服务，页面不缓存），也可手动输入密钥；同一验证码不可重复使用；手机丢失时在服务器执行 `node src/tasks.js disable-2fa` |
 | 来源限制 | 可选 `ADMIN_ALLOWED_IPS`：后台与发布接口只接受名单内来源，其余一律返回 404 |
 | CSRF | 后台写操作校验与会话绑定的令牌，并校验 Origin；危险操作两次点击确认 |
@@ -362,7 +363,7 @@ npm test                         # 元数据与标签、脱敏规则、渲染安
 src/
   server.js            服务入口（维护任务：每日备份、清理过期待审稿）
   app.js               路由：前台、后台、发布接口
-  tasks.js             运维命令：backup / reset-password / rerender
+  tasks.js             运维命令：backup / reset-password / disable-2fa / revoke-sessions / rerender
   db.js                SQLite 与迁移
   services/store.js    业务核心：报告、版本、待审稿、规则、令牌、审计
   content/group.js     AI 讨论组介绍内容（关于页、首页要点、讨论引擎仓库链接）
@@ -409,6 +410,7 @@ test/                  node:test 测试
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.6.1 | 2026-10-01 | 修改密码需输入两遍新密码，且不得与当前密码相同（浏览器即时提示，服务端校验并记录失败原因）；管理员用户名可在 `deploy.env` 中设置 `ADMIN_USER`，每次部署校验格式并同步到服务器；`reset-password` 同时显示当前用户名 |
 | v1.6.0 | 2026-10-01 | 报告页顶部通栏；修复目录吸附失效，新增目录宽度调整、收起与恢复、章节折叠和宽幅阅读；布局切换保留当前阅读位置；目录抽屉支持焦点循环与 Escape 关闭；收紧章节间距与序号列，仅对溢出表格显示滚动提示 |
 | v1.5.7 | 2026-10-01 | 新增 GitHub Actions 手动部署工作流：ARM64 托管运行器原生构建，复用 `deploy.sh` 的测试、备份、健康检查与自动回滚；部署配置与专用部署密钥存放在仓库 Secrets，严格校验服务器指纹；Actions 固定到提交 SHA |
 | v1.5.6 | 2026-10-01 | 首页分组与平铺改为 SQLite 分页，修复超过 2,000 篇报告时的截断与旧主报告选错；分组信息和成员数量批量查询，只加载当前页报告详情；页码归一并限制在有效页数内，同日期排序保持稳定；后台分组编辑页完整列出本组之外的候选报告，仅加载下拉框所需字段；测试命令兼容 Node.js 24，补充大规模分页与候选报告回归测试 |

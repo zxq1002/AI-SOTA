@@ -10,7 +10,7 @@ import { readFileSync, readdirSync, statSync, existsSync, createReadStream } fro
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createStore, UserError, normTags, normCategory, REPORT_PASSWORD_MIN } from './services/store.js';
+import { createStore, UserError, normTags, normCategory, REPORT_PASSWORD_MIN, ADMIN_PASSWORD_MIN } from './services/store.js';
 import {
   createSigner, createRateLimiter, createThrottle, clientKey, safeEqual, verifyPassword, hashPassword, needsRehash, sha256,
   newTotpSecret, verifyTotp, totpUri,
@@ -845,6 +845,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
       let dbSize = '内存数据库';
       if (existsSync(config.dbPath)) dbSize = `${(statSync(config.dbPath).size / 1024 / 1024).toFixed(2)} MB`;
       return sendHtml(reply, adm.settingsPage({
+        adminUser: config.adminUser,
         backup: store.backupStatus(config.backupDir),
         security: {
           totp: !!totpSecret(), sessions: store.listSessions(), currentHash: sha256(req.admin.sid),
@@ -859,10 +860,13 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
       const b = req.body || {};
       // 失败也留痕，便于排查“提示与实际不符”一类问题
       const reject = (msg) => { store.audit(actor(req), 'password.change.fail', req.ip, { reason: msg }); throw new UserError(msg); };
+      const next = String(b.next || '');
       if (!checkAdminPassword(config.adminUser, String(b.current || ''))) reject('当前密码不正确');
-      if (String(b.next || '').length < 10) reject('新密码至少 10 个字符');
-      if (String(b.next).length > 256) reject('新密码过长');
-      db.setMeta('admin_password_hash', hashPassword(String(b.next)));
+      if (next.length < ADMIN_PASSWORD_MIN) reject(`新密码至少 ${ADMIN_PASSWORD_MIN} 个字符`);
+      if (next.length > 256) reject('新密码过长');
+      if (next !== String(b.confirm || '')) reject('两次输入的新密码不一致');
+      if (next === String(b.current || '')) reject('新密码不能与当前密码相同');
+      db.setMeta('admin_password_hash', hashPassword(next));
       const n = store.deleteAllSessions(req.admin.sid);
       store.audit(actor(req), 'password.change', req.ip, { revokedSessions: n });
       setFlash(reply, 'ok', `密码已修改，其他 ${n} 个会话已退出`);

@@ -106,4 +106,15 @@
     document.querySelectorAll('[data-new-only]').forEach(function (el) { el.hidden = !isNew; });
   }
   if (target) { target.addEventListener('change', syncTarget); syncTarget(); }
+
+  // 确认输入：与 data-match 指向的输入框不一致时阻止提交（服务端同样校验）
+  document.querySelectorAll('input[data-match]').forEach(function (confirm) {
+    var source = document.getElementById(confirm.getAttribute('data-match'));
+    if (!source) return;
+    function check() {
+      confirm.setCustomValidity(confirm.value && confirm.value !== source.value ? (confirm.getAttribute('data-match-msg') || '两次输入不一致') : '');
+    }
+    confirm.addEventListener('input', check);
+    source.addEventListener('input', check);
+  });
 })();

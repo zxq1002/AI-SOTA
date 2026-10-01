@@ -1,12 +1,12 @@
 // 运维命令：node src/tasks.js <命令>
 //   backup                 立即备份数据库，输出备份文件路径
-//   reset-password <密码>  重置管理员密码（忘记密码时使用），并使所有会话失效
+//   reset-password <密码>  重置管理员密码（忘记密码时使用），并使所有会话失效；同时输出当前用户名
 //   disable-2fa            停用两步验证（验证器丢失时使用），并使所有会话失效
 //   revoke-sessions        使所有后台会话失效
 //   rerender               按当前渲染规则重渲染全部版本
 import { config } from './config.js';
 import { openDb } from './db.js';
-import { createStore } from './services/store.js';
+import { createStore, ADMIN_PASSWORD_MIN } from './services/store.js';
 import { hashPassword } from './lib/auth.js';
 
 // 生成的备份等文件仅属主可读写
@@ -20,11 +20,12 @@ try {
   if (cmd === 'backup') {
     console.log(store.backup(config.backupDir));
   } else if (cmd === 'reset-password') {
-    if (!arg || arg.length < 10) throw new Error('新密码至少 10 个字符');
+    if (!arg || arg.length < ADMIN_PASSWORD_MIN) throw new Error(`新密码至少 ${ADMIN_PASSWORD_MIN} 个字符`);
     db.setMeta('admin_password_hash', hashPassword(arg));
     const n = store.deleteAllSessions();
     store.audit('cli', 'password.change', '', { revokedSessions: n });
     console.log(`管理员密码已重置，${n} 个会话已失效`);
+    console.log(`管理员用户名：${config.adminUser}`);
   } else if (cmd === 'disable-2fa') {
     db.setMeta('totp_secret', '');
     const n = store.deleteAllSessions();
