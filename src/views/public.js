@@ -240,6 +240,20 @@ ${showHero ? hero : ''}
   return layout({ title: q ? `搜索：${q}` : cat ? catName(cat) : '', body, isAdmin, assetVer, noindex: !!(q || tag), nav: 'reports' });
 }
 
+// 一级章节保持可见，子章节可折叠；无脚本时仍可使用完整目录。
+function reportToc(toc) {
+  const groups = [];
+  for (const t of toc) {
+    if (t.level === 1 || !groups.length) groups.push({ heading: t, children: [] });
+    else groups.at(-1).children.push(t);
+  }
+  return html`<ol class="toc">${groups.map(({ heading: t, children }) => html`<li class="toc-group l${t.level}">
+    <div class="toc-row"><a href="#${t.id}" data-toc-link>${t.text}</a>
+      ${children.length ? html`<button type="button" class="toc-branch" data-toc-branch aria-expanded="true" aria-label="展开或收起：${t.text}" hidden>⌄</button>` : ''}</div>
+    ${children.length ? html`<ol class="toc-children">${children.map((c) => html`<li class="l${c.level}"><a href="#${c.id}" data-toc-link>${c.text}</a></li>`)}</ol>` : ''}
+  </li>`)}</ol>`;
+}
+
 export function reportPage({ report, version, versions, isAdmin, isHistory, canDownload, assetVer, group = null, members = [], primaryId = null }) {
   const toc = JSON.parse(version.toc || '[]');
   const base = `/r/${encodeURIComponent(report.slug)}`;
@@ -281,7 +295,7 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
   const body = html`
 <div class="doc-band">
   ${isD ? html`<div class="band-art" aria-hidden="true">${dial({ size: 460, id: 'band-dial' })}</div>` : ''}
-  <div class="doc-layout">
+  <div class="wrap doc-header-wrap">
     <header class="doc-head">
       <div class="crumbs">
         <a href="/">全部报告</a><span aria-hidden="true">/</span>
@@ -290,17 +304,12 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
       </div>
       <h1>${report.title}</h1>
       ${report.summary && !summaryAtStart(report.summary, version.content || '') ? html`<p class="doc-summary">${report.summary}</p>` : ''}
-      <dl class="spec">
+      <div class="doc-meta-row"><dl class="spec">
         <div><dt>文档版本</dt><dd class="ver">${version.label || `r${version.seq}`}</dd></div>
         <div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div>
         <div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div>
         <div><dt>篇幅</dt><dd>${version.words ? `${fmtWords(version.words)}，${readMinutes(version.words)}` : '—'}</dd></div>
       </dl>
-      <details class="doc-dates">
-        <summary>文档日期与站内更新时间</summary>
-        <dl><div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div><div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div></dl>
-      </details>
-      ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
       <div class="doc-actions">
         ${versions.length > 1 ? html`<label class="visually-hidden" for="ver-select">切换版本</label>
           <select id="ver-select" class="ver-select" data-version-select>
@@ -309,23 +318,34 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
         ${canDownload ? html`<a class="btn" href="${isHistory ? `${base}/v/${version.seq}/raw.md` : `${base}/raw.md`}" download>${icons.download} 下载 Markdown</a>` : ''}
         ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
       </div>
+      </div>
+      <details class="doc-dates">
+        <summary>文档日期与站内更新时间</summary>
+        <dl><div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div><div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div></dl>
+      </details>
+      ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
+      <div class="reading-tools" hidden>
+        ${toc.length ? html`<button type="button" class="btn" data-toc-toggle aria-controls="toc-panel" aria-expanded="true">收起目录</button>` : ''}
+        <button type="button" class="btn" data-reading-wide aria-pressed="false">切换宽幅阅读</button>
+      </div>
       ${statusNote}${privateNote}${historyNote}
       ${groupNav}
     </header>
   </div>
 </div>
 
-<div class="doc-layout">
-  <aside class="toc-panel" id="toc-panel" aria-label="目录">
+<div class="doc-layout ${toc.length ? '' : 'no-toc'}" data-reading-layout>
+  ${toc.length ? html`<aside class="toc-panel" id="toc-panel" aria-label="目录">
     <div class="toc-inner">
       <button type="button" class="icon-btn toc-close" data-toc-close aria-label="关闭目录">${icons.close}</button>
-      ${toc.length ? html`<p class="toc-title">目录<span data-read-pct>0%</span></p>
+      <div class="toc-title">目录<span data-read-pct>0%</span></div>
+      <div class="toc-tools" hidden><button type="button" data-toc-all aria-pressed="false">展开全部</button><button type="button" data-toc-reset>恢复宽度</button><button type="button" data-toc-hide>收起目录</button><button type="button" data-reading-wide aria-pressed="false">切换宽幅阅读</button></div>
       <div class="toc-meter" aria-hidden="true"><i data-read-bar></i></div>
-      <ol class="toc">
-        ${toc.map((t) => html`<li class="l${t.level}"><a href="#${t.id}" data-toc-link>${t.text}</a></li>`)}
-      </ol>` : html`<p class="toc-title">本文没有章节标题</p>`}
+      <div class="toc-scroll">${reportToc(toc)}</div>
+      <p class="toc-scroll-hint" data-toc-overflow hidden>目录可上下滚动</p>
     </div>
-  </aside>
+    <div class="toc-resize" data-toc-resize role="separator" aria-label="调整目录宽度，方向键调整，Home 恢复默认" aria-orientation="vertical" aria-valuemin="200" aria-valuemax="360" aria-valuenow="250" tabindex="0" hidden></div>
+  </aside>` : ''}
   <div class="scrim" data-scrim hidden></div>
 
   <article class="doc-main">
