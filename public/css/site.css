@@ -639,7 +639,8 @@ body.is-doc #main { scroll-margin-top: var(--reading-top, 80px); }
 .doc-head { position: relative; padding: 30px 0 24px; }
 .doc-head h1 { max-width: 64rem; }
 .doc-head .group-nav { max-width: none; }
-.doc-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 24px; margin-top: 18px; }
+.doc-info-row { margin-top: 18px; }
+.doc-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 24px; }
 .doc-meta-row .spec { margin-top: 0; }
 .doc-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; margin-top: 12px; }
 .reading-tools, .doc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -672,6 +673,15 @@ body.is-doc #main { scroll-margin-top: var(--reading-top, 80px); }
 .spec dd.ver { font-family: var(--font-latin); font-weight: 400; font-size: 1.55rem; line-height: 1; color: var(--accent); margin-top: 2px; }
 .doc-head .meta { margin-top: 16px; }
 .ver-select { height: 36px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--surface); padding: 0 12px; font-size: var(--fs-sm); box-shadow: var(--shadow-sm); }
+@media (min-width: 1200px) {
+  .doc-info-row { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); align-items: center; column-gap: 24px; }
+  .doc-meta-row { display: contents; }
+  .doc-meta-row .spec { grid-area: 1 / 1; }
+  .doc-meta-row .ver-select { grid-area: 2 / 1; justify-self: start; max-width: 100%; margin-top: 12px; }
+  .doc-toolbar { grid-area: 1 / 2; justify-self: end; justify-content: flex-end; gap: 12px 16px; margin-top: 0; }
+  .doc-toolbar .doc-actions { margin-left: 0; }
+  .doc-info-row > .meta, .doc-info-row > .doc-dates { grid-column: 1 / -1; }
+}
 @media (max-width: 640px) {
   .doc-head { padding: 20px 0 14px; }
   .doc-head h1 { margin-top: 12px; }
@@ -688,7 +698,8 @@ body.is-doc #main { scroll-margin-top: var(--reading-top, 80px); }
   .doc-dates dl div { display: flex; gap: 5px; }
   .doc-dates dd { margin: 0; color: var(--ink-2); }
   .doc-head .meta { margin-top: 10px; }
-  .doc-meta-row { margin-top: 14px; gap: 10px; }
+  .doc-info-row { margin-top: 14px; }
+  .doc-meta-row { gap: 10px; }
   .doc-toolbar .doc-actions { margin-left: 0; width: 100%; }
   .group-nav { margin-top: 14px; padding-top: 12px; }
   .doc-band .band-art { width: 300px; right: -120px; top: -60px; opacity: .35; }

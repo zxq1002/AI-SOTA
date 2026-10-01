@@ -304,6 +304,7 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
       </div>
       <h1>${report.title}</h1>
       ${report.summary && !summaryAtStart(report.summary, version.content || '') ? html`<p class="doc-summary">${report.summary}</p>` : ''}
+      <div class="doc-info-row">
       <div class="doc-meta-row"><dl class="spec">
         <div><dt>文档版本</dt><dd class="ver">${version.label || `r${version.seq}`}</dd></div>
         <div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div>
@@ -329,6 +330,7 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
           ${canDownload ? html`<a class="btn" href="${isHistory ? `${base}/v/${version.seq}/raw.md` : `${base}/raw.md`}" download>${icons.download} 下载 Markdown</a>` : ''}
           ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
         </div>` : ''}
+      </div>
       </div>
       ${statusNote}${privateNote}${historyNote}
       ${groupNav}
