@@ -74,6 +74,7 @@ flowchart LR
 
 - **应用**：Fastify 5；页面在服务端用模板渲染，前端只有少量原生 JavaScript，不依赖外部 CDN（Mermaid 随镜像分发，只在含图表的页面按需加载）。
 - **存储**：单个 SQLite 文件，WAL 模式；报告、版本、规则、审计记录都在其中。备份使用 `VACUUM INTO` 生成一致性快照。
+- **列表查询**：首页分组与平铺均在 SQLite 中分页，不截断报告总量；分组模式先在完整筛选结果中选择主报告，再读取当前页及其关联成员。分组信息与可见成员数量批量查询，查询次数不随分组数量增长；同日期报告按 ID 保持稳定顺序，异常页码会归一并限制在有效页数内。
 - **渲染缓存**：版本入库时即渲染为 HTML 并缓存；渲染规则升级后，服务启动时会自动重渲染旧版本。
 
 ### 3.1 发布流程
@@ -332,7 +333,7 @@ flowchart LR
 npm install                      # 同时把 mermaid 打包文件拷贝到 public/vendor
 ADMIN_PASSWORD=dev-password SESSION_SECRET=dev PUBLISH_TOKEN=dev-token npm run dev
 # 前台 http://localhost:3000，后台 http://localhost:3000/admin
-npm test                         # 45 项测试（含 15 项安全测试）：元数据与标签、脱敏规则、渲染安全、发布与权限流程、默认规则升级、报告类型、关联分组、备份保留策略
+npm test                         # 元数据与标签、脱敏规则、渲染安全、发布与权限流程、报告类型、关联分组与分页、备份保留策略
 ```
 
 目录结构：

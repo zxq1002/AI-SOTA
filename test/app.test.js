@@ -454,3 +454,15 @@ test('报告页摘要：出现在长表格之后时仍作为导读显示；讨�
   assert.ok(badge.includes(bulb), '报告页分类标记使用分类图标');
   await adminPost('/admin/categories/discussion', { name: '讨论组共识', description: 'd', style: 'consensus', sort: '10', icon: 'consensus' });
 });
+
+test('首页与后台列表接受小数、无穷大及超大页码，不返回数据库错误', async () => {
+  for (const page of ['1.5', 'Infinity', '1e309', '-2', '999999999999999999999']) {
+    for (const view of ['group', 'flat']) {
+      const res = await app.inject(`/?view=${view}&page=${page}`);
+      assert.equal(res.statusCode, 200, `首页 ${view} / ${page}`);
+      assert.ok(res.body.includes('class="entry'), '无效或越界页码回退后仍显示报告');
+    }
+    const admin = await adminGet(`/admin?page=${page}`);
+    assert.equal(admin.statusCode, 200, `后台 / ${page}`);
+  }
+});
