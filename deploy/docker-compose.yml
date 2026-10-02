@@ -1,5 +1,5 @@
 # 由 deploy.sh 上传到服务器部署目录；镜像通过 docker save/load 传输，不依赖镜像仓库
-# 安全加固：只读根文件系统、去掉全部 Linux 能力、禁止提权、限制资源；应用端口不对外暴露，只经 Caddy 访问
+# 安全加固：只读根文件系统、去掉全部 Linux 能力、禁止提权、限制资源；应用端口不对外暴露，只经 Caddy 访问（另绑定本机回环端口供执行器使用）
 services:
   app:
     image: ai-report-site:latest
@@ -16,6 +16,9 @@ services:
       - ./data:/data
     expose:
       - "3000"
+    # 仅绑定本机回环：供宿主机上的讨论执行器调用内部接口（/internal/，需令牌；Caddy 对外屏蔽）
+    ports:
+      - "127.0.0.1:3080:3000"
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777

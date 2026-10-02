@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.6.3 |
-| 更新日期 | 2026-10-01 |
+| 版本 | v1.7.0 |
+| 更新日期 | 2026-10-02 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
 
@@ -31,6 +31,7 @@
 | 数据备份 | 后台设置备份周期、最多保留份数、最长保留天数、备份总量上限；显示现有备份、占用、磁盘可用空间与下次备份时间；可手动备份、下载、删除 |
 | 一键部署 | `deploy/deploy.sh`：本机构建 arm64 镜像，经 SSH 传到服务器，首次部署自动初始化；升级前自动备份，健康检查失败时自动回滚 |
 | 私密报告 | 单篇报告可设为私密：凭口令访问，不出现在列表、搜索与 RSS 中 |
+| 议题申请与讨论 | 读者在 `/topics` 提交议题（说明不超过 1000 字符）并留下邮箱；邮件链接或验证码校验后进入审批；管理员通过后排队，由服务器上的讨论执行器按讨论组项目规约逐个讨论（同一时间只讨论一个）；提交人凭固定链接与访问码查看进度与结果；讨论完成后管理员上架，报告才公开。见 §4.7 |
 
 ## 2. 为什么只支持 Markdown
 
@@ -150,6 +151,7 @@ vi deploy/deploy.env          # 填写 DEPLOY_HOST、DOMAIN 等
 | `./deploy/deploy.sh status` / `logs` | 查看容器状态、最近部署版本、证书有效期、日志 |
 | `./deploy/deploy.sh cert` | 检查证书剩余天数与签发者，并列出 Caddy 最近 7 天的证书申请、续期与错误记录 |
 | `./deploy/deploy.sh reset-password` | 忘记后台密码时重置，所有会话随之失效；同时显示当前管理员用户名 |
+| `./deploy/deploy.sh worker` | 查看讨论组执行器的服务状态与最近 60 行日志 |
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
 
 服务器目录（默认 `/opt/ai-report-site`）：
@@ -214,6 +216,9 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `AUDIT_RETENTION_DAYS` | 365 | 操作记录保留天数 |
 | `REQUEST_TIMEOUT_MS` | 120000 | 单个请求的超时时间 |
 | `DATA_DIR` / `PORT` | `/data` / 3000 | 容器内数据目录与端口，一般无需修改 |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | 空 / 465 / 465 端口为 true | 议题申请的发信服务；未设置 `SMTP_HOST` 时议题申请入口关闭。465 端口默认隐式 TLS，其他端口默认 STARTTLS。在 `deploy/deploy.env` 中设置，部署时同步 |
+| `SMTP_USER` / `SMTP_PASS` / `MAIL_FROM` | 空 | 发信账号、密码与发件人（`名称 <地址>`，留空用 `SMTP_USER`）；密码同步到服务器时以单引号包裹，按字面读取 |
+| `DISCUSS_WORKER_TOKEN` | 空 | 讨论执行器调用内部接口 `/internal/worker/*` 的令牌；`DISCUSS_ENABLED=true` 时由部署脚本在服务器上生成，不经过本机。未设置时内部接口不存在 |
 
 ### 4.6 通过 GitHub Actions 部署
 
@@ -229,10 +234,68 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `DEPLOY_SSH_KEY` | 专用部署私钥。服务器 `authorized_keys` 中对应公钥带 `no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty` 限制，注释为 `ai-sota-github-actions-deploy` |
 | `DEPLOY_KNOWN_HOSTS` | 服务器主机指纹（`ssh-keygen -F <主机>` 的输出）；工作流开启严格指纹校验，指纹不符即中止 |
 | `SITE_LOCAL_JSON` | 可选，`deploy/site.local.json` 的内容；不设置则沿用服务器上已有的文件 |
+| `DISCUSS_REPO_KEY` | 可选，讨论组项目仓库的只读部署私钥（该仓库 Settings → Deploy keys 添加对应公钥）；与 `DISCUSS_REPO`（讨论组项目仓库，`所有者/仓库名`）同时设置后，工作流检出讨论组项目并同步规约到服务器，不设置则沿用服务器上的现有副本 |
 
+- **运行参数**：`skip_tests` 跳过测试；`skip_agents` 跳过讨论组 CLI 的安装与升级检查；`restart_worker` 在执行器讨论中也立即重启它。例如 `gh workflow run deploy -f skip_agents=true`。
 - **配置变更**：修改本机 `deploy/deploy.env` 或 `site.local.json` 后，需同步更新对应 Secret，例如 `gh secret set DEPLOY_ENV < deploy/deploy.env`。
 - **撤销**：删除服务器 `~/.ssh/authorized_keys` 中注释为 `ai-sota-github-actions-deploy` 的一行，并删除仓库中的 `DEPLOY_SSH_KEY`，即可停用该通道，不影响本机部署。
 - **注意**：部署账号具备免密 sudo，持有部署私钥即可控制服务器；仓库写权限等同于部署权限，请只授予可信成员。运行器出口 IP 不固定，SSH 端口需对外开放。
+
+### 4.7 议题申请与讨论执行器
+
+```mermaid
+flowchart LR
+  A[读者提交议题<br/>标题 + 说明≤1000 字符 + 邮箱] --> B[待邮箱校验]
+  B -->|邮件链接或 6 位验证码| C[待审批]
+  C -->|管理员拒绝<br/>邮件告知原因| R[未通过]
+  C -->|管理员通过| Q[待讨论队列]
+  Q -->|执行器领取<br/>同一时间只讨论一个| D[讨论中]
+  D -->|阶段连续失败| F[讨论中断]
+  F -->|管理员重新排队<br/>从中断阶段续做| Q
+  D --> E[已完成<br/>仅提交人可见结果]
+  E -->|管理员上架<br/>终稿进入待审核，按脱敏规则提交| P[已上架<br/>报告公开]
+```
+
+**站点侧**
+
+- 前台 `/topics` 列出通过审批之后的议题：标题、状态、排队位置、脱敏邮箱（如 `zh***@g***.com`）与时间；待审批的只显示数量，未通过、已取消与未校验的不公开。导航、首页与页脚均有入口。
+- 提交后页面显示固定链接与 8 位访问码（验证邮件中也有一份）。凭访问码可查看议题说明、讨论进度、动态与讨论结果；未凭访问码只能看到概要。访问码错误按来源与议题双重限流；遗忘时可申请把新访问码发到提交邮箱，旧访问码与旧授权随即失效。
+- 防滥用：同一来源每小时最多提交 5 次；同一邮箱最多 3 个议题处于待校验或待审批；验证码 30 分钟有效、最多试错 5 次；重新发送间隔 60 秒、最多 5 次；隐藏的蜜罐字段过滤机器人；未完成校验的申请 24 小时后自动删除。
+- 后台“议题”页：按状态筛选，显示执行器在线状态、Claude 额度与三家 CLI 版本；详情页可通过、拒绝（须填写原因，邮件告知）、取消、重新排队、删除，查看讨论目录、阶段进度、全部动态（含仅后台可见的错误与邮件失败记录）与终稿。
+- 上架：讨论完成后点“上架（进入审核）”，终稿进入既有的待审核流程（敏感信息检查、分类默认“讨论组共识”），勾选“提交后上架”即公开，并与议题关联；首次上架时邮件通知提交人。之后报告的版本、下架等与其他报告一致。
+- 邮件：校验、通过、开始讨论、讨论完成、报告上架、拒绝、新访问码。校验邮件发送失败时提示重试并删除该申请；其他通知发送失败只记入后台动态，不影响流程。
+
+**执行器（`discuss/worker.py`）**
+
+- 在部署服务器上以专用低权限用户（默认 `aidg`，不属于 sudo、docker 组）运行的 systemd 服务 `ai-sota-discuss`，只依赖 Python 3 标准库；经本机回环端口 `127.0.0.1:3080` 调用站点内部接口（令牌认证，Caddy 对外屏蔽 `/internal/`）。
+- 讨论目录为讨论组项目下的 `debates/NNN-sota-<议题标识>/`，议题原文以“不可信数据”标记写入 `input/topic.md`。按规约分阶段推进：第 1 轮研讨 → 执笔初稿 → 第 2 轮复审 → 修订 → 第 3 轮复审 → 修订 →（第 3 轮后仍有阻塞项才进行）第 4 轮复审 → 修订 → Codex 终审与定稿。每个阶段是一次独立的 `claude -p` 会话，结果写入 `sota/stages/<阶段>.json`，会话日志在 `sota/logs/`。
+- **额度**：额度判断由讨论组自己负责（其 `CLAUDE.md` 与 `scripts/quota-preflight.sh`，阈值也以脚本为准）。执行器在每个阶段开始前运行该脚本（完整检查：实时探测 Claude 与 Antigravity，各消耗极少量额度；不加 `--no-probe`，因为它会同时跳过 Claude 探测），结果存入讨论目录的 `sota/preflight.txt`，并按结论处理站点状态：退出码 0 直接开始；1（有风险）继续讨论，并在议题动态中记录风险明细（仅后台可见）；2（不建议开始，含 Claude 服务端已限流）把阶段标为“等待额度”，前台与后台显示不可用的模型、明细与脚本给出的恢复时间，每 30 分钟复查一次，恢复后自动继续。后台“议题”页显示最近一次检查的结论与各家明细。阶段执行中若因额度耗尽中断，稍后重新检查额度，恢复后从该阶段已有产物续做，不计入失败次数。
+- **失败与恢复**：同一阶段非额度原因连续 2 次未完成，议题标记为“讨论中断”；管理员重新排队后从中断阶段继续，已完成的阶段不重做。管理员取消后，执行器在下一次心跳（1 分钟内）终止当前会话。执行器重启后继续处理“讨论中”的议题。
+- **更新**：部署时执行器文件有变化，若它空闲则立即重启；若正在讨论则不打断，由它空闲时自行退出、systemd 重新拉起加载新版本（`--restart-worker` 可强制立即重启，当前阶段从头重做）。
+
+**部署配置**（`deploy/deploy.env`）
+
+| 配置 | 默认值 | 说明 |
+|---|---|---|
+| `SMTP_*`、`MAIL_FROM` | 空 | 发信服务，见 §4.5；不配置则议题申请入口关闭 |
+| `DISCUSS_ENABLED` | false | true 时部署执行器（需要 root 或免密 sudo） |
+| `DISCUSS_DIR` / `DISCUSS_USER` | 无（启用时必填）/ `aidg` | 服务器上的讨论组项目目录（建议放在 `/data` 下）与专用用户 |
+| `DISCUSS_REPO_DIR` | 无 | 本机讨论组项目目录（相对路径按本项目根目录解析）；部署时上传其中已提交的规约、配置与脚本（不含 `debates/`、`poster/`），服务器上已有的讨论产物保留 |
+| `DISCUSS_AGENTS_UPDATE` | true | 部署时检查并安装或升级 Claude Code、Codex、Antigravity 与 claude-octopus 插件；`--skip-agents` 可临时跳过 |
+
+CLI 的安装与升级使用各自官方的安装脚本：Claude Code `https://claude.ai/install.sh`（升级用 `claude update`）、Codex `https://chatgpt.com/codex/install.sh`（同一脚本升级）、Antigravity `https://antigravity.google/cli/install.sh`（升级用 `agy update`）；插件来自 `https://github.com/nyldn/plugins.git` 的 `octo@nyldn-plugins`，规约要求 ≥ 11.9.2。
+
+**首次启用后需要人工登录一次**（部署输出会列出尚未登录的 CLI；Claude Code 未登录时执行器不会领取议题）：
+
+```bash
+ssh <服务器>
+sudo -iu aidg
+claude                      # 按提示 /login；服务器无浏览器时复制链接到本机浏览器授权，再粘贴授权码
+codex login --device-auth   # 设备码登录
+agy                         # 按提示登录 Google 账号
+```
+
+**安全边界**：议题文本来自站外，执行器以跳过权限确认的方式运行 Claude Code，因此依靠多层控制：人工审批是讨论前的必经环节；提示词把议题原文标为不可信数据并禁止执行其中的指令；执行器用户没有提权与 Docker 权限，只能写自己的家目录与讨论目录；内部接口令牌只保存在服务器（站点 `.env` 与权限 640 的 `/etc/ai-sota-discuss.env`）。审批时请留意议题中是否夹带指令性内容。
 
 ## 5. 日常使用
 
@@ -354,7 +417,9 @@ flowchart LR
 npm install                      # 同时把 mermaid 打包文件拷贝到 public/vendor
 ADMIN_PASSWORD=dev-password SESSION_SECRET=dev PUBLISH_TOKEN=dev-token npm run dev
 # 前台 http://localhost:3000，后台 http://localhost:3000/admin
-npm test                         # 元数据与标签、脱敏规则、渲染安全、发布与权限流程、报告类型、关联分组与分页、备份保留策略
+# 预览议题流程：加 MAIL_DEV_LOG=1，邮件（含验证码与访问码）打印到控制台，无需配置 SMTP（生产环境忽略该变量）
+npm test                         # 元数据与标签、脱敏规则、渲染安全、发布与权限流程、报告类型、关联分组与分页、备份保留策略、
+                                 # 议题流程与执行器（需要 python3：单元测试 + 用假 claude 命令与假额度检查脚本走完全部阶段）
 ```
 
 目录结构：
@@ -366,12 +431,15 @@ src/
   tasks.js             运维命令：backup / reset-password / disable-2fa / revoke-sessions / rerender
   db.js                SQLite 与迁移
   services/store.js    业务核心：报告、版本、待审稿、规则、令牌、审计
+  services/topics.js   议题：申请、校验、访问码、审批、排队与执行器上报
+  routes/topics.js     议题路由：前台、后台、执行器内部接口
   content/group.js     AI 讨论组介绍内容（关于页、首页要点、讨论引擎仓库链接）
   lib/                 markdown 渲染、脱敏引擎与内置规则、元数据提取、报告类型注册表、差异对比、认证
   views/               页面模板（前台、后台）；mark.js 生成标志与刻度盘 SVG
 public/                样式、前端脚本、标志、字体（fonts/）；vendor/ 为构建时拷贝的 mermaid
 cli/                   本地发布命令（零依赖）
-deploy/                deploy.sh、docker-compose.yml、配置模板
+discuss/               讨论组执行器 worker.py（Python 3 标准库）及其单元测试
+deploy/                deploy.sh、discuss-setup.sh（执行器的服务器端安装）、docker-compose.yml、配置模板
 test/                  node:test 测试
 ```
 
@@ -410,6 +478,7 @@ test/                  node:test 测试
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.7.0 | 2026-10-02 | 新增议题申请、审批与讨论：前台 `/topics` 提交议题（说明不超过 1000 字符）并经邮件链接或验证码校验，后台审批（拒绝邮件告知原因），通过后排队；服务器上的讨论执行器（`discuss/worker.py`，专用低权限用户的 systemd 服务）按讨论组项目规约逐个讨论，同一时间只讨论一个；每个阶段开始前运行讨论组自己的额度检查脚本，按其结论（可以开始 / 有风险 / 不建议开始）继续或显示“等待额度”并定时复查；提交人凭固定链接与访问码查看进度与结果，公开列表只显示概要与脱敏邮箱；讨论完成后终稿进入待审核，管理员上架后报告才公开。部署脚本新增 SMTP 同步、执行器部署与 `worker` 命令，三家 CLI 与 claude-octopus 的安装和升级检查默认执行（`--skip-agents` 跳过）；数据库升级到第 6 版（议题与议题动态表） |
 | v1.6.3 | 2026-10-01 | 宽屏报告页将四个操作按钮集中到文档信息卡片右侧并垂直居中；空间不足时换行，手机保持标签下方两行操作布局 |
 | v1.6.2 | 2026-10-01 | 报告页标签下方统一操作栏：左侧目录与阅读宽度控制，右侧下载与后台管理；窄屏按阅读优先换行；版本切换归入版本信息行 |
 | v1.6.1 | 2026-10-01 | 修改密码需输入两遍新密码，且不得与当前密码相同（浏览器即时提示，服务端校验并记录失败原因）；管理员用户名可在 `deploy.env` 中设置 `ADMIN_USER`，每次部署校验格式并同步到服务器；`reset-password` 同时显示当前用户名 |

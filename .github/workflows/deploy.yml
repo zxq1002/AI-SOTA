@@ -4,6 +4,9 @@
 #   DEPLOY_SSH_KEY     专用部署私钥（服务器 authorized_keys 中对应公钥）
 #   DEPLOY_KNOWN_HOSTS 服务器主机指纹（ssh-keygen -F <主机> 的输出），防止中间人
 #   SITE_LOCAL_JSON    可选，deploy/site.local.json 的内容（机构名等敏感词规则）；不设置则沿用服务器上已有的
+#   DISCUSS_REPO       可选，讨论组项目仓库（所有者/仓库名）
+#   DISCUSS_REPO_KEY   可选，讨论组项目仓库的只读部署私钥（Deploy keys）；与 DISCUSS_REPO 同时设置时同步讨论组规约到服务器，
+#                      不设置则沿用服务器上的现有副本（仅在 DEPLOY_ENV 中 DISCUSS_ENABLED=true 时有意义）
 name: deploy
 
 on:
@@ -11,6 +14,14 @@ on:
     inputs:
       skip_tests:
         description: 跳过测试（仅在紧急回滚性质的部署时使用）
+        type: boolean
+        default: false
+      skip_agents:
+        description: 跳过讨论组 CLI 的安装与升级检查
+        type: boolean
+        default: false
+      restart_worker:
+        description: 执行器正在讨论时也立即重启（当前阶段从头重做）
         type: boolean
         default: false
 
@@ -25,10 +36,22 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    # 讨论组 CLI 的安装与升级需要额外时间
+    timeout-minutes: 45
+    env:
+      HAS_DISCUSS_KEY: ${{ secrets.DISCUSS_REPO_KEY != '' && secrets.DISCUSS_REPO != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - name: 检出讨论组项目
+        if: env.HAS_DISCUSS_KEY == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.DISCUSS_REPO }}
+          ssh-key: ${{ secrets.DISCUSS_REPO_KEY }}
+          path: _discuss/repo
           persist-credentials: false
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -61,8 +84,15 @@ jobs:
       - name: 部署
         env:
           SKIP_TESTS: ${{ inputs.skip_tests }}
+          SKIP_AGENTS: ${{ inputs.skip_agents }}
+          RESTART_WORKER: ${{ inputs.restart_worker }}
         run: |
-          if [ "$SKIP_TESTS" = "true" ]; then ./deploy/deploy.sh --yes --skip-tests; else ./deploy/deploy.sh --yes; fi
+          args=(--yes)
+          [ "$SKIP_TESTS" = "true" ] && args+=(--skip-tests)
+          [ "$SKIP_AGENTS" = "true" ] && args+=(--skip-agents)
+          [ "$RESTART_WORKER" = "true" ] && args+=(--restart-worker)
+          [ "$HAS_DISCUSS_KEY" = "true" ] && args+=(--discuss-repo "$GITHUB_WORKSPACE/_discuss/repo")
+          ./deploy/deploy.sh "${args[@]}"
 
       - name: 清理凭据
         if: always()

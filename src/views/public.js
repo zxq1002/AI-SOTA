@@ -147,6 +147,7 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
         </dl>` : ''}
         <div class="hero-actions">
           <a class="btn primary lg" href="#reports">浏览报告</a>
+          <a class="btn lg" href="/topics">提交讨论议题</a>
           <a class="btn lg" href="/about">了解 AI 讨论组</a>
         </div>
       </div>

@@ -1,0 +1,291 @@
+// 讨论议题：申请 → 邮箱校验 → 管理员审批 → 排队 → 讨论（宿主机执行器）→ 完成 → 上架
+// 同一时间只允许一个议题处于讨论中：执行器领取任务时在事务内判断
+import { randomBytes, randomInt } from 'node:crypto';
+import { now } from '../db.js';
+import { UserError } from './store.js';
+import { sha256, hashPassword, verifyPassword } from '../lib/auth.js';
+import { normEmail } from '../lib/mailer.js';
+
+export const TOPIC_TITLE_MAX = 80;
+export const TOPIC_BODY_MAX = 1000;
+export const TOPIC_STATUS = {
+  unverified: '待邮箱校验', pending: '待审批', rejected: '未通过', queued: '待讨论', discussing: '讨论中',
+  completed: '已完成', failed: '讨论中断', cancelled: '已取消',
+};
+// 前台列表公开的状态：通过审批之后的议题（标题已经管理员审核）
+export const PUBLIC_STATUSES = ['queued', 'discussing', 'completed', 'failed'];
+
+const VERIFY_TTL_MIN = 30;          // 验证码与验证链接有效期
+const VERIFY_MAX_ATTEMPTS = 5;      // 单个验证码允许的错误次数
+const VERIFY_MAX_SENDS = 5;         // 单个议题最多发送验证邮件次数
+const VERIFY_RESEND_GAP_SEC = 60;   // 两次发送的最小间隔
+const PENDING_PER_EMAIL = 3;        // 同一邮箱同时处于待校验或待审批的议题上限
+const UNVERIFIED_TTL_HOURS = 24;    // 未完成校验的申请保留时长
+
+// 访问码：8 位，去掉易混淆字符，显示为 XXXX-XXXX
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+export function newAccessCode() {
+  let s = '';
+  for (let i = 0; i < 8; i++) s += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+  return `${s.slice(0, 4)}-${s.slice(4)}`;
+}
+const normAccess = (code) => String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
+const newVerifyCode = () => String(randomInt(0, 1000000)).padStart(6, '0');
+const codeHash = (publicId, code) => sha256(`topic-verify:${publicId}:${String(code || '').replace(/\D/g, '')}`);
+
+// 标题与正文：去掉控制字符，正文保留换行
+function cleanText(v, max, { multiline = false } = {}) {
+  let s = String(v ?? '').replace(/\r\n?/g, '\n');
+  s = multiline ? s.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '') : s.replace(/[\u0000-\u001f\u007f]/g, ' ');
+  s = s.trim();
+  return { text: s, tooLong: [...s].length > max };
+}
+
+export function createTopicStore(db, { audit }) {
+  const get = (id) => db.get('SELECT * FROM topics WHERE id = :id', { id: Number(id) || 0 }) || null;
+  const getByPublicId = (pid) => db.get('SELECT * FROM topics WHERE public_id = :pid', { pid: String(pid || '').slice(0, 40) }) || null;
+
+  function event(topicId, { kind, stage = null, message, internal = false }) {
+    db.run('INSERT INTO topic_events(topic_id, at, kind, stage, message, internal) VALUES(:id, :at, :kind, :stage, :message, :internal)', {
+      id: topicId, at: now(), kind, stage: stage ? String(stage).slice(0, 40) : null, message: String(message || '').slice(0, 2000), internal: internal ? 1 : 0,
+    });
+  }
+
+  function events(topicId, { includeInternal = false } = {}) {
+    return db.all(`SELECT * FROM topic_events WHERE topic_id = :id ${includeInternal ? '' : 'AND internal = 0'} ORDER BY id`, { id: topicId });
+  }
+
+  // 状态迁移：from 为允许的当前状态；不满足时报错，避免并发操作把议题推到错误状态
+  function transition(id, from, to, patch = {}, message = null) {
+    const t = get(id);
+    if (!t) throw new UserError('议题不存在', 404);
+    if (!from.includes(t.status)) throw new UserError(`议题当前状态为“${TOPIC_STATUS[t.status]}”，不能执行该操作`, 409);
+    const sets = ['status = :to', 'updated_at = :t', ...Object.keys(patch).map((k) => `${k} = :${k}`)];
+    db.run(`UPDATE topics SET ${sets.join(', ')} WHERE id = :id AND status = :from`, { ...patch, to, t: now(), id: t.id, from: t.status });
+    event(t.id, { kind: 'status', message: message || `状态：${TOPIC_STATUS[t.status]} → ${TOPIC_STATUS[to]}` });
+    return get(t.id);
+  }
+
+  function freshVerify(publicId) {
+    const code = newVerifyCode();
+    const token = randomBytes(24).toString('base64url');
+    return {
+      code, token,
+      patch: {
+        verify_code_hash: codeHash(publicId, code), verify_token_hash: sha256(token), verify_attempts: 0,
+        verify_expires_at: new Date(Date.now() + VERIFY_TTL_MIN * 60000).toISOString(), verify_sent_at: now(),
+      },
+    };
+  }
+
+  /** 新建申请；返回明文访问码、验证码与验证链接令牌（只用于本次页面与邮件） */
+  function create({ title, body, email, ip }) {
+    const tt = cleanText(title, TOPIC_TITLE_MAX);
+    const bb = cleanText(body, TOPIC_BODY_MAX, { multiline: true });
+    const mail = normEmail(email);
+    if (!tt.text) throw new UserError('请填写议题标题');
+    if (tt.tooLong) throw new UserError(`议题标题不能超过 ${TOPIC_TITLE_MAX} 个字符`);
+    if (!bb.text) throw new UserError('请填写议题说明');
+    if (bb.tooLong) throw new UserError(`议题说明不能超过 ${TOPIC_BODY_MAX} 个字符`);
+    if (!mail) throw new UserError('请填写有效的电子邮箱');
+    const waiting = db.get("SELECT COUNT(*) AS n FROM topics WHERE email = :mail AND status IN ('unverified', 'pending')", { mail }).n;
+    if (waiting >= PENDING_PER_EMAIL) throw new UserError(`该邮箱已有 ${PENDING_PER_EMAIL} 个议题在等待校验或审批，请处理后再提交`, 429);
+    const publicId = randomBytes(9).toString('base64url');
+    const accessCode = newAccessCode();
+    const v = freshVerify(publicId);
+    const t = now();
+    const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, status, access_hash, verify_code_hash, verify_token_hash,
+        verify_expires_at, verify_sends, verify_sent_at, submit_ip, created_at, updated_at)
+      VALUES(:pid, :title, :body, :mail, 'unverified', :ah, :vch, :vth, :vexp, 1, :t, :ip, :t, :t)`, {
+      pid: publicId, title: tt.text, body: bb.text, mail, ah: hashPassword(normAccess(accessCode)),
+      vch: v.patch.verify_code_hash, vth: v.patch.verify_token_hash, vexp: v.patch.verify_expires_at, ip: ip || null, t,
+    }).lastInsertRowid);
+    event(id, { kind: 'status', message: '已提交申请，等待邮箱校验' });
+    return { topic: get(id), accessCode, verifyCode: v.code, verifyToken: v.token };
+  }
+
+  function markVerified(t, via) {
+    return transition(t.id, ['unverified'], 'pending', {
+      verified_at: now(), verify_code_hash: null, verify_token_hash: null, verify_expires_at: null,
+    }, `邮箱已校验（${via}），等待管理员审批`);
+  }
+
+  function verifyByCode(publicId, code) {
+    const t = getByPublicId(publicId);
+    if (!t) throw new UserError('议题不存在', 404);
+    if (t.status !== 'unverified') return { topic: t, already: true };
+    if (!t.verify_expires_at || t.verify_expires_at < now()) throw new UserError('验证码已过期，请重新发送验证邮件', 410);
+    if (t.verify_attempts >= VERIFY_MAX_ATTEMPTS) throw new UserError('验证码错误次数过多，请重新发送验证邮件', 429);
+    if (codeHash(t.public_id, code) !== t.verify_code_hash) {
+      db.run('UPDATE topics SET verify_attempts = verify_attempts + 1 WHERE id = :id', { id: t.id });
+      const left = VERIFY_MAX_ATTEMPTS - t.verify_attempts - 1;
+      throw new UserError(left > 0 ? `验证码不正确，还可以再试 ${left} 次` : '验证码错误次数过多，请重新发送验证邮件', 400);
+    }
+    return { topic: markVerified(t, '验证码') };
+  }
+
+  function verifyByToken(token) {
+    const h = sha256(String(token || '').slice(0, 100));
+    const t = db.get('SELECT * FROM topics WHERE verify_token_hash = :h', { h });
+    if (!t) return null;
+    if (!t.verify_expires_at || t.verify_expires_at < now()) throw new UserError('验证链接已过期，请回到提交页面重新发送验证邮件', 410);
+    return markVerified(t, '验证链接');
+  }
+
+  /** 重新发送验证邮件：同时更换访问码（旧访问码只在旧邮件里，无法找回明文） */
+  function refreshVerify(publicId) {
+    const t = getByPublicId(publicId);
+    if (!t || t.status !== 'unverified') throw new UserError('该议题不需要邮箱校验', 409);
+    if (t.verify_sends >= VERIFY_MAX_SENDS) throw new UserError('验证邮件发送次数已达上限，请重新提交议题', 429);
+    const gap = (Date.now() - Date.parse(t.verify_sent_at || 0)) / 1000;
+    if (gap < VERIFY_RESEND_GAP_SEC) throw new UserError(`请 ${Math.ceil(VERIFY_RESEND_GAP_SEC - gap)} 秒后再重新发送`, 429);
+    const v = freshVerify(t.public_id);
+    const accessCode = newAccessCode();
+    db.run(`UPDATE topics SET verify_code_hash = :verify_code_hash, verify_token_hash = :verify_token_hash, verify_attempts = 0,
+      verify_expires_at = :verify_expires_at, verify_sent_at = :verify_sent_at, verify_sends = verify_sends + 1, access_hash = :ah, updated_at = :t
+      WHERE id = :id`, {
+      verify_code_hash: v.patch.verify_code_hash, verify_token_hash: v.patch.verify_token_hash, verify_expires_at: v.patch.verify_expires_at,
+      verify_sent_at: v.patch.verify_sent_at, ah: hashPassword(normAccess(accessCode)), t: now(), id: t.id,
+    });
+    return { topic: get(t.id), accessCode, verifyCode: v.code, verifyToken: v.token };
+  }
+
+  /** 找回访问码：生成新访问码（发送到提交邮箱），旧访问码失效 */
+  function rotateAccess(publicId) {
+    const t = getByPublicId(publicId);
+    if (!t || t.status === 'unverified') throw new UserError('议题不存在或尚未完成邮箱校验', 404);
+    const accessCode = newAccessCode();
+    db.run('UPDATE topics SET access_hash = :ah, updated_at = :t WHERE id = :id', { ah: hashPassword(normAccess(accessCode)), t: now(), id: t.id });
+    event(t.id, { kind: 'mail', message: '已重新生成访问码并发送到提交邮箱', internal: true });
+    return { topic: get(t.id), accessCode };
+  }
+
+  const checkAccess = (t, code) => !!t && verifyPassword(normAccess(code), t.access_hash);
+
+  // ---------- 前台列表 ----------
+  function listPublic() {
+    return db.all(`SELECT t.id, t.public_id, t.title, t.email, t.status, t.created_at, t.queued_at, t.started_at, t.finished_at,
+        t.progress, r.slug AS report_slug, r.status AS report_status
+      FROM topics t LEFT JOIN reports r ON r.id = t.report_id
+      WHERE t.status IN ('queued', 'discussing', 'completed', 'failed')
+      ORDER BY CASE t.status WHEN 'discussing' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
+        CASE WHEN t.status = 'queued' THEN t.queued_at END ASC, COALESCE(t.finished_at, t.updated_at) DESC
+      LIMIT 200`);
+  }
+
+  const pendingCount = () => db.get("SELECT COUNT(*) AS n FROM topics WHERE status = 'pending'").n;
+
+  // 排队位置：讨论中的议题之后，按通过审批的先后
+  function queuePosition(t) {
+    if (!t || t.status !== 'queued') return 0;
+    return db.get("SELECT COUNT(*) AS n FROM topics WHERE status = 'queued' AND queued_at <= :q", { q: t.queued_at }).n;
+  }
+
+  // ---------- 后台 ----------
+  function listAdmin({ status = '' } = {}) {
+    const where = status ? 'WHERE t.status = :status' : "WHERE t.status <> 'unverified'";
+    return db.all(`SELECT t.*, r.slug AS report_slug, r.status AS report_status, r.title AS report_title
+      FROM topics t LEFT JOIN reports r ON r.id = t.report_id ${where}
+      ORDER BY CASE t.status WHEN 'pending' THEN 0 WHEN 'discussing' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END, t.created_at DESC LIMIT 500`, status ? { status } : {});
+  }
+
+  function counts() {
+    const out = {};
+    for (const r of db.all('SELECT status, COUNT(*) AS n FROM topics GROUP BY status')) out[r.status] = r.n;
+    return out;
+  }
+
+  function approve(id, actor) {
+    const t = transition(id, ['pending'], 'queued', { reviewed_at: now(), queued_at: now(), reject_reason: null }, '管理员已通过审批，进入待讨论队列');
+    audit(actor, 'topic.approve', t.public_id, { title: t.title });
+    return t;
+  }
+
+  function reject(id, reason, actor) {
+    const why = String(reason || '').trim().slice(0, 500);
+    if (!why) throw new UserError('请填写拒绝原因，会通过邮件告知提交人');
+    const t = transition(id, ['pending', 'queued'], 'rejected', { reviewed_at: now(), reject_reason: why }, '管理员未通过审批');
+    audit(actor, 'topic.reject', t.public_id, { title: t.title, reason: why });
+    return t;
+  }
+
+  function cancel(id, actor) {
+    const t = transition(id, ['queued', 'discussing'], 'cancelled', { finished_at: now() }, '管理员已取消讨论');
+    audit(actor, 'topic.cancel', t.public_id, { title: t.title });
+    return t;
+  }
+
+  // 讨论中断或已取消的议题重新排队；执行器按讨论目录中的进度续做
+  function requeue(id, actor) {
+    const t = transition(id, ['failed', 'cancelled'], 'queued', { queued_at: now(), finished_at: null }, '管理员已重新排队');
+    audit(actor, 'topic.requeue', t.public_id, { title: t.title });
+    return t;
+  }
+
+  function remove(id, actor) {
+    const t = get(id);
+    if (!t) throw new UserError('议题不存在', 404);
+    if (t.status === 'discussing') throw new UserError('讨论中的议题不能删除，请先取消', 409);
+    db.run('DELETE FROM topics WHERE id = :id', { id: t.id });
+    audit(actor, 'topic.delete', t.public_id, { title: t.title });
+  }
+
+  // ---------- 执行器 ----------
+  /** 领取任务：已有讨论中的议题则继续它（执行器重启续做）；否则把最早通过审批的议题转为讨论中。fresh 表示本次新开始 */
+  function claim() {
+    return db.tx(() => {
+      const active = db.get("SELECT * FROM topics WHERE status = 'discussing' ORDER BY started_at LIMIT 1");
+      if (active) return { topic: active, fresh: false };
+      const next = db.get("SELECT * FROM topics WHERE status = 'queued' ORDER BY queued_at, id LIMIT 1");
+      if (!next) return null;
+      return { topic: transition(next.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论'), fresh: true };
+    });
+  }
+
+  // 执行器上报进度：只接受讨论中的议题，返回是否应继续（管理员取消后返回 false）
+  function report(id, { kind = 'stage', stage, message, internal = false, progress, workdir }) {
+    const t = get(id);
+    if (!t) throw new UserError('议题不存在', 404);
+    if (t.status !== 'discussing') return { active: false, status: t.status };
+    if (!['stage', 'wait', 'error', 'info'].includes(kind)) throw new UserError('未知的进度类型');
+    if (message) event(t.id, { kind, stage, message, internal });
+    const sets = ['updated_at = :t'];
+    const params = { t: now(), id: t.id };
+    if (progress && typeof progress === 'object') { sets.push('progress = :progress'); params.progress = JSON.stringify(progress).slice(0, 20000); }
+    if (workdir) { sets.push('workdir = :workdir'); params.workdir = String(workdir).slice(0, 200); }
+    db.run(`UPDATE topics SET ${sets.join(', ')} WHERE id = :id`, params);
+    return { active: true, status: t.status };
+  }
+
+  function complete(id, { markdown, title, summary }) {
+    const md = String(markdown || '');
+    if (!md.trim()) throw new UserError('缺少讨论终稿');
+    if (md.length > 2 * 1024 * 1024) throw new UserError('讨论终稿过大');
+    return transition(id, ['discussing'], 'completed', {
+      finished_at: now(), result_md: md, result_title: String(title || '').slice(0, 200) || null, result_summary: String(summary || '').slice(0, 1000) || null,
+    }, '讨论完成，等待管理员上架');
+  }
+
+  function fail(id, message) {
+    const t = transition(id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
+    if (message) event(t.id, { kind: 'error', message, internal: true });
+    return t;
+  }
+
+  function linkReport(id, reportId) {
+    db.run('UPDATE topics SET report_id = :rid, updated_at = :t WHERE id = :id', { rid: reportId, t: now(), id: Number(id) });
+  }
+
+  const byReport = (reportId) => db.get('SELECT * FROM topics WHERE report_id = :rid', { rid: Number(reportId) || 0 }) || null;
+
+  function purgeUnverified() {
+    const cutoff = new Date(Date.now() - UNVERIFIED_TTL_HOURS * 3600000).toISOString();
+    return Number(db.run("DELETE FROM topics WHERE status = 'unverified' AND created_at < :cutoff", { cutoff }).changes);
+  }
+
+  return {
+    get, getByPublicId, events, event, create, verifyByCode, verifyByToken, refreshVerify, rotateAccess, checkAccess,
+    listPublic, pendingCount, queuePosition, listAdmin, counts, approve, reject, cancel, requeue, remove,
+    claim, report, complete, fail, linkReport, byReport, purgeUnverified,
+  };
+}

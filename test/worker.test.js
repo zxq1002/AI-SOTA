@@ -1,0 +1,182 @@
+// 讨论执行器：Python 单元测试 + 端到端（真实站点接口 + 假 claude 命令走完全部阶段）
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openDb } from '../src/db.js';
+import { buildApp } from '../src/app.js';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const hasPython = spawnSync('python3', ['--version']).status === 0;
+const tmp = mkdtempSync(join(tmpdir(), 'report-worker-'));
+const cleanups = [];
+after(async () => {
+  for (const fn of cleanups.reverse()) await fn();
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
+  const r = spawnSync('python3', ['-m', 'unittest', 'discuss/test_worker.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+// 假 claude：按提示词中的阶段结果路径写出阶段结果；FAKE_FAIL_STAGE 指定的阶段不写结果（模拟失败）
+const FAKE_CLAUDE = `#!/usr/bin/env python3
+import json, os, re, sys
+args = sys.argv[1:]
+if args and args[0] == "--version":
+    print("9.9.9 (Claude Code)"); sys.exit(0)
+prompt = args[args.index("-p") + 1]
+m = re.search(r"(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json", prompt)
+d, stage = m.group(1), m.group(2)
+log = os.path.join(os.environ["FAKE_LOG"])
+open(log, "a").write(stage + "\\n")
+if stage == os.environ.get("FAKE_FAIL_STAGE"):
+    print(json.dumps({"type": "result", "is_error": False, "result": "未完成"})); sys.exit(0)
+res = {"stage": stage, "status": "done", "summary": f"{stage} 阶段完成"}
+if stage in ("draft", "rev2", "rev3"):
+    os.makedirs(os.path.join(d, "report"), exist_ok=True)
+    res["report_file"] = "report/测试报告-v0.1.md"
+    res["need_next_round"] = stage == "rev2"
+if stage == "final":
+    os.makedirs(os.path.join(d, "final"), exist_ok=True)
+    open(os.path.join(d, "final", "测试报告-v1.0.md"), "w").write("# 测试报告\\n\\n> 版本：v1.0\\n\\n## 结论\\n\\n终态结论。\\n")
+    res.update(report_file="final/测试报告-v1.0.md", title="测试报告", abstract="测试摘要", passed=True)
+os.makedirs(os.path.join(d, "sota", "stages"), exist_ok=True)
+json.dump(res, open(os.path.join(d, "sota", "stages", stage + ".json"), "w"), ensure_ascii=False)
+print(json.dumps({"type": "result", "is_error": False, "result": "ok"}))
+`;
+
+async function setup(name) {
+  const dir = join(tmp, name);
+  const home = join(dir, 'home');
+  const discussHome = join(dir, 'discuss-home');
+  const bin = join(dir, 'bin');
+  for (const p of [home, discussHome, bin]) mkdirSync(p, { recursive: true });
+  writeFileSync(join(discussHome, 'CLAUDE.md'), '# 测试规约\n');
+  writeFileSync(join(bin, 'claude'), FAKE_CLAUDE);
+  chmodSync(join(bin, 'claude'), 0o755);
+  for (const c of ['codex', 'agy']) { writeFileSync(join(bin, c), '#!/bin/sh\necho 1.0.0\n'); chmodSync(join(bin, c), 0o755); }
+
+  const db = openDb(':memory:');
+  const app = buildApp({
+    config: { adminUser: 'admin', adminPassword: 'pass-for-test-1', sessionSecret: 's', secureCookies: false, dbPath: ':memory:', workerToken: 'wt-e2e', publicUrl: 'https://reports.test' },
+    db, mailer: { send: async () => {} },
+  });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  cleanups.push(async () => { await app.close(); db.close(); });
+  const { topic } = app.topics.create({ title: '端到端议题', body: '说明', email: 'e2e@example.com' });
+  db.run("UPDATE topics SET status = 'pending' WHERE id = :id", { id: topic.id });
+  app.topics.approve(topic.id, 'test');
+  return { app, db, topicId: topic.id, home, discussHome, bin, log: join(dir, 'stages.log') };
+}
+
+function startWorker(s, extraEnv = {}) {
+  const proc = spawn('python3', [join(ROOT, 'discuss', 'worker.py')], {
+    env: {
+      PATH: `${s.bin}:/usr/bin:/bin`, HOME: s.home, SOTA_API: `http://127.0.0.1:${s.app.server.address().port}`, DISCUSS_WORKER_TOKEN: 'wt-e2e',
+      DISCUSS_HOME: s.discussHome, FAKE_LOG: s.log, ...extraEnv,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  proc.stdout.on('data', (b) => { out += b; });
+  proc.stderr.on('data', (b) => { out += b; });
+  cleanups.push(() => { if (proc.exitCode === null) proc.kill('SIGTERM'); });
+  return { proc, output: () => out };
+}
+
+async function waitFor(fn, ms = 20000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = fn();
+    if (v) return v;
+    await new Promise((ok) => setTimeout(ok, 100));
+  }
+  return null;
+}
+
+test('端到端：领取议题、按阶段推进、第 4 轮按需跳过、上传终稿', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('ok');
+  const w = startWorker(s);
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }));
+  assert.ok(done, `讨论未完成：\n${w.output()}`);
+  assert.match(done.result_md, /终态结论/);
+  assert.equal(done.result_title, '测试报告');
+  assert.equal(done.result_summary, '测试摘要');
+  assert.match(done.workdir, /^debates\/001-sota-/);
+  // 阶段顺序：rev3 判定不需要第 4 轮，跳过 r4、rev4
+  assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n'), ['r1', 'draft', 'r2', 'rev2', 'r3', 'rev3', 'final']);
+  const progress = JSON.parse(done.progress);
+  const st = Object.fromEntries(progress.stages.map((x) => [x.key, x.status]));
+  assert.equal(st.r4, 'skipped');
+  assert.equal(st.final, 'done');
+  // 议题原文以不可信数据写入讨论目录
+  const topicMd = readFileSync(join(s.discussHome, done.workdir, 'input', 'topic.md'), 'utf8');
+  assert.match(topicMd, /<untrusted-topic/);
+  // 动态中有各阶段的摘要；执行器心跳已上报
+  const events = s.db.all('SELECT message FROM topic_events WHERE topic_id = :id', { id: s.topicId }).map((e) => e.message).join('\n');
+  assert.match(events, /完成：第 1 轮研讨。r1 阶段完成/);
+  const hb = await waitFor(() => s.db.getMeta('worker_status'));
+  assert.equal(JSON.parse(hb).agents.claude, '9.9.9');
+});
+
+test('端到端：阶段连续失败后议题标记为讨论中断，重新排队后从中断阶段续做', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('fail');
+  let w = startWorker(s, { FAKE_FAIL_STAGE: 'r2' });
+  const failed = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'failed'", { id: s.topicId }));
+  assert.ok(failed, `未标记中断：\n${w.output()}`);
+  assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n'), ['r1', 'draft', 'r2', 'r2'], '失败阶段重试 1 次');
+  const err = s.db.get("SELECT message FROM topic_events WHERE topic_id = :id AND kind = 'error' AND message LIKE '%连续 2 次%'", { id: s.topicId });
+  assert.ok(err);
+  w.proc.kill('SIGTERM');
+  await new Promise((ok) => w.proc.once('exit', ok));
+  writeFileSync(s.log, '');
+  s.app.topics.requeue(s.topicId, 'test');
+  w = startWorker(s);
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }));
+  assert.ok(done, w.output());
+  assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n'), ['r2', 'rev2', 'r3', 'rev3', 'final'], '已完成的阶段不重做');
+  assert.ok(existsSync(join(s.discussHome, done.workdir, 'final', '测试报告-v1.0.md')));
+});
+
+test('端到端：按讨论组额度检查脚本的结论等待并展示状态，恢复后继续', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('preflight');
+  // 假的讨论组额度检查脚本：前 2 次报告 Codex 不可用（退出码 2），之后报告有风险（退出码 1）
+  mkdirSync(join(s.discussHome, 'scripts'), { recursive: true });
+  const counter = join(s.home, 'preflight-count');
+  writeFileSync(join(s.discussHome, 'scripts', 'quota-preflight.sh'), `#!/usr/bin/env bash
+n=$(cat "${counter}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "${counter}"
+echo "args:$*" >> "${counter}.args"
+if [ "$n" -le 2 ]; then
+  printf 'Claude：⚠️ 有风险\n  - 数据来源：探测请求（实时）\nCodex：⛔ 不可用\n  - 7 天窗口：已用 97%% ⛔，%s 重置\nAntigravity：✅ 可用\n  - 探测请求成功\n\n结论：不建议开始\n' "$(date -d '+1 day' '+%m-%d %H:%M' 2>/dev/null || date -v+1d '+%m-%d %H:%M')"
+  exit 2
+fi
+printf 'Claude：⚠️ 有风险\n  - 数据来源：探测请求（实时）\nCodex：✅ 可用\nAntigravity：✅ 可用\n\n结论：有风险，建议确认后再开始\n'
+exit 1
+`);
+  const w = startWorker(s, { PREFLIGHT_RECHECK_MIN: '0.01', WORKER_HEARTBEAT_SEC: '1' });
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }));
+  assert.ok(done, w.output());
+  const waits = s.db.all("SELECT * FROM topic_events WHERE topic_id = :id AND kind = 'wait' ORDER BY id", { id: s.topicId });
+  assert.equal(waits.length, 2, '不建议开始时等待并复查');
+  assert.match(waits[0].message, /Codex 额度不可用（7 天窗口：已用 97% ⛔/);
+  assert.ok(!/Claude/.test(waits[0].message), '仅有风险的一家不作为等待原因');
+  assert.equal(waits[0].stage, 'r1');
+  // 等待发生在第 1 阶段开始之前
+  const firstStart = s.db.get("SELECT id FROM topic_events WHERE topic_id = :id AND message LIKE '开始：%' ORDER BY id LIMIT 1", { id: s.topicId });
+  assert.ok(firstStart.id > waits[1].id);
+  // 有风险（退出码 1）时继续，并在仅后台可见的动态中记录
+  assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '额度检查结论“有风险%'", { id: s.topicId }));
+  // 每个阶段前都运行完整检查（不加 --no-probe，否则会跳过 Claude 探测）
+  const args = readFileSync(`${counter}.args`, 'utf8').trim().split('\n');
+  assert.equal(args.length, 2 + 7);
+  assert.ok(args.every((a) => !a.includes('--no-probe')));
+  // 检查结果写入讨论目录，并随心跳上报到后台
+  assert.ok(existsSync(join(s.discussHome, done.workdir, 'sota', 'preflight.txt')));
+  const hb = await waitFor(() => { const v = s.db.getMeta('worker_status'); return v && JSON.parse(v).preflight ? JSON.parse(v) : null; });
+  assert.equal(hb.preflight.providers.Codex.level, 0);
+});

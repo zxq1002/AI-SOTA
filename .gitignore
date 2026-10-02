@@ -45,3 +45,4 @@ id_ed25519*
 *.log
 .idea/
 .vscode/
+__pycache__/

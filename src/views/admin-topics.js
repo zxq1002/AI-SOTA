@@ -1,0 +1,137 @@
+// 后台议题页面：列表（按状态筛选、执行器状态）与详情（审批、取消、重新排队、上架）
+import { html, raw, dateTime } from '../lib/html.js';
+import { adminLayout, csrfField, confirmBtn, postForm } from './admin.js';
+import { TOPIC_STATUS } from '../services/topics.js';
+import { topicStatus } from './topics.js';
+
+const BADGE = {
+  pending: 'warn', queued: 'ok', discussing: 'ok', completed: 'ok', published: 'ok', failed: 'danger', rejected: 'off', cancelled: 'off', unverified: 'off',
+};
+function badge(t) {
+  const s = topicStatus(t);
+  return html`<span class="badge ${BADGE[s.key] || ''}">${s.label}</span>`;
+}
+
+function parseProgress(t) {
+  try { return JSON.parse(t.progress || '{}') || {}; } catch { return {}; }
+}
+
+const EVENT_LABEL = { status: '状态', stage: '阶段', wait: '等待额度', mail: '邮件', error: '错误', info: '信息' };
+
+const LEVEL_BADGE = ['ok', 'warn', 'danger'];
+
+// 最近一次讨论组额度检查（scripts/quota-preflight.sh）的结论：各家状态与明细
+function preflightBlock(pf) {
+  if (!pf || !pf.providers) return html`<div><dt>最近一次额度检查</dt><dd>暂无（每个讨论阶段开始前运行）</dd></div>`;
+  return html`<div class="pf-wide"><dt>最近一次额度检查（${dateTime(pf.at)}）：${pf.conclusion || `退出码 ${pf.code}`}</dt>
+    <dd class="pf-list">${Object.entries(pf.providers).map(([name, p]) => html`<details><summary><span class="badge ${LEVEL_BADGE[p.level] || ''}">${name} ${p.label}</span></summary>
+      <ul>${(p.lines || []).map((l) => html`<li>${l}</li>`)}</ul></details>`)}</dd></div>`;
+}
+
+// 执行器状态：最近一次心跳超过 5 分钟视为离线
+function workerPanel(w) {
+  if (!w) {
+    return html`<div class="flash warn">尚未收到讨论执行器的心跳：执行器未部署或未启动。部署时在 deploy.env 中设置 DISCUSS_ENABLED=true，详见 README“议题讨论”一节。</div>`;
+  }
+  const ageMin = (Date.now() - Date.parse(w.at)) / 60000;
+  const online = ageMin < 5;
+  const agents = w.agents || {};
+  return html`<section class="panel worker-panel">
+    <div class="worker-head">
+      <h2>讨论执行器 <span class="badge ${online ? 'ok' : 'danger'}">${online ? '在线' : '离线'}</span></h2>
+      <span class="muted">最近心跳 ${dateTime(w.at)}${w.host ? `，${w.host}` : ''}${w.version ? `，${w.version}` : ''}</span>
+    </div>
+    <dl class="worker-stats">
+      <div><dt>状态</dt><dd>${w.message || w.state || '—'}</dd></div>
+      ${preflightBlock(w.preflight)}
+      ${Object.keys(agents).length ? html`<div><dt>CLI 版本</dt><dd class="agents">${Object.entries(agents).map(([k, v]) => html`<span>${k} ${v}</span>`)}</dd></div>` : ''}
+    </dl>
+  </section>`;
+}
+
+const FILTERS = ['', 'pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled'];
+
+export function topicsAdminPage({ rows, counts, filter, worker, smtp, csrf, ...rest }) {
+  const total = Object.entries(counts).filter(([k]) => k !== 'unverified').reduce((a, [, n]) => a + n, 0);
+  const body = html`
+  <div class="page-head"><div><h1>议题</h1><p>读者提交的讨论议题。通过审批后进入队列，由服务器上的讨论执行器逐个讨论；讨论完成后在详情页上架报告。</p></div>
+    <div class="actions"><a class="btn" href="/topics" target="_blank" rel="noopener">前台议题页</a></div></div>
+  ${smtp ? '' : html`<div class="flash warn">未配置发信服务（SMTP），前台议题申请入口已关闭。在 deploy.env 中填写 SMTP_HOST 等配置后重新部署。</div>`}
+  ${workerPanel(worker)}
+  <nav class="seg admin-seg" aria-label="按状态筛选">
+    ${FILTERS.map((k) => html`<a href="/admin/topics${k ? `?status=${k}` : ''}" aria-current="${filter === k ? 'true' : 'false'}">${k ? TOPIC_STATUS[k] : '全部'}<small>${k ? counts[k] || 0 : total}</small></a>`)}
+  </nav>
+  ${rows.length ? html`<div class="tbl-wrap"><table class="tbl">
+    <thead><tr><th>议题</th><th>状态</th><th>提交人</th><th>提交时间</th><th>操作</th></tr></thead>
+    <tbody>${rows.map((t) => html`<tr>
+      <td class="title-cell"><a href="/admin/topics/${t.id}">${t.title}</a><span class="sub">${t.body.slice(0, 80)}${t.body.length > 80 ? '…' : ''}</span></td>
+      <td class="nowrap">${badge(t)}</td>
+      <td class="nowrap">${t.email}</td>
+      <td class="nowrap">${dateTime(t.created_at)}</td>
+      <td><div class="row-actions">
+        ${t.status === 'pending' ? postForm(`/admin/topics/${t.id}/approve`, csrf, html`<button class="btn sm primary" type="submit">通过</button>`) : ''}
+        <a class="btn sm" href="/admin/topics/${t.id}">详情</a>
+      </div></td>
+    </tr>`)}</tbody></table></div>`
+    : html`<div class="panel empty"><strong>没有议题</strong>${filter ? '该状态下暂无议题。' : '读者在前台提交并完成邮箱校验后会出现在这里。'}</div>`}`;
+  return adminLayout({ title: '议题', body, nav: 'topics', csrf, ...rest });
+}
+
+export function topicAdminPage({ topic: t, events, position, draft, resultHtml, worker, csrf, ...rest }) {
+  const progress = parseProgress(t);
+  const stages = Array.isArray(progress.stages) ? progress.stages : [];
+  const STAGE_LABEL = { done: '已完成', running: '进行中', waiting: '等待额度', pending: '未开始', skipped: '跳过', failed: '失败' };
+  const body = html`
+  <div class="page-head">
+    <div><h1>${t.title}</h1>
+      <p>${badge(t)} ${position ? `排队第 ${position} 位，` : ''}提交人 ${t.email}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}。
+      <a href="/topics/${encodeURIComponent(t.public_id)}" target="_blank" rel="noopener">前台详情页</a></p></div>
+    <div class="actions">
+      ${t.status === 'pending' ? postForm(`/admin/topics/${t.id}/approve`, csrf, html`<button class="btn primary" type="submit">通过审批</button>`) : ''}
+      ${t.status === 'completed' ? postForm(`/admin/topics/${t.id}/publish`, csrf, html`<button class="btn primary" type="submit">${t.report_id ? (t.report_status === 'published' ? '已上架' : '上架报告') : draft ? '继续审核终稿' : '上架（进入审核）'}</button>`) : ''}
+      ${['queued', 'discussing'].includes(t.status) ? postForm(`/admin/topics/${t.id}/cancel`, csrf, confirmBtn('取消讨论', '确认取消', 'btn danger')) : ''}
+      ${['failed', 'cancelled'].includes(t.status) ? postForm(`/admin/topics/${t.id}/requeue`, csrf, html`<button class="btn" type="submit">重新排队</button>`) : ''}
+      ${t.status !== 'discussing' ? postForm(`/admin/topics/${t.id}/delete`, csrf, confirmBtn('删除', '确认删除', 'btn danger')) : ''}
+    </div>
+  </div>
+
+  ${t.report_id && t.report_slug ? html`<div class="flash ${t.report_status === 'published' ? '' : 'warn'}">已关联报告 <a href="/admin/reports/${t.report_id}">${t.report_title || t.report_slug}</a>，${t.report_status === 'published' ? html`已上架，<a href="/r/${encodeURIComponent(t.report_slug)}" target="_blank" rel="noopener">查看公开页</a>。` : '尚未上架。'}</div>` : ''}
+  ${draft ? html`<div class="flash warn">讨论终稿在待审核中：<a href="/admin/drafts/${draft.id}">${draft.meta.title}</a>。</div>` : ''}
+
+  <div class="grid-2 topic-admin-grid">
+    <section class="panel">
+      <h2>议题说明</h2>
+      <div class="topic-body">${t.body}</div>
+      ${t.status === 'pending' || t.status === 'queued' ? html`<form method="post" action="/admin/topics/${t.id}/reject" class="reject-form">
+        ${csrfField(csrf)}
+        <div class="field"><label for="reason">拒绝原因（会通过邮件告知提交人）</label><textarea id="reason" name="reason" maxlength="500" required></textarea></div>
+        ${confirmBtn('拒绝并通知', '确认拒绝', 'btn danger')}
+      </form>` : ''}
+      ${t.reject_reason ? html`<p class="desc"><strong>拒绝原因：</strong>${t.reject_reason}</p>` : ''}
+    </section>
+    <section class="panel">
+      <h2>讨论进度</h2>
+      ${t.workdir ? html`<p class="desc">讨论目录：<code class="inline">${t.workdir}</code></p>` : ''}
+      ${progress.waiting && progress.waiting.until && t.status === 'discussing' ? html`<div class="flash warn">${progress.waiting.reason || '等待额度重置'}，预计 ${dateTime(progress.waiting.until)} 继续。</div>` : ''}
+      ${stages.length ? html`<ol class="topic-stages">${stages.map((s) => html`<li class="ts-${s.status || 'pending'}"><span class="ts-dot" aria-hidden="true"></span>
+        <div><strong>${s.name || s.key}</strong><span class="ts-state">${STAGE_LABEL[s.status] || ''}</span>${s.summary ? html`<p>${s.summary}</p>` : ''}</div></li>`)}</ol>`
+        : html`<p class="desc">尚未开始。</p>`}
+    </section>
+  </div>
+
+  ${worker ? '' : html`<div class="flash warn">尚未收到讨论执行器的心跳。</div>`}
+
+  <section class="panel">
+    <h2>动态</h2>
+    <div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>类型</th><th>阶段</th><th>内容</th></tr></thead><tbody>
+      ${[...events].reverse().map((e) => html`<tr><td class="nowrap">${dateTime(e.at)}</td><td class="nowrap">${EVENT_LABEL[e.kind] || e.kind}${e.internal ? html` <span class="badge off">仅后台</span>` : ''}</td><td class="nowrap">${e.stage || ''}</td><td>${e.message}</td></tr>`)}
+    </tbody></table></div>
+  </section>
+
+  ${resultHtml ? html`<section class="panel">
+    <h2>讨论终稿${t.result_title ? `：${t.result_title}` : ''}</h2>
+    ${t.result_summary ? html`<p class="desc">${t.result_summary}</p>` : ''}
+    <details class="fold"><summary>展开全文</summary><article class="prose">${raw(resultHtml)}</article></details>
+  </section>` : ''}`;
+  return adminLayout({ title: t.title, body, nav: 'topics', csrf, ...rest });
+}

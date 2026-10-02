@@ -9,11 +9,15 @@
 #   ./deploy/deploy.sh cert            检查 HTTPS 证书有效期与最近的续期记录
 #   ./deploy/deploy.sh logs            查看最近日志
 #   ./deploy/deploy.sh reset-password  重置后台管理员密码
+#   ./deploy/deploy.sh worker          查看讨论组执行器的状态与最近日志
 #
 # 选项：
-#   --config <文件>   指定配置文件，默认 deploy/deploy.env
-#   --skip-tests      跳过本地测试
-#   --yes             不询问确认
+#   --config <文件>        指定配置文件，默认 deploy/deploy.env
+#   --skip-tests           跳过本地测试
+#   --skip-agents          跳过讨论组 CLI（Claude Code、Codex、Antigravity、claude-octopus）的安装与升级检查
+#   --restart-worker       执行器正在讨论时也立即重启它（当前阶段会从头重做）
+#   --discuss-repo <目录>  讨论组项目目录，优先于 deploy.env 中的 DISCUSS_REPO_DIR
+#   --yes                  不询问确认
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,6 +25,9 @@ CONFIG="$ROOT/deploy/deploy.env"
 CMD="deploy"
 SKIP_TESTS=false
 ASSUME_YES=false
+SKIP_AGENTS=false
+RESTART_WORKER=false
+DISCUSS_REPO_ARG=""
 IMAGE=ai-report-site
 CADDY_IMAGE=caddy:2.11.4-alpine
 KEEP_IMAGES=3
@@ -29,9 +36,12 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --config) CONFIG="$2"; shift 2 ;;
     --skip-tests) SKIP_TESTS=true; shift ;;
+    --skip-agents) SKIP_AGENTS=true; shift ;;
+    --restart-worker) RESTART_WORKER=true; shift ;;
+    --discuss-repo) DISCUSS_REPO_ARG="$2"; shift 2 ;;
     --yes|-y) ASSUME_YES=true; shift ;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    deploy|rollback|backup|status|logs|reset-password|cert) CMD="$1"; shift ;;
+    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    deploy|rollback|backup|status|logs|reset-password|cert|worker) CMD="$1"; shift ;;
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
 done
@@ -53,6 +63,8 @@ while IFS= read -r line || [ -n "$line" ]; do
   key="$(printf '%s' "$key" | tr -d '[:space:]')"
   case "$key" in
     DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|CF_WEB_ANALYTICS|ADMIN_USER) ;;
+    SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM) ;;
+    DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_REPO_DIR|DISCUSS_AGENTS_UPDATE) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -81,6 +93,23 @@ if [ -n "$ADMIN_USER" ] && ! [[ "$ADMIN_USER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{2,31
 fi
 CLOUDFLARE_PROXY="${CLOUDFLARE_PROXY:-false}"
 CF_RANGES=""
+# 议题申请发信（SMTP）
+SMTP_HOST="${SMTP_HOST:-}"; SMTP_PORT="${SMTP_PORT:-}"; SMTP_SECURE="${SMTP_SECURE:-}"
+SMTP_USER="${SMTP_USER:-}"; SMTP_PASS="${SMTP_PASS:-}"; MAIL_FROM="${MAIL_FROM:-}"
+# 讨论组执行器
+DISCUSS_ENABLED="${DISCUSS_ENABLED:-false}"
+DISCUSS_DIR="${DISCUSS_DIR:-}"
+DISCUSS_USER="${DISCUSS_USER:-aidg}"
+DISCUSS_REPO_DIR="${DISCUSS_REPO_ARG:-${DISCUSS_REPO_DIR:-}}"
+DISCUSS_REPO_DIR="${DISCUSS_REPO_DIR/#\~/$HOME}"
+case "$DISCUSS_REPO_DIR" in ''|/*) ;; *) DISCUSS_REPO_DIR="$ROOT/$DISCUSS_REPO_DIR" ;; esac
+DISCUSS_AGENTS_UPDATE="${DISCUSS_AGENTS_UPDATE:-true}"
+$SKIP_AGENTS && DISCUSS_AGENTS_UPDATE=false
+if [ "$DISCUSS_ENABLED" = "true" ]; then
+  [[ "$DISCUSS_USER" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "DISCUSS_USER 须为合法的 Linux 用户名"
+  [ -n "$DISCUSS_DIR" ] || die "启用 DISCUSS_ENABLED 时须设置 DISCUSS_DIR（服务器上的讨论组项目目录）"
+  [[ "$DISCUSS_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "DISCUSS_DIR 须为绝对路径，只能包含字母、数字和 . _ - /"
+fi
 
 if [ "$DOMAIN" = ":80" ] || [ "${DOMAIN#http://}" != "$DOMAIN" ]; then
   HTTPS=false; SITE_ADDRESS=":80"; PUBLIC_URL=""
@@ -112,6 +141,14 @@ detect_remote() {
 }
 
 compose() { rsh "cd '$DEPLOY_DIR' && $DOCKER compose $*"; }
+
+# 写入服务器 .env 中的一项：值经标准输入传递，不经过 shell 引号拼接（可含 $、引号等字符）
+# $1 键名 $2 值；$3 为 quote 时用单引号包裹（compose 按字面读取，不做变量替换）
+set_env() {
+  local line
+  if [ "${3:-}" = "quote" ]; then line="$1='$2'"; else line="$1=$2"; fi
+  printf '%s\n' "$line" | rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^$1=' .env; cat; } > .env.new && mv .env.new .env && chmod 600 .env"
+}
 
 confirm() {
   $ASSUME_YES && return 0
@@ -155,6 +192,8 @@ render_caddyfile() {
     printf '\theader {\n'
     $HTTPS && printf '\t\tStrict-Transport-Security "max-age=31536000"\n'
     printf '\t\t-Server\n\t\tX-Content-Type-Options nosniff\n\t}\n'
+    # 讨论执行器的内部接口只经本机回环端口访问，对外一律不存在
+    printf '\t@internal path /internal /internal/*\n\trespond @internal 404\n'
     # 应用只信任一跳代理，这里把 X-Forwarded-For 整体替换为 Caddy 判定的客户端 IP
     printf '\treverse_proxy app:3000 {\n\t\theader_up X-Forwarded-For {client_ip}\n\t}\n'
     echo "}"
@@ -184,6 +223,9 @@ cmd_status() {
   compose ps
   echo
   rsh "cat '$DEPLOY_DIR/releases' 2>/dev/null | tail -5" | sed 's/^/  已部署版本：/' || true
+  if [ "$DISCUSS_ENABLED" = "true" ]; then
+    printf '\n  讨论组执行器：%s\n' "$(rsh 'systemctl is-active ai-sota-discuss 2>/dev/null' || echo 未运行)"
+  fi
   if $HTTPS; then echo; cert_expiry || true; fi
 }
 
@@ -272,6 +314,49 @@ cmd_rollback() {
   compose up -d --remove-orphans
   wait_healthy && ok "已回滚到 $prev" || die "回滚后服务仍不健康，请执行 ./deploy/deploy.sh logs 排查"
   rsh "echo '$prev' >> '$DEPLOY_DIR/releases'"
+}
+
+# 讨论组执行器：上传讨论组项目、执行器与安装脚本，在服务器上以 root 运行 discuss-setup.sh
+setup_discuss() {
+  step "讨论组执行器（用户 ${DISCUSS_USER}，目录 ${DISCUSS_DIR}）"
+  if [ "$(rsh id -u)" != "0" ] && [ -z "$SUDO" ]; then warn "需要 root 或免密 sudo，跳过执行器部署"; return 0; fi
+  local stage="$DEPLOY_DIR/.discuss-upload" out
+  rsh "rm -rf '$stage' && mkdir -p '$stage' && chmod 755 '$stage'"
+  # 只上传规约、配置与脚本，不上传 debates/（历史讨论产物）与 poster/
+  # 只接受讨论组项目的仓库根目录（含 CLAUDE.md），避免误把其他仓库同步上去
+  if [ -n "$DISCUSS_REPO_DIR" ] && [ -f "$DISCUSS_REPO_DIR/CLAUDE.md" ] && git -C "$DISCUSS_REPO_DIR" rev-parse --git-dir >/dev/null 2>&1 \
+     && [ "$(git -C "$DISCUSS_REPO_DIR" rev-parse --show-toplevel)" = "$(cd "$DISCUSS_REPO_DIR" && pwd -P)" ]; then
+    git -C "$DISCUSS_REPO_DIR" archive --format=tar HEAD -- . ':(exclude)debates' ':(exclude)poster' | gzip | rsh "cat > '$stage/repo.tar.gz'"
+    ok "讨论组项目 $(git -C "$DISCUSS_REPO_DIR" rev-parse --short HEAD)（${DISCUSS_REPO_DIR}）"
+    if [ -n "$(git -C "$DISCUSS_REPO_DIR" status --porcelain -- . ':(exclude)debates' ':(exclude)poster' 2>/dev/null)" ]; then
+      warn "讨论组项目有未提交的修改，只同步已提交的内容"
+    fi
+  else
+    warn "未指定或找不到讨论组项目${DISCUSS_REPO_DIR:+ ${DISCUSS_REPO_DIR}}（用 DISCUSS_REPO_DIR 或 --discuss-repo 指定仓库根目录），沿用服务器上的现有副本"
+  fi
+  rcp "$ROOT/discuss/worker.py" "$stage/worker.py"
+  rcp "$ROOT/deploy/discuss-setup.sh" "$stage/discuss-setup.sh"
+  out=$(rsh "$SUDO env DISCUSS_USER='$DISCUSS_USER' DISCUSS_DIR='$DISCUSS_DIR' DEPLOY_DIR='$DEPLOY_DIR' STAGE='$stage' AGENTS_UPDATE='$DISCUSS_AGENTS_UPDATE' FORCE_RESTART='$RESTART_WORKER' bash '$stage/discuss-setup.sh'" 2>&1) || { printf '%s\n' "$out"; rsh "rm -rf '$stage'" || true; warn "执行器部署失败"; return 0; }
+  rsh "rm -rf '$stage'" || true
+  printf '%s\n' "$out" | grep -v '^NEED_LOGIN' || true
+  local need
+  need=$(printf '%s\n' "$out" | sed -n 's/^NEED_LOGIN //p')
+  if [ -n "$need" ]; then
+    warn "以下 CLI 尚未登录：${need}。执行器在 Claude Code 登录前不会领取议题。请登录服务器后执行："
+    printf '      ssh %s\n      sudo -iu %s\n' "$DEPLOY_HOST" "$DISCUSS_USER"
+    case " $need " in *" claude "*) printf '      claude                     # 按提示 /login；无浏览器时复制链接到本机浏览器授权，再粘贴授权码\n' ;; esac
+    case " $need " in *" codex "*) printf '      codex login --device-auth  # 设备码登录\n' ;; esac
+    case " $need " in *" agy "*) printf '      agy                        # 按提示登录 Google 账号\n' ;; esac
+  fi
+}
+
+cmd_worker() {
+  [ "$DISCUSS_ENABLED" = "true" ] || warn "deploy.env 中未启用 DISCUSS_ENABLED"
+  detect_remote
+  step "讨论组执行器"
+  rsh "systemctl is-active ai-sota-discuss 2>/dev/null; systemctl show ai-sota-discuss -p ActiveEnterTimestamp --value 2>/dev/null" | sed 's/^/  /' || true
+  step "最近日志"
+  rsh "$SUDO journalctl -u ai-sota-discuss -n 60 --no-pager 2>/dev/null || journalctl -u ai-sota-discuss -n 60 --no-pager" || true
 }
 
 cmd_deploy() {
@@ -413,6 +498,21 @@ EOF
     ok "$k=$v"
   done
 
+  # 议题申请发信配置：设置了才同步；密码用单引号包裹按字面读取
+  for k in SMTP_HOST SMTP_PORT SMTP_SECURE SMTP_USER MAIL_FROM SMTP_PASS; do
+    v="${!k}"
+    [ -n "$v" ] || continue
+    case "$v" in *$'\n'*|*\'*) die "$k 不能包含换行或单引号" ;; esac
+    if [ "$k" = "SMTP_PASS" ]; then set_env "$k" "$v" quote; ok "SMTP_PASS=（已同步，不显示）"
+    else set_env "$k" "$v"; ok "$k=$v"; fi
+  done
+  [ -n "$SMTP_HOST" ] || rsh "grep -q '^SMTP_HOST=.' '$DEPLOY_DIR/.env'" || warn "未配置 SMTP_HOST：议题申请入口关闭（需要发送校验邮件）"
+
+  # 讨论执行器令牌：在服务器上生成并只保存在服务器（站点 .env 与执行器环境文件）
+  if [ "$DISCUSS_ENABLED" = "true" ]; then
+    rsh "cd '$DEPLOY_DIR' && grep -q '^DISCUSS_WORKER_TOKEN=.' .env || { umask 077; printf 'DISCUSS_WORKER_TOKEN=%s\\n' \"\$(head -c 64 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 48)\" >> .env; }"
+  fi
+
   if rsh "$DOCKER ps --format '{{.Names}}' | grep -qx ai-report-site"; then
     step "升级前备份数据库"
     compose exec -T app node src/tasks.js backup | tail -1 | sed 's/^/  /' || warn "备份失败，继续部署"
@@ -456,6 +556,8 @@ EOF
   if [ "$code" = "200" ]; then ok "$url/healthz 可访问"
   else warn "暂时无法从本机访问 ${url}（HTTP ${code:-无响应}）。请确认 DNS 已解析到服务器、安全组放行 80/443；首次申请证书可能需要一两分钟"; fi
 
+  if [ "$DISCUSS_ENABLED" = "true" ]; then setup_discuss; fi
+
   printf '\n%s部署完成%s  版本 %s\n' "$G$B" "$N" "$tag"
   printf '  站点      %s\n' "$url"
   printf '  后台      %s/admin\n' "$url"
@@ -475,4 +577,5 @@ case "$CMD" in
   logs) cmd_logs ;;
   reset-password) cmd_reset_password ;;
   cert) cmd_cert ;;
+  worker) cmd_worker ;;
 esac

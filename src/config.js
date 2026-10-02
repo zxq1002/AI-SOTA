@@ -68,6 +68,20 @@ export const config = {
   // 操作记录保留天数
   auditRetentionDays: Number(env.AUDIT_RETENTION_DAYS || 365),
   maxUploadMB: Number(env.MAX_UPLOAD_MB || 15),
+  // 议题申请：发信配置（SMTP）。未配置 SMTP_HOST 时议题申请入口关闭
+  smtp: {
+    host: env.SMTP_HOST || '',
+    port: Number(env.SMTP_PORT || 465),
+    // 465 端口默认隐式 TLS，其余端口默认 STARTTLS
+    secure: bool(env.SMTP_SECURE, Number(env.SMTP_PORT || 465) === 465),
+    user: env.SMTP_USER || '',
+    pass: env.SMTP_PASS || '',
+  },
+  mailFrom: env.MAIL_FROM || env.SMTP_USER || '',
+  // 仅本地开发：未配置 SMTP 时把邮件打印到控制台（生产环境忽略）
+  mailDevLog: env.NODE_ENV !== 'production' && bool(env.MAIL_DEV_LOG),
+  // 讨论执行器（宿主机上的 discuss/worker.py）调用内部接口的令牌；未配置时内部接口不可用
+  workerToken: env.DISCUSS_WORKER_TOKEN || '',
   draftTtlDays: Number(env.DRAFT_TTL_DAYS || 14),
   logLevel: env.LOG_LEVEL || 'info',
 };

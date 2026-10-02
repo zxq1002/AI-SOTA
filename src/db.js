@@ -156,6 +156,54 @@ const MIGRATIONS = [
   UPDATE categories SET icon = 'research' WHERE key = 'external';
   UPDATE categories SET icon = 'interpret' WHERE key = 'interpretation';
   `,
+  // v6：讨论议题（申请 → 邮箱校验 → 审批 → 排队讨论 → 完成 → 上架）
+  `
+  CREATE TABLE topics (
+    id INTEGER PRIMARY KEY,
+    public_id TEXT NOT NULL UNIQUE,        -- 固定链接标识（随机），对外只暴露它
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    email TEXT NOT NULL,
+    -- unverified 待邮箱校验 | pending 待审批 | rejected 已拒绝 | queued 待讨论 | discussing 讨论中
+    -- completed 已完成 | failed 讨论中断 | cancelled 已取消
+    status TEXT NOT NULL DEFAULT 'unverified',
+    access_hash TEXT NOT NULL,             -- 访问码哈希（访问码只在提交页面与邮件中出现）
+    verify_code_hash TEXT,                 -- 邮箱验证码与验证链接令牌的摘要，校验后清空
+    verify_token_hash TEXT UNIQUE,
+    verify_expires_at TEXT,
+    verify_attempts INTEGER NOT NULL DEFAULT 0,
+    verify_sends INTEGER NOT NULL DEFAULT 0,
+    verify_sent_at TEXT,
+    reject_reason TEXT,
+    submit_ip TEXT,
+    progress TEXT NOT NULL DEFAULT '{}',   -- 执行器上报的最新进度快照
+    workdir TEXT,                          -- 讨论组项目中的讨论目录
+    result_title TEXT,
+    result_summary TEXT,
+    result_md TEXT,                        -- 讨论终稿原文；上架时进入待审稿，按脱敏规则审核
+    report_id INTEGER REFERENCES reports(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    verified_at TEXT,
+    reviewed_at TEXT,
+    queued_at TEXT,
+    started_at TEXT,
+    finished_at TEXT
+  );
+  CREATE INDEX idx_topics_status ON topics(status, queued_at);
+  CREATE INDEX idx_topics_email ON topics(email);
+
+  CREATE TABLE topic_events (
+    id INTEGER PRIMARY KEY,
+    topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,                    -- status 状态变化 | stage 阶段进度 | wait 等待额度 | mail 邮件 | error 错误
+    stage TEXT,
+    message TEXT NOT NULL,
+    internal INTEGER NOT NULL DEFAULT 0    -- 仅后台可见（如邮件发送失败、执行器错误详情）
+  );
+  CREATE INDEX idx_topic_events ON topic_events(topic_id, id);
+  `,
 ];
 
 export function openDb(path) {

@@ -15,6 +15,7 @@ const NAV = [
   ['groups', '/admin/groups', '关联分组'],
   ['categories', '/admin/categories', '报告类型'],
   ['drafts', '/admin/drafts', '待审核'],
+  ['topics', '/admin/topics', '议题'],
   ['rules', '/admin/rules', '脱敏规则'],
   ['rescan', '/admin/rescan', '全量复查'],
   ['tokens', '/admin/tokens', '发布令牌'],
@@ -22,9 +23,9 @@ const NAV = [
   ['settings', '/admin/settings', '设置'],
 ];
 const NAV_GROUPS = [
-  ['报告与发布', NAV.slice(0, 5)],
-  ['内容治理', NAV.slice(5, 7)],
-  ['系统管理', NAV.slice(7)],
+  ['报告与发布', NAV.slice(0, 6)],
+  ['内容治理', NAV.slice(6, 8)],
+  ['系统管理', NAV.slice(8)],
 ];
 
 const csrfField = (t) => html`<input type="hidden" name="_csrf" value="${t}">`;
@@ -47,7 +48,14 @@ function postForm(action, csrf, inner, cls = 'inline') {
   return html`<form method="post" action="${action}" class="${cls}">${csrfField(csrf)}${inner}</form>`;
 }
 
-export function adminLayout({ title, body, nav, csrf, flash, assetVer, draftCount = 0 }) {
+// 导航角标：待审稿数、待审批议题数
+function navBadge(k, draftCount, topicCount) {
+  if (k === 'drafts' && draftCount) return html`<span class="badge warn">${draftCount}</span>`;
+  if (k === 'topics' && topicCount) return html`<span class="badge warn">${topicCount}</span>`;
+  return '';
+}
+
+export function adminLayout({ title, body, nav, csrf, flash, assetVer, draftCount = 0, topicCount = 0 }) {
   const v = assetVer || '1';
   return html`<!doctype html>
 <html lang="zh-CN">
@@ -72,10 +80,10 @@ export function adminLayout({ title, body, nav, csrf, flash, assetVer, draftCoun
   </div>
 </header>
 ${nav ? html`<nav class="admin-nav" aria-label="后台导航"><div class="wrap">
-  ${NAV.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${k === 'drafts' && draftCount ? html`<span class="badge warn">${draftCount}</span>` : ''}</a>`)}
+  ${NAV.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${navBadge(k, draftCount, topicCount)}</a>`)}
 </div></nav><details class="admin-menu"><summary>后台菜单 <strong>${NAV.find(([k]) => k === nav)?.[2] || '报告'}</strong></summary>
   <nav aria-label="后台功能菜单">${NAV_GROUPS.map(([heading, links]) => html`<div class="admin-menu-group"><h2>${heading}</h2>
-    ${links.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${k === 'drafts' && draftCount ? html`<span class="badge warn">${draftCount}</span>` : ''}</a>`)}</div>`)}</nav>
+    ${links.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${navBadge(k, draftCount, topicCount)}</a>`)}</div>`)}</nav>
 </details>` : ''}
 <main class="admin-main"><div class="wrap">
   ${flash ? html`<div class="flash ${flash.type || ''}" role="status">${flash.text}</div>` : ''}
@@ -235,7 +243,7 @@ export function draftsPage({ drafts, csrf, ...rest }) {
     <tbody>${drafts.map((d) => html`<tr>
       <td class="title-cell"><a href="/admin/drafts/${d.id}">${d.meta.title}</a><span class="sub">${d.source_name || '粘贴内容'}${d.meta.label ? `，${d.meta.label}` : ''}</span></td>
       <td>${d.target ? html`更新 <a href="/admin/reports/${d.target.id}">${d.target.title}</a>` : html`<span class="badge">新报告</span>`}</td>
-      <td class="nowrap">${d.origin === 'api' ? `命令行（${d.created_by || ''}）` : '后台上传'}</td>
+      <td class="nowrap">${d.origin === 'api' ? `命令行（${d.created_by || ''}）` : d.origin === 'topic' ? html`<a href="/admin/topics/${d.meta.topicId}">议题讨论</a>` : '后台上传'}</td>
       <td class="nowrap">${dateTime(d.created_at)}</td>
       <td><div class="row-actions"><a class="btn sm primary" href="/admin/drafts/${d.id}">审核</a>
         ${postForm(`/admin/drafts/${d.id}/discard`, csrf, confirmBtn('丢弃', '确认丢弃'))}</div></td>
@@ -255,7 +263,8 @@ export function draftReviewPage({ draft, reports, csrf, ...rest }) {
   <div class="page-head">
     <div><h1>审核：${meta.title}</h1>
       <p>${draft.source_name || '粘贴内容'}${meta.label ? `，文档版本 ${meta.label}` : ''}${meta.docDate ? `，文档日期 ${meta.docDate}` : ''}。
-      ${target ? html`将作为 <a href="/admin/reports/${target.id}">${target.title}</a> 的新版本（当前 ${target.cur_label || ''} r${target.cur_seq || 0}）。` : '将创建新报告。'}</p></div>
+      ${target ? html`将作为 <a href="/admin/reports/${target.id}">${target.title}</a> 的新版本（当前 ${target.cur_label || ''} r${target.cur_seq || 0}）。` : '将创建新报告。'}
+      ${meta.topicId ? html`这是<a href="/admin/topics/${meta.topicId}">议题讨论</a>的终稿，提交后与议题关联。` : ''}</p></div>
     <div class="actions">
       <a class="btn" href="/admin/drafts/${draft.id}/preview" target="_blank" rel="noopener">预览（按默认处置）</a>
       ${postForm(`/admin/drafts/${draft.id}/discard`, csrf, confirmBtn('丢弃', '确认丢弃', 'btn danger'))}
@@ -621,6 +630,7 @@ const AUDIT_LABEL = {
   'category.create': '新增报告类型', 'category.update': '修改报告类型', 'category.delete': '删除报告类型',
   'group.primary': '设置主报告', 'group.create': '新建分组', 'group.update': '修改分组', 'group.delete': '删除分组', 'group.assign': '加入分组', 'group.remove': '移出分组', 'group.reorder': '调整组内顺序',
   'backup.policy': '修改备份策略', 'backup.delete': '删除备份',
+  'topic.approve': '通过议题', 'topic.reject': '拒绝议题', 'topic.cancel': '取消议题讨论', 'topic.requeue': '议题重新排队', 'topic.delete': '删除议题', 'topic.publish': '议题报告上架',
   'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'password.change.fail': '修改密码失败', 'backup.create': '手动备份',
 };
 
@@ -860,3 +870,4 @@ export function groupEditPage({ group, members, candidates, primaryId = null, cs
   </section>`;
   return adminLayout({ title: group.title, body, nav: 'groups', csrf, ...rest });
 }
+export { csrfField, confirmBtn, postForm };

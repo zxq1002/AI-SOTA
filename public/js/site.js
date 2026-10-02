@@ -585,3 +585,14 @@
     });
   }
 })();
+
+// 议题申请：说明字数（按字符计，与服务端一致）
+(function () {
+  document.querySelectorAll('textarea[data-counter]').forEach(function (ta) {
+    var out = document.getElementById(ta.getAttribute('data-counter'));
+    if (!out) return;
+    var update = function () { out.textContent = Array.from(ta.value).length; };
+    ta.addEventListener('input', update);
+    update();
+  });
+})();

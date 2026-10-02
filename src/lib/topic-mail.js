@@ -1,0 +1,100 @@
+// 议题通知邮件（纯文本）
+import { config } from '../config.js';
+
+const sign = () => `\n\n——\n${config.siteTitle}\n此邮件由系统自动发送，请勿直接回复。`;
+const quoteTitle = (t) => `《${t.title}》`;
+
+export function verifyMail({ topic, verifyUrl, verifyCode, detailUrl, accessCode }) {
+  return {
+    subject: `【${config.brandName}】请校验邮箱以提交议题：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你在 ${config.siteTitle} 提交了讨论议题${quoteTitle(topic)}。请任选一种方式完成邮箱校验（30 分钟内有效）：
+
+1. 打开验证链接：
+${verifyUrl}
+
+2. 在提交页面输入验证码：${verifyCode}
+
+校验后议题进入管理员审批。之后可凭以下信息随时查看审批与讨论进度：
+
+访问链接：${detailUrl}
+访问码：${accessCode}
+
+如果不是你本人提交，请忽略本邮件，未校验的申请会在 24 小时后自动删除。${sign()}`,
+  };
+}
+
+export function approvedMail({ topic, detailUrl, position }) {
+  return {
+    subject: `【${config.brandName}】议题已通过审批：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的议题${quoteTitle(topic)}已通过管理员审批，进入待讨论队列${position ? `（当前排第 ${position} 位）` : ''}。讨论组同一时间只讨论一个议题，开始讨论与讨论完成时会再发邮件通知你。
+
+查看进度：${detailUrl}
+访问码见提交时的验证邮件；遗忘时可在该页面申请发送新访问码。${sign()}`,
+  };
+}
+
+export function rejectedMail({ topic, reason }) {
+  return {
+    subject: `【${config.brandName}】议题未通过审批：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+很抱歉，你提交的议题${quoteTitle(topic)}未通过管理员审批。
+
+原因：${reason}
+
+欢迎调整后重新提交。${sign()}`,
+  };
+}
+
+export function startedMail({ topic, detailUrl }) {
+  return {
+    subject: `【${config.brandName}】议题开始讨论：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的议题${quoteTitle(topic)}已开始讨论。讨论按讨论组规约进行，默认 1 轮研讨加 2 轮复审，通常需要数小时；额度不足时会暂停，额度恢复后自动继续。
+
+查看进度：${detailUrl}${sign()}`,
+  };
+}
+
+export function completedMail({ topic, detailUrl }) {
+  return {
+    subject: `【${config.brandName}】议题讨论完成：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的议题${quoteTitle(topic)}已讨论完成，可凭访问码查看讨论结果。报告经管理员审核上架后将公开发布，届时会再通知你。
+
+查看结果：${detailUrl}${sign()}`,
+  };
+}
+
+export function publishedMail({ topic, reportUrl }) {
+  return {
+    subject: `【${config.brandName}】议题报告已公开发布：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的议题${quoteTitle(topic)}的讨论报告已上架，所有读者均可阅读：
+
+${reportUrl}
+
+感谢你的提议。${sign()}`,
+  };
+}
+
+export function accessMail({ topic, detailUrl, accessCode }) {
+  return {
+    subject: `【${config.brandName}】议题访问码：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+已为议题${quoteTitle(topic)}生成新的访问码，旧访问码随即失效。
+
+访问链接：${detailUrl}
+访问码：${accessCode}
+
+如果不是你本人申请，可以忽略本邮件，但请留意保管新访问码。${sign()}`,
+  };
+}

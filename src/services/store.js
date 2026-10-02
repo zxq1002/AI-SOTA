@@ -870,6 +870,7 @@ export function createStore(db, { localConfig = {} } = {}) {
       group: overrides.group ? String(overrides.group).trim().slice(0, 80) : undefined,
       groupOrder: overrides.groupOrder ? Number(overrides.groupOrder) : undefined,
       groupPrimary: overrides.groupPrimary ? true : undefined,
+      topicId: overrides.topicId ? Number(overrides.topicId) : undefined,
     };
     const id = randomBytes(9).toString('base64url');
     const t = now();
@@ -981,6 +982,8 @@ export function createStore(db, { localConfig = {} } = {}) {
         setReportGroup(report.id, gid, meta.groupOrder, actor);
         if (meta.groupPrimary) setGroupPrimary(gid, report.id, actor);
       }
+      // 来自讨论议题的终稿：关联议题，前台议题页据此显示上架后的报告
+      if (meta.topicId) db.run('UPDATE topics SET report_id = :rid, updated_at = :t WHERE id = :id', { rid: report.id, t, id: Number(meta.topicId) });
       db.run('DELETE FROM drafts WHERE id = :id', { id: row.id });
       audit(actor, created ? 'report.create' : 'version.create', report.slug, {
         seq: version.seq, label: meta.label, masked, unchanged, publish: !!input.publish,

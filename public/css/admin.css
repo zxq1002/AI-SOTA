@@ -240,3 +240,21 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
   .icon-grid { grid-template-columns: repeat(auto-fill, 44px); }
   .icon-pick { grid-column: 1 / -1; }
 }
+
+/* 议题：执行器状态与详情 */
+.worker-panel .worker-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; }
+.worker-panel h2 { margin: 0; display: flex; align-items: center; gap: 8px; }
+.worker-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px 24px; margin: 14px 0 0; }
+.worker-stats dt { font-size: var(--fs-xs); color: var(--muted); }
+.worker-stats dd { margin: 2px 0 0; font-weight: 600; overflow-wrap: anywhere; }
+.worker-stats dd small { display: block; font-weight: 400; color: var(--muted); font-size: var(--fs-xs); }
+.worker-stats .agents { display: flex; flex-wrap: wrap; gap: 4px 12px; font-weight: 400; font-size: var(--fs-sm); }
+.admin-seg { margin-bottom: 16px; flex-wrap: wrap; }
+.topic-admin-grid { align-items: start; }
+.topic-admin-grid .topic-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.reject-form { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.worker-stats .pf-wide { grid-column: 1 / -1; }
+.pf-list { display: flex; flex-wrap: wrap; gap: 6px 12px; font-weight: 400; }
+.pf-list details { font-size: var(--fs-sm); }
+.pf-list summary { cursor: pointer; list-style: none; }
+.pf-list ul { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: var(--fs-xs); }

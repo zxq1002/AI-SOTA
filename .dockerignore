@@ -7,3 +7,4 @@ public/vendor
 deploy/deploy.env
 test
 cli
+_discuss

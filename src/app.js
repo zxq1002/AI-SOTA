@@ -21,6 +21,9 @@ import { renderMarkdown } from './lib/markdown.js';
 import { lineDiff } from './lib/diff.js';
 import * as pub from './views/public.js';
 import * as adm from './views/admin.js';
+import { createTopicStore } from './services/topics.js';
+import { createMailer } from './lib/mailer.js';
+import { createTopicRoutes } from './routes/topics.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = join(ROOT, 'public');
@@ -107,10 +110,13 @@ const SECURITY_DEFAULTS = {
   publicRatePerMin: 240, searchRatePerMin: 30, auditRetentionDays: 365, maxUploadMB: 15,
 };
 
-export function buildApp({ config: rawConfig, db, logger = false }) {
+// mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
+export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride }) {
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
   const store = createStore(db, { localConfig: readLocalConfig(config.localConfigPath) });
+  const topics = createTopicStore(db, { audit: store.audit });
+  const mailer = mailerOverride !== undefined ? mailerOverride : createMailer(config);
   const signer = createSigner(config.sessionSecret);
   const SESSION_COOKIE = config.secureCookies ? '__Host-rs_sess' : 'rs_sess';
   const loginLimiter = createRateLimiter({ max: 10 });
@@ -136,6 +142,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
     logController: new LogController({ disableRequestLogging: true }),
   });
   app.decorate('store', store);
+  app.decorate('topics', topics);
 
   app.register(cookie);
   app.register(formbody, { bodyLimit: config.maxUploadMB * 1024 * 1024 * 1.4 });
@@ -216,6 +223,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
       flash: takeFlash(req, reply),
       assetVer,
       draftCount: db.get('SELECT COUNT(*) AS n FROM drafts').n,
+      topicCount: topics.pendingCount(),
     };
   }
 
@@ -265,7 +273,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
     const type = String(reply.getHeader('content-type') || '');
     if (type.startsWith('text/html')) reply.header('Content-Security-Policy', CSP);
     // 后台与接口响应一律不缓存（含令牌、审核原文等敏感内容）
-    if (req.url.startsWith('/admin') || req.url.startsWith('/api/')) reply.header('Cache-Control', 'no-store');
+    if (req.url.startsWith('/admin') || req.url.startsWith('/api/') || req.url.startsWith('/internal/')) reply.header('Cache-Control', 'no-store');
     else if (type.startsWith('text/html') && !reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
     return payload;
   });
@@ -278,8 +286,8 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
     if (isAdminArea && allowList && !allowList.check(req.ip)) {
       return reply.code(404).type('text/plain; charset=utf-8').send('Not Found');
     }
-    // 公开页面按来源限流（静态资源与健康检查除外）；搜索单独限流
-    if (!isAdminArea && !url.startsWith('/static/') && url !== '/healthz') {
+    // 公开页面按来源限流（静态资源、健康检查与执行器内部接口除外）；搜索单独限流
+    if (!isAdminArea && !url.startsWith('/static/') && !url.startsWith('/internal/') && url !== '/healthz') {
       const key = clientKey(req.ip);
       if (!publicThrottle(key) || (req.query && req.query.q && !searchThrottle(key))) {
         return reply.code(429).header('Retry-After', '60').type('text/plain; charset=utf-8').send('请求过于频繁，请稍后再试');
@@ -292,7 +300,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
     const status = err instanceof UserError ? err.status : (err.statusCode && err.statusCode < 500 ? err.statusCode : 500);
     if (status >= 500) req.log.error(err);
     const message = status >= 500 ? '服务器内部错误，请查看日志' : (err.code === 'FST_REQ_FILE_TOO_LARGE' ? `文件超过 ${config.maxUploadMB} MB 限制` : err.message);
-    if (req.url.startsWith('/api/')) return reply.code(status).send({ error: message });
+    if (req.url.startsWith('/api/') || req.url.startsWith('/internal/')) return reply.code(status).send({ error: message });
     if (req.admin && req.url.startsWith('/admin') && req.method === 'POST' && status < 500) {
       setFlash(reply, 'error', message);
       const back = req.headers.referer && new URL(req.headers.referer, 'http://x').pathname.startsWith('/admin') ? new URL(req.headers.referer, 'http://x').pathname : '/admin';
@@ -302,7 +310,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
   });
 
   app.setNotFoundHandler((req, reply) => {
-    if (req.url.startsWith('/api/')) return reply.code(404).send({ error: '接口不存在' });
+    if (req.url.startsWith('/api/') || req.url.startsWith('/internal/')) return reply.code(404).send({ error: '接口不存在' });
     return sendHtml(reply, pub.messagePage({ title: '页面不存在', message: '链接可能已失效，或报告已下架。', assetVer, isAdmin: !!req.admin }), 404);
   });
 
@@ -333,6 +341,14 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
   });
 
   app.get('/about', async (req, reply) => sendHtml(reply, pub.aboutPage({ counts: store.publicCounts(), isAdmin: !!req.admin, assetVer })));
+
+  // 议题：前台申请与查看、后台审批与上架、执行器内部接口
+  const topicRoutes = createTopicRoutes({
+    config, store, topics, signer, mailer, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
+    assetVer: () => assetVer, notFound: (reply, req) => notFound(reply, req), messagePage: pub.messagePage, log: app.log,
+  });
+  topicRoutes.registerPublic(app);
+  topicRoutes.registerWorker(app);
 
   // 访问控制：未上架仅管理员可见；私密需口令
   function resolveReport(req, reply) {
@@ -447,7 +463,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
       .send(pub.rssFeed({ rows: list.rows, baseUrl: baseUrl(req) }));
   });
 
-  app.get('/robots.txt', async (req, reply) => reply.type('text/plain').send('User-agent: *\nDisallow: /admin\nDisallow: /api\n'));
+  app.get('/robots.txt', async (req, reply) => reply.type('text/plain').send('User-agent: *\nDisallow: /admin\nDisallow: /api\nDisallow: /internal\nDisallow: /topics/\n'));
 
   // 健康检查不暴露版本信息
   app.get('/healthz', async () => {
@@ -509,6 +525,8 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
     const actor = (req) => req.admin.user;
     const redirectBack = (reply, url) => reply.redirect(url, 303);
 
+    topicRoutes.registerAdmin(admin);
+
     admin.post('/admin/logout', async (req, reply) => {
       store.deleteSession(req.admin.sid);
       clearSessionCookie(reply);
@@ -553,6 +571,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
 
     admin.post('/admin/reports/:id/status', async (req, reply) => {
       const r = store.setStatus(req.params.id, req.body.status, actor(req));
+      if (r.status === 'published') topicRoutes.afterPublish(r.id, req);
       setFlash(reply, 'ok', r.status === 'published' ? `已上架：${r.title}` : `已下架：${r.title}`);
       const ref = req.headers.referer ? new URL(req.headers.referer, 'http://x') : null;
       return redirectBack(reply, ref && ref.pathname.startsWith('/admin') ? ref.pathname + ref.search : '/admin');
@@ -761,6 +780,7 @@ export function buildApp({ config: rawConfig, db, logger = false }) {
         password: isNew && b.visibility === 'private' && b.password ? String(b.password) : null,
       }, actor(req));
       const r = res.report;
+      if (b.publish === '1') topicRoutes.afterPublish(r.id, req);
       const parts = [];
       if (res.unchanged) parts.push('内容与当前版本相同，未生成新版本');
       else parts.push(res.created ? `已创建报告，版本 r${res.version.seq}` : `已生成新版本 r${res.version.seq}`);

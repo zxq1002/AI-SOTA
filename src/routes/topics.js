@@ -1,0 +1,409 @@
+// 议题路由：前台申请与查看、后台审批与上架、讨论执行器内部接口
+import { UserError } from '../services/store.js';
+import { TOPIC_STATUS } from '../services/topics.js';
+import { createRateLimiter, clientKey, safeEqual, sha256 } from '../lib/auth.js';
+import { renderMarkdown } from '../lib/markdown.js';
+import * as tv from '../views/topics.js';
+import * as atv from '../views/admin-topics.js';
+import * as mail from '../lib/topic-mail.js';
+
+const NEW_COOKIE = 'rs_tnew';
+const NEW_TTL = 30 * 60;
+const GRANT_TTL = 30 * 24 * 3600;
+const PUBLISHED_MSG = '报告已上架，公开发布';
+
+/**
+ * @param {object} d 依赖：app.js 中的工具函数与状态
+ */
+export function createTopicRoutes(d) {
+  const { config, store, topics, signer, mailer, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, assetVer, ctx, notFound, log } = d;
+
+  const submitLimiter = createRateLimiter({ max: 5, windowMs: 60 * 60 * 1000 });
+  const verifyLimiter = createRateLimiter({ max: 20 });
+  const accessLimiter = createRateLimiter({ max: 10 });
+  // 单个议题跨所有来源的访问码失败上限：防止分布式猜测
+  const accessTopicLimiter = createRateLimiter({ max: 50, windowMs: 60 * 60 * 1000 });
+  const recoverLimiter = createRateLimiter({ max: 3, windowMs: 60 * 60 * 1000 });
+  const workerAuthLimiter = createRateLimiter({ max: 20 });
+
+  const detailUrl = (req, t) => `${baseUrl(req)}/topics/${encodeURIComponent(t.public_id)}`;
+  const pidPath = (t) => `/topics/${encodeURIComponent(t.public_id)}`;
+
+  // 授权 Cookie 绑定访问码哈希：访问码更换后旧授权自动失效
+  const grantValue = (t) => sha256(`${t.id}:${t.access_hash}`).slice(0, 24);
+  const grantName = (t) => `rs_t${t.id}`;
+  function hasGrant(req, t) {
+    const s = signer.unseal('topic', req.cookies[grantName(t)]);
+    return !!s && s.i === t.id && s.h === grantValue(t);
+  }
+  function grant(reply, t) {
+    reply.setCookie(grantName(t), signer.seal('topic', { i: t.id, h: grantValue(t) }, GRANT_TTL), cookieOpts(GRANT_TTL));
+  }
+
+  // 发信失败不影响主流程：记入议题动态（仅后台可见）与日志
+  function notify(t, msg) {
+    if (!mailer) return;
+    mailer.send({ to: t.email, ...msg }).catch((e) => {
+      log.error(e, `议题 ${t.public_id} 邮件发送失败`);
+      topics.event(t.id, { kind: 'mail', message: `邮件发送失败（${msg.subject}）：${e.message}`, internal: true });
+    });
+  }
+
+  function withReport(t) {
+    if (!t || !t.report_id) return t;
+    const r = store.getReport(t.report_id);
+    return r ? { ...t, report_slug: r.slug, report_status: r.status } : t;
+  }
+
+  /** 报告上架后通知议题提交人（后台上架、审核提交并上架时调用） */
+  function afterPublish(reportId, req) {
+    const t = topics.byReport(reportId);
+    if (!t) return;
+    const r = store.getReport(reportId);
+    if (!r || r.status !== 'published') return;
+    // 只在首次上架时通知；之后提交新版本或下架再上架不重复发信
+    if (topics.events(t.id).some((e) => e.kind === 'status' && e.message === PUBLISHED_MSG)) return;
+    topics.event(t.id, { kind: 'status', message: PUBLISHED_MSG });
+    notify(t, mail.publishedMail({ topic: t, reportUrl: `${baseUrl(req)}/r/${encodeURIComponent(r.slug)}` }));
+  }
+
+  // ============================================================
+  // 前台
+  // ============================================================
+  function registerPublic(app) {
+    const page = (req) => ({ assetVer: assetVer(), isAdmin: !!req.admin });
+    const noStore = (reply) => reply.header('Cache-Control', 'private, no-store');
+
+    app.get('/topics', async (req, reply) => {
+      const list = topics.listPublic().map((t) => ({ ...t, position: topics.queuePosition(t) }));
+      return sendHtml(reply, tv.topicsPage({ topics: list, pending: topics.pendingCount(), canSubmit: !!mailer, ...page(req) }));
+    });
+
+    app.get('/topics/new', async (req, reply) => {
+      if (!mailer) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: '站点尚未配置发信服务，暂时无法接收议题申请。', ...page(req) }), 503);
+      noStore(reply);
+      return sendHtml(reply, tv.topicNewPage({ ...page(req) }));
+    });
+
+    app.post('/topics', async (req, reply) => {
+      if (!mailer) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: '站点尚未配置发信服务，暂时无法接收议题申请。', ...page(req) }), 503);
+      noStore(reply);
+      const b = req.body || {};
+      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), email: String(b.email || '').slice(0, 254) };
+      const fail = (error, status = 400) => sendHtml(reply, tv.topicNewPage({ values, error, ...page(req) }), status);
+      if (!sameOrigin(req)) return fail('来源校验失败，请刷新页面后重试。', 403);
+      // 蜜罐字段：正常用户看不到，机器人填写后静默丢弃
+      if (b.website) return reply.redirect('/topics', 303);
+      const key = clientKey(req.ip);
+      if (submitLimiter.blocked(key)) return fail('提交过于频繁，请一小时后再试。', 429);
+      let created;
+      try {
+        created = topics.create({ ...values, ip: req.ip });
+      } catch (e) {
+        if (e instanceof UserError) return fail(e.message, e.status);
+        throw e;
+      }
+      submitLimiter.fail(key);
+      const t = created.topic;
+      try {
+        await mailer.send({
+          to: t.email,
+          ...mail.verifyMail({
+            topic: t, verifyUrl: `${baseUrl(req)}/topics/confirm/${created.verifyToken}`, verifyCode: created.verifyCode,
+            detailUrl: detailUrl(req, t), accessCode: created.accessCode,
+          }),
+        });
+      } catch (e) {
+        log.error(e, '议题验证邮件发送失败');
+        topics.remove(t.id, 'system');
+        return fail('验证邮件发送失败，请确认邮箱地址无误后重试。', 502);
+      }
+      reply.setCookie(NEW_COOKIE, signer.seal('topic-new', { p: t.public_id, c: created.accessCode }, NEW_TTL), cookieOpts(NEW_TTL));
+      return reply.redirect(`${pidPath(t)}/verify`, 303);
+    });
+
+    // 提交后页面：显示访问码（来自短期 Cookie）与验证码输入框
+    function newCode(req, t) {
+      const s = signer.unseal('topic-new', req.cookies[NEW_COOKIE]);
+      return s && s.p === t.public_id ? s.c : null;
+    }
+
+    app.get('/topics/:pid/verify', async (req, reply) => {
+      const t = topics.getByPublicId(req.params.pid);
+      if (!t) return notFound(reply, req);
+      if (t.status !== 'unverified') return reply.redirect(pidPath(t));
+      noStore(reply);
+      return sendHtml(reply, tv.topicVerifyPage({ topic: t, accessCode: newCode(req, t), baseUrl: baseUrl(req), notice: req.query.sent ? '已重新发送验证邮件。' : null, ...page(req) }));
+    });
+
+    app.post('/topics/:pid/verify', async (req, reply) => {
+      const t = topics.getByPublicId(req.params.pid);
+      if (!t) return notFound(reply, req);
+      noStore(reply);
+      const again = (error, status) => sendHtml(reply, tv.topicVerifyPage({ topic: t, accessCode: newCode(req, t), baseUrl: baseUrl(req), error, ...page(req) }), status);
+      if (!sameOrigin(req)) return again('来源校验失败，请刷新页面后重试。', 403);
+      const key = clientKey(req.ip);
+      if (verifyLimiter.blocked(key)) return again('尝试次数过多，请稍后再试。', 429);
+      let res;
+      try {
+        res = topics.verifyByCode(t.public_id, (req.body || {}).code);
+      } catch (e) {
+        if (!(e instanceof UserError)) throw e;
+        verifyLimiter.fail(key);
+        return again(e.message, e.status);
+      }
+      grant(reply, res.topic);
+      reply.clearCookie(NEW_COOKIE, { path: '/' });
+      return reply.redirect(`${pidPath(t)}?ok=verified`, 303);
+    });
+
+    app.get('/topics/confirm/:token', async (req, reply) => {
+      noStore(reply);
+      let t;
+      try {
+        t = topics.verifyByToken(req.params.token);
+      } catch (e) {
+        if (!(e instanceof UserError)) throw e;
+        return sendHtml(reply, d.messagePage({ title: '验证链接已过期', message: e.message, ...page(req) }), e.status);
+      }
+      if (!t) return sendHtml(reply, d.messagePage({ title: '验证链接无效', message: '链接可能已使用过或已失效。已完成校验的议题可凭访问码查看。', ...page(req) }), 404);
+      grant(reply, t);
+      return reply.redirect(`${pidPath(t)}?ok=verified`, 303);
+    });
+
+    app.post('/topics/:pid/resend', async (req, reply) => {
+      const t = topics.getByPublicId(req.params.pid);
+      if (!t || !mailer) return notFound(reply, req);
+      noStore(reply);
+      const again = (error, status) => sendHtml(reply, tv.topicVerifyPage({ topic: t, accessCode: newCode(req, t), baseUrl: baseUrl(req), error, ...page(req) }), status);
+      if (!sameOrigin(req)) return again('来源校验失败，请刷新页面后重试。', 403);
+      let res;
+      try {
+        res = topics.refreshVerify(t.public_id);
+      } catch (e) {
+        if (!(e instanceof UserError)) throw e;
+        return again(e.message, e.status);
+      }
+      try {
+        await mailer.send({
+          to: t.email,
+          ...mail.verifyMail({
+            topic: res.topic, verifyUrl: `${baseUrl(req)}/topics/confirm/${res.verifyToken}`, verifyCode: res.verifyCode,
+            detailUrl: detailUrl(req, t), accessCode: res.accessCode,
+          }),
+        });
+      } catch (e) {
+        log.error(e, '议题验证邮件重发失败');
+        return again('验证邮件发送失败，请稍后再试。', 502);
+      }
+      reply.setCookie(NEW_COOKIE, signer.seal('topic-new', { p: t.public_id, c: res.accessCode }, NEW_TTL), cookieOpts(NEW_TTL));
+      return reply.redirect(`${pidPath(t)}/verify?sent=1`, 303);
+    });
+
+    app.get('/topics/:pid', async (req, reply) => {
+      const t = withReport(topics.getByPublicId(req.params.pid));
+      if (!t) return notFound(reply, req);
+      if (t.status === 'unverified') return reply.redirect(`${pidPath(t)}/verify`);
+      noStore(reply);
+      const position = topics.queuePosition(t);
+      if (!req.admin && !hasGrant(req, t)) return sendHtml(reply, tv.topicAccessPage({ topic: t, position, ...page(req) }));
+      const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title }).html : '';
+      return sendHtml(reply, tv.topicDetailPage({
+        topic: t, events: topics.events(t.id), position, resultHtml,
+        notice: req.query.ok === 'verified' ? '邮箱已校验，议题进入管理员审批。' : null, ...page(req),
+      }));
+    });
+
+    app.post('/topics/:pid/access', async (req, reply) => {
+      const t = topics.getByPublicId(req.params.pid);
+      if (!t || t.status === 'unverified') return notFound(reply, req);
+      noStore(reply);
+      const position = topics.queuePosition(t);
+      const again = (error, status) => sendHtml(reply, tv.topicAccessPage({ topic: withReport(t), position, error, ...page(req) }), status);
+      if (!sameOrigin(req)) return again('来源校验失败，请刷新页面后重试。', 403);
+      const key = `${clientKey(req.ip)}#${t.id}`;
+      const tkey = `topic#${t.id}`;
+      if (accessLimiter.blocked(key) || accessTopicLimiter.blocked(tkey)) return again('尝试次数过多，请稍后再试。', 429);
+      if (!topics.checkAccess(t, (req.body || {}).code)) {
+        accessLimiter.fail(key);
+        accessTopicLimiter.fail(tkey);
+        return again('访问码不正确。', 401);
+      }
+      accessLimiter.reset(key);
+      grant(reply, t);
+      return reply.redirect(pidPath(t), 303);
+    });
+
+    app.post('/topics/:pid/recover', async (req, reply) => {
+      const t = topics.getByPublicId(req.params.pid);
+      if (!t || t.status === 'unverified' || !mailer) return notFound(reply, req);
+      noStore(reply);
+      const position = topics.queuePosition(t);
+      const again = (o, status = 200) => sendHtml(reply, tv.topicAccessPage({ topic: withReport(t), position, ...o, ...page(req) }), status);
+      if (!sameOrigin(req)) return again({ error: '来源校验失败，请刷新页面后重试。' }, 403);
+      const key = `recover#${t.id}`;
+      if (recoverLimiter.blocked(key) || recoverLimiter.blocked(clientKey(req.ip))) return again({ error: '申请过于频繁，请一小时后再试。' }, 429);
+      recoverLimiter.fail(key);
+      recoverLimiter.fail(clientKey(req.ip));
+      const res = topics.rotateAccess(t.public_id);
+      try {
+        await mailer.send({ to: t.email, ...mail.accessMail({ topic: t, detailUrl: detailUrl(req, t), accessCode: res.accessCode }) });
+      } catch (e) {
+        log.error(e, '议题访问码邮件发送失败');
+        return again({ error: '邮件发送失败，请稍后再试。' }, 502);
+      }
+      return again({ notice: '新访问码已发送到提交邮箱，旧访问码已失效。' });
+    });
+  }
+
+  // ============================================================
+  // 后台
+  // ============================================================
+  function registerAdmin(admin) {
+    const actor = (req) => req.admin.user;
+    const back = (reply, url) => reply.redirect(url, 303);
+    const workerStatus = () => {
+      try { return JSON.parse(store.db.getMeta('worker_status') || 'null'); } catch { return null; }
+    };
+
+    admin.get('/admin/topics', async (req, reply) => {
+      const status = Object.keys(TOPIC_STATUS).includes(req.query.status) ? req.query.status : '';
+      return sendHtml(reply, atv.topicsAdminPage({
+        rows: topics.listAdmin({ status }), counts: topics.counts(), filter: status, worker: workerStatus(), smtp: !!mailer, ...ctx(req, reply),
+      }));
+    });
+
+    admin.get('/admin/topics/:id', async (req, reply) => {
+      const t = withReport(topics.get(req.params.id));
+      if (!t) return notFound(reply, req);
+      const draft = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id) || null;
+      const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title }).html : '';
+      return sendHtml(reply, atv.topicAdminPage({
+        topic: t, events: topics.events(t.id, { includeInternal: true }), position: topics.queuePosition(t), draft, resultHtml,
+        worker: workerStatus(), ...ctx(req, reply),
+      }));
+    });
+
+    admin.post('/admin/topics/:id/approve', async (req, reply) => {
+      const t = topics.approve(req.params.id, actor(req));
+      notify(t, mail.approvedMail({ topic: t, detailUrl: detailUrl(req, t), position: topics.queuePosition(t) }));
+      setFlash(reply, 'ok', `已通过：${t.title}`);
+      return back(reply, `/admin/topics/${t.id}`);
+    });
+
+    admin.post('/admin/topics/:id/reject', async (req, reply) => {
+      const t = topics.reject(req.params.id, (req.body || {}).reason, actor(req));
+      notify(t, mail.rejectedMail({ topic: t, reason: t.reject_reason }));
+      setFlash(reply, 'ok', `已拒绝并通知提交人：${t.title}`);
+      return back(reply, `/admin/topics/${t.id}`);
+    });
+
+    admin.post('/admin/topics/:id/cancel', async (req, reply) => {
+      const t = topics.cancel(req.params.id, actor(req));
+      setFlash(reply, 'ok', '已取消。讨论中的议题会在执行器下次上报进度时停止');
+      return back(reply, `/admin/topics/${t.id}`);
+    });
+
+    admin.post('/admin/topics/:id/requeue', async (req, reply) => {
+      const t = topics.requeue(req.params.id, actor(req));
+      setFlash(reply, 'ok', '已重新排队，执行器会从中断的阶段继续');
+      return back(reply, `/admin/topics/${t.id}`);
+    });
+
+    admin.post('/admin/topics/:id/delete', async (req, reply) => {
+      const t = topics.get(req.params.id);
+      topics.remove(req.params.id, actor(req));
+      setFlash(reply, 'ok', `已删除：${t ? t.title : ''}`);
+      return back(reply, '/admin/topics');
+    });
+
+    // 上架：已有关联报告则直接上架；否则把讨论终稿送入待审稿，按脱敏规则审核后提交
+    admin.post('/admin/topics/:id/publish', async (req, reply) => {
+      const t = topics.get(req.params.id);
+      if (!t) throw new UserError('议题不存在', 404);
+      if (t.status !== 'completed') throw new UserError('议题讨论完成后才能上架');
+      if (t.report_id && store.getReport(t.report_id)) {
+        const r = store.setStatus(t.report_id, 'published', actor(req));
+        store.audit(actor(req), 'topic.publish', t.public_id, { report: r.slug });
+        afterPublish(r.id, req);
+        setFlash(reply, 'ok', `已上架：${r.title}`);
+        return back(reply, `/admin/topics/${t.id}`);
+      }
+      const existing = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id);
+      if (existing) return back(reply, `/admin/drafts/${existing.id}`);
+      const name = `${(t.result_title || t.title).replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80)}.md`;
+      const draft = store.createDraft({
+        sourceName: name, raw: t.result_md, origin: 'topic', actor: actor(req),
+        overrides: { target: 'new', category: 'discussion', topicId: t.id, title: t.result_title || undefined, summary: t.result_summary || undefined },
+      });
+      store.audit(actor(req), 'topic.publish', t.public_id, { draft: draft.id });
+      setFlash(reply, 'ok', '讨论终稿已进入待审核，请确认脱敏处置后勾选“提交后上架”');
+      return back(reply, `/admin/drafts/${draft.id}`);
+    });
+  }
+
+  // ============================================================
+  // 讨论执行器内部接口：宿主机经本机回环端口访问，Caddy 对外屏蔽 /internal/
+  // ============================================================
+  function registerWorker(app) {
+    app.register(async (w) => {
+      w.addHook('preHandler', async (req, reply) => {
+        if (!config.workerToken) return reply.code(404).send({ error: '接口不存在' });
+        const key = clientKey(req.ip);
+        if (workerAuthLimiter.blocked(key)) return reply.code(429).send({ error: '认证失败次数过多' });
+        const h = String(req.headers.authorization || '');
+        const token = h.startsWith('Bearer ') ? h.slice(7).trim().slice(0, 200) : '';
+        if (!token || !safeEqual(token, config.workerToken)) {
+          workerAuthLimiter.fail(key);
+          return reply.code(401).send({ error: '令牌无效' });
+        }
+      });
+
+      const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at });
+
+      w.post('/internal/worker/heartbeat', async (req) => {
+        const b = req.body || {};
+        store.db.setMeta('worker_status', JSON.stringify({
+          at: new Date().toISOString(), version: String(b.version || '').slice(0, 40), host: String(b.host || '').slice(0, 80),
+          state: String(b.state || '').slice(0, 40), message: String(b.message || '').slice(0, 500),
+          preflight: b.preflight && typeof b.preflight === 'object' ? b.preflight : null, agents: b.agents && typeof b.agents === 'object' ? b.agents : null,
+        }).slice(0, 8000));
+        return { ok: true };
+      });
+
+      w.post('/internal/worker/claim', async (req) => {
+        const res = topics.claim();
+        if (!res) return { topic: null };
+        if (res.fresh) notify(res.topic, mail.startedMail({ topic: res.topic, detailUrl: detailUrl(req, res.topic) }));
+        return { topic: brief(res.topic), fresh: res.fresh };
+      });
+
+      w.get('/internal/worker/topics/:id', async (req) => {
+        const t = topics.get(req.params.id);
+        if (!t) throw new UserError('议题不存在', 404);
+        return { topic: brief(t) };
+      });
+
+      w.post('/internal/worker/topics/:id/report', async (req) => {
+        const b = req.body || {};
+        return topics.report(req.params.id, {
+          kind: b.kind, stage: b.stage, message: b.message, internal: !!b.internal, progress: b.progress, workdir: b.workdir,
+        });
+      });
+
+      w.post('/internal/worker/topics/:id/complete', async (req) => {
+        const b = req.body || {};
+        const t = topics.complete(req.params.id, { markdown: b.markdown, title: b.title, summary: b.summary });
+        notify(t, mail.completedMail({ topic: t, detailUrl: detailUrl(req, t) }));
+        return { ok: true, status: t.status };
+      });
+
+      w.post('/internal/worker/topics/:id/fail', async (req) => {
+        const t = topics.fail(req.params.id, String((req.body || {}).message || '').slice(0, 2000));
+        return { ok: true, status: t.status };
+      });
+    });
+  }
+
+  return { registerPublic, registerAdmin, registerWorker, afterPublish };
+}

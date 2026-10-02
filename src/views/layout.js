@@ -31,7 +31,7 @@ export function brand(href = '/', suffix = '') {
  * @param {object} p
  * @param {string} p.title 页面标题
  * @param {*} p.body 主体 HTML
- * @param {string} [p.nav] 当前导航项：reports | about
+ * @param {string} [p.nav] 当前导航项：reports | topics | about
  * @param {string} [p.description]
  * @param {boolean} [p.noindex]
  * @param {boolean} [p.progress] 顶栏显示阅读进度条
@@ -68,7 +68,8 @@ ${p.head || ''}
     <span class="spacer"></span>
     <nav class="nav" aria-label="主导航">
       <a class="hide-sm" href="/" ${p.nav === 'reports' ? raw('aria-current="page"') : ''}>全部报告</a>
-      <a href="/about" ${p.nav === 'about' ? raw('aria-current="page"') : ''}>关于讨论组</a>
+      <a href="/topics" ${p.nav === 'topics' ? raw('aria-current="page"') : ''}><span class="nav-long">讨论</span>议题</a>
+      <a href="/about" ${p.nav === 'about' ? raw('aria-current="page"') : ''}>关于<span class="nav-long">讨论组</span></a>
       ${p.isAdmin ? html`<a class="hide-sm" href="/admin">后台</a>` : ''}
     </nav>
     <a class="icon-btn hide-sm" href="/feed.xml" aria-label="RSS 订阅" title="RSS 订阅">${icons.rss}</a>
@@ -94,6 +95,7 @@ ${p.head || ''}
       <h2>了解</h2>
       <ul>
         <li><a href="/about">关于 AI 讨论组</a></li>
+        <li><a href="/topics">讨论议题</a></li>
         <li><a href="/feed.xml">RSS 订阅</a></li>
       </ul>
     </div>
