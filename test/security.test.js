@@ -200,6 +200,24 @@ test('登录：跨站提交被拒，跳转地址被净化', async () => {
   assert.equal(ok.headers.location, '/admin');
 });
 
+test('无效 PUBLIC_URL 不阻断同源浏览器登录和私密报告解锁，跨站仍被拒', async () => {
+  for (const publicUrl of ['http://reports.test:99999', 'https://reports.test/base', 'https://user:pass@reports.test', '']) {
+    const { app, db } = await makeApp({ publicUrl });
+    const headers = { ...form, origin: 'http://reports.test' };
+    const payload = 'username=admin&password=pass-for-test-1';
+    assert.equal((await app.inject({ method: 'POST', url: '/admin/login', headers, payload })).statusCode, 303, publicUrl);
+    assert.equal((await app.inject({ method: 'POST', url: '/admin/login', headers: form, payload })).statusCode, 303);
+    assert.equal((await app.inject({ method: 'POST', url: '/admin/login', headers: { ...headers, origin: 'http://evil.example' }, payload })).statusCode, 403);
+    // 用真实发布流程生成报告，再设置私密口令，验证另一条 sameOrigin 调用路径。
+    const published = (await app.inject({ method: 'POST', url: '/api/v1/publish', headers: { authorization: 'Bearer env-token-xyz' },
+      payload: { filename: 'private-origin-v1.0.md', content: '# 同源解锁\n\n' + '正文内容。'.repeat(10) } })).json();
+    db.run("UPDATE reports SET visibility='private', password_hash=:hash WHERE slug=:slug", { hash: hashPassword('private-password'), slug: published.slug });
+    const url = `/r/${published.slug}/unlock`;
+    assert.equal((await app.inject({ method: 'POST', url, headers, payload: 'password=private-password' })).statusCode, 303);
+    assert.equal((await app.inject({ method: 'POST', url, headers: { ...headers, origin: 'http://evil.example' }, payload: 'password=private-password' })).statusCode, 403);
+  }
+});
+
 test('安全响应头与缓存策略', async () => {
   const { app } = await makeApp();
   const home = await app.inject('/');

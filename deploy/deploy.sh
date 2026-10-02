@@ -64,7 +64,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$key" in
     DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|CF_WEB_ANALYTICS|ADMIN_USER) ;;
     SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM) ;;
-    DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_REPO_DIR|DISCUSS_AGENTS_UPDATE) ;;
+    DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_AGENTS_UPDATE|PUBLIC_URL) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -100,6 +100,7 @@ SMTP_USER="${SMTP_USER:-}"; SMTP_PASS="${SMTP_PASS:-}"; MAIL_FROM="${MAIL_FROM:-
 DISCUSS_ENABLED="${DISCUSS_ENABLED:-false}"
 DISCUSS_DIR="${DISCUSS_DIR:-}"
 DISCUSS_USER="${DISCUSS_USER:-aidg}"
+DISCUSS_WORKER_USER="${DISCUSS_WORKER_USER:-aidg-worker}"
 DISCUSS_REPO_DIR="${DISCUSS_REPO_ARG:-${DISCUSS_REPO_DIR:-}}"
 DISCUSS_REPO_DIR="${DISCUSS_REPO_DIR/#\~/$HOME}"
 case "$DISCUSS_REPO_DIR" in ''|/*) ;; *) DISCUSS_REPO_DIR="$ROOT/$DISCUSS_REPO_DIR" ;; esac
@@ -107,14 +108,40 @@ DISCUSS_AGENTS_UPDATE="${DISCUSS_AGENTS_UPDATE:-true}"
 $SKIP_AGENTS && DISCUSS_AGENTS_UPDATE=false
 if [ "$DISCUSS_ENABLED" = "true" ]; then
   [[ "$DISCUSS_USER" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "DISCUSS_USER 须为合法的 Linux 用户名"
+  [[ "$DISCUSS_WORKER_USER" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "DISCUSS_WORKER_USER 须为合法的 Linux 用户名"
+  [ "$DISCUSS_USER" != "$DISCUSS_WORKER_USER" ] || die "模型用户与调度器必须使用不同账号"
   [ -n "$DISCUSS_DIR" ] || die "启用 DISCUSS_ENABLED 时须设置 DISCUSS_DIR（服务器上的讨论组项目目录）"
   [[ "$DISCUSS_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "DISCUSS_DIR 须为绝对路径，只能包含字母、数字和 . _ - /"
 fi
 
 if [ "$DOMAIN" = ":80" ] || [ "${DOMAIN#http://}" != "$DOMAIN" ]; then
-  HTTPS=false; SITE_ADDRESS=":80"; PUBLIC_URL=""
+  HTTPS=false; SITE_ADDRESS=":80"
+  PUBLIC_URL="${PUBLIC_URL:-${CHECK_URL:-}}"
+  if [ -z "$PUBLIC_URL" ] && [ "$DOMAIN" != ":80" ]; then PUBLIC_URL="${DOMAIN%/}"; fi
 else
-  HTTPS=true; SITE_ADDRESS="$DOMAIN"; PUBLIC_URL="https://$DOMAIN"
+  HTTPS=true; SITE_ADDRESS="$DOMAIN"; PUBLIC_URL="${PUBLIC_URL:-https://$DOMAIN}"
+fi
+if [ -n "$PUBLIC_URL" ]; then
+  # 保留部署配置的字符约束；地址语义由应用解析器判定，不能只靠正则校验 IP。
+  [[ "$PUBLIC_URL" =~ ^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?/?$ ]] || die "PUBLIC_URL 须为完整的 HTTP/HTTPS 站点地址，不含路径、凭据、查询或片段"
+  PUBLIC_URL="${PUBLIC_URL%/}"
+fi
+if [ "$CMD" = "deploy" ] && [ -n "$SMTP_HOST" ] && [ -z "$PUBLIC_URL" ]; then
+  die "启用议题发信须配置 PUBLIC_URL；HTTP 模式也可通过 CHECK_URL 或 http://站点域名提供对外源地址"
+fi
+if [ "$CMD" = "deploy" ] && [ -n "$PUBLIC_URL" ]; then
+  if command -v node >/dev/null 2>&1; then
+    PUBLIC_URL=$(node "$ROOT/scripts/check-public-url.mjs" "$PUBLIC_URL") || die "对外地址校验未通过，尚未连接服务器"
+  else
+    # --skip-tests 无需本机 Node；只挂载三个校验文件，并禁止校验容器联网。
+    command -v docker >/dev/null 2>&1 || die "地址校验需要 Docker（或本机 Node）"
+    PUBLIC_URL=$(docker run --rm --network none --entrypoint node \
+      -v "$ROOT/package.json:/validator/package.json:ro" \
+      -v "$ROOT/scripts/check-public-url.mjs:/validator/scripts/check-public-url.mjs:ro" \
+      -v "$ROOT/src/lib/site-url.js:/validator/src/lib/site-url.js:ro" \
+      node:26.10.0-alpine /validator/scripts/check-public-url.mjs "$PUBLIC_URL") \
+      || die "对外地址校验未通过，尚未连接服务器"
+  fi
 fi
 
 # 端口与私钥未配置时沿用 ~/.ssh/config
@@ -335,8 +362,9 @@ setup_discuss() {
     warn "未指定或找不到讨论组项目${DISCUSS_REPO_DIR:+ ${DISCUSS_REPO_DIR}}（用 DISCUSS_REPO_DIR 或 --discuss-repo 指定仓库根目录），沿用服务器上的现有副本"
   fi
   rcp "$ROOT/discuss/worker.py" "$stage/worker.py"
+  rcp "$ROOT/deploy/agent-launch.sh" "$stage/agent-launch.sh"
   rcp "$ROOT/deploy/discuss-setup.sh" "$stage/discuss-setup.sh"
-  out=$(rsh "$SUDO env DISCUSS_USER='$DISCUSS_USER' DISCUSS_DIR='$DISCUSS_DIR' DEPLOY_DIR='$DEPLOY_DIR' STAGE='$stage' AGENTS_UPDATE='$DISCUSS_AGENTS_UPDATE' FORCE_RESTART='$RESTART_WORKER' bash '$stage/discuss-setup.sh'" 2>&1) || { printf '%s\n' "$out"; rsh "rm -rf '$stage'" || true; warn "执行器部署失败"; return 0; }
+  out=$(rsh "$SUDO env DISCUSS_USER='$DISCUSS_USER' DISCUSS_WORKER_USER='$DISCUSS_WORKER_USER' DISCUSS_DIR='$DISCUSS_DIR' DEPLOY_DIR='$DEPLOY_DIR' STAGE='$stage' AGENTS_UPDATE='$DISCUSS_AGENTS_UPDATE' FORCE_RESTART='$RESTART_WORKER' bash '$stage/discuss-setup.sh'" 2>&1) || { printf '%s\n' "$out"; rsh "rm -rf '$stage'" || true; warn "执行器部署失败"; return 0; }
   rsh "rm -rf '$stage'" || true
   printf '%s\n' "$out" | grep -v '^NEED_LOGIN' || true
   local need
@@ -497,6 +525,8 @@ EOF
     rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^$k=' .env; printf '%s\\n' '$k=$v'; } > .env.new && mv .env.new .env && chmod 600 .env"
     ok "$k=$v"
   done
+  # HTTP 部署也同步对外地址；未指定时，新申请会保存请求中的站点地址
+  set_env PUBLIC_URL "$PUBLIC_URL" quote
 
   # 议题申请发信配置：设置了才同步；密码用单引号包裹按字面读取
   for k in SMTP_HOST SMTP_PORT SMTP_SECURE SMTP_USER MAIL_FROM SMTP_PASS; do

@@ -44,7 +44,8 @@ if stage in ("draft", "rev2", "rev3"):
 if stage == "final":
     os.makedirs(os.path.join(d, "final"), exist_ok=True)
     open(os.path.join(d, "final", "测试报告-v1.0.md"), "w").write("# 测试报告\\n\\n> 版本：v1.0\\n\\n## 结论\\n\\n终态结论。\\n")
-    res.update(report_file="final/测试报告-v1.0.md", title="测试报告", abstract="测试摘要", passed=True)
+    res.update(report_file="final/测试报告-v1.0.md", title="测试报告", abstract="测试摘要", passed=os.environ.get("FAKE_FINAL_PASSED", "true") == "true")
+    if os.environ.get("FAKE_FINAL_PASSED") == "missing": res.pop("passed")
 os.makedirs(os.path.join(d, "sota", "stages"), exist_ok=True)
 json.dump(res, open(os.path.join(d, "sota", "stages", stage + ".json"), "w"), ensure_ascii=False)
 print(json.dumps({"type": "result", "is_error": False, "result": "ok"}))
@@ -179,4 +180,17 @@ exit 1
   assert.ok(existsSync(join(s.discussHome, done.workdir, 'sota', 'preflight.txt')));
   const hb = await waitFor(() => { const v = s.db.getMeta('worker_status'); return v && JSON.parse(v).preflight ? JSON.parse(v) : null; });
   assert.equal(hb.preflight.providers.Codex.level, 0);
+});
+
+test('端到端：终审未通过或缺少 passed，均中断而不完成', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  for (const value of ['false', 'missing']) {
+    const s = await setup(`final-${value}`);
+    const w = startWorker(s, { FAKE_FINAL_PASSED: value });
+    const failed = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'failed'", { id: s.topicId }));
+    assert.ok(failed, w.output());
+    assert.equal(failed.result_md, null);
+    assert.equal(JSON.parse(failed.progress).stages.find((s) => s.key === 'final').status, 'failed');
+    assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '%终审未确认通过%'", { id: s.topicId }));
+    assert.ok(!s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND message = '讨论完成，等待管理员上架'", { id: s.topicId }));
+  }
 });

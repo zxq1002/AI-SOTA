@@ -5,6 +5,8 @@ import sys
 import tempfile
 import time
 import unittest
+import signal
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -129,6 +131,101 @@ class PromptsAndParsing(unittest.TestCase):
             self.assertTrue(worker.looks_like_quota_error(s), s)
         for s in ("council 完成", "额度检查通过", "Error: ENOENT"):
             self.assertFalse(worker.looks_like_quota_error(s), s)
+
+
+class LifecycleRegression(unittest.TestCase):
+    def test_recycled_id_uses_new_directory_and_does_not_upload_old_result(self):
+        with tempfile.TemporaryDirectory(prefix="worker-identity-") as tmp, patch.object(worker, "HOME", Path(tmp)):
+            old = {"id": 7, "publicId": "old-public", "title": "旧议题", "body": "旧正文"}
+            current = {**old, "publicId": "new-public", "title": "新议题"}
+            wd = worker.ensure_workdir(old)
+            (wd / "final").mkdir()
+            (wd / "final" / "report.md").write_text("OLD_REPORT_MARKER")
+            for key, _, _ in worker.STAGES:
+                (wd / "sota" / "stages" / f"{key}.json").write_text(json.dumps({
+                    "status": "done", "passed": True, "report_file": "final/report.md", "need_next_round": False,
+                }))
+            self.assertIsNone(worker.find_workdir(current))
+            self.assertIsNone(worker.find_workdir({**current, "workdir": str(wd.relative_to(worker.HOME))}))
+            self.assertEqual(worker.find_workdir(old), wd)
+            stages, calls = [], []
+            def run_stage(new_wd, stage):
+                stages.append(stage)
+                if stage == "final":
+                    (new_wd / "final").mkdir()
+                    (new_wd / "final/report.md").write_text("NEW_REPORT_MARKER")
+                (new_wd / "sota/stages" / f"{stage}.json").write_text(json.dumps({
+                    "status": "done", "passed": True, "report_file": "final/report.md", "need_next_round": False,
+                }))
+            w = worker.Worker()
+            with patch.object(w, "report"), patch.object(w, "run_stage", side_effect=run_stage), patch.object(worker, "api_retry", side_effect=lambda m, p, b: calls.append((p, b))):
+                w.run_topic(current)
+            self.assertIn("r1", stages)
+            self.assertIn("final", stages)
+            self.assertEqual(calls[0][1]["markdown"], "NEW_REPORT_MARKER")
+            self.assertEqual(json.loads((wd / "sota/topic.json").read_text())["publicId"], old["publicId"])
+
+    def test_deleted_topic_stops_but_transient_api_errors_do_not(self):
+        for status in (404, 503):
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "test"}
+            def api(method, *_args):
+                if method == "GET":
+                    raise worker.ApiError("mock", status=status)
+                return {}
+            with patch.object(worker, "api", side_effect=api), patch.object(w, "agent_versions", return_value={}):
+                w.heartbeat()
+            self.assertEqual(w.cancel.is_set(), status == 404)
+            w.cancel.clear()
+            with patch.object(worker, "api", side_effect=worker.ApiError("mock", status=status)):
+                if status == 404:
+                    with self.assertRaises(worker.Cancelled):
+                        w.report("info", "进度")
+                else:
+                    w.report("info", "进度")
+            self.assertEqual(w.cancel.is_set(), status == 404)
+
+    def test_final_failed_gate_is_not_a_resumable_completed_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            (wd / "sota/stages").mkdir(parents=True)
+            for value in (False, None, "true", True):
+                (wd / "sota/stages/final.json").write_text(json.dumps({"status": "done", "passed": value}))
+                self.assertEqual(worker.stage_done(wd, "final"), value is True)
+
+    def test_timeout_kills_ignoring_process_and_pipe_holding_descendant(self):
+        for fork_child in (False, True):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "AGENT_USER", ""):
+                wd = worker.ensure_workdir({"id": 1, "publicId": "timeout", "title": "t", "body": "b"})
+                fake = Path(tmp) / "claude"
+                fake.write_text(f'#!{sys.executable}\nimport os,signal,time\n'
+                                + ('if os.fork():\n    time.sleep(60)\nelse:\n    signal.signal(signal.SIGTERM,signal.SIG_IGN)\n    time.sleep(60)\n' if fork_child else
+                                   'signal.signal(signal.SIGTERM,signal.SIG_IGN)\ntime.sleep(60)\n'))
+                fake.chmod(0o755)
+                w = worker.Worker()
+                try:
+                    with patch.object(worker, "CLAUDE_BIN", str(fake)), patch.object(worker, "STAGE_TIMEOUT", 0.3), patch.object(worker, "TERMINATE_GRACE_SEC", 0.2):
+                        started = time.monotonic()
+                        code, _, _ = w.run_claude(wd, "r1", 1)
+                        self.assertNotEqual(code, 0)
+                        self.assertLess(time.monotonic() - started, 3)
+                finally:
+                    if w.proc:
+                        worker.signal_group(w.proc, signal.SIGKILL)
+
+
+class StartupConfiguration(unittest.TestCase):
+    def test_missing_agent_user_exits_with_configuration_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "CLAUDE.md").write_text("测试规约")
+            with patch.multiple(worker, TOKEN="test-token", HOME=home, AGENT_USER="missing-agent"), \
+                    patch.dict(os.environ, {"DISCUSS_HOME": tmp}), \
+                    patch.object(worker.pwd, "getpwnam", side_effect=KeyError("missing-agent")):
+                with self.assertRaises(SystemExit) as exit:
+                    worker.main()
+                self.assertIn("模型用户 missing-agent 不存在", str(exit.exception))
+                self.assertIn("DISCUSS_AGENT_USER", str(exit.exception))
 
 
 if __name__ == "__main__":

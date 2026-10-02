@@ -25,6 +25,7 @@
 import fcntl
 import json
 import os
+import pwd
 import re
 import signal
 import socket
@@ -37,7 +38,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.0.2"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -46,6 +47,9 @@ STAGE_TIMEOUT = int(float(os.environ.get("STAGE_TIMEOUT_MIN", "240")) * 60)
 MAX_ATTEMPTS = int(os.environ.get("STAGE_MAX_ATTEMPTS", "2"))
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "claude")
 CLAUDE_MODEL = os.environ.get("CLAUDE_HOST_MODEL", "")
+AGENT_USER = os.environ.get("DISCUSS_AGENT_USER", "")
+AGENT_LAUNCHER = "/opt/ai-sota-discuss/agent-launch.sh"
+TERMINATE_GRACE_SEC = 30
 STATE_DIR = Path(os.environ.get("WORKER_STATE_DIR", str(Path.home() / ".ai-sota-worker")))
 
 POLL_SEC = 30
@@ -76,7 +80,7 @@ QUOTA_ERROR_RE = re.compile(
 QUOTA_WAIT_MAX = 6  # 单个阶段因额度中断后最多等待重做的次数，超过按失败处理（防止误判导致死循环）
 
 
-# 子进程（claude 会话、额度检查脚本、CLI）不继承执行器自身的接口令牌与地址：议题文本不可信，会话中的命令拿不到站点凭据
+# 环境过滤只是纵深防御；生产部署还通过 sudo 的限定启动器切换到不同 UID，保护父进程中的令牌
 _WORKER_ONLY_ENV = {"DISCUSS_WORKER_TOKEN", "SOTA_API", "WORKER_ENV_FILE"}
 
 
@@ -84,6 +88,40 @@ def child_env(**extra):
     env = {k: v for k, v in os.environ.items() if k not in _WORKER_ONLY_ENV}
     env.update(extra)
     return env
+
+
+def agent_command(cmd, session_file=None):
+    """生产环境统一切换模型用户；本地测试可直接运行假 CLI。sudo 默认重置环境。"""
+    if AGENT_USER:
+        session = ["--session-file", str(session_file)] if session_file else []
+        return ["sudo", "-n", "-H", "-u", AGENT_USER, "-g", AGENT_USER, "--", AGENT_LAUNCHER, *session, *cmd]
+    return cmd
+
+
+def signal_group(p, sig):
+    # 跨 UID 时调度器无权直接杀模型进程；由限定启动器以模型 UID 发送信号。
+    # 模型命令单独建立会话，不能假设 sudo 监控进程与模型属于同一进程组。
+    pid_file = getattr(p, "agent_pid_file", None)
+    if AGENT_USER and pid_file:
+        try:
+            group_id = int(pid_file.read_text().strip())
+            if group_id <= 1:
+                raise ValueError("非法模型进程组")
+            subprocess.run(agent_command(["/bin/kill", f"-{sig.name}", "--", f"-{group_id}"]),
+                           env=child_env(), capture_output=True, timeout=10)
+        except FileNotFoundError:
+            pass  # 尚未进入模型会话时，由下面的信号终止 sudo 启动过程
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            log(f"模型进程组信号发送失败：{e}")
+    # 组长可能已经退出，但后代仍持有 stdout 管道，仍须按进程组清理
+    try:
+        os.killpg(p.pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if not AGENT_USER:
+            raise
+        # sudo 可能直接执行另一 UID 的命令，模型组已由上面的启动器处理。
 
 
 def log(msg):
@@ -102,7 +140,9 @@ def iso(ts):
 # 站点内部接口
 # ---------------------------------------------------------------------------
 class ApiError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 def api(method, path, body=None, timeout=30):
@@ -117,7 +157,7 @@ def api(method, path, body=None, timeout=30):
             return json.loads(res.read() or b"{}")
     except urllib.error.HTTPError as e:
         detail = e.read()[:300].decode(errors="replace")
-        raise ApiError(f"{method} {path} → HTTP {e.code} {detail}") from e
+        raise ApiError(f"{method} {path} → HTTP {e.code} {detail}", status=e.code) from e
     except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
         raise ApiError(f"{method} {path} → {e}") from e
 
@@ -219,19 +259,20 @@ def topic_markdown(t):
 
 def find_workdir(t):
     debates = HOME / "debates"
+    def matches(p):
+        try:
+            data = json.loads((p / "sota" / "topic.json").read_text())
+            return data.get("id") == t["id"] and data.get("publicId") == t["publicId"]
+        except (OSError, ValueError, AttributeError):
+            return False
     if t.get("workdir"):
         p = HOME / t["workdir"]
-        if p.is_dir():
+        if p.is_dir() and matches(p):
             return p
     if debates.is_dir():
         for p in debates.iterdir():
-            meta = p / "sota" / "topic.json"
-            if meta.is_file():
-                try:
-                    if json.loads(meta.read_text()).get("id") == t["id"]:
-                        return p
-                except ValueError:
-                    continue
+            if p.is_dir() and matches(p):
+                return p
     return None
 
 
@@ -267,7 +308,7 @@ def skipped_stages(wd):
 
 def stage_done(wd, stage):
     r = load_result(wd, stage)
-    return bool(r and r.get("status") == "done")
+    return bool(r and r.get("status") == "done" and (stage != "final" or r.get("passed") is True))
 
 
 def progress_snapshot(wd, current=None, waiting=None, failed=None):
@@ -277,10 +318,10 @@ def progress_snapshot(wd, current=None, waiting=None, failed=None):
         r = load_result(wd, key) or {}
         if key in skip:
             status = "skipped"
-        elif r.get("status") == "done":
-            status = "done"
         elif key == failed:
             status = "failed"
+        elif r.get("status") == "done" and (key != "final" or r.get("passed") is True):
+            status = "done"
         elif key == current:
             status = "waiting" if waiting else "running"
         else:
@@ -404,7 +445,7 @@ class Worker:
     @staticmethod
     def file_stamps():
         out = {}
-        for p in (__file__, os.environ.get("WORKER_ENV_FILE", "")):
+        for p in (__file__, os.environ.get("WORKER_ENV_FILE", ""), AGENT_LAUNCHER if AGENT_USER else ""):
             try:
                 out[p] = os.stat(p).st_mtime
             except OSError:
@@ -416,15 +457,25 @@ class Worker:
         if time.time() - self.ready_at < 300:
             return self.ready_msg
         msg = None
-        missing = [c for c in (CLAUDE_BIN, "codex", "agy") if not any(
-            os.access(os.path.join(d, c), os.X_OK) for d in os.environ.get("PATH", "").split(os.pathsep)) and not os.access(c, os.X_OK)]
+        if AGENT_USER:
+            try:
+                check = subprocess.run(agent_command(["sh", "-c", 'for c do command -v "$c" >/dev/null || echo "$c"; done', "sh", CLAUDE_BIN, "codex", "agy"]),
+                                       capture_output=True, text=True, timeout=60, env=child_env())
+                if check.returncode:
+                    return "模型用户启动器不可用，请检查 sudo 授权与部署配置"
+                missing = check.stdout.splitlines()
+            except (OSError, subprocess.SubprocessError):
+                return "模型用户启动器不可用，请重新部署"
+        else:
+            missing = [c for c in (CLAUDE_BIN, "codex", "agy") if not any(
+                os.access(os.path.join(d, c), os.X_OK) for d in os.environ.get("PATH", "").split(os.pathsep)) and not os.access(c, os.X_OK)]
         if missing:
             msg = f"缺少命令：{'、'.join(missing)}，请重新部署以安装"
         else:
             try:
-                r = subprocess.run([CLAUDE_BIN, "auth", "status", "--json"], capture_output=True, text=True, timeout=60, env=child_env())
+                r = subprocess.run(agent_command([CLAUDE_BIN, "auth", "status", "--json"]), capture_output=True, text=True, timeout=60, env=child_env())
                 if r.returncode == 0 and not json.loads(r.stdout or "{}").get("loggedIn", True):
-                    msg = "Claude Code 未登录，请以执行器用户运行 claude 完成登录"
+                    msg = "Claude Code 未登录，请以模型用户运行 claude 完成登录"
             except (OSError, subprocess.SubprocessError, ValueError) as e:
                 log(f"检查 Claude 登录状态失败：{e}")
         self.ready_at, self.ready_msg = time.time(), msg
@@ -446,7 +497,7 @@ class Worker:
             out = {}
             for name, cmd in (("claude", CLAUDE_BIN), ("codex", "codex"), ("agy", "agy")):
                 try:
-                    r = subprocess.run([cmd, "--version"], capture_output=True, text=True, timeout=30, env=child_env())
+                    r = subprocess.run(agent_command([cmd, "--version"]), capture_output=True, text=True, timeout=30, env=child_env())
                     m = re.search(r"\d+\.\d+(?:\.\d+)?", r.stdout + r.stderr)
                     out[name] = m.group(0) if m else "未知"
                 except (OSError, subprocess.SubprocessError):
@@ -469,7 +520,13 @@ class Worker:
                 if status != "discussing":
                     log(f"议题 {t['publicId']} 状态变为 {status}，停止讨论")
                     self.stop_current()
-            except (ApiError, KeyError, TypeError) as e:
+            except ApiError as e:
+                if e.status == 404:
+                    log(f"议题 {t['publicId']} 已删除，停止讨论")
+                    self.stop_current()
+                else:
+                    log(f"查询议题状态失败：{e}")
+            except (KeyError, TypeError) as e:
                 log(f"查询议题状态失败：{e}")
 
     def heartbeat_loop(self):
@@ -481,15 +538,12 @@ class Worker:
         self.cancel.set()
         with self.lock:
             p = self.proc
-        if p and p.poll() is None:
+        if p:
+            signal_group(p, signal.SIGTERM)
             try:
-                os.killpg(p.pid, signal.SIGTERM)
-                try:
-                    p.wait(30)
-                except subprocess.TimeoutExpired:
-                    os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                p.wait(TERMINATE_GRACE_SEC)
+            except subprocess.TimeoutExpired:
+                signal_group(p, signal.SIGKILL)
 
     def report(self, kind, message=None, stage=None, progress=None, internal=False, workdir=None):
         if not self.topic:
@@ -502,6 +556,8 @@ class Worker:
             if not r.get("active", True):
                 self.cancel.set()
         except ApiError as e:
+            if e.status == 404:
+                self.stop_current()
             log(f"上报进度失败：{e}")
         if self.cancel.is_set():
             raise Cancelled()
@@ -522,7 +578,7 @@ class Worker:
         args = ["bash", str(script)]
         while True:
             try:
-                r = subprocess.run(args, capture_output=True, text=True, timeout=300, cwd=str(HOME), stdin=subprocess.DEVNULL, env=child_env())
+                r = subprocess.run(agent_command(args), capture_output=True, text=True, timeout=300, cwd=str(HOME), stdin=subprocess.DEVNULL, env=child_env())
                 out, code = r.stdout + r.stderr, r.returncode
             except (OSError, subprocess.SubprocessError) as e:
                 self.report("info", f"额度检查脚本运行失败，继续讨论：{e}", stage=stage, internal=True)
@@ -557,14 +613,26 @@ class Worker:
         logf = wd / "sota" / "logs" / f"{stage}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-a{attempt}.log"
         log(f"开始阶段 {stage}（第 {attempt} 次），日志 {logf}")
         with open(logf, "w") as out:
-            p = subprocess.Popen(cmd, cwd=str(HOME), env=env, stdout=subprocess.PIPE, stderr=out, text=True, start_new_session=True)
+            pid_file = logf.with_suffix(".pid") if AGENT_USER else None
+            if pid_file:
+                pid_file.unlink(missing_ok=True)
+            p = subprocess.Popen(agent_command(cmd, session_file=pid_file), cwd=str(HOME), env=env, stdout=subprocess.PIPE, stderr=out, text=True, start_new_session=True)
+            p.agent_pid_file = pid_file
             with self.lock:
                 self.proc = p
             try:
                 stdout, _ = p.communicate(timeout=STAGE_TIMEOUT)
             except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGTERM)
-                stdout, _ = p.communicate()
+                signal_group(p, signal.SIGTERM)
+                try:
+                    stdout, _ = p.communicate(timeout=TERMINATE_GRACE_SEC)
+                except subprocess.TimeoutExpired:
+                    signal_group(p, signal.SIGKILL)
+                    try:
+                        stdout, _ = p.communicate(timeout=TERMINATE_GRACE_SEC)
+                    except subprocess.TimeoutExpired:
+                        p.stdout.close()
+                        raise RuntimeError("超时进程组已强制终止，但输出管道未关闭")
                 out.write(f"\n[worker] 超过 {STAGE_TIMEOUT // 60} 分钟，已终止\n")
             finally:
                 with self.lock:
@@ -594,6 +662,10 @@ class Worker:
                 self.set_busy(None)
             result = load_result(wd, stage)
             if result and result.get("status") == "done":
+                if stage == "final" and result.get("passed") is not True:
+                    self.report("error", "Codex 终审未确认通过", stage=stage, internal=True,
+                                progress=progress_snapshot(wd, failed=stage))
+                    raise RuntimeError("Codex 终审未确认通过，不能标记讨论完成")
                 summary = str(result.get("summary") or "").strip()[:400]
                 self.report("stage", f"完成：{STAGE_NAME[stage]}" + (f"。{summary}" if summary else ""), stage=stage,
                             progress=progress_snapshot(wd))
@@ -630,6 +702,8 @@ class Worker:
                     continue
                 self.run_stage(wd, key)
             final = load_result(wd, "final") or {}
+            if final.get("passed") is not True:
+                raise RuntimeError("Codex 终审未确认通过，不能标记讨论完成")
             path = (wd / str(final.get("report_file", ""))).resolve()
             if not str(path).startswith(str(wd.resolve()) + os.sep) or not path.is_file():
                 raise RuntimeError(f"终稿文件不存在或不在讨论目录内：{final.get('report_file')}")
@@ -681,6 +755,18 @@ def main():
         sys.exit("缺少 DISCUSS_WORKER_TOKEN")
     if not os.environ.get("DISCUSS_HOME") or not (HOME / "CLAUDE.md").is_file():
         sys.exit(f"讨论组项目目录 {HOME} 不存在或缺少 CLAUDE.md")
+    if os.environ.get("WORKER_REQUIRE_UID_ISOLATION") == "1" and not AGENT_USER:
+        sys.exit("生产执行器必须配置独立的 DISCUSS_AGENT_USER")
+    if AGENT_USER:
+        try:
+            agent = pwd.getpwnam(AGENT_USER)
+        except KeyError:
+            sys.exit(f"模型用户 {AGENT_USER} 不存在，请检查 DISCUSS_AGENT_USER 并重新部署")
+        if agent.pw_uid == os.getuid():
+            sys.exit("模型用户与调度器必须使用不同 UID")
+    # 新目录继承讨论目录的模型用户组，调度器与模型用户均可读写产物
+    if AGENT_USER:
+        os.umask(0o007)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     lock = open(STATE_DIR / "worker.lock", "w")
     try:

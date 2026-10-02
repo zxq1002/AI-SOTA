@@ -2,7 +2,7 @@
 # 讨论组执行器的服务器端安装脚本：由 deploy.sh 上传后以 root 运行，不要手工执行
 #
 # 完成以下工作（均可重复执行）：
-#   1. 安装基础依赖（git curl jq python3），创建专用低权限用户（默认 aidg，不加入 sudo、docker 组）；
+#   1. 安装基础依赖，创建模型用户 aidg 与持有站点令牌的调度器用户 aidg-worker；
 #   2. 把本机上传的讨论组项目文件解压到讨论目录（保留服务器上已有的 debates/ 讨论产物）；
 #   3. 安装或升级 Claude Code、Codex、Antigravity 与 claude-octopus 插件（AGENTS_UPDATE=false 时跳过安装与升级）；
 #   4. 检查三家 CLI 的登录状态，未登录时给出登录步骤；
@@ -14,21 +14,30 @@ set -euo pipefail
 
 : "${DISCUSS_USER:?}" "${DISCUSS_DIR:?}" "${DEPLOY_DIR:?}" "${STAGE:?}"
 AGENTS_UPDATE="${AGENTS_UPDATE:-true}"
+DISCUSS_WORKER_USER="${DISCUSS_WORKER_USER:-aidg-worker}"
 FORCE_RESTART="${FORCE_RESTART:-false}"
 WORKER_DIR=/opt/ai-sota-discuss
 ENV_FILE=/etc/ai-sota-discuss.env
 UNIT=/etc/systemd/system/ai-sota-discuss.service
 SERVICE=ai-sota-discuss
+SUDOERS=/etc/sudoers.d/ai-sota-discuss
 
 ok()   { printf '  ✓ %s\n' "$*"; }
 warn() { printf '  ! %s\n' "$*"; }
 die()  { printf '  ✗ %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" = "0" ] || die "需要以 root 运行"
+[ "$DISCUSS_USER" != "$DISCUSS_WORKER_USER" ] || die "模型用户与调度器必须使用不同账号"
+for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
+  [[ "$u" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "非法用户名称"
+done
+previous_user=$(sed -n 's/^User=//p' "$UNIT" 2>/dev/null || true)
+before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/agent-launch.sh" "$ENV_FILE" "$UNIT" "$SUDOERS" 2>/dev/null || true; } | sha256sum | cut -c1-16)
 
 # ---------- 1. 依赖与用户 ----------
 missing=()
-for c in git curl jq python3; do command -v "$c" >/dev/null 2>&1 || missing+=("$c"); done
+for c in git curl jq python3 sudo; do command -v "$c" >/dev/null 2>&1 || missing+=("$c"); done
+command -v setpriv >/dev/null 2>&1 || missing+=(util-linux)
 if [ ${#missing[@]} -gt 0 ]; then
   if command -v apt-get >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" >/dev/null \
@@ -45,19 +54,33 @@ if ! id -u "$DISCUSS_USER" >/dev/null 2>&1; then
   ok "已创建专用用户 $DISCUSS_USER"
 fi
 UHOME=$(getent passwd "$DISCUSS_USER" | cut -d: -f6)
+if ! id -u "$DISCUSS_WORKER_USER" >/dev/null 2>&1; then
+  useradd --system --create-home --home-dir /var/lib/ai-sota-discuss --shell /usr/sbin/nologin "$DISCUSS_WORKER_USER"
+fi
+[ "$(id -u "$DISCUSS_USER")" != "$(id -u "$DISCUSS_WORKER_USER")" ] || die "模型用户与调度器的 UID 不能相同"
+[ "$(id -u "$DISCUSS_USER")" != "0" ] && [ "$(id -u "$DISCUSS_WORKER_USER")" != "0" ] || die "讨论服务不能使用 root 身份"
+WHOME=$(getent passwd "$DISCUSS_WORKER_USER" | cut -d: -f6)
+usermod -aG "$DISCUSS_USER" "$DISCUSS_WORKER_USER"
+chmod 700 "$WHOME"
 # 执行器以跳过权限确认的方式运行 Claude Code，处理的是站外提交的议题：用户不得拥有提权或 Docker 能力
-for g in sudo wheel admin docker; do
-  if id -nG "$DISCUSS_USER" | tr ' ' '\n' | grep -qx "$g"; then warn "用户 $DISCUSS_USER 属于 $g 组，建议移出：gpasswd -d $DISCUSS_USER $g"; fi
+for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
+  for g in sudo wheel admin docker; do
+    if id -nG "$u" | tr ' ' '\n' | grep -qx "$g"; then die "用户 $u 属于 $g 组，请先移出该组"; fi
+  done
 done
 
 # ---------- 2. 讨论组项目 ----------
 mkdir -p "$DISCUSS_DIR"
 chown "$DISCUSS_USER:$DISCUSS_USER" "$DISCUSS_DIR"
-chmod 750 "$DISCUSS_DIR"
+chmod 2770 "$DISCUSS_DIR"
 if [ -f "$STAGE/repo.tar.gz" ]; then
   sudo -u "$DISCUSS_USER" tar -xzf - -C "$DISCUSS_DIR" < "$STAGE/repo.tar.gz"
   ok "讨论组项目已同步到 $DISCUSS_DIR（保留已有 debates/）"
 fi
+# 共享产物组供调度器读写；模型用户不能访问调度器的家目录与进程环境
+chgrp -R "$DISCUSS_USER" "$DISCUSS_DIR"
+chmod -R g+rwX "$DISCUSS_DIR"
+find "$DISCUSS_DIR" -type d -exec chmod g+s {} +
 [ -f "$DISCUSS_DIR/CLAUDE.md" ] || warn "$DISCUSS_DIR 缺少 CLAUDE.md：执行器无法启动，请确认 DISCUSS_REPO_DIR 指向讨论组项目"
 
 # ---------- 3、4. CLI 安装、升级与登录检查（以专用用户执行） ----------
@@ -131,9 +154,13 @@ rm -f "$log"
 AGENTS
 
 # ---------- 5. 执行器与服务 ----------
-before_sum=$({ cat "$WORKER_DIR/worker.py" "$ENV_FILE" "$UNIT" 2>/dev/null || true; } | sha256sum | cut -c1-16)
-install -d -m 755 "$WORKER_DIR"
-install -m 644 "$STAGE/worker.py" "$WORKER_DIR/worker.py"
+install -d -o root -g root -m 755 "$WORKER_DIR"
+install -o root -g root -m 644 "$STAGE/worker.py" "$WORKER_DIR/worker.py"
+install -o root -g root -m 755 "$STAGE/agent-launch.sh" "$WORKER_DIR/agent-launch.sh"
+# 唯一 sudo 授权：只能切换为模型用户运行 root 所有的启动器，无权成为 root。
+printf '%s ALL=(%s:%s) NOPASSWD: %s/agent-launch.sh\n' "$DISCUSS_WORKER_USER" "$DISCUSS_USER" "$DISCUSS_USER" "$WORKER_DIR" > "$STAGE/sudoers"
+visudo -cf "$STAGE/sudoers" >/dev/null || die "模型启动器 sudoers 校验失败"
+install -o root -g root -m 440 "$STAGE/sudoers" "$SUDOERS"
 
 token=$(sed -n 's/^DISCUSS_WORKER_TOKEN=//p' "$DEPLOY_DIR/.env" | tail -1)
 [ -n "$token" ] || die "站点 .env 中缺少 DISCUSS_WORKER_TOKEN"
@@ -143,9 +170,11 @@ cat > "$ENV_FILE.tmp" <<EOF
 SOTA_API=http://127.0.0.1:3080
 DISCUSS_WORKER_TOKEN=$token
 DISCUSS_HOME=$DISCUSS_DIR
+DISCUSS_AGENT_USER=$DISCUSS_USER
+WORKER_REQUIRE_UID_ISOLATION=1
 WORKER_ENV_FILE=$ENV_FILE
 EOF
-# systemd 以 root 读取 EnvironmentFile 后再切换用户：执行器用户（以及它启动的 claude 会话）无法直接读取该文件
+# systemd 以 root 读取令牌，再切换为调度器；模型进程运行在另一 UID 下。
 chown root:root "$ENV_FILE.tmp"
 chmod 600 "$ENV_FILE.tmp"
 mv "$ENV_FILE.tmp" "$ENV_FILE"
@@ -160,31 +189,37 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=$DISCUSS_USER
+User=$DISCUSS_WORKER_USER
 WorkingDirectory=$DISCUSS_DIR
 EnvironmentFile=$ENV_FILE
-Environment=HOME=$UHOME
-Environment=PATH=$UHOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=$WHOME
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/env python3 $WORKER_DIR/worker.py
 Restart=always
 RestartSec=30
 KillMode=control-group
 TimeoutStopSec=60
-NoNewPrivileges=true
+# 调度器需执行上面的限定 sudo；启动器在切换 UID 后为模型进程设置 no-new-privileges。
+NoNewPrivileges=false
+UMask=0007
+ProtectProc=invisible
 PrivateTmp=true
 ProtectSystem=full
 
 [Install]
 WantedBy=multi-user.target
 EOF
-after_sum=$(cat "$WORKER_DIR/worker.py" "$ENV_FILE" "$UNIT" | sha256sum | cut -c1-16)
+after_sum=$(cat "$WORKER_DIR/worker.py" "$WORKER_DIR/agent-launch.sh" "$ENV_FILE" "$UNIT" "$SUDOERS" | sha256sum | cut -c1-16)
 
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1
-busy="$UHOME/.ai-sota-worker/busy.json"
+busy="$WHOME/.ai-sota-worker/busy.json"
 if ! systemctl is-active --quiet "$SERVICE"; then
   systemctl restart "$SERVICE"
   ok "执行器服务已启动"
+elif [ "$previous_user" != "$DISCUSS_WORKER_USER" ]; then
+  systemctl restart "$SERVICE"
+  ok "已切换为独立调度器 UID，当前阶段重启后续做"
 elif [ "$before_sum" != "$after_sum" ] || [ "$FORCE_RESTART" = "true" ]; then
   if [ -f "$busy" ] && [ "$FORCE_RESTART" != "true" ]; then
     warn "执行器正在讨论（$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("topic",""), d.get("stage",""))' "$busy" 2>/dev/null)），新版本将在它空闲时自动加载；立即重启可加 --restart-worker（当前阶段会从头重做）"

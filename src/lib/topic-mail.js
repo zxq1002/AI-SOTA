@@ -57,7 +57,7 @@ export function startedMail({ topic, detailUrl }) {
 
 你提交的议题${quoteTitle(topic)}已开始讨论。讨论按讨论组规约进行，默认 1 轮研讨加 2 轮复审，通常需要数小时；额度不足时会暂停，额度恢复后自动继续。
 
-查看进度：${detailUrl}${sign()}`,
+${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定链接查看进度。'}${sign()}`,
   };
 }
 
@@ -68,7 +68,7 @@ export function completedMail({ topic, detailUrl }) {
 
 你提交的议题${quoteTitle(topic)}已讨论完成，可凭访问码查看讨论结果。报告经管理员审核上架后将公开发布，届时会再通知你。
 
-查看结果：${detailUrl}${sign()}`,
+${detailUrl ? `查看结果：${detailUrl}` : '请使用提交时保存的固定链接查看结果。'}${sign()}`,
   };
 }
 

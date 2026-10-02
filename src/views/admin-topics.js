@@ -51,12 +51,12 @@ function workerPanel(w) {
 
 const FILTERS = ['', 'pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled'];
 
-export function topicsAdminPage({ rows, counts, filter, worker, smtp, csrf, ...rest }) {
+export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError, csrf, ...rest }) {
   const total = Object.entries(counts).filter(([k]) => k !== 'unverified').reduce((a, [, n]) => a + n, 0);
   const body = html`
   <div class="page-head"><div><h1>议题</h1><p>读者提交的讨论议题。通过审批后进入队列，由服务器上的讨论执行器逐个讨论；讨论完成后在详情页上架报告。</p></div>
     <div class="actions"><a class="btn" href="/topics" target="_blank" rel="noopener">前台议题页</a></div></div>
-  ${smtp ? '' : html`<div class="flash warn">未配置发信服务（SMTP），前台议题申请入口已关闭。在 deploy.env 中填写 SMTP_HOST 等配置后重新部署。</div>`}
+  ${smtp ? '' : html`<div class="flash warn">${mailError || '议题发信配置未完成。'} 前台议题申请入口已关闭。请在 deploy.env 中配置 SMTP_HOST 和有效的 PUBLIC_URL 后重新部署。</div>`}
   ${workerPanel(worker)}
   <nav class="seg admin-seg" aria-label="按状态筛选">
     ${FILTERS.map((k) => html`<a href="/admin/topics${k ? `?status=${k}` : ''}" aria-current="${filter === k ? 'true' : 'false'}">${k ? TOPIC_STATUS[k] : '全部'}<small>${k ? counts[k] || 0 : total}</small></a>`)}

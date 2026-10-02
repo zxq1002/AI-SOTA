@@ -6,6 +6,7 @@ import { renderMarkdown } from '../lib/markdown.js';
 import * as tv from '../views/topics.js';
 import * as atv from '../views/admin-topics.js';
 import * as mail from '../lib/topic-mail.js';
+import { trustedSiteOrigin } from '../lib/site-url.js';
 
 const NEW_COOKIE = 'rs_tnew';
 const NEW_TTL = 30 * 60;
@@ -24,9 +25,17 @@ export function createTopicRoutes(d) {
   // 单个议题跨所有来源的访问码失败上限：防止分布式猜测
   const accessTopicLimiter = createRateLimiter({ max: 50, windowMs: 60 * 60 * 1000 });
   const recoverLimiter = createRateLimiter({ max: 3, windowMs: 60 * 60 * 1000 });
+  const recovering = new Set();
+  const resending = new Set();
+  const resendLimiter = createRateLimiter({ max: 5, windowMs: 60 * 60 * 1000 });
+  const resendIpLimiter = createRateLimiter({ max: 20, windowMs: 60 * 60 * 1000 });
   const workerAuthLimiter = createRateLimiter({ max: 20 });
 
-  const detailUrl = (req, t) => `${baseUrl(req)}/topics/${encodeURIComponent(t.public_id)}`;
+  const siteOrigin = trustedSiteOrigin(config.publicUrl);
+  const mailUnavailable = !mailer ? '站点尚未配置发信服务，暂时无法发送议题邮件。'
+    : !siteOrigin ? '站点尚未配置有效的 PUBLIC_URL，请管理员设置完整的 HTTP/HTTPS 站点源地址后再试。' : '';
+  const mailUrl = (path) => siteOrigin ? `${siteOrigin}${path}` : '';
+  const detailUrl = (t) => mailUrl(`/topics/${encodeURIComponent(t.public_id)}`);
   const pidPath = (t) => `/topics/${encodeURIComponent(t.public_id)}`;
 
   // 授权 Cookie 绑定访问码哈希：访问码更换后旧授权自动失效
@@ -43,9 +52,21 @@ export function createTopicRoutes(d) {
   // 发信失败不影响主流程：记入议题动态（仅后台可见）与日志
   function notify(t, msg) {
     if (!mailer) return;
-    mailer.send({ to: t.email, ...msg }).catch((e) => {
+    if (!siteOrigin) {
+      log.warn(`议题 ${t.public_id} 未发送通知：${mailUnavailable}`);
+      topics.event(t.id, { kind: 'mail', message: `未发送通知（${msg.subject}）：${mailUnavailable}`, internal: true });
+      return;
+    }
+    // 捕获失败记录自身的异常：议题可能在 SMTP 返回前被删除或被新行复用 ID
+    return Promise.resolve().then(() => mailer.send({ to: t.email, ...msg })).catch((e) => {
       log.error(e, `议题 ${t.public_id} 邮件发送失败`);
-      topics.event(t.id, { kind: 'mail', message: `邮件发送失败（${msg.subject}）：${e.message}`, internal: true });
+      try {
+        if (topics.get(t.id)?.public_id === t.public_id) {
+          topics.event(t.id, { kind: 'mail', message: `邮件发送失败（${msg.subject}）：${e.message}`, internal: true });
+        }
+      } catch (recordError) {
+        log.error(recordError, `议题 ${t.public_id} 邮件失败记录写入失败`);
+      }
     });
   }
 
@@ -64,7 +85,7 @@ export function createTopicRoutes(d) {
     // 只在首次上架时通知；之后提交新版本或下架再上架不重复发信
     if (topics.events(t.id).some((e) => e.kind === 'status' && e.message === PUBLISHED_MSG)) return;
     topics.event(t.id, { kind: 'status', message: PUBLISHED_MSG });
-    notify(t, mail.publishedMail({ topic: t, reportUrl: `${baseUrl(req)}/r/${encodeURIComponent(r.slug)}` }));
+    notify(t, mail.publishedMail({ topic: t, reportUrl: mailUrl(`/r/${encodeURIComponent(r.slug)}`) }));
   }
 
   // ============================================================
@@ -76,17 +97,17 @@ export function createTopicRoutes(d) {
 
     app.get('/topics', async (req, reply) => {
       const list = topics.listPublic().map((t) => ({ ...t, position: topics.queuePosition(t) }));
-      return sendHtml(reply, tv.topicsPage({ topics: list, pending: topics.pendingCount(), canSubmit: !!mailer, ...page(req) }));
+      return sendHtml(reply, tv.topicsPage({ topics: list, pending: topics.pendingCount(), canSubmit: !mailUnavailable, ...page(req) }));
     });
 
     app.get('/topics/new', async (req, reply) => {
-      if (!mailer) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: '站点尚未配置发信服务，暂时无法接收议题申请。', ...page(req) }), 503);
+      if (mailUnavailable) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: mailUnavailable, ...page(req) }), 503);
       noStore(reply);
       return sendHtml(reply, tv.topicNewPage({ ...page(req) }));
     });
 
     app.post('/topics', async (req, reply) => {
-      if (!mailer) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: '站点尚未配置发信服务，暂时无法接收议题申请。', ...page(req) }), 503);
+      if (mailUnavailable) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: mailUnavailable, ...page(req) }), 503);
       noStore(reply);
       const b = req.body || {};
       const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), email: String(b.email || '').slice(0, 254) };
@@ -98,7 +119,7 @@ export function createTopicRoutes(d) {
       if (submitLimiter.blocked(key)) return fail('提交过于频繁，请一小时后再试。', 429);
       let created;
       try {
-        created = topics.create({ ...values, ip: req.ip });
+        created = topics.create({ ...values, ip: req.ip, publicBaseUrl: siteOrigin });
       } catch (e) {
         if (e instanceof UserError) return fail(e.message, e.status);
         throw e;
@@ -109,8 +130,8 @@ export function createTopicRoutes(d) {
         await mailer.send({
           to: t.email,
           ...mail.verifyMail({
-            topic: t, verifyUrl: `${baseUrl(req)}/topics/confirm/${created.verifyToken}`, verifyCode: created.verifyCode,
-            detailUrl: detailUrl(req, t), accessCode: created.accessCode,
+            topic: t, verifyUrl: mailUrl(`/topics/confirm/${created.verifyToken}`), verifyCode: created.verifyCode,
+            detailUrl: detailUrl(t), accessCode: created.accessCode,
           }),
         });
       } catch (e) {
@@ -149,7 +170,7 @@ export function createTopicRoutes(d) {
         res = topics.verifyByCode(t.public_id, (req.body || {}).code);
       } catch (e) {
         if (!(e instanceof UserError)) throw e;
-        verifyLimiter.fail(key);
+        if (e.status === 400) verifyLimiter.fail(key);
         return again(e.message, e.status);
       }
       grant(reply, res.topic);
@@ -173,31 +194,46 @@ export function createTopicRoutes(d) {
 
     app.post('/topics/:pid/resend', async (req, reply) => {
       const t = topics.getByPublicId(req.params.pid);
-      if (!t || !mailer) return notFound(reply, req);
+      if (!t) return notFound(reply, req);
       noStore(reply);
       const again = (error, status) => sendHtml(reply, tv.topicVerifyPage({ topic: t, accessCode: newCode(req, t), baseUrl: baseUrl(req), error, ...page(req) }), status);
+      if (mailUnavailable) return again(mailUnavailable, 503);
       if (!sameOrigin(req)) return again('来源校验失败，请刷新页面后重试。', 403);
-      let res;
+      if (resending.has(t.public_id)) return again('验证邮件正在发送，请稍后再试。', 429);
+      const key = `resend#${t.public_id}`, ipKey = clientKey(req.ip);
+      if (resendLimiter.blocked(key) || resendIpLimiter.blocked(ipKey)) return again('发送尝试过于频繁，请一小时后再试。', 429);
+      resending.add(t.public_id);
       try {
-        res = topics.refreshVerify(t.public_id);
-      } catch (e) {
-        if (!(e instanceof UserError)) throw e;
-        return again(e.message, e.status);
+        let res;
+        try {
+          res = topics.prepareVerifyResend(t.public_id);
+        } catch (e) {
+          if (!(e instanceof UserError)) throw e;
+          return again(e.message, e.status);
+        }
+        resendLimiter.fail(key);
+        resendIpLimiter.fail(ipKey);
+        try {
+          await mailer.send({
+            to: t.email,
+            ...mail.verifyMail({ topic: res.topic, verifyUrl: mailUrl(`/topics/confirm/${res.verifyToken}`),
+              verifyCode: res.verifyCode, detailUrl: detailUrl(t), accessCode: res.accessCode }),
+          });
+        } catch (e) {
+          log.error(e, '议题验证邮件重发失败');
+          return again('验证邮件发送失败，请稍后再试；原验证码和验证链接有效期不变，原访问码保留。', 502);
+        }
+        try {
+          topics.commitVerifyResend(res);
+        } catch (e) {
+          if (!(e instanceof UserError)) throw e;
+          return again(e.message, e.status);
+        }
+        reply.setCookie(NEW_COOKIE, signer.seal('topic-new', { p: t.public_id, c: res.accessCode }, NEW_TTL), cookieOpts(NEW_TTL));
+        return reply.redirect(`${pidPath(t)}/verify?sent=1`, 303);
+      } finally {
+        resending.delete(t.public_id);
       }
-      try {
-        await mailer.send({
-          to: t.email,
-          ...mail.verifyMail({
-            topic: res.topic, verifyUrl: `${baseUrl(req)}/topics/confirm/${res.verifyToken}`, verifyCode: res.verifyCode,
-            detailUrl: detailUrl(req, t), accessCode: res.accessCode,
-          }),
-        });
-      } catch (e) {
-        log.error(e, '议题验证邮件重发失败');
-        return again('验证邮件发送失败，请稍后再试。', 502);
-      }
-      reply.setCookie(NEW_COOKIE, signer.seal('topic-new', { p: t.public_id, c: res.accessCode }, NEW_TTL), cookieOpts(NEW_TTL));
-      return reply.redirect(`${pidPath(t)}/verify?sent=1`, 303);
     });
 
     app.get('/topics/:pid', async (req, reply) => {
@@ -236,23 +272,36 @@ export function createTopicRoutes(d) {
 
     app.post('/topics/:pid/recover', async (req, reply) => {
       const t = topics.getByPublicId(req.params.pid);
-      if (!t || t.status === 'unverified' || !mailer) return notFound(reply, req);
+      if (!t || t.status === 'unverified') return notFound(reply, req);
       noStore(reply);
       const position = topics.queuePosition(t);
       const again = (o, status = 200) => sendHtml(reply, tv.topicAccessPage({ topic: withReport(t), position, ...o, ...page(req) }), status);
+      if (mailUnavailable) return again({ error: mailUnavailable }, 503);
       if (!sameOrigin(req)) return again({ error: '来源校验失败，请刷新页面后重试。' }, 403);
+      if (recovering.has(t.public_id)) return again({ error: '访问码邮件正在发送，请稍后再试。' }, 429);
       const key = `recover#${t.id}`;
       if (recoverLimiter.blocked(key) || recoverLimiter.blocked(clientKey(req.ip))) return again({ error: '申请过于频繁，请一小时后再试。' }, 429);
       recoverLimiter.fail(key);
       recoverLimiter.fail(clientKey(req.ip));
-      const res = topics.rotateAccess(t.public_id);
+      recovering.add(t.public_id);
       try {
-        await mailer.send({ to: t.email, ...mail.accessMail({ topic: t, detailUrl: detailUrl(req, t), accessCode: res.accessCode }) });
-      } catch (e) {
-        log.error(e, '议题访问码邮件发送失败');
-        return again({ error: '邮件发送失败，请稍后再试。' }, 502);
+        const res = topics.prepareAccess(t.public_id);
+        try {
+          await mailer.send({ to: t.email, ...mail.accessMail({ topic: t, detailUrl: detailUrl(t), accessCode: res.accessCode }) });
+        } catch (e) {
+          log.error(e, '议题访问码邮件发送失败');
+          return again({ error: '邮件发送失败，请稍后再试。' }, 502);
+        }
+        try {
+          topics.commitAccess(res);
+        } catch (e) {
+          if (!(e instanceof UserError)) throw e;
+          return again({ error: e.message }, e.status);
+        }
+        return again({ notice: '新访问码已发送到提交邮箱，旧访问码已失效。' });
+      } finally {
+        recovering.delete(t.public_id);
       }
-      return again({ notice: '新访问码已发送到提交邮箱，旧访问码已失效。' });
     });
   }
 
@@ -269,7 +318,8 @@ export function createTopicRoutes(d) {
     admin.get('/admin/topics', async (req, reply) => {
       const status = Object.keys(TOPIC_STATUS).includes(req.query.status) ? req.query.status : '';
       return sendHtml(reply, atv.topicsAdminPage({
-        rows: topics.listAdmin({ status }), counts: topics.counts(), filter: status, worker: workerStatus(), smtp: !!mailer, ...ctx(req, reply),
+        rows: topics.listAdmin({ status }), counts: topics.counts(), filter: status, worker: workerStatus(), smtp: !mailUnavailable,
+        mailError: mailUnavailable, ...ctx(req, reply),
       }));
     });
 
@@ -286,15 +336,15 @@ export function createTopicRoutes(d) {
 
     admin.post('/admin/topics/:id/approve', async (req, reply) => {
       const t = topics.approve(req.params.id, actor(req));
-      notify(t, mail.approvedMail({ topic: t, detailUrl: detailUrl(req, t), position: topics.queuePosition(t) }));
-      setFlash(reply, 'ok', `已通过：${t.title}`);
+      notify(t, mail.approvedMail({ topic: t, detailUrl: detailUrl(t), position: topics.queuePosition(t) }));
+      setFlash(reply, 'ok', `已通过：${t.title}${mailUnavailable ? `；通知未发送：${mailUnavailable}` : ''}`);
       return back(reply, `/admin/topics/${t.id}`);
     });
 
     admin.post('/admin/topics/:id/reject', async (req, reply) => {
       const t = topics.reject(req.params.id, (req.body || {}).reason, actor(req));
       notify(t, mail.rejectedMail({ topic: t, reason: t.reject_reason }));
-      setFlash(reply, 'ok', `已拒绝并通知提交人：${t.title}`);
+      setFlash(reply, 'ok', mailUnavailable ? `已拒绝：${t.title}；通知未发送：${mailUnavailable}` : `已拒绝并通知提交人：${t.title}`);
       return back(reply, `/admin/topics/${t.id}`);
     });
 
@@ -374,7 +424,7 @@ export function createTopicRoutes(d) {
       w.post('/internal/worker/claim', async (req) => {
         const res = topics.claim();
         if (!res) return { topic: null };
-        if (res.fresh) notify(res.topic, mail.startedMail({ topic: res.topic, detailUrl: detailUrl(req, res.topic) }));
+        if (res.fresh) notify(res.topic, mail.startedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) }));
         return { topic: brief(res.topic), fresh: res.fresh };
       });
 
@@ -394,7 +444,7 @@ export function createTopicRoutes(d) {
       w.post('/internal/worker/topics/:id/complete', async (req) => {
         const b = req.body || {};
         const t = topics.complete(req.params.id, { markdown: b.markdown, title: b.title, summary: b.summary });
-        notify(t, mail.completedMail({ topic: t, detailUrl: detailUrl(req, t) }));
+        notify(t, mail.completedMail({ topic: t, detailUrl: detailUrl(t) }));
         return { ok: true, status: t.status };
       });
 

@@ -24,6 +24,7 @@ import * as adm from './views/admin.js';
 import { createTopicStore } from './services/topics.js';
 import { createMailer } from './lib/mailer.js';
 import { createTopicRoutes } from './routes/topics.js';
+import { trustedSiteOrigin } from './lib/site-url.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = join(ROOT, 'public');
@@ -170,10 +171,10 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   }
 
   function siteHost(req) {
-    if (config.publicUrl) {
-      try { return new URL(config.publicUrl).host; } catch { /* 配置错误时回落到请求主机 */ }
-    }
-    return req.host;
+    // 浏览器同源校验须保留未配置时的访问方式；无效邮件配置不能阻断登录与解锁。
+    // 此回落只用于表单来源校验，议题邮件仍只接受 trustedSiteOrigin 的非空结果。
+    const origin = trustedSiteOrigin(config.publicUrl);
+    return origin ? new URL(origin).host : req.host;
   }
 
   // 同源校验：请求带 Origin 时必须与站点一致

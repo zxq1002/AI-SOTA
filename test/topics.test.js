@@ -8,6 +8,8 @@ import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 import { maskEmail, normEmail } from '../src/lib/mailer.js';
 import { newAccessCode } from '../src/services/topics.js';
+import { spawnSync } from 'node:child_process';
+import { trustedSiteOrigin } from '../src/lib/site-url.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'report-topic-'));
 const base = {
@@ -121,7 +123,7 @@ test('验证链接校验、重新发送更换访问码、旧访问码失效', as
   // 60 秒内不能重发
   let r = await post(app, `/topics/${pid}/resend`, {});
   assert.equal(r.statusCode, 429);
-  db.run("UPDATE topics SET verify_sent_at = '2000-01-01T00:00:00.000Z'");
+  db.run("UPDATE topics SET verify_sent_at = '2000-01-01T00:00:00.000Z', verify_send_attempted_at = NULL");
   r = await post(app, `/topics/${pid}/resend`, {});
   assert.equal(r.statusCode, 303);
   assert.equal(sent.length, 2);
@@ -331,4 +333,345 @@ test('同一邮箱最多 3 个待校验或待审批的议题；提交频率按�
   assert.equal((await post(app, '/topics', { title: 't4', body: 'b', email: 'other1@example.com' })).statusCode, 303);
   assert.equal((await post(app, '/topics', { title: 't5', body: 'b', email: 'other2@example.com' })).statusCode, 303);
   assert.equal((await post(app, '/topics', { title: 't6', body: 'b', email: 'other3@example.com' })).statusCode, 429, '同一来源每小时最多 5 次');
+});
+
+test('已校验议题不能通过空码、错误码或旧验证码重新获取授权', async () => {
+  const { app } = await makeApp();
+  const c = app.topics.create({ title: '授权回归', body: 'PROTECTED-MARKER', email: 'auth@example.com' });
+  app.topics.verifyByCode(c.topic.public_id, c.verifyCode);
+  for (const status of ['pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled']) {
+    app.store.db.run('UPDATE topics SET status = :status, result_md = :md WHERE id = :id', { status, md: '# UNPUBLISHED-MARKER', id: c.topic.id });
+    for (const code of ['', 'not-a-code', c.verifyCode]) {
+      const r = await app.inject({ method: 'POST', url: `/topics/${c.topic.public_id}/verify`, headers: form,
+        remoteAddress: `198.51.100.${['pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled'].indexOf(status) + 1}`,
+        payload: new URLSearchParams({ code }).toString() });
+      assert.equal(r.statusCode, 409, status);
+      assert.ok(!r.cookies.some((cookie) => cookie.name === `rs_t${c.topic.id}`));
+    }
+  }
+  const anon = await app.inject({ url: `/topics/${c.topic.public_id}` });
+  assert.ok(!anon.body.includes('PROTECTED-MARKER') && !anon.body.includes('UNPUBLISHED-MARKER'));
+});
+
+test('找回邮件失败保留原访问码和授权；发送成功后才切换凭据', async () => {
+  let fails = false;
+  const sent = [];
+  const { app } = await makeApp({ mailer: { send: async (m) => { if (fails) throw new Error('SMTP unavailable'); sent.push(m); } } });
+  const { pid, access, grant } = await submitVerified(app, sent);
+  const initialHash = app.topics.getByPublicId(pid).access_hash;
+  fails = true;
+  const failed = await post(app, `/topics/${pid}/recover`, {});
+  assert.equal(failed.statusCode, 502);
+  assert.equal(app.topics.getByPublicId(pid).access_hash, initialHash);
+  assert.equal((await post(app, `/topics/${pid}/access`, { code: access })).statusCode, 303);
+  assert.match((await app.inject({ url: `/topics/${pid}`, cookies: { [grant.name]: grant.value } })).body, /背景与问题说明/);
+  fails = false;
+  assert.equal((await post(app, `/topics/${pid}/recover`, {})).statusCode, 200);
+  const fresh = fromMail(sent.at(-1), /访问码：([A-Z0-9-]+)/);
+  assert.equal((await post(app, `/topics/${pid}/access`, { code: access })).statusCode, 401);
+  assert.equal((await post(app, `/topics/${pid}/access`, { code: fresh })).statusCode, 303);
+});
+
+test('同一议题的并发找回请求不会发出互相覆盖的访问码', async () => {
+  let sendDone, sendStarted;
+  const started = new Promise((ok) => { sendStarted = ok; });
+  // 单独构建带延迟发信的站点，以真实异步路由验证并发互斥
+  const { app: delayed } = await makeApp({ mailer: { send: () => { sendStarted(); return new Promise((ok) => { sendDone = ok; }); } } });
+  const d = delayed.topics.create({ title: '并发找回', body: '正文', email: 'recover@example.com' });
+  delayed.topics.verifyByCode(d.topic.public_id, d.verifyCode);
+  const first = post(delayed, `/topics/${d.topic.public_id}/recover`, {});
+  await started;
+  const second = await post(delayed, `/topics/${d.topic.public_id}/recover`, {});
+  assert.equal(second.statusCode, 429);
+  assert.ok(delayed.topics.checkAccess(delayed.topics.get(d.topic.id), d.accessCode));
+  sendDone();
+  assert.equal((await first).statusCode, 200);
+});
+
+test('找回邮件发送期间删除并复用 ID，不会更新新议题凭据', async () => {
+  const { app } = await makeApp();
+  const c = app.topics.create({ title: '旧议题', body: '正文', email: 'old@example.com' });
+  app.topics.verifyByCode(c.topic.public_id, c.verifyCode);
+  const pending = app.topics.prepareAccess(c.topic.public_id);
+  app.topics.remove(c.topic.id, 'test');
+  const fresh = app.topics.create({ title: '新议题', body: '正文', email: 'new@example.com' });
+  assert.equal(fresh.topic.id, c.topic.id);
+  assert.throws(() => app.topics.commitAccess(pending), /已变更或议题已删除/);
+  assert.ok(app.topics.checkAccess(fresh.topic, fresh.accessCode));
+});
+
+test('通知邮件失败与议题删除竞态不会产生未处理拒绝', () => {
+  const script = `
+    import { openDb } from './src/db.js';
+    import { buildApp } from './src/app.js';
+    const db=openDb(':memory:'); let reject;
+    const app=buildApp({ config:{sessionSecret:'test',workerToken:'wt',publicUrl:'https://reports.test'}, db,
+      mailer:{send:()=>new Promise((_,bad)=>{reject=bad;})} });
+    await app.ready();
+    const c=app.topics.create({title:'t',body:'b',email:'a@example.com'});
+    app.topics.verifyByCode(c.topic.public_id,c.verifyCode);app.topics.approve(c.topic.id,'test');
+    await app.inject({method:'POST',url:'/internal/worker/claim',headers:{authorization:'Bearer wt'}});
+    app.topics.cancel(c.topic.id,'test');app.topics.remove(c.topic.id,'test');
+    reject(new Error('SMTP delayed failure'));
+    await new Promise(ok=>setTimeout(ok,30));
+    await app.close();db.close();
+  `;
+  const result = spawnSync(process.execPath, ['--unhandled-rejections=strict', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('HTTP 显式站点地址供内部领取与完成邮件使用', async () => {
+  const { app, sent } = await makeApp({ extra: { publicUrl: 'http://reports.test' } });
+  const { pid } = await submitVerified(app, sent);
+  const t = app.topics.getByPublicId(pid);
+  assert.equal(t.public_base_url, 'http://reports.test');
+  app.topics.approve(t.id, 'test');
+  const headers = { ...worker, host: '127.0.0.1:3080' };
+  await app.inject({ method: 'POST', url: '/internal/worker/claim', headers });
+  await app.inject({ method: 'POST', url: `/internal/worker/topics/${t.id}/complete`, headers, payload: { markdown: '# 结果' } });
+  await new Promise((ok) => setImmediate(ok));
+  const notifications = sent.filter((m) => /开始讨论|讨论完成/.test(m.subject));
+  assert.equal(notifications.length, 2);
+  for (const m of notifications) {
+    assert.ok(m.text.includes(`http://reports.test/topics/${pid}`));
+    assert.ok(!m.text.includes('127.0.0.1:3080'));
+  }
+});
+
+test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全默认值', () => {
+  const path = join(tmp, 'migration-v6.sqlite');
+  let db = openDb(path);
+  db.exec('ALTER TABLE topics DROP COLUMN public_base_url');
+  db.exec('ALTER TABLE topics DROP COLUMN verify_send_attempted_at');
+  db.setMeta('schema_version', '6');
+  db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,created_at,updated_at)
+    VALUES('legacy','历史议题','正文','legacy@example.com','pending','old-hash','2026-10-02','2026-10-02')`);
+  db.close();
+  db = openDb(path);
+  try {
+    assert.equal(db.getMeta('schema_version'), '8');
+    const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
+    assert.equal(topic.title, '历史议题');
+    assert.equal(topic.access_hash, 'old-hash');
+    assert.equal(topic.public_base_url, '');
+    assert.equal(topic.verify_send_attempted_at, null);
+  } finally { db.close(); }
+});
+
+test('历史 HTTP 议题无可信站点地址时停止通知，仍允许完成讨论', async () => {
+  const { app, sent } = await makeApp({ extra: { publicUrl: '' } });
+  const c = app.topics.create({ title: '历史议题', body: '正文', email: 'legacy@example.com' });
+  app.topics.verifyByCode(c.topic.public_id, c.verifyCode);
+  app.topics.approve(c.topic.id, 'test');
+  const headers = { ...worker, host: '127.0.0.1:3080' };
+  await app.inject({ method: 'POST', url: '/internal/worker/claim', headers });
+  await app.inject({ method: 'POST', url: `/internal/worker/topics/${c.topic.id}/complete`, headers, payload: { markdown: '# 结果' } });
+  await new Promise((ok) => setImmediate(ok));
+  assert.equal(sent.length, 0);
+  assert.equal(app.topics.get(c.topic.id).status, 'completed');
+  const skipped = app.topics.events(c.topic.id, { includeInternal: true }).filter((e) => e.kind === 'mail');
+  assert.equal(skipped.length, 2);
+  assert.ok(skipped.every((e) => e.internal && e.message.includes('PUBLIC_URL')));
+});
+
+test('可信源地址只接受显式 HTTP/HTTPS 源地址', () => {
+  assert.equal(trustedSiteOrigin('https://Reports.Test:443/'), 'https://reports.test');
+  assert.equal(trustedSiteOrigin('http://[::1]:3000'), 'http://[::1]:3000');
+  for (const bad of ['', undefined, 'reports.test', '//evil.example', 'javascript:alert(1)',
+    'https://user:pass@reports.test', 'https://reports.test/path', 'https://reports.test/?x=1', 'https://reports.test/#x']) {
+    assert.equal(trustedSiteOrigin(bad), '', String(bad));
+  }
+});
+
+test('缺少或无效 PUBLIC_URL 时提交、重发、找回不发信、不改凭据', async () => {
+  for (const publicUrl of ['', 'http://reports.test:99999', 'https://reports.test/path', 'https://user:pass@reports.test']) {
+    const { app, sent, db } = await makeApp({ extra: { publicUrl } });
+    const malicious = { ...form, host: 'evil.example' };
+    assert.equal((await app.inject({ url: '/topics/new', headers: malicious })).statusCode, 503);
+    const submission = await app.inject({ method: 'POST', url: '/topics', headers: malicious,
+      payload: 'title=钓鱼&body=正文&email=victim%40thirdparty.example' });
+    assert.equal(submission.statusCode, 503);
+    assert.match(submission.body, /PUBLIC_URL/);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM topics').n, 0);
+    const c = app.topics.create({ title: '历史议题', body: '正文', email: 'victim@thirdparty.example', publicBaseUrl: 'http://evil.example' });
+    const before = app.topics.get(c.topic.id);
+    assert.equal((await app.inject({ method: 'POST', url: `/topics/${c.topic.public_id}/resend`, headers: malicious })).statusCode, 503);
+    assert.deepEqual(app.topics.get(c.topic.id), before);
+    app.topics.verifyByCode(c.topic.public_id, c.verifyCode);
+    const verified = app.topics.get(c.topic.id);
+    assert.equal((await app.inject({ method: 'POST', url: `/topics/${c.topic.public_id}/recover`, headers: malicious })).statusCode, 503);
+    assert.deepEqual(app.topics.get(c.topic.id), verified);
+    assert.equal(sent.length, 0);
+  }
+});
+
+test('无效 PUBLIC_URL 下同源校验和访问码仍可用，议题邮件操作继续返回 503', async () => {
+  for (const publicUrl of ['http://reports.test:99999', 'https://reports.test/base']) {
+    const { app, sent } = await makeApp({ extra: { publicUrl } });
+    const c = app.topics.create({ title: '原议题', body: '正文', email: 'user@example.com' });
+    const headers = { ...form, origin: 'http://reports.test' };
+    const submit = (suffix, data = {}, extraHeaders = {}) => app.inject({ method: 'POST', url: `/topics/${c.topic.public_id}/${suffix}`,
+      headers: { ...headers, ...extraHeaders }, payload: new URLSearchParams(data).toString() });
+    assert.equal((await submit('resend')).statusCode, 503);
+    assert.equal((await submit('verify', { code: c.verifyCode }, { origin: 'http://evil.example' })).statusCode, 403);
+    assert.equal((await submit('verify', { code: c.verifyCode })).statusCode, 303);
+    assert.equal((await submit('access', { code: c.accessCode })).statusCode, 303);
+    assert.equal((await submit('access', { code: c.accessCode }, { origin: 'http://evil.example' })).statusCode, 403);
+    assert.equal((await submit('recover')).statusCode, 503);
+    assert.equal(sent.length, 0);
+  }
+});
+
+test('全部议题邮件忽略伪造 Host、转发主机和历史污染地址', async () => {
+  for (const publicUrl of ['http://reports.test', 'https://reports.test']) {
+    const { app, sent, db } = await makeApp({ extra: { publicUrl } });
+    const malicious = { ...form, host: 'evil.example', 'x-forwarded-host': 'evil.example' };
+    const badPost = (url, data = {}, cookies) => app.inject({ method: 'POST', url, headers: malicious, cookies, payload: new URLSearchParams(data).toString() });
+    const submitted = await badPost('/topics', { title: '可信链接', body: '正文', email: 'victim@thirdparty.example' });
+    assert.equal(submitted.statusCode, 303);
+    const pid = submitted.headers.location.split('/')[2];
+    const t = app.topics.getByPublicId(pid);
+    assert.equal(t.public_base_url, publicUrl);
+    db.run("UPDATE topics SET public_base_url='http://evil.example', verify_send_attempted_at='2000-01-01' WHERE id=:id", { id: t.id });
+    assert.equal((await badPost(`/topics/${pid}/resend`)).statusCode, 303);
+    assert.equal((await badPost(`/topics/${pid}/verify`, { code: fromMail(sent.at(-1), /验证码：(\d{6})/) })).statusCode, 303);
+    assert.equal((await badPost(`/topics/${pid}/recover`)).statusCode, 200);
+    const { cookie, csrf } = await adminCookie(app);
+    assert.equal((await badPost(`/admin/topics/${t.id}/approve`, { _csrf: csrf }, { rs_sess: cookie })).statusCode, 303);
+    await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: { ...worker, host: '127.0.0.1:3080' } });
+    await app.inject({ method: 'POST', url: `/internal/worker/topics/${t.id}/complete`, headers: worker, payload: { markdown: '# 结果' } });
+    const draft = await badPost(`/admin/topics/${t.id}/publish`, { _csrf: csrf }, { rs_sess: cookie });
+    const draftId = draft.headers.location.split('/').pop();
+    assert.equal((await badPost(`/admin/drafts/${draftId}/commit`, { _csrf: csrf, title: '可信链接报告', category: 'discussion',
+      target: 'new', slug: 'trusted-links', visibility: 'public', publish: '1', summary: '', tags: '' }, { rs_sess: cookie })).statusCode, 303);
+    await new Promise((ok) => setImmediate(ok));
+    assert.equal(sent.length, 7, '首发、重发、找回、通过、开始、完成、上架');
+    for (const message of sent) {
+      assert.equal(message.to, 'victim@thirdparty.example');
+      assert.ok(!message.text.includes('evil.example'));
+      const links = message.text.match(/https?:\/\/[^\s]+/g) || [];
+      assert.ok(links.length > 0);
+      assert.ok(links.every((link) => new URL(link).origin === publicUrl), message.subject);
+    }
+    assert.equal((await app.inject({ method: 'POST', url: '/topics', headers: { ...malicious, origin: 'http://evil.example' }, payload: '' })).statusCode, 403);
+  }
+});
+
+test('已校验、过期与次数耗尽不会占用其他议题的 IP 验证额度', async () => {
+  const { app, db } = await makeApp();
+  const verified = app.topics.create({ title: '已校验', body: '正文', email: 'verified@example.com' });
+  app.topics.verifyByCode(verified.topic.public_id, verified.verifyCode);
+  const expired = app.topics.create({ title: '已过期', body: '正文', email: 'expired@example.com' });
+  db.run("UPDATE topics SET verify_expires_at='2000-01-01' WHERE id=:id", { id: expired.topic.id });
+  const exhausted = app.topics.create({ title: '次数耗尽', body: '正文', email: 'exhausted@example.com' });
+  db.run('UPDATE topics SET verify_attempts=5 WHERE id=:id', { id: exhausted.topic.id });
+  for (let i = 0; i < 21; i++) {
+    for (const [c, status] of [[verified, 409], [expired, 410], [exhausted, 429]]) {
+      assert.equal((await post(app, `/topics/${c.topic.public_id}/verify`, { code: '' })).statusCode, status);
+    }
+  }
+  const fresh = app.topics.create({ title: '新议题', body: '正文', email: 'fresh@example.com' });
+  assert.equal((await post(app, `/topics/${fresh.topic.public_id}/verify`, { code: fresh.verifyCode })).statusCode, 303);
+});
+
+test('真正验证码不匹配仍计入共享 IP 的 20 次限额', async () => {
+  const { app } = await makeApp();
+  for (let i = 0; i < 4; i++) {
+    const c = app.topics.create({ title: '猜码测试', body: '正文', email: `guess${i}@example.com` });
+    for (let n = 0; n < 5; n++) assert.equal((await post(app, `/topics/${c.topic.public_id}/verify`, { code: 'invalid' })).statusCode, 400);
+  }
+  const c = app.topics.create({ title: '正确验证', body: '正文', email: 'good@example.com' });
+  assert.equal((await post(app, `/topics/${c.topic.public_id}/verify`, { code: c.verifyCode })).statusCode, 429);
+  assert.equal(app.topics.get(c.topic.id).status, 'unverified');
+});
+
+test('SMTP 重发失败保留全部原凭据和发送额度，成功后才切换', async () => {
+  let fails = false;
+  const sent = [];
+  const { app, db } = await makeApp({ mailer: { send: async (m) => { if (fails) throw new Error('SMTP down'); sent.push(m); } } });
+  const submitted = await post(app, '/topics', { title: '重发回归', body: '正文', email: 'resend@example.com' });
+  const pid = submitted.headers.location.split('/')[2];
+  db.run("UPDATE topics SET verify_send_attempted_at='2000-01-01'");
+  const before = app.topics.getByPublicId(pid);
+  fails = true;
+  assert.equal((await post(app, `/topics/${pid}/resend`, {})).statusCode, 502);
+  const after = app.topics.getByPublicId(pid);
+  for (const key of ['access_hash', 'verify_code_hash', 'verify_token_hash', 'verify_expires_at', 'verify_attempts', 'verify_sends', 'verify_sent_at']) {
+    assert.equal(after[key], before[key], key);
+  }
+  assert.equal((await post(app, `/topics/${pid}/resend`, {})).statusCode, 429, '发送失败仍须间隔 60 秒');
+  fails = false;
+  db.run("UPDATE topics SET verify_send_attempted_at='2000-01-01'");
+  assert.equal((await post(app, `/topics/${pid}/resend`, {})).statusCode, 303);
+  assert.equal(app.topics.getByPublicId(pid).verify_sends, 2, '失败不消耗成功发送额度');
+  const oldToken = fromMail(sent[0], /confirm\/([\w-]+)/);
+  assert.equal((await app.inject({ url: `/topics/confirm/${oldToken}` })).statusCode, 404);
+  const newCode = fromMail(sent.at(-1), /验证码：(\d{6})/);
+  assert.equal((await post(app, `/topics/${pid}/verify`, { code: newCode })).statusCode, 303);
+  assert.equal((await post(app, `/topics/${pid}/access`, { code: fromMail(sent[0], /访问码：([A-Z0-9-]+)/) })).statusCode, 401);
+  assert.equal((await post(app, `/topics/${pid}/access`, { code: fromMail(sent.at(-1), /访问码：([A-Z0-9-]+)/) })).statusCode, 303);
+});
+
+test('连续 SMTP 失败受独立限频约束，原验证链接仍可使用', async () => {
+  const { app, db } = await makeApp({ mailer: { send: async () => { throw new Error('SMTP down'); } } });
+  const c = app.topics.create({ title: '连续失败', body: '正文', email: 'failure@example.com' });
+  for (let i = 0; i < 5; i++) {
+    db.run("UPDATE topics SET verify_send_attempted_at='2000-01-01'");
+    assert.equal((await post(app, `/topics/${c.topic.public_id}/resend`, {})).statusCode, 502);
+    assert.equal(app.topics.get(c.topic.id).verify_sends, 1);
+  }
+  db.run("UPDATE topics SET verify_send_attempted_at='2000-01-01'");
+  assert.equal((await post(app, `/topics/${c.topic.public_id}/resend`, {})).statusCode, 429, '每议题每小时最多 5 次尝试');
+  assert.equal((await app.inject({ url: `/topics/confirm/${c.verifyToken}` })).statusCode, 303);
+  assert.equal((await post(app, `/topics/${c.topic.public_id}/access`, { code: c.accessCode })).statusCode, 303);
+});
+
+test('重发期间并发请求被拒，旧链接校验成功后不被迟到发送覆盖', async () => {
+  let started, done;
+  const sending = new Promise((ok) => { started = ok; });
+  const { app, db } = await makeApp({ mailer: { send: () => { started(); return new Promise((ok) => { done = ok; }); } } });
+  const c = app.topics.create({ title: '重发竞态', body: '正文', email: 'race@example.com' });
+  db.run("UPDATE topics SET verify_send_attempted_at='2000-01-01'");
+  const first = post(app, `/topics/${c.topic.public_id}/resend`, {});
+  await sending;
+  assert.equal((await post(app, `/topics/${c.topic.public_id}/resend`, {})).statusCode, 429);
+  assert.equal((await app.inject({ url: `/topics/confirm/${c.verifyToken}` })).statusCode, 303);
+  const verified = app.topics.get(c.topic.id);
+  done();
+  const response = await first;
+  assert.equal(response.statusCode, 409);
+  assert.ok(!response.cookies.some((cookie) => cookie.name === 'rs_tnew'));
+  assert.deepEqual(app.topics.get(c.topic.id), verified);
+  assert.ok(app.topics.checkAccess(verified, c.accessCode));
+});
+
+test('重发期间删除并复用 ID，不会将新凭据写入另一议题', async () => {
+  const { app, db } = await makeApp();
+  const c = app.topics.create({ title: '旧议题', body: '正文', email: 'old-resend@example.com' });
+  db.run("UPDATE topics SET verify_send_attempted_at='2000-01-01'");
+  const pending = app.topics.prepareVerifyResend(c.topic.public_id);
+  app.topics.remove(c.topic.id, 'test');
+  const fresh = app.topics.create({ title: '新议题', body: '正文', email: 'fresh-resend@example.com' });
+  assert.equal(fresh.topic.id, c.topic.id);
+  assert.throws(() => app.topics.commitVerifyResend(pending), /已校验、删除或凭据已变更/);
+  assert.deepEqual(app.topics.get(fresh.topic.id), fresh.topic);
+});
+
+test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
+  const path = join(tmp, 'migration-v7.sqlite');
+  let db = openDb(path);
+  db.exec('ALTER TABLE topics DROP COLUMN verify_send_attempted_at');
+  db.setMeta('schema_version', '7');
+  db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,verify_sends,verify_sent_at,created_at,updated_at)
+    VALUES('v7','旧议题','正文','v7@example.com','unverified','old-hash',4,'2026-10-02','2026-10-02','2026-10-02')`);
+  db.close();
+  db = openDb(path);
+  try {
+    assert.equal(db.getMeta('schema_version'), '8');
+    const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
+    assert.equal(t.access_hash, 'old-hash');
+    assert.equal(t.verify_sends, 4);
+    assert.equal(t.verify_sent_at, '2026-10-02');
+    assert.equal(t.verify_send_attempted_at, null);
+  } finally { db.close(); }
 });

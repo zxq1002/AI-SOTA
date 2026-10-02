@@ -79,7 +79,7 @@ export function createTopicStore(db, { audit }) {
   }
 
   /** 新建申请；返回明文访问码、验证码与验证链接令牌（只用于本次页面与邮件） */
-  function create({ title, body, email, ip }) {
+  function create({ title, body, email, ip, publicBaseUrl = '' }) {
     const tt = cleanText(title, TOPIC_TITLE_MAX);
     const bb = cleanText(body, TOPIC_BODY_MAX, { multiline: true });
     const mail = normEmail(email);
@@ -94,10 +94,10 @@ export function createTopicStore(db, { audit }) {
     const accessCode = newAccessCode();
     const v = freshVerify(publicId);
     const t = now();
-    const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, status, access_hash, verify_code_hash, verify_token_hash,
-        verify_expires_at, verify_sends, verify_sent_at, submit_ip, created_at, updated_at)
-      VALUES(:pid, :title, :body, :mail, 'unverified', :ah, :vch, :vth, :vexp, 1, :t, :ip, :t, :t)`, {
-      pid: publicId, title: tt.text, body: bb.text, mail, ah: hashPassword(normAccess(accessCode)),
+    const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, public_base_url, status, access_hash, verify_code_hash, verify_token_hash,
+        verify_expires_at, verify_sends, verify_sent_at, verify_send_attempted_at, submit_ip, created_at, updated_at)
+      VALUES(:pid, :title, :body, :mail, :base, 'unverified', :ah, :vch, :vth, :vexp, 1, :t, :t, :ip, :t, :t)`, {
+      pid: publicId, title: tt.text, body: bb.text, mail, base: publicBaseUrl, ah: hashPassword(normAccess(accessCode)),
       vch: v.patch.verify_code_hash, vth: v.patch.verify_token_hash, vexp: v.patch.verify_expires_at, ip: ip || null, t,
     }).lastInsertRowid);
     event(id, { kind: 'status', message: '已提交申请，等待邮箱校验' });
@@ -113,7 +113,7 @@ export function createTopicStore(db, { audit }) {
   function verifyByCode(publicId, code) {
     const t = getByPublicId(publicId);
     if (!t) throw new UserError('议题不存在', 404);
-    if (t.status !== 'unverified') return { topic: t, already: true };
+    if (t.status !== 'unverified') throw new UserError('邮箱已校验，请凭访问码查看详情', 409);
     if (!t.verify_expires_at || t.verify_expires_at < now()) throw new UserError('验证码已过期，请重新发送验证邮件', 410);
     if (t.verify_attempts >= VERIFY_MAX_ATTEMPTS) throw new UserError('验证码错误次数过多，请重新发送验证邮件', 429);
     if (codeHash(t.public_id, code) !== t.verify_code_hash) {
@@ -132,32 +132,56 @@ export function createTopicStore(db, { audit }) {
     return markVerified(t, '验证链接');
   }
 
-  /** 重新发送验证邮件：同时更换访问码（旧访问码只在旧邮件里，无法找回明文） */
-  function refreshVerify(publicId) {
-    const t = getByPublicId(publicId);
-    if (!t || t.status !== 'unverified') throw new UserError('该议题不需要邮箱校验', 409);
-    if (t.verify_sends >= VERIFY_MAX_SENDS) throw new UserError('验证邮件发送次数已达上限，请重新提交议题', 429);
-    const gap = (Date.now() - Date.parse(t.verify_sent_at || 0)) / 1000;
-    if (gap < VERIFY_RESEND_GAP_SEC) throw new UserError(`请 ${Math.ceil(VERIFY_RESEND_GAP_SEC - gap)} 秒后再重新发送`, 429);
-    const v = freshVerify(t.public_id);
-    const accessCode = newAccessCode();
-    db.run(`UPDATE topics SET verify_code_hash = :verify_code_hash, verify_token_hash = :verify_token_hash, verify_attempts = 0,
-      verify_expires_at = :verify_expires_at, verify_sent_at = :verify_sent_at, verify_sends = verify_sends + 1, access_hash = :ah, updated_at = :t
-      WHERE id = :id`, {
-      verify_code_hash: v.patch.verify_code_hash, verify_token_hash: v.patch.verify_token_hash, verify_expires_at: v.patch.verify_expires_at,
-      verify_sent_at: v.patch.verify_sent_at, ah: hashPassword(normAccess(accessCode)), t: now(), id: t.id,
+  /** 准备重发：只记录发送尝试时间，原凭据与成功发送额度保留至 SMTP 成功 */
+  function prepareVerifyResend(publicId) {
+    return db.tx(() => {
+      const t = getByPublicId(publicId);
+      if (!t || t.status !== 'unverified') throw new UserError('该议题不需要邮箱校验', 409);
+      if (t.verify_sends >= VERIFY_MAX_SENDS) throw new UserError('验证邮件发送次数已达上限，请重新提交议题', 429);
+      const gap = (Date.now() - Date.parse(t.verify_send_attempted_at || t.verify_sent_at || 0)) / 1000;
+      if (gap < VERIFY_RESEND_GAP_SEC) throw new UserError(`请 ${Math.ceil(VERIFY_RESEND_GAP_SEC - gap)} 秒后再重新发送`, 429);
+      const v = freshVerify(t.public_id);
+      const accessCode = newAccessCode();
+      db.run('UPDATE topics SET verify_send_attempted_at = :at WHERE public_id = :pid', { at: now(), pid: t.public_id });
+      return { topic: t, accessCode, accessHash: hashPassword(normAccess(accessCode)),
+        verifyCode: v.code, verifyToken: v.token, verifyPatch: v.patch };
     });
-    return { topic: get(t.id), accessCode, verifyCode: v.code, verifyToken: v.token };
   }
 
-  /** 找回访问码：生成新访问码（发送到提交邮箱），旧访问码失效 */
-  function rotateAccess(publicId) {
+  /** 发送成功后比较旧凭据与状态再提交，避免覆盖发送期间已校验、删除或重发的议题 */
+  function commitVerifyResend({ topic, accessHash, verifyPatch }) {
+    return db.tx(() => {
+      const result = db.run(`UPDATE topics SET verify_code_hash = :vch, verify_token_hash = :vth, verify_attempts = 0,
+        verify_expires_at = :vexp, verify_sent_at = :at, verify_sends = verify_sends + 1, access_hash = :ah, updated_at = :at
+        WHERE public_id = :pid AND status = 'unverified' AND access_hash = :oldah AND verify_token_hash = :oldvth`, {
+        vch: verifyPatch.verify_code_hash, vth: verifyPatch.verify_token_hash,
+        vexp: new Date(Date.now() + VERIFY_TTL_MIN * 60000).toISOString(), at: now(), ah: accessHash,
+        pid: topic.public_id, oldah: topic.access_hash, oldvth: topic.verify_token_hash,
+      });
+      if (!Number(result.changes)) throw new UserError('议题已校验、删除或凭据已变更，请刷新页面后使用当前有效凭据', 409);
+      return getByPublicId(topic.public_id);
+    });
+  }
+
+  /** 先生成待发送的访问码；SMTP 失败时不改变有效凭据 */
+  function prepareAccess(publicId) {
     const t = getByPublicId(publicId);
     if (!t || t.status === 'unverified') throw new UserError('议题不存在或尚未完成邮箱校验', 404);
     const accessCode = newAccessCode();
-    db.run('UPDATE topics SET access_hash = :ah, updated_at = :t WHERE id = :id', { ah: hashPassword(normAccess(accessCode)), t: now(), id: t.id });
-    event(t.id, { kind: 'mail', message: '已重新生成访问码并发送到提交邮箱', internal: true });
-    return { topic: get(t.id), accessCode };
+    return { topic: t, accessCode, accessHash: hashPassword(normAccess(accessCode)) };
+  }
+
+  /** 邮件发送成功后按旧哈希比较并更新，防止异步发送覆盖另一轮找回结果 */
+  function commitAccess({ topic, accessHash }) {
+    return db.tx(() => {
+      const result = db.run(`UPDATE topics SET access_hash = :ah, updated_at = :t
+        WHERE public_id = :pid AND access_hash = :old`, {
+        ah: accessHash, t: now(), pid: topic.public_id, old: topic.access_hash,
+      });
+      if (!Number(result.changes)) throw new UserError('访问码已变更或议题已删除，请使用最新邮件中的访问码', 409);
+      event(topic.id, { kind: 'mail', message: '新访问码已发送到提交邮箱，旧访问码已失效', internal: true });
+      return getByPublicId(topic.public_id);
+    });
   }
 
   const checkAccess = (t, code) => !!t && verifyPassword(normAccess(code), t.access_hash);
@@ -284,7 +308,7 @@ export function createTopicStore(db, { audit }) {
   }
 
   return {
-    get, getByPublicId, events, event, create, verifyByCode, verifyByToken, refreshVerify, rotateAccess, checkAccess,
+    get, getByPublicId, events, event, create, verifyByCode, verifyByToken, prepareVerifyResend, commitVerifyResend, prepareAccess, commitAccess, checkAccess,
     listPublic, pendingCount, queuePosition, listAdmin, counts, approve, reject, cancel, requeue, remove,
     claim, report, complete, fail, linkReport, byReport, purgeUnverified,
   };
