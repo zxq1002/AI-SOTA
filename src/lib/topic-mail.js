@@ -50,6 +50,7 @@ export function rejectedMail({ topic, reason }) {
   };
 }
 
+// detailUrl 为空的兜底文案属防御性保留：当前路由在未配置有效 PUBLIC_URL 时不会发送这两类通知
 export function startedMail({ topic, detailUrl }) {
   return {
     subject: `【${config.brandName}】议题开始讨论：${topic.title}`.slice(0, 160),

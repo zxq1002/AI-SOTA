@@ -204,7 +204,7 @@ const MIGRATIONS = [
   );
   CREATE INDEX idx_topic_events ON topic_events(topic_id, id);
   `,
-  // v7：保留申请时的对外站点地址，宿主机内部请求不参与通知链接生成
+  // v7：保留申请时的对外站点地址，仅作历史记录，不作为通知链接来源（链接只用当前有效的 PUBLIC_URL）
   `ALTER TABLE topics ADD COLUMN public_base_url TEXT NOT NULL DEFAULT '';`,
   // v8：发送尝试时间独立于成功发送次数，SMTP 失败仍受重发间隔约束
   `ALTER TABLE topics ADD COLUMN verify_send_attempted_at TEXT;`,

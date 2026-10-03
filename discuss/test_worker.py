@@ -211,7 +211,164 @@ class LifecycleRegression(unittest.TestCase):
                         self.assertLess(time.monotonic() - started, 3)
                 finally:
                     if w.proc:
-                        worker.signal_group(w.proc, signal.SIGKILL)
+                        worker.force_kill(w.proc)
+
+
+def cgroup_test_base():
+    """可写的 cgroup v2 测试目录（需 root 与 cgroup.kill）；不可用时返回 None"""
+    try:
+        base = worker.cgroup_self_dir() / f"worker-test-{os.getpid()}"
+        base.mkdir()
+    except OSError:
+        return None
+    if not (base / "cgroup.kill").exists():
+        base.rmdir()
+        return None
+    return base
+
+
+class SafeDiscussionFiles(unittest.TestCase):
+    """讨论目录对模型可写：调度器读写时不得跟随其中的符号链接，也不得被 FIFO 卡住"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="worker-safe-")
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self.secret = Path(self.tmp.name) / "secret.txt"
+        self.secret.write_text("DISCUSS_WORKER_TOKEN=SECRET-MARKER")
+        self.patch = patch.object(worker, "HOME", self.home)
+        self.patch.start()
+        self.wd = worker.ensure_workdir({"id": 1, "publicId": "safe", "title": "t", "body": "b"})
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def test_symlinked_final_report_and_intermediate_dir_are_rejected(self):
+        (self.wd / "final").symlink_to(self.secret.parent)
+        with self.assertRaises(OSError):
+            worker.safe_read(self.wd, *worker.split_rel("final/secret.txt"))
+        (self.wd / "final").unlink()
+        (self.wd / "final").mkdir()
+        (self.wd / "final" / "report.md").symlink_to(self.secret)
+        with self.assertRaises(OSError):
+            worker.safe_read(self.wd, "final", "report.md")
+        for bad in ("../secret.txt", "/etc/passwd", "", "final/../../secret.txt"):
+            with self.assertRaises(OSError):
+                worker.safe_read(self.wd, *worker.split_rel(bad))
+
+    def test_symlinked_stage_results_are_not_read(self):
+        stages = self.wd / "sota" / "stages"
+        (stages / "r1.json").symlink_to(self.secret)
+        self.assertIsNone(worker.load_result(self.wd, "r1"))
+        os.rename(stages, self.wd / "sota" / "stages-real")
+        stages.symlink_to(self.wd / "sota" / "stages-real")
+        (self.wd / "sota" / "stages-real" / "r2.json").write_text(json.dumps({"status": "done"}))
+        self.assertIsNone(worker.load_result(self.wd, "r2"), "中间目录为符号链接时同样拒绝")
+
+    def test_fifo_and_hardlink_do_not_block_or_overwrite(self):
+        os.mkfifo(self.wd / "sota" / "stages" / "r1.json")
+        started = time.monotonic()
+        self.assertIsNone(worker.load_result(self.wd, "r1"))
+        self.assertLess(time.monotonic() - started, 2)
+        (self.wd / "input" / "topic.md").unlink()
+        os.link(self.secret, self.wd / "input" / "topic.md")
+        with self.assertRaises(OSError):
+            worker.ensure_workdir({"id": 1, "publicId": "safe", "title": "t", "body": "b"})
+        self.assertEqual(self.secret.read_text(), "DISCUSS_WORKER_TOKEN=SECRET-MARKER")
+
+    def test_symlinked_input_dir_is_not_written_through(self):
+        target = Path(self.tmp.name) / "outside"
+        target.mkdir()
+        (self.wd / "input" / "topic.md").unlink()
+        (self.wd / "input").rmdir()
+        (self.wd / "input").symlink_to(target)
+        with self.assertRaises(OSError):
+            worker.ensure_workdir({"id": 1, "publicId": "safe", "title": "t", "body": "b"})
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_run_topic_reports_failure_instead_of_reading_symlinked_report(self):
+        (self.wd / "final").mkdir()
+        (self.wd / "final" / "report.md").symlink_to(self.secret)
+        for key, _, _ in worker.STAGES:
+            (self.wd / "sota" / "stages" / f"{key}.json").write_text(json.dumps({
+                "status": "done", "passed": True, "report_file": "final/report.md", "need_next_round": False}))
+        calls = []
+        w = worker.Worker()
+        with patch.object(w, "report"), patch.object(worker, "api_retry", side_effect=lambda m, p, b: calls.append((p, b))):
+            w.run_topic({"id": 1, "publicId": "safe", "title": "t", "body": "b"})
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0].endswith("/fail"))
+        self.assertNotIn("SECRET-MARKER", json.dumps(calls, ensure_ascii=False))
+
+    def test_stage_log_is_private_to_worker(self):
+        fake = Path(self.tmp.name) / "claude"
+        fake.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write('boom')\nsys.exit(3)\n")
+        fake.chmod(0o755)
+        w = worker.Worker()
+        with patch.object(worker, "CLAUDE_BIN", str(fake)), patch.object(worker, "AGENT_USER", ""):
+            code, _, err = w.run_claude(self.wd, "r1", 1)
+        self.assertEqual(code, 3)
+        self.assertIn("boom", err)
+        self.assertFalse((self.wd / "sota" / "logs").exists(), "日志不再写入模型可写的讨论目录")
+        self.assertTrue(list((worker.STATE_DIR / "logs" / self.wd.name).glob("r1-*.log")))
+
+
+def cgroup_available():
+    if os.geteuid() != 0:
+        return False
+    base = cgroup_test_base()
+    if base is None:
+        return False
+    base.rmdir()
+    return True
+
+
+@unittest.skipUnless(cgroup_available(), "需要 root 与可写的 cgroup v2（含 cgroup.kill）")
+class CgroupContainment(unittest.TestCase):
+    """阶段正常结束后，脱离会话的后台进程也必须被回收"""
+
+    def setUp(self):
+        self.base = cgroup_test_base()
+        self.patch = patch.object(worker, "CGROUP_BASE", self.base)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        for child in self.base.iterdir():
+            if child.is_dir():
+                (child / "cgroup.kill").write_text("1")
+                time.sleep(0.2)
+                child.rmdir()
+        self.base.rmdir()
+
+    def test_detached_daemon_is_killed_after_successful_stage(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "AGENT_USER", ""):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "daemon", "title": "t", "body": "b"})
+            pid_file = Path(tmp) / "daemon.pid"
+            fake = Path(tmp) / "claude"
+            fake.write_text(f'#!{sys.executable}\nimport os,subprocess,sys\n'
+                            f'p=subprocess.Popen(["setsid","sleep","60"],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)\n'
+                            f'open({str(pid_file)!r},"w").write(str(p.pid))\nprint("{{}}")\n')
+            fake.chmod(0o755)
+            w = worker.Worker()
+            with patch.object(worker, "CLAUDE_BIN", str(fake)):
+                code, _, _ = w.run_claude(wd, "r1", 1)
+            self.assertEqual(code, 0)
+            pid = int(pid_file.read_text())
+            time.sleep(0.1)
+            alive = Path(f"/proc/{pid}").exists() and Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+            self.assertFalse(alive, "阶段结束后脱离会话的后台进程仍在运行")
+            self.assertEqual([p for p in self.base.iterdir() if p.is_dir()], [], "阶段 cgroup 已删除")
+
+    def test_short_commands_are_contained(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "AGENT_USER", ""):
+            pid_file = Path(tmp) / "daemon.pid"
+            r = worker.run_agent(["sh", "-c", f"setsid sleep 60 </dev/null >/dev/null 2>&1 & echo $! > {pid_file}; echo ok"], timeout=10)
+            self.assertEqual(r.stdout.strip(), "ok")
+            pid = int(pid_file.read_text())
+            time.sleep(0.1)
+            self.assertFalse(Path(f"/proc/{pid}").exists() and Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z")
 
 
 class StartupConfiguration(unittest.TestCase):
