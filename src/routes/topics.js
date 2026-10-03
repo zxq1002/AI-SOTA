@@ -413,11 +413,26 @@ export function createTopicRoutes(d) {
 
       w.post('/internal/worker/heartbeat', async (req) => {
         const b = req.body || {};
-        store.db.setMeta('worker_status', JSON.stringify({
+        const status = {
           at: new Date().toISOString(), version: String(b.version || '').slice(0, 40), host: String(b.host || '').slice(0, 80),
           state: String(b.state || '').slice(0, 40), message: String(b.message || '').slice(0, 500),
           preflight: b.preflight && typeof b.preflight === 'object' ? b.preflight : null, agents: b.agents && typeof b.agents === 'object' ? b.agents : null,
-        }).slice(0, 8000));
+          activity: b.activity && typeof b.activity === 'object' ? {
+            topic: String(b.activity.topic || '').slice(0, 40), stage: String(b.activity.stage || '').slice(0, 40),
+            started_at: String(b.activity.started_at || '').slice(0, 40), last_activity_at: String(b.activity.last_activity_at || '').slice(0, 40),
+            elapsed_sec: Number(b.activity.elapsed_sec) || 0,
+            tools: Array.isArray(b.activity.tools) ? b.activity.tools.slice(0, 12).map((t) => ({
+              name: String(t?.name || '').slice(0, 40), started_at: String(t?.started_at || '').slice(0, 40), elapsed_sec: Number(t?.elapsed_sec) || 0,
+            })) : [],
+          } : null,
+        };
+        // 先丢弃次要诊断字段，保留核心状态与活动；不能截断 JSON 字符串。
+        for (const field of ['preflight', 'agents']) {
+          if (JSON.stringify(status).length <= 8000) break;
+          status[field] = null;
+        }
+        while (JSON.stringify(status).length > 8000 && status.activity?.tools.length) status.activity.tools.pop();
+        store.db.setMeta('worker_status', JSON.stringify(status));
         return { ok: true };
       });
 

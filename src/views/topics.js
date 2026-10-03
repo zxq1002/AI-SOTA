@@ -35,6 +35,15 @@ function stageList(progress) {
   </li>`)}</ol>`;
 }
 
+export function activityBlock(activity) {
+  if (!activity || typeof activity !== 'object') return '';
+  const elapsed = Math.max(0, Math.floor(Number(activity.elapsed_sec) || 0));
+  const minutes = Math.floor(elapsed / 60);
+  return html`<p class="desc">${activity.message || '阶段正在执行'}，本次已执行 ${minutes} 分 ${elapsed % 60} 秒。
+    ${activity.last_activity_at ? html`最近模型活动 ${dateTime(activity.last_activity_at)}。` : '尚未收到模型活动。'}
+    ${activity.observed_at ? html`进度更新于 ${dateTime(activity.observed_at)}。` : ''}</p>`;
+}
+
 export function topicsPage({ topics, pending, canSubmit, isAdmin, assetVer }) {
   const body = html`
 <section class="page-intro">
@@ -196,7 +205,7 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, a
   </div>
   <aside class="topic-side">
     ${waiting ? html`<div class="notice-msg is-wait">${waiting.reason || '等待额度重置'}，预计 ${dateTime(waiting.until)} 继续。</div>` : ''}
-    ${stageList(progress) ? html`<section class="topic-card"><h2>讨论进度</h2>${stageList(progress)}</section>` : ''}
+    ${stageList(progress) ? html`<section class="topic-card"><h2>讨论进度</h2>${topic.status === 'discussing' ? activityBlock(progress.activity) : ''}${stageList(progress)}</section>` : ''}
     <section class="topic-card">
       <h2>动态</h2>
       <ol class="topic-events">${[...events].reverse().map((e) => html`<li class="te-${e.kind}"><time>${dateTime(e.at)}</time><p>${e.message}</p></li>`)}</ol>

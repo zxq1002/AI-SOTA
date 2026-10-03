@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 import signal
+import socket
 import subprocess
 from unittest.mock import patch
 from pathlib import Path
@@ -215,12 +216,313 @@ class LifecycleRegression(unittest.TestCase):
                         worker.force_kill(w.proc)
 
 
+class UnattendedExecution(unittest.TestCase):
+    def guarded(self, command, **extra):
+        return worker.guard_bash_input({"tool_name": "Bash", "tool_input": {"command": command, **extra}})["hookSpecificOutput"]
+
+    def test_open_stdin_socket_no_longer_blocks_compound_cat_command(self):
+        # 与生产现场相同：stdin socket 另一端不关闭、不发送任何数据，后面仍须写出阶段结果。
+        command = "python3 - <<'EOF'\nprint('report written')\nEOF\ncat >> /dev/null; python3 - <<'EOF'\nprint('stage done')\nEOF"
+        guarded = self.guarded(command)["updatedInput"]
+        left, right = socket.socketpair()
+        try:
+            r = subprocess.run(["bash", "-c", guarded["command"]], stdin=left, capture_output=True, text=True, timeout=3)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("report written\nstage done", r.stdout)
+        finally:
+            left.close()
+            right.close()
+
+    def test_explicit_pipe_file_and_heredoc_inputs_are_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input"
+            path.write_text("file-input\n")
+            command = f"printf 'pipe-input\\n' | cat; cat < {path}; cat <<'EOF'\nheredoc-input\nEOF"
+            r = subprocess.run(["bash", "-c", self.guarded(command)["updatedInput"]["command"]], capture_output=True, text=True, timeout=3)
+            self.assertEqual(r.stdout, "pipe-input\nfile-input\nheredoc-input\n")
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_short_default_explicit_long_timeout_and_background_denial(self):
+        inp = self.guarded("cat report.md")["updatedInput"]
+        self.assertEqual(inp["timeout"], 120000)
+        self.assertFalse(inp["run_in_background"])
+        self.assertEqual(self.guarded("council", timeout=7200000)["updatedInput"]["timeout"], 7200000)
+        for extra in ({"timeout": 7200001}, {"timeout": 0}, {"timeout": "long"}, {"run_in_background": True}):
+            self.assertEqual(self.guarded("command", **extra)["permissionDecision"], "deny")
+        self.assertEqual(self.guarded(inp["command"])["updatedInput"]["command"], inp["command"], "包装应幂等")
+
+    def test_only_actual_council_launch_gets_long_default(self):
+        for command in ('/plugin/scripts/orchestrate.sh council "task"', 'bash "/plugin/scripts/orchestrate.sh" council --members codex,agy task', 'X=1 /plugin/scripts/orchestrate.sh council task'):
+            self.assertEqual(self.guarded(command)["updatedInput"]["timeout"], worker.BASH_MAX_TIMEOUT_MS)
+            self.assertEqual(self.guarded(command, timeout=900000)["updatedInput"]["timeout"], 900000)
+        for command in ('echo council', 'cat report.md', 'bash -c "printf done"'):
+            self.assertEqual(self.guarded(command)["updatedInput"]["timeout"], worker.BASH_DEFAULT_TIMEOUT_MS)
+        settings = json.loads(worker.stage_settings())
+        self.assertEqual(settings["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
+        self.assertNotIn("permissionDecision", self.guarded("printf ok"))
+
+    def test_suspected_long_task_formats_require_explicit_timeout(self):
+        standard = '"$CLAUDE_PLUGIN_ROOT/scripts/orchestrate.sh" council task'
+        self.assertEqual(self.guarded(standard)["updatedInput"]["timeout"], 7200000)
+        commands = (
+            'cd /data/x && "/plugin/scripts/orchestrate.sh" council task',
+            '"/plugin/scripts/orchestrate.sh" council task 2>&1 | tee council.log',
+            'timeout 6000 "/plugin/scripts/orchestrate.sh" council task',
+            'P=/plugin; "$P/scripts/orchestrate.sh" council task',
+            '"/plugin/scripts/orchestrate.sh" spawn codex task',
+            'debates/002/run-round.sh 002 task',
+            'codex exec "review report"',
+            '/home/aidg/.local/bin/codex exec "review report"',
+            'agy -p "review report"',
+            '"/plugin/scripts/orchestrate.sh" council task\necho done',
+            'echo "codex exec"',  # 宽匹配的误判只要求补充超时，不给执行授权。
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                denied = self.guarded(command)
+                self.assertEqual(denied["permissionDecision"], "deny")
+                self.assertNotIn("updatedInput", denied)
+                self.assertIn("毫秒", denied["permissionDecisionReason"])
+                self.assertIn("7200000", denied["permissionDecisionReason"])
+                accepted = self.guarded(command, timeout=600000)["updatedInput"]
+                self.assertEqual(accepted["timeout"], 600000)
+                self.assertIn(command, accepted["command"])
+                for value in (0, 7200001, None):
+                    self.assertEqual(self.guarded(command, timeout=value)["permissionDecision"], "deny")
+        self.assertEqual(self.guarded("printf done")["updatedInput"]["timeout"], 120000)
+
+    def test_permission_error_requires_unreaped_exited_leader(self):
+        from types import SimpleNamespace
+        p = SimpleNamespace(pid=12345, returncode=None)
+        with patch.object(worker.os, "killpg", side_effect=PermissionError("EPERM")):
+            with patch.object(worker.os, "waitid", return_value=None):
+                with self.assertRaises(PermissionError):
+                    worker._signal_pgroup(p, signal.SIGKILL)
+            with patch.object(worker.os, "waitid", return_value=SimpleNamespace(si_pid=p.pid)):
+                worker._signal_pgroup(p, signal.SIGKILL)
+            with patch.object(worker.os, "waitid", side_effect=ChildProcessError()):
+                with self.assertRaises(ChildProcessError):
+                    worker._signal_pgroup(p, signal.SIGKILL)
+
+    def test_leader_exit_drains_pipe_and_kills_remaining_group(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "AGENT_USER", ""):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "drain", "title": "t", "body": "b"})
+            marker = Path(tmp) / "child-survived"
+            fake = Path(tmp) / "claude"
+            fake.write_text(f'#!{sys.executable}\nimport os,json,time,signal,pathlib\n'
+                            'if os.fork() == 0:\n    signal.signal(signal.SIGTERM,signal.SIG_IGN)\n    time.sleep(0.8)\n'
+                            f'    pathlib.Path({str(marker)!r}).write_text("survived")\n    time.sleep(60)\n'
+                            'else:\n    print(json.dumps({"type":"result","result":"ok"}),end="",flush=True)\n    os._exit(0)\n')
+            fake.chmod(0o755)
+            w = worker.Worker()
+            with patch.object(worker, "CLAUDE_BIN", str(fake)), patch.object(worker, "STAGE_TIMEOUT", 5), patch.object(worker, "STREAM_DRAIN_SEC", 0.1), patch.object(worker, "TERMINATE_GRACE_SEC", 0.1):
+                started = time.monotonic()
+                code, result, _ = w.run_claude(wd, "r1", 1)
+            self.assertLess(time.monotonic() - started, 3)
+            self.assertEqual(code, 0)
+            self.assertEqual(result["result"], "ok")
+            self.assertFalse(result.get("timed_out"))
+            time.sleep(0.85)
+            self.assertFalse(marker.exists(), "组长退出不能代替后代进程回收")
+
+    def test_partial_events_not_logged_and_both_streams_are_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "STATE_DIR", Path(tmp) / "state"), patch.object(worker, "AGENT_USER", ""):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "log-limit", "title": "t", "body": "b"})
+            fake = Path(tmp) / "claude"
+            fake.write_text(f'#!{sys.executable}\nimport json,sys\n'
+                            'print(json.dumps({"type":"stream_event","event":{"delta":"PARTIAL_SECRET"}}),flush=True)\n'
+                            'print(json.dumps({"type":"system","subtype":"init"}),flush=True)\n'
+                            'print(json.dumps({"type":"assistant","message":{"content":"x"*10000}}),flush=True)\n'
+                            'sys.stderr.write("e"*10000)\n'
+                            'print(json.dumps({"type":"result","result":"ok"}),flush=True)\n')
+            fake.chmod(0o755)
+            w = worker.Worker()
+            with patch.object(worker, "CLAUDE_BIN", str(fake)), patch.object(worker, "LOG_FILE_BYTES", 512):
+                code, result, _ = w.run_claude(wd, "r1", 1)
+            self.assertEqual(code, 0)
+            self.assertEqual(result["result"], "ok", "日志上限不能中断结果解析")
+            files = list((worker.STATE_DIR / "logs" / wd.name).iterdir())
+            self.assertTrue(all(f.stat().st_size <= 512 for f in files))
+            stream = next(f for f in files if f.suffix == ".jsonl").read_text()
+            self.assertNotIn("PARTIAL_SECRET", stream)
+            self.assertTrue(all(json.loads(line) for line in stream.splitlines()))
+
+    def test_log_retention_and_total_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old, recent, newest = [root / n for n in ("old.log", "recent.log", "newest.log")]
+            for file, age in ((old, 500), (recent, 50), (newest, 1)):
+                file.write_bytes(b"x" * 100)
+                os.utime(file, (time.time() - age, time.time() - age))
+            with patch.object(worker, "LOG_RETENTION_SEC", 100), patch.object(worker, "LOG_TOTAL_BYTES", 250):
+                worker.prune_logs(root, reserve=100)
+            self.assertFalse(old.exists())
+            self.assertFalse(recent.exists())
+            self.assertTrue(newest.exists())
+
+    def test_log_cleanup_tolerates_files_removed_during_scan_and_unlink(self):
+        for phase in ("scan", "unlink"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "vanished.log"
+                path.write_bytes(b"x")
+                method = "lstat" if phase == "scan" else "unlink"
+                original = getattr(Path, method)
+                def raced(file, *args, **kwargs):
+                    if file == path:
+                        if phase == "unlink":
+                            original(file, *args, **kwargs)
+                        raise FileNotFoundError("concurrently removed")
+                    return original(file, *args, **kwargs)
+                with patch.object(Path, method, autospec=True, side_effect=raced), patch.object(worker, "LOG_RETENTION_SEC", -1):
+                    worker.prune_logs(Path(tmp))
+
+    def test_compatibility_hook_works_from_installed_layout(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            installed = Path(tmp)
+            source = Path(worker.__file__).resolve().parent.parent
+            shutil.copyfile(source / "scripts/check-claude-hook.py", installed / "check-claude-hook.py")
+            shutil.copyfile(worker.__file__, installed / "worker.py")
+            r = subprocess.run([sys.executable, str(installed / "check-claude-hook.py"), "--hook", "CHECK_MARKER"],
+                               input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "printf ok"}}), capture_output=True, text=True, timeout=3)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("CHECK_MARKER", json.loads(r.stdout)["hookSpecificOutput"]["updatedInput"]["command"])
+
+    def test_hook_entrypoint_runs_without_worker_token(self):
+        env = {k: v for k, v in os.environ.items() if k != "DISCUSS_WORKER_TOKEN"}
+        r = subprocess.run([sys.executable, worker.__file__, "--guard-bash"], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "cat >> /dev/null"}}),
+                           env=env, capture_output=True, text=True, timeout=3)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("</dev/null", json.loads(r.stdout)["hookSpecificOutput"]["updatedInput"]["command"])
+        r = subprocess.run([sys.executable, worker.__file__, "--guard-bash"], input="not json", env=env, capture_output=True, text=True, timeout=3)
+        self.assertEqual(r.returncode, 2)
+
+    def test_stage_budgets_and_legacy_override(self):
+        with patch.object(worker, "STAGE_TIMEOUT", None):
+            self.assertEqual(worker.stage_timeout("draft"), 60 * 60)
+            self.assertEqual(worker.stage_timeout("rev2"), 90 * 60)
+            self.assertEqual(worker.stage_timeout("r3"), 180 * 60)
+            self.assertEqual(worker.stage_timeout("final"), 120 * 60)
+        with patch.object(worker, "STAGE_TIMEOUT", 5):
+            self.assertEqual([worker.stage_timeout(s) for s, _, _ in worker.STAGES], [5] * len(worker.STAGES))
+
+    def test_stage_budgets_can_be_configured_independently(self):
+        env = {k: v for k, v in os.environ.items() if k != "STAGE_TIMEOUT_MIN"}
+        env.update(DRAFT_STAGE_TIMEOUT_MIN="1", REVISION_STAGE_TIMEOUT_MIN="2", COUNCIL_STAGE_TIMEOUT_MIN="3", FINAL_STAGE_TIMEOUT_MIN="4")
+        code = "import discuss.worker as w; print([w.stage_timeout(s) for s in ('draft','rev2','r1','final')])"
+        r = subprocess.run([sys.executable, "-c", code], cwd=Path(worker.__file__).resolve().parent.parent, env=env, capture_output=True, text=True, timeout=3)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [60, 120, 180, 240])
+
+    def test_streamed_activity_updates_before_completion_and_does_not_leak_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "AGENT_USER", ""):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "stream", "title": "t", "body": "b"})
+            fake = Path(tmp) / "claude"
+            fake.write_text(f'#!{sys.executable}\nimport json,time,sys\n'
+                            'print(json.dumps({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"SECRET_COMMAND /private/path"}}]}}),flush=True)\n'
+                            'time.sleep(0.25)\n'
+                            'print(json.dumps({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"SECRET_BODY"}]}}),flush=True)\n'
+                            'print(json.dumps({"type":"result","result":"ok","is_error":False}),flush=True)\n'
+                            'print(json.dumps({"type":"system","subtype":"shutdown"}),flush=True)\n')
+            fake.chmod(0o755)
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "stream"}
+            snapshots = []
+            def report(*args, **kwargs):
+                snapshots.append((w.activity_snapshot(), kwargs.get("progress")))
+            with patch.object(worker, "CLAUDE_BIN", str(fake)), patch.object(worker, "ACTIVITY_REPORT_SEC", 0.01), patch.object(w, "report", side_effect=report):
+                code, result, _ = w.run_claude(wd, "r1", 1)
+            self.assertEqual(code, 0)
+            self.assertEqual(result["result"], "ok", "尾部 system 事件不得覆盖 result")
+            self.assertTrue(any(a["tools"] and a["tools"][0]["name"] == "Bash" for a, _ in snapshots))
+            self.assertTrue(any(p.get("activity", {}).get("last_activity_at") for _, p in snapshots))
+            self.assertNotIn("SECRET", json.dumps(snapshots))
+            self.assertNotIn("/private/path", json.dumps(snapshots))
+            self.assertIsNone(w.activity_snapshot())
+
+    def test_timeout_does_not_accept_done_written_before_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "AGENT_USER", ""):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "timeout-done", "title": "t", "body": "b"})
+            fake = Path(tmp) / "claude"
+            fake.write_text(f'#!{sys.executable}\nimport time,pathlib\npathlib.Path({str(wd / "sota/stages/rev2.json")!r}).write_text(\'{{"status":"done"}}\')\ntime.sleep(60)\n')
+            fake.chmod(0o755)
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "timeout-done"}
+            with patch.object(worker, "CLAUDE_BIN", str(fake)), patch.object(worker, "STAGE_TIMEOUT", 0.15), patch.object(worker, "MAX_ATTEMPTS", 1), \
+                 patch.object(worker, "TERMINATE_GRACE_SEC", 0.2), patch.object(w, "report") as report, patch.object(w, "run_preflight"):
+                with self.assertRaisesRegex(RuntimeError, "连续 1 次未完成"):
+                    w.run_stage(wd, "rev2")
+            self.assertFalse(any(args[0] == "stage" and len(args) > 1 and args[1].startswith("完成") for args, _ in report.call_args_list))
+            self.assertIn("rev2", w.invalid)
+
+    def test_retry_cannot_reuse_previous_attempt_done_marker(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "retry", "title": "t", "body": "b"})
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "retry"}
+            def run_claude(wd, stage, attempt):
+                if attempt == 1:
+                    (wd / "sota/stages/rev2.json").write_text('{"status":"done"}')
+                    return 1, {"timed_out": True}, "timeout"
+                self.assertFalse((wd / "sota/stages/rev2.json").exists())
+                return 0, {}, ""
+            with patch.object(w, "run_preflight"), patch.object(w, "report"), patch.object(w, "run_claude", side_effect=run_claude):
+                with self.assertRaisesRegex(RuntimeError, "连续 2 次未完成"):
+                    w.run_stage(wd, "rev2")
+
+    def test_stream_tool_inputs_do_not_become_error_summary(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "AGENT_USER", ""):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "stream-error", "title": "t", "body": "b"})
+            fake = Path(tmp) / "claude"
+            fake.write_text(f'#!{sys.executable}\nimport json,sys\n'
+                            'print(json.dumps({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"SECRET_COMMAND"}}]}}))\n'
+                            'sys.stderr.write("actual stderr failure")\nsys.exit(3)\n')
+            fake.chmod(0o755)
+            w = worker.Worker()
+            with patch.object(worker, "CLAUDE_BIN", str(fake)):
+                code, _, error = w.run_claude(wd, "r1", 1)
+            self.assertEqual(code, 3)
+            self.assertIn("actual stderr failure", error)
+            self.assertNotIn("SECRET_COMMAND", error)
+            self.assertIn("SECRET_COMMAND", next((worker.STATE_DIR / "logs" / wd.name).glob("*.stream.jsonl")).read_text())
+
+    def test_cancel_during_activity_report_reaps_active_process(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "AGENT_USER", ""):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "stream-cancel", "title": "t", "body": "b"})
+            fake = Path(tmp) / "claude"
+            fake.write_text(f'#!{sys.executable}\nimport time\ntime.sleep(60)\n')
+            fake.chmod(0o755)
+            w = worker.Worker()
+            processes = []
+            def cancel_report(*_args, **_kwargs):
+                processes.append(w.proc)
+                raise worker.Cancelled()
+            with patch.object(worker, "CLAUDE_BIN", str(fake)), patch.object(worker, "ACTIVITY_REPORT_SEC", 0.01), \
+                 patch.object(worker, "TERMINATE_GRACE_SEC", 0.2), patch.object(w, "report", side_effect=cancel_report):
+                with self.assertRaises(worker.Cancelled):
+                    w.run_claude(wd, "r1", 1)
+            self.assertIsNotNone(processes[0].returncode)
+            self.assertIsNone(w.proc)
+            self.assertIsNone(w.activity_snapshot())
+
+    def test_result_cleanup_failure_clears_busy_marker(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "cleanup-error", "title": "t", "body": "b"})
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "cleanup-error"}
+            with patch.object(w, "run_preflight"), patch.object(w, "report"), patch.object(w, "set_busy") as busy, \
+                 patch.object(worker, "safe_unlink", side_effect=OSError("unsafe directory")):
+                with self.assertRaises(OSError):
+                    w.run_stage(wd, "rev2")
+            self.assertEqual(busy.call_args_list[-1].args, (None,))
+
+
 class ProjectRootAnchoring(unittest.TestCase):
     """项目目录本身被替换为符号链接时，读写仍落在启动时固定的目录中"""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="worker-root-")
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.home = self.base / "project"
         self.home.mkdir()
 

@@ -10,7 +10,9 @@ import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const hasPython = spawnSync('python3', ['--version']).status === 0;
+const pythonProbe = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
+const hasPython = pythonProbe.status === 0;
+const pythonBin = hasPython ? pythonProbe.stdout.trim() : 'python3';
 const tmp = mkdtempSync(join(tmpdir(), 'report-worker-'));
 const cleanups = [];
 after(async () => {
@@ -19,13 +21,13 @@ after(async () => {
 });
 
 test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
-  const r = spawnSync('python3', ['-m', 'unittest', 'discuss/test_worker.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
+  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
   assert.equal(r.status, 0, r.stderr);
 });
 
 // 假 claude：按提示词中的阶段结果路径写出阶段结果；FAKE_FAIL_STAGE 指定的阶段不写结果（模拟失败）
 const FAKE_CLAUDE = `#!/usr/bin/env python3
-import json, os, re, sys
+import json, os, re, sys, time
 args = sys.argv[1:]
 if args and args[0] == "--version":
     print("9.9.9 (Claude Code)"); sys.exit(0)
@@ -34,6 +36,15 @@ m = re.search(r"(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json", prompt)
 d, stage = m.group(1), m.group(2)
 log = os.path.join(os.environ["FAKE_LOG"])
 open(log, "a").write(stage + "\\n")
+if stage == os.environ.get("FAKE_ACTIVITY_STAGE"):
+    assert args[args.index("--output-format") + 1] == "stream-json"
+    settings = json.loads(args[args.index("--settings") + 1])
+    assert settings["env"]["BASH_DEFAULT_TIMEOUT_MS"] == "120000"
+    assert settings["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+    assert "--guard-bash" in settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    print(json.dumps({"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool1","name":"Bash","input":{"command":"SECRET_COMMAND /private/path"}}]}}), flush=True)
+    time.sleep(4)
+    print(json.dumps({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool1","content":"SECRET_BODY"}]}}), flush=True)
 if stage == os.environ.get("FAKE_FAIL_STAGE"):
     print(json.dumps({"type": "result", "is_error": False, "result": "未完成"})); sys.exit(0)
 res = {"stage": stage, "status": "done", "summary": f"{stage} 阶段完成"}
@@ -76,9 +87,9 @@ async function setup(name) {
 }
 
 function startWorker(s, extraEnv = {}) {
-  const proc = spawn('python3', [join(ROOT, 'discuss', 'worker.py')], {
+  const proc = spawn(pythonBin, [join(ROOT, 'discuss', 'worker.py')], {
     env: {
-      PATH: `${s.bin}:/usr/bin:/bin`, HOME: s.home, SOTA_API: `http://127.0.0.1:${s.app.server.address().port}`, DISCUSS_WORKER_TOKEN: 'wt-e2e',
+      PATH: `${s.bin}:${dirname(pythonBin)}:/usr/bin:/bin`, HOME: s.home, SOTA_API: `http://127.0.0.1:${s.app.server.address().port}`, DISCUSS_WORKER_TOKEN: 'wt-e2e',
       DISCUSS_HOME: s.discussHome, FAKE_LOG: s.log, ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -123,6 +134,32 @@ test('端到端：领取议题、按阶段推进、第 4 轮按需跳过、上�
   assert.match(events, /完成：第 1 轮研讨。r1 阶段完成/);
   const hb = await waitFor(() => s.db.getMeta('worker_status'));
   assert.equal(JSON.parse(hb).agents.claude, '9.9.9');
+});
+
+test('端到端：阶段结束前刷新活动与工具耗时，活动不包含命令和正文', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('activity');
+  const w = startWorker(s, { FAKE_ACTIVITY_STAGE: 'r1', WORKER_ACTIVITY_REPORT_SEC: '1', WORKER_HEARTBEAT_SEC: '1' });
+  const progress = await waitFor(() => {
+    const t = s.db.get('SELECT status, progress FROM topics WHERE id = :id', { id: s.topicId });
+    const p = JSON.parse(t.progress);
+    return t.status === 'discussing' && p.activity?.last_activity_at && p.activity.elapsed_sec >= 1 && p;
+  });
+  assert.ok(progress, w.output());
+  assert.equal(progress.current, 'r1');
+  assert.equal(progress.activity.message, '正在执行任务');
+  assert.ok(!JSON.stringify(progress).includes('SECRET'));
+  const hb = await waitFor(() => {
+    const h = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    return h.activity?.tools?.some((t) => t.name === 'Bash') && h;
+  });
+  assert.ok(hb, w.output());
+  assert.ok(!JSON.stringify(hb).includes('SECRET'));
+  assert.ok(!JSON.stringify(hb).includes('/private/path'));
+  assert.ok(await waitFor(() => s.db.get("SELECT id FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId })), w.output());
+  assert.ok(await waitFor(() => {
+    const h = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    return h.state === 'idle' && h.activity === null;
+  }), '完成后清除活动快照');
 });
 
 test('端到端：阶段连续失败后议题标记为讨论中断，重新排队后从中断阶段续做', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {

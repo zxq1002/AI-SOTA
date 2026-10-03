@@ -5,7 +5,8 @@
 set -euo pipefail
 unset DISCUSS_WORKER_TOKEN SOTA_API WORKER_ENV_FILE
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
-export BASH_DEFAULT_TIMEOUT_MS=7200000 BASH_MAX_TIMEOUT_MS=7200000
+# 普通命令两分钟；长任务由调用方或阶段 hook 指定更长超时，关闭自动后台任务。
+export BASH_DEFAULT_TIMEOUT_MS=120000 BASH_MAX_TIMEOUT_MS=7200000 CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1
 umask 007
 
 # 模型侧附加环境（代理、模型接口地址等）：root 维护的独立文件，不含站点令牌；按行读取 KEY=VALUE，不作为脚本执行

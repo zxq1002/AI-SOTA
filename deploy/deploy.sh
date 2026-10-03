@@ -364,6 +364,7 @@ setup_discuss() {
     warn "未指定或找不到讨论组项目${DISCUSS_REPO_DIR:+ ${DISCUSS_REPO_DIR}}（用 DISCUSS_REPO_DIR 或 --discuss-repo 指定仓库根目录），沿用服务器上的现有副本"
   fi
   rcp "$ROOT/discuss/worker.py" "$stage/worker.py"
+  rcp "$ROOT/scripts/check-claude-hook.py" "$stage/check-claude-hook.py"
   rcp "$ROOT/deploy/agent-launch.sh" "$stage/agent-launch.sh"
   rcp "$ROOT/deploy/discuss-setup.sh" "$stage/discuss-setup.sh"
   out=$(rsh "$SUDO env DISCUSS_USER='$DISCUSS_USER' DISCUSS_WORKER_USER='$DISCUSS_WORKER_USER' DISCUSS_DIR='$DISCUSS_DIR' DEPLOY_DIR='$DEPLOY_DIR' STAGE='$stage' AGENTS_UPDATE='$DISCUSS_AGENTS_UPDATE' FORCE_RESTART='$RESTART_WORKER' bash '$stage/discuss-setup.sh'" 2>&1) || { printf '%s\n' "$out"; rsh "rm -rf '$stage'" || true; warn "执行器部署失败"; return 0; }

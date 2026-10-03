@@ -37,7 +37,7 @@ for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
   [[ "$u" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "非法用户名称"
 done
 previous_user=$(sed -n 's/^User=//p' "$UNIT" 2>/dev/null || true)
-before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/agent-launch.sh" "$ENV_FILE" "$UNIT" "$SUDOERS" 2>/dev/null || true; } | sha256sum | cut -c1-16)
+before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" 2>/dev/null || true; } | sha256sum | cut -c1-16)
 
 # ---------- 1. 依赖与用户 ----------
 missing=()
@@ -170,6 +170,7 @@ AGENTS
 # ---------- 5. 执行器与服务 ----------
 install -d -o root -g root -m 755 "$WORKER_DIR"
 install -o root -g root -m 644 "$STAGE/worker.py" "$WORKER_DIR/worker.py"
+install -o root -g root -m 644 "$STAGE/check-claude-hook.py" "$WORKER_DIR/check-claude-hook.py"
 install -o root -g root -m 755 "$STAGE/agent-launch.sh" "$WORKER_DIR/agent-launch.sh"
 # 模型侧附加环境（代理、模型接口地址等）：首次部署创建空文件，之后保留管理员的修改；模型用户可读，不得写入令牌
 if [ ! -f "$AGENT_ENV" ]; then
@@ -237,7 +238,7 @@ ProtectSystem=full
 [Install]
 WantedBy=multi-user.target
 EOF
-after_sum=$(cat "$WORKER_DIR/worker.py" "$WORKER_DIR/agent-launch.sh" "$ENV_FILE" "$UNIT" "$SUDOERS" | sha256sum | cut -c1-16)
+after_sum=$(cat "$WORKER_DIR/worker.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" | sha256sum | cut -c1-16)
 
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1
@@ -260,3 +261,6 @@ else
 fi
 sleep 2
 systemctl is-active --quiet "$SERVICE" || { journalctl -u "$SERVICE" -n 20 --no-pager || true; warn "执行器服务未能保持运行，见上方日志"; }
+
+printf '\n  Claude Code 登录后（升级 CLI 后也建议），请在服务器执行一次真实 hook 自检，消耗一次短 Haiku 会话额度：\n'
+printf '    sudo -H -u %s -- %s/agent-launch.sh /usr/bin/python3 %s/check-claude-hook.py\n' "$DISCUSS_USER" "$WORKER_DIR" "$WORKER_DIR"

@@ -2,7 +2,7 @@
 import { html, raw, dateTime } from '../lib/html.js';
 import { adminLayout, csrfField, confirmBtn, postForm } from './admin.js';
 import { TOPIC_STATUS } from '../services/topics.js';
-import { topicStatus } from './topics.js';
+import { topicStatus, activityBlock } from './topics.js';
 
 const BADGE = {
   pending: 'warn', queued: 'ok', discussing: 'ok', completed: 'ok', published: 'ok', failed: 'danger', rejected: 'off', cancelled: 'off', unverified: 'off',
@@ -43,6 +43,10 @@ function workerPanel(w) {
     </div>
     <dl class="worker-stats">
       <div><dt>状态</dt><dd>${w.message || w.state || '—'}</dd></div>
+      ${w.activity ? html`<div><dt>当前阶段 ${w.activity.stage || ''}（议题 ${w.activity.topic || ''}）</dt><dd>
+        ${activityBlock(w.activity)}
+        ${Array.isArray(w.activity.tools) && w.activity.tools.length ? html`<ul>${w.activity.tools.map((t) => html`<li>工具 ${t.name}，已执行 ${Math.max(0, Math.floor((Number(t.elapsed_sec) || 0) / 60))} 分钟，开始于 ${dateTime(t.started_at)}</li>`)}</ul>` : '当前没有正在执行的工具。'}
+      </dd></div>` : ''}
       ${preflightBlock(w.preflight)}
       ${Object.keys(agents).length ? html`<div><dt>CLI 版本</dt><dd class="agents">${Object.entries(agents).map(([k, v]) => html`<span>${k} ${v}</span>`)}</dd></div>` : ''}
     </dl>
@@ -111,6 +115,7 @@ export function topicAdminPage({ topic: t, events, position, draft, resultHtml, 
     </section>
     <section class="panel">
       <h2>讨论进度</h2>
+      ${t.status === 'discussing' ? activityBlock(progress.activity) : ''}
       ${t.workdir ? html`<p class="desc">讨论目录：<code class="inline">${t.workdir}</code></p>` : ''}
       ${progress.waiting && progress.waiting.until && t.status === 'discussing' ? html`<div class="flash warn">${progress.waiting.reason || '等待额度重置'}，预计 ${dateTime(progress.waiting.until)} 继续。</div>` : ''}
       ${stages.length ? html`<ol class="topic-stages">${stages.map((s) => html`<li class="ts-${s.status || 'pending'}"><span class="ts-dot" aria-hidden="true"></span>

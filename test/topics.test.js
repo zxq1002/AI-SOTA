@@ -231,6 +231,20 @@ test('执行器接口：令牌校验、同一时间只讨论一个议题、进�
   assert.ok(!detail.body.includes('内部错误详情'), '仅后台可见的动态不在前台显示');
   assert.match((await app.inject({ url: `/admin/topics/${ids[0]}`, cookies: { rs_sess: cookie } })).body, /内部错误详情/);
 
+  // 活动刷新只更新快照，不往动态表增加重复事件；前台只显示概括活动。
+  const eventCount = db.get('SELECT COUNT(*) AS n FROM topic_events WHERE topic_id = :id', { id: ids[0] }).n;
+  await app.inject({ method: 'POST', url: `/internal/worker/topics/${ids[0]}/report`, headers: worker, payload: {
+    kind: 'info', stage: 'r2', progress: { stages: [{ key: 'r2', name: '第 2 轮复审', status: 'running' }], activity: {
+      message: '正在执行任务', elapsed_sec: 125, started_at: '2030-01-01T00:00:00Z', last_activity_at: '2030-01-01T00:01:00Z', observed_at: '2030-01-01T00:02:05Z',
+    } },
+  } });
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_events WHERE topic_id = :id', { id: ids[0] }).n, eventCount);
+  const activeDetail = await app.inject({ url: `/topics/${pid}`, cookies: { rs_sess: cookie } });
+  assert.match(activeDetail.body, /本次已执行 2 分 5 秒/);
+  assert.match(activeDetail.body, /最近模型活动/);
+  assert.match(activeDetail.body, /进度更新于/);
+  assert.match((await app.inject({ url: `/admin/topics/${ids[0]}`, cookies: { rs_sess: cookie } })).body, /本次已执行 2 分 5 秒/);
+
   // 取消后执行器上报得到 active=false，随后领取下一个
   await post(app, `/admin/topics/${ids[0]}/cancel`, { _csrf: csrf }, { rs_sess: cookie });
   r = await app.inject({ method: 'POST', url: `/internal/worker/topics/${ids[0]}/report`, headers: worker, payload: { kind: 'stage', message: 'x' } });
@@ -251,6 +265,35 @@ test('执行器接口：令牌校验、同一时间只讨论一个议题、进�
   assert.match(adminPage.body, /在线/);
   assert.match(adminPage.body, /不建议开始/);
   assert.match(adminPage.body, /已用 97%/);
+  await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers: worker, payload: {
+    state: 'running', message: '讨论中：复审', activity: { topic: pid, stage: 'r2', elapsed_sec: 125, last_activity_at: '2030-01-01T00:01:00Z',
+      command: 'SECRET_COMMAND', tools: [{ name: 'Bash', elapsed_sec: 65, started_at: '2030-01-01T00:00:00Z', input: 'SECRET_INPUT' }] },
+  } });
+  const activityPage = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie } });
+  assert.match(activityPage.body, /工具 Bash，已执行 1 分钟/);
+  assert.match(activityPage.body, /最近模型活动/);
+  assert.ok(!db.getMeta('worker_status').includes('SECRET'), '心跳不保存工具输入或额外字段');
+  const oversized = await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers: worker, payload: {
+    state: 'running', preflight: { lines: ['x'.repeat(9000)] }, agents: { claude: 'y'.repeat(9000) },
+    activity: { stage: 'rev2', tools: [{ name: 'Bash', elapsed_sec: 123 }] },
+  } });
+  assert.equal(oversized.statusCode, 200);
+  const saved = db.getMeta('worker_status');
+  assert.ok(saved.length <= 8000);
+  const snapshot = JSON.parse(saved);
+  assert.equal(snapshot.state, 'running');
+  assert.equal(snapshot.activity.tools[0].name, 'Bash');
+  assert.equal(snapshot.preflight, null);
+  assert.equal(snapshot.agents, null);
+  await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers: worker, payload: {
+    message: '\u0001'.repeat(500), version: '\u0001'.repeat(40), host: '\u0001'.repeat(80), state: '\u0001'.repeat(40),
+    activity: { topic: '\u0001'.repeat(40), stage: '\u0001'.repeat(40), started_at: '\u0001'.repeat(40), last_activity_at: '\u0001'.repeat(40),
+      tools: Array.from({ length: 12 }, () => ({ name: '\u0001'.repeat(40), started_at: '\u0001'.repeat(40) })) },
+  } });
+  assert.ok(db.getMeta('worker_status').length <= 8000, 'JSON 转义膨胀后仍有结构化上限');
+  assert.ok(JSON.parse(db.getMeta('worker_status')).activity);
+
+
 });
 
 test('未配置执行器令牌时内部接口不存在；公开限流不影响内部接口', async () => {
