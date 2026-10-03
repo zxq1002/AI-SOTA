@@ -40,23 +40,33 @@ test('HTTP SMTP 部署缺少可信站点地址时在连接服务器前拒绝', (
   assert.ok(!`${result.stdout}${result.stderr}`.includes('TEST_SSH_REACHED'));
 });
 
-test('HTTP SMTP 部署接受显式地址和 CHECK_URL，拒绝带路径的源地址', () => {
-  for (const extra of ['PUBLIC_URL=http://reports.test', 'CHECK_URL=http://reports.test', 'DOMAIN=http://reports.test']) {
+test('HTTP SMTP 部署接受显式地址与 http:// 域名，并回显最终采用的邮件地址', () => {
+  for (const extra of ['PUBLIC_URL=http://reports.test', 'DOMAIN=http://reports.test']) {
     const result = checkConfig(extra);
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /无法通过 SSH 连接 test-server/);
     assert.ok(!result.stderr.includes('启用议题发信须配置 PUBLIC_URL'));
+    assert.match(result.stdout, /议题邮件链接使用的对外地址：http:\/\/reports\.test/);
   }
-  const bad = checkConfig('CHECK_URL=http://reports.test/path');
+  const bad = checkConfig('PUBLIC_URL=http://reports.test/path');
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /PUBLIC_URL 须为完整/);
+});
+
+test('CHECK_URL 只用于连通性检查，不作为邮件链接地址', () => {
+  for (const url of ['http://reports.test', 'http://10.0.0.5/healthz']) {
+    const result = checkConfig(`CHECK_URL=${url}`);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /启用议题发信须配置 PUBLIC_URL/);
+    assert.ok(!`${result.stdout}${result.stderr}`.includes('TEST_SSH_REACHED'));
+  }
 });
 
 test('部署和应用的端口边界一致，越界端口在连接服务器前拒绝', () => {
   for (const port of ['65536', '99999']) {
     const url = `http://reports.test:${port}`;
     assert.equal(trustedSiteOrigin(url), '');
-    for (const key of ['PUBLIC_URL', 'CHECK_URL', 'DOMAIN']) {
+    for (const key of ['PUBLIC_URL', 'DOMAIN']) {
       const result = checkConfig(`${key}=${url}`);
       assert.equal(result.status, 1);
       assert.match(result.stderr, /PUBLIC_URL 无效/);
@@ -75,7 +85,7 @@ test('部署复用应用解析器拒绝非法 IPv4/IPv6，合法字面量通过'
   for (const url of ['http://[:::]', 'http://[12345::]', 'http://[1:2:3:4:5:6:7:8:9]', 'http://[1::2::3]',
     'http://999.999.999.999', 'http://127.0.0.999', 'http://4294967296', 'http://reports.123']) {
     assert.equal(trustedSiteOrigin(url), '');
-    for (const key of ['PUBLIC_URL', 'CHECK_URL', 'DOMAIN']) {
+    for (const key of ['PUBLIC_URL', 'DOMAIN']) {
       const result = checkConfig(`${key}=${url}`);
       assert.equal(result.status, 1);
       assert.match(result.stderr, /PUBLIC_URL 无效/);

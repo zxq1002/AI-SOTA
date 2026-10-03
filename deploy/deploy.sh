@@ -116,7 +116,8 @@ fi
 
 if [ "$DOMAIN" = ":80" ] || [ "${DOMAIN#http://}" != "$DOMAIN" ]; then
   HTTPS=false; SITE_ADDRESS=":80"
-  PUBLIC_URL="${PUBLIC_URL:-${CHECK_URL:-}}"
+  # CHECK_URL 是部署机做连通性检查用的地址（可能是内网或直连 IP），不作为写进用户邮件的对外地址
+  PUBLIC_URL="${PUBLIC_URL:-}"
   if [ -z "$PUBLIC_URL" ] && [ "$DOMAIN" != ":80" ]; then PUBLIC_URL="${DOMAIN%/}"; fi
 else
   HTTPS=true; SITE_ADDRESS="$DOMAIN"; PUBLIC_URL="${PUBLIC_URL:-https://$DOMAIN}"
@@ -127,7 +128,7 @@ if [ -n "$PUBLIC_URL" ]; then
   PUBLIC_URL="${PUBLIC_URL%/}"
 fi
 if [ "$CMD" = "deploy" ] && [ -n "$SMTP_HOST" ] && [ -z "$PUBLIC_URL" ]; then
-  die "启用议题发信须配置 PUBLIC_URL；HTTP 模式也可通过 CHECK_URL 或 http://站点域名提供对外源地址"
+  die "启用议题发信须配置 PUBLIC_URL；HTTP 模式也可把 DOMAIN 写成 http://站点域名（CHECK_URL 不作为邮件链接地址）"
 fi
 if [ "$CMD" = "deploy" ] && [ -n "$PUBLIC_URL" ]; then
   if command -v node >/dev/null 2>&1; then
@@ -142,6 +143,7 @@ if [ "$CMD" = "deploy" ] && [ -n "$PUBLIC_URL" ]; then
       node:26.10.0-alpine /validator/scripts/check-public-url.mjs "$PUBLIC_URL") \
       || die "对外地址校验未通过，尚未连接服务器"
   fi
+  [ -z "$SMTP_HOST" ] || ok "议题邮件链接使用的对外地址：$PUBLIC_URL"
 fi
 
 # 端口与私钥未配置时沿用 ~/.ssh/config
@@ -525,7 +527,7 @@ EOF
     rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^$k=' .env; printf '%s\\n' '$k=$v'; } > .env.new && mv .env.new .env && chmod 600 .env"
     ok "$k=$v"
   done
-  # HTTP 部署也同步对外地址；未指定时，新申请会保存请求中的站点地址
+  # HTTP 部署也同步对外地址；未配置时站点关闭议题申请与发信（不会改用请求中的主机地址）
   set_env PUBLIC_URL "$PUBLIC_URL" quote
 
   # 议题申请发信配置：设置了才同步；密码用单引号包裹按字面读取

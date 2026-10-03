@@ -21,12 +21,17 @@ ENV_FILE=/etc/ai-sota-discuss.env
 UNIT=/etc/systemd/system/ai-sota-discuss.service
 SERVICE=ai-sota-discuss
 SUDOERS=/etc/sudoers.d/ai-sota-discuss
+AGENT_ENV=/etc/ai-sota-discuss-agent.env
 
 ok()   { printf '  ✓ %s\n' "$*"; }
 warn() { printf '  ! %s\n' "$*"; }
 die()  { printf '  ✗ %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" = "0" ] || die "需要以 root 运行"
+# 模型进程按阶段放入调度器委派的 cgroup，结束后整组回收：需要 cgroup v2 统一层级与 cgroup.kill（内核 5.14+）
+[ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" = "cgroup2fs" ] || die "讨论执行器需要 cgroup v2 统一层级（/sys/fs/cgroup 为 cgroup2）"
+{ [ -e /sys/fs/cgroup/cgroup.kill ] || compgen -G '/sys/fs/cgroup/*/cgroup.kill' >/dev/null; } \
+  || die "内核不支持 cgroup.kill（需要 5.14 及以上），无法回收模型残留进程"
 [ "$DISCUSS_USER" != "$DISCUSS_WORKER_USER" ] || die "模型用户与调度器必须使用不同账号"
 for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
   [[ "$u" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "非法用户名称"
@@ -70,17 +75,24 @@ for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
 done
 
 # ---------- 2. 讨论组项目 ----------
+# 项目目录本身及其祖先不能被模型用户替换（例如放在模型用户家目录下），否则调度器的读写可被重定向到目录之外
+python3 "$STAGE/worker.py" --check-root "$DISCUSS_DIR" "$DISCUSS_USER" --allow-missing \
+  || die "DISCUSS_DIR 不安全：路径中不能有符号链接，父目录不能被 $DISCUSS_USER 修改（建议放在 /data 下）"
 mkdir -p "$DISCUSS_DIR"
-chown "$DISCUSS_USER:$DISCUSS_USER" "$DISCUSS_DIR"
+python3 "$STAGE/worker.py" --check-root "$DISCUSS_DIR" "$DISCUSS_USER" || die "DISCUSS_DIR 不安全"
+chown -h "$DISCUSS_USER:$DISCUSS_USER" "$DISCUSS_DIR"
 chmod 2770 "$DISCUSS_DIR"
 if [ -f "$STAGE/repo.tar.gz" ]; then
   sudo -u "$DISCUSS_USER" tar -xzf - -C "$DISCUSS_DIR" < "$STAGE/repo.tar.gz"
   ok "讨论组项目已同步到 $DISCUSS_DIR（保留已有 debates/）"
 fi
-# 共享产物组供调度器读写；模型用户不能访问调度器的家目录与进程环境
-chgrp -R "$DISCUSS_USER" "$DISCUSS_DIR"
-chmod -R g+rwX "$DISCUSS_DIR"
-find "$DISCUSS_DIR" -type d -exec chmod g+s {} +
+# 共享产物组供调度器读写；模型用户不能访问调度器的家目录与进程环境。
+# 目录树对模型用户可写，可能被并发替换为符号链接：权限修正以模型用户身份执行，且只处理模型用户自己的文件，
+# 即使发生竞争也只能影响模型用户本就能修改的对象。调度器新建的文件已由 setgid 目录与 UMask 得到正确属组与权限。
+(cd / && sudo -u "$DISCUSS_USER" find -P "$DISCUSS_DIR" -user "$DISCUSS_USER" ! -type l \( \
+  \( ! -group "$DISCUSS_USER" -exec chgrp "$DISCUSS_USER" {} + \) , \
+  \( \( -type d -o -type f \) -exec chmod g+rwX {} + \) , \
+  \( -type d -exec chmod g+s {} + \) \))
 [ -f "$DISCUSS_DIR/CLAUDE.md" ] || warn "$DISCUSS_DIR 缺少 CLAUDE.md：执行器无法启动，请确认 DISCUSS_REPO_DIR 指向讨论组项目"
 
 # ---------- 3、4. CLI 安装、升级与登录检查（以专用用户执行） ----------
@@ -157,6 +169,18 @@ AGENTS
 install -d -o root -g root -m 755 "$WORKER_DIR"
 install -o root -g root -m 644 "$STAGE/worker.py" "$WORKER_DIR/worker.py"
 install -o root -g root -m 755 "$STAGE/agent-launch.sh" "$WORKER_DIR/agent-launch.sh"
+# 模型侧附加环境（代理、模型接口地址等）：首次部署创建空文件，之后保留管理员的修改；模型用户可读，不得写入令牌
+if [ ! -f "$AGENT_ENV" ]; then
+  cat > "$AGENT_ENV" <<'EOF'
+# 讨论执行器模型进程的附加环境变量（每行 KEY=VALUE，不作为脚本执行）。
+# sudo 会重置环境，模型会话需要的代理或接口配置写在这里，例如：
+# HTTPS_PROXY=http://127.0.0.1:7890
+# NO_PROXY=127.0.0.1,localhost
+# 本文件对模型用户可读：不要写入 DISCUSS_WORKER_TOKEN 等站点凭据（启动器也会忽略这些变量）。
+EOF
+fi
+chown root:root "$AGENT_ENV"
+chmod 644 "$AGENT_ENV"
 # 唯一 sudo 授权：只能切换为模型用户运行 root 所有的启动器，无权成为 root。
 printf '%s ALL=(%s:%s) NOPASSWD: %s/agent-launch.sh\n' "$DISCUSS_WORKER_USER" "$DISCUSS_USER" "$DISCUSS_USER" "$WORKER_DIR" > "$STAGE/sudoers"
 visudo -cf "$STAGE/sudoers" >/dev/null || die "模型启动器 sudoers 校验失败"
@@ -199,6 +223,8 @@ Restart=always
 RestartSec=30
 KillMode=control-group
 TimeoutStopSec=60
+# 把服务 cgroup 委派给调度器账号：每个模型阶段运行在调度器创建的子 cgroup 中，结束后用 cgroup.kill 整组回收。
+Delegate=yes
 # 调度器需执行上面的限定 sudo；启动器在切换 UID 后为模型进程设置 no-new-privileges。
 NoNewPrivileges=false
 UMask=0007

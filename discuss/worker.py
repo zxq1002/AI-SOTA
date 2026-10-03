@@ -21,6 +21,8 @@
   STAGE_MAX_ATTEMPTS     单个阶段失败（非额度原因）后的最多尝试次数，默认 2
   CLAUDE_BIN             claude 命令，默认 claude
   CLAUDE_HOST_MODEL      主持人会话使用的模型，默认沿用 Claude Code 的默认模型
+  DISCUSS_AGENT_USER     模型用户；设置后经 sudo 限定启动器以该 UID 运行模型侧命令，并要求可委派的 cgroup v2
+  WORKER_CGROUP_DIR      指定放置模型子 cgroup 的目录（测试用；默认取执行器自身所在的 cgroup）
 """
 import fcntl
 import json
@@ -29,6 +31,7 @@ import pwd
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -38,7 +41,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -90,38 +93,449 @@ def child_env(**extra):
     return env
 
 
-def agent_command(cmd, session_file=None):
-    """生产环境统一切换模型用户；本地测试可直接运行假 CLI。sudo 默认重置环境。"""
+def agent_command(cmd, scope=None):
+    """生产环境统一切换模型用户；本地测试可直接运行假 CLI。sudo 默认重置环境。
+    带 scope 时启动器先核对自身确实位于调度器分配的 cgroup，不在则拒绝运行（例如 PAM 把进程移入了会话 scope）。"""
     if AGENT_USER:
-        session = ["--session-file", str(session_file)] if session_file else []
-        return ["sudo", "-n", "-H", "-u", AGENT_USER, "-g", AGENT_USER, "--", AGENT_LAUNCHER, *session, *cmd]
+        check = ["--cgroup", scope.name] if scope else []
+        return ["sudo", "-n", "-H", "-u", AGENT_USER, "-g", AGENT_USER, "--", AGENT_LAUNCHER, *check, *cmd]
     return cmd
 
 
-def signal_group(p, sig):
-    # 跨 UID 时调度器无权直接杀模型进程；由限定启动器以模型 UID 发送信号。
-    # 模型命令单独建立会话，不能假设 sudo 监控进程与模型属于同一进程组。
-    pid_file = getattr(p, "agent_pid_file", None)
-    if AGENT_USER and pid_file:
+# ---------------------------------------------------------------------------
+# 模型进程的 cgroup 隔离：每次模型侧命令（阶段会话、额度检查、版本与登录检查）运行在独立的子 cgroup 中，
+# 结束后整组回收。setsid、nohup、双重 fork 都无法离开 cgroup，模型用户也无权改写调度器拥有的 cgroup 文件。
+# 生产环境依赖 systemd 的 Delegate=yes 把服务 cgroup 委派给调度器账号，并要求内核提供 cgroup.kill（5.14+）。
+# ---------------------------------------------------------------------------
+CGROUP_BASE = None  # 由 main() 探测；未设置时（本地测试）退回进程组管理
+
+
+def cgroup_self_dir():
+    """当前进程所在的 cgroup v2 目录；WORKER_CGROUP_DIR 可指定（测试用）"""
+    if os.environ.get("WORKER_CGROUP_DIR"):
+        return Path(os.environ["WORKER_CGROUP_DIR"])
+    rel = next((line[3:].strip() for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::")), None)
+    if rel is None:
+        raise OSError("未找到 cgroup v2 层级")
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        left, _, right = line.partition(" - ")
+        if right.split()[:1] == ["cgroup2"]:
+            fields = left.split()
+            root, mount = fields[3], fields[4]
+            path = Path(mount) / rel[len(root):].lstrip("/")
+            # 同一层级可能有多个挂载点（含被后续挂载遮盖的），取实际可访问的一个
+            if (rel == root or rel.startswith(root.rstrip("/") + "/")) and (path / "cgroup.procs").exists():
+                return path
+    raise OSError("未找到可访问的 cgroup2 挂载点")
+
+
+def check_cgroup_base(base):
+    """确认调度器能在 base 下创建子 cgroup，且内核支持 cgroup.kill；返回 base 或抛出 OSError"""
+    probe = AgentScope(base)
+    try:
+        if not (probe.path / "cgroup.kill").exists():
+            raise OSError("内核不支持 cgroup.kill（需要 5.14 及以上）")
+    finally:
         try:
-            group_id = int(pid_file.read_text().strip())
-            if group_id <= 1:
-                raise ValueError("非法模型进程组")
-            subprocess.run(agent_command(["/bin/kill", f"-{sig.name}", "--", f"-{group_id}"]),
-                           env=child_env(), capture_output=True, timeout=10)
+            probe.close()
+        except IsolationBroken as e:
+            raise OSError(str(e)) from None
+    return base
+
+
+class AgentScope:
+    _seq = 0
+    _seq_lock = threading.Lock()
+
+    def __init__(self, base):
+        with AgentScope._seq_lock:
+            AgentScope._seq += 1
+            seq = AgentScope._seq
+        self.name = f"ai-sota-agent-{os.getpid()}-{seq}-{os.urandom(4).hex()}"
+        self.path = Path(base) / self.name
+        self.path.mkdir()
+        self._procs = str(self.path / "cgroup.procs")
+
+    @classmethod
+    def create(cls):
+        return cls(CGROUP_BASE) if CGROUP_BASE is not None else None
+
+    def enter(self):
+        # preexec_fn：子进程在 exec 之前以调度器身份把自己移入 cgroup，之后的全部后代都留在其中
+        fd = os.open(self._procs, os.O_WRONLY)
+        try:
+            os.write(fd, b"0")
+        finally:
+            os.close(fd)
+
+    def pids(self):
+        try:
+            return [int(x) for x in (self.path / "cgroup.procs").read_text().split()]
+        except (OSError, ValueError):
+            return []
+
+    def populated(self):
+        try:
+            return "populated 1" in (self.path / "cgroup.events").read_text()
         except FileNotFoundError:
-            pass  # 尚未进入模型会话时，由下面的信号终止 sudo 启动过程
-        except (OSError, ValueError, subprocess.SubprocessError) as e:
-            log(f"模型进程组信号发送失败：{e}")
-    # 组长可能已经退出，但后代仍持有 stdout 管道，仍须按进程组清理
+            return False
+
+    def terminate(self):
+        """请求 cgroup 内全部进程退出（SIGTERM）；进程列表来自内核，不读取模型可写的文件"""
+        pids = [p for p in self.pids() if p != os.getpid()]
+        if not pids:
+            return
+        if AGENT_USER:
+            # 调度器无权直接向模型 UID 发信号，由限定启动器以模型 UID 发送；sudo 自身属 root，忽略其失败
+            try:
+                subprocess.run(agent_command(["/bin/kill", "-TERM", "--", *map(str, pids)]),
+                               env=child_env(), capture_output=True, timeout=10)
+            except (OSError, subprocess.SubprocessError) as e:
+                log(f"向模型进程发送 SIGTERM 失败：{e}")
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def kill(self, timeout=10):
+        """SIGKILL 整个 cgroup（不受进程 UID 限制），并等待其清空；返回是否已确认清空"""
+        try:
+            (self.path / "cgroup.kill").write_text("1")
+        except FileNotFoundError:
+            return not self.path.exists()  # 非空 cgroup 不能被删除：目录不存在即已清空
+        except OSError as e:
+            log(f"模型进程 cgroup {self.name} 强杀失败：{e}")
+            return False
+        deadline = time.monotonic() + timeout
+        while self.populated():
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def close(self):
+        """回收并删除 cgroup。未能确认清空时登记为未回收并抛出 IsolationBroken：
+        调用方不得读取本次运行的产物，执行器在全部回收前暂停领取议题。"""
+        try:
+            cleared = self.kill()
+        except Exception as e:  # 防御：清理过程中的任何异常都按未清空处理
+            log(f"模型进程 cgroup {self.name} 清理异常：{e}")
+            cleared = False
+        if not cleared:
+            with _STUCK_LOCK:
+                if self not in _STUCK_SCOPES:
+                    _STUCK_SCOPES.append(self)
+            raise IsolationBroken(f"模型进程未能全部回收（cgroup {self.name}）")
+        for _ in range(50):
+            try:
+                self.path.rmdir()
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                time.sleep(0.05)
+        log(f"模型进程 cgroup {self.name} 已清空但删除失败")
+
+
+class IsolationBroken(Exception):
+    """模型进程未能回收：继续读取产物或领取议题都会破坏隔离前提"""
+
+
+_STUCK_SCOPES = []
+_STUCK_LOCK = threading.Lock()
+
+
+def assert_contained():
+    """采用模型产物前确认没有未回收的模型进程（包括心跳线程等其他运行留下的）"""
+    with _STUCK_LOCK:
+        names = [scope.name for scope in _STUCK_SCOPES]
+    if names:
+        raise IsolationBroken(f"存在未回收的模型进程（{'、'.join(names)}）")
+
+
+def isolation_blocked():
+    """重试回收此前未能清空的 cgroup；仍有残留时返回原因，全部回收后返回 None"""
+    with _STUCK_LOCK:
+        stuck = list(_STUCK_SCOPES)
+    remaining = []
+    for scope in stuck:
+        try:
+            scope.close()
+            with _STUCK_LOCK:
+                _STUCK_SCOPES.remove(scope)
+        except IsolationBroken:
+            remaining.append(scope.name)
+    if remaining:
+        return f"模型进程未能回收（{'、'.join(remaining)}），已暂停领取议题；请检查服务器上模型用户的残留进程"
+    return None
+
+
+def terminate_process(p, grace):
+    """先请求退出，宽限期后强制终止。有 cgroup 时按组回收；本地测试退回进程组。"""
+    scope = getattr(p, "agent_scope", None)
+    if scope:
+        scope.terminate()
+        try:
+            p.wait(grace)
+        except subprocess.TimeoutExpired:
+            scope.kill()
+        return
+    _signal_pgroup(p, signal.SIGTERM)
+    _wait_unreaped(p, grace)
+    # 组长退出后，同组后代可能忽略 SIGTERM 或仍持有输出管道；组长被回收前其 PID 不会复用，可安全按组强杀
+    _signal_pgroup(p, signal.SIGKILL)
+    try:
+        p.wait(grace)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _wait_unreaped(p, timeout):
+    """等待进程退出但不回收（僵尸进程继续占用 PID，进程组号不会被分配给无关进程）"""
+    deadline = time.monotonic() + timeout
+    while p.returncode is None:
+        try:
+            if os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
+                return True
+        except ChildProcessError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def force_kill(p):
+    scope = getattr(p, "agent_scope", None)
+    if scope:
+        scope.kill()
+    else:
+        _signal_pgroup(p, signal.SIGKILL)
+
+
+def _signal_pgroup(p, sig):
+    # 只在组长尚未被回收时按其 PID 发信号：回收后该号码可能已分配给无关进程
+    if p.returncode is not None:
+        return
     try:
         os.killpg(p.pid, sig)
     except ProcessLookupError:
         pass
-    except PermissionError:
-        if not AGENT_USER:
-            raise
-        # sudo 可能直接执行另一 UID 的命令，模型组已由上面的启动器处理。
+
+
+def run_agent(cmd, timeout, cwd=None):
+    """以模型身份运行短命令并收集输出；无论成败，结束后回收其 cgroup 中的全部进程"""
+    scope = AgentScope.create()
+    try:
+        p = subprocess.Popen(agent_command(cmd, scope), cwd=cwd, env=child_env(), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                             preexec_fn=scope.enter if scope else None)
+        p.agent_scope = scope
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            force_kill(p)
+            try:
+                out, err = p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(5)
+                out, err = "", ""
+            raise subprocess.TimeoutExpired(cmd, timeout, out, err)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    finally:
+        if scope:
+            scope.close()
+
+
+# ---------------------------------------------------------------------------
+# 讨论目录的安全读写：讨论目录对模型用户可写，模型可以把其中任意目录项换成符号链接、FIFO 或硬链接。
+# 调度器持有站点令牌，读写时从可信起点（讨论组项目目录）逐级以 O_NOFOLLOW 打开每一级目录，
+# 末级只接受普通文件，全部经由文件描述符读写，不按路径二次解析。
+# ---------------------------------------------------------------------------
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+READ_LIMIT = 16 * 1024 * 1024
+
+
+class UnsafePath(OSError):
+    pass
+
+
+HOME_FD = None  # 由 main() 在启动时安全打开并固定；之后的讨论目录访问都以该描述符为起点
+
+
+def _walk_nofollow(path):
+    """从 / 起逐级以 O_NOFOLLOW 打开绝对路径，任何一级为符号链接即失败；返回目录描述符"""
+    path = Path(path)
+    if not path.is_absolute():
+        raise UnsafePath(f"项目目录须为绝对路径：{path}")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for name in path.parts[1:]:
+            nfd = os.open(_check_names([name])[0], _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def root_replaceable_by(path, uid, gids, allow_missing=False):
+    """检查项目目录及其祖先能否被指定用户替换；返回问题说明，安全时返回 None。
+    某级目录 C 能被替换，当且仅当用户对其父目录 A 有（或能获得）写与搜索权限，且 A 无 sticky 位、或用户拥有 A 或 C。
+    用户拥有的目录即使当前只读，也能自行 chmod 后写入，按可写处理；项目目录本身可归模型用户所有，其祖先不可。"""
+    path = Path(path)
+    if not path.is_absolute():
+        return f"{path} 不是绝对路径"
+    def can_write(st):
+        if st.st_uid == uid:
+            return True  # 所有者可以改变自己目录的权限
+        if st.st_gid in gids:
+            return bool(st.st_mode & stat.S_IWGRP and st.st_mode & stat.S_IXGRP)
+        return bool(st.st_mode & stat.S_IWOTH and st.st_mode & stat.S_IXOTH)
+    parts = path.parts
+    for i in range(1, len(parts)):
+        parent, child = Path(*parts[:i]), Path(*parts[:i + 1])
+        try:
+            pst, cst = os.lstat(parent), os.lstat(child)
+        except FileNotFoundError:
+            # 部署前预检：尚不存在的部分将由 root 新建，已存在的各级必须安全
+            return None if allow_missing else f"{child} 不存在"
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+            return f"{child} 是符号链接或不是目录"
+        sticky = bool(pst.st_mode & stat.S_ISVTX)
+        if can_write(pst) and (not sticky or pst.st_uid == uid or cst.st_uid == uid):
+            return f"{parent} 可被模型用户写入，{child} 可被替换"
+    return None
+
+
+def open_home(strict):
+    """启动时打开并固定项目目录。生产（strict）要求路径中没有符号链接且祖先不能被模型用户替换；
+    本地测试允许系统自带的符号链接（如 macOS 的 /tmp），先解析为真实路径。"""
+    if strict:
+        return _walk_nofollow(HOME)
+    return os.open(os.path.realpath(HOME), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+
+
+def _anchor(wd, parts):
+    """返回 (可信起点, 相对名称列表)。讨论目录总在项目目录下；不在其下时（单元测试）以 wd 自身为起点。"""
+    wd = Path(wd)
+    if HOME.is_absolute():
+        try:
+            return HOME, [*wd.relative_to(HOME).parts, *parts]
+        except ValueError:
+            pass
+    return wd, list(parts)
+
+
+def _check_names(names):
+    out = []
+    for n in names:
+        n = str(n)
+        if n in ("", ".", "..") or "/" in n or "\0" in n:
+            raise UnsafePath(f"非法路径组件：{n!r}")
+        out.append(n)
+    return out
+
+
+def split_rel(rel):
+    """把模型给出的相对路径拆成组件；拒绝绝对路径与 .."""
+    rel = str(rel or "")
+    if not rel or rel.startswith("/"):
+        raise UnsafePath(f"非法相对路径：{rel!r}")
+    return _check_names([n for n in rel.split("/") if n != "."])
+
+
+def _open_dirs(wd, parts, create=False):
+    base, names = _anchor(wd, parts)
+    names = _check_names(names)
+    if base == HOME and HOME_FD is not None:
+        fd = os.dup(HOME_FD)  # 固定的项目目录：即使该路径之后被替换，也不会跟随到别处
+    else:
+        fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for name in names:
+            if create:
+                try:
+                    os.mkdir(name, 0o770, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            nfd = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def safe_mkdirs(wd, *parts):
+    os.close(_open_dirs(wd, parts, create=True))
+
+
+def safe_subdirs(wd, *parts):
+    """列出目录下的子目录名（不跟随符号链接）；目录不存在时返回空列表"""
+    try:
+        fd = _open_dirs(wd, parts)
+    except FileNotFoundError:
+        return []
+    try:
+        with os.scandir(fd) as it:
+            return sorted(e.name for e in it if e.is_dir(follow_symlinks=False))
+    finally:
+        os.close(fd)
+
+
+def safe_read(wd, *parts, limit=READ_LIMIT):
+    *dirs, name = parts
+    dfd = _open_dirs(wd, dirs)
+    try:
+        fd = os.open(_check_names([name])[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(fd)
+        # 与写入一致：只接受链接数为 1 的普通文件
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise UnsafePath(f"拒绝读取非普通文件或多重链接文件：{name}")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise UnsafePath(f"文件过大：{name}")
+    return data.decode("utf-8", errors="replace")
+
+
+def safe_unlink(wd, *parts):
+    """删除文件或符号链接本身（不跟随）；不存在时忽略"""
+    *dirs, name = parts
+    try:
+        dfd = _open_dirs(wd, dirs)
+    except FileNotFoundError:
+        return
+    try:
+        os.unlink(_check_names([name])[0], dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def safe_write(wd, *parts, data):
+    *dirs, name = parts
+    dfd = _open_dirs(wd, dirs, create=True)
+    try:
+        fd = os.open(_check_names([name])[0], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     0o660, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    with os.fdopen(fd, "wb") as f:
+        st = os.fstat(fd)
+        # 硬链接可能指向调度器能写的其他文件：只写入链接数为 1 的普通文件
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise UnsafePath(f"拒绝写入非普通文件或多重链接文件：{name}")
+        os.ftruncate(fd, 0)
+        f.write(data.encode("utf-8"))
 
 
 def log(msg):
@@ -240,7 +654,7 @@ def blocked_reason(parsed):
 # 讨论目录与阶段
 # ---------------------------------------------------------------------------
 def next_debate_no(debates):
-    nums = [int(m.group(1)) for p in debates.iterdir() if p.is_dir() and (m := re.match(r"^(\d{3})-", p.name))] if debates.is_dir() else []
+    nums = [int(m.group(1)) for n in safe_subdirs(debates) if (m := re.match(r"^(\d{3})-", n))]
     return (max(nums) + 1) if nums else 1
 
 
@@ -261,18 +675,20 @@ def find_workdir(t):
     debates = HOME / "debates"
     def matches(p):
         try:
-            data = json.loads((p / "sota" / "topic.json").read_text())
+            data = json.loads(safe_read(p, "sota", "topic.json"))
             return data.get("id") == t["id"] and data.get("publicId") == t["publicId"]
         except (OSError, ValueError, AttributeError):
             return False
     if t.get("workdir"):
-        p = HOME / t["workdir"]
-        if p.is_dir() and matches(p):
+        try:
+            p = HOME.joinpath(*split_rel(t["workdir"]))
+        except UnsafePath:
+            p = None
+        if p and matches(p):
             return p
-    if debates.is_dir():
-        for p in debates.iterdir():
-            if p.is_dir() and matches(p):
-                return p
+    for name in safe_subdirs(HOME, "debates"):
+        if matches(debates / name):
+            return debates / name
     return None
 
 
@@ -280,42 +696,99 @@ def ensure_workdir(t):
     wd = find_workdir(t)
     if not wd:
         debates = HOME / "debates"
-        debates.mkdir(parents=True, exist_ok=True)
+        safe_mkdirs(HOME, "debates")
         safe = re.sub(r"[^A-Za-z0-9_-]", "", t["publicId"])[:16]
         wd = debates / f"{next_debate_no(debates):03d}-sota-{safe}"
-    for sub in ("input", "sota/stages", "sota/logs"):
-        (wd / sub).mkdir(parents=True, exist_ok=True)
-    (wd / "input" / "topic.md").write_text(topic_markdown(t))
-    (wd / "sota" / "topic.json").write_text(json.dumps({"id": t["id"], "publicId": t["publicId"], "title": t["title"]}, ensure_ascii=False))
+    # 会话日志写在调度器私有的状态目录（见 run_claude），讨论目录中只放模型可见的输入与阶段结果
+    for sub in (("input",), ("sota", "stages")):
+        safe_mkdirs(wd, *sub)
+    safe_write(wd, "input", "topic.md", data=topic_markdown(t))
+    safe_write(wd, "sota", "topic.json", data=json.dumps({"id": t["id"], "publicId": t["publicId"], "title": t["title"]}, ensure_ascii=False))
     return wd
 
 
 def load_result(wd, stage):
     try:
-        data = json.loads((wd / "sota" / "stages" / f"{stage}.json").read_text())
+        data = json.loads(safe_read(wd, "sota", "stages", f"{stage}.json", limit=1024 * 1024))
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
 
 
-def skipped_stages(wd):
-    """第 4 轮只在第 3 轮修订后仍有阻塞项时进行（规约：第 4 轮为硬上限）"""
+# ----- 失效阶段 -----
+# 某次模型运行未能确认回收时，残留进程仍可能改写讨论目录：该阶段及其后各阶段的结果文件都不可信。
+# 每次启动模型前先把这些阶段写入调度器私有的状态目录（模型不可写），写入失败则不启动；
+# 只有回收确认并采用结果后才清除本阶段。执行器即使在清理失败后重启，重新排队时这些阶段也必须重跑，
+# 不能凭讨论目录里的 done 结果跳过。
+def _invalid_path():
+    return STATE_DIR / "invalid-stages.json"
+
+
+def _topic_key(t):
+    return f"{t['id']}:{t['publicId']}"
+
+
+def _read_invalid_all():
+    try:
+        data = json.loads(_invalid_path().read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        # 记录不可读时无法判断哪些阶段可信，不能按讨论目录续做
+        raise RuntimeError(f"失效阶段记录不可读：{e}") from None
+    if not isinstance(data, dict):
+        raise RuntimeError("失效阶段记录格式错误")
+    return data
+
+
+def load_invalid_stages(t):
+    keys = {k for k, _, _ in STAGES}
+    return {s for s in _read_invalid_all().get(_topic_key(t), []) if s in keys}
+
+
+def save_invalid_stages(t, stages):
+    data = _read_invalid_all()
+    if stages:
+        data[_topic_key(t)] = [k for k, _, _ in STAGES if k in stages]
+    else:
+        data.pop(_topic_key(t), None)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = _invalid_path().with_name(f".invalid-stages.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        f.write(json.dumps(data, ensure_ascii=False))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, _invalid_path())
+
+
+def stages_from(stage):
+    """从指定阶段（含）到最后的阶段；阶段未知时为全部阶段"""
+    keys = [k for k, _, _ in STAGES]
+    return set(keys[keys.index(stage):] if stage in keys else keys)
+
+
+def skipped_stages(wd, invalid=frozenset()):
+    """第 4 轮只在第 3 轮修订后仍有阻塞项时进行（规约：第 4 轮为硬上限）；第 3 轮修订结果失效时不据此跳过"""
+    if "rev3" in invalid:
+        return set()
     rev3 = load_result(wd, "rev3")
     if rev3 and rev3.get("status") == "done" and not rev3.get("need_next_round"):
         return {"r4", "rev4"}
     return set()
 
 
-def stage_done(wd, stage):
+def stage_done(wd, stage, invalid=frozenset()):
+    if stage in invalid:
+        return False
     r = load_result(wd, stage)
     return bool(r and r.get("status") == "done" and (stage != "final" or r.get("passed") is True))
 
 
-def progress_snapshot(wd, current=None, waiting=None, failed=None):
-    skip = skipped_stages(wd)
+def progress_snapshot(wd, current=None, waiting=None, failed=None, invalid=frozenset()):
+    skip = skipped_stages(wd, invalid)
     stages = []
     for key, name, _ in STAGES:
-        r = load_result(wd, key) or {}
+        r = {} if key in invalid else (load_result(wd, key) or {})
         if key in skip:
             status = "skipped"
         elif key == failed:
@@ -431,6 +904,7 @@ class Worker:
         self.state = "idle"
         self.message = "空闲，等待议题"
         self.topic = None
+        self.stage, self.invalid = None, set()
         self.preflight = None
         self.agents = {}
         self.agents_at = 0
@@ -454,18 +928,24 @@ class Worker:
 
     def check_ready(self):
         """领取议题前确认讨论所需的 CLI 已安装、Claude Code 已登录；返回 None 表示就绪，否则返回原因（5 分钟缓存）"""
+        # 隔离未恢复时不使用缓存：每次领取前都重试回收残留 cgroup
+        blocked = isolation_blocked()
+        if blocked:
+            return blocked
         if time.time() - self.ready_at < 300:
             return self.ready_msg
         msg = None
         if AGENT_USER:
             try:
-                check = subprocess.run(agent_command(["sh", "-c", 'for c do command -v "$c" >/dev/null || echo "$c"; done', "sh", CLAUDE_BIN, "codex", "agy"]),
-                                       capture_output=True, text=True, timeout=60, env=child_env())
+                check = run_agent(["sh", "-c", 'for c do command -v "$c" >/dev/null || echo "$c"; done', "sh", CLAUDE_BIN, "codex", "agy"],
+                                  timeout=60)
                 if check.returncode:
                     return "模型用户启动器不可用，请检查 sudo 授权与部署配置"
                 missing = check.stdout.splitlines()
             except (OSError, subprocess.SubprocessError):
                 return "模型用户启动器不可用，请重新部署"
+            except IsolationBroken as e:
+                return str(e)
         else:
             missing = [c for c in (CLAUDE_BIN, "codex", "agy") if not any(
                 os.access(os.path.join(d, c), os.X_OK) for d in os.environ.get("PATH", "").split(os.pathsep)) and not os.access(c, os.X_OK)]
@@ -473,11 +953,13 @@ class Worker:
             msg = f"缺少命令：{'、'.join(missing)}，请重新部署以安装"
         else:
             try:
-                r = subprocess.run(agent_command([CLAUDE_BIN, "auth", "status", "--json"]), capture_output=True, text=True, timeout=60, env=child_env())
+                r = run_agent([CLAUDE_BIN, "auth", "status", "--json"], timeout=60)
                 if r.returncode == 0 and not json.loads(r.stdout or "{}").get("loggedIn", True):
                     msg = "Claude Code 未登录，请以模型用户运行 claude 完成登录"
             except (OSError, subprocess.SubprocessError, ValueError) as e:
                 log(f"检查 Claude 登录状态失败：{e}")
+            except IsolationBroken as e:
+                return str(e)
         self.ready_at, self.ready_msg = time.time(), msg
         return msg
 
@@ -497,11 +979,14 @@ class Worker:
             out = {}
             for name, cmd in (("claude", CLAUDE_BIN), ("codex", "codex"), ("agy", "agy")):
                 try:
-                    r = subprocess.run(agent_command([cmd, "--version"]), capture_output=True, text=True, timeout=30, env=child_env())
+                    r = run_agent([cmd, "--version"], timeout=30)
                     m = re.search(r"\d+\.\d+(?:\.\d+)?", r.stdout + r.stderr)
                     out[name] = m.group(0) if m else "未知"
                 except (OSError, subprocess.SubprocessError):
                     out[name] = "未安装"
+                except IsolationBroken as e:  # 心跳线程不退出；主循环会因残留进程暂停领取
+                    log(str(e))
+                    out[name] = "未知"
             self.agents, self.agents_at = out, time.time()
         return self.agents
 
@@ -539,11 +1024,7 @@ class Worker:
         with self.lock:
             p = self.proc
         if p:
-            signal_group(p, signal.SIGTERM)
-            try:
-                p.wait(TERMINATE_GRACE_SEC)
-            except subprocess.TimeoutExpired:
-                signal_group(p, signal.SIGKILL)
+            terminate_process(p, TERMINATE_GRACE_SEC)
 
     def report(self, kind, message=None, stage=None, progress=None, internal=False, workdir=None):
         if not self.topic:
@@ -578,12 +1059,15 @@ class Worker:
         args = ["bash", str(script)]
         while True:
             try:
-                r = subprocess.run(agent_command(args), capture_output=True, text=True, timeout=300, cwd=str(HOME), stdin=subprocess.DEVNULL, env=child_env())
+                r = run_agent(args, timeout=300, cwd=str(HOME))
                 out, code = r.stdout + r.stderr, r.returncode
             except (OSError, subprocess.SubprocessError) as e:
                 self.report("info", f"额度检查脚本运行失败，继续讨论：{e}", stage=stage, internal=True)
                 return
-            (wd / "sota" / "preflight.txt").write_text(out)
+            try:
+                safe_write(wd, "sota", "preflight.txt", data=out)
+            except OSError as e:
+                self.report("info", f"额度检查结果写入讨论目录失败：{e}", stage=stage, internal=True)
             parsed = parse_preflight(out)
             self.preflight = {"at": now_iso(), "stage": stage, "code": code, **parsed}
             if code == 0:
@@ -601,7 +1085,7 @@ class Worker:
             log(f"{reason}，{datetime.fromtimestamp(until).strftime('%m-%d %H:%M')} 复查")
             waiting = {"until": iso(resume or until), "reason": reason}
             self.report("wait", f"讨论组额度检查不建议开始：{reason}。额度恢复后自动继续。", stage=stage,
-                        progress=progress_snapshot(wd, current=stage, waiting=waiting))
+                        progress=self.progress(wd, current=stage, waiting=waiting))
             self.sleep_until(until)
 
     # ----- 阶段执行 -----
@@ -610,65 +1094,99 @@ class Worker:
         if CLAUDE_MODEL:
             cmd += ["--model", CLAUDE_MODEL]
         env = child_env(BASH_DEFAULT_TIMEOUT_MS="7200000", BASH_MAX_TIMEOUT_MS="7200000")
-        logf = wd / "sota" / "logs" / f"{stage}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-a{attempt}.log"
+        # 日志由调度器写在私有状态目录：模型只能经继承的 stderr 描述符追加内容，无法把日志换成符号链接
+        log_dir = STATE_DIR / "logs" / wd.name
+        log_dir.mkdir(parents=True, exist_ok=True)
+        logf = log_dir / f"{stage}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-a{attempt}.log"
         log(f"开始阶段 {stage}（第 {attempt} 次），日志 {logf}")
-        with open(logf, "w") as out:
-            pid_file = logf.with_suffix(".pid") if AGENT_USER else None
-            if pid_file:
-                pid_file.unlink(missing_ok=True)
-            p = subprocess.Popen(agent_command(cmd, session_file=pid_file), cwd=str(HOME), env=env, stdout=subprocess.PIPE, stderr=out, text=True, start_new_session=True)
-            p.agent_pid_file = pid_file
-            with self.lock:
-                self.proc = p
-            try:
-                stdout, _ = p.communicate(timeout=STAGE_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                signal_group(p, signal.SIGTERM)
+        scope = AgentScope.create()
+        try:
+            with open(logf, "w") as out:
+                p = subprocess.Popen(agent_command(cmd, scope), cwd=str(HOME), env=env, stdout=subprocess.PIPE, stderr=out,
+                                     text=True, start_new_session=True, preexec_fn=scope.enter if scope else None)
+                p.agent_scope = scope
+                with self.lock:
+                    self.proc = p
                 try:
-                    stdout, _ = p.communicate(timeout=TERMINATE_GRACE_SEC)
+                    stdout, _ = p.communicate(timeout=STAGE_TIMEOUT)
                 except subprocess.TimeoutExpired:
-                    signal_group(p, signal.SIGKILL)
+                    out.write(f"\n[worker] 超过 {STAGE_TIMEOUT // 60} 分钟，终止会话\n")
+                    out.flush()
+                    terminate_process(p, TERMINATE_GRACE_SEC)
                     try:
                         stdout, _ = p.communicate(timeout=TERMINATE_GRACE_SEC)
                     except subprocess.TimeoutExpired:
+                        # 强杀后仍有进程持有输出管道：显式回收已知进程再报错，不留下未等待的子进程
                         p.stdout.close()
+                        try:
+                            p.kill()
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                        try:
+                            p.wait(5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        out.write("[worker] 进程组已强制终止，但输出管道未关闭\n")
                         raise RuntimeError("超时进程组已强制终止，但输出管道未关闭")
-                out.write(f"\n[worker] 超过 {STAGE_TIMEOUT // 60} 分钟，已终止\n")
-            finally:
-                with self.lock:
-                    self.proc = None
-            out.write("\n[stdout]\n" + (stdout or ""))
+                    out.write("[worker] 已终止\n")
+                finally:
+                    with self.lock:
+                        self.proc = None
+                out.write("\n[stdout]\n" + (stdout or ""))
+        finally:
+            # 阶段结束（无论成败）即回收 cgroup 中的全部残留进程，之后才读取任何阶段产物
+            if scope:
+                scope.close()
         if self.cancel.is_set():
             raise Cancelled()
         res = parse_claude_output(stdout)
         err_text = ""
         if res.get("is_error") or p.returncode:
-            tail = logf.read_text(errors="replace").split("\n[stdout]\n")[0][-2000:]
+            tail = logf.read_text(errors="replace").split("\n[stdout]\n")[0][-2000:]  # 调度器私有文件
             err_text = f"{res.get('result', '')} {tail}".strip()
         return p.returncode, res, err_text
+
+    def progress(self, wd, **kw):
+        return progress_snapshot(wd, invalid=self.invalid, **kw)
 
     def run_stage(self, wd, stage):
         attempt = 0
         quota_waits = 0
+        self.stage = stage
+        if stage in self.invalid:
+            # 残留进程已全部回收（否则不会领取议题）：删除失效运行留下的结果，本阶段只认重跑后写入的结果
+            safe_unlink(wd, "sota", "stages", f"{stage}.json")
+        # 启动模型前持久化：本阶段及其后各阶段在结果被采用前都不可信；写入失败则不启动（异常使议题中断）
+        pending = self.invalid | stages_from(stage)
+        if pending != self.invalid:
+            save_invalid_stages(self.topic, pending)
+            self.invalid = pending
         while True:
             attempt += 1
             self.run_preflight(wd, stage)
             self.state, self.message = "running", f"讨论中：{STAGE_NAME[stage]}"
-            self.report("stage", f"开始：{STAGE_NAME[stage]}", stage=stage, progress=progress_snapshot(wd, current=stage))
+            self.report("stage", f"开始：{STAGE_NAME[stage]}", stage=stage, progress=self.progress(wd, current=stage))
             self.set_busy(stage)
             try:
                 code, res, err_text = self.run_claude(wd, stage, attempt)
             finally:
                 self.set_busy(None)
+            assert_contained()
             result = load_result(wd, stage)
             if result and result.get("status") == "done":
                 if stage == "final" and result.get("passed") is not True:
                     self.report("error", "Codex 终审未确认通过", stage=stage, internal=True,
-                                progress=progress_snapshot(wd, failed=stage))
+                                progress=self.progress(wd, failed=stage))
                     raise RuntimeError("Codex 终审未确认通过，不能标记讨论完成")
+                self.invalid.discard(stage)
+                try:
+                    # 终审在终稿上传成功前始终保留失效标记：上传前出现残留进程或执行器重启时，重新排队会重跑终审
+                    save_invalid_stages(self.topic, self.invalid | {"final"})
+                except (OSError, RuntimeError) as e:  # 清除失败只会导致之后多重跑一次
+                    log(f"更新失效阶段记录失败：{e}")
                 summary = str(result.get("summary") or "").strip()[:400]
                 self.report("stage", f"完成：{STAGE_NAME[stage]}" + (f"。{summary}" if summary else ""), stage=stage,
-                            progress=progress_snapshot(wd))
+                            progress=self.progress(wd))
                 if result.get("notes"):
                     self.report("info", str(result["notes"])[:1500], stage=stage, internal=True)
                 return result
@@ -681,7 +1199,7 @@ class Worker:
                 until = time.time() + RECHECK_SEC
                 reason = "模型额度耗尽，阶段中断"
                 self.report("wait", f"{reason}，稍后重新检查额度，恢复后从本阶段已有产物继续。", stage=stage,
-                            progress=progress_snapshot(wd, current=stage, waiting={"until": iso(until), "reason": reason}))
+                            progress=self.progress(wd, current=stage, waiting={"until": iso(until), "reason": reason}))
                 self.report("error", f"阶段 {stage} 中断：{str(quota_text)[:800]}", stage=stage, internal=True)
                 self.sleep_until(until)
                 continue
@@ -692,27 +1210,52 @@ class Worker:
 
     def run_topic(self, t):
         self.topic, self.cancel = t, threading.Event()
-        wd = ensure_workdir(t)
-        rel = str(wd.relative_to(HOME))
-        log(f"议题 {t['publicId']}《{t['title']}》，讨论目录 {rel}")
-        self.report("info", f"讨论目录：{rel}", internal=True, workdir=rel, progress=progress_snapshot(wd))
+        self.stage, self.invalid = None, set()
         try:
+            self.invalid = load_invalid_stages(t)
+            # 讨论目录被替换为符号链接等异常同样按讨论中断上报，不中止执行器
+            wd = ensure_workdir(t)
+            rel = str(wd.relative_to(HOME))
+            log(f"议题 {t['publicId']}《{t['title']}》，讨论目录 {rel}")
+            self.report("info", f"讨论目录：{rel}", internal=True, workdir=rel, progress=self.progress(wd))
             for key, _, _ in STAGES:
-                if key in skipped_stages(wd) or stage_done(wd, key):
+                if key in skipped_stages(wd, self.invalid) or stage_done(wd, key, self.invalid):
                     continue
                 self.run_stage(wd, key)
+            self.stage = None
+            assert_contained()
             final = load_result(wd, "final") or {}
             if final.get("passed") is not True:
                 raise RuntimeError("Codex 终审未确认通过，不能标记讨论完成")
-            path = (wd / str(final.get("report_file", ""))).resolve()
-            if not str(path).startswith(str(wd.resolve()) + os.sep) or not path.is_file():
-                raise RuntimeError(f"终稿文件不存在或不在讨论目录内：{final.get('report_file')}")
+            # 阶段进程已整组回收；终稿只经由逐级 O_NOFOLLOW 打开的描述符读取一次，不再按路径检查后重读
+            try:
+                markdown = safe_read(wd, *split_rel(final.get("report_file")))
+            except OSError:
+                raise RuntimeError(f"终稿文件不存在、不是普通文件或不在讨论目录内：{final.get('report_file')}") from None
             api_retry("POST", f"/internal/worker/topics/{t['id']}/complete", {
-                "markdown": path.read_text(), "title": final.get("title") or t["title"], "summary": final.get("abstract") or "",
+                "markdown": markdown, "title": final.get("title") or t["title"], "summary": final.get("abstract") or "",
             })
             log(f"议题 {t['publicId']} 讨论完成")
+            try:
+                save_invalid_stages(t, set())
+            except (OSError, RuntimeError) as e:
+                log(f"清除失效阶段记录失败：{e}")
         except Cancelled:
             log(f"议题 {t['publicId']} 已取消")
+        except IsolationBroken as e:
+            # 不读取本次运行的产物；当前阶段及之后各阶段已在启动模型前记为失效（重新排队后必须重跑），
+            # 议题标记中断，主循环在残留进程回收前不再领取议题
+            log(f"议题 {t['publicId']} 讨论中断：{e}")
+            self.invalid |= stages_from(self.stage)
+            try:
+                save_invalid_stages(t, self.invalid | {"final"})
+            except (OSError, RuntimeError) as e2:  # 启动前已持久化的标记仍在
+                log(f"更新失效阶段记录失败：{e2}")
+            try:
+                api_retry("POST", f"/internal/worker/topics/{t['id']}/fail",
+                          {"message": f"{e}。本阶段产物未被采用，执行器已暂停领取议题，回收后可重新排队续做。"[:2000]})
+            except ApiError as e2:
+                log(f"上报中断失败：{e2}")
         except Exception as e:  # 阶段失败或意外错误：标记中断，等待管理员处理（重新排队后从中断处继续）
             log(f"议题 {t['publicId']} 讨论中断：{e}")
             try:
@@ -767,6 +1310,21 @@ def main():
     # 新目录继承讨论目录的模型用户组，调度器与模型用户均可读写产物
     if AGENT_USER:
         os.umask(0o007)
+    global CGROUP_BASE, HOME_FD
+    # 固定项目目录：生产环境要求其路径没有符号链接，且祖先目录不能被模型用户替换
+    try:
+        if AGENT_USER:
+            problem = root_replaceable_by(HOME, agent.pw_uid, set(os.getgrouplist(AGENT_USER, agent.pw_gid)))
+            if problem:
+                sys.exit(f"讨论组项目目录不安全：{problem}。请把 DISCUSS_DIR 放在模型用户无法修改的父目录下（如 /data）并重新部署")
+        HOME_FD = open_home(strict=bool(AGENT_USER))
+    except OSError as e:
+        sys.exit(f"无法安全打开讨论组项目目录 {HOME}：{e}")
+    if AGENT_USER or os.environ.get("WORKER_CGROUP_DIR"):
+        try:
+            CGROUP_BASE = check_cgroup_base(cgroup_self_dir())
+        except OSError as e:
+            sys.exit(f"模型进程需要可委派的 cgroup v2（systemd Delegate=yes，内核 5.14 及以上），请重新部署：{e}")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     lock = open(STATE_DIR / "worker.lock", "w")
     try:
@@ -779,11 +1337,13 @@ def main():
     def on_term(*_):
         with worker.lock:
             p = worker.proc
-        if p and p.poll() is None:
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+        if p:
+            # 只请求退出；SystemExit 展开时 run_claude 的 finally 会整组回收 cgroup
+            scope = getattr(p, "agent_scope", None)
+            if scope:
+                scope.terminate()
+            else:
+                _signal_pgroup(p, signal.SIGTERM)
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, on_term)
@@ -791,4 +1351,10 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--check-root"]:
+        # 部署脚本调用：worker.py --check-root <项目目录> <模型用户> [--allow-missing]
+        agent = pwd.getpwnam(sys.argv[3])
+        problem = root_replaceable_by(sys.argv[2], agent.pw_uid, set(os.getgrouplist(agent.pw_name, agent.pw_gid)),
+                                      allow_missing="--allow-missing" in sys.argv[4:])
+        sys.exit(problem or 0)
     main()

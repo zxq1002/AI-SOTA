@@ -178,7 +178,7 @@ export function createTopicStore(db, { audit }) {
         WHERE public_id = :pid AND access_hash = :old`, {
         ah: accessHash, t: now(), pid: topic.public_id, old: topic.access_hash,
       });
-      if (!Number(result.changes)) throw new UserError('访问码已变更或议题已删除，请使用最新邮件中的访问码', 409);
+      if (!Number(result.changes)) throw new UserError('访问码已变更或议题已删除，请使用最新邮件中的访问码；若收到的邮件中访问码无效，请再次找回。', 409);
       event(topic.id, { kind: 'mail', message: '新访问码已发送到提交邮箱，旧访问码已失效', internal: true });
       return getByPublicId(topic.public_id);
     });
