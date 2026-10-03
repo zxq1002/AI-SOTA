@@ -98,6 +98,8 @@ fi
 # ---------- 3、4. CLI 安装、升级与登录检查（以专用用户执行） ----------
 sudo -u "$DISCUSS_USER" -H env AGENTS_UPDATE="$AGENTS_UPDATE" bash -s <<'AGENTS' || warn "CLI 检查未全部完成，见上方输出"
 set -uo pipefail
+# sudo -H 只设置 HOME，不切换工作目录；安装器不能沿用模型用户无权访问的部署账号目录。
+cd "$HOME" || exit 1
 export PATH="$HOME/.local/bin:$PATH"
 ver() { command -v "$1" >/dev/null 2>&1 && "$1" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1; }
 log=$(mktemp)
