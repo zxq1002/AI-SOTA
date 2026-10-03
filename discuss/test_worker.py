@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 import signal
+import subprocess
 from unittest.mock import patch
 from pathlib import Path
 
@@ -337,7 +338,6 @@ class IsolationFailure(unittest.TestCase):
         for p in reversed(self.patches):
             p.stop()
         worker._STUCK_SCOPES.clear()
-        worker._UNSAVED_INVALID.clear()
         (worker.STATE_DIR / "invalid-stages.json").unlink(missing_ok=True)
         self.tmp.cleanup()
 
@@ -362,7 +362,8 @@ class IsolationFailure(unittest.TestCase):
         _, calls, _ = self.run_with_kill(kill_fails_in_final, w)
         self.assertEqual([c[0].rsplit("/", 1)[-1] for c in calls], ["fail"])
         record = json.loads((worker.STATE_DIR / "invalid-stages.json").read_text())
-        self.assertEqual(record, {"1:stuck": ["final"]})
+        self.assertEqual(list(record), ["1:stuck"])
+        self.assertIn("final", record["1:stuck"])
         wd = worker.find_workdir({"id": 1, "publicId": "stuck"})
         self.assertTrue(worker.stage_done(wd, "final"), "失效运行在讨论目录留下了通过的终审结果")
         with patch.object(worker.AgentScope, "kill", lambda self, timeout=10: True):
@@ -380,6 +381,57 @@ class IsolationFailure(unittest.TestCase):
         self.assertTrue(calls[0][0].endswith("/complete"))
         self.assertEqual(calls[0][1]["markdown"], "FRESH_REPORT")
         self.assertEqual(json.loads((worker.STATE_DIR / "invalid-stages.json").read_text()), {})
+
+    def run_in_new_interpreter(self):
+        """真正的新进程：同一项目目录与私有状态目录，模拟执行器重启后重新排队"""
+        script = (
+            "import json,sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0,{str(Path(__file__).parent)!r})\nimport worker\n"
+            f"worker.HOME=Path({str(worker.HOME)!r});worker.CGROUP_BASE=None;worker.AGENT_USER=''\n"
+            f"worker.CLAUDE_BIN={worker.CLAUDE_BIN!r}\n"
+            "calls,started=[],[]\nw=worker.Worker()\n"
+            "w.report=lambda *a,**k: started.append(k.get('stage')) if len(a)>1 and str(a[1]).startswith('开始') else None\n"
+            "worker.api_retry=lambda m,p,b: calls.append((p,b))\n"
+            "w.run_topic({'id':1,'publicId':'stuck','title':'t','body':'b'})\n"
+            "print(json.dumps({'calls':calls,'started':started},ensure_ascii=False))\n")
+        env = {**os.environ, "WORKER_STATE_DIR": str(worker.STATE_DIR)}
+        r = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_rejected_final_is_rerun_after_restart_even_if_post_failure_save_fails(self):
+        """清理失败后补写记录也失败（磁盘满）：启动模型前已持久化的标记仍让新进程重跑终审"""
+        w, broken = worker.Worker(), []
+        def kill_fails_in_final(scope, timeout=10):
+            if w.stage == "final":
+                broken.append(True)
+                return False
+            return True
+        real_replace = os.replace
+        def replace(src, dst):
+            if broken:
+                raise OSError(28, "No space left on device")
+            return real_replace(src, dst)
+        with patch.object(worker.os, "replace", replace):
+            _, calls, _ = self.run_with_kill(kill_fails_in_final, w)
+        self.assertTrue(broken)
+        self.assertEqual([c[0].rsplit("/", 1)[-1] for c in calls], ["fail"])
+        worker._STUCK_SCOPES.clear()  # 残留回收成功
+        self.final_mode.write_text("NONE")
+        out = self.run_in_new_interpreter()
+        self.assertEqual(out["started"], ["final", "final"])
+        self.assertEqual([c[0].rsplit("/", 1)[-1] for c in out["calls"]], ["fail"])
+        self.assertNotIn("STALE_REPORT", json.dumps(out, ensure_ascii=False))
+
+    def test_model_is_not_started_when_invalid_marks_cannot_be_saved(self):
+        def replace(src, dst):
+            raise OSError(28, "No space left on device")
+        with patch.object(worker.os, "replace", replace):
+            _, calls, reports = self.run_with_kill(lambda self, timeout=10: True)
+        self.assertEqual(self.started_stages(reports), [])
+        self.assertFalse(worker.find_workdir({"id": 1, "publicId": "stuck"}).joinpath("sota/stages/r1.json").exists())
+        self.assertEqual([c[0].rsplit("/", 1)[-1] for c in calls], ["fail"])
+        self.assertIn("No space left", calls[0][1]["message"])
 
     def test_cleanup_failure_invalidates_current_and_later_stages(self):
         w = worker.Worker()

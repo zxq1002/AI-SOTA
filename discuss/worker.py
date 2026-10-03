@@ -717,13 +717,11 @@ def load_result(wd, stage):
 
 # ----- 失效阶段 -----
 # 某次模型运行未能确认回收时，残留进程仍可能改写讨论目录：该阶段及其后各阶段的结果文件都不可信。
-# 失效记录保存在调度器私有的状态目录（模型不可写），回收恢复、重新排队后这些阶段必须重跑，
+# 每次启动模型前先把这些阶段写入调度器私有的状态目录（模型不可写），写入失败则不启动；
+# 只有回收确认并采用结果后才清除本阶段。执行器即使在清理失败后重启，重新排队时这些阶段也必须重跑，
 # 不能凭讨论目录里的 done 结果跳过。
 def _invalid_path():
     return STATE_DIR / "invalid-stages.json"
-
-
-_UNSAVED_INVALID = {}  # 未能写入状态目录的失效记录，至少在本进程内生效
 
 
 def _topic_key(t):
@@ -745,8 +743,7 @@ def _read_invalid_all():
 
 def load_invalid_stages(t):
     keys = {k for k, _, _ in STAGES}
-    saved = set(_read_invalid_all().get(_topic_key(t), []))
-    return {s for s in saved | _UNSAVED_INVALID.get(_topic_key(t), set()) if s in keys}
+    return {s for s in _read_invalid_all().get(_topic_key(t), []) if s in keys}
 
 
 def save_invalid_stages(t, stages):
@@ -762,7 +759,6 @@ def save_invalid_stages(t, stages):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, _invalid_path())
-    _UNSAVED_INVALID.pop(_topic_key(t), None)
 
 
 def stages_from(stage):
@@ -772,12 +768,12 @@ def stages_from(stage):
 
 
 def skipped_stages(wd, invalid=frozenset()):
-    """第 4 轮只在第 3 轮修订后仍有阻塞项时进行（规约：第 4 轮为硬上限）；失效阶段不跳过"""
+    """第 4 轮只在第 3 轮修订后仍有阻塞项时进行（规约：第 4 轮为硬上限）；第 3 轮修订结果失效时不据此跳过"""
     if "rev3" in invalid:
         return set()
     rev3 = load_result(wd, "rev3")
     if rev3 and rev3.get("status") == "done" and not rev3.get("need_next_round"):
-        return {"r4", "rev4"} - set(invalid)
+        return {"r4", "rev4"}
     return set()
 
 
@@ -1160,6 +1156,11 @@ class Worker:
         if stage in self.invalid:
             # 残留进程已全部回收（否则不会领取议题）：删除失效运行留下的结果，本阶段只认重跑后写入的结果
             safe_unlink(wd, "sota", "stages", f"{stage}.json")
+        # 启动模型前持久化：本阶段及其后各阶段在结果被采用前都不可信；写入失败则不启动（异常使议题中断）
+        pending = self.invalid | stages_from(stage)
+        if pending != self.invalid:
+            save_invalid_stages(self.topic, pending)
+            self.invalid = pending
         while True:
             attempt += 1
             self.run_preflight(wd, stage)
@@ -1177,9 +1178,12 @@ class Worker:
                     self.report("error", "Codex 终审未确认通过", stage=stage, internal=True,
                                 progress=self.progress(wd, failed=stage))
                     raise RuntimeError("Codex 终审未确认通过，不能标记讨论完成")
-                if stage in self.invalid:
-                    self.invalid.discard(stage)
-                    save_invalid_stages(self.topic, self.invalid)
+                self.invalid.discard(stage)
+                try:
+                    # 终审在终稿上传成功前始终保留失效标记：上传前出现残留进程或执行器重启时，重新排队会重跑终审
+                    save_invalid_stages(self.topic, self.invalid | {"final"})
+                except (OSError, RuntimeError) as e:  # 清除失败只会导致之后多重跑一次
+                    log(f"更新失效阶段记录失败：{e}")
                 summary = str(result.get("summary") or "").strip()[:400]
                 self.report("stage", f"完成：{STAGE_NAME[stage]}" + (f"。{summary}" if summary else ""), stage=stage,
                             progress=self.progress(wd))
@@ -1239,16 +1243,14 @@ class Worker:
         except Cancelled:
             log(f"议题 {t['publicId']} 已取消")
         except IsolationBroken as e:
-            # 不读取本次运行的产物；当前阶段及之后各阶段记为失效（重新排队后必须重跑），
+            # 不读取本次运行的产物；当前阶段及之后各阶段已在启动模型前记为失效（重新排队后必须重跑），
             # 议题标记中断，主循环在残留进程回收前不再领取议题
             log(f"议题 {t['publicId']} 讨论中断：{e}")
             self.invalid |= stages_from(self.stage)
             try:
-                save_invalid_stages(t, self.invalid)
-            except (OSError, RuntimeError) as e2:
-                # 记录未能保存时至少在本进程内保留
-                log(f"保存失效阶段记录失败：{e2}")
-                _UNSAVED_INVALID[_topic_key(t)] = set(self.invalid)
+                save_invalid_stages(t, self.invalid | {"final"})
+            except (OSError, RuntimeError) as e2:  # 启动前已持久化的标记仍在
+                log(f"更新失效阶段记录失败：{e2}")
             try:
                 api_retry("POST", f"/internal/worker/topics/{t['id']}/fail",
                           {"message": f"{e}。本阶段产物未被采用，执行器已暂停领取议题，回收后可重新排队续做。"[:2000]})
