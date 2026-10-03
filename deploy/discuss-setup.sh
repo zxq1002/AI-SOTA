@@ -75,8 +75,12 @@ for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
 done
 
 # ---------- 2. 讨论组项目 ----------
+# 项目目录本身及其祖先不能被模型用户替换（例如放在模型用户家目录下），否则调度器的读写可被重定向到目录之外
+python3 "$STAGE/worker.py" --check-root "$DISCUSS_DIR" "$DISCUSS_USER" --allow-missing \
+  || die "DISCUSS_DIR 不安全：路径中不能有符号链接，父目录不能被 $DISCUSS_USER 修改（建议放在 /data 下）"
 mkdir -p "$DISCUSS_DIR"
-chown "$DISCUSS_USER:$DISCUSS_USER" "$DISCUSS_DIR"
+python3 "$STAGE/worker.py" --check-root "$DISCUSS_DIR" "$DISCUSS_USER" || die "DISCUSS_DIR 不安全"
+chown -h "$DISCUSS_USER:$DISCUSS_USER" "$DISCUSS_DIR"
 chmod 2770 "$DISCUSS_DIR"
 if [ -f "$STAGE/repo.tar.gz" ]; then
   sudo -u "$DISCUSS_USER" tar -xzf - -C "$DISCUSS_DIR" < "$STAGE/repo.tar.gz"

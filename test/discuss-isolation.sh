@@ -37,6 +37,14 @@ visudo -cf /etc/sudoers.d/ai-sota-discuss
 sudo -u aidg ln -sfn /fixture/root-owned.txt /fixture/discussion/planted-link
 setup >/dev/null
 test "$(stat -c '%G %a' /fixture/root-owned.txt)" = 'root 644'
+# 项目目录放在模型用户可修改的父目录下（其家目录）时，安装脚本拒绝部署
+AIDG_HOME=$(getent passwd aidg | cut -d: -f6)
+if DISCUSS_USER=aidg DISCUSS_WORKER_USER=aidg-worker DISCUSS_DIR="$AIDG_HOME/discussion" \
+    DEPLOY_DIR=/fixture/site STAGE=/fixture/stage AGENTS_UPDATE=false bash /repo/deploy/discuss-setup.sh >/tmp/bad-root.log 2>&1; then
+  echo '模型可替换的项目目录未被拒绝' >&2; exit 1
+fi
+grep -q 'DISCUSS_DIR 不安全' /tmp/bad-root.log
+setup >/dev/null
 # 模型侧附加环境：代理变量传给模型，令牌类变量被启动器忽略
 printf 'HTTPS_PROXY=http://proxy.test:1\nDISCUSS_WORKER_TOKEN=LEAK\nNO_PROXY="127.0.0.1"\n' > /etc/ai-sota-discuss-agent.env
 # 模拟 Delegate=yes：调度器拥有测试 cgroup 的目录与迁移文件
@@ -61,6 +69,10 @@ w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
 assert os.environ['DISCUSS_WORKER_TOKEN'] == 'FAKE-TOKEN-isolation-test'
 os.umask(0o007)
 w.CGROUP_BASE=w.check_cgroup_base(w.cgroup_self_dir())
+import pwd as _pwd
+_agent=_pwd.getpwnam('aidg')
+assert w.root_replaceable_by(w.HOME,_agent.pw_uid,set(os.getgrouplist('aidg',_agent.pw_gid))) is None
+w.HOME_FD=w.open_home(strict=True)
 def alive(pid):
     try:
         return pathlib.Path('/proc/'+str(pid)+'/stat').read_text().split()[2]!='Z'

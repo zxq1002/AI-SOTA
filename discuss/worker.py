@@ -136,7 +136,10 @@ def check_cgroup_base(base):
         if not (probe.path / "cgroup.kill").exists():
             raise OSError("内核不支持 cgroup.kill（需要 5.14 及以上）")
     finally:
-        probe.close()
+        try:
+            probe.close()
+        except IsolationBroken as e:
+            raise OSError(str(e)) from None
     return base
 
 
@@ -196,11 +199,14 @@ class AgentScope:
                 pass
 
     def kill(self, timeout=10):
-        """SIGKILL 整个 cgroup（不受进程 UID 限制），并等待其清空"""
+        """SIGKILL 整个 cgroup（不受进程 UID 限制），并等待其清空；返回是否已确认清空"""
         try:
             (self.path / "cgroup.kill").write_text("1")
         except FileNotFoundError:
-            return True
+            return not self.path.exists()  # 非空 cgroup 不能被删除：目录不存在即已清空
+        except OSError as e:
+            log(f"模型进程 cgroup {self.name} 强杀失败：{e}")
+            return False
         deadline = time.monotonic() + timeout
         while self.populated():
             if time.monotonic() > deadline:
@@ -209,9 +215,18 @@ class AgentScope:
         return True
 
     def close(self):
-        if not self.kill():
-            log(f"模型进程 cgroup {self.name} 未能清空")
-            return
+        """回收并删除 cgroup。未能确认清空时登记为未回收并抛出 IsolationBroken：
+        调用方不得读取本次运行的产物，执行器在全部回收前暂停领取议题。"""
+        try:
+            cleared = self.kill()
+        except Exception as e:  # 防御：清理过程中的任何异常都按未清空处理
+            log(f"模型进程 cgroup {self.name} 清理异常：{e}")
+            cleared = False
+        if not cleared:
+            with _STUCK_LOCK:
+                if self not in _STUCK_SCOPES:
+                    _STUCK_SCOPES.append(self)
+            raise IsolationBroken(f"模型进程未能全部回收（cgroup {self.name}）")
         for _ in range(50):
             try:
                 self.path.rmdir()
@@ -220,7 +235,32 @@ class AgentScope:
                 return
             except OSError:
                 time.sleep(0.05)
-        log(f"模型进程 cgroup {self.name} 删除失败")
+        log(f"模型进程 cgroup {self.name} 已清空但删除失败")
+
+
+class IsolationBroken(Exception):
+    """模型进程未能回收：继续读取产物或领取议题都会破坏隔离前提"""
+
+
+_STUCK_SCOPES = []
+_STUCK_LOCK = threading.Lock()
+
+
+def isolation_blocked():
+    """重试回收此前未能清空的 cgroup；仍有残留时返回原因，全部回收后返回 None"""
+    with _STUCK_LOCK:
+        stuck = list(_STUCK_SCOPES)
+    remaining = []
+    for scope in stuck:
+        try:
+            scope.close()
+            with _STUCK_LOCK:
+                _STUCK_SCOPES.remove(scope)
+        except IsolationBroken:
+            remaining.append(scope.name)
+    if remaining:
+        return f"模型进程未能回收（{'、'.join(remaining)}），已暂停领取议题；请检查服务器上模型用户的残留进程"
+    return None
 
 
 def terminate_process(p, grace):
@@ -314,6 +354,62 @@ class UnsafePath(OSError):
     pass
 
 
+HOME_FD = None  # 由 main() 在启动时安全打开并固定；之后的讨论目录访问都以该描述符为起点
+
+
+def _walk_nofollow(path):
+    """从 / 起逐级以 O_NOFOLLOW 打开绝对路径，任何一级为符号链接即失败；返回目录描述符"""
+    path = Path(path)
+    if not path.is_absolute():
+        raise UnsafePath(f"项目目录须为绝对路径：{path}")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for name in path.parts[1:]:
+            nfd = os.open(_check_names([name])[0], _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def root_replaceable_by(path, uid, gids, allow_missing=False):
+    """检查项目目录及其祖先能否被指定用户替换；返回问题说明，安全时返回 None。
+    某级目录 C 能被替换，当且仅当用户对其父目录 A 有写与搜索权限，且 A 无 sticky 位、或用户拥有 A 或 C。"""
+    path = Path(path)
+    if not path.is_absolute():
+        return f"{path} 不是绝对路径"
+    def can_write(st):
+        if st.st_uid == uid:
+            return bool(st.st_mode & stat.S_IWUSR and st.st_mode & stat.S_IXUSR)
+        if st.st_gid in gids:
+            return bool(st.st_mode & stat.S_IWGRP and st.st_mode & stat.S_IXGRP)
+        return bool(st.st_mode & stat.S_IWOTH and st.st_mode & stat.S_IXOTH)
+    parts = path.parts
+    for i in range(1, len(parts)):
+        parent, child = Path(*parts[:i]), Path(*parts[:i + 1])
+        try:
+            pst, cst = os.lstat(parent), os.lstat(child)
+        except FileNotFoundError:
+            # 部署前预检：尚不存在的部分将由 root 新建，已存在的各级必须安全
+            return None if allow_missing else f"{child} 不存在"
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+            return f"{child} 是符号链接或不是目录"
+        sticky = bool(pst.st_mode & stat.S_ISVTX)
+        if can_write(pst) and (not sticky or pst.st_uid == uid or cst.st_uid == uid):
+            return f"{parent} 可被模型用户写入，{child} 可被替换"
+    return None
+
+
+def open_home(strict):
+    """启动时打开并固定项目目录。生产（strict）要求路径中没有符号链接且祖先不能被模型用户替换；
+    本地测试允许系统自带的符号链接（如 macOS 的 /tmp），先解析为真实路径。"""
+    if strict:
+        return _walk_nofollow(HOME)
+    return os.open(os.path.realpath(HOME), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+
+
 def _anchor(wd, parts):
     """返回 (可信起点, 相对名称列表)。讨论目录总在项目目录下；不在其下时（单元测试）以 wd 自身为起点。"""
     wd = Path(wd)
@@ -346,7 +442,10 @@ def split_rel(rel):
 def _open_dirs(wd, parts, create=False):
     base, names = _anchor(wd, parts)
     names = _check_names(names)
-    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    if base == HOME and HOME_FD is not None:
+        fd = os.dup(HOME_FD)  # 固定的项目目录：即使该路径之后被替换，也不会跟随到别处
+    else:
+        fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for name in names:
             if create:
@@ -367,6 +466,19 @@ def safe_mkdirs(wd, *parts):
     os.close(_open_dirs(wd, parts, create=True))
 
 
+def safe_subdirs(wd, *parts):
+    """列出目录下的子目录名（不跟随符号链接）；目录不存在时返回空列表"""
+    try:
+        fd = _open_dirs(wd, parts)
+    except FileNotFoundError:
+        return []
+    try:
+        with os.scandir(fd) as it:
+            return sorted(e.name for e in it if e.is_dir(follow_symlinks=False))
+    finally:
+        os.close(fd)
+
+
 def safe_read(wd, *parts, limit=READ_LIMIT):
     *dirs, name = parts
     dfd = _open_dirs(wd, dirs)
@@ -375,8 +487,10 @@ def safe_read(wd, *parts, limit=READ_LIMIT):
     finally:
         os.close(dfd)
     with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise UnsafePath(f"不是普通文件：{name}")
+        st = os.fstat(fd)
+        # 与写入一致：只接受链接数为 1 的普通文件
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise UnsafePath(f"拒绝读取非普通文件或多重链接文件：{name}")
         data = f.read(limit + 1)
     if len(data) > limit:
         raise UnsafePath(f"文件过大：{name}")
@@ -516,7 +630,7 @@ def blocked_reason(parsed):
 # 讨论目录与阶段
 # ---------------------------------------------------------------------------
 def next_debate_no(debates):
-    nums = [int(m.group(1)) for p in debates.iterdir() if p.is_dir() and (m := re.match(r"^(\d{3})-", p.name))] if debates.is_dir() else []
+    nums = [int(m.group(1)) for n in safe_subdirs(debates) if (m := re.match(r"^(\d{3})-", n))]
     return (max(nums) + 1) if nums else 1
 
 
@@ -546,12 +660,11 @@ def find_workdir(t):
             p = HOME.joinpath(*split_rel(t["workdir"]))
         except UnsafePath:
             p = None
-        if p and p.is_dir() and matches(p):
+        if p and matches(p):
             return p
-    if debates.is_dir():
-        for p in debates.iterdir():
-            if p.is_dir() and matches(p):
-                return p
+    for name in safe_subdirs(HOME, "debates"):
+        if matches(debates / name):
+            return debates / name
     return None
 
 
@@ -734,6 +847,10 @@ class Worker:
 
     def check_ready(self):
         """领取议题前确认讨论所需的 CLI 已安装、Claude Code 已登录；返回 None 表示就绪，否则返回原因（5 分钟缓存）"""
+        # 隔离未恢复时不使用缓存：每次领取前都重试回收残留 cgroup
+        blocked = isolation_blocked()
+        if blocked:
+            return blocked
         if time.time() - self.ready_at < 300:
             return self.ready_msg
         msg = None
@@ -746,6 +863,8 @@ class Worker:
                 missing = check.stdout.splitlines()
             except (OSError, subprocess.SubprocessError):
                 return "模型用户启动器不可用，请重新部署"
+            except IsolationBroken as e:
+                return str(e)
         else:
             missing = [c for c in (CLAUDE_BIN, "codex", "agy") if not any(
                 os.access(os.path.join(d, c), os.X_OK) for d in os.environ.get("PATH", "").split(os.pathsep)) and not os.access(c, os.X_OK)]
@@ -758,6 +877,8 @@ class Worker:
                     msg = "Claude Code 未登录，请以模型用户运行 claude 完成登录"
             except (OSError, subprocess.SubprocessError, ValueError) as e:
                 log(f"检查 Claude 登录状态失败：{e}")
+            except IsolationBroken as e:
+                return str(e)
         self.ready_at, self.ready_msg = time.time(), msg
         return msg
 
@@ -782,6 +903,9 @@ class Worker:
                     out[name] = m.group(0) if m else "未知"
                 except (OSError, subprocess.SubprocessError):
                     out[name] = "未安装"
+                except IsolationBroken as e:  # 心跳线程不退出；主循环会因残留进程暂停领取
+                    log(str(e))
+                    out[name] = "未知"
             self.agents, self.agents_at = out, time.time()
         return self.agents
 
@@ -1010,6 +1134,14 @@ class Worker:
             log(f"议题 {t['publicId']} 讨论完成")
         except Cancelled:
             log(f"议题 {t['publicId']} 已取消")
+        except IsolationBroken as e:
+            # 不读取本次运行的产物；议题标记中断，主循环在残留进程回收前不再领取议题
+            log(f"议题 {t['publicId']} 讨论中断：{e}")
+            try:
+                api_retry("POST", f"/internal/worker/topics/{t['id']}/fail",
+                          {"message": f"{e}。本阶段产物未被采用，执行器已暂停领取议题，回收后可重新排队续做。"[:2000]})
+            except ApiError as e2:
+                log(f"上报中断失败：{e2}")
         except Exception as e:  # 阶段失败或意外错误：标记中断，等待管理员处理（重新排队后从中断处继续）
             log(f"议题 {t['publicId']} 讨论中断：{e}")
             try:
@@ -1064,7 +1196,16 @@ def main():
     # 新目录继承讨论目录的模型用户组，调度器与模型用户均可读写产物
     if AGENT_USER:
         os.umask(0o007)
-    global CGROUP_BASE
+    global CGROUP_BASE, HOME_FD
+    # 固定项目目录：生产环境要求其路径没有符号链接，且祖先目录不能被模型用户替换
+    try:
+        if AGENT_USER:
+            problem = root_replaceable_by(HOME, agent.pw_uid, set(os.getgrouplist(AGENT_USER, agent.pw_gid)))
+            if problem:
+                sys.exit(f"讨论组项目目录不安全：{problem}。请把 DISCUSS_DIR 放在模型用户无法修改的父目录下（如 /data）并重新部署")
+        HOME_FD = open_home(strict=bool(AGENT_USER))
+    except OSError as e:
+        sys.exit(f"无法安全打开讨论组项目目录 {HOME}：{e}")
     if AGENT_USER or os.environ.get("WORKER_CGROUP_DIR"):
         try:
             CGROUP_BASE = check_cgroup_base(cgroup_self_dir())
@@ -1096,4 +1237,10 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--check-root"]:
+        # 部署脚本调用：worker.py --check-root <项目目录> <模型用户> [--allow-missing]
+        agent = pwd.getpwnam(sys.argv[3])
+        problem = root_replaceable_by(sys.argv[2], agent.pw_uid, set(os.getgrouplist(agent.pw_name, agent.pw_gid)),
+                                      allow_missing="--allow-missing" in sys.argv[4:])
+        sys.exit(problem or 0)
     main()

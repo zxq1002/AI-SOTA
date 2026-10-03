@@ -214,6 +214,132 @@ class LifecycleRegression(unittest.TestCase):
                         worker.force_kill(w.proc)
 
 
+class ProjectRootAnchoring(unittest.TestCase):
+    """项目目录本身被替换为符号链接时，读写仍落在启动时固定的目录中"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="worker-root-")
+        self.base = Path(self.tmp.name)
+        self.home = self.base / "project"
+        self.home.mkdir()
+
+    def tearDown(self):
+        if worker.HOME_FD is not None:
+            os.close(worker.HOME_FD)
+        worker.HOME_FD = None
+        self.tmp.cleanup()
+
+    def test_fixed_root_fd_survives_root_replacement(self):
+        with patch.object(worker, "HOME", self.home):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "root", "title": "t", "body": "b"})
+            (wd / "sota" / "stages" / "r1.json").write_text(json.dumps({"status": "done", "summary": "INSIDE"}))
+            worker.HOME_FD = worker.open_home(strict=False)
+            outside = self.base / "outside"
+            (outside / wd.relative_to(self.home) / "sota" / "stages").mkdir(parents=True)
+            (outside / wd.relative_to(self.home) / "sota" / "stages" / "r1.json").write_text(json.dumps({"status": "done", "summary": "OUTSIDE"}))
+            os.rename(self.home, self.base / "project-moved")
+            self.home.symlink_to(outside)
+            self.assertEqual(worker.load_result(wd, "r1")["summary"], "INSIDE")
+            worker.safe_write(wd, "sota", "preflight.txt", data="written")
+            self.assertFalse((outside / wd.relative_to(self.home) / "sota" / "preflight.txt").exists())
+            self.assertTrue((self.base / "project-moved" / wd.relative_to(self.home) / "sota" / "preflight.txt").exists())
+
+    def test_strict_open_rejects_symlinked_root(self):
+        link = self.base / "link"
+        link.symlink_to(self.home)
+        with patch.object(worker, "HOME", link):
+            with self.assertRaises(OSError):
+                worker.open_home(strict=True)
+        with patch.object(worker, "HOME", self.home):
+            os.close(worker.open_home(strict=True))
+
+    def test_replaceable_ancestors_are_reported(self):
+        model_uid, model_gids = 54321, {54321}  # 与当前用户不同的假模型用户
+        self.assertIsNone(worker.root_replaceable_by(self.home, model_uid, model_gids))
+        writable = self.base / "shared"
+        writable.mkdir()
+        (writable / "project").mkdir()
+        writable.chmod(0o777)
+        self.assertIn("可被替换", worker.root_replaceable_by(writable / "project", model_uid, model_gids))
+        writable.chmod(0o1777)  # sticky 且子目录不属于模型用户：不可替换
+        self.assertIsNone(worker.root_replaceable_by(writable / "project", model_uid, model_gids))
+        if os.geteuid() == 0:  # 父目录属于模型用户（如放在其家目录下）
+            own = self.base / "owned"
+            own.mkdir()
+            (own / "project").mkdir()
+            os.chown(own, model_uid, -1)
+            own.chmod(0o755)
+            self.assertIn("可被替换", worker.root_replaceable_by(own / "project", model_uid, model_gids))
+        link = self.base / "link"
+        link.symlink_to(self.home)
+        self.assertIn("符号链接", worker.root_replaceable_by(link, model_uid, model_gids))
+        self.assertIn("不存在", worker.root_replaceable_by(self.base / "missing" / "x", model_uid, model_gids))
+        self.assertIsNone(worker.root_replaceable_by(self.base / "missing" / "x", model_uid, model_gids, allow_missing=True))
+
+
+class IsolationFailure(unittest.TestCase):
+    """cgroup 未能确认清空时，不得采用本次产物，也不得继续领取议题"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="worker-stuck-")
+        self.cg = Path(self.tmp.name) / "cgroup"
+        self.cg.mkdir()
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        fake = Path(self.tmp.name) / "claude"
+        # 假 CLI 正常完成并写出阶段结果
+        fake.write_text(f"#!{sys.executable}\nimport json,re,sys\n"
+                        "d=re.search(r'(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json',sys.argv[sys.argv.index('-p')+1])\n"
+                        "json.dump({'status':'done','summary':'ok'},open(d.group(1)+'/sota/stages/'+d.group(2)+'.json','w'))\n"
+                        "print('{}')\n")
+        fake.chmod(0o755)
+        self.patches = [patch.object(worker, "HOME", home), patch.object(worker, "CGROUP_BASE", self.cg),
+                        patch.object(worker, "AGENT_USER", ""), patch.object(worker, "CLAUDE_BIN", str(fake)),
+                        patch.object(worker.AgentScope, "enter", lambda self: None)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        worker._STUCK_SCOPES.clear()
+        self.tmp.cleanup()
+
+    def run_with_kill(self, kill):
+        t = {"id": 1, "publicId": "stuck", "title": "t", "body": "b"}
+        calls, reports = [], []
+        w = worker.Worker()
+        with patch.object(worker.AgentScope, "kill", kill), \
+                patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))), \
+                patch.object(worker, "api_retry", side_effect=lambda m, p, b: calls.append((p, b))):
+            w.run_topic(t)
+        return w, calls, reports
+
+    def test_cleanup_timeout_rejects_results_and_blocks_claiming(self):
+        w, calls, reports = self.run_with_kill(lambda self, timeout=10: False)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0].endswith("/fail"))
+        self.assertIn("未能全部回收", calls[0][1]["message"])
+        self.assertFalse(any(str(a[1]).startswith("完成") for a, _ in reports if len(a) > 1), "未采用阶段结果")
+        with patch.object(worker.AgentScope, "kill", lambda self, timeout=10: False):
+            self.assertIn("暂停领取议题", w.check_ready())
+        with patch.object(worker.AgentScope, "kill", lambda self, timeout=10: True):
+            self.assertIsNone(worker.isolation_blocked(), "残留回收后恢复领取")
+        self.assertEqual(worker._STUCK_SCOPES, [])
+
+    def test_cleanup_exception_is_treated_as_not_cleared(self):
+        def boom(self, timeout=10):
+            raise PermissionError("cgroup.kill")
+        _, calls, _ = self.run_with_kill(boom)
+        self.assertTrue(calls[0][0].endswith("/fail"))
+        self.assertTrue(worker._STUCK_SCOPES)
+
+    def test_short_command_cleanup_failure_propagates(self):
+        with patch.object(worker.AgentScope, "kill", lambda self, timeout=10: False):
+            with self.assertRaises(worker.IsolationBroken):
+                worker.run_agent(["true"], timeout=10)
+
+
 def cgroup_test_base():
     """可写的 cgroup v2 测试目录（需 root 与 cgroup.kill）；不可用时返回 None"""
     try:
@@ -265,6 +391,12 @@ class SafeDiscussionFiles(unittest.TestCase):
         stages.symlink_to(self.wd / "sota" / "stages-real")
         (self.wd / "sota" / "stages-real" / "r2.json").write_text(json.dumps({"status": "done"}))
         self.assertIsNone(worker.load_result(self.wd, "r2"), "中间目录为符号链接时同样拒绝")
+
+    def test_hardlinked_file_is_not_read(self):
+        stages = self.wd / "sota" / "stages"
+        (stages / "r1.json").write_text(json.dumps({"status": "done"}))
+        os.link(stages / "r1.json", stages / "copy.json")
+        self.assertIsNone(worker.load_result(self.wd, "r1"))
 
     def test_fifo_and_hardlink_do_not_block_or_overwrite(self):
         os.mkfifo(self.wd / "sota" / "stages" / "r1.json")
