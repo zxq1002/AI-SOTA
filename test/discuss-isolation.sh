@@ -44,6 +44,13 @@ if DISCUSS_USER=aidg DISCUSS_WORKER_USER=aidg-worker DISCUSS_DIR="$AIDG_HOME/dis
   echo '模型可替换的项目目录未被拒绝' >&2; exit 1
 fi
 grep -q 'DISCUSS_DIR 不安全' /tmp/bad-root.log
+# 模型拥有的祖先目录即使只读（模型可自行 chmod），同样拒绝
+install -d -o aidg -m 0555 /fixture/aidg-readonly
+if DISCUSS_USER=aidg DISCUSS_WORKER_USER=aidg-worker DISCUSS_DIR=/fixture/aidg-readonly/discussion \
+    DEPLOY_DIR=/fixture/site STAGE=/fixture/stage AGENTS_UPDATE=false bash /repo/deploy/discuss-setup.sh >/tmp/bad-root.log 2>&1; then
+  echo '模型拥有的只读祖先目录未被拒绝' >&2; exit 1
+fi
+grep -q 'DISCUSS_DIR 不安全' /tmp/bad-root.log
 setup >/dev/null
 # 模型侧附加环境：代理变量传给模型，令牌类变量被启动器忽略
 printf 'HTTPS_PROXY=http://proxy.test:1\nDISCUSS_WORKER_TOKEN=LEAK\nNO_PROXY="127.0.0.1"\n' > /etc/ai-sota-discuss-agent.env

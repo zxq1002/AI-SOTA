@@ -276,6 +276,31 @@ class ProjectRootAnchoring(unittest.TestCase):
         self.assertIn("不存在", worker.root_replaceable_by(self.base / "missing" / "x", model_uid, model_gids))
         self.assertIsNone(worker.root_replaceable_by(self.base / "missing" / "x", model_uid, model_gids, allow_missing=True))
 
+    @unittest.skipUnless(os.geteuid() == 0, "需要 root 以构造属于其他用户的目录")
+    def test_model_owned_ancestors_count_as_writable(self):
+        """模型拥有的祖先目录即使当前只读，也能自行 chmod 后替换下级；sticky 规则与项目目录本身的归属"""
+        model_uid, model_gids = 54321, {54321}
+        self.base.chmod(0o755)
+        owned = self.base / "owned-ro"
+        (owned / "project").mkdir(parents=True)
+        os.chown(owned, model_uid, -1)
+        for mode in (0o555, 0o1555):  # 只读、只读加 sticky 都挡不住所有者
+            owned.chmod(mode)
+            self.assertEqual(worker.root_replaceable_by(owned / "project", model_uid, model_gids),
+                             f"{owned} 可被模型用户写入，{owned / 'project'} 可被替换")
+        # 项目目录本身可归模型用户所有，只要祖先受保护
+        protected = self.base / "protected"
+        (protected / "project").mkdir(parents=True)
+        os.chown(protected / "project", model_uid, -1)
+        (protected / "project").chmod(0o500)
+        self.assertIsNone(worker.root_replaceable_by(protected / "project", model_uid, model_gids))
+        # 他人拥有的 sticky 父目录：子目录归模型用户时可替换，否则不可
+        shared = self.base / "sticky"
+        (shared / "project").mkdir(parents=True)
+        shared.chmod(0o1777)
+        self.assertIsNone(worker.root_replaceable_by(shared / "project", model_uid, model_gids))
+        os.chown(shared / "project", model_uid, -1)
+        self.assertIn("可被替换", worker.root_replaceable_by(shared / "project", model_uid, model_gids))
 
 class IsolationFailure(unittest.TestCase):
     """cgroup 未能确认清空时，不得采用本次产物，也不得继续领取议题"""
@@ -287,10 +312,19 @@ class IsolationFailure(unittest.TestCase):
         home = Path(self.tmp.name) / "home"
         home.mkdir()
         fake = Path(self.tmp.name) / "claude"
-        # 假 CLI 正常完成并写出阶段结果
-        fake.write_text(f"#!{sys.executable}\nimport json,re,sys\n"
+        self.final_mode = Path(self.tmp.name) / "final-mode"
+        self.final_mode.write_text("STALE")
+        # 假 CLI 正常完成并写出阶段结果；终审按 final-mode 写出终稿（NONE 表示什么都不写）
+        fake.write_text(f"#!{sys.executable}\nimport json,os,re,sys\n"
                         "d=re.search(r'(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json',sys.argv[sys.argv.index('-p')+1])\n"
-                        "json.dump({'status':'done','summary':'ok'},open(d.group(1)+'/sota/stages/'+d.group(2)+'.json','w'))\n"
+                        f"mode=open({str(self.final_mode)!r}).read()\n"
+                        "res={'status':'done','summary':'ok'}\n"
+                        "if d.group(2)=='final':\n"
+                        "    if mode=='NONE': print('{}'); sys.exit(0)\n"
+                        "    os.makedirs(d.group(1)+'/final',exist_ok=True)\n"
+                        "    open(d.group(1)+'/final/report.md','w').write(mode+'_REPORT')\n"
+                        "    res.update(passed=True,report_file='final/report.md')\n"
+                        "json.dump(res,open(d.group(1)+'/sota/stages/'+d.group(2)+'.json','w'))\n"
                         "print('{}')\n")
         fake.chmod(0o755)
         self.patches = [patch.object(worker, "HOME", home), patch.object(worker, "CGROUP_BASE", self.cg),
@@ -303,17 +337,75 @@ class IsolationFailure(unittest.TestCase):
         for p in reversed(self.patches):
             p.stop()
         worker._STUCK_SCOPES.clear()
+        worker._UNSAVED_INVALID.clear()
+        (worker.STATE_DIR / "invalid-stages.json").unlink(missing_ok=True)
         self.tmp.cleanup()
 
-    def run_with_kill(self, kill):
+    def run_with_kill(self, kill, w=None):
         t = {"id": 1, "publicId": "stuck", "title": "t", "body": "b"}
         calls, reports = [], []
-        w = worker.Worker()
+        w = w or worker.Worker()
         with patch.object(worker.AgentScope, "kill", kill), \
                 patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))), \
                 patch.object(worker, "api_retry", side_effect=lambda m, p, b: calls.append((p, b))):
             w.run_topic(t)
         return w, calls, reports
+
+    def started_stages(self, reports):
+        return [k["stage"] for a, k in reports if len(a) > 1 and str(a[1]).startswith("开始")]
+
+    def test_requeue_reruns_final_stage_rejected_after_cleanup_failure(self):
+        """清理失败 → 回收恢复 → 重新排队 → 终审必须重跑，不得上传失效运行留下的终稿"""
+        w = worker.Worker()
+        def kill_fails_in_final(scope, timeout=10):
+            return w.stage != "final"
+        _, calls, _ = self.run_with_kill(kill_fails_in_final, w)
+        self.assertEqual([c[0].rsplit("/", 1)[-1] for c in calls], ["fail"])
+        record = json.loads((worker.STATE_DIR / "invalid-stages.json").read_text())
+        self.assertEqual(record, {"1:stuck": ["final"]})
+        wd = worker.find_workdir({"id": 1, "publicId": "stuck"})
+        self.assertTrue(worker.stage_done(wd, "final"), "失效运行在讨论目录留下了通过的终审结果")
+        with patch.object(worker.AgentScope, "kill", lambda self, timeout=10: True):
+            self.assertIsNone(worker.isolation_blocked())
+        # 重新排队（新进程，仅凭状态目录中的记录）：终审重跑但未写出结果，不得上传旧终稿
+        self.final_mode.write_text("NONE")
+        _, calls, reports = self.run_with_kill(lambda self, timeout=10: True, worker.Worker())
+        self.assertEqual(self.started_stages(reports), ["final", "final"])
+        self.assertEqual([c[0].rsplit("/", 1)[-1] for c in calls], ["fail"])
+        self.assertNotIn("STALE_REPORT", json.dumps(calls, ensure_ascii=False))
+        # 再次排队：终审重跑成功后才上传新终稿，并清除失效记录
+        self.final_mode.write_text("FRESH")
+        _, calls, reports = self.run_with_kill(lambda self, timeout=10: True, worker.Worker())
+        self.assertEqual(self.started_stages(reports), ["final"])
+        self.assertTrue(calls[0][0].endswith("/complete"))
+        self.assertEqual(calls[0][1]["markdown"], "FRESH_REPORT")
+        self.assertEqual(json.loads((worker.STATE_DIR / "invalid-stages.json").read_text()), {})
+
+    def test_cleanup_failure_invalidates_current_and_later_stages(self):
+        w = worker.Worker()
+        def kill_fails_in_rev2(scope, timeout=10):
+            return w.stage != "rev2"
+        self.run_with_kill(kill_fails_in_rev2, w)
+        keys = [k for k, _, _ in worker.STAGES]
+        self.assertEqual(json.loads((worker.STATE_DIR / "invalid-stages.json").read_text())["1:stuck"],
+                         keys[keys.index("rev2"):])
+        wd = worker.find_workdir({"id": 1, "publicId": "stuck"})
+        invalid = worker.load_invalid_stages({"id": 1, "publicId": "stuck"})
+        self.assertTrue(worker.stage_done(wd, "r2", invalid))
+        self.assertFalse(worker.stage_done(wd, "rev2", invalid))
+        # 失效运行可能改写 rev3 结果：第 4 轮不得因此被跳过
+        self.assertEqual(worker.skipped_stages(wd, invalid), set())
+        snap = {s["key"]: s["status"] for s in worker.progress_snapshot(wd, invalid=invalid)["stages"]}
+        self.assertEqual((snap["r2"], snap["rev2"]), ("done", "pending"))
+
+    def test_results_are_not_accepted_while_another_scope_is_stuck(self):
+        stuck = worker.AgentScope.__new__(worker.AgentScope)
+        stuck.name = "heartbeat-probe"
+        worker._STUCK_SCOPES.append(stuck)
+        _, calls, reports = self.run_with_kill(lambda self, timeout=10: True)
+        self.assertTrue(calls[0][0].endswith("/fail"))
+        self.assertIn("heartbeat-probe", calls[0][1]["message"])
+        self.assertFalse(any(str(a[1]).startswith("完成") for a, _ in reports if len(a) > 1))
 
     def test_cleanup_timeout_rejects_results_and_blocks_claiming(self):
         w, calls, reports = self.run_with_kill(lambda self, timeout=10: False)
