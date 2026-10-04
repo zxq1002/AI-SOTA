@@ -407,6 +407,7 @@ export function aboutPage({ counts, isAdmin, assetVer }) {
       <ul class="legend">${g.points.map((p) => html`<li style="--c:var(--${p.color})">${p.text} <b>${p.strong}</b></li>`)}</ul>
       <div class="hero-actions">
         <a class="btn primary lg" href="/?cat=discussion#reports">阅读共识报告${counts.byCat.discussion ? `（${counts.byCat.discussion} 篇）` : ''}</a>
+        <a class="btn lg" href="/topics">查看与提交议题</a>
       </div>
     </div>
     <div>${dial({ size: 500, labels: true, animate: true, id: 'about-dial' })}</div>
@@ -432,6 +433,16 @@ export function aboutPage({ counts, isAdmin, assetVer }) {
         <div class="h"><span class="k">${r.k}</span><span class="t">${r.t}</span></div>
         <div class="d">${r.d}</div>
         ${(r.rules || []).map(([tag, color, text]) => html`<div class="rule"><span class="tag" style="--c:var(--${color})">${tag}</span>${text}</div>`)}
+      </li>`)}
+    </ol>
+  </section>
+
+  <section class="section">
+    <div class="sec-h"><h2>从议题到报告</h2><p>提交申请、跟踪讨论、查看结果</p></div>
+    <ol class="flow">
+      ${g.siteSteps.map((s) => html`<li class="st">
+        <div class="h"><span class="k">${s.k}</span><span class="t">${s.t}</span></div>
+        <div class="d">${s.d}</div>
       </li>`)}
     </ol>
   </section>

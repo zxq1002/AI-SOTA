@@ -1,4 +1,4 @@
-// AI 讨论组介绍内容：整理自讨论组海报与项目规范，2026-09
+// AI 讨论组介绍内容：讨论规则整理自海报与项目规范，站点功能更新于 2026-10
 // 成员或规则调整时只需修改本文件
 
 export const GROUP = {
@@ -17,13 +17,18 @@ export const GROUP = {
       desc: '主持、执笔与引用核实；核验席以独立的 claude -p 子进程入席，与另两家同权投票。',
     },
     {
-      key: 'codex', name: 'Codex', model: 'gpt-6-sol', seat: '质疑席',
+      key: 'codex', name: 'Codex', model: 'gpt-6.1-sol', seat: '质疑席',
       desc: '对抗式质询与安全审计；执笔稿定稿前，修订差异交由 Codex 做最终复核。',
     },
     {
       key: 'agy', name: 'Antigravity', model: 'gemini-3.8-flash', seat: '顾问席',
       desc: '补充视角与方案素材；其 APPROVE 不能单独抵消强模型席位未闭环的阻塞项。',
     },
+  ],
+  siteSteps: [
+    { k: '提交', t: '申请议题与邮箱验证', d: '提交议题与邮箱，完成邮件验证后由管理员审批，通过后进入讨论队列。请保存访问码，也可通过邮箱找回。' },
+    { k: '讨论', t: '跟踪进度与恢复', d: '查看排队位置、阶段进度、执行时长与最近活动。额度不足时自动等待，讨论中断后可由管理员重新排队续做。' },
+    { k: '结果', t: '查看终稿与公开报告', d: '提交人凭访问码查看详细进度和终稿；报告经管理员审核上架后公开。支持目录导航、关联分组、历史版本查看与 Markdown 下载。' },
   ],
   rounds: [
     { k: 'R1', t: '研讨', d: '独立作答，交叉互评', rules: [['证据', 'agy', '引用须可核查，综合稿对照各席原文核对']] },
@@ -38,5 +43,5 @@ export const GROUP = {
   // 讨论引擎：仓库地址取自插件清单 .claude-plugin/plugin.json 的 repository 字段
   engine: { name: 'claude-octopus', url: 'https://github.com/nyldn/claude-octopus', version: '≥ 11.9.2' },
   footnote: '--members 5；每席超时 900 秒，上下文预算 40 000 tokens。',
-  source: '内容整理自 AI 讨论组海报与项目规范（2026 年 9 月）。',
+  source: '讨论规则整理自 AI 讨论组海报与项目规范；站点功能更新于 2026 年 10 月。',
 };
