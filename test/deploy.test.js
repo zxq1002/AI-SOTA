@@ -1,7 +1,7 @@
 // 部署配置校验使用假的 SSH，避免测试连接或修改服务器。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -109,4 +109,49 @@ test('无本机 Node 时仍通过 Docker 校验路径使用应用解析器', () 
       assert.ok(!result.stdout.includes('检查服务器'));
     }
   }
+});
+
+// reload_caddy 单独抽出测试：替换 compose，按脚本模拟管理接口未就绪与配置错误两种失败
+function runReload(script) {
+  const dir = mkdtempSync(join(tmpdir(), 'caddy-reload-'));
+  try {
+    const src = readFileSync('deploy/deploy.sh', 'utf8');
+    const fn = src.slice(src.indexOf('reload_caddy() {'), src.indexOf('\n}\n', src.indexOf('reload_caddy() {')) + 3);
+    const counter = join(dir, 'n');
+    const harness = `set -euo pipefail
+ok() { echo "OK $*"; }
+warn() { echo "WARN $*" >&2; }
+die() { echo "DIE $*" >&2; exit 1; }
+compose() {
+  n=$(( $(cat ${shellQuote(counter)} 2>/dev/null || echo 0) + 1 )); echo "$n" > ${shellQuote(counter)}
+  case "$1 $2" in "logs --tail") echo "caddy 容器日志"; return 0 ;; esac
+  ${script}
+}
+${fn}
+reload_caddy`;
+    const r = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000, env: { ...process.env, CADDY_RELOAD_WAIT: '0', CADDY_RELOAD_TRIES: '5' } });
+    return { ...r, calls: Number(readFileSync(counter, 'utf8')) };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('Caddy 管理接口尚未就绪时有限重试，就绪后成功', () => {
+  const r = runReload('[ "$n" -le 2 ] && { echo "Error: sending configuration to instance: performing request: Post \\"http://127.0.0.1:2019/load\\": dial tcp 127.0.0.1:2019: connect: connection refused"; return 1; }; return 0');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /OK Caddy 已加载最新配置/);
+  assert.equal(r.calls, 3);
+});
+
+test('Caddyfile 解析错误立即中止，并输出 reload 客户端的错误原文', () => {
+  const r = runReload('echo "Error: adapting config using caddyfile: Caddyfile:7: unrecognized directive: bogus"; return 1');
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /Caddyfile:7: unrecognized directive: bogus/);
+  assert.match(r.stderr, /DIE Caddy 未能加载新配置/);
+  assert.equal(r.calls, 2, '配置错误不重试：一次 reload 加一次读取容器日志');
+});
+
+test('管理接口始终不可用时重试有上限', () => {
+  const r = runReload('echo "service \\"caddy\\" is not running"; return 1');
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /is not running/);
+  assert.equal(r.calls, 5 + 1);
 });

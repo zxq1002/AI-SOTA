@@ -186,6 +186,29 @@ confirm() {
   [ "$ans" = "y" ] || [ "$ans" = "Y" ]
 }
 
+# Caddyfile 以单文件挂载，内容更新不会让 compose 重建容器：须让运行中的 Caddy 重新加载（配置未变时 Caddy 不做任何改动）。
+# 首次部署或容器重建时管理接口可能尚未监听，只对连接类失败有限重试；配置解析错误由 reload 客户端报告、
+# 不会出现在 Caddy 容器日志中，因此立即输出客户端原文并中止（运行中的 Caddy 保持旧配置）。
+# 管理接口只监听 IPv4 回环，容器内 localhost 会先解析到 ::1，故显式指定地址。
+reload_caddy() {
+  local out="" i tries="${CADDY_RELOAD_TRIES:-20}"
+  for i in $(seq 1 "$tries"); do
+    if out=$(compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile --address 127.0.0.1:2019 2>&1); then
+      ok "Caddy 已加载最新配置"
+      return 0
+    fi
+    case "$out" in
+      *"connection refused"*|*"is not running"*|*"is restarting"*|*"No such container"*) [ "$i" -lt "$tries" ] && sleep "${CADDY_RELOAD_WAIT:-3}" ;;
+      *) break ;;
+    esac
+  done
+  warn "Caddy 重新加载失败，reload 输出："
+  printf '%s\n' "$out" | tail -20 | sed 's/^/    /' >&2
+  warn "Caddy 最近日志："
+  compose logs --tail 20 caddy || true
+  die "Caddy 未能加载新配置（站点仍按旧配置运行），请检查 Caddyfile"
+}
+
 # Cloudflare 回源 IP 段：部署时从官方地址获取，失败时用内置列表（来源 https://www.cloudflare.com/ips/）
 CF_FALLBACK="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32"
 load_cf_ranges() {
@@ -559,6 +582,7 @@ EOF
   if wait_healthy; then
     rsh "echo '$tag' >> '$DEPLOY_DIR/releases'"
     ok "服务健康"
+    reload_caddy
   else
     warn "新版本健康检查未通过，最近日志："
     compose logs --tail 40 app || true
