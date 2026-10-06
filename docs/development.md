@@ -1,6 +1,6 @@
 # 本地开发
 
-> 版本 v1.8.0 · 更新日期 2026-10-06 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.8.1 · 更新日期 2026-10-06 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
 
@@ -36,6 +36,7 @@ src/
     markdown.js          Markdown 渲染与白名单过滤
     scanner.js           脱敏引擎；rules-builtin.js 内置规则
     meta.js              标题、版本号、日期、标签提取
+    front-matter.js      front matter 解析（只接受 YAML / JSON，不执行代码）
     categories.js        报告类型注册表
     diff.js              版本对比
     auth.js              密码哈希、签名、TOTP、限流

@@ -1,0 +1,42 @@
+// front matter：只解析 YAML / JSON，任何写法都不执行代码；异常情况按普通正文处理
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { parseFrontMatter } from '../src/lib/front-matter.js';
+import { extractMeta } from '../src/lib/meta.js';
+import { renderMarkdown } from '../src/lib/markdown.js';
+
+test('YAML 与 JSON front matter', () => {
+  const y = parseFrontMatter('---\ntitle: 标题\ntags: [甲, 乙]\n---\n# 正文\n');
+  assert.deepEqual(y.data, { title: '标题', tags: ['甲', '乙'] });
+  assert.equal(y.content, '# 正文\n');
+  assert.equal(parseFrontMatter('---yaml\r\ntitle: A\r\n---\r\n正文').data.title, 'A');
+  assert.equal(parseFrontMatter('﻿---\ntitle: B\n---\n正文').data.title, 'B');
+  assert.deepEqual(parseFrontMatter('---json\n{"title": "C"}\n---\n正文').data, { title: 'C' });
+  // 只有注释、非对象内容都视为空数据
+  assert.deepEqual(parseFrontMatter('---\n# 注释\n---\n正文'), { data: {}, content: '正文' });
+  assert.deepEqual(parseFrontMatter('---\n- a\n- b\n---\n正文').data, {});
+});
+
+test('不是 front matter 的写法保持原文', () => {
+  for (const s of ['# 标题\n---\n正文', '----\n正文\n----\n', '---\n只有开头的水平线\n\n正文', '']) {
+    assert.deepEqual(parseFrontMatter(s), { data: {}, content: s });
+  }
+  // 结束分隔行必须独占一行
+  assert.equal(parseFrontMatter('---\ntitle: A\n---x\n正文').content, '---\ntitle: A\n---x\n正文');
+});
+
+test('不执行 front matter 中的代码', () => {
+  globalThis.__fmEval = 0;
+  const payload = '(globalThis.__fmEval += 1, { title: "被执行" })';
+  for (const lang of ['js', 'javascript', 'coffee']) {
+    const md = `---${lang}\n${payload}\n---\n# 正文标题\n\n内容`;
+    assert.throws(() => parseFrontMatter(md), /不支持的 front matter 语言/);
+    // 解析失败时按普通正文处理：标题取正文一级标题，渲染时保留原文
+    assert.equal(extractMeta(md, 'a.md').title, '正文标题');
+    assert.match(renderMarkdown(md).html, /globalThis/);
+  }
+  // YAML 自定义类型标签不会构造函数
+  assert.throws(() => parseFrontMatter('---\nx: !!js/function "function () { globalThis.__fmEval += 1 }"\n---\n'));
+  assert.equal(globalThis.__fmEval, 0);
+  delete globalThis.__fmEval;
+});
