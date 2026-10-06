@@ -37,11 +37,11 @@ export const GROUP = {
     { k: 'R4', t: '硬上限', d: '仅在 R3 仍有阻塞项时启用', kind: 'cap' },
     {
       k: '定稿', t: '通过与终稿复核', d: 'Codex 复核修订差异，各轮原始产物归档', kind: 'fin',
-      rules: [['法定人数', 'codex', '三票取二，主持席不计票'], ['闭环', 'codex', '强模型阻塞项逐条修复或书面驳回']],
+      rules: [['法定人数', 'codex', '三票取二，主持席不计票'], ['闭环', 'codex', '强模型阻塞项逐条修复或书面驳回'], ['出席', 'codex', '质疑席或核验席缺席的轮次不作为通过依据']],
     },
   ],
   // 讨论引擎：仓库地址取自插件清单 .claude-plugin/plugin.json 的 repository 字段
   engine: { name: 'claude-octopus', url: 'https://github.com/nyldn/claude-octopus', version: '≥ 11.9.2' },
-  footnote: '--members 5；每席超时 900 秒，上下文预算 40 000 tokens。',
+  footnote: '--members 5；--max-cost 5；每席超时 900 秒，上下文预算 40 000 tokens。',
   source: '讨论规则整理自 AI 讨论组海报与项目规范；席位与机型同步于 2026 年 10 月 6 日。',
 };
