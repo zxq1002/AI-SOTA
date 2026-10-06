@@ -21,13 +21,15 @@ reports/
 *.pptx
 *.xlsx
 *.md
-!README.md
-!public/fonts/README.md
+# 项目文档（与 scripts/check-sensitive.mjs 的 isProjectDoc 保持一致）
+!/README.md
+!/CHANGELOG.md
+!/docs/*.md
+!/public/fonts/README.md
 
 # 实际环境配置、敏感词表与密钥
 .env
 .env.*
-!.env.example
 .deploy.env
 deploy/deploy.env
 site.local.json

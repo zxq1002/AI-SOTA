@@ -1,0 +1,70 @@
+# 本地开发
+
+> 版本 v1.8.0 · 更新日期 2026-10-06 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+
+本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
+
+## 1. 运行与测试
+
+```bash
+npm install                      # 同时把 mermaid 打包文件拷贝到 public/vendor
+ADMIN_PASSWORD=dev-password SESSION_SECRET=dev PUBLISH_TOKEN=dev-token npm run dev
+# 前台 http://localhost:3000，后台 http://localhost:3000/admin
+# 预览议题流程：加 MAIL_DEV_LOG=1 PUBLIC_URL=http://localhost:3000，邮件（含验证码与访问码）打印到控制台，无需配置 SMTP（生产环境忽略 MAIL_DEV_LOG）
+npm test                         # 元数据与标签、脱敏规则、渲染安全、发布与权限流程、报告类型、关联分组与分页、备份保留策略、
+                                 # 议题流程与执行器（需要 python3：单元测试 + 用假 claude 命令与假额度检查脚本走完全部阶段）
+# UID 隔离集成测试（一次性 Ubuntu 容器，仓库只读，使用假令牌和假 CLI；不启动真实 systemd）
+# 需要可写的 cgroup v2，用于模拟 systemd 的 cgroup 委派与整组回收
+# docker run --rm --privileged --cgroupns=private -v "$PWD:/repo:ro" ubuntu:24.04 bash -c \
+#   'apt-get update -qq && apt-get install -y -qq python3 sudo git curl jq util-linux && bash /repo/test/discuss-isolation.sh'
+```
+
+## 2. 目录结构
+
+```
+src/
+  server.js              服务入口：启动检查、定时维护（备份、清理待审稿、会话、未校验议题、操作记录）
+  app.js                 路由：前台、后台、发布接口 /api/v1/*；挂载议题路由
+  tasks.js               运维命令：backup / reset-password / disable-2fa / revoke-sessions / rerender
+  config.js              环境变量解析
+  db.js                  SQLite 与迁移
+  services/store.js      业务核心：报告、版本、待审稿、规则、令牌、会话、审计、备份
+  services/topics.js     议题：申请、校验、访问码、审批、排队、领取与执行器上报
+  routes/topics.js       议题路由：前台 /topics、后台 /admin/topics、执行器内部接口 /internal/worker/*
+  content/group.js       AI 讨论组介绍内容（关于页、首页要点、讨论引擎仓库链接）
+  lib/
+    markdown.js          Markdown 渲染与白名单过滤
+    scanner.js           脱敏引擎；rules-builtin.js 内置规则
+    meta.js              标题、版本号、日期、标签提取
+    categories.js        报告类型注册表
+    diff.js              版本对比
+    auth.js              密码哈希、签名、TOTP、限流
+    qr.js                两步验证二维码（内联 SVG）
+    mailer.js            SMTP 发信与邮箱脱敏
+    topic-mail.js        议题通知邮件模板
+    site-url.js          可信站点源地址解析（PUBLIC_URL）
+    html.js              模板转义工具
+  views/
+    layout.js public.js  前台布局与页面
+    topics.js            前台议题页面
+    admin.js             后台页面；admin-topics.js 后台议题页面
+    mark.js              标志与刻度盘 SVG；cat-icons.js 报告类型图标
+public/                  样式（css/）、前端脚本（js/）、标志、字体（fonts/）；vendor/ 为构建时拷贝的 mermaid
+cli/                     本地发布命令 publish.sh / publish.mjs（零依赖）
+discuss/                 讨论组执行器 worker.py（Python 3 标准库）及其单元测试 test_worker.py
+deploy/                  deploy.sh、discuss-setup.sh（执行器安装）、agent-launch.sh（模型身份启动器）、docker-compose.yml、配置模板
+scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（提交前检查）、check-public-url.mjs（部署时校验 PUBLIC_URL）、
+                         check-claude-hook.py（Claude Code hook 真实兼容性自检）
+test/                    node:test 测试；worker.test.js 驱动执行器全流程；discuss-isolation.sh 为 UID 隔离集成测试；
+                         check-sensitive.test.js 校验项目文档白名单与 .gitignore 一致
+docs/                    项目文档（入口与导航见根目录 README.md，更新历史见 CHANGELOG.md）
+.githooks/               pre-commit、pre-push：调用 check-sensitive.mjs
+.github/workflows/       deploy.yml：手动触发的部署工作流
+```
+
+## 3. 已知限制
+
+- 链接标识默认取自文件名，保留中文（例如 `/r/示例系统-架构决策报告`）。浏览器地址栏正常显示中文，但在部分聊天工具中会显示为百分号编码；需要短链接时，可在后台改为英文标识（改后旧链接失效）。
+- 搜索采用子串匹配（对标题、摘要、标签与正文），适合百篇以内的规模；规模明显增长后可改用 SQLite FTS5。
+- Mermaid 在浏览器端渲染，打包文件约 5.6 MB（传输压缩后约 1.6 MB），只在含图表的页面加载，并在浏览器中长期缓存。
+- 报告中引用的相对路径图片不会随 Markdown 一起上传，且 CSP 只允许本站与 data URI 图片，外部图片不会显示。
