@@ -31,7 +31,7 @@ function preflightBlock(pf) {
 // 执行器状态：最近一次心跳超过 5 分钟视为离线
 function workerPanel(w) {
   if (!w) {
-    return html`<div class="flash warn">尚未收到讨论执行器的心跳：执行器未部署或未启动。部署时在 deploy.env 中设置 DISCUSS_ENABLED=true，详见 README“议题讨论”一节。</div>`;
+    return html`<div class="flash warn">尚未收到讨论执行器的心跳：执行器未部署或未启动。部署时在 deploy.env 中设置 DISCUSS_ENABLED=true，详见 docs/discussion-worker.md。</div>`;
   }
   const ageMin = (Date.now() - Date.parse(w.at)) / 60000;
   const online = ageMin < 5;

@@ -1,0 +1,156 @@
+# 部署与运维
+
+> 版本 v1.8.0 · 更新日期 2026-10-06 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+
+在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
+
+## 1. 前提
+
+- 本机：Docker（含 buildx），可免密 SSH 登录服务器。Apple Silicon Mac 构建 arm64 镜像无需模拟。
+- 服务器：ARM64 Linux（在 Ubuntu 24.04 上验证过），root 或免密 sudo 用户；没有 Docker 时可由脚本自动安装。
+- 域名：DNS A/AAAA 记录已指向服务器，安全组放行 80、443（TCP）与 443（UDP，HTTP/3，可选）。
+
+## 2. 首次部署
+
+```bash
+cp deploy/deploy.env.example deploy/deploy.env
+vi deploy/deploy.env          # 填写 DEPLOY_HOST、DOMAIN 等
+./deploy/deploy.sh
+```
+
+脚本每次部署（含首次）依次执行：
+
+```mermaid
+flowchart TB
+  A["检查本机环境与服务器架构、Docker<br/>INSTALL_DOCKER=true 时自动安装"] --> B["运行本地测试<br/>--skip-tests 跳过"]
+  B --> C["构建 linux/arm64 镜像"]
+  C --> D["经 SSH 传输镜像<br/>不需要镜像仓库"]
+  D --> E["准备部署目录：上传 docker-compose.yml、<br/>按 DOMAIN 生成 Caddyfile；首次生成 .env<br/>（随机管理员密码、会话密钥、发布令牌）"]
+  E --> F["升级前备份数据库<br/>（已有运行中的应用时）"]
+  F --> G["启动服务，等待健康检查"]
+  G -- "通过" --> H["记录版本，Caddy 重新加载配置"]
+  G -- "未通过" --> RB["自动回滚到上一版本并中止"]
+  H --> I["清理旧镜像，外部访问检查"]
+  I --> J{"DISCUSS_ENABLED=true？"}
+  J -- "是" --> K["部署讨论执行器：同步讨论组项目、<br/>安装或升级三家 CLI 与插件、安装 systemd 服务"]
+  J -- "否" --> L["输出访问地址；首次部署输出凭据"]
+  K --> L
+```
+
+Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每次健康检查通过后都会让运行中的 Caddy 重新加载配置；配置有误时脚本输出错误并中止，Caddy 保持旧配置继续服务。执行器部署失败只告警，不影响已上线的站点。
+
+**首次部署的管理员密码和发布令牌只显示一次**，请立即保存，然后在本机配置发布命令：
+
+```bash
+./cli/publish.sh login https://你的域名 rs_xxxxxxxx
+```
+
+暂时没有域名时，可设置 `DOMAIN=:80`，以 HTTP 方式运行（Cookie 不再强制 HTTPS，仅建议内网或临时使用）。
+
+## 3. 日常运维
+
+| 命令 | 作用 |
+|---|---|
+| `./deploy/deploy.sh` | 升级：先备份数据库，再切换到新镜像；新版本健康检查失败时自动回滚 |
+| `./deploy/deploy.sh rollback` | 回滚到上一个版本（回滚前自动备份） |
+| `./deploy/deploy.sh backup` | 在服务器立即备份，并下载到本机 `backups/` |
+| `./deploy/deploy.sh status` / `logs` | 查看容器状态、最近部署版本、证书有效期、日志 |
+| `./deploy/deploy.sh cert` | 检查证书剩余天数与签发者，并列出 Caddy 最近 7 天的证书申请、续期与错误记录 |
+| `./deploy/deploy.sh reset-password` | 忘记后台密码时重置，所有会话随之失效；同时显示当前管理员用户名 |
+| `./deploy/deploy.sh worker` | 查看讨论组执行器的服务状态与最近 60 行日志 |
+| `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
+| `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
+
+`deploy.sh` 选项：`--config <文件>`（默认 `deploy/deploy.env`）、`--skip-tests`、`--skip-agents`（跳过三家 CLI 与插件的安装升级检查）、`--restart-worker`（执行器讨论中也立即重启，当前阶段从头重做）、`--discuss-repo <目录>`（优先于 `DISCUSS_REPO_DIR`）、`--yes`（不询问确认）。
+
+服务器目录（默认 `/opt/ai-report-site`）：
+
+```
+docker-compose.yml   由脚本上传
+Caddyfile            由脚本按 DOMAIN 生成
+.env                 首次部署生成（权限 600），之后脚本不再覆盖
+releases             已部署的镜像版本记录，用于回滚
+data/site.db         数据库
+data/backups/        备份：按后台“设置 > 数据备份”的策略自动执行（默认每天一次，保留 14 份、30 天、总量 1 GB 以内），升级前另备份一次
+```
+
+启用讨论执行器后服务器上另有的文件见[议题申请与讨论执行器 §5](discussion-worker.md#5-部署与启用)。
+
+修改站点名称等配置：编辑服务器上的 `.env`，然后在部署目录执行 `docker compose up -d`。
+
+## 4. HTTPS 证书与自动续期
+
+证书由 Caddy 自动申请和续期，不需要 cron 或手工操作：
+
+- **续期时机**：Caddy 每 10 分钟检查一次已管理的证书，剩余寿命不足约 1/3 时开始续期（90 天证书约在到期前 30 天）；CA 支持 ARI（RFC 9773）时按 CA 给出的续期窗口执行。续期失败会自动重试。（来源：Caddy 文档 `caddyfile/options.md` 的 `renew_interval`、`renewal_window_ratio`）
+- **签发机构**：默认使用 Let's Encrypt 与 ZeroSSL 生产环境（来源：同上，`acme_ca`），一家失败时换另一家。
+- **验证方式**：HTTP-01（需要公网可访问 80 端口）与 TLS-ALPN-01（需要 443 端口），默认同时启用（来源：Caddy 文档 `automatic-https.md`）。
+- **证书存放**：Docker 命名卷 `caddy_data`，容器重建、升级、回滚都不会丢失。
+
+续期要持续成功，需要保持以下条件：
+
+| 条件 | 说明 |
+|---|---|
+| 域名解析 | A/AAAA 记录一直指向服务器；更换服务器 IP 后先改 DNS。AAAA 记录若指向不可达的 IPv6 地址，会导致验证失败，没有 IPv6 就不要配置 AAAA |
+| 端口 | 安全组、防火墙长期放行 80 与 443（TCP）；不要为了“只走 HTTPS”关闭 80 |
+| 证书卷 | 不要执行 `docker compose down -v` 或 `docker volume rm`，否则证书与 ACME 账号会被删除，重新申请可能触发 Let's Encrypt 的频率限制 |
+| 中国大陆服务器 | 域名需完成 ICP 备案，否则 80/443 访问会被拦截，证书无法签发或续期 |
+
+**域名经 Cloudflare 代理（橙云）时**，在 `deploy.env` 设置 `CLOUDFLARE_PROXY=true`：
+
+- 证书分两层，都自动续期：访客看到的是 Cloudflare 边缘证书，由 Cloudflare 管理；Cloudflare 到源站之间用 Caddy 申请的证书，经 HTTP-01 验证续期（验证请求经 Cloudflare 回源到 80 端口，TLS-ALPN-01 在代理下不可用）。
+- Cloudflare 侧设置：SSL/TLS 加密模式选 **Full (strict)**（Flexible 会与源站的 HTTPS 跳转形成循环），**关闭 Always Use HTTPS**（否则验证请求会被跳转到 HTTPS，源站首次签发前没有证书，申请失败）。HTTP 到 HTTPS 的跳转由 Caddy 完成。
+- 真实客户端 IP：部署时从 `https://www.cloudflare.com/ips-v4`、`ips-v6` 获取回源 IP 段（失败时用脚本内置列表），Caddy 只对来自这些网段的请求读取 `CF-Connecting-IP`，并把转给应用的 `X-Forwarded-For` 替换为该 IP。不使用 `X-Forwarded-For` 取 IP，是因为 Cloudflare 会保留客户端自带的该头，可被伪造（Caddy 文档 `reverse_proxy` 章节有同样提示）。绕过 Cloudflare 直连源站的请求，伪造的头一律无效，按连接地址计。限流、后台来源白名单、审计记录因此都基于访客真实 IP。
+- Cloudflare 回源 IP 段偶有变化，重新部署即可更新。
+
+`ACME_EMAIL` 可选，用于 ACME 账号联系与账号找回；Let's Encrypt 已于 2025 年停止发送到期提醒邮件（来源：Let's Encrypt 官方博客公告），所以建议定期执行 `./deploy/deploy.sh status` 或 `cert` 查看剩余天数，剩余不足 14 天时脚本会告警（正常情况下不会出现）。
+
+## 5. 环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `SITE_TITLE` / `SITE_TAGLINE` | AI 讨论组共识报告 / 一句简介 | 站点名称（浏览器标题、RSS）与简介 |
+| `BRAND_NAME` / `BRAND_SUB` | 共识报告 / AI Discussion Group | 标志旁的中文字标与英文副标；也可在 `deploy/deploy.env` 中设置，部署时同步 |
+| `SITE_HEADLINE` | 三家模型独立入席，给出一个可核查的结论 | 首页大标题，`\|` 处强制换行（不显示），中文逗号、分号、冒号处允许分行；也可在 `deploy/deploy.env` 中设置，部署时同步 |
+| `PUBLIC_URL` | 空 | 显式配置的 HTTP/HTTPS 站点源地址，不含路径、凭据、查询或片段；议题发信必须配置。缺失或无效时，浏览器同源校验回落到访问主机，不影响后台登录、私密报告解锁及已有议题的校验和访问码操作；邮件仍停止发送。RSS 与命令行回显未配置时按请求推断 |
+| `ADMIN_USER` / `ADMIN_PASSWORD` | admin / 空 | 管理员用户名与初始密码。用户名可在 `deploy/deploy.env` 中设置 `ADMIN_USER`，每次部署同步到服务器，修改后重新部署即生效（密码不变）；密码在后台“设置”中修改后以数据库中的值为准 |
+| `SESSION_SECRET` | 启动时随机 | 会话签名密钥；未设置则重启后需重新登录 |
+| `PUBLISH_TOKEN` | 空 | 引导发布令牌；后台“发布令牌”页可另建、吊销 |
+| `SECURE_COOKIES` | 生产环境为 true | HTTPS 部署时 Cookie 带 Secure 标记 |
+| `MAX_UPLOAD_MB` | 15 | 单文件上传上限 |
+| `DRAFT_TTL_DAYS` | 14 | 待审稿自动清理期限 |
+| `ADMIN_ALLOWED_IPS` | 空（不限制） | 后台与发布接口的来源白名单，IP 或网段，逗号分隔；也可在 `deploy/deploy.env` 中设置，部署时同步 |
+| `SESSION_IDLE_HOURS` / `SESSION_MAX_DAYS` | 12 / 7 | 后台会话空闲超时与最长有效期 |
+| `TRUST_PROXY` | `loopback,uniquelocal` | 可信反向代理的地址或网段（逗号分隔，支持 `loopback`、`uniquelocal` 等名称）：只采信来自这些地址的 `X-Forwarded-*`。应用端口只在容器网络内可达，默认值即信任 Caddy。Fastify 5.12 起纯跳数不再信任任何代理，填 `true` 或数字时按默认网段处理；填 `false` 则不信任任何代理 |
+| `CF_WEB_ANALYTICS` | false | 放行 Cloudflare Web Analytics 自动注入的统计脚本（`static.cloudflareinsights.com`），用于观察各地区访问性能；统计数据回传本站 `/cdn-cgi/rum`。需域名经 Cloudflare 代理并在其控制台开启 Web Analytics。也可在 `deploy/deploy.env` 中设置，部署时同步 |
+| `PUBLIC_RATE_PER_MIN` / `SEARCH_RATE_PER_MIN` | 240 / 30 | 公开页面与搜索每来源每分钟请求上限 |
+| `AUDIT_RETENTION_DAYS` | 365 | 操作记录保留天数 |
+| `REQUEST_TIMEOUT_MS` | 120000 | 单个请求的超时时间 |
+| `DATA_DIR` / `PORT` | `/data` / 3000 | 容器内数据目录与端口，一般无需修改 |
+| `LOCAL_CONFIG` | `DATA_DIR/site.local.json` | 本地敏感词配置文件路径（见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)） |
+| `LOG_LEVEL` | info | 应用日志级别 |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | 空 / 465 / 465 端口为 true | 议题申请的发信服务；未设置 `SMTP_HOST` 或有效的 `PUBLIC_URL` 时议题申请入口关闭。465 端口默认隐式 TLS，其他端口默认 STARTTLS。在 `deploy/deploy.env` 中设置，部署时同步 |
+| `SMTP_USER` / `SMTP_PASS` / `MAIL_FROM` | 空 | 发信账号、密码与发件人（`名称 <地址>`，留空用 `SMTP_USER`）；密码同步到服务器时以单引号包裹，按字面读取 |
+| `DISCUSS_WORKER_TOKEN` | 空 | 讨论执行器调用内部接口 `/internal/worker/*` 的令牌；`DISCUSS_ENABLED=true` 时由部署脚本在服务器上生成，不经过本机。未设置时内部接口不存在 |
+
+## 6. 通过 GitHub Actions 部署
+
+除了在本机执行 `./deploy/deploy.sh`，也可以在 GitHub 上手动触发工作流 `.github/workflows/deploy.yml` 完成同样的部署：Actions 页选择 **deploy** → **Run workflow**，或在本机执行 `gh workflow run deploy`。
+
+- **执行过程**：在 GitHub 托管的 ARM64 运行器（`ubuntu-24.04-arm`）上安装依赖，由 Secrets 生成 `deploy/deploy.env` 与 `deploy/site.local.json`，再调用 `./deploy/deploy.sh --yes`。测试、升级前备份、健康检查与失败自动回滚都与本机部署相同；镜像在 ARM64 上原生构建，无需模拟。
+- **只能手动触发**：合并到 main 不会自动上线。同一时间只运行一个部署，后触发的排队等待。
+- **仓库 Secrets**（Settings → Secrets and variables → Actions）：
+
+| Secret | 内容 |
+|---|---|
+| `DEPLOY_ENV` | `deploy/deploy.env` 的完整内容 |
+| `DEPLOY_SSH_KEY` | 专用部署私钥。服务器 `authorized_keys` 中对应公钥带 `no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty` 限制，注释为 `ai-sota-github-actions-deploy` |
+| `DEPLOY_KNOWN_HOSTS` | 服务器主机指纹（`ssh-keygen -F <主机>` 的输出）；工作流开启严格指纹校验，指纹不符即中止 |
+| `SITE_LOCAL_JSON` | 可选，`deploy/site.local.json` 的内容；不设置则沿用服务器上已有的文件 |
+| `DISCUSS_REPO` | 可选，讨论组项目仓库（`所有者/仓库名`） |
+| `DISCUSS_REPO_KEY` | 可选，讨论组项目仓库的只读部署私钥（该仓库 Settings → Deploy keys 添加对应公钥）；与 `DISCUSS_REPO` 同时设置后，工作流检出讨论组项目并同步规约到服务器，不设置则沿用服务器上的现有副本 |
+
+- **运行参数**：`skip_tests` 跳过测试；`skip_agents` 跳过讨论组 CLI 的安装与升级检查；`restart_worker` 在执行器讨论中也立即重启它。例如 `gh workflow run deploy -f skip_agents=true`。
+- **配置变更**：修改本机 `deploy/deploy.env` 或 `site.local.json` 后，需同步更新对应 Secret，例如 `gh secret set DEPLOY_ENV < deploy/deploy.env`。
+- **撤销**：删除服务器 `~/.ssh/authorized_keys` 中注释为 `ai-sota-github-actions-deploy` 的一行，并删除仓库中的 `DEPLOY_SSH_KEY`，即可停用该通道，不影响本机部署。
+- **注意**：部署账号具备免密 sudo，持有部署私钥即可控制服务器；仓库写权限等同于部署权限，请只授予可信成员。运行器出口 IP 不固定，SSH 端口需对外开放。

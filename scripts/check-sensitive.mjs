@@ -6,7 +6,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILTIN_RULES } from '../src/lib/rules-builtin.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -25,7 +25,9 @@ const FORBIDDEN = [
   [/(^|\/)id_(rsa|ed25519)/, 'SSH 私钥'],
   [/\.(html?|pdf|docx?|pptx|xlsx)$/i, '报告类文件'],
 ];
-const MD_ALLOWED = new Set(['README.md', 'public/fonts/README.md']);
+// 项目文档：根目录 README、CHANGELOG，docs/ 下一层的文档，字体许可说明；其他 Markdown 视为报告文件
+const MD_ALLOWED = new Set(['README.md', 'CHANGELOG.md', 'public/fonts/README.md']);
+export const isProjectDoc = (f) => MD_ALLOWED.has(f) || /^docs\/[^/]+\.md$/.test(f);
 
 // 2. 真实凭据：复用站点的内置规则；test/ 下是构造样例，不查这一类
 const SECRET_KEYS = ['private_key', 'cloud_access_key', 'vcs_token', 'llm_api_key', 'slack_token', 'jwt', 'url_credential'];
@@ -53,47 +55,51 @@ function loadWords() {
   return [...words];
 }
 
-const files = (mode === 'staged'
-  ? git('diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z')
-  : git('ls-files', '-z')).split('\0').filter(Boolean);
-const read = (f) => (mode === 'staged' ? git('show', `:${f}`) : readFileSync(join(ROOT, f), 'utf8'));
-const words = loadWords();
-const problems = [];
+function main() {
+  const files = (mode === 'staged'
+    ? git('diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z')
+    : git('ls-files', '-z')).split('\0').filter(Boolean);
+  const read = (f) => (mode === 'staged' ? git('show', `:${f}`) : readFileSync(join(ROOT, f), 'utf8'));
+  const words = loadWords();
+  const problems = [];
 
-const mask = (s) => (s.length <= 4 ? '*'.repeat(s.length) : s.slice(0, 2) + '*'.repeat(Math.min(8, s.length - 4)) + s.slice(-2));
-const lineOf = (text, idx) => text.slice(0, idx).split('\n').length;
+  const mask = (s) => (s.length <= 4 ? '*'.repeat(s.length) : s.slice(0, 2) + '*'.repeat(Math.min(8, s.length - 4)) + s.slice(-2));
+  const lineOf = (text, idx) => text.slice(0, idx).split('\n').length;
 
-for (const f of files) {
-  const hit = FORBIDDEN.find(([re]) => re.test(f));
-  if (hit) { problems.push(`${f}：${hit[1]}不允许入库`); continue; }
-  if (/\.md$/i.test(f) && !MD_ALLOWED.has(f)) { problems.push(`${f}：项目文档以外的 Markdown 视为报告文件，不允许入库`); continue; }
-  if (/\.(ttf|otf|woff2?|png|jpe?g|gif|ico|webp)$/i.test(f)) continue;
-  let text;
-  try { text = read(f); } catch { continue; }
-  if (text.includes('\0')) continue;
-  if (!f.startsWith('test/')) {
-    for (const rule of SECRET_RULES) {
-      const re = new RegExp(rule.re.source, rule.re.flags.includes('g') ? rule.re.flags : rule.re.flags + 'g');
-      let m;
-      while ((m = re.exec(text)) !== null) {
-        if (rule.validate && !rule.validate(m[0], [...m])) continue;
-        if (SECRET_ALLOW.some((a) => m[0].includes(a))) continue;
-        problems.push(`${f}:${lineOf(text, m.index)}：疑似${rule.name}（${mask(m[0])}）`);
+  for (const f of files) {
+    const hit = FORBIDDEN.find(([re]) => re.test(f));
+    if (hit) { problems.push(`${f}：${hit[1]}不允许入库`); continue; }
+    if (/\.md$/i.test(f) && !isProjectDoc(f)) { problems.push(`${f}：项目文档以外的 Markdown 视为报告文件，不允许入库`); continue; }
+    if (/\.(ttf|otf|woff2?|png|jpe?g|gif|ico|webp)$/i.test(f)) continue;
+    let text;
+    try { text = read(f); } catch { continue; }
+    if (text.includes('\0')) continue;
+    if (!f.startsWith('test/')) {
+      for (const rule of SECRET_RULES) {
+        const re = new RegExp(rule.re.source, rule.re.flags.includes('g') ? rule.re.flags : rule.re.flags + 'g');
+        let m;
+        while ((m = re.exec(text)) !== null) {
+          if (rule.validate && !rule.validate(m[0], [...m])) continue;
+          if (SECRET_ALLOW.some((a) => m[0].includes(a))) continue;
+          problems.push(`${f}:${lineOf(text, m.index)}：疑似${rule.name}（${mask(m[0])}）`);
+        }
       }
     }
+    const lower = text.toLowerCase();
+    for (const w of words) {
+      const i = lower.indexOf(w.toLowerCase());
+      if (i >= 0) problems.push(`${f}:${lineOf(text, i)}：含本地敏感词“${mask(w)}”`);
+    }
   }
-  const lower = text.toLowerCase();
-  for (const w of words) {
-    const i = lower.indexOf(w.toLowerCase());
-    if (i >= 0) problems.push(`${f}:${lineOf(text, i)}：含本地敏感词“${mask(w)}”`);
+
+  if (problems.length) {
+    console.error(`敏感信息检查未通过（${mode === 'staged' ? '暂存区' : '全部已跟踪文件'}，${problems.length} 处）：`);
+    for (const p of problems.slice(0, 50)) console.error('  ' + p);
+    if (problems.length > 50) console.error(`  …另有 ${problems.length - 50} 处`);
+    console.error('请移除上述内容后再提交；报告、敏感词与环境配置应放在本地配置或服务器上，见 docs/security.md 第 3 节。');
+    process.exit(1);
   }
+  console.log(`敏感信息检查通过（${files.length} 个文件，本地敏感词 ${words.length} 个）`);
 }
 
-if (problems.length) {
-  console.error(`敏感信息检查未通过（${mode === 'staged' ? '暂存区' : '全部已跟踪文件'}，${problems.length} 处）：`);
-  for (const p of problems.slice(0, 50)) console.error('  ' + p);
-  if (problems.length > 50) console.error(`  …另有 ${problems.length - 50} 处`);
-  console.error('请移除上述内容后再提交；报告、敏感词与环境配置应放在本地配置或服务器上，见 README 第 10 节。');
-  process.exit(1);
-}
-console.log(`敏感信息检查通过（${files.length} 个文件，本地敏感词 ${words.length} 个）`);
+if (import.meta.url === pathToFileURL(process.argv[1] || '').href) main();
