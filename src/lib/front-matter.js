@@ -1,0 +1,38 @@
+// front matter 解析：只接受 YAML（js-yaml 4 默认 schema，不执行代码）与 JSON。
+// 取代 gray-matter：其内置的 javascript 引擎会对 `---js` 块执行 eval，报告正文（含议题终稿）不可信。
+import yaml from 'js-yaml';
+
+const OPEN = '---';
+// 结束分隔行：独占一行的 ---（允许行尾空白）
+const CLOSE_RE = /\r?\n---[ \t]*(?:\r?\n|$)/;
+
+/**
+ * 解析 Markdown 开头的 front matter
+ * @param {string} input 原文
+ * @returns {{ data: object, content: string }} 无 front matter 时 data 为空对象、content 为原文（去掉 BOM）
+ * @throws 声明了 YAML/JSON 以外的语言或内容无法解析时抛出，由调用方按普通正文处理
+ */
+export function parseFrontMatter(input) {
+  let str = String(input ?? '');
+  if (str.charCodeAt(0) === 0xfeff) str = str.slice(1);
+  // ---- 等更长的分隔线是水平线，不是 front matter
+  if (!str.startsWith(OPEN) || str[OPEN.length] === '-') return { data: {}, content: str };
+
+  const rest = str.slice(OPEN.length);
+  const eol = rest.search(/\r?\n|$/);
+  const lang = rest.slice(0, eol).trim().toLowerCase();
+  const close = CLOSE_RE.exec(rest.slice(eol));
+  // 没有结束分隔行：按普通正文处理（开头的 --- 是水平线）
+  if (!close) return { data: {}, content: str };
+
+  const block = rest.slice(eol, eol + close.index);
+  const content = rest.slice(eol + close.index + close[0].length);
+  // 只有注释或空白
+  if (!block.replace(/^\s*#[^\n]*/gm, '').trim()) return { data: {}, content };
+
+  let data;
+  if (!lang || lang === 'yaml' || lang === 'yml') data = yaml.load(block);
+  else if (lang === 'json') data = JSON.parse(block);
+  else throw new Error(`不支持的 front matter 语言：${lang.slice(0, 20)}`);
+  return { data: data && typeof data === 'object' && !Array.isArray(data) ? data : {}, content };
+}

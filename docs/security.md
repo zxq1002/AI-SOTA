@@ -1,6 +1,6 @@
 # 安全与敏感信息
 
-> 版本 v1.8.0 · 更新日期 2026-10-06 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.8.1 · 更新日期 2026-10-06 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 面向互联网的安全设计、报告内容的敏感信息检测与脱敏，以及代码仓库的去敏约束。讨论执行器的隔离与边界见[议题申请与讨论执行器 §6](discussion-worker.md#6-安全边界)。
 
@@ -23,7 +23,7 @@ flowchart LR
 
 | 方面 | 措施 |
 |---|---|
-| 内容安全 | Markdown 服务端渲染后按标签、属性白名单过滤；`class` 只允许渲染器自身产生的取值，`id` 只允许脚注格式、标题锚点，以及 `<a>` 上含连字符的作者锚点（含连字符的名称无法作为 JS 标识符访问，不会覆盖页面脚本的全局对象；页面保留 ID 一律去掉），正文无法借用站点样式伪造页面元素；链接只允许 http、https、mailto，新窗口链接强制 `noopener`；Mermaid 以 `securityLevel: strict` 渲染 |
+| 内容安全 | Markdown 服务端渲染后按标签、属性白名单过滤；`class` 只允许渲染器自身产生的取值，`id` 只允许脚注格式、标题锚点，以及 `<a>` 上含连字符的作者锚点（含连字符的名称无法作为 JS 标识符访问，不会覆盖页面脚本的全局对象；页面保留 ID 一律去掉），正文无法借用站点样式伪造页面元素；链接只允许 http、https、mailto，新窗口链接强制 `noopener`；Mermaid 以 `securityLevel: strict` 渲染 ；报告开头的 front matter 只按 YAML（js-yaml 默认 schema，不构造函数等自定义类型）或 JSON 解析，其他语言（如 `---js`）一律不解析、按正文处理，任何写法都不会执行代码 |
 | 响应头 | CSP 禁止内联与第三方脚本（唯一可选例外：`CF_WEB_ANALYTICS=true` 时放行 Cloudflare Web Analytics 统计脚本）、禁止加载外部图片（避免读者 IP 泄露给第三方）；`X-Frame-Options`、`frame-ancestors` 防嵌入；COOP、CORP、`Permissions-Policy`、`nosniff`；后台、接口与私密报告页 `Cache-Control: no-store` |
 | 后台会话 | 服务端会话：Cookie 中只有签名的随机会话 ID，数据库只存其摘要；空闲 12 小时失效、最长 7 天；退出登录、修改密码、启用两步验证、退出所有设备即作废对应会话；设置页可查看并单独退出各会话；HTTPS 下 Cookie 名带 `__Host-` 前缀（HttpOnly、SameSite=Lax、Secure） |
 | 登录 | 用户名与密码恒定时间比较；scrypt（N=2¹⁵）存储，旧参数哈希登录后自动升级；按来源限流（IPv6 按 /64 归并，15 分钟 10 次）；登录表单校验同源；登录后跳转只允许站内后台路径 |
@@ -42,7 +42,7 @@ flowchart LR
 | 数据与运行 | 应用以非 root 用户运行，新建文件权限 600，数据目录 700；容器只读根文件系统、去掉全部 Linux 能力（Caddy 仅保留绑定端口能力）、禁止提权、限制内存/CPU/进程数；基础镜像固定到具体版本；部署时敏感文件以 600 权限直接写入；应用端口不对外暴露 |
 | 运维留痕 | 登录、改密、两步验证、会话吊销、规则与报告变更均写入操作记录，默认保留 365 天 |
 
-已知边界：前端图表库 Mermaid 的预编译包内嵌了有安全公告的 `lodash-es` 版本（公告涉及 `_.template` 与 `_.unset` 的特定用法），`overrides` 只能修正 `node_modules` 中的版本，浏览器实际加载的预编译包需等 Mermaid 上游更新；图表以 `securityLevel: strict` 渲染，源码来自已脱敏、经管理员发布的报告。
+已知边界：浏览器加载的是 Mermaid 预编译包（`public/vendor/mermaid.min.js`，构建时由 `scripts/vendor.mjs` 从开发依赖 `mermaid` 拷贝），其中内嵌的第三方库版本由上游打包时决定，`package.json` 的 `overrides` 只影响 `node_modules`。截至 2026-10-06（Mermaid 12.0.0）：预编译包内嵌 KaTeX 0.16.47，属于 `npm audit` 报告的低危公告 GHSA-238p-pmpm-9mq7（KaTeX 0.11.0–0.18.1，“Existing prototype pollution can bypass trust restrictions”）的影响范围；Mermaid 最新版 12.1.0 仍依赖 `katex ^0.16.47`，`npm audit` 给出的修复是降级到 Mermaid 10.8.0（破坏性变更），因此暂不处理，待上游升级 KaTeX 后更新。此前记录的 `lodash-es` 公告（`_.template`、`_.unset`）不再适用：当前预编译包中不含这两个函数的实现。图表以 `securityLevel: strict` 渲染，源码来自已脱敏、经管理员发布的报告。生产依赖以 `npm audit --omit=dev` 为准，当前无已知漏洞。
 
 ## 2. 敏感信息检测
 

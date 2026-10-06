@@ -1,5 +1,5 @@
 // 报告元数据提取：标题、版本号、日期、摘要、归并键
-import matter from 'gray-matter';
+import { parseFrontMatter } from './front-matter.js';
 
 // 文件名末尾的版本后缀：-v1.4 / _v1_6_1 / v8 / _v1_3_final_contract_2_0_frozen
 const FILE_VERSION_RE = /[-_ ]?v(\d+(?:[._]\d+)*)(?:[-_][A-Za-z0-9_.-]*)?$/i;
@@ -174,8 +174,8 @@ export function extractMeta(rawMd, fileName = '') {
   let fm = {};
   let body = String(rawMd || '');
   try {
-    const parsed = matter(body);
-    fm = parsed.data || {};
+    const parsed = parseFrontMatter(body);
+    fm = parsed.data;
     body = parsed.content;
   } catch {
     // front matter 解析失败时按普通正文处理
