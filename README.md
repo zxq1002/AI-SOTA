@@ -2,12 +2,12 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.7.7 |
-| 更新日期 | 2026-10-04 |
-| 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2 |
+| 版本 | v1.7.8 |
+| 更新日期 | 2026-10-06 |
+| 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
 
-用于发布 AI 讨论组（Claude / Codex / Antigravity 三方 council）定稿的共识报告，也收录技术研究类报告。支持 PC 与移动端、亮色与暗色主题；后台负责上架、下架、版本归档与敏感信息审核。
+用于发布 AI 讨论组（Claude / Codex / Antigravity 三方 council）定稿的共识报告，也收录技术研究类报告。支持 PC 与移动端、亮色与暗色主题；后台负责上架、下架、版本归档与敏感信息审核。读者还可以在站点上提交议题，经邮箱校验与管理员审批后，由服务器上的讨论执行器按讨论组规约自动完成多轮讨论，终稿经审核后上架。
 
 ---
 
@@ -23,13 +23,13 @@
 | 关联分组 | 同一主题拆分的多篇报告归为一组。首页默认“分组呈现”：每组由主报告代表（可在后台或发布命令中指定，未指定时取组内第一篇），主报告与其他报告完全一致地呈现，同组其他报告以简洁列表依附在其下方；可切换为“平铺呈现”逐篇列出（标注所属分组），选择会被记住。报告页显示组内导航与上一篇、下一篇，另有分组页 `/g/标识`；后台维护分组与顺序，发布命令可用 `--group` 指定 |
 | 讨论组介绍 | 分类名旁有悬浮说明（触屏点按 ⓘ）；`/about` 页介绍讨论组成员分工与运行机制，讨论引擎 claude-octopus 链接到其 GitHub 仓库；入口在导航、首页、分类说明、讨论组报告文末与页脚 |
 | 标签 | 上传时未带标签则按内容建议（内置领域词表），后台可一键为无标签报告补充 |
-| 讨论定稿后发布，后台上架/下架 | 本地命令 `cli/publish.sh` 一步发布；后台可上架、下架、置顶、删除 |
+| 讨论定稿后发布，后台上架/下架 | 本地命令 `cli/publish.sh` 一步发布；站上议题的讨论终稿由后台一键送审上架；后台可上架、下架、置顶、删除。三种入口见 §3.1 |
 | 收录技术研究报告 | 后台拖拽上传或粘贴；`publish.sh pick` 列出配置的本地报告目录中的报告，按编号批量发布 |
 | 报告格式 | 只支持 Markdown，理由见 §2 |
 | 历史版本归档 | 每次发布新内容自动生成新版本，旧版本归档；归档版本默认读者不可见，后台可逐个公开、对比、恢复、删除 |
 | 敏感信息过滤 | 13 条内置标准规则（IP 地址自动遮罩后三段），4 条默认机构名关键词规则，另可自定义关键词或正则、维护白名单；命中须人工确认的内容时拦截发布，转入审核 |
 | 数据备份 | 后台设置备份周期、最多保留份数、最长保留天数、备份总量上限；显示现有备份、占用、磁盘可用空间与下次备份时间；可手动备份、下载、删除 |
-| 一键部署 | `deploy/deploy.sh`：本机构建 arm64 镜像，经 SSH 传到服务器，首次部署自动初始化；升级前自动备份，健康检查失败时自动回滚 |
+| 一键部署 | `deploy/deploy.sh`：本机构建 arm64 镜像，经 SSH 传到服务器，首次部署自动初始化；升级前自动备份，健康检查失败时自动回滚；启用讨论执行器时同步安装执行器与三家 CLI。也可在 GitHub Actions 手动触发同样的部署，见 §4.6 |
 | 私密报告 | 单篇报告可设为私密：凭口令访问，不出现在列表、搜索与 RSS 中 |
 | 议题申请与讨论 | 读者在 `/topics` 提交议题（说明不超过 1000 字符）并留下邮箱；邮件链接或验证码校验后进入审批；管理员通过后排队，由服务器上的讨论执行器按讨论组项目规约逐个讨论（同一时间只讨论一个）；提交人凭固定链接与访问码查看进度与结果；讨论完成后管理员上架，报告才公开。见 §4.7 |
 
@@ -50,36 +50,85 @@
 ## 3. 架构
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph Local["本机（macOS）"]
     DG["讨论组工作区<br/>各议题终稿 *.md"]
     AR["本地报告目录<br/>*.md"]
     CLI["cli/publish.sh"]
     DEP["deploy/deploy.sh"]
   end
-  subgraph Server["ARM64 Linux 服务器（Docker Compose）"]
-    CADDY["Caddy<br/>自动 HTTPS、压缩"]
-    APP["Node.js 应用<br/>Fastify + 服务端渲染"]
+  GHA["GitHub Actions<br/>deploy 工作流（手动触发）"]
+  subgraph Server["ARM64 Linux 服务器"]
+    subgraph Compose["Docker Compose"]
+      CADDY["Caddy<br/>自动 HTTPS、压缩<br/>对外屏蔽 /internal/"]
+      APP["Node.js 应用<br/>Fastify + 服务端渲染"]
+    end
     DB[("SQLite<br/>data/site.db")]
     BK[("data/backups/")]
+    subgraph Host["宿主机 systemd 服务（DISCUSS_ENABLED=true 时）"]
+      W["讨论执行器 worker.py<br/>调度器用户 aidg-worker"]
+      AG["模型会话<br/>Claude Code、Codex、Antigravity<br/>模型用户 aidg"]
+      PRJ[("讨论组项目<br/>DISCUSS_DIR/debates/")]
+    end
   end
-  Reader["读者浏览器"] --> CADDY
+  SMTP["SMTP 发信服务"]
+  Reader["读者浏览器<br/>阅读、提交议题"] --> CADDY
   Admin["管理员浏览器"] --> CADDY
   DG --> CLI
   AR --> CLI
-  CLI -- "HTTPS + 发布令牌" --> CADDY
-  DEP -- "SSH：镜像、配置" --> Server
+  CLI -- "HTTPS + 发布令牌<br/>/api/v1/*" --> CADDY
+  DEP -- "SSH：镜像、配置、执行器" --> Server
+  GHA -- "SSH：同 deploy.sh" --> Server
   CADDY --> APP
   APP --> DB
   APP -- "每日备份、升级前备份" --> BK
+  APP -- "议题通知邮件" --> SMTP
+  W -- "127.0.0.1:3080<br/>/internal/worker/*（令牌）" --> APP
+  W -- "限定启动器 + 独立 cgroup" --> AG
+  AG -- "读写讨论产物" --> PRJ
+  W -- "逐级 O_NOFOLLOW 读取阶段结果与终稿" --> PRJ
 ```
 
+| 组件 | 运行位置 | 职责 |
+|---|---|---|
+| Caddy | Compose 容器 `ai-report-caddy` | 唯一对外入口：自动 HTTPS、压缩、超时；对外请求 `/internal/` 一律返回 404 |
+| Node.js 应用 | Compose 容器 `ai-report-site`（只读根文件系统、无 Linux 能力） | 前台阅读、后台管理、发布接口 `/api/v1/*`、议题流程与邮件、执行器内部接口 `/internal/worker/*` |
+| SQLite | 宿主机 `data/` 挂载进应用容器 | 报告、版本、待审稿、规则、令牌、会话、审计、议题与议题动态 |
+| 讨论执行器 | 宿主机 systemd 服务 `ai-sota-discuss`，调度器用户 `aidg-worker` | 领取已审批议题，按讨论组规约分阶段驱动模型会话，上报进度、额度与终稿；只依赖 Python 3 标准库 |
+| 模型会话 | 宿主机，模型用户 `aidg`，每次运行一个独立 cgroup | Claude Code 主持，经 claude-octopus 调用 Codex、Antigravity 完成研讨、复审与终审 |
+| 发布命令 | 本机 `cli/publish.sh`（零依赖） | 扫描本地报告目录，上传 Markdown，对比本地与站点版本 |
+| 部署 | 本机 `deploy/deploy.sh`，或 GitHub Actions 调用同一脚本 | 构建镜像、传输、启动、备份、回滚；启用时安装执行器与三家 CLI |
+
 - **应用**：Fastify 5；页面在服务端用模板渲染，前端只有少量原生 JavaScript，不依赖外部 CDN（Mermaid 随镜像分发，只在含图表的页面按需加载）。
-- **存储**：单个 SQLite 文件，WAL 模式；报告、版本、规则、审计记录都在其中。备份使用 `VACUUM INTO` 生成一致性快照。
+- **存储**：单个 SQLite 文件，WAL 模式；报告、版本、规则、审计记录、议题都在其中。备份使用 `VACUUM INTO` 生成一致性快照。
 - **列表查询**：首页分组与平铺均在 SQLite 中分页，不截断报告总量；分组模式先在完整筛选结果中选择主报告，再读取当前页及其关联成员。分组信息与可见成员数量批量查询，查询次数不随分组数量增长；同日期报告按 ID 保持稳定顺序，异常页码会归一并限制在有效页数内。
 - **渲染缓存**：版本入库时即渲染为 HTML 并缓存；渲染规则升级后，服务启动时会自动重渲染旧版本。
+- **站点与执行器的分工**：站点只维护议题状态、邮件通知与展示，不运行模型；执行器运行在宿主机而非应用容器中，应用容器保持只读、无特权。两者只经本机回环端口 `127.0.0.1:3080` 上的内部接口通信（Bearer 令牌认证），执行器主动领取任务、发送心跳（每分钟）与上报结果，站点不主动连接执行器。同一时间只允许一个议题处于讨论中，由领取接口在事务内判断。详见 §4.7。
+- **定时维护**：应用启动 1 分钟后开始，每 10 分钟按后台备份策略检查是否需要备份；每 24 小时清理一次过期待审稿、过期会话、超过 24 小时未完成邮箱校验的议题申请与超过保留期的操作记录。
 
 ### 3.1 发布流程
+
+报告有三种入口，最终都汇入同一套“敏感信息扫描 → 生成版本 → 上架”流程：
+
+```mermaid
+flowchart LR
+  A["本机 publish.sh<br/>/api/v1/publish"] --> S{"敏感信息扫描"}
+  B["后台上传或粘贴<br/>/admin/upload"] --> D["待审核<br/>逐条处置命中项"]
+  C["已完成的议题<br/>后台点“上架（进入审核）”"] --> D
+  S -- "有“人工确认”级命中<br/>或指定 --draft" --> D
+  S -- "无须人工确认的命中<br/>按默认处置脱敏" --> V["生成新版本<br/>旧版本归档"]
+  D -- "管理员逐条处置后提交" --> V
+  V -- "上架（命令行默认，<br/>后台勾选“提交后上架”）" --> P["已上架，读者可见"]
+  V -- "--no-publish 或未勾选" --> H["未上架"]
+```
+
+| 入口 | 鉴权 | 是否必经人工审核 | 默认分类 |
+|---|---|---|---|
+| 命令行 `publish.sh` | 发布令牌 | 否；有“人工确认”级命中或指定 `--draft` 时才转入待审核 | 本地目录配置的 `category`，其他为“技术研究” |
+| 后台上传或粘贴 | 管理员会话 | 是，上传后都先进入审核页 | 审核页中选择 |
+| 议题讨论终稿 | 管理员会话 | 是，终稿作为待审稿进入审核页 | “讨论组共识” |
+
+#### 3.1.1 命令行发布
 
 ```mermaid
 sequenceDiagram
@@ -100,6 +149,39 @@ sequenceDiagram
 ```
 
 同一报告的判定：文件名去掉末尾的版本后缀后相同即视为同一报告，例如 `示例系统-架构决策报告-v1.3.md` 与 `-v1.4.md`、`联合分析报告_v1_6_1.md`。也可以用 `--slug` 指定目标，或用 `--new` 强制新建。内容与当前版本完全相同时不会生成新版本。
+
+#### 3.1.2 议题讨论到上架
+
+```mermaid
+sequenceDiagram
+  participant R as 提交人
+  participant S as 站点
+  participant M as 邮件
+  participant A as 管理员
+  participant W as 讨论执行器
+  R->>S: /topics 提交议题（标题、说明、邮箱）
+  S->>M: 验证邮件（链接 + 6 位验证码 + 访问码）
+  R->>S: 点击链接或输入验证码
+  S->>S: 待审批
+  A->>S: 后台“议题”页通过或拒绝（拒绝须填原因）
+  S->>M: 通过 / 拒绝通知
+  loop 每 30 秒
+    W->>S: 领取议题（同一时间只讨论一个）
+  end
+  S->>M: 开始讨论通知
+  loop 每个阶段：研讨、初稿、复审、修订……终审
+    W->>W: 额度检查脚本 → 模型会话 → 回收进程 → 读取阶段结果
+    W->>S: 上报阶段进度与动态；心跳每分钟一次
+  end
+  W->>S: 终审 passed=true 后上传终稿
+  S->>M: 讨论完成通知（结果仅提交人凭访问码可见）
+  A->>S: 点“上架（进入审核）”，终稿成为待审稿
+  A->>S: 处置敏感信息命中，勾选“提交后上架”
+  S->>S: 新建报告并与议题关联
+  S->>M: 首次上架通知（附报告链接）
+```
+
+议题终稿上架后即为普通报告：之后的新版本、下架、重新上架与其他报告一致；只有首次上架会通知提交人。若议题已关联报告（例如曾下架），再次点“上架”直接把该报告上架，不再生成待审稿。议题各状态的流转见 §4.7。
 
 ### 3.2 品牌与视觉
 
@@ -131,7 +213,26 @@ vi deploy/deploy.env          # 填写 DEPLOY_HOST、DOMAIN 等
 ./deploy/deploy.sh
 ```
 
-脚本会依次完成：检查服务器架构与 Docker（`INSTALL_DOCKER=true` 时自动安装），运行本地测试，构建 `linux/arm64` 镜像，经 SSH 传输镜像（不需要镜像仓库），在服务器生成 `.env`（随机管理员密码、会话密钥、发布令牌），启动应用与 Caddy，等待健康检查通过，最后输出访问地址和凭据。
+脚本每次部署（含首次）依次执行：
+
+```mermaid
+flowchart TB
+  A["检查本机环境与服务器架构、Docker<br/>INSTALL_DOCKER=true 时自动安装"] --> B["运行本地测试<br/>--skip-tests 跳过"]
+  B --> C["构建 linux/arm64 镜像"]
+  C --> D["经 SSH 传输镜像<br/>不需要镜像仓库"]
+  D --> E["准备部署目录：上传 docker-compose.yml、<br/>按 DOMAIN 生成 Caddyfile；首次生成 .env<br/>（随机管理员密码、会话密钥、发布令牌）"]
+  E --> F["升级前备份数据库<br/>（已有运行中的应用时）"]
+  F --> G["启动服务，等待健康检查"]
+  G -- "通过" --> H["记录版本，Caddy 重新加载配置"]
+  G -- "未通过" --> RB["自动回滚到上一版本并中止"]
+  H --> I["清理旧镜像，外部访问检查"]
+  I --> J{"DISCUSS_ENABLED=true？"}
+  J -- "是" --> K["部署讨论执行器：同步讨论组项目、<br/>安装或升级三家 CLI 与插件、安装 systemd 服务"]
+  J -- "否" --> L["输出访问地址；首次部署输出凭据"]
+  K --> L
+```
+
+Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每次健康检查通过后都会让运行中的 Caddy 重新加载配置；配置有误时脚本输出错误并中止，Caddy 保持旧配置继续服务。执行器部署失败只告警，不影响已上线的站点。
 
 **首次部署的管理员密码和发布令牌只显示一次**，请立即保存，然后在本机配置发布命令：
 
@@ -153,6 +254,9 @@ vi deploy/deploy.env          # 填写 DEPLOY_HOST、DOMAIN 等
 | `./deploy/deploy.sh reset-password` | 忘记后台密码时重置，所有会话随之失效；同时显示当前管理员用户名 |
 | `./deploy/deploy.sh worker` | 查看讨论组执行器的服务状态与最近 60 行日志 |
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
+| `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
+
+`deploy.sh` 选项：`--config <文件>`（默认 `deploy/deploy.env`）、`--skip-tests`、`--skip-agents`（跳过三家 CLI 与插件的安装升级检查）、`--restart-worker`（执行器讨论中也立即重启，当前阶段从头重做）、`--discuss-repo <目录>`（优先于 `DISCUSS_REPO_DIR`）、`--yes`（不询问确认）。
 
 服务器目录（默认 `/opt/ai-report-site`）：
 
@@ -163,6 +267,19 @@ Caddyfile            由脚本按 DOMAIN 生成
 releases             已部署的镜像版本记录，用于回滚
 data/site.db         数据库
 data/backups/        备份：按后台“设置 > 数据备份”的策略自动执行（默认每天一次，保留 14 份、30 天、总量 1 GB 以内），升级前另备份一次
+```
+
+启用讨论执行器（`DISCUSS_ENABLED=true`）后，服务器上另有：
+
+```
+/opt/ai-sota-discuss/                 执行器 worker.py、限定启动器、hook 自检脚本
+/etc/systemd/system/ai-sota-discuss.service   systemd 服务（Delegate=yes）
+/etc/ai-sota-discuss.env              内部接口令牌等（root 所有，权限 600，由 systemd 注入调度器）
+/etc/ai-sota-discuss-agent.env        模型会话的代理等环境变量（首次生成空文件，之后保留修改）
+/etc/sudoers.d/ai-sota-discuss        只允许调度器经启动器切换到模型用户
+DISCUSS_DIR/                          讨论组项目（规约、脚本）；debates/ 下为各议题讨论产物，部署时保留
+~aidg-worker/.ai-sota-worker/         调度器私有状态：会话日志、失效阶段记录
+~aidg/                                模型用户家目录：三家 CLI 的登录资料
 ```
 
 修改站点名称等配置：编辑服务器上的 `.env`，然后在部署目录执行 `docker compose up -d`。
@@ -216,6 +333,8 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `AUDIT_RETENTION_DAYS` | 365 | 操作记录保留天数 |
 | `REQUEST_TIMEOUT_MS` | 120000 | 单个请求的超时时间 |
 | `DATA_DIR` / `PORT` | `/data` / 3000 | 容器内数据目录与端口，一般无需修改 |
+| `LOCAL_CONFIG` | `DATA_DIR/site.local.json` | 本地敏感词配置文件路径（见 §10） |
+| `LOG_LEVEL` | info | 应用日志级别 |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | 空 / 465 / 465 端口为 true | 议题申请的发信服务；未设置 `SMTP_HOST` 或有效的 `PUBLIC_URL` 时议题申请入口关闭。465 端口默认隐式 TLS，其他端口默认 STARTTLS。在 `deploy/deploy.env` 中设置，部署时同步 |
 | `SMTP_USER` / `SMTP_PASS` / `MAIL_FROM` | 空 | 发信账号、密码与发件人（`名称 <地址>`，留空用 `SMTP_USER`）；密码同步到服务器时以单引号包裹，按字面读取 |
 | `DISCUSS_WORKER_TOKEN` | 空 | 讨论执行器调用内部接口 `/internal/worker/*` 的令牌；`DISCUSS_ENABLED=true` 时由部署脚本在服务器上生成，不经过本机。未设置时内部接口不存在 |
@@ -276,6 +395,20 @@ flowchart LR
 - **阶段内进度**：通过 `stream-json` 实时读取模型事件，每分钟刷新进度快照。前台显示本次执行时长、最近模型活动和快照更新时间；后台心跳另显示工具类型及工具执行时长。命令、参数、模型正文和本机路径只保留在调度器私有日志，不作为活动信息送到站点。活动沉默不会触发自动终止；worker 在线不等于模型有进展。页面刷新后可查看最新快照。逐字 `stream_event` 只更新时间，不落盘；完整事件按 JSONL 保存（单条解析上限 4 MiB，超限事件丢弃）。每个 stderr/JSONL 文件默认上限 8 MiB，达到上限后停止写入该文件，事件解析与活动刷新继续。日志默认保留 30 天、总容量上限 512 MiB，启动下一次会话前先按期限和容量淘汰最旧日志并为新日志预留空间；可通过 `WORKER_LOG_FILE_MB`、`WORKER_LOG_RETENTION_DAYS`、`WORKER_LOG_TOTAL_MB` 配置。确认主进程退出后最多排空输出 3 秒，随后回收残留进程，生产环境仍须确认 cgroup 清空才采用产物。后台工具耗时为心跳快照，最多滞后一个心跳周期。Claude Code 的流式输出、hook 和 Bash 超时变量分别见[官方说明](https://code.claude.com/docs/en/headless#stream-responses)、[hook 文档](https://code.claude.com/docs/en/hooks#pretooluse)和[环境变量文档](https://code.claude.com/docs/en/env-vars)；自动后台任务规则见[工具参考](https://code.claude.com/docs/en/tools-reference#foreground-commands-that-move-to-the-background)。升级 CLI 后可用已登录模型账号运行 `python3 scripts/check-claude-hook.py` 做一次真实兼容性自检（消耗一次短 Haiku 会话额度），验证 `updatedInput` 无需 `allow` 即被采用与显式 EOF 命令完成；部署将自检脚本安装到 `/opt/ai-sota-discuss/check-claude-hook.py`，完成时提示用模型账号在登录后执行；此检查不自动消耗部署额度。
 - **模型侧环境变量**：启动器经 sudo 切换用户，sudo 会重置环境，服务级的代理等变量不会传给模型会话。需要的变量写在 root 所有、模型用户可读的 `/etc/ai-sota-discuss-agent.env`（每行 `KEY=VALUE`，首次部署生成带注释的空文件，之后保留修改），启动器逐行读取而不执行，并忽略 `DISCUSS_WORKER_TOKEN` 等站点凭据与 `PATH`、`HOME`。
 
+**执行器可调参数**（systemd 服务环境变量；`/etc/ai-sota-discuss.env` 与服务文件每次部署都会重新生成，覆盖值请写入 `systemctl edit ai-sota-discuss` 生成的 drop-in）
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `STAGE_MAX_ATTEMPTS` | 2 | 同一阶段非额度原因的最大尝试次数，用尽后议题标记为“讨论中断” |
+| `PREFLIGHT_RECHECK_MIN` | 30 | “等待额度”或额度耗尽后重新检查的间隔（分钟） |
+| `WORKER_HEARTBEAT_SEC` / `WORKER_ACTIVITY_REPORT_SEC` | 60 / 60 | 心跳与阶段内进度快照的上报间隔（秒） |
+| `CLAUDE_HOST_MODEL` | 空 | 主持会话使用的模型，传给 `claude --model`；空则用 CLI 默认 |
+| `CLAUDE_BIN` | claude | Claude Code 命令 |
+| `*_STAGE_TIMEOUT_MIN`、`STAGE_TIMEOUT_MIN` | 见上文 | 各类阶段的时间预算 |
+| `WORKER_LOG_FILE_MB` / `WORKER_LOG_RETENTION_DAYS` / `WORKER_LOG_TOTAL_MB` | 8 / 30 / 512 | 私有会话日志的单文件上限、保留天数与总容量 |
+
+`SOTA_API`、`DISCUSS_WORKER_TOKEN`、`DISCUSS_HOME`、`DISCUSS_AGENT_USER`、`WORKER_REQUIRE_UID_ISOLATION` 由部署脚本写入 `/etc/ai-sota-discuss.env`，不要手工修改。
+
 **部署配置**（`deploy/deploy.env`）
 
 | 配置 | 默认值 | 说明 |
@@ -333,6 +466,7 @@ agy                         # 按提示登录 Google 账号
 - **脱敏规则**：调整内置规则的处置方式或停用；增删自定义关键词和正则；维护白名单；粘贴文本测试规则效果。
 - **关联分组**：新建分组（名称、链接标识、说明），添加或移出报告、调整组内顺序、指定主报告；报告详情页也可直接选择所属分组并设为主报告。主报告移出分组后自动恢复为默认（组内第一篇）。
 - **报告类型**：修改名称、说明、样式、排序；新增类型；删除没有报告的非系统类型。
+- **议题**：按状态筛选议题，查看执行器在线状态、最近一次额度检查结论与三家 CLI 版本；详情页可通过、拒绝（须填原因）、取消、重新排队、删除，查看阶段进度、全部动态（含仅后台可见的错误）与终稿；讨论完成后点“上架（进入审核）”，见 §3.1.2 与 §4.7。
 - **全量复查**：新增规则后，用当前规则扫描所有报告的当前版本，一键补充脱敏并生成新版本。
 - **发布令牌 / 操作记录 / 设置**：令牌管理，最近 300 条操作审计；修改密码、备份策略与备份文件管理、让所有设备退出登录。
 
@@ -408,6 +542,9 @@ flowchart LR
 | CSRF | 后台写操作校验与会话绑定的令牌，并校验 Origin；危险操作两次点击确认 |
 | 代理与来源地址 | 只信任最近一跳代理（Caddy），客户端伪造的 `X-Forwarded-For` 无法绕过限流；议题邮件链接只使用有效的 `PUBLIC_URL`，不信任请求或历史字段中的主机地址 |
 | 限流 | 公开页面每来源每分钟 240 次、搜索 30 次；发布接口认证失败每来源 15 分钟 20 次；限流记录超量时只淘汰最早记录，不会被刷满后整体清空 |
+| 议题申请 | 同一来源每小时最多提交 5 次；验证码与访问码分别按来源限流（15 分钟 20 次 / 10 次），访问码另有单议题每小时 50 次失败上限，找回访问码每议题、每来源各每小时 3 次；蜜罐字段过滤机器人；访问码只存 scrypt 哈希；邮件链接只使用有效的 `PUBLIC_URL`；`/topics/` 详情页不进入搜索引擎索引（`robots.txt`）。完整规则见 §4.7 |
+| 执行器内部接口 | `/internal/worker/*` 只在设置 `DISCUSS_WORKER_TOKEN` 时存在，Bearer 令牌恒定时间比较，认证失败每来源 15 分钟 20 次；应用端口只绑定宿主机回环 `127.0.0.1:3080`，Caddy 对外请求 `/internal/` 一律返回 404 |
+| 讨论执行器 | 调度器与模型使用不同 UID，模型经 root 所有的限定启动器启动（no-new-privileges、过滤站点凭据），每次运行一个独立 cgroup 并整组回收，讨论目录逐级 `O_NOFOLLOW` 读写；边界与局限见 §4.7“安全边界” |
 | 私密报告 | 口令至少 8 位，scrypt 存储；每来源 15 分钟 20 次失败，另有单篇报告跨所有来源每小时 60 次失败上限（防分布式猜测，达到时写入操作记录）；口令页不显示报告标题；解锁凭证与口令绑定，改口令即失效；不进入列表、搜索、订阅，页面带 `noindex` |
 | 发布令牌 | 数据库只存 SHA-256 摘要，明文只在创建时显示一次，可随时吊销；发布命令在非本机明文 HTTP 地址上会提示风险 |
 | 自定义规则 | 拒绝嵌套量词、重复分支、反向引用等可能导致灾难性回溯的正则（Node 正则没有超时，卡住会拖垮站点） |
@@ -435,21 +572,41 @@ npm test                         # 元数据与标签、脱敏规则、渲染安
 
 ```
 src/
-  server.js            服务入口（维护任务：每日备份、清理过期待审稿）
-  app.js               路由：前台、后台、发布接口
-  tasks.js             运维命令：backup / reset-password / disable-2fa / revoke-sessions / rerender
-  db.js                SQLite 与迁移
-  services/store.js    业务核心：报告、版本、待审稿、规则、令牌、审计
-  services/topics.js   议题：申请、校验、访问码、审批、排队与执行器上报
-  routes/topics.js     议题路由：前台、后台、执行器内部接口
-  content/group.js     AI 讨论组介绍内容（关于页、首页要点、讨论引擎仓库链接）
-  lib/                 markdown 渲染、脱敏引擎与内置规则、元数据提取、报告类型注册表、差异对比、认证
-  views/               页面模板（前台、后台）；mark.js 生成标志与刻度盘 SVG
-public/                样式、前端脚本、标志、字体（fonts/）；vendor/ 为构建时拷贝的 mermaid
-cli/                   本地发布命令（零依赖）
-discuss/               讨论组执行器 worker.py（Python 3 标准库）及其单元测试
-deploy/                deploy.sh、discuss-setup.sh（执行器安装）、agent-launch.sh（模型身份启动器）、docker-compose.yml、配置模板
-test/                  node:test 测试
+  server.js              服务入口：启动检查、定时维护（备份、清理待审稿、会话、未校验议题、操作记录）
+  app.js                 路由：前台、后台、发布接口 /api/v1/*；挂载议题路由
+  tasks.js               运维命令：backup / reset-password / disable-2fa / revoke-sessions / rerender
+  config.js              环境变量解析
+  db.js                  SQLite 与迁移
+  services/store.js      业务核心：报告、版本、待审稿、规则、令牌、会话、审计、备份
+  services/topics.js     议题：申请、校验、访问码、审批、排队、领取与执行器上报
+  routes/topics.js       议题路由：前台 /topics、后台 /admin/topics、执行器内部接口 /internal/worker/*
+  content/group.js       AI 讨论组介绍内容（关于页、首页要点、讨论引擎仓库链接）
+  lib/
+    markdown.js          Markdown 渲染与白名单过滤
+    scanner.js           脱敏引擎；rules-builtin.js 内置规则
+    meta.js              标题、版本号、日期、标签提取
+    categories.js        报告类型注册表
+    diff.js              版本对比
+    auth.js              密码哈希、签名、TOTP、限流
+    qr.js                两步验证二维码（内联 SVG）
+    mailer.js            SMTP 发信与邮箱脱敏
+    topic-mail.js        议题通知邮件模板
+    site-url.js          可信站点源地址解析（PUBLIC_URL）
+    html.js              模板转义工具
+  views/
+    layout.js public.js  前台布局与页面
+    topics.js            前台议题页面
+    admin.js             后台页面；admin-topics.js 后台议题页面
+    mark.js              标志与刻度盘 SVG；cat-icons.js 报告类型图标
+public/                  样式（css/）、前端脚本（js/）、标志、字体（fonts/）；vendor/ 为构建时拷贝的 mermaid
+cli/                     本地发布命令 publish.sh / publish.mjs（零依赖）
+discuss/                 讨论组执行器 worker.py（Python 3 标准库）及其单元测试 test_worker.py
+deploy/                  deploy.sh、discuss-setup.sh（执行器安装）、agent-launch.sh（模型身份启动器）、docker-compose.yml、配置模板
+scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（提交前检查）、check-public-url.mjs（部署时校验 PUBLIC_URL）、
+                         check-claude-hook.py（Claude Code hook 真实兼容性自检）
+test/                    node:test 测试；worker.test.js 驱动执行器全流程；discuss-isolation.sh 为 UID 隔离集成测试
+.githooks/               pre-commit、pre-push：调用 check-sensitive.mjs
+.github/workflows/       deploy.yml：手动触发的部署工作流
 ```
 
 ## 9. 已知限制
@@ -472,6 +629,11 @@ test/                  node:test 测试
 | 管理员密码、会话密钥、发布令牌 | 服务器部署目录 `.env`（首次部署生成） | 否 |
 | 发布命令的站点地址、令牌与本地目录 | `~/.config/ai-report-site/config.json` | 否（在项目目录之外） |
 | 备份文件 | 服务器 `data/backups/`、本机 `backups/` | 否 |
+| SMTP 账号密码 | `deploy/deploy.env`，部署时同步到服务器 `.env` | 否 |
+| 执行器内部接口令牌 `DISCUSS_WORKER_TOKEN` | 服务器 `.env` 与 `/etc/ai-sota-discuss.env`（部署时在服务器生成，不经过本机） | 否 |
+| 三家模型 CLI 的登录资料 | 服务器模型用户（默认 `aidg`）家目录 | 否 |
+| 议题讨论过程产物 | 服务器 `DISCUSS_DIR/debates/`；会话日志在调度器私有目录 | 否（部署只上传讨论组项目中已提交的规约与脚本，不含 `debates/`） |
+| GitHub Actions 部署凭据 | 仓库 Secrets：`DEPLOY_ENV`、`DEPLOY_SSH_KEY`、`DEPLOY_KNOWN_HOSTS` 等，见 §4.6 | 否 |
 
 **提交前检查**：`scripts/check-sensitive.mjs` 在每次 `git commit` 时自动运行（`npm install` 会通过 `prepare` 脚本设置 `core.hooksPath=.githooks`），推送前再对全部已跟踪文件检查一次。以下情况会拦截：
 
@@ -487,6 +649,7 @@ test/                  node:test 测试
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.7.8 | 2026-10-06 | 文档：架构图补充讨论执行器、模型会话、讨论组项目、SMTP 与 GitHub Actions，新增组件职责表、站点与执行器分工及定时维护说明；发布流程改为三种入口总览，新增议题从提交到上架的时序图；部署补充步骤流程、Caddy 重新加载、`deploy.sh` 选项与执行器相关的服务器文件；后台补充“议题”页；安全设计补充议题申请、执行器内部接口与执行器隔离；环境变量补充 `LOCAL_CONFIG`、`LOG_LEVEL`，新增执行器可调参数表；目录结构与敏感信息存放表补齐 |
 | v1.7.7 | 2026-10-04 | 无人值守 Bash 默认输入关闭、普通命令短超时与长任务显式超时；初稿/修订/研讨/终审分别设置时间预算，超时产物不直接标记完成并保留续做；关闭自动后台任务，精准补研讨启动命令长超时，其他疑似长任务缺超时时拒绝并提示补充；增加流式活动和进度，活动信息不含命令或正文，逐字事件不落盘，私有日志限制容量与保留期限；主进程退出后有限排空并回收残留进程，兼容 macOS 僵尸组长信号行为；超长心跳结构化缩减，增加真实 hook 兼容性自检 |
 | v1.7.6 | 2026-10-03 | 模型 CLI 安装与检查先进入模型用户家目录，修复 sudo 切换用户后仍在部署账号私有目录导致 Codex 安装失败的问题 |
 | v1.7.5 | 2026-10-03 | 执行器隔离加固：调度器从项目目录逐级以 `O_NOFOLLOW` 读写讨论目录，只接受普通文件，终稿只经描述符读取一次，会话日志移到调度器私有目录，模型无法借符号链接让调度器读出令牌，项目目录在启动时安全打开并固定描述符，安装与启动时拒绝可被模型替换的项目目录及祖先（模型拥有的祖先目录即使只读也视为可替换）；每次模型侧运行使用独立的委派 cgroup，结束后整组回收脱离会话的后台进程，未能确认清空时不采用产物、暂停领取议题，该阶段及其后各阶段在启动模型前即持久化为失效，重启后重新排队也必须重跑；启动器核对 cgroup 归属；新增 `/etc/ai-sota-discuss-agent.env` 为模型会话提供代理等变量；仅在组长未被回收时按进程组发信号；超时强杀失败时显式回收并记录日志；`CHECK_URL` 不再作为邮件链接地址，部署回显最终地址；部署时的讨论目录权限修正改以模型用户执行；访问码找回冲突提示再次找回。增加符号链接、FIFO、硬链接、后台进程回收与跨 UID 集成回归 |
