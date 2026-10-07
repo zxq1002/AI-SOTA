@@ -10,12 +10,14 @@
 #
 # 环境变量（由 deploy.sh 传入）：
 #   DISCUSS_USER  DISCUSS_DIR  DEPLOY_DIR  STAGE（上传文件所在目录）  AGENTS_UPDATE  FORCE_RESTART
+#   HOST_MODEL（讨论宿主会话的模型，写入执行器的 CLAUDE_HOST_MODEL；空则沿用 Claude Code 默认模型）
 set -euo pipefail
 
 : "${DISCUSS_USER:?}" "${DISCUSS_DIR:?}" "${DEPLOY_DIR:?}" "${STAGE:?}"
 AGENTS_UPDATE="${AGENTS_UPDATE:-true}"
 DISCUSS_WORKER_USER="${DISCUSS_WORKER_USER:-aidg-worker}"
 FORCE_RESTART="${FORCE_RESTART:-false}"
+HOST_MODEL="${HOST_MODEL:-}"
 WORKER_DIR=/opt/ai-sota-discuss
 ENV_FILE=/etc/ai-sota-discuss.env
 UNIT=/etc/systemd/system/ai-sota-discuss.service
@@ -33,6 +35,7 @@ die()  { printf '  ✗ %s\n' "$*" >&2; exit 1; }
 { [ -e /sys/fs/cgroup/cgroup.kill ] || compgen -G '/sys/fs/cgroup/*/cgroup.kill' >/dev/null; } \
   || die "内核不支持 cgroup.kill（需要 5.14 及以上），无法回收模型残留进程"
 [ "$DISCUSS_USER" != "$DISCUSS_WORKER_USER" ] || die "模型用户与调度器必须使用不同账号"
+[ -z "$HOST_MODEL" ] || [[ "$HOST_MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(\[[a-z0-9]{1,8}\])?$ ]] || die "非法的宿主模型名称"
 for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
   [[ "$u" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "非法用户名称"
 done
@@ -221,6 +224,12 @@ DISCUSS_AGENT_USER=$DISCUSS_USER
 WORKER_REQUIRE_UID_ISOLATION=1
 WORKER_ENV_FILE=$ENV_FILE
 EOF
+if [ -n "$HOST_MODEL" ]; then
+  echo "CLAUDE_HOST_MODEL=$HOST_MODEL" >> "$ENV_FILE.tmp"
+  ok "讨论宿主会话模型：$HOST_MODEL"
+else
+  warn "讨论宿主会话模型未固定（deploy.env 的 DISCUSS_HOST_MODEL 为空），沿用 Claude Code 默认模型"
+fi
 # systemd 以 root 读取令牌，再切换为调度器；模型进程运行在另一 UID 下。
 chown root:root "$ENV_FILE.tmp"
 chmod 600 "$ENV_FILE.tmp"

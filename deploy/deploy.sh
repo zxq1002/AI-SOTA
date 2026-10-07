@@ -68,7 +68,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$key" in
     DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|CF_WEB_ANALYTICS|ADMIN_USER) ;;
     SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM) ;;
-    DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_REPO_REF|DISCUSS_AGENTS_UPDATE|PUBLIC_URL) ;;
+    DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_REPO_REF|DISCUSS_AGENTS_UPDATE|DISCUSS_HOST_MODEL|PUBLIC_URL) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -114,6 +114,8 @@ DISCUSS_LOCK="$ROOT/discuss/discussion-group.lock"
 DISCUSS_PINNED=$(sed -n 's/^DISCUSSION_COMMIT=//p' "$DISCUSS_LOCK" 2>/dev/null | tail -1)
 DISCUSS_COMMIT="" DISCUSS_EXPORT=""
 DISCUSS_AGENTS_UPDATE="${DISCUSS_AGENTS_UPDATE:-true}"
+# 讨论宿主会话（主持与执笔）使用的模型；留空沿用 Claude Code 默认模型，默认模型可能随账号或 CLI 版本变化
+DISCUSS_HOST_MODEL="${DISCUSS_HOST_MODEL:-}"
 $SKIP_AGENTS && DISCUSS_AGENTS_UPDATE=false
 if [ "$DISCUSS_ENABLED" = "true" ]; then
   [[ "$DISCUSS_USER" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "DISCUSS_USER 须为合法的 Linux 用户名"
@@ -121,6 +123,8 @@ if [ "$DISCUSS_ENABLED" = "true" ]; then
   [ "$DISCUSS_USER" != "$DISCUSS_WORKER_USER" ] || die "模型用户与调度器必须使用不同账号"
   [ -n "$DISCUSS_DIR" ] || die "启用 DISCUSS_ENABLED 时须设置 DISCUSS_DIR（服务器上的讨论组项目目录）"
   [[ "$DISCUSS_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "DISCUSS_DIR 须为绝对路径，只能包含字母、数字和 . _ - /"
+  [ -z "$DISCUSS_HOST_MODEL" ] || [[ "$DISCUSS_HOST_MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(\[[a-z0-9]{1,8}\])?$ ]] \
+    || die "DISCUSS_HOST_MODEL 须为模型名称（如 claude-opus-5-5），只能包含字母、数字和 . _ : -"
 fi
 
 if [ "$DOMAIN" = ":80" ] || [ "${DOMAIN#http://}" != "$DOMAIN" ]; then
@@ -435,7 +439,7 @@ setup_discuss() {
   rcp "$ROOT/scripts/check-claude-hook.py" "$stage/check-claude-hook.py"
   rcp "$ROOT/deploy/agent-launch.sh" "$stage/agent-launch.sh"
   rcp "$ROOT/deploy/discuss-setup.sh" "$stage/discuss-setup.sh"
-  out=$(rsh "$SUDO env DISCUSS_USER='$DISCUSS_USER' DISCUSS_WORKER_USER='$DISCUSS_WORKER_USER' DISCUSS_DIR='$DISCUSS_DIR' DEPLOY_DIR='$DEPLOY_DIR' STAGE='$stage' AGENTS_UPDATE='$DISCUSS_AGENTS_UPDATE' FORCE_RESTART='$RESTART_WORKER' bash '$stage/discuss-setup.sh'" 2>&1) || { printf '%s\n' "$out"; rsh "rm -rf '$stage'" || true; warn "执行器部署失败"; return 0; }
+  out=$(rsh "$SUDO env DISCUSS_USER='$DISCUSS_USER' DISCUSS_WORKER_USER='$DISCUSS_WORKER_USER' DISCUSS_DIR='$DISCUSS_DIR' DEPLOY_DIR='$DEPLOY_DIR' STAGE='$stage' AGENTS_UPDATE='$DISCUSS_AGENTS_UPDATE' HOST_MODEL='$DISCUSS_HOST_MODEL' FORCE_RESTART='$RESTART_WORKER' bash '$stage/discuss-setup.sh'" 2>&1) || { printf '%s\n' "$out"; rsh "rm -rf '$stage'" || true; warn "执行器部署失败"; return 0; }
   rsh "rm -rf '$stage'" || true
   printf '%s\n' "$out" | grep -v '^NEED_LOGIN' || true
   local need
