@@ -265,15 +265,25 @@ class UnattendedExecution(unittest.TestCase):
         inp = self.guarded("cat report.md")["updatedInput"]
         self.assertEqual(inp["timeout"], 120000)
         self.assertFalse(inp["run_in_background"])
-        self.assertEqual(self.guarded("council", timeout=7200000)["updatedInput"]["timeout"], 7200000)
-        for extra in ({"timeout": 7200001}, {"timeout": 0}, {"timeout": "long"}, {"run_in_background": True}):
+        self.assertEqual(self.guarded("council", timeout=worker.BASH_MAX_TIMEOUT_MS)["updatedInput"]["timeout"], worker.BASH_MAX_TIMEOUT_MS)
+        for extra in ({"timeout": worker.BASH_MAX_TIMEOUT_MS + 1}, {"timeout": 0}, {"timeout": "long"}, {"run_in_background": True}):
             self.assertEqual(self.guarded("command", **extra)["permissionDecision"], "deny")
         self.assertEqual(self.guarded(inp["command"])["updatedInput"]["command"], inp["command"], "包装应幂等")
 
     def test_only_actual_council_launch_gets_long_default(self):
-        for command in ('/plugin/scripts/orchestrate.sh council "task"', 'bash "/plugin/scripts/orchestrate.sh" council --members codex,agy task', 'X=1 /plugin/scripts/orchestrate.sh council task'):
+        # 讨论组入口（含 --check）获得最长超时，且晚于入口自身的阶段上限合计 8100 秒
+        self.assertGreater(worker.BASH_MAX_TIMEOUT_MS, 8100 * 1000)
+        for command in ('scripts/council-run.sh --archive-dir debates/001-sota-x/runs/r1-1 "task" --goal review',
+                        'bash scripts/council-run.sh --check --archive-dir debates/001-sota-x/runs/r1-check-1',
+                        '"$DISCUSS_HOME/scripts/council-run.sh" "task"', 'X=1 ./scripts/council-run.sh "task"'):
             self.assertEqual(self.guarded(command)["updatedInput"]["timeout"], worker.BASH_MAX_TIMEOUT_MS)
             self.assertEqual(self.guarded(command, timeout=900000)["updatedInput"]["timeout"], 900000)
+        # 讨论组规约：直接调用插件 council 的结果不得作为通过依据，阶段内一律拒绝
+        for command in ('/plugin/scripts/orchestrate.sh council "task"', 'bash "/plugin/scripts/orchestrate.sh" council --members codex,agy task', 'X=1 /plugin/scripts/orchestrate.sh council task'):
+            for extra in ({}, {"timeout": 900000}):
+                denied = self.guarded(command, **extra)
+                self.assertEqual(denied["permissionDecision"], "deny")
+                self.assertIn("scripts/council-run.sh", denied["permissionDecisionReason"])
         for command in ('echo council', 'cat report.md', 'bash -c "printf done"'):
             self.assertEqual(self.guarded(command)["updatedInput"]["timeout"], worker.BASH_DEFAULT_TIMEOUT_MS)
         settings = json.loads(worker.stage_settings())
@@ -281,9 +291,9 @@ class UnattendedExecution(unittest.TestCase):
         self.assertNotIn("permissionDecision", self.guarded("printf ok"))
 
     def test_suspected_long_task_formats_require_explicit_timeout(self):
-        standard = '"$CLAUDE_PLUGIN_ROOT/scripts/orchestrate.sh" council task'
-        self.assertEqual(self.guarded(standard)["updatedInput"]["timeout"], 7200000)
         commands = (
+            'cd /data/x && scripts/council-run.sh "task"',
+            'scripts/council-run.sh "task" 2>&1 | tee council.log',
             'cd /data/x && "/plugin/scripts/orchestrate.sh" council task',
             '"/plugin/scripts/orchestrate.sh" council task 2>&1 | tee council.log',
             'timeout 6000 "/plugin/scripts/orchestrate.sh" council task',
@@ -302,11 +312,11 @@ class UnattendedExecution(unittest.TestCase):
                 self.assertEqual(denied["permissionDecision"], "deny")
                 self.assertNotIn("updatedInput", denied)
                 self.assertIn("毫秒", denied["permissionDecisionReason"])
-                self.assertIn("7200000", denied["permissionDecisionReason"])
+                self.assertIn(str(worker.BASH_MAX_TIMEOUT_MS), denied["permissionDecisionReason"])
                 accepted = self.guarded(command, timeout=600000)["updatedInput"]
                 self.assertEqual(accepted["timeout"], 600000)
                 self.assertIn(command, accepted["command"])
-                for value in (0, 7200001, None):
+                for value in (0, worker.BASH_MAX_TIMEOUT_MS + 1, None):
                     self.assertEqual(self.guarded(command, timeout=value)["permissionDecision"], "deny")
         self.assertEqual(self.guarded("printf done")["updatedInput"]["timeout"], 120000)
 

@@ -1,0 +1,332 @@
+"""执行器与讨论组项目（AI-Discussion-Group）的接口兼容测试：python3 -m unittest discuss/test_discussion_compat.py
+
+执行器依赖讨论组项目的三类接口：额度检查脚本的输出（含机器可读判定）、插件配置（部署时初始化全局配置的来源），
+以及发起 council 的入口 scripts/council-run.sh（参数、退出码与超时预算）。分两部分校验：
+
+1. 契约样本（始终运行）：discuss/fixtures/discussion-group/ 是在已验证版本（discuss/discussion-group.lock）上
+   用替身 CLI 运行真实预检脚本得到的输出，校验执行器对每种结果的处理：可以开始、有风险继续、等待额度、环境暂停。
+2. 真实脚本（设置 DISCUSSION_GROUP_DIR 时运行；部署时 deploy.sh 自动指向即将同步的讨论组版本）：
+   把该目录复制到临时目录，用替身 CLI 运行其 quota-preflight.sh 与 council-run.sh，校验相同场景得到相同处理，
+   并核对入口约定、超时预算与插件配置。不发起真实研讨，不消耗任何额度。
+
+升级讨论组版本后重新生成样本：python3 discuss/test_discussion_compat.py --regenerate <讨论组项目目录>
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+os.environ.setdefault("WORKER_STATE_DIR", tempfile.mkdtemp(prefix="worker-state-"))
+import worker  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures" / "discussion-group"
+LOCK = Path(__file__).parent / "discussion-group.lock"
+LIVE_DIR = os.environ.get("DISCUSSION_GROUP_DIR", "")
+
+# 执行器读取或依赖的讨论组项目文件
+REQUIRED_FILES = ("CLAUDE.md", "scripts/council-run.sh", "scripts/quota-preflight.sh",
+                  ".claude/settings.json", ".claude/octopus-providers.json")
+
+# ---------------------------------------------------------------------------
+# 替身：插件 dry-run（生成席位计划）与三家 CLI 的额度查询。正式运行一律拒绝，避免误发起真实研讨。
+# ---------------------------------------------------------------------------
+FAKE_ORCH = r'''import json, os, sys
+args = sys.argv[1:]
+if "--dry-run" not in args:
+    sys.exit(99)
+cfg = json.load(open(os.environ["OCTOPUS_PROVIDERS_CONFIG"], encoding="utf-8"))
+chair = cfg["providers"]["claude"]["default"]
+verifier = cfg.get("routing", {}).get("roles", {}).get("code-reviewer", chair)
+if verifier == "claude:opus":
+    verifier = cfg["providers"]["claude"].get("opus", chair)
+depth = [args[i + 1] for i, a in enumerate(args) if a == "--depth"][-1:] or ["standard"]
+print(json.dumps({"depth": depth[0], "council": [
+    {"seat": "chair", "persona": "strategy-analyst", "provider": "claude", "model": chair},
+    {"seat": "skeptic", "persona": "security-auditor", "provider": "codex", "model": os.environ["OCTOPUS_CODEX_MODEL"]},
+    {"seat": "advisor", "persona": "context-manager", "provider": "agy", "model": os.environ["OCTOPUS_AGY_MODEL"]},
+    {"seat": "verifier", "persona": "code-reviewer", "provider": "claude", "model": verifier},
+    {"seat": "chair", "persona": "research-synthesizer", "provider": "claude", "model": chair},
+]}))
+'''
+
+FAKE_CLI = r'''#!/usr/bin/env python3
+import json, os, sys
+name = os.path.basename(sys.argv[0])
+used = lambda key: float(os.environ.get("FAKE_" + key, "10"))
+if name == "claude":
+    if "/usage" not in sys.argv:
+        sys.exit(99)
+    text = ("Current session: %d%% used\nCurrent week (all models): %d%% used\n"
+            "Current week (Opus only): %d%% used\nCurrent week (Sonnet only): %d%% used\n"
+            % (used("CLAUDE_SESSION"), used("CLAUDE_WEEK"), used("OPUS"), used("SONNET")))
+    print(json.dumps({"num_turns": 0, "usage": {"input_tokens": 0, "output_tokens": 0}, "result": text}))
+elif name == "agy":
+    if "/usage" not in sys.argv:
+        sys.exit(99)
+    bucket = lambda pct: [{"window": "five_hour", "remaining_fraction": 1 - pct / 100}]
+    print(json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini", "buckets": bucket(used("GEMINI"))},
+        {"name": "Claude/GPT", "buckets": bucket(used("THIRD_PARTY"))}]}}}))
+else:
+    if "app-server" not in sys.argv:
+        sys.exit(99)
+    for line in sys.stdin:
+        req = json.loads(line)
+        if "id" not in req:
+            continue
+        if req["method"] == "initialize":
+            result = {}
+        elif req["method"] == "account/rateLimits/read":
+            result = {"rateLimits": {"primary": {"usedPercent": used("CODEX"), "windowDurationMins": 300}}, "ordinaryUsageAllowed": True}
+        else:
+            sys.exit(99)
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+'''
+
+# 场景：替身参数与插件配置变化 → 执行器应采取的处理
+#   proceed 直接开始；risk 记录风险后继续；quota 等待额度；env 环境暂停（需要管理员修复）
+SCENARIOS = {
+    "ok": ({}, None, "proceed"),
+    "quota-risk": ({"FAKE_OPUS": "85"}, None, "risk"),
+    "quota-blocked": ({"FAKE_OPUS": "99"}, None, "quota"),
+    # 全局插件配置缺失：部署时 discuss-setup.sh 会用项目副本初始化，修复前应暂停而不是等待额度
+    "plugin-global-missing": ({}, "missing-global", "env"),
+    # 用项目副本初始化全局配置（与 discuss-setup.sh 的做法一致）后应可开始
+    "plugin-global-seeded": ({}, "seeded-global", "proceed"),
+    # 项目副本缺少核验席路由：插件配置与席位计划都不符，属于配置问题
+    "plugin-verifier-route-missing": ({}, "drop-verifier-route", "env"),
+}
+
+
+def lock_commit():
+    return re.search(r"^DISCUSSION_COMMIT=([0-9a-f]{40})$", LOCK.read_text(encoding="utf-8"), re.M).group(1)
+
+
+def classify(code, stdout, verdict_raw):
+    """按执行器 run_preflight 的规则给出处理结论"""
+    verdict = worker.parse_preflight_verdict(verdict_raw) if verdict_raw is not None else None
+    parsed = worker.parse_preflight(stdout, verdict)
+    if code == 0:
+        return "proceed", parsed
+    if code == 5 or (verdict and verdict.get("incomplete")):
+        return "incomplete", parsed
+    if code == 1:
+        return "risk", parsed
+    if code == 2:
+        return ("env" if worker.env_blocked(parsed) else "quota"), parsed
+    return "env", parsed
+
+
+class Sandbox:
+    """讨论组项目的临时副本与替身环境"""
+
+    def __init__(self, src):
+        self.tmp = tempfile.TemporaryDirectory(prefix="discussion-compat-")
+        self.root = Path(self.tmp.name) / "project"
+        shutil.copytree(src, self.root, ignore=shutil.ignore_patterns(".git", "debates", "poster", "runs"))
+        base = Path(self.tmp.name)
+        (base / "bin").mkdir()
+        for name in ("claude", "codex", "agy"):
+            p = base / "bin" / name
+            p.write_text(FAKE_CLI, encoding="utf-8")
+            p.chmod(0o755)
+        (base / "orch.py").write_text(FAKE_ORCH, encoding="utf-8")
+        (base / "orch.sh").write_text(f'#!/usr/bin/env bash\nexec python3 "{base / "orch.py"}" "$@"\n', encoding="utf-8")
+        (base / "sessions").mkdir()
+        self.global_config = base / "global-providers.json"
+        self.base = base
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("QUOTA_", "COUNCIL_", "OCTOPUS_", "FAKE_")) and k not in ("CLAUDE_MODEL",)}
+        self.env.update(PATH=f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}", COUNCIL_ORCH=str(base / "orch.sh"),
+                        QUOTA_GLOBAL_CONFIG=str(self.global_config), CODEX_SESSIONS_DIR=str(base / "sessions"),
+                        QUOTA_CODEX_RPC_TIMEOUT="5", COUNCIL_DRYRUN_TIMEOUT="30", COUNCIL_PREFLIGHT_TIMEOUT="60")
+
+    def close(self):
+        self.tmp.cleanup()
+
+    def project_config(self):
+        return json.loads((self.root / ".claude/octopus-providers.json").read_text(encoding="utf-8"))
+
+    def prepare(self, config_change):
+        project = self.project_config()
+        if config_change == "drop-verifier-route":
+            project["routing"]["roles"].pop("code-reviewer", None)
+            (self.root / ".claude/octopus-providers.json").write_text(json.dumps(project), encoding="utf-8")
+        if config_change == "missing-global":
+            self.global_config.unlink(missing_ok=True)
+        elif config_change == "seeded-global":
+            shutil.copy2(self.root / ".claude/octopus-providers.json", self.global_config)
+        else:
+            # 模拟插件安装后生成的全局配置：不含项目的两项有意改动
+            g = self.project_config()
+            g["routing"]["roles"].pop("code-reviewer", None)
+            g["providers"]["claude"].pop("opus", None)
+            self.global_config.write_text(json.dumps(g), encoding="utf-8")
+
+    def preflight(self, scenario):
+        env_extra, config_change, _ = SCENARIOS[scenario]
+        self.prepare(config_change)
+        result = self.base / f"{scenario}.json"
+        result.unlink(missing_ok=True)
+        r = subprocess.run(["/bin/bash", str(self.root / "scripts/quota-preflight.sh"), "--no-probe"],
+                           env={**self.env, **env_extra, "QUOTA_RESULT_FILE": str(result)},
+                           capture_output=True, text=True, timeout=180)
+        stdout = r.stdout.replace(str(self.root), "<project>").replace(str(self.base), "<sandbox>")
+        raw = result.read_text(encoding="utf-8").replace(str(self.root), "<project>").replace(str(self.base), "<sandbox>") if result.exists() else None
+        return r.returncode, stdout, raw
+
+    def entry(self, *args):
+        return subprocess.run(["/bin/bash", str(self.root / "scripts/council-run.sh"), *args], env=self.env,
+                              capture_output=True, text=True, timeout=180)
+
+
+def regenerate(src):
+    FIXTURES.mkdir(parents=True, exist_ok=True)
+    head = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    box = Sandbox(src)
+    try:
+        for name in SCENARIOS:
+            code, stdout, raw = box.preflight(name)
+            (FIXTURES / f"{name}.json").write_text(json.dumps(
+                {"commit": head, "exit_code": code, "stdout": stdout, "result": json.loads(raw) if raw else None},
+                ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(f"{name}: 退出码 {code}")
+    finally:
+        box.close()
+    if head != lock_commit():
+        print(f"注意：样本来自 {head}，与 discussion-group.lock 中的 {lock_commit()} 不一致，确认后同步更新锁定文件")
+
+
+# ---------------------------------------------------------------------------
+# 1. 契约样本：始终运行
+# ---------------------------------------------------------------------------
+class RecordedContract(unittest.TestCase):
+    def load(self, name):
+        return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+
+    def test_fixtures_come_from_the_verified_version(self):
+        for name in SCENARIOS:
+            with self.subTest(name=name):
+                self.assertEqual(self.load(name)["commit"], lock_commit(), "样本须在锁定的已验证版本上重新生成")
+
+    def test_each_recorded_outcome_is_handled_as_expected(self):
+        for name, (_, _, expected) in SCENARIOS.items():
+            with self.subTest(name=name):
+                f = self.load(name)
+                raw = json.dumps(f["result"]) if f["result"] is not None else None
+                outcome, parsed = classify(f["exit_code"], f["stdout"], raw)
+                self.assertEqual(outcome, expected)
+                self.assertIsNotNone(parsed["levels"], "应读取机器可读判定，而不是回退到文本解析")
+                if expected == "env":
+                    # 环境问题不会随额度重置恢复，不能显示为等待额度
+                    self.assertIsNone(worker.preflight_resume_at(parsed))
+                    self.assertIn("检查未通过", worker.blocked_reason(parsed))
+                if expected == "quota":
+                    self.assertIn("Claude 额度不可用", worker.blocked_reason(parsed))
+
+    def test_verdict_keys_the_worker_relies_on(self):
+        result = self.load("ok")["result"]
+        for key in worker.PREFLIGHT_LEVEL_KEYS + ("details",):
+            self.assertIn(key, result)
+        self.assertTrue({"Claude", "Codex", "Antigravity", "插件配置", "席位配置"} <= set(result["details"]))
+
+    def test_incomplete_preflight_waits_instead_of_continuing(self):
+        # 讨论组约定：预检超时或中断时退出 5，result.json 为独立状态对象，不含额度等级
+        raw = json.dumps({"status": "timeout", "exit_code": 5, "stage": "claude-query", "reason": "总预算耗尽"})
+        outcome, _ = classify(5, "额度预检超时（阶段：claude-query）：总预算耗尽\n结论：预检未完成，额度未判定，拒绝启动\n", raw)
+        self.assertEqual(outcome, "incomplete")
+
+    def test_untrusted_verdict_is_validated(self):
+        for raw in ("[]", "{}", '{"quota_level": 3, "config_level": 0, "seat_level": 0, "overall": 3}',
+                    '{"quota_level": "2", "config_level": 0, "seat_level": 0, "overall": 2}', "not json"):
+            self.assertIsNone(worker.parse_preflight_verdict(raw), raw)
+
+    def test_prompts_use_the_entry_contract(self):
+        old = worker.HOME
+        worker.HOME = Path("/srv/discussion")
+        try:
+            prompts = {stage: worker.build_prompt(worker.HOME / "debates" / "001-sota-x", stage) for stage in ("r1", "r2", "r3", "r4")}
+        finally:
+            worker.HOME = old
+        for stage, prompt in prompts.items():
+            with self.subTest(stage=stage):
+                self.assertIn("scripts/council-run.sh --check", prompt)
+                self.assertIn("--archive-dir debates/001-sota-x/runs/", prompt)
+                self.assertIn('"quota_blocked": true', prompt)
+                self.assertNotRegex(prompt, r"先\s*--dry-run|使用 --dry-run")
+        # 提示词中的入口命令会被 hook 识别为长任务；直接调用插件 council 被拒绝
+        self.assertEqual(worker.council_command('scripts/council-run.sh --archive-dir debates/001-sota-x/runs/r1-1 "议题" --goal review'), "entry")
+        self.assertEqual(worker.council_command("scripts/council-run.sh --check --archive-dir debates/001-sota-x/runs/r1-check-1"), "entry")
+        self.assertEqual(worker.council_command('"$P/scripts/orchestrate.sh" council "议题"'), "direct")
+
+
+# ---------------------------------------------------------------------------
+# 2. 真实脚本：DISCUSSION_GROUP_DIR 指向讨论组项目时运行
+# ---------------------------------------------------------------------------
+@unittest.skipUnless(LIVE_DIR, "未设置 DISCUSSION_GROUP_DIR，跳过对讨论组真实脚本的兼容测试")
+class LiveDiscussionGroup(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        missing = [f for f in REQUIRED_FILES if not (Path(LIVE_DIR) / f).is_file()]
+        if missing:
+            raise AssertionError(f"讨论组项目缺少执行器依赖的文件：{', '.join(missing)}")
+        cls.box = Sandbox(LIVE_DIR)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.box.close()
+
+    def test_preflight_outcomes_match_the_contract(self):
+        for name, (_, _, expected) in SCENARIOS.items():
+            with self.subTest(name=name):
+                code, stdout, raw = self.box.preflight(name)
+                self.assertIsNotNone(raw, f"预检未写出机器可读判定（退出码 {code}）：{stdout[-500:]}")
+                outcome, parsed = classify(code, stdout, raw)
+                self.assertEqual(outcome, expected, stdout[-800:])
+                self.assertIsNotNone(parsed["levels"])
+                # 检查项名称与样本一致：名称变化会影响后台展示与环境/额度的区分
+                recorded = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))["result"]
+                self.assertEqual(set(json.loads(raw)["details"]), set(recorded["details"]), "检查项变化，请核对执行器并重新生成样本")
+
+    def test_entry_check_and_rejected_flags(self):
+        self.box.prepare(None)
+        r = self.box.entry("--check", "--archive-dir", str(self.box.base / "runs" / "check-1"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # 提示词告知主持人入口拒绝这些写法；入口行为变化时提示词须同步
+        for flag in ("--dry-run", "--depth=standard"):
+            with self.subTest(flag=flag):
+                self.assertEqual(self.box.entry(flag, "--archive-dir", str(self.box.base / "runs" / f"x{flag}")).returncode, 3)
+
+    def test_entry_exit_codes_and_time_budget(self):
+        header = (Path(LIVE_DIR) / "scripts/council-run.sh").read_text(encoding="utf-8")
+        codes = dict(re.findall(r"^#\s+([0-5])\s+(\S.*)$", header, re.M))
+        self.assertEqual(set(codes), {"0", "1", "2", "3", "4", "5"})
+        self.assertIn("额度不建议开始", codes["2"])
+        self.assertIn("超时", codes["5"])
+        # 入口各阶段默认上限之和须早于 Bash 工具的最长超时与研讨阶段预算，入口才能先写出归档与退出码 5
+        env_sh = (Path(LIVE_DIR) / "scripts/lib/council-env.sh").read_text(encoding="utf-8") + header
+        budget = sum(int(re.search(rf"\$\{{{k}:-(\d+)\}}", env_sh).group(1))
+                     for k in ("COUNCIL_DRYRUN_TIMEOUT", "COUNCIL_PREFLIGHT_TIMEOUT", "COUNCIL_RUN_TIMEOUT"))
+        self.assertLess(budget * 1000, worker.BASH_MAX_TIMEOUT_MS)
+        self.assertLess(budget, worker.STAGE_TIMEOUTS["council"])
+
+    def test_plugin_config_seed_source(self):
+        # discuss-setup.sh 在全局插件配置缺失时用项目副本初始化：副本须是含 providers 与 routing 的 JSON
+        cfg = json.loads((Path(LIVE_DIR) / ".claude/octopus-providers.json").read_text(encoding="utf-8"))
+        self.assertIsInstance(cfg.get("providers"), dict)
+        self.assertIsInstance(cfg.get("routing", {}).get("roles"), dict)
+        setup = (Path(__file__).parent.parent / "deploy/discuss-setup.sh").read_text(encoding="utf-8")
+        self.assertIn('"$DISCUSS_DIR/.claude/octopus-providers.json"', setup)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--regenerate":
+        regenerate(sys.argv[2])
+    else:
+        unittest.main()

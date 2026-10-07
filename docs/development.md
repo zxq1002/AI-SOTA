@@ -1,6 +1,6 @@
 # 本地开发
 
-> 版本 v1.8.3 · 更新日期 2026-10-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.9.0 · 更新日期 2026-10-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
 
@@ -12,7 +12,9 @@ ADMIN_PASSWORD=dev-password SESSION_SECRET=dev PUBLISH_TOKEN=dev-token npm run d
 # 前台 http://localhost:3000，后台 http://localhost:3000/admin
 # 预览议题流程：加 MAIL_DEV_LOG=1 PUBLIC_URL=http://localhost:3000，邮件（含验证码与访问码）打印到控制台，无需配置 SMTP（生产环境忽略 MAIL_DEV_LOG）
 npm test                         # 元数据与标签、脱敏规则、渲染安全、发布与权限流程、报告类型、关联分组与分页、备份保留策略、
-                                 # 议题流程与执行器（需要 python3：单元测试 + 用假 claude 命令与假额度检查脚本走完全部阶段）
+                                 # 议题流程与执行器（需要 python3：单元测试 + 用假 claude 命令与假额度检查脚本走完全部阶段）、
+                                 # 与讨论组项目的接口兼容（契约样本）
+DISCUSSION_GROUP_DIR=../AI-Discussion-Group npm test   # 另对讨论组真实脚本运行兼容测试（替身 CLI，不消耗额度）
 # UID 隔离集成测试（一次性 Ubuntu 容器，仓库只读，使用假令牌和假 CLI；不启动真实 systemd）
 # 需要可写的 cgroup v2，用于模拟 systemd 的 cgroup 委派与整组回收
 # docker run --rm --privileged --cgroupns=private -v "$PWD:/repo:ro" ubuntu:24.04 bash -c \
@@ -52,7 +54,8 @@ src/
     mark.js              标志与刻度盘 SVG；cat-icons.js 报告类型图标
 public/                  样式（css/）、前端脚本（js/）、标志、字体（fonts/）；vendor/ 为构建时拷贝的 mermaid
 cli/                     本地发布命令 publish.sh / publish.mjs（零依赖）
-discuss/                 讨论组执行器 worker.py（Python 3 标准库）及其单元测试 test_worker.py
+discuss/                 讨论组执行器 worker.py（Python 3 标准库）及其单元测试 test_worker.py；
+                         discussion-group.lock 固定已验证的讨论组提交，test_discussion_compat.py 与 fixtures/ 为接口兼容测试
 deploy/                  deploy.sh、discuss-setup.sh（执行器安装）、agent-launch.sh（模型身份启动器）、docker-compose.yml、配置模板
 scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（提交前检查）、check-public-url.mjs（部署时校验 PUBLIC_URL）、
                          check-claude-hook.py（Claude Code hook 真实兼容性自检）

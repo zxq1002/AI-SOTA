@@ -188,6 +188,10 @@ install -d -o root -g root -m 755 "$WORKER_DIR"
 install -o root -g root -m 644 "$STAGE/worker.py" "$WORKER_DIR/worker.py"
 install -o root -g root -m 644 "$STAGE/check-claude-hook.py" "$WORKER_DIR/check-claude-hook.py"
 install -o root -g root -m 755 "$STAGE/agent-launch.sh" "$WORKER_DIR/agent-launch.sh"
+# 部署记录的讨论组项目版本：执行器随心跳上报，并写入每个议题的后台动态；本次未同步讨论组项目时保留原记录
+if [ -f "$STAGE/discussion-group.json" ]; then
+  install -o root -g root -m 644 "$STAGE/discussion-group.json" "$WORKER_DIR/discussion-group.json"
+fi
 # 模型侧附加环境（代理、模型接口地址等）：首次部署创建空文件，之后保留管理员的修改；模型用户可读，不得写入令牌
 if [ ! -f "$AGENT_ENV" ]; then
   cat > "$AGENT_ENV" <<'EOF'

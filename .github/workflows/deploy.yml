@@ -7,6 +7,7 @@
 #   DISCUSS_REPO       可选，讨论组项目仓库（所有者/仓库名）
 #   DISCUSS_REPO_KEY   可选，讨论组项目仓库的只读部署私钥（Deploy keys）；与 DISCUSS_REPO 同时设置时同步讨论组规约到服务器，
 #                      不设置则沿用服务器上的现有副本（仅在 DEPLOY_ENV 中 DISCUSS_ENABLED=true 时有意义）
+# 讨论组项目默认检出 discuss/discussion-group.lock 中固定的已验证提交；discuss_ref 可指定其他版本（视为未验证，必须运行测试）
 name: deploy
 
 on:
@@ -24,6 +25,10 @@ on:
         description: 执行器正在讨论时也立即重启（当前阶段从头重做）
         type: boolean
         default: false
+      discuss_ref:
+        description: 讨论组项目的提交或标签（留空使用已验证版本；其他版本视为未验证）
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -45,11 +50,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: 确定讨论组项目版本
+        id: discuss
+        if: env.HAS_DISCUSS_KEY == 'true'
+        env:
+          DISCUSS_REF_INPUT: ${{ inputs.discuss_ref }}
+        run: |
+          pinned=$(sed -n 's/^DISCUSSION_COMMIT=//p' discuss/discussion-group.lock | tail -1)
+          ref=$(printf '%s' "$DISCUSS_REF_INPUT" | tr -cd 'A-Za-z0-9._/-')
+          echo "ref=${ref:-$pinned}" >> "$GITHUB_OUTPUT"
+
       - name: 检出讨论组项目
         if: env.HAS_DISCUSS_KEY == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ secrets.DISCUSS_REPO }}
+          ref: ${{ steps.discuss.outputs.ref }}
           ssh-key: ${{ secrets.DISCUSS_REPO_KEY }}
           path: _discuss/repo
           persist-credentials: false
@@ -91,7 +107,8 @@ jobs:
           [ "$SKIP_TESTS" = "true" ] && args+=(--skip-tests)
           [ "$SKIP_AGENTS" = "true" ] && args+=(--skip-agents)
           [ "$RESTART_WORKER" = "true" ] && args+=(--restart-worker)
-          [ "$HAS_DISCUSS_KEY" = "true" ] && args+=(--discuss-repo "$GITHUB_WORKSPACE/_discuss/repo")
+          # 检出的就是要部署的讨论组版本；deploy.sh 据锁定文件判断是否为已验证版本
+          [ "$HAS_DISCUSS_KEY" = "true" ] && args+=(--discuss-repo "$GITHUB_WORKSPACE/_discuss/repo" --discuss-ref "$(git -C _discuss/repo rev-parse HEAD)")
           ./deploy/deploy.sh "${args[@]}"
 
       - name: 清理凭据

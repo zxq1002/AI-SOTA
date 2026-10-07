@@ -25,6 +25,12 @@ test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装
   assert.equal(r.status, 0, r.stderr);
 });
 
+// 与讨论组项目的接口兼容：契约样本始终运行；设置 DISCUSSION_GROUP_DIR（部署时自动设置）时另对真实脚本运行
+test('执行器与讨论组项目的接口兼容（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
+  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_discussion_compat.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'compat-state') } });
+  assert.equal(r.status, 0, r.stderr);
+});
+
 // 假 claude：按提示词中的阶段结果路径写出阶段结果；FAKE_FAIL_STAGE 指定的阶段不写结果（模拟失败）
 const FAKE_CLAUDE = `#!/usr/bin/env python3
 import json, os, re, sys, time
@@ -47,6 +53,14 @@ if stage == os.environ.get("FAKE_ACTIVITY_STAGE"):
     print(json.dumps({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool1","content":"SECRET_BODY"}]}}), flush=True)
 if stage == os.environ.get("FAKE_FAIL_STAGE"):
     print(json.dumps({"type": "result", "is_error": False, "result": "未完成"})); sys.exit(0)
+# 讨论组入口退出 2（额度不建议开始）：主持人按约定写 quota_blocked；只在该阶段第一次尝试时发生
+marker = os.path.join(d, "sota", "quota-blocked-once")
+if stage == os.environ.get("FAKE_QUOTA_BLOCKED_STAGE") and not os.path.exists(marker):
+    os.makedirs(os.path.join(d, "sota", "stages"), exist_ok=True)
+    open(marker, "w").write("1")
+    json.dump({"stage": stage, "status": "failed", "quota_blocked": True, "summary": "额度不足",
+               "notes": "council-run.sh 退出码 2：额度不建议开始"}, open(os.path.join(d, "sota", "stages", stage + ".json"), "w"), ensure_ascii=False)
+    print(json.dumps({"type": "result", "is_error": False, "result": "ok"})); sys.exit(0)
 res = {"stage": stage, "status": "done", "summary": f"{stage} 阶段完成"}
 if stage in ("draft", "rev2", "rev3"):
     os.makedirs(os.path.join(d, "report"), exist_ok=True)
@@ -244,6 +258,41 @@ exit 0
   assert.equal(errs[0].internal, 1);
   assert.match(errs[0].message, /插件配置 检查未通过（无法读取项目专用配置/);
   assert.ok(!s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND message LIKE '%额度不可用%'", { id: s.topicId }));
+});
+
+test('端到端：额度检查未完成时等待重查，入口额度不足时等待后重做本阶段，并记录讨论组项目版本', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('preflight-incomplete');
+  // 假的检查脚本：第 1 次按讨论组约定写出超时状态对象并退出 5，之后写出可以开始的判定
+  mkdirSync(join(s.discussHome, 'scripts'), { recursive: true });
+  const counter = join(s.home, 'preflight-count');
+  writeFileSync(join(s.discussHome, 'scripts', 'quota-preflight.sh'), `#!/usr/bin/env bash
+n=$(cat "${counter}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "${counter}"
+if [ "$n" -eq 1 ]; then
+  printf '{"status":"timeout","exit_code":5,"stage":"claude-query","reason":"总预算耗尽"}' > "$QUOTA_RESULT_FILE"
+  printf '额度预检超时（阶段：claude-query）：总预算耗尽\n结论：预检未完成，额度未判定，拒绝启动\n'
+  exit 5
+fi
+printf '{"quota_level":0,"config_level":0,"seat_level":0,"overall":0,"details":{"Claude":{"level":0,"lines":["额度正常"]}}}' > "$QUOTA_RESULT_FILE"
+printf 'Claude：✅ 可用\n\n结论：可以开始\n'
+exit 0
+`);
+  const versionFile = join(s.home, 'discussion-group.json');
+  const commit = 'a'.repeat(40);
+  writeFileSync(versionFile, JSON.stringify({ repo: 'zxq1002/AI-Discussion-Group', commit, pinned: commit, verified: true, ref: 'lock', deployed_at: '2026-10-07T00:00:00Z' }));
+  const w = startWorker(s, { PREFLIGHT_RECHECK_MIN: '0.01', WORKER_HEARTBEAT_SEC: '1', FAKE_QUOTA_BLOCKED_STAGE: 'r1', DISCUSSION_VERSION_FILE: versionFile });
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }));
+  assert.ok(done, w.output());
+  const waits = s.db.all("SELECT * FROM topic_events WHERE topic_id = :id AND kind = 'wait' ORDER BY id", { id: s.topicId });
+  assert.equal(waits[0].message, '额度检查未完成，稍后重新检查。', '预检未完成时等待，不按“有风险”继续');
+  assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '讨论组额度检查未完成：总预算耗尽%'", { id: s.topicId }));
+  // 入口额度不足：等待后重做第 1 轮研讨，不计入失败次数
+  assert.ok(waits.some((e) => /模型额度耗尽，阶段中断/.test(e.message) && e.stage === 'r1'), waits.map((e) => e.message).join('\n'));
+  assert.equal(readFileSync(s.log, 'utf8').trim().split('\n').filter((x) => x === 'r1').length, 2);
+  // 机器可读判定写入讨论目录；讨论组项目版本写入后台动态并随心跳上报
+  assert.ok(existsSync(join(s.discussHome, done.workdir, 'sota', 'preflight.json')));
+  assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message = :m", { id: s.topicId, m: `讨论组项目版本：${commit.slice(0, 12)}（已验证版本）` }));
+  const hb = await waitFor(() => { const v = s.db.getMeta('worker_status'); return v && JSON.parse(v).discussion ? JSON.parse(v) : null; });
+  assert.deepEqual({ commit: hb.discussion.commit, verified: hb.discussion.verified }, { commit, verified: true });
 });
 
 test('端到端：终审未通过或缺少 passed，均中断而不完成', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {

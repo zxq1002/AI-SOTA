@@ -17,6 +17,8 @@
 #   --skip-agents          跳过讨论组 CLI（Claude Code、Codex、Antigravity、claude-octopus）的安装与升级检查
 #   --restart-worker       执行器正在讨论时也立即重启它（当前阶段会从头重做）
 #   --discuss-repo <目录>  讨论组项目目录，优先于 deploy.env 中的 DISCUSS_REPO_DIR
+#   --discuss-ref <提交>   同步讨论组项目的指定提交或标签，优先于 DISCUSS_REPO_REF；默认为 discuss/discussion-group.lock
+#                          中固定的已验证提交。指定其他版本时视为未验证，不能与 --skip-tests 同用
 #   --yes                  不询问确认
 set -euo pipefail
 
@@ -28,6 +30,7 @@ ASSUME_YES=false
 SKIP_AGENTS=false
 RESTART_WORKER=false
 DISCUSS_REPO_ARG=""
+DISCUSS_REF_ARG=""
 IMAGE=ai-report-site
 CADDY_IMAGE=caddy:2.11.4-alpine
 KEEP_IMAGES=3
@@ -39,8 +42,9 @@ while [ $# -gt 0 ]; do
     --skip-agents) SKIP_AGENTS=true; shift ;;
     --restart-worker) RESTART_WORKER=true; shift ;;
     --discuss-repo) DISCUSS_REPO_ARG="$2"; shift 2 ;;
+    --discuss-ref) DISCUSS_REF_ARG="$2"; shift 2 ;;
     --yes|-y) ASSUME_YES=true; shift ;;
-    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     deploy|rollback|backup|status|logs|reset-password|cert|worker) CMD="$1"; shift ;;
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
@@ -64,7 +68,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$key" in
     DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|CF_WEB_ANALYTICS|ADMIN_USER) ;;
     SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM) ;;
-    DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_AGENTS_UPDATE|PUBLIC_URL) ;;
+    DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_REPO_REF|DISCUSS_AGENTS_UPDATE|PUBLIC_URL) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -104,6 +108,11 @@ DISCUSS_WORKER_USER="${DISCUSS_WORKER_USER:-aidg-worker}"
 DISCUSS_REPO_DIR="${DISCUSS_REPO_ARG:-${DISCUSS_REPO_DIR:-}}"
 DISCUSS_REPO_DIR="${DISCUSS_REPO_DIR/#\~/$HOME}"
 case "$DISCUSS_REPO_DIR" in ''|/*) ;; *) DISCUSS_REPO_DIR="$ROOT/$DISCUSS_REPO_DIR" ;; esac
+DISCUSS_REPO_REF="${DISCUSS_REF_ARG:-${DISCUSS_REPO_REF:-}}"
+# 已验证的讨论组项目版本（AI-SOTA 仓库内固定）
+DISCUSS_LOCK="$ROOT/discuss/discussion-group.lock"
+DISCUSS_PINNED=$(sed -n 's/^DISCUSSION_COMMIT=//p' "$DISCUSS_LOCK" 2>/dev/null | tail -1)
+DISCUSS_COMMIT="" DISCUSS_EXPORT=""
 DISCUSS_AGENTS_UPDATE="${DISCUSS_AGENTS_UPDATE:-true}"
 $SKIP_AGENTS && DISCUSS_AGENTS_UPDATE=false
 if [ "$DISCUSS_ENABLED" = "true" ]; then
@@ -368,21 +377,55 @@ cmd_rollback() {
   rsh "echo '$prev' >> '$DEPLOY_DIR/releases'"
 }
 
+# 讨论组项目只接受仓库根目录（含 CLAUDE.md），避免误把其他仓库同步上去
+discuss_repo_ok() {
+  [ -n "$DISCUSS_REPO_DIR" ] && [ -f "$DISCUSS_REPO_DIR/CLAUDE.md" ] && git -C "$DISCUSS_REPO_DIR" rev-parse --git-dir >/dev/null 2>&1 \
+    && [ "$(git -C "$DISCUSS_REPO_DIR" rev-parse --show-toplevel)" = "$(cd "$DISCUSS_REPO_DIR" && pwd -P)" ]
+}
+
+# 讨论组项目内容：只取规约、配置与脚本，不含 debates/（历史讨论产物）与 poster/
+discuss_archive() { git -C "$DISCUSS_REPO_DIR" archive --format=tar "$DISCUSS_COMMIT" -- . ':(exclude)debates' ':(exclude)poster'; }
+
+# 确定要同步的讨论组项目提交（默认为已验证版本），并导出到临时目录供兼容测试使用；须在本地测试之前完成
+prepare_discuss_repo() {
+  [ "$DISCUSS_ENABLED" = "true" ] && discuss_repo_ok || return 0
+  [[ "$DISCUSS_PINNED" =~ ^[0-9a-f]{40}$ ]] || die "discuss/discussion-group.lock 中缺少有效的 DISCUSSION_COMMIT"
+  local ref="${DISCUSS_REPO_REF:-$DISCUSS_PINNED}"
+  DISCUSS_COMMIT=$(git -C "$DISCUSS_REPO_DIR" rev-parse --verify -q "${ref}^{commit}") \
+    || die "讨论组仓库 ${DISCUSS_REPO_DIR} 中没有提交 ${ref}，请先在该仓库执行 git fetch"
+  if [ "$DISCUSS_COMMIT" = "$DISCUSS_PINNED" ]; then
+    ok "讨论组项目使用已验证版本 ${DISCUSS_COMMIT:0:12}"
+  else
+    $SKIP_TESTS && die "讨论组项目 ${DISCUSS_COMMIT:0:12} 不是已验证版本（${DISCUSS_PINNED:0:12}），部署前必须运行兼容测试，不能使用 --skip-tests"
+    warn "讨论组项目使用未验证版本 ${DISCUSS_COMMIT:0:12}（已验证版本 ${DISCUSS_PINNED:0:12}），将针对该版本运行兼容测试"
+  fi
+  local head
+  head=$(git -C "$DISCUSS_REPO_DIR" rev-parse HEAD 2>/dev/null || true)
+  [ "$head" = "$DISCUSS_COMMIT" ] || warn "讨论组仓库当前检出为 ${head:0:12}，同步的是提交 ${DISCUSS_COMMIT:0:12}（不含工作区修改）"
+  DISCUSS_EXPORT=$(mktemp -d)
+  trap 'rm -rf "$DISCUSS_EXPORT"' EXIT
+  discuss_archive | tar -xf - -C "$DISCUSS_EXPORT" || die "导出讨论组项目失败"
+}
+
 # 讨论组执行器：上传讨论组项目、执行器与安装脚本，在服务器上以 root 运行 discuss-setup.sh
 setup_discuss() {
   step "讨论组执行器（用户 ${DISCUSS_USER}，目录 ${DISCUSS_DIR}）"
   if [ "$(rsh id -u)" != "0" ] && [ -z "$SUDO" ]; then warn "需要 root 或免密 sudo，跳过执行器部署"; return 0; fi
   local stage="$DEPLOY_DIR/.discuss-upload" out
   rsh "rm -rf '$stage' && mkdir -p '$stage' && chmod 755 '$stage'"
-  # 只上传规约、配置与脚本，不上传 debates/（历史讨论产物）与 poster/
-  # 只接受讨论组项目的仓库根目录（含 CLAUDE.md），避免误把其他仓库同步上去
-  if [ -n "$DISCUSS_REPO_DIR" ] && [ -f "$DISCUSS_REPO_DIR/CLAUDE.md" ] && git -C "$DISCUSS_REPO_DIR" rev-parse --git-dir >/dev/null 2>&1 \
-     && [ "$(git -C "$DISCUSS_REPO_DIR" rev-parse --show-toplevel)" = "$(cd "$DISCUSS_REPO_DIR" && pwd -P)" ]; then
-    git -C "$DISCUSS_REPO_DIR" archive --format=tar HEAD -- . ':(exclude)debates' ':(exclude)poster' | gzip | rsh "cat > '$stage/repo.tar.gz'"
-    ok "讨论组项目 $(git -C "$DISCUSS_REPO_DIR" rev-parse --short HEAD)（${DISCUSS_REPO_DIR}）"
-    if [ -n "$(git -C "$DISCUSS_REPO_DIR" status --porcelain -- . ':(exclude)debates' ':(exclude)poster' 2>/dev/null)" ]; then
-      warn "讨论组项目有未提交的修改，只同步已提交的内容"
-    fi
+  if [ -n "$DISCUSS_COMMIT" ]; then
+    discuss_archive | gzip | rsh "cat > '$stage/repo.tar.gz'"
+    # 记录实际同步的版本：执行器随心跳上报，并在每个议题开始时写入后台动态
+    local verified=false vfile
+    [ "$DISCUSS_COMMIT" = "$DISCUSS_PINNED" ] && verified=true
+    vfile=$(mktemp)
+    printf '{"repo":"%s","commit":"%s","pinned":"%s","verified":%s,"ref":"%s","deployed_at":"%s"}\n' \
+      "$(sed -n 's/^DISCUSSION_REPO=//p' "$DISCUSS_LOCK" | tail -1)" "$DISCUSS_COMMIT" "$DISCUSS_PINNED" "$verified" \
+      "$(printf '%s' "${DISCUSS_REPO_REF:-lock}" | tr -cd 'A-Za-z0-9._/-' | cut -c1-80)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$vfile"
+    rcp "$vfile" "$stage/discussion-group.json"
+    rm -f "$vfile"
+    if $verified; then ok "讨论组项目 ${DISCUSS_COMMIT:0:12}（已验证版本，${DISCUSS_REPO_DIR}）"
+    else warn "讨论组项目 ${DISCUSS_COMMIT:0:12}（未验证版本，已验证版本为 ${DISCUSS_PINNED:0:12}）"; fi
   else
     warn "未指定或找不到讨论组项目${DISCUSS_REPO_DIR:+ ${DISCUSS_REPO_DIR}}（用 DISCUSS_REPO_DIR 或 --discuss-repo 指定仓库根目录），沿用服务器上的现有副本"
   fi
@@ -409,6 +452,9 @@ cmd_worker() {
   detect_remote
   step "讨论组执行器"
   rsh "systemctl is-active ai-sota-discuss 2>/dev/null; systemctl show ai-sota-discuss -p ActiveEnterTimestamp --value 2>/dev/null" | sed 's/^/  /' || true
+  step "讨论组项目版本"
+  rsh "cat /opt/ai-sota-discuss/discussion-group.json 2>/dev/null" | sed 's/^/  /' || warn "未记录（部署时未同步讨论组项目）"
+  printf '  已验证版本：%s\n' "${DISCUSS_PINNED:-未知}"
   step "最近日志"
   rsh "$SUDO journalctl -u ai-sota-discuss -n 60 --no-pager 2>/dev/null || journalctl -u ai-sota-discuss -n 60 --no-pager" || true
 }
@@ -453,7 +499,8 @@ cmd_deploy() {
 
   if ! $SKIP_TESTS; then
     step "运行本地测试"
-    (cd "$ROOT" && npm test >/tmp/ai-report-site-test.log 2>&1) || { tail -30 /tmp/ai-report-site-test.log; die "测试未通过，已中止部署（跳过测试可加 --skip-tests）"; }
+    # 同步讨论组项目时，兼容测试针对即将部署的讨论组版本运行（DISCUSSION_GROUP_DIR）
+    (cd "$ROOT" && DISCUSSION_GROUP_DIR="$DISCUSS_EXPORT" npm test >/tmp/ai-report-site-test.log 2>&1) || { tail -30 /tmp/ai-report-site-test.log; die "测试未通过，已中止部署（跳过测试可加 --skip-tests）"; }
     ok "$(grep -E '^ℹ pass' /tmp/ai-report-site-test.log | sed 's/ℹ //')"
   fi
 
@@ -627,7 +674,8 @@ EOF
 }
 
 case "$CMD" in
-  deploy) cmd_deploy ;;
+  # 先在本机确定讨论组项目版本（失败时不触碰服务器），再部署
+  deploy) prepare_discuss_repo; cmd_deploy ;;
   rollback) cmd_rollback ;;
   backup) cmd_backup ;;
   status) cmd_status ;;

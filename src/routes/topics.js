@@ -425,6 +425,13 @@ export function createTopicRoutes(d) {
               name: String(t?.name || '').slice(0, 40), started_at: String(t?.started_at || '').slice(0, 40), elapsed_sec: Number(t?.elapsed_sec) || 0,
             })) : [],
           } : null,
+          // 部署记录的讨论组项目版本（commit 为 40 位十六进制，verified 表示与 AI-SOTA 固定的已验证版本一致）
+          discussion: b.discussion && typeof b.discussion === 'object' ? {
+            commit: /^[0-9a-f]{40}$/.test(String(b.discussion.commit || '')) ? b.discussion.commit : '',
+            pinned: /^[0-9a-f]{40}$/.test(String(b.discussion.pinned || '')) ? b.discussion.pinned : '',
+            verified: b.discussion.verified === true,
+            ref: String(b.discussion.ref || '').slice(0, 80), deployed_at: String(b.discussion.deployed_at || '').slice(0, 40),
+          } : null,
         };
         // 先丢弃次要诊断字段，保留核心状态与活动；不能截断 JSON 字符串。
         for (const field of ['preflight', 'agents']) {
