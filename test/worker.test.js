@@ -20,6 +20,12 @@ after(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
+// 指定 DISCUSSION_GROUP_DIR 即作为部署门槛（deploy.sh 自动设置）：执行器与兼容测试都依赖 python3，缺少时必须失败而不是跳过
+const deployGate = !!process.env.DISCUSSION_GROUP_DIR;
+test('部署门槛：指定讨论组目录时必须具备 python3', { skip: !deployGate && '未指定 DISCUSSION_GROUP_DIR' }, () => {
+  assert.ok(hasPython, '已指定 DISCUSSION_GROUP_DIR，但找不到可用的 python3：执行器测试与兼容测试无法运行，不能作为部署依据');
+});
+
 test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
   const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
   assert.equal(r.status, 0, r.stderr);

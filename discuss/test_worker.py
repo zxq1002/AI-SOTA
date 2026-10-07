@@ -88,6 +88,46 @@ class Preflight(unittest.TestCase):
         self.assertIsNone(worker.preflight_resume_at(worker.parse_preflight(out)))
 
 
+class PreflightLaunchFailures(unittest.TestCase):
+    """额度检查被强制超时或无法启动时，不能当作“可以开始”继续讨论"""
+
+    def run_case(self, first_failure):
+        with tempfile.TemporaryDirectory(prefix="worker-preflight-") as tmp, patch.object(worker, "HOME", Path(tmp)):
+            (Path(tmp) / "scripts").mkdir()
+            (Path(tmp) / "scripts/quota-preflight.sh").write_text("exit 0\n")
+            wd = worker.ensure_workdir({"id": 3, "publicId": "pf", "title": "预检", "body": "正文"})
+            ok = subprocess.CompletedProcess([], 0, "Claude：✅ 可用\n\n结论：可以开始\n", "")
+            calls = []
+            def run_agent(cmd, timeout, cwd=None):
+                calls.append(cmd)
+                if len(calls) == 1:
+                    raise first_failure
+                return ok
+            w = worker.Worker()
+            reports = []
+            with patch.object(worker, "run_agent", side_effect=run_agent), patch.object(w, "sleep_until") as sleep, \
+                    patch.object(w, "report", side_effect=lambda kind, message=None, **kw: reports.append((kind, message, kw))):
+                w.run_preflight(wd, "r1")
+            return calls, reports, sleep
+
+    def test_forced_timeout_waits_and_rechecks(self):
+        calls, reports, sleep = self.run_case(subprocess.TimeoutExpired(["bash"], 660))
+        self.assertEqual(len(calls), 2, "超时后应等待并重新检查，而不是直接开始")
+        self.assertEqual(sleep.call_count, 1)
+        self.assertIn(("wait", "额度检查未完成，稍后重新检查。"), [(k, m) for k, m, _ in reports])
+        self.assertFalse(any("继续讨论" in (m or "") for _, m, _ in reports))
+
+    def test_launch_failure_pauses_for_maintenance(self):
+        calls, reports, sleep = self.run_case(PermissionError(13, "Permission denied"))
+        self.assertEqual(len(calls), 2, "无法启动时应暂停维护，修复后再检查")
+        self.assertEqual(sleep.call_count, 1)
+        waits = [(m, kw) for k, m, kw in reports if k == "wait"]
+        self.assertEqual(waits[0][0], "讨论环境需要维护，暂停中，修复后自动继续。")
+        errs = [m for k, m, kw in reports if k == "error" and kw.get("internal")]
+        self.assertTrue(any("额度检查脚本" in m and "Permission denied" in m for m in errs), errs)
+        self.assertFalse(any("继续讨论" in (m or "") for _, m, _ in reports))
+
+
 class Stages(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="debate-"))

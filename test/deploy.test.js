@@ -9,7 +9,7 @@ import { trustedSiteOrigin } from '../src/lib/site-url.js';
 
 const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 
-function checkConfig(extra, { withoutNode = false, skipTests = true } = {}) {
+function checkConfig(extra, { withoutNode = false, withoutPython = false, skipTests = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'topic-deploy-'));
   try {
     writeFileSync(join(dir, 'ssh'), '#!/bin/sh\necho TEST_SSH_REACHED >&2\nexit 1\n', { mode: 0o755 });
@@ -23,12 +23,13 @@ case "$1" in --version) echo "Docker version 0.0.0";; *) exit 0;; esac
 `, { mode: 0o755 });
     // 仅在测试 shell 中模拟缺少 Node，Docker 假命令仍调用真实的共用解析器。
     const init = join(dir, 'bash-init');
-    writeFileSync(init, 'command() { if [ "$1" = -v ] && [ "${2:-}" = node ]; then return 1; fi; builtin command "$@"; }\n');
+    const hidden = [withoutNode && 'node', withoutPython && 'python3'].filter(Boolean).join('|') || '__none__';
+    writeFileSync(init, `command() { if [ "$1" = -v ]; then case "\${2:-}" in ${hidden}) return 1 ;; esac; fi; builtin command "$@"; }\n`);
     const config = join(dir, 'deploy.env');
     writeFileSync(config, `DEPLOY_HOST=test-server\nDOMAIN=:80\nSMTP_HOST=smtp.example.com\n${extra}\n`);
     return spawnSync('bash', ['deploy/deploy.sh', '--config', config, ...(skipTests ? ['--skip-tests'] : []), '--yes'], {
       encoding: 'utf8', timeout: 5000,
-      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, PUBLIC_URL: '', CHECK_URL: '', BASH_ENV: withoutNode ? init : '' },
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, PUBLIC_URL: '', CHECK_URL: '', BASH_ENV: withoutNode || withoutPython ? init : '' },
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
@@ -182,5 +183,11 @@ test('讨论组项目默认使用锁定的已验证提交，其他版本不能�
     const tested = checkConfig(`${base}\nDISCUSS_REPO_REF=HEAD`, { skipTests: false });
     assert.match(tested.stdout, new RegExp(`讨论组项目使用未验证版本 ${head.slice(0, 12)}`));
     assert.match(tested.stderr, /无法通过 SSH 连接 test-server/, '版本判定通过后才连接服务器');
+
+    // 兼容测试依赖 python3：缺少时在连接服务器前中止，而不是让测试跳过后继续部署
+    const noPython = checkConfig(`${base}\nDISCUSS_REPO_REF=HEAD`, { skipTests: false, withoutPython: true });
+    assert.equal(noPython.status, 1);
+    assert.match(noPython.stderr, /本机缺少 python3/);
+    assert.ok(!noPython.stderr.includes('TEST_SSH_REACHED'));
   } finally { rmSync(repo, { recursive: true, force: true }); }
 });

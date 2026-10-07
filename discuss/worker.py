@@ -54,7 +54,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -89,6 +89,8 @@ DISCUSSION_VERSION_FILE = Path(os.environ.get("DISCUSSION_VERSION_FILE", str(Pat
 POLL_SEC = 30
 HEARTBEAT_SEC = int(os.environ.get("WORKER_HEARTBEAT_SEC", "60"))
 RECHECK_SEC = int(float(os.environ.get("PREFLIGHT_RECHECK_MIN", "30")) * 60)
+# 额度检查的硬上限：讨论组预检的总预算默认 600 秒，多留余量
+PREFLIGHT_TIMEOUT_SEC = 660
 
 # 阶段：key, 名称, 类型（council 与 final 会调用 Codex、Antigravity，额度检查时探测 Antigravity）
 STAGES = [
@@ -1332,13 +1334,18 @@ class Worker:
                 safe_unlink(wd, "sota", "preflight.json")
             except OSError:
                 pass
+            failure = ""
             try:
-                # 讨论组预检的总预算默认 600 秒，多留余量
-                r = run_agent(args, timeout=660, cwd=str(HOME))
+                r = run_agent(args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME))
                 out, code = r.stdout + r.stderr, r.returncode
+            except subprocess.TimeoutExpired:
+                # 执行器的硬上限先于脚本自身的预算到达：额度未判定，按预检未完成（退出码 5）等待重查
+                failure = f"额度检查超过 {PREFLIGHT_TIMEOUT_SEC} 秒未结束，已被执行器终止"
+                out, code = failure + "\n", 5
             except (OSError, subprocess.SubprocessError) as e:
-                self.report("info", f"额度检查脚本运行失败，继续讨论：{e}", stage=stage, internal=True)
-                return
+                # 无法启动（权限、启动器或解释器缺失等）：环境问题，暂停维护，修复后自动继续
+                failure = f"额度检查脚本无法启动：{e}"
+                out, code = failure + "\n", 127
             try:
                 safe_write(wd, "sota", "preflight.txt", data=out)
             except OSError as e:
@@ -1354,7 +1361,7 @@ class Worker:
             if code == 5 or (verdict and verdict.get("incomplete")):
                 # 预检超时或被中断，额度未判定；讨论组入口同样会拒绝启动，稍后重新检查
                 until = time.time() + RECHECK_SEC
-                why = (verdict or {}).get("reason") or f"退出码 {code}"
+                why = (verdict or {}).get("reason") or failure or f"退出码 {code}"
                 self.state, self.message = "waiting", f"额度检查未完成（{STAGE_NAME[stage]}）"
                 if why != env_reported:
                     env_reported = why
@@ -1366,7 +1373,8 @@ class Worker:
             if code not in (1, 2):
                 # 参数无效（3）或脚本异常：环境问题，暂停并通知管理员
                 parsed["levels"] = {"quota_level": 0, "config_level": 2, "seat_level": 0, "overall": 2}
-                parsed["providers"] = {**parsed["providers"], "额度检查脚本": {"level": 2, "label": LABEL[2], "lines": [f"异常退出（退出码 {code}）：{out.strip()[-300:]}"]}}
+                detail = failure or f"异常退出（退出码 {code}）：{out.strip()[-300:]}"
+                parsed["providers"] = {**parsed["providers"], "额度检查脚本": {"level": 2, "label": LABEL[2], "lines": [detail]}}
             elif code == 1:
                 risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
                 self.report("info", f"额度检查结论“{parsed['conclusion'] or f'退出码 {code}'}”，无人值守模式下继续讨论。{risky}"[:1500],
