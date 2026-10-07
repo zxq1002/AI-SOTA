@@ -25,14 +25,13 @@ export function parseFrontMatter(input) {
   // 没有结束分隔行：按普通正文处理（开头的 --- 是水平线）
   if (!close) return { data: {}, content: str };
 
+  // 先校验语言：其他语言的块不论内容如何都不解析、不移除，由调用方按正文保留
+  const isJson = lang === 'json';
+  if (lang && !isJson && lang !== 'yaml' && lang !== 'yml') throw new Error(`不支持的 front matter 语言：${lang.slice(0, 20)}`);
+
   const block = rest.slice(eol, eol + close.index);
   const content = rest.slice(eol + close.index + close[0].length);
-  // 只有注释或空白
-  if (!block.replace(/^\s*#[^\n]*/gm, '').trim()) return { data: {}, content };
-
-  let data;
-  if (!lang || lang === 'yaml' || lang === 'yml') data = yaml.load(block);
-  else if (lang === 'json') data = JSON.parse(block);
-  else throw new Error(`不支持的 front matter 语言：${lang.slice(0, 20)}`);
+  // YAML 中只有注释或空白时解析结果为空；JSON 严格按 JSON 语法解析，空块或注释同样报错
+  const data = isJson ? JSON.parse(block) : yaml.load(block);
   return { data: data && typeof data === 'object' && !Array.isArray(data) ? data : {}, content };
 }

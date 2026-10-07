@@ -21,6 +21,20 @@ test('不是 front matter 的写法保持原文', () => {
   for (const s of ['# 标题\n---\n正文', '----\n正文\n----\n', '---\n只有开头的水平线\n\n正文', '']) {
     assert.deepEqual(parseFrontMatter(s), { data: {}, content: s });
   }
+  // 其他语言或不合法的 JSON：即使块内只有注释或空白，也不能移除，由调用方按正文保留
+  for (const lang of ['python', 'js', 'javascript']) {
+    const md = `---${lang}\n# 应保留的文本\n---\n正文`;
+    assert.throws(() => parseFrontMatter(md), /不支持的 front matter 语言/);
+    assert.match(renderMarkdown(md).html, /应保留的文本/);
+    assert.throws(() => parseFrontMatter(`---${lang}\n\n---\n正文`), /不支持的 front matter 语言/);
+  }
+  for (const block of ['# 不是 JSON', '{"title": "A",}', '']) {
+    const md = `---json\n${block}\n---\n正文`;
+    assert.throws(() => parseFrontMatter(md), SyntaxError);
+    // 解析失败时整段原文按正文保留
+    assert.ok(renderMarkdown(md).html.includes(block.replace(/^# /, '')), block);
+  }
+  assert.equal(extractMeta('---json\n{"title": "A",}\n---\n# 正文标题\n内容', 'a.md').title, '正文标题');
   // 结束分隔行必须独占一行
   assert.equal(parseFrontMatter('---\ntitle: A\n---x\n正文').content, '---\ntitle: A\n---x\n正文');
 });

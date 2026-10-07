@@ -9,7 +9,7 @@ import { esc } from './html.js';
 import { plainText, countWords } from './meta.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
-export const RENDER_REV = 6;
+export const RENDER_REV = 7;
 
 // 页面自身使用的元素 ID，正文标题不得占用（否则会干扰页面脚本）
 const RESERVED_IDS = new Set(['main', 'toc-panel', 'ver-select', 'q', 'reports', 'hero-dial', 'band-dial', 'about-dial', 'pw', 'mermaid']);
