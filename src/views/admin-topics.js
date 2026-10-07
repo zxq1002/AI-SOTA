@@ -28,6 +28,15 @@ function preflightBlock(pf) {
       <ul>${(p.lines || []).map((l) => html`<li>${l}</li>`)}</ul></details>`)}</dd></div>`;
 }
 
+// 讨论组项目版本：部署时记录的提交；与 AI-SOTA 固定的已验证版本不一致时提示
+function discussionBlock(d) {
+  if (!d || !d.commit) return html`<div><dt>讨论组项目版本</dt><dd>未记录（部署时未同步讨论组项目）</dd></div>`;
+  return html`<div><dt>讨论组项目版本</dt><dd><code>${d.commit.slice(0, 12)}</code>
+    <span class="badge ${d.verified ? 'ok' : 'warn'}">${d.verified ? '已验证' : '未验证'}</span>
+    ${d.verified ? '' : html`<span class="muted">已验证版本 <code>${(d.pinned || '').slice(0, 12) || '未知'}</code></span>`}
+    ${d.deployed_at ? html`<span class="muted">部署于 ${dateTime(d.deployed_at)}</span>` : ''}</dd></div>`;
+}
+
 // 执行器状态：最近一次心跳超过 5 分钟视为离线
 function workerPanel(w) {
   if (!w) {
@@ -48,6 +57,7 @@ function workerPanel(w) {
         ${Array.isArray(w.activity.tools) && w.activity.tools.length ? html`<ul>${w.activity.tools.map((t) => html`<li>工具 ${t.name}，已执行 ${Math.max(0, Math.floor((Number(t.elapsed_sec) || 0) / 60))} 分钟，开始于 ${dateTime(t.started_at)}</li>`)}</ul>` : '当前没有正在执行的工具。'}
       </dd></div>` : ''}
       ${preflightBlock(w.preflight)}
+      ${discussionBlock(w.discussion)}
       ${Object.keys(agents).length ? html`<div><dt>CLI 版本</dt><dd class="agents">${Object.entries(agents).map(([k, v]) => html`<span>${k} ${v}</span>`)}</dd></div>` : ''}
     </dl>
   </section>`;

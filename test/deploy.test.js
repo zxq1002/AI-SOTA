@@ -9,7 +9,7 @@ import { trustedSiteOrigin } from '../src/lib/site-url.js';
 
 const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 
-function checkConfig(extra, { withoutNode = false } = {}) {
+function checkConfig(extra, { withoutNode = false, skipTests = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'topic-deploy-'));
   try {
     writeFileSync(join(dir, 'ssh'), '#!/bin/sh\necho TEST_SSH_REACHED >&2\nexit 1\n', { mode: 0o755 });
@@ -26,7 +26,7 @@ case "$1" in --version) echo "Docker version 0.0.0";; *) exit 0;; esac
     writeFileSync(init, 'command() { if [ "$1" = -v ] && [ "${2:-}" = node ]; then return 1; fi; builtin command "$@"; }\n');
     const config = join(dir, 'deploy.env');
     writeFileSync(config, `DEPLOY_HOST=test-server\nDOMAIN=:80\nSMTP_HOST=smtp.example.com\n${extra}\n`);
-    return spawnSync('bash', ['deploy/deploy.sh', '--config', config, '--skip-tests', '--yes'], {
+    return spawnSync('bash', ['deploy/deploy.sh', '--config', config, ...(skipTests ? ['--skip-tests'] : []), '--yes'], {
       encoding: 'utf8', timeout: 5000,
       env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, PUBLIC_URL: '', CHECK_URL: '', BASH_ENV: withoutNode ? init : '' },
     });
@@ -154,4 +154,33 @@ test('管理接口始终不可用时重试有上限', () => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /is not running/);
   assert.equal(r.calls, 5 + 1);
+});
+
+// 讨论组项目版本固定：默认同步 discuss/discussion-group.lock 中的已验证提交；其他版本视为未验证，必须运行兼容测试
+test('讨论组项目默认使用锁定的已验证提交，其他版本不能跳过测试，均在连接服务器前判定', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'discussion-repo-'));
+  try {
+    const git = (...args) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'CLAUDE.md'), '# 规约\n');
+    git('add', '.');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'init');
+    const head = git('rev-parse', 'HEAD').stdout.trim();
+    const base = `PUBLIC_URL=http://reports.test\nDISCUSS_ENABLED=true\nDISCUSS_DIR=/data/discussion\nDISCUSS_REPO_DIR=${repo}`;
+    const pinned = readFileSync('discuss/discussion-group.lock', 'utf8').match(/^DISCUSSION_COMMIT=([0-9a-f]{40})$/m)[1];
+
+    const missing = checkConfig(base);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, new RegExp(`中没有提交 ${pinned}，请先在该仓库执行 git fetch`));
+    assert.ok(!missing.stderr.includes('TEST_SSH_REACHED'));
+
+    const skipped = checkConfig(`${base}\nDISCUSS_REPO_REF=HEAD`);
+    assert.equal(skipped.status, 1);
+    assert.match(skipped.stderr, new RegExp(`${head.slice(0, 12)} 不是已验证版本.*不能使用 --skip-tests`));
+    assert.ok(!skipped.stderr.includes('TEST_SSH_REACHED'));
+
+    const tested = checkConfig(`${base}\nDISCUSS_REPO_REF=HEAD`, { skipTests: false });
+    assert.match(tested.stdout, new RegExp(`讨论组项目使用未验证版本 ${head.slice(0, 12)}`));
+    assert.match(tested.stderr, /无法通过 SSH 连接 test-server/, '版本判定通过后才连接服务器');
+  } finally { rmSync(repo, { recursive: true, force: true }); }
 });

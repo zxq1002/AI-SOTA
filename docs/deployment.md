@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.8.3 · 更新日期 2026-10-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.9.0 · 更新日期 2026-10-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -61,7 +61,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
 | `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
 
-`deploy.sh` 选项：`--config <文件>`（默认 `deploy/deploy.env`）、`--skip-tests`、`--skip-agents`（跳过三家 CLI 与插件的安装升级检查）、`--restart-worker`（执行器讨论中也立即重启，当前阶段从头重做）、`--discuss-repo <目录>`（优先于 `DISCUSS_REPO_DIR`）、`--yes`（不询问确认）。
+`deploy.sh` 选项：`--config <文件>`（默认 `deploy/deploy.env`）、`--skip-tests`、`--skip-agents`（跳过三家 CLI 与插件的安装升级检查）、`--restart-worker`（执行器讨论中也立即重启，当前阶段从头重做）、`--discuss-repo <目录>`（优先于 `DISCUSS_REPO_DIR`）、`--discuss-ref <提交>`（同步讨论组项目的指定版本，默认为锁定的已验证提交，见[议题申请与讨论执行器 §7](discussion-worker.md#7-与-ai-discussion-group-的版本配合)）、`--yes`（不询问确认）。
 
 服务器目录（默认 `/opt/ai-report-site`）：
 
@@ -148,9 +148,9 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `DEPLOY_KNOWN_HOSTS` | 服务器主机指纹（`ssh-keygen -F <主机>` 的输出）；工作流开启严格指纹校验，指纹不符即中止 |
 | `SITE_LOCAL_JSON` | 可选，`deploy/site.local.json` 的内容；不设置则沿用服务器上已有的文件 |
 | `DISCUSS_REPO` | 可选，讨论组项目仓库（`所有者/仓库名`） |
-| `DISCUSS_REPO_KEY` | 可选，讨论组项目仓库的只读部署私钥（该仓库 Settings → Deploy keys 添加对应公钥）；与 `DISCUSS_REPO` 同时设置后，工作流检出讨论组项目并同步规约到服务器，不设置则沿用服务器上的现有副本 |
+| `DISCUSS_REPO_KEY` | 可选，讨论组项目仓库的只读部署私钥（该仓库 Settings → Deploy keys 添加对应公钥）；与 `DISCUSS_REPO` 同时设置后，工作流按 `discuss/discussion-group.lock` 检出已验证的讨论组提交并同步规约到服务器，不设置则沿用服务器上的现有副本 |
 
-- **运行参数**：`skip_tests` 跳过测试；`skip_agents` 跳过讨论组 CLI 的安装与升级检查；`restart_worker` 在执行器讨论中也立即重启它。例如 `gh workflow run deploy -f skip_agents=true`。
+- **运行参数**：`skip_tests` 跳过测试；`skip_agents` 跳过讨论组 CLI 的安装与升级检查；`restart_worker` 在执行器讨论中也立即重启它；`discuss_ref` 指定讨论组项目的其他提交或标签（视为未验证，不能与 `skip_tests` 同用）。例如 `gh workflow run deploy -f skip_agents=true`。
 - **配置变更**：修改本机 `deploy/deploy.env` 或 `site.local.json` 后，需同步更新对应 Secret，例如 `gh secret set DEPLOY_ENV < deploy/deploy.env`。
 - **撤销**：删除服务器 `~/.ssh/authorized_keys` 中注释为 `ai-sota-github-actions-deploy` 的一行，并删除仓库中的 `DEPLOY_SSH_KEY`，即可停用该通道，不影响本机部署。
 - **注意**：部署账号具备免密 sudo，持有部署私钥即可控制服务器；仓库写权限等同于部署权限，请只授予可信成员。运行器出口 IP 不固定，SSH 端口需对外开放。

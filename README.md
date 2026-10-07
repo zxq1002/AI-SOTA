@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.8.3 |
+| 版本 | v1.9.0 |
 | 更新日期 | 2026-10-07 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -87,7 +87,47 @@ flowchart TB
 
 设计要点（存储、渲染缓存、站点与执行器分工、定时维护）与发布流程见[架构与流程](docs/architecture.md)。
 
-## 3. 快速开始
+## 3. 与 AI-Discussion-Group 的关系
+
+议题讨论由两个仓库配合完成，各自可以独立使用：
+
+| 仓库 | 职责 | 单独使用 |
+|---|---|---|
+| [AI-Discussion-Group](https://github.com/zxq1002/AI-Discussion-Group)（私有） | 讨论组工作区：规约（`CLAUDE.md`）、席位与模型配置、council 入口 `scripts/council-run.sh`、额度与环境检查 `scripts/quota-preflight.sh` | 在本机按规约发起讨论，定稿后用本仓库的发布命令上架 |
+| AI-SOTA（本仓库） | 议题申请与审批、服务器上的讨论调度（执行器）、进度展示、报告发布与审核 | 不启用执行器时只作报告发布站，议题申请入口也可关闭 |
+
+```mermaid
+flowchart LR
+  subgraph SOTA["AI-SOTA"]
+    T["议题申请与审批"] --> W["讨论执行器"]
+    W --> P["进度展示"]
+    W --> R["终稿审核与上架"]
+    L["discuss/discussion-group.lock<br/>已验证的讨论组提交"]
+  end
+  subgraph DG["AI-Discussion-Group"]
+    C["CLAUDE.md 规约"]
+    Q["quota-preflight.sh<br/>额度与环境检查"]
+    E["council-run.sh<br/>council 入口"]
+    K[".claude/octopus-providers.json<br/>插件配置"]
+  end
+  L -. "部署时同步该提交" .-> DG
+  W -- "每个阶段前运行" --> Q
+  W -- "主持会话遵守" --> C
+  W -- "经入口发起研讨与复审" --> E
+  W -. "部署时初始化全局插件配置" .-> K
+```
+
+**在站点上启用议题讨论的条件**：
+
+- `deploy/deploy.env` 设置 `DISCUSS_ENABLED=true` 与服务器上的讨论组项目目录 `DISCUSS_DIR`；部署账号为 root 或免密 sudo；服务器为 cgroup v2 且内核 5.14 以上。
+- 提供讨论组项目：本机部署用 `DISCUSS_REPO_DIR` 指向本机的 AI-Discussion-Group 仓库；GitHub Actions 部署设置 Secrets `DISCUSS_REPO` 与 `DISCUSS_REPO_KEY`。都不提供时沿用服务器上已有的副本。
+- 部署默认同步 `discuss/discussion-group.lock` 中的已验证提交，实际同步的版本记录在服务器上，并显示在后台“议题”页；指定其他版本视为未验证，部署前必须通过兼容测试。
+- 首次部署后在服务器上以模型用户登录 Claude Code、Codex 与 Antigravity。
+- 议题申请入口另需 SMTP 与有效的 `PUBLIC_URL`。
+
+接口约定、兼容测试与升级讨论组版本的步骤见[议题申请与讨论执行器 §7](docs/discussion-worker.md#7-与-ai-discussion-group-的版本配合)。
+
+## 4. 快速开始
 
 本地运行（详见[本地开发](docs/development.md)）：
 
@@ -108,18 +148,18 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 ./cli/publish.sh 报告.md                           # 发布；详见“日常使用”
 ```
 
-## 4. 文档导航
+## 5. 文档导航
 
 | 文档 | 内容 | 适合谁 |
 |---|---|---|
 | [架构与流程](docs/architecture.md) | 设计要点、三种发布入口与流程、为什么只支持 Markdown、品牌与视觉 | 所有人 |
 | [部署与运维](docs/deployment.md) | 前提、首次部署流程、日常运维命令、HTTPS 证书、环境变量、GitHub Actions 部署 | 运维 |
-| [议题申请与讨论执行器](docs/discussion-worker.md) | 议题状态流转、站点侧规则、执行器阶段与额度、超时与进度、可调参数、启用与登录、安全边界 | 运维、管理员 |
+| [议题申请与讨论执行器](docs/discussion-worker.md) | 议题状态流转、站点侧规则、执行器阶段与额度、超时与进度、可调参数、启用与登录、安全边界、与 AI-Discussion-Group 的版本配合 | 运维、管理员 |
 | [日常使用](docs/usage.md) | 发布命令与选项、后台各页面 | 管理员、作者 |
 | [安全与敏感信息](docs/security.md) | 安全设计、敏感信息检测规则、代码仓库去敏与提交前检查 | 所有人 |
 | [本地开发](docs/development.md) | 运行与测试、目录结构、已知限制 | 开发者 |
 | [更新历史](CHANGELOG.md) | 各版本变更、安全审查与开发中的修正记录 | 所有人 |
 
-## 5. 版本说明
+## 6. 版本说明
 
-项目与文档使用同一个版本号，当前为 v1.8.3（2026-10-07）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 校验。讨论执行器 `discuss/worker.py` 另有自己的 `VERSION`，随心跳上报并显示在后台“议题”页，与项目版本号独立。
+项目与文档使用同一个版本号，当前为 v1.9.0（2026-10-07）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 校验。讨论执行器 `discuss/worker.py` 另有自己的 `VERSION`，随心跳上报并显示在后台“议题”页，与项目版本号独立。
