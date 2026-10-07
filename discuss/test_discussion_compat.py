@@ -139,13 +139,21 @@ class Sandbox:
         (base / "orch.py").write_text(FAKE_ORCH, encoding="utf-8")
         (base / "orch.sh").write_text(f'#!/usr/bin/env bash\nexec python3 "{base / "orch.py"}" "$@"\n', encoding="utf-8")
         (base / "sessions").mkdir()
+        # 预检的工作目录由 mktemp 生成，放在沙箱内，便于归一成固定占位符
+        (base / "tmp").mkdir()
         self.global_config = base / "global-providers.json"
         self.base = base
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("QUOTA_", "COUNCIL_", "OCTOPUS_", "FAKE_")) and k not in ("CLAUDE_MODEL",)}
         self.env.update(PATH=f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}", COUNCIL_ORCH=str(base / "orch.sh"),
                         QUOTA_GLOBAL_CONFIG=str(self.global_config), CODEX_SESSIONS_DIR=str(base / "sessions"),
-                        QUOTA_CODEX_RPC_TIMEOUT="5", COUNCIL_DRYRUN_TIMEOUT="30", COUNCIL_PREFLIGHT_TIMEOUT="60")
+                        QUOTA_CODEX_RPC_TIMEOUT="5", COUNCIL_DRYRUN_TIMEOUT="30", COUNCIL_PREFLIGHT_TIMEOUT="60",
+                        TMPDIR=str(base / "tmp"))
+
+    def normalize(self, text):
+        """去掉每次运行都不同的路径，使样本可重复生成：项目、沙箱与预检工作目录换成占位符。"""
+        text = text.replace(str(self.root), "<project>").replace(str(self.base), "<sandbox>")
+        return re.sub(r"<sandbox>/tmp/tmp\.\w+", "<preflight-work>", text)
 
     def close(self):
         self.tmp.cleanup()
@@ -177,8 +185,8 @@ class Sandbox:
         r = subprocess.run(["/bin/bash", str(self.root / "scripts/quota-preflight.sh"), "--no-probe"],
                            env={**self.env, **env_extra, "QUOTA_RESULT_FILE": str(result)},
                            capture_output=True, text=True, timeout=180)
-        stdout = r.stdout.replace(str(self.root), "<project>").replace(str(self.base), "<sandbox>")
-        raw = result.read_text(encoding="utf-8").replace(str(self.root), "<project>").replace(str(self.base), "<sandbox>") if result.exists() else None
+        stdout = self.normalize(r.stdout)
+        raw = self.normalize(result.read_text(encoding="utf-8")) if result.exists() else None
         return r.returncode, stdout, raw
 
     def entry(self, *args):
