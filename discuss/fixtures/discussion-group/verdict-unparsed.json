@@ -1,0 +1,71 @@
+{
+  "commit": "d894895363ecc770cb9bde92270a2f77f5ffffe1",
+  "verdict": {
+    "complete": true,
+    "passable": false,
+    "not_passable_reasons": [
+      "强席位最终表决无法解析"
+    ],
+    "seat_verdicts": [
+      {
+        "index": 0,
+        "seat": "chair",
+        "persona": "strategy-analyst",
+        "responses": "APPROVE",
+        "critiques": "APPROVE",
+        "final_phase": "critiques",
+        "final": "APPROVE"
+      },
+      {
+        "index": 1,
+        "seat": "skeptic",
+        "persona": "security-auditor",
+        "responses": "APPROVE",
+        "critiques": null,
+        "final_phase": "critiques",
+        "final": null
+      },
+      {
+        "index": 2,
+        "seat": "advisor",
+        "persona": "context-manager",
+        "responses": "APPROVE",
+        "critiques": "APPROVE",
+        "final_phase": "critiques",
+        "final": "APPROVE"
+      },
+      {
+        "index": 3,
+        "seat": "verifier",
+        "persona": "code-reviewer",
+        "responses": "APPROVE",
+        "critiques": "APPROVE",
+        "final_phase": "critiques",
+        "final": "APPROVE"
+      },
+      {
+        "index": 4,
+        "seat": "chair",
+        "persona": "research-synthesizer",
+        "responses": "APPROVE",
+        "critiques": "APPROVE",
+        "final_phase": "critiques",
+        "final": "APPROVE"
+      }
+    ],
+    "strong_objections": [],
+    "strong_unparsed": [
+      {
+        "index": 1,
+        "seat": "skeptic",
+        "phase": "critiques",
+        "verdict": null
+      }
+    ],
+    "problems": [],
+    "status": "completed",
+    "quorum_met": true,
+    "plugin_exit": 0,
+    "summary": "<sandbox>/verdict/verdict-unparsed/summary.json"
+  }
+}

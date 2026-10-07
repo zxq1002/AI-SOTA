@@ -1,10 +1,12 @@
 """执行器与讨论组项目（AI-Discussion-Group）的接口兼容测试：python3 -m unittest discuss/test_discussion_compat.py
 
-执行器依赖讨论组项目的三类接口：额度检查脚本的输出（含机器可读判定）、插件配置（部署时初始化全局配置的来源），
-以及发起 council 的入口 scripts/council-run.sh（参数、退出码与超时预算）。分两部分校验：
+执行器依赖讨论组项目的四类接口：额度检查脚本的输出（含机器可读判定）、插件配置（部署时初始化全局配置的来源），
+发起 council 的入口 scripts/council-run.sh（参数、退出码与超时预算），以及入口写出的 verdict.json 中的结构化表决
+（scripts/lib/council-result.py）。分两部分校验：
 
 1. 契约样本（始终运行）：discuss/fixtures/discussion-group/ 是在已验证版本（discuss/discussion-group.lock）上
-   用替身 CLI 运行真实预检脚本得到的输出，校验执行器对每种结果的处理：可以开始、有风险继续、等待额度、环境暂停。
+   用替身 CLI 运行真实预检脚本得到的输出，以及用合成的席位原文运行真实表决核对脚本得到的 verdict.json，
+   校验执行器对每种结果的处理：可以开始、有风险继续、等待额度、环境暂停；强席位异议漏记时补记。
 2. 真实脚本（设置 DISCUSSION_GROUP_DIR 时运行；部署时 deploy.sh 自动指向即将同步的讨论组版本）：
    把该目录复制到临时目录，用替身 CLI 运行其 quota-preflight.sh 与 council-run.sh，校验相同场景得到相同处理，
    并核对入口约定、超时预算与插件配置。不发起真实研讨，不消耗任何额度。
@@ -30,7 +32,7 @@ LOCK = Path(__file__).parent / "discussion-group.lock"
 LIVE_DIR = os.environ.get("DISCUSSION_GROUP_DIR", "")
 
 # 执行器读取或依赖的讨论组项目文件
-REQUIRED_FILES = ("CLAUDE.md", "scripts/council-run.sh", "scripts/quota-preflight.sh",
+REQUIRED_FILES = ("CLAUDE.md", "scripts/council-run.sh", "scripts/quota-preflight.sh", "scripts/lib/council-result.py",
                   ".claude/settings.json", ".claude/octopus-providers.json")
 
 # ---------------------------------------------------------------------------
@@ -104,6 +106,36 @@ SCENARIOS = {
 }
 
 
+# 表决场景：合成的 standard 深度正式结果（席位原文按插件的产物格式），交给讨论组真实的 council-result.py 生成 verdict.json；
+# 值为 (改写的原文 {(阶段, 席位序号): 正文}, 阶段结果漏记阻塞项时执行器应补记的条数)
+CODEX_TRAILER = "\n</external-cli-output>\n\n## END UNVERIFIED CONSULTATIVE OUTPUT\n"
+VERDICT_SCENARIOS = {
+    "verdict-approve": ({}, 0),
+    # 002 第 3 轮：核验席独立作答 APPROVE，互评阶段改投 REVISE
+    "verdict-critique-revise": ({("critiques", 3): "## 阻塞项（1 条）\nB1：图文矛盾\n\nVERDICT: REVISE\n"}, 1),
+    # 质疑席表决行之后还有正文：入口判为无法解析，本轮不能通过
+    "verdict-unparsed": ({("critiques", 1): "VERDICT: APPROVE\n补充：以上为本席意见。" + CODEX_TRAILER}, 1),
+}
+VERDICT_SEATS = [
+    {"seat": "chair", "persona": "strategy-analyst", "provider": "claude", "model": "claude-sonnet-5-5"},
+    {"seat": "skeptic", "persona": "security-auditor", "provider": "codex", "model": "gpt-6.1-sol"},
+    {"seat": "advisor", "persona": "context-manager", "provider": "agy", "model": "gemini-3.8-flash-high"},
+    {"seat": "verifier", "persona": "code-reviewer", "provider": "claude", "model": "claude-opus-5-5"},
+    {"seat": "chair", "persona": "research-synthesizer", "provider": "claude", "model": "claude-sonnet-5-5"},
+]
+
+
+def backfilled(verdict):
+    """把 verdict.json 放进复审归档，阶段结果写成无阻塞项时执行器补记的阻塞项"""
+    with tempfile.TemporaryDirectory() as tmp:
+        wd = Path(tmp)
+        (wd / "review-r3").mkdir()
+        (wd / "review-r3" / "verdict.json").write_text(json.dumps(verdict), encoding="utf-8")
+        missing, _, warning = worker.check_review_result(wd, "r3", {"status": "done", "blocking": []})
+    assert warning is None, warning
+    return missing
+
+
 def lock_commit():
     return re.search(r"^DISCUSSION_COMMIT=([0-9a-f]{40})$", LOCK.read_text(encoding="utf-8"), re.M).group(1)
 
@@ -153,7 +185,9 @@ class Sandbox:
     def normalize(self, text):
         """去掉每次运行都不同的路径，使样本可重复生成：项目、沙箱与预检工作目录换成占位符。"""
         text = text.replace(str(self.root), "<project>").replace(str(self.base), "<sandbox>")
-        return re.sub(r"<sandbox>/tmp/tmp\.\w+", "<preflight-work>", text)
+        text = re.sub(r"<sandbox>/tmp/tmp\.\w+", "<preflight-work>", text)
+        # 部分系统的 mktemp 不遵循 TMPDIR（如 macOS 27），工作目录落在系统临时目录下，同样归一
+        return re.sub(r"/[^\s'\"]*/tmp\.[A-Za-z0-9]{6,}", "<preflight-work>", text)
 
     def close(self):
         self.tmp.cleanup()
@@ -189,6 +223,28 @@ class Sandbox:
         raw = self.normalize(result.read_text(encoding="utf-8")) if result.exists() else None
         return r.returncode, stdout, raw
 
+    def council_verdict(self, scenario):
+        """用合成的正式结果运行讨论组的 council-result.py，返回其 verdict（路径已归一）"""
+        changes, _ = VERDICT_SCENARIOS[scenario]
+        run = self.base / "verdict" / scenario
+        shutil.rmtree(run, ignore_errors=True)
+        for phase in ("responses", "critiques"):
+            (run / phase).mkdir(parents=True)
+            for i, seat in enumerate(VERDICT_SEATS):
+                body = "## 复核意见\n\n未发现阻塞项。\n\nVERDICT: APPROVE\n"
+                if seat["provider"] != "claude":
+                    body = f'<external-cli-output provider="{seat["provider"]}">\n' + body + CODEX_TRAILER
+                (run / phase / f"{i:02d}-{seat['persona']}.md").write_text(changes.get((phase, i), body), encoding="utf-8")
+        (run / "synthesis.md").write_text("综合稿\n", encoding="utf-8")
+        (run / "plan.json").write_text(json.dumps(VERDICT_SEATS + [{**VERDICT_SEATS[0], "seat": "chair-synthesis"}]), encoding="utf-8")
+        (run / "summary.json").write_text(json.dumps({"status": "completed", "budget": {}, "quorum": {"met": True},
+                                                      "seats": [{**s, "status": "responded"} for s in VERDICT_SEATS]}), encoding="utf-8")
+        r = subprocess.run([sys.executable, str(self.root / "scripts/lib/council-result.py"), str(run / "plan.json"),
+                            str(run / "summary.json"), "standard", "0"], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise AssertionError(r.stderr)
+        return json.loads(self.normalize(r.stdout))
+
     def entry(self, *args):
         return subprocess.run(["/bin/bash", str(self.root / "scripts/council-run.sh"), *args], env=self.env,
                               capture_output=True, text=True, timeout=180)
@@ -205,6 +261,11 @@ def regenerate(src):
                 {"commit": head, "exit_code": code, "stdout": stdout, "result": json.loads(raw) if raw else None},
                 ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(f"{name}: 退出码 {code}")
+        for name in VERDICT_SCENARIOS:
+            verdict = box.council_verdict(name)
+            (FIXTURES / f"{name}.json").write_text(json.dumps({"commit": head, "verdict": verdict}, ensure_ascii=False, indent=2) + "\n",
+                                                   encoding="utf-8")
+            print(f"{name}: passable={verdict.get('passable')}")
     finally:
         box.close()
     if head != lock_commit():
@@ -219,7 +280,7 @@ class RecordedContract(unittest.TestCase):
         return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
 
     def test_fixtures_come_from_the_verified_version(self):
-        for name in SCENARIOS:
+        for name in [*SCENARIOS, *VERDICT_SCENARIOS]:
             with self.subTest(name=name):
                 self.assertEqual(self.load(name)["commit"], lock_commit(), "样本须在锁定的已验证版本上重新生成")
 
@@ -237,6 +298,16 @@ class RecordedContract(unittest.TestCase):
                     self.assertIn("检查未通过", worker.blocked_reason(parsed))
                 if expected == "quota":
                     self.assertIn("Claude 额度不可用", worker.blocked_reason(parsed))
+
+    def test_recorded_council_verdicts_are_backfilled(self):
+        for name, (_, expected) in VERDICT_SCENARIOS.items():
+            with self.subTest(name=name):
+                verdict = self.load(name)["verdict"]
+                self.assertEqual(verdict["passable"], expected == 0)
+                missing = backfilled(verdict)
+                self.assertEqual(len(missing), expected)
+                if name == "verdict-critique-revise":
+                    self.assertEqual(missing[0]["location"], "review-r3/critiques/03-code-reviewer.md")
 
     def test_verdict_keys_the_worker_relies_on(self):
         result = self.load("ok")["result"]
@@ -301,6 +372,15 @@ class LiveDiscussionGroup(unittest.TestCase):
                 # 检查项名称与样本一致：名称变化会影响后台展示与环境/额度的区分
                 recorded = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))["result"]
                 self.assertEqual(set(json.loads(raw)["details"]), set(recorded["details"]), "检查项变化，请核对执行器并重新生成样本")
+
+    def test_council_verdicts_match_the_contract(self):
+        for name, (_, expected) in VERDICT_SCENARIOS.items():
+            with self.subTest(name=name):
+                verdict = self.box.council_verdict(name)
+                self.assertEqual(len(backfilled(verdict)), expected)
+                recorded = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))["verdict"]
+                for key in ("passable", "seat_verdicts", "strong_objections", "strong_unparsed"):
+                    self.assertEqual(verdict.get(key), recorded.get(key), f"{key} 变化，请核对执行器并重新生成样本")
 
     def test_entry_check_and_rejected_flags(self):
         self.box.prepare(None)

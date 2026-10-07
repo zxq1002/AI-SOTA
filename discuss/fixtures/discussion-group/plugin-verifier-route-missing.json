@@ -1,7 +1,7 @@
 {
-  "commit": "5f1a0192c6d8ed6a11436f8f3858474ca5c0b35f",
+  "commit": "d894895363ecc770cb9bde92270a2f77f5ffffe1",
   "exit_code": 2,
-  "stdout": "讨论组额度检查\n阈值：已用 ≥80% 提示风险，≥95% 不建议开始\n\nClaude：✅ 可用\n  - 数据来源：claude -p \"/usage\"（实时，不消耗额度）\n  - 5 小时窗口（当前会话）：已用 10% ✅，未提供重置时间\n  - 7 天窗口（当前周，全部模型）：已用 10% ✅，未提供重置时间\n  - Current week (Opus only)（席位机型未知，仅参考）：已用 10% ✅，未提供重置时间（不影响定级）\n  - Current week (Sonnet only)（席位机型未知，仅参考）：已用 10% ✅，未提供重置时间（不影响定级）\n席位配置：⛔ 不可用\n  - 席位计划核对未通过：核验席应为 claude/claude-opus-5-5，实际为 claude/claude-sonnet-5\nCodex：✅ 可用\n  - 数据来源：app-server account/rateLimits/read（实时，不消耗额度）\n  - 5 小时窗口：已用 10% ✅，重置时间未知\nAntigravity：⛔ 不可用\n  - 本轮 agy 席位机型：未知\n  - agy 席位模型未知，无法选择额度分组或发起兜底探测\n插件配置：⛔ 不可用\n  - 项目专用配置 <preflight-work>/seat-plan/config/octopus-providers.json 缺少核验席路由 routing.roles.code-reviewer，核验席将不走 Opus\n\n结论：不建议开始\n",
+  "stdout": "讨论组额度检查\n阈值：已用 ≥80% 提示风险，≥95% 不建议开始\n\nClaude：✅ 可用\n  - 数据来源：claude -p \"/usage\"（实时，不消耗额度）\n  - 5 小时窗口（当前会话）：已用 10% ✅，未提供重置时间\n  - 7 天窗口（当前周，全部模型）：已用 10% ✅，未提供重置时间\n  - Current week (Opus only)（席位机型未知，仅参考）：已用 10% ✅，未提供重置时间（不影响定级）\n  - Current week (Sonnet only)（席位机型未知，仅参考）：已用 10% ✅，未提供重置时间（不影响定级）\n席位配置：⛔ 不可用\n  - 席位计划核对未通过：核验席应为 claude/claude-opus-5-5，实际为 claude/claude-sonnet-5-5\nCodex：✅ 可用\n  - 数据来源：app-server account/rateLimits/read（实时，不消耗额度）\n  - 5 小时窗口：已用 10% ✅，重置时间未知\nAntigravity：⛔ 不可用\n  - 本轮 agy 席位机型：未知\n  - agy 席位模型未知，无法选择额度分组或发起兜底探测\n插件配置：⛔ 不可用\n  - 项目专用配置 <preflight-work>/seat-plan/config/octopus-providers.json 缺少核验席路由 routing.roles.code-reviewer，核验席将不走 Opus\n\n结论：不建议开始\n",
   "result": {
     "quota_level": 2,
     "config_level": 2,
@@ -24,7 +24,7 @@
       "席位配置": {
         "level": 2,
         "lines": [
-          "席位计划核对未通过：核验席应为 claude/claude-opus-5-5，实际为 claude/claude-sonnet-5"
+          "席位计划核对未通过：核验席应为 claude/claude-opus-5-5，实际为 claude/claude-sonnet-5-5"
         ]
       },
       "Codex": {

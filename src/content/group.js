@@ -1,4 +1,4 @@
-// AI 讨论组介绍内容：讨论规则整理自海报与项目规范，席位与机型同步于 2026-10-06
+// AI 讨论组介绍内容：讨论规则整理自海报与项目规范，席位与机型同步于 2026-10-07
 // 成员或规则调整时只需修改本文件
 
 export const GROUP = {
@@ -13,7 +13,7 @@ export const GROUP = {
   ],
   members: [
     {
-      key: 'claude', name: 'Claude', model: 'sonnet-5 / opus-5.5', seat: '主持席 ×2（Sonnet 5，试点），核验席（Opus 5.5）',
+      key: 'claude', name: 'Claude', model: 'sonnet-5.5 / opus-5.5', seat: '主持席 ×2（Sonnet 5.5，试点），核验席（Opus 5.5）',
       desc: '主持、执笔与引用核实；主持席的票不计入法定人数，核验席以独立的 claude -p 子进程入席，与另两家同权投票。',
     },
     {
@@ -43,5 +43,5 @@ export const GROUP = {
   // 讨论引擎：仓库地址取自插件清单 .claude-plugin/plugin.json 的 repository 字段
   engine: { name: 'claude-octopus', url: 'https://github.com/nyldn/claude-octopus', version: '≥ 11.9.2' },
   footnote: '--members 5；--max-cost 5；每席超时 900 秒，上下文预算 40 000 tokens。',
-  source: '讨论规则整理自 AI 讨论组海报与项目规范；席位与机型同步于 2026 年 10 月 6 日。',
+  source: '讨论规则整理自 AI 讨论组海报与项目规范；席位与机型同步于 2026 年 10 月 7 日。',
 };
