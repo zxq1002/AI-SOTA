@@ -96,7 +96,7 @@ fi
 [ -f "$DISCUSS_DIR/CLAUDE.md" ] || warn "$DISCUSS_DIR 缺少 CLAUDE.md：执行器无法启动，请确认 DISCUSS_REPO_DIR 指向讨论组项目"
 
 # ---------- 3、4. CLI 安装、升级与登录检查（以专用用户执行） ----------
-sudo -u "$DISCUSS_USER" -H env AGENTS_UPDATE="$AGENTS_UPDATE" bash -s <<'AGENTS' || warn "CLI 检查未全部完成，见上方输出"
+sudo -u "$DISCUSS_USER" -H env AGENTS_UPDATE="$AGENTS_UPDATE" DISCUSS_DIR="$DISCUSS_DIR" bash -s <<'AGENTS' || warn "CLI 检查未全部完成，见上方输出"
 set -uo pipefail
 # sudo -H 只设置 HOME，不切换工作目录；安装器不能沿用模型用户无权访问的部署账号目录。
 cd "$HOME" || exit 1
@@ -149,6 +149,22 @@ if [ -n "$latest" ]; then
   echo "  ✓ claude-octopus $(basename "$latest")"
 else
   echo "  ! 未安装 claude-octopus 插件"
+fi
+
+# 插件全局配置：插件不会自动创建（迁移函数遇到文件缺失直接跳过），讨论组额度检查会比对它与项目专用副本，
+# 缺失时判为“插件配置不可用”而拒绝开始。缺失时以项目副本初始化（两者差异仅为检查已豁免的有意改动），已存在则不覆盖
+gcfg="$HOME/.claude-octopus/config/providers.json"
+pcfg="$DISCUSS_DIR/.claude/octopus-providers.json"
+if [ -f "$gcfg" ]; then
+  echo "  ✓ 插件全局配置已存在"
+elif [ -f "$pcfg" ]; then
+  if mkdir -p "$(dirname "$gcfg")" && install -m 600 "$pcfg" "$gcfg"; then
+    echo "  ✓ 插件全局配置已按讨论组项目副本初始化"
+  else
+    echo "  ! 插件全局配置初始化失败：讨论组额度检查将拒绝开始"
+  fi
+else
+  echo "  ! 缺少插件全局配置，讨论组项目中也没有可用副本：讨论组额度检查将拒绝开始"
 fi
 
 # 登录状态

@@ -27,7 +27,7 @@ function parseProgress(t) {
 function stageList(progress) {
   const stages = Array.isArray(progress.stages) ? progress.stages : [];
   if (!stages.length) return '';
-  const label = { done: '已完成', running: '进行中', waiting: '等待额度', pending: '未开始', skipped: '跳过', failed: '失败' };
+  const label = { done: '已完成', running: '进行中', waiting: '等待额度', paused: '暂停', pending: '未开始', skipped: '跳过', failed: '失败' };
   return html`<ol class="topic-stages">${stages.map((s) => html`<li class="ts-${esc(s.status || 'pending')}">
     <span class="ts-dot" aria-hidden="true"></span>
     <div><strong>${s.name || s.key}</strong><span class="ts-state">${label[s.status] || ''}</span>
@@ -204,7 +204,7 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, a
     </section>` : ''}
   </div>
   <aside class="topic-side">
-    ${waiting ? html`<div class="notice-msg is-wait">${waiting.reason || '等待额度重置'}，预计 ${dateTime(waiting.until)} 继续。</div>` : ''}
+    ${waiting ? html`<div class="notice-msg is-wait">${waiting.kind === 'env' ? `${waiting.reason || '讨论环境需要维护，暂停中'}，修复后自动继续。` : `${waiting.reason || '等待额度重置'}，预计 ${dateTime(waiting.until)} 继续。`}</div>` : ''}
     ${stageList(progress) ? html`<section class="topic-card"><h2>讨论进度</h2>${topic.status === 'discussing' ? activityBlock(progress.activity) : ''}${stageList(progress)}</section>` : ''}
     <section class="topic-card">
       <h2>动态</h2>

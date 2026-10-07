@@ -66,6 +66,23 @@ class Preflight(unittest.TestCase):
         self.assertIn("服务端已限流", reason)
         self.assertNotIn("数据来源", reason)
 
+    def test_env_check_blocks_without_quota_issue(self):
+        # 讨论组新版脚本另有“席位配置”“插件配置”检查项：额度都可用、插件配置不通过时同样退出 2
+        out = ("Claude：✅ 可用\n  - 5 小时窗口（当前会话）：已用 0% ✅，Oct 7, 1:10pm (Asia/Shanghai) 重置\n"
+               "席位配置：✅ 可用\n  - 席位计划：仅检查默认五席（推荐 persona），不代表其他 persona 配置\n"
+               "Codex：✅ 可用\n  - 5 小时窗口：已用 0% ✅，10-07 11:47 重置\n"
+               "插件配置：⛔ 不可用\n  - 无法读取项目专用配置：[Errno 2] No such file or directory: '/home/aidg/.claude-octopus/config/providers.json'\n"
+               "\n结论：不建议开始\n")
+        parsed = worker.parse_preflight(out)
+        self.assertEqual({k: v["level"] for k, v in parsed["providers"].items()},
+                         {"Claude": 0, "席位配置": 0, "Codex": 0, "插件配置": 2})
+        self.assertTrue(worker.env_blocked(parsed))
+        self.assertIsNone(worker.preflight_resume_at(parsed), "环境问题不会随额度重置恢复")
+        reason = worker.blocked_reason(parsed)
+        self.assertIn("插件配置 检查未通过（无法读取项目专用配置", reason)
+        self.assertNotIn("额度不可用", reason)
+        self.assertFalse(worker.env_blocked(worker.parse_preflight(PREFLIGHT_BLOCKED.format(five="10-07 10:00", seven="10-08 10:00"))))
+
     def test_unknown_resume_time(self):
         out = "Codex：⛔ 不可用\n  - 会话日志中没有 rate_limits 记录\n结论：不建议开始\n"
         self.assertIsNone(worker.preflight_resume_at(worker.parse_preflight(out)))
@@ -96,6 +113,8 @@ class Stages(unittest.TestCase):
         self.assertEqual(st["final"]["status"], "pending")
         p = worker.progress_snapshot(self.tmp, current="draft", waiting={"until": "x"})
         self.assertEqual({s["key"]: s for s in p["stages"]}["draft"]["status"], "waiting")
+        p = worker.progress_snapshot(self.tmp, current="draft", waiting={"until": "x", "kind": "env"})
+        self.assertEqual({s["key"]: s for s in p["stages"]}["draft"]["status"], "paused")
 
     def test_next_debate_no(self):
         d = self.tmp / "debates"

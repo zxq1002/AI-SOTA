@@ -219,6 +219,33 @@ exit 1
   assert.equal(hb.preflight.providers.Codex.level, 0);
 });
 
+test('端到端：讨论组环境检查未通过时暂停，明细仅后台可见且不重复记录，修复后继续', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('preflight-env');
+  // 假的检查脚本：前 3 次额度都可用但插件配置不通过（退出码 2），之后通过
+  mkdirSync(join(s.discussHome, 'scripts'), { recursive: true });
+  const counter = join(s.home, 'preflight-count');
+  writeFileSync(join(s.discussHome, 'scripts', 'quota-preflight.sh'), `#!/usr/bin/env bash
+n=$(cat "${counter}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "${counter}"
+if [ "$n" -le 3 ]; then
+  printf 'Claude：✅ 可用\n  - 5 小时窗口：已用 0%% ✅\n插件配置：⛔ 不可用\n  - 无法读取项目专用配置：/home/aidg/.claude-octopus/config/providers.json\n\n结论：不建议开始\n'
+  exit 2
+fi
+printf 'Claude：✅ 可用\n插件配置：✅ 可用\n\n结论：可以开始\n'
+exit 0
+`);
+  const w = startWorker(s, { PREFLIGHT_RECHECK_MIN: '0.01', WORKER_HEARTBEAT_SEC: '1' });
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: s.topicId }));
+  assert.ok(done, w.output());
+  const waits = s.db.all("SELECT * FROM topic_events WHERE topic_id = :id AND kind = 'wait' ORDER BY id", { id: s.topicId });
+  assert.equal(waits.length, 3);
+  assert.ok(waits.every((e) => e.message === '讨论环境需要维护，暂停中，修复后自动继续。' && !e.internal), '前台只说明暂停，不含服务器路径');
+  const errs = s.db.all("SELECT * FROM topic_events WHERE topic_id = :id AND kind = 'error' AND message LIKE '讨论组环境检查未通过%'", { id: s.topicId });
+  assert.equal(errs.length, 1, '同一环境问题只记录一次');
+  assert.equal(errs[0].internal, 1);
+  assert.match(errs[0].message, /插件配置 检查未通过（无法读取项目专用配置/);
+  assert.ok(!s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND message LIKE '%额度不可用%'", { id: s.topicId }));
+});
+
 test('端到端：终审未通过或缺少 passed，均中断而不完成', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
   for (const value of ['false', 'missing']) {
     const s = await setup(`final-${value}`);

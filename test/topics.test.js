@@ -231,6 +231,17 @@ test('执行器接口：令牌校验、同一时间只讨论一个议题、进�
   assert.ok(!detail.body.includes('内部错误详情'), '仅后台可见的动态不在前台显示');
   assert.match((await app.inject({ url: `/admin/topics/${ids[0]}`, cookies: { rs_sess: cookie } })).body, /内部错误详情/);
 
+  // 环境检查未通过：前台只说明暂停，阶段标为“暂停”，后台提示查看动态
+  await app.inject({ method: 'POST', url: `/internal/worker/topics/${ids[0]}/report`, headers: worker, payload: {
+    kind: 'wait', stage: 'r2', message: '讨论环境需要维护，暂停中，修复后自动继续。',
+    progress: { stages: [{ key: 'r2', name: '第 2 轮复审', status: 'paused' }], waiting: { until: '2030-01-01T00:30:00Z', reason: '讨论环境需要维护，暂停中', kind: 'env' } },
+  } });
+  const paused = await app.inject({ url: `/topics/${pid}`, cookies: { rs_sess: cookie } });
+  assert.match(paused.body, /讨论环境需要维护，暂停中，修复后自动继续/);
+  assert.match(paused.body, /ts-paused[\s\S]*暂停/);
+  assert.ok(!paused.body.includes('预计 2030-01-01'), '环境问题不给出预计恢复时间');
+  assert.match((await app.inject({ url: `/admin/topics/${ids[0]}`, cookies: { rs_sess: cookie } })).body, /讨论环境检查未通过，已暂停/);
+
   // 活动刷新只更新快照，不往动态表增加重复事件；前台只显示概括活动。
   const eventCount = db.get('SELECT COUNT(*) AS n FROM topic_events WHERE topic_id = :id', { id: ids[0] }).n;
   await app.inject({ method: 'POST', url: `/internal/worker/topics/${ids[0]}/report`, headers: worker, payload: {

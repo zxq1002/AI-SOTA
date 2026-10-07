@@ -50,7 +50,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -698,14 +698,16 @@ def api_retry(method, path, body=None, tries=5):
 # ---------------------------------------------------------------------------
 # 讨论组额度检查（scripts/quota-preflight.sh）的结果解析
 # ---------------------------------------------------------------------------
-PROVIDER_RE = re.compile(r"^(Claude|Codex|Antigravity)：(✅ 可用|⚠️ 有风险|⛔ 不可用)\s*$")
+# 检查项：三家模型的额度，以及“席位配置”“插件配置”等讨论组环境检查（后者额度重置也无法恢复，需要人工修复）
+PROVIDER_RE = re.compile(r"^([^\s：]+)：(✅ 可用|⚠️ 有风险|⛔ 不可用)\s*$")
 LEVEL = {"✅ 可用": 0, "⚠️ 有风险": 1, "⛔ 不可用": 2}
+QUOTA_ITEMS = ("Claude", "Codex", "Antigravity")
 # 不可用原因所在的行：窗口超阈值（⛔）、额度耗尽、服务端已限流、命令缺失
 BLOCK_LINE_RE = re.compile(r"⛔|耗尽|限流|未找到")
 
 
 def parse_preflight(out):
-    """返回 {"providers": {名称: {"level", "label", "lines"}}, "conclusion": 结论文字}"""
+    """返回 {"providers": {检查项: {"level", "label", "lines"}}, "conclusion": 结论文字}，检查项含环境检查"""
     providers, cur, conclusion = {}, None, ""
     for line in (out or "").splitlines():
         m = PROVIDER_RE.match(line.strip())
@@ -720,12 +722,15 @@ def parse_preflight(out):
 
 
 def preflight_resume_at(parsed, now=None):
-    """不可用的各家都恢复的预计时间（Unix 秒）：取各家“MM-DD HH:MM 重置”或“Resets in XhYm”中最晚的；无法得知时返回 None"""
+    """不可用的各家都恢复的预计时间（Unix 秒）：取各家“MM-DD HH:MM 重置”或“Resets in XhYm”中最晚的；
+    无法得知时（含环境检查不通过）返回 None"""
     now = now or time.time()
     latest = None
-    for p in parsed["providers"].values():
+    for name, p in parsed["providers"].items():
         if p["level"] < 2:
             continue
+        if name not in QUOTA_ITEMS:
+            return None
         found = None
         for line in p["lines"]:
             if not BLOCK_LINE_RE.search(line):
@@ -746,13 +751,19 @@ def preflight_resume_at(parsed, now=None):
     return latest
 
 
+def env_blocked(parsed):
+    """环境检查（席位配置、插件配置等）不通过：额度重置无法恢复，需要管理员修复"""
+    return any(p["level"] >= 2 for n, p in parsed["providers"].items() if n not in QUOTA_ITEMS)
+
+
 def blocked_reason(parsed):
     parts = []
     for name, p in parsed["providers"].items():
         if p["level"] >= 2:
             detail = "；".join(l for l in p["lines"] if BLOCK_LINE_RE.search(l)) \
                 or "；".join(l for l in p["lines"] if not l.startswith("数据来源"))[:300]
-            parts.append(f"{name} 额度不可用（{detail}）" if detail else f"{name} 额度不可用")
+            what = "额度不可用" if name in QUOTA_ITEMS else "检查未通过"
+            parts.append(f"{name} {what}（{detail}）" if detail else f"{name} {what}")
     return "；".join(parts) or "讨论组额度检查不建议开始"
 
 
@@ -903,7 +914,7 @@ def progress_snapshot(wd, current=None, waiting=None, failed=None, invalid=froze
         elif r.get("status") == "done" and (key != "final" or r.get("passed") is True):
             status = "done"
         elif key == current:
-            status = "waiting" if waiting else "running"
+            status = ("paused" if waiting.get("kind") == "env" else "waiting") if waiting else "running"
         else:
             status = "pending"
         item = {"key": key, "name": name, "status": status}
@@ -1215,6 +1226,7 @@ class Worker:
             return
         # 不加 --no-probe：该参数会同时跳过 Claude 探测，而每个阶段都依赖 Claude
         args = ["bash", str(script)]
+        env_reported = None  # 同一环境问题只在后台动态记录一次，复查时不重复刷屏
         while True:
             try:
                 r = run_agent(args, timeout=300, cwd=str(HOME))
@@ -1239,11 +1251,22 @@ class Worker:
             until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
             until = max(until, time.time() + min(60, RECHECK_SEC))
             reason = blocked_reason(parsed)
-            self.state, self.message = "waiting", f"等待额度（{STAGE_NAME[stage]}）"
             log(f"{reason}，{datetime.fromtimestamp(until).strftime('%m-%d %H:%M')} 复查")
-            waiting = {"until": iso(resume or until), "reason": reason}
-            self.report("wait", f"讨论组额度检查不建议开始：{reason}。额度恢复后自动继续。", stage=stage,
-                        progress=self.progress(wd, current=stage, waiting=waiting))
+            if env_blocked(parsed):
+                # 环境问题与额度无关：明细（含服务器路径）只写入后台动态，前台只说明暂停
+                self.state, self.message = "waiting", f"讨论环境检查未通过，暂停（{STAGE_NAME[stage]}）"
+                waiting = {"until": iso(until), "reason": "讨论环境需要维护，暂停中", "kind": "env"}
+                if reason != env_reported:
+                    env_reported = reason
+                    self.report("error", f"讨论组环境检查未通过：{reason}。请修复后等待复查（每 {RECHECK_SEC // 60} 分钟一次），通过后自动继续。"[:1500],
+                                stage=stage, internal=True)
+                self.report("wait", "讨论环境需要维护，暂停中，修复后自动继续。", stage=stage,
+                            progress=self.progress(wd, current=stage, waiting=waiting))
+            else:
+                self.state, self.message = "waiting", f"等待额度（{STAGE_NAME[stage]}）"
+                waiting = {"until": iso(resume or until), "reason": reason}
+                self.report("wait", f"讨论组额度检查不建议开始：{reason}。额度恢复后自动继续。", stage=stage,
+                            progress=self.progress(wd, current=stage, waiting=waiting))
             self.sleep_until(until)
 
     # ----- 阶段执行 -----

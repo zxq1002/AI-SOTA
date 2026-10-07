@@ -16,11 +16,11 @@ function parseProgress(t) {
   try { return JSON.parse(t.progress || '{}') || {}; } catch { return {}; }
 }
 
-const EVENT_LABEL = { status: '状态', stage: '阶段', wait: '等待额度', mail: '邮件', error: '错误', info: '信息' };
+const EVENT_LABEL = { status: '状态', stage: '阶段', wait: '等待', mail: '邮件', error: '错误', info: '信息' };
 
 const LEVEL_BADGE = ['ok', 'warn', 'danger'];
 
-// 最近一次讨论组额度检查（scripts/quota-preflight.sh）的结论：各家状态与明细
+// 最近一次讨论组额度检查（scripts/quota-preflight.sh）的结论：各家额度与环境检查（席位、插件配置）的状态与明细
 function preflightBlock(pf) {
   if (!pf || !pf.providers) return html`<div><dt>最近一次额度检查</dt><dd>暂无（每个讨论阶段开始前运行）</dd></div>`;
   return html`<div class="pf-wide"><dt>最近一次额度检查（${dateTime(pf.at)}）：${pf.conclusion || `退出码 ${pf.code}`}</dt>
@@ -84,7 +84,7 @@ export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError,
 export function topicAdminPage({ topic: t, events, position, draft, resultHtml, worker, csrf, ...rest }) {
   const progress = parseProgress(t);
   const stages = Array.isArray(progress.stages) ? progress.stages : [];
-  const STAGE_LABEL = { done: '已完成', running: '进行中', waiting: '等待额度', pending: '未开始', skipped: '跳过', failed: '失败' };
+  const STAGE_LABEL = { done: '已完成', running: '进行中', waiting: '等待额度', paused: '暂停', pending: '未开始', skipped: '跳过', failed: '失败' };
   const body = html`
   <div class="page-head">
     <div><h1>${t.title}</h1>
@@ -117,7 +117,7 @@ export function topicAdminPage({ topic: t, events, position, draft, resultHtml, 
       <h2>讨论进度</h2>
       ${t.status === 'discussing' ? activityBlock(progress.activity) : ''}
       ${t.workdir ? html`<p class="desc">讨论目录：<code class="inline">${t.workdir}</code></p>` : ''}
-      ${progress.waiting && progress.waiting.until && t.status === 'discussing' ? html`<div class="flash warn">${progress.waiting.reason || '等待额度重置'}，预计 ${dateTime(progress.waiting.until)} 继续。</div>` : ''}
+      ${progress.waiting && progress.waiting.until && t.status === 'discussing' ? html`<div class="flash warn">${progress.waiting.kind === 'env' ? `讨论环境检查未通过，已暂停（明细见下方动态），修复后 ${dateTime(progress.waiting.until)} 复查。` : `${progress.waiting.reason || '等待额度重置'}，预计 ${dateTime(progress.waiting.until)} 继续。`}</div>` : ''}
       ${stages.length ? html`<ol class="topic-stages">${stages.map((s) => html`<li class="ts-${s.status || 'pending'}"><span class="ts-dot" aria-hidden="true"></span>
         <div><strong>${s.name || s.key}</strong><span class="ts-state">${STAGE_LABEL[s.status] || ''}</span>${s.summary ? html`<p>${s.summary}</p>` : ''}</div></li>`)}</ol>`
         : html`<p class="desc">尚未开始。</p>`}

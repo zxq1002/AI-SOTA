@@ -1017,7 +1017,7 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .ts-dot { width: 10px; height: 10px; margin-top: 7px; border-radius: 50%; border: 2px solid var(--line-strong); background: var(--surface); }
 .ts-done .ts-dot { background: var(--accent); border-color: var(--accent); }
 .ts-running .ts-dot { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.ts-waiting .ts-dot { border-color: var(--amber); background: var(--amber-soft); }
+.ts-waiting .ts-dot, .ts-paused .ts-dot { border-color: var(--amber); background: var(--amber-soft); }
 .ts-failed .ts-dot { border-color: var(--danger); background: var(--danger-soft); }
 .ts-skipped { opacity: .55; }
 .topic-events { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; font-size: var(--fs-sm); max-height: 480px; overflow: auto; }
