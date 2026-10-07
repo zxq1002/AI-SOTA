@@ -28,7 +28,8 @@
   WORKER_LOG_RETENTION_DAYS  私有日志保留天数，默认 30
   STAGE_MAX_ATTEMPTS     单个阶段失败（非额度原因）后的最多尝试次数，默认 2
   CLAUDE_BIN             claude 命令，默认 claude
-  CLAUDE_HOST_MODEL      主持人会话使用的模型，默认沿用 Claude Code 的默认模型
+  CLAUDE_HOST_MODEL      主持人会话使用的模型，默认沿用 Claude Code 的默认模型（部署时由 deploy.env 的 DISCUSS_HOST_MODEL 写入）
+  WORKER_USAGE_SNAPSHOTS 置 0 时不在阶段前后保存 Claude 额度快照，默认开启
   DISCUSS_AGENT_USER     模型用户；设置后经 sudo 限定启动器以该 UID 运行模型侧命令，并要求可委派的 cgroup v2
   WORKER_CGROUP_DIR      指定放置模型子 cgroup 的目录（测试用；默认取执行器自身所在的 cgroup）
   DISCUSSION_VERSION_FILE  部署记录的讨论组项目版本，默认为执行器同目录的 discussion-group.json
@@ -42,11 +43,13 @@ import pwd
 import re
 import selectors
 import shlex
+import shutil
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -54,7 +57,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -79,6 +82,9 @@ ACTIVITY_REPORT_SEC = max(1, float(os.environ.get("WORKER_ACTIVITY_REPORT_SEC", 
 MAX_ATTEMPTS = int(os.environ.get("STAGE_MAX_ATTEMPTS", "2"))
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "claude")
 CLAUDE_MODEL = os.environ.get("CLAUDE_HOST_MODEL", "")
+# 每个阶段前后保存 claude -p "/usage" 原始输出（CLI 内置命令，不消耗额度）；单元测试中关闭
+USAGE_SNAPSHOTS = os.environ.get("WORKER_USAGE_SNAPSHOTS", "1") != "0"
+USAGE_TIMEOUT_SEC = 120
 AGENT_USER = os.environ.get("DISCUSS_AGENT_USER", "")
 AGENT_LAUNCHER = "/opt/ai-sota-discuss/agent-launch.sh"
 TERMINATE_GRACE_SEC = 30
@@ -1002,6 +1008,177 @@ def progress_snapshot(wd, current=None, waiting=None, failed=None, invalid=froze
     return {"stages": stages, "current": current, "waiting": waiting, "updated_at": now_iso()}
 
 
+# ----- 复审表决的核对 -----
+# 插件的 summary.json 只反映独立作答阶段；互评、修订阶段的 REVISE 只在各席原文里，主持人曾因此把核验席的阻塞项
+# 漏记为“无阻塞项”（002 第 3 轮的 B1）。表决由讨论组入口解析（scripts/lib/council-result.py，规约见其 CLAUDE.md），
+# 写入归档的 verdict.json：strong_objections 为核验席、质疑席最终表决为异议的席位，strong_unparsed 为表决无法解析的席位，
+# 两者非空时 passable=false。执行器只读这些结构化字段、不解析席位原文；阶段结果漏记时按入口给出的席位补记并告警，
+# 不重跑、不中断。
+STRONG_SEATS = {"verifier": "核验席", "skeptic": "质疑席"}
+PHASE_LABEL = {"responses": "独立作答", "critiques": "互评", "revisions": "修订"}
+
+
+def review_dir(stage):
+    return f"review-r{stage[1]}"
+
+
+def persona_slug(persona):
+    """与讨论组入口一致的席位文件名片段（插件 council_slug 规则）"""
+    return re.sub(r"[^a-z0-9]+", "-", str(persona or "").lower()).strip("-")
+
+
+def latest_council_archive(wd, stage):
+    """本阶段最新一次正式运行的归档目录（相对讨论目录的路径组件）；没有时为 None。
+    入口只在正式运行时创建归档并写出 verdict.json（--check 用 <阶段>-check-<序号>，不计入）：提示词规定的 runs/<阶段>-<序号>/
+    取序号最大的；没有时取复审目录下的 run/（002 的实际布局）"""
+    runs = sorted(((int(m.group(1)), name) for name in safe_subdirs(wd, "runs")
+                   if (m := re.fullmatch(rf"{stage}-(\d+)", name))), reverse=True)
+    if runs:
+        return ("runs", runs[0][1])
+    rnd = review_dir(stage)
+    return (rnd, "run") if "run" in safe_subdirs(wd, rnd) else None
+
+
+def declared_archive(wd, stage, declared):
+    """阶段结果中 archive_dir 声明的归档目录；返回 (路径组件, 无法采用时的说明)。
+    接受相对讨论目录或相对项目目录的写法，只能是本阶段的正式运行归档"""
+    rel = str(declared).strip().rstrip("/")
+    try:
+        prefix = str(Path(wd).relative_to(HOME)) + "/"
+    except ValueError:
+        prefix = None  # 讨论目录不在项目目录下（单元测试）
+    if prefix and rel.startswith(prefix):
+        rel = rel[len(prefix):]
+    try:
+        parts = tuple(split_rel(rel))
+        if not parts:
+            raise UnsafePath("路径为空")  # “.”“./” 之类只含当前目录的写法
+    except OSError:
+        return None, f"阶段结果的 archive_dir 不是合法的相对路径：{declared!r}"
+    if not (re.fullmatch(rf"{stage}-\d+", parts[-1]) and parts[:-1] == ("runs",)) and parts != (review_dir(stage), "run"):
+        return None, f"阶段结果的 archive_dir 不是本阶段的正式运行归档：{declared!r}"
+    return parts, None
+
+
+def load_council_verdict(wd, stage, declared=None):
+    """读取本阶段采用的正式运行归档中、讨论组入口写出的 verdict.json；返回 (判定, 来源路径, 无法核对时的说明)。
+    只认一个归档：最新一次正式运行（阶段结果声明了 archive_dir 时须与之一致）。该归档的判定缺失、无效或没有结构化表决时
+    判为无法核对，不回退到更早的运行或复审目录顶层的副本，以免采用过时的通过结果。
+    没有任何正式运行归档时才读复审目录顶层的副本。讨论目录属模型可写数据：判定只用于补记，不用于放宽"""
+    latest = latest_council_archive(wd, stage)
+    if declared:
+        parts, warning = declared_archive(wd, stage, declared)
+        if warning:
+            return None, None, warning
+        if latest and parts != latest:
+            return None, None, (f"阶段结果的 archive_dir 是 {'/'.join(parts)}，但本阶段最新一次正式运行是 {'/'.join(latest)}；"
+                                "不能确认采用的是哪一次运行")
+        latest = parts
+    parts = (*latest, "verdict.json") if latest else (review_dir(stage), "verdict.json")
+    source = "/".join(parts)
+    try:
+        verdict = json.loads(safe_read(wd, *parts))
+    except FileNotFoundError:
+        where = f"正式运行归档 {'/'.join(latest)}/ 中没有 verdict.json" if latest else \
+            f"未找到本阶段的正式运行归档（runs/{stage}-<序号>/ 或 {review_dir(stage)}/run/），{source} 也不存在"
+        return None, None, f"{where}，强席位异议无法核对，请人工对照 critiques/ 原文确认阻塞项"
+    except (OSError, ValueError) as e:
+        return None, None, f"{source} 无法读取或解析（{e}），强席位异议无法核对"
+    if not (isinstance(verdict, dict) and all(isinstance(verdict.get(k), list) for k in ("strong_objections", "strong_unparsed", "seat_verdicts"))):
+        complete = verdict.get("complete") if isinstance(verdict, dict) else None
+        why = "研讨不完整，入口未给出表决" if complete is False else "讨论组入口版本过旧"
+        return None, None, f"{source} 没有结构化表决（strong_objections、strong_unparsed、seat_verdicts）：{why}；强席位异议无法核对"
+    return verdict, source, None
+
+
+def strong_objections(verdict):
+    """入口列出的强席位异议与无法解析的表决：[(席位, 阶段, 表决或 None)]，不认识的条目忽略"""
+    seats = {v.get("index"): v for v in verdict["seat_verdicts"] if isinstance(v, dict)}
+    out = []
+    for key, unparsed in (("strong_objections", False), ("strong_unparsed", True)):
+        for item in verdict[key]:
+            if not (isinstance(item, dict) and isinstance(item.get("index"), int) and item.get("seat") in STRONG_SEATS
+                    and item.get("phase") in PHASE_LABEL):
+                continue
+            seat = {"index": item["index"], "seat": item["seat"], "persona": (seats.get(item["index"]) or {}).get("persona")}
+            out.append((seat, item["phase"], None if unparsed else str(item.get("verdict") or "REVISE")))
+    return out
+
+
+def blocking_seat_text(item):
+    """阻塞项的席位字段（小写）；只看 seat，issue、location 等正文提到的席位名不算该席位的阻塞项"""
+    if not isinstance(item, dict):
+        return ""
+    seat = item.get("seat")
+    return (seat if isinstance(seat, str) else json.dumps(seat, ensure_ascii=False)).lower()
+
+
+def check_review_result(wd, stage, result):
+    """复审阶段结果的表决核对；返回 (须补记的阻塞项, 入口判定, 无法核对时的说明)"""
+    verdict, source, warning = load_council_verdict(wd, stage, result.get("archive_dir"))
+    if warning:
+        return [], None, warning
+    verdict = {**verdict, "_source": source}
+    blocking = result.get("blocking")
+    seat_texts = [blocking_seat_text(b) for b in blocking] if isinstance(blocking, list) else []
+    missing = []
+    for seat, phase, vote in strong_objections(verdict):
+        # 只按席位与 persona 匹配：主持席同为 claude，按 provider 匹配会把主持席的阻塞项误当作核验席的
+        keys = {seat["seat"], STRONG_SEATS[seat["seat"]], str(seat.get("persona") or "").lower()}
+        if any(k and k.lower() in t for t in seat_texts for k in keys):
+            continue
+        label = PHASE_LABEL[phase]
+        what = f"{label}阶段投 {vote}" if vote else f"{label}阶段的表决无法解析（按规约本轮不能判为通过）"
+        missing.append({
+            "seat": f"{STRONG_SEATS[seat['seat']]} {seat.get('persona') or ''}".strip(),
+            "issue": f"{what}，阶段结果未记录该席位的阻塞项；由执行器按讨论组入口的 {source} 补记，修订时须对照原文逐条处理",
+            "location": f"{review_dir(stage)}/{phase}/{seat['index']:02d}-{persona_slug(seat.get('persona'))}.md",
+            "source": "worker",
+        })
+    return missing, verdict, None
+
+
+# ----- 额度快照 -----
+USAGE_PCT_RE = {
+    "session": re.compile(r"Current session:\s*(\d+(?:\.\d+)?)%\s*used"),
+    "week": re.compile(r"Current week \(all models\):\s*(\d+(?:\.\d+)?)%\s*used"),
+}
+
+
+def parse_claude_usage(raw):
+    """从 claude -p "/usage" --output-format json 的原始输出取 5 小时窗口与周窗口已用百分比"""
+    try:
+        text = json.loads(raw).get("result") or ""
+    except (ValueError, TypeError, AttributeError):
+        text = raw or ""
+    out = {}
+    for key, rx in USAGE_PCT_RE.items():
+        m = rx.search(text if isinstance(text, str) else "")
+        if m:
+            out[key] = float(m.group(1))
+    return out
+
+
+def host_usage_record(res, init_model):
+    """宿主会话的模型与用量（取自 stream-json 的 init 与 result 事件）"""
+    usage = res.get("modelUsage") if isinstance(res.get("modelUsage"), dict) else {}
+    keys = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "costUSD")
+    return {
+        "requested_model": CLAUDE_MODEL or None,
+        "init_model": init_model,
+        "model_usage": {str(m): {k: u.get(k) for k in keys} for m, u in usage.items() if isinstance(u, dict)},
+        "total_cost_usd": res.get("total_cost_usd"),
+        "duration_ms": res.get("duration_ms"),
+        "num_turns": res.get("num_turns"),
+        "is_error": res.get("is_error"),
+        "timed_out": bool(res.get("timed_out")),
+    }
+
+
+def fmt_pct(v):
+    return "?" if v is None else f"{v:g}%"
+
+
 COMMON_PROMPT = """你是 AI 讨论组的主持人（Claude），当前以无人值守方式运行：由调度器（AI-SOTA 讨论执行器）分阶段调用，每次只完成一个阶段。
 必须遵守本项目 CLAUDE.md 的全部规约（成员、席位、persona、轮次、表决、质量要求）。以下是无人值守模式的补充约定，优先于规约中需要与用户交互的条款：
 1. 不能向用户提问，不要使用 AskUserQuestion。规约要求征询用户的事项，按规约的推荐做法处理，并在阶段结果的 notes 中说明。
@@ -1032,11 +1209,13 @@ STAGE_PROMPTS = {
     "review": """本阶段：第 {n} 轮复审（执行终审口径）。
 - 经入口对 {dir}/report/ 下最新版本的报告发起 council 复审，persona 沿用第 1 轮（确需调整时在 notes 中说明理由）。
 - 按规约：只有会导致结论错误、主体自相矛盾或无法落地的问题才能投 REVISE，并须给出位置、依据和最小修改建议；其余有依据的不同意见作为少数意见。
-- 把正式产物归档到 {dir}/review-r{n}/。
-- 本阶段特有字段："votes"（各席表决）、"quorum"（插件法定人数是否满足，true/false）、"blocking"（强模型席位提出的阻塞项列表，每项含 seat、issue、location）。
+- 把正式产物归档到 {dir}/review-r{n}/，其中 summary.json、verdict.json、responses/、critiques/（互评阶段原文）、revisions/（deep 深度的修订原文，有则保留）与 synthesis.md 必须保留，文件名不改。
+- 判定阻塞项以 verdict.json 为准：summary.json 的法定人数只反映独立作答阶段；verdict.json 的 strong_objections 列出核验席、质疑席最终表决为异议的席位，strong_unparsed 列出表决无法解析的强席位，passable=false 时本轮不能判为通过（原因见 not_passable_reasons）。对其中每个席位，读该席位对应阶段的原文，把阻塞项写入 blocking。
+- 本阶段特有字段："archive_dir"（本阶段采用的正式运行归档目录，相对讨论目录，如 runs/r{n}-2；须是本阶段最新一次正式运行，重跑后填最后一次）、"votes"（各席表决，独立作答与互评分开写）、"quorum"（插件法定人数是否满足，true/false）、"blocking"（强模型席位提出的阻塞项列表，每项含 seat（写明核验席或质疑席及 persona）、issue、location）。
+- 调度器只核对 archive_dir 所指、且为本阶段最新一次正式运行的归档中的 verdict.json：其中的强席位在 blocking 中没有对应阻塞项时，调度器按它补记并通知管理员；该判定缺失或无效时不会改用更早的运行，而是通知管理员人工核对。
 """,
     "revise": """本阶段：处理第 {n} 轮复审意见并修订报告。
-- 逐条处理 {dir}/review-r{n}/ 中的阻塞项：修复，或书面驳回并记入附录；agy 的阻塞项按论证本身是否成立取舍；其余意见按规约作为少数意见收入专节。修订后按规约优先请提出人定向复核。
+- 逐条处理 {dir}/review-r{n}/ 中的阻塞项（以 verdict.json 的 strong_objections、strong_unparsed 与对应原文为准，包括互评或修订阶段才提出的阻塞项；阶段结果中 source 为 worker 的条目是调度器补记的，同样须处理）：修复，或书面驳回并记入附录；agy 的阻塞项按论证本身是否成立取舍；其余意见按规约作为少数意见收入专节。修订后按规约优先请提出人定向复核。
 - 在 {dir}/report/ 生成递增版本号的新版报告，并在更新历史中记录本轮修订。
 - 本阶段特有字段："report_file"（新版报告的相对路径）、"blocking_open"（强模型席位的阻塞项是否仍有未闭环，true/false）、"need_next_round"（{next_hint}）。
 """,
@@ -1178,6 +1357,8 @@ class Worker:
         self.lock = threading.Lock()
         self.ready_at = 0
         self.ready_msg = None
+        self.init_model = None  # 最近一次阶段会话 init 事件报告的模型
+        self.preflight_out = None  # 本阶段放行时的额度检查原始输出
         # 部署更新执行器文件后，空闲时自行退出，由 systemd 重启加载新版本（不打断进行中的讨论）
         self.files = self.file_stamps()
 
@@ -1356,6 +1537,7 @@ class Worker:
                 verdict = None
             parsed = parse_preflight(out, verdict)
             self.preflight = {"at": now_iso(), "stage": stage, "code": code, **parsed}
+            self.preflight_out = out
             if code == 0:
                 return
             if code == 5 or (verdict and verdict.get("incomplete")):
@@ -1441,6 +1623,7 @@ class Worker:
                     self.activity["_tools"].pop(block.get("tool_use_id"), None)
 
     def run_claude(self, wd, stage, attempt):
+        self.init_model = None
         cmd = [CLAUDE_BIN, "-p", build_prompt(wd, stage), "--output-format", "stream-json", "--verbose",
                "--include-partial-messages", "--settings", stage_settings(), "--permission-mode", "bypassPermissions"]
         if CLAUDE_MODEL:
@@ -1482,6 +1665,8 @@ class Worker:
                     if not isinstance(event, dict):
                         return
                     self.record_activity(event)
+                    if event.get("type") == "system" and event.get("subtype") == "init" and isinstance(event.get("model"), str):
+                        self.init_model = event["model"][:100]
                     if event.get("type") != "stream_event":
                         stream.write(line.rstrip(b"\n") + b"\n")
                     if event.get("type") == "result" or "type" not in event:
@@ -1568,6 +1753,86 @@ class Worker:
             err_text = f"{res.get('result', '')} {tail}".strip()
         return p.returncode, res, err_text
 
+    def claude_usage(self):
+        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；关闭或失败时为 None"""
+        if not USAGE_SNAPSHOTS:
+            return None
+        # 与讨论组预检一致：在空目录运行并只加载 local 设置，避免讨论组项目与用户级的 hooks 随快照执行。
+        # 目录由调度器创建，模型用户只能进入、不能写入
+        try:
+            work = tempfile.mkdtemp(prefix="usage-")
+        except OSError as e:
+            log(f"读取 Claude 额度失败：{e}")
+            return None
+        try:
+            os.chmod(work, 0o755)
+            r = run_agent([CLAUDE_BIN, "-p", "/usage", "--output-format", "json", "--setting-sources", "local"],
+                          timeout=USAGE_TIMEOUT_SEC, cwd=work)
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"读取 Claude 额度失败：{e}")
+            return None
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        return r.stdout if r.returncode == 0 and r.stdout.strip() else None
+
+    def record_stage_usage(self, wd, stage, tag, started, pre, post, res, code):
+        """把本次尝试的额度快照与宿主会话用量写入 sota/usage/<tag>/，并在后台动态记一行摘要。
+        额度为账号级数据，同一账号的其他会话也会计入两次快照的差值。记录失败不影响讨论。"""
+        host = {"stage": stage, "started_at": started, "ended_at": now_iso(), "exit_code": code,
+                **host_usage_record(res or {}, self.init_model),
+                "claude_usage": {"pre": parse_claude_usage(pre) if pre else None, "post": parse_claude_usage(post) if post else None}}
+        try:
+            for name, data in (("preflight.txt", self.preflight_out), ("claude-usage-pre.json", pre),
+                               ("claude-usage-post.json", post), ("host.json", json.dumps(host, ensure_ascii=False, indent=1))):
+                if data:
+                    safe_write(wd, "sota", "usage", tag, name, data=data)
+        except OSError as e:
+            log(f"写入额度记录失败：{e}")
+        models = "、".join(host["model_usage"]) or host["init_model"] or "未知"
+        pinned = f"固定为 {CLAUDE_MODEL}" if CLAUDE_MODEL else "未固定，沿用 CLI 默认"
+        parts = [f"宿主会话模型 {models}（{pinned}）"]
+        if CLAUDE_MODEL and host["init_model"] and host["init_model"] != CLAUDE_MODEL:
+            parts.append(f"注意：会话报告的模型 {host['init_model']} 与固定值不一致")
+        if isinstance(host["duration_ms"], (int, float)):
+            parts.append(f"用时 {host['duration_ms'] / 60000:.1f} 分钟")
+        if isinstance(host["total_cost_usd"], (int, float)):
+            parts.append(f"API 等价 ${host['total_cost_usd']:.2f}")
+        a, b = host["claude_usage"]["pre"] or {}, host["claude_usage"]["post"] or {}
+        if a or b:
+            parts.append(f"Claude 5 小时窗口 {fmt_pct(a.get('session'))}→{fmt_pct(b.get('session'))}，"
+                         f"周窗口 {fmt_pct(a.get('week'))}→{fmt_pct(b.get('week'))}")
+        self.report("info", f"{STAGE_NAME[stage]}用量：" + "；".join(parts) + f"。明细见 sota/usage/{tag}/", stage=stage, internal=True)
+
+    def check_review(self, wd, stage, result):
+        """复审阶段结果的表决核对：入口判定与补记内容写入 sota/seat-verdicts/<阶段>.json；
+        强席位异议或无法解析的表决在阶段结果中漏记时，按入口给出的席位补记并在后台动态告警。返回（可能补记后的）阶段结果"""
+        missing, verdict, warning = check_review_result(wd, stage, result)
+        record = {"stage": stage, "checked_at": now_iso(), "added_blocking": missing, "warning": warning}
+        if verdict:
+            record.update({"source": verdict["_source"],
+                           **{k: verdict.get(k) for k in ("passable", "not_passable_reasons", "seat_verdicts", "strong_objections", "strong_unparsed")}})
+        try:
+            safe_write(wd, "sota", "seat-verdicts", f"{stage}.json", data=json.dumps(record, ensure_ascii=False, indent=1))
+        except OSError as e:
+            log(f"写入席位表决记录失败：{e}")
+        if warning:
+            # 无法核对时漏记会悄悄通过：记为后台错误，提醒管理员人工核对
+            self.report("error", f"{STAGE_NAME[stage]}无法核对各席表决：{warning}"[:1500], stage=stage, internal=True)
+            return result
+        if missing:
+            blocking = result.get("blocking") if isinstance(result.get("blocking"), list) else []
+            result = {**result, "blocking": blocking + missing}
+            # 后续修订阶段以讨论目录中的阶段结果为依据：补记后写回
+            safe_write(wd, "sota", "stages", f"{stage}.json", data=json.dumps(result, ensure_ascii=False, indent=1))
+            self.report("error", f"{STAGE_NAME[stage]}的阶段结果漏记强席位阻塞项，执行器已按 {verdict['_source']} 补记：" + "；".join(
+                f"{m['seat']} {m['issue'].split('，')[0]}（{m['location']}）" for m in missing), stage=stage, internal=True)
+            return result
+        if verdict.get("passable") is False:
+            reasons = verdict.get("not_passable_reasons")
+            reasons = "；".join(map(str, reasons)) if isinstance(reasons, list) and reasons else "未给出原因"
+            self.report("info", f"讨论组入口判定本轮不能作为通过依据（passable=false）：{reasons}"[:1500], stage=stage, internal=True)
+        return result
+
     def progress(self, wd, **kw):
         progress = progress_snapshot(wd, invalid=self.invalid, **kw)
         activity = self.activity_snapshot()
@@ -1590,35 +1855,44 @@ class Worker:
             self.invalid = pending
         while True:
             attempt += 1
+            self.preflight_out = None
             self.run_preflight(wd, stage)
             self.state, self.message = "running", f"讨论中：{STAGE_NAME[stage]}"
             self.report("stage", f"开始：{STAGE_NAME[stage]}", stage=stage, progress=self.progress(wd, current=stage))
+            # busy 标记覆盖会话、后置额度快照与结果采用（直到失效标记清除）：部署只在标记不存在时立即重启执行器，
+            # 若在阶段结果已写出、失效标记尚未清除时重启，会重做已经完成的阶段
             self.set_busy(stage)
+            started = now_iso()
+            tag = f"{stage}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-a{attempt}"
             try:
                 # 仅清除上次尝试的完成标记，保留报告等产物；超时尝试写下的 done 不得成为下次尝试的结果。
                 safe_unlink(wd, "sota", "stages", f"{stage}.json")
+                usage_pre = self.claude_usage()
                 code, res, err_text = self.run_claude(wd, stage, attempt)
+                assert_contained()
+                self.record_stage_usage(wd, stage, tag, started, usage_pre, self.claude_usage(), res, code)
+                result = load_result(wd, stage)
+                if result and result.get("status") == "done" and not res.get("timed_out"):
+                    if stage in ("r2", "r3", "r4"):
+                        result = self.check_review(wd, stage, result)
+                    if stage == "final" and result.get("passed") is not True:
+                        self.report("error", "Codex 终审未确认通过", stage=stage, internal=True,
+                                    progress=self.progress(wd, failed=stage))
+                        raise RuntimeError("Codex 终审未确认通过，不能标记讨论完成")
+                    self.invalid.discard(stage)
+                    try:
+                        # 终审在终稿上传成功前始终保留失效标记：上传前出现残留进程或执行器重启时，重新排队会重跑终审
+                        save_invalid_stages(self.topic, self.invalid | {"final"})
+                    except (OSError, RuntimeError) as e:  # 清除失败只会导致之后多重跑一次
+                        log(f"更新失效阶段记录失败：{e}")
+                    summary = str(result.get("summary") or "").strip()[:400]
+                    self.report("stage", f"完成：{STAGE_NAME[stage]}" + (f"。{summary}" if summary else ""), stage=stage,
+                                progress=self.progress(wd))
+                    if result.get("notes"):
+                        self.report("info", str(result["notes"])[:1500], stage=stage, internal=True)
+                    return result
             finally:
                 self.set_busy(None)
-            assert_contained()
-            result = load_result(wd, stage)
-            if result and result.get("status") == "done" and not res.get("timed_out"):
-                if stage == "final" and result.get("passed") is not True:
-                    self.report("error", "Codex 终审未确认通过", stage=stage, internal=True,
-                                progress=self.progress(wd, failed=stage))
-                    raise RuntimeError("Codex 终审未确认通过，不能标记讨论完成")
-                self.invalid.discard(stage)
-                try:
-                    # 终审在终稿上传成功前始终保留失效标记：上传前出现残留进程或执行器重启时，重新排队会重跑终审
-                    save_invalid_stages(self.topic, self.invalid | {"final"})
-                except (OSError, RuntimeError) as e:  # 清除失败只会导致之后多重跑一次
-                    log(f"更新失效阶段记录失败：{e}")
-                summary = str(result.get("summary") or "").strip()[:400]
-                self.report("stage", f"完成：{STAGE_NAME[stage]}" + (f"。{summary}" if summary else ""), stage=stage,
-                            progress=self.progress(wd))
-                if result.get("notes"):
-                    self.report("info", str(result["notes"])[:1500], stage=stage, internal=True)
-                return result
             # 额度耗尽导致的中断（会话报错，或主持人在阶段结果中说明协作模型额度耗尽）：
             # 稍后重新运行额度检查，按其结论等待，再从本阶段已有产物续做，不计入失败次数
             failed = (result or {}).get("status") == "failed"
@@ -1704,6 +1978,7 @@ class Worker:
     def main(self):
         threading.Thread(target=self.heartbeat_loop, daemon=True).start()
         log(f"讨论执行器 {VERSION} 启动，项目目录 {HOME}，站点 {API}")
+        log(f"宿主会话模型：{CLAUDE_MODEL}" if CLAUDE_MODEL else "宿主会话模型未固定（CLAUDE_HOST_MODEL 为空），沿用 Claude Code 默认模型")
         while True:
             if self.file_stamps() != self.files:
                 log("检测到执行器文件已更新，退出以加载新版本")

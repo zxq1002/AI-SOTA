@@ -44,6 +44,8 @@ args = sys.argv[1:]
 if args and args[0] == "--version":
     print("9.9.9 (Claude Code)"); sys.exit(0)
 prompt = args[args.index("-p") + 1]
+if prompt == "/usage":
+    print(json.dumps({"type": "result", "num_turns": 0, "result": "Current session: 12% used · resets 1pm\\nCurrent week (all models): 3% used · resets Oct 14"})); sys.exit(0)
 m = re.search(r"(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json", prompt)
 d, stage = m.group(1), m.group(2)
 log = os.path.join(os.environ["FAKE_LOG"])
@@ -68,6 +70,16 @@ if stage == os.environ.get("FAKE_QUOTA_BLOCKED_STAGE") and not os.path.exists(ma
                "notes": "council-run.sh 退出码 2：额度不建议开始"}, open(os.path.join(d, "sota", "stages", stage + ".json"), "w"), ensure_ascii=False)
     print(json.dumps({"type": "result", "is_error": False, "result": "ok"})); sys.exit(0)
 res = {"stage": stage, "status": "done", "summary": f"{stage} 阶段完成"}
+# 复审归档：讨论组入口的 verdict.json 列出第 3 轮核验席互评阶段的 REVISE，阶段结果却没有记阻塞项（执行器应补记）
+if stage in ("r2", "r3"):
+    rd = os.path.join(d, "review-" + stage)
+    os.makedirs(rd, exist_ok=True)
+    seats = [{"index": 0, "seat": "chair", "persona": "strategy-analyst", "responses": "APPROVE", "critiques": "APPROVE"},
+             {"index": 1, "seat": "verifier", "persona": "code-reviewer", "responses": "APPROVE", "critiques": "REVISE" if stage == "r3" else "APPROVE"}]
+    strong = [{"index": 1, "seat": "verifier", "phase": "critiques", "verdict": "REVISE"}] if stage == "r3" else []
+    json.dump({"complete": True, "passable": not strong, "not_passable_reasons": ["强席位最终表决为异议"] if strong else [],
+               "seat_verdicts": seats, "strong_objections": strong, "strong_unparsed": []}, open(os.path.join(rd, "verdict.json"), "w"))
+    res["blocking"] = []
 if stage in ("draft", "rev2", "rev3"):
     os.makedirs(os.path.join(d, "report"), exist_ok=True)
     res["report_file"] = "report/测试报告-v0.1.md"
@@ -152,6 +164,13 @@ test('端到端：领取议题、按阶段推进、第 4 轮按需跳过、上�
   // 动态中有各阶段的摘要；执行器心跳已上报
   const events = s.db.all('SELECT message FROM topic_events WHERE topic_id = :id', { id: s.topicId }).map((e) => e.message).join('\n');
   assert.match(events, /完成：第 1 轮研讨。r1 阶段完成/);
+  // 核验席互评阶段的 REVISE 漏记：执行器按 verdict.json 补记到阶段结果，只记后台动态，不重跑
+  const r3 = JSON.parse(readFileSync(join(s.discussHome, done.workdir, 'sota', 'stages', 'r3.json'), 'utf8'));
+  assert.equal(r3.blocking[0].location, 'review-r3/critiques/01-code-reviewer.md');
+  assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND kind = 'error' AND message LIKE '%执行器已按 review-r3/verdict.json 补记%'", { id: s.topicId }));
+  // 每个阶段记录宿主会话用量与前后额度快照
+  assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '执笔初稿用量：%5 小时窗口 12%→12%%'", { id: s.topicId }));
+  assert.ok(existsSync(join(s.discussHome, done.workdir, 'sota', 'usage')));
   const hb = await waitFor(() => s.db.getMeta('worker_status'));
   assert.equal(JSON.parse(hb).agents.claude, '9.9.9');
 });

@@ -13,6 +13,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 os.environ.setdefault("WORKER_STATE_DIR", tempfile.mkdtemp(prefix="worker-state-"))
+# 阶段前后的 claude -p "/usage" 快照会调用真实 CLI，单元测试默认关闭，由专门的用例打开
+os.environ.setdefault("WORKER_USAGE_SNAPSHOTS", "0")
 import worker  # noqa: E402
 
 # 讨论组 scripts/quota-preflight.sh 的典型输出
@@ -584,6 +586,330 @@ class UnattendedExecution(unittest.TestCase):
                 with self.assertRaises(OSError):
                     w.run_stage(wd, "rev2")
             self.assertEqual(busy.call_args_list[-1].args, (None,))
+
+
+REVIEW_SEATS = [
+    {"index": 0, "seat": "chair", "persona": "strategy-analyst"},
+    {"index": 1, "seat": "skeptic", "persona": "security-auditor"},
+    {"index": 2, "seat": "advisor", "persona": "devops-troubleshooter"},
+    {"index": 3, "seat": "verifier", "persona": "code-reviewer"},
+    {"index": 4, "seat": "chair", "persona": "research-synthesizer"},
+]
+
+
+def write_review(wd, stage, objections=(), unparsed=(), reasons=None, phase="critiques", where=None):
+    """按讨论组入口（scripts/lib/council-result.py）的格式写出 verdict.json；objections 为 (席位序号, 表决)。
+    where 为相对讨论目录的所在目录，默认是复审目录顶层"""
+    finals = {i: v for i, v in objections}
+    seat_verdicts = [{**s, "responses": "APPROVE", phase: finals.get(s["index"], None if s["index"] in unparsed else "APPROVE"),
+                      "final_phase": phase, "final": finals.get(s["index"], None if s["index"] in unparsed else "APPROVE")}
+                     for s in REVIEW_SEATS]
+    strong = [{"index": i, "seat": REVIEW_SEATS[i]["seat"], "phase": phase, "verdict": v} for i, v in objections]
+    bad = [{"index": i, "seat": REVIEW_SEATS[i]["seat"], "phase": phase, "verdict": None} for i in unparsed]
+    if reasons is None:
+        reasons = (["强席位最终表决为异议"] if strong else []) + (["强席位最终表决无法解析"] if bad else [])
+    rnd = wd / (where or f"review-r{stage[1]}")
+    rnd.mkdir(parents=True, exist_ok=True)
+    (rnd / "verdict.json").write_text(json.dumps({
+        "complete": True, "passable": not reasons, "not_passable_reasons": reasons, "seat_verdicts": seat_verdicts,
+        "strong_objections": strong, "strong_unparsed": bad, "problems": [], "status": "completed", "quorum_met": True}))
+
+
+class ReviewVerdictCheck(unittest.TestCase):
+    """复审阶段：讨论组入口的 verdict.json 列出的强席位异议在阶段结果中漏记时，执行器补记并告警，不重跑、不中断"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="review-check-")
+        self.wd = Path(self.tmp.name) / "debate"
+        (self.wd / "sota" / "stages").mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_objection_missing_from_blocking_is_backfilled(self):
+        # 002 第 3 轮的真实形态：核验席在互评阶段投 REVISE，阶段结果写成无阻塞项
+        write_review(self.wd, "r3", objections=[(3, "REVISE")])
+        missing, verdict, warning = worker.check_review_result(self.wd, "r3", {"status": "done", "blocking": []})
+        self.assertIsNone(warning)
+        self.assertIs(verdict["passable"], False)
+        self.assertEqual(missing, [{"seat": "核验席 code-reviewer", "location": "review-r3/critiques/03-code-reviewer.md", "source": "worker",
+                                    "issue": missing[0]["issue"]}])
+        self.assertTrue(missing[0]["issue"].startswith("互评阶段投 REVISE"))
+        for seat in ("核验席", "claude(verifier code-reviewer, opus-5-5)", "code-reviewer"):
+            self.assertEqual(worker.check_review_result(self.wd, "r3", {"blocking": [{"seat": seat, "issue": "B1"}]})[0], [], seat)
+
+    def test_only_seat_field_identifies_blocking_owner(self):
+        write_review(self.wd, "r3", objections=[(3, "REVISE")])
+        # 主持席的阻塞项正文提到“核验席”，不能当作核验席已记录；主持席同为 claude，也不能按 provider 顶替
+        chair_item = {"seat": "claude(chair strategy-analyst, sonnet-5-5)", "issue": "附议核验席意见", "location": "核验席原文 code-reviewer"}
+        self.assertEqual(len(worker.check_review_result(self.wd, "r3", {"blocking": [chair_item]})[0]), 1)
+        self.assertEqual(len(worker.check_review_result(self.wd, "r3", {"blocking": ["核验席 B1"]})[0]), 1, "非对象条目没有席位字段")
+
+    def test_unparsed_strong_verdict_and_revisions_phase(self):
+        write_review(self.wd, "r2", objections=[(1, "REJECT")], unparsed=[3], phase="revisions")
+        missing = worker.check_review_result(self.wd, "r2", {"blocking": []})[0]
+        self.assertEqual([m["location"] for m in missing],
+                         ["review-r2/revisions/01-security-auditor.md", "review-r2/revisions/03-code-reviewer.md"])
+        self.assertTrue(missing[0]["issue"].startswith("修订阶段投 REJECT"))
+        self.assertIn("表决无法解析", missing[1]["issue"])
+
+    def test_approved_round_and_untrusted_entries(self):
+        write_review(self.wd, "r2")
+        self.assertEqual(worker.check_review_result(self.wd, "r2", {"blocking": []})[:1], ([],))
+        # 不认识的条目（主持席、未知阶段、序号非整数）忽略：只有入口列出的强席位才会补记
+        verdict = json.loads((self.wd / "review-r2/verdict.json").read_text())
+        verdict["strong_objections"] = [{"index": 0, "seat": "chair", "phase": "critiques", "verdict": "REVISE"},
+                                        {"index": 3, "seat": "verifier", "phase": "final", "verdict": "REVISE"},
+                                        {"index": "3", "seat": "verifier", "phase": "critiques", "verdict": "REVISE"}, "x"]
+        (self.wd / "review-r2/verdict.json").write_text(json.dumps(verdict))
+        self.assertEqual(worker.check_review_result(self.wd, "r2", {"blocking": []})[0], [])
+
+    def test_run_archive_is_used_when_top_level_copy_is_missing(self):
+        # 002 的实际布局：主持人没把 verdict.json 复制到复审目录顶层，只在 review-r3/run/ 下
+        write_review(self.wd, "r3", objections=[(3, "REVISE")], where="review-r3/run")
+        missing, verdict, _ = worker.check_review_result(self.wd, "r3", {"blocking": []})
+        self.assertEqual(verdict["_source"], "review-r3/run/verdict.json")
+        self.assertIn("review-r3/run/verdict.json", missing[0]["issue"])
+        # 提示词规定的布局：runs/r3-<序号>/ 取序号最大的正式运行，忽略 --check 归档；运行归档优先于顶层的旧副本
+        write_review(self.wd, "r3", where="runs/r3-2")
+        write_review(self.wd, "r3", objections=[(1, "REVISE")], where="runs/r3-10")
+        write_review(self.wd, "r3", objections=[(3, "REVISE")], where="runs/r3-check-11")
+        write_review(self.wd, "r3")
+        missing, verdict, _ = worker.check_review_result(self.wd, "r3", {"blocking": []})
+        self.assertEqual(verdict["_source"], "runs/r3-10/verdict.json")
+        self.assertEqual([m["location"] for m in missing], ["review-r3/critiques/01-security-auditor.md"])
+        # 其他阶段的运行归档不混用
+        self.assertIsNone(worker.latest_council_archive(self.wd, "r2"))
+
+    def test_invalid_latest_verdict_does_not_fall_back_to_older_run(self):
+        """审查复现：r3-1 判定通过，最新的 r3-2 为研讨不完整时入口实际写出的格式（complete=false、没有结构化表决）"""
+        write_review(self.wd, "r3", where="runs/r3-1")
+        (self.wd / "runs/r3-2").mkdir(parents=True)
+        (self.wd / "runs/r3-2/verdict.json").write_text(json.dumps(
+            {"complete": False, "problems": ["无法核对正式结果：summary.json 不存在"], "status": None, "quorum_met": None}))
+        missing, verdict, warning = worker.check_review_result(self.wd, "r3", {"blocking": []})
+        self.assertEqual((missing, verdict), ([], None))
+        self.assertIn("runs/r3-2/verdict.json 没有结构化表决", warning)
+        self.assertIn("研讨不完整", warning)
+        # 最新归档里根本没有 verdict.json（运行被中断）同样不回退
+        (self.wd / "runs/r3-2/verdict.json").unlink()
+        warning = worker.check_review_result(self.wd, "r3", {"blocking": []})[2]
+        self.assertIn("正式运行归档 runs/r3-2/ 中没有 verdict.json", warning)
+        # 损坏的 JSON
+        (self.wd / "runs/r3-2/verdict.json").write_text("{")
+        self.assertIn("无法读取或解析", worker.check_review_result(self.wd, "r3", {"blocking": []})[2])
+
+    def test_declared_archive_must_be_the_latest_formal_run(self):
+        write_review(self.wd, "r3", where="runs/r3-1")
+        write_review(self.wd, "r3", objections=[(3, "REVISE")], where="runs/r3-2")
+        for declared in ("runs/r3-2", "runs/r3-2/", "./runs/r3-2"):
+            missing, verdict, warning = worker.check_review_result(self.wd, "r3", {"archive_dir": declared, "blocking": []})
+            self.assertIsNone(warning, declared)
+            self.assertEqual(len(missing), 1, declared)
+        # 声明较早的运行：不能确认采用的是哪一次，判为无法核对（不采用 r3-1 的通过结果）
+        missing, verdict, warning = worker.check_review_result(self.wd, "r3", {"archive_dir": "runs/r3-1", "blocking": []})
+        self.assertEqual((missing, verdict), ([], None))
+        self.assertIn("最新一次正式运行是 runs/r3-2", warning)
+        # 不是本阶段正式运行归档的路径一律拒绝
+        for declared in ("runs/r3-check-3", "runs/r2-2", "../other/runs/r3-2", "/abs/runs/r3-2", "review-r3"):
+            self.assertIsNotNone(worker.check_review_result(self.wd, "r3", {"archive_dir": declared, "blocking": []})[2], declared)
+        # 只含当前目录的写法：返回统一的非法路径提示，不抛异常
+        for declared in (".", "./", " ./ "):
+            missing, verdict, warning = worker.check_review_result(self.wd, "r3", {"archive_dir": declared, "blocking": []})
+            self.assertEqual((missing, verdict), ([], None), declared)
+            self.assertIn("不是合法的相对路径", warning, declared)
+
+    def test_declared_archive_relative_to_project_dir(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "declared", "title": "t", "body": "b"})
+            write_review(wd, "r2", objections=[(1, "REVISE")], where="runs/r2-1")
+            rel = f"{wd.relative_to(worker.HOME)}/runs/r2-1"
+            missing, _, warning = worker.check_review_result(wd, "r2", {"archive_dir": rel, "blocking": []})
+            self.assertIsNone(warning)
+            self.assertEqual(len(missing), 1)
+
+    def test_missing_or_old_verdict_only_warns(self):
+        missing, verdict, warning = worker.check_review_result(self.wd, "r2", {"blocking": []})
+        self.assertEqual((missing, verdict), ([], None))
+        self.assertIn("未找到本阶段的正式运行归档", warning)
+        (self.wd / "review-r2").mkdir()
+        (self.wd / "review-r2/verdict.json").write_text(json.dumps({"complete": True, "quorum_met": True}))
+        self.assertIn("版本过旧", worker.check_review_result(self.wd, "r2", {"blocking": []})[2])
+
+    def test_run_stage_backfills_blocking_without_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "verdict", "title": "t", "body": "b"})
+            write_review(wd, "r3", objections=[(3, "REVISE")])
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "verdict"}
+            calls = []
+            def run_claude(wd, stage, attempt):
+                calls.append(attempt)
+                (wd / "sota/stages/r3.json").write_text(json.dumps({"status": "done", "blocking": []}))
+                return 0, {}, ""
+            with patch.object(w, "run_preflight"), patch.object(w, "report") as report, patch.object(w, "run_claude", side_effect=run_claude):
+                result = w.run_stage(wd, "r3")
+            self.assertEqual(calls, [1], "补记不重跑阶段")
+            self.assertEqual(result["blocking"][0]["source"], "worker")
+            saved = json.loads((wd / "sota/stages/r3.json").read_text())
+            self.assertEqual(saved["blocking"], result["blocking"], "补记写回讨论目录，供修订阶段使用")
+            errors = [(a[1], k) for a, k in report.call_args_list if a[0] == "error"]
+            self.assertEqual(len(errors), 1)
+            self.assertIn("执行器已按 review-r3/verdict.json 补记", errors[0][0])
+            self.assertTrue(errors[0][1].get("internal"))
+            record = json.loads((wd / "sota/seat-verdicts/r3.json").read_text())
+            self.assertIs(record["passable"], False)
+            self.assertEqual(record["source"], "review-r3/verdict.json")
+            self.assertEqual(record["seat_verdicts"][3]["critiques"], "REVISE")
+            self.assertEqual(len(record["added_blocking"]), 1)
+            self.assertNotIn("r3", w.invalid)
+
+    def test_run_stage_reports_other_not_passable_reasons(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "verdict-quick", "title": "t", "body": "b"})
+            write_review(wd, "r2", reasons=["quick 深度没有互评，只能收集意见，不能作为通过依据"])
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "verdict-quick"}
+            def run_claude(wd, stage, attempt):
+                (wd / "sota/stages/r2.json").write_text('{"status":"done","blocking":[]}')
+                return 0, {}, ""
+            with patch.object(w, "run_preflight"), patch.object(w, "report") as report, patch.object(w, "run_claude", side_effect=run_claude):
+                self.assertEqual(w.run_stage(wd, "r2")["blocking"], [])
+            self.assertTrue(any("passable=false" in str(a[1]) and "quick" in str(a[1]) for a, k in report.call_args_list if a[0] == "info"))
+
+    def test_run_stage_without_verdict_still_completes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "verdict-none", "title": "t", "body": "b"})
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "verdict-none"}
+            def run_claude(wd, stage, attempt):
+                (wd / "sota/stages/r2.json").write_text('{"status":"done","blocking":[]}')
+                return 0, {}, ""
+            with patch.object(w, "run_preflight"), patch.object(w, "report") as report, patch.object(w, "run_claude", side_effect=run_claude):
+                self.assertEqual(w.run_stage(wd, "r2")["blocking"], [])
+            self.assertTrue(any("无法核对各席表决" in str(a[1]) and k.get("internal") for a, k in report.call_args_list if a[0] == "error"),
+                            "无法核对记为后台错误，提醒人工核对")
+
+    def test_review_prompt_uses_entry_verdict(self):
+        p = worker.build_prompt(worker.HOME / "debates" / "007-sota-x", "r3")
+        for key in ("verdict.json", "strong_objections", "strong_unparsed", "passable", "critiques/"):
+            self.assertIn(key, p)
+        self.assertIn("strong_objections", worker.build_prompt(worker.HOME / "debates" / "007-sota-x", "rev3"))
+
+
+USAGE_RESULT = ("You are currently using your subscription to power your Claude Code usage\n\n"
+                "Current session: {s}% used · resets Oct 7, 1:10pm (Asia/Shanghai)\n"
+                "Current week (all models): {w}% used · resets Oct 14, 3am (Asia/Shanghai)\n")
+
+
+class UsageSnapshots(unittest.TestCase):
+    def test_parse_claude_usage(self):
+        raw = json.dumps({"type": "result", "num_turns": 0, "result": USAGE_RESULT.format(s=87, w=8)})
+        self.assertEqual(worker.parse_claude_usage(raw), {"session": 87.0, "week": 8.0})
+        self.assertEqual(worker.parse_claude_usage("not json"), {})
+
+    def test_stage_records_host_model_and_usage_before_and_after(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "AGENT_USER", ""):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "usage", "title": "t", "body": "b"})
+            counter = Path(tmp) / "usage-count"
+            counter.write_text("0")
+            fake = Path(tmp) / "claude"
+            # /usage 第一次返回 16%/2%，第二次 31%/4%；阶段会话报告 init 模型与用量
+            fake.write_text(
+                f"#!{sys.executable}\nimport json,re,sys\n"
+                "a=sys.argv[sys.argv.index('-p')+1]\n"
+                "if a=='/usage':\n"
+                f"    c=int(open({str(counter)!r}).read()); open({str(counter)!r},'w').write(str(c+1))\n"
+                f"    print(json.dumps({{'type':'result','result':{USAGE_RESULT!r}.format(s=[16,31][c],w=[2,4][c])}})); sys.exit(0)\n"
+                "d=re.search(r'(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json',a)\n"
+                "json.dump({'status':'done','summary':'ok'},open(d.group(1)+'/sota/stages/'+d.group(2)+'.json','w'))\n"
+                "print(json.dumps({'type':'system','subtype':'init','model':'claude-opus-5-5'}))\n"
+                "print(json.dumps({'type':'result','is_error':False,'total_cost_usd':0.98,'duration_ms':861000,'num_turns':18,"
+                "'modelUsage':{'claude-opus-5-5':{'inputTokens':34,'outputTokens':11368,'costUSD':0.98}}}))\n")
+            fake.chmod(0o755)
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "usage"}
+            def preflight(wd, stage):
+                w.preflight_out = "讨论组额度检查\n结论：可以开始\n"
+            with patch.object(worker, "CLAUDE_BIN", str(fake)), patch.object(worker, "USAGE_SNAPSHOTS", True), \
+                 patch.object(worker, "CLAUDE_MODEL", "claude-sonnet-5-5"), \
+                 patch.object(w, "run_preflight", side_effect=preflight), patch.object(w, "report") as report:
+                w.run_stage(wd, "rev2")
+            [run] = list((wd / "sota" / "usage").iterdir())
+            self.assertTrue(run.name.startswith("rev2-") and run.name.endswith("-a1"))
+            host = json.loads((run / "host.json").read_text())
+            self.assertEqual(host["requested_model"], "claude-sonnet-5-5")
+            self.assertEqual(host["init_model"], "claude-opus-5-5")
+            self.assertEqual(host["model_usage"]["claude-opus-5-5"]["costUSD"], 0.98)
+            self.assertEqual(host["claude_usage"], {"pre": {"session": 16.0, "week": 2.0}, "post": {"session": 31.0, "week": 4.0}})
+            self.assertIn("结论：可以开始", (run / "preflight.txt").read_text())
+            self.assertTrue((run / "claude-usage-pre.json").exists() and (run / "claude-usage-post.json").exists())
+            info = [a[1] for a, k in report.call_args_list if a[0] == "info" and "用量" in str(a[1])]
+            self.assertEqual(len(info), 1)
+            self.assertIn("5 小时窗口 16%→31%，周窗口 2%→4%", info[0])
+            self.assertIn("API 等价 $0.98", info[0])
+            self.assertIn("与固定值不一致", info[0])
+
+    def test_busy_marker_covers_post_snapshot_and_adoption(self):
+        """部署在 busy 标记不存在时立即重启执行器：后置额度快照与结果采用期间标记必须仍在"""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "busy", "title": "t", "body": "b"})
+            write_review(wd, "r3", objections=[(3, "REVISE")])
+            busy = Path(tmp) / "state" / "busy.json"
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "busy"}
+            seen = []
+            def usage():
+                seen.append(("usage", busy.exists()))
+                return None
+            real_check = w.check_review
+            def check(*a):
+                seen.append(("check", busy.exists()))
+                return real_check(*a)
+            real_save = worker.save_invalid_stages
+            def save(t, stages):
+                seen.append(("save", busy.exists()))
+                return real_save(t, stages)
+            def run_claude(wd, stage, attempt):
+                (wd / "sota/stages/r3.json").write_text('{"status":"done","blocking":[]}')
+                return 0, {}, ""
+            with patch.object(w, "run_preflight"), patch.object(w, "report"), patch.object(w, "run_claude", side_effect=run_claude), \
+                 patch.object(w, "claude_usage", side_effect=usage), patch.object(w, "check_review", side_effect=check), \
+                 patch.object(worker, "save_invalid_stages", side_effect=save):
+                w.run_stage(wd, "r3")
+            self.assertEqual(seen, [("save", False), ("usage", True), ("usage", True), ("check", True), ("save", True)])
+            self.assertFalse(busy.exists(), "阶段结束后清除")
+
+    def test_usage_snapshot_runs_in_empty_dir_with_local_settings_only(self):
+        calls = []
+        def run_agent(cmd, timeout, cwd=None):
+            calls.append((cmd, cwd, os.path.isdir(cwd), os.listdir(cwd), oct(os.stat(cwd).st_mode & 0o777)))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": USAGE_RESULT.format(s=1, w=2)}), "")
+        with patch.object(worker, "USAGE_SNAPSHOTS", True), patch.object(worker, "run_agent", side_effect=run_agent):
+            raw = worker.Worker().claude_usage()
+        self.assertEqual(worker.parse_claude_usage(raw), {"session": 1.0, "week": 2.0})
+        [(cmd, cwd, existed, entries, mode)] = calls
+        self.assertEqual(cmd[-2:], ["--setting-sources", "local"])
+        self.assertNotEqual(Path(cwd), worker.HOME)
+        self.assertTrue(existed)
+        self.assertEqual((entries, mode), ([], "0o755"))
+        self.assertFalse(os.path.exists(cwd), "用完即删")
+
+    def test_usage_failure_does_not_block_stage(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "usage-fail", "title": "t", "body": "b"})
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "usage-fail"}
+            def run_claude(wd, stage, attempt):
+                (wd / "sota/stages/rev2.json").write_text('{"status":"done"}')
+                return 0, {}, ""
+            with patch.object(worker, "USAGE_SNAPSHOTS", True), patch.object(worker, "run_agent", side_effect=OSError("no claude")), \
+                 patch.object(w, "run_preflight"), patch.object(w, "report") as report, patch.object(w, "run_claude", side_effect=run_claude):
+                self.assertEqual(w.run_stage(wd, "rev2")["status"], "done")
+            info = [a[1] for a, k in report.call_args_list if a[0] == "info" and "用量" in str(a[1])]
+            self.assertIn("未固定", info[0])
+            self.assertNotIn("5 小时窗口", info[0])
 
 
 class ProjectRootAnchoring(unittest.TestCase):
