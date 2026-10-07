@@ -45,6 +45,7 @@ id_ed25519*
 # 系统与编辑器
 .DS_Store
 *.log
+*.swp
 .idea/
 .vscode/
 __pycache__/

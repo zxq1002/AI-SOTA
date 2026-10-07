@@ -1,6 +1,6 @@
 # 议题申请与讨论执行器
 
-> 版本 v1.9.2 · 更新日期 2026-10-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.10.0 · 更新日期 2026-10-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 读者在站点提交议题，经邮箱校验与管理员审批后排队，由服务器上的讨论执行器按讨论组项目规约逐个完成多轮讨论；终稿经敏感信息审核后上架。端到端时序见[架构与流程 §2.2](architecture.md#22-议题讨论到上架)。
 
@@ -33,6 +33,8 @@ flowchart LR
 - 在部署服务器上以调度器用户（默认 `aidg-worker`）运行 systemd 服务 `ai-sota-discuss`；模型会话、CLI 检查与额度脚本以另一 UID 的模型用户（默认 `aidg`）运行，两者均不得属于 sudo、docker 等特权组。调度器只获准通过 root 所有的启动器切换到模型用户，启动器为会话设置 no-new-privileges。执行器只依赖 Python 3 标准库；经本机回环端口 `127.0.0.1:3080` 调用站点内部接口（令牌认证，Caddy 对外屏蔽 `/internal/`）。
 - 讨论目录为讨论组项目下的 `debates/NNN-sota-<议题标识>/`，议题原文以“不可信数据”标记写入 `input/topic.md`。按规约分阶段推进：第 1 轮研讨 → 执笔初稿 → 第 2 轮复审 → 修订 → 第 3 轮复审 → 修订 →（第 3 轮后仍有阻塞项才进行）第 4 轮复审 → 修订 → Codex 终审与定稿。每个阶段是一次独立的 `claude -p` 会话，结果写入 `sota/stages/<阶段>.json`；会话日志写在调度器私有的状态目录 `~aidg-worker/.ai-sota-worker/logs/<讨论目录名>/`，不放在模型可写的讨论目录中。
 - **研讨与复审的发起**：按讨论组规约，council 一律经讨论组入口 `scripts/council-run.sh` 发起，主持会话先用 `--check` 核对席位与机型（入口拒绝 `--dry-run`），每次运行用 `--archive-dir` 把归档放在议题目录的 `runs/` 下，再把正式产物复制到 `council-r1/`、`review-rN/`。阶段提示词写明入口退出码的处理：0 完成；1 额度有风险时加 `--accept-risk` 重跑一次（调度器已在阶段开始前完成额度检查并决定继续）；2 额度不建议开始时在阶段结果中标记 `quota_blocked`，调度器等额度恢复后重做本阶段，不计入失败次数；3 启动错误、4 研讨不完整、5 超时或中断时按失败处理。直接调用插件的 `orchestrate.sh council` 不受讨论组配置与启动校验保障，结果不得作为通过依据，hook 一律拒绝。
+- **复审表决核对**：插件 `summary.json` 的法定人数只反映独立作答阶段，互评、修订阶段的 REVISE 只在各席原文中。表决由讨论组入口解析（`scripts/lib/council-result.py`，严格格式与判定见讨论组 `CLAUDE.md`），写入归档的 `verdict.json`：`strong_objections` 为核验席、质疑席最终表决为异议的席位，`strong_unparsed` 为表决无法解析的强席位，两者非空或研讨不完整、深度为 quick 时 `passable=false`。第 2–4 轮复审完成后，执行器只读这些结构化字段，不解析席位原文。入口只在正式运行时创建归档并写出 `verdict.json`（`--check` 用 `rN-check-<序号>`，不计入），执行器读运行归档中的原件，不依赖主持人复制，且只认一个归档：本阶段最新一次正式运行（`runs/rN-<序号>/` 取序号最大的，没有时取 `review-rN/run/`）。复审阶段结果须用 `archive_dir` 声明采用的归档，声明的不是最新一次正式运行、或不是本阶段的正式运行归档时判为无法核对；该归档的 `verdict.json` 缺失、无法解析或没有结构化表决（如研讨不完整时入口只写出 `complete=false`）时同样判为无法核对，不回退到更早的运行或顶层副本，以免采用过时的通过结果。没有任何正式运行归档时才读 `review-rN/` 顶层的副本。入口列出的强席位在阶段结果的 `blocking` 中没有对应阻塞项时（逐项只看 `seat` 字段，按席位名、“核验席/质疑席”或 persona 匹配；`issue`、`location` 等正文提到席位名不算），执行器按 `verdict.json` 补记到阶段结果（`source: "worker"`，写回 `sota/stages/rN.json` 供修订阶段使用），并在仅后台可见的动态中告警；不重跑本阶段，也不因此中断议题。`passable=false` 的其他原因只记入后台动态。入口判定与补记内容写入 `sota/seat-verdicts/rN.json`；无法核对时，后台动态记一条错误级告警，写明原因，提醒人工对照 `critiques/` 原文确认；阶段结果照常采用。
+- **用量记录**：每个阶段前后各运行一次 `claude -p "/usage" --output-format json --setting-sources local`（CLI 内置命令，不消耗额度；与讨论组预检一致，在调度器新建的空目录中运行且只加载 local 设置，讨论组项目与用户级的 hooks 不随快照执行），与本阶段放行时的额度检查输出、宿主会话的模型（`init` 事件与 `modelUsage`）、用时、轮数和 API 等价成本一起写入讨论目录的 `sota/usage/<阶段>-<时间>-a<次>/`（`preflight.txt`、`claude-usage-pre.json`、`claude-usage-post.json`、`host.json`），后台动态记一行摘要，含 Claude 5 小时窗口与周窗口的前后变化；固定了宿主模型而会话报告的模型不一致时一并提示。额度为账号级数据，同一账号在其他机器上的使用也会计入差值。Codex 与 Antigravity 的额度取自下一阶段开始前的额度检查。快照失败不影响讨论；`WORKER_USAGE_SNAPSHOTS=0` 可关闭。执行器的 busy 标记覆盖模型会话、后置快照与结果采用，部署不会在阶段结果已写出、失效标记尚未清除时重启执行器。
 - **额度**：额度判断由讨论组自己负责（其 `CLAUDE.md` 与 `scripts/quota-preflight.sh`，阈值也以脚本为准）。执行器在每个阶段开始前运行该脚本，不加 `--no-probe`（三家的首选查询均为 CLI 内置命令或账号级只读调用，不消耗额度；`--no-probe` 只跳过会消耗额度的兜底探测，首选查询失败时就无从判断）。脚本的文本输出存入讨论目录的 `sota/preflight.txt`；机器可读判定经 `QUOTA_RESULT_FILE` 写入 `sota/preflight.json`，额度、插件配置、席位配置分开定级，执行器按不可信数据校验后以它为准（判定文件缺失或无效时回退到解析文本输出）。按结论处理站点状态：退出码 0 直接开始；1（有风险）继续讨论，并在议题动态中记录风险明细（仅后台可见）；2 且只是额度不足（含 Claude 服务端已限流）时把阶段标为“等待额度”，前台与后台显示不可用的模型、明细与脚本给出的恢复时间，每 30 分钟复查一次，恢复后自动继续；2 且插件配置或席位配置不通过（额度重置无法恢复）时阶段标为“暂停”，前台只提示环境维护、不给出恢复时间，明细只记入仅后台可见的动态（同一问题只记一次），每 30 分钟复查，修复后自动继续；5（预检超时或被中断，额度未判定，讨论组入口同样会拒绝启动）时提示“额度检查未完成”并在复查间隔后重试，脚本超过执行器的硬上限 660 秒被终止时同样处理；其他退出码（如 3 参数无效）以及脚本无法启动（权限、启动器或解释器缺失等）按环境问题暂停。任何一种情况都不会在额度未判定时开始讨论。插件全局配置 `~/.claude-octopus/config/providers.json` 插件不会自动创建，部署时模型用户缺少该文件则以讨论组项目副本 `.claude/octopus-providers.json` 初始化（已存在不覆盖）。后台“议题”页显示最近一次检查的结论与各检查项明细。阶段执行中若因额度耗尽中断，稍后重新检查额度，恢复后从该阶段已有产物续做，不计入失败次数。
 - **失败与恢复**：同一阶段非额度原因连续 2 次未完成，议题标记为“讨论中断”；管理员重新排队后从中断阶段继续，已完成的阶段不重做。管理员取消后，执行器在下一次心跳（1 分钟内）终止当前会话；取消后删除议题，内部接口返回 404 同样终止，临时网络故障则保留任务。每次模型侧运行（阶段会话、额度检查、CLI 版本与登录检查）都放在调度器创建的独立子 cgroup 中（systemd `Delegate=yes`），运行结束后无论成败都用 `cgroup.kill` 整组回收，用 `setsid`、`nohup` 或双重 fork 脱离会话的后台进程同样被清理，阶段产物只在回收之后读取。若 cgroup 未能确认清空（强杀超时或清理出错），本次产物不被采用，议题标记中断，执行器暂停领取新议题，每次领取前重试回收，全部回收后自动恢复；每次启动模型前，执行器先在调度器私有状态目录中把该阶段及其后各阶段记为失效（写入失败则不启动），回收确认并采用结果后才清除本阶段，终审的标记保留到终稿上传成功；因此即使清理失败后执行器重启，重新排队后这些阶段也必须重跑（含终审），不凭讨论目录里残留的完成结果跳过。任何阶段结果在仍有未回收模型进程时都不被采用。阶段超时或取消时先由限定启动器以模型 UID 向组内进程发 SIGTERM，30 秒后仍未退出则整组强杀。启动器核对自己确实位于分配的 cgroup 中，否则拒绝运行。执行器重启后继续处理“讨论中”的议题，讨论目录同时校验数据库 ID 与 publicId，避免删除后 ID 复用误接旧产物。终审结果必须明确 `passed=true` 才标记完成；未通过或缺少该字段则中断，不能进入终稿上架流程。
 - **更新**：部署时执行器文件有变化，若它空闲则立即重启；若正在讨论则不打断，由它空闲时自行退出、systemd 重新拉起加载新版本（`--restart-worker` 可强制立即重启，当前阶段从头重做）。执行器需要 cgroup v2 统一层级与内核 5.14 以上（`cgroup.kill`），安装脚本与执行器启动时都会检查。
@@ -49,7 +51,8 @@ systemd 服务环境变量（`/etc/ai-sota-discuss.env` 与服务文件每次部
 | `STAGE_MAX_ATTEMPTS` | 2 | 同一阶段非额度原因的最大尝试次数，用尽后议题标记为“讨论中断” |
 | `PREFLIGHT_RECHECK_MIN` | 30 | “等待额度”“暂停”（环境检查未通过）或额度耗尽后重新检查的间隔（分钟） |
 | `WORKER_HEARTBEAT_SEC` / `WORKER_ACTIVITY_REPORT_SEC` | 60 / 60 | 心跳与阶段内进度快照的上报间隔（秒） |
-| `CLAUDE_HOST_MODEL` | 空 | 主持会话使用的模型，传给 `claude --model`；空则用 CLI 默认 |
+| `CLAUDE_HOST_MODEL` | 空 | 主持会话使用的模型，传给 `claude --model`；空则用 CLI 默认。由 `deploy.env` 的 `DISCUSS_HOST_MODEL` 写入，不要手工修改 |
+| `WORKER_USAGE_SNAPSHOTS` | 1 | 置 0 时不在阶段前后保存 Claude 额度快照 |
 | `CLAUDE_BIN` | claude | Claude Code 命令 |
 | `*_STAGE_TIMEOUT_MIN`、`STAGE_TIMEOUT_MIN` | 见上文 | 各类阶段的时间预算 |
 | `WORKER_LOG_FILE_MB` / `WORKER_LOG_RETENTION_DAYS` / `WORKER_LOG_TOTAL_MB` | 8 / 30 / 512 | 私有会话日志的单文件上限、保留天数与总容量 |
@@ -70,6 +73,7 @@ systemd 服务环境变量（`/etc/ai-sota-discuss.env` 与服务文件每次部
 | `PUBLIC_URL` | HTTPS 时按域名生成 | HTTP 模式启用 SMTP 时必须提供真实对外源地址，或把 `DOMAIN` 写成 `http://站点域名`；`CHECK_URL` 只用于连通性检查，不作为邮件链接地址。部署时回显最终采用的邮件链接地址。部署在连接服务器前调用应用同一解析器，拒绝非法 IPv4/IPv6 字面量及越界端口，并规范化源地址；无本机 Node 时使用 Docker 的 `node:26.10.0-alpine` 校验镜像（首次可能拉取镜像），校验容器不联网且只读挂载必要文件。均未填写时部署脚本拒绝启用发信；直接运行站点则关闭议题发信接口，明确提示配置。启动日志区分“未配置”与“已设置但无效” |
 | `DISCUSS_REPO_REF` | 无（使用锁定的已验证提交） | 同步讨论组项目的指定提交或标签，也可用 `--discuss-ref` 指定；与锁定提交不同即为未验证版本，见 §7 |
 | `DISCUSS_REPO_DIR` | 无 | 本机讨论组项目目录（相对路径按本项目根目录解析）；部署时上传其中已提交的规约、配置与脚本（不含 `debates/`、`poster/`），服务器上已有的讨论产物保留 |
+| `DISCUSS_HOST_MODEL` | 空（示例为 `claude-opus-5-5`） | 讨论宿主会话（主持、执笔、修订与终审）使用的模型，部署时写入执行器的 `CLAUDE_HOST_MODEL`；留空沿用 Claude Code 默认模型（可能随账号或 CLI 版本变化），部署时提示未固定 |
 | `DISCUSS_AGENTS_UPDATE` | true | 部署时检查并安装或升级 Claude Code、Codex、Antigravity 与 claude-octopus 插件；`--skip-agents` 可临时跳过 |
 
 CLI 的安装与升级使用各自官方的安装脚本：Claude Code `https://claude.ai/install.sh`（升级用 `claude update`）、Codex `https://chatgpt.com/codex/install.sh`（同一脚本升级）、Antigravity `https://antigravity.google/cli/install.sh`（升级用 `agy update`）；插件来自 `https://github.com/nyldn/plugins.git` 的 `octo@nyldn-plugins`，规约要求 ≥ 11.9.2。
@@ -110,6 +114,7 @@ DISCUSS_DIR/                          讨论组项目（规约、脚本）；deb
 | 规约 | `CLAUDE.md`（成员、席位、轮次、表决与质量要求） | 每个阶段的主持会话遵守规约；执行器启动时检查该文件存在 |
 | 额度与环境检查 | `scripts/quota-preflight.sh`：退出码 0/1/2/3/5，`QUOTA_RESULT_FILE` 机器可读判定 | 每个阶段开始前运行，按判定开始、记录风险、等待额度、暂停或重试，见 §3 |
 | council 入口 | `scripts/council-run.sh`：`--check`、`--archive-dir`、`--accept-risk`，退出码 0–5，阶段上限合计 8100 秒 | 阶段提示词规定用法与退出码处理，hook 为入口补长超时并拒绝直接调用插件 council，见 §3 |
+| 结构化表决 | `scripts/lib/council-result.py` 写入归档 `verdict.json` 的 `seat_verdicts`、`strong_objections`、`strong_unparsed`、`passable`、`not_passable_reasons` | 复审阶段结束后只读这些字段，强席位异议在阶段结果中漏记时补记，见 §3 |
 | 插件配置 | `.claude/octopus-providers.json`（项目专用配置） | 部署时模型用户缺少全局插件配置则以它初始化 |
 
 **版本固定**：AI-SOTA 仓库的 `discuss/discussion-group.lock` 记录已验证可配合的讨论组提交。部署时：
@@ -121,8 +126,8 @@ DISCUSS_DIR/                          讨论组项目（规约、脚本）；deb
 
 **兼容测试**（`discuss/test_discussion_compat.py`，`npm test` 会一并运行）：
 
-- 契约样本（始终运行）：`discuss/fixtures/discussion-group/` 是在锁定版本上用替身 CLI 运行真实预检脚本得到的输出，覆盖可以开始、有风险、额度不足、全局插件配置缺失、用项目副本初始化全局配置、项目副本缺少核验席路由六种情况，校验执行器分别作出开始、记录风险后继续、等待额度、环境暂停的处理；另校验退出码 5 的处理、判定文件的校验，以及阶段提示词与 hook 对入口的约定。
-- 真实脚本（设置 `DISCUSSION_GROUP_DIR` 时运行；部署时自动指向即将同步的版本）：复制讨论组项目到临时目录，用替身 CLI 与替身插件运行其 `quota-preflight.sh` 和 `council-run.sh --check`，确认上述六种情况得到相同处理、检查项名称与样本一致、入口拒绝 `--dry-run` 与等号参数、退出码表与超时预算符合执行器的假设，并核对插件配置副本的结构。替身拒绝任何正式运行，不发起真实研讨，不消耗额度。
+- 契约样本（始终运行）：`discuss/fixtures/discussion-group/` 是在锁定版本上用替身 CLI 运行真实预检脚本得到的输出，覆盖可以开始、有风险、额度不足、全局插件配置缺失、用项目副本初始化全局配置、项目副本缺少核验席路由六种情况，校验执行器分别作出开始、记录风险后继续、等待额度、环境暂停的处理；另有用合成席位原文运行真实 `scripts/lib/council-result.py` 得到的 `verdict.json`（全部通过、核验席互评改投 REVISE、质疑席表决无法解析），校验执行器的补记；另校验退出码 5 的处理、判定文件的校验，以及阶段提示词与 hook 对入口的约定。
+- 真实脚本（设置 `DISCUSSION_GROUP_DIR` 时运行；部署时自动指向即将同步的版本）：复制讨论组项目到临时目录，用替身 CLI 与替身插件运行其 `quota-preflight.sh` 和 `council-run.sh --check`，并用合成席位原文运行 `scripts/lib/council-result.py`，确认上述六种情况得到相同处理、检查项名称与样本一致、`verdict.json` 的结构化表决与样本一致、入口拒绝 `--dry-run` 与等号参数、退出码表与超时预算符合执行器的假设，并核对插件配置副本的结构。替身拒绝任何正式运行，不发起真实研讨，不消耗额度。
 - 部署门槛：设置 `DISCUSSION_GROUP_DIR` 时，本机缺少 `python3` 即判测试失败（不再跳过执行器与兼容测试）；`deploy.sh` 同步讨论组项目前也会检查 `python3`，缺少时在连接服务器前中止。
 - 替身只模拟三家 CLI 的额度查询与插件的席位计划，不能证明真实 CLI、插件与模型服务的行为；真实环境的兼容性仍以部署后的首个议题为准。
 
