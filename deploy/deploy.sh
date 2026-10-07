@@ -402,6 +402,8 @@ prepare_discuss_repo() {
   local head
   head=$(git -C "$DISCUSS_REPO_DIR" rev-parse HEAD 2>/dev/null || true)
   [ "$head" = "$DISCUSS_COMMIT" ] || warn "讨论组仓库当前检出为 ${head:0:12}，同步的是提交 ${DISCUSS_COMMIT:0:12}（不含工作区修改）"
+  # 兼容测试与执行器测试依赖 python3；缺少时测试会跳过，不能作为部署依据
+  $SKIP_TESTS || command -v python3 >/dev/null 2>&1 || die "同步讨论组项目前须运行兼容测试，本机缺少 python3"
   DISCUSS_EXPORT=$(mktemp -d)
   trap 'rm -rf "$DISCUSS_EXPORT"' EXIT
   discuss_archive | tar -xf - -C "$DISCUSS_EXPORT" || die "导出讨论组项目失败"
