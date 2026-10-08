@@ -666,18 +666,22 @@ export function settingsPage({ csrf, backup, notify, info, security, adminUser =
 
   <form class="panel" id="notify" method="post" action="/admin/settings/notify">
     ${csrfField(csrf)}
-    <h2>待审批通知</h2>
-    <p class="desc">新议题通过邮箱校验、进入待审批时通知管理员，可同时启用多种方式。</p>
+    <h2>通知设置</h2>
+    <p class="desc">管理员通知的发送方式，两种方式相互独立，可任选其一或同时启用；所有管理员通知共用这里的设置。当前触发的通知：新议题通过邮箱校验、进入待审批。</p>
     <div class="grid-2">
-      <div class="field"><label class="check"><input type="checkbox" name="pushEnabled" value="1" ${notify.settings.push.enabled && notify.pushAvailable ? raw('checked') : ''} ${notify.pushAvailable ? '' : raw('disabled')}> PushPlus 推送</label>
-        <span class="hint">${notify.pushAvailable ? '令牌已在部署配置中设置。' : '未配置 PUSHPLUS_TOKEN，请在 deploy.env 中设置后重新部署。'}</span></div>
-      <div class="field"><label for="nt-channel">PushPlus 渠道（PUSHPLUS_CHANNEL）</label>
-        <select id="nt-channel" name="pushChannel">${Object.entries(PUSH_CHANNELS).map(([k, v]) => html`<option value="${k}" ${notify.settings.push.channel === k ? raw('selected') : ''}>${k === 'cmcc' ? `${v}（中国移动）` : v}</option>`)}</select>
-        <span class="hint">默认新消息ClawBot，仅支持中国移动用户；渠道需已在 PushPlus 中配置。此处保存的值优先于部署配置。</span></div>
-      <div class="field"><label class="check"><input type="checkbox" name="mailEnabled" value="1" ${notify.settings.mail.enabled && notify.mailAvailable ? raw('checked') : ''} ${notify.mailAvailable ? '' : raw('disabled')}> 邮件通知</label>
-        <span class="hint">${notify.mailAvailable ? '使用站点已有的 SMTP 发信配置。' : '站点未配置 SMTP，无法发送邮件。'}</span></div>
-      <div class="field"><label for="nt-mail">接收邮箱</label>
-        <input id="nt-mail" name="mailTo" type="email" maxlength="254" value="${notify.settings.mail.to}" placeholder="admin@example.com" ${notify.mailAvailable ? '' : raw('disabled')}></div>
+      <fieldset class="notify-method">
+        <legend><label class="check"><input type="checkbox" name="pushEnabled" value="1" ${notify.settings.push.enabled && notify.pushAvailable ? raw('checked') : ''} ${notify.pushAvailable ? '' : raw('disabled')}> PushPlus 推送</label></legend>
+        <p class="hint">${notify.pushAvailable ? '令牌已在部署配置中设置。' : '未配置 PUSHPLUS_TOKEN，请在 deploy.env 中设置后重新部署。'}</p>
+        <div class="field"><label for="nt-channel">发送渠道（PUSHPLUS_CHANNEL）</label>
+          <select id="nt-channel" name="pushChannel">${Object.entries(PUSH_CHANNELS).map(([k, v]) => html`<option value="${k}" ${notify.settings.push.channel === k ? raw('selected') : ''}>${k === 'cmcc' ? `${v}（中国移动）` : v}</option>`)}</select>
+          <span class="hint">默认新消息ClawBot，仅支持中国移动用户；渠道需已在 PushPlus 中配置。此处保存的值优先于部署配置。</span></div>
+      </fieldset>
+      <fieldset class="notify-method">
+        <legend><label class="check"><input type="checkbox" name="mailEnabled" value="1" ${notify.settings.mail.enabled && notify.mailAvailable ? raw('checked') : ''} ${notify.mailAvailable ? '' : raw('disabled')}> 邮件通知</label></legend>
+        <p class="hint">${notify.mailAvailable ? '使用站点已有的 SMTP 发信配置。' : '站点未配置 SMTP，无法发送邮件。'}</p>
+        <div class="field"><label for="nt-mail">接收邮箱</label>
+          <input id="nt-mail" name="mailTo" type="email" maxlength="254" value="${notify.settings.mail.to}" placeholder="admin@example.com" ${notify.mailAvailable ? '' : raw('disabled')}></div>
+      </fieldset>
     </div>
     <div class="form-actions"><button class="btn primary" type="submit">保存</button></div>
   </form>

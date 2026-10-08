@@ -352,7 +352,7 @@ export function createTopicRoutes(d) {
     admin.post('/admin/settings/notify', async (req, reply) => {
       const next = saveNotifySettings(store.db, req.body, { pushAvailable: !!pusher, mailAvailable: !!mailer }, config);
       store.audit(actor(req), 'settings.notify', '', { push: next.push, mail: { enabled: next.mail.enabled } });
-      setFlash(reply, 'ok', '待审批通知设置已保存');
+      setFlash(reply, 'ok', '通知设置已保存');
       return back(reply, '/admin/settings#notify');
     });
 

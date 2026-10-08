@@ -80,6 +80,9 @@ form.inline { display: inline; margin: 0; }
 .flash.warn { border-left-color: var(--amber); background: var(--amber-soft); }
 
 .grid-2 { display: grid; gap: 0 20px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.notify-method { margin: 0 0 16px; padding: 4px 20px 8px; border: 1px solid var(--line); border-radius: var(--radius-lg); min-width: 0; align-content: start; }
+.notify-method legend { padding: 0 8px; font-weight: 600; color: var(--ink-2); }
+.notify-method > .hint { margin: 0 0 14px; font-size: var(--fs-xs); color: var(--muted); }
 .check { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-sm); cursor: pointer; }
 .check input { width: 16px; height: 16px; accent-color: var(--accent); }
 .form-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 8px; }
