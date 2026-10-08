@@ -238,7 +238,10 @@ ${showHero ? hero : ''}
   </nav>` : ''}
   <div class="list-end"></div>
 </div>`;
-  return layout({ title: q ? `搜索：${q}` : cat ? catName(cat) : '', body, isAdmin, assetVer, noindex: !!(q || tag), nav: 'reports' });
+  return layout({
+    title: q ? `搜索：${q}` : tag ? `标签：${tag}` : cat ? catName(cat) : '', body, isAdmin, assetVer, noindex: !!(q || tag), nav: 'reports',
+    path: qs('/', { cat, q, tag }),
+  });
 }
 
 // 一级章节保持可见，子章节可折叠；无脚本时仍可使用完整目录。
@@ -384,6 +387,8 @@ ${toc.length ? html`<button type="button" class="toc-fab" data-toc-open aria-con
   return layout({
     title: report.title,
     description: report.summary,
+    path: isHistory ? `${base}/v/${version.seq}` : base,
+    ogType: 'article',
     body,
     isAdmin,
     assetVer,
@@ -452,7 +457,7 @@ export function aboutPage({ counts, isAdmin, assetVer }) {
     <span>${g.source}</span>
   </div>
 </div>`;
-  return layout({ title: '关于 AI 讨论组', description: g.intro, body, isAdmin, assetVer, nav: 'about' });
+  return layout({ title: '关于 AI 讨论组', description: g.intro, path: '/about', body, isAdmin, assetVer, nav: 'about' });
 }
 
 // 关联分组页：组说明 + 按顺序列出成员
@@ -486,7 +491,7 @@ export function groupPage({ group, members, primaryId = null, isAdmin, assetVer 
   </li>`)}</ol>` : html`<div class="empty"><strong>这个分组还没有公开的报告</strong></div>`}
   <div class="list-end"></div>
 </div>`;
-  return layout({ title: group.title, description: group.description, body, isAdmin, assetVer, nav: 'reports' });
+  return layout({ title: group.title, description: group.description, path: `/g/${encodeURIComponent(group.slug)}`, body, isAdmin, assetVer, nav: 'reports' });
 }
 
 export function unlockPage({ report, error, assetVer }) {

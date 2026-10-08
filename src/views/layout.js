@@ -1,8 +1,40 @@
 // 页面骨架：顶栏（标志、导航、主题切换）、页脚
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { html, raw } from '../lib/html.js';
 import { config } from '../config.js';
 import { logoMark } from './mark.js';
 import { categories } from '../lib/categories.js';
+import { trustedSiteOrigin } from '../lib/site-url.js';
+
+// 社交分享图（scripts/og-image.mjs 生成）：静态资源按一年不可变缓存，
+// 地址带内容摘要作版本号，重新生成图片后分享平台与 CDN 会取到新图
+const OG_IMAGE = { path: '/static/img/og-cover.png', width: 1200, height: 630 };
+try {
+  const hash = createHash('sha1').update(readFileSync(new URL('../../public/img/og-cover.png', import.meta.url))).digest('hex');
+  OG_IMAGE.path += `?v=${hash.slice(0, 10)}`;
+} catch {
+  // 图片缺失时保留原路径
+}
+
+// 分享卡片元信息（微信、Telegram、X 等读取）：绝对地址只取显式配置的 PUBLIC_URL，
+// 不按请求 Host 拼接，避免页面里出现被伪造的主机名；未配置时省略 og:url 与 og:image，卡片只有文字
+function shareMeta(p, description) {
+  const origin = trustedSiteOrigin(config.publicUrl);
+  return html`<meta property="og:site_name" content="${config.siteTitle}">
+<meta property="og:type" content="${p.ogType || 'website'}">
+<meta property="og:title" content="${p.title || config.siteTitle}">
+<meta property="og:description" content="${description}">
+<meta property="og:locale" content="zh_CN">
+${origin && p.path ? html`<meta property="og:url" content="${origin}${p.path}">` : ''}
+${origin ? html`<meta property="og:image" content="${origin}${OG_IMAGE.path}">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="${OG_IMAGE.width}">
+<meta property="og:image:height" content="${OG_IMAGE.height}">
+<meta property="og:image:alt" content="${config.siteTitle}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="${origin}${OG_IMAGE.path}">` : html`<meta name="twitter:card" content="summary">`}`;
+}
 
 export const icons = {
   moon: raw('<svg class="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>'),
@@ -33,6 +65,8 @@ export function brand(href = '/', suffix = '') {
  * @param {*} p.body 主体 HTML
  * @param {string} [p.nav] 当前导航项：reports | topics | about
  * @param {string} [p.description]
+ * @param {string} [p.path] 页面规范路径（以 / 开头、已编码），用于分享卡片的 og:url
+ * @param {string} [p.ogType] 分享卡片类型：website（默认）| article
  * @param {boolean} [p.noindex]
  * @param {boolean} [p.progress] 顶栏显示阅读进度条
  * @param {*} [p.head] 额外 head 内容
@@ -43,13 +77,15 @@ export function layout(p) {
   const v = p.assetVer || '1';
   const fullTitle = p.title ? `${p.title} | ${config.siteTitle}` : config.siteTitle;
   const year = new Date().getFullYear();
+  const description = p.description || config.siteTagline;
   return html`<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>${fullTitle}</title>
-<meta name="description" content="${p.description || config.siteTagline}">
+<meta name="description" content="${description}">
+${shareMeta(p, description)}
 ${p.noindex ? raw('<meta name="robots" content="noindex, nofollow">') : ''}
 <meta name="theme-color" content="#f2f3ef" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#101315" media="(prefers-color-scheme: dark)">

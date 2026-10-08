@@ -1,6 +1,6 @@
 # 本地开发
 
-> 版本 v1.10.0 · 更新日期 2026-10-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.11.0 · 更新日期 2026-10-08 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
 
@@ -52,13 +52,13 @@ src/
     topics.js            前台议题页面
     admin.js             后台页面；admin-topics.js 后台议题页面
     mark.js              标志与刻度盘 SVG；cat-icons.js 报告类型图标
-public/                  样式（css/）、前端脚本（js/）、标志、字体（fonts/）；vendor/ 为构建时拷贝的 mermaid
+public/                  样式（css/）、前端脚本（js/）、标志、字体（fonts/）、分享图（img/og-cover.png）；vendor/ 为构建时拷贝的 mermaid
 cli/                     本地发布命令 publish.sh / publish.mjs（零依赖）
 discuss/                 讨论组执行器 worker.py（Python 3 标准库）及其单元测试 test_worker.py；
                          discussion-group.lock 固定已验证的讨论组提交，test_discussion_compat.py 与 fixtures/ 为接口兼容测试
 deploy/                  deploy.sh、discuss-setup.sh（执行器安装）、agent-launch.sh（模型身份启动器）、docker-compose.yml、配置模板
 scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（提交前检查）、check-public-url.mjs（部署时校验 PUBLIC_URL）、
-                         check-claude-hook.py（Claude Code hook 真实兼容性自检）
+                         check-claude-hook.py（Claude Code hook 真实兼容性自检）、og-image.mjs（用本机 Chrome 生成分享图）
 test/                    node:test 测试；worker.test.js 驱动执行器全流程；discuss-isolation.sh 为 UID 隔离集成测试；
                          check-sensitive.test.js 校验项目文档白名单与 .gitignore 一致
 docs/                    项目文档（入口与导航见根目录 README.md，更新历史见 CHANGELOG.md）

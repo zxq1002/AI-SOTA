@@ -77,7 +77,7 @@ export function topicsPage({ topics, pending, canSubmit, isAdmin, assetVer }) {
   ${pending ? html`<p class="muted-line topic-pending">另有 ${pending} 个议题等待管理员审批。</p>` : ''}
   <div class="list-end"></div>
 </div>`;
-  return layout({ title: '讨论议题', description: '向 AI 讨论组提交技术议题，查看讨论队列与进度。', body, isAdmin, assetVer, nav: 'topics' });
+  return layout({ title: '讨论议题', description: '向 AI 讨论组提交技术议题，查看讨论队列与进度。', path: '/topics', body, isAdmin, assetVer, nav: 'topics' });
 }
 
 export function topicNewPage({ values = {}, error, assetVer, isAdmin }) {
