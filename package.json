@@ -1,6 +1,6 @@
 {
   "name": "ai-sota",
-  "version": "1.12.1",
+  "version": "1.12.2",
   "private": true,
   "description": "AI 讨论组共识报告发布站点",
   "type": "module",
@@ -23,7 +23,7 @@
     "@fastify/static": "^10.1.5",
     "diff": "^9.0.0",
     "fastify": "^5.12.5",
-    "highlight.js": "^11.12.1",
+    "highlight.js": "^11.12.0",
     "js-yaml": "^4.3.2",
     "markdown-it": "^15.0.2",
     "markdown-it-anchor": "^10.0.0",
