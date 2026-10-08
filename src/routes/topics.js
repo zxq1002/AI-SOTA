@@ -6,6 +6,8 @@ import { renderMarkdown } from '../lib/markdown.js';
 import * as tv from '../views/topics.js';
 import * as atv from '../views/admin-topics.js';
 import * as mail from '../lib/topic-mail.js';
+import { pendingApprovalPush } from '../lib/pushplus.js';
+import { readNotifySettings, saveNotifySettings } from '../lib/admin-notify.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 
 const NEW_COOKIE = 'rs_tnew';
@@ -17,7 +19,7 @@ const PUBLISHED_MSG = '报告已上架，公开发布';
  * @param {object} d 依赖：app.js 中的工具函数与状态
  */
 export function createTopicRoutes(d) {
-  const { config, store, topics, signer, mailer, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, assetVer, ctx, notFound, log } = d;
+  const { config, store, topics, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, assetVer, ctx, notFound, log } = d;
 
   const submitLimiter = createRateLimiter({ max: 5, windowMs: 60 * 60 * 1000 });
   const verifyLimiter = createRateLimiter({ max: 20 });
@@ -68,6 +70,28 @@ export function createTopicRoutes(d) {
         log.error(recordError, `议题 ${t.public_id} 邮件失败记录写入失败`);
       }
     });
+  }
+
+  const notifySettings = () => readNotifySettings(store.db, config);
+
+  // 议题进入待审批时通知管理员（PushPlus、邮件，按“设置”页启用的方式）；
+  // 失败只记日志与议题内部动态，不影响校验流程
+  function notifyAdmin(t) {
+    const s = notifySettings();
+    const msg = pendingApprovalPush({ topic: t, adminUrl: mailUrl(`/admin/topics/${t.id}`) });
+    const jobs = [];
+    if (pusher && s.push.enabled) jobs.push(['PushPlus', () => pusher.send({ ...msg, channel: s.push.channel })]);
+    if (mailer && s.mail.enabled && s.mail.to) {
+      jobs.push(['邮件', () => mailer.send({ to: s.mail.to, subject: `【${config.brandName}】${msg.title}`.slice(0, 160), text: `${msg.content}${mail.sign()}` })]);
+    }
+    return Promise.all(jobs.map(([name, run]) => Promise.resolve().then(run).catch((e) => {
+      log.error(e, `议题 ${t.public_id} 管理员${name}通知发送失败`);
+      try {
+        if (topics.get(t.id)?.public_id === t.public_id) topics.event(t.id, { kind: 'mail', message: `管理员${name}通知发送失败：${e.message}`, internal: true });
+      } catch (recordError) {
+        log.error(recordError, `议题 ${t.public_id} 通知失败记录写入失败`);
+      }
+    })));
   }
 
   function withReport(t) {
@@ -174,6 +198,7 @@ export function createTopicRoutes(d) {
         return again(e.message, e.status);
       }
       grant(reply, res.topic);
+      notifyAdmin(res.topic);
       reply.clearCookie(NEW_COOKIE, { path: '/' });
       return reply.redirect(`${pidPath(t)}?ok=verified`, 303);
     });
@@ -189,6 +214,7 @@ export function createTopicRoutes(d) {
       }
       if (!t) return sendHtml(reply, d.messagePage({ title: '验证链接无效', message: '链接可能已使用过或已失效。已完成校验的议题可凭访问码查看。', ...page(req) }), 404);
       grant(reply, t);
+      notifyAdmin(t);
       return reply.redirect(`${pidPath(t)}?ok=verified`, 303);
     });
 
@@ -321,6 +347,13 @@ export function createTopicRoutes(d) {
         rows: topics.listAdmin({ status }), counts: topics.counts(), filter: status, worker: workerStatus(), smtp: !mailUnavailable,
         mailError: mailUnavailable, ...ctx(req, reply),
       }));
+    });
+
+    admin.post('/admin/settings/notify', async (req, reply) => {
+      const next = saveNotifySettings(store.db, req.body, { pushAvailable: !!pusher, mailAvailable: !!mailer }, config);
+      store.audit(actor(req), 'settings.notify', '', { push: next.push, mail: { enabled: next.mail.enabled } });
+      setFlash(reply, 'ok', '待审批通知设置已保存');
+      return back(reply, '/admin/settings#notify');
     });
 
     admin.get('/admin/topics/:id', async (req, reply) => {
@@ -477,5 +510,5 @@ export function createTopicRoutes(d) {
     });
   }
 
-  return { registerPublic, registerAdmin, registerWorker, afterPublish };
+  return { registerPublic, registerAdmin, registerWorker, afterPublish, notifySettings, pushAvailable: !!pusher, mailAvailable: !!mailer };
 }

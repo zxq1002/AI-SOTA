@@ -8,6 +8,7 @@ import { CAT_ICONS, catIcon } from './cat-icons.js';
 import { ACTION_LABEL } from '../lib/scanner.js';
 import { fmtWords } from './public.js';
 import { qrSvg } from '../lib/qr.js';
+import { PUSH_CHANNELS } from '../lib/pushplus.js';
 
 const NAV = [
   ['reports', '/admin', '报告'],
@@ -647,7 +648,7 @@ export function auditPage({ rows, ...rest }) {
 const mb = (n) => `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 2 : 1)} MB`;
 const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
-export function settingsPage({ csrf, backup, info, security, adminUser = '', ...rest }) {
+export function settingsPage({ csrf, backup, notify, info, security, adminUser = '', ...rest }) {
   const body = html`
   <div class="page-head"><div><h1>设置</h1></div></div>
   <form class="panel" method="post" action="/admin/settings/password">
@@ -661,6 +662,24 @@ export function settingsPage({ csrf, backup, info, security, adminUser = '', ...
       <div class="field"><label for="new2">确认新密码</label><input id="new2" name="confirm" type="password" autocomplete="new-password" minlength="10" maxlength="256" required data-match="new" data-match-msg="两次输入的新密码不一致"><span class="hint">再输入一遍新密码。</span></div>
     </div>
     <button class="btn primary" type="submit">修改密码</button>
+  </form>
+
+  <form class="panel" id="notify" method="post" action="/admin/settings/notify">
+    ${csrfField(csrf)}
+    <h2>待审批通知</h2>
+    <p class="desc">新议题通过邮箱校验、进入待审批时通知管理员，可同时启用多种方式。</p>
+    <div class="grid-2">
+      <div class="field"><label class="check"><input type="checkbox" name="pushEnabled" value="1" ${notify.settings.push.enabled && notify.pushAvailable ? raw('checked') : ''} ${notify.pushAvailable ? '' : raw('disabled')}> PushPlus 推送</label>
+        <span class="hint">${notify.pushAvailable ? '令牌已在部署配置中设置。' : '未配置 PUSHPLUS_TOKEN，请在 deploy.env 中设置后重新部署。'}</span></div>
+      <div class="field"><label for="nt-channel">PushPlus 渠道（PUSHPLUS_CHANNEL）</label>
+        <select id="nt-channel" name="pushChannel">${Object.entries(PUSH_CHANNELS).map(([k, v]) => html`<option value="${k}" ${notify.settings.push.channel === k ? raw('selected') : ''}>${k === 'cmcc' ? `${v}（中国移动）` : v}</option>`)}</select>
+        <span class="hint">默认新消息ClawBot，仅支持中国移动用户；渠道需已在 PushPlus 中配置。此处保存的值优先于部署配置。</span></div>
+      <div class="field"><label class="check"><input type="checkbox" name="mailEnabled" value="1" ${notify.settings.mail.enabled && notify.mailAvailable ? raw('checked') : ''} ${notify.mailAvailable ? '' : raw('disabled')}> 邮件通知</label>
+        <span class="hint">${notify.mailAvailable ? '使用站点已有的 SMTP 发信配置。' : '站点未配置 SMTP，无法发送邮件。'}</span></div>
+      <div class="field"><label for="nt-mail">接收邮箱</label>
+        <input id="nt-mail" name="mailTo" type="email" maxlength="254" value="${notify.settings.mail.to}" placeholder="admin@example.com" ${notify.mailAvailable ? '' : raw('disabled')}></div>
+    </div>
+    <div class="form-actions"><button class="btn primary" type="submit">保存</button></div>
   </form>
 
   <section class="panel" id="backup">

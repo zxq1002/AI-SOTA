@@ -729,3 +729,65 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
     assert.equal(t.verify_send_attempted_at, null);
   } finally { db.close(); }
 });
+
+test('邮箱校验通过后通知管理员；通知失败不影响校验', async () => {
+  for (const fail of [false, true]) {
+    const pushed = [];
+    const pusher = { send: async (m) => { if (fail) throw new Error('boom'); pushed.push(m); } };
+    const db = openDb(':memory:');
+    const sent = [];
+    const app = buildApp({ config: { ...base }, db, mailer: { send: async (m) => { sent.push(m); } }, pusher });
+    await app.ready();
+    apps.push({ app, db });
+    await app.inject({ method: 'POST', url: '/topics', headers: form, payload: 'title=%E6%B5%8B%E8%AF%95%E8%AE%AE%E9%A2%98%E6%A0%87%E9%A2%98&body=%E8%BF%99%E6%98%AF%E4%B8%80%E4%B8%AA%E8%B6%B3%E5%A4%9F%E9%95%BF%E7%9A%84%E8%AE%AE%E9%A2%98%E6%AD%A3%E6%96%87%E5%86%85%E5%AE%B9&email=a%40example.com' });
+    const token = sent[0].text.match(/confirm\/([\w-]+)/)[1];
+    const r = await app.inject({ url: `/topics/confirm/${token}`, headers: { host: 'reports.test' } });
+    assert.equal(r.statusCode, 303);
+    await new Promise((res) => setImmediate(res));
+    assert.equal(pushed.length, fail ? 0 : 1);
+    if (!fail) { assert.match(pushed[0].title, /待审批议题/); assert.equal(pushed[0].channel, 'cmcc'); }
+  }
+});
+
+test('设置页保存通知方式：渠道、邮件接收邮箱校验，邮件通知经 SMTP 发送', async () => {
+  const pushed = [];
+  const db = openDb(':memory:');
+  const sent = [];
+  const app = buildApp({ config: { ...base }, db, mailer: { send: async (m) => { sent.push(m); } }, pusher: { send: async (m) => { pushed.push(m); } } });
+  await app.ready();
+  apps.push({ app, db });
+  const { cookie, csrf } = await adminCookie(app);
+  const post = (q) => app.inject({ method: 'POST', url: '/admin/settings/notify', headers: { ...form, origin: 'https://reports.test' }, cookies: { rs_sess: cookie }, payload: `_csrf=${csrf}&${q}` });
+  const stored = () => JSON.parse(db.getMeta('admin_notify') || 'null');
+  for (const bad of ['sms', 'constructor', 'toString', '__proto__']) {
+    await post(`pushChannel=${bad}&pushEnabled=1`);
+    assert.equal(stored(), null);
+  }
+  await post('pushChannel=wechat&mailEnabled=1&mailTo=bad');
+  assert.equal(stored(), null);
+  await post('pushChannel=wechat&mailEnabled=1');
+  assert.equal(stored(), null);
+  assert.equal((await post('pushChannel=wechat&pushEnabled=1&mailEnabled=1&mailTo=Admin%40Example.com')).statusCode, 303);
+  assert.deepEqual(stored(), { push: { enabled: true, channel: 'wechat' }, mail: { enabled: true, to: 'admin@example.com' } });
+  const page = await app.inject({ url: '/admin/settings', cookies: { rs_sess: cookie } });
+  assert.match(page.body, /<option value="wechat" selected>/);
+  assert.match(page.body, /value="admin@example.com"/);
+  await app.inject({ method: 'POST', url: '/topics', headers: form, payload: 'title=%E6%B5%8B%E8%AF%95%E8%AE%AE%E9%A2%98%E6%A0%87%E9%A2%98&body=%E8%BF%99%E6%98%AF%E4%B8%80%E4%B8%AA%E8%B6%B3%E5%A4%9F%E9%95%BF%E7%9A%84%E8%AE%AE%E9%A2%98%E6%AD%A3%E6%96%87%E5%86%85%E5%AE%B9&email=a%40example.com' });
+  await app.inject({ url: `/topics/confirm/${sent[0].text.match(/confirm\/([\w-]+)/)[1]}`, headers: { host: 'reports.test' } });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(pushed[0].channel, 'wechat');
+  const m = sent.find((x) => x.to === 'admin@example.com');
+  assert.match(m.subject, /待审批议题/);
+});
+
+test('邮件通道不可用时保存推送设置不会清掉已存的邮件设置', async () => {
+  const db = openDb(':memory:');
+  db.setMeta('admin_notify', JSON.stringify({ push: { enabled: true, channel: 'cmcc' }, mail: { enabled: true, to: 'admin@example.com' } }));
+  const app = buildApp({ config: { ...base }, db, mailer: null, pusher: { send: async () => {} } });
+  await app.ready();
+  apps.push({ app, db });
+  const { cookie, csrf } = await adminCookie(app);
+  const res = await app.inject({ method: 'POST', url: '/admin/settings/notify', headers: { ...form, origin: 'https://reports.test' }, cookies: { rs_sess: cookie }, payload: `_csrf=${csrf}&pushChannel=wechat&pushEnabled=1` });
+  assert.equal(res.statusCode, 303);
+  assert.deepEqual(JSON.parse(db.getMeta('admin_notify')), { push: { enabled: true, channel: 'wechat' }, mail: { enabled: true, to: 'admin@example.com' } });
+});

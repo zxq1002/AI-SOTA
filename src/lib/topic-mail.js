@@ -1,7 +1,7 @@
 // 议题通知邮件（纯文本）
 import { config } from '../config.js';
 
-const sign = () => `\n\n——\n${config.siteTitle}\n此邮件由系统自动发送，请勿直接回复。`;
+export const sign = () => `\n\n——\n${config.siteTitle}\n此邮件由系统自动发送，请勿直接回复。`;
 const quoteTitle = (t) => `《${t.title}》`;
 
 export function verifyMail({ topic, verifyUrl, verifyCode, detailUrl, accessCode }) {

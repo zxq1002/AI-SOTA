@@ -68,12 +68,17 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$key" in
     DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|CF_WEB_ANALYTICS|ADMIN_USER) ;;
     SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM) ;;
+    PUSHPLUS_TOKEN|PUSHPLUS_CHANNEL) ;;
     DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_REPO_REF|DISCUSS_AGENTS_UPDATE|DISCUSS_HOST_MODEL|PUBLIC_URL) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
   case "$val" in \"*\") val="${val#\"}"; val="${val%\"}" ;; \'*\') val="${val#\'}"; val="${val%\'}" ;; esac
   printf -v "$key" '%s' "$val"
+  # PUSHPLUS_TOKEN= 显式写成空值表示清除服务器上的令牌（未写该行则保持不变）
+  if [ "$key" = "PUSHPLUS_TOKEN" ]; then
+    if [ -z "$val" ]; then PUSHPLUS_TOKEN_CLEAR=true; else PUSHPLUS_TOKEN_CLEAR=false; fi
+  fi
 done < "$CONFIG"
 : "${DEPLOY_HOST:?请在 $CONFIG 中设置 DEPLOY_HOST}"
 : "${DOMAIN:?请在 $CONFIG 中设置 DOMAIN（暂无域名可填 :80）}"
@@ -100,6 +105,8 @@ CF_RANGES=""
 # 议题申请发信（SMTP）
 SMTP_HOST="${SMTP_HOST:-}"; SMTP_PORT="${SMTP_PORT:-}"; SMTP_SECURE="${SMTP_SECURE:-}"
 SMTP_USER="${SMTP_USER:-}"; SMTP_PASS="${SMTP_PASS:-}"; MAIL_FROM="${MAIL_FROM:-}"
+# 管理员通知（PushPlus）
+PUSHPLUS_TOKEN="${PUSHPLUS_TOKEN:-}"; PUSHPLUS_CHANNEL="${PUSHPLUS_CHANNEL:-}"; PUSHPLUS_TOKEN_CLEAR="${PUSHPLUS_TOKEN_CLEAR:-false}"
 # 讨论组执行器
 DISCUSS_ENABLED="${DISCUSS_ENABLED:-false}"
 DISCUSS_DIR="${DISCUSS_DIR:-}"
@@ -613,6 +620,18 @@ EOF
     [ -n "$v" ] || continue
     case "$v" in *$'\n'*|*\'*) die "$k 不能包含换行或单引号" ;; esac
     if [ "$k" = "SMTP_PASS" ]; then set_env "$k" "$v" quote; ok "SMTP_PASS=（已同步，不显示）"
+    else set_env "$k" "$v"; ok "$k=$v"; fi
+  done
+  # 管理员通知：设置了才同步；令牌按字面读取不回显；显式写 PUSHPLUS_TOKEN= 则清除服务器上的令牌
+  if [ "$PUSHPLUS_TOKEN_CLEAR" = "true" ]; then
+    rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^PUSHPLUS_TOKEN=' .env || true; } > .env.new && mv .env.new .env && chmod 600 .env"
+    ok "已清除服务器上的 PUSHPLUS_TOKEN，PushPlus 通知关闭"
+  fi
+  for k in PUSHPLUS_TOKEN PUSHPLUS_CHANNEL; do
+    v="${!k}"
+    [ -n "$v" ] || continue
+    case "$v" in *$'\n'*|*\'*) die "$k 不能包含换行或单引号" ;; esac
+    if [ "$k" = "PUSHPLUS_TOKEN" ]; then set_env "$k" "$v" quote; ok "PUSHPLUS_TOKEN=（已同步，不显示）"
     else set_env "$k" "$v"; ok "$k=$v"; fi
   done
   [ -n "$SMTP_HOST" ] || rsh "grep -q '^SMTP_HOST=.' '$DEPLOY_DIR/.env'" || warn "未配置 SMTP_HOST：议题申请入口关闭（需要发送校验邮件）"

@@ -77,6 +77,8 @@ export const config = {
     user: env.SMTP_USER || '',
     pass: env.SMTP_PASS || '',
   },
+  // 管理员通知（PushPlus）：议题进入待审批时推送；未配置令牌则关闭。channel 默认 cmcc（新消息ClawBot），后台可改
+  pushplus: { token: env.PUSHPLUS_TOKEN || '', channel: env.PUSHPLUS_CHANNEL || 'cmcc' },
   mailFrom: env.MAIL_FROM || env.SMTP_USER || '',
   // 仅本地开发：未配置 SMTP 时把邮件打印到控制台（生产环境忽略）
   mailDevLog: env.NODE_ENV !== 'production' && bool(env.MAIL_DEV_LOG),

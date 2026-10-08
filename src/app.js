@@ -23,6 +23,7 @@ import * as pub from './views/public.js';
 import * as adm from './views/admin.js';
 import { createTopicStore } from './services/topics.js';
 import { createMailer } from './lib/mailer.js';
+import { createPushNotifier } from './lib/pushplus.js';
 import { createTopicRoutes } from './routes/topics.js';
 import { trustedSiteOrigin } from './lib/site-url.js';
 
@@ -112,12 +113,13 @@ const SECURITY_DEFAULTS = {
 };
 
 // mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
-export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride }) {
+export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride }) {
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
   const store = createStore(db, { localConfig: readLocalConfig(config.localConfigPath) });
   const topics = createTopicStore(db, { audit: store.audit });
   const mailer = mailerOverride !== undefined ? mailerOverride : createMailer(config);
+  const pusher = pusherOverride !== undefined ? pusherOverride : createPushNotifier(config);
   const signer = createSigner(config.sessionSecret);
   const SESSION_COOKIE = config.secureCookies ? '__Host-rs_sess' : 'rs_sess';
   const loginLimiter = createRateLimiter({ max: 10 });
@@ -345,7 +347,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
   // 议题：前台申请与查看、后台审批与上架、执行器内部接口
   const topicRoutes = createTopicRoutes({
-    config, store, topics, signer, mailer, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
+    config, store, topics, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
     assetVer: () => assetVer, notFound: (reply, req) => notFound(reply, req), messagePage: pub.messagePage, log: app.log,
   });
   topicRoutes.registerPublic(app);
@@ -868,6 +870,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       return sendHtml(reply, adm.settingsPage({
         adminUser: config.adminUser,
         backup: store.backupStatus(config.backupDir),
+        notify: { settings: topicRoutes.notifySettings(), pushAvailable: topicRoutes.pushAvailable, mailAvailable: topicRoutes.mailAvailable },
         security: {
           totp: !!totpSecret(), sessions: store.listSessions(), currentHash: sha256(req.admin.sid),
           allowList: config.adminAllowedIps, idleHours: config.sessionIdleHours, maxDays: config.sessionMaxDays,
