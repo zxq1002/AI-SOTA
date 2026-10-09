@@ -9,12 +9,14 @@
 #   5. 安装执行器与 systemd 服务；执行器正在讨论时不强制重启，由它空闲时自行重启加载新版本。
 #
 # 环境变量（由 deploy.sh 传入）：
-#   DISCUSS_USER  DISCUSS_DIR  DEPLOY_DIR  STAGE（上传文件所在目录）  AGENTS_UPDATE  FORCE_RESTART
+#   DISCUSS_USER  DISCUSS_DIR  DEPLOY_DIR  STAGE（上传文件所在目录）  AGENTS_UPDATE  PLUGIN_UPDATE  FORCE_RESTART
+#   PLUGIN_UPDATE（true 时升级 claude-octopus 插件；默认只在缺失时安装，保持讨论组已验证的版本）
 #   HOST_MODEL（讨论宿主会话的模型，写入执行器的 CLAUDE_HOST_MODEL；空则沿用 Claude Code 默认模型）
 set -euo pipefail
 
 : "${DISCUSS_USER:?}" "${DISCUSS_DIR:?}" "${DEPLOY_DIR:?}" "${STAGE:?}"
 AGENTS_UPDATE="${AGENTS_UPDATE:-true}"
+PLUGIN_UPDATE="${PLUGIN_UPDATE:-false}"
 DISCUSS_WORKER_USER="${DISCUSS_WORKER_USER:-aidg-worker}"
 FORCE_RESTART="${FORCE_RESTART:-false}"
 HOST_MODEL="${HOST_MODEL:-}"
@@ -99,7 +101,7 @@ fi
 [ -f "$DISCUSS_DIR/CLAUDE.md" ] || warn "$DISCUSS_DIR 缺少 CLAUDE.md：执行器无法启动，请确认 DISCUSS_REPO_DIR 指向讨论组项目"
 
 # ---------- 3、4. CLI 安装、升级与登录检查（以专用用户执行） ----------
-sudo -u "$DISCUSS_USER" -H env AGENTS_UPDATE="$AGENTS_UPDATE" DISCUSS_DIR="$DISCUSS_DIR" bash -s <<'AGENTS' || warn "CLI 检查未全部完成，见上方输出"
+sudo -u "$DISCUSS_USER" -H env AGENTS_UPDATE="$AGENTS_UPDATE" PLUGIN_UPDATE="$PLUGIN_UPDATE" DISCUSS_DIR="$DISCUSS_DIR" bash -s <<'AGENTS' || warn "CLI 检查未全部完成，见上方输出"
 set -uo pipefail
 # sudo -H 只设置 HOME，不切换工作目录；安装器不能沿用模型用户无权访问的部署账号目录。
 cd "$HOME" || exit 1
@@ -134,7 +136,12 @@ if [ "$AGENTS_UPDATE" = "true" ]; then
       || claude plugin marketplace add https://github.com/nyldn/plugins.git >"$log" 2>&1 || echo "  ! 添加插件市场失败：$(tail -2 "$log" | tr '\n' ' ')"
     claude plugin marketplace update nyldn-plugins >"$log" 2>&1 || true
     if claude plugin list 2>/dev/null | grep -q 'octo@nyldn-plugins'; then
-      claude plugin update octo@nyldn-plugins >"$log" 2>&1 || echo "  ! 插件升级失败：$(tail -2 "$log" | tr '\n' ' ')"
+      # 讨论组的固定席位适配器只接受已验证的插件版本：默认不升级，讨论组验证新版本后再设 DISCUSS_PLUGIN_UPDATE=true
+      if [ "$PLUGIN_UPDATE" = "true" ]; then
+        claude plugin update octo@nyldn-plugins >"$log" 2>&1 || echo "  ! 插件升级失败：$(tail -2 "$log" | tr '\n' ' ')"
+      else
+        echo "  - claude-octopus 保持当前版本（DISCUSS_PLUGIN_UPDATE=true 时升级，须讨论组已验证新版本）"
+      fi
     else
       claude plugin install octo@nyldn-plugins >"$log" 2>&1 || echo "  ! 插件安装失败：$(tail -2 "$log" | tr '\n' ' ')"
     fi
@@ -185,6 +192,26 @@ if [ ${#need[@]} -gt 0 ]; then
 fi
 rm -f "$log"
 AGENTS
+
+# ---------- 4b. 插件与讨论组固定席位适配器的兼容核对（以模型用户执行） ----------
+# 讨论组入口在每次运行时构建适配后的插件副本，插件版本或上游源码不符即拒绝启动（退出 3）。这里用入口的 --check
+# 实际走一遍：构建副本并让插件只做 dry-run 生成席位计划，不调用模型、不消耗额度。未通过时执行器每个阶段前的额度检查
+# 同样会判为环境问题而暂停，不会让议题中断；修复（等讨论组验证当前插件版本，或按其要求调整插件）后自动继续。
+if [ -f "$DISCUSS_DIR/scripts/council-run.sh" ]; then
+  # set -e 下失败的命令替换会中止脚本：在 if 中取结果，核对未通过只告警
+  if check_out=$(sudo -u "$DISCUSS_USER" -H env DISCUSS_DIR="$DISCUSS_DIR" bash -c '
+    cd "$DISCUSS_DIR" || exit 3
+    export PATH="$HOME/.local/bin:$PATH"
+    tmp=$(mktemp -d) || exit 3
+    timeout 300 bash scripts/council-run.sh --check --archive-dir "$tmp/check" --goal advice --depth standard 2>&1
+    rc=$?
+    rm -rf "$tmp"
+    exit $rc' 2>&1); then
+    ok "讨论组入口核对通过（插件与固定席位适配器兼容）"
+  else
+    warn "讨论组入口核对未通过：执行器将在额度检查处暂停，直至插件与讨论组适配器兼容。输出末尾：$(printf '%s' "$check_out" | tail -5 | tr '\n' ' ')"
+  fi
+fi
 
 # ---------- 5. 执行器与服务 ----------
 install -d -o root -g root -m 755 "$WORKER_DIR"

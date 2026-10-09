@@ -1,7 +1,15 @@
 {
-  "commit": "27985487519ce4b2ab62ada0d7b0bd9bd98707df",
+  "commit": "3a256eaf885f58be6d71c35421a35813134ec4c3",
   "verdict": {
     "complete": true,
+    "depth": "standard",
+    "collect": false,
+    "opinions_complete": false,
+    "opinion_problems": [
+      "插件法定人数已满足，研讨应进入互评，不按意见收集采纳",
+      "已产生 critiques 阶段产物，研讨停在独立意见阶段之后，不按意见收集采纳"
+    ],
+    "collected_only": false,
     "passable": false,
     "not_passable_reasons": [
       "强席位最终表决无法解析"

@@ -77,7 +77,8 @@ if stage in ("r2", "r3"):
     seats = [{"index": 0, "seat": "chair", "persona": "strategy-analyst", "responses": "APPROVE", "critiques": "APPROVE"},
              {"index": 1, "seat": "verifier", "persona": "code-reviewer", "responses": "APPROVE", "critiques": "REVISE" if stage == "r3" else "APPROVE"}]
     strong = [{"index": 1, "seat": "verifier", "phase": "critiques", "verdict": "REVISE"}] if stage == "r3" else []
-    json.dump({"complete": True, "passable": not strong, "not_passable_reasons": ["强席位最终表决为异议"] if strong else [],
+    # 研讨完整、插件法定人数满足（执行器据此确认复审轮可作为通过依据；意见收集轮的门槛由 Python 单元测试覆盖）
+    json.dump({"depth": "standard", "complete": True, "quorum_met": True, "collected_only": False, "passable": not strong, "not_passable_reasons": ["强席位最终表决为异议"] if strong else [],
                "seat_verdicts": seats, "strong_objections": strong, "strong_unparsed": []}, open(os.path.join(rd, "verdict.json"), "w"))
     res["blocking"] = []
 if stage in ("draft", "rev2", "rev3"):

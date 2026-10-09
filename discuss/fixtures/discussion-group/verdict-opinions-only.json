@@ -1,0 +1,87 @@
+{
+  "commit": "3a256eaf885f58be6d71c35421a35813134ec4c3",
+  "verdict": {
+    "complete": false,
+    "depth": "standard",
+    "collect": true,
+    "opinions_complete": true,
+    "opinion_problems": [],
+    "collected_only": true,
+    "passable": false,
+    "not_passable_reasons": [
+      "仅完成意见收集：插件法定人数未满足，没有互评与主持综合，最终表决取独立意见阶段",
+      "强席位最终表决为异议"
+    ],
+    "seat_verdicts": [
+      {
+        "index": 0,
+        "seat": "chair",
+        "persona": "strategy-analyst",
+        "responses": "REVISE",
+        "final_phase": "responses",
+        "final": "REVISE"
+      },
+      {
+        "index": 1,
+        "seat": "skeptic",
+        "persona": "security-auditor",
+        "responses": "REVISE",
+        "final_phase": "responses",
+        "final": "REVISE"
+      },
+      {
+        "index": 2,
+        "seat": "advisor",
+        "persona": "context-manager",
+        "responses": "APPROVE",
+        "final_phase": "responses",
+        "final": "APPROVE"
+      },
+      {
+        "index": 3,
+        "seat": "verifier",
+        "persona": "code-reviewer",
+        "responses": "REVISE",
+        "final_phase": "responses",
+        "final": "REVISE"
+      },
+      {
+        "index": 4,
+        "seat": "chair",
+        "persona": "research-synthesizer",
+        "responses": "REVISE",
+        "final_phase": "responses",
+        "final": "REVISE"
+      }
+    ],
+    "strong_objections": [
+      {
+        "index": 1,
+        "seat": "skeptic",
+        "phase": "responses",
+        "verdict": "REVISE"
+      },
+      {
+        "index": 3,
+        "seat": "verifier",
+        "phase": "responses",
+        "verdict": "REVISE"
+      }
+    ],
+    "strong_unparsed": [],
+    "problems": [
+      "运行状态为 partial，不是 completed",
+      "席位 strategy-analyst 的 critiques 产物缺失或为空：00-strategy-analyst.md",
+      "席位 security-auditor 的 critiques 产物缺失或为空：01-security-auditor.md",
+      "席位 context-manager 的 critiques 产物缺失或为空：02-context-manager.md",
+      "席位 code-reviewer 的 critiques 产物缺失或为空：03-code-reviewer.md",
+      "席位 research-synthesizer 的 critiques 产物缺失或为空：04-research-synthesizer.md",
+      "没有非空主持综合稿 synthesis.md",
+      "插件异常退出：1"
+    ],
+    "status": "partial",
+    "quorum_met": false,
+    "plugin_exit": 1,
+    "summary": "<sandbox>/verdict/verdict-opinions-only/summary.json"
+  }
+}

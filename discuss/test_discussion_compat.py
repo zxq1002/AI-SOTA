@@ -33,7 +33,8 @@ LIVE_DIR = os.environ.get("DISCUSSION_GROUP_DIR", "")
 
 # 执行器读取或依赖的讨论组项目文件
 REQUIRED_FILES = ("CLAUDE.md", "scripts/council-run.sh", "scripts/quota-preflight.sh", "scripts/lib/council-result.py",
-                  ".claude/settings.json", ".claude/octopus-providers.json")
+                  ".claude/settings.json", ".claude/octopus-providers.json", ".claude/council-seats.json",
+                  "scripts/lib/council-plugin.py", "scripts/lib/council-fixed.sh")
 
 # ---------------------------------------------------------------------------
 # 替身：插件 dry-run（生成席位计划）与三家 CLI 的额度查询。正式运行一律拒绝，避免误发起真实研讨。
@@ -43,18 +44,9 @@ args = sys.argv[1:]
 if "--dry-run" not in args:
     sys.exit(99)
 cfg = json.load(open(os.environ["OCTOPUS_PROVIDERS_CONFIG"], encoding="utf-8"))
-chair = cfg["providers"]["claude"]["default"]
-verifier = cfg.get("routing", {}).get("roles", {}).get("code-reviewer", chair)
-if verifier == "claude:opus":
-    verifier = cfg["providers"]["claude"].get("opus", chair)
 depth = [args[i + 1] for i, a in enumerate(args) if a == "--depth"][-1:] or ["standard"]
-print(json.dumps({"depth": depth[0], "council": [
-    {"seat": "chair", "persona": "strategy-analyst", "provider": "claude", "model": chair},
-    {"seat": "skeptic", "persona": "security-auditor", "provider": "codex", "model": os.environ["OCTOPUS_CODEX_MODEL"]},
-    {"seat": "advisor", "persona": "context-manager", "provider": "agy", "model": os.environ["OCTOPUS_AGY_MODEL"]},
-    {"seat": "verifier", "persona": "code-reviewer", "provider": "claude", "model": verifier},
-    {"seat": "chair", "persona": "research-synthesizer", "provider": "claude", "model": chair},
-]}))
+seats = json.load(open(os.environ["COUNCIL_SEATS_CONFIG"], encoding="utf-8"))["seats"]
+print(json.dumps({"depth": depth[0], "execution": {"mode": "multi-provider"}, "council": seats}))
 '''
 
 FAKE_CLI = r'''#!/usr/bin/env python3
@@ -101,8 +93,8 @@ SCENARIOS = {
     "plugin-global-missing": ({}, "missing-global", "env"),
     # 用项目副本初始化全局配置（与 discuss-setup.sh 的做法一致）后应可开始
     "plugin-global-seeded": ({}, "seeded-global", "proceed"),
-    # 项目副本缺少核验席路由：插件配置与席位计划都不符，属于配置问题
-    "plugin-verifier-route-missing": ({}, "drop-verifier-route", "env"),
+    # 旧 persona 路由缺失不影响固定清单里的显式核验模型
+    "plugin-verifier-route-missing": ({}, "drop-verifier-route", "proceed"),
 }
 
 
@@ -116,13 +108,15 @@ VERDICT_SCENARIOS = {
     # 质疑席表决行之后还有正文：入口判为无法解析，本轮不能通过
     "verdict-unparsed": ({("critiques", 1): "VERDICT: APPROVE\n补充：以上为本席意见。" + CODEX_TRAILER}, 1),
 }
-VERDICT_SEATS = [
-    {"seat": "chair", "persona": "strategy-analyst", "provider": "claude", "model": "claude-sonnet-5-5"},
-    {"seat": "skeptic", "persona": "security-auditor", "provider": "codex", "model": "gpt-6.1-sol"},
-    {"seat": "advisor", "persona": "context-manager", "provider": "agy", "model": "gemini-3.8-flash-high"},
-    {"seat": "verifier", "persona": "code-reviewer", "provider": "claude", "model": "claude-opus-5-5"},
-    {"seat": "chair", "persona": "research-synthesizer", "provider": "claude", "model": "claude-sonnet-5-5"},
-]
+# 意见收集（入口 --collect，各轮都带）：议题 003 第 1 轮 r1-2 的形态。投票席位全部有效作答，只有 agy 一家 APPROVE，
+# 固定五席停在独立意见阶段，主主持盲席；没有互评与综合稿，也不会调用备用主持。
+# 强席位独立意见的 REVISE 由执行器补记为阻塞项。
+OPINIONS_SCENARIO = "verdict-opinions-only"
+VERDICT_SCENARIOS[OPINIONS_SCENARIO] = ({}, 2)
+# 与样本逐项比对的 verdict.json 字段：执行器与阶段提示词依赖的全部字段
+VERDICT_KEYS = ("depth", "complete", "collect", "collected_only", "opinions_complete", "opinion_problems", "passable",
+                "seat_verdicts", "strong_objections", "strong_unparsed")
+
 
 
 def backfilled(verdict):
@@ -177,6 +171,11 @@ class Sandbox:
         self.base = base
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("QUOTA_", "COUNCIL_", "OCTOPUS_", "FAKE_")) and k not in ("CLAUDE_MODEL",)}
+        # 全离线兼容测试同时替身化 adapter builder；真实转发另由讨论组集成用例覆盖。
+        adapter_path = self.root / "scripts/lib/council-plugin.py"
+        adapter_source = adapter_path.read_text().replace('if __name__ == "__main__":',
+            'def prepare(source, archive, extension):\n    import os\n    print(os.environ["COUNCIL_ORCH"])\n\nif __name__ == "__main__":')
+        adapter_path.write_text(adapter_source)
         self.env.update(PATH=f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}", COUNCIL_ORCH=str(base / "orch.sh"),
                         QUOTA_GLOBAL_CONFIG=str(self.global_config), CODEX_SESSIONS_DIR=str(base / "sessions"),
                         QUOTA_CODEX_RPC_TIMEOUT="5", COUNCIL_DRYRUN_TIMEOUT="30", COUNCIL_PREFLIGHT_TIMEOUT="60",
@@ -224,23 +223,36 @@ class Sandbox:
         return r.returncode, stdout, raw
 
     def council_verdict(self, scenario):
-        """用合成的正式结果运行讨论组的 council-result.py，返回其 verdict（路径已归一）"""
+        """用合成的正式结果运行讨论组的 council-result.py，返回其 verdict（路径已归一）。
+        意见收集场景（OPINIONS_SCENARIO）只有独立意见、带 --collect；其余为完整的 standard 深度结果"""
         changes, _ = VERDICT_SCENARIOS[scenario]
+        seat_config = json.loads((self.root / ".claude/council-seats.json").read_text())
+        verdict_seats = seat_config["seats"]
+        collect = scenario == OPINIONS_SCENARIO
         run = self.base / "verdict" / scenario
         shutil.rmtree(run, ignore_errors=True)
-        for phase in ("responses", "critiques"):
+        for phase in ("responses",) if collect else ("responses", "critiques"):
             (run / phase).mkdir(parents=True)
-            for i, seat in enumerate(VERDICT_SEATS):
-                body = "## 复核意见\n\n未发现阻塞项。\n\nVERDICT: APPROVE\n"
+            for i, seat in enumerate(verdict_seats):
+                if collect:
+                    vote = "APPROVE" if seat["provider"] == "agy" else "REVISE"
+                    body = f"## 独立意见\n\n见 sota/r1-brief.md:3。\n\nVERDICT: {vote}\n"
+                else:
+                    body = "## 复核意见\n\n未发现阻塞项。\n\nVERDICT: APPROVE\n"
                 if seat["provider"] != "claude":
                     body = f'<external-cli-output provider="{seat["provider"]}">\n' + body + CODEX_TRAILER
                 (run / phase / f"{i:02d}-{seat['persona']}.md").write_text(changes.get((phase, i), body), encoding="utf-8")
-        (run / "synthesis.md").write_text("综合稿\n", encoding="utf-8")
-        (run / "plan.json").write_text(json.dumps(VERDICT_SEATS + [{**VERDICT_SEATS[0], "seat": "chair-synthesis"}]), encoding="utf-8")
-        (run / "summary.json").write_text(json.dumps({"status": "completed", "budget": {}, "quorum": {"met": True},
-                                                      "seats": [{**s, "status": "responded"} for s in VERDICT_SEATS]}), encoding="utf-8")
-        r = subprocess.run([sys.executable, str(self.root / "scripts/lib/council-result.py"), str(run / "plan.json"),
-                            str(run / "summary.json"), "standard", "0"], capture_output=True, text=True, timeout=60)
+        seats = [{**s, "status": "responded"} for s in verdict_seats]
+        if collect:
+            seats[0]["status"] = "blind"
+        else:
+            (run / "synthesis.md").write_text("综合稿\n", encoding="utf-8")
+        (run / "plan.json").write_text(json.dumps(verdict_seats + [{**verdict_seats[0], "seat": "chair-synthesis"}]), encoding="utf-8")
+        (run / "summary.json").write_text(json.dumps({"status": "partial" if collect else "completed", "budget": {},
+                                                      "quorum": {"met": not collect}, "execution": {"mode": "multi-provider"}, "seats": seats}), encoding="utf-8")
+        args = [str(run / "plan.json"), str(run / "summary.json"), "standard", "1" if collect else "0"] + (["--collect"] if collect else [])
+        r = subprocess.run([sys.executable, str(self.root / "scripts/lib/council-result.py"), *args],
+                           capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             raise AssertionError(r.stderr)
         return json.loads(self.normalize(r.stdout))
@@ -265,7 +277,7 @@ def regenerate(src):
             verdict = box.council_verdict(name)
             (FIXTURES / f"{name}.json").write_text(json.dumps({"commit": head, "verdict": verdict}, ensure_ascii=False, indent=2) + "\n",
                                                    encoding="utf-8")
-            print(f"{name}: passable={verdict.get('passable')}")
+            print(f"{name}: passable={verdict.get('passable')}，collected_only={verdict.get('collected_only')}")
     finally:
         box.close()
     if head != lock_commit():
@@ -309,6 +321,30 @@ class RecordedContract(unittest.TestCase):
                 if name == "verdict-critique-revise":
                     self.assertEqual(missing[0]["location"], "review-r3/critiques/03-code-reviewer.md")
 
+                if name == OPINIONS_SCENARIO:
+                    # 复审轮按意见收集采纳：强席位在独立作答阶段的 REVISE 即阻塞项，阶段结果漏记时执行器同样补记
+                    self.assertEqual([m["location"] for m in missing],
+                                     ["review-r3/responses/01-security-auditor.md", "review-r3/responses/03-code-reviewer.md"])
+
+    def test_recorded_complete_rounds_are_not_collected(self):
+        for name in VERDICT_SCENARIOS:
+            if name != OPINIONS_SCENARIO:
+                with self.subTest(name=name):
+                    verdict = self.load(name)["verdict"]
+                    self.assertIs(verdict["complete"], True)
+                    self.assertIs(verdict["collected_only"], False)
+
+    def test_recorded_opinions_only_round(self):
+        # 第 1 轮提示词依赖的约定：意见收集完成时研讨不完整、不能作为通过依据，但意见齐全
+        verdict = self.load(OPINIONS_SCENARIO)["verdict"]
+        self.assertIs(verdict["collect"], True)
+        self.assertIs(verdict["complete"], False)
+        self.assertIs(verdict["opinions_complete"], True)
+        self.assertIs(verdict["collected_only"], True)
+        self.assertEqual(verdict["opinion_problems"], [])
+        self.assertIs(verdict["passable"], False)
+        self.assertEqual({v["final_phase"] for v in verdict["seat_verdicts"]}, {"responses"})
+
     def test_verdict_keys_the_worker_relies_on(self):
         result = self.load("ok")["result"]
         for key in worker.PREFLIGHT_LEVEL_KEYS + ("details",):
@@ -343,6 +379,15 @@ class RecordedContract(unittest.TestCase):
         self.assertEqual(worker.council_command('scripts/council-run.sh --archive-dir debates/001-sota-x/runs/r1-1 "议题" --goal review'), "entry")
         self.assertEqual(worker.council_command("scripts/council-run.sh --check --archive-dir debates/001-sota-x/runs/r1-check-1"), "entry")
         self.assertEqual(worker.council_command('"$P/scripts/orchestrate.sh" council "议题"'), "direct")
+        # 各轮正式运行都带 --collect（法定人数不足时按意见收集采纳）；任务书或报告要求按“路径:行号”引用，避免被插件判为盲席
+        for stage, prompt in prompts.items():
+            with self.subTest(stage=stage):
+                self.assertIn("scripts/council-run.sh --collect --archive-dir", prompt)
+                self.assertIn("collected_only", prompt)
+        self.assertIn("debates/001-sota-x/sota/r1-brief.md:行号", prompts["r1"])
+        for stage in ("r2", "r3", "r4"):
+            self.assertIn("debates/001-sota-x/report/<文件名>:行号", prompts[stage])
+        self.assertEqual(worker.council_command('scripts/council-run.sh --collect --archive-dir debates/001-sota-x/runs/r1-1 "议题" --goal advice'), "entry")
 
 
 # ---------------------------------------------------------------------------
@@ -379,15 +424,18 @@ class LiveDiscussionGroup(unittest.TestCase):
                 verdict = self.box.council_verdict(name)
                 self.assertEqual(len(backfilled(verdict)), expected)
                 recorded = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))["verdict"]
-                for key in ("passable", "seat_verdicts", "strong_objections", "strong_unparsed"):
+                for key in VERDICT_KEYS:
                     self.assertEqual(verdict.get(key), recorded.get(key), f"{key} 变化，请核对执行器并重新生成样本")
 
     def test_entry_check_and_rejected_flags(self):
         self.box.prepare(None)
         r = self.box.entry("--check", "--archive-dir", str(self.box.base / "runs" / "check-1"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # 第 1 轮提示词要求带入口自己的 --collect：入口须接受它（核对席位时同样接受）
+        r = self.box.entry("--check", "--collect", "--archive-dir", str(self.box.base / "runs" / "check-collect"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         # 提示词告知主持人入口拒绝这些写法；入口行为变化时提示词须同步
-        for flag in ("--dry-run", "--depth=standard"):
+        for flag in ("--dry-run", "--depth=standard", "--simulate"):
             with self.subTest(flag=flag):
                 self.assertEqual(self.box.entry(flag, "--archive-dir", str(self.box.base / "runs" / f"x{flag}")).returncode, 3)
 

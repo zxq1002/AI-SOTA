@@ -145,6 +145,58 @@ class Stages(unittest.TestCase):
         self.write("rev3", {"status": "done", "need_next_round": True})
         self.assertEqual(worker.skipped_stages(self.tmp), set())
 
+    def test_round4_is_not_skipped_without_confirmed_round3_quorum(self):
+        # 第 3 轮复审未确认达到法定人数（意见收集或无法核对）：修订时即使写 need_next_round=false 也要进行第 4 轮
+        self.write("rev3", {"status": "done", "need_next_round": False})
+        self.assertEqual(worker.skipped_stages(self.tmp, quorum={"r3": False}), set())
+        self.assertEqual(worker.skipped_stages(self.tmp, quorum={}), set())
+        self.assertEqual(worker.skipped_stages(self.tmp, quorum={"r3": True}), {"r4", "rev4"})
+        # 讨论目录里的任何文件都不影响门槛（只用于展示的 quorum=None 维持原逻辑）
+        self.assertEqual(worker.skipped_stages(self.tmp), {"r4", "rev4"})
+
+    def test_final_pass_requires_last_review_with_quorum(self):
+        self.assertIn("第 4 轮复审（按需）未达到插件法定人数", worker.final_pass_blocked(self.tmp, set(), {}))
+        self.assertIn("第 4 轮复审（按需）未达到插件法定人数", worker.final_pass_blocked(self.tmp, set(), {"r3": False, "r4": False}))
+        self.assertIsNone(worker.final_pass_blocked(self.tmp, set(), {"r3": False, "r4": True}))
+        # 第 3 轮确认满足且修订后无需第 4 轮：看第 3 轮
+        self.write("rev3", {"status": "done", "need_next_round": False})
+        self.assertIsNone(worker.final_pass_blocked(self.tmp, set(), {"r3": True}))
+        self.assertIsNone(worker.final_pass_blocked(self.tmp, set(), {"r3": True, "r4": False}), "第 4 轮被跳过时不看其旧值")
+
+    def test_gate_interrupt_lets_requeue_restart_last_review(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
+            t = {"id": 1, "publicId": "gate", "title": "t", "body": "b"}
+            wd = worker.ensure_workdir(t)
+            for key, _, _ in worker.STAGES:
+                if key != "final":
+                    (wd / "sota/stages" / f"{key}.json").write_text('{"status":"done","need_next_round":true}')
+            worker.save_review_quorum(t, {"r2": False, "r3": False, "r4": False})
+            w, calls = worker.Worker(), []
+            with patch.object(w, "report"), patch.object(w, "run_stage") as run_stage, \
+                    patch.object(worker, "api_retry", side_effect=lambda m, p, b: calls.append((p, b))):
+                w.run_topic(t)
+            run_stage.assert_not_called()
+            self.assertIn("重新排队后将从第 4 轮复审", calls[0][1]["message"])
+            self.assertTrue({"r4", "rev4", "final"} <= worker.load_invalid_stages(t))
+            self.assertNotIn("r4", worker.load_review_quorum(t))
+            # 重新排队：从第 4 轮复审重跑
+            started = []
+            with patch.object(w, "report"), patch.object(w, "run_stage", side_effect=lambda wd, k: started.append(k) or (_ for _ in ()).throw(RuntimeError("stop"))), \
+                    patch.object(worker, "api_retry"):
+                w.run_topic(t)
+            self.assertEqual(started, ["r4"])
+
+    def test_verdict_quorum_met_only_trusts_complete_rounds(self):
+        ok = {"depth": "standard", "complete": True, "quorum_met": True, "collected_only": False}
+        self.assertTrue(worker.verdict_quorum_met(ok))
+        self.assertTrue(worker.verdict_quorum_met({**ok, "depth": "deep"}))
+        # quick 没有互评：即使研讨完整、法定人数满足也不能作为通过依据；未写明深度的判定同样不认
+        for bad in (None, {**ok, "depth": "quick"}, {k: v for k, v in ok.items() if k != "depth"},
+                    {**ok, "collected_only": True}, {**ok, "complete": False}, {**ok, "quorum_met": None},
+                    {**ok, "quorum_met": "true"}, {"complete": True}):
+            self.assertFalse(worker.verdict_quorum_met(bad), bad)
+
     def test_progress_snapshot(self):
         self.write("r1", {"status": "done", "summary": "三方立场形成"})
         p = worker.progress_snapshot(self.tmp, current="draft")
@@ -214,6 +266,8 @@ class LifecycleRegression(unittest.TestCase):
             stages, calls = [], []
             def run_stage(new_wd, stage):
                 stages.append(stage)
+                if stage in worker.REVIEW_STAGES:
+                    w.quorum[stage] = True  # 替身跳过表决核对：按复审达到法定人数处理
                 if stage == "final":
                     (new_wd / "final").mkdir()
                     (new_wd / "final/report.md").write_text("NEW_REPORT_MARKER")
@@ -597,7 +651,8 @@ REVIEW_SEATS = [
 ]
 
 
-def write_review(wd, stage, objections=(), unparsed=(), reasons=None, phase="critiques", where=None):
+def write_review(wd, stage, objections=(), unparsed=(), reasons=None, phase="critiques", where=None, collected=False,
+                 depth="standard"):
     """按讨论组入口（scripts/lib/council-result.py）的格式写出 verdict.json；objections 为 (席位序号, 表决)。
     where 为相对讨论目录的所在目录，默认是复审目录顶层"""
     finals = {i: v for i, v in objections}
@@ -612,7 +667,8 @@ def write_review(wd, stage, objections=(), unparsed=(), reasons=None, phase="cri
     rnd.mkdir(parents=True, exist_ok=True)
     (rnd / "verdict.json").write_text(json.dumps({
         "complete": True, "passable": not reasons, "not_passable_reasons": reasons, "seat_verdicts": seat_verdicts,
-        "strong_objections": strong, "strong_unparsed": bad, "problems": [], "status": "completed", "quorum_met": True}))
+        "strong_objections": strong, "strong_unparsed": bad, "problems": [], "status": "completed", "quorum_met": True,
+        "collected_only": collected, "depth": depth}))
 
 
 class ReviewVerdictCheck(unittest.TestCase):
@@ -763,6 +819,54 @@ class ReviewVerdictCheck(unittest.TestCase):
             self.assertEqual(record["seat_verdicts"][3]["critiques"], "REVISE")
             self.assertEqual(len(record["added_blocking"]), 1)
             self.assertNotIn("r3", w.invalid)
+
+    def test_run_stage_records_collected_review_and_backfills_independent_objections(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "collected", "title": "t", "body": "b"})
+            write_review(wd, "r2", objections=[(1, "REVISE")], phase="responses", collected=True,
+                         reasons=["仅完成意见收集：插件法定人数未满足，没有互评与主持综合，最终表决取独立意见阶段", "强席位最终表决为异议"])
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "collected"}
+            def run_claude(wd, stage, attempt):
+                (wd / "sota/stages/r2.json").write_text('{"status":"done","blocking":[]}')
+                return 0, {}, ""
+            with patch.object(w, "run_preflight"), patch.object(w, "report"), patch.object(w, "run_claude", side_effect=run_claude):
+                result = w.run_stage(wd, "r2")
+            self.assertEqual(result["blocking"][0]["location"], "review-r2/responses/01-security-auditor.md")
+            self.assertIn("独立作答阶段投 REVISE", result["blocking"][0]["issue"])
+            # 法定人数记录在调度器私有的状态目录，意见收集轮记为未满足
+            self.assertEqual(worker.load_review_quorum(w.topic), {"r2": False})
+            self.assertIs(json.loads((wd / "sota/seat-verdicts/r2.json").read_text())["quorum_met"], False)
+
+    def test_quorum_is_confirmed_only_by_verifiable_complete_round_and_reset_on_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
+            t = {"id": 1, "publicId": "quorum"}
+            wd = worker.ensure_workdir({**t, "title": "t", "body": "b"})
+            w = worker.Worker()
+            w.topic = t
+            def run_claude(wd, stage, attempt):
+                (wd / f"sota/stages/{stage}.json").write_text('{"status":"done","blocking":[]}')
+                return 0, {}, ""
+            def run(stage):
+                with patch.object(w, "run_preflight"), patch.object(w, "report"), patch.object(w, "run_claude", side_effect=run_claude):
+                    w.run_stage(wd, stage)
+            write_review(wd, "r3")
+            run("r3")
+            self.assertEqual(worker.load_review_quorum(t), {"r3": True})
+            # quick 深度的复审即使完整、法定人数满足也记为未满足
+            write_review(wd, "r3", depth="quick")
+            run("r3")
+            self.assertEqual(worker.load_review_quorum(t), {"r3": False})
+            # 重跑第 2 轮：第 2 轮及之后各阶段的旧记录先清除；本轮表决无法核对（没有 verdict.json）记为未满足
+            run("r2")
+            self.assertEqual(worker.load_review_quorum(t), {"r2": False})
+            # 记录写入失败：不采纳本阶段结果（抛出），旧值不会残留为“满足”
+            write_review(wd, "r3")
+            with patch.object(worker, "save_review_quorum", side_effect=OSError("磁盘已满")), self.assertRaises(OSError):
+                run("r3")
+            self.assertIn("r3", w.invalid)
 
     def test_run_stage_reports_other_not_passable_reasons(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
@@ -1017,6 +1121,10 @@ class IsolationFailure(unittest.TestCase):
                         "d=re.search(r'(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json',sys.argv[sys.argv.index('-p')+1])\n"
                         f"mode=open({str(self.final_mode)!r}).read()\n"
                         "res={'status':'done','summary':'ok'}\n"
+                        "if d.group(2) in ('r2','r3','r4'):\n"
+                        "    os.makedirs(d.group(1)+'/review-'+d.group(2),exist_ok=True)\n"
+                        "    json.dump(dict(depth='standard',complete=True,quorum_met=True,collected_only=False,passable=True,seat_verdicts=[],"
+                        "strong_objections=[],strong_unparsed=[]),open(d.group(1)+'/review-'+d.group(2)+'/verdict.json','w'))\n"
                         "if d.group(2)=='final':\n"
                         "    if mode=='NONE': print('{}'); sys.exit(0)\n"
                         "    os.makedirs(d.group(1)+'/final',exist_ok=True)\n"
@@ -1036,6 +1144,7 @@ class IsolationFailure(unittest.TestCase):
             p.stop()
         worker._STUCK_SCOPES.clear()
         (worker.STATE_DIR / "invalid-stages.json").unlink(missing_ok=True)
+        (worker.STATE_DIR / "review-quorum.json").unlink(missing_ok=True)
         self.tmp.cleanup()
 
     def run_with_kill(self, kill, w=None):
