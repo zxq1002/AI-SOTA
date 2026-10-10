@@ -903,7 +903,7 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
   border: 1px solid var(--line); box-shadow: var(--shadow-md); overflow: hidden;
 }
 .member::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 4px; background: var(--c); }
-.member .who { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.member .who { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
 .member .name { font-family: var(--font-latin); font-size: 2.3rem; line-height: 1; color: var(--ink); }
 .member .model { font-size: var(--fs-xs); color: var(--c); font-family: var(--font-mono); white-space: nowrap; }
 .member .seat { margin-top: 14px; font-weight: 700; color: var(--c); }

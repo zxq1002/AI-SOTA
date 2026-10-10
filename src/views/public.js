@@ -421,11 +421,12 @@ export function aboutPage({ counts, isAdmin, assetVer }) {
 
 <div class="wrap">
   <section class="section">
-    <div class="sec-h"><h2>成员分工</h2><p>五个席位，三家模型各持一票</p></div>
+    <div class="sec-h"><h2>成员分工</h2><p>固定五席：两席主持，三席独立投票</p></div>
     <div class="members">
       ${g.members.map((m) => html`<article class="member" style="--c:var(--${m.key})">
         <div class="who"><span class="name">${m.name}</span><span class="model">${m.model}</span></div>
         <div class="seat">${m.seat}</div>
+        <p class="muted">推理强度：${m.effort}</p>
         <p>${m.desc}</p>
       </article>`)}
     </div>

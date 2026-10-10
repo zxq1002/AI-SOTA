@@ -268,7 +268,7 @@ test('分类名称与标签补充', async () => {
   assert.match(db.get('SELECT tags FROM reports WHERE slug = :s', { s: r.slug }).tags, /GitOps/);
   const about = await app.inject('/about');
   assert.equal(about.statusCode, 200);
-  assert.ok(about.body.includes('质疑席') && about.body.includes('三票取二'));
+  assert.ok(about.body.includes('质疑席') && about.body.includes('至少两家 APPROVE'));
 });
 
 test('报告类型：默认三类，可增删改，系统类型与有报告的类型不可删除', async () => {

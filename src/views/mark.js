@@ -97,16 +97,16 @@ export function dial({ size = 420, labels = false, animate = false, id = 'dial' 
     const [x, y] = polar(cx, cy, a, R);
     return `<circle class="dl-seat ${filled ? 'filled' : 'hollow'} dl-${k}" cx="${x}" cy="${y}" r="${filled ? 9 : 7.5}"/>`;
   };
-  out.push(seat(-90, 'claude', true), seat(150, 'codex', true), seat(30, 'agy', true), seat(-118, 'claude', false), seat(-62, 'claude', false));
+  out.push(seat(-90, 'claude', true), seat(150, 'codex', true), seat(30, 'agy', true), seat(-118, 'claude', false), seat(-62, 'codex', false));
 
   if (labels) {
     const t = (x, y, s, cls, anchor = 'middle') => `<text class="${cls}" x="${r2(x)}" y="${r2(y)}" text-anchor="${anchor}">${s}</text>`;
     const [vx, vy] = polar(cx, cy, -90, R);
     out.push(t(vx, vy - 22, '核验席', 'dl-lb dl-claude-t'));
     let [hx, hy] = polar(cx, cy, -118, R);
-    out.push(t(hx - 14, hy - 6, '主持席（不计票）', 'dl-lb muted', 'end'));
+    out.push(t(hx - 14, hy - 6, '主主持（不计票）', 'dl-lb muted', 'end'));
     [hx, hy] = polar(cx, cy, -62, R);
-    out.push(t(hx + 14, hy - 6, '主持席（不计票）', 'dl-lb muted', 'start'));
+    out.push(t(hx + 14, hy - 6, '第二主持（不计票）', 'dl-lb muted', 'start'));
     [hx, hy] = polar(cx, cy, 150, R);
     out.push(t(hx - 16, hy + 26, '质疑席', 'dl-lb dl-codex-t', 'end'));
     [hx, hy] = polar(cx, cy, 30, R);

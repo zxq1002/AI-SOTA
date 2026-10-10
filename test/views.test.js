@@ -3,10 +3,44 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { html } from '../src/lib/html.js';
 import { config } from '../src/config.js';
-import { headlineHtml, homePage, reportPage } from '../src/views/public.js';
+import { headlineHtml, homePage, reportPage, aboutPage } from '../src/views/public.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
 
 const render = (v) => String(html`${v}`);
+
+test('关于页按锁定规约展示固定五席、强度与有效复审门槛，去除旧试点说明', () => {
+  const page = String(aboutPage({ counts: { byCat: { discussion: 1 } } }));
+  // 清单顺序来自讨论组 919d955 的 .claude/council-seats.json。
+  const cards = [...page.matchAll(/<article class="member"[\s\S]*?<\/article>/g)].map((m) => m[0]);
+  assert.equal(cards.length, 5);
+  for (const [i, model, role, effort] of [
+    [0, 'Claude Sonnet 5.5', '主主持', '高'],
+    [1, 'GPT-6.1 Sol', '质疑席', '高'],
+    [2, 'Gemini 3.8 Flash', '顾问席', '高'],
+    [3, 'Claude Opus 5.5', '核验席', '高'],
+    [4, 'GPT-6 Sol', '第二主持', '中'],
+  ]) {
+    assert.ok(cards[i].includes(model), model);
+    assert.ok(cards[i].includes(role), role);
+    assert.ok(cards[i].includes(`推理强度：${effort}`), `${role} ${effort}`);
+  }
+  assert.match(page, /两个主持席均不计票/);
+  assert.equal((page.match(/class="dl-seat hollow dl-claude"/g) || []).length, 1);
+  assert.equal((page.match(/class="dl-seat hollow dl-codex"/g) || []).length, 1);
+  assert.match(page, /主主持（不计票）/);
+  assert.match(page, /第二主持（不计票）/);
+  assert.match(page, /仅收集独立意见、缺少必要产物或表决无法核对的轮次不能判为通过/);
+  assert.match(page, /达到硬上限仍未满足通过条件，讨论中断/);
+  assert.match(page, /或需请提出问题的席位定向复核时进入此轮/);
+  assert.match(page, /至少两家 APPROVE/);
+  assert.match(page, /已有报告再次审议/);
+  assert.match(page, /11\.11\.0 \/ 11\.12\.0（已验证适配）/);
+  assert.match(page, /2026 年 10 月 10 日/);
+  assert.match(page, /依据 AI-Discussion-Group 项目规范 v1.4 与固定五席清单/);
+  assert.match(page, /锁定提交 919d955/);
+  assert.ok(!page.includes('https://github.com/zxq1002/AI-Discussion-Group'), '公开页面不链接私有仓库');
+  for (const old of ['主持席 ×2', '试点', '旗舰模型', '≥ 11.9.2', '--members', '--max-cost']) assert.ok(!page.includes(old), old);
+});
 
 test('首页大标题：竖线强制换行，标点处分段，内容转义', () => {
   assert.equal(render(headlineHtml('值得长期查阅的|AI 技术报告')),
