@@ -8,6 +8,7 @@ const BADGE = {
   pending: 'warn', queued: 'ok', discussing: 'ok', completed: 'ok', published: 'ok', failed: 'danger', rejected: 'off', cancelled: 'off', unverified: 'off',
 };
 function badge(t) {
+  if (t.kind === 'report_review' && t.status === 'completed') return html`<span class="badge ok">${t.report_id ? '已更新版本' : '审议通过，待更新'}</span>`;
   const s = topicStatus(t);
   return html`<span class="badge ${BADGE[s.key] || ''}">${s.label}</span>`;
 }
@@ -65,10 +66,26 @@ function workerPanel(w) {
 
 const FILTERS = ['', 'pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled'];
 
+export function reportReviewPage({ report: r, review, worker, csrf, ...rest }) {
+  const waiting = review && (['queued', 'discussing'].includes(review.status) || (review.status === 'completed' && !review.report_id));
+  const body = html`<div class="page-head"><div><h1>再次提交审议</h1><p>以当前版本重新核实、修订并复审；审议通过后，审核终稿并更新原报告版本。</p></div>
+    <a class="btn" href="/admin/reports/${r.id}">返回报告</a></div>
+    <section class="panel"><h2>${r.title}</h2><p class="desc">本次审议基于 ${r.cur_label || '未标注文档版本'} · 站内版本 r${r.cur_seq || 0}。讨论期间当前报告继续保留；提交新版后旧版本自动归档。</p>
+      ${waiting ? html`<div class="flash warn">已有审议待处理：<a href="/admin/topics/${review.id}">${badge(review)}，查看进度或更新版本</a>。</div>` : html`
+      <form method="post" action="/admin/reports/${r.id}/review">${csrfField(csrf)}
+        <input type="hidden" name="version" value="${r.current_version_id || ''}">
+        <div class="field"><label for="review-body">审议要求（可选）</label><textarea id="review-body" name="body" maxlength="1000" placeholder="例如：核实最新技术进展、补充来源，重点复核成本与落地条件。"></textarea>
+          <span class="hint">最多 1000 个字符；留空时全面核实事实、来源与结论。原报告全文会作为本次审议的输入。</span></div>
+        <div class="form-actions"><button class="btn primary" type="submit">提交讨论组审议</button></div>
+      </form>`}
+    </section>${workerPanel(worker)}`;
+  return adminLayout({ title: '再次提交审议', body, nav: 'reports', csrf, ...rest });
+}
+
 export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError, csrf, ...rest }) {
   const total = Object.entries(counts).filter(([k]) => k !== 'unverified').reduce((a, [, n]) => a + n, 0);
   const body = html`
-  <div class="page-head"><div><h1>议题</h1><p>读者提交的讨论议题。通过审批后进入队列，由服务器上的讨论执行器逐个讨论；讨论完成后在详情页上架报告。</p></div>
+  <div class="page-head"><div><h1>议题</h1><p>读者议题与后台报告再审议共用讨论队列，由执行器逐个讨论；通过后在详情页上架新报告或更新原报告版本。</p></div>
     <div class="actions"><a class="btn" href="/topics" target="_blank" rel="noopener">前台议题页</a></div></div>
   ${smtp ? '' : html`<div class="flash warn">${mailError || '议题发信配置未完成。'} 前台议题申请入口已关闭。请在 deploy.env 中配置 SMTP_HOST 和有效的 PUBLIC_URL 后重新部署。</div>`}
   ${workerPanel(worker)}
@@ -80,7 +97,7 @@ export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError,
     <tbody>${rows.map((t) => html`<tr>
       <td class="title-cell"><a href="/admin/topics/${t.id}">${t.title}</a><span class="sub">${t.body.slice(0, 80)}${t.body.length > 80 ? '…' : ''}</span></td>
       <td class="nowrap">${badge(t)}</td>
-      <td class="nowrap">${t.email}</td>
+      <td class="nowrap">${t.kind === 'report_review' ? '后台报告再审议' : t.email}</td>
       <td class="nowrap">${dateTime(t.created_at)}</td>
       <td><div class="row-actions">
         ${t.status === 'pending' ? postForm(`/admin/topics/${t.id}/approve`, csrf, html`<button class="btn sm primary" type="submit">通过</button>`) : ''}
@@ -92,22 +109,26 @@ export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError,
 }
 
 export function topicAdminPage({ topic: t, events, position, draft, resultHtml, worker, csrf, ...rest }) {
+  const isReview = t.kind === 'report_review';
+  const source = isReview ? JSON.parse(t.source_snapshot || '{}') : null;
   const progress = parseProgress(t);
   const stages = Array.isArray(progress.stages) ? progress.stages : [];
   const STAGE_LABEL = { done: '已完成', running: '进行中', waiting: '等待额度', paused: '暂停', pending: '未开始', skipped: '跳过', failed: '失败' };
   const body = html`
   <div class="page-head">
     <div><h1>${t.title}</h1>
-      <p>${badge(t)} ${position ? `排队第 ${position} 位，` : ''}提交人 ${t.email}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}。
-      <a href="/topics/${encodeURIComponent(t.public_id)}" target="_blank" rel="noopener">前台详情页</a></p></div>
+      <p>${badge(t)} ${position ? `排队第 ${position} 位，` : ''}${isReview ? '后台报告再审议（仅后台可见）' : `提交人 ${t.email}`}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}。
+      ${isReview ? '' : html`<a href="/topics/${encodeURIComponent(t.public_id)}" target="_blank" rel="noopener">前台详情页</a>`}</p></div>
     <div class="actions">
       ${t.status === 'pending' ? postForm(`/admin/topics/${t.id}/approve`, csrf, html`<button class="btn primary" type="submit">通过审批</button>`) : ''}
-      ${t.status === 'completed' ? postForm(`/admin/topics/${t.id}/publish`, csrf, html`<button class="btn primary" type="submit">${t.report_id ? (t.report_status === 'published' ? '已上架' : '上架报告') : draft ? '继续审核终稿' : '上架（进入审核）'}</button>`) : ''}
-      ${['queued', 'discussing'].includes(t.status) ? postForm(`/admin/topics/${t.id}/cancel`, csrf, confirmBtn('取消讨论', '确认取消', 'btn danger')) : ''}
+      ${t.status === 'completed' ? (isReview && t.report_id ? html`<a class="btn" href="/admin/reports/${t.report_id}">查看更新版本</a>` : postForm(`/admin/topics/${t.id}/publish`, csrf, html`<button class="btn primary" type="submit">${isReview ? (draft ? '继续审核终稿' : '更新版本（进入审核）') : t.report_id ? (t.report_status === 'published' ? '已上架' : '上架报告') : draft ? '继续审核终稿' : '上架（进入审核）'}</button>`)) : ''}
+      ${['queued', 'discussing'].includes(t.status) || (isReview && t.status === 'completed' && !t.report_id) ? postForm(`/admin/topics/${t.id}/cancel`, csrf, confirmBtn(isReview ? '取消审议' : '取消讨论', '确认取消', 'btn danger')) : ''}
       ${['failed', 'cancelled'].includes(t.status) ? postForm(`/admin/topics/${t.id}/requeue`, csrf, html`<button class="btn" type="submit">重新排队</button>`) : ''}
       ${t.status !== 'discussing' ? postForm(`/admin/topics/${t.id}/delete`, csrf, confirmBtn('删除', '确认删除', 'btn danger')) : ''}
     </div>
   </div>
+
+  ${isReview ? html`<div class="flash">审议输入：${t.source_report_id ? html`<a href="/admin/reports/${t.source_report_id}">${source.title}</a>` : `${source.title || '原报告'}（已删除）`}，${source.label || '未标注文档版本'} · r${source.seq || 0}。通过后更新原报告，旧版本自动归档。</div>` : ''}
 
   ${t.report_id && t.report_slug ? html`<div class="flash ${t.report_status === 'published' ? '' : 'warn'}">已关联报告 <a href="/admin/reports/${t.report_id}">${t.report_title || t.report_slug}</a>，${t.report_status === 'published' ? html`已上架，<a href="/r/${encodeURIComponent(t.report_slug)}" target="_blank" rel="noopener">查看公开页</a>。` : '尚未上架。'}</div>` : ''}
   ${draft ? html`<div class="flash warn">讨论终稿在待审核中：<a href="/admin/drafts/${draft.id}">${draft.meta.title}</a>。</div>` : ''}
@@ -116,7 +137,7 @@ export function topicAdminPage({ topic: t, events, position, draft, resultHtml, 
     <section class="panel">
       <h2>议题说明</h2>
       <div class="topic-body">${t.body}</div>
-      ${t.status === 'pending' || t.status === 'queued' ? html`<form method="post" action="/admin/topics/${t.id}/reject" class="reject-form">
+      ${!isReview && (t.status === 'pending' || t.status === 'queued') ? html`<form method="post" action="/admin/topics/${t.id}/reject" class="reject-form">
         ${csrfField(csrf)}
         <div class="field"><label for="reason">拒绝原因（会通过邮件告知提交人）</label><textarea id="reason" name="reason" maxlength="500" required></textarea></div>
         ${confirmBtn('拒绝并通知', '确认拒绝', 'btn danger')}

@@ -208,6 +208,16 @@ const MIGRATIONS = [
   `ALTER TABLE topics ADD COLUMN public_base_url TEXT NOT NULL DEFAULT '';`,
   // v8：发送尝试时间独立于成功发送次数，SMTP 失败仍受重发间隔约束
   `ALTER TABLE topics ADD COLUMN verify_send_attempted_at TEXT;`,
+  // v9：后台报告再审议；输入快照独立于历史版本，报告删除后仍保留任务类型
+  `
+  ALTER TABLE topics ADD COLUMN kind TEXT NOT NULL DEFAULT 'discussion';
+  ALTER TABLE topics ADD COLUMN source_report_id INTEGER REFERENCES reports(id) ON DELETE SET NULL;
+  ALTER TABLE topics ADD COLUMN source_version_id INTEGER;
+  ALTER TABLE topics ADD COLUMN source_snapshot TEXT;
+  CREATE INDEX idx_topics_source_report ON topics(source_report_id, id);
+  CREATE UNIQUE INDEX idx_topics_active_review ON topics(source_report_id)
+    WHERE kind = 'report_review' AND (status IN ('queued', 'discussing') OR (status = 'completed' AND report_id IS NULL));
+  `,
 ];
 
 export function openDb(path) {

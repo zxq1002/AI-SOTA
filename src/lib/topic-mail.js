@@ -30,7 +30,7 @@ export function approvedMail({ topic, detailUrl, position }) {
     subject: `【${config.brandName}】议题已通过审批：${topic.title}`.slice(0, 160),
     text: `你好，
 
-你提交的议题${quoteTitle(topic)}已通过管理员审批，进入待讨论队列${position ? `（当前排第 ${position} 位）` : ''}。讨论组同一时间只讨论一个议题，开始讨论与讨论完成时会再发邮件通知你。
+你提交的议题${quoteTitle(topic)}已通过管理员审批，进入待讨论队列${position ? `（当前排第 ${position} 位）` : ''}。排队位次包含后台报告审议任务，部分任务不在前台列表展示。讨论组同一时间只讨论一个议题，开始讨论与讨论完成时会再发邮件通知你。
 
 查看进度：${detailUrl}
 访问码见提交时的验证邮件；遗忘时可在该页面申请发送新访问码。${sign()}`,

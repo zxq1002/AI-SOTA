@@ -100,7 +100,7 @@
   });
 
   // 审核：归入已有报告时，隐藏仅对新报告生效的字段
-  var target = document.querySelector('[data-review-form] select[name=target]');
+  var target = document.querySelector('[data-review-form] [name=target]');
   function syncTarget() {
     var isNew = target.value === 'new';
     document.querySelectorAll('[data-new-only]').forEach(function (el) { el.hidden = !isNew; });

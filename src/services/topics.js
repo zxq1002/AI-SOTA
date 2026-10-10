@@ -104,6 +104,47 @@ export function createTopicStore(db, { audit }) {
     return { topic: get(id), accessCode, verifyCode: v.code, verifyToken: v.token };
   }
 
+  const openReview = (reportId, exceptId = 0) => db.get(`SELECT * FROM topics WHERE kind = 'report_review'
+    AND source_report_id = :rid AND id <> :id
+    AND (status IN ('queued', 'discussing') OR (status = 'completed' AND report_id IS NULL)) ORDER BY id DESC LIMIT 1`,
+  { rid: Number(reportId), id: exceptId }) || null;
+
+  function createReportReview({ reportId, versionId, body }, actor) {
+    return db.tx(() => {
+      const r = db.get('SELECT * FROM reports WHERE id = :id', { id: Number(reportId) || 0 });
+      if (!r) throw new UserError('报告不存在', 404);
+      if (r.current_version_id !== Number(versionId)) throw new UserError('报告版本已变更，请刷新后重新提交审议', 409);
+      const v = db.get('SELECT * FROM versions WHERE id = :id', { id: r.current_version_id });
+      if (!v) throw new UserError('报告没有可审议的当前版本', 409);
+      if (openReview(r.id)) throw new UserError('该报告已有审议在排队、讨论或等待更新，请先处理已有审议', 409);
+      const b = cleanText(body, TOPIC_BODY_MAX, { multiline: true });
+      if (b.tooLong) throw new UserError(`审议要求不能超过 ${TOPIC_BODY_MAX} 个字符`);
+      const t = now();
+      const pid = randomBytes(9).toString('base64url');
+      const snapshot = { title: r.title, seq: v.seq, label: v.label, docDate: v.doc_date, markdown: v.content };
+      const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, status, access_hash, kind,
+        source_report_id, source_version_id, source_snapshot, created_at, updated_at, reviewed_at, queued_at)
+        VALUES(:pid, :title, :body, '', 'queued', :ah, 'report_review', :rid, :vid, :snapshot, :t, :t, :t, :t)`, {
+        pid, title: `再次审议：${r.title}`.slice(0, 200), body: b.text || '重新核实报告的事实、来源与结论，按讨论组规约修订并复审。',
+        ah: sha256(randomBytes(32)), rid: r.id, vid: v.id, snapshot: JSON.stringify(snapshot), t,
+      }).lastInsertRowid);
+      event(id, { kind: 'status', message: `管理员已提交报告 r${v.seq}${v.label ? `（${v.label}）` : ''} 再次审议，进入待讨论队列` });
+      audit(actor, 'report.review', r.slug, { topic: pid, version: v.seq });
+      return get(id);
+    });
+  }
+
+  function latestReviews(reportIds) {
+    if (!reportIds.length) return new Map();
+    const ids = reportIds.map(Number).filter(Number.isSafeInteger);
+    if (!ids.length) return new Map();
+    const params = Object.fromEntries(ids.map((id, i) => [`r${i}`, id]));
+    const rows = db.all(`SELECT id, source_report_id, status, report_id FROM topics WHERE id IN (SELECT COALESCE(MAX(CASE WHEN status IN ('queued', 'discussing')
+      OR (status = 'completed' AND report_id IS NULL) THEN id END), MAX(id)) FROM topics
+      WHERE kind = 'report_review' AND source_report_id IN (${ids.map((_, i) => `:r${i}`).join(',')}) GROUP BY source_report_id)`, params);
+    return new Map(rows.map((t) => [t.source_report_id, t]));
+  }
+
   function markVerified(t, via) {
     return transition(t.id, ['unverified'], 'pending', {
       verified_at: now(), verify_code_hash: null, verify_token_hash: null, verify_expires_at: null,
@@ -191,7 +232,7 @@ export function createTopicStore(db, { audit }) {
     return db.all(`SELECT t.id, t.public_id, t.title, t.email, t.status, t.created_at, t.queued_at, t.started_at, t.finished_at,
         t.progress, r.slug AS report_slug, r.status AS report_status
       FROM topics t LEFT JOIN reports r ON r.id = t.report_id
-      WHERE t.status IN ('queued', 'discussing', 'completed', 'failed')
+      WHERE t.kind = 'discussion' AND t.status IN ('queued', 'discussing', 'completed', 'failed')
       ORDER BY CASE t.status WHEN 'discussing' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
         CASE WHEN t.status = 'queued' THEN t.queued_at END ASC, COALESCE(t.finished_at, t.updated_at) DESC
       LIMIT 200`);
@@ -199,11 +240,15 @@ export function createTopicStore(db, { audit }) {
 
   const pendingCount = () => db.get("SELECT COUNT(*) AS n FROM topics WHERE status = 'pending'").n;
 
-  // 排队位置：讨论中的议题之后，按通过审批的先后
+  // 共用执行队列的位置，含后台再审议；同一时间戳按编号排序，与 claim 一致。
   function queuePosition(t) {
     if (!t || t.status !== 'queued') return 0;
-    return db.get("SELECT COUNT(*) AS n FROM topics WHERE status = 'queued' AND queued_at <= :q", { q: t.queued_at }).n;
+    return db.get(`SELECT COUNT(*) AS n FROM topics WHERE status = 'queued'
+      AND (queued_at < :q OR (queued_at = :q AND id <= :id))`, { q: t.queued_at, id: t.id }).n;
   }
+
+  // 前台只公开执行队列是否忙，不返回后台任务的标题、编号或内容。
+  const queueBusy = () => !!db.get("SELECT 1 FROM topics WHERE status = 'discussing' LIMIT 1");
 
   // ---------- 后台 ----------
   function listAdmin({ status = '' } = {}) {
@@ -234,16 +279,30 @@ export function createTopicStore(db, { audit }) {
   }
 
   function cancel(id, actor) {
-    const t = transition(id, ['queued', 'discussing'], 'cancelled', { finished_at: now() }, '管理员已取消讨论');
-    audit(actor, 'topic.cancel', t.public_id, { title: t.title });
-    return t;
+    return db.tx(() => {
+      const current = get(id);
+      const from = current?.kind === 'report_review' && !current.report_id ? ['queued', 'discussing', 'completed', 'failed'] : ['queued', 'discussing'];
+      const t = transition(id, from, 'cancelled', { finished_at: now() }, '管理员已取消讨论');
+      if (t.kind === 'report_review') db.run(`DELETE FROM drafts WHERE json_extract(meta, '$.topicId') = :id
+        AND json_extract(meta, '$.topicPublicId') = :pid AND json_extract(meta, '$.reportReview') = 1`, { id: t.id, pid: t.public_id });
+      audit(actor, 'topic.cancel', t.public_id, { title: t.title });
+      return t;
+    });
   }
 
   // 讨论中断或已取消的议题重新排队；执行器按讨论目录中的进度续做
   function requeue(id, actor) {
-    const t = transition(id, ['failed', 'cancelled'], 'queued', { queued_at: now(), finished_at: null }, '管理员已重新排队');
-    audit(actor, 'topic.requeue', t.public_id, { title: t.title });
-    return t;
+    return db.tx(() => {
+      const current = get(id);
+      if (current?.kind === 'report_review') {
+        const r = db.get('SELECT current_version_id FROM reports WHERE id = :id', { id: current.source_report_id });
+        if (!r || r.current_version_id !== current.source_version_id) throw new UserError('原报告已删除或版本已变更，请从报告重新提交审议', 409);
+        if (openReview(current.source_report_id, current.id)) throw new UserError('该报告已有其他审议待处理', 409);
+      }
+      const t = transition(id, ['failed', 'cancelled'], 'queued', { queued_at: now(), finished_at: null }, '管理员已重新排队');
+      audit(actor, 'topic.requeue', t.public_id, { title: t.title });
+      return t;
+    });
   }
 
   function remove(id, actor) {
@@ -287,7 +346,7 @@ export function createTopicStore(db, { audit }) {
     if (md.length > 2 * 1024 * 1024) throw new UserError('讨论终稿过大');
     return transition(id, ['discussing'], 'completed', {
       finished_at: now(), result_md: md, result_title: String(title || '').slice(0, 200) || null, result_summary: String(summary || '').slice(0, 1000) || null,
-    }, '讨论完成，等待管理员上架');
+    }, get(id)?.kind === 'report_review' ? '审议通过，等待管理员审核终稿并更新原报告' : '讨论完成，等待管理员上架');
   }
 
   function fail(id, message) {
@@ -300,7 +359,7 @@ export function createTopicStore(db, { audit }) {
     db.run('UPDATE topics SET report_id = :rid, updated_at = :t WHERE id = :id', { rid: reportId, t: now(), id: Number(id) });
   }
 
-  const byReport = (reportId) => db.get('SELECT * FROM topics WHERE report_id = :rid', { rid: Number(reportId) || 0 }) || null;
+  const byReport = (reportId) => db.get("SELECT * FROM topics WHERE report_id = :rid AND kind = 'discussion' ORDER BY id DESC LIMIT 1", { rid: Number(reportId) || 0 }) || null;
 
   function purgeUnverified() {
     const cutoff = new Date(Date.now() - UNVERIFIED_TTL_HOURS * 3600000).toISOString();
@@ -309,7 +368,7 @@ export function createTopicStore(db, { audit }) {
 
   return {
     get, getByPublicId, events, event, create, verifyByCode, verifyByToken, prepareVerifyResend, commitVerifyResend, prepareAccess, commitAccess, checkAccess,
-    listPublic, pendingCount, queuePosition, listAdmin, counts, approve, reject, cancel, requeue, remove,
-    claim, report, complete, fail, linkReport, byReport, purgeUnverified,
+    listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, cancel, requeue, remove,
+    claim, report, complete, fail, linkReport, byReport, purgeUnverified, createReportReview, latestReviews,
   };
 }

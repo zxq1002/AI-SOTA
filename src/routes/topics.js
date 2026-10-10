@@ -53,7 +53,7 @@ export function createTopicRoutes(d) {
 
   // 发信失败不影响主流程：记入议题动态（仅后台可见）与日志
   function notify(t, msg) {
-    if (!mailer) return;
+    if (!mailer || t.kind === 'report_review') return;
     if (!siteOrigin) {
       log.warn(`议题 ${t.public_id} 未发送通知：${mailUnavailable}`);
       topics.event(t.id, { kind: 'mail', message: `未发送通知（${msg.subject}）：${mailUnavailable}`, internal: true });
@@ -97,7 +97,7 @@ export function createTopicRoutes(d) {
   function withReport(t) {
     if (!t || !t.report_id) return t;
     const r = store.getReport(t.report_id);
-    return r ? { ...t, report_slug: r.slug, report_status: r.status } : t;
+    return r ? { ...t, report_slug: r.slug, report_status: r.status, report_title: r.title } : t;
   }
 
   /** 报告上架后通知议题提交人（后台上架、审核提交并上架时调用） */
@@ -118,10 +118,15 @@ export function createTopicRoutes(d) {
   function registerPublic(app) {
     const page = (req) => ({ assetVer: assetVer(), isAdmin: !!req.admin });
     const noStore = (reply) => reply.header('Cache-Control', 'private, no-store');
+    // 报告再审议仅后台可见，包括私密报告的标题、进度与终稿。
+    app.addHook('preHandler', async (req, reply) => {
+      if (!req.routeOptions.url?.startsWith('/topics/:pid')) return;
+      if (topics.getByPublicId(req.params.pid)?.kind === 'report_review') return notFound(reply, req);
+    });
 
     app.get('/topics', async (req, reply) => {
       const list = topics.listPublic().map((t) => ({ ...t, position: topics.queuePosition(t) }));
-      return sendHtml(reply, tv.topicsPage({ topics: list, pending: topics.pendingCount(), canSubmit: !mailUnavailable, ...page(req) }));
+      return sendHtml(reply, tv.topicsPage({ topics: list, pending: topics.pendingCount(), queueBusy: topics.queueBusy(), canSubmit: !mailUnavailable, ...page(req) }));
     });
 
     app.get('/topics/new', async (req, reply) => {
@@ -341,6 +346,21 @@ export function createTopicRoutes(d) {
       try { return JSON.parse(store.db.getMeta('worker_status') || 'null'); } catch { return null; }
     };
 
+    admin.get('/admin/reports/:id/review', async (req, reply) => {
+      const report = store.getReport(req.params.id);
+      if (!report) return notFound(reply, req);
+      return sendHtml(reply, atv.reportReviewPage({ report, review: topics.latestReviews([report.id]).get(report.id),
+        worker: workerStatus(), ...ctx(req, reply) }));
+    });
+
+    admin.post('/admin/reports/:id/review', async (req, reply) => {
+      if (!config.workerToken) throw new UserError('讨论执行器尚未配置，请启用后再提交审议', 409);
+      const b = req.body || {};
+      const t = topics.createReportReview({ reportId: req.params.id, versionId: b.version, body: b.body }, actor(req));
+      setFlash(reply, 'ok', '已提交再次审议；通过后可审核终稿并更新原报告版本');
+      return back(reply, `/admin/topics/${t.id}`);
+    });
+
     admin.get('/admin/topics', async (req, reply) => {
       const status = Object.keys(TOPIC_STATUS).includes(req.query.status) ? req.query.status : '';
       return sendHtml(reply, atv.topicsAdminPage({
@@ -359,7 +379,7 @@ export function createTopicRoutes(d) {
     admin.get('/admin/topics/:id', async (req, reply) => {
       const t = withReport(topics.get(req.params.id));
       if (!t) return notFound(reply, req);
-      const draft = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id) || null;
+      const draft = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id) || null;
       const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title }).html : '';
       return sendHtml(reply, atv.topicAdminPage({
         topic: t, events: topics.events(t.id, { includeInternal: true }), position: topics.queuePosition(t), draft, resultHtml,
@@ -405,22 +425,34 @@ export function createTopicRoutes(d) {
       const t = topics.get(req.params.id);
       if (!t) throw new UserError('议题不存在', 404);
       if (t.status !== 'completed') throw new UserError('议题讨论完成后才能上架');
+      const isReview = t.kind === 'report_review';
       if (t.report_id && store.getReport(t.report_id)) {
+        if (isReview) {
+          setFlash(reply, 'ok', '本次审议终稿已提交，可在原报告查看版本');
+          return back(reply, `/admin/reports/${t.report_id}`);
+        }
         const r = store.setStatus(t.report_id, 'published', actor(req));
         store.audit(actor(req), 'topic.publish', t.public_id, { report: r.slug });
         afterPublish(r.id, req);
         setFlash(reply, 'ok', `已上架：${r.title}`);
         return back(reply, `/admin/topics/${t.id}`);
       }
-      const existing = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id);
+      if (isReview) {
+        const source = store.getReport(t.source_report_id || 0);
+        if (!source) throw new UserError('原报告已删除，不能更新版本', 409);
+        if (source.current_version_id !== t.source_version_id) throw new UserError('原报告版本已变更，请从报告重新提交审议', 409);
+      }
+      const existing = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id);
       if (existing) return back(reply, `/admin/drafts/${existing.id}`);
       const name = `${(t.result_title || t.title).replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80)}.md`;
       const draft = store.createDraft({
         sourceName: name, raw: t.result_md, origin: 'topic', actor: actor(req),
-        overrides: { target: 'new', category: 'discussion', topicId: t.id, title: t.result_title || undefined, summary: t.result_summary || undefined },
+        overrides: { target: isReview ? t.source_report_id : 'new', ...(isReview ? {} : { category: 'discussion' }),
+          topicId: t.id, reportReview: isReview, topicPublicId: t.public_id,
+          title: t.result_title || undefined, summary: t.result_summary || undefined },
       });
       store.audit(actor(req), 'topic.publish', t.public_id, { draft: draft.id });
-      setFlash(reply, 'ok', '讨论终稿已进入待审核，请确认脱敏处置后勾选“提交后上架”');
+      setFlash(reply, 'ok', isReview ? '审议终稿已进入待审核，提交后更新原报告版本' : '讨论终稿已进入待审核，请确认脱敏处置后勾选“提交后上架”');
       return back(reply, `/admin/drafts/${draft.id}`);
     });
   }
@@ -442,7 +474,9 @@ export function createTopicRoutes(d) {
         }
       });
 
-      const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at });
+      const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at,
+        ...(t.kind === 'report_review' ? { kind: t.kind, review: JSON.parse(t.source_snapshot) } : {}),
+      });
 
       w.post('/internal/worker/heartbeat', async (req) => {
         const b = req.body || {};

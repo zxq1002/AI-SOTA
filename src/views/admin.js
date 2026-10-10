@@ -9,6 +9,7 @@ import { ACTION_LABEL } from '../lib/scanner.js';
 import { fmtWords } from './public.js';
 import { qrSvg } from '../lib/qr.js';
 import { PUSH_CHANNELS } from '../lib/pushplus.js';
+import { TOPIC_STATUS } from '../services/topics.js';
 
 const NAV = [
   ['reports', '/admin', '报告'],
@@ -47,6 +48,13 @@ function confirmBtn(label, confirmLabel, cls = 'btn sm danger') {
 
 function postForm(action, csrf, inner, cls = 'inline') {
   return html`<form method="post" action="${action}" class="${cls}">${csrfField(csrf)}${inner}</form>`;
+}
+
+function reviewAction(report, review, small = false) {
+  const cls = small ? 'btn sm' : 'btn';
+  const waiting = review && (['queued', 'discussing'].includes(review.status) || (review.status === 'completed' && !review.report_id));
+  return html`${waiting ? '' : html`<a class="${cls}" href="/admin/reports/${report.id}/review">再次提交审议</a>`}
+    ${review ? html`<a class="${cls}" href="/admin/topics/${review.id}">${review.status === 'completed' ? (review.report_id ? '已更新版本' : '审议通过，待更新') : `审议${TOPIC_STATUS[review.status] || review.status}`}</a>` : ''}`;
 }
 
 // 导航角标：待审稿数、待审批议题数
@@ -183,6 +191,7 @@ export function dashboardPage({ list, stats, filter, q, csrf, ...rest }) {
       <td class="nowrap">${dateTime(r.updated_at)}</td>
       <td><div class="row-actions">
         <a class="btn sm" href="/r/${encodeURIComponent(r.slug)}" target="_blank" rel="noopener">查看</a>
+        ${reviewAction(r, r.review, true)}
         ${r.status === 'published'
           ? postForm(`/admin/reports/${r.id}/status`, csrf, html`<input type="hidden" name="status" value="unpublished"><button class="btn sm" type="submit">下架</button>`)
           : postForm(`/admin/reports/${r.id}/status`, csrf, html`<input type="hidden" name="status" value="published"><button class="btn sm primary" type="submit">上架</button>`)}
@@ -264,8 +273,8 @@ export function draftReviewPage({ draft, reports, csrf, ...rest }) {
   <div class="page-head">
     <div><h1>审核：${meta.title}</h1>
       <p>${draft.source_name || '粘贴内容'}${meta.label ? `，文档版本 ${meta.label}` : ''}${meta.docDate ? `，文档日期 ${meta.docDate}` : ''}。
-      ${target ? html`将作为 <a href="/admin/reports/${target.id}">${target.title}</a> 的新版本（当前 ${target.cur_label || ''} r${target.cur_seq || 0}）。` : '将创建新报告。'}
-      ${meta.topicId ? html`这是<a href="/admin/topics/${meta.topicId}">议题讨论</a>的终稿，提交后与议题关联。` : ''}</p></div>
+      ${target ? html`将作为 <a href="/admin/reports/${target.id}">${target.title}</a> 的新版本（当前 ${target.cur_label || ''} r${target.cur_seq || 0}）。` : meta.reportReview ? '原报告已删除，不能更新版本。' : '将创建新报告。'}
+      ${meta.topicId ? html`这是<a href="/admin/topics/${meta.topicId}">议题讨论</a>的终稿，${meta.reportReview ? '审议已通过，提交后更新原报告；原报告版本变更后须重新审议。' : '提交后与议题关联。'}` : ''}</p></div>
     <div class="actions">
       <a class="btn" href="/admin/drafts/${draft.id}/preview" target="_blank" rel="noopener">预览（按默认处置）</a>
       ${postForm(`/admin/drafts/${draft.id}/discard`, csrf, confirmBtn('丢弃', '确认丢弃', 'btn danger'))}
@@ -319,10 +328,11 @@ export function draftReviewPage({ draft, reports, csrf, ...rest }) {
       <div class="grid-2">
         <div class="field"><label for="title">标题</label><input id="title" name="title" value="${meta.title}" required maxlength="200"></div>
         <div class="field"><label for="target">归入报告</label>
+          ${meta.reportReview ? html`<input type="hidden" name="target" value="${draft.target_report_id}"><input id="target" value="更新：${target?.title || '原报告已删除'}" readonly>` : html`
           <select id="target" name="target">
             <option value="new" ${isNew ? raw('selected') : ''}>作为新报告</option>
             ${reports.map((r) => html`<option value="${r.id}" ${target && target.id === r.id ? raw('selected') : ''}>更新：${r.title}</option>`)}
-          </select></div>
+          </select>`}</div>
         <div class="field"><label for="category">分类</label>
           <select id="category" name="category">
             ${categories().map((c) => html`<option value="${c.key}" ${meta.category === c.key ? raw('selected') : ''}>${c.name}</option>`)}
@@ -347,7 +357,7 @@ export function draftReviewPage({ draft, reports, csrf, ...rest }) {
     </section>
   </form>
 
-  <section class="panel">
+  ${meta.reportReview ? '' : html`<section class="panel">
     <details class="fold"><summary>编辑原文后重新检查</summary>
       <form method="post" action="/admin/drafts/${draft.id}/content">
         ${csrfField(csrf)}
@@ -355,12 +365,12 @@ export function draftReviewPage({ draft, reports, csrf, ...rest }) {
         <div class="form-actions"><button class="btn" type="submit">保存并重新检查</button></div>
       </form>
     </details>
-  </section>`;
+  </section>`}`;
   return adminLayout({ title: '审核', body, nav: 'drafts', csrf, ...rest });
 }
 
 // ---------- 报告详情 ----------
-export function reportAdminPage({ report, versions, groups = [], group = null, csrf, ...rest }) {
+export function reportAdminPage({ report, review, versions, groups = [], group = null, csrf, ...rest }) {
   const base = `/r/${encodeURIComponent(report.slug)}`;
   const body = html`
   <div class="page-head">
@@ -370,6 +380,7 @@ export function reportAdminPage({ report, versions, groups = [], group = null, c
     <div class="actions">
       <a class="btn" href="${base}" target="_blank" rel="noopener">查看</a>
       <a class="btn" href="/admin/upload?target=${report.id}">上传新版本</a>
+      ${reviewAction(report, review)}
       ${report.status === 'published'
         ? postForm(`/admin/reports/${report.id}/status`, csrf, html`<input type="hidden" name="status" value="unpublished"><button class="btn" type="submit">下架</button>`)
         : postForm(`/admin/reports/${report.id}/status`, csrf, html`<input type="hidden" name="status" value="published"><button class="btn primary" type="submit">上架</button>`)}

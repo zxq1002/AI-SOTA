@@ -6,6 +6,7 @@ import { maskEmail } from '../lib/mailer.js';
 import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX } from '../services/topics.js';
 
 const pidUrl = (t) => `/topics/${encodeURIComponent(t.public_id)}`;
+const queueScope = () => html`<p class="muted-line">排队位次包含后台报告审议任务；这些任务的详情不在前台展示。</p>`;
 
 // 议题状态（前台口径）：已完成且报告已上架的显示为“已上架”
 export function topicStatus(t) {
@@ -44,13 +45,15 @@ export function activityBlock(activity) {
     ${activity.observed_at ? html`进度更新于 ${dateTime(activity.observed_at)}。` : ''}</p>`;
 }
 
-export function topicsPage({ topics, pending, canSubmit, isAdmin, assetVer }) {
+export function topicsPage({ topics, pending, queueBusy = false, canSubmit, isAdmin, assetVer }) {
   const body = html`
 <section class="page-intro">
   <div class="wrap topic-intro">
     <div>
       <h1>讨论议题</h1>
       <p>任何人都可以提交希望讨论组研讨的技术议题。议题经邮箱校验与管理员审批后进入队列，讨论组一次只讨论一个议题，按通过审批的先后进行；讨论完成并经管理员上架后，报告公开发布。</p>
+      ${queueScope()}
+      ${queueBusy ? html`<p class="muted-line" role="status">讨论组正在处理任务，后续任务按队列顺序等待。</p>` : ''}
     </div>
     <div class="topic-intro-actions">
       ${canSubmit ? html`<a class="btn primary lg" href="/topics/new">提交议题</a>` : html`<span class="muted-line">议题申请暂未开放</span>`}
@@ -152,6 +155,7 @@ export function topicAccessPage({ topic, position, error, notice, assetVer, isAd
       <span>提交人 ${maskEmail(topic.email)}</span>
       <span>提交于 ${dateTime(topic.created_at)}</span>
     </div>
+    ${position ? queueScope() : ''}
     <p>讨论详情与报告只对提交人开放。请输入提交时页面显示、邮件中提供的访问码。</p>
     <form class="card-form" method="post" action="${pidUrl(topic)}/access">
       ${error ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
@@ -186,6 +190,7 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, a
       ${topic.started_at ? html`<span>开始于 ${dateTime(topic.started_at)}</span>` : ''}
       ${topic.finished_at ? html`<span>结束于 ${dateTime(topic.finished_at)}</span>` : ''}
     </div>
+    ${position ? queueScope() : ''}
   </div>
 </section>
 <div class="wrap topic-detail">

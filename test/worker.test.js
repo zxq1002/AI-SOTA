@@ -48,6 +48,10 @@ if prompt == "/usage":
     print(json.dumps({"type": "result", "num_turns": 0, "result": "Current session: 12% used · resets 1pm\\nCurrent week (all models): 3% used · resets Oct 14"})); sys.exit(0)
 m = re.search(r"(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json", prompt)
 d, stage = m.group(1), m.group(2)
+if os.environ.get("FAKE_REVIEW_CONTENT"):
+    assert "原报告基础上递增" in prompt
+    assert open(os.path.join(d, "input", "report.md")).read() == os.environ["FAKE_REVIEW_CONTENT"]
+    if stage == "final": assert "定稿版本号为 v1.0" not in prompt
 log = os.path.join(os.environ["FAKE_LOG"])
 open(log, "a").write(stage + "\\n")
 if stage == os.environ.get("FAKE_ACTIVITY_STAGE"):
@@ -87,8 +91,10 @@ if stage in ("draft", "rev2", "rev3"):
     res["need_next_round"] = stage == "rev2"
 if stage == "final":
     os.makedirs(os.path.join(d, "final"), exist_ok=True)
-    open(os.path.join(d, "final", "测试报告-v1.0.md"), "w").write("# 测试报告\\n\\n> 版本：v1.0\\n\\n## 结论\\n\\n终态结论。\\n")
-    res.update(report_file="final/测试报告-v1.0.md", title="测试报告", abstract="测试摘要", passed=os.environ.get("FAKE_FINAL_PASSED", "true") == "true")
+    label = "v2.4" if os.environ.get("FAKE_REVIEW_CONTENT") else "v1.0"
+    filename = "测试报告-" + label + ".md"
+    open(os.path.join(d, "final", filename), "w").write("# 测试报告\\n\\n> 版本：" + label + "\\n\\n## 结论\\n\\n终态结论。\\n")
+    res.update(report_file="final/" + filename, title="测试报告", abstract="测试摘要", passed=os.environ.get("FAKE_FINAL_PASSED", "true") == "true")
     if os.environ.get("FAKE_FINAL_PASSED") == "missing": res.pop("passed")
 os.makedirs(os.path.join(d, "sota", "stages"), exist_ok=True)
 json.dump(res, open(os.path.join(d, "sota", "stages", stage + ".json"), "w"), ensure_ascii=False)
@@ -143,6 +149,34 @@ async function waitFor(fn, ms = 20000) {
   }
   return null;
 }
+
+test('端到端：报告再次审议把完整快照交给各阶段，通过后更新原报告', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('report-review');
+  s.app.topics.cancel(s.topicId, 'test');
+  const raw = '# 测试报告\n\n> 版本：v2.3\n\n原报告正文。';
+  const seed = s.app.store.createDraft({ raw, sourceName: '测试报告-v2.3.md', overrides: { target: 'new' }, actor: 'test' });
+  const r = s.app.store.commitDraft(seed.id, { publish: true }, 'test').report;
+  const review = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, body: '核实来源' }, 'test');
+  const w = startWorker(s, { FAKE_REVIEW_CONTENT: raw });
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: review.id }));
+  assert.ok(done, w.output());
+  assert.equal(readFileSync(join(s.discussHome, done.workdir, 'input', 'report.md'), 'utf8'), raw);
+  assert.match(done.result_md, /版本：v2.4/);
+  assert.equal(s.app.store.getReport(r.id).cur_seq, 1, '终审通过尚未更新报告');
+  const login = await s.app.inject({ method: 'POST', url: '/admin/login', headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'username=admin&password=pass-for-test-1' });
+  const cookies = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
+  const page = await s.app.inject({ url: '/admin', cookies });
+  const csrf = page.body.match(/name="_csrf" value="([^"]+)"/)[1];
+  const publish = await s.app.inject({ method: 'POST', url: `/admin/topics/${review.id}/publish`, cookies,
+    headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: `_csrf=${encodeURIComponent(csrf)}` });
+  assert.match(publish.headers.location, /^\/admin\/drafts\//);
+  const id = publish.headers.location.split('/').pop();
+  const res = s.app.store.commitDraft(id, {}, 'test');
+  assert.equal(res.report.id, r.id);
+  assert.equal(res.report.cur_seq, 2);
+  assert.equal(res.report.cur_label, 'v2.4');
+  assert.equal(s.db.get('SELECT COUNT(*) AS n FROM reports').n, 1);
+});
 
 test('端到端：领取议题、按阶段推进、第 4 轮按需跳过、上传终稿', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
   const s = await setup('ok');

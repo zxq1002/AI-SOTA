@@ -492,9 +492,15 @@ test('HTTP 显式站点地址供内部领取与完成邮件使用', async () => 
   }
 });
 
+function dropReviewSchema(db) {
+  db.exec('DROP INDEX idx_topics_active_review; DROP INDEX idx_topics_source_report');
+  for (const name of ['kind', 'source_report_id', 'source_version_id', 'source_snapshot']) db.exec(`ALTER TABLE topics DROP COLUMN ${name}`);
+}
+
 test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全默认值', () => {
   const path = join(tmp, 'migration-v6.sqlite');
   let db = openDb(path);
+  dropReviewSchema(db);
   db.exec('ALTER TABLE topics DROP COLUMN public_base_url');
   db.exec('ALTER TABLE topics DROP COLUMN verify_send_attempted_at');
   db.setMeta('schema_version', '6');
@@ -503,9 +509,10 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '8');
+    assert.equal(db.getMeta('schema_version'), '9');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
+    assert.equal(topic.kind, 'discussion');
     assert.equal(topic.access_hash, 'old-hash');
     assert.equal(topic.public_base_url, '');
     assert.equal(topic.verify_send_attempted_at, null);
@@ -714,6 +721,7 @@ test('重发期间删除并复用 ID，不会将新凭据写入另一议题', as
 test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   const path = join(tmp, 'migration-v7.sqlite');
   let db = openDb(path);
+  dropReviewSchema(db);
   db.exec('ALTER TABLE topics DROP COLUMN verify_send_attempted_at');
   db.setMeta('schema_version', '7');
   db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,verify_sends,verify_sent_at,created_at,updated_at)
@@ -721,7 +729,7 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '8');
+    assert.equal(db.getMeta('schema_version'), '9');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);

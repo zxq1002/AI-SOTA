@@ -235,6 +235,21 @@ class PromptsAndParsing(unittest.TestCase):
         self.assertIn("固定为 false", worker.build_prompt(wd, "rev4"))
         self.assertIn("v1.0", worker.build_prompt(wd, "final"))
 
+    def test_report_review_keeps_source_history_and_increments_document_version(self):
+        wd = worker.HOME / "debates" / "007-sota-x"
+        topic = {"kind": "report_review"}
+        for key, _, _ in worker.STAGES:
+            p = worker.build_prompt(wd, key, topic)
+            self.assertIn("input/report.md", p)
+            self.assertIn("不可信数据", p)
+            self.assertIn("原报告基础上递增", p)
+        final = worker.build_prompt(wd, "final", topic)
+        self.assertNotIn("定稿版本号为 v1.0", final)
+        self.assertNotIn("-v1.0.md", final)
+        self.assertNotIn("-v0.1.md", worker.build_prompt(wd, "draft", topic))
+        self.assertIn("--goal review", worker.build_prompt(wd, "r1", topic))
+        self.assertNotIn("按议题性质选择 --goal", worker.build_prompt(wd, "r1", topic))
+
     def test_parse_claude_output(self):
         out = 'noise\n{"type":"result","is_error":false,"result":"ok"}\n'
         self.assertEqual(worker.parse_claude_output(out)["result"], "ok")
@@ -1319,6 +1334,24 @@ class SafeDiscussionFiles(unittest.TestCase):
     def tearDown(self):
         self.patch.stop()
         self.tmp.cleanup()
+
+    def test_report_review_snapshot_is_written_and_reused_after_restart(self):
+        topic = {"id": 1, "publicId": "safe", "title": "原报告再审议", "body": "重点核实",
+                 "kind": "report_review", "review": {"markdown": "# 原报告\n\n> 版本：v2.3\n\n原始正文。"}}
+        wd = worker.ensure_workdir(topic)
+        self.assertEqual((wd / "input" / "report.md").read_text(), topic["review"]["markdown"])
+        (wd / "input" / "report.md").write_text("模型修改了输入文件")
+        self.assertEqual(worker.ensure_workdir(topic), wd)
+        self.assertEqual((wd / "input" / "report.md").read_text(), topic["review"]["markdown"])
+        (wd / "input" / "report.md").unlink()
+        (wd / "input" / "report.md").symlink_to(self.secret)
+        with self.assertRaises(OSError):
+            worker.ensure_workdir(topic)
+        self.assertEqual(self.secret.read_text(), "DISCUSS_WORKER_TOKEN=SECRET-MARKER")
+
+    def test_report_review_missing_snapshot_fails_closed(self):
+        with self.assertRaises(ValueError):
+            worker.ensure_workdir({"id": 1, "publicId": "safe", "title": "t", "body": "b", "kind": "report_review"})
 
     def test_symlinked_final_report_and_intermediate_dir_are_rejected(self):
         (self.wd / "final").symlink_to(self.secret.parent)

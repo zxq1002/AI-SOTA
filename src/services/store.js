@@ -871,6 +871,8 @@ export function createStore(db, { localConfig = {} } = {}) {
       groupOrder: overrides.groupOrder ? Number(overrides.groupOrder) : undefined,
       groupPrimary: overrides.groupPrimary ? true : undefined,
       topicId: overrides.topicId ? Number(overrides.topicId) : undefined,
+      reportReview: overrides.reportReview ? true : undefined,
+      topicPublicId: overrides.topicPublicId || undefined,
     };
     const id = randomBytes(9).toString('base64url');
     const t = now();
@@ -894,6 +896,7 @@ export function createStore(db, { localConfig = {} } = {}) {
   function updateDraftContent(id, raw, actor) {
     const d = db.get('SELECT * FROM drafts WHERE id = :id', { id });
     if (!d) throw new UserError('待审稿不存在或已处理', 404);
+    if (JSON.parse(d.meta).reportReview) throw new UserError('审议终稿不能直接改写，请从原报告重新提交审议', 409);
     const text = String(raw || '').replace(/\r\n/g, '\n');
     if (!text.trim()) throw new UserError('内容不能为空');
     db.run('UPDATE drafts SET raw = :raw, updated_at = :t WHERE id = :id', { raw: text, t: now(), id });
@@ -914,7 +917,31 @@ export function createStore(db, { localConfig = {} } = {}) {
     return db.tx(() => {
       const row = db.get('SELECT * FROM drafts WHERE id = :id', { id: String(id) });
       if (!row) throw new UserError('待审稿不存在或已处理', 404);
-      const meta = { ...JSON.parse(row.meta), ...(input.meta || {}) };
+      const savedMeta = JSON.parse(row.meta);
+      const meta = { ...savedMeta, ...(input.meta || {}) };
+      // 关联身份只取创建待审稿时保存的值，不能按可重用的整数编号猜测来源。
+      const topic = savedMeta.topicId ? db.get('SELECT * FROM topics WHERE id = :id', { id: Number(savedMeta.topicId) }) : null;
+      if (savedMeta.topicId) {
+        if (!savedMeta.topicPublicId) throw new UserError('待审终稿缺少议题身份信息，请回原议题详情重新生成待审稿', 409);
+        if (!topic || topic.public_id !== savedMeta.topicPublicId || topic.kind !== (savedMeta.reportReview ? 'report_review' : 'discussion')) {
+          throw new UserError(savedMeta.reportReview ? '原审议已删除，不能提交该终稿' : '原议题已删除或身份已变更，不能提交该终稿', 409);
+        }
+        if (topic.status !== 'completed') throw new UserError('议题尚未完成，不能提交该终稿', 409);
+      }
+      meta.topicId = savedMeta.topicId;
+      meta.topicPublicId = savedMeta.topicPublicId;
+      // 再审议终稿只能写回原报告，且不得覆盖审议期间产生的新版本。
+      const review = savedMeta.reportReview ? topic : null;
+      if (savedMeta.reportReview && !review) throw new UserError('待审终稿缺少审议身份信息，不能提交该终稿', 409);
+      if (review) {
+        if (review.status !== 'completed' || review.report_id) throw new UserError('审议尚未通过或终稿已提交', 409);
+        const source = review.source_report_id ? getReport(review.source_report_id) : null;
+        if (!source) throw new UserError('原报告已删除，不能更新版本', 409);
+        if (source.current_version_id !== review.source_version_id) throw new UserError('原报告版本已变更，请从报告重新提交审议', 409);
+        if (meta.target && Number(meta.target) !== source.id) throw new UserError('审议终稿只能更新原报告', 409);
+        meta.target = source.id;
+        meta.topicId = review.id;
+      }
       meta.title = maskText(meta.title);
       meta.summary = maskText(meta.summary);
       if (meta.tags !== undefined) meta.tags = normTags(maskText(normTags(meta.tags)));
@@ -983,7 +1010,8 @@ export function createStore(db, { localConfig = {} } = {}) {
         if (meta.groupPrimary) setGroupPrimary(gid, report.id, actor);
       }
       // 来自讨论议题的终稿：关联议题，前台议题页据此显示上架后的报告
-      if (meta.topicId) db.run('UPDATE topics SET report_id = :rid, updated_at = :t WHERE id = :id', { rid: report.id, t, id: Number(meta.topicId) });
+      if (topic) db.run('UPDATE topics SET report_id = :rid, updated_at = :t WHERE id = :id AND public_id = :pid',
+        { rid: report.id, t, id: topic.id, pid: savedMeta.topicPublicId });
       db.run('DELETE FROM drafts WHERE id = :id', { id: row.id });
       audit(actor, created ? 'report.create' : 'version.create', report.slug, {
         seq: version.seq, label: meta.label, masked, unchanged, publish: !!input.publish,
