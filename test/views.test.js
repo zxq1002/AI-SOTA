@@ -1,12 +1,61 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { html } from '../src/lib/html.js';
 import { config } from '../src/config.js';
 import { headlineHtml, homePage, reportPage, aboutPage } from '../src/views/public.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
+import { topicsAdminPage, WORKER_STAGE_NAMES } from '../src/views/admin-topics.js';
 
 const render = (v) => String(html`${v}`);
+
+test('后台阶段名称表与执行器 STAGES 的编号、名称和顺序一致', () => {
+  // 仅解析源码中的常量，不导入执行器或运行它的初始化逻辑。
+  const stages = JSON.parse(execFileSync('python3', ['-c', `
+import ast, json, pathlib, sys
+tree = ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+definitions = [node.value for node in tree.body if isinstance(node, ast.Assign)
+               and any(isinstance(target, ast.Name) and target.id == "STAGES" for target in node.targets)]
+assert len(definitions) == 1, "必须找到唯一的 STAGES 常量定义"
+stages = ast.literal_eval(definitions[0])
+assert stages and all(isinstance(stage, tuple) and len(stage) == 3
+                      and all(isinstance(value, str) for value in stage) for stage in stages), "STAGES 结构异常"
+assert len({stage[0] for stage in stages}) == len(stages), "STAGES 阶段编号重复"
+print(json.dumps([[stage[0], stage[1]] for stage in stages], ensure_ascii=False))
+`, fileURLToPath(new URL('../discuss/worker.py', import.meta.url))], { encoding: 'utf8' }));
+  assert.deepEqual([...WORKER_STAGE_NAMES], stages, '执行器阶段有增删、改名或调序时，须同步后台名称表');
+});
+
+test('执行器状态保留阶段、工具、额度与部署信息，离线时明确显示快照并转义上报文本', () => {
+  const worker = { at: new Date().toISOString(), version: '1.4.0', host: '<host>', state: 'running', message: '讨论中：第 3 轮复审',
+    activity: { stage: 'r3', topic: '<topic>', elapsed_sec: 490, last_activity_at: '2026-10-10T14:29:00Z',
+      tools: [{ name: '<Bash>', elapsed_sec: 420, started_at: '2026-10-10T14:21:00Z' }] },
+    preflight: { at: '2026-10-10T14:21:00Z', conclusion: '可以开始', providers: {
+      Codex: { level: 1, label: '有风险', lines: ['7 天窗口已用 85%，等待情况需留意'] },
+    } },
+    discussion: { commit: 'a'.repeat(40), pinned: 'b'.repeat(40), verified: false, deployed_at: '2026-10-10T12:11:00Z' },
+    agents: { claude: '2.1.296', codex: '0.162.1', agy: '1.3.3' },
+  };
+  const renderWorker = (worker) => String(topicsAdminPage({ rows: [], counts: {}, smtp: true, worker, csrf: 'test' }));
+  const page = renderWorker(worker);
+  assert.match(page, /当前阶段 <span>第 3 轮复审<\/span>/);
+  assert.ok(!page.includes('<code>r3</code>'));
+  const unknown = renderWorker({ ...worker, activity: { ...worker.activity, stage: '<future-stage>' } });
+  assert.match(unknown, /当前阶段 <span>&lt;future-stage&gt;<\/span>/);
+  for (const text of ['在线', '阶段已执行', '8 分 10 秒', '7 分 0 秒', '最近模型活动', '可以开始', '已用 85%',
+    'aaaaaaaaaaaa', 'bbbbbbbbbbbb', '未验证', '部署于', '2.1.296', '0.162.1', '1.3.3']) assert.ok(page.includes(text), text);
+  for (const text of ['&lt;host&gt;', '&lt;topic&gt;', '&lt;Bash&gt;']) assert.ok(page.includes(text), text);
+  for (const text of ['<host>', '<topic>', '<Bash>']) assert.ok(!page.includes(text), text);
+  assert.match(renderWorker({ ...worker, at: '2000-01-01T00:00:00Z' }), /执行器当前离线，以下为最近一次上报的状态快照/);
+  const idle = renderWorker({ at: new Date().toISOString(), state: 'idle', message: '空闲' });
+  assert.match(idle, /空闲/);
+  assert.match(idle, /暂无（每个讨论阶段开始前运行）/);
+  assert.match(idle, /未记录（部署时未同步讨论组项目）/);
+  assert.ok(!idle.includes('当前阶段与工具'));
+  assert.match(renderWorker(null), /尚未收到讨论执行器的心跳/);
+});
 
 test('关于页按锁定规约展示固定五席、强度与有效复审门槛，去除旧试点说明', () => {
   const page = String(aboutPage({ counts: { byCat: { discussion: 1 } } }));

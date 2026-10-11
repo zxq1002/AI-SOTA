@@ -24,7 +24,8 @@ const LEVEL_BADGE = ['ok', 'warn', 'danger'];
 // 最近一次讨论组额度检查（scripts/quota-preflight.sh）的结论：各家额度与环境检查（席位、插件配置）的状态与明细
 function preflightBlock(pf) {
   if (!pf || !pf.providers) return html`<div><dt>最近一次额度检查</dt><dd>暂无（每个讨论阶段开始前运行）</dd></div>`;
-  return html`<div class="pf-wide"><dt>最近一次额度检查（${dateTime(pf.at)}）：${pf.conclusion || `退出码 ${pf.code}`}</dt>
+  return html`<div><dt>最近一次额度检查 <span class="worker-check-time">${dateTime(pf.at)}</span></dt>
+    <dd class="worker-check-result">${pf.conclusion || `退出码 ${pf.code}`}</dd>
     <dd class="pf-list">${Object.entries(pf.providers).map(([name, p]) => html`<details><summary><span class="badge ${LEVEL_BADGE[p.level] || ''}">${name} ${p.label}</span></summary>
       <ul>${(p.lines || []).map((l) => html`<li>${l}</li>`)}</ul></details>`)}</dd></div>`;
 }
@@ -32,10 +33,43 @@ function preflightBlock(pf) {
 // 讨论组项目版本：部署时记录的提交；与 AI-SOTA 固定的已验证版本不一致时提示
 function discussionBlock(d) {
   if (!d || !d.commit) return html`<div><dt>讨论组项目版本</dt><dd>未记录（部署时未同步讨论组项目）</dd></div>`;
-  return html`<div><dt>讨论组项目版本</dt><dd><code>${d.commit.slice(0, 12)}</code>
-    <span class="badge ${d.verified ? 'ok' : 'warn'}">${d.verified ? '已验证' : '未验证'}</span>
-    ${d.verified ? '' : html`<span class="muted">已验证版本 <code>${(d.pinned || '').slice(0, 12) || '未知'}</code></span>`}
-    ${d.deployed_at ? html`<span class="muted">部署于 ${dateTime(d.deployed_at)}</span>` : ''}</dd></div>`;
+  return html`<div><dt>讨论组项目版本</dt><dd><div class="worker-version"><code>${d.commit.slice(0, 12)}</code>
+    <span class="badge ${d.verified ? 'ok' : 'warn'}">${d.verified ? '已验证' : '未验证'}</span></div>
+    ${d.verified ? '' : html`<small>已验证版本 <code>${(d.pinned || '').slice(0, 12) || '未知'}</code></small>`}
+    ${d.deployed_at ? html`<small>部署于 <time datetime="${d.deployed_at}">${dateTime(d.deployed_at)}</time></small>` : ''}</dd></div>`;
+}
+
+function elapsedText(value) {
+  const n = Number(value);
+  const seconds = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
+  return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+}
+
+// 与执行器 discuss/worker.py 的 STAGES 名称保持一致；未知阶段保留上报值。
+export const WORKER_STAGE_NAMES = new Map([
+  ['r1', '第 1 轮研讨'], ['draft', '执笔初稿'],
+  ['r2', '第 2 轮复审'], ['rev2', '按第 2 轮意见修订'],
+  ['r3', '第 3 轮复审'], ['rev3', '按第 3 轮意见修订'],
+  ['r4', '第 4 轮复审（按需）'], ['rev4', '按第 4 轮意见修订（按需）'],
+  ['final', 'Codex 终审与定稿'],
+]);
+
+// 阶段与工具占据主要阅读空间，分别显示用时、活动时间和工具列表。
+function workerActivity(a) {
+  const tools = Array.isArray(a.tools) ? a.tools : [];
+  return html`<section class="worker-activity" aria-label="当前阶段与工具">
+    <div class="worker-activity-head"><h3>当前阶段 <span>${WORKER_STAGE_NAMES.get(a.stage) || a.stage || '—'}</span></h3>
+      ${a.topic ? html`<span class="worker-topic">议题 <code>${a.topic}</code></span>` : ''}</div>
+    <dl class="worker-metrics">
+      <div><dt>阶段已执行</dt><dd class="worker-elapsed">${elapsedText(a.elapsed_sec)}</dd></div>
+      <div><dt>最近模型活动</dt><dd>${a.last_activity_at ? html`<time datetime="${a.last_activity_at}">${dateTime(a.last_activity_at)}</time>` : '尚未收到'}</dd></div>
+    </dl>
+    ${tools.length ? html`<ul class="worker-tools" aria-label="正在执行的工具">${tools.map((t) => html`<li>
+      <span class="worker-tool-name">工具 <code>${t.name}</code></span>
+      <span>已执行 <strong>${elapsedText(t.elapsed_sec)}</strong></span>
+      <span class="worker-tool-start">开始于 <time datetime="${t.started_at || ''}">${dateTime(t.started_at) || '未记录'}</time></span>
+    </li>`)}</ul>` : html`<p class="worker-no-tools">当前没有正在执行的工具。</p>`}
+  </section>`;
 }
 
 // 执行器状态：最近一次心跳超过 5 分钟视为离线
@@ -49,17 +83,21 @@ function workerPanel(w) {
   return html`<section class="panel worker-panel">
     <div class="worker-head">
       <h2>讨论执行器 <span class="badge ${online ? 'ok' : 'danger'}">${online ? '在线' : '离线'}</span></h2>
-      <span class="muted">最近心跳 ${dateTime(w.at)}${w.host ? `，${w.host}` : ''}${w.version ? `，${w.version}` : ''}</span>
+      <dl class="worker-identity">
+        <div><dt>最近心跳</dt><dd><time datetime="${w.at}">${dateTime(w.at)}</time></dd></div>
+        ${w.host ? html`<div><dt>主机</dt><dd>${w.host}</dd></div>` : ''}
+        ${w.version ? html`<div><dt>执行器版本</dt><dd>${w.version}</dd></div>` : ''}
+      </dl>
     </div>
+    ${online ? '' : html`<p class="worker-stale-note">执行器当前离线，以下为最近一次上报的状态快照。</p>`}
+    <div class="worker-overview ${w.activity ? 'has-activity' : ''}">
+      <dl class="worker-status"><div><dt>执行状态</dt><dd>${w.message || w.state || '—'}</dd></div></dl>
+      ${w.activity ? workerActivity(w.activity) : ''}
+    </div>
+    <dl class="worker-check">${preflightBlock(w.preflight)}</dl>
     <dl class="worker-stats">
-      <div><dt>状态</dt><dd>${w.message || w.state || '—'}</dd></div>
-      ${w.activity ? html`<div><dt>当前阶段 ${w.activity.stage || ''}（议题 ${w.activity.topic || ''}）</dt><dd>
-        ${activityBlock(w.activity)}
-        ${Array.isArray(w.activity.tools) && w.activity.tools.length ? html`<ul>${w.activity.tools.map((t) => html`<li>工具 ${t.name}，已执行 ${Math.max(0, Math.floor((Number(t.elapsed_sec) || 0) / 60))} 分钟，开始于 ${dateTime(t.started_at)}</li>`)}</ul>` : '当前没有正在执行的工具。'}
-      </dd></div>` : ''}
-      ${preflightBlock(w.preflight)}
       ${discussionBlock(w.discussion)}
-      ${Object.keys(agents).length ? html`<div><dt>CLI 版本</dt><dd class="agents">${Object.entries(agents).map(([k, v]) => html`<span>${k} ${v}</span>`)}</dd></div>` : ''}
+      ${Object.keys(agents).length ? html`<div><dt>CLI 版本</dt><dd class="agents">${Object.entries(agents).map(([k, v]) => html`<span>${k} <code>${v}</code></span>`)}</dd></div>` : ''}
     </dl>
   </section>`;
 }

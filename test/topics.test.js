@@ -281,7 +281,8 @@ test('执行器接口：令牌校验、同一时间只讨论一个议题、进�
       command: 'SECRET_COMMAND', tools: [{ name: 'Bash', elapsed_sec: 65, started_at: '2030-01-01T00:00:00Z', input: 'SECRET_INPUT' }] },
   } });
   const activityPage = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie } });
-  assert.match(activityPage.body, /工具 Bash，已执行 1 分钟/);
+  assert.match(activityPage.body, /工具 <code>Bash<\/code>/);
+  assert.match(activityPage.body, /已执行 <strong>1 分 5 秒<\/strong>/);
   assert.match(activityPage.body, /最近模型活动/);
   assert.ok(!db.getMeta('worker_status').includes('SECRET'), '心跳不保存工具输入或额外字段');
   const oversized = await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers: worker, payload: {
