@@ -9,6 +9,8 @@ import formbody from '@fastify/formbody';
 import { openDb } from '../src/db.js';
 import { createBriefingOAuth } from '../src/services/briefing-oauth.js';
 import { registerBriefingOAuth, registerBriefingOAuthAdmin } from '../src/routes/briefing-oauth.js';
+import { createStore } from '../src/services/store.js';
+import { createBriefingStore } from '../src/services/briefings.js';
 
 const DAY = 86400000;
 const verifier = 'v'.repeat(43);
@@ -54,6 +56,27 @@ function authorized(oauth, extra = {}) {
 function refreshBody(oauth, client, token) {
   return { grant_type: 'refresh_token', client_id: client.client_id, resource: oauth.resource, refresh_token: token };
 }
+
+test('OAuth and briefing intake share access validity for revoked, consumed and expired chains', t=>{
+  const mutations=[
+    "UPDATE briefing_oauth_tokens SET revoked_at=1 WHERE kind='access'",
+    "UPDATE briefing_oauth_tokens SET consumed_at=1 WHERE kind='access'",
+    "UPDATE briefing_oauth_tokens SET expires_at=1 WHERE kind='access'",
+    "UPDATE briefing_oauth_grants SET revoked_at=1",
+    "UPDATE briefing_oauth_grants SET idle_expires_at=1",
+    "UPDATE briefing_oauth_grants SET absolute_expires_at=1",
+    "UPDATE briefing_oauth_clients SET disabled_at=1",
+    "UPDATE briefing_oauth_grants SET resource='https://other.test/mcp/briefings'",
+  ];
+  for(const sql of mutations) {
+    const {db,oauth,time}=fixture(t),{tokens}=authorized(oauth);
+    const briefings=createBriefingStore(db,{store:createStore(db),publicUrl:oauth.issuer,clock:()=>new Date(time())});
+    assert.equal(oauth.authenticateAccess(tokens.access_token).grantId,briefings.authenticate(tokens.access_token,'mcp').grantId);
+    db.run(sql);
+    assert.throws(()=>oauth.authenticateAccess(tokens.access_token),error('invalid_token',401));
+    assert.throws(()=>briefings.authenticate(tokens.access_token,'mcp'),e=>['invalid_token','invalid_target'].includes(e.code));
+  }
+});
 
 test('OAuth requires trusted HTTPS configuration and has one strict canonical resource', (t) => {
   for (const publicUrl of ['', 'http://briefings.test', 'https://user:pw@briefings.test', 'https://briefings.test/path', 'broken']) {
@@ -302,6 +325,16 @@ async function routeApp(t, options = {}) {
 }
 const httpsHeaders = { host: 'briefings.test', 'x-forwarded-proto': 'https' };
 const adminHeaders = { ...httpsHeaders, 'x-admin-session': 'admin-session', 'content-type': 'application/x-www-form-urlencoded' };
+
+test('OAuth metadata has independent shared per-IP and global bounded throttles',async t=>{
+  const {app}=await routeApp(t);
+  const paths=['/.well-known/oauth-authorization-server','/.well-known/oauth-protected-resource/mcp/briefings'];
+  for(let i=0;i<60;i++) assert.equal((await app.inject({url:paths[i%2],headers:httpsHeaders,remoteAddress:'192.0.2.1'})).statusCode,200);
+  const limited=await app.inject({url:paths[0],headers:httpsHeaders,remoteAddress:'192.0.2.1'});
+  assert.equal(limited.statusCode,429);assert.equal(limited.headers['retry-after'],'60');assert.equal(limited.headers['cache-control'],'no-store');
+  for(let i=0;i<239;i++) assert.equal((await app.inject({url:paths[i%2],headers:httpsHeaders,remoteAddress:`198.51.100.${i%200+1}`})).statusCode,200);
+  assert.equal((await app.inject({url:paths[1],headers:httpsHeaders,remoteAddress:'203.0.113.1'})).statusCode,429);
+});
 
 test('machine endpoints reject insecure origins, enforce smaller bodies, return no-store and keep secrets out of logs', async (t) => {
   const { app, oauth, logs } = await routeApp(t);

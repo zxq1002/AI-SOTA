@@ -1,5 +1,5 @@
-// Authenticated HTTP intake and official MCP SDK v2, with JSON-only transport.
-// Fastify owns body limits, authentication and security headers before SDK dispatch.
+// 已认证的 HTTP 接收及官方 MCP SDK v2，传输仅使用 JSON。
+// SDK 分发前，由 Fastify 统一限制正文、校验权限并设置安全头。
 import { Server, createMcpHandler, WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { BriefingError } from '../services/briefings.js';
@@ -94,8 +94,8 @@ function checkProtocol(req) {
   const params = body.params || {};
   const meta = params._meta;
   const header = req.headers['mcp-protocol-version'];
-  // Legacy initialization alone may establish its version in the body. No
-  // missing-header default is used for any other request.
+  // 仅旧版初始化可通过正文确定协议版本；
+  // 其他请求缺少版本请求头时不采用默认版本。
   const version = header || (body.method === 'initialize' ? params.protocolVersion : undefined);
   if (!version) fail(400, 'header_mismatch', 'Required protocol header is missing', -32020);
   if (!BRIEFING_PROTOCOL_VERSIONS.includes(version)) fail(400, 'unsupported_protocol_version', 'Unsupported protocol version', -32022, { supported: BRIEFING_PROTOCOL_VERSIONS, requested: typeof version === 'string' ? version : '' });
@@ -117,8 +117,8 @@ function checkProtocol(req) {
 function publicFailure(error) {
   const known = error instanceof BriefingError || error instanceof BriefingOAuthError || error instanceof TransportError;
   const status = known ? error.status : error.statusCode || 500;
-  // Messages are server-owned templates; never serialize exceptions, headers,
-  // request bodies, query strings, credentials, or sensitive scanner findings.
+  // 错误消息使用服务端固定模板，不序列化异常、请求头、
+  // 请求正文、查询串、凭据或敏感扫描命中。
   const code = known ? error.code || error.error || 'invalid_request' : status === 413 ? 'payload_too_large' : status === 415 ? 'unsupported_media_type' : status === 400 ? 'invalid_json' : 'server_error';
   const message = known ? error.message : status === 413 ? 'Request exceeds 2 MiB limit' : status === 415 ? 'Use application/json' : status === 400 ? 'Invalid JSON request' : 'Request could not be processed';
   return { status, code, message, retryAfter: error.retryAfter };
@@ -163,8 +163,8 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
     let identity;
     try {
       if (!match) fail(401, 'invalid_token', 'A valid Bearer credential is required');
-      // HTTP has no OAuth audience: even a service implementation accepting
-      // OAuth internally cannot widen this route's credential type.
+      // HTTP 不属于 OAuth 资源，即使服务层可以接受
+      // OAuth，也不能扩大 HTTP 路由允许的凭据类型。
       if (match[1].startsWith('bsa_') || match[1].startsWith('bsr_')) {
         if (transport !== 'mcp' || !oauth?.enabled) fail(401, 'invalid_token', 'Credential is not valid for this resource');
         identity = await oauth.authenticateAccess(match[1], { transport });
@@ -189,8 +189,8 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
     const controller = new AbortController();
     const abort = () => controller.abort();
     req.raw.on('aborted', abort);
-    // A response socket closing before the handler finishes is cancellation.
-    // Cancellation does not release capacity until actual work has ended.
+    // 处理结束前响应连接关闭，按取消处理。
+    // 实际工作结束前，取消不会释放并发槽位。
     req.raw.socket?.on('close', abort);
     try { if (req.raw.aborted) controller.abort(); return await action(controller.signal); }
     finally {
@@ -231,7 +231,7 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
         })();
         return toolWork;
       });
-      // SDK errors never log request bodies, credentials or scanner fragments.
+      // SDK 错误日志不得包含请求正文、凭据或扫描片段。
       server.onerror = () => log?.error?.({ code: 'mcp_sdk_error' }, 'MCP request could not be processed');
       return server;
     };
@@ -242,8 +242,8 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
     try {
       let response;
       if (version === LEGACY) {
-        // The SDK's default legacy fallback opens SSE. Explicit JSON mode is
-        // essential even when an authenticated client accepts both media types.
+        // SDK 的旧版默认回退会开启 SSE，必须显式指定 JSON 模式，
+        // 即使已认证客户端同时接受两种媒体类型也一样。
         const server = factory();
         const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: BRIEFING_BODY_LIMIT });
         close = async () => { await transport.close(); await server.close(); };
@@ -254,7 +254,7 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
         close = () => handler.close();
         response = await handler.fetch(request, { parsedBody: req.body });
       }
-      // Keep all Fastify onSend security headers; do not write reply.raw.
+      // 保留 Fastify onSend 的全部安全头，不直接写入 reply.raw。
       const payload = await response.text();
       if (fatal) throw fatal;
       if (response.status !== 202 && !/^application\/json(?:;|$)/i.test(response.headers.get('content-type') || '')) fail(500, 'server_error', 'Unexpected MCP response mode', -32603);
@@ -262,8 +262,8 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
       for (const name of ['content-type', 'allow', 'retry-after']) if (response.headers.has(name)) reply.header(name, response.headers.get(name));
       return reply.send(payload || undefined);
     } finally {
-      // Disconnecting may abort the SDK response before an async tool ends.
-      // Occupy the request's concurrency slot until that actual work settles.
+      // 客户端断连可能在异步工具结束前中止 SDK 响应。
+      // 实际工作结束前继续占用该请求的并发槽位。
       await toolWork?.catch(() => {});
       await close?.();
     }
@@ -300,7 +300,7 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
         if (typeof params.name !== 'string' || !own(scopes, params.name) || !object(params.arguments) || Object.keys(params).some(key => !['name', 'arguments', '_meta'].includes(key))) fail(400, 'invalid_params', 'Invalid tool call parameters or unknown tool', -32602);
         checkScope(req, scopes[params.name], params.arguments.feed_id);
       } else if (!(body.method === 'server/discover' && version === MODERN)) {
-        // Reject subscriptions before the SDK can construct an SSE exchange.
+        // 在 SDK 建立 SSE 交互前拒绝订阅请求。
         fail(404, 'method_not_found', 'Method not found', -32601);
       }
       return sdkRequest(req, reply, version, signal);

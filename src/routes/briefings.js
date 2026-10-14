@@ -93,7 +93,7 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     app.get('/briefings', async (req, reply) => {
       const f = filters(req.query);
       const list = briefings.list({ ...f, publicOnly: true, limit: 20 });
-      return sendHtml(reply, view.briefingsPage({ list, filters: f, feeds: briefings.listFeeds(), assetVer: assetVer(), isAdmin: isAdmin(req) }));
+      return sendHtml(reply, view.briefingsPage({ list, filters: f, feeds: briefings.listPublicFeeds(), assetVer: assetVer(), isAdmin: isAdmin(req) }));
     });
     app.get('/briefings/:slug', async (req, reply) => {
       const b = briefings.getBySlug(req.params.slug, { publicOnly: true });
@@ -174,8 +174,11 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     admin.get('/admin/briefings/:id', async (req, reply) => {
       const b = get(req.params.id);
       const preview = b.pending ? await briefings.previewCandidate(b.id) : null;
-      // Preview may clean an expired candidate, so use its authoritative briefing when supplied.
-      return sendHtml(reply, view.briefingAdminPage({ briefing: preview?.briefing || get(b.id), preview, versions: briefings.listVersions(b.id), ...adminContext(req, reply) }));
+      // 扫描预览可能清理到期候选，以返回的最新状态生成表单。
+      const current = preview?.briefing || get(b.id);
+      const publicationPreview = current.current_version_id && current.status !== 'published'
+        ? await briefings.previewVersion(current.id, current.current_version_id) : null;
+      return sendHtml(reply, view.briefingAdminPage({ briefing: current, preview, publicationPreview, versions: briefings.listVersions(b.id), ...adminContext(req, reply) }));
     });
     admin.post('/admin/briefings/:id/edit', { bodyLimit: ADMIN_BODY_LIMIT }, async (req, reply) => {
       const b = req.body || {};
@@ -192,7 +195,7 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     const actions = { publish: 'publish', unpublish: 'unpublish', reject: 'rejectCandidate', delete: 'deleteBriefing', release: 'releaseSlot', review: 'reviewVersion' };
     for (const [action, method] of Object.entries(actions)) admin.post(`/admin/briefings/:id/${action}`, { bodyLimit: 16384 }, async (req, reply) => {
       const b = req.body || {};
-      await briefings[method](req.params.id, { ...briefingCas(b), ...(action === 'review' ? { decisions: decisionInput(b) } : {}) }, actor(req));
+      await briefings[method](req.params.id, { ...briefingCas(b), ...(['review', 'publish'].includes(action) ? { decisions: decisionInput(b) } : {}) }, actor(req));
       return go(reply, path(req.params.id));
     });
     admin.post('/admin/briefings/:id/date', { bodyLimit: 16384 }, async (req, reply) => {

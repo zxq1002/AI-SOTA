@@ -17,6 +17,47 @@ function fixture(t,options={}) {
 }
 const code = value => error => error.code===value;
 
+test('编辑候选不撤销当前版本审核，候选编号仍拦截旧页面和扫描期间竞争',t=>{
+  const {briefings,input,submit,cas,setHook}=fixture(t);
+  const {briefing_id:id}=submit(input());briefings.reviewVersion(id,cas(id),'reviewer');
+  const original=briefings.get(id),stale=cas(id);
+  briefings.edit(id,input({title:'尚未采用的标题'}),stale,'editor');
+  assert.equal(briefings.get(id).reviewed_at,original.reviewed_at);
+  assert.equal(briefings.get(id).current_version.title,original.current_version.title);
+  assert.throws(()=>briefings.edit(id,input(),stale),code('revision_conflict'));
+  assert.throws(()=>briefings.deleteBriefing(id,stale),code('revision_conflict'));
+  briefings.rejectCandidate(id,cas(id));assert.equal(briefings.get(id).reviewed_at,original.reviewed_at);
+  const fresh=cas(id);
+  setHook(()=>{setHook(undefined);submit(input({markdown:'并发到达的新候选正文'}));});
+  assert.throws(()=>briefings.edit(id,input({title:'扫描前的编辑'}),fresh),code('revision_conflict'));
+  assert.equal(briefings.get(id).pending.markdown,'并发到达的新候选正文');
+});
+
+test('丢弃时候选刚好到期会提交清理并报冲突，不冒充人工拒绝',t=>{
+  const {briefings,input,submit,cas,setTime,db}=fixture(t,{draftTtlDays:1});briefings.setAutoPublishPaused(true);
+  const {briefing_id:id}=submit(input()),expected=cas(id);setTime('2026-10-14T01:00:00Z');
+  assert.throws(()=>briefings.rejectCandidate(id,expected),code('candidate_expired'));
+  const row=db.get('SELECT * FROM briefings WHERE id=:id',{id});
+  assert.equal(row.pending_raw,null);assert.equal(row.pending_state,'expired');assert.equal(row.intake_closed,0);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM audit WHERE action='briefing.reject'").n,0);
+});
+
+test('公开系列仅含有上架简报的最小字段，停用接收不隐藏既有内容',t=>{
+  const {briefings,feed,input,submit,cas}=fixture(t);
+  briefings.createFeed({channel_key:'claude',name:'内部未公开系列'});
+  const {briefing_id:id}=submit(input());briefings.updateFeed(feed.id,{enabled:false});
+  assert.deepEqual(briefings.listPublicFeeds().map(row=>({...row})),[{id:feed.id,name:feed.name,channel_key:'muse'}]);
+  briefings.unpublish(id,cas(id));assert.deepEqual(briefings.listPublicFeeds(),[]);
+});
+
+test('二次属性白名单保留脚注、代码高亮与表格对齐，剥离正文注入属性',t=>{
+  const {input,submit,briefings}=fixture(t);
+  const {briefing_id:id}=submit(input({markdown:'## 今日科技\n\n有依据的消息[^1]。\n\n[^1]: 新闻来源\n\n```js\nconst answer = 42;\n```\n\n| 左 | 右 |\n| :-- | --: |\n| A | B |\n\n<a href="https://news.test" onclick="alert(1)" style="position:fixed" data-secret="test">来源</a>'}));
+  const html=briefings.get(id).current_version.html;
+  assert.match(html,/id="fn1"/);assert.match(html,/class="hljs/);assert.match(html,/text-align:right/);
+  assert.doesNotMatch(html,/onclick|position:fixed|data-secret/);assert.match(html,/nofollow ugc/);
+});
+
 test('同归属日按实际生成时间排序，正确处理不同的时区偏移',t=>{
   const {briefings,feed,input,submit}=fixture(t);
   const earlier=submit(input({generated_at:'2026-10-13T12:00:00+08:00'}));

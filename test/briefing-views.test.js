@@ -78,6 +78,41 @@ async function fixture(t) {
 const input = (f) => ({ feed_id: f.id, brief_date: '2026-10-13', title: '简报正文测试', generated_at: '2026-10-13T08:00:00+08:00', markdown: '## 本日科技\n\n这是可供阅读的安全科技资讯正文。', summary: '', tags: ['资讯'], sources: [] });
 const cas = (b) => ({ pending_revision: String(b.pending_revision), current_version_id: b.current_version_id || '', metadata_revision: String(b.metadata_revision), scan_config_revision: String(b.scan_config_revision) });
 
+test('保留block的人工版本下架后可从详情页再次确认上架，不创建新版本',async t=>{
+  const {app,store,service,feed,post}=await fixture(t);
+  store.saveRule({kind:'keyword',name:'须人工确认',pattern:'REVIEWME',replacement:'已脱敏',action:'block',enabled:true},'test-admin');
+  const created=service.submitAdmin({...input(feed),markdown:'REVIEWME 这是需要明确确认的资讯正文。'},'test-admin');
+  const id=created.briefing_id,preview=service.previewCandidate(id);
+  const decisions=Object.fromEntries(preview.scan.hits.map(h=>[`d:${h.fp}`,'keep']));
+  assert.equal((await post(`/admin/briefings/${id}/adopt`,{...cas(service.get(id)),...decisions,publish:'1'})).statusCode,303);
+  const original=service.get(id);assert.equal((await post(`/admin/briefings/${id}/unpublish`,cas(original))).statusCode,303);
+  const detail=await app.inject(`/admin/briefings/${id}`);
+  const form=detail.body.match(/<form[^>]*action="[^"]*\/publish"[\s\S]*?<\/form>/)?.[0];
+  assert.ok(form,'详情页须提供上架表单');assert.match(form,/人工确认保留/);
+  const publishPreview=service.previewVersion(id,original.current_version_id);
+  const values=Object.fromEntries(publishPreview.scan.hits.map(h=>[`d:${h.fp}`,'keep']));
+  assert.equal((await post(`/admin/briefings/${id}/publish`,{...cas(service.get(id)),...values})).statusCode,303);
+  const current=service.get(id);assert.equal(current.status,'published');assert.equal(current.current_version_id,original.current_version_id);
+  assert.equal(service.listVersions(id).length,1);assert.equal(current.reviewed_at,original.reviewed_at);
+});
+
+test('恢复后停用令牌在后台显示停用，且不再提供吊销按钮',async t=>{
+  const {app,service,feed}=await fixture(t);
+  const token=service.createToken({name:'恢复前的连接',channel_key:'chatgpt',feed_ids:[feed.id],scopes:['briefings:submit'],transports:['mcp']});
+  service.invalidateAfterRestore('test-admin');
+  const page=await app.inject('/admin/briefings/connections');
+  assert.match(page.body,/已吊销 \/ 停用/);assert.ok(!page.body.includes(`/tokens/${token.id}/revoke`));
+});
+
+test('公开筛选不展示未公开系列，停用接收仍可筛选上架内容',async t=>{
+  const {app,service,feed}=await fixture(t);
+  service.createFeed({channel_key:'claude',name:'不应公开的内部系列'});
+  const {briefing_id:id}=service.submitAdmin(input(feed));
+  let page=await app.inject('/briefings');assert.ok(!page.body.includes(feed.name));assert.ok(!page.body.includes('不应公开的内部系列'));
+  service.adoptCandidate(id,{...service.previewCandidate(id),publish:true});service.updateFeed(feed.id,{enabled:false});
+  page=await app.inject('/briefings');assert.ok(page.body.includes(feed.name));assert.ok(!page.body.includes('不应公开的内部系列'));
+});
+
 test('真实服务路由闭环：补录隐藏、采用上架、编辑建立候选且旧页面冲突', async (t) => {
   const { app, service, feed, post } = await fixture(t);
   const i = input(feed);

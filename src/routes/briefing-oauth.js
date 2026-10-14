@@ -15,6 +15,13 @@ export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
     // Parser, MIME and authentication-method failures happen before service-level validation.
     const malformedGlobal = createThrottle({ max: 300, maxKeys: 1 });
     const malformedIp = createThrottle({ max: 60, maxKeys: 1024 });
+    const metadataGlobal = createThrottle({ max: 300, maxKeys: 1 });
+    const metadataIp = createThrottle({ max: 60, maxKeys: 1024 });
+    const metadataLimit = async (req, reply) => {
+      if (!metadataGlobal('*') || !metadataIp(clientKey(req.ip))) {
+        return reply.code(429).header('Retry-After', '60').send({ error: 'temporarily_unavailable', error_description: 'Metadata request rate exceeded' });
+      }
+    };
     const malformedReply = (req, reply, error, status) => {
       if (!malformedGlobal('*') || !malformedIp(clientKey(req.ip))) {
         return reply.code(429).header('Retry-After', '60').send({ error: 'temporarily_unavailable', error_description: 'Request rate exceeded' });
@@ -46,8 +53,8 @@ export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
       }
       return reply.code(status).send(errorJson(error));
     });
-    machine.get('/.well-known/oauth-protected-resource/mcp/briefings', { config: MACHINE_CONFIG }, () => oauth.protectedResourceMetadata());
-    machine.get('/.well-known/oauth-authorization-server', { config: MACHINE_CONFIG }, () => oauth.authorizationMetadata());
+    machine.get('/.well-known/oauth-protected-resource/mcp/briefings', { config: MACHINE_CONFIG, preHandler: metadataLimit }, () => oauth.protectedResourceMetadata());
+    machine.get('/.well-known/oauth-authorization-server', { config: MACHINE_CONFIG, preHandler: metadataLimit }, () => oauth.authorizationMetadata());
     machine.post('/oauth/register', { bodyLimit: 32768, config: MACHINE_CONFIG }, (req, reply) => {
       if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) return malformedReply(req, reply, { error: 'invalid_request', error_description: 'Registration requires application/json' }, 415);
       return reply.code(201).send(oauth.register(req.body, { ip: req.ip }));

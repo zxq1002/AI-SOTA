@@ -1,7 +1,8 @@
-// Dedicated public-client OAuth server. Opaque secrets are never persisted in plaintext.
+// 简报专用公共客户端 OAuth 服务；不持久化任何明文令牌。
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { clientKey } from '../lib/auth.js';
+import { readBriefingOAuthAccess, validBriefingOAuthGrant } from './briefing-oauth-access.js';
 
 const DAY = 86400000;
 const BUSINESS_SCOPES = ['briefings:submit', 'briefings:read-own'];
@@ -79,7 +80,7 @@ export function createBriefingOAuth(db, {
     if (typeof value !== 'string' || value.length > 2048 || /[\x00-\x20\x7f\\]/.test(value)) {
       fail('invalid_target', `Use resource ${resource}`);
     }
-    // Only case of scheme/authority is normalized; URL's path and port normalization is not used.
+    // 只规范化协议和主机大小写，不对路径和端口进行宽松归并。
     const parts = /^([A-Za-z]+):\/\/([^/?#]+)(.*)$/.exec(value);
     if (!parts || parts[1].toLowerCase() !== 'https' ||
         parts[2].toLowerCase() !== new URL(issuer).host || parts[3] !== '/mcp/briefings') {
@@ -99,7 +100,7 @@ export function createBriefingOAuth(db, {
         (!/^\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(parsed.pathname) && !legacyRedirectPaths.includes(parsed.pathname))) {
       fail('invalid_redirect_uri', 'Unsupported redirect URI');
     }
-    // Preserve the actual registered value for exact authorize/token comparisons.
+    // 保留注册时的准确值，用于授权与令牌兑换的精确比较。
     return value;
   }
   function client(id) {
@@ -209,7 +210,7 @@ export function createBriefingOAuth(db, {
     if (!Array.isArray(feedIds) || !feedIds.length || feedIds.length > 100 || feedIds.some((id) => typeof id !== 'string')) fail('invalid_request', 'Select allowed series');
     const ids = [...new Set(feedIds)];
     const result = db.tx(() => {
-      // Selection and authorization are checked again in the commit transaction.
+      // 在提交事务中再次检查系列选择及授权。
       client(item.clientId);
       for (const id of ids) {
         const feed = db.get('SELECT * FROM briefing_feeds WHERE id=:id', { id });
@@ -232,8 +233,7 @@ export function createBriefingOAuth(db, {
     return { grantId: result.grantId, redirect: callback(item, { code: result.code }) };
   }
   function validGrant(grant, time = now()) {
-    return grant && grant.revoked_at === null && grant.resource === resource && grant.idle_expires_at > time && grant.absolute_expires_at > time &&
-      db.get('SELECT disabled_at FROM briefing_oauth_clients WHERE client_id=:id', { id: grant.client_id })?.disabled_at === null;
+    return validBriefingOAuthGrant(db, grant, { now: time, resource });
   }
   function revokeGrantInternal(id, reason, actor = 'system') {
     const time = now();
@@ -277,7 +277,7 @@ export function createBriefingOAuth(db, {
       ? db.get('SELECT * FROM briefing_oauth_codes WHERE code_hash=:hash', { hash })
       : db.get("SELECT * FROM briefing_oauth_tokens WHERE token_hash=:hash AND kind='refresh'", { hash });
     const associated = record && db.get('SELECT * FROM briefing_oauth_grants WHERE grant_id=:id', { id: record.grant_id });
-    // An unbound attacker-supplied client_id cannot spend a real grant's allowance.
+    // 未绑定的客户端 ID 不能消耗真实授权链的额度。
     const resourceParts = typeof body.resource === 'string' ? /^([A-Za-z]+):\/\/([^/?#]+)(.*)$/.exec(body.resource) : null;
     const validResource = resourceParts && resourceParts[1].toLowerCase() === 'https' && resourceParts[2].toLowerCase() === new URL(issuer).host && resourceParts[3] === '/mcp/briefings';
     let validBinding = body.grant_type === 'refresh_token';
@@ -343,8 +343,9 @@ export function createBriefingOAuth(db, {
     return identityFromRow(row, { scope, feedId, transport });
   }
   function identityFromRow(row, { scope, feedId, transport = 'mcp' } = {}) {
-    const grant = row && db.get('SELECT * FROM briefing_oauth_grants WHERE grant_id=:id', { id: row.grant_id });
-    if (!enabled || transport !== 'mcp' || !row || row.kind !== 'access' || row.revoked_at !== null || row.expires_at <= now() || !validGrant(grant)) fail('invalid_token', 'Access token expired or revoked', 401);
+    const access = row && readBriefingOAuthAccess(db, row.token_hash, now());
+    if (!enabled || transport !== 'mcp' || !access || access.grant.resource !== resource) fail('invalid_token', 'Access token expired or revoked', 401);
+    const { grant } = access;
     const allowedScopes = grant.scope.split(' ');
     const feeds = JSON.parse(grant.feed_ids);
     if (scope && (!BUSINESS_SCOPES.includes(scope) || !allowedScopes.includes(scope))) fail('insufficient_scope', 'Required business permission is missing', 403);
@@ -422,7 +423,7 @@ export function createBriefingOAuth(db, {
         }
       }
       db.run('UPDATE briefing_oauth_grants SET reminders=:reminders WHERE grant_id=:id', { reminders: JSON.stringify(reminders), id: grant.grant_id });
-      // Keep consumption/replay relationships until 30 days after the entire grant has ended.
+      // 保留令牌消费与重放关系，直到整条授权链结束后的第 30 天。
       const ended = Math.min(grant.revoked_at ?? Infinity, grant.absolute_expires_at, grant.idle_expires_at);
       if (ended + 30 * DAY < time) {
         stats.securityRecordsCleaned += Number(db.run('DELETE FROM briefing_oauth_tokens WHERE grant_id=:id', { id: grant.grant_id }).changes);
@@ -432,7 +433,7 @@ export function createBriefingOAuth(db, {
     return stats;
   }
   function maintain() {
-    // The scheduler and manual upkeep may overlap while a notification is in flight.
+    // 通知发送期间，定时维护和人工维护可能并发进入。
     if (!maintenanceRun) maintenanceRun = runMaintenance().finally(() => { maintenanceRun = null; });
     return maintenanceRun;
   }
