@@ -1,0 +1,176 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { openDb } from '../src/db.js';
+import { buildApp } from '../src/app.js';
+import { sha256, newTotpSecret, totpCode } from '../src/lib/auth.js';
+
+const businessDay = () => new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+const formHeaders = { host:'briefings.test', 'content-type':'application/x-www-form-urlencoded', 'x-forwarded-proto':'https' };
+async function fixture(t, overrides={}, runtime={}) {
+  const dir=mkdtempSync(join(tmpdir(),'briefing-module-'));
+  const db=openDb(':memory:');
+  const app=buildApp({db,mailer:null,pusher:null,...runtime,config:{siteTitle:'模块验收',siteTagline:'隔离验收',publicUrl:'https://briefings.test',adminUser:'admin',adminPassword:'module-test-password',sessionSecret:'module-test-secret',publishToken:'module-report-token',secureCookies:false,trustProxy:true,maxUploadMB:5,draftTtlDays:14,dataDir:dir,backupDir:join(dir,'backups'),...overrides}});
+  await app.ready();
+  t.after(async()=>{await app.close();db.close();rmSync(dir,{recursive:true,force:true});});
+  const login=await app.inject({method:'POST',url:'/admin/login',headers:formHeaders,payload:'username=admin&password=module-test-password'});
+  let cookie=login.cookies.find(c=>c.name==='rs_sess')?.value,csrf='';
+  if(cookie){const page=await app.inject({url:'/admin',cookies:{rs_sess:cookie}});csrf=page.body.match(/name="_csrf" value="([^"]+)"/)?.[1]||'';}
+  const post=(url,body)=>app.inject({method:'POST',url,headers:formHeaders,cookies:{rs_sess:cookie},payload:new URLSearchParams({_csrf:csrf,...body}).toString()});
+  const get=url=>app.inject({url,headers:formHeaders,cookies:{rs_sess:cookie}});
+  const cas=b=>({pending_revision:String(b.pending_revision),current_version_id:b.current_version_id||'',metadata_revision:String(b.metadata_revision),scan_config_revision:String(b.scan_config_revision)});
+  const feed=app.briefings.createFeed({name:'科技测试日报',channel_key:'muse',publish_policy:'auto_first'},'admin');
+  const token=app.briefings.createToken({name:'模块连接',channel_key:'muse',feed_ids:[feed.id],scopes:['briefings:submit','briefings:read-own'],transports:['http','mcp']},'admin');
+  const input=(extra={})=>({feed_id:feed.id,brief_date:businessDay(),title:'自动资讯',generated_at:new Date().toISOString(),markdown:'科技资讯公开正文，包含可阅读的科技进展。',...extra});
+  const submit=body=>app.inject({method:'POST',url:'/briefings-api/v1/briefings',headers:{host:'briefings.test','x-forwarded-proto':'https',authorization:`Bearer ${token.token}`},payload:body});
+  return {app,db,dir,cookie,csrf,post,get,cas,feed,token,input,submit};
+}
+
+test('全站闭环：自动首稿、重复回执、待审修订、下架保护、明确再上架及删除',async t=>{
+  const {app,db,post,get,cas,input,submit}=await fixture(t);
+  const first=await submit(input());assert.equal(first.statusCode,200,first.body);const receipt=first.json();assert.equal(receipt.submission_status,'adopted');
+  let b=app.briefings.get(receipt.briefing_id);
+  assert.equal((await app.inject('/briefings/'+b.slug)).statusCode,200);
+  assert.match((await app.inject('/briefings/'+b.slug)).body,/未经人工审核/);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM reports').n,0);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n,0);
+  assert.equal((await app.inject('/r/'+b.slug)).statusCode,404);
+  assert.ok(!(await app.inject('/feed.xml')).body.includes('自动资讯'));
+  const repeat=await submit(input());assert.equal(repeat.json().duplicate,true);assert.equal(repeat.json().version_seq,1);
+  const revised=await submit(input({title:'修订标题',markdown:'新的科技进展正文仍需要管理员人工审核。'}));assert.equal(revised.json().submission_status,'pending_review');
+  assert.ok(!(await app.inject('/briefings/'+b.slug)).body.includes('修订标题'));
+  b=app.briefings.get(b.id);assert.equal((await post(`/admin/briefings/${b.id}/unpublish`,cas(b))).statusCode,303);
+  assert.equal((await app.inject('/briefings/'+b.slug)).statusCode,404);
+  b=app.briefings.get(b.id);
+  // A forged adopt-and-publish request cannot overturn an administrator's unpublish.
+  assert.equal((await post(`/admin/briefings/${b.id}/adopt`,{...cas(b),publish:'1'})).statusCode,303);
+  b=app.briefings.get(b.id);assert.equal(b.status,'unpublished');assert.equal(b.current_version.seq,2);
+  assert.equal((await post(`/admin/briefings/${b.id}/publish`,cas(b))).statusCode,303);
+  assert.match((await app.inject('/briefings/'+b.slug)).body,/修订标题/);
+  b=app.briefings.get(b.id);assert.equal((await post(`/admin/briefings/${b.id}/delete`,cas(b))).statusCode,303);
+  assert.equal((await submit(input())).json().briefing_status,'deleted');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_versions').n,0);
+  assert.equal((await get('/admin/briefings')).statusCode,200);
+});
+
+test('后台登录、CSRF和IP保护覆盖简报管理，云端机器入口不受后台IP白名单误伤',async t=>{
+  const f=await fixture(t);
+  const anonymous=await f.app.inject('/admin/briefings');assert.equal(anonymous.statusCode,302);
+  const badCsrf=await f.app.inject({method:'POST',url:'/admin/briefings/auto-publish',headers:formHeaders,cookies:{rs_sess:f.cookie},payload:'_csrf=wrong&paused=1'});assert.equal(badCsrf.statusCode,403);
+  assert.equal(f.app.briefings.getAutoPublishState().paused,false);
+  const origin=await f.app.inject({method:'POST',url:'/admin/briefings/auto-publish',headers:{...formHeaders,origin:'https://evil.test'},cookies:{rs_sess:f.cookie},payload:new URLSearchParams({_csrf:f.csrf,paused:'1'}).toString()});assert.equal(origin.statusCode,403);
+  const blocked=await fixture(t,{adminAllowedIps:['192.0.2.99']});
+  assert.equal((await blocked.app.inject('/admin/briefings')).statusCode,404);
+  assert.equal((await blocked.submit(blocked.input())).statusCode,200);
+});
+
+test('新增页面规范化保留普通跳转，机器入口和OAuth地址不重定向且不缓存',async t=>{
+  const {app}=await fixture(t);
+  assert.equal((await app.inject('/about/')).statusCode,301);
+  for(const url of ['/mcp/briefings/','/mcp/unknown/','/briefings-api/v1/briefings/','/oauth/token/','/.well-known/oauth-protected-resource/mcp/briefings/']) {
+    for(const method of ['GET','HEAD']) {
+      const response=await app.inject({method,url});
+      assert.equal(response.statusCode,404,url);
+      assert.equal(response.headers.location,undefined,url);
+      assert.match(response.headers['content-type'],/^application\/json/,url);
+      assert.equal(response.headers['cache-control'],'no-store',url);
+      assert.equal(response.headers.link,undefined,url);
+    }
+  }
+});
+
+test('暂停接收、恢复不追溯发布与原报告/简报待审计数隔离',async t=>{
+  const {app,post,submit,input,db}=await fixture(t);
+  assert.equal((await post('/admin/briefings/auto-publish',{paused:'1'})).statusCode,303);
+  const pending=(await submit(input())).json();assert.equal(pending.submission_status,'pending_review');assert.equal(pending.review_reason,'global_paused');
+  assert.equal((await post('/admin/briefings/auto-publish',{paused:'0'})).statusCode,303);
+  assert.equal((await submit(input())).json().submission_status,'pending_review');
+  assert.equal(app.briefings.pendingCount(),1);assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n,0);
+  const page=await app.inject('/briefings');assert.ok(!page.body.includes('自动资讯'));
+});
+
+test('下架使旧管理页面失效，再上架不能补造或抹掉当前版本的真实审核记录',async t=>{
+  const {app,post,cas,input,submit}=await fixture(t);
+  const first=(await submit(input())).json();let b=app.briefings.get(first.briefing_id),old=cas(b);
+  assert.equal((await post(`/admin/briefings/${b.id}/unpublish`,old)).statusCode,303);
+  assert.equal((await post(`/admin/briefings/${b.id}/publish`,old)).statusCode,409);
+  b=app.briefings.get(b.id);assert.equal((await post(`/admin/briefings/${b.id}/publish`,cas(b))).statusCode,303);
+  b=app.briefings.get(b.id);assert.equal(b.reviewed_at,null);
+  assert.equal((await post(`/admin/briefings/${b.id}/review`,cas(b))).statusCode,303);b=app.briefings.get(b.id);const reviewed=b.reviewed_at;assert.ok(reviewed);
+  assert.equal((await post(`/admin/briefings/${b.id}/unpublish`,cas(b))).statusCode,303);b=app.briefings.get(b.id);
+  assert.equal((await post(`/admin/briefings/${b.id}/publish`,cas(b))).statusCode,303);
+  assert.equal(app.briefings.get(b.id).reviewed_at,reviewed);
+});
+
+test('主应用授权确认CSP局部生效，缺TOTP不发写授权',async t=>{
+  const {app,db,get,post,csrf}=await fixture(t);
+  const feed=app.briefings.createFeed({name:'ChatGPT测试',channel_key:'chatgpt'},'admin');
+  app.briefingOAuth.openRegistration('admin');
+  const client=app.briefingOAuth.register({client_name:'ChatGPT测试',redirect_uris:['https://chatgpt.com/connector/oauth/module-test'],token_endpoint_auth_method:'none',grant_types:['authorization_code','refresh_token'],response_types:['code']},{ip:'192.0.2.1'});
+  const verifier='v'.repeat(64),challenge=Buffer.from(sha256(verifier),'hex').toString('base64url');
+  const auth=app.briefingOAuth.authorize({client_id:client.client_id,redirect_uri:client.redirect_uris[0],response_type:'code',code_challenge:challenge,code_challenge_method:'S256',resource:app.briefingOAuth.resource,scope:'briefings:submit briefings:read-own offline_access',state:'module-state'},{ip:'192.0.2.1'});
+  const consent=await get(auth.consentPath);assert.equal(consent.statusCode,200,consent.body);
+  assert.ok(!consent.headers['content-security-policy'].includes('form-action'));
+  assert.match(consent.headers['content-security-policy'],/frame-ancestors 'none'/);
+  assert.equal(consent.headers['referrer-policy'],'no-referrer');assert.equal(consent.headers['cache-control'],'no-store');
+  assert.match((await get('/admin/briefings')).headers['content-security-policy'],/form-action 'self'/);
+  const denied=await post(auth.consentPath,{decision:'approve',channel_key:'chatgpt',feed_ids:feed.id,scopes:'briefings:submit',offline_access:'1',code:'000000'});
+  assert.equal(denied.statusCode,403,denied.body);assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_codes').n,0);
+  assert.ok(!denied.headers['content-security-policy'].includes('form-action'));
+});
+
+test('普通发布API检查截断，简报无可信PUBLIC_URL时不回落Host',async t=>{
+  const f=await fixture(t);
+  f.app.store.saveRule({kind:'keyword',name:'大量命中',pattern:'marker',action:'mask',replacement:'x',enabled:true},'admin');
+  const source=f.app.store.createDraft({sourceName:'scanner.md',raw:'marker '.repeat(5002),meta:{}});
+  assert.equal(source.scan.truncated,true);
+  const report=await f.app.inject({method:'POST',url:'/api/v1/publish',headers:{authorization:'Bearer module-report-token'},payload:{filename:'截断.md',content:'marker '.repeat(5002)}});
+  assert.equal(report.statusCode,202,report.body);
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM reports').n,0);
+  const bad=await fixture(t,{publicUrl:'https://briefings.test/path',briefingsAllowedHosts:['briefings.test']});
+  const receipt=(await bad.submit(bad.input())).json();assert.equal(receipt.public_url,undefined);
+  assert.equal(bad.app.briefingOAuth.enabled,false);
+});
+
+test('完整OAuth授权与刷新调用MCP，OAuth资源不能用于固定HTTP',async t=>{
+  const {app,db,get,cookie,csrf}=await fixture(t);
+  const feed=app.briefings.createFeed({name:'OAuth云端日报',channel_key:'chatgpt',publish_policy:'auto_first'},'admin');
+  db.setMeta('totp_secret',newTotpSecret());db.setMeta('totp_last_step','0');
+  app.briefingOAuth.openRegistration('admin');
+  const client=app.briefingOAuth.register({client_name:'测试云端',redirect_uris:['https://chatgpt.com/connector/oauth/full-flow'],token_endpoint_auth_method:'none',grant_types:['authorization_code','refresh_token'],response_types:['code']},{ip:'192.0.2.2'});
+  const verifier='z'.repeat(64),challenge=Buffer.from(sha256(verifier),'hex').toString('base64url');
+  const authorized=app.briefingOAuth.authorize({client_id:client.client_id,redirect_uri:client.redirect_uris[0],response_type:'code',code_challenge:challenge,code_challenge_method:'S256',resource:app.briefingOAuth.resource,scope:'briefings:submit briefings:read-own offline_access',state:'full-flow-state'},{ip:'192.0.2.2'});
+  assert.equal((await get(authorized.consentPath)).statusCode,200);
+  const form=new URLSearchParams({_csrf:csrf,decision:'approve',channel_key:'chatgpt',feed_ids:feed.id,offline_access:'1',code:totpCode(db.getMeta('totp_secret'))});
+  form.append('scopes','briefings:submit');form.append('scopes','briefings:read-own');
+  const approved=await app.inject({method:'POST',url:authorized.consentPath,headers:formHeaders,cookies:{rs_sess:cookie},payload:form.toString()});
+  assert.equal(approved.statusCode,303,approved.body);const callback=new URL(approved.headers.location);
+  assert.equal(callback.searchParams.get('state'),'full-flow-state');assert.equal(callback.searchParams.get('iss'),'https://briefings.test');
+  const exchange=await app.inject({method:'POST',url:'/oauth/token',headers:formHeaders,payload:new URLSearchParams({grant_type:'authorization_code',client_id:client.client_id,redirect_uri:client.redirect_uris[0],code:callback.searchParams.get('code'),code_verifier:verifier,resource:app.briefingOAuth.resource}).toString()});
+  assert.equal(exchange.statusCode,200,exchange.body);const tokens=exchange.json();assert.ok(tokens.refresh_token);
+  const body={jsonrpc:'2.0',id:'oauth-submit',method:'tools/call',params:{name:'submit_tech_briefing',arguments:{feed_id:feed.id,brief_date:businessDay(),title:'OAuth定时测试',generated_at:new Date().toISOString(),markdown:'这是通过已认证OAuth连接提交的科技资讯。'},_meta:{'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{},'io.modelcontextprotocol/clientInfo':{name:'test-cloud',version:'1.0'}}}};
+  const headers={host:'briefings.test','x-forwarded-proto':'https',authorization:`Bearer ${tokens.access_token}`,accept:'application/json, text/event-stream','mcp-protocol-version':'2026-07-28','mcp-method':'tools/call','mcp-name':'submit_tech_briefing'};
+  const submitted=await app.inject({method:'POST',url:'/mcp/briefings',headers,payload:body});assert.equal(submitted.statusCode,200,submitted.body);assert.equal(submitted.json().result.structuredContent.briefing_status,'published');
+  const forbidden=await app.inject({method:'POST',url:'/briefings-api/v1/briefings',headers:{host:'briefings.test','x-forwarded-proto':'https',authorization:headers.authorization},payload:body.params.arguments});assert.equal(forbidden.statusCode,401,forbidden.body);assert.equal(forbidden.json().error,'invalid_token');
+  const refreshed=await app.inject({method:'POST',url:'/oauth/token',headers:formHeaders,payload:new URLSearchParams({grant_type:'refresh_token',client_id:client.client_id,refresh_token:tokens.refresh_token,resource:app.briefingOAuth.resource}).toString()});assert.equal(refreshed.statusCode,200,refreshed.body);assert.notEqual(refreshed.json().refresh_token,tokens.refresh_token);
+  const replay=await app.inject({method:'POST',url:'/oauth/token',headers:formHeaders,payload:new URLSearchParams({grant_type:'refresh_token',client_id:client.client_id,refresh_token:tokens.refresh_token,resource:app.briefingOAuth.resource}).toString()});assert.equal(replay.statusCode,400);
+  const revoked=await app.inject({method:'POST',url:'/mcp/briefings',headers:{...headers,authorization:`Bearer ${refreshed.json().access_token}`},payload:body});assert.equal(revoked.statusCode,401,revoked.body);
+});
+
+test('到期提醒复用管理员通知设置并去重，恢复保护失效凭据而保留客户端',async t=>{
+  const sent=[];
+  const {app,db,token}=await fixture(t,{}, {pusher:{send:async message=>sent.push(message)}});
+  const time=Date.now(),feed=app.briefings.createFeed({name:'提醒测试',channel_key:'chatgpt'},'admin');
+  db.run("INSERT INTO briefing_oauth_clients(client_id,client_name,redirect_uris,created_at,first_authorized_at) VALUES('notice-client','提醒连接','[]',:time,:time)",{time});
+  db.run("INSERT INTO briefing_oauth_grants(grant_id,client_id,channel_key,feed_ids,scope,offline_access,resource,authorized_at,idle_expires_at,absolute_expires_at) VALUES('notice-grant','notice-client','chatgpt',:feeds,'briefings:submit',1,'https://briefings.test/mcp/briefings',:time,:idle,:absolute)",{feeds:JSON.stringify([feed.id]),time,idle:time+30*86400000,absolute:time+6*86400000});
+  const first=await app.briefingOAuth.maintain();assert.equal(first.notificationsSent,1);assert.equal(sent.length,1);assert.equal(sent[0].channel,'cmcc');assert.match(sent[0].content,/https:\/\/briefings.test\/admin\/oauth/);
+  await app.briefingOAuth.maintain();assert.equal(sent.length,1);
+  db.tx(()=>{app.briefings.invalidateAfterRestore('test');app.briefingOAuth.invalidateAfterRestore('test');app.store.deleteAllSessions();});
+  assert.equal(app.briefings.getAutoPublishState().paused,true);
+  assert.throws(()=>app.briefings.authenticate(token.token,'http'),error=>error.code==='invalid_token');
+  assert.ok(db.get("SELECT revoked_at FROM briefing_oauth_grants WHERE grant_id='notice-grant'").revoked_at);
+  assert.equal(db.get("SELECT first_authorized_at FROM briefing_oauth_clients WHERE client_id='notice-client'").first_authorized_at,time);
+  assert.equal(app.briefingOAuth.registrationWindow().open,false);
+});

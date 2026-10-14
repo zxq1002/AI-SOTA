@@ -4,10 +4,13 @@
 //   disable-2fa            停用两步验证（验证器丢失时使用），并使所有会话失效
 //   revoke-sessions        使所有后台会话失效
 //   rerender               按当前渲染规则重渲染全部版本
+//   briefings-recover      恢复备份后停用简报凭据、撤销会话并暂停自动发布（应用须停止）
 import { config } from './config.js';
 import { openDb } from './db.js';
 import { createStore, ADMIN_PASSWORD_MIN } from './services/store.js';
 import { hashPassword } from './lib/auth.js';
+import { createBriefingStore } from './services/briefings.js';
+import { createBriefingOAuth } from './services/briefing-oauth.js';
 
 // 生成的备份等文件仅属主可读写
 process.umask(0o077);
@@ -38,8 +41,20 @@ try {
   } else if (cmd === 'rerender') {
     db.run('UPDATE versions SET render_rev = 0');
     console.log(`已重渲染 ${store.rerenderStale()} 个版本`);
+  } else if (cmd === 'briefings-recover') {
+    // Run while the public application is stopped, after restoring a database.
+    const briefings = createBriefingStore(db, { store, publicUrl: config.publicUrl, draftTtlDays: config.draftTtlDays });
+    const oauth = createBriefingOAuth(db, { briefings, store, publicUrl: config.publicUrl });
+    const result = db.tx(() => {
+      const fixed = briefings.invalidateAfterRestore('cli').fixed_tokens;
+      oauth.invalidateAfterRestore('cli');
+      const sessions = store.deleteAllSessions();
+      store.audit('cli', 'briefing.restore_recovery', '', { fixedDisabled: fixed, sessionsRevoked: sessions });
+      return { fixed, sessions };
+    });
+    console.log(`恢复保护已完成：${result.fixed} 个固定凭据停用，OAuth 授权失效，${result.sessions} 个会话撤销，自动上架暂停。客户端 ID 保留供重新授权。`);
   } else {
-    console.log('用法：node src/tasks.js backup | reset-password <新密码> | disable-2fa | revoke-sessions | rerender');
+    console.log('用法：node src/tasks.js backup | reset-password <新密码> | disable-2fa | revoke-sessions | rerender | briefings-recover');
     process.exitCode = 1;
   }
 } catch (e) {

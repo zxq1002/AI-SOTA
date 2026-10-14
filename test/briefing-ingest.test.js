@@ -1,0 +1,307 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import Fastify from 'fastify';
+import { createHash } from 'node:crypto';
+import { openDb } from '../src/db.js';
+import { createStore } from '../src/services/store.js';
+import { createBriefingStore, BriefingError } from '../src/services/briefings.js';
+import { createBriefingOAuth } from '../src/services/briefing-oauth.js';
+import { registerBriefingIngest, BRIEFING_BODY_LIMIT, BRIEFING_TOOLS } from '../src/routes/briefing-ingest.js';
+
+const PATH = '/mcp/briefings';
+const HTTP = '/briefings-api/v1/briefings';
+const modern = '2026-07-28';
+const legacy = '2025-11-25';
+const secureHeaders = { host: 'briefings.test', 'x-forwarded-proto': 'https' };
+const initialized = { protocolVersion: legacy, capabilities: {}, clientInfo: { name: 'test-client', version: '1' } };
+
+async function fixture(t, options = {}) {
+  const db = openDb(':memory:');
+  const store = createStore(db);
+  const now = () => new Date('2026-10-13T01:00:00Z');
+  const briefings = createBriefingStore(db, { store, publicUrl: 'https://briefings.test', clock: now });
+  const feed = briefings.createFeed({ channel_key: 'muse', name: '日报', publish_policy: 'auto_first' }, 'admin');
+  const token = briefings.createToken({ name: 'fixed', channel_key: 'muse', feed_ids: [feed.id], scopes: ['briefings:submit', 'briefings:read-own'], transports: ['http', 'mcp'] }, 'admin');
+  const oauth = createBriefingOAuth(db, { briefings, store, publicUrl: 'https://briefings.test', clock: () => now().getTime() });
+  const logs = [];
+  const app = Fastify({ trustProxy: ['loopback'], logger: false, bodyLimit: BRIEFING_BODY_LIMIT * 4 });
+  const captures = [];
+  app.addHook('onRequest', async req => { captures.push(req); });
+  const config = { publicUrl: 'https://briefings.test', ...options.config };
+  registerBriefingIngest(app, { briefings: options.wrap ? options.wrap(briefings) : briefings, oauth: options.oauth === null ? undefined : oauth, config, log: { error: (...data) => logs.push(data) }, clock: options.clock || Date.now });
+  await app.ready();
+  t.after(async () => { await app.close(); db.close(); });
+  const payload = (extra = {}) => ({ feed_id: feed.id, brief_date: '2026-10-13', title: '今日科技', generated_at: '2026-10-13T09:00:00+08:00', markdown: '完整且公开的科技新闻简报内容。', ...extra });
+  const headers = { ...secureHeaders, authorization: `Bearer ${token.token}` };
+  const post = (data = payload(), extra = {}) => app.inject({ method: 'POST', url: HTTP, headers: { ...headers, ...extra }, payload: data });
+  const rpc = (method, params = {}, options = {}) => {
+    const version = options.version || modern;
+    const body = { jsonrpc: '2.0', ...(options.notification ? {} : { id: options.id ?? 7 }), method, params: version === modern ? { ...params, _meta: { 'io.modelcontextprotocol/protocolVersion': modern, 'io.modelcontextprotocol/clientCapabilities': {}, ...options.meta } } : params };
+    const h = { ...headers, accept: 'application/json, text/event-stream', 'mcp-protocol-version': version, ...(version === modern ? { 'mcp-method': method, ...(method === 'tools/call' ? { 'mcp-name': params.name } : {}) } : {}), ...options.headers };
+    for (const [key, value] of Object.entries(h)) if (value === undefined) delete h[key];
+    return app.inject({ method: 'POST', url: PATH, headers: h, payload: options.body ?? body });
+  };
+  return { app, db, store, briefings, oauth, feed, token, headers, payload, post, rpc, logs, captures };
+}
+
+test('HTTP fixed intake uses the real briefing service, returns committed receipts and separate slot status', async t => {
+  const f = await fixture(t);
+  const first = await f.post();
+  assert.equal(first.statusCode, 200, first.body);
+  assert.equal(first.json().submission_status, 'adopted');
+  assert.equal(first.json().publication_method, 'auto');
+  assert.equal(first.json().version_seq, 1);
+  assert.equal(first.headers['cache-control'], 'no-store');
+  assert.equal((await f.post()).json().duplicate, true);
+  const revision = await f.post(f.payload({ markdown: '改写后的公开科技新闻简报。' }));
+  assert.equal(revision.json().submission_status, 'pending_review');
+  assert.equal(revision.json().briefing_status, 'published');
+  const overview = await f.app.inject({ url: `${HTTP}/${f.feed.id}/2026-10-13/status`, headers: f.headers });
+  assert.equal(overview.statusCode, 200, overview.body);
+  assert.equal(overview.json().pending_status, 'pending');
+  assert.equal(overview.json().submission_status, undefined);
+  for (const key of ['markdown', 'title', 'summary', 'run_id', 'pending_raw', 'pending_meta', 'scan', 'hits']) assert.equal(overview.json()[key], undefined, key);
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM reports').n, 0);
+});
+
+test('Intake validates configured hosts, origins and actual trusted HTTPS; an absent Origin still requires authentication', async t => {
+  const f = await fixture(t);
+  for (const headers of [{ authorization: '' }, { authorization: 'Bearer report-publish-secret' }, { host: 'attacker.test' }, { host: 'briefings.test.attacker.test' }, { origin: 'https://attacker.test' }, { origin: 'null' }, { 'x-forwarded-proto': 'http' }]) {
+    const response = await f.post(f.payload(), headers);
+    assert.ok([401, 403].includes(response.statusCode), response.body);
+    assert.match(response.headers['content-type'], /^application\/json/);
+    assert.equal(response.headers['cache-control'], 'no-store');
+  }
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM briefings').n, 0);
+  assert.equal((await f.post(f.payload(), { origin: 'https://briefings.test' })).statusCode, 200);
+  const disabled = await fixture(t, { config: { publicUrl: '', briefingsAllowedHosts: [] }, oauth: null });
+  assert.equal((await disabled.post()).statusCode, 503);
+  const explicit = await fixture(t, { config: { publicUrl: '', briefingsAllowedHosts: ['briefings.test'] }, oauth: null });
+  assert.equal((await explicit.post()).statusCode, 200);
+  assert.equal((await explicit.post(explicit.payload(), { 'x-forwarded-proto': 'http' })).statusCode, 403);
+  const untrusted = await f.app.inject({ method: 'POST', url: HTTP, remoteAddress: '203.0.113.8', headers: f.headers, payload: f.payload() });
+  assert.equal(untrusted.statusCode, 403, 'an untrusted sender cannot manufacture HTTPS via forwarded headers');
+});
+
+test('Fixed credentials enforce transport, scope and feed binding; machine fields cannot grant administrator permissions', async t => {
+  const f = await fixture(t);
+  const read = f.briefings.createToken({ name: 'read', channel_key: 'muse', feed_ids: [f.feed.id], scopes: ['briefings:read-own'], transports: ['http'] }, 'admin');
+  const denied = await f.post(f.payload(), { authorization: `Bearer ${read.token}` });
+  assert.equal(denied.statusCode, 403);
+  assert.match(denied.headers['www-authenticate'], /scope="briefings:submit"/);
+  assert.doesNotMatch(denied.headers['www-authenticate'], /offline_access/);
+  const wrongTransport = await f.rpc('tools/list', {}, { headers: { authorization: `Bearer ${read.token}` } });
+  assert.equal(wrongTransport.statusCode, 403);
+  const feed = f.briefings.createFeed({ channel_key: 'muse', name: '另一系列' }, 'admin');
+  assert.equal((await f.post(f.payload({ feed_id: feed.id }))).statusCode, 403);
+  assert.equal((await f.post(f.payload({ published: true }))).statusCode, 400);
+  f.briefings.revokeToken(f.token.id, 'admin');
+  assert.equal((await f.post()).statusCode, 401);
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM briefings').n, 0);
+});
+
+test('Every intake response and parsing failure stays JSON with no-store; 2 MiB route limit is below the global limit', async t => {
+  const f = await fixture(t);
+  const oversized = JSON.stringify(f.payload({ markdown: 'x'.repeat(BRIEFING_BODY_LIMIT) }));
+  for (const url of [HTTP, PATH]) {
+    const response = await f.app.inject({ method: 'POST', url, headers: { ...f.headers, 'content-type': 'application/json' }, payload: oversized });
+    assert.equal(response.statusCode, 413, response.body);
+    assert.match(response.headers['content-type'], /^application\/json/);
+    assert.equal(response.headers['cache-control'], 'no-store');
+  }
+  const invalid = await f.app.inject({ method: 'POST', url: PATH, headers: { ...f.headers, 'content-type': 'application/json' }, payload: '{broken-secret' });
+  assert.equal(invalid.statusCode, 400);
+  assert.doesNotMatch(invalid.body, /broken-secret/);
+  const text = await f.app.inject({ method: 'POST', url: HTTP, headers: { ...f.headers, 'content-type': 'text/plain' }, payload: 'arbitrary body' });
+  assert.equal(text.statusCode, 415);
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM briefings').n, 0);
+  assert.equal((await f.post()).json().submission_status, 'adopted');
+});
+
+test('MCP 2025-11-25 supports JSON initialize, bodyless initialized, list and call without sessions', async t => {
+  const f = await fixture(t);
+  const initialization = await f.rpc('initialize', initialized, { version: legacy, headers: { 'mcp-protocol-version': undefined } });
+  assert.equal(initialization.statusCode, 200, initialization.body);
+  assert.equal(initialization.json().result.protocolVersion, legacy);
+  assert.deepEqual(initialization.json().result.capabilities, { tools: {} });
+  assert.equal(initialization.headers['mcp-session-id'], undefined);
+  assert.match(initialization.headers['content-type'], /^application\/json/);
+  const notification = await f.rpc('notifications/initialized', {}, { version: legacy, notification: true });
+  assert.equal(notification.statusCode, 202);
+  assert.equal(notification.body, '');
+  const list = await f.rpc('tools/list', {}, { version: legacy });
+  assert.equal(list.statusCode, 200);
+  assert.equal(list.json().result.resultType, undefined);
+  assert.deepEqual(list.json().result.tools.map(tool => tool.name), ['submit_tech_briefing', 'get_briefing_submission_status']);
+  const called = await f.rpc('tools/call', { name: 'submit_tech_briefing', arguments: f.payload() }, { version: legacy });
+  assert.equal(called.statusCode, 200, called.body);
+  assert.equal(called.json().result.structuredContent.submission_status, 'adopted');
+  assert.equal(called.json().result.resultType, undefined);
+  assert.match(called.headers['content-type'], /^application\/json/);
+});
+
+test('MCP 2026-07-28 discovery, list and calls carry complete results and only two appropriately annotated tools', async t => {
+  const f = await fixture(t);
+  const discovery = await f.rpc('server/discover');
+  assert.equal(discovery.statusCode, 200, discovery.body);
+  assert.equal(discovery.json().result.resultType, 'complete');
+  assert.deepEqual(discovery.json().result.supportedVersions, [modern], 'SDK discovery advertises modern versions; legacy negotiation uses initialize');
+  assert.deepEqual(discovery.json().result.capabilities, { tools: {} });
+  assert.equal(discovery.json().result._meta['io.modelcontextprotocol/serverInfo'].name, 'ai-sota-briefings');
+  const list = await f.rpc('tools/list');
+  assert.equal(list.json().result.tools.length, 2);
+  assert.equal(list.json().result.tools[0].annotations.readOnlyHint, false);
+  assert.equal(list.json().result.tools[1].annotations.readOnlyHint, true);
+  const call = await f.rpc('tools/call', { name: 'submit_tech_briefing', arguments: f.payload() });
+  assert.equal(call.statusCode, 200, call.body);
+  assert.equal(call.json().result.resultType, 'complete');
+  assert.equal(call.json().result.isError, false);
+  assert.equal(call.json().result.structuredContent.submission_status, 'adopted');
+  const status = await f.rpc('tools/call', { name: 'get_briefing_submission_status', arguments: { feed_id: f.feed.id, brief_date: '2026-10-13' } });
+  assert.equal(status.statusCode, 200);
+  assert.equal(status.json().result.structuredContent.briefing_status, 'published');
+  assert.equal(status.json().result.structuredContent.submission_status, undefined);
+});
+
+test('Modern metadata and mirrored headers strictly agree and cannot downgrade to an implicit legacy version', async t => {
+  const f = await fixture(t);
+  const call = { name: 'submit_tech_briefing', arguments: f.payload() };
+  for (const options of [{ headers: { 'mcp-protocol-version': undefined } }, { headers: { 'mcp-method': undefined } }, { headers: { 'mcp-method': 'tools/list' } }, { headers: { 'mcp-name': undefined } }, { headers: { 'mcp-name': 'different' } }, { meta: { 'io.modelcontextprotocol/protocolVersion': legacy } }, { meta: { 'io.modelcontextprotocol/clientCapabilities': null } }, { headers: { 'mcp-protocol-version': legacy } }]) {
+    const response = await f.rpc('tools/call', call, options);
+    assert.equal(response.statusCode, 400, response.body);
+    assert.equal(response.json().error.code, -32020);
+    assert.equal(response.json().id, 7);
+  }
+  const unsupported = await f.rpc('tools/list', {}, { headers: { 'mcp-protocol-version': '2025-06-18' } });
+  assert.equal(unsupported.statusCode, 400);
+  assert.equal(unsupported.json().error.code, -32022);
+  assert.deepEqual(unsupported.json().error.data.supported, [modern, legacy]);
+  const query = await f.app.inject({ method: 'POST', url: `${PATH}?other-resource=true`, headers: f.headers, payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
+  assert.equal(query.statusCode, 400);
+  for (const url of [`${PATH}/`, '/MCP/briefings']) {
+    const noncanonical = await f.app.inject({ method: 'POST', url, headers: f.headers, payload: {} });
+    assert.equal(noncanonical.statusCode, 404);
+    assert.equal(noncanonical.headers.location, undefined);
+  }
+  const encoded = `=?base64?${Buffer.from(call.name).toString('base64')}?=`;
+  assert.equal((await f.rpc('tools/call', call, { headers: { 'mcp-name': encoded } })).statusCode, 200);
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM briefing_versions').n, 1);
+});
+
+test('Unsupported subscriptions and GET/DELETE immediately finish, preserve ids, return JSON and do not occupy capacity', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 4; i++) {
+    const response = await f.rpc('subscriptions/listen', { toolsListChanged: true }, { id: `listen-${i}` });
+    assert.equal(response.statusCode, 404, response.body);
+    assert.equal(response.json().error.code, -32601);
+    assert.equal(response.json().id, `listen-${i}`);
+    assert.match(response.headers['content-type'], /^application\/json/);
+    assert.equal(response.headers['cache-control'], 'no-store');
+    for (const method of ['GET', 'DELETE']) {
+      const old = await f.app.inject({ method, url: PATH, headers: { ...f.headers, 'mcp-session-id': 'discarded-session' } });
+      assert.equal(old.statusCode, 405);
+      assert.equal(old.headers.allow, 'POST');
+      assert.equal(old.headers['mcp-session-id'], undefined);
+      assert.match(old.headers['content-type'], /^application\/json/);
+      assert.equal(old.headers['cache-control'], 'no-store');
+    }
+  }
+  assert.equal((await f.rpc('tools/call', { name: 'submit_tech_briefing', arguments: f.payload() })).statusCode, 200);
+  assert.equal((await f.rpc('subscriptions/listen', {}, { headers: { authorization: undefined } })).statusCode, 401);
+});
+
+test('Business failures are schema-compatible tool results while protocol failures use JSON-RPC errors', async t => {
+  const f = await fixture(t);
+  const failed = await f.rpc('tools/call', { name: 'submit_tech_briefing', arguments: f.payload({ published: true }) });
+  assert.equal(failed.statusCode, 200, failed.body);
+  const result = failed.json().result;
+  assert.equal(result.resultType, 'complete');
+  assert.equal(result.isError, true);
+  assert.deepEqual(Object.keys(result.structuredContent).sort(), ['error', 'ok']);
+  assert.equal(result.structuredContent.ok, false);
+  assert.equal(typeof result.structuredContent.error.code, 'string');
+  assert.equal(BRIEFING_TOOLS[0].outputSchema.anyOf[1].properties.ok.const, false);
+  assert.equal(failed.json().error, undefined);
+  const unknown = await f.rpc('tools/call', { name: 'get_briefing_profile', arguments: {} });
+  assert.equal(unknown.statusCode, 400);
+  assert.equal(unknown.json().error.code, -32602);
+  const array = await f.rpc('tools/list', {}, { body: [{ jsonrpc: '2.0', id: 1, method: 'tools/list' }] });
+  assert.equal(array.statusCode, 400);
+  assert.equal(array.json().error.code, -32600);
+});
+
+test('Connection request limits span HTTP/MCP and invalid credentials have separate IP/global throttles', async t => {
+  let now = 10000;
+  const f = await fixture(t, { config: { briefingsRatePerMin: 3, briefingsInvalidRatePerMin: 2, briefingsInvalidGlobalRatePerMin: 3 }, clock: () => now });
+  assert.equal((await f.post()).statusCode, 200);
+  assert.equal((await f.rpc('tools/list')).statusCode, 200);
+  assert.equal((await f.rpc('subscriptions/listen')).statusCode, 404);
+  const exceeded = await f.rpc('tools/list');
+  assert.equal(exceeded.statusCode, 429);
+  assert.equal(exceeded.headers['retry-after'], '60');
+  now += 60000;
+  assert.equal((await f.rpc('tools/list')).statusCode, 200);
+  for (let i = 0; i < 2; i++) assert.equal((await f.post(f.payload(), { authorization: `Bearer attacker-${i}` })).statusCode, 401);
+  assert.equal((await f.post(f.payload(), { authorization: 'Bearer attacker-third' })).statusCode, 429);
+  assert.equal((await f.app.inject({ method: 'POST', url: HTTP, remoteAddress: '127.0.0.2', headers: { ...f.headers, authorization: 'Bearer another-attacker' }, payload: f.payload() })).statusCode, 429);
+  assert.equal((await f.post()).statusCode, 200, 'anonymous throttles do not consume the authenticated connection rate');
+});
+
+test('Cancellation retains the active-work slot until the blocked service actually exits, then releases exactly once', async t => {
+  const jobs = [];
+  const f = await fixture(t, { wrap: briefings => ({ ...briefings, submit: async (input, identity, options) => new Promise(resolve => { jobs.push({ signal: options.signal, resolve: () => resolve({ briefing_id: 'test', feed_id: input.feed_id, brief_date: input.brief_date, submission_status: 'pending_review', briefing_status: 'draft', duplicate: false }) }); }) }) });
+  const first = f.post();
+  while (jobs.length < 1) await new Promise(resolve => setImmediate(resolve));
+  const second = f.post();
+  while (jobs.length < 2) await new Promise(resolve => setImmediate(resolve));
+  f.captures[0].raw.emit('aborted');
+  assert.equal(jobs[0].signal.aborted, true);
+  const stillBusy = await f.post();
+  assert.equal(stillBusy.statusCode, 429);
+  jobs[0].resolve();
+  assert.equal((await first).statusCode, 200);
+  const third = f.post();
+  while (jobs.length < 3) await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await f.post()).statusCode, 429);
+  jobs[1].resolve(); jobs[2].resolve();
+  assert.equal((await second).statusCode, 200);
+  assert.equal((await third).statusCode, 200);
+  assert.equal((await f.rpc('tools/list')).statusCode, 200);
+});
+
+test('OAuth access is MCP-only, refresh rotation keeps grant quotas and insufficient scope challenges name the minimum permission', async t => {
+  const f = await fixture(t, { config: { briefingsRatePerMin: 2 } });
+  const feed = f.briefings.createFeed({ channel_key: 'chatgpt', name: 'ChatGPT日报', publish_policy: 'auto_first' }, 'admin');
+  const verifier = 'v'.repeat(43), pkce = createHash('sha256').update(verifier).digest('base64url');
+  const redirect = 'https://chatgpt.com/connector/oauth/transport-test';
+  f.oauth.openRegistration();
+  const client = f.oauth.register({ client_name: 'transport-test', redirect_uris: [redirect], token_endpoint_auth_method: 'none' });
+  const request = f.oauth.authorize({ client_id: client.client_id, redirect_uri: redirect, response_type: 'code', resource: f.oauth.resource, scope: 'briefings:read-own offline_access', code_challenge: pkce, code_challenge_method: 'S256', state: 'state-never-log' });
+  f.oauth.requestForSession(request.id, 'session');
+  const consent = f.oauth.consent(request.id, { sessionId: 'session', approve: true, channelKey: 'chatgpt', feedIds: [feed.id], scopes: ['briefings:read-own'], offlineAccess: true, totpVerified: true });
+  const tokens = f.oauth.token({ grant_type: 'authorization_code', client_id: client.client_id, resource: f.oauth.resource, redirect_uri: redirect, code: new URL(consent.redirect).searchParams.get('code'), code_verifier: verifier });
+  const bearer = { authorization: `Bearer ${tokens.access_token}` };
+  assert.equal((await f.post(f.payload(), bearer)).statusCode, 401);
+  const denied = await f.rpc('tools/call', { name: 'submit_tech_briefing', arguments: f.payload({ feed_id: feed.id }) }, { headers: bearer });
+  assert.equal(denied.statusCode, 403);
+  assert.match(denied.headers['www-authenticate'], /error="insufficient_scope"/);
+  assert.match(denied.headers['www-authenticate'], /scope="briefings:submit"/);
+  assert.match(denied.headers['www-authenticate'], /resource_metadata="https:\/\/briefings.test\/\.well-known\/oauth-protected-resource\/mcp\/briefings"/);
+  assert.equal((await f.rpc('tools/list', {}, { headers: bearer })).statusCode, 200);
+  const refreshed = f.oauth.token({ grant_type: 'refresh_token', client_id: client.client_id, resource: f.oauth.resource, refresh_token: tokens.refresh_token });
+  const sharedLimit = await f.rpc('tools/list', {}, { headers: { authorization: `Bearer ${refreshed.access_token}` } });
+  assert.equal(sharedLimit.statusCode, 429, 'rotating access does not reset grant request quotas');
+  assert.equal((await f.rpc('tools/list', {}, { headers: { authorization: `Bearer ${tokens.refresh_token}` } })).statusCode, 401);
+  assert.equal((await f.rpc('tools/list', {}, { headers: { authorization: undefined } })).statusCode, 401);
+});
+
+test('Unexpected service errors do not echo or log tokens, payloads, scanner fragments or query secrets', async t => {
+  const secret = 'do-not-log-markdown-secret';
+  const f = await fixture(t, { wrap: briefings => ({ ...briefings, submit: () => { throw new Error(`database error with ${secret}`); } }) });
+  const failed = await f.app.inject({ method: 'POST', url: `${HTTP}?state=query-state-secret`, headers: f.headers, payload: f.payload({ markdown: secret, run_id: 'internal-run-secret' }) });
+  assert.equal(failed.statusCode, 500);
+  assert.equal(failed.json().error, 'server_error');
+  const rendered = JSON.stringify(f.logs) + failed.body;
+  for (const value of [secret, f.token.token, 'query-state-secret', 'internal-run-secret']) assert.equal(rendered.includes(value), false, value);
+  assert.equal(f.logs.length, 1);
+});

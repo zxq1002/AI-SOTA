@@ -32,6 +32,7 @@ export function parseFrontMatter(input) {
   const block = rest.slice(eol, eol + close.index);
   const content = rest.slice(eol + close.index + close[0].length);
   // YAML 中只有注释或空白时解析结果为空；JSON 严格按 JSON 语法解析，空块或注释同样报错
-  const data = isJson ? JSON.parse(block) : yaml.load(block);
+  // Allow data types only, using the safe schema names from js-yaml 3/4.
+  const data = isJson ? JSON.parse(block) : yaml.load(block, { schema: yaml.DEFAULT_SAFE_SCHEMA || yaml.DEFAULT_SCHEMA });
   return { data: data && typeof data === 'object' && !Array.isArray(data) ? data : {}, content };
 }

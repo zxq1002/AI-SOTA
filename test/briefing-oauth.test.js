@@ -1,0 +1,421 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Fastify, { LogController } from 'fastify';
+import formbody from '@fastify/formbody';
+import { openDb } from '../src/db.js';
+import { createBriefingOAuth } from '../src/services/briefing-oauth.js';
+import { registerBriefingOAuth, registerBriefingOAuthAdmin } from '../src/routes/briefing-oauth.js';
+import { createStore } from '../src/services/store.js';
+import { createBriefingStore } from '../src/services/briefings.js';
+
+const DAY = 86400000;
+const verifier = 'v'.repeat(43);
+const challenge = createHash('sha256').update(verifier).digest('base64url');
+const redirectUri = 'https://chatgpt.com/connector/oauth/test-connector';
+const hash = (value) => createHash('sha256').update(value).digest('hex');
+const error = (name, status) => (e) => e.error === name && (!status || e.status === status);
+
+function fixture(t, options = {}) {
+  const db = options.db || openDb(':memory:');
+  let time = Date.parse('2026-10-13T12:00:00Z');
+  const audit = [];
+  db.run(`INSERT OR IGNORE INTO briefing_feeds(id,channel_key,name,created_at,updated_at)
+    VALUES('feed-chatgpt','chatgpt','每日科技',:time,:time)`, { time: new Date(time).toISOString() });
+  db.run(`INSERT OR IGNORE INTO briefing_feeds(id,channel_key,name,created_at,updated_at)
+    VALUES('feed-claude','claude','Claude系列',:time,:time)`, { time: new Date(time).toISOString() });
+  const args = { publicUrl: 'https://briefings.test', clock: () => time, store: { audit: (...values) => audit.push(values) }, ...options };
+  const oauth = createBriefingOAuth(db, args);
+  t.after(() => { if (!options.db) db.close(); });
+  return { db, oauth, audit, args, advance: (ms) => { time += ms; }, time: () => time };
+}
+function register(oauth, extra = {}, ip = '127.0.0.1') {
+  oauth.openRegistration();
+  return oauth.register({ client_name: '测试客户端', redirect_uris: [redirectUri], token_endpoint_auth_method: 'none', ...extra }, { ip });
+}
+function authorization(oauth, client, extra = {}) {
+  return oauth.authorize({ client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code', resource: oauth.resource, scope: 'briefings:submit briefings:read-own offline_access', code_challenge: challenge, code_challenge_method: 'S256', state: 'state-secret-123', ...extra }, { ip: '127.0.0.1' });
+}
+function approval(oauth, request, extra = {}) {
+  oauth.requestForSession(request.id, 'admin-session');
+  return oauth.consent(request.id, { sessionId: 'admin-session', approve: true, channelKey: 'chatgpt', feedIds: ['feed-chatgpt'], scopes: ['briefings:submit', 'briefings:read-own'], offlineAccess: true, totpVerified: true, ...extra });
+}
+function codeBody(oauth, client, approved) {
+  return { grant_type: 'authorization_code', client_id: client.client_id, resource: oauth.resource, redirect_uri: redirectUri, code: new URL(approved.redirect).searchParams.get('code'), code_verifier: verifier };
+}
+function authorized(oauth, extra = {}) {
+  const client = register(oauth);
+  const requested = authorization(oauth, client, extra.request);
+  const approved = approval(oauth, requested, extra.approval);
+  const body = codeBody(oauth, client, approved);
+  return { client, requested, approved, body, tokens: oauth.token(body) };
+}
+function refreshBody(oauth, client, token) {
+  return { grant_type: 'refresh_token', client_id: client.client_id, resource: oauth.resource, refresh_token: token };
+}
+
+test('OAuth and briefing intake share access validity for revoked, consumed and expired chains', t=>{
+  const mutations=[
+    "UPDATE briefing_oauth_tokens SET revoked_at=1 WHERE kind='access'",
+    "UPDATE briefing_oauth_tokens SET consumed_at=1 WHERE kind='access'",
+    "UPDATE briefing_oauth_tokens SET expires_at=1 WHERE kind='access'",
+    "UPDATE briefing_oauth_grants SET revoked_at=1",
+    "UPDATE briefing_oauth_grants SET idle_expires_at=1",
+    "UPDATE briefing_oauth_grants SET absolute_expires_at=1",
+    "UPDATE briefing_oauth_clients SET disabled_at=1",
+    "UPDATE briefing_oauth_grants SET resource='https://other.test/mcp/briefings'",
+  ];
+  for(const sql of mutations) {
+    const {db,oauth,time}=fixture(t),{tokens}=authorized(oauth);
+    const briefings=createBriefingStore(db,{store:createStore(db),publicUrl:oauth.issuer,clock:()=>new Date(time())});
+    assert.equal(oauth.authenticateAccess(tokens.access_token).grantId,briefings.authenticate(tokens.access_token,'mcp').grantId);
+    db.run(sql);
+    assert.throws(()=>oauth.authenticateAccess(tokens.access_token),error('invalid_token',401));
+    assert.throws(()=>briefings.authenticate(tokens.access_token,'mcp'),e=>['invalid_token','invalid_target'].includes(e.code));
+  }
+});
+
+test('OAuth requires trusted HTTPS configuration and has one strict canonical resource', (t) => {
+  for (const publicUrl of ['', 'http://briefings.test', 'https://user:pw@briefings.test', 'https://briefings.test/path', 'broken']) {
+    const { oauth } = fixture(t, { publicUrl });
+    assert.equal(oauth.enabled, false);
+    assert.equal(oauth.challenge(), '');
+    assert.throws(() => oauth.openRegistration(), error('temporarily_unavailable', 503));
+  }
+  const { oauth } = fixture(t, { publicUrl: 'HTTPS://BRIEFINGS.TEST:8443' });
+  const client = register(oauth);
+  assert.equal(oauth.resource, 'https://briefings.test:8443/mcp/briefings');
+  assert.ok(authorization(oauth, client, { resource: 'HTTPS://BRIEFINGS.TEST:8443/mcp/briefings' }).id);
+  for (const resource of [oauth.resource + '/', oauth.resource + '?x=1', oauth.resource + '#x', oauth.resource.replace('/mcp/', '/MCP/'), oauth.resource.replace('8443', '443'), oauth.resource.replace('/mcp/', '/%6dcp/'), oauth.resource.replace('/mcp/', '/x/../mcp/')]) {
+    assert.throws(() => authorization(oauth, client, { resource }), error('invalid_target'));
+  }
+  assert.deepEqual(oauth.protectedResourceMetadata().scopes_supported, ['briefings:submit', 'briefings:read-own']);
+  assert.ok(oauth.authorizationMetadata().scopes_supported.includes('offline_access'));
+  assert.match(oauth.challenge('briefings:submit'), /error="insufficient_scope", scope="briefings:submit"/);
+  assert.ok(!oauth.challenge('offline_access').includes('offline_access'));
+});
+
+test('DCR is limited to the registration window, exact ChatGPT callback shapes and public code clients', (t) => {
+  const { oauth, advance } = fixture(t);
+  assert.throws(() => oauth.register({ redirect_uris: [redirectUri] }), error('temporarily_unavailable', 403));
+  oauth.openRegistration();
+  for (const uri of ['https://chatgpt.com.evil.test/connector/oauth/id', 'https://evil@chatgpt.com/connector/oauth/id', 'http://chatgpt.com/connector/oauth/id', 'https://chatgpt.com:8443/connector/oauth/id', 'https://chatgpt.com/connector/oauth/a/b', 'https://chatgpt.com/connector/oauth/id#fragment', 'https://chatgpt.com/x/../connector/oauth/id', 'https://accounts.google.com/connector/oauth/id', 'http://127.0.0.1/callback']) {
+    assert.throws(() => oauth.register({ redirect_uris: [uri] }, { ip: uri }), error('invalid_redirect_uri'));
+  }
+  assert.throws(() => oauth.register({ redirect_uris: [redirectUri], token_endpoint_auth_method: 'client_secret_post' }, { ip: 'client-secret' }), error('invalid_client_metadata'));
+  assert.throws(() => oauth.register({ redirect_uris: [redirectUri], grant_types: ['client_credentials'] }, { ip: 'client-credentials' }), error('invalid_client_metadata'));
+  const client = register(oauth);
+  advance(15 * 60000);
+  assert.equal(oauth.registrationWindow().open, false);
+  assert.throws(() => oauth.register({ redirect_uris: [redirectUri] }, { ip: 'new-ip' }), error('temporarily_unavailable', 403));
+  assert.ok(authorization(oauth, client).id, 'Existing clients may authorize while DCR is closed');
+});
+
+test('only never-authorized clients are automatically cleaned; grants can be reauthorized with the retained identity', (t) => {
+  const { oauth, db, advance } = fixture(t, { maxUnauthorizedClients: 2 });
+  const one = authorized(oauth);
+  const first = db.get('SELECT first_authorized_at FROM briefing_oauth_clients WHERE client_id=:id', { id: one.client.client_id }).first_authorized_at;
+  register(oauth, {}, 'another-ip');
+  oauth.revokeGrant(one.approved.grantId);
+  advance(3600001);
+  assert.equal(oauth.cleanUnregistered(), 1);
+  assert.ok(db.get('SELECT * FROM briefing_oauth_clients WHERE client_id=:id', { id: one.client.client_id }));
+  const second = approval(oauth, authorization(oauth, one.client));
+  assert.ok(second.grantId !== one.approved.grantId);
+  assert.equal(db.get('SELECT first_authorized_at FROM briefing_oauth_clients WHERE client_id=:id', { id: one.client.client_id }).first_authorized_at, first);
+  assert.throws(() => db.run('UPDATE briefing_oauth_clients SET first_authorized_at=NULL WHERE client_id=:id', { id: one.client.client_id }), /immutable/);
+});
+
+test('authorization preview cannot create a grant and consent is bounded, session-bound, TOTP-checked and one-use', (t) => {
+  const { oauth, db, advance } = fixture(t, { maxPending: 2, maxPendingPerClient: 2 });
+  const client = register(oauth);
+  const item = authorization(oauth, client);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants').n, 0);
+  oauth.requestForSession(item.id, 'admin-session');
+  assert.throws(() => oauth.requestForSession(item.id, 'another-session'), error('access_denied', 403));
+  assert.throws(() => approval(oauth, item, { totpVerified: false }), error('access_denied', 403));
+  assert.throws(() => approval(oauth, item, { feedIds: ['feed-claude'] }), error('access_denied', 403));
+  authorization(oauth, client);
+  assert.throws(() => authorization(oauth, client), error('temporarily_unavailable', 429));
+  const approved = approval(oauth, item);
+  const callback = new URL(approved.redirect);
+  assert.equal(callback.searchParams.get('state'), 'state-secret-123');
+  assert.equal(callback.searchParams.get('iss'), oauth.issuer);
+  assert.throws(() => approval(oauth, item), error('invalid_request', 410));
+  const deniedRequest = authorization(oauth, client);
+  const denied = oauth.consent(deniedRequest.id, { sessionId: 'admin-session', approve: false });
+  assert.equal(new URL(denied.redirect).searchParams.get('error'), 'access_denied');
+  advance(10 * 60000);
+  assert.throws(() => oauth.requestForSession(deniedRequest.id, 'admin-session'), error('invalid_request', 410));
+});
+
+test('PKCE and client/resource/redirect bindings are checked before code-replay revocation, including after restart', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'briefing-oauth-'));
+  const path = join(directory, 'oauth.sqlite');
+  let db = openDb(path);
+  t.after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+  const setup = fixture(t, { db });
+  const { oauth } = setup;
+  const client = register(oauth);
+  const approved = approval(oauth, authorization(oauth, client));
+  const body = codeBody(oauth, client, approved);
+  assert.throws(() => oauth.token({ ...body, code_verifier: 'w'.repeat(43) }), error('invalid_grant'));
+  assert.equal(db.get('SELECT consumed_at FROM briefing_oauth_codes').consumed_at, null);
+  const tokens = oauth.token(body);
+  const other = register(oauth, {}, 'other-client');
+  assert.throws(() => oauth.token({ ...body, client_id: other.client_id }), error('invalid_grant'));
+  assert.throws(() => oauth.token({ ...body, redirect_uri: redirectUri + '-different' }), error('invalid_grant'));
+  assert.throws(() => oauth.token({ ...body, resource: oauth.resource + '/' }), error('invalid_target'));
+  assert.ok(oauth.authenticateAccess(tokens.access_token));
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_tokens WHERE token_hash=:hash', { hash: tokens.access_token }).n, 0, 'No plaintext tokens are stored');
+  db.close();
+  db = openDb(path);
+  const resumed = createBriefingOAuth(db, setup.args);
+  assert.throws(() => resumed.token(body), error('invalid_grant'));
+  assert.throws(() => resumed.authenticateAccess(tokens.access_token), error('invalid_token', 401));
+  assert.equal(db.get('SELECT revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id', { id: approved.grantId }).revoke_reason, 'authorization_code_replay');
+  assert.equal(resumed.registrationWindow().open, false);
+});
+
+test('codes expire at 60 seconds; non-offline grants issue access only and cannot expand permissions', (t) => {
+  const { oauth, advance } = fixture(t);
+  const client = register(oauth);
+  const expired = approval(oauth, authorization(oauth, client));
+  advance(60000);
+  assert.throws(() => oauth.token(codeBody(oauth, client, expired)), error('invalid_grant'));
+  const limited = authorized(oauth, { request: { scope: 'briefings:read-own' }, approval: { scopes: ['briefings:read-own'], offlineAccess: false } });
+  assert.equal(limited.tokens.refresh_token, undefined);
+  assert.equal(limited.tokens.expires_in, 3600);
+  assert.throws(() => oauth.authenticateAccess(limited.tokens.access_token, { scope: 'briefings:submit' }), error('insufficient_scope', 403));
+  assert.throws(() => oauth.authenticateAccess(limited.tokens.access_token, { feedId: 'feed-claude' }), error('access_denied', 403));
+  assert.throws(() => oauth.authenticateAccess(limited.tokens.access_token, { transport: 'http' }), error('invalid_token', 401));
+  advance(3600000);
+  assert.throws(() => oauth.authenticateAccess(limited.tokens.access_token), error('invalid_token', 401));
+});
+
+test('refresh rotates atomically, never extends the absolute lifetime and rejects token-type/ownership/target confusion', (t) => {
+  const { oauth, db, advance } = fixture(t);
+  const original = authorized(oauth);
+  const before = db.get('SELECT * FROM briefing_oauth_grants WHERE grant_id=:id', { id: original.approved.grantId });
+  assert.throws(() => oauth.authenticateAccess(original.tokens.refresh_token), error('invalid_token', 401));
+  assert.throws(() => oauth.token(refreshBody(oauth, original.client, original.tokens.access_token)), error('invalid_grant'));
+  const other = register(oauth, {}, 'another-client');
+  assert.throws(() => oauth.token(refreshBody(oauth, other, original.tokens.refresh_token)), error('invalid_grant'));
+  assert.throws(() => oauth.token({ ...refreshBody(oauth, original.client, original.tokens.refresh_token), resource: oauth.resource + '/' }), error('invalid_target'));
+  assert.throws(() => oauth.token({ ...refreshBody(oauth, original.client, original.tokens.refresh_token), scope: 'briefings:submit briefings:read-own offline_access administrator' }), error('invalid_scope'));
+  advance(20 * DAY);
+  const next = oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token));
+  assert.notEqual(next.refresh_token, original.tokens.refresh_token);
+  const after = db.get('SELECT * FROM briefing_oauth_grants WHERE grant_id=:id', { id: original.approved.grantId });
+  assert.equal(after.absolute_expires_at, before.absolute_expires_at);
+  assert.equal(after.idle_expires_at, before.idle_expires_at + 20 * DAY);
+  const consumed = db.get('SELECT * FROM briefing_oauth_tokens WHERE token_hash=:hash', { hash: hash(original.tokens.refresh_token) });
+  assert.equal(consumed.child_hash, hash(next.refresh_token));
+  assert.ok(consumed.consumed_at);
+  assert.throws(() => oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token)), error('invalid_grant'));
+  assert.throws(() => oauth.authenticateAccess(next.access_token), error('invalid_token', 401));
+  assert.equal(db.get('SELECT revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id', { id: after.grant_id }).revoke_reason, 'refresh_token_replay');
+});
+
+test('invalid scope and PKCE requests cannot consume the authenticated grant allowance', (t) => {
+  const { oauth } = fixture(t);
+  const original = authorized(oauth);
+  for (let index = 0; index < 35; index++) {
+    assert.throws(() => oauth.token({ ...refreshBody(oauth, original.client, original.tokens.refresh_token), scope: 'administrator' }, { ip: 'invalid-scope' }), error('invalid_scope'));
+    assert.throws(() => oauth.token({ ...original.body, code_verifier: 'wrong'.repeat(9) }, { ip: 'invalid-pkce' }), error('invalid_grant'));
+  }
+  assert.ok(oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token)).refresh_token);
+  for (let index = 0; index < 60; index++) assert.throws(() => oauth.token({ client_secret: 'unsupported' }, { ip: 'malformed-client' }), error('invalid_client'));
+  assert.throws(() => oauth.token({ client_secret: 'unsupported' }, { ip: 'malformed-client' }), error('temporarily_unavailable', 429));
+});
+
+test('idle and absolute expiration are enforced; access identity revalidation observes revocation immediately', (t) => {
+  const setup = fixture(t);
+  const { oauth, advance } = setup;
+  const original = authorized(oauth);
+  const identity = oauth.authenticateAccess(original.tokens.access_token);
+  assert.equal(identity.connectionId, 'oauth:' + original.approved.grantId);
+  oauth.revokeGrant(original.approved.grantId);
+  assert.throws(() => identity.revalidate({ scope: 'briefings:submit', feedId: 'feed-chatgpt' }), error('invalid_token', 401));
+  const idle = authorized(oauth);
+  advance(30 * DAY);
+  assert.throws(() => oauth.token(refreshBody(oauth, idle.client, idle.tokens.refresh_token)), error('invalid_grant'));
+  const active = authorized(oauth);
+  let tokens = active.tokens;
+  for (let index = 0; index < 4; index++) {
+    advance(20 * DAY);
+    tokens = oauth.token(refreshBody(oauth, active.client, tokens.refresh_token));
+  }
+  advance(10 * DAY);
+  assert.throws(() => oauth.token(refreshBody(oauth, active.client, tokens.refresh_token)), error('invalid_grant'));
+});
+
+test('revocation is scoped to the authenticating client and client disable/recovery preserves client identity', (t) => {
+  const { oauth, db } = fixture(t);
+  const original = authorized(oauth);
+  const other = register(oauth, {}, 'unrelated-client');
+  oauth.revoke({ client_id: other.client_id, token: original.tokens.refresh_token });
+  assert.ok(oauth.authenticateAccess(original.tokens.access_token));
+  oauth.revoke({ client_id: original.client.client_id, token: 'bsr_' + 'unknown'.repeat(6) });
+  assert.ok(oauth.authenticateAccess(original.tokens.access_token));
+  oauth.setClientEnabled(original.client.client_id, false);
+  assert.throws(() => oauth.authenticateAccess(original.tokens.access_token), error('invalid_token', 401));
+  assert.throws(() => authorization(oauth, original.client), error('invalid_client', 401));
+  oauth.setClientEnabled(original.client.client_id, true);
+  assert.ok(approval(oauth, authorization(oauth, original.client)).grantId);
+  assert.ok(db.get('SELECT first_authorized_at FROM briefing_oauth_clients WHERE client_id=:id', { id: original.client.client_id }).first_authorized_at);
+});
+
+test('maintenance reminders deduplicate and retry failures; restore invalidates all chains without deleting authorized clients', async (t) => {
+  const notices = [];
+  let delivery = false;
+  const { oauth, db, advance } = fixture(t, { notify: async (notice) => { notices.push(notice); return delivery; } });
+  const original = authorized(oauth);
+  let tokens = original.tokens;
+  for (let index = 0; index < 4; index++) {
+    advance(20 * DAY);
+    tokens = oauth.token(refreshBody(oauth, original.client, tokens.refresh_token));
+  }
+  advance(3 * DAY);
+  assert.equal((await oauth.maintain()).notificationFailures, 1);
+  assert.equal((await oauth.maintain()).notificationFailures, 0);
+  advance(3600000);
+  delivery = true;
+  const simultaneous = await Promise.all([oauth.maintain(), oauth.maintain()]);
+  assert.equal(simultaneous[0].notificationsSent, 1);
+  assert.equal(simultaneous[1], simultaneous[0], 'Concurrent upkeep shares one notification attempt');
+  assert.equal((await oauth.maintain()).notificationsSent, 0);
+  advance(6 * DAY);
+  assert.equal((await oauth.maintain()).notificationsSent, 1);
+  assert.deepEqual(notices.map((notice) => notice.type), ['expires_7_days', 'expires_7_days', 'expires_1_day']);
+  const request = authorization(oauth, original.client);
+  oauth.openRegistration();
+  oauth.invalidateAfterRestore();
+  assert.equal(oauth.registrationWindow().open, false);
+  assert.throws(() => oauth.requestForSession(request.id, 'admin-session'), error('invalid_request', 410));
+  assert.throws(() => oauth.authenticateAccess(tokens.access_token), error('invalid_token', 401));
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_codes WHERE revoked_at IS NULL').n, 0);
+  assert.ok(db.get('SELECT first_authorized_at FROM briefing_oauth_clients WHERE client_id=:id', { id: original.client.client_id }).first_authorized_at);
+  assert.ok(approval(oauth, authorization(oauth, original.client)).grantId, 'Recovery reuses retained client without DCR');
+});
+
+async function routeApp(t, options = {}) {
+  const setup = fixture(t, options);
+  const logs = [];
+  const app = Fastify({ trustProxy: true, logger: { stream: { write: (line) => logs.push(line) } }, logController: new LogController({ disableRequestLogging: true }) });
+  app.register(formbody);
+  app.addHook('onSend', async (req, reply) => {
+    if (String(reply.getHeader('content-type') || '').startsWith('text/html')) reply.header('Content-Security-Policy', `default-src 'self'; base-uri 'self'; frame-ancestors 'none'${req.routeOptions.config.briefingOAuthConsent ? '' : "; form-action 'self'"}`);
+  });
+  registerBriefingOAuth(app, { oauth: setup.oauth });
+  app.register(async (admin) => {
+    admin.addHook('preHandler', async (req, reply) => {
+      if (!req.headers['x-admin-session']) return reply.code(401).send('Admin login required');
+      req.admin = { sid: req.headers['x-admin-session'], user: 'admin', csrf: 'csrf-test' };
+      if (req.method === 'POST' && req.body?._csrf !== req.admin.csrf) return reply.code(403).send('CSRF invalid');
+    });
+    registerBriefingOAuthAdmin(admin, { oauth: setup.oauth, briefings: { listFeeds: () => setup.db.all('SELECT * FROM briefing_feeds') }, totpSecret: () => options.totp === false ? '' : 'configured-secret', checkTotp: (code) => code === '123456' });
+  });
+  await app.ready();
+  t.after(() => app.close());
+  return { ...setup, app, logs };
+}
+const httpsHeaders = { host: 'briefings.test', 'x-forwarded-proto': 'https' };
+const adminHeaders = { ...httpsHeaders, 'x-admin-session': 'admin-session', 'content-type': 'application/x-www-form-urlencoded' };
+
+test('OAuth metadata has independent shared per-IP and global bounded throttles',async t=>{
+  const {app}=await routeApp(t);
+  const paths=['/.well-known/oauth-authorization-server','/.well-known/oauth-protected-resource/mcp/briefings'];
+  for(let i=0;i<60;i++) assert.equal((await app.inject({url:paths[i%2],headers:httpsHeaders,remoteAddress:'192.0.2.1'})).statusCode,200);
+  const limited=await app.inject({url:paths[0],headers:httpsHeaders,remoteAddress:'192.0.2.1'});
+  assert.equal(limited.statusCode,429);assert.equal(limited.headers['retry-after'],'60');assert.equal(limited.headers['cache-control'],'no-store');
+  for(let i=0;i<239;i++) assert.equal((await app.inject({url:paths[i%2],headers:httpsHeaders,remoteAddress:`198.51.100.${i%200+1}`})).statusCode,200);
+  assert.equal((await app.inject({url:paths[1],headers:httpsHeaders,remoteAddress:'203.0.113.1'})).statusCode,429);
+});
+
+test('machine endpoints reject insecure origins, enforce smaller bodies, return no-store and keep secrets out of logs', async (t) => {
+  const { app, oauth, logs } = await routeApp(t);
+  assert.equal((await app.inject({ url: '/.well-known/oauth-authorization-server', headers: { host: 'briefings.test' } })).statusCode, 403);
+  assert.equal((await app.inject({ url: '/.well-known/oauth-authorization-server', headers: { ...httpsHeaders, host: 'evil.test' } })).statusCode, 403);
+  const meta = await app.inject({ url: '/.well-known/oauth-authorization-server', headers: httpsHeaders });
+  assert.equal(meta.statusCode, 200);
+  assert.equal(meta.headers['cache-control'], 'no-store');
+  assert.equal(meta.json().issuer, oauth.issuer);
+  assert.equal((await app.inject({ method: 'POST', url: '/oauth/token', headers: { ...httpsHeaders, 'content-type': 'application/json' }, payload: {} })).statusCode, 415);
+  assert.equal((await app.inject({ method: 'POST', url: '/oauth/token', headers: { ...httpsHeaders, 'content-type': 'application/x-www-form-urlencoded' }, payload: 'token=' + 'z'.repeat(32769) })).statusCode, 413);
+  assert.equal((await app.inject({ url: '/oauth/authorize?state=' + 'q'.repeat(8193), headers: httpsHeaders })).statusCode, 413);
+  const original = authorized(oauth);
+  const tokenReply = await app.inject({ method: 'POST', url: '/oauth/token', headers: { ...httpsHeaders, 'content-type': 'application/x-www-form-urlencoded' }, payload: new URLSearchParams({ ...original.body, code_verifier: 'x'.repeat(43) }).toString() });
+  assert.equal(tokenReply.statusCode, 400);
+  assert.equal(tokenReply.json().error, 'invalid_grant');
+  assert.equal(tokenReply.headers['cache-control'], 'no-store');
+  const malformed = await app.inject({ url: '/oauth/authorize?state=private-state-value&resource=not-a-resource', headers: httpsHeaders });
+  assert.equal(malformed.statusCode, 400);
+  assert.ok(malformed.headers['content-type'].startsWith('text/html'));
+  const combined = logs.join('') + tokenReply.body + malformed.body;
+  for (const secret of [original.body.code, original.tokens.access_token, original.tokens.refresh_token, 'private-state-value', 'x'.repeat(43)]) assert.ok(!combined.includes(secret), secret);
+});
+
+test('malformed OAuth bodies have independent IP throttling while valid token exchanges remain usable', async (t) => {
+  const { app, oauth, logs } = await routeApp(t);
+  const original = authorized(oauth);
+  for (let index = 0; index < 60; index++) {
+    const rejected = await app.inject({ method: 'POST', url: '/oauth/token', headers: { ...httpsHeaders, 'content-type': 'application/json' }, payload: { private: 'private-malformed-body' } });
+    assert.equal(rejected.statusCode, 415);
+  }
+  const blocked = await app.inject({ method: 'POST', url: '/oauth/token', headers: { ...httpsHeaders, 'content-type': 'application/json' }, payload: {} });
+  assert.equal(blocked.statusCode, 429);
+  assert.equal(blocked.headers['retry-after'], '60');
+  const valid = await app.inject({ method: 'POST', url: '/oauth/token', headers: { ...httpsHeaders, 'content-type': 'application/x-www-form-urlencoded' }, payload: new URLSearchParams(refreshBody(oauth, original.client, original.tokens.refresh_token)).toString() });
+  assert.equal(valid.statusCode, 200);
+  assert.ok(valid.json().refresh_token);
+  assert.ok(!logs.join('').includes('private-malformed-body'));
+});
+
+test('consent HTML escapes client text, retains route-specific CSP on errors, requires CSRF and configured TOTP, and redirects by 303', async (t) => {
+  const { app, oauth, db } = await routeApp(t, { totp: false });
+  const client = register(oauth, { client_name: '<img src=x onerror=alert(1)>' });
+  const item = authorization(oauth, client);
+  const page = await app.inject({ url: item.consentPath, headers: adminHeaders });
+  assert.equal(page.statusCode, 200);
+  assert.ok(page.body.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(!page.body.includes('<img src=x'));
+  assert.match(page.headers['content-security-policy'], /frame-ancestors 'none'/);
+  assert.ok(!page.headers['content-security-policy'].includes('form-action'));
+  assert.equal(page.headers['referrer-policy'], 'no-referrer');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants').n, 0);
+  assert.equal((await app.inject({ method: 'POST', url: item.consentPath, headers: adminHeaders, payload: 'code=' + 'z'.repeat(16385) })).statusCode, 413);
+  const body = { decision: 'approve', channel_key: 'chatgpt', feed_ids: 'feed-chatgpt', scopes: 'briefings:submit', code: '123456', _csrf: 'csrf-test' };
+  const csrf = await app.inject({ method: 'POST', url: item.consentPath, headers: adminHeaders, payload: new URLSearchParams({ ...body, _csrf: 'wrong' }).toString() });
+  assert.equal(csrf.statusCode, 403);
+  const notConfigured = await app.inject({ method: 'POST', url: item.consentPath, headers: adminHeaders, payload: new URLSearchParams(body).toString() });
+  assert.equal(notConfigured.statusCode, 403);
+  assert.ok(notConfigured.body.includes('配置TOTP'));
+  assert.ok(!notConfigured.headers['content-security-policy'].includes('form-action'));
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants').n, 0);
+  const denied = await app.inject({ method: 'POST', url: item.consentPath, headers: adminHeaders, payload: new URLSearchParams({ _csrf: 'csrf-test', decision: 'deny' }).toString() });
+  assert.equal(denied.statusCode, 303);
+  assert.equal(new URL(denied.headers.location).searchParams.get('error'), 'access_denied');
+  const regular = await app.inject({ url: '/admin/oauth', headers: adminHeaders });
+  assert.ok(regular.headers['content-security-policy'].includes("form-action 'self'"));
+});
+
+test('HTTPS-disabled OAuth has no discovery/token routes and successful consent uses exact code callback', async (t) => {
+  const disabled = await routeApp(t, { publicUrl: 'http://briefings.test' });
+  assert.equal((await disabled.app.inject({ url: '/.well-known/oauth-authorization-server' })).statusCode, 404);
+  assert.equal((await disabled.app.inject({ method: 'POST', url: '/oauth/token', payload: {} })).statusCode, 404);
+  const { app, oauth } = await routeApp(t);
+  const client = register(oauth);
+  const item = authorization(oauth, client);
+  const payload = new URLSearchParams({ _csrf: 'csrf-test', decision: 'approve', channel_key: 'chatgpt', feed_ids: 'feed-chatgpt', scopes: 'briefings:submit', offline_access: '1', code: '123456' }).toString();
+  const approved = await app.inject({ method: 'POST', url: item.consentPath, headers: adminHeaders, payload });
+  assert.equal(approved.statusCode, 303);
+  const callback = new URL(approved.headers.location);
+  assert.equal(callback.origin + callback.pathname, redirectUri);
+  assert.ok(callback.searchParams.get('code'));
+  assert.equal(callback.searchParams.get('iss'), oauth.issuer);
+  assert.equal((await app.inject({ method: 'POST', url: item.consentPath, headers: adminHeaders, payload })).statusCode, 410);
+});

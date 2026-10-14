@@ -21,9 +21,10 @@ const base = {
 };
 const form = { 'content-type': 'application/x-www-form-urlencoded', host: 'reports.test' };
 const apps = [];
-async function makeApp(extra = {}) {
+async function makeApp(extra = {}, configure) {
   const db = openDb(':memory:');
   const app = buildApp({ config: { ...base, ...extra }, db });
+  configure?.(app);
   await app.ready();
   apps.push({ app, db });
   return { app, db };
@@ -228,6 +229,51 @@ test('安全响应头与缓存策略', async () => {
   assert.equal((await app.inject({ url: '/api/v1/ping', headers: { authorization: 'Bearer env-token-xyz' } })).headers['cache-control'], 'no-store');
   const health = await app.inject('/healthz');
   assert.deepEqual(health.json(), { ok: true }, '健康检查不暴露版本');
+});
+
+test('畸形 URL 的早期 400 响应保留安全头，不回显路径和查询内容', async () => {
+  const { app } = await makeApp();
+  for (const url of ['/%c0%2e', '/r/%E0%A4%A', '/briefings/%', '/oauth/%?state=private-query-state']) {
+    for (const method of ['GET', 'HEAD']) {
+      const res = await app.inject({ method, url });
+      assert.equal(res.statusCode, 400, url);
+      assert.match(res.headers['content-type'], /^application\/json/);
+      assert.equal(res.headers['x-content-type-options'], 'nosniff');
+      assert.equal(res.headers['x-frame-options'], 'DENY');
+      assert.equal(res.headers['referrer-policy'], 'no-referrer');
+      assert.equal(res.headers['cache-control'], 'no-store');
+      assert.match(res.headers['content-security-policy'], /form-action 'self'/);
+      for (const header of ['cross-origin-opener-policy', 'cross-origin-resource-policy', 'permissions-policy', 'x-permitted-cross-domain-policies']) assert.ok(res.headers[header], header);
+      if (method === 'GET') assert.equal(res.json().code, 'FST_ERR_BAD_URL');
+      else assert.equal(res.body, '');
+      assert.ok(!res.body.includes(url));
+      assert.ok(!res.body.includes('private-query-state'));
+    }
+  }
+});
+
+test('早期钩子报错且路由元数据缺失时仍返回预期错误与完整 HTML 安全头', async () => {
+  const { app } = await makeApp({}, instance => {
+    instance.addHook('onRequest', async req => {
+      if (req.url.startsWith('/about?early=')) {
+        // Model framework/plugin early errors with no route metadata or config.
+        Object.defineProperty(req, 'routeOptions', { value: req.url.endsWith('route') ? undefined : {} });
+        const error = new Error('synthetic early request error');
+        error.statusCode = 400;
+        throw error;
+      }
+    });
+  });
+  for (const path of ['/about?early=route', '/about?early=config']) {
+    const res = await app.inject(path);
+    assert.equal(res.statusCode, 400, res.body);
+    assert.match(res.headers['content-type'], /^text\/html/);
+    assert.equal(res.headers['x-content-type-options'], 'nosniff');
+    assert.equal(res.headers['x-frame-options'], 'DENY');
+    assert.equal(res.headers['referrer-policy'], 'strict-origin-when-cross-origin');
+    assert.match(res.headers['content-security-policy'], /form-action 'self'/);
+    assert.ok(!res.body.includes('TypeError'));
+  }
 });
 
 test('私密报告：口令至少 8 位，口令页不显示标题且不缓存，单篇失败达上限后暂停解锁', async () => {

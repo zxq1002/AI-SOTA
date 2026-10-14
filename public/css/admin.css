@@ -303,3 +303,18 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 .pf-list summary .badge::after { content: '⌄'; margin-left: 6px; }
 .pf-list details[open] summary .badge::after { content: '⌃'; }
 .pf-list ul { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: var(--fs-xs); }
+
+/* 科技简报管理 */
+.briefing-admin-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 22px; }
+.briefing-admin-tabs [aria-current="page"] { background: var(--ink); color: var(--bg); }
+.briefing-feed-row { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(150px, 1fr) minmax(180px, 1fr) auto auto; align-items: center; gap: 14px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.briefing-feed-row label:not(.check) { display: grid; gap: 5px; font-size: var(--fs-sm); }
+.briefing-feed-row input:not([type="checkbox"]), .briefing-feed-row select { width: 100%; min-width: 0; }
+.briefing-review-panel .fold { margin: 20px 0; }
+.briefing-review-panel .form-actions { margin-top: 20px; }
+.briefing-markdown { white-space: pre-wrap; overflow-wrap: anywhere; }
+.is-admin .briefing-prose { max-height: 650px; overflow: auto; }
+.is-admin .briefing-filters { margin-bottom: 24px; }
+.briefing-admin-fieldset { margin: 18px 0; }
+@media (max-width: 900px) { .briefing-feed-row { grid-template-columns: 1fr 1fr; } .briefing-feed-row > div:first-child { grid-column: 1 / -1; } }
+@media (max-width: 550px) { .briefing-feed-row { grid-template-columns: 1fr; } .briefing-feed-row > div:first-child { grid-column: auto; } }

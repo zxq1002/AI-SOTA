@@ -84,6 +84,9 @@ function createMd() {
     }
     return defaultLinkOpen(tokens, idx, options, env, self);
   };
+  const defaultImage = md.renderer.rules.image;
+  md.renderer.rules.image = (tokens, idx, options, env, self) => env.removeImages
+    ? '' : defaultImage(tokens, idx, options, env, self);
   return md;
 }
 
@@ -111,6 +114,22 @@ function authorAnchor(attribs) {
   return rest;
 }
 
+// 与简报的二次过滤共用属性定义；样式类仍由 allowedClasses 单独限制。
+export const MARKDOWN_ALLOWED_ATTRIBUTES = {
+  a: ['href', 'id', 'name', 'target', 'rel', 'title', 'aria-hidden'],
+  img: ['src', 'alt', 'title', 'width', 'height', 'loading'],
+  h1: ['id'], h2: ['id'], h3: ['id'], h4: ['id'], h5: ['id'], h6: ['id'],
+  td: ['style', 'colspan', 'rowspan', 'align'],
+  th: ['style', 'colspan', 'rowspan', 'align'],
+  pre: ['data-lang'],
+  li: ['id'],
+  sup: ['id'],
+  ol: ['start'],
+  abbr: ['title'],
+  details: ['open'],
+  input: ['type', 'checked', 'disabled'],
+};
+
 const SANITIZE = {
   allowedTags: [
     'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'blockquote', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
@@ -119,20 +138,7 @@ const SANITIZE = {
     'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col',
     'details', 'summary', 'section', 'input',
   ],
-  allowedAttributes: {
-    a: ['href', 'id', 'name', 'target', 'rel', 'title', 'aria-hidden'],
-    img: ['src', 'alt', 'title', 'width', 'height', 'loading'],
-    h1: ['id'], h2: ['id'], h3: ['id'], h4: ['id'], h5: ['id'], h6: ['id'],
-    td: ['style', 'colspan', 'rowspan', 'align'],
-    th: ['style', 'colspan', 'rowspan', 'align'],
-    pre: ['data-lang'],
-    li: ['id'],
-    sup: ['id'],
-    ol: ['start'],
-    abbr: ['title'],
-    details: ['open'],
-    input: ['type', 'checked', 'disabled'],
-  },
+  allowedAttributes: MARKDOWN_ALLOWED_ATTRIBUTES,
   // class 只允许渲染器自身产生的取值，正文无法借用站点样式伪造页面元素（如全屏遮罩、提示条）
   allowedClasses: {
     a: ['h-anchor', 'footnote-backref'],
@@ -178,7 +184,7 @@ function normTitle(s) {
 /**
  * 渲染 Markdown
  * @param {string} source 脱敏后的 Markdown
- * @param {object} opts { title } 若正文首个一级标题与报告标题相同则省略，避免重复
+ * @param {object} opts { title, removeImages } 简报模式移除所有图像，报告默认行为保持。
  * @returns {{ html: string, toc: Array<{level:number,id:string,text:string}>, words: number, diagrams: number }}
  */
 export function renderMarkdown(source, opts = {}) {
@@ -188,7 +194,7 @@ export function renderMarkdown(source, opts = {}) {
   } catch {
     // 保留原文
   }
-  const env = {};
+  const env = { removeImages: !!opts.removeImages };
   const tokens = md.parse(body, env);
 
   // 去掉与报告标题重复的首个 h1
@@ -215,7 +221,12 @@ export function renderMarkdown(source, opts = {}) {
     .map((h) => ({ level: h.level - top + 1, id: h.id, text: h.text }));
 
   const rendered = md.renderer.render(tokens, md.options, env);
-  const html = sanitizeHtml(rendered, SANITIZE);
+  const sanitize = opts.removeImages ? {
+    ...SANITIZE,
+    allowedTags: SANITIZE.allowedTags.filter((tag) => !['img', 'picture', 'source'].includes(tag)),
+    disallowedTagsMode: 'discard',
+  } : SANITIZE;
+  const html = sanitizeHtml(rendered, sanitize);
   const diagrams = (html.match(/class="mermaid-src"/g) || []).length;
   return { html, toc, words: countWords(body), diagrams };
 }

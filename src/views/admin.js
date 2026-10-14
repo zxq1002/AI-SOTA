@@ -18,6 +18,7 @@ const NAV = [
   ['categories', '/admin/categories', '报告类型'],
   ['drafts', '/admin/drafts', '待审核'],
   ['topics', '/admin/topics', '议题'],
+  ['briefings', '/admin/briefings', '科技资讯'],
   ['rules', '/admin/rules', '脱敏规则'],
   ['rescan', '/admin/rescan', '全量复查'],
   ['tokens', '/admin/tokens', '发布令牌'],
@@ -25,9 +26,9 @@ const NAV = [
   ['settings', '/admin/settings', '设置'],
 ];
 const NAV_GROUPS = [
-  ['报告与发布', NAV.slice(0, 6)],
-  ['内容治理', NAV.slice(6, 8)],
-  ['系统管理', NAV.slice(8)],
+  ['报告与发布', NAV.slice(0, 7)],
+  ['内容治理', NAV.slice(7, 9)],
+  ['系统管理', NAV.slice(9)],
 ];
 
 const csrfField = (t) => html`<input type="hidden" name="_csrf" value="${t}">`;
@@ -58,13 +59,14 @@ function reviewAction(report, review, small = false) {
 }
 
 // 导航角标：待审稿数、待审批议题数
-function navBadge(k, draftCount, topicCount) {
+function navBadge(k, draftCount, topicCount, briefingCount) {
   if (k === 'drafts' && draftCount) return html`<span class="badge warn">${draftCount}</span>`;
   if (k === 'topics' && topicCount) return html`<span class="badge warn">${topicCount}</span>`;
+  if (k === 'briefings' && briefingCount) return html`<span class="badge warn">${briefingCount}</span>`;
   return '';
 }
 
-export function adminLayout({ title, body, nav, csrf, flash, assetVer, draftCount = 0, topicCount = 0 }) {
+export function adminLayout({ title, body, nav, csrf, flash, assetVer, draftCount = 0, topicCount = 0, briefingCount = 0 }) {
   const v = assetVer || '1';
   return html`<!doctype html>
 <html lang="zh-CN">
@@ -89,10 +91,10 @@ export function adminLayout({ title, body, nav, csrf, flash, assetVer, draftCoun
   </div>
 </header>
 ${nav ? html`<nav class="admin-nav" aria-label="后台导航"><div class="wrap">
-  ${NAV.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${navBadge(k, draftCount, topicCount)}</a>`)}
+  ${NAV.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${navBadge(k, draftCount, topicCount, briefingCount)}</a>`)}
 </div></nav><details class="admin-menu"><summary>后台菜单 <strong>${NAV.find(([k]) => k === nav)?.[2] || '报告'}</strong></summary>
   <nav aria-label="后台功能菜单">${NAV_GROUPS.map(([heading, links]) => html`<div class="admin-menu-group"><h2>${heading}</h2>
-    ${links.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${navBadge(k, draftCount, topicCount)}</a>`)}</div>`)}</nav>
+    ${links.map(([k, href, label]) => html`<a href="${href}" ${k === nav ? raw('aria-current="page"') : ''}>${label}${navBadge(k, draftCount, topicCount, briefingCount)}</a>`)}</div>`)}</nav>
 </details>` : ''}
 <main class="admin-main"><div class="wrap">
   ${flash ? html`<div class="flash ${flash.type || ''}" role="status">${flash.text}</div>` : ''}

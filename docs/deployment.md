@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.17.0 · 更新日期 2026-10-14 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.18.0 · 更新日期 2026-10-14 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -59,6 +59,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 | `./deploy/deploy.sh reset-password` | 忘记后台密码时重置，所有会话随之失效；同时显示当前管理员用户名 |
 | `./deploy/deploy.sh worker` | 查看讨论组执行器的服务状态与最近 60 行日志 |
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
+| `docker compose run --rm --no-deps app node src/tasks.js briefings-recover` | 停止应用、恢复备份后执行：停用所有简报固定凭据与 OAuth 授权、撤销后台会话并暂停自动上架；保留客户端 ID。重新签发／授权后再启动应用，见[简报恢复步骤](tech-briefings.md#5-待审历史与恢复) |
 | `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
 
 `deploy.sh` 选项：`--config <文件>`（默认 `deploy/deploy.env`）、`--skip-tests`、`--skip-agents`（跳过三家 CLI 与插件的安装升级检查）、`--restart-worker`（执行器讨论中也立即重启，当前阶段从头重做）、`--discuss-repo <目录>`（优先于 `DISCUSS_REPO_DIR`）、`--discuss-ref <提交>`（同步讨论组项目的指定版本，默认为锁定的已验证提交，见[议题申请与讨论执行器 §7](discussion-worker.md#7-与-ai-discussion-group-的版本配合)）、`--yes`（不询问确认）。
@@ -113,7 +114,8 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `BRAND_NAME` / `BRAND_SUB` | 共识报告 / AI Discussion Group | 标志旁的中文字标与英文副标；也可在 `deploy/deploy.env` 中设置，部署时同步 |
 | `SITE_HEADLINE` | 三家模型独立入席，给出一个可核查的结论 | 首页大标题，`\|` 处强制换行（不显示），中文逗号、分号、冒号处允许分行；也可在 `deploy/deploy.env` 中设置，部署时同步 |
 | `SITE_HOME_TITLE` | 站点名称｜大模型、智能体与可观测性技术研究报告 | 首页浏览器标题，即搜索结果中显示的标题，宜含读者会搜索的领域词；其他页面为“页面标题 \| 站点名称”。也可在 `deploy/deploy.env` 中设置，部署时同步 |
-| `PUBLIC_URL` | 空 | 显式配置的 HTTP/HTTPS 站点源地址，不含路径、凭据、查询或片段；议题发信必须配置。缺失或无效时，浏览器同源校验回落到访问主机，不影响后台登录、私密报告解锁及已有议题的校验和访问码操作；邮件仍停止发送。页面分享卡片的链接与分享图、规范地址（canonical）与结构化数据、`/sitemap.xml` 与 `robots.txt` 中的 `Sitemap:` 行只用该地址，未配置时省略（sitemap 返回 404）。RSS 与命令行回显未配置时按请求推断 |
+| `PUBLIC_URL` | 空 | 显式配置的 HTTP/HTTPS 站点源地址，不含路径、凭据、查询或片段；议题发信必须配置；简报 OAuth 还要求 HTTPS，固定凭据接收使用该主机校验。缺失或无效时，浏览器同源校验回落到访问主机，不影响后台登录、私密报告解锁及已有议题的校验和访问码操作；邮件仍停止发送。页面分享卡片的链接与分享图、规范地址（canonical）与结构化数据、`/sitemap.xml` 与 `robots.txt` 中的 `Sitemap:` 行只用该地址，未配置时省略（sitemap 返回 404）。RSS 与命令行回显未配置时按请求推断 |
+| `BRIEFINGS_ALLOWED_HOSTS` | 空 | 简报接收额外允许的 Host，逗号分隔；可信 PUBLIC_URL 的主机自动允许。可选额外主机直接在服务器 .env 配置，部署脚本不管理此项。不作为 OAuth resource 的替代地址，接口始终要求 HTTPS |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | admin / 空 | 管理员用户名与初始密码。用户名可在 `deploy/deploy.env` 中设置 `ADMIN_USER`，每次部署同步到服务器，修改后重新部署即生效（密码不变）；密码在后台“设置”中修改后以数据库中的值为准 |
 | `SESSION_SECRET` | 启动时随机 | 会话签名密钥；未设置则重启后需重新登录 |
 | `PUBLISH_TOKEN` | 空 | 引导发布令牌；后台“发布令牌”页可另建、吊销 |
