@@ -66,13 +66,20 @@ test('sitemap 随上架、下架实时更新，不缓存在进程内', async (t)
   assert.ok(!locs((await app.inject('/sitemap.xml')).body).includes('https://reports.test/r/later'));
 });
 
-test('robots 引用 sitemap；地址不随请求 Host 变化，未配置有效 PUBLIC_URL 时不提供', async (t) => {
+test('robots 声明内容信号并引用 sitemap；地址不随请求 Host 变化，未配置有效 PUBLIC_URL 时不提供 sitemap', async (t) => {
   const { app, seed, locs } = await setup(t);
   seed('public-a');
   const robots = await app.inject('/robots.txt');
   assert.equal(robots.statusCode, 200);
-  assert.match(robots.body, /^User-agent: \*\n/);
-  assert.match(robots.body, /\nDisallow: \/admin\n/);
+  assert.match(robots.headers['content-type'], /^text\/plain; charset=utf-8/);
+  // 非注释行：内容信号位于 User-agent: * 组内，原有禁止规则不变
+  const rules = robots.body.split('\n').filter((l) => l && !l.startsWith('#'));
+  assert.deepEqual(rules, ['User-agent: *', 'Content-Signal: search=yes, ai-input=yes, ai-train=no',
+    'Disallow: /admin', 'Disallow: /api', 'Disallow: /internal', 'Disallow: /topics/', 'Sitemap: https://reports.test/sitemap.xml']);
+  // 政策正文以注释给出，含权利保留声明；注释行不会被爬虫当作规则
+  assert.match(robots.body, /^# As a condition of accessing this website/);
+  assert.match(robots.body, /\n# ANY RESTRICTIONS EXPRESSED VIA CONTENT SIGNALS ARE EXPRESS RESERVATIONS OF RIGHTS UNDER ARTICLE 4/);
+  assert.ok(robots.body.split('\n').every((l) => l === '' || l.startsWith('#') || /^[A-Za-z-]+: \S/.test(l)), '只有注释、空行与指令');
   assert.match(robots.body, /\nSitemap: https:\/\/reports\.test\/sitemap\.xml\n$/);
   const forged = await app.inject({ url: '/sitemap.xml', headers: { host: 'evil.example', 'x-forwarded-host': 'evil.example' } });
   assert.ok(locs(forged.body).every((l) => l.startsWith('https://reports.test/')));
@@ -86,6 +93,7 @@ test('robots 引用 sitemap；地址不随请求 Host 变化，未配置有效 P
       const rb = await bare.inject({ url: '/robots.txt', headers: { host: 'evil.example' } });
       assert.equal(rb.statusCode, 200);
       assert.ok(!rb.body.includes('Sitemap:'));
+      assert.match(rb.body, /\nContent-Signal: search=yes, ai-input=yes, ai-train=no\n/, '内容信号不依赖 PUBLIC_URL');
       assert.ok(!rb.body.includes('evil.example'));
     });
   }

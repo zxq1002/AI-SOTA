@@ -26,6 +26,7 @@ import { createMailer } from './lib/mailer.js';
 import { createPushNotifier } from './lib/pushplus.js';
 import { createTopicRoutes } from './routes/topics.js';
 import { trustedSiteOrigin } from './lib/site-url.js';
+import { robotsTxt } from './lib/robots.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = join(ROOT, 'public');
@@ -479,10 +480,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     }));
   });
 
-  app.get('/robots.txt', async (req, reply) => {
-    const origin = trustedSiteOrigin(config.publicUrl);
-    return reply.type('text/plain').send(`User-agent: *\nDisallow: /admin\nDisallow: /api\nDisallow: /internal\nDisallow: /topics/\n${origin ? `\nSitemap: ${origin}/sitemap.xml\n` : ''}`);
-  });
+  app.get('/robots.txt', async (req, reply) => reply.type('text/plain; charset=utf-8')
+    .send(robotsTxt({ origin: trustedSiteOrigin(config.publicUrl) })));
 
   // 健康检查不暴露版本信息
   app.get('/healthz', async () => {
