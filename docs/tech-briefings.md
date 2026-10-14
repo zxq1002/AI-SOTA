@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.18.0 · 更新日期 2026-10-14 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.18.1 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。渠道、系列、归属日、标题、生成／接收／上架时间、正文及来源分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。
 
@@ -31,6 +31,10 @@ HTTP 提交：`POST /briefings-api/v1/briefings`，Authorization 为 Bearer 固�
 ## 3. ChatGPT OAuth
 
 要求可信 HTTPS `PUBLIC_URL`，后台已配置 TOTP。唯一 MCP 地址为 `{PUBLIC_URL}/mcp/briefings`，不要添加末尾斜杠、查询或改变路径大小写。
+
+配置位置：使用 GitHub Actions 部署时，在仓库 Settings → Secrets and variables → Actions 的 `DEPLOY_ENV` 中设置 `DOMAIN=你的域名` 和 `PUBLIC_URL=https://你的域名`，然后执行 deploy；本机部署则编辑 `deploy/deploy.env` 后重新部署。本项目的 Caddy 部署会自动申请 HTTPS 证书。连接页显示“HTTPS 已配置”表示应用已识别可信地址，不替代公网证书和连通性验证。
+
+TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 → 登录安全 → 两步验证」启用（`/admin/settings#security`）：用 Google Authenticator、Microsoft Authenticator、1Password 等扫码，再输入验证码确认。OAuth 连接页显示当前状态，并提供直达按钮。批准授权需使用新的验证码，登录使用过的同一验证码不能重复批准。
 
 首次连接顺序：后台开 15 分钟注册窗口 → 在 ChatGPT 创建连接器 → 浏览器登录后台确认系列、权限及离线刷新并使用新的 TOTP → 核对接收回执。后台 IP 白名单仍保护授权确认页，客户端云端直接调用的 token／MCP 端点使用独立认证和限流。
 

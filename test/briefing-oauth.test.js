@@ -326,6 +326,33 @@ async function routeApp(t, options = {}) {
 const httpsHeaders = { host: 'briefings.test', 'x-forwarded-proto': 'https' };
 const adminHeaders = { ...httpsHeaders, 'x-admin-session': 'admin-session', 'content-type': 'application/x-www-form-urlencoded' };
 
+test('OAuth management uses the admin shell and shows actual HTTPS/TOTP readiness with setup links',async t=>{
+  for(const options of [{totp:false},{totp:true},{publicUrl:'http://briefings.test',totp:false}]) {
+    const {app,oauth}=await routeApp(t,options);
+    const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+    assert.equal(page.statusCode,200);assert.match(page.body,/<body class="is-admin">/);assert.match(page.body,/\/static\/css\/admin\.css/);
+    assert.match(page.body,/href="\/admin\/settings#security"/);assert.match(page.body,/DEPLOY_ENV/);assert.match(page.body,/每 30 秒更新的 6 位验证码/);
+    assert.match(page.body,/尚无客户端/);assert.match(page.body,/尚无授权记录/);assert.ok(!page.body.includes('configured-secret'));
+    const open=page.body.match(/<button[^>]*name="action" value="open"[^>]*>/)?.[0];assert.ok(open);
+    assert.equal(open.includes('disabled'),!oauth.enabled||options.totp===false);
+    assert.equal(page.body.includes('当前应用已识别此地址'),oauth.enabled);
+    assert.equal(page.headers['cache-control'],'no-store');assert.match(page.headers['content-security-policy'],/form-action 'self'/);
+  }
+});
+
+test('consent and expired-request errors keep the admin shell; no enabled feed offers an actionable recovery',async t=>{
+  const {app,oauth,db}=await routeApp(t);
+  const client=register(oauth),item=authorization(oauth,client);
+  db.run("UPDATE briefing_feeds SET enabled=0 WHERE channel_key='chatgpt'");
+  const page=await app.inject({url:item.consentPath,headers:adminHeaders});
+  assert.match(page.body,/\/static\/css\/admin\.css/);assert.match(page.body,/尚无启用的 ChatGPT 系列/);
+  assert.match(page.body,/href="\/admin\/briefings\/connections"/);assert.match(page.body,/value="approve" disabled/);
+  assert.match(page.body,/value="deny" formnovalidate/);assert.ok(!page.headers['content-security-policy'].includes('form-action'));
+  const bad=await app.inject({url:'/admin/oauth/consent/not-a-real-request',headers:adminHeaders});
+  assert.equal(bad.statusCode,410);assert.match(bad.body,/\/static\/css\/admin\.css/);assert.equal(bad.headers['cache-control'],'no-store');
+  assert.ok(!bad.headers['content-security-policy'].includes('form-action'));assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants').n,0);
+});
+
 test('OAuth metadata has independent shared per-IP and global bounded throttles',async t=>{
   const {app}=await routeApp(t);
   const paths=['/.well-known/oauth-authorization-server','/.well-known/oauth-protected-resource/mcp/briefings'];
