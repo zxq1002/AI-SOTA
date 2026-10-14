@@ -28,6 +28,12 @@ import { createTopicRoutes } from './routes/topics.js';
 import { trustedSiteOrigin } from './lib/site-url.js';
 import { robotsTxt } from './lib/robots.js';
 import { prefersMarkdown, linkHeader } from './lib/negotiate.js';
+import { createBriefingStore } from './services/briefings.js';
+import { createBriefingOAuth } from './services/briefing-oauth.js';
+import { createBriefingRoutes } from './routes/briefings.js';
+import { registerBriefingIngest } from './routes/briefing-ingest.js';
+import { registerBriefingOAuth, registerBriefingOAuthAdmin } from './routes/briefing-oauth.js';
+import { readNotifySettings } from './lib/admin-notify.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = join(ROOT, 'public');
@@ -35,6 +41,24 @@ const PKG = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 
 const FLASH_COOKIE = 'rs_flash';
 const UNLOCK_TTL = 30 * 24 * 3600;
+
+// Exact machine routes have their own credential/IP limits, separate from page search.
+const BRIEFING_MACHINE_PATHS = new Set([
+  '/mcp/briefings', '/briefings-api/v1/briefings', '/oauth/register', '/oauth/authorize', '/oauth/token', '/oauth/revoke',
+  '/.well-known/oauth-protected-resource/mcp/briefings', '/.well-known/oauth-authorization-server',
+]);
+export function isBriefingMachinePath(url) {
+  const path = String(url).split('?')[0];
+  return BRIEFING_MACHINE_PATHS.has(path) || /^\/briefings-api\/v1\/briefings\/[^/]+\/[^/]+\/status$/.test(path);
+}
+
+// Protocol URLs must not enter page canonicalization, including misspelled
+// endpoints and trailing slashes. Only exact routes above bypass public limits.
+function isBriefingProtocolPath(url) {
+  const path = String(url).split('?')[0];
+  return /^\/(?:mcp|briefings-api|oauth)(?:\/|$)/.test(path)
+    || /^\/\.well-known\/oauth-(?:protected-resource|authorization-server)(?:\/|$)/.test(path);
+}
 
 // 静态资源版本号：按文件内容计算，变更后浏览器自动拉取新文件
 function computeAssetVersion() {
@@ -119,6 +143,21 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
   const store = createStore(db, { localConfig: readLocalConfig(config.localConfigPath) });
+  const briefings = createBriefingStore(db, { store, publicUrl: config.publicUrl, draftTtlDays: config.draftTtlDays });
+  const briefingOAuth = createBriefingOAuth(db, { briefings, store, publicUrl: config.publicUrl, notify: async (notice) => {
+    const settings = readNotifySettings(db, config);
+    const labels = { replay: '简报连接因令牌重放已吊销', expires_7_days: '简报连接将在七天内到期', expires_1_day: '简报连接将在一天内到期' };
+    const title = labels[notice.type] || '简报连接需要处理';
+    const origin = trustedSiteOrigin(config.publicUrl);
+    const content = `${title}。请在后台 OAuth 连接页检查并重新授权。${origin ? `\n${origin}/admin/oauth` : ''}`;
+    const jobs = [];
+    if (pusher && settings.push.enabled) jobs.push(Promise.resolve().then(() => pusher.send({ title, content, channel: settings.push.channel })));
+    if (mailer && settings.mail.enabled && settings.mail.to) jobs.push(Promise.resolve().then(() => mailer.send({ to: settings.mail.to, subject: `【${config.siteTitle}】${title}`, text: content })));
+    if (!jobs.length) return false;
+    const results = await Promise.allSettled(jobs);
+    if (results.some((result) => result.status === 'rejected')) app.log.warn({ code: 'BRIEFING_NOTICE_FAILED', grantId: notice.grantId }, '简报连接通知发送失败');
+    return results.some((result) => result.status === 'fulfilled');
+  } });
   const topics = createTopicStore(db, { audit: store.audit });
   const mailer = mailerOverride !== undefined ? mailerOverride : createMailer(config);
   const pusher = pusherOverride !== undefined ? pusherOverride : createPushNotifier(config);
@@ -148,6 +187,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   });
   app.decorate('store', store);
   app.decorate('topics', topics);
+  app.decorate('briefings', briefings);
+  app.decorate('briefingOAuth', briefingOAuth);
 
   app.register(cookie);
   app.register(formbody, { bodyLimit: config.maxUploadMB * 1024 * 1024 * 1.4 });
@@ -229,6 +270,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       assetVer,
       draftCount: db.get('SELECT COUNT(*) AS n FROM drafts').n,
       topicCount: topics.pendingCount(),
+      briefingCount: briefings.pendingCount(),
     };
   }
 
@@ -269,16 +311,18 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   // ---------- 安全响应头 ----------
   app.addHook('onSend', async (req, reply, payload) => {
     reply.header('X-Content-Type-Options', 'nosniff');
-    reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+    const oauthPage = req.routeOptions.config.briefingOAuthConsent || req.url.startsWith('/oauth/');
+    reply.header('Referrer-Policy', oauthPage ? 'no-referrer' : 'strict-origin-when-cross-origin');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Cross-Origin-Opener-Policy', 'same-origin');
     reply.header('Cross-Origin-Resource-Policy', 'same-origin');
     reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()');
     reply.header('X-Permitted-Cross-Domain-Policies', 'none');
     const type = String(reply.getHeader('content-type') || '');
-    if (type.startsWith('text/html')) reply.header('Content-Security-Policy', CSP);
+    if (type.startsWith('text/html')) reply.header('Content-Security-Policy', req.routeOptions.config.briefingOAuthConsent
+      ? CSP.split('; ').filter((directive) => !directive.startsWith('form-action ')).join('; ') : CSP);
     // 后台与接口响应一律不缓存（含令牌、审核原文等敏感内容）
-    const privateArea = req.url.startsWith('/admin') || req.url.startsWith('/api/') || req.url.startsWith('/internal/');
+    const privateArea = req.url.startsWith('/admin') || req.url.startsWith('/api/') || req.url.startsWith('/internal/') || isBriefingProtocolPath(req.url);
     if (privateArea) reply.header('Cache-Control', 'no-store');
     // 页面（HTML 与按 Accept 协商的 Markdown）默认每次重新验证；需要更严格的路由自行设置 private, no-store
     else if ((type.startsWith('text/html') || type.startsWith('text/markdown')) && !reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
@@ -312,7 +356,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       return reply.code(404).type('text/plain; charset=utf-8').send('Not Found');
     }
     // 公开页面按来源限流（静态资源、健康检查与执行器内部接口除外）；搜索单独限流
-    if (!isAdminArea && !url.startsWith('/static/') && !url.startsWith('/internal/') && url !== '/healthz') {
+    if (!isAdminArea && !isBriefingMachinePath(url) && !url.startsWith('/static/') && !url.startsWith('/internal/') && url !== '/healthz') {
       const key = clientKey(req.ip);
       if (!publicThrottle(key) || (req.query && req.query.q && !searchThrottle(key))) {
         return reply.code(429).header('Retry-After', '60').type('text/plain; charset=utf-8').send('请求过于频繁，请稍后再试');
@@ -323,9 +367,16 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
   app.setErrorHandler((err, req, reply) => {
     const status = err instanceof UserError ? err.status : (err.statusCode && err.statusCode < 500 ? err.statusCode : 500);
-    if (status >= 500) req.log.error(err);
+    if (status >= 500) {
+      if (isBriefingMachinePath(req.url) || req.url.startsWith('/admin/briefings') || req.url.startsWith('/admin/oauth/')) {
+        req.log.error({ code: 'BRIEFING_REQUEST_FAILED' }, '简报请求处理失败');
+      } else req.log.error(err);
+    }
     const message = status >= 500 ? '服务器内部错误，请查看日志' : (err.code === 'FST_REQ_FILE_TOO_LARGE' ? `文件超过 ${config.maxUploadMB} MB 限制` : err.message);
-    if (req.url.startsWith('/api/') || req.url.startsWith('/internal/')) return reply.code(status).send({ error: message });
+    if (req.url.startsWith('/api/') || req.url.startsWith('/internal/') || isBriefingMachinePath(req.url)) return reply.code(status).send({ error: message });
+    if (req.admin && req.url.startsWith('/admin/briefings') && status < 500) {
+      return sendHtml(reply, pub.messagePage({ title: '简报操作未完成', message, assetVer, isAdmin: true }), status);
+    }
     if (req.admin && req.url.startsWith('/admin') && req.method === 'POST' && status < 500) {
       setFlash(reply, 'error', message);
       const back = req.headers.referer && new URL(req.headers.referer, 'http://x').pathname.startsWith('/admin') ? new URL(req.headers.referer, 'http://x').pathname : '/admin';
@@ -335,7 +386,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   });
 
   app.setNotFoundHandler((req, reply) => {
-    if (req.url.startsWith('/api/') || req.url.startsWith('/internal/')) return reply.code(404).send({ error: '接口不存在' });
+    if (req.url.startsWith('/api/') || req.url.startsWith('/internal/') || isBriefingProtocolPath(req.url)) return reply.header('Cache-Control', 'no-store').code(404).send({ error: '接口不存在' });
     // 多带尾斜杠的页面地址（如 /r/slug/）永久跳转到不带斜杠的规范地址，查询参数原样保留。
     // 只在没有路由匹配时处理，不影响已有路由；去掉斜杠后以 // 或 /\ 开头的地址不跳转，避免被当作外站地址
     if (req.method === 'GET' || req.method === 'HEAD') {
@@ -392,6 +443,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   });
   topicRoutes.registerPublic(app);
   topicRoutes.registerWorker(app);
+
+  const briefingRoutes = createBriefingRoutes({ briefings, config, ctx, sendHtml,
+    actor: (req) => req.admin.user, assetVer: () => assetVer, isAdmin: (req) => !!req.admin });
+  briefingRoutes.registerPublic(app);
+  registerBriefingIngest(app, { briefings, oauth: briefingOAuth, config, log: app.log });
+  registerBriefingOAuth(app, { oauth: briefingOAuth, briefings, config, sendHtml });
 
   // 访问控制：未上架仅管理员可见；私密需口令
   function resolveReport(req, reply) {
@@ -611,6 +668,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const redirectBack = (reply, url) => reply.redirect(url, 303);
 
     topicRoutes.registerAdmin(admin);
+    briefingRoutes.registerAdmin(admin);
+    registerBriefingOAuthAdmin(admin, { oauth: briefingOAuth, briefings, config, ctx, sendHtml, totpSecret, checkTotp });
 
     admin.post('/admin/logout', async (req, reply) => {
       store.deleteSession(req.admin.sid);
@@ -1115,7 +1174,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       const s = draft.scan.summary;
       const reviewUrl = `${baseUrl(req)}/admin/drafts/${draft.id}`;
       const hitsBrief = draft.scan.hits.slice(0, 50).map((h) => ({ line: h.line, rule: h.ruleName, action: h.action, text: h.text }));
-      if (b.draft || s.byAction.block > 0) {
+      if (b.draft || s.byAction.block > 0 || draft.scan.truncated) {
         return reply.code(202).send({
           status: 'pending', reason: b.draft ? 'requested' : 'needs-review', reviewUrl, summary: s, hits: hitsBrief,
           target: draft.target ? draft.target.slug : null,

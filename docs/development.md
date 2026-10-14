@@ -1,6 +1,6 @@
 # 本地开发
 
-> 版本 v1.17.0 · 更新日期 2026-10-14 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.18.0 · 更新日期 2026-10-14 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
 
@@ -27,11 +27,16 @@ DISCUSSION_GROUP_DIR=../AI-Discussion-Group npm test   # 另对讨论组真实�
 src/
   server.js              服务入口：启动检查、定时维护（备份、清理待审稿、会话、未校验议题、操作记录）
   app.js                 路由：前台、后台、发布接口 /api/v1/*；挂载议题路由
-  tasks.js               运维命令：backup / reset-password / disable-2fa / revoke-sessions / rerender
+  tasks.js               运维命令：backup / reset-password / disable-2fa / revoke-sessions / rerender / briefings-recover
   config.js              环境变量解析
   db.js                  SQLite 与迁移
   services/store.js      业务核心：报告、版本、待审稿、规则、令牌、会话、审计、备份
   services/topics.js     议题：申请、校验、访问码、审批、排队、领取与执行器上报
+  services/briefings.js  简报接收、扫描、幂等、发布与独立版本生命周期
+  services/briefing-oauth.js  ChatGPT 专用授权、刷新轮换、到期通知与恢复失效
+  routes/briefings.js    简报前台与后台管理
+  routes/briefing-ingest.js  独立 HTTP／MCP 接收、认证与限流
+  routes/briefing-oauth.js  OAuth 发现、注册、令牌和后台确认
   routes/topics.js       议题路由：前台 /topics、后台 /admin/topics、执行器内部接口 /internal/worker/*
   content/group.js       AI 讨论组介绍内容（关于页、首页要点、讨论引擎仓库链接）
   lib/
@@ -50,6 +55,7 @@ src/
   views/
     layout.js public.js  前台布局与页面
     topics.js            前台议题页面
+    briefings.js         简报前台与后台页面
     admin.js             后台页面；admin-topics.js 后台议题页面
     mark.js              标志与刻度盘 SVG；cat-icons.js 报告类型图标
 public/                  样式（css/）、前端脚本（js/）、标志、字体（fonts/）、分享图（img/og-cover.png）；vendor/ 为构建时拷贝的 mermaid

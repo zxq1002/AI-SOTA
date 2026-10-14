@@ -77,7 +77,8 @@ test('robots 声明内容信号并引用 sitemap；地址不随请求 Host 变�
   // 非注释行：内容信号位于 User-agent: * 组内，原有禁止规则不变
   const rules = robots.body.split('\n').filter((l) => l && !l.startsWith('#'));
   assert.deepEqual(rules, ['User-agent: *', 'Content-Signal: search=yes, ai-input=yes, ai-train=no',
-    'Disallow: /admin', 'Disallow: /api', 'Disallow: /internal', 'Disallow: /topics/', 'Sitemap: https://reports.test/sitemap.xml']);
+    'Disallow: /admin', 'Disallow: /api', 'Disallow: /internal', 'Disallow: /topics/',
+    'Disallow: /mcp/', 'Disallow: /briefings-api/', 'Disallow: /oauth/', 'Sitemap: https://reports.test/sitemap.xml']);
   // 政策正文以注释给出，含权利保留声明；注释行不会被爬虫当作规则
   assert.match(robots.body, /^# As a condition of accessing this website/);
   assert.match(robots.body, /\n# ANY RESTRICTIONS EXPRESSED VIA CONTENT SIGNALS ARE EXPRESS RESERVATIONS OF RIGHTS UNDER ARTICLE 4/);

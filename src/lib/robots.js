@@ -34,6 +34,9 @@ export function robotsTxt({ origin } = {}) {
     'Disallow: /api',
     'Disallow: /internal',
     'Disallow: /topics/',
+    'Disallow: /mcp/',
+    'Disallow: /briefings-api/',
+    'Disallow: /oauth/',
     ...(origin ? ['', `Sitemap: ${origin}/sitemap.xml`] : []),
     '',
   ].join('\n');

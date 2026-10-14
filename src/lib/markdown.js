@@ -84,6 +84,9 @@ function createMd() {
     }
     return defaultLinkOpen(tokens, idx, options, env, self);
   };
+  const defaultImage = md.renderer.rules.image;
+  md.renderer.rules.image = (tokens, idx, options, env, self) => env.removeImages
+    ? '' : defaultImage(tokens, idx, options, env, self);
   return md;
 }
 
@@ -178,7 +181,7 @@ function normTitle(s) {
 /**
  * 渲染 Markdown
  * @param {string} source 脱敏后的 Markdown
- * @param {object} opts { title } 若正文首个一级标题与报告标题相同则省略，避免重复
+ * @param {object} opts { title, removeImages } 简报模式移除所有图像，报告默认行为保持。
  * @returns {{ html: string, toc: Array<{level:number,id:string,text:string}>, words: number, diagrams: number }}
  */
 export function renderMarkdown(source, opts = {}) {
@@ -188,7 +191,7 @@ export function renderMarkdown(source, opts = {}) {
   } catch {
     // 保留原文
   }
-  const env = {};
+  const env = { removeImages: !!opts.removeImages };
   const tokens = md.parse(body, env);
 
   // 去掉与报告标题重复的首个 h1
@@ -215,7 +218,12 @@ export function renderMarkdown(source, opts = {}) {
     .map((h) => ({ level: h.level - top + 1, id: h.id, text: h.text }));
 
   const rendered = md.renderer.render(tokens, md.options, env);
-  const html = sanitizeHtml(rendered, SANITIZE);
+  const sanitize = opts.removeImages ? {
+    ...SANITIZE,
+    allowedTags: SANITIZE.allowedTags.filter((tag) => !['img', 'picture', 'source'].includes(tag)),
+    disallowedTagsMode: 'discard',
+  } : SANITIZE;
+  const html = sanitizeHtml(rendered, sanitize);
   const diagrams = (html.match(/class="mermaid-src"/g) || []).length;
   return { html, toc, words: countWords(body), diagrams };
 }

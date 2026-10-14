@@ -1,0 +1,163 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import Fastify from 'fastify';
+import formbody from '@fastify/formbody';
+import multipart from '@fastify/multipart';
+import { openDb } from '../src/db.js';
+import { createStore } from '../src/services/store.js';
+import { createBriefingStore } from '../src/services/briefings.js';
+import { createBriefingRoutes } from '../src/routes/briefings.js';
+import { briefingPage, briefingsPage, briefingAdminPage } from '../src/views/briefings.js';
+
+const feed = { id: 'feed-test', channel_key: 'chatgpt', name: '每日 <速览>' };
+const version = { id: 'version-test', seq: 1, title: '<标题>', summary: '<摘要>', html: '<p>安全正文</p>', content: '安全正文', tags: ['研发 & AI'], sources: [], generated_at: '2026-10-13T08:00:00+08:00', reviewed_at: null, adoption_method: 'auto' };
+const briefing = { id: 'brief-test', slug: '中文 简报', feed_id: feed.id, feed, brief_date: '2026-10-13', status: 'published', publication_method: 'auto', current_version_id: version.id, current_version: version, pending_revision: 3, metadata_revision: 4, scan_config_revision: 1 };
+
+test('简报列表转义元数据，分页保留全部筛选', () => {
+  const filters = { channel: 'chatgpt', feed: feed.id, dateFrom: '2026-10-01', dateTo: '2026-10-13', tag: '研发 & AI', q: '<query>', page: 2 };
+  const page = String(briefingsPage({ list: { items: [briefing], page: 2, total: 41, limit: 20 }, feeds: [feed], filters }));
+  assert.match(page, /&lt;标题&gt;/);
+  assert.match(page, /每日 &lt;速览&gt;/);
+  assert.match(page, /value="&lt;query&gt;"/);
+  assert.ok(!page.includes('<query>'));
+  assert.match(page, /dateFrom=2026-10-01&amp;dateTo=2026-10-13/);
+  assert.match(page, /page=3/);
+  assert.match(page, /未经人工审核/);
+});
+
+test('公开简报使用有效版本审核标记，来源外链安全，候选及运行编号不公开', () => {
+  const b = { ...briefing, reviewed_at: null, published_at: '2026-10-12T11:00:00Z', received_at: '2026-10-13T12:00:00Z', current_version: { ...version, generated_at: '2026-10-12T08:00:00Z', received_at: '2026-10-12T09:00:00Z', reviewed_at: '2026-10-12T10:00:00Z', run_id: 'private-run-id', sources: [{ title: '<source>', url: 'https://example.com/?x=1&y=2' }, { title: '无效链接', url: 'javascript:alert(1)' }] }, pending: { title: '未发布候选标题', markdown: '候选秘密正文' } };
+  const page = String(briefingPage({ briefing: b }));
+  assert.match(page, /此版本未经人工审核/);
+  assert.ok(!page.includes('此版本已由管理员人工审核'));
+  assert.match(page, /noopener noreferrer nofollow ugc/);
+  assert.match(page, /&lt;source&gt;/);
+  for (const label of ['生成时间（提交者提供）', '当前版本接收时间', '最近上架时间']) assert.ok(page.includes(label), label);
+  assert.ok(page.includes('datetime="2026-10-12T09:00:00Z"'));
+  assert.ok(!page.includes('2026-10-13T12:00:00Z'), '待审修订的接收时间不能替代公开版本的时间');
+  for (const secret of ['private-run-id', '未发布候选标题', '候选秘密正文', 'javascript:']) assert.ok(!page.includes(secret), secret);
+});
+
+test('逐字段 block 处置必须明确选择，表单带完整CAS，检查不完整不能采用', () => {
+  const b = { ...briefing, pending: { ...version, markdown: '原稿', expires_at: '2026-10-27T00:00:00Z' } };
+  const preview = { preview: version, scan: { hits: [{ field: 'title', fp: 'title|fp-one', action: 'block', ruleName: '<规则>', text: '<命中>', replacement: '***' }, { field: 'sources.0.url', fp: 'sources.0.url|fp-two', action: 'block', text: '地址' }], summary: { byAction: { block: 2 } }, truncated: true, scan_config_revision: 1 } };
+  const page = String(briefingAdminPage({ briefing: b, preview, csrf: 'csrf-test' }));
+  for (const key of ['pending_revision', 'current_version_id', 'metadata_revision', 'scan_config_revision', '_csrf']) assert.ok(page.includes(`name="${key}"`), key);
+  assert.match(page, /name="d:title\|fp-one" required/);
+  assert.match(page, /name="d:sources\.0\.url\|fp-two" required/);
+  assert.match(page, /value="">请选择/);
+  assert.match(page, /type="submit" disabled>采用人工审核版本/);
+  assert.match(page, /&lt;命中&gt;/);
+  assert.ok(!page.includes('<命中>'));
+});
+
+async function fixture(t) {
+  const db = openDb(':memory:');
+  const store = createStore(db);
+  const service = createBriefingStore(db, { store, publicUrl: 'https://briefings.test' });
+  const app = Fastify();
+  app.register(formbody);
+  app.register(multipart);
+  const routes = createBriefingRoutes({ briefings: service, config: { publicUrl: 'https://briefings.test' },
+    ctx: () => ({ csrf: 'test-csrf' }), sendHtml: (reply, value, status = 200) => reply.code(status).type('text/html').send(String(value)), actor: () => 'test-admin' });
+  routes.registerPublic(app);
+  app.register(async (admin) => {
+    admin.addHook('preHandler', async (req, reply) => {
+      req.admin = { csrf: 'test-csrf', user: 'test-admin' };
+      if (req.method === 'POST' && !req.isMultipart() && req.body?._csrf !== 'test-csrf') return reply.code(403).send('CSRF');
+    });
+    routes.registerAdmin(admin);
+  });
+  app.setErrorHandler((error, req, reply) => reply.code(error.statusCode || error.status || 500).send({ error: error.message }));
+  await app.ready();
+  t.after(async () => { await app.close(); db.close(); });
+  const f = service.createFeed({ name: '前台测试系列', channel_key: 'chatgpt' }, 'test-admin');
+  const post = (url, values) => app.inject({ method: 'POST', url, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: new URLSearchParams({ _csrf: 'test-csrf', ...values }).toString() });
+  return { app, db, store, service, feed: f, post };
+}
+const input = (f) => ({ feed_id: f.id, brief_date: '2026-10-13', title: '简报正文测试', generated_at: '2026-10-13T08:00:00+08:00', markdown: '## 本日科技\n\n这是可供阅读的安全科技资讯正文。', summary: '', tags: ['资讯'], sources: [] });
+const cas = (b) => ({ pending_revision: String(b.pending_revision), current_version_id: b.current_version_id || '', metadata_revision: String(b.metadata_revision), scan_config_revision: String(b.scan_config_revision) });
+
+test('真实服务路由闭环：补录隐藏、采用上架、编辑建立候选且旧页面冲突', async (t) => {
+  const { app, service, feed, post } = await fixture(t);
+  const i = input(feed);
+  const form = { ...i, tags: JSON.stringify(i.tags), sources: JSON.stringify(i.sources) };
+  const created = await post('/admin/briefings/new', form);
+  assert.equal(created.statusCode, 303, created.body);
+  const id = created.headers.location.split('/').at(-1);
+  const before = service.get(id);
+  assert.equal((await app.inject(`/briefings/${before.slug}`)).statusCode, 404);
+  assert.ok(!(await app.inject('/briefings')).body.includes(i.title));
+  const detail = await app.inject(created.headers.location);
+  assert.equal(detail.statusCode, 200, detail.body);
+  const adopted = await post(`/admin/briefings/${id}/adopt`, { ...cas(before), publish: '1' });
+  assert.equal(adopted.statusCode, 303, adopted.body);
+  assert.ok((await app.inject(`/briefings/${before.slug}`)).body.includes(i.title));
+  const adoptedVersion = service.get(id);
+  const edited = await post(`/admin/briefings/${id}/edit`, { ...form, title: '修订仍待审核', ...cas(adoptedVersion) });
+  assert.equal(edited.statusCode, 303, edited.body);
+  assert.ok(service.get(id).pending);
+  assert.ok(!(await app.inject(`/briefings/${before.slug}`)).body.includes('修订仍待审核'));
+  const stale = await post(`/admin/briefings/${id}/delete`, cas(adoptedVersion));
+  assert.equal(stale.statusCode, 409, stale.body);
+});
+
+test('固定令牌仅签发响应显示明文，管理响应no-store，GET不可再次取得', async (t) => {
+  const { app, feed, post } = await fixture(t);
+  const issued = await post('/admin/briefings/tokens', { name: '测试固定连接', channel_key: 'chatgpt', feed_ids: feed.id, scopes: 'briefings:submit', transports: 'mcp' });
+  assert.equal(issued.statusCode, 200, issued.body);
+  assert.equal(issued.headers['cache-control'], 'no-store');
+  const token = issued.body.match(/bsf_[A-Za-z0-9_-]{20,}/)?.[0];
+  assert.ok(token);
+  const subsequent = await app.inject('/admin/briefings/connections');
+  assert.equal(subsequent.headers['cache-control'], 'no-store');
+  assert.ok(!subsequent.body.includes(token));
+});
+
+test('Markdown multipart补录逐字段校验CSRF，失败不创建日期槽', async (t) => {
+  const { app, service, feed } = await fixture(t);
+  const boundary = 'briefing-test-boundary';
+  const body = Object.entries({ _csrf: 'wrong-csrf', feed_id: feed.id, brief_date: '2026-10-13', title: '不能保存', generated_at: '2026-10-13T08:00:00+08:00', tags: '[]', sources: '[]', markdown: '测试原稿' }).map(([k, v]) => `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`).join('') + `--${boundary}--\r\n`;
+  const res = await app.inject({ method: 'POST', url: '/admin/briefings/new', headers: { 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: body });
+  assert.equal(res.statusCode, 403, res.body);
+  assert.equal(service.list().total, 0);
+});
+
+test('UTF-8 Markdown文件可补录，上传正文与粘贴正文冲突被拒绝', async (t) => {
+  const { app, service, feed } = await fixture(t);
+  const boundary = 'briefing-file-boundary';
+  const makeBody = (markdown = '') => Object.entries({ _csrf: 'test-csrf', feed_id: feed.id, brief_date: '2026-10-13', title: '上传科技简报', generated_at: '2026-10-13T08:00:00+08:00', tags: '[]', sources: '[]', markdown }).map(([k, v]) => `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`).join('') + `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="news.md"\r\nContent-Type: text/markdown\r\n\r\n# 文件正文\n\n这是上传简报的正文。\r\n--${boundary}--\r\n`;
+  const inject = (body) => app.inject({ method: 'POST', url: '/admin/briefings/new', headers: { 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: body });
+  const conflict = await inject(makeBody('已经粘贴的正文'));
+  assert.equal(conflict.statusCode, 400, conflict.body);
+  assert.equal(service.list().total, 0);
+  const success = await inject(makeBody());
+  assert.equal(success.statusCode, 303, success.body);
+  const b = service.get(success.headers.location.split('/').at(-1));
+  assert.match(b.pending.markdown, /文件正文/);
+  assert.equal(b.status, 'draft');
+});
+
+test('历史版本按新规则显示block决定，明确脱敏后可恢复为新版本', async (t) => {
+  const { app, store, service, feed, post } = await fixture(t);
+  const receipt = service.submitAdmin(input(feed), 'test-admin');
+  const initial = service.get(receipt.briefing_id);
+  assert.equal((await post(`/admin/briefings/${initial.id}/adopt`, { ...cas(initial), publish: '1' })).statusCode, 303);
+  const before = service.get(initial.id);
+  store.saveRule({ name: '新人工规则', kind: 'keyword', pattern: '科技', action: 'block', replacement: '技术', enabled: true }, 'test-admin');
+  const preview = service.previewVersion(before.id, before.current_version_id);
+  const page = await app.inject(`/admin/briefings/${before.id}/versions/${before.current_version_id}`);
+  assert.equal(page.statusCode, 200, page.body);
+  assert.match(page.body, /请选择/);
+  const latest = service.get(before.id);
+  const rejected = await post(`/admin/briefings/${before.id}/versions/${before.current_version_id}/restore`, cas(latest));
+  assert.equal(rejected.statusCode, 409, rejected.body);
+  const decisions = Object.fromEntries(preview.scan.hits.filter((h) => h.action === 'block').map((h) => [`d:${h.fp}`, 'mask']));
+  const restored = await post(`/admin/briefings/${before.id}/versions/${before.current_version_id}/restore`, { ...cas(latest), ...decisions });
+  assert.equal(restored.statusCode, 303, restored.body);
+  const result = service.get(before.id);
+  assert.equal(result.current_version.seq, before.current_version.seq + 1);
+  assert.ok(!result.current_version.content.includes('科技'));
+  assert.equal(result.status, 'published');
+  assert.ok(result.reviewed_at);
+});

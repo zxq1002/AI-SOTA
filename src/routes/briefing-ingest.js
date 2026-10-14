@@ -1,0 +1,310 @@
+// Authenticated HTTP intake and official MCP SDK v2, with JSON-only transport.
+// Fastify owns body limits, authentication and security headers before SDK dispatch.
+import { Server, createMcpHandler, WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
+import { trustedSiteOrigin } from '../lib/site-url.js';
+import { BriefingError } from '../services/briefings.js';
+import { BriefingOAuthError } from '../services/briefing-oauth.js';
+
+export const BRIEFING_BODY_LIMIT = 2 * 1024 * 1024;
+export const BRIEFING_PROTOCOL_VERSIONS = ['2026-07-28', '2025-11-25'];
+const LEGACY = '2025-11-25';
+const MODERN = '2026-07-28';
+const MCP_PATH = '/mcp/briefings';
+const HTTP_PATH = '/briefings-api/v1/briefings';
+const MACHINE_CONFIG = { briefingMachine: true, briefingIngest: true };
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const own = (value, key) => Object.hasOwn(value, key);
+const serverInfo = { name: 'ai-sota-briefings', version: '1.18.0' };
+const scopes = { submit_tech_briefing: 'briefings:submit', get_briefing_submission_status: 'briefings:read-own' };
+const str = maxLength => ({ type: 'string', maxLength });
+const dateSchema = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
+const identityProperties = { feed_id: str(128), brief_date: dateSchema };
+const submitSchema = {
+  type: 'object', additionalProperties: false,
+  required: ['feed_id', 'brief_date', 'title', 'generated_at', 'markdown'],
+  properties: {
+    ...identityProperties, title: { ...str(200), minLength: 1 }, generated_at: { type: 'string', format: 'date-time' },
+    markdown: { type: 'string', minLength: 1, description: 'Nonempty Markdown, at most 1 MiB of UTF-8.' },
+    summary: str(400), tags: { type: 'array', maxItems: 10, items: { ...str(24), minLength: 1 } },
+    sources: { type: 'array', maxItems: 100, items: { type: 'object', additionalProperties: false, required: ['title', 'url'], properties: { title: str(200), url: str(2048) } } },
+    model: str(128), run_id: str(128),
+  },
+};
+const statusSchema = { type: 'object', additionalProperties: false, required: ['feed_id', 'brief_date'], properties: identityProperties };
+const outputProperties = {
+  briefing_id: { type: 'string' }, feed_id: { type: 'string' }, brief_date: dateSchema,
+  submission_status: { type: 'string' }, briefing_status: { type: 'string' },
+  pending_revision: { type: ['integer', 'null'] }, pending_status: { type: ['string', 'null'] },
+  version_seq: { type: ['integer', 'null'] }, publication_method: { type: ['string', 'null'] },
+  duplicate: { type: 'boolean' }, reason: { type: 'string' }, review_reason: { type: 'string' }, public_url: { type: 'string' },
+};
+const failureSchema = { type: 'object', additionalProperties: false, required: ['ok', 'error'], properties: { ok: { const: false }, error: { type: 'object', additionalProperties: false, required: ['code', 'message'], properties: { code: { type: 'string' }, message: { type: 'string' }, retry_after: { type: 'integer', minimum: 1 } } } } };
+const resultSchema = required => ({ anyOf: [{ type: 'object', additionalProperties: false, required, properties: outputProperties }, failureSchema] });
+export const BRIEFING_TOOLS = [
+  { name: 'submit_tech_briefing', title: '提交科技简报', description: 'Submit one briefing for an authorized series and date. Eligible first submissions may publish automatically; revisions require administrator review. Retry identical content to recover its own receipt.', inputSchema: submitSchema, outputSchema: resultSchema(['briefing_id', 'feed_id', 'brief_date', 'submission_status', 'briefing_status', 'duplicate']), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+  { name: 'get_briefing_submission_status', title: '查询简报日期槽', description: 'Read the current date-slot overview for an authorized series. This overview does not prove the disposition of a particular input; retry its identical submission for that receipt.', inputSchema: statusSchema, outputSchema: resultSchema(['briefing_id', 'feed_id', 'brief_date', 'briefing_status']), annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+];
+
+class TransportError extends Error {
+  constructor(status, code, message, rpcCode = -32000, data) { super(message); Object.assign(this, { status, code, rpcCode, data }); }
+}
+const fail = (...args) => { throw new TransportError(...args); };
+function rpcId(body) { return object(body) && (typeof body.id === 'string' || (typeof body.id === 'number' && Number.isFinite(body.id))) ? body.id : undefined; }
+function rpcError(body, code, message, data) { const id = rpcId(body); return { jsonrpc: '2.0', ...(id === undefined ? {} : { id }), error: { code, message, ...(data === undefined ? {} : { data }) } }; }
+function normalizeHost(value) {
+  if (typeof value !== 'string' || !value || value !== value.trim() || /[\\/@?#\s,]/u.test(value)) return '';
+  try { const url = new URL(`https://${value}`); return url.username || url.password || url.pathname !== '/' ? '' : url.host; } catch { return ''; }
+}
+function secureOrigin(value) { const origin = trustedSiteOrigin(value); return origin && new URL(origin).protocol === 'https:' ? origin : ''; }
+function hostConfig(config) {
+  const configured = trustedSiteOrigin(config.publicUrl);
+  const hosts = new Set((Array.isArray(config.briefingsAllowedHosts) ? config.briefingsAllowedHosts : []).map(normalizeHost).filter(Boolean));
+  if (configured) hosts.add(new URL(configured).host);
+  const origins = new Set([...hosts].map(host => `https://${host}`));
+  for (const value of config.briefingsAllowedOrigins || []) { const origin = secureOrigin(value); if (origin) origins.add(origin); }
+  return { hosts, origins };
+}
+function fixedWindow({ max, windowMs = 60000, clock, maxKeys = 4096 }) {
+  const keys = new Map();
+  return key => {
+    const now = Number(clock());
+    let row = keys.get(key);
+    if (!row || now >= row.until) {
+      if (keys.size >= maxKeys) { for (const [id, value] of keys) if (now >= value.until) keys.delete(id); }
+      if (keys.size >= maxKeys && !keys.has(key)) return 60;
+      row = { count: 0, until: now + windowMs }; keys.set(key, row);
+    }
+    row.count++;
+    return row.count > max ? Math.max(1, Math.ceil((row.until - now) / 1000)) : 0;
+  };
+}
+function decodeHeader(value) {
+  if (typeof value !== 'string' || !/^[\x20-\x7e]+$/.test(value) || value.trim() !== value) return null;
+  if (value.startsWith('=?base64?') && value.endsWith('?=')) {
+    const encoded = value.slice(9, -2);
+    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) return null;
+    const bytes = Buffer.from(encoded, 'base64');
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return null; }
+  }
+  return value;
+}
+function checkProtocol(req) {
+  const body = req.body;
+  if (!object(body) || body.jsonrpc !== '2.0' || typeof body.method !== 'string' || !body.method || (own(body, 'id') && rpcId(body) === undefined) || (own(body, 'params') && !object(body.params)) || own(body, 'result') || own(body, 'error')) fail(400, 'invalid_request', 'Invalid JSON-RPC request', -32600);
+  const params = body.params || {};
+  const meta = params._meta;
+  const header = req.headers['mcp-protocol-version'];
+  // Legacy initialization alone may establish its version in the body. No
+  // missing-header default is used for any other request.
+  const version = header || (body.method === 'initialize' ? params.protocolVersion : undefined);
+  if (!version) fail(400, 'header_mismatch', 'Required protocol header is missing', -32020);
+  if (!BRIEFING_PROTOCOL_VERSIONS.includes(version)) fail(400, 'unsupported_protocol_version', 'Unsupported protocol version', -32022, { supported: BRIEFING_PROTOCOL_VERSIONS, requested: typeof version === 'string' ? version : '' });
+  if (version === MODERN) {
+    if (!header || !object(meta) || meta['io.modelcontextprotocol/protocolVersion'] !== header || !object(meta['io.modelcontextprotocol/clientCapabilities']) || req.headers['mcp-method'] !== body.method) fail(400, 'header_mismatch', 'Request headers and metadata must agree', -32020);
+    if (meta['io.modelcontextprotocol/clientInfo'] !== undefined && (!object(meta['io.modelcontextprotocol/clientInfo']) || typeof meta['io.modelcontextprotocol/clientInfo'].name !== 'string' || typeof meta['io.modelcontextprotocol/clientInfo'].version !== 'string')) fail(400, 'invalid_params', 'Invalid client metadata', -32602);
+    const sourceName = body.method === 'tools/call' ? params.name : body.method === 'resources/read' ? params.uri : body.method === 'prompts/get' ? params.name : undefined;
+    if (sourceName !== undefined && (typeof sourceName !== 'string' || decodeHeader(req.headers['mcp-name']) !== sourceName)) fail(400, 'header_mismatch', 'Mcp-Name must match the request body', -32020);
+    if (body.method === 'tools/call' && sourceName === undefined) fail(400, 'header_mismatch', 'Required Mcp-Name is missing', -32020);
+    if (sourceName === undefined && req.headers['mcp-name'] !== undefined) fail(400, 'header_mismatch', 'Unexpected Mcp-Name header', -32020);
+  } else {
+    if (meta !== undefined && (!object(meta) || (own(meta, 'io.modelcontextprotocol/protocolVersion') && meta['io.modelcontextprotocol/protocolVersion'] !== LEGACY))) fail(400, 'header_mismatch', 'Protocol metadata does not match the request header', -32020);
+    if (req.headers['mcp-method'] !== undefined && req.headers['mcp-method'] !== body.method) fail(400, 'header_mismatch', 'Mcp-Method does not match the request body', -32020);
+    if (req.headers['mcp-name'] !== undefined && decodeHeader(req.headers['mcp-name']) !== params.name) fail(400, 'header_mismatch', 'Mcp-Name does not match the request body', -32020);
+    if (body.method === 'initialize' && params.protocolVersion !== LEGACY) fail(400, 'header_mismatch', 'Initialize version does not match the request header', -32020);
+  }
+  return version;
+}
+function publicFailure(error) {
+  const known = error instanceof BriefingError || error instanceof BriefingOAuthError || error instanceof TransportError;
+  const status = known ? error.status : error.statusCode || 500;
+  // Messages are server-owned templates; never serialize exceptions, headers,
+  // request bodies, query strings, credentials, or sensitive scanner findings.
+  const code = known ? error.code || error.error || 'invalid_request' : status === 413 ? 'payload_too_large' : status === 415 ? 'unsupported_media_type' : status === 400 ? 'invalid_json' : 'server_error';
+  const message = known ? error.message : status === 413 ? 'Request exceeds 2 MiB limit' : status === 415 ? 'Use application/json' : status === 400 ? 'Invalid JSON request' : 'Request could not be processed';
+  return { status, code, message, retryAfter: error.retryAfter };
+}
+const safeOutputKeys = new Set(Object.keys(outputProperties));
+function safeOutput(value) {
+  if (!object(value)) fail(500, 'server_error', 'Invalid service response', -32603);
+  return Object.fromEntries(Object.entries(value).filter(([key]) => safeOutputKeys.has(key)));
+}
+
+/** Registers an encapsulated plugin, independent from /api and /admin auth. */
+export function registerBriefingIngest(app, { briefings, oauth, config = {}, log = app.log, clock = Date.now } = {}) {
+  const { hosts, origins } = hostConfig(config);
+  const validLimit = fixedWindow({ max: config.briefingsRatePerMin || 20, clock });
+  const invalidIpLimit = fixedWindow({ max: config.briefingsInvalidRatePerMin || 40, clock });
+  const invalidGlobalLimit = fixedWindow({ max: config.briefingsInvalidGlobalRatePerMin || 400, clock });
+  const active = new Map();
+  function challenge(reply, scope) {
+    const value = oauth?.challenge?.(scope) || (scope ? `Bearer error="insufficient_scope", scope="${scope}"` : 'Bearer');
+    reply.header('WWW-Authenticate', value);
+  }
+  function sendError(req, reply, error) {
+    const value = publicFailure(error);
+    if (value.status === 401 || (value.status === 403 && value.code === 'insufficient_scope')) challenge(reply, value.status === 403 ? error.scope || req.briefingScope : undefined);
+    if (value.status === 429) reply.header('Retry-After', String(Math.max(1, Math.ceil(value.retryAfter || 60))));
+    if (value.status >= 500) log?.error?.({ path: req.routeOptions?.url || MCP_PATH, reason: 'briefing_request_failed' }, 'Briefing request failed');
+    const mcp = req.routeOptions?.url === MCP_PATH;
+    return reply.code(value.status).type('application/json; charset=utf-8').send(mcp ? rpcError(req.body, error.rpcCode || (value.status >= 500 ? -32603 : -32000), value.message, error.data) : { error: value.code, message: value.message });
+  }
+  async function authenticated(req, reply) {
+    if (!hosts.size) fail(503, 'intake_disabled', 'Configure a trusted HTTPS intake host');
+    if (!hosts.has(normalizeHost(req.headers.host))) fail(403, 'host_not_allowed', 'Host is not allowed');
+    if (req.protocol !== 'https') fail(403, 'https_required', 'HTTPS is required');
+    if (req.routeOptions.url === MCP_PATH && req.raw.url.includes('?')) fail(400, 'invalid_request', 'Use the configured MCP endpoint without a query string', -32600);
+    if (req.headers.origin !== undefined) {
+      const origin = secureOrigin(req.headers.origin);
+      if (!origin || origin !== req.headers.origin || !origins.has(origin)) fail(403, 'origin_not_allowed', 'Origin is not allowed');
+    }
+    const transport = req.routeOptions.url === MCP_PATH ? 'mcp' : 'http';
+    const authorization = req.headers.authorization;
+    const match = typeof authorization === 'string' && /^Bearer ([A-Za-z0-9._~-]{1,1024})$/i.exec(authorization);
+    let identity;
+    try {
+      if (!match) fail(401, 'invalid_token', 'A valid Bearer credential is required');
+      // HTTP has no OAuth audience: even a service implementation accepting
+      // OAuth internally cannot widen this route's credential type.
+      if (match[1].startsWith('bsa_') || match[1].startsWith('bsr_')) {
+        if (transport !== 'mcp' || !oauth?.enabled) fail(401, 'invalid_token', 'Credential is not valid for this resource');
+        identity = await oauth.authenticateAccess(match[1], { transport });
+      } else identity = await briefings.authenticate(match[1], transport);
+      if (transport === 'http' && (identity.kind === 'oauth' || identity.type === 'oauth')) fail(401, 'invalid_token', 'HTTP intake requires a fixed briefing credential');
+    } catch (error) {
+      const retryAfter = Math.max(invalidIpLimit(req.ip), invalidGlobalLimit('global'));
+      if (retryAfter) { const e = new TransportError(429, 'authentication_rate_limit', 'Authentication request rate exceeded'); e.retryAfter = retryAfter; throw e; }
+      throw error;
+    }
+    const connectionKey = identity.connectionId || (identity.grantId ? `oauth:${identity.grantId}` : identity.tokenId || identity.id ? `fixed:${identity.tokenId || identity.id}` : undefined);
+    if (!connectionKey) fail(500, 'server_error', 'Credential has no stable connection identity', -32603);
+    const retryAfter = validLimit(connectionKey);
+    if (retryAfter) { const error = new TransportError(429, 'request_rate_limit', 'Connection request rate exceeded'); error.retryAfter = retryAfter; throw error; }
+    req.briefingIdentity = identity;
+    req.briefingConnectionKey = connectionKey;
+  }
+  async function work(req, action) {
+    const key = req.briefingConnectionKey;
+    if ((active.get(key) || 0) >= (config.briefingsMaxConcurrent || 2)) fail(429, 'concurrency_limit', 'Connection already has two active requests');
+    active.set(key, (active.get(key) || 0) + 1);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    req.raw.on('aborted', abort);
+    // A response socket closing before the handler finishes is cancellation.
+    // Cancellation does not release capacity until actual work has ended.
+    req.raw.socket?.on('close', abort);
+    try { if (req.raw.aborted) controller.abort(); return await action(controller.signal); }
+    finally {
+      req.raw.off('aborted', abort); req.raw.socket?.off('close', abort);
+      const count = (active.get(key) || 1) - 1;
+      if (count) active.set(key, count); else active.delete(key);
+    }
+  }
+  function checkScope(req, scope, feedId) {
+    req.briefingScope = scope;
+    if (!req.briefingIdentity.scopes?.includes(scope)) { const error = new TransportError(403, 'insufficient_scope', 'Required business permission is missing'); error.scope = scope; throw error; }
+    if (req.briefingIdentity.kind === 'oauth') oauth.revalidate(req.briefingIdentity, { transport: 'mcp', scope, feedId });
+  }
+  async function sdkRequest(req, reply, version, signal) {
+    let fatal, toolWork;
+    const factory = () => {
+      const server = new Server(serverInfo, {
+        capabilities: { tools: {} }, supportedProtocolVersions: BRIEFING_PROTOCOL_VERSIONS,
+        instructions: 'Only authorized briefing submission and date-slot status tools. No subscriptions or sessions.',
+      });
+      server.setRequestHandler('tools/list', () => ({ tools: BRIEFING_TOOLS }));
+      server.setRequestHandler('tools/call', request => {
+        toolWork = (async () => {
+          const params = request.params;
+          let value, isError = false;
+          try {
+            if (params.name === 'submit_tech_briefing') value = safeOutput(await briefings.submit(params.arguments, req.briefingIdentity, { transport: 'mcp', signal }));
+            else {
+              if (Object.keys(params.arguments).some(key => !['feed_id', 'brief_date'].includes(key)) || typeof params.arguments.feed_id !== 'string' || typeof params.arguments.brief_date !== 'string') throw new BriefingError('feed_id and brief_date are required strings');
+              value = safeOutput(await briefings.getOwnStatus(params.arguments.feed_id, params.arguments.brief_date, req.briefingIdentity, { transport: 'mcp' }));
+            }
+          } catch (error) {
+            const failure = publicFailure(error);
+            if ([401, 403, 429].includes(failure.status) || failure.status >= 500) { fatal = error; throw error; }
+            isError = true; value = { ok: false, error: { code: failure.code, message: failure.message } };
+          }
+          return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value, isError };
+        })();
+        return toolWork;
+      });
+      // SDK errors never log request bodies, credentials or scanner fragments.
+      server.onerror = () => log?.error?.({ code: 'mcp_sdk_error' }, 'MCP request could not be processed');
+      return server;
+    };
+    const headers = new Headers();
+    for (const [name, value] of Object.entries(req.headers)) if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
+    const request = new Request(`https://${req.headers.host}${MCP_PATH}`, { method: 'POST', headers, signal });
+    let close;
+    try {
+      let response;
+      if (version === LEGACY) {
+        // The SDK's default legacy fallback opens SSE. Explicit JSON mode is
+        // essential even when an authenticated client accepts both media types.
+        const server = factory();
+        const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: BRIEFING_BODY_LIMIT });
+        close = async () => { await transport.close(); await server.close(); };
+        await server.connect(transport);
+        response = await transport.handleRequest(request, { parsedBody: req.body });
+      } else {
+        const handler = createMcpHandler(factory, { legacy: 'reject', responseMode: 'json', maxRequestBodySize: BRIEFING_BODY_LIMIT });
+        close = () => handler.close();
+        response = await handler.fetch(request, { parsedBody: req.body });
+      }
+      // Keep all Fastify onSend security headers; do not write reply.raw.
+      const payload = await response.text();
+      if (fatal) throw fatal;
+      if (response.status !== 202 && !/^application\/json(?:;|$)/i.test(response.headers.get('content-type') || '')) fail(500, 'server_error', 'Unexpected MCP response mode', -32603);
+      reply.code(response.status);
+      for (const name of ['content-type', 'allow', 'retry-after']) if (response.headers.has(name)) reply.header(name, response.headers.get(name));
+      return reply.send(payload || undefined);
+    } finally {
+      // Disconnecting may abort the SDK response before an async tool ends.
+      // Occupy the request's concurrency slot until that actual work settles.
+      await toolWork?.catch(() => {});
+      await close?.();
+    }
+  }
+  app.register(async machine => {
+    machine.addHook('onRequest', async (req, reply) => {
+      reply.header('Cache-Control', 'no-store').header('Pragma', 'no-cache').header('Referrer-Policy', 'no-referrer');
+      try { await authenticated(req, reply); } catch (error) { return sendError(req, reply, error); }
+    });
+    machine.setErrorHandler((error, req, reply) => sendError(req, reply, error));
+    machine.post(HTTP_PATH, { config: MACHINE_CONFIG, bodyLimit: BRIEFING_BODY_LIMIT }, async (req, reply) => {
+      if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) fail(415, 'unsupported_media_type', 'Use application/json');
+      checkScope(req, scopes.submit_tech_briefing, req.body?.feed_id);
+      return work(req, async signal => reply.send(safeOutput(await briefings.submit(req.body, req.briefingIdentity, { transport: 'http', signal }))));
+    });
+    machine.get(`${HTTP_PATH}/:feedId/:briefDate/status`, { config: MACHINE_CONFIG }, async req => {
+      checkScope(req, scopes.get_briefing_submission_status, req.params.feedId);
+      return work(req, async () => safeOutput(await briefings.getOwnStatus(req.params.feedId, req.params.briefDate, req.briefingIdentity, { transport: 'http' })));
+    });
+    machine.post(MCP_PATH, { config: MACHINE_CONFIG, bodyLimit: BRIEFING_BODY_LIMIT }, async (req, reply) => work(req, async signal => {
+      if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) fail(415, 'unsupported_media_type', 'Use application/json');
+      const accept = String(req.headers.accept || '').split(',').map(value => value.trim().split(';')[0]);
+      if (!accept.includes('application/json') || !accept.includes('text/event-stream')) fail(406, 'not_acceptable', 'Accept application/json and text/event-stream');
+      const version = checkProtocol(req);
+      const body = req.body, params = body.params || {};
+      if (!own(body, 'id')) {
+        if (version !== LEGACY || body.method !== 'notifications/initialized') fail(400, 'invalid_request', 'Notification is not supported', -32600);
+        if (Object.keys(params).some(key => key !== '_meta')) fail(400, 'invalid_params', 'Invalid initialized notification', -32602);
+      } else if (body.method === 'initialize' && version === LEGACY) {
+        if (!object(params.capabilities) || !object(params.clientInfo) || typeof params.clientInfo.name !== 'string' || typeof params.clientInfo.version !== 'string') fail(400, 'invalid_params', 'Invalid initialize parameters', -32602);
+      } else if (body.method === 'tools/list') {
+        if (params.cursor !== undefined) fail(400, 'invalid_params', 'Pagination cursor is not supported', -32602);
+      } else if (body.method === 'tools/call') {
+        if (typeof params.name !== 'string' || !own(scopes, params.name) || !object(params.arguments) || Object.keys(params).some(key => !['name', 'arguments', '_meta'].includes(key))) fail(400, 'invalid_params', 'Invalid tool call parameters or unknown tool', -32602);
+        checkScope(req, scopes[params.name], params.arguments.feed_id);
+      } else if (!(body.method === 'server/discover' && version === MODERN)) {
+        // Reject subscriptions before the SDK can construct an SSE exchange.
+        fail(404, 'method_not_found', 'Method not found', -32601);
+      }
+      return sdkRequest(req, reply, version, signal);
+    }));
+    machine.route({ method: ['GET', 'DELETE', 'HEAD'], url: MCP_PATH, config: MACHINE_CONFIG, handler: (req, reply) => work(req, async () => reply.header('Allow', 'POST').code(405).type('application/json; charset=utf-8').send(rpcError(undefined, -32600, 'Use POST'))) });
+  });
+}

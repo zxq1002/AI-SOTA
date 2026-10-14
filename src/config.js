@@ -59,6 +59,8 @@ export const config = {
   trustProxy: trustProxy(env.TRUST_PROXY),
   // 后台与发布接口的来源地址白名单（IP 或 CIDR，逗号分隔）；为空表示不限制
   adminAllowedIps: list(env.ADMIN_ALLOWED_IPS),
+  // Fixed briefing credentials can use a separately configured public TLS host.
+  briefingsAllowedHosts: list(env.BRIEFINGS_ALLOWED_HOSTS),
   // 后台会话：空闲超时（小时）与绝对有效期（天）
   sessionIdleHours: Number(env.SESSION_IDLE_HOURS || 12),
   sessionMaxDays: Number(env.SESSION_MAX_DAYS || 7),

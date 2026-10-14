@@ -131,6 +131,7 @@ ${p.head || ''}
     <span class="spacer"></span>
     <nav class="nav" aria-label="主导航">
       <a class="hide-sm" href="/" ${p.nav === 'reports' ? raw('aria-current="page"') : ''}>全部报告</a>
+      <a href="/briefings" ${p.nav === 'briefings' ? raw('aria-current="page"') : ''}>科技资讯</a>
       <a href="/topics" ${p.nav === 'topics' ? raw('aria-current="page"') : ''}><span class="nav-long">讨论</span>议题</a>
       <a href="/about" ${p.nav === 'about' ? raw('aria-current="page"') : ''}>关于<span class="nav-long">讨论组</span></a>
       ${p.isAdmin ? html`<a class="hide-sm" href="/admin">后台</a>` : ''}
@@ -151,6 +152,7 @@ ${p.head || ''}
       <h2>浏览</h2>
       <ul>
         <li><a href="/">全部报告</a></li>
+        <li><a href="/briefings">科技资讯</a></li>
         ${categories().map((c) => html`<li><a href="/?cat=${c.key}">${c.name}</a></li>`)}
       </ul>
     </div>

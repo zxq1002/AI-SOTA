@@ -25,7 +25,7 @@ if (process.env.NODE_ENV === 'production' && !config.secureCookies) app.log.warn
 
 // 定时维护：每 10 分钟检查一次，按后台设置的备份策略到期才备份；每天清理一次过期待审稿
 let lastPurge = 0;
-function maintenance() {
+async function maintenance() {
   try {
     if (Date.now() - lastPurge > 24 * 3600 * 1000) {
       lastPurge = Date.now();
@@ -38,6 +38,9 @@ function maintenance() {
       const audits = store.purgeAudit(config.auditRetentionDays);
       if (audits) app.log.info(`已清理 ${audits} 条超过保留期的操作记录`);
     }
+    // Briefing TTL and OAuth codes/windows use their own lifecycle, not report drafts.
+    app.briefings.purgeExpiredCandidates();
+    await app.briefingOAuth.maintain();
     if (config.dbPath !== ':memory:') {
       const file = store.backupIfDue(config.backupDir);
       if (file) app.log.info(`已备份：${file}`);

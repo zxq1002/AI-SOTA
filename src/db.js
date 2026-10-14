@@ -218,6 +218,65 @@ const MIGRATIONS = [
   CREATE UNIQUE INDEX idx_topics_active_review ON topics(source_report_id)
     WHERE kind = 'report_review' AND (status IN ('queued', 'discussing') OR (status = 'completed' AND report_id IS NULL));
   `,
+  // v10：简报业务独立存储、跨重启 OAuth 与扫描配置修订。
+  `
+  INSERT INTO meta(key,value) VALUES('scan_config_revision','1');
+  INSERT INTO meta(key,value) VALUES('briefing_auto_publish_paused','false');
+  INSERT INTO meta(key,value) VALUES('briefing_auto_publish_revision','1');
+  INSERT INTO meta(key,value) VALUES('briefing_channels','{"chatgpt":"ChatGPT","claude":"Claude","codex":"Codex","gemini":"Gemini Spark","muse":"Muse"}');
+  CREATE TRIGGER rules_scan_insert AFTER INSERT ON rules BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='scan_config_revision'; END;
+  CREATE TRIGGER rules_scan_update AFTER UPDATE ON rules BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='scan_config_revision'; END;
+  CREATE TRIGGER rules_scan_delete AFTER DELETE ON rules BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='scan_config_revision'; END;
+  CREATE TRIGGER whitelist_scan_insert AFTER INSERT ON whitelist BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='scan_config_revision'; END;
+  CREATE TRIGGER whitelist_scan_update AFTER UPDATE ON whitelist BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='scan_config_revision'; END;
+  CREATE TRIGGER whitelist_scan_delete AFTER DELETE ON whitelist BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='scan_config_revision'; END;
+  CREATE TABLE briefing_feeds (
+    id TEXT PRIMARY KEY, channel_key TEXT NOT NULL, name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+    publish_policy TEXT NOT NULL DEFAULT 'manual_review' CHECK(publish_policy IN ('manual_review','auto_first')),
+    policy_revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE briefing_tokens (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, prefix TEXT NOT NULL,
+    channel_key TEXT NOT NULL, feed_ids TEXT NOT NULL, scopes TEXT NOT NULL, transports TEXT NOT NULL,
+    expires_at TEXT, disabled_at TEXT, revoked_at TEXT, created_at TEXT NOT NULL, last_used_at TEXT,
+    received_count INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE briefings (
+    id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, feed_id TEXT NOT NULL REFERENCES briefing_feeds(id),
+    brief_date TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','published','unpublished','deleted','retired')),
+    intake_closed INTEGER NOT NULL DEFAULT 0 CHECK(intake_closed IN (0,1)), current_version_id TEXT,
+    pending_raw TEXT, pending_meta TEXT, pending_fingerprint TEXT, pending_state TEXT,
+    pending_scan TEXT, pending_revision INTEGER NOT NULL DEFAULT 0, metadata_revision INTEGER NOT NULL DEFAULT 0,
+    last_version_seq INTEGER NOT NULL DEFAULT 0, fingerprints TEXT NOT NULL DEFAULT '{}',
+    expires_at TEXT, receive_counts TEXT NOT NULL DEFAULT '{}',
+    publication_method TEXT CHECK(publication_method IN ('auto','manual')), published_at TEXT,
+    reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, received_at TEXT,
+    UNIQUE(feed_id,brief_date)
+  );
+  CREATE INDEX idx_briefings_feed_date ON briefings(feed_id,brief_date);
+  CREATE INDEX idx_briefings_date_status ON briefings(brief_date DESC,status);
+  CREATE TABLE briefing_versions (
+    id TEXT PRIMARY KEY, briefing_id TEXT NOT NULL REFERENCES briefings(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL, content TEXT NOT NULL, html TEXT NOT NULL, toc TEXT NOT NULL DEFAULT '[]',
+    title TEXT NOT NULL, summary TEXT NOT NULL, tags TEXT NOT NULL, sources TEXT NOT NULL,
+    generated_at TEXT NOT NULL, model TEXT, run_id TEXT, content_sha256 TEXT NOT NULL,
+    scan_summary TEXT NOT NULL, scan_config_revision INTEGER NOT NULL,
+    adoption_method TEXT NOT NULL CHECK(adoption_method IN ('auto','manual')),
+    reviewed_at TEXT, reviewed_by TEXT, reviewed_metadata_revision INTEGER,
+    words INTEGER NOT NULL DEFAULT 0, received_at TEXT, created_at TEXT NOT NULL, created_by TEXT,
+    UNIQUE(briefing_id,seq)
+  );
+  CREATE INDEX idx_briefing_versions_generated ON briefing_versions(generated_at DESC);
+  CREATE TABLE briefing_oauth_clients (client_id TEXT PRIMARY KEY,client_name TEXT NOT NULL,redirect_uris TEXT NOT NULL,created_at INTEGER NOT NULL,first_authorized_at INTEGER,disabled_at INTEGER);
+  CREATE TRIGGER briefing_oauth_first_authorized_immutable BEFORE UPDATE OF first_authorized_at ON briefing_oauth_clients WHEN OLD.first_authorized_at IS NOT NULL AND NEW.first_authorized_at IS NOT OLD.first_authorized_at BEGIN SELECT RAISE(ABORT,'first_authorized_at is immutable'); END;
+  CREATE TABLE briefing_oauth_grants (grant_id TEXT PRIMARY KEY,client_id TEXT NOT NULL REFERENCES briefing_oauth_clients(client_id) ON DELETE CASCADE,channel_key TEXT NOT NULL,feed_ids TEXT NOT NULL,scope TEXT NOT NULL,offline_access INTEGER NOT NULL DEFAULT 0,resource TEXT NOT NULL,authorized_at INTEGER NOT NULL,last_refresh_at INTEGER,idle_expires_at INTEGER NOT NULL,absolute_expires_at INTEGER NOT NULL,revoked_at INTEGER,revoke_reason TEXT,reminders TEXT NOT NULL DEFAULT '{}');
+  CREATE INDEX idx_briefing_oauth_grants_client ON briefing_oauth_grants(client_id);
+  CREATE TABLE briefing_oauth_tokens (token_hash TEXT PRIMARY KEY,grant_id TEXT NOT NULL REFERENCES briefing_oauth_grants(grant_id) ON DELETE CASCADE,kind TEXT NOT NULL CHECK(kind IN ('access','refresh')),created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,consumed_at INTEGER,revoked_at INTEGER,parent_hash TEXT,child_hash TEXT);
+  CREATE INDEX idx_briefing_oauth_tokens_grant ON briefing_oauth_tokens(grant_id);
+  CREATE TABLE briefing_oauth_codes (code_hash TEXT PRIMARY KEY,grant_id TEXT NOT NULL REFERENCES briefing_oauth_grants(grant_id) ON DELETE CASCADE,client_id TEXT NOT NULL,redirect_uri TEXT NOT NULL,code_challenge TEXT NOT NULL,resource TEXT NOT NULL,scope TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,consumed_at INTEGER,revoked_at INTEGER);
+  CREATE INDEX idx_briefing_oauth_codes_grant ON briefing_oauth_codes(grant_id);
+  `,
 ];
 
 export function openDb(path) {
