@@ -466,7 +466,23 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       .send(pub.rssFeed({ rows: list.rows, baseUrl: baseUrl(req) }));
   });
 
-  app.get('/robots.txt', async (req, reply) => reply.type('text/plain').send('User-agent: *\nDisallow: /admin\nDisallow: /api\nDisallow: /internal\nDisallow: /topics/\n'));
+  // sitemap 与 robots 中的绝对地址只取显式配置的 PUBLIC_URL，不按请求 Host 拼接：两者可被缓存，
+  // 不能让伪造的主机名进入缓存内容。未配置有效地址时不提供 sitemap，robots 也不引用它
+  app.get('/sitemap.xml', async (req, reply) => {
+    const origin = trustedSiteOrigin(config.publicUrl);
+    if (!origin) return notFound(reply, req);
+    const { reports, groups, categories } = store.sitemapEntries();
+    // 分组页拒绝纯数字标识（与按编号查找冲突），这类分组不列入
+    return reply.type('application/xml; charset=utf-8').header('Cache-Control', 'public, max-age=600').send(pub.sitemapXml({
+      origin, lastUpdated: store.publicCounts().lastUpdated, reports,
+      groups: groups.filter((g) => g.slug && !/^\d+$/.test(g.slug)), categories: categories.filter((c) => normCategory(c.key)),
+    }));
+  });
+
+  app.get('/robots.txt', async (req, reply) => {
+    const origin = trustedSiteOrigin(config.publicUrl);
+    return reply.type('text/plain').send(`User-agent: *\nDisallow: /admin\nDisallow: /api\nDisallow: /internal\nDisallow: /topics/\n${origin ? `\nSitemap: ${origin}/sitemap.xml\n` : ''}`);
+  });
 
   // 健康检查不暴露版本信息
   app.get('/healthz', async () => {

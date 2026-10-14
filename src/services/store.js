@@ -608,6 +608,20 @@ export function createStore(db, { localConfig = {} } = {}) {
     return Object.entries(count).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh')).map(([name, n]) => ({ name, n }));
   }
 
+  // sitemap：只列读者无需口令即可访问的规范页面。lastmod 取公开报告当前版本的生成时间；
+  // 分组、分类取其中公开报告的最新时间。上限低于协议的 50 000 条，留出固定页面与分组、分类的余量
+  function sitemapEntries() {
+    const pub = "r.status = 'published' AND r.visibility = 'public'";
+    const reports = db.all(`SELECT r.slug, v.created_at AS lastmod FROM reports r JOIN versions v ON v.id = r.current_version_id
+      WHERE ${pub} ORDER BY v.created_at DESC, r.id DESC LIMIT 49000`);
+    const groups = db.all(`SELECT g.slug, MAX(v.created_at) AS lastmod FROM report_groups g
+      JOIN reports r ON r.group_id = g.id JOIN versions v ON v.id = r.current_version_id
+      WHERE ${pub} GROUP BY g.id ORDER BY lastmod DESC, g.id DESC`);
+    const categories = db.all(`SELECT r.category AS key, MAX(v.created_at) AS lastmod FROM reports r
+      JOIN versions v ON v.id = r.current_version_id WHERE ${pub} GROUP BY r.category ORDER BY r.category`);
+    return { reports, groups, categories };
+  }
+
   // 前台公开报告的分类计数
   function publicCounts() {
     const rows = db.all("SELECT category, COUNT(*) AS n FROM reports WHERE status = 'published' AND visibility = 'public' GROUP BY category");
@@ -1142,7 +1156,7 @@ export function createStore(db, { localConfig = {} } = {}) {
     db, audit, listAudit, purgeAudit,
     createSession, getSession, deleteSession, deleteAllSessions, listSessions, purgeSessions,
     listRules, saveRule, deleteRule, listWhitelist, addWhitelist, removeWhitelist, scanText,
-    getReport, getReportBySlug, listReports, listFolded, snippet, publicTags, publicCounts, stats,
+    getReport, getReportBySlug, listReports, listFolded, snippet, publicTags, publicCounts, sitemapEntries, stats,
     listVersions, getVersion, getVersionById, publicVersions, setVersionVisible, deleteVersion, restoreVersion,
     updateReport, setStatus, deleteReport,
     createDraft, getDraft, listDrafts, updateDraftContent, deleteDraft, commitDraft,

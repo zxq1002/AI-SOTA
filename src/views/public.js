@@ -522,6 +522,31 @@ export function messagePage({ title, message, assetVer, isAdmin }) {
   return layout({ title, body, noindex: true, assetVer, isAdmin });
 }
 
+// Sitemaps 协议（https://www.sitemaps.org/protocol.html）：loc 为绝对地址，非 ASCII 字符已百分号编码，再做 XML 实体转义；
+// lastmod 用 W3C 日期时间格式，无法解析的时间省略该字段
+function w3cTime(t) {
+  const d = new Date(t || '');
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+export function sitemapXml({ origin, lastUpdated, reports, groups, categories }) {
+  const url = (path, lastmod) => {
+    const t = w3cTime(lastmod);
+    return `<url><loc>${esc(origin + path)}</loc>${t ? `<lastmod>${t}</lastmod>` : ''}</url>`;
+  };
+  const urls = [
+    url('/', lastUpdated), url('/about'), url('/topics'),
+    ...categories.map((c) => url(qs('/', { cat: c.key }), c.lastmod)),
+    ...groups.map((g) => url(`/g/${encodeURIComponent(g.slug)}`, g.lastmod)),
+    ...reports.map((r) => url(`/r/${encodeURIComponent(r.slug)}`, r.lastmod)),
+  ];
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${urls.join('\n')}
+</urlset>
+`;
+}
+
 export function rssFeed({ rows, baseUrl }) {
   const items = rows.map((r) => `<item>
   <title>${esc(r.title)}${r.cur_label ? ' ' + esc(r.cur_label) : ''}</title>

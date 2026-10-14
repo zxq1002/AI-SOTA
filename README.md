@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.14.2 |
-| 更新日期 | 2026-10-11 |
+| 版本 | v1.15.0 |
+| 更新日期 | 2026-10-14 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
 
@@ -32,7 +32,8 @@
 | 数据备份 | 后台设置备份周期、最多保留份数、最长保留天数、备份总量上限；显示现有备份、占用、磁盘可用空间与下次备份时间；可手动备份、下载、删除 |
 | 一键部署 | `deploy/deploy.sh`：本机构建 arm64 镜像，经 SSH 传到服务器，首次部署自动初始化；升级前自动备份，健康检查失败时自动回滚；启用讨论执行器时同步安装执行器与三家 CLI。也可在 GitHub Actions 手动触发同样的部署，见[部署与运维 §6](docs/deployment.md#6-通过-github-actions-部署) |
 | 分享卡片 | 每个公开页面输出 Open Graph 与 Twitter 卡片元信息（标题、摘要、链接、分享图），供微信、Telegram、X 等平台生成带标题、摘要与缩略图的链接卡片（各平台的读取规则以实际为准）；分享图为品牌刻度盘（1200×630，不含文字），绝对地址取自 `PUBLIC_URL`，见[架构与流程 §4](docs/architecture.md#4-品牌与视觉) |
-| 私密报告 | 单篇报告可设为私密：凭口令访问，不出现在列表、搜索与 RSS 中 |
+| 私密报告 | 单篇报告可设为私密：凭口令访问，不出现在列表、搜索、RSS 与 sitemap 中 |
+| 站点地图 | `/sitemap.xml` 按 Sitemaps 协议实时列出首页、关于、议题列表、有公开报告的分类与分组，以及全部已上架的公开报告（`lastmod` 取当前版本时间），上架、下架即时生效；`robots.txt` 以 `Sitemap:` 引用它。绝对地址只取 `PUBLIC_URL`，未配置时不提供 |
 | 议题申请与讨论 | 读者在 `/topics` 提交议题（说明不超过 1000 字符）并留下邮箱；邮件链接或验证码校验后进入审批；管理员通过后排队，由服务器上的讨论执行器按讨论组项目规约逐个讨论（同一时间只讨论一个）；提交人凭固定链接与访问码查看进度与结果；讨论完成后管理员上架，报告才公开。见[议题申请与讨论执行器](docs/discussion-worker.md) |
 
 ## 2. 架构总览
@@ -164,4 +165,4 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目与文档使用同一个版本号，当前为 v1.14.2（2026-10-11）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 校验。讨论执行器 `discuss/worker.py` 另有自己的 `VERSION`，随心跳上报并显示在后台“议题”页，与项目版本号独立。
+项目与文档使用同一个版本号，当前为 v1.15.0（2026-10-14）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 校验。讨论执行器 `discuss/worker.py` 另有自己的 `VERSION`，随心跳上报并显示在后台“议题”页，与项目版本号独立。

@@ -1,0 +1,92 @@
+// sitemap.xml 与 robots.txt：只列读者可直接访问的规范页面，绝对地址只取显式配置的 PUBLIC_URL。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb } from '../src/db.js';
+import { buildApp } from '../src/app.js';
+
+async function setup(t, extra = {}) {
+  const db = openDb(':memory:');
+  const app = buildApp({ db, mailer: null, config: {
+    siteTitle: '测试站点', publicUrl: 'https://reports.test', adminUser: 'admin', adminPassword: 'sitemap-pass',
+    sessionSecret: 'test-secret', secureCookies: false, maxUploadMB: 5, localConfigPath: '/nonexistent/sitemap.json', ...extra,
+  } });
+  await app.ready();
+  t.after(async () => { await app.close(); db.close(); });
+  // 直接经存储层发布，覆盖公开、私密、未上架与分组几种状态
+  const seed = (slug, { publish = true, visibility = 'public', group, category = 'external' } = {}) => {
+    const draft = app.store.createDraft({ sourceName: `${slug}.md`, raw: `# ${slug}\n\n正文。`, actor: 'test',
+      overrides: { target: 'new', category, slug, visibility } });
+    return app.store.commitDraft(draft.id, { publish, meta: group ? { group } : {},
+      password: visibility === 'private' ? 'private-pass' : undefined }, 'test').report;
+  };
+  const locs = (xml) => [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+  return { app, db, seed, locs };
+}
+
+test('sitemap 列出首页、关于、议题、分类、分组与公开报告，排除私密、未上架与无公开成员的分组', async (t) => {
+  const { app, seed, locs } = await setup(t);
+  seed('public-a', { group: '公开分组', category: 'discussion' });
+  seed('中文报告');
+  seed('private-b', { visibility: 'private', group: '私密分组' });
+  seed('draft-c', { publish: false, category: 'interpretation' });
+
+  const res = await app.inject('/sitemap.xml');
+  assert.equal(res.statusCode, 200);
+  assert.match(res.headers['content-type'], /^application\/xml; charset=utf-8/);
+  assert.equal(res.headers['cache-control'], 'public, max-age=600');
+  assert.match(res.body, /^<\?xml version="1\.0" encoding="UTF-8"\?>\n<urlset xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9">/);
+
+  const list = locs(res.body);
+  const base = 'https://reports.test';
+  for (const loc of ['/', '/about', '/topics', '/?cat=discussion', '/?cat=external',
+    `/g/${encodeURIComponent(app.store.getGroup(app.store.getReportBySlug('public-a').group_id).slug)}`,
+    '/r/public-a', `/r/${encodeURIComponent('中文报告')}`]) {
+    assert.ok(list.includes(base + loc), loc);
+  }
+  assert.equal(new Set(list).size, list.length, '不重复');
+  // 私密、未上架报告及只含私密报告的分组、只含未上架报告的分类都不列入
+  const text = res.body;
+  for (const hidden of ['private-b', 'draft-c', 'cat=interpretation']) assert.ok(!text.includes(hidden), hidden);
+  assert.equal(app.store.getReportBySlug('draft-c').category, 'interpretation', '未上架报告确实属于该分类');
+  const privateGroup = app.store.getGroup(app.store.getReportBySlug('private-b').group_id);
+  assert.ok(!list.includes(`${base}/g/${encodeURIComponent(privateGroup.slug)}`), '无公开成员的分组');
+  // 非 ASCII 已百分号编码；lastmod 为 W3C 日期时间
+  assert.ok(list.every((l) => /^[\x21-\x7e]+$/.test(l)), '地址只含可打印 ASCII');
+  assert.match(text, /<url><loc>https:\/\/reports\.test\/r\/public-a<\/loc><lastmod>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ<\/lastmod><\/url>/);
+  assert.ok(!/<lastmod><\/lastmod>/.test(text));
+});
+
+test('sitemap 随上架、下架实时更新，不缓存在进程内', async (t) => {
+  const { app, seed, locs } = await setup(t);
+  const r = seed('later', { publish: false });
+  assert.ok(!locs((await app.inject('/sitemap.xml')).body).includes('https://reports.test/r/later'));
+  app.store.setStatus(r.id, 'published', 'test');
+  assert.ok(locs((await app.inject('/sitemap.xml')).body).includes('https://reports.test/r/later'));
+  app.store.setStatus(r.id, 'unpublished', 'test');
+  assert.ok(!locs((await app.inject('/sitemap.xml')).body).includes('https://reports.test/r/later'));
+});
+
+test('robots 引用 sitemap；地址不随请求 Host 变化，未配置有效 PUBLIC_URL 时不提供', async (t) => {
+  const { app, seed, locs } = await setup(t);
+  seed('public-a');
+  const robots = await app.inject('/robots.txt');
+  assert.equal(robots.statusCode, 200);
+  assert.match(robots.body, /^User-agent: \*\n/);
+  assert.match(robots.body, /\nDisallow: \/admin\n/);
+  assert.match(robots.body, /\nSitemap: https:\/\/reports\.test\/sitemap\.xml\n$/);
+  const forged = await app.inject({ url: '/sitemap.xml', headers: { host: 'evil.example', 'x-forwarded-host': 'evil.example' } });
+  assert.ok(locs(forged.body).every((l) => l.startsWith('https://reports.test/')));
+  assert.ok(!forged.body.includes('evil.example'));
+
+  for (const publicUrl of ['', 'not a url', 'https://reports.test/sub/path']) {
+    await t.test(`PUBLIC_URL=${JSON.stringify(publicUrl)}`, async (tt) => {
+      const { app: bare } = await setup(tt, { publicUrl });
+      const sm = await bare.inject({ url: '/sitemap.xml', headers: { host: 'evil.example' } });
+      assert.equal(sm.statusCode, 404);
+      const rb = await bare.inject({ url: '/robots.txt', headers: { host: 'evil.example' } });
+      assert.equal(rb.statusCode, 200);
+      assert.ok(!rb.body.includes('Sitemap:'));
+      assert.ok(!rb.body.includes('evil.example'));
+    });
+  }
+});
