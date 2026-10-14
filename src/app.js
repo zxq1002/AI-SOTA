@@ -41,6 +41,14 @@ const PKG = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 
 const FLASH_COOKIE = 'rs_flash';
 const UNLOCK_TTL = 30 * 24 * 3600;
+const BASE_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()',
+  'X-Permitted-Cross-Domain-Policies': 'none',
+};
 
 // Exact machine routes have their own credential/IP limits, separate from page search.
 const BRIEFING_MACHINE_PATHS = new Set([
@@ -143,6 +151,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
   const store = createStore(db, { localConfig: readLocalConfig(config.localConfigPath) });
+  const mailer = mailerOverride !== undefined ? mailerOverride : createMailer(config);
+  const pusher = pusherOverride !== undefined ? pusherOverride : createPushNotifier(config);
   const briefings = createBriefingStore(db, { store, publicUrl: config.publicUrl, draftTtlDays: config.draftTtlDays });
   const briefingOAuth = createBriefingOAuth(db, { briefings, store, publicUrl: config.publicUrl, notify: async (notice) => {
     const settings = readNotifySettings(db, config);
@@ -159,8 +169,6 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return results.some((result) => result.status === 'fulfilled');
   } });
   const topics = createTopicStore(db, { audit: store.audit });
-  const mailer = mailerOverride !== undefined ? mailerOverride : createMailer(config);
-  const pusher = pusherOverride !== undefined ? pusherOverride : createPushNotifier(config);
   const signer = createSigner(config.sessionSecret);
   const SESSION_COOKIE = config.secureCookies ? '__Host-rs_sess' : 'rs_sess';
   const loginLimiter = createRateLimiter({ max: 10 });
@@ -183,6 +191,22 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     trustProxy: config.trustProxy,
     requestTimeout: config.requestTimeoutMs,
     bodyLimit: config.maxUploadMB * 1024 * 1024 * 1.4,
+    routerOptions: {
+      // Bad URL decoding happens before Fastify creates a decorated request,
+      // so onSend cannot attach headers to this response.
+      onBadUrl(_path, req, res) {
+        const body = JSON.stringify({ error: 'Bad Request', code: 'FST_ERR_BAD_URL', message: 'Request URL contains invalid encoding', statusCode: 400 });
+        res.writeHead(400, {
+          ...BASE_SECURITY_HEADERS,
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': CSP,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+        });
+        res.end(req.method === 'HEAD' ? undefined : body);
+      },
+    },
     logController: new LogController({ disableRequestLogging: true }),
   });
   app.decorate('store', store);
@@ -310,16 +334,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
   // ---------- 安全响应头 ----------
   app.addHook('onSend', async (req, reply, payload) => {
-    reply.header('X-Content-Type-Options', 'nosniff');
-    const oauthPage = req.routeOptions.config.briefingOAuthConsent || req.url.startsWith('/oauth/');
+    for (const [name, value] of Object.entries(BASE_SECURITY_HEADERS)) reply.header(name, value);
+    const oauthConsent = req.routeOptions?.config?.briefingOAuthConsent === true;
+    const oauthPage = oauthConsent || req.url.startsWith('/oauth/');
     reply.header('Referrer-Policy', oauthPage ? 'no-referrer' : 'strict-origin-when-cross-origin');
-    reply.header('X-Frame-Options', 'DENY');
-    reply.header('Cross-Origin-Opener-Policy', 'same-origin');
-    reply.header('Cross-Origin-Resource-Policy', 'same-origin');
-    reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()');
-    reply.header('X-Permitted-Cross-Domain-Policies', 'none');
     const type = String(reply.getHeader('content-type') || '');
-    if (type.startsWith('text/html')) reply.header('Content-Security-Policy', req.routeOptions.config.briefingOAuthConsent
+    if (type.startsWith('text/html')) reply.header('Content-Security-Policy', oauthConsent
       ? CSP.split('; ').filter((directive) => !directive.startsWith('form-action ')).join('; ') : CSP);
     // 后台与接口响应一律不缓存（含令牌、审核原文等敏感内容）
     const privateArea = req.url.startsWith('/admin') || req.url.startsWith('/api/') || req.url.startsWith('/internal/') || isBriefingProtocolPath(req.url);
