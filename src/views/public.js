@@ -522,6 +522,42 @@ export function messagePage({ title, message, assetVer, isAdmin }) {
   return layout({ title, body, noindex: true, assetVer, isAdmin });
 }
 
+// ---------- Markdown 表示（Accept: text/markdown，供 AI 代理读取）----------
+// 链接文字中的方括号、反斜杠会破坏 Markdown 链接语法；摘要等单行字段压平换行，避免打断列表结构
+const mdText = (v) => String(v ?? '').replace(/\s+/g, ' ').trim();
+const mdLinkText = (v) => mdText(v).replace(/[\\[\]]/g, (c) => `\\${c}`);
+
+function mdReportItem(r, origin) {
+  const url = `${origin}/r/${encodeURIComponent(r.slug)}`;
+  const date = r.cur_doc_date || String(r.published_at || r.created_at || '').slice(0, 10);
+  const meta = [catName(r.category), r.cur_label ? `版本 ${mdText(r.cur_label)}` : '', date ? `日期 ${date}` : ''].filter(Boolean).join(' · ');
+  return [`- [${mdLinkText(r.title)}](${url})`, meta ? `  - ${meta}` : '', `  - Markdown 原文：${url}/raw.md`,
+    r.summary ? `  - 摘要：${mdText(r.summary)}` : ''].filter(Boolean).join('\n');
+}
+
+/** 首页的 Markdown 表示：与网页相同的筛选条件，列出全部匹配的公开报告（不分页） */
+export function homeMarkdown({ rows, total, origin = '', q = '', cat = '', tag = '' }) {
+  const filters = [cat ? `分类 ${catName(cat)}` : '', tag ? `标签 ${mdText(tag)}` : '', q ? `关键词 ${mdText(q)}` : ''].filter(Boolean);
+  return [
+    `# ${mdText(config.siteTitle)}`, '', `> ${mdText(config.siteTagline)}`, '',
+    filters.length ? `筛选条件：${filters.join('，')}。\n` : '',
+    `## 报告（${total} 篇${rows.length < total ? `，列出最新 ${rows.length} 篇` : ''}）`, '',
+    rows.length ? rows.map((r) => mdReportItem(r, origin)).join('\n') : '暂无符合条件的公开报告。', '',
+    '## 其他入口', '',
+    `- [关于 AI 讨论组](${origin}/about)`, `- [讨论议题](${origin}/topics)`, `- [RSS 订阅](${origin}/feed.xml)`,
+    origin ? `- [站点地图](${origin}/sitemap.xml)` : '', '',
+  ].filter((l, i, arr) => l !== '' || arr[i - 1] !== '').join('\n');
+}
+
+/** 分组页的 Markdown 表示：分组说明与组内公开报告 */
+export function groupMarkdown({ group, members, origin = '' }) {
+  return [
+    `# ${mdText(group.title)}`, '', group.description ? `> ${mdText(group.description)}\n` : '',
+    `## 组内报告（${members.length} 篇）`, '', members.map((r) => mdReportItem(r, origin)).join('\n'), '',
+    `返回 [${mdLinkText(config.siteTitle)}](${origin}/)`, '',
+  ].filter((l, i, arr) => l !== '' || arr[i - 1] !== '').join('\n');
+}
+
 // Sitemaps 协议（https://www.sitemaps.org/protocol.html）：loc 为绝对地址，非 ASCII 字符已百分号编码，再做 XML 实体转义；
 // lastmod 用 W3C 日期时间格式，无法解析的时间省略该字段
 function w3cTime(t) {

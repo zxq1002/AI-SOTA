@@ -27,6 +27,7 @@ import { createPushNotifier } from './lib/pushplus.js';
 import { createTopicRoutes } from './routes/topics.js';
 import { trustedSiteOrigin } from './lib/site-url.js';
 import { robotsTxt } from './lib/robots.js';
+import { prefersMarkdown, linkHeader } from './lib/negotiate.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = join(ROOT, 'public');
@@ -277,10 +278,29 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const type = String(reply.getHeader('content-type') || '');
     if (type.startsWith('text/html')) reply.header('Content-Security-Policy', CSP);
     // 后台与接口响应一律不缓存（含令牌、审核原文等敏感内容）
-    if (req.url.startsWith('/admin') || req.url.startsWith('/api/') || req.url.startsWith('/internal/')) reply.header('Cache-Control', 'no-store');
+    const privateArea = req.url.startsWith('/admin') || req.url.startsWith('/api/') || req.url.startsWith('/internal/');
+    if (privateArea) reply.header('Cache-Control', 'no-store');
     else if (type.startsWith('text/html') && !reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
+    // 按 Accept 协商的页面：缓存须区分 HTML 与 Markdown 两种表示
+    if (req.negotiated) {
+      const vary = String(reply.getHeader('Vary') || '');
+      if (!/(^|,)\s*accept\s*(,|$)/i.test(vary)) reply.header('Vary', vary ? `${vary}, Accept` : 'Accept');
+    }
+    // Link 响应头（RFC 8288）：公开页面声明 Markdown 表示、RSS 与 sitemap，代理无需解析 HTML 即可发现
+    if (!privateArea && (type.startsWith('text/html') || type.startsWith('text/markdown'))) {
+      const origin = trustedSiteOrigin(config.publicUrl);
+      reply.header('Link', linkHeader([
+        req.alternate,
+        { href: '/feed.xml', rel: 'alternate', type: 'application/rss+xml' },
+        origin ? { href: '/sitemap.xml', rel: 'sitemap' } : null,
+      ]));
+    }
     return payload;
   });
+
+  // 内容协商标记：negotiated 表示响应随 Accept 变化；alternate 为另一种表示的 Link（HTML 页指向 Markdown，反之亦然）
+  app.decorateRequest('negotiated', false);
+  app.decorateRequest('alternate', null);
 
   app.addHook('onRequest', async (req, reply) => {
     const url = req.url;
@@ -330,6 +350,16 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (req.query.view === 'flat' || req.query.view === 'group') {
       reply.setCookie('rs_view', view, { path: '/', sameSite: 'lax', secure: config.secureCookies, maxAge: 365 * 24 * 3600 });
     }
+    req.negotiated = true;
+    if (prefersMarkdown(req.headers.accept)) {
+      // Markdown 表示：与网页相同的筛选，不分页，列出全部匹配的公开报告（上限 2000）
+      const all = store.listReports({ publicOnly: true, q, category: cat, tag, pageSize: 2000 });
+      req.alternate = { href: req.url, rel: 'alternate', type: 'text/html' };
+      return reply.type('text/markdown; charset=utf-8').send(pub.homeMarkdown({
+        rows: all.rows, total: all.total, origin: trustedSiteOrigin(config.publicUrl) || '', q, cat, tag,
+      }));
+    }
+    req.alternate = { href: req.url, rel: 'alternate', type: 'text/markdown' };
     const list = store.listFolded({ publicOnly: true, q, category: cat, tag, page: req.query.page, pageSize: 20, flat: view === 'flat' });
     const snippets = {};
     if (q) {
@@ -386,6 +416,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (!group || /^\d+$/.test(String(req.params.slug))) return notFound(reply, req);
     const members = store.groupMembers(group.id, { publicOnly: !req.admin });
     if (!members.length && !req.admin) return notFound(reply, req);
+    req.negotiated = true;
+    if (prefersMarkdown(req.headers.accept)) {
+      req.alternate = { href: req.url, rel: 'alternate', type: 'text/html' };
+      return reply.type('text/markdown; charset=utf-8').send(pub.groupMarkdown({ group, members, origin: trustedSiteOrigin(config.publicUrl) || '' }));
+    }
+    req.alternate = { href: req.url, rel: 'alternate', type: 'text/markdown' };
     return sendHtml(reply, pub.groupPage({ group, members, primaryId: members.length ? store.pickPrimary(group, members).id : null, isAdmin: !!req.admin, assetVer }));
   });
 
@@ -394,6 +430,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (r.handled) return reply;
     if (r.stop) return notFound(reply, req);
     const version = store.getVersionById(r.report.current_version_id);
+    const md = `/r/${encodeURIComponent(r.report.slug)}/raw.md`;
+    if (negotiateReport(req, md)) return sendMarkdown(reply, r.report, version, { inline: true });
     return sendHtml(reply, pub.reportPage({
       report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
       isHistory: false, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
@@ -408,19 +446,33 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (!version) return notFound(reply, req);
     if (version.id === r.report.current_version_id) return reply.redirect(`/r/${encodeURIComponent(r.report.slug)}`);
     if (!version.public_visible && !req.admin) return notFound(reply, req);
+    if (negotiateReport(req, `/r/${encodeURIComponent(r.report.slug)}/v/${version.seq}/raw.md`)) {
+      return sendMarkdown(reply, r.report, version, { inline: true });
+    }
     return sendHtml(reply, pub.reportPage({
       report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
       isHistory: true, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
     }));
   });
 
-  function sendMarkdown(reply, report, version) {
+  // 报告页按 Accept 协商：Markdown 请求返回报告原文；HTML 页面以 Link 声明对应的 raw.md
+  function negotiateReport(req, rawPath) {
+    req.negotiated = true;
+    if (prefersMarkdown(req.headers.accept)) {
+      req.alternate = { href: req.url, rel: 'alternate', type: 'text/html' };
+      return true;
+    }
+    req.alternate = { href: rawPath, rel: 'alternate', type: 'text/markdown' };
+    return false;
+  }
+
+  // 报告原文：下载接口作为附件，内容协商时内联返回。私密或未上架报告已由 resolveReport 设为 private, no-store，不得被覆盖
+  function sendMarkdown(reply, report, version, { inline = false } = {}) {
     const name = `${report.slug}${version.label ? '-' + version.label : ''}.md`;
-    return reply
-      .type('text/markdown; charset=utf-8')
-      .header('Content-Disposition', `attachment; filename="report.md"; filename*=UTF-8''${encodeURIComponent(name)}`)
-      .header('Cache-Control', 'no-cache')
-      .send(version.content);
+    reply.type('text/markdown; charset=utf-8');
+    if (!inline) reply.header('Content-Disposition', `attachment; filename="report.md"; filename*=UTF-8''${encodeURIComponent(name)}`);
+    if (!reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
+    return reply.send(version.content);
   }
 
   app.get('/r/:slug/raw.md', async (req, reply) => {
