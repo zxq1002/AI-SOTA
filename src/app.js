@@ -336,6 +336,14 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
   app.setNotFoundHandler((req, reply) => {
     if (req.url.startsWith('/api/') || req.url.startsWith('/internal/')) return reply.code(404).send({ error: '接口不存在' });
+    // 多带尾斜杠的页面地址（如 /r/slug/）永久跳转到不带斜杠的规范地址，查询参数原样保留。
+    // 只在没有路由匹配时处理，不影响已有路由；去掉斜杠后以 // 或 /\ 开头的地址不跳转，避免被当作外站地址
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const q = req.url.indexOf('?');
+      const path = q < 0 ? req.url : req.url.slice(0, q);
+      const trimmed = path.replace(/\/+$/, '');
+      if (trimmed !== path && /^\/[^/\\]/.test(trimmed)) return reply.redirect(trimmed + (q < 0 ? '' : req.url.slice(q)), 301);
+    }
     return sendHtml(reply, pub.messagePage({ title: '页面不存在', message: '链接可能已失效，或报告已下架。', assetVer, isAdmin: !!req.admin }), 404);
   });
 

@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.16.2 |
+| 版本 | v1.17.0 |
 | 更新日期 | 2026-10-14 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -33,6 +33,7 @@
 | 一键部署 | `deploy/deploy.sh`：本机构建 arm64 镜像，经 SSH 传到服务器，首次部署自动初始化；升级前自动备份，健康检查失败时自动回滚；启用讨论执行器时同步安装执行器与三家 CLI。也可在 GitHub Actions 手动触发同样的部署，见[部署与运维 §6](docs/deployment.md#6-通过-github-actions-部署) |
 | 分享卡片 | 每个公开页面输出 Open Graph 与 Twitter 卡片元信息（标题、摘要、链接、分享图），供微信、Telegram、X 等平台生成带标题、摘要与缩略图的链接卡片（各平台的读取规则以实际为准）；分享图为品牌刻度盘（1200×630，不含文字），绝对地址取自 `PUBLIC_URL`，见[架构与流程 §4](docs/architecture.md#4-品牌与视觉) |
 | 私密报告 | 单篇报告可设为私密：凭口令访问，不出现在列表、搜索、RSS 与 sitemap 中 |
+| 搜索引擎优化 | 可索引的公开页面输出规范地址（canonical），报告页输出 `TechArticle` 与面包屑结构化数据，首页输出 `WebSite` 与 `Organization`；首页标题可用 `SITE_HOME_TITLE` 配置领域词；多带尾斜杠的页面地址 301 跳转到规范地址。见[架构与流程 §4](docs/architecture.md#4-品牌与视觉) |
 | 站点地图 | `/sitemap.xml` 按 Sitemaps 协议实时列出首页、关于、议题列表、有公开报告的分类与分组，以及全部已上架的公开报告（`lastmod` 取当前版本时间），上架、下架即时生效；`robots.txt` 以 `Sitemap:` 引用它。绝对地址只取 `PUBLIC_URL`，未配置时不提供 |
 | AI 代理读取 | 首页、分组页、报告页与公开的历史版本支持内容协商：请求头 `Accept: text/markdown`（且不低于 HTML 偏好）时返回 Markdown，报告直接返回原文，首页与分组页返回带链接与摘要的报告目录；浏览器仍得到 HTML，响应带 `Vary: Accept`。公开页面的 `Link` 响应头声明 Markdown 表示、RSS 与 sitemap。访问控制与网页一致：私密报告须解锁，未上架报告不可见 |
 | AI 使用偏好 | `robots.txt` 按 [Content Signals Policy](https://contentsignals.org/) 声明 `search=yes, ai-input=yes, ai-train=no`：允许搜索索引与 AI 实时读取、引用，不允许用于训练或微调模型；政策正文以注释置于文件开头。信号只表达偏好与权利保留，不构成技术限制；取值在 `src/lib/robots.js` 的 `CONTENT_SIGNAL` 中修改 |
@@ -167,4 +168,4 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目与文档使用同一个版本号，当前为 v1.16.2（2026-10-14）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 校验。讨论执行器 `discuss/worker.py` 另有自己的 `VERSION`，随心跳上报并显示在后台“议题”页，与项目版本号独立。
+项目与文档使用同一个版本号，当前为 v1.17.0（2026-10-14）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 校验。讨论执行器 `discuss/worker.py` 另有自己的 `VERSION`，随心跳上报并显示在后台“议题”页，与项目版本号独立。

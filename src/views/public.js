@@ -1,6 +1,6 @@
 // 前台页面：首页、报告阅读、关于讨论组、口令页、错误页
 import { html, raw, esc, day, dateTime } from '../lib/html.js';
-import { layout, icons } from './layout.js';
+import { layout, icons, siteRefs } from './layout.js';
 import { logoMark, dial } from './mark.js';
 import { config } from '../config.js';
 import { categories, catName, catDesc, isConsensus, catIconKey } from '../lib/categories.js';
@@ -238,10 +238,79 @@ ${showHero ? hero : ''}
   </nav>` : ''}
   <div class="list-end"></div>
 </div>`;
+  // 第 2 页起标题与规范地址带上页码，各页互不重复；呈现方式（view）不进入规范地址
+  const pageNo = list.page > 1 ? list.page : 0;
+  const baseTitle = q ? `搜索：${q}` : tag ? `标签：${tag}` : cat ? catName(cat) : '';
   return layout({
-    title: q ? `搜索：${q}` : tag ? `标签：${tag}` : cat ? catName(cat) : '', body, isAdmin, assetVer, noindex: !!(q || tag), nav: 'reports',
-    path: qs('/', { cat, q, tag }),
+    title: pageNo ? `${baseTitle || '全部报告'}（第 ${pageNo} 页）` : baseTitle, body, isAdmin, assetVer, noindex: !!(q || tag), nav: 'reports',
+    path: qs('/', { cat, q, tag, page: pageNo || '' }),
+    jsonLd: showHero ? homeJsonLd() : null,
   });
+}
+
+// 首页结构化数据：站点（WebSite）与发布机构（Organization），报告页以 @id 引用同一机构
+function homeJsonLd() {
+  const s = siteRefs();
+  if (!s) return null;
+  return {
+    '@context': 'https://schema.org',
+    '@graph': [
+      { '@type': 'WebSite', '@id': s.siteId, url: `${s.origin}/`, name: config.siteTitle, description: config.siteTagline,
+        inLanguage: 'zh-CN', publisher: { '@id': s.orgId } },
+      orgNode(s),
+    ],
+  };
+}
+
+function orgNode(s) {
+  return { '@type': 'Organization', '@id': s.orgId, name: config.siteTitle, url: `${s.origin}/` };
+}
+
+// 报告页结构化数据：技术文章（TechArticle）与面包屑（全部报告 > 分类 > 报告）
+// 发布时间取报告首次上架时间，修改时间取当前版本的站内更新时间；
+// 先保存、后上架的版本早于上架时间，此时修改时间取上架时间，不早于发布时间
+function isoTime(t) {
+  const d = new Date(t || '');
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+}
+
+function laterTime(a, b) {
+  if (!a || !b) return a || b;
+  return a > b ? a : b;
+}
+
+export function reportJsonLd({ report, version }) {
+  const s = siteRefs();
+  if (!s) return null;
+  const url = `${s.origin}/r/${encodeURIComponent(report.slug)}`;
+  const tags = report.tags ? report.tags.split(',').filter(Boolean) : [];
+  const published = isoTime(report.published_at || report.created_at);
+  const article = {
+    '@type': 'TechArticle', '@id': `${url}#article`, url, mainEntityOfPage: url,
+    headline: report.title,
+    description: report.summary || undefined,
+    image: [s.image],
+    inLanguage: 'zh-CN',
+    datePublished: published,
+    dateModified: laterTime(isoTime(version.created_at), published),
+    author: { '@id': s.orgId },
+    publisher: { '@id': s.orgId },
+    isPartOf: { '@id': s.siteId },
+    articleSection: catName(report.category),
+    keywords: tags.length ? tags.join(',') : undefined,
+    wordCount: version.words || undefined,
+    version: version.label || undefined,
+  };
+  const breadcrumb = {
+    '@type': 'BreadcrumbList',
+    itemListElement: [
+      { '@type': 'ListItem', position: 1, name: '全部报告', item: `${s.origin}/` },
+      { '@type': 'ListItem', position: 2, name: catName(report.category), item: `${s.origin}${qs('/', { cat: report.category })}` },
+      { '@type': 'ListItem', position: 3, name: report.title, item: url },
+    ],
+  };
+  // undefined 字段由 JSON.stringify 省略
+  return { '@context': 'https://schema.org', '@graph': [article, breadcrumb, orgNode(s), { '@type': 'WebSite', '@id': s.siteId, url: `${s.origin}/`, name: config.siteTitle }] };
 }
 
 // 一级章节保持可见，子章节可折叠；无脚本时仍可使用完整目录。
@@ -384,6 +453,7 @@ ${toc.length ? html`<button type="button" class="toc-fab" data-toc-open aria-con
   <div class="lightbox-body" data-lightbox-body></div>
 </div>`;
 
+  const noindex = report.visibility === 'private' || report.status !== 'published' || isHistory;
   return layout({
     title: report.title,
     description: report.summary,
@@ -395,7 +465,8 @@ ${toc.length ? html`<button type="button" class="toc-fab" data-toc-open aria-con
     progress: true,
     bodyClass: 'is-doc',
     nav: 'reports',
-    noindex: report.visibility === 'private' || report.status !== 'published' || isHistory,
+    noindex,
+    jsonLd: noindex ? null : reportJsonLd({ report, version }),
     head: version.html.includes('mermaid-src') ? raw(`<link rel="preload" href="/static/vendor/mermaid.min.js?v=${esc(assetVer)}" as="script">`) : '',
   });
 }

@@ -36,6 +36,29 @@ ${origin ? html`<meta property="og:image" content="${origin}${OG_IMAGE.path}">
 <meta name="twitter:image" content="${origin}${OG_IMAGE.path}">` : html`<meta name="twitter:card" content="summary">`}`;
 }
 
+// 规范地址：与 og:url 同源同路径，告诉搜索引擎带呈现方式、跟踪参数等变体的地址以哪一个为准。
+// noindex 页面不输出，避免与“不索引”互相矛盾；未配置 PUBLIC_URL 时省略（不按请求 Host 拼接）
+function canonicalLink(p) {
+  const origin = trustedSiteOrigin(config.publicUrl);
+  return origin && p.path && !p.noindex ? html`<link rel="canonical" href="${origin}${p.path}">` : '';
+}
+
+// 结构化数据（JSON-LD，https://schema.org）：内容来自报告标题、摘要等可由上传者控制的文本，
+// 序列化后再转义 < > & 与 U+2028/U+2029，防止提前闭合 script 标签
+export function jsonLdText(data) {
+  return JSON.stringify(data).replace(/[<>&\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+function jsonLd(data) {
+  return data ? raw(`<script type="application/ld+json">${jsonLdText(data)}</script>`) : '';
+}
+
+/** 结构化数据中的绝对地址与分享图，未配置 PUBLIC_URL 时为空（页面不输出 JSON-LD） */
+export function siteRefs() {
+  const origin = trustedSiteOrigin(config.publicUrl);
+  return origin ? { origin, image: `${origin}${OG_IMAGE.path}`, orgId: `${origin}/#organization`, siteId: `${origin}/#website` } : null;
+}
+
 export const icons = {
   moon: raw('<svg class="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>'),
   sun: raw('<svg class="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>'),
@@ -68,6 +91,7 @@ export function brand(href = '/', suffix = '') {
  * @param {string} [p.path] 页面规范路径（以 / 开头、已编码），用于分享卡片的 og:url
  * @param {string} [p.ogType] 分享卡片类型：website（默认）| article
  * @param {boolean} [p.noindex]
+ * @param {object} [p.jsonLd] 结构化数据（JSON-LD 对象），由 siteRefs() 提供的绝对地址构造
  * @param {boolean} [p.progress] 顶栏显示阅读进度条
  * @param {*} [p.head] 额外 head 内容
  * @param {string} [p.assetVer]
@@ -75,7 +99,8 @@ export function brand(href = '/', suffix = '') {
  */
 export function layout(p) {
   const v = p.assetVer || '1';
-  const fullTitle = p.title ? `${p.title} | ${config.siteTitle}` : config.siteTitle;
+  // 首页标题可单独配置（含检索词），其他页面为“页面标题 | 站点名”
+  const fullTitle = p.title ? `${p.title} | ${config.siteTitle}` : (config.siteHomeTitle || config.siteTitle);
   const year = new Date().getFullYear();
   const description = p.description || config.siteTagline;
   return html`<!doctype html>
@@ -86,7 +111,9 @@ export function layout(p) {
 <title>${fullTitle}</title>
 <meta name="description" content="${description}">
 ${shareMeta(p, description)}
+${canonicalLink(p)}
 ${p.noindex ? raw('<meta name="robots" content="noindex, nofollow">') : ''}
+${jsonLd(p.jsonLd)}
 <meta name="theme-color" content="#f2f3ef" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#101315" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/static/favicon.svg?v=${v}" type="image/svg+xml">

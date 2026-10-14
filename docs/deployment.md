@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.16.2 · 更新日期 2026-10-14 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.17.0 · 更新日期 2026-10-14 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -112,7 +112,8 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `SITE_TITLE` / `SITE_TAGLINE` | AI 讨论组共识报告 / 一句简介 | 站点名称（浏览器标题、RSS）与简介 |
 | `BRAND_NAME` / `BRAND_SUB` | 共识报告 / AI Discussion Group | 标志旁的中文字标与英文副标；也可在 `deploy/deploy.env` 中设置，部署时同步 |
 | `SITE_HEADLINE` | 三家模型独立入席，给出一个可核查的结论 | 首页大标题，`\|` 处强制换行（不显示），中文逗号、分号、冒号处允许分行；也可在 `deploy/deploy.env` 中设置，部署时同步 |
-| `PUBLIC_URL` | 空 | 显式配置的 HTTP/HTTPS 站点源地址，不含路径、凭据、查询或片段；议题发信必须配置。缺失或无效时，浏览器同源校验回落到访问主机，不影响后台登录、私密报告解锁及已有议题的校验和访问码操作；邮件仍停止发送。页面分享卡片的链接与分享图、`/sitemap.xml` 与 `robots.txt` 中的 `Sitemap:` 行只用该地址，未配置时省略（sitemap 返回 404）。RSS 与命令行回显未配置时按请求推断 |
+| `SITE_HOME_TITLE` | 站点名称｜大模型、智能体与可观测性技术研究报告 | 首页浏览器标题，即搜索结果中显示的标题，宜含读者会搜索的领域词；其他页面为“页面标题 \| 站点名称”。也可在 `deploy/deploy.env` 中设置，部署时同步 |
+| `PUBLIC_URL` | 空 | 显式配置的 HTTP/HTTPS 站点源地址，不含路径、凭据、查询或片段；议题发信必须配置。缺失或无效时，浏览器同源校验回落到访问主机，不影响后台登录、私密报告解锁及已有议题的校验和访问码操作；邮件仍停止发送。页面分享卡片的链接与分享图、规范地址（canonical）与结构化数据、`/sitemap.xml` 与 `robots.txt` 中的 `Sitemap:` 行只用该地址，未配置时省略（sitemap 返回 404）。RSS 与命令行回显未配置时按请求推断 |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | admin / 空 | 管理员用户名与初始密码。用户名可在 `deploy/deploy.env` 中设置 `ADMIN_USER`，每次部署同步到服务器，修改后重新部署即生效（密码不变）；密码在后台“设置”中修改后以数据库中的值为准 |
 | `SESSION_SECRET` | 启动时随机 | 会话签名密钥；未设置则重启后需重新登录 |
 | `PUBLISH_TOKEN` | 空 | 引导发布令牌；后台“发布令牌”页可另建、吊销 |

@@ -39,6 +39,8 @@ export const config = {
   // 标志文字：主标题与英文副标题
   brandName: env.BRAND_NAME || '共识报告',
   brandSub: env.BRAND_SUB || 'AI Discussion Group',
+  // 首页浏览器标题（搜索结果标题）：站点名加检索词，其他页面仍为“页面标题 | 站点名”
+  siteHomeTitle: env.SITE_HOME_TITLE || `${env.SITE_TITLE || 'AI 讨论组共识报告'}｜大模型、智能体与可观测性技术研究报告`,
   // 首页大标题
   siteHeadline: env.SITE_HEADLINE || '三家模型独立入席，给出一个可核查的结论',
   // 对外访问地址，用于 RSS、CLI 回显的链接；未配置时按请求头推断
