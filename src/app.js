@@ -449,6 +449,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (!version) return notFound(reply, req);
     if (version.id === r.report.current_version_id) return reply.redirect(`/r/${encodeURIComponent(r.report.slug)}`);
     if (!version.public_visible && !req.admin) return notFound(reply, req);
+    // 未向读者公开的历史版本只有管理员可见：不得进入任何共享缓存（no-cache 仍允许共享缓存存储）
+    if (!version.public_visible) reply.header('Cache-Control', 'private, no-store');
     if (negotiateReport(req, `/r/${encodeURIComponent(r.report.slug)}/v/${version.seq}/raw.md`)) {
       return sendMarkdown(reply, r.report, version, { inline: true });
     }
@@ -491,6 +493,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (r.stop) return notFound(reply, req);
     const version = store.getVersion(r.report.id, req.params.seq);
     if (!version || (!version.public_visible && !req.admin && version.id !== r.report.current_version_id)) return notFound(reply, req);
+    if (!version.public_visible && version.id !== r.report.current_version_id) reply.header('Cache-Control', 'private, no-store');
     return sendMarkdown(reply, r.report, version);
   });
 

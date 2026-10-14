@@ -17,10 +17,14 @@ export function prefersMarkdown(accept) {
   return md.q >= (html ? html.q : 0);
 }
 
+// RFC 8187 扩展参数值：attr-char 之外的字符一律百分号编码。encodeURIComponent 保留的 ' ( ) * 不属于 attr-char，
+// 其中单引号还是字符集与语言标签的分隔符，须补充编码
+const extValue = (s) => encodeURIComponent(s).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+
 // Link 响应头（RFC 8288）：多个链接以逗号合并为一个头
 export function linkHeader(links) {
   return links.filter(Boolean).map(({ href, rel, type, title }) => {
-    const attrs = [`rel="${rel}"`, type ? `type="${type}"` : '', title ? `title*=UTF-8''${encodeURIComponent(title)}` : ''].filter(Boolean);
+    const attrs = [`rel="${rel}"`, type ? `type="${type}"` : '', title ? `title*=UTF-8''${extValue(title)}` : ''].filter(Boolean);
     return `<${href}>; ${attrs.join('; ')}`;
   }).join(', ');
 }

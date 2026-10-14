@@ -576,9 +576,10 @@ export function sitemapXml({ origin, lastUpdated, reports, groups, categories })
     ...groups.map((g) => url(`/g/${encodeURIComponent(g.slug)}`, g.lastmod)),
     ...reports.map((r) => url(`/r/${encodeURIComponent(r.slug)}`, r.lastmod)),
   ];
+  // 协议规定单个 sitemap 至多 50 000 条：报告已限 49 000 篇，这里对分组、分类合计后的总数再兜底
   return `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-${urls.join('\n')}
+${urls.slice(0, 50000).join('\n')}
 </urlset>
 `;
 }

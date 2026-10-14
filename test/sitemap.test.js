@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
+import { sitemapXml } from '../src/views/public.js';
 
 async function setup(t, extra = {}) {
   const db = openDb(':memory:');
@@ -98,4 +99,13 @@ test('robots 声明内容信号并引用 sitemap；地址不随请求 Host 变�
       assert.ok(!rb.body.includes('evil.example'));
     });
   }
+});
+
+test('sitemap 总条数不超过协议上限 50 000', () => {
+  const groups = Array.from({ length: 2000 }, (_, i) => ({ slug: `g${i}`, lastmod: '2026-10-14T00:00:00Z' }));
+  const reports = Array.from({ length: 49000 }, (_, i) => ({ slug: `r${i}`, lastmod: '2026-10-14T00:00:00Z' }));
+  const xml = sitemapXml({ origin: 'https://reports.test', lastUpdated: null, reports, groups, categories: [{ key: 'external' }] });
+  assert.equal((xml.match(/<url>/g) || []).length, 50000);
+  assert.ok(xml.includes('<loc>https://reports.test/</loc>'), '固定页面排在前面，不被截掉');
+  assert.match(xml, /<\/urlset>\n$/);
 });

@@ -48,6 +48,10 @@ test('协商规则：只有显式要求且不低于 HTML 偏好时才返回 Mark
   ]) assert.equal(prefersMarkdown(accept), expected, String(accept));
   assert.equal(linkHeader([{ href: '/a', rel: 'alternate', type: 'text/markdown' }, null, { href: '/s', rel: 'sitemap' }]),
     '</a>; rel="alternate"; type="text/markdown", </s>; rel="sitemap"');
+  // RFC 8187：attr-char 之外的字符（含 encodeURIComponent 保留的 ' ( ) *）都须百分号编码
+  const titled = linkHeader([{ href: '/x', rel: 'alternate', title: "John's (Draft)* 报告" }]);
+  assert.equal(titled, "</x>; rel=\"alternate\"; title*=UTF-8''John%27s%20%28Draft%29%2A%20%E6%8A%A5%E5%91%8A");
+  assert.match(titled.split("UTF-8''")[1], /^[A-Za-z0-9!#$&+\-.^_`|~%]+$/, '只含 attr-char 与百分号编码');
 });
 
 test('报告页：Markdown 请求内联返回原文，浏览器仍得 HTML；两种表示互相以 Link 声明', async (t) => {
@@ -85,12 +89,23 @@ test('历史版本：公开的历史版本可按 Markdown 读取，隐藏版本�
   app.store.commitDraft(d2.id, { publish: true }, 'test');
   const v1 = app.store.getVersion(r.id, 1);
   assert.equal((await app.inject({ url: '/r/report-h/v/1', headers: MD })).statusCode, 404, '未公开的历史版本');
+  // 管理员可查看未公开的历史版本：HTML、Markdown 与下载都不得进入共享缓存
+  const login = await app.inject({ method: 'POST', url: '/admin/login', headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'username=admin&password=agent-pass' });
+  const cookies = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
+  for (const [url, headers] of [['/r/report-h/v/1', BROWSER], ['/r/report-h/v/1', MD], ['/r/report-h/v/1/raw.md', {}]]) {
+    const res = await app.inject({ url, headers, cookies });
+    assert.equal(res.statusCode, 200, `${url} ${headers.accept || ''}`);
+    assert.ok(res.body.includes('第一版正文'));
+    assert.equal(res.headers['cache-control'], 'private, no-store', `${url} ${headers.accept || ''}`);
+  }
   app.store.setVersionVisible(v1.id, true, 'test');
   const md = await app.inject({ url: '/r/report-h/v/1', headers: MD });
   assert.equal(md.statusCode, 200);
   assert.equal(md.body, v1.content);
+  assert.equal(md.headers['cache-control'], 'no-cache', '公开后恢复默认缓存头');
   const html = await app.inject({ url: '/r/report-h/v/1', headers: BROWSER });
   assert.match(html.headers.link, /<\/r\/report-h\/v\/1\/raw\.md>; rel="alternate"; type="text\/markdown"/);
+  assert.equal((await app.inject('/r/report-h/v/1/raw.md')).headers['cache-control'], 'no-cache');
 });
 
 test('访问控制：私密报告未解锁不返回原文，未上架报告 404；raw.md 保留私密报告的不缓存设置', async (t) => {
