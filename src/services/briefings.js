@@ -2,7 +2,7 @@
 import { randomBytes, createHash } from 'node:crypto';
 import sanitizeHtml from 'sanitize-html';
 import { compileRules, scan, applyDecisions, summarize } from '../lib/scanner.js';
-import { renderMarkdown } from '../lib/markdown.js';
+import { renderMarkdown, MARKDOWN_ALLOWED_ATTRIBUTES } from '../lib/markdown.js';
 import { UserError } from './store.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { readBriefingOAuthAccess } from './briefing-oauth-access.js';
@@ -73,25 +73,10 @@ const SAFE_TAGS = [
   'section',
   'input',
 ];
-// 保留 Markdown 的锚点、脚注、代码高亮和表格对齐；不放行任意属性或加载资源。
+// 共用首轮属性白名单，剔除图片；class 已经由首轮 allowedClasses 校验，二次过滤予以保留。
 const SAFE_ATTRIBUTES = {
+  ...Object.fromEntries(Object.entries(MARKDOWN_ALLOWED_ATTRIBUTES).filter(([tag]) => tag !== 'img')),
   '*': ['class'],
-  a: ['href', 'id', 'name', 'target', 'rel', 'title', 'aria-hidden'],
-  h1: ['id'],
-  h2: ['id'],
-  h3: ['id'],
-  h4: ['id'],
-  h5: ['id'],
-  h6: ['id'],
-  td: ['style', 'colspan', 'rowspan', 'align'],
-  th: ['style', 'colspan', 'rowspan', 'align'],
-  pre: ['data-lang'],
-  li: ['id'],
-  sup: ['id'],
-  ol: ['start'],
-  abbr: ['title'],
-  details: ['open'],
-  input: ['type', 'checked', 'disabled'],
 };
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 const opaque = (prefix) => prefix + randomBytes(18).toString('base64url');

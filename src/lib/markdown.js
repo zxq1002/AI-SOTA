@@ -114,6 +114,22 @@ function authorAnchor(attribs) {
   return rest;
 }
 
+// 与简报的二次过滤共用属性定义；样式类仍由 allowedClasses 单独限制。
+export const MARKDOWN_ALLOWED_ATTRIBUTES = {
+  a: ['href', 'id', 'name', 'target', 'rel', 'title', 'aria-hidden'],
+  img: ['src', 'alt', 'title', 'width', 'height', 'loading'],
+  h1: ['id'], h2: ['id'], h3: ['id'], h4: ['id'], h5: ['id'], h6: ['id'],
+  td: ['style', 'colspan', 'rowspan', 'align'],
+  th: ['style', 'colspan', 'rowspan', 'align'],
+  pre: ['data-lang'],
+  li: ['id'],
+  sup: ['id'],
+  ol: ['start'],
+  abbr: ['title'],
+  details: ['open'],
+  input: ['type', 'checked', 'disabled'],
+};
+
 const SANITIZE = {
   allowedTags: [
     'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'blockquote', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
@@ -122,20 +138,7 @@ const SANITIZE = {
     'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col',
     'details', 'summary', 'section', 'input',
   ],
-  allowedAttributes: {
-    a: ['href', 'id', 'name', 'target', 'rel', 'title', 'aria-hidden'],
-    img: ['src', 'alt', 'title', 'width', 'height', 'loading'],
-    h1: ['id'], h2: ['id'], h3: ['id'], h4: ['id'], h5: ['id'], h6: ['id'],
-    td: ['style', 'colspan', 'rowspan', 'align'],
-    th: ['style', 'colspan', 'rowspan', 'align'],
-    pre: ['data-lang'],
-    li: ['id'],
-    sup: ['id'],
-    ol: ['start'],
-    abbr: ['title'],
-    details: ['open'],
-    input: ['type', 'checked', 'disabled'],
-  },
+  allowedAttributes: MARKDOWN_ALLOWED_ATTRIBUTES,
   // class 只允许渲染器自身产生的取值，正文无法借用站点样式伪造页面元素（如全屏遮罩、提示条）
   allowedClasses: {
     a: ['h-anchor', 'footnote-backref'],
