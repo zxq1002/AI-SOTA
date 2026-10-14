@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.16.0 · 更新日期 2026-10-14 · 返回 [README](README.md)
+> 当前版本 v1.16.1 · 更新日期 2026-10-14 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.16.1 | 2026-10-14 | 安全修复（提交后安全审查发现，均未部署上线）：① v1.16.0 新增的首页、分组页 Markdown 响应没有 `Cache-Control`（全局默认只覆盖 HTML），中间缓存可能按启发式规则缓存；现在 Markdown 页面与 HTML 一样默认 `no-cache`。② 管理员访问分组页时组内含未上架与私密报告，Markdown 版本无缓存头、HTML 版本仅 `no-cache`（仍允许共享缓存存储），一旦被中间缓存存下可能向读者泄露未公开报告的标题与链接；现在管理员访问分组页时 HTML 与 Markdown 均为 `private, no-store`，与预览未上架报告一致。HTML 部分为原有问题，一并修复。新增对应回归测试 |
 | v1.16.0 | 2026-10-14 | 面向 AI 代理的读取方式。① Markdown 内容协商：首页、分组页、报告页与公开的历史版本在请求头 `Accept: text/markdown` 显式出现、且权重不低于 HTML（取 `text/html`、`text/*`、`*/*` 中最具体一项）时返回 `text/markdown; charset=utf-8`；仅凭 `*/*` 或浏览器的常规 Accept 仍得到 HTML，非法 q 值按 0 处理。报告页内联返回存储的原文（与下载一致，已脱敏），首页按网页相同的分类、标签与关键词筛选列出全部匹配的公开报告（上限 2000，不分页），分组页列出组内公开报告，条目含绝对链接、分类、版本、日期、摘要与 `raw.md` 地址（未配置 `PUBLIC_URL` 时用相对链接）。协商页面带 `Vary: Accept`；HTML 页面在 Cloudflare 上不缓存，两种表示不会混用。访问控制与网页一致：私密报告未解锁时仍返回口令页，未上架报告 404。未自行实现的页面仍返回 HTML。② `Link` 响应头（RFC 8288）：公开的 HTML 与 Markdown 响应声明另一种表示（报告页指向 `raw.md`）、RSS（`rel="alternate"; type="application/rss+xml"`）与 sitemap（`rel="sitemap"`，仅在配置 `PUBLIC_URL` 时）；后台、接口与执行器响应不加。③ 修复 `raw.md` 下载把私密或未上架报告的 `Cache-Control: private, no-store` 覆盖为 `no-cache` 的问题。未采用 Cloudflare 的 Markdown for Agents：需 Pro 及以上套餐、转换整页 HTML，且默认附加 `ai-train=yes` 的内容信号头，与 robots 声明矛盾。新增协商规则、各页面表示、访问控制、缓存头与 Link 头的回归测试 |
 | v1.15.2 | 2026-10-14 | `robots.txt` 显式返回 `Cache-Control: public, max-age=600`，与 sitemap、RSS 一致。此前应用未设缓存头，Cloudflare 按静态 `.txt` 资源在边缘缓存，并给浏览器下发 `max-age=14400`；v1.15.1 部署后线上仍返回旧内容（`cf-cache-status: HIT`，源站已是新内容），需手动清除缓存。Cloudflare 默认遵从源站缓存头，之后修改 robots 至多约 10 分钟生效 |
 | v1.15.1 | 2026-10-14 | `robots.txt` 按 Content Signals Policy（https://contentsignals.org/ ）声明内容使用偏好 `Content-Signal: search=yes, ai-input=yes, ai-train=no`，置于 `User-agent: *` 组内：允许建立搜索索引与 AI 实时读取引用（检索增强生成、AI 搜索回答），不允许训练或微调模型。三项均显式声明（按政策，未声明的用途既不授予也不限制）；政策正文按原文以注释置于文件开头，含依欧盟指令 2019/790 第 4 条的权利保留声明。信号只表达偏好，不构成技术限制。robots 生成移至 `src/lib/robots.js`，内容信号不依赖 `PUBLIC_URL`；响应类型标明 UTF-8。sitemap 回归测试补充 robots 规则行、内容信号位置与政策正文的校验 |

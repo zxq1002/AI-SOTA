@@ -280,7 +280,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     // 后台与接口响应一律不缓存（含令牌、审核原文等敏感内容）
     const privateArea = req.url.startsWith('/admin') || req.url.startsWith('/api/') || req.url.startsWith('/internal/');
     if (privateArea) reply.header('Cache-Control', 'no-store');
-    else if (type.startsWith('text/html') && !reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
+    // 页面（HTML 与按 Accept 协商的 Markdown）默认每次重新验证；需要更严格的路由自行设置 private, no-store
+    else if ((type.startsWith('text/html') || type.startsWith('text/markdown')) && !reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
     // 按 Accept 协商的页面：缓存须区分 HTML 与 Markdown 两种表示
     if (req.negotiated) {
       const vary = String(reply.getHeader('Vary') || '');
@@ -416,6 +417,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (!group || /^\d+$/.test(String(req.params.slug))) return notFound(reply, req);
     const members = store.groupMembers(group.id, { publicOnly: !req.admin });
     if (!members.length && !req.admin) return notFound(reply, req);
+    // 管理员看到的组内报告含未上架与私密报告：不得进入任何共享缓存
+    if (req.admin) reply.header('Cache-Control', 'private, no-store');
     req.negotiated = true;
     if (prefersMarkdown(req.headers.accept)) {
       req.alternate = { href: req.url, rel: 'alternate', type: 'text/html' };

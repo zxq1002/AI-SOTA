@@ -156,6 +156,28 @@ test('首页与分组页：Markdown 目录只含公开报告并沿用网页筛�
   assert.match(g.body, /\(https:\/\/reports\.test\/r\/beta\)/);
 });
 
+test('缓存头：Markdown 页面默认 no-cache；管理员看到的分组页含未公开报告，HTML 与 Markdown 均不进入共享缓存', async (t) => {
+  const { app, seed } = await setup(t);
+  seed('pub', '# 公开\n\n正文。', { group: '组' });
+  seed('hid', '# 未上架\n\nHID-MARKER', { publish: false, group: '组' });
+  seed('sec', '# 私密\n\nSEC-MARKER', { visibility: 'private', group: '组' });
+  const g = `/g/${encodeURIComponent(app.store.getGroup(app.store.getReportBySlug('pub').group_id).slug)}`;
+  for (const url of ['/', g]) {
+    const r = await app.inject({ url, headers: MD });
+    assert.match(r.headers['content-type'], /^text\/markdown/);
+    assert.equal(r.headers['cache-control'], 'no-cache', url);
+    assert.ok(!/\/r\/(hid|sec)\b/.test(r.body), `${url} 读者看不到未公开报告`);
+  }
+  const login = await app.inject({ method: 'POST', url: '/admin/login', headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'username=admin&password=agent-pass' });
+  const cookies = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
+  for (const headers of [MD, BROWSER]) {
+    const r = await app.inject({ url: g, headers, cookies });
+    assert.equal(r.statusCode, 200);
+    assert.ok(/\/r\/hid\b/.test(r.body) && /\/r\/sec\b/.test(r.body), '管理员可预览全部成员');
+    assert.equal(r.headers['cache-control'], 'private, no-store', headers.accept);
+  }
+});
+
 test('Link 头只用于公开页面：后台不加；未配置 PUBLIC_URL 时不声明 sitemap，Markdown 使用相对链接', async (t) => {
   const { app } = await setup(t);
   const login = await app.inject({ method: 'POST', url: '/admin/login', headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'username=admin&password=agent-pass' });
