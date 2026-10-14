@@ -72,6 +72,7 @@ test('robots 声明内容信号并引用 sitemap；地址不随请求 Host 变�
   const robots = await app.inject('/robots.txt');
   assert.equal(robots.statusCode, 200);
   assert.match(robots.headers['content-type'], /^text\/plain; charset=utf-8/);
+  assert.equal(robots.headers['cache-control'], 'public, max-age=600', '显式短缓存，CDN 不按静态文件长期缓存');
   // 非注释行：内容信号位于 User-agent: * 组内，原有禁止规则不变
   const rules = robots.body.split('\n').filter((l) => l && !l.startsWith('#'));
   assert.deepEqual(rules, ['User-agent: *', 'Content-Signal: search=yes, ai-input=yes, ai-train=no',

@@ -480,7 +480,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     }));
   });
 
-  app.get('/robots.txt', async (req, reply) => reply.type('text/plain; charset=utf-8')
+  // 显式缓存 10 分钟（与 sitemap、RSS 一致）：CDN 默认按静态 .txt 缓存数小时，修改后迟迟不生效
+  app.get('/robots.txt', async (req, reply) => reply.type('text/plain; charset=utf-8').header('Cache-Control', 'public, max-age=600')
     .send(robotsTxt({ origin: trustedSiteOrigin(config.publicUrl) })));
 
   // 健康检查不暴露版本信息
