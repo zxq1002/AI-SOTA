@@ -38,14 +38,19 @@ function timestamp(label, value) {
 }
 function filterForm(base, filters, feeds, admin = false) {
   const channels = [...new Map(feeds.map(f=>[f.channel_key,f.channel_name||f.channel_key]))];
-  return html`<form class="briefing-filters ${admin ? 'panel' : ''}" method="get" action="${base}">
-    <label>关键词<input type="search" name="q" value="${filters.q || ''}" maxlength="80" placeholder="标题、摘要或正文"></label>
-    <label>简报来源<select name="channel"><option value="">全部来源</option>${channels.map(([k,name]) => html`<option value="${k}" ${selected(filters.channel === k)}>${name}</option>`)}</select></label>
-    <label>系列<select name="feed"><option value="">全部系列</option>${feeds.map((f) => html`<option value="${f.id}" ${selected(filters.feed === f.id)}>${f.channel_name || f.channel_key} · ${f.name}</option>`)}</select></label>
-    <label>起始日<input type="date" name="dateFrom" value="${filters.dateFrom || ''}"></label><label>截止日<input type="date" name="dateTo" value="${filters.dateTo || ''}"></label>
-    <label>标签<input name="tag" value="${filters.tag || ''}" maxlength="24" placeholder="输入标签"></label>
-    ${admin ? html`<label>状态<select name="status"><option value="">全部状态</option><option value="pending" ${selected(filters.status === 'pending')}>有待审候选</option>${Object.entries(STATES).map(([s, name]) => html`<option value="${s}" ${selected(filters.status === s)}>${name}</option>`)}</select></label>` : ''}
-    <div class="briefing-filter-actions"><button class="btn primary" type="submit">筛选</button><a class="btn" href="${base}">重置</a></div>
+  // 关键词、来源、系列常用，放在一行；日期与标签收进“更多条件”，已填写时默认展开
+  const more = [filters.dateFrom, filters.dateTo, filters.tag].filter(Boolean).length;
+  return html`<form class="briefing-filters ${admin ? 'panel' : ''}" method="get" action="${base}" role="search">
+    <div class="briefing-filter-main">
+      <label class="briefing-filter-q"><span class="visually-hidden">关键词</span><input type="search" name="q" value="${filters.q || ''}" maxlength="80" placeholder="搜索标题、摘要或正文" aria-label="关键词"></label>
+      <label><span class="visually-hidden">简报来源</span><select name="channel" aria-label="简报来源"><option value="">全部来源</option>${channels.map(([k,name]) => html`<option value="${k}" ${selected(filters.channel === k)}>${name}</option>`)}</select></label>
+      <label><span class="visually-hidden">系列</span><select name="feed" aria-label="系列"><option value="">全部系列</option>${feeds.map((f) => html`<option value="${f.id}" ${selected(filters.feed === f.id)}>${f.channel_name || f.channel_key} · ${f.name}</option>`)}</select></label>
+      ${admin ? html`<label><span class="visually-hidden">状态</span><select name="status" aria-label="状态"><option value="">全部状态</option><option value="pending" ${selected(filters.status === 'pending')}>有待审候选</option>${Object.entries(STATES).map(([s, name]) => html`<option value="${s}" ${selected(filters.status === s)}>${name}</option>`)}</select></label>` : ''}
+      <div class="briefing-filter-actions"><button class="btn primary" type="submit">筛选</button><a class="btn" href="${base}">重置</a></div>
+    </div>
+    <details class="briefing-filter-more" ${more ? raw('open') : ''}><summary>更多条件${more ? `（已设 ${more} 项）` : ''}</summary>
+      <div class="briefing-filter-extra"><label>起始日<input type="date" name="dateFrom" value="${filters.dateFrom || ''}"></label><label>截止日<input type="date" name="dateTo" value="${filters.dateTo || ''}"></label><label>标签<input name="tag" value="${filters.tag || ''}" maxlength="24" placeholder="输入标签"></label></div>
+    </details>
   </form>`;
 }
 

@@ -28,6 +28,18 @@ test('简报列表转义元数据，分页保留全部筛选', () => {
   assert.match(page, /未经人工审核/);
 });
 
+test('简报筛选：关键词、来源、系列一行排开，日期与标签收进“更多条件”，已设置时默认展开', () => {
+  const folded = String(briefingsPage({ list: { items: [], page: 1, total: 0, limit: 20 }, feeds: [feed], filters: { q: 'AI' } }));
+  const main = folded.match(/<div class="briefing-filter-main">([\s\S]*?)<\/div>\s*<details/)[1];
+  for (const name of ['q', 'channel', 'feed']) assert.match(main, new RegExp(`name="${name}"`));
+  assert.ok(!main.includes('name="dateFrom"') && !main.includes('name="tag"'));
+  assert.match(folded, /<details class="briefing-filter-more" >\s*<summary>更多条件<\/summary>/);
+  for (const label of ['关键词', '简报来源', '系列']) assert.match(main, new RegExp(`aria-label="${label}"`));
+  const opened = String(briefingsPage({ list: { items: [], page: 1, total: 0, limit: 20 }, feeds: [feed], filters: { dateFrom: '2026-10-01', tag: 'AI' } }));
+  assert.match(opened, /<details class="briefing-filter-more" open>\s*<summary>更多条件（已设 2 项）<\/summary>/);
+  assert.match(opened, /name="dateFrom" value="2026-10-01"/);
+});
+
 test('公开简报使用有效版本审核标记，来源外链安全，候选及运行编号不公开', () => {
   const b = { ...briefing, reviewed_at: null, published_at: '2026-10-12T11:00:00Z', received_at: '2026-10-13T12:00:00Z', current_version: { ...version, generated_at: '2026-10-12T08:00:00Z', received_at: '2026-10-12T09:00:00Z', reviewed_at: '2026-10-12T10:00:00Z', run_id: 'private-run-id', sources: [{ title: '<source>', url: 'https://example.com/?x=1&y=2' }, { title: '无效链接', url: 'javascript:alert(1)' }] }, pending: { title: '未发布候选标题', markdown: '候选秘密正文' } };
   const page = String(briefingPage({ briefing: b }));

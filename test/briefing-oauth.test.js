@@ -398,6 +398,18 @@ test('grant history explains revocation in Chinese and safely handles unknown re
   }
 });
 
+test('revoked grants are folded by default while active grants stay visible',async t=>{
+  const {app,oauth,db}=await routeApp(t),original=authorized(oauth);
+  const active=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  assert.ok(active.body.includes(`/admin/oauth/grants/${original.approved.grantId}/revoke`));assert.ok(!active.body.includes('已吊销的授权'));
+  db.run('UPDATE briefing_oauth_grants SET revoked_at=:at,revoke_reason=:reason WHERE grant_id=:id',{at:1,reason:'administrator_revocation',id:original.approved.grantId});
+  const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  assert.match(page.body,/当前没有有效授权/);
+  const folded=page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/);
+  assert.ok(folded,'吊销记录应位于默认折叠的 details 中');assert.match(folded[0],/<summary>已吊销的授权（1）<\/summary>/);
+  assert.ok(folded[1].includes(original.approved.grantId));assert.ok(!folded[0].startsWith('<details class="fold oauth-revoked" open'));
+});
+
 test('OAuth metadata has independent shared per-IP and global bounded throttles',async t=>{
   const {app}=await routeApp(t);
   const paths=['/.well-known/oauth-authorization-server','/.well-known/oauth-protected-resource/mcp/briefings'];
