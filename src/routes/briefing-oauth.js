@@ -1,6 +1,7 @@
 import { BriefingOAuthError } from '../services/briefing-oauth.js';
 import { html } from '../lib/html.js';
-import { layout } from '../views/layout.js';
+import { adminLayout } from '../views/admin.js';
+import { briefingOAuthConnectionsBody, briefingOAuthConsentBody } from '../views/briefing-oauth.js';
 import { createThrottle, clientKey } from '../lib/auth.js';
 
 const MACHINE_CONFIG = { briefingMachine: true, briefingOAuth: true };
@@ -8,11 +9,11 @@ const CONSENT_CONFIG = { briefingOAuthConsent: true };
 const array = (value) => value === undefined ? [] : Array.isArray(value) ? value : [value];
 const errorJson = (error) => ({ error: error.error || 'server_error', error_description: error instanceof BriefingOAuthError ? error.message : 'OAuth request could not be processed' });
 
-// OAuth is deliberately outside the report API and administrator authentication plugins.
+// OAuth 机器入口独立于报告 API 与后台认证插件。
 export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
   if (!oauth?.enabled) return;
   app.register(async (machine) => {
-    // Parser, MIME and authentication-method failures happen before service-level validation.
+    // 解析、媒体类型与认证方法错误发生在服务校验之前。
     const malformedGlobal = createThrottle({ max: 300, maxKeys: 1 });
     const malformedIp = createThrottle({ max: 60, maxKeys: 1024 });
     const metadataGlobal = createThrottle({ max: 300, maxKeys: 1 });
@@ -74,7 +75,7 @@ export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
   });
 }
 
-// Must be registered inside app.js's existing administrator/CSRF plugin.
+// 必须注册在已有的后台认证和 CSRF 插件内。
 export function registerBriefingOAuthAdmin(admin, {
   oauth, briefings, ctx = () => ({}), sendHtml = (reply, value, status = 200) => reply.code(status).type('text/html; charset=utf-8').send(String(value)),
   totpSecret = () => '', checkTotp = () => false,
@@ -83,29 +84,18 @@ export function registerBriefingOAuthAdmin(admin, {
   const headers = (reply) => reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'no-referrer');
   const page = (req, reply, title, body, status = 200) => {
     headers(reply);
-    return sendHtml(reply, layout({ ...ctx(req, reply), title, noindex: true, body: html`<main class="container"><h1>${title}</h1>${body}<p><a href="/admin/briefings">返回简报管理</a></p></main>` }), status);
+    return sendHtml(reply, adminLayout({ ...ctx(req, reply), title, nav: 'briefings', csrf: req.admin.csrf,
+      body: html`<div class="page-head"><div><h1>${title}</h1><p>管理 ChatGPT 的简报连接与授权。</p></div><a class="btn" href="/admin/briefings">返回简报管理</a></div><div class="oauth-admin">${body}</div>` }), status);
   };
-  function csrf(req) { return html`<input type="hidden" name="_csrf" value="${req.admin.csrf}">`; }
   function consentPage(req, reply, item, message = '', status = 200) {
     const available = (briefings?.listFeeds?.() || []).filter((feed) => feed.channel_key === 'chatgpt' && feed.enabled);
-    return page(req, reply, 'ChatGPT 简报授权确认', html`
-      ${message ? html`<p role="alert">${message}</p>` : ''}
-      <p>客户端自报名称：${item.clientName}（名称不能证明官方身份）</p>
-      <p>回调域名：${new URL(item.redirectUri).hostname}</p><p>目标资源：${item.resource}</p>
-      <p>请求权限：${item.scopes.join(' ')}</p>
-      <form method="post" action="/admin/oauth/consent/${item.id}">
-        ${csrf(req)}<input type="hidden" name="channel_key" value="chatgpt">
-        <fieldset><legend>允许提交或查看的系列</legend>${available.map((feed) => html`<label><input type="checkbox" name="feed_ids" value="${feed.feed_id || feed.id}"> ${feed.name || feed.display_name || feed.feed_id || feed.id}</label>`)}</fieldset>
-        <fieldset><legend>业务权限</legend>${item.scopes.filter((scope) => scope !== 'offline_access').map((scope) => html`<label><input type="checkbox" name="scopes" value="${scope}" checked> ${scope}</label>`)}</fieldset>
-        ${item.scopes.includes('offline_access') ? html`<label><input type="checkbox" name="offline_access" value="1" checked> 允许离线刷新（闲置30天、首次授权起最长90天）</label>` : html`<p>此次未请求离线权限，不签发刷新令牌。</p>`}
-        <p>批准必须已配置两步验证，并使用本次TOTP验证码。已用于登录的验证码不能重复使用，必要时等待下一验证码。</p>
-        <label>本次验证码 <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label>
-        <button name="decision" value="approve">批准所选权限</button><button name="decision" value="deny">拒绝</button>
-      </form>`, status);
+    return page(req, reply, 'ChatGPT 简报授权确认', briefingOAuthConsentBody({
+      item, available, message, totpEnabled: Boolean(totpSecret()), csrf: req.admin.csrf,
+    }), status);
   }
   admin.get('/admin/oauth/consent/:id', { config: CONSENT_CONFIG }, (req, reply) => {
     try { return consentPage(req, reply, oauth.requestForSession(req.params.id, req.admin.sid)); }
-    catch (error) { return page(req, reply, '授权请求无效', html`<p>${error instanceof BriefingOAuthError ? error.message : '授权请求无法处理'}</p>`, error.status || 500); }
+    catch (error) { return page(req, reply, '授权请求无效', html`<section class="panel"><p class="flash error" role="alert">${error instanceof BriefingOAuthError ? error.message : '授权请求无法处理'}</p></section>`, error.status || 500); }
   });
   admin.post('/admin/oauth/consent/:id', { bodyLimit: 16384, config: CONSENT_CONFIG }, (req, reply) => {
     headers(reply);
@@ -120,22 +110,13 @@ export function registerBriefingOAuthAdmin(admin, {
       return reply.code(303).redirect(result.redirect);
     } catch (error) {
       const message = error instanceof BriefingOAuthError ? error.message : '授权请求无法处理';
-      return item ? consentPage(req, reply, item, message, error.status || 500) : page(req, reply, '授权请求无效', html`<p>${message}</p>`, error.status || 500);
+      return item ? consentPage(req, reply, item, message, error.status || 500) : page(req, reply, '授权请求无效', html`<section class="panel"><p class="flash error" role="alert">${message}</p></section>`, error.status || 500);
     }
   });
-  admin.get('/admin/oauth', (req, reply) => {
-    const state = oauth.listConnections();
-    return page(req, reply, '简报 OAuth 连接', html`
-      <p>唯一MCP地址：<code>${oauth.resource || '未启用：需要可信HTTPS PUBLIC_URL'}</code></p>
-      <p>注册窗口：${state.registration.open ? '已开启，15分钟后自动关闭' : '已关闭'}</p>
-      <form method="post" action="/admin/oauth/registration">${csrf(req)}<button name="action" value="open">开启15分钟注册窗口</button><button name="action" value="close">关闭注册窗口</button><button name="action" value="cleanup">清理一小时前从未授权的客户端</button></form>
-      <p>首次连接：配置HTTPS与TOTP → 开注册窗口 → 在ChatGPT创建连接器 → 批准授权 → 手动验证回执。授权链到期或吊销后，沿用原client_id重新授权，无需重开注册窗口。</p>
-      <h2>客户端</h2>${state.clients.map((client) => html`<article><p>${client.client_name} <code>${client.client_id}</code>；${client.first_authorized_at === null ? '从未授权' : '曾成功授权'}；${client.disabled_at === null ? '启用' : '停用'}</p>
-        <form method="post" action="/admin/oauth/clients/${client.client_id}/${client.disabled_at === null ? 'disable' : 'enable'}">${csrf(req)}<button>${client.disabled_at === null ? '停用并吊销授权' : '恢复客户端（仍需重新授权）'}</button></form>
-        <form method="post" action="/admin/oauth/clients/${client.client_id}/delete">${csrf(req)}<p>永久删除会吊销授权。ChatGPT可能缓存旧client_id；需先开注册窗口，再在ChatGPT删除并重建连接器。</p><label><input type="checkbox" name="confirm" value="delete" required> 确认永久删除</label><button>删除客户端</button></form></article>`)}
-      <h2>授权链</h2>${state.grants.map((grant) => html`<article><p><code>${grant.grant_id}</code>；${grant.scope}；${grant.revoked_at !== null ? `已吊销：${grant.revoke_reason}` : `最长有效至${new Date(grant.absolute_expires_at).toISOString()}`}；${Object.values(JSON.parse(grant.reminders)).some((item) => item.failedAt) ? '通知发送失败，将重试' : ''}</p><form method="post" action="/admin/oauth/grants/${grant.grant_id}/revoke">${csrf(req)}<button>吊销授权（保留client_id以便重新授权）</button></form></article>`)}
-      <p>刷新令牌轮换采用严格重放吊销。并发重试或响应丢失可能需要重新授权。请在绝对到期前按提醒重新授权。</p>`);
-  });
+  admin.get('/admin/oauth', (req, reply) => page(req, reply, '简报 OAuth 连接', briefingOAuthConnectionsBody({
+    enabled: oauth.enabled, resource: oauth.resource, issuer: oauth.issuer, state: oauth.listConnections(),
+    totpEnabled: Boolean(totpSecret()), csrf: req.admin.csrf,
+  })));
   admin.post('/admin/oauth/registration', (req, reply) => {
     if (req.body.action === 'open') oauth.openRegistration(req.admin.user);
     else if (req.body.action === 'close') oauth.closeRegistration(req.admin.user);

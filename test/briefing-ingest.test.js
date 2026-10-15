@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import packageInfo from '../package.json' with { type: 'json' };
 import Fastify from 'fastify';
 import { createHash } from 'node:crypto';
 import { openDb } from '../src/db.js';
@@ -123,6 +124,7 @@ test('MCP 2025-11-25 supports JSON initialize, bodyless initialized, list and ca
   const initialization = await f.rpc('initialize', initialized, { version: legacy, headers: { 'mcp-protocol-version': undefined } });
   assert.equal(initialization.statusCode, 200, initialization.body);
   assert.equal(initialization.json().result.protocolVersion, legacy);
+  assert.equal(initialization.json().result.serverInfo.version, packageInfo.version);
   assert.deepEqual(initialization.json().result.capabilities, { tools: {} });
   assert.equal(initialization.headers['mcp-session-id'], undefined);
   assert.match(initialization.headers['content-type'], /^application\/json/);
@@ -148,6 +150,7 @@ test('MCP 2026-07-28 discovery, list and calls carry complete results and only t
   assert.deepEqual(discovery.json().result.supportedVersions, [modern], 'SDK discovery advertises modern versions; legacy negotiation uses initialize');
   assert.deepEqual(discovery.json().result.capabilities, { tools: {} });
   assert.equal(discovery.json().result._meta['io.modelcontextprotocol/serverInfo'].name, 'ai-sota-briefings');
+  assert.equal(discovery.json().result._meta['io.modelcontextprotocol/serverInfo'].version, packageInfo.version);
   const list = await f.rpc('tools/list');
   assert.equal(list.json().result.tools.length, 2);
   assert.equal(list.json().result.tools[0].annotations.readOnlyHint, false);

@@ -4,6 +4,7 @@ import { Server, createMcpHandler, WebStandardStreamableHTTPServerTransport } fr
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { BriefingError } from '../services/briefings.js';
 import { BriefingOAuthError } from '../services/briefing-oauth.js';
+import packageInfo from '../../package.json' with { type: 'json' };
 
 export const BRIEFING_BODY_LIMIT = 2 * 1024 * 1024;
 export const BRIEFING_PROTOCOL_VERSIONS = ['2026-07-28', '2025-11-25'];
@@ -14,7 +15,7 @@ const HTTP_PATH = '/briefings-api/v1/briefings';
 const MACHINE_CONFIG = { briefingMachine: true, briefingIngest: true };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const own = (value, key) => Object.hasOwn(value, key);
-const serverInfo = { name: 'ai-sota-briefings', version: '1.18.0' };
+const serverInfo = { name: 'ai-sota-briefings', version: packageInfo.version };
 const scopes = { submit_tech_briefing: 'briefings:submit', get_briefing_submission_status: 'briefings:read-own' };
 const str = maxLength => ({ type: 'string', maxLength });
 const dateSchema = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
