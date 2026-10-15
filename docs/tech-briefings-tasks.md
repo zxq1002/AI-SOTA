@@ -1,6 +1,6 @@
 # 科技资讯简报实施与验收
 
-> 版本 v1.19.2 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.20.0 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 实施依据：科技资讯简报设计 v1.4（2026-10-13），初始代码基线 main `659c61a`（v1.14.2）；2026-10-14 已变基到 `87a6a0c`（v1.17.0），简报候选版本调整为 v1.18.0，功能分支 `feature/tech-briefings-v1.18`。本模块独立于报告与讨论执行器；合格机器新槽首稿可按系列策略自动发布，其他输入待审，新增系列默认人工审核。
 
@@ -229,3 +229,13 @@ v1.19.1 部署后的联调依次暴露两个问题：
 - **授权确认页“来源校验失败”**：关闭后注册成功，但在确认页批准时被拒。全局 onSend 对确认页设置 `Referrer-Policy: no-referrer`，按 Fetch 规范浏览器提交该页表单时 `Origin` 为 `null`，后台同源校验拒绝；其他后台页面被统一设为 `strict-origin-when-cross-origin`，因此回调配置、注册窗口等操作正常。原测试使用注入请求，不带浏览器 Origin，未能发现。无头 Chrome 实测：`no-referrer` 页面提交 `Origin=null`，`same-origin` 与 `strict-origin-when-cross-origin` 提交本站 Origin。
 
 确认页及后台 OAuth 页面改为 `same-origin`，跳回客户端回调时仍不发送 Referer，避免泄露确认页地址；OAuth 协议端点保持 `no-referrer`，同源校验不放宽。回归测试断言确认页策略为 `same-origin`、`Origin: null` 仍被拒绝、本站 Origin 可进入 TOTP 校验。按 PR #12 审查建议，Bot Fight Mode 的现象、确认方法、不可跳过的限制与替代方案已写入部署文档的 Cloudflare 代理说明，简报说明的 OAuth 章节加了指引。
+
+## 19. MCP 列出已授权系列（v1.20.0，2026-10-15）
+
+ChatGPT 授权打通后，提交工具要求 `feed_id`，但智能体只能从管理员处得知该 ID。新增只读工具 `list_authorized_feeds`：
+
+- 权限：具备 `briefings:submit` 或 `briefings:read-own` 任一即可；OAuth 仍在调用前复核令牌、授权和资源。只读凭据可列出，但 `accepts_submissions` 为 false。
+- 内容：凭据授权且属于同一来源的系列，返回 `feed_id`、名称、来源名称、系列允许的推送方式和 `accepts_submissions`（系列开启推送、允许当前协议且凭据有提交权限）；另返回当前北京时间业务日 `current_brief_date`，与提交接收的前后一天窗口一致。路由层按字段白名单输出，不含发布策略、计数、其他来源或未授权系列。
+- 调用：无参数，允许省略 `arguments`；带任何参数返回 `invalid_params`。新旧两版 MCP 协议一致；服务说明提示先调用该工具。HTTP 接口暂不增加对应端点。
+- 测试：固定令牌在两版协议下的清单内容与字段白名单、停用及仅 HTTP 系列的提交标记、省略与多余参数、只读固定令牌和只读 OAuth 授权、吊销后拒绝；工具数量与注解断言同步更新。
+

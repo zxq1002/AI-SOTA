@@ -151,7 +151,7 @@ test('MCP 2025-11-25 supports JSON initialize, bodyless initialized, list and ca
   const list = await f.rpc('tools/list', {}, { version: legacy });
   assert.equal(list.statusCode, 200);
   assert.equal(list.json().result.resultType, undefined);
-  assert.deepEqual(list.json().result.tools.map(tool => tool.name), ['submit_tech_briefing', 'get_briefing_submission_status']);
+  assert.deepEqual(list.json().result.tools.map(tool => tool.name), ['submit_tech_briefing', 'get_briefing_submission_status', 'list_authorized_feeds']);
   const called = await f.rpc('tools/call', { name: 'submit_tech_briefing', arguments: f.payload() }, { version: legacy });
   assert.equal(called.statusCode, 200, called.body);
   assert.equal(called.json().result.structuredContent.submission_status, 'adopted');
@@ -159,7 +159,7 @@ test('MCP 2025-11-25 supports JSON initialize, bodyless initialized, list and ca
   assert.match(called.headers['content-type'], /^application\/json/);
 });
 
-test('MCP 2026-07-28 discovery, list and calls carry complete results and only two appropriately annotated tools', async t => {
+test('MCP 2026-07-28 discovery, list and calls carry complete results and only three appropriately annotated tools', async t => {
   const f = await fixture(t);
   const discovery = await f.rpc('server/discover');
   assert.equal(discovery.statusCode, 200, discovery.body);
@@ -169,9 +169,10 @@ test('MCP 2026-07-28 discovery, list and calls carry complete results and only t
   assert.equal(discovery.json().result._meta['io.modelcontextprotocol/serverInfo'].name, 'ai-sota-briefings');
   assert.equal(discovery.json().result._meta['io.modelcontextprotocol/serverInfo'].version, packageInfo.version);
   const list = await f.rpc('tools/list');
-  assert.equal(list.json().result.tools.length, 2);
+  assert.equal(list.json().result.tools.length, 3);
   assert.equal(list.json().result.tools[0].annotations.readOnlyHint, false);
   assert.equal(list.json().result.tools[1].annotations.readOnlyHint, true);
+  assert.equal(list.json().result.tools[2].annotations.readOnlyHint, true);
   const call = await f.rpc('tools/call', { name: 'submit_tech_briefing', arguments: f.payload() });
   assert.equal(call.statusCode, 200, call.body);
   assert.equal(call.json().result.resultType, 'complete');
@@ -307,7 +308,10 @@ test('OAuth access is MCP-only, refresh rotation keeps grant quotas and insuffic
   assert.match(denied.headers['www-authenticate'], /error="insufficient_scope"/);
   assert.match(denied.headers['www-authenticate'], /scope="briefings:submit"/);
   assert.match(denied.headers['www-authenticate'], /resource_metadata="https:\/\/briefings.test\/\.well-known\/oauth-protected-resource\/mcp\/briefings"/);
-  assert.equal((await f.rpc('tools/list', {}, { headers: bearer })).statusCode, 200);
+  // 只读授权也能列出系列，但不能提交（同时占用本连接每分钟 2 次额度中的 1 次）。
+  const readOnlyList = await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: {} }, { headers: bearer });
+  assert.equal(readOnlyList.statusCode, 200, readOnlyList.body);
+  assert.deepEqual(readOnlyList.json().result.structuredContent.feeds.map(item => [item.feed_id, item.accepts_submissions]), [[feed.id, false]]);
   const refreshed = f.oauth.token({ grant_type: 'refresh_token', client_id: client.client_id, resource: f.oauth.resource, refresh_token: tokens.refresh_token });
   const sharedLimit = await f.rpc('tools/list', {}, { headers: { authorization: `Bearer ${refreshed.access_token}` } });
   assert.equal(sharedLimit.statusCode, 429, 'rotating access does not reset grant request quotas');
@@ -325,3 +329,43 @@ test('Unexpected service errors do not echo or log tokens, payloads, scanner fra
   for (const value of [secret, f.token.token, 'query-state-secret', 'internal-run-secret']) assert.equal(rendered.includes(value), false, value);
   assert.equal(f.logs.length, 1);
 });
+
+test('list_authorized_feeds 返回凭据授权的系列与当前业务日，按系列状态、协议和权限标记可否提交', async t => {
+  const f = await fixture(t);
+  const paused = f.briefings.createFeed({ channel_key: 'muse', name: '周报', enabled: false }, 'admin');
+  const httpOnly = f.briefings.createFeed({ channel_key: 'muse', name: 'HTTP 日报', transports: ['http'] }, 'admin');
+  const other = f.briefings.createFeed({ channel_key: 'claude', name: '其他来源' }, 'admin');
+  const token = f.briefings.createToken({ name: 'list', channel_key: 'muse', feed_ids: [f.feed.id, paused.id, httpOnly.id], scopes: ['briefings:submit', 'briefings:read-own'], transports: ['mcp', 'http'] }, 'admin');
+  const headers = { authorization: `Bearer ${token.token}` };
+  for (const version of [modern, legacy]) {
+    const response = await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: {} }, { version, headers });
+    assert.equal(response.statusCode, 200, response.body);
+    const result = response.json().result;
+    assert.equal(result.isError, false);
+    assert.equal(result.structuredContent.current_brief_date, '2026-10-13');
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+    assert.deepEqual(result.structuredContent.feeds, [
+      { feed_id: f.feed.id, name: '日报', source: 'Muse', transports: ['mcp', 'http'], accepts_submissions: true },
+      { feed_id: paused.id, name: '周报', source: 'Muse', transports: ['mcp', 'http'], accepts_submissions: false },
+      { feed_id: httpOnly.id, name: 'HTTP 日报', source: 'Muse', transports: ['http'], accepts_submissions: false },
+    ]);
+    assert.ok(!response.body.includes(other.id), '不列出其他来源或未授权系列');
+    for (const key of ['publish_policy', 'enabled', 'auto_published_count', 'pending_count', 'policy_revision']) assert.ok(!response.body.includes(`"${key}"`), key);
+  }
+  // MCP 允许省略无参数工具的 arguments；多余参数被拒绝。
+  const omitted = await f.rpc('tools/call', { name: 'list_authorized_feeds' }, { headers });
+  assert.equal(omitted.statusCode, 200, omitted.body);
+  assert.equal(omitted.json().result.structuredContent.feeds.length, 3);
+  const extra = await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: { feed_id: other.id } }, { headers });
+  assert.equal(extra.statusCode, 400);
+  assert.equal(extra.json().error.code, -32602);
+  // 只读固定令牌可以列出，但不可提交。
+  const readOnly = f.briefings.createToken({ name: 'read', channel_key: 'muse', feed_ids: [f.feed.id], scopes: ['briefings:read-own'], transports: ['mcp'] }, 'admin');
+  const listed = await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: {} }, { headers: { authorization: `Bearer ${readOnly.token}` } });
+  assert.equal(listed.statusCode, 200, listed.body);
+  assert.equal(listed.json().result.structuredContent.feeds[0].accepts_submissions, false);
+  // 吊销后不可再列出。
+  f.briefings.revokeToken(token.id, 'admin');
+  assert.equal((await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: {} }, { headers })).statusCode, 401);
+});
+

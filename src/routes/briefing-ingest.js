@@ -16,7 +16,9 @@ const MACHINE_CONFIG = { briefingMachine: true, briefingIngest: true };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const own = (value, key) => Object.hasOwn(value, key);
 const serverInfo = { name: 'ai-sota-briefings', version: packageInfo.version };
-const scopes = { submit_tech_briefing: 'briefings:submit', get_briefing_submission_status: 'briefings:read-own' };
+// null 表示具备任一业务权限即可调用。
+const scopes = { submit_tech_briefing: 'briefings:submit', get_briefing_submission_status: 'briefings:read-own', list_authorized_feeds: null };
+const BUSINESS_SCOPES = ['briefings:submit', 'briefings:read-own'];
 const str = maxLength => ({ type: 'string', maxLength });
 const dateSchema = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
 const identityProperties = { feed_id: str(128), brief_date: dateSchema };
@@ -41,9 +43,19 @@ const outputProperties = {
 };
 const failureSchema = { type: 'object', additionalProperties: false, required: ['ok', 'error'], properties: { ok: { const: false }, error: { type: 'object', additionalProperties: false, required: ['code', 'message'], properties: { code: { type: 'string' }, message: { type: 'string' }, retry_after: { type: 'integer', minimum: 1 } } } } };
 const resultSchema = required => ({ anyOf: [{ type: 'object', additionalProperties: false, required, properties: outputProperties }, failureSchema] });
+const feedListSchema = {
+  anyOf: [{
+    type: 'object', additionalProperties: false, required: ['feeds', 'current_brief_date'],
+    properties: {
+      feeds: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['feed_id', 'name', 'source', 'transports', 'accepts_submissions'], properties: { feed_id: { type: 'string' }, name: { type: 'string' }, source: { type: 'string' }, transports: { type: 'array', items: { enum: ['mcp', 'http'] } }, accepts_submissions: { type: 'boolean' } } } },
+      current_brief_date: dateSchema,
+    },
+  }, failureSchema],
+};
 export const BRIEFING_TOOLS = [
   { name: 'submit_tech_briefing', title: '提交科技简报', description: 'Submit one briefing for an authorized series and date. Eligible first submissions may publish automatically; revisions require administrator review. Retry identical content to recover its own receipt.', inputSchema: submitSchema, outputSchema: resultSchema(['briefing_id', 'feed_id', 'brief_date', 'submission_status', 'briefing_status', 'duplicate']), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'get_briefing_submission_status', title: '查询简报日期槽', description: 'Read the current date-slot overview for an authorized series. This overview does not prove the disposition of a particular input; retry its identical submission for that receipt.', inputSchema: statusSchema, outputSchema: resultSchema(['briefing_id', 'feed_id', 'brief_date', 'briefing_status']), annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+  { name: 'list_authorized_feeds', title: '列出已授权系列', description: 'List the briefing series this credential may use, with the feed_id required by submit_tech_briefing and get_briefing_submission_status, plus current_brief_date: the current business date (Asia/Shanghai), which brief_date may differ from by at most one day. accepts_submissions is false when the series is paused, does not allow this transport, or the credential lacks submit permission.', inputSchema: { type: 'object', additionalProperties: false, properties: {} }, outputSchema: feedListSchema, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
 ];
 
 class TransportError extends Error {
@@ -125,6 +137,14 @@ function publicFailure(error) {
   return { status, code, message, retryAfter: error.retryAfter };
 }
 const safeOutputKeys = new Set(Object.keys(outputProperties));
+// 系列清单按字段白名单输出，服务层新增字段不会自动外露。
+function safeFeedList(value) {
+  if (!object(value) || !Array.isArray(value.feeds) || typeof value.current_brief_date !== 'string') fail(500, 'server_error', 'Invalid service response', -32603);
+  return {
+    feeds: value.feeds.map(feed => ({ feed_id: String(feed.feed_id), name: String(feed.name), source: String(feed.source), transports: Array.isArray(feed.transports) ? feed.transports.filter(item => item === 'mcp' || item === 'http') : [], accepts_submissions: feed.accepts_submissions === true })),
+    current_brief_date: value.current_brief_date,
+  };
+}
 function safeOutput(value) {
   if (!object(value)) fail(500, 'server_error', 'Invalid service response', -32603);
   return Object.fromEntries(Object.entries(value).filter(([key]) => safeOutputKeys.has(key)));
@@ -201,16 +221,17 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
     }
   }
   function checkScope(req, scope, feedId) {
-    req.briefingScope = scope;
-    if (!req.briefingIdentity.scopes?.includes(scope)) { const error = new TransportError(403, 'insufficient_scope', 'Required business permission is missing'); error.scope = scope; throw error; }
-    if (req.briefingIdentity.kind === 'oauth') oauth.revalidate(req.briefingIdentity, { transport: 'mcp', scope, feedId });
+    req.briefingScope = scope ?? undefined;
+    const granted = req.briefingIdentity.scopes || [];
+    if (scope ? !granted.includes(scope) : !BUSINESS_SCOPES.some(item => granted.includes(item))) { const error = new TransportError(403, 'insufficient_scope', 'Required business permission is missing'); error.scope = scope ?? scopes.get_briefing_submission_status; throw error; }
+    if (req.briefingIdentity.kind === 'oauth') oauth.revalidate(req.briefingIdentity, { transport: 'mcp', scope: scope ?? undefined, feedId });
   }
   async function sdkRequest(req, reply, version, signal) {
     let fatal, toolWork;
     const factory = () => {
       const server = new Server(serverInfo, {
         capabilities: { tools: {} }, supportedProtocolVersions: BRIEFING_PROTOCOL_VERSIONS,
-        instructions: 'Only authorized briefing submission and date-slot status tools. No subscriptions or sessions.',
+        instructions: 'Call list_authorized_feeds first to get the feed_id and current business date, then submit briefings or read date-slot status for authorized series only. No subscriptions or sessions.',
       });
       server.setRequestHandler('tools/list', () => ({ tools: BRIEFING_TOOLS }));
       server.setRequestHandler('tools/call', request => {
@@ -219,6 +240,7 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
           let value, isError = false;
           try {
             if (params.name === 'submit_tech_briefing') value = safeOutput(await briefings.submit(params.arguments, req.briefingIdentity, { transport: 'mcp', signal }));
+            else if (params.name === 'list_authorized_feeds') value = safeFeedList(await briefings.listAuthorizedFeeds(req.briefingIdentity));
             else {
               if (Object.keys(params.arguments).some(key => !['feed_id', 'brief_date'].includes(key)) || typeof params.arguments.feed_id !== 'string' || typeof params.arguments.brief_date !== 'string') throw new BriefingError('feed_id and brief_date are required strings');
               value = safeOutput(await briefings.getOwnStatus(params.arguments.feed_id, params.arguments.brief_date, req.briefingIdentity, { transport: 'mcp' }));
@@ -298,8 +320,11 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
       } else if (body.method === 'tools/list') {
         if (params.cursor !== undefined) fail(400, 'invalid_params', 'Pagination cursor is not supported', -32602);
       } else if (body.method === 'tools/call') {
-        if (typeof params.name !== 'string' || !own(scopes, params.name) || !object(params.arguments) || Object.keys(params).some(key => !['name', 'arguments', '_meta'].includes(key))) fail(400, 'invalid_params', 'Invalid tool call parameters or unknown tool', -32602);
-        checkScope(req, scopes[params.name], params.arguments.feed_id);
+        // 无参数工具允许省略 arguments（MCP 中该字段可选）。
+        const noArguments = params.name === 'list_authorized_feeds' && params.arguments === undefined;
+        if (typeof params.name !== 'string' || !own(scopes, params.name) || (!noArguments && !object(params.arguments)) || Object.keys(params).some(key => !['name', 'arguments', '_meta'].includes(key))) fail(400, 'invalid_params', 'Invalid tool call parameters or unknown tool', -32602);
+        if (params.name === 'list_authorized_feeds' && !noArguments && Object.keys(params.arguments).length) fail(400, 'invalid_params', 'list_authorized_feeds takes no arguments', -32602);
+        checkScope(req, scopes[params.name], params.arguments?.feed_id);
       } else if (!(body.method === 'server/discover' && version === MODERN)) {
         // 在 SDK 建立 SSE 交互前拒绝订阅请求。
         fail(404, 'method_not_found', 'Method not found', -32601);

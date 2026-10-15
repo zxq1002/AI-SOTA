@@ -611,6 +611,22 @@ export function createBriefingStore(
     }
     return identity;
   }
+  // 列出凭据可访问的系列，供机器客户端取得 feed_id；只含授权内、同来源的系列，不含计数或发布策略。
+  function listAuthorizedFeeds(identity) {
+    if (!identity || !Array.isArray(identity.feedIds)) fail('凭据无效或已失效', 401, 'invalid_token');
+    const canSubmit = Boolean(identity.scopes?.includes('briefings:submit'));
+    const feeds = identity.feedIds
+      .map(getFeed)
+      .filter((feed) => feed && feed.channel_key === identity.channelKey)
+      .map((feed) => ({
+        feed_id: feed.id,
+        name: feed.name,
+        source: feed.channel_name || feed.channel_key,
+        transports: feed.transports,
+        accepts_submissions: canSubmit && Boolean(feed.enabled) && feed.transports.includes(identity.transport),
+      }));
+    return { feeds, current_brief_date: businessDay(instant()) };
+  }
   function authenticate(token, transport = 'mcp') {
     if (typeof token !== 'string' || !token || token.length > 1024) fail('缺少有效凭据', 401, 'invalid_token');
     const identity = identityForHash(hash(token), transport);
@@ -1875,6 +1891,7 @@ export function createBriefingStore(
     listChannels,
     renameChannel,
     getFeed,
+    listAuthorizedFeeds,
     listFeeds,
     listPublicFeeds,
     createFeed,
