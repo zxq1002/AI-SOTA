@@ -457,7 +457,7 @@ test('consent HTML escapes client text, retains route-specific CSP on errors, re
   assert.ok(!page.body.includes('<img src=x'));
   assert.match(page.headers['content-security-policy'], /frame-ancestors 'none'/);
   assert.ok(!page.headers['content-security-policy'].includes('form-action'));
-  assert.equal(page.headers['referrer-policy'], 'no-referrer');
+  assert.equal(page.headers['referrer-policy'], 'same-origin');
   assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants').n, 0);
   assert.equal((await app.inject({ method: 'POST', url: item.consentPath, headers: adminHeaders, payload: 'code=' + 'z'.repeat(16385) })).statusCode, 413);
   const body = { decision: 'approve', channel_key: 'chatgpt', feed_ids: 'feed-chatgpt', scopes: 'briefings:submit', code: '123456', _csrf: 'csrf-test' };

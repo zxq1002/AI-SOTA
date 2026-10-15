@@ -105,7 +105,7 @@ test('下架使旧管理页面失效，再上架不能补造或抹掉当前版�
 });
 
 test('主应用授权确认CSP局部生效，缺TOTP不发写授权',async t=>{
-  const {app,db,get,post,csrf}=await fixture(t);
+  const {app,db,get,post,csrf,cookie}=await fixture(t);
   const feed=app.briefings.createFeed({name:'ChatGPT测试',channel_key:'chatgpt'},'admin');
   app.briefingOAuth.openRegistration('admin');
   const client=app.briefingOAuth.register({client_name:'ChatGPT测试',redirect_uris:['https://chatgpt.com/connector/oauth/module-test'],token_endpoint_auth_method:'none',grant_types:['authorization_code','refresh_token'],response_types:['code']},{ip:'192.0.2.1'});
@@ -114,11 +114,15 @@ test('主应用授权确认CSP局部生效，缺TOTP不发写授权',async t=>{
   const consent=await get(auth.consentPath);assert.equal(consent.statusCode,200,consent.body);
   assert.ok(!consent.headers['content-security-policy'].includes('form-action'));
   assert.match(consent.headers['content-security-policy'],/frame-ancestors 'none'/);
-  assert.equal(consent.headers['referrer-policy'],'no-referrer');assert.equal(consent.headers['cache-control'],'no-store');
+  assert.equal(consent.headers['referrer-policy'],'same-origin');assert.equal(consent.headers['cache-control'],'no-store');
   assert.match((await get('/admin/briefings')).headers['content-security-policy'],/form-action 'self'/);
   const denied=await post(auth.consentPath,{decision:'approve',channel_key:'chatgpt',feed_ids:feed.id,scopes:'briefings:submit',offline_access:'1',code:'000000'});
   assert.equal(denied.statusCode,403,denied.body);assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_codes').n,0);
   assert.ok(!denied.headers['content-security-policy'].includes('form-action'));
+  // 浏览器在 no-referrer 页面提交表单时发送 Origin: null；same-origin 页面发送本站 Origin，应能通过同源校验进入 TOTP 检查。
+  const viaBrowser=origin=>app.inject({method:'POST',url:auth.consentPath,headers:{...formHeaders,origin},cookies:{rs_sess:cookie},payload:new URLSearchParams({_csrf:csrf,decision:'approve',channel_key:'chatgpt',feed_ids:feed.id,scopes:'briefings:submit',code:'000000'}).toString()});
+  const nullOrigin=await viaBrowser('null');assert.equal(nullOrigin.statusCode,403);assert.equal(nullOrigin.body,'来源校验失败');
+  const siteOrigin=await viaBrowser('https://briefings.test');assert.equal(siteOrigin.statusCode,403);assert.notEqual(siteOrigin.body,'来源校验失败');assert.match(siteOrigin.body,/TOTP|验证码/);
 });
 
 test('普通发布API检查截断，简报无可信PUBLIC_URL时不回落Host',async t=>{

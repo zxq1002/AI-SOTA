@@ -166,7 +166,8 @@ export function registerBriefingOAuthAdmin(admin, {
   totpSecret = () => '', checkTotp = () => false,
 } = {}) {
   if (!oauth) return;
-  const headers = (reply) => reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'no-referrer');
+  // 后台 OAuth 页面不向其他站点发送 Referer，同时保留表单提交的真实 Origin。
+  const headers = (reply) => reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'same-origin');
   const page = (req, reply, title, body, status = 200) => {
     headers(reply);
     return sendHtml(reply, adminLayout({ ...ctx(req, reply), title, nav: 'briefings', csrf: req.admin.csrf,
