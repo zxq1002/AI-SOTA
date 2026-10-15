@@ -61,8 +61,8 @@ test('v10 升级保留来源键、系列与旧令牌，既有双入口由原凭�
   db = openDb(path);
   briefings = service(db);
   try {
-    assert.equal(db.getMeta('schema_version'), '12');
-    assert.equal(briefings.listChannels().length, 5);
+    assert.equal(db.getMeta('schema_version'), '13');
+    assert.equal(briefings.listChannels().length, 4);
     assert.deepEqual(briefings.getFeed(feed.id).transports, ['mcp', 'http']);
     assert.equal(briefings.getFeed(feed.id).channel_key, 'muse');
     assert.equal(briefings.get(first.briefing_id).current_version_id, version);
@@ -75,8 +75,58 @@ test('v10 升级保留来源键、系列与旧令牌，既有双入口由原凭�
     db.close();
   }
   db = openDb(path);
-  assert.equal(service(db).listChannels().length, 5);
+  assert.equal(service(db).listChannels().length, 4);
   db.close();
+});
+
+test('预置来源为 ChatGPT、Claude、Gemini、Muse，不含 Codex', (t) => {
+  const { briefings } = fixture(t);
+  assert.deepEqual(
+    briefings.listChannels().map((c) => [c.channel_key, c.name, c.builtin]),
+    [['chatgpt', 'ChatGPT', 1], ['claude', 'Claude', 1], ['gemini', 'Gemini', 1], ['muse', 'Muse', 1]],
+  );
+  // 原 Gemini Spark 的名称键已随改名更新，按新名称新增来源会复用预置来源
+  assert.equal(briefings.createFeed({ channel_name: ' GEMINI ', name: 'Gemini 日报', transports: ['mcp'] }).channel_key, 'gemini');
+});
+
+test('v12 升级：Gemini Spark 改名，未使用的 Codex 删除，已使用的 Codex 转为自定义来源', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'briefing-sources-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const legacy = (name, setup) => {
+    const path = join(dir, `${name}.sqlite`);
+    const db = openDb(path);
+    db.exec(`UPDATE briefing_channels SET name='Gemini Spark',name_key='gemini spark' WHERE channel_key='gemini';
+      INSERT INTO briefing_channels(channel_key,name,name_key,builtin,created_at,updated_at) VALUES('codex','Codex','codex',1,'2026-10-13T00:00:00.000Z','2026-10-13T00:00:00.000Z');`);
+    setup?.(db, service(db));
+    db.setMeta('schema_version', '12');
+    db.close();
+    const upgraded = openDb(path);
+    t.after(() => upgraded.close());
+    assert.equal(upgraded.getMeta('schema_version'), '13');
+    return { db: upgraded, briefings: service(upgraded) };
+  };
+  const unused = legacy('unused');
+  assert.deepEqual(unused.briefings.listChannels().map((c) => c.name), ['ChatGPT', 'Claude', 'Gemini', 'Muse']);
+  assert.equal(unused.briefings.channels().gemini, 'Gemini');
+
+  let feedId, token;
+  const used = legacy('used', (_db, briefings) => {
+    const feed = briefings.createFeed({ channel_key: 'codex', name: 'Codex 日报', transports: ['http'] });
+    feedId = feed.id;
+    token = credential(briefings, feed, ['http']).token;
+  });
+  const codex = used.db.get("SELECT * FROM briefing_channels WHERE channel_key='codex'");
+  assert.equal(codex.name, 'Codex');
+  assert.equal(codex.builtin, 0);
+  assert.equal(used.briefings.getFeed(feedId).channel_name, 'Codex');
+  assert.equal(used.briefings.submit(input(used.briefings.getFeed(feedId)), used.briefings.authenticate(token, 'http'), { transport: 'http' }).feed_id, feedId);
+  used.briefings.renameChannel('codex', 'Codex 云端');
+  assert.equal(used.briefings.channels().codex, 'Codex 云端');
+
+  // 已有同名自定义来源 Gemini 时不改预置名称，避免名称键冲突
+  const conflict = legacy('conflict', (db) => db.exec("INSERT INTO briefing_channels(channel_key,name,name_key,created_at,updated_at) VALUES('bc_gemini','Gemini','gemini','2026-10-13T00:00:00.000Z','2026-10-13T00:00:00.000Z');"));
+  assert.equal(conflict.briefings.channels().gemini, 'Gemini Spark');
+  assert.equal(conflict.briefings.channels().bc_gemini, 'Gemini');
 });
 
 test('自定义来源持久化、名称规范化去重，改名保留凭据归属和已有版本', (t) => {
@@ -91,7 +141,7 @@ test('自定义来源持久化、名称规范化去重，改名保留凭据归�
   assert.match(feed.channel_key, /^bc_/);
   const another = briefings.createFeed({ channel_name: 'my agent', name: '另一个任务', transports: ['mcp'] });
   assert.equal(another.channel_key, feed.channel_key);
-  assert.equal(briefings.listChannels().length, 6);
+  assert.equal(briefings.listChannels().length, 5);
   assert.equal(another.publish_policy, 'manual_review');
   const token = credential(briefings, feed, ['http']);
   const received = briefings.submit(input(feed), briefings.authenticate(token.token, 'http'), { transport: 'http' });
@@ -121,7 +171,7 @@ test('新增来源与系列事务原子化，非法协议或字段不会留下�
   for (const channel_name of ['', '字'.repeat(81), 'bad\0name'])
     assert.throws(() => briefings.createFeed({ channel_name, name: '任务', transports: ['mcp'] }));
   assert.throws(() => briefings.createFeed({ channel_key: 'claude', channel_name: '冲突', name: '任务' }));
-  assert.equal(briefings.listChannels().length, 5);
+  assert.equal(briefings.listChannels().length, 4);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_feeds').n, 0);
   assert.equal(db.get("SELECT COUNT(*) AS n FROM audit WHERE action='briefing.source_create'").n, 0);
 });

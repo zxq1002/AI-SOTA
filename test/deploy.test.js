@@ -214,7 +214,7 @@ rsh() {
     *) echo "" ;;
   esac
 }
-get_db_schema_version() { echo "12"; }
+get_db_schema_version() { echo "13"; }
 get_image_max_schema() { echo "10"; }
 confirm() { return 0; }
 step() { :; }
@@ -224,7 +224,7 @@ ${fn}
 cmd_rollback`;
     const r = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
     assert.equal(r.status, 1);
-    assert.match(r.stderr, /当前数据库版本为 v12，而回滚目标版本 v1.18.0 仅支持到 v10/);
+    assert.match(r.stderr, /当前数据库版本为 v13，而回滚目标版本 v1.18.0 仅支持到 v10/);
     assert.match(r.stderr, /跨数据库迁移的回滚必须恢复升级前备份/);
     assert.match(r.stdout, /site-20261015-120000\.db/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -236,7 +236,7 @@ test('deploy.sh 中的 get_db_schema_version 能正确从真实数据库读取 s
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const db = openDb(dbFile);
-  assert.equal(db.getMeta('schema_version'), '12');
+  assert.equal(db.getMeta('schema_version'), '13');
   db.close();
 
   const src = readFileSync('deploy/deploy.sh', 'utf8');
@@ -247,7 +247,7 @@ test('deploy.sh 中的 get_db_schema_version 能正确从真实数据库读取 s
 
   const r = spawnSync(process.execPath, ['-e', nodeScript], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '12');
+  assert.equal(r.stdout.trim(), '13');
 });
 
 test('cmd_rollback 在版本无法确认时主动停止回滚', () => {
