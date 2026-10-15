@@ -16,6 +16,8 @@ const briefing = { id: 'brief-test', slug: '中文 简报', feed_id: feed.id, fe
 test('简报列表转义元数据，分页保留全部筛选', () => {
   const filters = { channel: 'chatgpt', feed: feed.id, dateFrom: '2026-10-01', dateTo: '2026-10-13', tag: '研发 & AI', q: '<query>', page: 2 };
   const page = String(briefingsPage({ list: { items: [briefing], page: 2, total: 41, limit: 20 }, feeds: [feed], filters }));
+  assert.match(page, /<meta name="description" content="各 AI 智能体生成的每日科技资讯简报。">/);
+  assert.match(page, /<meta property="og:description" content="各 AI 智能体生成的每日科技资讯简报。">/);
   assert.match(page, /&lt;标题&gt;/);
   assert.match(page, /每日 &lt;速览&gt;/);
   assert.match(page, /value="&lt;query&gt;"/);

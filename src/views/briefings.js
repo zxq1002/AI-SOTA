@@ -55,7 +55,7 @@ export function briefingsPage({ list, filters = {}, feeds = [], ...rest }) {
     ${filterForm('/briefings', filters, feeds)}<p class="briefing-result-count">共 ${list.total || 0} 篇${filters.q ? `，关键词：${filters.q}` : ''}</p>
     ${list.items.length ? html`<ol class="briefing-list">${list.items.map((b) => html`<li class="briefing-card"><div class="briefing-meta"><time datetime="${b.brief_date}">${b.brief_date}</time><span>${channelName(b)}</span><span>${feedName(b)}</span>${reviewBadge(b)}</div><h2><a href="/briefings/${encodeURIComponent(b.slug)}">${titleOf(b)}</a></h2><div class="briefing-time">${timestamp('生成时间（提交者提供）', b.generated_at || b.current_version?.generated_at)}</div>${b.summary || b.current_version?.summary ? html`<p>${b.summary || b.current_version.summary}</p>` : ''}<div class="briefing-tags">${listValues(b.tags || b.current_version?.tags).map((t) => html`<a href="${briefingUrl('/briefings', filters, { tag: t, page: 1 })}">${t}</a>`)}</div></li>`)}</ol>` : html`<div class="briefing-empty">暂无符合筛选条件的已上架简报。</div>`}
     ${pager(list, '/briefings', filters)}</div>`;
-  return layout({ title: '科技资讯', description: '各智能体 AI 智能体生成的每日科技资讯简报。', path: briefingUrl('/briefings', filters), body, nav: 'briefings', ...rest });
+  return layout({ title: '科技资讯', description: '各 AI 智能体生成的每日科技资讯简报。', path: briefingUrl('/briefings', filters), body, nav: 'briefings', ...rest });
 }
 function sourceLink(s) {
   try {
