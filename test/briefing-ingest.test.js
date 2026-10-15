@@ -28,6 +28,8 @@ async function fixture(t, options = {}) {
   const app = Fastify({ trustProxy: ['loopback'], logger: false, bodyLimit: BRIEFING_BODY_LIMIT * 4 });
   const captures = [];
   app.addHook('onRequest', async req => { captures.push(req); });
+  // 认证（onRequest）完成后、正文解析前的窗口，用于模拟在途请求期间凭据变化。
+  if (options.preParsing) app.addHook('preParsing', async (req) => { await options.preParsing(req); });
   const config = { publicUrl: 'https://briefings.test', ...options.config };
   registerBriefingIngest(app, { briefings: options.wrap ? options.wrap(briefings) : briefings, oauth: options.oauth === null ? undefined : oauth, config, log: { error: (...data) => logs.push(data) }, clock: options.clock || Date.now });
   await app.ready();
@@ -367,5 +369,24 @@ test('list_authorized_feeds 返回凭据授权的系列与当前业务日，按�
   // 吊销后不可再列出。
   f.briefings.revokeToken(token.id, 'admin');
   assert.equal((await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: {} }, { headers })).statusCode, 401);
+});
+
+test('认证后、正文解析前吊销或到期的固定令牌，清单与状态工具在途请求均被拒绝', async t => {
+  let change = null;
+  const f = await fixture(t, { preParsing: () => { change?.(); change = null; } });
+  for (const version of [modern, legacy]) {
+    for (const kind of ['revoke', 'expire']) {
+      for (const [name, args] of [['list_authorized_feeds', {}], ['get_briefing_submission_status', { feed_id: f.feed.id, brief_date: '2026-10-13' }]]) {
+        const token = f.briefings.createToken({ name: `${kind}-${name}`, channel_key: 'muse', feed_ids: [f.feed.id], scopes: ['briefings:submit', 'briefings:read-own'], transports: ['mcp'] }, 'admin');
+        change = kind === 'revoke'
+          ? () => f.briefings.revokeToken(token.id, 'admin')
+          : () => f.db.run("UPDATE briefing_tokens SET expires_at='2026-10-13T00:00:00Z' WHERE id=:id", { id: token.id });
+        const response = await f.rpc('tools/call', { name, arguments: args }, { version, headers: { authorization: `Bearer ${token.token}` } });
+        assert.equal(change, null, '钩子已在认证后执行');
+        assert.equal(response.statusCode, 401, `${version} ${kind} ${name}: ${response.body}`);
+        assert.ok(!response.body.includes(f.feed.id), `${version} ${kind} ${name} 不返回系列`);
+      }
+    }
+  }
 });
 

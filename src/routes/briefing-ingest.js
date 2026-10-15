@@ -240,7 +240,7 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
           let value, isError = false;
           try {
             if (params.name === 'submit_tech_briefing') value = safeOutput(await briefings.submit(params.arguments, req.briefingIdentity, { transport: 'mcp', signal }));
-            else if (params.name === 'list_authorized_feeds') value = safeFeedList(await briefings.listAuthorizedFeeds(req.briefingIdentity));
+            else if (params.name === 'list_authorized_feeds') value = safeFeedList(await briefings.listAuthorizedFeeds(req.briefingIdentity, { transport: 'mcp' }));
             else {
               if (Object.keys(params.arguments).some(key => !['feed_id', 'brief_date'].includes(key)) || typeof params.arguments.feed_id !== 'string' || typeof params.arguments.brief_date !== 'string') throw new BriefingError('feed_id and brief_date are required strings');
               value = safeOutput(await briefings.getOwnStatus(params.arguments.feed_id, params.arguments.brief_date, req.briefingIdentity, { transport: 'mcp' }));
