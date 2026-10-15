@@ -3,6 +3,16 @@ import { html, raw, dateTime } from '../lib/html.js';
 
 const csrfField = (csrf) => html`<input type="hidden" name="_csrf" value="${csrf}">`;
 const permissionName = (scope) => ({ 'briefings:submit': '提交简报', 'briefings:read-own': '查询自身简报', offline_access: '离线刷新' }[scope] || scope);
+const REVOCATION_REASONS = {
+  authorization_code_replay: '检测到授权码重复使用，请重新授权',
+  refresh_token_replay: '检测到旧刷新凭据重复使用，请重新授权',
+  client_revocation: '连接器已撤销授权',
+  administrator_revocation: '管理员已吊销授权',
+  client_disabled: '客户端已停用',
+  client_deleted: '客户端已删除',
+  database_restore: '数据库恢复后已安全停用授权',
+};
+const revocationReason = (reason) => Object.hasOwn(REVOCATION_REASONS, reason) ? REVOCATION_REASONS[reason] : '授权已失效，请重新授权';
 
 export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state, totpEnabled, csrf }) {
   return html`
@@ -14,7 +24,7 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
         <p class="desc">HTTPS 为连接器提供加密访问，站点还需要配置可信的对外地址。</p>
         ${enabled ? html`<p class="oauth-code">${issuer}</p><p class="hint">当前应用已识别此地址，无需在本页重复配置。</p>` : ''}
         <details class="fold"><summary>在哪里配置？</summary><p>使用 GitHub Actions 部署时，在仓库 Settings → Secrets and variables → Actions 的 <code>DEPLOY_ENV</code> 中设置；本机部署时，编辑 <code>deploy/deploy.env</code>。</p>
-          <p>将 <code>DOMAIN</code> 设为你的域名，将 <code>PUBLIC_URL</code> 设为 <code>https://你的域名</code>，再执行部署。地址不含路径；使用本项目的 Caddy 部署时会自动申请 HTTPS 证书。</p></details>
+          <p>使用本项目部署脚本的 HTTPS 模式时，只需将 <code>DOMAIN</code> 设为你的域名；<code>PUBLIC_URL</code> 可省略，部署脚本默认设为 <code>https://DOMAIN</code>。只有需要指定不同的对外地址时才显式设置，地址不含路径。Caddy 会自动申请 HTTPS 证书。</p><p>已有 HTTPS 地址正常识别时，无需修改现有 Secret。直接使用 Docker 或 Node 启动应用时，需在应用环境中设置可信的 HTTPS <code>PUBLIC_URL</code>。</p></details>
       </section>
       <section class="panel"><h2>两步验证（TOTP） <span class="badge ${totpEnabled ? 'ok' : 'warn'}">${totpEnabled ? '已启用' : '未启用'}</span></h2>
         <p class="desc">TOTP 是验证器应用每 30 秒更新的 6 位验证码，用于登录和批准连接器授权。</p>
@@ -45,7 +55,7 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
     </section>
     <section class="panel"><h2>授权记录</h2><p class="desc">刷新令牌轮换采用严格重放吊销。并发重试或响应丢失可能需要重新授权，请在到期提醒后及时处理。</p>
       ${state.grants.length ? html`<div class="oauth-list">${state.grants.map((grant) => html`<article class="oauth-connection">
-        <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>允许权限</dt><dd>${grant.scope.split(' ').map(permissionName).join('、')}</dd><dt>状态</dt><dd>${grant.revoked_at !== null ? `已吊销：${grant.revoke_reason}` : `最长有效至 ${dateTime(new Date(grant.absolute_expires_at).toISOString())}（北京时间）`}</dd></dl>
+        <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>允许权限</dt><dd>${grant.scope.split(' ').map(permissionName).join('、')}</dd><dt>状态</dt><dd>${grant.revoked_at !== null ? `已吊销：${revocationReason(grant.revoke_reason)}` : `最长有效至 ${dateTime(new Date(grant.absolute_expires_at).toISOString())}（北京时间）`}</dd></dl>
         ${Object.values(JSON.parse(grant.reminders)).some((item) => item.failedAt) ? html`<p class="hint">通知发送失败，将重试。</p>` : ''}
         ${grant.revoked_at === null ? html`<form class="form-actions" method="post" action="/admin/oauth/grants/${encodeURIComponent(grant.grant_id)}/revoke">${csrfField(csrf)}<button class="btn danger" data-confirm="确认吊销授权">吊销授权</button><span class="hint">保留客户端 ID，方便重新授权。</span></form>` : ''}
       </article>`)}</div>` : html`<p class="oauth-empty">尚无授权记录。批准连接器授权后，记录会显示在这里。</p>`}
@@ -59,7 +69,7 @@ export function briefingOAuthConsentBody({ item, available, message, totpEnabled
       <dl class="oauth-facts"><dt>客户端名称</dt><dd>${item.clientName}</dd><dt>回调域名</dt><dd>${new URL(item.redirectUri).hostname}</dd><dt>MCP 地址</dt><dd><code>${item.resource}</code></dd><dt>请求权限</dt><dd>${item.scopes.map(permissionName).join('、')}</dd></dl>
     </section>
     <form class="panel" method="post" action="/admin/oauth/consent/${encodeURIComponent(item.id)}">${csrfField(csrf)}<input type="hidden" name="channel_key" value="chatgpt"><h2>确认授权范围</h2>
-      <fieldset class="oauth-permissions"><legend>允许提交或查看的系列</legend>${available.length ? available.map((feed) => html`<label class="check"><input type="checkbox" name="feed_ids" value="${feed.feed_id || feed.id}"> ${feed.name || feed.display_name || feed.feed_id || feed.id}</label>`) : html`<p class="hint">尚无启用的 ChatGPT 系列，请先到<a href="/admin/briefings/connections">简报来源与推送设置</a>创建，再重新发起授权。</p>`}</fieldset>
+      <fieldset class="oauth-permissions"><legend>允许提交或查看的系列</legend>${available.length ? available.map((feed) => html`<label class="check"><input type="checkbox" name="feed_ids" value="${feed.feed_id || feed.id}"> ${feed.name || feed.display_name || feed.feed_id || feed.id}</label>`) : html`<p class="hint">尚无可授权的 ChatGPT 系列：请到<a href="/admin/briefings/connections">简报来源与推送设置</a>创建新系列，或为已有系列开启“允许智能体推送”，再重新发起授权。</p>`}</fieldset>
       <fieldset class="oauth-permissions"><legend>业务权限</legend>${item.scopes.filter((scope) => scope !== 'offline_access').map((scope) => html`<label class="check"><input type="checkbox" name="scopes" value="${scope}" checked> ${permissionName(scope)}</label>`)}</fieldset>
       ${item.scopes.includes('offline_access') ? html`<label class="check"><input type="checkbox" name="offline_access" value="1" checked> 允许离线刷新（闲置 30 天、首次授权起最长 90 天）</label>` : html`<p class="hint">此次未请求离线权限，不签发刷新令牌。</p>`}
       ${!totpEnabled ? html`<p class="flash error">尚未启用 TOTP 两步验证。请到<a href="/admin/settings#security">登录安全设置</a>扫码启用后，重新发起授权。</p>` : ''}

@@ -118,7 +118,7 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     admin.get('/admin/briefings/connections', async (req, reply) => connections(req, reply));
     admin.post('/admin/briefings/feeds', { bodyLimit: 32768 }, async (req, reply) => {
       const b = req.body || {};
-      briefings.createFeed({ channel_key: text(b.channel_key, '渠道'), name: text(b.name, '系列名称'), enabled: b.enabled === '1', publish_policy: 'manual_review' }, actor(req));
+      briefings.createFeed({ channel_key: text(b.channel_key, '智能体'), name: text(b.name, '系列名称'), enabled: b.enabled === '1', publish_policy: 'manual_review' }, actor(req));
       return go(reply, '/admin/briefings/connections');
     });
     admin.post('/admin/briefings/feeds/:id', { bodyLimit: 32768 }, async (req, reply) => {
@@ -128,7 +128,7 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     });
     admin.post('/admin/briefings/tokens', { bodyLimit: 32768 }, async (req, reply) => {
       const b = req.body || {};
-      const input = { name: text(b.name, '用途名称'), channel_key: text(b.channel_key, '渠道'),
+      const input = { name: text(b.name, '用途名称'), channel_key: text(b.channel_key, '智能体'),
         feed_ids: arrayOf(b.feed_ids), scopes: arrayOf(b.scopes), transports: arrayOf(b.transports) };
       if (b.expires_at) input.expires_at = text(b.expires_at, '到期时间');
       const created = briefings.createToken(input, actor(req));

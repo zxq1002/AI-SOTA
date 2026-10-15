@@ -345,12 +345,24 @@ test('consent and expired-request errors keep the admin shell; no enabled feed o
   const client=register(oauth),item=authorization(oauth,client);
   db.run("UPDATE briefing_feeds SET enabled=0 WHERE channel_key='chatgpt'");
   const page=await app.inject({url:item.consentPath,headers:adminHeaders});
-  assert.match(page.body,/\/static\/css\/admin\.css/);assert.match(page.body,/尚无启用的 ChatGPT 系列/);
+  assert.match(page.body,/\/static\/css\/admin\.css/);assert.match(page.body,/尚无可授权的 ChatGPT 系列/);
+  assert.match(page.body,/创建新系列，或为已有系列开启“允许智能体推送”/);
   assert.match(page.body,/href="\/admin\/briefings\/connections"/);assert.match(page.body,/value="approve" disabled/);
   assert.match(page.body,/value="deny" formnovalidate/);assert.ok(!page.headers['content-security-policy'].includes('form-action'));
   const bad=await app.inject({url:'/admin/oauth/consent/not-a-real-request',headers:adminHeaders});
   assert.equal(bad.statusCode,410);assert.match(bad.body,/\/static\/css\/admin\.css/);assert.equal(bad.headers['cache-control'],'no-store');
   assert.ok(!bad.headers['content-security-policy'].includes('form-action'));assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants').n,0);
+});
+
+test('grant history explains revocation in Chinese and safely handles unknown reasons without changing stored codes',async t=>{
+  const {app,oauth,db}=await routeApp(t),original=authorized(oauth);
+  const cases=[['administrator_revocation','管理员已吊销授权'],['refresh_token_replay','检测到旧刷新凭据重复使用'],['unexpected_internal_reason','授权已失效，请重新授权']];
+  for(const [reason,message] of cases){
+    db.run('UPDATE briefing_oauth_grants SET revoked_at=:at,revoke_reason=:reason WHERE grant_id=:id',{at:1,reason,id:original.approved.grantId});
+    const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+    assert.equal(page.statusCode,200);assert.ok(page.body.includes(message));assert.ok(!page.body.includes(reason));
+    assert.equal(db.get('SELECT revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id',{id:original.approved.grantId}).revoke_reason,reason);
+  }
 });
 
 test('OAuth metadata has independent shared per-IP and global bounded throttles',async t=>{

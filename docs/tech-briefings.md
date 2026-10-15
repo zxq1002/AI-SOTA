@@ -32,7 +32,7 @@ HTTP 提交：`POST /briefings-api/v1/briefings`，Authorization 为 Bearer 固�
 
 要求可信 HTTPS `PUBLIC_URL`，后台已配置 TOTP。唯一 MCP 地址为 `{PUBLIC_URL}/mcp/briefings`，不要添加末尾斜杠、查询或改变路径大小写。
 
-配置位置：使用 GitHub Actions 部署时，在仓库 Settings → Secrets and variables → Actions 的 `DEPLOY_ENV` 中设置 `DOMAIN=你的域名` 和 `PUBLIC_URL=https://你的域名`，然后执行 deploy；本机部署则编辑 `deploy/deploy.env` 后重新部署。本项目的 Caddy 部署会自动申请 HTTPS 证书。连接页显示“HTTPS 已配置”表示应用已识别可信地址，不替代公网证书和连通性验证。
+配置位置：使用 GitHub Actions 部署时，在仓库 Settings → Secrets and variables → Actions 的 `DEPLOY_ENV` 中设置 `DOMAIN=你的域名`，然后执行 deploy；本机部署则编辑 `deploy/deploy.env` 后重新部署。使用本项目部署脚本的 HTTPS 模式时，`PUBLIC_URL` 可省略，默认自动设为 `https://DOMAIN`，仅在需要指定不同对外地址时显式设置；已有地址正常识别时无需修改 Secret。直接使用 Docker 或 Node 启动应用、不经过部署脚本时，仍需在应用环境中提供可信的 HTTPS `PUBLIC_URL`。本项目的 Caddy 部署会自动申请 HTTPS 证书。连接页显示“HTTPS 已配置”表示应用已识别可信地址，不替代公网证书和连通性验证。
 
 TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 → 登录安全 → 两步验证」启用（`/admin/settings#security`）：用 Google Authenticator、Microsoft Authenticator、1Password 等扫码，再输入验证码确认。OAuth 连接页显示当前状态，并提供直达按钮。批准授权需使用新的验证码，登录使用过的同一验证码不能重复批准。
 
