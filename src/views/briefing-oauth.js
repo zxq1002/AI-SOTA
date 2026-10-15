@@ -16,6 +16,22 @@ const revocationReason = (reason) => Object.hasOwn(REVOCATION_REASONS, reason) ?
 
 export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state, totpEnabled, csrf, message }) {
   const callbacks = state.trustedRedirects || { revision: 0, uris: [] };
+  // 吊销或过期的授权只作留档，默认折叠，避免记录多了页面过长
+  const grantStatus = (grant) => {
+    if (grant.revoked_at !== null) return `已吊销：${revocationReason(grant.revoke_reason)}`;
+    const at = (ms) => `${dateTime(new Date(ms).toISOString())}（北京时间）`;
+    if (grant.expired) return grant.idle_expires_at < grant.absolute_expires_at
+      ? `已过期：闲置超过 30 天，于 ${at(grant.idle_expires_at)}失效，需重新授权`
+      : `已过期：已满最长有效期，于 ${at(grant.absolute_expires_at)}失效，需重新授权`;
+    return `最长有效至 ${at(grant.absolute_expires_at)}`;
+  };
+  const grantItem = (grant) => html`<article class="oauth-connection">
+        <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>客户端</dt><dd>${grant.client_name || grant.client_id || ''}</dd><dt>来源 / 系列</dt><dd>${grant.channel_name || grant.channel_key || ''} · ${(grant.feed_names || []).join('、')}</dd><dt>允许权限</dt><dd>${grant.scope.split(' ').map(permissionName).join('、')}</dd><dt>状态</dt><dd>${grantStatus(grant)}</dd></dl>
+        ${Object.values(JSON.parse(grant.reminders)).some((item) => item.failedAt) ? html`<p class="hint">通知发送失败，将重试。</p>` : ''}
+        ${grant.revoked_at === null && !grant.expired ? html`<form class="form-actions" method="post" action="/admin/oauth/grants/${encodeURIComponent(grant.grant_id)}/revoke">${csrfField(csrf)}<button class="btn danger" data-confirm="确认吊销授权">吊销授权</button><span class="hint">保留客户端 ID，方便重新授权。</span></form>` : ''}
+      </article>`;
+  const active = state.grants.filter((grant) => grant.revoked_at === null && !grant.expired);
+  const ended = state.grants.filter((grant) => grant.revoked_at !== null || grant.expired);
   return html`
     ${message ? html`<p class="flash error" role="alert">${message}</p>` : ''}
     <section class="panel"><h2>连接地址</h2><p class="desc">在支持 OAuth 的 MCP 客户端创建连接时填写下面的地址。OAuth 可用于所有简报来源，实际权限由管理员批准的系列决定。</p>
@@ -60,11 +76,8 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
       </article>`)}</div>` : html`<p class="oauth-empty">尚无客户端。完成上面的首次连接后，客户端会显示在这里。</p>`}
     </section>
     <section class="panel"><h2>授权记录</h2><p class="desc">刷新令牌轮换采用严格重放吊销。并发重试或响应丢失可能需要重新授权，请在到期提醒后及时处理。</p>
-      ${state.grants.length ? html`<div class="oauth-list">${state.grants.map((grant) => html`<article class="oauth-connection">
-        <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>客户端</dt><dd>${grant.client_name || grant.client_id || ''}</dd><dt>来源 / 系列</dt><dd>${grant.channel_name || grant.channel_key || ''} · ${(grant.feed_names || []).join('、')}</dd><dt>允许权限</dt><dd>${grant.scope.split(' ').map(permissionName).join('、')}</dd><dt>状态</dt><dd>${grant.revoked_at !== null ? `已吊销：${revocationReason(grant.revoke_reason)}` : `最长有效至 ${dateTime(new Date(grant.absolute_expires_at).toISOString())}（北京时间）`}</dd></dl>
-        ${Object.values(JSON.parse(grant.reminders)).some((item) => item.failedAt) ? html`<p class="hint">通知发送失败，将重试。</p>` : ''}
-        ${grant.revoked_at === null ? html`<form class="form-actions" method="post" action="/admin/oauth/grants/${encodeURIComponent(grant.grant_id)}/revoke">${csrfField(csrf)}<button class="btn danger" data-confirm="确认吊销授权">吊销授权</button><span class="hint">保留客户端 ID，方便重新授权。</span></form>` : ''}
-      </article>`)}</div>` : html`<p class="oauth-empty">尚无授权记录。批准连接器授权后，记录会显示在这里。</p>`}
+      ${state.grants.length ? html`${active.length ? html`<div class="oauth-list">${active.map(grantItem)}</div>` : html`<p class="oauth-empty">当前没有有效授权。</p>`}
+        ${ended.length ? html`<details class="fold oauth-revoked"><summary>已失效的授权（吊销或过期，${ended.length}）</summary><div class="oauth-list">${ended.map(grantItem)}</div></details>` : ''}` : html`<p class="oauth-empty">尚无授权记录。批准连接器授权后，记录会显示在这里。</p>`}
     </section>`;
 }
 

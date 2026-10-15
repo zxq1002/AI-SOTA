@@ -875,6 +875,7 @@ export function createBriefingOAuth(
     return `Bearer resource_metadata="${metadataUrl}"${BUSINESS_SCOPES.includes(scope) ? `, error="insufficient_scope", scope="${scope}"` : ''}`;
   }
   function listConnections() {
+    const time = now();
     const names = Object.fromEntries(db.all('SELECT id,name FROM briefing_feeds').map((f) => [f.id, f.name]));
     return {
       trustedRedirects: trustedRedirects(),
@@ -886,7 +887,12 @@ export function createBriefingOAuth(
         .all(
           `SELECT g.*,c.client_name,s.name AS channel_name FROM briefing_oauth_grants g JOIN briefing_oauth_clients c ON c.client_id=g.client_id LEFT JOIN briefing_channels s ON s.channel_key=g.channel_key ORDER BY g.authorized_at DESC`,
         )
-        .map((g) => ({ ...g, feed_names: JSON.parse(g.feed_ids).map((id) => names[id] || id) })),
+        .map((g) => ({
+          ...g,
+          feed_names: JSON.parse(g.feed_ids).map((id) => names[id] || id),
+          // 闲置或绝对期限到期不会写入 revoked_at，列表按服务时钟另行标记，便于后台与吊销记录一起折叠
+          expired: g.revoked_at === null && Math.min(g.idle_expires_at, g.absolute_expires_at) <= time,
+        })),
     };
   }
   return {
