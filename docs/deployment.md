@@ -64,7 +64,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 
 ### 跨数据库迁移版本回滚与备份恢复
 
-当新版本包含数据库迁移（例如 v1.19.0 的 v11/v12 迁移）时，新代码启动后数据库 `schema_version` 已被推进。此时若直接将镜像回滚至旧版本，旧代码将直接运行在新 schema 上（v1.18.x 不感知新表列与 scope，缩小范围的令牌会恢复原授权的全部权限，且后台报渠道无效；v1.19+ 的 `openDb` 也会主动拒绝启动）。`deploy.sh rollback` 会自动检测目标版本支持的迁移版本与当前数据库版本，跨迁移回滚时主动拦截。
+当新版本包含数据库迁移（例如 v1.19.0 的 v11/v12 迁移）时，新代码启动后数据库 `schema_version` 已被推进。此时若直接将镜像回滚至旧版本，旧代码将直接运行在新 schema 上（v1.18.x 不感知新表列与 scope，缩小范围的令牌会恢复原授权的全部权限，且后台报渠道无效；v1.19+ 的 `openDb` 也会主动拒绝启动）。`deploy.sh rollback` 会自动检测目标版本支持的迁移版本与当前数据库版本，跨迁移回滚或版本未确认时主动拦截。
 
 手动回滚跨迁移版本并恢复数据库步骤：
 
@@ -73,26 +73,39 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
    cd /opt/ai-report-site
    docker compose stop app
    ```
-2. **恢复升级前数据库备份**（备份位于 `data/backups/`）：
+2. **确认并恢复升级前数据库备份**：
+   * 必须选用**升级前**的那份备份：可从部署日志中的 `升级前已备份数据库：site-XXXXXXXX-XXXXXX.db` 确认文件名，切勿选择执行回滚时新生成的备份。
+   * 由于 `data/` 目录与备份文件仅容器内应用用户（uid 1000）可读写，宿主机操作需使用 `sudo`：
    ```bash
-   # 查看升级前备份文件（按时间倒序）
-   ls -lt data/backups/
-   # 将升级前备份覆盖当前数据库，并清理 WAL 临时文件
-   cp data/backups/site-YYYYMMDD-HHMMSS.db data/site.db
-   rm -f data/site.db-wal data/site.db-shm
+   # 查看备份文件列表
+   sudo ls -lt data/backups/
+   # 将升级前备份覆盖当前数据库，修正属主与权限，并清理 WAL/SHM 临时文件
+   sudo cp -p data/backups/site-YYYYMMDD-HHMMSS.db data/site.db
+   sudo chown 1000:1000 data/site.db
+   sudo chmod 600 data/site.db
+   sudo rm -f data/site.db-wal data/site.db-shm
    ```
-3. **切换镜像并启动旧版本**：
+3. **执行简报模块恢复保护（应用须保持停止状态）**：
+   * 恢复备份后、启动服务前执行，停用恢复出的旧凭据以防启动后短暂可用：
+   ```bash
+   docker compose run --rm --no-deps app node src/tasks.js briefings-recover
+   ```
+4. **切换镜像标签并启动旧版本**：
    ```bash
    docker tag ai-report-site:<旧版本标签> ai-report-site:latest
    docker compose up -d
    ```
-4. **执行简报模块恢复保护（若涉及简报凭据）**：
+5. **记录版本历史**：
+   * 将回滚的目标版本号追加到 releases 文件，确保后续执行 rollback 能正确计算版本：
    ```bash
-   docker compose run --rm --no-deps app node src/tasks.js briefings-recover
+   echo '<旧版本标签>' >> releases
    ```
-5. **验证服务健康状况**：
+6. **验证服务健康状况**：
+   * 宿主机对外映射端口为 3080（非 3000），可通过本机端口或外网域名检查：
    ```bash
-   curl -fsSL http://127.0.0.1:3000/healthz
+   curl -fsSL http://127.0.0.1:3080/healthz
+   # 或通过公开域名检查
+   curl -fsSL https://你的域名/healthz
    ```
 
 

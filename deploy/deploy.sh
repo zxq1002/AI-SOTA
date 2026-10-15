@@ -246,16 +246,16 @@ load_cf_ranges() {
     CF_RANGES="$CF_FALLBACK"; warn "无法获取 Cloudflare 最新 IP 段，使用内置列表"
   fi
 }
-# 获取服务器当前数据库的 schema_version（通过镜像内置 node:sqlite 查询）
+# 获取服务器当前数据库的 schema_version（通过镜像内置 node:sqlite 参数化只读查询）
 get_db_schema_version() {
   local img="${1:-$IMAGE:latest}"
-  rsh "$DOCKER run --rm -v '$DEPLOY_DIR/data:/data' '$img' node -e 'const { DatabaseSync } = require(\"node:sqlite\"); try { const db = new DatabaseSync(\"/data/site.db\"); const row = db.prepare(\"SELECT value FROM meta WHERE key=\\\"schema_version\\\"\").get(); console.log(row ? row.value : 0); } catch { console.log(0); }'" 2>/dev/null | tail -1 | tr -d '\r' || echo "0"
+  rsh "$DOCKER run --rm -v '$DEPLOY_DIR/data:/data' '$img' node -e 'const { DatabaseSync } = require(\"node:sqlite\"); try { const db = new DatabaseSync(\"/data/site.db\", { readOnly: true }); const row = db.prepare(\"SELECT value FROM meta WHERE key=?\").get(\"schema_version\"); if (row && row.value) { console.log(row.value); } else { process.exit(1); } } catch { process.exit(1); }'" 2>/dev/null | tail -1 | tr -d '\r'
 }
 
 # 获取指定镜像支持的最大 schema_version（通过在内存库执行 openDb 获取）
 get_image_max_schema() {
   local img="$1"
-  rsh "$DOCKER run --rm '$img' node -e 'import(\"./src/db.js\").then(m => { const db = m.openDb(\":memory:\"); console.log(db.getMeta(\"schema_version\") || 0); db.close(); }).catch(() => console.log(0))'" 2>/dev/null | tail -1 | tr -d '\r' || echo "0"
+  rsh "$DOCKER run --rm '$img' node -e 'import(\"./src/db.js\").then(m => { const db = m.openDb(\":memory:\"); const ver = db.getMeta(\"schema_version\"); db.close(); if (ver) { console.log(ver); } else { process.exit(1); } }).catch(() => process.exit(1))'" 2>/dev/null | tail -1 | tr -d '\r'
 }
 
 render_caddyfile() {
@@ -395,14 +395,25 @@ cmd_rollback() {
   [ -n "$prev" ] && [ "$prev" != "$cur" ] || die "没有可回滚的上一个版本"
 
   local cur_schema target_schema
-  cur_schema=$(get_db_schema_version "$IMAGE:latest")
-  target_schema=$(get_image_max_schema "$IMAGE:$prev")
+  cur_schema=$(get_db_schema_version "$IMAGE:latest" || true)
+  target_schema=$(get_image_max_schema "$IMAGE:$prev" || true)
 
-  if [ -n "$cur_schema" ] && [ -n "$target_schema" ] && [ "$cur_schema" -gt "$target_schema" ]; then
+  if [ -z "$cur_schema" ] || [ -z "$target_schema" ]; then
+    warn "无法确认当前数据库版本（${cur_schema:-未知}）或回滚目标版本支持的版本（${target_schema:-未知}）"
+    warn "为防止旧代码运行在不兼容的数据库上，已停止自动回滚"
+    local backups
+    backups=$(rsh "$SUDO ls -t '$DEPLOY_DIR/data/backups/' 2>/dev/null | head -5" || true)
+    if [ -n "$backups" ]; then
+      printf '服务器最近备份列表（位于 %s/data/backups/）：\n%s\n' "$DEPLOY_DIR" "$backups"
+    fi
+    die "请核实数据库版本，或按 docs/deployment.md 恢复备份后回滚"
+  fi
+
+  if [ "$cur_schema" -gt "$target_schema" ]; then
     warn "当前数据库版本为 v${cur_schema}，而回滚目标版本 ${prev} 仅支持到 v${target_schema}"
     warn "旧代码不能直接运行在新版本数据库上，跨数据库迁移的回滚必须恢复升级前备份！"
     local backups
-    backups=$(rsh "ls -t '$DEPLOY_DIR/data/backups/' 2>/dev/null | head -5" || true)
+    backups=$(rsh "$SUDO ls -t '$DEPLOY_DIR/data/backups/' 2>/dev/null | head -5" || true)
     if [ -n "$backups" ]; then
       printf '服务器最近备份列表（位于 %s/data/backups/）：\n%s\n' "$DEPLOY_DIR" "$backups"
     fi
@@ -674,13 +685,11 @@ EOF
   local pre_backup="" pre_schema=""
   if rsh "$DOCKER ps --format '{{.Names}}' | grep -qx ai-report-site"; then
     step "升级前备份数据库"
-    pre_backup=$(compose exec -T app node src/tasks.js backup 2>/dev/null | tail -1 | tr -d '\r')
-    if [ -n "$pre_backup" ]; then
-      ok "升级前已备份数据库：${pre_backup##*/}"
-    else
-      warn "备份失败，继续部署"
+    if ! pre_backup=$(compose exec -T app node src/tasks.js backup 2>/dev/null | tail -1 | tr -d '\r') || [ -z "$pre_backup" ]; then
+      die "升级前备份数据库失败，已中止部署"
     fi
-    pre_schema=$(get_db_schema_version "$IMAGE:latest")
+    ok "升级前已备份数据库：${pre_backup##*/}"
+    pre_schema=$(get_db_schema_version "$IMAGE:latest" || true)
   fi
 
   step "启动服务"
@@ -697,17 +706,29 @@ EOF
     compose logs --tail 40 app || true
     if [ -n "$prev" ]; then
       warn "自动回滚到 $prev"
-      local cur_schema
-      cur_schema=$(get_db_schema_version "$IMAGE:$tag")
-      if [ -n "$pre_schema" ] && [ -n "$cur_schema" ] && [ "$cur_schema" -gt "$pre_schema" ]; then
-        warn "数据库已由 v${pre_schema} 迁移至 v${cur_schema}，旧代码无法在新版本库上运行"
+      local cur_schema need_restore=false
+      cur_schema=$(get_db_schema_version "$IMAGE:$tag" || true)
+      if [ -n "$pre_schema" ]; then
+        if [ -z "$cur_schema" ]; then
+          warn "无法确认新版本数据库版本，按已发生迁移保守处理，准备恢复升级前备份"
+          need_restore=true
+        elif [ "$cur_schema" -gt "$pre_schema" ]; then
+          warn "检测到数据库已从 v${pre_schema} 迁移至 v${cur_schema}，旧代码无法在新版本库上运行"
+          need_restore=true
+        fi
+      fi
+      if $need_restore; then
         if [ -n "$pre_backup" ]; then
           step "自动恢复升级前数据库备份：${pre_backup##*/}"
           compose stop app >/dev/null 2>&1 || true
-          rsh "cp '$DEPLOY_DIR/data/backups/${pre_backup##*/}' '$DEPLOY_DIR/data/site.db' && rm -f '$DEPLOY_DIR/data/site.db-wal' '$DEPLOY_DIR/data/site.db-shm'"
+          if ! rsh "$SUDO cp -p '$DEPLOY_DIR/data/backups/${pre_backup##*/}' '$DEPLOY_DIR/data/site.db' && $SUDO chown 1000:1000 '$DEPLOY_DIR/data/site.db' && $SUDO chmod 600 '$DEPLOY_DIR/data/site.db' && $SUDO rm -f '$DEPLOY_DIR/data/site.db-wal' '$DEPLOY_DIR/data/site.db-shm'"; then
+            warn "自动恢复数据库失败！应用当前已停止，镜像标签为 $tag"
+            warn "请手动登录服务器恢复备份：$SUDO cp -p '$DEPLOY_DIR/data/backups/${pre_backup##*/}' '$DEPLOY_DIR/data/site.db'"
+            die "自动恢复数据库失败，已中止自动回滚"
+          fi
           ok "已恢复升级前数据库"
         else
-          die "跨版本数据库迁移后部署失败，且无升级前备份可用，无法安全自动回滚；请排查修复后重新部署"
+          die "跨版本数据库迁移后部署失败，且无升级前备份可用，无法安全自动回滚；请手动登录服务器排查"
         fi
       fi
       rsh "$DOCKER tag $IMAGE:$prev $IMAGE:latest"

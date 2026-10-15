@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { trustedSiteOrigin } from '../src/lib/site-url.js';
+import { openDb } from '../src/db.js';
 
 const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -200,6 +201,7 @@ test('cmd_rollback 在目标版本低于当前数据库 schema 时阻止回滚�
     const harness = `set -euo pipefail
 DEPLOY_DIR=/opt/test
 IMAGE=ai-report-site
+SUDO=""
 ok() { echo "OK $*"; }
 warn() { echo "WARN $*" >&2; }
 die() { echo "DIE $*" >&2; exit 1; }
@@ -227,4 +229,61 @@ cmd_rollback`;
     assert.match(r.stdout, /site-20261015-120000\.db/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('deploy.sh 中的 get_db_schema_version 能正确从真实数据库读取 schema_version', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'schema-test-'));
+  const dbFile = join(dir, 'site.db');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const db = openDb(dbFile);
+  assert.equal(db.getMeta('schema_version'), '12');
+  db.close();
+
+  const src = readFileSync('deploy/deploy.sh', 'utf8');
+  const match = src.match(/get_db_schema_version\(\)\s*\{[\s\S]*?node -e '([\s\S]*?)'/);
+  assert.ok(match, '未能从 deploy.sh 提取到 get_db_schema_version 脚本');
+  // 经 bash 双引号展开后 \" 还原为 "
+  const nodeScript = match[1].replaceAll('\\"', '"').replaceAll('/data/site.db', dbFile.replaceAll('\\', '/'));
+
+  const r = spawnSync(process.execPath, ['-e', nodeScript], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), '12');
+});
+
+test('cmd_rollback 在版本无法确认时主动停止回滚', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rollback-unknown-'));
+  try {
+    const src = readFileSync('deploy/deploy.sh', 'utf8');
+    const fn = src.slice(src.indexOf('cmd_rollback() {'), src.indexOf('\n}\n', src.indexOf('cmd_rollback() {')) + 3);
+    const harness = `set -euo pipefail
+DEPLOY_DIR=/opt/test
+IMAGE=ai-report-site
+SUDO=""
+ok() { echo "OK $*"; }
+warn() { echo "WARN $*" >&2; }
+die() { echo "DIE $*" >&2; exit 1; }
+detect_remote() { :; }
+rsh() {
+  case "$*" in
+    *"tail -2"*"head -1"*) echo "v1.18.0" ;;
+    *"tail -1"*) echo "v1.19.0" ;;
+    *"ls -t"*) echo "site-20261015-120000.db" ;;
+    *) echo "" ;;
+  esac
+}
+get_db_schema_version() { return 1; }
+get_image_max_schema() { echo "10"; }
+confirm() { return 0; }
+step() { :; }
+compose() { :; }
+wait_healthy() { return 0; }
+${fn}
+cmd_rollback`;
+    const r = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /无法确认当前数据库版本/);
+    assert.match(r.stderr, /已停止自动回滚/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 
