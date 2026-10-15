@@ -135,13 +135,16 @@ export function createBriefingOAuth(
     // 保留注册时的准确值，用于授权与令牌兑换的精确比较。
     return value;
   }
+  // ChatGPT 在授权服务器支持 RFC 9207 iss 时使用固定回调，否则使用按连接区分的回调。
   function presetRedirect(value) {
     const url = new URL(value);
     return (
       url.hostname === 'chatgpt.com' &&
       !url.port &&
       !url.search &&
-      (/^\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(url.pathname) || legacyRedirectPaths.includes(url.pathname))
+      (url.pathname === '/connector_platform_oauth_redirect' ||
+        /^\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(url.pathname) ||
+        legacyRedirectPaths.includes(url.pathname))
     );
   }
   function trustedRedirects() {
@@ -274,7 +277,7 @@ export function createBriefingOAuth(
       );
       return id;
     });
-    audit('briefing.oauth.client.register', id);
+    audit('briefing.oauth.client.register', id, { authMethod, redirectUris: redirects });
     return {
       client_id: id,
       client_id_issued_at: Math.floor(now() / 1000),

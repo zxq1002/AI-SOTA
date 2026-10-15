@@ -9,6 +9,31 @@ const CONSENT_CONFIG = { briefingOAuthConsent: true };
 const array = (value) => value === undefined ? [] : Array.isArray(value) ? value : [value];
 const errorJson = (error) => ({ error: error.error || 'server_error', error_description: error instanceof BriefingOAuthError ? error.message : 'OAuth request could not be processed' });
 
+// 诊断日志只按白名单记录请求形状；密钥、授权码、令牌、state 与 PKCE 参数一律不记录。
+const DIAGNOSTIC_FIELDS = ['client_id', 'client_name', 'redirect_uri', 'redirect_uris', 'response_type', 'response_types',
+  'grant_type', 'grant_types', 'token_endpoint_auth_method', 'scope', 'resource', 'code_challenge_method', 'token_type_hint'];
+const clip = (value, max = 200) => typeof value === 'string' ? value.slice(0, max) : value === undefined || value === null ? undefined : `<${Array.isArray(value) ? 'array' : typeof value}>`;
+const clipList = (value) => Array.isArray(value) ? value.slice(0, 10).map((item) => clip(item)) : clip(value);
+function diagnosticFields(req) {
+  const source = req.method === 'GET' ? req.query : req.body;
+  const input = source && typeof source === 'object' && !Array.isArray(source) ? source : {};
+  const params = {};
+  for (const key of DIAGNOSTIC_FIELDS) if (Object.hasOwn(input, key)) params[key] = clipList(input[key]);
+  const authorization = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  return {
+    endpoint: req.routeOptions?.url || String(req.url || '').split('?')[0].slice(0, 200),
+    method: req.method,
+    host: clip(req.headers.host, 100),
+    protocol: req.protocol,
+    origin: clip(req.headers.origin),
+    contentType: clip(req.headers['content-type'], 100),
+    userAgent: clip(req.headers['user-agent'], 160),
+    clientAuth: authorization ? clip(authorization.split(' ')[0], 20) : 'none',
+    fields: Object.keys(input).slice(0, 30).map((key) => key.slice(0, 60)),
+    params,
+  };
+}
+
 // OAuth 机器入口独立于报告 API 与后台认证插件。
 export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
   if (!oauth?.enabled) return;
@@ -23,10 +48,18 @@ export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
         return reply.code(429).header('Retry-After', '60').send({ error: 'temporarily_unavailable', error_description: 'Metadata request rate exceeded' });
       }
     };
-    const malformedReply = (req, reply, error, status) => {
+    // 诊断日志自身有全局上限，避免异常流量刷屏。
+    const diagnosticBudget = createThrottle({ max: 120, maxKeys: 1 });
+    const logRejection = (req, status, error, description) => {
+      if (!diagnosticBudget('*')) return;
+      req.log.warn({ oauthRejected: { status, error, description: clip(description), ...diagnosticFields(req) } }, 'Briefing OAuth request rejected');
+    };
+    const malformedReply = (req, reply, error, status, detail = error.error_description) => {
       if (!malformedGlobal('*') || !malformedIp(clientKey(req.ip))) {
+        logRejection(req, 429, 'temporarily_unavailable', 'Request rate exceeded');
         return reply.code(429).header('Retry-After', '60').send({ error: 'temporarily_unavailable', error_description: 'Request rate exceeded' });
       }
+      logRejection(req, status, error.error, detail);
       return reply.code(status).send(error);
     };
     machine.addHook('onRequest', async (req, reply) => {
@@ -35,18 +68,25 @@ export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
       reply.header('Referrer-Policy', 'no-referrer');
       const canonical = new URL(oauth.issuer);
       if (String(req.headers.host || '').toLowerCase() !== canonical.host || req.protocol !== 'https') {
+        logRejection(req, 403, 'access_denied', 'Use the configured HTTPS OAuth origin');
         return reply.code(403).send({ error: 'access_denied', error_description: 'Use the configured HTTPS OAuth origin' });
       }
       if (req.headers.origin) {
         const allowed = [oauth.issuer, ...(config.briefingsAllowedOrigins || [])];
-        if (!allowed.includes(req.headers.origin)) return reply.code(403).send({ error: 'access_denied', error_description: 'Origin is not allowed' });
+        if (!allowed.includes(req.headers.origin)) {
+          logRejection(req, 403, 'access_denied', 'Origin is not allowed');
+          return reply.code(403).send({ error: 'access_denied', error_description: 'Origin is not allowed' });
+        }
       }
     });
     machine.setErrorHandler((error, req, reply) => {
       const status = error.status || error.statusCode || 500;
       if (!(error instanceof BriefingOAuthError) && status < 500 && req.method === 'POST') {
-        return malformedReply(req, reply, status === 413 ? { error: 'invalid_request', error_description: 'Request exceeds OAuth limit' } : { error: 'invalid_request', error_description: 'Malformed OAuth request' }, status);
+        // 解析器报错可能含请求片段，日志只记录错误代码。
+        return malformedReply(req, reply, status === 413 ? { error: 'invalid_request', error_description: 'Request exceeds OAuth limit' } : { error: 'invalid_request', error_description: 'Malformed OAuth request' }, status, error.code || 'Malformed OAuth request');
       }
+      if (status >= 500 && !(error instanceof BriefingOAuthError)) req.log.error({ err: error, endpoint: req.routeOptions?.url }, 'Briefing OAuth request failed');
+      else logRejection(req, status, error.error || 'invalid_request', error instanceof BriefingOAuthError ? error.message : error.code);
       if (status === 429) reply.header('Retry-After', '60');
       if (status === 401 && error instanceof BriefingOAuthError && error.error === 'invalid_client') reply.header('WWW-Authenticate', 'Basic realm="briefing-oauth", charset="UTF-8"');
       if (status === 413) return reply.code(413).send({ error: 'invalid_request', error_description: 'Request exceeds OAuth limit' });

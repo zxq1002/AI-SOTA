@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.19.0 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.19.1 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。推送来源、系列、归属日、标题、生成／接收／上架时间、正文及新闻引用分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。
 
@@ -46,7 +46,7 @@ TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 �
 
 首次连接顺序：其他客户端先在“OAuth 授权管理”登记精确 HTTPS 回调（ChatGPT 有内置规则）→ 后台开 15 分钟注册窗口 → 在支持的 MCP 客户端创建连接器 → 浏览器登录后台确认来源、系列、权限及离线刷新并使用新的 TOTP → 核对接收回执。后台 IP 白名单仍保护授权确认页，客户端云端直接调用的 token／MCP 端点使用独立认证和限流。
 
-回调地址是 OAuth 客户端配置，与来源名单分开。保留 ChatGPT 的受限 `chatgpt.com/connector/oauth/…` HTTPS 预设，兼容原有连接；其他客户端在后台登记来自其官方配置的精确 HTTPS 回调，最多 20 个，不接受通配符、片段、用户名密码、路径归并或 OAuth 响应参数。固定查询参数及 HTTPS 端口可以使用，注册、授权和兑换时均精确匹配。保存回调配置须有后台登录、CSRF、新的 TOTP 和正确的配置修订号；移除回调会原子停用关联客户端并吊销其授权，重新加入不自动恢复。客户端需手动恢复后重新授权，旧令牌仍然失效。
+回调地址是 OAuth 客户端配置，与来源名单分开。内置 ChatGPT 的两种受限 HTTPS 回调：授权服务器声明支持 RFC 9207 `iss`（本站如此）时使用的固定回调 `https://chatgpt.com/connector_platform_oauth_redirect`，以及按连接区分的 `chatgpt.com/connector/oauth/…`，无需手工登记；其他客户端在后台登记来自其官方配置的精确 HTTPS 回调，最多 20 个，不接受通配符、片段、用户名密码、路径归并或 OAuth 响应参数。固定查询参数及 HTTPS 端口可以使用，注册、授权和兑换时均精确匹配。保存回调配置须有后台登录、CSRF、新的 TOTP 和正确的配置修订号；移除回调会原子停用关联客户端并吊销其授权，重新加入不自动恢复。客户端需手动恢复后重新授权，旧令牌仍然失效。
 
 当前支持动态注册（DCR）的两类客户端，均强制 PKCE S256；客户端认证方式在注册时确定，不能在令牌请求时降级或混用：
 
@@ -58,6 +58,8 @@ TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 �
 机密客户端密钥由本站随机生成，只随注册响应返回一次，数据库只保存摘要，管理页不显示密钥或摘要。`client_secret_expires_at=0` 表示不自动到期；疑似泄露时应停用／删除客户端并重建。Basic 的用户名和密码须先分别做 application/x-www-form-urlencoded 编码，再组合为 `client_id:client_secret` 并进行 Base64 编码。禁止把密钥放在查询串或请求体中，不支持 client_secret_post。调用 MCP 本身仍使用 `Authorization: Bearer <access_token>`，不要使用 Basic。
 
 授权请求和兑换／刷新请求均须携带规范 MCP 地址作为 resource。已核实 client_id 与精确回调后，授权请求中的 scope、response_type、PKCE 或 resource 错误会通过回调返回 error、有效的原 state 和 iss；客户端或回调不合法时留在本站报错，不跳转到不可信地址。错误日志不记录 state、code、verifier 或客户端密钥。
+
+注册、授权、令牌和吊销端点拒绝请求时，应用日志写入一条 `Briefing OAuth request rejected` 警告，包含状态码、错误代码与原因、端点、来源头（Origin）、内容类型、User-Agent、客户端认证方式（仅方案名，如 Basic）、请求字段名，以及回调地址、认证方式、授权类型、scope、resource 等白名单参数；不记录密钥、授权码、令牌、state 或 PKCE 参数，日志每分钟最多 120 条。连接器添加失败时，用 `./deploy/deploy.sh logs` 查看该条日志定位原因；注册成功则记入后台操作记录 `briefing.oauth.client.register`，含认证方式与回调地址。
 
 刷新时可省略 scope 使用原授权范围，也可请求其子集；越界或无效范围返回 invalid_scope，不消费 refresh。缩小后的业务权限持久化在新 access token 上，MCP 准入及最终写入分别按令牌范围校验。缩小不改写原授权，也不撤销旧 access token；新 refresh 保留原始授权范围，后续省略 scope 仍可得到原范围，因此需要持续只读时应申请只读授权。
 
