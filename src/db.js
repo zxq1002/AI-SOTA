@@ -300,6 +300,17 @@ export const MIGRATIONS = [
       (token_endpoint_auth_method='client_secret_basic' AND client_secret_hash IS NOT NULL AND length(client_secret_hash)=64));
   ALTER TABLE briefing_oauth_tokens ADD COLUMN scope TEXT CHECK(scope IS NULL OR length(scope)>0);
   `,
+  // v13：预置来源 Gemini Spark 改名为 Gemini；删除预置来源 Codex，已被系列、令牌或授权使用时转为自定义来源保留归属。
+  `
+  UPDATE briefing_channels SET name='Gemini',name_key='gemini',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    WHERE channel_key='gemini' AND builtin=1
+      AND NOT EXISTS (SELECT 1 FROM briefing_channels WHERE name_key='gemini' AND channel_key<>'gemini');
+  DELETE FROM briefing_channels WHERE channel_key='codex' AND builtin=1
+    AND NOT EXISTS (SELECT 1 FROM briefing_feeds WHERE channel_key='codex')
+    AND NOT EXISTS (SELECT 1 FROM briefing_tokens WHERE channel_key='codex')
+    AND NOT EXISTS (SELECT 1 FROM briefing_oauth_grants WHERE channel_key='codex');
+  UPDATE briefing_channels SET builtin=0,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE channel_key='codex';
+  `,
 ];
 
 export function openDb(path) {
