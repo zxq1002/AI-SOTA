@@ -307,10 +307,18 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 /* 科技简报管理 */
 .briefing-admin-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 22px; }
 .briefing-admin-tabs [aria-current="page"] { background: var(--ink); color: var(--bg); }
-.briefing-feed-row { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(150px, 1fr) minmax(180px, 1fr) auto auto; align-items: center; gap: 14px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.briefing-feed-row { display: grid; grid-template-columns: minmax(130px, 1fr) minmax(150px, 1fr) minmax(170px, 1fr) minmax(170px, 1fr); align-items: center; gap: 14px; padding: 16px 0; border-bottom: 1px solid var(--line); }
 .briefing-feed-row label:not(.check) { display: grid; gap: 5px; font-size: var(--fs-sm); }
 .briefing-feed-row input:not([type="checkbox"]), .briefing-feed-row select { width: 100%; min-width: 0; }
-.briefing-feed-row > * { min-width: 0; }
+.briefing-feed-row > * { min-width: 0; overflow-wrap: anywhere; }
+.briefing-feed-row .field { margin-bottom: 0; }
+.briefing-feed-actions { grid-column: 2 / -1; justify-content: flex-end; }
+.briefing-transport-options { display: flex; flex-wrap: wrap; gap: 8px 16px; min-width: 0; margin: 0 0 16px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.briefing-feed-row .briefing-transport-options { margin-bottom: 0; }
+.briefing-transport-options legend { font-size: var(--fs-sm); }
+.briefing-source-manager { margin-top: 20px; }
+.briefing-source-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 12px; }
+.briefing-source-row .field { flex: 1 1 220px; min-width: 0; margin: 0; }
 .briefing-feed-row .sub { display: block; margin-top: 4px; color: var(--muted); font-size: var(--fs-xs); overflow-wrap: anywhere; }
 .briefing-feed-list .briefing-feed-row:last-child { border-bottom: 0; }
 .briefing-feed-create { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
@@ -339,5 +347,5 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 .oauth-code-field { max-width: 240px; }
 .oauth-admin .form-actions .btn { white-space: normal; text-align: center; }
 @media (max-width: 720px) { .oauth-setup-grid { grid-template-columns: minmax(0, 1fr); } .oauth-facts { grid-template-columns: minmax(0, 1fr); gap: 4px; } .oauth-facts dd + dt { margin-top: 8px; } }
-@media (max-width: 900px) { .briefing-feed-row { grid-template-columns: 1fr 1fr; } .briefing-feed-row > div:first-child { grid-column: 1 / -1; } }
-@media (max-width: 550px) { .briefing-feed-row { grid-template-columns: 1fr; } .briefing-feed-row > div:first-child { grid-column: auto; } }
+@media (max-width: 900px) { .briefing-feed-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr); } .briefing-feed-row > div:first-child, .briefing-feed-actions { grid-column: 1 / -1; } }
+@media (max-width: 550px) { .briefing-feed-row { grid-template-columns: minmax(0,1fr); } .briefing-feed-row > div:first-child, .briefing-feed-actions { grid-column: auto; } }

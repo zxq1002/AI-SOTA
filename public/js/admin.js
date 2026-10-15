@@ -25,6 +25,21 @@
     if (preview && svg) { preview.replaceChildren(svg.cloneNode(true)); }
   });
 
+  // 新来源字段仅在创建自定义来源时启用，避免提交无关名称。
+  document.querySelectorAll('[data-briefing-source]').forEach(function (select) {
+    var box = select.form.querySelector('[data-briefing-custom-source]');
+    if (!box) return;
+    var input = box.querySelector('input');
+    function syncSource() {
+      var custom = select.value === '__new__';
+      box.hidden = !custom;
+      input.disabled = !custom;
+      input.required = custom;
+    }
+    select.addEventListener('change', syncSource);
+    syncSource();
+  });
+
   // 二次确认：第一次点击进入确认态，4 秒内再次点击才提交
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('button[data-confirm]');

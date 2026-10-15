@@ -88,7 +88,7 @@ export function registerBriefingOAuthAdmin(admin, {
       body: html`<div class="page-head"><div><h1>${title}</h1><p>管理 ChatGPT 的简报连接与授权。</p></div><a class="btn" href="/admin/briefings">返回简报管理</a></div><div class="oauth-admin">${body}</div>` }), status);
   };
   function consentPage(req, reply, item, message = '', status = 200) {
-    const available = (briefings?.listFeeds?.() || []).filter((feed) => feed.channel_key === 'chatgpt' && feed.enabled);
+    const available = (briefings?.listFeeds?.() || []).filter((feed) => feed.channel_key === 'chatgpt' && feed.enabled && feed.transports.includes('mcp'));
     return page(req, reply, 'ChatGPT 简报授权确认', briefingOAuthConsentBody({
       item, available, message, totpEnabled: Boolean(totpSecret()), csrf: req.admin.csrf,
     }), status);

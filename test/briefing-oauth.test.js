@@ -57,6 +57,22 @@ function refreshBody(oauth, client, token) {
   return { grant_type: 'refresh_token', client_id: client.client_id, resource: oauth.resource, refresh_token: token };
 }
 
+test('OAuth 仅授权开启 MCP 的预置 ChatGPT 系列，关协议后的旧授权不能继续提交', t=>{
+  const {db,oauth,time}=fixture(t),client=register(oauth),requested=authorization(oauth,client);
+  db.run("UPDATE briefing_feeds SET transports='[\"http\"]' WHERE id='feed-chatgpt'");
+  assert.throws(()=>approval(oauth,requested),error('access_denied',403));
+  const briefings=createBriefingStore(db,{store:createStore(db),publicUrl:oauth.issuer,clock:()=>new Date(time())});
+  const custom=briefings.createFeed({channel_name:'另一个智能体',name:'任务',transports:['mcp']});
+  assert.throws(()=>approval(oauth,requested,{channelKey:custom.channel_key,feedIds:[custom.id]}),error('access_denied',403));
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants').n,0);
+  db.run("UPDATE briefing_feeds SET transports='[\"mcp\"]' WHERE id='feed-chatgpt'");
+  const approved=approval(oauth,requested),tokens=oauth.token(codeBody(oauth,client,approved));
+  const identity=briefings.authenticate(tokens.access_token,'mcp');
+  briefings.updateFeed('feed-chatgpt',{transports:['http']});
+  assert.throws(()=>briefings.submit({feed_id:'feed-chatgpt',brief_date:'2026-10-13',title:'资讯',generated_at:new Date(time()).toISOString(),markdown:'这是足够完整的科技新闻内容。'},identity,{transport:'mcp'}),e=>e.code==='invalid_transport');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefings').n,0);
+});
+
 test('OAuth and briefing intake share access validity for revoked, consumed and expired chains', t=>{
   const mutations=[
     "UPDATE briefing_oauth_tokens SET revoked_at=1 WHERE kind='access'",
@@ -317,7 +333,7 @@ async function routeApp(t, options = {}) {
       req.admin = { sid: req.headers['x-admin-session'], user: 'admin', csrf: 'csrf-test' };
       if (req.method === 'POST' && req.body?._csrf !== req.admin.csrf) return reply.code(403).send('CSRF invalid');
     });
-    registerBriefingOAuthAdmin(admin, { oauth: setup.oauth, briefings: { listFeeds: () => setup.db.all('SELECT * FROM briefing_feeds') }, totpSecret: () => options.totp === false ? '' : 'configured-secret', checkTotp: (code) => code === '123456' });
+    registerBriefingOAuthAdmin(admin, { oauth: setup.oauth, briefings: { listFeeds: () => setup.db.all('SELECT * FROM briefing_feeds').map(row=>({...row,transports:JSON.parse(row.transports)})) }, totpSecret: () => options.totp === false ? '' : 'configured-secret', checkTotp: (code) => code === '123456' });
   });
   await app.ready();
   t.after(() => app.close());

@@ -80,6 +80,22 @@ async function fixture(t) {
 const input = (f) => ({ feed_id: f.id, brief_date: '2026-10-13', title: '简报正文测试', generated_at: '2026-10-13T08:00:00+08:00', markdown: '## 本日科技\n\n这是可供阅读的安全科技资讯正文。', summary: '', tags: ['资讯'], sources: [] });
 const cas = (b) => ({ pending_revision: String(b.pending_revision), current_version_id: b.current_version_id || '', metadata_revision: String(b.metadata_revision), scan_config_revision: String(b.scan_config_revision) });
 
+test('后台新增自定义来源并配置协议，可改名、编辑协议并在公开筛选显示名称',async t=>{
+  const {app,service,post}=await fixture(t);
+  const created=await post('/admin/briefings/feeds',{channel_key:'__new__',channel_name:'自建 <Bot>',name:'每日资讯',enabled:'1',transports:'http'});
+  assert.equal(created.statusCode,303,created.body);
+  const source=service.listChannels().find(c=>c.name==='自建 <Bot>');assert.ok(source);
+  const feed=service.listFeeds().find(f=>f.channel_key===source.channel_key);assert.deepEqual(feed.transports,['http']);assert.equal(feed.publish_policy,'manual_review');
+  const connections=await app.inject('/admin/briefings/connections');assert.match(connections.body,/自建 &lt;Bot&gt;/);assert.ok(!connections.body.includes('自建 <Bot>'));
+  const missing=await post('/admin/briefings/feeds',{channel_key:'__new__',channel_name:'不应残留',name:'无协议'});assert.equal(missing.statusCode,400);
+  assert.ok(!service.listChannels().some(c=>c.name==='不应残留'));
+  assert.equal((await post(`/admin/briefings/channels/${source.channel_key}`,{name:'新的来源名称'})).statusCode,303);
+  assert.equal((await post(`/admin/briefings/feeds/${feed.id}`,{name:feed.name,enabled:'1',publish_policy:'manual_review',transports:'mcp'})).statusCode,303);
+  assert.deepEqual(service.getFeed(feed.id).transports,['mcp']);assert.equal(service.getFeed(feed.id).channel_key,source.channel_key);
+  const entry=service.submitAdmin(input(feed));service.adoptCandidate(entry.briefing_id,{...service.previewCandidate(entry.briefing_id),publish:true});
+  const publicPage=await app.inject('/briefings');assert.match(publicPage.body,/新的来源名称/);
+});
+
 test('保留block的人工版本下架后可从详情页再次确认上架，不创建新版本',async t=>{
   const {app,store,service,feed,post}=await fixture(t);
   store.saveRule({kind:'keyword',name:'须人工确认',pattern:'REVIEWME',replacement:'已脱敏',action:'block',enabled:true},'test-admin');

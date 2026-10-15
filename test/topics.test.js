@@ -494,9 +494,9 @@ test('HTTP 显式站点地址供内部领取与完成邮件使用', async () => 
 });
 
 function dropReviewSchema(db) {
-  // A historical v6/v7 fixture must not retain the later v10 briefing schema.
+  // A historical v6/v7 fixture must not retain the later briefing schema.
   for (const name of ['rules_scan_insert','rules_scan_update','rules_scan_delete','whitelist_scan_insert','whitelist_scan_update','whitelist_scan_delete']) db.exec(`DROP TRIGGER IF EXISTS ${name}`);
-  for (const name of ['briefing_oauth_codes','briefing_oauth_tokens','briefing_oauth_grants','briefing_oauth_clients','briefing_versions','briefings','briefing_tokens','briefing_feeds']) db.exec(`DROP TABLE IF EXISTS ${name}`);
+  for (const name of ['briefing_oauth_codes','briefing_oauth_tokens','briefing_oauth_grants','briefing_oauth_clients','briefing_versions','briefings','briefing_tokens','briefing_feeds','briefing_channels']) db.exec(`DROP TABLE IF EXISTS ${name}`);
   db.exec("DELETE FROM meta WHERE key IN ('scan_config_revision','briefing_auto_publish_paused','briefing_auto_publish_revision','briefing_channels')");
   db.exec('DROP INDEX idx_topics_active_review; DROP INDEX idx_topics_source_report');
   for (const name of ['kind', 'source_report_id', 'source_version_id', 'source_snapshot']) db.exec(`ALTER TABLE topics DROP COLUMN ${name}`);
@@ -514,7 +514,7 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '10');
+    assert.equal(db.getMeta('schema_version'), '11');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
     assert.equal(topic.kind, 'discussion');
@@ -734,7 +734,7 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '10');
+    assert.equal(db.getMeta('schema_version'), '11');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);

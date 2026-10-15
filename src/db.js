@@ -277,6 +277,20 @@ const MIGRATIONS = [
   CREATE TABLE briefing_oauth_codes (code_hash TEXT PRIMARY KEY,grant_id TEXT NOT NULL REFERENCES briefing_oauth_grants(grant_id) ON DELETE CASCADE,client_id TEXT NOT NULL,redirect_uri TEXT NOT NULL,code_challenge TEXT NOT NULL,resource TEXT NOT NULL,scope TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,consumed_at INTEGER,revoked_at INTEGER);
   CREATE INDEX idx_briefing_oauth_codes_grant ON briefing_oauth_codes(grant_id);
   `,
+  // v11：来源改为可维护数据；既有系列保留双协议入口，由原凭据继续限制。
+  `
+  CREATE TABLE briefing_channels (
+    channel_key TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+    builtin INTEGER NOT NULL DEFAULT 0 CHECK(builtin IN (0,1)),
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  INSERT INTO briefing_channels(channel_key,name,name_key,builtin,created_at,updated_at)
+    SELECT key,value,lower(trim(value)),1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    FROM json_each((SELECT value FROM meta WHERE key='briefing_channels'));
+  ALTER TABLE briefing_feeds ADD COLUMN transports TEXT NOT NULL DEFAULT '["mcp","http"]'
+    CHECK(transports IN ('["mcp"]','["http"]','["mcp","http"]'));
+  DELETE FROM meta WHERE key='briefing_channels';
+  `,
 ];
 
 export function openDb(path) {

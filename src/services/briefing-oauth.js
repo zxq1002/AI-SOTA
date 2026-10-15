@@ -214,7 +214,7 @@ export function createBriefingOAuth(db, {
       client(item.clientId);
       for (const id of ids) {
         const feed = db.get('SELECT * FROM briefing_feeds WHERE id=:id', { id });
-        if (!feed || !feed.enabled || feed.channel_key !== channelKey) fail('access_denied', 'Series is unavailable for this channel', 403);
+        if (!feed || !feed.enabled || feed.channel_key !== channelKey || !JSON.parse(feed.transports).includes('mcp')) fail('access_denied', 'Series is unavailable for this channel', 403);
       }
       const time = now();
       if (item.expiresAt <= time) fail('invalid_request', 'Authorization request expired', 410);
