@@ -157,6 +157,11 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 - Cloudflare 侧设置：SSL/TLS 加密模式选 **Full (strict)**（Flexible 会与源站的 HTTPS 跳转形成循环），**关闭 Always Use HTTPS**（否则验证请求会被跳转到 HTTPS，源站首次签发前没有证书，申请失败）。HTTP 到 HTTPS 的跳转由 Caddy 完成。
 - 真实客户端 IP：部署时从 `https://www.cloudflare.com/ips-v4`、`ips-v6` 获取回源 IP 段（失败时用脚本内置列表），Caddy 只对来自这些网段的请求读取 `CF-Connecting-IP`，并把转给应用的 `X-Forwarded-For` 替换为该 IP。不使用 `X-Forwarded-For` 取 IP，是因为 Cloudflare 会保留客户端自带的该头，可被伪造（Caddy 文档 `reverse_proxy` 章节有同样提示）。绕过 Cloudflare 直连源站的请求，伪造的头一律无效，按连接地址计。限流、后台来源白名单、审计记录因此都基于访客真实 IP。
 - Cloudflare 回源 IP 段偶有变化，重新部署即可更新。
+- **启用简报 MCP／OAuth 或外部智能体推送时，关闭 Bot Fight Mode**（Cloudflare 控制台“安全性 → 机器人”）。它会对 ChatGPT 等平台从云端发出的 API 请求发起托管质询，服务端程序无法完成质询，请求停在 Cloudflare 边缘、不到达源站：
+  - 现象：ChatGPT 添加连接器提示“部分应用设置未通过验证”，或定时推送失败；源站应用日志没有对应记录（被拒的 OAuth 请求本应记为 `Briefing OAuth request rejected`），后台也没有 `briefing.oauth.client.register` 操作记录。
+  - 确认：在“安全性 → 事件”按时间与路径（`/mcp/`、`/oauth/`、`/.well-known/oauth-`）筛选，可见动作 `managed_challenge`、来源 `bot_fight_mode` 的事件。2026-10-15 联调时，ChatGPT 的请求来自 Microsoft AS8075，User-Agent 为 `Python aiohttp`；从普通网络伪造 ChatGPT 的 User-Agent 不会触发，因此本地探测无法复现。
+  - 免费版 Bot Fight Mode 不运行在规则引擎上，WAF 自定义规则或页面规则的 Skip／Bypass／Allow 对它无效（来源：Cloudflare 文档 Bot Fight Mode 页），只能整体关闭；需要按路径豁免时改用付费的 Super Bot Fight Mode 加 Skip 规则，或用 IP 访问规则放行平台出口地址（需长期维护）。
+  - 关闭后，应用自身的接口限流、OAuth 校验与注册窗口、后台来源白名单、登录与两步验证仍然有效，DDoS 与 WAF 托管规则不受影响。AI Labyrinth（事件中的 `link_maze`）只向 HTML 页面插入隐藏链接，不影响 JSON 接口，可保留。
 
 `ACME_EMAIL` 可选，用于 ACME 账号联系与账号找回；Let's Encrypt 已于 2025 年停止发送到期提醒邮件（来源：Let's Encrypt 官方博客公告），所以建议定期执行 `./deploy/deploy.sh status` 或 `cert` 查看剩余天数，剩余不足 14 天时脚本会告警（正常情况下不会出现）。
 

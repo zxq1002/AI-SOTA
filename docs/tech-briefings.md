@@ -44,6 +44,8 @@ HTTP 提交：`POST /briefings-api/v1/briefings`，Authorization 为 Bearer 固�
 
 TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 → 登录安全 → 两步验证」启用（`/admin/settings#security`）：用 Google Authenticator、Microsoft Authenticator、1Password 等扫码，再输入验证码确认。OAuth 连接页显示当前状态，并提供直达按钮。批准授权需使用新的验证码，登录使用过的同一验证码不能重复批准。
 
+域名经 Cloudflare 代理时，须先关闭 Bot Fight Mode，否则平台云端的注册、令牌与 MCP 请求会被边缘质询拦截，见[部署与运维](deployment.md)中的 Cloudflare 说明。
+
 首次连接顺序：其他客户端先在“OAuth 授权管理”登记精确 HTTPS 回调（ChatGPT 有内置规则）→ 后台开 15 分钟注册窗口 → 在支持的 MCP 客户端创建连接器 → 浏览器登录后台确认来源、系列、权限及离线刷新并使用新的 TOTP → 核对接收回执。后台 IP 白名单仍保护授权确认页，客户端云端直接调用的 token／MCP 端点使用独立认证和限流。
 
 回调地址是 OAuth 客户端配置，与来源名单分开。内置 ChatGPT 的两种受限 HTTPS 回调：授权服务器声明支持 RFC 9207 `iss`（本站如此）时使用的固定回调 `https://chatgpt.com/connector_platform_oauth_redirect`，以及按连接区分的 `chatgpt.com/connector/oauth/…`，无需手工登记；其他客户端在后台登记来自其官方配置的精确 HTTPS 回调，最多 20 个，不接受通配符、片段、用户名密码、路径归并或 OAuth 响应参数。固定查询参数及 HTTPS 端口可以使用，注册、授权和兑换时均精确匹配。保存回调配置须有后台登录、CSRF、新的 TOTP 和正确的配置修订号；移除回调会原子停用关联客户端并吊销其授权，重新加入不自动恢复。客户端需手动恢复后重新授权，旧令牌仍然失效。
