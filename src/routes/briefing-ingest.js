@@ -151,7 +151,7 @@ function safeOutput(value) {
 }
 
 /** Registers an encapsulated plugin, independent from /api and /admin auth. */
-export function registerBriefingIngest(app, { briefings, oauth, config = {}, log = app.log, clock = Date.now } = {}) {
+export function registerBriefingIngest(app, { briefings, oauth, config = {}, log = app.log, clock = Date.now, onPendingReview } = {}) {
   const { hosts, origins } = hostConfig(config);
   const validLimit = fixedWindow({ max: config.briefingsRatePerMin || 20, clock });
   const invalidIpLimit = fixedWindow({ max: config.briefingsInvalidRatePerMin || 40, clock });
@@ -220,6 +220,12 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
       if (count) active.set(key, count); else active.delete(key);
     }
   }
+  // 机器提交进入待审时异步通知管理员：不等待发送、不影响回执；重复提交（取回原回执）不再通知。
+  function announcePending(result, req, transport) {
+    if (typeof onPendingReview !== 'function' || result?.submission_status !== 'pending_review' || result.duplicate) return;
+    const credential = req.briefingIdentity?.kind === 'oauth' ? 'oauth' : 'fixed';
+    Promise.resolve().then(() => onPendingReview({ receipt: result, credential, transport })).catch(() => {});
+  }
   function checkScope(req, scope, feedId) {
     req.briefingScope = scope ?? undefined;
     const granted = req.briefingIdentity.scopes || [];
@@ -239,7 +245,10 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
           const params = request.params;
           let value, isError = false;
           try {
-            if (params.name === 'submit_tech_briefing') value = safeOutput(await briefings.submit(params.arguments, req.briefingIdentity, { transport: 'mcp', signal }));
+            if (params.name === 'submit_tech_briefing') {
+              value = safeOutput(await briefings.submit(params.arguments, req.briefingIdentity, { transport: 'mcp', signal }));
+              announcePending(value, req, 'mcp');
+            }
             else if (params.name === 'list_authorized_feeds') value = safeFeedList(await briefings.listAuthorizedFeeds(req.briefingIdentity, { transport: 'mcp' }));
             else {
               if (Object.keys(params.arguments).some(key => !['feed_id', 'brief_date'].includes(key)) || typeof params.arguments.feed_id !== 'string' || typeof params.arguments.brief_date !== 'string') throw new BriefingError('feed_id and brief_date are required strings');
@@ -300,7 +309,11 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
     machine.post(HTTP_PATH, { config: MACHINE_CONFIG, bodyLimit: BRIEFING_BODY_LIMIT }, async (req, reply) => {
       if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) fail(415, 'unsupported_media_type', 'Use application/json');
       checkScope(req, scopes.submit_tech_briefing, req.body?.feed_id);
-      return work(req, async signal => reply.send(safeOutput(await briefings.submit(req.body, req.briefingIdentity, { transport: 'http', signal }))));
+      return work(req, async signal => {
+        const result = safeOutput(await briefings.submit(req.body, req.briefingIdentity, { transport: 'http', signal }));
+        announcePending(result, req, 'http');
+        return reply.send(result);
+      });
     });
     machine.get(`${HTTP_PATH}/:feedId/:briefDate/status`, { config: MACHINE_CONFIG }, async req => {
       checkScope(req, scopes.get_briefing_submission_status, req.params.feedId);

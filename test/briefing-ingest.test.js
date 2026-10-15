@@ -31,7 +31,7 @@ async function fixture(t, options = {}) {
   // 认证（onRequest）完成后、正文解析前的窗口，用于模拟在途请求期间凭据变化。
   if (options.preParsing) app.addHook('preParsing', async (req) => { await options.preParsing(req); });
   const config = { publicUrl: 'https://briefings.test', ...options.config };
-  registerBriefingIngest(app, { briefings: options.wrap ? options.wrap(briefings) : briefings, oauth: options.oauth === null ? undefined : oauth, config, log: { error: (...data) => logs.push(data) }, clock: options.clock || Date.now });
+  registerBriefingIngest(app, { briefings: options.wrap ? options.wrap(briefings) : briefings, oauth: options.oauth === null ? undefined : oauth, config, log: { error: (...data) => logs.push(data) }, clock: options.clock || Date.now, onPendingReview: options.onPendingReview });
   await app.ready();
   t.after(async () => { await app.close(); db.close(); });
   const payload = (extra = {}) => ({ feed_id: feed.id, brief_date: '2026-10-13', title: '今日科技', generated_at: '2026-10-13T09:00:00+08:00', markdown: '完整且公开的科技新闻简报内容。', ...extra });
@@ -388,5 +388,32 @@ test('认证后、正文解析前吊销或到期的固定令牌，清单与状�
       }
     }
   }
+});
+
+test('机器提交进入待审时触发通知：自动上架与重复提交不触发，HTTP 与 MCP 标明提交方式', async t => {
+  const notices = [];
+  const f = await fixture(t, { onPendingReview: (notice) => { notices.push(notice); throw new Error('通知失败不影响回执'); } });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await f.post()).json().submission_status, 'adopted');
+  await settle();
+  assert.equal(notices.length, 0, '自动上架不通知');
+  const revision = f.payload({ markdown: '改写后的公开科技新闻简报。' });
+  const pending = await f.post(revision);
+  assert.equal(pending.statusCode, 200, pending.body);
+  assert.equal(pending.json().submission_status, 'pending_review');
+  await settle();
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].transport, 'http');
+  assert.equal(notices[0].credential, 'fixed');
+  assert.equal(notices[0].receipt.review_reason, 'existing_slot_revision');
+  assert.equal(notices[0].receipt.briefing_id, pending.json().briefing_id);
+  assert.equal((await f.post(revision)).json().duplicate, true);
+  await settle();
+  assert.equal(notices.length, 1, '重复提交取回原回执，不再通知');
+  const mcp = await f.rpc('tools/call', { name: 'submit_tech_briefing', arguments: f.payload({ markdown: 'MCP 再次改写的公开科技新闻简报。' }) });
+  assert.equal(mcp.json().result.structuredContent.submission_status, 'pending_review');
+  await settle();
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].transport, 'mcp');
 });
 
