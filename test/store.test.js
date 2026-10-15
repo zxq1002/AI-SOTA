@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { openDb } from '../src/db.js';
 import { createStore } from '../src/services/store.js';
 
@@ -147,4 +150,14 @@ test('后台分组候选完整读取超过 2000 篇的报告，仅排除本组�
   assert.equal(candidates.find((r) => r.id === 2).group_id, other, '其他分组的私密报告仍可由管理员移入');
   assert.ok(candidates.some((r) => r.id === 3), '下架报告仍可加入分组');
   assert.deepEqual(Object.keys(candidates[0]).sort(), ['group_id', 'id', 'title'], '只加载下拉框所需字段');
+});
+
+test('openDb 在数据库版本高于代码支持的迁移版本时拒绝启动', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sota-db-test-'));
+  const file = join(dir, 'future.db');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = openDb(file);
+  db.setMeta('schema_version', '999');
+  db.close();
+  assert.throws(() => openDb(file), /数据库版本 \(999\) 高于当前代码支持的版本/);
 });

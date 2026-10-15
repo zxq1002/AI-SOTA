@@ -270,7 +270,59 @@ export function createBriefingStore(
           target,
           detail: detail ? json(detail) : null,
         });
-  const channels = () => parse(db.getMeta('briefing_channels'), {});
+  const listChannels = () => db.all('SELECT * FROM briefing_channels ORDER BY builtin DESC,created_at,channel_key');
+  const channels = () => Object.fromEntries(listChannels().map((row) => [row.channel_key, row.name]));
+  function channelName(value) {
+    const name = text(value, '来源名称', 80, { required: true }).normalize('NFKC').replace(/\s+/gu, ' ').trim();
+    if (!name || count(name) > 80 || /[\u0000-\u001f\u007f-\u009f]/u.test(name)) fail('来源名称长度或内容无效');
+    return { name, name_key: name.toLowerCase() };
+  }
+  function ensureChannel(value, actor) {
+    const input = channelName(value),
+      existing = db.get('SELECT * FROM briefing_channels WHERE name_key=:name_key', { name_key: input.name_key });
+    if (existing) return existing.channel_key;
+    const key = opaque('bc_'),
+      t = now();
+    db.run(
+      'INSERT INTO briefing_channels(channel_key,name,name_key,created_at,updated_at) VALUES(:key,:name,:name_key,:t,:t)',
+      { key, ...input, t },
+    );
+    audit(actor, 'briefing.source_create', key, { name: input.name });
+    return key;
+  }
+  function renameChannel(key, value, actor = 'admin') {
+    return db.tx(() => {
+      const row = db.get('SELECT * FROM briefing_channels WHERE channel_key=:key', { key: String(key) });
+      if (!row) fail('来源不存在', 404, 'not_found');
+      if (row.builtin) fail('预置来源名称不可修改');
+      const input = channelName(value);
+      if (
+        db.get('SELECT channel_key FROM briefing_channels WHERE name_key=:name_key AND channel_key<>:key', {
+          name_key: input.name_key,
+          key: row.channel_key,
+        })
+      )
+        fail('来源名称已存在', 409, 'source_name_exists');
+      db.run('UPDATE briefing_channels SET name=:name,name_key=:name_key,updated_at=:t WHERE channel_key=:key', {
+        ...input,
+        t: now(),
+        key: row.channel_key,
+      });
+      audit(actor, 'briefing.source_rename', row.channel_key, { name: input.name });
+      return row.channel_key;
+    });
+  }
+  function feedTransports(value) {
+    if (
+      !Array.isArray(value) ||
+      !value.length ||
+      value.length > 2 ||
+      new Set(value).size !== value.length ||
+      value.some((v) => !['mcp', 'http'].includes(v))
+    )
+      fail('请至少选择一种有效推送方式');
+    return ['mcp', 'http'].filter((v) => value.includes(v));
+  }
   const scanRevision = () => {
     const n = Number(db.getMeta('scan_config_revision'));
     if (!Number.isSafeInteger(n) || n < 1) fail('扫描配置不可读', 503, 'scan_config_error');
@@ -305,14 +357,16 @@ export function createBriefingStore(
           ...row,
           feed_id: row.id,
           display_name: row.name,
+          channel_name: channels()[row.channel_key],
+          transports: parse(row.transports, []),
         }
       : null;
   }
   function feedInput(input, existing) {
-    whitelist(input, ['channel_key', 'name', 'enabled', 'publish_policy'], '系列');
+    whitelist(input, ['channel_key', 'name', 'enabled', 'publish_policy', 'transports'], '系列');
     const channel = own(input, 'channel_key') ? input.channel_key : existing?.channel_key;
-    if (typeof channel !== 'string' || !own(channels(), channel)) fail('渠道无效');
-    if (existing && channel !== existing.channel_key) fail('已有系列不能更换渠道');
+    if (typeof channel !== 'string' || !own(channels(), channel)) fail('来源无效');
+    if (existing && channel !== existing.channel_key) fail('已有系列不能更换来源');
     const name = text(own(input, 'name') ? input.name : existing?.name, 'name', 100, {
       required: true,
     });
@@ -325,15 +379,24 @@ export function createBriefingStore(
       name,
       enabled: enabled ? 1 : 0,
       publish_policy: policy,
+      transports: json(
+        feedTransports(own(input, 'transports') ? input.transports : (existing?.transports ?? ['mcp', 'http'])),
+      ),
     };
   }
   function createFeed(input, actor) {
-    const row = feedInput(input);
-    const id = opaque('bf_'),
-      t = now();
     return db.tx(() => {
+      const sourceInput = { ...input };
+      if (own(sourceInput, 'channel_name')) {
+        if (own(sourceInput, 'channel_key')) fail('请选择已有来源或输入新来源');
+        sourceInput.channel_key = ensureChannel(sourceInput.channel_name, actor);
+        delete sourceInput.channel_name;
+      }
+      const row = feedInput(sourceInput),
+        id = opaque('bf_'),
+        t = now();
       db.run(
-        'INSERT INTO briefing_feeds(id,channel_key,name,enabled,publish_policy,created_at,updated_at) VALUES(:id,:channel_key,:name,:enabled,:publish_policy,:t,:t)',
+        'INSERT INTO briefing_feeds(id,channel_key,name,enabled,publish_policy,transports,created_at,updated_at) VALUES(:id,:channel_key,:name,:enabled,:publish_policy,:transports,:t,:t)',
         {
           ...row,
           id,
@@ -343,6 +406,7 @@ export function createBriefingStore(
       audit(actor, 'briefing.feed_create', id, {
         channel: row.channel_key,
         policy: row.publish_policy,
+        transports: parse(row.transports, []),
       });
       return getFeed(id);
     });
@@ -353,11 +417,12 @@ export function createBriefingStore(
       if (!existing) fail('系列不存在', 404, 'not_found');
       const row = feedInput(input, existing);
       db.run(
-        'UPDATE briefing_feeds SET name=:name,enabled=:enabled,publish_policy=:publish_policy,policy_revision=policy_revision+1,updated_at=:t WHERE id=:id',
+        'UPDATE briefing_feeds SET name=:name,enabled=:enabled,publish_policy=:publish_policy,transports=:transports,policy_revision=policy_revision+1,updated_at=:t WHERE id=:id',
         {
           name: row.name,
           enabled: row.enabled,
           publish_policy: row.publish_policy,
+          transports: row.transports,
           t: now(),
           id: existing.id,
         },
@@ -365,6 +430,7 @@ export function createBriefingStore(
       audit(actor, 'briefing.feed_update', id, {
         enabled: row.enabled,
         policy: row.publish_policy,
+        transports: parse(row.transports, []),
       });
       return getFeed(id);
     });
@@ -377,10 +443,11 @@ export function createBriefingStore(
       .map((f) => ({
         ...f,
         channel_name: channels()[f.channel_key],
+        transports: parse(f.transports, []),
       }));
   }
   function listPublicFeeds() {
-    return db.all(`SELECT f.id,f.name,f.channel_key FROM briefing_feeds f
+    return db.all(`SELECT f.id,f.name,f.channel_key,c.name AS channel_name FROM briefing_feeds f JOIN briefing_channels c ON c.channel_key=f.channel_key
       WHERE EXISTS(SELECT 1 FROM briefings b WHERE b.feed_id=f.id AND b.status='published' AND b.current_version_id IS NOT NULL)
       ORDER BY f.created_at,f.id`);
   }
@@ -389,6 +456,7 @@ export function createBriefingStore(
     const { token_hash, ...rest } = row;
     return {
       ...rest,
+      channel_name: channels()[row.channel_key],
       feed_ids: parse(row.feed_ids, []),
       scopes: parse(row.scopes, []),
       transports: parse(row.transports, []),
@@ -403,7 +471,7 @@ export function createBriefingStore(
       channel = text(input.channel_key, 'channel_key', 32, {
         required: true,
       });
-    if (!own(channels(), channel)) fail('渠道无效');
+    if (!own(channels(), channel)) fail('来源无效');
     const feeds = input.feed_ids,
       scopes = input.scopes,
       transports = input.transports;
@@ -429,6 +497,11 @@ export function createBriefingStore(
       new Set(transports).size !== transports.length
     )
       fail('传输用途无效');
+    if (
+      scopes.includes('briefings:submit') &&
+      transports.some((transport) => !feeds.some((id) => getFeed(id).transports.includes(transport)))
+    )
+      fail('凭据的推送方式必须用于至少一个所选系列');
     const expires_at = own(input, 'expires_at') ? iso(input.expires_at, 'expires_at') : null;
     if (expires_at && Date.parse(expires_at) <= instant().getTime()) fail('令牌期限须在未来');
     const token = opaque('bsf_'),
@@ -519,7 +592,7 @@ export function createBriefingStore(
         tokenHash,
         channelKey: auth.channel_key,
         feedIds: parse(auth.feed_ids, []),
-        scopes: auth.scope.split(' ').filter(Boolean),
+        scopes: access.scopes,
         transport,
         resource: auth.resource,
         connectionId: 'oauth:' + auth.grant_id,
@@ -534,6 +607,7 @@ export function createBriefingStore(
       if (!feed || feed.channel_key !== identity.channelKey || !identity.feedIds.includes(feed.id))
         fail('系列未授权', 403, 'forbidden_feed');
       if (writing && !feed.enabled) fail('系列已停用', 403, 'feed_disabled');
+      if (writing && !feed.transports.includes(transport)) fail('此系列不允许该推送方式', 403, 'invalid_transport');
     }
     return identity;
   }
@@ -1798,6 +1872,8 @@ export function createBriefingStore(
   return {
     db,
     channels,
+    listChannels,
+    renameChannel,
     getFeed,
     listFeeds,
     listPublicFeeds,

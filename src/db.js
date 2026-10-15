@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 // 迁移按顺序追加，已执行的版本号记录在 meta.schema_version
-const MIGRATIONS = [
+export const MIGRATIONS = [
   `
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 
@@ -277,6 +277,29 @@ const MIGRATIONS = [
   CREATE TABLE briefing_oauth_codes (code_hash TEXT PRIMARY KEY,grant_id TEXT NOT NULL REFERENCES briefing_oauth_grants(grant_id) ON DELETE CASCADE,client_id TEXT NOT NULL,redirect_uri TEXT NOT NULL,code_challenge TEXT NOT NULL,resource TEXT NOT NULL,scope TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,consumed_at INTEGER,revoked_at INTEGER);
   CREATE INDEX idx_briefing_oauth_codes_grant ON briefing_oauth_codes(grant_id);
   `,
+  // v11：来源改为可维护数据；既有系列保留双协议入口，由原凭据继续限制。
+  `
+  CREATE TABLE briefing_channels (
+    channel_key TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+    builtin INTEGER NOT NULL DEFAULT 0 CHECK(builtin IN (0,1)),
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  INSERT INTO briefing_channels(channel_key,name,name_key,builtin,created_at,updated_at)
+    SELECT key,value,lower(trim(value)),1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    FROM json_each((SELECT value FROM meta WHERE key='briefing_channels'));
+  ALTER TABLE briefing_feeds ADD COLUMN transports TEXT NOT NULL DEFAULT '["mcp","http"]'
+    CHECK(transports IN ('["mcp"]','["http"]','["mcp","http"]'));
+  DELETE FROM meta WHERE key='briefing_channels';
+  `,
+  // v12：旧客户端仍为公共客户端；旧访问令牌沿用原授权范围。
+  `
+  ALTER TABLE briefing_oauth_clients ADD COLUMN token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none'
+    CHECK(token_endpoint_auth_method IN ('none','client_secret_basic'));
+  ALTER TABLE briefing_oauth_clients ADD COLUMN client_secret_hash TEXT
+    CHECK((token_endpoint_auth_method='none' AND client_secret_hash IS NULL) OR
+      (token_endpoint_auth_method='client_secret_basic' AND client_secret_hash IS NOT NULL AND length(client_secret_hash)=64));
+  ALTER TABLE briefing_oauth_tokens ADD COLUMN scope TEXT CHECK(scope IS NULL OR length(scope)>0);
+  `,
 ];
 
 export function openDb(path) {
@@ -293,6 +316,9 @@ function migrate(db) {
   if (hasMeta) {
     const row = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get();
     current = row ? Number(row.value) : 0;
+  }
+  if (current > MIGRATIONS.length) {
+    throw new Error(`数据库版本 (${current}) 高于当前代码支持的版本 (${MIGRATIONS.length})，拒绝启动；请升级应用或恢复数据库备份`);
   }
   for (let i = current; i < MIGRATIONS.length; i++) {
     db.exec('BEGIN');

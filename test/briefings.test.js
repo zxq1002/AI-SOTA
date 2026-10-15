@@ -46,7 +46,7 @@ test('公开系列仅含有上架简报的最小字段，停用接收不隐藏�
   const {briefings,feed,input,submit,cas}=fixture(t);
   briefings.createFeed({channel_key:'claude',name:'内部未公开系列'});
   const {briefing_id:id}=submit(input());briefings.updateFeed(feed.id,{enabled:false});
-  assert.deepEqual(briefings.listPublicFeeds().map(row=>({...row})),[{id:feed.id,name:feed.name,channel_key:'muse'}]);
+  assert.deepEqual(briefings.listPublicFeeds().map(row=>({...row})),[{id:feed.id,name:feed.name,channel_key:'muse',channel_name:'Muse'}]);
   briefings.unpublish(id,cas(id));assert.deepEqual(briefings.listPublicFeeds(),[]);
 });
 
@@ -70,7 +70,7 @@ test('同归属日按实际生成时间排序，正确处理不同的时区偏�
 
 test('独立迁移与合格机器首稿自动采用，不持久化原稿；重复仅返回原处置',t=>{
   const {db,briefings,input,submit,cas}=fixture(t);
-  assert.equal(db.getMeta('schema_version'),'10');
+  assert.equal(db.getMeta('schema_version'),'12');
   const result=submit(input({run_id:'first-run'}));assert.equal(result.submission_status,'adopted');assert.equal(result.briefing_status,'published');assert.equal(result.pending_revision,null);assert.equal(result.version_seq,1);
   const row=db.get('SELECT * FROM briefings WHERE id=:id',{id:result.briefing_id});assert.equal(row.pending_raw,null);assert.equal(row.pending_meta,null);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM reports').n,0);assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n,0);

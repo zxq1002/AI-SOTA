@@ -85,7 +85,7 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
   const origin = trustedSiteOrigin(config.publicUrl);
   const httpsOrigin = origin && new URL(origin).protocol === 'https:' ? origin : '';
   function connections(req, reply, created) {
-    return sendHtml(reply, view.briefingConnectionsPage({ feeds: briefings.listFeeds(), tokens: briefings.listTokens(), created,
+    return sendHtml(reply, view.briefingConnectionsPage({ feeds: briefings.listFeeds(), channels: briefings.listChannels(), tokens: briefings.listTokens(), created,
       paused: briefings.getAutoPublishState().paused, canonicalMcp: httpsOrigin ? `${httpsOrigin}/mcp/briefings` : '',
       canonicalHttp: httpsOrigin ? `${httpsOrigin}/briefings-api/v1/briefings` : '', ...adminContext(req, reply) }));
   }
@@ -118,17 +118,22 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     admin.get('/admin/briefings/connections', async (req, reply) => connections(req, reply));
     admin.post('/admin/briefings/feeds', { bodyLimit: 32768 }, async (req, reply) => {
       const b = req.body || {};
-      briefings.createFeed({ channel_key: text(b.channel_key, '智能体'), name: text(b.name, '系列名称'), enabled: b.enabled === '1', publish_policy: 'manual_review' }, actor(req));
+      const source = b.channel_key === '__new__' ? { channel_name: text(b.channel_name, '来源名称') } : { channel_key: text(b.channel_key, '来源') };
+      briefings.createFeed({ ...source, name: text(b.name, '系列名称'), transports: arrayOf(b.transports), enabled: b.enabled === '1', publish_policy: 'manual_review' }, actor(req));
       return go(reply, '/admin/briefings/connections');
     });
     admin.post('/admin/briefings/feeds/:id', { bodyLimit: 32768 }, async (req, reply) => {
       const b = req.body || {};
-      briefings.updateFeed(req.params.id, { name: text(b.name, '系列名称'), enabled: b.enabled === '1', publish_policy: text(b.publish_policy, '发布策略') }, actor(req));
+      briefings.updateFeed(req.params.id, { name: text(b.name, '系列名称'), transports: arrayOf(b.transports), enabled: b.enabled === '1', publish_policy: text(b.publish_policy, '发布策略') }, actor(req));
+      return go(reply, '/admin/briefings/connections');
+    });
+    admin.post('/admin/briefings/channels/:id', { bodyLimit: 16384 }, async (req, reply) => {
+      briefings.renameChannel(req.params.id, text(req.body?.name, '来源名称'), actor(req));
       return go(reply, '/admin/briefings/connections');
     });
     admin.post('/admin/briefings/tokens', { bodyLimit: 32768 }, async (req, reply) => {
       const b = req.body || {};
-      const input = { name: text(b.name, '用途名称'), channel_key: text(b.channel_key, '智能体'),
+      const input = { name: text(b.name, '用途名称'), channel_key: text(b.channel_key, '来源'),
         feed_ids: arrayOf(b.feed_ids), scopes: arrayOf(b.scopes), transports: arrayOf(b.transports) };
       if (b.expires_at) input.expires_at = text(b.expires_at, '到期时间');
       const created = briefings.createToken(input, actor(req));

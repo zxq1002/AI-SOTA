@@ -14,9 +14,11 @@ const REVOCATION_REASONS = {
 };
 const revocationReason = (reason) => Object.hasOwn(REVOCATION_REASONS, reason) ? REVOCATION_REASONS[reason] : '授权已失效，请重新授权';
 
-export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state, totpEnabled, csrf }) {
+export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state, totpEnabled, csrf, message }) {
+  const callbacks = state.trustedRedirects || { revision: 0, uris: [] };
   return html`
-    <section class="panel"><h2>连接地址</h2><p class="desc">在 ChatGPT 创建连接器时填写下面的 MCP 地址，保持路径不变。</p>
+    ${message ? html`<p class="flash error" role="alert">${message}</p>` : ''}
+    <section class="panel"><h2>连接地址</h2><p class="desc">在支持 OAuth 的 MCP 客户端创建连接时填写下面的地址。OAuth 可用于所有简报来源，实际权限由管理员批准的系列决定。</p>
       ${enabled ? html`<div class="token-once">${resource}</div>` : html`<p class="flash error" role="alert">尚未配置可信的 HTTPS 站点地址，OAuth 连接暂不可用。</p>`}
     </section>
     <div class="oauth-setup-grid">
@@ -32,9 +34,13 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
         <div class="form-actions"><a class="btn ${totpEnabled ? '' : 'primary'}" href="/admin/settings#security">${totpEnabled ? '查看登录安全设置' : '去启用两步验证'}</a></div>
       </section>
     </div>
-    <section class="panel"><h2>首次连接</h2><p class="desc">完成两项配置后，按下面的顺序接入 ChatGPT。</p>
-      <ol class="oauth-steps"><li>开启下方的 15 分钟注册窗口。</li><li>在 ChatGPT 创建连接器，填写上方 MCP 地址。</li><li>进入本站的授权确认页，选择允许的系列与权限，并输入验证器中的新验证码。</li><li>手动提交一份测试简报，核对接收回执后再设置排程。</li></ol>
+    <section class="panel"><h2>客户端兼容范围</h2><p>支持云端后端通过动态注册（DCR）接入，授权码与刷新流程均使用可信 MCP 地址作为 resource。机密客户端通过 HTTP Basic 在兑换、刷新和吊销时认证，仍须验证 PKCE；不接受把密钥放进正文或网址。访问 MCP 仍使用 Bearer 访问令牌。</p><p class="hint">目前未提供 CIMD、后台直接创建预注册 client_id、浏览器跨域直连（CORS）或 HTTP localhost 回调。仅支持这些方式的客户端暂不能直接连接；DCR 取得的 client_id 可手工填入支持静态 ID 的客户端。实际平台仍需联调。</p><p class="hint">刷新可省略 scope 沿用原授权，或申请其子集；缩小仅约束新 access token，不改写原授权。需要持续只读时，应申请只读授权。</p></section>
+    <section class="panel"><h2>首次连接</h2><p class="desc">完成两项配置后，按下面的顺序接入 MCP 客户端。</p>
+      <ol class="oauth-steps"><li>其他客户端先登记精确 HTTPS 回调；ChatGPT 使用内置规则。</li><li>开启下方的 15 分钟注册窗口。</li><li>在 MCP 客户端创建连接器，填写上方 MCP 地址。</li><li>进入本站的授权确认页，选择允许的系列与权限，并输入验证器中的新验证码。</li><li>手动提交一份测试简报，核对接收回执后再设置排程。</li></ol>
       <p class="hint">登录使用过的验证码不能再次批准授权，必要时等待下一组验证码。授权到期或吊销后，可沿用原客户端重新授权，无需重开注册窗口。</p>
+    </section>
+    <section class="panel"><h2>受信客户端回调</h2><p class="desc">回调地址属于 OAuth 客户端，与简报来源无关。已内置 ChatGPT 的受限 HTTPS 回调规则，兼容现有连接；其他客户端先在此登记精确回调，再开启注册窗口。支持公共客户端（none）与机密客户端（client_secret_basic），均须 PKCE S256。公共客户端注册时须显式选择 none；未指定时按标准使用 Basic，密钥仅由注册响应返回一次，本站不保存明文。</p>
+      <details class="fold"><summary>配置其他客户端回调</summary><form method="post" action="/admin/oauth/callbacks">${csrfField(csrf)}<input type="hidden" name="revision" value="${callbacks.revision}"><div class="field"><label for="oauth-trusted-callbacks">允许注册的精确 HTTPS 回调地址</label><textarea id="oauth-trusted-callbacks" name="trusted_redirects" rows="4" spellcheck="false" placeholder="https://你的客户端域名/oauth/callback">${callbacks.uris.join('\n')}</textarea><span class="hint">每行一个，最多 20 个；不支持通配符、片段、用户名密码或 OAuth 响应参数。地址须从客户端官方配置中取得，固定查询参数和 HTTPS 端口须精确一致。</span></div><p class="hint">保存会替换此列表。移除回调会停用使用它的已注册客户端，并吊销其授权；重新加入地址后仍需手动恢复客户端并重新授权。内置 ChatGPT 规则不受此列表影响。</p><div class="field oauth-code-field"><label for="oauth-callback-code">本次验证码</label><input id="oauth-callback-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></div><button class="btn" type="submit" data-confirm="确认更新受信回调" ${enabled && totpEnabled ? '' : raw('disabled')}>保存回调配置</button></form></details>
     </section>
     <section class="panel"><h2>注册窗口 <span class="badge ${state.registration.open ? 'ok' : 'off'}">${state.registration.open ? '已开启' : '已关闭'}</span></h2>
       <p class="desc">${state.registration.open ? `将于 ${dateTime(new Date(state.registration.expiresAt).toISOString())} 自动关闭（北京时间）。` : '仅在首次创建或重建连接器时开启，15 分钟后自动关闭。'}</p>
@@ -48,14 +54,14 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
     <section class="panel"><h2>客户端</h2><p class="desc">已授权的客户端会保留，方便到期或吊销后重新授权。</p>
       ${state.clients.length ? html`<div class="oauth-list">${state.clients.map((client) => html`<article class="oauth-connection">
         <div class="page-head"><strong>${client.client_name}</strong><span class="badge ${client.disabled_at === null ? 'ok' : 'off'}">${client.disabled_at === null ? '启用' : '停用'}</span></div>
-        <dl class="oauth-facts"><dt>客户端 ID</dt><dd><code>${client.client_id}</code></dd><dt>授权记录</dt><dd>${client.first_authorized_at === null ? '从未授权' : '曾成功授权'}</dd></dl>
+        <dl class="oauth-facts"><dt>客户端 ID</dt><dd><code>${client.client_id}</code></dd><dt>客户端认证</dt><dd>${client.token_endpoint_auth_method === 'client_secret_basic' ? '机密客户端 · HTTP Basic（密钥由客户端保存）' : '公共客户端 · none'}</dd><dt>回调地址</dt><dd class="oauth-code">${JSON.parse(client.redirect_uris || '[]').join('、')}</dd><dt>授权记录</dt><dd>${client.first_authorized_at === null ? '从未授权' : '曾成功授权'}</dd></dl>
         <form class="form-actions" method="post" action="/admin/oauth/clients/${encodeURIComponent(client.client_id)}/${client.disabled_at === null ? 'disable' : 'enable'}">${csrfField(csrf)}<button class="btn" data-confirm="${client.disabled_at === null ? '确认停用并吊销授权' : '确认恢复客户端'}">${client.disabled_at === null ? '停用并吊销授权' : '恢复客户端（仍需重新授权）'}</button></form>
-        <details class="fold"><summary>永久删除客户端</summary><form method="post" action="/admin/oauth/clients/${encodeURIComponent(client.client_id)}/delete">${csrfField(csrf)}<p class="hint">删除会吊销授权。ChatGPT 可能缓存旧客户端 ID；需先开注册窗口，再在 ChatGPT 删除并重建连接器。</p><label class="check"><input type="checkbox" name="confirm" value="delete" required> 确认永久删除</label><div class="form-actions"><button class="btn danger" data-confirm="确认永久删除">删除客户端</button></div></form></details>
+        <details class="fold"><summary>永久删除客户端</summary><form method="post" action="/admin/oauth/clients/${encodeURIComponent(client.client_id)}/delete">${csrfField(csrf)}<p class="hint">删除会吊销授权。客户端可能缓存旧 ID（例如 ChatGPT）；需先开注册窗口，再在相应客户端删除并重建连接器。</p><label class="check"><input type="checkbox" name="confirm" value="delete" required> 确认永久删除</label><div class="form-actions"><button class="btn danger" data-confirm="确认永久删除">删除客户端</button></div></form></details>
       </article>`)}</div>` : html`<p class="oauth-empty">尚无客户端。完成上面的首次连接后，客户端会显示在这里。</p>`}
     </section>
     <section class="panel"><h2>授权记录</h2><p class="desc">刷新令牌轮换采用严格重放吊销。并发重试或响应丢失可能需要重新授权，请在到期提醒后及时处理。</p>
       ${state.grants.length ? html`<div class="oauth-list">${state.grants.map((grant) => html`<article class="oauth-connection">
-        <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>允许权限</dt><dd>${grant.scope.split(' ').map(permissionName).join('、')}</dd><dt>状态</dt><dd>${grant.revoked_at !== null ? `已吊销：${revocationReason(grant.revoke_reason)}` : `最长有效至 ${dateTime(new Date(grant.absolute_expires_at).toISOString())}（北京时间）`}</dd></dl>
+        <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>客户端</dt><dd>${grant.client_name || grant.client_id || ''}</dd><dt>来源 / 系列</dt><dd>${grant.channel_name || grant.channel_key || ''} · ${(grant.feed_names || []).join('、')}</dd><dt>允许权限</dt><dd>${grant.scope.split(' ').map(permissionName).join('、')}</dd><dt>状态</dt><dd>${grant.revoked_at !== null ? `已吊销：${revocationReason(grant.revoke_reason)}` : `最长有效至 ${dateTime(new Date(grant.absolute_expires_at).toISOString())}（北京时间）`}</dd></dl>
         ${Object.values(JSON.parse(grant.reminders)).some((item) => item.failedAt) ? html`<p class="hint">通知发送失败，将重试。</p>` : ''}
         ${grant.revoked_at === null ? html`<form class="form-actions" method="post" action="/admin/oauth/grants/${encodeURIComponent(grant.grant_id)}/revoke">${csrfField(csrf)}<button class="btn danger" data-confirm="确认吊销授权">吊销授权</button><span class="hint">保留客户端 ID，方便重新授权。</span></form>` : ''}
       </article>`)}</div>` : html`<p class="oauth-empty">尚无授权记录。批准连接器授权后，记录会显示在这里。</p>`}
@@ -63,13 +69,14 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
 }
 
 export function briefingOAuthConsentBody({ item, available, message, totpEnabled, csrf }) {
+  const sources = [...new Map(available.map(feed => [feed.channel_key, feed.channel_name || feed.channel_key]))];
   return html`
     ${message ? html`<div class="flash error" role="alert">${message}</div>` : ''}
     <section class="panel"><h2>连接器请求</h2><p class="desc">客户端名称由对方提供，不能证明其官方身份。请确认是你刚发起的连接。</p>
-      <dl class="oauth-facts"><dt>客户端名称</dt><dd>${item.clientName}</dd><dt>回调域名</dt><dd>${new URL(item.redirectUri).hostname}</dd><dt>MCP 地址</dt><dd><code>${item.resource}</code></dd><dt>请求权限</dt><dd>${item.scopes.map(permissionName).join('、')}</dd></dl>
+      <dl class="oauth-facts"><dt>客户端名称</dt><dd>${item.clientName}</dd><dt>回调地址</dt><dd><code>${item.redirectUri}</code></dd><dt>MCP 地址</dt><dd><code>${item.resource}</code></dd><dt>请求权限</dt><dd>${item.scopes.map(permissionName).join('、')}</dd></dl>
     </section>
-    <form class="panel" method="post" action="/admin/oauth/consent/${encodeURIComponent(item.id)}">${csrfField(csrf)}<input type="hidden" name="channel_key" value="chatgpt"><h2>确认授权范围</h2>
-      <fieldset class="oauth-permissions"><legend>允许提交或查看的系列</legend>${available.length ? available.map((feed) => html`<label class="check"><input type="checkbox" name="feed_ids" value="${feed.feed_id || feed.id}"> ${feed.name || feed.display_name || feed.feed_id || feed.id}</label>`) : html`<p class="hint">尚无可授权的 ChatGPT 系列：请到<a href="/admin/briefings/connections">简报来源与推送设置</a>创建新系列，或为已有系列开启“允许智能体推送”，再重新发起授权。</p>`}</fieldset>
+    <form class="panel" method="post" action="/admin/oauth/consent/${encodeURIComponent(item.id)}">${csrfField(csrf)}<h2>确认授权范围</h2>${sources.length ? html`<div class="field"><label for="oauth-source">简报来源</label><select id="oauth-source" name="channel_key" data-oauth-source>${sources.map(([key,name])=>html`<option value="${key}">${name}</option>`)}</select><span class="hint">每份授权只包含同一来源下的系列；可为不同来源分别授权，与客户端品牌无关。</span></div>` : ''}
+      <fieldset class="oauth-permissions"><legend>允许提交或查看的系列</legend>${available.length ? available.map((feed) => html`<label class="check" data-oauth-feed-source="${feed.channel_key}"><input type="checkbox" name="feed_ids" value="${feed.feed_id || feed.id}"> ${feed.channel_name || feed.channel_key} · ${feed.name || feed.display_name || feed.feed_id || feed.id}</label>`) : html`<p class="hint">尚无可授权的 MCP 系列：请到<a href="/admin/briefings/connections">简报来源与推送设置</a>创建新系列，或为已有系列开启“允许智能体推送”并允许 MCP，再重新发起授权。</p>`}</fieldset>
       <fieldset class="oauth-permissions"><legend>业务权限</legend>${item.scopes.filter((scope) => scope !== 'offline_access').map((scope) => html`<label class="check"><input type="checkbox" name="scopes" value="${scope}" checked> ${permissionName(scope)}</label>`)}</fieldset>
       ${item.scopes.includes('offline_access') ? html`<label class="check"><input type="checkbox" name="offline_access" value="1" checked> 允许离线刷新（闲置 30 天、首次授权起最长 90 天）</label>` : html`<p class="hint">此次未请求离线权限，不签发刷新令牌。</p>`}
       ${!totpEnabled ? html`<p class="flash error">尚未启用 TOTP 两步验证。请到<a href="/admin/settings#security">登录安全设置</a>扫码启用后，重新发起授权。</p>` : ''}

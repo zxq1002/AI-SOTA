@@ -5,6 +5,7 @@
 //   revoke-sessions        使所有后台会话失效
 //   rerender               按当前渲染规则重渲染全部版本
 //   briefings-recover      恢复备份后停用简报凭据、撤销会话并暂停自动发布（应用须停止）
+//   schema-version         查看当前数据库迁移版本号
 import { config } from './config.js';
 import { openDb } from './db.js';
 import { createStore, ADMIN_PASSWORD_MIN } from './services/store.js';
@@ -53,8 +54,10 @@ try {
       return { fixed, sessions };
     });
     console.log(`恢复保护已完成：${result.fixed} 个固定凭据停用，OAuth 授权失效，${result.sessions} 个会话撤销，自动上架暂停。客户端 ID 保留供重新授权。`);
+  } else if (cmd === 'schema-version') {
+    console.log(db.getMeta('schema_version') || '0');
   } else {
-    console.log('用法：node src/tasks.js backup | reset-password <新密码> | disable-2fa | revoke-sessions | rerender | briefings-recover');
+    console.log('用法：node src/tasks.js backup | reset-password <新密码> | disable-2fa | revoke-sessions | rerender | briefings-recover | schema-version');
     process.exitCode = 1;
   }
 } catch (e) {

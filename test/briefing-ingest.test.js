@@ -65,6 +65,23 @@ test('HTTP fixed intake uses the real briefing service, returns committed receip
   assert.equal(f.db.get('SELECT COUNT(*) AS n FROM reports').n, 0);
 });
 
+test('自定义来源可用 MCP 和 HTTP 实际推送，错误系列协议不会绕过令牌权限', async t => {
+  const f=await fixture(t);
+  const mcp=f.briefings.createFeed({channel_name:'新智能体',name:'MCP任务',transports:['mcp']});
+  const http=f.briefings.createFeed({channel_key:mcp.channel_key,name:'HTTP任务',transports:['http']});
+  const issued=f.briefings.createToken({name:'新连接',channel_key:mcp.channel_key,feed_ids:[mcp.id,http.id],transports:['mcp','http'],scopes:['briefings:submit']});
+  const headers={authorization:`Bearer ${issued.token}`};
+  const wrongHttp=await f.post(f.payload({feed_id:mcp.id}),headers);assert.equal(wrongHttp.statusCode,403);
+  const pushedHttp=await f.post(f.payload({feed_id:http.id}),headers);assert.equal(pushedHttp.statusCode,200,pushedHttp.body);
+  assert.equal(pushedHttp.json().submission_status,'pending_review');
+  const pushedMcp=await f.rpc('tools/call',{name:'submit_tech_briefing',arguments:f.payload({feed_id:mcp.id})},{headers});
+  assert.equal(pushedMcp.statusCode,200,pushedMcp.body);assert.equal(pushedMcp.json().result.isError,false);
+  const wrongMcp=await f.rpc('tools/call',{name:'submit_tech_briefing',arguments:f.payload({feed_id:http.id})},{headers});
+  assert.equal(wrongMcp.statusCode,403,wrongMcp.body);
+  assert.match(wrongMcp.json().error.message,/推送方式/);
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM briefings').n,2);assert.equal(f.briefings.listTokens().find(t=>t.id===issued.id).received_count,2);
+});
+
 test('Intake validates configured hosts, origins and actual trusted HTTPS; an absent Origin still requires authentication', async t => {
   const f = await fixture(t);
   for (const headers of [{ authorization: '' }, { authorization: 'Bearer report-publish-secret' }, { host: 'attacker.test' }, { host: 'briefings.test.attacker.test' }, { origin: 'https://attacker.test' }, { origin: 'null' }, { 'x-forwarded-proto': 'http' }]) {

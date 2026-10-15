@@ -57,6 +57,23 @@ function refreshBody(oauth, client, token) {
   return { grant_type: 'refresh_token', client_id: client.client_id, resource: oauth.resource, refresh_token: token };
 }
 
+test('OAuth 适用于所有来源，但只授权已启用 MCP 的同来源系列；关协议后旧授权不能继续提交', t=>{
+  const {db,oauth,time}=fixture(t),client=register(oauth),requested=authorization(oauth,client);
+  db.run("UPDATE briefing_feeds SET transports='[\"http\"]' WHERE id='feed-chatgpt'");
+  assert.throws(()=>approval(oauth,requested),error('access_denied',403));
+  const briefings=createBriefingStore(db,{store:createStore(db),publicUrl:oauth.issuer,clock:()=>new Date(time())});
+  const custom=briefings.createFeed({channel_name:'另一个智能体',name:'任务',transports:['mcp']});
+  assert.throws(()=>approval(oauth,requested,{channelKey:custom.channel_key,feedIds:[custom.id,'feed-claude']}),error('access_denied',403));
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants').n,0);
+  const approved=approval(oauth,requested,{channelKey:undefined,feedIds:[custom.id]}),tokens=oauth.token(codeBody(oauth,client,approved));
+  const identity=briefings.authenticate(tokens.access_token,'mcp');assert.equal(identity.channelKey,custom.channel_key);
+  const input={feed_id:custom.id,brief_date:'2026-10-13',title:'资讯',generated_at:new Date(time()).toISOString(),markdown:'这是足够完整的科技新闻内容。'};
+  assert.equal(briefings.submit(input,identity,{transport:'mcp'}).submission_status,'pending_review');
+  briefings.updateFeed(custom.id,{transports:['http']});
+  assert.throws(()=>briefings.submit(input,identity,{transport:'mcp'}),e=>e.code==='invalid_transport');
+  assert.equal(briefings.getOwnStatus(custom.id,'2026-10-13',identity,{transport:'mcp'}).pending_status,'pending');
+});
+
 test('OAuth and briefing intake share access validity for revoked, consumed and expired chains', t=>{
   const mutations=[
     "UPDATE briefing_oauth_tokens SET revoked_at=1 WHERE kind='access'",
@@ -98,7 +115,7 @@ test('OAuth requires trusted HTTPS configuration and has one strict canonical re
   assert.ok(!oauth.challenge('offline_access').includes('offline_access'));
 });
 
-test('DCR is limited to the registration window, exact ChatGPT callback shapes and public code clients', (t) => {
+test('DCR is limited to the registration window, trusted callback shapes and supported code clients', (t) => {
   const { oauth, advance } = fixture(t);
   assert.throws(() => oauth.register({ redirect_uris: [redirectUri] }), error('temporarily_unavailable', 403));
   oauth.openRegistration();
@@ -220,6 +237,22 @@ test('refresh rotates atomically, never extends the absolute lifetime and reject
   assert.equal(db.get('SELECT revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id', { id: after.grant_id }).revoke_reason, 'refresh_token_replay');
 });
 
+test('已轮换的旧 refresh token 带越界或无效 scope 重放仍触发重放检测并吊销授权链', (t) => {
+  const { db, oauth } = fixture(t);
+  const original = authorized(oauth);
+  const next = oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token));
+  assert.notEqual(next.refresh_token, original.tokens.refresh_token);
+  assert.throws(
+    () => oauth.token({ ...refreshBody(oauth, original.client, original.tokens.refresh_token), scope: 'administrator' }),
+    error('invalid_grant')
+  );
+  assert.equal(
+    db.get('SELECT revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id', { id: original.approved.grantId }).revoke_reason,
+    'refresh_token_replay'
+  );
+  assert.throws(() => oauth.authenticateAccess(next.access_token), error('invalid_token', 401));
+});
+
 test('invalid scope and PKCE requests cannot consume the authenticated grant allowance', (t) => {
   const { oauth } = fixture(t);
   const original = authorized(oauth);
@@ -317,7 +350,7 @@ async function routeApp(t, options = {}) {
       req.admin = { sid: req.headers['x-admin-session'], user: 'admin', csrf: 'csrf-test' };
       if (req.method === 'POST' && req.body?._csrf !== req.admin.csrf) return reply.code(403).send('CSRF invalid');
     });
-    registerBriefingOAuthAdmin(admin, { oauth: setup.oauth, briefings: { listFeeds: () => setup.db.all('SELECT * FROM briefing_feeds') }, totpSecret: () => options.totp === false ? '' : 'configured-secret', checkTotp: (code) => code === '123456' });
+    registerBriefingOAuthAdmin(admin, { oauth: setup.oauth, briefings: { listFeeds: () => setup.db.all('SELECT * FROM briefing_feeds').map(row=>({...row,transports:JSON.parse(row.transports)})) }, totpSecret: () => options.totp === false ? '' : 'configured-secret', checkTotp: (code) => code === '123456' });
   });
   await app.ready();
   t.after(() => app.close());
@@ -343,9 +376,9 @@ test('OAuth management uses the admin shell and shows actual HTTPS/TOTP readines
 test('consent and expired-request errors keep the admin shell; no enabled feed offers an actionable recovery',async t=>{
   const {app,oauth,db}=await routeApp(t);
   const client=register(oauth),item=authorization(oauth,client);
-  db.run("UPDATE briefing_feeds SET enabled=0 WHERE channel_key='chatgpt'");
+  db.run("UPDATE briefing_feeds SET enabled=0");
   const page=await app.inject({url:item.consentPath,headers:adminHeaders});
-  assert.match(page.body,/\/static\/css\/admin\.css/);assert.match(page.body,/尚无可授权的 ChatGPT 系列/);
+  assert.match(page.body,/\/static\/css\/admin\.css/);assert.match(page.body,/尚无可授权的 MCP 系列/);
   assert.match(page.body,/创建新系列，或为已有系列开启“允许智能体推送”/);
   assert.match(page.body,/href="\/admin\/briefings\/connections"/);assert.match(page.body,/value="approve" disabled/);
   assert.match(page.body,/value="deny" formnovalidate/);assert.ok(!page.headers['content-security-policy'].includes('form-action'));

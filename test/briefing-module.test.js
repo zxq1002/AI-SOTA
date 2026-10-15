@@ -134,16 +134,19 @@ test('普通发布API检查截断，简报无可信PUBLIC_URL时不回落Host',a
   assert.equal(bad.app.briefingOAuth.enabled,false);
 });
 
-test('完整OAuth授权与刷新调用MCP，OAuth资源不能用于固定HTTP',async t=>{
+for (const custom of [false,true]) test(`完整OAuth授权与刷新调用MCP（${custom ? '自定义来源与回调' : '原ChatGPT连接'}），OAuth资源不能用于固定HTTP`,async t=>{
   const {app,db,get,cookie,csrf}=await fixture(t);
-  const feed=app.briefings.createFeed({name:'OAuth云端日报',channel_key:'chatgpt',publish_policy:'auto_first'},'admin');
+  const feed=app.briefings.createFeed({name:'OAuth云端日报',...(custom ? {channel_name:'我的自动简报来源'} : {channel_key:'chatgpt'}),transports:['mcp'],publish_policy:'auto_first'},'admin');
+  const redirect=custom ? 'https://agent.example.test/oauth/callback?deployment=cloud' : 'https://chatgpt.com/connector/oauth/full-flow';
+  if(custom) app.briefingOAuth.setTrustedRedirects([redirect],0,'admin');
   db.setMeta('totp_secret',newTotpSecret());db.setMeta('totp_last_step','0');
   app.briefingOAuth.openRegistration('admin');
-  const client=app.briefingOAuth.register({client_name:'测试云端',redirect_uris:['https://chatgpt.com/connector/oauth/full-flow'],token_endpoint_auth_method:'none',grant_types:['authorization_code','refresh_token'],response_types:['code']},{ip:'192.0.2.2'});
+  const registered=await app.inject({method:'POST',url:'/oauth/register',headers:{host:'briefings.test','x-forwarded-proto':'https'},payload:{client_name:'测试云端',redirect_uris:[redirect],token_endpoint_auth_method:'none',grant_types:['authorization_code','refresh_token'],response_types:['code']}});
+  assert.equal(registered.statusCode,201,registered.body);const client=registered.json();
   const verifier='z'.repeat(64),challenge=Buffer.from(sha256(verifier),'hex').toString('base64url');
   const authorized=app.briefingOAuth.authorize({client_id:client.client_id,redirect_uri:client.redirect_uris[0],response_type:'code',code_challenge:challenge,code_challenge_method:'S256',resource:app.briefingOAuth.resource,scope:'briefings:submit briefings:read-own offline_access',state:'full-flow-state'},{ip:'192.0.2.2'});
   assert.equal((await get(authorized.consentPath)).statusCode,200);
-  const form=new URLSearchParams({_csrf:csrf,decision:'approve',channel_key:'chatgpt',feed_ids:feed.id,offline_access:'1',code:totpCode(db.getMeta('totp_secret'))});
+  const form=new URLSearchParams({_csrf:csrf,decision:'approve',channel_key:feed.channel_key,feed_ids:feed.id,offline_access:'1',code:totpCode(db.getMeta('totp_secret'))});
   form.append('scopes','briefings:submit');form.append('scopes','briefings:read-own');
   const approved=await app.inject({method:'POST',url:authorized.consentPath,headers:formHeaders,cookies:{rs_sess:cookie},payload:form.toString()});
   assert.equal(approved.statusCode,303,approved.body);const callback=new URL(approved.headers.location);

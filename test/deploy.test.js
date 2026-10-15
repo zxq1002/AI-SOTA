@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { trustedSiteOrigin } from '../src/lib/site-url.js';
+import { openDb } from '../src/db.js';
 
 const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -191,3 +192,170 @@ test('讨论组项目默认使用锁定的已验证提交，其他版本不能�
     assert.ok(!noPython.stderr.includes('TEST_SSH_REACHED'));
   } finally { rmSync(repo, { recursive: true, force: true }); }
 });
+
+test('cmd_rollback 在目标版本低于当前数据库 schema 时阻止回滚并提示恢复备份', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rollback-test-'));
+  try {
+    const src = readFileSync('deploy/deploy.sh', 'utf8');
+    const fn = src.slice(src.indexOf('cmd_rollback() {'), src.indexOf('\n}\n', src.indexOf('cmd_rollback() {')) + 3);
+    const harness = `set -euo pipefail
+DEPLOY_DIR=/opt/test
+IMAGE=ai-report-site
+SUDO=""
+ok() { echo "OK $*"; }
+warn() { echo "WARN $*" >&2; }
+die() { echo "DIE $*" >&2; exit 1; }
+detect_remote() { :; }
+rsh() {
+  case "$*" in
+    *"tail -2"*"head -1"*) echo "v1.18.0" ;;
+    *"tail -1"*) echo "v1.19.0" ;;
+    *"ls -t"*) echo "site-20261015-120000.db" ;;
+    *) echo "" ;;
+  esac
+}
+get_db_schema_version() { echo "12"; }
+get_image_max_schema() { echo "10"; }
+confirm() { return 0; }
+step() { :; }
+compose() { :; }
+wait_healthy() { return 0; }
+${fn}
+cmd_rollback`;
+    const r = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /当前数据库版本为 v12，而回滚目标版本 v1.18.0 仅支持到 v10/);
+    assert.match(r.stderr, /跨数据库迁移的回滚必须恢复升级前备份/);
+    assert.match(r.stdout, /site-20261015-120000\.db/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('deploy.sh 中的 get_db_schema_version 能正确从真实数据库读取 schema_version', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'schema-test-'));
+  const dbFile = join(dir, 'site.db');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const db = openDb(dbFile);
+  assert.equal(db.getMeta('schema_version'), '12');
+  db.close();
+
+  const src = readFileSync('deploy/deploy.sh', 'utf8');
+  const match = src.match(/get_db_schema_version\(\)\s*\{[\s\S]*?node -e '([\s\S]*?)'/);
+  assert.ok(match, '未能从 deploy.sh 提取到 get_db_schema_version 脚本');
+  // 经 bash 双引号展开后 \" 还原为 "
+  const nodeScript = match[1].replaceAll('\\"', '"').replaceAll('/data/site.db', dbFile.replaceAll('\\', '/'));
+
+  const r = spawnSync(process.execPath, ['-e', nodeScript], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), '12');
+});
+
+test('cmd_rollback 在版本无法确认时主动停止回滚', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rollback-unknown-'));
+  try {
+    const src = readFileSync('deploy/deploy.sh', 'utf8');
+    const fn = src.slice(src.indexOf('cmd_rollback() {'), src.indexOf('\n}\n', src.indexOf('cmd_rollback() {')) + 3);
+    const harness = `set -euo pipefail
+DEPLOY_DIR=/opt/test
+IMAGE=ai-report-site
+SUDO=""
+ok() { echo "OK $*"; }
+warn() { echo "WARN $*" >&2; }
+die() { echo "DIE $*" >&2; exit 1; }
+detect_remote() { :; }
+rsh() {
+  case "$*" in
+    *"tail -2"*"head -1"*) echo "v1.18.0" ;;
+    *"tail -1"*) echo "v1.19.0" ;;
+    *"ls -t"*) echo "site-20261015-120000.db" ;;
+    *) echo "" ;;
+  esac
+}
+get_db_schema_version() { return 1; }
+get_image_max_schema() { echo "10"; }
+confirm() { return 0; }
+step() { :; }
+compose() { :; }
+wait_healthy() { return 0; }
+${fn}
+cmd_rollback`;
+    const r = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /无法确认当前数据库版本/);
+    assert.match(r.stderr, /已停止自动回滚/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('健康检查失败自动回滚：当存在升级前备份时，版本未知或升高均保守恢复备份', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rollback-auto-'));
+  try {
+    const src = readFileSync('deploy/deploy.sh', 'utf8');
+    const startMarker = 'if [ -n "$prev" ]; then';
+    const endMarker = 'wait_healthy && die "已回滚到 ${prev}，新版本 $tag 部署失败" || die "回滚后仍不健康，请登录服务器排查"';
+    const startIndex = src.indexOf(startMarker);
+    const endIndex = src.indexOf(endMarker) + endMarker.length + '\n    fi'.length;
+    assert.ok(startIndex > 0 && endIndex > startIndex, '未能从 deploy.sh 提取自动回滚逻辑');
+    const rollbackSnippet = src.slice(startIndex, endIndex);
+
+    const runHarness = (preBackup, preSchema, curSchema) => {
+      const harness = `set -euo pipefail
+DEPLOY_DIR=/opt/test
+IMAGE=ai-report-site
+tag=v1.19.0
+prev=v1.18.0
+DOCKER=docker
+SUDO=""
+pre_backup="${preBackup}"
+pre_schema="${preSchema}"
+ok() { echo "OK $*"; }
+warn() { echo "WARN $*" >&2; }
+die() { echo "DIE $*" >&2; exit 0; }
+step() { echo "STEP $*"; }
+compose() { :; }
+rsh() { echo "RSH $*"; }
+get_db_schema_version() { echo "${curSchema}"; }
+wait_healthy() { return 0; }
+auto_rollback() {
+${rollbackSnippet}
+}
+auto_rollback`;
+      return spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
+    };
+
+    // 1. pre_schema 为空，cur_schema 已知：保守恢复
+    const r1 = runHarness('/opt/test/data/backups/site-20261015.db', '', '12');
+    assert.match(r1.stderr, /升级前数据库版本未知，按可能发生迁移保守处理/);
+    assert.match(r1.stdout, /自动恢复升级前数据库备份：site-20261015\.db/);
+    assert.match(r1.stdout, /RSH\s+.*cp -p/);
+
+    // 2. cur_schema 为空，pre_schema 已知：保守恢复
+    const r2 = runHarness('/opt/test/data/backups/site-20261015.db', '10', '');
+    assert.match(r2.stderr, /无法确认新版本数据库版本，按已发生迁移保守处理/);
+    assert.match(r2.stdout, /自动恢复升级前数据库备份：site-20261015\.db/);
+
+    // 3. cur_schema > pre_schema：恢复
+    const r3 = runHarness('/opt/test/data/backups/site-20261015.db', '10', '12');
+    assert.match(r3.stderr, /检测到数据库已从 v10 迁移至 v12/);
+    assert.match(r3.stdout, /自动恢复升级前数据库备份：site-20261015\.db/);
+
+    // 4. cur_schema == pre_schema：无需恢复，直接切回旧镜像
+    const r4 = runHarness('/opt/test/data/backups/site-20261015.db', '10', '10');
+    assert.ok(!r4.stdout.includes('自动恢复升级前数据库备份'));
+    assert.match(r4.stderr, /DIE 已回滚到 v1.18.0/);
+
+    // 5. 无升级前备份且版本未知（如部署前应用未运行）：拦截回滚，避免旧代码直接运行在迁移后的数据库上
+    const r5 = runHarness('', '', '12');
+    assert.match(r5.stderr, /升级前数据库版本未知，按可能发生迁移保守处理/);
+    assert.match(r5.stderr, /无升级前备份可用（例如部署前应用未运行），无法安全自动回滚/);
+    assert.ok(!r5.stdout.includes('RSH docker tag ai-report-site:v1.18.0'));
+
+    // 6. 无升级前备份但明确检测到版本升高：同样拦截回滚
+    const r6 = runHarness('', '10', '12');
+    assert.match(r6.stderr, /检测到数据库已从 v10 迁移至 v12/);
+    assert.match(r6.stderr, /无升级前备份可用/);
+    assert.ok(!r6.stdout.includes('RSH docker tag ai-report-site:v1.18.0'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+

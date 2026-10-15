@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.18.1 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.19.0 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -52,15 +52,69 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 | 命令 | 作用 |
 |---|---|
 | `./deploy/deploy.sh` | 升级：先备份数据库，再切换到新镜像；新版本健康检查失败时自动回滚 |
-| `./deploy/deploy.sh rollback` | 回滚到上一个版本（回滚前自动备份） |
+| `./deploy/deploy.sh rollback` | 回滚到上一个版本；存在跨版本数据库迁移时会阻止直接回滚，须同时恢复升级前数据库备份 |
 | `./deploy/deploy.sh backup` | 在服务器立即备份，并下载到本机 `backups/` |
 | `./deploy/deploy.sh status` / `logs` | 查看容器状态、最近部署版本、证书有效期、日志 |
 | `./deploy/deploy.sh cert` | 检查证书剩余天数与签发者，并列出 Caddy 最近 7 天的证书申请、续期与错误记录 |
 | `./deploy/deploy.sh reset-password` | 忘记后台密码时重置，所有会话随之失效；同时显示当前管理员用户名 |
 | `./deploy/deploy.sh worker` | 查看讨论组执行器的服务状态与最近 60 行日志 |
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
-| `docker compose run --rm --no-deps app node src/tasks.js briefings-recover` | 停止应用、恢复备份后执行：停用所有简报固定凭据与 OAuth 授权、撤销后台会话并暂停自动上架；保留客户端 ID。重新签发／授权后再启动应用，见[简报恢复步骤](tech-briefings.md#5-待审历史与恢复) |
+| `docker compose run --rm --no-deps app node src/tasks.js briefings-recover` | 停止应用、恢复备份并切换镜像标签到旧版本后执行：停用所有简报固定凭据与 OAuth 授权、撤销后台会话并暂停自动上架；保留客户端 ID。重新签发／授权后再启动应用，见[简报恢复步骤](tech-briefings.md#5-待审历史与恢复) |
 | `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
+
+### 跨数据库迁移版本回滚与备份恢复
+
+当新版本包含数据库迁移（例如 v1.19.0 的 v11/v12 迁移）时，新代码启动后数据库 `schema_version` 已被推进。此时若直接将镜像回滚至旧版本，旧代码将直接运行在新 schema 上（v1.18.x 不感知新表列与 scope，缩小范围的令牌会恢复原授权的全部权限，且后台报渠道无效；v1.19+ 的 `openDb` 也会主动拒绝启动）。`deploy.sh rollback` 会自动检测目标版本支持的迁移版本与当前数据库版本，跨迁移回滚或版本未确认时主动拦截。
+
+> [!NOTE]
+> 部署升级前请确保应用服务处于运行状态（脚本依赖正在运行的应用容器执行 `compose exec app node src/tasks.js backup` 生成升级前备份）。若应用已被手动停止，部署脚本将跳过升级前自动备份；此时若新版本启动触发了数据库迁移而健康检查失败，为避免旧版本直接运行在升级后的数据库上，自动回滚将被拦截，须人工排查并手动恢复备份。若需停机维护后再部署，建议在停机前先执行 `./deploy/deploy.sh backup` 手动备份。
+
+手动回滚跨迁移版本并恢复数据库步骤：
+
+1. **停止应用服务**：
+   ```bash
+   cd /opt/ai-report-site
+   docker compose stop app
+   ```
+2. **确认并恢复升级前数据库备份**：
+   * 必须选用**升级前**的那份备份：可从部署日志中的 `升级前已备份数据库：site-XXXXXXXX-XXXXXX.db` 确认文件名，切勿选择执行回滚时新生成的备份。
+   * 由于 `data/` 目录与备份文件仅容器内应用用户（uid 1000）可读写，宿主机操作需使用 `sudo`：
+   ```bash
+   # 查看备份文件列表
+   sudo ls -lt data/backups/
+   # 将升级前备份覆盖当前数据库，修正属主与权限，并清理 WAL/SHM 临时文件
+   sudo cp -p data/backups/site-YYYYMMDD-HHMMSS.db data/site.db
+   sudo chown 1000:1000 data/site.db
+   sudo chmod 600 data/site.db
+   sudo rm -f data/site.db-wal data/site.db-shm
+   ```
+3. **切换镜像标签到旧版本**：
+   * 在执行简报恢复保护前，**务必先将 `latest` 标签指向目标回滚旧版本**（`docker compose` 的 `app` 服务使用 `ai-report-site:latest`，若未切换直接运行 `briefings-recover` 会调用新镜像，导致刚恢复的数据库被重新执行迁移）：
+   ```bash
+   docker tag ai-report-site:<旧版本标签> ai-report-site:latest
+   ```
+4. **执行简报模块恢复保护（应用须保持停止状态）**：
+   * 恢复备份后、启动服务前执行，停用恢复出的旧凭据以防启动后短暂可用。此时由旧版本镜像执行，不会触发更高版本的数据库迁移：
+   ```bash
+   docker compose run --rm --no-deps app node src/tasks.js briefings-recover
+   ```
+5. **启动旧版本服务**：
+   ```bash
+   docker compose up -d
+   ```
+6. **记录版本历史**：
+   * 将回滚的目标版本号追加到 releases 文件，确保后续执行 rollback 能正确计算版本：
+   ```bash
+   echo '<旧版本标签>' >> releases
+   ```
+7. **验证服务健康状况**：
+   * 宿主机对外映射端口为 3080（非 3000），可通过本机端口或外网域名检查：
+   ```bash
+   curl -fsSL http://127.0.0.1:3080/healthz
+   # 或通过公开域名检查
+   curl -fsSL https://你的域名/healthz
+   ```
+
 
 `deploy.sh` 选项：`--config <文件>`（默认 `deploy/deploy.env`）、`--skip-tests`、`--skip-agents`（跳过三家 CLI 与插件的安装升级检查）、`--restart-worker`（执行器讨论中也立即重启，当前阶段从头重做）、`--discuss-repo <目录>`（优先于 `DISCUSS_REPO_DIR`）、`--discuss-ref <提交>`（同步讨论组项目的指定版本，默认为锁定的已验证提交，见[议题申请与讨论执行器 §7](discussion-worker.md#7-与-ai-discussion-group-的版本配合)）、`--yes`（不询问确认）。
 

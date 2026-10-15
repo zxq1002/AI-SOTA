@@ -23,5 +23,12 @@ export function readBriefingOAuthAccess(db, tokenHash, now) {
     return null;
   const grant = db.get('SELECT * FROM briefing_oauth_grants WHERE grant_id=:id', { id: token.grant_id });
   if (!validBriefingOAuthGrant(db, grant, { now })) return null;
-  return { token, grant };
+  const scopes = (token.scope ?? grant.scope).split(' ');
+  const allowed = grant.scope.split(' ');
+  if (
+    !scopes.length ||
+    scopes.some((scope) => !['briefings:submit', 'briefings:read-own'].includes(scope) || !allowed.includes(scope))
+  )
+    return null;
+  return { token, grant, scopes };
 }
