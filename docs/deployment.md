@@ -59,7 +59,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 | `./deploy/deploy.sh reset-password` | 忘记后台密码时重置，所有会话随之失效；同时显示当前管理员用户名 |
 | `./deploy/deploy.sh worker` | 查看讨论组执行器的服务状态与最近 60 行日志 |
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
-| `docker compose run --rm --no-deps app node src/tasks.js briefings-recover` | 停止应用、恢复备份后执行：停用所有简报固定凭据与 OAuth 授权、撤销后台会话并暂停自动上架；保留客户端 ID。重新签发／授权后再启动应用，见[简报恢复步骤](tech-briefings.md#5-待审历史与恢复) |
+| `docker compose run --rm --no-deps app node src/tasks.js briefings-recover` | 停止应用、恢复备份并切换镜像标签到旧版本后执行：停用所有简报固定凭据与 OAuth 授权、撤销后台会话并暂停自动上架；保留客户端 ID。重新签发／授权后再启动应用，见[简报恢复步骤](tech-briefings.md#5-待审历史与恢复) |
 | `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
 
 ### 跨数据库迁移版本回滚与备份恢复
@@ -85,22 +85,26 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
    sudo chmod 600 data/site.db
    sudo rm -f data/site.db-wal data/site.db-shm
    ```
-3. **执行简报模块恢复保护（应用须保持停止状态）**：
-   * 恢复备份后、启动服务前执行，停用恢复出的旧凭据以防启动后短暂可用：
+3. **切换镜像标签到旧版本**：
+   * 在执行简报恢复保护前，**务必先将 `latest` 标签指向目标回滚旧版本**（`docker compose` 的 `app` 服务使用 `ai-report-site:latest`，若未切换直接运行 `briefings-recover` 会调用新镜像，导致刚恢复的数据库被重新执行迁移）：
+   ```bash
+   docker tag ai-report-site:<旧版本标签> ai-report-site:latest
+   ```
+4. **执行简报模块恢复保护（应用须保持停止状态）**：
+   * 恢复备份后、启动服务前执行，停用恢复出的旧凭据以防启动后短暂可用。此时由旧版本镜像执行，不会触发更高版本的数据库迁移：
    ```bash
    docker compose run --rm --no-deps app node src/tasks.js briefings-recover
    ```
-4. **切换镜像标签并启动旧版本**：
+5. **启动旧版本服务**：
    ```bash
-   docker tag ai-report-site:<旧版本标签> ai-report-site:latest
    docker compose up -d
    ```
-5. **记录版本历史**：
+6. **记录版本历史**：
    * 将回滚的目标版本号追加到 releases 文件，确保后续执行 rollback 能正确计算版本：
    ```bash
    echo '<旧版本标签>' >> releases
    ```
-6. **验证服务健康状况**：
+7. **验证服务健康状况**：
    * 宿主机对外映射端口为 3080（非 3000），可通过本机端口或外网域名检查：
    ```bash
    curl -fsSL http://127.0.0.1:3080/healthz

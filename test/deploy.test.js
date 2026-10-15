@@ -286,4 +286,64 @@ cmd_rollback`;
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('健康检查失败自动回滚：当存在升级前备份时，版本未知或升高均保守恢复备份', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rollback-auto-'));
+  try {
+    const src = readFileSync('deploy/deploy.sh', 'utf8');
+    const startMarker = 'if [ -n "$prev" ]; then';
+    const endMarker = 'wait_healthy && die "已回滚到 ${prev}，新版本 $tag 部署失败" || die "回滚后仍不健康，请登录服务器排查"';
+    const startIndex = src.indexOf(startMarker);
+    const endIndex = src.indexOf(endMarker) + endMarker.length + '\n    fi'.length;
+    assert.ok(startIndex > 0 && endIndex > startIndex, '未能从 deploy.sh 提取自动回滚逻辑');
+    const rollbackSnippet = src.slice(startIndex, endIndex);
+
+    const runHarness = (preBackup, preSchema, curSchema) => {
+      const harness = `set -euo pipefail
+DEPLOY_DIR=/opt/test
+IMAGE=ai-report-site
+tag=v1.19.0
+prev=v1.18.0
+DOCKER=docker
+SUDO=""
+pre_backup="${preBackup}"
+pre_schema="${preSchema}"
+ok() { echo "OK $*"; }
+warn() { echo "WARN $*" >&2; }
+die() { echo "DIE $*" >&2; exit 0; }
+step() { echo "STEP $*"; }
+compose() { :; }
+rsh() { echo "RSH $*"; }
+get_db_schema_version() { echo "${curSchema}"; }
+wait_healthy() { return 0; }
+auto_rollback() {
+${rollbackSnippet}
+}
+auto_rollback`;
+      return spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
+    };
+
+    // 1. pre_schema 为空，cur_schema 已知：保守恢复
+    const r1 = runHarness('/opt/test/data/backups/site-20261015.db', '', '12');
+    assert.match(r1.stderr, /升级前数据库版本未知，按可能发生迁移保守处理/);
+    assert.match(r1.stdout, /自动恢复升级前数据库备份：site-20261015\.db/);
+    assert.match(r1.stdout, /RSH\s+.*cp -p/);
+
+    // 2. cur_schema 为空，pre_schema 已知：保守恢复
+    const r2 = runHarness('/opt/test/data/backups/site-20261015.db', '10', '');
+    assert.match(r2.stderr, /无法确认新版本数据库版本，按已发生迁移保守处理/);
+    assert.match(r2.stdout, /自动恢复升级前数据库备份：site-20261015\.db/);
+
+    // 3. cur_schema > pre_schema：恢复
+    const r3 = runHarness('/opt/test/data/backups/site-20261015.db', '10', '12');
+    assert.match(r3.stderr, /检测到数据库已从 v10 迁移至 v12/);
+    assert.match(r3.stdout, /自动恢复升级前数据库备份：site-20261015\.db/);
+
+    // 4. cur_schema == pre_schema：无需恢复，直接切回旧镜像
+    const r4 = runHarness('/opt/test/data/backups/site-20261015.db', '10', '10');
+    assert.ok(!r4.stdout.includes('自动恢复升级前数据库备份'));
+    assert.match(r4.stderr, /DIE 已回滚到 v1.18.0/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
 

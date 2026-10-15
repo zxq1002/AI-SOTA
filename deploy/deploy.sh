@@ -708,8 +708,11 @@ EOF
       warn "自动回滚到 $prev"
       local cur_schema need_restore=false
       cur_schema=$(get_db_schema_version "$IMAGE:$tag" || true)
-      if [ -n "$pre_schema" ]; then
-        if [ -z "$cur_schema" ]; then
+      if [ -n "$pre_backup" ]; then
+        if [ -z "$pre_schema" ]; then
+          warn "升级前数据库版本未知，按可能发生迁移保守处理，准备恢复升级前备份"
+          need_restore=true
+        elif [ -z "$cur_schema" ]; then
           warn "无法确认新版本数据库版本，按已发生迁移保守处理，准备恢复升级前备份"
           need_restore=true
         elif [ "$cur_schema" -gt "$pre_schema" ]; then
