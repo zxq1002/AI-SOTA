@@ -349,3 +349,5 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 @media (max-width: 720px) { .oauth-setup-grid { grid-template-columns: minmax(0, 1fr); } .oauth-facts { grid-template-columns: minmax(0, 1fr); gap: 4px; } .oauth-facts dd + dt { margin-top: 8px; } }
 @media (max-width: 900px) { .briefing-feed-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr); } .briefing-feed-row > div:first-child, .briefing-feed-actions { grid-column: 1 / -1; } }
 @media (max-width: 550px) { .briefing-feed-row { grid-template-columns: minmax(0,1fr); } .briefing-feed-row > div:first-child, .briefing-feed-actions { grid-column: auto; } }
+
+.oauth-permissions [data-oauth-feed-source][hidden] { display: none; }

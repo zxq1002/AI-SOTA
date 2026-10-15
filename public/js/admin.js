@@ -40,6 +40,21 @@
     syncSource();
   });
 
+  // 一份 OAuth 授权限定到同一来源，切换时清除其它来源的系列选择。
+  document.querySelectorAll('[data-oauth-source]').forEach(function (select) {
+    function syncSeries() {
+      select.form.querySelectorAll('[data-oauth-feed-source]').forEach(function (label) {
+        var enabled = label.getAttribute('data-oauth-feed-source') === select.value;
+        var input = label.querySelector('input');
+        label.hidden = !enabled;
+        input.disabled = !enabled;
+        if (!enabled) input.checked = false;
+      });
+    }
+    select.addEventListener('change', syncSeries);
+    syncSeries();
+  });
+
   // 二次确认：第一次点击进入确认态，4 秒内再次点击才提交
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('button[data-confirm]');

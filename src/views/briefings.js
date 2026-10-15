@@ -70,7 +70,7 @@ export function briefingPage({ briefing, ...rest }) {
 }
 
 function adminTabs(active) {
-  return html`<nav class="briefing-admin-tabs" aria-label="简报管理"><a class="btn" href="/admin/briefings" ${active === 'list' ? raw('aria-current="page"') : ''}>简报</a><a class="btn" href="/admin/briefings/new" ${active === 'new' ? raw('aria-current="page"') : ''}>补录 Markdown</a><a class="btn" href="/admin/briefings/connections" ${active === 'connections' ? raw('aria-current="page"') : ''}>简报来源与推送设置</a><a class="btn" href="/admin/oauth">ChatGPT 授权</a></nav>`;
+  return html`<nav class="briefing-admin-tabs" aria-label="简报管理"><a class="btn" href="/admin/briefings" ${active === 'list' ? raw('aria-current="page"') : ''}>简报</a><a class="btn" href="/admin/briefings/new" ${active === 'new' ? raw('aria-current="page"') : ''}>补录 Markdown</a><a class="btn" href="/admin/briefings/connections" ${active === 'connections' ? raw('aria-current="page"') : ''}>简报来源与推送设置</a><a class="btn" href="/admin/oauth">OAuth 授权管理</a></nav>`;
 }
 function adminPage(title, body, csrf, rest) { return adminLayout({ title, body, nav: 'briefings', csrf, ...rest }); }
 function casFields(b, scanRevision) {
@@ -131,7 +131,7 @@ export function briefingConnectionsPage({ feeds = [], channels = [], tokens = []
   const channelNames = Object.fromEntries(channels.map(c=>[c.channel_key,c.name]));
   const body = html`<div class="briefing-connections">${adminTabs('connections')}<div class="page-head"><div><h1>简报来源与推送设置</h1><p>管理预置或自定义来源的简报任务、推送方式和发布策略。新系列默认人工审核，确认运行正常后可开启合格新稿自动上架。${paused ? '当前全局自动上架已暂停。' : ''}</p></div></div>
     ${created ? html`<section class="panel"><h2>固定令牌已创建</h2><p class="desc">令牌仅本次显示，请立即保存到平台的受保护凭据配置，离开后无法再次查看。</p><div class="token-once">${created.token || created}</div></section>` : ''}
-    <section class="panel"><h2>连接地址</h2>${canonicalMcp ? html`<p>MCP 地址</p><div class="token-once">${canonicalMcp}</div>` : html`<p class="desc">尚未配置可信 HTTPS 站点地址，智能体推送暂不可用。</p>`}${canonicalHttp ? html`<p>HTTP API 提交地址</p><div class="token-once">${canonicalHttp}</div>` : ''}<p class="desc">支持 MCP 或 HTTP API 及固定令牌认证的来源均可接入。现有 ChatGPT OAuth 仍在专用授权页配置，自定义来源不会自动获得 OAuth 适配。</p></section>
+    <section class="panel"><h2>连接地址</h2>${canonicalMcp ? html`<p>MCP 地址</p><div class="token-once">${canonicalMcp}</div>` : html`<p class="desc">尚未配置可信 HTTPS 站点地址，智能体推送暂不可用。</p>`}${canonicalHttp ? html`<p>HTTP API 提交地址</p><div class="token-once">${canonicalHttp}</div>` : ''}<p class="desc">支持 MCP 或 HTTP API 及固定令牌认证的来源均可接入。MCP 可使用 OAuth 授权或固定令牌；HTTP API 使用固定令牌。OAuth 适用于所有来源，可在“OAuth 授权管理”中配置客户端和授权系列。</p></section>
     <section class="panel briefing-feed-settings" aria-labelledby="briefing-feeds-title">
       <h2 id="briefing-feeds-title">简报系列</h2><p class="desc">每个系列对应一项固定简报任务，例如“每日科技速览”。来源可选预置智能体，也可输入自建智能体或自动化服务的名称。</p>
       <p class="hint" id="briefing-push-help">“允许智能体推送”：勾选后，持有该系列有效凭据的智能体可提交新简报；关闭后拒绝新推送，已上架内容不受影响。是否自动上架由发布策略决定。</p><p class="hint" id="briefing-transport-help">推送方式至少选择一项，可同时允许 MCP 和 HTTP API；提交还必须符合凭据的协议权限。关闭某种方式会立即阻止该方式的新提交，保留已有内容和凭据记录。</p>

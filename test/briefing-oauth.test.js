@@ -57,20 +57,21 @@ function refreshBody(oauth, client, token) {
   return { grant_type: 'refresh_token', client_id: client.client_id, resource: oauth.resource, refresh_token: token };
 }
 
-test('OAuth 仅授权开启 MCP 的预置 ChatGPT 系列，关协议后的旧授权不能继续提交', t=>{
+test('OAuth 适用于所有来源，但只授权已启用 MCP 的同来源系列；关协议后旧授权不能继续提交', t=>{
   const {db,oauth,time}=fixture(t),client=register(oauth),requested=authorization(oauth,client);
   db.run("UPDATE briefing_feeds SET transports='[\"http\"]' WHERE id='feed-chatgpt'");
   assert.throws(()=>approval(oauth,requested),error('access_denied',403));
   const briefings=createBriefingStore(db,{store:createStore(db),publicUrl:oauth.issuer,clock:()=>new Date(time())});
   const custom=briefings.createFeed({channel_name:'另一个智能体',name:'任务',transports:['mcp']});
-  assert.throws(()=>approval(oauth,requested,{channelKey:custom.channel_key,feedIds:[custom.id]}),error('access_denied',403));
+  assert.throws(()=>approval(oauth,requested,{channelKey:custom.channel_key,feedIds:[custom.id,'feed-claude']}),error('access_denied',403));
   assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants').n,0);
-  db.run("UPDATE briefing_feeds SET transports='[\"mcp\"]' WHERE id='feed-chatgpt'");
-  const approved=approval(oauth,requested),tokens=oauth.token(codeBody(oauth,client,approved));
-  const identity=briefings.authenticate(tokens.access_token,'mcp');
-  briefings.updateFeed('feed-chatgpt',{transports:['http']});
-  assert.throws(()=>briefings.submit({feed_id:'feed-chatgpt',brief_date:'2026-10-13',title:'资讯',generated_at:new Date(time()).toISOString(),markdown:'这是足够完整的科技新闻内容。'},identity,{transport:'mcp'}),e=>e.code==='invalid_transport');
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefings').n,0);
+  const approved=approval(oauth,requested,{channelKey:undefined,feedIds:[custom.id]}),tokens=oauth.token(codeBody(oauth,client,approved));
+  const identity=briefings.authenticate(tokens.access_token,'mcp');assert.equal(identity.channelKey,custom.channel_key);
+  const input={feed_id:custom.id,brief_date:'2026-10-13',title:'资讯',generated_at:new Date(time()).toISOString(),markdown:'这是足够完整的科技新闻内容。'};
+  assert.equal(briefings.submit(input,identity,{transport:'mcp'}).submission_status,'pending_review');
+  briefings.updateFeed(custom.id,{transports:['http']});
+  assert.throws(()=>briefings.submit(input,identity,{transport:'mcp'}),e=>e.code==='invalid_transport');
+  assert.equal(briefings.getOwnStatus(custom.id,'2026-10-13',identity,{transport:'mcp'}).pending_status,'pending');
 });
 
 test('OAuth and briefing intake share access validity for revoked, consumed and expired chains', t=>{
@@ -359,9 +360,9 @@ test('OAuth management uses the admin shell and shows actual HTTPS/TOTP readines
 test('consent and expired-request errors keep the admin shell; no enabled feed offers an actionable recovery',async t=>{
   const {app,oauth,db}=await routeApp(t);
   const client=register(oauth),item=authorization(oauth,client);
-  db.run("UPDATE briefing_feeds SET enabled=0 WHERE channel_key='chatgpt'");
+  db.run("UPDATE briefing_feeds SET enabled=0");
   const page=await app.inject({url:item.consentPath,headers:adminHeaders});
-  assert.match(page.body,/\/static\/css\/admin\.css/);assert.match(page.body,/尚无可授权的 ChatGPT 系列/);
+  assert.match(page.body,/\/static\/css\/admin\.css/);assert.match(page.body,/尚无可授权的 MCP 系列/);
   assert.match(page.body,/创建新系列，或为已有系列开启“允许智能体推送”/);
   assert.match(page.body,/href="\/admin\/briefings\/connections"/);assert.match(page.body,/value="approve" disabled/);
   assert.match(page.body,/value="deny" formnovalidate/);assert.ok(!page.headers['content-security-policy'].includes('form-action'));

@@ -85,11 +85,11 @@ export function registerBriefingOAuthAdmin(admin, {
   const page = (req, reply, title, body, status = 200) => {
     headers(reply);
     return sendHtml(reply, adminLayout({ ...ctx(req, reply), title, nav: 'briefings', csrf: req.admin.csrf,
-      body: html`<div class="page-head"><div><h1>${title}</h1><p>管理 ChatGPT 的简报连接与授权。</p></div><a class="btn" href="/admin/briefings">返回简报管理</a></div><div class="oauth-admin">${body}</div>` }), status);
+      body: html`<div class="page-head"><div><h1>${title}</h1><p>管理 MCP 客户端的简报连接、回调地址与授权范围。</p></div><a class="btn" href="/admin/briefings">返回简报管理</a></div><div class="oauth-admin">${body}</div>` }), status);
   };
   function consentPage(req, reply, item, message = '', status = 200) {
-    const available = (briefings?.listFeeds?.() || []).filter((feed) => feed.channel_key === 'chatgpt' && feed.enabled && feed.transports.includes('mcp'));
-    return page(req, reply, 'ChatGPT 简报授权确认', briefingOAuthConsentBody({
+    const available = (briefings?.listFeeds?.() || []).filter((feed) => feed.enabled && feed.transports.includes('mcp'));
+    return page(req, reply, 'MCP 简报授权确认', briefingOAuthConsentBody({
       item, available, message, totpEnabled: Boolean(totpSecret()), csrf: req.admin.csrf,
     }), status);
   }
@@ -113,10 +113,23 @@ export function registerBriefingOAuthAdmin(admin, {
       return item ? consentPage(req, reply, item, message, error.status || 500) : page(req, reply, '授权请求无效', html`<section class="panel"><p class="flash error" role="alert">${message}</p></section>`, error.status || 500);
     }
   });
-  admin.get('/admin/oauth', (req, reply) => page(req, reply, '简报 OAuth 连接', briefingOAuthConnectionsBody({
+  const connections = (req, reply, message = '', status = 200) => page(req, reply, 'OAuth 授权管理', briefingOAuthConnectionsBody({
     enabled: oauth.enabled, resource: oauth.resource, issuer: oauth.issuer, state: oauth.listConnections(),
-    totpEnabled: Boolean(totpSecret()), csrf: req.admin.csrf,
-  })));
+    totpEnabled: Boolean(totpSecret()), csrf: req.admin.csrf, message,
+  }), status);
+  admin.get('/admin/oauth', (req, reply) => connections(req, reply));
+  admin.post('/admin/oauth/callbacks', { bodyLimit: 131072 }, (req, reply) => {
+    try {
+      if (!totpSecret() || !checkTotp(req.body?.code)) throw new BriefingOAuthError('access_denied', '请使用已配置验证器中的新 TOTP 验证码确认回调配置。', 403);
+      const b = req.body || {};
+      if (typeof b.trusted_redirects !== 'string' || typeof b.revision !== 'string' || !/^\d{1,10}$/.test(b.revision)) throw new BriefingOAuthError('invalid_request', '回调配置格式无效，请刷新后重试');
+      oauth.setTrustedRedirects(b.trusted_redirects.split(/\r?\n/).map(uri => uri.trim()).filter(Boolean), Number(b.revision), req.admin.user);
+      headers(reply);
+      return reply.code(303).redirect('/admin/oauth');
+    } catch (error) {
+      return connections(req, reply, error instanceof BriefingOAuthError ? error.message : '回调配置无法保存', error.status || 500);
+    }
+  });
   admin.post('/admin/oauth/registration', (req, reply) => {
     if (req.body.action === 'open') oauth.openRegistration(req.admin.user);
     else if (req.body.action === 'close') oauth.closeRegistration(req.admin.user);

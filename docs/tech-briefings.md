@@ -26,7 +26,7 @@
 
 - MCP：适用于支持受保护固定请求头的客户端，例如 Claude 自定义连接器；在平台的受保护凭据配置中设置 `Authorization: Bearer <令牌>`。
 - HTTP API：适用于能发送 HTTPS 请求的智能体或自动化服务，例如 Muse 脚本；同样使用受保护 Bearer 固定令牌。
-- 其它来源可按实际客户端能力选择上述任一协议，无需新增品牌分支。ChatGPT 专用 OAuth 另见下节；来源名称本身不会赋予 OAuth 能力。
+- 其它来源可按实际客户端能力选择上述任一协议，无需新增品牌分支。MCP OAuth 另见下节；选择来源不会改变协议能力或代替授权。
 
 每个平台仍需用实际账号分别测试手动与排程调用；不能把手动 MCP 连通推定为定时任务可用。不支持无人值守推送的平台仍可后台补录。
 
@@ -36,21 +36,23 @@ HTTP 提交：`POST /briefings-api/v1/briefings`，Authorization 为 Bearer 固�
 
 提交回执区分 adopted／pending_review 与文章当前 published／unpublished 等状态。日期槽查询仅返回概况，不能证明某个输入成功；响应丢失时用相同内容重新提交以取回其回执。公开链接只取可信 HTTPS PUBLIC_URL，并且只有该输入对应当前公开版本时才返回。
 
-## 3. ChatGPT OAuth
+## 3. MCP OAuth 授权
 
-要求可信 HTTPS `PUBLIC_URL`，后台已配置 TOTP；只支持预置 ChatGPT 来源下启用推送且允许 MCP 的系列。HTTP-only 系列不出现在确认页，服务端也拒绝伪造选择；自定义来源不会自动获得 ChatGPT OAuth 适配。唯一 MCP 地址为 `{PUBLIC_URL}/mcp/briefings`，不要添加末尾斜杠、查询或改变路径大小写。
+要求可信 HTTPS `PUBLIC_URL`，后台已配置 TOTP。OAuth 是 MCP 的授权方式，适用于预置和自定义来源；系列必须启用推送并允许 MCP。HTTP-only 系列不出现在确认页，服务端也拒绝伪造选择。每份授权限定同一来源下的指定系列及提交／查询权限，来源由服务端核对实际系列归属，不能由客户端名称推断。客户端品牌与简报来源可以不同。唯一 MCP 地址为 `{PUBLIC_URL}/mcp/briefings`，不要添加末尾斜杠、查询或改变路径大小写。
 
 配置位置：使用 GitHub Actions 部署时，在仓库 Settings → Secrets and variables → Actions 的 `DEPLOY_ENV` 中设置 `DOMAIN=你的域名`，然后执行 deploy；本机部署则编辑 `deploy/deploy.env` 后重新部署。使用本项目部署脚本的 HTTPS 模式时，`PUBLIC_URL` 可省略，默认自动设为 `https://DOMAIN`，仅在需要指定不同对外地址时显式设置；已有地址正常识别时无需修改 Secret。直接使用 Docker 或 Node 启动应用、不经过部署脚本时，仍需在应用环境中提供可信的 HTTPS `PUBLIC_URL`。本项目的 Caddy 部署会自动申请 HTTPS 证书。连接页显示“HTTPS 已配置”表示应用已识别可信地址，不替代公网证书和连通性验证。
 
 TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 → 登录安全 → 两步验证」启用（`/admin/settings#security`）：用 Google Authenticator、Microsoft Authenticator、1Password 等扫码，再输入验证码确认。OAuth 连接页显示当前状态，并提供直达按钮。批准授权需使用新的验证码，登录使用过的同一验证码不能重复批准。
 
-首次连接顺序：后台开 15 分钟注册窗口 → 在 ChatGPT 创建连接器 → 浏览器登录后台确认系列、权限及离线刷新并使用新的 TOTP → 核对接收回执。后台 IP 白名单仍保护授权确认页，客户端云端直接调用的 token／MCP 端点使用独立认证和限流。
+首次连接顺序：其他客户端先在“OAuth 授权管理”登记精确 HTTPS 回调（ChatGPT 有内置规则）→ 后台开 15 分钟注册窗口 → 在支持的 MCP 客户端创建连接器 → 浏览器登录后台确认来源、系列、权限及离线刷新并使用新的 TOTP → 核对接收回执。后台 IP 白名单仍保护授权确认页，客户端云端直接调用的 token／MCP 端点使用独立认证和限流。
 
-注册只接受受限 chatgpt.com HTTPS 回调与 public-client none 认证，不开放 Google 或回环回调，也不抓取客户端元数据。授权码 S256、60 秒、单次且持久化；access 最长一小时，refresh 每次轮换，闲置 30 天、首次授权起绝对 90 天。旧 refresh 重放吊销授权链，可能需要重新授权；不会无限复用旧 token 来掩盖故障。
+回调地址是 OAuth 客户端配置，与来源名单分开。保留 ChatGPT 的受限 `chatgpt.com/connector/oauth/…` HTTPS 预设，兼容原有连接；其他客户端在后台登记来自其官方配置的精确 HTTPS 回调，最多 20 个，不接受通配符、片段、用户名密码、路径归并或 OAuth 响应参数。固定查询参数及 HTTPS 端口可以使用，注册、授权和兑换时均精确匹配。保存回调配置须有后台登录、CSRF、新的 TOTP 和正确的配置修订号；移除回调会原子停用关联客户端并吊销其授权，重新加入不自动恢复。客户端需手动恢复后重新授权，旧令牌仍然失效。
 
-曾授权 client_id 不自动清理。到期／吊销后可沿用原 ID 重新授权；永久删除客户端后，需先开新窗口，再删除并重建 ChatGPT 连接器。授权链到期前七天／一天的提醒复用后台管理员通知设置；失败在连接页显示并重试。
+当前接入范围是支持动态注册（DCR）的公共客户端，`token_endpoint_auth_method=none`，强制 PKCE S256；CIMD、预注册 client_id、客户端密钥认证和 HTTP 回环回调尚未实现，不宣称所有平台连接器已兼容。不主动抓取客户端元数据或回调地址。授权码 S256、60 秒、单次且持久化；access 最长一小时，refresh 每次轮换，闲置 30 天、首次授权起绝对 90 天。旧 refresh 重放吊销授权链，可能需要重新授权；不会无限复用旧 token 来掩盖故障。
 
-只有后台授权确认 HTML 页移除 CSP 的 `form-action` 指令，其余 CSP 和安全头保持不变。这沿用已确认设计 v1.4 §9.3：浏览器可能检查 OAuth 回调后续重定向链，限制为本站与 chatgpt.com 尚不能保证真实流程兼容。服务端仍限制准确的 HTTPS ChatGPT 回调地址，并强制后台登录、CSRF、会话绑定与 TOTP；真实浏览器重定向仍须联调验证。OAuth 两个发现端点独立共用每 IP 每分钟 60 次、全局每分钟 300 次的有界限流，超限返回 429 和 `Retry-After: 60`。
+曾授权 client_id 不自动清理。到期／吊销后可沿用原 ID 重新授权；永久删除客户端后，需先开新窗口，再在相应客户端删除并重建连接器。授权链到期前七天／一天的提醒复用后台管理员通知设置；失败在连接页显示并重试。
+
+只有后台授权确认 HTML 页移除 CSP 的 `form-action` 指令，其余 CSP 和安全头保持不变。这沿用已确认设计 v1.4 §9.3：浏览器可能检查 OAuth 回调后续重定向链，限制为本站与 chatgpt.com 尚不能保证真实流程兼容。服务端仍将回调限制为注册时登记的精确 HTTPS 地址，并强制后台登录、CSRF、会话绑定与 TOTP；真实浏览器重定向仍须联调验证。OAuth 两个发现端点独立共用每 IP 每分钟 60 次、全局每分钟 300 次的有界限流，超限返回 429 和 `Retry-After: 60`。
 
 ## 4. 协议与当前验收状态
 
@@ -58,7 +60,7 @@ TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 �
 
 已锁定官方 `@modelcontextprotocol/server` 2.3.1（含 core 2.3.1）。新版使用 `createMcpHandler` 的 JSON 模式，旧版显式配置无状态 `WebStandardStreamableHTTPServerTransport` 的 JSON 模式，避免 SDK 默认旧版回退开启 SSE。Fastify 在 SDK 调用前执行认证、限额和正文解析，SDK 的 Web Response 经 Fastify 正常发送，保留全局安全头；两个版本共用同一工具工厂。新版 discovery 只列现代协议版本，旧版通过 initialize 协商。官方 SDK 双版本测试已通过，真实平台排程尚未验收。
 
-本地测试采用隔离数据库、合成内容和替身通知；真实 ChatGPT／Claude／Muse 授权和排程仍需公网测试环境与实际账号。完整进展和环境限制见[实施与验收记录](tech-briefings-tasks.md)。
+本地测试采用隔离数据库、合成内容和替身通知；真实平台授权和排程仍需公网测试环境与实际账号。完整进展和环境限制见[实施与验收记录](tech-briefings-tasks.md)。
 
 ## 5. 待审、历史与恢复
 
@@ -70,6 +72,6 @@ TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 �
 
 日期更正保留文章 ID 和公开 slug，原日期留下退役槽；目标必须从未占用，首期不能直接改回旧的退役日期。释放删除／退役槽只允许新的待审接收，迟到旧提交也可能重新被接收，不恢复自动首稿资格。
 
-数据库备份包含 TTL 内未脱敏原稿及凭据摘要，应按后台敏感数据保护。恢复步骤：停止应用与外部接收 → 恢复数据库 → 执行 `node src/tasks.js briefings-recover` → 核查恢复点后缺失的接收／下架／删除记录并补齐墓碑 → 重新签发固定令牌或授权 OAuth → 明确恢复接收和自动发布。
+数据库备份包含 TTL 内未脱敏原稿及凭据摘要，应按后台敏感数据保护。恢复步骤：停止应用与外部接收 → 恢复数据库 → 执行 `node src/tasks.js briefings-recover` → 核查恢复点后缺失的接收／下架／删除记录、受信回调配置并补齐墓碑 → 重新签发固定令牌或授权 OAuth → 明确恢复接收和自动发布。
 
 恢复命令原子停用固定令牌、吊销恢复的 OAuth 授权、撤销后台会话并暂停自动上架，保留客户端 ID 供重新授权。不得直接开放带旧凭据的备份实例，也不承诺恢复点之后的记录自动找回。
