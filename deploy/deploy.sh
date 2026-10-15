@@ -690,6 +690,8 @@ EOF
     fi
     ok "升级前已备份数据库：${pre_backup##*/}"
     pre_schema=$(get_db_schema_version "$IMAGE:latest" || true)
+  elif rsh "test -f '$DEPLOY_DIR/data/site.db' 2>/dev/null"; then
+    warn "应用容器未在运行，跳过升级前自动备份；若新版本健康检查未通过将无法自动恢复数据库"
   fi
 
   step "启动服务"
@@ -708,17 +710,15 @@ EOF
       warn "自动回滚到 $prev"
       local cur_schema need_restore=false
       cur_schema=$(get_db_schema_version "$IMAGE:$tag" || true)
-      if [ -n "$pre_backup" ]; then
-        if [ -z "$pre_schema" ]; then
-          warn "升级前数据库版本未知，按可能发生迁移保守处理，准备恢复升级前备份"
-          need_restore=true
-        elif [ -z "$cur_schema" ]; then
-          warn "无法确认新版本数据库版本，按已发生迁移保守处理，准备恢复升级前备份"
-          need_restore=true
-        elif [ "$cur_schema" -gt "$pre_schema" ]; then
-          warn "检测到数据库已从 v${pre_schema} 迁移至 v${cur_schema}，旧代码无法在新版本库上运行"
-          need_restore=true
-        fi
+      if [ -z "$pre_schema" ]; then
+        warn "升级前数据库版本未知，按可能发生迁移保守处理，准备恢复升级前备份"
+        need_restore=true
+      elif [ -z "$cur_schema" ]; then
+        warn "无法确认新版本数据库版本，按已发生迁移保守处理，准备恢复升级前备份"
+        need_restore=true
+      elif [ "$cur_schema" -gt "$pre_schema" ]; then
+        warn "检测到数据库已从 v${pre_schema} 迁移至 v${cur_schema}，旧代码无法在新版本库上运行"
+        need_restore=true
       fi
       if $need_restore; then
         if [ -n "$pre_backup" ]; then
@@ -731,7 +731,7 @@ EOF
           fi
           ok "已恢复升级前数据库"
         else
-          die "跨版本数据库迁移后部署失败，且无升级前备份可用，无法安全自动回滚；请手动登录服务器排查"
+          die "可能发生跨版本数据库迁移后部署失败，但无升级前备份可用（例如部署前应用未运行），无法安全自动回滚；请手动登录服务器排查"
         fi
       fi
       rsh "$DOCKER tag $IMAGE:$prev $IMAGE:latest"

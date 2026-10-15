@@ -342,6 +342,18 @@ auto_rollback`;
     const r4 = runHarness('/opt/test/data/backups/site-20261015.db', '10', '10');
     assert.ok(!r4.stdout.includes('自动恢复升级前数据库备份'));
     assert.match(r4.stderr, /DIE 已回滚到 v1.18.0/);
+
+    // 5. 无升级前备份且版本未知（如部署前应用未运行）：拦截回滚，避免旧代码直接运行在迁移后的数据库上
+    const r5 = runHarness('', '', '12');
+    assert.match(r5.stderr, /升级前数据库版本未知，按可能发生迁移保守处理/);
+    assert.match(r5.stderr, /无升级前备份可用（例如部署前应用未运行），无法安全自动回滚/);
+    assert.ok(!r5.stdout.includes('RSH docker tag ai-report-site:v1.18.0'));
+
+    // 6. 无升级前备份但明确检测到版本升高：同样拦截回滚
+    const r6 = runHarness('', '10', '12');
+    assert.match(r6.stderr, /检测到数据库已从 v10 迁移至 v12/);
+    assert.match(r6.stderr, /无升级前备份可用/);
+    assert.ok(!r6.stdout.includes('RSH docker tag ai-report-site:v1.18.0'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
