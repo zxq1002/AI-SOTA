@@ -115,3 +115,7 @@ flowchart LR
 项目文档指根目录的 `README.md`、`CHANGELOG.md`，`docs/` 下一层的 `.md`，以及 `public/fonts/README.md`；`.gitignore` 的放行规则与之一致，由 `test/check-sensitive.test.js` 校验。新增文档请放在 `docs/` 下，不要在其中存放报告。
 
 手动检查全部已跟踪文件：`npm run check:sensitive`。
+
+## 简报 OAuth 接入边界
+
+客户端支持 none 与 client_secret_basic，均须 PKCE S256，客户端密钥仅在 DCR 注册响应返回，库中只存摘要；MCP 访问使用 Bearer 访问令牌。客户端认证失败统一返回 invalid_client，不消耗真实授权链的限流额度；不记录 Authorization、密钥、code、state 或 verifier。刷新缩小 scope 会约束新 access token，接收及最终写入均按实际令牌权限复核；原授权和旧访问令牌不会因此自动收窄。具体接入条件及暂不支持的客户端见[科技资讯简报](tech-briefings.md#3-mcp-oauth-授权)。

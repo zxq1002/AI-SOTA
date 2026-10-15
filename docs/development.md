@@ -33,7 +33,7 @@ src/
   services/store.js      业务核心：报告、版本、待审稿、规则、令牌、会话、审计、备份
   services/topics.js     议题：申请、校验、访问码、审批、排队、领取与执行器上报
   services/briefings.js  动态来源、系列协议与凭据权限、简报接收、扫描、幂等、发布与独立版本生命周期
-  services/briefing-oauth.js  MCP OAuth、受信回调、刷新轮换、到期通知与恢复失效
+  services/briefing-oauth.js  MCP OAuth、公共／Basic 机密客户端、令牌范围、受信回调、刷新轮换与恢复失效
   routes/briefings.js    简报前台与后台管理
   routes/briefing-ingest.js  独立 HTTP／MCP 接收、认证与限流
   routes/briefing-oauth.js  OAuth 发现、注册、令牌和后台确认

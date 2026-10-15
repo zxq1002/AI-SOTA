@@ -115,7 +115,7 @@ test('OAuth requires trusted HTTPS configuration and has one strict canonical re
   assert.ok(!oauth.challenge('offline_access').includes('offline_access'));
 });
 
-test('DCR is limited to the registration window, exact ChatGPT callback shapes and public code clients', (t) => {
+test('DCR is limited to the registration window, trusted callback shapes and supported code clients', (t) => {
   const { oauth, advance } = fixture(t);
   assert.throws(() => oauth.register({ redirect_uris: [redirectUri] }), error('temporarily_unavailable', 403));
   oauth.openRegistration();

@@ -1,4 +1,4 @@
-// 简报专用公共客户端 OAuth 服务；不持久化任何明文令牌。
+// 简报 OAuth 服务；不持久化明文令牌或客户端密钥。
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { clientKey } from '../lib/auth.js';
@@ -39,7 +39,8 @@ function object(value) {
   return value;
 }
 function scopes(value, { offline = true } = {}) {
-  string(value, 'scope', 256);
+  if (typeof value !== 'string' || !value || value.length > 256 || /[\x00-\x1f\x7f]/.test(value))
+    fail('invalid_scope', 'Unsupported scope');
   const values = value.split(' ');
   if (
     values.some((s) => !(offline ? ALL_SCOPES : BUSINESS_SCOPES).includes(s)) ||
@@ -230,8 +231,11 @@ export function createBriefingOAuth(
     anonymousLimit('register', ip, 10, 100, 3600000);
     if (!registrationWindow().open) fail('temporarily_unavailable', 'Registration window is closed', 403);
     const body = object(input);
-    if (body.token_endpoint_auth_method !== undefined && body.token_endpoint_auth_method !== 'none')
-      fail('invalid_client_metadata', 'Only public clients are supported');
+    const authMethod =
+      body.token_endpoint_auth_method === undefined ? 'client_secret_basic' : body.token_endpoint_auth_method;
+    if (!['none', 'client_secret_basic'].includes(authMethod) || body.client_secret !== undefined)
+      fail('invalid_client_metadata', 'Use none or client_secret_basic; client secrets are server-generated');
+    const clientSecret = authMethod === 'client_secret_basic' ? random('bss_') : null;
     const grants = body.grant_types ?? ['authorization_code', 'refresh_token'];
     if (
       !Array.isArray(grants) ||
@@ -258,8 +262,15 @@ export function createBriefingOAuth(
         fail('temporarily_unavailable', 'Unapproved client capacity reached', 429);
       const id = random('bsc_');
       db.run(
-        'INSERT INTO briefing_oauth_clients(client_id,client_name,redirect_uris,created_at) VALUES(:id,:name,:redirects,:time)',
-        { id, name, redirects: JSON.stringify(redirects), time: now() },
+        'INSERT INTO briefing_oauth_clients(client_id,client_name,redirect_uris,created_at,token_endpoint_auth_method,client_secret_hash) VALUES(:id,:name,:redirects,:time,:method,:secret)',
+        {
+          id,
+          name,
+          redirects: JSON.stringify(redirects),
+          time: now(),
+          method: authMethod,
+          secret: clientSecret ? digest(clientSecret) : null,
+        },
       );
       return id;
     });
@@ -269,7 +280,8 @@ export function createBriefingOAuth(
       client_id_issued_at: Math.floor(now() / 1000),
       client_name: name,
       redirect_uris: redirects,
-      token_endpoint_auth_method: 'none',
+      token_endpoint_auth_method: authMethod,
+      ...(clientSecret ? { client_secret: clientSecret, client_secret_expires_at: 0 } : {}),
       grant_types: grants,
       response_types: ['code'],
     };
@@ -284,36 +296,56 @@ export function createBriefingOAuth(
     const body = object(input);
     const row = client(body.client_id);
     const redirectUri = checkRedirect(row, body.redirect_uri);
-    if (body.response_type !== 'code') fail('unsupported_response_type', 'Only code responses are supported');
-    target(body.resource);
-    if (
-      body.code_challenge_method !== 'S256' ||
-      typeof body.code_challenge !== 'string' ||
-      !/^[A-Za-z0-9_-]{43}$/.test(body.code_challenge)
-    )
-      fail('invalid_request', 'PKCE S256 is required');
-    const requested = scopes(body.scope ?? BUSINESS_SCOPES.join(' '));
-    if (body.state !== undefined) string(body.state, 'state', 2048);
-    purgePending();
-    if (
-      pending.size >= maxPending ||
-      [...pending.values()].filter((item) => item.clientId === row.client_id).length >= maxPendingPerClient
-    )
-      fail('temporarily_unavailable', 'Pending authorization capacity reached', 429);
-    const id = randomBytes(18).toString('base64url');
-    pending.set(id, {
-      id,
-      clientId: row.client_id,
-      clientName: row.client_name,
-      redirectUri,
-      challenge: body.code_challenge,
-      resource,
-      scopes: requested,
-      state: body.state,
-      expiresAt: now() + 10 * 60000,
-      sessionId: null,
-    });
-    return { id, consentPath: `/admin/oauth/consent/${id}` };
+    let state;
+    try {
+      if (body.state !== undefined) state = string(body.state, 'state', 2048);
+      if (body.response_type !== 'code') fail('unsupported_response_type', 'Only code responses are supported');
+      target(body.resource);
+      if (
+        body.code_challenge_method !== 'S256' ||
+        typeof body.code_challenge !== 'string' ||
+        !/^[A-Za-z0-9_-]{43}$/.test(body.code_challenge)
+      )
+        fail('invalid_request', 'PKCE S256 is required');
+      const requested = scopes(body.scope ?? BUSINESS_SCOPES.join(' '));
+      purgePending();
+      if (
+        pending.size >= maxPending ||
+        [...pending.values()].filter((item) => item.clientId === row.client_id).length >= maxPendingPerClient
+      )
+        fail('temporarily_unavailable', 'Pending authorization capacity reached', 429);
+      const id = randomBytes(18).toString('base64url');
+      pending.set(id, {
+        id,
+        clientId: row.client_id,
+        clientName: row.client_name,
+        redirectUri,
+        challenge: body.code_challenge,
+        resource,
+        scopes: requested,
+        state: body.state,
+        expiresAt: now() + 10 * 60000,
+        sessionId: null,
+      });
+      return { id, consentPath: `/admin/oauth/consent/${id}` };
+    } catch (error) {
+      if (
+        error instanceof BriefingOAuthError &&
+        [
+          'invalid_request',
+          'invalid_scope',
+          'unsupported_response_type',
+          'invalid_target',
+          'temporarily_unavailable',
+        ].includes(error.error)
+      ) {
+        // 只有已核实的客户端和精确回调可接收错误；不序列化 state 到异常日志。
+        Object.defineProperty(error, 'authorizationRedirect', {
+          value: callback({ redirectUri, state }, { error: error.error }),
+        });
+      }
+      throw error;
+    }
   }
   function requestForSession(id, sessionId) {
     requireEnabled();
@@ -449,26 +481,38 @@ export function createBriefingOAuth(
     if (grant.revoked_at === null)
       audit('briefing.oauth.grant.revoke', id, { reason, clientId: grant.client_id }, actor);
   }
-  function issue(grant, parentHash = null) {
+  function issue(
+    grant,
+    parentHash = null,
+    issuedScope = grant.scope + (grant.offline_access ? ' offline_access' : ''),
+  ) {
     const time = now();
     const access = random('bsa_');
     const accessUntil = Math.min(time + 3600000, grant.idle_expires_at, grant.absolute_expires_at);
-    const insert = (secret, kind, expires) =>
+    const insert = (secret, kind, expires, scope) =>
       db.run(
-        `INSERT INTO briefing_oauth_tokens(token_hash,grant_id,kind,created_at,expires_at,parent_hash)
-      VALUES(:hash,:grant,:kind,:time,:expires,:parent)`,
-        { hash: digest(secret), grant: grant.grant_id, kind, time, expires, parent: parentHash },
+        `INSERT INTO briefing_oauth_tokens(token_hash,grant_id,kind,created_at,expires_at,parent_hash,scope)
+      VALUES(:hash,:grant,:kind,:time,:expires,:parent,:scope)`,
+        { hash: digest(secret), grant: grant.grant_id, kind, time, expires, parent: parentHash, scope },
       );
-    insert(access, 'access', accessUntil);
+    insert(
+      access,
+      'access',
+      accessUntil,
+      issuedScope
+        .split(' ')
+        .filter((s) => BUSINESS_SCOPES.includes(s))
+        .join(' '),
+    );
     const result = {
       access_token: access,
       token_type: 'Bearer',
       expires_in: Math.max(0, Math.floor((accessUntil - time) / 1000)),
-      scope: grant.scope + (grant.offline_access ? ' offline_access' : ''),
+      scope: issuedScope,
     };
     if (grant.offline_access) {
       const refresh = random('bsr_');
-      insert(refresh, 'refresh', Math.min(grant.idle_expires_at, grant.absolute_expires_at));
+      insert(refresh, 'refresh', Math.min(grant.idle_expires_at, grant.absolute_expires_at), grant.scope);
       result.refresh_token = refresh;
       if (parentHash)
         db.run('UPDATE briefing_oauth_tokens SET child_hash=:child WHERE token_hash=:parent', {
@@ -478,17 +522,60 @@ export function createBriefingOAuth(
     }
     return result;
   }
-  function token(input, { ip } = {}) {
+  function authenticateClient(input, authorization, ip) {
+    try {
+      const body = { ...object(input) };
+      if (body.client_secret !== undefined) fail('invalid_client', 'Client authentication failed', 401);
+      let id = body.client_id,
+        secret,
+        method = 'none';
+      if (authorization !== undefined) {
+        if (typeof authorization !== 'string' || authorization.length > 4096)
+          fail('invalid_client', 'Client authentication failed', 401);
+        const match = /^Basic ([A-Za-z0-9+/]+={0,2})$/i.exec(authorization);
+        if (!match) fail('invalid_client', 'Client authentication failed', 401);
+        const bytes = Buffer.from(match[1], 'base64');
+        if (bytes.toString('base64') !== match[1]) fail('invalid_client', 'Client authentication failed', 401);
+        const value = new TextDecoder('utf-8', { fatal: true }).decode(bytes),
+          colon = value.indexOf(':');
+        if (colon < 1) fail('invalid_client', 'Client authentication failed', 401);
+        const decode = (v) => decodeURIComponent(v.replace(/\+/g, ' '));
+        id = decode(value.slice(0, colon));
+        secret = decode(value.slice(colon + 1));
+        method = 'client_secret_basic';
+        if (body.client_id !== undefined && body.client_id !== id)
+          fail('invalid_client', 'Client authentication failed', 401);
+      }
+      if (
+        typeof id !== 'string' ||
+        !id ||
+        id.length > 256 ||
+        (method === 'client_secret_basic' && (typeof secret !== 'string' || !secret || secret.length > 256))
+      )
+        fail('invalid_client', 'Client authentication failed', 401);
+      const row = db.get('SELECT * FROM briefing_oauth_clients WHERE client_id=:id', { id });
+      if (
+        !row ||
+        row.disabled_at !== null ||
+        row.token_endpoint_auth_method !== method ||
+        (method === 'client_secret_basic' && !equal(row.client_secret_hash, digest(secret)))
+      )
+        fail('invalid_client', 'Client authentication failed', 401);
+      return { ...body, client_id: id };
+    } catch (error) {
+      if (!(error instanceof BriefingOAuthError) && !(error instanceof URIError) && !(error instanceof TypeError))
+        throw error;
+      anonymousLimit('token:invalid', ip, 60, 300);
+      fail('invalid_client', 'Client authentication failed', 401);
+    }
+  }
+  function token(input, { ip, authorization } = {}) {
     requireEnabled();
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       anonymousLimit('token:invalid', ip, 60, 300);
       fail('invalid_request', 'Object required');
     }
-    const body = object(input);
-    if (body.client_secret !== undefined) {
-      anonymousLimit('token:invalid', ip, 60, 300);
-      fail('invalid_client', 'Client secrets are unsupported', 401);
-    }
+    const body = authenticateClient(input, authorization, ip);
     const presented = body.grant_type === 'authorization_code' ? body.code : body.refresh_token;
     const hash = typeof presented === 'string' && presented.length <= 256 ? digest(presented) : '';
     const record =
@@ -522,7 +609,9 @@ export function createBriefingOAuth(
       body.scope === undefined ||
       (scopeParts.length > 0 &&
         scopeParts.every((s) => ALL_SCOPES.includes(s)) &&
-        ALL_SCOPES.filter((s) => scopeParts.includes(s)).join(' ') === expectedScope);
+        (body.grant_type === 'refresh_token'
+          ? scopeParts.every((s) => expectedScope?.split(' ').includes(s))
+          : ALL_SCOPES.filter((s) => scopeParts.includes(s)).join(' ') === expectedScope));
     const boundClient =
       associated &&
       associated.client_id === body.client_id &&
@@ -567,15 +656,15 @@ export function createBriefingOAuth(
       outcome = db.tx(() => {
         const row = db.get("SELECT * FROM briefing_oauth_tokens WHERE token_hash=:hash AND kind='refresh'", { hash });
         const grant = row && db.get('SELECT * FROM briefing_oauth_grants WHERE grant_id=:id', { id: row.grant_id });
-        if (
-          !row ||
-          !grant ||
-          grant.client_id !== body.client_id ||
-          grant.resource !== resource ||
-          (body.scope !== undefined &&
-            scopes(body.scope).join(' ') !== grant.scope + (grant.offline_access ? ' offline_access' : ''))
-        )
+        if (!row || !grant || grant.client_id !== body.client_id || grant.resource !== resource)
           return { error: 'Invalid refresh token binding' };
+        const issuedScope =
+          body.scope === undefined
+            ? grant.scope + (grant.offline_access ? ' offline_access' : '')
+            : scopes(body.scope).join(' ');
+        const originalScope = grant.scope.split(' ').concat(grant.offline_access ? ['offline_access'] : []);
+        if (issuedScope.split(' ').some((s) => !originalScope.includes(s)))
+          fail('invalid_scope', 'Refresh scope exceeds the original authorization');
         if (row.consumed_at !== null) {
           revokeGrantInternal(grant.grant_id, 'refresh_token_replay');
           return { error: 'Refresh token already used; authorize again' };
@@ -591,7 +680,7 @@ export function createBriefingOAuth(
           idle: grant.idle_expires_at,
           id: grant.grant_id,
         });
-        return { value: issue(grant, hash) };
+        return { value: issue(grant, hash, issuedScope) };
       });
     } else fail('unsupported_grant_type', 'Unsupported grant type');
     if (outcome.error) fail('invalid_grant', outcome.error);
@@ -612,7 +701,7 @@ export function createBriefingOAuth(
     if (!enabled || transport !== 'mcp' || !access || access.grant.resource !== resource)
       fail('invalid_token', 'Access token expired or revoked', 401);
     const { grant } = access;
-    const allowedScopes = grant.scope.split(' ');
+    const allowedScopes = access.scopes;
     const feeds = JSON.parse(grant.feed_ids);
     if (scope && (!BUSINESS_SCOPES.includes(scope) || !allowedScopes.includes(scope)))
       fail('insufficient_scope', 'Required business permission is missing', 403);
@@ -639,11 +728,10 @@ export function createBriefingOAuth(
     if (row?.grant_id !== identity.grantId) fail('invalid_token', 'Invalid OAuth identity', 401);
     return identityFromRow(row, { scope, feedId, transport });
   }
-  function revoke(input, { ip } = {}) {
+  function revoke(input, { ip, authorization } = {}) {
     requireEnabled();
     anonymousLimit('revoke', ip, 60, 300);
-    const body = object(input);
-    client(body.client_id);
+    const body = authenticateClient(object(input), authorization, ip);
     string(body.token, 'token', 256);
     db.tx(() => {
       const row = db.get('SELECT * FROM briefing_oauth_tokens WHERE token_hash=:hash', { hash: digest(body.token) });
@@ -763,8 +851,8 @@ export function createBriefingOAuth(
       response_types_supported: ['code'],
       response_modes_supported: ['query'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
-      token_endpoint_auth_methods_supported: ['none'],
-      revocation_endpoint_auth_methods_supported: ['none'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_basic'],
+      revocation_endpoint_auth_methods_supported: ['none', 'client_secret_basic'],
       code_challenge_methods_supported: ['S256'],
       scopes_supported: ALL_SCOPES,
       authorization_response_iss_parameter_supported: true,
@@ -788,7 +876,9 @@ export function createBriefingOAuth(
     return {
       trustedRedirects: trustedRedirects(),
       registration: registrationWindow(),
-      clients: db.all('SELECT * FROM briefing_oauth_clients ORDER BY created_at DESC'),
+      clients: db.all(
+        'SELECT client_id,client_name,redirect_uris,created_at,first_authorized_at,disabled_at,token_endpoint_auth_method FROM briefing_oauth_clients ORDER BY created_at DESC',
+      ),
       grants: db
         .all(
           `SELECT g.*,c.client_name,s.name AS channel_name FROM briefing_oauth_grants g JOIN briefing_oauth_clients c ON c.client_id=g.client_id LEFT JOIN briefing_channels s ON s.channel_key=g.channel_key ORDER BY g.authorized_at DESC`,

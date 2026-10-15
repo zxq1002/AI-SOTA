@@ -291,6 +291,15 @@ const MIGRATIONS = [
     CHECK(transports IN ('["mcp"]','["http"]','["mcp","http"]'));
   DELETE FROM meta WHERE key='briefing_channels';
   `,
+  // v12：旧客户端仍为公共客户端；旧访问令牌沿用原授权范围。
+  `
+  ALTER TABLE briefing_oauth_clients ADD COLUMN token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none'
+    CHECK(token_endpoint_auth_method IN ('none','client_secret_basic'));
+  ALTER TABLE briefing_oauth_clients ADD COLUMN client_secret_hash TEXT
+    CHECK((token_endpoint_auth_method='none' AND client_secret_hash IS NULL) OR
+      (token_endpoint_auth_method='client_secret_basic' AND client_secret_hash IS NOT NULL AND length(client_secret_hash)=64));
+  ALTER TABLE briefing_oauth_tokens ADD COLUMN scope TEXT CHECK(scope IS NULL OR length(scope)>0);
+  `,
 ];
 
 export function openDb(path) {

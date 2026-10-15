@@ -48,8 +48,10 @@ export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
         return malformedReply(req, reply, status === 413 ? { error: 'invalid_request', error_description: 'Request exceeds OAuth limit' } : { error: 'invalid_request', error_description: 'Malformed OAuth request' }, status);
       }
       if (status === 429) reply.header('Retry-After', '60');
+      if (status === 401 && error instanceof BriefingOAuthError && error.error === 'invalid_client') reply.header('WWW-Authenticate', 'Basic realm="briefing-oauth", charset="UTF-8"');
       if (status === 413) return reply.code(413).send({ error: 'invalid_request', error_description: 'Request exceeds OAuth limit' });
       if (req.routeOptions?.url === '/oauth/authorize') {
+        if (error instanceof BriefingOAuthError && error.authorizationRedirect) return reply.code(303).redirect(error.authorizationRedirect);
         return reply.code(status).type('text/html; charset=utf-8').send(String(html`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>授权请求失败</title><p>${error instanceof BriefingOAuthError ? error.message : '授权请求无法处理'}</p></html>`));
       }
       return reply.code(status).send(errorJson(error));
@@ -67,8 +69,7 @@ export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
     for (const endpoint of ['token', 'revoke']) {
       machine.post(`/oauth/${endpoint}`, { bodyLimit: 32768, config: MACHINE_CONFIG }, (req, reply) => {
         if (!/^application\/x-www-form-urlencoded(?:;|$)/i.test(req.headers['content-type'] || '')) return malformedReply(req, reply, { error: 'invalid_request', error_description: 'Token requests require form-urlencoded data' }, 415);
-        if (req.headers.authorization) return malformedReply(req, reply, { error: 'invalid_client', error_description: 'Only public-client authentication is supported' }, 401);
-        const value = oauth[endpoint](req.body, { ip: req.ip });
+        const value = oauth[endpoint](req.body, { ip: req.ip, authorization: req.headers.authorization });
         return endpoint === 'revoke' ? reply.code(200).send('') : value;
       });
     }

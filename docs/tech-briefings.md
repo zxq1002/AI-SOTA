@@ -48,7 +48,20 @@ TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 �
 
 回调地址是 OAuth 客户端配置，与来源名单分开。保留 ChatGPT 的受限 `chatgpt.com/connector/oauth/…` HTTPS 预设，兼容原有连接；其他客户端在后台登记来自其官方配置的精确 HTTPS 回调，最多 20 个，不接受通配符、片段、用户名密码、路径归并或 OAuth 响应参数。固定查询参数及 HTTPS 端口可以使用，注册、授权和兑换时均精确匹配。保存回调配置须有后台登录、CSRF、新的 TOTP 和正确的配置修订号；移除回调会原子停用关联客户端并吊销其授权，重新加入不自动恢复。客户端需手动恢复后重新授权，旧令牌仍然失效。
 
-当前接入范围是支持动态注册（DCR）的公共客户端，`token_endpoint_auth_method=none`，强制 PKCE S256；CIMD、预注册 client_id、客户端密钥认证和 HTTP 回环回调尚未实现，不宣称所有平台连接器已兼容。不主动抓取客户端元数据或回调地址。授权码 S256、60 秒、单次且持久化；access 最长一小时，refresh 每次轮换，闲置 30 天、首次授权起绝对 90 天。旧 refresh 重放吊销授权链，可能需要重新授权；不会无限复用旧 token 来掩盖故障。
+当前支持动态注册（DCR）的两类客户端，均强制 PKCE S256；客户端认证方式在注册时确定，不能在令牌请求时降级或混用：
+
+| 客户端类型 | 注册参数 | 兑换、刷新和吊销时的认证 |
+|---|---|---|
+| 公共客户端 | 显式设置 `token_endpoint_auth_method=none` | 在正文中提供 client_id，不使用客户端密钥 |
+| 机密客户端 | `token_endpoint_auth_method=client_secret_basic`；未指定时按 RFC 7591 默认采用此方式 | 使用 HTTP Basic，请求体可省略 client_id；若同时提供必须一致 |
+
+机密客户端密钥由本站随机生成，只随注册响应返回一次，数据库只保存摘要，管理页不显示密钥或摘要。`client_secret_expires_at=0` 表示不自动到期；疑似泄露时应停用／删除客户端并重建。Basic 的用户名和密码须先分别做 application/x-www-form-urlencoded 编码，再组合为 `client_id:client_secret` 并进行 Base64 编码。禁止把密钥放在查询串或请求体中，不支持 client_secret_post。调用 MCP 本身仍使用 `Authorization: Bearer <access_token>`，不要使用 Basic。
+
+授权请求和兑换／刷新请求均须携带规范 MCP 地址作为 resource。已核实 client_id 与精确回调后，授权请求中的 scope、response_type、PKCE 或 resource 错误会通过回调返回 error、有效的原 state 和 iss；客户端或回调不合法时留在本站报错，不跳转到不可信地址。错误日志不记录 state、code、verifier 或客户端密钥。
+
+刷新时可省略 scope 使用原授权范围，也可请求其子集；越界或无效范围返回 invalid_scope，不消费 refresh。缩小后的业务权限持久化在新 access token 上，MCP 准入及最终写入分别按令牌范围校验。缩小不改写原授权，也不撤销旧 access token；新 refresh 保留原始授权范围，后续省略 scope 仍可得到原范围，因此需要持续只读时应申请只读授权。
+
+CIMD 尚未实现；后台没有直接创建预注册 client_id 的入口，但可将 DCR 获得的 ID 手工配置到支持静态 ID 的客户端。浏览器跨域直连（CORS）、HTTP localhost 回调、client_secret_post 及其他客户端认证方法暂不支持。网页端智能体若由云端后端发请求，通常不需要浏览器 CORS；仅浏览器直接请求的客户端暂不能连接。不宣称所有平台连接器均已兼容，也不主动抓取客户端元数据或回调地址。授权码 S256、60 秒、单次且持久化；access 最长一小时，refresh 每次轮换，闲置 30 天、首次授权起绝对 90 天。旧 refresh 重放吊销授权链，可能需要重新授权；不会无限复用旧 token 来掩盖故障。
 
 曾授权 client_id 不自动清理。到期／吊销后可沿用原 ID 重新授权；永久删除客户端后，需先开新窗口，再在相应客户端删除并重建连接器。授权链到期前七天／一天的提醒复用后台管理员通知设置；失败在连接页显示并重试。
 
@@ -74,4 +87,12 @@ TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 �
 
 数据库备份包含 TTL 内未脱敏原稿及凭据摘要，应按后台敏感数据保护。恢复步骤：停止应用与外部接收 → 恢复数据库 → 执行 `node src/tasks.js briefings-recover` → 核查恢复点后缺失的接收／下架／删除记录、受信回调配置并补齐墓碑 → 重新签发固定令牌或授权 OAuth → 明确恢复接收和自动发布。
 
+v12 数据迁移增加客户端认证方式、密钥摘要及令牌 scope。既有客户端保留 none，既有访问令牌沿用原授权范围。升级前备份；如需回滚代码，应同时恢复升级前数据库，不能让忽略令牌级 scope 的旧代码运行在新库上。
+
 恢复命令原子停用固定令牌、吊销恢复的 OAuth 授权、撤销后台会话并暂停自动上架，保留客户端 ID 供重新授权。不得直接开放带旧凭据的备份实例，也不承诺恢复点之后的记录自动找回。
+
+## 6. 协议依据
+
+- [MCP 2026-07-28 Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)：发现、资源指示、客户端认证与令牌使用。
+- [OAuth 2.1 §4.1.2.1](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-13#section-4.1.2.1)：合法回调的授权错误返回；[RFC 6749 §6](https://www.rfc-editor.org/rfc/rfc6749.html#section-6)：刷新 scope 的子集和省略语义。
+- [RFC 7591 §2](https://www.rfc-editor.org/rfc/rfc7591.html#section-2)：注册认证方式默认 client_secret_basic；[RFC 6749 §2.3.1](https://www.rfc-editor.org/rfc/rfc6749.html#section-2.3.1)：OAuth HTTP Basic 的凭据编码。

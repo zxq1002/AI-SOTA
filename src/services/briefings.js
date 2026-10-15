@@ -592,7 +592,7 @@ export function createBriefingStore(
         tokenHash,
         channelKey: auth.channel_key,
         feedIds: parse(auth.feed_ids, []),
-        scopes: auth.scope.split(' ').filter(Boolean),
+        scopes: access.scopes,
         transport,
         resource: auth.resource,
         connectionId: 'oauth:' + auth.grant_id,

@@ -54,14 +54,14 @@ test('v10 升级保留来源键、系列与旧令牌，既有双入口由原凭�
   const first = briefings.submit(input(feed), briefings.authenticate(token.token, 'http'), { transport: 'http' });
   const version = briefings.get(first.briefing_id).current_version_id;
   const names = JSON.stringify(briefings.channels());
-  db.exec('DROP TABLE briefing_channels; ALTER TABLE briefing_feeds DROP COLUMN transports;');
+  db.exec('DROP TABLE briefing_channels; ALTER TABLE briefing_feeds DROP COLUMN transports; ALTER TABLE briefing_oauth_clients DROP COLUMN client_secret_hash; ALTER TABLE briefing_oauth_clients DROP COLUMN token_endpoint_auth_method; ALTER TABLE briefing_oauth_tokens DROP COLUMN scope;');
   db.run("INSERT INTO meta(key,value) VALUES('briefing_channels',:names)", { names });
   db.setMeta('schema_version', '10');
   db.close();
   db = openDb(path);
   briefings = service(db);
   try {
-    assert.equal(db.getMeta('schema_version'), '11');
+    assert.equal(db.getMeta('schema_version'), '12');
     assert.equal(briefings.listChannels().length, 5);
     assert.deepEqual(briefings.getFeed(feed.id).transports, ['mcp', 'http']);
     assert.equal(briefings.getFeed(feed.id).channel_key, 'muse');
