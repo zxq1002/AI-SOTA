@@ -310,6 +310,12 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 .briefing-feed-row { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(150px, 1fr) minmax(180px, 1fr) auto auto; align-items: center; gap: 14px; padding: 16px 0; border-bottom: 1px solid var(--line); }
 .briefing-feed-row label:not(.check) { display: grid; gap: 5px; font-size: var(--fs-sm); }
 .briefing-feed-row input:not([type="checkbox"]), .briefing-feed-row select { width: 100%; min-width: 0; }
+.briefing-feed-row > * { min-width: 0; }
+.briefing-feed-row .sub { display: block; margin-top: 4px; color: var(--muted); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.briefing-feed-list .briefing-feed-row:last-child { border-bottom: 0; }
+.briefing-feed-create { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.briefing-feed-settings > .hint { margin-top: 16px; }
+.briefing-connections .grid-2 { grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); }
 .briefing-review-panel .fold { margin: 20px 0; }
 .briefing-review-panel .form-actions { margin-top: 20px; }
 .briefing-markdown { white-space: pre-wrap; overflow-wrap: anywhere; }
