@@ -34,6 +34,7 @@ import { createBriefingRoutes } from './routes/briefings.js';
 import { registerBriefingIngest } from './routes/briefing-ingest.js';
 import { registerBriefingOAuth, registerBriefingOAuthAdmin } from './routes/briefing-oauth.js';
 import { readNotifySettings } from './lib/admin-notify.js';
+import { createBriefingPendingNotifier } from './lib/briefing-notify.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = join(ROOT, 'public');
@@ -469,7 +470,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   const briefingRoutes = createBriefingRoutes({ briefings, config, ctx, sendHtml,
     actor: (req) => req.admin.user, assetVer: () => assetVer, isAdmin: (req) => !!req.admin });
   briefingRoutes.registerPublic(app);
-  registerBriefingIngest(app, { briefings, oauth: briefingOAuth, config, log: app.log });
+  registerBriefingIngest(app, { briefings, oauth: briefingOAuth, config, log: app.log,
+    onPendingReview: createBriefingPendingNotifier({ db, config, briefings, pusher, mailer, log: app.log }) });
   registerBriefingOAuth(app, { oauth: briefingOAuth, briefings, config, sendHtml });
 
   // 访问控制：未上架仅管理员可见；私密需口令

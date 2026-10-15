@@ -680,7 +680,7 @@ export function settingsPage({ csrf, backup, notify, info, security, adminUser =
   <form class="panel" id="notify" method="post" action="/admin/settings/notify">
     ${csrfField(csrf)}
     <h2>通知设置</h2>
-    <p class="desc">管理员通知的发送方式，两种方式相互独立，可任选其一或同时启用；所有管理员通知共用这里的设置。当前触发的通知：新议题通过邮箱校验、进入待审批。</p>
+    <p class="desc">管理员通知的发送方式，两种方式相互独立，可任选其一或同时启用；所有管理员通知共用这里的设置。当前触发的通知：新议题通过邮箱校验、进入待审批；机器提交的科技简报进入待审；简报 OAuth 授权即将到期或因令牌重放被吊销。</p>
     <div class="grid-2">
       <fieldset class="notify-method">
         <legend><label class="check"><input type="checkbox" name="pushEnabled" value="1" ${notify.settings.push.enabled && notify.pushAvailable ? raw('checked') : ''} ${notify.pushAvailable ? '' : raw('disabled')}> PushPlus 推送</label></legend>

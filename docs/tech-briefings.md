@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.20.0 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.21.0 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。推送来源、系列、归属日、标题、生成／接收／上架时间、正文及新闻引用分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。
 
@@ -45,6 +45,8 @@ HTTP 提交：`POST /briefings-api/v1/briefings`，Authorization 为 Bearer 固�
 提交必须含 `feed_id`、`brief_date`（YYYY-MM-DD）、`title`、带时区 ISO 8601 的 `generated_at`、`markdown`。可选 summary、tags 字符串数组、sources 的 title/url 数组、model、run_id。标题最多 200 码点、摘要 400、标签最多 10 项各 24、正文 1 MiB、总请求 2 MiB；超限拒绝，不静默截断。渠道、发布策略及上架状态不可由机器参数修改。
 
 提交回执区分 adopted／pending_review 与文章当前 published／unpublished 等状态。日期槽查询仅返回概况，不能证明某个输入成功；响应丢失时用相同内容重新提交以取回其回执。公开链接只取可信 HTTPS PUBLIC_URL，并且只有该输入对应当前公开版本时才返回。
+
+机器提交（MCP 或 HTTP）回执为 pending_review 时，按后台“设置 → 通知设置”启用的方式（PushPlus、邮件）通知管理员，与议题待审批共用同一设置。通知含来源、系列、归属日、待审原因（如系列发布策略为全部待审、同日已有简报的修订、命中需人工处置的敏感规则）、提交方式和后台审核链接；**不含标题、摘要或正文**，因为待审稿是未经确认的原文，可能正因命中敏感规则而待审，不应经第三方推送渠道外传。自动上架、重复提交取回原回执及后台补录不通知；发送在回执返回后异步进行，失败只写日志（`BRIEFING_PENDING_NOTICE_FAILED`），不影响接收。
 
 ## 3. MCP OAuth 授权
 

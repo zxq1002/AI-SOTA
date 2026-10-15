@@ -181,3 +181,18 @@ test('到期提醒复用管理员通知设置并去重，恢复保护失效凭�
   assert.equal(db.get("SELECT first_authorized_at FROM briefing_oauth_clients WHERE client_id='notice-client'").first_authorized_at,time);
   assert.equal(app.briefingOAuth.registrationWindow().open,false);
 });
+
+test('全站：机器修订进入待审时按通知设置推送，内容不含待审原文',async t=>{
+  const pushed=[];
+  const {app,input,submit}=await fixture(t,{},{pusher:{send:async msg=>{pushed.push(msg);}}});
+  assert.equal((await submit(input())).json().submission_status,'adopted');
+  const pending=await submit(input({title:'待审标题含内部代号',markdown:'待审正文含内部代号与敏感细节。'}));
+  assert.equal(pending.json().submission_status,'pending_review',pending.body);
+  for(let i=0;i<20&&!pushed.length;i++)await new Promise(r=>setImmediate(r));
+  assert.equal(pushed.length,1);
+  assert.match(pushed[0].title,/^待审核简报：科技测试日报 /);
+  assert.match(pushed[0].content,new RegExp(`/admin/briefings/${pending.json().briefing_id}`));
+  assert.ok(!JSON.stringify(pushed[0]).includes('内部代号'),'不含待审标题或正文');
+  assert.ok(app.briefings.get(pending.json().briefing_id));
+});
+

@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.20.0 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.21.0 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -192,7 +192,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `LOCAL_CONFIG` | `DATA_DIR/site.local.json` | 本地敏感词配置文件路径（见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)） |
 | `LOG_LEVEL` | info | 应用日志级别 |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | 空 / 465 / 465 端口为 true | 议题申请的发信服务；未设置 `SMTP_HOST` 或有效的 `PUBLIC_URL` 时议题申请入口关闭。465 端口默认隐式 TLS，其他端口默认 STARTTLS。在 `deploy/deploy.env` 中设置，部署时同步 |
-| `PUSHPLUS_TOKEN` / `PUSHPLUS_CHANNEL` | 空 / `cmcc` | 议题进入待审批时经 PushPlus 通知管理员；未设置令牌则不通知。渠道可选 `cmcc`（新消息ClawBot）或 `wechat`（微信服务号），该值只是初始值，后台“设置 → 通知设置”保存后以后台为准；同一设置页还可启用邮件通知（复用 SMTP 发信配置）并填写接收邮箱。令牌以单引号包裹同步，不回显；发送失败只记日志与议题内部动态 |
+| `PUSHPLUS_TOKEN` / `PUSHPLUS_CHANNEL` | 空 / `cmcc` | 议题进入待审批、机器提交的科技简报进入待审、简报 OAuth 授权即将到期等管理员通知经 PushPlus 发送；未设置令牌则不通知。渠道可选 `cmcc`（新消息ClawBot）或 `wechat`（微信服务号），该值只是初始值，后台“设置 → 通知设置”保存后以后台为准；同一设置页还可启用邮件通知（复用 SMTP 发信配置）并填写接收邮箱。令牌以单引号包裹同步，不回显；发送失败只记日志与议题内部动态 |
 | `SMTP_USER` / `SMTP_PASS` / `MAIL_FROM` | 空 | 发信账号、密码与发件人（`名称 <地址>`，留空用 `SMTP_USER`）；密码同步到服务器时以单引号包裹，按字面读取 |
 | `DISCUSS_WORKER_TOKEN` | 空 | 讨论执行器调用内部接口 `/internal/worker/*` 的令牌；`DISCUSS_ENABLED=true` 时由部署脚本在服务器上生成，不经过本机。未设置时内部接口不存在 |
 
