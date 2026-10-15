@@ -1,6 +1,6 @@
 # 科技资讯简报实施与验收
 
-> 版本 v1.19.1 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.19.2 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 实施依据：科技资讯简报设计 v1.4（2026-10-13），初始代码基线 main `659c61a`（v1.14.2）；2026-10-14 已变基到 `87a6a0c`（v1.17.0），简报候选版本调整为 v1.18.0，功能分支 `feature/tech-briefings-v1.18`。本模块独立于报告与讨论执行器；合格机器新槽首稿可按系列策略自动发布，其他输入待审，新增系列默认人工审核。
 
@@ -220,3 +220,12 @@ v1.19.0 部署后，在 ChatGPT 添加连接器提示“部分应用设置未通
 - 新增 2 项回归：固定回调内置放行及变体拒绝、审计内容；拒绝日志覆盖来源头、不支持的认证方式、授权与令牌错误及非法 JSON，并断言日志不含密钥、授权码、state、PKCE、Basic 凭据或请求片段。
 
 真实 ChatGPT 连接需部署后重新添加验证；若仍失败，按诊断日志中的原因继续处理。
+
+## 18. 授权确认页来源校验与 Cloudflare 机器人防护（v1.19.2，2026-10-15）
+
+v1.19.1 部署后的联调依次暴露两个问题：
+
+- **Cloudflare Bot Fight Mode**：ChatGPT 服务端（Microsoft AS8075，`Python aiohttp`）对 `/mcp/briefings` 与 `/oauth/register` 的 POST 被托管质询拦截，请求未到达应用，应用诊断日志因此为空；本站探测来自普通网络，不触发。Cloudflare 文档说明 Bot Fight Mode 不能用 WAF 规则或页面规则跳过，已在 Cloudflare 后台关闭；应用自身限流、OAuth 校验、后台 IP 白名单、登录与 TOTP 不受影响。
+- **授权确认页“来源校验失败”**：关闭后注册成功，但在确认页批准时被拒。全局 onSend 对确认页设置 `Referrer-Policy: no-referrer`，按 Fetch 规范浏览器提交该页表单时 `Origin` 为 `null`，后台同源校验拒绝；其他后台页面被统一设为 `strict-origin-when-cross-origin`，因此回调配置、注册窗口等操作正常。原测试使用注入请求，不带浏览器 Origin，未能发现。无头 Chrome 实测：`no-referrer` 页面提交 `Origin=null`，`same-origin` 与 `strict-origin-when-cross-origin` 提交本站 Origin。
+
+确认页及后台 OAuth 页面改为 `same-origin`，跳回客户端回调时仍不发送 Referer，避免泄露确认页地址；OAuth 协议端点保持 `no-referrer`，同源校验不放宽。回归测试断言确认页策略为 `same-origin`、`Origin: null` 仍被拒绝、本站 Origin 可进入 TOTP 校验。按 PR #12 审查建议，Bot Fight Mode 的现象、确认方法、不可跳过的限制与替代方案已写入部署文档的 Cloudflare 代理说明，简报说明的 OAuth 章节加了指引。

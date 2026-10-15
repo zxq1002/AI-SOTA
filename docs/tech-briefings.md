@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.19.1 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.19.2 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。推送来源、系列、归属日、标题、生成／接收／上架时间、正文及新闻引用分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。
 
@@ -43,6 +43,8 @@ HTTP 提交：`POST /briefings-api/v1/briefings`，Authorization 为 Bearer 固�
 配置位置：使用 GitHub Actions 部署时，在仓库 Settings → Secrets and variables → Actions 的 `DEPLOY_ENV` 中设置 `DOMAIN=你的域名`，然后执行 deploy；本机部署则编辑 `deploy/deploy.env` 后重新部署。使用本项目部署脚本的 HTTPS 模式时，`PUBLIC_URL` 可省略，默认自动设为 `https://DOMAIN`，仅在需要指定不同对外地址时显式设置；已有地址正常识别时无需修改 Secret。直接使用 Docker 或 Node 启动应用、不经过部署脚本时，仍需在应用环境中提供可信的 HTTPS `PUBLIC_URL`。本项目的 Caddy 部署会自动申请 HTTPS 证书。连接页显示“HTTPS 已配置”表示应用已识别可信地址，不替代公网证书和连通性验证。
 
 TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 → 登录安全 → 两步验证」启用（`/admin/settings#security`）：用 Google Authenticator、Microsoft Authenticator、1Password 等扫码，再输入验证码确认。OAuth 连接页显示当前状态，并提供直达按钮。批准授权需使用新的验证码，登录使用过的同一验证码不能重复批准。
+
+域名经 Cloudflare 代理时，须先关闭 Bot Fight Mode，否则平台云端的注册、令牌与 MCP 请求会被边缘质询拦截，见[部署与运维](deployment.md)中的 Cloudflare 说明。
 
 首次连接顺序：其他客户端先在“OAuth 授权管理”登记精确 HTTPS 回调（ChatGPT 有内置规则）→ 后台开 15 分钟注册窗口 → 在支持的 MCP 客户端创建连接器 → 浏览器登录后台确认来源、系列、权限及离线刷新并使用新的 TOTP → 核对接收回执。后台 IP 白名单仍保护授权确认页，客户端云端直接调用的 token／MCP 端点使用独立认证和限流。
 

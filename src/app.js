@@ -337,7 +337,9 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     for (const [name, value] of Object.entries(BASE_SECURITY_HEADERS)) reply.header(name, value);
     const oauthConsent = req.routeOptions?.config?.briefingOAuthConsent === true;
     const oauthPage = oauthConsent || req.url.startsWith('/oauth/');
-    reply.header('Referrer-Policy', oauthPage ? 'no-referrer' : 'strict-origin-when-cross-origin');
+    // 授权确认页用 same-origin：跳回客户端回调时不带 Referer，而本站表单提交仍带真实 Origin；
+    // no-referrer 会让浏览器提交 Origin: null，被后台同源校验拒绝。
+    reply.header('Referrer-Policy', oauthConsent ? 'same-origin' : oauthPage ? 'no-referrer' : 'strict-origin-when-cross-origin');
     const type = String(reply.getHeader('content-type') || '');
     if (type.startsWith('text/html')) reply.header('Content-Security-Policy', oauthConsent
       ? CSP.split('; ').filter((directive) => !directive.startsWith('form-action ')).join('; ') : CSP);
