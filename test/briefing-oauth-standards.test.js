@@ -426,3 +426,78 @@ test('v11 文件库升级保留公共客户端、旧 access/refresh 和授权；
   const next = resumed.oauth.token(refresh(resumed, client, tokens.refresh_token, { scope: 'briefings:read-own' }));
   assert.deepEqual(resumed.briefings.authenticate(next.access_token).scopes, ['briefings:read-own']);
 });
+
+test('ChatGPT 固定回调 connector_platform_oauth_redirect 内置放行，变体仍需精确登记', async (t) => {
+  const f = fixture(t);
+  f.oauth.openRegistration();
+  const stable = 'https://chatgpt.com/connector_platform_oauth_redirect';
+  const client = f.oauth.register({ client_name: 'ChatGPT', redirect_uris: [stable], token_endpoint_auth_method: 'none' });
+  assert.deepEqual(client.redirect_uris, [stable]);
+  for (const variant of [
+    `${stable}?x=1`,
+    `${stable}/extra`,
+    'https://chatgpt.com:8443/connector_platform_oauth_redirect',
+    'https://evil.example/connector_platform_oauth_redirect',
+  ]) {
+    assert.throws(
+      () => f.oauth.register({ client_name: 'x', redirect_uris: [variant], token_endpoint_auth_method: 'none' }),
+      isError('invalid_redirect_uri'),
+      variant,
+    );
+  }
+  // 预置回调不进入可移除列表，保存回调配置不会停用此客户端。
+  f.oauth.setTrustedRedirects([], f.oauth.trustedRedirects().revision);
+  assert.equal(f.db.get('SELECT disabled_at FROM briefing_oauth_clients WHERE client_id=:id', { id: client.client_id }).disabled_at, null);
+  const audit = f.db.get("SELECT detail FROM audit WHERE action='briefing.oauth.client.register' ORDER BY rowid DESC LIMIT 1");
+  assert.deepEqual(JSON.parse(audit.detail), { authMethod: 'none', redirectUris: [stable] });
+});
+
+test('OAuth 拒绝请求写入脱敏诊断日志：记录原因与请求形状，不含密钥、授权码、state 或 PKCE', async (t) => {
+  const f = await routes(t);
+  f.oauth.openRegistration();
+  const rejected = () => f.logs.map((line) => JSON.parse(line)).filter((entry) => entry.oauthRejected).map((entry) => entry.oauthRejected);
+  const json = { ...headers, 'content-type': 'application/json' };
+
+  // 1. 来源头不被允许
+  let result = await f.app.inject({ method: 'POST', url: '/oauth/register', headers: { ...json, origin: 'https://chatgpt.com', 'user-agent': 'probe-agent' },
+    payload: { client_name: 'ChatGPT', redirect_uris: [uri] } });
+  assert.equal(result.statusCode, 403);
+  let entry = rejected().at(-1);
+  assert.equal(entry.endpoint, '/oauth/register');
+  assert.equal(entry.description, 'Origin is not allowed');
+  assert.equal(entry.origin, 'https://chatgpt.com');
+  assert.equal(entry.userAgent, 'probe-agent');
+
+  // 2. 不支持的认证方式：记录元数据形状，客户端自带密钥只记字段名
+  result = await f.app.inject({ method: 'POST', url: '/oauth/register', headers: json,
+    payload: { client_name: 'ChatGPT', redirect_uris: [uri], token_endpoint_auth_method: 'client_secret_post', grant_types: ['authorization_code'], client_secret: 'private-dcr-secret' } });
+  assert.equal(result.statusCode, 400);
+  entry = rejected().at(-1);
+  assert.equal(entry.error, 'invalid_client_metadata');
+  assert.equal(entry.params.token_endpoint_auth_method, 'client_secret_post');
+  assert.deepEqual(entry.params.redirect_uris, [uri]);
+  assert.deepEqual(entry.params.grant_types, ['authorization_code']);
+  assert.ok(entry.fields.includes('client_secret'));
+
+  // 3. 授权与令牌错误
+  const client = register(f);
+  await f.app.inject({ url: '/oauth/authorize?' + new URLSearchParams(request(f, client, { scope: 'unsupported' })), headers });
+  entry = rejected().at(-1);
+  assert.equal(entry.error, 'invalid_scope');
+  assert.equal(entry.params.redirect_uri, uri);
+  await f.post('/oauth/token', { grant_type: 'authorization_code', client_id: client.client_id, redirect_uri: uri, resource: f.oauth.resource,
+    code: 'private-code-value', code_verifier: verifier }, 'Basic cHJpdmF0ZS1iYXNpYzpjcmVk');
+  entry = rejected().at(-1);
+  assert.equal(entry.error, 'invalid_client');
+  assert.equal(entry.clientAuth, 'Basic');
+  assert.equal(entry.params.grant_type, 'authorization_code');
+
+  // 4. 非法 JSON 只记录错误代码
+  result = await f.app.inject({ method: 'POST', url: '/oauth/register', headers: json, payload: '{"private-json-fragment":' });
+  assert.equal(result.statusCode, 400);
+  assert.match(rejected().at(-1).description, /^FST_/);
+
+  const text = f.logs.join('');
+  for (const secret of ['private-dcr-secret', 'private-standards-state', 'private-code-value', verifier, challenge, 'cHJpdmF0ZS1iYXNpYzpjcmVk', 'private-json-fragment'])
+    assert.ok(!text.includes(secret), secret);
+});
