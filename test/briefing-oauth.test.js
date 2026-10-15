@@ -237,6 +237,22 @@ test('refresh rotates atomically, never extends the absolute lifetime and reject
   assert.equal(db.get('SELECT revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id', { id: after.grant_id }).revoke_reason, 'refresh_token_replay');
 });
 
+test('已轮换的旧 refresh token 带越界或无效 scope 重放仍触发重放检测并吊销授权链', (t) => {
+  const { db, oauth } = fixture(t);
+  const original = authorized(oauth);
+  const next = oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token));
+  assert.notEqual(next.refresh_token, original.tokens.refresh_token);
+  assert.throws(
+    () => oauth.token({ ...refreshBody(oauth, original.client, original.tokens.refresh_token), scope: 'administrator' }),
+    error('invalid_grant')
+  );
+  assert.equal(
+    db.get('SELECT revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id', { id: original.approved.grantId }).revoke_reason,
+    'refresh_token_replay'
+  );
+  assert.throws(() => oauth.authenticateAccess(next.access_token), error('invalid_token', 401));
+});
+
 test('invalid scope and PKCE requests cannot consume the authenticated grant allowance', (t) => {
   const { oauth } = fixture(t);
   const original = authorized(oauth);

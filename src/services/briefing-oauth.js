@@ -658,6 +658,10 @@ export function createBriefingOAuth(
         const grant = row && db.get('SELECT * FROM briefing_oauth_grants WHERE grant_id=:id', { id: row.grant_id });
         if (!row || !grant || grant.client_id !== body.client_id || grant.resource !== resource)
           return { error: 'Invalid refresh token binding' };
+        if (row.consumed_at !== null) {
+          revokeGrantInternal(grant.grant_id, 'refresh_token_replay');
+          return { error: 'Refresh token already used; authorize again' };
+        }
         const issuedScope =
           body.scope === undefined
             ? grant.scope + (grant.offline_access ? ' offline_access' : '')
@@ -665,10 +669,6 @@ export function createBriefingOAuth(
         const originalScope = grant.scope.split(' ').concat(grant.offline_access ? ['offline_access'] : []);
         if (issuedScope.split(' ').some((s) => !originalScope.includes(s)))
           fail('invalid_scope', 'Refresh scope exceeds the original authorization');
-        if (row.consumed_at !== null) {
-          revokeGrantInternal(grant.grant_id, 'refresh_token_replay');
-          return { error: 'Refresh token already used; authorize again' };
-        }
         if (row.revoked_at !== null || row.expires_at <= now() || !grant.offline_access || !validGrant(grant))
           return { error: 'Refresh token expired or revoked' };
         const time = now();

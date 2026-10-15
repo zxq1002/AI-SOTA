@@ -246,6 +246,17 @@ load_cf_ranges() {
     CF_RANGES="$CF_FALLBACK"; warn "无法获取 Cloudflare 最新 IP 段，使用内置列表"
   fi
 }
+# 获取服务器当前数据库的 schema_version（通过镜像内置 node:sqlite 查询）
+get_db_schema_version() {
+  local img="${1:-$IMAGE:latest}"
+  rsh "$DOCKER run --rm -v '$DEPLOY_DIR/data:/data' '$img' node -e 'const { DatabaseSync } = require(\"node:sqlite\"); try { const db = new DatabaseSync(\"/data/site.db\"); const row = db.prepare(\"SELECT value FROM meta WHERE key=\\\"schema_version\\\"\").get(); console.log(row ? row.value : 0); } catch { console.log(0); }'" 2>/dev/null | tail -1 | tr -d '\r' || echo "0"
+}
+
+# 获取指定镜像支持的最大 schema_version（通过在内存库执行 openDb 获取）
+get_image_max_schema() {
+  local img="$1"
+  rsh "$DOCKER run --rm '$img' node -e 'import(\"./src/db.js\").then(m => { const db = m.openDb(\":memory:\"); console.log(db.getMeta(\"schema_version\") || 0); db.close(); }).catch(() => console.log(0))'" 2>/dev/null | tail -1 | tr -d '\r' || echo "0"
+}
 
 render_caddyfile() {
   {
@@ -382,6 +393,22 @@ cmd_rollback() {
   local cur
   cur=$(rsh "tail -1 '$DEPLOY_DIR/releases' 2>/dev/null" || true)
   [ -n "$prev" ] && [ "$prev" != "$cur" ] || die "没有可回滚的上一个版本"
+
+  local cur_schema target_schema
+  cur_schema=$(get_db_schema_version "$IMAGE:latest")
+  target_schema=$(get_image_max_schema "$IMAGE:$prev")
+
+  if [ -n "$cur_schema" ] && [ -n "$target_schema" ] && [ "$cur_schema" -gt "$target_schema" ]; then
+    warn "当前数据库版本为 v${cur_schema}，而回滚目标版本 ${prev} 仅支持到 v${target_schema}"
+    warn "旧代码不能直接运行在新版本数据库上，跨数据库迁移的回滚必须恢复升级前备份！"
+    local backups
+    backups=$(rsh "ls -t '$DEPLOY_DIR/data/backups/' 2>/dev/null | head -5" || true)
+    if [ -n "$backups" ]; then
+      printf '服务器最近备份列表（位于 %s/data/backups/）：\n%s\n' "$DEPLOY_DIR" "$backups"
+    fi
+    die "已停止回滚。跨数据库迁移的回滚请先恢复升级前备份，操作步骤见 docs/deployment.md"
+  fi
+
   confirm "将从 $cur 回滚到 ${prev}，确认？" || exit 1
   step "回滚到 $prev"
   compose exec -T app node src/tasks.js backup >/dev/null 2>&1 && ok "回滚前已备份数据库" || warn "回滚前备份失败，继续回滚"
@@ -644,9 +671,16 @@ EOF
     rsh "cd '$DEPLOY_DIR' && grep -q '^DISCUSS_WORKER_TOKEN=.' .env || { umask 077; printf 'DISCUSS_WORKER_TOKEN=%s\\n' \"\$(head -c 64 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 48)\" >> .env; }"
   fi
 
+  local pre_backup="" pre_schema=""
   if rsh "$DOCKER ps --format '{{.Names}}' | grep -qx ai-report-site"; then
     step "升级前备份数据库"
-    compose exec -T app node src/tasks.js backup | tail -1 | sed 's/^/  /' || warn "备份失败，继续部署"
+    pre_backup=$(compose exec -T app node src/tasks.js backup 2>/dev/null | tail -1 | tr -d '\r')
+    if [ -n "$pre_backup" ]; then
+      ok "升级前已备份数据库：${pre_backup##*/}"
+    else
+      warn "备份失败，继续部署"
+    fi
+    pre_schema=$(get_db_schema_version "$IMAGE:latest")
   fi
 
   step "启动服务"
@@ -663,6 +697,19 @@ EOF
     compose logs --tail 40 app || true
     if [ -n "$prev" ]; then
       warn "自动回滚到 $prev"
+      local cur_schema
+      cur_schema=$(get_db_schema_version "$IMAGE:$tag")
+      if [ -n "$pre_schema" ] && [ -n "$cur_schema" ] && [ "$cur_schema" -gt "$pre_schema" ]; then
+        warn "数据库已由 v${pre_schema} 迁移至 v${cur_schema}，旧代码无法在新版本库上运行"
+        if [ -n "$pre_backup" ]; then
+          step "自动恢复升级前数据库备份：${pre_backup##*/}"
+          compose stop app >/dev/null 2>&1 || true
+          rsh "cp '$DEPLOY_DIR/data/backups/${pre_backup##*/}' '$DEPLOY_DIR/data/site.db' && rm -f '$DEPLOY_DIR/data/site.db-wal' '$DEPLOY_DIR/data/site.db-shm'"
+          ok "已恢复升级前数据库"
+        else
+          die "跨版本数据库迁移后部署失败，且无升级前备份可用，无法安全自动回滚；请排查修复后重新部署"
+        fi
+      fi
       rsh "$DOCKER tag $IMAGE:$prev $IMAGE:latest"
       compose up -d --remove-orphans >/dev/null 2>&1
       wait_healthy && die "已回滚到 ${prev}，新版本 $tag 部署失败" || die "回滚后仍不健康，请登录服务器排查"

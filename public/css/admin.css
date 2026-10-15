@@ -351,3 +351,4 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 @media (max-width: 550px) { .briefing-feed-row { grid-template-columns: minmax(0,1fr); } .briefing-feed-row > div:first-child, .briefing-feed-actions { grid-column: auto; } }
 
 .oauth-permissions [data-oauth-feed-source][hidden] { display: none; }
+.briefing-feed-create [data-briefing-custom-source][hidden] { display: none; }

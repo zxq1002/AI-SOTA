@@ -76,6 +76,50 @@ export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
   });
 }
 
+export function validateCallbackLines(rawText) {
+  if (typeof rawText !== 'string') {
+    throw new BriefingOAuthError('invalid_request', '回调配置格式无效，请刷新后重试');
+  }
+  const lines = rawText.split(/\r?\n/);
+  const uris = [];
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].trim();
+    if (!raw) continue;
+    const lineNum = i + 1;
+    if (/[\\\s*]/.test(raw)) {
+      throw new BriefingOAuthError('invalid_request', `第 ${lineNum} 行（${raw}）：不能包含空白字符、反斜杠或通配符`);
+    }
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new BriefingOAuthError('invalid_request', `第 ${lineNum} 行（${raw}）：URL 格式不合法`);
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new BriefingOAuthError('invalid_request', `第 ${lineNum} 行（${raw}）：必须使用 https 协议`);
+    }
+    if (parsed.username || parsed.password) {
+      throw new BriefingOAuthError('invalid_request', `第 ${lineNum} 行（${raw}）：不支持用户名或密码`);
+    }
+    if (parsed.hash) {
+      throw new BriefingOAuthError('invalid_request', `第 ${lineNum} 行（${raw}）：不支持片段（#）`);
+    }
+    const rawParts = /^[A-Za-z]+:\/\/[^/?#]+(.*)$/.exec(raw);
+    if (rawParts?.[1] !== parsed.pathname + parsed.search) {
+      throw new BriefingOAuthError('invalid_request', `第 ${lineNum} 行（${raw}）：不支持路径归并或非常规路径`);
+    }
+    const badParam = ['code', 'state', 'iss', 'error', 'error_description', 'error_uri'].find((key) => parsed.searchParams.has(key));
+    if (badParam) {
+      throw new BriefingOAuthError('invalid_request', `第 ${lineNum} 行（${raw}）：不能包含 OAuth 响应参数（${badParam}）`);
+    }
+    uris.push(raw);
+  }
+  if (uris.length > 20) {
+    throw new BriefingOAuthError('invalid_request', `当前共 ${uris.length} 个回调地址，最多登记 20 个精确 HTTPS 回调地址`);
+  }
+  return uris;
+}
+
 // 必须注册在已有的后台认证和 CSRF 插件内。
 export function registerBriefingOAuthAdmin(admin, {
   oauth, briefings, ctx = () => ({}), sendHtml = (reply, value, status = 200) => reply.code(status).type('text/html; charset=utf-8').send(String(value)),
@@ -124,7 +168,8 @@ export function registerBriefingOAuthAdmin(admin, {
       if (!totpSecret() || !checkTotp(req.body?.code)) throw new BriefingOAuthError('access_denied', '请使用已配置验证器中的新 TOTP 验证码确认回调配置。', 403);
       const b = req.body || {};
       if (typeof b.trusted_redirects !== 'string' || typeof b.revision !== 'string' || !/^\d{1,10}$/.test(b.revision)) throw new BriefingOAuthError('invalid_request', '回调配置格式无效，请刷新后重试');
-      oauth.setTrustedRedirects(b.trusted_redirects.split(/\r?\n/).map(uri => uri.trim()).filter(Boolean), Number(b.revision), req.admin.user);
+      const uris = validateCallbackLines(b.trusted_redirects);
+      oauth.setTrustedRedirects(uris, Number(b.revision), req.admin.user);
       headers(reply);
       return reply.code(303).redirect('/admin/oauth');
     } catch (error) {

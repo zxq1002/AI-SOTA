@@ -52,7 +52,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 | 命令 | 作用 |
 |---|---|
 | `./deploy/deploy.sh` | 升级：先备份数据库，再切换到新镜像；新版本健康检查失败时自动回滚 |
-| `./deploy/deploy.sh rollback` | 回滚到上一个版本（回滚前自动备份） |
+| `./deploy/deploy.sh rollback` | 回滚到上一个版本；存在跨版本数据库迁移时会阻止直接回滚，须同时恢复升级前数据库备份 |
 | `./deploy/deploy.sh backup` | 在服务器立即备份，并下载到本机 `backups/` |
 | `./deploy/deploy.sh status` / `logs` | 查看容器状态、最近部署版本、证书有效期、日志 |
 | `./deploy/deploy.sh cert` | 检查证书剩余天数与签发者，并列出 Caddy 最近 7 天的证书申请、续期与错误记录 |
@@ -61,6 +61,40 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
 | `docker compose run --rm --no-deps app node src/tasks.js briefings-recover` | 停止应用、恢复备份后执行：停用所有简报固定凭据与 OAuth 授权、撤销后台会话并暂停自动上架；保留客户端 ID。重新签发／授权后再启动应用，见[简报恢复步骤](tech-briefings.md#5-待审历史与恢复) |
 | `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
+
+### 跨数据库迁移版本回滚与备份恢复
+
+当新版本包含数据库迁移（例如 v1.19.0 的 v11/v12 迁移）时，新代码启动后数据库 `schema_version` 已被推进。此时若直接将镜像回滚至旧版本，旧代码将直接运行在新 schema 上（v1.18.x 不感知新表列与 scope，缩小范围的令牌会恢复原授权的全部权限，且后台报渠道无效；v1.19+ 的 `openDb` 也会主动拒绝启动）。`deploy.sh rollback` 会自动检测目标版本支持的迁移版本与当前数据库版本，跨迁移回滚时主动拦截。
+
+手动回滚跨迁移版本并恢复数据库步骤：
+
+1. **停止应用服务**：
+   ```bash
+   cd /opt/ai-report-site
+   docker compose stop app
+   ```
+2. **恢复升级前数据库备份**（备份位于 `data/backups/`）：
+   ```bash
+   # 查看升级前备份文件（按时间倒序）
+   ls -lt data/backups/
+   # 将升级前备份覆盖当前数据库，并清理 WAL 临时文件
+   cp data/backups/site-YYYYMMDD-HHMMSS.db data/site.db
+   rm -f data/site.db-wal data/site.db-shm
+   ```
+3. **切换镜像并启动旧版本**：
+   ```bash
+   docker tag ai-report-site:<旧版本标签> ai-report-site:latest
+   docker compose up -d
+   ```
+4. **执行简报模块恢复保护（若涉及简报凭据）**：
+   ```bash
+   docker compose run --rm --no-deps app node src/tasks.js briefings-recover
+   ```
+5. **验证服务健康状况**：
+   ```bash
+   curl -fsSL http://127.0.0.1:3000/healthz
+   ```
+
 
 `deploy.sh` 选项：`--config <文件>`（默认 `deploy/deploy.env`）、`--skip-tests`、`--skip-agents`（跳过三家 CLI 与插件的安装升级检查）、`--restart-worker`（执行器讨论中也立即重启，当前阶段从头重做）、`--discuss-repo <目录>`（优先于 `DISCUSS_REPO_DIR`）、`--discuss-ref <提交>`（同步讨论组项目的指定版本，默认为锁定的已验证提交，见[议题申请与讨论执行器 §7](discussion-worker.md#7-与-ai-discussion-group-的版本配合)）、`--yes`（不询问确认）。
 

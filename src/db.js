@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 // 迁移按顺序追加，已执行的版本号记录在 meta.schema_version
-const MIGRATIONS = [
+export const MIGRATIONS = [
   `
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 
@@ -316,6 +316,9 @@ function migrate(db) {
   if (hasMeta) {
     const row = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get();
     current = row ? Number(row.value) : 0;
+  }
+  if (current > MIGRATIONS.length) {
+    throw new Error(`数据库版本 (${current}) 高于当前代码支持的版本 (${MIGRATIONS.length})，拒绝启动；请升级应用或恢复数据库备份`);
   }
   for (let i = current; i < MIGRATIONS.length; i++) {
     db.exec('BEGIN');

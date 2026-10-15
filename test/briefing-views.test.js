@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import Fastify from 'fastify';
 import formbody from '@fastify/formbody';
 import multipart from '@fastify/multipart';
@@ -213,4 +214,10 @@ test('历史版本按新规则显示block决定，明确脱敏后可恢复为新
   assert.ok(!result.current_version.content.includes('科技'));
   assert.equal(result.status, 'published');
   assert.ok(result.reviewed_at);
+});
+
+test('admin.css 包含隐藏自定义来源输入框与授权选项的样式规则', () => {
+  const css = readFileSync('public/css/admin.css', 'utf8');
+  assert.match(css, /\.briefing-feed-create\s+\[data-briefing-custom-source\]\[hidden\]\s*\{\s*display:\s*none;?\s*\}/);
+  assert.match(css, /\.oauth-permissions\s+\[data-oauth-feed-source\]\[hidden\]\s*\{\s*display:\s*none;?\s*\}/);
 });

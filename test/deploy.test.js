@@ -191,3 +191,40 @@ test('讨论组项目默认使用锁定的已验证提交，其他版本不能�
     assert.ok(!noPython.stderr.includes('TEST_SSH_REACHED'));
   } finally { rmSync(repo, { recursive: true, force: true }); }
 });
+
+test('cmd_rollback 在目标版本低于当前数据库 schema 时阻止回滚并提示恢复备份', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rollback-test-'));
+  try {
+    const src = readFileSync('deploy/deploy.sh', 'utf8');
+    const fn = src.slice(src.indexOf('cmd_rollback() {'), src.indexOf('\n}\n', src.indexOf('cmd_rollback() {')) + 3);
+    const harness = `set -euo pipefail
+DEPLOY_DIR=/opt/test
+IMAGE=ai-report-site
+ok() { echo "OK $*"; }
+warn() { echo "WARN $*" >&2; }
+die() { echo "DIE $*" >&2; exit 1; }
+detect_remote() { :; }
+rsh() {
+  case "$*" in
+    *"tail -2"*"head -1"*) echo "v1.18.0" ;;
+    *"tail -1"*) echo "v1.19.0" ;;
+    *"ls -t"*) echo "site-20261015-120000.db" ;;
+    *) echo "" ;;
+  esac
+}
+get_db_schema_version() { echo "12"; }
+get_image_max_schema() { echo "10"; }
+confirm() { return 0; }
+step() { :; }
+compose() { :; }
+wait_healthy() { return 0; }
+${fn}
+cmd_rollback`;
+    const r = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /当前数据库版本为 v12，而回滚目标版本 v1.18.0 仅支持到 v10/);
+    assert.match(r.stderr, /跨数据库迁移的回滚必须恢复升级前备份/);
+    assert.match(r.stdout, /site-20261015-120000\.db/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+

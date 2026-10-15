@@ -249,3 +249,31 @@ test('OAuth 确认页可选择预置及自定义来源，HTTP-only 和停用系�
   assert.ok(!page.body.includes(http.id) && !page.body.includes(disabled.id));
   assert.ok(!page.body.includes('type="hidden" name="channel_key" value="chatgpt"'));
 });
+
+test('回调配置逐行校验并返回精准中文错误提示与行号', async (t) => {
+  const f = await routes(t);
+  const resFragment = await f.post({
+    trusted_redirects: `https://agent.example.test/callback1\nhttps://agent.example.test/callback2\nhttps://agent.example.test/callback3#fragment`,
+  });
+  assert.equal(resFragment.statusCode, 400);
+  assert.match(resFragment.body, /第 3 行（https:\/\/agent\.example\.test\/callback3#fragment）：不支持片段（#）/);
+
+  const resAuth = await f.post({
+    trusted_redirects: `https://user:pass@agent.example.test/callback`,
+  });
+  assert.equal(resAuth.statusCode, 400);
+  assert.match(resAuth.body, /第 1 行（https:\/\/user:pass@agent\.example\.test\/callback）：不支持用户名或密码/);
+
+  const resHttp = await f.post({
+    trusted_redirects: `http://agent.example.test/callback`,
+  });
+  assert.equal(resHttp.statusCode, 400);
+  assert.match(resHttp.body, /第 1 行（http:\/\/agent\.example\.test\/callback）：必须使用 https 协议/);
+
+  const resReserved = await f.post({
+    trusted_redirects: `https://agent.example.test/callback?code=123`,
+  });
+  assert.equal(resReserved.statusCode, 400);
+  assert.match(resReserved.body, /第 1 行.*不能包含 OAuth 响应参数（code）/);
+});
+
