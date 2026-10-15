@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.19.2 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.20.0 · 更新日期 2026-10-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。推送来源、系列、归属日、标题、生成／接收／上架时间、正文及新闻引用分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。
 
@@ -29,6 +29,16 @@
 - 其它来源可按实际客户端能力选择上述任一协议，无需新增品牌分支。MCP OAuth 另见下节；选择来源不会改变协议能力或代替授权。
 
 每个平台仍需用实际账号分别测试手动与排程调用；不能把手动 MCP 连通推定为定时任务可用。不支持无人值守推送的平台仍可后台补录。
+
+MCP 地址 `{PUBLIC_URL}/mcp/briefings` 提供三个工具：
+
+| 工具 | 所需权限 | 用途 |
+|---|---|---|
+| `list_authorized_feeds` | 提交或查询任一 | 列出凭据可用的系列：`feed_id`、名称、来源、系列允许的推送方式，以及 `accepts_submissions`（系列已开启推送、允许当前协议且凭据有提交权限时为 true）；同时返回 `current_brief_date`，即当前北京时间业务日，`brief_date` 只能与它相差一天以内。无参数 |
+| `submit_tech_briefing` | `briefings:submit` | 提交一份简报，字段见下文 |
+| `get_briefing_submission_status` | `briefings:read-own` | 按 `feed_id`、`brief_date` 查询日期槽概况 |
+
+建议智能体先调用 `list_authorized_feeds` 取得 `feed_id` 与业务日，再提交；`feed_id` 也可在后台“简报来源与推送设置”的系列列表中查看（以 `bf_` 开头）。清单只含该凭据授权、同一来源的系列，不返回发布策略、计数或其他来源。
 
 HTTP 提交：`POST /briefings-api/v1/briefings`，Authorization 为 Bearer 固定令牌，正文为 JSON。状态概况：`GET /briefings-api/v1/briefings/{feed_id}/{brief_date}/status`，须有 read-own。OAuth access 仅用于 MCP，不能用于 HTTP。
 

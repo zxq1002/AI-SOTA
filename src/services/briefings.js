@@ -611,6 +611,25 @@ export function createBriefingStore(
     }
     return identity;
   }
+  // 列出凭据可访问的系列，供机器客户端取得 feed_id；只含授权内、同来源的系列，不含计数或发布策略。
+  // 与日期槽查询一样按令牌哈希重读凭据，认证后被吊销、到期或收紧的在途请求不会再得到清单。
+  function listAuthorizedFeeds(identity, { transport = 'mcp' } = {}) {
+    const current = authorize(identity, transport, undefined, undefined, false);
+    if (!['briefings:submit', 'briefings:read-own'].some((scope) => current.scopes.includes(scope)))
+      fail('权限不足', 403, 'insufficient_scope', { scope: 'briefings:read-own' });
+    const canSubmit = current.scopes.includes('briefings:submit');
+    const feeds = current.feedIds
+      .map(getFeed)
+      .filter((feed) => feed && feed.channel_key === current.channelKey)
+      .map((feed) => ({
+        feed_id: feed.id,
+        name: feed.name,
+        source: feed.channel_name || feed.channel_key,
+        transports: feed.transports,
+        accepts_submissions: canSubmit && Boolean(feed.enabled) && feed.transports.includes(current.transport),
+      }));
+    return { feeds, current_brief_date: businessDay(instant()) };
+  }
   function authenticate(token, transport = 'mcp') {
     if (typeof token !== 'string' || !token || token.length > 1024) fail('缺少有效凭据', 401, 'invalid_token');
     const identity = identityForHash(hash(token), transport);
@@ -1875,6 +1894,7 @@ export function createBriefingStore(
     listChannels,
     renameChannel,
     getFeed,
+    listAuthorizedFeeds,
     listFeeds,
     listPublicFeeds,
     createFeed,
