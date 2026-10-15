@@ -406,8 +406,22 @@ test('revoked grants are folded by default while active grants stay visible',asy
   const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
   assert.match(page.body,/当前没有有效授权/);
   const folded=page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/);
-  assert.ok(folded,'吊销记录应位于默认折叠的 details 中');assert.match(folded[0],/<summary>已吊销的授权（1）<\/summary>/);
+  assert.ok(folded,'吊销记录应位于默认折叠的 details 中');assert.match(folded[0],/<summary>已失效的授权（吊销或过期，1）<\/summary>/);
   assert.ok(folded[1].includes(original.approved.grantId));assert.ok(!folded[0].startsWith('<details class="fold oauth-revoked" open'));
+});
+
+test('naturally expired grants are folded with revoked ones and labelled as expired',async t=>{
+  const {app,oauth,db,time}=await routeApp(t),original=authorized(oauth),id=original.approved.grantId;
+  const fold=async()=>{const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});return {page,folded:page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/)};};
+  const past=time()-1000,future=time()+86400000;
+  db.run('UPDATE briefing_oauth_grants SET idle_expires_at=:past,absolute_expires_at=:future WHERE grant_id=:id',{past,future,id});
+  let {page,folded}=await fold();
+  assert.ok(folded&&folded[1].includes(id));assert.match(folded[1],/已过期：闲置超过 30 天/);assert.match(page.body,/当前没有有效授权/);
+  assert.ok(!page.body.includes(`/admin/oauth/grants/${id}/revoke`),'已过期授权不再提供吊销按钮');
+  db.run('UPDATE briefing_oauth_grants SET idle_expires_at=:future,absolute_expires_at=:past WHERE grant_id=:id',{past,future,id});
+  ({folded}=await fold());assert.match(folded[1],/已过期：已满最长有效期/);
+  db.run('UPDATE briefing_oauth_grants SET idle_expires_at=:future,absolute_expires_at=:future WHERE grant_id=:id',{future,id});
+  ({page,folded}=await fold());assert.equal(folded,null);assert.ok(page.body.includes(`/admin/oauth/grants/${id}/revoke`));
 });
 
 test('OAuth metadata has independent shared per-IP and global bounded throttles',async t=>{
