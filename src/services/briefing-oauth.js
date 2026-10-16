@@ -894,12 +894,15 @@ export function createBriefingOAuth(
       grants: db
         .all(
           `SELECT g.*,c.client_name,s.name AS channel_name,
-            (SELECT MAX(t.expires_at) FROM briefing_oauth_tokens t WHERE t.grant_id=g.grant_id AND t.kind='access' AND t.revoked_at IS NULL) AS access_expires_at
+            (SELECT MAX(t.expires_at) FROM briefing_oauth_tokens t WHERE t.grant_id=g.grant_id AND t.kind='access' AND t.revoked_at IS NULL) AS access_expires_at,
+            (SELECT MAX(c.expires_at) FROM briefing_oauth_codes c WHERE c.grant_id=g.grant_id AND c.consumed_at IS NULL AND c.revoked_at IS NULL) AS code_expires_at
           FROM briefing_oauth_grants g JOIN briefing_oauth_clients c ON c.client_id=g.client_id LEFT JOIN briefing_channels s ON s.channel_key=g.channel_key ORDER BY g.authorized_at DESC`,
         )
         .map((g) => {
           // 闲置或绝对期限到期不会写入 revoked_at，列表按服务时钟另行标记，便于后台与吊销记录一起折叠；
-          // 未获离线权限的授权没有刷新令牌，最后一个访问令牌到期后即无法继续使用。
+          // 未获离线权限的授权没有刷新令牌，最后一个访问令牌到期后即无法继续使用；
+          // 批准后、客户端兑换前尚无访问令牌，未消费的授权码仍有效时不算过期。
+          const redeemable = (g.code_expires_at ?? 0) > time;
           const expiredReason =
             g.revoked_at !== null
               ? null
@@ -907,7 +910,7 @@ export function createBriefingOAuth(
                 ? g.idle_expires_at < g.absolute_expires_at
                   ? 'idle'
                   : 'absolute'
-                : !g.offline_access && !((g.access_expires_at ?? 0) > time)
+                : !g.offline_access && !((g.access_expires_at ?? 0) > time) && !redeemable
                   ? 'no_refresh'
                   : null;
           return {
@@ -915,6 +918,7 @@ export function createBriefingOAuth(
             feed_names: JSON.parse(g.feed_ids).map((id) => names[id] || id),
             expired: expiredReason !== null,
             expired_reason: expiredReason,
+            awaiting_exchange: expiredReason === null && g.revoked_at === null && g.access_expires_at === null && redeemable,
           };
         }),
     };

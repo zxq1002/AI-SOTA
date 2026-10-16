@@ -427,6 +427,29 @@ test('grants without offline_access are flagged and fold once their last access 
   assert.ok(!page.body.includes(`/admin/oauth/grants/${id}/revoke`));
 });
 
+test('grants awaiting code exchange stay active and revocable, then expire if the code is never redeemed',async t=>{
+  const {app,oauth,advance}=await routeApp(t);
+  const client=register(oauth),requested=authorization(oauth,client,{scope:'briefings:submit briefings:read-own'});
+  const approved=approval(oauth,requested,{offlineAccess:false}),id=approved.grantId;
+  const grant=()=>oauth.listConnections().grants.find(g=>g.grant_id===id);
+  assert.equal(grant().access_expires_at,null);assert.equal(grant().expired,false);assert.equal(grant().awaiting_exchange,true);
+  let page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  assert.match(page.body,/待兑换：授权码 /);assert.ok(page.body.includes(`/admin/oauth/grants/${id}/revoke`));
+  assert.equal(page.body.match(/<details class="fold oauth-revoked">/),null);
+  // 兑换窗口内仍能取得访问令牌，之后按访问令牌计算
+  const pending=authorized(oauth,{request:{scope:'briefings:submit briefings:read-own'},approval:{offlineAccess:false}});
+  assert.ok(pending.tokens.access_token);
+  const exchanged=oauth.listConnections().grants.find(g=>g.grant_id===pending.approved.grantId);
+  assert.equal(exchanged.awaiting_exchange,false);assert.equal(exchanged.expired,false);
+  // 授权码过期且从未兑换：归入折叠区
+  advance(61000);
+  assert.equal(grant().expired_reason,'no_refresh');
+  page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  const folded=page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/);
+  assert.ok(folded&&folded[1].includes(id));assert.match(folded[1],/授权码未兑换即失效/);
+  assert.ok(!page.body.includes(`/admin/oauth/grants/${id}/revoke`));
+});
+
 test('consent page warns when the client did not request offline_access',async t=>{
   const {app,oauth}=await routeApp(t);
   const client=register(oauth),request=authorization(oauth,client,{scope:'briefings:submit briefings:read-own'});

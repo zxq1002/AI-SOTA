@@ -21,11 +21,13 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
     if (grant.revoked_at !== null) return `已吊销：${revocationReason(grant.revoke_reason)}`;
     const at = (ms) => `${dateTime(new Date(ms).toISOString())}（北京时间）`;
     if (grant.expired_reason === 'no_refresh')
-      return `已过期：未获离线刷新权限，访问令牌${grant.access_expires_at ? `于 ${at(grant.access_expires_at)}` : ''}失效后无法续期，需重新授权`;
+      return grant.access_expires_at
+        ? `已过期：未获离线刷新权限，访问令牌于 ${at(grant.access_expires_at)}失效后无法续期，需重新授权`
+        : '已过期：未获离线刷新权限，授权码未兑换即失效，需重新授权';
     if (grant.expired_reason === 'idle') return `已过期：闲置超过 30 天，于 ${at(grant.idle_expires_at)}失效，需重新授权`;
     if (grant.expired) return `已过期：已满最长有效期，于 ${at(grant.absolute_expires_at)}失效，需重新授权`;
-    if (!grant.offline_access)
-      return `未获离线刷新权限：访问令牌${grant.access_expires_at ? `于 ${at(grant.access_expires_at)}` : ''}失效后需重新授权`;
+    if (grant.awaiting_exchange) return `待兑换：授权码 ${at(grant.code_expires_at)}前有效，客户端兑换后生效`;
+    if (!grant.offline_access) return `未获离线刷新权限：访问令牌于 ${at(grant.access_expires_at)}失效后需重新授权`;
     return `最长有效至 ${at(grant.absolute_expires_at)}`;
   };
   const grantItem = (grant) => html`<article class="oauth-connection">
