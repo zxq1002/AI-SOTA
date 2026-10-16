@@ -577,3 +577,19 @@ test('registration window shows a single toggle button that matches its state',a
   oauth.closeRegistration('tester');
   assert.deepEqual(buttons((await app.inject({url:'/admin/oauth',headers:adminHeaders})).body),['open']);
 });
+
+test('same-name clients show registration, last token time and active grant count; grants show client IDs',async t=>{
+  const {app,oauth}=await routeApp(t);
+  const old=authorized(oauth),fresh=authorized(oauth),idle=register(oauth);
+  oauth.revokeGrant(old.approved.grantId,'tester');
+  const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  const state=oauth.listConnections(),byId=Object.fromEntries(state.clients.map(c=>[c.client_id,c]));
+  assert.equal(byId[old.client.client_id].active_grants,0);assert.equal(byId[fresh.client.client_id].active_grants,1);
+  assert.ok(byId[fresh.client.client_id].last_token_at>0);assert.equal(byId[idle.client_id].last_token_at,null);
+  const card=id=>page.body.match(new RegExp(`<article class="oauth-connection">(?:(?!</article>)[\\s\\S])*?${id}[\\s\\S]*?</article>`))?.[0]||'';
+  assert.match(card(fresh.client.client_id),/注册时间/);assert.match(card(fresh.client.client_id),/有效授权<\/dt><dd>1 条/);
+  assert.match(card(fresh.client.client_id),/曾成功授权，最近一次 /);
+  assert.match(card(old.client.client_id),/有效授权<\/dt><dd>无（客户端无法调用/);
+  assert.match(card(idle.client_id),/从未授权/);assert.match(card(idle.client_id),/最近取得令牌<\/dt><dd>无/);
+  assert.ok(page.body.includes(`<dt>客户端</dt><dd>测试客户端 · <code>${fresh.client.client_id}</code>`));
+});

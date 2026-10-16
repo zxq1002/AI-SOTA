@@ -885,13 +885,7 @@ export function createBriefingOAuth(
   function listConnections() {
     const time = now();
     const names = Object.fromEntries(db.all('SELECT id,name FROM briefing_feeds').map((f) => [f.id, f.name]));
-    return {
-      trustedRedirects: trustedRedirects(),
-      registration: registrationWindow(),
-      clients: db.all(
-        'SELECT client_id,client_name,redirect_uris,created_at,first_authorized_at,disabled_at,token_endpoint_auth_method FROM briefing_oauth_clients ORDER BY created_at DESC',
-      ),
-      grants: db
+    const grants = db
         .all(
           `SELECT g.*,c.client_name,s.name AS channel_name,
             (SELECT MAX(t.expires_at) FROM briefing_oauth_tokens t WHERE t.grant_id=g.grant_id AND t.kind='access' AND t.revoked_at IS NULL) AS access_expires_at,
@@ -920,8 +914,20 @@ export function createBriefingOAuth(
             expired_reason: expiredReason,
             awaiting_exchange: expiredReason === null && g.revoked_at === null && g.access_expires_at === null && redeemable,
           };
-        }),
-    };
+        });
+    // 同名客户端（例如重建连接器后的新旧 ChatGPT）靠注册时间、最近取得令牌时间与有效授权数区分
+    const clients = db
+      .all(
+        `SELECT c.client_id,c.client_name,c.redirect_uris,c.created_at,c.first_authorized_at,c.disabled_at,c.token_endpoint_auth_method,
+          (SELECT MAX(g.authorized_at) FROM briefing_oauth_grants g WHERE g.client_id=c.client_id) AS last_authorized_at,
+          (SELECT MAX(t.created_at) FROM briefing_oauth_tokens t JOIN briefing_oauth_grants g ON g.grant_id=t.grant_id WHERE g.client_id=c.client_id) AS last_token_at
+        FROM briefing_oauth_clients c ORDER BY c.created_at DESC`,
+      )
+      .map((c) => ({
+        ...c,
+        active_grants: grants.filter((g) => g.client_id === c.client_id && g.revoked_at === null && !g.expired).length,
+      }));
+    return { trustedRedirects: trustedRedirects(), registration: registrationWindow(), clients, grants };
   }
   return {
     enabled,
