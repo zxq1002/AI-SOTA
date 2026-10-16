@@ -122,7 +122,7 @@ DISCUSS_LOCK="$ROOT/discuss/discussion-group.lock"
 DISCUSS_PINNED=$(sed -n 's/^DISCUSSION_COMMIT=//p' "$DISCUSS_LOCK" 2>/dev/null | tail -1)
 DISCUSS_COMMIT="" DISCUSS_EXPORT=""
 DISCUSS_AGENTS_UPDATE="${DISCUSS_AGENTS_UPDATE:-true}"
-# claude-octopus 插件默认保持当前版本：讨论组的固定席位适配器只接受已验证的插件版本，自动升到最新会让 council 拒绝启动
+# 插件市场安装的 claude-octopus 默认保持当前版本：只影响服务器上交互使用的 /octo；council 使用讨论组固定的插件副本
 DISCUSS_PLUGIN_UPDATE="${DISCUSS_PLUGIN_UPDATE:-false}"
 # 讨论宿主会话（主持与执笔）使用的模型；留空沿用 Claude Code 默认模型，默认模型可能随账号或 CLI 版本变化
 DISCUSS_HOST_MODEL="${DISCUSS_HOST_MODEL:-}"
@@ -509,6 +509,8 @@ cmd_worker() {
   step "讨论组项目版本"
   rsh "cat /opt/ai-sota-discuss/discussion-group.json 2>/dev/null" | sed 's/^/  /' || warn "未记录（部署时未同步讨论组项目）"
   printf '  已验证版本：%s\n' "${DISCUSS_PINNED:-未知}"
+  step "Octopus 插件固定副本"
+  rsh "h=\$(getent passwd $DISCUSS_USER | cut -d: -f6); $SUDO jq -r '\"讨论组固定：\" + .plugin_version + \"-\" + .commit[0:12]' $DISCUSS_DIR/.claude/octopus-pin.json 2>/dev/null || echo '讨论组固定：未配置（旧讨论组版本，council 使用插件市场安装）'; echo '已安装：'; $SUDO ls -1 \"\$h/.claude-octopus/pinned\" 2>/dev/null | sed 's/^/  /' | grep . || echo '  无'" | sed 's/^/  /' || true
   step "最近日志"
   rsh "$SUDO journalctl -u ai-sota-discuss -n 60 --no-pager 2>/dev/null || journalctl -u ai-sota-discuss -n 60 --no-pager" || true
 }

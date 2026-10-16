@@ -34,7 +34,8 @@ LIVE_DIR = os.environ.get("DISCUSSION_GROUP_DIR", "")
 # 执行器读取或依赖的讨论组项目文件
 REQUIRED_FILES = ("CLAUDE.md", "scripts/council-run.sh", "scripts/quota-preflight.sh", "scripts/lib/council-result.py",
                   ".claude/settings.json", ".claude/octopus-providers.json", ".claude/council-seats.json",
-                  "scripts/lib/council-plugin.py", "scripts/lib/council-fixed.sh")
+                  "scripts/lib/council-plugin.py", "scripts/lib/council-fixed.sh",
+                  ".claude/octopus-pin.json", "scripts/octopus-pin.sh")
 
 # ---------------------------------------------------------------------------
 # 替身：插件 dry-run（生成席位计划）与三家 CLI 的额度查询。正式运行一律拒绝，避免误发起真实研讨。
