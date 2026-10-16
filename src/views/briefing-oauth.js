@@ -67,8 +67,9 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
       <p class="desc">${state.registration.open ? `将于 ${dateTime(new Date(state.registration.expiresAt).toISOString())} 自动关闭（北京时间）。` : '仅在首次创建或重建连接器时开启，15 分钟后自动关闭。'}</p>
       ${!totpEnabled ? html`<p class="hint">请先启用两步验证，再开启注册窗口。</p>` : ''}
       <form class="form-actions" method="post" action="/admin/oauth/registration">${csrfField(csrf)}
-        <button class="btn primary" name="action" value="open" ${enabled && totpEnabled ? '' : raw('disabled')}>开启 15 分钟注册窗口</button>
-        <button class="btn" name="action" value="close">关闭注册窗口</button>
+        ${state.registration.open
+          ? html`<button class="btn" name="action" value="close">关闭注册窗口</button>`
+          : html`<button class="btn primary" name="action" value="open" ${enabled && totpEnabled ? '' : raw('disabled')}>开启 15 分钟注册窗口</button>`}
         <button class="btn" name="action" value="cleanup">清理一小时前从未授权的客户端</button>
       </form>
     </section>
