@@ -565,3 +565,15 @@ test('HTTPS-disabled OAuth has no discovery/token routes and successful consent 
   assert.equal(callback.searchParams.get('iss'), oauth.issuer);
   assert.equal((await app.inject({ method: 'POST', url: item.consentPath, headers: adminHeaders, payload })).statusCode, 410);
 });
+
+test('registration window shows a single toggle button that matches its state',async t=>{
+  const {app,oauth}=await routeApp(t);
+  const buttons=body=>[...body.matchAll(/<button[^>]*name="action" value="(open|close)"[^>]*>/g)].map(m=>m[1]);
+  const closed=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  assert.deepEqual(buttons(closed.body),['open']);assert.match(closed.body,/已关闭<\/span>/);
+  oauth.openRegistration('tester');
+  const opened=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  assert.deepEqual(buttons(opened.body),['close']);assert.match(opened.body,/已开启<\/span>/);assert.match(opened.body,/自动关闭（北京时间）/);
+  oauth.closeRegistration('tester');
+  assert.deepEqual(buttons((await app.inject({url:'/admin/oauth',headers:adminHeaders})).body),['open']);
+});
