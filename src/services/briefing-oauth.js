@@ -866,13 +866,21 @@ export function createBriefingOAuth(
     return {
       resource,
       authorization_servers: [issuer],
-      scopes_supported: BUSINESS_SCOPES,
+      // MCP 客户端在挑战头未给出 scope 时按此列表申请权限（规范“Scope Selection Strategy”）；
+      // 不列出 offline_access 时 ChatGPT 不会申请离线权限，拿不到刷新令牌，访问令牌一小时后即需重新授权。
+      scopes_supported: ALL_SCOPES,
       bearer_methods_supported: ['header'],
     };
   }
-  function challenge(scope) {
+  /**
+   * 生成 WWW-Authenticate。权限不足时只列出本次所需的业务权限；
+   * 其余 401 按 MCP 规范附带建议申请的完整权限（含 offline_access），出示过令牌时按 RFC 6750 标明 invalid_token。
+   */
+  function challenge(scope, { invalidToken = false } = {}) {
     if (!enabled) return '';
-    return `Bearer resource_metadata="${metadataUrl}"${BUSINESS_SCOPES.includes(scope) ? `, error="insufficient_scope", scope="${scope}"` : ''}`;
+    if (BUSINESS_SCOPES.includes(scope))
+      return `Bearer resource_metadata="${metadataUrl}", error="insufficient_scope", scope="${scope}"`;
+    return `Bearer resource_metadata="${metadataUrl}", scope="${ALL_SCOPES.join(' ')}"${invalidToken ? ', error="invalid_token"' : ''}`;
   }
   function listConnections() {
     const time = now();
@@ -885,14 +893,34 @@ export function createBriefingOAuth(
       ),
       grants: db
         .all(
-          `SELECT g.*,c.client_name,s.name AS channel_name FROM briefing_oauth_grants g JOIN briefing_oauth_clients c ON c.client_id=g.client_id LEFT JOIN briefing_channels s ON s.channel_key=g.channel_key ORDER BY g.authorized_at DESC`,
+          `SELECT g.*,c.client_name,s.name AS channel_name,
+            (SELECT MAX(t.expires_at) FROM briefing_oauth_tokens t WHERE t.grant_id=g.grant_id AND t.kind='access' AND t.revoked_at IS NULL) AS access_expires_at,
+            (SELECT MAX(c.expires_at) FROM briefing_oauth_codes c WHERE c.grant_id=g.grant_id AND c.consumed_at IS NULL AND c.revoked_at IS NULL) AS code_expires_at
+          FROM briefing_oauth_grants g JOIN briefing_oauth_clients c ON c.client_id=g.client_id LEFT JOIN briefing_channels s ON s.channel_key=g.channel_key ORDER BY g.authorized_at DESC`,
         )
-        .map((g) => ({
-          ...g,
-          feed_names: JSON.parse(g.feed_ids).map((id) => names[id] || id),
-          // 闲置或绝对期限到期不会写入 revoked_at，列表按服务时钟另行标记，便于后台与吊销记录一起折叠
-          expired: g.revoked_at === null && Math.min(g.idle_expires_at, g.absolute_expires_at) <= time,
-        })),
+        .map((g) => {
+          // 闲置或绝对期限到期不会写入 revoked_at，列表按服务时钟另行标记，便于后台与吊销记录一起折叠；
+          // 未获离线权限的授权没有刷新令牌，最后一个访问令牌到期后即无法继续使用；
+          // 批准后、客户端兑换前尚无访问令牌，未消费的授权码仍有效时不算过期。
+          const redeemable = (g.code_expires_at ?? 0) > time;
+          const expiredReason =
+            g.revoked_at !== null
+              ? null
+              : Math.min(g.idle_expires_at, g.absolute_expires_at) <= time
+                ? g.idle_expires_at < g.absolute_expires_at
+                  ? 'idle'
+                  : 'absolute'
+                : !g.offline_access && !((g.access_expires_at ?? 0) > time) && !redeemable
+                  ? 'no_refresh'
+                  : null;
+          return {
+            ...g,
+            feed_names: JSON.parse(g.feed_ids).map((id) => names[id] || id),
+            expired: expiredReason !== null,
+            expired_reason: expiredReason,
+            awaiting_exchange: expiredReason === null && g.revoked_at === null && g.access_expires_at === null && redeemable,
+          };
+        }),
     };
   }
   return {

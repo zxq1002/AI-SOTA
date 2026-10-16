@@ -20,13 +20,18 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
   const grantStatus = (grant) => {
     if (grant.revoked_at !== null) return `已吊销：${revocationReason(grant.revoke_reason)}`;
     const at = (ms) => `${dateTime(new Date(ms).toISOString())}（北京时间）`;
-    if (grant.expired) return grant.idle_expires_at < grant.absolute_expires_at
-      ? `已过期：闲置超过 30 天，于 ${at(grant.idle_expires_at)}失效，需重新授权`
-      : `已过期：已满最长有效期，于 ${at(grant.absolute_expires_at)}失效，需重新授权`;
+    if (grant.expired_reason === 'no_refresh')
+      return grant.access_expires_at
+        ? `已过期：未获离线刷新权限，访问令牌于 ${at(grant.access_expires_at)}失效后无法续期，需重新授权`
+        : '已过期：未获离线刷新权限，授权码未兑换即失效，需重新授权';
+    if (grant.expired_reason === 'idle') return `已过期：闲置超过 30 天，于 ${at(grant.idle_expires_at)}失效，需重新授权`;
+    if (grant.expired) return `已过期：已满最长有效期，于 ${at(grant.absolute_expires_at)}失效，需重新授权`;
+    if (grant.awaiting_exchange) return `待兑换：授权码 ${at(grant.code_expires_at)}前有效，客户端兑换后生效`;
+    if (!grant.offline_access) return `未获离线刷新权限：访问令牌于 ${at(grant.access_expires_at)}失效后需重新授权`;
     return `最长有效至 ${at(grant.absolute_expires_at)}`;
   };
   const grantItem = (grant) => html`<article class="oauth-connection">
-        <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>客户端</dt><dd>${grant.client_name || grant.client_id || ''}</dd><dt>来源 / 系列</dt><dd>${grant.channel_name || grant.channel_key || ''} · ${(grant.feed_names || []).join('、')}</dd><dt>允许权限</dt><dd>${grant.scope.split(' ').map(permissionName).join('、')}</dd><dt>状态</dt><dd>${grantStatus(grant)}</dd></dl>
+        <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>客户端</dt><dd>${grant.client_name || grant.client_id || ''}</dd><dt>来源 / 系列</dt><dd>${grant.channel_name || grant.channel_key || ''} · ${(grant.feed_names || []).join('、')}</dd><dt>允许权限</dt><dd>${grant.scope.split(' ').map(permissionName).join('、')}</dd><dt>离线刷新</dt><dd>${grant.offline_access ? '已允许（闲置 30 天、首次授权起最长 90 天）' : '未请求：没有刷新令牌，访问令牌约 1 小时后失效'}</dd><dt>状态</dt><dd>${grantStatus(grant)}</dd></dl>
         ${Object.values(JSON.parse(grant.reminders)).some((item) => item.failedAt) ? html`<p class="hint">通知发送失败，将重试。</p>` : ''}
         ${grant.revoked_at === null && !grant.expired ? html`<form class="form-actions" method="post" action="/admin/oauth/grants/${encodeURIComponent(grant.grant_id)}/revoke">${csrfField(csrf)}<button class="btn danger" data-confirm="确认吊销授权">吊销授权</button><span class="hint">保留客户端 ID，方便重新授权。</span></form>` : ''}
       </article>`;
@@ -91,7 +96,7 @@ export function briefingOAuthConsentBody({ item, available, message, totpEnabled
     <form class="panel" method="post" action="/admin/oauth/consent/${encodeURIComponent(item.id)}">${csrfField(csrf)}<h2>确认授权范围</h2>${sources.length ? html`<div class="field"><label for="oauth-source">简报来源</label><select id="oauth-source" name="channel_key" data-oauth-source>${sources.map(([key,name])=>html`<option value="${key}">${name}</option>`)}</select><span class="hint">每份授权只包含同一来源下的系列；可为不同来源分别授权，与客户端品牌无关。</span></div>` : ''}
       <fieldset class="oauth-permissions"><legend>允许提交或查看的系列</legend>${available.length ? available.map((feed) => html`<label class="check" data-oauth-feed-source="${feed.channel_key}"><input type="checkbox" name="feed_ids" value="${feed.feed_id || feed.id}"> ${feed.channel_name || feed.channel_key} · ${feed.name || feed.display_name || feed.feed_id || feed.id}</label>`) : html`<p class="hint">尚无可授权的 MCP 系列：请到<a href="/admin/briefings/connections">简报来源与推送设置</a>创建新系列，或为已有系列开启“允许智能体推送”并允许 MCP，再重新发起授权。</p>`}</fieldset>
       <fieldset class="oauth-permissions"><legend>业务权限</legend>${item.scopes.filter((scope) => scope !== 'offline_access').map((scope) => html`<label class="check"><input type="checkbox" name="scopes" value="${scope}" checked> ${permissionName(scope)}</label>`)}</fieldset>
-      ${item.scopes.includes('offline_access') ? html`<label class="check"><input type="checkbox" name="offline_access" value="1" checked> 允许离线刷新（闲置 30 天、首次授权起最长 90 天）</label>` : html`<p class="hint">此次未请求离线权限，不签发刷新令牌。</p>`}
+      ${item.scopes.includes('offline_access') ? html`<label class="check"><input type="checkbox" name="offline_access" value="1" checked> 允许离线刷新（闲置 30 天、首次授权起最长 90 天）</label>` : html`<p class="flash error">客户端此次未请求离线权限（offline_access），不签发刷新令牌：访问令牌约 1 小时后失效，定时任务等无人值守场景随后都会要求重新授权。需要长期使用时，请拒绝本次请求，在客户端删除连接器后重新创建。</p>`}
       ${!totpEnabled ? html`<p class="flash error">尚未启用 TOTP 两步验证。请到<a href="/admin/settings#security">登录安全设置</a>扫码启用后，重新发起授权。</p>` : ''}
       <p class="hint">批准授权需输入验证器应用中的新验证码。登录使用过的验证码不能重复使用，必要时等待下一组验证码。</p>
       <div class="field oauth-code-field"><label for="oauth-code">本次验证码</label><input id="oauth-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="验证器中的 6 位验证码"></div>

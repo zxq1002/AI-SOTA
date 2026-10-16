@@ -292,6 +292,28 @@ test('Cancellation retains the active-work slot until the blocked service actual
   assert.equal((await f.rpc('tools/list')).statusCode, 200);
 });
 
+test('401 challenges advertise offline_access per MCP scope selection and flag presented-but-invalid tokens', async t => {
+  const f = await fixture(t);
+  const metadata = 'resource_metadata="https://briefings.test/.well-known/oauth-protected-resource/mcp/briefings"';
+  const missing = await f.rpc('tools/list', {}, { headers: { authorization: undefined } });
+  assert.equal(missing.statusCode, 401);
+  assert.equal(missing.headers['www-authenticate'], `Bearer ${metadata}, scope="briefings:submit briefings:read-own offline_access"`);
+  const expired = await f.rpc('tools/list', {}, { headers: { authorization: `Bearer bsa_${'x'.repeat(43)}` } });
+  assert.equal(expired.statusCode, 401);
+  assert.equal(expired.headers['www-authenticate'], `Bearer ${metadata}, scope="briefings:submit briefings:read-own offline_access", error="invalid_token"`);
+});
+
+test('MCP JSON response mode notice from the SDK is filtered while other warnings still pass through', async t => {
+  const f = await fixture(t);
+  const warn = console.warn, seen = [];
+  console.warn = (...args) => seen.push(args.join(' '));
+  t.after(() => { console.warn = warn; });
+  assert.equal((await f.rpc('tools/list')).statusCode, 200);
+  assert.equal((await f.rpc('tools/list')).statusCode, 200);
+  console.warn('other warning');
+  assert.deepEqual(seen, ['other warning']);
+});
+
 test('OAuth access is MCP-only, refresh rotation keeps grant quotas and insufficient scope challenges name the minimum permission', async t => {
   const f = await fixture(t, { config: { briefingsRatePerMin: 2 } });
   const feed = f.briefings.createFeed({ channel_key: 'chatgpt', name: 'ChatGPT日报', publish_policy: 'auto_first' }, 'admin');
