@@ -150,6 +150,15 @@ function safeOutput(value) {
   return Object.fromEntries(Object.entries(value).filter(([key]) => safeOutputKeys.has(key)));
 }
 
+// SDK 每创建一个 json 模式处理器就 console.warn 一次固定提示；本服务按请求创建处理器且有意不推送中途通知，
+// 只过滤这一条，避免每次 MCP 调用刷屏淹没诊断日志。创建过程是同步的，临时替换不会影响其他请求的输出。
+const JSON_MODE_NOTICE = "responseMode: 'json' drops mid-call notifications.";
+function quietMcpHandler(factory, options) {
+  const warn = console.warn;
+  console.warn = (...args) => { if (!(typeof args[0] === 'string' && args[0].startsWith(JSON_MODE_NOTICE))) warn.apply(console, args); };
+  try { return createMcpHandler(factory, options); } finally { console.warn = warn; }
+}
+
 /** Registers an encapsulated plugin, independent from /api and /admin auth. */
 export function registerBriefingIngest(app, { briefings, oauth, config = {}, log = app.log, clock = Date.now, onPendingReview } = {}) {
   const { hosts, origins } = hostConfig(config);
@@ -157,13 +166,13 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
   const invalidIpLimit = fixedWindow({ max: config.briefingsInvalidRatePerMin || 40, clock });
   const invalidGlobalLimit = fixedWindow({ max: config.briefingsInvalidGlobalRatePerMin || 400, clock });
   const active = new Map();
-  function challenge(reply, scope) {
-    const value = oauth?.challenge?.(scope) || (scope ? `Bearer error="insufficient_scope", scope="${scope}"` : 'Bearer');
+  function challenge(reply, scope, invalidToken) {
+    const value = oauth?.challenge?.(scope, { invalidToken }) || (scope ? `Bearer error="insufficient_scope", scope="${scope}"` : invalidToken ? 'Bearer error="invalid_token"' : 'Bearer');
     reply.header('WWW-Authenticate', value);
   }
   function sendError(req, reply, error) {
     const value = publicFailure(error);
-    if (value.status === 401 || (value.status === 403 && value.code === 'insufficient_scope')) challenge(reply, value.status === 403 ? error.scope || req.briefingScope : undefined);
+    if (value.status === 401 || (value.status === 403 && value.code === 'insufficient_scope')) challenge(reply, value.status === 403 ? error.scope || req.briefingScope : undefined, value.status === 401 && req.briefingTokenPresented);
     if (value.status === 429) reply.header('Retry-After', String(Math.max(1, Math.ceil(value.retryAfter || 60))));
     if (value.status >= 500) log?.error?.({ path: req.routeOptions?.url || MCP_PATH, reason: 'briefing_request_failed' }, 'Briefing request failed');
     const mcp = req.routeOptions?.url === MCP_PATH;
@@ -181,6 +190,7 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
     const transport = req.routeOptions.url === MCP_PATH ? 'mcp' : 'http';
     const authorization = req.headers.authorization;
     const match = typeof authorization === 'string' && /^Bearer ([A-Za-z0-9._~-]{1,1024})$/i.exec(authorization);
+    req.briefingTokenPresented = Boolean(match);
     let identity;
     try {
       if (!match) fail(401, 'invalid_token', 'A valid Bearer credential is required');
@@ -282,7 +292,7 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
         await server.connect(transport);
         response = await transport.handleRequest(request, { parsedBody: req.body });
       } else {
-        const handler = createMcpHandler(factory, { legacy: 'reject', responseMode: 'json', maxRequestBodySize: BRIEFING_BODY_LIMIT });
+        const handler = quietMcpHandler(factory, { legacy: 'reject', responseMode: 'json', maxRequestBodySize: BRIEFING_BODY_LIMIT });
         close = () => handler.close();
         response = await handler.fetch(request, { parsedBody: req.body });
       }

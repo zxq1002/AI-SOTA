@@ -109,10 +109,13 @@ test('OAuth requires trusted HTTPS configuration and has one strict canonical re
   for (const resource of [oauth.resource + '/', oauth.resource + '?x=1', oauth.resource + '#x', oauth.resource.replace('/mcp/', '/MCP/'), oauth.resource.replace('8443', '443'), oauth.resource.replace('/mcp/', '/%6dcp/'), oauth.resource.replace('/mcp/', '/x/../mcp/')]) {
     assert.throws(() => authorization(oauth, client, { resource }), error('invalid_target'));
   }
-  assert.deepEqual(oauth.protectedResourceMetadata().scopes_supported, ['briefings:submit', 'briefings:read-own']);
+  // MCP 客户端按 PRM 的 scopes_supported 申请权限，须包含 offline_access 才能拿到刷新令牌
+  assert.deepEqual(oauth.protectedResourceMetadata().scopes_supported, ['briefings:submit', 'briefings:read-own', 'offline_access']);
   assert.ok(oauth.authorizationMetadata().scopes_supported.includes('offline_access'));
-  assert.match(oauth.challenge('briefings:submit'), /error="insufficient_scope", scope="briefings:submit"/);
-  assert.ok(!oauth.challenge('offline_access').includes('offline_access'));
+  assert.match(oauth.challenge('briefings:submit'), /error="insufficient_scope", scope="briefings:submit"$/);
+  assert.ok(!oauth.challenge('offline_access').includes('insufficient_scope'), 'offline_access 不是业务权限，不按权限不足挑战');
+  assert.equal(oauth.challenge(), `Bearer resource_metadata="${oauth.metadataUrl}", scope="briefings:submit briefings:read-own offline_access"`);
+  assert.equal(oauth.challenge(undefined, { invalidToken: true }), `Bearer resource_metadata="${oauth.metadataUrl}", scope="briefings:submit briefings:read-own offline_access", error="invalid_token"`);
 });
 
 test('DCR is limited to the registration window, trusted callback shapes and supported code clients', (t) => {
@@ -408,6 +411,28 @@ test('revoked grants are folded by default while active grants stay visible',asy
   const folded=page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/);
   assert.ok(folded,'吊销记录应位于默认折叠的 details 中');assert.match(folded[0],/<summary>已失效的授权（吊销或过期，1）<\/summary>/);
   assert.ok(folded[1].includes(original.approved.grantId));assert.ok(!folded[0].startsWith('<details class="fold oauth-revoked" open'));
+});
+
+test('grants without offline_access are flagged and fold once their last access token expires',async t=>{
+  const {app,oauth,advance}=await routeApp(t);
+  const {approved}=authorized(oauth,{request:{scope:'briefings:submit briefings:read-own'},approval:{offlineAccess:false}});
+  const id=approved.grantId;
+  let page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  assert.match(page.body,/<dt>离线刷新<\/dt><dd>未请求：没有刷新令牌/);assert.match(page.body,/未获离线刷新权限：访问令牌于 /);
+  assert.ok(page.body.includes(`/admin/oauth/grants/${id}/revoke`));assert.equal(page.body.match(/<details class="fold oauth-revoked">/),null);
+  advance(3600000+1000);
+  page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  const folded=page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/);
+  assert.ok(folded&&folded[1].includes(id));assert.match(folded[1],/已过期：未获离线刷新权限/);
+  assert.ok(!page.body.includes(`/admin/oauth/grants/${id}/revoke`));
+});
+
+test('consent page warns when the client did not request offline_access',async t=>{
+  const {app,oauth}=await routeApp(t);
+  const client=register(oauth),request=authorization(oauth,client,{scope:'briefings:submit briefings:read-own'});
+  oauth.requestForSession(request.id,'admin-session');
+  const page=await app.inject({url:`/admin/oauth/consent/${request.id}`,headers:adminHeaders});
+  assert.equal(page.statusCode,200);assert.match(page.body,/客户端此次未请求离线权限（offline_access）/);
 });
 
 test('naturally expired grants are folded with revoked ones and labelled as expired',async t=>{
