@@ -17,9 +17,9 @@ const revocationReason = (reason) => Object.hasOwn(REVOCATION_REASONS, reason) ?
 export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state, totpEnabled, csrf, message }) {
   const callbacks = state.trustedRedirects || { revision: 0, uris: [] };
   // 吊销或过期的授权只作留档，默认折叠，避免记录多了页面过长
+  const at = (ms) => `${dateTime(new Date(ms).toISOString())}（北京时间）`;
   const grantStatus = (grant) => {
     if (grant.revoked_at !== null) return `已吊销：${revocationReason(grant.revoke_reason)}`;
-    const at = (ms) => `${dateTime(new Date(ms).toISOString())}（北京时间）`;
     if (grant.expired_reason === 'no_refresh')
       return grant.access_expires_at
         ? `已过期：未获离线刷新权限，访问令牌于 ${at(grant.access_expires_at)}失效后无法续期，需重新授权`
@@ -31,7 +31,7 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
     return `最长有效至 ${at(grant.absolute_expires_at)}`;
   };
   const grantItem = (grant) => html`<article class="oauth-connection">
-        <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>客户端</dt><dd>${grant.client_name || grant.client_id || ''}</dd><dt>来源 / 系列</dt><dd>${grant.channel_name || grant.channel_key || ''} · ${(grant.feed_names || []).join('、')}</dd><dt>允许权限</dt><dd>${grant.scope.split(' ').map(permissionName).join('、')}</dd><dt>离线刷新</dt><dd>${grant.offline_access ? '已允许（闲置 30 天、首次授权起最长 90 天）' : '未请求：没有刷新令牌，访问令牌约 1 小时后失效'}</dd><dt>状态</dt><dd>${grantStatus(grant)}</dd></dl>
+        <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>客户端</dt><dd>${grant.client_name || ''} · <code>${grant.client_id}</code></dd><dt>来源 / 系列</dt><dd>${grant.channel_name || grant.channel_key || ''} · ${(grant.feed_names || []).join('、')}</dd><dt>允许权限</dt><dd>${grant.scope.split(' ').map(permissionName).join('、')}</dd><dt>离线刷新</dt><dd>${grant.offline_access ? '已允许（闲置 30 天、首次授权起最长 90 天）' : '未请求：没有刷新令牌，访问令牌约 1 小时后失效'}</dd><dt>状态</dt><dd>${grantStatus(grant)}</dd></dl>
         ${Object.values(JSON.parse(grant.reminders)).some((item) => item.failedAt) ? html`<p class="hint">通知发送失败，将重试。</p>` : ''}
         ${grant.revoked_at === null && !grant.expired ? html`<form class="form-actions" method="post" action="/admin/oauth/grants/${encodeURIComponent(grant.grant_id)}/revoke">${csrfField(csrf)}<button class="btn danger" data-confirm="确认吊销授权">吊销授权</button><span class="hint">保留客户端 ID，方便重新授权。</span></form>` : ''}
       </article>`;
@@ -73,10 +73,10 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
         <button class="btn" name="action" value="cleanup">清理一小时前从未授权的客户端</button>
       </form>
     </section>
-    <section class="panel"><h2>客户端</h2><p class="desc">已授权的客户端会保留，方便到期或吊销后重新授权。</p>
+    <section class="panel"><h2>客户端</h2><p class="desc">已授权的客户端会保留，方便到期或吊销后重新授权。客户端删除并重建连接器后会注册新客户端，旧客户端仍留在这里；同名客户端可按注册时间、最近取得令牌和有效授权区分，授权记录也注明所属客户端 ID。</p>
       ${state.clients.length ? html`<div class="oauth-list">${state.clients.map((client) => html`<article class="oauth-connection">
         <div class="page-head"><strong>${client.client_name}</strong><span class="badge ${client.disabled_at === null ? 'ok' : 'off'}">${client.disabled_at === null ? '启用' : '停用'}</span></div>
-        <dl class="oauth-facts"><dt>客户端 ID</dt><dd><code>${client.client_id}</code></dd><dt>客户端认证</dt><dd>${client.token_endpoint_auth_method === 'client_secret_basic' ? '机密客户端 · HTTP Basic（密钥由客户端保存）' : '公共客户端 · none'}</dd><dt>回调地址</dt><dd class="oauth-code">${JSON.parse(client.redirect_uris || '[]').join('、')}</dd><dt>授权记录</dt><dd>${client.first_authorized_at === null ? '从未授权' : '曾成功授权'}</dd></dl>
+        <dl class="oauth-facts"><dt>客户端 ID</dt><dd><code>${client.client_id}</code></dd><dt>客户端认证</dt><dd>${client.token_endpoint_auth_method === 'client_secret_basic' ? '机密客户端 · HTTP Basic（密钥由客户端保存）' : '公共客户端 · none'}</dd><dt>回调地址</dt><dd class="oauth-code">${JSON.parse(client.redirect_uris || '[]').join('、')}</dd><dt>注册时间</dt><dd>${at(client.created_at)}</dd><dt>授权记录</dt><dd>${client.first_authorized_at === null ? '从未授权' : `曾成功授权，最近一次 ${at(client.last_authorized_at ?? client.first_authorized_at)}`}</dd><dt>最近取得令牌</dt><dd>${client.last_token_at ? at(client.last_token_at) : '无'}</dd><dt>有效授权</dt><dd>${client.active_grants ? `${client.active_grants} 条` : '无（客户端无法调用，确认不再使用后可停用或删除）'}</dd></dl>
         <form class="form-actions" method="post" action="/admin/oauth/clients/${encodeURIComponent(client.client_id)}/${client.disabled_at === null ? 'disable' : 'enable'}">${csrfField(csrf)}<button class="btn" data-confirm="${client.disabled_at === null ? '确认停用并吊销授权' : '确认恢复客户端'}">${client.disabled_at === null ? '停用并吊销授权' : '恢复客户端（仍需重新授权）'}</button></form>
         <details class="fold"><summary>永久删除客户端</summary><form method="post" action="/admin/oauth/clients/${encodeURIComponent(client.client_id)}/delete">${csrfField(csrf)}<p class="hint">删除会吊销授权。客户端可能缓存旧 ID（例如 ChatGPT）；需先开注册窗口，再在相应客户端删除并重建连接器。</p><label class="check"><input type="checkbox" name="confirm" value="delete" required> 确认永久删除</label><div class="form-actions"><button class="btn danger" data-confirm="确认永久删除">删除客户端</button></div></form></details>
       </article>`)}</div>` : html`<p class="oauth-empty">尚无客户端。完成上面的首次连接后，客户端会显示在这里。</p>`}
