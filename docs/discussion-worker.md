@@ -100,7 +100,7 @@ CLI 的安装与升级使用各自官方的安装脚本：Claude Code `https://c
 - 以模型用户运行讨论组的 `scripts/octopus-pin.sh`：从 GitHub 下载固定提交的源码，核对版本与锁定文件摘要后原子放到 `~/.claude-octopus/pinned/<版本>-<提交前 12 位>/`；副本已存在时只核对、不覆盖，失败不留半成品。入口按模型用户的 `$HOME` 计算路径（执行器以 `sudo -H` 运行模型命令，环境变量不会传入），所以必须装在模型用户下。
 - 不受 `DISCUSS_AGENTS_UPDATE`／`--skip-agents` 控制：脚本幂等，跳过 CLI 升级的部署切换讨论组版本后也会装上对应副本。
 - 安装或核对失败即中止部署（副本缺失时每次发起讨论都会以退出 3 拒绝启动）；部署输出显示“已安装固定副本”或“固定副本已存在且核对通过”及路径。
-- 讨论组版本没有 `scripts/octopus-pin.sh`（回滚到不含固定副本机制的旧提交）时跳过此步，council 沿用插件市场安装。
+- 是否采用固定副本以讨论组入口 `scripts/lib/council-env.sh` 是否读取 `.claude/octopus-pin.json` 为准（以模型用户读取），入口读取固定配置而缺少安装脚本时中止部署。入口不读取时（回滚到不含固定副本机制的旧提交，如 `919d955`）跳过此步，council 沿用插件市场安装。不以安装脚本是否存在判断：同步是覆盖解压、不删除旧文件，先部署新版本再回退时，新版本的安装脚本与固定配置会残留，而入口与适配器已是旧版本，残留的安装脚本无法运行。
 - 旧版本的副本目录保留，便于回滚，不自动清理。`./deploy/deploy.sh worker` 显示讨论组当前固定的版本与服务器上已安装的副本。
 
 服务器前提：模型用户能访问 `https://github.com/nyldn/claude-octopus/archive/<提交>.tar.gz`（与插件市场安装同样需要访问 GitHub）；已安装 `curl`、`jq`、`python3`、`tar`（安装脚本第 1 步缺失时自动安装）；模型用户主目录可写；执行器发起 council 使用的模型用户（`/etc/ai-sota-discuss.env` 的 `DISCUSS_AGENT_USER`）与安装副本的 `DISCUSS_USER` 为同一账号，安装脚本按同一配置写入，二者一致。
@@ -145,7 +145,7 @@ DISCUSS_DIR/                          讨论组项目（规约、脚本）；deb
 | council 入口 | `scripts/council-run.sh`：`--check`、`--archive-dir`、`--accept-risk`，退出码 0–5，阶段上限合计 8100 秒 | 阶段提示词规定用法与退出码处理，hook 为入口补长超时并拒绝直接调用插件 council，见 §3 |
 | 结构化表决 | `scripts/lib/council-result.py` 写入归档 `verdict.json` 的 `seat_verdicts`、`strong_objections`、`strong_unparsed`、`passable`、`not_passable_reasons` | 复审阶段结束后只读这些字段，强席位异议在阶段结果中漏记时补记，见 §3 |
 | 插件配置 | `.claude/octopus-providers.json`（项目专用配置） | 部署时模型用户缺少全局插件配置则以它初始化 |
-| 插件固定副本 | `.claude/octopus-pin.json`（固定的插件版本与提交）与 `scripts/octopus-pin.sh`（下载、核对并安装副本） | 部署时以模型用户运行安装脚本，失败即中止部署；旧讨论组版本没有该脚本时跳过，见 §5 |
+| 插件固定副本 | `.claude/octopus-pin.json`（固定的插件版本与提交）与 `scripts/octopus-pin.sh`（下载、核对并安装副本） | 部署时入口读取固定配置则以模型用户运行安装脚本，失败即中止部署；入口不读取（旧讨论组版本）时跳过，见 §5。兼容测试同样只对这类版本要求这两个文件，旧锁定仍可通过测试并部署 |
 
 **版本固定**：AI-SOTA 仓库的 `discuss/discussion-group.lock` 记录已验证可配合的讨论组提交。部署时：
 

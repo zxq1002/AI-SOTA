@@ -510,7 +510,7 @@ cmd_worker() {
   rsh "cat /opt/ai-sota-discuss/discussion-group.json 2>/dev/null" | sed 's/^/  /' || warn "未记录（部署时未同步讨论组项目）"
   printf '  已验证版本：%s\n' "${DISCUSS_PINNED:-未知}"
   step "Octopus 插件固定副本"
-  rsh "h=\$(getent passwd $DISCUSS_USER | cut -d: -f6); $SUDO jq -r '\"讨论组固定：\" + .plugin_version + \"-\" + .commit[0:12]' $DISCUSS_DIR/.claude/octopus-pin.json 2>/dev/null || echo '讨论组固定：未配置（旧讨论组版本，council 使用插件市场安装）'; echo '已安装：'; $SUDO ls -1 \"\$h/.claude-octopus/pinned\" 2>/dev/null | sed 's/^/  /' | grep . || echo '  无'" | sed 's/^/  /' || true
+  rsh "h=\$(getent passwd $DISCUSS_USER | cut -d: -f6); if $SUDO grep -qF .claude/octopus-pin.json $DISCUSS_DIR/scripts/lib/council-env.sh 2>/dev/null; then $SUDO jq -r '\"讨论组固定：\" + .plugin_version + \"-\" + .commit[0:12]' $DISCUSS_DIR/.claude/octopus-pin.json 2>/dev/null || echo '讨论组固定：配置不可读'; else echo '讨论组固定：当前讨论组版本不使用固定副本（council 使用插件市场安装）'; fi; echo '已安装：'; $SUDO ls -1 \"\$h/.claude-octopus/pinned\" 2>/dev/null | sed 's/^/  /' | grep . || echo '  无'" | sed 's/^/  /' || true
   step "最近日志"
   rsh "$SUDO journalctl -u ai-sota-discuss -n 60 --no-pager 2>/dev/null || journalctl -u ai-sota-discuss -n 60 --no-pager" || true
 }

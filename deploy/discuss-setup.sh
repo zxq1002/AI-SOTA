@@ -202,8 +202,12 @@ AGENTS
 # 计算路径（执行器以 sudo -H 运行模型命令，环境变量不会传入），所以必须以模型用户安装。安装脚本幂等：副本已存在时
 # 只核对不覆盖，因此不受 AGENTS_UPDATE 控制，--skip-agents 部署切换讨论组版本后也能装上对应副本。
 # 副本缺失时每次发起讨论都会以退出 3 拒绝启动，安装或核对失败即中止部署，不推迟到议题运行时。
-# 旧讨论组版本没有该脚本（例如回滚到不含固定副本机制的提交）时跳过，council 沿用插件市场安装。
-if [ -f "$DISCUSS_DIR/scripts/octopus-pin.sh" ]; then
+# 是否采用固定副本以讨论组入口（scripts/lib/council-env.sh）是否读取 .claude/octopus-pin.json 为准，不看安装脚本是否存在：
+# 同步是覆盖解压、不删除旧文件，先部署新版本再回退旧版本时，新版本的安装脚本与固定配置会残留，而入口已被旧版本覆盖。
+# 旧版本入口不读取固定配置，此时跳过，council 沿用插件市场安装，残留文件不被使用。
+# 讨论目录对模型用户可写，判定也以模型用户身份读取。
+if (cd / && sudo -u "$DISCUSS_USER" grep -qF '.claude/octopus-pin.json' "$DISCUSS_DIR/scripts/lib/council-env.sh" 2>/dev/null); then
+  [ -f "$DISCUSS_DIR/scripts/octopus-pin.sh" ] || die "讨论组入口使用固定插件副本，但缺少 scripts/octopus-pin.sh，无法安装"
   if pin_out=$(cd / && sudo -u "$DISCUSS_USER" -H env DISCUSS_DIR="$DISCUSS_DIR" bash -c '
     cd "$HOME" || exit 1
     export PATH="$HOME/.local/bin:$PATH"
@@ -213,7 +217,7 @@ if [ -f "$DISCUSS_DIR/scripts/octopus-pin.sh" ]; then
     die "Octopus 固定副本安装或核对失败，讨论组入口将拒绝启动。输出末尾：$(printf '%s' "$pin_out" | tail -5 | tr '\n' ' ')"
   fi
 else
-  warn "当前讨论组版本没有 scripts/octopus-pin.sh：跳过固定副本，council 沿用插件市场安装"
+  warn "当前讨论组版本的入口不使用固定插件副本：跳过安装，council 沿用插件市场安装"
 fi
 
 # ---------- 4b. 插件与讨论组固定席位适配器的兼容核对（以模型用户执行） ----------

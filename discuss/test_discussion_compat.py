@@ -34,8 +34,22 @@ LIVE_DIR = os.environ.get("DISCUSSION_GROUP_DIR", "")
 # 执行器读取或依赖的讨论组项目文件
 REQUIRED_FILES = ("CLAUDE.md", "scripts/council-run.sh", "scripts/quota-preflight.sh", "scripts/lib/council-result.py",
                   ".claude/settings.json", ".claude/octopus-providers.json", ".claude/council-seats.json",
-                  "scripts/lib/council-plugin.py", "scripts/lib/council-fixed.sh",
-                  ".claude/octopus-pin.json", "scripts/octopus-pin.sh")
+                  "scripts/lib/council-plugin.py", "scripts/lib/council-fixed.sh")
+# 采用插件固定副本的讨论组版本另需的文件：固定的插件版本与提交、部署时以模型用户安装副本的脚本。
+# 以入口（scripts/lib/council-env.sh）是否读取固定配置判定，旧版本（如 919d955）不要求，保留回退到旧锁定的能力；
+# 部署脚本 discuss-setup.sh 用同一判定决定是否安装副本。
+PIN_FILES = (".claude/octopus-pin.json", "scripts/octopus-pin.sh")
+PIN_MARKER = ".claude/octopus-pin.json"
+
+
+def uses_pinned_copy(root):
+    entry = Path(root) / "scripts/lib/council-env.sh"
+    return entry.is_file() and PIN_MARKER in entry.read_text(encoding="utf-8")
+
+
+def missing_files(root):
+    required = REQUIRED_FILES + (PIN_FILES if uses_pinned_copy(root) else ())
+    return [f for f in required if not (Path(root) / f).is_file()]
 
 # ---------------------------------------------------------------------------
 # 替身：插件 dry-run（生成席位计划）与三家 CLI 的额度查询。正式运行一律拒绝，避免误发起真实研讨。
@@ -391,6 +405,31 @@ class RecordedContract(unittest.TestCase):
         self.assertEqual(worker.council_command('scripts/council-run.sh --collect --archive-dir debates/001-sota-x/runs/r1-1 "议题" --goal advice'), "entry")
 
 
+class PinnedCopyRequirement(unittest.TestCase):
+    """固定副本文件只对入口读取固定配置的讨论组版本必需，旧版本仍可通过真实脚本兼容测试"""
+
+    def project(self, entry, files=()):
+        tmp = tempfile.TemporaryDirectory(prefix="pin-requirement-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for f in REQUIRED_FILES + ("scripts/lib/council-env.sh",) + tuple(files):
+            (root / f).parent.mkdir(parents=True, exist_ok=True)
+            (root / f).write_text("", encoding="utf-8")
+        (root / "scripts/lib/council-env.sh").write_text(entry, encoding="utf-8")
+        return root
+
+    def test_old_entry_does_not_require_pin_files(self):
+        root = self.project('COUNCIL_PLUGIN_ORCH="${COUNCIL_PLUGIN_ORCH:-}"\n')
+        self.assertFalse(uses_pinned_copy(root))
+        self.assertEqual(missing_files(root), [])
+
+    def test_pinned_entry_requires_pin_files(self):
+        entry = 'pin_config="$COUNCIL_ROOT/.claude/octopus-pin.json"\n'
+        self.assertTrue(uses_pinned_copy(self.project(entry)))
+        self.assertEqual(missing_files(self.project(entry)), list(PIN_FILES))
+        self.assertEqual(missing_files(self.project(entry, PIN_FILES)), [])
+
+
 # ---------------------------------------------------------------------------
 # 2. 真实脚本：DISCUSSION_GROUP_DIR 指向讨论组项目时运行
 # ---------------------------------------------------------------------------
@@ -398,7 +437,7 @@ class RecordedContract(unittest.TestCase):
 class LiveDiscussionGroup(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        missing = [f for f in REQUIRED_FILES if not (Path(LIVE_DIR) / f).is_file()]
+        missing = missing_files(LIVE_DIR)
         if missing:
             raise AssertionError(f"讨论组项目缺少执行器依赖的文件：{', '.join(missing)}")
         cls.box = Sandbox(LIVE_DIR)
