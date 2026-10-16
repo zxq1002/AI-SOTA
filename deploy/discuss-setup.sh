@@ -4,13 +4,15 @@
 # 完成以下工作（均可重复执行）：
 #   1. 安装基础依赖，创建模型用户 aidg 与持有站点令牌的调度器用户 aidg-worker；
 #   2. 把本机上传的讨论组项目文件解压到讨论目录（保留服务器上已有的 debates/ 讨论产物）；
-#   3. 安装或升级 Claude Code、Codex、Antigravity 与 claude-octopus 插件（AGENTS_UPDATE=false 时跳过安装与升级）；
+#   3. 安装或升级 Claude Code、Codex、Antigravity 与交互用的 claude-octopus 插件（AGENTS_UPDATE=false 时跳过安装与升级）；
 #   4. 检查三家 CLI 的登录状态，未登录时给出登录步骤；
+#   4a. 按讨论组项目的 .claude/octopus-pin.json 安装 council 使用的 Octopus 固定副本（不受 AGENTS_UPDATE 控制，失败即中止）；
 #   5. 安装执行器与 systemd 服务；执行器正在讨论时不强制重启，由它空闲时自行重启加载新版本。
 #
 # 环境变量（由 deploy.sh 传入）：
 #   DISCUSS_USER  DISCUSS_DIR  DEPLOY_DIR  STAGE（上传文件所在目录）  AGENTS_UPDATE  PLUGIN_UPDATE  FORCE_RESTART
-#   PLUGIN_UPDATE（true 时升级 claude-octopus 插件；默认只在缺失时安装，保持讨论组已验证的版本）
+#   PLUGIN_UPDATE（true 时升级插件市场安装的 claude-octopus，只影响服务器上交互使用的 /octo；
+#                  council 使用讨论组固定的插件副本，不受其影响）
 #   HOST_MODEL（讨论宿主会话的模型，写入执行器的 CLAUDE_HOST_MODEL；空则沿用 Claude Code 默认模型）
 set -euo pipefail
 
@@ -46,7 +48,7 @@ before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/agent-launch.sh" "$WORKE
 
 # ---------- 1. 依赖与用户 ----------
 missing=()
-for c in git curl jq python3 sudo; do command -v "$c" >/dev/null 2>&1 || missing+=("$c"); done
+for c in git curl jq python3 sudo tar; do command -v "$c" >/dev/null 2>&1 || missing+=("$c"); done
 command -v setpriv >/dev/null 2>&1 || missing+=(util-linux)
 if [ ${#missing[@]} -gt 0 ]; then
   if command -v apt-get >/dev/null 2>&1; then
@@ -130,17 +132,18 @@ if [ "$AGENTS_UPDATE" = "true" ]; then
   step_cli "Claude Code" claude "curl -fsSL https://claude.ai/install.sh | bash" "claude update"
   step_cli "Codex" codex "CODEX_NON_INTERACTIVE=1 curl -fsSL https://chatgpt.com/codex/install.sh | sh" "CODEX_NON_INTERACTIVE=1 curl -fsSL https://chatgpt.com/codex/install.sh | sh"
   step_cli "Antigravity" agy "curl -fsSL https://antigravity.google/cli/install.sh | bash" "agy update"
-  # claude-octopus 插件（讨论组规约要求 ≥ 11.9.2）
+  # 插件市场安装的 claude-octopus：供服务器上交互排障使用 /octo。讨论组 council 使用 4a 安装的固定副本，
+  # 不依赖这里的安装与升级（锁定到不含固定副本机制的旧讨论组版本时，council 才回退使用这里的安装）
   if command -v claude >/dev/null 2>&1; then
     claude plugin marketplace list 2>/dev/null | grep -q nyldn-plugins \
       || claude plugin marketplace add https://github.com/nyldn/plugins.git >"$log" 2>&1 || echo "  ! 添加插件市场失败：$(tail -2 "$log" | tr '\n' ' ')"
     claude plugin marketplace update nyldn-plugins >"$log" 2>&1 || true
     if claude plugin list 2>/dev/null | grep -q 'octo@nyldn-plugins'; then
-      # 讨论组的固定席位适配器只接受已验证的插件版本：默认不升级，讨论组验证新版本后再设 DISCUSS_PLUGIN_UPDATE=true
+      # 默认不升级：插件市场按默认分支安装，可能装上未发布的提交；需要新版本的交互功能时再设 DISCUSS_PLUGIN_UPDATE=true
       if [ "$PLUGIN_UPDATE" = "true" ]; then
         claude plugin update octo@nyldn-plugins >"$log" 2>&1 || echo "  ! 插件升级失败：$(tail -2 "$log" | tr '\n' ' ')"
       else
-        echo "  - claude-octopus 保持当前版本（DISCUSS_PLUGIN_UPDATE=true 时升级，须讨论组已验证新版本）"
+        echo "  - claude-octopus（交互 /octo）保持当前版本（DISCUSS_PLUGIN_UPDATE=true 时升级；council 使用固定副本，不受影响）"
       fi
     else
       claude plugin install octo@nyldn-plugins >"$log" 2>&1 || echo "  ! 插件安装失败：$(tail -2 "$log" | tr '\n' ' ')"
@@ -156,9 +159,9 @@ if [ -n "$latest" ]; then
   if [ -f "$latest/scripts/helpers/ensure-plugin-root.sh" ]; then
     CLAUDE_PLUGIN_ROOT="${latest%/}" bash "$latest/scripts/helpers/ensure-plugin-root.sh" >/dev/null 2>&1 || echo "  ! 插件根目录修正失败：新会话启动时插件钩子会再次修正"
   fi
-  echo "  ✓ claude-octopus $(basename "$latest")"
+  echo "  ✓ claude-octopus（交互 /octo）$(basename "$latest")"
 else
-  echo "  ! 未安装 claude-octopus 插件"
+  echo "  ! 未安装插件市场的 claude-octopus：服务器上交互时无法使用 /octo（council 使用固定副本，不受影响）"
 fi
 
 # 插件全局配置：插件不会自动创建（迁移函数遇到文件缺失直接跳过），讨论组额度检查会比对它与项目专用副本，
@@ -193,10 +196,34 @@ fi
 rm -f "$log"
 AGENTS
 
+# ---------- 4a. 讨论组 council 使用的 Octopus 插件固定副本（以模型用户执行） ----------
+# 讨论组入口默认使用 ~/.claude-octopus/pinned/<版本>-<提交前 12 位>/ 下的固定副本，版本由讨论组项目的
+# .claude/octopus-pin.json 决定，随 discussion-group.lock 锁定的讨论组提交一同升级或回滚。入口按模型用户的 $HOME
+# 计算路径（执行器以 sudo -H 运行模型命令，环境变量不会传入），所以必须以模型用户安装。安装脚本幂等：副本已存在时
+# 只核对不覆盖，因此不受 AGENTS_UPDATE 控制，--skip-agents 部署切换讨论组版本后也能装上对应副本。
+# 副本缺失时每次发起讨论都会以退出 3 拒绝启动，安装或核对失败即中止部署，不推迟到议题运行时。
+# 是否采用固定副本以讨论组入口（scripts/lib/council-env.sh）是否读取 .claude/octopus-pin.json 为准，不看安装脚本是否存在：
+# 同步是覆盖解压、不删除旧文件，先部署新版本再回退旧版本时，新版本的安装脚本与固定配置会残留，而入口已被旧版本覆盖。
+# 旧版本入口不读取固定配置，此时跳过，council 沿用插件市场安装，残留文件不被使用。
+# 讨论目录对模型用户可写，判定也以模型用户身份读取。
+if (cd / && sudo -u "$DISCUSS_USER" grep -qF '.claude/octopus-pin.json' "$DISCUSS_DIR/scripts/lib/council-env.sh" 2>/dev/null); then
+  [ -f "$DISCUSS_DIR/scripts/octopus-pin.sh" ] || die "讨论组入口使用固定插件副本，但缺少 scripts/octopus-pin.sh，无法安装"
+  if pin_out=$(cd / && sudo -u "$DISCUSS_USER" -H env DISCUSS_DIR="$DISCUSS_DIR" bash -c '
+    cd "$HOME" || exit 1
+    export PATH="$HOME/.local/bin:$PATH"
+    bash "$DISCUSS_DIR/scripts/octopus-pin.sh"' 2>&1); then
+    ok "Octopus $(printf '%s' "$pin_out" | tail -1)"
+  else
+    die "Octopus 固定副本安装或核对失败，讨论组入口将拒绝启动。输出末尾：$(printf '%s' "$pin_out" | tail -5 | tr '\n' ' ')"
+  fi
+else
+  warn "当前讨论组版本的入口不使用固定插件副本：跳过安装，council 沿用插件市场安装"
+fi
+
 # ---------- 4b. 插件与讨论组固定席位适配器的兼容核对（以模型用户执行） ----------
-# 讨论组入口在每次运行时构建适配后的插件副本，插件版本或上游源码不符即拒绝启动（退出 3）。这里用入口的 --check
-# 实际走一遍：构建副本并让插件只做 dry-run 生成席位计划，不调用模型、不消耗额度。未通过时执行器每个阶段前的额度检查
-# 同样会判为环境问题而暂停，不会让议题中断；修复（等讨论组验证当前插件版本，或按其要求调整插件）后自动继续。
+# 讨论组入口在每次运行时由插件（固定副本或旧版本下的插件市场安装）构建适配后的副本，插件版本或上游源码不符即拒绝
+# 启动（退出 3）。这里用入口的 --check 实际走一遍：构建副本并让插件只做 dry-run 生成席位计划，不调用模型、不消耗额度。
+# 未通过时执行器每个阶段前的额度检查同样会判为环境问题而暂停，不会让议题中断；修复后自动继续。
 if [ -f "$DISCUSS_DIR/scripts/council-run.sh" ]; then
   # set -e 下失败的命令替换会中止脚本：在 if 中取结果，核对未通过只告警
   if check_out=$(sudo -u "$DISCUSS_USER" -H env DISCUSS_DIR="$DISCUSS_DIR" bash -c '

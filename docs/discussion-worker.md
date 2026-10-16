@@ -1,6 +1,6 @@
 # 议题申请与讨论执行器
 
-> 版本 v1.21.5 · 更新日期 2026-10-16 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.22.0 · 更新日期 2026-10-16 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 读者在站点提交议题，经邮箱校验与管理员审批后排队，由服务器上的讨论执行器按讨论组项目规约逐个完成多轮讨论；终稿经敏感信息审核后上架。端到端时序见[架构与流程 §2.2](architecture.md#22-议题讨论到上架)。
 
@@ -48,7 +48,7 @@ flowchart LR
 
 - 在部署服务器上以调度器用户（默认 `aidg-worker`）运行 systemd 服务 `ai-sota-discuss`；模型会话、CLI 检查与额度脚本以另一 UID 的模型用户（默认 `aidg`）运行，两者均不得属于 sudo、docker 等特权组。调度器只获准通过 root 所有的启动器切换到模型用户，启动器为会话设置 no-new-privileges。执行器只依赖 Python 3 标准库；经本机回环端口 `127.0.0.1:3080` 调用站点内部接口（令牌认证，Caddy 对外屏蔽 `/internal/`）。
 - 讨论目录为讨论组项目下的 `debates/NNN-sota-<议题标识>/`，议题原文以“不可信数据”标记写入 `input/topic.md`。按规约分阶段推进：第 1 轮研讨 → 执笔初稿 → 第 2 轮复审 → 修订 → 第 3 轮复审 → 修订 →（第 3 轮后仍有阻塞项才进行）第 4 轮复审 → 修订 → Codex 终审与定稿。每个阶段是一次独立的 `claude -p` 会话，结果写入 `sota/stages/<阶段>.json`；会话日志写在调度器私有的状态目录 `~aidg-worker/.ai-sota-worker/logs/<讨论目录名>/`，不放在模型可写的讨论目录中。
-- **研讨与复审的发起**：按讨论组规约，council 一律经讨论组入口 `scripts/council-run.sh` 发起；席位按讨论组的固定五席清单 `.claude/council-seats.json`（Claude 主主持与核验席，Codex 质疑席与第二主持，agy 顾问席），主持会话不传 `--persona`、`--members`。入口在归档临时目录构建插件副本并加载固定席位扩展，只接受讨论组已验证的 claude-octopus 版本（版本或上游源码摘要不符即拒绝启动，退出 3）。主持会话先用 `--check` 核对席位与机型（入口拒绝 `--dry-run`），每次运行用 `--archive-dir` 把归档放在议题目录的 `runs/` 下，再把正式产物复制到 `council-r1/`、`review-rN/`。各轮正式运行都带入口自己的 `--collect`：插件在投票席位的 APPROVE 不足两家模型时停在独立意见阶段（`status=partial`），只要投票席位的独立意见齐全且有效，入口按“意见收集完成”退出 0（`verdict.json` 的 `collected_only=true`），而不是判为研讨不完整。第 1 轮由此只收集意见，执笔阶段在没有综合稿时以各席原文为依据；复审轮则是“本轮未通过”：最终表决取独立意见阶段，强席位的异议作为阻塞项进入修订（阶段结果漏记时执行器同样按 `verdict.json` 补记），通过门槛不变。通过门槛由执行器在代码中强制：每轮复审核对后，只有入口判定确认研讨完整、插件法定人数满足且不是意见收集的轮次，才记为“达到法定人数”，意见收集轮与表决无法核对的轮次一律记为未达到；记录保存在调度器私有的状态目录（`review-quorum.json`，与失效阶段记录同处，模型不可写），阶段开始前先清除该阶段及之后各阶段的记录，读写失败时不启动、不采纳。第 3 轮未达到时，即使修订阶段写了 `need_next_round=false` 也进行第 4 轮；进入第 4 轮修订或终审前，最近一轮复审未达到时立即中断议题并写明原因（第 4 轮已是硬上限，修订与终审无法让议题通过，不再空跑）。中断时该轮复审及之后各阶段记为失效、法定人数记录清除，管理员重新排队后从该轮复审重新开始，上一次的结果不影响新一轮。为免席位被插件判为盲席（长篇且没有可在项目内核实的“路径:行号”引用即不计票），第 1 轮主持人先把议题整理为逐条编号的任务书 `sota/r1-brief.md`，复审以报告文件为材料，任务中要求各席按对应文件的“路径:行号”引用。阶段提示词写明入口退出码的处理：0 完成；1 额度有风险时加 `--accept-risk` 重跑一次（调度器已在阶段开始前完成额度检查并决定继续）；2 额度不建议开始时在阶段结果中标记 `quota_blocked`，调度器等额度恢复后重做本阶段，不计入失败次数；4 研讨不完整（带 `--collect` 时意见收集也未完成，原因见 `verdict.json` 的 `opinion_problems`，如投票席位被判盲席）时，按原因调整任务后换新归档目录重跑一次，仍为 4 才按失败处理；3 启动错误、5 超时或中断时按失败处理。直接调用插件的 `orchestrate.sh council` 不受讨论组配置与启动校验保障，结果不得作为通过依据，hook 一律拒绝。
+- **研讨与复审的发起**：按讨论组规约，council 一律经讨论组入口 `scripts/council-run.sh` 发起；席位按讨论组的固定五席清单 `.claude/council-seats.json`（Claude 主主持与核验席，Codex 质疑席与第二主持，agy 顾问席），主持会话不传 `--persona`、`--members`。入口在归档临时目录构建插件副本并加载固定席位扩展，只接受讨论组已验证的 claude-octopus 版本（版本或上游源码摘要不符即拒绝启动，退出 3）；插件来源默认为讨论组 `.claude/octopus-pin.json` 固定的副本（模型用户的 `~/.claude-octopus/pinned/<版本>-<提交前 12 位>/`，部署时安装，见 §5），不使用 Claude Code 插件市场的共享安装。主持会话先用 `--check` 核对席位与机型（入口拒绝 `--dry-run`），每次运行用 `--archive-dir` 把归档放在议题目录的 `runs/` 下，再把正式产物复制到 `council-r1/`、`review-rN/`。各轮正式运行都带入口自己的 `--collect`：插件在投票席位的 APPROVE 不足两家模型时停在独立意见阶段（`status=partial`），只要投票席位的独立意见齐全且有效，入口按“意见收集完成”退出 0（`verdict.json` 的 `collected_only=true`），而不是判为研讨不完整。第 1 轮由此只收集意见，执笔阶段在没有综合稿时以各席原文为依据；复审轮则是“本轮未通过”：最终表决取独立意见阶段，强席位的异议作为阻塞项进入修订（阶段结果漏记时执行器同样按 `verdict.json` 补记），通过门槛不变。通过门槛由执行器在代码中强制：每轮复审核对后，只有入口判定确认研讨完整、插件法定人数满足且不是意见收集的轮次，才记为“达到法定人数”，意见收集轮与表决无法核对的轮次一律记为未达到；记录保存在调度器私有的状态目录（`review-quorum.json`，与失效阶段记录同处，模型不可写），阶段开始前先清除该阶段及之后各阶段的记录，读写失败时不启动、不采纳。第 3 轮未达到时，即使修订阶段写了 `need_next_round=false` 也进行第 4 轮；进入第 4 轮修订或终审前，最近一轮复审未达到时立即中断议题并写明原因（第 4 轮已是硬上限，修订与终审无法让议题通过，不再空跑）。中断时该轮复审及之后各阶段记为失效、法定人数记录清除，管理员重新排队后从该轮复审重新开始，上一次的结果不影响新一轮。为免席位被插件判为盲席（长篇且没有可在项目内核实的“路径:行号”引用即不计票），第 1 轮主持人先把议题整理为逐条编号的任务书 `sota/r1-brief.md`，复审以报告文件为材料，任务中要求各席按对应文件的“路径:行号”引用。阶段提示词写明入口退出码的处理：0 完成；1 额度有风险时加 `--accept-risk` 重跑一次（调度器已在阶段开始前完成额度检查并决定继续）；2 额度不建议开始时在阶段结果中标记 `quota_blocked`，调度器等额度恢复后重做本阶段，不计入失败次数；4 研讨不完整（带 `--collect` 时意见收集也未完成，原因见 `verdict.json` 的 `opinion_problems`，如投票席位被判盲席）时，按原因调整任务后换新归档目录重跑一次，仍为 4 才按失败处理；3 启动错误、5 超时或中断时按失败处理。直接调用插件的 `orchestrate.sh council` 不受讨论组配置与启动校验保障，结果不得作为通过依据，hook 一律拒绝。
 - **复审表决核对**：插件 `summary.json` 的法定人数只反映独立作答阶段，互评、修订阶段的 REVISE 只在各席原文中。表决由讨论组入口解析（`scripts/lib/council-result.py`，严格格式与判定见讨论组 `CLAUDE.md`），写入归档的 `verdict.json`：`strong_objections` 为核验席、质疑席最终表决为异议的席位，`strong_unparsed` 为表决无法解析的强席位，两者非空或研讨不完整、深度为 quick 时 `passable=false`。第 2–4 轮复审完成后，执行器只读这些结构化字段，不解析席位原文。入口只在正式运行时创建归档并写出 `verdict.json`（`--check` 用 `rN-check-<序号>`，不计入），执行器读运行归档中的原件，不依赖主持人复制，且只认一个归档：本阶段最新一次正式运行（`runs/rN-<序号>/` 取序号最大的，没有时取 `review-rN/run/`）。复审阶段结果须用 `archive_dir` 声明采用的归档，声明的不是最新一次正式运行、或不是本阶段的正式运行归档时判为无法核对；该归档的 `verdict.json` 缺失、无法解析或没有结构化表决（如研讨不完整时入口只写出 `complete=false`）时同样判为无法核对，不回退到更早的运行或顶层副本，以免采用过时的通过结果。没有任何正式运行归档时才读 `review-rN/` 顶层的副本。入口列出的强席位在阶段结果的 `blocking` 中没有对应阻塞项时（逐项只看 `seat` 字段，按席位名、“核验席/质疑席”或 persona 匹配；`issue`、`location` 等正文提到席位名不算），执行器按 `verdict.json` 补记到阶段结果（`source: "worker"`，写回 `sota/stages/rN.json` 供修订阶段使用），并在仅后台可见的动态中告警；不重跑本阶段，也不因此中断议题。`passable=false` 的其他原因只记入后台动态。入口判定与补记内容写入 `sota/seat-verdicts/rN.json`；无法核对时，后台动态记一条错误级告警，写明原因，提醒人工对照各席原文确认（`critiques/`，意见收集轮为 `responses/`）；阶段结果照常采用，但该轮记为未达到法定人数（见下文的通过门槛）。
 - **用量记录**：每个阶段前后各运行一次 `claude -p "/usage" --output-format json --setting-sources local`（CLI 内置命令，不消耗额度；与讨论组预检一致，在调度器新建的空目录中运行且只加载 local 设置，讨论组项目与用户级的 hooks 不随快照执行），与本阶段放行时的额度检查输出、宿主会话的模型（`init` 事件与 `modelUsage`）、用时、轮数和 API 等价成本一起写入讨论目录的 `sota/usage/<阶段>-<时间>-a<次>/`（`preflight.txt`、`claude-usage-pre.json`、`claude-usage-post.json`、`host.json`），后台动态记一行摘要，含 Claude 5 小时窗口与周窗口的前后变化；固定了宿主模型而会话报告的模型不一致时一并提示。额度为账号级数据，同一账号在其他机器上的使用也会计入差值。Codex 与 Antigravity 的额度取自下一阶段开始前的额度检查。快照失败不影响讨论；`WORKER_USAGE_SNAPSHOTS=0` 可关闭。执行器的 busy 标记覆盖模型会话、后置快照与结果采用，部署不会在阶段结果已写出、失效标记尚未清除时重启执行器。
 - **额度**：额度判断由讨论组自己负责（其 `CLAUDE.md` 与 `scripts/quota-preflight.sh`，阈值也以脚本为准）。执行器在每个阶段开始前运行该脚本，不加 `--no-probe`（三家的首选查询均为 CLI 内置命令或账号级只读调用，不消耗额度；`--no-probe` 只跳过会消耗额度的兜底探测，首选查询失败时就无从判断）。脚本的文本输出存入讨论目录的 `sota/preflight.txt`；机器可读判定经 `QUOTA_RESULT_FILE` 写入 `sota/preflight.json`，额度、插件配置、席位配置分开定级，执行器按不可信数据校验后以它为准（判定文件缺失或无效时回退到解析文本输出）。按结论处理站点状态：退出码 0 直接开始；1（有风险）继续讨论，并在议题动态中记录风险明细（仅后台可见）；2 且只是额度不足（含 Claude 服务端已限流）时把阶段标为“等待额度”，前台与后台显示不可用的模型、明细与脚本给出的恢复时间，每 30 分钟复查一次，恢复后自动继续；2 且插件配置或席位配置不通过（额度重置无法恢复）时阶段标为“暂停”，前台只提示环境维护、不给出恢复时间，明细只记入仅后台可见的动态（同一问题只记一次），每 30 分钟复查，修复后自动继续；5（预检超时或被中断，额度未判定，讨论组入口同样会拒绝启动）时提示“额度检查未完成”并在复查间隔后重试，脚本超过执行器的硬上限 660 秒被终止时同样处理；其他退出码（如 3 参数无效）以及脚本无法启动（权限、启动器或解释器缺失等）按环境问题暂停。任何一种情况都不会在额度未判定时开始讨论。插件全局配置 `~/.claude-octopus/config/providers.json` 插件不会自动创建，部署时模型用户缺少该文件则以讨论组项目副本 `.claude/octopus-providers.json` 初始化（已存在不覆盖）。后台“议题”页显示最近一次检查的结论与各检查项明细。阶段执行中若因额度耗尽中断，稍后重新检查额度，恢复后从该阶段已有产物续做，不计入失败次数。
@@ -90,10 +90,20 @@ systemd 服务环境变量（`/etc/ai-sota-discuss.env` 与服务文件每次部
 | `DISCUSS_REPO_REF` | 无（使用锁定的已验证提交） | 同步讨论组项目的指定提交或标签，也可用 `--discuss-ref` 指定；与锁定提交不同即为未验证版本，见 §7 |
 | `DISCUSS_REPO_DIR` | 无 | 本机讨论组项目目录（相对路径按本项目根目录解析）；部署时上传其中已提交的规约、配置与脚本（不含 `debates/`、`poster/`），服务器上已有的讨论产物保留 |
 | `DISCUSS_HOST_MODEL` | 空（示例为 `claude-opus-5-5`） | 讨论宿主会话（主持、执笔、修订与终审）使用的模型，部署时写入执行器的 `CLAUDE_HOST_MODEL`；留空沿用 Claude Code 默认模型（可能随账号或 CLI 版本变化），部署时提示未固定 |
-| `DISCUSS_AGENTS_UPDATE` | true | 部署时检查并安装或升级 Claude Code、Codex、Antigravity，缺失时安装 claude-octopus 插件；`--skip-agents` 可临时跳过 |
-| `DISCUSS_PLUGIN_UPDATE` | false | 部署时是否升级 claude-octopus 插件。讨论组的固定席位适配器只接受已验证的插件版本（版本或上游源码摘要不符即拒绝启动），默认保持当前版本；讨论组验证新版本后再临时设为 true 部署一次。每次部署结束都以模型用户运行讨论组入口的 `--check`（只让插件 dry-run 生成席位计划，不调用模型、不消耗额度）核对插件与适配器的兼容性，未通过时告警；执行器每个阶段前的额度检查也会因同样原因判为环境问题而暂停，修复后自动继续 |
+| `DISCUSS_AGENTS_UPDATE` | true | 部署时检查并安装或升级 Claude Code、Codex、Antigravity，缺失时安装插件市场的 claude-octopus（交互使用 `/octo`）；`--skip-agents` 可临时跳过。不影响 council 使用的插件固定副本，见下文 |
+| `DISCUSS_PLUGIN_UPDATE` | false | 部署时是否升级插件市场安装的 claude-octopus，只影响服务器上交互使用的 `/octo`；默认保持当前版本（插件市场按默认分支安装，可能装上未发布的提交）。council 使用讨论组固定的插件副本，不受此项影响。每次部署结束都以模型用户运行讨论组入口的 `--check`（只让插件 dry-run 生成席位计划，不调用模型、不消耗额度）核对插件与适配器的兼容性，未通过时告警；执行器每个阶段前的额度检查也会因同样原因判为环境问题而暂停，修复后自动继续 |
 
-CLI 的安装与升级使用各自官方的安装脚本：Claude Code `https://claude.ai/install.sh`（升级用 `claude update`）、Codex `https://chatgpt.com/codex/install.sh`（同一脚本升级）、Antigravity `https://antigravity.google/cli/install.sh`（升级用 `agy update`）；插件来自 `https://github.com/nyldn/plugins.git` 的 `octo@nyldn-plugins`，规约要求 ≥ 11.9.2。
+CLI 的安装与升级使用各自官方的安装脚本：Claude Code `https://claude.ai/install.sh`（升级用 `claude update`）、Codex `https://chatgpt.com/codex/install.sh`（同一脚本升级）、Antigravity `https://antigravity.google/cli/install.sh`（升级用 `agy update`）；交互使用的插件来自 `https://github.com/nyldn/plugins.git` 的 `octo@nyldn-plugins`。
+
+**council 使用的插件固定副本**：讨论组入口默认使用讨论组项目 `.claude/octopus-pin.json` 固定的 claude-octopus 版本与提交，不使用插件市场的共享安装（插件市场按默认分支安装且只在版本号变化时更新，曾两次装上标签之后的未发布提交，入口摘要校验因此拒绝启动）。插件版本只由讨论组项目决定，随 `discuss/discussion-group.lock` 锁定的讨论组提交一同升级或回滚，AI-SOTA 不另行记录。部署时：
+
+- 以模型用户运行讨论组的 `scripts/octopus-pin.sh`：从 GitHub 下载固定提交的源码，核对版本与锁定文件摘要后原子放到 `~/.claude-octopus/pinned/<版本>-<提交前 12 位>/`；副本已存在时只核对、不覆盖，失败不留半成品。入口按模型用户的 `$HOME` 计算路径（执行器以 `sudo -H` 运行模型命令，环境变量不会传入），所以必须装在模型用户下。
+- 不受 `DISCUSS_AGENTS_UPDATE`／`--skip-agents` 控制：脚本幂等，跳过 CLI 升级的部署切换讨论组版本后也会装上对应副本。
+- 安装或核对失败即中止部署（副本缺失时每次发起讨论都会以退出 3 拒绝启动）；部署输出显示“已安装固定副本”或“固定副本已存在且核对通过”及路径。
+- 是否采用固定副本以讨论组入口 `scripts/lib/council-env.sh` 是否读取 `.claude/octopus-pin.json` 为准（以模型用户读取），入口读取固定配置而缺少安装脚本时中止部署。入口不读取时（回滚到不含固定副本机制的旧提交，如 `919d955`）跳过此步，council 沿用插件市场安装。不以安装脚本是否存在判断：同步是覆盖解压、不删除旧文件，先部署新版本再回退时，新版本的安装脚本与固定配置会残留，而入口与适配器已是旧版本，残留的安装脚本无法运行。
+- 旧版本的副本目录保留，便于回滚，不自动清理。`./deploy/deploy.sh worker` 显示讨论组当前固定的版本与服务器上已安装的副本。
+
+服务器前提：模型用户能访问 `https://github.com/nyldn/claude-octopus/archive/<提交>.tar.gz`（与插件市场安装同样需要访问 GitHub）；已安装 `curl`、`jq`、`python3`、`tar`（安装脚本第 1 步缺失时自动安装）；模型用户主目录可写；执行器发起 council 使用的模型用户（`/etc/ai-sota-discuss.env` 的 `DISCUSS_AGENT_USER`）与安装副本的 `DISCUSS_USER` 为同一账号，安装脚本按同一配置写入，二者一致。
 
 **首次启用后需要人工登录一次**（部署输出会列出尚未登录的 CLI；Claude Code 未登录时执行器不会领取议题）：
 
@@ -115,7 +125,7 @@ agy                         # 按提示登录 Google 账号
 /etc/sudoers.d/ai-sota-discuss        只允许调度器经启动器切换到模型用户
 DISCUSS_DIR/                          讨论组项目（规约、脚本）；debates/ 下为各议题讨论产物，部署时保留
 ~aidg-worker/.ai-sota-worker/         调度器私有状态：会话日志、失效阶段记录
-~aidg/                                模型用户家目录：三家 CLI 的登录资料
+~aidg/                                模型用户家目录：三家 CLI 的登录资料；~/.claude-octopus/pinned/ 下为 council 使用的插件固定副本
 ```
 
 ## 6. 安全边界
@@ -135,6 +145,7 @@ DISCUSS_DIR/                          讨论组项目（规约、脚本）；deb
 | council 入口 | `scripts/council-run.sh`：`--check`、`--archive-dir`、`--accept-risk`，退出码 0–5，阶段上限合计 8100 秒 | 阶段提示词规定用法与退出码处理，hook 为入口补长超时并拒绝直接调用插件 council，见 §3 |
 | 结构化表决 | `scripts/lib/council-result.py` 写入归档 `verdict.json` 的 `seat_verdicts`、`strong_objections`、`strong_unparsed`、`passable`、`not_passable_reasons` | 复审阶段结束后只读这些字段，强席位异议在阶段结果中漏记时补记，见 §3 |
 | 插件配置 | `.claude/octopus-providers.json`（项目专用配置） | 部署时模型用户缺少全局插件配置则以它初始化 |
+| 插件固定副本 | `.claude/octopus-pin.json`（固定的插件版本与提交）与 `scripts/octopus-pin.sh`（下载、核对并安装副本） | 部署时入口读取固定配置则以模型用户运行安装脚本，失败即中止部署；入口不读取（旧讨论组版本）时跳过，见 §5。兼容测试同样只对这类版本要求这两个文件，旧锁定仍可通过测试并部署 |
 
 **版本固定**：AI-SOTA 仓库的 `discuss/discussion-group.lock` 记录已验证可配合的讨论组提交。部署时：
 
