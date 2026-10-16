@@ -184,13 +184,28 @@ def guard_bash_input(payload):
     return {"hookSpecificOutput": output}
 
 
+# 阶段会话停用的插件：council 一律经讨论组入口，使用讨论组固定的插件副本；插件市场安装的 claude-octopus 只供交互使用
+# /octo。主持会话加载它没有用处，反而让其会话注入、命令校验钩子与 /octo:council 等技能随插件市场升级进入讨论。
+HOST_DISABLED_PLUGINS = ("octo@nyldn-plugins",)
+
+
 def stage_settings():
-    # --settings 追加运行约束，保留项目与用户已有的插件和 hooks；sudo 不会保留 worker 环境。
+    # --settings 追加运行约束；启动参数的 enabledPlugins 优先于用户设置，只在阶段会话中停用上述插件，
+    # 其余项目与用户已有的插件和 hooks 保留。sudo 不会保留 worker 环境。
     hook = shlex.join([sys.executable, str(Path(__file__).resolve()), "--guard-bash"])
     return json.dumps({
         "env": {"BASH_DEFAULT_TIMEOUT_MS": str(BASH_DEFAULT_TIMEOUT_MS), "BASH_MAX_TIMEOUT_MS": str(BASH_MAX_TIMEOUT_MS), "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"},
         "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook, "timeout": 10}]}]},
+        "enabledPlugins": {plugin: False for plugin in HOST_DISABLED_PLUGINS},
     })
+
+
+def init_plugin_sources(event):
+    """init 事件中已加载插件的来源（name@marketplace），用于核对停用是否生效；字段缺失时返回 None"""
+    plugins = event.get("plugins")
+    if not isinstance(plugins, list):
+        return None
+    return [p["source"][:200] for p in plugins[:100] if isinstance(p, dict) and isinstance(p.get("source"), str)]
 
 # 额度耗尽的报错特征：Claude（usage limit reached / hit your limit）、Codex（hit your usage limit）、
 # Antigravity（Individual quota reached / QUOTA_EXHAUSTED / exhausted your capacity，与讨论组额度检查脚本一致）
@@ -1225,13 +1240,14 @@ def parse_claude_usage(raw):
     return out
 
 
-def host_usage_record(res, init_model):
-    """宿主会话的模型与用量（取自 stream-json 的 init 与 result 事件）"""
+def host_usage_record(res, init_model, init_plugins=None):
+    """宿主会话的模型、已加载插件与用量（取自 stream-json 的 init 与 result 事件）"""
     usage = res.get("modelUsage") if isinstance(res.get("modelUsage"), dict) else {}
     keys = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "costUSD")
     return {
         "requested_model": CLAUDE_MODEL or None,
         "init_model": init_model,
+        "init_plugins": init_plugins,
         "model_usage": {str(m): {k: u.get(k) for k in keys} for m, u in usage.items() if isinstance(u, dict)},
         "total_cost_usd": res.get("total_cost_usd"),
         "duration_ms": res.get("duration_ms"),
@@ -1441,6 +1457,7 @@ class Worker:
         self.ready_at = 0
         self.ready_msg = None
         self.init_model = None  # 最近一次阶段会话 init 事件报告的模型
+        self.init_plugins = None  # 最近一次阶段会话 init 事件报告的已加载插件来源
         self.preflight_out = None  # 本阶段放行时的额度检查原始输出
         # 部署更新执行器文件后，空闲时自行退出，由 systemd 重启加载新版本（不打断进行中的讨论）
         self.files = self.file_stamps()
@@ -1707,6 +1724,7 @@ class Worker:
 
     def run_claude(self, wd, stage, attempt):
         self.init_model = None
+        self.init_plugins = None
         cmd = [CLAUDE_BIN, "-p", build_prompt(wd, stage, self.topic), "--output-format", "stream-json", "--verbose",
                "--include-partial-messages", "--settings", stage_settings(), "--permission-mode", "bypassPermissions"]
         if CLAUDE_MODEL:
@@ -1748,8 +1766,10 @@ class Worker:
                     if not isinstance(event, dict):
                         return
                     self.record_activity(event)
-                    if event.get("type") == "system" and event.get("subtype") == "init" and isinstance(event.get("model"), str):
-                        self.init_model = event["model"][:100]
+                    if event.get("type") == "system" and event.get("subtype") == "init":
+                        if isinstance(event.get("model"), str):
+                            self.init_model = event["model"][:100]
+                        self.init_plugins = init_plugin_sources(event)
                     if event.get("type") != "stream_event":
                         stream.write(line.rstrip(b"\n") + b"\n")
                     if event.get("type") == "result" or "type" not in event:
@@ -1862,7 +1882,7 @@ class Worker:
         """把本次尝试的额度快照与宿主会话用量写入 sota/usage/<tag>/，并在后台动态记一行摘要。
         额度为账号级数据，同一账号的其他会话也会计入两次快照的差值。记录失败不影响讨论。"""
         host = {"stage": stage, "started_at": started, "ended_at": now_iso(), "exit_code": code,
-                **host_usage_record(res or {}, self.init_model),
+                **host_usage_record(res or {}, self.init_model, self.init_plugins),
                 "claude_usage": {"pre": parse_claude_usage(pre) if pre else None, "post": parse_claude_usage(post) if post else None}}
         try:
             for name, data in (("preflight.txt", self.preflight_out), ("claude-usage-pre.json", pre),
@@ -1885,6 +1905,11 @@ class Worker:
             parts.append(f"Claude 5 小时窗口 {fmt_pct(a.get('session'))}→{fmt_pct(b.get('session'))}，"
                          f"周窗口 {fmt_pct(a.get('week'))}→{fmt_pct(b.get('week'))}")
         self.report("info", f"{STAGE_NAME[stage]}用量：" + "；".join(parts) + f"。明细见 sota/usage/{tag}/", stage=stage, internal=True)
+        loaded = [p for p in HOST_DISABLED_PLUGINS if p in (host["init_plugins"] or [])]
+        if loaded:
+            # 停用未生效（例如 CLI 不再按启动参数覆盖用户设置）：本阶段照常采用，提醒管理员核查
+            self.report("error", f"{STAGE_NAME[stage]}的主持会话仍加载了应停用的插件 {'、'.join(loaded)}："
+                        "插件市场升级可能影响讨论，请核查 Claude Code 版本与插件设置", stage=stage, internal=True)
 
     def check_review(self, wd, stage, result):
         """复审阶段结果的表决核对：入口判定与补记内容写入 sota/seat-verdicts/<阶段>.json；
