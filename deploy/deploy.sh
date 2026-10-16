@@ -122,8 +122,8 @@ DISCUSS_LOCK="$ROOT/discuss/discussion-group.lock"
 DISCUSS_PINNED=$(sed -n 's/^DISCUSSION_COMMIT=//p' "$DISCUSS_LOCK" 2>/dev/null | tail -1)
 DISCUSS_COMMIT="" DISCUSS_EXPORT=""
 DISCUSS_AGENTS_UPDATE="${DISCUSS_AGENTS_UPDATE:-true}"
-# 插件市场安装的 claude-octopus 默认保持当前版本：只影响服务器上交互使用的 /octo；council 使用讨论组固定的插件副本
-DISCUSS_PLUGIN_UPDATE="${DISCUSS_PLUGIN_UPDATE:-false}"
+# 插件市场安装的 claude-octopus 默认随部署升级：只影响服务器上交互使用的 /octo；council 使用讨论组固定的插件副本
+DISCUSS_PLUGIN_UPDATE="${DISCUSS_PLUGIN_UPDATE:-true}"
 # 讨论宿主会话（主持与执笔）使用的模型；留空沿用 Claude Code 默认模型，默认模型可能随账号或 CLI 版本变化
 DISCUSS_HOST_MODEL="${DISCUSS_HOST_MODEL:-}"
 $SKIP_AGENTS && DISCUSS_AGENTS_UPDATE=false

@@ -1,6 +1,6 @@
 # 议题申请与讨论执行器
 
-> 版本 v1.22.1 · 更新日期 2026-10-16 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.22.2 · 更新日期 2026-10-16 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 读者在站点提交议题，经邮箱校验与管理员审批后排队，由服务器上的讨论执行器按讨论组项目规约逐个完成多轮讨论；终稿经敏感信息审核后上架。端到端时序见[架构与流程 §2.2](architecture.md#22-议题讨论到上架)。
 
@@ -91,7 +91,7 @@ systemd 服务环境变量（`/etc/ai-sota-discuss.env` 与服务文件每次部
 | `DISCUSS_REPO_DIR` | 无 | 本机讨论组项目目录（相对路径按本项目根目录解析）；部署时上传其中已提交的规约、配置与脚本（不含 `debates/`、`poster/`），服务器上已有的讨论产物保留 |
 | `DISCUSS_HOST_MODEL` | 空（示例为 `claude-opus-5-5`） | 讨论宿主会话（主持、执笔、修订与终审）使用的模型，部署时写入执行器的 `CLAUDE_HOST_MODEL`；留空沿用 Claude Code 默认模型（可能随账号或 CLI 版本变化），部署时提示未固定 |
 | `DISCUSS_AGENTS_UPDATE` | true | 部署时检查并安装或升级 Claude Code、Codex、Antigravity，缺失时安装插件市场的 claude-octopus（交互使用 `/octo`）；`--skip-agents` 可临时跳过。不影响 council 使用的插件固定副本，见下文 |
-| `DISCUSS_PLUGIN_UPDATE` | false | 部署时是否升级插件市场安装的 claude-octopus，只影响服务器上交互使用的 `/octo`；默认保持当前版本（插件市场按默认分支安装，可能装上未发布的提交）。council 使用讨论组固定的插件副本，不受此项影响。每次部署结束都以模型用户运行讨论组入口的 `--check`（只让插件 dry-run 生成席位计划，不调用模型、不消耗额度）核对插件与适配器的兼容性，未通过时告警；执行器每个阶段前的额度检查也会因同样原因判为环境问题而暂停，修复后自动继续 |
+| `DISCUSS_PLUGIN_UPDATE` | true | 部署时是否把插件市场安装的 claude-octopus 升级到最新版本（在 `DISCUSS_AGENTS_UPDATE` 开启时执行，部署输出显示升级前后版本），只影响服务器上交互使用的 `/octo`；false 时只在缺失时安装。council 使用讨论组固定的插件副本，讨论阶段会话停用插件市场那份插件（见 §3），均不受此项影响。Claude Code 自带的插件自动更新只在交互会话中运行（发出第一条消息后随机延迟最多 10 分钟，见 Claude Code 文档 [Plugin loading reference](https://code.claude.com/docs/en/plugins/loading#when-auto-update-runs)），执行器的 `claude -p` 会话不会触发，因此以部署时升级为准。每次部署结束都以模型用户运行讨论组入口的 `--check`（只让插件 dry-run 生成席位计划，不调用模型、不消耗额度）核对插件与适配器的兼容性，未通过时告警；执行器每个阶段前的额度检查也会因同样原因判为环境问题而暂停，修复后自动继续。回退到不含固定副本机制的旧讨论组版本（如 `919d955`）时，council 会改用插件市场安装，须先确认旧版适配器支持当时安装的插件版本（`919d955` 最高支持 11.12.0） |
 
 CLI 的安装与升级使用各自官方的安装脚本：Claude Code `https://claude.ai/install.sh`（升级用 `claude update`）、Codex `https://chatgpt.com/codex/install.sh`（同一脚本升级）、Antigravity `https://antigravity.google/cli/install.sh`（升级用 `agy update`）；交互使用的插件来自 `https://github.com/nyldn/plugins.git` 的 `octo@nyldn-plugins`。
 
