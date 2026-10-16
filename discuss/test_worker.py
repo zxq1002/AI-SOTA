@@ -399,6 +399,8 @@ class UnattendedExecution(unittest.TestCase):
             self.assertEqual(self.guarded(command)["updatedInput"]["timeout"], worker.BASH_DEFAULT_TIMEOUT_MS)
         settings = json.loads(worker.stage_settings())
         self.assertEqual(settings["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
+        # 阶段会话停用插件市场安装的 claude-octopus：council 使用讨论组固定副本，插件市场升级不进入讨论
+        self.assertEqual(settings["enabledPlugins"], {"octo@nyldn-plugins": False})
         self.assertNotIn("permissionDecision", self.guarded("printf ok"))
 
     def test_suspected_long_task_formats_require_explicit_timeout(self):
@@ -942,7 +944,8 @@ class UsageSnapshots(unittest.TestCase):
                 f"    print(json.dumps({{'type':'result','result':{USAGE_RESULT!r}.format(s=[16,31][c],w=[2,4][c])}})); sys.exit(0)\n"
                 "d=re.search(r'(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json',a)\n"
                 "json.dump({'status':'done','summary':'ok'},open(d.group(1)+'/sota/stages/'+d.group(2)+'.json','w'))\n"
-                "print(json.dumps({'type':'system','subtype':'init','model':'claude-opus-5-5'}))\n"
+                "print(json.dumps({'type':'system','subtype':'init','model':'claude-opus-5-5',"
+                "'plugins':[{'name':'codex','source':'codex@openai-codex','path':'/p'}]}))\n"
                 "print(json.dumps({'type':'result','is_error':False,'total_cost_usd':0.98,'duration_ms':861000,'num_turns':18,"
                 "'modelUsage':{'claude-opus-5-5':{'inputTokens':34,'outputTokens':11368,'costUSD':0.98}}}))\n")
             fake.chmod(0o755)
@@ -959,6 +962,8 @@ class UsageSnapshots(unittest.TestCase):
             host = json.loads((run / "host.json").read_text())
             self.assertEqual(host["requested_model"], "claude-sonnet-5-5")
             self.assertEqual(host["init_model"], "claude-opus-5-5")
+            self.assertEqual(host["init_plugins"], ["codex@openai-codex"])
+            self.assertFalse([a for a, k in report.call_args_list if a[0] == "error"])
             self.assertEqual(host["model_usage"]["claude-opus-5-5"]["costUSD"], 0.98)
             self.assertEqual(host["claude_usage"], {"pre": {"session": 16.0, "week": 2.0}, "post": {"session": 31.0, "week": 4.0}})
             self.assertIn("结论：可以开始", (run / "preflight.txt").read_text())
@@ -968,6 +973,24 @@ class UsageSnapshots(unittest.TestCase):
             self.assertIn("5 小时窗口 16%→31%，周窗口 2%→4%", info[0])
             self.assertIn("API 等价 $0.98", info[0])
             self.assertIn("与固定值不一致", info[0])
+
+    def test_disabled_plugin_still_loaded_in_host_session_is_flagged(self):
+        """停用未生效时（init 事件仍列出插件市场的 claude-octopus），后台动态记错误级告警，本阶段照常采用"""
+        self.assertIsNone(worker.init_plugin_sources({"type": "system", "subtype": "init"}))
+        self.assertEqual(worker.init_plugin_sources({"plugins": [{"source": "octo@nyldn-plugins"}, "bad", {"name": "x"}]}),
+                         ["octo@nyldn-plugins"])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "plugin", "title": "t", "body": "b"})
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "plugin"}
+            for plugins, flagged in ((["octo@nyldn-plugins", "codex@openai-codex"], True), (["codex@openai-codex"], False), (None, False)):
+                w.init_plugins = plugins
+                with patch.object(w, "report") as report:
+                    w.record_stage_usage(wd, "r1", f"r1-{flagged}-{plugins is None}", worker.now_iso(), None, None, {}, 0)
+                errors = [a[1] for a, k in report.call_args_list if a[0] == "error"]
+                self.assertEqual(bool(errors), flagged)
+                if flagged:
+                    self.assertIn("octo@nyldn-plugins", errors[0])
 
     def test_busy_marker_covers_post_snapshot_and_adoption(self):
         """部署在 busy 标记不存在时立即重启执行器：后置额度快照与结果采用期间标记必须仍在"""

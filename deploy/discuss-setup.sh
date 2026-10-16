@@ -345,5 +345,5 @@ fi
 sleep 2
 systemctl is-active --quiet "$SERVICE" || { journalctl -u "$SERVICE" -n 20 --no-pager || true; warn "执行器服务未能保持运行，见上方日志"; }
 
-printf '\n  Claude Code 登录后（升级 CLI 后也建议），请在服务器执行一次真实 hook 自检，消耗一次短 Haiku 会话额度：\n'
+printf '\n  Claude Code 登录后（升级 CLI 后也建议），请在服务器执行一次真实自检（hook 改写与阶段会话插件停用），消耗两次短 Haiku 会话额度：\n'
 printf '    sudo -H -u %s -- %s/agent-launch.sh /usr/bin/python3 %s/check-claude-hook.py\n' "$DISCUSS_USER" "$WORKER_DIR" "$WORKER_DIR"
