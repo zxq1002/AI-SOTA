@@ -162,12 +162,11 @@ else
   echo "  - 已跳过 CLI 安装与升级（--skip-agents 或 DISCUSS_AGENTS_UPDATE=false）"
 fi
 
-# 插件根目录：升级后让 ~/.claude-octopus/plugin 指向最新版本（讨论组规约中的修正方法）
+# 部署不执行插件缓存中的任何脚本：插件市场安装随部署升级到未经审读的上游最新代码，以模型用户运行其脚本可接触三家 CLI
+# 的登录凭据。council 使用讨论组固定副本、阶段会话停用该插件，都不读 ~/.claude-octopus/plugin；交互会话启动时插件
+# 自己的 SessionStart 钩子会把它指向当前版本。新代码因此只在有人以模型用户开交互会话时运行。
 latest=$(ls -d "$HOME"/.claude/plugins/cache/nyldn-plugins/octo/*/ 2>/dev/null | sort -V | tail -1)
 if [ -n "$latest" ]; then
-  if [ -f "$latest/scripts/helpers/ensure-plugin-root.sh" ]; then
-    CLAUDE_PLUGIN_ROOT="${latest%/}" bash "$latest/scripts/helpers/ensure-plugin-root.sh" >/dev/null 2>&1 || echo "  ! 插件根目录修正失败：新会话启动时插件钩子会再次修正"
-  fi
   echo "  ✓ claude-octopus（交互 /octo）$(basename "$latest")"
 else
   echo "  ! 未安装插件市场的 claude-octopus：服务器上交互时无法使用 /octo（council 使用固定副本，不受影响）"
