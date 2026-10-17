@@ -332,6 +332,20 @@ export function frontMatterKeepsHistory(data) {
 }
 
 /**
+ * 去掉与报告标题重复的首个 h1（渲染与元数据提取共用，保证历史章节的层级判断一致）。
+ * norm 为标题归一化函数，由调用方传入，避免与 meta.js 循环依赖。
+ */
+export function dropTitleHeading(tokens, title, norm) {
+  if (!title) return false;
+  const first = tokens.findIndex((t) => t.block && (t.nesting === 1 || ['fence', 'hr', 'html_block', 'code_block'].includes(t.type)));
+  if (first < 0 || tokens[first].type !== 'heading_open' || tokens[first].tag !== 'h1') return false;
+  const inline = tokens[first + 1];
+  if (!inline || !norm(inline.content).startsWith(norm(title))) return false;
+  tokens.splice(first, 3);
+  return true;
+}
+
+/**
  * 在词元序列上执行隐藏：去掉历史区间与只被其引用的脚注。渲染与元数据提取共用，保证两者看到同一份可见正文。
  * @returns {{ titles: string[], hiddenLines: Array<[number,number]|null>, removedLines: Array<[number,number]> }}
  */
@@ -344,10 +358,14 @@ export function applyHistory(tokens, rules = DEFAULT_RULES) {
 }
 
 let parser = null;
-/** 去掉历史章节及其专属脚注后的 Markdown 正文（不含 front matter），供元数据提取使用 */
-export function withoutHistory(body, rules = DEFAULT_RULES) {
+/**
+ * 去掉历史章节及其专属脚注后的 Markdown 正文（不含 front matter），供元数据提取使用。
+ * 与渲染相同，先去掉与报告标题重复的首个 h1 再判断（只影响识别，返回的正文保留标题行）。
+ */
+export function withoutHistory(body, rules = DEFAULT_RULES, { title = '', norm = null } = {}) {
   parser ||= new MarkdownIt({ html: true }).use(footnote);
   const tokens = parser.parse(String(body || ''), {});
+  if (title && norm) dropTitleHeading(tokens, title, norm);
   return removeLines(body, applyHistory(tokens, rules).removedLines);
 }
 

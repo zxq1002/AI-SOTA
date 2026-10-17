@@ -6,8 +6,8 @@ import hljs from 'highlight.js';
 import sanitizeHtml from 'sanitize-html';
 import { parseFrontMatter } from './front-matter.js';
 import { esc } from './html.js';
-import { plainText, countWords } from './meta.js';
-import { applyHistory, removeLines, frontMatterKeepsHistory } from './doc-history.js';
+import { plainText, countWords, normTitle } from './meta.js';
+import { applyHistory, removeLines, frontMatterKeepsHistory, dropTitleHeading } from './doc-history.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
 export const RENDER_REV = 8;
@@ -178,9 +178,6 @@ const SANITIZE = {
   exclusiveFilter: (frame) => frame.tag === 'input' && frame.attribs.type && frame.attribs.type !== 'checkbox',
 };
 
-function normTitle(s) {
-  return plainText(s).replace(/[\s（）()]/g, '').toLowerCase();
-}
 
 /**
  * 渲染 Markdown
@@ -201,14 +198,8 @@ export function renderMarkdown(source, opts = {}) {
   const env = { removeImages: !!opts.removeImages };
   const tokens = md.parse(body, env);
 
-  // 去掉与报告标题重复的首个 h1
-  const firstBlock = tokens.findIndex((t) => t.block && (t.nesting === 1 || ['fence', 'hr', 'html_block', 'code_block'].includes(t.type)));
-  if (opts.title && firstBlock >= 0 && tokens[firstBlock].type === 'heading_open' && tokens[firstBlock].tag === 'h1') {
-    const inline = tokens[firstBlock + 1];
-    if (inline && normTitle(inline.content).startsWith(normTitle(opts.title))) {
-      tokens.splice(firstBlock, 3);
-    }
-  }
+  // 去掉与报告标题重复的首个 h1（与元数据提取共用）
+  dropTitleHeading(tokens, opts.title, normTitle);
 
   // 前台阅读：去掉版本与更新历史章节，位置不限；整篇都是历史时保留全文
   let visible = body;

@@ -584,3 +584,12 @@ test('上传时被隐藏章节专属脚注中的版本与日期不进入版本�
   assert.equal(v.doc_date, null);
   assert.ok(!(await app.inject(`/r/${encodeURIComponent('脚注报告')}`)).body.includes('旧版修订详情'));
 });
+
+test('文首概述 + h1 历史 + h2 正文：入库的版本号与日期取自正文', async () => {
+  const raw = '# 混合层级报告\n\n这是文首概述，介绍当前方案的范围与用途，属于正文。\n\n# 更新历史\n\n- 版本 v1.0，日期：2026-01-01，首版。\n\n## 1. 当前方案\n\n版本：v2.0\n更新日期：2026-10-17\n\n这是当前方案的最终正文，包含最新结论与实施建议。\n';
+  assert.equal((await api('POST', '/api/v1/publish', { filename: '混合层级报告.md', content: raw, category: 'external' })).json().published, true);
+  const v = db.get("SELECT v.label, v.doc_date, v.hidden_sections FROM versions v JOIN reports r ON r.current_version_id = v.id WHERE r.slug = '混合层级报告'");
+  assert.deepEqual([v.label, v.doc_date, JSON.parse(v.hidden_sections)], ['v2.0', '2026-10-17', ['更新历史']]);
+  const page = (await app.inject(`/r/${encodeURIComponent('混合层级报告')}`)).body;
+  assert.ok(page.includes('这是当前方案的最终正文') && !page.includes('首版。'));
+});

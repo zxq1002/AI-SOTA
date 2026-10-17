@@ -74,3 +74,13 @@ test('元数据不取只被隐藏章节引用的脚注，与前台渲染一致',
   assert.equal(s.label, 'v3.1');
   assert.equal(s.docDate, '2026-10-01');
 });
+
+test('元数据与渲染采用相同的报告标题预处理：文首概述 + h1 历史 + h2 正文', () => {
+  const raw = '# 混合层级报告\n\n这是文首概述，介绍当前方案的范围与用途，属于正文。\n\n# 更新历史\n\n- 版本 v1.0，日期：2026-01-01，首版。\n\n## 1. 当前方案\n\n版本：v2.0\n更新日期：2026-10-17\n\n这是当前方案的最终正文，包含最新结论与实施建议。\n';
+  const m = extractMeta(raw, '混合层级报告.md');
+  assert.equal(m.label, 'v2.0');
+  assert.equal(m.docDate, '2026-10-17');
+  // 历史改用 h2 时结果相同
+  const h2 = extractMeta(raw.replace('# 更新历史', '## 更新历史'), '混合层级报告.md');
+  assert.deepEqual([h2.label, h2.docDate], ['v2.0', '2026-10-17']);
+});

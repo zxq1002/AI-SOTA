@@ -59,6 +59,11 @@ function normDate(d) {
   return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
 }
 
+// 标题归一化：判断正文首个 h1 是否与报告标题重复（渲染与元数据提取共用）
+export function normTitle(s) {
+  return plainText(s).replace(/[\s（）()]/g, '').toLowerCase();
+}
+
 // 标题末尾的版本号（如 “… v5.4” “…（v1.4）”）在站点里单独展示，这里去掉
 function cleanTitle(t) {
   return String(t || '')
@@ -181,13 +186,13 @@ export function extractMeta(rawMd, fileName = '', { history } = {}) {
   } catch {
     // front matter 解析失败时按普通正文处理
   }
-  // 版本号、日期与摘要只从前台可见的正文提取（与渲染采用同一规则）：历史放在文首时，不取其中的旧版本号、旧日期或历史条目
-  const visible = frontMatterKeepsHistory(fm) ? body : withoutHistory(body, history);
-  const head = visible.split(/\r?\n/).slice(0, 60).join('\n');
   const h1 = body.match(/^#\s+(.+?)\s*#*\s*$/m);
   const baseName = stripExt(fileName);
-
   const title = cleanTitle(fm.title || (h1 && plainText(h1[1])) || baseName) || '未命名报告';
+
+  // 版本号、日期与摘要只从前台可见的正文提取（与渲染采用同一规则与同一标题预处理）：历史放在文首时，不取其中的旧版本号、旧日期或历史条目
+  const visible = frontMatterKeepsHistory(fm) ? body : withoutHistory(body, history, { title, norm: normTitle });
+  const head = visible.split(/\r?\n/).slice(0, 60).join('\n');
   const label = normVersion(fm.version) || normVersion(firstMatch(head, VERSION_PATTERNS)) || versionFromName(fileName);
   const docDate = normDate(fm.date) || normDate(firstMatch(head, DATE_PATTERNS));
   const summary = truncate(plainText(fm.summary || fm.description || '') || extractSummary(visible), 160);
