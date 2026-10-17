@@ -49,3 +49,38 @@ test('标签建议：标题命中优先，正文需达到一定频次', () => {
   assert.deepEqual(suggestTags('无关标题', 'Kubernetes '.repeat(5)), [], '正文频次不足不建议');
   assert.ok(suggestTags('某报告', 'Kubernetes '.repeat(20)).includes('Kubernetes'));
 });
+
+test('更新历史放在文首时，版本号、日期与摘要取自正文而非历史条目', () => {
+  const md = '# 文首历史报告\n\n## 更新历史\n\n- 版本 v1.0，日期：2026-09-01，首版成稿，按第一轮意见整理。\n- 版本 v1.1，日期：2026-09-10，按复审意见修订若干条目。\n\n## 1. 概述\n\n更新日期：2026-10-05\n\n本报告给出可观测平台建设的最终方案，覆盖采集、存储与告警。\n';
+  const m = extractMeta(md, '文首历史报告-v1.2.md');
+  assert.equal(m.label, 'v1.2', '不取历史条目中的旧版本号');
+  assert.equal(m.docDate, '2026-10-05', '不取历史条目中的旧日期');
+  assert.match(m.summary, /^本报告给出可观测平台建设的最终方案/);
+  // 只有被隐藏的历史里写了版本号或日期时不取用，与前台渲染一致
+  const onlyHistory = extractMeta('# 仅历史\n\n## 更新历史\n\n- 版本 v2.0，日期：2026-01-01：修订\n\n## 正文\n\n这是一段足够长的正文内容用于摘要提取。\n', '仅历史.md');
+  assert.equal(onlyHistory.label, null);
+  assert.equal(onlyHistory.docDate, null);
+});
+
+test('元数据不取只被隐藏章节引用的脚注，与前台渲染一致', () => {
+  const raw = '# 脚注报告\n\n这是当前技术方案的完整正文，包含最新结论与实施建议。\n\n## 更新历史\n\n旧版说明[^old]。\n\n[^old]: 版本 v1.0，日期：2026-01-01，旧版修订详情，仅属更新历史。\n';
+  const m = extractMeta(raw, '脚注报告-v2.0.md');
+  assert.equal(m.label, 'v2.0');
+  assert.equal(m.docDate, null);
+  assert.match(m.summary, /^这是当前技术方案的完整正文/);
+  // 正文与历史共用的脚注保留，其中的版本与日期仍可识别
+  const shared = '# 共用脚注\n\n这是当前技术方案的完整正文[^meta]，包含最新结论与实施建议。\n\n## 更新历史\n\n旧版说明[^meta]。\n\n[^meta]: 版本 v3.1，日期：2026-10-01。\n';
+  const s = extractMeta(shared, '共用脚注.md');
+  assert.equal(s.label, 'v3.1');
+  assert.equal(s.docDate, '2026-10-01');
+});
+
+test('元数据与渲染采用相同的报告标题预处理：文首概述 + h1 历史 + h2 正文', () => {
+  const raw = '# 混合层级报告\n\n这是文首概述，介绍当前方案的范围与用途，属于正文。\n\n# 更新历史\n\n- 版本 v1.0，日期：2026-01-01，首版。\n\n## 1. 当前方案\n\n版本：v2.0\n更新日期：2026-10-17\n\n这是当前方案的最终正文，包含最新结论与实施建议。\n';
+  const m = extractMeta(raw, '混合层级报告.md');
+  assert.equal(m.label, 'v2.0');
+  assert.equal(m.docDate, '2026-10-17');
+  // 历史改用 h2 时结果相同
+  const h2 = extractMeta(raw.replace('# 更新历史', '## 更新历史'), '混合层级报告.md');
+  assert.deepEqual([h2.label, h2.docDate], ['v2.0', '2026-10-17']);
+});

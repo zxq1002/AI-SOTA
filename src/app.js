@@ -18,6 +18,8 @@ import {
 import { applyDecisions } from './lib/scanner.js';
 import { DEFAULT_TRUSTED_PROXIES } from './config.js';
 import { renderMarkdown } from './lib/markdown.js';
+import { auditHistory } from './lib/history-audit.js';
+import { extractMeta } from './lib/meta.js';
 import { lineDiff } from './lib/diff.js';
 import * as pub from './views/public.js';
 import * as adm from './views/admin.js';
@@ -527,6 +529,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return sendHtml(reply, pub.reportPage({
       report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
       isHistory: false, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
+      hiddenSections: req.admin ? hiddenOf(version) : [],
     }));
   });
 
@@ -546,8 +549,14 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return sendHtml(reply, pub.reportPage({
       report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
       isHistory: true, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
+      hiddenSections: req.admin ? hiddenOf(version) : [],
     }));
   });
+
+  // 版本记录的前台已隐藏章节（管理员提示用）
+  function hiddenOf(version) {
+    try { const v = JSON.parse(version.hidden_sections || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
+  }
 
   // 报告页按 Accept 协商：Markdown 请求返回报告原文；HTML 页面以 Link 声明对应的 raw.md
   function negotiateReport(req, rawPath) {
@@ -915,10 +924,10 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       const draft = store.getDraft(req.params.id);
       if (!draft) return notFound(reply, req);
       const { content } = applyDecisions(draft.raw, draft.scan.hits, {});
-      const r = renderMarkdown(content, { title: draft.meta.title });
+      const r = renderMarkdown(content, { title: draft.meta.title, hideHistory: true, history: store.historyOptions(draft.target) });
       const report = { id: 0, slug: 'preview', title: draft.meta.title, category: draft.meta.category, tags: draft.meta.tags, status: 'draft', visibility: 'public', summary: draft.meta.summary };
       const version = { seq: 0, label: draft.meta.label, doc_date: draft.meta.docDate, created_at: new Date().toISOString(), words: r.words, html: r.html, toc: JSON.stringify(r.toc), content };
-      return sendHtml(reply, pub.reportPage({ report, version, versions: [], isAdmin: false, isHistory: false, canDownload: false, assetVer }));
+      return sendHtml(reply, pub.reportPage({ report, version, versions: [], isAdmin: false, isHistory: false, canDownload: false, assetVer, hiddenSections: r.hiddenSections }));
     });
 
     admin.post('/admin/drafts/:id/content', async (req, reply) => {
@@ -959,6 +968,27 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       if (r.visibility === 'private' && !r.password_hash) parts.push('私密报告尚未设置口令');
       setFlash(reply, 'ok', parts.join('，'));
       return redirectBack(reply, `/admin/reports/${r.id}`);
+    });
+
+    // ----- 更新历史识别 -----
+    const historyView = (req, reply, test) => adm.historyPage({ rules: store.historyRules(), overview: store.historyOverview(), test, ...ctx(req, reply) });
+    admin.get('/admin/history', async (req, reply) => sendHtml(reply, historyView(req, reply)));
+    admin.post('/admin/history', async (req, reply) => {
+      const b = req.body || {};
+      const res = store.saveHistoryRules({ hide: String(b.hide || ''), keep: String(b.keep || '') }, actor(req));
+      setFlash(reply, 'ok', `已保存，按新规则重新生成 ${res.rerendered} 个版本`);
+      return redirectBack(reply, '/admin/history');
+    });
+    admin.post('/admin/history/test', async (req, reply) => {
+      const text = String((req.body && req.body.text) || '').slice(0, 1000000);
+      const audit = auditHistory({ title: extractMeta(text).title, content: text, history: store.historyOptions(null) });
+      return sendHtml(reply, historyView(req, reply, { text, audit }));
+    });
+    admin.post('/admin/reports/:id/history', async (req, reply) => {
+      const b = req.body || {};
+      const res = store.setReportHistory(req.params.id, { mode: String(b.mode || 'auto'), hide: String(b.hide || '') }, actor(req));
+      setFlash(reply, 'ok', `已保存，重新生成本篇 ${res.rerendered} 个版本`);
+      return redirectBack(reply, `/admin/reports/${req.params.id}`);
     });
 
     // ----- 规则 -----

@@ -56,12 +56,14 @@ test('v10 升级保留来源键、系列与旧令牌，既有双入口由原凭�
   const names = JSON.stringify(briefings.channels());
   db.exec('DROP TABLE briefing_channels; ALTER TABLE briefing_feeds DROP COLUMN transports; ALTER TABLE briefing_oauth_clients DROP COLUMN client_secret_hash; ALTER TABLE briefing_oauth_clients DROP COLUMN token_endpoint_auth_method; ALTER TABLE briefing_oauth_tokens DROP COLUMN scope;');
   db.run("INSERT INTO meta(key,value) VALUES('briefing_channels',:names)", { names });
+  // 撤销 v14：报告与版本的更新历史隐藏字段
+  db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
   db.setMeta('schema_version', '10');
   db.close();
   db = openDb(path);
   briefings = service(db);
   try {
-    assert.equal(db.getMeta('schema_version'), '13');
+    assert.equal(db.getMeta('schema_version'), '14');
     assert.equal(briefings.listChannels().length, 4);
     assert.deepEqual(briefings.getFeed(feed.id).transports, ['mcp', 'http']);
     assert.equal(briefings.getFeed(feed.id).channel_key, 'muse');
@@ -98,11 +100,13 @@ test('v12 升级：Gemini Spark 改名，未使用的 Codex 删除，已使用�
     db.exec(`UPDATE briefing_channels SET name='Gemini Spark',name_key='gemini spark' WHERE channel_key='gemini';
       INSERT INTO briefing_channels(channel_key,name,name_key,builtin,created_at,updated_at) VALUES('codex','Codex','codex',1,'2026-10-13T00:00:00.000Z','2026-10-13T00:00:00.000Z');`);
     setup?.(db, service(db));
+    // 撤销 v14：报告与版本的更新历史隐藏字段
+    db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
     db.setMeta('schema_version', '12');
     db.close();
     const upgraded = openDb(path);
     t.after(() => upgraded.close());
-    assert.equal(upgraded.getMeta('schema_version'), '13');
+    assert.equal(upgraded.getMeta('schema_version'), '14');
     return { db: upgraded, briefings: service(upgraded) };
   };
   const unused = legacy('unused');

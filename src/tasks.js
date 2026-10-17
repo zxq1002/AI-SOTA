@@ -6,12 +6,14 @@
 //   rerender               按当前渲染规则重渲染全部版本
 //   briefings-recover      恢复备份后停用简报凭据、撤销会话并暂停自动发布（应用须停止）
 //   schema-version         查看当前数据库迁移版本号
+//   history-check          列出各报告当前版本在前台隐藏的版本与更新历史章节（只读）
 import { config } from './config.js';
 import { openDb } from './db.js';
 import { createStore, ADMIN_PASSWORD_MIN } from './services/store.js';
 import { hashPassword } from './lib/auth.js';
 import { createBriefingStore } from './services/briefings.js';
 import { createBriefingOAuth } from './services/briefing-oauth.js';
+import { formatAudit } from './lib/history-audit.js';
 
 // 生成的备份等文件仅属主可读写
 process.umask(0o077);
@@ -39,6 +41,14 @@ try {
     const n = store.deleteAllSessions();
     store.audit('cli', 'logout.all', '', { revokedSessions: n });
     console.log(`${n} 个会话已失效`);
+  } else if (cmd === 'history-check') {
+    // 与前台一致：使用后台维护的词表与各报告的单篇设置
+    const rows = db.all(`SELECT r.title, r.status, r.visibility, r.history_mode, r.history_hide, v.content FROM reports r JOIN versions v ON v.id = r.current_version_id ORDER BY r.id`);
+    const STATUS = { published: '已上架', unpublished: '已下架', draft: '未上架' };
+    console.log(formatAudit(rows.map((r) => ({
+      title: r.title, content: r.content, history: store.historyOptions(r),
+      note: [STATUS[r.status] || r.status, r.visibility === 'private' ? '私密' : '', r.history_mode === 'keep' ? '本篇整篇保留' : ''].filter(Boolean).join('·'),
+    }))));
   } else if (cmd === 'rerender') {
     db.run('UPDATE versions SET render_rev = 0');
     console.log(`已重渲染 ${store.rerenderStale()} 个版本`);

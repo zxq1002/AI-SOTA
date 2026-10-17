@@ -311,6 +311,13 @@ export const MIGRATIONS = [
     AND NOT EXISTS (SELECT 1 FROM briefing_oauth_grants WHERE channel_key='codex');
   UPDATE briefing_channels SET builtin=0,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE channel_key='codex';
   `,
+  // v14：报告前台隐藏版本与更新历史——单篇设置（auto 按规则识别 / keep 整篇保留）与本篇补充隐藏的章节标题；
+  // 各版本记录前台已隐藏的章节，供后台提示与核对。已有版本在启动重渲染时补齐
+  `
+  ALTER TABLE reports ADD COLUMN history_mode TEXT NOT NULL DEFAULT 'auto' CHECK(history_mode IN ('auto','keep'));
+  ALTER TABLE reports ADD COLUMN history_hide TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE versions ADD COLUMN hidden_sections TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 export function openDb(path) {

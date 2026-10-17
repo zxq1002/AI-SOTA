@@ -1,4 +1,5 @@
 // 报告元数据提取：标题、版本号、日期、摘要、归并键
+import { withoutHistory, frontMatterKeepsHistory } from './doc-history.js';
 import { parseFrontMatter } from './front-matter.js';
 
 // 文件名末尾的版本后缀：-v1.4 / _v1_6_1 / v8 / _v1_3_final_contract_2_0_frozen
@@ -56,6 +57,11 @@ function normDate(d) {
   const m = String(d).match(/(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/);
   if (!m) return null;
   return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+}
+
+// 标题归一化：判断正文首个 h1 是否与报告标题重复（渲染与元数据提取共用）
+export function normTitle(s) {
+  return plainText(s).replace(/[\s（）()]/g, '').toLowerCase();
 }
 
 // 标题末尾的版本号（如 “… v5.4” “…（v1.4）”）在站点里单独展示，这里去掉
@@ -168,9 +174,9 @@ function toList(v) {
 
 /**
  * 从 Markdown 原文与文件名提取元数据
- * 支持可选 front matter：title / version / date / summary / tags / category / slug
+ * 支持可选 front matter：title / version / date / summary / tags / category / slug / history（keep 表示整篇保留更新历史）
  */
-export function extractMeta(rawMd, fileName = '') {
+export function extractMeta(rawMd, fileName = '', { history } = {}) {
   let fm = {};
   let body = String(rawMd || '');
   try {
@@ -180,14 +186,16 @@ export function extractMeta(rawMd, fileName = '') {
   } catch {
     // front matter 解析失败时按普通正文处理
   }
-  const head = body.split(/\r?\n/).slice(0, 60).join('\n');
   const h1 = body.match(/^#\s+(.+?)\s*#*\s*$/m);
   const baseName = stripExt(fileName);
-
   const title = cleanTitle(fm.title || (h1 && plainText(h1[1])) || baseName) || '未命名报告';
+
+  // 版本号、日期与摘要只从前台可见的正文提取（与渲染采用同一规则与同一标题预处理）：历史放在文首时，不取其中的旧版本号、旧日期或历史条目
+  const visible = frontMatterKeepsHistory(fm) ? body : withoutHistory(body, history, { title, norm: normTitle });
+  const head = visible.split(/\r?\n/).slice(0, 60).join('\n');
   const label = normVersion(fm.version) || normVersion(firstMatch(head, VERSION_PATTERNS)) || versionFromName(fileName);
   const docDate = normDate(fm.date) || normDate(firstMatch(head, DATE_PATTERNS));
-  const summary = truncate(plainText(fm.summary || fm.description || '') || extractSummary(body), 160);
+  const summary = truncate(plainText(fm.summary || fm.description || '') || extractSummary(visible), 160);
   const sourceKey = fileName ? sourceKeyFromName(fileName) : title;
   // 分类是否有效由 store 按当前类型表判断
   const category = fm.category ? String(fm.category).trim() : null;

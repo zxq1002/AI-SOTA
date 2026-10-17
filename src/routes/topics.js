@@ -274,7 +274,8 @@ export function createTopicRoutes(d) {
       noStore(reply);
       const position = topics.queuePosition(t);
       if (!req.admin && !hasGrant(req, t)) return sendHtml(reply, tv.topicAccessPage({ topic: t, position, ...page(req) }));
-      const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title }).html : '';
+      // 前台与报告页一致，不展示版本与更新历史；后台议题页显示全文
+      const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title, hideHistory: true, history: store.historyOptions(null) }).html : '';
       return sendHtml(reply, tv.topicDetailPage({
         topic: t, events: topics.events(t.id), position, resultHtml,
         notice: req.query.ok === 'verified' ? '邮箱已校验，议题进入管理员审批。' : null, ...page(req),

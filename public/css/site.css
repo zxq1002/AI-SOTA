@@ -1091,8 +1091,8 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .briefing-card h2 a { text-decoration: none; }
 .briefing-card > p { color: var(--muted); line-height: 1.8; }
 .briefing-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; color: var(--muted); font-size: var(--fs-sm); }
-.briefing-review { padding: 3px 8px; border-radius: 4px; border: 1px solid var(--line); }
-.briefing-review.unreviewed { color: var(--ink); background: var(--surface); }
+.briefing-method { padding: 3px 8px; border-radius: 4px; border: 1px solid var(--line); }
+.briefing-method.auto { color: var(--ink); background: var(--surface); }
 .briefing-tags { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .briefing-tags a { color: var(--muted); border: 1px solid var(--line); border-radius: 20px; padding: 2px 10px; font-size: var(--fs-sm); text-decoration: none; }
 .briefing-pagination { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 18px; margin: 32px 0 0; }

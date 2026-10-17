@@ -25,7 +25,9 @@ test('简报列表转义元数据，分页保留全部筛选', () => {
   assert.ok(!page.includes('<query>'));
   assert.match(page, /dateFrom=2026-10-01&amp;dateTo=2026-10-13/);
   assert.match(page, /page=3/);
-  assert.match(page, /未经人工审核/);
+  assert.match(page, /<span class="briefing-method auto">自动上架<\/span>/);
+  assert.ok(!page.includes('人工审核'), '前台不展示审核状态');
+  assert.match(page, /每篇标明自动上架或人工上架/);
 });
 
 test('简报筛选：关键词、来源、系列一行排开，日期与标签收进“更多条件”，已设置时默认展开', () => {
@@ -40,11 +42,16 @@ test('简报筛选：关键词、来源、系列一行排开，日期与标签�
   assert.match(opened, /name="dateFrom" value="2026-10-01"/);
 });
 
-test('公开简报使用有效版本审核标记，来源外链安全，候选及运行编号不公开', () => {
+test('公开简报只标明上架方式、不展示审核状态，来源外链安全，候选及运行编号不公开', () => {
   const b = { ...briefing, reviewed_at: null, published_at: '2026-10-12T11:00:00Z', received_at: '2026-10-13T12:00:00Z', current_version: { ...version, generated_at: '2026-10-12T08:00:00Z', received_at: '2026-10-12T09:00:00Z', reviewed_at: '2026-10-12T10:00:00Z', run_id: 'private-run-id', sources: [{ title: '<source>', url: 'https://example.com/?x=1&y=2' }, { title: '无效链接', url: 'javascript:alert(1)' }] }, pending: { title: '未发布候选标题', markdown: '候选秘密正文' } };
   const page = String(briefingPage({ briefing: b }));
-  assert.match(page, /此版本未经人工审核/);
-  assert.ok(!page.includes('此版本已由管理员人工审核'));
+  assert.match(page, /<span class="briefing-method auto">自动上架<\/span>/);
+  assert.ok(!page.includes('人工审核'), '前台不展示审核状态');
+  const manual = String(briefingPage({ briefing: { ...b, publication_method: 'manual' } }));
+  assert.match(manual, /<span class="briefing-method manual">人工上架<\/span>/);
+  assert.ok(!manual.includes('自动上架') && !manual.includes('人工审核'));
+  const unknown = String(briefingPage({ briefing: { ...b, publication_method: null } }));
+  assert.ok(!unknown.includes('briefing-method'), '缺少上架方式时不显示标记');
   assert.match(page, /noopener noreferrer nofollow ugc/);
   assert.match(page, /&lt;source&gt;/);
   for (const label of ['生成时间（提交者提供）', '当前版本接收时间', '最近上架时间']) assert.ok(page.includes(label), label);

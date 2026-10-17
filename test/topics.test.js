@@ -508,13 +508,15 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   dropReviewSchema(db);
   db.exec('ALTER TABLE topics DROP COLUMN public_base_url');
   db.exec('ALTER TABLE topics DROP COLUMN verify_send_attempted_at');
+  // 撤销 v14：报告与版本的更新历史隐藏字段
+  db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
   db.setMeta('schema_version', '6');
   db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,created_at,updated_at)
     VALUES('legacy','历史议题','正文','legacy@example.com','pending','old-hash','2026-10-02','2026-10-02')`);
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '13');
+    assert.equal(db.getMeta('schema_version'), '14');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
     assert.equal(topic.kind, 'discussion');
@@ -728,13 +730,15 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   let db = openDb(path);
   dropReviewSchema(db);
   db.exec('ALTER TABLE topics DROP COLUMN verify_send_attempted_at');
+  // 撤销 v14：报告与版本的更新历史隐藏字段
+  db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
   db.setMeta('schema_version', '7');
   db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,verify_sends,verify_sent_at,created_at,updated_at)
     VALUES('v7','旧议题','正文','v7@example.com','unverified','old-hash',4,'2026-10-02','2026-10-02','2026-10-02')`);
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '13');
+    assert.equal(db.getMeta('schema_version'), '14');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);
