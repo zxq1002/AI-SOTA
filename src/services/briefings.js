@@ -717,6 +717,16 @@ export function createBriefingStore(
           }),
     };
   }
+  // 公开投影：去掉候选、扫描与运行编号；人工审核信息只在后台展示，前台仅标明上架方式
+  function publicView(result) {
+    result.pending = null;
+    result.scan = null;
+    delete result.pending_fingerprint;
+    for (const target of [result, result.current_version].filter(Boolean)) {
+      for (const key of ['run_id', 'scan_summary', 'reviewed_at', 'reviewed_by', 'reviewed_metadata_revision']) delete target[key];
+    }
+    return result;
+  }
   function get(id) {
     expireById(id);
     return view(raw(id));
@@ -727,16 +737,7 @@ export function createBriefingStore(
     });
     if (!row || (publicOnly && row.status !== 'published')) return null;
     const result = view(row);
-    if (publicOnly) {
-      result.pending = null;
-      result.scan = null;
-      if (result.current_version) {
-        delete result.current_version.run_id;
-        delete result.current_version.scan_summary;
-      }
-      delete result.pending_fingerprint;
-    }
-    return result;
+    return publicOnly ? publicView(result) : result;
   }
   const listVersions = (id) =>
     db
@@ -1848,16 +1849,7 @@ export function createBriefingStore(
     );
     const items = rows.map((row) => {
       const result = view(row);
-      if (publicOnly) {
-        result.pending = null;
-        result.scan = null;
-        if (result.current_version) {
-          delete result.current_version.run_id;
-          delete result.current_version.scan_summary;
-        }
-        delete result.pending_fingerprint;
-      }
-      return result;
+      return publicOnly ? publicView(result) : result;
     });
     return {
       items,

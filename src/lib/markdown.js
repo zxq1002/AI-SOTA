@@ -7,9 +7,10 @@ import sanitizeHtml from 'sanitize-html';
 import { parseFrontMatter } from './front-matter.js';
 import { esc } from './html.js';
 import { plainText, countWords } from './meta.js';
+import { findHistoryRanges, rangeLines, removeLines } from './doc-history.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
-export const RENDER_REV = 7;
+export const RENDER_REV = 8;
 
 // 页面自身使用的元素 ID，正文标题不得占用（否则会干扰页面脚本）
 const RESERVED_IDS = new Set(['main', 'toc-panel', 'ver-select', 'q', 'reports', 'hero-dial', 'band-dial', 'about-dial', 'pw', 'mermaid']);
@@ -184,8 +185,9 @@ function normTitle(s) {
 /**
  * 渲染 Markdown
  * @param {string} source 脱敏后的 Markdown
- * @param {object} opts { title, removeImages } 简报模式移除所有图像，报告默认行为保持。
- * @returns {{ html: string, toc: Array<{level:number,id:string,text:string}>, words: number, diagrams: number }}
+ * @param {object} opts { title, removeImages, hideHistory } 简报模式移除所有图像，报告默认行为保持；
+ *   hideHistory 去掉“版本与更新历史”章节（前台阅读用），目录与字数随之排除
+ * @returns {{ html: string, toc: Array<{level:number,id:string,text:string}>, words: number, diagrams: number, hiddenSections: string[] }}
  */
 export function renderMarkdown(source, opts = {}) {
   let body = String(source || '');
@@ -203,6 +205,18 @@ export function renderMarkdown(source, opts = {}) {
     const inline = tokens[firstBlock + 1];
     if (inline && normTitle(inline.content).startsWith(normTitle(opts.title))) {
       tokens.splice(firstBlock, 3);
+    }
+  }
+
+  // 前台阅读：去掉版本与更新历史章节，位置不限；整篇都是历史时保留全文
+  let visible = body;
+  const hiddenSections = [];
+  if (opts.hideHistory) {
+    const ranges = findHistoryRanges(tokens);
+    visible = removeLines(body, ranges.map((r) => rangeLines(tokens, r)).filter(Boolean));
+    for (const r of ranges.reverse()) {
+      hiddenSections.unshift(plainText(r.title));
+      tokens.splice(r.start, r.end - r.start);
     }
   }
 
@@ -228,5 +242,10 @@ export function renderMarkdown(source, opts = {}) {
   } : SANITIZE;
   const html = sanitizeHtml(rendered, sanitize);
   const diagrams = (html.match(/class="mermaid-src"/g) || []).length;
-  return { html, toc, words: countWords(body), diagrams };
+  return { html, toc, words: countWords(visible), diagrams, hiddenSections };
+}
+
+/** 前台隐藏的版本与更新历史章节标题，供后台提示使用（不渲染 HTML） */
+export function hiddenHistorySections(source, opts = {}) {
+  return renderMarkdown(source, { ...opts, hideHistory: true }).hiddenSections;
 }

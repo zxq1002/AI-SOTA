@@ -33,7 +33,10 @@ test('全站闭环：自动首稿、重复回执、待审修订、下架保护�
   const first=await submit(input());assert.equal(first.statusCode,200,first.body);const receipt=first.json();assert.equal(receipt.submission_status,'adopted');
   let b=app.briefings.get(receipt.briefing_id);
   assert.equal((await app.inject('/briefings/'+b.slug)).statusCode,200);
-  assert.match((await app.inject('/briefings/'+b.slug)).body,/未经人工审核/);
+  // 前台只标明上架方式，审核状态仅后台可见
+  const autoPage=(await app.inject('/briefings/'+b.slug)).body;
+  assert.match(autoPage,/<span class="briefing-method auto">自动上架<\/span>/);assert.ok(!/已人工审核|未经人工审核|briefing-review/.test(autoPage));
+  assert.match((await app.inject('/briefings')).body,/<span class="briefing-method auto">自动上架<\/span>/);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM reports').n,0);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n,0);
   assert.equal((await app.inject('/r/'+b.slug)).statusCode,404);
@@ -48,7 +51,9 @@ test('全站闭环：自动首稿、重复回执、待审修订、下架保护�
   assert.equal((await post(`/admin/briefings/${b.id}/adopt`,{...cas(b),publish:'1'})).statusCode,303);
   b=app.briefings.get(b.id);assert.equal(b.status,'unpublished');assert.equal(b.current_version.seq,2);
   assert.equal((await post(`/admin/briefings/${b.id}/publish`,cas(b))).statusCode,303);
-  assert.match((await app.inject('/briefings/'+b.slug)).body,/修订标题/);
+  const manualPage=(await app.inject('/briefings/'+b.slug)).body;
+  assert.match(manualPage,/修订标题/);assert.match(manualPage,/<span class="briefing-method manual">人工上架<\/span>/);assert.ok(!/已人工审核|未经人工审核|briefing-review/.test(manualPage));
+  assert.match((await get('/admin/briefings')).body,/已人工审核/,'后台仍显示审核状态');
   b=app.briefings.get(b.id);assert.equal((await post(`/admin/briefings/${b.id}/delete`,cas(b))).statusCode,303);
   assert.equal((await submit(input())).json().briefing_status,'deleted');
   assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_versions').n,0);

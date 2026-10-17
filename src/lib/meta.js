@@ -1,4 +1,5 @@
 // 报告元数据提取：标题、版本号、日期、摘要、归并键
+import { withoutHistory } from './doc-history.js';
 import { parseFrontMatter } from './front-matter.js';
 
 // 文件名末尾的版本后缀：-v1.4 / _v1_6_1 / v8 / _v1_3_final_contract_2_0_frozen
@@ -180,14 +181,18 @@ export function extractMeta(rawMd, fileName = '') {
   } catch {
     // front matter 解析失败时按普通正文处理
   }
-  const head = body.split(/\r?\n/).slice(0, 60).join('\n');
+  // 版本号、日期与摘要优先从去掉更新历史章节后的正文提取：历史放在文首时，避免取到旧版本号、旧日期或历史条目
+  const visible = withoutHistory(body);
+  const head = visible.split(/\r?\n/).slice(0, 60).join('\n');
+  const fullHead = body.split(/\r?\n/).slice(0, 60).join('\n');
   const h1 = body.match(/^#\s+(.+?)\s*#*\s*$/m);
   const baseName = stripExt(fileName);
 
   const title = cleanTitle(fm.title || (h1 && plainText(h1[1])) || baseName) || '未命名报告';
-  const label = normVersion(fm.version) || normVersion(firstMatch(head, VERSION_PATTERNS)) || versionFromName(fileName);
-  const docDate = normDate(fm.date) || normDate(firstMatch(head, DATE_PATTERNS));
-  const summary = truncate(plainText(fm.summary || fm.description || '') || extractSummary(body), 160);
+  const label = normVersion(fm.version) || normVersion(firstMatch(head, VERSION_PATTERNS)) || versionFromName(fileName)
+    || normVersion(firstMatch(fullHead, VERSION_PATTERNS));
+  const docDate = normDate(fm.date) || normDate(firstMatch(head, DATE_PATTERNS)) || normDate(firstMatch(fullHead, DATE_PATTERNS));
+  const summary = truncate(plainText(fm.summary || fm.description || '') || extractSummary(visible), 160);
   const sourceKey = fileName ? sourceKeyFromName(fileName) : title;
   // 分类是否有效由 store 按当前类型表判断
   const category = fm.category ? String(fm.category).trim() : null;

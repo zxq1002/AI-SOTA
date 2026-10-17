@@ -728,7 +728,8 @@ export function createStore(db, { localConfig = {} } = {}) {
   }
 
   function insertVersion(report, { content, label, docDate, sourceName, sourceSha, redactions, scanSummary, note, actor }) {
-    const r = renderMarkdown(content, { title: report.title });
+    // 存储的 HTML 供前台阅读：隐藏版本与更新历史章节，原文 content 保持不变
+    const r = renderMarkdown(content, { title: report.title, hideHistory: true });
     const seq = (db.get('SELECT MAX(seq) AS m FROM versions WHERE report_id = :id', { id: report.id }).m || 0) + 1;
     const t = now();
     const vid = Number(db.run(`INSERT INTO versions(report_id, seq, label, doc_date, content, html, toc, render_rev, words,
@@ -1113,7 +1114,7 @@ export function createStore(db, { localConfig = {} } = {}) {
   function rerenderStale() {
     const rows = db.all(`SELECT v.id, v.content, r.title FROM versions v JOIN reports r ON r.id = v.report_id WHERE v.render_rev < :rev`, { rev: RENDER_REV });
     for (const row of rows) {
-      const r = renderMarkdown(row.content, { title: row.title });
+      const r = renderMarkdown(row.content, { title: row.title, hideHistory: true });
       db.run('UPDATE versions SET html = :html, toc = :toc, words = :words, render_rev = :rev WHERE id = :id', {
         html: r.html, toc: JSON.stringify(r.toc), words: r.words, rev: RENDER_REV, id: row.id,
       });

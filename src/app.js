@@ -17,7 +17,7 @@ import {
 } from './lib/auth.js';
 import { applyDecisions } from './lib/scanner.js';
 import { DEFAULT_TRUSTED_PROXIES } from './config.js';
-import { renderMarkdown } from './lib/markdown.js';
+import { renderMarkdown, hiddenHistorySections } from './lib/markdown.js';
 import { lineDiff } from './lib/diff.js';
 import * as pub from './views/public.js';
 import * as adm from './views/admin.js';
@@ -527,6 +527,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return sendHtml(reply, pub.reportPage({
       report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
       isHistory: false, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
+      hiddenSections: req.admin ? hiddenHistorySections(version.content, { title: r.report.title }) : [],
     }));
   });
 
@@ -546,6 +547,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return sendHtml(reply, pub.reportPage({
       report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
       isHistory: true, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
+      hiddenSections: req.admin ? hiddenHistorySections(version.content, { title: r.report.title }) : [],
     }));
   });
 
@@ -915,10 +917,10 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       const draft = store.getDraft(req.params.id);
       if (!draft) return notFound(reply, req);
       const { content } = applyDecisions(draft.raw, draft.scan.hits, {});
-      const r = renderMarkdown(content, { title: draft.meta.title });
+      const r = renderMarkdown(content, { title: draft.meta.title, hideHistory: true });
       const report = { id: 0, slug: 'preview', title: draft.meta.title, category: draft.meta.category, tags: draft.meta.tags, status: 'draft', visibility: 'public', summary: draft.meta.summary };
       const version = { seq: 0, label: draft.meta.label, doc_date: draft.meta.docDate, created_at: new Date().toISOString(), words: r.words, html: r.html, toc: JSON.stringify(r.toc), content };
-      return sendHtml(reply, pub.reportPage({ report, version, versions: [], isAdmin: false, isHistory: false, canDownload: false, assetVer }));
+      return sendHtml(reply, pub.reportPage({ report, version, versions: [], isAdmin: false, isHistory: false, canDownload: false, assetVer, hiddenSections: r.hiddenSections }));
     });
 
     admin.post('/admin/drafts/:id/content', async (req, reply) => {

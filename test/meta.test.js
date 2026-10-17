@@ -49,3 +49,13 @@ test('标签建议：标题命中优先，正文需达到一定频次', () => {
   assert.deepEqual(suggestTags('无关标题', 'Kubernetes '.repeat(5)), [], '正文频次不足不建议');
   assert.ok(suggestTags('某报告', 'Kubernetes '.repeat(20)).includes('Kubernetes'));
 });
+
+test('更新历史放在文首时，版本号、日期与摘要取自正文而非历史条目', () => {
+  const md = '# 文首历史报告\n\n## 更新历史\n\n- 版本 v1.0，日期：2026-09-01，首版成稿，按第一轮意见整理。\n- 版本 v1.1，日期：2026-09-10，按复审意见修订若干条目。\n\n## 1. 概述\n\n更新日期：2026-10-05\n\n本报告给出可观测平台建设的最终方案，覆盖采集、存储与告警。\n';
+  const m = extractMeta(md, '文首历史报告-v1.2.md');
+  assert.equal(m.label, 'v1.2', '不取历史条目中的旧版本号');
+  assert.equal(m.docDate, '2026-10-05', '不取历史条目中的旧日期');
+  assert.match(m.summary, /^本报告给出可观测平台建设的最终方案/);
+  // 只有历史里写了版本号时仍可回退识别
+  assert.equal(extractMeta('# 仅历史\n\n## 更新历史\n\n- 版本 v2.0：修订\n\n## 正文\n\n这是一段足够长的正文内容用于摘要提取。\n', '仅历史.md').label, 'v2.0');
+});

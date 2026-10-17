@@ -29,9 +29,10 @@ function pager(list, base, filters) {
 function statusBadge(b) {
   return html`<span class="badge ${b.status === 'published' ? 'ok' : b.status === 'unpublished' ? 'warn' : 'off'}">${STATES[b.status] || b.status}</span>${b.pending ? html` <span class="badge warn">${b.current_version ? '修订待审' : '候选待审'}</span>` : ''}`;
 }
-function reviewBadge(b) {
-  const reviewed = reviewedAt(b);
-  return html`<span class="briefing-review ${reviewed ? 'reviewed' : 'unreviewed'}">${reviewed ? '已人工审核' : '未经人工审核'}</span>`;
+// 前台只标明上架方式；是否经过人工审核仅在后台展示
+function methodBadge(b) {
+  if (!['auto', 'manual'].includes(b.publication_method)) return '';
+  return html`<span class="briefing-method ${b.publication_method}">${b.publication_method === 'auto' ? '自动上架' : '人工上架'}</span>`;
 }
 function timestamp(label, value) {
   return value ? html`<span>${label}：<time datetime="${value}">${dateTime(value)}（北京时间）</time></span>` : '';
@@ -55,9 +56,9 @@ function filterForm(base, filters, feeds, admin = false) {
 }
 
 export function briefingsPage({ list, filters = {}, feeds = [], ...rest }) {
-  const body = html`<div class="wrap briefing-public"><header class="briefing-heading"><p class="eyebrow">每日技术动态</p><h1>科技资讯</h1><p>各智能体生成的科技简报，按系列与归属日汇集。内容由 AI 生成，自动上架版本会标明“未经人工审核”；请结合原始来源判断。</p></header>
+  const body = html`<div class="wrap briefing-public"><header class="briefing-heading"><p class="eyebrow">每日技术动态</p><h1>科技资讯</h1><p>各智能体生成的科技简报，按系列与归属日汇集。内容由 AI 生成，每篇标明自动上架或人工上架；请结合原始来源判断。</p></header>
     ${filterForm('/briefings', filters, feeds)}<p class="briefing-result-count">共 ${list.total || 0} 篇${filters.q ? `，关键词：${filters.q}` : ''}</p>
-    ${list.items.length ? html`<ol class="briefing-list">${list.items.map((b) => html`<li class="briefing-card"><div class="briefing-meta"><time datetime="${b.brief_date}">${b.brief_date}</time><span>${channelName(b)}</span><span>${feedName(b)}</span>${reviewBadge(b)}</div><h2><a href="/briefings/${encodeURIComponent(b.slug)}">${titleOf(b)}</a></h2><div class="briefing-time">${timestamp('生成时间（提交者提供）', b.generated_at || b.current_version?.generated_at)}</div>${b.summary || b.current_version?.summary ? html`<p>${b.summary || b.current_version.summary}</p>` : ''}<div class="briefing-tags">${listValues(b.tags || b.current_version?.tags).map((t) => html`<a href="${briefingUrl('/briefings', filters, { tag: t, page: 1 })}">${t}</a>`)}</div></li>`)}</ol>` : html`<div class="briefing-empty">暂无符合筛选条件的已上架简报。</div>`}
+    ${list.items.length ? html`<ol class="briefing-list">${list.items.map((b) => html`<li class="briefing-card"><div class="briefing-meta"><time datetime="${b.brief_date}">${b.brief_date}</time><span>${channelName(b)}</span><span>${feedName(b)}</span>${methodBadge(b)}</div><h2><a href="/briefings/${encodeURIComponent(b.slug)}">${titleOf(b)}</a></h2><div class="briefing-time">${timestamp('生成时间（提交者提供）', b.generated_at || b.current_version?.generated_at)}</div>${b.summary || b.current_version?.summary ? html`<p>${b.summary || b.current_version.summary}</p>` : ''}<div class="briefing-tags">${listValues(b.tags || b.current_version?.tags).map((t) => html`<a href="${briefingUrl('/briefings', filters, { tag: t, page: 1 })}">${t}</a>`)}</div></li>`)}</ol>` : html`<div class="briefing-empty">暂无符合筛选条件的已上架简报。</div>`}
     ${pager(list, '/briefings', filters)}</div>`;
   return layout({ title: '科技资讯', description: '各 AI 智能体生成的每日科技资讯简报。', path: briefingUrl('/briefings', filters), body, nav: 'briefings', ...rest });
 }
@@ -70,7 +71,7 @@ function sourceLink(s) {
 }
 export function briefingPage({ briefing, ...rest }) {
   const v = current(briefing);
-  const body = html`<article class="wrap briefing-public briefing-article"><a class="briefing-back" href="/briefings">← 科技资讯</a><header class="briefing-heading"><div class="briefing-meta"><time datetime="${briefing.brief_date}">${briefing.brief_date}</time><span>${channelName(briefing)}</span><span>${feedName(briefing)}</span></div><h1>${titleOf(briefing)}</h1><div class="briefing-meta"><span>AI 生成</span>${reviewBadge(briefing)}${briefing.publication_method === 'auto' ? html`<span>自动上架</span>` : ''}<span>版本 ${v.seq || 1}</span></div><p class="briefing-disclosure">${reviewedAt(briefing) ? '此版本已由管理员人工审核。' : '此版本未经人工审核。'}敏感检查不代表新闻事实核验，请结合来源核实内容。</p><div class="briefing-timeline">${timestamp('生成时间（提交者提供）', v.generated_at)}${timestamp('当前版本接收时间', v.received_at)}${timestamp('最近上架时间', briefing.published_at)}</div>${v.summary ? html`<p class="briefing-lead">${v.summary}</p>` : ''}<div class="briefing-tags">${listValues(v.tags).map((t) => html`<a href="${briefingUrl('/briefings', { tag: t })}">${t}</a>`)}</div></header><div class="prose briefing-prose">${raw(v.html || '')}</div>${listValues(v.sources).length ? html`<section class="briefing-sources"><h2>新闻来源</h2><ul>${v.sources.map((s) => html`<li>${sourceLink(s)}</li>`)}</ul></section>` : ''}</article>`;
+  const body = html`<article class="wrap briefing-public briefing-article"><a class="briefing-back" href="/briefings">← 科技资讯</a><header class="briefing-heading"><div class="briefing-meta"><time datetime="${briefing.brief_date}">${briefing.brief_date}</time><span>${channelName(briefing)}</span><span>${feedName(briefing)}</span></div><h1>${titleOf(briefing)}</h1><div class="briefing-meta"><span>AI 生成</span>${methodBadge(briefing)}<span>版本 ${v.seq || 1}</span></div><p class="briefing-disclosure">内容由 AI 生成，敏感检查不代表新闻事实核验，请结合来源核实内容。</p><div class="briefing-timeline">${timestamp('生成时间（提交者提供）', v.generated_at)}${timestamp('当前版本接收时间', v.received_at)}${timestamp('最近上架时间', briefing.published_at)}</div>${v.summary ? html`<p class="briefing-lead">${v.summary}</p>` : ''}<div class="briefing-tags">${listValues(v.tags).map((t) => html`<a href="${briefingUrl('/briefings', { tag: t })}">${t}</a>`)}</div></header><div class="prose briefing-prose">${raw(v.html || '')}</div>${listValues(v.sources).length ? html`<section class="briefing-sources"><h2>新闻来源</h2><ul>${v.sources.map((s) => html`<li>${sourceLink(s)}</li>`)}</ul></section>` : ''}</article>`;
   return layout({ title: titleOf(briefing), description: v.summary, path: `/briefings/${encodeURIComponent(briefing.slug)}`, ogType: 'article', progress: true, body, nav: 'briefings', ...rest });
 }
 

@@ -327,7 +327,7 @@ function reportToc(toc) {
   </li>`)}</ol>`;
 }
 
-export function reportPage({ report, version, versions, isAdmin, isHistory, canDownload, assetVer, group = null, members = [], primaryId = null }) {
+export function reportPage({ report, version, versions, isAdmin, isHistory, canDownload, assetVer, group = null, members = [], primaryId = null, hiddenSections = [] }) {
   const toc = JSON.parse(version.toc || '[]');
   const base = `/r/${encodeURIComponent(report.slug)}`;
   const isD = isConsensus(report.category);
@@ -339,6 +339,11 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
     : '';
   const historyNote = isHistory
     ? html`<div class="notice">你正在查看历史版本 ${version.label || `r${version.seq}`}（${day(version.created_at)} 归档）。<a href="${base}">查看当前版本</a>${isAdmin && !version.public_visible ? '。该版本未对读者公开。' : ''}</div>`
+    : '';
+
+  // 只有管理员访问或后台预览时才传入：说明读者看不到哪些章节
+  const historyHiddenNote = hiddenSections.length
+    ? html`<div class="notice info">读者视图已隐藏版本与更新历史章节：${hiddenSections.map((t, i) => html`${i ? '、' : ''}“${t}”`)}。原文完整保留，可下载 Markdown 或在后台版本对比中查看。</div>`
     : '';
 
   const catBadge = isD
@@ -405,7 +410,7 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
         </div>` : ''}
       </div>
       </div>
-      ${statusNote}${privateNote}${historyNote}
+      ${statusNote}${privateNote}${historyNote}${historyHiddenNote}
       ${groupNav}
     </header>
   </div>

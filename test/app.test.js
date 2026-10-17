@@ -494,3 +494,19 @@ test('后台分组编辑页可选择 2000 篇之外的报告，且排除本组�
     store.deleteGroup(gid, 'test');
   }
 });
+
+test('报告前台默认隐藏版本与更新历史章节，原文下载与管理员提示保留', async () => {
+  const content = '# 历史隐藏示例\n\n| 项目 | 内容 |\n|---|---|\n| 版本 | v2.0 |\n| 更新日期 | 2026-10-10 |\n\n## 更新历史\n\n| 版本 | 日期 | 说明 |\n|---|---|---|\n| v1.0 | 2026-09-01 | 文首历史条目 |\n\n## 1. 结论\n\n这是历史隐藏示例的正文结论，用于验证前台阅读视图。\n\n## 附录 B：更新历史\n\n- 文末历史条目\n';
+  const res = (await api('POST', '/api/v1/publish', { filename: '历史隐藏示例-v2.0.md', content, category: 'external' })).json();
+  assert.equal(res.published, true);
+  const slug = encodeURIComponent('历史隐藏示例');
+  const page = (await app.inject(`/r/${slug}`)).body;
+  assert.ok(page.includes('这是历史隐藏示例的正文结论'));
+  for (const t of ['文首历史条目', '文末历史条目', 'href="#更新历史"', '附录 B：更新历史', '读者视图已隐藏']) assert.ok(!page.includes(t), t);
+  assert.ok(page.includes('<dd class="ver">v2.0</dd>'), '站点仍显示文档版本');
+  const raw = (await app.inject(`/r/${slug}/raw.md`)).body;
+  assert.ok(raw.includes('文首历史条目') && raw.includes('文末历史条目'), '下载的原文完整保留');
+  const admin = (await adminGet(`/r/${slug}`)).body;
+  assert.match(admin, /读者视图已隐藏版本与更新历史章节：“更新历史”、“附录 B：更新历史”/);
+  assert.ok(!admin.includes('文首历史条目'), '管理员看到的正文与读者一致');
+});
