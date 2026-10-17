@@ -7,7 +7,7 @@ import sanitizeHtml from 'sanitize-html';
 import { parseFrontMatter } from './front-matter.js';
 import { esc } from './html.js';
 import { plainText, countWords } from './meta.js';
-import { findHistoryRanges, rangeLines, removeLines, frontMatterKeepsHistory } from './doc-history.js';
+import { findHistoryRanges, rangeLines, removeLines, frontMatterKeepsHistory, pruneFootnotes } from './doc-history.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
 export const RENDER_REV = 8;
@@ -223,6 +223,11 @@ export function renderMarkdown(source, opts = {}) {
     for (const r of ranges.reverse()) {
       hiddenSections.unshift(plainText(r.title));
       tokens.splice(r.start, r.end - r.start);
+    }
+    // 只被隐藏章节引用的脚注一并去掉，字数同步扣除
+    if (ranges.length) {
+      const footnoteLines = pruneFootnotes(tokens);
+      if (footnoteLines.length) visible = removeLines(body, [...hiddenLines.filter(Boolean), ...footnoteLines]);
     }
   }
 

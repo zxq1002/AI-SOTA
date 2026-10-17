@@ -181,3 +181,34 @@ test('后台词表输入校验', async () => {
   assert.match(parseTerms('x'.repeat(41)).errors[0], /2–40/);
   assert.match(parseTerms(Array.from({ length: 101 }, (_, i) => `词条${i}`).join('\n')).errors[0], /最多 100 项/);
 });
+
+test('指引句只在整段就是“……见附录 X”时隐藏，含正文要求的段落保留', () => {
+  const doc = '# T\n\n## 1. 实施\n\n升级前必须停机备份数据库；本次版本修订记录见附录 A。\n\n> 文档版本演进见附录 A。\n\n下一段。\n\n## 附录 A：更新历史\n\n- 条目\n';
+  const r = renderMarkdown(doc, { title: 'T', hideHistory: true });
+  assert.deepEqual(r.hiddenSections, ['指向已隐藏章节的说明', '附录 A：更新历史']);
+  assert.ok(r.html.includes('升级前必须停机备份数据库'), '混合段落保留');
+  assert.ok(!r.html.includes('文档版本演进见附录 A'));
+  // 指引不在段尾时同样保留
+  assert.ok(renderMarkdown('# T\n\n版本修订记录见附录 A，升级须先备份。\n\n## 附录 A：更新历史\n\n- 条目\n', { title: 'T', hideHistory: true }).html.includes('升级须先备份'));
+});
+
+test('隐藏章节后清理只被其引用的脚注，共用脚注保留并重新编号', () => {
+  const doc = '# T\n\n甲[^a]，共享[^shared]。\n\n## 更新历史\n\n- 旧版[^old]，共享[^shared]\n\n## 2. 后文\n\n乙[^b]，再引甲[^a]。\n\n[^a]: 甲注。\n[^shared]: 共享注。\n[^old]: 旧版修订详情，仅属更新历史。\n[^b]: 乙注。\n';
+  const full = renderMarkdown(doc, { title: 'T' });
+  const r = renderMarkdown(doc, { title: 'T', hideHistory: true });
+  assert.ok(full.html.includes('旧版修订详情'));
+  assert.ok(!r.html.includes('旧版修订详情'), '仅历史引用的脚注删除');
+  assert.ok(r.html.includes('共享注。') && r.html.includes('乙注。'));
+  // 编号连续：甲 1、共享 2、乙 3；共享只剩正文一侧的回链，甲两次引用均保留回链
+  assert.match(r.html, /乙<sup class="footnote-ref"><a href="#fn3" id="fnref3">\[3\]<\/a><\/sup>/);
+  assert.match(r.html, /<li id="fn2" class="footnote-item"><p>共享注。 <a href="#fnref2" class="footnote-backref">↩︎<\/a><\/p>/);
+  assert.match(r.html, /<li id="fn1" class="footnote-item"><p>甲注。 <a href="#fnref1" class="footnote-backref">↩︎<\/a> <a href="#fnref1:1" class="footnote-backref">↩︎<\/a><\/p>/);
+  assert.equal((r.html.match(/footnote-backref/g) || []).length, 4);
+  for (const [, id] of r.html.matchAll(/href="#(fn(?:ref)?[\d:]+)"/g)) assert.ok(r.html.includes(`id="${id}"`), `${id} 有对应锚点`);
+  assert.ok(r.words < full.words - 8, '脚注内容不计入字数');
+  // 全部脚注只属历史时，不保留空的脚注区
+  const only = renderMarkdown('# T\n\n正文。\n\n## 更新历史\n\n- 旧[^old]\n\n[^old]: 旧注。\n', { title: 'T', hideHistory: true });
+  assert.ok(!only.html.includes('footnotes'));
+  // 未隐藏任何章节时脚注不变
+  assert.ok(renderMarkdown('# T\n\n正文[^x]。\n\n[^x]: 注。\n', { title: 'T', hideHistory: true }).html.includes('<li id="fn1" class="footnote-item">'));
+});

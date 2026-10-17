@@ -560,3 +560,18 @@ test('后台维护更新历史识别词表与单篇设置，保存后立即重�
   assert.ok((await page()).includes('历史条目'));
   assert.ok(db.get("SELECT COUNT(*) AS n FROM audit WHERE action IN ('history.rules', 'report.history')").n >= 4, '变更留痕');
 });
+
+test('上传新版本时按目标报告的单篇设置提取版本号、日期与摘要', async () => {
+  const v1 = '# 规则示例\n\n| 项目 | 内容 |\n|---|---|\n| 版本 | v1.5 |\n| 更新日期 | 2026-09-01 |\n\n这是规则示例的正文摘要，用于验证上传时的元数据提取。\n';
+  assert.equal((await api('POST', '/api/v1/publish', { filename: '规则示例-v1.5.md', content: v1, category: 'external' })).json().published, true);
+  const id = db.get("SELECT id FROM reports WHERE slug = '规则示例'").id;
+  assert.equal((await adminPost(`/admin/reports/${id}/history`, { mode: 'auto', hide: '内部修订明细' })).statusCode, 303);
+  const v2 = '# 规则示例\n\n## 内部修订明细\n\n版本 v1.0，日期：2026-01-01，旧修订说明：首版整理若干条目并调整结构。\n\n## 1. 概述\n\n这是规则示例第二版的正文摘要，用于验证上传时的元数据提取。\n';
+  const res = (await api('POST', '/api/v1/publish', { filename: '规则示例-v2.0.md', content: v2 })).json();
+  assert.equal(res.status, 'updated');
+  const cur = db.get('SELECT v.label, v.doc_date FROM versions v JOIN reports r ON r.current_version_id = v.id WHERE r.id = :id', { id });
+  assert.equal(cur.label, 'v2.0', '不取被本篇隐藏章节中的旧版本号');
+  assert.notEqual(cur.doc_date, '2026-01-01', '不取被本篇隐藏章节中的旧日期');
+  assert.match(db.get('SELECT summary FROM reports WHERE id = :id', { id }).summary, /^这是规则示例第二版的正文摘要/);
+  assert.ok(!(await app.inject(`/r/${encodeURIComponent('规则示例')}`)).body.includes('旧修订说明'));
+});

@@ -922,12 +922,17 @@ export function createStore(db, { localConfig = {} } = {}) {
     const text = String(raw || '').replace(/^﻿/, '').replace(/\r\n/g, '\n');
     if (!text.trim()) throw new UserError(`${sourceName || '内容'} 为空`);
     if (text.includes('\u0000')) throw new UserError(`${sourceName || '内容'} 不是文本文件`);
-    const m = extractMeta(text, sourceName || '', { history: historyRules() });
+    let m = extractMeta(text, sourceName || '', { history: historyOptions(null) });
     let target = null;
     if (overrides.target && overrides.target !== 'new') target = getReport(overrides.target);
     else if (overrides.target !== 'new') {
       target = overrides.slug ? getReportBySlug(slugify(overrides.slug)) : null;
       if (!target) target = findBySourceKey(m.sourceKey);
+    }
+    // 更新已有报告时，版本号、日期与摘要按该报告的单篇识别设置重新提取，与前台渲染一致
+    if (target) {
+      const t2 = extractMeta(text, sourceName || '', { history: historyOptions(target) });
+      m = { ...m, label: t2.label, docDate: t2.docDate, summary: t2.summary };
     }
     const meta = {
       title: maskText(overrides.title || m.title),

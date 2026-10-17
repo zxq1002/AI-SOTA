@@ -56,6 +56,8 @@ test('更新历史放在文首时，版本号、日期与摘要取自正文而�
   assert.equal(m.label, 'v1.2', '不取历史条目中的旧版本号');
   assert.equal(m.docDate, '2026-10-05', '不取历史条目中的旧日期');
   assert.match(m.summary, /^本报告给出可观测平台建设的最终方案/);
-  // 只有历史里写了版本号时仍可回退识别
-  assert.equal(extractMeta('# 仅历史\n\n## 更新历史\n\n- 版本 v2.0：修订\n\n## 正文\n\n这是一段足够长的正文内容用于摘要提取。\n', '仅历史.md').label, 'v2.0');
+  // 只有被隐藏的历史里写了版本号或日期时不取用，与前台渲染一致
+  const onlyHistory = extractMeta('# 仅历史\n\n## 更新历史\n\n- 版本 v2.0，日期：2026-01-01：修订\n\n## 正文\n\n这是一段足够长的正文内容用于摘要提取。\n', '仅历史.md');
+  assert.equal(onlyHistory.label, null);
+  assert.equal(onlyHistory.docDate, null);
 });

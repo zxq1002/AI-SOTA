@@ -207,11 +207,70 @@ function pointerRanges(tokens, ranges) {
     if (inlines.length !== 1) continue;
     const text = inlineText(inlines[0]).replace(/[*_]/g, '').replace(/\s+/g, '');
     if ([...text].length > 80 || !/(版本|修订|更新|变更)/.test(text)) continue;
-    const m = text.match(/见(附录[A-Za-z0-9一二三四五六七八九十]+|第[一二三四五六七八九十百\d]+[章节])/);
+    // 整段只能是一个以“见附录 X”结尾的分句；含其他句子（如“升级前必须停机备份；版本修订记录见附录 A。”）时保留整段
+    const m = text.match(/见(附录[A-Za-z0-9一二三四五六七八九十]+|第[一二三四五六七八九十百\d]+[章节])[。.]?$/);
+    if (!m || /[。；;！!？?]/.test(text.slice(0, m.index))) continue;
     if (m && hiddenLabels.includes(m[1])) extra.push({ start: i, end, title: '指向已隐藏章节的说明', id: null, pointer: true });
   }
   ranges.push(...extra);
   ranges.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * 去掉历史章节后清理脚注：删除已无引用的脚注定义，删除已删除引用对应的回链，并按剩余顺序重新编号。
+ * 正文与历史共用的脚注保留，只去掉历史一侧的回链。直接修改 tokens，返回被删脚注定义的源码行号范围。
+ */
+export function pruneFootnotes(tokens) {
+  const start = tokens.findIndex((t) => t.type === 'footnote_block_open');
+  if (start < 0) return [];
+  const end = tokens.findIndex((t, k) => k > start && t.type === 'footnote_block_close');
+  const items = [];
+  for (let k = start + 1; k < end; k++) {
+    if (tokens[k].type !== 'footnote_open') continue;
+    let j = k;
+    while (tokens[j].type !== 'footnote_close') j++;
+    items.push({ id: tokens[k].meta.id, start: k, end: j + 1 });
+    k = j;
+  }
+  const refsIn = (from, to) => tokens.slice(from, to).flatMap((t) => (t.children || []).filter((c) => c.type === 'footnote_ref'));
+  const refs = refsIn(0, start);
+  const live = new Set(refs.map((r) => r.meta.id));
+  // 保留的脚注内部还可能引用其他脚注
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const it of items) {
+      if (!live.has(it.id)) continue;
+      for (const r of refsIn(it.start, it.end)) if (!live.has(r.meta.id)) { live.add(r.meta.id); changed = true; }
+    }
+  }
+  const kept = items.filter((it) => live.has(it.id));
+  const allRefs = [...refs, ...kept.flatMap((it) => refsIn(it.start, it.end))];
+  if (kept.length === items.length && allRefs.length === tokens.slice(start, end).filter((t) => t.type === 'footnote_anchor').length) return [];
+  // 编号：脚注按保留顺序，回链按各脚注剩余引用的顺序
+  const newId = new Map(kept.map((it, i) => [it.id, i]));
+  const subIds = new Map();
+  for (const r of allRefs) {
+    const list = subIds.get(r.meta.id) || [];
+    list.push(r.meta.subId || 0);
+    subIds.set(r.meta.id, list);
+  }
+  const subMap = (id, sub) => [...(subIds.get(id) || [])].sort((a, b) => a - b).indexOf(sub || 0);
+  const removedLines = items.filter((it) => !live.has(it.id)).map((it) => rangeLines(tokens, it)).filter(Boolean);
+  const out = [];
+  for (const it of kept) {
+    for (let k = it.start; k < it.end; k++) {
+      const t = tokens[k];
+      if (t.type === 'footnote_anchor') {
+        const n = subMap(t.meta.id, t.meta.subId);
+        if (n < 0) continue;
+        t.meta = { ...t.meta, id: newId.get(t.meta.id), subId: n };
+      } else if (t.type === 'footnote_open') t.meta = { ...t.meta, id: newId.get(t.meta.id) };
+      out.push(t);
+    }
+  }
+  for (const r of allRefs) r.meta = { ...r.meta, id: newId.get(r.meta.id), subId: subMap(r.meta.id, r.meta.subId) };
+  tokens.splice(start, end + 1 - start, ...(out.length ? [tokens[start], ...out, tokens[end]] : []));
+  return removedLines;
 }
 
 // 区间对应的源码行号范围 [lineStart, lineEnd)，用于字数统计与元数据提取
