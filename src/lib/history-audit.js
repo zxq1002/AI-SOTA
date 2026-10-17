@@ -18,22 +18,25 @@ function visibleHeadingLines(lines, hiddenLines) {
   }
   return out;
 }
-// 文首：之前没有可见章节；文末：之后没有可见章节；其余为文中
-function position([a, b], heads) {
-  if (!heads.some((n) => n < a)) return '文首';
-  if (!heads.some((n) => n >= b)) return '文末';
+// 文首：之前没有可见章节；文末：之后没有可见章节；其余为文中。全文没有其他可见章节时，按之前是否有正文区分文首与文末
+function position([a, b], heads, lines) {
+  const before = heads.some((n) => n < a);
+  const after = heads.some((n) => n >= b);
+  if (!before && !after) return lines.slice(0, a).some((l) => l.trim() && !/^#\s/.test(l)) ? '文末' : '文首';
+  if (!before) return '文首';
+  if (!after) return '文末';
   return '文中';
 }
 
-/** @param {{title:string, content:string}} doc */
+/** @param {{title:string, content:string, history?:object}} doc history 为识别规则（全局词表与单篇设置），缺省用内置规则 */
 export function auditHistory(doc) {
   const full = renderMarkdown(doc.content, { title: doc.title });
-  const r = renderMarkdown(doc.content, { title: doc.title, hideHistory: true, audit: true });
+  const r = renderMarkdown(doc.content, { title: doc.title, hideHistory: true, history: doc.history, audit: true });
   const lines = r.body.split('\n');
   const heads = visibleHeadingLines(lines, r.hiddenLines);
   const hidden = r.hiddenSections.map((title, i) => {
     const [a, b] = r.hiddenLines[i] || [0, 0];
-    return { title, from: a + 1, to: b, where: position([a, b], heads), preview: plainText(lines.slice(a, b).join(' ')).slice(0, 80) };
+    return { title, from: a + 1, to: b, where: position([a, b], heads, lines), preview: plainText(lines.slice(a, b).join(' ')).slice(0, 80) };
   });
   // 可疑项：可见目录中的标题、前 80 行内的短段落或引用以相关词开头
   const visibleHeads = r.toc.map((t) => t.text).filter((t) => SUSPECT.test(t));

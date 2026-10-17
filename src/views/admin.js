@@ -10,6 +10,7 @@ import { fmtWords } from './public.js';
 import { qrSvg } from '../lib/qr.js';
 import { PUSH_CHANNELS } from '../lib/pushplus.js';
 import { TOPIC_STATUS } from '../services/topics.js';
+import { BUILTIN_PREFIX_TERMS, BUILTIN_EXACT_TERMS, FRONT_TABLE } from '../lib/doc-history.js';
 
 const NAV = [
   ['reports', '/admin', '报告'],
@@ -21,14 +22,15 @@ const NAV = [
   ['briefings', '/admin/briefings', '科技资讯'],
   ['rules', '/admin/rules', '脱敏规则'],
   ['rescan', '/admin/rescan', '全量复查'],
+  ['history', '/admin/history', '更新历史识别'],
   ['tokens', '/admin/tokens', '发布令牌'],
   ['audit', '/admin/audit', '操作记录'],
   ['settings', '/admin/settings', '设置'],
 ];
 const NAV_GROUPS = [
   ['报告与发布', NAV.slice(0, 7)],
-  ['内容治理', NAV.slice(7, 9)],
-  ['系统管理', NAV.slice(9)],
+  ['内容治理', NAV.slice(7, 10)],
+  ['系统管理', NAV.slice(10)],
 ];
 
 const csrfField = (t) => html`<input type="hidden" name="_csrf" value="${t}">`;
@@ -447,6 +449,8 @@ export function reportAdminPage({ report, review, versions, groups = [], group =
     </div>
   </form>
 
+  ${historyPanel(report, csrf)}
+
   <form class="panel" method="post" action="/admin/reports/${report.id}/group">
     ${csrfField(csrf)}
     <h2>关联分组</h2>
@@ -469,6 +473,88 @@ export function reportAdminPage({ report, review, versions, groups = [], group =
     ${postForm(`/admin/reports/${report.id}/delete`, csrf, confirmBtn('删除报告', '再次点击确认删除', 'btn danger'))}
   </section>`;
   return adminLayout({ title: report.title, body, nav: 'reports', csrf, ...rest });
+}
+
+// ---------- 前台隐藏版本与更新历史 ----------
+const HISTORY_MODE = { auto: '按规则识别（默认）', keep: '整篇保留，不隐藏' };
+const HISTORY_MODE_SHORT = { auto: '按规则', keep: '整篇保留' };
+const listOf = (v) => { try { const x = typeof v === 'string' ? JSON.parse(v || '[]') : v; return Array.isArray(x) ? x : []; } catch { return []; } };
+const hiddenList = (items) => items.length
+  ? html`${items.map((t, i) => html`${i ? '、' : ''}“${t}”`)}`
+  : html`<span class="muted">无</span>`;
+
+function historyPanel(report, csrf) {
+  const hide = listOf(report.history_hide);
+  return html`<form class="panel" id="history" method="post" action="/admin/reports/${report.id}/history">
+    ${csrfField(csrf)}
+    <h2>前台隐藏版本与更新历史</h2>
+    <p class="desc">前台报告页默认隐藏正文中的更新历史、版本记录等章节；原文、Markdown 下载与版本对比不受影响。当前版本前台已隐藏：${hiddenList(listOf(report.cur_hidden_sections))}。
+      识别词表在 <a href="/admin/history">更新历史识别</a> 中维护；正文 front matter 写 <code class="inline">history: keep</code> 也可整篇保留。</p>
+    <div class="grid-2">
+      <div class="field"><label for="history-mode">本篇处理方式</label>
+        <select id="history-mode" name="mode">${Object.entries(HISTORY_MODE).map(([k, v]) => html`<option value="${k}" ${(report.history_mode || 'auto') === k ? raw('selected') : ''}>${v}</option>`)}</select></div>
+      <div class="field"><label for="history-hide">本篇补充隐藏的章节标题</label>
+        <textarea id="history-hide" name="hide" rows="3" placeholder="每行一个，例如：附录 D：评审意见处置">${hide.join('\n')}</textarea>
+        <span class="hint">编号可省略，按去掉编号后的标题匹配；只对本篇生效。选择“整篇保留”时不生效。</span></div>
+    </div>
+    <div class="form-actions"><button class="btn primary" type="submit">保存并重新生成</button></div>
+  </form>`;
+}
+
+export function historyPage({ rules, overview, test, csrf, ...rest }) {
+  const STATUS = { published: '已上架', unpublished: '已下架', draft: '未上架' };
+  const body = html`
+  <div class="page-head"><div><h1>更新历史识别</h1>
+    <p>前台报告页默认隐藏正文中的版本与更新历史，原文、Markdown 下载、内容协商与版本对比不变。识别的结构规则（标题章节、加粗伪标题、引用块、元信息表中的历史行、文首无标题历史表、指向已隐藏附录的指引句）固定在程序中；这里维护识别用的标题词。保存后立即按新规则重新生成全部报告的前台页面。</p></div></div>
+
+  <form class="panel" method="post" action="/admin/history">
+    ${csrfField(csrf)}
+    <h2>标题词</h2>
+    <p class="desc">每行一个词，按去掉编号（如“附录 B：”“9.”“一、”）后的标题匹配：标题等于该词，或以该词开头并后接分隔符、括号或“与 / 和 / 及”。不隐藏的词优先于一切隐藏规则；单篇报告还可在报告管理页整篇保留或补充本篇标题。</p>
+    <div class="grid-2">
+      <div class="field"><label for="hist-hide">补充隐藏的标题词</label>
+        <textarea id="hist-hide" name="hide" rows="6" placeholder="例如：勘误记录">${rules.hide.join('\n')}</textarea>
+        <span class="hint">在内置词之外补充；同样用于以“更新历史：”开头的加粗标签段落、引用块和两列元信息表中的历史行。</span></div>
+      <div class="field"><label for="hist-keep">不隐藏的标题词（例外）</label>
+        <textarea id="hist-keep" name="keep" rows="6" placeholder="例如：版本说明">${rules.keep.join('\n')}</textarea>
+        <span class="hint">用于纠正误判，包括内置词命中的标题；填写“${FRONT_TABLE}”可停用文首无标题历史表的识别。</span></div>
+    </div>
+    <details class="fold"><summary>内置词表（不可修改）</summary>
+      <p class="desc">以下列词开头即识别：${BUILTIN_PREFIX_TERMS.join('、')}。</p>
+      <p class="desc">整题为下列词才识别（运维正文常用，避免误判“变更记录与审计”等章节）：${BUILTIN_EXACT_TERMS.join('、')}；另识别“版本与更新 / 修订……”并列写法。</p>
+    </details>
+    <div class="form-actions"><button class="btn primary" type="submit">保存并重新生成</button></div>
+  </form>
+
+  <section class="panel" id="test">
+    <h2>识别测试</h2>
+    <p class="desc">粘贴一篇 Markdown，按当前全局词表查看会隐藏哪些内容，不保存。</p>
+    <form method="post" action="/admin/history/test#test">
+      ${csrfField(csrf)}
+      <textarea name="text" class="editor" style="min-height:140px" aria-label="测试 Markdown">${test ? test.text : ''}</textarea>
+      <div class="form-actions"><button class="btn" type="submit">测试</button></div>
+    </form>
+    ${test ? html`<div style="margin-top:16px">
+      ${test.audit.hidden.length ? html`<div class="tbl-wrap"><table class="tbl"><thead><tr><th>位置</th><th>隐藏内容</th><th>预览</th></tr></thead><tbody>
+        ${test.audit.hidden.map((h) => html`<tr><td class="nowrap">${h.where}<span class="sub">第 ${h.from}–${h.to} 行</span></td><td>${h.title}</td><td>${h.preview}</td></tr>`)}
+      </tbody></table></div>` : html`<p class="muted">不隐藏任何内容。</p>`}
+      ${test.audit.suspects.length ? html`<p class="desc" style="margin-top:12px">待复核（含相关词但未隐藏，多数是正文）：${test.audit.suspects.join('；')}</p>` : ''}
+    </div>` : ''}
+  </section>
+
+  <section class="panel">
+    <h2>各报告当前版本</h2>
+    <p class="desc">列出每篇报告当前版本在前台隐藏的内容；需要调整单篇时进入报告管理页。</p>
+    ${overview.length ? html`<div class="tbl-wrap"><table class="tbl"><thead><tr><th>报告</th><th>状态</th><th>本篇设置</th><th>前台隐藏</th><th></th></tr></thead><tbody>
+      ${overview.map((r) => html`<tr>
+        <td class="title-cell"><a href="/admin/reports/${r.id}">${r.title}</a>${r.visibility === 'private' ? html`<span class="sub">私密</span>` : ''}</td>
+        <td class="nowrap">${STATUS[r.status] || r.status}</td>
+        <td class="nowrap">${HISTORY_MODE_SHORT[r.history_mode] || r.history_mode}${r.history_hide.length ? html`<span class="sub">补充 ${r.history_hide.length} 项</span>` : ''}</td>
+        <td>${r.history_mode === 'keep' ? html`<span class="muted">不隐藏</span>` : hiddenList(r.hidden_sections)}</td>
+        <td><a class="btn sm" href="/admin/reports/${r.id}#history">设置</a></td></tr>`)}
+    </tbody></table></div>` : html`<p class="muted">暂无报告。</p>`}
+  </section>`;
+  return adminLayout({ title: '更新历史识别', body, nav: 'history', csrf, ...rest });
 }
 
 // ---------- 差异对比 ----------

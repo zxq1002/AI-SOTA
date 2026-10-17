@@ -1,5 +1,5 @@
 // 报告元数据提取：标题、版本号、日期、摘要、归并键
-import { withoutHistory } from './doc-history.js';
+import { withoutHistory, frontMatterKeepsHistory } from './doc-history.js';
 import { parseFrontMatter } from './front-matter.js';
 
 // 文件名末尾的版本后缀：-v1.4 / _v1_6_1 / v8 / _v1_3_final_contract_2_0_frozen
@@ -169,9 +169,9 @@ function toList(v) {
 
 /**
  * 从 Markdown 原文与文件名提取元数据
- * 支持可选 front matter：title / version / date / summary / tags / category / slug
+ * 支持可选 front matter：title / version / date / summary / tags / category / slug / history（keep 表示整篇保留更新历史）
  */
-export function extractMeta(rawMd, fileName = '') {
+export function extractMeta(rawMd, fileName = '', { history } = {}) {
   let fm = {};
   let body = String(rawMd || '');
   try {
@@ -182,7 +182,7 @@ export function extractMeta(rawMd, fileName = '') {
     // front matter 解析失败时按普通正文处理
   }
   // 版本号、日期与摘要优先从去掉更新历史章节后的正文提取：历史放在文首时，避免取到旧版本号、旧日期或历史条目
-  const visible = withoutHistory(body);
+  const visible = frontMatterKeepsHistory(fm) ? body : withoutHistory(body, history);
   const head = visible.split(/\r?\n/).slice(0, 60).join('\n');
   const fullHead = body.split(/\r?\n/).slice(0, 60).join('\n');
   const h1 = body.match(/^#\s+(.+?)\s*#*\s*$/m);

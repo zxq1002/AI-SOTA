@@ -1,17 +1,41 @@
 // 报告正文中的“版本与更新历史”章节识别：前台默认隐藏，原文、下载与后台不受影响。
-// 只按章节标题判断，位置不限（文首、文末或附录内的子章节均可）；
+// 按章节标题判断，位置不限（文首、文末或附录内的子章节均可）；
 // 标题须以历史类词语开头，“版本、供应链与审计”“讨论、审议与版本记录”等正文章节不受影响。
+// 结构判断（标题层级、伪标题、引用块、表格、指引句）写在代码里；词表可由后台补充（rules.hide / rules.keep），
+// 单篇报告可整体关闭（rules.mode = 'keep'）。
 import MarkdownIt from 'markdown-it';
 import footnote from 'markdown-it-footnote';
 
 // 文档历史专用词：以其开头，且后接结尾、分隔符或“与/和/及”并列时视为历史章节
-const HISTORY_PREFIX = /^(?:更新历史|更新记录|更新日志|版本历史|版本记录|版本修订记录|版本修订历史|版本演变|版本演进|版本沿革|修订历史|修订记录|文档历史|change\s*log|revision\s+history|version\s+history|document\s+history)(?:$|[\s（(：:、，,&/·—-]|与|和|及)/i;
+export const BUILTIN_PREFIX_TERMS = ['更新历史', '更新记录', '更新日志', '版本历史', '版本记录', '版本修订记录', '版本修订历史', '版本演变', '版本演进', '版本沿革',
+  '修订历史', '修订记录', '文档历史', 'Changelog', 'Change Log', 'Revision History', 'Version History', 'Document History'];
 // 运维领域也常用的词（变更记录、版本说明等）须整题即为该词（可带括注）才视为历史，避免误隐藏正文章节
-const HISTORY_EXACT = /^(?:版本|版本信息|版本说明|版本变更|历史版本|变更历史|变更记录|变更日志|release\s+notes|history)(?:\s*[（(][^）)]*[）)])?$/i;
+export const BUILTIN_EXACT_TERMS = ['版本', '版本信息', '版本说明', '版本变更', '历史版本', '变更历史', '变更记录', '变更日志', 'Release Notes', 'History'];
+const termRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s*');
+const HISTORY_PREFIX = new RegExp(`^(?:${BUILTIN_PREFIX_TERMS.map(termRe).join('|')})(?:$|[\\s（(：:、，,&/·—-]|与|和|及)`, 'i');
+const HISTORY_EXACT = new RegExp(`^(?:${BUILTIN_EXACT_TERMS.map(termRe).join('|')})(?:\\s*[（(][^）)]*[）)])?$`, 'i');
 // “版本与更新历史”“版本及修订记录”等并列写法
 const VERSION_PAIR = /^版本\s*(?:与|和|及|&|\/)\s*(?:更新|修订)/;
 // 章节编号：附录 B：、第 3 章、9.、A.3、一、、(1) 等；字母与汉字数字须后接分隔符，避免吃掉英文标题首字母
 const NUMBERING = /^(?:附录\s*(?:[A-Za-z]|\d+|[一二三四五六七八九十]+)?|第\s*[一二三四五六七八九十百\d]+\s*[章节部分篇]|[A-Za-z](?:\.\d+)*(?=[\s、.．:：)）·・｜|])|\d+(?:\.\d+)*|[一二三四五六七八九十]+(?=[、.．:：\s])|[(（]\s*[\w一二三四五六七八九十]+\s*[)）])\s*[、.．:：)）\-—·・｜|]*\s*/;
+
+// 规则：内置词表之外的补充词（hide）与例外词（keep），均按“去编号后的标题等于该词，或以该词开头并后接分隔符”匹配
+export const DEFAULT_RULES = Object.freeze({ hide: [], keep: [], mode: 'auto' });
+const squash = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+const TERM_FOLLOW = /^(?:[（(：:、，,&/·・—\-|｜]|与|和|及)/;
+export function normalizeTitle(text) {
+  let t = String(text || '').replace(/[*_`#]/g, '').trim();
+  const stripped = t.replace(NUMBERING, '').trim();
+  // 编号剥离后为空说明标题本身就是“附录”之类，按原文判断
+  if (stripped) t = stripped;
+  return t.replace(/[：:]\s*$/, '').trim();
+}
+function matchTerm(title, term) {
+  const a = squash(title);
+  const b = squash(normalizeTitle(term));
+  return !!b && (a === b || (a.startsWith(b) && TERM_FOLLOW.test(a.slice(b.length))));
+}
+const anyTerm = (title, terms = []) => terms.some((term) => matchTerm(title, term));
 
 function inlineText(token) {
   if (!token) return '';
@@ -21,40 +45,40 @@ function inlineText(token) {
   return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
-export function isHistoryTitle(text) {
-  let t = String(text || '').replace(/[*_`#]/g, '').trim();
-  const stripped = t.replace(NUMBERING, '').trim();
-  // 编号剥离后为空说明标题本身就是“附录”之类，按原文判断
-  if (stripped) t = stripped;
-  t = t.replace(/[：:]\s*$/, '').trim();
-  return HISTORY_PREFIX.test(t) || HISTORY_EXACT.test(t) || VERSION_PAIR.test(t);
+export function isHistoryTitle(text, rules = DEFAULT_RULES) {
+  const t = normalizeTitle(text);
+  if (anyTerm(t, rules.keep)) return false;
+  return HISTORY_PREFIX.test(t) || HISTORY_EXACT.test(t) || VERSION_PAIR.test(t) || anyTerm(t, rules.hide);
 }
 
 // 段落伪标题：整段加粗（**更新历史**）或以冒号结尾的短行（更新历史：）
-function isPseudoHeading(inline) {
+function isPseudoHeading(inline, rules) {
   if (!inline || !inline.children) return false;
   const kids = inline.children.filter((c) => !(c.type === 'text' && !c.content.trim()));
   const bold = kids.length >= 3 && kids[0].type === 'strong_open' && kids.at(-1).type === 'strong_close'
     || kids.length >= 4 && kids[0].type === 'strong_open' && kids.at(-2).type === 'strong_close' && /^[：:]$/.test(kids.at(-1).content.trim());
   const text = inlineText(inline);
   const colon = /[：:]$/.test(text) && [...text].length <= 16;
-  return (bold || colon) && isHistoryTitle(text);
+  return (bold || colon) && isHistoryTitle(text, rules);
 }
 
-// 行内标签（“更新历史：…”）只认文档历史专用词，变更记录、版本等运维常用词不在此列
-function isHistoryLabel(text) {
+// 行内标签（“更新历史：…”）只认文档历史专用词与后台补充词，变更记录、版本等运维常用词不在此列
+function isHistoryLabel(text, rules) {
   const m = String(text || '').match(/^([^：:\n]{1,24})[：:]/);
-  return !!m && HISTORY_PREFIX.test(m[1].replace(/[*_`]/g, '').trim().replace(NUMBERING, '').trim() + '：');
+  if (!m) return false;
+  const t = normalizeTitle(m[1]);
+  if (anyTerm(t, rules.keep)) return false;
+  return HISTORY_PREFIX.test(t + '：') || anyTerm(t, rules.hide);
 }
 // 以加粗历史标签开头的段落：**更新历史**：v1.1 …
-function isBoldLabelParagraph(inline) {
+function isBoldLabelParagraph(inline, rules) {
   const kids = (inline?.children || []).filter((c) => !(c.type === 'text' && !c.content));
   if (kids[0]?.type !== 'strong_open') return false;
   const close = kids.findIndex((c) => c.type === 'strong_close');
   if (close < 0) return false;
   const label = kids.slice(1, close).map((c) => c.content).join('');
   const after = kids.slice(close + 1).map((c) => c.content).join('');
-  return isHistoryLabel(/^[：:]/.test(label.trim().slice(-1)) ? label : label + after.trimStart().slice(0, 1));
+  return isHistoryLabel(/^[：:]/.test(label.trim().slice(-1)) ? label : label + after.trimStart().slice(0, 1), rules);
 }
 
 // 段落伪标题（如单独一行的 **更新历史**），其后紧跟的表格、列表或引用一并视为历史
@@ -77,12 +101,15 @@ function blockEnd(tokens, i) {
  * 区间为顶层块或表格中的整行，删除后结构仍平衡；脚注定义由插件移到末尾，不受影响。
  * 删除后正文不剩任何内容时，先收窄为只隐藏标题直属内容（应对文首历史与正文标题层级混用），
  * 仍不剩内容（整篇就是更新历史）则返回空数组、保留全文。
+ * @param {object} [rules] { hide, keep, mode }：mode 为 'keep' 时整篇不隐藏
  */
-export function findHistoryRanges(tokens) {
-  return scan(tokens, false) || scan(tokens, true) || [];
+export function findHistoryRanges(tokens, rules = DEFAULT_RULES) {
+  const r = { ...DEFAULT_RULES, ...(rules || {}) };
+  if (r.mode === 'keep') return [];
+  return scan(tokens, false, r) || scan(tokens, true, r) || [];
 }
 
-function scan(tokens, narrow) {
+function scan(tokens, narrow, rules) {
   const isTail = (t) => t.type === 'footnote_block_open';
   const heads = tokens.filter((t) => t.type === 'heading_open' && t.level === 0);
   const h1Count = heads.filter((t) => t.tag === 'h1').length;
@@ -92,7 +119,7 @@ function scan(tokens, narrow) {
     const t = tokens[i];
     if (isTail(t)) break;
     if (t.level !== 0) { i++; continue; }
-    if (t.type === 'heading_open' && isHistoryTitle(inlineText(tokens[i + 1]))) {
+    if (t.type === 'heading_open' && isHistoryTitle(inlineText(tokens[i + 1]), rules)) {
       let level = Number(t.tag[1]);
       // 唯一的 h1 不是章节层级（正文从 h2 起），按 h2 计算章节边界
       if (level === 1 && h1Count < 2) level = 2;
@@ -102,7 +129,7 @@ function scan(tokens, narrow) {
       i = j;
       continue;
     }
-    if (t.type === 'paragraph_open' && isPseudoHeading(tokens[i + 1])) {
+    if (t.type === 'paragraph_open' && isPseudoHeading(tokens[i + 1], rules)) {
       const next = i + 3;
       if (tokens[next] && tokens[next].level === 0 && PSEUDO_FOLLOW.has(tokens[next].type)) {
         const end = blockEnd(tokens, next);
@@ -113,22 +140,22 @@ function scan(tokens, narrow) {
     }
     // 引用块形式的文首历史：> 更新历史：v1.1 …
     if (t.type === 'blockquote_open' && tokens[i + 1]?.type === 'paragraph_open'
-      && (isHistoryLabel(inlineText(tokens[i + 2])) || isBoldLabelParagraph(tokens[i + 2]))) {
+      && (isHistoryLabel(inlineText(tokens[i + 2]), rules) || isBoldLabelParagraph(tokens[i + 2], rules))) {
       const end = blockEnd(tokens, i);
       ranges.push({ start: i, end, title: label(tokens[i + 2]), id: null });
       i = end;
       continue;
     }
     // 自成一段的加粗历史标签：**更新历史**：v1.1 …
-    if (t.type === 'paragraph_open' && isBoldLabelParagraph(tokens[i + 1])) {
+    if (t.type === 'paragraph_open' && isBoldLabelParagraph(tokens[i + 1], rules)) {
       ranges.push({ start: i, end: i + 3, title: label(tokens[i + 1]), id: null });
       i += 3;
       continue;
     }
     // 文首无标题的版本历史表：位于第一个章节标题之前，表头首列为“版本”且含“日期”列，各行首格均为版本号
-    if (t.type === 'table_open' && beforeFirstSection(tokens, i) && isVersionHistoryTable(tokens, i)) {
+    if (t.type === 'table_open' && beforeFirstSection(tokens, i) && isVersionHistoryTable(tokens, i) && !anyTerm(FRONT_TABLE, rules.keep)) {
       const end = blockEnd(tokens, i);
-      ranges.push({ start: i, end, title: '文首版本历史表', id: null });
+      ranges.push({ start: i, end, title: FRONT_TABLE, id: null });
       i = end;
       continue;
     }
@@ -144,7 +171,7 @@ function scan(tokens, narrow) {
         body++;
         const cell = tokens[k + 2];
         if (columns === 2 && tokens[k + 1]?.type === 'td_open' && cell?.type === 'inline'
-          && !cell.children?.some((c) => c.type === 'link_open') && isHistoryLabel(inlineText(cell).replace(/[*_]/g, '') + '：')) {
+          && !cell.children?.some((c) => c.type === 'link_open') && isHistoryLabel(inlineText(cell).replace(/[*_]/g, '') + '：', rules)) {
           rows.push({ start: k, end: blockEnd(tokens, k), title: inlineText(cell), id: null });
         }
       }
@@ -204,6 +231,8 @@ export function removeLines(source, lineRanges) {
   return lines.filter((_, n) => !lineRanges.some(([a, b]) => n >= a && n < b)).join('\n');
 }
 
+// 无标题的文首历史表在提示与例外词中使用的名称
+export const FRONT_TABLE = '文首版本历史表';
 const VERSION_HEAD = /^(?:版本|版本号|文档版本|version)$/i;
 const DATE_HEAD = /^(?:日期|时间|更新日期|发布日期|修订日期|date)$/i;
 const VERSION_CELL = /^v?\d+(?:\.\d+)*(?:\s*[\w.（()）-]*)?$/i;
@@ -228,11 +257,41 @@ function label(inline) {
   return inlineText(inline).split(/[：:]/)[0].trim();
 }
 
+// front matter 中 history: keep（或 false / 保留）表示作者要求整篇保留更新历史
+export function frontMatterKeepsHistory(data) {
+  const v = data?.history;
+  return v === false || (typeof v === 'string' && ['keep', 'false', 'show', '保留'].includes(v.trim().toLowerCase()));
+}
+
 let parser = null;
 /** 去掉历史章节后的 Markdown 正文（不含 front matter），供元数据提取使用 */
-export function withoutHistory(body) {
+export function withoutHistory(body, rules = DEFAULT_RULES) {
   parser ||= new MarkdownIt({ html: true }).use(footnote);
   const tokens = parser.parse(String(body || ''), {});
-  const lines = findHistoryRanges(tokens).map((r) => rangeLines(tokens, r)).filter(Boolean);
+  const lines = findHistoryRanges(tokens, rules).map((r) => rangeLines(tokens, r)).filter(Boolean);
   return removeLines(body, lines);
+}
+
+/**
+ * 整理后台录入的词表：每行一个，去空白与重复；单项 2–40 个字符，最多 100 项。
+ * @returns {{ terms: string[], errors: string[] }}
+ */
+export function parseTerms(input) {
+  const list = Array.isArray(input) ? input : String(input || '').split(/\r?\n/);
+  const terms = [];
+  const errors = [];
+  const seen = new Set();
+  for (const raw of list) {
+    const term = String(raw).replace(/\s+/g, ' ').trim();
+    if (!term) continue;
+    const len = [...term].length;
+    if (len < 2 || len > 40) { errors.push(`“${term.slice(0, 40)}”长度须为 2–40 个字符`); continue; }
+    if (!normalizeTitle(term)) { errors.push(`“${term}”去掉编号后为空`); continue; }
+    const key = squash(normalizeTitle(term));
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(term);
+  }
+  if (terms.length > 100) errors.push('最多 100 项');
+  return { terms: terms.slice(0, 100), errors };
 }

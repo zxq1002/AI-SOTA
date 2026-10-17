@@ -510,3 +510,53 @@ test('报告前台默认隐藏版本与更新历史章节，原文下载与管�
   assert.match(admin, /读者视图已隐藏版本与更新历史章节：“更新历史”、“附录 B：更新历史”/);
   assert.ok(!admin.includes('文首历史条目'), '管理员看到的正文与读者一致');
 });
+
+test('后台维护更新历史识别词表与单篇设置，保存后立即重新生成前台页面', async () => {
+  const content = '# 词表示例\n\n这是词表示例的正文，用于验证后台规则保存后的重新生成。\n\n## 附录 A：勘误记录\n\n- 勘误条目\n\n## 附录 B：更新历史\n\n- 历史条目\n';
+  assert.equal((await api('POST', '/api/v1/publish', { filename: '词表示例-v1.0.md', content, category: 'external' })).json().published, true);
+  const slug = encodeURIComponent('词表示例');
+  const id = db.get("SELECT id FROM reports WHERE slug = '词表示例'").id;
+  const page = async () => (await app.inject(`/r/${slug}`)).body;
+  assert.ok((await page()).includes('勘误条目') && !(await page()).includes('历史条目'));
+  assert.deepEqual(JSON.parse(db.get('SELECT v.hidden_sections AS h FROM versions v JOIN reports r ON r.current_version_id = v.id WHERE r.id = :id', { id }).h), ['附录 B：更新历史']);
+
+  // 未登录与缺少 CSRF 均不能修改
+  assert.equal((await app.inject({ method: 'GET', url: '/admin/history' })).statusCode, 302);
+  assert.notEqual((await app.inject({ method: 'POST', url: '/admin/history', cookies: { rs_sess: adminCookie }, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'hide=勘误记录' })).statusCode, 303);
+  assert.equal(JSON.parse(db.getMeta('history_rules') || '{"hide":[]}').hide.length, 0);
+
+  // 全局补充词与例外词
+  const saved = await adminPost('/admin/history', { hide: '勘误记录', keep: '' });
+  assert.equal(saved.statusCode, 303);
+  assert.ok(!(await page()).includes('勘误条目'), '补充词保存后立即生效');
+  const overview = (await adminGet('/admin/history')).body;
+  assert.match(overview, /<a href="\/admin\/reports\/\d+">词表示例<\/a>/);
+  assert.match(overview, /“附录 A：勘误记录”、“附录 B：更新历史”/);
+  assert.match(overview, /<textarea id="hist-hide" name="hide" rows="6" placeholder="例如：勘误记录">勘误记录<\/textarea>/);
+  assert.equal((await adminPost('/admin/history', { hide: '勘误记录', keep: '更新历史' })).statusCode, 303);
+  assert.ok((await page()).includes('历史条目'), '例外词优先于内置词');
+  // 输入不合法时不保存
+  await adminPost('/admin/history', { hide: '一', keep: '' });
+  assert.deepEqual(JSON.parse(db.getMeta('history_rules')), { hide: ['勘误记录'], keep: ['更新历史'] });
+  assert.equal((await adminPost('/admin/history', { hide: '', keep: '' })).statusCode, 303);
+
+  // 识别测试不保存
+  const tested = (await adminPost('/admin/history/test', { text: '# 测\n\n正文内容。\n\n## 更新历史\n\n- 条目\n' })).body;
+  assert.match(tested, /文末<span class="sub">第 5–7 行<\/span><\/td><td>更新历史<\/td>/);
+
+  // 单篇：补充隐藏与整篇保留
+  assert.equal((await adminPost(`/admin/reports/${id}/history`, { mode: 'auto', hide: '勘误记录' })).statusCode, 303);
+  assert.ok(!(await page()).includes('勘误条目') && !(await page()).includes('历史条目'));
+  const adminPage = (await adminGet(`/admin/reports/${id}`)).body;
+  assert.match(adminPage, /当前版本前台已隐藏：“附录 A：勘误记录”、“附录 B：更新历史”/);
+  assert.match((await adminGet(`/r/${slug}`)).body, /读者视图已隐藏版本与更新历史章节：“附录 A：勘误记录”、“附录 B：更新历史”/);
+  assert.equal((await adminPost(`/admin/reports/${id}/history`, { mode: 'keep', hide: '' })).statusCode, 303);
+  assert.ok((await page()).includes('勘误条目') && (await page()).includes('历史条目'), '整篇保留');
+  assert.ok(!(await adminGet(`/r/${slug}`)).body.includes('读者视图已隐藏'));
+  await adminPost(`/admin/reports/${id}/history`, { mode: 'invalid', hide: '' });
+  assert.equal(db.get('SELECT history_mode FROM reports WHERE id = :id', { id }).history_mode, 'keep', '无效方式不保存');
+  // 新版本沿用单篇设置
+  assert.equal((await api('POST', '/api/v1/publish', { filename: '词表示例-v1.1.md', content: content + '\n补充。\n' })).json().status, 'updated');
+  assert.ok((await page()).includes('历史条目'));
+  assert.ok(db.get("SELECT COUNT(*) AS n FROM audit WHERE action IN ('history.rules', 'report.history')").n >= 4, '变更留痕');
+});

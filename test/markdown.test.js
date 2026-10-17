@@ -158,3 +158,26 @@ test('hideHistory 识别文首无标题版本历史表、中点分隔的附录�
   const kept = renderMarkdown('# T\n\n> 文档版本演进见附录 B。\n\n## 正文\n\n内容。\n\n## 附录 B：参考\n\n参考。\n', { title: 'T', hideHistory: true });
   assert.deepEqual(kept.hiddenSections, []);
 });
+
+test('识别规则可由后台补充与例外：补充词、例外词优先、单篇整篇保留与 front matter', () => {
+  const doc = '# T\n\n| 版本 | 日期 | 说明 |\n|---|---|---|\n| v1.0 | 2026-10-01 | 历史表条目 |\n\n## 1. 正文\n\n内容。\n\n## 附录 D：勘误记录\n\n勘误条目。\n\n## 附录 E：更新历史\n\n历史条目。\n\n> **评审纪要**：纪要条目\n';
+  const base = renderMarkdown(doc, { title: 'T', hideHistory: true });
+  assert.deepEqual(base.hiddenSections, ['文首版本历史表', '附录 E：更新历史']);
+  const custom = renderMarkdown(doc, { title: 'T', hideHistory: true, history: { hide: ['勘误记录', '评审纪要'], keep: ['更新历史', '文首版本历史表'] } });
+  assert.deepEqual(custom.hiddenSections, ['附录 D：勘误记录', '评审纪要']);
+  assert.ok(custom.html.includes('历史条目') && custom.html.includes('历史表条目'), '例外词优先于内置词与结构规则');
+  assert.ok(!custom.html.includes('勘误条目') && !custom.html.includes('纪要条目'));
+  // 补充词按“等于或以该词开头并后接分隔符”匹配，编号可写可不写
+  assert.deepEqual(renderMarkdown('# T\n\n## 勘误记录表\n\n保留。\n\n## 3. 勘误记录（v1）\n\n隐藏。\n', { title: 'T', hideHistory: true, history: { hide: ['附录 X：勘误记录'] } }).hiddenSections, ['3. 勘误记录（v1）']);
+  assert.deepEqual(renderMarkdown(doc, { title: 'T', hideHistory: true, history: { mode: 'keep' } }).hiddenSections, []);
+  const front = renderMarkdown('---\nhistory: keep\n---\n' + doc, { title: 'T', hideHistory: true });
+  assert.deepEqual(front.hiddenSections, [], 'front matter history: keep 整篇保留');
+});
+
+test('后台词表输入校验', async () => {
+  const { parseTerms } = await import('../src/lib/doc-history.js');
+  assert.deepEqual(parseTerms('勘误记录\n\n 勘误记录 \n附录 B：勘误记录\nChange  Notes'), { terms: ['勘误记录', 'Change Notes'], errors: [] });
+  assert.match(parseTerms('一').errors[0], /2–40/);
+  assert.match(parseTerms('x'.repeat(41)).errors[0], /2–40/);
+  assert.match(parseTerms(Array.from({ length: 101 }, (_, i) => `词条${i}`).join('\n')).errors[0], /最多 100 项/);
+});

@@ -7,6 +7,7 @@ import { BUILTIN_RULES } from '../lib/rules-builtin.js';
 import { compileRules, scan, applyDecisions, summarize, validatePattern, ACTIONS } from '../lib/scanner.js';
 import { extractMeta, slugify, suggestTags } from '../lib/meta.js';
 import { renderMarkdown, RENDER_REV } from '../lib/markdown.js';
+import { parseTerms } from '../lib/doc-history.js';
 import { sha256, hashPassword, newToken } from '../lib/auth.js';
 import { setCategories, categories, getCategory, normCategory, fallbackCategory, KEY_RE } from '../lib/categories.js';
 import { isIconKey, DEFAULT_ICON } from '../views/cat-icons.js';
@@ -514,7 +515,7 @@ export function createStore(db, { localConfig = {} } = {}) {
 
   // ---------- 报告查询 ----------
   const REPORT_COLS = `r.*, v.seq AS cur_seq, v.label AS cur_label, v.doc_date AS cur_doc_date, v.words AS cur_words,
-    v.created_at AS cur_created_at, v.source_sha256 AS cur_source_sha256,
+    v.created_at AS cur_created_at, v.source_sha256 AS cur_source_sha256, v.hidden_sections AS cur_hidden_sections,
     (SELECT COUNT(*) FROM versions x WHERE x.report_id = r.id) AS version_count`;
 
   function getReport(id) {
@@ -727,16 +728,76 @@ export function createStore(db, { localConfig = {} } = {}) {
       WHERE v.report_id = :id AND (v.public_visible = 1 OR v.id = r.current_version_id) ORDER BY v.seq DESC`, { id: Number(reportId) });
   }
 
+  // ---------- 前台隐藏版本与更新历史 ----------
+  // 全局词表存于 meta：hide 为补充隐藏的标题词，keep 为例外词（不隐藏）；单篇设置存于 reports
+  function historyRules() {
+    try {
+      const v = JSON.parse(db.getMeta('history_rules') || '{}');
+      return { hide: Array.isArray(v.hide) ? v.hide : [], keep: Array.isArray(v.keep) ? v.keep : [] };
+    } catch {
+      return { hide: [], keep: [] };
+    }
+  }
+  function reportHistoryHide(report) {
+    try { const v = JSON.parse(report?.history_hide || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
+  }
+  // 某篇报告的识别规则：全局词表加本篇补充隐藏的标题；report 为空时只用全局词表（待审预览、议题结果）
+  function historyOptions(report) {
+    const g = historyRules();
+    return { hide: [...g.hide, ...reportHistoryHide(report)], keep: g.keep, mode: report?.history_mode || 'auto' };
+  }
+  // 存储的 HTML 供前台阅读：按识别规则隐藏版本与更新历史章节，原文 content 保持不变
+  function renderForReader(content, report) {
+    return renderMarkdown(content, { title: report.title, hideHistory: true, history: historyOptions(report) });
+  }
+  // 标记需重渲染的版本并立即重渲染；reportId 为空时为全部报告
+  function rerenderReports(reportId = null) {
+    if (reportId == null) db.run('UPDATE versions SET render_rev = 0');
+    else db.run('UPDATE versions SET render_rev = 0 WHERE report_id = :id', { id: Number(reportId) });
+    return rerenderStale();
+  }
+  function termsOrFail(input, what) {
+    const { terms, errors } = parseTerms(input);
+    if (errors.length) throw new UserError(`${what}：${errors.slice(0, 3).join('；')}`);
+    return terms;
+  }
+  function saveHistoryRules({ hide, keep }, actor) {
+    const rules = { hide: termsOrFail(hide, '补充隐藏的标题词'), keep: termsOrFail(keep, '不隐藏的标题词') };
+    db.setMeta('history_rules', JSON.stringify(rules));
+    const n = rerenderReports();
+    audit(actor, 'history.rules', '', { hide: rules.hide.length, keep: rules.keep.length, rerendered: n });
+    return { ...rules, rerendered: n };
+  }
+  function setReportHistory(id, { mode, hide }, actor) {
+    const r = getReport(id);
+    if (!r) throw new UserError('报告不存在', 404);
+    if (!['auto', 'keep'].includes(mode)) throw new UserError('隐藏方式无效');
+    const terms = termsOrFail(hide, '本篇补充隐藏的章节标题');
+    db.run('UPDATE reports SET history_mode = :mode, history_hide = :hide, updated_at = :t WHERE id = :id', {
+      mode, hide: JSON.stringify(terms), t: now(), id: r.id,
+    });
+    const n = rerenderReports(r.id);
+    audit(actor, 'report.history', r.slug, { mode, hide: terms.length, rerendered: n });
+    return { mode, hide: terms, rerendered: n };
+  }
+  // 后台核对：各报告当前版本在前台隐藏的章节
+  function historyOverview() {
+    return db.all(`SELECT r.id, r.slug, r.title, r.status, r.visibility, r.history_mode, r.history_hide, v.hidden_sections
+      FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id ORDER BY r.updated_at DESC`)
+      .map((row) => ({ ...row, history_hide: reportHistoryHide(row), hidden_sections: parseList(row.hidden_sections) }));
+  }
+  const parseList = (v) => { try { const x = JSON.parse(v || '[]'); return Array.isArray(x) ? x : []; } catch { return []; } };
+
   function insertVersion(report, { content, label, docDate, sourceName, sourceSha, redactions, scanSummary, note, actor }) {
-    // 存储的 HTML 供前台阅读：隐藏版本与更新历史章节，原文 content 保持不变
-    const r = renderMarkdown(content, { title: report.title, hideHistory: true });
+    const r = renderForReader(content, report);
     const seq = (db.get('SELECT MAX(seq) AS m FROM versions WHERE report_id = :id', { id: report.id }).m || 0) + 1;
     const t = now();
     const vid = Number(db.run(`INSERT INTO versions(report_id, seq, label, doc_date, content, html, toc, render_rev, words,
-        source_name, source_sha256, content_sha256, redactions, scan_summary, note, public_visible, created_at, created_by)
+        source_name, source_sha256, content_sha256, redactions, scan_summary, note, public_visible, created_at, created_by, hidden_sections)
       VALUES(:rid, :seq, :label, :docDate, :content, :html, :toc, :rev, :words, :sourceName, :sourceSha, :contentSha,
-        :redactions, :scanSummary, :note, 0, :t, :actor)`, {
+        :redactions, :scanSummary, :note, 0, :t, :actor, :hidden)`, {
       rid: report.id, seq, label: label || null, docDate: docDate || null, content, html: r.html, toc: JSON.stringify(r.toc),
+      hidden: JSON.stringify(r.hiddenSections),
       rev: RENDER_REV, words: r.words, sourceName: sourceName || null, sourceSha: sourceSha || null, contentSha: sha256(content),
       redactions: redactions || 0, scanSummary: JSON.stringify(scanSummary || {}), note: note || null, t, actor: actor || null,
     }).lastInsertRowid);
@@ -861,7 +922,7 @@ export function createStore(db, { localConfig = {} } = {}) {
     const text = String(raw || '').replace(/^﻿/, '').replace(/\r\n/g, '\n');
     if (!text.trim()) throw new UserError(`${sourceName || '内容'} 为空`);
     if (text.includes('\u0000')) throw new UserError(`${sourceName || '内容'} 不是文本文件`);
-    const m = extractMeta(text, sourceName || '');
+    const m = extractMeta(text, sourceName || '', { history: historyRules() });
     let target = null;
     if (overrides.target && overrides.target !== 'new') target = getReport(overrides.target);
     else if (overrides.target !== 'new') {
@@ -1112,11 +1173,12 @@ export function createStore(db, { localConfig = {} } = {}) {
 
   // ---------- 维护 ----------
   function rerenderStale() {
-    const rows = db.all(`SELECT v.id, v.content, r.title FROM versions v JOIN reports r ON r.id = v.report_id WHERE v.render_rev < :rev`, { rev: RENDER_REV });
+    const rows = db.all(`SELECT v.id, v.content, r.title, r.history_mode, r.history_hide FROM versions v JOIN reports r ON r.id = v.report_id
+      WHERE v.render_rev < :rev`, { rev: RENDER_REV });
     for (const row of rows) {
-      const r = renderMarkdown(row.content, { title: row.title, hideHistory: true });
-      db.run('UPDATE versions SET html = :html, toc = :toc, words = :words, render_rev = :rev WHERE id = :id', {
-        html: r.html, toc: JSON.stringify(r.toc), words: r.words, rev: RENDER_REV, id: row.id,
+      const r = renderForReader(row.content, row);
+      db.run('UPDATE versions SET html = :html, toc = :toc, words = :words, hidden_sections = :hidden, render_rev = :rev WHERE id = :id', {
+        html: r.html, toc: JSON.stringify(r.toc), words: r.words, hidden: JSON.stringify(r.hiddenSections), rev: RENDER_REV, id: row.id,
       });
     }
     return rows.length;
@@ -1163,7 +1225,8 @@ export function createStore(db, { localConfig = {} } = {}) {
     createDraft, getDraft, listDrafts, updateDraftContent, deleteDraft, commitDraft,
     rescanAll, applyRescan, autoTagReports,
     listTokens, createToken, deleteToken, verifyToken,
-    rerenderStale, purgeExpiredDrafts, backup, deleteBackup, pruneBackups, backupStatus, backupIfDue, backupPolicy, saveBackupPolicy, listBackupFiles,
+    rerenderStale, historyRules, historyOptions, saveHistoryRules, setReportHistory, historyOverview,
+    purgeExpiredDrafts, backup, deleteBackup, pruneBackups, backupStatus, backupIfDue, backupPolicy, saveBackupPolicy, listBackupFiles,
     listCategories, saveCategory, deleteCategory,
     listGroups, getGroup, groupMembers, groupCandidates, saveGroup, deleteGroup, setReportGroup, reorderGroup, setGroupPrimary, pickPrimary,
   };

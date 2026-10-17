@@ -42,9 +42,13 @@ try {
     store.audit('cli', 'logout.all', '', { revokedSessions: n });
     console.log(`${n} 个会话已失效`);
   } else if (cmd === 'history-check') {
-    const rows = db.all(`SELECT r.title, r.status, r.visibility, v.content FROM reports r JOIN versions v ON v.id = r.current_version_id ORDER BY r.id`);
+    // 与前台一致：使用后台维护的词表与各报告的单篇设置
+    const rows = db.all(`SELECT r.title, r.status, r.visibility, r.history_mode, r.history_hide, v.content FROM reports r JOIN versions v ON v.id = r.current_version_id ORDER BY r.id`);
     const STATUS = { published: '已上架', unpublished: '已下架', draft: '未上架' };
-    console.log(formatAudit(rows.map((r) => ({ title: r.title, content: r.content, note: [STATUS[r.status] || r.status, r.visibility === 'private' ? '私密' : ''].filter(Boolean).join('·') }))));
+    console.log(formatAudit(rows.map((r) => ({
+      title: r.title, content: r.content, history: store.historyOptions(r),
+      note: [STATUS[r.status] || r.status, r.visibility === 'private' ? '私密' : '', r.history_mode === 'keep' ? '本篇整篇保留' : ''].filter(Boolean).join('·'),
+    }))));
   } else if (cmd === 'rerender') {
     db.run('UPDATE versions SET render_rev = 0');
     console.log(`已重渲染 ${store.rerenderStale()} 个版本`);

@@ -7,7 +7,7 @@ import sanitizeHtml from 'sanitize-html';
 import { parseFrontMatter } from './front-matter.js';
 import { esc } from './html.js';
 import { plainText, countWords } from './meta.js';
-import { findHistoryRanges, rangeLines, removeLines } from './doc-history.js';
+import { findHistoryRanges, rangeLines, removeLines, frontMatterKeepsHistory } from './doc-history.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
 export const RENDER_REV = 8;
@@ -185,14 +185,16 @@ function normTitle(s) {
 /**
  * 渲染 Markdown
  * @param {string} source 脱敏后的 Markdown
- * @param {object} opts { title, removeImages, hideHistory } 简报模式移除所有图像，报告默认行为保持；
- *   hideHistory 去掉“版本与更新历史”章节（前台阅读用），目录与字数随之排除
+ * @param {object} opts { title, removeImages, hideHistory, history } 简报模式移除所有图像，报告默认行为保持；
+ *   hideHistory 去掉“版本与更新历史”章节（前台阅读用），目录与字数随之排除；
+ *   history 为识别规则 { hide, keep, mode }（后台补充词、例外词与单篇设置），front matter 的 history: keep 同样整篇保留
  * @returns {{ html: string, toc: Array<{level:number,id:string,text:string}>, words: number, diagrams: number, hiddenSections: string[] }}
  */
 export function renderMarkdown(source, opts = {}) {
   let body = String(source || '');
+  let front = {};
   try {
-    body = parseFrontMatter(body).content;
+    ({ data: front, content: body } = parseFrontMatter(body));
   } catch {
     // 保留原文
   }
@@ -213,7 +215,9 @@ export function renderMarkdown(source, opts = {}) {
   const hiddenSections = [];
   let hiddenLines = [];
   if (opts.hideHistory) {
-    const ranges = findHistoryRanges(tokens);
+    const rules = { ...(opts.history || {}) };
+    if (frontMatterKeepsHistory(front)) rules.mode = 'keep';
+    const ranges = findHistoryRanges(tokens, rules);
     hiddenLines = ranges.map((r) => rangeLines(tokens, r));
     visible = removeLines(body, hiddenLines.filter(Boolean));
     for (const r of ranges.reverse()) {
@@ -245,9 +249,4 @@ export function renderMarkdown(source, opts = {}) {
   const html = sanitizeHtml(rendered, sanitize);
   const diagrams = (html.match(/class="mermaid-src"/g) || []).length;
   return { html, toc, words: countWords(visible), diagrams, hiddenSections, ...(opts.audit ? { body, hiddenLines } : {}) };
-}
-
-/** 前台隐藏的版本与更新历史章节标题，供后台提示使用（不渲染 HTML） */
-export function hiddenHistorySections(source, opts = {}) {
-  return renderMarkdown(source, { ...opts, hideHistory: true }).hiddenSections;
 }
