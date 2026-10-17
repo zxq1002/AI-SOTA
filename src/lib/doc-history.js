@@ -5,13 +5,13 @@ import MarkdownIt from 'markdown-it';
 import footnote from 'markdown-it-footnote';
 
 // 文档历史专用词：以其开头，且后接结尾、分隔符或“与/和/及”并列时视为历史章节
-const HISTORY_PREFIX = /^(?:更新历史|更新记录|更新日志|版本历史|版本记录|版本演变|版本演进|版本沿革|修订历史|修订记录|文档历史|change\s*log|revision\s+history|version\s+history|document\s+history)(?:$|[\s（(：:、，,&/·—-]|与|和|及)/i;
+const HISTORY_PREFIX = /^(?:更新历史|更新记录|更新日志|版本历史|版本记录|版本修订记录|版本修订历史|版本演变|版本演进|版本沿革|修订历史|修订记录|文档历史|change\s*log|revision\s+history|version\s+history|document\s+history)(?:$|[\s（(：:、，,&/·—-]|与|和|及)/i;
 // 运维领域也常用的词（变更记录、版本说明等）须整题即为该词（可带括注）才视为历史，避免误隐藏正文章节
 const HISTORY_EXACT = /^(?:版本|版本信息|版本说明|版本变更|历史版本|变更历史|变更记录|变更日志|release\s+notes|history)(?:\s*[（(][^）)]*[）)])?$/i;
 // “版本与更新历史”“版本及修订记录”等并列写法
 const VERSION_PAIR = /^版本\s*(?:与|和|及|&|\/)\s*(?:更新|修订)/;
 // 章节编号：附录 B：、第 3 章、9.、A.3、一、、(1) 等；字母与汉字数字须后接分隔符，避免吃掉英文标题首字母
-const NUMBERING = /^(?:附录\s*(?:[A-Za-z]|\d+|[一二三四五六七八九十]+)?|第\s*[一二三四五六七八九十百\d]+\s*[章节部分篇]|[A-Za-z](?:\.\d+)*(?=[\s、.．:：)）])|\d+(?:\.\d+)*|[一二三四五六七八九十]+(?=[、.．:：\s])|[(（]\s*[\w一二三四五六七八九十]+\s*[)）])\s*[、.．:：)）\-—]*\s*/;
+const NUMBERING = /^(?:附录\s*(?:[A-Za-z]|\d+|[一二三四五六七八九十]+)?|第\s*[一二三四五六七八九十百\d]+\s*[章节部分篇]|[A-Za-z](?:\.\d+)*(?=[\s、.．:：)）·・｜|])|\d+(?:\.\d+)*|[一二三四五六七八九十]+(?=[、.．:：\s])|[(（]\s*[\w一二三四五六七八九十]+\s*[)）])\s*[、.．:：)）\-—·・｜|]*\s*/;
 
 function inlineText(token) {
   if (!token) return '';
@@ -125,6 +125,13 @@ function scan(tokens, narrow) {
       i += 3;
       continue;
     }
+    // 文首无标题的版本历史表：位于第一个章节标题之前，表头首列为“版本”且含“日期”列，各行首格均为版本号
+    if (t.type === 'table_open' && beforeFirstSection(tokens, i) && isVersionHistoryTable(tokens, i)) {
+      const end = blockEnd(tokens, i);
+      ranges.push({ start: i, end, title: '文首版本历史表', id: null });
+      i = end;
+      continue;
+    }
     // 两列元信息表中的历史行：| 更新历史 | v1.1 …；v1.2 … |，表格其他行保留；索引表、链接单元格不处理
     if (t.type === 'table_open') {
       const end = blockEnd(tokens, i);
@@ -148,6 +155,7 @@ function scan(tokens, narrow) {
     i++;
   }
   if (!ranges.length) return [];
+  pointerRanges(tokens, ranges);
   // 删除后至少要留下一个非标题的内容块，否则保留全文
   const hidden = new Set();
   for (const r of ranges) for (let k = r.start; k < r.end; k++) hidden.add(k);
@@ -155,6 +163,28 @@ function scan(tokens, narrow) {
     && !['heading_open', 'heading_close', 'hr'].includes(tok.type) && tok.nesting !== -1
     && !(tokens[k - 1] && tokens[k - 1].type === 'heading_open'));
   return rest ? ranges : null;
+}
+
+// 只用于说明“版本历史见附录 X”的短段落或引用：附录 X 已隐藏时一并隐藏，避免读者找不到被指向的内容
+function pointerRanges(tokens, ranges) {
+  const hiddenLabels = ranges.map((r) => (String(r.title).replace(/\s+/g, '').match(/^(附录[A-Za-z0-9一二三四五六七八九十]+|第[一二三四五六七八九十百\d]+[章节]|[\d一二三四五六七八九十]+(?=[、.．]))/) || [])[1]).filter(Boolean);
+  if (!hiddenLabels.length) return;
+  const extra = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.level !== 0 || ranges.some((r) => i >= r.start && i < r.end)) continue;
+    const quote = t.type === 'blockquote_open';
+    if (!(quote || t.type === 'paragraph_open')) continue;
+    const end = quote ? blockEnd(tokens, i) : i + 3;
+    const inlines = tokens.slice(i, end).filter((x) => x.type === 'inline');
+    if (inlines.length !== 1) continue;
+    const text = inlineText(inlines[0]).replace(/[*_]/g, '').replace(/\s+/g, '');
+    if ([...text].length > 80 || !/(版本|修订|更新|变更)/.test(text)) continue;
+    const m = text.match(/见(附录[A-Za-z0-9一二三四五六七八九十]+|第[一二三四五六七八九十百\d]+[章节])/);
+    if (m && hiddenLabels.includes(m[1])) extra.push({ start: i, end, title: '指向已隐藏章节的说明', id: null, pointer: true });
+  }
+  ranges.push(...extra);
+  ranges.sort((a, b) => a.start - b.start);
 }
 
 // 区间对应的源码行号范围 [lineStart, lineEnd)，用于字数统计与元数据提取
@@ -172,6 +202,26 @@ export function removeLines(source, lineRanges) {
   if (!lineRanges.length) return source;
   const lines = String(source).split('\n');
   return lines.filter((_, n) => !lineRanges.some(([a, b]) => n >= a && n < b)).join('\n');
+}
+
+const VERSION_HEAD = /^(?:版本|版本号|文档版本|version)$/i;
+const DATE_HEAD = /^(?:日期|时间|更新日期|发布日期|修订日期|date)$/i;
+const VERSION_CELL = /^v?\d+(?:\.\d+)*(?:\s*[\w.（()）-]*)?$/i;
+function isVersionHistoryTable(tokens, i) {
+  const end = blockEnd(tokens, i);
+  const heads = [];
+  const firsts = [];
+  for (let k = i; k < end; k++) {
+    if (tokens[k].type === 'th_open') heads.push(inlineText(tokens[k + 1]).replace(/[*_]/g, '').trim());
+    if (tokens[k].type === 'tr_open' && tokens[k + 1]?.type === 'td_open') firsts.push(inlineText(tokens[k + 2]).replace(/[*_`]/g, '').trim());
+  }
+  return heads.length >= 2 && VERSION_HEAD.test(heads[0]) && heads.some((h) => DATE_HEAD.test(h))
+    && firsts.length >= 1 && firsts.every((c) => VERSION_CELL.test(c));
+}
+// 第一个章节标题之前：之前至多有一个一级标题（报告标题，渲染时可能已去掉）
+function beforeFirstSection(tokens, i) {
+  const heads = tokens.slice(0, i).filter((x) => x.type === 'heading_open' && x.level === 0);
+  return heads.length === 0 || (heads.length === 1 && heads[0].tag === 'h1' && tokens.slice(i).some((x) => x.type === 'heading_open' && x.level === 0 && x.tag === 'h1') === false);
 }
 
 function label(inline) {

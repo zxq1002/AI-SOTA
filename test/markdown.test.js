@@ -137,3 +137,24 @@ test('hideHistory 兼容文首的引用块、加粗标签段落与元信息表�
   const keep = '# T\n\n> 变更记录：所有变更须审批。\n\n**变更记录**：须保存一年。\n\n> 注意：更新历史见附录。\n\n| 文档 | 内容 | 读者 |\n|---|---|---|\n| [更新历史](CHANGELOG.md) | 变更 | 所有人 |\n\n| 项目 | 内容 |\n|---|---|\n| 变更记录 | 保存一年 |\n';
   assert.deepEqual(renderMarkdown(keep, { title: 'T', hideHistory: true }).hiddenSections, []);
 });
+
+test('hideHistory 识别文首无标题版本历史表、中点分隔的附录标题及指向它的说明', () => {
+  // 线上《联合分析数据契约与治理规范》等报告的写法：元信息之后、第一个章节之前直接放历史表
+  const front = '# T\n\n文档版本：v1.3 final\n更新日期：2026-09-20\n\n| 版本 | 日期 | 更新概要 |\n| --- | --- | --- |\n| v1.0 | 2026-09-20 | 历史甲 |\n| v1.3 final | 2026-09-20 | 历史乙 |\n\n---\n\n## 1. 定位\n\n| 版本 | 日期 | 主要变化 |\n|---|---|---|\n| v1.28 | 2023-08-15 | 正文中的软件版本对比 |\n';
+  const r = renderMarkdown(front, { title: 'T', hideHistory: true });
+  assert.deepEqual(r.hiddenSections, ['文首版本历史表']);
+  assert.ok(!/历史[甲乙]/.test(r.html));
+  assert.ok(r.html.includes('文档版本：v1.3 final') && r.html.includes('正文中的软件版本对比'), '元信息与正文表格保留');
+  // 首格不是版本号的表格不当作历史表
+  const notHistory = renderMarkdown('# T\n\n| 版本 | 日期 | 说明 |\n|---|---|---|\n| 社区版 | 2026-01-01 | 功能对比 |\n\n## 正文\n\n内容。\n', { title: 'T', hideHistory: true });
+  assert.deepEqual(notHistory.hiddenSections, []);
+  // 线上《全局限流》报告的写法：文首指引句 + “附录 A · 版本修订记录与审查处置”
+  const pointer = '# T\n\n> 版本 v3.4 ｜ 2026-09-30\n\n---\n\n> 文档版本演进与历次外部审查的逐条处置，见**附录 A**。\n\n---\n\n## 一、范围\n\n正文。\n\n## 附录 A · 版本修订记录与审查处置\n\n历史丙。\n';
+  const p = renderMarkdown(pointer, { title: 'T', hideHistory: true });
+  assert.deepEqual(p.hiddenSections, ['指向已隐藏章节的说明', '附录 A · 版本修订记录与审查处置']);
+  assert.ok(!p.html.includes('历史丙') && !p.html.includes('逐条处置'));
+  assert.ok(p.html.includes('版本 v3.4'), '文首元信息保留');
+  // 被指向的附录未隐藏时，说明句保留
+  const kept = renderMarkdown('# T\n\n> 文档版本演进见附录 B。\n\n## 正文\n\n内容。\n\n## 附录 B：参考\n\n参考。\n', { title: 'T', hideHistory: true });
+  assert.deepEqual(kept.hiddenSections, []);
+});
