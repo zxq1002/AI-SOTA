@@ -7,7 +7,7 @@ import sanitizeHtml from 'sanitize-html';
 import { parseFrontMatter } from './front-matter.js';
 import { esc } from './html.js';
 import { plainText, countWords } from './meta.js';
-import { findHistoryRanges, rangeLines, removeLines, frontMatterKeepsHistory, pruneFootnotes } from './doc-history.js';
+import { applyHistory, removeLines, frontMatterKeepsHistory } from './doc-history.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
 export const RENDER_REV = 8;
@@ -217,18 +217,11 @@ export function renderMarkdown(source, opts = {}) {
   if (opts.hideHistory) {
     const rules = { ...(opts.history || {}) };
     if (frontMatterKeepsHistory(front)) rules.mode = 'keep';
-    const ranges = findHistoryRanges(tokens, rules);
-    hiddenLines = ranges.map((r) => rangeLines(tokens, r));
-    visible = removeLines(body, hiddenLines.filter(Boolean));
-    for (const r of ranges.reverse()) {
-      hiddenSections.unshift(plainText(r.title));
-      tokens.splice(r.start, r.end - r.start);
-    }
-    // 只被隐藏章节引用的脚注一并去掉，字数同步扣除
-    if (ranges.length) {
-      const footnoteLines = pruneFootnotes(tokens);
-      if (footnoteLines.length) visible = removeLines(body, [...hiddenLines.filter(Boolean), ...footnoteLines]);
-    }
+    // 与元数据提取共用：去掉历史区间与只被其引用的脚注，字数按剩余正文计算
+    const res = applyHistory(tokens, rules);
+    hiddenLines = res.hiddenLines;
+    hiddenSections.push(...res.titles.map((t) => plainText(t)));
+    visible = removeLines(body, res.removedLines);
   }
 
   // 目录：收集 h1–h3；若正文存在多个 h1，则 h1 作为一级，否则从 h2 开始

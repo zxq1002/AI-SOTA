@@ -212,3 +212,15 @@ test('隐藏章节后清理只被其引用的脚注，共用脚注保留并重�
   // 未隐藏任何章节时脚注不变
   assert.ok(renderMarkdown('# T\n\n正文[^x]。\n\n[^x]: 注。\n', { title: 'T', hideHistory: true }).html.includes('<li id="fn1" class="footnote-item">'));
 });
+
+test('指引句只认纯历史导航描述：逗号连接的混合正文保留', () => {
+  const render = (p) => renderMarkdown(`# T\n\n正文段落。\n\n> ${p}\n\n## 附录 A：更新历史\n\n- 条目\n`, { title: 'T', hideHistory: true });
+  for (const p of ['升级前必须停机备份数据库，本次版本修订记录见附录 A。', '部署须先备份，详见附录 A。', '变更窗口与版本记录见附录 A。']) {
+    const r = render(p);
+    assert.deepEqual(r.hiddenSections, ['附录 A：更新历史'], p);
+    assert.ok(r.html.includes(p.slice(0, 6)), p);
+  }
+  for (const p of ['文档版本演进与历次外部审查的逐条处置，见**附录 A**。', '本次版本修订记录见附录 A。', '版本修订记录详见附录 A。', '更新历史请见附录 A。']) {
+    assert.deepEqual(render(p).hiddenSections, ['指向已隐藏章节的说明', '附录 A：更新历史'], p);
+  }
+});

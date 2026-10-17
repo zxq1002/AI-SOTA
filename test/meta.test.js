@@ -61,3 +61,16 @@ test('更新历史放在文首时，版本号、日期与摘要取自正文而�
   assert.equal(onlyHistory.label, null);
   assert.equal(onlyHistory.docDate, null);
 });
+
+test('元数据不取只被隐藏章节引用的脚注，与前台渲染一致', () => {
+  const raw = '# 脚注报告\n\n这是当前技术方案的完整正文，包含最新结论与实施建议。\n\n## 更新历史\n\n旧版说明[^old]。\n\n[^old]: 版本 v1.0，日期：2026-01-01，旧版修订详情，仅属更新历史。\n';
+  const m = extractMeta(raw, '脚注报告-v2.0.md');
+  assert.equal(m.label, 'v2.0');
+  assert.equal(m.docDate, null);
+  assert.match(m.summary, /^这是当前技术方案的完整正文/);
+  // 正文与历史共用的脚注保留，其中的版本与日期仍可识别
+  const shared = '# 共用脚注\n\n这是当前技术方案的完整正文[^meta]，包含最新结论与实施建议。\n\n## 更新历史\n\n旧版说明[^meta]。\n\n[^meta]: 版本 v3.1，日期：2026-10-01。\n';
+  const s = extractMeta(shared, '共用脚注.md');
+  assert.equal(s.label, 'v3.1');
+  assert.equal(s.docDate, '2026-10-01');
+});

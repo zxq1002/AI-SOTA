@@ -192,6 +192,14 @@ function scan(tokens, narrow, rules) {
   return rest ? ranges : null;
 }
 
+// 指引句“见附录 X”之前的部分：只允许历史导航描述词，且至少含一个版本历史类词组
+const POINTER_WORDS = /^(?:(?:本文档|本文|本报告|文档|全文|本次|各版本|历次|外部|内部)|(?:版本|修订|更新|变更)(?:演进|演变|历史|记录|沿革|说明|过程|明细)?|(?:审查|评审|审议|复审)(?:意见|记录|过程)?|(?:逐条)?处置(?:结论|记录|情况)?|讨论过程|的|与|和|及|以及|、)+$/;
+const POINTER_CORE = /(?:版本|修订|更新|变更)(?:演进|演变|历史|记录|沿革|说明|过程|明细)|版本修订/;
+function isPointerLead(lead) {
+  const t = lead.replace(/[，,：:（(]+$/, '').replace(/(?:请|详|参)$/, '').replace(/[，,：:]+$/, '');
+  return !!t && POINTER_WORDS.test(t) && POINTER_CORE.test(t);
+}
+
 // 只用于说明“版本历史见附录 X”的短段落或引用：附录 X 已隐藏时一并隐藏，避免读者找不到被指向的内容
 function pointerRanges(tokens, ranges) {
   const hiddenLabels = ranges.map((r) => (String(r.title).replace(/\s+/g, '').match(/^(附录[A-Za-z0-9一二三四五六七八九十]+|第[一二三四五六七八九十百\d]+[章节]|[\d一二三四五六七八九十]+(?=[、.．]))/) || [])[1]).filter(Boolean);
@@ -207,9 +215,10 @@ function pointerRanges(tokens, ranges) {
     if (inlines.length !== 1) continue;
     const text = inlineText(inlines[0]).replace(/[*_]/g, '').replace(/\s+/g, '');
     if ([...text].length > 80 || !/(版本|修订|更新|变更)/.test(text)) continue;
-    // 整段只能是一个以“见附录 X”结尾的分句；含其他句子（如“升级前必须停机备份；版本修订记录见附录 A。”）时保留整段
+    // 整段须是纯历史导航：以“见附录 X”结尾，前面只由版本历史、审查处置等描述词组成；
+    // 夹带实施要求等实质内容（如“升级前必须停机备份数据库，本次版本修订记录见附录 A。”）时保留整段
     const m = text.match(/见(附录[A-Za-z0-9一二三四五六七八九十]+|第[一二三四五六七八九十百\d]+[章节])[。.]?$/);
-    if (!m || /[。；;！!？?]/.test(text.slice(0, m.index))) continue;
+    if (!m || !isPointerLead(text.slice(0, m.index))) continue;
     if (m && hiddenLabels.includes(m[1])) extra.push({ start: i, end, title: '指向已隐藏章节的说明', id: null, pointer: true });
   }
   ranges.push(...extra);
@@ -322,13 +331,24 @@ export function frontMatterKeepsHistory(data) {
   return v === false || (typeof v === 'string' && ['keep', 'false', 'show', '保留'].includes(v.trim().toLowerCase()));
 }
 
+/**
+ * 在词元序列上执行隐藏：去掉历史区间与只被其引用的脚注。渲染与元数据提取共用，保证两者看到同一份可见正文。
+ * @returns {{ titles: string[], hiddenLines: Array<[number,number]|null>, removedLines: Array<[number,number]> }}
+ */
+export function applyHistory(tokens, rules = DEFAULT_RULES) {
+  const ranges = findHistoryRanges(tokens, rules);
+  const hiddenLines = ranges.map((r) => rangeLines(tokens, r));
+  for (const r of [...ranges].reverse()) tokens.splice(r.start, r.end - r.start);
+  const footnoteLines = ranges.length ? pruneFootnotes(tokens) : [];
+  return { titles: ranges.map((r) => r.title), hiddenLines, removedLines: [...hiddenLines.filter(Boolean), ...footnoteLines] };
+}
+
 let parser = null;
-/** 去掉历史章节后的 Markdown 正文（不含 front matter），供元数据提取使用 */
+/** 去掉历史章节及其专属脚注后的 Markdown 正文（不含 front matter），供元数据提取使用 */
 export function withoutHistory(body, rules = DEFAULT_RULES) {
   parser ||= new MarkdownIt({ html: true }).use(footnote);
   const tokens = parser.parse(String(body || ''), {});
-  const lines = findHistoryRanges(tokens, rules).map((r) => rangeLines(tokens, r)).filter(Boolean);
-  return removeLines(body, lines);
+  return removeLines(body, applyHistory(tokens, rules).removedLines);
 }
 
 /**

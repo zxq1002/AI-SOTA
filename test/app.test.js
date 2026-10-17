@@ -575,3 +575,12 @@ test('上传新版本时按目标报告的单篇设置提取版本号、日期�
   assert.match(db.get('SELECT summary FROM reports WHERE id = :id', { id }).summary, /^这是规则示例第二版的正文摘要/);
   assert.ok(!(await app.inject(`/r/${encodeURIComponent('规则示例')}`)).body.includes('旧修订说明'));
 });
+
+test('上传时被隐藏章节专属脚注中的版本与日期不进入版本记录', async () => {
+  const raw = '# 脚注报告\n\n这是当前技术方案的完整正文，包含最新结论与实施建议。\n\n## 更新历史\n\n旧版说明[^old]。\n\n[^old]: 版本 v1.0，日期：2026-01-01，旧版修订详情，仅属更新历史。\n';
+  assert.equal((await api('POST', '/api/v1/publish', { filename: '脚注报告-v2.0.md', content: raw, category: 'external' })).json().published, true);
+  const v = db.get("SELECT v.label, v.doc_date FROM versions v JOIN reports r ON r.current_version_id = v.id WHERE r.slug = '脚注报告'");
+  assert.equal(v.label, 'v2.0');
+  assert.equal(v.doc_date, null);
+  assert.ok(!(await app.inject(`/r/${encodeURIComponent('脚注报告')}`)).body.includes('旧版修订详情'));
+});
