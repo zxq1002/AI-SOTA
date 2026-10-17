@@ -60,6 +60,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 | `./deploy/deploy.sh worker` | 查看讨论组执行器的服务状态与最近 60 行日志 |
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
 | `docker compose run --rm --no-deps app node src/tasks.js briefings-recover` | 停止应用、恢复备份并切换镜像标签到旧版本后执行：停用所有简报固定凭据与 OAuth 授权、撤销后台会话并暂停自动上架；保留客户端 ID。重新签发／授权后再启动应用，见[简报恢复步骤](tech-briefings.md#5-待审历史与恢复) |
+| `docker compose exec app node src/tasks.js history-check` | 在服务器部署目录执行（只读）：列出每篇报告当前版本在前台隐藏的版本与更新历史章节（位置、行号、内容预览），以及标题或文首短行含相关词但未隐藏的待复核项；覆盖私密与未上架报告。部署前可在本地仓库执行 `node scripts/check-history.mjs https://站点地址` 核对全部公开报告 |
 | `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
 
 ### 跨数据库迁移版本回滚与备份恢复

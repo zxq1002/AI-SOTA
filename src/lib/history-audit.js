@@ -1,0 +1,67 @@
+// 核对报告的“版本与更新历史”隐藏结果：列出每篇隐藏的章节及位置，以及标题含相关词但未隐藏的可疑项，供人工复核
+import { renderMarkdown } from './markdown.js';
+import { plainText } from './meta.js';
+
+const SUSPECT = /更新|版本|修订|变更|历史|沿革|演变|change\s*log|revision|history/i;
+
+// 可见章节标题所在行（跳过代码块、隐藏区间与首个一级标题即报告标题）
+function visibleHeadingLines(lines, hiddenLines) {
+  const out = [];
+  let fence = false;
+  let first = true;
+  for (const [n, line] of lines.entries()) {
+    if (/^\s*(```|~~~)/.test(line)) { fence = !fence; continue; }
+    if (fence || !/^#{1,6}\s/.test(line)) continue;
+    if (first && /^#\s/.test(line)) { first = false; continue; }
+    first = false;
+    if (!hiddenLines.some((x) => x && n >= x[0] && n < x[1])) out.push(n);
+  }
+  return out;
+}
+// 文首：之前没有可见章节；文末：之后没有可见章节；其余为文中
+function position([a, b], heads) {
+  if (!heads.some((n) => n < a)) return '文首';
+  if (!heads.some((n) => n >= b)) return '文末';
+  return '文中';
+}
+
+/** @param {{title:string, content:string}} doc */
+export function auditHistory(doc) {
+  const full = renderMarkdown(doc.content, { title: doc.title });
+  const r = renderMarkdown(doc.content, { title: doc.title, hideHistory: true, audit: true });
+  const lines = r.body.split('\n');
+  const heads = visibleHeadingLines(lines, r.hiddenLines);
+  const hidden = r.hiddenSections.map((title, i) => {
+    const [a, b] = r.hiddenLines[i] || [0, 0];
+    return { title, from: a + 1, to: b, where: position([a, b], heads), preview: plainText(lines.slice(a, b).join(' ')).slice(0, 80) };
+  });
+  // 可疑项：可见目录中的标题、前 80 行内的短段落或引用以相关词开头
+  const visibleHeads = r.toc.map((t) => t.text).filter((t) => SUSPECT.test(t));
+  const hiddenSet = new Set(r.hiddenSections);
+  const leading = [];
+  for (const [n, line] of lines.slice(0, 80).entries()) {
+    const t = plainText(line.replace(/^\s*(?:>\s*)+/, '').replace(/^\|/, '')).trim();
+    // 元信息表中的“版本 | v1.4”“更新日期 | …”属于正常表头信息，不列入
+    if (/^(?:版本|版本号|文档版本|更新日期|更新时间)\s*\|/.test(t)) continue;
+    if (t && !/^#/.test(line.trim()) && /^(?:更新|版本|修订|变更|历史)/.test(t) && !r.hiddenLines.some((x) => x && n >= x[0] && n < x[1])) leading.push(`${n + 1}: ${t.slice(0, 60)}`);
+  }
+  return { hidden, suspects: [...visibleHeads.filter((t) => !hiddenSet.has(t)), ...leading], words: [full.words, r.words] };
+}
+
+/** 文本报告：每篇一段，末尾汇总 */
+export function formatAudit(items) {
+  const out = [];
+  let hiddenDocs = 0;
+  let suspectDocs = 0;
+  for (const it of items) {
+    const a = auditHistory(it);
+    if (a.hidden.length) hiddenDocs++;
+    if (a.suspects.length) suspectDocs++;
+    out.push(`■ ${it.title}${it.note ? `（${it.note}）` : ''}  字数 ${a.words[0]} → ${a.words[1]}`);
+    if (!a.hidden.length) out.push('  隐藏：无');
+    for (const h of a.hidden) out.push(`  隐藏：[${h.where} 第 ${h.from}–${h.to} 行] ${h.title}｜${h.preview}`);
+    for (const s of a.suspects) out.push(`  待复核（未隐藏）：${s}`);
+  }
+  out.push('', `共 ${items.length} 篇；有隐藏章节 ${hiddenDocs} 篇；含待复核项 ${suspectDocs} 篇。待复核项只是标题或文首短行含“更新/版本/修订/变更/历史”等词，多数是正文，需人工确认。`);
+  return out.join('\n');
+}

@@ -211,9 +211,11 @@ export function renderMarkdown(source, opts = {}) {
   // 前台阅读：去掉版本与更新历史章节，位置不限；整篇都是历史时保留全文
   let visible = body;
   const hiddenSections = [];
+  let hiddenLines = [];
   if (opts.hideHistory) {
     const ranges = findHistoryRanges(tokens);
-    visible = removeLines(body, ranges.map((r) => rangeLines(tokens, r)).filter(Boolean));
+    hiddenLines = ranges.map((r) => rangeLines(tokens, r));
+    visible = removeLines(body, hiddenLines.filter(Boolean));
     for (const r of ranges.reverse()) {
       hiddenSections.unshift(plainText(r.title));
       tokens.splice(r.start, r.end - r.start);
@@ -242,7 +244,7 @@ export function renderMarkdown(source, opts = {}) {
   } : SANITIZE;
   const html = sanitizeHtml(rendered, sanitize);
   const diagrams = (html.match(/class="mermaid-src"/g) || []).length;
-  return { html, toc, words: countWords(visible), diagrams, hiddenSections };
+  return { html, toc, words: countWords(visible), diagrams, hiddenSections, ...(opts.audit ? { body, hiddenLines } : {}) };
 }
 
 /** 前台隐藏的版本与更新历史章节标题，供后台提示使用（不渲染 HTML） */
