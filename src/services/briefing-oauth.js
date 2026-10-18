@@ -191,6 +191,52 @@ export function createBriefingOAuth(
       return next;
     });
   }
+  // 待确认回调：注册窗口开启期间，因回调未登记被拒的地址留存 24 小时，供管理员核对后一键信任。
+  // 只在管理员开启的 15 分钟窗口内记录（窗口外请求在此之前已被拒绝），条数受限，信任须经 TOTP。
+  const CANDIDATE_KEY = 'briefing_oauth_callback_candidates';
+  const CANDIDATE_TTL = 24 * 3600000;
+  const CANDIDATE_MAX = 20;
+  function readCandidates() {
+    try {
+      const list = JSON.parse(db.getMeta(CANDIDATE_KEY) || '[]');
+      return Array.isArray(list) ? list.filter((c) => c && typeof c.uri === 'string' && Number.isFinite(c.lastSeen)) : [];
+    } catch {
+      return [];
+    }
+  }
+  function callbackCandidates() {
+    const trusted = trustedRedirects().uris;
+    return readCandidates()
+      .filter((c) => c.lastSeen > now() - CANDIDATE_TTL && !trusted.includes(c.uri))
+      .sort((a, b) => b.lastSeen - a.lastSeen);
+  }
+  function saveCandidates(list) {
+    db.setMeta(CANDIDATE_KEY, JSON.stringify(list.sort((a, b) => b.lastSeen - a.lastSeen).slice(0, CANDIDATE_MAX)));
+  }
+  function recordCandidates(uris, clientName) {
+    const name = typeof clientName === 'string' ? clientName.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80) : '';
+    const list = callbackCandidates();
+    for (const uri of uris) {
+      const found = list.find((c) => c.uri === uri);
+      if (found) Object.assign(found, { lastSeen: now(), count: Math.min((found.count || 1) + 1, 9999), clientName: name || found.clientName });
+      else list.push({ uri, clientName: name, firstSeen: now(), lastSeen: now(), count: 1 });
+    }
+    saveCandidates(list);
+  }
+  function trustCandidate(uri, revision, actor = 'admin') {
+    requireEnabled();
+    if (!callbackCandidates().some((c) => c.uri === uri)) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
+    const next = setTrustedRedirects([...trustedRedirects().uris, uri], revision, actor);
+    saveCandidates(readCandidates().filter((c) => c.uri !== uri));
+    audit('briefing.oauth.callbacks.trust_candidate', '', { redirectUri: uri }, actor);
+    return next;
+  }
+  function dismissCandidate(uri, actor = 'admin') {
+    const list = readCandidates();
+    if (!list.some((c) => c.uri === uri)) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
+    saveCandidates(list.filter((c) => c.uri !== uri));
+    audit('briefing.oauth.callbacks.dismiss_candidate', '', { redirectUri: uri }, actor);
+  }
   function client(id) {
     string(id, 'client_id', 256);
     const row = db.get('SELECT * FROM briefing_oauth_clients WHERE client_id=:id', { id });
@@ -251,6 +297,16 @@ export function createBriefingOAuth(
       fail('invalid_client_metadata', 'Only code responses are supported');
     if (!Array.isArray(body.redirect_uris) || !body.redirect_uris.length || body.redirect_uris.length > 5)
       fail('invalid_client_metadata', 'Invalid redirect URIs');
+    // 格式合规但未登记的回调记为待确认，再按原规则拒绝；客户端在管理员信任后重试即可
+    const untrusted = body.redirect_uris.filter((uri) => {
+      try {
+        redirect(uri);
+      } catch {
+        return false;
+      }
+      return uri.length <= 2048 && !presetRedirect(uri) && !trustedRedirects().uris.includes(uri);
+    });
+    if (untrusted.length) recordCandidates([...new Set(untrusted)], body.client_name);
     const redirects = [...new Set(body.redirect_uris.map(requireTrustedRedirect))];
     const name =
       body.client_name === undefined ? '未提供名称的客户端' : string(body.client_name, 'client_name', 200).trim();
@@ -927,7 +983,7 @@ export function createBriefingOAuth(
         ...c,
         active_grants: grants.filter((g) => g.client_id === c.client_id && g.revoked_at === null && !g.expired).length,
       }));
-    return { trustedRedirects: trustedRedirects(), registration: registrationWindow(), clients, grants };
+    return { trustedRedirects: trustedRedirects(), callbackCandidates: callbackCandidates(), registration: registrationWindow(), clients, grants };
   }
   return {
     enabled,
@@ -950,6 +1006,9 @@ export function createBriefingOAuth(
     registrationWindow,
     trustedRedirects,
     setTrustedRedirects,
+    callbackCandidates,
+    trustCandidate,
+    dismissCandidate,
     revokeGrant,
     setClientEnabled,
     deleteClient,

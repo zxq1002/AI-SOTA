@@ -40,6 +40,21 @@
     syncSource();
   });
 
+  // 新增系列：选“自定义名称…”时才启用名称输入框
+  document.querySelectorAll('[data-briefing-name]').forEach(function (select) {
+    var box = select.form.querySelector('[data-briefing-custom-name]');
+    if (!box) return;
+    var input = box.querySelector('input');
+    function syncName() {
+      var custom = select.value === '__custom__';
+      box.hidden = !custom;
+      input.disabled = !custom;
+      input.required = custom;
+    }
+    select.addEventListener('change', syncName);
+    syncName();
+  });
+
   // 一份 OAuth 授权限定到同一来源，切换时清除其它来源的系列选择。
   document.querySelectorAll('[data-oauth-source]').forEach(function (select) {
     function syncSeries() {

@@ -217,6 +217,24 @@ export function registerBriefingOAuthAdmin(admin, {
       return connections(req, reply, error instanceof BriefingOAuthError ? error.message : '回调配置无法保存', error.status || 500);
     }
   });
+  // 待确认回调：信任须 TOTP（与手工保存回调一致），忽略只移出列表
+  admin.post('/admin/oauth/callbacks/candidates', { bodyLimit: 16384 }, (req, reply) => {
+    try {
+      const b = req.body || {};
+      if (typeof b.uri !== 'string' || b.uri.length > 2048) throw new BriefingOAuthError('invalid_request', '待确认回调无效，请刷新后重试');
+      if (b.action === 'trust') {
+        if (!totpSecret() || !checkTotp(b.code)) throw new BriefingOAuthError('access_denied', '请使用已配置验证器中的新 TOTP 验证码确认信任该回调。', 403);
+        if (typeof b.revision !== 'string' || !/^\d{1,10}$/.test(b.revision)) throw new BriefingOAuthError('invalid_request', '回调配置格式无效，请刷新后重试');
+        oauth.trustCandidate(b.uri, Number(b.revision), req.admin.user);
+      } else if (b.action === 'dismiss') {
+        oauth.dismissCandidate(b.uri, req.admin.user);
+      } else throw new BriefingOAuthError('invalid_request', '操作无效');
+      headers(reply);
+      return reply.code(303).redirect('/admin/oauth');
+    } catch (error) {
+      return connections(req, reply, error instanceof BriefingOAuthError ? error.message : '待确认回调无法处理', error.status || 500);
+    }
+  });
   admin.post('/admin/oauth/registration', (req, reply) => {
     if (req.body.action === 'open') oauth.openRegistration(req.admin.user);
     else if (req.body.action === 'close') oauth.closeRegistration(req.admin.user);

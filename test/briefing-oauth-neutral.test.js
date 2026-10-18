@@ -277,3 +277,69 @@ test('回调配置逐行校验并返回精准中文错误提示与行号', async
   assert.match(resReserved.body, /第 1 行.*不能包含 OAuth 响应参数（code）/);
 });
 
+
+test('注册窗口内被拒的未登记回调记为待确认，信任后可注册；窗口外、格式无效与内置回调不记录', (t) => {
+  const db = openDb(':memory:');
+  t.after(() => db.close());
+  let time = Date.parse('2026-10-13T01:00:00Z');
+  const oauth = createBriefingOAuth(db, { publicUrl: 'https://briefings.test', clock: () => time });
+  const reg = (uris, name = '自建 <Agent>') => () => oauth.register({ client_name: name, redirect_uris: uris, token_endpoint_auth_method: 'none' }, { ip: '127.0.0.1' });
+  // 窗口关闭时不记录
+  assert.throws(reg([callback]), hasError('temporarily_unavailable', 403));
+  assert.deepEqual(oauth.callbackCandidates(), []);
+  oauth.openRegistration();
+  assert.throws(reg([callback, 'http://insecure.test/cb', 'https://chatgpt.com/connector_platform_oauth_redirect']), hasError('invalid_redirect_uri'));
+  assert.throws(reg([callback]), hasError('invalid_redirect_uri'));
+  const list = oauth.callbackCandidates();
+  assert.equal(list.length, 1, '只记录格式合规、未登记且非内置的回调');
+  assert.deepEqual([list[0].uri, list[0].clientName, list[0].count], [callback, '自建 <Agent>', 2]);
+  assert.equal(oauth.listConnections().callbackCandidates.length, 1);
+  // 信任须匹配当前修订；成功后加入受信列表、移出待确认，重试注册成功
+  assert.throws(() => oauth.trustCandidate(callback, 5), hasError('invalid_request', 409));
+  assert.throws(() => oauth.trustCandidate(alternate, 0), hasError('invalid_request', 404));
+  oauth.trustCandidate(callback, 0, 'admin');
+  assert.deepEqual(oauth.trustedRedirects().uris, [callback]);
+  assert.deepEqual(oauth.callbackCandidates(), []);
+  assert.ok(reg([callback])().client_id);
+  // 忽略与 24 小时过期
+  assert.throws(reg([alternate]), hasError('invalid_redirect_uri'));
+  oauth.dismissCandidate(alternate, 'admin');
+  assert.deepEqual(oauth.callbackCandidates(), []);
+  assert.throws(reg([alternate]), hasError('invalid_redirect_uri'));
+  time += 24 * 3600000 + 1;
+  assert.deepEqual(oauth.callbackCandidates(), [], '超过 24 小时不再列出');
+  // 最多保留 20 条，名称去除控制字符并截断
+  oauth.openRegistration();
+  for (let n = 0; n < 25; n++) {
+    time += 1000;
+    try { oauth.register({ client_name: `c${n}\u0007${'x'.repeat(100)}`, redirect_uris: [`https://c${n}.example.test/cb`], token_endpoint_auth_method: 'none' }, { ip: `10.0.0.${n}` }); } catch { /* 预期被拒 */ }
+  }
+  const capped = oauth.callbackCandidates();
+  assert.equal(capped.length, 20);
+  assert.equal(capped[0].uri, 'https://c24.example.test/cb', '按最近被拒排序');
+  assert.ok(capped.every((c) => c.clientName.length <= 80 && !c.clientName.includes('\u0007')));
+});
+
+test('待确认回调的信任须登录、CSRF 与 TOTP，忽略无需验证码；页面转义客户端自报名称', async (t) => {
+  const f = await routes(t);
+  f.oauth.openRegistration();
+  assert.throws(() => f.oauth.register({ client_name: '<script>x</script>', redirect_uris: [callback], token_endpoint_auth_method: 'none' }, { ip: '127.0.0.1' }), hasError('invalid_redirect_uri'));
+  const post = (body, extra = {}) => f.app.inject({ method: 'POST', url: '/admin/oauth/callbacks/candidates', headers: { ...f.headers, ...extra }, payload: new URLSearchParams({ _csrf: 'csrf', action: 'trust', uri: callback, revision: '0', code: '123456', ...body }).toString() });
+  const page = (await f.app.inject({ url: '/admin/oauth', headers: f.headers })).body;
+  assert.match(page, /待确认回调（1）/);
+  assert.ok(page.includes('&lt;script&gt;x&lt;/script&gt;') && !page.includes('<script>x</script>'));
+  assert.equal((await post({}, { 'x-admin': '' })).statusCode, 401);
+  assert.equal((await post({ _csrf: 'wrong' })).statusCode, 403);
+  const bad = await post({ code: 'private-code' });
+  assert.equal(bad.statusCode, 403);
+  assert.ok(!bad.body.includes('private-code'));
+  assert.deepEqual(f.oauth.trustedRedirects().uris, []);
+  assert.equal((await post({})).statusCode, 303);
+  assert.deepEqual(f.oauth.trustedRedirects().uris, [callback]);
+  assert.match((await f.app.inject({ url: '/admin/oauth', headers: f.headers })).body, /暂无待确认回调/);
+  // 忽略
+  assert.throws(() => f.oauth.register({ client_name: 'other', redirect_uris: [alternate], token_endpoint_auth_method: 'none' }, { ip: '127.0.0.2' }), hasError('invalid_redirect_uri'));
+  assert.equal((await post({ action: 'dismiss', uri: alternate, code: '' })).statusCode, 303);
+  assert.deepEqual(f.oauth.callbackCandidates(), []);
+  assert.equal((await post({ action: 'other' })).statusCode, 400);
+});

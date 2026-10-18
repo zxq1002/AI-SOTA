@@ -75,6 +75,20 @@ export function briefingPage({ briefing, ...rest }) {
   return layout({ title: titleOf(briefing), description: v.summary, path: `/briefings/${encodeURIComponent(briefing.slug)}`, ogType: 'article', progress: true, body, nav: 'briefings', ...rest });
 }
 
+// 新增系列的名称：可选已有系列名称（同一任务接入不同来源时沿用），也可自定义；无已有系列时只显示输入框
+function feedNameFields(feeds) {
+  const used = new Map();
+  for (const f of feeds) {
+    const list = used.get(f.name) || [];
+    list.push(f.channel_name || f.channel_key);
+    used.set(f.name, list);
+  }
+  const names = [...used.keys()].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  const input = (label) => html`<div class="field" ${names.length ? raw('data-briefing-custom-name') : ''}><label for="feed-name">${label}</label><input id="feed-name" name="name" required maxlength="160" placeholder="例如：每日科技速览">${names.length ? html`<span class="hint">选择“自定义名称…”时填写。</span>` : ''}</div>`;
+  if (!names.length) return input('系列名称');
+  return html`<div class="field"><label for="feed-name-choice">系列名称</label><select id="feed-name-choice" name="name_choice" data-briefing-name><option value="__custom__">自定义名称…</option><optgroup label="已有系列名称">${names.map((n) => html`<option value="${n}">${n}（已用于：${used.get(n).join('、')}）</option>`)}</optgroup></select><span class="hint">同一来源下系列名称不能重复，可沿用其他来源已有的名称。</span></div>${input('自定义系列名称')}`;
+}
+
 function adminTabs(active) {
   return html`<nav class="briefing-admin-tabs" aria-label="简报管理"><a class="btn" href="/admin/briefings" ${active === 'list' ? raw('aria-current="page"') : ''}>简报</a><a class="btn" href="/admin/briefings/new" ${active === 'new' ? raw('aria-current="page"') : ''}>补录 Markdown</a><a class="btn" href="/admin/briefings/connections" ${active === 'connections' ? raw('aria-current="page"') : ''}>简报来源与推送设置</a><a class="btn" href="/admin/oauth">OAuth 授权管理</a></nav>`;
 }
@@ -150,7 +164,7 @@ export function briefingConnectionsPage({ feeds = [], channels = [], tokens = []
         </form>`)}</div>` : html`<p class="desc">尚无简报系列，请在下方添加第一个任务。</p>`}
       <details class="fold briefing-feed-create" ${feeds.length ? '' : raw('open')}><summary>新增简报系列</summary>
         <form method="post" action="/admin/briefings/feeds">${csrfField(csrf)}
-          <div class="grid-2"><div class="field"><label for="feed-channel">简报来源</label><select id="feed-channel" name="channel_key" data-briefing-source>${channels.map(c => html`<option value="${c.channel_key}">${c.name}</option>`)}<option value="__new__">新增来源…</option></select></div><div class="field" data-briefing-custom-source><label for="feed-source-name">新来源名称</label><input id="feed-source-name" name="channel_name" maxlength="80" placeholder="例如：我的科技情报 Agent"><span class="hint">选择“新增来源…”时填写；保存后会出现在来源列表。</span></div><div class="field"><label for="feed-name">系列名称</label><input id="feed-name" name="name" required maxlength="160" placeholder="例如：每日科技速览"></div></div>
+          <div class="grid-2"><div class="field"><label for="feed-channel">简报来源</label><select id="feed-channel" name="channel_key" data-briefing-source>${channels.map(c => html`<option value="${c.channel_key}">${c.name}</option>`)}<option value="__new__">新增来源…</option></select></div><div class="field" data-briefing-custom-source><label for="feed-source-name">新来源名称</label><input id="feed-source-name" name="channel_name" maxlength="80" placeholder="例如：我的科技情报 Agent"><span class="hint">选择“新增来源…”时填写；保存后会出现在来源列表。</span></div>${feedNameFields(feeds)}</div>
           ${feedTransportOptions(['mcp'])}<label class="check"><input type="checkbox" name="enabled" value="1" aria-describedby="briefing-push-help" checked>允许智能体推送</label><p class="hint">创建后默认全部待审；后续可在上方调整发布策略。系列 ID 由站点生成。</p><button class="btn primary" type="submit">创建系列</button>
         </form>
       </details><details class="fold briefing-source-manager"><summary>管理来源名称</summary><p class="hint">预置来源保留原名称；自定义来源可以重命名，不改变系列 ID、历史内容或凭据归属。</p><p class="hint">预置来源：${channels.filter(c=>c.builtin).map(c=>c.name).join('、')}</p>${channels.filter(c=>!c.builtin).map(c=>html`<form class="briefing-source-row" method="post" action="/admin/briefings/channels/${encodeURIComponent(c.channel_key)}">${csrfField(csrf)}<label class="field">来源名称<input name="name" value="${c.name}" maxlength="80" required></label><button class="btn" type="submit">保存名称</button></form>`)}</details><p class="hint">开启自动上架或解除全局暂停，不会自动发布已有待审稿。</p>

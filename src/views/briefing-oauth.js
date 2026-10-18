@@ -14,6 +14,16 @@ const REVOCATION_REASONS = {
 };
 const revocationReason = (reason) => Object.hasOwn(REVOCATION_REASONS, reason) ? REVOCATION_REASONS[reason] : '授权已失效，请重新授权';
 
+// 待确认回调：注册窗口内因未登记被拒的地址。客户端名称由请求自报，信任前须确认域名属于自己使用的客户端
+function candidatesBlock(list, callbacks, csrf, canTrust) {
+  if (!list.length) return html`<p class="hint">暂无待确认回调。开启注册窗口后在客户端发起连接，未登记的回调会在此列出（保留 24 小时）。</p>`;
+  const at = (ms) => `${dateTime(new Date(ms).toISOString())}（北京时间）`;
+  return html`<div class="oauth-candidates"><h3>待确认回调（${list.length}）</h3><p class="hint">以下地址来自注册窗口开启期间被拒绝的客户端注册请求。客户端名称由请求方自报，不可作为身份依据；请确认域名与路径确属你正在接入的客户端，再信任。信任后回到客户端重试连接；注册窗口已关闭时需重新开启。</p>
+    ${list.map((c) => html`<div class="oauth-candidate"><dl class="oauth-facts"><dt>回调地址</dt><dd><code>${c.uri}</code></dd><dt>客户端自报名称</dt><dd>${c.clientName || '未提供'}</dd><dt>被拒次数</dt><dd>${c.count || 1} 次（首次 ${at(c.firstSeen)}，最近 ${at(c.lastSeen)}）</dd></dl>
+      <div class="form-actions"><form class="form-actions" method="post" action="/admin/oauth/callbacks/candidates">${csrfField(csrf)}<input type="hidden" name="action" value="trust"><input type="hidden" name="uri" value="${c.uri}"><input type="hidden" name="revision" value="${callbacks.revision}"><label class="field oauth-code-field">本次验证码<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label><button class="btn primary" type="submit" ${canTrust ? '' : raw('disabled')}>信任此回调</button></form>
+      <form method="post" action="/admin/oauth/callbacks/candidates">${csrfField(csrf)}<input type="hidden" name="action" value="dismiss"><input type="hidden" name="uri" value="${c.uri}"><button class="btn" type="submit">忽略</button></form></div></div>`)}</div>`;
+}
+
 export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state, totpEnabled, csrf, message }) {
   const callbacks = state.trustedRedirects || { revision: 0, uris: [] };
   // 吊销或过期的授权只作留档，默认折叠，避免记录多了页面过长
@@ -57,11 +67,12 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
     </div>
     <section class="panel"><h2>客户端兼容范围</h2><p>支持云端后端通过动态注册（DCR）接入，授权码与刷新流程均使用可信 MCP 地址作为 resource。机密客户端通过 HTTP Basic 在兑换、刷新和吊销时认证，仍须验证 PKCE；不接受把密钥放进正文或网址。访问 MCP 仍使用 Bearer 访问令牌。</p><p class="hint">目前未提供 CIMD、后台直接创建预注册 client_id、浏览器跨域直连（CORS）或 HTTP localhost 回调。仅支持这些方式的客户端暂不能直接连接；DCR 取得的 client_id 可手工填入支持静态 ID 的客户端。实际平台仍需联调。</p><p class="hint">刷新可省略 scope 沿用原授权，或申请其子集；缩小仅约束新 access token，不改写原授权。需要持续只读时，应申请只读授权。</p></section>
     <section class="panel"><h2>首次连接</h2><p class="desc">完成两项配置后，按下面的顺序接入 MCP 客户端。</p>
-      <ol class="oauth-steps"><li>其他客户端先登记精确 HTTPS 回调；ChatGPT 使用内置规则。</li><li>开启下方的 15 分钟注册窗口。</li><li>在 MCP 客户端创建连接器，填写上方 MCP 地址。</li><li>进入本站的授权确认页，选择允许的系列与权限，并输入验证器中的新验证码。</li><li>手动提交一份测试简报，核对接收回执后再设置排程。</li></ol>
+      <ol class="oauth-steps"><li>开启下方的 15 分钟注册窗口。</li><li>在 MCP 客户端创建连接器，填写上方 MCP 地址。ChatGPT 使用内置回调规则；其他客户端的回调未登记时注册会被拒绝，被拒地址出现在“受信客户端回调”的待确认列表，核对后输入验证码信任，再回到客户端重试连接。</li><li>进入本站的授权确认页，选择允许的系列与权限，并输入验证器中的新验证码。</li><li>手动提交一份测试简报，核对接收回执后再设置排程。</li></ol>
       <p class="hint">登录使用过的验证码不能再次批准授权，必要时等待下一组验证码。授权到期或吊销后，可沿用原客户端重新授权，无需重开注册窗口。</p>
     </section>
-    <section class="panel"><h2>受信客户端回调</h2><p class="desc">回调地址属于 OAuth 客户端，与简报来源无关。已内置 ChatGPT 的受限 HTTPS 回调规则，兼容现有连接；其他客户端先在此登记精确回调，再开启注册窗口。支持公共客户端（none）与机密客户端（client_secret_basic），均须 PKCE S256。公共客户端注册时须显式选择 none；未指定时按标准使用 Basic，密钥仅由注册响应返回一次，本站不保存明文。</p>
-      <details class="fold"><summary>配置其他客户端回调</summary><form method="post" action="/admin/oauth/callbacks">${csrfField(csrf)}<input type="hidden" name="revision" value="${callbacks.revision}"><div class="field"><label for="oauth-trusted-callbacks">允许注册的精确 HTTPS 回调地址</label><textarea id="oauth-trusted-callbacks" name="trusted_redirects" rows="4" spellcheck="false" placeholder="https://你的客户端域名/oauth/callback">${callbacks.uris.join('\n')}</textarea><span class="hint">每行一个，最多 20 个；不支持通配符、片段、用户名密码或 OAuth 响应参数。地址须从客户端官方配置中取得，固定查询参数和 HTTPS 端口须精确一致。</span></div><p class="hint">保存会替换此列表。移除回调会停用使用它的已注册客户端，并吊销其授权；重新加入地址后仍需手动恢复客户端并重新授权。内置 ChatGPT 规则不受此列表影响。</p><div class="field oauth-code-field"><label for="oauth-callback-code">本次验证码</label><input id="oauth-callback-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></div><button class="btn" type="submit" data-confirm="确认更新受信回调" ${enabled && totpEnabled ? '' : raw('disabled')}>保存回调配置</button></form></details>
+    <section class="panel"><h2>受信客户端回调</h2><p class="desc">回调地址属于 OAuth 客户端，与简报来源无关。已内置 ChatGPT 的受限 HTTPS 回调规则，兼容现有连接；其他客户端的回调地址通常没有公开文档，可直接在注册窗口内发起连接，再从下方待确认列表信任被拒的地址，也可手动登记。支持公共客户端（none）与机密客户端（client_secret_basic），均须 PKCE S256。公共客户端注册时须显式选择 none；未指定时按标准使用 Basic，密钥仅由注册响应返回一次，本站不保存明文。</p>
+      ${candidatesBlock(state.callbackCandidates || [], callbacks, csrf, enabled && totpEnabled)}
+      <details class="fold"><summary>手动配置其他客户端回调</summary><form method="post" action="/admin/oauth/callbacks">${csrfField(csrf)}<input type="hidden" name="revision" value="${callbacks.revision}"><div class="field"><label for="oauth-trusted-callbacks">允许注册的精确 HTTPS 回调地址</label><textarea id="oauth-trusted-callbacks" name="trusted_redirects" rows="4" spellcheck="false" placeholder="https://你的客户端域名/oauth/callback">${callbacks.uris.join('\n')}</textarea><span class="hint">每行一个，最多 20 个；不支持通配符、片段、用户名密码或 OAuth 响应参数。地址须从客户端官方配置中取得，固定查询参数和 HTTPS 端口须精确一致。</span></div><p class="hint">保存会替换此列表。移除回调会停用使用它的已注册客户端，并吊销其授权；重新加入地址后仍需手动恢复客户端并重新授权。内置 ChatGPT 规则不受此列表影响。</p><div class="field oauth-code-field"><label for="oauth-callback-code">本次验证码</label><input id="oauth-callback-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></div><button class="btn" type="submit" data-confirm="确认更新受信回调" ${enabled && totpEnabled ? '' : raw('disabled')}>保存回调配置</button></form></details>
     </section>
     <section class="panel"><h2>注册窗口 <span class="badge ${state.registration.open ? 'ok' : 'off'}">${state.registration.open ? '已开启' : '已关闭'}</span></h2>
       <p class="desc">${state.registration.open ? `将于 ${dateTime(new Date(state.registration.expiresAt).toISOString())} 自动关闭（北京时间）。` : '仅在首次创建或重建连接器时开启，15 分钟后自动关闭。'}</p>
