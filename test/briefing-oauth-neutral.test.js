@@ -95,6 +95,42 @@ test('受信精确回调支持自定义 MCP 客户端和任意来源；持久配
   assert.deepEqual(record.feed_names, ['日报']);
 });
 
+test('Gemini 式一次注册 6 个回调：未登记时全部进入待确认列表，登记后可通过，超过 10 个仍拒绝', (t) => {
+  const f = fixture(t);
+  // 形状同 Gemini 的注册请求：3 个回调域名 × /r/、/a/ 两种路径，标识为虚构值
+  const gemini = ['oauth-redirect-sandbox', 'oauth-redirect-test', 'oauth-redirect'].flatMap((host) =>
+    ['r', 'a'].map((kind) => `https://${host}.googleusercontent.com/${kind}/user_bound_custom-mcp-000-briefings_test`),
+  );
+  f.oauth.openRegistration();
+  // 未登记时 6 个地址全部进入待确认列表，而不是先被数量上限拒绝
+  assert.throws(
+    () => f.oauth.register({ client_name: 'Google', redirect_uris: gemini }, { ip: 'first-try' }),
+    hasError('invalid_redirect_uri'),
+  );
+  assert.deepEqual(f.oauth.callbackCandidates().map((c) => c.uri).sort(), [...gemini].sort());
+  f.oauth.setTrustedRedirects(gemini, 0);
+  assert.equal(f.oauth.callbackCandidates().length, 0);
+  const client = f.oauth.register({
+    client_name: 'Google',
+    redirect_uris: gemini,
+    response_types: ['code'],
+    grant_types: ['authorization_code', 'refresh_token'],
+    token_endpoint_auth_method: 'client_secret_basic',
+  });
+  assert.deepEqual(client.redirect_uris, gemini);
+  assert.match(client.client_secret, /^bss_/);
+  const eleven = Array.from({ length: 11 }, (_, i) => `https://agent${i}.example.test/oauth/callback`);
+  assert.throws(
+    () => f.oauth.register({ redirect_uris: eleven, token_endpoint_auth_method: 'none' }, { ip: 'eleven' }),
+    hasError('invalid_client_metadata'),
+  );
+  // 未登记的回调即使在数量范围内也拒绝
+  assert.throws(
+    () => f.oauth.register({ redirect_uris: [...gemini.slice(0, 5), alternate], token_endpoint_auth_method: 'none' }, { ip: 'untrusted' }),
+    hasError('invalid_redirect_uri'),
+  );
+});
+
 test('回调登记拒绝非 HTTPS、通配符、路径归并、片段与 OAuth 响应参数；错误更新不覆盖现有配置', (t) => {
   const { oauth } = fixture(t);
   oauth.setTrustedRedirects([callback], 0);

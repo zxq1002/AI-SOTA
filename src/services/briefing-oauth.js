@@ -295,7 +295,8 @@ export function createBriefingOAuth(
     const responses = body.response_types ?? ['code'];
     if (!Array.isArray(responses) || responses.length !== 1 || responses[0] !== 'code')
       fail('invalid_client_metadata', 'Only code responses are supported');
-    if (!Array.isArray(body.redirect_uris) || !body.redirect_uris.length || body.redirect_uris.length > 5)
+    // Gemini 按 3 个回调域名 × 2 种路径一次提交 6 个回调，留出余量
+    if (!Array.isArray(body.redirect_uris) || !body.redirect_uris.length || body.redirect_uris.length > 10)
       fail('invalid_client_metadata', 'Invalid redirect URIs');
     // 格式合规但未登记的回调记为待确认，再按原规则拒绝；客户端在管理员信任后重试即可
     const untrusted = body.redirect_uris.filter((uri) => {
