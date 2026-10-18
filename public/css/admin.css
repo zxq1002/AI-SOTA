@@ -347,8 +347,15 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 .oauth-code-field { max-width: 240px; }
 .oauth-candidates { margin: 16px 0; }
 .oauth-candidates h3 { font-size: var(--fs-md); margin: 0 0 8px; }
-.oauth-candidate { border: 1px solid var(--line); border-radius: 8px; padding: 4px 16px 16px; margin-top: 12px; }
-.oauth-candidate .form-actions { align-items: flex-end; flex-wrap: wrap; }
+.oauth-candidate-list { list-style: none; margin: 8px 0 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; }
+.oauth-candidate-list li + li { border-top: 1px solid var(--line); }
+.oauth-candidate-list label { display: flex; gap: 10px; align-items: flex-start; padding: 8px 12px; cursor: pointer; font-size: var(--fs-sm); }
+.oauth-candidate-list input[type=checkbox] { margin-top: 3px; flex: none; }
+.oauth-candidate-list code { display: block; overflow-wrap: anywhere; }
+.oauth-candidate-meta { display: block; color: var(--muted); }
+.oauth-candidate-all label { color: var(--muted); }
+.oauth-candidate-actions { margin-top: 10px; align-items: center; flex-wrap: wrap; }
+.oauth-candidate-actions input[name=code] { width: 9em; }
 .oauth-admin .form-actions .btn { white-space: normal; text-align: center; }
 @media (max-width: 720px) { .oauth-setup-grid { grid-template-columns: minmax(0, 1fr); } .oauth-facts { grid-template-columns: minmax(0, 1fr); gap: 4px; } .oauth-facts dd + dt { margin-top: 8px; } }
 @media (max-width: 900px) { .briefing-feed-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr); } .briefing-feed-row > div:first-child, .briefing-feed-actions { grid-column: 1 / -1; } }

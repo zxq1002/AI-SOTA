@@ -6,7 +6,7 @@ import formbody from '@fastify/formbody';
 import { openDb } from '../src/db.js';
 import { createStore } from '../src/services/store.js';
 import { createBriefingStore } from '../src/services/briefings.js';
-import { createBriefingOAuth } from '../src/services/briefing-oauth.js';
+import { createBriefingOAuth, callbackCandidateKey as key } from '../src/services/briefing-oauth.js';
 import { registerBriefingOAuthAdmin } from '../src/routes/briefing-oauth.js';
 
 const verifier = 'test-verifier-'.repeat(5);
@@ -360,7 +360,7 @@ test('待确认回调的信任须登录、CSRF 与 TOTP，忽略无需验证码�
   const f = await routes(t);
   f.oauth.openRegistration();
   assert.throws(() => f.oauth.register({ client_name: '<script>x</script>', redirect_uris: [callback], token_endpoint_auth_method: 'none' }, { ip: '127.0.0.1' }), hasError('invalid_redirect_uri'));
-  const post = (body, extra = {}) => f.app.inject({ method: 'POST', url: '/admin/oauth/callbacks/candidates', headers: { ...f.headers, ...extra }, payload: new URLSearchParams({ _csrf: 'csrf', action: 'trust', uri: callback, revision: '0', code: '123456', ...body }).toString() });
+  const post = (body, extra = {}) => f.app.inject({ method: 'POST', url: '/admin/oauth/callbacks/candidates', headers: { ...f.headers, ...extra }, payload: new URLSearchParams({ _csrf: 'csrf', action: 'trust', candidate: key(callback), revision: '0', code: '123456', ...body }).toString() });
   const page = (await f.app.inject({ url: '/admin/oauth', headers: f.headers })).body;
   assert.match(page, /待确认回调（1）/);
   assert.ok(page.includes('&lt;script&gt;x&lt;/script&gt;') && !page.includes('<script>x</script>'));
@@ -375,7 +375,63 @@ test('待确认回调的信任须登录、CSRF 与 TOTP，忽略无需验证码�
   assert.match((await f.app.inject({ url: '/admin/oauth', headers: f.headers })).body, /暂无待确认回调/);
   // 忽略
   assert.throws(() => f.oauth.register({ client_name: 'other', redirect_uris: [alternate], token_endpoint_auth_method: 'none' }, { ip: '127.0.0.2' }), hasError('invalid_redirect_uri'));
-  assert.equal((await post({ action: 'dismiss', uri: alternate, code: '' })).statusCode, 303);
+  assert.equal((await post({ action: 'dismiss', candidate: key(alternate), code: '' })).statusCode, 303);
   assert.deepEqual(f.oauth.callbackCandidates(), []);
   assert.equal((await post({ action: 'other' })).statusCode, 400);
+});
+
+test('待确认回调可勾选多条，用一个验证码一次信任或一次忽略；含已失效地址时整体不处理', async (t) => {
+  const f = await routes(t);
+  // 形状同 Gemini 一次注册的 6 个回调，标识为虚构值
+  const gemini = ['oauth-redirect-sandbox', 'oauth-redirect-test', 'oauth-redirect'].flatMap((host) =>
+    ['r', 'a'].map((kind) => `https://${host}.googleusercontent.com/${kind}/user_bound_custom-mcp-000-briefings_test`),
+  );
+  f.oauth.openRegistration();
+  assert.throws(() => f.oauth.register({ client_name: 'Google', redirect_uris: gemini }, { ip: '127.0.0.1' }), hasError('invalid_redirect_uri'));
+  const page = (await f.app.inject({ url: '/admin/oauth', headers: f.headers })).body;
+  assert.match(page, /待确认回调（6）/);
+  assert.equal((page.match(/name="candidate" value="[0-9a-f]{64}"/g) || []).length, 6, '每条一个勾选框，值为地址摘要');
+  assert.ok(gemini.every((u) => page.includes(`value="${key(u)}"`)));
+  assert.equal((page.match(/action="\/admin\/oauth\/callbacks\/candidates"/g) || []).length, 1, '只有一个表单');
+  assert.match(page, /data-check-all="candidate"/);
+  const post = (pairs) => f.app.inject({ method: 'POST', url: '/admin/oauth/callbacks/candidates', headers: f.headers, payload: new URLSearchParams([['_csrf', 'csrf'], ...pairs]).toString() });
+  // 未勾选
+  assert.equal((await post([['action', 'trust'], ['revision', '0'], ['code', '123456']])).statusCode, 400);
+  // 含一条不在待确认列表的地址：整体拒绝，不信任任何一条；摘要格式不对直接拒绝
+  assert.equal((await post([['action', 'trust'], ['revision', '0'], ['code', '123456'], ...gemini.slice(0, 4).map((u) => ['candidate', key(u)]), ['candidate', key(alternate)]])).statusCode, 404);
+  assert.equal((await post([['action', 'trust'], ['revision', '0'], ['code', '123456'], ['candidate', gemini[0]]])).statusCode, 400);
+  assert.deepEqual(f.oauth.trustedRedirects().uris, []);
+  // 一次信任 4 条
+  assert.equal((await post([['action', 'trust'], ['revision', '0'], ['code', '123456'], ...gemini.slice(0, 4).map((u) => ['candidate', key(u)])])).statusCode, 303);
+  assert.deepEqual(f.oauth.trustedRedirects().uris, gemini.slice(0, 4));
+  assert.deepEqual(f.oauth.callbackCandidates().map((c) => c.uri).sort(), gemini.slice(4).sort());
+  // 一次忽略剩余 2 条，无需验证码
+  assert.equal((await post([['action', 'dismiss'], ...gemini.slice(4).map((u) => ['candidate', key(u)])])).statusCode, 303);
+  assert.deepEqual(f.oauth.callbackCandidates(), []);
+});
+
+test('一次信任 20 条最长回调（含转义字符或国际化域名）的请求正文与地址长度无关', async (t) => {
+  // 每条接近或等于 2048 字符：ASCII 大量 %2F；IDN 中文域名在 UTF-8 加表单编码后每字符 9 字节
+  const host = Array(3).fill('例'.repeat(40)).join('.') + '.测试';
+  const groups = {
+    escaped: Array.from({ length: 20 }, (_, n) => `https://agent${n}.example.test/callback?deployment=${'%2F'.repeat(660)}`),
+    idn: Array.from({ length: 20 }, (_, n) => {
+      const prefix = `https://${n}.${host}/callback?deployment=`;
+      return prefix + '+'.repeat(2048 - prefix.length);
+    }),
+  };
+  for (const [name, uris] of Object.entries(groups)) {
+    const f = await routes(t);
+    assert.ok(uris.every((uri) => uri.length > 2000 && uri.length <= 2048), name);
+    f.oauth.openRegistration();
+    for (const [i, batch] of [uris.slice(0, 10), uris.slice(10)].entries())
+      assert.throws(() => f.oauth.register({ client_name: name, redirect_uris: batch, token_endpoint_auth_method: 'none' }, { ip: `10.1.0.${i}` }), hasError('invalid_redirect_uri'));
+    assert.equal(f.oauth.callbackCandidates().length, 20, name);
+    const payload = new URLSearchParams([['_csrf', 'csrf'], ['action', 'trust'], ['revision', '0'], ['code', '123456'], ...uris.map((u) => ['candidate', key(u)])]).toString();
+    assert.ok(payload.length < 2000, `${name} 正文 ${payload.length} 字节`);
+    const res = await f.app.inject({ method: 'POST', url: '/admin/oauth/callbacks/candidates', headers: f.headers, payload });
+    assert.equal(res.statusCode, 303, `${name}: ${res.body.slice(0, 200)}`);
+    assert.equal(f.oauth.trustedRedirects().uris.length, 20, name);
+    assert.deepEqual(f.oauth.callbackCandidates(), [], name);
+  }
 });

@@ -8,6 +8,8 @@ const DAY = 86400000;
 const BUSINESS_SCOPES = ['briefings:submit', 'briefings:read-own'];
 const ALL_SCOPES = [...BUSINESS_SCOPES, 'offline_access'];
 const digest = (value) => createHash('sha256').update(value).digest('hex');
+// 待确认回调在表单中以地址摘要标识：请求大小与地址长度、字符集无关
+export const callbackCandidateKey = (uri) => digest(`callback-candidate:${uri}`);
 const random = (prefix = '') => prefix + randomBytes(32).toString('base64url');
 const equal = (a, b) =>
   typeof a === 'string' &&
@@ -223,20 +225,39 @@ export function createBriefingOAuth(
     }
     saveCandidates(list);
   }
-  function trustCandidate(uri, revision, actor = 'admin') {
+  // 一次处理多条待确认回调（如 Gemini 一次注册 6 个），信任只需一个验证码；任一条已失效则整体不处理
+  function candidateList(uris) {
+    const list = [...new Set(Array.isArray(uris) ? uris : [uris])];
+    if (!list.length || list.length > CANDIDATE_MAX || list.some((uri) => typeof uri !== 'string'))
+      fail('invalid_request', '请选择要处理的待确认回调');
+    return list;
+  }
+  // 摘要换回地址：只认当前列出的待确认回调，任一个不认识即整体拒绝
+  function candidateUris(keys) {
+    const list = candidateList(keys);
+    const byKey = new Map(callbackCandidates().map((c) => [callbackCandidateKey(c.uri), c.uri]));
+    if (list.some((key) => !byKey.has(key))) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
+    return list.map((key) => byKey.get(key));
+  }
+  function trustCandidates(uris, revision, actor = 'admin') {
     requireEnabled();
-    if (!callbackCandidates().some((c) => c.uri === uri)) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
-    const next = setTrustedRedirects([...trustedRedirects().uris, uri], revision, actor);
-    saveCandidates(readCandidates().filter((c) => c.uri !== uri));
-    audit('briefing.oauth.callbacks.trust_candidate', '', { redirectUri: uri }, actor);
+    const list = candidateList(uris);
+    const pending = callbackCandidates().map((c) => c.uri);
+    if (list.some((uri) => !pending.includes(uri))) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
+    const next = setTrustedRedirects([...trustedRedirects().uris, ...list], revision, actor);
+    saveCandidates(readCandidates().filter((c) => !list.includes(c.uri)));
+    for (const uri of list) audit('briefing.oauth.callbacks.trust_candidate', '', { redirectUri: uri }, actor);
     return next;
   }
-  function dismissCandidate(uri, actor = 'admin') {
-    const list = readCandidates();
-    if (!list.some((c) => c.uri === uri)) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
-    saveCandidates(list.filter((c) => c.uri !== uri));
-    audit('briefing.oauth.callbacks.dismiss_candidate', '', { redirectUri: uri }, actor);
+  function dismissCandidates(uris, actor = 'admin') {
+    const list = candidateList(uris);
+    const saved = readCandidates();
+    if (list.some((uri) => !saved.some((c) => c.uri === uri))) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
+    saveCandidates(saved.filter((c) => !list.includes(c.uri)));
+    for (const uri of list) audit('briefing.oauth.callbacks.dismiss_candidate', '', { redirectUri: uri }, actor);
   }
+  const trustCandidate = (uri, revision, actor) => trustCandidates([uri], revision, actor);
+  const dismissCandidate = (uri, actor) => dismissCandidates([uri], actor);
   function client(id) {
     string(id, 'client_id', 256);
     const row = db.get('SELECT * FROM briefing_oauth_clients WHERE client_id=:id', { id });
@@ -1010,6 +1031,9 @@ export function createBriefingOAuth(
     callbackCandidates,
     trustCandidate,
     dismissCandidate,
+    trustCandidates,
+    dismissCandidates,
+    candidateUris,
     revokeGrant,
     setClientEnabled,
     deleteClient,

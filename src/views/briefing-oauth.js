@@ -1,4 +1,5 @@
 // 简报 OAuth 管理内容，外层统一使用后台布局和安全头。
+import { callbackCandidateKey } from '../services/briefing-oauth.js';
 import { html, raw, dateTime } from '../lib/html.js';
 
 const csrfField = (csrf) => html`<input type="hidden" name="_csrf" value="${csrf}">`;
@@ -17,11 +18,16 @@ const revocationReason = (reason) => Object.hasOwn(REVOCATION_REASONS, reason) ?
 // 待确认回调：注册窗口内因未登记被拒的地址。客户端名称由请求自报，信任前须确认域名属于自己使用的客户端
 function candidatesBlock(list, callbacks, csrf, canTrust) {
   if (!list.length) return html`<p class="hint">暂无待确认回调。开启注册窗口后在客户端发起连接，未登记的回调会在此列出（保留 24 小时）。</p>`;
-  const at = (ms) => `${dateTime(new Date(ms).toISOString())}（北京时间）`;
-  return html`<div class="oauth-candidates"><h3>待确认回调（${list.length}）</h3><p class="hint">以下地址来自注册窗口开启期间被拒绝的客户端注册请求。客户端名称由请求方自报，不可作为身份依据；请确认域名与路径确属你正在接入的客户端，再信任。信任后回到客户端重试连接；注册窗口已关闭时需重新开启。</p>
-    ${list.map((c) => html`<div class="oauth-candidate"><dl class="oauth-facts"><dt>回调地址</dt><dd><code>${c.uri}</code></dd><dt>客户端自报名称</dt><dd>${c.clientName || '未提供'}</dd><dt>被拒次数</dt><dd>${c.count || 1} 次（首次 ${at(c.firstSeen)}，最近 ${at(c.lastSeen)}）</dd></dl>
-      <div class="form-actions"><form class="form-actions" method="post" action="/admin/oauth/callbacks/candidates">${csrfField(csrf)}<input type="hidden" name="action" value="trust"><input type="hidden" name="uri" value="${c.uri}"><input type="hidden" name="revision" value="${callbacks.revision}"><label class="field oauth-code-field">本次验证码<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label><button class="btn primary" type="submit" ${canTrust ? '' : raw('disabled')}>信任此回调</button></form>
-      <form method="post" action="/admin/oauth/callbacks/candidates">${csrfField(csrf)}<input type="hidden" name="action" value="dismiss"><input type="hidden" name="uri" value="${c.uri}"><button class="btn" type="submit">忽略</button></form></div></div>`)}</div>`;
+  const seen = (c) => {
+    const times = c.count > 1 && c.firstSeen !== c.lastSeen ? `首次 ${dateTime(new Date(c.firstSeen).toISOString())}，最近 ${dateTime(new Date(c.lastSeen).toISOString())}` : dateTime(new Date(c.lastSeen).toISOString());
+    return `被拒 ${c.count || 1} 次 · ${times}`;
+  };
+  return html`<div class="oauth-candidates"><h3>待确认回调（${list.length}）</h3><p class="hint">来自注册窗口开启期间被拒绝的注册请求。客户端名称由请求方自报，不可作为身份依据；核对域名与路径确属正在接入的客户端后勾选，用一个验证码一次信任，再回客户端重试连接（注册窗口已关闭时需重新开启）。时间为北京时间。</p>
+    <form method="post" action="/admin/oauth/callbacks/candidates">${csrfField(csrf)}<input type="hidden" name="revision" value="${callbacks.revision}">
+      <ul class="oauth-candidate-list">${list.length > 1 ? html`<li class="oauth-candidate-all"><label><input type="checkbox" data-check-all="candidate">全选</label></li>` : ''}
+        ${list.map((c) => html`<li><label><input type="checkbox" name="candidate" value="${callbackCandidateKey(c.uri)}"><span><code>${c.uri}</code><span class="oauth-candidate-meta">${c.clientName || '未提供名称'} · ${seen(c)}</span></span></label></li>`)}</ul>
+      <div class="form-actions oauth-candidate-actions"><input class="input" name="code" aria-label="本次验证码" placeholder="本次验证码" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required><button class="btn primary" type="submit" name="action" value="trust" ${canTrust ? '' : raw('disabled')}>信任所选</button><button class="btn" type="submit" name="action" value="dismiss" formnovalidate>忽略所选</button></div>
+    </form></div>`;
 }
 
 export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state, totpEnabled, csrf, message }) {

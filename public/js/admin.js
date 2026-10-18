@@ -130,6 +130,13 @@
     input.addEventListener('change', function () { showFiles(input.files); });
   }
 
+  // 待确认回调等勾选列表：全选
+  document.querySelectorAll('[data-check-all]').forEach(function (all) {
+    all.addEventListener('change', function () {
+      all.form.querySelectorAll('input[type=checkbox][name="' + all.getAttribute('data-check-all') + '"]').forEach(function (box) { box.checked = all.checked; });
+    });
+  });
+
   // 审核：批量处置
   var bulkRule = document.querySelector('[data-bulk-rule]');
   document.querySelectorAll('[data-bulk]').forEach(function (b) {
