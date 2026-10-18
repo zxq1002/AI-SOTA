@@ -218,16 +218,20 @@ export function registerBriefingOAuthAdmin(admin, {
     }
   });
   // 待确认回调：信任须 TOTP（与手工保存回调一致），忽略只移出列表
-  admin.post('/admin/oauth/callbacks/candidates', { bodyLimit: 16384 }, (req, reply) => {
+  // 勾选多条时 uri 为数组；最多 20 条，每条不超过 2048 字符
+  admin.post('/admin/oauth/callbacks/candidates', { bodyLimit: 65536 }, (req, reply) => {
     try {
       const b = req.body || {};
-      if (typeof b.uri !== 'string' || b.uri.length > 2048) throw new BriefingOAuthError('invalid_request', '待确认回调无效，请刷新后重试');
+      const uris = b.uri === undefined ? [] : [b.uri].flat();
+      if (!uris.length) throw new BriefingOAuthError('invalid_request', '请先勾选要处理的待确认回调');
+      if (uris.length > 20 || uris.some((uri) => typeof uri !== 'string' || uri.length > 2048))
+        throw new BriefingOAuthError('invalid_request', '待确认回调无效，请刷新后重试');
       if (b.action === 'trust') {
-        if (!totpSecret() || !checkTotp(b.code)) throw new BriefingOAuthError('access_denied', '请使用已配置验证器中的新 TOTP 验证码确认信任该回调。', 403);
+        if (!totpSecret() || !checkTotp(b.code)) throw new BriefingOAuthError('access_denied', '请使用已配置验证器中的新 TOTP 验证码确认信任所选回调。', 403);
         if (typeof b.revision !== 'string' || !/^\d{1,10}$/.test(b.revision)) throw new BriefingOAuthError('invalid_request', '回调配置格式无效，请刷新后重试');
-        oauth.trustCandidate(b.uri, Number(b.revision), req.admin.user);
+        oauth.trustCandidates(uris, Number(b.revision), req.admin.user);
       } else if (b.action === 'dismiss') {
-        oauth.dismissCandidate(b.uri, req.admin.user);
+        oauth.dismissCandidates(uris, req.admin.user);
       } else throw new BriefingOAuthError('invalid_request', '操作无效');
       headers(reply);
       return reply.code(303).redirect('/admin/oauth');

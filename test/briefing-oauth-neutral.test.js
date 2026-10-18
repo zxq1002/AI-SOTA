@@ -379,3 +379,31 @@ test('待确认回调的信任须登录、CSRF 与 TOTP，忽略无需验证码�
   assert.deepEqual(f.oauth.callbackCandidates(), []);
   assert.equal((await post({ action: 'other' })).statusCode, 400);
 });
+
+test('待确认回调可勾选多条，用一个验证码一次信任或一次忽略；含已失效地址时整体不处理', async (t) => {
+  const f = await routes(t);
+  // 形状同 Gemini 一次注册的 6 个回调，标识为虚构值
+  const gemini = ['oauth-redirect-sandbox', 'oauth-redirect-test', 'oauth-redirect'].flatMap((host) =>
+    ['r', 'a'].map((kind) => `https://${host}.googleusercontent.com/${kind}/user_bound_custom-mcp-000-briefings_test`),
+  );
+  f.oauth.openRegistration();
+  assert.throws(() => f.oauth.register({ client_name: 'Google', redirect_uris: gemini }, { ip: '127.0.0.1' }), hasError('invalid_redirect_uri'));
+  const page = (await f.app.inject({ url: '/admin/oauth', headers: f.headers })).body;
+  assert.match(page, /待确认回调（6）/);
+  assert.equal((page.match(/name="uri" value=/g) || []).length, 6, '每条一个勾选框');
+  assert.equal((page.match(/action="\/admin\/oauth\/callbacks\/candidates"/g) || []).length, 1, '只有一个表单');
+  assert.match(page, /data-check-all="uri"/);
+  const post = (pairs) => f.app.inject({ method: 'POST', url: '/admin/oauth/callbacks/candidates', headers: f.headers, payload: new URLSearchParams([['_csrf', 'csrf'], ...pairs]).toString() });
+  // 未勾选
+  assert.equal((await post([['action', 'trust'], ['revision', '0'], ['code', '123456']])).statusCode, 400);
+  // 含一条不在待确认列表的地址：整体拒绝，不信任任何一条
+  assert.equal((await post([['action', 'trust'], ['revision', '0'], ['code', '123456'], ...gemini.slice(0, 4).map((u) => ['uri', u]), ['uri', alternate]])).statusCode, 404);
+  assert.deepEqual(f.oauth.trustedRedirects().uris, []);
+  // 一次信任 4 条
+  assert.equal((await post([['action', 'trust'], ['revision', '0'], ['code', '123456'], ...gemini.slice(0, 4).map((u) => ['uri', u])])).statusCode, 303);
+  assert.deepEqual(f.oauth.trustedRedirects().uris, gemini.slice(0, 4));
+  assert.deepEqual(f.oauth.callbackCandidates().map((c) => c.uri).sort(), gemini.slice(4).sort());
+  // 一次忽略剩余 2 条，无需验证码
+  assert.equal((await post([['action', 'dismiss'], ...gemini.slice(4).map((u) => ['uri', u])])).statusCode, 303);
+  assert.deepEqual(f.oauth.callbackCandidates(), []);
+});

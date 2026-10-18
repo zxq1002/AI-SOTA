@@ -223,20 +223,32 @@ export function createBriefingOAuth(
     }
     saveCandidates(list);
   }
-  function trustCandidate(uri, revision, actor = 'admin') {
+  // 一次处理多条待确认回调（如 Gemini 一次注册 6 个），信任只需一个验证码；任一条已失效则整体不处理
+  function candidateList(uris) {
+    const list = [...new Set(Array.isArray(uris) ? uris : [uris])];
+    if (!list.length || list.length > CANDIDATE_MAX || list.some((uri) => typeof uri !== 'string'))
+      fail('invalid_request', '请选择要处理的待确认回调');
+    return list;
+  }
+  function trustCandidates(uris, revision, actor = 'admin') {
     requireEnabled();
-    if (!callbackCandidates().some((c) => c.uri === uri)) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
-    const next = setTrustedRedirects([...trustedRedirects().uris, uri], revision, actor);
-    saveCandidates(readCandidates().filter((c) => c.uri !== uri));
-    audit('briefing.oauth.callbacks.trust_candidate', '', { redirectUri: uri }, actor);
+    const list = candidateList(uris);
+    const pending = callbackCandidates().map((c) => c.uri);
+    if (list.some((uri) => !pending.includes(uri))) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
+    const next = setTrustedRedirects([...trustedRedirects().uris, ...list], revision, actor);
+    saveCandidates(readCandidates().filter((c) => !list.includes(c.uri)));
+    for (const uri of list) audit('briefing.oauth.callbacks.trust_candidate', '', { redirectUri: uri }, actor);
     return next;
   }
-  function dismissCandidate(uri, actor = 'admin') {
-    const list = readCandidates();
-    if (!list.some((c) => c.uri === uri)) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
-    saveCandidates(list.filter((c) => c.uri !== uri));
-    audit('briefing.oauth.callbacks.dismiss_candidate', '', { redirectUri: uri }, actor);
+  function dismissCandidates(uris, actor = 'admin') {
+    const list = candidateList(uris);
+    const saved = readCandidates();
+    if (list.some((uri) => !saved.some((c) => c.uri === uri))) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
+    saveCandidates(saved.filter((c) => !list.includes(c.uri)));
+    for (const uri of list) audit('briefing.oauth.callbacks.dismiss_candidate', '', { redirectUri: uri }, actor);
   }
+  const trustCandidate = (uri, revision, actor) => trustCandidates([uri], revision, actor);
+  const dismissCandidate = (uri, actor) => dismissCandidates([uri], actor);
   function client(id) {
     string(id, 'client_id', 256);
     const row = db.get('SELECT * FROM briefing_oauth_clients WHERE client_id=:id', { id });
@@ -1010,6 +1022,8 @@ export function createBriefingOAuth(
     callbackCandidates,
     trustCandidate,
     dismissCandidate,
+    trustCandidates,
+    dismissCandidates,
     revokeGrant,
     setClientEnabled,
     deleteClient,
