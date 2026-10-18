@@ -407,3 +407,20 @@ test('待确认回调可勾选多条，用一个验证码一次信任或一次�
   assert.equal((await post([['action', 'dismiss'], ...gemini.slice(4).map((u) => ['uri', u])])).statusCode, 303);
   assert.deepEqual(f.oauth.callbackCandidates(), []);
 });
+
+test('一次信任 20 条含转义字符的最长回调不超过请求正文上限', async (t) => {
+  const f = await routes(t);
+  // 每条约 2029 字符，大量 %2F 在表单编码后膨胀为 %252F
+  const uris = Array.from({ length: 20 }, (_, n) => `https://agent${n}.example.test/callback?deployment=${'%2F'.repeat(660)}`);
+  assert.ok(uris.every((uri) => uri.length > 2000 && uri.length <= 2048));
+  f.oauth.openRegistration();
+  for (const [i, batch] of [uris.slice(0, 10), uris.slice(10)].entries())
+    assert.throws(() => f.oauth.register({ client_name: 'long', redirect_uris: batch, token_endpoint_auth_method: 'none' }, { ip: `10.1.0.${i}` }), hasError('invalid_redirect_uri'));
+  assert.equal(f.oauth.callbackCandidates().length, 20);
+  const payload = new URLSearchParams([['_csrf', 'csrf'], ['action', 'trust'], ['revision', '0'], ['code', '123456'], ...uris.map((u) => ['uri', u])]).toString();
+  assert.ok(payload.length > 65536, `正文 ${payload.length} 字节`);
+  const res = await f.app.inject({ method: 'POST', url: '/admin/oauth/callbacks/candidates', headers: f.headers, payload });
+  assert.equal(res.statusCode, 303, res.body.slice(0, 200));
+  assert.equal(f.oauth.trustedRedirects().uris.length, 20);
+  assert.deepEqual(f.oauth.callbackCandidates(), []);
+});

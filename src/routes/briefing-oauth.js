@@ -218,8 +218,9 @@ export function registerBriefingOAuthAdmin(admin, {
     }
   });
   // 待确认回调：信任须 TOTP（与手工保存回调一致），忽略只移出列表
-  // 勾选多条时 uri 为数组；最多 20 条，每条不超过 2048 字符
-  admin.post('/admin/oauth/callbacks/candidates', { bodyLimit: 65536 }, (req, reply) => {
+  // 勾选多条时 uri 为数组；最多 20 条，每条不超过 2048 字符。
+  // 表单编码后每个字符最多 3 字节（如 % → %25），20 × 2048 × 3 ≈ 123 KB，正文上限取 128 KB
+  admin.post('/admin/oauth/callbacks/candidates', { bodyLimit: 131072 }, (req, reply) => {
     try {
       const b = req.body || {};
       const uris = b.uri === undefined ? [] : [b.uri].flat();
