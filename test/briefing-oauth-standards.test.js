@@ -61,8 +61,10 @@ const request = (f, client, extra = {}) => ({
   state: 'private-standards-state',
   ...extra,
 });
+// 同一来源下系列名称不能重复，多次准备时按序号区分
+let prepared = 0;
 function prepare(f, client, scope = fullScope) {
-  const feed = f.briefings.createFeed({ channel_name: '标准接入来源', name: '日报', transports: ['mcp'] });
+  const feed = f.briefings.createFeed({ channel_name: '标准接入来源', name: `日报 ${++prepared}`, transports: ['mcp'] });
   const item = f.oauth.authorize(request(f, client, { scope }));
   const approved = f.oauth.consent(item.id, {
     sessionId: 'session',

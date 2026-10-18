@@ -8,7 +8,7 @@ import { openDb } from '../src/db.js';
 import { createStore } from '../src/services/store.js';
 import { createBriefingStore } from '../src/services/briefings.js';
 import { createBriefingRoutes } from '../src/routes/briefings.js';
-import { briefingPage, briefingsPage, briefingAdminPage } from '../src/views/briefings.js';
+import { briefingPage, briefingsPage, briefingAdminPage, briefingConnectionsPage } from '../src/views/briefings.js';
 
 const feed = { id: 'feed-test', channel_key: 'chatgpt', name: '每日 <速览>' };
 const version = { id: 'version-test', seq: 1, title: '<标题>', summary: '<摘要>', html: '<p>安全正文</p>', content: '安全正文', tags: ['研发 & AI'], sources: [], generated_at: '2026-10-13T08:00:00+08:00', reviewed_at: null, adoption_method: 'auto' };
@@ -239,4 +239,44 @@ test('admin.css 包含隐藏自定义来源输入框与授权选项的样式规�
   const css = readFileSync('public/css/admin.css', 'utf8');
   assert.match(css, /\.briefing-feed-create\s+\[data-briefing-custom-source\]\[hidden\]\s*\{\s*display:\s*none;?\s*\}/);
   assert.match(css, /\.oauth-permissions\s+\[data-oauth-feed-source\]\[hidden\]\s*\{\s*display:\s*none;?\s*\}/);
+});
+
+test('新增系列可下拉选择已有系列名称或自定义，同一来源下名称不能重复',async t=>{
+  const {app,db,service,post,feed}=await fixture(t);
+  // 已有系列“前台测试系列”（ChatGPT）出现在下拉中，并注明已用来源
+  const page=(await app.inject('/admin/briefings/connections')).body;
+  assert.match(page,/<select id="feed-name-choice" name="name_choice" data-briefing-name><option value="__custom__">自定义名称…<\/option><optgroup label="已有系列名称"><option value="前台测试系列">前台测试系列（已用于：ChatGPT）<\/option>/);
+  assert.match(page,/<div class="field" data-briefing-custom-name><label for="feed-name">自定义系列名称<\/label>/);
+  // 选择已有名称用于其他来源
+  assert.equal((await post('/admin/briefings/feeds',{channel_key:'claude',name_choice:'前台测试系列',name:'',enabled:'1',transports:'mcp'})).statusCode,303);
+  assert.ok(service.listFeeds().some(f=>f.channel_key==='claude'&&f.name==='前台测试系列'));
+  // 自定义名称
+  assert.equal((await post('/admin/briefings/feeds',{channel_key:'claude',name_choice:'__custom__',name:'Claude 晚报',enabled:'1',transports:'mcp'})).statusCode,303);
+  assert.ok(service.listFeeds().some(f=>f.name==='Claude 晚报'));
+  // 同一来源下重名（忽略全半角、空白与大小写）被拒，不产生系列
+  const before=service.listFeeds().length;
+  assert.equal((await post('/admin/briefings/feeds',{channel_key:'chatgpt',name_choice:'前台测试系列',enabled:'1',transports:'mcp'})).statusCode,409);
+  assert.throws(()=>service.createFeed({channel_key:'claude',name:' claude　晚报 ',transports:['mcp']}),e=>e.code==='duplicate_feed_name');
+  assert.equal(service.listFeeds().length,before);
+  // 改名为同来源已有名称被拒；保留原名修改其他设置不受影响（含历史遗留的重名系列）
+  const evening=service.listFeeds().find(f=>f.name==='Claude 晚报');
+  assert.throws(()=>service.updateFeed(evening.id,{name:'前台测试系列'}),e=>e.code==='duplicate_feed_name');
+  db.run("INSERT INTO briefing_feeds(id,channel_key,name,created_at,updated_at) VALUES('legacy-dup','chatgpt','前台测试系列','2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')");
+  assert.equal(service.updateFeed('legacy-dup',{name:'前台测试系列',enabled:false}).enabled,0);
+  assert.equal(service.updateFeed(feed.id,{name:'前台测试系列',publish_policy:'auto_first'}).publish_policy,'auto_first');
+});
+
+test('没有已有系列时只显示名称输入框',()=>{
+  const page=String(briefingConnectionsPage({feeds:[],channels:[{channel_key:'chatgpt',name:'ChatGPT',builtin:1}],csrf:'c'}));
+  assert.ok(!page.includes('data-briefing-name'));
+  assert.match(page,/<label for="feed-name">系列名称<\/label><input id="feed-name" name="name" required/);
+});
+
+test('后台脚本按 hidden 切换的字段都有隐藏样式（.field 的 display: grid 会覆盖浏览器默认的 hidden）',()=>{
+  const script=readFileSync(new URL('../public/js/admin.js',import.meta.url),'utf8');
+  const css=readFileSync(new URL('../public/css/admin.css',import.meta.url),'utf8');
+  const toggled=[...script.matchAll(/querySelector(?:All)?\('\[(data-[a-z-]+)\]'\)/g)].map(m=>m[1])
+    .filter(attr=>['data-briefing-custom-source','data-briefing-custom-name','data-oauth-feed-source'].includes(attr));
+  assert.deepEqual([...new Set(toggled)].sort(),['data-briefing-custom-name','data-briefing-custom-source','data-oauth-feed-source']);
+  for(const attr of new Set(toggled)) assert.match(css,new RegExp(`\\[${attr}\\]\\[hidden\\] \\{ display: none; \\}`),attr);
 });

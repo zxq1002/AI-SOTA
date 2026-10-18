@@ -119,7 +119,9 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     admin.post('/admin/briefings/feeds', { bodyLimit: 32768 }, async (req, reply) => {
       const b = req.body || {};
       const source = b.channel_key === '__new__' ? { channel_name: text(b.channel_name, '来源名称') } : { channel_key: text(b.channel_key, '来源') };
-      briefings.createFeed({ ...source, name: text(b.name, '系列名称'), transports: arrayOf(b.transports), enabled: b.enabled === '1', publish_policy: 'manual_review' }, actor(req));
+      // 下拉选择已有名称时以选项为准，“自定义名称…”或无下拉时取输入框
+      const name = typeof b.name_choice === 'string' && b.name_choice && b.name_choice !== '__custom__' ? b.name_choice : b.name;
+      briefings.createFeed({ ...source, name: text(name, '系列名称'), transports: arrayOf(b.transports), enabled: b.enabled === '1', publish_policy: 'manual_review' }, actor(req));
       return go(reply, '/admin/briefings/connections');
     });
     admin.post('/admin/briefings/feeds/:id', { bodyLimit: 32768 }, async (req, reply) => {

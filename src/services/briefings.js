@@ -370,6 +370,14 @@ export function createBriefingStore(
     const name = text(own(input, 'name') ? input.name : existing?.name, 'name', 100, {
       required: true,
     });
+    // 同一来源下系列名称不重复（统一全半角、空白与大小写）；只在新建或改名时检查，不影响已有重名系列的其他设置
+    const nameKey = (v) => String(v).normalize('NFKC').replace(/\s+/gu, ' ').trim().toLowerCase();
+    if (!existing || nameKey(name) !== nameKey(existing.name)) {
+      const dup = db
+        .all('SELECT id,name FROM briefing_feeds WHERE channel_key=:channel', { channel })
+        .some((f) => f.id !== existing?.id && nameKey(f.name) === nameKey(name));
+      if (dup) fail('同一来源下已有同名系列，请换一个名称或选择其他来源', 409, 'duplicate_feed_name');
+    }
     const enabled = own(input, 'enabled') ? input.enabled : existing ? !!existing.enabled : true;
     if (typeof enabled !== 'boolean' && enabled !== 0 && enabled !== 1) fail('enabled 必须是布尔值');
     const policy = own(input, 'publish_policy') ? input.publish_policy : (existing?.publish_policy ?? 'manual_review');
