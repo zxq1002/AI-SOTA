@@ -1,4 +1,5 @@
 // 简报 OAuth 管理内容，外层统一使用后台布局和安全头。
+import { callbackCandidateKey } from '../services/briefing-oauth.js';
 import { html, raw, dateTime } from '../lib/html.js';
 
 const csrfField = (csrf) => html`<input type="hidden" name="_csrf" value="${csrf}">`;
@@ -23,8 +24,8 @@ function candidatesBlock(list, callbacks, csrf, canTrust) {
   };
   return html`<div class="oauth-candidates"><h3>待确认回调（${list.length}）</h3><p class="hint">来自注册窗口开启期间被拒绝的注册请求。客户端名称由请求方自报，不可作为身份依据；核对域名与路径确属正在接入的客户端后勾选，用一个验证码一次信任，再回客户端重试连接（注册窗口已关闭时需重新开启）。时间为北京时间。</p>
     <form method="post" action="/admin/oauth/callbacks/candidates">${csrfField(csrf)}<input type="hidden" name="revision" value="${callbacks.revision}">
-      <ul class="oauth-candidate-list">${list.length > 1 ? html`<li class="oauth-candidate-all"><label><input type="checkbox" data-check-all="uri">全选</label></li>` : ''}
-        ${list.map((c) => html`<li><label><input type="checkbox" name="uri" value="${c.uri}"><span><code>${c.uri}</code><span class="oauth-candidate-meta">${c.clientName || '未提供名称'} · ${seen(c)}</span></span></label></li>`)}</ul>
+      <ul class="oauth-candidate-list">${list.length > 1 ? html`<li class="oauth-candidate-all"><label><input type="checkbox" data-check-all="candidate">全选</label></li>` : ''}
+        ${list.map((c) => html`<li><label><input type="checkbox" name="candidate" value="${callbackCandidateKey(c.uri)}"><span><code>${c.uri}</code><span class="oauth-candidate-meta">${c.clientName || '未提供名称'} · ${seen(c)}</span></span></label></li>`)}</ul>
       <div class="form-actions oauth-candidate-actions"><input class="input" name="code" aria-label="本次验证码" placeholder="本次验证码" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required><button class="btn primary" type="submit" name="action" value="trust" ${canTrust ? '' : raw('disabled')}>信任所选</button><button class="btn" type="submit" name="action" value="dismiss" formnovalidate>忽略所选</button></div>
     </form></div>`;
 }

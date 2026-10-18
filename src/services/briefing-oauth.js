@@ -8,6 +8,8 @@ const DAY = 86400000;
 const BUSINESS_SCOPES = ['briefings:submit', 'briefings:read-own'];
 const ALL_SCOPES = [...BUSINESS_SCOPES, 'offline_access'];
 const digest = (value) => createHash('sha256').update(value).digest('hex');
+// 待确认回调在表单中以地址摘要标识：请求大小与地址长度、字符集无关
+export const callbackCandidateKey = (uri) => digest(`callback-candidate:${uri}`);
 const random = (prefix = '') => prefix + randomBytes(32).toString('base64url');
 const equal = (a, b) =>
   typeof a === 'string' &&
@@ -229,6 +231,13 @@ export function createBriefingOAuth(
     if (!list.length || list.length > CANDIDATE_MAX || list.some((uri) => typeof uri !== 'string'))
       fail('invalid_request', '请选择要处理的待确认回调');
     return list;
+  }
+  // 摘要换回地址：只认当前列出的待确认回调，任一个不认识即整体拒绝
+  function candidateUris(keys) {
+    const list = candidateList(keys);
+    const byKey = new Map(callbackCandidates().map((c) => [callbackCandidateKey(c.uri), c.uri]));
+    if (list.some((key) => !byKey.has(key))) fail('invalid_request', '待确认回调不存在或已过期，请刷新后重试', 404);
+    return list.map((key) => byKey.get(key));
   }
   function trustCandidates(uris, revision, actor = 'admin') {
     requireEnabled();
@@ -1024,6 +1033,7 @@ export function createBriefingOAuth(
     dismissCandidate,
     trustCandidates,
     dismissCandidates,
+    candidateUris,
     revokeGrant,
     setClientEnabled,
     deleteClient,
