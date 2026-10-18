@@ -356,3 +356,4 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 
 .oauth-permissions [data-oauth-feed-source][hidden] { display: none; }
 .briefing-feed-create [data-briefing-custom-source][hidden] { display: none; }
+.briefing-feed-create [data-briefing-custom-name][hidden] { display: none; }

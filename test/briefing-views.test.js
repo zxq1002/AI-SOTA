@@ -271,3 +271,12 @@ test('没有已有系列时只显示名称输入框',()=>{
   assert.ok(!page.includes('data-briefing-name'));
   assert.match(page,/<label for="feed-name">系列名称<\/label><input id="feed-name" name="name" required/);
 });
+
+test('后台脚本按 hidden 切换的字段都有隐藏样式（.field 的 display: grid 会覆盖浏览器默认的 hidden）',()=>{
+  const script=readFileSync(new URL('../public/js/admin.js',import.meta.url),'utf8');
+  const css=readFileSync(new URL('../public/css/admin.css',import.meta.url),'utf8');
+  const toggled=[...script.matchAll(/querySelector(?:All)?\('\[(data-[a-z-]+)\]'\)/g)].map(m=>m[1])
+    .filter(attr=>['data-briefing-custom-source','data-briefing-custom-name','data-oauth-feed-source'].includes(attr));
+  assert.deepEqual([...new Set(toggled)].sort(),['data-briefing-custom-name','data-briefing-custom-source','data-oauth-feed-source']);
+  for(const attr of new Set(toggled)) assert.match(css,new RegExp(`\\[${attr}\\]\\[hidden\\] \\{ display: none; \\}`),attr);
+});
