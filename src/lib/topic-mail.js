@@ -67,22 +67,37 @@ export function completedMail({ topic, detailUrl }) {
     subject: `【${config.brandName}】议题讨论完成：${topic.title}`.slice(0, 160),
     text: `你好，
 
-你提交的议题${quoteTitle(topic)}已讨论完成，可凭访问码查看讨论结果。报告经管理员审核上架后将公开发布，届时会再通知你。
+你提交的议题${quoteTitle(topic)}已讨论完成，可凭访问码查看讨论结果。报告经管理员审核上架后会再通知你。
 
 ${detailUrl ? `查看结果：${detailUrl}` : '请使用提交时保存的固定链接查看结果。'}${sign()}`,
   };
 }
 
-export function publishedMail({ topic, reportUrl }) {
+/** 报告公开上架；wasPrivate 表示此前已按私密上架通知过，本次是改为公开 */
+export function publishedMail({ topic, reportUrl, wasPrivate = false }) {
   return {
     subject: `【${config.brandName}】议题报告已公开发布：${topic.title}`.slice(0, 160),
     text: `你好，
 
-你提交的议题${quoteTitle(topic)}的讨论报告已上架，所有读者均可阅读：
+你提交的议题${quoteTitle(topic)}的讨论报告${wasPrivate ? '已由私密访问改为公开' : '已公开上架'}，所有读者均可阅读：
 
 ${reportUrl}
 
 感谢你的提议。${sign()}`,
+  };
+}
+
+/** 报告按私密访问上架：读者须凭访问口令阅读，不出现在列表与订阅中 */
+export function privatePublishedMail({ topic, reportUrl }) {
+  return {
+    subject: `【${config.brandName}】议题报告已上架（私密访问）：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的议题${quoteTitle(topic)}的讨论报告已上架，设为私密访问：需凭访问口令阅读，不出现在报告列表和订阅中。访问口令由管理员另行提供。
+
+${reportUrl}
+
+如之后改为公开，会再通知你。感谢你的提议。${sign()}`,
   };
 }
 

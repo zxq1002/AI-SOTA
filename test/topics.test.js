@@ -808,3 +808,51 @@ test('邮件通道不可用时保存推送设置不会清掉已存的邮件设�
   assert.equal(res.statusCode, 303);
   assert.deepEqual(JSON.parse(db.getMeta('admin_notify')), { push: { enabled: true, channel: 'wechat' }, mail: { enabled: true, to: 'admin@example.com' } });
 });
+
+test('私密上架按私密访问通知提交人，改为公开时再通知一次', async () => {
+  const { app, db, sent } = await makeApp();
+  const { pid, grant } = await submitVerified(app, sent, { title: '议题 P' });
+  const id = db.get('SELECT id FROM topics').id;
+  const { cookie, csrf } = await adminCookie(app);
+  await post(app, `/admin/topics/${id}/approve`, { _csrf: csrf }, { rs_sess: cookie });
+  await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker, payload: { markdown: '# 议题 P 共识报告\n\n## 结论\n\n正文。', title: '议题 P 共识报告', summary: '一句话摘要' } });
+  const draftId = (await post(app, `/admin/topics/${id}/publish`, { _csrf: csrf }, { rs_sess: cookie })).headers.location.split('/').pop();
+  const r = await post(app, `/admin/drafts/${draftId}/commit`, { _csrf: csrf, title: '议题 P 共识报告', category: 'discussion', target: 'new', slug: 'topic-p', visibility: 'private', password: 'private-pass-1', publish: '1', summary: '一句话摘要', tags: '' }, { rs_sess: cookie });
+  assert.equal(r.statusCode, 303);
+  const report = db.get("SELECT * FROM reports WHERE slug = 'topic-p'");
+  assert.deepEqual([report.status, report.visibility], ['published', 'private']);
+  await new Promise((ok) => setImmediate(ok));
+  // 私密上架：不说“公开”“所有读者均可阅读”
+  const privateMails = sent.filter((m) => /议题报告已上架（私密访问）/.test(m.subject));
+  assert.equal(privateMails.length, 1);
+  assert.match(privateMails[0].text, /设为私密访问：需凭访问口令阅读/);
+  assert.match(privateMails[0].text, /https:\/\/reports\.test\/r\/topic-p/);
+  assert.ok(!sent.some((m) => /已公开发布|所有读者均可阅读/.test(m.subject + m.text)));
+  // 前台议题页与列表如实标注
+  const detail = (await app.inject({ url: `/topics/${pid}`, cookies: { [grant.name]: grant.value } })).body;
+  assert.match(detail, /报告已上架（私密访问）/);
+  assert.match(detail, /报告已上架，私密访问/);
+  assert.ok(!detail.includes('阅读公开报告') && !detail.includes('公开发布'));
+  assert.match((await app.inject({ url: '/topics' })).body, /阅读报告（需口令）/);
+  // 下架再上架、保存其他信息均不重复通知
+  await post(app, `/admin/reports/${report.id}/status`, { _csrf: csrf, status: 'unpublished' }, { rs_sess: cookie });
+  await post(app, `/admin/reports/${report.id}/status`, { _csrf: csrf, status: 'published' }, { rs_sess: cookie });
+  const info = { _csrf: csrf, title: report.title, summary: report.summary, category: report.category, tags: '', slug: report.slug };
+  await post(app, `/admin/reports/${report.id}`, { ...info, visibility: 'private' }, { rs_sess: cookie });
+  await new Promise((ok) => setImmediate(ok));
+  assert.equal(sent.filter((m) => /议题报告已上架（私密访问）/.test(m.subject)).length, 1);
+  // 改为公开：通知一次，说明由私密改为公开
+  await post(app, `/admin/reports/${report.id}`, { ...info, visibility: 'public' }, { rs_sess: cookie });
+  await new Promise((ok) => setImmediate(ok));
+  const publicMails = sent.filter((m) => /已公开发布/.test(m.subject));
+  assert.equal(publicMails.length, 1);
+  assert.match(publicMails[0].text, /已由私密访问改为公开，所有读者均可阅读/);
+  const after = (await app.inject({ url: `/topics/${pid}`, cookies: { [grant.name]: grant.value } })).body;
+  assert.match(after, /阅读公开报告/);
+  // 公开通知后再改回私密、再改公开都不再发信
+  await post(app, `/admin/reports/${report.id}`, { ...info, visibility: 'private' }, { rs_sess: cookie });
+  await post(app, `/admin/reports/${report.id}`, { ...info, visibility: 'public' }, { rs_sess: cookie });
+  await new Promise((ok) => setImmediate(ok));
+  assert.equal(sent.filter((m) => /议题报告已|已公开发布/.test(m.subject)).length, 2);
+});
