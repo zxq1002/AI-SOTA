@@ -1,6 +1,6 @@
 // 议题路由：前台申请与查看、后台审批与上架、讨论执行器内部接口
 import { UserError } from '../services/store.js';
-import { TOPIC_STATUS } from '../services/topics.js';
+import { TOPIC_STATUS, rejectDeadline, canResubmit, canWithdraw } from '../services/topics.js';
 import { createRateLimiter, clientKey, safeEqual, sha256 } from '../lib/auth.js';
 import { renderMarkdown } from '../lib/markdown.js';
 import * as tv from '../views/topics.js';
@@ -129,10 +129,26 @@ export function createTopicRoutes(d) {
   function registerPublic(app) {
     const page = (req) => ({ assetVer: assetVer(), isAdmin: !!req.admin });
     const noStore = (reply) => reply.header('Cache-Control', 'private, no-store');
+    const OK_NOTICE = { verified: '邮箱已校验，议题进入管理员审批。', resubmitted: '已重新提交，议题回到管理员审批。' };
+
+    // 授权后的详情页；提交人（凭访问码授权）可修改重提或删除，管理员只读
+    function detailPage(req, reply, t, extra = {}, status = 200) {
+      // 前台与报告页一致，不展示版本与更新历史；后台议题页显示全文
+      const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title, hideHistory: true, history: store.historyOptions(null) }).html : '';
+      const owner = hasGrant(req, t);
+      return sendHtml(reply, tv.topicDetailPage({
+        topic: t, events: topics.events(t.id), position: topics.queuePosition(t), resultHtml,
+        deadline: rejectDeadline(t), canResubmit: owner && canResubmit(t), canWithdraw: owner && canWithdraw(t), ...extra, ...page(req),
+      }), status);
+    }
     // 报告再审议仅后台可见，包括私密报告的标题、进度与终稿。
     app.addHook('preHandler', async (req, reply) => {
       if (!req.routeOptions.url?.startsWith('/topics/:pid')) return;
-      if (topics.getByPublicId(req.params.pid)?.kind === 'report_review') return notFound(reply, req);
+      const t = topics.getByPublicId(req.params.pid);
+      if (t?.kind === 'report_review') return notFound(reply, req);
+      // 未通过且已过删除期限、尚待定时清理的议题按已删除处理
+      const deadline = rejectDeadline(t);
+      if (deadline && deadline <= new Date().toISOString()) return notFound(reply, req);
     });
 
     app.get('/topics', async (req, reply) => {
@@ -285,12 +301,44 @@ export function createTopicRoutes(d) {
       noStore(reply);
       const position = topics.queuePosition(t);
       if (!req.admin && !hasGrant(req, t)) return sendHtml(reply, tv.topicAccessPage({ topic: t, position, ...page(req) }));
-      // 前台与报告页一致，不展示版本与更新历史；后台议题页显示全文
-      const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title, hideHistory: true, history: store.historyOptions(null) }).html : '';
-      return sendHtml(reply, tv.topicDetailPage({
-        topic: t, events: topics.events(t.id), position, resultHtml,
-        notice: req.query.ok === 'verified' ? '邮箱已校验，议题进入管理员审批。' : null, ...page(req),
-      }));
+      return detailPage(req, reply, t, { notice: OK_NOTICE[req.query.ok] || null });
+    });
+
+    // 提交人修改后重新提交：须凭访问码授权；回到待审批并通知管理员
+    app.post('/topics/:pid/resubmit', async (req, reply) => {
+      const t = withReport(topics.getByPublicId(req.params.pid));
+      if (!t || t.status === 'unverified') return notFound(reply, req);
+      noStore(reply);
+      if (!hasGrant(req, t)) return reply.redirect(pidPath(t), 303);
+      const b = req.body || {};
+      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000) };
+      if (!sameOrigin(req)) return detailPage(req, reply, t, { error: '来源校验失败，请刷新页面后重试。', values }, 403);
+      let next;
+      try {
+        next = topics.resubmit(t.public_id, values);
+      } catch (e) {
+        if (!(e instanceof UserError)) throw e;
+        return detailPage(req, reply, withReport(topics.getByPublicId(t.public_id)) || t, { error: e.message, values }, e.status);
+      }
+      notifyAdmin(next);
+      return reply.redirect(`${pidPath(t)}?ok=resubmitted`, 303);
+    });
+
+    // 提交人删除议题（待审批或未通过）：物理删除，撤销本浏览器的访问授权
+    app.post('/topics/:pid/withdraw', async (req, reply) => {
+      const t = withReport(topics.getByPublicId(req.params.pid));
+      if (!t || t.status === 'unverified') return notFound(reply, req);
+      noStore(reply);
+      if (!hasGrant(req, t)) return reply.redirect(pidPath(t), 303);
+      if (!sameOrigin(req)) return detailPage(req, reply, t, { error: '来源校验失败，请刷新页面后重试。' }, 403);
+      try {
+        topics.withdraw(t.public_id);
+      } catch (e) {
+        if (!(e instanceof UserError)) throw e;
+        return detailPage(req, reply, withReport(topics.getByPublicId(t.public_id)) || t, { error: e.message }, e.status);
+      }
+      reply.clearCookie(grantName(t), { path: '/' });
+      return sendHtml(reply, d.messagePage({ title: '议题已删除', message: '议题及其动态记录已删除，无法恢复。如需讨论，可重新提交议题。', ...page(req) }));
     });
 
     app.post('/topics/:pid/access', async (req, reply) => {
@@ -394,7 +442,7 @@ export function createTopicRoutes(d) {
       const draft = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id) || null;
       const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title }).html : '';
       return sendHtml(reply, atv.topicAdminPage({
-        topic: t, events: topics.events(t.id, { includeInternal: true }), position: topics.queuePosition(t), draft, resultHtml,
+        topic: t, events: topics.events(t.id, { includeInternal: true }), revisions: topics.revisions(t.id), deadline: rejectDeadline(t), position: topics.queuePosition(t), draft, resultHtml,
         worker: workerStatus(), ...ctx(req, reply),
       }));
     });
@@ -407,8 +455,9 @@ export function createTopicRoutes(d) {
     });
 
     admin.post('/admin/topics/:id/reject', async (req, reply) => {
-      const t = topics.reject(req.params.id, (req.body || {}).reason, actor(req));
-      notify(t, mail.rejectedMail({ topic: t, reason: t.reject_reason }));
+      const b = req.body || {};
+      const t = topics.reject(req.params.id, b.reason, actor(req), { allowResubmit: b.allow_resubmit === '1' });
+      notify(t, mail.rejectedMail({ topic: t, reason: t.reject_reason, detailUrl: detailUrl(t), deadline: rejectDeadline(t), canResubmit: canResubmit(t) }));
       setFlash(reply, 'ok', mailUnavailable ? `已拒绝：${t.title}；通知未发送：${mailUnavailable}` : `已拒绝并通知提交人：${t.title}`);
       return back(reply, `/admin/topics/${t.id}`);
     });

@@ -58,12 +58,14 @@ test('v10 升级保留来源键、系列与旧令牌，既有双入口由原凭�
   db.run("INSERT INTO meta(key,value) VALUES('briefing_channels',:names)", { names });
   // 撤销 v14：报告与版本的更新历史隐藏字段
   db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
+  // 撤销 v15：议题修改重提字段与历次版本表
+  db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
   db.setMeta('schema_version', '10');
   db.close();
   db = openDb(path);
   briefings = service(db);
   try {
-    assert.equal(db.getMeta('schema_version'), '14');
+    assert.equal(db.getMeta('schema_version'), '15');
     assert.equal(briefings.listChannels().length, 4);
     assert.deepEqual(briefings.getFeed(feed.id).transports, ['mcp', 'http']);
     assert.equal(briefings.getFeed(feed.id).channel_key, 'muse');
@@ -102,11 +104,13 @@ test('v12 升级：Gemini Spark 改名，未使用的 Codex 删除，已使用�
     setup?.(db, service(db));
     // 撤销 v14：报告与版本的更新历史隐藏字段
     db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
+    // 撤销 v15：议题修改重提字段与历次版本表
+    db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
     db.setMeta('schema_version', '12');
     db.close();
     const upgraded = openDb(path);
     t.after(() => upgraded.close());
-    assert.equal(upgraded.getMeta('schema_version'), '14');
+    assert.equal(upgraded.getMeta('schema_version'), '15');
     return { db: upgraded, briefings: service(upgraded) };
   };
   const unused = legacy('unused');

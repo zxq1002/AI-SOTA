@@ -3,7 +3,7 @@ import { html, raw, esc, dateTime } from '../lib/html.js';
 import { layout } from './layout.js';
 import { logoMark } from './mark.js';
 import { maskEmail } from '../lib/mailer.js';
-import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX } from '../services/topics.js';
+import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX, RESUBMIT_MAX } from '../services/topics.js';
 
 const pidUrl = (t) => `/topics/${encodeURIComponent(t.public_id)}`;
 const queueScope = () => html`<p class="muted-line">排队位次包含后台报告审议任务；这些任务的详情不在前台展示。</p>`;
@@ -173,7 +173,46 @@ export function topicAccessPage({ topic, position, error, notice, assetVer, isAd
   return layout({ title: '讨论议题', body, noindex: true, assetVer, isAdmin, nav: 'topics' });
 }
 
-export function topicDetailPage({ topic, events, position, resultHtml, notice, assetVer, isAdmin }) {
+// 未通过：原因、删除期限；提交人可修改后重新提交（管理员允许且未超次数时）
+function rejectBlock(topic, deadline, canResubmit) {
+  if (topic.status !== 'rejected') return '';
+  const left = RESUBMIT_MAX - topic.resubmits;
+  return html`<section class="topic-card topic-reject"><h2>未通过原因</h2>
+    ${topic.reject_reason ? html`<p>${topic.reject_reason}</p>` : ''}
+    <p class="muted-line">${canResubmit ? html`可在 <strong>${dateTime(deadline)}</strong>（北京时间）前修改后重新提交，还可重新提交 ${left} 次；逾期未重新提交的议题将自动删除，无法恢复。`
+      : html`${topic.resubmit_allowed ? '' : '此议题不能修改后重新提交。'}议题将于 <strong>${dateTime(deadline)}</strong>（北京时间）自动删除，无法恢复。`}</p>
+  </section>`;
+}
+
+function resubmitForm(topic, values, error) {
+  const v = values || { title: topic.title, body: topic.body };
+  return html`<section class="topic-card" id="resubmit"><h2>修改后重新提交</h2>
+    <form method="post" action="${pidUrl(topic)}/resubmit">
+      ${error ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
+      <div class="field">
+        <label for="r-title">议题标题</label>
+        <input id="r-title" name="title" required maxlength="${TOPIC_TITLE_MAX}" value="${v.title}">
+      </div>
+      <div class="field">
+        <label for="r-body">议题说明</label>
+        <textarea id="r-body" name="body" required maxlength="${TOPIC_BODY_MAX}" rows="8" data-counter="r-body-n">${v.body}</textarea>
+        <span class="hint"><span id="r-body-n">${[...v.body].length}</span> / ${TOPIC_BODY_MAX} 字符；提交后议题回到管理员审批，无需再次校验邮箱。</span>
+      </div>
+      <button class="btn primary" type="submit">重新提交审批</button>
+    </form>
+  </section>`;
+}
+
+// 删除：两步确认（展开后再点按钮），不依赖脚本
+function withdrawBlock(topic) {
+  return html`<section class="topic-card topic-withdraw"><details>
+    <summary>删除议题</summary>
+    <p class="muted-line">删除后议题说明、动态记录与访问链接一并失效，无法恢复。</p>
+    <form method="post" action="${pidUrl(topic)}/withdraw"><button class="btn danger" type="submit">确认删除</button></form>
+  </details></section>`;
+}
+
+export function topicDetailPage({ topic, events, position, resultHtml, notice, error, values, deadline, canResubmit = false, canWithdraw = false, assetVer, isAdmin }) {
   const progress = parseProgress(topic);
   const s = topicStatus(topic);
   const waiting = topic.status === 'discussing' && progress.waiting && progress.waiting.until ? progress.waiting : null;
@@ -200,7 +239,10 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, a
       <h2>议题说明</h2>
       <div class="topic-body">${topic.body}</div>
     </section>
-    ${topic.status === 'rejected' && topic.reject_reason ? html`<section class="topic-card topic-reject"><h2>未通过原因</h2><p>${topic.reject_reason}</p></section>` : ''}
+    ${rejectBlock(topic, deadline, canResubmit)}
+    ${error && !canResubmit ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
+    ${canResubmit ? resubmitForm(topic, values, error) : ''}
+    ${canWithdraw ? withdrawBlock(topic) : ''}
     ${s.key === 'published' && topic.report_slug ? (topic.report_visibility === 'private'
       ? html`<section class="topic-card"><h2>报告已上架（私密访问）</h2><p class="muted-line">该报告需凭访问口令阅读，口令由管理员另行提供。</p><p><a class="btn primary" href="/r/${encodeURIComponent(topic.report_slug)}">阅读报告</a></p></section>`
       : html`<section class="topic-card"><h2>报告已上架</h2><p><a class="btn primary" href="/r/${encodeURIComponent(topic.report_slug)}">阅读公开报告</a></p></section>`) : ''}

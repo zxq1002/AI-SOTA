@@ -1,7 +1,7 @@
 // 后台议题页面：列表（按状态筛选、执行器状态）与详情（审批、取消、重新排队、上架）
 import { html, raw, dateTime } from '../lib/html.js';
 import { adminLayout, csrfField, confirmBtn, postForm } from './admin.js';
-import { TOPIC_STATUS } from '../services/topics.js';
+import { TOPIC_STATUS, RESUBMIT_MAX, REJECTED_TTL_DAYS } from '../services/topics.js';
 import { topicStatus, activityBlock } from './topics.js';
 
 const BADGE = {
@@ -146,7 +146,26 @@ export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError,
   return adminLayout({ title: '议题', body, nav: 'topics', csrf, ...rest });
 }
 
-export function topicAdminPage({ topic: t, events, position, draft, resultHtml, worker, csrf, ...rest }) {
+// 被拒后修改重提的历次版本（含当时的拒绝原因），新的在前
+function revisionsBlock(revisions) {
+  if (!revisions || !revisions.length) return '';
+  return html`<section class="panel">
+    <h2>历次提交</h2>
+    <p class="desc">提交人按拒绝原因修改后重新提交前的版本；当前版本见上方“议题说明”。</p>
+    ${[...revisions].reverse().map((r) => html`<details class="fold"><summary>第 ${r.round} 次提交：${r.title}${r.rejected_at ? html`（${dateTime(r.rejected_at)} 未通过）` : ''}</summary>
+      <div class="topic-body">${r.body}</div>
+      ${r.reject_reason ? html`<p class="desc"><strong>拒绝原因：</strong>${r.reject_reason}</p>` : ''}
+    </details>`)}
+  </section>`;
+}
+
+function rejectedNote(t, deadline) {
+  if (t.status !== 'rejected') return '';
+  const resub = t.resubmit_allowed && t.resubmits < RESUBMIT_MAX;
+  return html`<p class="desc">${resub ? `提交人可修改后重新提交（还可 ${RESUBMIT_MAX - t.resubmits} 次）。` : '不允许修改后重新提交。'}未重新提交的将于 ${dateTime(deadline)} 自动删除。</p>`;
+}
+
+export function topicAdminPage({ topic: t, events, revisions = [], deadline = '', position, draft, resultHtml, worker, csrf, ...rest }) {
   const isReview = t.kind === 'report_review';
   const source = isReview ? JSON.parse(t.source_snapshot || '{}') : null;
   const progress = parseProgress(t);
@@ -155,7 +174,7 @@ export function topicAdminPage({ topic: t, events, position, draft, resultHtml, 
   const body = html`
   <div class="page-head">
     <div><h1>${t.title}</h1>
-      <p>${badge(t)} ${position ? `排队第 ${position} 位，` : ''}${isReview ? '后台报告再审议（仅后台可见）' : `提交人 ${t.email}`}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}。
+      <p>${badge(t)} ${position ? `排队第 ${position} 位，` : ''}${isReview ? '后台报告再审议（仅后台可见）' : `提交人 ${t.email}`}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}${t.resubmits ? `，已修改重新提交 ${t.resubmits} 次` : ''}。
       ${isReview ? '' : html`<a href="/topics/${encodeURIComponent(t.public_id)}" target="_blank" rel="noopener">前台详情页</a>`}</p></div>
     <div class="actions">
       ${t.status === 'pending' ? postForm(`/admin/topics/${t.id}/approve`, csrf, html`<button class="btn primary" type="submit">通过审批</button>`) : ''}
@@ -178,9 +197,15 @@ export function topicAdminPage({ topic: t, events, position, draft, resultHtml, 
       ${!isReview && (t.status === 'pending' || t.status === 'queued') ? html`<form method="post" action="/admin/topics/${t.id}/reject" class="reject-form">
         ${csrfField(csrf)}
         <div class="field"><label for="reason">拒绝原因（会通过邮件告知提交人）</label><textarea id="reason" name="reason" maxlength="500" required></textarea></div>
+        <div class="field">
+          ${t.resubmits < RESUBMIT_MAX ? html`<label class="check"><input type="checkbox" name="allow_resubmit" value="1" checked> 允许提交人修改后重新提交（还可 ${RESUBMIT_MAX - t.resubmits} 次）</label>`
+            : html`<span class="hint">已达到重新提交上限（${RESUBMIT_MAX} 次），拒绝后不能再修改重提。</span>`}
+          <span class="hint">拒绝后 ${REJECTED_TTL_DAYS} 天内未重新提交的议题将自动删除（物理删除，提交人与后台均不可见）。</span>
+        </div>
         ${confirmBtn('拒绝并通知', '确认拒绝', 'btn danger')}
       </form>` : ''}
       ${t.reject_reason ? html`<p class="desc"><strong>拒绝原因：</strong>${t.reject_reason}</p>` : ''}
+      ${rejectedNote(t, deadline)}
     </section>
     <section class="panel">
       <h2>讨论进度</h2>
@@ -192,6 +217,8 @@ export function topicAdminPage({ topic: t, events, position, draft, resultHtml, 
         : html`<p class="desc">尚未开始。</p>`}
     </section>
   </div>
+
+  ${revisionsBlock(revisions)}
 
   ${worker ? '' : html`<div class="flash warn">尚未收到讨论执行器的心跳。</div>`}
 

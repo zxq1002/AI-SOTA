@@ -21,6 +21,21 @@ const VERIFY_MAX_SENDS = 5;         // 单个议题最多发送验证邮件次�
 const VERIFY_RESEND_GAP_SEC = 60;   // 两次发送的最小间隔
 const PENDING_PER_EMAIL = 3;        // 同一邮箱同时处于待校验或待审批的议题上限
 const UNVERIFIED_TTL_HOURS = 24;    // 未完成校验的申请保留时长
+export const REJECTED_TTL_DAYS = 3; // 未通过的议题保留时长：期间未修改重新提交则物理删除
+export const RESUBMIT_MAX = 2;      // 每个议题最多修改后重新提交的次数
+
+/** 未通过议题的自动删除时间（ISO）；非未通过状态返回空 */
+export function rejectDeadline(t) {
+  if (!t || t.status !== 'rejected' || !t.reviewed_at) return '';
+  return new Date(Date.parse(t.reviewed_at) + REJECTED_TTL_DAYS * 86400000).toISOString();
+}
+/** 提交人当前能否修改后重新提交：管理员允许、未超次数、未过删除期限 */
+export function canResubmit(t) {
+  return !!t && t.kind === 'discussion' && t.status === 'rejected' && !!t.resubmit_allowed
+    && t.resubmits < RESUBMIT_MAX && rejectDeadline(t) > new Date().toISOString();
+}
+/** 提交人可自行删除的状态：待审批与未通过 */
+export const canWithdraw = (t) => !!t && t.kind === 'discussion' && ['pending', 'rejected'].includes(t.status);
 
 // 访问码：8 位，去掉易混淆字符，显示为 XXXX-XXXX
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -270,13 +285,61 @@ export function createTopicStore(db, { audit }) {
     return t;
   }
 
-  function reject(id, reason, actor) {
+  /** 拒绝；allowResubmit 为真且未用完重提次数时，提交人可在删除期限前修改后重新提交 */
+  function reject(id, reason, actor, { allowResubmit = false } = {}) {
     const why = String(reason || '').trim().slice(0, 500);
     if (!why) throw new UserError('请填写拒绝原因，会通过邮件告知提交人');
-    const t = transition(id, ['pending', 'queued'], 'rejected', { reviewed_at: now(), reject_reason: why }, '管理员未通过审批');
-    audit(actor, 'topic.reject', t.public_id, { title: t.title, reason: why });
+    const cur = get(id);
+    const allow = !!allowResubmit && cur?.kind === 'discussion' && cur.resubmits < RESUBMIT_MAX;
+    const t = transition(id, ['pending', 'queued'], 'rejected', { reviewed_at: now(), reject_reason: why, resubmit_allowed: allow ? 1 : 0 },
+      `管理员未通过审批；${allow ? '可修改后重新提交，' : ''}${REJECTED_TTL_DAYS} 天内未${allow ? '重新提交' : '处理'}将自动删除`);
+    audit(actor, 'topic.reject', t.public_id, { title: t.title, reason: why, allowResubmit: allow });
     return t;
   }
+
+  /** 提交人修改后重新提交：保存被拒版本，议题回到待审批 */
+  function resubmit(publicId, { title, body }) {
+    return db.tx(() => {
+      const t = getByPublicId(publicId);
+      if (!t || t.kind !== 'discussion') throw new UserError('议题不存在', 404);
+      if (t.status !== 'rejected') throw new UserError(`议题当前状态为“${TOPIC_STATUS[t.status]}”，不能重新提交`, 409);
+      if (!t.resubmit_allowed) throw new UserError('管理员未允许此议题修改后重新提交', 409);
+      if (t.resubmits >= RESUBMIT_MAX) throw new UserError(`每个议题最多重新提交 ${RESUBMIT_MAX} 次`, 409);
+      if (!rejectDeadline(t) || rejectDeadline(t) <= now()) throw new UserError('议题已超过保留期限，不能重新提交', 410);
+      const tt = cleanText(title, TOPIC_TITLE_MAX);
+      const bb = cleanText(body, TOPIC_BODY_MAX, { multiline: true });
+      if (!tt.text) throw new UserError('请填写议题标题');
+      if (tt.tooLong) throw new UserError(`议题标题不能超过 ${TOPIC_TITLE_MAX} 个字符`);
+      if (!bb.text) throw new UserError('请填写议题说明');
+      if (bb.tooLong) throw new UserError(`议题说明不能超过 ${TOPIC_BODY_MAX} 个字符`);
+      if (tt.text === t.title && bb.text === t.body) throw new UserError('标题和说明均未修改，请按未通过原因调整后再提交');
+      const waiting = db.get("SELECT COUNT(*) AS n FROM topics WHERE email = :mail AND status IN ('unverified', 'pending')", { mail: t.email }).n;
+      if (waiting >= PENDING_PER_EMAIL) throw new UserError(`该邮箱已有 ${PENDING_PER_EMAIL} 个议题在等待校验或审批，请处理后再提交`, 429);
+      const round = t.resubmits + 1;
+      db.run(`INSERT INTO topic_revisions(topic_id, round, title, body, reject_reason, rejected_at)
+        VALUES(:id, :round, :title, :body, :reason, :at)`, { id: t.id, round, title: t.title, body: t.body, reason: t.reject_reason, at: t.reviewed_at });
+      const res = db.run(`UPDATE topics SET status = 'pending', title = :title, body = :body, resubmits = :round, resubmit_allowed = 0,
+          reject_reason = NULL, reviewed_at = NULL, queued_at = NULL, updated_at = :t
+        WHERE id = :id AND status = 'rejected' AND resubmits = :old`, { title: tt.text, body: bb.text, round, t: now(), id: t.id, old: t.resubmits });
+      if (!Number(res.changes)) throw new UserError('议题状态已变化，请刷新页面后重试', 409);
+      event(t.id, { kind: 'status', message: `提交人已修改议题并重新提交（第 ${round} 次），等待管理员审批` });
+      audit('submitter', 'topic.resubmit', t.public_id, { title: tt.text, round });
+      return get(t.id);
+    });
+  }
+
+  /** 提交人删除自己的议题（待审批或未通过）：物理删除，动态与历次版本随之删除 */
+  function withdraw(publicId) {
+    const t = getByPublicId(publicId);
+    if (!t || t.kind !== 'discussion') throw new UserError('议题不存在', 404);
+    if (!canWithdraw(t)) throw new UserError(`议题当前状态为“${TOPIC_STATUS[t.status]}”，不能删除`, 409);
+    const res = db.run("DELETE FROM topics WHERE id = :id AND status IN ('pending', 'rejected')", { id: t.id });
+    if (!Number(res.changes)) throw new UserError('议题状态已变化，请刷新页面后重试', 409);
+    audit('submitter', 'topic.withdraw', t.public_id, { title: t.title, status: t.status });
+    return t;
+  }
+
+  const revisions = (topicId) => db.all('SELECT * FROM topic_revisions WHERE topic_id = :id ORDER BY round', { id: Number(topicId) || 0 });
 
   function cancel(id, actor) {
     return db.tx(() => {
@@ -366,9 +429,21 @@ export function createTopicStore(db, { audit }) {
     return Number(db.run("DELETE FROM topics WHERE status = 'unverified' AND created_at < :cutoff", { cutoff }).changes);
   }
 
+  /** 未通过且超过保留期限的议题物理删除；每条记一条操作记录 */
+  function purgeRejected() {
+    const cutoff = new Date(Date.now() - REJECTED_TTL_DAYS * 86400000).toISOString();
+    let n = 0;
+    for (const t of db.all("SELECT id, public_id, title FROM topics WHERE status = 'rejected' AND kind = 'discussion' AND reviewed_at < :cutoff", { cutoff })) {
+      if (!Number(db.run("DELETE FROM topics WHERE id = :id AND status = 'rejected' AND reviewed_at < :cutoff", { id: t.id, cutoff }).changes)) continue;
+      audit('system', 'topic.expire', t.public_id, { title: t.title });
+      n++;
+    }
+    return n;
+  }
+
   return {
     get, getByPublicId, events, event, create, verifyByCode, verifyByToken, prepareVerifyResend, commitVerifyResend, prepareAccess, commitAccess, checkAccess,
-    listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, cancel, requeue, remove,
-    claim, report, complete, fail, linkReport, byReport, purgeUnverified, createReportReview, latestReviews,
+    listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, resubmit, withdraw, revisions, cancel, requeue, remove,
+    claim, report, complete, fail, linkReport, byReport, purgeUnverified, purgeRejected, createReportReview, latestReviews,
   };
 }

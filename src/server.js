@@ -38,6 +38,9 @@ async function maintenance() {
       const audits = store.purgeAudit(config.auditRetentionDays);
       if (audits) app.log.info(`已清理 ${audits} 条超过保留期的操作记录`);
     }
+    // 未通过的议题按删除期限清理：随每 10 分钟的维护执行，实际删除最多晚于期限 10 分钟
+    const rejected = app.topics.purgeRejected();
+    if (rejected) app.log.info(`已删除 ${rejected} 个超过保留期限的未通过议题`);
     // Briefing TTL and OAuth codes/windows use their own lifecycle, not report drafts.
     app.briefings.purgeExpiredCandidates();
     await app.briefingOAuth.maintain();

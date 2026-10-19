@@ -318,6 +318,21 @@ export const MIGRATIONS = [
   ALTER TABLE reports ADD COLUMN history_hide TEXT NOT NULL DEFAULT '[]';
   ALTER TABLE versions ADD COLUMN hidden_sections TEXT NOT NULL DEFAULT '[]';
   `,
+  // v15：未通过的议题可由提交人修改后重新提交（管理员拒绝时决定是否允许）；历次被拒的版本存入 topic_revisions
+  `
+  ALTER TABLE topics ADD COLUMN resubmit_allowed INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE topics ADD COLUMN resubmits INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE topic_revisions (
+    id INTEGER PRIMARY KEY,
+    topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL,                -- 第几次提交（1 为首次提交）
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    reject_reason TEXT,
+    rejected_at TEXT,
+    UNIQUE(topic_id, round)
+  );
+  `,
 ];
 
 export function openDb(path) {
