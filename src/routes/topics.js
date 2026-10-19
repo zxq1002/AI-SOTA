@@ -14,6 +14,7 @@ const NEW_COOKIE = 'rs_tnew';
 const NEW_TTL = 30 * 60;
 const GRANT_TTL = 30 * 24 * 3600;
 const PUBLISHED_MSG = '报告已上架，公开发布';
+const PRIVATE_MSG = '报告已上架，私密访问';
 
 /**
  * @param {object} d 依赖：app.js 中的工具函数与状态
@@ -97,19 +98,29 @@ export function createTopicRoutes(d) {
   function withReport(t) {
     if (!t || !t.report_id) return t;
     const r = store.getReport(t.report_id);
-    return r ? { ...t, report_slug: r.slug, report_status: r.status, report_title: r.title } : t;
+    return r ? { ...t, report_slug: r.slug, report_status: r.status, report_title: r.title, report_visibility: r.visibility } : t;
   }
 
-  /** 报告上架后通知议题提交人（后台上架、审核提交并上架时调用） */
+  /**
+   * 报告上架后通知议题提交人（后台上架、审核提交并上架、修改已上架报告的可见范围时调用）。
+   * 按可见范围区分：私密上架只通知一次；之后改为公开再通知一次；公开通知过后不再发信（含新版本、下架再上架）
+   */
   function afterPublish(reportId, req) {
     const t = topics.byReport(reportId);
     if (!t) return;
     const r = store.getReport(reportId);
     if (!r || r.status !== 'published') return;
-    // 只在首次上架时通知；之后提交新版本或下架再上架不重复发信
-    if (topics.events(t.id).some((e) => e.kind === 'status' && e.message === PUBLISHED_MSG)) return;
+    const announced = new Set(topics.events(t.id).filter((e) => e.kind === 'status').map((e) => e.message));
+    if (announced.has(PUBLISHED_MSG)) return;
+    const reportUrl = mailUrl(`/r/${encodeURIComponent(r.slug)}`);
+    if (r.visibility === 'private') {
+      if (announced.has(PRIVATE_MSG)) return;
+      topics.event(t.id, { kind: 'status', message: PRIVATE_MSG });
+      notify(t, mail.privatePublishedMail({ topic: t, reportUrl }));
+      return;
+    }
     topics.event(t.id, { kind: 'status', message: PUBLISHED_MSG });
-    notify(t, mail.publishedMail({ topic: t, reportUrl: mailUrl(`/r/${encodeURIComponent(r.slug)}`) }));
+    notify(t, mail.publishedMail({ topic: t, reportUrl, wasPrivate: announced.has(PRIVATE_MSG) }));
   }
 
   // ============================================================

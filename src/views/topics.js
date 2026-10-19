@@ -73,7 +73,7 @@ export function topicsPage({ topics, pending, queueBusy = false, canSubmit, isAd
       </div>
     </div>
     <div class="ti-actions">
-      ${t.report_status === 'published' && t.report_slug ? html`<a class="btn" href="/r/${encodeURIComponent(t.report_slug)}">阅读报告</a>` : ''}
+      ${t.report_status === 'published' && t.report_slug ? html`<a class="btn" href="/r/${encodeURIComponent(t.report_slug)}">${t.report_visibility === 'private' ? '阅读报告（需口令）' : '阅读报告'}</a>` : ''}
       <a class="btn" href="${pidUrl(t)}">详情</a>
     </div>
   </li>`)}</ol>` : html`<div class="empty"><strong>暂无公开的议题</strong>通过审批的议题会出现在这里。</div>`}
@@ -201,7 +201,9 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, a
       <div class="topic-body">${topic.body}</div>
     </section>
     ${topic.status === 'rejected' && topic.reject_reason ? html`<section class="topic-card topic-reject"><h2>未通过原因</h2><p>${topic.reject_reason}</p></section>` : ''}
-    ${s.key === 'published' && topic.report_slug ? html`<section class="topic-card"><h2>报告已上架</h2><p><a class="btn primary" href="/r/${encodeURIComponent(topic.report_slug)}">阅读公开报告</a></p></section>` : ''}
+    ${s.key === 'published' && topic.report_slug ? (topic.report_visibility === 'private'
+      ? html`<section class="topic-card"><h2>报告已上架（私密访问）</h2><p class="muted-line">该报告需凭访问口令阅读，口令由管理员另行提供。</p><p><a class="btn primary" href="/r/${encodeURIComponent(topic.report_slug)}">阅读报告</a></p></section>`
+      : html`<section class="topic-card"><h2>报告已上架</h2><p><a class="btn primary" href="/r/${encodeURIComponent(topic.report_slug)}">阅读公开报告</a></p></section>`) : ''}
     ${resultHtml ? html`<section class="topic-card topic-result">
       <h2>讨论结果${topic.result_title ? html`：${topic.result_title}` : ''}</h2>
       ${s.key !== 'published' ? html`<p class="muted-line">报告尚未上架，以下内容仅对提交人可见；上架前管理员会按脱敏规则审核。</p>` : ''}

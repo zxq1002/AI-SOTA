@@ -737,6 +737,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         visibility: b.visibility, pinned: b.pinned === '1', password: b.password ? String(b.password) : undefined,
         clearPassword: b.clear_password === '1',
       }, actor(req));
+      // 已上架的议题报告由私密改为公开时，通知议题提交人
+      if (r.status === 'published') topicRoutes.afterPublish(r.id, req);
       setFlash(reply, r.visibility === 'private' && !r.password_hash ? 'warn' : 'ok',
         r.visibility === 'private' && !r.password_hash ? '已保存。私密报告尚未设置访问口令，读者暂时无法访问。' : '已保存');
       return redirectBack(reply, `/admin/reports/${r.id}`);

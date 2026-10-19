@@ -230,7 +230,7 @@ export function createTopicStore(db, { audit }) {
   // ---------- 前台列表 ----------
   function listPublic() {
     return db.all(`SELECT t.id, t.public_id, t.title, t.email, t.status, t.created_at, t.queued_at, t.started_at, t.finished_at,
-        t.progress, r.slug AS report_slug, r.status AS report_status
+        t.progress, r.slug AS report_slug, r.status AS report_status, r.visibility AS report_visibility
       FROM topics t LEFT JOIN reports r ON r.id = t.report_id
       WHERE t.kind = 'discussion' AND t.status IN ('queued', 'discussing', 'completed', 'failed')
       ORDER BY CASE t.status WHEN 'discussing' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
