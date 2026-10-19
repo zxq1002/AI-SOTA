@@ -416,12 +416,14 @@ test('v11 文件库升级保留公共客户端、旧 access/refresh 和授权；
   );
   // 撤销 v14：报告与版本的更新历史隐藏字段
   db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
+  // 撤销 v15：议题修改重提字段与历次版本表
+  db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
   db.setMeta('schema_version', '11');
   db.close();
   db = openDb(file);
   t.after(() => db.close());
   const resumed = setup(db);
-  assert.equal(db.getMeta('schema_version'), '14');
+  assert.equal(db.getMeta('schema_version'), '15');
   const row = db.get('SELECT * FROM briefing_oauth_clients WHERE client_id=:id', { id: client.client_id });
   assert.equal(row.token_endpoint_auth_method, 'none');
   assert.equal(row.client_secret_hash, null);

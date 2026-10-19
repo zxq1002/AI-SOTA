@@ -1,5 +1,7 @@
 // 议题通知邮件（纯文本）
 import { config } from '../config.js';
+import { dateTime } from './html.js';
+import { REJECTED_TTL_DAYS } from '../services/topics.js';
 
 export const sign = () => `\n\n——\n${config.siteTitle}\n此邮件由系统自动发送，请勿直接回复。`;
 const quoteTitle = (t) => `《${t.title}》`;
@@ -37,7 +39,12 @@ export function approvedMail({ topic, detailUrl, position }) {
   };
 }
 
-export function rejectedMail({ topic, reason }) {
+export function rejectedMail({ topic, reason, detailUrl = '', deadline = '', canResubmit = false }) {
+  const by = deadline ? `在北京时间 ${dateTime(deadline)} 前` : `在 ${REJECTED_TTL_DAYS} 天内`;
+  const at = deadline ? `于北京时间 ${dateTime(deadline)}` : `在 ${REJECTED_TTL_DAYS} 天后`;
+  const next = canResubmit
+    ? `你可以${by}按上述原因修改后重新提交（打开下方链接，凭访问码进入，在“修改后重新提交”中编辑标题与说明），议题会回到管理员审批；也可以直接删除。逾期未重新提交的，议题将自动删除，无法恢复。`
+    : `此议题不能修改后重新提交，将${at} 自动删除，无法恢复；在此之前你可以凭访问码查看或删除。如有新的想法，欢迎另行提交议题。`;
   return {
     subject: `【${config.brandName}】议题未通过审批：${topic.title}`.slice(0, 160),
     text: `你好，
@@ -46,7 +53,10 @@ export function rejectedMail({ topic, reason }) {
 
 原因：${reason}
 
-欢迎调整后重新提交。${sign()}`,
+${next}${detailUrl ? `
+
+查看议题：${detailUrl}
+访问码见提交时的验证邮件；遗忘时可在该页面申请发送新访问码。` : ''}${sign()}`,
   };
 }
 

@@ -196,6 +196,174 @@ test('后台审批：通过进入队列并发信，拒绝须填原因并邮件�
   assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'topic.reject'"));
 });
 
+const tick = () => new Promise((ok) => setImmediate(ok));
+const topicRow = (db, pid) => db.get('SELECT * FROM topics WHERE public_id = :pid', { pid });
+
+test('未通过后修改重提：允许时邮件写明期限，提交人凭访问码修改后回到待审批，最多 2 次', async () => {
+  const { app, sent, db } = await makeApp();
+  const { pid, grant } = await submitVerified(app, sent, { title: '初版标题' });
+  const mine = { [grant.name]: grant.value };
+  const id = topicRow(db, pid).id;
+  const { cookie, csrf } = await adminCookie(app);
+  const admin = { rs_sess: cookie };
+  let page = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+  assert.match(page.body, /name="allow_resubmit" value="1" checked/);
+  assert.match(page.body, /3 天内未重新提交的议题将自动删除/);
+  await post(app, `/admin/topics/${id}/reject`, { _csrf: csrf, reason: '范围过宽', allow_resubmit: '1' }, admin);
+  await tick();
+  const m = sent[sent.length - 1];
+  assert.match(m.subject, /未通过审批/);
+  assert.match(m.text, /北京时间 \d{4}-\d{2}-\d{2} \d{2}:\d{2} 前按上述原因修改后重新提交/);
+  assert.ok(m.text.includes(`https://reports.test/topics/${pid}`));
+  let t = topicRow(db, pid);
+  assert.equal(t.resubmit_allowed, 1);
+  assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'topic.reject' AND detail LIKE '%\"allowResubmit\":true%'"));
+
+  // 提交人页面：未通过原因、期限、重提表单与删除入口；未授权与管理员前台只读
+  page = await app.inject({ url: `/topics/${pid}`, cookies: mine });
+  assert.match(page.body, /范围过宽/);
+  assert.match(page.body, /还可重新提交 2 次/);
+  assert.match(page.body, /action="\/topics\/[^"]+\/resubmit"/);
+  assert.match(page.body, /action="\/topics\/[^"]+\/withdraw"/);
+  assert.ok(!(await app.inject({ url: `/topics/${pid}` })).body.includes('/resubmit'));
+  assert.ok(!(await app.inject({ url: `/topics/${pid}`, cookies: admin })).body.includes('/resubmit'), '管理员前台只读');
+
+  // 未授权、跨源、未修改均不处理
+  let r = await post(app, `/topics/${pid}/resubmit`, { title: '新标题', body: '新说明' });
+  assert.equal(r.statusCode, 303);
+  r = await app.inject({ method: 'POST', url: `/topics/${pid}/resubmit`, headers: { ...form, origin: 'https://evil.test' }, cookies: mine, payload: 'title=x&body=y' });
+  assert.equal(r.statusCode, 403);
+  r = await post(app, `/topics/${pid}/resubmit`, { title: '初版标题', body: '背景与问题说明' }, mine);
+  assert.equal(r.statusCode, 400);
+  assert.match(r.body, /均未修改/);
+  assert.match(r.body, /value="初版标题"/, '出错时保留输入');
+  assert.equal(topicRow(db, pid).status, 'rejected');
+
+  r = await post(app, `/topics/${pid}/resubmit`, { title: '收窄后的标题', body: '只讨论推理成本' }, mine);
+  assert.equal(r.statusCode, 303);
+  assert.equal(r.headers.location, `/topics/${pid}?ok=resubmitted`);
+  t = topicRow(db, pid);
+  assert.equal(t.status, 'pending');
+  assert.equal(t.title, '收窄后的标题');
+  assert.equal(t.resubmits, 1);
+  assert.equal(t.resubmit_allowed, 0);
+  assert.equal(t.reject_reason, null);
+  assert.equal(t.access_hash, topicRow(db, pid).access_hash);
+  const rev = db.all('SELECT * FROM topic_revisions WHERE topic_id = :id', { id });
+  assert.equal(rev.length, 1);
+  assert.equal(rev[0].round, 1);
+  assert.equal(rev[0].title, '初版标题');
+  assert.equal(rev[0].reject_reason, '范围过宽');
+  assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'topic.resubmit'"));
+  page = await app.inject({ url: `/topics/${pid}?ok=resubmitted`, cookies: mine });
+  assert.match(page.body, /已重新提交，议题回到管理员审批/);
+  assert.match(page.body, /提交人已修改议题并重新提交（第 1 次）/);
+  assert.ok(!page.body.includes('/resubmit"'), '待审批时不再显示重提表单');
+  assert.match(page.body, /\/withdraw"/, '待审批仍可删除');
+  page = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+  assert.match(page.body, /历次提交/);
+  assert.match(page.body, /第 1 次提交：初版标题/);
+  assert.match(page.body, /已修改重新提交 1 次/);
+
+  // 第 2 次重提后达到上限：再拒绝时不能允许重提
+  await post(app, `/admin/topics/${id}/reject`, { _csrf: csrf, reason: '仍需补充背景', allow_resubmit: '1' }, admin);
+  r = await post(app, `/topics/${pid}/resubmit`, { title: '第三版', body: '补充了背景' }, mine);
+  assert.equal(r.statusCode, 303);
+  assert.equal(topicRow(db, pid).resubmits, 2);
+  page = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+  assert.ok(!page.body.includes('name="allow_resubmit"'));
+  assert.match(page.body, /已达到重新提交上限（2 次）/);
+  await post(app, `/admin/topics/${id}/reject`, { _csrf: csrf, reason: '不适合讨论', allow_resubmit: '1' }, admin);
+  await tick();
+  assert.equal(topicRow(db, pid).resubmit_allowed, 0);
+  assert.match(sent[sent.length - 1].text, /此议题不能修改后重新提交，将于北京时间 .+ 自动删除/);
+  page = await app.inject({ url: `/topics/${pid}`, cookies: mine });
+  assert.ok(!page.body.includes('/resubmit"'));
+  assert.match(page.body, /此议题不能修改后重新提交/);
+  r = await post(app, `/topics/${pid}/resubmit`, { title: '第四版', body: '再改' }, mine);
+  assert.equal(r.statusCode, 409);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_revisions WHERE topic_id = :id', { id }).n, 2);
+});
+
+test('管理员不允许重提时只能查看或删除；提交人可删除待审批与未通过的议题，其他状态不可', async () => {
+  const { app, sent, db } = await makeApp();
+  const a = await submitVerified(app, sent, { title: '议题甲', email: 'a1@example.com' });
+  const b = await submitVerified(app, sent, { title: '议题乙', email: 'b1@example.com' });
+  const c = await submitVerified(app, sent, { title: '议题丙', email: 'c1@example.com' });
+  const { cookie, csrf } = await adminCookie(app);
+  const admin = { rs_sess: cookie };
+  const ida = topicRow(db, a.pid).id;
+  await post(app, `/admin/topics/${ida}/reject`, { _csrf: csrf, reason: '与站点主题无关' }, admin);
+  await tick();
+  assert.match(sent[sent.length - 1].text, /此议题不能修改后重新提交/);
+  const mineA = { [a.grant.name]: a.grant.value };
+  let page = await app.inject({ url: `/topics/${a.pid}`, cookies: mineA });
+  assert.ok(!page.body.includes('/resubmit"'));
+  assert.match(page.body, /删除议题/);
+  let r = await post(app, `/topics/${a.pid}/resubmit`, { title: '改', body: '改' }, mineA);
+  assert.equal(r.statusCode, 409);
+  assert.match(r.body, /未允许/);
+
+  // 未授权不能删除
+  r = await post(app, `/topics/${a.pid}/withdraw`, {});
+  assert.equal(r.statusCode, 303);
+  assert.ok(topicRow(db, a.pid));
+  // 删除未通过的议题：物理删除，动态一并删除，记操作记录，授权 Cookie 清除
+  r = await post(app, `/topics/${a.pid}/withdraw`, {}, mineA);
+  assert.equal(r.statusCode, 200);
+  assert.match(r.body, /议题已删除/);
+  assert.ok(r.cookies.some((x) => x.name === a.grant.name && !x.value));
+  assert.equal(topicRow(db, a.pid), undefined);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_events WHERE topic_id = :id', { id: ida }).n, 0);
+  assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'topic.withdraw' AND actor = 'submitter'"));
+  assert.equal((await app.inject({ url: `/topics/${a.pid}` })).statusCode, 404);
+
+  // 待审批可删除
+  r = await post(app, `/topics/${b.pid}/withdraw`, {}, { [b.grant.name]: b.grant.value });
+  assert.equal(r.statusCode, 200);
+  assert.equal(topicRow(db, b.pid), undefined);
+
+  // 已通过（排队中）不可删除，也不显示入口
+  await post(app, `/admin/topics/${topicRow(db, c.pid).id}/approve`, { _csrf: csrf }, admin);
+  const mineC = { [c.grant.name]: c.grant.value };
+  page = await app.inject({ url: `/topics/${c.pid}`, cookies: mineC });
+  assert.ok(!page.body.includes('/withdraw"'));
+  r = await post(app, `/topics/${c.pid}/withdraw`, {}, mineC);
+  assert.equal(r.statusCode, 409);
+  assert.equal(topicRow(db, c.pid).status, 'queued');
+});
+
+test('未通过超过 3 天：前台按已删除处理，不能重提，定时清理物理删除并记操作记录；重提计入待审名额', async () => {
+  const { app, sent, db } = await makeApp();
+  const old = await submitVerified(app, sent, { title: '过期议题', email: 'old@example.com' });
+  const fresh = await submitVerified(app, sent, { title: '未过期议题', email: 'new@example.com' });
+  const { cookie, csrf } = await adminCookie(app);
+  const admin = { rs_sess: cookie };
+  for (const x of [old, fresh]) await post(app, `/admin/topics/${topicRow(db, x.pid).id}/reject`, { _csrf: csrf, reason: '请收窄范围', allow_resubmit: '1' }, admin);
+  // 先完成一次重提再被拒，确认历次版本随议题删除
+  const oldId = topicRow(db, old.pid).id;
+  await post(app, `/topics/${old.pid}/resubmit`, { title: '过期议题 v2', body: '收窄' }, { [old.grant.name]: old.grant.value });
+  await post(app, `/admin/topics/${oldId}/reject`, { _csrf: csrf, reason: '仍过宽', allow_resubmit: '1' }, admin);
+  const past = new Date(Date.now() - (3 * 86400000 + 60000)).toISOString();
+  db.run('UPDATE topics SET reviewed_at = :t WHERE id = :id', { t: past, id: oldId });
+  const mineOld = { [old.grant.name]: old.grant.value };
+  assert.equal((await app.inject({ url: `/topics/${old.pid}`, cookies: mineOld })).statusCode, 404, '过期待清理的按已删除处理');
+  assert.equal((await post(app, `/topics/${old.pid}/resubmit`, { title: 'x', body: 'y' }, mineOld)).statusCode, 404);
+  assert.throws(() => app.topics.resubmit(old.pid, { title: 'x', body: 'y' }), /超过保留期限/);
+  assert.equal(app.topics.purgeRejected(), 1);
+  assert.equal(topicRow(db, old.pid), undefined);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_revisions WHERE topic_id = :id', { id: oldId }).n, 0);
+  assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'topic.expire' AND actor = 'system' AND target = :pid", { pid: old.pid }));
+  assert.ok(topicRow(db, fresh.pid), '未过期的保留');
+  assert.equal(app.topics.purgeRejected(), 0);
+
+  // 同一邮箱已有 3 个待校验或待审批的议题时不能重提
+  for (let i = 0; i < 3; i++) app.topics.create({ title: `占位 ${i}`, body: '说明', email: 'new@example.com' });
+  const r = await post(app, `/topics/${fresh.pid}/resubmit`, { title: '未过期议题 v2', body: '收窄' }, { [fresh.grant.name]: fresh.grant.value });
+  assert.equal(r.statusCode, 429);
+  assert.equal(topicRow(db, fresh.pid).status, 'rejected');
+});
+
 test('执行器接口：令牌校验、同一时间只讨论一个议题、进度、取消、完成', async () => {
   const { app, sent, db } = await makeApp();
   for (const t of ['议题 F', '议题 G']) await submitVerified(app, sent, { title: t, email: `${t.slice(-1)}@example.com` });
@@ -510,13 +678,15 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   db.exec('ALTER TABLE topics DROP COLUMN verify_send_attempted_at');
   // 撤销 v14：报告与版本的更新历史隐藏字段
   db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
+  // 撤销 v15：议题修改重提字段与历次版本表
+  db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
   db.setMeta('schema_version', '6');
   db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,created_at,updated_at)
     VALUES('legacy','历史议题','正文','legacy@example.com','pending','old-hash','2026-10-02','2026-10-02')`);
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '14');
+    assert.equal(db.getMeta('schema_version'), '15');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
     assert.equal(topic.kind, 'discussion');
@@ -732,13 +902,15 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   db.exec('ALTER TABLE topics DROP COLUMN verify_send_attempted_at');
   // 撤销 v14：报告与版本的更新历史隐藏字段
   db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
+  // 撤销 v15：议题修改重提字段与历次版本表
+  db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
   db.setMeta('schema_version', '7');
   db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,verify_sends,verify_sent_at,created_at,updated_at)
     VALUES('v7','旧议题','正文','v7@example.com','unverified','old-hash',4,'2026-10-02','2026-10-02','2026-10-02')`);
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '14');
+    assert.equal(db.getMeta('schema_version'), '15');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);
