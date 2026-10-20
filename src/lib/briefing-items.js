@@ -66,15 +66,32 @@ function splitNotes(seg) {
   }
   return depth ? null : { outer: outer.trim(), notes };
 }
-// 出现这些词的内容可能是影响理解的限定，不能随来源括号删除
-const LIMIT_WORDS = /预览|验证|未确认|待确认|尚未确认|未经确认|证实|推测|推断|传闻|据称|据传|爆料|泄露|非官方|测试版|beta|实验|草案|提案|仅限|限定|疑似|可能/i;
-// 可确认为来源元信息的附注：时间说明，或作者、赞助等署名说明；其余附注无法确认含义
-const TIME_NOTE = /UTC|GMT|北京时间|时区|时刻|时间戳|published_at|\d{1,2}:\d{2}|\d{1,2}(?:am|pm)|日期/i;
-const BYLINE_NOTE = /作者|赞助|成员文章|Member Post|Sponsored/i;
-const noteIsMeta = (n) => !LIMIT_WORDS.test(n) && (TIME_NOTE.test(n) || BYLINE_NOTE.test(n));
+// 来源括号的固定格式：每个小句都须被下列格式完整匹配，有任何未匹配的文字即无法确认其含义。
+// 不使用关键词搜索，混在署名或时间说明中的“未经独立核实”“尚不可用于生产”等不会被当作元信息删除。
+const re = (src) => new RegExp(`^(?:${src})$`, 'iu');
+const ORG = String.raw`[A-Za-z0-9][A-Za-z0-9 .&/+'’-]{0,39}`;
+// 署名只认拉丁字母人名（首字母大写的词）；中文短语与人名无法区分，出现时整组保留
+const PERSON = String.raw`[A-Z][\p{L}'’.-]*(?:\s+[A-Z][\p{L}'’.-]*)*`;
+const BYLINE = new RegExp(String.raw`^作者\s*(?:${ORG}\s*的\s*)?${PERSON}(?:\s*、\s*${PERSON})*$`, 'u');
+const ROLE = String.raw`${ORG}\s*(?:员工|技术负责人|负责人|维护者|文档审阅者|审阅者|工程师|研究员|联合创始人|创始人|Ambassador|CTO|CEO)`;
+const TIME = String.raw`(?:\d{4}-\d{2}-\d{2}\s+)?(?:\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))`;
+const ZONE = String.raw`(?:太平洋|东部|西部|中部|北京|UTC)(?:时间)?`;
+const NOTE_CLAUSES = [
+  BYLINE,
+  re(String.raw`(?:页面列明为\s*)?${ROLE}(?:\s*、\s*${ROLE})*`),
+  re(String.raw`Member Post|Sponsored|成员文章|赞助文章|${ORG}\s*赞助文章|文章标注由\s*${ORG}\s*赞助`),
+  re(String.raw`(?:原文元数据|原文页面显示|原文|页面标注|页面显示)\s*${TIME}(?:\s*(?:UTC|GMT))?`),
+  re(String.raw`北京时间`),
+  re(String.raw`(?:[A-Za-z]+\s+){0,3}published_at\s*为\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z`),
+  re(String.raw`(?:页面|原文)?(?:未标|仅标注?|未给出)(?:时区|时刻|日期)|时区未(?:写明|标注)|未能取得\s*API\s*时间戳确认`),
+  re(String.raw`按${ZONE}(?:或${ZONE})?折算均?落在窗口内`),
+];
+const SOURCE_NAME = re(String.raw`${ORG}(?:\s*(?:博客|官方博客|官方公告|官方文档|官网|文档|公告|新闻|社区|论坛))?`);
+const clauses = (text) => text.split(/[，,；;]/).map((c) => c.trim());
+const noteIsMeta = (note) => clauses(note).every((c) => c && NOTE_CLAUSES.some((r) => r.test(c)));
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?$/;
-// 来源括号：“来源 · 日期 · 类型”。删除前逐项核对全部内容：日期项只能是日期与时刻，其后各项只能是已知来源类型、
-// 单个“作者 某某”或限定语，所有括号附注须为时间或署名说明，来源名不含限定词；任一处无法确认则整组保留
+// 来源括号：“来源 · 日期 · 类型”。删除前逐项完整匹配：来源名（其后可跟署名小句）、仅含日期与时刻的日期项、
+// 已知来源类型或限定语、单个署名；所有括号附注的每个小句都须是固定的时间或署名格式。任一处未完整匹配则整组保留
 function isSourceMeta(inner) {
   const parts = [];
   let depth = 0, cur = '';
@@ -86,14 +103,14 @@ function isSourceMeta(inner) {
   parts.push(cur.trim());
   const segs = parts.map(splitNotes);
   if (segs.some((x) => !x || !x.outer) || segs.some((x) => !x.notes.every(noteIsMeta))) return false;
-  const dateAt = segs.findIndex((x) => DATE_ONLY.test(x.outer));
   // 只有日期（可带时刻）的括号视为日期后缀
-  if (segs.length === 1) return dateAt === 0;
-  if (dateAt !== 1 || LIMIT_WORDS.test(segs[0].outer)) return false;
+  if (segs.length === 1) return DATE_ONLY.test(segs[0].outer);
+  if (!DATE_ONLY.test(segs[1].outer)) return false;
+  const [name, ...bylines] = clauses(segs[0].outer);
+  if (!SOURCE_NAME.test(name) || !bylines.every((c) => BYLINE.test(c))) return false;
   return segs.slice(2).every(({ outer }) => {
-    const main = outer.replace(/^来源类型\s*[：:]\s*/, '');
-    if (/^作者\s*\S/.test(main)) return /^作者\s*[^，,；;]+$/.test(main) && !LIMIT_WORDS.test(main);
-    const words = main.split(/[/／，,、]\s*/).map((w) => w.trim()).filter(Boolean);
+    if (outer.startsWith('作者')) return BYLINE.test(outer);
+    const words = outer.replace(/^来源类型\s*[：:]\s*/, '').split(/[/／，,、]\s*/).map((w) => w.trim()).filter(Boolean);
     return words.length > 0 && words.every((w) => SOURCE_TYPES.has(w) || QUALIFIERS.includes(w));
   });
 }

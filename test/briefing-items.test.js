@@ -106,8 +106,8 @@ test('识别不确定时整篇回退：未知来源、层级不符、编号不�
 test('显示标题清理：评级与来源括号另存，限定语与非来源括号保留', () => {
   assert.deepEqual(cleanItemTitle('标题（P1 值得阅读）'), { title: '标题', rating: 'P1 值得阅读', meta: '', qualifiers: [] });
   assert.equal(cleanItemTitle('标题（推断）').title, '标题（推断）');
-  assert.equal(cleanItemTitle('标题（来源 · 2026-01-02）（P1 值得阅读）').title, '标题', '来源与评级可同时去掉');
-  assert.deepEqual(cleanItemTitle('标题（来源 · 2026-01-02 · 推断）').qualifiers, ['推断']);
+  assert.equal(cleanItemTitle('标题（Example · 2026-01-02）（P1 值得阅读）').title, '标题', '来源与评级可同时去掉');
+  assert.deepEqual(cleanItemTitle('标题（Example · 2026-01-02 · 推断）').qualifiers, ['推断']);
   assert.equal(cleanItemTitle('（仅括号）').title, '（仅括号）', '整个标题都是括号时不清理');
 });
 
@@ -137,7 +137,7 @@ test('列表卡片：以条目标题为主体，系列与日期降为元信息�
 });
 
 test('列表卡片最多展示 5 条，其余提示查看全文', () => {
-  const md = Array.from({ length: 7 }, (_, i) => `### ${i + 1}. 条目${i + 1}（来源 · 2026-01-02）\n\n正文`).join('\n\n');
+  const md = Array.from({ length: 7 }, (_, i) => `### ${i + 1}. 条目${i + 1}（Example · 2026-01-02）\n\n正文`).join('\n\n');
   const page = String(briefingsPage({ list: { items: [card(md)], page: 1, total: 1, limit: 20 }, feeds: [feed] }));
   const list = page.match(/<ol class="briefing-items">([\s\S]*?)<\/ol>/)[1];
   assert.equal((list.match(/\?i=/g) || []).length, 5);
@@ -302,10 +302,19 @@ const NESTED_LIMITS = [
   '某平台发布（InfoQ · 2026-01-02 · 官方发布（仅限预览，尚未验证））',
   '某平台发布（InfoQ · 2026-01-02 尚未验证 · 官方发布）',
   '某平台发布（InfoQ · 2026-01-02 · 作者 A，仅限预览）',
+  // 再次复审：元信息词与未列入任何词表的限定语混排
+  '某平台发布（InfoQ · 2026-01-02 · 媒体报道（作者 A，未经独立核实））',
+  '某平台发布（InfoQ · 2026-01-02（时间戳已记录，但尚不可用于生产） · 官方发布）',
 ];
 
 test('标题清理：类型附注、日期尾部、作者尾部或来源名中出现无法确认的内容时整组保留', () => {
   for (const title of [...NESTED_LIMITS, '某平台发布（InfoQ 仅限预览 · 2026-01-02 · 媒体报道）', '某平台发布（InfoQ · 2026-01-02（页面待确认） · 媒体报道）', '某平台发布（InfoQ · 2026-01-02 · 媒体报道（编辑观点））']) {
+    assert.equal(cleanItemTitle(title).title, title, title);
+  }
+  // 加入“作者/日期/UTC”等元信息词，不会让原本需要保留的未知附注消失
+  for (const title of ['某平台发布（InfoQ · 2026-01-02 · 媒体报道（作者 A，编辑观点））', '某平台发布（InfoQ · 2026-01-02（北京时间，原文 00:00 UTC，数据未复核） · 官方发布）',
+    '某平台发布（InfoQ，作者 A，未复核 · 2026-01-02 · 官方发布）', '某平台发布（InfoQ · 2026-01-02 · 作者 A 未经独立核实）', '某平台发布（InfoQ · 2026-01-02 08:00 UTC 待定 · 官方发布）',
+    '某平台发布（InfoQ · 2026-01-02 · 媒体报道（Google 员工，结论待复核））', '某平台发布（某媒体 · 2026-01-02 · 媒体报道）', '某平台发布（InfoQ · 2026-01-02 · 作者 张三）']) {
     assert.equal(cleanItemTitle(title).title, title, title);
   }
   // 时间说明与署名说明可确认为来源元信息
@@ -319,7 +328,7 @@ test('端到端：嵌套与尾部限定语保留在列表标题、议题标题�
   const { app, b, host } = await publishedApp(t, { markdown: md });
   const list = await app.inject({ url: '/briefings', headers: host });
   const items = extractItems(b.current_version, 'claude');
-  assert.equal(items.length, 3);
+  assert.equal(items.length, NESTED_LIMITS.length);
   for (const [i, title] of NESTED_LIMITS.entries()) {
     assert.ok(list.body.includes(`>${title}</a>`), `列表：${title}`);
     const form = await app.inject({ url: `/topics/new?${new URLSearchParams({ briefing: b.slug, item: items[i].id })}`, headers: host });
