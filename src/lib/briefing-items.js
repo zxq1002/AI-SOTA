@@ -70,8 +70,8 @@ function splitNotes(seg) {
 // 不使用关键词搜索，混在署名或时间说明中的“未经独立核实”“尚不可用于生产”等不会被当作元信息删除。
 const re = (src) => new RegExp(`^(?:${src})$`, 'iu');
 const ORG = String.raw`[A-Za-z0-9][A-Za-z0-9 .&/+'’-]{0,39}`;
-// 署名只认拉丁字母人名（首字母大写的词）；中文短语与人名无法区分，出现时整组保留
-const PERSON = String.raw`[A-Z][\p{L}'’.-]*(?:\s+[A-Z][\p{L}'’.-]*)*`;
+// 署名：首字母大写的拉丁字母人名，或 2–4 个汉字的中文人名；作者不在列表展示，原文保留在议题说明与悬停提示中
+const PERSON = String.raw`(?:[A-Z][\p{L}'’.-]*(?:\s+[A-Z][\p{L}'’.-]*)*|\p{Script=Han}{2,4})`;
 const BYLINE = new RegExp(String.raw`^作者\s*(?:${ORG}\s*的\s*)?${PERSON}(?:\s*、\s*${PERSON})*$`, 'u');
 const ROLE = String.raw`${ORG}\s*(?:员工|技术负责人|负责人|维护者|文档审阅者|审阅者|工程师|研究员|联合创始人|创始人|Ambassador|CTO|CEO)`;
 const TIME = String.raw`(?:\d{4}-\d{2}-\d{2}\s+)?(?:\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))`;
@@ -86,13 +86,15 @@ const NOTE_CLAUSES = [
   re(String.raw`(?:页面|原文)?(?:未标|仅标注?|未给出)(?:时区|时刻|日期)|时区未(?:写明|标注)|未能取得\s*API\s*时间戳确认`),
   re(String.raw`按${ZONE}(?:或${ZONE})?折算均?落在窗口内`),
 ];
-const SOURCE_NAME = re(String.raw`${ORG}(?:\s*(?:博客|官方博客|官方公告|官方文档|官网|文档|公告|新闻|社区|论坛))?`);
+// 来源名不限语言、不做判断：去掉来源括号后原样作为“来源”标记展示，这一位置的文字不会丢失
+const SOURCE_NAME_MAX = 60;
 const clauses = (text) => text.split(/[，,；;]/).map((c) => c.trim());
 const noteIsMeta = (note) => clauses(note).every((c) => c && NOTE_CLAUSES.some((r) => r.test(c)));
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?$/;
-// 来源括号：“来源 · 日期 · 类型”。删除前逐项完整匹配：来源名（其后可跟署名小句）、仅含日期与时刻的日期项、
-// 已知来源类型或限定语、单个署名；所有括号附注的每个小句都须是固定的时间或署名格式。任一处未完整匹配则整组保留
-function isSourceMeta(inner) {
+// 来源括号：“来源 · 日期 · 类型”。删除前逐项完整匹配：日期项只含日期与时刻，其后为已知来源类型、限定语或单个署名，
+// 来源名后只能跟署名小句，所有括号附注的每个小句都须是固定的时间或署名格式；任一处未完整匹配则整组保留。
+// 可删除时返回来源名（原样展示），否则返回 null；只有日期的括号返回空字符串
+function sourceMeta(inner) {
   const parts = [];
   let depth = 0, cur = '';
   for (const c of inner) {
@@ -102,36 +104,38 @@ function isSourceMeta(inner) {
   }
   parts.push(cur.trim());
   const segs = parts.map(splitNotes);
-  if (segs.some((x) => !x || !x.outer) || segs.some((x) => !x.notes.every(noteIsMeta))) return false;
+  if (segs.some((x) => !x || !x.outer) || segs.some((x) => !x.notes.every(noteIsMeta))) return null;
   // 只有日期（可带时刻）的括号视为日期后缀
-  if (segs.length === 1) return DATE_ONLY.test(segs[0].outer);
-  if (!DATE_ONLY.test(segs[1].outer)) return false;
+  if (segs.length === 1) return DATE_ONLY.test(segs[0].outer) ? '' : null;
+  if (!DATE_ONLY.test(segs[1].outer)) return null;
   const [name, ...bylines] = clauses(segs[0].outer);
-  if (!SOURCE_NAME.test(name) || !bylines.every((c) => BYLINE.test(c))) return false;
-  return segs.slice(2).every(({ outer }) => {
+  if (!name || [...name].length > SOURCE_NAME_MAX || !bylines.every((c) => BYLINE.test(c))) return null;
+  const rest = segs.slice(2).every(({ outer }) => {
     if (outer.startsWith('作者')) return BYLINE.test(outer);
     const words = outer.replace(/^来源类型\s*[：:]\s*/, '').split(/[/／，,、]\s*/).map((w) => w.trim()).filter(Boolean);
     return words.length > 0 && words.every((w) => SOURCE_TYPES.has(w) || QUALIFIERS.includes(w));
   });
+  return rest ? name : null;
 }
 
 /**
- * 显示标题：去掉末尾的评级与来源括号（另存为属性），前面的限定语括号保留
- * @returns {{ title: string, rating: string, meta: string, qualifiers: string[] }}
+ * 显示标题：去掉末尾的评级与来源括号（另存为属性），前面的限定语括号保留；来源名单独返回供展示
+ * @returns {{ title: string, rating: string, meta: string, source: string, qualifiers: string[] }}
  */
 export function cleanItemTitle(text) {
   let title = String(text || '').trim();
-  let rating = '', meta = '';
+  let rating = '', meta = '', source = '';
   for (let n = 0; n < 2; n++) {
     const g = trailingGroup(title);
     if (!g) break;
+    const name = !meta ? sourceMeta(g.inner) : null;
     if (!rating && isRating(g.inner)) rating = g.inner.replace(/\s+/g, ' ');
-    else if (!meta && isSourceMeta(g.inner)) meta = g.inner;
+    else if (name !== null) { meta = g.inner; source = name; }
     else break;
     title = title.slice(0, g.start).trimEnd();
   }
   const qualifiers = QUALIFIERS.filter((q) => meta.includes(q) && !title.includes(q));
-  return { title, rating, meta, qualifiers };
+  return { title, rating, meta, source, qualifiers };
 }
 
 /**
@@ -161,7 +165,7 @@ export function extractItems(version, channelKey) {
     const body = numbered ? numbered[2] : text.replace(rule.supplement, '');
     const cleaned = cleanItemTitle(body);
     if (!cleaned.title) return null;
-    items.push({ id, number: numbered ? Number(numbered[1]) : null, supplement: !!supplement, ...cleaned });
+    items.push({ id, number: numbered ? Number(numbered[1]) : null, supplement: !!supplement, original: body.trim(), ...cleaned });
   }
   const numbers = items.filter((it) => it.number !== null).map((it) => it.number);
   // 编号须从 1 起连续；分析小标题若与条目同级并带编号，会打断序列而整篇回退
@@ -202,27 +206,29 @@ const SOURCE_TOO_LONG = '原文链接：地址过长未预填，请在简报中�
 const LINK_TOO_LONG = '简报链接：地址过长未预填，请从科技资讯页面进入该条目';
 
 /**
- * 议题说明：链接整行保留或整行替换为提示，绝不截成半截地址；超长时先压缩系列与条目文字，
+ * 议题说明：链接整行保留或整行替换为提示，绝不截成半截地址；超长时先压缩系列，再压缩来源信息与条目文字，
  * 仍放不下再依次省略原文链接、简报链接
  */
-function draftBody(series, item, links, max) {
-  const build = (s, t, ls) => [`资讯来源：${s}`, `条目：${t}`, ...ls, '', ''].join('\n');
+function draftBody(series, item, meta, links, max) {
+  const build = (s, t, m, ls) => [`资讯来源：${s}`, `条目：${t}`, ...(meta ? [`来源信息：${m}`] : []), ...ls, '', ''].join('\n');
   const [briefingLine, sourceLine] = links;
   const options = [
     [briefingLine, sourceLine],
     [briefingLine, sourceLine && SOURCE_TOO_LONG],
     [LINK_TOO_LONG, sourceLine && SOURCE_TOO_LONG],
   ].map((ls) => ls.filter(Boolean));
+  const len = (x) => chars(x).length;
   for (const ls of options) {
-    const room = max - chars(build('', '', ls)).length;
-    const need = chars(series).length + chars(item).length;
-    if (need <= room) return build(series, item, ls);
-    // 条目文字优先，系列最多占三成；每段至少留出省略号的位置
-    if (room < 2) continue;
-    const s = Math.min(chars(series).length, Math.max(1, Math.floor(room * 0.3)));
-    return build(clip(series, s), clip(item, room - s), ls);
+    const room = max - len(build('', '', '', ls));
+    if (len(series) + len(item) + len(meta) <= room) return build(series, item, meta, ls);
+    // 系列最多占两成；条目与来源信息按原长度比例分配余下空间，每段至少留出省略号的位置
+    if (room < 3) continue;
+    const s = Math.min(len(series), Math.max(1, Math.floor(room * 0.2)));
+    const left = room - s;
+    const m = meta ? Math.min(len(meta), Math.max(1, Math.floor(left * len(meta) / (len(item) + len(meta))))) : 0;
+    return build(clip(series, s), clip(item, left - m), clip(meta, m), ls);
   }
-  return clip(build(series, item, []), max);
+  return clip(build(series, item, meta, []), max);
 }
 
 /**
@@ -243,5 +249,6 @@ export function topicDraft(briefing, itemId, { origin = '', titleMax = 80, bodyM
   const item = `${it.title}${it.qualifiers.length ? `（${it.qualifiers.join('，')}）` : ''}`;
   // 锚点只含字母、数字与连字符，直接写入可读链接；百分号编码会让中文锚点成倍变长
   const links = [`简报链接：${origin}/briefings/${encodeURIComponent(briefing.slug)}#${it.id}`, source ? `原文链接：${source}` : ''];
-  return { title: clip(it.title, titleMax), body: draftBody(series, item, links, bodyMax) };
+  // 被去掉的来源括号原文写入“来源信息”，日期、类型、作者与附注均不丢失
+  return { title: clip(it.title, titleMax), body: draftBody(series, item, it.meta, links, bodyMax) };
 }

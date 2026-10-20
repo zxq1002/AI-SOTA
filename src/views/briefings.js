@@ -73,7 +73,7 @@ function briefingCard(b, filters) {
   if (!items) return html`<li class="briefing-card"><div class="briefing-meta"><time datetime="${b.brief_date}">${b.brief_date}</time><span>${channelName(b)}</span><span>${feedName(b)}</span>${methodBadge(b)}</div><h2><a href="${href}">${titleOf(b)}</a></h2>${time}${summary ? html`<p>${summary}</p>` : ''}${tags}</li>`;
   const shown = items.slice(0, CARD_ITEMS_MAX);
   return html`<li class="briefing-card has-items"><div class="briefing-meta"><time datetime="${b.brief_date}">${b.brief_date}</time><span>${channelName(b)}</span>${methodBadge(b)}<span>AI 生成</span></div><h2 class="briefing-card-series"><a href="${href}">${feedName(b)}</a><span class="briefing-item-count">${items.length} 条</span></h2>
-    <ol class="briefing-items">${shown.map((it) => html`<li><a href="${itemHref(b.slug, it.id)}" title="${it.title}">${it.title}</a>${itemFlags(it)}</li>`)}${items.length > shown.length ? html`<li class="briefing-items-more"><a href="${href}">另有 ${items.length - shown.length} 条，查看全文</a></li>` : ''}</ol>
+    <ol class="briefing-items">${shown.map((it) => html`<li><a href="${itemHref(b.slug, it.id)}" title="${it.original || it.title}">${it.title}</a>${it.source ? html`<span class="briefing-item-source">${it.source}</span>` : ''}${itemFlags(it)}</li>`)}${items.length > shown.length ? html`<li class="briefing-items-more"><a href="${href}">另有 ${items.length - shown.length} 条，查看全文</a></li>` : ''}</ol>
     ${summary ? html`<p class="briefing-card-summary">${summary}</p>` : ''}${tags}</li>`;
 }
 

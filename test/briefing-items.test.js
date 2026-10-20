@@ -104,7 +104,7 @@ test('识别不确定时整篇回退：未知来源、层级不符、编号不�
 });
 
 test('显示标题清理：评级与来源括号另存，限定语与非来源括号保留', () => {
-  assert.deepEqual(cleanItemTitle('标题（P1 值得阅读）'), { title: '标题', rating: 'P1 值得阅读', meta: '', qualifiers: [] });
+  assert.deepEqual(cleanItemTitle('标题（P1 值得阅读）'), { title: '标题', rating: 'P1 值得阅读', meta: '', source: '', qualifiers: [] });
   assert.equal(cleanItemTitle('标题（推断）').title, '标题（推断）');
   assert.equal(cleanItemTitle('标题（Example · 2026-01-02）（P1 值得阅读）').title, '标题', '来源与评级可同时去掉');
   assert.deepEqual(cleanItemTitle('标题（Example · 2026-01-02 · 推断）').qualifiers, ['推断']);
@@ -127,7 +127,7 @@ test('列表卡片：以条目标题为主体，系列与日期降为元信息�
   assert.match(page, /<li class="briefing-card has-items">/);
   assert.match(page, /<h2 class="briefing-card-series"><a href="\/briefings\/brief-x">示例晚报<\/a><span class="briefing-item-count">2 条<\/span><\/h2>/);
   assert.ok(!page.includes('<h2><a href="/briefings/brief-x">示例晚报｜2026-01-02</a></h2>'), '不再以“系列｜日期”作为主标题');
-  assert.match(page, /href="\/briefings\/brief-x\?i=1-[^"#]+#1-[^"]+" title="Example scheduler release（窗口边缘补录）">Example scheduler release（窗口边缘补录）<\/a><span class="briefing-item-flag">厂商自述<\/span>/);
+  assert.match(page, /href="\/briefings\/brief-x\?i=1-[^"#]+#1-[^"]+" title="Example scheduler release（窗口边缘补录）（Example Blog · 2026-01-02 08:00 · 厂商自述）">Example scheduler release（窗口边缘补录）<\/a><span class="briefing-item-source">Example Blog<\/span><span class="briefing-item-flag">厂商自述<\/span>/, '悬停显示完整原标题，来源名单独展示');
   assert.match(page, /<p class="briefing-card-summary">一段比较长的摘要<\/p>/);
   assert.match(page, /<span>AI 生成<\/span>/, '卡片保留 AI 生成标识');
   const fallback = String(briefingsPage({ list: { items: [card('普通正文，没有编号条目。')], page: 1, total: 1, limit: 20 }, feeds: [feed] }));
@@ -236,7 +236,7 @@ test('标题清理：无法确认的括号整组保留，评级夹带限定语�
     assert.equal(r.rating, '');
   }
   assert.deepEqual(cleanItemTitle('某服务上线（Example · 2026-01-02 08:00 · 来源类型：媒体报道/社区文章（作者 A） · 作者 B · 推断）'),
-    { title: '某服务上线', rating: '', meta: 'Example · 2026-01-02 08:00 · 来源类型：媒体报道/社区文章（作者 A） · 作者 B · 推断', qualifiers: ['推断'] }, '已知来源类型、作者与限定语');
+    { title: '某服务上线', rating: '', meta: 'Example · 2026-01-02 08:00 · 来源类型：媒体报道/社区文章（作者 A） · 作者 B · 推断', source: 'Example', qualifiers: ['推断'] }, '已知来源类型、作者与限定语');
   assert.equal(cleanItemTitle('某服务上线（2026-01-02）').title, '某服务上线', '只有日期的括号');
   assert.equal(cleanItemTitle('某服务上线（P2 可选）').rating, 'P2 可选');
 });
@@ -308,13 +308,13 @@ const NESTED_LIMITS = [
 ];
 
 test('标题清理：类型附注、日期尾部、作者尾部或来源名中出现无法确认的内容时整组保留', () => {
-  for (const title of [...NESTED_LIMITS, '某平台发布（InfoQ 仅限预览 · 2026-01-02 · 媒体报道）', '某平台发布（InfoQ · 2026-01-02（页面待确认） · 媒体报道）', '某平台发布（InfoQ · 2026-01-02 · 媒体报道（编辑观点））']) {
+  for (const title of [...NESTED_LIMITS, '某平台发布（InfoQ · 2026-01-02（页面待确认） · 媒体报道）', '某平台发布（InfoQ · 2026-01-02 · 媒体报道（编辑观点））']) {
     assert.equal(cleanItemTitle(title).title, title, title);
   }
   // 加入“作者/日期/UTC”等元信息词，不会让原本需要保留的未知附注消失
   for (const title of ['某平台发布（InfoQ · 2026-01-02 · 媒体报道（作者 A，编辑观点））', '某平台发布（InfoQ · 2026-01-02（北京时间，原文 00:00 UTC，数据未复核） · 官方发布）',
     '某平台发布（InfoQ，作者 A，未复核 · 2026-01-02 · 官方发布）', '某平台发布（InfoQ · 2026-01-02 · 作者 A 未经独立核实）', '某平台发布（InfoQ · 2026-01-02 08:00 UTC 待定 · 官方发布）',
-    '某平台发布（InfoQ · 2026-01-02 · 媒体报道（Google 员工，结论待复核））', '某平台发布（某媒体 · 2026-01-02 · 媒体报道）', '某平台发布（InfoQ · 2026-01-02 · 作者 张三）']) {
+    '某平台发布（InfoQ · 2026-01-02 · 媒体报道（Google 员工，结论待复核））']) {
     assert.equal(cleanItemTitle(title).title, title, title);
   }
   // 时间说明与署名说明可确认为来源元信息
@@ -335,5 +335,35 @@ test('端到端：嵌套与尾部限定语保留在列表标题、议题标题�
     assert.ok(form.body.includes(`value="${title}"`), `议题标题：${title}`);
     assert.ok(form.body.includes(`条目：${title}\n`), `议题说明：${title}`);
   }
+});
+
+test('来源名不限语言：中英文来源名原样作为来源标记展示，来源位置的文字不会丢失', () => {
+  assert.deepEqual(cleanItemTitle('某平台发布（机器之心 · 2026-01-02 · 媒体报道）'), { title: '某平台发布', rating: '', meta: '机器之心 · 2026-01-02 · 媒体报道', source: '机器之心', qualifiers: [] });
+  assert.equal(cleanItemTitle('某平台发布（InfoQ 仅限预览 · 2026-01-02 · 媒体报道）').source, 'InfoQ 仅限预览', '误写在来源位置的文字随来源标记展示');
+  assert.equal(cleanItemTitle('某平台发布（InfoQ · 2026-01-02 · 作者 张三）').title, '某平台发布', '中文作者名');
+  assert.equal(cleanItemTitle('某平台发布（某媒体，作者 李四 · 2026-01-02 · 媒体报道）').source, '某媒体');
+  assert.equal(cleanItemTitle(`某平台发布（${'长'.repeat(61)} · 2026-01-02 · 媒体报道）`).source, '', '来源名过长时整组保留');
+  assert.equal(cleanItemTitle('某平台发布（2026-01-02）').source, '', '只有日期的括号没有来源名');
+});
+
+test('端到端：中文来源名展示为来源标记，议题说明写入完整来源信息', async (t) => {
+  const md = '### 1. 某平台发布新能力（机器之心 · 2026-01-02 08:00（北京时间） · 媒体报道（作者 张三））\n\n- **原文链接**：[a](https://example.com/a)\n';
+  const { app, b, host } = await publishedApp(t, { markdown: md });
+  const list = await app.inject({ url: '/briefings', headers: host });
+  assert.ok(list.body.includes('>某平台发布新能力</a><span class="briefing-item-source">机器之心</span>'));
+  assert.ok(list.body.includes('title="某平台发布新能力（机器之心 · 2026-01-02 08:00（北京时间） · 媒体报道（作者 张三））"'));
+  const [item] = extractItems(b.current_version, 'claude');
+  const form = await app.inject({ url: `/topics/new?${new URLSearchParams({ briefing: b.slug, item: item.id })}`, headers: host });
+  assert.match(form.body, /value="某平台发布新能力"/);
+  assert.ok(form.body.includes('条目：某平台发布新能力\n来源信息：机器之心 · 2026-01-02 08:00（北京时间） · 媒体报道（作者 张三）\n'));
+});
+
+test('议题说明：来源信息与条目文字按比例压缩，链接仍完整', () => {
+  const b = card(`### 1. ${'很长的条目标题'.repeat(30)}（Example · 2026-01-02 · 媒体报道（作者 ${'Alice '.repeat(80).trim()}））\n\n- **原文链接**：[a](https://example.com/a)\n`);
+  const [first] = extractItems(b.current_version, 'claude');
+  const d = topicDraft(b, first.id, { origin: 'https://site.test', bodyMax: 1000 });
+  assert.ok([...d.body].length <= 1000);
+  assert.match(d.body, /\n来源信息：Example · 2026-01-02 · 媒体报道（作者 Alice[^\n]*…\n/);
+  assert.ok(d.body.includes('原文链接：https://example.com/a\n') && d.body.includes(`#${first.id}\n`));
 });
 

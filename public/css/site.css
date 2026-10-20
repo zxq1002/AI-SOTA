@@ -1125,9 +1125,14 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .briefing-items li::before { content: ''; flex: 0 0 5px; height: 5px; border-radius: 50%; background: var(--line-strong); transform: translateY(-3px); }
 .briefing-items a { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-lg); line-height: 1.6; color: var(--ink); text-decoration: none; }
 .briefing-items a:hover { color: var(--accent); text-decoration: underline; }
+/* 来源名原样展示（不限语言），限宽省略，标题优先 */
+.briefing-item-source { flex: 0 1 auto; max-width: 11em; min-width: 2.5em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--fs-sm); }
+.briefing-item-source::before { content: '· '; }
 .briefing-item-flag { flex: 0 0 auto; padding: 0 6px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: var(--fs-xs); line-height: 1.6; white-space: nowrap; }
 .briefing-items .briefing-items-more a { font-size: var(--fs-sm); color: var(--muted); }
 .briefing-card.has-items > .briefing-card-summary { margin: 12px 0 0; font-size: var(--fs-sm); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 .briefing-prose .briefing-item-topic { margin: -.3em 0 1em; font-size: var(--fs-sm); }
 .briefing-prose .briefing-item-topic a { color: var(--accent); }
-@media (max-width: 700px) { .briefing-filter-main > label { flex: 1 1 calc(50% - 4px); } .briefing-filter-main > .briefing-filter-q { flex-basis: 100%; } .briefing-filter-extra label { flex: 1 1 100%; } .briefing-public { padding-top: 30px; } .briefing-items a { font-size: var(--fs-md); } }
+@media (max-width: 700px) { .briefing-filter-main > label { flex: 1 1 calc(50% - 4px); } .briefing-filter-main > .briefing-filter-q { flex-basis: 100%; } .briefing-filter-extra label { flex: 1 1 100%; } .briefing-public { padding-top: 30px; } .briefing-items a { font-size: var(--fs-md); }
+  /* 窄屏：标题独占一行，来源与标记换到下方小字行，来源名不被挤成省略号 */
+  .briefing-items li { flex-wrap: wrap; row-gap: 0; } .briefing-items a { flex: 1 1 calc(100% - 11px); } .briefing-items a + * { margin-left: 11px; } .briefing-item-source { max-width: calc(100% - 11px); } .briefing-item-source::before { content: none; } }
