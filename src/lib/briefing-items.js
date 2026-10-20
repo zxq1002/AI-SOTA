@@ -52,19 +52,29 @@ function trailingGroup(text) {
 }
 // 评级括号只认“P1”或“P1 值得阅读”这类完整写法，夹带其他片段（如“P1 值得阅读 · 厂商自述”）时不去掉
 const isRating = (inner) => /^P[0-3](?:\s+(?:必读|值得阅读|可选|参考))?$/.test(inner);
-// 去掉嵌套括号内的补充说明，只看片段主体
-const stripNested = (s) => {
-  let out = '', depth = 0;
-  for (const c of s) {
-    if (c === '（' || c === '(') depth++;
-    else if (c === '）' || c === ')') depth = Math.max(0, depth - 1);
-    else if (!depth) out += c;
+// 片段拆为括号外主体与各组括号内的附注（附注内部的更深层括号保留在附注文字中）
+function splitNotes(seg) {
+  let outer = '', note = '', depth = 0;
+  const notes = [];
+  for (const c of seg) {
+    if (c === '（' || c === '(') { if (depth++ > 0) note += c; }
+    else if (c === '）' || c === ')') {
+      if (depth === 0) return null;
+      if (--depth === 0) { notes.push(note.trim()); note = ''; } else note += c;
+    } else if (depth) note += c;
+    else outer += c;
   }
-  return out.trim();
-};
-const DATE_START = /^\d{4}-\d{2}-\d{2}/;
-// 来源括号：“来源 · 日期 · 类型”，须含日期片段；日期之后的每个片段都必须是已知来源类型、作者或限定语，
-// 否则（如“仅限预览 · 尚未验证”“InfoQ · 2026-01-02 · 仅限预览”）无法确认含义，不作为来源去掉
+  return depth ? null : { outer: outer.trim(), notes };
+}
+// 出现这些词的内容可能是影响理解的限定，不能随来源括号删除
+const LIMIT_WORDS = /预览|验证|未确认|待确认|尚未确认|未经确认|证实|推测|推断|传闻|据称|据传|爆料|泄露|非官方|测试版|beta|实验|草案|提案|仅限|限定|疑似|可能/i;
+// 可确认为来源元信息的附注：时间说明，或作者、赞助等署名说明；其余附注无法确认含义
+const TIME_NOTE = /UTC|GMT|北京时间|时区|时刻|时间戳|published_at|\d{1,2}:\d{2}|\d{1,2}(?:am|pm)|日期/i;
+const BYLINE_NOTE = /作者|赞助|成员文章|Member Post|Sponsored/i;
+const noteIsMeta = (n) => !LIMIT_WORDS.test(n) && (TIME_NOTE.test(n) || BYLINE_NOTE.test(n));
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?$/;
+// 来源括号：“来源 · 日期 · 类型”。删除前逐项核对全部内容：日期项只能是日期与时刻，其后各项只能是已知来源类型、
+// 单个“作者 某某”或限定语，所有括号附注须为时间或署名说明，来源名不含限定词；任一处无法确认则整组保留
 function isSourceMeta(inner) {
   const parts = [];
   let depth = 0, cur = '';
@@ -74,13 +84,15 @@ function isSourceMeta(inner) {
     if (!depth && (c === '·' || c === '•')) { parts.push(cur.trim()); cur = ''; } else cur += c;
   }
   parts.push(cur.trim());
-  const dateAt = parts.findIndex((p) => DATE_START.test(p));
+  const segs = parts.map(splitNotes);
+  if (segs.some((x) => !x || !x.outer) || segs.some((x) => !x.notes.every(noteIsMeta))) return false;
+  const dateAt = segs.findIndex((x) => DATE_ONLY.test(x.outer));
   // 只有日期（可带时刻）的括号视为日期后缀
-  if (parts.length === 1) return /^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?$/.test(parts[0]);
-  if (dateAt < 0 || dateAt > 1) return false;
-  return parts.slice(dateAt + 1).every((p) => {
-    const main = stripNested(p).replace(/^来源类型\s*[：:]\s*/, '');
-    if (/^作者\s*\S/.test(main)) return true;
+  if (segs.length === 1) return dateAt === 0;
+  if (dateAt !== 1 || LIMIT_WORDS.test(segs[0].outer)) return false;
+  return segs.slice(2).every(({ outer }) => {
+    const main = outer.replace(/^来源类型\s*[：:]\s*/, '');
+    if (/^作者\s*\S/.test(main)) return /^作者\s*[^，,；;]+$/.test(main) && !LIMIT_WORDS.test(main);
     const words = main.split(/[/／，,、]\s*/).map((w) => w.trim()).filter(Boolean);
     return words.length > 0 && words.every((w) => SOURCE_TYPES.has(w) || QUALIFIERS.includes(w));
   });

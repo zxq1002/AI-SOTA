@@ -297,3 +297,34 @@ test('端到端：原文链接过长时整行省略并提示，不预填半截�
   assert.ok(body.includes(`简报链接：https://reports.test/briefings/${b.slug}#${item.id}`), '简报链接完整保留');
 });
 
+// 复审：来源括号内的类型附注、日期尾部、作者尾部中的限定语
+const NESTED_LIMITS = [
+  '某平台发布（InfoQ · 2026-01-02 · 官方发布（仅限预览，尚未验证））',
+  '某平台发布（InfoQ · 2026-01-02 尚未验证 · 官方发布）',
+  '某平台发布（InfoQ · 2026-01-02 · 作者 A，仅限预览）',
+];
+
+test('标题清理：类型附注、日期尾部、作者尾部或来源名中出现无法确认的内容时整组保留', () => {
+  for (const title of [...NESTED_LIMITS, '某平台发布（InfoQ 仅限预览 · 2026-01-02 · 媒体报道）', '某平台发布（InfoQ · 2026-01-02（页面待确认） · 媒体报道）', '某平台发布（InfoQ · 2026-01-02 · 媒体报道（编辑观点））']) {
+    assert.equal(cleanItemTitle(title).title, title, title);
+  }
+  // 时间说明与署名说明可确认为来源元信息
+  const ok = cleanItemTitle('某平台发布（Example 博客（成员文章，作者 A） · 2026-01-02 08:00（北京时间，原文 00:00 UTC） · 来源类型：厂商自述（B 赞助文章） · 作者 C、D）');
+  assert.equal(ok.title, '某平台发布');
+  assert.deepEqual(ok.qualifiers, ['厂商自述']);
+});
+
+test('端到端：嵌套与尾部限定语保留在列表标题、议题标题与说明中', async (t) => {
+  const md = NESTED_LIMITS.map((title, i) => `### ${i + 1}. ${title}\n\n- **原文链接**：[a](https://example.com/${i})\n`).join('\n');
+  const { app, b, host } = await publishedApp(t, { markdown: md });
+  const list = await app.inject({ url: '/briefings', headers: host });
+  const items = extractItems(b.current_version, 'claude');
+  assert.equal(items.length, 3);
+  for (const [i, title] of NESTED_LIMITS.entries()) {
+    assert.ok(list.body.includes(`>${title}</a>`), `列表：${title}`);
+    const form = await app.inject({ url: `/topics/new?${new URLSearchParams({ briefing: b.slug, item: items[i].id })}`, headers: host });
+    assert.ok(form.body.includes(`value="${title}"`), `议题标题：${title}`);
+    assert.ok(form.body.includes(`条目：${title}\n`), `议题说明：${title}`);
+  }
+});
+
