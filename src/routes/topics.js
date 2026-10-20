@@ -1,6 +1,6 @@
 // 议题路由：前台申请与查看、后台审批与上架、讨论执行器内部接口
 import { UserError } from '../services/store.js';
-import { TOPIC_STATUS, rejectDeadline, canResubmit, canWithdraw } from '../services/topics.js';
+import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX, rejectDeadline, canResubmit, canWithdraw } from '../services/topics.js';
 import { createRateLimiter, clientKey, safeEqual, sha256 } from '../lib/auth.js';
 import { renderMarkdown } from '../lib/markdown.js';
 import * as tv from '../views/topics.js';
@@ -9,6 +9,7 @@ import * as mail from '../lib/topic-mail.js';
 import { pendingApprovalPush } from '../lib/pushplus.js';
 import { readNotifySettings, saveNotifySettings } from '../lib/admin-notify.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
+import { TOPIC_ITEM_ID_MAX } from '../lib/briefing-items.js';
 
 const NEW_COOKIE = 'rs_tnew';
 const NEW_TTL = 30 * 60;
@@ -159,7 +160,11 @@ export function createTopicRoutes(d) {
     app.get('/topics/new', async (req, reply) => {
       if (mailUnavailable) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: mailUnavailable, ...page(req) }), 503);
       noStore(reply);
-      return sendHtml(reply, tv.topicNewPage({ ...page(req) }));
+      // 从科技资讯条目发起：服务端按简报与锚点重新解析条目，只预填已公开的标题、简报链接与原文链接
+      const { briefing, item } = req.query || {};
+      const draft = typeof briefing === 'string' && typeof item === 'string' && briefing.length <= 128 && item.length <= TOPIC_ITEM_ID_MAX
+        ? d.briefingTopicDraft?.(briefing, item, { origin: siteOrigin, titleMax: TOPIC_TITLE_MAX, bodyMax: TOPIC_BODY_MAX }) : null;
+      return sendHtml(reply, tv.topicNewPage({ ...(draft ? { values: draft, fromBriefing: true } : {}), ...page(req) }));
     });
 
     app.post('/topics', async (req, reply) => {
@@ -605,5 +610,5 @@ export function createTopicRoutes(d) {
     });
   }
 
-  return { registerPublic, registerAdmin, registerWorker, afterPublish, notifySettings, pushAvailable: !!pusher, mailAvailable: !!mailer };
+  return { registerPublic, registerAdmin, registerWorker, afterPublish, notifySettings, pushAvailable: !!pusher, mailAvailable: !!mailer, submitOpen: !mailUnavailable };
 }

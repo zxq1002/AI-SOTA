@@ -1,7 +1,8 @@
 // 科技资讯使用独立简报版本；普通读者只接收已发布脱敏数据。
-import { html, raw, dateTime } from '../lib/html.js';
+import { html, raw, esc, dateTime } from '../lib/html.js';
 import { layout } from './layout.js';
 import { adminLayout, csrfField, confirmBtn } from './admin.js';
+import { extractItems, itemHref, TOPIC_ITEM_ID_MAX } from '../lib/briefing-items.js';
 
 const STATES = { draft: '待采用', published: '已上架', unpublished: '已下架', deleted: '已删除', retired: '日期已更正' };
 const selected = (yes) => yes ? raw('selected') : '';
@@ -55,10 +56,31 @@ function filterForm(base, filters, feeds, admin = false) {
   </form>`;
 }
 
+const channelKey = (b) => b.feed?.channel_key || b.channel_key || '';
+// 条目附带的限定语与评级：随标题展示，单条转发时不丢失
+function itemFlags(it) {
+  return html`${it.supplement ? html`<span class="briefing-item-flag">补遗</span>` : ''}${it.qualifiers.map((q) => html`<span class="briefing-item-flag">${q}</span>`)}${it.rating ? html`<span class="briefing-item-flag rating">${it.rating.split(' ')[0]}</span>` : ''}`;
+}
+// 列表卡片：能识别条目时以条目标题为主体（最多 5 行），系列与日期降为元信息；否则保持原样式
+export const CARD_ITEMS_MAX = 5;
+function briefingCard(b, filters) {
+  const v = current(b);
+  const items = extractItems(v, channelKey(b));
+  const summary = b.summary || b.current_version?.summary;
+  const href = `/briefings/${encodeURIComponent(b.slug)}`;
+  const tags = html`<div class="briefing-tags">${listValues(b.tags || b.current_version?.tags).map((t) => html`<a href="${briefingUrl('/briefings', filters, { tag: t, page: 1 })}">${t}</a>`)}</div>`;
+  const time = html`<div class="briefing-time">${timestamp('生成时间（提交者提供）', b.generated_at || b.current_version?.generated_at)}</div>`;
+  if (!items) return html`<li class="briefing-card"><div class="briefing-meta"><time datetime="${b.brief_date}">${b.brief_date}</time><span>${channelName(b)}</span><span>${feedName(b)}</span>${methodBadge(b)}</div><h2><a href="${href}">${titleOf(b)}</a></h2>${time}${summary ? html`<p>${summary}</p>` : ''}${tags}</li>`;
+  const shown = items.slice(0, CARD_ITEMS_MAX);
+  return html`<li class="briefing-card has-items"><div class="briefing-meta"><time datetime="${b.brief_date}">${b.brief_date}</time><span>${channelName(b)}</span>${methodBadge(b)}<span>AI 生成</span></div><h2 class="briefing-card-series"><a href="${href}">${feedName(b)}</a><span class="briefing-item-count">${items.length} 条</span></h2>
+    <ol class="briefing-items">${shown.map((it) => html`<li><a href="${itemHref(b.slug, it.id)}" title="${it.original || it.title}">${it.title}</a>${it.source ? html`<span class="briefing-item-source">${it.source}</span>` : ''}${itemFlags(it)}</li>`)}${items.length > shown.length ? html`<li class="briefing-items-more"><a href="${href}">另有 ${items.length - shown.length} 条，查看全文</a></li>` : ''}</ol>
+    ${summary ? html`<p class="briefing-card-summary">${summary}</p>` : ''}${tags}</li>`;
+}
+
 export function briefingsPage({ list, filters = {}, feeds = [], ...rest }) {
   const body = html`<div class="wrap briefing-public"><header class="briefing-heading"><p class="eyebrow">每日技术动态</p><h1>科技资讯</h1><p>各智能体生成的科技简报，按系列与归属日汇集。内容由 AI 生成，每篇标明自动上架或人工上架；请结合原始来源判断。</p></header>
     ${filterForm('/briefings', filters, feeds)}<p class="briefing-result-count">共 ${list.total || 0} 篇${filters.q ? `，关键词：${filters.q}` : ''}</p>
-    ${list.items.length ? html`<ol class="briefing-list">${list.items.map((b) => html`<li class="briefing-card"><div class="briefing-meta"><time datetime="${b.brief_date}">${b.brief_date}</time><span>${channelName(b)}</span><span>${feedName(b)}</span>${methodBadge(b)}</div><h2><a href="/briefings/${encodeURIComponent(b.slug)}">${titleOf(b)}</a></h2><div class="briefing-time">${timestamp('生成时间（提交者提供）', b.generated_at || b.current_version?.generated_at)}</div>${b.summary || b.current_version?.summary ? html`<p>${b.summary || b.current_version.summary}</p>` : ''}<div class="briefing-tags">${listValues(b.tags || b.current_version?.tags).map((t) => html`<a href="${briefingUrl('/briefings', filters, { tag: t, page: 1 })}">${t}</a>`)}</div></li>`)}</ol>` : html`<div class="briefing-empty">暂无符合筛选条件的已上架简报。</div>`}
+    ${list.items.length ? html`<ol class="briefing-list">${list.items.map((b) => briefingCard(b, filters))}</ol>` : html`<div class="briefing-empty">暂无符合筛选条件的已上架简报。</div>`}
     ${pager(list, '/briefings', filters)}</div>`;
   return layout({ title: '科技资讯', description: '各 AI 智能体生成的每日科技资讯简报。', path: briefingUrl('/briefings', filters), body, nav: 'briefings', ...rest });
 }
@@ -69,9 +91,28 @@ function sourceLink(s) {
     return html`<a href="${u.href}" target="_blank" rel="noopener noreferrer nofollow ugc">${s.title || u.host}</a>`;
   } catch { return html`<span>${s.title || '来源链接不可用'}</span>`; }
 }
-export function briefingPage({ briefing, ...rest }) {
+// 在每个条目标题后插入“发起议题”入口；正文为已清洗 HTML，只在已识别的条目标题之后插入站点自己生成的链接
+export function withTopicLinks(bodyHtml, items, slug) {
+  let out = String(bodyHtml || '');
+  for (const it of items || []) {
+    // 与新建议题路由接受的锚点长度一致，超出时不生成入口，避免点开后无法预填
+    if (it.id.length > TOPIC_ITEM_ID_MAX) continue;
+    const open = out.indexOf(`id="${esc(it.id)}"`);
+    if (open < 0) continue;
+    const tagStart = out.lastIndexOf('<h', open);
+    const level = out.slice(tagStart + 2, tagStart + 3);
+    const close = out.indexOf(`</h${level}>`, open);
+    if (!/^[1-6]$/.test(level) || close < 0) continue;
+    const end = close + 5;
+    const href = `/topics/new?${new URLSearchParams({ briefing: slug, item: it.id })}`;
+    out = `${out.slice(0, end)}${html`<p class="briefing-item-topic"><a href="${href}">就此条发起议题</a></p>`}${out.slice(end)}`;
+  }
+  return out;
+}
+export function briefingPage({ briefing, topicsOpen = false, ...rest }) {
   const v = current(briefing);
-  const body = html`<article class="wrap briefing-public briefing-article"><a class="briefing-back" href="/briefings">← 科技资讯</a><header class="briefing-heading"><div class="briefing-meta"><time datetime="${briefing.brief_date}">${briefing.brief_date}</time><span>${channelName(briefing)}</span><span>${feedName(briefing)}</span></div><h1>${titleOf(briefing)}</h1><div class="briefing-meta"><span>AI 生成</span>${methodBadge(briefing)}<span>版本 ${v.seq || 1}</span></div><p class="briefing-disclosure">内容由 AI 生成，敏感检查不代表新闻事实核验，请结合来源核实内容。</p><div class="briefing-timeline">${timestamp('生成时间（提交者提供）', v.generated_at)}${timestamp('当前版本接收时间', v.received_at)}${timestamp('最近上架时间', briefing.published_at)}</div>${v.summary ? html`<p class="briefing-lead">${v.summary}</p>` : ''}<div class="briefing-tags">${listValues(v.tags).map((t) => html`<a href="${briefingUrl('/briefings', { tag: t })}">${t}</a>`)}</div></header><div class="prose briefing-prose">${raw(v.html || '')}</div>${listValues(v.sources).length ? html`<section class="briefing-sources"><h2>新闻来源</h2><ul>${v.sources.map((s) => html`<li>${sourceLink(s)}</li>`)}</ul></section>` : ''}</article>`;
+  const items = topicsOpen ? extractItems(v, channelKey(briefing)) : null;
+  const body = html`<article class="wrap briefing-public briefing-article"><a class="briefing-back" href="/briefings">← 科技资讯</a><header class="briefing-heading"><div class="briefing-meta"><time datetime="${briefing.brief_date}">${briefing.brief_date}</time><span>${channelName(briefing)}</span><span>${feedName(briefing)}</span></div><h1>${titleOf(briefing)}</h1><div class="briefing-meta"><span>AI 生成</span>${methodBadge(briefing)}<span>版本 ${v.seq || 1}</span></div><p class="briefing-disclosure">内容由 AI 生成，敏感检查不代表新闻事实核验，请结合来源核实内容。</p><div class="briefing-timeline">${timestamp('生成时间（提交者提供）', v.generated_at)}${timestamp('当前版本接收时间', v.received_at)}${timestamp('最近上架时间', briefing.published_at)}</div>${v.summary ? html`<p class="briefing-lead">${v.summary}</p>` : ''}<div class="briefing-tags">${listValues(v.tags).map((t) => html`<a href="${briefingUrl('/briefings', { tag: t })}">${t}</a>`)}</div></header><div class="prose briefing-prose">${raw(items ? withTopicLinks(v.html, items, briefing.slug) : (v.html || ''))}</div>${listValues(v.sources).length ? html`<section class="briefing-sources"><h2>新闻来源</h2><ul>${v.sources.map((s) => html`<li>${sourceLink(s)}</li>`)}</ul></section>` : ''}</article>`;
   return layout({ title: titleOf(briefing), description: v.summary, path: `/briefings/${encodeURIComponent(briefing.slug)}`, ogType: 'article', progress: true, body, nav: 'briefings', ...rest });
 }
 

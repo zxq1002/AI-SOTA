@@ -33,6 +33,7 @@ import { prefersMarkdown, linkHeader } from './lib/negotiate.js';
 import { createBriefingStore } from './services/briefings.js';
 import { createBriefingOAuth } from './services/briefing-oauth.js';
 import { createBriefingRoutes } from './routes/briefings.js';
+import { topicDraft } from './lib/briefing-items.js';
 import { registerBriefingIngest } from './routes/briefing-ingest.js';
 import { registerBriefingOAuth, registerBriefingOAuthAdmin } from './routes/briefing-oauth.js';
 import { readNotifySettings } from './lib/admin-notify.js';
@@ -465,12 +466,17 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   const topicRoutes = createTopicRoutes({
     config, store, topics, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
     assetVer: () => assetVer, notFound: (reply, req) => notFound(reply, req), messagePage: pub.messagePage, log: app.log,
+    // 从科技资讯条目发起议题：只解析已上架简报的当前公开版本
+    briefingTopicDraft: (slug, item, opts) => {
+      const b = briefings.getBySlug(slug, { publicOnly: true });
+      return b && b.status === 'published' && b.current_version ? topicDraft(b, item, opts) : null;
+    },
   });
   topicRoutes.registerPublic(app);
   topicRoutes.registerWorker(app);
 
   const briefingRoutes = createBriefingRoutes({ briefings, config, ctx, sendHtml,
-    actor: (req) => req.admin.user, assetVer: () => assetVer, isAdmin: (req) => !!req.admin });
+    actor: (req) => req.admin.user, assetVer: () => assetVer, isAdmin: (req) => !!req.admin, topicsOpen: () => topicRoutes.submitOpen });
   briefingRoutes.registerPublic(app);
   registerBriefingIngest(app, { briefings, oauth: briefingOAuth, config, log: app.log,
     onPendingReview: createBriefingPendingNotifier({ db, config, briefings, pusher, mailer, log: app.log }) });

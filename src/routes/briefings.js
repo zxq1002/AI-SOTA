@@ -72,7 +72,7 @@ function filters(query = {}, admin = false) {
   }
   return f;
 }
-export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, assetVer = () => '1', isAdmin = (req) => !!req.admin }) {
+export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, assetVer = () => '1', isAdmin = (req) => !!req.admin, topicsOpen = () => false }) {
   const get = (id) => {
     const b = briefings.get(id);
     if (!b) throw new UserError('简报不存在', 404);
@@ -98,7 +98,7 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     app.get('/briefings/:slug', async (req, reply) => {
       const b = briefings.getBySlug(req.params.slug, { publicOnly: true });
       if (!b || b.status !== 'published' || !b.current_version) return notFound(req, reply);
-      return sendHtml(reply, view.briefingPage({ briefing: b, assetVer: assetVer(), isAdmin: isAdmin(req) }));
+      return sendHtml(reply, view.briefingPage({ briefing: b, topicsOpen: topicsOpen(), assetVer: assetVer(), isAdmin: isAdmin(req) }));
     });
   }
   function registerAdmin(admin) {

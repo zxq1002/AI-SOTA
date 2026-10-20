@@ -1,0 +1,254 @@
+// 简报条目只读派生：从当前公开版本的目录（toc）与已清洗 HTML 抽取新闻条目。
+// 条目不是推送、审核或版本单位；识别不确定时整篇回退（返回 null），由调用方展示原卡片。
+
+// 各来源的条目规则：新闻标题所在的正文标题级别、补充条目前缀、原文链接标签清单（完整匹配）。
+// 未列出的来源一律回退。规则调整时递增 ITEM_RULES_REV，供后续派生表记录抽取规则版本。
+export const ITEM_RULES_REV = 1;
+export const ITEM_RULES = {
+  chatgpt: { level: 2, supplement: /^补遗\s*[｜|]\s*/, sourceLabels: ['一手来源', '原文', '一手研究'] },
+  claude: { level: 3, sourceLabels: ['原文链接'] },
+  gemini: { level: 3, sourceLabels: ['原文链接'] },
+};
+// 单篇条目数超过该值视为格式异常
+const MAX_ITEMS = 20;
+const NUMBERED = /^(\d{1,2})[.．、]\s*(\S[\s\S]*)$/;
+// 来源括号中需要随条目展示的限定语（影响理解，不能随来源括号一起丢掉）
+const QUALIFIERS = ['推断', '厂商自述', '窗口边缘补录'];
+// 来源括号中可识别的来源类型；出现清单外的片段时无法确认其含义，整组括号保留在标题中
+const SOURCE_TYPES = new Set(['官方发布', '官方公告', '官方文档', '媒体报道', '独立研究', '引用独立研究', '学术论文', '厂商自述', '社区文章', '厂商成员观点', '窗口边缘补录']);
+// 议题入口可接受的条目锚点长度上限：锚点由完整标题生成，入口生成与新建路由共用此上限
+export const TOPIC_ITEM_ID_MAX = 1024;
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'", '#x27': "'" };
+const decode = (s) => String(s).replace(/&(amp|lt|gt|quot|apos|#39|#x27);/g, (_, k) => ENTITIES[k]);
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+export const ruleFor = (channelKey) => Object.hasOwn(ITEM_RULES, String(channelKey || '')) ? ITEM_RULES[channelKey] : null;
+
+// 已清洗 HTML 中各标题锚点对应的实际级别；toc.level 是相对层级，不能直接当作 h2/h3
+function headingLevels(html) {
+  const levels = new Map();
+  for (const m of String(html || '').matchAll(/<h([1-6])\s[^>]*?\bid="([^"]*)"/g)) {
+    const id = decode(m[2]);
+    if (!levels.has(id)) levels.set(id, Number(m[1]));
+  }
+  return levels;
+}
+
+// 标题末尾的一组全角或半角括号（允许嵌套）；返回括号内文字与其起点
+function trailingGroup(text) {
+  const s = text.trimEnd();
+  if (!/[）)]$/.test(s)) return null;
+  let depth = 0;
+  for (let i = s.length - 1; i >= 0; i--) {
+    const c = s[i];
+    if (c === '）' || c === ')') depth++;
+    else if (c === '（' || c === '(') {
+      depth--;
+      if (depth === 0) return i === 0 ? null : { inner: s.slice(i + 1, -1).trim(), start: i };
+    }
+  }
+  return null;
+}
+// 评级括号只认“P1”或“P1 值得阅读”这类完整写法，夹带其他片段（如“P1 值得阅读 · 厂商自述”）时不去掉
+const isRating = (inner) => /^P[0-3](?:\s+(?:必读|值得阅读|可选|参考))?$/.test(inner);
+// 片段拆为括号外主体与各组括号内的附注（附注内部的更深层括号保留在附注文字中）
+function splitNotes(seg) {
+  let outer = '', note = '', depth = 0;
+  const notes = [];
+  for (const c of seg) {
+    if (c === '（' || c === '(') { if (depth++ > 0) note += c; }
+    else if (c === '）' || c === ')') {
+      if (depth === 0) return null;
+      if (--depth === 0) { notes.push(note.trim()); note = ''; } else note += c;
+    } else if (depth) note += c;
+    else outer += c;
+  }
+  return depth ? null : { outer: outer.trim(), notes };
+}
+// 来源括号的固定格式：每个小句都须被下列格式完整匹配，有任何未匹配的文字即无法确认其含义。
+// 不使用关键词搜索，混在署名或时间说明中的“未经独立核实”“尚不可用于生产”等不会被当作元信息删除。
+const re = (src) => new RegExp(`^(?:${src})$`, 'iu');
+const ORG = String.raw`[A-Za-z0-9][A-Za-z0-9 .&/+'’-]{0,39}`;
+// 署名：首字母大写的拉丁字母人名，或 2–4 个汉字的中文人名；作者不在列表展示，原文保留在议题说明与悬停提示中
+const PERSON = String.raw`(?:[A-Z][\p{L}'’.-]*(?:\s+[A-Z][\p{L}'’.-]*)*|\p{Script=Han}{2,4})`;
+const BYLINE = new RegExp(String.raw`^作者\s*(?:${ORG}\s*的\s*)?${PERSON}(?:\s*、\s*${PERSON})*$`, 'u');
+const ROLE = String.raw`${ORG}\s*(?:员工|技术负责人|负责人|维护者|文档审阅者|审阅者|工程师|研究员|联合创始人|创始人|Ambassador|CTO|CEO)`;
+const TIME = String.raw`(?:\d{4}-\d{2}-\d{2}\s+)?(?:\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))`;
+const ZONE = String.raw`(?:太平洋|东部|西部|中部|北京|UTC)(?:时间)?`;
+const NOTE_CLAUSES = [
+  BYLINE,
+  re(String.raw`(?:页面列明为\s*)?${ROLE}(?:\s*、\s*${ROLE})*`),
+  re(String.raw`Member Post|Sponsored|成员文章|赞助文章|${ORG}\s*赞助文章|文章标注由\s*${ORG}\s*赞助`),
+  re(String.raw`(?:原文元数据|原文页面显示|原文|页面标注|页面显示)\s*${TIME}(?:\s*(?:UTC|GMT))?`),
+  re(String.raw`北京时间`),
+  re(String.raw`(?:[A-Za-z]+\s+){0,3}published_at\s*为\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z`),
+  re(String.raw`(?:页面|原文)?(?:未标|仅标注?|未给出)(?:时区|时刻|日期)|时区未(?:写明|标注)|未能取得\s*API\s*时间戳确认`),
+  re(String.raw`按${ZONE}(?:或${ZONE})?折算均?落在窗口内`),
+];
+// 来源名不限语言、不做判断：去掉来源括号后原样作为“来源”标记展示，这一位置的文字不会丢失
+const SOURCE_NAME_MAX = 60;
+const clauses = (text) => text.split(/[，,；;]/).map((c) => c.trim());
+const noteIsMeta = (note) => clauses(note).every((c) => c && NOTE_CLAUSES.some((r) => r.test(c)));
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?$/;
+// 来源括号：“来源 · 日期 · 类型”。删除前逐项完整匹配：日期项只含日期与时刻，其后为已知来源类型、限定语或单个署名，
+// 来源名后只能跟署名小句，所有括号附注的每个小句都须是固定的时间或署名格式；任一处未完整匹配则整组保留。
+// 可删除时返回来源名（原样展示），否则返回 null；只有日期的括号返回空字符串
+function sourceMeta(inner) {
+  const parts = [];
+  let depth = 0, cur = '';
+  for (const c of inner) {
+    if (c === '（' || c === '(') depth++;
+    else if (c === '）' || c === ')') depth = Math.max(0, depth - 1);
+    if (!depth && (c === '·' || c === '•')) { parts.push(cur.trim()); cur = ''; } else cur += c;
+  }
+  parts.push(cur.trim());
+  const segs = parts.map(splitNotes);
+  if (segs.some((x) => !x || !x.outer) || segs.some((x) => !x.notes.every(noteIsMeta))) return null;
+  // 只有日期（可带时刻）的括号视为日期后缀
+  if (segs.length === 1) return DATE_ONLY.test(segs[0].outer) ? '' : null;
+  if (!DATE_ONLY.test(segs[1].outer)) return null;
+  const [name, ...bylines] = clauses(segs[0].outer);
+  if (!name || [...name].length > SOURCE_NAME_MAX || !bylines.every((c) => BYLINE.test(c))) return null;
+  const rest = segs.slice(2).every(({ outer }) => {
+    if (outer.startsWith('作者')) return BYLINE.test(outer);
+    const words = outer.replace(/^来源类型\s*[：:]\s*/, '').split(/[/／，,、]\s*/).map((w) => w.trim()).filter(Boolean);
+    return words.length > 0 && words.every((w) => SOURCE_TYPES.has(w) || QUALIFIERS.includes(w));
+  });
+  return rest ? name : null;
+}
+
+/**
+ * 显示标题：去掉末尾的评级与来源括号（另存为属性），前面的限定语括号保留；来源名单独返回供展示
+ * @returns {{ title: string, rating: string, meta: string, source: string, qualifiers: string[] }}
+ */
+export function cleanItemTitle(text) {
+  let title = String(text || '').trim();
+  let rating = '', meta = '', source = '';
+  for (let n = 0; n < 2; n++) {
+    const g = trailingGroup(title);
+    if (!g) break;
+    const name = !meta ? sourceMeta(g.inner) : null;
+    if (!rating && isRating(g.inner)) rating = g.inner.replace(/\s+/g, ' ');
+    else if (name !== null) { meta = g.inner; source = name; }
+    else break;
+    title = title.slice(0, g.start).trimEnd();
+  }
+  const qualifiers = QUALIFIERS.filter((q) => meta.includes(q) && !title.includes(q));
+  return { title, rating, meta, source, qualifiers };
+}
+
+/**
+ * 从简报当前公开版本抽取条目
+ * @param {object} version 当前版本（需含 toc 与 html）
+ * @param {string} channelKey 简报来源标识
+ * @returns {Array<{ id, number, supplement, title, rating, meta, qualifiers }>|null} 识别不确定时返回 null
+ */
+export function extractItems(version, channelKey) {
+  const rule = ruleFor(channelKey);
+  const toc = Array.isArray(version?.toc) ? version.toc : null;
+  if (!rule || !toc || typeof version.html !== 'string') return null;
+  const levels = headingLevels(version.html);
+  const items = [];
+  for (const entry of toc) {
+    const id = typeof entry?.id === 'string' ? entry.id : '';
+    const text = typeof entry?.text === 'string' ? entry.text.trim() : '';
+    const level = levels.get(id);
+    // 目录与正文不一致说明格式超出预期，整篇回退
+    if (!id || !text || !level) return null;
+    const numbered = text.match(NUMBERED);
+    const supplement = !numbered && rule.supplement?.test(text);
+    if (!numbered && !supplement) continue;
+    // 比条目级别更高的编号标题意味着结构与规则不符；更低级别的编号标题是条目内的分析小标题，忽略
+    if (level < rule.level && numbered) return null;
+    if (level !== rule.level) continue;
+    const body = numbered ? numbered[2] : text.replace(rule.supplement, '');
+    const cleaned = cleanItemTitle(body);
+    if (!cleaned.title) return null;
+    items.push({ id, number: numbered ? Number(numbered[1]) : null, supplement: !!supplement, original: body.trim(), ...cleaned });
+  }
+  const numbers = items.filter((it) => it.number !== null).map((it) => it.number);
+  // 编号须从 1 起连续；分析小标题若与条目同级并带编号，会打断序列而整篇回退
+  if (!numbers.length || items.length > MAX_ITEMS || numbers.some((n, i) => n !== i + 1)) return null;
+  return items;
+}
+
+/** 某条目的原文链接：范围止于下一个同级或更高级标题，只认来源标签后的第一个链接 */
+export function itemSource(version, channelKey, itemId) {
+  const rule = ruleFor(channelKey);
+  const html = String(version?.html || '');
+  if (!rule) return '';
+  const open = new RegExp(`<h(${rule.level})\\s[^>]*?\\bid="${escapeRe(itemId.replace(/&/g, '&amp;').replace(/"/g, '&quot;'))}"[^>]*>`).exec(html);
+  if (!open) return '';
+  const after = html.slice(open.index + open[0].length);
+  const next = after.search(new RegExp(`<h[1-${rule.level}][\\s>]`));
+  const section = next < 0 ? after : after.slice(0, next);
+  const labels = rule.sourceLabels.map(escapeRe).join('|');
+  // 标签须完整匹配并跟冒号：“原文”不会匹配“原文链接”或“一手原文”
+  const re = new RegExp(`(?:^|>|\\s)(?:${labels})\\s*(?:[：:]\\s*</(?:strong|b)>|</(?:strong|b)>\\s*[：:]|[：:])\\s*<a\\s[^>]*?href="([^"]*)"`);
+  const m = re.exec(section);
+  if (!m) return '';
+  try {
+    const url = new URL(decode(m[1]));
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
+  } catch { return ''; }
+}
+
+/** 列表卡片与议题入口共用的条目链接：带 i= 参数（供访问统计识别条目）并以锚点定位 */
+export function itemHref(slug, itemId, { param = true } = {}) {
+  const base = `/briefings/${encodeURIComponent(slug)}`;
+  return `${base}${param ? `?i=${encodeURIComponent(itemId)}` : ''}#${encodeURIComponent(itemId)}`;
+}
+
+const chars = (s) => [...String(s)];
+const clip = (s, n) => chars(s).length <= n ? s : n <= 0 ? '' : chars(s).slice(0, n - 1).join('') + '…';
+const SOURCE_TOO_LONG = '原文链接：地址过长未预填，请在简报中查看';
+const LINK_TOO_LONG = '简报链接：地址过长未预填，请从科技资讯页面进入该条目';
+
+/**
+ * 议题说明：链接整行保留或整行替换为提示，绝不截成半截地址；超长时先压缩系列，再压缩来源信息与条目文字，
+ * 仍放不下再依次省略原文链接、简报链接
+ */
+function draftBody(series, item, meta, links, max) {
+  const build = (s, t, m, ls) => [`资讯来源：${s}`, `条目：${t}`, ...(meta ? [`来源信息：${m}`] : []), ...ls, '', ''].join('\n');
+  const [briefingLine, sourceLine] = links;
+  const options = [
+    [briefingLine, sourceLine],
+    [briefingLine, sourceLine && SOURCE_TOO_LONG],
+    [LINK_TOO_LONG, sourceLine && SOURCE_TOO_LONG],
+  ].map((ls) => ls.filter(Boolean));
+  const len = (x) => chars(x).length;
+  for (const ls of options) {
+    const room = max - len(build('', '', '', ls));
+    if (len(series) + len(item) + len(meta) <= room) return build(series, item, meta, ls);
+    // 系列最多占两成；条目与来源信息按原长度比例分配余下空间，每段至少留出省略号的位置
+    if (room < 3) continue;
+    const s = Math.min(len(series), Math.max(1, Math.floor(room * 0.2)));
+    const left = room - s;
+    const m = meta ? Math.min(len(meta), Math.max(1, Math.floor(left * len(meta) / (len(item) + len(meta))))) : 0;
+    return build(clip(series, s), clip(item, left - m), clip(meta, m), ls);
+  }
+  return clip(build(series, item, meta, []), max);
+}
+
+/**
+ * 由简报条目生成议题草稿：标题取条目显示标题，说明附简报链接与原文链接；只用于预填，提交仍走议题校验与审核
+ * @param {object} briefing 已上架简报（公开投影）
+ * @param {string} itemId 条目锚点
+ * @param {{ origin: string, titleMax: number, bodyMax: number }} opts
+ * @returns {{ title: string, body: string }|null}
+ */
+export function topicDraft(briefing, itemId, { origin = '', titleMax = 80, bodyMax = 1000 } = {}) {
+  const v = briefing?.current_version;
+  const channel = briefing?.feed?.channel_key || briefing?.channel_key;
+  const items = v ? extractItems(v, channel) : null;
+  const it = items?.find((x) => x.id === itemId);
+  if (!it) return null;
+  const source = itemSource(v, channel, it.id);
+  const series = [briefing.feed?.channel_name || channel, briefing.feed?.name, briefing.brief_date].filter(Boolean).join(' · ');
+  const item = `${it.title}${it.qualifiers.length ? `（${it.qualifiers.join('，')}）` : ''}`;
+  // 锚点只含字母、数字与连字符，直接写入可读链接；百分号编码会让中文锚点成倍变长
+  const links = [`简报链接：${origin}/briefings/${encodeURIComponent(briefing.slug)}#${it.id}`, source ? `原文链接：${source}` : ''];
+  // 被去掉的来源括号原文写入“来源信息”，日期、类型、作者与附注均不丢失
+  return { title: clip(it.title, titleMax), body: draftBody(series, item, it.meta, links, bodyMax) };
+}
