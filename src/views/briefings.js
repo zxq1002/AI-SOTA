@@ -2,7 +2,7 @@
 import { html, raw, esc, dateTime } from '../lib/html.js';
 import { layout } from './layout.js';
 import { adminLayout, csrfField, confirmBtn } from './admin.js';
-import { extractItems, itemHref } from '../lib/briefing-items.js';
+import { extractItems, itemHref, TOPIC_ITEM_ID_MAX } from '../lib/briefing-items.js';
 
 const STATES = { draft: '待采用', published: '已上架', unpublished: '已下架', deleted: '已删除', retired: '日期已更正' };
 const selected = (yes) => yes ? raw('selected') : '';
@@ -95,6 +95,8 @@ function sourceLink(s) {
 export function withTopicLinks(bodyHtml, items, slug) {
   let out = String(bodyHtml || '');
   for (const it of items || []) {
+    // 与新建议题路由接受的锚点长度一致，超出时不生成入口，避免点开后无法预填
+    if (it.id.length > TOPIC_ITEM_ID_MAX) continue;
     const open = out.indexOf(`id="${esc(it.id)}"`);
     if (open < 0) continue;
     const tagStart = out.lastIndexOf('<h', open);

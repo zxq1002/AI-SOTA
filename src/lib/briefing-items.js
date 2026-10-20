@@ -14,6 +14,10 @@ const MAX_ITEMS = 20;
 const NUMBERED = /^(\d{1,2})[.．、]\s*(\S[\s\S]*)$/;
 // 来源括号中需要随条目展示的限定语（影响理解，不能随来源括号一起丢掉）
 const QUALIFIERS = ['推断', '厂商自述', '窗口边缘补录'];
+// 来源括号中可识别的来源类型；出现清单外的片段时无法确认其含义，整组括号保留在标题中
+const SOURCE_TYPES = new Set(['官方发布', '官方公告', '官方文档', '媒体报道', '独立研究', '引用独立研究', '学术论文', '厂商自述', '社区文章', '厂商成员观点', '窗口边缘补录']);
+// 议题入口可接受的条目锚点长度上限：锚点由完整标题生成，入口生成与新建路由共用此上限
+export const TOPIC_ITEM_ID_MAX = 1024;
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'", '#x27': "'" };
 const decode = (s) => String(s).replace(/&(amp|lt|gt|quot|apos|#39|#x27);/g, (_, k) => ENTITIES[k]);
@@ -46,8 +50,41 @@ function trailingGroup(text) {
   }
   return null;
 }
-const isRating = (inner) => /^P[0-3](?:\s|$)/.test(inner);
-const isSourceMeta = (inner) => /[·•]/.test(inner) || /^\d{4}-\d{2}-\d{2}/.test(inner);
+// 评级括号只认“P1”或“P1 值得阅读”这类完整写法，夹带其他片段（如“P1 值得阅读 · 厂商自述”）时不去掉
+const isRating = (inner) => /^P[0-3](?:\s+(?:必读|值得阅读|可选|参考))?$/.test(inner);
+// 去掉嵌套括号内的补充说明，只看片段主体
+const stripNested = (s) => {
+  let out = '', depth = 0;
+  for (const c of s) {
+    if (c === '（' || c === '(') depth++;
+    else if (c === '）' || c === ')') depth = Math.max(0, depth - 1);
+    else if (!depth) out += c;
+  }
+  return out.trim();
+};
+const DATE_START = /^\d{4}-\d{2}-\d{2}/;
+// 来源括号：“来源 · 日期 · 类型”，须含日期片段；日期之后的每个片段都必须是已知来源类型、作者或限定语，
+// 否则（如“仅限预览 · 尚未验证”“InfoQ · 2026-01-02 · 仅限预览”）无法确认含义，不作为来源去掉
+function isSourceMeta(inner) {
+  const parts = [];
+  let depth = 0, cur = '';
+  for (const c of inner) {
+    if (c === '（' || c === '(') depth++;
+    else if (c === '）' || c === ')') depth = Math.max(0, depth - 1);
+    if (!depth && (c === '·' || c === '•')) { parts.push(cur.trim()); cur = ''; } else cur += c;
+  }
+  parts.push(cur.trim());
+  const dateAt = parts.findIndex((p) => DATE_START.test(p));
+  // 只有日期（可带时刻）的括号视为日期后缀
+  if (parts.length === 1) return /^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?$/.test(parts[0]);
+  if (dateAt < 0 || dateAt > 1) return false;
+  return parts.slice(dateAt + 1).every((p) => {
+    const main = stripNested(p).replace(/^来源类型\s*[：:]\s*/, '');
+    if (/^作者\s*\S/.test(main)) return true;
+    const words = main.split(/[/／，,、]\s*/).map((w) => w.trim()).filter(Boolean);
+    return words.length > 0 && words.every((w) => SOURCE_TYPES.has(w) || QUALIFIERS.includes(w));
+  });
+}
 
 /**
  * 显示标题：去掉末尾的评级与来源括号（另存为属性），前面的限定语括号保留
@@ -130,6 +167,35 @@ export function itemHref(slug, itemId, { param = true } = {}) {
   return `${base}${param ? `?i=${encodeURIComponent(itemId)}` : ''}#${encodeURIComponent(itemId)}`;
 }
 
+const chars = (s) => [...String(s)];
+const clip = (s, n) => chars(s).length <= n ? s : n <= 0 ? '' : chars(s).slice(0, n - 1).join('') + '…';
+const SOURCE_TOO_LONG = '原文链接：地址过长未预填，请在简报中查看';
+const LINK_TOO_LONG = '简报链接：地址过长未预填，请从科技资讯页面进入该条目';
+
+/**
+ * 议题说明：链接整行保留或整行替换为提示，绝不截成半截地址；超长时先压缩系列与条目文字，
+ * 仍放不下再依次省略原文链接、简报链接
+ */
+function draftBody(series, item, links, max) {
+  const build = (s, t, ls) => [`资讯来源：${s}`, `条目：${t}`, ...ls, '', ''].join('\n');
+  const [briefingLine, sourceLine] = links;
+  const options = [
+    [briefingLine, sourceLine],
+    [briefingLine, sourceLine && SOURCE_TOO_LONG],
+    [LINK_TOO_LONG, sourceLine && SOURCE_TOO_LONG],
+  ].map((ls) => ls.filter(Boolean));
+  for (const ls of options) {
+    const room = max - chars(build('', '', ls)).length;
+    const need = chars(series).length + chars(item).length;
+    if (need <= room) return build(series, item, ls);
+    // 条目文字优先，系列最多占三成；每段至少留出省略号的位置
+    if (room < 2) continue;
+    const s = Math.min(chars(series).length, Math.max(1, Math.floor(room * 0.3)));
+    return build(clip(series, s), clip(item, room - s), ls);
+  }
+  return clip(build(series, item, []), max);
+}
+
 /**
  * 由简报条目生成议题草稿：标题取条目显示标题，说明附简报链接与原文链接；只用于预填，提交仍走议题校验与审核
  * @param {object} briefing 已上架简报（公开投影）
@@ -143,20 +209,10 @@ export function topicDraft(briefing, itemId, { origin = '', titleMax = 80, bodyM
   const items = v ? extractItems(v, channel) : null;
   const it = items?.find((x) => x.id === itemId);
   if (!it) return null;
-  const chars = (s) => [...s];
-  const title = chars(it.title).length > titleMax ? chars(it.title).slice(0, titleMax - 1).join('') + '…' : it.title;
   const source = itemSource(v, channel, it.id);
   const series = [briefing.feed?.channel_name || channel, briefing.feed?.name, briefing.brief_date].filter(Boolean).join(' · ');
-  // 锚点只含字母、数字与连字符，直接写入可读链接；百分号编码会让中文锚点超出说明长度
-  const lines = [
-    `资讯来源：${series}`,
-    `条目：${it.title}${it.qualifiers.length ? `（${it.qualifiers.join('，')}）` : ''}`,
-    `简报链接：${origin}/briefings/${encodeURIComponent(briefing.slug)}#${it.id}`,
-    ...(source ? [`原文链接：${source}`] : []),
-    '',
-    '',
-  ];
-  let body = lines.join('\n');
-  if (chars(body).length > bodyMax) body = chars(body).slice(0, bodyMax).join('');
-  return { title, body };
+  const item = `${it.title}${it.qualifiers.length ? `（${it.qualifiers.join('，')}）` : ''}`;
+  // 锚点只含字母、数字与连字符，直接写入可读链接；百分号编码会让中文锚点成倍变长
+  const links = [`简报链接：${origin}/briefings/${encodeURIComponent(briefing.slug)}#${it.id}`, source ? `原文链接：${source}` : ''];
+  return { title: clip(it.title, titleMax), body: draftBody(series, item, links, bodyMax) };
 }

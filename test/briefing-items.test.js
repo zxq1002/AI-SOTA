@@ -5,7 +5,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { renderMarkdown } from '../src/lib/markdown.js';
-import { extractItems, itemSource, cleanItemTitle, itemHref, topicDraft } from '../src/lib/briefing-items.js';
+import { extractItems, itemSource, cleanItemTitle, itemHref, topicDraft, TOPIC_ITEM_ID_MAX } from '../src/lib/briefing-items.js';
 import { briefingsPage, briefingPage, withTopicLinks } from '../src/views/briefings.js';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
@@ -176,7 +176,7 @@ test('议题草稿：标题取条目标题并截断，说明附系列、简报�
 });
 
 // 建应用并经推送接口上架一篇三级标题条目的简报（固定时钟，落在接收业务日窗口内）
-async function publishedApp(t, { mailer = { send: async () => {} } } = {}) {
+async function publishedApp(t, { mailer = { send: async () => {} }, markdown = LEVEL3 } = {}) {
   const tmp = mkdtempSync(join(tmpdir(), 'briefing-items-'));
   const db = openDb(':memory:');
   const config = { siteTitle: '测试站点', siteTagline: '测试', publicUrl: 'https://reports.test', adminUser: 'admin', adminPassword: 'pass-for-test-1',
@@ -188,7 +188,7 @@ async function publishedApp(t, { mailer = { send: async () => {} } } = {}) {
   const briefings = createBriefingStore(db, { store: createStore(db), publicUrl: config.publicUrl, clock: () => new Date('2026-01-02T03:00:00Z') });
   const f = briefings.createFeed({ channel_key: 'claude', name: '示例晚报', publish_policy: 'auto_first' }, 'admin');
   const token = briefings.createToken({ name: '推送', channel_key: 'claude', feed_ids: [f.id], scopes: ['briefings:submit'], transports: ['http'] }, 'admin');
-  const result = await briefings.submit({ feed_id: f.id, brief_date: '2026-01-02', title: '示例晚报｜2026-01-02', generated_at: '2026-01-02T09:00:00+08:00', markdown: LEVEL3 },
+  const result = await briefings.submit({ feed_id: f.id, brief_date: '2026-01-02', title: '示例晚报｜2026-01-02', generated_at: '2026-01-02T09:00:00+08:00', markdown },
     briefings.authenticate(token.token, 'http'), { transport: 'http' });
   const b = briefings.get(result.briefing_id);
   assert.equal(b.status, 'published');
@@ -228,3 +228,72 @@ test('议题发信未配置时详情页不显示发起入口', async (t) => {
   assert.equal(detail.statusCode, 200);
   assert.ok(!detail.body.includes('briefing-item-topic'));
 });
+
+test('标题清理：无法确认的括号整组保留，评级夹带限定语时不按评级去掉', () => {
+  for (const title of ['某平台正式发布（仅限预览 · 尚未验证）', '推理性能提升（P1 值得阅读 · 厂商自述）', '某服务上线（InfoQ · 2026-01-02 · 仅限预览）', '某模型发布（Example · 待确认）']) {
+    const r = cleanItemTitle(title);
+    assert.equal(r.title, title, title);
+    assert.equal(r.rating, '');
+  }
+  assert.deepEqual(cleanItemTitle('某服务上线（Example · 2026-01-02 08:00 · 来源类型：媒体报道/社区文章（作者 A） · 作者 B · 推断）'),
+    { title: '某服务上线', rating: '', meta: 'Example · 2026-01-02 08:00 · 来源类型：媒体报道/社区文章（作者 A） · 作者 B · 推断', qualifiers: ['推断'] }, '已知来源类型、作者与限定语');
+  assert.equal(cleanItemTitle('某服务上线（2026-01-02）').title, '某服务上线', '只有日期的括号');
+  assert.equal(cleanItemTitle('某服务上线（P2 可选）').rating, 'P2 可选');
+});
+
+test('议题说明：链接整行保留或整行替换为提示，超长时先压缩系列与条目文字', () => {
+  const b = card(LEVEL3);
+  const [first] = extractItems(b.current_version, 'claude');
+  const longSeries = { ...b, feed: { ...feed, name: '长'.repeat(600) } };
+  const d = topicDraft(longSeries, first.id, { origin: 'https://site.test', bodyMax: 300 });
+  assert.ok([...d.body].length <= 300);
+  assert.ok(d.body.includes(`简报链接：https://site.test/briefings/brief-x#${first.id}\n`), '简报链接完整');
+  assert.ok(d.body.includes('原文链接：https://example.com/release\n'), '原文链接完整');
+  assert.match(d.body, /资讯来源：Claude · 长+…\n条目：Example/, '系列文字被压缩');
+  const tight = topicDraft(b, first.id, { origin: 'https://site.test', bodyMax: 120 });
+  assert.ok([...tight.body].length <= 120);
+  assert.ok(!/https:\/\/\S*…/.test(tight.body), '不出现半截地址');
+  assert.match(tight.body, /原文链接：地址过长未预填/);
+  const tiny = topicDraft(b, first.id, { origin: 'https://site.test', bodyMax: 60 });
+  assert.ok([...tiny.body].length <= 60);
+  assert.ok(!tiny.body.includes('https://'), '放不下时两条链接都以提示代替');
+});
+
+test('端到端：括号限定语保留在列表与议题草稿中', async (t) => {
+  const md = '### 1. 某平台正式发布（仅限预览 · 尚未验证）\n\n- **原文链接**：[a](https://example.com/a)\n\n### 2. 推理性能提升（P1 值得阅读 · 厂商自述）\n\n正文\n';
+  const { app, b, host } = await publishedApp(t, { markdown: md });
+  const list = await app.inject({ url: '/briefings', headers: host });
+  assert.ok(list.body.includes('>某平台正式发布（仅限预览 · 尚未验证）</a>'));
+  assert.ok(list.body.includes('>推理性能提升（P1 值得阅读 · 厂商自述）</a>'));
+  const items = extractItems(b.current_version, 'claude');
+  const form = await app.inject({ url: `/topics/new?${new URLSearchParams({ briefing: b.slug, item: items[1].id })}`, headers: host });
+  assert.match(form.body, /value="推理性能提升（P1 值得阅读 · 厂商自述）"/);
+});
+
+test('端到端：超过 256 字符的条目锚点仍生成入口并能预填', async (t) => {
+  const title = `1. ${'A very long English headline about Kubernetes control planes and scaling limits '.repeat(3)}（Example News · 2026-01-02 08:00 · 媒体报道（作者 Someone））`;
+  const { app, b, host } = await publishedApp(t, { markdown: `### ${title}\n\n- **原文链接**：[a](https://example.com/a)\n` });
+  const [item] = extractItems(b.current_version, 'claude');
+  assert.ok(item.id.length > 256 && item.id.length <= TOPIC_ITEM_ID_MAX, `锚点长度 ${item.id.length}`);
+  const detail = await app.inject({ url: `/briefings/${b.slug}`, headers: host });
+  const href = detail.body.match(/<p class="briefing-item-topic"><a href="([^"]+)">/)[1].replace(/&amp;/g, '&');
+  const form = await app.inject({ url: href, headers: host });
+  assert.match(form.body, /已从科技资讯预填/);
+  assert.ok(form.body.includes(`#${item.id}`));
+  const tooLong = withTopicLinks(b.current_version.html, [{ ...item, id: 'x'.repeat(TOPIC_ITEM_ID_MAX + 1) }], b.slug);
+  assert.ok(!tooLong.includes('briefing-item-topic'), '超出路由上限的锚点不生成入口');
+});
+
+test('端到端：原文链接过长时整行省略并提示，不预填半截地址', async (t) => {
+  const url = `https://example.com/report?sig=${'a'.repeat(1100)}`;
+  const { app, b, host } = await publishedApp(t, { markdown: `### 1. 示例条目（Example · 2026-01-02）\n\n- **原文链接**：[a](${url})\n` });
+  const [item] = extractItems(b.current_version, 'claude');
+  assert.equal(itemSource(b.current_version, 'claude', item.id), url);
+  const form = await app.inject({ url: `/topics/new?${new URLSearchParams({ briefing: b.slug, item: item.id })}`, headers: host });
+  const body = form.body.match(/<textarea id="t-body"[^>]*>([\s\S]*?)<\/textarea>/)[1];
+  assert.ok([...body].length <= 1000);
+  assert.ok(!body.includes('sig=aaa'), '不出现截断的原文地址');
+  assert.match(body, /原文链接：地址过长未预填，请在简报中查看/);
+  assert.ok(body.includes(`简报链接：https://reports.test/briefings/${b.slug}#${item.id}`), '简报链接完整保留');
+});
+

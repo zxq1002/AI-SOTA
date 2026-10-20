@@ -9,6 +9,7 @@ import * as mail from '../lib/topic-mail.js';
 import { pendingApprovalPush } from '../lib/pushplus.js';
 import { readNotifySettings, saveNotifySettings } from '../lib/admin-notify.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
+import { TOPIC_ITEM_ID_MAX } from '../lib/briefing-items.js';
 
 const NEW_COOKIE = 'rs_tnew';
 const NEW_TTL = 30 * 60;
@@ -161,7 +162,7 @@ export function createTopicRoutes(d) {
       noStore(reply);
       // 从科技资讯条目发起：服务端按简报与锚点重新解析条目，只预填已公开的标题、简报链接与原文链接
       const { briefing, item } = req.query || {};
-      const draft = typeof briefing === 'string' && typeof item === 'string' && briefing.length <= 128 && item.length <= 256
+      const draft = typeof briefing === 'string' && typeof item === 'string' && briefing.length <= 128 && item.length <= TOPIC_ITEM_ID_MAX
         ? d.briefingTopicDraft?.(briefing, item, { origin: siteOrigin, titleMax: TOPIC_TITLE_MAX, bodyMax: TOPIC_BODY_MAX }) : null;
       return sendHtml(reply, tv.topicNewPage({ ...(draft ? { values: draft, fromBriefing: true } : {}), ...page(req) }));
     });
