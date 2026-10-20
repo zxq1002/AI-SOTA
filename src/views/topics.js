@@ -83,13 +83,14 @@ export function topicsPage({ topics, pending, queueBusy = false, canSubmit, isAd
   return layout({ title: '讨论议题', description: '向 AI 讨论组提交技术议题，查看讨论队列与进度。', path: '/topics', body, isAdmin, assetVer, nav: 'topics' });
 }
 
-export function topicNewPage({ values = {}, error, assetVer, isAdmin }) {
+export function topicNewPage({ values = {}, error, fromBriefing = false, assetVer, isAdmin }) {
   const body = html`<div class="narrow topic-form">
     ${logoMark({ size: 44 })}
     <h1>提交讨论议题</h1>
     <p>说明希望讨论组研讨的问题、背景与期望得到的结论。提交后我们会向你的邮箱发送验证邮件，完成校验后议题进入审批。</p>
     <form class="card-form" method="post" action="/topics" data-topic-form>
       ${error ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
+      ${fromBriefing ? html`<p class="notice info" role="status">已从科技资讯预填条目标题、简报链接与原文链接。请在议题说明中补充希望讨论的问题与期望结论；资讯内容由 AI 生成，提交前请核对原文。</p>` : ''}
       <div class="field">
         <label for="t-title">议题标题</label>
         <input id="t-title" name="title" required maxlength="${TOPIC_TITLE_MAX}" value="${values.title || ''}" placeholder="一句话概括要讨论的问题">
