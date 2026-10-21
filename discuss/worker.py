@@ -1736,15 +1736,30 @@ def _under(path, root):
     return bool(root) and (path == root or path.startswith(root.rstrip("/") + "/"))
 
 
-def classify_session(provider, session_id, cwd, project, host_session, home, workdir="", marker_seen=False):
-    """会话归属。席位须同时满足：插件在 octopus-consultative 临时目录中启动，且会话记录中出现过当前讨论目录名
-    （marker_seen，研讨任务都引用该目录下的文件）；只有前者时无法证明属于本议题（同一账号同期的其他研讨也会这样），
-    记为 unbound，不计入本议题，并按同期会话处理。讨论目录内的其他会话须位于当前议题目录下，或在项目目录下且出现过目录名"""
+# 插件为每次席位调用建立临时工作目录 <临时目录>/octopus-consultative.<属主进程号>.<随机数>.<6 位>/workspace，
+# 属主进程是负责派发该席位的 shell（插件 scripts/lib/agent-sync.sh 的 _octopus_prepare_owned_temp_prefix），
+# 在席位调用期间一直存在。Claude Code 的项目目录名把其中的点换成了连字符。
+_SEAT_OWNER_RE = re.compile(r"octopus-consultative[.-](\d+)[.-]\d+[.-]")
+
+
+def seat_owner_pid(cwd, project):
+    for text in (cwd, project):
+        m = _SEAT_OWNER_RE.search(text or "")
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def classify_session(provider, session_id, cwd, project, host_session, home, workdir="", marker_seen=False, owner_pids=frozenset()):
+    """会话归属。席位须是插件在 octopus-consultative 临时目录中启动、且该目录的属主进程在本次尝试期间出现在执行器分配的
+    cgroup 中（owner_pids）：同一账号同期的其他研讨不在这个 cgroup 里，无论其正文或工具输出出现什么都不会被认领。
+    不能证明的记为 unbound，不计入本议题，并按同期会话处理。会话记录中是否出现当前讨论目录名（marker_seen）只作为线索记录。
+    讨论目录内的其他会话须位于当前议题目录下"""
     if provider == "claude" and host_session and session_id == host_session:
         return "host"
     if "octopus-consultative" in cwd or "octopus-consultative" in project:
-        return "seat" if marker_seen else "unbound"
-    if _under(cwd, workdir) or (marker_seen and _under(cwd, home)):
+        return "seat" if seat_owner_pid(cwd, project) in owner_pids else "unbound"
+    if _under(cwd, workdir):
         return "discussion"
     return "other"
 
@@ -1763,24 +1778,26 @@ def call_total_tokens(provider, tokens):
     return sum(tokens.get(k, 0) for k in CLAUDE_TOKEN_KEYS)
 
 
-def usage_attribution(collected, host_session, archives, seat_models, home, on=None, workdir=""):
+def usage_attribution(collected, host_session, archives, seat_models, home, on=None, workdir="", owner_pids=frozenset()):
     """把采集结果归属到宿主、席位、讨论目录内其他会话、未能证明归属的会话与同期其他会话；返回 (calls, totals)"""
     calls = []
     archive = archives[0] if len(archives) == 1 else None
     for x in collected["claude"]:
-        kind = classify_session("claude", x["session_id"], x["cwd"], x["project"], host_session, home, workdir, x.get("marker_seen", False))
+        kind = classify_session("claude", x["session_id"], x["cwd"], x["project"], host_session, home, workdir, x.get("marker_seen", False), owner_pids)
         for b in x["models"]:
             cost, estimated = claude_cost(b, on)
             calls.append({"provider": "claude", "kind": kind, "seat": seat_label("claude", b["model"], seat_models) if kind == "seat" else None,
                           "session_id": x["session_id"], "archive": archive if kind == "seat" else None,
                           "model": b["model"], "tier": b["tier"], "first_at": x["first_at"], "last_at": x["last_at"],
                           "messages": b["messages"], "tokens": {k: b[k] for k in CLAUDE_TOKEN_KEYS},
+                          "owner_pid": seat_owner_pid(x["cwd"], x["project"]), "marker_seen": x.get("marker_seen", False),
                           "cost_usd": cost, "cost_estimated": estimated})
     for x in collected["codex"]:
-        kind = classify_session("codex", x["session_id"], x["cwd"], "", None, home, workdir, x.get("marker_seen", False))
+        kind = classify_session("codex", x["session_id"], x["cwd"], "", None, home, workdir, x.get("marker_seen", False), owner_pids)
         calls.append({"provider": "codex", "kind": kind, "seat": seat_label("codex", x["model"], seat_models) if kind == "seat" else None,
                       "session_id": x["session_id"], "archive": archive if kind == "seat" else None, "model": x["model"],
                       "effort": x["effort"], "first_at": x["first_at"], "last_at": x["last_at"], "partial": x["partial"],
+                      "owner_pid": seat_owner_pid(x["cwd"], ""), "marker_seen": x.get("marker_seen", False),
                       "tokens": x["usage"], "cost_usd": None, "cost_estimated": False})
     totals = {}
     for c in calls:
@@ -2065,6 +2082,7 @@ class Worker:
         self.init_plugins = None  # 最近一次阶段会话 init 事件报告的已加载插件来源
         self.preflight_out = None  # 本阶段放行时的额度检查原始输出
         self.host_session = None  # 最近一次阶段会话 init 事件报告的会话 ID（用量归属）
+        self.agent_pids = set()  # 最近一次阶段会话期间在其 cgroup 中出现过的进程号（席位用量归属）
         self.final_feedback = None  # 上一次终审未通过时交给定稿阶段的意见：{"verdict", "review_file"}
         self.final_review_ok = None  # 本议题已通过的终审结果（私有派生结果），上传前核对终稿摘要
         # 部署更新执行器文件后，空闲时自行退出，由 systemd 重启加载新版本（不打断进行中的讨论）
@@ -2341,6 +2359,7 @@ class Worker:
         self.init_model = None
         self.init_plugins = None
         self.host_session = None
+        self.agent_pids = set()
         cmd = [CLAUDE_BIN, "-p", build_prompt(wd, stage, self.topic, self.final_feedback if stage == "final" else None), "--output-format", "stream-json", "--verbose",
                "--include-partial-messages", "--settings", stage_settings(), "--permission-mode", "bypassPermissions"]
         if CLAUDE_MODEL:
@@ -2370,6 +2389,7 @@ class Worker:
                     self.proc = p
                 deadline = time.monotonic() + timeout
                 next_report = time.monotonic() + ACTIVITY_REPORT_SEC
+                next_sample = time.monotonic()
                 buffer, oversized = b"", False
                 drain_deadline = None
 
@@ -2432,6 +2452,10 @@ class Worker:
                                     buffer, oversized = b"", True
                             if self.cancel.is_set():
                                 raise Cancelled()
+                            if scope and time.monotonic() >= next_sample:
+                                # 席位用量归属：记录本次尝试 cgroup 中出现过的进程（插件派发席位的 shell 在调用期间一直存在）
+                                self.agent_pids.update(scope.pids())
+                                next_sample = time.monotonic() + 1
                             if time.monotonic() >= next_report:
                                 self.report("info", stage=stage, progress=self.progress(wd, current=stage))
                                 next_report = time.monotonic() + ACTIVITY_REPORT_SEC
@@ -2531,7 +2555,9 @@ class Worker:
         if collected:
             seat_models = load_seat_models()
             calls, totals = usage_attribution(collected, self.host_session, list(archives), seat_models, str(HOME), on=started[:10],
-                                              workdir=str(wd))
+                                              workdir=str(wd), owner_pids=frozenset(self.agent_pids))
+            record["seat_binding"] = {"method": "临时工作目录的属主进程号须在本次尝试的 cgroup 中出现过",
+                                      "observed_pids": len(self.agent_pids)}
             record.update(claude_duplicates=collected["claude_duplicates"], collect_warnings=collected["errors"])
         record["calls"], record["totals"] = calls, totals
         host_cost = totals.get("host", {}).get("cost_usd") if totals.get("host", {}).get("priced") else None

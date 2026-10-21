@@ -22,6 +22,12 @@ COLLECTOR = Path(__file__).parent / "usage_collect.py"
 SINCE, UNTIL = "2026-10-20T10:00:00.000Z", "2026-10-20T11:00:00.000Z"
 HOST, SEAT, OTHER, UNRELATED = "host-session", "seat-session", "other-session", "unrelated-council-session"
 MARKER = "001-sota-x"
+# 插件的席位临时目录：octopus-consultative.<派发 shell 的进程号>.<随机数>.<6 位>/workspace
+SEAT_PID, CODEX_PID, UNRELATED_PID = 4242, 4343, 9999
+SEAT_CWD = f"/tmp/octopus-consultative.{SEAT_PID}.123456.AbCdEf/workspace"
+UNRELATED_CWD = f"/tmp/octopus-consultative.{UNRELATED_PID}.777.XyZabc/workspace"
+CODEX_CWD = f"/tmp/octopus-consultative.{CODEX_PID}.55.QwErTy/workspace"
+OWNER_PIDS = frozenset({SEAT_PID, CODEX_PID, 1, 2})
 USAGE = ("Current session: {s}% used · resets {r5}\n"
          "Current week (all models): {w}% used · resets Oct 27, 3am (Asia/Shanghai)\n")
 
@@ -41,7 +47,7 @@ def write_fixture(root, home, marker=MARKER):
     但没有出现当前讨论目录名）、同期无关会话、Codex 席位"""
     claude = root / "claude"
     (claude / "-data-dg").mkdir(parents=True)
-    (claude / "-tmp-octopus-consultative-1-workspace").mkdir()
+    (claude / f"-tmp-octopus-consultative-{SEAT_PID}-123456-AbCdEf-workspace").mkdir()
     (claude / "-Users-x-other").mkdir()
     host = [
         # 窗口开始前的消息：不计入
@@ -62,16 +68,21 @@ def write_fixture(root, home, marker=MARKER):
         assistant("2026-10-20T11:00:01.000Z", HOST, home, "claude-opus-5-5", "m4", "r4", {"input_tokens": 999, "output_tokens": 999}),
     ]
     (claude / "-data-dg" / f"{HOST}.jsonl").write_text("\n".join(host) + "\nnot json\n")
-    seat_cwd = "/tmp/octopus-consultative-1/workspace"
-    (claude / "-tmp-octopus-consultative-1-workspace" / f"{SEAT}.jsonl").write_text("\n".join([
+    seat_cwd = SEAT_CWD
+    (claude / f"-tmp-octopus-consultative-{SEAT_PID}-123456-AbCdEf-workspace" / f"{SEAT}.jsonl").write_text("\n".join([
         user_line(SEAT, seat_cwd, f"复审任务：按 debates/{marker}/report/r-v0.2.md:行号 标注问题位置"),
         assistant("2026-10-20T10:10:00.000Z", SEAT, seat_cwd, "claude-sonnet-5-5", "s1", "q1",
                   {"input_tokens": 100, "output_tokens": 1000, "cache_read_input_tokens": 20000, "cache_creation_input_tokens": 5000}),
     ]) + "\n")
-    (claude / "-tmp-octopus-consultative-9-workspace").mkdir()
-    (claude / "-tmp-octopus-consultative-9-workspace" / f"{UNRELATED}.jsonl").write_text("\n".join([
-        user_line(UNRELATED, "/tmp/octopus-consultative-9/workspace", "复审任务：按 debates/002-sota-other/report/x.md:行号 标注"),
-        assistant("2026-10-20T10:12:00.000Z", UNRELATED, "/tmp/octopus-consultative-9/workspace", "claude-opus-5-5", "u1", "v1",
+    # 同期另一个研讨（不在本次尝试的 cgroup 里）：任务引用另一议题，但列目录的工具输出恰好含当前讨论目录名
+    unrelated_dir = f"-tmp-octopus-consultative-{UNRELATED_PID}-777-XyZabc-workspace"
+    (claude / unrelated_dir).mkdir()
+    (claude / unrelated_dir / f"{UNRELATED}.jsonl").write_text("\n".join([
+        user_line(UNRELATED, UNRELATED_CWD, "复审任务：按 debates/002-sota-other/report/x.md:行号 标注"),
+        json.dumps({"type": "user", "timestamp": "2026-10-20T10:11:00.000Z", "sessionId": UNRELATED, "cwd": UNRELATED_CWD,
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                             "content": f"{marker}\n002-sota-other\n"}]}}, ensure_ascii=False),
+        assistant("2026-10-20T10:12:00.000Z", UNRELATED, UNRELATED_CWD, "claude-opus-5-5", "u1", "v1",
                   {"input_tokens": 1000000, "output_tokens": 1000})]) + "\n")
     (claude / "-Users-x-other" / f"{OTHER}.jsonl").write_text(
         assistant("2026-10-20T10:20:00.000Z", OTHER, "/home/aidg/other", "claude-opus-5-5", "o1", "p1", {"input_tokens": 10, "output_tokens": 10}) + "\n")
@@ -80,7 +91,7 @@ def write_fixture(root, home, marker=MARKER):
     def tc(ts, total):
         return json.dumps({"timestamp": ts, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": total}}})
     (codex / "rollout-2026-10-20T09-50-00-codexseat.jsonl").write_text("\n".join([
-        json.dumps({"timestamp": "2026-10-20T09:50:00.000Z", "type": "session_meta", "payload": {"id": "codex-seat", "cwd": "/tmp/octopus-consultative-2/workspace"}}),
+        json.dumps({"timestamp": "2026-10-20T09:50:00.000Z", "type": "session_meta", "payload": {"id": "codex-seat", "cwd": CODEX_CWD}}),
         json.dumps({"timestamp": "2026-10-20T09:50:01.000Z", "type": "turn_context", "payload": {"model": "gpt-6.1-sol", "effort": "high"}}),
         json.dumps({"timestamp": "2026-10-20T09:50:02.000Z", "type": "response_item", "payload": {"type": "message", "role": "user",
                     "content": [{"type": "input_text", "text": f"按 debates/{marker}/report/r-v0.2.md:行号 复核"}]}}, ensure_ascii=False),
@@ -107,7 +118,7 @@ class Collector(unittest.TestCase):
         sessions = {s["session_id"]: s for s in data["claude"]}
         self.assertEqual(set(sessions), {HOST, SEAT, OTHER, UNRELATED})
         self.assertTrue(sessions[SEAT]["marker_seen"])
-        self.assertFalse(sessions[UNRELATED]["marker_seen"], "同期另一个研讨没有引用当前讨论目录")
+        self.assertTrue(sessions[UNRELATED]["marker_seen"], "工具输出恰好含当前目录名：正文命中不能作为归属依据")
         host = {(b["model"], b["tier"]): b for b in sessions[HOST]["models"]}
         self.assertEqual(set(host), {("claude-opus-5-5", ""), ("claude-haiku-5-5", "long")}, "窗外、占位消息不计；长提示单独分档")
         opus = host[("claude-opus-5-5", "")]
@@ -136,12 +147,19 @@ class Attribution(unittest.TestCase):
             data = worker.validate_collected(collect(Path(tmp), home + "/debates/001-sota-x"))
         seat_models = {("claude", "claude-sonnet-5-5"): ["primary-chair"], ("claude", "claude-opus-5-5"): ["verifier"],
                        ("codex", "gpt-6.1-sol"): ["skeptic"]}
-        calls, totals = worker.usage_attribution(data, HOST, ["r2-1"], seat_models, home, on="2026-10-20", workdir=home + "/debates/" + MARKER)
+        calls, totals = worker.usage_attribution(data, HOST, ["r2-1"], seat_models, home, on="2026-10-20", workdir=home + "/debates/" + MARKER,
+                                                 owner_pids=OWNER_PIDS)
         kinds = {(c["provider"], c["session_id"]): c["kind"] for c in calls}
         self.assertEqual(kinds[("claude", HOST)], "host")
         self.assertEqual(kinds[("claude", SEAT)], "seat")
         self.assertEqual(kinds[("claude", OTHER)], "other")
-        self.assertEqual(kinds[("claude", UNRELATED)], "unbound", "目录前缀相同但不能证明属于本议题，不认领")
+        self.assertEqual(kinds[("claude", UNRELATED)], "unbound", "属主进程不在本次尝试的 cgroup 中，正文含目录名也不认领")
+        # 属主进程在 cgroup 中出现过才是席位；不在则即使任务引用当前目录也不认领
+        self.assertEqual(worker.classify_session("claude", "s", SEAT_CWD, "", HOST, home, "", False, OWNER_PIDS), "seat")
+        self.assertEqual(worker.classify_session("claude", "s", SEAT_CWD, "", HOST, home, "", True, frozenset({1})), "unbound")
+        self.assertEqual(worker.classify_session("claude", "s", "/tmp/octopus-consultative.abcdef/workspace", "", HOST, home, "", True, OWNER_PIDS),
+                         "unbound", "目录名格式无法取出属主进程号时不认领")
+        self.assertEqual(worker.seat_owner_pid("", f"-tmp-octopus-consultative-{SEAT_PID}-123456-AbCdEf-workspace"), SEAT_PID)
         self.assertNotIn("seat:claude:核验席", totals, "同期另一个研讨的 Opus 会话不计入本议题的核验席")
         self.assertIsNone([c for c in calls if c["session_id"] == UNRELATED][0]["archive"])
         self.assertEqual(kinds[("codex", "codex-seat")], "seat")
@@ -210,6 +228,7 @@ class StageRecords(unittest.TestCase):
         w = worker.Worker()
         w.topic = {"id": 1, "publicId": "u"}
         w.host_session = HOST
+        w.agent_pids = set(OWNER_PIDS)
         pre = json.dumps({"result": USAGE.format(s=10, w=40, r5="Oct 20, 1pm")})
         post = json.dumps({"result": USAGE.format(s=14, w=40, r5="Oct 20, 1pm")})
         with patch.object(worker, "USAGE_COLLECT_ARGS", ["--claude-dir", str(claude), "--codex-dir", str(codex)]), \
@@ -230,6 +249,23 @@ class StageRecords(unittest.TestCase):
         self.assertIn("质疑席（codex）", summary)
         self.assertIn("同期其他会话 1 个（不计入）", summary)
         self.assertIn("账号额度变化不计净消耗（有同期会话）", summary)
+
+    def test_run_claude_records_cgroup_pids_for_seat_binding(self):
+        """阶段会话运行期间每秒记录一次本次尝试 cgroup 中的进程号，供席位归属使用"""
+        cg = Path(self.tmp.name) / "cgroup"
+        cg.mkdir()
+        fake = Path(self.tmp.name) / "claude"
+        fake.write_text(f"#!{sys.executable}\nimport json,time\ntime.sleep(2.5)\nprint(json.dumps({{'type':'result'}}))\n")
+        fake.chmod(0o755)
+        w = worker.Worker()
+        w.topic = {"id": 1, "publicId": "u"}
+        samples = iter([[SEAT_PID], [SEAT_PID, CODEX_PID], [CODEX_PID]] + [[]] * 100)
+        with patch.object(worker, "CGROUP_BASE", cg), patch.object(worker, "CLAUDE_BIN", str(fake)), \
+                patch.object(worker, "STATE_DIR", Path(self.tmp.name) / "state"), \
+                patch.object(worker.AgentScope, "enter", lambda self: None), patch.object(worker.AgentScope, "kill", lambda self, timeout=10: True), \
+                patch.object(worker.AgentScope, "pids", lambda self: next(samples)), patch.object(w, "report"):
+            w.run_claude(self.wd, "r2", 1)
+        self.assertEqual(w.agent_pids, {SEAT_PID, CODEX_PID})
 
     def test_incomplete_collection_marks_account_unverified(self):
         """采集返回部分结果与警告（读取失败、超过扫描上限）时，未读到的可能正是同期会话：保留已采集明细，不算净消耗"""
