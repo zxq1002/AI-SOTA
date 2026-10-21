@@ -1,15 +1,18 @@
 """执行器与讨论组项目（AI-Discussion-Group）的接口兼容测试：python3 -m unittest discuss/test_discussion_compat.py
 
-执行器依赖讨论组项目的四类接口：额度检查脚本的输出（含机器可读判定）、插件配置（部署时初始化全局配置的来源），
-发起 council 的入口 scripts/council-run.sh（参数、退出码与超时预算），以及入口写出的 verdict.json 中的结构化表决
-（scripts/lib/council-result.py）。分两部分校验：
+执行器依赖讨论组项目的五类接口：额度检查脚本的输出（含机器可读判定与按阶段的 --providers）、插件配置（部署时初始化
+全局配置的来源），发起 council 的入口 scripts/council-run.sh（参数、退出码与超时预算），入口写出的 verdict.json 中的
+结构化表决（scripts/lib/council-result.py），以及终审入口 scripts/codex-review.sh（调用约定见讨论组
+docs/codex-review-contract-v1.0.md）。分两部分校验：
 
 1. 契约样本（始终运行）：discuss/fixtures/discussion-group/ 是在已验证版本（discuss/discussion-group.lock）上
    用替身 CLI 运行真实预检脚本得到的输出，以及用合成的席位原文运行真实表决核对脚本得到的 verdict.json，
-   校验执行器对每种结果的处理：可以开始、有风险继续、等待额度、环境暂停；强席位异议漏记时补记。
+   校验执行器对每种结果的处理：可以开始、有风险继续、等待额度、环境暂停；强席位异议漏记时补记；
+   另有用替身 codex 经执行器 run_review 运行真实终审入口得到的事件流，校验执行器的终审判定（正例与负例）。
 2. 真实脚本（设置 DISCUSSION_GROUP_DIR 时运行；部署时 deploy.sh 自动指向即将同步的讨论组版本）：
    把该目录复制到临时目录，用替身 CLI 运行其 quota-preflight.sh 与 council-run.sh，校验相同场景得到相同处理，
-   并核对入口约定、超时预算与插件配置。不发起真实研讨，不消耗任何额度。
+   并核对入口约定、超时预算与插件配置；终审入口按部署方式复制 scripts/ 后经执行器发起，逐项核对调用约定。
+   不发起真实研讨或终审，不消耗任何额度。
 
 升级讨论组版本后重新生成样本：python3 discuss/test_discussion_compat.py --regenerate <讨论组项目目录>
 """
@@ -22,6 +25,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 os.environ.setdefault("WORKER_STATE_DIR", tempfile.mkdtemp(prefix="worker-state-"))
@@ -34,7 +38,9 @@ LIVE_DIR = os.environ.get("DISCUSSION_GROUP_DIR", "")
 # 执行器读取或依赖的讨论组项目文件
 REQUIRED_FILES = ("CLAUDE.md", "scripts/council-run.sh", "scripts/quota-preflight.sh", "scripts/lib/council-result.py",
                   ".claude/settings.json", ".claude/octopus-providers.json", ".claude/council-seats.json",
-                  "scripts/lib/council-plugin.py", "scripts/lib/council-fixed.sh")
+                  "scripts/lib/council-plugin.py", "scripts/lib/council-fixed.sh",
+                  # 终审入口及其唯一依赖（部署时复制 scripts/ 为只读副本，执行器从副本运行）
+                  "scripts/codex-review.sh", "scripts/lib/council-process.py")
 # 采用插件固定副本的讨论组版本另需的文件：固定的插件版本与提交、部署时以模型用户安装副本的脚本。
 # 以入口（scripts/lib/council-env.sh）是否读取固定配置判定，旧版本（如 919d955）不要求，保留回退到旧锁定的能力；
 # 部署脚本 discuss-setup.sh 用同一判定决定是否安装副本。
@@ -67,6 +73,8 @@ print(json.dumps({"depth": depth[0], "execution": {"mode": "multi-provider"}, "c
 FAKE_CLI = r'''#!/usr/bin/env python3
 import json, os, sys
 name = os.path.basename(sys.argv[0])
+if os.environ.get("FAKE_CALL_LOG"):
+    open(os.environ["FAKE_CALL_LOG"], "a").write(name + " " + " ".join(sys.argv[1:]) + "\n")
 used = lambda key: float(os.environ.get("FAKE_" + key, "10"))
 if name == "claude":
     if "/usage" not in sys.argv:
@@ -113,6 +121,66 @@ SCENARIOS = {
 }
 
 
+# 按阶段确定检查范围（--providers）：场景 → (替身参数, 插件配置变化, 请求的提供方, 执行器应采取的处理)
+SCOPED_SCENARIOS = {
+    # 方案 4.2：Codex 已用 96%，执笔阶段只查 Claude，判可以开始
+    "scoped-claude-only": ({"FAKE_CODEX": "96"}, None, ("claude",), "proceed"),
+    # 定稿阶段查 Claude 与 Codex：Codex 超阈值仍等待额度
+    "scoped-claude-codex-blocked": ({"FAKE_CODEX": "99"}, None, ("claude", "codex"), "quota"),
+}
+# 非法的 --providers 写法：讨论组退出 3（参数错误），不写判定文件，执行器按环境问题暂停
+INVALID_PROVIDER_ARGS = (["--providers", ""], ["--providers", "claude,claude"], ["--providers", "Claude"],
+                         ["--providers", "claude,gemini"], ["--providers=claude"], ["--providers"],
+                         ["--providers", "claude", "--providers", "codex"], ["--unknown"])
+
+# 终审入口替身 codex：执行提示词中列出的逐段读取命令（与真实 Codex 按提示读取的方式相同），输出 codex exec --json 事件流。
+# 调用约定 v1.1 的读取命令为 awk 'NR>=<起> && NR<=<止> {printf "%6d\t%s\n", NR, $0} NR><止> {exit}' <文件>，文件是最后一个参数
+FAKE_REVIEW_CODEX = r'''#!/usr/bin/env python3
+import json, os, shlex, subprocess, sys, time
+args = sys.argv[1:]
+json.dump({"argv": args, "cwd": os.getcwd(), "stdin": sys.stdin.read()}, open(os.environ["COMPAT_REVIEW_LOG"], "w"))
+mode = os.environ.get("COMPAT_REVIEW_MODE", "read")
+def emit(event):
+    print(json.dumps(event, ensure_ascii=False), flush=True)
+def command(cmd):
+    done = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True)
+    emit({"type": "item.completed", "item": {"id": "c", "type": "command_execution", "command": cmd,
+          "aggregated_output": done.stdout + done.stderr, "exit_code": done.returncode, "status": "completed"}})
+planned = [line for line in args[-1].splitlines() if line.startswith("awk 'NR>=")]
+emit({"type": "thread.started", "thread_id": "thread-compat"})
+emit({"type": "turn.started"})
+if mode == "exit":
+    sys.exit(7)
+if mode == "sleep":
+    time.sleep(60)
+if mode == "whole-final":
+    final = [shlex.split(c)[-1] for c in planned if shlex.split(c)[-1].endswith("/final.md")][0]
+    command("awk '{printf \"%6d\\t%s\\n\", NR, $0}' " + shlex.quote(final))
+    planned = [c for c in planned if not shlex.split(c)[-1].endswith("/final.md")]
+for cmd in planned:
+    command(cmd)
+emit({"type": "item.completed", "item": {"id": "m", "type": "agent_message", "text": os.environ.get("COMPAT_REVIEW_REPLY",
+      "未发现阻塞问题，来源已抽查。\n\nREQUIRES_COUNCIL: false\nVERDICT: APPROVE\n")}})
+emit({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 20}})
+'''
+# 终审材料：入口须切成多段（每段不超过 200 行、8 KB）才能被执行器计为完整读取。前 400 行很短，分段由行数上限决定；
+# 后 100 行较长，分段由字节上限决定。两边任一上限漂移（入口放宽或执行器收紧），正例都会失败。
+# 含只由 \: 组成的行：nl 会把它们当作逻辑页分隔符吞掉，读取命令须如实输出
+REVIEW_FINAL = ("# 兼容测试报告\n\n\\:\n\\:\\:\n\\:\\:\\:\n" + "".join(f"短行 {i}\n" for i in range(4, 399))
+                + "".join(f"第 {i} 行：结论与依据的说明文字，用于检验按字节分段读取是否覆盖全部内容。\n" for i in range(399, 499)))
+REVIEW_BASE = "# 兼容测试报告\n\n第 1 行：送审时的结论。\n"
+# 终审场景：(替身模式, 回复, 期望的 (有效复核, 通过, 表决, 退出码))
+REVISE_REPLY = "1. final.md:3 依据不足，建议补充来源。\n\nREQUIRES_COUNCIL: false\nVERDICT: REVISE\n"
+REVIEW_SCENARIOS = {
+    "review-approve": ("read", None, (True, True, "APPROVE", 0)),
+    "review-revise": ("read", REVISE_REPLY, (True, False, "REVISE", 0)),
+    # 一次读取整份终稿：超过 256 行的输出会被 Codex 截去中间，不计为已读
+    "review-whole-final": ("whole-final", None, (False, False, "APPROVE", 0)),
+    "review-codex-failed": ("exit", None, (False, False, None, 6)),
+}
+REVIEW_HEADER = {"version": 1, "model": "gpt-6.1-sol", "effort": "high", "sandbox": "read-only"}
+
+
 # 表决场景：合成的 standard 深度正式结果（席位原文按插件的产物格式），交给讨论组真实的 council-result.py 生成 verdict.json；
 # 值为 (改写的原文 {(阶段, 席位序号): 正文}, 阶段结果漏记阻塞项时执行器应补记的条数)
 CODEX_TRAILER = "\n</external-cli-output>\n\n## END UNVERIFIED CONSULTATIVE OUTPUT\n"
@@ -149,9 +217,11 @@ def lock_commit():
     return re.search(r"^DISCUSSION_COMMIT=([0-9a-f]{40})$", LOCK.read_text(encoding="utf-8"), re.M).group(1)
 
 
-def classify(code, stdout, verdict_raw):
+def classify(code, stdout, verdict_raw, providers=None):
     """按执行器 run_preflight 的规则给出处理结论"""
-    verdict = worker.parse_preflight_verdict(verdict_raw) if verdict_raw is not None else None
+    verdict = worker.parse_preflight_verdict(verdict_raw, providers) if verdict_raw is not None else None
+    if providers and (verdict is None or verdict.get("scope_error")):
+        return "env", worker.parse_preflight(stdout, None)
     parsed = worker.parse_preflight(stdout, verdict)
     if code == 0:
         return "proceed", parsed
@@ -225,13 +295,18 @@ class Sandbox:
             g["providers"]["claude"].pop("opus", None)
             self.global_config.write_text(json.dumps(g), encoding="utf-8")
 
-    def preflight(self, scenario):
-        env_extra, config_change, _ = SCENARIOS[scenario]
+    def preflight(self, scenario, args=None, call_log=None):
+        if scenario in SCOPED_SCENARIOS:
+            env_extra, config_change, providers, _ = SCOPED_SCENARIOS[scenario]
+            args = ["--providers", ",".join(providers)]
+        else:
+            env_extra, config_change, _ = SCENARIOS.get(scenario, ({}, None, None))
         self.prepare(config_change)
         result = self.base / f"{scenario}.json"
         result.unlink(missing_ok=True)
-        r = subprocess.run(["/bin/bash", str(self.root / "scripts/quota-preflight.sh"), "--no-probe"],
-                           env={**self.env, **env_extra, "QUOTA_RESULT_FILE": str(result)},
+        extra = {"FAKE_CALL_LOG": str(call_log)} if call_log else {}
+        r = subprocess.run(["/bin/bash", str(self.root / "scripts/quota-preflight.sh"), "--no-probe", *(args or [])],
+                           env={**self.env, **env_extra, **extra, "QUOTA_RESULT_FILE": str(result)},
                            capture_output=True, text=True, timeout=180)
         stdout = self.normalize(r.stdout)
         raw = self.normalize(result.read_text(encoding="utf-8")) if result.exists() else None
@@ -272,6 +347,43 @@ class Sandbox:
             raise AssertionError(r.stderr)
         return json.loads(self.normalize(r.stdout))
 
+    def review(self, scenario):
+        """按部署方式复制 scripts/（不含 tests/）为只读副本，用替身 codex 经执行器 run_review 发起一次终审。
+        返回 (派生结果, 事件流原文, 标准错误, 材料, 替身记录的调用)"""
+        mode, reply, _ = REVIEW_SCENARIOS[scenario]
+        scripts = self.base / "discussion-scripts"
+        if not scripts.exists():
+            shutil.copytree(self.root / "scripts", scripts, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+            (self.base / "review-bin").mkdir()
+            fake = self.base / "review-bin" / "codex"
+            fake.write_text(FAKE_REVIEW_CODEX, encoding="utf-8")
+            fake.chmod(0o755)
+        home, state = self.base / "review-home" / scenario, self.base / "review-state" / scenario
+        home.mkdir(parents=True)
+        log = self.base / f"{scenario}-codex.json"
+        topic = {"id": 1, "publicId": "compat", "title": "兼容测试", "body": "说明"}
+        env = {"PATH": f"{self.base / 'review-bin'}{os.pathsep}{os.environ['PATH']}", "COMPAT_REVIEW_MODE": mode,
+               "COMPAT_REVIEW_LOG": str(log)}
+        if reply:
+            env["COMPAT_REVIEW_REPLY"] = reply
+        with patch.object(worker, "HOME", home), patch.object(worker, "STATE_DIR", state), patch.object(worker, "AGENT_USER", ""), \
+                patch.object(worker, "REVIEW_SCRIPTS_DIR", scripts), patch.dict(os.environ, env):
+            wd = worker.ensure_workdir(topic)
+            (wd / "final").mkdir()
+            (wd / "final" / "report.md").write_text(REVIEW_FINAL, encoding="utf-8")
+            (wd / "final" / "sources.md").write_text("- 来源 A：已核实\n", encoding="utf-8")
+            worker.save_report_snapshot(topic, "r2", "report/r-v0.1.md", REVIEW_BASE)
+            w = worker.Worker()
+            w.topic = topic
+            with patch.object(w, "report"):
+                review = w.run_review(wd, {"report_file": "final/report.md", "sources_file": "final/sources.md"}, 1)
+            materials = w.review_materials(wd, {"report_file": "final/report.md", "sources_file": "final/sources.md"})
+            private = state / "final-review" / wd.name
+            events = (private / review["events_file"]).read_text(encoding="utf-8")
+            stderr = (private / review["events_file"].replace(".events.jsonl", ".stderr.log")).read_text(encoding="utf-8")
+        calls = json.loads(log.read_text(encoding="utf-8")) if log.exists() else None
+        return review, events, stderr, materials, calls
+
     def entry(self, *args):
         return subprocess.run(["/bin/bash", str(self.root / "scripts/council-run.sh"), *args], env=self.env,
                               capture_output=True, text=True, timeout=180)
@@ -288,6 +400,18 @@ def regenerate(src):
                 {"commit": head, "exit_code": code, "stdout": stdout, "result": json.loads(raw) if raw else None},
                 ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(f"{name}: 退出码 {code}")
+        for name in SCOPED_SCENARIOS:
+            code, stdout, raw = box.preflight(name)
+            (FIXTURES / f"{name}.json").write_text(json.dumps(
+                {"commit": head, "providers": list(SCOPED_SCENARIOS[name][2]), "exit_code": code, "stdout": stdout,
+                 "result": json.loads(raw) if raw else None}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(f"{name}: 退出码 {code}")
+        for name in REVIEW_SCENARIOS:
+            review, events, stderr, materials, _ = box.review(name)
+            (FIXTURES / f"{name}.json").write_text(json.dumps(
+                {"commit": head, "exit_code": review["exit_code"], "stderr": box.normalize(stderr),
+                 "events": box.normalize(events), "materials": materials}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(f"{name}: 退出码 {review['exit_code']}，表决 {review['verdict']}，有效 {review['valid']}")
         for name in VERDICT_SCENARIOS:
             verdict = box.council_verdict(name)
             (FIXTURES / f"{name}.json").write_text(json.dumps({"commit": head, "verdict": verdict}, ensure_ascii=False, indent=2) + "\n",
@@ -307,7 +431,7 @@ class RecordedContract(unittest.TestCase):
         return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
 
     def test_fixtures_come_from_the_verified_version(self):
-        for name in [*SCENARIOS, *VERDICT_SCENARIOS]:
+        for name in [*SCENARIOS, *SCOPED_SCENARIOS, *REVIEW_SCENARIOS, *VERDICT_SCENARIOS]:
             with self.subTest(name=name):
                 self.assertEqual(self.load(name)["commit"], lock_commit(), "样本须在锁定的已验证版本上重新生成")
 
@@ -325,6 +449,36 @@ class RecordedContract(unittest.TestCase):
                     self.assertIn("检查未通过", worker.blocked_reason(parsed))
                 if expected == "quota":
                     self.assertIn("Claude 额度不可用", worker.blocked_reason(parsed))
+
+    def test_recorded_scoped_preflight(self):
+        for name, (_, _, providers, expected) in SCOPED_SCENARIOS.items():
+            with self.subTest(name=name):
+                f = self.load(name)
+                self.assertEqual(f["result"]["providers"], list(providers))
+                outcome, parsed = classify(f["exit_code"], f["stdout"], json.dumps(f["result"]), providers)
+                self.assertEqual(outcome, expected)
+                names = {worker.PREFLIGHT_PROVIDERS[p] for p in providers}
+                skipped = set(worker.PREFLIGHT_PROVIDERS.values()) - names
+                self.assertFalse(skipped & set(f["result"]["details"]), "范围外的提供方不应出现在 details 中")
+                for other in skipped:
+                    self.assertIn(f"{other}：本次未检查（本阶段不使用）", f["stdout"])
+        # 不传参数时声明三家全集；执行器不要求旧调用方式的 providers
+        self.assertEqual(self.load("ok")["result"]["providers"], ["claude", "codex", "agy"])
+
+    def test_recorded_reviews_are_judged_by_the_contract(self):
+        for name, (_, _, (valid, passed, verdict, code)) in REVIEW_SCENARIOS.items():
+            with self.subTest(name=name):
+                f = self.load(name)
+                identity = {k: "x" for k in f["materials"]}
+                r = worker.derive_review(f["events"], f["stderr"], f["exit_code"], False, False, f["materials"], identity)
+                self.assertEqual((r["valid"], r["passed"], r["verdict"], r["exit_code"]), (valid, passed, verdict, code), r["reasons"])
+                self.assertEqual(r["entry"], REVIEW_HEADER)
+                if valid:
+                    self.assertEqual(r["requires_council"], "false")
+                    self.assertGreater(r["commands"], 4, "终稿须分多段读取")
+        f = self.load("review-whole-final")
+        whole = worker.derive_review(f["events"], f["stderr"], f["exit_code"], False, False, f["materials"], {})
+        self.assertIn("final.md", "；".join(whole["reasons"]))
 
     def test_recorded_council_verdicts_are_backfilled(self):
         for name, (_, expected) in VERDICT_SCENARIOS.items():
@@ -457,6 +611,70 @@ class LiveDiscussionGroup(unittest.TestCase):
                 # 检查项名称与样本一致：名称变化会影响后台展示与环境/额度的区分
                 recorded = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))["result"]
                 self.assertEqual(set(json.loads(raw)["details"]), set(recorded["details"]), "检查项变化，请核对执行器并重新生成样本")
+
+    def test_scoped_preflight_matches_the_contract(self):
+        for name, (_, _, providers, expected) in SCOPED_SCENARIOS.items():
+            with self.subTest(name=name):
+                calls = self.box.base / f"{name}-calls.log"
+                calls.unlink(missing_ok=True)
+                code, stdout, raw = self.box.preflight(name, call_log=calls)
+                self.assertIsNotNone(raw, stdout[-500:])
+                outcome, _ = classify(code, stdout, raw, providers)
+                self.assertEqual(outcome, expected, stdout[-800:])
+                self.assertEqual(json.loads(raw)["providers"], list(providers))
+                logged = calls.read_text() if calls.exists() else ""
+                if "codex" not in providers:
+                    self.assertNotIn("codex app-server", logged, "范围外的 Codex 不应查询额度")
+                self.assertNotIn("agy ", logged, "范围外的 Antigravity 不应查询额度")
+
+    def test_invalid_provider_arguments_exit_3_without_verdict(self):
+        for args in INVALID_PROVIDER_ARGS:
+            with self.subTest(args=args):
+                code, stdout, raw = self.box.preflight("invalid-args", args=args)
+                self.assertEqual(code, 3, stdout[-300:])
+                self.assertIsNone(raw, "参数错误时不写判定文件")
+                self.assertEqual(classify(code, stdout, raw, ("claude",))[0], "env", "执行器按环境问题暂停，不误判为额度不足")
+
+    def test_review_entry_follows_the_contract(self):
+        for name, (_, _, (valid, passed, verdict, code)) in REVIEW_SCENARIOS.items():
+            with self.subTest(name=name):
+                review, events, stderr, materials, calls = self.box.review(name)
+                self.assertEqual((review["valid"], review["passed"], review["verdict"], review["exit_code"]), (valid, passed, verdict, code),
+                                 review["reasons"])
+                self.assertEqual(review["entry"], REVIEW_HEADER, "标准错误第一行")
+                self.assertTrue(all(json.loads(line) for line in events.splitlines() if line.strip()), "标准输出只有事件流")
+                argv = calls["argv"]
+                self.assertEqual(argv[:2], ["exec", "--json"])
+                self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+                self.assertTrue(argv[argv.index("--cd") + 1].endswith("/debates/001-sota-compat"))
+                self.assertEqual(calls["cwd"], os.path.realpath(argv[argv.index("--cd") + 1]))
+                self.assertEqual(calls["stdin"], "")
+                self.assertFalse([a for a in argv if a.startswith("--dangerously") or a in ("--add-dir", "workspace-write")])
+                recorded = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+                self.assertEqual(materials, recorded["materials"], "材料变化，请核对并重新生成样本")
+
+    def test_review_entry_timeout_and_argument_errors(self):
+        with patch.dict(os.environ, {"CODEX_REVIEW_TIMEOUT": "2"}):
+            REVIEW_SCENARIOS["review-timeout"] = ("sleep", None, (False, False, None, 5))
+            try:
+                review, *_ = self.box.review("review-timeout")
+            finally:
+                REVIEW_SCENARIOS.pop("review-timeout")
+        self.assertEqual(review["exit_code"], 5)
+        self.assertFalse(review["valid"])
+        entry = self.box.base / "discussion-scripts" / "codex-review.sh"
+        wd = Path(os.path.realpath(self.box.base)) / "argcheck"
+        (wd / "m").mkdir(parents=True, exist_ok=True)
+        for f in ("final.md", "diff.patch", "request.md"):
+            (wd / "m" / f).write_text("x\n", encoding="utf-8")
+        ok = ["--workdir", str(wd), "--final", str(wd / "m/final.md"), "--diff", str(wd / "m/diff.patch"), "--request", str(wd / "m/request.md")]
+        env = {**os.environ, "PATH": f"{self.box.base / 'review-bin'}{os.pathsep}{os.environ['PATH']}", "COMPAT_REVIEW_LOG": str(self.box.base / "argcheck.json")}
+        for args in (ok[:-2], ok + ["--final", str(wd / "m/final.md")], ["--final=" + str(wd / "m/final.md")] + ok[2:],
+                     ok + ["extra"], ok[:5] + [str(wd / "m/missing.md")] + ok[6:], ok + ["--base", str(wd / "m/final.md")]):
+            with self.subTest(args=args):
+                r = subprocess.run(["bash", str(entry), *args], capture_output=True, text=True, env=env, cwd=str(wd), timeout=60)
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertEqual(r.stdout, "", "参数错误时不启动 Codex、不输出事件")
 
     def test_council_verdicts_match_the_contract(self):
         for name, (_, expected) in VERDICT_SCENARIOS.items():

@@ -69,7 +69,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|SITE_HOME_TITLE|CF_WEB_ANALYTICS|ADMIN_USER) ;;
     SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM) ;;
     PUSHPLUS_TOKEN|PUSHPLUS_CHANNEL) ;;
-    DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_REPO_REF|DISCUSS_AGENTS_UPDATE|DISCUSS_PLUGIN_UPDATE|DISCUSS_HOST_MODEL|PUBLIC_URL) ;;
+    DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_REPO_REF|DISCUSS_AGENTS_UPDATE|DISCUSS_PLUGIN_UPDATE|DISCUSS_HOST_MODEL|DISCUSS_BWRAP_APPARMOR|PUBLIC_URL) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -126,6 +126,8 @@ DISCUSS_AGENTS_UPDATE="${DISCUSS_AGENTS_UPDATE:-true}"
 DISCUSS_PLUGIN_UPDATE="${DISCUSS_PLUGIN_UPDATE:-true}"
 # 讨论宿主会话（主持与执笔）使用的模型；留空沿用 Claude Code 默认模型，默认模型可能随账号或 CLI 版本变化
 DISCUSS_HOST_MODEL="${DISCUSS_HOST_MODEL:-}"
+# Codex 只读沙箱所需的 AppArmor 配置（Ubuntu 官方 bwrap-userns-restrict）；false 时按部署前基线撤销
+DISCUSS_BWRAP_APPARMOR="${DISCUSS_BWRAP_APPARMOR:-true}"
 $SKIP_AGENTS && DISCUSS_AGENTS_UPDATE=false
 if [ "$DISCUSS_ENABLED" = "true" ]; then
   [[ "$DISCUSS_USER" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "DISCUSS_USER 须为合法的 Linux 用户名"
@@ -135,6 +137,7 @@ if [ "$DISCUSS_ENABLED" = "true" ]; then
   [[ "$DISCUSS_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "DISCUSS_DIR 须为绝对路径，只能包含字母、数字和 . _ - /"
   [ -z "$DISCUSS_HOST_MODEL" ] || [[ "$DISCUSS_HOST_MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(\[[a-z0-9]{1,8}\])?$ ]] \
     || die "DISCUSS_HOST_MODEL 须为模型名称（如 claude-opus-5-5），只能包含字母、数字和 . _ : -"
+  case "$DISCUSS_BWRAP_APPARMOR" in true|false) ;; *) die "DISCUSS_BWRAP_APPARMOR 须为 true 或 false" ;; esac
 fi
 
 if [ "$DOMAIN" = ":80" ] || [ "${DOMAIN#http://}" != "$DOMAIN" ]; then
@@ -484,10 +487,12 @@ setup_discuss() {
     warn "未指定或找不到讨论组项目${DISCUSS_REPO_DIR:+ ${DISCUSS_REPO_DIR}}（用 DISCUSS_REPO_DIR 或 --discuss-repo 指定仓库根目录），沿用服务器上的现有副本"
   fi
   rcp "$ROOT/discuss/worker.py" "$stage/worker.py"
+  rcp "$ROOT/discuss/usage_collect.py" "$stage/usage_collect.py"
+  rcp "$ROOT/deploy/bwrap-apparmor.sh" "$stage/bwrap-apparmor.sh"
   rcp "$ROOT/scripts/check-claude-hook.py" "$stage/check-claude-hook.py"
   rcp "$ROOT/deploy/agent-launch.sh" "$stage/agent-launch.sh"
   rcp "$ROOT/deploy/discuss-setup.sh" "$stage/discuss-setup.sh"
-  out=$(rsh "$SUDO env DISCUSS_USER='$DISCUSS_USER' DISCUSS_WORKER_USER='$DISCUSS_WORKER_USER' DISCUSS_DIR='$DISCUSS_DIR' DEPLOY_DIR='$DEPLOY_DIR' STAGE='$stage' AGENTS_UPDATE='$DISCUSS_AGENTS_UPDATE' PLUGIN_UPDATE='$DISCUSS_PLUGIN_UPDATE' HOST_MODEL='$DISCUSS_HOST_MODEL' FORCE_RESTART='$RESTART_WORKER' bash '$stage/discuss-setup.sh'" 2>&1) || { printf '%s\n' "$out"; rsh "rm -rf '$stage'" || true; warn "执行器部署失败"; return 0; }
+  out=$(rsh "$SUDO env DISCUSS_USER='$DISCUSS_USER' DISCUSS_WORKER_USER='$DISCUSS_WORKER_USER' DISCUSS_DIR='$DISCUSS_DIR' DEPLOY_DIR='$DEPLOY_DIR' STAGE='$stage' AGENTS_UPDATE='$DISCUSS_AGENTS_UPDATE' PLUGIN_UPDATE='$DISCUSS_PLUGIN_UPDATE' HOST_MODEL='$DISCUSS_HOST_MODEL' BWRAP_APPARMOR='$DISCUSS_BWRAP_APPARMOR' FORCE_RESTART='$RESTART_WORKER' bash '$stage/discuss-setup.sh'" 2>&1) || { printf '%s\n' "$out"; rsh "rm -rf '$stage'" || true; warn "执行器部署失败"; return 0; }
   rsh "rm -rf '$stage'" || true
   printf '%s\n' "$out" | grep -v '^NEED_LOGIN' || true
   local need

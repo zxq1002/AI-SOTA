@@ -7,13 +7,16 @@
 #   3. 安装或升级 Claude Code、Codex、Antigravity 与交互用的 claude-octopus 插件（AGENTS_UPDATE=false 时跳过安装与升级）；
 #   4. 检查三家 CLI 的登录状态，未登录时给出登录步骤；
 #   4a. 按讨论组项目的 .claude/octopus-pin.json 安装 council 使用的 Octopus 固定副本（不受 AGENTS_UPDATE 控制，失败即中止）；
-#   5. 安装执行器与 systemd 服务；执行器正在讨论时不强制重启，由它空闲时自行重启加载新版本。
+#   4c. Codex 终审只读沙箱所需的 AppArmor 配置（Ubuntu 官方 bwrap-userns-restrict，按部署前基线撤销）；
+#   5. 安装执行器、只读用量采集脚本、讨论组 scripts/ 的只读副本（终审入口）与 systemd 服务；
+#      执行器正在讨论时不强制重启，由它空闲时自行重启加载新版本。
 #
 # 环境变量（由 deploy.sh 传入）：
 #   DISCUSS_USER  DISCUSS_DIR  DEPLOY_DIR  STAGE（上传文件所在目录）  AGENTS_UPDATE  PLUGIN_UPDATE  FORCE_RESTART
 #   PLUGIN_UPDATE（默认 true：每次部署升级插件市场安装的 claude-octopus，只影响服务器上交互使用的 /octo；
 #                  council 使用讨论组固定的插件副本，不受其影响。false 时只在缺失时安装）
 #   HOST_MODEL（讨论宿主会话的模型，写入执行器的 CLAUDE_HOST_MODEL；空则沿用 Claude Code 默认模型）
+#   BWRAP_APPARMOR（默认 true：系统开启非特权用户命名空间限制时加载官方 bwrap 配置；false 时按部署前基线撤销）
 set -euo pipefail
 
 : "${DISCUSS_USER:?}" "${DISCUSS_DIR:?}" "${DEPLOY_DIR:?}" "${STAGE:?}"
@@ -22,6 +25,7 @@ PLUGIN_UPDATE="${PLUGIN_UPDATE:-true}"
 DISCUSS_WORKER_USER="${DISCUSS_WORKER_USER:-aidg-worker}"
 FORCE_RESTART="${FORCE_RESTART:-false}"
 HOST_MODEL="${HOST_MODEL:-}"
+BWRAP_APPARMOR="${BWRAP_APPARMOR:-true}"
 WORKER_DIR=/opt/ai-sota-discuss
 ENV_FILE=/etc/ai-sota-discuss.env
 UNIT=/etc/systemd/system/ai-sota-discuss.service
@@ -44,7 +48,7 @@ for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
   [[ "$u" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "非法用户名称"
 done
 previous_user=$(sed -n 's/^User=//p' "$UNIT" 2>/dev/null || true)
-before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" 2>/dev/null || true; } | sha256sum | cut -c1-16)
+before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" 2>/dev/null || true; } | sha256sum | cut -c1-16)
 
 # ---------- 1. 依赖与用户 ----------
 missing=()
@@ -248,9 +252,74 @@ if [ -f "$DISCUSS_DIR/scripts/council-run.sh" ]; then
   fi
 fi
 
-# ---------- 5. 执行器与服务 ----------
+# ---------- 4c. Codex 终审只读沙箱的 AppArmor 配置 ----------
+# Ubuntu 24.04 开启 kernel.apparmor_restrict_unprivileged_userns 时，未受 profile 约束的 /usr/bin/bwrap 在用户命名空间内
+# 拿不到能力，Codex 只读沙箱读不了文件。按 Codex 官方文档加载 Ubuntu 提供的 bwrap-userns-restrict（只放行 /usr/bin/bwrap），
+# 不关闭整机的限制。首次加载前记录基线并备份原文件；DISCUSS_BWRAP_APPARMOR=false 时按基线撤销。见 bwrap-apparmor.sh。
 install -d -o root -g root -m 755 "$WORKER_DIR"
+install -o root -g root -m 755 "$STAGE/bwrap-apparmor.sh" "$WORKER_DIR/bwrap-apparmor.sh"
+agent_path="$UHOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+# 沙箱探测：以模型用户在 bubblewrap 中建立用户与网络命名空间（与 Codex 只读沙箱相同的步骤），不消耗额度
+probe_cmd="cd / && sudo -u $DISCUSS_USER -H env PATH='$agent_path' bwrap --unshare-user --unshare-net --ro-bind / / /bin/true"
+restrict=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)
+if [ "$BWRAP_APPARMOR" != "true" ]; then
+  PROBE_CMD="$probe_cmd" bash "$WORKER_DIR/bwrap-apparmor.sh" rollback || warn "bwrap AppArmor 配置撤销未确认完成，见上方说明"
+elif [ "$restrict" != "1" ]; then
+  ok "系统未开启非特权用户命名空间限制（kernel.apparmor_restrict_unprivileged_userns=$restrict），不需要 bwrap 配置"
+else
+  # 只安装 bubblewrap；不安装 apparmor-profiles（会顺带强制加载约 20 个无关配置），由 fetch 只取出 bwrap-userns-restrict
+  if ! dpkg -s bubblewrap >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bubblewrap >/dev/null \
+      && ok "已安装 bubblewrap" || warn "安装 bubblewrap 失败"
+  fi
+  bash "$WORKER_DIR/bwrap-apparmor.sh" fetch || true
+  # 官方配置只约束 /usr/bin/bwrap：模型用户 PATH 中的第一个 bwrap 必须就是它（Codex 使用 PATH 中第一个 bwrap）
+  first_bwrap=$(cd / && sudo -u "$DISCUSS_USER" -H env PATH="$agent_path" sh -c 'command -v bwrap' 2>/dev/null || true)
+  [ "$first_bwrap" = "/usr/bin/bwrap" ] || warn "模型用户 PATH 中的第一个 bwrap 是「${first_bwrap:-未找到}」，不是 /usr/bin/bwrap：官方配置对它不生效"
+  # 清点服务器上其他使用 bubblewrap 的软件（官方配置同样作用于它们调用的 /usr/bin/bwrap）
+  others=$({ apt-cache rdepends --installed bubblewrap 2>/dev/null || true; } | sed '1,2d' | tr -d ' |' | sort -u | tr '\n' ' ' | sed 's/ $//')
+  ok "服务器上依赖 bubblewrap 的其他软件包：${others:-无}"
+  aa_since=$(date '+%Y-%m-%d %H:%M:%S')
+  if PROBE_CMD="$probe_cmd" bash "$WORKER_DIR/bwrap-apparmor.sh" apply; then
+    if bash -c "$probe_cmd" >/dev/null 2>&1; then
+      ok "沙箱探测通过：模型用户能在 bubblewrap 中建立用户与网络命名空间"
+    else
+      warn "沙箱探测仍失败：Codex 终审可能读不了文件，执行器会因材料交付不完整而不判通过"
+    fi
+    if journalctl -k --since "$aa_since" --no-pager 2>/dev/null | grep -E 'apparmor="DENIED"' | grep -q bwrap; then
+      warn "内核日志在加载后仍有 bwrap 的 DENIED 记录，请检查：journalctl -k --since '$aa_since' | grep DENIED"
+    fi
+  else
+    warn "bwrap AppArmor 配置未能加载（已按基线撤销）：Codex 终审可能读不了文件，执行器会因材料交付不完整而不判通过"
+  fi
+fi
+
+# ---------- 5. 执行器与服务 ----------
 install -o root -g root -m 644 "$STAGE/worker.py" "$WORKER_DIR/worker.py"
+# 只读用量采集脚本：执行器以模型用户运行，只读取该账号的 Claude Code 与 Codex 会话记录
+install -o root -g root -m 644 "$STAGE/usage_collect.py" "$WORKER_DIR/usage_collect.py"
+# 讨论组 scripts/ 的只读副本：执行器只从这里运行终审入口 codex-review.sh（项目目录中的脚本可被模型用户改写）。
+# 取自本次上传的锁定提交归档，不取服务器项目目录；本次未同步讨论组项目时保留原副本
+if [ -f "$STAGE/repo.tar.gz" ]; then
+  scripts_tmp=$(mktemp -d)
+  if tar -xzf "$STAGE/repo.tar.gz" -C "$scripts_tmp" --no-same-owner scripts 2>/dev/null && [ -d "$scripts_tmp/scripts" ]; then
+    rm -rf "$scripts_tmp/scripts/tests" "$WORKER_DIR/discussion-scripts.new" "$WORKER_DIR/discussion-scripts.old"
+    cp -R "$scripts_tmp/scripts" "$WORKER_DIR/discussion-scripts.new"
+    chown -R root:root "$WORKER_DIR/discussion-scripts.new"
+    chmod -R u=rwX,go=rX "$WORKER_DIR/discussion-scripts.new"
+    [ -d "$WORKER_DIR/discussion-scripts" ] && mv "$WORKER_DIR/discussion-scripts" "$WORKER_DIR/discussion-scripts.old"
+    mv "$WORKER_DIR/discussion-scripts.new" "$WORKER_DIR/discussion-scripts"
+    rm -rf "$WORKER_DIR/discussion-scripts.old"
+    if [ -f "$WORKER_DIR/discussion-scripts/codex-review.sh" ]; then
+      ok "讨论组终审入口只读副本已安装（$WORKER_DIR/discussion-scripts/）"
+    else
+      warn "锁定的讨论组版本没有 scripts/codex-review.sh：执行器将在终审处暂停，直至升级讨论组锁定版本"
+    fi
+  else
+    warn "无法从讨论组归档中取出 scripts/，保留原有的只读副本"
+  fi
+  rm -rf "$scripts_tmp"
+fi
 install -o root -g root -m 644 "$STAGE/check-claude-hook.py" "$WORKER_DIR/check-claude-hook.py"
 install -o root -g root -m 755 "$STAGE/agent-launch.sh" "$WORKER_DIR/agent-launch.sh"
 # 部署记录的讨论组项目版本：执行器随心跳上报，并写入每个议题的后台动态；本次未同步讨论组项目时保留原记录
@@ -329,7 +398,7 @@ ProtectSystem=full
 [Install]
 WantedBy=multi-user.target
 EOF
-after_sum=$(cat "$WORKER_DIR/worker.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" | sha256sum | cut -c1-16)
+after_sum=$(cat "$WORKER_DIR/worker.py" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" | sha256sum | cut -c1-16)
 
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1

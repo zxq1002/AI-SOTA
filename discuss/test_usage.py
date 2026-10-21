@@ -1,0 +1,223 @@
+"""席位用量入档（方案 D）：python3 -m unittest discuss/test_usage.py（npm test 会一并运行）
+
+用合成的会话记录验证只读采集脚本 usage_collect.py 与执行器的归属、计价、对账和账号额度变化：
+并发会话、重复消息、重试、阶段跨界、窗口重置与采集失败。
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+os.environ.setdefault("WORKER_STATE_DIR", tempfile.mkdtemp(prefix="worker-state-"))
+os.environ.setdefault("WORKER_USAGE_SNAPSHOTS", "0")
+os.environ.setdefault("DISCUSSION_SCRIPTS_DIR", str(Path(__file__).parent / "fixtures" / "fake-codex-review"))
+import worker  # noqa: E402
+
+COLLECTOR = Path(__file__).parent / "usage_collect.py"
+SINCE, UNTIL = "2026-10-20T10:00:00.000Z", "2026-10-20T11:00:00.000Z"
+HOST, SEAT, OTHER = "host-session", "seat-session", "other-session"
+USAGE = ("Current session: {s}% used · resets {r5}\n"
+         "Current week (all models): {w}% used · resets Oct 27, 3am (Asia/Shanghai)\n")
+
+
+def assistant(ts, session, cwd, model, mid, rid, usage, sidechain=False):
+    return json.dumps({"type": "assistant", "timestamp": ts, "sessionId": session, "cwd": cwd, "requestId": rid,
+                       "isSidechain": sidechain, "message": {"id": mid, "model": model, "usage": usage}})
+
+
+def write_fixture(root, home):
+    """合成服务器上的会话记录：宿主、Claude 席位、同期无关会话、Codex 席位"""
+    claude = root / "claude"
+    (claude / "-data-dg").mkdir(parents=True)
+    (claude / "-tmp-octopus-consultative-1-workspace").mkdir()
+    (claude / "-Users-x-other").mkdir()
+    host = [
+        # 窗口开始前的消息：不计入
+        assistant("2026-10-20T09:59:59.000Z", HOST, home, "claude-opus-5-5", "m0", "r0", {"input_tokens": 999, "output_tokens": 999}),
+        assistant("2026-10-20T10:01:00.000Z", HOST, home, "claude-opus-5-5", "m1", "r1",
+                  {"input_tokens": 1000, "output_tokens": 2000, "cache_read_input_tokens": 10000, "cache_creation_input_tokens": 7000,
+                   "cache_creation": {"ephemeral_5m_input_tokens": 3000, "ephemeral_1h_input_tokens": 4000}}),
+        # 同一请求的另一个内容块：重复记录同一份用量，去重
+        assistant("2026-10-20T10:01:00.500Z", HOST, home, "claude-opus-5-5", "m1", "r1",
+                  {"input_tokens": 1000, "output_tokens": 2000, "cache_read_input_tokens": 10000, "cache_creation_input_tokens": 7000,
+                   "cache_creation": {"ephemeral_5m_input_tokens": 3000, "ephemeral_1h_input_tokens": 4000}}),
+        # 子代理消息（同一会话）
+        assistant("2026-10-20T10:02:00.000Z", HOST, home, "claude-haiku-5-5", "m2", "r2",
+                  {"input_tokens": 150000, "output_tokens": 100}, sidechain=True),
+        # CLI 占位消息
+        assistant("2026-10-20T10:03:00.000Z", HOST, home, "<synthetic>", "m3", "r3", {"input_tokens": 0, "output_tokens": 0}),
+        # 窗口结束后：不计入
+        assistant("2026-10-20T11:00:01.000Z", HOST, home, "claude-opus-5-5", "m4", "r4", {"input_tokens": 999, "output_tokens": 999}),
+    ]
+    (claude / "-data-dg" / f"{HOST}.jsonl").write_text("\n".join(host) + "\nnot json\n")
+    seat_cwd = "/tmp/octopus-consultative-1/workspace"
+    (claude / "-tmp-octopus-consultative-1-workspace" / f"{SEAT}.jsonl").write_text("\n".join([
+        assistant("2026-10-20T10:10:00.000Z", SEAT, seat_cwd, "claude-sonnet-5-5", "s1", "q1",
+                  {"input_tokens": 100, "output_tokens": 1000, "cache_read_input_tokens": 20000, "cache_creation_input_tokens": 5000}),
+    ]) + "\n")
+    (claude / "-Users-x-other" / f"{OTHER}.jsonl").write_text(
+        assistant("2026-10-20T10:20:00.000Z", OTHER, "/home/aidg/other", "claude-opus-5-5", "o1", "p1", {"input_tokens": 10, "output_tokens": 10}) + "\n")
+    codex = root / "codex" / "2026" / "10" / "20"
+    codex.mkdir(parents=True)
+    def tc(ts, total):
+        return json.dumps({"timestamp": ts, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": total}}})
+    (codex / "rollout-2026-10-20T09-50-00-codexseat.jsonl").write_text("\n".join([
+        json.dumps({"timestamp": "2026-10-20T09:50:00.000Z", "type": "session_meta", "payload": {"id": "codex-seat", "cwd": "/tmp/octopus-consultative-2/workspace"}}),
+        json.dumps({"timestamp": "2026-10-20T09:50:01.000Z", "type": "turn_context", "payload": {"model": "gpt-6.1-sol", "effort": "high"}}),
+        tc("2026-10-20T09:55:00.000Z", {"input_tokens": 100, "cached_input_tokens": 50, "output_tokens": 10, "reasoning_output_tokens": 1}),
+        tc("2026-10-20T10:30:00.000Z", {"input_tokens": 300, "cached_input_tokens": 150, "output_tokens": 30, "reasoning_output_tokens": 3}),
+        tc("2026-10-20T11:30:00.000Z", {"input_tokens": 900, "cached_input_tokens": 450, "output_tokens": 90, "reasoning_output_tokens": 9}),
+    ]) + "\n")
+    return claude, root / "codex"
+
+
+def collect(root, home):
+    claude, codex = write_fixture(root, home)
+    r = subprocess.run([sys.executable, "-I", str(COLLECTOR), "--since", SINCE, "--until", UNTIL,
+                        "--claude-dir", str(claude), "--codex-dir", str(codex)], capture_output=True, text=True, check=True)
+    return r.stdout
+
+
+class Collector(unittest.TestCase):
+    def test_dedupe_window_and_cumulative_codex_delta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = collect(Path(tmp), "/data/dg/debates/001-sota-x")
+        data = worker.validate_collected(raw)
+        self.assertEqual(data["claude_duplicates"], 1)
+        sessions = {s["session_id"]: s for s in data["claude"]}
+        self.assertEqual(set(sessions), {HOST, SEAT, OTHER})
+        host = {(b["model"], b["tier"]): b for b in sessions[HOST]["models"]}
+        self.assertEqual(set(host), {("claude-opus-5-5", ""), ("claude-haiku-5-5", "long")}, "窗外、占位消息不计；长提示单独分档")
+        opus = host[("claude-opus-5-5", "")]
+        self.assertEqual((opus["messages"], opus["input"], opus["cache_write_5m"], opus["cache_write_1h"]), (1, 1000, 3000, 4000))
+        self.assertEqual(sessions[HOST]["subagent_messages"], 1)
+        self.assertEqual(sessions[SEAT]["models"][0]["cache_write_unsplit"], 5000, "旧记录没有按 TTL 拆分")
+        [cx] = data["codex"]
+        self.assertEqual(cx["usage"]["input_tokens"], 200, "只计窗口内的累计增量")
+        self.assertTrue(cx["partial"])
+        self.assertEqual((cx["model"], cx["effort"]), ("gpt-6.1-sol", "high"))
+
+    def test_untrusted_output_is_validated(self):
+        self.assertIsNone(worker.validate_collected("not json"))
+        self.assertIsNone(worker.validate_collected(json.dumps({"version": 2, "claude": [], "codex": []})))
+        v = worker.validate_collected(json.dumps({"version": 1, "claude": [{"session_id": "s", "models": [{"model": "m", "input": -5, "output": True}]}],
+                                                  "codex": [{"usage": {"input_tokens": "9"}}]}))
+        self.assertEqual((v["claude"][0]["models"][0]["input"], v["claude"][0]["models"][0]["output"]), (0, 0))
+        self.assertEqual(v["codex"][0]["usage"]["input_tokens"], 0)
+
+
+class Attribution(unittest.TestCase):
+    def test_kinds_seats_costs_and_concurrency(self):
+        home = "/data/dg"
+        with tempfile.TemporaryDirectory() as tmp:
+            data = worker.validate_collected(collect(Path(tmp), home + "/debates/001-sota-x"))
+        seat_models = {("claude", "claude-sonnet-5-5"): ["primary-chair"], ("claude", "claude-opus-5-5"): ["verifier"],
+                       ("codex", "gpt-6.1-sol"): ["skeptic"]}
+        calls, totals = worker.usage_attribution(data, HOST, ["r2-1"], seat_models, home, on="2026-10-20")
+        kinds = {(c["provider"], c["session_id"]): c["kind"] for c in calls}
+        self.assertEqual(kinds[("claude", HOST)], "host")
+        self.assertEqual(kinds[("claude", SEAT)], "seat")
+        self.assertEqual(kinds[("claude", OTHER)], "other")
+        self.assertEqual(kinds[("codex", "codex-seat")], "seat")
+        # Opus 5.5：1000×4 + 2000×20 + 10000×0.20 + 3000×5 + 4000×8 = 93000 → $0.093；Haiku 5.5 长提示档 150000×0.50 + 100×2.50
+        host_cost = 0.093 + (150000 * 0.50 + 100 * 2.50) / 1e6
+        self.assertAlmostEqual(totals["host"]["cost_usd"], host_cost, places=6)
+        # Sonnet 5.5 席位：100×2 + 1000×10 + 20000×0.10 + 5000×4（未拆分的缓存写入按 1 小时单价估算）
+        seat = totals["seat:claude:主主持"]
+        self.assertAlmostEqual(seat["cost_usd"], (200 + 10000 + 2000 + 20000) / 1e6, places=6)
+        self.assertTrue([c for c in calls if c["session_id"] == SEAT][0]["cost_estimated"])
+        self.assertFalse(totals["seat:codex:质疑席"]["priced"], "Codex 没有登记单价，只记 token")
+        self.assertEqual([c["archive"] for c in calls if c["kind"] == "seat"], ["r2-1", "r2-1"])
+        self.assertEqual(totals["other"]["sessions"], 1)
+        self.assertIsNone(worker.price_for("gpt-6.1-sol")[0])
+        self.assertEqual(worker.price_for("claude-opus-5-5-20261001")[1], "claude-opus-5-5", "最长前缀优先")
+        self.assertEqual(worker.price_for("claude-opus-5")[1], "claude-opus-5")
+
+    def test_account_change_is_net_only_without_reset_concurrency_or_gaps(self):
+        pre = json.dumps({"result": USAGE.format(s=10, w=40, r5="Oct 20, 1pm (Asia/Shanghai)")})
+        same = json.dumps({"result": USAGE.format(s=16, w=41, r5="Oct 20, 1pm (Asia/Shanghai)")})
+        reset = json.dumps({"result": USAGE.format(s=3, w=41, r5="Oct 20, 6pm (Asia/Shanghai)")})
+        ok = worker.account_change(pre, same, False)
+        self.assertEqual((ok["session"]["status"], ok["session"]["net"], ok["week"]["net"]), ("ok", 6.0, 1.0))
+        self.assertEqual(worker.account_change(pre, reset, False)["session"]["status"], "reset")
+        self.assertEqual(worker.account_change(pre, same, True)["session"]["status"], "concurrent")
+        self.assertEqual(worker.account_change(pre, same, None)["session"]["status"], "unverified")
+        self.assertEqual(worker.account_change(pre, None, False)["session"]["status"], "missing")
+        self.assertIsNone(worker.account_change(pre, None, False)["session"]["net"])
+        self.assertIn("其他设备", ok["label"])
+
+
+class StageRecords(unittest.TestCase):
+    """每次尝试（含失败、超时与重试）各写一份 seats.json；采集失败不影响讨论"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="usage-")
+        self.home = Path(self.tmp.name) / "dg"
+        self.home.mkdir()
+        (self.home / ".claude").mkdir()
+        (self.home / ".claude" / "council-seats.json").write_text(json.dumps({"seats": [
+            {"id": "primary-chair", "provider": "claude", "model": "claude-sonnet-5-5"},
+            {"id": "skeptic", "provider": "codex", "model": "gpt-6.1-sol"}]}))
+        self.patches = [patch.object(worker, "HOME", self.home), patch.object(worker, "AGENT_USER", ""),
+                        patch.object(worker, "USAGE_SNAPSHOTS", True)]
+        for p in self.patches:
+            p.start()
+        self.wd = worker.ensure_workdir({"id": 1, "publicId": "u", "title": "t", "body": "b"})
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_retries_each_get_their_own_record_from_real_collector(self):
+        claude, codex = write_fixture(Path(self.tmp.name), str(self.wd))
+        w = worker.Worker()
+        w.topic = {"id": 1, "publicId": "u"}
+        w.host_session = HOST
+        pre = json.dumps({"result": USAGE.format(s=10, w=40, r5="Oct 20, 1pm")})
+        post = json.dumps({"result": USAGE.format(s=14, w=40, r5="Oct 20, 1pm")})
+        with patch.object(worker, "USAGE_COLLECT_ARGS", ["--claude-dir", str(claude), "--codex-dir", str(codex)]), \
+                patch.object(worker, "now_iso", return_value=UNTIL), patch.object(w, "report") as report:
+            w.record_stage_usage(self.wd, "r2", "r2-x-a1", SINCE, pre, post, {"timed_out": True, "is_error": True}, 1, ["r2-1"])
+            w.record_stage_usage(self.wd, "r2", "r2-x-a2", SINCE, pre, post, {"total_cost_usd": 0.2}, 0, ["r2-2"])
+        first = json.loads((self.wd / "sota/usage/r2-x-a1/seats.json").read_text())
+        second = json.loads((self.wd / "sota/usage/r2-x-a2/seats.json").read_text())
+        self.assertTrue(first["timed_out"])
+        self.assertEqual(first["exit_code"], 1)
+        self.assertEqual(second["archives"], ["r2-2"])
+        self.assertEqual(first["account"]["session"]["status"], "concurrent", "窗口内有无关会话，额度变化不算净消耗")
+        self.assertIn("seat:claude:主主持", first["totals"])
+        self.assertIsNotNone(second["reconcile"]["diff_usd"], "与 CLI 自报的宿主成本对账")
+        summary = [c.args[1] for c in report.call_args_list if c.args[0] == "info"][0]
+        self.assertIn("席位：主主持（claude）$", summary)
+        self.assertIn("质疑席（codex）", summary)
+        self.assertIn("同期其他会话 1 个（不计入）", summary)
+        self.assertIn("账号额度变化不计净消耗（有同期会话）", summary)
+
+    def test_collection_failure_does_not_block_and_marks_account_unverified(self):
+        w = worker.Worker()
+        w.topic = {"id": 1, "publicId": "u"}
+        with patch.object(worker, "run_agent", side_effect=OSError("launcher missing")), patch.object(w, "report") as report:
+            w.record_stage_usage(self.wd, "rev2", "rev2-x-a1", SINCE, None, None, {}, 0)
+        seats = json.loads((self.wd / "sota/usage/rev2-x-a1/seats.json").read_text())
+        self.assertIn("launcher missing", seats["collect_error"])
+        self.assertEqual(seats["account"]["session"]["status"], "missing")
+        summary = [c.args[1] for c in report.call_args_list if c.args[0] == "info"][0]
+        self.assertIn("席位用量未采集", summary)
+
+    def test_disabled_snapshots_skip_collection(self):
+        w = worker.Worker()
+        w.topic = {"id": 1, "publicId": "u"}
+        with patch.object(worker, "USAGE_SNAPSHOTS", False), patch.object(worker, "run_agent") as run, patch.object(w, "report"):
+            w.record_stage_usage(self.wd, "rev2", "rev2-y-a1", SINCE, None, None, {}, 0)
+        run.assert_not_called()
+        self.assertFalse((self.wd / "sota/usage/rev2-y-a1/seats.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
