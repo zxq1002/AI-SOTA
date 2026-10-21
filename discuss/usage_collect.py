@@ -4,7 +4,10 @@
 由执行器经限定启动器以模型用户身份、在独立 cgroup 中运行（见 worker.py 的 collect_usage），只读不写；
 结果以 JSON 输出到标准输出，执行器按不可信数据校验后计算 API 等价成本、按会话归属到宿主或席位。
 
-  python3 usage_collect.py --since <ISO 时间> --until <ISO 时间> [--claude-dir 目录] [--codex-dir 目录]
+  python3 usage_collect.py --since <ISO 时间> --until <ISO 时间> [--marker 讨论目录名] [--claude-dir 目录] [--codex-dir 目录]
+
+--marker：当前议题的讨论目录名。会话记录中任意一行出现该名称时标记 marker_seen=true，执行器据此确认席位会话属于
+当前议题（研讨任务都引用该目录下的文件）；同一账号同期的其他研讨不会出现该名称，不被认领。
 
 数据来源：
   Claude Code  ~/.claude/projects/<项目>/<会话>.jsonl：assistant 消息的 message.usage，
@@ -91,8 +94,8 @@ def candidate_files(root, pattern, since, errors):
     return [p for _, p in sorted(out)]
 
 
-def collect_claude(root, since, until, budget, errors):
-    sessions, seen, duplicates = {}, set(), 0
+def collect_claude(root, since, until, budget, errors, marker=""):
+    sessions, seen, duplicates, marked = {}, set(), 0, set()
     for path in candidate_files(root, "", since, errors):
         if not budget.take(path):
             continue
@@ -103,7 +106,11 @@ def collect_claude(root, since, until, budget, errors):
             errors.append(f"无法打开 {path.name}：{e.strerror}")
             continue
         with fh:
+            file_marked = False
             for lineno, line in enumerate(fh):
+                if marker and not file_marked and marker in line:
+                    file_marked = True
+                    marked.add(str(path))
                 if '"usage"' not in line:
                     continue
                 try:
@@ -141,7 +148,8 @@ def collect_claude(root, since, until, budget, errors):
                 sid = e.get("sessionId") if isinstance(e.get("sessionId"), str) else path.stem
                 s = sessions.setdefault(sid, {"session_id": sid[:80], "project": project[:200],
                                               "cwd": str(e.get("cwd") or "")[:300], "first_at": ts, "last_at": ts,
-                                              "subagent_messages": 0, "models": {}})
+                                              "subagent_messages": 0, "models": {}, "files": set()})
+                s["files"].add(str(path))
                 s["first_at"], s["last_at"] = min(s["first_at"], ts), max(s["last_at"], ts)
                 if not s["cwd"] and isinstance(e.get("cwd"), str):
                     s["cwd"] = e["cwd"][:300]
@@ -154,20 +162,23 @@ def collect_claude(root, since, until, budget, errors):
                     bucket[k] += row[k]
     out = []
     for s in sessions.values():
+        # 会话记录在一个或多个文件中（同一会话 ID）；任一文件出现过标记即视为属于当前议题。整份文件都扫描，
+        # 不限于时间窗：研讨任务通常写在会话开头的用户消息里
+        s["marker_seen"] = bool(s.pop("files") & marked)
         s["models"] = list(s["models"].values())
         s["first_at"], s["last_at"] = iso(s["first_at"]), iso(s["last_at"])
         out.append(s)
     return sorted(out, key=lambda s: s["first_at"]), duplicates
 
 
-def collect_codex(root, since, until, budget, errors):
+def collect_codex(root, since, until, budget, errors, marker=""):
     out = []
     for path in candidate_files(root, "rollout-", since, errors):
         if not budget.take(path):
             continue
         meta = {"session_id": path.stem[-36:], "cwd": "", "model": None, "effort": None}
         before, inside, after = None, None, False
-        first, last = None, None
+        first, last, marked = None, None, False
         try:
             fh = open(path, encoding="utf-8", errors="replace")
         except OSError as e:
@@ -175,6 +186,8 @@ def collect_codex(root, since, until, budget, errors):
             continue
         with fh:
             for line in fh:
+                if marker and not marked and marker in line:
+                    marked = True
                 if not any(k in line for k in ('"token_count"', '"session_meta"', '"turn_context"')):
                     continue
                 try:
@@ -217,7 +230,7 @@ def collect_codex(root, since, until, budget, errors):
         base = before or {k: 0 for k in CODEX_KEYS}
         out.append({**meta, "first_at": iso(first), "last_at": iso(last),
                     "usage": {k: max(0, inside[k] - base[k]) for k in CODEX_KEYS},
-                    "partial": before is not None or after})
+                    "partial": before is not None or after, "marker_seen": marked})
     return sorted(out, key=lambda s: s["first_at"])
 
 
@@ -225,6 +238,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--since", required=True)
     ap.add_argument("--until", required=True)
+    ap.add_argument("--marker", default="")
     ap.add_argument("--claude-dir", default=str(Path.home() / ".claude" / "projects"))
     ap.add_argument("--codex-dir", default=str(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"))
     ap.add_argument("--max-bytes", type=int, default=MAX_BYTES)
@@ -234,8 +248,8 @@ def main(argv=None):
         ap.error("时间窗无效")
     errors = []
     budget = Budget(args.max_bytes, MAX_FILES)
-    claude, duplicates = collect_claude(Path(args.claude_dir), since, until, budget, errors)
-    codex = collect_codex(Path(args.codex_dir), since, until, budget, errors)
+    claude, duplicates = collect_claude(Path(args.claude_dir), since, until, budget, errors, args.marker)
+    codex = collect_codex(Path(args.codex_dir), since, until, budget, errors, args.marker)
     if budget.exhausted:
         errors.append("会话记录超过单次采集上限，部分文件未读取")
     json.dump({"version": VERSION, "since": iso(since), "until": iso(until), "claude": claude, "codex": codex,

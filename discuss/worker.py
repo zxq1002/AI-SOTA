@@ -1658,7 +1658,8 @@ PRICE_TABLE = [
 CLAUDE_TOKEN_KEYS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h", "cache_write_unsplit")
 CODEX_TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")
 SEAT_LABELS = {"primary-chair": "主主持", "verifier": "核验席", "skeptic": "质疑席", "secondary-chair": "第二主持", "advisor": "顾问席"}
-KIND_LABELS = {"host": "宿主会话", "seat": "席位", "discussion": "讨论目录内其他会话", "other": "同期其他会话（不计入）"}
+KIND_LABELS = {"host": "宿主会话", "seat": "席位", "discussion": "讨论目录内其他会话",
+               "unbound": "未能证明属于本议题的席位会话（不计入）", "other": "同期其他会话（不计入）"}
 
 
 def price_for(model, tier="", on=None):
@@ -1704,7 +1705,7 @@ def validate_collected(raw):
         claude.append({"session_id": str(x.get("session_id") or "")[:80], "cwd": str(x.get("cwd") or "")[:300],
                        "project": str(x.get("project") or "")[:200], "first_at": str(x.get("first_at") or "")[:30],
                        "last_at": str(x.get("last_at") or "")[:30], "subagent_messages": _nonneg_int(x.get("subagent_messages")),
-                       "models": models})
+                       "marker_seen": x.get("marker_seen") is True, "models": models})
     codex = []
     for x in v["codex"][:2000]:
         if not isinstance(x, dict) or not isinstance(x.get("usage"), dict):
@@ -1712,7 +1713,8 @@ def validate_collected(raw):
         codex.append({"session_id": str(x.get("session_id") or "")[:80], "cwd": str(x.get("cwd") or "")[:300],
                       "model": str(x.get("model") or "")[:80] or None, "effort": str(x.get("effort") or "")[:20] or None,
                       "first_at": str(x.get("first_at") or "")[:30], "last_at": str(x.get("last_at") or "")[:30],
-                      "usage": {k: _nonneg_int(x["usage"].get(k)) for k in CODEX_TOKEN_KEYS}, "partial": x.get("partial") is True})
+                      "usage": {k: _nonneg_int(x["usage"].get(k)) for k in CODEX_TOKEN_KEYS}, "partial": x.get("partial") is True,
+                      "marker_seen": x.get("marker_seen") is True})
     errors = [str(e)[:300] for e in v.get("errors", [])[:50]] if isinstance(v.get("errors"), list) else []
     return {"claude": claude, "codex": codex, "claude_duplicates": _nonneg_int(v.get("claude_duplicates")), "errors": errors}
 
@@ -1730,12 +1732,19 @@ def load_seat_models():
     return out
 
 
-def classify_session(provider, session_id, cwd, project, host_session, home):
+def _under(path, root):
+    return bool(root) and (path == root or path.startswith(root.rstrip("/") + "/"))
+
+
+def classify_session(provider, session_id, cwd, project, host_session, home, workdir="", marker_seen=False):
+    """会话归属。席位须同时满足：插件在 octopus-consultative 临时目录中启动，且会话记录中出现过当前讨论目录名
+    （marker_seen，研讨任务都引用该目录下的文件）；只有前者时无法证明属于本议题（同一账号同期的其他研讨也会这样），
+    记为 unbound，不计入本议题，并按同期会话处理。讨论目录内的其他会话须位于当前议题目录下，或在项目目录下且出现过目录名"""
     if provider == "claude" and host_session and session_id == host_session:
         return "host"
     if "octopus-consultative" in cwd or "octopus-consultative" in project:
-        return "seat"
-    if home and (cwd == home or cwd.startswith(home.rstrip("/") + "/")):
+        return "seat" if marker_seen else "unbound"
+    if _under(cwd, workdir) or (marker_seen and _under(cwd, home)):
         return "discussion"
     return "other"
 
@@ -1745,12 +1754,21 @@ def seat_label(provider, model, seat_models):
     return "、".join(SEAT_LABELS.get(i, i) for i in ids) if ids else None
 
 
-def usage_attribution(collected, host_session, archives, seat_models, home, on=None):
-    """把采集结果归属到宿主、席位、讨论目录内其他会话与同期其他会话；返回 (calls, totals)"""
+def call_total_tokens(provider, tokens):
+    """不重叠的 token 总量。Claude 的输入、输出、缓存读取与缓存写入分别计费、互不包含，直接相加；
+    Codex 的 cached_input_tokens 是 input_tokens 的分项、reasoning_output_tokens 是 output_tokens 的分项
+    （见 openai/codex 的 codex-rs/protocol/src/protocol.rs：non_cached_input = input - cached），只取输入加输出"""
+    if provider == "codex":
+        return tokens.get("input_tokens", 0) + tokens.get("output_tokens", 0)
+    return sum(tokens.get(k, 0) for k in CLAUDE_TOKEN_KEYS)
+
+
+def usage_attribution(collected, host_session, archives, seat_models, home, on=None, workdir=""):
+    """把采集结果归属到宿主、席位、讨论目录内其他会话、未能证明归属的会话与同期其他会话；返回 (calls, totals)"""
     calls = []
     archive = archives[0] if len(archives) == 1 else None
     for x in collected["claude"]:
-        kind = classify_session("claude", x["session_id"], x["cwd"], x["project"], host_session, home)
+        kind = classify_session("claude", x["session_id"], x["cwd"], x["project"], host_session, home, workdir, x.get("marker_seen", False))
         for b in x["models"]:
             cost, estimated = claude_cost(b, on)
             calls.append({"provider": "claude", "kind": kind, "seat": seat_label("claude", b["model"], seat_models) if kind == "seat" else None,
@@ -1759,7 +1777,7 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
                           "messages": b["messages"], "tokens": {k: b[k] for k in CLAUDE_TOKEN_KEYS},
                           "cost_usd": cost, "cost_estimated": estimated})
     for x in collected["codex"]:
-        kind = classify_session("codex", x["session_id"], x["cwd"], "", None, home)
+        kind = classify_session("codex", x["session_id"], x["cwd"], "", None, home, workdir, x.get("marker_seen", False))
         calls.append({"provider": "codex", "kind": kind, "seat": seat_label("codex", x["model"], seat_models) if kind == "seat" else None,
                       "session_id": x["session_id"], "archive": archive if kind == "seat" else None, "model": x["model"],
                       "effort": x["effort"], "first_at": x["first_at"], "last_at": x["last_at"], "partial": x["partial"],
@@ -1769,7 +1787,8 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
         key = c["kind"] if c["kind"] != "seat" else f"seat:{c['provider']}:{c['seat'] or c['model']}"
         t = totals.setdefault(key, {"cost_usd": 0.0, "priced": True, "tokens": 0, "sessions": set()})
         t["sessions"].add(c["session_id"])
-        t["tokens"] += sum(c["tokens"].values())
+        c["total_tokens"] = call_total_tokens(c["provider"], c["tokens"])
+        t["tokens"] += c["total_tokens"]
         if c["cost_usd"] is None:
             t["priced"] = False
         else:
@@ -1781,7 +1800,8 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
 
 def account_change(pre_raw, post_raw, concurrent):
     """Claude 账号额度在两次快照之间的变化（同期账号变化，含同一账号在其他设备上的使用）。
-    快照缺失、跨过重置（重置时间变化或用量下降）、有并发会话或无法确认有无并发（concurrent 为 None）时不算净消耗"""
+    快照缺失、跨过重置（重置时间变化或用量下降）、任一端取不到重置时间（无法确认是否跨过重置）、有并发会话或无法确认有无并发
+    （concurrent 为 None）时不算净消耗"""
     pre, post = parse_claude_usage(pre_raw) if pre_raw else {}, parse_claude_usage(post_raw) if post_raw else {}
     rp, rq = parse_usage_resets(pre_raw) if pre_raw else {}, parse_usage_resets(post_raw) if post_raw else {}
     out = {"label": "同期账号变化（账号级，含同一账号在其他设备上的使用）"}
@@ -1792,6 +1812,8 @@ def account_change(pre_raw, post_raw, concurrent):
             item["status"] = "missing"
         elif (rp.get(key) and rq.get(key) and rp[key] != rq[key]) or b < a:
             item["status"] = "reset"
+        elif not (rp.get(key) and rq.get(key)):
+            item["status"] = "reset_unknown"
         elif concurrent is None:
             item["status"] = "unverified"
         elif concurrent:
@@ -1802,7 +1824,8 @@ def account_change(pre_raw, post_raw, concurrent):
     return out
 
 
-ACCOUNT_STATUS = {"missing": "快照缺失", "reset": "跨过重置", "concurrent": "有同期会话", "unverified": "无法确认有无同期会话"}
+ACCOUNT_STATUS = {"missing": "快照缺失", "reset": "跨过重置", "reset_unknown": "无法确认是否跨过重置",
+                  "concurrent": "有同期会话", "unverified": "无法确认有无同期会话"}
 
 
 def seat_usage_summary(seats):
@@ -1816,6 +1839,8 @@ def seat_usage_summary(seats):
     out = "席位：" + ("、".join(items) if items else "无")
     if "discussion" in totals:
         out += f"；讨论目录内其他会话 {money(totals['discussion'])}"
+    if "unbound" in totals:
+        out += f"；未能证明属于本议题的席位会话 {totals['unbound']['sessions']} 个（不计入）"
     if "other" in totals:
         out += f"；同期其他会话 {totals['other']['sessions']} 个（不计入）"
     rec = seats.get("reconcile") or {}
@@ -2471,7 +2496,7 @@ class Worker:
             shutil.rmtree(work, ignore_errors=True)
         return r.stdout if r.returncode == 0 and r.stdout.strip() else None
 
-    def collect_usage(self, since, until):
+    def collect_usage(self, since, until, marker=""):
         """以模型用户运行只读采集脚本，返回 (校验后的采集结果, 失败说明)；关闭快照时不采集"""
         if not USAGE_SNAPSHOTS:
             return None, "已关闭（WORKER_USAGE_SNAPSHOTS=0）"
@@ -2482,7 +2507,7 @@ class Worker:
         try:
             os.chmod(work, 0o755)
             r = run_agent(["/usr/bin/env", "python3", "-I", str(USAGE_COLLECTOR), "--since", since, "--until", until,
-                           *USAGE_COLLECT_ARGS], timeout=USAGE_COLLECT_TIMEOUT_SEC, cwd=work)
+                           *(["--marker", marker] if marker else []), *USAGE_COLLECT_ARGS], timeout=USAGE_COLLECT_TIMEOUT_SEC, cwd=work)
         except subprocess.TimeoutExpired:
             return None, f"采集超过 {USAGE_COLLECT_TIMEOUT_SEC} 秒未结束"
         except (OSError, subprocess.SubprocessError) as e:
@@ -2494,9 +2519,10 @@ class Worker:
         data = validate_collected(r.stdout)
         return (data, None) if data else (None, "采集结果格式无效")
 
-    def seat_usage_record(self, stage, tag, started, ended, pre, post, res, code, archives):
-        """席位用量记录（sota/usage/<tag>/seats.json）：可归属的 token 与成本按调用身份分列，账号额度变化单列"""
-        collected, error = self.collect_usage(started, ended)
+    def seat_usage_record(self, wd, stage, tag, started, ended, pre, post, res, code, archives):
+        """席位用量记录（sota/usage/<tag>/seats.json）：可归属的 token 与成本按调用身份分列，账号额度变化单列。
+        席位会话须在会话记录中出现过当前讨论目录名才归属本议题（见 classify_session）"""
+        collected, error = self.collect_usage(started, ended, Path(wd).name)
         record = {"version": 1, "topic": (self.topic or {}).get("publicId"), "stage": stage, "attempt_tag": tag,
                   "window": {"since": started, "until": ended}, "exit_code": code, "timed_out": bool((res or {}).get("timed_out")),
                   "host_session": self.host_session, "archives": list(archives), "price_table": PRICE_TABLE_SOURCE,
@@ -2504,14 +2530,19 @@ class Worker:
         calls, totals = [], {}
         if collected:
             seat_models = load_seat_models()
-            calls, totals = usage_attribution(collected, self.host_session, list(archives), seat_models, str(HOME), on=started[:10])
+            calls, totals = usage_attribution(collected, self.host_session, list(archives), seat_models, str(HOME), on=started[:10],
+                                              workdir=str(wd))
             record.update(claude_duplicates=collected["claude_duplicates"], collect_warnings=collected["errors"])
         record["calls"], record["totals"] = calls, totals
         host_cost = totals.get("host", {}).get("cost_usd") if totals.get("host", {}).get("priced") else None
         cli_cost = (res or {}).get("total_cost_usd")
         record["reconcile"] = {"host_computed_usd": host_cost, "host_cli_usd": cli_cost if isinstance(cli_cost, (int, float)) else None,
                                "diff_usd": round(cli_cost - host_cost, 6) if isinstance(cli_cost, (int, float)) and host_cost is not None else None}
-        concurrent = None if error else any(c["kind"] == "other" and c["provider"] == "claude" for c in calls)
+        # 采集失败或不完整（读取失败、超过扫描上限）时，未读到的恰可能是同期会话：无法确认有无并发，不算净消耗
+        if error or (collected and collected["errors"]):
+            concurrent = None
+        else:
+            concurrent = any(c["kind"] in ("other", "unbound") and c["provider"] == "claude" for c in calls)
         record["account"] = account_change(pre, post, concurrent)
         return record
 
@@ -2525,7 +2556,7 @@ class Worker:
         seats = None
         if USAGE_SNAPSHOTS:
             try:
-                seats = self.seat_usage_record(stage, tag, started, ended, pre, post, res, code, archives)
+                seats = self.seat_usage_record(wd, stage, tag, started, ended, pre, post, res, code, archives)
             except (OSError, ValueError, KeyError, TypeError) as e:  # 采集失败不影响讨论
                 log(f"席位用量归属失败：{e}")
         try:
