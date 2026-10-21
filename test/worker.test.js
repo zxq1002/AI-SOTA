@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from '../src/db.js';
@@ -27,7 +28,7 @@ test('部署门槛：指定讨论组目录时必须具备 python3', { skip: !dep
 });
 
 test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
-  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
+  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py', 'discuss/test_final_review.py', 'discuss/test_usage.py', 'discuss/test_preflight_scope.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
   assert.equal(r.status, 0, r.stderr);
 });
 
@@ -129,7 +130,9 @@ function startWorker(s, extraEnv = {}) {
   const proc = spawn(pythonBin, [join(ROOT, 'discuss', 'worker.py')], {
     env: {
       PATH: `${s.bin}:${dirname(pythonBin)}:/usr/bin:/bin`, HOME: s.home, SOTA_API: `http://127.0.0.1:${s.app.server.address().port}`, DISCUSS_WORKER_TOKEN: 'wt-e2e',
-      DISCUSS_HOME: s.discussHome, FAKE_LOG: s.log, ...extraEnv,
+      DISCUSS_HOME: s.discussHome, FAKE_LOG: s.log,
+      // 终审入口替身：按调用约定输出 codex exec --json 事件流，默认完整读取材料并表决 APPROVE
+      DISCUSSION_SCRIPTS_DIR: join(ROOT, 'discuss', 'fixtures', 'fake-codex-review'), ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -206,6 +209,13 @@ test('端到端：领取议题、按阶段推进、第 4 轮按需跳过、上�
   // 每个阶段记录宿主会话用量与前后额度快照
   assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '执笔初稿用量：%5 小时窗口 12%→12%%'", { id: s.topicId }));
   assert.ok(existsSync(join(s.discussHome, done.workdir, 'sota', 'usage')));
+  // 终审由执行器发起：私有目录保存派生结果，讨论目录只有展示副本；上传的终稿与终审时的摘要一致
+  const reviewed = JSON.parse(readFileSync(join(s.home, '.ai-sota-worker', 'final-review', done.workdir.split('/').pop(), '1.json'), 'utf8'));
+  assert.equal(reviewed.passed, true);
+  assert.equal(reviewed.verdict, 'APPROVE');
+  assert.equal(reviewed.identity.final, createHash('sha256').update(done.result_md).digest('hex'));
+  assert.ok(existsSync(join(s.discussHome, done.workdir, 'sota', 'final-review', '1', 'review.json')));
+  assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '终审第 1 次通过：表决 APPROVE%'", { id: s.topicId }));
   const hb = await waitFor(() => s.db.getMeta('worker_status'));
   assert.equal(JSON.parse(hb).agents.claude, '9.9.9');
 });
@@ -355,7 +365,17 @@ exit 0
   assert.deepEqual({ commit: hb.discussion.commit, verified: hb.discussion.verified }, { commit, verified: true });
 });
 
-test('端到端：终审未通过或缺少 passed，均中断而不完成', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+test('端到端：终审连续要求修改超过上限时中断，不上传终稿', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('review-revise');
+  const w = startWorker(s, { FAKE_REVIEW_MODE: 'revise' });
+  const failed = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'failed'", { id: s.topicId }));
+  assert.ok(failed, w.output());
+  assert.equal(failed.result_md, null);
+  assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n').filter((x) => x === 'final').length, 3, '宿主改稿 2 次后不再重试');
+  assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '%超过重新复核上限%'", { id: s.topicId }));
+});
+
+test('端到端：定稿阶段不满足通过门槛或缺少 passed，均中断而不完成', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
   for (const value of ['false', 'missing']) {
     const s = await setup(`final-${value}`);
     const w = startWorker(s, { FAKE_FINAL_PASSED: value });
@@ -363,7 +383,7 @@ test('端到端：终审未通过或缺少 passed，均中断而不完成', { sk
     assert.ok(failed, w.output());
     assert.equal(failed.result_md, null);
     assert.equal(JSON.parse(failed.progress).stages.find((s) => s.key === 'final').status, 'failed');
-    assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '%终审未确认通过%'", { id: s.topicId }));
+    assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '%不满足通过门槛%'", { id: s.topicId }));
     assert.ok(!s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND message = '讨论完成，等待管理员上架'", { id: s.topicId }));
   }
 });

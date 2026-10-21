@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.26.0 |
-| 更新日期 | 2026-10-20 |
+| 版本 | v1.27.0 |
+| 更新日期 | 2026-10-21 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
 
@@ -89,7 +89,7 @@ flowchart TB
 | Node.js 应用 | Compose 容器 `ai-report-site`（只读根文件系统、无 Linux 能力） | 前台阅读、后台管理、发布接口 `/api/v1/*`、独立简报 HTTP／MCP 与 OAuth、议题流程与邮件、执行器内部接口 `/internal/worker/*` |
 | SQLite | 宿主机 `data/` 挂载进应用容器 | 报告、版本、待审稿、规则、令牌、会话、审计、议题与议题动态；独立简报、版本、系列与 OAuth 绑定 |
 | 讨论执行器 | 宿主机 systemd 服务 `ai-sota-discuss`，调度器用户 `aidg-worker` | 领取已审批议题，按讨论组规约分阶段驱动模型会话，上报进度、额度与终稿；只依赖 Python 3 标准库 |
-| 模型会话 | 宿主机，模型用户 `aidg`，每次运行一个独立 cgroup | Claude Code 主持，经 claude-octopus 调用 Codex、Antigravity 完成研讨、复审与终审 |
+| 模型会话 | 宿主机，模型用户 `aidg`，每次运行一个独立 cgroup | Claude Code 主持，经 claude-octopus 调用 Codex、Antigravity 完成研讨与复审；终审由执行器经讨论组终审入口调用 Codex |
 | 发布命令 | 本机 `cli/publish.sh`（零依赖） | 扫描本地报告目录，上传 Markdown，对比本地与站点版本 |
 | 部署 | 本机 `deploy/deploy.sh`，或 GitHub Actions 调用同一脚本 | 构建镜像、传输、启动、备份、回滚；启用时安装执行器与三家 CLI |
 
@@ -172,4 +172,4 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目与文档使用同一个版本号，当前为 v1.26.0（2026-10-20）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 校验。讨论执行器 `discuss/worker.py` 另有自己的 `VERSION`，随心跳上报并显示在后台“议题”页，与项目版本号独立。
+项目与文档使用同一个版本号，当前为 v1.27.0（2026-10-21）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 校验。讨论执行器 `discuss/worker.py` 另有自己的 `VERSION`，随心跳上报并显示在后台“议题”页，与项目版本号独立。

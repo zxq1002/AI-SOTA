@@ -59,7 +59,7 @@ test('执行器状态保留阶段、工具、额度与部署信息，离线时�
 
 test('关于页按锁定规约展示固定五席、强度与有效复审门槛，去除旧试点说明', () => {
   const page = String(aboutPage({ counts: { byCat: { discussion: 1 } } }));
-  // 清单顺序来自讨论组 919d955 的 .claude/council-seats.json。
+  // 清单顺序来自讨论组锁定提交的 .claude/council-seats.json。
   const cards = [...page.matchAll(/<article class="member"[\s\S]*?<\/article>/g)].map((m) => m[0]);
   assert.equal(cards.length, 5);
   for (const [i, model, role, effort] of [
@@ -83,10 +83,12 @@ test('关于页按锁定规约展示固定五席、强度与有效复审门槛�
   assert.match(page, /或需请提出问题的席位定向复核时进入此轮/);
   assert.match(page, /至少两家 APPROVE/);
   assert.match(page, /已有报告再次审议/);
-  assert.match(page, /11\.11\.0 \/ 11\.12\.0（已验证适配）/);
-  assert.match(page, /2026 年 10 月 10 日/);
-  assert.match(page, /依据 AI-Discussion-Group 项目规范 v1.4 与固定五席清单/);
-  assert.match(page, /锁定提交 919d955/);
+  assert.match(page, /11\.14\.0（讨论组固定副本）/);
+  assert.match(page, /2026 年 10 月 21 日/);
+  assert.match(page, /依据 AI-Discussion-Group 项目规范 v1.6.1 与固定五席清单/);
+  assert.match(page, /锁定提交 d76d82c/);
+  assert.match(page, /执行器发起 Codex 终审，复核终稿全文与自第 2 轮送审版以来的全部修订/);
+  assert.match(page, /终审后终稿若有改动，须重新复核/);
   assert.ok(!page.includes('https://github.com/zxq1002/AI-Discussion-Group'), '公开页面不链接私有仓库');
   for (const old of ['主持席 ×2', '试点', '旗舰模型', '≥ 11.9.2', '--members', '--max-cost']) assert.ok(!page.includes(old), old);
 });
