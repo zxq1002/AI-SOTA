@@ -1639,14 +1639,16 @@ def parse_usage_resets(raw):
 
 
 # /usage 对同一窗口给出的重置时间会有 1 分钟左右的抖动（如 8:19am 与 8:20am、2:59am 与 3am，2026-10-22 线上实测），
-# 按文字比较会把同一窗口误判为跨过重置。解析为一年中的分钟数，相差不超过下列分钟数视为同一窗口；时区不同或无法解析时按文字比较
+# 按文字比较会把同一窗口误判为跨过重置。重置时间的文字不带年份：以判定时刻为参照，取离它最近的年份解析
+# （重置时间总在快照前后几天内），按真实日历处理闰年与跨年；时区相同且相差不超过下列分钟数视为同一窗口，
+# 时区不同或无法解析时按文字比较
 RESET_TOLERANCE_MIN = 5
 _RESET_TIME_RE = re.compile(r"\b([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b", re.I)
 _MONTHS = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"))}
 
 
-def reset_minute(text):
-    """重置时间文字 → 一年中的第几分钟（按闰年计）；无法解析时为 None"""
+def reset_datetime(text, now):
+    """重置时间文字 → 离 now 最近的年份中的日期时间（不带时区）；无法解析或日期不存在时为 None"""
     m = _RESET_TIME_RE.search(text or "")
     if not m or m.group(1).lower() not in _MONTHS:
         return None
@@ -1654,23 +1656,29 @@ def reset_minute(text):
     if not (1 <= hour <= 12 and minute < 60):
         return None
     hour = hour % 12 + (12 if m.group(5).lower() == "pm" else 0)
-    try:
-        day = (datetime(2000, _MONTHS[m.group(1).lower()], int(m.group(2))) - datetime(2000, 1, 1)).days
-    except ValueError:
-        return None
-    return (day * 24 + hour) * 60 + minute
+    best = None
+    for year in (now.year - 1, now.year, now.year + 1):
+        try:
+            dt = datetime(year, _MONTHS[m.group(1).lower()], int(m.group(2)), hour, minute)
+        except ValueError:
+            continue  # 该年没有这一天（如非闰年的 2 月 29 日）
+        if best is None or abs(dt - now) < abs(best - now):
+            best = dt
+    return best
 
 
-def same_reset_window(a, b):
-    """两次快照的重置时间是否指同一窗口：文字相同，或时区相同且相差不超过 RESET_TOLERANCE_MIN 分钟（跨年环绕）"""
+def same_reset_window(a, b, now=None):
+    """两次快照的重置时间是否指同一窗口：文字相同，或时区相同且相差不超过 RESET_TOLERANCE_MIN 分钟"""
     if a == b:
         return True
     tz = lambda t: (re.search(r"\(([^)]*)\)", t or "") or [None, None])[1]
-    x, y = reset_minute(a), reset_minute(b)
-    if x is None or y is None or tz(a) != tz(b):
+    if tz(a) != tz(b):
         return False
-    d = abs(x - y)
-    return min(d, 366 * 1440 - d) <= RESET_TOLERANCE_MIN
+    now = now or datetime.now()
+    x, y = reset_datetime(a, now), reset_datetime(b, now)
+    if x is None or y is None:
+        return False
+    return abs((x - y).total_seconds()) <= RESET_TOLERANCE_MIN * 60
 
 
 # ----- 席位用量入档 -----
@@ -1850,7 +1858,7 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
     return calls, totals
 
 
-def account_change(pre_raw, post_raw, concurrent):
+def account_change(pre_raw, post_raw, concurrent, now=None):
     """Claude 账号额度在两次快照之间的变化（同期账号变化，含同一账号在其他设备上的使用）。
     快照缺失、跨过重置（重置时间变化超过数分钟或用量下降）、任一端取不到重置时间（无法确认是否跨过重置）、有并发会话或无法确认有无并发
     （concurrent 为 None）时不算净消耗"""
@@ -1862,7 +1870,7 @@ def account_change(pre_raw, post_raw, concurrent):
         item = {"pre": a, "post": b, "reset_pre": rp.get(key), "reset_post": rq.get(key), "net": None}
         if a is None or b is None:
             item["status"] = "missing"
-        elif (rp.get(key) and rq.get(key) and not same_reset_window(rp[key], rq[key])) or b < a:
+        elif (rp.get(key) and rq.get(key) and not same_reset_window(rp[key], rq[key], now)) or b < a:
             item["status"] = "reset"
         elif not (rp.get(key) and rq.get(key)):
             item["status"] = "reset_unknown"

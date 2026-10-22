@@ -186,13 +186,26 @@ class Attribution(unittest.TestCase):
         same = worker.same_reset_window
         self.assertTrue(same("Oct 22, 8:19am (Asia/Shanghai)", "Oct 22, 8:20am (Asia/Shanghai)"))
         self.assertTrue(same("Oct 28, 2:59am (Asia/Shanghai)", "Oct 28, 3am (Asia/Shanghai)"))
-        self.assertTrue(same("Dec 31, 11:59pm (Asia/Shanghai)", "Jan 1, 12am (Asia/Shanghai)"), "跨年环绕")
+        from datetime import datetime as dt
+        # 按判定时刻所在的真实年份处理闰年与跨年（重置时间的文字不带年份）
+        self.assertTrue(same("Dec 31, 11:59pm (Asia/Shanghai)", "Jan 1, 12am (Asia/Shanghai)", dt(2026, 12, 31, 20)), "跨年")
+        self.assertTrue(same("Dec 31, 11:59pm (Asia/Shanghai)", "Jan 1, 12am (Asia/Shanghai)", dt(2027, 1, 1, 0, 5)), "跨年后判定")
+        self.assertTrue(same("Feb 28, 11:59pm (Asia/Shanghai)", "Mar 1, 12am (Asia/Shanghai)", dt(2026, 2, 28, 20)), "非闰年二月末")
+        self.assertTrue(same("Feb 28, 11:59pm (Asia/Shanghai)", "Mar 1, 12am (Asia/Shanghai)", dt(2027, 3, 1, 1)), "非闰年二月末之后判定")
+        self.assertTrue(same("Feb 29, 11:59pm (Asia/Shanghai)", "Mar 1, 12am (Asia/Shanghai)", dt(2028, 2, 29, 20)), "闰年二月末")
+        self.assertFalse(same("Feb 28, 11:59pm (Asia/Shanghai)", "Mar 1, 12am (Asia/Shanghai)", dt(2028, 2, 28, 20)),
+                         "闰年中 2 月 28 日与 3 月 1 日相差一天，是不同窗口")
         self.assertTrue(same("Oct 22, 12pm", "Oct 22, 12:01pm"))
         self.assertFalse(same("Oct 22, 3:20am (Asia/Shanghai)", "Oct 22, 8:20am (Asia/Shanghai)"), "5 小时窗口真正重置")
         self.assertFalse(same("Oct 21, 3am (Asia/Shanghai)", "Oct 28, 3am (Asia/Shanghai)"), "周窗口真正重置")
         self.assertFalse(same("Oct 22, 8:19am (Asia/Shanghai)", "Oct 22, 8:20am (UTC)"), "时区不同按文字比较")
         self.assertFalse(same("in 2 hours", "in 3 hours"), "无法解析按文字比较")
-        self.assertIsNone(worker.reset_minute("Feb 30, 1am"))
+        self.assertIsNone(worker.reset_datetime("Feb 30, 1am", dt(2026, 2, 1)))
+        self.assertIsNone(worker.reset_datetime("Feb 29, 1am", dt(2026, 7, 1)), "2025–2027 年都不是闰年，2 月 29 日不存在")
+        # 审查反例：非闰年二月末的 1 分钟跨日不再误判为跨过重置
+        feb = lambda pct, t: json.dumps({"result": f"Current session: {pct}% used · resets {t} (Asia/Shanghai)\n"})
+        ch = worker.account_change(feb(30, "Feb 28, 11:59pm"), feb(48, "Mar 1, 12am"), False, now=dt(2026, 2, 28, 20))
+        self.assertEqual((ch["session"]["status"], ch["session"]["net"]), ("ok", 18.0))
         pre = json.dumps({"result": "Current session: 30% used · resets Oct 22, 8:19am (Asia/Shanghai)\n"
                                     "Current week (all models): 31% used · resets Oct 28, 2:59am (Asia/Shanghai)\n"})
         post = json.dumps({"result": "Current session: 48% used · resets Oct 22, 8:20am (Asia/Shanghai)\n"
