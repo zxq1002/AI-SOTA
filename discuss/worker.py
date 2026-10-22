@@ -62,7 +62,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -1638,6 +1638,41 @@ def parse_usage_resets(raw):
     return out
 
 
+# /usage 对同一窗口给出的重置时间会有 1 分钟左右的抖动（如 8:19am 与 8:20am、2:59am 与 3am，2026-10-22 线上实测），
+# 按文字比较会把同一窗口误判为跨过重置。解析为一年中的分钟数，相差不超过下列分钟数视为同一窗口；时区不同或无法解析时按文字比较
+RESET_TOLERANCE_MIN = 5
+_RESET_TIME_RE = re.compile(r"\b([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b", re.I)
+_MONTHS = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"))}
+
+
+def reset_minute(text):
+    """重置时间文字 → 一年中的第几分钟（按闰年计）；无法解析时为 None"""
+    m = _RESET_TIME_RE.search(text or "")
+    if not m or m.group(1).lower() not in _MONTHS:
+        return None
+    hour, minute = int(m.group(3)), int(m.group(4) or 0)
+    if not (1 <= hour <= 12 and minute < 60):
+        return None
+    hour = hour % 12 + (12 if m.group(5).lower() == "pm" else 0)
+    try:
+        day = (datetime(2000, _MONTHS[m.group(1).lower()], int(m.group(2))) - datetime(2000, 1, 1)).days
+    except ValueError:
+        return None
+    return (day * 24 + hour) * 60 + minute
+
+
+def same_reset_window(a, b):
+    """两次快照的重置时间是否指同一窗口：文字相同，或时区相同且相差不超过 RESET_TOLERANCE_MIN 分钟（跨年环绕）"""
+    if a == b:
+        return True
+    tz = lambda t: (re.search(r"\(([^)]*)\)", t or "") or [None, None])[1]
+    x, y = reset_minute(a), reset_minute(b)
+    if x is None or y is None or tz(a) != tz(b):
+        return False
+    d = abs(x - y)
+    return min(d, 366 * 1440 - d) <= RESET_TOLERANCE_MIN
+
+
 # ----- 席位用量入档 -----
 # 每次阶段尝试（成功、失败、超时都记）结束后，以模型用户运行只读采集脚本 usage_collect.py，按时间窗汇总服务器上
 # Claude Code 与 Codex 的会话记录，再按会话归属：宿主会话（init 事件的会话 ID）、席位（插件在 octopus-consultative
@@ -1817,7 +1852,7 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
 
 def account_change(pre_raw, post_raw, concurrent):
     """Claude 账号额度在两次快照之间的变化（同期账号变化，含同一账号在其他设备上的使用）。
-    快照缺失、跨过重置（重置时间变化或用量下降）、任一端取不到重置时间（无法确认是否跨过重置）、有并发会话或无法确认有无并发
+    快照缺失、跨过重置（重置时间变化超过数分钟或用量下降）、任一端取不到重置时间（无法确认是否跨过重置）、有并发会话或无法确认有无并发
     （concurrent 为 None）时不算净消耗"""
     pre, post = parse_claude_usage(pre_raw) if pre_raw else {}, parse_claude_usage(post_raw) if post_raw else {}
     rp, rq = parse_usage_resets(pre_raw) if pre_raw else {}, parse_usage_resets(post_raw) if post_raw else {}
@@ -1827,7 +1862,7 @@ def account_change(pre_raw, post_raw, concurrent):
         item = {"pre": a, "post": b, "reset_pre": rp.get(key), "reset_post": rq.get(key), "net": None}
         if a is None or b is None:
             item["status"] = "missing"
-        elif (rp.get(key) and rq.get(key) and rp[key] != rq[key]) or b < a:
+        elif (rp.get(key) and rq.get(key) and not same_reset_window(rp[key], rq[key])) or b < a:
             item["status"] = "reset"
         elif not (rp.get(key) and rq.get(key)):
             item["status"] = "reset_unknown"
@@ -2063,6 +2098,26 @@ class BoundedLog:
         self.written += len(data)
 
 
+def outdated_libraries(maps_text):
+    """/proc/<pid>/maps 中已被删除（升级后替换）却仍在使用的系统文件：可执行文件与共享库"""
+    out = set()
+    for line in (maps_text or "").splitlines():
+        if not line.endswith(" (deleted)"):
+            continue
+        fields = line.split(None, 5)
+        path = fields[5][:-len(" (deleted)")] if len(fields) == 6 else ""
+        if path.startswith(("/usr/", "/lib", "/bin/", "/sbin/")):
+            out.add(path)
+    return sorted(out)
+
+
+def self_outdated_libraries():
+    try:
+        return outdated_libraries(Path("/proc/self/maps").read_text())
+    except OSError:
+        return []  # 没有 /proc（如 macOS 本地测试）
+
+
 class Worker:
     def __init__(self):
         self.state = "idle"
@@ -2097,6 +2152,16 @@ class Worker:
             except OSError:
                 pass
         return out
+
+    def restart_reason(self):
+        """空闲时需要重启的原因（由 systemd 重新拉起）：执行器文件已更新，或系统库已升级而本进程仍在使用旧版本。
+        needrestart 已配置为不自动重启执行器（见 deploy/discuss-setup.sh），安全更新改在空闲时生效，不打断进行中的阶段"""
+        if self.file_stamps() != self.files:
+            return "检测到执行器文件已更新，退出以加载新版本"
+        stale = self_outdated_libraries()
+        if stale:
+            return f"系统库已升级，执行器仍在使用旧版本（{'、'.join(stale[:3])}{' 等' if len(stale) > 3 else ''}），空闲时退出以加载新版本"
+        return None
 
     def check_ready(self):
         """领取议题前确认讨论所需的 CLI 已安装、Claude Code 已登录；返回 None 表示就绪，否则返回原因（5 分钟缓存）"""
@@ -3098,8 +3163,9 @@ class Worker:
         log(f"讨论执行器 {VERSION} 启动，项目目录 {HOME}，站点 {API}")
         log(f"宿主会话模型：{CLAUDE_MODEL}" if CLAUDE_MODEL else "宿主会话模型未固定（CLAUDE_HOST_MODEL 为空），沿用 Claude Code 默认模型")
         while True:
-            if self.file_stamps() != self.files:
-                log("检测到执行器文件已更新，退出以加载新版本")
+            reason = self.restart_reason()
+            if reason:
+                log(reason)
                 sys.exit(0)
             not_ready = self.check_ready()
             if not_ready:
