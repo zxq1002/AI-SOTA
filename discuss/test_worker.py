@@ -1522,6 +1522,30 @@ class CgroupContainment(unittest.TestCase):
             self.assertFalse(Path(f"/proc/{pid}").exists() and Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z")
 
 
+class IdleRestart(unittest.TestCase):
+    """系统库升级后，执行器空闲时自行退出由 systemd 拉起（needrestart 已配置为不自动重启执行器）"""
+
+    MAPS = ("aaaa-bbbb r-xp 00000000 103:01 123 /usr/lib/aarch64-linux-gnu/liblzma.so.5.4.5 (deleted)\n"
+            "cccc-dddd r--p 00000000 103:01 124 /usr/lib/aarch64-linux-gnu/libc.so.6\n"
+            "eeee-ffff rw-s 00000000 00:01 125 /memfd:wayland (deleted)\n"
+            "1111-2222 r-xp 00000000 103:01 126 /usr/bin/python3.12 (deleted)\n"
+            "3333-4444 rw-p 00000000 00:00 0 \n")
+
+    def test_outdated_libraries_only_lists_replaced_system_files(self):
+        self.assertEqual(worker.outdated_libraries(self.MAPS),
+                         ["/usr/bin/python3.12", "/usr/lib/aarch64-linux-gnu/liblzma.so.5.4.5"])
+        self.assertEqual(worker.outdated_libraries(""), [])
+
+    def test_restart_reason(self):
+        w = worker.Worker()
+        with patch.object(worker, "self_outdated_libraries", return_value=[]):
+            self.assertIsNone(w.restart_reason())
+        with patch.object(worker, "self_outdated_libraries", return_value=["/usr/lib/liblzma.so.5"]):
+            self.assertIn("系统库已升级", w.restart_reason())
+        with patch.object(w, "file_stamps", return_value={"x": 1}):
+            self.assertIn("执行器文件已更新", w.restart_reason())
+
+
 class StartupConfiguration(unittest.TestCase):
     def test_missing_agent_user_exits_with_configuration_hint(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -398,6 +398,18 @@ ProtectSystem=full
 [Install]
 WantedBy=multi-user.target
 EOF
+# needrestart：Ubuntu 24.04 起默认在升级后自动重启仍在使用旧库的服务（含每日自动升级），会打断进行中的阶段、使其从头重做。
+# 这里让它不自动重启执行器（列入延后重启）；执行器空闲时自行检测旧库并退出、由 systemd 拉起加载新库（worker.py restart_reason）
+NEEDRESTART_CONF=/etc/needrestart/conf.d/ai-sota-discuss.conf
+if [ -d /etc/needrestart ]; then
+  install -d -m 755 /etc/needrestart/conf.d
+  cat > "$NEEDRESTART_CONF.tmp" <<'NR'
+# 由 AI-SOTA deploy.sh 生成，请勿手工修改：升级后不自动重启讨论执行器，执行器空闲时自行重启加载新库
+$nrconf{override_rc}{qr(^ai-sota-discuss\.service$)} = 0;
+NR
+  chmod 644 "$NEEDRESTART_CONF.tmp" && mv "$NEEDRESTART_CONF.tmp" "$NEEDRESTART_CONF"
+  ok "needrestart 不再自动重启执行器（空闲时由执行器自行重启加载新库）"
+fi
 after_sum=$(cat "$WORKER_DIR/worker.py" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" | sha256sum | cut -c1-16)
 
 systemctl daemon-reload
