@@ -34,6 +34,9 @@ const submitSchema = {
   },
 };
 const statusSchema = { type: 'object', additionalProperties: false, required: ['feed_id', 'brief_date'], properties: identityProperties };
+// 输出结构不限制额外字段：MCP 客户端会缓存连接时取得的工具定义，回执新增字段后，按旧定义校验的客户端
+// 若遇到“禁止额外字段”会把成功回执判为失败（v1.28.0 增加 item_check 时曾发生）。实际输出仍由 safeOutput 按白名单生成；
+// 输入结构保持严格。
 const outputProperties = {
   briefing_id: { type: 'string' }, feed_id: { type: 'string' }, brief_date: dateSchema,
   submission_status: { type: 'string' }, briefing_status: { type: 'string' },
@@ -42,18 +45,18 @@ const outputProperties = {
   duplicate: { type: 'boolean' }, reason: { type: 'string' }, review_reason: { type: 'string' }, public_url: { type: 'string' },
   // 条目格式自检：按来源选用的格式识别出的条目数；无法识别时给出原因，写法问题逐条列出（不影响接收与审核）
   item_check: {
-    type: 'object', additionalProperties: false, required: ['format', 'recognized', 'issues'],
+    type: 'object', required: ['format', 'recognized', 'issues'],
     description: 'Item format self-check against the source format: recognized item count, reason when items cannot be recognized, and per-item issues. Informational only.',
     properties: { format: { type: 'string' }, recognized: { type: 'integer', minimum: 0 }, reason: { type: 'string' }, issues: { type: 'array', maxItems: 20, items: { type: 'string' } } },
   },
 };
-const failureSchema = { type: 'object', additionalProperties: false, required: ['ok', 'error'], properties: { ok: { const: false }, error: { type: 'object', additionalProperties: false, required: ['code', 'message'], properties: { code: { type: 'string' }, message: { type: 'string' }, retry_after: { type: 'integer', minimum: 1 } } } } };
-const resultSchema = required => ({ anyOf: [{ type: 'object', additionalProperties: false, required, properties: outputProperties }, failureSchema] });
+const failureSchema = { type: 'object', required: ['ok', 'error'], properties: { ok: { const: false }, error: { type: 'object', required: ['code', 'message'], properties: { code: { type: 'string' }, message: { type: 'string' }, retry_after: { type: 'integer', minimum: 1 } } } } };
+const resultSchema = required => ({ anyOf: [{ type: 'object', required, properties: outputProperties }, failureSchema] });
 const feedListSchema = {
   anyOf: [{
-    type: 'object', additionalProperties: false, required: ['feeds', 'current_brief_date'],
+    type: 'object', required: ['feeds', 'current_brief_date'],
     properties: {
-      feeds: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['feed_id', 'name', 'source', 'transports', 'accepts_submissions'], properties: { feed_id: { type: 'string' }, name: { type: 'string' }, source: { type: 'string' }, transports: { type: 'array', items: { enum: ['mcp', 'http'] } }, accepts_submissions: { type: 'boolean' } } } },
+      feeds: { type: 'array', items: { type: 'object', required: ['feed_id', 'name', 'source', 'transports', 'accepts_submissions'], properties: { feed_id: { type: 'string' }, name: { type: 'string' }, source: { type: 'string' }, transports: { type: 'array', items: { enum: ['mcp', 'http'] } }, accepts_submissions: { type: 'boolean' } } } },
       current_brief_date: dateSchema,
     },
   }, failureSchema],

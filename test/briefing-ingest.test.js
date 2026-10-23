@@ -439,3 +439,17 @@ test('机器提交进入待审时触发通知：自动上架与重复提交不�
   assert.equal(notices[1].transport, 'mcp');
 });
 
+
+test('输出结构允许额外字段，输入结构保持严格：缓存旧工具定义的客户端不会因回执新增字段而校验失败', () => {
+  const closed = (schema, path = '$') => {
+    if (!schema || typeof schema !== 'object') return [];
+    const own = schema.additionalProperties === false ? [path] : [];
+    return [...own, ...Object.entries(schema).flatMap(([k, v]) => (Array.isArray(v) ? v.map((x, i) => closed(x, `${path}.${k}[${i}]`)).flat() : closed(v, `${path}.${k}`)))];
+  };
+  for (const tool of BRIEFING_TOOLS) {
+    assert.deepEqual(closed(tool.outputSchema), [], `${tool.name} 的输出结构不应禁止额外字段`);
+    assert.equal(tool.inputSchema.additionalProperties, false, `${tool.name} 的输入结构仍禁止额外字段`);
+  }
+  const submit = BRIEFING_TOOLS.find((t) => t.name === 'submit_tech_briefing');
+  assert.ok(submit.outputSchema.anyOf[0].properties.item_check, '成功回执结构包含 item_check');
+});
