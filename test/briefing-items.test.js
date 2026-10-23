@@ -87,6 +87,42 @@ test('三级标题条目：只去掉末尾来源括号，保留前面的限定�
   assert.deepEqual(extractItems(v, 'gemini').map((it) => it.title), items.map((it) => it.title), '同规则的来源结果一致');
 });
 
+// Muse 简报的实际结构（取自 2026-10-23 期并缩写）：导语段落、三级标题条目、加粗段落的篇级章节与编号列表
+const MUSE = `2026-10-23 每日技术资讯精选 · 本期 3 条。
+
+### 1. LiteLLM 1.107.0 供应链投毒：凭证窃取器随官方发布渠道下发（窗口边缘补录）（Datadog Security Labs · 2026-10-21 · 独立研究）（P0 必读）
+
+- **新变化/核心观点**：说明。
+- **原文链接**：https://securitylabs.datadoghq.com/articles/litellm-compromised-pypi-docker/
+
+### 2. 用 OpenTelemetry Collector 过滤与裁剪 AI Agent 遥测（CNCF 博客，作者 Adnan Rahic · 2026-10-22 · 社区文章）（P1 值得阅读）
+
+- **原文链接**：https://www.cncf.io/blog/2026/10/22/filtering-and-reducing-ai-agent-telemetry-with-the-opentelemetry-collector/
+
+### 3. RCSD：以强化学习与持续学习优化领域自适应推测解码（arXiv · 2026-10-22（公告批次；提交 2026-10-21） · 学术论文）（P2 可选）
+
+- **原文链接**：https://arxiv.org/abs/2610.29527
+
+**后续关注**
+- 篇级内容
+
+**已查信源**
+1. 平台与容器项目官方渠道：本轮无新发布
+`;
+
+test('Muse 简报按三级标题识别条目，原文链接取“原文链接”标签后的裸链接', () => {
+  const v = version(MUSE);
+  const items = extractItems(v, 'muse');
+  assert.equal(items.length, 3);
+  assert.equal(items[0].title, 'LiteLLM 1.107.0 供应链投毒：凭证窃取器随官方发布渠道下发（窗口边缘补录）');
+  assert.equal(items[0].meta, 'Datadog Security Labs · 2026-10-21 · 独立研究');
+  assert.equal(items[0].rating, 'P0 必读');
+  assert.equal(items[1].meta, 'CNCF 博客，作者 Adnan Rahic · 2026-10-22 · 社区文章', '作者写在来源名后可识别');
+  assert.match(items[2].title, /（arXiv · 2026-10-22（公告批次；提交 2026-10-21） · 学术论文）$/, '日期附注不是固定时间说明时整组留在标题中');
+  assert.equal(itemSource(v, 'muse', items[0].id), 'https://securitylabs.datadoghq.com/articles/litellm-compromised-pypi-docker/');
+  assert.equal(itemSource(v, 'muse', items[2].id), 'https://arxiv.org/abs/2610.29527');
+});
+
 test('识别不确定时整篇回退：未知来源、层级不符、编号不连续、目录与正文不一致', () => {
   assert.equal(extractItems(version(LEVEL3), 'unknown'), null, '未知来源');
   assert.equal(extractItems(version(LEVEL3), 'chatgpt'), null, '条目级别与规则不符时没有可用条目');

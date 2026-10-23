@@ -3,11 +3,12 @@
 
 // 各来源的条目规则：新闻标题所在的正文标题级别、补充条目前缀、原文链接标签清单（完整匹配）。
 // 未列出的来源一律回退。规则调整时递增 ITEM_RULES_REV，供后续派生表记录抽取规则版本。
-export const ITEM_RULES_REV = 1;
+export const ITEM_RULES_REV = 2;
 export const ITEM_RULES = {
   chatgpt: { level: 2, supplement: /^补遗\s*[｜|]\s*/, sourceLabels: ['一手来源', '原文', '一手研究'] },
   claude: { level: 3, sourceLabels: ['原文链接'] },
   gemini: { level: 3, sourceLabels: ['原文链接'] },
+  muse: { level: 3, sourceLabels: ['原文链接'] },
 };
 // 单篇条目数超过该值视为格式异常
 const MAX_ITEMS = 20;
