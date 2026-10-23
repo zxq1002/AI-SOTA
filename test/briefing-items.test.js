@@ -1,11 +1,12 @@
 // 简报条目只读派生：按来源规则从目录抽取条目、回退、来源链接、列表卡片与议题入口
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { renderMarkdown } from '../src/lib/markdown.js';
-import { extractItems, itemSource, cleanItemTitle, itemHref, topicDraft, TOPIC_ITEM_ID_MAX } from '../src/lib/briefing-items.js';
+import { extractItems, readItems, checkItems, itemCheckSummary, ITEM_FORMATS, itemSource, cleanItemTitle, itemHref, topicDraft, TOPIC_ITEM_ID_MAX } from '../src/lib/briefing-items.js';
+import { BRIEFING_PROMPT_TEMPLATE, BRIEFING_FORMAT_EXAMPLE, BRIEFING_FORMAT_KEY } from '../src/content/briefing-format.js';
 import { briefingsPage, briefingPage, withTopicLinks } from '../src/views/briefings.js';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
@@ -60,31 +61,36 @@ const LEVEL3 = `## 本期概览
 - 篇级内容
 `;
 
-test('二级标题条目：抽取编号条目与补遗，忽略篇级章节和条目内带编号的分析小标题', () => {
+test('旧 ChatGPT 二级标题写法：选用标准格式时兼容读取编号条目与补遗，忽略篇级章节和条目内带编号的分析小标题', () => {
   const v = version(LEVEL2);
-  const items = extractItems(v, 'chatgpt');
+  const read = readItems(v, 'standard_v1');
+  assert.equal(read.legacy, true);
+  assert.equal(read.format, 'chatgpt_legacy');
+  assert.match(read.check.reason, /使用了 ##，条目应使用 ###/, '严格检查仍按标准格式报告不符');
+  assert.equal(readItems(v, 'none').items, null, '来源设为不识别时不做兼容读取');
+  const items = extractItems(v, 'standard_v1');
   assert.deepEqual(items.map((it) => [it.number, it.supplement, it.title, it.rating]), [
     [1, false, '示例平台发布依赖锁定能力：构建可复现', 'P1 值得阅读'],
     [2, false, '示例集群调度诊断实践', 'P0 必读'],
     [null, true, '示例网关授权绕过研究', ''],
   ]);
   for (const it of items) assert.ok(v.html.includes(`id="${it.id}"`), '每个条目都能定位到正文标题');
-  assert.equal(itemSource(v, 'chatgpt', items[0].id), 'https://example.com/changelog/a?x=1&y=2', '取标签后的第一个链接并还原实体');
-  assert.equal(itemSource(v, 'chatgpt', items[1].id), 'https://example.org/blog/kueue');
-  assert.equal(itemSource(v, 'chatgpt', items[2].id), 'https://research.example.net/report', '补遗的“一手研究”标签');
+  assert.equal(itemSource(v, 'chatgpt_legacy', items[0].id), 'https://example.com/changelog/a?x=1&y=2', '取标签后的第一个链接并还原实体');
+  assert.equal(itemSource(v, 'chatgpt_legacy', items[1].id), 'https://example.org/blog/kueue');
+  assert.equal(itemSource(v, 'chatgpt_legacy', items[2].id), 'https://research.example.net/report', '补遗的“一手研究”标签');
 });
 
 test('三级标题条目：只去掉末尾来源括号，保留前面的限定语，来源中的限定语另行展示', () => {
   const v = version(LEVEL3);
-  const items = extractItems(v, 'claude');
+  const items = extractItems(v, 'standard_v1');
   assert.equal(items.length, 2);
   assert.equal(items[0].title, 'Example scheduler release（窗口边缘补录）');
   assert.deepEqual(items[0].qualifiers, ['厂商自述'], '已保留在标题中的限定语不重复');
   assert.equal(items[1].title, '示例推理服务降本实践');
   assert.match(items[1].meta, /媒体报道（作者 Alice）$/, '嵌套括号整组识别');
-  assert.equal(itemSource(v, 'claude', items[0].id), 'https://example.com/release');
-  assert.equal(itemSource(v, 'claude', items[1].id), '', '没有标签时不默认取第一个外链');
-  assert.deepEqual(extractItems(v, 'gemini').map((it) => it.title), items.map((it) => it.title), '同规则的来源结果一致');
+  assert.equal(itemSource(v, 'standard_v1', items[0].id), 'https://example.com/release');
+  assert.equal(itemSource(v, 'standard_v1', items[1].id), '', '没有标签时不默认取第一个外链');
+  assert.deepEqual(extractItems(v, 'standard_v1').map((it) => it.title), items.map((it) => it.title), '同规则的来源结果一致');
 });
 
 // Muse 简报的实际结构（取自 2026-10-23 期并缩写）：导语段落、三级标题条目、加粗段落的篇级章节与编号列表
@@ -112,31 +118,32 @@ const MUSE = `2026-10-23 每日技术资讯精选 · 本期 3 条。
 
 test('Muse 简报按三级标题识别条目，原文链接取“原文链接”标签后的裸链接', () => {
   const v = version(MUSE);
-  const items = extractItems(v, 'muse');
+  const items = extractItems(v, 'standard_v1');
   assert.equal(items.length, 3);
   assert.equal(items[0].title, 'LiteLLM 1.107.0 供应链投毒：凭证窃取器随官方发布渠道下发（窗口边缘补录）');
   assert.equal(items[0].meta, 'Datadog Security Labs · 2026-10-21 · 独立研究');
   assert.equal(items[0].rating, 'P0 必读');
   assert.equal(items[1].meta, 'CNCF 博客，作者 Adnan Rahic · 2026-10-22 · 社区文章', '作者写在来源名后可识别');
   assert.match(items[2].title, /（arXiv · 2026-10-22（公告批次；提交 2026-10-21） · 学术论文）$/, '日期附注不是固定时间说明时整组留在标题中');
-  assert.equal(itemSource(v, 'muse', items[0].id), 'https://securitylabs.datadoghq.com/articles/litellm-compromised-pypi-docker/');
-  assert.equal(itemSource(v, 'muse', items[2].id), 'https://arxiv.org/abs/2610.29527');
+  assert.equal(itemSource(v, 'standard_v1', items[0].id), 'https://securitylabs.datadoghq.com/articles/litellm-compromised-pypi-docker/');
+  assert.equal(itemSource(v, 'standard_v1', items[2].id), 'https://arxiv.org/abs/2610.29527');
 });
 
 test('识别不确定时整篇回退：未知来源、层级不符、编号不连续、目录与正文不一致', () => {
-  assert.equal(extractItems(version(LEVEL3), 'unknown'), null, '未知来源');
-  assert.equal(extractItems(version(LEVEL3), 'chatgpt'), null, '条目级别与规则不符时没有可用条目');
-  assert.equal(extractItems(version(LEVEL2), 'claude'), null, '比规则更高级别出现编号标题');
-  assert.equal(extractItems(version('### 1. 甲\n\n### 3. 乙\n'), 'claude'), null, '编号不连续');
-  assert.equal(extractItems(version('### 1. 甲\n\n### 1. 新在哪里\n\n### 2. 乙\n'), 'claude'), null, '同级带编号的分析小标题打断序列');
-  assert.equal(extractItems(version('### 后续关注\n\n正文'), 'claude'), null, '没有编号条目');
+  assert.equal(extractItems(version(LEVEL3), 'unknown'), null, '未知格式');
+  assert.equal(checkItems(version(LEVEL3), 'chatgpt_legacy').items, null, '条目级别与规则不符时没有可用条目');
+  assert.equal(readItems(version(LEVEL3), 'standard_v1').legacy, false, '两种写法互斥：标准写法不会落到旧写法');
+  assert.equal(checkItems(version(LEVEL2), 'standard_v1').items, null, '比规则更高级别出现编号标题');
+  assert.equal(extractItems(version('### 1. 甲\n\n### 3. 乙\n'), 'standard_v1'), null, '编号不连续');
+  assert.equal(extractItems(version('### 1. 甲\n\n### 1. 新在哪里\n\n### 2. 乙\n'), 'standard_v1'), null, '同级带编号的分析小标题打断序列');
+  assert.equal(extractItems(version('### 后续关注\n\n正文'), 'standard_v1'), null, '没有编号条目');
   // 多个一级标题时目录只含一、二级，三级条目不在目录中，toc.level 为 2 的实际是正文二级标题
   const multiH1 = version('# 上篇\n\n## 1. 甲\n\n# 下篇\n\n### 1. 乙\n');
   assert.ok(multiH1.toc.some((h) => h.level === 2), '存在相对层级为 2 的目录项');
-  assert.equal(extractItems(multiH1, 'claude'), null, '不按 toc.level 识别三级标题');
+  assert.equal(checkItems(multiH1, 'standard_v1').items, null, '不按 toc.level 识别三级标题');
   const v = version(LEVEL3);
-  assert.equal(extractItems({ ...v, toc: [...v.toc, { level: 2, id: 'missing', text: '3. 不存在' }] }, 'claude'), null, '目录项在正文中找不到');
-  assert.equal(extractItems({ toc: v.toc }, 'claude'), null, '缺少正文');
+  assert.equal(extractItems({ ...v, toc: [...v.toc, { level: 2, id: 'missing', text: '3. 不存在' }] }, 'standard_v1'), null, '目录项在正文中找不到');
+  assert.equal(extractItems({ toc: v.toc }, 'standard_v1'), null, '缺少正文');
 });
 
 test('显示标题清理：评级与来源括号另存，限定语与非来源括号保留', () => {
@@ -152,7 +159,7 @@ test('条目链接带 i 参数并以锚点定位，中文锚点编码', () => {
   assert.equal(itemHref('s', 'a', { param: false }), '/briefings/s#a');
 });
 
-const feed = { id: 'feed-x', channel_key: 'claude', channel_name: 'Claude', name: '示例晚报' };
+const feed = { id: 'feed-x', channel_key: 'claude', channel_name: 'Claude', name: '示例晚报', item_format: 'standard_v1' };
 const card = (markdown, extra = {}) => {
   const v = { id: 'v1', seq: 1, title: '示例晚报｜2026-01-02', summary: '一段比较长的摘要', tags: ['AI'], sources: [], ...version(markdown) };
   return { id: 'b1', slug: 'brief-x', feed_id: feed.id, feed, brief_date: '2026-01-02', status: 'published', publication_method: 'auto', current_version_id: v.id, current_version: v, ...v, ...extra };
@@ -188,7 +195,7 @@ test('详情页：议题开放时在每个条目标题后插入“就此条发�
   assert.equal(links.length, 2);
   const first = new URLSearchParams(links[0].replace(/&amp;/g, '&').split('?')[1]);
   assert.equal(first.get('briefing'), 'brief-x');
-  assert.equal(first.get('item'), extractItems(b.current_version, 'claude')[0].id);
+  assert.equal(first.get('item'), extractItems(b.current_version, 'standard_v1')[0].id);
   assert.match(open, /<\/h3><p class="briefing-item-topic">/, '入口紧跟条目标题');
   assert.ok(!String(briefingPage({ briefing: b })).includes('briefing-item-topic'), '议题未开放时不显示入口');
   assert.equal(withTopicLinks('<p>x</p>', [{ id: 'none' }], 's'), '<p>x</p>', '找不到标题时原样返回');
@@ -196,7 +203,7 @@ test('详情页：议题开放时在每个条目标题后插入“就此条发�
 
 test('议题草稿：标题取条目标题并截断，说明附系列、简报链接与原文链接；找不到条目返回空', () => {
   const b = card(LEVEL3);
-  const [first, second] = extractItems(b.current_version, 'claude');
+  const [first, second] = extractItems(b.current_version, 'standard_v1');
   const draft = topicDraft(b, first.id, { origin: 'https://site.test', titleMax: 80, bodyMax: 1000 });
   assert.equal(draft.title, 'Example scheduler release（窗口边缘补录）');
   assert.match(draft.body, /^资讯来源：Claude · 示例晚报 · 2026-01-02\n/);
@@ -208,7 +215,7 @@ test('议题草稿：标题取条目标题并截断，说明附系列、简报�
   assert.equal([...short.title].length, 10);
   assert.ok(short.title.endsWith('…'));
   assert.equal(topicDraft(b, 'not-an-item', {}), null);
-  assert.equal(topicDraft({ ...b, feed: { ...feed, channel_key: 'unknown' } }, first.id, {}), null);
+  assert.equal(topicDraft({ ...b, feed: { ...feed, item_format: 'none' } }, first.id, {}), null);
 });
 
 // 建应用并经推送接口上架一篇三级标题条目的简报（固定时钟，落在接收业务日窗口内）
@@ -235,7 +242,7 @@ test('端到端：列表展示条目，详情页条目入口预填议题表单�
   const { app, briefings, b, host } = await publishedApp(t);
   const list = await app.inject({ url: '/briefings', headers: host });
   assert.match(list.body, /class="briefing-card has-items"/);
-  const item = extractItems(b.current_version, 'claude')[0];
+  const item = extractItems(b.current_version, 'standard_v1')[0];
   assert.ok(list.body.includes(itemHref(b.slug, item.id).replace(/&/g, '&amp;')));
 
   const detail = await app.inject({ url: itemHref(b.slug, item.id).split('#')[0], headers: host });
@@ -279,7 +286,7 @@ test('标题清理：无法确认的括号整组保留，评级夹带限定语�
 
 test('议题说明：链接整行保留或整行替换为提示，超长时先压缩系列与条目文字', () => {
   const b = card(LEVEL3);
-  const [first] = extractItems(b.current_version, 'claude');
+  const [first] = extractItems(b.current_version, 'standard_v1');
   const longSeries = { ...b, feed: { ...feed, name: '长'.repeat(600) } };
   const d = topicDraft(longSeries, first.id, { origin: 'https://site.test', bodyMax: 300 });
   assert.ok([...d.body].length <= 300);
@@ -301,7 +308,7 @@ test('端到端：括号限定语保留在列表与议题草稿中', async (t) =
   const list = await app.inject({ url: '/briefings', headers: host });
   assert.ok(list.body.includes('>某平台正式发布（仅限预览 · 尚未验证）</a>'));
   assert.ok(list.body.includes('>推理性能提升（P1 值得阅读 · 厂商自述）</a>'));
-  const items = extractItems(b.current_version, 'claude');
+  const items = extractItems(b.current_version, 'standard_v1');
   const form = await app.inject({ url: `/topics/new?${new URLSearchParams({ briefing: b.slug, item: items[1].id })}`, headers: host });
   assert.match(form.body, /value="推理性能提升（P1 值得阅读 · 厂商自述）"/);
 });
@@ -309,7 +316,7 @@ test('端到端：括号限定语保留在列表与议题草稿中', async (t) =
 test('端到端：超过 256 字符的条目锚点仍生成入口并能预填', async (t) => {
   const title = `1. ${'A very long English headline about Kubernetes control planes and scaling limits '.repeat(3)}（Example News · 2026-01-02 08:00 · 媒体报道（作者 Someone））`;
   const { app, b, host } = await publishedApp(t, { markdown: `### ${title}\n\n- **原文链接**：[a](https://example.com/a)\n` });
-  const [item] = extractItems(b.current_version, 'claude');
+  const [item] = extractItems(b.current_version, 'standard_v1');
   assert.ok(item.id.length > 256 && item.id.length <= TOPIC_ITEM_ID_MAX, `锚点长度 ${item.id.length}`);
   const detail = await app.inject({ url: `/briefings/${b.slug}`, headers: host });
   const href = detail.body.match(/<p class="briefing-item-topic"><a href="([^"]+)">/)[1].replace(/&amp;/g, '&');
@@ -323,8 +330,8 @@ test('端到端：超过 256 字符的条目锚点仍生成入口并能预填', 
 test('端到端：原文链接过长时整行省略并提示，不预填半截地址', async (t) => {
   const url = `https://example.com/report?sig=${'a'.repeat(1100)}`;
   const { app, b, host } = await publishedApp(t, { markdown: `### 1. 示例条目（Example · 2026-01-02）\n\n- **原文链接**：[a](${url})\n` });
-  const [item] = extractItems(b.current_version, 'claude');
-  assert.equal(itemSource(b.current_version, 'claude', item.id), url);
+  const [item] = extractItems(b.current_version, 'standard_v1');
+  assert.equal(itemSource(b.current_version, 'standard_v1', item.id), url);
   const form = await app.inject({ url: `/topics/new?${new URLSearchParams({ briefing: b.slug, item: item.id })}`, headers: host });
   const body = form.body.match(/<textarea id="t-body"[^>]*>([\s\S]*?)<\/textarea>/)[1];
   assert.ok([...body].length <= 1000);
@@ -363,7 +370,7 @@ test('端到端：嵌套与尾部限定语保留在列表标题、议题标题�
   const md = NESTED_LIMITS.map((title, i) => `### ${i + 1}. ${title}\n\n- **原文链接**：[a](https://example.com/${i})\n`).join('\n');
   const { app, b, host } = await publishedApp(t, { markdown: md });
   const list = await app.inject({ url: '/briefings', headers: host });
-  const items = extractItems(b.current_version, 'claude');
+  const items = extractItems(b.current_version, 'standard_v1');
   assert.equal(items.length, NESTED_LIMITS.length);
   for (const [i, title] of NESTED_LIMITS.entries()) {
     assert.ok(list.body.includes(`>${title}</a>`), `列表：${title}`);
@@ -388,7 +395,7 @@ test('端到端：中文来源名展示为来源标记，议题说明写入完�
   const list = await app.inject({ url: '/briefings', headers: host });
   assert.ok(list.body.includes('>某平台发布新能力</a><span class="briefing-item-source">机器之心</span>'));
   assert.ok(list.body.includes('title="某平台发布新能力（机器之心 · 2026-01-02 08:00（北京时间） · 媒体报道（作者 张三））"'));
-  const [item] = extractItems(b.current_version, 'claude');
+  const [item] = extractItems(b.current_version, 'standard_v1');
   const form = await app.inject({ url: `/topics/new?${new URLSearchParams({ briefing: b.slug, item: item.id })}`, headers: host });
   assert.match(form.body, /value="某平台发布新能力"/);
   assert.ok(form.body.includes('条目：某平台发布新能力\n来源信息：机器之心 · 2026-01-02 08:00（北京时间） · 媒体报道（作者 张三）\n'));
@@ -396,10 +403,75 @@ test('端到端：中文来源名展示为来源标记，议题说明写入完�
 
 test('议题说明：来源信息与条目文字按比例压缩，链接仍完整', () => {
   const b = card(`### 1. ${'很长的条目标题'.repeat(30)}（Example · 2026-01-02 · 媒体报道（作者 ${'Alice '.repeat(80).trim()}））\n\n- **原文链接**：[a](https://example.com/a)\n`);
-  const [first] = extractItems(b.current_version, 'claude');
+  const [first] = extractItems(b.current_version, 'standard_v1');
   const d = topicDraft(b, first.id, { origin: 'https://site.test', bodyMax: 1000 });
   assert.ok([...d.body].length <= 1000);
   assert.match(d.body, /\n来源信息：Example · 2026-01-02 · 媒体报道（作者 Alice[^\n]*…\n/);
   assert.ok(d.body.includes('原文链接：https://example.com/a\n') && d.body.includes(`#${first.id}\n`));
 });
 
+
+test('格式自检：回退时写明原因，识别成功时逐条列出写法问题', () => {
+  const reason = (md, format = 'standard_v1') => checkItems(version(md), format).reason;
+  assert.equal(reason(LEVEL3, 'none'), '该来源未启用条目识别');
+  assert.equal(reason(LEVEL3, 'unknown'), '该来源未启用条目识别', '未知格式按不识别处理');
+  assert.match(reason('### 后续关注\n\n正文'), /没有 ### 级编号标题/);
+  assert.match(reason('### 1. 甲\n\n### 3. 乙\n'), /第 2 个编号标题的序号是 3（前一个是 1）/);
+  assert.match(reason(LEVEL2), /使用了 ##，条目应使用 ###/);
+  assert.equal(checkItems({ toc: [] }, 'standard_v1').reason, '缺少目录或正文');
+  // 10-23 期 Muse 原稿：识别 3 条，但第 2、3 条写法不符；缺评级与缺原文链接也列出
+  const muse = MUSE.replace('（CNCF 博客，作者 Adnan Rahic · 2026-10-22 · 社区文章）', '（CNCF 博客 · 2026-10-22 · 社区文章，作者 Adnan Rahic）')
+    .replace('（P2 可选）', '').replace('- **原文链接**：https://arxiv.org/abs/2610.29527', '- 论文页面：https://arxiv.org/abs/2610.29527');
+  const c = checkItems(version(muse), 'standard_v1');
+  assert.equal(c.reason, '');
+  assert.equal(c.items.length, 3);
+  assert.deepEqual(c.issues, [
+    '第 2 条的来源括号未识别，整段留在标题中',
+    '第 3 条的来源括号未识别，整段留在标题中',
+    '第 3 条缺少评级括号',
+    '第 3 条没有“原文链接”标签后的链接',
+  ]);
+  assert.deepEqual(itemCheckSummary(version(muse), 'standard_v1'), { format: 'standard_v1', recognized: 3, issues: c.issues });
+  assert.deepEqual(itemCheckSummary(version(LEVEL3), 'none'), { format: 'none', recognized: 0, reason: '该来源未启用条目识别', issues: [] });
+  // ChatGPT 格式的补遗条目用“补遗”称呼
+  assert.ok(checkItems(version(LEVEL2), 'chatgpt_legacy').issues.some((x) => x.startsWith('补遗“示例网关授权绕过研究”')));
+});
+
+test('提示词模板：示例按标准格式完整识别，文档与后台展示同一份模板', () => {
+  const c = checkItems(version(BRIEFING_FORMAT_EXAMPLE), BRIEFING_FORMAT_KEY);
+  assert.equal(c.reason, '');
+  assert.deepEqual(c.issues, [], '模板示例不应有写法问题');
+  assert.deepEqual(c.items.map((it) => it.title), ['示例网关 1.2.0 供应链事件：恶意版本经官方渠道分发（窗口边缘补录）', '用 OpenTelemetry Collector 裁剪 Agent 遥测', '推测解码新方法提升接受长度（仅限预览）']);
+  assert.ok(Object.hasOwn(ITEM_FORMATS, BRIEFING_FORMAT_KEY));
+  const doc = readFileSync(new URL('../docs/briefing-format.md', import.meta.url), 'utf8');
+  assert.ok(doc.includes('```text\n' + BRIEFING_PROMPT_TEMPLATE + '\n```'), '文档中的模板须与 src/content/briefing-format.js 一致');
+  assert.ok(doc.includes('```markdown\n' + BRIEFING_FORMAT_EXAMPLE.trimEnd() + '\n```'), '文档中的示例须与 src/content/briefing-format.js 一致');
+});
+
+test('提示词模板列出的来源括号写法都能识别', () => {
+  for (const meta of [
+    'The New Stack，作者 Paul Sawers · 2026-10-20 22:58（北京时间，原文 14:58 UTC） · 媒体报道/官方发布',
+    'InfoQ · 2026-10-18（页面未标时刻） · 媒体报道',
+    'SafeDep · 2026-10-21（页面仅标注日期） · 独立研究',
+    'CNCF Blog，作者 张三 · 2026-10-21（北京时间） · 厂商成员观点/厂商自述/窗口边缘补录',
+  ]) assert.equal(cleanItemTitle(`标题（${meta}）（P1 值得阅读）`).meta, meta);
+  for (const allowed of ['北京时间', '原文 HH:MM UTC', '页面未标时刻', '页面仅标注日期']) assert.ok(BRIEFING_PROMPT_TEMPLATE.includes(allowed));
+});
+
+test('标准格式自检：来源括号缺失、只有日期、缺类型或评级不在三档之内都报问题，展示仍宽松识别', () => {
+  const link = '\n\n- **原文链接**：https://example.com/a\n\n';
+  const md = ['### 1. 没有来源括号（P1 值得阅读）', '### 2. 只有日期（2026-10-22）（P1 值得阅读）', '### 3. 评级不标准（示例 · 2026-10-22 · 官方发布）（P3 参考）',
+    '### 4. 缺类型（示例 · 2026-10-22）（P1 值得阅读）', '### 5. 类型位置只有限定语（示例 · 2026-10-22 · 推断）（P1）',
+    '### 6. 厂商自述算类型（Google Cloud 博客 · 2026-10-22 · 厂商自述）（P1 值得阅读）'].join(link) + link;
+  const c = checkItems(version(md), 'standard_v1');
+  assert.equal(c.items.length, 6, '展示仍识别全部条目');
+  assert.deepEqual(c.issues, [
+    '第 1 条缺少来源括号（来源 · 日期 · 类型）',
+    '第 2 条的来源括号只有日期，缺少来源与类型',
+    '第 3 条的评级“P3 参考”应改为（P0 必读）（P1 值得阅读）（P2 可选）之一',
+    '第 4 条的来源括号缺少类型',
+    '第 5 条的来源括号缺少类型',
+    '第 5 条的评级“P1”应改为（P0 必读）（P1 值得阅读）（P2 可选）之一',
+  ]);
+  assert.ok(!checkItems(version(LEVEL2), 'chatgpt_legacy').issues.some((x) => x.includes('缺少来源括号')), '旧写法兼容读取不按标准格式严格检查');
+});

@@ -6,6 +6,7 @@ import { renderMarkdown, MARKDOWN_ALLOWED_ATTRIBUTES } from '../lib/markdown.js'
 import { UserError } from './store.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { readBriefingOAuthAccess } from './briefing-oauth-access.js';
+import { isItemFormat, ITEM_FORMAT_NONE, itemCheckSummary } from '../lib/briefing-items.js';
 const SCOPES = ['briefings:submit', 'briefings:read-own'];
 const INPUT_KEYS = [
   'feed_id',
@@ -286,6 +287,9 @@ export function createBriefingStore(
         });
   const listChannels = () => db.all('SELECT * FROM briefing_channels ORDER BY builtin DESC,created_at,channel_key');
   const channels = () => Object.fromEntries(listChannels().map((row) => [row.channel_key, row.name]));
+  const channelFormat = (key) =>
+    db.get('SELECT item_format FROM briefing_channels WHERE channel_key=:key', { key: String(key) })?.item_format || ITEM_FORMAT_NONE;
+  // 来源选用的条目格式规范；只影响展示时的条目识别与推送回执中的自检，不改动已存内容
   function channelName(value) {
     const name = text(value, '来源名称', 80, { required: true }).normalize('NFKC').replace(/\s+/gu, ' ').trim();
     if (!name || count(name) > 80 || /[\u0000-\u001f\u007f-\u009f]/u.test(name)) fail('来源名称长度或内容无效');
@@ -304,28 +308,40 @@ export function createBriefingStore(
     audit(actor, 'briefing.source_create', key, { name: input.name });
     return key;
   }
-  function renameChannel(key, value, actor = 'admin') {
+  // 修改来源设置（名称、条目格式，可只改其一）：先完整校验全部字段，再在同一事务内保存并记录审计，任一项无效时都不生效
+  function updateChannel(key, changes = {}, actor = 'admin') {
+    const hasName = changes.name !== undefined,
+      hasFormat = changes.item_format !== undefined;
+    if (hasFormat && !isItemFormat(changes.item_format)) fail('条目格式无效');
+    const input = hasName ? channelName(changes.name) : null;
     return db.tx(() => {
       const row = db.get('SELECT * FROM briefing_channels WHERE channel_key=:key', { key: String(key) });
       if (!row) fail('来源不存在', 404, 'not_found');
-      if (row.builtin) fail('预置来源名称不可修改');
-      const input = channelName(value);
+      const rename = input && input.name !== row.name;
+      if (rename && row.builtin) fail('预置来源名称不可修改');
       if (
+        rename &&
         db.get('SELECT channel_key FROM briefing_channels WHERE name_key=:name_key AND channel_key<>:key', {
           name_key: input.name_key,
           key: row.channel_key,
         })
       )
         fail('来源名称已存在', 409, 'source_name_exists');
-      db.run('UPDATE briefing_channels SET name=:name,name_key=:name_key,updated_at=:t WHERE channel_key=:key', {
-        ...input,
-        t: now(),
-        key: row.channel_key,
-      });
-      audit(actor, 'briefing.source_rename', row.channel_key, { name: input.name });
+      const format = hasFormat && changes.item_format !== row.item_format ? changes.item_format : null;
+      if (!rename && !format) return row.channel_key;
+      const t = now();
+      if (rename)
+        db.run('UPDATE briefing_channels SET name=:name,name_key=:name_key,updated_at=:t WHERE channel_key=:key', { ...input, t, key: row.channel_key });
+      if (format)
+        db.run('UPDATE briefing_channels SET item_format=:format,updated_at=:t WHERE channel_key=:key', { format, t, key: row.channel_key });
+      if (rename) audit(actor, 'briefing.source_rename', row.channel_key, { name: input.name });
+      if (format) audit(actor, 'briefing.source_item_format', row.channel_key, { from: row.item_format, to: format });
       return row.channel_key;
     });
   }
+  const renameChannel = (key, value, actor = 'admin') => updateChannel(key, { name: value }, actor);
+  const setChannelItemFormat = (key, format, actor = 'admin') => updateChannel(key, { item_format: format }, actor);
+
   function feedTransports(value) {
     if (
       !Array.isArray(value) ||
@@ -372,6 +388,7 @@ export function createBriefingStore(
           feed_id: row.id,
           display_name: row.name,
           channel_name: channels()[row.channel_key],
+          item_format: channelFormat(row.channel_key),
           transports: parse(row.transports, []),
         }
       : null;
@@ -1012,6 +1029,7 @@ export function createBriefingStore(
     if (origin && row.status === 'published' && entry?.version_id === row.current_version_id)
       res.public_url = origin + '/briefings/' + row.slug;
     if (entry?.scan) res.scan = entry.scan;
+    if (entry?.item_check) res.item_check = entry.item_check;
     return res;
   }
   function newSlot(input, t) {
@@ -1116,6 +1134,10 @@ export function createBriefingStore(
       state = getAutoPublishState(),
       snap = snapshot();
     const processed = processInput(normalized, snap);
+    // 按来源选用的格式检查条目，结果随该输入的回执返回（重复提交取回同一结果）
+    const itemCheck = processed.rendered
+      ? itemCheckSummary(processed.rendered, feed?.item_format)
+      : { format: feed?.item_format || ITEM_FORMAT_NONE, recognized: 0, reason: '正文未能渲染', issues: [] };
     if (beforeCommit)
       beforeCommit({
         operation: 'submit',
@@ -1213,6 +1235,8 @@ export function createBriefingStore(
             fingerprint_version: 1,
             version_id: version.id,
             scan: safeSummary(processed),
+            // 同一输入首次捕获的自检结果保留不变（如后台补录覆盖了已拒绝的机器输入），重复提交返回原结果
+            item_check: fps[fp]?.item_check ?? itemCheck,
             received_at: receivedAt.toISOString(),
           };
           fps[fp] = entry;
@@ -1241,6 +1265,8 @@ export function createBriefingStore(
             revision,
             reason,
             scan: safeSummary(processed),
+            // 同一输入首次捕获的自检结果保留不变（如后台补录覆盖了已拒绝的机器输入），重复提交返回原结果
+            item_check: fps[fp]?.item_check ?? itemCheck,
             received_at: receivedAt.toISOString(),
           };
           fps[fp] = entry;
@@ -1505,6 +1531,8 @@ export function createBriefingStore(
         revision: rev,
         reason: 'admin_edit',
         scan: safeSummary(processed),
+        // 编辑可能复用机器输入的指纹（指纹不含模型、运行标识与生成时间）：保留该输入已捕获的自检结果
+        ...(fps[fp]?.item_check ? { item_check: fps[fp].item_check } : {}),
         received_at: t.toISOString(),
       };
       const { markdown, ...meta } = normalized;
@@ -1919,6 +1947,8 @@ export function createBriefingStore(
     channels,
     listChannels,
     renameChannel,
+    setChannelItemFormat,
+    updateChannel,
     getFeed,
     listAuthorizedFeeds,
     listFeeds,

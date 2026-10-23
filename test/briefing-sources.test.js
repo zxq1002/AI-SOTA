@@ -65,9 +65,11 @@ test('v10 升级保留来源键、系列与旧令牌，既有双入口由原凭�
   db = openDb(path);
   briefings = service(db);
   try {
-    assert.equal(db.getMeta('schema_version'), '15');
+    assert.equal(db.getMeta('schema_version'), '16');
     assert.equal(briefings.listChannels().length, 4);
     assert.deepEqual(briefings.getFeed(feed.id).transports, ['mcp', 'http']);
+    assert.equal(briefings.getFeed(feed.id).item_format, 'standard_v1', 'v16：Muse 用标准格式');
+    assert.equal(db.get("SELECT item_format FROM briefing_channels WHERE channel_key='chatgpt'").item_format, 'standard_v1', 'ChatGPT 也用标准格式');
     assert.equal(briefings.getFeed(feed.id).channel_key, 'muse');
     assert.equal(briefings.get(first.briefing_id).current_version_id, version);
     assert.equal(
@@ -106,11 +108,13 @@ test('v12 升级：Gemini Spark 改名，未使用的 Codex 删除，已使用�
     db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
     // 撤销 v15：议题修改重提字段与历次版本表
     db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
+    // 撤销 v16：来源的条目格式
+    db.exec('ALTER TABLE briefing_channels DROP COLUMN item_format;');
     db.setMeta('schema_version', '12');
     db.close();
     const upgraded = openDb(path);
     t.after(() => upgraded.close());
-    assert.equal(upgraded.getMeta('schema_version'), '15');
+    assert.equal(upgraded.getMeta('schema_version'), '16');
     return { db: upgraded, briefings: service(upgraded) };
   };
   const unused = legacy('unused');

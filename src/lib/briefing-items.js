@@ -1,15 +1,25 @@
 // 简报条目只读派生：从当前公开版本的目录（toc）与已清洗 HTML 抽取新闻条目。
 // 条目不是推送、审核或版本单位；识别不确定时整篇回退（返回 null），由调用方展示原卡片。
 
-// 各来源的条目规则：新闻标题所在的正文标题级别、补充条目前缀、原文链接标签清单（完整匹配）。
-// 未列出的来源一律回退。规则调整时递增 ITEM_RULES_REV，供后续派生表记录抽取规则版本。
-export const ITEM_RULES_REV = 2;
-export const ITEM_RULES = {
-  chatgpt: { level: 2, supplement: /^补遗\s*[｜|]\s*/, sourceLabels: ['一手来源', '原文', '一手研究'] },
-  claude: { level: 3, sourceLabels: ['原文链接'] },
-  gemini: { level: 3, sourceLabels: ['原文链接'] },
-  muse: { level: 3, sourceLabels: ['原文链接'] },
+// 条目格式规范：新闻标题所在的正文标题级别、补充条目前缀、原文链接标签清单（完整匹配）。
+// 每个来源在后台选择启用标准格式或不识别（briefing_channels.item_format），新增来源默认用标准格式。
+// 标准格式与提示词模板（src/content/briefing-format.js）一一对应；规范的写法一旦发布不再改动，
+// 需要不同写法时新增一个带版本号的规范，已选用旧规范的来源不受影响。
+export const ITEM_FORMATS = {
+  // strict：自检按提示词模板要求完整的“来源 · 日期 · 类型”与三档评级写法（展示仍按宽松规则识别）
+  standard_v1: { name: '标准格式 v1', level: 3, sourceLabels: ['原文链接'], strict: true },
 };
+// 只读兼容的旧写法：不可在后台选择，也不用于推送回执与后台自检，只在按所选格式识别不了时用于展示已有简报。
+// chatgpt_legacy：ChatGPT 改用标准格式之前的二级标题写法（另认“补遗｜”条目）。与标准格式互斥——标准格式遇到
+// 二级编号标题即判为不符，旧写法没有二级编号标题就识别不出条目——同一篇不会两种都成立。
+export const LEGACY_FORMATS = {
+  chatgpt_legacy: { name: '旧 ChatGPT 格式', level: 2, supplement: /^补遗\s*[｜|]\s*/, sourceLabels: ['一手来源', '原文', '一手研究'] },
+};
+export const DEFAULT_ITEM_FORMAT = 'standard_v1';
+// 不识别条目：列表与详情页按原卡片展示
+export const ITEM_FORMAT_NONE = 'none';
+export const ITEM_FORMAT_CHOICES = [...Object.entries(ITEM_FORMATS).map(([key, f]) => ({ key, name: f.name })), { key: ITEM_FORMAT_NONE, name: '不识别条目' }];
+export const isItemFormat = (key) => key === ITEM_FORMAT_NONE || Object.hasOwn(ITEM_FORMATS, String(key || ''));
 // 单篇条目数超过该值视为格式异常
 const MAX_ITEMS = 20;
 const NUMBERED = /^(\d{1,2})[.．、]\s*(\S[\s\S]*)$/;
@@ -24,7 +34,12 @@ const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'",
 const decode = (s) => String(s).replace(/&(amp|lt|gt|quot|apos|#39|#x27);/g, (_, k) => ENTITIES[k]);
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-export const ruleFor = (channelKey) => Object.hasOwn(ITEM_RULES, String(channelKey || '')) ? ITEM_RULES[channelKey] : null;
+export const ruleFor = (format) => {
+  const key = String(format || '');
+  return Object.hasOwn(ITEM_FORMATS, key) ? ITEM_FORMATS[key] : Object.hasOwn(LEGACY_FORMATS, key) ? LEGACY_FORMATS[key] : null;
+};
+// 简报所属来源选用的格式：来自系列关联的来源设置
+export const briefingFormat = (b) => b?.feed?.item_format || b?.item_format || '';
 
 // 已清洗 HTML 中各标题锚点对应的实际级别；toc.level 是相对层级，不能直接当作 h2/h3
 function headingLevels(html) {
@@ -95,7 +110,8 @@ const DATE_ONLY = /^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?$/;
 // 来源括号：“来源 · 日期 · 类型”。删除前逐项完整匹配：日期项只含日期与时刻，其后为已知来源类型、限定语或单个署名，
 // 来源名后只能跟署名小句，所有括号附注的每个小句都须是固定的时间或署名格式；任一处未完整匹配则整组保留。
 // 可删除时返回来源名（原样展示），否则返回 null；只有日期的括号返回空字符串
-function sourceMeta(inner) {
+// 按括号外的“·”拆分来源括号各项
+function topLevelParts(inner) {
   const parts = [];
   let depth = 0, cur = '';
   for (const c of inner) {
@@ -104,6 +120,21 @@ function sourceMeta(inner) {
     if (!depth && (c === '·' || c === '•')) { parts.push(cur.trim()); cur = ''; } else cur += c;
   }
   parts.push(cur.trim());
+  return parts;
+}
+// 只作限定、不算来源类型的词（“厂商自述”既是类型也随标题展示为限定语，算类型）
+const PURE_QUALIFIERS = ['推断', '窗口边缘补录'];
+// 已识别的来源括号是否带来源类型（日期之后至少一项含已知类型词）
+function hasSourceType(meta) {
+  return topLevelParts(meta).slice(2).some((part) => {
+    const outer = splitNotes(part)?.outer || '';
+    return outer.replace(/^来源类型\s*[：:]\s*/, '').split(/[/／，,、]\s*/).some((w) => SOURCE_TYPES.has(w.trim()) && !PURE_QUALIFIERS.includes(w.trim()));
+  });
+}
+// 标准格式只认三档评级的完整写法
+const STANDARD_RATINGS = new Set(['P0 必读', 'P1 值得阅读', 'P2 可选']);
+function sourceMeta(inner) {
+  const parts = topLevelParts(inner);
   const segs = parts.map(splitNotes);
   if (segs.some((x) => !x || !x.outer) || segs.some((x) => !x.notes.every(noteIsMeta))) return null;
   // 只有日期（可带时刻）的括号视为日期后缀
@@ -139,16 +170,22 @@ export function cleanItemTitle(text) {
   return { title, rating, meta, source, qualifiers };
 }
 
+const hashes = (level) => '#'.repeat(level);
+const itemLabel = (it) => it.supplement ? `补遗“${it.title}”` : `第 ${it.number} 条`;
+
 /**
- * 从简报当前公开版本抽取条目
- * @param {object} version 当前版本（需含 toc 与 html）
- * @param {string} channelKey 简报来源标识
- * @returns {Array<{ id, number, supplement, title, rating, meta, qualifiers }>|null} 识别不确定时返回 null
+ * 按格式规范检查简报版本：返回识别出的条目，识别不了时给出原因（整篇回退原卡片），
+ * 识别出的条目另列写法问题（来源括号未识别、缺少评级或原文链接），供后台与推送回执提示
+ * @param {object} version 版本（需含 toc 与 html）
+ * @param {string} format 格式规范键（ITEM_FORMATS 之一或 none）
+ * @returns {{ format: string, items: Array|null, reason: string, issues: string[] }}
  */
-export function extractItems(version, channelKey) {
-  const rule = ruleFor(channelKey);
+export function checkItems(version, format) {
+  const rule = ruleFor(format);
+  const done = (reason, items = null, issues = []) => ({ format: rule ? format : ITEM_FORMAT_NONE, items, reason, issues });
+  if (!rule) return done('该来源未启用条目识别');
   const toc = Array.isArray(version?.toc) ? version.toc : null;
-  if (!rule || !toc || typeof version.html !== 'string') return null;
+  if (!toc || typeof version.html !== 'string') return done('缺少目录或正文');
   const levels = headingLevels(version.html);
   const items = [];
   for (const entry of toc) {
@@ -156,27 +193,70 @@ export function extractItems(version, channelKey) {
     const text = typeof entry?.text === 'string' ? entry.text.trim() : '';
     const level = levels.get(id);
     // 目录与正文不一致说明格式超出预期，整篇回退
-    if (!id || !text || !level) return null;
+    if (!id || !text || !level) return done('目录与正文标题不一致');
     const numbered = text.match(NUMBERED);
     const supplement = !numbered && rule.supplement?.test(text);
     if (!numbered && !supplement) continue;
     // 比条目级别更高的编号标题意味着结构与规则不符；更低级别的编号标题是条目内的分析小标题，忽略
-    if (level < rule.level && numbered) return null;
+    if (level < rule.level && numbered) return done(`编号标题“${text.slice(0, 40)}”使用了 ${hashes(level)}，条目应使用 ${hashes(rule.level)}`);
     if (level !== rule.level) continue;
     const body = numbered ? numbered[2] : text.replace(rule.supplement, '');
     const cleaned = cleanItemTitle(body);
-    if (!cleaned.title) return null;
+    if (!cleaned.title) return done(`编号标题“${text.slice(0, 40)}”去掉序号与括号后为空`);
     items.push({ id, number: numbered ? Number(numbered[1]) : null, supplement: !!supplement, original: body.trim(), ...cleaned });
   }
   const numbers = items.filter((it) => it.number !== null).map((it) => it.number);
+  if (!numbers.length) return done(`没有 ${hashes(rule.level)} 级编号标题（写作“${hashes(rule.level)} 1. 标题”）`);
+  if (items.length > MAX_ITEMS) return done(`条目超过 ${MAX_ITEMS} 条`);
   // 编号须从 1 起连续；分析小标题若与条目同级并带编号，会打断序列而整篇回退
-  if (!numbers.length || items.length > MAX_ITEMS || numbers.some((n, i) => n !== i + 1)) return null;
-  return items;
+  const gap = numbers.findIndex((n, i) => n !== i + 1);
+  if (gap >= 0) return done(`编号须从 1 起连续，第 ${gap + 1} 个编号标题的序号是 ${numbers[gap]}${gap ? `（前一个是 ${numbers[gap - 1]}）` : ''}`);
+  const issues = [];
+  for (const it of items) {
+    if (!it.meta && /[（(][^（）()]*·/.test(it.title)) issues.push(`${itemLabel(it)}的来源括号未识别，整段留在标题中`);
+    else if (rule.strict && !it.meta) issues.push(`${itemLabel(it)}缺少来源括号（来源 · 日期 · 类型）`);
+    else if (rule.strict && !it.source) issues.push(`${itemLabel(it)}的来源括号只有日期，缺少来源与类型`);
+    else if (rule.strict && !hasSourceType(it.meta)) issues.push(`${itemLabel(it)}的来源括号缺少类型`);
+    if (!it.rating) issues.push(`${itemLabel(it)}缺少评级括号`);
+    else if (rule.strict && !STANDARD_RATINGS.has(it.rating)) issues.push(`${itemLabel(it)}的评级“${it.rating}”应改为（P0 必读）（P1 值得阅读）（P2 可选）之一`);
+    if (!itemSource(version, format, it.id)) issues.push(`${itemLabel(it)}没有“${rule.sourceLabels[0]}”标签后的链接`);
+  }
+  return done('', items, issues);
+}
+
+/**
+ * 展示用的条目识别：先按来源所选格式；识别不了且来源未设为不识别时，再按旧写法兼容读取已有简报
+ * @returns {{ items: Array|null, format: string, legacy: boolean, check: object }} check 为按所选格式的严格检查结果
+ */
+export function readItems(version, format) {
+  const check = checkItems(version, format);
+  if (check.items || !Object.hasOwn(ITEM_FORMATS, String(format || ''))) return { items: check.items, format: check.format, legacy: false, check };
+  for (const key of Object.keys(LEGACY_FORMATS)) {
+    const old = checkItems(version, key);
+    if (old.items) return { items: old.items, format: key, legacy: true, check };
+  }
+  return { items: null, format: check.format, legacy: false, check };
+}
+
+/**
+ * 从简报版本抽取展示用条目（含旧写法兼容读取）
+ * @param {object} version 版本（需含 toc 与 html）
+ * @param {string} format 来源所选格式
+ * @returns {Array<{ id, number, supplement, title, rating, meta, qualifiers }>|null} 识别不确定时返回 null
+ */
+export function extractItems(version, format) {
+  return readItems(version, format).items;
+}
+
+/** 推送回执与后台展示用的自检摘要：识别条数、回退原因与写法问题（最多 20 条） */
+export function itemCheckSummary(version, format) {
+  const r = checkItems(version, format);
+  return { format: r.format, recognized: r.items?.length || 0, ...(r.reason ? { reason: r.reason } : {}), issues: r.issues.slice(0, 20) };
 }
 
 /** 某条目的原文链接：范围止于下一个同级或更高级标题，只认来源标签后的第一个链接 */
-export function itemSource(version, channelKey, itemId) {
-  const rule = ruleFor(channelKey);
+export function itemSource(version, format, itemId) {
+  const rule = ruleFor(format);
   const html = String(version?.html || '');
   if (!rule) return '';
   const open = new RegExp(`<h(${rule.level})\\s[^>]*?\\bid="${escapeRe(itemId.replace(/&/g, '&amp;').replace(/"/g, '&quot;'))}"[^>]*>`).exec(html);
@@ -241,11 +321,11 @@ function draftBody(series, item, meta, links, max) {
  */
 export function topicDraft(briefing, itemId, { origin = '', titleMax = 80, bodyMax = 1000 } = {}) {
   const v = briefing?.current_version;
-  const channel = briefing?.feed?.channel_key || briefing?.channel_key;
-  const items = v ? extractItems(v, channel) : null;
-  const it = items?.find((x) => x.id === itemId);
+  const read = v ? readItems(v, briefingFormat(briefing)) : null;
+  const it = read?.items?.find((x) => x.id === itemId);
   if (!it) return null;
-  const source = itemSource(v, channel, it.id);
+  const source = itemSource(v, read.format, it.id);
+  const channel = briefing?.feed?.channel_key || briefing?.channel_key;
   const series = [briefing.feed?.channel_name || channel, briefing.feed?.name, briefing.brief_date].filter(Boolean).join(' · ');
   const item = `${it.title}${it.qualifiers.length ? `（${it.qualifiers.join('，')}）` : ''}`;
   // 锚点只含字母、数字与连字符，直接写入可读链接；百分号编码会让中文锚点成倍变长

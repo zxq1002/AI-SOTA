@@ -40,6 +40,12 @@ const outputProperties = {
   pending_revision: { type: ['integer', 'null'] }, pending_status: { type: ['string', 'null'] },
   version_seq: { type: ['integer', 'null'] }, publication_method: { type: ['string', 'null'] },
   duplicate: { type: 'boolean' }, reason: { type: 'string' }, review_reason: { type: 'string' }, public_url: { type: 'string' },
+  // 条目格式自检：按来源选用的格式识别出的条目数；无法识别时给出原因，写法问题逐条列出（不影响接收与审核）
+  item_check: {
+    type: 'object', additionalProperties: false, required: ['format', 'recognized', 'issues'],
+    description: 'Item format self-check against the source format: recognized item count, reason when items cannot be recognized, and per-item issues. Informational only.',
+    properties: { format: { type: 'string' }, recognized: { type: 'integer', minimum: 0 }, reason: { type: 'string' }, issues: { type: 'array', maxItems: 20, items: { type: 'string' } } },
+  },
 };
 const failureSchema = { type: 'object', additionalProperties: false, required: ['ok', 'error'], properties: { ok: { const: false }, error: { type: 'object', additionalProperties: false, required: ['code', 'message'], properties: { code: { type: 'string' }, message: { type: 'string' }, retry_after: { type: 'integer', minimum: 1 } } } } };
 const resultSchema = required => ({ anyOf: [{ type: 'object', additionalProperties: false, required, properties: outputProperties }, failureSchema] });
@@ -147,7 +153,14 @@ function safeFeedList(value) {
 }
 function safeOutput(value) {
   if (!object(value)) fail(500, 'server_error', 'Invalid service response', -32603);
-  return Object.fromEntries(Object.entries(value).filter(([key]) => safeOutputKeys.has(key)));
+  const out = Object.fromEntries(Object.entries(value).filter(([key]) => safeOutputKeys.has(key)));
+  if (out.item_check !== undefined) {
+    const c = object(out.item_check) ? out.item_check : null;
+    if (c && typeof c.format === 'string' && Number.isInteger(c.recognized) && Array.isArray(c.issues)) {
+      out.item_check = { format: c.format, recognized: c.recognized, ...(typeof c.reason === 'string' && c.reason ? { reason: c.reason } : {}), issues: c.issues.filter(x => typeof x === 'string').slice(0, 20) };
+    } else delete out.item_check;
+  }
+  return out;
 }
 
 // SDK 每创建一个 json 模式处理器就 console.warn 一次固定提示；本服务按请求创建处理器且有意不推送中途通知，
