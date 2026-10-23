@@ -141,8 +141,10 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     });
     admin.post('/admin/briefings/channels/:id', { bodyLimit: 16384 }, async (req, reply) => {
       const b = req.body || {};
-      if (b.name !== undefined) briefings.renameChannel(req.params.id, text(b.name, '来源名称'), actor(req));
-      if (b.item_format !== undefined) briefings.setChannelItemFormat(req.params.id, text(b.item_format, '条目格式'), actor(req));
+      const changes = {};
+      if (b.name !== undefined) changes.name = text(b.name, '来源名称');
+      if (b.item_format !== undefined) changes.item_format = text(b.item_format, '条目格式');
+      briefings.updateChannel(req.params.id, changes, actor(req));
       setFlash(reply, 'ok', '来源设置已保存');
       return go(reply, '/admin/briefings/connections');
     });

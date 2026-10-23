@@ -457,3 +457,21 @@ test('提示词模板列出的来源括号写法都能识别', () => {
   ]) assert.equal(cleanItemTitle(`标题（${meta}）（P1 值得阅读）`).meta, meta);
   for (const allowed of ['北京时间', '原文 HH:MM UTC', '页面未标时刻', '页面仅标注日期']) assert.ok(BRIEFING_PROMPT_TEMPLATE.includes(allowed));
 });
+
+test('标准格式自检：来源括号缺失、只有日期、缺类型或评级不在三档之内都报问题，展示仍宽松识别', () => {
+  const link = '\n\n- **原文链接**：https://example.com/a\n\n';
+  const md = ['### 1. 没有来源括号（P1 值得阅读）', '### 2. 只有日期（2026-10-22）（P1 值得阅读）', '### 3. 评级不标准（示例 · 2026-10-22 · 官方发布）（P3 参考）',
+    '### 4. 缺类型（示例 · 2026-10-22）（P1 值得阅读）', '### 5. 类型位置只有限定语（示例 · 2026-10-22 · 推断）（P1）',
+    '### 6. 厂商自述算类型（Google Cloud 博客 · 2026-10-22 · 厂商自述）（P1 值得阅读）'].join(link) + link;
+  const c = checkItems(version(md), 'standard_v1');
+  assert.equal(c.items.length, 6, '展示仍识别全部条目');
+  assert.deepEqual(c.issues, [
+    '第 1 条缺少来源括号（来源 · 日期 · 类型）',
+    '第 2 条的来源括号只有日期，缺少来源与类型',
+    '第 3 条的评级“P3 参考”应改为（P0 必读）（P1 值得阅读）（P2 可选）之一',
+    '第 4 条的来源括号缺少类型',
+    '第 5 条的来源括号缺少类型',
+    '第 5 条的评级“P1”应改为（P0 必读）（P1 值得阅读）（P2 可选）之一',
+  ]);
+  assert.ok(!checkItems(version(LEVEL2), 'chatgpt_legacy').issues.some((x) => x.includes('缺少来源括号')), '旧写法兼容读取不按标准格式严格检查');
+});

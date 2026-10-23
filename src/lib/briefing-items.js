@@ -6,7 +6,8 @@
 // 标准格式与提示词模板（src/content/briefing-format.js）一一对应；规范的写法一旦发布不再改动，
 // 需要不同写法时新增一个带版本号的规范，已选用旧规范的来源不受影响。
 export const ITEM_FORMATS = {
-  standard_v1: { name: '标准格式 v1', level: 3, sourceLabels: ['原文链接'] },
+  // strict：自检按提示词模板要求完整的“来源 · 日期 · 类型”与三档评级写法（展示仍按宽松规则识别）
+  standard_v1: { name: '标准格式 v1', level: 3, sourceLabels: ['原文链接'], strict: true },
 };
 // 只读兼容的旧写法：不可在后台选择，也不用于推送回执与后台自检，只在按所选格式识别不了时用于展示已有简报。
 // chatgpt_legacy：ChatGPT 改用标准格式之前的二级标题写法（另认“补遗｜”条目）。与标准格式互斥——标准格式遇到
@@ -109,7 +110,8 @@ const DATE_ONLY = /^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?$/;
 // 来源括号：“来源 · 日期 · 类型”。删除前逐项完整匹配：日期项只含日期与时刻，其后为已知来源类型、限定语或单个署名，
 // 来源名后只能跟署名小句，所有括号附注的每个小句都须是固定的时间或署名格式；任一处未完整匹配则整组保留。
 // 可删除时返回来源名（原样展示），否则返回 null；只有日期的括号返回空字符串
-function sourceMeta(inner) {
+// 按括号外的“·”拆分来源括号各项
+function topLevelParts(inner) {
   const parts = [];
   let depth = 0, cur = '';
   for (const c of inner) {
@@ -118,6 +120,21 @@ function sourceMeta(inner) {
     if (!depth && (c === '·' || c === '•')) { parts.push(cur.trim()); cur = ''; } else cur += c;
   }
   parts.push(cur.trim());
+  return parts;
+}
+// 只作限定、不算来源类型的词（“厂商自述”既是类型也随标题展示为限定语，算类型）
+const PURE_QUALIFIERS = ['推断', '窗口边缘补录'];
+// 已识别的来源括号是否带来源类型（日期之后至少一项含已知类型词）
+function hasSourceType(meta) {
+  return topLevelParts(meta).slice(2).some((part) => {
+    const outer = splitNotes(part)?.outer || '';
+    return outer.replace(/^来源类型\s*[：:]\s*/, '').split(/[/／，,、]\s*/).some((w) => SOURCE_TYPES.has(w.trim()) && !PURE_QUALIFIERS.includes(w.trim()));
+  });
+}
+// 标准格式只认三档评级的完整写法
+const STANDARD_RATINGS = new Set(['P0 必读', 'P1 值得阅读', 'P2 可选']);
+function sourceMeta(inner) {
+  const parts = topLevelParts(inner);
   const segs = parts.map(splitNotes);
   if (segs.some((x) => !x || !x.outer) || segs.some((x) => !x.notes.every(noteIsMeta))) return null;
   // 只有日期（可带时刻）的括号视为日期后缀
@@ -197,7 +214,11 @@ export function checkItems(version, format) {
   const issues = [];
   for (const it of items) {
     if (!it.meta && /[（(][^（）()]*·/.test(it.title)) issues.push(`${itemLabel(it)}的来源括号未识别，整段留在标题中`);
+    else if (rule.strict && !it.meta) issues.push(`${itemLabel(it)}缺少来源括号（来源 · 日期 · 类型）`);
+    else if (rule.strict && !it.source) issues.push(`${itemLabel(it)}的来源括号只有日期，缺少来源与类型`);
+    else if (rule.strict && !hasSourceType(it.meta)) issues.push(`${itemLabel(it)}的来源括号缺少类型`);
     if (!it.rating) issues.push(`${itemLabel(it)}缺少评级括号`);
+    else if (rule.strict && !STANDARD_RATINGS.has(it.rating)) issues.push(`${itemLabel(it)}的评级“${it.rating}”应改为（P0 必读）（P1 值得阅读）（P2 可选）之一`);
     if (!itemSource(version, format, it.id)) issues.push(`${itemLabel(it)}没有“${rule.sourceLabels[0]}”标签后的链接`);
   }
   return done('', items, issues);

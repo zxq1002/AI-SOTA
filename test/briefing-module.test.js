@@ -330,3 +330,35 @@ test('ChatGPT 旧二级标题写法：前台兼容按条目展示，回执与后
   const [first]=extractItems(b.current_version,'standard_v1');
   assert.match(topicDraft(b,first.id,{origin:'https://briefings.test'}).body,/原文链接：https:\/\/example\.com\/changelog/);
 });
+
+test('格式自检的回执快照与来源设置的原子保存',async t=>{
+  const {app,db,post,get,input,submit}=await fixture(t);
+  // 只改模型（不进入指纹）后重放原机器输入：回执仍返回首次捕获的自检结果
+  const original=input({summary:'固定摘要',model:'model-a',markdown:'### 1. 甲（示例 · 2026-10-23 · 官方发布）（P1 值得阅读）\n\n- **原文链接**：https://example.com/a\n'});
+  const first=(await submit(original)).json();
+  assert.deepEqual(first.item_check,{format:'standard_v1',recognized:1,issues:[]});
+  const b=app.briefings.get(first.briefing_id),v=b.current_version;
+  const edited=await post(`/admin/briefings/${b.id}/edit`,{pending_revision:String(b.pending_revision),current_version_id:b.current_version_id,metadata_revision:String(b.metadata_revision),scan_config_revision:String(b.scan_config_revision),
+    title:v.title,generated_at:v.generated_at,markdown:v.content,summary:v.summary,tags:JSON.stringify(v.tags),sources:JSON.stringify(v.sources),model:'model-b',run_id:''});
+  assert.equal(edited.statusCode,303);assert.ok(app.briefings.get(b.id).pending,'只改模型也建立候选');
+  const replay=(await submit(original)).json();
+  assert.equal(replay.duplicate,true);
+  assert.deepEqual(replay.item_check,first.item_check,'编辑复用指纹后仍保留原输入的自检结果');
+  // 缺少来源括号：回执与后台页面都反馈
+  const missing=(await submit(input({summary:'固定摘要',markdown:'### 1. 没有来源括号（P1 值得阅读）\n\n- **原文链接**：https://example.com/b\n'}))).json();
+  assert.deepEqual(missing.item_check.issues,['第 1 条缺少来源括号（来源 · 日期 · 类型）']);
+  assert.match((await get(`/admin/briefings/${b.id}`)).body,/<li>第 1 条缺少来源括号（来源 · 日期 · 类型）<\/li>/);
+  // 改名与非法格式一起提交：整体失败，名称、格式与审计都不变
+  const created=await post('/admin/briefings/feeds',{channel_key:'__new__',channel_name:'Origin Agent',name:'情报日报',transports:'http',enabled:'1'});
+  assert.equal(created.statusCode,303);
+  const key=db.get("SELECT channel_key FROM briefing_channels WHERE name='Origin Agent'").channel_key;
+  const audits=()=>db.get("SELECT COUNT(*) AS n FROM audit WHERE action IN ('briefing.source_rename','briefing.source_item_format')").n;
+  const before=audits();
+  assert.equal((await post(`/admin/briefings/channels/${key}`,{name:'Renamed Agent',item_format:'bogus'})).statusCode,400);
+  assert.deepEqual({...db.get('SELECT name,item_format FROM briefing_channels WHERE channel_key=:key',{key})},{name:'Origin Agent',item_format:'standard_v1'});
+  assert.equal(audits(),before,'失败请求不留审计');
+  // 合法时名称与格式同时保存，各记一条审计
+  assert.equal((await post(`/admin/briefings/channels/${key}`,{name:'Renamed Agent',item_format:'none'})).statusCode,303);
+  assert.deepEqual({...db.get('SELECT name,item_format FROM briefing_channels WHERE channel_key=:key',{key})},{name:'Renamed Agent',item_format:'none'});
+  assert.equal(audits(),before+2);
+});
