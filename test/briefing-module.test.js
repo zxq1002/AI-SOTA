@@ -201,3 +201,40 @@ test('全站：机器修订进入待审时按通知设置推送，内容不含�
   assert.ok(app.briefings.get(pending.json().briefing_id));
 });
 
+
+test('已上架简报的修订：采用后页首提示前台已更新，原样保存编辑不建立修订',async t=>{
+  const {app,post,get,cas,input,submit,cookie}=await fixture(t);
+  const flashOf=async(res)=>{
+    const flash=res.cookies.find(c=>c.name==='rs_flash')?.value;
+    const page=await app.inject({url:res.headers.location,headers:formHeaders,cookies:{rs_sess:cookie,...(flash?{rs_flash:flash}:{})}});
+    return page.body.match(/<div class="flash ([a-z]*)" role="status">([^<]*)<\/div>/)?.slice(1)||[];
+  };
+  const first=(await submit(input())).json();
+  // 修订带有会被自动脱敏的示例密钥：当前版本正文与原稿不同，编辑表单预填的是脱敏后正文
+  assert.equal((await submit(input({title:'修订标题',markdown:'修订正文提到示例密钥 AKIAIOSFODNN7EXAMPLE，仍需人工审核。'}))).json().submission_status,'pending_review');
+  let b=app.briefings.get(first.briefing_id);
+  const detail=(await get(`/admin/briefings/${b.id}`)).body;
+  assert.match(detail,/>采用并替换公开版本<\/button>/,'已上架时按钮写明会替换公开版本');
+  assert.ok(!detail.includes('>采用并上架<'),'已上架时不显示采用并上架');
+  assert.match(detail,/采用后读者立即看到新版本，无需再次上架/);
+  const adopted=await post(`/admin/briefings/${b.id}/adopt`,cas(b));assert.equal(adopted.statusCode,303);
+  assert.deepEqual(await flashOf(adopted),['ok','已采用版本 2，前台已更新为该版本']);
+  b=app.briefings.get(b.id);assert.equal(b.pending,null);
+  const v=b.current_version;assert.ok(v.content.includes('AKIA[已脱敏]'));
+  const form=(x)=>({...cas(b),title:x.title,generated_at:x.generated_at,markdown:x.markdown,summary:x.summary||'',tags:JSON.stringify(x.tags||[]),sources:JSON.stringify(x.sources||[]),model:x.model||'',run_id:x.run_id||''});
+  // 采用后紧接着原样保存编辑区（即本次线上出现的操作）：不建立修订，提示内容未变化
+  const same=await post(`/admin/briefings/${b.id}/edit`,form({...v,markdown:v.content}));assert.equal(same.statusCode,303);
+  assert.deepEqual(await flashOf(same),['warn','内容与当前版本相同，未建立新修订']);
+  const after=app.briefings.get(b.id);assert.equal(after.pending,null);assert.equal(after.pending_revision,b.pending_revision);
+  assert.ok(!(await get('/admin/briefings')).body.includes('修订待审'));
+  // 有改动时照常建立待审候选并提示需要采用
+  const changed=await post(`/admin/briefings/${b.id}/edit`,form({...v,markdown:v.content+'\n\n补充一句。'}));
+  assert.deepEqual(await flashOf(changed),['ok',`已保存为待审候选 ${b.pending_revision+1}，采用后才会生效`]);
+  b=app.briefings.get(b.id);assert.ok(b.pending);
+  // 再原样保存待审候选：与候选相同，候选编号不变
+  const again=await post(`/admin/briefings/${b.id}/edit`,form(b.pending));
+  assert.deepEqual(await flashOf(again),['warn','内容与待审候选相同，未建立新修订']);
+  assert.equal(app.briefings.get(b.id).pending_revision,b.pending_revision);
+  // 丢弃也给出结果提示
+  assert.deepEqual(await flashOf(await post(`/admin/briefings/${b.id}/reject`,cas(b))),['ok','已丢弃待审候选']);
+});

@@ -241,6 +241,20 @@ export function briefingFingerprint(input) {
     ]),
   );
 }
+// 编辑表单可改的全部字段；用于判断保存的内容与预填内容是否相同（两侧都已规范化后存储）
+function editableKey(input) {
+  const list = (v) => (Array.isArray(v) ? v : []);
+  return json([
+    input.title || '',
+    input.generated_at || '',
+    String(input.markdown || '').replace(/\r\n/g, '\n'),
+    input.summary || '',
+    list(input.tags),
+    list(input.sources).map((s) => [s?.title || '', s?.url || '']),
+    input.model || '',
+    input.run_id || '',
+  ]);
+}
 const businessDay = (date) => new Date(date.getTime() + 8 * 3600000).toISOString().slice(0, 10);
 function canonicalOrigin(value) {
   const origin = trustedSiteOrigin(value);
@@ -1445,6 +1459,13 @@ export function createBriefingStore(
     if (result.expired) fail('候选已到期并清理，请重新补录', 409, 'candidate_expired');
     return result;
   }
+  // 编辑表单的预填来源：有待审候选时为候选原文，否则为当前版本（脱敏后正文）
+  function editBaseline(row) {
+    if (row.pending_state === 'pending' && row.pending_raw != null)
+      return { kind: 'pending', input: { ...parse(row.pending_meta, {}), markdown: row.pending_raw } };
+    const version = row.current_version_id ? getVersion(row.current_version_id) : null;
+    return version ? { kind: 'version', input: version } : null;
+  }
   function edit(id, input, expected, actor = 'admin') {
     const normalized = normalizeBriefingInput(input),
       row = activeRow(id);
@@ -1453,6 +1474,11 @@ export function createBriefingStore(
     });
     if (normalized.feed_id !== row.feed_id || normalized.brief_date !== row.brief_date)
       fail('编辑不能更改系列或归属日');
+    // 与编辑表单的预填内容（有待审候选时为候选，否则为当前版本）完全相同时不建立修订，
+    // 避免原样保存把已处理完的简报重新变成“修订待审”
+    const baseline = editBaseline(row);
+    if (baseline && editableKey(normalized) === editableKey(baseline.input))
+      return { ...view(row), unchanged: baseline.kind };
     // 编辑仅生成新候选，公开版本的元数据与审核记录保持不变；采用须单独确认。
     const snap = snapshot(),
       processed = processInput(normalized, snap);

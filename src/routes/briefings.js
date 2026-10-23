@@ -31,6 +31,16 @@ export function briefingFormInput(b, { newEntry = false } = {}) {
   if (newEntry) { input.feed_id = text(b.feed_id, '系列'); input.brief_date = text(b.brief_date, '归属日'); }
   return input;
 }
+// 后台操作完成后的提示：操作结果写在页首，避免误以为未生效而重复操作
+const ACTION_DONE = { publish: '已上架', unpublish: '已下架', reject: '已丢弃待审候选', delete: '已删除', release: '已释放日期槽', review: '已确认当前版本已人工审核' };
+function adoptMessage(r, publish) {
+  const seq = r?.version?.seq ?? '';
+  const status = r?.briefing?.status;
+  if (publish && status === 'published') return `已采用版本 ${seq} 并上架`;
+  if (status === 'published') return `已采用版本 ${seq}，前台已更新为该版本`;
+  if (status === 'unpublished') return `已采用版本 ${seq}，简报仍处于下架状态`;
+  return `已采用版本 ${seq}，尚未上架`;
+}
 export function briefingCas(b) {
   const integer = (value, name) => {
     if (typeof value !== 'string' || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new UserError('管理表单已过期，请重新打开页面', 409);
@@ -72,7 +82,7 @@ function filters(query = {}, admin = false) {
   }
   return f;
 }
-export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, assetVer = () => '1', isAdmin = (req) => !!req.admin, topicsOpen = () => false }) {
+export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, assetVer = () => '1', isAdmin = (req) => !!req.admin, topicsOpen = () => false, setFlash = () => {} }) {
   const get = (id) => {
     const b = briefings.get(id);
     if (!b) throw new UserError('简报不存在', 404);
@@ -190,24 +200,29 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     admin.post('/admin/briefings/:id/edit', { bodyLimit: ADMIN_BODY_LIMIT }, async (req, reply) => {
       const b = req.body || {};
       const existing = get(req.params.id);
-      await briefings.edit(req.params.id, { ...briefingFormInput(b), feed_id: existing.feed_id, brief_date: existing.brief_date }, briefingCas(b), actor(req));
+      const r = await briefings.edit(req.params.id, { ...briefingFormInput(b), feed_id: existing.feed_id, brief_date: existing.brief_date }, briefingCas(b), actor(req));
+      if (r?.unchanged) setFlash(reply, 'warn', `内容与${r.unchanged === 'pending' ? '待审候选' : '当前版本'}相同，未建立新修订`);
+      else setFlash(reply, 'ok', `已保存为待审候选 ${r?.pending_revision ?? ''}，采用后才会生效`.replace(' ，', '，'));
       return go(reply, path(req.params.id));
     });
     admin.post('/admin/briefings/:id/adopt', { bodyLimit: ADMIN_BODY_LIMIT }, async (req, reply) => {
       const b = req.body || {};
       const decisions = decisionInput(b);
-      await briefings.adoptCandidate(req.params.id, { ...briefingCas(b), decisions, publish: b.publish === '1' }, actor(req));
+      const r = await briefings.adoptCandidate(req.params.id, { ...briefingCas(b), decisions, publish: b.publish === '1' }, actor(req));
+      setFlash(reply, 'ok', adoptMessage(r, b.publish === '1'));
       return go(reply, path(req.params.id));
     });
     const actions = { publish: 'publish', unpublish: 'unpublish', reject: 'rejectCandidate', delete: 'deleteBriefing', release: 'releaseSlot', review: 'reviewVersion' };
     for (const [action, method] of Object.entries(actions)) admin.post(`/admin/briefings/:id/${action}`, { bodyLimit: 16384 }, async (req, reply) => {
       const b = req.body || {};
       await briefings[method](req.params.id, { ...briefingCas(b), ...(['review', 'publish'].includes(action) ? { decisions: decisionInput(b) } : {}) }, actor(req));
+      setFlash(reply, 'ok', ACTION_DONE[action]);
       return go(reply, path(req.params.id));
     });
     admin.post('/admin/briefings/:id/date', { bodyLimit: 16384 }, async (req, reply) => {
       const b = req.body || {};
       await briefings.correctDate(req.params.id, text(b.brief_date, '归属日'), briefingCas(b), actor(req));
+      setFlash(reply, 'ok', '归属日已更正');
       return go(reply, path(req.params.id));
     });
     admin.get('/admin/briefings/:id/versions/:versionId', async (req, reply) => {
@@ -218,7 +233,8 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     });
     admin.post('/admin/briefings/:id/versions/:versionId/restore', { bodyLimit: 16384 }, async (req, reply) => {
       const b = req.body || {};
-      await briefings.restoreVersion(req.params.id, req.params.versionId, { ...briefingCas(b), decisions: decisionInput(b) }, actor(req));
+      const r = await briefings.restoreVersion(req.params.id, req.params.versionId, { ...briefingCas(b), decisions: decisionInput(b) }, actor(req));
+      setFlash(reply, 'ok', `已恢复为新版本 ${r?.current_version?.seq ?? ''}${r?.status === 'published' ? '，前台已更新' : ''}`.replace(' ，', '，'));
       return go(reply, path(req.params.id));
     });
   }
