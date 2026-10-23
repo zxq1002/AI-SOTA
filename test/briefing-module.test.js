@@ -238,3 +238,35 @@ test('已上架简报的修订：采用后页首提示前台已更新，原样�
   // 丢弃也给出结果提示
   assert.deepEqual(await flashOf(await post(`/admin/briefings/${b.id}/reject`,cas(b))),['ok','已丢弃待审候选']);
 });
+
+// 按浏览器解析并提交表单：HTML 规范规定 textarea 开始标签后紧跟的第一个换行被丢弃（in body 插入模式），
+// 字段值做实体解码，textarea 的换行在提交时规范为 CRLF
+function browserForm(page,action){
+  const form=page.match(new RegExp(`<form[^>]*action="${action.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}"[^>]*>([\\s\\S]*?)</form>`))?.[1];
+  assert.ok(form,`页面中找不到表单 ${action}`);
+  const decode=s=>s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&amp;/g,'&');
+  const fields={};
+  for(const m of form.matchAll(/<input[^>]*\bname="([^"]+)"[^>]*\bvalue="([^"]*)"/g))fields[m[1]]=decode(m[2]);
+  for(const m of form.matchAll(/<textarea[^>]*\bname="([^"]+)"[^>]*>([\s\S]*?)<\/textarea>/g))fields[m[1]]=decode(m[2].replace(/^\n/,'')).replace(/\r?\n/g,'\r\n');
+  return fields;
+}
+
+test('正文以空行开头时，经浏览器表单原样保存当前版本或待审候选都不建立修订',async t=>{
+  const {app,post,get,input,submit}=await fixture(t);
+  const markdown='\n### 1. 以空行开头的条目（示例 · 2026-10-23 · 官方发布）（P1 值得阅读）\n\n- **原文链接**：https://example.com/a\n';
+  const first=(await submit(input({markdown}))).json();
+  let b=app.briefings.get(first.briefing_id);
+  assert.ok(b.current_version.content.startsWith('\n'),'存储的正文以换行开头');
+  const action=`/admin/briefings/${b.id}/edit`;
+  let fields=browserForm((await get(`/admin/briefings/${b.id}`)).body,action);
+  assert.equal(fields.markdown.replace(/\r\n/g,'\n'),b.current_version.content,'浏览器得到的正文与存储一致');
+  let res=await post(action,fields);assert.equal(res.statusCode,303);
+  assert.equal(app.briefings.get(b.id).pending,null,'原样保存当前版本不建立修订');
+  // 待审候选同样以空行开头
+  await submit(input({markdown:markdown+'\n补充一句。\n'}));
+  b=app.briefings.get(b.id);const revision=b.pending_revision;assert.ok(b.pending);
+  fields=browserForm((await get(`/admin/briefings/${b.id}`)).body,action);
+  assert.equal(fields.markdown.replace(/\r\n/g,'\n'),b.pending.markdown);
+  res=await post(action,fields);assert.equal(res.statusCode,303);
+  assert.equal(app.briefings.get(b.id).pending_revision,revision,'原样保存待审候选不改编号');
+});
