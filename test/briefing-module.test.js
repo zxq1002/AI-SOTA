@@ -270,3 +270,39 @@ test('正文以空行开头时，经浏览器表单原样保存当前版本或�
   res=await post(action,fields);assert.equal(res.statusCode,303);
   assert.equal(app.briefings.get(b.id).pending_revision,revision,'原样保存待审候选不改编号');
 });
+
+test('条目格式按来源在后台设置：回执带格式自检，新来源默认标准格式，改为不识别后前台回退原卡片',async t=>{
+  const {app,db,post,get,input,submit}=await fixture(t);
+  const {BRIEFING_FORMAT_EXAMPLE,BRIEFING_PROMPT_TEMPLATE}=await import('../src/content/briefing-format.js');
+  const formats=Object.fromEntries(db.all('SELECT channel_key,item_format FROM briefing_channels').map(r=>[r.channel_key,r.item_format]));
+  assert.deepEqual(formats,{chatgpt:'chatgpt',claude:'standard_v1',gemini:'standard_v1',muse:'standard_v1'},'迁移：ChatGPT 沿用原格式，其余预置来源用标准格式');
+  // 符合模板的稿件：回执识别 3 条、无写法问题，前台按条目展示
+  const ok=(await submit(input({markdown:BRIEFING_FORMAT_EXAMPLE}))).json();
+  assert.deepEqual(ok.item_check,{format:'standard_v1',recognized:3,issues:[]});
+  const b=app.briefings.get(ok.briefing_id);
+  assert.match((await app.inject('/briefings')).body,/briefing-card has-items[\s\S]*?<span class="briefing-item-count">3 条<\/span>/);
+  // 重复提交取回同一结果
+  assert.deepEqual((await submit(input({markdown:BRIEFING_FORMAT_EXAMPLE}))).json().item_check,ok.item_check);
+  // 不符合的修订：回执写明原因，后台待审候选显示同样的原因
+  const bad=(await submit(input({markdown:'### 1. 甲（P1 值得阅读）\n\n- **原文链接**：https://example.com/a\n\n### 3. 乙（P1 值得阅读）\n'}))).json();
+  assert.equal(bad.submission_status,'pending_review');
+  assert.deepEqual(bad.item_check,{format:'standard_v1',recognized:0,reason:'编号须从 1 起连续，第 2 个编号标题的序号是 3（前一个是 1）',issues:[]});
+  const detail=(await get(`/admin/briefings/${b.id}`)).body;
+  assert.match(detail,/条目识别（标准格式 v1）：<strong>未识别<\/strong>，编号须从 1 起连续/,'待审候选的自检');
+  assert.match(detail,/条目识别（标准格式 v1）：识别 3 条。/,'当前版本的自检');
+  // 设置页：每个来源可选格式，模板可复制
+  const page=(await get('/admin/briefings/connections')).body;
+  assert.ok(page.includes(BRIEFING_PROMPT_TEMPLATE.split('\n')[0]),'设置页展示提示词模板');
+  assert.match(page,/action="\/admin\/briefings\/channels\/muse"[\s\S]*?<option value="standard_v1" selected>标准格式 v1<\/option>/);
+  // 预置来源可改格式（不改名）；改为不识别后前台回退原卡片，修改记入操作记录
+  const saved=await post('/admin/briefings/channels/muse',{item_format:'none'});assert.equal(saved.statusCode,303);
+  assert.equal(db.get("SELECT item_format FROM briefing_channels WHERE channel_key='muse'").item_format,'none');
+  assert.equal(db.get("SELECT name FROM briefing_channels WHERE channel_key='muse'").name,'Muse');
+  assert.ok(!(await app.inject('/briefings')).body.includes('has-items'),'不识别时按原卡片展示');
+  assert.ok(db.get("SELECT detail FROM audit WHERE action='briefing.source_item_format'").detail.includes('"to":"none"'));
+  assert.equal((await post('/admin/briefings/channels/muse',{item_format:'standard_v2'})).statusCode,400,'未知格式被拒绝');
+  // 新增自定义来源默认标准格式
+  const created=await post('/admin/briefings/feeds',{channel_key:'__new__',channel_name:'自建情报 Agent',name:'情报日报',transports:'http',enabled:'1'});
+  assert.equal(created.statusCode,303);
+  assert.equal(db.get("SELECT item_format FROM briefing_channels WHERE name='自建情报 Agent'").item_format,'standard_v1');
+});

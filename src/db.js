@@ -333,6 +333,12 @@ export const MIGRATIONS = [
     UNIQUE(topic_id, round)
   );
   `,
+  // v16：简报条目识别格式改为按来源在后台设置（standard_v1 标准格式 / chatgpt / none 不识别），取值由应用校验。
+  // ChatGPT 沿用其原有格式；其余来源（含自定义来源）用标准格式，与提示词模板一致的稿件无需改代码即可按条目展示。
+  `
+  ALTER TABLE briefing_channels ADD COLUMN item_format TEXT NOT NULL DEFAULT 'standard_v1';
+  UPDATE briefing_channels SET item_format='chatgpt' WHERE channel_key='chatgpt';
+  `,
 ];
 
 export function openDb(path) {

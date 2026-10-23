@@ -6,6 +6,7 @@ import { renderMarkdown, MARKDOWN_ALLOWED_ATTRIBUTES } from '../lib/markdown.js'
 import { UserError } from './store.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { readBriefingOAuthAccess } from './briefing-oauth-access.js';
+import { isItemFormat, ITEM_FORMAT_NONE, itemCheckSummary } from '../lib/briefing-items.js';
 const SCOPES = ['briefings:submit', 'briefings:read-own'];
 const INPUT_KEYS = [
   'feed_id',
@@ -286,6 +287,20 @@ export function createBriefingStore(
         });
   const listChannels = () => db.all('SELECT * FROM briefing_channels ORDER BY builtin DESC,created_at,channel_key');
   const channels = () => Object.fromEntries(listChannels().map((row) => [row.channel_key, row.name]));
+  const channelFormat = (key) =>
+    db.get('SELECT item_format FROM briefing_channels WHERE channel_key=:key', { key: String(key) })?.item_format || ITEM_FORMAT_NONE;
+  // 来源选用的条目格式规范；只影响展示时的条目识别与推送回执中的自检，不改动已存内容
+  function setChannelItemFormat(key, format, actor = 'admin') {
+    if (!isItemFormat(format)) fail('条目格式无效');
+    return db.tx(() => {
+      const row = db.get('SELECT * FROM briefing_channels WHERE channel_key=:key', { key: String(key) });
+      if (!row) fail('来源不存在', 404, 'not_found');
+      if (row.item_format === format) return row.channel_key;
+      db.run('UPDATE briefing_channels SET item_format=:format,updated_at=:t WHERE channel_key=:key', { format, t: now(), key: row.channel_key });
+      audit(actor, 'briefing.source_item_format', row.channel_key, { from: row.item_format, to: format });
+      return row.channel_key;
+    });
+  }
   function channelName(value) {
     const name = text(value, '来源名称', 80, { required: true }).normalize('NFKC').replace(/\s+/gu, ' ').trim();
     if (!name || count(name) > 80 || /[\u0000-\u001f\u007f-\u009f]/u.test(name)) fail('来源名称长度或内容无效');
@@ -310,6 +325,7 @@ export function createBriefingStore(
       if (!row) fail('来源不存在', 404, 'not_found');
       if (row.builtin) fail('预置来源名称不可修改');
       const input = channelName(value);
+      if (input.name === row.name) return row.channel_key;
       if (
         db.get('SELECT channel_key FROM briefing_channels WHERE name_key=:name_key AND channel_key<>:key', {
           name_key: input.name_key,
@@ -372,6 +388,7 @@ export function createBriefingStore(
           feed_id: row.id,
           display_name: row.name,
           channel_name: channels()[row.channel_key],
+          item_format: channelFormat(row.channel_key),
           transports: parse(row.transports, []),
         }
       : null;
@@ -1012,6 +1029,7 @@ export function createBriefingStore(
     if (origin && row.status === 'published' && entry?.version_id === row.current_version_id)
       res.public_url = origin + '/briefings/' + row.slug;
     if (entry?.scan) res.scan = entry.scan;
+    if (entry?.item_check) res.item_check = entry.item_check;
     return res;
   }
   function newSlot(input, t) {
@@ -1116,6 +1134,10 @@ export function createBriefingStore(
       state = getAutoPublishState(),
       snap = snapshot();
     const processed = processInput(normalized, snap);
+    // 按来源选用的格式检查条目，结果随该输入的回执返回（重复提交取回同一结果）
+    const itemCheck = processed.rendered
+      ? itemCheckSummary(processed.rendered, feed?.item_format)
+      : { format: feed?.item_format || ITEM_FORMAT_NONE, recognized: 0, reason: '正文未能渲染', issues: [] };
     if (beforeCommit)
       beforeCommit({
         operation: 'submit',
@@ -1213,6 +1235,7 @@ export function createBriefingStore(
             fingerprint_version: 1,
             version_id: version.id,
             scan: safeSummary(processed),
+            item_check: itemCheck,
             received_at: receivedAt.toISOString(),
           };
           fps[fp] = entry;
@@ -1241,6 +1264,7 @@ export function createBriefingStore(
             revision,
             reason,
             scan: safeSummary(processed),
+            item_check: itemCheck,
             received_at: receivedAt.toISOString(),
           };
           fps[fp] = entry;
@@ -1919,6 +1943,7 @@ export function createBriefingStore(
     channels,
     listChannels,
     renameChannel,
+    setChannelItemFormat,
     getFeed,
     listAuthorizedFeeds,
     listFeeds,
