@@ -69,7 +69,7 @@ test('v10 升级保留来源键、系列与旧令牌，既有双入口由原凭�
     assert.equal(briefings.listChannels().length, 4);
     assert.deepEqual(briefings.getFeed(feed.id).transports, ['mcp', 'http']);
     assert.equal(briefings.getFeed(feed.id).item_format, 'standard_v1', 'v16：Muse 用标准格式');
-    assert.equal(db.get("SELECT item_format FROM briefing_channels WHERE channel_key='chatgpt'").item_format, 'chatgpt');
+    assert.equal(db.get("SELECT item_format FROM briefing_channels WHERE channel_key='chatgpt'").item_format, 'standard_v1', 'ChatGPT 也用标准格式');
     assert.equal(briefings.getFeed(feed.id).channel_key, 'muse');
     assert.equal(briefings.get(first.briefing_id).current_version_id, version);
     assert.equal(

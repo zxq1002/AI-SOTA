@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { renderMarkdown } from '../src/lib/markdown.js';
-import { extractItems, checkItems, itemCheckSummary, ITEM_FORMATS, itemSource, cleanItemTitle, itemHref, topicDraft, TOPIC_ITEM_ID_MAX } from '../src/lib/briefing-items.js';
+import { extractItems, readItems, checkItems, itemCheckSummary, ITEM_FORMATS, itemSource, cleanItemTitle, itemHref, topicDraft, TOPIC_ITEM_ID_MAX } from '../src/lib/briefing-items.js';
 import { BRIEFING_PROMPT_TEMPLATE, BRIEFING_FORMAT_EXAMPLE, BRIEFING_FORMAT_KEY } from '../src/content/briefing-format.js';
 import { briefingsPage, briefingPage, withTopicLinks } from '../src/views/briefings.js';
 import { openDb } from '../src/db.js';
@@ -61,18 +61,23 @@ const LEVEL3 = `## 本期概览
 - 篇级内容
 `;
 
-test('二级标题条目：抽取编号条目与补遗，忽略篇级章节和条目内带编号的分析小标题', () => {
+test('旧 ChatGPT 二级标题写法：选用标准格式时兼容读取编号条目与补遗，忽略篇级章节和条目内带编号的分析小标题', () => {
   const v = version(LEVEL2);
-  const items = extractItems(v, 'chatgpt');
+  const read = readItems(v, 'standard_v1');
+  assert.equal(read.legacy, true);
+  assert.equal(read.format, 'chatgpt_legacy');
+  assert.match(read.check.reason, /使用了 ##，条目应使用 ###/, '严格检查仍按标准格式报告不符');
+  assert.equal(readItems(v, 'none').items, null, '来源设为不识别时不做兼容读取');
+  const items = extractItems(v, 'standard_v1');
   assert.deepEqual(items.map((it) => [it.number, it.supplement, it.title, it.rating]), [
     [1, false, '示例平台发布依赖锁定能力：构建可复现', 'P1 值得阅读'],
     [2, false, '示例集群调度诊断实践', 'P0 必读'],
     [null, true, '示例网关授权绕过研究', ''],
   ]);
   for (const it of items) assert.ok(v.html.includes(`id="${it.id}"`), '每个条目都能定位到正文标题');
-  assert.equal(itemSource(v, 'chatgpt', items[0].id), 'https://example.com/changelog/a?x=1&y=2', '取标签后的第一个链接并还原实体');
-  assert.equal(itemSource(v, 'chatgpt', items[1].id), 'https://example.org/blog/kueue');
-  assert.equal(itemSource(v, 'chatgpt', items[2].id), 'https://research.example.net/report', '补遗的“一手研究”标签');
+  assert.equal(itemSource(v, 'chatgpt_legacy', items[0].id), 'https://example.com/changelog/a?x=1&y=2', '取标签后的第一个链接并还原实体');
+  assert.equal(itemSource(v, 'chatgpt_legacy', items[1].id), 'https://example.org/blog/kueue');
+  assert.equal(itemSource(v, 'chatgpt_legacy', items[2].id), 'https://research.example.net/report', '补遗的“一手研究”标签');
 });
 
 test('三级标题条目：只去掉末尾来源括号，保留前面的限定语，来源中的限定语另行展示', () => {
@@ -126,15 +131,16 @@ test('Muse 简报按三级标题识别条目，原文链接取“原文链接”
 
 test('识别不确定时整篇回退：未知来源、层级不符、编号不连续、目录与正文不一致', () => {
   assert.equal(extractItems(version(LEVEL3), 'unknown'), null, '未知格式');
-  assert.equal(extractItems(version(LEVEL3), 'chatgpt'), null, '条目级别与规则不符时没有可用条目');
-  assert.equal(extractItems(version(LEVEL2), 'standard_v1'), null, '比规则更高级别出现编号标题');
+  assert.equal(checkItems(version(LEVEL3), 'chatgpt_legacy').items, null, '条目级别与规则不符时没有可用条目');
+  assert.equal(readItems(version(LEVEL3), 'standard_v1').legacy, false, '两种写法互斥：标准写法不会落到旧写法');
+  assert.equal(checkItems(version(LEVEL2), 'standard_v1').items, null, '比规则更高级别出现编号标题');
   assert.equal(extractItems(version('### 1. 甲\n\n### 3. 乙\n'), 'standard_v1'), null, '编号不连续');
   assert.equal(extractItems(version('### 1. 甲\n\n### 1. 新在哪里\n\n### 2. 乙\n'), 'standard_v1'), null, '同级带编号的分析小标题打断序列');
   assert.equal(extractItems(version('### 后续关注\n\n正文'), 'standard_v1'), null, '没有编号条目');
   // 多个一级标题时目录只含一、二级，三级条目不在目录中，toc.level 为 2 的实际是正文二级标题
   const multiH1 = version('# 上篇\n\n## 1. 甲\n\n# 下篇\n\n### 1. 乙\n');
   assert.ok(multiH1.toc.some((h) => h.level === 2), '存在相对层级为 2 的目录项');
-  assert.equal(extractItems(multiH1, 'standard_v1'), null, '不按 toc.level 识别三级标题');
+  assert.equal(checkItems(multiH1, 'standard_v1').items, null, '不按 toc.level 识别三级标题');
   const v = version(LEVEL3);
   assert.equal(extractItems({ ...v, toc: [...v.toc, { level: 2, id: 'missing', text: '3. 不存在' }] }, 'standard_v1'), null, '目录项在正文中找不到');
   assert.equal(extractItems({ toc: v.toc }, 'standard_v1'), null, '缺少正文');
@@ -428,7 +434,7 @@ test('格式自检：回退时写明原因，识别成功时逐条列出写法�
   assert.deepEqual(itemCheckSummary(version(muse), 'standard_v1'), { format: 'standard_v1', recognized: 3, issues: c.issues });
   assert.deepEqual(itemCheckSummary(version(LEVEL3), 'none'), { format: 'none', recognized: 0, reason: '该来源未启用条目识别', issues: [] });
   // ChatGPT 格式的补遗条目用“补遗”称呼
-  assert.ok(checkItems(version(LEVEL2), 'chatgpt').issues.some((x) => x.startsWith('补遗“示例网关授权绕过研究”')));
+  assert.ok(checkItems(version(LEVEL2), 'chatgpt_legacy').issues.some((x) => x.startsWith('补遗“示例网关授权绕过研究”')));
 });
 
 test('提示词模板：示例按标准格式完整识别，文档与后台展示同一份模板', () => {

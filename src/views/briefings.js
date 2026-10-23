@@ -2,7 +2,7 @@
 import { html, raw, esc, dateTime } from '../lib/html.js';
 import { layout } from './layout.js';
 import { adminLayout, csrfField, confirmBtn } from './admin.js';
-import { extractItems, itemHref, TOPIC_ITEM_ID_MAX, briefingFormat, itemCheckSummary, ITEM_FORMAT_CHOICES } from '../lib/briefing-items.js';
+import { extractItems, readItems, itemHref, TOPIC_ITEM_ID_MAX, briefingFormat, itemCheckSummary, ITEM_FORMAT_CHOICES, LEGACY_FORMATS } from '../lib/briefing-items.js';
 import { BRIEFING_PROMPT_TEMPLATE } from '../content/briefing-format.js';
 
 const STATES = { draft: '待采用', published: '已上架', unpublished: '已下架', deleted: '已删除', retired: '日期已更正' };
@@ -164,11 +164,16 @@ function scanSummary(scan = {}) {
   return html`<div class="scan-summary"><span class="badge act-mask">自动脱敏 ${a.mask || 0}</span><span class="badge act-block">人工决定 ${a.block || 0}</span><span class="badge act-warn">提示 ${a.warn || 0}</span>${scan.truncated ? html`<span class="badge act-block">检查不完整</span>` : ''}${scan.scan_error ? html`<span class="badge act-block">扫描失败</span>` : ''}</div>`;
 }
 const FORMAT_NAMES = Object.fromEntries(ITEM_FORMAT_CHOICES.map((o) => [o.key, o.name]));
-// 后台条目自检：按来源选用的格式识别，无法识别时写明原因（前台按原卡片展示），写法问题逐条列出
+// 后台条目自检：按来源选用的格式严格检查，无法识别时写明原因，写法问题逐条列出；
+// 旧写法兼容读取成功时注明前台仍按条目展示，但新稿应改用所选格式
 function itemCheckBlock(version, format) {
   if (!version) return '';
   const c = itemCheckSummary(version, format);
-  return html`<div class="briefing-item-check"><p class="desc">条目识别（${FORMAT_NAMES[c.format] || c.format}）：${c.reason ? html`<strong>未识别</strong>，${c.reason}；前台按原卡片展示。` : `识别 ${c.recognized} 条${c.issues.length ? '，以下写法需调整：' : '。'}`}</p>${c.issues.length ? html`<ul class="hint">${c.issues.map((x) => html`<li>${x}</li>`)}</ul>` : ''}</div>`;
+  const read = c.reason ? readItems(version, format) : null;
+  const outcome = !c.reason ? `识别 ${c.recognized} 条${c.issues.length ? '，以下写法需调整：' : '。'}`
+    : read?.legacy ? html`<strong>不符合</strong>，${c.reason}；已按${LEGACY_FORMATS[read.format]?.name || read.format}兼容识别 ${read.items.length} 条展示，新稿请改用${FORMAT_NAMES[c.format] || c.format}。`
+    : html`<strong>未识别</strong>，${c.reason}；前台按原卡片展示。`;
+  return html`<div class="briefing-item-check"><p class="desc">条目识别（${FORMAT_NAMES[c.format] || c.format}）：${outcome}</p>${c.issues.length ? html`<ul class="hint">${c.issues.map((x) => html`<li>${x}</li>`)}</ul>` : ''}</div>`;
 }
 export function briefingAdminPage({ briefing: b, preview, publicationPreview, versions = [], csrf, ...rest }) {
   const v = b.current_version;

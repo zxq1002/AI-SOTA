@@ -275,7 +275,7 @@ test('条目格式按来源在后台设置：回执带格式自检，新来源�
   const {app,db,post,get,input,submit}=await fixture(t);
   const {BRIEFING_FORMAT_EXAMPLE,BRIEFING_PROMPT_TEMPLATE}=await import('../src/content/briefing-format.js');
   const formats=Object.fromEntries(db.all('SELECT channel_key,item_format FROM briefing_channels').map(r=>[r.channel_key,r.item_format]));
-  assert.deepEqual(formats,{chatgpt:'chatgpt',claude:'standard_v1',gemini:'standard_v1',muse:'standard_v1'},'迁移：ChatGPT 沿用原格式，其余预置来源用标准格式');
+  assert.deepEqual(formats,{chatgpt:'standard_v1',claude:'standard_v1',gemini:'standard_v1',muse:'standard_v1'},'迁移：所有来源用标准格式');
   // 符合模板的稿件：回执识别 3 条、无写法问题，前台按条目展示
   const ok=(await submit(input({markdown:BRIEFING_FORMAT_EXAMPLE}))).json();
   assert.deepEqual(ok.item_check,{format:'standard_v1',recognized:3,issues:[]});
@@ -301,8 +301,32 @@ test('条目格式按来源在后台设置：回执带格式自检，新来源�
   assert.ok(!(await app.inject('/briefings')).body.includes('has-items'),'不识别时按原卡片展示');
   assert.ok(db.get("SELECT detail FROM audit WHERE action='briefing.source_item_format'").detail.includes('"to":"none"'));
   assert.equal((await post('/admin/briefings/channels/muse',{item_format:'standard_v2'})).statusCode,400,'未知格式被拒绝');
+  assert.equal((await post('/admin/briefings/channels/muse',{item_format:'chatgpt_legacy'})).statusCode,400,'旧写法只读兼容，不可选择');
+  assert.ok(!page.includes('chatgpt_legacy'),'设置页不提供旧写法选项');
   // 新增自定义来源默认标准格式
   const created=await post('/admin/briefings/feeds',{channel_key:'__new__',channel_name:'自建情报 Agent',name:'情报日报',transports:'http',enabled:'1'});
   assert.equal(created.statusCode,303);
   assert.equal(db.get("SELECT item_format FROM briefing_channels WHERE name='自建情报 Agent'").item_format,'standard_v1');
+});
+
+test('ChatGPT 旧二级标题写法：前台兼容按条目展示，回执与后台提示改用标准格式',async t=>{
+  const {app,get}=await fixture(t);
+  const feed=app.briefings.createFeed({name:'晨报',channel_key:'chatgpt',publish_policy:'auto_first'},'admin');
+  const chatgpt=app.briefings.createToken({name:'ChatGPT',channel_key:'chatgpt',feed_ids:[feed.id],scopes:['briefings:submit'],transports:['http']},'admin');
+  const legacy='# 晨报\n\n## 1. 示例平台发布依赖锁定能力（P1 值得阅读）\n\n**一手来源：** [变更说明](https://example.com/changelog)\n\n## 补遗｜示例网关授权绕过研究\n\n**一手研究：** [研究报告](https://example.net/report)\n';
+  const res=await app.inject({method:'POST',url:'/briefings-api/v1/briefings',headers:{host:'briefings.test','x-forwarded-proto':'https',authorization:`Bearer ${chatgpt.token}`},
+    payload:{feed_id:feed.id,brief_date:new Date(Date.now()+8*3600000).toISOString().slice(0,10),title:'晨报',generated_at:new Date().toISOString(),markdown:legacy}});
+  const receipt=res.json();
+  assert.equal(receipt.submission_status,'adopted',res.body);
+  assert.equal(receipt.item_check.recognized,0,'回执只按标准格式检查');
+  assert.match(receipt.item_check.reason,/使用了 ##，条目应使用 ###/);
+  const list=(await app.inject('/briefings')).body;
+  assert.match(list,/<span class="briefing-item-count">2 条<\/span>/,'已有旧写法简报照常按条目展示');
+  const detail=(await get(`/admin/briefings/${receipt.briefing_id}`)).body;
+  assert.match(detail,/<strong>不符合<\/strong>，[^；]*；已按旧 ChatGPT 格式兼容识别 2 条展示，新稿请改用标准格式 v1。/);
+  // 议题入口的原文链接沿用旧写法的标签
+  const b=app.briefings.get(receipt.briefing_id);
+  const {topicDraft,extractItems}=await import('../src/lib/briefing-items.js');
+  const [first]=extractItems(b.current_version,'standard_v1');
+  assert.match(topicDraft(b,first.id,{origin:'https://briefings.test'}).body,/原文链接：https:\/\/example\.com\/changelog/);
 });

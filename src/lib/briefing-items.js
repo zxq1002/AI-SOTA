@@ -2,12 +2,17 @@
 // 条目不是推送、审核或版本单位；识别不确定时整篇回退（返回 null），由调用方展示原卡片。
 
 // 条目格式规范：新闻标题所在的正文标题级别、补充条目前缀、原文链接标签清单（完整匹配）。
-// 每个来源在后台选用一种规范（briefing_channels.item_format），不再按来源写死；新增来源默认用标准格式。
+// 每个来源在后台选择启用标准格式或不识别（briefing_channels.item_format），新增来源默认用标准格式。
 // 标准格式与提示词模板（src/content/briefing-format.js）一一对应；规范的写法一旦发布不再改动，
 // 需要不同写法时新增一个带版本号的规范，已选用旧规范的来源不受影响。
 export const ITEM_FORMATS = {
   standard_v1: { name: '标准格式 v1', level: 3, sourceLabels: ['原文链接'] },
-  chatgpt: { name: 'ChatGPT 格式', level: 2, supplement: /^补遗\s*[｜|]\s*/, sourceLabels: ['一手来源', '原文', '一手研究'] },
+};
+// 只读兼容的旧写法：不可在后台选择，也不用于推送回执与后台自检，只在按所选格式识别不了时用于展示已有简报。
+// chatgpt_legacy：ChatGPT 改用标准格式之前的二级标题写法（另认“补遗｜”条目）。与标准格式互斥——标准格式遇到
+// 二级编号标题即判为不符，旧写法没有二级编号标题就识别不出条目——同一篇不会两种都成立。
+export const LEGACY_FORMATS = {
+  chatgpt_legacy: { name: '旧 ChatGPT 格式', level: 2, supplement: /^补遗\s*[｜|]\s*/, sourceLabels: ['一手来源', '原文', '一手研究'] },
 };
 export const DEFAULT_ITEM_FORMAT = 'standard_v1';
 // 不识别条目：列表与详情页按原卡片展示
@@ -28,7 +33,10 @@ const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'",
 const decode = (s) => String(s).replace(/&(amp|lt|gt|quot|apos|#39|#x27);/g, (_, k) => ENTITIES[k]);
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-export const ruleFor = (format) => Object.hasOwn(ITEM_FORMATS, String(format || '')) ? ITEM_FORMATS[format] : null;
+export const ruleFor = (format) => {
+  const key = String(format || '');
+  return Object.hasOwn(ITEM_FORMATS, key) ? ITEM_FORMATS[key] : Object.hasOwn(LEGACY_FORMATS, key) ? LEGACY_FORMATS[key] : null;
+};
 // 简报所属来源选用的格式：来自系列关联的来源设置
 export const briefingFormat = (b) => b?.feed?.item_format || b?.item_format || '';
 
@@ -196,13 +204,27 @@ export function checkItems(version, format) {
 }
 
 /**
- * 从简报版本抽取条目
+ * 展示用的条目识别：先按来源所选格式；识别不了且来源未设为不识别时，再按旧写法兼容读取已有简报
+ * @returns {{ items: Array|null, format: string, legacy: boolean, check: object }} check 为按所选格式的严格检查结果
+ */
+export function readItems(version, format) {
+  const check = checkItems(version, format);
+  if (check.items || !Object.hasOwn(ITEM_FORMATS, String(format || ''))) return { items: check.items, format: check.format, legacy: false, check };
+  for (const key of Object.keys(LEGACY_FORMATS)) {
+    const old = checkItems(version, key);
+    if (old.items) return { items: old.items, format: key, legacy: true, check };
+  }
+  return { items: null, format: check.format, legacy: false, check };
+}
+
+/**
+ * 从简报版本抽取展示用条目（含旧写法兼容读取）
  * @param {object} version 版本（需含 toc 与 html）
- * @param {string} format 格式规范键
+ * @param {string} format 来源所选格式
  * @returns {Array<{ id, number, supplement, title, rating, meta, qualifiers }>|null} 识别不确定时返回 null
  */
 export function extractItems(version, format) {
-  return checkItems(version, format).items;
+  return readItems(version, format).items;
 }
 
 /** 推送回执与后台展示用的自检摘要：识别条数、回退原因与写法问题（最多 20 条） */
@@ -278,11 +300,10 @@ function draftBody(series, item, meta, links, max) {
  */
 export function topicDraft(briefing, itemId, { origin = '', titleMax = 80, bodyMax = 1000 } = {}) {
   const v = briefing?.current_version;
-  const format = briefingFormat(briefing);
-  const items = v ? extractItems(v, format) : null;
-  const it = items?.find((x) => x.id === itemId);
+  const read = v ? readItems(v, briefingFormat(briefing)) : null;
+  const it = read?.items?.find((x) => x.id === itemId);
   if (!it) return null;
-  const source = itemSource(v, format, it.id);
+  const source = itemSource(v, read.format, it.id);
   const channel = briefing?.feed?.channel_key || briefing?.channel_key;
   const series = [briefing.feed?.channel_name || channel, briefing.feed?.name, briefing.brief_date].filter(Boolean).join(' · ');
   const item = `${it.title}${it.qualifiers.length ? `（${it.qualifiers.join('，')}）` : ''}`;
