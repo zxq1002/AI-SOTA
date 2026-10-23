@@ -8,6 +8,7 @@ import { createStore } from '../src/services/store.js';
 import { createBriefingStore, BriefingError } from '../src/services/briefings.js';
 import { createBriefingOAuth } from '../src/services/briefing-oauth.js';
 import { registerBriefingIngest, BRIEFING_BODY_LIMIT, BRIEFING_TOOLS } from '../src/routes/briefing-ingest.js';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/server/validators/ajv';
 
 const PATH = '/mcp/briefings';
 const HTTP = '/briefings-api/v1/briefings';
@@ -452,4 +453,32 @@ test('输出结构允许额外字段，输入结构保持严格：缓存旧工�
   }
   const submit = BRIEFING_TOOLS.find((t) => t.name === 'submit_tech_briefing');
   assert.ok(submit.outputSchema.anyOf[0].properties.item_check, '成功回执结构包含 item_check');
+});
+
+test('两种协议下 tools/list 公布的输出结构都能校验实际 tools/call 的结构化内容', async t => {
+  const f = await fixture(t);
+  const validator = new AjvJsonSchemaValidator();
+  for (const version of [legacy, modern]) {
+    const listed = await f.rpc('tools/list', {}, { version });
+    assert.equal(listed.statusCode, 200, `${version} ${listed.body}`);
+    const schemas = Object.fromEntries(listed.json().result.tools.map((tool) => [tool.name, tool.outputSchema]));
+    const call = async (name, args) => {
+      const res = await f.rpc('tools/call', { name, arguments: args }, { version, id: Math.floor(Math.random() * 1e6) });
+      assert.equal(res.statusCode, 200, `${version} ${name} ${res.body}`);
+      const result = res.json().result;
+      const check = validator.getValidator(schemas[name])(result.structuredContent);
+      assert.ok(check.valid, `${version} ${name}：${check.errorMessage}`);
+      return result;
+    };
+    const date = version === legacy ? '2026-10-13' : '2026-10-12';
+    const payload = f.payload({ brief_date: date, markdown: `### 1. 条目（示例 · ${date} · 官方发布）（P1 值得阅读）\n\n- **原文链接**：https://example.com/${version}\n` });
+    const first = await call('submit_tech_briefing', payload);
+    assert.ok(first.structuredContent.item_check, '回执带 item_check');
+    assert.equal((await call('submit_tech_briefing', payload)).structuredContent.duplicate, true);
+    assert.equal((await call('submit_tech_briefing', { ...payload, markdown: payload.markdown + '\n补充。\n' })).structuredContent.submission_status, 'pending_review');
+    await call('get_briefing_submission_status', { feed_id: f.feed.id, brief_date: date });
+    await call('list_authorized_feeds', {});
+    const failed = await call('submit_tech_briefing', { ...payload, published: true });
+    assert.equal(failed.isError, true, '业务错误也须符合公布的结构');
+  }
 });

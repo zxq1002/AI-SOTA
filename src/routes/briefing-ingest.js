@@ -51,8 +51,11 @@ const outputProperties = {
   },
 };
 const failureSchema = { type: 'object', required: ['ok', 'error'], properties: { ok: { const: false }, error: { type: 'object', required: ['code', 'message'], properties: { code: { type: 'string' }, message: { type: 'string' }, retry_after: { type: 'integer', minimum: 1 } } } } };
-const resultSchema = required => ({ anyOf: [{ type: 'object', required, properties: outputProperties }, failureSchema] });
+// 根节点须声明 type: 'object'：SDK 在 2025-11-25 协议的 tools/list 中会把非 object 根节点包装成 {result: …}，
+// 而 tools/call 返回的是平铺的 structuredContent，二者对不上
+const resultSchema = required => ({ type: 'object', anyOf: [{ type: 'object', required, properties: outputProperties }, failureSchema] });
 const feedListSchema = {
+  type: 'object',
   anyOf: [{
     type: 'object', required: ['feeds', 'current_brief_date'],
     properties: {
