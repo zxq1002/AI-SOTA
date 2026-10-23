@@ -68,7 +68,7 @@ test('逐字段 block 处置必须明确选择，表单带完整CAS，检查不�
   assert.match(page, /name="d:title\|fp-one" required/);
   assert.match(page, /name="d:sources\.0\.url\|fp-two" required/);
   assert.match(page, /value="">请选择/);
-  assert.match(page, /type="submit" disabled>采用人工审核版本/);
+  assert.match(page, /type="submit" disabled>采用并替换公开版本/);
   assert.match(page, /&lt;命中&gt;/);
   assert.ok(!page.includes('<命中>'));
 });

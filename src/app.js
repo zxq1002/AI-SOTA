@@ -476,7 +476,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   topicRoutes.registerWorker(app);
 
   const briefingRoutes = createBriefingRoutes({ briefings, config, ctx, sendHtml,
-    actor: (req) => req.admin.user, assetVer: () => assetVer, isAdmin: (req) => !!req.admin, topicsOpen: () => topicRoutes.submitOpen });
+    actor: (req) => req.admin.user, assetVer: () => assetVer, isAdmin: (req) => !!req.admin, topicsOpen: () => topicRoutes.submitOpen, setFlash });
   briefingRoutes.registerPublic(app);
   registerBriefingIngest(app, { briefings, oauth: briefingOAuth, config, log: app.log,
     onPendingReview: createBriefingPendingNotifier({ db, config, briefings, pusher, mailer, log: app.log }) });
