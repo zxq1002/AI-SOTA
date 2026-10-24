@@ -8,6 +8,8 @@ import { SUB_VERIFY_TTL_MIN } from '../services/subscriptions.js';
 const reportHref = (slug) => `/r/${encodeURIComponent(slug)}`;
 const subHref = (s) => `/subscribe/${encodeURIComponent(s.public_id)}`;
 
+// 订阅辅助页面中的 report 只在报告当前可见时传入，为 null 时显示通用说明，不暴露报告的当前元数据
+
 /** 报告页的订阅表单；adminOnly 表示公开订阅尚未开放，只有管理员能看到（上线验收） */
 export function subscribeBox({ report, adminOnly = false }) {
   return html`<details class="subscribe-box">
@@ -27,7 +29,7 @@ export function subscribeVerifyPage({ sub, report, error, notice, assetVer, isAd
   const body = html`<div class="narrow topic-form">
     ${logoMark({ size: 44 })}
     <h1>输入订阅验证码</h1>
-    <p>订阅报告<a href="${reportHref(report.slug)}">《${report.title}》</a>的更新通知。验证码已发送到 <strong>${maskEmail(sub.email)}</strong>，${SUB_VERIFY_TTL_MIN} 分钟内有效。</p>
+    <p>订阅${report ? html`报告<a href="${reportHref(report.slug)}">《${report.title}》</a>` : '该报告'}的更新通知。验证码已发送到 <strong>${maskEmail(sub.email)}</strong>，${SUB_VERIFY_TTL_MIN} 分钟内有效。</p>
     <form class="card-form" method="post" action="${subHref(sub)}/verify">
       ${error ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
       ${notice ? html`<div class="notice-msg" role="status">${notice}</div>` : ''}
@@ -63,7 +65,7 @@ export function unsubscribePage({ sub, token, done = false, assetVer, isAdmin })
   const body = html`<div class="narrow">
     ${logoMark({ size: 44 })}
     <h1>退订报告更新</h1>
-    <p>确认后，<strong>${maskEmail(sub.email)}</strong> 将不再收到报告《${sub.report_title}》的更新通知。</p>
+    <p>确认后，<strong>${maskEmail(sub.email)}</strong> 将不再收到${sub.report_title ? html`报告《${sub.report_title}》` : '该报告'}的更新通知。</p>
     <form method="post" action="/unsubscribe/${encodeURIComponent(token)}">
       <button class="btn primary" type="submit">确认退订</button>
     </form>

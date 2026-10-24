@@ -687,3 +687,133 @@ test('后台报告详情显示订阅者（打码）并可移除', async () => {
   assert.equal(db.get('SELECT COUNT(*) AS n FROM report_subscriptions').n, 0);
   assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'subscription.remove'"));
 });
+
+// ---------------------------------------------------------------- PR #38 审查意见回归
+
+test('审查 P1：错误次数随每次错误请求持久化，从 0 连续输错 5 次后正确验证码也被拒绝', async () => {
+  const { app, db, m } = await makeApp();
+  const r = await publish(app, 'v1.0');
+  const s = await subscribe(app, m, r.slug, 'p1@example.com');
+  const wrong = s.code === '000000' ? '111111' : '000000';
+  const hints = [];
+  for (let i = 0; i < 5; i++) {
+    const res = await post(app, `/subscribe/${s.sid}/verify`, { code: wrong });
+    assert.equal(res.statusCode, 400);
+    hints.push((res.body.match(/还可以再试 (\d) 次|验证码错误次数过多/) || [])[0]);
+    assert.equal(db.get('SELECT verify_attempts AS n FROM report_subscriptions WHERE public_id = :p', { p: s.sid }).n, i + 1, '每次错误都已写入数据库');
+  }
+  assert.deepEqual(hints, ['还可以再试 4 次', '还可以再试 3 次', '还可以再试 2 次', '还可以再试 1 次', '验证码错误次数过多']);
+  const right = await post(app, `/subscribe/${s.sid}/verify`, { code: s.code });
+  assert.equal(right.statusCode, 429);
+  assert.equal(db.get('SELECT status FROM report_subscriptions WHERE public_id = :p', { p: s.sid }).status, 'pending');
+});
+
+test('审查 P2：报告转私密或下架并改标题后，验证码页、结果页与退订确认页不暴露新标题，凭令牌仍可退订', async () => {
+  const { app, db, m, subs } = await makeApp();
+  const r = await publish(app, 'v1.0');
+  const pending = await subscribe(app, m, r.slug, 'vis1@example.com');
+  const active = await subscribed(app, m, r.slug, 'vis2@example.com');
+  const token = subs.unsubToken(subs.getByPublicId(active.sid));
+  const CANARY = 'PRIVATE_METADATA_CANARY';
+  for (const change of [{ visibility: 'private' }, { status: 'unpublished' }]) {
+    db.run("UPDATE reports SET visibility = 'public', status = 'published', title = '订阅测试报告' WHERE slug = :s", { s: r.slug });
+    db.run(`UPDATE reports SET title = :t, ${Object.keys(change)[0]} = :v WHERE slug = :s`, { t: CANARY, v: Object.values(change)[0], s: r.slug });
+    const pages = [
+      await app.inject({ url: `/subscribe/${pending.sid}` }),
+      await post(app, `/subscribe/${pending.sid}/verify`, { code: pending.code === '000000' ? '111111' : '000000' }),
+      await app.inject({ url: `/subscribe/${active.sid}` }),
+      await app.inject({ url: `/unsubscribe/${token}` }),
+    ];
+    for (const p of pages) assert.doesNotMatch(p.body, new RegExp(CANARY), `${Object.keys(change)[0]}：${p.statusCode}`);
+    assert.match(pages[3].body, /确认退订/);
+  }
+  const ok = await post(app, `/subscribe/${pending.sid}/verify`, { code: pending.code });
+  assert.equal(ok.statusCode, 200);
+  assert.doesNotMatch(ok.body, new RegExp(CANARY), '成功页同样不暴露');
+  assert.equal((await post(app, `/unsubscribe/${token}`, {})).statusCode, 200);
+  assert.equal(subs.getByPublicId(active.sid), null, '报告不可见时凭令牌仍可退订');
+});
+
+test('审查 P2：在途重发遇到退订，不会以原标识复活记录；重新订阅生成新标识，旧令牌始终失效', async () => {
+  const { app, db, m, subs } = await makeApp();
+  const r = await publish(app, 'v1.0');
+  const a = await subscribed(app, m, r.slug, 'revive@example.com');
+  const oldToken = subs.unsubToken(subs.getByPublicId(a.sid));
+  db.run("UPDATE report_subscriptions SET verify_sent_at = '2000-01-01T00:00:00.000Z'");
+  const hold = holdNextSend(m);
+  const resend = post(app, `/subscribe/${a.sid}/resend`, {});
+  await hold.inside;
+  assert.equal(subs.unsubscribe(oldToken), true);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_subscriptions').n, 0);
+  hold.release();
+  const res = await resend;
+  assert.equal(res.statusCode, 409);
+  assert.match(res.body, /订阅申请已失效/);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_subscriptions').n, 0, '旧请求没有复活记录');
+  assert.equal(subs.getByPublicId(a.sid), null);
+
+  db.run('DELETE FROM sub_mail_log');
+  const again = await subscribed(app, m, r.slug, 'revive@example.com');
+  assert.notEqual(again.sid, a.sid, '重新订阅生成新标识');
+  assert.equal(subs.findByToken(oldToken), null);
+  assert.equal(subs.unsubscribe(oldToken), false);
+  assert.equal(subs.getByPublicId(again.sid).status, 'active', '旧令牌删不掉新的有效订阅');
+});
+
+test('审查 P2：同报告同邮箱并发发码只发一封，另一请求不覆盖有效验证码（首次申请与重发）', async () => {
+  const { app, db, m } = await makeApp();
+  const r = await publish(app, 'v1.0');
+  // 首次申请：两个相同请求并发
+  let hold = holdNextSend(m);
+  const first = post(app, `/r/${r.slug}/subscribe`, { email: 'dup@example.com' });
+  await hold.inside;
+  const second = await post(app, `/r/${r.slug}/subscribe`, { email: 'dup@example.com' });
+  hold.release();
+  assert.equal((await first).statusCode, 303);
+  assert.equal(second.statusCode, 429);
+  assert.match(second.body, /验证码正在发送/);
+  assert.equal(m.sent.length, 1);
+  const sid = (await first).headers.location.split('/')[2];
+  const code = fromMail(m.sent[0], /验证码：(\d{6})/);
+
+  // 重发：已过 60 秒间隔、每小时额度充足时，两个重发并发也只发一封
+  db.run("UPDATE report_subscriptions SET verify_sent_at = '2000-01-01T00:00:00.000Z'");
+  db.run('DELETE FROM sub_mail_log');
+  hold = holdNextSend(m);
+  const r1 = post(app, `/subscribe/${sid}/resend`, {});
+  await hold.inside;
+  const r2 = await post(app, `/subscribe/${sid}/resend`, {});
+  hold.release();
+  assert.equal((await r1).statusCode, 303);
+  assert.equal(r2.statusCode, 429);
+  assert.equal(m.sent.length, 2);
+  const newest = fromMail(m.sent[1], /验证码：(\d{6})/);
+  if (newest !== code) assert.equal((await post(app, `/subscribe/${sid}/verify`, { code })).statusCode, 400, '旧验证码已被最新一封替换');
+  assert.equal((await post(app, `/subscribe/${sid}/verify`, { code: newest })).statusCode, 200, '最后发出的验证码有效');
+
+  // 发送失败后释放占用，可立即再次申请
+  m.fail = true;
+  assert.equal((await post(app, `/r/${r.slug}/subscribe`, { email: 'dup2@example.com' })).statusCode, 502);
+  m.fail = false;
+  assert.equal((await post(app, `/r/${r.slug}/subscribe`, { email: 'dup2@example.com' })).statusCode, 303);
+});
+
+test('审查 P2：激活时复核有效订阅上限，49 条有效订阅后两个待验证申请只能激活一个', async () => {
+  const { app, db, m } = await makeApp();
+  const t = new Date().toISOString();
+  for (let i = 0; i < 49; i++) {
+    const rid = Number(db.run(`INSERT INTO reports(slug, source_key, title, status, visibility, created_at, updated_at)
+      VALUES(:s, :s, 'x', 'published', 'public', :t, :t)`, { s: `cap-${i}`, t }).lastInsertRowid);
+    db.run(`INSERT INTO report_subscriptions(public_id, report_id, email, status, created_at) VALUES(:p, :rid, 'cap@example.com', 'active', :t)`, { p: `c${i}`, rid, t });
+  }
+  const ra = await publish(app, 'v1.0');
+  const rb = (await api(app, 'POST', '/api/v1/publish', { filename: '另一份报告-v1.0.md', content: DOC('v1.0', '另一份') })).json();
+  const a = await subscribe(app, m, ra.slug, 'cap@example.com');
+  const b = await subscribe(app, m, rb.slug, 'cap@example.com');
+  assert.equal((await post(app, `/subscribe/${a.sid}/verify`, { code: a.code })).statusCode, 200);
+  const second = await post(app, `/subscribe/${b.sid}/verify`, { code: b.code });
+  assert.equal(second.statusCode, 429);
+  assert.match(second.body, /最多订阅 50 篇/);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM report_subscriptions WHERE email = 'cap@example.com' AND status = 'active'").n, 50);
+  assert.equal(db.get('SELECT status FROM report_subscriptions WHERE public_id = :p', { p: b.sid }).status, 'pending');
+});

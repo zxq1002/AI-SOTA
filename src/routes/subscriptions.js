@@ -58,7 +58,11 @@ export function createSubscriptionRoutes(d) {
     // 公开订阅未开放时只接受管理员（上线验收）；其他人按页面不存在处理
     const gateOpen = (req) => available && (subs.isOpen() || !!req.admin);
 
-    // 发送验证码：先占用额度再发送，发送成功后才写库
+    // 同一（报告, 邮箱）正在发送验证码的请求：准备、发送、提交期间占用，结束（含发送失败）后释放。
+    // 准备与占用之间没有 await，第二个同键请求在占用检查处即被拒绝，不会再发一封或覆盖有效验证码
+    const sendingKeys = new Set();
+
+    // 发送验证码：校验、占用同键与额度后发送，发送成功后才写库
     async function sendCode(req, reply, report, email) {
       let prep;
       try {
@@ -67,12 +71,21 @@ export function createSubscriptionRoutes(d) {
         if (!(e instanceof UserError)) throw e;
         return { error: [e.message, e.status] };
       }
-      const res = await sender.send({ kind: 'verify', email: prep.email, msg: subscribeVerifyMail({ reportTitle: report.title, code: prep.code }) });
-      if (!res.ok) {
-        if (res.reason === 'smtp') log.error(res.error, '订阅验证邮件发送失败');
-        return { error: SEND_FAIL[res.reason] };
+      const k = `${prep.reportId}:${prep.email}`;
+      if (sendingKeys.has(k)) return { error: ['验证码正在发送，请稍后查收邮件。', 429] };
+      sendingKeys.add(k);
+      try {
+        const res = await sender.send({ kind: 'verify', email: prep.email, msg: subscribeVerifyMail({ reportTitle: report.title, code: prep.code }) });
+        if (!res.ok) {
+          if (res.reason === 'smtp') log.error(res.error, '订阅验证邮件发送失败');
+          return { error: SEND_FAIL[res.reason] };
+        }
+        const sub = subs.commitVerify(prep, req.ip);
+        // 发送期间原记录已被退订或删除：不复活旧标识，请读者重新订阅（会生成新标识）
+        return sub ? { sub } : { error: ['订阅申请已失效，请回到报告页重新订阅。', 409] };
+      } finally {
+        sendingKeys.delete(k);
       }
-      return { sub: subs.commitVerify(prep, req.ip) };
     }
 
     app.post('/r/:slug/subscribe', async (req, reply) => {
@@ -91,11 +104,14 @@ export function createSubscriptionRoutes(d) {
       return reply.redirect(`/subscribe/${encodeURIComponent(r.sub.public_id)}`, 303);
     });
 
+    // sid 只用于订阅校验，不授予读取报告当前元数据的权限：报告不再可见时页面只显示通用说明（report 为 null），
+    // raw 仅供重发时校验报告状态，不进入页面
     function loadSub(req) {
       const sub = subs.getByPublicId(req.params.sid);
-      const report = sub ? store.getReport(sub.report_id) : null;
-      return sub && report ? { sub, report } : null;
+      const raw = sub ? store.getReport(sub.report_id) : null;
+      return sub && raw ? { sub, report: isSubscribable(raw) ? raw : null, raw } : null;
     }
+    const view = (x) => ({ sub: x.sub, report: x.report });
 
     app.get('/subscribe/:sid', async (req, reply) => {
       const x = loadSub(req);
@@ -106,14 +122,14 @@ export function createSubscriptionRoutes(d) {
           ? result(req, reply, '订阅已生效', '报告发布新版本时会邮件通知你。', 200, x.report)
           : result(req, reply, '验证码已失效', '请回到报告页重新订阅。', 410, x.report);
       }
-      return sendHtml(reply, sv.subscribeVerifyPage({ ...x, notice: req.query.sent ? '已重新发送验证码。' : null, ...page(req) }));
+      return sendHtml(reply, sv.subscribeVerifyPage({ ...view(x), notice: req.query.sent ? '已重新发送验证码。' : null, ...page(req) }));
     });
 
     app.post('/subscribe/:sid/verify', async (req, reply) => {
       const x = loadSub(req);
       if (!x) return notFound(reply, req);
       noStore(reply);
-      const again = (error, status) => sendHtml(reply, sv.subscribeVerifyPage({ ...x, error, ...page(req) }), status);
+      const again = (error, status) => sendHtml(reply, sv.subscribeVerifyPage({ ...view(x), error, ...page(req) }), status);
       if (!sameOrigin(req)) return again('来源校验失败，请刷新页面后重试。', 403);
       const key = clientKey(req.ip);
       if (verifyLimiter.blocked(key)) return again('尝试次数过多，请稍后再试。', 429);
@@ -124,19 +140,19 @@ export function createSubscriptionRoutes(d) {
         if (e.status === 400) verifyLimiter.fail(key);
         return again(e.message, e.status);
       }
-      return result(req, reply, '订阅成功', `报告《${x.report.title}》发布新版本时会邮件通知你；每封通知都附退订链接。`, 200, x.report);
+      return result(req, reply, '订阅成功', `${x.report ? `报告《${x.report.title}》` : '该报告'}发布新版本时会邮件通知你；每封通知都附退订链接。`, 200, x.report);
     });
 
     app.post('/subscribe/:sid/resend', async (req, reply) => {
       const x = loadSub(req);
       if (!x || !gateOpen(req)) return notFound(reply, req);
       noStore(reply);
-      const again = (error, status) => sendHtml(reply, sv.subscribeVerifyPage({ ...x, error, ...page(req) }), status);
+      const again = (error, status) => sendHtml(reply, sv.subscribeVerifyPage({ ...view(x), error, ...page(req) }), status);
       if (!sameOrigin(req)) return again('来源校验失败，请刷新页面后重试。', 403);
       const key = clientKey(req.ip);
       if (subscribeLimiter.blocked(key)) return again('发送尝试过于频繁，请一小时后再试。', 429);
       subscribeLimiter.fail(key);
-      const r = await sendCode(req, reply, x.report, x.sub.email);
+      const r = await sendCode(req, reply, x.raw, x.sub.email);
       if (r.error) return again(r.error[0], r.error[1]);
       return reply.redirect(`/subscribe/${encodeURIComponent(r.sub.public_id)}?sent=1`, 303);
     });

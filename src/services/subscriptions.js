@@ -49,7 +49,9 @@ export function createSubscriptionStore(db, { audit }) {
 
   /**
    * 准备发送验证码：校验后返回待提交的参数，邮件发送成功后再调用 commitVerify 写库。
-   * 新邮箱与已订阅邮箱走同一流程、得到同样的结果，不暴露订阅关系
+   * 新邮箱与已订阅邮箱走同一流程、得到同样的结果，不暴露订阅关系。
+   * 返回值记下准备时的记录身份（id 与 public_id），提交时据此判断记录是否已被删除；
+   * 同一（报告, 邮箱）的“准备—发送—提交”须由调用方串行化（见路由中的在途占用）
    */
   function prepareVerify(report, rawEmail) {
     if (!isSubscribable(report)) throw new UserError('该报告暂不支持订阅', 404);
@@ -65,40 +67,58 @@ export function createSubscriptionStore(db, { audit }) {
       if (gap < SUB_RESEND_GAP_SEC) throw new UserError(`请 ${Math.ceil(SUB_RESEND_GAP_SEC - gap)} 秒后再重新发送`, 429);
       if (existing.verify_sends >= VERIFY_MAX_SENDS && existing.verify_sent_at > ago(86400000)) throw tooFrequent();
     }
-    const code = newVerifyCode();
-    return { reportId: report.id, email, code, publicId: existing ? existing.public_id : randomBytes(9).toString('base64url') };
+    return {
+      reportId: report.id, email, code: newVerifyCode(),
+      existingId: existing ? existing.id : null, publicId: existing ? existing.public_id : randomBytes(9).toString('base64url'),
+    };
   }
 
-  /** 验证邮件发送成功后写入：新建待校验记录，或只刷新已有记录的验证码（已生效的订阅保持生效） */
+  /**
+   * 验证邮件发送成功后写入：新建待校验记录，或只刷新已有记录的验证码（已生效的订阅保持生效）。
+   * 已有记录按准备时的 id 与 public_id 条件更新：发送期间该记录被退订或删除时不写入、返回 null，
+   * 旧请求不会以原标识复活记录（原退订令牌因此始终失效）；新记录用新标识插入，键已被占用时同样返回 null
+   */
   function commitVerify(prep, ip) {
     const t = now();
-    db.run(`INSERT INTO report_subscriptions(public_id, report_id, email, status, verify_code_hash, verify_expires_at,
+    const h = codeHash(prep.reportId, prep.email, prep.code);
+    const exp = new Date(Date.now() + SUB_VERIFY_TTL_MIN * 60000).toISOString();
+    if (prep.existingId) {
+      const changed = Number(db.run(`UPDATE report_subscriptions SET verify_code_hash = :h, verify_expires_at = :exp,
+          verify_attempts = 0, verify_sent_at = :t,
+          verify_sends = CASE WHEN verify_sent_at IS NULL OR verify_sent_at < :dayAgo THEN 1 ELSE verify_sends + 1 END
+        WHERE id = :id AND public_id = :pid`, { h, exp, t, dayAgo: ago(86400000), id: prep.existingId, pid: prep.publicId }).changes);
+      return changed ? getByPublicId(prep.publicId) : null;
+    }
+    const inserted = Number(db.run(`INSERT INTO report_subscriptions(public_id, report_id, email, status, verify_code_hash, verify_expires_at,
         verify_attempts, verify_sends, verify_sent_at, submit_ip, created_at)
       VALUES(:pid, :rid, :email, 'pending', :h, :exp, 0, 1, :t, :ip, :t)
-      ON CONFLICT(report_id, email) DO UPDATE SET verify_code_hash = excluded.verify_code_hash,
-        verify_expires_at = excluded.verify_expires_at, verify_attempts = 0, verify_sent_at = excluded.verify_sent_at,
-        verify_sends = CASE WHEN verify_sent_at IS NULL OR verify_sent_at < :dayAgo THEN 1 ELSE verify_sends + 1 END`, {
-      pid: prep.publicId, rid: prep.reportId, email: prep.email, h: codeHash(prep.reportId, prep.email, prep.code),
-      exp: new Date(Date.now() + SUB_VERIFY_TTL_MIN * 60000).toISOString(), t, ip: ip || null, dayAgo: ago(86400000),
-    });
-    return db.get('SELECT * FROM report_subscriptions WHERE report_id = :rid AND email = :email', { rid: prep.reportId, email: prep.email });
+      ON CONFLICT(report_id, email) DO NOTHING`, {
+      pid: prep.publicId, rid: prep.reportId, email: prep.email, h, exp, t, ip: ip || null,
+    }).changes);
+    return inserted ? getByPublicId(prep.publicId) : null;
   }
 
-  /** 校验验证码；待校验记录通过后生效，since_seq 取报告当前最大版本序号（不改报告级 notified_seq） */
+  /**
+   * 校验验证码；待校验记录通过后生效，since_seq 取报告当前最大版本序号（不改报告级 notified_seq）。
+   * 事务只返回结果、不在事务内抛错：错误次数的累加须随事务提交，否则会被回滚；
+   * 激活前在同一事务内复核同一邮箱的有效订阅上限
+   */
   function verify(publicId, code) {
-    return db.tx(() => {
+    const res = db.tx(() => {
       const s = getByPublicId(publicId);
-      if (!s) throw new UserError('订阅申请不存在或已过期，请回到报告页重新订阅', 404);
-      if (!s.verify_code_hash) throw new UserError('验证码已失效，请重新发送', 410);
-      if (!s.verify_expires_at || s.verify_expires_at < now()) throw new UserError('验证码已过期，请重新发送', 410);
-      if (s.verify_attempts >= VERIFY_MAX_ATTEMPTS) throw new UserError('验证码错误次数过多，请重新发送', 429);
+      if (!s) return { error: ['订阅申请不存在或已过期，请回到报告页重新订阅', 404] };
+      if (!s.verify_code_hash) return { error: ['验证码已失效，请重新发送', 410] };
+      if (!s.verify_expires_at || s.verify_expires_at < now()) return { error: ['验证码已过期，请重新发送', 410] };
+      if (s.verify_attempts >= VERIFY_MAX_ATTEMPTS) return { error: ['验证码错误次数过多，请重新发送', 429] };
       if (!safeEqual(codeHash(s.report_id, s.email, code), s.verify_code_hash)) {
         db.run('UPDATE report_subscriptions SET verify_attempts = verify_attempts + 1 WHERE id = :id', { id: s.id });
         const left = VERIFY_MAX_ATTEMPTS - s.verify_attempts - 1;
-        throw new UserError(left > 0 ? `验证码不正确，还可以再试 ${left} 次` : '验证码错误次数过多，请重新发送', 400);
+        return { error: [left > 0 ? `验证码不正确，还可以再试 ${left} 次` : '验证码错误次数过多，请重新发送', 400] };
       }
       const t = now();
       if (s.status === 'pending') {
+        const n = db.get("SELECT COUNT(*) AS n FROM report_subscriptions WHERE email = :email AND status = 'active'", { email: s.email }).n;
+        if (n >= MAX_PER_EMAIL) return { error: [`同一邮箱最多订阅 ${MAX_PER_EMAIL} 篇报告`, 429] };
         db.run(`UPDATE report_subscriptions SET status = 'active', since_seq = :seq, activated_at = :t,
           verify_code_hash = NULL, verify_expires_at = NULL, verify_attempts = 0, verify_sends = 0 WHERE id = :id`,
         { seq: maxSeq(s.report_id), t, id: s.id });
@@ -108,8 +128,10 @@ export function createSubscriptionStore(db, { audit }) {
         db.run(`UPDATE report_subscriptions SET verify_code_hash = NULL, verify_expires_at = NULL, verify_attempts = 0, verify_sends = 0
           WHERE id = :id`, { id: s.id });
       }
-      return getByPublicId(s.public_id);
+      return { sub: getByPublicId(s.public_id) };
     });
+    if (res.error) throw new UserError(res.error[0], res.error[1]);
+    return res.sub;
   }
 
   // ---------- 退订 ----------
@@ -125,8 +147,9 @@ export function createSubscriptionStore(db, { audit }) {
     if (!safeEqual(v.slice(i + 1), sign(`unsub:${pid}`))) return null;
     const s = getByPublicId(pid);
     if (!s) return null;
-    const r = db.get('SELECT slug, title FROM reports WHERE id = :id', { id: s.report_id });
-    return { ...s, report_slug: r?.slug || '', report_title: r?.title || '' };
+    const r = db.get('SELECT slug, title, status, visibility, current_version_id FROM reports WHERE id = :id', { id: s.report_id });
+    // 令牌只用于退订，不授予读取报告当前元数据的权限：报告不可见时不提供标题
+    return { ...s, report_slug: r?.slug || '', report_title: isSubscribable(r) ? r.title : '' };
   }
 
   /** 退订：物理删除订阅记录，待发通知随外键级联删除；无效令牌返回 false */
