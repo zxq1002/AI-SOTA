@@ -159,13 +159,30 @@ function publicFailure(error) {
 const clip = (value, max = 80) => typeof value === 'string' ? value.slice(0, max) : value === undefined || value === null ? undefined : `<${Array.isArray(value) ? 'array' : typeof value}>`;
 const keysOf = value => object(value) ? Object.keys(value).slice(0, 30).map(key => key.slice(0, 60)) : undefined;
 const kindOf = value => value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+// 认证方案名只按白名单记录：没有方案名、直接写令牌的头，第一段就是令牌本身，不能原样记录。
+const AUTH_SCHEMES = new Map(['Bearer', 'Basic', 'Digest', 'DPoP', 'Token', 'ApiKey'].map(name => [name.toLowerCase(), name]));
+// 格式不合规的 Authorization 只记录方案名与问题类型，不记录头的值。
+function authorizationShape(header) {
+  if (typeof header !== 'string' || !header.trim()) return { authScheme: undefined, authIssue: 'empty' };
+  const parts = header.trim().split(/\s+/);
+  const authScheme = AUTH_SCHEMES.get(parts[0].toLowerCase()) || 'other';
+  const authIssue = authScheme !== 'Bearer' ? 'unsupported_scheme'
+    : parts.length === 1 ? 'missing_token'
+    : parts.length > 2 ? 'extra_parts'
+    : parts[1].length > 1024 ? 'too_long'
+    : !/^[A-Za-z0-9._~-]+$/.test(parts[1]) ? 'invalid_characters'
+    : header !== `${parts[0]} ${parts[1]}` ? 'irregular_whitespace' : 'unrecognized';
+  return { authScheme, authIssue };
+}
 function rejectionFields(req, { status, code, message, rpcCode }) {
   const mcp = req.routeOptions?.url === MCP_PATH;
   const identity = req.briefingIdentity;
+  const malformed = !identity && !req.briefingTokenPresented && req.headers.authorization !== undefined;
   const fields = {
     // 本站错误消息是固定模板；SDK 的校验消息只含字段路径与期望类型，压成一行后截断
     endpoint: req.routeOptions?.url || MCP_PATH, status, code: clip(code, 60), message: clip(typeof message === 'string' ? message.replace(/\s+/g, ' ') : message, 200), rpcCode,
-    credential: identity ? identity.kind || identity.type || 'fixed' : req.briefingTokenPresented ? 'rejected' : 'none',
+    credential: identity ? identity.kind || identity.type || 'fixed' : req.briefingTokenPresented ? 'rejected' : malformed ? 'malformed' : 'none',
+    ...(malformed ? authorizationShape(req.headers.authorization) : {}),
     channel: clip(identity?.channelKey ?? identity?.channel_key, 60),
     userAgent: clip(req.headers['user-agent'], 160), contentType: clip(req.headers['content-type'], 100),
   };
@@ -226,8 +243,9 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
   // 诊断日志自身有全局上限，避免异常流量刷屏。
   const diagnosticBudget = createThrottle({ max: 120, maxKeys: 1 });
   function logRejection(req, value) {
-    // 未出示凭据的 401 是 OAuth 发现流程的正常第一步，不记录。
-    if (value.status === 401 && !req.briefingTokenPresented) return;
+    // 完全不带 Authorization 头的 401 是 OAuth 发现流程的正常第一步，不记录；
+    // 带了头但格式不合规（如重复 Bearer 前缀、非法字符、其他认证方案）属于客户端配置错误，照常记录。
+    if (value.status === 401 && req.headers.authorization === undefined) return;
     if (!diagnosticBudget('*')) return;
     log?.warn?.({ briefingRejected: rejectionFields(req, value) }, 'Briefing request rejected');
   }

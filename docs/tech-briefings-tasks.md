@@ -345,9 +345,10 @@ ChatGPT 授权打通后，提交工具要求 `feed_id`，但智能体只能从�
 
 修改：
 
-- `sendError` 对 4xx 调用 `logRejection`，`sdkRequest` 对 SDK 返回的 4xx 或 JSON-RPC 错误回复同样记录（`sdk_rejected`）；字段由 `rejectionFields` 按白名单生成，只含请求形状，不含参数值、正文、令牌与查询串；未出示凭据的 401 跳过；全局每分钟 120 条。
+- `sendError` 对 4xx 调用 `logRejection`，`sdkRequest` 对 SDK 返回的 4xx 或 JSON-RPC 错误回复同样记录（`sdk_rejected`）；字段由 `rejectionFields` 按白名单生成，只含请求形状，不含参数值、正文、令牌与查询串；只跳过完全不带 Authorization 头的 401，带了头但格式不合规的记为 `malformed`，由 `authorizationShape` 给出白名单方案名与问题类型；全局每分钟 120 条。
 - `checkProtocol`：initialize 不带版本请求头且请求的版本不是 2025-11-25 时按旧版处理，SDK 的 `_oninitialize` 在旧版版本中协商，回复 2025-11-25；`_meta` 中的版本与请求版本一致即可。带了版本请求头时不协商。
 - `list_authorized_feeds` 的 `arguments: null` 从交给 SDK 的正文中删除后按省略处理；2025-11-25 下其他 `notifications/*` 直接 202，不交给 SDK；`ping` 交给 SDK 返回空结果。2026-07-28 的处理不变。
-- 测试：四种请求版本的协商、`_meta` 一致、带请求头不协商、握手后不受支持的版本仍拒绝；空参数的放宽范围；三种通知 202、带 id 的非通知方法仍 400、2026-07-28 通知仍 400；ping；拒绝日志的字段、不含参数值／令牌／系列 ID、SDK 拒绝记录、401 记录条件、成功请求不记录。
+- 测试：四种请求版本的协商、`_meta` 一致、带请求头不协商、握手后不受支持的版本仍拒绝；空参数的放宽范围；三种通知 202、带 id 的非通知方法仍 400、2026-07-28 通知仍 400；ping；拒绝日志的字段、不含参数值／令牌／系列 ID、SDK 拒绝记录、401 记录条件、成功请求不记录；格式不合规的 Authorization（重复前缀、非法字符、缺令牌、Basic、无方案名）在 MCP 与 HTTP 两条路径均有记录且不含头的值。
+- PR #36 审查修复（1 项 P2）：日志原以 `briefingTokenPresented`（Authorization 完整符合 Bearer 语法）判断是否出示凭据，格式错误的头被当作未出示、401 不记录，丢失重复前缀等客户端配置错误的诊断。改为按头是否存在判断；认证校验本身不变。
 
 待验证：部署后让 Gemini 重推一次。若仍失败，按 `Briefing request rejected` 日志中的 `code`、`rpcMethod`、`paramKeys`、`protocolHeader` 等字段继续处理。

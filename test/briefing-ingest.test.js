@@ -245,7 +245,7 @@ test('Rejected MCP requests log their shape for diagnosis without values or cred
   assert.equal(f.warnings[1][0].briefingRejected.rpcMethod, 'initialize');
   assert.deepEqual(f.warnings[1][0].briefingRejected.client, { name: 'test-client', version: '1' });
   assert.doesNotMatch(f.warnings[1][0].briefingRejected.message, /\n/);
-  // 未出示凭据的 401 属于 OAuth 发现流程，不记录；出示了无效凭据才记录
+  // 完全不带 Authorization 头的 401 属于 OAuth 发现流程，不记录；出示了无效凭据才记录
   assert.equal((await f.rpc('tools/list', {}, { headers: { authorization: undefined } })).statusCode, 401);
   assert.equal(f.warnings.length, 2);
   assert.equal((await f.rpc('tools/list', {}, { headers: { authorization: 'Bearer bsa_invalid' } })).statusCode, 401);
@@ -254,6 +254,40 @@ test('Rejected MCP requests log their shape for diagnosis without values or cred
   // 成功请求不记录
   assert.equal((await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: {} })).statusCode, 200);
   assert.equal(f.warnings.length, 3);
+});
+
+test('Malformed Authorization headers are logged as client configuration errors without their values', async t => {
+  const f = await fixture(t);
+  const marker = 'MARKER-credential-value';
+  const cases = [
+    [`Bearer Bearer ${marker}`, 'Bearer', 'extra_parts'],
+    [`Bearer ${marker}+x`, 'Bearer', 'invalid_characters'],
+    ['Bearer', 'Bearer', 'missing_token'],
+    [`Basic ${marker}`, 'Basic', 'unsupported_scheme'],
+    // 没有方案名、直接写令牌时，第一段就是令牌，只能记为 other
+    [marker, 'other', 'unsupported_scheme'],
+  ];
+  for (const [authorization, authScheme, authIssue] of cases) {
+    const before = f.warnings.length;
+    const response = await f.rpc('tools/list', {}, { headers: { authorization } });
+    assert.equal(response.statusCode, 401, authorization);
+    assert.equal(f.warnings.length, before + 1, authorization);
+    const fields = f.warnings.at(-1)[0].briefingRejected;
+    assert.equal(fields.credential, 'malformed');
+    assert.equal(fields.authScheme, authScheme, authorization);
+    assert.equal(fields.authIssue, authIssue, authorization);
+  }
+  // HTTP 推送接口同样记录
+  const http = await f.post(f.payload(), { authorization: `Bearer Bearer ${marker}` });
+  assert.equal(http.statusCode, 401);
+  assert.equal(f.warnings.at(-1)[0].briefingRejected.endpoint, HTTP);
+  assert.equal(f.warnings.at(-1)[0].briefingRejected.authIssue, 'extra_parts');
+  const count = f.warnings.length;
+  assert.equal((await f.app.inject({ method: 'POST', url: HTTP, headers: secureHeaders, payload: f.payload() })).statusCode, 401);
+  assert.equal(f.warnings.length, count, 'HTTP 不带头的 401 不记录');
+  // 认证校验本身不放宽，日志不含头的值
+  assert.ok(!JSON.stringify(f.warnings).includes(marker));
+  assert.ok(!JSON.stringify(f.warnings).includes(f.token.token));
 });
 
 test('MCP 2026-07-28 discovery, list and calls carry complete results and only three appropriately annotated tools', async t => {
