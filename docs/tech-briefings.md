@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.28.1 · 更新日期 2026-10-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.28.2 · 更新日期 2026-10-24 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。推送来源、系列、归属日、标题、生成／接收／上架时间、正文及新闻引用分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。筛选栏常用条件（关键词、来源、系列）一行排开，日期范围与标签在“更多条件”中，默认折叠、已设置时展开。
 
@@ -85,6 +85,8 @@ TOTP 是验证器应用每 30 秒更新的 6 位验证码，在后台「设置 �
 
 注册、授权、令牌和吊销端点拒绝请求时，应用日志写入一条 `Briefing OAuth request rejected` 警告，包含状态码、错误代码与原因、端点、来源头（Origin）、内容类型、User-Agent、客户端认证方式（仅方案名，如 Basic）、请求字段名，以及回调地址、认证方式、授权类型、scope、resource 等白名单参数；不记录密钥、授权码、令牌、state 或 PKCE 参数，日志每分钟最多 120 条。连接器添加失败时，用 `./deploy/deploy.sh logs` 查看该条日志定位原因；注册成功则记入后台操作记录 `briefing.oauth.client.register`，含认证方式与回调地址。
 
+MCP 与 HTTP 推送接口拒绝请求（4xx）时，应用日志写入一条 `Briefing request rejected` 警告。多数客户端只显示 HTTP 状态码（如 Gemini 报“400 Bad Request”），看不到 JSON-RPC 错误内容，据此日志定位：状态码、错误代码与消息、JSON-RPC 错误码、端点、凭据类型（oauth、fixed；rejected 表示令牌格式正确但无效；malformed 表示 Authorization 头格式不合规；unchecked 表示在 Host、HTTPS、Origin 等前置检查就被拒、尚未检查凭据；none 表示未带头）与来源键、User-Agent、内容类型；MCP 请求另记 Accept、协议版本请求头、`Mcp-Method` 请求头、是否带 `Mcp-Name`／`Mcp-Session-Id`、JSON-RPC 方法与 id 类型、params 与 `_meta` 的字段名、initialize 请求的协议版本、客户端名称与版本、工具名、arguments 的类型与字段名。不记录参数值、正文、令牌或查询串。SDK 自己拒绝的请求（HTTP 4xx 或 JSON-RPC 错误回复）同样记录，错误代码为 `sdk_rejected`。完全不带 Authorization 头的 401 是 OAuth 发现流程的正常第一步，不记录；带了头但格式不合规时凭据类型记为 malformed，另记认证方案名（只认 Bearer、Basic 等常见方案，其他记为 other）与问题类型（如重复前缀 `extra_parts`、非法字符 `invalid_characters`、不支持的方案 `unsupported_scheme`），不记录头的值。日志每分钟最多 120 条。
+
 刷新时可省略 scope 使用原授权范围，也可请求其子集；越界或无效范围返回 invalid_scope，不消费 refresh。缩小后的业务权限持久化在新 access token 上，MCP 准入及最终写入分别按令牌范围校验。缩小不改写原授权，也不撤销旧 access token；新 refresh 保留原始授权范围，后续省略 scope 仍可得到原范围，因此需要持续只读时应申请只读授权。
 
 CIMD 尚未实现；后台没有直接创建预注册 client_id 的入口，但可将 DCR 获得的 ID 手工配置到支持静态 ID 的客户端。浏览器跨域直连（CORS）、HTTP localhost 回调、client_secret_post 及其他客户端认证方法暂不支持。网页端智能体若由云端后端发请求，通常不需要浏览器 CORS；仅浏览器直接请求的客户端暂不能连接。不宣称所有平台连接器均已兼容，也不主动抓取客户端元数据或回调地址。授权码 S256、60 秒、单次且持久化；access 最长一小时，refresh 每次轮换，闲置 30 天、首次授权起绝对 90 天。旧 refresh 重放吊销授权链，可能需要重新授权；不会无限复用旧 token 来掩盖故障。
@@ -95,7 +97,9 @@ CIMD 尚未实现；后台没有直接创建预注册 client_id 的入口，但�
 
 ## 4. 协议与当前验收状态
 
-同一个 MCP 地址提供 2025-11-25 的 initialize／通知及 2026-07-28 的 discover／list／call 适配，采用无状态 JSON，不创建会话或 SSE。订阅 listen 明确立即返回方法不支持，GET／DELETE 立即 405。正式部署对外必须 HTTPS，Host 来自 PUBLIC_URL 或明确 `BRIEFINGS_ALLOWED_HOSTS`；带 Origin 的请求必须通过源校验。
+同一个 MCP 地址提供 2025-11-25 的 initialize／通知及 2026-07-28 的 discover／list／call 适配，采用无状态 JSON，不创建会话或 SSE。订阅 listen 明确立即返回方法不支持，GET／DELETE 立即 405。
+
+2025-11-25 的兼容处理：initialize 不带版本请求头、请求的版本不是 2025-11-25（如 2025-06-18 或更新的版本）时，按规范回复本站支持的 2025-11-25，由客户端决定是否继续，不返回 400；握手之后的请求仍须带受支持的 `MCP-Protocol-Version` 请求头。`list_authorized_feeds` 的 `arguments` 可省略、为空对象或为 null；需要参数的工具传 null 仍是无效调用。`notifications/initialized` 之外的通知（如取消、进度）返回 202 并忽略；`ping` 返回空结果。工具调用参数只接受 `name`、`arguments`、`_meta`，其他字段（如本站未声明支持的 `task`）返回 400。正式部署对外必须 HTTPS，Host 来自 PUBLIC_URL 或明确 `BRIEFINGS_ALLOWED_HOSTS`；带 Origin 的请求必须通过源校验。
 
 已锁定官方 `@modelcontextprotocol/server` 2.3.1（含 core 2.3.1）。新版使用 `createMcpHandler` 的 JSON 模式，旧版显式配置无状态 `WebStandardStreamableHTTPServerTransport` 的 JSON 模式，避免 SDK 默认旧版回退开启 SSE。Fastify 在 SDK 调用前执行认证、限额和正文解析，SDK 的 Web Response 经 Fastify 正常发送，保留全局安全头；两个版本共用同一工具工厂。新版 discovery 只列现代协议版本，旧版通过 initialize 协商。官方 SDK 双版本测试已通过，真实平台排程尚未验收。
 
