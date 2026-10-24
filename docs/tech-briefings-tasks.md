@@ -352,4 +352,4 @@ ChatGPT 授权打通后，提交工具要求 `feed_id`，但智能体只能从�
 - PR #36 审查修复（1 项 P2）：日志原以 `briefingTokenPresented`（Authorization 完整符合 Bearer 语法）判断是否出示凭据，格式错误的头被当作未出示、401 不记录，丢失重复前缀等客户端配置错误的诊断。改为按头是否存在判断；认证校验本身不变。
 - PR #36 复审修复（1 项 P3）：`briefingTokenPresented` 在 Host、HTTPS、查询串、Origin 前置检查之后才设置，前置检查失败时为 undefined，上一修复用 `!briefingTokenPresented` 把格式正确的 Bearer 头误标为 `malformed`（`authIssue: unrecognized`）。改为仅在其严格为 false 时标 `malformed`，尚未检查时记为 `unchecked`、不记方案与问题类型；新增 MCP 与 HTTP 前置拒绝路径的分类测试。
 
-待验证：部署后让 Gemini 重推一次。若仍失败，按 `Briefing request rejected` 日志中的 `code`、`rpcMethod`、`paramKeys`、`protocolHeader` 等字段继续处理。
+验证：2026-10-24 部署 v1.28.2 后 Gemini 重推成功，当期简报自动上架、识别 5 条。成功请求不写拒绝日志，无法区分是版本协商、`arguments: null` 还是通知处理解决了此次 400；以后再被拒时，按 `Briefing request rejected` 日志中的 `code`、`rpcMethod`、`paramKeys`、`protocolHeader` 等字段定位。
