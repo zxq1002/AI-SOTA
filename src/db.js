@@ -391,6 +391,12 @@ export const MIGRATIONS = [
   CREATE INDEX idx_sub_mail_log_at ON sub_mail_log(sent_at);
   CREATE INDEX idx_sub_mail_log_email ON sub_mail_log(email_key, sent_at);
   `,
+  // v18：报告短链接 /s/<短码>。短码随机生成（lib/short-code.js），存量报告由应用启动时补齐；
+  // 唯一索引允许多个 NULL，补齐前的空值互不冲突
+  `
+  ALTER TABLE reports ADD COLUMN short_code TEXT;
+  CREATE UNIQUE INDEX idx_reports_short_code ON reports(short_code);
+  `,
 ];
 
 export function openDb(path) {

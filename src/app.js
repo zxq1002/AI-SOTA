@@ -542,6 +542,16 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return sendHtml(reply, pub.groupPage({ group, members, primaryId: members.length ? store.pickPrimary(group, members).id : null, isAdmin: !!req.admin, assetVer }));
   });
 
+  // 短链接：302 跳到报告的规范地址，访问控制（私密口令等）仍由 /r/:slug 处理。
+  // 不用 301 且不缓存：修改链接标识后，已分享的短链接跳到新地址。
+  // 未上架、已下架的报告对读者直接 404，不经跳转地址暴露链接标识
+  app.get('/s/:code', async (req, reply) => {
+    const report = store.getReportByShortCode(req.params.code);
+    if (!report || !report.current_version_id || (report.status !== 'published' && !req.admin)) return notFound(reply, req);
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.redirect(`/r/${encodeURIComponent(report.slug)}`, 302);
+  });
+
   app.get('/r/:slug', async (req, reply) => {
     const r = resolveReport(req, reply);
     if (r.handled) return reply;
@@ -1235,6 +1245,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
           currentSourceSha: r.cur_source_sha256,
           sourceShas: db.all('SELECT source_sha256 AS s FROM versions WHERE report_id = :id AND source_sha256 IS NOT NULL', { id: r.id }).map((x) => x.s),
           url: `${baseUrl(req)}/r/${encodeURIComponent(r.slug)}`,
+          shortUrl: r.short_code ? `${baseUrl(req)}/s/${r.short_code}` : null,
         })),
       };
     });
@@ -1285,6 +1296,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         summary: s,
         hits: hitsBrief,
         url: `${baseUrl(req)}/r/${encodeURIComponent(res.report.slug)}`,
+        shortUrl: res.report.short_code ? `${baseUrl(req)}/s/${res.report.short_code}` : null,
         adminUrl: `${baseUrl(req)}/admin/reports/${res.report.id}`,
       };
     });

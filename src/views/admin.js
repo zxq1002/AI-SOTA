@@ -1,6 +1,6 @@
 // 后台页面
 import { html, raw, esc, day, dateTime } from '../lib/html.js';
-import { themeToggle, brand } from './layout.js';
+import { themeToggle, brand, siteRefs } from './layout.js';
 import { config } from '../config.js';
 import { STATUS_LABEL } from '../services/store.js';
 import { categories, catName } from '../lib/categories.js';
@@ -8,9 +8,13 @@ import { CAT_ICONS, catIcon } from './cat-icons.js';
 import { ACTION_LABEL } from '../lib/scanner.js';
 import { fmtWords } from './public.js';
 import { qrSvg } from '../lib/qr.js';
+import { shortPath } from '../lib/short-code.js';
 import { PUSH_CHANNELS } from '../lib/pushplus.js';
 import { TOPIC_STATUS } from '../services/topics.js';
 import { BUILTIN_PREFIX_TERMS, BUILTIN_EXACT_TERMS, FRONT_TABLE } from '../lib/doc-history.js';
+
+// 短链接完整地址：只用显式配置的 PUBLIC_URL，未配置时给出站内路径
+const shortUrl = (code) => `${siteRefs()?.origin || ''}${shortPath(code)}`;
 
 const NAV = [
   ['reports', '/admin', '报告'],
@@ -187,7 +191,7 @@ export function dashboardPage({ list, stats, filter, q, csrf, ...rest }) {
     <tbody>
     ${list.rows.map((r) => html`<tr>
       <td class="title-cell"><a href="/admin/reports/${r.id}">${r.title}</a>
-        <span class="sub">/r/${r.slug}${r.visibility === 'private' ? '（私密）' : ''}${r.pinned ? '（置顶）' : ''}</span></td>
+        <span class="sub">/r/${r.slug}${r.short_code ? ` · 短链接 /s/${r.short_code}` : ''}${r.visibility === 'private' ? '（私密）' : ''}${r.pinned ? '（置顶）' : ''}</span></td>
       <td>${statusBadge(r.status)}</td>
       <td class="nowrap">${catName(r.category)}</td>
       <td class="num">${r.cur_label || '—'}</td>
@@ -433,7 +437,8 @@ export function reportAdminPage({ report, review, versions, groups = [], group =
     <p class="desc">修改标题、摘要和访问方式。上传新版本时，标题和摘要会按新正文刷新。</p>
     <div class="grid-2">
       <div class="field"><label for="title">标题</label><input id="title" name="title" value="${report.title}" required maxlength="200"></div>
-      <div class="field"><label for="slug">链接标识</label><input id="slug" name="slug" value="${report.slug}" maxlength="80"><span class="hint">修改后旧链接失效。</span></div>
+      <div class="field"><label for="slug">链接标识</label><input id="slug" name="slug" value="${report.slug}" maxlength="80"><span class="hint">修改后旧链接失效，短链接不受影响。</span></div>
+      ${report.short_code ? html`<div class="field"><label for="short-url">短链接</label><input id="short-url" value="${shortUrl(report.short_code)}" readonly><span class="hint">固定不变，始终跳到报告当前地址；报告未上架时读者打开显示“页面不存在”。</span></div>` : ''}
       <div class="field"><label for="category">分类</label>
         <select id="category" name="category">${categories().map((c) => html`<option value="${c.key}" ${report.category === c.key ? raw('selected') : ''}>${c.name}</option>`)}</select></div>
       <div class="field"><label for="tags">标签</label><input id="tags" name="tags" value="${report.tags}" placeholder="用逗号分隔"></div>

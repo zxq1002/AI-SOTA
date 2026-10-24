@@ -8,6 +8,8 @@ import { catIcon } from './cat-icons.js';
 import { GROUP } from '../content/group.js';
 import { plainText } from '../lib/meta.js';
 import { subscribeBox } from './subscriptions.js';
+import { qrSvg } from '../lib/qr.js';
+import { shortPath } from '../lib/short-code.js';
 
 // 比较用的归一化：去掉 Markdown 标记、空白与标点，只保留文字
 const normForCompare = (s) => plainText(s).replace(/[\s>#*_`|~\-—…·，。、；：:,.;!?！？“”"'‘’()（）\[\]【】《》<>]/g, '').toLowerCase();
@@ -328,11 +330,36 @@ function reportToc(toc) {
   </li>`)}</ol>`;
 }
 
+// 分享卡片：短链接、复制按钮与二维码，以原生 popover 弹出。完整地址只取显式配置的 PUBLIC_URL
+// （与分享卡片元信息一致，不按请求 Host 拼接）；未配置时只给出站内路径，由前台脚本按当前站点补全，不生成二维码
+export function shareCard(report) {
+  if (!report.short_code) return '';
+  const path = shortPath(report.short_code);
+  const s = siteRefs();
+  const full = s ? `${s.origin}${path}` : '';
+  return html`<div class="share-pop" id="share-pop" popover role="dialog" aria-labelledby="share-pop-title" data-share-pop>
+  <div class="share-head">
+    <h2 id="share-pop-title">分享这份报告</h2>
+    <button type="button" class="icon-btn" popovertarget="share-pop" popovertargetaction="hide" aria-label="关闭">${icons.close}</button>
+  </div>
+  <p class="share-title">${report.title}</p>
+  <label class="visually-hidden" for="share-url">短链接</label>
+  <div class="share-row">
+    <input id="share-url" class="share-url" readonly value="${full || path}" data-share-url>
+    <button type="button" class="btn primary" data-share-copy hidden>复制链接</button>
+  </div>
+  ${full ? html`<figure class="share-qr">${raw(qrSvg(full, { size: 168, label: '报告短链接二维码' }))}<figcaption>扫码在手机上阅读</figcaption></figure>` : ''}
+  ${report.visibility === 'private' ? html`<p class="hint">这是私密报告，对方打开链接后需要输入访问口令。</p>` : ''}
+</div>`;
+}
+
 // subscribe：订阅表单状态，null 不显示；{ adminOnly } 显示（公开订阅未开放时只对管理员显示）
 export function reportPage({ report, version, versions, isAdmin, isHistory, canDownload, assetVer, group = null, members = [], primaryId = null, hiddenSections = [], subscribe = null }) {
   const toc = JSON.parse(version.toc || '[]');
   const base = `/r/${encodeURIComponent(report.slug)}`;
   const isD = isConsensus(report.category);
+  // 历史版本页不提供分享：短链接总是指向当前版本
+  const share = isHistory ? '' : shareCard(report);
   const statusNote = report.status !== 'published'
     ? html`<div class="notice">管理员预览：这篇报告${report.status === 'unpublished' ? '已下架' : '尚未上架'}，读者无法访问。</div>`
     : '';
@@ -406,7 +433,8 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
           ${toc.length ? html`<button type="button" class="btn" data-toc-toggle aria-controls="toc-panel" aria-expanded="true">收起目录</button>` : ''}
           <button type="button" class="btn" data-reading-wide aria-pressed="false">切换宽幅阅读</button>
         </div>
-        ${canDownload || (isAdmin && report.id) ? html`<div class="doc-actions">
+        ${share || canDownload || (isAdmin && report.id) ? html`<div class="doc-actions">
+          ${share ? html`<button type="button" class="btn" popovertarget="share-pop" aria-haspopup="dialog">${icons.share} 分享</button>` : ''}
           ${canDownload ? html`<a class="btn" href="${isHistory ? `${base}/v/${version.seq}/raw.md` : `${base}/raw.md`}" download>${icons.download} 下载 Markdown</a>` : ''}
           ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
         </div>` : ''}
@@ -459,7 +487,8 @@ ${toc.length ? html`<button type="button" class="toc-fab" data-toc-open aria-con
     <button type="button" class="icon-btn" data-lightbox-close aria-label="关闭">${icons.close}</button>
   </div>
   <div class="lightbox-body" data-lightbox-body></div>
-</div>`;
+</div>
+${share}`;
 
   const noindex = report.visibility === 'private' || report.status !== 'published' || isHistory;
   return layout({

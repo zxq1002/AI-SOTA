@@ -1009,6 +1009,34 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .tag-admin { color: var(--muted); font-size: var(--fs-xs); }
 @media (min-width: 1200px) { .doc-info-row > .subscribe-box { grid-column: 1 / -1; } }
 
+/* 报告页：分享卡片。原生 popover 在顶层居中显示；不支持 popover 的浏览器由脚本切换 .open。
+   两条显示规则须分开写：不认识 :popover-open 的浏览器会丢弃整条选择器列表 */
+.share-pop {
+  display: none; width: min(22rem, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto;
+  padding: 16px 20px 20px; border: 1px solid var(--line); border-radius: 14px;
+  background: var(--surface); color: var(--ink); box-shadow: var(--shadow-lg);
+}
+.share-pop:popover-open { display: block; }
+.share-pop.open { display: block; position: fixed; inset: 0; margin: auto; height: fit-content; z-index: 90; }
+.share-pop::backdrop { background: rgba(8, 12, 14, .32); }
+.share-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.share-head h2 { margin: 0; font-size: var(--fs-md); }
+.share-title {
+  margin: 4px 0 14px; color: var(--muted); font-size: var(--fs-sm); line-height: 1.55;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+/* 链接独占一行，完整显示短码；复制按钮在下方 */
+.share-row { display: grid; gap: 10px; }
+.share-url {
+  width: 100%; min-width: 0; height: 38px; text-align: center; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius);
+  background: var(--surface-2); color: var(--ink); font-family: var(--font-mono); font-size: var(--fs-sm);
+}
+.share-row .btn[hidden] { display: none; }
+.share-qr { margin: 18px 0 0; text-align: center; }
+.share-qr svg { display: block; margin: 0 auto; border-radius: 8px; }
+.share-qr figcaption { margin-top: 8px; font-size: var(--fs-xs); color: var(--muted); }
+.share-pop .hint { margin: 14px 0 0; font-size: var(--fs-xs); color: var(--muted); }
+
 .page-intro .crumbs { font-size: var(--fs-sm); color: var(--muted); display: flex; gap: 10px; margin-bottom: 12px; }
 .page-intro .crumbs a { color: inherit; text-decoration: none; }
 .page-intro .crumbs a:hover { color: var(--accent); }
@@ -1069,7 +1097,7 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 @media (max-width: 720px) { .site-foot .wrap { grid-template-columns: 1fr 1fr; } .site-foot .about { grid-column: 1 / -1; } }
 
 @media print {
-  .topbar, .toc-panel, .toc-fab, .doc-toolbar, .ver-select, .table-scroll-hint, .site-foot, .copy-btn, .diagram-zoom, .scrim, .band-art, .doc-end { display: none !important; }
+  .topbar, .toc-panel, .toc-fab, .doc-toolbar, .ver-select, .table-scroll-hint, .site-foot, .copy-btn, .diagram-zoom, .scrim, .band-art, .doc-end, .share-pop { display: none !important; }
   body { background: #fff; color: #000; }
   .doc-layout { display: block; }
   .doc-main { max-width: none; }
