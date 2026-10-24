@@ -817,7 +817,7 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, info,
   ${subscriptions ? html`<form class="panel" id="subscriptions" method="post" action="/admin/settings/subscriptions">
     ${csrfField(csrf)}
     <h2>报告更新订阅</h2>
-    <p class="desc">读者在公开报告页凭邮件验证码订阅，报告发布新版本时收到邮件通知。关闭时订阅表单只对管理员显示（用于上线验收），已有订阅照常通知、可以退订。验证码与通知合计最近 24 小时最多 ${subscriptions.dailyMax} 封（<code class="inline">SUBSCRIPTION_DAILY_MAX</code>，设为 0 可紧急停止订阅发信），已发 ${subscriptions.sent24h} 封。</p>
+    <p class="desc">读者在公开报告页凭邮件验证码订阅，报告发布新版本时收到邮件通知。关闭时订阅表单只对管理员显示（用于上线验收），已有订阅照常通知、可以退订。验证码与通知合计最近 24 小时最多 ${subscriptions.dailyMax} 封（<code class="inline">SUBSCRIPTION_DAILY_MAX</code>，设为 0 可紧急停止订阅发信），其中验证码最多 ${subscriptions.verifyMax} 封，其余留给更新通知；已发 ${subscriptions.sent24h} 封，其中验证码 ${subscriptions.verify24h} 封。</p>
     ${subscriptions.available ? '' : html`<p class="hint">站点未配置 SMTP 或有效的 PUBLIC_URL，订阅入口对所有人隐藏。</p>`}
     <div class="form-actions">
       <label class="check"><input type="checkbox" name="open" value="1" ${subscriptions.open ? raw('checked') : ''} ${subscriptions.available ? '' : raw('disabled')}> 开放公开订阅</label>

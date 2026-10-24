@@ -408,7 +408,10 @@ test('验证码与通知争用最后额度：只有一封进入 SMTP；失败释
   const r = await publish(app, 'v1.0');
   await subscribed(app, m, r.slug, 'last@example.com');
   await publish(app, 'v1.1');
-  const used = subs.sentSince(new Date(Date.now() - 86400000).toISOString());
+  // 先记几封已发通知，让总预算而不是验证码份额成为最后一封的约束
+  for (let i = 0; i < 3; i++) subs.logSent('update', 'pad@example.com');
+  const dayAgo = () => new Date(Date.now() - 86400000).toISOString();
+  const used = subs.sentSince(dayAgo());
   const mail = fakeMailer();
   const sender = createSubscriptionSender({ subs, mailer: mail, dailyMax: used + 1, buildUpdateMail: () => ({ subject: '报告已更新', text: 't' }) });
   const hold = holdNextSend(mail);
@@ -423,7 +426,8 @@ test('验证码与通知争用最后额度：只有一封进入 SMTP；失败释
   assert.equal(mail.sent.length, 1);
   assert.equal(outbox(db)[0].status, 'pending', '额度不足时通知留在队列');
 
-  const sender2 = createSubscriptionSender({ subs, mailer: mail, dailyMax: used + 2, buildUpdateMail: () => ({ subject: 's', text: 't' }) });
+  for (let i = 0; i < 4; i++) subs.logSent('update', 'pad@example.com');
+  const sender2 = createSubscriptionSender({ subs, mailer: mail, dailyMax: subs.sentSince(dayAgo()) + 1, buildUpdateMail: () => ({ subject: 's', text: 't' }) });
   mail.fail = true;
   assert.equal((await sender2.send({ kind: 'verify', email: 'x3@example.com', msg: { subject: 'v', text: 'v' } })).reason, 'smtp');
   assert.equal(sender2.inflight, 0);
@@ -460,8 +464,8 @@ test('每邮箱频率：并发重发只有一次成功；首次与重发合计�
   assert.match(fourth.body, /过于频繁/);
 });
 
-test('每日预算：验证邮件与通知合计；成功才记账，失败不记账', async () => {
-  const { app, db, m } = await makeApp({ extra: { subscriptionDailyMax: 2 } });
+test('每日预算：验证邮件与通知合计；验证码最多用一半；成功才记账，失败不记账', async () => {
+  const { app, db, m } = await makeApp({ extra: { subscriptionDailyMax: 4 } });
   const r = await publish(app, 'v1.0');
   await subscribed(app, m, r.slug, 'b1@example.com');
   m.fail = true;
@@ -469,13 +473,35 @@ test('每日预算：验证邮件与通知合计；成功才记账，失败不�
   m.fail = false;
   await subscribed(app, m, r.slug, 'b2@example.com');
   assert.equal(db.get('SELECT COUNT(*) AS n FROM sub_mail_log').n, 2);
-  const full = await post(app, `/r/${r.slug}/subscribe`, { email: 'b3@example.com' });
-  assert.equal(full.statusCode, 429);
-  assert.match(full.body, /今日订阅邮件已达上限/);
+  const capped = await post(app, `/r/${r.slug}/subscribe`, { email: 'b3@example.com' });
+  assert.equal(capped.statusCode, 429);
+  assert.match(capped.body, /今日订阅申请已达上限/);
   await publish(app, 'v1.1');
   await app.subscriptionRoutes.runSendLoop();
-  assert.equal(updates(m).length, 0, '预算用完后通知留在队列');
+  assert.equal(updates(m).length, 2, '验证码份额用完后，通知仍可使用另一半预算');
+  await publish(app, 'v1.2');
+  await app.subscriptionRoutes.runSendLoop();
+  assert.equal(updates(m).length, 2, '总预算用完后通知留在队列');
   assert.equal(outbox(db).filter((o) => o.status === 'pending').length, 2);
+});
+
+test('大量订阅申请耗不尽通知预算：验证码最多占每日预算一半', async () => {
+  const { app, db, m } = await makeApp({ extra: { subscriptionDailyMax: 10 } });
+  const r = await publish(app, 'v1.0');
+  await subscribed(app, m, r.slug, 'real1@example.com');
+  await subscribed(app, m, r.slug, 'real2@example.com');
+  // 攻击者从多个来源提交虚假邮箱：验证码达到份额（10 的一半）后一律拒绝
+  const codes = [];
+  for (let i = 0; i < 8; i++) {
+    const res = await app.inject({ method: 'POST', url: `/r/${r.slug}/subscribe`, headers: form, remoteAddress: `198.51.100.${i + 1}`,
+      payload: new URLSearchParams({ email: `fake${i}@example.com` }).toString() });
+    codes.push(res.statusCode);
+  }
+  assert.deepEqual(codes, [303, 303, 303, 429, 429, 429, 429, 429]);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM sub_mail_log WHERE kind = 'verify'").n, 5);
+  await publish(app, 'v1.1');
+  await app.subscriptionRoutes.runSendLoop();
+  assert.equal(updates(m).length, 2, '真实订阅者照常收到通知');
 });
 
 test('发送失败按退避重试，第 5 次失败标记 failed', async () => {

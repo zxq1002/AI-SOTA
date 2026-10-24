@@ -206,7 +206,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | 空 / 465 / 465 端口为 true | 议题申请的发信服务；未设置 `SMTP_HOST` 或有效的 `PUBLIC_URL` 时议题申请入口关闭。465 端口默认隐式 TLS，其他端口默认 STARTTLS。在 `deploy/deploy.env` 中设置，部署时同步 |
 | `PUSHPLUS_TOKEN` / `PUSHPLUS_CHANNEL` | 空 / `cmcc` | 议题进入待审批、机器提交的科技简报进入待审、简报 OAuth 授权即将到期等管理员通知经 PushPlus 发送；未设置令牌则不通知。渠道可选 `cmcc`（新消息ClawBot）或 `wechat`（微信服务号），该值只是初始值，后台“设置 → 通知设置”保存后以后台为准；同一设置页还可启用邮件通知（复用 SMTP 发信配置）并填写接收邮箱。令牌以单引号包裹同步，不回显；发送失败只记日志与议题内部动态 |
 | `SMTP_USER` / `SMTP_PASS` / `MAIL_FROM` | 空 | 发信账号、密码与发件人（`名称 <地址>`，留空用 `SMTP_USER`）；密码同步到服务器时以单引号包裹，按字面读取 |
-| `SUBSCRIPTION_DAILY_MAX` | 200 | 报告订阅邮件（验证码与更新通知合计）最近 24 小时的上限。与议题邮件共用发信账号，请按发信服务的每日额度留出余量；设为 0 可紧急停止订阅发信，待发通知保留在队列中。在 `deploy/deploy.env` 中设置，部署时同步（删除该行不会清除服务器上的值） |
+| `SUBSCRIPTION_DAILY_MAX` | 200 | 报告订阅邮件（验证码与更新通知合计）最近 24 小时的上限，其中验证码最多占一半，其余留给更新通知。与议题邮件共用发信账号，请按发信服务的每日额度留出余量；设为 0 可紧急停止订阅发信，待发通知保留在队列中。在 `deploy/deploy.env` 中设置，部署时同步（删除该行不会清除服务器上的值） |
 | `DISCUSS_WORKER_TOKEN` | 空 | 讨论执行器调用内部接口 `/internal/worker/*` 的令牌；`DISCUSS_ENABLED=true` 时由部署脚本在服务器上生成，不经过本机。未设置时内部接口不存在 |
 
 ## 6. 通过 GitHub Actions 部署

@@ -216,6 +216,7 @@ export function createSubscriptionStore(db, { audit }) {
 
   const sentSince = (iso) => db.get('SELECT COUNT(*) AS n FROM sub_mail_log WHERE sent_at >= :t', { t: iso }).n;
   const verifySentSince = (key, iso) => db.get("SELECT COUNT(*) AS n FROM sub_mail_log WHERE email_key = :k AND kind = 'verify' AND sent_at >= :t", { k: key, t: iso }).n;
+  const kindSentSince = (kind, iso) => db.get('SELECT COUNT(*) AS n FROM sub_mail_log WHERE kind = :kind AND sent_at >= :t', { kind, t: iso }).n;
   function logSent(kind, email) {
     db.run('INSERT INTO sub_mail_log(kind, email_key, sent_at) VALUES(:kind, :k, :t)', { kind, k: emailKey(email), t: now() });
   }
@@ -266,43 +267,52 @@ export function createSubscriptionStore(db, { audit }) {
 
   return {
     emailKey, getByPublicId, prepareVerify, commitVerify, verify, unsubToken, findByToken, unsubscribe,
-    onReportChanged, reconcile, takeDue, loadForSend, markSent, markFailed, sentSince, verifySentSince, logSent,
+    onReportChanged, reconcile, takeDue, loadForSend, markSent, markFailed, sentSince, verifySentSince, kindSentSince, logSent,
     purge, listForReport, reportStats, remove, isOpen, setOpen,
   };
 }
 
+/** 验证邮件在每日预算中最多可用的份额：另一半始终留给更新通知，防止大量订阅申请耗尽预算 */
+export const verifyShare = (dailyMax) => Math.floor(dailyMax / 2);
+
 /**
  * 统一发送入口与发信循环。所有订阅邮件（验证邮件、更新通知）都经 send 发送：
- * 发送前同步占用额度（每日预算；验证邮件另加每邮箱每小时上限），成功记账，失败释放。
+ * 发送前同步占用额度（每日预算；验证邮件另受预算一半的份额与每邮箱每小时上限限制），成功记账，失败释放。
  * 站点为单进程，“检查并占用”之间没有 await，不会被其他请求打断；在途计数放在内存中，重启后归零
  */
 export function createSubscriptionSender({ subs, mailer, dailyMax, buildUpdateMail, log }) {
   let inflight = 0;
+  let inflightVerify = 0;
   const inflightByEmail = new Map();
   let running = false;
+  const verifyMax = verifyShare(dailyMax);
 
   function reserve(kind, email) {
-    if (subs.sentSince(new Date(Date.now() - 86400000).toISOString()) + inflight >= dailyMax) return { error: 'budget' };
+    const dayAgo = new Date(Date.now() - 86400000).toISOString();
+    if (subs.sentSince(dayAgo) + inflight >= dailyMax) return { error: 'budget' };
     let key = null;
     if (kind === 'verify') {
+      if (subs.kindSentSince('verify', dayAgo) + inflightVerify >= verifyMax) return { error: 'verify_budget' };
       key = subs.emailKey(email);
       const used = subs.verifySentSince(key, new Date(Date.now() - 3600000).toISOString()) + (inflightByEmail.get(key) || 0);
       if (used >= VERIFY_PER_EMAIL_HOUR) return { error: 'email' };
       inflightByEmail.set(key, (inflightByEmail.get(key) || 0) + 1);
+      inflightVerify++;
     }
     inflight++;
-    return { key };
+    return { key, verify: kind === 'verify' };
   }
 
-  function release({ key }) {
+  function release({ key, verify }) {
     inflight--;
+    if (verify) inflightVerify--;
     if (key) {
       const n = (inflightByEmail.get(key) || 1) - 1;
       if (n > 0) inflightByEmail.set(key, n); else inflightByEmail.delete(key);
     }
   }
 
-  /** @returns {Promise<{ ok: true } | { ok: false, reason: 'budget' | 'email' | 'smtp', error?: Error }>} */
+  /** @returns {Promise<{ ok: true } | { ok: false, reason: 'budget' | 'verify_budget' | 'email' | 'smtp', error?: Error }>} */
   async function send({ kind, email, msg }) {
     if (!mailer) return { ok: false, reason: 'smtp', error: new Error('未配置发信服务') };
     const slot = reserve(kind, email);

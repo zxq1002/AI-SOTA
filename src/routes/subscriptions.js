@@ -1,6 +1,6 @@
 // 报告订阅路由：前台订阅、校验、退订（含 RFC 8058 一键退订），后台订阅者管理与开放开关
 import { UserError } from '../services/store.js';
-import { isSubscribable, createSubscriptionSender } from '../services/subscriptions.js';
+import { isSubscribable, createSubscriptionSender, verifyShare } from '../services/subscriptions.js';
 import { createRateLimiter, clientKey } from '../lib/auth.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { subscribeVerifyMail, reportUpdateMail } from '../lib/subscription-mail.js';
@@ -8,6 +8,7 @@ import * as sv from '../views/subscriptions.js';
 
 const SEND_FAIL = {
   budget: ['今日订阅邮件已达上限，请明天再试。', 429],
+  verify_budget: ['今日订阅申请已达上限，请明天再试。', 429],
   email: ['该邮箱验证邮件过于频繁，请稍后再试。', 429],
   smtp: ['验证邮件发送失败，请确认邮箱地址无误后重试。', 502],
 };
@@ -175,8 +176,9 @@ export function createSubscriptionRoutes(d) {
 
   /** 后台设置页使用的状态 */
   const settingsInfo = () => ({
-    available, open: subs.isOpen(), dailyMax,
+    available, open: subs.isOpen(), dailyMax, verifyMax: verifyShare(dailyMax),
     sent24h: subs.sentSince(new Date(Date.now() - 86400000).toISOString()),
+    verify24h: subs.kindSentSince('verify', new Date(Date.now() - 86400000).toISOString()),
   });
 
   return { registerPublic, registerAdmin, boxState, onReportChanged, runSendLoop, sender, settingsInfo, available };
