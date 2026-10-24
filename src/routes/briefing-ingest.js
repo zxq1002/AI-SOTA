@@ -4,6 +4,7 @@ import { Server, createMcpHandler, WebStandardStreamableHTTPServerTransport } fr
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { BriefingError } from '../services/briefings.js';
 import { BriefingOAuthError } from '../services/briefing-oauth.js';
+import { createThrottle } from '../lib/auth.js';
 import packageInfo from '../../package.json' with { type: 'json' };
 
 export const BRIEFING_BODY_LIMIT = 2 * 1024 * 1024;
@@ -119,9 +120,13 @@ function checkProtocol(req) {
   const params = body.params || {};
   const meta = params._meta;
   const header = req.headers['mcp-protocol-version'];
+  // 旧版握手按规范协商：initialize 不带版本请求头、请求的版本又不是 2025-11-25 时，
+  // 不直接拒绝，回复本站支持的 2025-11-25（由 SDK 生成），客户端不接受可自行断开。
+  // 协商只发生在握手；此后的请求仍须带受支持的版本请求头。
+  const negotiating = !header && body.method === 'initialize' && typeof params.protocolVersion === 'string' && params.protocolVersion !== LEGACY;
   // 仅旧版初始化可通过正文确定协议版本；
   // 其他请求缺少版本请求头时不采用默认版本。
-  const version = header || (body.method === 'initialize' ? params.protocolVersion : undefined);
+  const version = negotiating ? LEGACY : header || (body.method === 'initialize' ? params.protocolVersion : undefined);
   if (!version) fail(400, 'header_mismatch', 'Required protocol header is missing', -32020);
   if (!BRIEFING_PROTOCOL_VERSIONS.includes(version)) fail(400, 'unsupported_protocol_version', 'Unsupported protocol version', -32022, { supported: BRIEFING_PROTOCOL_VERSIONS, requested: typeof version === 'string' ? version : '' });
   if (version === MODERN) {
@@ -132,10 +137,11 @@ function checkProtocol(req) {
     if (body.method === 'tools/call' && sourceName === undefined) fail(400, 'header_mismatch', 'Required Mcp-Name is missing', -32020);
     if (sourceName === undefined && req.headers['mcp-name'] !== undefined) fail(400, 'header_mismatch', 'Unexpected Mcp-Name header', -32020);
   } else {
-    if (meta !== undefined && (!object(meta) || (own(meta, 'io.modelcontextprotocol/protocolVersion') && meta['io.modelcontextprotocol/protocolVersion'] !== LEGACY))) fail(400, 'header_mismatch', 'Protocol metadata does not match the request header', -32020);
+    const declared = negotiating ? params.protocolVersion : LEGACY;
+    if (meta !== undefined && (!object(meta) || (own(meta, 'io.modelcontextprotocol/protocolVersion') && meta['io.modelcontextprotocol/protocolVersion'] !== declared))) fail(400, 'header_mismatch', 'Protocol metadata does not match the request header', -32020);
     if (req.headers['mcp-method'] !== undefined && req.headers['mcp-method'] !== body.method) fail(400, 'header_mismatch', 'Mcp-Method does not match the request body', -32020);
     if (req.headers['mcp-name'] !== undefined && decodeHeader(req.headers['mcp-name']) !== params.name) fail(400, 'header_mismatch', 'Mcp-Name does not match the request body', -32020);
-    if (body.method === 'initialize' && params.protocolVersion !== LEGACY) fail(400, 'header_mismatch', 'Initialize version does not match the request header', -32020);
+    if (body.method === 'initialize' && !negotiating && params.protocolVersion !== LEGACY) fail(400, 'header_mismatch', 'Initialize version does not match the request header', -32020);
   }
   return version;
 }
@@ -147,6 +153,38 @@ function publicFailure(error) {
   const code = known ? error.code || error.error || 'invalid_request' : status === 413 ? 'payload_too_large' : status === 415 ? 'unsupported_media_type' : status === 400 ? 'invalid_json' : 'server_error';
   const message = known ? error.message : status === 413 ? 'Request exceeds 2 MiB limit' : status === 415 ? 'Use application/json' : status === 400 ? 'Invalid JSON request' : 'Request could not be processed';
   return { status, code, message, retryAfter: error.retryAfter };
+}
+// 拒绝诊断：客户端通常只显示 HTTP 状态码，看不到 JSON-RPC 错误内容，须由服务端记录被拒原因。
+// 只按白名单记录请求形状（方法、协议版本、字段名、客户端名称），不记录参数值、正文、凭据与查询串。
+const clip = (value, max = 80) => typeof value === 'string' ? value.slice(0, max) : value === undefined || value === null ? undefined : `<${Array.isArray(value) ? 'array' : typeof value}>`;
+const keysOf = value => object(value) ? Object.keys(value).slice(0, 30).map(key => key.slice(0, 60)) : undefined;
+const kindOf = value => value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+function rejectionFields(req, { status, code, message, rpcCode }) {
+  const mcp = req.routeOptions?.url === MCP_PATH;
+  const identity = req.briefingIdentity;
+  const fields = {
+    // 本站错误消息是固定模板；SDK 的校验消息只含字段路径与期望类型，压成一行后截断
+    endpoint: req.routeOptions?.url || MCP_PATH, status, code: clip(code, 60), message: clip(typeof message === 'string' ? message.replace(/\s+/g, ' ') : message, 200), rpcCode,
+    credential: identity ? identity.kind || identity.type || 'fixed' : req.briefingTokenPresented ? 'rejected' : 'none',
+    channel: clip(identity?.channelKey ?? identity?.channel_key, 60),
+    userAgent: clip(req.headers['user-agent'], 160), contentType: clip(req.headers['content-type'], 100),
+  };
+  if (!mcp) return fields;
+  const body = req.body, params = object(body) && object(body.params) ? body.params : undefined;
+  const meta = object(params?._meta) ? params._meta : undefined;
+  const clientInfo = object(params?.clientInfo) ? params.clientInfo : object(meta?.['io.modelcontextprotocol/clientInfo']) ? meta['io.modelcontextprotocol/clientInfo'] : undefined;
+  return {
+    ...fields,
+    accept: clip(req.headers.accept, 100), protocolHeader: clip(req.headers['mcp-protocol-version'], 40),
+    methodHeader: clip(req.headers['mcp-method'], 60), nameHeader: req.headers['mcp-name'] !== undefined, sessionHeader: req.headers['mcp-session-id'] !== undefined,
+    bodyKind: body === undefined ? undefined : kindOf(body), rpcMethod: clip(body?.method, 60), idKind: object(body) && own(body, 'id') ? kindOf(body.id) : undefined,
+    paramKeys: keysOf(params), metaKeys: keysOf(meta),
+    requestedVersion: body?.method === 'initialize' ? clip(params?.protocolVersion, 40) : undefined,
+    client: clientInfo ? { name: clip(clientInfo.name), version: clip(clientInfo.version, 40) } : undefined,
+    tool: body?.method === 'tools/call' ? clip(params?.name) : undefined,
+    argumentsKind: body?.method === 'tools/call' && params && own(params, 'arguments') ? kindOf(params.arguments) : undefined,
+    argumentKeys: body?.method === 'tools/call' ? keysOf(params?.arguments) : undefined,
+  };
 }
 const safeOutputKeys = new Set(Object.keys(outputProperties));
 // 系列清单按字段白名单输出，服务层新增字段不会自动外露。
@@ -185,6 +223,14 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
   const invalidIpLimit = fixedWindow({ max: config.briefingsInvalidRatePerMin || 40, clock });
   const invalidGlobalLimit = fixedWindow({ max: config.briefingsInvalidGlobalRatePerMin || 400, clock });
   const active = new Map();
+  // 诊断日志自身有全局上限，避免异常流量刷屏。
+  const diagnosticBudget = createThrottle({ max: 120, maxKeys: 1 });
+  function logRejection(req, value) {
+    // 未出示凭据的 401 是 OAuth 发现流程的正常第一步，不记录。
+    if (value.status === 401 && !req.briefingTokenPresented) return;
+    if (!diagnosticBudget('*')) return;
+    log?.warn?.({ briefingRejected: rejectionFields(req, value) }, 'Briefing request rejected');
+  }
   function challenge(reply, scope, invalidToken) {
     const value = oauth?.challenge?.(scope, { invalidToken }) || (scope ? `Bearer error="insufficient_scope", scope="${scope}"` : invalidToken ? 'Bearer error="invalid_token"' : 'Bearer');
     reply.header('WWW-Authenticate', value);
@@ -194,6 +240,7 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
     if (value.status === 401 || (value.status === 403 && value.code === 'insufficient_scope')) challenge(reply, value.status === 403 ? error.scope || req.briefingScope : undefined, value.status === 401 && req.briefingTokenPresented);
     if (value.status === 429) reply.header('Retry-After', String(Math.max(1, Math.ceil(value.retryAfter || 60))));
     if (value.status >= 500) log?.error?.({ path: req.routeOptions?.url || MCP_PATH, reason: 'briefing_request_failed' }, 'Briefing request failed');
+    else if (value.status >= 400) logRejection(req, { ...value, rpcCode: error.rpcCode });
     const mcp = req.routeOptions?.url === MCP_PATH;
     return reply.code(value.status).type('application/json; charset=utf-8').send(mcp ? rpcError(req.body, error.rpcCode || (value.status >= 500 ? -32603 : -32000), value.message, error.data) : { error: value.code, message: value.message });
   }
@@ -319,6 +366,12 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
       const payload = await response.text();
       if (fatal) throw fatal;
       if (response.status !== 202 && !/^application\/json(?:;|$)/i.test(response.headers.get('content-type') || '')) fail(500, 'server_error', 'Unexpected MCP response mode', -32603);
+      // SDK 自身拒绝的请求不经过 sendError：HTTP 4xx 或 JSON-RPC 错误回复同样记入拒绝诊断。
+      if (response.status < 500 && payload) {
+        let parsed; try { parsed = JSON.parse(payload); } catch { parsed = undefined; }
+        const rpc = object(parsed) && object(parsed.error) ? parsed.error : undefined;
+        if (response.status >= 400 || rpc) logRejection(req, { status: response.status, code: 'sdk_rejected', message: typeof rpc?.message === 'string' ? rpc.message : '', rpcCode: Number.isInteger(rpc?.code) ? rpc.code : undefined });
+      }
       reply.code(response.status);
       for (const name of ['content-type', 'allow', 'retry-after']) if (response.headers.has(name)) reply.header(name, response.headers.get(name));
       return reply.send(payload || undefined);
@@ -355,14 +408,21 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
       const version = checkProtocol(req);
       const body = req.body, params = body.params || {};
       if (!own(body, 'id')) {
-        if (version !== LEGACY || body.method !== 'notifications/initialized') fail(400, 'invalid_request', 'Notification is not supported', -32600);
+        if (version !== LEGACY || !body.method.startsWith('notifications/')) fail(400, 'invalid_request', 'Notification is not supported', -32600);
+        // 通知无需回复：本站无会话、不推送进度，取消、进度等其他通知接收后直接忽略，不交给 SDK。
+        if (body.method !== 'notifications/initialized') return reply.code(202).send();
         if (Object.keys(params).some(key => key !== '_meta')) fail(400, 'invalid_params', 'Invalid initialized notification', -32602);
       } else if (body.method === 'initialize' && version === LEGACY) {
         if (!object(params.capabilities) || !object(params.clientInfo) || typeof params.clientInfo.name !== 'string' || typeof params.clientInfo.version !== 'string') fail(400, 'invalid_params', 'Invalid initialize parameters', -32602);
+      } else if (body.method === 'ping' && version === LEGACY) {
+        // 2025-11-25 规范要求接收方必须响应 ping，由 SDK 返回空结果。
+        if (Object.keys(params).some(key => key !== '_meta')) fail(400, 'invalid_params', 'Invalid ping parameters', -32602);
       } else if (body.method === 'tools/list') {
         if (params.cursor !== undefined) fail(400, 'invalid_params', 'Pagination cursor is not supported', -32602);
       } else if (body.method === 'tools/call') {
-        // 无参数工具允许省略 arguments（MCP 中该字段可选）。
+        // 无参数工具允许省略 arguments（MCP 中该字段可选）；部分客户端对无参数工具传 null，按省略处理，
+        // 并从交给 SDK 的正文中去掉，避免 SDK 按 object 类型校验失败。
+        if (params.name === 'list_authorized_feeds' && params.arguments === null) delete params.arguments;
         const noArguments = params.name === 'list_authorized_feeds' && params.arguments === undefined;
         if (typeof params.name !== 'string' || !own(scopes, params.name) || (!noArguments && !object(params.arguments)) || Object.keys(params).some(key => !['name', 'arguments', '_meta'].includes(key))) fail(400, 'invalid_params', 'Invalid tool call parameters or unknown tool', -32602);
         if (params.name === 'list_authorized_feeds' && !noArguments && Object.keys(params.arguments).length) fail(400, 'invalid_params', 'list_authorized_feeds takes no arguments', -32602);
