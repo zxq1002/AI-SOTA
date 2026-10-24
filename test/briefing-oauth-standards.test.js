@@ -13,6 +13,7 @@ import { createBriefingOAuth } from '../src/services/briefing-oauth.js';
 import { registerBriefingOAuth } from '../src/routes/briefing-oauth.js';
 import { registerBriefingIngest } from '../src/routes/briefing-ingest.js';
 import { briefingOAuthConnectionsBody } from '../src/views/briefing-oauth.js';
+import { undoV17 } from './helpers/undo-migrations.js';
 
 const uri = 'https://client.example.test/oauth/callback?deployment=cloud';
 const verifier = 'standards-verifier-'.repeat(3);
@@ -420,12 +421,13 @@ test('v11 文件库升级保留公共客户端、旧 access/refresh 和授权；
   db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
   // 撤销 v16：来源的条目格式
   db.exec('ALTER TABLE briefing_channels DROP COLUMN item_format;');
+  undoV17(db);
   db.setMeta('schema_version', '11');
   db.close();
   db = openDb(file);
   t.after(() => db.close());
   const resumed = setup(db);
-  assert.equal(db.getMeta('schema_version'), '16');
+  assert.equal(db.getMeta('schema_version'), '17');
   const row = db.get('SELECT * FROM briefing_oauth_clients WHERE client_id=:id', { id: client.client_id });
   assert.equal(row.token_endpoint_auth_method, 'none');
   assert.equal(row.client_secret_hash, null);

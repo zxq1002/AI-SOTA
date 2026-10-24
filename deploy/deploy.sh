@@ -67,7 +67,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   key="$(printf '%s' "$key" | tr -d '[:space:]')"
   case "$key" in
     DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|SITE_HOME_TITLE|CF_WEB_ANALYTICS|ADMIN_USER) ;;
-    SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM) ;;
+    SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM|SUBSCRIPTION_DAILY_MAX) ;;
     PUSHPLUS_TOKEN|PUSHPLUS_CHANNEL) ;;
     DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_REPO_REF|DISCUSS_AGENTS_UPDATE|DISCUSS_PLUGIN_UPDATE|DISCUSS_HOST_MODEL|DISCUSS_BWRAP_APPARMOR|PUBLIC_URL) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
@@ -106,6 +106,11 @@ CF_RANGES=""
 # 议题申请发信（SMTP）
 SMTP_HOST="${SMTP_HOST:-}"; SMTP_PORT="${SMTP_PORT:-}"; SMTP_SECURE="${SMTP_SECURE:-}"
 SMTP_USER="${SMTP_USER:-}"; SMTP_PASS="${SMTP_PASS:-}"; MAIL_FROM="${MAIL_FROM:-}"
+# 报告订阅邮件每日上限（验证码与更新通知合计）；留空用站点默认值 200，0 表示停止订阅发信
+SUBSCRIPTION_DAILY_MAX="${SUBSCRIPTION_DAILY_MAX:-}"
+if [ -n "$SUBSCRIPTION_DAILY_MAX" ] && ! [[ "$SUBSCRIPTION_DAILY_MAX" =~ ^[0-9]+$ ]]; then
+  die "SUBSCRIPTION_DAILY_MAX 须为非负整数"
+fi
 # 管理员通知（PushPlus）
 PUSHPLUS_TOKEN="${PUSHPLUS_TOKEN:-}"; PUSHPLUS_CHANNEL="${PUSHPLUS_CHANNEL:-}"; PUSHPLUS_TOKEN_CLEAR="${PUSHPLUS_TOKEN_CLEAR:-false}"
 # 讨论组执行器
@@ -670,6 +675,8 @@ EOF
     if [ "$k" = "SMTP_PASS" ]; then set_env "$k" "$v" quote; ok "SMTP_PASS=（已同步，不显示）"
     else set_env "$k" "$v"; ok "$k=$v"; fi
   done
+  # 报告订阅邮件每日上限：设置了才同步（删除该行不会清除服务器上的值）
+  if [ -n "$SUBSCRIPTION_DAILY_MAX" ]; then set_env SUBSCRIPTION_DAILY_MAX "$SUBSCRIPTION_DAILY_MAX"; ok "SUBSCRIPTION_DAILY_MAX=$SUBSCRIPTION_DAILY_MAX"; fi
   # 管理员通知：设置了才同步；令牌按字面读取不回显；显式写 PUSHPLUS_TOKEN= 则清除服务器上的令牌
   if [ "$PUSHPLUS_TOKEN_CLEAR" = "true" ]; then
     rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^PUSHPLUS_TOKEN=' .env || true; } > .env.new && mv .env.new .env && chmod 600 .env"

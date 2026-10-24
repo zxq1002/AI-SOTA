@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.28.2 · 更新日期 2026-10-24 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.29.0 · 更新日期 2026-10-24 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -62,6 +62,17 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 | `docker compose run --rm --no-deps app node src/tasks.js briefings-recover` | 停止应用、恢复备份并切换镜像标签到旧版本后执行：停用所有简报固定凭据与 OAuth 授权、撤销后台会话并暂停自动上架；保留客户端 ID。重新签发／授权后再启动应用，见[简报恢复步骤](tech-briefings.md#5-待审历史与恢复) |
 | `docker compose exec app node src/tasks.js history-check` | 在服务器部署目录执行（只读）：按后台词表与单篇设置，列出每篇报告当前版本在前台隐藏的版本与更新历史章节（位置、行号、内容预览），以及标题或文首短行含相关词但未隐藏的待复核项；覆盖私密与未上架报告。部署前可在本地仓库执行 `node scripts/check-history.mjs https://站点地址` 核对全部公开报告（只用内置规则）；后台“更新历史识别”页可直接查看各报告结果 |
 | `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
+
+### 报告订阅上线验收
+
+报告更新订阅（[架构与流程 §2.4](architecture.md#24-报告更新订阅)）的公开入口默认关闭。部署后按以下顺序验收，全部通过后再在后台“设置 → 报告更新订阅”打开“开放公开订阅”：
+
+1. 管理员登录后台，在一篇公开报告页用自己的邮箱订阅，确认收到验证码；之后用命令行发布一个带 `--note` 的测试版本，确认一分钟内收到通知，版本号与更新说明正确。
+2. 在 Gmail 中“显示原始邮件”：确认有 `List-Unsubscribe` 与 `List-Unsubscribe-Post` 两个邮件头且未被发信服务改写；`DKIM-Signature` 验证通过，`d=` 为站点发信域名，`h=` 包含 `list-unsubscribe` 与 `list-unsubscribe-post`。RFC 8058 §4 要求这两个头被 DKIM 签名覆盖，否则邮箱服务商可能不提供一键退订。
+3. 从外网分别以 multipart/form-data 与 urlencoded 向一个测试订阅的退订地址发 POST（`curl -i -X POST -F List-Unsubscribe=One-Click <退订地址>` 与 `curl -i -X POST -d List-Unsubscribe=One-Click <退订地址>`），确认返回 200、没有 3xx、Cloudflare 没有拦截或质询，订阅已删除。
+4. 在 Gmail 中分别验证“退订”按钮与正文链接的确认退订。
+
+第 2、3 项是一键退订的验收条件，正文退订链接可用不能替代。任一项不满足时保持公开入口关闭，排查（第 2 项在发信服务的域名认证设置中检查签名范围）并修复后重新执行第 1–4 项。开放后一周内留意发信服务后台的退信与投诉数，以及后台报告详情中的发送失败与暂缓数。需要紧急停止订阅发信时，把 `SUBSCRIPTION_DAILY_MAX` 设为 0 并重新部署或重启应用。
 
 ### 跨数据库迁移版本回滚与备份恢复
 
@@ -195,6 +206,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | 空 / 465 / 465 端口为 true | 议题申请的发信服务；未设置 `SMTP_HOST` 或有效的 `PUBLIC_URL` 时议题申请入口关闭。465 端口默认隐式 TLS，其他端口默认 STARTTLS。在 `deploy/deploy.env` 中设置，部署时同步 |
 | `PUSHPLUS_TOKEN` / `PUSHPLUS_CHANNEL` | 空 / `cmcc` | 议题进入待审批、机器提交的科技简报进入待审、简报 OAuth 授权即将到期等管理员通知经 PushPlus 发送；未设置令牌则不通知。渠道可选 `cmcc`（新消息ClawBot）或 `wechat`（微信服务号），该值只是初始值，后台“设置 → 通知设置”保存后以后台为准；同一设置页还可启用邮件通知（复用 SMTP 发信配置）并填写接收邮箱。令牌以单引号包裹同步，不回显；发送失败只记日志与议题内部动态 |
 | `SMTP_USER` / `SMTP_PASS` / `MAIL_FROM` | 空 | 发信账号、密码与发件人（`名称 <地址>`，留空用 `SMTP_USER`）；密码同步到服务器时以单引号包裹，按字面读取 |
+| `SUBSCRIPTION_DAILY_MAX` | 200 | 报告订阅邮件（验证码与更新通知合计）最近 24 小时的上限，其中验证码最多占一半，其余留给更新通知。与议题邮件共用发信账号，请按发信服务的每日额度留出余量；设为 0 可紧急停止订阅发信，待发通知保留在队列中。在 `deploy/deploy.env` 中设置，部署时同步（删除该行不会清除服务器上的值） |
 | `DISCUSS_WORKER_TOKEN` | 空 | 讨论执行器调用内部接口 `/internal/worker/*` 的令牌；`DISCUSS_ENABLED=true` 时由部署脚本在服务器上生成，不经过本机。未设置时内部接口不存在 |
 
 ## 6. 通过 GitHub Actions 部署

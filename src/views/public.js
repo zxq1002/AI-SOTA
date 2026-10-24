@@ -7,6 +7,7 @@ import { categories, catName, catDesc, isConsensus, catIconKey } from '../lib/ca
 import { catIcon } from './cat-icons.js';
 import { GROUP } from '../content/group.js';
 import { plainText } from '../lib/meta.js';
+import { subscribeBox } from './subscriptions.js';
 
 // 比较用的归一化：去掉 Markdown 标记、空白与标点，只保留文字
 const normForCompare = (s) => plainText(s).replace(/[\s>#*_`|~\-—…·，。、；：:,.;!?！？“”"'‘’()（）\[\]【】《》<>]/g, '').toLowerCase();
@@ -327,7 +328,8 @@ function reportToc(toc) {
   </li>`)}</ol>`;
 }
 
-export function reportPage({ report, version, versions, isAdmin, isHistory, canDownload, assetVer, group = null, members = [], primaryId = null, hiddenSections = [] }) {
+// subscribe：订阅表单状态，null 不显示；{ adminOnly } 显示（公开订阅未开放时只对管理员显示）
+export function reportPage({ report, version, versions, isAdmin, isHistory, canDownload, assetVer, group = null, members = [], primaryId = null, hiddenSections = [], subscribe = null }) {
   const toc = JSON.parse(version.toc || '[]');
   const base = `/r/${encodeURIComponent(report.slug)}`;
   const isD = isConsensus(report.category);
@@ -409,6 +411,7 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
           ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
         </div>` : ''}
       </div>
+      ${subscribe ? subscribeBox({ report, adminOnly: subscribe.adminOnly }) : ''}
       </div>
       ${statusNote}${privateNote}${historyNote}${historyHiddenNote}
       ${groupNav}

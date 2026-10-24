@@ -500,6 +500,7 @@ export function createTopicRoutes(d) {
         const r = store.setStatus(t.report_id, 'published', actor(req));
         store.audit(actor(req), 'topic.publish', t.public_id, { report: r.slug });
         afterPublish(r.id, req);
+        d.onReportChanged?.(r.id);
         setFlash(reply, 'ok', `已上架：${r.title}`);
         return back(reply, `/admin/topics/${t.id}`);
       }

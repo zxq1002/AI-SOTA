@@ -7,6 +7,7 @@ import { openDb } from '../src/db.js';
 import { createStore } from '../src/services/store.js';
 import { createBriefingStore } from '../src/services/briefings.js';
 import { briefingPage, briefingsPage } from '../src/views/briefings.js';
+import { undoV17 } from './helpers/undo-migrations.js';
 
 const clock = () => new Date('2026-10-13T01:00:00Z');
 function service(db, options = {}) {
@@ -60,12 +61,13 @@ test('v10 升级保留来源键、系列与旧令牌，既有双入口由原凭�
   db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
   // 撤销 v15：议题修改重提字段与历次版本表
   db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
+  undoV17(db);
   db.setMeta('schema_version', '10');
   db.close();
   db = openDb(path);
   briefings = service(db);
   try {
-    assert.equal(db.getMeta('schema_version'), '16');
+    assert.equal(db.getMeta('schema_version'), '17');
     assert.equal(briefings.listChannels().length, 4);
     assert.deepEqual(briefings.getFeed(feed.id).transports, ['mcp', 'http']);
     assert.equal(briefings.getFeed(feed.id).item_format, 'standard_v1', 'v16：Muse 用标准格式');
@@ -110,11 +112,12 @@ test('v12 升级：Gemini Spark 改名，未使用的 Codex 删除，已使用�
     db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
     // 撤销 v16：来源的条目格式
     db.exec('ALTER TABLE briefing_channels DROP COLUMN item_format;');
+    undoV17(db);
     db.setMeta('schema_version', '12');
     db.close();
     const upgraded = openDb(path);
     t.after(() => upgraded.close());
-    assert.equal(upgraded.getMeta('schema_version'), '16');
+    assert.equal(upgraded.getMeta('schema_version'), '17');
     return { db: upgraded, briefings: service(upgraded) };
   };
   const unused = legacy('unused');

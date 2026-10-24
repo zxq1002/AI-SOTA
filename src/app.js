@@ -27,6 +27,8 @@ import { createTopicStore } from './services/topics.js';
 import { createMailer } from './lib/mailer.js';
 import { createPushNotifier } from './lib/pushplus.js';
 import { createTopicRoutes } from './routes/topics.js';
+import { createSubscriptionStore } from './services/subscriptions.js';
+import { createSubscriptionRoutes } from './routes/subscriptions.js';
 import { trustedSiteOrigin } from './lib/site-url.js';
 import { robotsTxt } from './lib/robots.js';
 import { prefersMarkdown, linkHeader } from './lib/negotiate.js';
@@ -148,6 +150,8 @@ function readLocalConfig(path) {
 const SECURITY_DEFAULTS = {
   trustProxy: DEFAULT_TRUSTED_PROXIES, adminAllowedIps: [], sessionIdleHours: 12, sessionMaxDays: 7, requestTimeoutMs: 120000,
   publicRatePerMin: 240, searchRatePerMin: 30, auditRetentionDays: 365, maxUploadMB: 15,
+  // 订阅邮件每日上限不属于安全配置，但同样需要调用方未提供时有确定取值
+  subscriptionDailyMax: 200,
 };
 
 // mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
@@ -173,6 +177,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return results.some((result) => result.status === 'fulfilled');
   } });
   const topics = createTopicStore(db, { audit: store.audit });
+  const subscriptions = createSubscriptionStore(db, { audit: store.audit });
   const signer = createSigner(config.sessionSecret);
   const SESSION_COOKIE = config.secureCookies ? '__Host-rs_sess' : 'rs_sess';
   const loginLimiter = createRateLimiter({ max: 10 });
@@ -215,6 +220,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   });
   app.decorate('store', store);
   app.decorate('topics', topics);
+  app.decorate('subscriptions', subscriptions);
   app.decorate('briefings', briefings);
   app.decorate('briefingOAuth', briefingOAuth);
 
@@ -466,6 +472,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   const topicRoutes = createTopicRoutes({
     config, store, topics, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
     assetVer: () => assetVer, notFound: (reply, req) => notFound(reply, req), messagePage: pub.messagePage, log: app.log,
+    onReportChanged: (id) => reportChanged(id),
     // 从科技资讯条目发起议题：只解析已上架简报的当前公开版本
     briefingTopicDraft: (slug, item, opts) => {
       const b = briefings.getBySlug(slug, { publicOnly: true });
@@ -474,6 +481,16 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   });
   topicRoutes.registerPublic(app);
   topicRoutes.registerWorker(app);
+
+  // 报告更新订阅：前台订阅与退订、后台订阅者管理；发信循环由 server.js 定时调用
+  const subRoutes = createSubscriptionRoutes({
+    config, store, subs: subscriptions, mailer, sendHtml, sameOrigin, setFlash,
+    assetVer: () => assetVer, notFound: (reply, req) => notFound(reply, req), log: app.log,
+  });
+  subRoutes.registerPublic(app);
+  app.decorate('subscriptionRoutes', subRoutes);
+  // 报告版本或可见范围变化后调用：可见的新版本按规则为订阅者入队（失败由定时补查兜底）
+  const reportChanged = (id) => subRoutes.onReportChanged(id);
 
   const briefingRoutes = createBriefingRoutes({ briefings, config, ctx, sendHtml,
     actor: (req) => req.admin.user, assetVer: () => assetVer, isAdmin: (req) => !!req.admin, topicsOpen: () => topicRoutes.submitOpen, setFlash });
@@ -535,7 +552,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return sendHtml(reply, pub.reportPage({
       report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
       isHistory: false, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
-      hiddenSections: req.admin ? hiddenOf(version) : [],
+      hiddenSections: req.admin ? hiddenOf(version) : [], subscribe: subRoutes.boxState(req, r.report, false),
     }));
   });
 
@@ -707,6 +724,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const redirectBack = (reply, url) => reply.redirect(url, 303);
 
     topicRoutes.registerAdmin(admin);
+    subRoutes.registerAdmin(admin);
     briefingRoutes.registerAdmin(admin);
     registerBriefingOAuthAdmin(admin, { oauth: briefingOAuth, briefings, config, ctx, sendHtml, totpSecret, checkTotp });
 
@@ -732,7 +750,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       if (!report) return notFound(reply, req);
       return sendHtml(reply, adm.reportAdminPage({
         report, review: topics.latestReviews([report.id]).get(report.id), versions: store.listVersions(report.id), groups: store.listGroups(),
-        group: report.group_id ? store.getGroup(report.group_id) : null, ...ctx(req, reply),
+        group: report.group_id ? store.getGroup(report.group_id) : null,
+        subscribers: { list: subscriptions.listForReport(report.id), stats: subscriptions.reportStats(report.id) }, ...ctx(req, reply),
       }));
     });
 
@@ -743,8 +762,9 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         visibility: b.visibility, pinned: b.pinned === '1', password: b.password ? String(b.password) : undefined,
         clearPassword: b.clear_password === '1',
       }, actor(req));
-      // 已上架的议题报告由私密改为公开时，通知议题提交人
+      // 已上架的议题报告由私密改为公开时，通知议题提交人；订阅者按当前公开版本处理
       if (r.status === 'published') topicRoutes.afterPublish(r.id, req);
+      reportChanged(r.id);
       setFlash(reply, r.visibility === 'private' && !r.password_hash ? 'warn' : 'ok',
         r.visibility === 'private' && !r.password_hash ? '已保存。私密报告尚未设置访问口令，读者暂时无法访问。' : '已保存');
       return redirectBack(reply, `/admin/reports/${r.id}`);
@@ -759,6 +779,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     admin.post('/admin/reports/:id/status', async (req, reply) => {
       const r = store.setStatus(req.params.id, req.body.status, actor(req));
       if (r.status === 'published') topicRoutes.afterPublish(r.id, req);
+      reportChanged(r.id);
       setFlash(reply, 'ok', r.status === 'published' ? `已上架：${r.title}` : `已下架：${r.title}`);
       const ref = req.headers.referer ? new URL(req.headers.referer, 'http://x') : null;
       return redirectBack(reply, ref && ref.pathname.startsWith('/admin') ? ref.pathname + ref.search : '/admin');
@@ -925,7 +946,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     admin.get('/admin/drafts/:id', async (req, reply) => {
       const draft = store.getDraft(req.params.id);
       if (!draft) { setFlash(reply, 'warn', '待审稿不存在或已处理'); return reply.redirect('/admin/drafts'); }
-      return sendHtml(reply, adm.draftReviewPage({ draft, reports: reportOptions(), ...ctx(req, reply) }));
+      return sendHtml(reply, adm.draftReviewPage({ draft, reports: reportOptions(),
+        subscribers: draft.target ? subscriptions.reportStats(draft.target.id).active : 0, ...ctx(req, reply) }));
     });
 
     admin.get('/admin/drafts/:id/preview', async (req, reply) => {
@@ -965,9 +987,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         publish: b.publish === '1',
         note: b.note ? String(b.note).slice(0, 200) : null,
         password: isNew && b.visibility === 'private' && b.password ? String(b.password) : null,
+        // 审核页带 notify_shown 时按勾选框决定；未显示勾选框（如暂无订阅者）时沿用待审稿记录的选择（--no-notify），默认通知
+        notify: b.notify_shown === '1' ? b.notify === '1' : undefined,
       }, actor(req));
       const r = res.report;
       if (b.publish === '1') topicRoutes.afterPublish(r.id, req);
+      reportChanged(r.id);
       const parts = [];
       if (res.unchanged) parts.push('内容与当前版本相同，未生成新版本');
       else parts.push(res.created ? `已创建报告，版本 r${res.version.seq}` : `已生成新版本 r${res.version.seq}`);
@@ -1076,6 +1101,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         adminUser: config.adminUser,
         backup: store.backupStatus(config.backupDir),
         notify: { settings: topicRoutes.notifySettings(), pushAvailable: topicRoutes.pushAvailable, mailAvailable: topicRoutes.mailAvailable },
+        subscriptions: subRoutes.settingsInfo(),
         security: {
           totp: !!totpSecret(), sessions: store.listSessions(), currentHash: sha256(req.admin.sid),
           allowList: config.adminAllowedIps, idleHours: config.sessionIdleHours, maxDays: config.sessionMaxDays,
@@ -1231,6 +1257,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         overrides: {
           category: b.category, tags: b.tags !== undefined ? b.tags : undefined, slug: b.slug, title: b.title,
           target: b.target, visibility: b.visibility, group: b.group, groupOrder: b.groupOrder, groupPrimary: b.groupPrimary,
+          notify: b.notify === false ? false : undefined,
         },
       });
       const s = draft.scan.summary;
@@ -1242,7 +1269,11 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
           target: draft.target ? draft.target.slug : null,
         });
       }
-      const res = store.commitDraft(draft.id, { publish: b.publish !== false, note: b.note ? String(b.note).slice(0, 200) : null }, req.apiActor);
+      const res = store.commitDraft(draft.id, {
+        publish: b.publish !== false, note: b.note ? String(b.note).slice(0, 200) : null, notify: b.notify !== false,
+      }, req.apiActor);
+      // 该入口不经过 afterPublish，订阅通知须单独触发
+      reportChanged(res.report.id);
       return {
         status: res.unchanged ? 'unchanged' : (res.created ? 'created' : 'updated'),
         published: res.report.status === 'published',
@@ -1262,6 +1293,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       const r = store.getReportBySlug(req.params.slug);
       if (!r) throw new UserError('报告不存在', 404);
       const res = store.setStatus(r.id, (req.body || {}).status, req.apiActor);
+      reportChanged(res.id);
       return { slug: res.slug, status: res.status };
     });
   });

@@ -339,6 +339,58 @@ export const MIGRATIONS = [
   `
   ALTER TABLE briefing_channels ADD COLUMN item_format TEXT NOT NULL DEFAULT 'standard_v1';
   `,
+  // v17：报告更新订阅。订阅按（报告, 邮箱）唯一；待发通知每个订阅最多一条，指向要通知的版本；
+  // reports.notified_seq 记录已处理到的版本序号，存量版本视为已处理，上线后不补发历史更新
+  `
+  ALTER TABLE reports ADD COLUMN notified_seq INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE versions ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;   -- 1 通知订阅者 | 0 不通知
+  UPDATE reports SET notified_seq = COALESCE((SELECT MAX(seq) FROM versions WHERE report_id = reports.id), 0);
+
+  CREATE TABLE report_subscriptions (
+    id INTEGER PRIMARY KEY,
+    public_id TEXT NOT NULL UNIQUE,        -- 随机标识：验证码页地址与退订令牌的组成部分
+    report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending 待校验 | active 已生效
+    since_seq INTEGER NOT NULL DEFAULT 0,  -- 激活时报告的最大版本序号，只通知之后的版本
+    verify_code_hash TEXT,
+    verify_expires_at TEXT,
+    verify_attempts INTEGER NOT NULL DEFAULT 0,
+    verify_sends INTEGER NOT NULL DEFAULT 0,
+    verify_sent_at TEXT,
+    submit_ip TEXT,
+    created_at TEXT NOT NULL,
+    activated_at TEXT,
+    UNIQUE (report_id, email)
+  );
+  CREATE INDEX idx_subs_status ON report_subscriptions(status, created_at);
+
+  CREATE TABLE mail_outbox (
+    id INTEGER PRIMARY KEY,
+    subscription_id INTEGER NOT NULL REFERENCES report_subscriptions(id) ON DELETE CASCADE,
+    report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+    version_id INTEGER NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending 待发 | sent 已发送 | failed 多次失败后放弃
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at TEXT NOT NULL,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    sent_at TEXT
+  );
+  CREATE UNIQUE INDEX idx_outbox_pending ON mail_outbox(subscription_id) WHERE status = 'pending';
+  CREATE INDEX idx_outbox_due ON mail_outbox(status, next_at);
+  CREATE INDEX idx_outbox_version ON mail_outbox(version_id);
+
+  -- 订阅邮件发送记录：只用于每日预算与每邮箱频率统计，邮箱以 HMAC 存储
+  CREATE TABLE sub_mail_log (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,                    -- verify 验证邮件 | update 更新通知
+    email_key TEXT NOT NULL,
+    sent_at TEXT NOT NULL
+  );
+  CREATE INDEX idx_sub_mail_log_at ON sub_mail_log(sent_at);
+  CREATE INDEX idx_sub_mail_log_email ON sub_mail_log(email_key, sent_at);
+  `,
 ];
 
 export function openDb(path) {
