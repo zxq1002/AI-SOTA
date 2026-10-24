@@ -740,8 +740,9 @@ test('审查 P2：在途重发遇到退订，不会以原标识复活记录；�
   const a = await subscribed(app, m, r.slug, 'revive@example.com');
   const oldToken = subs.unsubToken(subs.getByPublicId(a.sid));
   db.run("UPDATE report_subscriptions SET verify_sent_at = '2000-01-01T00:00:00.000Z'");
+  // 已生效订阅不能经 sid 重发（见第三轮 P2），同一竞态可经报告页以同一邮箱再次申请触发
   const hold = holdNextSend(m);
-  const resend = post(app, `/subscribe/${a.sid}/resend`, {});
+  const resend = post(app, `/r/${r.slug}/subscribe`, { email: 'revive@example.com' });
   await hold.inside;
   assert.equal(subs.unsubscribe(oldToken), true);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM report_subscriptions').n, 0);
@@ -816,4 +817,55 @@ test('审查 P2：激活时复核有效订阅上限，49 条有效订阅后两�
   assert.match(second.body, /最多订阅 50 篇/);
   assert.equal(db.get("SELECT COUNT(*) AS n FROM report_subscriptions WHERE email = 'cap@example.com' AND status = 'active'").n, 50);
   assert.equal(db.get('SELECT status FROM report_subscriptions WHERE public_id = :p', { p: b.sid }).status, 'pending');
+});
+
+test('审查（第三轮）P2：已生效且无待校验验证码的订阅不能凭 sid（可由退订令牌得到）触发重发', async () => {
+  const { app, db, m, subs } = await makeApp();
+  const r = await publish(app, 'v1.0');
+  const s = await subscribed(app, m, r.slug, 'noresend@example.com');
+  const token = subs.unsubToken(subs.getByPublicId(s.sid));
+  const sid = token.slice(0, token.lastIndexOf('.'));
+  assert.equal(sid, s.sid);
+  db.run("UPDATE report_subscriptions SET verify_sent_at = '2000-01-01T00:00:00.000Z'");
+  const before = m.sent.length;
+  const res = await post(app, `/subscribe/${sid}/resend`, {});
+  assert.equal(res.statusCode, 200);
+  assert.match(res.body, /订阅已生效/);
+  assert.equal(m.sent.length, before, '没有发出验证邮件');
+  assert.equal(subs.getByPublicId(sid).verify_code_hash, null);
+});
+
+test('审查（第三轮）P3：--draft --no-notify 在审核页未显示勾选框时仍生成静默版本', async () => {
+  const { app, db } = await makeApp();
+  const r = await publish(app, 'v1.0');
+  const admin = await adminCookie(app);
+  const rid = reportRow(db, r.slug).id;
+  const d = await publish(app, 'v1.1', { draft: true, notify: false });
+  const id = d.reviewUrl.split('/').pop();
+  const page = await app.inject({ url: `/admin/drafts/${id}`, cookies: admin.cookies });
+  assert.doesNotMatch(page.body, /name="notify_shown"/, '暂无订阅者时不显示勾选框');
+  await post(app, `/admin/drafts/${id}/commit`, { _csrf: admin.csrf, title: '订阅测试报告', target: String(rid), publish: '1' }, admin.cookies);
+  assert.equal(db.get('SELECT notify FROM versions WHERE seq = 2').notify, 0);
+  // 未带 --no-notify 的待审稿在同样情况下仍默认通知
+  const d2 = await publish(app, 'v1.2', { draft: true });
+  await post(app, `/admin/drafts/${d2.reviewUrl.split('/').pop()}/commit`, { _csrf: admin.csrf, title: '订阅测试报告', target: String(rid), publish: '1' }, admin.cookies);
+  assert.equal(db.get('SELECT notify FROM versions WHERE seq = 3').notify, 1);
+});
+
+test('审查（第三轮）P3：申请后、校验前报告转私密并更新，恢复公开时通知该订阅者', async () => {
+  const { app, db, m, subs } = await makeApp();
+  const r = await publish(app, 'v1.0');
+  const s = await subscribe(app, m, r.slug, 'gap@example.com');
+  const admin = await adminCookie(app);
+  const rid = reportRow(db, r.slug).id;
+  await post(app, `/admin/reports/${rid}`, { _csrf: admin.csrf, title: '订阅测试报告', visibility: 'private' }, admin.cookies);
+  await publish(app, 'v1.1', { note: '私密期间的更新' });
+  assert.equal((await post(app, `/subscribe/${s.sid}/verify`, { code: s.code })).statusCode, 200);
+  assert.equal(subs.getByPublicId(s.sid).since_seq, 1, '报告不可见时取 notified_seq');
+  await post(app, `/admin/reports/${rid}`, { _csrf: admin.csrf, title: '订阅测试报告', visibility: 'public' }, admin.cookies);
+  const rows = outbox(db);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].seq, 2);
+  await app.subscriptionRoutes.runSendLoop();
+  assert.match(updates(m)[0].text, /更新说明：私密期间的更新/);
 });

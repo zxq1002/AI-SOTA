@@ -1083,7 +1083,8 @@ export function createStore(db, { localConfig = {} } = {}) {
       } else {
         version = insertVersion(report, {
           content, label: meta.label, docDate: meta.docDate, sourceName: row.source_name, sourceSha: meta.sourceSha,
-          redactions: masked, scanSummary: result.summary, note: input.note, actor, notify: input.notify !== false,
+          // 提交时未明确选择则沿用上传时的选择（命令行 --draft --no-notify 记在待审稿元数据中）
+          redactions: masked, scanSummary: result.summary, note: input.note, actor, notify: (input.notify ?? savedMeta.notify) !== false,
         });
       }
       if (input.publish) {

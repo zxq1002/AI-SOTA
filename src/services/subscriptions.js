@@ -99,7 +99,9 @@ export function createSubscriptionStore(db, { audit }) {
   }
 
   /**
-   * 校验验证码；待校验记录通过后生效，since_seq 取报告当前最大版本序号（不改报告级 notified_seq）。
+   * 校验验证码；待校验记录通过后生效（不改报告级 notified_seq）。since_seq：报告当前公开时取最大版本序号，
+   * 激活前已公开、尚待补查的版本不再通知新订阅者；报告当前不可见时取 notified_seq，
+   * 读者申请后、校验前在私密或下架期间产生的版本，恢复公开时仍会通知到该订阅者。
    * 事务只返回结果、不在事务内抛错：错误次数的累加须随事务提交，否则会被回滚；
    * 激活前在同一事务内复核同一邮箱的有效订阅上限
    */
@@ -119,9 +121,11 @@ export function createSubscriptionStore(db, { audit }) {
       if (s.status === 'pending') {
         const n = db.get("SELECT COUNT(*) AS n FROM report_subscriptions WHERE email = :email AND status = 'active'", { email: s.email }).n;
         if (n >= MAX_PER_EMAIL) return { error: [`同一邮箱最多订阅 ${MAX_PER_EMAIL} 篇报告`, 429] };
+        const rep = db.get('SELECT * FROM reports WHERE id = :id', { id: s.report_id });
+        const since = isSubscribable(rep) ? maxSeq(s.report_id) : (rep ? rep.notified_seq : 0);
         db.run(`UPDATE report_subscriptions SET status = 'active', since_seq = :seq, activated_at = :t,
           verify_code_hash = NULL, verify_expires_at = NULL, verify_attempts = 0, verify_sends = 0 WHERE id = :id`,
-        { seq: maxSeq(s.report_id), t, id: s.id });
+        { seq: since, t, id: s.id });
         const r = db.get('SELECT slug FROM reports WHERE id = :id', { id: s.report_id });
         audit('subscriber', 'subscription.create', r ? r.slug : `report#${s.report_id}`, { email: maskEmail(s.email) });
       } else {

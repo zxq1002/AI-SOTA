@@ -987,8 +987,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         publish: b.publish === '1',
         note: b.note ? String(b.note).slice(0, 200) : null,
         password: isNew && b.visibility === 'private' && b.password ? String(b.password) : null,
-        // 审核页带 notify_shown 时按勾选框决定；表单未提供该选项时保持默认通知
-        notify: b.notify_shown === '1' ? b.notify === '1' : true,
+        // 审核页带 notify_shown 时按勾选框决定；未显示勾选框（如暂无订阅者）时沿用待审稿记录的选择（--no-notify），默认通知
+        notify: b.notify_shown === '1' ? b.notify === '1' : undefined,
       }, actor(req));
       const r = res.report;
       if (b.publish === '1') topicRoutes.afterPublish(r.id, req);

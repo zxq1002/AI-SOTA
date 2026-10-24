@@ -147,6 +147,12 @@ export function createSubscriptionRoutes(d) {
       const x = loadSub(req);
       if (!x || !gateOpen(req)) return notFound(reply, req);
       noStore(reply);
+      // 与 GET 一致：没有待校验验证码时不重发。sid 可从退订令牌前缀得到，不能凭它向已生效订阅者的邮箱发信
+      if (!x.sub.verify_code_hash) {
+        return x.sub.status === 'active'
+          ? result(req, reply, '订阅已生效', '报告发布新版本时会邮件通知你。', 200, x.report)
+          : result(req, reply, '验证码已失效', '请回到报告页重新订阅。', 410, x.report);
+      }
       const again = (error, status) => sendHtml(reply, sv.subscribeVerifyPage({ ...view(x), error, ...page(req) }), status);
       if (!sameOrigin(req)) return again('来源校验失败，请刷新页面后重试。', 403);
       const key = clientKey(req.ip);
