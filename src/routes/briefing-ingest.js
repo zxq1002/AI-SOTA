@@ -177,11 +177,14 @@ function authorizationShape(header) {
 function rejectionFields(req, { status, code, message, rpcCode }) {
   const mcp = req.routeOptions?.url === MCP_PATH;
   const identity = req.briefingIdentity;
-  const malformed = !identity && !req.briefingTokenPresented && req.headers.authorization !== undefined;
+  const hasHeader = req.headers.authorization !== undefined;
+  // briefingTokenPresented 在 Host、HTTPS、Origin 等前置检查通过后才设置：undefined 表示凭据尚未检查（unchecked），
+  // 只有已检查且为 false 才是格式不合规（malformed）。
+  const malformed = !identity && req.briefingTokenPresented === false && hasHeader;
   const fields = {
     // 本站错误消息是固定模板；SDK 的校验消息只含字段路径与期望类型，压成一行后截断
     endpoint: req.routeOptions?.url || MCP_PATH, status, code: clip(code, 60), message: clip(typeof message === 'string' ? message.replace(/\s+/g, ' ') : message, 200), rpcCode,
-    credential: identity ? identity.kind || identity.type || 'fixed' : req.briefingTokenPresented ? 'rejected' : malformed ? 'malformed' : 'none',
+    credential: identity ? identity.kind || identity.type || 'fixed' : req.briefingTokenPresented ? 'rejected' : malformed ? 'malformed' : hasHeader ? 'unchecked' : 'none',
     ...(malformed ? authorizationShape(req.headers.authorization) : {}),
     channel: clip(identity?.channelKey ?? identity?.channel_key, 60),
     userAgent: clip(req.headers['user-agent'], 160), contentType: clip(req.headers['content-type'], 100),

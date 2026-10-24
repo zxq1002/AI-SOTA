@@ -290,6 +290,36 @@ test('Malformed Authorization headers are logged as client configuration errors 
   assert.ok(!JSON.stringify(f.warnings).includes(f.token.token));
 });
 
+test('Requests rejected before the credential check log the credential as unchecked, not malformed', async t => {
+  const f = await fixture(t);
+  // 有效凭据 + 认证前的传输检查失败：凭据尚未检查，不能标为格式不合规
+  const cases = [
+    [{ host: 'other.test' }, 'host_not_allowed'],
+    [{ 'x-forwarded-proto': 'http' }, 'https_required'],
+    [{ origin: 'https://evil.test' }, 'origin_not_allowed'],
+  ];
+  for (const [headers, code] of cases) {
+    const before = f.warnings.length;
+    const response = await f.rpc('tools/list', {}, { headers });
+    assert.equal(response.statusCode, 403, code);
+    assert.equal(f.warnings.length, before + 1, code);
+    const fields = f.warnings.at(-1)[0].briefingRejected;
+    assert.equal(fields.code, code);
+    assert.equal(fields.credential, 'unchecked', code);
+    assert.equal(fields.authScheme, undefined, code);
+    assert.equal(fields.authIssue, undefined, code);
+  }
+  // 不带头时仍为 none
+  const noHeader = await f.app.inject({ method: 'POST', url: PATH, headers: { ...secureHeaders, host: 'other.test' }, payload: {} });
+  assert.equal(noHeader.statusCode, 403);
+  assert.equal(f.warnings.at(-1)[0].briefingRejected.credential, 'none');
+  // HTTP 入口同样
+  const http = await f.post(f.payload(), { host: 'other.test' });
+  assert.equal(http.statusCode, 403);
+  assert.equal(f.warnings.at(-1)[0].briefingRejected.credential, 'unchecked');
+  assert.ok(!JSON.stringify(f.warnings).includes(f.token.token));
+});
+
 test('MCP 2026-07-28 discovery, list and calls carry complete results and only three appropriately annotated tools', async t => {
   const f = await fixture(t);
   const discovery = await f.rpc('server/discover');
