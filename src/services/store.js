@@ -11,6 +11,7 @@ import { parseTerms } from '../lib/doc-history.js';
 import { sha256, hashPassword, newToken } from '../lib/auth.js';
 import { setCategories, categories, getCategory, normCategory, fallbackCategory, KEY_RE } from '../lib/categories.js';
 import { isIconKey, DEFAULT_ICON } from '../views/cat-icons.js';
+import { newShortCode, isShortCode } from '../lib/short-code.js';
 
 export class UserError extends Error {
   constructor(message, status = 400) {
@@ -524,6 +525,31 @@ export function createStore(db, { localConfig = {} } = {}) {
 
   function getReportBySlug(slug) {
     return db.get(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id WHERE r.slug = :slug`, { slug: String(slug) }) || null;
+  }
+
+  // 短链接 /s/<短码> 解析；格式不符的直接返回 null，不查库
+  function getReportByShortCode(code) {
+    if (!isShortCode(code)) return null;
+    return db.get(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id WHERE r.short_code = :code`, { code }) || null;
+  }
+
+  // 分配一个未被占用的短码；组合约 3.1×10¹⁰ 种，碰撞概率极低，重试只为兜底
+  function uniqueShortCode() {
+    for (let i = 0; i < 20; i++) {
+      const code = newShortCode();
+      if (!db.get('SELECT 1 AS x FROM reports WHERE short_code = :code', { code })) return code;
+    }
+    throw new Error('无法分配短链接短码');
+  }
+
+  // 启动时为没有短码的报告补齐（v18 迁移前的存量报告）；短码一经分配不再变化，改链接标识不影响短链接
+  function assignShortCodes() {
+    const rows = db.all('SELECT id FROM reports WHERE short_code IS NULL');
+    if (!rows.length) return 0;
+    db.tx(() => {
+      for (const r of rows) db.run('UPDATE reports SET short_code = :code WHERE id = :id AND short_code IS NULL', { code: uniqueShortCode(), id: r.id });
+    });
+    return rows.length;
   }
 
   function findBySourceKey(key) {
@@ -1057,9 +1083,9 @@ export function createStore(db, { localConfig = {} } = {}) {
       let created = false;
       if (!report) {
         const slug = uniqueSlug(meta.slug || meta.sourceKey || meta.title);
-        const rid = Number(db.run(`INSERT INTO reports(slug, source_key, title, summary, category, tags, status, visibility,
-            password_hash, created_at, updated_at) VALUES(:slug, :key, :title, :summary, :category, :tags, 'draft', :vis, :pw, :t, :t)`, {
-          slug, key: meta.sourceKey || slug, title: String(meta.title || '未命名报告').slice(0, 200), summary: String(meta.summary || '').slice(0, 400),
+        const rid = Number(db.run(`INSERT INTO reports(slug, short_code, source_key, title, summary, category, tags, status, visibility,
+            password_hash, created_at, updated_at) VALUES(:slug, :code, :key, :title, :summary, :category, :tags, 'draft', :vis, :pw, :t, :t)`, {
+          slug, code: uniqueShortCode(), key: meta.sourceKey || slug, title: String(meta.title || '未命名报告').slice(0, 200), summary: String(meta.summary || '').slice(0, 400),
           category: normCategory(meta.category) || fallbackCategory(), tags: normTags(meta.tags),
           vis: meta.visibility === 'private' ? 'private' : 'public', pw: input.password ? hashPassword(checkReportPassword(input.password)) : null, t,
         }).lastInsertRowid);
@@ -1225,12 +1251,13 @@ export function createStore(db, { localConfig = {} } = {}) {
   loadCategories();
   seedBuiltinRules();
   seedDefaults();
+  assignShortCodes();
 
   return {
     db, audit, listAudit, purgeAudit,
     createSession, getSession, deleteSession, deleteAllSessions, listSessions, purgeSessions,
     listRules, saveRule, deleteRule, listWhitelist, addWhitelist, removeWhitelist, scanText,
-    getReport, getReportBySlug, listReports, listFolded, snippet, publicTags, publicCounts, sitemapEntries, stats,
+    getReport, getReportBySlug, getReportByShortCode, assignShortCodes, listReports, listFolded, snippet, publicTags, publicCounts, sitemapEntries, stats,
     listVersions, getVersion, getVersionById, publicVersions, setVersionVisible, deleteVersion, restoreVersion,
     updateReport, setStatus, deleteReport,
     createDraft, getDraft, listDrafts, updateDraftContent, deleteDraft, commitDraft,

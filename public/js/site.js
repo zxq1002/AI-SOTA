@@ -1,4 +1,4 @@
-// 前台交互：主题切换、目录、阅读进度、代码复制、Mermaid 渲染与放大
+// 前台交互：主题切换、分享卡片、目录、阅读进度、代码复制、Mermaid 渲染与放大
 (function () {
   'use strict';
   var root = document.documentElement;
@@ -64,6 +64,42 @@
   // ---------- 版本切换 ----------
   var verSel = document.querySelector('[data-version-select]');
   if (verSel) verSel.addEventListener('change', function () { location.href = verSel.value; });
+
+  // ---------- 复制到剪贴板：非安全上下文（如 http 本地预览）回退到 execCommand ----------
+  function copyText(text, btn, label) {
+    var done = function () { btn.textContent = '已复制'; setTimeout(function () { btn.textContent = label; }, 1500); };
+    var fail = function () { btn.textContent = '复制失败'; };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done, fail);
+      return;
+    }
+    var ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) { fail(); }
+    document.body.removeChild(ta);
+  }
+
+  // ---------- 分享卡片 ----------
+  var sharePop = document.querySelector('[data-share-pop]');
+  if (sharePop) {
+    var shareUrl = sharePop.querySelector('[data-share-url]');
+    var shareCopy = sharePop.querySelector('[data-share-copy]');
+    // 站点未配置 PUBLIC_URL 时页面只给出站内路径，按当前站点补全
+    if (shareUrl.value.charAt(0) === '/') shareUrl.value = location.origin + shareUrl.value;
+    shareCopy.hidden = false;
+    shareCopy.addEventListener('click', function () { copyText(shareUrl.value, shareCopy, '复制链接'); });
+    shareUrl.addEventListener('focus', function () { shareUrl.select(); });
+    // 不支持原生 popover 的旧浏览器：由按钮切换显示，Esc 或点卡片外关闭
+    if (!Object.prototype.hasOwnProperty.call(HTMLElement.prototype, 'popover')) {
+      document.addEventListener('click', function (e) {
+        var t = e.target.closest && e.target.closest('[popovertarget="share-pop"]');
+        if (t) { sharePop.classList.toggle('open', t.getAttribute('popovertargetaction') !== 'hide' && !sharePop.classList.contains('open')); return; }
+        if (!sharePop.contains(e.target)) sharePop.classList.remove('open');
+      });
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape') sharePop.classList.remove('open'); });
+    }
+  }
 
   var prose = document.querySelector('[data-prose]');
   if (!prose) return;
@@ -352,19 +388,7 @@
     btn.type = 'button';
     btn.className = 'copy-btn';
     btn.textContent = '复制';
-    btn.addEventListener('click', function () {
-      var text = pre.querySelector('code').innerText;
-      var done = function () { btn.textContent = '已复制'; setTimeout(function () { btn.textContent = '复制'; }, 1500); };
-      if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(text).then(done, function () { btn.textContent = '复制失败'; });
-      } else {
-        var ta = document.createElement('textarea');
-        ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-        document.body.appendChild(ta); ta.select();
-        try { document.execCommand('copy'); done(); } catch (e) { btn.textContent = '复制失败'; }
-        document.body.removeChild(ta);
-      }
-    });
+    btn.addEventListener('click', function () { copyText(pre.querySelector('code').innerText, btn, '复制'); });
     pre.appendChild(btn);
   });
 

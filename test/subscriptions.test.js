@@ -617,7 +617,7 @@ test('迁移：v16 数据库升级后 notified_seq 等于各报告最大版本�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '17');
+    assert.equal(db.getMeta('schema_version'), '18');
     assert.equal(db.get('SELECT notified_seq FROM reports WHERE id = 1').notified_seq, 3);
     assert.equal(db.get('SELECT notified_seq FROM reports WHERE id = 2').notified_seq, 0);
     assert.equal(db.get('SELECT COUNT(*) AS n FROM versions WHERE notify = 1').n, 3);

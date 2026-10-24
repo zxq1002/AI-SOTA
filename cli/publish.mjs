@@ -169,6 +169,7 @@ async function publishFile(cfg, file, opts) {
   if (data.masked) console.log(`  已脱敏 ${data.masked} 处`);
   printHits(data.hits || [], data.summary);
   console.log(`  ${cyan(data.url)}`);
+  if (data.shortUrl) console.log(`  短链接 ${cyan(data.shortUrl)}`);
   return { ok: true };
 }
 
