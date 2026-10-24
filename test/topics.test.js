@@ -10,6 +10,7 @@ import { maskEmail, normEmail } from '../src/lib/mailer.js';
 import { newAccessCode } from '../src/services/topics.js';
 import { spawnSync } from 'node:child_process';
 import { trustedSiteOrigin } from '../src/lib/site-url.js';
+import { undoV17 } from './helpers/undo-migrations.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'report-topic-'));
 const base = {
@@ -680,13 +681,14 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
   // 撤销 v15：议题修改重提字段与历次版本表
   db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
+  undoV17(db);
   db.setMeta('schema_version', '6');
   db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,created_at,updated_at)
     VALUES('legacy','历史议题','正文','legacy@example.com','pending','old-hash','2026-10-02','2026-10-02')`);
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '16');
+    assert.equal(db.getMeta('schema_version'), '17');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
     assert.equal(topic.kind, 'discussion');
@@ -904,13 +906,14 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   db.exec('ALTER TABLE reports DROP COLUMN history_mode; ALTER TABLE reports DROP COLUMN history_hide; ALTER TABLE versions DROP COLUMN hidden_sections;');
   // 撤销 v15：议题修改重提字段与历次版本表
   db.exec('DROP TABLE topic_revisions; ALTER TABLE topics DROP COLUMN resubmit_allowed; ALTER TABLE topics DROP COLUMN resubmits;');
+  undoV17(db);
   db.setMeta('schema_version', '7');
   db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,verify_sends,verify_sent_at,created_at,updated_at)
     VALUES('v7','旧议题','正文','v7@example.com','unverified','old-hash',4,'2026-10-02','2026-10-02','2026-10-02')`);
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '16');
+    assert.equal(db.getMeta('schema_version'), '17');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);

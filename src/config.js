@@ -84,6 +84,8 @@ export const config = {
   // 管理员通知（PushPlus）：议题进入待审批时推送；未配置令牌则关闭。channel 默认 cmcc（新消息ClawBot），后台可改
   pushplus: { token: env.PUSHPLUS_TOKEN || '', channel: env.PUSHPLUS_CHANNEL || 'cmcc' },
   mailFrom: env.MAIL_FROM || env.SMTP_USER || '',
+  // 报告订阅邮件（验证码与更新通知合计）最近 24 小时的上限；设为 0 可紧急停止订阅发信
+  subscriptionDailyMax: env.SUBSCRIPTION_DAILY_MAX !== undefined && env.SUBSCRIPTION_DAILY_MAX !== '' ? Number(env.SUBSCRIPTION_DAILY_MAX) : 200,
   // 仅本地开发：未配置 SMTP 时把邮件打印到控制台（生产环境忽略）
   mailDevLog: env.NODE_ENV !== 'production' && bool(env.MAIL_DEV_LOG),
   // 讨论执行器（宿主机上的 discuss/worker.py）调用内部接口的令牌；未配置时内部接口不可用

@@ -996,6 +996,19 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .resend .hint { font-size: var(--fs-xs); }
 .link-btn { padding: 0; border: 0; background: none; color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: .22em; }
 
+/* 报告页：订阅更新（折叠表单） */
+.subscribe-box { margin-top: 12px; font-size: var(--fs-sm); }
+.subscribe-box summary { width: fit-content; color: var(--accent); cursor: pointer; }
+.subscribe-box form { max-width: 34rem; margin-top: 10px; }
+.subscribe-box .hint { margin: 0 0 8px; color: var(--muted); }
+.subscribe-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.subscribe-row input[type="email"] {
+  flex: 1 1 14rem; min-width: 0; height: 36px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: var(--radius);
+  background: var(--surface); color: var(--ink); font: inherit;
+}
+.tag-admin { color: var(--muted); font-size: var(--fs-xs); }
+@media (min-width: 1200px) { .doc-info-row > .subscribe-box { grid-column: 1 / -1; } }
+
 .page-intro .crumbs { font-size: var(--fs-sm); color: var(--muted); display: flex; gap: 10px; margin-bottom: 12px; }
 .page-intro .crumbs a { color: inherit; text-decoration: none; }
 .page-intro .crumbs a:hover { color: var(--accent); }

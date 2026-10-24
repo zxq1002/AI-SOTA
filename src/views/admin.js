@@ -267,7 +267,7 @@ export function draftsPage({ drafts, csrf, ...rest }) {
 }
 
 // ---------- 审核页 ----------
-export function draftReviewPage({ draft, reports, csrf, ...rest }) {
+export function draftReviewPage({ draft, reports, subscribers = 0, csrf, ...rest }) {
   const { meta, scan, target } = draft;
   const hits = scan.hits;
   const s = scan.summary;
@@ -355,6 +355,9 @@ export function draftReviewPage({ draft, reports, csrf, ...rest }) {
       <div class="field"><label for="summary">摘要</label><textarea id="summary" name="summary" maxlength="400">${meta.summary}</textarea></div>
       <div class="form-actions">
         <label class="check"><input type="checkbox" name="publish" value="1" ${!target || target.status === 'published' ? raw('checked') : ''}> 提交后上架</label>
+        ${subscribers
+          ? html`<input type="hidden" name="notify_shown" value="1"><label class="check" title="取消勾选则本次新版本不发通知，已在排队的通知不受影响"><input type="checkbox" name="notify" value="1" ${meta.notify !== false ? raw('checked') : ''}> 通知订阅者（${subscribers} 人）</label>`
+          : html`<label class="check muted" title="该报告暂无订阅者"><input type="checkbox" disabled> 通知订阅者（暂无订阅者）</label>`}
         <button class="btn primary" type="submit">提交</button>
         <span class="muted" style="font-size:var(--fs-sm)">${target && target.status === 'published' ? '该报告已上架，新版本提交后立即对读者生效。' : ''}</span>
       </div>
@@ -374,7 +377,7 @@ export function draftReviewPage({ draft, reports, csrf, ...rest }) {
 }
 
 // ---------- 报告详情 ----------
-export function reportAdminPage({ report, review, versions, groups = [], group = null, csrf, ...rest }) {
+export function reportAdminPage({ report, review, versions, groups = [], group = null, subscribers = null, csrf, ...rest }) {
   const base = `/r/${encodeURIComponent(report.slug)}`;
   const body = html`
   <div class="page-head">
@@ -450,6 +453,8 @@ export function reportAdminPage({ report, review, versions, groups = [], group =
   </form>
 
   ${historyPanel(report, csrf)}
+
+  ${subscribers ? subscribersPanel(report, subscribers, csrf) : ''}
 
   <form class="panel" method="post" action="/admin/reports/${report.id}/group">
     ${csrfField(csrf)}
@@ -730,6 +735,7 @@ const AUDIT_LABEL = {
   'category.create': '新增报告类型', 'category.update': '修改报告类型', 'category.delete': '删除报告类型',
   'group.primary': '设置主报告', 'group.create': '新建分组', 'group.update': '修改分组', 'group.delete': '删除分组', 'group.assign': '加入分组', 'group.remove': '移出分组', 'group.reorder': '调整组内顺序',
   'backup.policy': '修改备份策略', 'backup.delete': '删除备份',
+  'subscription.create': '新增订阅', 'subscription.delete': '读者退订', 'subscription.remove': '移除订阅者', 'settings.subscriptions': '修改订阅开关',
   'topic.approve': '通过议题', 'topic.reject': '拒绝议题', 'topic.cancel': '取消议题讨论', 'topic.requeue': '议题重新排队', 'topic.delete': '删除议题', 'topic.publish': '议题报告上架',
   'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'password.change.fail': '修改密码失败', 'backup.create': '手动备份',
 };
@@ -743,11 +749,34 @@ export function auditPage({ rows, ...rest }) {
   return adminLayout({ title: '操作记录', body, nav: 'audit', ...rest });
 }
 
+// 报告详情页的订阅者区块：邮箱已打码；暂缓指报告当前不可见、待恢复可见后再发的通知
+function subscribersPanel(report, { list, stats }, csrf) {
+  return html`<section class="panel" id="subscribers">
+    <h2>订阅者</h2>
+    <p class="desc">读者凭邮件验证码订阅本报告，发布新版本时收到邮件通知；邮箱已打码显示。审核提交时可选择本次不通知。</p>
+    <div class="stats" style="margin-bottom:12px">
+      <div class="stat"><b>${stats.active}</b><span>有效订阅</span></div>
+      <div class="stat"><b>${stats.pending}</b><span>待校验</span></div>
+      <div class="stat"><b>${stats.queued}</b><span>待发通知</span></div>
+      <div class="stat"><b>${stats.deferred}</b><span>暂缓（报告不可见）</span></div>
+      <div class="stat"><b>${stats.failed}</b><span>发送失败</span></div>
+    </div>
+    ${list.length ? html`<div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th>邮箱</th><th>状态</th><th>时间</th><th>操作</th></tr></thead>
+      <tbody>${list.map((s) => html`<tr>
+        <td>${s.email}</td>
+        <td>${s.status === 'active' ? html`<span class="badge ok">有效</span>` : html`<span class="badge">待校验</span>`}</td>
+        <td class="nowrap">${dateTime(s.activated_at || s.created_at)}</td>
+        <td>${postForm(`/admin/reports/${report.id}/subscribers/${s.id}/delete`, csrf, confirmBtn('移除', '确认移除'))}</td>
+      </tr>`)}</tbody></table></div>` : html`<p class="desc" style="margin:0">暂无订阅者。</p>`}
+  </section>`;
+}
+
 // ---------- 设置 ----------
 const mb = (n) => `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 2 : 1)} MB`;
 const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
-export function settingsPage({ csrf, backup, notify, info, security, adminUser = '', ...rest }) {
+export function settingsPage({ csrf, backup, notify, subscriptions = null, info, security, adminUser = '', ...rest }) {
   const body = html`
   <div class="page-head"><div><h1>设置</h1></div></div>
   <form class="panel" method="post" action="/admin/settings/password">
@@ -784,6 +813,17 @@ export function settingsPage({ csrf, backup, notify, info, security, adminUser =
     </div>
     <div class="form-actions"><button class="btn primary" type="submit">保存</button></div>
   </form>
+
+  ${subscriptions ? html`<form class="panel" id="subscriptions" method="post" action="/admin/settings/subscriptions">
+    ${csrfField(csrf)}
+    <h2>报告更新订阅</h2>
+    <p class="desc">读者在公开报告页凭邮件验证码订阅，报告发布新版本时收到邮件通知。关闭时订阅表单只对管理员显示（用于上线验收），已有订阅照常通知、可以退订。验证码与通知合计最近 24 小时最多 ${subscriptions.dailyMax} 封（<code class="inline">SUBSCRIPTION_DAILY_MAX</code>，设为 0 可紧急停止订阅发信），已发 ${subscriptions.sent24h} 封。</p>
+    ${subscriptions.available ? '' : html`<p class="hint">站点未配置 SMTP 或有效的 PUBLIC_URL，订阅入口对所有人隐藏。</p>`}
+    <div class="form-actions">
+      <label class="check"><input type="checkbox" name="open" value="1" ${subscriptions.open ? raw('checked') : ''} ${subscriptions.available ? '' : raw('disabled')}> 开放公开订阅</label>
+      <button class="btn primary" type="submit" ${subscriptions.available ? '' : raw('disabled')}>保存</button>
+    </div>
+  </form>` : ''}
 
   <section class="panel" id="backup">
     <h2>数据备份</h2>

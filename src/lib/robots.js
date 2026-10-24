@@ -37,6 +37,9 @@ export function robotsTxt({ origin } = {}) {
     'Disallow: /mcp/',
     'Disallow: /briefings-api/',
     'Disallow: /oauth/',
+    // 订阅验证码页与退订页的地址含订阅标识或令牌
+    'Disallow: /subscribe/',
+    'Disallow: /unsubscribe/',
     ...(origin ? ['', `Sitemap: ${origin}/sitemap.xml`] : []),
     '',
   ].join('\n');

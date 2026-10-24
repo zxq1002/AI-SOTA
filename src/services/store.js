@@ -788,18 +788,20 @@ export function createStore(db, { localConfig = {} } = {}) {
   }
   const parseList = (v) => { try { const x = JSON.parse(v || '[]'); return Array.isArray(x) ? x : []; } catch { return []; } };
 
-  function insertVersion(report, { content, label, docDate, sourceName, sourceSha, redactions, scanSummary, note, actor }) {
+  // notify：该版本是否通知订阅者（恢复旧版本、补充脱敏等对读者无实质变化的版本传 false）
+  function insertVersion(report, { content, label, docDate, sourceName, sourceSha, redactions, scanSummary, note, actor, notify = true }) {
     const r = renderForReader(content, report);
     const seq = (db.get('SELECT MAX(seq) AS m FROM versions WHERE report_id = :id', { id: report.id }).m || 0) + 1;
     const t = now();
     const vid = Number(db.run(`INSERT INTO versions(report_id, seq, label, doc_date, content, html, toc, render_rev, words,
-        source_name, source_sha256, content_sha256, redactions, scan_summary, note, public_visible, created_at, created_by, hidden_sections)
+        source_name, source_sha256, content_sha256, redactions, scan_summary, note, public_visible, created_at, created_by, hidden_sections, notify)
       VALUES(:rid, :seq, :label, :docDate, :content, :html, :toc, :rev, :words, :sourceName, :sourceSha, :contentSha,
-        :redactions, :scanSummary, :note, 0, :t, :actor, :hidden)`, {
+        :redactions, :scanSummary, :note, 0, :t, :actor, :hidden, :notify)`, {
       rid: report.id, seq, label: label || null, docDate: docDate || null, content, html: r.html, toc: JSON.stringify(r.toc),
       hidden: JSON.stringify(r.hiddenSections),
       rev: RENDER_REV, words: r.words, sourceName: sourceName || null, sourceSha: sourceSha || null, contentSha: sha256(content),
       redactions: redactions || 0, scanSummary: JSON.stringify(scanSummary || {}), note: note || null, t, actor: actor || null,
+      notify: notify ? 1 : 0,
     }).lastInsertRowid);
     db.run('UPDATE reports SET current_version_id = :vid, updated_at = :t WHERE id = :rid', { vid, t, rid: report.id });
     return { id: vid, seq };
@@ -830,7 +832,7 @@ export function createStore(db, { localConfig = {} } = {}) {
       if (r.current_version_id === v.id) throw new UserError('该版本已是当前版本');
       const nv = insertVersion(r, {
         content: v.content, label: v.label, docDate: v.doc_date, sourceName: v.source_name, sourceSha: v.source_sha256,
-        redactions: v.redactions, scanSummary: JSON.parse(v.scan_summary || '{}'), note: `恢复自 r${v.seq}`, actor,
+        redactions: v.redactions, scanSummary: JSON.parse(v.scan_summary || '{}'), note: `恢复自 r${v.seq}`, actor, notify: false,
       });
       audit(actor, 'version.restore', r.slug, `r${v.seq} → r${nv.seq}`);
       return nv;
@@ -954,6 +956,8 @@ export function createStore(db, { localConfig = {} } = {}) {
       topicId: overrides.topicId ? Number(overrides.topicId) : undefined,
       reportReview: overrides.reportReview ? true : undefined,
       topicPublicId: overrides.topicPublicId || undefined,
+      // 命令行 --no-notify：转入审核时作为审核页“通知订阅者”勾选框的默认值
+      notify: overrides.notify === false ? false : undefined,
     };
     const id = randomBytes(9).toString('base64url');
     const t = now();
@@ -992,7 +996,8 @@ export function createStore(db, { localConfig = {} } = {}) {
 
   /**
    * 提交待审稿：按处置决定脱敏，生成新报告或新版本
-   * input: { meta: {...}, decisions: {fp: 'mask'|'keep'|'allow'}, publish: boolean, note, requireDecisions, password }
+   * input: { meta: {...}, decisions: {fp: 'mask'|'keep'|'allow'}, publish: boolean, note, requireDecisions, password, notify }
+   * notify 为 false 时新版本不通知订阅者（默认通知）
    */
   function commitDraft(id, input = {}, actor) {
     return db.tx(() => {
@@ -1078,7 +1083,7 @@ export function createStore(db, { localConfig = {} } = {}) {
       } else {
         version = insertVersion(report, {
           content, label: meta.label, docDate: meta.docDate, sourceName: row.source_name, sourceSha: meta.sourceSha,
-          redactions: masked, scanSummary: result.summary, note: input.note, actor,
+          redactions: masked, scanSummary: result.summary, note: input.note, actor, notify: input.notify !== false,
         });
       }
       if (input.publish) {
@@ -1142,7 +1147,7 @@ export function createStore(db, { localConfig = {} } = {}) {
       if (!masked) return { masked: 0, metaChanged };
       const nv = insertVersion(r, {
         content, label: v.label, docDate: v.doc_date, sourceName: v.source_name, sourceSha: v.source_sha256,
-        redactions: v.redactions + masked, scanSummary: res.summary, note: `按新规则补充脱敏 ${masked} 处`, actor,
+        redactions: v.redactions + masked, scanSummary: res.summary, note: `按新规则补充脱敏 ${masked} 处`, actor, notify: false,
       });
       audit(actor, 'version.redact', r.slug, { seq: nv.seq, masked });
       return { masked, seq: nv.seq, metaChanged };

@@ -41,6 +41,10 @@ async function maintenance() {
     // 未通过的议题按删除期限清理：随每 10 分钟的维护执行，实际删除最多晚于期限 10 分钟
     const rejected = app.topics.purgeRejected();
     if (rejected) app.log.info(`已删除 ${rejected} 个超过保留期限的未通过议题`);
+    // 报告订阅：补查遗漏入队的公开新版本；清理超过 24 小时未校验的订阅与过期的发送记录
+    const rec = app.subscriptions.reconcile();
+    if (rec.queued) app.log.info(`订阅补查：${rec.reports} 篇报告补入 ${rec.queued} 条通知`);
+    app.subscriptions.purge();
     // Briefing TTL and OAuth codes/windows use their own lifecycle, not report drafts.
     app.briefings.purgeExpiredCandidates();
     await app.briefingOAuth.maintain();
@@ -54,6 +58,11 @@ async function maintenance() {
 }
 setTimeout(maintenance, 60 * 1000).unref();
 setInterval(maintenance, 10 * 60 * 1000).unref();
+
+// 订阅通知发信循环：每 60 秒一轮；上一轮未结束时本轮跳过（发信器内部防重入）
+setInterval(() => {
+  app.subscriptionRoutes.runSendLoop().catch((e) => app.log.error(e, '订阅通知发信循环失败'));
+}, 60 * 1000).unref();
 
 async function shutdown(sig) {
   app.log.info(`收到 ${sig}，正在关闭`);

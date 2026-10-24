@@ -3,13 +3,13 @@ import nodemailer from 'nodemailer';
 
 /**
  * @param {{ smtp: { host, port, secure, user, pass }, mailFrom: string }} config
- * @returns {{ send(msg: { to: string, subject: string, text: string }): Promise<void> } | null}
+ * @returns {{ send(msg: { to: string, subject: string, text: string, headers?: object }): Promise<void> } | null}
  */
 export function createMailer(config) {
   const s = config.smtp || {};
   // 本地开发：MAIL_DEV_LOG=1 时把邮件打印到控制台，便于不配置 SMTP 预览议题流程
   if (!s.host && config.mailDevLog) {
-    return { async send(m) { console.log(`\n[开发邮件] 收件人 ${m.to}\n主题：${m.subject}\n${m.text}\n`); } };
+    return { async send(m) { console.log(`\n[开发邮件] 收件人 ${m.to}\n主题：${m.subject}${m.headers ? `\n邮件头：${JSON.stringify(m.headers)}` : ''}\n${m.text}\n`); } };
   }
   if (!s.host || !config.mailFrom) return null;
   const transport = nodemailer.createTransport({
@@ -23,8 +23,9 @@ export function createMailer(config) {
     socketTimeout: 20000,
   });
   return {
-    async send({ to, subject, text }) {
-      await transport.sendMail({ from: config.mailFrom, to, subject, text });
+    // headers：附加邮件头（如订阅通知的 List-Unsubscribe），由调用方保证不含换行
+    async send({ to, subject, text, headers }) {
+      await transport.sendMail({ from: config.mailFrom, to, subject, text, ...(headers ? { headers } : {}) });
     },
   };
 }

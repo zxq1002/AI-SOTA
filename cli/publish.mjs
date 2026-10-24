@@ -112,7 +112,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) { opts._.push(a); continue; }
     const [k, v] = a.slice(2).split('=');
-    const flags = ['draft', 'no-publish', 'private', 'new', 'yes', 'all', 'help', 'json', 'group-primary'];
+    const flags = ['draft', 'no-publish', 'no-notify', 'private', 'new', 'yes', 'all', 'help', 'json', 'group-primary'];
     if (flags.includes(k)) opts[k] = true;
     else opts[k] = v !== undefined ? v : argv[++i];
   }
@@ -148,6 +148,8 @@ async function publishFile(cfg, file, opts) {
     note: opts.note,
     draft: !!opts.draft,
     publish: !opts['no-publish'],
+    // 只在指定 --no-notify 时发送，未指定时站点默认通知订阅者
+    notify: opts['no-notify'] ? false : undefined,
     visibility: opts.private ? 'private' : undefined,
     target: opts.new ? 'new' : undefined,
     group: opts.group,
@@ -246,12 +248,13 @@ function printHelp() {
   --tags 标签1,标签2               标签（不指定时，新报告按内容自动建议）
   --slug 标识                      指定链接标识；也用于匹配已有报告
   --new                            强制作为新报告，不匹配已有报告
-  --note 备注                      版本备注
+  --note 备注                      版本备注；通知订阅者时作为邮件中的“更新说明”
   --group 分组名称或标识            加入关联分组（不存在则新建），配合 --group-order 指定组内顺序
   --group-primary                  设为该分组的主报告（首页分组呈现时代表整组）
   --private                        新报告设为私密（口令在后台设置）
   --draft                          只上传到待审核，不直接生成版本
   --no-publish                     生成版本但不上架（已上架的报告不受影响）
+  --no-notify                      本次新版本不邮件通知订阅者（默认通知；配合 --draft 时作为审核页的默认选项）
 
 环境变量 REPORT_SITE_URL、REPORT_SITE_TOKEN 可覆盖配置文件 ${CONFIG_PATH}
 本地报告目录在配置文件的 sources 中设置，例如：
