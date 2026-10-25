@@ -97,7 +97,7 @@ test('后台报告再审议：完整快照、通过后更新原报告、保留�
   assert.equal((await s.post(`/admin/topics/${topic.id}/publish`)).headers.location, `/admin/reports/${r.id}`);
   assert.equal(s.app.store.getReport(r.id).cur_seq, 2, '再次应用不生成重复版本');
   await new Promise((ok) => setImmediate(ok));
-  assert.equal(s.sent.length, 0, '内部任务不向外发送邮件');
+  assert.equal(s.sent.length, 0, '未启用管理员邮件时，内部任务不向提交人发送邮件');
   const second = await s.submit(current);
   assert.equal(second.statusCode, 303);
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM topics').n, 2, '再次审议使用新任务，保留上次记录');

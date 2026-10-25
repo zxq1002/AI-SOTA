@@ -1,0 +1,159 @@
+// 讨论完成与中断复用管理员通知；与提交人邮件、重新排队和渠道故障的边界。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb } from '../src/db.js';
+import { buildApp } from '../src/app.js';
+
+const worker = { authorization: 'Bearer admin-notice-worker', host: '127.0.0.1:3080' };
+const adminEmail = 'admin@example.com';
+const readerEmail = 'reader@example.com';
+const privateBody = '内部讨论要求，不应放入管理员通知正文。';
+const privateResult = '仅在后台查看的终稿正文。';
+const privateError = '内部诊断详情，不应直接推送。';
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+async function setup(t, { push = true, mail = true, pushAvailable = true, mailAvailable = true,
+  failPush = false, failMail = false, publicUrl = 'https://reports.test' } = {}) {
+  const db = openDb(':memory:');
+  const sent = [], pushed = [];
+  db.setMeta('admin_notify', JSON.stringify({ push: { enabled: push, channel: 'wechat' }, mail: { enabled: mail, to: adminEmail } }));
+  const app = buildApp({ db, config: {
+    siteTitle: '测试站点', brandName: '测试品牌', publicUrl, sessionSecret: 'notice-test-secret',
+    workerToken: 'admin-notice-worker', secureCookies: false, maxUploadMB: 5,
+    localConfigPath: '/nonexistent/topic-admin-notice.json',
+  }, pusher: pushAvailable ? { send: async (msg) => {
+    if (failPush) throw new Error('push unavailable');
+    pushed.push(msg);
+  } } : null, mailer: mailAvailable ? { send: async (msg) => {
+    if (failMail && msg.to === adminEmail) throw new Error('mail unavailable');
+    sent.push(msg);
+  } } : null });
+  await app.ready();
+  t.after(async () => { await app.close(); db.close(); });
+
+  let count = 0;
+  function seed(kind = 'report_review') {
+    count++;
+    if (kind === 'report_review') {
+      const draft = app.store.createDraft({ sourceName: `待审议报告-${count}.md`, raw: '# 待审议报告\n\n原报告正文。',
+        actor: 'test', overrides: { target: 'new', visibility: 'private' } });
+      const report = app.store.commitDraft(draft.id, {}, 'test').report;
+      const topic = app.topics.createReportReview({ reportId: report.id, versionId: report.current_version_id, body: privateBody }, 'test');
+      return { topic, report };
+    }
+    const created = app.topics.create({ title: `读者议题-${count}`, body: privateBody, email: readerEmail });
+    app.topics.verifyByCode(created.topic.public_id, created.verifyCode);
+    return { topic: app.topics.approve(created.topic.id, 'test') };
+  }
+
+  const result = (topic, status) => app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/${status === 'completed' ? 'complete' : 'fail'}`,
+    headers: worker, payload: status === 'completed' ? { markdown: `# 终稿\n\n${privateResult}`, title: '终稿', summary: privateResult } : { message: privateError } });
+  return { app, db, sent, pushed, seed, result };
+}
+
+for (const kind of ['discussion', 'report_review']) {
+  for (const status of ['completed', 'failed']) {
+    test(`${kind} ${status}：按后台渠道通知，重复回调不重复发送`, async (t) => {
+      const s = await setup(t);
+      const { topic, report } = s.seed(kind);
+      assert.equal(s.app.topics.claim().topic.id, topic.id);
+      const response = await s.result(topic, status);
+      assert.equal(response.statusCode, 200, response.body);
+      assert.equal(s.app.topics.get(topic.id).status, status);
+      await flush();
+
+      const adminMessages = s.sent.filter((msg) => msg.to === adminEmail);
+      assert.equal(adminMessages.length, 1);
+      assert.equal(s.pushed.length, 1);
+      assert.equal(s.pushed[0].channel, 'wechat');
+      const expected = `${kind === 'report_review' ? '报告再次审议' : '议题讨论'}${status === 'completed' ? '完成' : '中断'}`;
+      assert.ok(s.pushed[0].title.includes(expected));
+      assert.ok(adminMessages[0].subject.includes(expected));
+      for (const content of [s.pushed[0].content, adminMessages[0].text]) {
+        assert.ok(content.includes(topic.title));
+        assert.ok(content.includes(`https://reports.test/admin/topics/${topic.id}`));
+        assert.ok(!content.includes('127.0.0.1'));
+        for (const hidden of [privateBody, privateResult, privateError]) assert.ok(!content.includes(hidden));
+        if (status === 'failed') assert.match(content, /查看原因并处理/);
+        else assert.match(content, kind === 'report_review' ? /原报告尚未更新/ : /报告尚未发布/);
+      }
+      const readerMessages = s.sent.filter((msg) => msg.to === readerEmail);
+      assert.equal(readerMessages.length, kind === 'discussion' && status === 'completed' ? 1 : 0);
+      assert.ok(s.sent.every((msg) => [adminEmail, readerEmail].includes(msg.to)));
+      if (report) assert.equal(s.app.store.getReport(report.id).current_version_id, report.current_version_id);
+
+      assert.equal((await s.result(topic, status)).statusCode, 409);
+      await flush();
+      assert.equal(s.sent.filter((msg) => msg.to === adminEmail).length, 1);
+      assert.equal(s.pushed.length, 1);
+    });
+  }
+
+  test(`${kind}：重新排队后再次中断及完成都会通知`, async (t) => {
+    const s = await setup(t);
+    const { topic } = s.seed(kind);
+    for (const status of ['failed', 'failed', 'completed']) {
+      if (s.app.topics.get(topic.id).status === 'failed') s.app.topics.requeue(topic.id, 'test');
+      assert.equal(s.app.topics.claim().topic.id, topic.id);
+      assert.equal((await s.result(topic, status)).statusCode, 200);
+      await flush();
+    }
+    assert.equal(s.pushed.length, 3);
+    assert.equal(s.sent.filter((msg) => msg.to === adminEmail).length, 3);
+    assert.match(s.pushed[0].title, /中断/);
+    assert.match(s.pushed[1].title, /中断/);
+    assert.match(s.pushed[2].title, /完成/);
+  });
+}
+
+for (const options of [
+  { name: '仅推送', push: true, mail: false, pushes: 2, mails: 0 },
+  { name: '仅邮件', push: false, mail: true, pushes: 0, mails: 2 },
+  { name: '全部关闭', push: false, mail: false, pushes: 0, mails: 0 },
+  { name: '渠道未配置', pushAvailable: false, mailAvailable: false, pushes: 0, mails: 0 },
+]) {
+  test(`管理员通知遵循渠道设置：${options.name}`, async (t) => {
+    const s = await setup(t, options);
+    for (const status of ['completed', 'failed']) {
+      const { topic } = s.seed();
+      s.app.topics.claim();
+      assert.equal((await s.result(topic, status)).statusCode, 200);
+      assert.equal(s.app.topics.get(topic.id).status, status);
+      await flush();
+    }
+    assert.equal(s.pushed.length, options.pushes);
+    assert.equal(s.sent.length, options.mails);
+  });
+}
+
+for (const options of [{ failPush: true }, { failMail: true }, { failPush: true, failMail: true }]) {
+  test(`通知渠道失败不影响完成或中断，也不阻断另一渠道：${JSON.stringify(options)}`, async (t) => {
+    const s = await setup(t, options);
+    for (const status of ['completed', 'failed']) {
+      const { topic } = s.seed();
+      s.app.topics.claim();
+      assert.equal((await s.result(topic, status)).statusCode, 200);
+      await flush();
+      assert.equal(s.app.topics.get(topic.id).status, status);
+      const events = s.app.topics.events(topic.id, { includeInternal: true }).filter((event) => event.kind === 'mail');
+      assert.equal(events.length, Number(!!options.failPush) + Number(!!options.failMail));
+      assert.ok(events.every((event) => event.internal && /管理员.*通知发送失败/.test(event.message)));
+      assert.ok(events.every((event) => event.message.includes(status === 'completed' ? '完成' : '中断')));
+      assert.ok(!s.app.topics.events(topic.id).some((event) => event.kind === 'mail'));
+    }
+    assert.equal(s.pushed.length, options.failPush ? 0 : 2);
+    assert.equal(s.sent.length, options.failMail ? 0 : 2);
+  });
+}
+
+test('再审议没有 SMTP 或 PUBLIC_URL 时仍可完成并推送，省略不可用的链接', async (t) => {
+  const s = await setup(t, { mailAvailable: false, publicUrl: '' });
+  const { topic } = s.seed();
+  s.app.topics.claim();
+  assert.equal((await s.result(topic, 'completed')).statusCode, 200);
+  await flush();
+  assert.equal(s.pushed.length, 1);
+  assert.match(s.pushed[0].title, /报告再次审议完成/);
+  assert.ok(!s.pushed[0].content.includes('http'));
+  assert.ok(!s.pushed[0].content.includes('处理：'));
+});

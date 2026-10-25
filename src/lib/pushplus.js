@@ -33,3 +33,16 @@ export function pendingApprovalPush({ topic, adminUrl }) {
     content: `有新议题等待管理员审批\n标题：${topic.title}\n摘要：${body.length > 120 ? `${body.slice(0, 120)}…` : body}${adminUrl ? `\n审批：${adminUrl}` : ''}`,
   };
 }
+
+// 完成与中断只提示后台处理，不把尚未审核的终稿、审议要求或错误详情发往通知渠道。
+export function topicResultNotice({ topic, adminUrl }) {
+  const review = topic.kind === 'report_review';
+  const failed = topic.status === 'failed';
+  const result = `${review ? '报告再次审议' : '议题讨论'}${failed ? '中断' : '完成'}`;
+  const action = failed ? '请在后台查看原因并处理。'
+    : review ? '请审核终稿并更新原报告，原报告尚未更新。' : '请审核终稿并上架报告，报告尚未发布。';
+  return {
+    title: `${result}：${topic.title}`,
+    content: `${result}\n标题：${topic.title}\n${action}${adminUrl ? `\n处理：${adminUrl}` : ''}`,
+  };
+}

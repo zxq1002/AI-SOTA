@@ -6,7 +6,7 @@ import { renderMarkdown } from '../lib/markdown.js';
 import * as tv from '../views/topics.js';
 import * as atv from '../views/admin-topics.js';
 import * as mail from '../lib/topic-mail.js';
-import { pendingApprovalPush } from '../lib/pushplus.js';
+import { pendingApprovalPush, topicResultNotice } from '../lib/pushplus.js';
 import { readNotifySettings, saveNotifySettings } from '../lib/admin-notify.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { TOPIC_ITEM_ID_MAX } from '../lib/briefing-items.js';
@@ -76,11 +76,11 @@ export function createTopicRoutes(d) {
 
   const notifySettings = () => readNotifySettings(store.db, config);
 
-  // 议题进入待审批时通知管理员（PushPlus、邮件，按“设置”页启用的方式）；
-  // 失败只记日志与议题内部动态，不影响校验流程
-  function notifyAdmin(t) {
+  // 待审批、讨论完成或中断时通知管理员，复用“设置”页的 PushPlus 与邮件渠道；
+  // 失败只记日志与议题内部动态，不影响状态处理。
+  function notifyAdmin(t, notice = pendingApprovalPush) {
     const s = notifySettings();
-    const msg = pendingApprovalPush({ topic: t, adminUrl: mailUrl(`/admin/topics/${t.id}`) });
+    const msg = notice({ topic: t, adminUrl: mailUrl(`/admin/topics/${t.id}`) });
     const jobs = [];
     if (pusher && s.push.enabled) jobs.push(['PushPlus', () => pusher.send({ ...msg, channel: s.push.channel })]);
     if (mailer && s.mail.enabled && s.mail.to) {
@@ -89,7 +89,7 @@ export function createTopicRoutes(d) {
     return Promise.all(jobs.map(([name, run]) => Promise.resolve().then(run).catch((e) => {
       log.error(e, `议题 ${t.public_id} 管理员${name}通知发送失败`);
       try {
-        if (topics.get(t.id)?.public_id === t.public_id) topics.event(t.id, { kind: 'mail', message: `管理员${name}通知发送失败：${e.message}`, internal: true });
+        if (topics.get(t.id)?.public_id === t.public_id) topics.event(t.id, { kind: 'mail', message: `管理员${name}通知发送失败（${msg.title}）：${e.message}`, internal: true });
       } catch (recordError) {
         log.error(recordError, `议题 ${t.public_id} 通知失败记录写入失败`);
       }
@@ -601,11 +601,13 @@ export function createTopicRoutes(d) {
         const b = req.body || {};
         const t = topics.complete(req.params.id, { markdown: b.markdown, title: b.title, summary: b.summary });
         notify(t, mail.completedMail({ topic: t, detailUrl: detailUrl(t) }));
+        notifyAdmin(t, topicResultNotice);
         return { ok: true, status: t.status };
       });
 
       w.post('/internal/worker/topics/:id/fail', async (req) => {
         const t = topics.fail(req.params.id, String((req.body || {}).message || '').slice(0, 2000));
+        notifyAdmin(t, topicResultNotice);
         return { ok: true, status: t.status };
       });
     });
