@@ -80,8 +80,8 @@ test('关于页按锁定规约展示固定五席、强度与有效复审门槛�
   assert.match(page, /第二主持（不计票）/);
   assert.match(page, /仅收集独立意见、缺少必要产物或表决无法核对的轮次不能判为通过/);
   assert.match(page, /达到硬上限仍未满足通过条件，讨论中断/);
-  assert.match(page, /或需请提出问题的席位定向复核时进入此轮/);
-  assert.match(page, /至少两家 APPROVE/);
+  assert.match(page, /或强席位缺席导致复审无效时进入此轮/);
+  assert.match(page, /至少两席赞成/);
   assert.match(page, /已有报告再次审议/);
   assert.match(page, /11\.14\.0（讨论组固定副本）/);
   assert.match(page, /2026 年 10 月 21 日/);
@@ -91,6 +91,15 @@ test('关于页按锁定规约展示固定五席、强度与有效复审门槛�
   assert.match(page, /终审后终稿若有改动，须重新复核/);
   assert.ok(!page.includes('https://github.com/zxq1002/AI-Discussion-Group'), '公开页面不链接私有仓库');
   for (const old of ['主持席 ×2', '试点', '旗舰模型', '≥ 11.9.2', '--members', '--max-cost']) assert.ok(!page.includes(old), old);
+  // 读者视角：名称与站点一致，不出现英文表决词；引用由主持人核实（规范“质量要求”），定稿细则折叠
+  assert.match(page, /<h1>AI <span>讨论组<\/span><\/h1>/);
+  for (const jargon of ['AI 专家', 'APPROVE', '逐条闭环</b>']) assert.ok(!page.includes(jargon), jargon);
+  assert.ok(cards[0].includes('引用由本席核实后才写入报告'));
+  assert.ok(!cards[3].includes('引用'), '核验席卡片不写引用核实职责');
+  const fold = page.match(/<details class="rule-fold"><summary>查看完整通过条件<\/summary>([\s\S]*?)<\/details>/);
+  assert.ok(fold, '定稿细则折叠');
+  assert.equal((fold[1].match(/class="rule"/g) || []).length, 5);
+  assert.match(page, /短链接与二维码分享，读者还可以用邮箱订阅报告更新/);
 });
 
 test('首页大标题：竖线强制换行，标点处分段，内容转义', () => {
