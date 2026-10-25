@@ -923,6 +923,8 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .st .d { color: var(--ink-2); margin-top: 2px; padding-left: 4.4rem; }
 .st .rule { display: flex; align-items: baseline; gap: 10px; margin-top: 8px; padding-left: 4.4rem; font-weight: 500; color: var(--ink); }
 .st .rule .tag { flex: none; font-size: .75rem; font-weight: 600; color: var(--c); border: 1.5px solid currentColor; border-radius: 5px; padding: 1px 7px; }
+.st .rule-fold { margin-top: 8px; }
+.st .rule-fold summary { padding-left: 4.4rem; width: fit-content; color: var(--accent); font-size: var(--fs-sm); cursor: pointer; }
 .about-foot { margin: 40px 0 0; padding: 18px 0 72px; border-top: 1px solid var(--line); color: var(--muted); font-size: var(--fs-sm); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 24px; align-items: center; }
 @media (max-width: 900px) {
   .about-hero .wrap { grid-template-columns: 1fr; }
@@ -930,7 +932,7 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
   .members { grid-template-columns: 1fr; }
 }
 @media (max-width: 480px) {
-  .st .d, .st .rule { padding-left: 0; }
+  .st .d, .st .rule, .st .rule-fold summary { padding-left: 0; }
   .st .rule { flex-wrap: wrap; }
 }
 

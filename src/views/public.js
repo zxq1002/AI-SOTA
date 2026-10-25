@@ -508,13 +508,20 @@ ${share}`;
   });
 }
 
+// 运行机制的规则条目；带 fold 的步骤把细则折叠起来，首屏只留结论性的说明
+function ruleList(r) {
+  const rules = (r.rules || []).map(([tag, color, text]) => html`<div class="rule"><span class="tag" style="--c:var(--${color})">${tag}</span>${text}</div>`);
+  if (!rules.length) return '';
+  return r.fold ? html`<details class="rule-fold"><summary>${r.fold}</summary>${rules}</details>` : rules;
+}
+
 export function aboutPage({ counts, isAdmin, assetVer }) {
   const g = GROUP;
   const body = html`
 <section class="about-hero">
   <div class="wrap">
     <div>
-      <h1>AI 专家<span>讨论组</span></h1>
+      <h1>AI <span>讨论组</span></h1>
       <p class="motto">${g.motto}</p>
       <p class="lead">${g.intro}</p>
       <ul class="legend">${g.points.map((p) => html`<li style="--c:var(--${p.color})">${p.text} <b>${p.strong}</b></li>`)}</ul>
@@ -546,7 +553,7 @@ export function aboutPage({ counts, isAdmin, assetVer }) {
       ${g.rounds.map((r) => html`<li class="st ${r.kind || ''}">
         <div class="h"><span class="k">${r.k}</span><span class="t">${r.t}</span></div>
         <div class="d">${r.d}</div>
-        ${(r.rules || []).map(([tag, color, text]) => html`<div class="rule"><span class="tag" style="--c:var(--${color})">${tag}</span>${text}</div>`)}
+        ${ruleList(r)}
       </li>`)}
     </ol>
   </section>
