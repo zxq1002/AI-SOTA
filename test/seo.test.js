@@ -8,6 +8,8 @@ import { homePage, reportPage } from '../src/views/public.js';
 import { jsonLdText } from '../src/views/layout.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
 import { catName } from '../src/lib/categories.js';
+import { briefingsPage } from '../src/views/briefings.js';
+import { unlockPage, messagePage } from '../src/views/public.js';
 
 function withConfig(patch, fn) {
   const saved = Object.fromEntries(Object.keys(patch).map((k) => [k, config[k]]));
@@ -62,6 +64,25 @@ test('规范地址：首页不含呈现方式，第 2 页起带页码；搜索�
     assert.equal(canonicalOf(home({ q: 'agent' })), undefined);
     assert.equal(canonicalOf(home({ tag: '大模型' })), undefined);
   });
+});
+
+test('仅公开报告标签筛选页保留 noindex 并移除 nofollow，分类与布局组合一致', () => {
+  const robotsOf = (page) => [...String(page).matchAll(/<meta name="robots" content="([^"]*)">/g)].map((match) => match[1]);
+  for (const cat of ['', 'discussion', 'external']) {
+    for (const view of ['group', 'flat']) {
+      assert.deepEqual(robotsOf(home({ tag: '智能体', cat, view })), ['noindex']);
+      assert.deepEqual(robotsOf(home({ tag: '没有匹配报告的标签', cat, view })), ['noindex']);
+    }
+  }
+  assert.deepEqual(robotsOf(home({ q: 'agent' })), ['noindex, nofollow']);
+  assert.deepEqual(robotsOf(home({ q: 'agent', tag: '智能体' })), ['noindex, nofollow'], '带搜索条件时沿用搜索页策略');
+  assert.deepEqual(robotsOf(home()), []);
+  assert.deepEqual(robotsOf(home({ cat: 'discussion', view: 'flat' })), []);
+  assert.deepEqual(robotsOf(readingPage({ report: { visibility: 'private' } })), ['noindex, nofollow']);
+  assert.deepEqual(robotsOf(unlockPage({ report: { id: 1, slug: 'private' } })), ['noindex, nofollow']);
+  assert.deepEqual(robotsOf(messagePage({ title: '流程页', message: '仍不索引' })), ['noindex, nofollow']);
+  const briefing = String(briefingsPage({ list: { items: [], total: 0, page: 1, pages: 1 }, filters: { tag: '智能体' } }));
+  assert.deepEqual(robotsOf(briefing), [], '资讯筛选页沿用原策略');
 });
 
 test('首页标题：第 1 页用可配置的首页标题，分页与分类页为“页面标题 | 站点名”', () => {

@@ -5,7 +5,7 @@ import { html, raw } from '../lib/html.js';
 import { config } from '../config.js';
 import { logoMark } from './mark.js';
 import { categories } from '../lib/categories.js';
-import { trustedSiteOrigin } from '../lib/site-url.js';
+import { trustedSiteOrigin, canonicalUrl } from '../lib/site-url.js';
 
 // 社交分享图（scripts/og-image.mjs 生成）：静态资源按一年不可变缓存，
 // 地址带内容摘要作版本号，重新生成图片后分享平台与 CDN 会取到新图
@@ -39,8 +39,8 @@ ${origin ? html`<meta property="og:image" content="${origin}${OG_IMAGE.path}">
 // 规范地址：与 og:url 同源同路径，告诉搜索引擎带呈现方式、跟踪参数等变体的地址以哪一个为准。
 // noindex 页面不输出，避免与“不索引”互相矛盾；未配置 PUBLIC_URL 时省略（不按请求 Host 拼接）
 function canonicalLink(p) {
-  const origin = trustedSiteOrigin(config.publicUrl);
-  return origin && p.path && !p.noindex ? html`<link rel="canonical" href="${origin}${p.path}">` : '';
+  const url = canonicalUrl(config.publicUrl, p.path);
+  return url && !p.noindex ? html`<link rel="canonical" href="${url}">` : '';
 }
 
 // 结构化数据（JSON-LD，https://schema.org）：内容来自报告标题、摘要等可由上传者控制的文本，
@@ -92,6 +92,7 @@ export function brand(href = '/', suffix = '') {
  * @param {string} [p.path] 页面规范路径（以 / 开头、已编码），用于分享卡片的 og:url
  * @param {string} [p.ogType] 分享卡片类型：website（默认）| article
  * @param {boolean} [p.noindex]
+ * @param {boolean} [p.followLinks] noindex 页面是否允许跟踪链接，默认仍为 nofollow
  * @param {object} [p.jsonLd] 结构化数据（JSON-LD 对象），由 siteRefs() 提供的绝对地址构造
  * @param {boolean} [p.progress] 顶栏显示阅读进度条
  * @param {*} [p.head] 额外 head 内容
@@ -113,7 +114,7 @@ export function layout(p) {
 <meta name="description" content="${description}">
 ${shareMeta(p, description)}
 ${canonicalLink(p)}
-${p.noindex ? raw('<meta name="robots" content="noindex, nofollow">') : ''}
+${p.noindex ? html`<meta name="robots" content="${p.followLinks ? 'noindex' : 'noindex, nofollow'}">` : ''}
 ${jsonLd(p.jsonLd)}
 <meta name="theme-color" content="#f2f3ef" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#101315" media="(prefers-color-scheme: dark)">

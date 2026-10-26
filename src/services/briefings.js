@@ -1921,6 +1921,14 @@ export function createBriefingStore(
       pages: Math.max(1, Math.ceil(total / limit)),
     };
   }
+  // sitemap 只读规范地址，不走公开列表的分页或逐篇详情装配。
+  // updated_at 还会随待审候选与管理操作变化，不将它冒充正文 lastmod。
+  function sitemapEntries() {
+    return db.all(`SELECT b.slug FROM briefings b
+      JOIN briefing_versions v ON v.id=b.current_version_id AND v.briefing_id=b.id
+      WHERE b.status='published' ORDER BY b.brief_date DESC, b.id DESC LIMIT 50000`);
+  }
+
   const pendingCount = () =>
     db.get("SELECT COUNT(*) AS n FROM briefings WHERE pending_state='pending' AND expires_at>:t", {
       t: now(),
@@ -1964,6 +1972,7 @@ export function createBriefingStore(
     getOwnStatus,
     get,
     list,
+    sitemapEntries,
     getBySlug,
     getVersion,
     listVersions,

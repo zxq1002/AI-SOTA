@@ -29,7 +29,7 @@ import { createPushNotifier } from './lib/pushplus.js';
 import { createTopicRoutes } from './routes/topics.js';
 import { createSubscriptionStore } from './services/subscriptions.js';
 import { createSubscriptionRoutes } from './routes/subscriptions.js';
-import { trustedSiteOrigin } from './lib/site-url.js';
+import { trustedSiteOrigin, canonicalUrl } from './lib/site-url.js';
 import { robotsTxt } from './lib/robots.js';
 import { prefersMarkdown, linkHeader } from './lib/negotiate.js';
 import { createBriefingStore } from './services/briefings.js';
@@ -370,6 +370,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         req.alternate,
         { href: '/feed.xml', rel: 'alternate', type: 'application/rss+xml' },
         origin ? { href: '/sitemap.xml', rel: 'sitemap' } : null,
+        reply.statusCode === 200 ? req.canonical : null,
       ]));
     }
     return payload;
@@ -378,6 +379,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   // 内容协商标记：negotiated 表示响应随 Accept 变化；alternate 为另一种表示的 Link（HTML 页指向 Markdown，反之亦然）
   app.decorateRequest('negotiated', false);
   app.decorateRequest('alternate', null);
+  app.decorateRequest('canonical', null);
 
   app.addHook('onRequest', async (req, reply) => {
     const url = req.url;
@@ -615,6 +617,10 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const r = resolveReport(req, reply);
     if (r.handled) return reply;
     if (r.stop) return notFound(reply, req);
+    if (r.report.status === 'published' && r.report.visibility === 'public') {
+      const href = canonicalUrl(config.publicUrl, `/r/${encodeURIComponent(r.report.slug)}`);
+      if (href) req.canonical = { href, rel: 'canonical' };
+    }
     return sendMarkdown(reply, r.report, store.getVersionById(r.report.current_version_id));
   });
 
@@ -664,7 +670,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const { reports, groups, categories } = store.sitemapEntries();
     // 分组页拒绝纯数字标识（与按编号查找冲突），这类分组不列入
     return reply.type('application/xml; charset=utf-8').header('Cache-Control', 'public, max-age=600').send(pub.sitemapXml({
-      origin, lastUpdated: store.publicCounts().lastUpdated, reports,
+      origin, lastUpdated: store.publicCounts().lastUpdated, reports, briefings: briefings.sitemapEntries(),
       groups: groups.filter((g) => g.slug && !/^\d+$/.test(g.slug)), categories: categories.filter((c) => normCategory(c.key)),
     }));
   });

@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.30.2 · 更新日期 2026-10-25 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.30.3 · 更新日期 2026-10-27 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -230,3 +230,15 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 - **配置变更**：修改本机 `deploy/deploy.env` 或 `site.local.json` 后，需同步更新对应 Secret，例如 `gh secret set DEPLOY_ENV < deploy/deploy.env`。
 - **撤销**：删除服务器 `~/.ssh/authorized_keys` 中注释为 `ai-sota-github-actions-deploy` 的一行，并删除仓库中的 `DEPLOY_SSH_KEY`，即可停用该通道，不影响本机部署。
 - **注意**：部署账号具备免密 sudo，持有部署私钥即可控制服务器；仓库写权限等同于部署权限，请只授予可信成员。运行器出口 IP 不固定，SSH 端口需对外开放。
+
+## 7. 搜索索引变更验收
+
+上线后以匿名 GET 检查经过 CDN 的实际响应；应用内测试通过不等于线上缓存已更新或 Google 已收录。
+
+- `/sitemap.xml`：用 XML 解析器核对 loc 无重复，原报告、分类与分组节点保留，新增资讯列表和全部已上架资讯正文；不要只按列表第一页计数。定位参数、筛选、预填提交页与 raw.md 不列入。新增地址应返回 200、自引用 canonical、无 noindex，并允许 robots 抓取。草稿、下架等排除状态可在测试环境验证。
+- 公开报告当前版 `/r/<slug>/raw.md`：正文与附件下载正常，唯一 HTTP canonical 指向对应 HTML，RSS 与 sitemap Link 仍存在；抽查中文 slug，不应出现二次编码。私密口令页、无权限和错误响应继续沿用原访问控制。
+- 公开报告标签 URL：`/?tag=…`、`/?cat=…&tag=…` 及 group/flat 布局仍为 noindex，但不再声明 nofollow；核对筛选报告集合不变。搜索页、资讯筛选页、私密口令页和议题流程页按原策略回归，布局 canonical 仍保留分类并忽略 view。
+- sitemap 沿用 10 分钟缓存；若边缘仍返回旧内容，等待既有缓存窗口或刷新对应缓存后再验，不通过修改 robots 来绕过缓存。
+- HTTP 检查通过后，在 Search Console 重读原 `/sitemap.xml`，对资讯列表、最新正文和原第二页的一篇旧资讯做实时测试；少量重要正文可请求收录。后续再观察实际抓取时间、索引结论与 Google 选定 canonical，分别记录配置验证和索引侧验证结果。
+
+这三项修改可分别回滚，无需调整全站 robots、解除流程页 noindex 或改变私密报告权限。
