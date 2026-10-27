@@ -245,7 +245,8 @@ ${showHero ? hero : ''}
   const pageNo = list.page > 1 ? list.page : 0;
   const baseTitle = q ? `搜索：${q}` : tag ? `标签：${tag}` : cat ? catName(cat) : '';
   return layout({
-    title: pageNo ? `${baseTitle || '全部报告'}（第 ${pageNo} 页）` : baseTitle, body, isAdmin, assetVer, noindex: !!(q || tag), nav: 'reports',
+    title: pageNo ? `${baseTitle || '全部报告'}（第 ${pageNo} 页）` : baseTitle, body, isAdmin, assetVer,
+    noindex: !!(q || tag), followLinks: !!tag && !q, nav: 'reports',
     path: qs('/', { cat, q, tag, page: pageNo || '' }),
     jsonLd: showHero ? homeJsonLd() : null,
   });
@@ -680,18 +681,19 @@ function w3cTime(t) {
   return Number.isNaN(d.getTime()) ? '' : d.toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-export function sitemapXml({ origin, lastUpdated, reports, groups, categories }) {
+export function sitemapXml({ origin, lastUpdated, reports, groups, categories, briefings = [] }) {
   const url = (path, lastmod) => {
     const t = w3cTime(lastmod);
     return `<url><loc>${esc(origin + path)}</loc>${t ? `<lastmod>${t}</lastmod>` : ''}</url>`;
   };
   const urls = [
-    url('/', lastUpdated), url('/about'), url('/topics'),
+    url('/', lastUpdated), url('/about'), url('/topics'), url('/briefings'),
     ...categories.map((c) => url(qs('/', { cat: c.key }), c.lastmod)),
     ...groups.map((g) => url(`/g/${encodeURIComponent(g.slug)}`, g.lastmod)),
     ...reports.map((r) => url(`/r/${encodeURIComponent(r.slug)}`, r.lastmod)),
+    ...briefings.map((b) => url(`/briefings/${encodeURIComponent(b.slug)}`)),
   ];
-  // 协议规定单个 sitemap 至多 50 000 条：报告已限 49 000 篇，这里对分组、分类合计后的总数再兜底
+  // 协议规定单个 sitemap 至多 50 000 条，对报告、分组、分类与资讯合计后的总数兜底。
   return `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 ${urls.slice(0, 50000).join('\n')}

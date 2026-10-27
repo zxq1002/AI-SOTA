@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 import { prefersMarkdown, linkHeader } from '../src/lib/negotiate.js';
+import { config as viewConfig } from '../src/config.js';
 
 const MD = { accept: 'text/markdown' };
 // 常见浏览器的 Accept：不含 text/markdown，必须继续得到 HTML
@@ -82,6 +83,60 @@ test('报告页：Markdown 请求内联返回原文，浏览器仍得 HTML；两
   assert.match(raw.headers['content-disposition'], /^attachment/);
 });
 
+test('公开 raw.md 的唯一 canonical 对应 HTML，保留下载与原有 Link，不信任请求主机或参数', async (t) => {
+  const { app, seed } = await setup(t);
+  const report = seed('中文报告', '# 中文报告\n\n公开正文。');
+  const path = `/r/${encodeURIComponent(report.slug)}`;
+  const target = `https://reports.test${path}`;
+  const previous = viewConfig.publicUrl;
+  viewConfig.publicUrl = 'https://reports.test';
+  t.after(() => { viewConfig.publicUrl = previous; });
+  const html = await app.inject(path);
+  assert.ok(html.body.includes(`<link rel="canonical" href="${target}">`));
+
+  for (const suffix of ['', '?i=1&utm_source=test']) {
+    const response = await app.inject({ url: `${path}/raw.md${suffix}`,
+      headers: { host: 'evil.example', 'x-forwarded-host': 'evil.example' } });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.body, app.store.getVersionById(report.current_version_id).content);
+    assert.match(response.headers['content-type'], /^text\/markdown; charset=utf-8/);
+    assert.match(response.headers['content-disposition'], /^attachment/);
+    const canonical = [...response.headers.link.matchAll(/<([^>]+)>; rel="canonical"/g)].map((match) => match[1]);
+    assert.deepEqual(canonical, [target]);
+    assert.ok(!target.includes('%25'), '中文 slug 只编码一次');
+    assert.ok(!response.headers.link.includes('evil.example'));
+    assert.match(response.headers.link, /<\/feed\.xml>; rel="alternate"; type="application\/rss\+xml"/);
+    assert.match(response.headers.link, /<\/sitemap\.xml>; rel="sitemap"/);
+    assert.equal(response.headers['x-robots-tag'], undefined);
+  }
+});
+
+test('raw canonical 不扩展到历史版本、未上架报告或错误页，站点地址缺失时省略', async (t) => {
+  const { app, seed } = await setup(t);
+  const report = seed('canonical-history', '# 报告\n\n第一版。');
+  const next = app.store.createDraft({ sourceName: 'canonical-history.md', raw: '# 报告\n\n第二版。',
+    actor: 'test', overrides: { target: String(report.id) } });
+  app.store.commitDraft(next.id, { publish: true }, 'test');
+  app.store.setVersionVisible(app.store.getVersion(report.id, 1).id, true, 'test');
+  const history = await app.inject('/r/canonical-history/v/1/raw.md');
+  assert.equal(history.statusCode, 200);
+  assert.ok(!(history.headers.link || '').includes('rel="canonical"'));
+  seed('not-published', '# 尚未上架', { publish: false });
+  for (const path of ['/r/not-published/raw.md', '/r/missing/raw.md']) {
+    const response = await app.inject(path);
+    assert.equal(response.statusCode, 404);
+    assert.ok(!(response.headers.link || '').includes('rel="canonical"'));
+  }
+  for (const publicUrl of ['', 'https://reports.test/base']) {
+    const { app: bare, seed: seedBare } = await setup(t, { publicUrl });
+    seedBare('without-origin', '# 无站点地址');
+    const response = await bare.inject({ url: '/r/without-origin/raw.md', headers: { host: 'evil.example' } });
+    assert.equal(response.statusCode, 200);
+    assert.ok(!(response.headers.link || '').includes('rel="canonical"'));
+    assert.match(response.headers.link, /<\/feed\.xml>/);
+  }
+});
+
 test('历史版本：公开的历史版本可按 Markdown 读取，隐藏版本不可', async (t) => {
   const { app, seed } = await setup(t);
   const r = seed('report-h', '# 报告\n\n第一版正文。');
@@ -118,6 +173,10 @@ test('访问控制：私密报告未解锁不返回原文，未上架报告 404�
   assert.match(locked.headers['content-type'], /^text\/html/, '返回口令页');
   assert.equal(locked.headers['cache-control'], 'private, no-store');
   assert.ok(!(locked.headers.link || '').includes('raw.md'), '口令页不声明原文地址');
+  const lockedRaw = await app.inject('/r/secret/raw.md');
+  assert.ok(!lockedRaw.body.includes('SECRET-BODY-MARKER'));
+  assert.ok(!(lockedRaw.headers.link || '').includes('rel="canonical"'));
+  assert.match(lockedRaw.body, /noindex, nofollow/);
 
   const hidden = await app.inject({ url: '/r/hidden', headers: MD });
   assert.equal(hidden.statusCode, 404);
@@ -133,6 +192,7 @@ test('访问控制：私密报告未解锁不返回原文，未上架报告 404�
   assert.equal(md.headers['cache-control'], 'private, no-store');
   const raw = await app.inject({ url: '/r/secret/raw.md', cookies });
   assert.equal(raw.headers['cache-control'], 'private, no-store');
+  assert.ok(!(raw.headers.link || '').includes('rel="canonical"'), '解锁后的私密下载也不声明公开 canonical');
 });
 
 test('首页与分组页：Markdown 目录只含公开报告并沿用网页筛选；HTML 首页声明 Markdown 表示', async (t) => {

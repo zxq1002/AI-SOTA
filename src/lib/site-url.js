@@ -8,3 +8,9 @@ export function trustedSiteOrigin(publicUrl) {
     return url.origin;
   } catch { return ''; }
 }
+
+// HTML 与下载表示共用规范地址规则：路径由页面生成，不使用请求 Host。
+export function canonicalUrl(publicUrl, path) {
+  const origin = trustedSiteOrigin(publicUrl);
+  return origin && path ? `${origin}${path}` : '';
+}
