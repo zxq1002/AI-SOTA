@@ -237,8 +237,9 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 - `/sitemap.xml`：用 XML 解析器核对 loc 无重复，原报告、分类与分组节点保留，新增资讯列表和全部已上架资讯正文；不要只按列表第一页计数。定位参数、筛选、预填提交页与 raw.md 不列入。新增地址应返回 200、自引用 canonical、无 noindex，并允许 robots 抓取。草稿、下架等排除状态可在测试环境验证。
 - 公开报告当前版 `/r/<slug>/raw.md`：正文与附件下载正常，唯一 HTTP canonical 指向对应 HTML，RSS 与 sitemap Link 仍存在；抽查中文 slug，不应出现二次编码。私密口令页、无权限和错误响应继续沿用原访问控制。
-- 公开报告标签 URL：`/?tag=…`、`/?cat=…&tag=…` 及 group/flat 布局仍为 noindex，但不再声明 nofollow；核对筛选报告集合不变。搜索页、资讯筛选页、私密口令页和议题流程页按原策略回归，布局 canonical 仍保留分类并忽略 view。
+- 公开报告标签 URL：`/?tag=…`、`/?cat=…&tag=…` 及 group/flat 布局仍为 noindex，但不再声明 nofollow；核对筛选报告集合不变。报告搜索页、私密口令页和议题流程页按原策略回归，布局 canonical 仍保留分类并忽略 view。
 - sitemap 沿用 10 分钟缓存；若边缘仍返回旧内容，等待既有缓存窗口或刷新对应缓存后再验，不通过修改 robots 来绕过缓存。
+- 资讯列表：带有效 q、tag、channel、feed、dateFrom 或 dateTo 条件（含组合与分页）时为 noindex、允许跟踪链接且不输出 canonical；无匹配结果同样处理。不带有效筛选条件的 `/briefings` 与正常分页仍可索引并输出自引用 canonical，正文页不受影响。
 - HTTP 检查通过后，在 Search Console 重读原 `/sitemap.xml`，对资讯列表、最新正文和原第二页的一篇旧资讯做实时测试；少量重要正文可请求收录。后续再观察实际抓取时间、索引结论与 Google 选定 canonical，分别记录配置验证和索引侧验证结果。
 
-这三项修改可分别回滚，无需调整全站 robots、解除流程页 noindex 或改变私密报告权限。
+上述修改可分别回滚，无需调整全站 robots、解除流程页 noindex 或改变私密报告权限。

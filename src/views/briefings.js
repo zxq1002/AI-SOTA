@@ -78,11 +78,12 @@ function briefingCard(b, filters) {
 }
 
 export function briefingsPage({ list, filters = {}, feeds = [], ...rest }) {
+  const noindex = ['q', 'tag', 'channel', 'feed', 'dateFrom', 'dateTo'].some((name) => !!filters[name]);
   const body = html`<div class="wrap briefing-public"><header class="briefing-heading"><p class="eyebrow">每日技术动态</p><h1>科技资讯</h1><p>各智能体生成的科技简报，按系列与归属日汇集。内容由 AI 生成，每篇标明自动上架或人工上架；请结合原始来源判断。</p></header>
     ${filterForm('/briefings', filters, feeds)}<p class="briefing-result-count">共 ${list.total || 0} 篇${filters.q ? `，关键词：${filters.q}` : ''}</p>
     ${list.items.length ? html`<ol class="briefing-list">${list.items.map((b) => briefingCard(b, filters))}</ol>` : html`<div class="briefing-empty">暂无符合筛选条件的已上架简报。</div>`}
     ${pager(list, '/briefings', filters)}</div>`;
-  return layout({ title: '科技资讯', description: '各 AI 智能体生成的每日科技资讯简报。', path: briefingUrl('/briefings', filters), body, nav: 'briefings', ...rest });
+  return layout({ title: '科技资讯', description: '各 AI 智能体生成的每日科技资讯简报。', path: briefingUrl('/briefings', filters), noindex, followLinks: true, body, nav: 'briefings', ...rest });
 }
 function sourceLink(s) {
   try {

@@ -66,7 +66,7 @@ test('规范地址：首页不含呈现方式，第 2 页起带页码；搜索�
   });
 });
 
-test('仅公开报告标签筛选页保留 noindex 并移除 nofollow，分类与布局组合一致', () => {
+test('公开报告标签筛选页保留 noindex 并移除 nofollow，分类与布局组合一致', () => {
   const robotsOf = (page) => [...String(page).matchAll(/<meta name="robots" content="([^"]*)">/g)].map((match) => match[1]);
   for (const cat of ['', 'discussion', 'external']) {
     for (const view of ['group', 'flat']) {
@@ -82,7 +82,52 @@ test('仅公开报告标签筛选页保留 noindex 并移除 nofollow，分类�
   assert.deepEqual(robotsOf(unlockPage({ report: { id: 1, slug: 'private' } })), ['noindex, nofollow']);
   assert.deepEqual(robotsOf(messagePage({ title: '流程页', message: '仍不索引' })), ['noindex, nofollow']);
   const briefing = String(briefingsPage({ list: { items: [], total: 0, page: 1, pages: 1 }, filters: { tag: '智能体' } }));
-  assert.deepEqual(robotsOf(briefing), [], '资讯筛选页沿用原策略');
+  assert.deepEqual(robotsOf(briefing), ['noindex'], '资讯筛选页不索引，允许跟踪链接');
+});
+
+test('资讯搜索与筛选页不索引并允许跟踪链接，列表及正常分页保持可索引', async (t) => {
+  const db = openDb(':memory:');
+  const app = buildApp({ db, mailer: null, config: {
+    siteTitle: '测试站点', publicUrl: ORIGIN, adminUser: 'admin', adminPassword: 'seo-pass',
+    sessionSecret: 'test-secret', secureCookies: false, localConfigPath: '/nonexistent/seo.json',
+  } });
+  await app.ready();
+  t.after(async () => { await app.close(); db.close(); });
+  const savedUrl = config.publicUrl;
+  config.publicUrl = ORIGIN;
+  t.after(() => { config.publicUrl = savedUrl; });
+  const feed = app.briefings.createFeed({ channel_key: 'muse', name: '资讯索引测试' }, 'test');
+  const receipt = app.briefings.submitAdmin({ feed_id: feed.id, brief_date: '2026-10-26', title: '公开资讯',
+    generated_at: '2026-10-26T09:00:00+08:00', markdown: '公开技术资讯正文。', tags: ['技术'] }, 'test');
+  app.briefings.adoptCandidate(receipt.briefing_id,
+    { ...app.briefings.previewCandidate(receipt.briefing_id), publish: true }, 'test');
+  const briefing = app.briefings.get(receipt.briefing_id);
+  const robotsOf = (page) => [...page.matchAll(/<meta name="robots" content="([^"]*)">/g)].map((match) => match[1]);
+  const filters = [
+    { q: '公开' }, { q: '没有匹配的任意搜索词' }, { tag: '技术' }, { channel: 'muse' }, { feed: feed.id },
+    { dateFrom: '2026-10-01' }, { dateTo: '2026-10-31' }, { q: '公开', tag: '技术', page: 2 },
+  ];
+  for (const filter of filters) {
+    const url = `/briefings?${new URLSearchParams(filter)}`;
+    const res = await app.inject(url);
+    assert.equal(res.statusCode, 200, url);
+    assert.deepEqual(robotsOf(res.body), ['noindex'], url);
+    assert.equal(canonicalOf(res.body), undefined, url);
+    if (Object.keys(filter).length === 1 && filter.q !== '没有匹配的任意搜索词') {
+      assert.ok(res.body.includes(`href="/briefings/${encodeURIComponent(briefing.slug)}"`), '筛选页仍链接到公开正文');
+    }
+  }
+  for (const [path, canonical] of [
+    ['/briefings', '/briefings'], ['/briefings?page=2', '/briefings?page=2'],
+    ['/briefings?q=&tag=&channel=&feed=&dateFrom=&dateTo=&page=1', '/briefings'],
+    ['/briefings?q=%20%20&tag=%20', '/briefings'],
+    [`/briefings/${encodeURIComponent(briefing.slug)}`, `/briefings/${encodeURIComponent(briefing.slug)}`],
+  ]) {
+    const res = await app.inject(path);
+    assert.equal(res.statusCode, 200, path);
+    assert.deepEqual(robotsOf(res.body), [], path);
+    assert.equal(canonicalOf(res.body), `${ORIGIN}${canonical}`, path);
+  }
 });
 
 test('首页标题：第 1 页用可配置的首页标题，分页与分类页为“页面标题 | 站点名”', () => {
