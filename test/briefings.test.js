@@ -78,6 +78,78 @@ test('独立迁移与合格机器首稿自动采用，不持久化原稿；重�
   briefings.unpublish(result.briefing_id,cas(result.briefing_id),'admin');const retry=submit(input());assert.equal(retry.briefing_status,'unpublished');assert.equal(retry.public_url,undefined);assert.equal(briefings.listVersions(result.briefing_id).length,1);
 });
 
+test('简报内部引用：新稿拒绝原始、未闭合、实体编码与排版拼接标记，正常链接及脚注保留',t=>{
+  const {db,store,briefings,input,submit}=fixture(t);
+  const marker='\uE200cite\uE202turn5view6\uE202turn5view7\uE201';
+  const invalid=[marker,'\uE200cite','\uE200filecite\uE202turn0file0\uE201',
+    '&#xE200;cite&#xE202;turn5view6&#xE201;','&#57856;cite&#57858;turn5view6&#57857;',
+    '\uE200ci**te**\uE202turn5view6\uE201','\uE200ci<span>te</span>\uE202turn5view6\uE201',
+    '`'+marker+'`','```text\n'+marker+'\n```'];
+  for(const value of invalid) assert.throws(()=>submit(input({markdown:'公开科技消息。\n\n'+value})),e=>{
+    assert.equal(e.code,'unresolved_citation');assert.equal(e.status,400);
+    assert.match(e.message,/^markdown.*核实来源/);assert.ok(!e.message.includes('turn5view6'));return true;
+  },value);
+  store.saveRule({kind:'keyword',name:'替换结果检查',pattern:'TRIGGER',replacement:marker,action:'mask',enabled:true});
+  assert.throws(()=>submit(input({markdown:'公开消息 TRIGGER'})),code('unresolved_citation'));
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefings').n,0);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_versions').n,0);
+  const markdown='有依据的消息[^1]。技术编号 `turn5view6` 与其他私用字符 \uE000 保留。\n\n[^1]: [真实来源](https://news.test/article)\n';
+  const res=submit(input({markdown,sources:[{title:'真实来源',url:'https://news.test/article'}]}));
+  const v=briefings.get(res.briefing_id).current_version;
+  assert.equal(v.content,markdown);assert.match(v.html,/id="fn1"/);assert.match(v.html,/href="https:\/\/news.test\/article"/);
+});
+
+test('内部引用校验独立于条目格式，拒绝脏修订和元数据且不改变当前版本或候选',t=>{
+  const {db,briefings,feed,input,submit,cas}=fixture(t);
+  briefings.updateChannel(feed.channel_key,{item_format:'none'});
+  const {briefing_id:id}=submit(input());
+  const before={...db.get('SELECT * FROM briefings WHERE id=:id',{id})};
+  const marker='\uE200cite\uE202turn5view6\uE201';
+  for(const fields of [{markdown:'带标记的修订。'+marker},{title:'标题'+marker},{summary:'摘要'+marker},
+    {tags:['标签'+marker]},{model:'模型'+marker},{sources:[{title:'来源'+marker,url:'https://news.test'}]},
+    {sources:[{title:'来源',url:'https://news.test/'+marker}]}]) {
+    // model 不参与输入指纹；改变正文以验证新修订，而非恢复已有输入的回执。
+    const revision=input({markdown:'本次新修订。',...fields});
+    assert.throws(()=>submit(revision),code('unresolved_citation'));
+    assert.throws(()=>briefings.edit(id,revision,cas(id)),code('unresolved_citation'));
+  }
+  assert.deepEqual({...db.get('SELECT * FROM briefings WHERE id=:id',{id})},before);
+  assert.equal(briefings.listVersions(id).length,1);
+});
+
+test('存量脏稿仍可恢复原回执，不能借恢复历史版本再采用；管理员可提交修正文稿',t=>{
+  const {db,briefings,input,submit,cas}=fixture(t);
+  const first=submit(input()),id=first.briefing_id;
+  const legacy=input({markdown:'升级前已提交的旧正文。\uE200cite\uE202turn5view6\uE201'});
+  const row=db.get('SELECT * FROM briefings WHERE id=:id',{id});
+  const entry=Object.values(JSON.parse(row.fingerprints))[0];
+  const fp=briefingFingerprint(normalizeBriefingInput(legacy));
+  db.run('UPDATE briefings SET fingerprints=:fps WHERE id=:id',{id,fps:JSON.stringify({[fp]:entry})});
+  db.run('UPDATE briefing_versions SET content=:content,html=:html WHERE id=:id',{
+    id:row.current_version_id,content:legacy.markdown,html:'<p>'+legacy.markdown+'</p>',
+  });
+  const replay=submit(legacy);assert.equal(replay.duplicate,true);assert.equal(replay.version_seq,1);
+  assert.equal(briefings.get(id).current_version.content,legacy.markdown,'不自动删改存量正文');
+  assert.throws(()=>submit({...legacy,markdown:legacy.markdown+' 新修订'}),code('unresolved_citation'));
+  assert.throws(()=>briefings.restoreVersion(id,row.current_version_id,cas(id)),code('unresolved_citation'));
+  briefings.edit(id,input({markdown:'已核对来源的修正正文。[来源](https://news.test/article)'}),cas(id));
+  briefings.adoptCandidate(id,{...cas(id),publish:true},'admin');
+  assert.equal(briefings.listVersions(id).length,2);
+  assert.ok(!briefings.get(id).current_version.content.includes('\uE200'));
+});
+
+test('存量待审稿保留预览与编辑入口，含内部引用时不能直接采用',t=>{
+  const {db,briefings,input,submit,cas}=fixture(t);briefings.setAutoPublishPaused(true);
+  const {briefing_id:id}=submit(input());
+  db.run('UPDATE briefings SET pending_raw=:raw WHERE id=:id',{id,raw:'旧待审稿。\uE200cite\uE202turn5view6\uE201'});
+  assert.ok(briefings.previewCandidate(id).preview.markdown.includes('\uE200'));
+  assert.throws(()=>briefings.adoptCandidate(id,{...cas(id),publish:true}),code('unresolved_citation'));
+  assert.equal(briefings.listVersions(id).length,0);
+  briefings.edit(id,input({markdown:'核实来源后修正的待审稿。[来源](https://news.test/article)'}),cas(id));
+  briefings.adoptCandidate(id,{...cas(id),publish:true});
+  assert.equal(briefings.get(id).status,'published');
+});
+
 test('所有原始元数据先扫描，mask可自动采用，block必须明确人工处置',t=>{
   const {store,briefings,input,submit}=fixture(t);
   store.saveRule({kind:'keyword',name:'密词',pattern:'SECRET',replacement:'已脱敏',action:'mask',enabled:true},'admin');

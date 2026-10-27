@@ -7,6 +7,7 @@ import { UserError } from './store.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { readBriefingOAuthAccess } from './briefing-oauth-access.js';
 import { isItemFormat, ITEM_FORMAT_NONE, itemCheckSummary } from '../lib/briefing-items.js';
+import { internalCitationField } from '../lib/briefing-citations.js';
 const SCOPES = ['briefings:submit', 'briefings:read-own'];
 const INPUT_KEYS = [
   'feed_id',
@@ -95,6 +96,11 @@ export class BriefingError extends UserError {
 const fail = (message, status = 400, code = 'invalid_input', extra) => {
   throw new BriefingError(message, status, code, extra);
 };
+
+function checkCitations(input, processed) {
+  const field = internalCitationField(input) || (processed && internalCitationField(processed.clean, processed.rendered?.html));
+  if (field) fail(`${field} 含未转换的内部引用标记，请核实来源并改为真实 HTTP/HTTPS 链接后再提交`, 400, 'unresolved_citation');
+}
 function object(value, name) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail(`${name} 必须是对象`);
 }
@@ -1048,6 +1054,8 @@ export function createBriefingStore(
   }
   function createVersion(row, input, processed, method, actor, t, receivedAt) {
     if (!processed.safe || !processed.rendered) fail('内容尚未通过完整检查', 409, 'scan_incomplete');
+    // 旧候选与历史版本也须经同一检查，预览仍保留原文供管理员修正。
+    checkCitations(input, processed);
     const id = opaque('bv_'),
       seq = row.last_version_seq + 1,
       metaRev = row.metadata_revision + 1;
@@ -1130,10 +1138,13 @@ export function createBriefingStore(
     });
     if (early) return early;
     checkAbort(signal);
+    // 已知输入仍能恢复原回执；仅对新输入执行新增校验，不改写或清理存量数据。
+    checkCitations(normalized);
     const feed = getFeed(normalized.feed_id),
       state = getAutoPublishState(),
       snap = snapshot();
     const processed = processInput(normalized, snap);
+    checkCitations(normalized, processed);
     // 按来源选用的格式检查条目，结果随该输入的回执返回（重复提交取回同一结果）
     const itemCheck = processed.rendered
       ? itemCheckSummary(processed.rendered, feed?.item_format)
@@ -1505,9 +1516,11 @@ export function createBriefingStore(
     const baseline = editBaseline(row);
     if (baseline && editableKey(normalized) === editableKey(baseline.input))
       return { ...view(row), unchanged: baseline.kind };
+    checkCitations(normalized);
     // 编辑仅生成新候选，公开版本的元数据与审核记录保持不变；采用须单独确认。
     const snap = snapshot(),
       processed = processInput(normalized, snap);
+    checkCitations(normalized, processed);
     if (beforeCommit)
       beforeCommit({
         operation: 'edit',

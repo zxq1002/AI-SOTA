@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.30.3 · 更新日期 2026-10-27 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.30.4 · 更新日期 2026-10-27 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。推送来源、系列、归属日、标题、生成／接收／上架时间、正文及新闻引用分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。筛选栏常用条件（关键词、来源、系列）一行排开，日期范围与标签在“更多条件”中，默认折叠、已设置时展开。
 
@@ -49,6 +49,8 @@ MCP 地址 `{PUBLIC_URL}/mcp/briefings` 提供三个工具：
 HTTP 提交：`POST /briefings-api/v1/briefings`，Authorization 为 Bearer 固定令牌，正文为 JSON。状态概况：`GET /briefings-api/v1/briefings/{feed_id}/{brief_date}/status`，须有 read-own。OAuth access 仅用于 MCP，不能用于 HTTP。
 
 提交必须含 `feed_id`、`brief_date`（YYYY-MM-DD）、`title`、带时区 ISO 8601 的 `generated_at`、`markdown`。可选 summary、tags 字符串数组、sources 的 title/url 数组、model、run_id。标题最多 200 码点、摘要 400、标签最多 10 项各 24、正文 1 MiB、总请求 2 MiB；超限拒绝，不静默截断。渠道、发布策略及上架状态不可由机器参数修改。
+
+新输入的可展示字段不得残留生成平台内部的 `cite` / `filecite` 引用标记，正文同时检查渲染结果。残留时返回 `unresolved_citation`（HTTP 400 或 MCP 工具业务错误），不保存本次候选、版本或新日期槽；推送端须核实来源并转换为真实链接，不能原样重试。此校验独立于仅提示的条目格式自检，适用于全部来源；存量内容不自动改写，已接收输入仍可恢复原回执。提示词、修正步骤及兼容边界见[简报格式规范 §4](briefing-format.md#4-引用与提交内容校验)。
 
 提交回执区分 adopted／pending_review 与文章当前 published／unpublished 等状态。日期槽查询仅返回概况，不能证明某个输入成功；响应丢失时用相同内容重新提交以取回其回执。公开链接只取可信 HTTPS PUBLIC_URL，并且只有该输入对应当前公开版本时才返回。
 
