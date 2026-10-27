@@ -2,6 +2,7 @@
 import { UserError } from '../services/store.js';
 import { safeEqual } from '../lib/auth.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
+import { BRIEFING_FILTER_LIMITS } from '../lib/briefing-filters.js';
 import * as view from '../views/briefings.js';
 import { messagePage } from '../views/public.js';
 
@@ -64,7 +65,7 @@ function decisionInput(b) {
 }
 function filters(query = {}, admin = false) {
   const f = {};
-  for (const [name, max] of [['channel', 64], ['feed', 128], ['dateFrom', 10], ['dateTo', 10], ['tag', 48], ['q', 160]]) {
+  for (const [name, max] of Object.entries(BRIEFING_FILTER_LIMITS)) {
     if (query[name] === undefined || query[name] === '') continue;
     const value = text(query[name], '筛选条件').trim();
     if (value.length > max) throw new UserError('筛选条件过长');
