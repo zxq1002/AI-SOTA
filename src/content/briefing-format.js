@@ -39,17 +39,30 @@ export const BRIEFING_PROMPT_TEMPLATE = `【简报格式规范 v1】（照抄，
    无法核实来源时停止本次推送并说明原因。正常 Markdown 脚注可以保留，脚注中的来源同样须可核查。
 
 【简报推送】（成稿后执行）
-1. 本期没有条目时不推送。
-2. 调用 list_authorized_feeds，取 accepts_submissions 为 true 的系列的 feed_id，以及 current_brief_date。
-3. 调用 submit_tech_briefing：feed_id 如上；brief_date 用 current_brief_date；markdown 为完整简报全文；
+1. 按任务规定的推送门槛（如有）判断；本期没有条目或不满足门槛时不推送，并说明原因。不得因套用本模板降低门槛。
+2. 调用 list_authorized_feeds，取得系列清单与 current_brief_date。任务配置了「推送系列名称」时，按 name 精确匹配，
+   并要求 accepts_submissions 为 true 且匹配结果唯一；未配置时，只能使用唯一可提交的系列。
+   无匹配或有多个匹配时停止推送并说明原因，不任意选择或改投其他系列；feed_id 使用选定系列的值。
+3. 本次运行首次提交前，用选定的 feed_id 和 current_brief_date 调用 get_briefing_submission_status 查询当天日期槽：
+   返回 not_found 时正常提交；查到已有简报时跳过，并说明原因，除非本次运行指令明确要求修订。
+   查询不可用或失败时说明查询未确认，可继续正常提交，但不能把查询失败当作 not_found 或提交成功；
+   明确被安全防护拦截时按第 6 步停止。查询仅用于提交前检查，不能保证并发运行不会产生修订。
+4. 调用 submit_tech_briefing：feed_id 如上；brief_date 用 current_brief_date；title 必填且非空，不超过 200 字符，
+   使用任务参数「推送标题」，其中的 YYYY-MM-DD 日期占位符替换为 brief_date；未配置时用选定系列的 name 与
+   brief_date 组成「系列名称｜YYYY-MM-DD」形式的标题；markdown 为完整简报全文；
    generated_at 为当前时间（ISO 8601，带时区）；summary 不超过 400 字；tags 不超过 10 个、每个不超过 24 字符；
    sources 为各条目的原文链接（标题与 URL）；model 填本次运行的模型。经 HTTP API 推送时字段相同。
-4. 查看回执中的 item_check：recognized 为 0 或 issues 不为空，说明简报与本规范不符；在运行结果中列出
+5. 按本次提交的回执说明结果：submission_status 为 pending_review 时是正常待审，不重试；adopted 表示已采用。
+   briefing_status 表示整篇简报的状态，不能仅凭 published 称本次新稿已发布；回执带 public_url 时说明本次内容
+   当前已发布并附上该链接，其他情况如实报告处置状态，不自行拼接公开地址。
+   查看回执中的 item_check：recognized 为 0 或 issues 不为空，说明简报与本规范不符；在运行结果中列出
    reason 与 issues，提醒维护者调整提示词。不要为此修改正文后重复推送。
-5. 若返回 unresolved_citation，说明站点未接收本次内容，不要原样重试；按上述引用要求核实并修正后最多重交一次，
-   无法修正或仍失败则报告错误。其他失败时：若失败原因明确是被安全防护机制拦截（站点或网络防护返回的拦截页、WAF 拒绝，或运行平台
-   自身的安全策略阻止调用），不要重试，直接报告拦截信息；其他失败用相同内容重试一次（重复提交返回同一回执），
-   仍失败则报告失败原因，不要反复重试。`;
+6. 若返回 unresolved_citation，说明站点未接收本次内容，不要原样重试；按上述引用要求核实并修正后最多重交一次，
+   无法修正或仍失败则报告错误。权限拒绝、授权失败、参数校验失败等明确错误不重试，直接报告原因。
+   被站点、WAF 或运行平台的安全防护拦截时停止，不改写后重试，也不换工具或改用 HTTP 绕过。
+   只有超时、连接中断等结果不确定的临时失败，才用完全相同的全部提交参数重试一次，不重新生成正文或时间；
+   此时直接重试提交以取回该输入的回执，不重复日期槽预查，也不以日期槽概况代替回执。
+   仍失败则按实际情况报告错误或结果未确认，不要反复重试或声称已发布。`;
 
 // 符合规范的示例，测试用它确认模板写法能被完整识别（无回退、无写法问题）
 export const BRIEFING_FORMAT_EXAMPLE = `2026-10-23 每日技术资讯精选 · 本期 3 条。今天最重要的一件事是示例网关的供应链事件。

@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.30.4 |
+| 版本 | v1.30.5 |
 | 更新日期 | 2026-10-27 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -174,4 +174,4 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目与文档使用同一个版本号，当前为 v1.30.4（2026-10-27）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 校验。讨论执行器 `discuss/worker.py` 另有自己的 `VERSION`，随心跳上报并显示在后台“议题”页，与项目版本号独立。
+项目与文档使用同一个版本号，当前为 v1.30.5（2026-10-27）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 校验。讨论执行器 `discuss/worker.py` 另有自己的 `VERSION`，随心跳上报并显示在后台“议题”页，与项目版本号独立。
