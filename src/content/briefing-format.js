@@ -39,9 +39,12 @@ export const BRIEFING_PROMPT_TEMPLATE = `【简报格式规范 v1】（照抄，
    无法核实来源时停止本次推送并说明原因。正常 Markdown 脚注可以保留，脚注中的来源同样须可核查。
 
 【简报推送】（成稿后执行）
-1. 本期没有条目时不推送。
-2. 调用 list_authorized_feeds，取 accepts_submissions 为 true 的系列的 feed_id，以及 current_brief_date。
-3. 调用 submit_tech_briefing：feed_id 如上；brief_date 用 current_brief_date；markdown 为完整简报全文；
+1. 按任务原有的推送门槛判断；本期没有条目或不满足门槛时不推送，并说明原因。不得因套用本模板降低门槛。
+2. 调用 list_authorized_feeds，取得系列清单与 current_brief_date。任务配置了「推送系列名称」时，按 name 精确匹配，
+   并要求 accepts_submissions 为 true 且匹配结果唯一；未配置时，只能使用唯一可提交的系列。
+   无匹配或有多个匹配时停止推送并说明原因，不任意选择或改投其他系列；feed_id 使用选定系列的值。
+3. 调用 submit_tech_briefing：feed_id 如上；brief_date 用 current_brief_date；title 必填且非空，不超过 200 字符，
+   使用任务参数「推送标题」，未配置时使用「系列名称 · brief_date」；markdown 为完整简报全文；
    generated_at 为当前时间（ISO 8601，带时区）；summary 不超过 400 字；tags 不超过 10 个、每个不超过 24 字符；
    sources 为各条目的原文链接（标题与 URL）；model 填本次运行的模型。经 HTTP API 推送时字段相同。
 4. 查看回执中的 item_check：recognized 为 0 或 issues 不为空，说明简报与本规范不符；在运行结果中列出
