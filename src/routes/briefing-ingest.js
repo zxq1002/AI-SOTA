@@ -28,7 +28,7 @@ const submitSchema = {
   required: ['feed_id', 'brief_date', 'title', 'generated_at', 'markdown'],
   properties: {
     ...identityProperties, title: { ...str(200), minLength: 1 }, generated_at: { type: 'string', format: 'date-time' },
-    markdown: { type: 'string', minLength: 1, description: 'Nonempty Markdown, at most 1 MiB of UTF-8.' },
+    markdown: { type: 'string', minLength: 1, description: 'Nonempty standalone Markdown, at most 1 MiB of UTF-8. Use verified HTTP/HTTPS source links; platform-internal cite/filecite markers are rejected with unresolved_citation. Correct the content before retrying.' },
     summary: str(400), tags: { type: 'array', maxItems: 10, items: { ...str(24), minLength: 1 } },
     sources: { type: 'array', maxItems: 100, items: { type: 'object', additionalProperties: false, required: ['title', 'url'], properties: { title: str(200), url: str(2048) } } },
     model: str(128), run_id: str(128),

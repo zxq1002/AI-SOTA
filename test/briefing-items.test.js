@@ -448,6 +448,18 @@ test('提示词模板：示例按标准格式完整识别，文档与后台展�
   assert.ok(doc.includes('```markdown\n' + BRIEFING_FORMAT_EXAMPLE.trimEnd() + '\n```'), '文档中的示例须与 src/content/briefing-format.js 一致');
 });
 
+test('提示词与规范只用可见编码说明内部引用，不嵌入真实引用字符', () => {
+  const doc = readFileSync(new URL('../docs/briefing-format.md', import.meta.url), 'utf8');
+  // 检查运行时模板，避免源文件中的 Unicode 转义在复制时又变成真实标记。
+  for (const [name, text] of [['公共提示词', BRIEFING_PROMPT_TEMPLATE], ['格式规范', doc]]) {
+    assert.doesNotMatch(text, /[\uE200-\uE202]/u, `${name} 不得包含真实的内部引用分隔字符`);
+  }
+  for (const example of [
+    'U+E200 + cite + U+E202 + turn5view6 + U+E201',
+    'U+E200 + filecite + U+E202 + turn0file0 + U+E201',
+  ]) assert.ok(BRIEFING_PROMPT_TEMPLATE.includes(example), '引用结构须用可见编码说明');
+});
+
 test('提示词模板列出的来源括号写法都能识别', () => {
   for (const meta of [
     'The New Stack，作者 Paul Sawers · 2026-10-20 22:58（北京时间，原文 14:58 UTC） · 媒体报道/官方发布',

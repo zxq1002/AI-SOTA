@@ -49,6 +49,30 @@ async function fixture(t, options = {}) {
   return { app, db, store, briefings, oauth, feed, token, headers, payload, post, rpc, logs, warnings, captures };
 }
 
+test('HTTP 与两版 MCP 共用内部引用校验，拒绝时不接收内容，修正后可正常提交', async t => {
+  const f=await fixture(t);
+  const marker='\uE200cite\uE202turn5view6\uE202turn5view7\uE201';
+  const payload=f.payload({markdown:'需要核实来源的正文。'+marker});
+  const http=await f.post(payload);
+  assert.equal(http.statusCode,400,http.body);assert.equal(http.json().error,'unresolved_citation');
+  assert.match(http.json().message,/markdown.*核实来源/);
+  for(const version of [modern,legacy]) {
+    const rpc=await f.rpc('tools/call',{name:'submit_tech_briefing',arguments:payload},{version});
+    assert.equal(rpc.statusCode,200,rpc.body);
+    const result=rpc.json().result;
+    assert.equal(result.isError,true);
+    assert.equal(result.structuredContent.error.code,'unresolved_citation');
+    assert.equal(JSON.parse(result.content[0].text).error.code,'unresolved_citation');
+  }
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM briefings').n,0);
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM briefing_versions').n,0);
+  assert.ok(!JSON.stringify(f.warnings).includes('turn5view6'),'拒绝日志不包含引用标识或正文');
+  const corrected=await f.post(f.payload({markdown:'已核实的消息。[来源](https://news.test/article)'}));
+  assert.equal(corrected.statusCode,200,corrected.body);
+  assert.equal(corrected.json().version_seq,1);
+  assert.equal(corrected.json().submission_status,'adopted');
+});
+
 test('HTTP fixed intake uses the real briefing service, returns committed receipts and separate slot status', async t => {
   const f = await fixture(t);
   const first = await f.post();
