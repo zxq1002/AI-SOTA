@@ -441,12 +441,12 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
       } else if (body.method === 'tools/list') {
         if (params.cursor !== undefined) fail(400, 'invalid_params', 'Pagination cursor is not supported', -32602);
       } else if (body.method === 'tools/call') {
-        // 无参数工具允许省略 arguments（MCP 中该字段可选）；部分客户端对无参数工具传 null，按省略处理，
-        // 并从交给 SDK 的正文中去掉，避免 SDK 按 object 类型校验失败。
-        if (params.name === 'list_authorized_feeds' && params.arguments === null) delete params.arguments;
+        // 无参数工具允许省略 arguments（MCP 中该字段可选）；部分客户端对无参数工具传 null，按省略处理。
+        // 部分客户端（如 Gemini）还会给无参数工具附加自带的说明字段（toolAction、explanation 等）。
+        // 该工具只读且不接受任何参数，多余字段一律忽略，并从交给 SDK 的正文中去掉，避免按工具定义再次被拒。
+        if (params.name === 'list_authorized_feeds' && (params.arguments === null || object(params.arguments))) delete params.arguments;
         const noArguments = params.name === 'list_authorized_feeds' && params.arguments === undefined;
         if (typeof params.name !== 'string' || !own(scopes, params.name) || (!noArguments && !object(params.arguments)) || Object.keys(params).some(key => !['name', 'arguments', '_meta'].includes(key))) fail(400, 'invalid_params', 'Invalid tool call parameters or unknown tool', -32602);
-        if (params.name === 'list_authorized_feeds' && !noArguments && Object.keys(params.arguments).length) fail(400, 'invalid_params', 'list_authorized_feeds takes no arguments', -32602);
         checkScope(req, scopes[params.name], params.arguments?.feed_id);
       } else if (!(body.method === 'server/discover' && version === MODERN)) {
         // 在 SDK 建立 SSE 交互前拒绝订阅请求。

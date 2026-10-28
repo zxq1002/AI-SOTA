@@ -559,13 +559,25 @@ test('list_authorized_feeds 返回凭据授权的系列与当前业务日，按�
     assert.ok(!response.body.includes(other.id), '不列出其他来源或未授权系列');
     for (const key of ['publish_policy', 'enabled', 'auto_published_count', 'pending_count', 'policy_revision']) assert.ok(!response.body.includes(`"${key}"`), key);
   }
-  // MCP 允许省略无参数工具的 arguments；多余参数被拒绝。
+  // MCP 允许省略无参数工具的 arguments；客户端附加的多余字段（如 Gemini 的说明字段）被忽略，
+  // 不按其中的 feed_id 过滤或校验授权，结果与无参调用一致。arguments 不是对象时仍是无效调用。
   const omitted = await f.rpc('tools/call', { name: 'list_authorized_feeds' }, { headers });
   assert.equal(omitted.statusCode, 200, omitted.body);
   assert.equal(omitted.json().result.structuredContent.feeds.length, 3);
-  const extra = await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: { feed_id: other.id } }, { headers });
-  assert.equal(extra.statusCode, 400);
-  assert.equal(extra.json().error.code, -32602);
+  for (const version of [modern, legacy]) {
+    for (const args of [{ toolAction: 'list', explanation: '查询授权系列', toolSummary: '列出系列' }, { feed_id: other.id }]) {
+      const extra = await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: args }, { version, headers });
+      assert.equal(extra.statusCode, 200, extra.body);
+      assert.equal(extra.json().result.isError, false);
+      assert.deepEqual(extra.json().result.structuredContent, omitted.json().result.structuredContent);
+      assert.ok(!extra.body.includes(other.id), '多余的 feed_id 不扩大授权范围');
+    }
+  }
+  for (const args of [[], 'list', 1]) {
+    const invalid = await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: args }, { headers });
+    assert.equal(invalid.statusCode, 400, JSON.stringify(args));
+    assert.equal(invalid.json().error.code, -32602);
+  }
   // 只读固定令牌可以列出，但不可提交。
   const readOnly = f.briefings.createToken({ name: 'read', channel_key: 'muse', feed_ids: [f.feed.id], scopes: ['briefings:read-own'], transports: ['mcp'] }, 'admin');
   const listed = await f.rpc('tools/call', { name: 'list_authorized_feeds', arguments: {} }, { headers: { authorization: `Bearer ${readOnly.token}` } });
