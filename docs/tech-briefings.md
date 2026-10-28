@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.30.5 · 更新日期 2026-10-27 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.30.6 · 更新日期 2026-10-28 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。推送来源、系列、归属日、标题、生成／接收／上架时间、正文及新闻引用分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。筛选栏常用条件（关键词、来源、系列）一行排开，日期范围与标签在“更多条件”中，默认折叠、已设置时展开。
 
@@ -40,7 +40,7 @@ MCP 地址 `{PUBLIC_URL}/mcp/briefings` 提供三个工具：
 
 | 工具 | 所需权限 | 用途 |
 |---|---|---|
-| `list_authorized_feeds` | 提交或查询任一 | 列出凭据可用的系列：`feed_id`、名称、来源、系列允许的推送方式，以及 `accepts_submissions`（系列已开启推送、允许当前协议且凭据有提交权限时为 true）；同时返回 `current_brief_date`，即当前北京时间业务日，`brief_date` 只能与它相差一天以内。无参数 |
+| `list_authorized_feeds` | 提交或查询任一 | 列出凭据可用的系列：`feed_id`、名称、来源、系列允许的推送方式，以及 `accepts_submissions`（系列已开启推送、允许当前协议且凭据有提交权限时为 true）；同时返回 `current_brief_date`，即当前北京时间业务日，`brief_date` 只能与它相差一天以内。无参数；客户端附加的多余字段被忽略 |
 | `submit_tech_briefing` | `briefings:submit` | 提交一份简报，字段见下文 |
 | `get_briefing_submission_status` | `briefings:read-own` | 按 `feed_id`、`brief_date` 查询日期槽概况 |
 
@@ -101,7 +101,7 @@ CIMD 尚未实现；后台没有直接创建预注册 client_id 的入口，但�
 
 同一个 MCP 地址提供 2025-11-25 的 initialize／通知及 2026-07-28 的 discover／list／call 适配，采用无状态 JSON，不创建会话或 SSE。订阅 listen 明确立即返回方法不支持，GET／DELETE 立即 405。
 
-2025-11-25 的兼容处理：initialize 不带版本请求头、请求的版本不是 2025-11-25（如 2025-06-18 或更新的版本）时，按规范回复本站支持的 2025-11-25，由客户端决定是否继续，不返回 400；握手之后的请求仍须带受支持的 `MCP-Protocol-Version` 请求头。`list_authorized_feeds` 的 `arguments` 可省略、为空对象或为 null；需要参数的工具传 null 仍是无效调用。`notifications/initialized` 之外的通知（如取消、进度）返回 202 并忽略；`ping` 返回空结果。工具调用参数只接受 `name`、`arguments`、`_meta`，其他字段（如本站未声明支持的 `task`）返回 400。正式部署对外必须 HTTPS，Host 来自 PUBLIC_URL 或明确 `BRIEFINGS_ALLOWED_HOSTS`；带 Origin 的请求必须通过源校验。
+2025-11-25 的兼容处理：initialize 不带版本请求头、请求的版本不是 2025-11-25（如 2025-06-18 或更新的版本）时，按规范回复本站支持的 2025-11-25，由客户端决定是否继续，不返回 400；握手之后的请求仍须带受支持的 `MCP-Protocol-Version` 请求头。`list_authorized_feeds` 的 `arguments` 可省略、为空对象或为 null；部分客户端（如 Gemini）会给无参数工具附加自带的说明字段（`toolAction`、`explanation`、`toolSummary` 等），这些字段与其他多余字段一律忽略，不按其中的 `feed_id` 过滤或校验授权，返回与无参调用相同的清单；`arguments` 不是对象（如数组、字符串）时仍返回 400。需要参数的工具传 null 或带多余字段仍是无效调用。`notifications/initialized` 之外的通知（如取消、进度）返回 202 并忽略；`ping` 返回空结果。工具调用参数只接受 `name`、`arguments`、`_meta`，其他字段（如本站未声明支持的 `task`）返回 400。正式部署对外必须 HTTPS，Host 来自 PUBLIC_URL 或明确 `BRIEFINGS_ALLOWED_HOSTS`；带 Origin 的请求必须通过源校验。
 
 已锁定官方 `@modelcontextprotocol/server` 2.3.1（含 core 2.3.1）。新版使用 `createMcpHandler` 的 JSON 模式，旧版显式配置无状态 `WebStandardStreamableHTTPServerTransport` 的 JSON 模式，避免 SDK 默认旧版回退开启 SSE。Fastify 在 SDK 调用前执行认证、限额和正文解析，SDK 的 Web Response 经 Fastify 正常发送，保留全局安全头；两个版本共用同一工具工厂。新版 discovery 只列现代协议版本，旧版通过 initialize 协商。官方 SDK 双版本测试已通过，真实平台排程尚未验收。
 
