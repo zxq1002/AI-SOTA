@@ -300,12 +300,15 @@ button, input, select, textarea { font: inherit; color: inherit; }
   background: radial-gradient(closest-side, color-mix(in srgb, var(--surface) 90%, transparent), transparent);
 }
 .hero-art svg { position: relative; width: 100%; max-width: 440px; height: auto; }
+.hero-art svg.flow { max-width: 520px; }
 
 @media (max-width: 900px) {
   .hero { padding: 28px 0 28px; }
   .hero .wrap { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .hero-art { order: -1; }
   .hero-art svg { max-width: 260px; }
+  .hero-art svg.flow { max-width: 300px; }
+  .hero-art .fl-lb { display: none; }
 }
 @media (max-width: 480px) {
   .legend { grid-template-columns: 1fr 1fr; gap: 6px 12px; font-size: .88rem; }
@@ -363,6 +366,23 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .dial.animate .dl-seat { animation: dl-fade .5s ease-out .9s both; }
 @keyframes dl-in { from { opacity: 0; transform: scale(.55); } to { opacity: 1; transform: none; } }
 @keyframes dl-fade { from { opacity: 0; } to { opacity: 1; } }
+/* 首页外圈六站闭环：静止时即终态（整圈亮弧、六站可见），动画只播一轮 */
+.dial .fl-track { fill: none; stroke: var(--line-strong); stroke-width: 1.2; }
+.dial .fl-arc { fill: none; stroke: var(--accent); stroke-width: 2.4; stroke-linecap: round; stroke-dasharray: 100; stroke-dashoffset: 0; }
+.dial .fl-head { opacity: 0; }
+.dial .fl-head circle { fill: var(--accent); }
+.dial .fl-node { fill: var(--surface); stroke: var(--accent); stroke-width: 1.8; }
+.dial .fl-no { font-family: var(--font-latin); font-size: 15px; fill: var(--accent); }
+.dial .fl-lb { font-size: 17px; font-weight: 600; fill: var(--ink-2); }
+.dial.flow.animate .fl-arc { animation: fl-draw 3s linear 1.3s both; }
+.dial.flow.animate .fl-head { animation: fl-spin 3s linear 1.3s both, fl-blink 3.2s linear 1.2s both; }
+.dial.flow.animate .fl-st { animation: fl-pop .45s cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i) * .5s + 1.25s); transform-box: fill-box; transform-origin: center; }
+.dial.flow.animate .dl-cross { animation: dl-fade .6s ease-out .75s both, fl-pulse .8s ease-in-out 2.3s; transform-box: fill-box; transform-origin: center; }
+@keyframes fl-draw { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
+@keyframes fl-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+@keyframes fl-blink { 0%, 100% { opacity: 0; } 3%, 97% { opacity: 1; } }
+@keyframes fl-pop { from { opacity: 0; transform: scale(.6); } to { opacity: 1; transform: none; } }
+@keyframes fl-pulse { 0%, 100% { transform: none; } 45% { transform: scale(1.5); } }
 @media (prefers-reduced-motion: reduce) { .dial.animate * { animation: none !important; } }
 
 #reports { scroll-margin-top: 80px; }
@@ -897,6 +917,12 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .sec-h { display: flex; align-items: baseline; gap: 14px; border-top: 2px solid var(--ink); padding-top: 16px; margin-bottom: 26px; }
 .sec-h h2 { margin: 0; font-family: var(--font-serif); font-size: var(--fs-xl); font-weight: 900; letter-spacing: .04em; }
 .sec-h p { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
+#video .sec-h { flex-wrap: wrap; row-gap: 4px; }
+.promo { margin: 0; max-width: 960px; }
+.promo video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; border-radius: var(--radius-lg); background: #101315; border: 1px solid var(--line); box-shadow: var(--shadow-md); }
+.promo-tx { margin-top: 12px; color: var(--ink-2); font-size: var(--fs-sm); }
+.promo-tx summary { width: fit-content; color: var(--accent); cursor: pointer; }
+.promo-tx ol { margin: 10px 0 0; padding-left: 1.6em; line-height: 1.8; }
 .members { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
 .member {
   position: relative; padding: 24px 22px 22px; border-radius: var(--radius-lg); background: var(--surface);

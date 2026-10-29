@@ -44,15 +44,20 @@ ${seats}
 </svg>`);
 }
 
+// 首页外圈的六站闭环，顺时针自正上方起；与宣发短片的流程轨道一致
+export const FLOW_STEPS = ['资讯提交', '读者议题', '讨论与质询', '审核发布', '再次审议', '更新通知'];
+
 /**
  * 测定刻度盘：刻度环 + 三组测距环 + 席位 + 共识准星
- * @param {object} o { size, labels: 是否标注席位名称, animate: 是否加载动画, id }
+ * flow 为 true 时外加六站闭环（不与 labels 同用）：加载动画中亮弧顺时针走过各站，走到“讨论与质询”时共识点闪一次，只播一轮
+ * @param {object} o { size, labels: 是否标注席位名称, flow: 是否画外圈流程, animate: 是否加载动画, id }
  */
-export function dial({ size = 420, labels = false, animate = false, id = 'dial' } = {}) {
-  const W = labels ? 520 : 420;
+export function dial({ size = 420, labels = false, flow = false, animate = false, id = 'dial' } = {}) {
+  const withFlow = flow && !labels;
+  const W = labels ? 520 : withFlow ? 640 : 420;
   const cx = W / 2;
-  const cy = labels ? 270 : 210;
-  const H = labels ? 520 : 420;
+  const cy = labels ? 270 : withFlow ? 280 : 210;
+  const H = labels ? 520 : withFlow ? 560 : 420;
   const R = 180;
   const d = 72;
   const rMax = 100;
@@ -114,7 +119,25 @@ export function dial({ size = 420, labels = false, animate = false, id = 'dial' 
     out.push(`<text class="dl-lb halo" x="${cx + 16}" y="${cy - 30}">共识</text><text class="dl-num halo" x="${cx + 16}" y="${cy - 12}">≥ 2/3</text>`);
   }
 
-  return raw(`<svg class="dial${animate ? ' animate' : ''}" id="${id}" viewBox="0 0 ${W} ${H}" width="${size}" height="${Math.round((size * H) / W)}" role="img" aria-label="三角测定示意：三个模型各自的测距环交叠于共识点">
+  if (withFlow) {
+    // 外圈轨道与亮弧：pathLength 归一为 100，便于用 dashoffset 画出整圈
+    const RF = 220;
+    out.push(`<circle class="fl-track" cx="${cx}" cy="${cy}" r="${RF}"/>`);
+    out.push(`<circle class="fl-arc" cx="${cx}" cy="${cy}" r="${RF}" pathLength="100" transform="rotate(-90 ${cx} ${cy})"/>`);
+    out.push(`<g class="fl-head" style="transform-origin:${cx}px ${cy}px"><circle cx="${cx}" cy="${cy - RF}" r="6"/></g>`);
+    FLOW_STEPS.forEach((name, i) => {
+      const a = -90 + i * 60;
+      const [x, y] = polar(cx, cy, a, RF);
+      // 标签放在圆环外侧：上下两站居中，左右四站向外
+      const [lx, ly, anchor] = a === -90 ? [x, y - 26, 'middle'] : a === 90 ? [x, y + 40, 'middle'] : x > cx ? [x + 22, y + 6, 'start'] : [x - 22, y + 6, 'end'];
+      out.push(`<g class="fl-st" style="--i:${i}"><circle class="fl-node" cx="${x}" cy="${y}" r="13"/><text class="fl-no" x="${x}" y="${r2(y + 5.5)}" text-anchor="middle">${i + 1}</text><text class="fl-lb" x="${r2(lx)}" y="${r2(ly)}" text-anchor="${anchor}">${name}</text></g>`);
+    });
+  }
+
+  const aria = withFlow
+    ? `AI 讨论组流程：三个模型的测距环交叠于共识点；外圈依次为${FLOW_STEPS.join('、')}，首尾相接形成闭环`
+    : '三角测定示意：三个模型各自的测距环交叠于共识点';
+  return raw(`<svg class="dial${withFlow ? ' flow' : ''}${animate ? ' animate' : ''}" id="${id}" viewBox="0 0 ${W} ${H}" width="${size}" height="${Math.round((size * H) / W)}" role="img" aria-label="${aria}">
 ${out.join('\n')}
 </svg>`);
 }

@@ -197,3 +197,38 @@ test('无章节报告不生成空目录栏，正文与下载入口仍可用', ()
   assert.match(page, /没有章节标题的短报告。/);
   assert.match(page, /reading-layout\/raw.md/);
 });
+
+test('首页刻度盘外圈为六站闭环：顺序与宣发短片一致，只播一轮，减少动态效果时直接显示终态', async () => {
+  const { dial, FLOW_STEPS } = await import('../src/views/mark.js');
+  assert.deepEqual(FLOW_STEPS, ['资讯提交', '读者议题', '讨论与质询', '审核发布', '再次审议', '更新通知']);
+  const home = String(homePage({
+    list: { items: [], page: 1, pages: 1, total: 0 }, tags: [], q: '', cat: '', tag: '', snippets: {}, counts: { total: 0, byCat: {} }, feature: null,
+  }));
+  const svg = home.match(/<svg class="dial flow animate" id="hero-dial"[\s\S]*?<\/svg>/)?.[0];
+  assert.ok(svg, '首页使用带外圈流程的刻度盘');
+  const steps = [...svg.matchAll(/<text class="fl-lb"[^>]*>([^<]+)<\/text>/g)].map((m) => m[1]);
+  assert.deepEqual(steps, FLOW_STEPS);
+  assert.match(svg, /aria-label="AI 讨论组流程：[^"]*资讯提交、读者议题、讨论与质询、审核发布、再次审议、更新通知，首尾相接形成闭环"/);
+  // 关于页的席位标注版不带外圈
+  assert.ok(!String(dial({ labels: true, flow: true })).includes('fl-st'));
+  const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
+  for (const rule of css.match(/\.dial\.flow\.animate [^{]+\{[^}]*\}/g)) assert.doesNotMatch(rule, /infinite/, '动画只播一轮');
+  assert.match(css, /prefers-reduced-motion: reduce\) \{ \.dial\.animate \* \{ animation: none !important; \} \}/);
+  // 静止样式即终态：亮弧画满，各站可见
+  assert.match(css, /\.dial \.fl-arc \{[^}]*stroke-dashoffset: 0;/);
+});
+
+test('关于页视频介绍：点击才加载、带封面与文字稿，引用的文件存在于静态目录', async () => {
+  const { GROUP } = await import('../src/content/group.js');
+  const page = String(aboutPage({ counts: { byCat: {} } }));
+  const sec = page.match(/<section class="section" id="video">[\s\S]*?<\/section>/)?.[0];
+  assert.ok(sec, '关于页有视频区块');
+  assert.match(sec, /<video controls preload="none" playsinline poster="\/static\/media\/[^"]+\.jpg"/);
+  assert.match(sec, /<source src="\/static\/media\/[^"]+\.mp4" type="video\/mp4">/);
+  assert.equal((sec.match(/<li>/g) || []).length, GROUP.video.transcript.length);
+  assert.ok(sec.indexOf('id="video"') < page.indexOf('成员分工'), '视频位于成员分工之前');
+  for (const p of [GROUP.video.src, GROUP.video.poster]) {
+    assert.ok(p.startsWith('/static/'));
+    assert.ok(readFileSync(new URL(`../public/${p.slice('/static/'.length)}`, import.meta.url)).length > 1000, p);
+  }
+});

@@ -51,6 +51,28 @@ export const GROUP = {
   ],
   // 讨论引擎：仓库地址取自插件清单 .claude-plugin/plugin.json 的 repository 字段
   engine: { name: 'claude-octopus', url: 'https://github.com/nyldn/claude-octopus', version: '11.14.0（讨论组固定副本）' },
+  // 关于页的宣发短片：文件名带版本，换片时改名，配合 /static/ 的长缓存；字幕已压制在画面中，transcript 为文字稿
+  video: {
+    src: '/static/media/promo-v2.2-720p.mp4',
+    poster: '/static/media/promo-v2.2-poster.jpg',
+    width: 1280, height: 720, seconds: 41,
+    title: '视频介绍',
+    sub: '从资讯到报告的完整流程，带配音与字幕',
+    transcript: [
+      '三家大模型，共同给出一个可核查的结论。',
+      '各家智能体每天推送科技简报，脱敏后上架。',
+      '读者看到感兴趣的条目，可以直接发起议题。',
+      '经过邮件验证和管理员审批，议题进入讨论队列。',
+      '第一轮，各席独立作答。',
+      '第二轮，交叉质询，标出阻塞项。',
+      '第三轮复核，阻塞项必须修复，或者有理有据地驳回。',
+      '至少两席赞成，再经过 Codex 终审，才能定稿。',
+      '终稿经管理员审核上架，读者可以订阅更新。',
+      '报告还可以再次审议：新版上线，旧版归档。',
+      '订阅者会收到邮件通知。',
+      '从资讯到报告，全程闭环。',
+    ],
+  },
   footnote: '固定席位、模型与推理强度，不自动换席或降级；额度或环境不满足时等待或暂停。',
   source: '依据 AI-Discussion-Group 项目规范 v1.6.1 与固定五席清单；同步于 2026 年 10 月 21 日，锁定提交 d76d82c。',
 };
