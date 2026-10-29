@@ -196,9 +196,20 @@ VERDICT_SCENARIOS = {
 # 强席位独立意见的 REVISE 由执行器补记为阻塞项。
 OPINIONS_SCENARIO = "verdict-opinions-only"
 VERDICT_SCENARIOS[OPINIONS_SCENARIO] = ({}, 2)
+# 非强席位单席缺席（讨论组结果判定约定 1.1 的 P1–P3）：不再整轮重跑，缺席席位记入 degraded_seats。
+# 值为 [(阶段, 席位清单 id, summary.json 中的状态；None 表示不改)]，该阶段的原文不写出
+ADVISOR_ABSENT = "verdict-collect-advisor-absent"     # 议题 009 第 1 轮 r1-1：意见收集中顾问席无输出（P1）
+CHAIR2_ABSENT = "verdict-secondary-chair-absent"      # 议题 010 第 3 轮 r3-1：第二主持互评遇容量不足，缺互评（P2）
+VERDICT_SCENARIOS[ADVISOR_ABSENT] = ({}, 2)
+VERDICT_SCENARIOS[CHAIR2_ABSENT] = ({}, 0)
+VERDICT_ABSENT = {
+    ADVISOR_ABSENT: [("responses", "advisor", "no-response")],
+    CHAIR2_ABSENT: [("critiques", "secondary-chair", None)],
+}
+COLLECT_SCENARIOS = {OPINIONS_SCENARIO, ADVISOR_ABSENT}
 # 与样本逐项比对的 verdict.json 字段：执行器与阶段提示词依赖的全部字段
 VERDICT_KEYS = ("depth", "complete", "collect", "collected_only", "opinions_complete", "opinion_problems", "passable",
-                "seat_verdicts", "strong_objections", "strong_unparsed")
+                "seat_verdicts", "strong_objections", "strong_unparsed", "degraded_seats")
 
 
 
@@ -314,16 +325,21 @@ class Sandbox:
 
     def council_verdict(self, scenario):
         """用合成的正式结果运行讨论组的 council-result.py，返回其 verdict（路径已归一）。
-        意见收集场景（OPINIONS_SCENARIO）只有独立意见、带 --collect；其余为完整的 standard 深度结果"""
+        意见收集场景（COLLECT_SCENARIOS）只有独立意见、带 --collect；其余为完整的 standard 深度结果；
+        VERDICT_ABSENT 列出的席位在对应阶段不写原文"""
         changes, _ = VERDICT_SCENARIOS[scenario]
         seat_config = json.loads((self.root / ".claude/council-seats.json").read_text())
         verdict_seats = seat_config["seats"]
-        collect = scenario == OPINIONS_SCENARIO
+        collect = scenario in COLLECT_SCENARIOS
+        absent = {(phase, next(i for i, s in enumerate(verdict_seats) if s["id"] == seat_id)): status
+                  for phase, seat_id, status in VERDICT_ABSENT.get(scenario, [])}
         run = self.base / "verdict" / scenario
         shutil.rmtree(run, ignore_errors=True)
         for phase in ("responses",) if collect else ("responses", "critiques"):
             (run / phase).mkdir(parents=True)
             for i, seat in enumerate(verdict_seats):
+                if (phase, i) in absent:
+                    continue
                 if collect:
                     vote = "APPROVE" if seat["provider"] == "agy" else "REVISE"
                     body = f"## 独立意见\n\n见 sota/r1-brief.md:3。\n\nVERDICT: {vote}\n"
@@ -333,9 +349,12 @@ class Sandbox:
                     body = f'<external-cli-output provider="{seat["provider"]}">\n' + body + CODEX_TRAILER
                 (run / phase / f"{i:02d}-{seat['persona']}.md").write_text(changes.get((phase, i), body), encoding="utf-8")
         seats = [{**s, "status": "responded"} for s in verdict_seats]
-        if collect:
+        if scenario == OPINIONS_SCENARIO:
             seats[0]["status"] = "blind"
-        else:
+        for (_, i), status in absent.items():
+            if status:
+                seats[i]["status"] = status
+        if not collect:
             (run / "synthesis.md").write_text("综合稿\n", encoding="utf-8")
         (run / "plan.json").write_text(json.dumps(verdict_seats + [{**verdict_seats[0], "seat": "chair-synthesis"}]), encoding="utf-8")
         (run / "summary.json").write_text(json.dumps({"status": "partial" if collect else "completed", "budget": {},
@@ -490,18 +509,46 @@ class RecordedContract(unittest.TestCase):
                 if name == "verdict-critique-revise":
                     self.assertEqual(missing[0]["location"], "review-r3/critiques/03-code-reviewer.md")
 
-                if name == OPINIONS_SCENARIO:
+                if name in COLLECT_SCENARIOS:
                     # 复审轮按意见收集采纳：强席位在独立作答阶段的 REVISE 即阻塞项，阶段结果漏记时执行器同样补记
                     self.assertEqual([m["location"] for m in missing],
                                      ["review-r3/responses/01-security-auditor.md", "review-r3/responses/03-code-reviewer.md"])
 
     def test_recorded_complete_rounds_are_not_collected(self):
         for name in VERDICT_SCENARIOS:
-            if name != OPINIONS_SCENARIO:
+            if name not in COLLECT_SCENARIOS:
                 with self.subTest(name=name):
                     verdict = self.load(name)["verdict"]
                     self.assertIs(verdict["complete"], True)
                     self.assertIs(verdict["collected_only"], False)
+
+    def test_recorded_degraded_seats(self):
+        # 顾问席或第二主持单席缺席时入口仍采纳本轮（不必整轮重跑），缺席席位记入 degraded_seats；执行器只作后台提示
+        advisor = self.load(ADVISOR_ABSENT)["verdict"]
+        self.assertIs(advisor["collected_only"], True)
+        self.assertIs(advisor["opinions_complete"], True)
+        self.assertIs(advisor["passable"], False)
+        self.assertEqual(advisor["degraded_seats"], [{"index": 2, "seat": "advisor", "persona": "context-manager",
+                                                      "status": "no-response", "missing_phases": ["responses"]}])
+        self.assertFalse(worker.verdict_quorum_met(advisor), "意见收集轮不能计入复审通过门槛")
+        chair2 = self.load(CHAIR2_ABSENT)["verdict"]
+        self.assertIs(chair2["complete"], True)
+        self.assertIs(chair2["passable"], True)
+        self.assertEqual(chair2["degraded_seats"], [{"index": 4, "seat": "chair", "persona": "research-synthesizer",
+                                                     "status": "responded", "missing_phases": ["critiques"]}])
+        self.assertTrue(worker.verdict_quorum_met(chair2), "第二主持缺互评不影响通过门槛")
+        self.assertEqual(worker.degraded_seats_note(advisor), "context-manager（no-response，缺独立作答）")
+        self.assertEqual(worker.degraded_seats_note(chair2), "research-synthesizer（responded，缺互评）")
+        # 意见收集不要求主持席：主主持盲席时照常采纳，并同样记入 degraded_seats（约定 P1）
+        opinions = self.load(OPINIONS_SCENARIO)["verdict"]
+        self.assertEqual(opinions["degraded_seats"], [{"index": 0, "seat": "chair", "persona": "strategy-analyst",
+                                                       "status": "blind", "missing_phases": ["responses"]}])
+        for name in VERDICT_SCENARIOS:
+            if name not in VERDICT_ABSENT and name != OPINIONS_SCENARIO:
+                with self.subTest(name=name):
+                    verdict = self.load(name)["verdict"]
+                    self.assertEqual(verdict["degraded_seats"], [])
+                    self.assertIsNone(worker.degraded_seats_note(verdict))
 
     def test_recorded_opinions_only_round(self):
         # 第 1 轮提示词依赖的约定：意见收集完成时研讨不完整、不能作为通过依据，但意见齐全

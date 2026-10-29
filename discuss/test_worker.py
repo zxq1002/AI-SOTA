@@ -701,7 +701,7 @@ REVIEW_SEATS = [
 
 
 def write_review(wd, stage, objections=(), unparsed=(), reasons=None, phase="critiques", where=None, collected=False,
-                 depth="standard"):
+                 depth="standard", degraded=()):
     """按讨论组入口（scripts/lib/council-result.py）的格式写出 verdict.json；objections 为 (席位序号, 表决)。
     where 为相对讨论目录的所在目录，默认是复审目录顶层"""
     finals = {i: v for i, v in objections}
@@ -717,7 +717,7 @@ def write_review(wd, stage, objections=(), unparsed=(), reasons=None, phase="cri
     (rnd / "verdict.json").write_text(json.dumps({
         "complete": True, "passable": not reasons, "not_passable_reasons": reasons, "seat_verdicts": seat_verdicts,
         "strong_objections": strong, "strong_unparsed": bad, "problems": [], "status": "completed", "quorum_met": True,
-        "collected_only": collected, "depth": depth}))
+        "collected_only": collected, "depth": depth, "degraded_seats": list(degraded)}))
 
 
 class ReviewVerdictCheck(unittest.TestCase):
@@ -929,6 +929,99 @@ class ReviewVerdictCheck(unittest.TestCase):
             with patch.object(w, "run_preflight"), patch.object(w, "report") as report, patch.object(w, "run_claude", side_effect=run_claude):
                 self.assertEqual(w.run_stage(wd, "r2")["blocking"], [])
             self.assertTrue(any("passable=false" in str(a[1]) and "quick" in str(a[1]) for a, k in report.call_args_list if a[0] == "info"))
+
+    def test_degraded_seats_note_tolerates_malformed_records(self):
+        # verdict.json 在模型可写的讨论目录中：格式不符时不提示也不报错，字段截断，最多列 5 席
+        for verdict in (None, {}, {"degraded_seats": "x"}, {"degraded_seats": []}, {"degraded_seats": [1, None]}):
+            self.assertIsNone(worker.degraded_seats_note(verdict), verdict)
+        self.assertEqual(worker.degraded_seats_note({"degraded_seats": [{"persona": "context-manager"}]}),
+                         "context-manager（未记录，缺未记录）")
+        # missing_phases 中嵌套的对象、数组或其他非字符串元素直接忽略（PR #49 审查：曾以不可哈希对象查表抛出 TypeError）
+        for phases, shown in ((["critiques", {}], "互评"), (["critiques", []], "互评"), ([{}, [], 3, None], "未记录"),
+                              ({"critiques": 1}, "未记录"), ([[], "responses", {"a": 1}, "revisions", "critiques", "x"], "独立作答、修订、互评")):
+            with self.subTest(phases=phases):
+                self.assertEqual(worker.degraded_seats_note({"degraded_seats": [{"persona": "p", "status": "s", "missing_phases": phases}]}),
+                                 f"p（s，缺{shown}）")
+        note = worker.degraded_seats_note({"degraded_seats": [{"persona": "p" * 200, "status": "s" * 200,
+                                                               "missing_phases": ["critiques", "x" * 50]}] * 7})
+        self.assertEqual(note.count("；"), 4)
+        self.assertIn("p" * 60 + "（" + "s" * 30 + "，缺互评、" + "x" * 20 + "）", note)
+
+    def test_run_stage_reports_degraded_seats(self):
+        # 讨论组入口按非强席位缺席规则采纳本轮（顾问席或第二主持单席缺席）：不重跑，只在后台动态提示，复审轮写入席位表决记录
+        chair2 = {"index": 4, "seat": "chair", "persona": "research-synthesizer", "status": "responded", "missing_phases": ["critiques"]}
+        advisor = {"index": 2, "seat": "advisor", "persona": "context-manager", "status": "no-response", "missing_phases": ["responses"]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "degraded", "title": "t", "body": "b"})
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "degraded"}
+            calls = []
+            def run_claude(wd, stage, attempt):
+                calls.append(stage)
+                (wd / f"sota/stages/{stage}.json").write_text('{"status":"done","blocking":[]}')
+                return 0, {}, ""
+            def run(stage):
+                with patch.object(w, "run_preflight"), patch.object(w, "report") as report, patch.object(w, "run_claude", side_effect=run_claude):
+                    w.run_stage(wd, stage)
+                return [(a[1], k) for a, k in report.call_args_list if a[0] == "info" and "有席位缺席" in str(a[1])]
+            write_review(wd, "r3", degraded=[chair2], where="runs/r3-2")
+            notes = run("r3")
+            self.assertEqual(len(notes), 1)
+            self.assertIn("第 3 轮复审有席位缺席", notes[0][0])
+            self.assertIn("runs/r3-2/verdict.json", notes[0][0])
+            self.assertIn("research-synthesizer（responded，缺互评）", notes[0][0])
+            self.assertTrue(notes[0][1].get("internal"))
+            self.assertEqual(worker.load_review_quorum(w.topic), {"r3": True}, "第二主持缺席不影响法定人数记录")
+            self.assertEqual(json.loads((wd / "sota/seat-verdicts/r3.json").read_text())["degraded_seats"], [chair2])
+            # 第 1 轮不核对表决，只读最新一次正式运行的判定作提示；没有判定时什么也不提示
+            self.assertEqual(run("r1"), [])
+            write_review(wd, "r1", phase="responses", collected=True, degraded=[advisor], where="runs/r1-1")
+            notes = run("r1")
+            self.assertEqual(len(notes), 1)
+            self.assertIn("context-manager（no-response，缺独立作答）", notes[0][0])
+            self.assertEqual(calls, ["r3", "r1", "r1"], "缺席不触发重跑")
+            write_review(wd, "r3", where="runs/r3-3")
+            self.assertEqual(run("r3"), [], "没有缺席席位时不提示")
+
+    def test_malformed_degraded_seats_never_block_stage(self):
+        # 判定在模型可写的讨论目录中：缺席记录格式畸形时，已完成的第 1 轮与复审轮照常采纳，不抛异常、不重跑
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
+            wd = worker.ensure_workdir({"id": 1, "publicId": "malformed", "title": "t", "body": "b"})
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "malformed"}
+            calls = []
+            def run_claude(wd, stage, attempt):
+                calls.append(stage)
+                (wd / f"sota/stages/{stage}.json").write_text('{"status":"done","blocking":[]}')
+                return 0, {}, ""
+            def run(stage):
+                with patch.object(w, "run_preflight"), patch.object(w, "report") as report, patch.object(w, "run_claude", side_effect=run_claude):
+                    result = w.run_stage(wd, stage)
+                return result, [str(a[1]) for a, k in report.call_args_list if a[0] == "info" and "有席位缺席" in str(a[1])]
+            n = 0
+            for stage in ("r1", "r3"):
+                for bad in ({}, []):
+                    with self.subTest(stage=stage, bad=bad):
+                        n += 1
+                        seat = {"index": 4, "seat": "chair", "persona": "research-synthesizer", "status": "responded",
+                                "missing_phases": ["critiques", bad]}
+                        write_review(wd, stage, phase="responses" if stage == "r1" else "critiques", collected=stage == "r1",
+                                     degraded=[seat], where=f"runs/{stage}-{n}")
+                        result, notes = run(stage)
+                        self.assertEqual(result["status"], "done")
+                        self.assertNotIn(stage, w.invalid)
+                        self.assertEqual(len(notes), 1)
+                        self.assertIn("research-synthesizer（responded，缺互评）", notes[0])
+            self.assertEqual(calls, ["r1", "r1", "r3", "r3"], "每个阶段只运行一次")
+            # 生成提示时出现任何意外异常也只记日志，阶段照常采纳
+            write_review(wd, "r3", degraded=[{"persona": "x"}], where="runs/r3-9")
+            with patch.object(worker, "degraded_seats_note", side_effect=RuntimeError("意外格式")), patch.object(worker, "log") as logged:
+                result, notes = run("r3")
+            self.assertEqual((result["status"], notes), ("done", []))
+            self.assertTrue(any("缺席席位记录无法解析" in str(a[0]) for a, _ in logged.call_args_list))
+            self.assertNotIn("r3", w.invalid)
 
     def test_run_stage_without_verdict_still_completes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):

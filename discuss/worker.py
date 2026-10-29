@@ -62,7 +62,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -1371,6 +1371,24 @@ def blocking_seat_text(item):
     return (seat if isinstance(seat, str) else json.dumps(seat, ensure_ascii=False)).lower()
 
 
+def degraded_seats_note(verdict):
+    """入口判定中按讨论组规则容忍的非强席位缺席（verdict.json 的 degraded_seats，讨论组结果判定约定 P1–P3）写成一句说明；
+    没有缺席或格式不符时返回 None。讨论目录属模型可写数据，这里只用于后台提示，不影响任何判定"""
+    seats = verdict.get("degraded_seats") if isinstance(verdict, dict) else None
+    if not isinstance(seats, list):
+        return None
+    parts = []
+    for seat in seats[:5]:
+        if not isinstance(seat, dict):
+            continue
+        phases = seat.get("missing_phases")
+        # 只取字符串元素：嵌套的对象或数组不能作为查表的键，忽略即可
+        phases = [PHASE_LABEL.get(p, p[:20]) for p in phases if isinstance(p, str)][:3] if isinstance(phases, list) else []
+        phases = "、".join(phases) or "未记录"
+        parts.append(f"{str(seat.get('persona') or '未知席位')[:60]}（{str(seat.get('status') or '未记录')[:30]}，缺{phases}）")
+    return "；".join(parts) or None
+
+
 def check_review_result(wd, stage, result):
     """复审阶段结果的表决核对；返回 (须补记的阻塞项, 入口判定, 无法核对时的说明)"""
     verdict, source, warning = load_council_verdict(wd, stage, result.get("archive_dir"))
@@ -1976,7 +1994,7 @@ council 发起方式（讨论组规约的无人值守补充）：
 - 引用格式（每次正式运行的任务中都要写明，避免席位被判盲席后整轮重跑）：插件只把“路径:行号”识别为可核实的引用，路径须相对项目根目录、只含 ASCII 字符、指向存在的文件，行号不超过该文件的行数。要求各席每处引用都写完整相对路径加行号，如 {dir}/report/report-v1.2.md:12 或 {dir}/sota/r1-brief.md:3；不要只写文件名或“:行号”简写，不要用别名、绝对路径（含 /tmp、/data 下的路径）或 Markdown 链接代替。所引文件名含非 ASCII 字符时（如之前的尝试留下的中文文件名报告），先在 {dir}/sota/ 放一份 ASCII 文件名、逐字节相同的副本，任务中改引该副本，并在 notes 中注明。
 - 正式运行：scripts/council-run.sh --collect --archive-dir {dir}/runs/{stage}-<序号> "<议题或复审任务>" --goal <目标> --depth standard。--collect 是入口自己的开关（不传给插件），每次正式运行都要带：插件因投票席位的 APPROVE 不足法定人数而停在独立意见阶段时，只要投票席位的独立意见齐全且有效，入口退出 0 并输出“意见收集完成”，而不是判为研讨不完整。入口默认 --members 5；归档目录必须不存在，每次运行换新序号。入口命令自动获得最长超时，在前台等它结束。
 - 按入口退出码处理：
-  0 研讨完整完成（是否通过以 verdict.json 的 passable 与规约的阻塞项闭环规则为准），或入口输出“意见收集完成”（verdict.json 的 collected_only=true）：本轮法定人数未满足，无论各席表决如何都不能判为通过，按本阶段说明处理；
+  0 研讨完整完成（是否通过以 verdict.json 的 passable 与规约的阻塞项闭环规则为准），或入口输出“意见收集完成”（verdict.json 的 collected_only=true）：本轮法定人数未满足，无论各席表决如何都不能判为通过，按本阶段说明处理；入口输出“缺席席位：…”时（verdict.json 的 degraded_seats 非空），表示顾问席或第二主持单席缺席、按讨论组规约仍采纳本轮，不要为此重跑，把该行原文写入阶段结果的 notes；
   1 额度有风险：调度器已在本阶段开始前完成额度检查并决定继续，加 --accept-risk、换新归档目录重跑一次；
   2 额度不建议开始：不要重试，阶段结果写 "status": "failed" 并加 "quota_blocked": true，调度器会等额度恢复后重做本阶段；
   3 启动错误（配置、席位或模型不符）：不要修改项目配置来绕过，写 "status": "failed"，notes 中附入口报错原文；
@@ -2963,7 +2981,7 @@ class Worker:
         if verdict:
             record.update({"source": verdict["_source"],
                            **{k: verdict.get(k) for k in ("passable", "not_passable_reasons", "collected_only", "seat_verdicts",
-                                             "strong_objections", "strong_unparsed")}})
+                                             "strong_objections", "strong_unparsed", "degraded_seats")}})
         try:
             safe_write(wd, "sota", "seat-verdicts", f"{stage}.json", data=json.dumps(record, ensure_ascii=False, indent=1))
         except OSError as e:
@@ -2972,6 +2990,7 @@ class Worker:
             # 无法核对时漏记会悄悄通过：记为后台错误，提醒管理员人工核对
             self.report("error", f"{STAGE_NAME[stage]}无法核对各席表决：{warning}"[:1500], stage=stage, internal=True)
             return result
+        self.note_degraded(stage, verdict, verdict["_source"])
         if missing:
             blocking = result.get("blocking") if isinstance(result.get("blocking"), list) else []
             result = {**result, "blocking": blocking + missing}
@@ -2985,6 +3004,18 @@ class Worker:
             reasons = "；".join(map(str, reasons)) if isinstance(reasons, list) and reasons else "未给出原因"
             self.report("info", f"讨论组入口判定本轮不能作为通过依据（passable=false）：{reasons}"[:1500], stage=stage, internal=True)
         return result
+
+    def note_degraded(self, stage, verdict, source):
+        """讨论组入口按非强席位缺席规则采纳本轮时（顾问席或第二主持单席缺席，不再整轮重跑），在后台动态提示管理员。
+        判定来自模型可写的讨论目录：生成提示时的任何异常只记日志，不得打断已完成阶段的采纳"""
+        try:
+            note = degraded_seats_note(verdict)
+        except Exception as e:  # noqa: BLE001 — 诊断字段格式意外时忽略
+            log(f"{STAGE_NAME[stage]}的缺席席位记录无法解析，已忽略：{type(e).__name__}")
+            note = None
+        if note:
+            self.report("info", f"{STAGE_NAME[stage]}有席位缺席，讨论组入口按非强席位缺席规则仍采纳本轮（{source}）：{note}"[:1500],
+                        stage=stage, internal=True)
 
     def progress(self, wd, **kw):
         progress = progress_snapshot(wd, invalid=self.invalid, quorum=self.quorum, final_reviewed=self.final_review_ok is not None, **kw)
@@ -3037,6 +3068,10 @@ class Worker:
                 if result and result.get("status") == "done" and not res.get("timed_out"):
                     if stage in ("r2", "r3", "r4"):
                         result = self.check_review(wd, stage, result)
+                    elif stage == "r1":
+                        # 第 1 轮不核对表决，只提示缺席席位；判定无法读取时不影响本阶段
+                        verdict, source, _ = load_council_verdict(wd, stage)
+                        self.note_degraded(stage, verdict, source)
                     if stage == "final" and result.get("passed") is not True:
                         self.report("error", "定稿阶段判定不满足通过门槛（passed 不为 true），不发起终审", stage=stage, internal=True,
                                     progress=self.progress(wd, failed=stage))
