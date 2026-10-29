@@ -106,12 +106,16 @@ const FILTERS = ['', 'pending', 'queued', 'discussing', 'completed', 'failed', '
 
 export function reportReviewPage({ report: r, review, worker, csrf, ...rest }) {
   const waiting = review && (['queued', 'discussing'].includes(review.status) || (review.status === 'completed' && !review.report_id));
-  const body = html`<div class="page-head"><div><h1>再次提交审议</h1><p>以当前版本重新核实、修订并复审；审议通过后，审核终稿并更新原报告版本。</p></div>
+  // 有暂存版本时以暂存版本为输入（上线前再审议），否则为当前版本
+  const staged = r.staged_version_id ? { id: r.staged_version_id, seq: r.staged_seq } : null;
+  const body = html`<div class="page-head"><div><h1>再次提交审议</h1><p>以${staged ? '暂存版本' : '当前版本'}重新核实、修订并复审；审议通过后，审核终稿并暂存或更新原报告版本。</p></div>
     <a class="btn" href="/admin/reports/${r.id}">返回报告</a></div>
-    <section class="panel"><h2>${r.title}</h2><p class="desc">本次审议基于 ${r.cur_label || '未标注文档版本'} · 站内版本 r${r.cur_seq || 0}。讨论期间当前报告继续保留；提交新版后旧版本自动归档。</p>
+    <section class="panel"><h2>${r.title}</h2><p class="desc">${staged
+      ? html`本次审议基于暂存版本 r${staged.seq}（未上线）。讨论期间读者仍看到当前版本 r${r.cur_seq || 0}；审议结果可再次暂存或直接上线。`
+      : html`本次审议基于 ${r.cur_label || '未标注文档版本'} · 站内版本 r${r.cur_seq || 0}。讨论期间当前报告继续保留；审议结果可先暂存，上线后旧版本自动归档。`}</p>
       ${waiting ? html`<div class="flash warn">已有审议待处理：<a href="/admin/topics/${review.id}">${badge(review)}，查看进度或更新版本</a>。</div>` : html`
       <form method="post" action="/admin/reports/${r.id}/review">${csrfField(csrf)}
-        <input type="hidden" name="version" value="${r.current_version_id || ''}">
+        <input type="hidden" name="version" value="${staged ? staged.id : r.current_version_id || ''}">
         <div class="field"><label for="review-body">审议要求（可选）</label><textarea id="review-body" name="body" maxlength="1000" placeholder="例如：核实最新技术进展、补充来源，重点复核成本与落地条件。"></textarea>
           <span class="hint">最多 1000 个字符；留空时全面核实事实、来源与结论。原报告全文会作为本次审议的输入。</span></div>
         <div class="form-actions"><button class="btn primary" type="submit">提交讨论组审议</button></div>

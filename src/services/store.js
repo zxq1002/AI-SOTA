@@ -12,6 +12,7 @@ import { sha256, hashPassword, newToken } from '../lib/auth.js';
 import { setCategories, categories, getCategory, normCategory, fallbackCategory, KEY_RE } from '../lib/categories.js';
 import { isIconKey, DEFAULT_ICON } from '../views/cat-icons.js';
 import { newShortCode, isShortCode } from '../lib/short-code.js';
+import { readVersionState, sameVersionState, reviewInputValid, headOf } from '../lib/version-state.js';
 
 export class UserError extends Error {
   constructor(message, status = 400) {
@@ -517,7 +518,9 @@ export function createStore(db, { localConfig = {} } = {}) {
   // ---------- 报告查询 ----------
   const REPORT_COLS = `r.*, v.seq AS cur_seq, v.label AS cur_label, v.doc_date AS cur_doc_date, v.words AS cur_words,
     v.created_at AS cur_created_at, v.source_sha256 AS cur_source_sha256, v.hidden_sections AS cur_hidden_sections,
-    (SELECT COUNT(*) FROM versions x WHERE x.report_id = r.id) AS version_count`;
+    (SELECT COUNT(*) FROM versions x WHERE x.report_id = r.id) AS version_count,
+    (SELECT x.id FROM versions x WHERE x.report_id = r.id AND x.staged = 1) AS staged_version_id,
+    (SELECT x.seq FROM versions x WHERE x.report_id = r.id AND x.staged = 1) AS staged_seq`;
 
   function getReport(id) {
     return db.get(`SELECT ${REPORT_COLS} FROM reports r LEFT JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id`, { id: Number(id) }) || null;
@@ -738,7 +741,7 @@ export function createStore(db, { localConfig = {} } = {}) {
   // ---------- 版本 ----------
   function listVersions(reportId) {
     return db.all(`SELECT id, report_id, seq, label, doc_date, words, source_name, source_sha256, content_sha256, redactions,
-      scan_summary, note, public_visible, created_at, created_by FROM versions WHERE report_id = :id ORDER BY seq DESC`, { id: Number(reportId) });
+      scan_summary, note, public_visible, notify, staged, staged_meta, created_at, created_by FROM versions WHERE report_id = :id ORDER BY seq DESC`, { id: Number(reportId) });
   }
 
   function getVersion(reportId, seq) {
@@ -747,6 +750,11 @@ export function createStore(db, { localConfig = {} } = {}) {
 
   function getVersionById(id) {
     return db.get('SELECT * FROM versions WHERE id = :id', { id: Number(id) }) || null;
+  }
+
+  // 报告的最新版本：有暂存版本时为暂存版本，否则为当前版本。再审议与暂存修改都以它为输入
+  function headVersionId(report) {
+    return report ? headOf(readVersionState(db, report.id)) : null;
   }
 
   function publicVersions(reportId) {
@@ -815,27 +823,34 @@ export function createStore(db, { localConfig = {} } = {}) {
   const parseList = (v) => { try { const x = JSON.parse(v || '[]'); return Array.isArray(x) ? x : []; } catch { return []; } };
 
   // notify：该版本是否通知订阅者（恢复旧版本、补充脱敏等对读者无实质变化的版本传 false）
-  function insertVersion(report, { content, label, docDate, sourceName, sourceSha, redactions, scanSummary, note, actor, notify = true }) {
+  // stage 为真时生成暂存版本：不替换当前版本，取代该报告原有的暂存版本（原暂存版本转为普通归档版本）；
+  // stageMeta 为随该版本提交的报告信息，上线时应用
+  function insertVersion(report, { content, label, docDate, sourceName, sourceSha, redactions, scanSummary, note, actor, notify = true, stage = false, stageMeta = null }) {
     const r = renderForReader(content, report);
     const seq = (db.get('SELECT MAX(seq) AS m FROM versions WHERE report_id = :id', { id: report.id }).m || 0) + 1;
     const t = now();
+    if (stage) db.run('UPDATE versions SET staged = 0, staged_meta = NULL, stage_token = NULL WHERE report_id = :rid AND staged = 1', { rid: report.id });
     const vid = Number(db.run(`INSERT INTO versions(report_id, seq, label, doc_date, content, html, toc, render_rev, words,
-        source_name, source_sha256, content_sha256, redactions, scan_summary, note, public_visible, created_at, created_by, hidden_sections, notify)
+        source_name, source_sha256, content_sha256, redactions, scan_summary, note, public_visible, created_at, created_by, hidden_sections, notify,
+        staged, staged_meta, stage_token)
       VALUES(:rid, :seq, :label, :docDate, :content, :html, :toc, :rev, :words, :sourceName, :sourceSha, :contentSha,
-        :redactions, :scanSummary, :note, 0, :t, :actor, :hidden, :notify)`, {
+        :redactions, :scanSummary, :note, 0, :t, :actor, :hidden, :notify, :staged, :stagedMeta, :token)`, {
       rid: report.id, seq, label: label || null, docDate: docDate || null, content, html: r.html, toc: JSON.stringify(r.toc),
       hidden: JSON.stringify(r.hiddenSections),
       rev: RENDER_REV, words: r.words, sourceName: sourceName || null, sourceSha: sourceSha || null, contentSha: sha256(content),
       redactions: redactions || 0, scanSummary: JSON.stringify(scanSummary || {}), note: note || null, t, actor: actor || null,
-      notify: notify ? 1 : 0,
+      notify: notify ? 1 : 0, staged: stage ? 1 : 0, stagedMeta: stage && stageMeta ? JSON.stringify(stageMeta) : null,
+      token: stage ? randomBytes(12).toString('base64url') : null,
     }).lastInsertRowid);
-    db.run('UPDATE reports SET current_version_id = :vid, updated_at = :t WHERE id = :rid', { vid, t, rid: report.id });
+    if (stage) db.run('UPDATE reports SET updated_at = :t WHERE id = :rid', { t, rid: report.id });
+    else db.run('UPDATE reports SET current_version_id = :vid, updated_at = :t WHERE id = :rid', { vid, t, rid: report.id });
     return { id: vid, seq };
   }
 
   function setVersionVisible(versionId, visible, actor) {
     const v = getVersionById(versionId);
     if (!v) throw new UserError('版本不存在', 404);
+    if (v.staged && visible) throw new UserError('暂存版本上线前不能对读者公开');
     db.run('UPDATE versions SET public_visible = :vis WHERE id = :id', { vis: visible ? 1 : 0, id: v.id });
     audit(actor, visible ? 'version.show' : 'version.hide', `report#${v.report_id} r${v.seq}`);
   }
@@ -846,7 +861,75 @@ export function createStore(db, { localConfig = {} } = {}) {
     const r = getReport(v.report_id);
     if (r.current_version_id === v.id) throw new UserError('当前版本不能删除；请先恢复其他版本或删除整篇报告');
     db.run('DELETE FROM versions WHERE id = :id', { id: v.id });
-    audit(actor, 'version.delete', `${r.slug} r${v.seq}`);
+    audit(actor, v.staged ? 'version.discard' : 'version.delete', `${r.slug} r${v.seq}`);
+  }
+
+  // 暂存版本上线：成为当前版本，并应用随它提交的报告信息。上线时间作为该版本的生成时间（页面修改时间、
+  // 站点地图取此值）；暂存后又有新版本上线时，序号顺延到最新，保证当前版本序号最大，订阅通知按序号判断。
+  // 暂存期间规则可能变化：上线前按最新规则复查，审核时明确保留的命中除外；有须人工确认的新命中时拒绝上线，
+  // 其余新命中按默认处置补充脱敏
+  function promoteVersion(versionId, { notify, publish = false } = {}, actor) {
+    return db.tx(() => {
+      const v = getVersionById(versionId);
+      if (!v) throw new UserError('版本不存在', 404);
+      if (!v.staged) throw new UserError('该版本不是暂存版本，已上线的旧版本请使用“恢复”', 409);
+      const report = getReport(v.report_id);
+      const meta = stagedMeta(v);
+      const kept = new Set(Array.isArray(meta.kept) ? meta.kept : []);
+      const scanned = scanText(v.content);
+      const fresh = scanned.hits.filter((h) => h.action !== 'warn' && !kept.has(h.text));
+      const blocked = fresh.filter((h) => h.action === 'block').length;
+      if (blocked) throw new UserError(`按最新脱敏规则，暂存版本有 ${blocked} 处须人工确认的敏感信息，请点“修改”在审核页处置后再上线`, 409);
+      const keep = Object.fromEntries(scanned.hits.filter((h) => !fresh.includes(h)).map((h) => [h.fp, 'keep']));
+      const { content, masked } = fresh.length ? applyDecisions(v.content, scanned.hits, keep) : { content: v.content, masked: 0 };
+      const t = now();
+      db.run(`UPDATE reports SET title = :title, summary = :summary, category = :category, tags = :tags, updated_at = :t WHERE id = :id`, {
+        title: maskText(String(meta.title || report.title).slice(0, 200)), summary: maskText(String(meta.summary ?? report.summary).slice(0, 400)),
+        category: normCategory(meta.category) || report.category, tags: normTags(maskText(meta.tags !== undefined ? normTags(meta.tags) : report.tags)), t, id: report.id,
+      });
+      const updated = getReport(report.id);
+      const max = db.get('SELECT MAX(seq) AS m FROM versions WHERE report_id = :id', { id: report.id }).m;
+      const seq = v.seq === max ? v.seq : max + 1;
+      // 上线时按报告当前的标题与前台隐藏设置重新渲染，与普通新版本一致
+      const r = renderForReader(content, updated);
+      db.run(`UPDATE versions SET seq = :seq, staged = 0, staged_meta = NULL, stage_token = NULL, notify = :notify, created_at = :t, html = :html, toc = :toc,
+        words = :words, hidden_sections = :hidden, render_rev = :rev, content = :content, content_sha256 = :sha,
+        redactions = redactions + :masked WHERE id = :id`, {
+        seq, notify: (notify ?? !!v.notify) ? 1 : 0, t, html: r.html, toc: JSON.stringify(r.toc), words: r.words,
+        hidden: JSON.stringify(r.hiddenSections), rev: RENDER_REV, content, sha: sha256(content), masked, id: v.id,
+      });
+      db.run('UPDATE reports SET current_version_id = :vid, updated_at = :t WHERE id = :id', { vid: v.id, t, id: report.id });
+      const published = !!publish && updated.status !== 'published';
+      if (published) db.run("UPDATE reports SET status = 'published', published_at = COALESCE(published_at, :t) WHERE id = :id", { t, id: report.id });
+      audit(actor, 'version.promote', updated.slug, { seq: seq === v.seq ? `r${seq}` : `r${v.seq} → r${seq}`, publish: published, masked: masked || undefined });
+      return { report: getReport(report.id), version: { id: v.id, seq }, published, masked };
+    });
+  }
+
+  // 暂存版本随版本提交的报告信息（标题、摘要、分类、标签及审核时保留原文的命中）
+  function stagedMeta(v) {
+    try { return (v && JSON.parse(v.staged_meta || '{}')) || {}; } catch { return {}; }
+  }
+
+  // 修改暂存版本：以其内容生成待审稿（归入原报告、默认再次暂存），在审核页编辑后重新检查并提交。
+  // 待审稿记录生成时的版本状态，提交时核对未变。只复用版本状态与当前完全一致的修改稿；
+  // 状态已变的旧修改稿不再复用，生成新稿，旧稿保留在待审核列表供管理员参考或丢弃
+  function draftFromStaged(versionId, actor) {
+    const v = getVersionById(versionId);
+    if (!v) throw new UserError('版本不存在', 404);
+    if (!v.staged) throw new UserError('只有暂存版本可以这样修改', 409);
+    const state = readVersionState(db, v.report_id);
+    const reusable = db.all(`SELECT id, meta FROM drafts WHERE target_report_id = :rid AND json_extract(meta, '$.stageOf') = :vid
+      ORDER BY created_at DESC`, { rid: v.report_id, vid: v.id })
+      .find((d) => sameVersionState(JSON.parse(d.meta).stageState, state));
+    if (reusable) return getDraft(reusable.id);
+    const report = getReport(v.report_id);
+    const meta = stagedMeta(v);
+    return createDraft({
+      sourceName: v.source_name || `${report.slug}.md`, raw: v.content, origin: 'web', actor,
+      overrides: { target: report.id, title: meta.title, summary: meta.summary, category: meta.category, tags: meta.tags,
+        stage: true, stageOf: v.id, stageState: state, notify: v.notify ? undefined : false },
+    });
   }
 
   // 恢复旧版本：以旧内容生成一个新版本，历史保持线性可追溯
@@ -854,6 +937,7 @@ export function createStore(db, { localConfig = {} } = {}) {
     return db.tx(() => {
       const v = getVersionById(versionId);
       if (!v) throw new UserError('版本不存在', 404);
+      if (v.staged) throw new UserError('暂存版本请使用“上线”', 409);
       const r = getReport(v.report_id);
       if (r.current_version_id === v.id) throw new UserError('该版本已是当前版本');
       const nv = insertVersion(r, {
@@ -984,6 +1068,10 @@ export function createStore(db, { localConfig = {} } = {}) {
       topicPublicId: overrides.topicPublicId || undefined,
       // 命令行 --no-notify：转入审核时作为审核页“通知订阅者”勾选框的默认值
       notify: overrides.notify === false ? false : undefined,
+      // 审核页“提交方式”默认选暂存；stageOf 为修改来源的暂存版本，提交时核对它仍是最新版本
+      stage: overrides.stage ? true : undefined,
+      stageOf: overrides.stageOf ? Number(overrides.stageOf) : undefined,
+      stageState: overrides.stageState || undefined,
     };
     const id = randomBytes(9).toString('base64url');
     const t = now();
@@ -1022,8 +1110,9 @@ export function createStore(db, { localConfig = {} } = {}) {
 
   /**
    * 提交待审稿：按处置决定脱敏，生成新报告或新版本
-   * input: { meta: {...}, decisions: {fp: 'mask'|'keep'|'allow'}, publish: boolean, note, requireDecisions, password, notify }
+   * input: { meta: {...}, decisions: {fp: 'mask'|'keep'|'allow'}, publish: boolean, note, requireDecisions, password, notify, stage }
    * notify 为 false 时新版本不通知订阅者（默认通知）
+   * stage 为真时生成暂存版本：当前版本、报告信息与上架状态均不变，publish 不生效；只能用于已有报告
    */
   function commitDraft(id, input = {}, actor) {
     return db.tx(() => {
@@ -1042,18 +1131,32 @@ export function createStore(db, { localConfig = {} } = {}) {
       }
       meta.topicId = savedMeta.topicId;
       meta.topicPublicId = savedMeta.topicPublicId;
-      // 再审议终稿只能写回原报告，且不得覆盖审议期间产生的新版本。
+      // 再审议终稿只能写回原报告，且不得覆盖审议期间产生的新版本（含暂存版本）。
       const review = savedMeta.reportReview ? topic : null;
       if (savedMeta.reportReview && !review) throw new UserError('待审终稿缺少审议身份信息，不能提交该终稿', 409);
       if (review) {
         if (review.status !== 'completed' || review.report_id) throw new UserError('审议尚未通过或终稿已提交', 409);
         const source = review.source_report_id ? getReport(review.source_report_id) : null;
         if (!source) throw new UserError('原报告已删除，不能更新版本', 409);
-        if (source.current_version_id !== review.source_version_id) throw new UserError('原报告版本已变更，请从报告重新提交审议', 409);
+        if (!reviewInputValid(db, review)) throw new UserError('原报告版本已变更，请从报告重新提交审议', 409);
         if (meta.target && Number(meta.target) !== source.id) throw new UserError('审议终稿只能更新原报告', 409);
         meta.target = source.id;
         meta.topicId = review.id;
       }
+      // 由暂存版本修改而来的待审稿：报告的版本状态须与生成时一致（期间没有新版本上线，暂存版本未被取代、丢弃或上线），
+      // 避免覆盖期间产生的新内容；暂存版本 ID 可能被复用，按随机标识一并核对
+      if (savedMeta.stageOf) {
+        const owner = row.target_report_id ? getReport(row.target_report_id) : null;
+        const state = owner ? readVersionState(db, owner.id) : null;
+        if (!owner || !sameVersionState(state, savedMeta.stageState) || state.staged !== Number(savedMeta.stageOf)) {
+          throw new UserError('暂存版本已变化，请从报告重新点“修改”', 409);
+        }
+        if (meta.target && Number(meta.target) !== owner.id) throw new UserError('暂存版本的修改只能归入原报告', 409);
+        meta.target = owner.id;
+      }
+      const stage = !!input.stage;
+      // 待审稿来源版本：再审议输入或被修改的暂存版本；以立即生效提交时，它若仍是暂存版本即被本次结果取代
+      const derivedFrom = savedMeta.stageOf || review?.source_version_id || null;
       meta.title = maskText(meta.title);
       meta.summary = maskText(meta.summary);
       if (meta.tags !== undefined) meta.tags = normTags(maskText(normTags(meta.tags)));
@@ -1078,6 +1181,7 @@ export function createStore(db, { localConfig = {} } = {}) {
       else if (meta.target) targetId = Number(meta.target);
       let report = targetId ? getReport(targetId) : null;
       if (targetId && !report) throw new UserError('目标报告不存在', 404);
+      if (stage && !report) throw new UserError('新报告不能暂存；提交时不勾选“提交后上架”即保持未上架', 409);
 
       const t = now();
       let created = false;
@@ -1091,7 +1195,7 @@ export function createStore(db, { localConfig = {} } = {}) {
         }).lastInsertRowid);
         report = getReport(rid);
         created = true;
-      } else {
+      } else if (!stage) {
         db.run(`UPDATE reports SET title = :title, summary = :summary, category = :category, tags = :tags, updated_at = :t WHERE id = :id`, {
           title: String(meta.title || report.title).slice(0, 200), summary: String(meta.summary ?? report.summary).slice(0, 400),
           category: normCategory(meta.category) || report.category,
@@ -1099,21 +1203,41 @@ export function createStore(db, { localConfig = {} } = {}) {
         });
         report = getReport(report.id);
       }
+      // 暂存时报告信息随版本保存，上线时才应用。kept 记录本次审核明确保留原文的命中，
+      // 上线复查时不再拦截（命中位置会因脱敏变化，按命中文字识别）
+      const kept = [...new Set(result.hits.filter((h) => h.action !== 'warn' && decisions[h.fp] === 'keep').map((h) => h.text))];
+      const stageMeta = stage ? {
+        title: String(meta.title || report.title).slice(0, 200), summary: String(meta.summary ?? report.summary).slice(0, 400),
+        category: normCategory(meta.category) || report.category, tags: meta.tags !== undefined ? normTags(meta.tags) : report.tags,
+        ...(kept.length ? { kept } : {}),
+      } : null;
 
-      const current = report.current_version_id ? getVersionById(report.current_version_id) : null;
+      // 去重：暂存与最新版本（有暂存版本时为暂存版本）比较，立即生效与当前版本比较
+      const baseId = stage ? headVersionId(report) : report.current_version_id;
+      const current = baseId ? getVersionById(baseId) : null;
+      // 首次暂存时正文与当前版本相同、只改了报告信息，也要生成暂存版本保存这些信息，上线时生效
+      const metaChanged = stage && current && !current.staged
+        && ['title', 'summary', 'category', 'tags'].some((k) => String(stageMeta[k] ?? '') !== String(report[k] ?? ''));
       let version;
       let unchanged = false;
-      if (current && current.content_sha256 === contentSha) {
+      if (current && current.content_sha256 === contentSha && !metaChanged) {
         unchanged = true;
         version = { id: current.id, seq: current.seq };
+        // 正文相同、只更新随暂存版本上线的报告信息：信息有变化时换新随机标识，使基于旧信息的审议与修改稿失效
+        if (stage && current.staged && JSON.stringify(stageMeta) !== (current.staged_meta || 'null')) {
+          db.run('UPDATE versions SET staged_meta = :m, stage_token = :token WHERE id = :id',
+            { m: JSON.stringify(stageMeta), token: randomBytes(12).toString('base64url'), id: current.id });
+        }
       } else {
         version = insertVersion(report, {
           content, label: meta.label, docDate: meta.docDate, sourceName: row.source_name, sourceSha: meta.sourceSha,
           // 提交时未明确选择则沿用上传时的选择（命令行 --draft --no-notify 记在待审稿元数据中）
           redactions: masked, scanSummary: result.summary, note: input.note, actor, notify: (input.notify ?? savedMeta.notify) !== false,
+          stage, stageMeta,
         });
       }
-      if (input.publish) {
+      if (!stage && derivedFrom) db.run('UPDATE versions SET staged = 0, staged_meta = NULL, stage_token = NULL WHERE id = :id AND staged = 1', { id: derivedFrom });
+      if (input.publish && !stage) {
         db.run("UPDATE reports SET status = 'published', published_at = COALESCE(published_at, :t), updated_at = :t WHERE id = :id", { t, id: report.id });
       }
       if (meta.group) {
@@ -1127,9 +1251,11 @@ export function createStore(db, { localConfig = {} } = {}) {
         { rid: report.id, t, id: topic.id, pid: savedMeta.topicPublicId });
       db.run('DELETE FROM drafts WHERE id = :id', { id: row.id });
       audit(actor, created ? 'report.create' : 'version.create', report.slug, {
-        seq: version.seq, label: meta.label, masked, unchanged, publish: !!input.publish,
+        seq: version.seq, label: meta.label, masked, unchanged, publish: !!input.publish && !stage, stage: stage || undefined,
       });
-      return { report: getReport(report.id), version, unchanged, created, masked };
+      // stagedSkipped：选择暂存，但正文与报告信息都与当前版本相同，没有可暂存的内容
+      const stagedSkipped = stage && unchanged && !current.staged;
+      return { report: getReport(report.id), version, unchanged, created, masked, staged: stage && !stagedSkipped, stagedSkipped };
     });
   }
 
@@ -1258,7 +1384,8 @@ export function createStore(db, { localConfig = {} } = {}) {
     createSession, getSession, deleteSession, deleteAllSessions, listSessions, purgeSessions,
     listRules, saveRule, deleteRule, listWhitelist, addWhitelist, removeWhitelist, scanText,
     getReport, getReportBySlug, getReportByShortCode, assignShortCodes, listReports, listFolded, snippet, publicTags, publicCounts, sitemapEntries, stats,
-    listVersions, getVersion, getVersionById, publicVersions, setVersionVisible, deleteVersion, restoreVersion,
+    listVersions, getVersion, getVersionById, headVersionId, publicVersions, setVersionVisible, deleteVersion, restoreVersion,
+    promoteVersion, draftFromStaged, stagedMeta,
     updateReport, setStatus, deleteReport,
     createDraft, getDraft, listDrafts, updateDraftContent, deleteDraft, commitDraft,
     rescanAll, applyRescan, autoTagReports,

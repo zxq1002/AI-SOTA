@@ -67,7 +67,7 @@ test('v10 升级保留来源键、系列与旧令牌，既有双入口由原凭�
   db = openDb(path);
   briefings = service(db);
   try {
-    assert.equal(db.getMeta('schema_version'), '18');
+    assert.equal(db.getMeta('schema_version'), '19');
     assert.equal(briefings.listChannels().length, 4);
     assert.deepEqual(briefings.getFeed(feed.id).transports, ['mcp', 'http']);
     assert.equal(briefings.getFeed(feed.id).item_format, 'standard_v1', 'v16：Muse 用标准格式');
@@ -117,7 +117,7 @@ test('v12 升级：Gemini Spark 改名，未使用的 Codex 删除，已使用�
     db.close();
     const upgraded = openDb(path);
     t.after(() => upgraded.close());
-    assert.equal(upgraded.getMeta('schema_version'), '18');
+    assert.equal(upgraded.getMeta('schema_version'), '19');
     return { db: upgraded, briefings: service(upgraded) };
   };
   const unused = legacy('unused');

@@ -367,7 +367,9 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
   const privateNote = report.visibility === 'private' && isAdmin
     ? html`<div class="notice info">私密报告：读者需要输入访问口令才能阅读${report.password_hash ? '' : '（尚未设置口令，读者无法访问）'}。</div>`
     : '';
-  const historyNote = isHistory
+  const historyNote = isHistory && version.staged
+    ? html`<div class="notice">管理员预览：暂存版本 r${version.seq}${version.label ? `（${version.label}）` : ''}，尚未上线，读者看不到。<a href="${base}">查看当前版本</a></div>`
+    : isHistory
     ? html`<div class="notice">你正在查看历史版本 ${version.label || `r${version.seq}`}（${day(version.created_at)} 归档）。<a href="${base}">查看当前版本</a>${isAdmin && !version.public_visible ? '。该版本未对读者公开。' : ''}</div>`
     : '';
 

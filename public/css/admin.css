@@ -55,6 +55,7 @@
 .tbl .sub { display: block; color: var(--muted); font-size: var(--fs-xs); margin-top: 2px; word-break: break-all; }
 .tbl .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .tbl tr.is-current td { background: var(--accent-soft); }
+.tbl tr.is-staged td { background: var(--amber-soft); }
 
 .badge {
   display: inline-flex; align-items: center; padding: 0 8px; border-radius: 999px; font-size: var(--fs-xs); line-height: 1.7;
@@ -179,6 +180,8 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
   .tbl tbody tr:hover td { background: transparent; }
   .tbl tr.is-current { border-color: var(--accent); }
   .tbl tr.is-current td { background: transparent; }
+  .tbl tr.is-staged { border-color: var(--amber); }
+  .tbl tr.is-staged td { background: transparent; }
   .tbl td { position: relative; min-height: 2.4em; padding: 8px 0 8px 6.2em; border-bottom: 1px dashed var(--line); text-align: left; white-space: normal; overflow-wrap: anywhere; }
   .tbl td:last-child { border-bottom: 0; }
   .tbl td::before { content: attr(data-label); position: absolute; left: 0; top: 8px; width: 5.6em; color: var(--muted); font-size: var(--fs-xs); line-height: 1.9; }
@@ -364,3 +367,13 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 .oauth-permissions [data-oauth-feed-source][hidden] { display: none; }
 .briefing-feed-create [data-briefing-custom-source][hidden] { display: none; }
 .briefing-feed-create [data-briefing-custom-name][hidden] { display: none; }
+
+/* 审核页提交方式；暂存版本面板 */
+.submit-mode { margin: 4px 0 14px; padding: 4px 16px 10px; border: 1px solid var(--line); border-radius: 8px; display: grid; gap: 6px; min-width: 0; }
+.submit-mode legend { padding: 0 6px; font-size: var(--fs-sm); font-weight: 600; color: var(--ink-2); }
+.submit-mode .check { align-items: flex-start; }
+.submit-mode .check input { flex: none; margin-top: 2px; }
+[data-review-form] [hidden], .staged-panel [hidden] { display: none !important; }
+.staged-panel { border-left: 3px solid var(--amber); }
+.staged-panel h2 .badge { margin-left: 6px; vertical-align: middle; }
+.staged-panel .form-actions { margin-top: 12px; flex-wrap: wrap; }
