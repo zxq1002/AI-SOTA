@@ -263,6 +263,25 @@ class PromptsAndParsing(unittest.TestCase):
         self.assertIn("--goal review", worker.build_prompt(wd, "r1", topic))
         self.assertNotIn("按议题性质选择 --goal", worker.build_prompt(wd, "r1", topic))
 
+    def test_report_files_and_citations_use_ascii_paths(self):
+        # 插件只认 ASCII 相对路径的“路径:行号”引用：工作稿用 ASCII 文件名，研讨与复审任务写明引用格式
+        wd = worker.HOME / "debates" / "007-sota-x"
+        for topic in (None, {"kind": "report_review"}):
+            draft = worker.build_prompt(wd, "draft", topic)
+            self.assertNotIn("<中文报告标题>-v0.1.md", draft)
+            self.assertIn("report-v<递增后的文档版本号>.md" if topic else "report-v0.1.md", draft)
+            for stage in ("rev2", "rev3", "rev4"):
+                self.assertIn("report-v<新版号>.md", worker.build_prompt(wd, stage, topic))
+            for stage in ("r1", "r2", "r3", "r4"):
+                p = worker.build_prompt(wd, stage, topic)
+                self.assertIn("引用格式", p)
+                self.assertIn("只含 ASCII 字符", p)
+                self.assertIn("debates/007-sota-x/report/report-v1.2.md:12", p)
+                self.assertIn("/tmp", p)
+                self.assertIn("逐字节相同的副本", p)
+            for stage in ("draft", "rev2", "final"):
+                self.assertNotIn("引用格式（", worker.build_prompt(wd, stage, topic))
+
     def test_parse_claude_output(self):
         out = 'noise\n{"type":"result","is_error":false,"result":"ok"}\n'
         self.assertEqual(worker.parse_claude_output(out)["result"], "ok")
