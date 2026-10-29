@@ -152,12 +152,27 @@
   });
 
   // 审核：归入已有报告时，隐藏仅对新报告生效的字段
-  var target = document.querySelector('[data-review-form] [name=target]');
+  // 已有报告可选提交方式：暂存时不显示上架与通知选项；目标报告已上架时，“提交后上架”无意义也不显示
+  var reviewForm = document.querySelector('[data-review-form]');
+  var target = reviewForm && reviewForm.querySelector('[name=target]');
   function syncTarget() {
     var isNew = target.value === 'new';
+    var opt = target.tagName === 'SELECT' ? target.options[target.selectedIndex] : target;
+    var published = !isNew && opt && opt.getAttribute('data-published') === '1';
+    var stageInput = reviewForm.querySelector('[name=mode][value=stage]');
+    var stage = !isNew && stageInput && stageInput.checked;
     document.querySelectorAll('[data-new-only]').forEach(function (el) { el.hidden = !isNew; });
+    reviewForm.querySelectorAll('[data-existing-only]').forEach(function (el) { el.hidden = isNew; });
+    reviewForm.querySelectorAll('[data-publish-option]').forEach(function (el) { el.hidden = stage || published; });
+    reviewForm.querySelectorAll('[data-live-only]').forEach(function (el) { el.hidden = stage; });
+    reviewForm.querySelectorAll('[data-live-note]').forEach(function (el) { el.hidden = stage || !published; });
+    reviewForm.querySelectorAll('[data-stage-note]').forEach(function (el) { el.hidden = !stage; });
   }
-  if (target) { target.addEventListener('change', syncTarget); syncTarget(); }
+  if (target) {
+    target.addEventListener('change', syncTarget);
+    reviewForm.querySelectorAll('[name=mode]').forEach(function (el) { el.addEventListener('change', syncTarget); });
+    syncTarget();
+  }
 
   // 确认输入：与 data-match 指向的输入框不一致时阻止提交（服务端同样校验）
   document.querySelectorAll('input[data-match]').forEach(function (confirm) {

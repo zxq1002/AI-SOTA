@@ -907,8 +907,30 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       const v = store.getVersionById(req.params.id);
       if (!v) throw new UserError('版本不存在', 404);
       store.deleteVersion(req.params.id, actor(req));
-      setFlash(reply, 'ok', `已删除 r${v.seq}`);
+      setFlash(reply, 'ok', v.staged ? `已丢弃暂存版本 r${v.seq}` : `已删除 r${v.seq}`);
       return redirectBack(reply, `/admin/reports/${v.report_id}`);
+    });
+
+    // 暂存版本上线：成为当前版本；可选同时上架，订阅通知按本次选择
+    admin.post('/admin/versions/:id/promote', async (req, reply) => {
+      const b = req.body || {};
+      const v = store.getVersionById(req.params.id);
+      if (!v) throw new UserError('版本不存在', 404);
+      const res = store.promoteVersion(v.id, {
+        notify: b.notify_shown === '1' ? b.notify === '1' : undefined, publish: b.publish === '1',
+      }, actor(req));
+      if (res.report.status === 'published') topicRoutes.afterPublish(res.report.id, req);
+      reportChanged(res.report.id);
+      // 暂存后又有新版本上线时序号顺延，提示新序号
+      const seq = res.version.seq === v.seq ? `r${v.seq} 已上线` : `r${v.seq} 已上线为 r${res.version.seq}`;
+      setFlash(reply, 'ok', `暂存版本 ${seq}${res.published ? '并上架' : res.report.status === 'published' ? '，读者现在看到新内容' : '；报告尚未上架，读者仍不可见'}${res.masked ? `；按最新规则补充脱敏 ${res.masked} 处` : ''}`);
+      return redirectBack(reply, `/admin/reports/${res.report.id}`);
+    });
+
+    // 修改暂存版本：生成待审稿，在审核页编辑后重新检查并再次暂存
+    admin.post('/admin/versions/:id/edit', async (req, reply) => {
+      const draft = store.draftFromStaged(req.params.id, actor(req));
+      return reply.redirect(`/admin/drafts/${draft.id}#edit`, 303);
     });
 
     // ----- 上传与审核 -----
@@ -1001,15 +1023,25 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         },
         decisions,
         publish: b.publish === '1',
+        // 提交方式：stage 暂存（当前版本不变），其他为立即生效
+        stage: b.mode === 'stage',
         note: b.note ? String(b.note).slice(0, 200) : null,
         password: isNew && b.visibility === 'private' && b.password ? String(b.password) : null,
         // 审核页带 notify_shown 时按勾选框决定；未显示勾选框（如暂无订阅者）时沿用待审稿记录的选择（--no-notify），默认通知
         notify: b.notify_shown === '1' ? b.notify === '1' : undefined,
       }, actor(req));
       const r = res.report;
-      if (b.publish === '1') topicRoutes.afterPublish(r.id, req);
+      // 已上架报告不再显示“提交后上架”，按提交后的实际状态通知议题提交人（afterPublish 自带去重）
+      if (!res.staged && r.status === 'published') topicRoutes.afterPublish(r.id, req);
       reportChanged(r.id);
       const parts = [];
+      if (res.staged) {
+        parts.push(res.unchanged ? `内容与暂存版本 r${res.version.seq} 相同，未生成新版本` : `已暂存为 r${res.version.seq}，读者仍看到当前版本`);
+        if (res.masked) parts.push(`脱敏 ${res.masked} 处`);
+        parts.push('可在报告详情预览、修改、再次审议或上线');
+        setFlash(reply, 'ok', parts.join('，'));
+        return redirectBack(reply, `/admin/reports/${r.id}`);
+      }
       if (res.unchanged) parts.push('内容与当前版本相同，未生成新版本');
       else parts.push(res.created ? `已创建报告，版本 r${res.version.seq}` : `已生成新版本 r${res.version.seq}`);
       if (res.masked) parts.push(`脱敏 ${res.masked} 处`);

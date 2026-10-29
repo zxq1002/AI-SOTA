@@ -124,12 +124,16 @@ export function createTopicStore(db, { audit }) {
     AND (status IN ('queued', 'discussing') OR (status = 'completed' AND report_id IS NULL)) ORDER BY id DESC LIMIT 1`,
   { rid: Number(reportId), id: exceptId }) || null;
 
+  // 再审议的输入是报告的最新版本：有暂存版本时为暂存版本，否则为当前版本
+  const headVersion = (reportId) => db.get(`SELECT r.*, COALESCE((SELECT x.id FROM versions x WHERE x.report_id = r.id AND x.staged = 1),
+    r.current_version_id) AS head_version_id FROM reports r WHERE r.id = :id`, { id: Number(reportId) || 0 }) || null;
+
   function createReportReview({ reportId, versionId, body }, actor) {
     return db.tx(() => {
-      const r = db.get('SELECT * FROM reports WHERE id = :id', { id: Number(reportId) || 0 });
+      const r = headVersion(reportId);
       if (!r) throw new UserError('报告不存在', 404);
-      if (r.current_version_id !== Number(versionId)) throw new UserError('报告版本已变更，请刷新后重新提交审议', 409);
-      const v = db.get('SELECT * FROM versions WHERE id = :id', { id: r.current_version_id });
+      if (r.head_version_id !== Number(versionId)) throw new UserError('报告版本已变更，请刷新后重新提交审议', 409);
+      const v = db.get('SELECT * FROM versions WHERE id = :id', { id: r.head_version_id });
       if (!v) throw new UserError('报告没有可审议的当前版本', 409);
       if (openReview(r.id)) throw new UserError('该报告已有审议在排队、讨论或等待更新，请先处理已有审议', 409);
       const b = cleanText(body, TOPIC_BODY_MAX, { multiline: true });
@@ -143,7 +147,7 @@ export function createTopicStore(db, { audit }) {
         pid, title: `再次审议：${r.title}`.slice(0, 200), body: b.text || '重新核实报告的事实、来源与结论，按讨论组规约修订并复审。',
         ah: sha256(randomBytes(32)), rid: r.id, vid: v.id, snapshot: JSON.stringify(snapshot), t,
       }).lastInsertRowid);
-      event(id, { kind: 'status', message: `管理员已提交报告 r${v.seq}${v.label ? `（${v.label}）` : ''} 再次审议，进入待讨论队列` });
+      event(id, { kind: 'status', message: `管理员已提交报告${v.staged ? '暂存版本' : ''} r${v.seq}${v.label ? `（${v.label}）` : ''} 再次审议，进入待讨论队列` });
       audit(actor, 'report.review', r.slug, { topic: pid, version: v.seq });
       return get(id);
     });
@@ -358,8 +362,8 @@ export function createTopicStore(db, { audit }) {
     return db.tx(() => {
       const current = get(id);
       if (current?.kind === 'report_review') {
-        const r = db.get('SELECT current_version_id FROM reports WHERE id = :id', { id: current.source_report_id });
-        if (!r || r.current_version_id !== current.source_version_id) throw new UserError('原报告已删除或版本已变更，请从报告重新提交审议', 409);
+        const r = headVersion(current.source_report_id);
+        if (!r || r.head_version_id !== current.source_version_id) throw new UserError('原报告已删除或版本已变更，请从报告重新提交审议', 409);
         if (openReview(current.source_report_id, current.id)) throw new UserError('该报告已有其他审议待处理', 409);
       }
       const t = transition(id, ['failed', 'cancelled'], 'queued', { queued_at: now(), finished_at: null }, '管理员已重新排队');

@@ -192,7 +192,7 @@ export function dashboardPage({ list, stats, filter, q, csrf, ...rest }) {
     ${list.rows.map((r) => html`<tr>
       <td class="title-cell"><a href="/admin/reports/${r.id}">${r.title}</a>
         <span class="sub">/r/${r.slug}${r.short_code ? ` · 短链接 /s/${r.short_code}` : ''}${r.visibility === 'private' ? '（私密）' : ''}${r.pinned ? '（置顶）' : ''}</span></td>
-      <td>${statusBadge(r.status)}</td>
+      <td>${statusBadge(r.status)}${r.staged_seq ? html` <span class="badge warn" title="有未上线的暂存版本">暂存 r${r.staged_seq}</span>` : ''}</td>
       <td class="nowrap">${catName(r.category)}</td>
       <td class="num">${r.cur_label || '—'}</td>
       <td class="num">r${r.cur_seq || 0} / ${r.version_count}</td>
@@ -277,12 +277,16 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, ...rest
   const s = scan.summary;
   const rulesInHits = [...new Set(hits.map((h) => h.ruleName))];
   const isNew = !target;
+  // 提交方式默认值：再审议终稿与暂存版本的修改默认暂存，其他默认立即生效
+  const stageDefault = !!(meta.reportReview || meta.stage);
   const body = html`
   <div class="page-head">
     <div><h1>审核：${meta.title}</h1>
       <p>${draft.source_name || '粘贴内容'}${meta.label ? `，文档版本 ${meta.label}` : ''}${meta.docDate ? `，文档日期 ${meta.docDate}` : ''}。
       ${target ? html`将作为 <a href="/admin/reports/${target.id}">${target.title}</a> 的新版本（当前 ${target.cur_label || ''} r${target.cur_seq || 0}）。` : meta.reportReview ? '原报告已删除，不能更新版本。' : '将创建新报告。'}
-      ${meta.topicId ? html`这是<a href="/admin/topics/${meta.topicId}">议题讨论</a>的终稿，${meta.reportReview ? '审议已通过，提交后更新原报告；原报告版本变更后须重新审议。' : '提交后与议题关联。'}` : ''}</p></div>
+      ${meta.topicId ? html`这是<a href="/admin/topics/${meta.topicId}">议题讨论</a>的终稿，${meta.reportReview ? '审议已通过，提交后更新原报告；原报告版本变更后须重新审议。' : '提交后与议题关联。'}` : ''}
+      ${meta.stageOf ? '这是暂存版本的修改稿，可在下方编辑原文后重新检查，再次暂存或直接上线。' : ''}
+      ${target && target.staged_seq ? html`该报告已有暂存版本 r${target.staged_seq}，再次暂存会取代它（原暂存版本转为归档）。` : ''}</p></div>
     <div class="actions">
       <a class="btn" href="/admin/drafts/${draft.id}/preview" target="_blank" rel="noopener">预览（按默认处置）</a>
       ${postForm(`/admin/drafts/${draft.id}/discard`, csrf, confirmBtn('丢弃', '确认丢弃', 'btn danger'))}
@@ -336,10 +340,10 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, ...rest
       <div class="grid-2">
         <div class="field"><label for="title">标题</label><input id="title" name="title" value="${meta.title}" required maxlength="200"></div>
         <div class="field"><label for="target">归入报告</label>
-          ${meta.reportReview ? html`<input type="hidden" name="target" value="${draft.target_report_id}"><input id="target" value="更新：${target?.title || '原报告已删除'}" readonly>` : html`
+          ${meta.reportReview || meta.stageOf ? html`<input type="hidden" name="target" value="${draft.target_report_id}" data-published="${target?.status === 'published' ? '1' : '0'}"><input id="target" value="更新：${target?.title || '原报告已删除'}" readonly>` : html`
           <select id="target" name="target">
             <option value="new" ${isNew ? raw('selected') : ''}>作为新报告</option>
-            ${reports.map((r) => html`<option value="${r.id}" ${target && target.id === r.id ? raw('selected') : ''}>更新：${r.title}</option>`)}
+            ${reports.map((r) => html`<option value="${r.id}" data-published="${r.status === 'published' ? '1' : '0'}" ${target && target.id === r.id ? raw('selected') : ''}>更新：${r.title}</option>`)}
           </select>`}</div>
         <div class="field"><label for="category">分类</label>
           <select id="category" name="category">
@@ -357,19 +361,24 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, ...rest
         <div class="field"><label for="note">版本备注</label><input id="note" name="note" maxlength="200" placeholder="例如：第 4 轮复审定稿"></div>
       </div>
       <div class="field"><label for="summary">摘要</label><textarea id="summary" name="summary" maxlength="400">${meta.summary}</textarea></div>
+      <fieldset class="field submit-mode" data-existing-only ${isNew ? raw('hidden') : ''}><legend>提交方式</legend>
+        <label class="check"><input type="radio" name="mode" value="live" ${stageDefault ? '' : raw('checked')}> 立即生效：新版本替换当前版本</label>
+        <label class="check"><input type="radio" name="mode" value="stage" ${stageDefault ? raw('checked') : ''}> 暂存：当前版本与报告信息保持不变，上线前可预览、修改或再次审议</label>
+      </fieldset>
       <div class="form-actions">
-        <label class="check"><input type="checkbox" name="publish" value="1" ${!target || target.status === 'published' ? raw('checked') : ''}> 提交后上架</label>
-        ${subscribers
+        <label class="check" data-publish-option ${target && (target.status === 'published' || stageDefault) ? raw('hidden') : ''}><input type="checkbox" name="publish" value="1" ${!target ? raw('checked') : ''}> 提交后上架</label>
+        <span data-live-only ${stageDefault && target ? raw('hidden') : ''}>${subscribers
           ? html`<input type="hidden" name="notify_shown" value="1"><label class="check" title="取消勾选则本次新版本不发通知，已在排队的通知不受影响"><input type="checkbox" name="notify" value="1" ${meta.notify !== false ? raw('checked') : ''}> 通知订阅者（${subscribers} 人）</label>`
-          : html`<label class="check muted" title="该报告暂无订阅者"><input type="checkbox" disabled> 通知订阅者（暂无订阅者）</label>`}
+          : html`<label class="check muted" title="该报告暂无订阅者"><input type="checkbox" disabled> 通知订阅者（暂无订阅者）</label>`}</span>
         <button class="btn primary" type="submit">提交</button>
-        <span class="muted" style="font-size:var(--fs-sm)">${target && target.status === 'published' ? '该报告已上架，新版本提交后立即对读者生效。' : ''}</span>
+        <span class="muted" style="font-size:var(--fs-sm)" data-live-note ${target && target.status === 'published' && !stageDefault ? '' : raw('hidden')}>该报告已上架，立即生效时新版本马上对读者可见；不想马上公开请选择“暂存”。</span>
+        <span class="muted" style="font-size:var(--fs-sm)" data-stage-note ${stageDefault && target ? '' : raw('hidden')}>暂存不改变上架状态，也不通知订阅者；上线时再选择。</span>
       </div>
     </section>
   </form>
 
-  ${meta.reportReview ? '' : html`<section class="panel">
-    <details class="fold"><summary>编辑原文后重新检查</summary>
+  ${meta.reportReview ? '' : html`<section class="panel" id="edit">
+    <details class="fold" ${meta.stageOf ? raw('open') : ''}><summary>编辑原文后重新检查</summary>
       <form method="post" action="/admin/drafts/${draft.id}/content">
         ${csrfField(csrf)}
         <textarea name="raw" class="editor" spellcheck="false" aria-label="Markdown 原文">${draft.raw}</textarea>
@@ -381,6 +390,41 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, ...rest
 }
 
 // ---------- 报告详情 ----------
+// 暂存版本面板：预览、对比、修改、再次审议、上线与丢弃
+function stagedPanel(report, versions, subscribers, csrf) {
+  const v = versions.find((x) => x.staged);
+  if (!v) return '';
+  const base = `/r/${encodeURIComponent(report.slug)}`;
+  const meta = (() => { try { return JSON.parse(v.staged_meta || '{}') || {}; } catch { return {}; } })();
+  const changes = [
+    meta.title && meta.title !== report.title ? html`标题改为“${meta.title}”` : '',
+    meta.summary !== undefined && meta.summary !== report.summary ? '摘要更新' : '',
+    meta.category && meta.category !== report.category ? html`分类改为${catName(meta.category)}` : '',
+    meta.tags !== undefined && meta.tags !== report.tags ? html`标签改为“${meta.tags || '无'}”` : '',
+  ].filter(Boolean);
+  const older = report.cur_seq && v.seq < report.cur_seq;
+  const active = subscribers?.stats?.active || 0;
+  return html`<section class="panel staged-panel">
+    <h2>暂存版本 r${v.seq}${v.label ? ` · ${v.label}` : ''}<span class="badge warn">未上线</span></h2>
+    <p class="desc">暂存于 ${dateTime(v.created_at)}${v.created_by ? `（${v.created_by}）` : ''}${v.note ? `，备注：${v.note}` : ''}。读者仍看到当前版本 r${report.cur_seq || 0}；上线前可预览、修改或再次提交审议。
+      ${changes.length ? html`上线时同时应用：${changes.map((c, i) => html`${i ? '；' : ''}${c}`)}。` : ''}</p>
+    ${older ? html`<div class="flash warn">暂存后已有新版本 r${report.cur_seq} 上线，暂存版本不含其中的修改；上线会以暂存内容替换当前版本。</div>` : ''}
+    <div class="row-actions">
+      <a class="btn sm" href="${base}/v/${v.seq}" target="_blank" rel="noopener">预览</a>
+      ${report.cur_seq ? html`<a class="btn sm" href="/admin/reports/${report.id}/diff?from=${report.cur_seq}&to=${v.seq}">与当前版本对比</a>` : ''}
+      ${postForm(`/admin/versions/${v.id}/edit`, csrf, html`<button class="btn sm" type="submit">修改</button>`)}
+      ${postForm(`/admin/versions/${v.id}/delete`, csrf, confirmBtn('丢弃', '确认丢弃'))}
+    </div>
+    <form method="post" action="/admin/versions/${v.id}/promote" class="form-actions">
+      ${csrfField(csrf)}
+      ${report.status === 'published' ? '' : html`<label class="check"><input type="checkbox" name="publish" value="1"> 同时上架</label>`}
+      ${active ? html`<input type="hidden" name="notify_shown" value="1"><label class="check"><input type="checkbox" name="notify" value="1" ${v.notify ? raw('checked') : ''}> 通知订阅者（${active} 人）</label>` : ''}
+      ${confirmBtn('上线', '确认上线', 'btn primary')}
+      <span class="muted" style="font-size:var(--fs-sm)">${report.status === 'published' ? '上线后读者立即看到新内容，当前版本转为归档。' : '报告尚未上架：上线只替换当前版本，勾选“同时上架”才对读者公开。'}上线前按最新脱敏规则复查：有须人工确认的新命中时不上线，其余新命中自动脱敏。</span>
+    </form>
+  </section>`;
+}
+
 export function reportAdminPage({ report, review, versions, groups = [], group = null, subscribers = null, csrf, ...rest }) {
   const base = `/r/${encodeURIComponent(report.slug)}`;
   const body = html`
@@ -398,28 +442,30 @@ export function reportAdminPage({ report, review, versions, groups = [], group =
     </div>
   </div>
 
+  ${stagedPanel(report, versions, subscribers, csrf)}
+
   <section class="panel">
     <h2>版本</h2>
-    <p class="desc">上传新内容会生成新版本，旧版本自动归档。归档版本默认不对读者公开，可逐个设为公开；恢复会以旧内容生成一个新版本。</p>
+    <p class="desc">上传新内容会生成新版本，旧版本自动归档；审核时也可选择暂存，暂存版本上线前不替换当前版本。归档版本默认不对读者公开，可逐个设为公开；恢复会以旧内容生成一个新版本。</p>
     <div class="tbl-wrap"><table class="tbl">
       <thead><tr><th>站内版本</th><th>文档版本</th><th>归档时间</th><th class="num">字数</th><th class="num">脱敏</th><th>备注</th><th>读者可见</th><th>操作</th></tr></thead>
       <tbody>${versions.map((v, i) => {
         const isCur = v.id === report.current_version_id;
         const prev = versions[i + 1];
-        return html`<tr class="${isCur ? 'is-current' : ''}">
-          <td class="nowrap"><b>r${v.seq}</b> ${isCur ? html`<span class="badge ok">当前</span>` : ''}</td>
+        return html`<tr class="${isCur ? 'is-current' : v.staged ? 'is-staged' : ''}">
+          <td class="nowrap"><b>r${v.seq}</b> ${isCur ? html`<span class="badge ok">当前</span>` : v.staged ? html`<span class="badge warn">暂存</span>` : ''}</td>
           <td class="nowrap">${v.label || '—'}${v.doc_date ? html`<span class="sub">${v.doc_date}</span>` : ''}</td>
           <td class="nowrap">${dateTime(v.created_at)}<span class="sub">${v.created_by || ''}</span></td>
           <td class="num">${fmtWords(v.words)}</td>
           <td class="num">${v.redactions || 0}</td>
           <td>${v.note || ''}<span class="sub">${v.source_name || ''}</span></td>
-          <td>${isCur ? html`<span class="muted">当前版本始终随报告可见</span>` : postForm(`/admin/versions/${v.id}/visibility`, csrf,
+          <td>${isCur ? html`<span class="muted">当前版本始终随报告可见</span>` : v.staged ? html`<span class="muted">上线前不对读者公开</span>` : postForm(`/admin/versions/${v.id}/visibility`, csrf,
             html`<input type="hidden" name="visible" value="${v.public_visible ? '0' : '1'}"><button class="btn sm" type="submit" title="点击切换">${v.public_visible ? '已公开' : '未公开'}</button>`)}</td>
           <td><div class="row-actions">
             <a class="btn sm" href="${base}/v/${v.seq}" target="_blank" rel="noopener">查看</a>
             ${prev ? html`<a class="btn sm" href="/admin/reports/${report.id}/diff?from=${prev.seq}&to=${v.seq}">与上一版对比</a>` : ''}
-            ${!isCur ? postForm(`/admin/versions/${v.id}/restore`, csrf, confirmBtn('恢复', '确认恢复', 'btn sm')) : ''}
-            ${!isCur ? postForm(`/admin/versions/${v.id}/delete`, csrf, confirmBtn('删除', '确认删除')) : ''}
+            ${!isCur && !v.staged ? postForm(`/admin/versions/${v.id}/restore`, csrf, confirmBtn('恢复', '确认恢复', 'btn sm')) : ''}
+            ${!isCur ? postForm(`/admin/versions/${v.id}/delete`, csrf, v.staged ? confirmBtn('丢弃', '确认丢弃') : confirmBtn('删除', '确认删除')) : ''}
           </div></td>
         </tr>`;
       })}</tbody></table></div>

@@ -238,6 +238,39 @@ test('审核页“通知订阅者”：取消勾选生成静默版本；--draft 
   assert.match(page2.body, /name="notify" value="1" > 通知订阅者/);
 });
 
+test('暂存版本：暂存不入队；暂存期间订阅的人在上线时同样收到通知；上线时可取消通知', async () => {
+  const { app, db, m, subs } = await makeApp();
+  const r = await publish(app, 'v1.0');
+  const rid = reportRow(db, r.slug).id;
+  const early = await subscribed(app, m, r.slug, 'early@example.com');
+  const stage = (v) => {
+    const draft = app.store.createDraft({ sourceName: `订阅测试-${v}.md`, raw: DOC(v), actor: 't', overrides: { target: rid } });
+    const res = app.store.commitDraft(draft.id, { stage: true }, 't');
+    app.subscriptions.onReportChanged(rid);
+    return res;
+  };
+  const s1 = stage('v1.1');
+  assert.equal(s1.staged, true);
+  assert.equal(outbox(db).length, 0, '暂存不通知');
+  const late = await subscribed(app, m, r.slug, 'late@example.com');
+  assert.equal(subs.getByPublicId(late.sid).since_seq, 1, '暂存版本不计入新订阅者的起点');
+  assert.equal(subs.getByPublicId(early.sid).since_seq, 1);
+
+  const admin = await adminCookie(app);
+  const page = await app.inject({ url: `/admin/reports/${rid}`, cookies: admin.cookies });
+  assert.match(page.body, /name="notify" value="1" checked> 通知订阅者（2 人）/);
+  await post(app, `/admin/versions/${s1.version.id}/promote`, { _csrf: admin.csrf, notify_shown: '1', notify: '1' }, admin.cookies);
+  assert.deepEqual(outbox(db).map((o) => o.seq), [2, 2], '两位订阅者都收到上线版本的通知');
+  await app.subscriptionRoutes.runSendLoop();
+  assert.equal(updates(m).length, 2);
+
+  const s2 = stage('v1.2');
+  await post(app, `/admin/versions/${s2.version.id}/promote`, { _csrf: admin.csrf, notify_shown: '1' }, admin.cookies);
+  assert.equal(db.get('SELECT notify FROM versions WHERE id = :id', { id: s2.version.id }).notify, 0);
+  assert.equal(outbox(db).filter((o) => o.status === 'pending').length, 0, '取消勾选时上线不通知');
+  assert.equal(reportRow(db, r.slug).notified_seq, 3);
+});
+
 test('合并：连续两个通知版本只保留一条待发记录，指向最新版本', async () => {
   const { app, db, m } = await makeApp();
   const r = await publish(app, 'v1.0');
@@ -617,7 +650,7 @@ test('迁移：v16 数据库升级后 notified_seq 等于各报告最大版本�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '18');
+    assert.equal(db.getMeta('schema_version'), '19');
     assert.equal(db.get('SELECT notified_seq FROM reports WHERE id = 1').notified_seq, 3);
     assert.equal(db.get('SELECT notified_seq FROM reports WHERE id = 2').notified_seq, 0);
     assert.equal(db.get('SELECT COUNT(*) AS n FROM versions WHERE notify = 1').n, 3);

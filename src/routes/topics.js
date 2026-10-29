@@ -507,7 +507,7 @@ export function createTopicRoutes(d) {
       if (isReview) {
         const source = store.getReport(t.source_report_id || 0);
         if (!source) throw new UserError('原报告已删除，不能更新版本', 409);
-        if (source.current_version_id !== t.source_version_id) throw new UserError('原报告版本已变更，请从报告重新提交审议', 409);
+        if (store.headVersionId(source) !== t.source_version_id) throw new UserError('原报告版本已变更，请从报告重新提交审议', 409);
       }
       const existing = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id);
       if (existing) return back(reply, `/admin/drafts/${existing.id}`);
@@ -519,7 +519,7 @@ export function createTopicRoutes(d) {
           title: t.result_title || undefined, summary: t.result_summary || undefined },
       });
       store.audit(actor(req), 'topic.publish', t.public_id, { draft: draft.id });
-      setFlash(reply, 'ok', isReview ? '审议终稿已进入待审核，提交后更新原报告版本' : '讨论终稿已进入待审核，请确认脱敏处置后勾选“提交后上架”');
+      setFlash(reply, 'ok', isReview ? '审议终稿已进入待审核，可暂存为新版本继续修改，或立即替换当前版本' : '讨论终稿已进入待审核，请确认脱敏处置后勾选“提交后上架”');
       return back(reply, `/admin/drafts/${draft.id}`);
     });
   }

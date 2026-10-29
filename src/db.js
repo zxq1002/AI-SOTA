@@ -397,6 +397,13 @@ export const MIGRATIONS = [
   ALTER TABLE reports ADD COLUMN short_code TEXT;
   CREATE UNIQUE INDEX idx_reports_short_code ON reports(short_code);
   `,
+  // v19：暂存版本。已保存但不替换当前版本，上线前可修改或再次审议；每篇报告最多一个。
+  // staged_meta 保存随该版本提交的标题、摘要、分类与标签，上线时才应用到报告
+  `
+  ALTER TABLE versions ADD COLUMN staged INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE versions ADD COLUMN staged_meta TEXT;
+  CREATE UNIQUE INDEX idx_versions_staged ON versions(report_id) WHERE staged = 1;
+  `,
 ];
 
 export function openDb(path) {

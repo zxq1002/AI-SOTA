@@ -43,7 +43,8 @@ export function createSubscriptionStore(db, { audit }) {
   const emailKey = (email) => sign(`email:${email}`);
 
   const getByPublicId = (pid) => db.get('SELECT * FROM report_subscriptions WHERE public_id = :pid', { pid: String(pid || '').slice(0, 40) }) || null;
-  const maxSeq = (reportId) => db.get('SELECT COALESCE(MAX(seq), 0) AS m FROM versions WHERE report_id = :id', { id: reportId }).m;
+  // 暂存版本未上线，不计入；它上线时序号大于此值，新订阅者仍会收到通知
+  const maxSeq = (reportId) => db.get('SELECT COALESCE(MAX(seq), 0) AS m FROM versions WHERE report_id = :id AND staged = 0', { id: reportId }).m;
 
   // ---------- 订阅与校验 ----------
 
