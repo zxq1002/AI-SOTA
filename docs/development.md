@@ -1,6 +1,6 @@
 # 本地开发
 
-> 版本 v1.31.0 · 更新日期 2026-10-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.32.0 · 更新日期 2026-10-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
 
@@ -59,7 +59,7 @@ src/
     briefings.js         简报前台与后台页面
     admin.js             后台页面；admin-topics.js 后台议题页面
     mark.js              标志与刻度盘 SVG；cat-icons.js 报告类型图标
-public/                  样式（css/）、前端脚本（js/）、标志、字体（fonts/）、分享图（img/og-cover.png）；vendor/ 为构建时拷贝的 mermaid
+public/                  样式（css/）、前端脚本（js/）、标志、字体（fonts/）、分享图（img/og-cover.png）、关于页视频与封面（media/）；vendor/ 为构建时拷贝的 mermaid
 cli/                     本地发布命令 publish.sh / publish.mjs（零依赖）
 discuss/                 讨论组执行器 worker.py（Python 3 标准库）及其单元测试 test_worker.py；
                          discussion-group.lock 固定已验证的讨论组提交，test_discussion_compat.py 与 fixtures/ 为接口兼容测试

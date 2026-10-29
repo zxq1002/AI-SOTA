@@ -154,7 +154,7 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
           <a class="btn lg" href="/about">了解 AI 讨论组</a>
         </div>
       </div>
-      <div class="hero-art">${dial({ size: 440, animate: true, id: 'hero-dial' })}</div>
+      <div class="hero-art">${dial({ size: 520, flow: true, animate: true, id: 'hero-dial' })}</div>
     </div>
   </section>`;
 
@@ -538,6 +538,17 @@ export function aboutPage({ counts, isAdmin, assetVer }) {
 </section>
 
 <div class="wrap">
+  ${g.video ? html`<section class="section" id="video">
+    <div class="sec-h"><h2>${g.video.title}</h2><p>${g.video.sub}（${g.video.seconds} 秒）</p></div>
+    <figure class="promo">
+      <video controls preload="none" playsinline poster="${g.video.poster}" width="${g.video.width}" height="${g.video.height}" aria-label="AI 讨论组${g.video.title}">
+        <source src="${g.video.src}" type="video/mp4">
+        <a href="${g.video.src}">下载视频</a>
+      </video>
+      <details class="promo-tx"><summary>文字稿</summary><ol>${g.video.transcript.map((l) => html`<li>${l}</li>`)}</ol></details>
+    </figure>
+  </section>` : ''}
+
   <section class="section">
     <div class="sec-h"><h2>成员分工</h2><p>固定五席：两席主持，三席独立投票</p></div>
     <div class="members">
