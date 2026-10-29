@@ -186,3 +186,19 @@
     source.addEventListener('input', check);
   });
 })();
+
+// 模型目录有强度信息时约束可选项；目录不完整仍交给执行器校验。
+for (const input of document.querySelectorAll('#discussion-models input[list]')) {
+  const select = input.closest('tr')?.querySelector('select');
+  if (!select) continue;
+  const update = () => {
+    const catalog = document.getElementById(input.getAttribute('list'));
+    const entry = Array.from(catalog?.options || []).find((option) => option.value === input.value.trim());
+    const efforts = (entry?.dataset.efforts || '').split(',').filter(Boolean);
+    for (const option of select.options) option.disabled = efforts.length > 0 && !efforts.includes(option.value);
+    select.setCustomValidity(efforts.length && !efforts.includes(select.value) ? '当前模型目录不支持该思考强度，请重新选择。' : '');
+  };
+  input.addEventListener('input', update);
+  select.addEventListener('change', update);
+  update();
+}

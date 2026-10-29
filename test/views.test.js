@@ -85,10 +85,10 @@ test('关于页按锁定规约展示固定五席、强度与有效复审门槛�
   assert.match(page, /至少两席赞成/);
   assert.match(page, /已有报告再次审议/);
   assert.match(page, /11\.14\.0（讨论组固定副本）/);
-  assert.match(page, /2026 年 10 月 29 日/);
-  assert.match(page, /依据 AI-Discussion-Group 项目规范 v1.7 与固定五席清单/);
-  assert.match(page, /锁定提交 c9181b1/);
-  // 规范 v1.7：顾问席或第二主持单席缺席按非强席位缺席规则采纳，强席位缺席仍不能作为通过依据
+  assert.match(page, /2026 年 10 月 30 日/);
+  assert.match(page, /依据 AI-Discussion-Group 项目规范 v1.8 与固定五席清单/);
+  assert.match(page, /锁定提交 08f1ace/);
+  // 规范 v1.8：顾问席或第二主持单席缺席按非强席位缺席规则采纳，强席位缺席仍不能作为通过依据
   assert.match(page, /质疑席或核验席缺席的轮次不作为通过依据；顾问席或第二主持单席临时缺席时，本轮照常采纳/);
   assert.match(page, /执行器发起 Codex 终审，复核终稿全文与自第 2 轮送审版以来的全部修订/);
   assert.match(page, /终审后终稿若有改动，须重新复核/);
@@ -218,6 +218,18 @@ test('首页刻度盘外圈为六站闭环：顺序与宣发短片一致，只�
   assert.match(css, /prefers-reduced-motion: reduce\) \{ \.dial\.animate \* \{ animation: none !important; \} \}/);
   // 静止样式即终态：亮弧画满，各站可见
   assert.match(css, /\.dial \.fl-arc \{[^}]*stroke-dashoffset: 0;/);
+});
+
+test('关于页展示已激活模型，不将可配置的顾问模型说成固定 Gemini', () => {
+  const page = String(aboutPage({ counts: { byCat: {} }, modelConfig: { id: 'configured', rows: [
+    { id: 'advisor', model: 'argon-test', effort: 'medium' },
+  ] } }));
+  const advisor = [...page.matchAll(/<article class="member"[\s\S]*?<\/article>/g)][2][0];
+  assert.match(advisor, /argon-test/);
+  assert.match(advisor, /推理强度：medium/);
+  assert.doesNotMatch(advisor, /运行 Gemini/);
+  assert.doesNotMatch(page, /Three model families|Claude、Codex、Gemini 三家模型/);
+  assert.match(page, /每个议题开始时冻结版本/);
 });
 
 test('关于页视频介绍：点击才加载、带封面与文字稿，引用的文件存在于静态目录', async () => {

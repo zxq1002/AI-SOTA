@@ -492,6 +492,8 @@ setup_discuss() {
     warn "未指定或找不到讨论组项目${DISCUSS_REPO_DIR:+ ${DISCUSS_REPO_DIR}}（用 DISCUSS_REPO_DIR 或 --discuss-repo 指定仓库根目录），沿用服务器上的现有副本"
   fi
   rcp "$ROOT/discuss/worker.py" "$stage/worker.py"
+  rcp "$ROOT/discuss/model_capabilities.py" "$stage/model_capabilities.py"
+  rcp "$ROOT/discuss/council-seats.default.json" "$stage/council-seats.default.json"
   rcp "$ROOT/discuss/usage_collect.py" "$stage/usage_collect.py"
   rcp "$ROOT/deploy/bwrap-apparmor.sh" "$stage/bwrap-apparmor.sh"
   rcp "$ROOT/scripts/check-claude-hook.py" "$stage/check-claude-hook.py"

@@ -57,7 +57,7 @@ function cleanText(v, max, { multiline = false } = {}) {
   return { text: s, tooLong: [...s].length > max };
 }
 
-export function createTopicStore(db, { audit }) {
+export function createTopicStore(db, { audit, discussionModels }) {
   const get = (id) => db.get('SELECT * FROM topics WHERE id = :id', { id: Number(id) || 0 }) || null;
   const getByPublicId = (pid) => db.get('SELECT * FROM topics WHERE public_id = :pid', { pid: String(pid || '').slice(0, 40) }) || null;
 
@@ -387,10 +387,11 @@ export function createTopicStore(db, { audit }) {
   function claim() {
     return db.tx(() => {
       const active = db.get("SELECT * FROM topics WHERE status = 'discussing' ORDER BY started_at LIMIT 1");
-      if (active) return { topic: active, fresh: false };
+      if (active) return { topic: active, fresh: false, modelConfig: discussionModels?.snapshot(active) };
       const next = db.get("SELECT * FROM topics WHERE status = 'queued' ORDER BY queued_at, id LIMIT 1");
       if (!next) return null;
-      return { topic: transition(next.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论'), fresh: true };
+      const modelConfig = discussionModels?.snapshot(next, { fresh: !next.started_at && !next.workdir });
+      return { topic: transition(next.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论'), fresh: true, modelConfig };
     });
   }
 

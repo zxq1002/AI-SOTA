@@ -48,7 +48,7 @@ for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
   [[ "$u" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "非法用户名称"
 done
 previous_user=$(sed -n 's/^User=//p' "$UNIT" 2>/dev/null || true)
-before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" 2>/dev/null || true; } | sha256sum | cut -c1-16)
+before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/model_capabilities.py" "$WORKER_DIR/council-seats.default.json" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" 2>/dev/null || true; } | sha256sum | cut -c1-16)
 
 # ---------- 1. 依赖与用户 ----------
 missing=()
@@ -296,6 +296,9 @@ fi
 
 # ---------- 5. 执行器与服务 ----------
 install -o root -g root -m 644 "$STAGE/worker.py" "$WORKER_DIR/worker.py"
+install -o root -g root -m 644 "$STAGE/model_capabilities.py" "$WORKER_DIR/model_capabilities.py"
+install -o root -g root -m 644 "$STAGE/council-seats.default.json" "$WORKER_DIR/council-seats.default.json"
+install -d -o "$DISCUSS_WORKER_USER" -g "$DISCUSS_USER" -m 2750 /var/lib/ai-sota-models
 # 只读用量采集脚本：执行器以模型用户运行，只读取该账号的 Claude Code 与 Codex 会话记录
 install -o root -g root -m 644 "$STAGE/usage_collect.py" "$WORKER_DIR/usage_collect.py"
 # 讨论组 scripts/ 的只读副本：执行器只从这里运行终审入口 codex-review.sh（项目目录中的脚本可被模型用户改写）。
@@ -354,6 +357,7 @@ DISCUSS_HOME=$DISCUSS_DIR
 DISCUSS_AGENT_USER=$DISCUSS_USER
 WORKER_REQUIRE_UID_ISOLATION=1
 WORKER_ENV_FILE=$ENV_FILE
+WORKER_MODEL_CONFIG_DIR=/var/lib/ai-sota-models
 EOF
 if [ -n "$HOST_MODEL" ]; then
   echo "CLAUDE_HOST_MODEL=$HOST_MODEL" >> "$ENV_FILE.tmp"
@@ -410,7 +414,7 @@ NR
   chmod 644 "$NEEDRESTART_CONF.tmp" && mv "$NEEDRESTART_CONF.tmp" "$NEEDRESTART_CONF"
   ok "needrestart 不再自动重启执行器（空闲时由执行器自行重启加载新库）"
 fi
-after_sum=$(cat "$WORKER_DIR/worker.py" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" | sha256sum | cut -c1-16)
+after_sum=$(cat "$WORKER_DIR/worker.py" "$WORKER_DIR/model_capabilities.py" "$WORKER_DIR/council-seats.default.json" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" | sha256sum | cut -c1-16)
 
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1

@@ -24,6 +24,7 @@ import { lineDiff } from './lib/diff.js';
 import * as pub from './views/public.js';
 import * as adm from './views/admin.js';
 import { createTopicStore } from './services/topics.js';
+import { createDiscussionModels } from './services/discussion-models.js';
 import { createMailer } from './lib/mailer.js';
 import { createPushNotifier } from './lib/pushplus.js';
 import { createTopicRoutes } from './routes/topics.js';
@@ -176,7 +177,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (results.some((result) => result.status === 'rejected')) app.log.warn({ code: 'BRIEFING_NOTICE_FAILED', grantId: notice.grantId }, '简报连接通知发送失败');
     return results.some((result) => result.status === 'fulfilled');
   } });
-  const topics = createTopicStore(db, { audit: store.audit });
+  const discussionModels = createDiscussionModels(db, { audit: store.audit });
+  const topics = createTopicStore(db, { audit: store.audit, discussionModels });
   const subscriptions = createSubscriptionStore(db, { audit: store.audit });
   const signer = createSigner(config.sessionSecret);
   const SESSION_COOKIE = config.secureCookies ? '__Host-rs_sess' : 'rs_sess';
@@ -468,11 +470,11 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     }));
   });
 
-  app.get('/about', async (req, reply) => sendHtml(reply, pub.aboutPage({ counts: store.publicCounts(), isAdmin: !!req.admin, assetVer })));
+  app.get('/about', async (req, reply) => sendHtml(reply, pub.aboutPage({ counts: store.publicCounts(), isAdmin: !!req.admin, assetVer, modelConfig: discussionModels.active() })));
 
   // 议题：前台申请与查看、后台审批与上架、执行器内部接口
   const topicRoutes = createTopicRoutes({
-    config, store, topics, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
+    config, store, topics, discussionModels, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
     assetVer: () => assetVer, notFound: (reply, req) => notFound(reply, req), messagePage: pub.messagePage, log: app.log,
     onReportChanged: (id) => reportChanged(id),
     // 从科技资讯条目发起议题：只解析已上架简报的当前公开版本
@@ -739,6 +741,21 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const actor = (req) => req.admin.user;
     const redirectBack = (reply, url) => reply.redirect(url, 303);
 
+    admin.post('/admin/settings/discussion-models', async (req, reply) => {
+      discussionModels.save(req.body || {}, actor(req));
+      setFlash(reply, 'ok', '模型配置已保存，等待执行器空闲后校验；通过后对新议题生效。');
+      return redirectBack(reply, '/admin/settings#discussion-models');
+    });
+    admin.post('/admin/settings/discussion-models/reset', async (req, reply) => {
+      discussionModels.save(req.body || {}, actor(req), { reset: true });
+      setFlash(reply, 'ok', '默认配置已送交校验，通过后对新议题生效。');
+      return redirectBack(reply, '/admin/settings#discussion-models');
+    });
+    admin.post('/admin/settings/discussion-models/refresh', async (req, reply) => {
+      discussionModels.refresh(actor(req));
+      setFlash(reply, 'ok', '已请求执行器刷新模型目录与账号信息。');
+      return redirectBack(reply, '/admin/settings#discussion-models');
+    });
     topicRoutes.registerAdmin(admin);
     subRoutes.registerAdmin(admin);
     briefingRoutes.registerAdmin(admin);
@@ -1154,6 +1171,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         backup: store.backupStatus(config.backupDir),
         notify: { settings: topicRoutes.notifySettings(), pushAvailable: topicRoutes.pushAvailable, mailAvailable: topicRoutes.mailAvailable },
         subscriptions: subRoutes.settingsInfo(),
+        discussionModels: discussionModels.info(),
         security: {
           totp: !!totpSecret(), sessions: store.listSessions(), currentHash: sha256(req.admin.sid),
           allowList: config.adminAllowedIps, idleHours: config.sessionIdleHours, maxDays: config.sessionMaxDays,

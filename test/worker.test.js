@@ -9,6 +9,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
+import { createDiscussionModels } from '../src/services/discussion-models.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pythonProbe = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
@@ -28,7 +29,7 @@ test('部署门槛：指定讨论组目录时必须具备 python3', { skip: !dep
 });
 
 test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
-  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py', 'discuss/test_final_review.py', 'discuss/test_usage.py', 'discuss/test_preflight_scope.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
+  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py', 'discuss/test_final_review.py', 'discuss/test_usage.py', 'discuss/test_preflight_scope.py', 'discuss/test_model_capabilities.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
   assert.equal(r.status, 0, r.stderr);
 });
 
@@ -44,6 +45,17 @@ import json, os, re, sys, time
 args = sys.argv[1:]
 if args and args[0] == "--version":
     print("9.9.9 (Claude Code)"); sys.exit(0)
+if args[:2] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "email": "worker@example.com", "subscriptionType": "max"})); sys.exit(0)
+if "--safe-mode" in args:
+    if "--input-format" in args:
+        req = json.loads(sys.stdin.readline())
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": req["request_id"], "response": {
+            "account": {"email": "worker@example.com", "subscriptionType": "max"},
+            "models": [{"value": "opus", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["high", "medium"]}]}}}), flush=True)
+    else:
+        print(json.dumps({"is_error": False, "result": "MODEL_OK"}))
+    sys.exit(0)
 prompt = args[args.index("-p") + 1]
 if prompt == "/usage":
     print(json.dumps({"type": "result", "num_turns": 0, "result": "Current session: 12% used · resets 1pm\\nCurrent week (all models): 3% used · resets Oct 14"})); sys.exit(0)
@@ -75,6 +87,14 @@ if stage == os.environ.get("FAKE_QUOTA_BLOCKED_STAGE") and not os.path.exists(ma
                "notes": "council-run.sh 退出码 2：额度不建议开始"}, open(os.path.join(d, "sota", "stages", stage + ".json"), "w"), ensure_ascii=False)
     print(json.dumps({"type": "result", "is_error": False, "result": "ok"})); sys.exit(0)
 res = {"stage": stage, "status": "done", "summary": f"{stage} 阶段完成"}
+if stage in ("r1", "r2", "r3", "r4"):
+    settings = json.loads(args[args.index("--settings") + 1])
+    cfg = json.load(open(settings["env"]["COUNCIL_INPUT_SEATS_CONFIG"]))
+    archive = os.path.join(d, "runs", stage + "-1")
+    for folder in ("config", "plan"): os.makedirs(os.path.join(archive, folder), exist_ok=True)
+    json.dump(cfg, open(os.path.join(archive, "config", "council-seats.json"), "w"))
+    json.dump(cfg["seats"] + [dict(cfg["seats"][0], seat="chair-synthesis")], open(os.path.join(archive, "plan", "seats.json"), "w"))
+    res["archive_dir"] = "runs/" + stage + "-1"
 # 复审归档：讨论组入口的 verdict.json 列出第 3 轮核验席互评阶段的 REVISE，阶段结果却没有记阻塞项（执行器应补记）
 if stage in ("r2", "r3"):
     rd = os.path.join(d, "review-" + stage)
@@ -86,6 +106,8 @@ if stage in ("r2", "r3"):
     json.dump({"depth": "standard", "complete": True, "quorum_met": True, "collected_only": False, "passable": not strong, "not_passable_reasons": ["强席位最终表决为异议"] if strong else [],
                "seat_verdicts": seats, "strong_objections": strong, "strong_unparsed": []}, open(os.path.join(rd, "verdict.json"), "w"))
     res["blocking"] = []
+    import shutil
+    shutil.copyfile(os.path.join(rd, "verdict.json"), os.path.join(archive, "verdict.json"))
 if stage in ("draft", "rev2", "rev3"):
     os.makedirs(os.path.join(d, "report"), exist_ok=True)
     res["report_file"] = "report/测试报告-v0.1.md"
@@ -205,7 +227,7 @@ test('端到端：领取议题、按阶段推进、第 4 轮按需跳过、上�
   // 核验席互评阶段的 REVISE 漏记：执行器按 verdict.json 补记到阶段结果，只记后台动态，不重跑
   const r3 = JSON.parse(readFileSync(join(s.discussHome, done.workdir, 'sota', 'stages', 'r3.json'), 'utf8'));
   assert.equal(r3.blocking[0].location, 'review-r3/critiques/01-code-reviewer.md');
-  assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND kind = 'error' AND message LIKE '%执行器已按 review-r3/verdict.json 补记%'", { id: s.topicId }));
+  assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND kind = 'error' AND message LIKE '%执行器已按 runs/r3-1/verdict.json 补记%'", { id: s.topicId }));
   // 每个阶段记录宿主会话用量与前后额度快照
   assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '执笔初稿用量：%5 小时窗口 12%→12%%'", { id: s.topicId }));
   assert.ok(existsSync(join(s.discussHome, done.workdir, 'sota', 'usage')));
@@ -386,4 +408,44 @@ test('端到端：定稿阶段不满足通过门槛或缺少 passed，均中断�
     assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '%不满足通过门槛%'", { id: s.topicId }));
     assert.ok(!s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND message = '讨论完成，等待管理员上架'", { id: s.topicId }));
   }
+});
+
+test('端到端：目录优先与短请求兜底校验后激活，议题和终审采用冻结模型', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('dynamic-models');
+  writeFileSync(join(s.bin, 'codex'), `#!/usr/bin/env python3
+import sys,json
+if sys.argv[1:] == ['--version']: print('1.0.0');sys.exit(0)
+for line in sys.stdin:
+ r=json.loads(line); m=r.get('method')
+ if 'id' not in r:continue
+ if m=='account/read':v={'account':{'type':'chatgpt','email':'codex@example.com','planType':'plus'}}
+ elif m=='model/list':v={'data':[{'id':mid,'supportedReasoningEfforts':[{'reasoningEffort':e} for e in ['high','medium']]} for mid in ['gpt-6.1-sol','gpt-6-sol']], 'nextCursor':None}
+ else:v={}
+ print(json.dumps({'id':r['id'],'result':v}),flush=True)
+`);
+  writeFileSync(join(s.bin, 'agy'), `#!/usr/bin/env python3
+import sys
+if sys.argv[1:]==['models']:print('gemini-3.8-flash-high\\tGemini Flash')
+else:print('1.0.0')
+`);
+  s.db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol: 1 } }));
+  const models = createDiscussionModels(s.db, { audit: () => {} });
+  const fields = Object.fromEntries(models.active().rows.filter((r) => r.id !== 'primary-chair')
+    .flatMap((r) => [[`${r.id}_model`, r.model], [`${r.id}_effort`, r.effort]]));
+  const cfg = models.save({ ...fields, revision: 'default', 'skeptic_model': 'gpt-6-sol', 'skeptic_effort': 'medium',
+    'final-review_model': 'gpt-6-sol', 'final-review_effort': 'medium' }, 'test');
+  const w = startWorker(s);
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id=:id AND status='completed'", { id: s.topicId }));
+  assert.ok(done, w.output());
+  assert.equal(models.active().id, cfg.id);
+  const state = models.info();
+  assert.equal(state.pending.results.find((r) => r.id === 'skeptic').method, 'list');
+  assert.equal(state.pending.results.find((r) => r.id === 'verifier').method, 'probe');
+  assert.equal(state.inventory.providers.claude.account, 'worker@example.com');
+  const frozen = JSON.parse(s.db.get('SELECT snapshot FROM topic_model_configs WHERE topic_id=:id', { id: s.topicId }).snapshot);
+  assert.equal(frozen.id, cfg.id);
+  const archive = JSON.parse(readFileSync(join(s.discussHome, done.workdir, 'runs/r1-1/config/council-seats.json'), 'utf8'));
+  assert.equal(archive.seats[1].model, 'gpt-6-sol'); assert.equal(archive.seats[1].effort, 'medium');
+  const review = JSON.parse(readFileSync(join(s.discussHome, done.workdir, 'sota/final-review/1/review.json'), 'utf8'));
+  assert.equal(review.entry.model, 'gpt-6-sol'); assert.equal(review.entry.effort, 'medium'); assert.equal(review.entry.sandbox, 'read-only');
 });

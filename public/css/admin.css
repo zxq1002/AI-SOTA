@@ -377,3 +377,15 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 .staged-panel { border-left: 3px solid var(--amber); }
 .staged-panel h2 .badge { margin-left: 6px; vertical-align: middle; }
 .staged-panel .form-actions { margin-top: 12px; flex-wrap: wrap; }
+
+/* 模型设置在桌面使用表格，窄屏沿用卡片布局；账号与版本号允许换行。 */
+.model-settings-table { min-width: 680px; }
+.model-settings-table input { min-width: 18ch; width: 100%; }
+.model-settings-table input, .model-settings-table select { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+#discussion-models code, #discussion-models dd { overflow-wrap: anywhere; }
+#discussion-models .form-actions { margin-top: 12px; }
+@media (max-width: 760px) {
+  .model-settings-table { min-width: 0; width: 100%; }
+  .model-settings-table input { min-width: 0; max-width: 100%; }
+  .model-settings-table td { min-width: 0; overflow-wrap: anywhere; }
+}
