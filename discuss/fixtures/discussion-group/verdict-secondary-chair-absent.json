@@ -1,0 +1,81 @@
+{
+  "commit": "c9181b119aa6a1d3fef1aea368cef3e07400f296",
+  "verdict": {
+    "complete": true,
+    "depth": "standard",
+    "collect": false,
+    "opinions_complete": false,
+    "opinion_problems": [
+      "插件法定人数已满足，研讨应进入互评，不按意见收集采纳",
+      "已产生 critiques 阶段产物，研讨停在独立意见阶段之后，不按意见收集采纳"
+    ],
+    "collected_only": false,
+    "passable": true,
+    "not_passable_reasons": [],
+    "seat_verdicts": [
+      {
+        "index": 0,
+        "seat": "chair",
+        "persona": "strategy-analyst",
+        "responses": "APPROVE",
+        "critiques": "APPROVE",
+        "final_phase": "critiques",
+        "final": "APPROVE"
+      },
+      {
+        "index": 1,
+        "seat": "skeptic",
+        "persona": "security-auditor",
+        "responses": "APPROVE",
+        "critiques": "APPROVE",
+        "final_phase": "critiques",
+        "final": "APPROVE"
+      },
+      {
+        "index": 2,
+        "seat": "advisor",
+        "persona": "context-manager",
+        "responses": "APPROVE",
+        "critiques": "APPROVE",
+        "final_phase": "critiques",
+        "final": "APPROVE"
+      },
+      {
+        "index": 3,
+        "seat": "verifier",
+        "persona": "code-reviewer",
+        "responses": "APPROVE",
+        "critiques": "APPROVE",
+        "final_phase": "critiques",
+        "final": "APPROVE"
+      },
+      {
+        "index": 4,
+        "seat": "chair",
+        "persona": "research-synthesizer",
+        "responses": "APPROVE",
+        "critiques": null,
+        "final_phase": "critiques",
+        "final": null
+      }
+    ],
+    "strong_objections": [],
+    "strong_unparsed": [],
+    "degraded_seats": [
+      {
+        "index": 4,
+        "seat": "chair",
+        "persona": "research-synthesizer",
+        "status": "responded",
+        "missing_phases": [
+          "critiques"
+        ]
+      }
+    ],
+    "problems": [],
+    "status": "completed",
+    "quorum_met": true,
+    "plugin_exit": 0,
+    "summary": "<sandbox>/verdict/verdict-secondary-chair-absent/summary.json"
+  }
+}

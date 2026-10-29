@@ -1,5 +1,5 @@
 {
-  "commit": "d76d82ce146b8dccc11dd6fe70690c9e5ff417a8",
+  "commit": "c9181b119aa6a1d3fef1aea368cef3e07400f296",
   "verdict": {
     "complete": false,
     "depth": "standard",
@@ -69,13 +69,26 @@
       }
     ],
     "strong_unparsed": [],
+    "degraded_seats": [
+      {
+        "index": 0,
+        "seat": "chair",
+        "persona": "strategy-analyst",
+        "status": "blind",
+        "missing_phases": [
+          "responses"
+        ]
+      }
+    ],
     "problems": [
       "运行状态为 partial，不是 completed",
+      "席位 strategy-analyst 的独立意见无效：blind",
       "席位 strategy-analyst 的 critiques 产物缺失或为空：00-strategy-analyst.md",
       "席位 security-auditor 的 critiques 产物缺失或为空：01-security-auditor.md",
       "席位 context-manager 的 critiques 产物缺失或为空：02-context-manager.md",
       "席位 code-reviewer 的 critiques 产物缺失或为空：03-code-reviewer.md",
       "席位 research-synthesizer 的 critiques 产物缺失或为空：04-research-synthesizer.md",
+      "同一次运行有 5 个席位缺席，不按非强席位缺席规则采纳",
       "没有非空主持综合稿 synthesis.md",
       "插件异常退出：1"
     ],
