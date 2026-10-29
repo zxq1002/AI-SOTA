@@ -1382,7 +1382,9 @@ def degraded_seats_note(verdict):
         if not isinstance(seat, dict):
             continue
         phases = seat.get("missing_phases")
-        phases = "、".join(PHASE_LABEL.get(p, str(p)[:20]) for p in phases[:3]) if isinstance(phases, list) and phases else "未记录"
+        # 只取字符串元素：嵌套的对象或数组不能作为查表的键，忽略即可
+        phases = [PHASE_LABEL.get(p, p[:20]) for p in phases if isinstance(p, str)][:3] if isinstance(phases, list) else []
+        phases = "、".join(phases) or "未记录"
         parts.append(f"{str(seat.get('persona') or '未知席位')[:60]}（{str(seat.get('status') or '未记录')[:30]}，缺{phases}）")
     return "；".join(parts) or None
 
@@ -3004,8 +3006,13 @@ class Worker:
         return result
 
     def note_degraded(self, stage, verdict, source):
-        """讨论组入口按非强席位缺席规则采纳本轮时（顾问席或第二主持单席缺席，不再整轮重跑），在后台动态提示管理员"""
-        note = degraded_seats_note(verdict)
+        """讨论组入口按非强席位缺席规则采纳本轮时（顾问席或第二主持单席缺席，不再整轮重跑），在后台动态提示管理员。
+        判定来自模型可写的讨论目录：生成提示时的任何异常只记日志，不得打断已完成阶段的采纳"""
+        try:
+            note = degraded_seats_note(verdict)
+        except Exception as e:  # noqa: BLE001 — 诊断字段格式意外时忽略
+            log(f"{STAGE_NAME[stage]}的缺席席位记录无法解析，已忽略：{type(e).__name__}")
+            note = None
         if note:
             self.report("info", f"{STAGE_NAME[stage]}有席位缺席，讨论组入口按非强席位缺席规则仍采纳本轮（{source}）：{note}"[:1500],
                         stage=stage, internal=True)
