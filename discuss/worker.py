@@ -62,7 +62,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -1942,12 +1942,12 @@ STAGE_PROMPTS = {
 """,
     "draft": """本阶段：执笔报告初稿。
 - 以 {dir}/council-r1/ 的产物为依据撰写报告；插件生成的 synthesis.md 只当草稿（第 1 轮为意见收集时没有综合稿，直接以 responses/ 中各投票席位的原文为依据），席位数、各席表决等事实要对照 summary.json 和各席原文核对。
-- 报告写入 {dir}/report/，文件名为“<中文报告标题>-v0.1.md”（去掉文件名中的非法字符）。
+- 报告写入 {dir}/report/，文件名为“report-v0.1.md”。工作稿文件名只用 ASCII 字符（插件只认 ASCII 路径的引用，见下文引用格式），报告标题写在正文中。
 - 报告规范：开头注明版本号与更新日期（今天）；正文只陈述终态结论；引用必须可核查，外部成员给出的引用须核实后才能写入；设“少数意见”专节；版本演变与过程记录统一放在最后的“更新历史”章节；图示使用 mermaid。
 - 本阶段特有字段："report_file"（相对 {dir} 的路径）、"title"（报告标题）。
 """,
     "review": """本阶段：第 {n} 轮复审（执行终审口径）。
-- 经入口对 {dir}/report/ 下最新版本的报告发起 council 复审（席位按讨论组固定清单，不传 --persona 或 --members）。在复审任务中要求各席以报告文件的“路径:行号”（如 {dir}/report/<文件名>:行号）标注所指问题的位置：插件会把篇幅较长、却没有可在项目内核实的引用的回答判为盲席（不计票）。
+- 经入口对 {dir}/report/ 下最新版本的报告发起 council 复审（席位按讨论组固定清单，不传 --persona 或 --members）。在复审任务中要求各席以报告文件的“路径:行号”（如 {dir}/report/report-v1.2.md:行号）标注所指问题的位置，格式按下文“引用格式”：插件会把篇幅较长、却没有可在项目内核实的引用的回答判为盲席（不计票）。
 - 按规约：只有会导致结论错误、主体自相矛盾或无法落地的问题才能投 REVISE，并须给出位置、依据和最小修改建议；其余有依据的不同意见作为少数意见。
 - 把正式产物归档到 {dir}/review-r{n}/，其中 summary.json、verdict.json、responses/、critiques/（互评阶段原文）、revisions/（deep 深度的修订原文，有则保留）与 synthesis.md 必须保留，文件名不改；本轮按意见收集采纳时只有 summary.json、verdict.json 与 responses/。
 - 入口输出“意见收集完成”（verdict.json 的 collected_only=true）表示插件法定人数未满足、停在独立意见阶段：本轮不能判为通过，但不是研讨未完成，不要为凑法定人数重跑。此时 strong_objections 列出的是强席位在独立作答阶段（responses）的异议，同样是本轮的阻塞项，照常写入 blocking，由修订阶段处理，下一轮复审再表决。
@@ -1957,7 +1957,7 @@ STAGE_PROMPTS = {
 """,
     "revise": """本阶段：处理第 {n} 轮复审意见并修订报告。
 - 逐条处理 {dir}/review-r{n}/ 中的阻塞项（以 verdict.json 的 strong_objections、strong_unparsed 与对应原文为准，包括互评或修订阶段才提出的阻塞项；该轮按意见收集采纳时没有互评，阻塞项来自 responses/ 中各席的独立意见；阶段结果中 source 为 worker 的条目是调度器补记的，同样须处理）：修复，或书面驳回并记入附录；agy 的阻塞项按论证本身是否成立取舍；其余意见按规约作为少数意见收入专节。修订后按规约优先请提出人定向复核。
-- 在 {dir}/report/ 生成递增版本号的新版报告，并在更新历史中记录本轮修订。
+- 在 {dir}/report/ 生成递增版本号的新版报告（文件名为“report-v<新版号>.md”，只用 ASCII 字符），并在更新历史中记录本轮修订。
 - 本阶段特有字段："report_file"（新版报告的相对路径）、"blocking_open"（强模型席位的阻塞项是否仍有未闭环，true/false）、"need_next_round"（{next_hint}）。
 """,
     "final": """本阶段：定稿（Codex 终审由调度器在本阶段结束后发起）。
@@ -1973,13 +1973,14 @@ COUNCIL_PROMPT = """
 council 发起方式（讨论组规约的无人值守补充）：
 - 只能经讨论组入口 scripts/council-run.sh 发起，不要直接调用 orchestrate.sh council 或 /octo:council（工具会拒绝）。入口拒绝 --dry-run、--output-dir、--simulate、--single-model 与“--选项=值”写法；席位由固定清单决定，入口会拒绝与清单不一致的 --persona、--members。
 - 核对席位：scripts/council-run.sh --check --archive-dir {dir}/runs/{stage}-check-<序号> --goal <目标> --depth standard。
+- 引用格式（每次正式运行的任务中都要写明，避免席位被判盲席后整轮重跑）：插件只把“路径:行号”识别为可核实的引用，路径须相对项目根目录、只含 ASCII 字符、指向存在的文件，行号不超过该文件的行数。要求各席每处引用都写完整相对路径加行号，如 {dir}/report/report-v1.2.md:12 或 {dir}/sota/r1-brief.md:3；不要只写文件名或“:行号”简写，不要用别名、绝对路径（含 /tmp、/data 下的路径）或 Markdown 链接代替。所引文件名含非 ASCII 字符时（如之前的尝试留下的中文文件名报告），先在 {dir}/sota/ 放一份 ASCII 文件名、逐字节相同的副本，任务中改引该副本，并在 notes 中注明。
 - 正式运行：scripts/council-run.sh --collect --archive-dir {dir}/runs/{stage}-<序号> "<议题或复审任务>" --goal <目标> --depth standard。--collect 是入口自己的开关（不传给插件），每次正式运行都要带：插件因投票席位的 APPROVE 不足法定人数而停在独立意见阶段时，只要投票席位的独立意见齐全且有效，入口退出 0 并输出“意见收集完成”，而不是判为研讨不完整。入口默认 --members 5；归档目录必须不存在，每次运行换新序号。入口命令自动获得最长超时，在前台等它结束。
 - 按入口退出码处理：
   0 研讨完整完成（是否通过以 verdict.json 的 passable 与规约的阻塞项闭环规则为准），或入口输出“意见收集完成”（verdict.json 的 collected_only=true）：本轮法定人数未满足，无论各席表决如何都不能判为通过，按本阶段说明处理；
   1 额度有风险：调度器已在本阶段开始前完成额度检查并决定继续，加 --accept-risk、换新归档目录重跑一次；
   2 额度不建议开始：不要重试，阶段结果写 "status": "failed" 并加 "quota_blocked": true，调度器会等额度恢复后重做本阶段；
   3 启动错误（配置、席位或模型不符）：不要修改项目配置来绕过，写 "status": "failed"，notes 中附入口报错原文；
-  4 研讨不完整（带 --collect 时意见收集也未完成，如投票席位被判盲席，原因见 verdict.json 的 opinion_problems）：原始意见只作参考，不得据此判定通过；按原因调整任务（如补充“路径:行号”引用要求）后换新归档目录重跑一次，仍为 4 则写 "status": "failed"；
+  4 研讨不完整（带 --collect 时意见收集也未完成，如投票席位被判盲席，原因见 verdict.json 的 opinion_problems）：原始意见只作参考，不得据此判定通过；按原因调整任务（如席位被判盲席时，按上文引用格式重申要求或改引 ASCII 文件名副本）后换新归档目录重跑一次，仍为 4 则写 "status": "failed"；
   5 超时或被中断：写 "status": "failed" 并在 notes 中说明。
 - 运行结束后，把本次归档中的正式结果（summary.json、responses/ 等正式产物与 verdict.json）复制到本阶段指定的归档目录。
 """
@@ -2018,7 +2019,7 @@ def build_prompt(wd, stage, topic=None, feedback=None):
 调度器发起终审时会一并提供原报告，复核相对原报告的修订；按原有通过门槛定稿。终稿在后台审核前不会更新站内报告。
 
 """
-        body = body.replace('文件名为“<中文报告标题>-v0.1.md”', '文件名沿用原报告标题并使用递增后的文档版本号')
+        body = body.replace('文件名为“report-v0.1.md”', '文件名为“report-v<递增后的文档版本号>.md”')
         body = body.replace('按议题性质选择 --goal', '使用 --goal review')
         body = body.replace('定稿版本号为 v1.0（更新历史保留各轮版本），写入', '沿用原报告标题与更新历史，递增文档版本号，写入')
         body = body.replace('<中文报告标题>-v1.0.md', '<中文报告标题>-<新版号>.md')
