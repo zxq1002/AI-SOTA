@@ -420,3 +420,51 @@ test('审查 P2：审核页选过“暂存”再切回新报告时，提交方�
   assert.equal(fieldset.disabled, false);
   assert.equal(submitted(), 'stage');
 });
+
+test('审查（第二轮）P2：正文相同再次暂存只改报告信息时，旧审议稿与旧修改稿都不能覆盖新信息', async (t) => {
+  const s = await setup(t);
+  const r = s.seed();
+  await s.upload(r, 'v1.1', '同一份暂存正文。', { mode: 'stage', title: '标题 A', tags: '标签A' });
+  const v = s.staged(r.id);
+  await s.post(`/admin/reports/${r.id}/review`, { version: v.id });
+  const topic = s.db.get('SELECT * FROM topics');
+  await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker,
+    payload: { markdown: DOC('v1.2', '审议结果。') } });
+  const reviewDraft = (await s.post(`/admin/topics/${topic.id}/publish`)).headers.location.split('/').pop();
+  const editDraft = (await s.post(`/admin/versions/${v.id}/edit`)).headers.location.split('/').pop().replace('#edit', '');
+
+  // 相同正文再次暂存，只把报告信息改为 B：同一暂存版本，随机标识更换
+  const same = await s.upload(r, 'v1.1', '同一份暂存正文。', { mode: 'stage', title: '标题 B', tags: '标签B' });
+  assert.match(await s.flash(same.res), /内容与暂存版本 r2 相同/);
+  const after = s.staged(r.id);
+  assert.equal(after.id, v.id);
+  assert.notEqual(after.stage_token, v.stage_token);
+  // 信息未变时再次提交不换标识
+  await s.upload(r, 'v1.1', '同一份暂存正文。', { mode: 'stage', title: '标题 B', tags: '标签B' });
+  assert.equal(s.staged(r.id).stage_token, after.stage_token);
+
+  const draft = s.app.store.getDraft(reviewDraft);
+  assert.match(await s.flash(await s.post(`/admin/drafts/${reviewDraft}/commit`, { target: r.id, title: draft.meta.title, tags: draft.meta.tags, mode: 'stage' })), /原报告版本已变更/);
+  assert.match(await s.flash(await s.post(`/admin/drafts/${editDraft}/commit`, { target: r.id, title: '标题 A', tags: '标签A', mode: 'stage' })), /暂存版本已变化/);
+  const meta = JSON.parse(s.staged(r.id).staged_meta);
+  assert.equal(meta.title, '标题 B');
+  assert.equal(meta.tags, '标签B');
+});
+
+test('审查（第二轮）P2：修改稿因新版本上线失效后，重新点“修改”生成可用的新稿并能提交，旧稿保留', async (t) => {
+  const s = await setup(t);
+  const r = s.seed();
+  await s.upload(r, 'v1.1', '暂存 r2。', { mode: 'stage' });
+  const v = s.staged(r.id);
+  const first = (await s.post(`/admin/versions/${v.id}/edit`)).headers.location.split('/').pop().replace('#edit', '');
+  await s.upload(r, 'v1.1.1', '期间上线的 r3。', { mode: 'live' });
+  assert.match(await s.flash(await s.post(`/admin/drafts/${first}/commit`, { target: r.id, title: '暂存测试报告', mode: 'stage' })), /暂存版本已变化/);
+  const second = (await s.post(`/admin/versions/${v.id}/edit`)).headers.location.split('/').pop().replace('#edit', '');
+  assert.notEqual(second, first, '不复用状态已失效的修改稿');
+  assert.ok(s.app.store.getDraft(first), '旧稿保留供管理员处理');
+  assert.equal((await s.post(`/admin/versions/${v.id}/edit`)).headers.location.split('/').pop().replace('#edit', ''), second, '状态一致时复用新稿');
+  await s.post(`/admin/drafts/${second}/content`, { raw: DOC('v1.2', '基于最新状态的修改。') });
+  assert.match(await s.flash(await s.post(`/admin/drafts/${second}/commit`, { target: r.id, title: '暂存测试报告', summary: '摘要', mode: 'stage' })), /已暂存为 r4/);
+  assert.match(s.staged(r.id).content, /基于最新状态的修改/);
+});

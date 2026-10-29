@@ -912,15 +912,17 @@ export function createStore(db, { localConfig = {} } = {}) {
   }
 
   // 修改暂存版本：以其内容生成待审稿（归入原报告、默认再次暂存），在审核页编辑后重新检查并提交。
-  // 待审稿记录生成时的版本状态，提交时核对未变；同一暂存版本（ID 与随机标识都相同）已有修改稿时直接复用
+  // 待审稿记录生成时的版本状态，提交时核对未变。只复用版本状态与当前完全一致的修改稿；
+  // 状态已变的旧修改稿不再复用，生成新稿，旧稿保留在待审核列表供管理员参考或丢弃
   function draftFromStaged(versionId, actor) {
     const v = getVersionById(versionId);
     if (!v) throw new UserError('版本不存在', 404);
     if (!v.staged) throw new UserError('只有暂存版本可以这样修改', 409);
     const state = readVersionState(db, v.report_id);
-    const existing = db.get(`SELECT id FROM drafts WHERE target_report_id = :rid AND json_extract(meta, '$.stageOf') = :vid
-      AND json_extract(meta, '$.stageState.token') = :token`, { rid: v.report_id, vid: v.id, token: v.stage_token });
-    if (existing) return getDraft(existing.id);
+    const reusable = db.all(`SELECT id, meta FROM drafts WHERE target_report_id = :rid AND json_extract(meta, '$.stageOf') = :vid
+      ORDER BY created_at DESC`, { rid: v.report_id, vid: v.id })
+      .find((d) => sameVersionState(JSON.parse(d.meta).stageState, state));
+    if (reusable) return getDraft(reusable.id);
     const report = getReport(v.report_id);
     const meta = stagedMeta(v);
     return createDraft({
@@ -1221,7 +1223,11 @@ export function createStore(db, { localConfig = {} } = {}) {
       if (current && current.content_sha256 === contentSha && !metaChanged) {
         unchanged = true;
         version = { id: current.id, seq: current.seq };
-        if (stage && current.staged) db.run('UPDATE versions SET staged_meta = :m WHERE id = :id', { m: JSON.stringify(stageMeta), id: current.id });
+        // 正文相同、只更新随暂存版本上线的报告信息：信息有变化时换新随机标识，使基于旧信息的审议与修改稿失效
+        if (stage && current.staged && JSON.stringify(stageMeta) !== (current.staged_meta || 'null')) {
+          db.run('UPDATE versions SET staged_meta = :m, stage_token = :token WHERE id = :id',
+            { m: JSON.stringify(stageMeta), token: randomBytes(12).toString('base64url'), id: current.id });
+        }
       } else {
         version = insertVersion(report, {
           content, label: meta.label, docDate: meta.docDate, sourceName: row.source_name, sourceSha: meta.sourceSha,
