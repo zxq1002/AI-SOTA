@@ -5,6 +5,7 @@ import { now } from '../db.js';
 import { UserError } from './store.js';
 import { sha256, hashPassword, verifyPassword } from '../lib/auth.js';
 import { normEmail } from '../lib/mailer.js';
+import { readVersionState, headOf, reviewInputValid } from '../lib/version-state.js';
 
 export const TOPIC_TITLE_MAX = 80;
 export const TOPIC_BODY_MAX = 1000;
@@ -124,28 +125,30 @@ export function createTopicStore(db, { audit }) {
     AND (status IN ('queued', 'discussing') OR (status = 'completed' AND report_id IS NULL)) ORDER BY id DESC LIMIT 1`,
   { rid: Number(reportId), id: exceptId }) || null;
 
-  // 再审议的输入是报告的最新版本：有暂存版本时为暂存版本，否则为当前版本
-  const headVersion = (reportId) => db.get(`SELECT r.*, COALESCE((SELECT x.id FROM versions x WHERE x.report_id = r.id AND x.staged = 1),
-    r.current_version_id) AS head_version_id FROM reports r WHERE r.id = :id`, { id: Number(reportId) || 0 }) || null;
-
+  // 再审议的输入是报告的最新版本：有暂存版本时为暂存版本（标题等报告信息取随它保存的值），否则为当前版本。
+  // source_state 记录开始时的完整版本状态，应用结果前核对未变
   function createReportReview({ reportId, versionId, body }, actor) {
     return db.tx(() => {
-      const r = headVersion(reportId);
+      const r = db.get('SELECT * FROM reports WHERE id = :id', { id: Number(reportId) || 0 });
       if (!r) throw new UserError('报告不存在', 404);
-      if (r.head_version_id !== Number(versionId)) throw new UserError('报告版本已变更，请刷新后重新提交审议', 409);
-      const v = db.get('SELECT * FROM versions WHERE id = :id', { id: r.head_version_id });
+      const state = readVersionState(db, r.id);
+      const head = headOf(state);
+      if (!head || head !== Number(versionId)) throw new UserError('报告版本已变更，请刷新后重新提交审议', 409);
+      const v = db.get('SELECT * FROM versions WHERE id = :id', { id: head });
       if (!v) throw new UserError('报告没有可审议的当前版本', 409);
+      const staged = (() => { try { return v.staged ? JSON.parse(v.staged_meta || '{}') || {} : {}; } catch { return {}; } })();
+      const title = staged.title || r.title;
       if (openReview(r.id)) throw new UserError('该报告已有审议在排队、讨论或等待更新，请先处理已有审议', 409);
       const b = cleanText(body, TOPIC_BODY_MAX, { multiline: true });
       if (b.tooLong) throw new UserError(`审议要求不能超过 ${TOPIC_BODY_MAX} 个字符`);
       const t = now();
       const pid = randomBytes(9).toString('base64url');
-      const snapshot = { title: r.title, seq: v.seq, label: v.label, docDate: v.doc_date, markdown: v.content };
+      const snapshot = { title, seq: v.seq, label: v.label, docDate: v.doc_date, markdown: v.content };
       const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, status, access_hash, kind,
-        source_report_id, source_version_id, source_snapshot, created_at, updated_at, reviewed_at, queued_at)
-        VALUES(:pid, :title, :body, '', 'queued', :ah, 'report_review', :rid, :vid, :snapshot, :t, :t, :t, :t)`, {
-        pid, title: `再次审议：${r.title}`.slice(0, 200), body: b.text || '重新核实报告的事实、来源与结论，按讨论组规约修订并复审。',
-        ah: sha256(randomBytes(32)), rid: r.id, vid: v.id, snapshot: JSON.stringify(snapshot), t,
+        source_report_id, source_version_id, source_snapshot, source_state, created_at, updated_at, reviewed_at, queued_at)
+        VALUES(:pid, :title, :body, '', 'queued', :ah, 'report_review', :rid, :vid, :snapshot, :state, :t, :t, :t, :t)`, {
+        pid, title: `再次审议：${title}`.slice(0, 200), body: b.text || '重新核实报告的事实、来源与结论，按讨论组规约修订并复审。',
+        ah: sha256(randomBytes(32)), rid: r.id, vid: v.id, snapshot: JSON.stringify(snapshot), state: JSON.stringify(state), t,
       }).lastInsertRowid);
       event(id, { kind: 'status', message: `管理员已提交报告${v.staged ? '暂存版本' : ''} r${v.seq}${v.label ? `（${v.label}）` : ''} 再次审议，进入待讨论队列` });
       audit(actor, 'report.review', r.slug, { topic: pid, version: v.seq });
@@ -362,8 +365,7 @@ export function createTopicStore(db, { audit }) {
     return db.tx(() => {
       const current = get(id);
       if (current?.kind === 'report_review') {
-        const r = headVersion(current.source_report_id);
-        if (!r || r.head_version_id !== current.source_version_id) throw new UserError('原报告已删除或版本已变更，请从报告重新提交审议', 409);
+        if (!reviewInputValid(db, current)) throw new UserError('原报告已删除或版本已变更，请从报告重新提交审议', 409);
         if (openReview(current.source_report_id, current.id)) throw new UserError('该报告已有其他审议待处理', 409);
       }
       const t = transition(id, ['failed', 'cancelled'], 'queued', { queued_at: now(), finished_at: null }, '管理员已重新排队');

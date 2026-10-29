@@ -1035,8 +1035,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       if (!res.staged && r.status === 'published') topicRoutes.afterPublish(r.id, req);
       reportChanged(r.id);
       const parts = [];
+      if (res.stagedSkipped) {
+        setFlash(reply, 'ok', '正文与报告信息都与当前版本相同，没有可暂存的内容，未生成暂存版本');
+        return redirectBack(reply, `/admin/reports/${r.id}`);
+      }
       if (res.staged) {
-        parts.push(res.unchanged ? `内容与暂存版本 r${res.version.seq} 相同，未生成新版本` : `已暂存为 r${res.version.seq}，读者仍看到当前版本`);
+        parts.push(res.unchanged ? `内容与暂存版本 r${res.version.seq} 相同，未生成新版本，已更新随它上线的报告信息` : `已暂存为 r${res.version.seq}，读者仍看到当前版本`);
         if (res.masked) parts.push(`脱敏 ${res.masked} 处`);
         parts.push('可在报告详情预览、修改、再次审议或上线');
         setFlash(reply, 'ok', parts.join('，'));

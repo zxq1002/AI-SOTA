@@ -1,6 +1,7 @@
 // 迁移测试用：撤销 v19（暂存版本）；有唯一索引的列须先删索引才能删列
 export function undoV19(db) {
-  db.exec('DROP INDEX idx_versions_staged; ALTER TABLE versions DROP COLUMN staged; ALTER TABLE versions DROP COLUMN staged_meta;');
+  db.exec(`DROP INDEX idx_versions_staged; ALTER TABLE versions DROP COLUMN staged; ALTER TABLE versions DROP COLUMN staged_meta;
+    ALTER TABLE versions DROP COLUMN stage_token; ALTER TABLE topics DROP COLUMN source_state;`);
 }
 
 // 迁移测试用：撤销 v18（报告短链接）及之后的迁移

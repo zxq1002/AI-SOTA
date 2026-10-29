@@ -361,7 +361,7 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, ...rest
         <div class="field"><label for="note">版本备注</label><input id="note" name="note" maxlength="200" placeholder="例如：第 4 轮复审定稿"></div>
       </div>
       <div class="field"><label for="summary">摘要</label><textarea id="summary" name="summary" maxlength="400">${meta.summary}</textarea></div>
-      <fieldset class="field submit-mode" data-existing-only ${isNew ? raw('hidden') : ''}><legend>提交方式</legend>
+      <fieldset class="field submit-mode" data-existing-only ${isNew ? raw('hidden disabled') : ''}><legend>提交方式</legend>
         <label class="check"><input type="radio" name="mode" value="live" ${stageDefault ? '' : raw('checked')}> 立即生效：新版本替换当前版本</label>
         <label class="check"><input type="radio" name="mode" value="stage" ${stageDefault ? raw('checked') : ''}> 暂存：当前版本与报告信息保持不变，上线前可预览、修改或再次审议</label>
       </fieldset>

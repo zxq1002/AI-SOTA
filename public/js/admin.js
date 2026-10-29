@@ -162,7 +162,8 @@
     var stageInput = reviewForm.querySelector('[name=mode][value=stage]');
     var stage = !isNew && stageInput && stageInput.checked;
     document.querySelectorAll('[data-new-only]').forEach(function (el) { el.hidden = !isNew; });
-    reviewForm.querySelectorAll('[data-existing-only]').forEach(function (el) { el.hidden = isNew; });
+    // 新报告不能暂存：隐藏并禁用提交方式，已选的“暂存”不随表单提交（服务端仍拒绝新报告暂存）
+    reviewForm.querySelectorAll('[data-existing-only]').forEach(function (el) { el.hidden = isNew; el.disabled = isNew; });
     reviewForm.querySelectorAll('[data-publish-option]').forEach(function (el) { el.hidden = stage || published; });
     reviewForm.querySelectorAll('[data-live-only]').forEach(function (el) { el.hidden = stage; });
     reviewForm.querySelectorAll('[data-live-note]').forEach(function (el) { el.hidden = stage || !published; });

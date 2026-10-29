@@ -274,3 +274,149 @@ test('上线前按最新规则复查：新增须人工确认的命中拒绝上�
   assert.equal(s.app.store.getReport(r.id).title, '含 ［自动］ 的标题');
   assert.match((await s.app.inject({ url: `/r/${r.slug}` })).body, /［后加］/);
 });
+
+// ---------------------------------------------------------------- 审查反例回归
+
+test('审查 P2：基于暂存版本的审议期间有新版本立即生效，旧结果不能生成待审稿、提交或重新排队', async (t) => {
+  const s = await setup(t);
+  const r = s.seed();
+  await s.upload(r, 'v1.1', '暂存 r2。', { mode: 'stage' });
+  const v = s.staged(r.id);
+  await s.post(`/admin/reports/${r.id}/review`, { version: v.id });
+  const topic = s.db.get('SELECT * FROM topics');
+  assert.deepEqual(JSON.parse(topic.source_state), { current: r.current_version_id, staged: v.id, token: v.stage_token });
+  await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker,
+    payload: { markdown: DOC('v1.2', '基于 r2 的审议结果。'), title: '暂存测试报告', summary: '摘要' } });
+  const early = await s.post(`/admin/topics/${topic.id}/publish`);
+  const draftId = early.headers.location.split('/').pop();
+  // 审议期间另一修正立即生效为 r3，暂存 r2 保持不变
+  await s.upload(r, 'v1.1.1', '期间上线的修正 r3。', { mode: 'live' });
+  assert.equal(s.staged(r.id).id, v.id);
+  assert.match(await s.flash(await s.post(`/admin/drafts/${draftId}/commit`, { target: r.id, title: '暂存测试报告', mode: 'live' })), /原报告版本已变更/);
+  assert.match((await s.app.inject({ url: `/r/${r.slug}` })).body, /期间上线的修正 r3/);
+  s.app.store.deleteDraft(draftId, 'test');
+  assert.match(await s.flash(await s.post(`/admin/topics/${topic.id}/publish`)), /原报告版本已变更/);
+  s.app.topics.cancel(topic.id, 'test');
+  assert.match(await s.flash(await s.post(`/admin/topics/${topic.id}/requeue`)), /版本已变更/);
+});
+
+test('审查 P2：修改稿生成后有新版本立即生效，修改稿不能覆盖', async (t) => {
+  const s = await setup(t);
+  const r = s.seed();
+  await s.upload(r, 'v1.1', '暂存 r2。', { mode: 'stage' });
+  const edit = await s.post(`/admin/versions/${s.staged(r.id).id}/edit`);
+  const draftId = edit.headers.location.split('/').pop().replace('#edit', '');
+  await s.upload(r, 'v1.1.1', '期间上线的修正。', { mode: 'live' });
+  assert.match(await s.flash(await s.post(`/admin/drafts/${draftId}/commit`, { target: r.id, title: '暂存测试报告', mode: 'live' })), /暂存版本已变化/);
+  assert.match((await s.app.inject({ url: `/r/${r.slug}` })).body, /期间上线的修正/);
+});
+
+test('审查 P2：丢弃后版本 ID 被复用，旧修改稿与旧审议都不能取代新的暂存版本', async (t) => {
+  const s = await setup(t);
+  const r = s.seed();
+  await s.upload(r, 'v1.1', '第一份暂存。', { mode: 'stage' });
+  const first = s.staged(r.id);
+  const edit = await s.post(`/admin/versions/${first.id}/edit`);
+  const oldDraft = edit.headers.location.split('/').pop().replace('#edit', '');
+  await s.post(`/admin/reports/${r.id}/review`, { version: first.id });
+  const topic = s.db.get('SELECT * FROM topics');
+  s.app.topics.cancel(topic.id, 'test');
+  await s.post(`/admin/versions/${first.id}/delete`);
+  await s.upload(r, 'v1.2', '全新的暂存。', { mode: 'stage' });
+  const second = s.staged(r.id);
+  assert.equal(second.id, first.id, '前提：SQLite 复用了最大的版本 ID');
+  assert.notEqual(second.stage_token, first.stage_token);
+  assert.match(await s.flash(await s.post(`/admin/drafts/${oldDraft}/commit`, { target: r.id, title: '暂存测试报告', mode: 'stage' })), /暂存版本已变化/);
+  assert.match(s.staged(r.id).content, /全新的暂存/);
+  const again = await s.post(`/admin/versions/${second.id}/edit`);
+  assert.notEqual(again.headers.location.split('/').pop().replace('#edit', ''), oldDraft, '不复用旧暂存版本的修改稿');
+  assert.match(await s.flash(await s.post(`/admin/topics/${topic.id}/requeue`)), /版本已变更/);
+});
+
+test('审查 P2：首次暂存只改报告信息时生成暂存版本保存信息；正文与信息都未变时明确提示且不暂存', async (t) => {
+  const s = await setup(t);
+  const r = s.seed();
+  const same = s.app.store.getVersionById(r.current_version_id).content;
+  const draft = s.app.store.createDraft({ sourceName: 'same.md', raw: same, actor: 'test', overrides: { target: r.id } });
+  const res = await s.post(`/admin/drafts/${draft.id}/commit`, { target: r.id, title: '只改了标题', summary: r.summary, category: r.category, tags: r.tags, mode: 'stage' });
+  assert.match(await s.flash(res), /已暂存为 r2/);
+  const v = s.staged(r.id);
+  assert.equal(v.content, same);
+  assert.equal(JSON.parse(v.staged_meta).title, '只改了标题');
+  assert.equal(s.app.store.getReport(r.id).title, r.title, '上线前报告标题不变');
+  await s.post(`/admin/versions/${v.id}/promote`);
+  assert.equal(s.app.store.getReport(r.id).title, '只改了标题');
+
+  const cur = s.app.store.getReport(r.id);
+  const d2 = s.app.store.createDraft({ sourceName: 'same.md', raw: same, actor: 'test', overrides: { target: r.id } });
+  const res2 = await s.post(`/admin/drafts/${d2.id}/commit`, { target: r.id, title: cur.title, summary: cur.summary, category: cur.category, tags: cur.tags, mode: 'stage' });
+  assert.match(await s.flash(res2), /正文与报告信息都与当前版本相同，没有可暂存的内容/);
+  assert.equal(s.staged(r.id), undefined);
+});
+
+test('审查 P2：以暂存版本再审议时，快照标题与终稿待审稿的分类、标签沿用暂存信息，再次暂存后不丢失', async (t) => {
+  const s = await setup(t);
+  const r = s.seed();
+  await s.upload(r, 'v1.1', '带新信息的暂存。', { mode: 'stage', title: '暂存的新标题', summary: '暂存摘要', tags: '待上线标签' });
+  const v = s.staged(r.id);
+  await s.post(`/admin/reports/${r.id}/review`, { version: v.id });
+  const topic = s.db.get('SELECT * FROM topics');
+  assert.equal(JSON.parse(topic.source_snapshot).title, '暂存的新标题');
+  assert.equal(topic.title, '再次审议：暂存的新标题');
+  await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker,
+    payload: { markdown: DOC('v1.2', '审议后的正文。') } });
+  const p = await s.post(`/admin/topics/${topic.id}/publish`);
+  const draft = s.app.store.getDraft(p.headers.location.split('/').pop());
+  assert.equal(draft.meta.title, '暂存的新标题');
+  assert.equal(draft.meta.summary, '暂存摘要');
+  assert.equal(draft.meta.tags, '待上线标签');
+  const m = draft.meta;
+  await s.post(`/admin/drafts/${draft.id}/commit`, { target: r.id, title: m.title, summary: m.summary, category: m.category, tags: m.tags, mode: 'stage' });
+  const next = JSON.parse(s.staged(r.id).staged_meta);
+  assert.equal(next.title, '暂存的新标题');
+  assert.equal(next.tags, '待上线标签');
+  assert.equal(s.app.store.getReport(r.id).tags, '原标签', '线上报告信息仍不变');
+});
+
+test('审查 P2：审核页选过“暂存”再切回新报告时，提交方式被禁用而不随表单提交；切回已有报告时恢复', async () => {
+  const { readFileSync } = await import('node:fs');
+  const vm = await import('node:vm');
+  // 最小页面模型：只实现脚本用到的接口；fieldset.disabled 为真时其中的单选项不随表单提交
+  const el = (attrs = {}) => {
+    const handlers = {};
+    return { hidden: false, disabled: false, checked: false, ...attrs,
+      getAttribute(name) { return this.attrs?.[name] ?? null; },
+      addEventListener(type, fn) { handlers[type] = fn; }, fire(type) { handlers[type]?.({ target: this }); } };
+  };
+  const options = [el({ value: 'new', attrs: {} }), el({ value: '7', attrs: { 'data-published': '0' } })];
+  const target = el({ tagName: 'SELECT', value: '7', selectedIndex: 1, options });
+  const live = el({ checked: true }), stage = el();
+  const fieldset = el(), publish = el(), liveOnly = el(), liveNote = el(), stageNote = el();
+  const form = {
+    querySelector(sel) { return { '[name=target]': target, '[name=mode][value=stage]': stage }[sel] || null; },
+    querySelectorAll(sel) {
+      return { '[name=mode]': [live, stage], '[data-existing-only]': [fieldset], '[data-publish-option]': [publish],
+        '[data-live-only]': [liveOnly], '[data-live-note]': [liveNote], '[data-stage-note]': [stageNote] }[sel] || [];
+    },
+  };
+  const document = {
+    querySelector: (sel) => (sel === '[data-review-form]' ? form : null),
+    querySelectorAll: () => [], addEventListener() {},
+  };
+  vm.runInNewContext(readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8'), { document, window: {} });
+  const submitted = () => (fieldset.disabled ? null : [live, stage].find((x) => x.checked) === stage ? 'stage' : 'live');
+  assert.equal(submitted(), 'live');
+  live.checked = false; stage.checked = true; stage.fire('change');
+  assert.equal(publish.hidden, true, '暂存时不显示上架选项');
+  assert.equal(submitted(), 'stage');
+  target.value = 'new'; target.selectedIndex = 0; target.fire('change');
+  assert.equal(fieldset.hidden, true);
+  assert.equal(fieldset.disabled, true);
+  assert.equal(submitted(), null, '新报告不提交 mode=stage');
+  assert.equal(publish.hidden, false);
+  target.value = '7'; target.selectedIndex = 1; target.fire('change');
+  assert.equal(fieldset.disabled, false);
+  assert.equal(submitted(), 'stage');
+});
