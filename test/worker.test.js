@@ -62,9 +62,9 @@ if prompt == "/usage":
 m = re.search(r"(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json", prompt)
 d, stage = m.group(1), m.group(2)
 if os.environ.get("FAKE_REVIEW_CONTENT"):
-    assert "在原报告版本号上只递增一次" in prompt
+    assert "在原报告版本号上只升一位" in prompt
     assert open(os.path.join(d, "input", "report.md")).read() == os.environ["FAKE_REVIEW_CONTENT"]
-    if stage == "final": assert "定稿版本号为 v1.0" not in prompt and "定稿版本号为上架版本 v2.4" in prompt
+    if stage == "final": assert "定稿版本号为正式版本 v1.0" not in prompt and "升第二位（v2.4）" in prompt
 log = os.path.join(os.environ["FAKE_LOG"])
 open(log, "a").write(stage + "\\n")
 if stage == os.environ.get("FAKE_ACTIVITY_STAGE"):
@@ -117,7 +117,8 @@ if stage == "final":
     label = "v2.4" if os.environ.get("FAKE_REVIEW_CONTENT") else "v1.0"
     filename = "测试报告-" + label + ".md"
     open(os.path.join(d, "final", filename), "w").write("# 测试报告\\n\\n> 版本：" + label + "\\n> 更新日期：2026-10-30\\n\\n## 结论\\n\\n终态结论。\\n")
-    res.update(report_file="final/" + filename, title="测试报告", abstract="测试摘要", passed=os.environ.get("FAKE_FINAL_PASSED", "true") == "true")
+    res.update(report_file="final/" + filename, title="测试报告", abstract="测试摘要", passed=os.environ.get("FAKE_FINAL_PASSED", "true") == "true",
+               version_bump="minor" if os.environ.get("FAKE_REVIEW_CONTENT") else "new")
     if os.environ.get("FAKE_FINAL_PASSED") == "missing": res.pop("passed")
 os.makedirs(os.path.join(d, "sota", "stages"), exist_ok=True)
 json.dump(res, open(os.path.join(d, "sota", "stages", stage + ".json"), "w"), ensure_ascii=False)
