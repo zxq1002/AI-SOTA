@@ -301,7 +301,8 @@ test('模型设置按钮同排，刷新排队时提示重新载入；未采集�
       claude: { status: 'ok', account: 'a@example.com' }, agy: { status: 'ok', models: [] },
     } } });
     block = String(discussionModelsBlock(models.info(), 'csrf'));
-    assert.match(block, /<dt>Antigravity<\/dt><dd>账号：CLI 不提供；认证：未启用 Cloud ADC，CLI 不报告；套餐\/计费：CLI 不提供/);
+    assert.match(block, /<dt>Antigravity<\/dt><dd>账号：CLI 不提供；认证：CLI 未报告认证方式；套餐\/计费：CLI 不提供/);
+    assert.doesNotMatch(block, /未启用 Cloud ADC/, '认证方式为空不能推断未启用 Cloud ADC');
     assert.match(block, /<dt>Claude<\/dt><dd>账号：a@example.com；认证：未知；套餐\/计费：未获取/);
     assert.doesNotMatch(block, /重新载入本页/);
   } finally { db.close(); }
@@ -315,5 +316,27 @@ test('恢复默认与整张表单一起提交时忽略表单中的模型值', ()
     // 按钮在同一表单内，提交时带上当前填写（甚至不合规）的模型值；恢复默认不得采用它们。
     const config = models.save(input(models, { skeptic_model: 'not valid!', advisor_effort: 'bogus' }), 'admin', { reset: true });
     assert.deepEqual(config.rows, MODEL_ROWS.map(({ id, provider, model, effort }) => ({ id, provider, model, effort })));
+  } finally { db.close(); }
+});
+
+test('Antigravity 首次查询失败或认证方式未知时不断言 Cloud ADC 未启用', () => {
+  const { db, models } = fixture();
+  try {
+    // 首次采集即失败：认证为空、标为过期且没有成功时间
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 1 }), inventory: { providers: { agy: { status: 'unknown', models: [] } } } });
+    const saved = models.info().inventory.providers.agy;
+    assert.equal(saved.auth, ''); assert.equal(saved.stale, true); assert.equal(saved.at, null);
+    let block = String(discussionModelsBlock(models.info(), 'csrf'));
+    assert.match(block, /<dt>Antigravity<\/dt><dd>账号：CLI 不提供；认证：CLI 未报告认证方式；/);
+    assert.match(block, /最近成功采集：无记录/);
+    assert.doesNotMatch(block, /未启用 Cloud ADC/);
+    // 采集器明确报告 Cloud ADC 时才显示认证方式、计费方式与项目
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 1 }), inventory: { providers: { agy: {
+      status: 'ok', auth: 'Google Cloud ADC', plan: 'API 用量计费', project: 'demo-project', models: [],
+    } } } });
+    block = String(discussionModelsBlock(models.info(), 'csrf'));
+    assert.match(block, /认证：Google Cloud ADC；套餐\/计费：API 用量计费；Cloud 项目：demo-project/);
   } finally { db.close(); }
 });

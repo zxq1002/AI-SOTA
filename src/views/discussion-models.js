@@ -46,9 +46,10 @@ export function discussionModelsBlock(state, csrf) {
     <p class="desc">${state.inventory?.at ? html`最近采集尝试：${dateTime(state.inventory.at)}。` : '尚未采集：点击「刷新目录与账号信息」，或保存一次配置，执行器空闲时采集。'}信息来自服务器模型运行账号；未返回的字段不推测。目录核对通过不保证未来额度或服务容量。</p>
     ${state.inventory?.at ? html`<dl>${Object.entries(providers).map(([id, label]) => {
       const p = state.inventory.providers[id];
-      // Antigravity CLI 没有账号或登录状态查询命令，只有服务器启用 Cloud ADC 时才能得知认证方式与项目。
+      // Antigravity CLI 没有账号或登录状态查询命令；采集器只在明确看到 Cloud ADC 认证时填写认证方式，
+      // 空值不能证明未启用 Cloud ADC（查询失败时同样为空），只说明未报告。
       const missing = id === 'agy' && p ? 'CLI 不提供' : '未获取';
-      return html`<div><dt>${label}</dt><dd>账号：${p?.account || missing}；认证：${p?.auth || (id === 'agy' && p ? '未启用 Cloud ADC，CLI 不报告' : '未知')}；套餐/计费：${p?.plan || missing}${p?.project ? `；Cloud 项目：${p.project}` : ''}${p?.location ? `；区域：${p.location}` : ''}
+      return html`<div><dt>${label}</dt><dd>账号：${p?.account || missing}；认证：${p?.auth || (id === 'agy' && p ? 'CLI 未报告认证方式' : '未知')}；套餐/计费：${p?.plan || missing}${p?.project ? `；Cloud 项目：${p.project}` : ''}${p?.location ? `；区域：${p.location}` : ''}
         ${p?.stale ? html`<span class="sub">刷新失败或信息未知；所示为过期参考信息，不作为本次校验依据。最近成功采集：${p.at ? dateTime(p.at) : '无记录'}</span>` : ''}</dd></div>`;
     })}</dl>` : ''}
     <p class="desc">Argon 的权限取决于实际套餐和登录方式。试用或赠送 Pro 账号权限不足时，可由管理员在服务器切换为 Google Cloud 登录，选择已授权和启用服务的项目后刷新、重新校验。Cloud 请求按 API 用量计费，赠金是否适用以结算账号规则为准。</p>
