@@ -84,3 +84,10 @@ test('元数据与渲染采用相同的报告标题预处理：文首概述 + h1
   const h2 = extractMeta(raw.replace('# 更新历史', '## 更新历史'), '混合层级报告.md');
   assert.deepEqual([h2.label, h2.docDate], ['v2.0', '2026-10-17']);
 });
+
+test('中文日期带空格时也能识别文档日期', () => {
+  const m = extractMeta('# 报告\n\n> **版本：** v1.9  \n> **更新日期：** 2026 年 10 月 29 日  \n\n正文内容。');
+  assert.equal(m.label, 'v1.9');
+  assert.equal(m.docDate, '2026-10-29');
+  assert.equal(extractMeta('# 报告\n\n| 更新日期 | 2026 年 1 月 5 日 |\n|---|---|\n\n正文。').docDate, '2026-01-05');
+});

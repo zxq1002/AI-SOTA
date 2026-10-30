@@ -127,6 +127,24 @@ test('历史章节标题识别', async () => {
   for (const t of ['附录 A：讨论、审议与版本记录', '6. 版本、供应链与审计', '变更记录与审计', '更新日志采集链路', '版本管理', '历史版本兼容策略', 'History of SRE', 'B.4 第 4 轮定向复核意见（v1.3 → v1.4）', '附录']) assert.ok(!isHistoryTitle(t), t);
 });
 
+test('执行器的更新历史标题识别与站点内置规则一致', async () => {
+  // 执行器按站点附加规约核对终稿时移植了 isHistoryTitle 的内置词表部分；改动任一侧都须同步
+  const { isHistoryTitle } = await import('../src/lib/doc-history.js');
+  const { execFileSync } = await import('node:child_process');
+  const titles = ['附录 C：更新历史', '9. 版本演变与审查记录（Revision History & Council Notes）', 'Changelog', 'Revision History', '版本与更新历史',
+    'A.5 版本记录', '一、修订记录', '变更记录', '变更记录（v1.0–v2.1）', '版本', '第 9 章 更新记录', '附录：版本历史', '十一、版本与修订历史',
+    '附录 A · 版本修订记录与审查处置', '十、 更新历史', '更新历史', '**更新历史**', '附录 A：讨论、审议与版本记录', '6. 版本、供应链与审计', '变更记录与审计',
+    '更新日志采集链路', '版本管理', '历史版本兼容策略', 'History of SRE', 'B.4 第 4 轮定向复核意见（v1.3 → v1.4）', '附录', '附录 B 第 1 轮强席位阻塞项闭环记录',
+    '附录 E 终稿复核记录', '11.2 历次审查与复核记录', '附录 B：篇幅统计'];
+  const py = JSON.parse(execFileSync('python3', ['-c', `
+import json, sys
+sys.path.insert(0, 'discuss')
+import worker
+print(json.dumps([worker.is_history_title(t) for t in json.load(sys.stdin)]))
+`], { input: JSON.stringify(titles), encoding: 'utf8', env: { ...process.env, DISCUSS_HOME: process.env.DISCUSS_HOME || '/tmp' } }));
+  titles.forEach((t, i) => assert.equal(py[i], isHistoryTitle(t), t));
+});
+
 test('hideHistory 兼容文首的引用块、加粗标签段落与元信息表历史行', () => {
   const doc = '# T\n\n| 项目 | 内容 |\n|---|---|\n| 版本 | v1.2 |\n| **更新历史** | v1.0 历史甲；v1.1 历史乙 |\n| 范围 | 正文范围 |\n\n> 更新历史：v1.0 历史丙\n\n**修订记录**：v1.0 历史丁。\n\n## 正文\n\n内容。\n';
   const r = renderMarkdown(doc, { title: 'T', hideHistory: true });
