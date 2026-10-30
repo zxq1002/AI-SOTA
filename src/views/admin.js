@@ -11,6 +11,7 @@ import { qrSvg } from '../lib/qr.js';
 import { shortPath } from '../lib/short-code.js';
 import { PUSH_CHANNELS } from '../lib/pushplus.js';
 import { TOPIC_STATUS } from '../services/topics.js';
+import { discussionModelsBlock } from './discussion-models.js';
 import { BUILTIN_PREFIX_TERMS, BUILTIN_EXACT_TERMS, FRONT_TABLE } from '../lib/doc-history.js';
 
 // 短链接完整地址：只用显式配置的 PUBLIC_URL，未配置时给出站内路径
@@ -786,6 +787,8 @@ const AUDIT_LABEL = {
   'category.create': '新增报告类型', 'category.update': '修改报告类型', 'category.delete': '删除报告类型',
   'group.primary': '设置主报告', 'group.create': '新建分组', 'group.update': '修改分组', 'group.delete': '删除分组', 'group.assign': '加入分组', 'group.remove': '移出分组', 'group.reorder': '调整组内顺序',
   'backup.policy': '修改备份策略', 'backup.delete': '删除备份',
+  'settings.discussion-models': '提交模型配置校验', 'settings.discussion-models.activate': '激活模型配置',
+  'settings.discussion-models.refresh': '刷新模型与账号信息', 'topic.models.recover': '恢复议题模型快照',
   'subscription.create': '新增订阅', 'subscription.delete': '读者退订', 'subscription.remove': '移除订阅者', 'settings.subscriptions': '修改订阅开关',
   'topic.approve': '通过议题', 'topic.reject': '拒绝议题', 'topic.cancel': '取消议题讨论', 'topic.requeue': '议题重新排队', 'topic.delete': '删除议题', 'topic.publish': '议题报告上架',
   'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'password.change.fail': '修改密码失败', 'backup.create': '手动备份',
@@ -827,9 +830,10 @@ function subscribersPanel(report, { list, stats }, csrf) {
 const mb = (n) => `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 2 : 1)} MB`;
 const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
-export function settingsPage({ csrf, backup, notify, subscriptions = null, info, security, adminUser = '', ...rest }) {
+export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, info, security, adminUser = '', ...rest }) {
   const body = html`
   <div class="page-head"><div><h1>设置</h1></div></div>
+  ${discussionModelsBlock(discussionModels, csrf)}
   <form class="panel" method="post" action="/admin/settings/password">
     ${csrfField(csrf)}
     <h2>修改管理员密码</h2>

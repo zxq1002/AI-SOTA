@@ -688,7 +688,7 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '19');
+    assert.equal(db.getMeta('schema_version'), '20');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
     assert.equal(topic.kind, 'discussion');
@@ -913,7 +913,7 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '19');
+    assert.equal(db.getMeta('schema_version'), '20');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);

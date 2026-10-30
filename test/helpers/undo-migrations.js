@@ -1,5 +1,11 @@
-// 迁移测试用：撤销 v19（暂存版本）；有唯一索引的列须先删索引才能删列
+// 迁移测试用：撤销 v20（议题模型快照）。
+export function undoV20(db) {
+  db.exec('DROP TABLE topic_model_configs;');
+}
+
+// 迁移测试用：撤销 v19 及之后；有唯一索引的列须先删索引才能删列。
 export function undoV19(db) {
+  undoV20(db);
   db.exec(`DROP INDEX idx_versions_staged; ALTER TABLE versions DROP COLUMN staged; ALTER TABLE versions DROP COLUMN staged_meta;
     ALTER TABLE versions DROP COLUMN stage_token; ALTER TABLE topics DROP COLUMN source_state;`);
 }

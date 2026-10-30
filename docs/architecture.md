@@ -1,6 +1,6 @@
 # 架构与流程
 
-> 版本 v1.32.2 · 更新日期 2026-10-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.33.0 · 更新日期 2026-10-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 站点的设计要点、报告发布流程、格式选择与视觉规范。总体结构图与组件职责见 [README §2 架构总览](../README.md#2-架构总览)。
 
@@ -195,3 +195,7 @@ flowchart TD
 - 站点地图：`/sitemap.xml` 保留报告与分类、分组节点，另包含资讯列表 `/briefings` 与全部已上架资讯正文。资讯地址用独立只读查询获取，不受列表分页限制；只列已采用的公开版本，不列待审、草稿、下架、已删除内容或定位、筛选、预填参数。资讯及其列表暂不填写 lastmod，避免把候选变更和管理操作时间当作正文更新时间。源站每次请求生成，沿用 10 分钟缓存与 50 000 条协议上限。
 - 索引边界：公开报告当前版的 `raw.md` 成功下载以 HTTP `Link: <对应 HTML 地址>; rel="canonical"` 表示格式归并，和 HTML 共用 `canonicalUrl`，保留原 RSS、sitemap Link；权限和下载内容不变。公开报告的标签筛选页保留 `noindex` 并允许跟踪链接，带搜索条件时仍为 `noindex, nofollow`；资讯搜索与标签、来源、系列、日期筛选页同样使用 `noindex`、允许跟踪链接，且不输出 canonical；不带有效筛选条件的资讯列表及正常分页保持可索引。路由校验与页面索引判断共用 `src/lib/briefing-filters.js` 的字段定义与长度限制。私密口令页、议题和其他流程页的原策略保持不变。
 - 讨论组介绍文字集中在 `src/content/group.js`，成员或规则调整时只需改这一个文件。
+
+## 模型设置与议题快照
+
+迁移 v20 的 `topic_model_configs` 按议题保存冻结配置，`meta.discussion_model_settings` 保存有效版本、待校验版本和白名单元数据；表的外键级联清理，快照另绑定议题公开标识。配置校验只在隔离执行器空闲时运行，校验任务绑定版本与租约。完整规则见 [模型设置](discussion-model-settings.md)。

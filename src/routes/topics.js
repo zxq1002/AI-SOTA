@@ -22,7 +22,7 @@ const PRIVATE_MSG = '报告已上架，私密访问';
  * @param {object} d 依赖：app.js 中的工具函数与状态
  */
 export function createTopicRoutes(d) {
-  const { config, store, topics, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, assetVer, ctx, notFound, log } = d;
+  const { config, store, topics, discussionModels, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, assetVer, ctx, notFound, log } = d;
 
   const submitLimiter = createRateLimiter({ max: 5, windowMs: 60 * 60 * 1000 });
   const verifyLimiter = createRateLimiter({ max: 20 });
@@ -555,6 +555,13 @@ export function createTopicRoutes(d) {
         const status = {
           at: new Date().toISOString(), version: String(b.version || '').slice(0, 40), host: String(b.host || '').slice(0, 80),
           state: String(b.state || '').slice(0, 40), message: String(b.message || '').slice(0, 500),
+          modelConfig: b.modelConfig?.protocol === 1 ? {
+            protocol: 1,
+            hostModel: String(b.modelConfig.hostModel || '').slice(0, 80),
+            hostEffort: String(b.modelConfig.hostEffort || '').slice(0, 20),
+            actualHostModel: String(b.modelConfig.actualHostModel || '').slice(0, 80),
+            active: String(b.modelConfig.active || '').slice(0, 80),
+          } : null,
           preflight: b.preflight && typeof b.preflight === 'object' ? b.preflight : null, agents: b.agents && typeof b.agents === 'object' ? b.agents : null,
           activity: b.activity && typeof b.activity === 'object' ? {
             topic: String(b.activity.topic || '').slice(0, 40), stage: String(b.activity.stage || '').slice(0, 40),
@@ -582,11 +589,22 @@ export function createTopicRoutes(d) {
         return { ok: true };
       });
 
+      w.post('/internal/worker/model-config/claim', async (req) => ({ job: discussionModels.claim(req.body || {}) }));
+      w.post('/internal/worker/model-config/result', async (req) => discussionModels.finish(req.body || {}));
+      w.post('/internal/worker/topics/:id/model-config', async (req) => {
+        const t = topics.get(req.params.id);
+        if (!t) throw new UserError('议题不存在', 404);
+        return { config: discussionModels.recover(t, req.body?.config) };
+      });
       w.post('/internal/worker/claim', async (req) => {
+        if (discussionModels.info().needsRevalidation) throw new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
+        if (discussionModels.active().id !== 'default' && req.body?.modelConfigProtocol !== 1) {
+          throw new UserError('当前模型配置需要新版执行器', 409);
+        }
         const res = topics.claim();
         if (!res) return { topic: null };
         if (res.fresh) notify(res.topic, mail.startedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) }));
-        return { topic: brief(res.topic), fresh: res.fresh };
+        return { topic: { ...brief(res.topic), modelConfig: res.modelConfig || null }, fresh: res.fresh };
       });
 
       w.get('/internal/worker/topics/:id', async (req) => {

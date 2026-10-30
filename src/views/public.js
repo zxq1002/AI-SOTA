@@ -518,8 +518,23 @@ function ruleList(r) {
   return r.fold ? html`<details class="rule-fold"><summary>${r.fold}</summary>${rules}</details>` : rules;
 }
 
-export function aboutPage({ counts, isAdmin, assetVer }) {
-  const g = GROUP;
+export function aboutPage({ counts, isAdmin, assetVer, modelConfig = null, modelNames = {} }) {
+  const efforts = { low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' };
+  const changed = GROUP.members.some((m) => {
+    const row = modelConfig?.rows.find((r) => r.id === m.id);
+    return row && (row.model !== m.modelId || efforts[row.effort] !== m.effort);
+  });
+  const g = modelConfig ? { ...GROUP,
+    ...(changed ? { motto: GROUP.configured.motto, intro: GROUP.configured.intro } : {}),
+    points: GROUP.points.map((p, i) => changed && i === 0 ? { ...p, ...GROUP.configured.point } : p),
+    members: GROUP.members.map((m) => {
+      const row = modelConfig.rows.find((r) => r.id === m.id);
+      const known = GROUP.members.find((member) => member.modelId === row?.model);
+      return row ? { ...m, model: modelNames[m.id] || known?.model || row.model, effort: efforts[row.effort] || row.effort,
+        ...(changed && m.id === 'advisor' ? { desc: GROUP.configured.advisorDesc } : {}),
+      } : m;
+    }), footnote: '席位与提供方固定；模型和思考强度按已校验配置执行，每个议题开始时冻结版本，不自动换席或降级。',
+  } : GROUP;
   const body = html`
 <section class="about-hero">
   <div class="wrap">

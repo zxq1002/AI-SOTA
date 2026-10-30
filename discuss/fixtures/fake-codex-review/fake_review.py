@@ -18,7 +18,7 @@ import os
 import sys
 
 REQUIRED = ("--workdir", "--final", "--diff", "--request")
-OPTIONAL = ("--base", "--sources", "--original")
+OPTIONAL = ("--base", "--sources", "--original", "--model", "--effort")
 
 
 def emit(obj):
@@ -39,10 +39,10 @@ def main(argv):
         print("codex-review: 参数或材料错误", file=sys.stderr)
         return 3
     for k, v in args.items():
-        if k != "--workdir" and (not os.path.isabs(v) or not os.path.isfile(v) or os.path.islink(v)):
+        if k not in ("--workdir", "--model", "--effort") and (not os.path.isabs(v) or not os.path.isfile(v) or os.path.islink(v)):
             print(f"codex-review: 材料不可用 {k}", file=sys.stderr)
             return 3
-    print("codex-review: v1 model=gpt-test effort=high sandbox=read-only", file=sys.stderr)
+    print(f"codex-review: v1 model={args.get('--model', 'gpt-test')} effort={args.get('--effort', 'high')} sandbox=read-only", file=sys.stderr)
     emit({"type": "thread.started", "thread_id": "thread-test"})
     emit({"type": "turn.started"})
     if mode == "quota":

@@ -407,6 +407,14 @@ export const MIGRATIONS = [
   CREATE UNIQUE INDEX idx_versions_staged ON versions(report_id) WHERE staged = 1;
   ALTER TABLE topics ADD COLUMN source_state TEXT;
   `,
+  // v20：每个议题首次开始时冻结模型配置；删除议题时一并清理，防止编号复用串题。
+  `
+  CREATE TABLE topic_model_configs (
+    topic_id INTEGER PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
+    public_id TEXT NOT NULL,
+    snapshot TEXT NOT NULL
+  );
+  `,
 ];
 
 export function openDb(path) {
