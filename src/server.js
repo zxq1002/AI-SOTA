@@ -16,6 +16,8 @@ const { store } = app;
 
 const rerendered = store.rerenderStale();
 if (rerendered) app.log.info(`已按新渲染规则重渲染 ${rerendered} 个版本`);
+const dated = store.fillMissingDocDates();
+if (dated) app.log.info(`已为 ${dated} 个版本补上文档日期`);
 if (!config.adminPassword && !db.getMeta('admin_password_hash')) app.log.warn('未配置 ADMIN_PASSWORD，后台无法登录');
 if (config.sessionSecretEphemeral) app.log.warn('未配置 SESSION_SECRET，重启后需要重新登录');
 if (!config.smtp.host) app.log.info('未配置 SMTP_HOST，议题申请入口关闭');

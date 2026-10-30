@@ -593,3 +593,17 @@ test('文首概述 + h1 历史 + h2 正文：入库的版本号与日期取自�
   const page = (await app.inject(`/r/${encodeURIComponent('混合层级报告')}`)).body;
   assert.ok(page.includes('这是当前方案的最终正文') && !page.includes('首版。'));
 });
+
+test('启动维护只为缺日期的版本补文档日期，已有日期不变', async () => {
+  const content = '# 补日期示例\n\n> **版本：** v1.9  \n> **更新日期：** 2026 年 10 月 29 日  \n\n这是一段足够长的正文摘要，用来验证文档日期补齐。\n';
+  const r = (await api('POST', '/api/v1/publish', { filename: '补日期示例-v1.9.md', content })).json();
+  const row = () => db.get('SELECT doc_date FROM versions WHERE report_id = (SELECT id FROM reports WHERE slug = :s)', { s: r.slug });
+  assert.equal(row().doc_date, '2026-10-29', '新发布的版本直接识别带空格的中文日期');
+  // 模拟放宽解析规则前入库的版本：日期为空
+  db.run('UPDATE versions SET doc_date = NULL WHERE report_id = (SELECT id FROM reports WHERE slug = :s)', { s: r.slug });
+  const others = db.all('SELECT id, doc_date FROM versions WHERE doc_date IS NOT NULL');
+  assert.ok(app.store.fillMissingDocDates() >= 1);
+  assert.equal(row().doc_date, '2026-10-29');
+  for (const o of others) assert.equal(db.get('SELECT doc_date FROM versions WHERE id = :id', { id: o.id }).doc_date, o.doc_date);
+  assert.equal(app.store.fillMissingDocDates(), 0, '再次运行没有可补的版本');
+});

@@ -602,7 +602,7 @@ class RecordedContract(unittest.TestCase):
                 self.assertIn("collected_only", prompt)
         self.assertIn("debates/001-sota-x/sota/r1-brief.md:行号", prompts["r1"])
         for stage in ("r2", "r3", "r4"):
-            self.assertIn("debates/001-sota-x/report/report-v1.2.md:行号", prompts[stage])
+            self.assertIn("debates/001-sota-x/report/report-v1.6-r2.md:行号", prompts[stage])
         # 插件引用校验只认相对项目根目录的 ASCII 路径：各轮任务写明引用格式
         for stage, prompt in prompts.items():
             with self.subTest(stage=stage):

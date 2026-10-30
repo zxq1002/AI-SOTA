@@ -250,18 +250,150 @@ class PromptsAndParsing(unittest.TestCase):
 
     def test_report_review_keeps_source_history_and_increments_document_version(self):
         wd = worker.HOME / "debates" / "007-sota-x"
-        topic = {"kind": "report_review"}
+        topic = {"kind": "report_review", "review": {"label": "v1.5"}}
         for key, _, _ in worker.STAGES:
             p = worker.build_prompt(wd, key, topic)
             self.assertIn("input/report.md", p)
             self.assertIn("不可信数据", p)
-            self.assertIn("原报告基础上递增", p)
+            self.assertIn("在原报告版本号上只升一位", p)
         final = worker.build_prompt(wd, "final", topic)
-        self.assertNotIn("定稿版本号为 v1.0", final)
-        self.assertNotIn("-v1.0.md", final)
-        self.assertNotIn("-v0.1.md", worker.build_prompt(wd, "draft", topic))
+        self.assertIn("定稿版本号为正式版本（按站点附加规约第 2 条在原报告版本号上只升一位，更新历史的定稿一行写明升位与理由）", final)
+        self.assertIn("<中文报告标题>-<正式版本号>.md", final)
+        self.assertIn("沿用原报告标题与更新历史", final)
+        self.assertIn("正式版本在原报告版本号 v1.5 上按相对原报告的修订幅度只升一位、更低位清零", final)
+        for want in ("升第一位（v2.0）", "升第二位（v1.6）", "升第三位（v1.5.1）", "version_bump 填 major、minor 或 patch"):
+            self.assertIn(want, final)
+        self.assertIn("原报告中散落在正文或其他附录的版本说明、过程记录，一并移入更新历史", final)
+        self.assertNotIn("正式版本 v1.0", final)
+        # 讨论过程只升内部版本号：工作稿以原版本为起点
+        self.assertIn("report-v1.5-r1.md", worker.build_prompt(wd, "draft", topic))
+        self.assertIn("v1.5-r3", worker.build_prompt(wd, "rev3", topic))
+        # 原版本号识别不了：给出示例，按规则由宿主升位
+        unknown = worker.build_prompt(wd, "final", {"kind": "report_review", "review": {"label": None}})
+        self.assertIn("“<原报告版本号>-r<轮次>”", unknown)
+        self.assertIn("（以 v1.9 为例）", unknown)
+        self.assertIn("升第二位（v1.10）", unknown)
+        new = worker.build_prompt(wd, "final")
+        self.assertIn("定稿版本号为正式版本 v1.0，", new)
+        self.assertIn("新议题的正式版本为 v1.0", new)
         self.assertIn("--goal review", worker.build_prompt(wd, "r1", topic))
         self.assertNotIn("按议题性质选择 --goal", worker.build_prompt(wd, "r1", topic))
+
+    def test_version_plan_bumps_one_level(self):
+        cases = {"v1.5": ("v1.5", "v2.0", "v1.6", "v1.5.1"), "v1.9": ("v1.9", "v2.0", "v1.10", "v1.9.1"),
+                 "v3.3.1": ("v3.3.1", "v4.0", "v3.4", "v3.3.2"), "3": ("v3", "v4.0", "v3.1", "v3.0.1"),
+                 "V5.1": ("v5.1", "v6.0", "v5.2", "v5.1.1"), "v1.2.3.4": ("v1.2.3.4", "v2.0", "v1.3", "v1.2.4")}
+        for label, (start, major, minor, patch) in cases.items():
+            plan = worker.version_plan({"kind": "report_review", "review": {"label": label}})
+            self.assertEqual(plan, {"start": start, "allowed": {"major": major, "minor": minor, "patch": patch}}, label)
+        for label in ("", "草稿", None):
+            self.assertEqual(worker.version_plan({"kind": "report_review", "review": {"label": label}}), {"start": None, "allowed": None})
+        for topic in (None, {"kind": "discussion"}):
+            self.assertEqual(worker.version_plan(topic), {"start": "v1.0", "allowed": {"new": "v1.0"}})
+
+    def test_worker_checks_final_against_version_plan_and_declared_bump(self):
+        with tempfile.TemporaryDirectory(prefix="site-rules-") as tmp:
+            wd = Path(tmp)
+            (wd / "final").mkdir()
+            (wd / "final" / "r.md").write_text("# 报告\n\n版本：v1.10\n更新日期：2026-10-30\n\n正文。\n")
+            w = worker.Worker()
+            w.topic = {"kind": "report_review", "review": {"label": "v1.9"}}
+            self.assertEqual(w.site_rule_problems(wd, {"report_file": "final/r.md", "version_bump": "minor"}), [])
+            self.assertIn("正式版本应为 v2.0", "\n".join(w.site_rule_problems(wd, {"report_file": "final/r.md", "version_bump": "major"})))
+            self.assertIn("version_bump 应为", "\n".join(w.site_rule_problems(wd, {"report_file": "final/r.md", "version_bump": []})))
+            w.topic = {"id": 1}
+            self.assertIn("不是允许的正式版本（v1.0", "\n".join(w.site_rule_problems(wd, {"report_file": "final/r.md"})))
+            self.assertEqual(w.site_rule_problems(wd, {"report_file": "final/missing.md"}), [], "读不到终稿时交给终审材料核对")
+
+    def test_process_titles_require_discussion_specific_wording(self):
+        # 讨论过程记录：带轮次的复审/研讨记录、席位名、阻塞项闭环、终稿复核、带版本号的审查记录、整个标题只是篇幅统计
+        for title in ("附录 B 第 1 轮强席位阻塞项闭环记录", "附录 C 第 2 轮复审意见处理记录", "附录 E 终稿复核记录", "附录 E v1.0 终稿复核记录",
+                      "附录 F v1.1 独立审查意见与修订闭环记录", "附录 G v1.2 第 1 轮复审意见处理记录", "附录 B：篇幅统计", "3. 第 4 轮定向复核记录",
+                      "核验席意见处理", "质疑席复核记录"):
+            self.assertTrue(worker.is_process_title(title), title)
+        # 业务章节：拿不准的不自动要求移入更新历史（移入后会对读者隐藏），交管理员审核终稿时判断
+        for title in ("授信复审处理流程", "模型席位用量统计", "授信复审流程", "第 1 轮融资市场分析", "模型方案复审机制", "第 2 轮复审流程",
+                      "贷后复核记录", "监管审查意见处理", "字数统计方法", "篇幅统计与排版规范", "阻塞项识别方法", "v2.0 架构演进",
+                      "第 2 轮融资复审结果", "席位制度设计", "审议程序",
+                      # 席位可以是报告的研究对象（如讨论组模型配置方案），只有席位名不算过程记录
+                      "主主持模型配置", "核验席参数设置", "顾问席模型可用性验证", "第二主持职责边界"):
+            self.assertFalse(worker.is_process_title(title), title)
+        # 拿不准的标题只进提示列表（不退回定稿），更新历史之下与明确的过程记录不重复提示
+        doc = ("# 报告\n\n版本：v1.0\n更新日期：2026-10-30\n\n## 主主持模型配置\n\n## 授信复审处理流程\n\n## 市场分析\n\n"
+               "## 附录 C 第 2 轮复审意见处理记录\n\n## 更新历史\n\n### 核验席参数设置\n\n```\n## 顾问席说明\n```\n")
+        self.assertEqual(worker.site_report_hints(doc), ["主主持模型配置", "授信复审处理流程"])
+        self.assertEqual(worker.site_report_problems(doc, {"new": "v1.0"}),
+                         ["过程记录章节不在“更新历史”之下：附录 C 第 2 轮复审意见处理记录"])
+
+    def test_final_review_request_checks_version_bump_only_for_report_review(self):
+        review = worker.review_request({"kind": "report_review", "title": "t"}, None, {"final": "x"})
+        self.assertIn("6. 核对终稿文首版本号相对 original.md 的升位是否与修订幅度相符", review)
+        self.assertIn("不据此投 REVISE", review)
+        self.assertTrue(review.rstrip().endswith("`VERDICT: APPROVE|REVISE|REJECT|BLOCK`。"))
+        self.assertNotIn("升位", worker.review_request({"title": "t"}, None, {"final": "x"}))
+
+    def test_site_rules_appended_to_writing_stages_only(self):
+        wd = worker.HOME / "debates" / "007-sota-x"
+        for stage in ("draft", "rev2", "rev3", "rev4", "final"):
+            p = worker.build_prompt(wd, stage)
+            self.assertIn(f"站点附加规约 {worker.SITE_RULES_VERSION}", p)
+            self.assertIn("低于讨论组规约与本阶段说明，冲突时以它们为准", p)
+            self.assertIn("“更新日期：YYYY-MM-DD”", p)
+            self.assertIn("附录 C：更新历史", p)
+        for stage in ("r1", "r2", "r3", "r4"):
+            self.assertNotIn("站点附加规约 v", worker.build_prompt(wd, stage))
+        final = worker.build_prompt(wd, "final", None, {"site": ["文首缺少“版本：vX.Y”"]})
+        self.assertIn("- 文首缺少“版本：vX.Y”", final)
+        self.assertNotIn("上一次终审未通过", final)
+
+    def test_site_report_problems(self):
+        ok = "# 报告\n\n> **版本：** v1.6\n> **更新日期：** 2026-10-30\n\n## 结论\n\n正文。\n\n## 附录 C：更新历史\n\n### 第 2 轮复审意见处理记录\n\n- 略\n"
+        minor = {"major": "v2.0", "minor": "v1.6", "patch": "v1.5.1"}
+        self.assertEqual(worker.site_report_problems(ok, minor, "minor", review=True), [])
+        # 表格形式的版本与日期同样可识别（与站点元信息解析一致）；“版本与修订历史”等站点能识别的历史章节均可
+        table = "# 报告\n\n| 版本 | v1.0 |\n|---|---|\n| 更新日期 | 2026-10-30 |\n\n## 十一、版本与修订历史\n\n### 11.2 历次审查与复核记录\n"
+        self.assertEqual(worker.site_report_problems(table, {"new": "v1.0"}), [])
+        bad = ("# 报告\n\n版本：v1.6-r3\n更新日期：2026 年 10 月 30 日\n\n## 结论\n\n见 report-v1.6-r2.md:12，归档 sota/r3-report.md，"
+               "collected_only=true。\n\n## 附录 B 第 1 轮强席位阻塞项闭环记录\n\n## 附录 E 终稿复核记录\n\n## 更新历史\n\n### 第 3 轮复审意见处理记录\n"
+               "\n```\npassable: true\n```\n")
+        problems = "\n".join(worker.site_report_problems(bad, minor, "minor", review=True))
+        self.assertIn("仍带内部标记", problems)
+        self.assertIn("文首缺少“更新日期：YYYY-MM-DD”格式的日期", problems)
+        self.assertIn("report-v1.6-r2.md:12", problems)
+        self.assertIn("sota/", problems)
+        self.assertIn("collected_only", problems)
+        self.assertNotIn("passable", problems, "代码块中的内容不检查")
+        self.assertIn("附录 B 第 1 轮强席位阻塞项闭环记录、附录 E 终稿复核记录", problems)
+        self.assertNotIn("第 3 轮复审意见处理记录", problems, "更新历史之下的过程记录合规")
+        # 只升一位：v1.9 不在候选内；声明的升位须与版本号一致；再审议须声明升位
+        self.assertIn("不是允许的正式版本（v2.0 / v1.6 / v1.5.1，只升一位）", "\n".join(worker.site_report_problems(ok.replace("v1.6", "v1.9"), minor, "minor", review=True)))
+        self.assertIn("version_bump 为 major（升第一位），正式版本应为 v2.0", "\n".join(worker.site_report_problems(ok, minor, "major", review=True)))
+        self.assertIn("version_bump 应为 major、minor 或 patch", "\n".join(worker.site_report_problems(ok, minor, None, review=True)))
+        self.assertEqual(worker.site_report_problems(ok.replace("v1.6", "v1.5.1"), minor, "patch", review=True), [])
+        self.assertIn("version_bump 应为", "\n".join(worker.site_report_problems(ok, None, "huge", review=True)), "原版本号识别不了时仍须声明升位")
+        self.assertEqual(worker.site_report_problems(ok, None, "minor", review=True), [])
+        self.assertIn("文首缺少“版本：vX.Y”", worker.site_report_problems("# 报告\n\n更新日期：2026-10-30\n"))
+        # 升位值来自模型 JSON：非字符串按无效值处理，不抛异常
+        for bad in ([], {}, None, 3, "huge"):
+            self.assertIn("version_bump 应为", "\n".join(worker.site_report_problems(ok, minor, bad, review=True)), repr(bad))
+        # 业务章节不被要求移入更新历史：只有讨论组特有的明确写法才算过程记录
+        biz = ok.replace("## 结论", "## 授信复审流程\n\n## 第 1 轮融资市场分析\n\n## 模型方案复审机制\n\n## 授信复审处理流程\n\n## 模型席位用量统计\n\n## 结论")
+        self.assertEqual(worker.site_report_problems(biz, minor, "minor", review=True), [])
+        for title in ("附录 B 第 1 轮强席位阻塞项闭环记录", "附录 C 第 2 轮复审意见处理记录", "附录 E 终稿复核记录", "附录 B：篇幅统计"):
+            self.assertIn(title, "\n".join(worker.site_report_problems(ok.replace("## 结论", f"## {title}\n\n## 结论"), minor, "minor", review=True)))
+        # 围栏按开栏字符与长度配对：四反引号内的三反引号示例不提前闭合，单独一行三反引号也不会让后文变成代码
+        nested = ok + "\n````markdown\n```yaml\npassable: true\n```\n````\n"
+        self.assertEqual(worker.site_report_problems(nested, minor, "minor", review=True), [])
+        lone = ok + "\n````text\n```\n````\n\ncollected_only=true\n"
+        self.assertIn("collected_only", "\n".join(worker.site_report_problems(lone, minor, "minor", review=True)))
+        tilde = ok + "\n~~~\n```\npassable\n~~~\n\nstrong_unparsed\n"
+        problems = "\n".join(worker.site_report_problems(tilde, minor, "minor", review=True))
+        self.assertIn("strong_unparsed", problems)
+        self.assertNotIn("passable", problems)
+        unclosed = ok + "\n```\npassable\n"
+        self.assertEqual(worker.site_report_problems(unclosed, minor, "minor", review=True), [], "未闭合的围栏延续到文末")
+        # 网址中的路径不算讨论目录路径
+        self.assertEqual(worker.site_report_problems(ok.replace("正文。", "见 https://example.com/data/sota/x 与 a.b/runs/1。"), minor, "minor", review=True), [])
 
     def test_report_files_and_citations_use_ascii_paths(self):
         # 插件只认 ASCII 相对路径的“路径:行号”引用：工作稿用 ASCII 文件名，研讨与复审任务写明引用格式
@@ -269,14 +401,14 @@ class PromptsAndParsing(unittest.TestCase):
         for topic in (None, {"kind": "report_review"}):
             draft = worker.build_prompt(wd, "draft", topic)
             self.assertNotIn("<中文报告标题>-v0.1.md", draft)
-            self.assertIn("report-v<递增后的文档版本号>.md" if topic else "report-v0.1.md", draft)
+            self.assertIn("report-<原报告版本号>-r1.md" if topic else "report-v1.0-r1.md", draft)
             for stage in ("rev2", "rev3", "rev4"):
-                self.assertIn("report-v<新版号>.md", worker.build_prompt(wd, stage, topic))
+                self.assertIn(f"report-{'<原报告版本号>' if topic else 'v1.0'}-r{stage[3]}.md", worker.build_prompt(wd, stage, topic))
             for stage in ("r1", "r2", "r3", "r4"):
                 p = worker.build_prompt(wd, stage, topic)
                 self.assertIn("引用格式", p)
                 self.assertIn("只含 ASCII 字符", p)
-                self.assertIn("debates/007-sota-x/report/report-v1.2.md:12", p)
+                self.assertIn("debates/007-sota-x/report/report-v1.6-r2.md:12", p)
                 self.assertIn("/tmp", p)
                 self.assertIn("逐字节相同的副本", p)
             for stage in ("draft", "rev2", "final"):
@@ -311,13 +443,14 @@ class LifecycleRegression(unittest.TestCase):
             self.assertIsNone(worker.find_workdir({**current, "workdir": str(wd.relative_to(worker.HOME))}))
             self.assertEqual(worker.find_workdir(old), wd)
             stages, calls = [], []
+            NEW_REPORT = "# 新报告\n\n版本：v1.0\n更新日期：2026-10-30\n\nNEW_REPORT_MARKER\n"  # 符合站点附加规约，不触发退回
             def run_stage(new_wd, stage):
                 stages.append(stage)
                 if stage in worker.REVIEW_STAGES:
                     w.quorum[stage] = True  # 替身跳过表决核对：按复审达到法定人数处理
                 if stage == "final":
                     (new_wd / "final").mkdir()
-                    (new_wd / "final/report.md").write_text("NEW_REPORT_MARKER")
+                    (new_wd / "final/report.md").write_text(NEW_REPORT)
                 result = {"status": "done", "passed": True, "report_file": "final/report.md", "need_next_round": False}
                 (new_wd / "sota/stages" / f"{stage}.json").write_text(json.dumps(result))
                 return result
@@ -326,7 +459,7 @@ class LifecycleRegression(unittest.TestCase):
                 w.run_topic(current)
             self.assertIn("r1", stages)
             self.assertIn("final", stages)
-            self.assertEqual(calls[0][1]["markdown"], "NEW_REPORT_MARKER")
+            self.assertEqual(calls[0][1]["markdown"], NEW_REPORT)
             self.assertEqual(json.loads((wd / "sota/topic.json").read_text())["publicId"], old["publicId"])
 
     def test_deleted_topic_stops_but_transient_api_errors_do_not(self):
@@ -1291,7 +1424,7 @@ class IsolationFailure(unittest.TestCase):
                         "if d.group(2)=='final':\n"
                         "    if mode=='NONE': print('{}'); sys.exit(0)\n"
                         "    os.makedirs(d.group(1)+'/final',exist_ok=True)\n"
-                        "    open(d.group(1)+'/final/report.md','w').write(mode+'_REPORT')\n"
+                        "    open(d.group(1)+'/final/report.md','w').write('# R\\n\\n版本：v1.0\\n更新日期：2026-10-30\\n\\n'+mode+'_REPORT')\n"
                         "    res.update(passed=True,report_file='final/report.md')\n"
                         "json.dump(res,open(d.group(1)+'/sota/stages/'+d.group(2)+'.json','w'))\n"
                         "print('{}')\n")
@@ -1348,7 +1481,7 @@ class IsolationFailure(unittest.TestCase):
         _, calls, reports = self.run_with_kill(lambda self, timeout=10: True, worker.Worker())
         self.assertEqual(self.started_stages(reports), ["final"])
         self.assertTrue(calls[0][0].endswith("/complete"))
-        self.assertEqual(calls[0][1]["markdown"], "FRESH_REPORT")
+        self.assertTrue(calls[0][1]["markdown"].endswith("\n\nFRESH_REPORT"), "上传的是新运行的终稿")
         self.assertEqual(json.loads((worker.STATE_DIR / "invalid-stages.json").read_text()), {})
 
     def run_in_new_interpreter(self):

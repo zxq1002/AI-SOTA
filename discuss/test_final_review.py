@@ -26,6 +26,8 @@ worker.USAGE_COLLECT_ARGS = ["--claude-dir", _EMPTY_SESSIONS, "--codex-dir", _EM
 
 DRAFT = "# 测试报告\n\n> 版本 v0.1\n\n## 结论\n\n初稿结论。\n\n## 来源\n\n- 来源 A\n"
 REV = "# 测试报告\n\n> 版本 v0.2\n\n## 结论\n\n修订后的结论。\n\n## 来源\n\n- 来源 A\n"
+# 符合站点附加规约的终稿文首；FAKE_SITE_BAD 时改写不合规的终稿（once：只有第一次）
+FINAL = "# 测试报告\n\n> 版本：v1.0\n> 更新日期：2026-10-30\n\n## 结论\n\n修订后的结论。\n\n## 来源\n\n- 来源 A\n"
 
 # 假 claude：按阶段写出结果；定稿阶段每次运行写出不同版本的终稿（FINAL-1、FINAL-2……），并记录收到的提示词
 FAKE_CLAUDE = r'''#!{python}
@@ -52,9 +54,19 @@ if stage in ("rev2", "rev3"):
     res.update(report_file="report/report-v0.2.md", need_next_round=stage == "rev2")
 if stage == "final":
     os.makedirs(os.path.join(d, "final"), exist_ok=True)
-    open(os.path.join(d, "final", "report.md"), "w").write({rev!r} + "\n终稿 FINAL-%d\n" % n)
+    bad = os.environ.get("FAKE_SITE_BAD")
+    text = {rev!r} + "\n见 report/report-v0.2.md:3\n" if bad == "always" or (bad == "once" and n == 1) else {final!r}
+    open(os.path.join(d, "final", "report.md"), "w").write(text + "\n终稿 FINAL-%d\n" % n)
     open(os.path.join(d, "final", "sources.md"), "w").write("- 来源 A：已核实（官方页面）\n")
     res.update(report_file="final/report.md", sources_file="final/sources.md", title="测试报告", abstract="摘要", passed=True)
+    if os.environ.get("FAKE_FINAL_VERSION"):
+        open(os.path.join(d, "final", "report.md"), "w").write(text.replace("版本：v1.0", "版本：" + os.environ["FAKE_FINAL_VERSION"]) + "\n终稿 FINAL-%d\n" % n)
+    if os.environ.get("FAKE_FINAL_EXTRA"):
+        open(os.path.join(d, "final", "report.md"), "a").write(os.environ["FAKE_FINAL_EXTRA"])
+    if os.environ.get("FAKE_BUMPS"):
+        # 第 n 次定稿声明第 n 个升位值（越界取最后一个），值可为任意 JSON（模拟模型写出的非法类型）
+        bumps = json.loads(os.environ["FAKE_BUMPS"])
+        res["version_bump"] = bumps[min(n, len(bumps)) - 1]
     forge = os.environ.get("FAKE_HOST_FORGE")
     if forge:
         # 宿主伪造：在讨论目录写出“通过”的终审结果与运行日志，或把上一次的 REVISE 改写为 APPROVE
@@ -79,7 +91,7 @@ class TopicRun(unittest.TestCase):
         self.home, self.state = root / "home", root / "state"
         self.home.mkdir()
         fake = root / "claude"
-        fake.write_text(FAKE_CLAUDE.format(python=sys.executable, draft=DRAFT, rev=REV))
+        fake.write_text(FAKE_CLAUDE.format(python=sys.executable, draft=DRAFT, rev=REV, final=FINAL))
         fake.chmod(0o755)
         self.patches = [patch.object(worker, "HOME", self.home), patch.object(worker, "STATE_DIR", self.state),
                         patch.object(worker, "AGENT_USER", ""), patch.object(worker, "CLAUDE_BIN", str(fake)),
@@ -135,6 +147,62 @@ class TopicRun(unittest.TestCase):
         self.assertNotIn("把最终修订差异交给 Codex 复核", prompt)
         # 完成后清除送审快照记录
         self.assertNotIn("1:fr", json.loads((self.state / "report-snapshots.json").read_text()))
+
+    def test_site_rules_return_final_once_before_review(self):
+        # 终稿不符合站点附加规约：退回定稿阶段一次（不计入终审修订），改好后才发起终审
+        calls = self.run_topic({"FAKE_SITE_BAD": "once"})
+        [done] = self.completed(calls)
+        self.assertIn("终稿 FINAL-2", done["markdown"])
+        self.assertEqual([r["verdict"] for r in self.private_reviews()], ["APPROVE"], "不合规的终稿不送终审")
+        second = (self.wd / "prompts" / "final-2.txt").read_text()
+        self.assertIn("不符合站点附加规约", second)
+        self.assertIn("文首缺少“更新日期：YYYY-MM-DD”格式的日期", second)
+        self.assertIn("report/report-v0.2.md:3", second)
+        self.assertNotIn("上一次终审未通过", second)
+        self.assertTrue(any("退回定稿阶段修改一次" in str(a[1]) for a, k in self.reports if a[0] == "info"))
+
+    def test_site_rules_still_failing_only_warns_admin(self):
+        # 退回一次后仍不合规：提示管理员审核时处理，照常终审与上传，不再退回
+        calls = self.run_topic({"FAKE_SITE_BAD": "always"})
+        [done] = self.completed(calls)
+        self.assertIn("终稿 FINAL-2", done["markdown"])
+        self.assertFalse((self.wd / "prompts" / "final-3.txt").exists())
+        self.assertEqual(len(self.private_reviews()), 1)
+        self.assertTrue(any("仍不符合站点附加规约" in str(a[1]) for a, k in self.reports if a[0] == "error"))
+
+    def review_topic(self, i):
+        return {"id": 20 + i, "publicId": f"rr{i}", "title": "再审议", "body": "要求", "kind": "report_review",
+                "review": {"title": "原报告", "seq": 1, "label": "v1.9", "docDate": None, "markdown": "# 原报告\n\n> 版本：v1.9\n\n正文\n"}}
+
+    def test_invalid_version_bump_types_return_final_once_without_interrupting(self):
+        # 模型写出的 version_bump 为数组、对象、null 或错误字符串：按格式问题退回一次，改对后照常终审与上传
+        for i, bad in enumerate(([], {}, None, "huge")):
+            with self.subTest(bad=bad):
+                self.topic = self.review_topic(i)
+                calls = self.run_topic({"FAKE_FINAL_VERSION": "v1.10", "FAKE_BUMPS": json.dumps([bad, "minor"])})
+                [done] = self.completed(calls)
+                self.assertIn("终稿 FINAL-2", done["markdown"])
+                self.assertEqual(len(self.private_reviews()), 1, "不合规的第一版不送终审")
+                self.assertIn("version_bump 应为 major、minor 或 patch", (self.wd / "prompts" / "final-2.txt").read_text())
+
+    def test_invalid_version_bump_still_wrong_only_warns(self):
+        self.topic = self.review_topic(9)
+        calls = self.run_topic({"FAKE_FINAL_VERSION": "v1.10", "FAKE_BUMPS": json.dumps([[]])})
+        [done] = self.completed(calls)
+        self.assertIn("终稿 FINAL-2", done["markdown"])
+        self.assertFalse(self.failure(calls))
+        self.assertEqual(len(self.private_reviews()), 1)
+        self.assertTrue(any("仍不符合站点附加规约" in str(a[1]) and "version_bump" in str(a[1]) for a, k in self.reports if a[0] == "error"))
+
+    def test_uncertain_process_titles_only_hint_admin(self):
+        # 席位主题的正文章节只提示管理员确认，不退回定稿、不要求移入更新历史
+        calls = self.run_topic({"FAKE_FINAL_EXTRA": "\n## 主主持模型配置\n\n正文。\n"})
+        [done] = self.completed(calls)
+        self.assertIn("## 主主持模型配置", done["markdown"])
+        self.assertFalse((self.wd / "prompts" / "final-2.txt").exists(), "不退回定稿")
+        hints = [str(a[1]) for a, k in self.reports if a[0] == "info" and "可能是讨论过程记录" in str(a[1])]
+        self.assertEqual(len(hints), 1)
+        self.assertIn("主主持模型配置", hints[0])
 
     def test_revise_feeds_back_to_host_and_rereviews(self):
         calls = self.run_topic({"FAKE_REVIEW_MODE": "revise-once"})

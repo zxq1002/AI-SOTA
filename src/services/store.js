@@ -1347,6 +1347,16 @@ export function createStore(db, { localConfig = {} } = {}) {
     return rows.length;
   }
 
+  // 只补空的文档日期：日期解析规则放宽后（如带空格的中文日期），已存版本按原文重新识别一次；已有日期与正文不变
+  function fillMissingDocDates() {
+    let filled = 0;
+    for (const row of db.all('SELECT id, content FROM versions WHERE doc_date IS NULL')) {
+      const date = extractMeta(row.content).docDate;
+      if (date) filled += Number(db.run('UPDATE versions SET doc_date = :date WHERE id = :id AND doc_date IS NULL', { date, id: row.id }).changes);
+    }
+    return filled;
+  }
+
   function purgeExpiredDrafts(days) {
     const cutoff = new Date(Date.now() - days * 86400000).toISOString();
     return Number(db.run('DELETE FROM drafts WHERE updated_at < :cutoff', { cutoff }).changes);
@@ -1390,7 +1400,7 @@ export function createStore(db, { localConfig = {} } = {}) {
     createDraft, getDraft, listDrafts, updateDraftContent, deleteDraft, commitDraft,
     rescanAll, applyRescan, autoTagReports,
     listTokens, createToken, deleteToken, verifyToken,
-    rerenderStale, historyRules, historyOptions, saveHistoryRules, setReportHistory, historyOverview,
+    rerenderStale, fillMissingDocDates, historyRules, historyOptions, saveHistoryRules, setReportHistory, historyOverview,
     purgeExpiredDrafts, backup, deleteBackup, pruneBackups, backupStatus, backupIfDue, backupPolicy, saveBackupPolicy, listBackupFiles,
     listCategories, saveCategory, deleteCategory,
     listGroups, getGroup, groupMembers, groupCandidates, saveGroup, deleteGroup, setReportGroup, reorderGroup, setGroupPrimary, pickPrimary,
