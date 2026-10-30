@@ -309,13 +309,21 @@ class PromptsAndParsing(unittest.TestCase):
         # 讨论过程记录：带轮次的复审/研讨记录、席位名、阻塞项闭环、终稿复核、带版本号的审查记录、整个标题只是篇幅统计
         for title in ("附录 B 第 1 轮强席位阻塞项闭环记录", "附录 C 第 2 轮复审意见处理记录", "附录 E 终稿复核记录", "附录 E v1.0 终稿复核记录",
                       "附录 F v1.1 独立审查意见与修订闭环记录", "附录 G v1.2 第 1 轮复审意见处理记录", "附录 B：篇幅统计", "3. 第 4 轮定向复核记录",
-                      "核验席意见处理"):
+                      "核验席意见处理", "质疑席复核记录"):
             self.assertTrue(worker.is_process_title(title), title)
         # 业务章节：拿不准的不自动要求移入更新历史（移入后会对读者隐藏），交管理员审核终稿时判断
         for title in ("授信复审处理流程", "模型席位用量统计", "授信复审流程", "第 1 轮融资市场分析", "模型方案复审机制", "第 2 轮复审流程",
                       "贷后复核记录", "监管审查意见处理", "字数统计方法", "篇幅统计与排版规范", "阻塞项识别方法", "v2.0 架构演进",
-                      "第 2 轮融资复审结果", "席位制度设计", "审议程序"):
+                      "第 2 轮融资复审结果", "席位制度设计", "审议程序",
+                      # 席位可以是报告的研究对象（如讨论组模型配置方案），只有席位名不算过程记录
+                      "主主持模型配置", "核验席参数设置", "顾问席模型可用性验证", "第二主持职责边界"):
             self.assertFalse(worker.is_process_title(title), title)
+        # 拿不准的标题只进提示列表（不退回定稿），更新历史之下与明确的过程记录不重复提示
+        doc = ("# 报告\n\n版本：v1.0\n更新日期：2026-10-30\n\n## 主主持模型配置\n\n## 授信复审处理流程\n\n## 市场分析\n\n"
+               "## 附录 C 第 2 轮复审意见处理记录\n\n## 更新历史\n\n### 核验席参数设置\n\n```\n## 顾问席说明\n```\n")
+        self.assertEqual(worker.site_report_hints(doc), ["主主持模型配置", "授信复审处理流程"])
+        self.assertEqual(worker.site_report_problems(doc, {"new": "v1.0"}),
+                         ["过程记录章节不在“更新历史”之下：附录 C 第 2 轮复审意见处理记录"])
 
     def test_final_review_request_checks_version_bump_only_for_report_review(self):
         review = worker.review_request({"kind": "report_review", "title": "t"}, None, {"final": "x"})

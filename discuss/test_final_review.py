@@ -61,6 +61,8 @@ if stage == "final":
     res.update(report_file="final/report.md", sources_file="final/sources.md", title="测试报告", abstract="摘要", passed=True)
     if os.environ.get("FAKE_FINAL_VERSION"):
         open(os.path.join(d, "final", "report.md"), "w").write(text.replace("版本：v1.0", "版本：" + os.environ["FAKE_FINAL_VERSION"]) + "\n终稿 FINAL-%d\n" % n)
+    if os.environ.get("FAKE_FINAL_EXTRA"):
+        open(os.path.join(d, "final", "report.md"), "a").write(os.environ["FAKE_FINAL_EXTRA"])
     if os.environ.get("FAKE_BUMPS"):
         # 第 n 次定稿声明第 n 个升位值（越界取最后一个），值可为任意 JSON（模拟模型写出的非法类型）
         bumps = json.loads(os.environ["FAKE_BUMPS"])
@@ -191,6 +193,16 @@ class TopicRun(unittest.TestCase):
         self.assertFalse(self.failure(calls))
         self.assertEqual(len(self.private_reviews()), 1)
         self.assertTrue(any("仍不符合站点附加规约" in str(a[1]) and "version_bump" in str(a[1]) for a, k in self.reports if a[0] == "error"))
+
+    def test_uncertain_process_titles_only_hint_admin(self):
+        # 席位主题的正文章节只提示管理员确认，不退回定稿、不要求移入更新历史
+        calls = self.run_topic({"FAKE_FINAL_EXTRA": "\n## 主主持模型配置\n\n正文。\n"})
+        [done] = self.completed(calls)
+        self.assertIn("## 主主持模型配置", done["markdown"])
+        self.assertFalse((self.wd / "prompts" / "final-2.txt").exists(), "不退回定稿")
+        hints = [str(a[1]) for a, k in self.reports if a[0] == "info" and "可能是讨论过程记录" in str(a[1])]
+        self.assertEqual(len(hints), 1)
+        self.assertIn("主主持模型配置", hints[0])
 
     def test_revise_feeds_back_to_host_and_rereviews(self):
         calls = self.run_topic({"FAKE_REVIEW_MODE": "revise-once"})

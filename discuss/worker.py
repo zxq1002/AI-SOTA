@@ -2129,16 +2129,21 @@ _DATE_HEAD = (re.compile(r"^\|\s*(?:\*\*)?更新日期(?:\*\*)?\s*\|\s*(?:\*\*)?
 _FILE_LINE = re.compile(r"(?<![\w/.-])[\w.\-/]*[\w-]\.md:\d+")
 _WORK_PATH = re.compile(r"(?<![\w./-])(?:debates|sota|runs|council-r\d|review-r\d|review-final|final-review)/")
 _FIELD_NAMES = re.compile(r"\b(?:collected_only|passable|strong_objections|strong_unparsed|degraded_seats|not_passable_reasons|seat_verdicts|blocking_open|need_next_round)\b")
-# 讨论过程记录的标题：只认讨论组特有的明确写法——带轮次的复审/研讨记录、席位名、阻塞项闭环、终稿复核、
-# 带版本号的审查记录，或整个标题只是“篇幅统计”。“授信复审处理流程”“模型席位用量统计”等业务章节不算；
-# 拿不准的标题不要求移入更新历史（移入后会对读者隐藏），交给管理员审核终稿时判断
+# 讨论过程记录的标题：只认讨论组特有的明确记录结构——带轮次的复审/研讨记录、席位名后接意见处理或记录、
+# 阻塞项闭环、终稿复核、带版本号的审查记录，或整个标题只是“篇幅统计”。“授信复审处理流程”“主主持模型配置”
+# 等业务章节不算。拿不准的标题不要求移入更新历史（移入后会对读者隐藏），只提示管理员审核终稿时确认
+_SEAT_NAMES = r"(?:强席位|核验席|质疑席|顾问席|主主持|第二主持)"
 _PROCESS_TITLE = re.compile(
     r"第\s*[一二三四五六1-6]\s*轮\s*(?:复审|研讨|审议|定向复核)\S*?(?:记录|意见处理|闭环)"
-    r"|强席位|核验席|质疑席|顾问席|主主持|第二主持"
+    r"|" + _SEAT_NAMES + r"\S*?(?:意见处理|阻塞项|处理记录|闭环记录|复核记录)"
     r"|阻塞项(?:闭环|处理)"
     r"|(?:终稿|定稿)复核"
     r"|v\d+(?:\.\d+)+\s*(?:第\s*\S\s*轮)?\s*(?:复审|审议|终审|独立审查|定向复核)")
 _LENGTH_TITLE = re.compile(r"(?:篇幅|字数)统计(?:\s*[（(][^）)]*[）)])?")
+
+
+# 可能是过程记录、但不能确定的标题：只提示管理员，不要求修改
+_MAYBE_PROCESS = re.compile(_SEAT_NAMES + r"|(?=.*(?:复审|研讨|审议|终稿|阻塞项|定向复核|审查意见))(?=.*(?:记录|处理|闭环|统计))")
 
 
 def is_process_title(title):
@@ -2183,6 +2188,29 @@ def _blank_fenced_code(lines):
     return out
 
 
+def _titles_outside_history(body):
+    """不在“更新历史”章节之下的标题（body 已置空围栏代码块）"""
+    stack, out = [], []  # stack：当前所在的“更新历史”章节层级
+    for line in body:
+        h = re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", line)
+        if not h:
+            continue
+        level, title = len(h.group(1)), re.sub(r"[*_`]", "", h.group(2)).strip()
+        while stack and level <= stack[-1]:
+            stack.pop()
+        if is_history_title(title):
+            stack.append(level)
+        elif not stack:
+            out.append(title[:40])
+    return out
+
+
+def site_report_hints(text):
+    """可能是过程记录、但不能确定的章节标题（不在更新历史之下）：只提示管理员审核时确认，不退回定稿"""
+    titles = _titles_outside_history(_blank_fenced_code(text.splitlines()))
+    return [t for t in titles if _MAYBE_PROCESS.search(t) and not is_process_title(t)][:5]
+
+
 def site_report_problems(text, allowed=None, bump=None, review=False):
     """终稿是否符合站点附加规约：返回问题列表（面向宿主的中文说明，最多 8 条）。
     allowed 为 version_plan 的候选正式版本；bump 为阶段结果声明的升位；review 表示报告再审议（须声明升位）"""
@@ -2212,19 +2240,7 @@ def site_report_problems(text, allowed=None, bump=None, review=False):
         hits = sorted({x.group(0) for x in pattern.finditer(plain)})
         if hits:
             problems.append(f"出现{label}：{'、'.join(hits[:3])}{' 等' if len(hits) > 3 else ''}（改为文字或章节号）")
-    stack = []  # 当前所在的“更新历史”章节层级
-    outside = []
-    for line in body:
-        h = re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", line)
-        if not h:
-            continue
-        level, title = len(h.group(1)), re.sub(r"[*_`]", "", h.group(2)).strip()
-        while stack and level <= stack[-1]:
-            stack.pop()
-        if is_history_title(title):
-            stack.append(level)
-        elif not stack and is_process_title(title):
-            outside.append(title[:40])
+    outside = [t for t in _titles_outside_history(body) if is_process_title(t)]
     if outside:
         problems.append(f"过程记录章节不在“更新历史”之下：{'、'.join(outside[:3])}{' 等' if len(outside) > 3 else ''}")
     return problems[:8]
@@ -3023,7 +3039,7 @@ class Worker:
     def run_final(self, wd):
         """定稿与终审：宿主写出待审终稿 → 执行器发起终审；终审要求修改时交宿主改稿后重新复核，超过上限则中断"""
         self.final_feedback, self.final_review_ok = None, None
-        revisions, site_returned = 0, False
+        revisions, site_returned, hinted = 0, False, None
         while True:
             result = self.run_stage(wd, "final")
             problems = self.site_rule_problems(wd, result)
@@ -3036,6 +3052,11 @@ class Worker:
                 continue
             if problems:
                 self.report("error", "终稿修改后仍不符合站点附加规约，请审核终稿时处理：" + "；".join(problems)[:1200],
+                            stage="final", internal=True)
+            hints = self.site_rule_hints(wd, result)
+            if hints and hints != hinted:
+                hinted = hints
+                self.report("info", "以下章节可能是讨论过程记录，请审核终稿时确认是否应移入更新历史（不影响终审）：" + "、".join(hints),
                             stage="final", internal=True)
             review = self.final_review(wd, result)
             if review["passed"]:
@@ -3062,6 +3083,12 @@ class Worker:
             return []
         review = bool(self.topic and self.topic.get("kind") == "report_review")
         return site_report_problems(text, version_plan(self.topic)["allowed"], result.get("version_bump"), review)
+
+    def site_rule_hints(self, wd, result):
+        try:
+            return site_report_hints(safe_read(wd, *split_rel(result.get("report_file"))))
+        except (OSError, UnsafePath, TypeError, ValueError):
+            return []
 
     def wait_review_env(self, wd, reason, reported):
         """终审入口缺失或拒绝启动：环境问题，暂停并定时复查（与额度检查的环境暂停一致）；返回本次已上报的原因"""
