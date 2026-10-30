@@ -265,3 +265,32 @@ test('关于页视频介绍：点击才加载、带封面与文字稿，引用�
     assert.ok(readFileSync(new URL(`../public/${p.slice('/static/'.length)}`, import.meta.url)).length > 1000, p);
   }
 });
+
+test('设置页分区按账号安全、通知、订阅、模型、备份、运行信息排列，备份每页 10 份', async () => {
+  const { settingsPage } = await import('../src/views/admin.js');
+  const files = Array.from({ length: 23 }, (_, i) => ({ name: `site-${String(i).padStart(2, '0')}.db`, mtime: Date.UTC(2026, 9, 30) - i * 3600_000, size: 1024 }));
+  const page = (backupPage) => String(settingsPage({
+    csrf: 'c', adminUser: 'admin', backupPage,
+    backup: { files, totalSize: 23 * 1024, disk: null, last: files[0].mtime, next: Date.now() + 1, policy: { enabled: true, intervalHours: 24, keepCount: 0, keepDays: 0, maxMB: 0 } },
+    notify: { settings: { push: { enabled: false, channel: 'wechat' }, mail: { enabled: false, to: '' } }, pushAvailable: false, mailAvailable: false },
+    subscriptions: { open: false, available: false, dailyMax: 1, verifyMax: 1, sent24h: 0, verify24h: 0 },
+    info: { version: '1', node: 'v', dbPath: 'x', dbSize: '1', publicUrl: '', startedAt: new Date().toISOString(), backupDir: '/b' },
+    security: { totp: false, sessions: [], currentHash: '', allowList: [], idleHours: 1, maxDays: 1 },
+  }));
+  const first = page(undefined);
+  const order = ['id="account"', 'id="security"', 'id="notify"', 'id="subscriptions"', 'id="backup"', 'id="runtime"'].map((s) => first.indexOf(s));
+  assert.ok(order.every((v, i) => v > 0 && (i === 0 || v > order[i - 1])), `分区顺序：${order}`);
+  assert.match(first, /<nav class="settings-toc"[\s\S]*href="#account">账号与登录安全[\s\S]*href="#backup">数据备份/);
+  const rows = (s) => (s.match(/<code class="inline">site-\d+\.db<\/code>/g) || []).length;
+  assert.equal(rows(first), 10);
+  assert.match(first, /site-00\.db<\/code> <span class="badge ok">最新/);
+  assert.match(first, /第 1 \/ 3 页（共 23 份）/);
+  assert.doesNotMatch(first, /上一页/);
+  const second = page('2');
+  assert.equal(rows(second), 10);
+  assert.doesNotMatch(second, /badge ok">最新/);
+  assert.match(second, /backups\/site-10\.db\/delete/, '非首份可删除');
+  assert.match(second, /href="\/admin\/settings\?backupPage=1#backup">上一页[\s\S]*backupPage=3#backup">下一页/);
+  assert.equal(rows(page('99')), 3, '页码越界取最后一页');
+  assert.equal(rows(page('abc')), 10);
+});

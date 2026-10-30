@@ -1182,6 +1182,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
           allowList: config.adminAllowedIps, idleHours: config.sessionIdleHours, maxDays: config.sessionMaxDays,
         },
         info: { version: PKG.version, node: process.version, dbPath: config.dbPath, dbSize, publicUrl: config.publicUrl, startedAt, backupDir: config.backupDir },
+        backupPage: req.query?.backupPage,
         ...ctx(req, reply),
       }));
     });
@@ -1200,7 +1201,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       const n = store.deleteAllSessions(req.admin.sid);
       store.audit(actor(req), 'password.change', req.ip, { revokedSessions: n });
       setFlash(reply, 'ok', `密码已修改，其他 ${n} 个会话已退出`);
-      return redirectBack(reply, '/admin/settings');
+      return redirectBack(reply, '/admin/settings#account');
     });
 
     admin.post('/admin/settings/backup', async (req, reply) => {
