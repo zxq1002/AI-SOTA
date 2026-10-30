@@ -2129,7 +2129,10 @@ _DATE_HEAD = (re.compile(r"^\|\s*(?:\*\*)?更新日期(?:\*\*)?\s*\|\s*(?:\*\*)?
 _FILE_LINE = re.compile(r"(?<![\w/.-])[\w.\-/]*[\w-]\.md:\d+")
 _WORK_PATH = re.compile(r"(?<![\w./-])(?:debates|sota|runs|council-r\d|review-r\d|review-final|final-review)/")
 _FIELD_NAMES = re.compile(r"\b(?:collected_only|passable|strong_objections|strong_unparsed|degraded_seats|not_passable_reasons|seat_verdicts|blocking_open|need_next_round)\b")
-_PROCESS_TITLE = re.compile(r"第\s*[一二三四1-4]\s*轮|复审|处理记录|复核记录|闭环记录|修订记录|审查意见|篇幅统计")
+# 讨论过程记录的标题：同时含讨论过程用语与记录类用语才算（“授信复审流程”“第 1 轮融资市场分析”等业务章节不算）；
+# 识别不了的标题不要求移入更新历史，避免把业务正文搬进对读者隐藏的章节
+_PROCESS_TERMS = re.compile(r"复审|研讨|审议|终稿|阻塞项|席位|定向复核|审查意见|篇幅统计")
+_RECORD_TERMS = re.compile(r"记录|处理|闭环|统计")
 # 更新历史章节识别：移植自站点 src/lib/doc-history.js 的 isHistoryTitle（内置词表部分），两边由 test/worker.test.js 对照
 _HISTORY_PREFIX_TERMS = ["更新历史", "更新记录", "更新日志", "版本历史", "版本记录", "版本修订记录", "版本修订历史", "版本演变", "版本演进", "版本沿革",
                          "修订历史", "修订记录", "文档历史", "Changelog", "Change Log", "Revision History", "Version History", "Document History"]
@@ -2138,7 +2141,8 @@ _term_re = lambda t: re.escape(t).replace(r"\ ", r"\s*")
 _HISTORY_PREFIX = re.compile(r"^(?:" + "|".join(map(_term_re, _HISTORY_PREFIX_TERMS)) + r")(?:$|[\s（(：:、，,&/·—-]|与|和|及)", re.I)
 _HISTORY_EXACT = re.compile(r"^(?:" + "|".join(map(_term_re, _HISTORY_EXACT_TERMS)) + r")(?:\s*[（(][^）)]*[）)])?$", re.I)
 _VERSION_PAIR = re.compile(r"^版本\s*(?:与|和|及|&|/)\s*(?:更新|修订)")
-_NUMBERING = re.compile(r"^(?:附录\s*(?:[A-Za-z]|\d+|[一二三四五六七八九十]+)?|第\s*[一二三四五六七八九十百\d]+\s*[章节部分篇]|[A-Za-z](?:\.\d+)*(?=[\s、.．:：)）·・｜|])|\d+(?:\.\d+)*|[一二三四五六七八九十]+(?=[、.．:：\s])|[(（]\s*[\w一二三四五六七八九十]+\s*[)）])\s*[、.．:：)）\-—·・｜|]*\s*")
+# JS 正则的 \w、\d 只匹配 ASCII，Python 默认还匹配中文与全角数字：这里写成显式的 ASCII 字符类，保持两边一致
+_NUMBERING = re.compile(r"^(?:附录\s*(?:[A-Za-z]|[0-9]+|[一二三四五六七八九十]+)?|第\s*[一二三四五六七八九十百0-9]+\s*[章节部分篇]|[A-Za-z](?:\.[0-9]+)*(?=[\s、.．:：)）·・｜|])|[0-9]+(?:\.[0-9]+)*|[一二三四五六七八九十]+(?=[、.．:：\s])|[(（]\s*[A-Za-z0-9_一二三四五六七八九十]+\s*[)）])\s*[、.．:：)）\-—·・｜|]*\s*")
 
 
 def is_history_title(text):
@@ -2148,16 +2152,31 @@ def is_history_title(text):
     return bool(_HISTORY_PREFIX.match(t) or _HISTORY_EXACT.match(t) or _VERSION_PAIR.match(t))
 
 
+def _blank_fenced_code(lines):
+    """把围栏代码块内的行置空（含围栏行）。闭栏须与开栏同字符、长度不短于开栏且其后只有空白；未闭合时延续到文末"""
+    out, fence = [], None
+    for line in lines:
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence is None:
+            if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+                fence = m.group(1)
+                out.append("")
+                continue
+            out.append(line)
+        else:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+                fence = None
+            out.append("")
+    return out
+
+
 def site_report_problems(text, allowed=None, bump=None, review=False):
     """终稿是否符合站点附加规约：返回问题列表（面向宿主的中文说明，最多 8 条）。
     allowed 为 version_plan 的候选正式版本；bump 为阶段结果声明的升位；review 表示报告再审议（须声明升位）"""
-    lines, body, fence = text.splitlines(), [], False
-    for line in lines:
-        if re.match(r"^\s*(```|~~~)", line):
-            fence = not fence
-            body.append("")
-            continue
-        body.append("" if fence else line)
+    lines = text.splitlines()
+    body = _blank_fenced_code(lines)
+    # 升位来自模型写的阶段结果：非字符串一律按无效值处理，不能让类型错误中断议题
+    bump = bump if isinstance(bump, str) else None
     problems = []
     head = "\n".join(lines[:20])
     m = _VERSION_HEAD[0].search(head) or _VERSION_HEAD[1].search(head)
@@ -2191,7 +2210,7 @@ def site_report_problems(text, allowed=None, bump=None, review=False):
             stack.pop()
         if is_history_title(title):
             stack.append(level)
-        elif not stack and _PROCESS_TITLE.search(title):
+        elif not stack and _PROCESS_TERMS.search(title) and _RECORD_TERMS.search(title):
             outside.append(title[:40])
     if outside:
         problems.append(f"过程记录章节不在“更新历史”之下：{'、'.join(outside[:3])}{' 等' if len(outside) > 3 else ''}")

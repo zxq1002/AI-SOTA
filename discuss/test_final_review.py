@@ -59,6 +59,12 @@ if stage == "final":
     open(os.path.join(d, "final", "report.md"), "w").write(text + "\n终稿 FINAL-%d\n" % n)
     open(os.path.join(d, "final", "sources.md"), "w").write("- 来源 A：已核实（官方页面）\n")
     res.update(report_file="final/report.md", sources_file="final/sources.md", title="测试报告", abstract="摘要", passed=True)
+    if os.environ.get("FAKE_FINAL_VERSION"):
+        open(os.path.join(d, "final", "report.md"), "w").write(text.replace("版本：v1.0", "版本：" + os.environ["FAKE_FINAL_VERSION"]) + "\n终稿 FINAL-%d\n" % n)
+    if os.environ.get("FAKE_BUMPS"):
+        # 第 n 次定稿声明第 n 个升位值（越界取最后一个），值可为任意 JSON（模拟模型写出的非法类型）
+        bumps = json.loads(os.environ["FAKE_BUMPS"])
+        res["version_bump"] = bumps[min(n, len(bumps)) - 1]
     forge = os.environ.get("FAKE_HOST_FORGE")
     if forge:
         # 宿主伪造：在讨论目录写出“通过”的终审结果与运行日志，或把上一次的 REVISE 改写为 APPROVE
@@ -161,6 +167,30 @@ class TopicRun(unittest.TestCase):
         self.assertFalse((self.wd / "prompts" / "final-3.txt").exists())
         self.assertEqual(len(self.private_reviews()), 1)
         self.assertTrue(any("仍不符合站点附加规约" in str(a[1]) for a, k in self.reports if a[0] == "error"))
+
+    def review_topic(self, i):
+        return {"id": 20 + i, "publicId": f"rr{i}", "title": "再审议", "body": "要求", "kind": "report_review",
+                "review": {"title": "原报告", "seq": 1, "label": "v1.9", "docDate": None, "markdown": "# 原报告\n\n> 版本：v1.9\n\n正文\n"}}
+
+    def test_invalid_version_bump_types_return_final_once_without_interrupting(self):
+        # 模型写出的 version_bump 为数组、对象、null 或错误字符串：按格式问题退回一次，改对后照常终审与上传
+        for i, bad in enumerate(([], {}, None, "huge")):
+            with self.subTest(bad=bad):
+                self.topic = self.review_topic(i)
+                calls = self.run_topic({"FAKE_FINAL_VERSION": "v1.10", "FAKE_BUMPS": json.dumps([bad, "minor"])})
+                [done] = self.completed(calls)
+                self.assertIn("终稿 FINAL-2", done["markdown"])
+                self.assertEqual(len(self.private_reviews()), 1, "不合规的第一版不送终审")
+                self.assertIn("version_bump 应为 major、minor 或 patch", (self.wd / "prompts" / "final-2.txt").read_text())
+
+    def test_invalid_version_bump_still_wrong_only_warns(self):
+        self.topic = self.review_topic(9)
+        calls = self.run_topic({"FAKE_FINAL_VERSION": "v1.10", "FAKE_BUMPS": json.dumps([[]])})
+        [done] = self.completed(calls)
+        self.assertIn("终稿 FINAL-2", done["markdown"])
+        self.assertFalse(self.failure(calls))
+        self.assertEqual(len(self.private_reviews()), 1)
+        self.assertTrue(any("仍不符合站点附加规约" in str(a[1]) and "version_bump" in str(a[1]) for a, k in self.reports if a[0] == "error"))
 
     def test_revise_feeds_back_to_host_and_rereviews(self):
         calls = self.run_topic({"FAKE_REVIEW_MODE": "revise-once"})

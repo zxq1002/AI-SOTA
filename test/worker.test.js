@@ -33,6 +33,27 @@ test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装
   assert.equal(r.status, 0, r.stderr);
 });
 
+// 执行器按站点附加规约核对终稿时移植了站点 isHistoryTitle 的内置词表部分：两边判定必须一致，否则核对通过的过程记录仍会向读者显示
+test('执行器的更新历史标题识别与站点内置规则一致', { skip: !hasPython && '未安装 python3' }, async () => {
+  const { isHistoryTitle } = await import('../src/lib/doc-history.js');
+  const titles = ['附录 C：更新历史', '9. 版本演变与审查记录（Revision History & Council Notes）', 'Changelog', 'Revision History', '版本与更新历史',
+    'A.5 版本记录', '一、修订记录', '变更记录', '变更记录（v1.0–v2.1）', '版本', '第 9 章 更新记录', '附录：版本历史', '十一、版本与修订历史',
+    '附录 A · 版本修订记录与审查处置', '十、 更新历史', '更新历史', '**更新历史**', '（一）更新历史', '(2) 修订记录',
+    '附录 A：讨论、审议与版本记录', '6. 版本、供应链与审计', '变更记录与审计', '更新日志采集链路', '版本管理', '历史版本兼容策略', 'History of SRE',
+    'B.4 第 4 轮定向复核意见（v1.3 → v1.4）', '附录', '附录 B 第 1 轮强席位阻塞项闭环记录', '附录 E 终稿复核记录', '11.2 历次审查与复核记录', '附录 B：篇幅统计',
+    // JS 的 \w、\d 只含 ASCII：中文括号前缀与全角数字编号不剥离，Python 一侧须同样判定
+    '（附录）更新历史', '(补充) 更新历史', '１. 更新历史', '第１章 更新记录'];
+  const r = spawnSync(pythonBin, ['-c', `
+import json, sys
+sys.path.insert(0, 'discuss')
+import worker
+print(json.dumps([worker.is_history_title(t) for t in json.load(sys.stdin)]))
+`], { cwd: ROOT, input: JSON.stringify(titles), encoding: 'utf8', env: { ...process.env, DISCUSS_HOME: process.env.DISCUSS_HOME || tmp } });
+  assert.equal(r.status, 0, r.stderr);
+  const py = JSON.parse(r.stdout);
+  titles.forEach((t, i) => assert.equal(py[i], isHistoryTitle(t), t));
+});
+
 // 与讨论组项目的接口兼容：契约样本始终运行；设置 DISCUSSION_GROUP_DIR（部署时自动设置）时另对真实脚本运行
 test('执行器与讨论组项目的接口兼容（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
   const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_discussion_compat.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'compat-state') } });

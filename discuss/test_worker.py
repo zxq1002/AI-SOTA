@@ -300,6 +300,7 @@ class PromptsAndParsing(unittest.TestCase):
             w.topic = {"kind": "report_review", "review": {"label": "v1.9"}}
             self.assertEqual(w.site_rule_problems(wd, {"report_file": "final/r.md", "version_bump": "minor"}), [])
             self.assertIn("正式版本应为 v2.0", "\n".join(w.site_rule_problems(wd, {"report_file": "final/r.md", "version_bump": "major"})))
+            self.assertIn("version_bump 应为", "\n".join(w.site_rule_problems(wd, {"report_file": "final/r.md", "version_bump": []})))
             w.topic = {"id": 1}
             self.assertIn("不是允许的正式版本（v1.0", "\n".join(w.site_rule_problems(wd, {"report_file": "final/r.md"})))
             self.assertEqual(w.site_rule_problems(wd, {"report_file": "final/missing.md"}), [], "读不到终稿时交给终审材料核对")
@@ -352,6 +353,25 @@ class PromptsAndParsing(unittest.TestCase):
         self.assertIn("version_bump 应为", "\n".join(worker.site_report_problems(ok, None, "huge", review=True)), "原版本号识别不了时仍须声明升位")
         self.assertEqual(worker.site_report_problems(ok, None, "minor", review=True), [])
         self.assertIn("文首缺少“版本：vX.Y”", worker.site_report_problems("# 报告\n\n更新日期：2026-10-30\n"))
+        # 升位值来自模型 JSON：非字符串按无效值处理，不抛异常
+        for bad in ([], {}, None, 3, "huge"):
+            self.assertIn("version_bump 应为", "\n".join(worker.site_report_problems(ok, minor, bad, review=True)), repr(bad))
+        # 业务章节不因“复审”“第 1 轮”被要求移入更新历史；讨论过程用语与记录类用语同时出现才算过程记录
+        biz = ok.replace("## 结论", "## 授信复审流程\n\n## 第 1 轮融资市场分析\n\n## 模型方案复审机制\n\n## 结论")
+        self.assertEqual(worker.site_report_problems(biz, minor, "minor", review=True), [])
+        for title in ("附录 B 第 1 轮强席位阻塞项闭环记录", "附录 C 第 2 轮复审意见处理记录", "附录 E 终稿复核记录", "附录 B：篇幅统计"):
+            self.assertIn(title, "\n".join(worker.site_report_problems(ok.replace("## 结论", f"## {title}\n\n## 结论"), minor, "minor", review=True)))
+        # 围栏按开栏字符与长度配对：四反引号内的三反引号示例不提前闭合，单独一行三反引号也不会让后文变成代码
+        nested = ok + "\n````markdown\n```yaml\npassable: true\n```\n````\n"
+        self.assertEqual(worker.site_report_problems(nested, minor, "minor", review=True), [])
+        lone = ok + "\n````text\n```\n````\n\ncollected_only=true\n"
+        self.assertIn("collected_only", "\n".join(worker.site_report_problems(lone, minor, "minor", review=True)))
+        tilde = ok + "\n~~~\n```\npassable\n~~~\n\nstrong_unparsed\n"
+        problems = "\n".join(worker.site_report_problems(tilde, minor, "minor", review=True))
+        self.assertIn("strong_unparsed", problems)
+        self.assertNotIn("passable", problems)
+        unclosed = ok + "\n```\npassable\n"
+        self.assertEqual(worker.site_report_problems(unclosed, minor, "minor", review=True), [], "未闭合的围栏延续到文末")
         # 网址中的路径不算讨论目录路径
         self.assertEqual(worker.site_report_problems(ok.replace("正文。", "见 https://example.com/data/sota/x 与 a.b/runs/1。"), minor, "minor", review=True), [])
 
