@@ -2129,10 +2129,23 @@ _DATE_HEAD = (re.compile(r"^\|\s*(?:\*\*)?更新日期(?:\*\*)?\s*\|\s*(?:\*\*)?
 _FILE_LINE = re.compile(r"(?<![\w/.-])[\w.\-/]*[\w-]\.md:\d+")
 _WORK_PATH = re.compile(r"(?<![\w./-])(?:debates|sota|runs|council-r\d|review-r\d|review-final|final-review)/")
 _FIELD_NAMES = re.compile(r"\b(?:collected_only|passable|strong_objections|strong_unparsed|degraded_seats|not_passable_reasons|seat_verdicts|blocking_open|need_next_round)\b")
-# 讨论过程记录的标题：同时含讨论过程用语与记录类用语才算（“授信复审流程”“第 1 轮融资市场分析”等业务章节不算）；
-# 识别不了的标题不要求移入更新历史，避免把业务正文搬进对读者隐藏的章节
-_PROCESS_TERMS = re.compile(r"复审|研讨|审议|终稿|阻塞项|席位|定向复核|审查意见|篇幅统计")
-_RECORD_TERMS = re.compile(r"记录|处理|闭环|统计")
+# 讨论过程记录的标题：只认讨论组特有的明确写法——带轮次的复审/研讨记录、席位名、阻塞项闭环、终稿复核、
+# 带版本号的审查记录，或整个标题只是“篇幅统计”。“授信复审处理流程”“模型席位用量统计”等业务章节不算；
+# 拿不准的标题不要求移入更新历史（移入后会对读者隐藏），交给管理员审核终稿时判断
+_PROCESS_TITLE = re.compile(
+    r"第\s*[一二三四五六1-6]\s*轮\s*(?:复审|研讨|审议|定向复核)\S*?(?:记录|意见处理|闭环)"
+    r"|强席位|核验席|质疑席|顾问席|主主持|第二主持"
+    r"|阻塞项(?:闭环|处理)"
+    r"|(?:终稿|定稿)复核"
+    r"|v\d+(?:\.\d+)+\s*(?:第\s*\S\s*轮)?\s*(?:复审|审议|终审|独立审查|定向复核)")
+_LENGTH_TITLE = re.compile(r"(?:篇幅|字数)统计(?:\s*[（(][^）)]*[）)])?")
+
+
+def is_process_title(title):
+    """是否为讨论过程记录的章节标题（见 _PROCESS_TITLE）"""
+    t = re.sub(r"[*_`#]", "", str(title or "")).strip()
+    bare = re.sub(r"[：:]\s*$", "", _NUMBERING.sub("", t, count=1).strip() or t).strip()
+    return bool(_PROCESS_TITLE.search(t) or _LENGTH_TITLE.fullmatch(bare))
 # 更新历史章节识别：移植自站点 src/lib/doc-history.js 的 isHistoryTitle（内置词表部分），两边由 test/worker.test.js 对照
 _HISTORY_PREFIX_TERMS = ["更新历史", "更新记录", "更新日志", "版本历史", "版本记录", "版本修订记录", "版本修订历史", "版本演变", "版本演进", "版本沿革",
                          "修订历史", "修订记录", "文档历史", "Changelog", "Change Log", "Revision History", "Version History", "Document History"]
@@ -2210,7 +2223,7 @@ def site_report_problems(text, allowed=None, bump=None, review=False):
             stack.pop()
         if is_history_title(title):
             stack.append(level)
-        elif not stack and _PROCESS_TERMS.search(title) and _RECORD_TERMS.search(title):
+        elif not stack and is_process_title(title):
             outside.append(title[:40])
     if outside:
         problems.append(f"过程记录章节不在“更新历史”之下：{'、'.join(outside[:3])}{' 等' if len(outside) > 3 else ''}")

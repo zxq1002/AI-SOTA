@@ -305,6 +305,18 @@ class PromptsAndParsing(unittest.TestCase):
             self.assertIn("不是允许的正式版本（v1.0", "\n".join(w.site_rule_problems(wd, {"report_file": "final/r.md"})))
             self.assertEqual(w.site_rule_problems(wd, {"report_file": "final/missing.md"}), [], "读不到终稿时交给终审材料核对")
 
+    def test_process_titles_require_discussion_specific_wording(self):
+        # 讨论过程记录：带轮次的复审/研讨记录、席位名、阻塞项闭环、终稿复核、带版本号的审查记录、整个标题只是篇幅统计
+        for title in ("附录 B 第 1 轮强席位阻塞项闭环记录", "附录 C 第 2 轮复审意见处理记录", "附录 E 终稿复核记录", "附录 E v1.0 终稿复核记录",
+                      "附录 F v1.1 独立审查意见与修订闭环记录", "附录 G v1.2 第 1 轮复审意见处理记录", "附录 B：篇幅统计", "3. 第 4 轮定向复核记录",
+                      "核验席意见处理"):
+            self.assertTrue(worker.is_process_title(title), title)
+        # 业务章节：拿不准的不自动要求移入更新历史（移入后会对读者隐藏），交管理员审核终稿时判断
+        for title in ("授信复审处理流程", "模型席位用量统计", "授信复审流程", "第 1 轮融资市场分析", "模型方案复审机制", "第 2 轮复审流程",
+                      "贷后复核记录", "监管审查意见处理", "字数统计方法", "篇幅统计与排版规范", "阻塞项识别方法", "v2.0 架构演进",
+                      "第 2 轮融资复审结果", "席位制度设计", "审议程序"):
+            self.assertFalse(worker.is_process_title(title), title)
+
     def test_final_review_request_checks_version_bump_only_for_report_review(self):
         review = worker.review_request({"kind": "report_review", "title": "t"}, None, {"final": "x"})
         self.assertIn("6. 核对终稿文首版本号相对 original.md 的升位是否与修订幅度相符", review)
@@ -356,8 +368,8 @@ class PromptsAndParsing(unittest.TestCase):
         # 升位值来自模型 JSON：非字符串按无效值处理，不抛异常
         for bad in ([], {}, None, 3, "huge"):
             self.assertIn("version_bump 应为", "\n".join(worker.site_report_problems(ok, minor, bad, review=True)), repr(bad))
-        # 业务章节不因“复审”“第 1 轮”被要求移入更新历史；讨论过程用语与记录类用语同时出现才算过程记录
-        biz = ok.replace("## 结论", "## 授信复审流程\n\n## 第 1 轮融资市场分析\n\n## 模型方案复审机制\n\n## 结论")
+        # 业务章节不被要求移入更新历史：只有讨论组特有的明确写法才算过程记录
+        biz = ok.replace("## 结论", "## 授信复审流程\n\n## 第 1 轮融资市场分析\n\n## 模型方案复审机制\n\n## 授信复审处理流程\n\n## 模型席位用量统计\n\n## 结论")
         self.assertEqual(worker.site_report_problems(biz, minor, "minor", review=True), [])
         for title in ("附录 B 第 1 轮强席位阻塞项闭环记录", "附录 C 第 2 轮复审意见处理记录", "附录 E 终稿复核记录", "附录 B：篇幅统计"):
             self.assertIn(title, "\n".join(worker.site_report_problems(ok.replace("## 结论", f"## {title}\n\n## 结论"), minor, "minor", review=True)))
