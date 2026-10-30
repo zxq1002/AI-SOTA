@@ -389,3 +389,10 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
   .model-settings-table input { min-width: 0; max-width: 100%; }
   .model-settings-table td { min-width: 0; overflow-wrap: anywhere; }
 }
+
+/* 设置页：分区目录、模型设置按钮行与备份分页 */
+.settings-toc { display: flex; flex-wrap: wrap; gap: 6px 8px; margin: 0 0 20px; }
+.settings-toc a { padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--ink-2); font-size: var(--fs-sm); text-decoration: none; }
+.settings-toc a:hover { border-color: var(--ink-2); color: var(--ink); }
+.panel[id] { scroll-margin-top: 16px; }
+.settings-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin-top: 12px; font-size: var(--fs-sm); color: var(--muted); }

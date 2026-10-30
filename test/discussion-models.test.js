@@ -281,3 +281,62 @@ test('v19 升级到 v20 保留旧议题并要求从归档恢复其模型快照',
     assert.equal(models.snapshot(old), null);
   } finally { db.close(); rmSync(dir, { recursive:true, force:true }); }
 });
+
+test('模型设置按钮同排，刷新排队时提示重新载入；未采集与 Antigravity 账号字段如实说明', () => {
+  const { db, models } = fixture();
+  try {
+    let block = String(discussionModelsBlock(models.info(), 'csrf'));
+    // 三个操作同在一个表单的按钮行里；恢复默认与刷新改用 formaction，并跳过字段校验。
+    assert.match(block, /<div class="form-actions model-actions">\s*<button class="btn primary" type="submit"[^>]*>保存并校验/);
+    assert.match(block, /formaction="\/admin\/settings\/discussion-models\/reset" formnovalidate/);
+    assert.match(block, /formaction="\/admin\/settings\/discussion-models\/refresh" formnovalidate\s*>刷新目录与账号信息/);
+    assert.doesNotMatch(block, /更新显示/);
+    assert.match(block, /尚未采集：点击「刷新目录与账号信息」/);
+    assert.doesNotMatch(block, /<dl>/, '尚未采集时不逐家列出“未获取”');
+    models.refresh('a');
+    block = String(discussionModelsBlock(models.info(), 'csrf'));
+    assert.match(block, /disabled\s*>已请求刷新/);
+    assert.match(block, /<a href="\/admin\/settings#discussion-models">重新载入本页<\/a>/);
+    models.finish({ ...models.claim({ protocol: 1 }), inventory: { providers: {
+      claude: { status: 'ok', account: 'a@example.com' }, agy: { status: 'ok', models: [] },
+    } } });
+    block = String(discussionModelsBlock(models.info(), 'csrf'));
+    assert.match(block, /<dt>Antigravity<\/dt><dd>账号：CLI 不提供；认证：CLI 未报告认证方式；套餐\/计费：CLI 不提供/);
+    assert.doesNotMatch(block, /未启用 Cloud ADC/, '认证方式为空不能推断未启用 Cloud ADC');
+    assert.match(block, /<dt>Claude<\/dt><dd>账号：a@example.com；认证：未知；套餐\/计费：未获取/);
+    assert.doesNotMatch(block, /重新载入本页/);
+  } finally { db.close(); }
+});
+
+test('恢复默认与整张表单一起提交时忽略表单中的模型值', () => {
+  const { db, models, online } = fixture();
+  try {
+    online();
+    activate(models, { skeptic_model: 'gpt-6-sol', skeptic_effort: 'medium' });
+    // 按钮在同一表单内，提交时带上当前填写（甚至不合规）的模型值；恢复默认不得采用它们。
+    const config = models.save(input(models, { skeptic_model: 'not valid!', advisor_effort: 'bogus' }), 'admin', { reset: true });
+    assert.deepEqual(config.rows, MODEL_ROWS.map(({ id, provider, model, effort }) => ({ id, provider, model, effort })));
+  } finally { db.close(); }
+});
+
+test('Antigravity 首次查询失败或认证方式未知时不断言 Cloud ADC 未启用', () => {
+  const { db, models } = fixture();
+  try {
+    // 首次采集即失败：认证为空、标为过期且没有成功时间
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 1 }), inventory: { providers: { agy: { status: 'unknown', models: [] } } } });
+    const saved = models.info().inventory.providers.agy;
+    assert.equal(saved.auth, ''); assert.equal(saved.stale, true); assert.equal(saved.at, null);
+    let block = String(discussionModelsBlock(models.info(), 'csrf'));
+    assert.match(block, /<dt>Antigravity<\/dt><dd>账号：CLI 不提供；认证：CLI 未报告认证方式；/);
+    assert.match(block, /最近成功采集：无记录/);
+    assert.doesNotMatch(block, /未启用 Cloud ADC/);
+    // 采集器明确报告 Cloud ADC 时才显示认证方式、计费方式与项目
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 1 }), inventory: { providers: { agy: {
+      status: 'ok', auth: 'Google Cloud ADC', plan: 'API 用量计费', project: 'demo-project', models: [],
+    } } } });
+    block = String(discussionModelsBlock(models.info(), 'csrf'));
+    assert.match(block, /认证：Google Cloud ADC；套餐\/计费：API 用量计费；Cloud 项目：demo-project/);
+  } finally { db.close(); }
+});

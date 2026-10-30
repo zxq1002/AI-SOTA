@@ -830,11 +830,20 @@ function subscribersPanel(report, { list, stats }, csrf) {
 const mb = (n) => `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 2 : 1)} MB`;
 const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
-export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, info, security, adminUser = '', ...rest }) {
+const BACKUP_PAGE_SIZE = 10;
+
+export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, info, security, adminUser = '', backupPage = 1, ...rest }) {
+  // 备份按时间倒序，每页 10 份；页码越界时取最后一页。
+  const backupPages = Math.max(1, Math.ceil(backup.files.length / BACKUP_PAGE_SIZE));
+  const backupCurrent = Math.min(Math.max(1, Math.trunc(Number(backupPage)) || 1), backupPages);
+  const backupRows = { page: backupCurrent, pages: backupPages, offset: (backupCurrent - 1) * BACKUP_PAGE_SIZE,
+    items: backup.files.slice((backupCurrent - 1) * BACKUP_PAGE_SIZE, backupCurrent * BACKUP_PAGE_SIZE) };
   const body = html`
   <div class="page-head"><div><h1>设置</h1></div></div>
-  ${discussionModelsBlock(discussionModels, csrf)}
-  <form class="panel" method="post" action="/admin/settings/password">
+  <nav class="settings-toc" aria-label="设置分区">
+    <a href="#account">账号与登录安全</a><a href="#notify">通知</a>${subscriptions ? html`<a href="#subscriptions">报告订阅</a>` : ''}${discussionModels ? html`<a href="#discussion-models">讨论组模型</a>` : ''}<a href="#backup">数据备份</a><a href="#runtime">运行信息</a>
+  </nav>
+  <form class="panel" id="account" method="post" action="/admin/settings/password">
     ${csrfField(csrf)}
     <h2>修改管理员密码</h2>
     <p class="desc">管理员用户名：<b>${adminUser}</b>（由部署配置 <code class="inline">ADMIN_USER</code> 指定）。修改密码后其他设备上的登录会失效。新密码保存在数据库中，优先于部署配置中的初始密码。</p>
@@ -846,6 +855,36 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
     </div>
     <button class="btn primary" type="submit">修改密码</button>
   </form>
+
+  <section class="panel" id="security">
+    <h2>登录安全</h2>
+    <p class="desc">会话空闲 ${security.idleHours} 小时自动失效，最长保持 ${security.maxDays} 天；退出登录、修改密码后对应会话立即作废。${security.allowList.length ? html`后台与发布接口仅允许以下来源访问：<code class="inline">${security.allowList.join('、')}</code>。` : html`后台未限制来源地址，可在服务器 .env 中设置 <code class="inline">ADMIN_ALLOWED_IPS</code>（IP 或网段，逗号分隔）。`}</p>
+    <h3 style="font-size:var(--fs-md);margin:18px 0 8px">两步验证</h3>
+    ${security.totp
+      ? html`<p class="desc"><span class="badge ok">已启用</span> 登录时需要输入验证器应用中的 6 位验证码。停用需要当前密码和一个有效验证码。</p>
+        <form class="form-actions" method="post" action="/admin/settings/2fa/disable">
+          ${csrfField(csrf)}
+          <input class="input" name="current" type="password" autocomplete="current-password" placeholder="当前密码" required style="width:auto;flex:1 1 180px" aria-label="当前密码">
+          <input class="input" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位验证码" required style="width:auto;flex:0 1 140px" aria-label="验证码">
+          ${confirmBtn('停用两步验证', '确认停用', 'btn danger')}
+        </form>`
+      : html`<p class="desc"><span class="badge warn">未启用</span> 站点面向互联网时建议启用：即使密码泄露，没有手机上的验证码也无法登录。支持 Google Authenticator、Microsoft Authenticator、1Password 等验证器应用。</p>
+        ${postForm('/admin/settings/2fa/start', csrf, html`<button class="btn primary" type="submit">启用两步验证</button>`)}`}
+    <h3 style="font-size:var(--fs-md);margin:22px 0 8px">当前会话</h3>
+    <div class="tbl-wrap"><table class="tbl"><thead><tr><th>登录时间</th><th>最近活动</th><th>来源</th><th>浏览器</th><th></th></tr></thead><tbody>
+      ${security.sessions.map((x) => html`<tr>
+        <td class="nowrap">${dateTime(x.created_at)}${x.id_hash === security.currentHash ? html` <span class="badge ok">当前</span>` : ''}</td>
+        <td class="nowrap">${dateTime(x.last_seen_at)}</td>
+        <td class="nowrap">${x.ip || ''}</td>
+        <td><span class="sub" style="margin:0">${x.user_agent || ''}</span></td>
+        <td>${x.id_hash !== security.currentHash ? postForm(`/admin/sessions/${x.id_hash}/revoke`, csrf, confirmBtn('退出', '确认退出')) : ''}</td>
+      </tr>`)}
+    </tbody></table></div>
+    <div class="form-actions" style="margin-top:12px">
+      ${postForm('/admin/settings/logout-all', csrf, confirmBtn('退出所有设备', '确认退出所有设备', 'btn danger'))}
+      <span class="muted" style="font-size:var(--fs-sm)">怀疑密码泄露时使用，包括当前设备。</span>
+    </div>
+  </section>
 
   <form class="panel" id="notify" method="post" action="/admin/settings/notify">
     ${csrfField(csrf)}
@@ -880,6 +919,8 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
     </div>
   </form>` : ''}
 
+  ${discussionModelsBlock(discussionModels, csrf)}
+
   <section class="panel" id="backup">
     <h2>数据备份</h2>
     <p class="desc">按下列策略自动备份到服务器 <code class="inline">${info.backupDir}</code>；部署升级前也会备份一次。每次备份后按保留规则清理旧文件，始终保留最新一份。</p>
@@ -909,42 +950,12 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
     </form>
     <div class="form-actions" style="margin-top:16px">${postForm('/admin/settings/backup', csrf, html`<button class="btn" type="submit">立即备份</button>`)}</div>
     ${backup.files.length ? html`<div class="tbl-wrap" style="margin-top:12px"><table class="tbl"><thead><tr><th>文件</th><th>时间</th><th class="num">大小</th><th></th></tr></thead><tbody>
-      ${backup.files.map((b, i) => html`<tr><td><code class="inline">${b.name}</code>${i === 0 ? html` <span class="badge ok">最新</span>` : ''}</td><td class="nowrap">${dateTime(new Date(b.mtime).toISOString())}</td><td class="num">${mb(b.size)}</td>
-        <td><div class="row-actions"><a class="btn sm" href="/admin/backups/${b.name}">下载</a>${i > 0 ? postForm(`/admin/backups/${b.name}/delete`, csrf, confirmBtn('删除', '确认删除')) : ''}</div></td></tr>`)}
-    </tbody></table></div>` : ''}
+      ${backupRows.items.map((b, k) => { const i = backupRows.offset + k; return html`<tr><td><code class="inline">${b.name}</code>${i === 0 ? html` <span class="badge ok">最新</span>` : ''}</td><td class="nowrap">${dateTime(new Date(b.mtime).toISOString())}</td><td class="num">${mb(b.size)}</td>
+        <td><div class="row-actions"><a class="btn sm" href="/admin/backups/${b.name}">下载</a>${i > 0 ? postForm(`/admin/backups/${b.name}/delete`, csrf, confirmBtn('删除', '确认删除')) : ''}</div></td></tr>`; })}
+    </tbody></table></div>${backupRows.pages > 1 ? html`<nav class="settings-pager" aria-label="备份分页">${backupRows.page > 1 ? html`<a class="btn sm" href="/admin/settings?backupPage=${backupRows.page - 1}#backup">上一页</a>` : ''}<span>第 ${backupRows.page} / ${backupRows.pages} 页（共 ${backup.files.length} 份）</span>${backupRows.page < backupRows.pages ? html`<a class="btn sm" href="/admin/settings?backupPage=${backupRows.page + 1}#backup">下一页</a>` : ''}</nav>` : ''}` : ''}
   </section>
 
-  <section class="panel" id="security">
-    <h2>登录安全</h2>
-    <p class="desc">会话空闲 ${security.idleHours} 小时自动失效，最长保持 ${security.maxDays} 天；退出登录、修改密码后对应会话立即作废。${security.allowList.length ? html`后台与发布接口仅允许以下来源访问：<code class="inline">${security.allowList.join('、')}</code>。` : html`后台未限制来源地址，可在服务器 .env 中设置 <code class="inline">ADMIN_ALLOWED_IPS</code>（IP 或网段，逗号分隔）。`}</p>
-    <h3 style="font-size:var(--fs-md);margin:18px 0 8px">两步验证</h3>
-    ${security.totp
-      ? html`<p class="desc"><span class="badge ok">已启用</span> 登录时需要输入验证器应用中的 6 位验证码。停用需要当前密码和一个有效验证码。</p>
-        <form class="form-actions" method="post" action="/admin/settings/2fa/disable">
-          ${csrfField(csrf)}
-          <input class="input" name="current" type="password" autocomplete="current-password" placeholder="当前密码" required style="width:auto;flex:1 1 180px" aria-label="当前密码">
-          <input class="input" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位验证码" required style="width:auto;flex:0 1 140px" aria-label="验证码">
-          ${confirmBtn('停用两步验证', '确认停用', 'btn danger')}
-        </form>`
-      : html`<p class="desc"><span class="badge warn">未启用</span> 站点面向互联网时建议启用：即使密码泄露，没有手机上的验证码也无法登录。支持 Google Authenticator、Microsoft Authenticator、1Password 等验证器应用。</p>
-        ${postForm('/admin/settings/2fa/start', csrf, html`<button class="btn primary" type="submit">启用两步验证</button>`)}`}
-    <h3 style="font-size:var(--fs-md);margin:22px 0 8px">当前会话</h3>
-    <div class="tbl-wrap"><table class="tbl"><thead><tr><th>登录时间</th><th>最近活动</th><th>来源</th><th>浏览器</th><th></th></tr></thead><tbody>
-      ${security.sessions.map((x) => html`<tr>
-        <td class="nowrap">${dateTime(x.created_at)}${x.id_hash === security.currentHash ? html` <span class="badge ok">当前</span>` : ''}</td>
-        <td class="nowrap">${dateTime(x.last_seen_at)}</td>
-        <td class="nowrap">${x.ip || ''}</td>
-        <td><span class="sub" style="margin:0">${x.user_agent || ''}</span></td>
-        <td>${x.id_hash !== security.currentHash ? postForm(`/admin/sessions/${x.id_hash}/revoke`, csrf, confirmBtn('退出', '确认退出')) : ''}</td>
-      </tr>`)}
-    </tbody></table></div>
-    <div class="form-actions" style="margin-top:12px">
-      ${postForm('/admin/settings/logout-all', csrf, confirmBtn('退出所有设备', '确认退出所有设备', 'btn danger'))}
-      <span class="muted" style="font-size:var(--fs-sm)">怀疑密码泄露时使用，包括当前设备。</span>
-    </div>
-  </section>
-
-  <section class="panel">
+  <section class="panel" id="runtime">
     <h2>运行信息</h2>
     <dl class="kv">
       <dt>程序版本</dt><dd>${info.version}</dd>
