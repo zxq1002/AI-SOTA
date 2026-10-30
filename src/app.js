@@ -470,7 +470,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     }));
   });
 
-  app.get('/about', async (req, reply) => sendHtml(reply, pub.aboutPage({ counts: store.publicCounts(), isAdmin: !!req.admin, assetVer, modelConfig: discussionModels.active() })));
+  app.get('/about', async (req, reply) => {
+    const { active, inventory } = discussionModels.info();
+    const modelNames = Object.fromEntries(active.rows.map((row) => [row.id,
+      inventory?.providers[row.provider]?.models.find((m) => m.id === row.model)?.name || '']));
+    return sendHtml(reply, pub.aboutPage({ counts: store.publicCounts(), isAdmin: !!req.admin, assetVer, modelConfig: active, modelNames }));
+  });
 
   // 议题：前台申请与查看、后台审批与上架、执行器内部接口
   const topicRoutes = createTopicRoutes({

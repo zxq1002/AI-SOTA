@@ -518,15 +518,20 @@ function ruleList(r) {
   return r.fold ? html`<details class="rule-fold"><summary>${r.fold}</summary>${rules}</details>` : rules;
 }
 
-export function aboutPage({ counts, isAdmin, assetVer, modelConfig = null }) {
-  const g = modelConfig && modelConfig.id !== 'default' ? { ...GROUP,
-    motto: 'Independent seats. One verifiable conclusion.',
-    intro: '每份共识报告都经过多个模型席位的独立审阅与相互质询：三席各自投票，引用逐条核实。核验席或质疑席指出的阻塞项未被修复或有据驳回之前，报告不会定稿；其他有依据的分歧作为少数意见保留。',
-    points: GROUP.points.map((p, i) => i === 0 ? { ...p, text: '固定五席', strong: '独立审阅' } : p),
+export function aboutPage({ counts, isAdmin, assetVer, modelConfig = null, modelNames = {} }) {
+  const efforts = { low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' };
+  const changed = GROUP.members.some((m) => {
+    const row = modelConfig?.rows.find((r) => r.id === m.id);
+    return row && (row.model !== m.modelId || efforts[row.effort] !== m.effort);
+  });
+  const g = modelConfig ? { ...GROUP,
+    ...(changed ? { motto: GROUP.configured.motto, intro: GROUP.configured.intro } : {}),
+    points: GROUP.points.map((p, i) => changed && i === 0 ? { ...p, ...GROUP.configured.point } : p),
     members: GROUP.members.map((m) => {
       const row = modelConfig.rows.find((r) => r.id === m.id);
-      return row ? { ...m, model: row.model, effort: row.effort,
-        ...(m.id === 'advisor' ? { desc: '补充视角与方案素材，不承担最终判断与复杂成稿；它的赞成票不能抵消强模型席位尚未闭环的阻塞项。' } : {}),
+      const known = GROUP.members.find((member) => member.modelId === row?.model);
+      return row ? { ...m, model: modelNames[m.id] || known?.model || row.model, effort: efforts[row.effort] || row.effort,
+        ...(changed && m.id === 'advisor' ? { desc: GROUP.configured.advisorDesc } : {}),
       } : m;
     }), footnote: '席位与提供方固定；模型和思考强度按已校验配置执行，每个议题开始时冻结版本，不自动换席或降级。',
   } : GROUP;

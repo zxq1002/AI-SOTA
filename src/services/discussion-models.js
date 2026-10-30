@@ -1,4 +1,4 @@
-// 模型设置只保存明确的 ID 与强度；提供方、职责和主主持始终由部署版本决定。
+// 保存时主主持由部署版本决定；已存版本及议题快照保留冻结值。
 import { randomUUID } from 'node:crypto';
 import { UserError } from './store.js';
 
@@ -28,14 +28,14 @@ const changedContext = (before, after) => {
   return current.some((fields, i) => fields.some((value, j) => j > 0 && value && previous[i]?.[j] && value !== previous[i][j]));
 };
 
-export function checkModelConfig(config) {
+export function checkModelConfig(config, { saving = false } = {}) {
   if (!config || config.protocol !== 1 || typeof config.id !== 'string' || config.id.length > 80
       || !Array.isArray(config.rows) || config.rows.length !== MODEL_ROWS.length) throw new UserError('模型配置结构无效');
   config.rows.forEach((row, i) => {
     const expected = MODEL_ROWS[i];
     if (!row || row.id !== expected.id || row.provider !== expected.provider || !identifier(row.model)
         || !MODEL_EFFORTS.includes(row.effort)) throw new UserError('模型、强度或固定席位无效');
-    if (expected.readonly && (row.model !== expected.model || row.effort !== expected.effort)) throw new UserError('主主持配置只读');
+    if (saving && expected.readonly && (row.model !== expected.model || row.effort !== expected.effort)) throw new UserError('主主持配置只读');
   });
   return config;
 }
@@ -60,6 +60,23 @@ export function cleanModelInventory(raw) {
   return { at: stamp(), providers };
 }
 
+// 失败时保留上次成功采集值用于展示，并明确过期；校验及身份变化判断只使用本次原始结果。
+function retainModelInventory(previous, current) {
+  const providers = {};
+  for (const id of ['claude', 'codex', 'agy']) {
+    const next = current.providers[id], old = previous?.providers?.[id];
+    if (next && ['ok', 'unauthenticated'].includes(next.status)) {
+      providers[id] = { ...next, at: current.at, checkedAt: current.at, stale: false };
+    } else if (next || old) {
+      const at = old && Object.hasOwn(old, 'at') ? old.at
+        : old && ['ok', 'unauthenticated'].includes(old.status) ? previous.at : null;
+      providers[id] = { ...(old || next), at,
+        checkedAt: current.at, stale: true };
+    }
+  }
+  return { at: current.at, providers };
+}
+
 export function createDiscussionModels(db, { audit }) {
   const read = () => {
     const raw = db.getMeta(KEY);
@@ -78,7 +95,9 @@ export function createDiscussionModels(db, { audit }) {
   const info = () => {
     let host = null;
     try { host = JSON.parse(db.getMeta('worker_status') || '{}').modelConfig || null; } catch { /* 无心跳 */ }
-    return { ...read(), capable: capable(), host };
+    const state = read(), primary = state.active.rows[0], deployed = MODEL_ROWS[0];
+    return { ...state, capable: capable(), host,
+      primaryDefaultChanged: primary.model !== deployed.model || primary.effort !== deployed.effort };
   };
 
   function save(input, actor, { reset = false } = {}) {
@@ -93,7 +112,7 @@ export function createDiscussionModels(db, { audit }) {
       config.rows = config.rows.map((row, i) => MODEL_ROWS[i].readonly || reset ? row : ({ ...row,
         model: String(input[`${row.id}_model`] || '').trim(), effort: input[`${row.id}_effort`],
       }));
-      checkModelConfig(config);
+      checkModelConfig(config, { saving: true });
       state.changeId = config.id;
       state.pending = { config, status: 'pending', results: [], lease: null, attempts: 0 };
       write(state);
@@ -138,10 +157,11 @@ export function createDiscussionModels(db, { audit }) {
       if (!target?.lease || target.lease.token !== body.token || Date.parse(target.lease.until) <= Date.now()) {
         throw new UserError('校验任务已失效', 409);
       }
-      state.inventory = cleanModelInventory(body.inventory);
+      const currentInventory = cleanModelInventory(body.failed ? {} : body.inventory);
+      state.inventory = retainModelInventory(state.inventory, currentInventory);
       if (candidate) {
         candidate.results = MODEL_ROWS.filter((r) => !r.readonly).map((row) => {
-          const v = Array.isArray(body.results) ? body.results.find((x) => x?.id === row.id) : null;
+          const v = !body.failed && Array.isArray(body.results) ? body.results.find((x) => x?.id === row.id) : null;
           return { id: row.id, status: v?.status === 'passed' ? 'passed' : v?.status === 'failed' ? 'failed' : 'unknown',
             method: ['list', 'probe'].includes(v?.method) ? v.method : '',
             reason: ['not-listed', 'unauthenticated', 'unsupported-effort', 'quota', 'timeout', 'unavailable', 'catalog', 'ok'].includes(v?.reason) ? v.reason : 'unavailable' };
@@ -152,13 +172,13 @@ export function createDiscussionModels(db, { audit }) {
         candidate.status = passed ? 'passed' : 'failed';
         if (passed) {
           state.active = structuredClone(candidate.config);
-          state.activeContext = authContext(state.inventory);
+          state.activeContext = authContext(currentInventory);
           state.needsRevalidation = false;
           audit('worker', 'settings.discussion-models.activate', state.active.id, {});
         }
       } else {
         state.refresh = null;
-        if (state.active.id !== 'default' && state.activeContext && changedContext(state.activeContext, authContext(state.inventory))) state.needsRevalidation = true;
+        if (state.active.id !== 'default' && state.activeContext && changedContext(state.activeContext, authContext(currentInventory))) state.needsRevalidation = true;
       }
       write(state);
       return { ok: true, active: state.active.id };

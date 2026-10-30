@@ -1,9 +1,15 @@
-// AI 讨论组介绍内容：依据锁定提交 08f1ace 的 CLAUDE.md v1.8 与固定五席清单，同步于 2026-10-30；
-// 2026-10-25 按读者视角改写文案（规则未变），2026-10-29 补充非强席位单席缺席的采纳规则。成员或规则调整时只需修改本文件
+// AI 讨论组介绍内容：依据锁定提交 433e515 的 CLAUDE.md v1.8 与固定五席清单，同步于 2026-10-30；
+// 静态文案与默认显示名在此维护；运行时模型字段由 views/public.js 结合有效配置与目录显示名展示。
 
 export const GROUP = {
   name: 'AI 讨论组',
   motto: 'Three model families. Independent seats. One verifiable conclusion.',
+  configured: {
+    motto: 'Independent seats. One verifiable conclusion.',
+    intro: '每份共识报告都经过多个模型席位的独立审阅与相互质询：三席各自投票，引用逐条核实。核验席或质疑席指出的阻塞项未被修复或有据驳回之前，报告不会定稿；其他有依据的分歧作为少数意见保留。',
+    point: { text: '固定五席', strong: '独立审阅' },
+    advisorDesc: '补充视角与方案素材，不承担最终判断与复杂成稿；它的赞成票不能抵消强模型席位尚未闭环的阻塞项。',
+  },
   intro: '每份共识报告都经过 Claude、Codex、Gemini 三家模型的独立审阅与相互质询：三席各自投票，引用逐条核实。核验席或质疑席指出的影响结论的问题（阻塞项）未被修复或有据驳回之前，报告不会定稿；其他有依据的分歧作为少数意见保留在报告中。',
   points: [
     { color: 'claude', text: '三家模型', strong: '各持一票' },
@@ -13,23 +19,23 @@ export const GROUP = {
   ],
   members: [
     {
-      id: 'primary-chair', key: 'claude', name: 'Claude', model: 'Claude Sonnet 5.5', effort: '高', seat: '主主持 · 最终综合',
+      id: 'primary-chair', key: 'claude', name: 'Claude', modelId: 'claude-sonnet-5-5', model: 'Claude Sonnet 5.5', effort: '高', seat: '主主持 · 最终综合',
       desc: '组织讨论，整合各席意见，保留尚未解决的分歧与证据缺口；其他席位给出的引用由本席核实后才写入报告。主持席不计票。',
     },
     {
-      id: 'skeptic', key: 'codex', name: 'Codex', model: 'GPT-6.1 Sol', effort: '高', seat: '质疑席 · 独立投票',
+      id: 'skeptic', key: 'codex', name: 'Codex', modelId: 'gpt-6.1-sol', model: 'GPT-6.1 Sol', effort: '高', seat: '质疑席 · 独立投票',
       desc: '独立挑战关键假设、寻找反例，检查风险与失败恢复。质疑席提出的阻塞项须逐条修复，或书面驳回并留存依据；其余分歧可作为少数意见保留。',
     },
     {
-      id: 'advisor', key: 'agy', name: 'Antigravity', model: 'Gemini 3.8 Flash', effort: '高', seat: '顾问席 · 独立投票',
+      id: 'advisor', key: 'agy', name: 'Antigravity', modelId: 'gemini-3.8-flash-high', model: 'Gemini 3.8 Flash', effort: '高', seat: '顾问席 · 独立投票',
       desc: '运行 Gemini 模型，补充视角与方案素材，不承担最终判断与复杂成稿；它的赞成票不能抵消强模型席位尚未闭环的阻塞项。',
     },
     {
-      id: 'verifier', key: 'claude', name: 'Claude', model: 'Claude Opus 5.5', effort: '高', seat: '核验席 · 独立投票',
+      id: 'verifier', key: 'claude', name: 'Claude', modelId: 'claude-opus-5-5', model: 'Claude Opus 5.5', effort: '高', seat: '核验席 · 独立投票',
       desc: '核查来源、代码和可复现证据，区分已验证结论与未验证主张。核验席提出的阻塞项同样须修复或有据驳回。',
     },
     {
-      id: 'secondary-chair', key: 'codex', name: 'Codex', model: 'GPT-6 Sol', effort: '中', seat: '第二主持 · 技术分歧整理',
+      id: 'secondary-chair', key: 'codex', name: 'Codex', modelId: 'gpt-6-sol', model: 'GPT-6 Sol', effort: '中', seat: '第二主持 · 技术分歧整理',
       desc: '梳理冲突主张、支持证据、取舍和待决事项，向主主持提交结构化分歧清单。第二主持不计票。',
     },
   ],
@@ -74,5 +80,5 @@ export const GROUP = {
     ],
   },
   footnote: '席位与提供方固定，模型与思考强度按已校验配置执行；每个议题开始时冻结版本，不自动换席或降级。',
-  source: '依据 AI-Discussion-Group 项目规范 v1.8 与固定五席清单；同步于 2026 年 10 月 30 日，锁定提交 08f1ace。',
+  source: '依据 AI-Discussion-Group 项目规范 v1.8 与固定五席清单；同步于 2026 年 10 月 30 日，锁定提交 433e515。',
 };

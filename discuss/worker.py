@@ -1788,10 +1788,10 @@ def validate_collected(raw):
 
 
 def configured_seats(config, defaults):
-    """合并受信任默认职责与站点的模型字段；提供方、顺序、主主持不可变。"""
+    """合并受信任默认职责与冻结的模型字段；主主持也沿用快照，提供方与顺序固定。"""
     rows = config.get("rows") if isinstance(config, dict) else None
     expected = defaults["seats"] + [{"id": "final-review", "provider": "codex"}]
-    if config.get("protocol") != 1 or not isinstance(config.get("id"), str) or not isinstance(rows, list) or len(rows) != 6:
+    if not isinstance(config, dict) or config.get("protocol") != 1 or not isinstance(config.get("id"), str) or not isinstance(rows, list) or len(rows) != 6:
         raise RuntimeError("议题模型快照结构无效")
     for row, base in zip(rows, expected):
         if not isinstance(row, dict) or (row.get("id"), row.get("provider")) != (base["id"], base["provider"]):
@@ -1800,8 +1800,6 @@ def configured_seats(config, defaults):
             raise RuntimeError("议题模型 ID 无效")
         if row.get("effort") not in ("low", "medium", "high", "xhigh", "max"):
             raise RuntimeError("议题思考强度无效")
-    if any(rows[0][k] != expected[0][k] for k in ("model", "effort")):
-        raise RuntimeError("主主持配置只读")
     return {"version": 1, "seats": [dict(base, model=row["model"], effort=row["effort"])
                                     for base, row in zip(defaults["seats"], rows)]}
 
@@ -1844,7 +1842,7 @@ def load_seat_models(seats=None):
             return {}
     out = {}
     for x in seats if isinstance(seats, list) else []:
-        if isinstance(x, dict) and isinstance(x.get("id"), str) and isinstance(x.get("model"), str):
+        if isinstance(x, dict) and x.get("id") in SEAT_LABELS and isinstance(x.get("model"), str):
             out.setdefault((str(x.get("provider")), x["model"]), []).append(x["id"][:40])
     return out
 
@@ -2321,17 +2319,24 @@ class Worker:
             return
         self.state, self.message = "checking", "校验模型配置与账号信息"
         try:
-            response = run_agent(["python3", str(MODEL_QUERY)], timeout=600, cwd="/",
-                                 input_text=json.dumps({"config": job.get("config")}))
-            if response.returncode or len(response.stdout) > 512 * 1024:
-                raise ValueError("查询未完成")
-            result = json.loads(response.stdout)
-            if not isinstance(result, dict) or result.get("error"):
-                raise ValueError("查询格式错误")
-        except (OSError, ValueError, subprocess.SubprocessError):
-            result = {"inventory": {}, "results": []}
-        api("POST", "/internal/worker/model-config/result", {"id": job["id"], "token": job["token"], **result})
-        self.state, self.message = "idle", "空闲，等待议题"
+            try:
+                response = run_agent(["python3", str(MODEL_QUERY)], timeout=600, cwd="/",
+                                     input_text=json.dumps({"config": job.get("config")}))
+                if response.returncode or len(response.stdout) > 512 * 1024:
+                    raise ValueError("查询未完成")
+                result = json.loads(response.stdout)
+                if not isinstance(result, dict) or result.get("error"):
+                    raise ValueError("查询格式错误")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                result = {"failed": True, "results": []}
+            try:
+                api("POST", "/internal/worker/model-config/result", {"id": job["id"], "token": job["token"], **result})
+            except ApiError as exc:
+                if exc.status != 409:
+                    raise
+                log("模型校验结果已失效，继续领取最新任务")
+        finally:
+            self.state, self.message = "idle", "空闲，等待议题"
 
     def bind_model_config(self, topic, wd):
         if "modelConfig" not in topic:

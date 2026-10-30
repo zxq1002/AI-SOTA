@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { openDb } from '../src/db.js';
 import { createDiscussionModels, MODEL_ROWS, cleanModelInventory } from '../src/services/discussion-models.js';
 import { buildApp } from '../src/app.js';
+import { discussionModelsBlock } from '../src/views/discussion-models.js';
 
 function fixture() {
   const db = openDb(':memory:');
@@ -149,7 +150,8 @@ test('设置页面只读展示与 GCP 入口，路由受登录/CSRF/内部令牌
     assert.ok(job?.token);
     const finished = await app.inject({ method: 'POST', url: '/internal/worker/model-config/result',
       headers: { authorization: 'Bearer model-worker-token' }, payload: { ...job, results: passed(),
-        inventory: { providers: { codex: { account: '<script>account-marker</script>', plan: 'plus' } } } } });
+        inventory: { providers: { codex: { status: 'ok', account: '<script>account-marker</script>', plan: 'plus',
+          models: [{ id: 'gpt-6.1-sol', name: 'Public Friendly Model', efforts: ['high'] }] } } } } });
     assert.equal(finished.statusCode, 200);
     assert.equal((await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: { authorization: 'Bearer model-worker-token' } })).statusCode, 409);
     const updated = await app.inject({ url: '/admin/settings', cookies });
@@ -157,6 +159,7 @@ test('设置页面只读展示与 GCP 入口，路由受登录/CSRF/内部令牌
     assert.ok(!updated.body.includes('<script>account-marker'));
     const publicPage = await app.inject({ url: '/about' });
     assert.ok(!publicPage.body.includes('account-marker'));
+    assert.ok(publicPage.body.includes('Public Friendly Model'));
   } finally { await app.close(); db.close(); }
 });
 
@@ -188,6 +191,63 @@ test('恢复默认会创建新版本并再次校验，主主持不变', () => {
     models.finish({ ...models.claim({ protocol: 1 }), results: passed(), inventory: {} });
     assert.equal(models.active().rows[1].model, 'gpt-6.1-sol');
     assert.deepEqual(models.active().rows[0], reset.rows[0]);
+  } finally { db.close(); }
+});
+
+test('部署默认主主持变化后旧有效版本、待校验版本及议题快照仍可读，重新保存才采用新默认', () => {
+  const { db, models, online } = fixture();
+  const deployed = { ...MODEL_ROWS[0] };
+  try {
+    online(); const before = activate(models); const t = topic(db);
+    models.snapshot(t, { fresh: true });
+    models.save(input(models), 'admin');
+    MODEL_ROWS[0].model = 'claude-sonnet-future'; MODEL_ROWS[0].effort = 'medium';
+    assert.equal(models.active().rows[0].model, before.rows[0].model);
+    assert.equal(models.info().primaryDefaultChanged, true);
+    assert.match(String(discussionModelsBlock(models.info(), 'csrf')), /部署默认主主持已变化/);
+    assert.equal(models.info().pending.config.rows[0].model, before.rows[0].model);
+    assert.deepEqual(models.snapshot(t).rows[0], before.rows[0]);
+    assert.throws(() => models.save(input(models, { 'primary-chair_model': 'claude-opus-5-5' }), 'admin'), /只读/);
+    const updated = activate(models);
+    assert.equal(updated.rows[0].model, 'claude-sonnet-future');
+    assert.equal(models.info().primaryDefaultChanged, false);
+    assert.equal(models.snapshot(topic(db, 'topic-next'), { fresh: true }).rows[0].effort, 'medium');
+    assert.deepEqual(models.snapshot(t).rows[0], before.rows[0]);
+  } finally { Object.assign(MODEL_ROWS[0], deployed); db.close(); }
+});
+
+test('全部或部分采集失败保留带时间的过期信息，旧目录不能让失败候选生效', () => {
+  const { db, models, online } = fixture();
+  try {
+    const inventory = { providers: {
+      codex: { status: 'ok', account: 'known@example.com', plan: 'plus', models: [{ id: 'gpt-6-sol', efforts: ['medium'] }] },
+      claude: { status: 'ok', account: 'claude@example.com', models: [] },
+    } };
+    models.refresh('a'); models.finish({ ...models.claim({ protocol: 1 }), inventory });
+    const collectedAt = models.info().inventory.providers.codex.at;
+    online(); const active = activate(models);
+    models.save(input(models), 'a');
+    models.finish({ ...models.claim({ protocol: 1 }), failed: true, results: passed(), inventory });
+    assert.equal(models.active().id, active.id);
+    assert.ok(models.info().pending.results.every((r) => r.status === 'unknown'));
+    let saved = models.info().inventory.providers;
+    assert.equal(saved.codex.account, 'known@example.com');
+    assert.equal(saved.codex.stale, true); assert.equal(saved.codex.at, collectedAt);
+    assert.equal(saved.codex.models[0].id, 'gpt-6-sol');
+    models.refresh('a'); models.finish({ ...models.claim({ protocol: 1 }), inventory: { providers: {
+      claude: { status: 'ok', account: 'current@example.com' }, codex: { status: 'unknown', models: [] },
+    } } });
+    saved = models.info().inventory.providers;
+    assert.equal(saved.claude.account, 'current@example.com'); assert.equal(saved.claude.stale, false);
+    assert.equal(saved.codex.account, 'known@example.com'); assert.equal(saved.codex.stale, true);
+    assert.equal(models.info().needsRevalidation, false, '未知响应不冒称账号变化');
+    const block = String(discussionModelsBlock(models.info(), 'csrf'));
+    assert.match(block, /过期参考信息/);
+    assert.match(block, /option value="gpt-6-sol" data-efforts=""/);
+    for (let i = 0; i < 2; i++) {
+      models.refresh('a'); models.finish({ ...models.claim({ protocol: 1 }), inventory: { providers: { agy: { status: 'unknown' } } } });
+      assert.equal(models.info().inventory.providers.agy.at, null, '从未采集成功时不伪造成功时间');
+    }
   } finally { db.close(); }
 });
 

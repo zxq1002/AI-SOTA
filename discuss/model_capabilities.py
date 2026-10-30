@@ -200,8 +200,9 @@ def agy_info(cwd):
         auth, plan = 'Google Cloud ADC', 'API 用量计费'
         project = clean(os.environ.get('GOOGLE_CLOUD_QUOTA_PROJECT') or os.environ.get('GOOGLE_CLOUD_PROJECT'))
         location = clean(os.environ.get('GOOGLE_CLOUD_LOCATION'))
+    # 尚无证据证明目录按套餐权限过滤；即使有登录和 Cloud 环境信息，也须短请求核实。
     return {'status': 'ok', 'account': '', 'auth': auth, 'plan': plan, 'project': project, 'location': location,
-            'catalogScope': 'account', 'models': models}
+            'catalogScope': 'client', 'models': models}
 
 
 def inventory(cwd):

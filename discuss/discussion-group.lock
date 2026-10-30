@@ -2,5 +2,5 @@
 # 执行器的阶段提示词、额度检查解析与入口约定按此版本对齐；部署默认同步此提交，
 # 兼容测试 discuss/test_discussion_compat.py 也以此版本为准。升级步骤见 docs/discussion-worker.md 第 7 节。
 DISCUSSION_REPO=zxq1002/AI-Discussion-Group
-DISCUSSION_COMMIT=08f1ace7f69bad957ad63760362d9890ea983446
+DISCUSSION_COMMIT=433e51577e1de4a54b4f09695b86d35c92fe19b2
 DISCUSSION_VERIFIED_AT=2026-10-30

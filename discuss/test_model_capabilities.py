@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -77,10 +78,25 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(p['models'], [{'id': 'gemini-3.8-flash-high', 'name': 'Gemini Flash', 'efforts': ['high']}])
         self.assertEqual(p['auth'], '')
         self.assertEqual(p['account'], '')
+        self.assertEqual(p['catalogScope'], 'client')
         with patch.object(cap, 'command', return_value=(0, 'gemini-4-argon\tArgon\n')), patch.dict(os.environ, {'AGY_ADC_AUTH': 'true', 'GOOGLE_CLOUD_QUOTA_PROJECT': 'project-a'}, clear=True):
             p = cap.agy_info('/')
         self.assertEqual(p['auth'], 'Google Cloud ADC'); self.assertEqual(p['project'], 'project-a')
         self.assertEqual(p['models'][0]['efforts'], [])
+        self.assertEqual(p['catalogScope'], 'client')
+
+    def test_agy_listed_model_requires_successful_probe_for_entitlement(self):
+        cfg = config()
+        with patch.object(cap, 'command', return_value=(0, 'gemini-3.8-flash-high\tGemini Flash\n')):
+            listed = cap.agy_info('/')
+        for status in ('passed', 'failed'):
+            with self.subTest(status=status):
+                info = catalog(cfg); info['providers']['agy'] = listed
+                with patch.object(cap, 'probe', return_value={'status': status, 'method': 'probe', 'reason': 'ok' if status == 'passed' else 'unavailable'}) as probe:
+                    result = next(r for r in cap.validate(cfg, info, '/') if r['id'] == 'advisor')
+                probe.assert_called_once_with('agy', cfg['rows'][2]['model'], 'high', '/')
+                self.assertEqual(result['status'], status)
+                self.assertEqual(result['method'], 'probe')
 
     def test_unknown_provider_response_is_unknown_not_available(self):
         with patch.object(cap, 'claude_info', side_effect=ValueError()), patch.object(cap, 'codex_info', side_effect=OSError()), patch.object(cap, 'agy_info', side_effect=cap.QueryFailed('timeout')):
@@ -152,11 +168,25 @@ class SnapshotTests(unittest.TestCase):
                 worker.write_model_snapshot(seats)
         labels = worker.load_seat_models(cfg['rows'])
         self.assertEqual(labels[('codex', 'gpt-6-sol')], ['skeptic', 'secondary-chair'])
+        self.assertNotIn(('codex', 'gpt-6.1-sol'), labels, '终审不混入研讨用量')
+        self.assertEqual(worker.seat_label('codex', 'gpt-6.1-sol', worker.load_seat_models(config()['rows'])), '质疑席')
 
-    def test_primary_or_provider_changes_rejected(self):
+    def test_frozen_primary_survives_default_upgrade_but_provider_change_is_rejected(self):
         defaults = json.loads(worker.MODEL_DEFAULTS.read_text())
-        cfg = config(); cfg['rows'][0]['effort'] = 'low'
-        with self.assertRaisesRegex(RuntimeError, '只读'): worker.configured_seats(cfg, defaults)
+        cfg = config(); cfg['rows'][0].update(model='claude-sonnet-5', effort='medium')
+        expected = worker.configured_seats(cfg, defaults)
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp).resolve(); source = wd/'defaults.json'
+            defaults['seats'][0].update(model='claude-sonnet-future', effort='high')
+            source.write_text(json.dumps(defaults))
+            archive = wd/'runs/r2-1'
+            for folder in ('config', 'plan'): (archive/folder).mkdir(parents=True)
+            (archive/'config/council-seats.json').write_text(json.dumps(expected))
+            (archive/'plan/seats.json').write_text(json.dumps(expected['seats']+[dict(expected['seats'][0], seat='chair-synthesis')]))
+            with patch.object(worker, 'MODEL_DEFAULTS', source), patch.object(worker, 'MODEL_CONFIG_DIR', wd/'models'), patch.object(worker, 'AGENT_USER', ''):
+                w = worker.Worker(); w.bind_model_config({'modelConfig': cfg}, wd)
+                self.assertEqual(json.loads(w.seats_file.read_text())['seats'][0]['model'], 'claude-sonnet-5')
+                w.verify_model_archive(wd, 'r2', {'archive_dir': 'runs/r2-1'})
         cfg = config(); cfg['rows'][1]['provider'] = 'agy'
         with self.assertRaisesRegex(RuntimeError, '提供方'): worker.configured_seats(cfg, defaults)
 
@@ -167,6 +197,20 @@ class SnapshotTests(unittest.TestCase):
             w.process_model_job()
         self.assertIsNone(w.model_config)
         self.assertEqual(api.call_args.args[2]['results'], [])
+        self.assertTrue(api.call_args.args[2]['failed'])
+        self.assertEqual(w.state, 'idle')
+
+    def test_metadata_result_conflict_or_network_failure_always_resets_state(self):
+        for status in (409, 500):
+            with self.subTest(status=status):
+                w = worker.Worker()
+                with patch.object(worker, 'api', side_effect=[{'job': {'id': 'old', 'token': 'lease'}}, worker.ApiError('failed', status)]), patch.object(worker, 'run_agent', return_value=subprocess.CompletedProcess([], 0, '{"inventory": {}, "results": []}', '')):
+                    if status == 409:
+                        w.process_model_job()
+                    else:
+                        with self.assertRaises(worker.ApiError): w.process_model_job()
+                self.assertEqual(w.state, 'idle')
+                self.assertEqual(w.message, '空闲，等待议题')
 
 
 if __name__ == '__main__':

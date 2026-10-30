@@ -424,8 +424,9 @@ for line in sys.stdin:
  print(json.dumps({'id':r['id'],'result':v}),flush=True)
 `);
   writeFileSync(join(s.bin, 'agy'), `#!/usr/bin/env python3
-import sys
+import sys,json
 if sys.argv[1:]==['models']:print('gemini-3.8-flash-high\\tGemini Flash')
+elif '--print' in sys.argv: print(json.dumps({'status':'SUCCESS','response':'MODEL_OK'}))
 else:print('1.0.0')
 `);
   s.db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol: 1 } }));
@@ -441,6 +442,7 @@ else:print('1.0.0')
   const state = models.info();
   assert.equal(state.pending.results.find((r) => r.id === 'skeptic').method, 'list');
   assert.equal(state.pending.results.find((r) => r.id === 'verifier').method, 'probe');
+  assert.equal(state.pending.results.find((r) => r.id === 'advisor').method, 'probe');
   assert.equal(state.inventory.providers.claude.account, 'worker@example.com');
   const frozen = JSON.parse(s.db.get('SELECT snapshot FROM topic_model_configs WHERE topic_id=:id', { id: s.topicId }).snapshot);
   assert.equal(frozen.id, cfg.id);
