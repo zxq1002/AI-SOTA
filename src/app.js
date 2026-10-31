@@ -1175,6 +1175,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         adminUser: config.adminUser,
         backup: store.backupStatus(config.backupDir),
         notify: { settings: topicRoutes.notifySettings(), pushAvailable: topicRoutes.pushAvailable, mailAvailable: topicRoutes.mailAvailable },
+        topics: topicRoutes.settingsInfo(),
         subscriptions: subRoutes.settingsInfo(),
         discussionModels: discussionModels.info(),
         security: {

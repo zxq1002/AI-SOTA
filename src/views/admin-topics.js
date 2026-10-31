@@ -124,12 +124,13 @@ export function reportReviewPage({ report: r, review, worker, csrf, ...rest }) {
   return adminLayout({ title: '再次提交审议', body, nav: 'reports', csrf, ...rest });
 }
 
-export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError, csrf, ...rest }) {
+export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError, topicsOpen = true, csrf, ...rest }) {
   const total = Object.entries(counts).filter(([k]) => k !== 'unverified').reduce((a, [, n]) => a + n, 0);
   const body = html`
   <div class="page-head"><div><h1>议题</h1><p>读者议题与后台报告再审议共用讨论队列，由执行器逐个讨论；通过后在详情页上架新报告或更新原报告版本。</p></div>
     <div class="actions"><a class="btn" href="/topics" target="_blank" rel="noopener">前台议题页</a></div></div>
-  ${smtp ? '' : html`<div class="flash warn">${mailError || '议题发信配置未完成。'} 前台议题申请入口已关闭。请在 deploy.env 中配置 SMTP_HOST 和有效的 PUBLIC_URL 后重新部署。</div>`}
+  ${!smtp ? html`<div class="flash warn">${mailError || '议题发信配置未完成。'} 前台议题申请入口已关闭。请在 deploy.env 中配置 SMTP_HOST 和有效的 PUBLIC_URL 后重新部署。</div>`
+    : !topicsOpen ? html`<div class="flash warn">前台议题申请入口当前已在后台关闭（<a href="/admin/settings#topics">前往设置开启</a>）。已有议题处理不受影响。</div>` : ''}
   ${workerPanel(worker)}
   <nav class="seg admin-seg" aria-label="按状态筛选">
     ${FILTERS.map((k) => html`<a href="/admin/topics${k ? `?status=${k}` : ''}" aria-current="${filter === k ? 'true' : 'false'}">${k ? TOPIC_STATUS[k] : '全部'}<small>${k ? counts[k] || 0 : total}</small></a>`)}

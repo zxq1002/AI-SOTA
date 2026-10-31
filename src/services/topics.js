@@ -24,6 +24,7 @@ const PENDING_PER_EMAIL = 3;        // 同一邮箱同时处于待校验或待�
 const UNVERIFIED_TTL_HOURS = 24;    // 未完成校验的申请保留时长
 export const REJECTED_TTL_DAYS = 3; // 未通过的议题保留时长：期间未修改重新提交则物理删除
 export const RESUBMIT_MAX = 2;      // 每个议题最多修改后重新提交的次数
+export const TOPICS_OPEN_META = 'topics_open';
 
 /** 未通过议题的自动删除时间（ISO）；非未通过状态返回空 */
 export function rejectDeadline(t) {
@@ -448,9 +449,16 @@ export function createTopicStore(db, { audit, discussionModels }) {
     return n;
   }
 
+  const isOpen = () => db.getMeta(TOPICS_OPEN_META) !== '0';
+  function setOpen(open, actor) {
+    db.setMeta(TOPICS_OPEN_META, open ? '1' : '0');
+    audit(actor, 'settings.topics', '', { open: !!open });
+  }
+
   return {
     get, getByPublicId, events, event, create, verifyByCode, verifyByToken, prepareVerifyResend, commitVerifyResend, prepareAccess, commitAccess, checkAccess,
     listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, resubmit, withdraw, revisions, cancel, requeue, remove,
     claim, report, complete, fail, linkReport, byReport, purgeUnverified, purgeRejected, createReportReview, latestReviews,
+    isOpen, setOpen,
   };
 }
