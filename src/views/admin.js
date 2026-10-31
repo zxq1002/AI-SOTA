@@ -832,7 +832,7 @@ const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
 const BACKUP_PAGE_SIZE = 10;
 
-export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, info, security, adminUser = '', backupPage = 1, ...rest }) {
+export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, topics = null, info, security, adminUser = '', backupPage = 1, ...rest }) {
   // 备份按时间倒序，每页 10 份；页码越界时取最后一页。
   const backupPages = Math.max(1, Math.ceil(backup.files.length / BACKUP_PAGE_SIZE));
   const backupCurrent = Math.min(Math.max(1, Math.trunc(Number(backupPage)) || 1), backupPages);
@@ -841,7 +841,7 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
   const body = html`
   <div class="page-head"><div><h1>设置</h1></div></div>
   <nav class="settings-toc" aria-label="设置分区">
-    <a href="#account">账号与登录安全</a><a href="#notify">通知</a>${subscriptions ? html`<a href="#subscriptions">报告订阅</a>` : ''}${discussionModels ? html`<a href="#discussion-models">讨论组模型</a>` : ''}<a href="#backup">数据备份</a><a href="#runtime">运行信息</a>
+    <a href="#account">账号与登录安全</a><a href="#notify">通知</a>${topics ? html`<a href="#topics">议题申请</a>` : ''}${subscriptions ? html`<a href="#subscriptions">报告订阅</a>` : ''}${discussionModels ? html`<a href="#discussion-models">讨论组模型</a>` : ''}<a href="#backup">数据备份</a><a href="#runtime">运行信息</a>
   </nav>
   <form class="panel" id="account" method="post" action="/admin/settings/password">
     ${csrfField(csrf)}
@@ -907,6 +907,17 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
     </div>
     <div class="form-actions"><button class="btn primary" type="submit">保存</button></div>
   </form>
+
+  ${topics ? html`<form class="panel" id="topics" method="post" action="/admin/settings/topics">
+    ${csrfField(csrf)}
+    <h2>议题申请</h2>
+    <p class="desc">读者在公开议题页提交技术议题，经邮箱校验与管理员审批后排队讨论。关闭时前台提交入口对读者隐藏并提示暂未开放；已有议题的邮箱验证、进度查询、凭据找回及管理员审批上架不受影响。</p>
+    ${topics.available ? '' : html`<p class="hint">站点未配置发信服务（SMTP）或有效的 PUBLIC_URL，议题申请入口已对所有人隐藏。</p>`}
+    <div class="form-actions">
+      <label class="check"><input type="checkbox" name="open" value="1" ${topics.open ? raw('checked') : ''} ${topics.available ? '' : raw('disabled')}> 开放议题申请</label>
+      <button class="btn primary" type="submit" ${topics.available ? '' : raw('disabled')}>保存</button>
+    </div>
+  </form>` : ''}
 
   ${subscriptions ? html`<form class="panel" id="subscriptions" method="post" action="/admin/settings/subscriptions">
     ${csrfField(csrf)}

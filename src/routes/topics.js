@@ -39,6 +39,11 @@ export function createTopicRoutes(d) {
   const siteOrigin = trustedSiteOrigin(config.publicUrl);
   const mailUnavailable = !mailer ? '站点尚未配置发信服务，暂时无法发送议题邮件。'
     : !siteOrigin ? '站点尚未配置有效的 PUBLIC_URL，请管理员设置完整的 HTTP/HTTPS 站点源地址后再试。' : '';
+  const submitUnavailable = () => {
+    if (mailUnavailable) return mailUnavailable;
+    if (!topics.isOpen()) return '管理员已暂停接收新议题，议题申请暂未开放。';
+    return '';
+  };
   const mailUrl = (path) => siteOrigin ? `${siteOrigin}${path}` : '';
   const detailUrl = (t) => mailUrl(`/topics/${encodeURIComponent(t.public_id)}`);
   const pidPath = (t) => `/topics/${encodeURIComponent(t.public_id)}`;
@@ -155,11 +160,12 @@ export function createTopicRoutes(d) {
 
     app.get('/topics', async (req, reply) => {
       const list = topics.listPublic().map((t) => ({ ...t, position: topics.queuePosition(t) }));
-      return sendHtml(reply, tv.topicsPage({ topics: list, pending: topics.pendingCount(), queueBusy: topics.queueBusy(), canSubmit: !mailUnavailable, ...page(req) }));
+      return sendHtml(reply, tv.topicsPage({ topics: list, pending: topics.pendingCount(), queueBusy: topics.queueBusy(), canSubmit: !submitUnavailable(), ...page(req) }));
     });
 
     app.get('/topics/new', async (req, reply) => {
-      if (mailUnavailable) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: mailUnavailable, ...page(req) }), 503);
+      const unavail = submitUnavailable();
+      if (unavail) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: unavail, ...page(req) }), 503);
       noStore(reply);
       // 从科技资讯条目发起：服务端按简报与锚点重新解析条目，只预填已公开的标题、简报链接与原文链接
       const { briefing, item } = req.query || {};
@@ -169,7 +175,8 @@ export function createTopicRoutes(d) {
     });
 
     app.post('/topics', async (req, reply) => {
-      if (mailUnavailable) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: mailUnavailable, ...page(req) }), 503);
+      const unavail = submitUnavailable();
+      if (unavail) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: unavail, ...page(req) }), 503);
       noStore(reply);
       const b = req.body || {};
       const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), email: String(b.email || '').slice(0, 254) };
@@ -431,8 +438,15 @@ export function createTopicRoutes(d) {
       const status = Object.keys(TOPIC_STATUS).includes(req.query.status) ? req.query.status : '';
       return sendHtml(reply, atv.topicsAdminPage({
         rows: topics.listAdmin({ status }), counts: topics.counts(), filter: status, worker: workerStatus(), smtp: !mailUnavailable,
-        mailError: mailUnavailable, ...ctx(req, reply),
+        mailError: mailUnavailable, topicsOpen: topics.isOpen(), ...ctx(req, reply),
       }));
+    });
+
+    admin.post('/admin/settings/topics', async (req, reply) => {
+      const open = (req.body || {}).open === '1';
+      topics.setOpen(open, actor(req));
+      setFlash(reply, 'ok', open ? '已开放前台议题申请' : '已关闭前台议题申请入口（已有议题处理与查询不受影响）');
+      return back(reply, '/admin/settings#topics');
     });
 
     admin.post('/admin/settings/notify', async (req, reply) => {
@@ -636,5 +650,13 @@ export function createTopicRoutes(d) {
     });
   }
 
-  return { registerPublic, registerAdmin, registerWorker, afterPublish, notifySettings, pushAvailable: !!pusher, mailAvailable: !!mailer, submitOpen: !mailUnavailable };
+  return {
+    registerPublic, registerAdmin, registerWorker, afterPublish, notifySettings,
+    pushAvailable: !!pusher, mailAvailable: !!mailer,
+    get submitOpen() { return !submitUnavailable(); },
+    settingsInfo: () => ({
+      open: topics.isOpen(),
+      available: !mailUnavailable,
+    }),
+  };
 }

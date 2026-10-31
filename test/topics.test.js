@@ -1031,3 +1031,84 @@ test('私密上架按私密访问通知提交人，改为公开时再通知一�
   await new Promise((ok) => setImmediate(ok));
   assert.equal(sent.filter((m) => /议题报告已|已公开发布/.test(m.subject)).length, 2);
 });
+
+test('后台设置独立开关：开启/关闭议题申请，前台与接口响应，在途议题不受影响，审计留痕', async () => {
+  const { app, db, sent } = await makeApp();
+  const { cookie, csrf } = await adminCookie(app);
+
+  // 1. 默认开放：前台有提交按钮，/topics/new 可访问
+  let list = await app.inject({ url: '/topics' });
+  assert.equal(list.statusCode, 200);
+  assert.match(list.body, /href="\/topics\/new"/);
+  let newPage = await app.inject({ url: '/topics/new' });
+  assert.equal(newPage.statusCode, 200);
+
+  // 先提交一个议题并获取验证码（用于测试关闭后在途校验）
+  const submitRes = await post(app, '/topics', { title: '在途议题', body: '测试在途提交', email: 'inflight@example.com' });
+  assert.equal(submitRes.statusCode, 303);
+  const inflightPid = submitRes.headers.location.split('/')[2];
+  const inflightCode = fromMail(sent[sent.length - 1], /验证码：(\d{6})/);
+  assert.ok(inflightCode);
+
+  // 后台设置页查看议题申请卡片与勾选框（默认选中）
+  let settings = await app.inject({ url: '/admin/settings', cookies: { rs_sess: cookie } });
+  assert.equal(settings.statusCode, 200);
+  assert.match(settings.body, /id="topics"/);
+  assert.match(settings.body, /name="open" value="1" checked/);
+
+  // 后台议题页此时不显示关闭警告
+  let adminTopics = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie } });
+  assert.doesNotMatch(adminTopics.body, /前台议题申请入口当前已在后台关闭/);
+
+  // 2. 后台关闭议题申请
+  const closeRes = await post(app, '/admin/settings/topics', { _csrf: csrf, open: '0' }, { rs_sess: cookie });
+  assert.equal(closeRes.statusCode, 303);
+  assert.equal(closeRes.headers.location, '/admin/settings#topics');
+
+  // 审计留痕
+  const audit = db.all("SELECT * FROM audit WHERE action = 'settings.topics' ORDER BY id DESC LIMIT 1")[0];
+  assert.ok(audit);
+  assert.equal(JSON.parse(audit.detail).open, false);
+
+  // 后台设置页显示未勾选
+  settings = await app.inject({ url: '/admin/settings', cookies: { rs_sess: cookie } });
+  assert.doesNotMatch(settings.body, /name="open" value="1" checked/);
+  assert.match(settings.body, /name="open" value="1"/);
+
+  // 后台议题页展示关闭警告与设置链接
+  adminTopics = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie } });
+  assert.match(adminTopics.body, /前台议题申请入口当前已在后台关闭/);
+  assert.match(adminTopics.body, /href="\/admin\/settings#topics"/);
+
+  // 3. 前台行为验证：按钮置灰，接口 503
+  list = await app.inject({ url: '/topics' });
+  assert.equal(list.statusCode, 200);
+  assert.match(list.body, /议题申请暂未开放/);
+  assert.doesNotMatch(list.body, /href="\/topics\/new"/);
+
+  newPage = await app.inject({ url: '/topics/new' });
+  assert.equal(newPage.statusCode, 503);
+  assert.match(newPage.body, /管理员已暂停接收新议题，议题申请暂未开放/);
+
+  const blockedPost = await post(app, '/topics', { title: '被拦截议题', body: '正文', email: 'blocked@example.com' });
+  assert.equal(blockedPost.statusCode, 503);
+  assert.match(blockedPost.body, /管理员已暂停接收新议题，议题申请暂未开放/);
+
+  // 4. 在途验证、访问码依然有效
+  const verifyRes = await post(app, `/topics/${inflightPid}/verify`, { code: inflightCode });
+  assert.equal(verifyRes.statusCode, 303);
+
+  // 5. 后台重新开启议题申请
+  const openRes = await post(app, '/admin/settings/topics', { _csrf: csrf, open: '1' }, { rs_sess: cookie });
+  assert.equal(openRes.statusCode, 303);
+  assert.equal(openRes.headers.location, '/admin/settings#topics');
+
+  const auditOpen = db.all("SELECT * FROM audit WHERE action = 'settings.topics' ORDER BY id DESC LIMIT 1")[0];
+  assert.ok(auditOpen);
+  assert.equal(JSON.parse(auditOpen.detail).open, true);
+
+  newPage = await app.inject({ url: '/topics/new' });
+  assert.equal(newPage.statusCode, 200);
+  const allowedPost = await post(app, '/topics', { title: '重新放行议题', body: '正文', email: 'allowed@example.com' });
+  assert.equal(allowedPost.statusCode, 303);
+});
