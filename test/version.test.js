@@ -4,9 +4,22 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { GROUP } from '../src/content/group.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (f) => readFileSync(join(ROOT, f), 'utf8');
+
+test('关于页引擎版本与执行器文档的当前固定插件版本一致', () => {
+  const [, pinned] = read('docs/discussion-worker.md').match(/内部固定 claude-octopus `([0-9]+\.[0-9]+\.[0-9]+)`/) || [];
+  assert.ok(pinned, '执行器文档须明确声明当前固定插件版本');
+  assert.equal(GROUP.engine.version, `${pinned}（讨论组固定副本）`);
+});
+
+test('关于页来源提交与讨论组锁定提交一致', () => {
+  const [, commit] = read('discuss/discussion-group.lock').match(/^DISCUSSION_COMMIT=([0-9a-f]{40})$/m) || [];
+  assert.ok(commit, '讨论组锁定文件须声明完整提交号');
+  assert.ok(GROUP.source.includes(`锁定提交 ${commit.slice(0, 7)}`), '关于页不能展示过时的讨论组来源提交');
+});
 
 test('项目与文档版本号、更新日期一致', () => {
   const v = `v${JSON.parse(read('package.json')).version}`;

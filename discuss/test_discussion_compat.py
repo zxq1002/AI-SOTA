@@ -736,6 +736,38 @@ class LiveDiscussionGroup(unittest.TestCase):
                 for key in VERDICT_KEYS:
                     self.assertEqual(verdict.get(key), recorded.get(key), f"{key} 变化，请核对执行器并重新生成样本")
 
+    def test_quote_rejected_strong_seat_cannot_satisfy_site_review_gate(self):
+        # 站点信任上游已判定的席位状态，不重复核验引文；残留的 APPROVE 原文和 quorum=true 不能掩盖盲席。
+        for seat_id in ("verifier", "skeptic"):
+            with self.subTest(seat=seat_id):
+                self.box.council_verdict("verdict-approve")
+                run = self.box.base / "verdict" / "verdict-approve"
+                summary = json.loads((run / "summary.json").read_text())
+                seat = next(s for s in summary["seats"] if s["id"] == seat_id)
+                seat.update(status="blind", counted_as_approver=False, verdict=None, contribution={
+                    "validation_result": "invalid-ungrounded", "access_state": "evidence-rejected",
+                    "grounding": {"fabricated": True, "quotes_checked": 1, "quotes_verified": 0},
+                })
+                (run / "summary.json").write_text(json.dumps(summary))
+                r = subprocess.run([sys.executable, str(self.box.root / "scripts/lib/council-result.py"),
+                                    str(run / "plan.json"), str(run / "summary.json"), "standard", "0"],
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                verdict = json.loads(r.stdout)
+                self.assertFalse(verdict["complete"])
+                self.assertFalse(verdict["passable"])
+                self.assertFalse(worker.verdict_quorum_met(verdict))
+                wd = self.box.base / "site-grounding" / seat_id
+                (wd / "review-r4").mkdir(parents=True)
+                (wd / "review-r4" / "verdict.json").write_text(json.dumps(verdict))
+                w = worker.Worker()
+                w.topic = {"id": 1, "publicId": "grounding-" + seat_id}
+                with patch.object(worker, "STATE_DIR", wd / "state"), patch.object(w, "report"):
+                    w.check_review(wd, "r4", {"status": "done", "blocking": []})
+                    self.assertIs(worker.load_review_quorum(w.topic)["r4"], False)
+                self.assertIsNotNone(worker.final_pass_blocked(wd, set(), w.quorum),
+                                     "强席位盲席不能仅因宿主声明 done 而进入终审")
+
     def test_entry_check_and_rejected_flags(self):
         self.box.prepare(None)
         r = self.box.entry("--check", "--archive-dir", str(self.box.base / "runs" / "check-1"))

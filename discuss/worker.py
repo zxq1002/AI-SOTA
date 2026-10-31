@@ -62,7 +62,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2050,6 +2050,7 @@ council 发起方式（讨论组规约的无人值守补充）：
 - 只能经讨论组入口 scripts/council-run.sh 发起，不要直接调用 orchestrate.sh council 或 /octo:council（工具会拒绝）。入口拒绝 --dry-run、--output-dir、--simulate、--single-model 与“--选项=值”写法；席位由固定清单决定，入口会拒绝与清单不一致的 --persona、--members。
 - 核对席位：scripts/council-run.sh --check --archive-dir {dir}/runs/{stage}-check-<序号> --goal <目标> --depth standard。
 - 引用格式（每次正式运行的任务中都要写明，避免席位被判盲席后整轮重跑）：插件只把“路径:行号”识别为可核实的引用，路径须相对项目根目录、只含 ASCII 字符、指向存在的文件，行号不超过该文件的行数。要求各席每处引用都写完整相对路径加行号，如 {dir}/report/report-v1.6-r2.md:12 或 {dir}/sota/r1-brief.md:3；不要只写文件名或“:行号”简写，不要用别名、绝对路径（含 /tmp、/data 下的路径）或 Markdown 链接代替。所引文件名含非 ASCII 字符时（如之前的尝试留下的中文文件名报告），先在 {dir}/sota/ 放一份 ASCII 文件名、逐字节相同的副本，任务中改引该副本，并在 notes 中注明。
+- 引文核验（每次正式运行的任务中同样写明）：引作来源原文的文字或代码须与所引文件或已提供的差异材料相符；转述、拟议改动须明确标注，不得当作原文引用。插件 11.15.3 会核验具体引文，不实引文、核验失败或超限可能使席位成为盲席、不计有效票。遇到此类失败时查看 summary.json 中对应席位的 contribution.grounding，核对来源和引文后按退出码 4 的规则处理；不要仅因引文核验失败标记 quota_blocked，不要设置 OCTOPUS_COUNCIL_QUOTE_VERIFY=0 或降低通过门槛绕过。
 - 正式运行：scripts/council-run.sh --collect --archive-dir {dir}/runs/{stage}-<序号> "<议题或复审任务>" --goal <目标> --depth standard。--collect 是入口自己的开关（不传给插件），每次正式运行都要带：插件因投票席位的 APPROVE 不足法定人数而停在独立意见阶段时，只要投票席位的独立意见齐全且有效，入口退出 0 并输出“意见收集完成”，而不是判为研讨不完整。入口默认 --members 5；归档目录必须不存在，每次运行换新序号。入口命令自动获得最长超时，在前台等它结束。
 - 按入口退出码处理：
   0 研讨完整完成（是否通过以 verdict.json 的 passable 与规约的阻塞项闭环规则为准），或入口输出“意见收集完成”（verdict.json 的 collected_only=true）：本轮法定人数未满足，无论各席表决如何都不能判为通过，按本阶段说明处理；入口输出“缺席席位：…”时（verdict.json 的 degraded_seats 非空），表示顾问席或第二主持单席缺席、按讨论组规约仍采纳本轮，不要为此重跑，把该行原文写入阶段结果的 notes；

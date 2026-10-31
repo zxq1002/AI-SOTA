@@ -396,7 +396,7 @@ class PromptsAndParsing(unittest.TestCase):
         self.assertEqual(worker.site_report_problems(ok.replace("正文。", "见 https://example.com/data/sota/x 与 a.b/runs/1。"), minor, "minor", review=True), [])
 
     def test_report_files_and_citations_use_ascii_paths(self):
-        # 插件只认 ASCII 相对路径的“路径:行号”引用：工作稿用 ASCII 文件名，研讨与复审任务写明引用格式
+        # 保留完整 ASCII 相对路径要求，不依赖插件的唯一文件名/后缀推断。
         wd = worker.HOME / "debates" / "007-sota-x"
         for topic in (None, {"kind": "report_review"}):
             draft = worker.build_prompt(wd, "draft", topic)
@@ -413,6 +413,20 @@ class PromptsAndParsing(unittest.TestCase):
                 self.assertIn("逐字节相同的副本", p)
             for stage in ("draft", "rev2", "final"):
                 self.assertNotIn("引用格式（", worker.build_prompt(wd, stage, topic))
+
+    def test_council_prompts_explain_quote_rejection_without_weakening_gates(self):
+        wd = worker.HOME / "debates" / "007-sota-x"
+        for stage in ("r1", "r2", "r3", "r4"):
+            with self.subTest(stage=stage):
+                p = worker.build_prompt(wd, stage)
+                self.assertIn("引文核验（每次正式运行的任务中同样写明）", p)
+                self.assertIn("转述、拟议改动须明确标注", p)
+                self.assertIn("contribution.grounding", p)
+                self.assertIn("按退出码 4 的规则处理", p)
+                self.assertIn("不要仅因引文核验失败标记 quota_blocked", p)
+                self.assertIn("不要设置 OCTOPUS_COUNCIL_QUOTE_VERIFY=0", p)
+        for stage in ("draft", "rev2", "rev3", "rev4", "final"):
+            self.assertNotIn("引文核验（", worker.build_prompt(wd, stage))
 
     def test_parse_claude_output(self):
         out = 'noise\n{"type":"result","is_error":false,"result":"ok"}\n'

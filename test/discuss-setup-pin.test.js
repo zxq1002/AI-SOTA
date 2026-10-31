@@ -30,15 +30,18 @@ echo 继续部署`], { encoding: 'utf8', env: { ...process.env, PATH: `${join(ba
   return { dir, run, sudoCalls: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []) };
 }
 
-test('pinned entry installs the copy as the model user with -H and continues', (t) => {
-  const f = fixture(t, { entry: PINNED_ENTRY, installer: 'echo 下载中\necho "已安装固定副本：$HOME/.claude-octopus/pinned/11.14.0-215883532d88"\n' });
-  const r = f.run();
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /✓ Octopus 已安装固定副本：.*11\.14\.0-215883532d88/);
-  assert.match(r.stdout, /继续部署/);
-  assert.ok(f.sudoCalls().some((c) => c.startsWith('-u aidg -H env DISCUSS_DIR=')), f.sudoCalls().join('\n'));
-  assert.ok(f.sudoCalls().every((c) => c.startsWith('-u aidg ')));
-});
+for (const pinned of ['11.14.0-215883532d88', '11.15.3-f6f3c73dea5d']) {
+  test(`pinned entry installs ${pinned} as the model user with -H and continues`, (t) => {
+    const f = fixture(t, { entry: PINNED_ENTRY, installer: `echo 下载中\necho "已安装固定副本：$HOME/.claude-octopus/pinned/${pinned}"\n` });
+    const r = f.run();
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stdout.includes(`/${pinned}`), r.stdout);
+    assert.match(r.stdout, /✓ Octopus 已安装固定副本/);
+    assert.match(r.stdout, /继续部署/);
+    assert.ok(f.sudoCalls().some((c) => c.startsWith('-u aidg -H env DISCUSS_DIR=')), f.sudoCalls().join('\n'));
+    assert.ok(f.sudoCalls().every((c) => c.startsWith('-u aidg ')));
+  });
+}
 
 test('installer failure aborts deployment', (t) => {
   const r = fixture(t, { entry: PINNED_ENTRY, installer: 'echo 摘要不符 >&2\nexit 1\n' }).run();

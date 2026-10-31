@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
+import { GROUP } from '../src/content/group.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'report-site-'));
 // 本地配置（不入库）的测试替身：通用示例关键词与标签
@@ -401,9 +402,12 @@ test('备份保留策略：数量、天数、总量', async () => {
   assert.ok(settings.body.includes('每 12 小时') && settings.body.includes('磁盘可用'));
 });
 
-test('关于页链接到 claude-octopus 仓库', async () => {
+test('关于页展示 claude-octopus 仓库与当前固定版本', async () => {
   const about = await app.inject('/about');
+  assert.equal(about.statusCode, 200);
   assert.ok(about.body.includes('href="https://github.com/nyldn/claude-octopus"'));
+  assert.ok(about.body.includes(GROUP.engine.version), '关于页须渲染当前固定引擎版本');
+  assert.ok(about.body.includes(GROUP.source), '关于页须渲染当前讨论组来源声明');
 });
 
 test('报告页摘要：与正文重复时不显示，手工改写后显示', async () => {
