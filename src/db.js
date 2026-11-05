@@ -415,6 +415,10 @@ export const MIGRATIONS = [
     snapshot TEXT NOT NULL
   );
   `,
+  // v21：讨论组执行设置 v2 与维护闸门。初始化维护模式为 normal。
+  `
+  INSERT OR IGNORE INTO meta (key, value) VALUES ('discussion_maintenance_mode', 'normal');
+  `,
 ];
 
 export function openDb(path) {

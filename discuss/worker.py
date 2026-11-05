@@ -42,15 +42,21 @@
 import difflib
 import fcntl
 import hashlib
+import http.server
+import importlib.util
 import json
+import math
 import os
+import posixpath
 import pwd
 import re
+import secrets
 import selectors
 import shlex
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -59,6 +65,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -91,6 +98,7 @@ CLAUDE_MODEL = os.environ.get("CLAUDE_HOST_MODEL", "")
 USAGE_SNAPSHOTS = os.environ.get("WORKER_USAGE_SNAPSHOTS", "1") != "0"
 USAGE_TIMEOUT_SEC = 120
 AGENT_USER = os.environ.get("DISCUSS_AGENT_USER", "")
+SEAT_USER = os.environ.get("DISCUSS_SEAT_USER", "")
 AGENT_LAUNCHER = "/opt/ai-sota-discuss/agent-launch.sh"
 TERMINATE_GRACE_SEC = 30
 STATE_DIR = Path(os.environ.get("WORKER_STATE_DIR", str(Path.home() / ".ai-sota-worker")))
@@ -100,6 +108,478 @@ if not AGENT_USER:
     MODEL_CONFIG_DIR = MODEL_CONFIG_DIR.resolve()
 MODEL_DEFAULTS = Path(__file__).resolve().parent / "council-seats.default.json"
 MODEL_QUERY = Path(__file__).resolve().parent / "model_capabilities.py"
+CLAUDE_ROUTES_DEFAULT_FILE = Path(__file__).resolve().parent / "claude-routes.default.json"
+
+
+def load_registered_routes():
+    custom = os.environ.get("CLAUDE_ROUTES_FILE", "/etc/ai-sota-routes.json")
+    for p in (Path(custom), CLAUDE_ROUTES_DEFAULT_FILE):
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data.get("routes"), list):
+                    return data["routes"]
+            except Exception:
+                pass
+    return []
+
+
+def load_route_secret(credential_ref, route_id=""):
+    """从 0600 文件或环境变量加载长期凭据。模型用户无读取权限。"""
+    refs = [r for r in (credential_ref, route_id) if r]
+    if not refs:
+        return ""
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if cred_dir:
+        for r in refs:
+            f = Path(cred_dir) / r
+            if f.is_file():
+                return f.read_text(encoding="utf-8").strip()
+    for env_name in ("CLAUDE_ROUTES_SECRETS_FILE", "WORKER_ROUTE_CREDENTIALS_FILE"):
+        secret_file = os.environ.get(env_name, "/etc/ai-sota-routes.secrets.json" if env_name == "CLAUDE_ROUTES_SECRETS_FILE" else "")
+        if not secret_file:
+            continue
+        sp = Path(secret_file)
+        if sp.is_file():
+            try:
+                st = sp.stat()
+                if st.st_uid == os.geteuid() and (st.st_mode & 0o077 == 0):
+                    secrets_data = json.loads(sp.read_text(encoding="utf-8"))
+                    if isinstance(secrets_data, dict):
+                        for r in refs:
+                            if r in secrets_data:
+                                val = secrets_data[r]
+                                if isinstance(val, dict):
+                                    s = val.get("secret") or val.get("apiKey") or ""
+                                    if s:
+                                        return str(s).strip()
+                                elif val:
+                                    return str(val).strip()
+            except Exception:
+                pass
+    for r in refs:
+        env_key = f"ROUTE_SECRET_{re.sub(r'[^A-Za-z0-9_]', '_', r.upper())}"
+        if os.environ.get(env_key):
+            return os.environ[env_key].strip()
+    if "cred-anthropic-direct" in refs and os.environ.get("ANTHROPIC_API_KEY"):
+        return os.environ["ANTHROPIC_API_KEY"].strip()
+    return ""
+
+
+def response_model(body, content_type=""):
+    """从上游响应中读取模型身份。只接受 JSON 或 SSE 事件里的 model 字段；缺失、非字符串或格式不符返回空串。"""
+    text = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+    if "text/event-stream" in (content_type or "").lower() or text.lstrip().startswith("data:"):
+        candidates = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                item = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                candidates.append(item)
+        objects = candidates
+    else:
+        try:
+            item = json.loads(text)
+            objects = [item] if isinstance(item, dict) else item if isinstance(item, list) else []
+        except ValueError:
+            objects = []
+    for item in objects:
+        if not isinstance(item, dict):
+            continue
+        for value in (item.get("model"), (item.get("message") or {}).get("model") if isinstance(item.get("message"), dict) else None):
+            if isinstance(value, str) and value.strip():
+                return value if len(value) <= 200 else ""
+    return ""
+
+
+def seat_isolation_available():
+    if not SEAT_USER or not AGENT_USER or CGROUP_BASE is None:
+        return False
+    try:
+        seat = pwd.getpwnam(SEAT_USER)
+        host = pwd.getpwnam(AGENT_USER)
+        seat_groups = set(os.getgrouplist(SEAT_USER, seat.pw_gid))
+        host_groups = set(os.getgrouplist(AGENT_USER, host.pw_gid))
+        seat_home = Path(seat.pw_dir)
+        home = seat_home.lstat()
+        return (seat.pw_uid not in (0, host.pw_uid, os.geteuid())
+                and seat_groups == {seat.pw_gid} and not seat_groups & host_groups
+                and stat.S_ISDIR(home.st_mode) and home.st_uid == seat.pw_uid
+                and not home.st_mode & 0o077
+                and not root_replaceable_by(seat_home, host.pw_uid, host_groups))
+    except (KeyError, OSError):
+        return False
+
+
+def council_seat_binding(config, seat_id):
+    """席位读取共用同一组别名、旧 rows 回退和路由优先级。"""
+    seats = (config.get("council") or {}).get("seats") or []
+    seat = next((r for r in seats if isinstance(r, dict) and r.get("id") == seat_id), {})
+    binding = (config.get("bindings") or {}).get(seat.get("bindingRef"))
+    if not binding:
+        row = next((r for r in config.get("rows", []) if isinstance(r, dict) and r.get("id") == seat_id), {})
+        binding = dict(row)
+    if not isinstance(binding, dict):
+        raise RuntimeError(f"议题模型快照缺少席位配置: {seat_id}")
+    binding = dict(binding)
+    for key, aliases in (("runnerType", ("runnerType", "runner", "provider")),
+                         ("modelId", ("modelId", "model")),
+                         ("upstreamProviderId", ("upstreamProviderId", "upstream"))):
+        values = {str(binding[k]).strip() for k in aliases if binding.get(k) not in (None, "") and str(binding[k]).strip()}
+        if len(values) > 1:
+            label = {"runnerType": "执行器", "modelId": "模型", "upstreamProviderId": "上游提供方"}[key]
+            raise RuntimeError(f"议题席位{label}字段冲突: {sorted(values)}")
+        binding[key] = next(iter(values), None)
+    binding["routeId"] = binding.get("routeId") or seat.get("routeId") or "native"
+    binding["routeRevision"] = binding.get("routeRevision") or seat.get("routeRevision")
+    return binding
+
+
+def compatible_council_seats(config):
+    if not isinstance(config, dict) or config.get("protocol") != 2:
+        return []
+    seats = (config.get("council") or {}).get("seats") or config.get("rows") or []
+    return [seat["id"] for seat in seats if seat.get("id") in ("primary-chair", "skeptic", "advisor", "verifier", "secondary-chair")
+            if (binding := council_seat_binding(config, seat["id"]))["runnerType"] == "claude"
+            and binding["routeId"] not in ("native", "route-anthropic-native")]
+
+
+class LoopbackProxy:
+    """受控回环代理：在 127.0.0.1 动态端口监听，管理短效凭据生命周期，转发至登记的 HTTPS 端点，记录私有账本。"""
+
+    def __init__(self, state_dir):
+        self.state_dir = Path(state_dir)
+        self.ledger_file = self.state_dir / "proxy-ledger.json"
+        self.tokens = {}  # token -> dict
+        self.controls = {}
+        self.lock = threading.RLock()
+        self.server = None
+        self.thread = None
+        self.port = 0
+        self.base_url = ""
+
+    def start(self):
+        proxy_self = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                self._handle_request()
+
+            def do_GET(self):
+                self._handle_request()
+
+            def _send_error_json(self, status, error_type, message):
+                payload = json.dumps({"type": "error", "error": {"type": error_type, "message": message}}).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def _handle_request(self):
+                raw_path = self.path.split("?")[0]
+                path = posixpath.normpath(raw_path)
+                if path in ("/_council/dispatch", "/_council/verify"):
+                    auth = self.headers.get("Authorization", "")
+                    key = auth[7:] if auth.startswith("Bearer ") else ""
+                    with proxy_self.lock:
+                        callback = proxy_self.controls.get(key)
+                    if not callback or self.command != "POST":
+                        self._send_error_json(401, "authentication_error", "Unknown Council controller session")
+                        return
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if not 0 < length <= 4 * 1024 * 1024:
+                            raise ValueError("invalid length")
+                        data = json.loads(self.rfile.read(length))
+                        if not isinstance(data, dict):
+                            raise ValueError("invalid request")
+                        payload = callback(path.rsplit("/", 1)[1], data)
+                    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                        log(f"拒绝可信 Council 调用：{type(exc).__name__} {exc}")
+                        self._send_error_json(409, "dispatch_error", "Council controller rejected the request")
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+
+                if not path.startswith("/v1/") or ".." in path.split("/") or "//" in self.path:
+                    self._send_error_json(400, "invalid_request_error", "Invalid or forbidden request path")
+                    return
+
+                auth_header = self.headers.get("x-api-key") or self.headers.get("Authorization", "")
+                if auth_header.startswith("Bearer "):
+                    token_val = auth_header[7:].strip()
+                else:
+                    token_val = auth_header.strip()
+
+                token_record = None
+                with proxy_self.lock:
+                    rec = proxy_self.tokens.get(token_val)
+                    if rec and not rec.get("revoked") and time.time() <= rec.get("expiresAt", 0):
+                        token_record = dict(rec)
+
+                if not token_record:
+                    self._send_error_json(401, "authentication_error", "Missing, invalid or expired short-lived token")
+                    return
+
+                if token_record.get("callId") and (self.command != "POST" or path not in ("/v1/messages", "/v1/messages/count_tokens")):
+                    self._send_error_json(403, "invalid_request_error", "Seat token is restricted to Messages")
+                    return
+
+                content_len = int(self.headers.get("Content-Length", "0"))
+                if content_len > 10 * 1024 * 1024:
+                    self._send_error_json(413, "invalid_request_error", "Request payload exceeds limit")
+                    return
+                body_bytes = self.rfile.read(content_len) if content_len > 0 else b""
+                req_model = ""
+                upstream_model = ""
+                body_json = None
+                if body_bytes:
+                    try:
+                        body_json = json.loads(body_bytes.decode("utf-8"))
+                        req_model = str(body_json.get("model") or "")
+                    except Exception:
+                        pass
+
+                if not req_model:
+                    self._send_error_json(400, "invalid_request_error", "Request missing model field")
+                    return
+
+                route = token_record.get("route") or {}
+                allowed_model = token_record.get("model")
+
+                allowed_set = allowed_model if isinstance(allowed_model, (set, list, tuple)) else ({allowed_model} if allowed_model else set())
+                if allowed_set and req_model not in allowed_set:
+                    self._send_error_json(403, "invalid_request_error", f"Model mismatch: requested {req_model} does not match token binding {allowed_set}")
+                    return
+
+                mapped_info = (route.get("models") or {}).get(req_model)
+                if mapped_info:
+                    upstream_model = mapped_info.get("upstreamModel") or req_model
+                elif route.get("id") in ("native", "route-anthropic-native"):
+                    upstream_model = req_model
+                else:
+                    self._send_error_json(403, "invalid_request_error", f"Model {req_model} is not registered in route {route.get('id')}")
+                    return
+
+                if body_json and upstream_model and upstream_model != req_model:
+                    body_json["model"] = upstream_model
+                    body_bytes = json.dumps(body_json).encode("utf-8")
+
+                endpoint = route.get("endpoint") or "https://api.anthropic.com"
+                is_test = os.environ.get("NODE_ENV") == "test" or os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("ALLOW_HTTP_TEST") == "1"
+                if not endpoint.startswith("https://") and not (is_test and (endpoint.startswith("http://127.0.0.1") or endpoint.startswith("http://localhost"))):
+                    self._send_error_json(403, "invalid_request_error", "Upstream endpoint must use HTTPS")
+                    return
+
+                secret = load_route_secret(route.get("credentialRef", ""), route.get("id", ""))
+
+                target_url = endpoint.rstrip("/") + path
+                if "?" in self.path:
+                    target_url += "?" + self.path.split("?", 1)[1]
+
+                correlation_id = uuid.uuid4().hex
+
+                class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        raise RuntimeError(f"Upstream redirect to {newurl} rejected")
+
+                ssl_ctx = ssl.create_default_context() if target_url.startswith("https://") else None
+                handlers = [NoRedirectHandler()]
+                if ssl_ctx:
+                    handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+                opener = urllib.request.build_opener(*handlers)
+                req = urllib.request.Request(target_url, data=body_bytes if self.command == "POST" else None, method=self.command)
+
+                for h_name in ("anthropic-version", "anthropic-beta", "user-agent", "accept"):
+                    if h_name in self.headers:
+                        req.add_header(h_name, self.headers[h_name])
+                req.add_header("Content-Type", "application/json")
+                if secret:
+                    req.add_header("x-api-key", secret)
+                    req.add_header("Authorization", f"Bearer {secret}")
+
+                status_code = 502
+                resp_headers = {}
+                resp_hasher = hashlib.sha256()
+                resp_body = bytearray()
+
+                try:
+                    with opener.open(req, timeout=token_record.get("requestTimeout", 120)) as resp:
+                        status_code = resp.status
+                        for k, v in resp.getheaders():
+                            resp_headers[k] = v
+                        c_type = resp.headers.get("Content-Type", "")
+                        is_streaming = "text/event-stream" in c_type.lower()
+
+                        self.send_response(status_code)
+                        for k, v in resp_headers.items():
+                            if k.lower() not in ("transfer-encoding", "connection"):
+                                self.send_header(k, v)
+                        self.send_header("x-correlation-id", correlation_id)
+                        self.end_headers()
+
+                        while True:
+                            chunk = resp.read(8192)
+                            if not chunk:
+                                break
+                            resp_hasher.update(chunk)
+                            if len(resp_body) < 2 * 1024 * 1024:
+                                resp_body.extend(chunk[:2 * 1024 * 1024 - len(resp_body)])
+                            self.wfile.write(chunk)
+                            if is_streaming:
+                                self.wfile.flush()
+                except urllib.error.HTTPError as e:
+                    status_code = e.code
+                    resp_bytes = e.read()
+                    resp_hasher.update(resp_bytes)
+                    resp_body.extend(resp_bytes[:2 * 1024 * 1024])
+                    for k, v in e.headers.items():
+                        resp_headers[k] = v
+                    self.send_response(status_code)
+                    for k, v in resp_headers.items():
+                        if k.lower() not in ("transfer-encoding", "connection"):
+                            self.send_header(k, v)
+                    self.send_header("x-correlation-id", correlation_id)
+                    self.end_headers()
+                    self.wfile.write(resp_bytes)
+                except Exception as e:
+                    status_code = 502
+                    err_bytes = json.dumps({"type": "error", "error": {"type": "api_error", "message": f"Proxy upstream failed: {e}"}}).encode("utf-8")
+                    resp_hasher.update(err_bytes)
+                    self._send_error_json(502, "api_error", f"Proxy upstream failed: {e}")
+
+                resp_sha256 = resp_hasher.hexdigest()
+                content_type = next((v for k, v in resp_headers.items() if k.lower() == "content-type"), "")
+                observed_model = response_model(bytes(resp_body), content_type)
+                expected_model = upstream_model or req_model
+
+                evidence = {
+                    "correlationId": correlation_id,
+                    "topicPublicId": token_record.get("topicPublicId"),
+                    "generation": token_record.get("generation"),
+                    "leaseToken": token_record.get("leaseToken"),
+                    "stage": token_record.get("stage"),
+                    "attempt": token_record.get("attempt"),
+                    "round": token_record.get("round"),
+                    "seat": token_record.get("seat"),
+                    "endpoint": endpoint,
+                    "routeId": route.get("id"),
+                    "routeRevision": str(route.get("version") or route.get("revision") or "1"),
+                    "requestModel": req_model,
+                    "expectedModel": expected_model,
+                    "actualModel": observed_model,
+                    "modelVerified": bool(observed_model) and observed_model == expected_model,
+                    "canonicalOriginKey": token_record.get("canonicalOriginKey") or f"{route.get('originVendor')}:{route.get('modelFamily')}",
+                    "status": status_code,
+                    "requestSha256": hashlib.sha256(body_bytes).hexdigest() if body_bytes else "",
+                    "responseSha256": resp_sha256,
+                    "timestamp": now_iso()
+                }
+                if token_record.get("callId") and path == "/v1/messages":
+                    with proxy_self.lock:
+                        active = proxy_self.tokens.get(token_val)
+                        if active is not None and not active["revoked"]:
+                            active["evidence"].append(evidence)
+                proxy_self.record_ledger(evidence)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_port
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.server:
+            try:
+                self.server.shutdown()
+                self.server.server_close()
+            except Exception:
+                pass
+            self.server = None
+
+    def issue_token(self, topic_pid, generation, lease_token, stage, attempt, round_num, seat, model, route, ttl=7200, call_id=None, request_timeout=120):
+        token = secrets.token_urlsafe(32)
+        origin_vendor = route.get("originVendor") or "unknown"
+        model_family = route.get("modelFamily") or "unknown"
+        if isinstance(model, str) and (route.get("models") or {}).get(model):
+            m = route["models"][model]
+            origin_vendor = m.get("originVendor") or origin_vendor
+            model_family = m.get("modelFamily") or model_family
+
+        rec = {
+            "token": token,
+            "topicPublicId": topic_pid,
+            "generation": generation,
+            "leaseToken": lease_token,
+            "stage": stage,
+            "attempt": attempt,
+            "round": str(round_num),
+            "seat": seat,
+            "model": model,
+            "route": route,
+            "canonicalOriginKey": f"{origin_vendor}:{model_family}",
+            "callId": call_id,
+            "requestTimeout": request_timeout,
+            "evidence": [],
+            "issuedAt": time.time(),
+            "expiresAt": time.time() + ttl,
+            "revoked": False,
+        }
+        with self.lock:
+            self.tokens[token] = rec
+        return token
+
+    def revoke_token(self, token):
+        with self.lock:
+            if token in self.tokens:
+                self.tokens[token]["revoked"] = True
+
+    def revoke_tokens_for_topic(self, topic_pid):
+        with self.lock:
+            for rec in self.tokens.values():
+                if rec.get("topicPublicId") == topic_pid:
+                    rec["revoked"] = True
+
+    def revoke_all(self):
+        with self.lock:
+            for rec in self.tokens.values():
+                rec["revoked"] = True
+
+    def record_ledger(self, entry):
+        with self.lock:
+            try:
+                self.state_dir.mkdir(parents=True, exist_ok=True)
+                ledger_data = []
+                if self.ledger_file.is_file():
+                    try:
+                        ledger_data = json.loads(self.ledger_file.read_text(encoding="utf-8"))
+                        if not isinstance(ledger_data, list):
+                            ledger_data = []
+                    except Exception:
+                        ledger_data = []
+                ledger_data.append(entry)
+                if len(ledger_data) > 5000:
+                    ledger_data = ledger_data[-5000:]
+                _write_private_json(self.ledger_file, ledger_data)
+
+            except Exception as e:
+                log(f"记录私有代理账本失败：{e}")
+
 # 部署记录的讨论组项目版本：root 所有、与执行器同目录，模型用户不可改
 DISCUSSION_VERSION_FILE = Path(os.environ.get("DISCUSSION_VERSION_FILE", str(Path(__file__).resolve().parent / "discussion-group.json")))
 # 按阶段确定额度检查范围（讨论组 quota-preflight.sh 的 --providers）；锁定的讨论组版本支持该参数后才打开
@@ -264,16 +744,23 @@ def guard_bash_input(payload):
 HOST_DISABLED_PLUGINS = ("octo@nyldn-plugins",)
 
 
-def stage_settings(seats_file=None):
+def stage_settings(seats_file=None, extra_env=None, api_key_helper=None):
     # --settings 追加运行约束；启动参数的 enabledPlugins 优先于用户设置，只在阶段会话中停用上述插件，
     # 其余项目与用户已有的插件和 hooks 保留。sudo 不会保留 worker 环境。
+    # 严禁将 ANTHROPIC_API_KEY 等敏感凭据写入 --settings JSON（防命令行 argv 泄露）。
     hook = shlex.join([sys.executable, str(Path(__file__).resolve()), "--guard-bash"])
-    return json.dumps({
-        "env": {"BASH_DEFAULT_TIMEOUT_MS": str(BASH_DEFAULT_TIMEOUT_MS), "BASH_MAX_TIMEOUT_MS": str(BASH_MAX_TIMEOUT_MS), "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
-                **({"COUNCIL_INPUT_SEATS_CONFIG": str(seats_file)} if seats_file else {})},
+    env_dict = {"BASH_DEFAULT_TIMEOUT_MS": str(BASH_DEFAULT_TIMEOUT_MS), "BASH_MAX_TIMEOUT_MS": str(BASH_MAX_TIMEOUT_MS), "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+                **({"COUNCIL_INPUT_SEATS_CONFIG": str(seats_file)} if seats_file else {})}
+    if extra_env:
+        env_dict.update({k: str(v) for k, v in extra_env.items() if v is not None and k not in ("ANTHROPIC_API_KEY", "COUNCIL_CONTROL_KEY")})
+    payload = {
+        "env": env_dict,
         "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook, "timeout": 10}]}]},
         "enabledPlugins": {plugin: False for plugin in HOST_DISABLED_PLUGINS},
-    })
+    }
+    if api_key_helper:
+        payload["apiKeyHelper"] = str(api_key_helper)
+    return json.dumps(payload)
 
 
 def init_plugin_sources(event):
@@ -302,12 +789,13 @@ def child_env(**extra):
     return env
 
 
-def agent_command(cmd, scope=None):
+def agent_command(cmd, scope=None, user=None):
     """生产环境统一切换模型用户；本地测试可直接运行假 CLI。sudo 默认重置环境。
     带 scope 时启动器先核对自身确实位于调度器分配的 cgroup，不在则拒绝运行（例如 PAM 把进程移入了会话 scope）。"""
-    if AGENT_USER:
+    user = user or AGENT_USER
+    if user:
         check = ["--cgroup", scope.name] if scope else []
-        return ["sudo", "-n", "-H", "-u", AGENT_USER, "-g", AGENT_USER, "--", AGENT_LAUNCHER, *check, *cmd]
+        return ["sudo", "-n", "-H", "-u", user, "-g", user, "--", AGENT_LAUNCHER, *check, *cmd]
     return cmd
 
 
@@ -550,16 +1038,28 @@ def _signal_pgroup(p, sig):
             raise
 
 
-def run_agent(cmd, timeout, cwd=None, input_text=None):
+def run_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None):
     """以模型身份运行短命令并收集输出；无论成败，结束后回收其 cgroup 中的全部进程"""
     scope = AgentScope.create()
     try:
-        p = subprocess.Popen(agent_command(cmd, scope), cwd=cwd, env=child_env(), stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        p = subprocess.Popen(agent_command(cmd, scope, user) if user else agent_command(cmd, scope), cwd=cwd, env=env if env is not None else child_env(), stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
                              preexec_fn=scope.enter if scope else None)
         p.agent_scope = scope
         try:
-            out, err = p.communicate(input=input_text, timeout=timeout)
+            if not cancelled:
+                out, err = p.communicate(input=input_text, timeout=timeout)
+            else:
+                deadline = time.monotonic() + timeout
+                pending_input = input_text
+                while not cancelled() and time.monotonic() < deadline:
+                    try:
+                        out, err = p.communicate(input=pending_input, timeout=min(1, max(0, deadline - time.monotonic())))
+                        break
+                    except subprocess.TimeoutExpired:
+                        pending_input = None
+                else:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
         except subprocess.TimeoutExpired:
             force_kill(p)
             try:
@@ -714,7 +1214,7 @@ def safe_subdirs(wd, *parts):
         os.close(fd)
 
 
-def safe_read(wd, *parts, limit=READ_LIMIT):
+def safe_read(wd, *parts, limit=READ_LIMIT, errors="replace"):
     *dirs, name = parts
     dfd = _open_dirs(wd, dirs)
     try:
@@ -729,7 +1229,7 @@ def safe_read(wd, *parts, limit=READ_LIMIT):
         data = f.read(limit + 1)
     if len(data) > limit:
         raise UnsafePath(f"文件过大：{name}")
-    return data.decode("utf-8", errors="replace")
+    return data.decode("utf-8", errors=errors)
 
 
 def safe_unlink(wd, *parts):
@@ -824,21 +1324,53 @@ PREFLIGHT_LEVEL_KEYS = ("quota_level", "config_level", "seat_level", "overall")
 LABEL = {0: "✅ 可用", 1: "⚠️ 有风险", 2: "⛔ 不可用"}
 PROVIDER_RE = re.compile(r"^([^\s：]+)：(✅ 可用|⚠️ 有风险|⛔ 不可用)\s*$")
 LEVEL = {"✅ 可用": 0, "⚠️ 有风险": 1, "⛔ 不可用": 2}
-QUOTA_ITEMS = ("Claude", "Codex", "Antigravity")
+QUOTA_ITEMS = ("Claude", "Codex", "Antigravity", "OpenCode")
 # 不可用原因所在的行：窗口超阈值（⛔）、额度耗尽、服务端已限流、命令缺失
 BLOCK_LINE_RE = re.compile(r"⛔|耗尽|限流|未找到")
 
 
 # --providers 的取值与判定文件 providers 字段的固定顺序；名称与文本输出、details 中的检查项对应
-PREFLIGHT_PROVIDERS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
+PREFLIGHT_PROVIDERS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "opencode": "OpenCode"}
 
 
-def preflight_scope(stage):
-    """本阶段的额度检查范围：执笔与修订只用 Claude，定稿阶段的宿主用 Claude、执行器发起的终审用 Codex；
-    研讨与复审调用三家，不传参数（与讨论组入口内的预检一致）。开关关闭时一律不传"""
-    if not PREFLIGHT_SCOPED or STAGE_KIND[stage] == "council":
+def preflight_scope(stage, model_config=None):
+    """按该阶段冻结执行图同时纳入宿主和适用席位/终审的模型及 quotaScope。开关关闭时一律不传"""
+    if not PREFLIGHT_SCOPED:
         return None
-    return ("claude", "codex") if STAGE_KIND[stage] == "final" else ("claude",)
+    order = ("claude", "codex", "agy", "opencode")
+    if STAGE_KIND[stage] == "council":
+        if model_config and model_config.get("protocol") == 2:
+            runners = set()
+            host_ref = (model_config.get("host") or {}).get("bindingRef")
+            if host_ref and host_ref in (model_config.get("bindings") or {}):
+                runners.add(model_config["bindings"][host_ref].get("runnerType") or "claude")
+            for s in (model_config.get("council", {}).get("seats") or []):
+                b = (model_config.get("bindings") or {}).get(s.get("bindingRef")) or {}
+                r = b.get("runnerType") or b.get("provider")
+                if r:
+                    runners.add(r)
+            res = tuple(name for name in order if name in runners)
+            return res if res else None
+        return None
+    if STAGE_KIND[stage] == "final":
+        if model_config and model_config.get("protocol") == 2:
+            runners = set()
+            host_ref = (model_config.get("host") or {}).get("bindingRef")
+            if host_ref and host_ref in (model_config.get("bindings") or {}):
+                runners.add(model_config["bindings"][host_ref].get("runnerType") or "claude")
+            rev_ref = (model_config.get("finalReview") or {}).get("bindingRef")
+            if rev_ref and rev_ref in (model_config.get("bindings") or {}):
+                runners.add(model_config["bindings"][rev_ref].get("runnerType") or "codex")
+            res = tuple(name for name in order if name in runners)
+            return res if res else ("claude", "codex")
+        return ("claude", "codex")
+    # drafting / revision: 宿主
+    if model_config and model_config.get("protocol") == 2:
+        host_ref = (model_config.get("host") or {}).get("bindingRef")
+        if host_ref and host_ref in (model_config.get("bindings") or {}):
+            hr = model_config["bindings"][host_ref].get("runnerType") or "claude"
+            return (hr,)
+    return ("claude",)
 
 
 def check_verdict_scope(v, requested):
@@ -1074,14 +1606,25 @@ def _read_invalid_all():
 
 
 def load_invalid_stages(t):
+    entry = _read_invalid_all().get(_topic_key(t), [])
     keys = {k for k, _, _ in STAGES}
-    return {s for s in _read_invalid_all().get(_topic_key(t), []) if s in keys}
+    if isinstance(entry, dict):
+        stages = entry.get("stages", [])
+        return {s for s in stages if s in keys}
+    return {s for s in entry if s in keys}
 
 
-def save_invalid_stages(t, stages):
+def save_invalid_stages(t, stages, details=None):
     data = _read_invalid_all()
     if stages:
-        data[_topic_key(t)] = [k for k, _, _ in STAGES if k in stages]
+        stage_list = [k for k, _, _ in STAGES if k in stages]
+        if details is not None:
+            existing = data.get(_topic_key(t)) if isinstance(data.get(_topic_key(t)), dict) else {}
+            entry = dict(existing, stages=stage_list, substageVersion=2, updated_at=now_iso())
+            entry.update(details)
+            data[_topic_key(t)] = entry
+        else:
+            data[_topic_key(t)] = stage_list
     else:
         data.pop(_topic_key(t), None)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1215,6 +1758,13 @@ def clear_report_snapshots(t):
             (_snapshot_dir() / f"{r['sha256']}.md").unlink(missing_ok=True)
 
 
+def stage_to_round(stage):
+    if not stage:
+        return 1
+    m = re.search(r"(\d+)", stage)
+    return int(m.group(1)) if m else (5 if stage == "final" else 1)
+
+
 def verdict_quorum_met(verdict):
     """入口判定确认本轮为有互评的正式复审（standard 或 deep 深度）、研讨完整、插件法定人数满足、不是按意见收集采纳；
     无法核对（None）或判定未写明深度时为 False。quick 深度没有互评，即使法定人数满足也不能作为通过依据"""
@@ -1222,24 +1772,64 @@ def verdict_quorum_met(verdict):
         and verdict.get("quorum_met") is True and verdict.get("collected_only") is not True
 
 
-def skipped_stages(wd, invalid=frozenset(), quorum=None):
+def skipped_stages(wd, invalid=frozenset(), quorum=None, compat=False, trusted=None):
     """第 4 轮只在第 3 轮修订后仍有阻塞项时进行（规约：第 4 轮为硬上限）；第 3 轮修订结果失效时不据此跳过。
     给出 quorum（调度器记录的复审法定人数）时，第 3 轮未确认达到法定人数则不跳过：须再有一轮复审才可能满足通过门槛。
-    quorum 为 None 时只用于展示进度，不作为门槛"""
+    quorum 为 None 时只用于展示进度，不作为门槛。
+    第 3 轮只有普通核验异议且控制器锁定终审必查时，可按原修订条件跳过第 4 轮；若必需交付未达成则不能跳过"""
     if "rev3" in invalid or (quorum is not None and quorum.get("r3") is not True):
         return set()
     rev3 = load_result(wd, "rev3")
     if rev3 and rev3.get("status") == "done" and not rev3.get("need_next_round"):
+        v3 = trusted.get("r3") if trusted is not None else load_council_verdict(wd, "r3")[0]
+        if compat:
+            # 兼容模式必须有当前轮可信判定及完整交付字段；缺失、无法解析或强席位仍阻塞时不得跳轮。
+            required = ("required_delivery_met", "strong_objections", "strong_unparsed", "approving_origins")
+            if not v3 or any(k not in v3 for k in required):
+                return set()
+            if v3.get("required_delivery_met") is not True:
+                return set()
+            if v3.get("strong_objections") or v3.get("strong_unparsed"):
+                return set()
+            if not isinstance(v3.get("approving_origins"), int) or v3.get("approving_origins") < 2:
+                return set()
+        elif v3:
+            if v3.get("required_delivery_met") is False:
+                return set()
+            if v3.get("strong_unparsed"):
+                return set()
+            if "approving_origins" in v3 and v3.get("approving_origins", 0) < 2:
+                return set()
         return {"r4", "rev4"}
     return set()
 
 
-def final_pass_blocked(wd, invalid, quorum):
-    """进入第 4 轮修订或终审前的门槛：最近一轮复审须经入口判定确认达到插件法定人数。不满足时返回原因，否则 None"""
-    last = "r3" if "r4" in skipped_stages(wd, invalid, quorum) else "r4"
+def final_pass_blocked(wd, invalid, quorum, compat=False, trusted=None):
+    """进入第 4 轮修订或终审前的门槛：最近一轮复审须经入口判定确认达到插件法定人数且必需交付与票源合格。不满足时返回原因，否则 None"""
+    last = "r3" if "r4" in skipped_stages(wd, invalid, quorum, compat=compat, trusted=trusted) else "r4"
     if quorum.get(last) is not True:
         return (f"{STAGE_NAME[last]}未达到插件法定人数（只完成意见收集，或表决无法核对），"
                 "第 4 轮已是复审硬上限，按规约不能判为通过；讨论中断，请管理员查看各轮复审意见后处理")
+    v = trusted.get(last) if trusted is not None else load_council_verdict(wd, last)[0]
+    if compat:
+        required = ("required_delivery_met", "strong_objections", "strong_unparsed", "approving_origins")
+        if not v or any(k not in v for k in required):
+            return f"{STAGE_NAME[last]}缺少可信的判定或必需交付字段，兼容模式不能判为通过"
+        if v.get("required_delivery_met") is not True:
+            return f"{STAGE_NAME[last]}必需交付不满足（质疑或核验席未提交有效、表决可解析或票源核实的产物），按规约不能判为通过"
+        if v.get("strong_objections"):
+            return f"{STAGE_NAME[last]}存在强席位最终异议，按规约不能判为通过"
+        if v.get("strong_unparsed"):
+            return f"{STAGE_NAME[last]}存在强席位表决无法解析，按规约不能判为通过"
+        if not isinstance(v.get("approving_origins"), int) or v.get("approving_origins") < 2:
+            return f"{STAGE_NAME[last]}跨规范来源赞成票不足两家（同源赞成去重后不足 2 票），按规约不能判为通过"
+    elif v:
+        if v.get("required_delivery_met") is False:
+            return f"{STAGE_NAME[last]}必需交付不满足（质疑或核验席未提交有效、表决可解析或票源核实的产物），按规约不能判为通过"
+        if v.get("strong_unparsed"):
+            return f"{STAGE_NAME[last]}存在强席位表决无法解析，按规约不能判为通过"
+        if "approving_origins" in v and v.get("approving_origins", 0) < 2:
+            return f"{STAGE_NAME[last]}跨规范来源赞成票不足两家（同源赞成去重后不足 2 票），按规约不能判为通过"
     return None
 
 
@@ -1250,9 +1840,9 @@ def stage_done(wd, stage, invalid=frozenset()):
     return bool(r and r.get("status") == "done" and (stage != "final" or r.get("passed") is True))
 
 
-def progress_snapshot(wd, current=None, waiting=None, failed=None, invalid=frozenset(), quorum=None, final_reviewed=None):
+def progress_snapshot(wd, current=None, waiting=None, failed=None, invalid=frozenset(), quorum=None, final_reviewed=None, compat=False, trusted=None):
     """final_reviewed 为 False 时（执行器尚未确认终审通过），定稿阶段即使已写出终稿也不显示为完成；None 时只看阶段结果"""
-    skip = skipped_stages(wd, invalid, quorum)
+    skip = skipped_stages(wd, invalid, quorum, compat=compat, trusted=trusted)
     stages = []
     for key, name, _ in STAGES:
         r = {} if key in invalid else (load_result(wd, key) or {})
@@ -1402,6 +1992,11 @@ def check_review_result(wd, stage, result):
     if warning:
         return [], None, warning
     verdict = {**verdict, "_source": source}
+    return missing_strong_objections(result, verdict, review_dir(stage)), verdict, None
+
+
+def missing_strong_objections(result, verdict, artifact_dir):
+    source = verdict["_source"]
     blocking = result.get("blocking")
     seat_texts = [blocking_seat_text(b) for b in blocking] if isinstance(blocking, list) else []
     missing = []
@@ -1415,10 +2010,10 @@ def check_review_result(wd, stage, result):
         missing.append({
             "seat": f"{STRONG_SEATS[seat['seat']]} {seat.get('persona') or ''}".strip(),
             "issue": f"{what}，阶段结果未记录该席位的阻塞项；由执行器按讨论组入口的 {source} 补记，修订时须对照原文逐条处理",
-            "location": f"{review_dir(stage)}/{phase}/{seat['index']:02d}-{persona_slug(seat.get('persona'))}.md",
+            "location": f"{artifact_dir}/{phase}/{seat['index']:02d}-{persona_slug(seat.get('persona'))}.md",
             "source": "worker",
         })
-    return missing, verdict, None
+    return missing
 
 
 # ----- 执行器发起的终审：从入口输出的原始事件流派生结果 -----
@@ -1433,6 +2028,7 @@ REVIEW_VERDICTS = ("APPROVE", "REVISE", "REJECT", "BLOCK")
 REVIEW_MATERIALS = {  # 名称: (文件名, 是否必读)
     "final": ("final.md", True), "diff": ("diff.patch", True), "request": ("request.md", True),
     "sources": ("sources.md", True), "base": ("base.md", False), "original": ("original.md", False),
+    "objections": ("objections.json", True), "council": ("council.md", True),
 }
 _LINE_NO_PREFIX = re.compile(r"^\s*\d+(?:\t|:|: | +\| ?)")
 # Codex 只把命令输出的首尾部分交给模型（超过行数或字节上限时截去中间，事件流里仍是全文；上限见 openai/codex#6476，
@@ -1462,16 +2058,47 @@ def prose_lines(text):
     return None if fence else lines
 
 
+OBJECTION_VERDICT_RE = re.compile(r"^OBJECTION_VERDICT:\s*([0-9a-fA-F]{64})\s+(ACCEPT_FIX|ACCEPT_REBUTTAL|REJECT)$")
+
+
+class ReviewReply(tuple):
+    def __new__(cls, verdict, requires_council, objections=None, duplicates=None, invalid_lines=None):
+        return super().__new__(cls, (verdict, requires_council))
+
+    def __init__(self, verdict, requires_council, objections=None, duplicates=None, invalid_lines=None):
+        self.verdict = verdict
+        self.requires_council = requires_council
+        self.objections = objections or {}
+        self.duplicates = duplicates or set()
+        self.invalid_lines = invalid_lines or []
+
+
 def parse_review_reply(text):
     """终审回复的表决与修订分类：最后一个非空正文行须恰为 VERDICT: <枚举>，其前一行为 REQUIRES_COUNCIL: true/false/unknown。
-    返回 (表决或 None, "true"/"false"/"unknown")"""
+    前置行允许 OBJECTION_VERDICT: <完整机器 ID> ACCEPT_FIX|ACCEPT_REBUTTAL|REJECT。
+    返回 ReviewReply（兼容 (verdict, requires_council) 元组）"""
     lines = prose_lines(text or "")
     if not lines:
-        return None, "unknown"
+        return ReviewReply(None, "unknown")
     m = re.fullmatch(r"VERDICT:\s*([A-Z]+)", lines[-1])
     verdict = m.group(1) if m and m.group(1) in REVIEW_VERDICTS else None
     rc = re.fullmatch(r"REQUIRES_COUNCIL:\s*(true|false|unknown)", lines[-2]) if len(lines) >= 2 else None
-    return verdict, rc.group(1) if rc else "unknown"
+
+    objections = {}
+    duplicates = set()
+    invalid_lines = []
+    for line in (lines[:-2] if len(lines) >= 2 else []):
+        if line.startswith("OBJECTION_VERDICT:"):
+            m_obj = OBJECTION_VERDICT_RE.fullmatch(line.strip())
+            if m_obj:
+                oid = m_obj.group(1).lower()
+                decision = m_obj.group(2)
+                if oid in objections:
+                    duplicates.add(oid)
+                objections[oid] = decision
+            else:
+                invalid_lines.append(line.strip()[:100])
+    return ReviewReply(verdict, rc.group(1) if rc else "unknown", objections, duplicates, invalid_lines)
 
 
 def _output_lines(text):
@@ -1489,7 +2116,7 @@ def review_delivery(commands, materials):
     """commands：[(命令, 输出, 退出码)]；materials：{名称: 文本}。返回 {名称: {"required", "lines", "missing", "complete"}}"""
     result = {}
     for name, text in materials.items():
-        fname, required = REVIEW_MATERIALS[name]
+        fname, required = REVIEW_MATERIALS.get(name, (f"{name}.md", False))
         want = {l.rstrip() for l in text.splitlines() if l.strip()}
         seen = set()
         for command, output, code in commands:
@@ -1575,6 +2202,12 @@ def review_request(topic, base_record, materials):
         + ("6. 核对终稿文首版本号相对 original.md 的升位是否与修订幅度相符（第一位：核心结论、总体建议或建议优先级改变，或范围、主体结构重写；"
            "第二位：结论不变的内容完善与事实纠正；第三位：只改措辞、格式、链接、笔误）。不符时作为建议列出，不据此投 REVISE。\n"
            if topic.get("kind") == "report_review" else "")
+        + ("\n7. 逐项核对第三方核验异议（见 objections.json）。对每项异议，在倒数两行之前输出：\n"
+           "   OBJECTION_VERDICT: <完整机器 ID> ACCEPT_FIX|ACCEPT_REBUTTAL|REJECT\n"
+           "   核对申报的 proposedDisposition。FIX 须能在终稿定位修复证据；REBUTTAL 须核实终稿中的反驳依据。申报有误或证据不足时投 REJECT。\n"
+           if "objections" in materials else "")
+        + ("\n8. 完整读取 council.md 中的本轮综合稿、表决和票源记录，对照终稿说明是否采纳或有依据地调整了讨论结论。"
+           "投票只辅助判断；对存在实质差异的结论核实依据，异议处置仍须逐项对账。\n" if "council" in materials else "")
         + "\n"
         "回复的最后两个非空正文行依次为 `REQUIRES_COUNCIL: true|false|unknown` 与 `VERDICT: APPROVE|REVISE|REJECT|BLOCK`。\n"
     )
@@ -1582,10 +2215,11 @@ def review_request(topic, base_record, materials):
 
 def derive_review(raw_events, stderr_text, code, timed_out, overflow, materials, identity):
     """按调用约定派生终审结果。materials：{名称: 文本}，identity：{名称: SHA-256}。
-    valid 表示这是一次有效的复核（入口正常退出、材料交付完整、表决可解析）；passed 另要求表决为 APPROVE"""
+    valid 表示这是一次有效的复核（入口正常退出、材料交付完整、表决可解析）；passed 另要求表决为 APPROVE 且第三方核验异议全部一对一认可"""
     ev = parse_review_events(raw_events)
     delivery = review_delivery(ev["commands"], materials)
-    verdict, requires = parse_review_reply(ev["message"]) if ev["message"] else (None, "unknown")
+    reply = parse_review_reply(ev["message"]) if ev["message"] else ReviewReply(None, "unknown")
+    verdict, requires = reply.verdict, reply.requires_council
     reasons = []
     if timed_out:
         reasons.append(f"终审超过 {REVIEW_TIMEOUT_SEC} 秒未结束，已终止")
@@ -1596,11 +2230,45 @@ def derive_review(raw_events, stderr_text, code, timed_out, overflow, materials,
         reasons.append("事件流超出保存上限，无法完整判定")
     short = [n for n, d in delivery.items() if d["required"] and not d["complete"]]
     if short:
-        reasons.append("以下材料没有完整读取：" + "、".join(f"{REVIEW_MATERIALS[n][0]}（缺 {delivery[n]['missing']}/{delivery[n]['lines']} 行）" for n in short))
+        reasons.append("以下材料没有完整读取：" + "、".join(f"{REVIEW_MATERIALS.get(n, (n, True))[0]}（缺 {delivery[n]['missing']}/{delivery[n]['lines']} 行）" for n in short))
     if ev["message"] is None:
         reasons.append("没有终审回复")
     elif verdict is None:
         reasons.append("终审回复的表决行无法解析（最后一个正文行须为 VERDICT: APPROVE/REVISE/REJECT/BLOCK）")
+
+    # 用 worker 冻结的异议与处置申报对账，宿主工作区的展示文件没有判定权。
+    expected = {}
+    if "objections" in materials:
+        try:
+            items = json.loads(materials["objections"])
+            if not isinstance(items, list) or not items:
+                raise ValueError("empty objections")
+            for item in items:
+                oid = item["id"]
+                if not re.fullmatch(r"[a-f0-9]{64}", oid) or oid in expected:
+                    raise ValueError("invalid objection id")
+                expected[oid] = {"FIX": "ACCEPT_FIX", "REBUTTAL": "ACCEPT_REBUTTAL"}[item["proposedDisposition"]["action"]]
+        except (ValueError, TypeError, KeyError):
+            reasons.append("终审异议材料缺少唯一合法的 ID 或处置类别")
+
+    if reply.invalid_lines:
+        reasons.append("终审回复包含格式非法的异议裁决行：" + "、".join(reply.invalid_lines[:3]))
+    if reply.duplicates:
+        reasons.append("终审回复包含重复的异议裁决行：" + "、".join(sorted(reply.duplicates)[:3]))
+    missing_ids = expected.keys() - reply.objections.keys()
+    if missing_ids:
+        reasons.append(f"终审回复未裁决全部第三方核验异议（缺 {len(missing_ids)} 项）：" + "、".join(sorted(missing_ids)[:3]))
+    unknown_ids = reply.objections.keys() - expected.keys()
+    if unknown_ids:
+        reasons.append("终审回复包含未登记的未知异议 ID：" + "、".join(sorted(unknown_ids)[:3]))
+    rejected_ids = [oid for oid, dec in reply.objections.items() if dec == "REJECT"]
+    if rejected_ids:
+        reasons.append("终审判定驳回第三方核验异议处置（REJECT），不予放行：" + "、".join(sorted(rejected_ids)[:3]))
+    mismatched = [oid for oid in expected.keys() & reply.objections.keys()
+                  if reply.objections[oid] not in (expected[oid], "REJECT")]
+    if mismatched:
+        reasons.append("终审裁决与申报处置类别不一致：" + "、".join(sorted(mismatched)[:3]))
+
     valid = not reasons
     if valid and verdict != "APPROVE":
         reasons.append(f"终审表决为 {verdict}")
@@ -1609,6 +2277,7 @@ def derive_review(raw_events, stderr_text, code, timed_out, overflow, materials,
         "version": REVIEW_RESULT_VERSION, "derived_at": now_iso(), "exit_code": code, "timed_out": bool(timed_out),
         "entry": review_entry_header(stderr_text), "thread_id": ev["thread_id"], "identity": identity,
         "delivery": delivery, "commands": len(ev["commands"]), "verdict": verdict, "requires_council": requires,
+        "objection_verdicts": reply.objections,
         "usage": ev["usage"], "turns": ev["turns"], "errors": ev["errors"][:20], "quota_exhausted": quota,
         "valid": valid, "passed": valid and verdict == "APPROVE", "reasons": reasons,
         "message": (ev["message"] or "")[:65536],
@@ -1765,47 +2434,192 @@ def validate_collected(raw):
         v = json.loads(raw)
     except (ValueError, TypeError):
         return None
-    if not isinstance(v, dict) or v.get("version") != 1 or not isinstance(v.get("claude"), list) or not isinstance(v.get("codex"), list):
+    if not isinstance(v, dict):
+        return None
+    ver = v.get("version")
+    if ver == 1:
+        if not isinstance(v.get("claude"), list) or not isinstance(v.get("codex"), list):
+            return None
+    elif ver == 2:
+        if not isinstance(v.get("sessions"), list):
+            return None
+    else:
         return None
     claude = []
-    for x in v["claude"][:2000]:
-        if not isinstance(x, dict) or not isinstance(x.get("models"), list):
-            continue
-        models = [{"model": str(b.get("model") or "unknown")[:80], "tier": "long" if b.get("tier") == "long" else "",
-                   "messages": _nonneg_int(b.get("messages")), **{k: _nonneg_int(b.get(k)) for k in CLAUDE_TOKEN_KEYS}}
-                  for b in x["models"][:20] if isinstance(b, dict)]
-        claude.append({"session_id": str(x.get("session_id") or "")[:80], "cwd": str(x.get("cwd") or "")[:300],
-                       "project": str(x.get("project") or "")[:200], "first_at": str(x.get("first_at") or "")[:30],
-                       "last_at": str(x.get("last_at") or "")[:30], "subagent_messages": _nonneg_int(x.get("subagent_messages")),
-                       "marker_seen": x.get("marker_seen") is True, "models": models})
     codex = []
-    for x in v["codex"][:2000]:
-        if not isinstance(x, dict) or not isinstance(x.get("usage"), dict):
-            continue
-        codex.append({"session_id": str(x.get("session_id") or "")[:80], "cwd": str(x.get("cwd") or "")[:300],
-                      "model": str(x.get("model") or "")[:80] or None, "effort": str(x.get("effort") or "")[:20] or None,
-                      "first_at": str(x.get("first_at") or "")[:30], "last_at": str(x.get("last_at") or "")[:30],
-                      "usage": {k: _nonneg_int(x["usage"].get(k)) for k in CODEX_TOKEN_KEYS}, "partial": x.get("partial") is True,
-                      "marker_seen": x.get("marker_seen") is True})
+    agy = []
+    opencode = []
+    if ver == 2:
+        for s in v.get("sessions", [])[:5000]:
+            if not isinstance(s, dict):
+                continue
+            r = s.get("runnerType")
+            if r == "claude" and isinstance(s.get("models"), list):
+                models = [{"model": str(b.get("model") or "unknown")[:80], "tier": "long" if b.get("tier") == "long" else "",
+                           "messages": _nonneg_int(b.get("messages")), **{k: _nonneg_int(b.get(k)) for k in CLAUDE_TOKEN_KEYS}}
+                          for b in s["models"][:20] if isinstance(b, dict)]
+                claude.append({"session_id": str(s.get("session_id") or "")[:80], "cwd": str(s.get("cwd") or "")[:300],
+                               "project": str(s.get("project") or "")[:200], "first_at": str(s.get("first_at") or "")[:30],
+                               "last_at": str(s.get("last_at") or "")[:30], "subagent_messages": _nonneg_int(s.get("subagent_messages")),
+                               "marker_seen": s.get("marker_seen") is True, "models": models})
+            elif r == "codex" and isinstance(s.get("usage"), dict):
+                codex.append({"session_id": str(s.get("session_id") or "")[:80], "cwd": str(s.get("cwd") or "")[:300],
+                              "model": str(s.get("model") or "")[:80] or None, "effort": str(s.get("effort") or "")[:20] or None,
+                              "first_at": str(s.get("first_at") or "")[:30], "last_at": str(s.get("last_at") or "")[:30],
+                              "usage": {k: _nonneg_int(s["usage"].get(k)) for k in CODEX_TOKEN_KEYS}, "partial": s.get("partial") is True,
+                              "marker_seen": s.get("marker_seen") is True})
+            elif r == "agy" and isinstance(s.get("usage"), dict):
+                agy.append({"session_id": str(s.get("session_id") or "")[:80], "cwd": str(s.get("cwd") or "")[:300],
+                            "model": str(s.get("model") or "")[:80] or None, "effort": str(s.get("effort") or "")[:20] or None,
+                            "first_at": str(s.get("first_at") or "")[:30], "last_at": str(s.get("last_at") or "")[:30],
+                            "usage": {k: _nonneg_int(s["usage"].get(k)) for k in ("input_tokens", "output_tokens")},
+                            "partial": s.get("partial") is True, "marker_seen": s.get("marker_seen") is True})
+            elif r == "opencode" and isinstance(s.get("usage"), dict):
+                opencode.append({"session_id": str(s.get("session_id") or "")[:80], "cwd": str(s.get("cwd") or "")[:300],
+                                "model": str(s.get("model") or "")[:80] or None, "effort": str(s.get("effort") or "")[:20] or None,
+                                "first_at": str(s.get("first_at") or "")[:30], "last_at": str(s.get("last_at") or "")[:30],
+                                "usage": {k: _nonneg_int(s["usage"].get(k)) for k in ("input_tokens", "output_tokens")},
+                                "partial": s.get("partial") is True, "marker_seen": s.get("marker_seen") is True})
+    else:
+        for x in v.get("claude", [])[:2000]:
+            if not isinstance(x, dict) or not isinstance(x.get("models"), list):
+                continue
+            models = [{"model": str(b.get("model") or "unknown")[:80], "tier": "long" if b.get("tier") == "long" else "",
+                       "messages": _nonneg_int(b.get("messages")), **{k: _nonneg_int(b.get(k)) for k in CLAUDE_TOKEN_KEYS}}
+                      for b in x["models"][:20] if isinstance(b, dict)]
+            claude.append({"session_id": str(x.get("session_id") or "")[:80], "cwd": str(x.get("cwd") or "")[:300],
+                           "project": str(x.get("project") or "")[:200], "first_at": str(x.get("first_at") or "")[:30],
+                           "last_at": str(x.get("last_at") or "")[:30], "subagent_messages": _nonneg_int(x.get("subagent_messages")),
+                           "marker_seen": x.get("marker_seen") is True, "models": models})
+        for x in v.get("codex", [])[:2000]:
+            if not isinstance(x, dict) or not isinstance(x.get("usage"), dict):
+                continue
+            codex.append({"session_id": str(x.get("session_id") or "")[:80], "cwd": str(x.get("cwd") or "")[:300],
+                          "model": str(x.get("model") or "")[:80] or None, "effort": str(x.get("effort") or "")[:20] or None,
+                          "first_at": str(x.get("first_at") or "")[:30], "last_at": str(x.get("last_at") or "")[:30],
+                          "usage": {k: _nonneg_int(x["usage"].get(k)) for k in CODEX_TOKEN_KEYS}, "partial": x.get("partial") is True,
+                          "marker_seen": x.get("marker_seen") is True})
     errors = [str(e)[:300] for e in v.get("errors", [])[:50]] if isinstance(v.get("errors"), list) else []
-    return {"claude": claude, "codex": codex, "claude_duplicates": _nonneg_int(v.get("claude_duplicates")), "errors": errors}
+    return {"claude": claude, "codex": codex, "agy": agy, "opencode": opencode, "claude_duplicates": _nonneg_int(v.get("claude_duplicates")), "errors": errors}
 
 
 def configured_seats(config, defaults):
-    """合并受信任默认职责与冻结的模型字段；主主持也沿用快照，提供方与顺序固定。"""
-    rows = config.get("rows") if isinstance(config, dict) else None
-    expected = defaults["seats"] + [{"id": "final-review", "provider": "codex"}]
-    if not isinstance(config, dict) or config.get("protocol") != 1 or not isinstance(config.get("id"), str) or not isinstance(rows, list) or len(rows) != 6:
+    """合并受信任默认职责与冻结的模型字段；主主持也沿用快照，支持 protocol 1 和 2。"""
+    if not isinstance(config, dict) or not isinstance(config.get("id") or config.get("configId"), str):
         raise RuntimeError("议题模型快照结构无效")
-    for row, base in zip(rows, expected):
-        if not isinstance(row, dict) or (row.get("id"), row.get("provider")) != (base["id"], base["provider"]):
-            raise RuntimeError("议题模型快照的席位或提供方无效")
-        if not isinstance(row.get("model"), str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,79}", row["model"]) or row["model"] in ("auto", "default", "sonnet", "opus", "haiku"):
-            raise RuntimeError("议题模型 ID 无效")
-        if row.get("effort") not in ("low", "medium", "high", "xhigh", "max"):
-            raise RuntimeError("议题思考强度无效")
-    return {"version": 1, "seats": [dict(base, model=row["model"], effort=row["effort"])
-                                    for base, row in zip(defaults["seats"], rows)]}
+
+    proto = config.get("protocol", 1)
+    if proto == 1:
+        rows = config.get("rows")
+        expected = defaults["seats"] + [{"id": "final-review", "provider": "codex"}]
+        if not isinstance(rows, list) or len(rows) != 6:
+            raise RuntimeError("议题模型快照结构无效")
+        for row, base in zip(rows, expected):
+            if not isinstance(row, dict) or (row.get("id"), row.get("provider")) != (base["id"], base["provider"]):
+                raise RuntimeError("议题模型快照的席位或提供方无效")
+            if not isinstance(row.get("model"), str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,79}", row["model"]) or row["model"] in ("auto", "default", "sonnet", "opus", "haiku"):
+                raise RuntimeError("议题模型 ID 无效")
+            if row.get("effort") not in ("low", "medium", "high", "xhigh", "max"):
+                raise RuntimeError("议题思考强度无效")
+        return {"version": 1, "seats": [dict(base, model=row["model"], effort=row["effort"])
+                                        for base, row in zip(defaults["seats"], rows)]}
+    elif proto == 2:
+        bindings = config.get("bindings") or {}
+        council = config.get("council") or {}
+        council_seats = council.get("seats")
+        out_seats = []
+        for base in defaults["seats"]:
+            sid = base["id"]
+            binding = council_seat_binding(config, sid)
+            runner = binding["runnerType"]
+            model = binding["modelId"]
+            effort = binding.get("effort")
+            upstream = binding["upstreamProviderId"]
+
+            if runner not in ("claude", "codex", "agy", "opencode"):
+                raise RuntimeError(f"议题席位提供方无效: {runner}")
+            if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,79}", model) or model.lower() in ("auto", "default", "sonnet", "opus", "haiku"):
+                raise RuntimeError("议题模型 ID 无效")
+            if effort is not None and effort not in ("low", "medium", "high", "xhigh", "max"):
+                raise RuntimeError("议题思考强度无效")
+
+            if runner == "opencode" and "/" in model and upstream:
+                ns = model.split("/", 1)[0]
+                if ns != upstream:
+                    raise RuntimeError(f"议题席位模型命名空间与上游提供方冲突: {ns} vs {upstream}")
+
+            effective_model = model
+            if runner == "opencode" and upstream and not model.startswith(f"{upstream}/"):
+                effective_model = f"{upstream}/{model}"
+
+            cs = next((s for s in council_seats if isinstance(s, dict) and s.get("id") == sid), None) if isinstance(council_seats, list) else None
+            route_id = binding.get("routeId") or (cs.get("routeId") if cs else None) or "native"
+            route_rev = binding.get("routeRevision") or (cs.get("routeRevision") if cs else None)
+            origin_vendor = binding.get("originVendor")
+            model_family = binding.get("modelFamily")
+            canonical_origin = binding.get("canonicalOriginKey") or (cs.get("canonicalOriginKey") if cs else None)
+            if runner == "claude" and route_id not in ("native", "route-anthropic-native"):
+                all_routes = []
+                if isinstance(config.get("routes"), list):
+                    all_routes.extend(config["routes"])
+                all_routes.extend(load_registered_routes())
+                r_obj = next((r for r in all_routes if isinstance(r, dict) and r.get("id") == route_id), None)
+                if r_obj:
+                    if not route_rev:
+                        route_rev = str(r_obj.get("version") or r_obj.get("revision") or "1")
+                    m_entry = (r_obj.get("models") or {}).get(model) if isinstance(r_obj.get("models"), dict) else None
+                    if isinstance(m_entry, dict):
+                        if m_entry.get("originVendor"):
+                            origin_vendor = m_entry["originVendor"]
+                        if m_entry.get("modelFamily"):
+                            model_family = m_entry["modelFamily"]
+                    if not origin_vendor and r_obj.get("originVendor"):
+                        origin_vendor = r_obj["originVendor"]
+                    if not model_family and r_obj.get("modelFamily"):
+                        model_family = r_obj["modelFamily"]
+                    if isinstance(m_entry, dict) and (m_entry.get("originVendor") or m_entry.get("modelFamily")):
+                        canonical_origin = f"{origin_vendor}:{model_family}"
+            route_rev = str(route_rev) if route_rev is not None else "1"
+            if not origin_vendor or not model_family:
+                if runner == "claude":
+                    origin_vendor = origin_vendor or "anthropic"
+                    model_family = model_family or "claude"
+                elif runner == "codex":
+                    origin_vendor = origin_vendor or "openai"
+                    model_family = model_family or "gpt"
+                elif runner == "agy":
+                    origin_vendor = origin_vendor or "google"
+                    model_family = model_family or "gemini"
+                elif runner == "opencode":
+                    origin_vendor = origin_vendor or (upstream or "opencode")
+                    model_family = model_family or model
+            if not canonical_origin and origin_vendor and model_family:
+                canonical_origin = f"{origin_vendor}:{model_family}"
+            voting_policy = binding.get("votingPolicy") or (cs.get("votingPolicy") if cs else None)
+            if not voting_policy:
+                role = base.get("role") or base.get("seat") or sid
+                if role == "skeptic":
+                    voting_policy = "strong"
+                elif role == "advisor":
+                    voting_policy = "ordinary_optional"
+                elif role in ("chair", "primary-chair", "secondary-chair"):
+                    voting_policy = "non_voting"
+                elif role == "verifier":
+                    if runner == "claude" and origin_vendor == "anthropic" and model_family == "claude":
+                        voting_policy = "strong"
+                    else:
+                        voting_policy = "ordinary_required"
+                else:
+                    voting_policy = "non_voting"
+
+            seat_obj = dict(base, provider=runner, model=effective_model, effort=effort,
+                            routeId=route_id, routeRevision=route_rev,
+                            originVendor=origin_vendor, modelFamily=model_family,
+                            canonicalOriginKey=canonical_origin, votingPolicy=voting_policy)
+            out_seats.append(seat_obj)
+        return {"version": 1, "seats": out_seats}
+    else:
+        raise RuntimeError("议题模型快照协议版本无效")
 
 
 def write_model_snapshot(seats):
@@ -1838,12 +2652,56 @@ def write_model_snapshot(seats):
 
 
 def load_seat_models(seats=None):
-    """冻结清单中 (提供方, 模型) → 席位 id 列表；旧调用无快照时只读默认清单作标注"""
+    """冻结清单中 (提供方, 模型) → 席位 id 列表；旧调用无快照时只读默认清单作标注。
+    支持 protocol 1 (rows / seats) 与 protocol 2 (bindings / council.seats) 结构。"""
     if seats is None:
         try:
             seats = json.loads(safe_read(HOME, ".claude", "council-seats.json", limit=256 * 1024)).get("seats")
         except (OSError, ValueError, AttributeError):
             return {}
+    elif isinstance(seats, dict):
+        if seats.get("protocol") == 2 or "bindings" in seats:
+            bindings = seats.get("bindings") or {}
+            parsed_seats = []
+            for s in (seats.get("council", {}).get("seats") or []):
+                if isinstance(s, dict):
+                    b = bindings.get(s.get("bindingRef")) or {}
+                    r_vals = [str(b.get(k)).strip() for k in ("runnerType", "runner", "provider")
+                              if b.get(k) not in (None, "") and str(b.get(k)).strip()]
+                    if len(set(r_vals)) > 1:
+                        raise RuntimeError(f"议题席位执行器字段冲突: {r_vals}")
+                    runner = r_vals[0] if r_vals else None
+
+                    m_vals = [str(b.get(k)).strip() for k in ("modelId", "model")
+                              if b.get(k) not in (None, "") and str(b.get(k)).strip()]
+                    if len(set(m_vals)) > 1:
+                        raise RuntimeError(f"议题席位模型字段冲突: {m_vals}")
+                    model = m_vals[0] if m_vals else None
+
+                    u_vals = [str(b.get(k)).strip() for k in ("upstreamProviderId", "upstream")
+                              if b.get(k) not in (None, "") and str(b.get(k)).strip()]
+                    if len(set(u_vals)) > 1:
+                        raise RuntimeError(f"议题席位上游提供方字段冲突: {u_vals}")
+                    upstream = u_vals[0] if u_vals else None
+
+                    if runner == "opencode" and model and "/" in model and upstream:
+                        ns = model.split("/", 1)[0]
+                        if ns != upstream:
+                            raise RuntimeError(f"议题席位模型命名空间与上游提供方冲突: {ns} vs {upstream}")
+                    if runner == "opencode" and upstream and model and not model.startswith(f"{upstream}/"):
+                        model = f"{upstream}/{model}"
+                    parsed_seats.append({"id": s.get("id"), "provider": runner, "model": model})
+            if "finalReview" in seats and isinstance(seats["finalReview"], dict):
+                b = bindings.get(seats["finalReview"].get("bindingRef")) or {}
+                parsed_seats.append({"id": "final-review", "provider": b.get("runnerType") or "codex", "model": b.get("modelId")})
+            seats = parsed_seats
+        elif "rows" in seats and isinstance(seats["rows"], list):
+            seats = seats["rows"]
+        elif "seats" in seats and isinstance(seats["seats"], list):
+            seats = seats["seats"]
+        else:
+            seats = []
+
     out = {}
     for x in seats if isinstance(seats, list) else []:
         if isinstance(x, dict) and x.get("id") in SEAT_LABELS and isinstance(x.get("model"), str):
@@ -1874,7 +2732,10 @@ def classify_session(provider, session_id, cwd, project, host_session, home, wor
     cgroup 中（owner_pids）：同一账号同期的其他研讨不在这个 cgroup 里，无论其正文或工具输出出现什么都不会被认领。
     不能证明的记为 unbound，不计入本议题，并按同期会话处理。会话记录中是否出现当前讨论目录名（marker_seen）只作为线索记录。
     讨论目录内的其他会话须位于当前议题目录下"""
-    if provider == "claude" and host_session and session_id == host_session:
+    if isinstance(host_session, (set, list, tuple, frozenset)):
+        if (provider, session_id) in host_session or session_id in host_session:
+            return "host"
+    elif host_session and session_id == host_session:
         return "host"
     if "octopus-consultative" in cwd or "octopus-consultative" in project:
         return "seat" if seat_owner_pid(cwd, project) in owner_pids else "unbound"
@@ -1892,7 +2753,7 @@ def call_total_tokens(provider, tokens):
     """不重叠的 token 总量。Claude 的输入、输出、缓存读取与缓存写入分别计费、互不包含，直接相加；
     Codex 的 cached_input_tokens 是 input_tokens 的分项、reasoning_output_tokens 是 output_tokens 的分项
     （见 openai/codex 的 codex-rs/protocol/src/protocol.rs：non_cached_input = input - cached），只取输入加输出"""
-    if provider == "codex":
+    if provider in ("codex", "agy", "opencode"):
         return tokens.get("input_tokens", 0) + tokens.get("output_tokens", 0)
     return sum(tokens.get(k, 0) for k in CLAUDE_TOKEN_KEYS)
 
@@ -1912,8 +2773,22 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
                           "owner_pid": seat_owner_pid(x["cwd"], x["project"]), "marker_seen": x.get("marker_seen", False),
                           "cost_usd": cost, "cost_estimated": estimated})
     for x in collected["codex"]:
-        kind = classify_session("codex", x["session_id"], x["cwd"], "", None, home, workdir, x.get("marker_seen", False), owner_pids)
+        kind = classify_session("codex", x["session_id"], x["cwd"], "", host_session, home, workdir, x.get("marker_seen", False), owner_pids)
         calls.append({"provider": "codex", "kind": kind, "seat": seat_label("codex", x["model"], seat_models) if kind == "seat" else None,
+                      "session_id": x["session_id"], "archive": archive if kind == "seat" else None, "model": x["model"],
+                      "effort": x["effort"], "first_at": x["first_at"], "last_at": x["last_at"], "partial": x["partial"],
+                      "owner_pid": seat_owner_pid(x["cwd"], ""), "marker_seen": x.get("marker_seen", False),
+                      "tokens": x["usage"], "cost_usd": None, "cost_estimated": False})
+    for x in collected.get("agy", []):
+        kind = classify_session("agy", x["session_id"], x["cwd"], "", host_session, home, workdir, x.get("marker_seen", False), owner_pids)
+        calls.append({"provider": "agy", "kind": kind, "seat": seat_label("agy", x["model"], seat_models) if kind == "seat" else None,
+                      "session_id": x["session_id"], "archive": archive if kind == "seat" else None, "model": x["model"],
+                      "effort": x["effort"], "first_at": x["first_at"], "last_at": x["last_at"], "partial": x["partial"],
+                      "owner_pid": seat_owner_pid(x["cwd"], ""), "marker_seen": x.get("marker_seen", False),
+                      "tokens": x["usage"], "cost_usd": None, "cost_estimated": False})
+    for x in collected.get("opencode", []):
+        kind = classify_session("opencode", x["session_id"], x["cwd"], "", host_session, home, workdir, x.get("marker_seen", False), owner_pids)
+        calls.append({"provider": "opencode", "kind": kind, "seat": seat_label("opencode", x["model"], seat_models) if kind == "seat" else None,
                       "session_id": x["session_id"], "archive": archive if kind == "seat" else None, "model": x["model"],
                       "effort": x["effort"], "first_at": x["first_at"], "last_at": x["last_at"], "partial": x["partial"],
                       "owner_pid": seat_owner_pid(x["cwd"], ""), "marker_seen": x.get("marker_seen", False),
@@ -1934,10 +2809,12 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
     return calls, totals
 
 
-def account_change(pre_raw, post_raw, concurrent, now=None):
+def account_change(pre_raw, post_raw, concurrent, now=None, is_compat=False):
     """Claude 账号额度在两次快照之间的变化（同期账号变化，含同一账号在其他设备上的使用）。
     快照缺失、跨过重置（重置时间变化超过数分钟或用量下降）、任一端取不到重置时间（无法确认是否跨过重置）、有并发会话或无法确认有无并发
     （concurrent 为 None）时不算净消耗"""
+    if is_compat:
+        return {"label": "同期账号变化（兼容路由额度未知）", "status": "unknown", "reason": "兼容路由额度未知"}
     pre, post = parse_claude_usage(pre_raw) if pre_raw else {}, parse_claude_usage(post_raw) if post_raw else {}
     rp, rq = parse_usage_resets(pre_raw) if pre_raw else {}, parse_usage_resets(post_raw) if post_raw else {}
     out = {"label": "同期账号变化（账号级，含同一账号在其他设备上的使用）"}
@@ -1961,18 +2838,28 @@ def account_change(pre_raw, post_raw, concurrent, now=None):
 
 
 ACCOUNT_STATUS = {"missing": "快照缺失", "reset": "跨过重置", "reset_unknown": "无法确认是否跨过重置",
-                  "concurrent": "有同期会话", "unverified": "无法确认有无同期会话"}
+                  "concurrent": "有同期会话", "unverified": "无法确认有无同期会话", "unknown": "兼容路由额度未知"}
 
 
 def seat_usage_summary(seats):
     """后台动态的席位用量摘要：可归属成本按宿主与各席位列出，Codex 无单价时列 token 数；账号变化单列"""
-    if seats.get("collect_error"):
+    if seats.get("collect_error") and not seats.get("calls"):
         return f"席位用量未采集（{seats['collect_error']}）"
     totals = seats.get("totals") or {}
     def money(t):
         return f"${t['cost_usd']:.2f}" if t.get("priced") else f"{t['tokens'] / 1e4:.1f} 万 token"
     items = [f"{key.split(':', 2)[2]}（{key.split(':', 2)[1]}）{money(t)}" for key, t in sorted(totals.items()) if key.startswith("seat:")]
-    out = "席位：" + ("、".join(items) if items else "无")
+    
+    missing_runners = seats.get("missing_runners") or []
+    incomplete = bool(seats.get("incomplete_attribution"))
+    missing_desc = f"{'、'.join(missing_runners)}未采集" if missing_runners else "部分席位未采集"
+
+    if items:
+        out = "席位：" + "、".join(items)
+        if incomplete:
+            out += f"（{missing_desc}）"
+    else:
+        out = "席位：" + (f"采集缺失（{missing_desc}）" if incomplete else "无")
     if "discussion" in totals:
         out += f"；讨论目录内其他会话 {money(totals['discussion'])}"
     if "unbound" in totals:
@@ -2028,11 +2915,12 @@ STAGE_PROMPTS = {
 - 把正式产物归档到 {dir}/review-r{n}/，其中 summary.json、verdict.json、responses/、critiques/（互评阶段原文）、revisions/（deep 深度的修订原文，有则保留）与 synthesis.md 必须保留，文件名不改；本轮按意见收集采纳时只有 summary.json、verdict.json 与 responses/。
 - 入口输出“意见收集完成”（verdict.json 的 collected_only=true）表示插件法定人数未满足、停在独立意见阶段：本轮不能判为通过，但不是研讨未完成，不要为凑法定人数重跑。此时 strong_objections 列出的是强席位在独立作答阶段（responses）的异议，同样是本轮的阻塞项，照常写入 blocking，由修订阶段处理，下一轮复审再表决。
 - 判定阻塞项以 verdict.json 为准：summary.json 的法定人数只反映独立作答阶段；verdict.json 的 strong_objections 列出核验席、质疑席最终表决为异议的席位，strong_unparsed 列出表决无法解析的强席位，passable=false 时本轮不能判为通过（原因见 not_passable_reasons）。对其中每个席位，读该席位对应阶段的原文，把阻塞项写入 blocking。
+- verdict.json 中记录的 ordinary_objections（第三方核验席提出的异议清单）是需要对账核销的正式异议：主持人须对照原文逐项检查并记录到阶段结果的 blocking 或相应说明中，以便修订阶段逐条处理与闭环。
 - 本阶段特有字段："archive_dir"（本阶段采用的正式运行归档目录，相对讨论目录，如 runs/r{n}-2；须是本阶段最新一次正式运行，重跑后填最后一次）、"votes"（各席表决，独立作答与互评分开写）、"quorum"（插件法定人数是否满足，true/false）、"blocking"（强模型席位提出的阻塞项列表，每项含 seat（写明核验席或质疑席及 persona）、issue、location）。
 - 调度器只核对 archive_dir 所指、且为本阶段最新一次正式运行的归档中的 verdict.json：其中的强席位在 blocking 中没有对应阻塞项时，调度器按它补记并通知管理员；该判定缺失或无效时不会改用更早的运行，而是通知管理员人工核对。
 """,
     "revise": """本阶段：处理第 {n} 轮复审意见并修订报告。
-- 逐条处理 {dir}/review-r{n}/ 中的阻塞项（以 verdict.json 的 strong_objections、strong_unparsed 与对应原文为准，包括互评或修订阶段才提出的阻塞项；该轮按意见收集采纳时没有互评，阻塞项来自 responses/ 中各席的独立意见；阶段结果中 source 为 worker 的条目是调度器补记的，同样须处理）：修复，或书面驳回并记入附录；agy 的阻塞项按论证本身是否成立取舍；其余意见按规约作为少数意见收入专节。修订后按规约优先请提出人定向复核。
+- 逐条处理 {dir}/review-r{n}/ 中的阻塞项与第三方核验异议（包括 verdict.json 中的 strong_objections、strong_unparsed 以及 ordinary_objections，对照各席原文逐项回应）：对每项异议，进行修复（并在报告正文中体现并保留引用），或书面驳回并记入附录说明反驳依据；终审阶段将逐一对账核验所有 ordinary_objections，任一遗漏或未闭环将导致终审驳回。
 - 在 {dir}/report/ 生成本轮工作稿：文首版本号写内部标记 {start}-r{n}，文件名为“report-{start}-r{n}.md”（只用 ASCII 字符），并在更新历史中记录本轮修订。
 - 本阶段特有字段："report_file"（新版报告的相对路径）、"blocking_open"（强模型席位的阻塞项是否仍有未闭环，true/false）、"need_next_round"（{next_hint}）。
 """,
@@ -2040,6 +2928,7 @@ STAGE_PROMPTS = {
 - 以最新一轮工作稿为基础定稿。定稿版本号为正式版本{final_hint}，去掉内部标记，更新历史保留各轮内部标记，写入 {dir}/final/<中文报告标题>-<正式版本号>.md。终稿须能独立阅读，不引用本机路径。调度器会按站点附加规约核对终稿，不符合时退回本阶段修改一次。
 - 把终稿引用来源的核实情况写入 {dir}/final/sources.md：逐条列出来源（标题或地址）、核实方式与结论，未能核实的注明原因。
 - 按讨论组规约，终审由调度器经讨论组终审入口发起，复核终稿全文与自第 2 轮送审版以来的全部修订。本阶段不要调用 codex 或 codex-review.sh（工具会拒绝），也不要自行找其他模型代替终审。
+- 如有第三方核验异议，读取 {dir}/objections.json 的展示副本，在阶段结果提供 "objection_dispositions" 对象，键为每项完整异议 ID，值包含 "action"（FIX 或 REBUTTAL）、"location"（终稿章节位置）及 "explanation"（修复说明或反驳依据）。逐项填写，终审独立核对。
 - 本阶段特有字段："report_file"（终稿相对 {dir} 的路径，位于 final/ 下）、"sources_file"（来源核实记录相对 {dir} 的路径）、"title"（报告标题）、"abstract"（报告摘要，200 字以内）、"passed"（除终审外是否满足规约的通过门槛，true/false；为 false 时调度器不发起终审）、"version_bump"（正式版本的升位：新议题填 new，报告再审议填 major、minor 或 patch，须与文首版本号一致）、"minority"（少数意见概述，可选）。
 """,
 }
@@ -2051,7 +2940,7 @@ council 发起方式（讨论组规约的无人值守补充）：
 - 核对席位：scripts/council-run.sh --check --archive-dir {dir}/runs/{stage}-check-<序号> --goal <目标> --depth standard。
 - 引用格式（每次正式运行的任务中都要写明，避免席位被判盲席后整轮重跑）：插件只把“路径:行号”识别为可核实的引用，路径须相对项目根目录、只含 ASCII 字符、指向存在的文件，行号不超过该文件的行数。要求各席每处引用都写完整相对路径加行号，如 {dir}/report/report-v1.6-r2.md:12 或 {dir}/sota/r1-brief.md:3；不要只写文件名或“:行号”简写，不要用别名、绝对路径（含 /tmp、/data 下的路径）或 Markdown 链接代替。所引文件名含非 ASCII 字符时（如之前的尝试留下的中文文件名报告），先在 {dir}/sota/ 放一份 ASCII 文件名、逐字节相同的副本，任务中改引该副本，并在 notes 中注明。
 - 引文核验（每次正式运行的任务中同样写明）：引作来源原文的文字或代码须与所引文件或已提供的差异材料相符；转述、拟议改动须明确标注，不得当作原文引用。插件 11.15.3 会核验具体引文，不实引文、核验失败或超限可能使席位成为盲席、不计有效票。遇到此类失败时查看 summary.json 中对应席位的 contribution.grounding，核对来源和引文后按退出码 4 的规则处理；不要仅因引文核验失败标记 quota_blocked，不要设置 OCTOPUS_COUNCIL_QUOTE_VERIFY=0 或降低通过门槛绕过。
-- 正式运行：scripts/council-run.sh --collect --archive-dir {dir}/runs/{stage}-<序号> "<议题或复审任务>" --goal <目标> --depth standard。--collect 是入口自己的开关（不传给插件），每次正式运行都要带：插件因投票席位的 APPROVE 不足法定人数而停在独立意见阶段时，只要投票席位的独立意见齐全且有效，入口退出 0 并输出“意见收集完成”，而不是判为研讨不完整。入口默认 --members 5；归档目录必须不存在，每次运行换新序号。入口命令自动获得最长超时，在前台等它结束。
+- 正式运行：scripts/council-run.sh --collect --archive-dir {dir}/runs/{stage}-<序号> "<议题或复审任务>" --goal <目标> --depth standard。--collect 是入口自己的开关（不传给插件），每次正式运行都要带：插件因投票席位的 APPROVE 不足法定人数而停在独立意见阶段时，只要投票席位的独立意见齐全且有效，入口退出 0 并输出“意见收集完成”，而不是判为研讨不完整。引用材料用 --context-file 逐份附上，隔离执行的兼容席位仅能读取提示内联的材料。入口默认 --members 5；归档目录必须不存在，每次运行换新序号。入口命令自动获得最长超时，在前台等它结束。
 - 按入口退出码处理：
   0 研讨完整完成（是否通过以 verdict.json 的 passable 与规约的阻塞项闭环规则为准），或入口输出“意见收集完成”（verdict.json 的 collected_only=true）：本轮法定人数未满足，无论各席表决如何都不能判为通过，按本阶段说明处理；入口输出“缺席席位：…”时（verdict.json 的 degraded_seats 非空），表示顾问席或第二主持单席缺席、按讨论组规约仍采纳本轮，不要为此重跑，把该行原文写入阶段结果的 notes；
   1 额度有风险：调度器已在本阶段开始前完成额度检查并决定继续，加 --accept-risk、换新归档目录重跑一次；
@@ -2268,6 +3157,9 @@ def build_prompt(wd, stage, topic=None, feedback=None):
         body = STAGE_PROMPTS[stage].format(dir=rel, start=start, final_hint=final_hint)
         if STAGE_KIND[stage] == "council":
             body += COUNCIL_PROMPT.format(dir=rel, stage=stage)
+    if STAGE_KIND[stage] == "council" and compatible_council_seats((topic or {}).get("modelConfig")):
+        body += ("\n本阶段使用独立席位派发。每次阶段会话只允许一份正式归档；席位已经派发后，若入口退出 4，"
+                 "写入 failed 并说明原因，由 worker 发起新尝试。额度预检在派发之前退出 1 时仍可按上述方式重新运行。\n")
     review_hint = ""
     if topic and topic.get("kind") == "report_review":
         review_hint = f"""本任务是已有报告的再次审议，管理员审议要求见 {rel}/input/topic.md，提交时的原报告全文快照见 {rel}/input/report.md。
@@ -2388,6 +3280,225 @@ def self_outdated_libraries():
         return []  # 没有 /proc（如 macOS 本地测试）
 
 
+COUNCIL_PHASE_FILES = {
+    "independent-advice": "responses",
+    "cross-critique": "critiques",
+    "revision-after-critique": "revisions",
+    "chair-synthesis": "synthesis",
+}
+
+
+class CouncilDispatch:
+    """锁定兼容席位输出和票源。summary 与运行参数来自受信任宿主，投票用于辅助判断。"""
+
+    def __init__(self, worker, wd, stage, attempt):
+        self.worker = worker
+        self.wd = Path(wd)
+        self.stage = stage
+        self.attempt = attempt
+        self.run_id = f"{stage}-{attempt}-{secrets.token_hex(8)}"
+        self.topic = str(worker.topic["publicId"])
+        self.generation = worker.generation
+        self.lease = worker.lease_token
+        if not self.lease or self.generation is None:
+            raise RuntimeError("可信 Council 调用缺少议题租约")
+        defaults = json.loads(MODEL_DEFAULTS.read_text())
+        self.plan = configured_seats(worker.model_config, defaults)["seats"]
+        self.compat = set(compatible_council_seats(worker.model_config))
+        try:
+            self.project_env = json.loads(safe_read(HOME, ".claude", "settings.json"))["env"]
+        except FileNotFoundError:
+            self.project_env = {}
+        self.calls = []
+        self.archive = None
+        self.closed = False
+        self.artifacts = {}
+        self.verdict = None
+        self.lock = threading.Lock()
+
+    def request(self, action, payload):
+        with self.lock:
+            if (self.closed or self.verdict is not None or self.worker.cancel.is_set()
+                    or self.worker.lease_token != self.lease or self.worker.generation != self.generation):
+                raise RuntimeError("Council 调度会话已结束或失效")
+            raw_archive = payload.get("archive")
+            if not isinstance(raw_archive, str):
+                raise ValueError("缺少 Council 归档")
+            archive = Path(raw_archive)
+            if not archive.is_absolute():
+                archive = HOME / archive
+            parts = archive.relative_to(self.wd).parts
+            if len(parts) != 2 or parts[0] != "runs" or not re.fullmatch(rf"{self.stage}-\d+", parts[1]):
+                raise ValueError("不属于本阶段的 Council 归档")
+            if self.archive is not None and self.archive != archive:
+                raise ValueError("每次阶段尝试只允许一份 Council 归档")
+            self.archive = archive
+            if action == "dispatch":
+                return self.dispatch(payload)
+            return self.verify(payload, parts)
+
+    def dispatch(self, payload):
+        sid, phase, prompt = (payload.get(k) for k in ("seat", "phase", "prompt"))
+        if (not isinstance(sid, str) or not isinstance(phase, str) or sid not in self.compat
+                or phase not in COUNCIL_PHASE_FILES or not isinstance(prompt, str) or not prompt.strip()):
+            raise ValueError("未知席位、阶段或空提示")
+        key = sid, phase
+        if (key in self.artifacts or (phase == "chair-synthesis" and sid != "primary-chair")
+                or (phase != "independent-advice" and (sid, "independent-advice") not in self.artifacts)
+                or (phase == "revision-after-critique" and (sid, "cross-critique") not in self.artifacts)):
+            raise ValueError("重复或乱序的席位调用")
+        if not seat_isolation_available():
+            raise RuntimeError("独立席位 UID 隔离不可用")
+        row = next(row for row in self.plan if row["id"] == sid)
+        route = self.worker.get_route_by_id(row["routeId"])
+        if not route or str(route.get("version") or "1") != str(row["routeRevision"]):
+            raise RuntimeError("冻结席位路由不可用")
+        configured_timeout = self.project_env.get("OCTOPUS_COUNCIL_TIMEOUT_CLAUDE", "900")
+        if phase == "chair-synthesis":
+            configured_timeout = self.project_env.get("OCTOPUS_COUNCIL_SYNTHESIS_TIMEOUT", configured_timeout)
+        limit = int(configured_timeout)
+        requested_timeout = payload.get("timeoutSeconds", limit)
+        if type(requested_timeout) is not int or not 0 < requested_timeout <= limit:
+            raise ValueError("席位超时必须在冻结项目预算内")
+        timeout = requested_timeout
+        proxy = self.worker.proxy
+        call_id = secrets.token_hex(16)
+        token = proxy.issue_token(self.topic, self.generation, self.lease, self.stage, self.attempt,
+                                  stage_to_round(self.stage), sid, row["model"], route, ttl=timeout + 60, call_id=call_id, request_timeout=timeout)
+        try:
+            # 宿主只提供文本，命令、模型、路由和身份均来自冻结计划。
+            job = {"endpoint": proxy.base_url, "token": token, "model": row["model"], "effort": row.get("effort"),
+                   "prompt": row["responsibility"] + "\n\n" + prompt}
+            proc = run_agent(["--trusted-council-seat"], timeout=timeout, cwd="/", user=SEAT_USER,
+                             input_text=json.dumps(job, ensure_ascii=False),
+                             cancelled=lambda: self.closed or self.worker.cancel.is_set())
+            if len(proc.stdout.encode("utf-8")) > READ_LIMIT:
+                raise RuntimeError("独立席位 CLI 未成功返回")
+            result = json.loads(proc.stdout)
+            if isinstance(result, dict):
+                usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+                cache = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
+                tokens = {"input": _nonneg_int(usage.get("input_tokens")), "output": _nonneg_int(usage.get("output_tokens")),
+                          "cache_read": _nonneg_int(usage.get("cache_read_input_tokens")),
+                          "cache_write_5m": _nonneg_int(cache.get("ephemeral_5m_input_tokens")),
+                          "cache_write_1h": _nonneg_int(cache.get("ephemeral_1h_input_tokens"))}
+                tokens["cache_write_unsplit"] = max(0, _nonneg_int(usage.get("cache_creation_input_tokens"))
+                                                    - tokens["cache_write_5m"] - tokens["cache_write_1h"])
+                reported = result.get("total_cost_usd")
+                self.calls.append({
+                    "provider": "claude", "kind": "seat", "seat": SEAT_LABELS.get(sid, sid),
+                    "seat_id": sid, "phase": phase, "session_id": call_id, "model": row["model"],
+                    "routeId": row["routeId"], "tokens": tokens, "total_tokens": call_total_tokens("claude", tokens),
+                    "cost_usd": None, "cost_estimated": False,
+                    "cli_reported_cost_usd": reported if type(reported) in (int, float) and math.isfinite(reported) and reported >= 0 else None,
+                    "usage_source": "worker-cli-result", "usage_reported": bool(usage), "upstream_billing": "unknown",
+                })
+            body = result.get("result") if isinstance(result, dict) else None
+            if proc.returncode or not isinstance(result, dict) or result.get("type") != "result" or result.get("is_error") is not False or not isinstance(body, str) or not body.strip():
+                raise RuntimeError("独立席位返回无效")
+            # HTTP 响应可先于代理线程入账。等待当前调用的记录，禁止使用历史租约的条目。
+            for _ in range(100):
+                with proxy.lock:
+                    evidence = list(proxy.tokens[token]["evidence"])
+                if evidence:
+                    break
+                time.sleep(0.01)
+            if (len(evidence) != 1 or not evidence[0]["modelVerified"] or evidence[0]["status"] != 200
+                    or self.closed or self.worker.cancel.is_set()):
+                raise RuntimeError("独立席位的真实上游模型无法确认")
+            self.calls[-1].update(upstream_model=evidence[0]["actualModel"],
+                                  canonicalOriginKey=evidence[0]["canonicalOriginKey"])
+            body = body.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
+            if phase == "chair-synthesis" and not any(line.startswith("#") for line in body.splitlines()):
+                body = "# Council Synthesis\n\n" + body
+            output = body.encode("utf-8")
+            self.artifacts[key] = (hashlib.sha256(output).hexdigest(), evidence)
+            return output
+        finally:
+            with proxy.lock:
+                proxy.tokens.pop(token, None)
+
+    def verify(self, payload, archive_parts):
+        raw_summary = payload.get("summary")
+        if not isinstance(raw_summary, str):
+            raise ValueError("缺少 Council summary")
+        summary = (HOME / raw_summary).relative_to(self.archive).parts
+        if len(summary) != 3 or summary[0] != "result" or summary[2] != "summary.json":
+            raise ValueError("无效的 Council summary 路径")
+        depth, rc, collect = payload.get("depth"), payload.get("exitCode"), payload.get("collect")
+        if depth not in ("standard", "deep") or type(rc) is not int or type(collect) is not bool:
+            raise ValueError("无效的 Council 判定参数")
+        verifier = REVIEW_SCRIPTS_DIR / "lib" / "council-result.py"
+        spec = importlib.util.spec_from_file_location("trusted_council_result", verifier)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        phases = ["independent-advice", "cross-critique"]
+        if depth == "deep":
+            phases.append("revision-after-critique")
+        source_paths = {}
+        origins = {row["seat"]: row["canonicalOriginKey"] for row in self.plan}
+        with tempfile.TemporaryDirectory(prefix="trusted-council-", dir=STATE_DIR) as temp:
+            root = Path(temp)
+            plan_path = root / "seats.json"
+            plan_path.write_text(json.dumps(self.plan), encoding="utf-8")
+            run_parts = (*archive_parts, *summary[:-1])
+            summary_path = root / "summary.json"
+            summary_path.write_text(safe_read(self.wd, *run_parts, "summary.json"), encoding="utf-8")
+            proofs = []
+            for index, row in enumerate(self.plan):
+                sid = row["id"]
+                verified_phases, evidence, hashes = set(), [], {}
+                for phase in phases:
+                    target = mod.phase_path(root, COUNCIL_PHASE_FILES[phase], index, row["persona"])
+                    parts = (*run_parts, target.parent.name, target.name)
+                    try:
+                        data = safe_read(self.wd, *parts, errors="strict")
+                    except FileNotFoundError:
+                        continue
+                    if sid in self.compat:
+                        record = self.artifacts.get((sid, phase))
+                        if not record or record[0] != hashlib.sha256(data.encode("utf-8")).hexdigest():
+                            raise RuntimeError(f"兼容席位 {sid} 的 {phase} 产物与可信输出不一致")
+                        verified_phases.add(phase)
+                        evidence.extend(record[1])
+                        hashes[phase] = record[0]
+                    target.parent.mkdir(exist_ok=True)
+                    target.write_text(data, encoding="utf-8")
+                    source_paths[(target.parent.name, target.name)] = "/".join(parts)
+                if sid in self.compat and "independent-advice" in verified_phases:
+                    first = evidence[0]
+                    proofs.append({
+                        "seatId": sid, "verified": True, "modelVerified": True,
+                        "topicPublicId": self.topic, "roundAttempt": self.run_id,
+                        "routeId": row["routeId"], "routeRevision": str(row["routeRevision"]),
+                        "expectedOrigin": first["canonicalOriginKey"], "requestModel": first["requestModel"],
+                        "actualModel": first["actualModel"], "expectedModel": first["expectedModel"],
+                        "requestCorrelationIds": [record["correlationId"] for record in evidence],
+                        "responseSha256": [record["responseSha256"] for record in evidence],
+                        "artifactSha256": hashes,
+                    })
+            try:
+                synthesis = safe_read(self.wd, *run_parts, "synthesis.md", errors="strict")
+            except FileNotFoundError:
+                synthesis = None
+            if synthesis is not None:
+                if "primary-chair" in self.compat:
+                    record = self.artifacts.get(("primary-chair", "chair-synthesis"))
+                    if not record or record[0] != hashlib.sha256(synthesis.encode("utf-8")).hexdigest():
+                        synthesis = None  # 插件可在仅收集意见时留下占位综合稿
+                if synthesis is not None:
+                    (root / "synthesis.md").write_text(synthesis, encoding="utf-8")
+            verdict = mod.verify(plan_path, summary_path, depth, rc, collect, self.topic, self.run_id, proofs)
+            for objection in verdict["ordinary_objections"]:
+                objection["sourceFile"] = source_paths[(objection["stage"], objection["sourceFile"])]
+                objection["canonicalOriginKey"] = origins[objection["seat"]]
+            verdict["synthesis"] = synthesis
+            verdict["summary"] = "/".join((*run_parts, "summary.json"))
+            verdict["_source"] = "/".join((*archive_parts, "verdict.json"))
+        self.verdict = verdict
+        return json.dumps(verdict, ensure_ascii=False).encode("utf-8")
+
+
 class Worker:
     def __init__(self):
         self.state = "idle"
@@ -2412,13 +3523,214 @@ class Worker:
         self.final_review_ok = None  # 本议题已通过的终审结果（私有派生结果），上传前核对终稿摘要
         self.model_config = None
         self.seats_file = None
+        self.council_dispatch = None
+        self.trusted_verdicts = None
         # 部署更新执行器文件后，空闲时自行退出，由 systemd 重启加载新版本（不打断进行中的讨论）
         self.files = self.file_stamps()
+        self.proxy = LoopbackProxy(STATE_DIR)
+        self.proxy.start()
+
+    def get_route_by_id(self, route_id):
+        if not route_id or route_id in ("native", "route-anthropic-native"):
+            return None
+        # 只使用议题冻结快照中的路由；登记在领取后变化、删除或缺少版本时拒绝派发，
+        # 不得回退到最新登记或默认 Anthropic 端点。
+        routes = self.model_config.get("routes") if isinstance(self.model_config, dict) else None
+        if not isinstance(routes, list):
+            return None
+        for r in routes:
+            if isinstance(r, dict) and r.get("id") == route_id:
+                registered = next((item for item in load_registered_routes() if item.get("id") == route_id), None)
+                def route_identity(route):
+                    vendor = route.get("originVendor") or "unknown"
+                    family = route.get("modelFamily") or "unknown"
+                    models = {
+                        key: (value.get("upstreamModel") or key, value.get("originVendor") or vendor,
+                              value.get("modelFamily") or family)
+                        for key, value in (route.get("models") or {}).items()
+                    }
+                    return (str(route.get("version") or "1"), route.get("endpoint"),
+                            route.get("credentialRef") or f"cred-{route_id}", vendor, family,
+                            route.get("originAssurance") or "approved-route", models)
+
+                if not registered or route_identity(r) != route_identity(registered):
+                    raise RuntimeError(f"冻结路由 {route_id} 与当前权威登记不一致，拒绝派发")
+                return r
+        return None
+
+    def get_host_route(self):
+        if not self.model_config or self.model_config.get("protocol") != 2:
+            return None
+        bindings = self.model_config.get("bindings") or {}
+        host_ref = (self.model_config.get("host") or {}).get("bindingRef")
+        if host_ref and host_ref in bindings:
+            binding = bindings[host_ref] or {}
+            rid = binding.get("routeId")
+            if rid and rid not in ("native", "route-anthropic-native"):
+                route = self.get_route_by_id(rid)
+                if not route:
+                    raise RuntimeError(f"冻结路由 {rid} 不在议题快照中，拒绝派发")
+                want_rev = binding.get("routeRevision")
+                if want_rev and str(route.get("version") or route.get("revision") or "1") != str(want_rev):
+                    raise RuntimeError(f"冻结路由 {rid} 的版本与议题快照不一致，拒绝派发")
+                model = binding.get("modelId")
+                if model and not (route.get("models") or {}).get(model):
+                    raise RuntimeError(f"冻结路由 {rid} 缺少模型 {model} 的映射，拒绝派发")
+                return route
+        return None
+
+    def has_any_compat_route(self):
+        if not self.model_config or self.model_config.get("protocol") != 2:
+            return False
+        bindings = self.model_config.get("bindings") or {}
+        host_ref = (self.model_config.get("host") or {}).get("bindingRef")
+        if host_ref and host_ref in bindings:
+            rid = bindings[host_ref].get("routeId")
+            if rid and rid not in ("native", "route-anthropic-native"):
+                return True
+        for s in (self.model_config.get("council") or {}).get("seats", []):
+            b_ref = s.get("bindingRef")
+            if b_ref and b_ref in bindings:
+                rid = bindings[b_ref].get("routeId")
+                if rid and rid not in ("native", "route-anthropic-native"):
+                    return True
+            elif s.get("routeId") and s.get("routeId") not in ("native", "route-anthropic-native"):
+                return True
+        return False
+
+    def is_compatible_route(self):
+        return self.has_any_compat_route()
+
+    def get_active_route_id(self):
+        if not self.model_config or self.model_config.get("protocol") != 2:
+            return "native"
+        bindings = self.model_config.get("bindings") or {}
+        host_ref = (self.model_config.get("host") or {}).get("bindingRef")
+        if host_ref and host_ref in bindings:
+            rid = bindings[host_ref].get("routeId")
+            if rid and rid not in ("native", "route-anthropic-native"):
+                return rid
+        for s in (self.model_config.get("council") or {}).get("seats", []):
+            b_ref = s.get("bindingRef")
+            if b_ref and b_ref in bindings:
+                rid = bindings[b_ref].get("routeId")
+                if rid and rid not in ("native", "route-anthropic-native"):
+                    return rid
+            elif s.get("routeId") and s.get("routeId") not in ("native", "route-anthropic-native"):
+                return s["routeId"]
+        return "native"
+
+    def get_active_route(self):
+        rid = self.get_active_route_id()
+        if rid in ("native", "route-anthropic-native"):
+            return {"id": "native", "endpoint": "https://api.anthropic.com"}
+        return self.get_route_by_id(rid)
+
+    def _objections_priv_path(self, wd):
+        pid = (self.topic or {}).get("publicId") or Path(wd).name
+        return STATE_DIR / "objections" / f"{pid}.json"
+
+    def load_objections_ledger(self, wd):
+        priv_p = self._objections_priv_path(wd)
+        try:
+            data = json.loads(priv_p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"version": 1, "topicId": (self.topic or {}).get("publicId"), "items": []}
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("无法读取私有异议账本") from exc
+        if (not isinstance(data, dict) or not isinstance(data.get("items"), list)
+                or any(not isinstance(item, dict) or not item.get("id") for item in data["items"])):
+            raise RuntimeError("私有异议账本格式无效")
+        ids = [item["id"] for item in data["items"]]
+        if any(not isinstance(oid, str) for oid in ids) or len(set(ids)) != len(ids):
+            raise RuntimeError("私有异议账本包含无效或重复 ID")
+        return data
+
+    def save_objections_ledger(self, wd, ledger):
+        priv_p = self._objections_priv_path(wd)
+        priv_p.parent.mkdir(parents=True, exist_ok=True)
+        _write_private_json(priv_p, ledger)
+        # 单向导出至模型工作区仅供展示，保持 dict 格式
+        try:
+            safe_write(wd, "objections.json", data=json.dumps(ledger, ensure_ascii=False, indent=2))
+        except Exception:
+            pass
+
+    def clear_objections_for_stages(self, wd, stages):
+        ledger = self.load_objections_ledger(wd)
+        items = [it for it in ledger.get("items", []) if it.get("stage") not in stages]
+        if len(items) != len(ledger.get("items", [])):
+            ledger["items"] = items
+            self.save_objections_ledger(wd, ledger)
+
+    def update_objections_ledger(self, wd, stage, new_objections):
+        ledger = self.load_objections_ledger(wd)
+        existing_by_id = {item["id"]: item for item in ledger["items"]}
+        for obj in new_objections:
+            oid = obj.get("id")
+            if not oid:
+                continue
+            expected = str(obj.get("fileSha256") or "").strip().lower()
+            source_file = obj.get("sourceFile")
+            identity = {"stage": stage, "location": obj.get("location"), "sourceFile": source_file, "fileSha256": expected}
+            if oid in existing_by_id:
+                if any(existing_by_id[oid].get(k) != v for k, v in identity.items()):
+                    raise RuntimeError(f"异议 {oid} 的原文身份发生变化，拒绝复用 ID")
+                continue
+            if not source_file or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise RuntimeError(f"异议 {oid} 缺少原文定位或合法摘要")
+            source_content = safe_read(wd, *split_rel(source_file), errors="strict")
+            if hashlib.sha256(source_content.encode("utf-8")).hexdigest() != expected:
+                raise RuntimeError(f"异议 {oid} 的原文摘要不匹配")
+            entry = {
+                "id": oid,
+                "shortId": obj.get("shortId") or oid[:12],
+                **identity,
+                "seat": obj.get("seat"),
+                "canonicalOriginKey": obj.get("canonicalOriginKey"),
+                "content": obj.get("content") or obj.get("summary", ""),
+                "sourceContent": source_content,
+                "derivedAt": now_iso(),
+                "status": "OPEN",
+            }
+            existing_by_id[oid] = entry
+            ledger["items"].append(entry)
+        self.save_objections_ledger(wd, ledger)
+
+    @staticmethod
+    def objection_digest(item):
+        material = {k: v for k, v in item.items() if k not in ("status", "resolution", "proposedDisposition")}
+        return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    def objection_resolved(self, item, report_sha256):
+        resolution = item.get("resolution") or {}
+        return (item.get("status") == "RESOLVED" and resolution.get("reportSha256") == report_sha256
+                and resolution.get("objectionSha256") == self.objection_digest(item))
+
+    def resolve_topic_objections(self, wd, verdicts, final_report_sha256=None, reviewed_items=None):
+        ledger = self.load_objections_ledger(wd)
+        reviewed = {item["id"]: self.objection_digest(item) for item in (reviewed_items or [])}
+        if not set(verdicts) <= {item["id"] for item in ledger["items"]}:
+            raise RuntimeError("终审裁决的异议不在当前私有账本中")
+        for item in ledger["items"]:
+            oid = item.get("id")
+            if oid in verdicts:
+                digest = self.objection_digest(item)
+                if reviewed.get(oid) != digest:
+                    raise RuntimeError(f"异议 {oid} 与终审材料不一致，不能核销")
+                item["status"] = "RESOLVED"
+                item["resolution"] = {
+                    "verdict": verdicts[oid],
+                    "decidedAt": now_iso(),
+                    "reportSha256": final_report_sha256,
+                    "objectionSha256": digest,
+                }
+        self.save_objections_ledger(wd, ledger)
 
     @staticmethod
     def file_stamps():
         out = {}
-        for p in (__file__, MODEL_QUERY, MODEL_DEFAULTS, os.environ.get("WORKER_ENV_FILE", ""), AGENT_LAUNCHER if AGENT_USER else ""):
+        for p in (__file__, MODEL_QUERY, MODEL_DEFAULTS, CLAUDE_ROUTES_DEFAULT_FILE, os.environ.get("WORKER_ENV_FILE", ""), AGENT_LAUNCHER if AGENT_USER else ""):
             try:
                 out[p] = os.stat(p).st_mtime
             except OSError:
@@ -2434,6 +3746,20 @@ class Worker:
         if stale:
             return f"系统库已升级，执行器仍在使用旧版本（{'、'.join(stale[:3])}{' 等' if len(stale) > 3 else ''}），空闲时退出以加载新版本"
         return None
+
+    def current_model_config(self):
+        """领取前读取当前生效或待校验配置；用于冷启动时判断是否仍需官方 Claude 登录。"""
+        try:
+            state = api("POST", "/internal/worker/model-config/state", {}, timeout=20)
+        except ApiError as e:
+            log(f"读取模型配置状态失败：{e}")
+            return None
+        cfg = state.get("active") if isinstance(state, dict) else None
+        if not isinstance(cfg, dict) or cfg.get("id") in ("default", None) or cfg.get("configId") in ("baseline-default", None):
+            pending = state.get("pending") if isinstance(state, dict) else None
+            if isinstance(pending, dict):
+                cfg = pending
+        return cfg if isinstance(cfg, dict) else None
 
     def check_ready(self):
         """领取议题前确认讨论所需的 CLI 已安装、Claude Code 已登录；返回 None 表示就绪，否则返回原因（5 分钟缓存）"""
@@ -2461,14 +3787,59 @@ class Worker:
         if missing:
             msg = f"缺少命令：{'、'.join(missing)}，请重新部署以安装"
         else:
-            try:
-                r = run_agent([CLAUDE_BIN, "auth", "status", "--json"], timeout=60)
-                if r.returncode == 0 and not json.loads(r.stdout or "{}").get("loggedIn", True):
-                    msg = "Claude Code 未登录，请以模型用户运行 claude 完成登录"
-            except (OSError, subprocess.SubprocessError, ValueError) as e:
-                log(f"检查 Claude 登录状态失败：{e}")
-            except IsolationBroken as e:
-                return str(e)
+            # 检查当前配置或默认配置是否需要官方 Claude 登录
+            needs_native_claude = True
+            active_cfg = self.model_config or self.current_model_config()
+            if not active_cfg:
+                try:
+                    if MODEL_DEFAULTS.is_file():
+                        active_cfg = json.loads(MODEL_DEFAULTS.read_text())
+                except Exception:
+                    pass
+
+            if active_cfg and active_cfg.get("protocol") == 2:
+                bindings = active_cfg.get("bindings") or {}
+                claude_bindings = []
+                host_ref = (active_cfg.get("host") or {}).get("bindingRef")
+                if host_ref and host_ref in bindings:
+                    claude_bindings.append(bindings[host_ref])
+                for s in (active_cfg.get("council") or {}).get("seats", []):
+                    b_ref = s.get("bindingRef")
+                    if b_ref and b_ref in bindings:
+                        claude_bindings.append(bindings[b_ref])
+                claude_runners = [b for b in claude_bindings if b.get("runnerType") == "claude"]
+                if claude_runners and all(b.get("routeId") and b.get("routeId") not in ("native", "route-anthropic-native") for b in claude_runners):
+                    needs_native_claude = False
+
+            if needs_native_claude:
+                try:
+                    r = run_agent([CLAUDE_BIN, "auth", "status", "--json"], timeout=60)
+                    if r.returncode == 0 and not json.loads(r.stdout or "{}").get("loggedIn", True):
+                        msg = "Claude Code 未登录，请以模型用户运行 claude 完成登录"
+                except (OSError, subprocess.SubprocessError, ValueError) as e:
+                    log(f"检查 Claude 登录状态失败：{e}")
+                except IsolationBroken as e:
+                    return str(e)
+            else:
+                # 只检查当前生效绑定实际引用的兼容路由及其凭据；未使用的登记项和原生别名不阻断领取。
+                used_routes = set()
+                bindings = active_cfg.get("bindings") or {} if isinstance(active_cfg, dict) else {}
+                if isinstance(bindings, dict):
+                    for b in bindings.values():
+                        if isinstance(b, dict) and b.get("runnerType") == "claude":
+                            rid = b.get("routeId")
+                            if rid and rid not in ("native", "route-anthropic-native"):
+                                used_routes.add(rid)
+                registered = {r.get("id"): r for r in load_registered_routes() if isinstance(r, dict)}
+                for rid in sorted(used_routes):
+                    r = registered.get(rid)
+                    if not r:
+                        msg = f"兼容路由 {rid} 未登记"
+                        break
+                    sec = load_route_secret(r.get("credentialRef", ""), r.get("id", ""))
+                    if not sec and os.environ.get("NODE_ENV") != "test":
+                        msg = f"兼容路由 {rid} 缺少凭证配置"
+                        break
         self.ready_at, self.ready_msg = time.time(), msg
         return msg
 
@@ -2489,7 +3860,7 @@ class Worker:
     def agent_versions(self):
         if time.time() - self.agents_at > 6 * 3600:
             out = {}
-            for name, cmd in (("claude", CLAUDE_BIN), ("codex", "codex"), ("agy", "agy")):
+            for name, cmd in (("claude", CLAUDE_BIN), ("codex", "codex"), ("agy", "agy"), ("opencode", "opencode")):
                 try:
                     r = run_agent([cmd, "--version"], timeout=30)
                     m = re.search(r"\d+\.\d+(?:\.\d+)?", r.stdout + r.stderr)
@@ -2503,14 +3874,72 @@ class Worker:
         return self.agents
 
     def process_model_job(self):
-        job = api("POST", "/internal/worker/model-config/claim", {"protocol": 1}).get("job")
+        job = api("POST", "/internal/worker/model-config/claim", {"protocol": 2}).get("job")
         if not job:
             return
         self.state, self.message = "checking", "校验模型配置与账号信息"
+        issued_tokens = []
         try:
             try:
-                response = run_agent(["python3", str(MODEL_QUERY)], timeout=600, cwd="/",
-                                     input_text=json.dumps({"config": job.get("config")}))
+                env = child_env()
+                raw_config = job.get("config") or {}
+                config = dict(raw_config) if isinstance(raw_config, dict) else {}
+                config.pop("_seatIsolation", None)
+                if compatible_council_seats(config) and seat_isolation_available():
+                    isolated = run_agent(["sh", "-c", 'test -x "$HOME/.local/bin/claude"'],
+                                         timeout=10, cwd="/", user=SEAT_USER)
+                    config["_seatIsolation"] = isolated.returncode == 0
+                if config.get("protocol") == 2 and self.proxy:
+                    routes_by_id = {}
+                    for r in load_registered_routes():
+                        if isinstance(r, dict) and r.get("id"):
+                            routes_by_id[r["id"]] = r
+                    for r in (config.get("routes") or []) if isinstance(config.get("routes"), list) else []:
+                        if isinstance(r, dict) and r.get("id") and r["id"] not in routes_by_id:
+                            routes_by_id[r["id"]] = r
+                    models_by_route = {}
+                    bindings = config.get("bindings") or {}
+                    if isinstance(bindings, dict):
+                        for b in bindings.values():
+                            if not isinstance(b, dict):
+                                continue
+                            rid = b.get("routeId")
+                            mid = b.get("modelId")
+                            if (b.get("runnerType") or "claude") == "claude" and rid and rid not in ("native", "route-anthropic-native"):
+                                models_by_route.setdefault(rid, set())
+                                if mid:
+                                    models_by_route[rid].add(mid)
+                    route_tokens = {}
+                    for rid, allowed_models in models_by_route.items():
+                        route_obj = routes_by_id.get(rid)
+                        if not route_obj:
+                            continue
+                        sec = route_obj.get("secret") or route_obj.get("apiKey") or load_route_secret(route_obj.get("credentialRef", ""), route_obj.get("id", ""))
+                        if not sec:
+                            continue
+                        tk = self.proxy.issue_token(
+                            topic_pid=f"probe-{job.get('id', 'job')}",
+                            generation=job.get("generation"),
+                            lease_token=job.get("token"),
+                            stage="probe",
+                            attempt=1,
+                            round_num=1,
+                            seat=f"probe:{rid}",
+                            model=sorted(allowed_models) if allowed_models else None,
+                            route=route_obj,
+                            ttl=600,
+                        )
+                        route_tokens[rid] = tk
+                        issued_tokens.append(tk)
+                    if models_by_route:
+                        config["routes"] = list(routes_by_id.values())
+                        config["_probeProxy"] = {
+                            "baseUrl": self.proxy.base_url,
+                            "routeTokens": route_tokens,
+                        }
+
+                response = run_agent(["python3", str(MODEL_QUERY)], timeout=600, cwd="/", env=env,
+                                     input_text=json.dumps({"config": config}))
                 if response.returncode or len(response.stdout) > 512 * 1024:
                     raise ValueError("查询未完成")
                 result = json.loads(response.stdout)
@@ -2519,12 +3948,21 @@ class Worker:
             except (OSError, ValueError, subprocess.SubprocessError):
                 result = {"failed": True, "results": []}
             try:
-                api("POST", "/internal/worker/model-config/result", {"id": job["id"], "token": job["token"], **result})
+                payload = {"id": job["id"], "token": job["token"], **result}
+                if "generation" in job:
+                    payload["generation"] = job["generation"]
+                finished = api("POST", "/internal/worker/model-config/result", payload)
+                active_id = finished.get("active") if isinstance(finished, dict) else None
+                if active_id and active_id in (config.get("configId"), config.get("id")):
+                    self.model_config = {k: v for k, v in config.items() if k not in ("_probeProxy", "_seatIsolation")}
             except ApiError as exc:
                 if exc.status != 409:
                     raise
                 log("模型校验结果已失效，继续领取最新任务")
         finally:
+            if self.proxy:
+                for tk in issued_tokens:
+                    self.proxy.revoke_token(tk)
             self.state, self.message = "idle", "空闲，等待议题"
 
     def bind_model_config(self, topic, wd):
@@ -2549,6 +3987,9 @@ class Worker:
             rows = recovered[0] + [{"id": "final-review", "provider": "codex", "model": "gpt-6.1-sol", "effort": "high"}]
             config = {"protocol": 1, "id": "legacy-" + hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:24], "rows": rows}
             config = api("POST", f"/internal/worker/topics/{topic['id']}/model-config", {"config": config})["config"]
+        compat_seats = compatible_council_seats(config)
+        if compat_seats and not seat_isolation_available():
+            raise RuntimeError("兼容路由缺少独立可信席位派发，拒绝执行：" + "、".join(compat_seats))
         seats = configured_seats(config, defaults)
         self.model_config = config
         self.seats_file = write_model_snapshot(seats)
@@ -2560,9 +4001,11 @@ class Worker:
         expected = configured_seats(self.model_config, json.loads(MODEL_DEFAULTS.read_text()))
         actual = json.loads(safe_read(wd, *parts, "config", "council-seats.json", limit=32768))
         plan = json.loads(safe_read(wd, *parts, "plan", "seats.json", limit=32768))
-        keys = ("id", "seat", "persona", "provider", "model", "effort")
-        signature = lambda rows: [tuple(r.get(k) for k in keys) for r in rows]
         rows = expected["seats"]
+        keys = ["id", "seat", "persona", "provider", "model", "effort"]
+        if rows and "canonicalOriginKey" in rows[0]:
+            keys.extend(["routeId", "routeRevision", "originVendor", "modelFamily", "canonicalOriginKey", "votingPolicy"])
+        signature = lambda r_list: [tuple(r.get(k) for k in keys) for r in r_list]
         if actual != expected or signature(plan) != signature(rows + [dict(rows[0], seat="chair-synthesis")]):
             raise RuntimeError("实际席位或模型计划与议题冻结快照不一致，拒绝采用本阶段结果")
 
@@ -2572,7 +4015,7 @@ class Worker:
                 "version": VERSION, "host": socket.gethostname(), "state": self.state, "message": self.message,
                 "preflight": self.preflight, "agents": self.agent_versions(), "activity": self.activity_snapshot(),
                 "discussion": self.discussion_version(),
-                "modelConfig": {"protocol": 1, "hostModel": CLAUDE_MODEL, "hostEffort": "",
+                "modelConfig": {"protocol": 2, "hostModel": CLAUDE_MODEL, "hostEffort": "",
                                 "actualHostModel": self.init_model, "active": (self.model_config or {}).get("id", "")},
             })
         except ApiError as e:
@@ -2611,12 +4054,16 @@ class Worker:
         body = {"kind": kind, "stage": stage, "message": message, "internal": internal, "progress": progress}
         if workdir:
             body["workdir"] = workdir
+        if getattr(self, "generation", None) is not None:
+            body["generation"] = self.generation
+        if getattr(self, "lease_token", None):
+            body["leaseToken"] = self.lease_token
         try:
             r = api("POST", f"/internal/worker/topics/{self.topic['id']}/report", body)
             if not r.get("active", True):
                 self.cancel.set()
         except ApiError as e:
-            if e.status == 404:
+            if e.status in (404, 409):
                 self.stop_current()
             log(f"上报进度失败：{e}")
         if self.cancel.is_set():
@@ -2637,10 +4084,39 @@ class Worker:
         # 不加 --no-probe：该参数会同时跳过会消耗额度的兜底探测，首选查询失败时就无从判断。
         # 机器可读判定写入讨论目录（模型用户可写），读回时按不可信数据校验
         result_file = wd / "sota" / "preflight.json"
-        scope = preflight_scope(stage)
-        args = ["/usr/bin/env", f"QUOTA_RESULT_FILE={result_file}", "bash", str(script)]
+        scope = preflight_scope(stage, self.model_config)
+        extra_claude_models = set()
+        if self.model_config:
+            proto = self.model_config.get("protocol")
+            if proto == 2:
+                host_ref = (self.model_config.get("host") or {}).get("bindingRef")
+                if host_ref and host_ref in (self.model_config.get("bindings") or {}):
+                    hb = self.model_config["bindings"][host_ref]
+                    if (hb.get("runnerType") or "claude") == "claude" and hb.get("modelId"):
+                        extra_claude_models.add(hb["modelId"])
+                if stage == "final":
+                    rev_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
+                    if rev_ref and rev_ref in (self.model_config.get("bindings") or {}):
+                        rb = self.model_config["bindings"][rev_ref]
+                        if rb.get("runnerType") == "claude" and rb.get("modelId"):
+                            extra_claude_models.add(rb["modelId"])
+            elif proto == 1 and "rows" in self.model_config:
+                for r in self.model_config["rows"]:
+                    if r.get("id") == "primary-chair" and r.get("provider") == "claude" and r.get("model"):
+                        extra_claude_models.add(r["model"])
+                    if stage == "final" and r.get("id") == "final-review" and r.get("provider") == "claude" and r.get("model"):
+                        extra_claude_models.add(r["model"])
+
+        args = ["/usr/bin/env", f"QUOTA_RESULT_FILE={result_file}"]
+        if self.has_any_compat_route():
+            args.append("QUOTA_CLAUDE_COMPAT_HOST=1")
+        if extra_claude_models:
+            args.append(f"QUOTA_EXTRA_CLAUDE_MODELS={','.join(sorted(extra_claude_models))}")
+        args += ["bash", str(script)]
         if self.seats_file:
             args += ["--seats-config", str(self.seats_file)]
+        if extra_claude_models:
+            args += ["--extra-claude-models", ",".join(sorted(extra_claude_models))]
         if scope:
             args += ["--providers", ",".join(scope)]
         env_reported = None  # 同一环境问题只在后台动态记录一次，复查时不重复刷屏
@@ -2765,12 +4241,58 @@ class Worker:
         self.init_plugins = None
         self.host_session = None
         self.agent_pids = set()
-        cmd = [CLAUDE_BIN, "-p", build_prompt(wd, stage, self.topic, self.final_feedback if stage == "final" else None), "--output-format", "stream-json", "--verbose",
-               "--include-partial-messages", "--settings", stage_settings(self.seats_file), "--permission-mode", "bypassPermissions"]
-        if CLAUDE_MODEL:
-            cmd += ["--model", CLAUDE_MODEL]
+        host_model = CLAUDE_MODEL
+        host_effort = None
+        if self.model_config and self.model_config.get("protocol") == 2:
+            host_ref = (self.model_config.get("host") or {}).get("bindingRef")
+            if host_ref and host_ref in (self.model_config.get("bindings") or {}):
+                b = self.model_config["bindings"][host_ref]
+                if b.get("modelId"):
+                    host_model = b["modelId"]
+                if b.get("effort"):
+                    host_effort = b["effort"]
         env = child_env(BASH_DEFAULT_TIMEOUT_MS=str(BASH_DEFAULT_TIMEOUT_MS), BASH_MAX_TIMEOUT_MS=str(BASH_MAX_TIMEOUT_MS), CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1")
         timeout = stage_timeout(stage)
+        compat_seats = compatible_council_seats(self.model_config)
+        if compat_seats and not seat_isolation_available():
+            raise RuntimeError("兼容路由缺少独立可信席位派发，拒绝执行：" + "、".join(compat_seats))
+        control = CouncilDispatch(self, wd, stage, attempt) if compat_seats and stage in ("r1", "r2", "r3", "r4") else None
+        control_key = secrets.token_urlsafe(32) if control else None
+        extra_settings_env = {}
+        api_key_helper = None
+        control_key_file = None
+        if control:
+            control_key_file = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys" / (secrets.token_hex(16) + ".control")
+            extra_settings_env.update(COUNCIL_CONTROL_URL=self.proxy.base_url, COUNCIL_CONTROL_KEY_FILE=str(control_key_file))
+        host_token = None
+        host_key_file = None
+        host_route = self.get_host_route()
+        if host_route:
+            topic = self.topic or {}
+            host_token = self.proxy.issue_token(
+                topic.get("publicId"), self.generation, self.lease_token, stage, attempt,
+                stage_to_round(stage), "host", host_model, host_route, ttl=timeout + 300,
+            )
+            host_dir = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys"
+            try:
+                host_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+                host_key_file = host_dir / (secrets.token_hex(16) + ".key")
+                host_key_file.write_text(host_token + "\n", encoding="utf-8")
+                host_key_file.chmod(0o640)
+            except OSError:
+                self.proxy.revoke_token(host_token)
+                if host_key_file:
+                    host_key_file.unlink(missing_ok=True)
+                raise
+            env.update(ANTHROPIC_BASE_URL=self.proxy.base_url, ANTHROPIC_API_KEY=host_token)
+            extra_settings_env["ANTHROPIC_BASE_URL"] = self.proxy.base_url
+            api_key_helper = shlex.join(["/bin/cat", str(host_key_file)])
+        cmd = [CLAUDE_BIN, "-p", build_prompt(wd, stage, self.topic, self.final_feedback if stage == "final" else None), "--output-format", "stream-json", "--verbose",
+               "--include-partial-messages", "--settings", stage_settings(self.seats_file, extra_settings_env, api_key_helper=api_key_helper), "--permission-mode", "bypassPermissions"]
+        if host_model:
+            cmd += ["--model", host_model]
+        if host_effort:
+            cmd += ["--effort", host_effort]
         # 日志由调度器写在私有状态目录：模型输出经管道交给调度器限量写入，模型无法把日志换成符号链接
         log_dir = STATE_DIR / "logs" / wd.name
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -2783,10 +4305,18 @@ class Worker:
             started = time.time()
             self.activity = {"topic": (self.topic or {}).get("publicId"), "stage": stage,
                              "started_at": iso(started), "last_activity_at": None, "_started": started, "_tools": {}}
+        if control:
+            with self.proxy.lock:
+                self.proxy.controls[control_key] = control.request
+        self.council_dispatch = control
         try:
             # 流式原始记录独立保存；错误摘要仍只取 stderr，避免把工具参数/正文当成报错送到站点。
             with open(logf, "wb") as stderr_file, open(logf.with_suffix(".stream.jsonl"), "wb") as stream_file:
                 out, stream = BoundedLog(stderr_file), BoundedLog(stream_file)
+                if control_key_file:
+                    control_key_file.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+                    control_key_file.write_text(control_key + "\n", encoding="utf-8")
+                    control_key_file.chmod(0o640)
                 p = subprocess.Popen(agent_command(cmd, scope), cwd=str(HOME), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=scope.enter if scope else None)
                 p.agent_scope = scope
@@ -2885,6 +4415,19 @@ class Worker:
                     if scope:
                         scope.close()
             finally:
+                if control:
+                    control.closed = True
+                    with self.proxy.lock:
+                        self.proxy.controls.pop(control_key, None)
+                    # 等待正在取消的席位 cgroup 完成回收，再允许领取下一阶段。
+                    with control.lock:
+                        pass
+                if host_token:
+                    self.proxy.revoke_token(host_token)
+                if host_key_file:
+                    host_key_file.unlink(missing_ok=True)
+                if control_key_file:
+                    control_key_file.unlink(missing_ok=True)
                 if p:
                     for pipe in (p.stdout, p.stderr):
                         if pipe:
@@ -2904,8 +4447,10 @@ class Worker:
         return p.returncode, res, err_text
 
     def claude_usage(self):
-        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；关闭或失败时为 None"""
+        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；关闭、兼容路由或失败时为 None"""
         if not USAGE_SNAPSHOTS:
+            return None
+        if self.is_compatible_route():
             return None
         # 与讨论组预检一致：在空目录运行并只加载 local 设置，避免讨论组项目与用户级的 hooks 随快照执行。
         # 目录由调度器创建，模型用户只能进入、不能写入
@@ -2958,12 +4503,33 @@ class Worker:
                   "collect_error": error}
         calls, totals = [], {}
         if collected:
-            seat_models = load_seat_models(self.model_config["rows"] if self.model_config else None)
+            seat_models = load_seat_models(self.model_config)
             calls, totals = usage_attribution(collected, self.host_session, list(archives), seat_models, str(HOME), on=started[:10],
                                               workdir=str(wd), owner_pids=frozenset(self.agent_pids))
             record["seat_binding"] = {"method": "临时工作目录的属主进程号须在本次尝试的 cgroup 中出现过",
                                       "observed_pids": len(self.agent_pids)}
-            record.update(claude_duplicates=collected["claude_duplicates"], collect_warnings=collected["errors"])
+            warnings = list(collected["errors"])
+            missing_runners = []
+            involved_runners = {provider for (provider, model) in seat_models.keys()}
+            if "agy" in involved_runners and not collected.get("agy"):
+                missing_runners.append("agy")
+            if "opencode" in involved_runners and not collected.get("opencode"):
+                missing_runners.append("opencode")
+            if missing_runners:
+                warnings.append(f"席位包含 {'、'.join(missing_runners)}，但底层采集器尚未提供对应 Runner 会话记录，用量统计不完整")
+                record["incomplete_attribution"] = True
+                record["missing_runners"] = missing_runners
+            record.update(claude_duplicates=collected["claude_duplicates"], collect_warnings=warnings)
+        control = getattr(self, "council_dispatch", None)
+        if control and control.stage == stage:
+            for call in control.calls:
+                calls.append(dict(call))
+                key = f"seat:claude:{call['seat']}"
+                total = totals.setdefault(key, {"cost_usd": 0.0, "priced": False, "tokens": 0, "sessions": 0})
+                total["tokens"] += call["total_tokens"]
+                total["sessions"] += 1
+                total["priced"] = False
+            record["budget_scope"] = "插件 --max-cost 不涵盖兼容席位；第三方账单金额未知，CLI 金额仅作参考"
         record["calls"], record["totals"] = calls, totals
         host_cost = totals.get("host", {}).get("cost_usd") if totals.get("host", {}).get("priced") else None
         cli_cost = (res or {}).get("total_cost_usd")
@@ -2974,16 +4540,19 @@ class Worker:
             concurrent = None
         else:
             concurrent = any(c["kind"] in ("other", "unbound") and c["provider"] == "claude" for c in calls)
-        record["account"] = account_change(pre, post, concurrent)
+        record["account"] = account_change(pre, post, concurrent, is_compat=self.is_compatible_route())
         return record
 
     def record_stage_usage(self, wd, stage, tag, started, pre, post, res, code, archives=()):
         """把本次尝试的额度快照、宿主会话用量与席位用量写入 sota/usage/<tag>/，并在后台动态记一行摘要。
         额度为账号级数据，同一账号的其他会话也会计入两次快照的差值。记录失败不影响讨论。"""
         ended = now_iso()
+        is_compat = self.is_compatible_route()
+        claude_usage = {"status": "unknown", "reason": "兼容路由额度未知", "pre": None, "post": None} if is_compat else {
+            "pre": parse_claude_usage(pre) if pre else None, "post": parse_claude_usage(post) if post else None}
         host = {"stage": stage, "started_at": started, "ended_at": ended, "exit_code": code,
                 **host_usage_record(res or {}, self.init_model, self.init_plugins),
-                "claude_usage": {"pre": parse_claude_usage(pre) if pre else None, "post": parse_claude_usage(post) if post else None}}
+                "claude_usage": claude_usage}
         seats = None
         if USAGE_SNAPSHOTS:
             try:
@@ -3007,10 +4576,13 @@ class Worker:
             parts.append(f"用时 {host['duration_ms'] / 60000:.1f} 分钟")
         if isinstance(host["total_cost_usd"], (int, float)):
             parts.append(f"API 等价 ${host['total_cost_usd']:.2f}")
-        a, b = host["claude_usage"]["pre"] or {}, host["claude_usage"]["post"] or {}
-        if a or b:
-            parts.append(f"Claude 5 小时窗口 {fmt_pct(a.get('session'))}→{fmt_pct(b.get('session'))}，"
-                         f"周窗口 {fmt_pct(a.get('week'))}→{fmt_pct(b.get('week'))}")
+        if is_compat:
+            parts.append("兼容路由额度未知")
+        else:
+            a, b = host["claude_usage"]["pre"] or {}, host["claude_usage"]["post"] or {}
+            if a or b:
+                parts.append(f"Claude 5 小时窗口 {fmt_pct(a.get('session'))}→{fmt_pct(b.get('session'))}，"
+                             f"周窗口 {fmt_pct(a.get('week'))}→{fmt_pct(b.get('week'))}")
         if seats:
             parts.append(seat_usage_summary(seats))
         self.report("info", f"{STAGE_NAME[stage]}用量：" + "；".join(parts) + f"。明细见 sota/usage/{tag}/", stage=stage, internal=True)
@@ -3165,11 +4737,81 @@ class Worker:
                 pass
         diff = difflib.unified_diff((base or "").splitlines(), final.splitlines(), fromfile="base.md", tofile="final.md", lineterm="")
         materials["diff"] = "\n".join(diff) + "\n"
+        ledger = self.load_objections_ledger(wd)
+        current_final_sha256 = hashlib.sha256(final.encode("utf-8")).hexdigest()
+        review_items = []
+        for it in ledger.get("items", []):
+            if not self.objection_resolved(it, current_final_sha256):
+                it_copy = dict(it)
+                content = it_copy.get("sourceContent")
+                expected = str(it_copy.get("fileSha256") or "").strip().lower()
+                if not re.fullmatch(r"[0-9a-f]{64}", expected):
+                    raise RuntimeError(f"异议 {it_copy.get('id')} 缺少合法原文摘要，不能发起终审")
+                if content is not None:
+                    actual = hashlib.sha256(str(content).encode("utf-8")).hexdigest()
+                    if actual != expected:
+                        raise RuntimeError(f"异议 {it_copy.get('id')} 的私有原文摘要与登记不一致，不能发起终审")
+                else:
+                    loc = it_copy.get("sourceFile") or it_copy.get("location", "").split(":")[0]
+                    if not loc:
+                        raise RuntimeError(f"异议 {it_copy.get('id')} 缺少可核验的原文定位，不能发起终审")
+                    try:
+                        content = safe_read(wd, *split_rel(loc))
+                    except OSError:
+                        raise RuntimeError(f"异议 {it_copy.get('id')} 的原文缺失，不能发起终审") from None
+                    actual = hashlib.sha256(content.encode("utf-8")).hexdigest()
+                    if actual != expected:
+                        raise RuntimeError(f"异议 {it_copy.get('id')} 的原文已被替换，不能发起终审")
+                    it["sourceContent"] = content
+                    self.save_objections_ledger(wd, ledger)
+                    it_copy["sourceContent"] = content
+                review_items.append(it_copy)
+        dispositions = result.get("objection_dispositions", {})
+        if not isinstance(dispositions, dict) or dispositions.keys() != {it["id"] for it in review_items}:
+            raise RuntimeError("终稿须按私有异议账本逐项申报处置，不能遗漏或使用未知异议 ID")
+        for item in review_items:
+            proposal = dispositions[item["id"]]
+            if (not isinstance(proposal, dict) or proposal.get("action") not in ("FIX", "REBUTTAL")
+                    or any(not isinstance(proposal.get(k), str) or not proposal[k].strip() or len(proposal[k]) > 2000
+                           for k in ("location", "explanation"))):
+                raise RuntimeError(f"异议 {item['id']} 的处置类别、终稿定位或说明无效")
+            item["proposedDisposition"] = {k: proposal[k].strip() for k in ("action", "location", "explanation")}
+        if review_items:
+            materials["objections"] = json.dumps(review_items, ensure_ascii=False, indent=2)
+        councils = getattr(self, "trusted_verdicts", None)
+        latest, verdict = None, None
+        for stage in ("r4", "r3", "r2", "r1"):
+            if councils is not None:
+                verdict = councils.get(stage)
+            elif stage_done(wd, stage, getattr(self, "invalid", set())):
+                verdict = load_council_verdict(wd, stage)[0]
+            if verdict:
+                latest = stage
+                break
+        if verdict:
+            synthesis = verdict.get("synthesis")
+            if synthesis is None and councils is None and isinstance(verdict.get("summary"), str):
+                summary = Path(verdict["summary"])
+                try:
+                    parts = summary.relative_to(wd).parts if summary.is_absolute() else split_rel(str(summary))
+                    synthesis = safe_read(wd, *parts[:-1], "synthesis.md")
+                except (OSError, ValueError):
+                    pass
+            metadata = {
+                "stage": latest, "summary": verdict.get("summary"),
+                **{key: verdict.get(key) for key in ("passable", "seat_verdicts", "seat_origin_proofs",
+                                                    "strong_objections", "approving_origins")},
+                "ordinary_objection_ids": [item["id"] for item in verdict.get("ordinary_objections") or []],
+                "trustBoundary": "宿主受信任；原生席位、summary 和运行参数由宿主提供；投票辅助判断，人工发布",
+            }
+            materials["council"] = ("# 本轮 Council 复审\n\n## 主持综合稿\n\n"
+                                    + (synthesis or "本轮未提供主持综合稿。") + "\n\n## 表决及票源摘要\n\n```json\n"
+                                    + json.dumps(metadata, ensure_ascii=False, indent=2) + "\n```\n")
         materials["request"] = review_request(self.topic or {}, record, materials)
         # 入口拒绝空终稿与含 NUL 的材料（退出 3）。这是终稿内容问题，不是环境问题：直接中断并说明，不进入环境暂停
         if not final.strip():
             raise RuntimeError(f"终稿为空：{result.get('report_file')}，不能发起终审")
-        bad = [REVIEW_MATERIALS[n][0] for n, t in materials.items() if "\0" in t]
+        bad = [REVIEW_MATERIALS.get(n, (f"{n}.md", True))[0] for n, t in materials.items() if "\0" in t]
         if bad:
             raise RuntimeError(f"终审材料含 NUL 字符（{'、'.join(bad)}），不能发起终审；请检查终稿与来源核实记录")
         return materials
@@ -3180,13 +4822,23 @@ class Worker:
         nums = [int(n) for n in safe_subdirs(wd, "sota", "final-review") if n.isdigit()]
         seq = str(max(nums, default=0) + 1)
         for name, text in materials.items():
-            safe_write(wd, "sota", "final-review", seq, REVIEW_MATERIALS[name][0], data=text)
+            safe_write(wd, "sota", "final-review", seq, REVIEW_MATERIALS.get(name, (f"{name}.md", True))[0], data=text)
         mdir = Path(wd) / "sota" / "final-review" / seq
         cmd = ["bash", str(REVIEW_SCRIPTS_DIR / REVIEW_ENTRY), "--workdir", str(wd)]
         if self.model_config:
-            selected = next(r for r in self.model_config["rows"] if r["id"] == "final-review")
-            cmd += ["--model", selected["model"], "--effort", selected["effort"]]
-        for name in ("final", "diff", "request", "base", "sources", "original"):
+            selected = None
+            if self.model_config.get("protocol") == 2:
+                final_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
+                if final_ref and final_ref in (self.model_config.get("bindings") or {}):
+                    b = self.model_config["bindings"][final_ref]
+                    selected = {"model": b.get("modelId"), "effort": b.get("effort")}
+            if not selected and "rows" in self.model_config:
+                selected = next((r for r in self.model_config["rows"] if r["id"] == "final-review"), None)
+            if selected and selected.get("model"):
+                cmd += ["--model", selected["model"]]
+                if selected.get("effort"):
+                    cmd += ["--effort", selected["effort"]]
+        for name in ("final", "diff", "request", "base", "sources", "original", "objections", "council"):
             if name in materials:
                 cmd += [f"--{name}", str(mdir / REVIEW_MATERIALS[name][0])]
         priv = STATE_DIR / "final-review" / wd.name
@@ -3204,6 +4856,9 @@ class Worker:
         review.update(topic=(self.topic or {}).get("publicId"), seq=int(seq), started_at=started, ended_at=now_iso(),
                       events_file=events.name, display=f"sota/final-review/{seq}", stderr_tail=stderr_text[-2000:])
         _write_private_json(priv / f"{seq}.json", review)
+        if review["passed"] and review.get("objection_verdicts"):
+            final_report_sha256 = identity.get("final")
+            self.resolve_topic_objections(wd, review["objection_verdicts"], final_report_sha256, json.loads(materials["objections"]))
         try:
             shown = {k: v for k, v in review.items() if k not in ("message", "stderr_tail")}
             safe_write(wd, "sota", "final-review", seq, "review.json", data=json.dumps(shown, ensure_ascii=False, indent=1))
@@ -3319,16 +4974,32 @@ class Worker:
     def check_review(self, wd, stage, result):
         """复审阶段结果的表决核对：入口判定与补记内容写入 sota/seat-verdicts/<阶段>.json；
         强席位异议或无法解析的表决在阶段结果中漏记时，按入口给出的席位补记并在后台动态告警。返回（可能补记后的）阶段结果"""
-        missing, verdict, warning = check_review_result(wd, stage, result)
-        # 法定人数只认入口判定；无法核对时记为未满足。写入调度器私有的状态目录，失败时不采纳本阶段结果
-        self.quorum = {**self.quorum, stage: verdict_quorum_met(verdict)}
+        if compatible_council_seats(self.model_config):
+            control = self.council_dispatch
+            selected, _ = declared_archive(wd, stage, result.get("archive_dir")) if result.get("archive_dir") else (latest_council_archive(wd, stage), None)
+            if not control or not control.verdict or not selected or wd.joinpath(*selected) != control.archive:
+                raise RuntimeError("兼容 Council 缺少与本次归档绑定的可信判定")
+            verdict, warning = control.verdict, None
+            if verdict.get("required_delivery_met") is not True:
+                raise RuntimeError("兼容 Council 必需交付或票源证明无效")
+            if verdict.get("complete") is not True and verdict.get("collected_only") is not True:
+                raise RuntimeError("兼容 Council 未完成研讨或有效的意见收集")
+            self.trusted_verdicts[stage] = verdict
+            missing = missing_strong_objections(result, verdict, verdict["summary"].rsplit("/", 1)[0])
+        else:
+            missing, verdict, warning = check_review_result(wd, stage, result)
+        if verdict and isinstance(verdict.get("ordinary_objections"), list):
+            self.update_objections_ledger(wd, stage, verdict["ordinary_objections"])
+        quorum_ok = verdict_quorum_met(verdict)
+        self.quorum = {**self.quorum, stage: quorum_ok}
         save_review_quorum(self.topic, self.quorum)
         record = {"stage": stage, "checked_at": now_iso(), "added_blocking": missing, "warning": warning,
                   "quorum_met": self.quorum[stage]}
         if verdict:
             record.update({"source": verdict["_source"],
                            **{k: verdict.get(k) for k in ("passable", "not_passable_reasons", "collected_only", "seat_verdicts",
-                                             "strong_objections", "strong_unparsed", "degraded_seats")}})
+                                             "strong_objections", "strong_unparsed", "degraded_seats",
+                                             "ordinary_objections", "approving_origins", "required_delivery_met", "seat_origin_proofs") if k in verdict}})
         try:
             safe_write(wd, "sota", "seat-verdicts", f"{stage}.json", data=json.dumps(record, ensure_ascii=False, indent=1))
         except OSError as e:
@@ -3365,7 +5036,8 @@ class Worker:
                         stage=stage, internal=True)
 
     def progress(self, wd, **kw):
-        progress = progress_snapshot(wd, invalid=self.invalid, quorum=self.quorum, final_reviewed=self.final_review_ok is not None, **kw)
+        progress = progress_snapshot(wd, invalid=self.invalid, quorum=self.quorum, final_reviewed=self.final_review_ok is not None,
+                                     compat=self.trusted_verdicts is not None, trusted=self.trusted_verdicts, **kw)
         activity = self.activity_snapshot()
         if activity and kw.get("current") == activity["stage"]:
             progress["activity"] = {k: activity[k] for k in ("started_at", "last_activity_at", "elapsed_sec")}
@@ -3389,6 +5061,8 @@ class Worker:
         if stale != self.quorum:
             save_review_quorum(self.topic, stale)
             self.quorum = stale
+        # 清除本阶段及之后各阶段在私有账本中遗留的旧异议
+        self.clear_objections_for_stages(wd, stages_from(stage))
         if stage == "r2":
             self.snapshot_review_base(wd)
         while True:
@@ -3415,7 +5089,7 @@ class Worker:
                 if result and result.get("status") == "done" and not res.get("timed_out"):
                     if stage in ("r1", "r2", "r3", "r4") and self.model_config:
                         self.verify_model_archive(wd, stage, result)
-                    if stage in ("r2", "r3", "r4"):
+                    if stage in ("r2", "r3", "r4") or (stage == "r1" and compatible_council_seats(self.model_config)):
                         result = self.check_review(wd, stage, result)
                     elif stage == "r1":
                         # 第 1 轮不核对表决，只提示缺席席位；判定无法读取时不影响本阶段
@@ -3465,8 +5139,10 @@ class Worker:
             if attempt >= MAX_ATTEMPTS:
                 raise RuntimeError(f"{STAGE_NAME[stage]}连续 {attempt} 次未完成：{str(detail)[:500]}")
 
-    def run_topic(self, t):
+    def run_topic(self, t, generation=None, lease_token=None):
         self.topic, self.cancel = t, threading.Event()
+        self.generation = generation if generation is not None else (t.get("maintenanceGeneration") if isinstance(t, dict) else None)
+        self.lease_token = lease_token if lease_token is not None else (t.get("leaseToken") if isinstance(t, dict) else None)
         self.stage, self.invalid, self.quorum = None, set(), {}
         self.final_feedback, self.final_review_ok = None, None
         try:
@@ -3475,16 +5151,20 @@ class Worker:
             # 讨论目录被替换为符号链接等异常同样按讨论中断上报，不中止执行器
             wd = ensure_workdir(t)
             self.bind_model_config(t, wd)
+            self.trusted_verdicts = {} if compatible_council_seats(self.model_config) else None
+            if self.trusted_verdicts is not None:
+                self.invalid |= stages_from("r1")
+                self.quorum = {}
             rel = str(wd.relative_to(HOME))
             log(f"议题 {t['publicId']}《{t['title']}》，讨论目录 {rel}")
             self.report("info", f"讨论目录：{rel}", internal=True, workdir=rel, progress=self.progress(wd))
             # 记录本次讨论实际使用的讨论组项目版本，便于追溯规约与脚本
             self.report("info", f"讨论组项目版本：{describe_discussion_version(self.discussion_version())}", internal=True)
             for key, _, _ in STAGES:
-                skip = skipped_stages(wd, self.invalid, self.quorum)
+                skip = skipped_stages(wd, self.invalid, self.quorum, compat=self.trusted_verdicts is not None, trusted=self.trusted_verdicts)
                 if key in ("rev4", "final") and key not in skip:
                     # 唯一的通过门槛检查点：最近一轮复审未达到法定人数时，修订与终审都无法让本议题通过，不再空跑
-                    blocked = final_pass_blocked(wd, self.invalid, self.quorum)
+                    blocked = final_pass_blocked(wd, self.invalid, self.quorum, compat=self.trusted_verdicts is not None, trusted=self.trusted_verdicts)
                     if blocked:
                         # 上一次的复审结果不影响重新排队：最近一轮复审及之后各阶段记为失效、清除其法定人数记录，
                         # 重新排队后从该轮复审重新开始
@@ -3514,10 +5194,19 @@ class Worker:
                 markdown = safe_read(wd, *split_rel(final.get("report_file")))
             except OSError:
                 raise RuntimeError(f"终稿文件不存在、不是普通文件或不在讨论目录内：{final.get('report_file')}") from None
-            if hashlib.sha256(markdown.encode("utf-8")).hexdigest() != (reviewed.get("identity") or {}).get("final"):
+            final_report_sha256 = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+            if final_report_sha256 != (reviewed.get("identity") or {}).get("final"):
                 raise RuntimeError("终稿与终审时的内容不一致（摘要不同），不能上传；重新排队后将重新定稿并复核")
+            ledger = self.load_objections_ledger(wd)
+            open_objs = [it for it in ledger.get("items", []) if it.get("status") == "OPEN"]
+            if open_objs:
+                raise RuntimeError(f"私有异议账本仍有 {len(open_objs)} 项未消解的第三方核验异议，不能标记讨论完成")
+            for it in ledger.get("items", []):
+                if not self.objection_resolved(it, final_report_sha256):
+                    raise RuntimeError(f"异议 {it.get('id')} 未针对当前终稿完成有效裁决核验，不能标记讨论完成")
             api_retry("POST", f"/internal/worker/topics/{t['id']}/complete", {
                 "markdown": markdown, "title": final.get("title") or t["title"], "summary": final.get("abstract") or "",
+                "generation": self.generation, "leaseToken": self.lease_token,
             })
             log(f"议题 {t['publicId']} 讨论完成")
             try:
@@ -3539,18 +5228,24 @@ class Worker:
                 log(f"更新失效阶段记录失败：{e2}")
             try:
                 api_retry("POST", f"/internal/worker/topics/{t['id']}/fail",
-                          {"message": f"{e}。本阶段产物未被采用，执行器已暂停领取议题，回收后可重新排队续做。"[:2000]})
+                          {"message": f"{e}。本阶段产物未被采用，执行器已暂停领取议题，回收后可重新排队续做。"[:2000],
+                           "generation": self.generation, "leaseToken": self.lease_token})
             except ApiError as e2:
                 log(f"上报中断失败：{e2}")
         except Exception as e:  # 阶段失败或意外错误：标记中断，等待管理员处理（重新排队后从中断处继续）
             log(f"议题 {t['publicId']} 讨论中断：{e}")
             try:
-                api_retry("POST", f"/internal/worker/topics/{t['id']}/fail", {"message": str(e)[:2000]})
+                api_retry("POST", f"/internal/worker/topics/{t['id']}/fail",
+                          {"message": str(e)[:2000],
+                           "generation": self.generation, "leaseToken": self.lease_token})
             except ApiError as e2:
                 log(f"上报中断失败：{e2}")
         finally:
+            if t and "publicId" in t:
+                self.proxy.revoke_tokens_for_topic(t["publicId"])
             self.topic = None
             self.model_config, self.seats_file = None, None
+            self.council_dispatch, self.trusted_verdicts = None, None
             self.state, self.message = "idle", "空闲，等待议题"
 
     def main(self):
@@ -3562,6 +5257,12 @@ class Worker:
             if reason:
                 log(reason)
                 sys.exit(0)
+            # 候选校验先于就绪检查：冷启动时即使没有官方 Claude 登录，也应允许兼容路由候选
+            # 进入独立环境检查并完成代理探测；检查通过后再按生效配置判断能否领取议题。
+            try:
+                self.process_model_job()
+            except ApiError as e:
+                log(f"处理模型校验任务失败：{e}")
             not_ready = self.check_ready()
             if not_ready:
                 if self.message != not_ready:
@@ -3572,11 +5273,10 @@ class Worker:
             if self.state == "blocked":
                 self.state, self.message = "idle", "空闲，等待议题"
             try:
-                self.process_model_job()
-                r = api("POST", "/internal/worker/claim", {"modelConfigProtocol": 1})
+                r = api("POST", "/internal/worker/claim", {"modelConfigProtocol": 2})
                 t = r.get("topic")
                 if t:
-                    self.run_topic(t)
+                    self.run_topic(t, generation=r.get("maintenanceGeneration"), lease_token=r.get("leaseToken"))
                     continue
             except ApiError as e:
                 log(f"领取议题失败：{e}")

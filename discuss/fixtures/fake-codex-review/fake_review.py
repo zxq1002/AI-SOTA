@@ -18,7 +18,7 @@ import os
 import sys
 
 REQUIRED = ("--workdir", "--final", "--diff", "--request")
-OPTIONAL = ("--base", "--sources", "--original", "--model", "--effort")
+OPTIONAL = ("--base", "--sources", "--original", "--council", "--model", "--effort")
 
 
 def emit(obj):
@@ -65,7 +65,7 @@ def main(argv):
     if mode == "search-then-read":
         command(f"bash -lc \"rg -n 'NOT_PRESENT' {args['--final']}\"", "", 1)
     if mode != "forged":
-        for k in ("--request", "--final", "--diff", "--sources", "--base"):
+        for k in ("--request", "--final", "--diff", "--sources", "--base", "--council"):
             if k not in args:
                 continue
             path = args[k]

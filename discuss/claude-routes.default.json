@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "routes": [
+    {
+      "id": "native",
+      "version": "1",
+      "name": "Anthropic 官方直连（原生模式）",
+      "endpoint": "https://api.anthropic.com",
+      "credentialRef": "cred-anthropic-direct",
+      "originVendor": "anthropic",
+      "modelFamily": "claude",
+      "originAssurance": "approved-route",
+      "models": {
+        "claude-sonnet-5-5": {
+          "upstreamModel": "claude-sonnet-5-5",
+          "originVendor": "anthropic",
+          "modelFamily": "claude"
+        },
+        "claude-opus-5-5": {
+          "upstreamModel": "claude-opus-5-5",
+          "originVendor": "anthropic",
+          "modelFamily": "claude"
+        },
+        "claude-3-7-sonnet-20250219": {
+          "upstreamModel": "claude-3-7-sonnet-20250219",
+          "originVendor": "anthropic",
+          "modelFamily": "claude"
+        }
+      }
+    },
+    {
+      "id": "route-anthropic-native",
+      "version": "1",
+      "name": "Anthropic 官方直连（别名）",
+      "endpoint": "https://api.anthropic.com",
+      "credentialRef": "cred-anthropic-direct",
+      "originVendor": "anthropic",
+      "modelFamily": "claude",
+      "originAssurance": "approved-route",
+      "models": {
+        "claude-sonnet-5-5": {
+          "upstreamModel": "claude-sonnet-5-5",
+          "originVendor": "anthropic",
+          "modelFamily": "claude"
+        },
+        "claude-opus-5-5": {
+          "upstreamModel": "claude-opus-5-5",
+          "originVendor": "anthropic",
+          "modelFamily": "claude"
+        },
+        "claude-3-7-sonnet-20250219": {
+          "upstreamModel": "claude-3-7-sonnet-20250219",
+          "originVendor": "anthropic",
+          "modelFamily": "claude"
+        }
+      }
+    },
+    {
+      "id": "route-deepseek-compat",
+      "version": "1",
+      "name": "DeepSeek 官方 Anthropic 兼容端点",
+      "endpoint": "https://api.deepseek.com/anthropic",
+      "credentialRef": "cred-deepseek-compat",
+      "originVendor": "deepseek",
+      "modelFamily": "deepseek",
+      "originAssurance": "approved-route",
+      "models": {
+        "claude-sonnet-5-5": {
+          "upstreamModel": "deepseek-chat",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "claude-opus-5-5": {
+          "upstreamModel": "deepseek-reasoner",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "claude-3-7-sonnet-20250219": {
+          "upstreamModel": "deepseek-chat",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "deepseek-chat": {
+          "upstreamModel": "deepseek-chat",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "deepseek-reasoner": {
+          "upstreamModel": "deepseek-reasoner",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "deepseek-r1": {
+          "upstreamModel": "deepseek-reasoner",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "deepseek/deepseek-r1": {
+          "upstreamModel": "deepseek-reasoner",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        }
+      }
+    }
+  ]
+}

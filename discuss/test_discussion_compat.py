@@ -16,6 +16,8 @@ docs/codex-review-contract-v1.0.md）。分两部分校验：
 
 升级讨论组版本后重新生成样本：python3 discuss/test_discussion_compat.py --regenerate <讨论组项目目录>
 """
+import hashlib
+import http.server
 import json
 import os
 import re
@@ -23,7 +25,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -366,10 +371,12 @@ class Sandbox:
             raise AssertionError(r.stderr)
         return json.loads(self.normalize(r.stdout))
 
-    def review(self, scenario):
+    def review(self, scenario, council_synthesis=None):
         """按部署方式复制 scripts/（不含 tests/）为只读副本，用替身 codex 经执行器 run_review 发起一次终审。
         返回 (派生结果, 事件流原文, 标准错误, 材料, 替身记录的调用)"""
         mode, reply, _ = REVIEW_SCENARIOS[scenario]
+        if council_synthesis is not None:
+            scenario += "-council"
         scripts = self.base / "discussion-scripts"
         if not scripts.exists():
             shutil.copytree(self.root / "scripts", scripts, ignore=shutil.ignore_patterns("tests", "__pycache__"))
@@ -394,6 +401,9 @@ class Sandbox:
             worker.save_report_snapshot(topic, "r2", "report/r-v0.1.md", REVIEW_BASE)
             w = worker.Worker()
             w.topic = topic
+            if council_synthesis is not None:
+                w.trusted_verdicts = {"r3": {"synthesis": council_synthesis, "seat_verdicts": [],
+                                            "seat_origin_proofs": [], "summary": "runs/r3-1/result/summary.json"}}
             with patch.object(w, "report"):
                 review = w.run_review(wd, {"report_file": "final/report.md", "sources_file": "final/sources.md"}, 1)
             materials = w.review_materials(wd, {"report_file": "final/report.md", "sources_file": "final/sources.md"})
@@ -686,6 +696,11 @@ class LiveDiscussionGroup(unittest.TestCase):
                 self.assertIsNone(raw, "参数错误时不写判定文件")
                 self.assertEqual(classify(code, stdout, raw, ("claude",))[0], "env", "执行器按环境问题暂停，不误判为额度不足")
 
+    def test_preflight_accepts_extra_claude_models_argument(self):
+        """已锁定的讨论组预检脚本必须支持 --extra-claude-models 参数，不能作为未知参数退出 3。"""
+        code, stdout, raw = self.box.preflight("pass", args=["--extra-claude-models", "claude-opus-5-5"])
+        self.assertNotEqual(code, 3, "不能把 --extra-claude-models 判为未知参数退出 3：" + stdout[-300:])
+
     def test_review_entry_follows_the_contract(self):
         for name, (_, _, (valid, passed, verdict, code)) in REVIEW_SCENARIOS.items():
             with self.subTest(name=name):
@@ -726,6 +741,25 @@ class LiveDiscussionGroup(unittest.TestCase):
                 r = subprocess.run(["bash", str(entry), *args], capture_output=True, text=True, env=env, cwd=str(wd), timeout=60)
                 self.assertEqual(r.returncode, 3, r.stderr)
                 self.assertEqual(r.stdout, "", "参数错误时不启动 Codex、不输出事件")
+
+    def test_long_council_synthesis_is_delivered_by_real_review_entry(self):
+        synthesis = "# 本轮综合稿\n\n" + "".join(
+            f"第 {i} 行，事实、分歧与依据。 " + "bounded evidence " * 8 + "\n" for i in range(400))
+        self.assertGreater(len(synthesis.encode("utf-8")), 48 * 1024)
+        review, raw, stderr, materials, _ = self.box.review("review-approve", council_synthesis=synthesis)
+        self.assertTrue(review["passed"], review["reasons"])
+        self.assertTrue(review["delivery"]["council"]["complete"])
+        self.assertNotIn("执行器不会把这一行计为已读", stderr)
+        self.assertIn(synthesis, materials["council"])
+        self.assertEqual(review["identity"]["council"], hashlib.sha256(materials["council"].encode()).hexdigest())
+        events = [json.loads(line) for line in raw.splitlines()]
+        council_reads = [i for i, event in enumerate(events) if "council.md" in (event.get("item") or {}).get("command", "")]
+        self.assertGreater(len(council_reads), 1)
+        incomplete = "\n".join(json.dumps(event) for i, event in enumerate(events) if i != council_reads[1])
+        missing = worker.derive_review(incomplete, stderr, 0, False, False, materials, review["identity"])
+        self.assertFalse(missing["passed"])
+        self.assertFalse(missing["delivery"]["council"]["complete"])
+
 
     def test_council_verdicts_match_the_contract(self):
         for name, (_, expected) in VERDICT_SCENARIOS.items():
@@ -779,6 +813,239 @@ class LiveDiscussionGroup(unittest.TestCase):
         for flag in ("--dry-run", "--depth=standard", "--simulate"):
             with self.subTest(flag=flag):
                 self.assertEqual(self.box.entry(flag, "--archive-dir", str(self.box.base / "runs" / f"x{flag}")).returncode, 3)
+
+    def test_v2_configured_seats_snapshot_passes_entry_check_and_archive_verification(self):
+        """使用 worker.configured_seats() 生成的 Protocol v2 五席快照直接调用讨论组 council-run.sh --check 并校验 verify_model_archive"""
+        self.box.prepare(None)
+        v2_cfg = {
+            "protocol": 2,
+            "configId": "v2-cross-repo-test",
+            "routes": [
+                {
+                    "id": "route-deepseek-compat",
+                    "version": "1",
+                    "endpoint": "https://api.deepseek.com/anthropic",
+                    "originVendor": "deepseek",
+                    "modelFamily": "deepseek",
+                    "originAssurance": "approved-route",
+                    "models": {
+                        "deepseek-r1": {"upstreamModel": "deepseek-reasoner", "originVendor": "deepseek", "modelFamily": "deepseek"},
+                        "claude-sonnet-5-5": {"upstreamModel": "deepseek-chat", "originVendor": "deepseek", "modelFamily": "deepseek"},
+                    },
+                }
+            ],
+            "bindings": {
+                "b-host": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high", "routeId": "route-deepseek-compat", "routeRevision": "1", "originVendor": "deepseek", "modelFamily": "deepseek"},
+                "b-primary": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high", "routeId": "route-deepseek-compat", "routeRevision": "1", "originVendor": "deepseek", "modelFamily": "deepseek", "votingPolicy": "non_voting"},
+                "b-skeptic": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high", "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "strong"},
+                "b-advisor": {"runnerType": "agy", "modelId": "gemini-3.8-flash-high", "effort": "high", "originVendor": "google", "modelFamily": "gemini", "votingPolicy": "ordinary_optional"},
+                "b-verifier": {"runnerType": "claude", "modelId": "deepseek-r1", "effort": "high", "routeId": "route-deepseek-compat", "routeRevision": "1", "originVendor": "deepseek", "modelFamily": "deepseek", "votingPolicy": "ordinary_required"},
+                "b-secondary": {"runnerType": "codex", "modelId": "gpt-6-sol", "effort": "medium", "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "non_voting"},
+                "b-review": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high", "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "non_voting"},
+            },
+            "host": {"bindingRef": "b-host"},
+            "council": {
+                "seats": [
+                    {"id": "primary-chair", "bindingRef": "b-primary", "votingPolicy": "non_voting"},
+                    {"id": "skeptic", "bindingRef": "b-skeptic", "votingPolicy": "strong"},
+                    {"id": "advisor", "bindingRef": "b-advisor", "votingPolicy": "ordinary_optional"},
+                    {"id": "verifier", "bindingRef": "b-verifier", "votingPolicy": "ordinary_required"},
+                    {"id": "secondary-chair", "bindingRef": "b-secondary", "votingPolicy": "non_voting"},
+                ]
+            },
+            "finalReview": {"bindingRef": "b-review"},
+        }
+        defaults = json.loads(worker.MODEL_DEFAULTS.read_text(encoding="utf-8"))
+        snapshot = worker.configured_seats(v2_cfg, defaults)
+        seats_file = self.box.base / "v2-seats-snapshot.json"
+        seats_file.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+        wd = self.box.base / "v2-wd"
+        archive_dir = wd / "runs" / "r2-1"
+        r = self.box.entry("--check", "--seats-config", str(seats_file), "--archive-dir", str(archive_dir))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        w = worker.Worker()
+        w.model_config = v2_cfg
+        w.verify_model_archive(wd, "r2", {"archive_dir": "runs/r2-1"})
+
+        self.exercise_trusted_council(w, seats_file)
+
+    def exercise_trusted_council(self, w, seats_file):
+        # 真实的讨论入口和固定席位 shell 调用回环代理。模型、插件主循环和上游 HTTP
+        # 用替身，避免把本机账号或部署权限带进测试。
+        wd = self.box.base.resolve() / "trusted-wd"
+        archive = wd / "runs/r3-1"
+        (wd / "runs").mkdir(parents=True)
+        state = wd / "private-state"
+        state.mkdir()
+        w.topic = {"publicId": "trusted", "id": 1}
+        w.generation, w.lease_token, w.trusted_verdicts = 3, "private-lease", {}
+        w.proxy = worker.LoopbackProxy(state)
+        w.proxy.start()
+        self.addCleanup(w.proxy.stop)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        issued = []
+
+        def post(path, key, payload):
+            req = urllib.request.Request(w.proxy.base_url + path, data=json.dumps(payload).encode(),
+                                         headers={"Authorization": "Bearer " + key})
+            with opener.open(req, timeout=10) as response:
+                return response.read()
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                data = json.dumps({"model": req["model"]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        route = dict(w.model_config["routes"][0], endpoint=f"http://127.0.0.1:{upstream.server_port}")
+        control = worker.CouncilDispatch(w, wd, "r3", 1)
+        w.proxy.controls["host-control"] = control.request
+        key_file = self.box.base / "host-control.key"
+        key_file.write_text("host-control")
+        key_file.chmod(0o640)
+
+        def fake_isolated_cli(cmd, *, user, input_text, **kwargs):
+            self.assertEqual(cmd, ["--trusted-council-seat"])
+            self.assertEqual(user, worker.SEAT_USER)
+            self.assertEqual(kwargs["timeout"], 900)
+            job = json.loads(input_text)
+            self.assertEqual(job["endpoint"], w.proxy.base_url)
+            record = w.proxy.tokens[job["token"]]
+            self.assertGreaterEqual(record["expiresAt"] - record["issuedAt"], 960)
+            self.assertEqual(record["requestTimeout"], 900)
+            issued.append(job["token"])
+            post("/v1/messages", job["token"], {"model": job["model"]})
+            if "chair-synthesis" in job["prompt"]:
+                result = "# Council Synthesis"
+            elif job["model"] == "deepseek-r1" and "cross-critique" in job["prompt"]:
+                result = "## 异议\n- [ ] report.md:3 补充证据\n\nVERDICT: REVISE"
+            else:
+                result = "VERDICT: APPROVE"
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "result", "is_error": False, "result": result,
+                "usage": {"input_tokens": 100, "output_tokens": 20}, "total_cost_usd": 0.01}), "")
+
+        original_orch = self.box.base / "orch.py"
+        previous = original_orch.read_bytes()
+        self.addCleanup(original_orch.write_bytes, previous)
+        original_orch.write_text(FAKE_ORCH.replace("if \"--dry-run\" not in args:\n    sys.exit(99)\n", "") + r'''
+if "--dry-run" not in args:
+    import pathlib, subprocess
+    root = pathlib.Path(os.environ["COUNCIL_ARCHIVE"])
+    run = root / "result" / "actual"
+    for phase in ("responses", "critiques"):
+        (run / phase).mkdir(parents=True)
+    fixed = pathlib.Path.cwd() / "scripts/lib/council-fixed.sh"
+    env_script = fixed.with_name("council-env.sh")
+    shell = """
+source "$1"
+source "$2"
+council_prompt_for_member() { printf '%s' "$2"; }
+council_live_response() { return 98; }
+council_seat_timeout() { echo 900; }
+council_synthesis_timeout() { echo 900; }
+COUNCIL_FIXTURE='' COUNCIL_EXECUTION_MODE=multi-provider
+council_dispatch_member "$3" "$4"
+"""
+    def call(seat, phase):
+        member = dict(seat, spec=seat["provider"] + ":" + seat["model"])
+        return subprocess.check_output(["bash", "-c", shell, "_", str(env_script), str(fixed),
+                                        json.dumps(member), phase])
+    for i, seat in enumerate(seats):
+        seat["status"] = "responded"
+        slug = seat["persona"]
+        for phase, output in (("independent-advice", "responses"), ("cross-critique", "critiques")):
+            body = call(seat, phase) if seat.get("routeId") == "route-deepseek-compat" else b"VERDICT: APPROVE\n"
+            (run / output / f"{i:02d}-{slug}.md").write_bytes(body)
+    (run / "synthesis.md").write_bytes(call(seats[0], "chair-synthesis"))
+    (run / "summary.json").write_text(json.dumps({"status": "completed", "seats": seats,
+        "execution": {"mode": "multi-provider"}, "quorum": {"met": True}}))
+''', encoding="utf-8")
+
+        with patch.object(worker, "STATE_DIR", state), patch.object(worker, "REVIEW_SCRIPTS_DIR", Path(LIVE_DIR) / "scripts"), \
+                patch.object(worker, "seat_isolation_available", return_value=True), patch.object(worker, "run_agent", side_effect=fake_isolated_cli), \
+                patch.object(w, "get_route_by_id", return_value=route), patch.object(w, "report"), \
+                patch.dict(os.environ, {"ALLOW_HTTP_TEST": "1"}), \
+                patch.dict(self.box.env, {"COUNCIL_CONTROL_URL": w.proxy.base_url, "COUNCIL_CONTROL_KEY_FILE": str(key_file)}):
+            with self.assertRaises(urllib.error.HTTPError) as bad:
+                post("/v1/messages", "host-control", {"model": "deepseek-r1"})
+            self.assertEqual(bad.exception.code, 401)
+            bad.exception.close()
+            with self.assertRaises(urllib.error.HTTPError) as bad:
+                post("/_council/dispatch", "host-control", {"archive": str(archive), "seat": "verifier",
+                     "phase": "cross-critique", "prompt": "试图越过独立意见阶段", "model": "arbitrary"})
+            self.assertEqual(bad.exception.code, 409)
+            bad.exception.close()
+            r = self.box.entry("--collect", "--accept-risk", "--seats-config", str(seats_file), "--archive-dir", str(archive), "trusted dispatch")
+            stderr = (archive / "result/stderr.txt")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr + (stderr.read_text() if stderr.exists() else ""))
+            self.assertEqual(len(set(issued)), 5)
+            for token in issued:
+                self.assertNotIn(token, (archive / "verdict.json").read_text())
+                with self.assertRaises(urllib.error.HTTPError) as bad:
+                    post("/v1/messages", token, {"model": "deepseek-r1"})
+                self.assertEqual(bad.exception.code, 401)
+                bad.exception.close()
+            verdict = control.verdict
+            verifier = next(proof for proof in verdict["seat_origin_proofs"] if proof["seatId"] == "verifier")
+            self.assertTrue(verifier["verified"])
+            self.assertEqual(verifier["actualModel"], "deepseek-reasoner")
+            self.assertEqual(verifier["expectedOrigin"], "deepseek:deepseek")
+            self.assertEqual(len(verifier["artifactSha256"]), 2)
+            self.assertEqual(verdict["approving_origins"], 3)
+            self.assertTrue(verdict["required_delivery_met"])
+            self.assertEqual(verdict["strong_objections"], [])
+            self.assertTrue(verdict["ordinary_objections"])
+            objection = verdict["ordinary_objections"][0]
+            source = wd / objection["sourceFile"]
+            raw = source.read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), objection["fileSha256"])
+            source.write_text("VERDICT: APPROVE\n")
+            with self.assertRaisesRegex(RuntimeError, "产物与可信输出不一致"):
+                control.verify({"summary": str(source.parent.parent / "summary.json"), "depth": "standard",
+                                "exitCode": 0, "collect": True}, ("runs", archive.name))
+            source.write_bytes(raw)
+            (archive / "verdict.json").write_text(json.dumps({"ordinary_objections": [], "passable": True}))
+            w.council_dispatch = control
+            w.check_review(wd, "r3", {"archive_dir": "runs/r3-1", "blocking": []})
+            self.assertIn(objection["id"], [item["id"] for item in w.load_objections_ledger(wd)["items"]])
+            (wd / "final").mkdir()
+            (wd / "final/report.md").write_text("# 终稿\n\n已补充证据。\n")
+            final = {"report_file": "final/report.md"}
+            with self.assertRaisesRegex(RuntimeError, "逐项申报"):
+                w.review_materials(wd, final)
+            final["objection_dispositions"] = {
+                item["id"]: {"action": "FIX", "location": "终稿第一节", "explanation": "已补充证据"}
+                for item in verdict["ordinary_objections"]
+            }
+            # 终审只使用 worker 已保存的原文，即使宿主之后又改写归档。
+            source.write_text("改写后的核验原文")
+            materials = w.review_materials(wd, final)
+            material = next(item for item in json.loads(materials["objections"]) if item["id"] == objection["id"])
+            self.assertEqual(material["sourceContent"].encode(), raw)
+            self.assertEqual(material["proposedDisposition"]["action"], "FIX")
+            self.assertIn("# Council Synthesis\n", materials["council"])
+            self.assertIn('"stage": "r3"', materials["council"])
+            self.assertIn('"seat_origin_proofs"', materials["council"])
+            self.assertEqual(len(control.calls), 5)
+            self.assertEqual(sum(c["total_tokens"] for c in control.calls), 600)
+            with patch.object(w, "collect_usage", return_value=(None, "scanner unavailable")):
+                usage = w.seat_usage_record(wd, "r3", "r3-1", "start", "end", None, None, {}, 0, [])
+            self.assertEqual(len(usage["calls"]), 5)
+            self.assertEqual(sum(x["tokens"] for x in usage["totals"].values()), 600)
+            self.assertTrue(all(x["cost_usd"] is None for x in usage["calls"]))
+            self.assertTrue(all(x["cli_reported_cost_usd"] == .01 for x in usage["calls"]))
+
 
     def test_entry_exit_codes_and_time_budget(self):
         header = (Path(LIVE_DIR) / "scripts/council-run.sh").read_text(encoding="utf-8")

@@ -23,6 +23,7 @@ set -euo pipefail
 AGENTS_UPDATE="${AGENTS_UPDATE:-true}"
 PLUGIN_UPDATE="${PLUGIN_UPDATE:-true}"
 DISCUSS_WORKER_USER="${DISCUSS_WORKER_USER:-aidg-worker}"
+DISCUSS_SEAT_USER=ai-sota-seat
 FORCE_RESTART="${FORCE_RESTART:-false}"
 HOST_MODEL="${HOST_MODEL:-}"
 BWRAP_APPARMOR="${BWRAP_APPARMOR:-true}"
@@ -48,7 +49,7 @@ for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
   [[ "$u" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "非法用户名称"
 done
 previous_user=$(sed -n 's/^User=//p' "$UNIT" 2>/dev/null || true)
-before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/model_capabilities.py" "$WORKER_DIR/council-seats.default.json" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" 2>/dev/null || true; } | sha256sum | cut -c1-16)
+before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/model_capabilities.py" "$WORKER_DIR/council-seats.default.json" "$WORKER_DIR/claude-routes.default.json" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" /etc/ai-sota-routes.json 2>/dev/null || true; } | sha256sum | cut -c1-16)
 
 # ---------- 1. 依赖与用户 ----------
 missing=()
@@ -78,6 +79,18 @@ fi
 WHOME=$(getent passwd "$DISCUSS_WORKER_USER" | cut -d: -f6)
 usermod -aG "$DISCUSS_USER" "$DISCUSS_WORKER_USER"
 chmod 700 "$WHOME"
+[ "$DISCUSS_SEAT_USER" != "$DISCUSS_USER" ] && [ "$DISCUSS_SEAT_USER" != "$DISCUSS_WORKER_USER" ] \
+  || die "独立席位用户与宿主、调度器必须不同"
+if ! id -u "$DISCUSS_SEAT_USER" >/dev/null 2>&1; then
+  useradd --system --user-group --create-home --home-dir /var/lib/ai-sota-seat --shell /usr/sbin/nologin "$DISCUSS_SEAT_USER"
+fi
+seat_home=$(getent passwd "$DISCUSS_SEAT_USER" | cut -d: -f6)
+[ "$seat_home" = /var/lib/ai-sota-seat ] && [ ! -L "$seat_home" ] \
+  && [ "$(id -u "$DISCUSS_SEAT_USER")" != 0 ] \
+  && [ "$(stat -c %u "$seat_home")" = "$(id -u "$DISCUSS_SEAT_USER")" ] \
+  && [ "$(id -nG "$DISCUSS_SEAT_USER")" = "$DISCUSS_SEAT_USER" ] \
+  || die "独立席位用户家目录、UID 或组配置不安全"
+chmod 700 "$seat_home"
 # 执行器以跳过权限确认的方式运行 Claude Code，处理的是站外提交的议题：用户不得拥有提权或 Docker 能力
 for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
   for g in sudo wheel admin docker; do
@@ -164,6 +177,17 @@ if [ "$AGENTS_UPDATE" = "true" ]; then
   fi
 else
   echo "  - 已跳过 CLI 安装与升级（--skip-agents 或 DISCUSS_AGENTS_UPDATE=false）"
+fi
+
+# 席位用户有独立安装和配置，绝不使用宿主可修改的二进制。
+if [ "$AGENTS_UPDATE" = "true" ]; then
+  if [ -x "$seat_home/.local/bin/claude" ]; then
+    (cd / && sudo -H -u "$DISCUSS_SEAT_USER" timeout 900 "$seat_home/.local/bin/claude" update) \
+      || warn "独立席位 Claude Code 升级失败"
+  else
+    (cd / && sudo -H -u "$DISCUSS_SEAT_USER" timeout 900 bash -o pipefail -c 'cd "$HOME" && curl -fsSL https://claude.ai/install.sh | bash') \
+      || warn "独立席位 Claude Code 安装失败，兼容席位将拒绝启动"
+  fi
 fi
 
 # 部署不执行插件缓存中的任何脚本：插件市场安装随部署升级到未经审读的上游最新代码，以模型用户运行其脚本可接触三家 CLI
@@ -298,6 +322,17 @@ fi
 install -o root -g root -m 644 "$STAGE/worker.py" "$WORKER_DIR/worker.py"
 install -o root -g root -m 644 "$STAGE/model_capabilities.py" "$WORKER_DIR/model_capabilities.py"
 install -o root -g root -m 644 "$STAGE/council-seats.default.json" "$WORKER_DIR/council-seats.default.json"
+if [ -f "$STAGE/claude-routes.default.json" ]; then
+  install -o root -g root -m 644 "$STAGE/claude-routes.default.json" "$WORKER_DIR/claude-routes.default.json"
+  if [ ! -f /etc/ai-sota-routes.json ]; then
+    install -o root -g root -m 644 "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json
+  fi
+fi
+if [ ! -f /etc/ai-sota-routes.secrets.json ]; then
+  printf '{}\n' > /etc/ai-sota-routes.secrets.json
+fi
+chown "$DISCUSS_WORKER_USER:$DISCUSS_WORKER_USER" /etc/ai-sota-routes.secrets.json
+chmod 600 /etc/ai-sota-routes.secrets.json
 install -d -o "$DISCUSS_WORKER_USER" -g "$DISCUSS_USER" -m 2750 /var/lib/ai-sota-models
 # 只读用量采集脚本：执行器以模型用户运行，只读取该账号的 Claude Code 与 Codex 会话记录
 install -o root -g root -m 644 "$STAGE/usage_collect.py" "$WORKER_DIR/usage_collect.py"
@@ -343,6 +378,7 @@ chown root:root "$AGENT_ENV"
 chmod 644 "$AGENT_ENV"
 # 唯一 sudo 授权：只能切换为模型用户运行 root 所有的启动器，无权成为 root。
 printf '%s ALL=(%s:%s) NOPASSWD: %s/agent-launch.sh\n' "$DISCUSS_WORKER_USER" "$DISCUSS_USER" "$DISCUSS_USER" "$WORKER_DIR" > "$STAGE/sudoers"
+printf '%s ALL=(%s:%s) NOPASSWD: %s/agent-launch.sh\n' "$DISCUSS_WORKER_USER" "$DISCUSS_SEAT_USER" "$DISCUSS_SEAT_USER" "$WORKER_DIR" >> "$STAGE/sudoers"
 visudo -cf "$STAGE/sudoers" >/dev/null || die "模型启动器 sudoers 校验失败"
 install -o root -g root -m 440 "$STAGE/sudoers" "$SUDOERS"
 
@@ -355,6 +391,7 @@ SOTA_API=http://127.0.0.1:3080
 DISCUSS_WORKER_TOKEN=$token
 DISCUSS_HOME=$DISCUSS_DIR
 DISCUSS_AGENT_USER=$DISCUSS_USER
+DISCUSS_SEAT_USER=$DISCUSS_SEAT_USER
 WORKER_REQUIRE_UID_ISOLATION=1
 WORKER_ENV_FILE=$ENV_FILE
 WORKER_MODEL_CONFIG_DIR=/var/lib/ai-sota-models
@@ -414,7 +451,7 @@ NR
   chmod 644 "$NEEDRESTART_CONF.tmp" && mv "$NEEDRESTART_CONF.tmp" "$NEEDRESTART_CONF"
   ok "needrestart 不再自动重启执行器（空闲时由执行器自行重启加载新库）"
 fi
-after_sum=$(cat "$WORKER_DIR/worker.py" "$WORKER_DIR/model_capabilities.py" "$WORKER_DIR/council-seats.default.json" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" | sha256sum | cut -c1-16)
+after_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/model_capabilities.py" "$WORKER_DIR/council-seats.default.json" "$WORKER_DIR/claude-routes.default.json" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" /etc/ai-sota-routes.json 2>/dev/null || true; } | sha256sum | cut -c1-16)
 
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1

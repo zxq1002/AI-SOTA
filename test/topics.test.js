@@ -386,13 +386,14 @@ test('执行器接口：令牌校验、同一时间只讨论一个议题、进�
   assert.equal(r.json().topic.id, ids[0]);
   assert.equal(r.json().fresh, false);
   assert.equal(db.get("SELECT COUNT(*) AS n FROM topics WHERE status = 'discussing'").n, 1);
+  const activeClaim = r.json();
 
   r = await app.inject({
     method: 'POST', url: `/internal/worker/topics/${ids[0]}/report`, headers: worker,
-    payload: { kind: 'wait', stage: 'r2', message: 'Claude 5 小时额度已用 93%，等待重置', progress: { stages: [{ key: 'r1', name: '第 1 轮研讨', status: 'done', summary: '三方立场已形成' }], waiting: { until: '2030-01-01T00:00:00Z', reason: '等待额度' } }, workdir: 'debates/004-sota-x' },
+    payload: { kind: 'wait', stage: 'r2', message: 'Claude 5 小时额度已用 93%，等待重置', progress: { stages: [{ key: 'r1', name: '第 1 轮研讨', status: 'done', summary: '三方立场已形成' }], waiting: { until: '2030-01-01T00:00:00Z', reason: '等待额度' } }, workdir: 'debates/004-sota-x', generation: activeClaim.maintenanceGeneration, leaseToken: activeClaim.leaseToken },
   });
   assert.deepEqual(r.json(), { active: true, status: 'discussing' });
-  r = await app.inject({ method: 'POST', url: `/internal/worker/topics/${ids[0]}/report`, headers: worker, payload: { kind: 'error', message: '内部错误详情', internal: true } });
+  r = await app.inject({ method: 'POST', url: `/internal/worker/topics/${ids[0]}/report`, headers: worker, payload: { kind: 'error', message: '内部错误详情', internal: true, generation: activeClaim.maintenanceGeneration, leaseToken: activeClaim.leaseToken } });
   const pid = db.get('SELECT public_id FROM topics WHERE id = :id', { id: ids[0] }).public_id;
   const detail = await app.inject({ url: `/topics/${pid}`, cookies: { rs_sess: cookie } });
   assert.match(detail.body, /三方立场已形成/);
@@ -404,6 +405,7 @@ test('执行器接口：令牌校验、同一时间只讨论一个议题、进�
   await app.inject({ method: 'POST', url: `/internal/worker/topics/${ids[0]}/report`, headers: worker, payload: {
     kind: 'wait', stage: 'r2', message: '讨论环境需要维护，暂停中，修复后自动继续。',
     progress: { stages: [{ key: 'r2', name: '第 2 轮复审', status: 'paused' }], waiting: { until: '2030-01-01T00:30:00Z', reason: '讨论环境需要维护，暂停中', kind: 'env' } },
+    generation: activeClaim.maintenanceGeneration, leaseToken: activeClaim.leaseToken,
   } });
   const paused = await app.inject({ url: `/topics/${pid}`, cookies: { rs_sess: cookie } });
   assert.match(paused.body, /讨论环境需要维护，暂停中，修复后自动继续/);
@@ -417,6 +419,7 @@ test('执行器接口：令牌校验、同一时间只讨论一个议题、进�
     kind: 'info', stage: 'r2', progress: { stages: [{ key: 'r2', name: '第 2 轮复审', status: 'running' }], activity: {
       message: '正在执行任务', elapsed_sec: 125, started_at: '2030-01-01T00:00:00Z', last_activity_at: '2030-01-01T00:01:00Z', observed_at: '2030-01-01T00:02:05Z',
     } },
+    generation: activeClaim.maintenanceGeneration, leaseToken: activeClaim.leaseToken,
   } });
   assert.equal(db.get('SELECT COUNT(*) AS n FROM topic_events WHERE topic_id = :id', { id: ids[0] }).n, eventCount);
   const activeDetail = await app.inject({ url: `/topics/${pid}`, cookies: { rs_sess: cookie } });
@@ -429,10 +432,12 @@ test('执行器接口：令牌校验、同一时间只讨论一个议题、进�
   await post(app, `/admin/topics/${ids[0]}/cancel`, { _csrf: csrf }, { rs_sess: cookie });
   r = await app.inject({ method: 'POST', url: `/internal/worker/topics/${ids[0]}/report`, headers: worker, payload: { kind: 'stage', message: 'x' } });
   assert.equal(r.json().active, false);
-  r = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
-  assert.equal(r.json().topic.id, ids[1]);
+  const claimRes1 = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  assert.equal(claimRes1.json().topic.id, ids[1]);
 
-  r = await app.inject({ method: 'POST', url: `/internal/worker/topics/${ids[1]}/complete`, headers: worker, payload: { markdown: '# 结论报告\n\n> 版本：v1.0\n\n正文结论。', title: '结论报告', summary: '摘要' } });
+  r = await app.inject({ method: 'POST', url: `/internal/worker/topics/${ids[1]}/complete`, headers: worker,
+    payload: { markdown: '# 结论报告\n\n> 版本：v1.0\n\n正文结论。', title: '结论报告', summary: '摘要',
+      generation: claimRes1.json().maintenanceGeneration, leaseToken: claimRes1.json().leaseToken } });
   assert.equal(r.json().status, 'completed');
   await new Promise((ok) => setImmediate(ok));
   assert.match(sent[sent.length - 1].subject, /讨论完成/);
@@ -493,8 +498,10 @@ test('上架：终稿进入待审稿，提交上架后关联议题并通知提�
   // 讨论未完成不能上架
   await post(app, `/admin/topics/${id}/publish`, { _csrf: csrf }, { rs_sess: cookie });
   assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0);
-  await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
-  await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker, payload: { markdown: '# 议题 H 共识报告\n\n> 版本：v1.0 | 更新日期：2026-10-02\n\n## 结论\n\n正文。', title: '议题 H 共识报告', summary: '一句话摘要' } });
+  const claimRes2 = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker,
+    payload: { markdown: '# 议题 H 共识报告\n\n> 版本：v1.0 | 更新日期：2026-10-02\n\n## 结论\n\n正文。', title: '议题 H 共识报告', summary: '一句话摘要',
+      generation: claimRes2.json().maintenanceGeneration, leaseToken: claimRes2.json().leaseToken } });
 
   // 完成后提交人可查看结果，公众不可
   const owner = await app.inject({ url: `/topics/${pid}`, cookies: { [grant.name]: grant.value } });
@@ -651,8 +658,9 @@ test('HTTP 显式站点地址供内部领取与完成邮件使用', async () => 
   assert.equal(t.public_base_url, 'http://reports.test');
   app.topics.approve(t.id, 'test');
   const headers = { ...worker, host: '127.0.0.1:3080' };
-  await app.inject({ method: 'POST', url: '/internal/worker/claim', headers });
-  await app.inject({ method: 'POST', url: `/internal/worker/topics/${t.id}/complete`, headers, payload: { markdown: '# 结果' } });
+  const claimRes3 = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers });
+  await app.inject({ method: 'POST', url: `/internal/worker/topics/${t.id}/complete`, headers,
+    payload: { markdown: '# 结果', generation: claimRes3.json().maintenanceGeneration, leaseToken: claimRes3.json().leaseToken } });
   await new Promise((ok) => setImmediate(ok));
   const notifications = sent.filter((m) => /开始讨论|讨论完成/.test(m.subject));
   assert.equal(notifications.length, 2);
@@ -688,7 +696,7 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '20');
+    assert.equal(db.getMeta('schema_version'), '21');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
     assert.equal(topic.kind, 'discussion');
@@ -704,8 +712,9 @@ test('历史 HTTP 议题无可信站点地址时停止通知，仍允许完成�
   app.topics.verifyByCode(c.topic.public_id, c.verifyCode);
   app.topics.approve(c.topic.id, 'test');
   const headers = { ...worker, host: '127.0.0.1:3080' };
-  await app.inject({ method: 'POST', url: '/internal/worker/claim', headers });
-  await app.inject({ method: 'POST', url: `/internal/worker/topics/${c.topic.id}/complete`, headers, payload: { markdown: '# 结果' } });
+  const claimRes4 = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers });
+  await app.inject({ method: 'POST', url: `/internal/worker/topics/${c.topic.id}/complete`, headers,
+    payload: { markdown: '# 结果', generation: claimRes4.json().maintenanceGeneration, leaseToken: claimRes4.json().leaseToken } });
   await new Promise((ok) => setImmediate(ok));
   assert.equal(sent.length, 0);
   assert.equal(app.topics.get(c.topic.id).status, 'completed');
@@ -778,8 +787,9 @@ test('全部议题邮件忽略伪造 Host、转发主机和历史污染地址', 
     assert.equal((await badPost(`/topics/${pid}/recover`)).statusCode, 200);
     const { cookie, csrf } = await adminCookie(app);
     assert.equal((await badPost(`/admin/topics/${t.id}/approve`, { _csrf: csrf }, { rs_sess: cookie })).statusCode, 303);
-    await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: { ...worker, host: '127.0.0.1:3080' } });
-    await app.inject({ method: 'POST', url: `/internal/worker/topics/${t.id}/complete`, headers: worker, payload: { markdown: '# 结果' } });
+    const claimRes5 = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: { ...worker, host: '127.0.0.1:3080' } });
+    await app.inject({ method: 'POST', url: `/internal/worker/topics/${t.id}/complete`, headers: worker,
+      payload: { markdown: '# 结果', generation: claimRes5.json().maintenanceGeneration, leaseToken: claimRes5.json().leaseToken } });
     const draft = await badPost(`/admin/topics/${t.id}/publish`, { _csrf: csrf }, { rs_sess: cookie });
     const draftId = draft.headers.location.split('/').pop();
     assert.equal((await badPost(`/admin/drafts/${draftId}/commit`, { _csrf: csrf, title: '可信链接报告', category: 'discussion',
@@ -913,7 +923,7 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '20');
+    assert.equal(db.getMeta('schema_version'), '21');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);
@@ -990,8 +1000,10 @@ test('私密上架按私密访问通知提交人，改为公开时再通知一�
   const id = db.get('SELECT id FROM topics').id;
   const { cookie, csrf } = await adminCookie(app);
   await post(app, `/admin/topics/${id}/approve`, { _csrf: csrf }, { rs_sess: cookie });
-  await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
-  await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker, payload: { markdown: '# 议题 P 共识报告\n\n## 结论\n\n正文。', title: '议题 P 共识报告', summary: '一句话摘要' } });
+  const claimRes6 = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker,
+    payload: { markdown: '# 议题 P 共识报告\n\n## 结论\n\n正文。', title: '议题 P 共识报告', summary: '一句话摘要',
+      generation: claimRes6.json().maintenanceGeneration, leaseToken: claimRes6.json().leaseToken } });
   const draftId = (await post(app, `/admin/topics/${id}/publish`, { _csrf: csrf }, { rs_sess: cookie })).headers.location.split('/').pop();
   const r = await post(app, `/admin/drafts/${draftId}/commit`, { _csrf: csrf, title: '议题 P 共识报告', category: 'discussion', target: 'new', slug: 'topic-p', visibility: 'private', password: 'private-pass-1', publish: '1', summary: '一句话摘要', tags: '' }, { rs_sess: cookie });
   assert.equal(r.statusCode, 303);

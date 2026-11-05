@@ -12,8 +12,16 @@ services:
       PORT: "3000"
       NODE_ENV: production
       TRUST_PROXY: "loopback,uniquelocal"
+      # 与宿主机 worker 共享同一份非敏感权威路由登记（只读）；长期密钥不挂载，仅 worker 可读
+      CLAUDE_ROUTES_FILE: /etc/ai-sota-routes.json
     volumes:
       - ./data:/data
+      - type: bind
+        source: ${CLAUDE_ROUTES_HOST_FILE:-./claude-routes.default.json}
+        target: /etc/ai-sota-routes.json
+        read_only: true
+        bind:
+          create_host_path: false
     expose:
       - "3000"
     # 仅绑定本机回环：供宿主机上的讨论执行器调用内部接口（/internal/，需令牌；Caddy 对外屏蔽）

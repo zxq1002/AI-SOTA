@@ -99,7 +99,10 @@ class CapabilityTests(unittest.TestCase):
                 self.assertEqual(result['method'], 'probe')
 
     def test_unknown_provider_response_is_unknown_not_available(self):
-        with patch.object(cap, 'claude_info', side_effect=ValueError()), patch.object(cap, 'codex_info', side_effect=OSError()), patch.object(cap, 'agy_info', side_effect=cap.QueryFailed('timeout')):
+        with patch.object(cap, 'claude_info', side_effect=ValueError()), \
+             patch.object(cap, 'codex_info', side_effect=OSError()), \
+             patch.object(cap, 'agy_info', side_effect=cap.QueryFailed('timeout')), \
+             patch.object(cap, 'opencode_info', side_effect=OSError()):
             info = cap.inventory('/')
         self.assertTrue(all(p['status'] == 'unknown' for p in info['providers'].values()))
 
@@ -211,6 +214,198 @@ class SnapshotTests(unittest.TestCase):
                         with self.assertRaises(worker.ApiError): w.process_model_job()
                 self.assertEqual(w.state, 'idle')
                 self.assertEqual(w.message, '空闲，等待议题')
+
+    def test_v2_protocol_validates_all_seven_roles(self):
+        v2_cfg = {
+            'protocol': 2,
+            'configId': 'cfg-v2-test',
+            'bindings': {
+                'b-host': {'runnerType': 'claude', 'modelId': 'claude-sonnet-5-5', 'effort': 'high', 'upstreamProviderId': None},
+                'b-primary': {'runnerType': 'claude', 'modelId': 'claude-sonnet-5-5', 'effort': 'high', 'upstreamProviderId': None},
+                'b-skeptic': {'runnerType': 'codex', 'modelId': 'gpt-6.1-sol', 'effort': 'high', 'upstreamProviderId': None},
+                'b-advisor': {'runnerType': 'opencode', 'modelId': 'gemini-2.5-pro', 'effort': 'medium', 'upstreamProviderId': 'google'},
+                'b-verifier': {'runnerType': 'claude', 'modelId': 'claude-opus-5-5', 'effort': 'high', 'upstreamProviderId': None},
+                'b-secondary': {'runnerType': 'codex', 'modelId': 'gpt-6-sol', 'effort': 'medium', 'upstreamProviderId': None},
+                'b-review': {'runnerType': 'codex', 'modelId': 'gpt-6.1-sol', 'effort': 'high', 'upstreamProviderId': None},
+            },
+            'host': {'bindingRef': 'b-host'},
+            'council': {
+                'seats': [
+                    {'id': 'primary-chair', 'bindingRef': 'b-primary'},
+                    {'id': 'skeptic', 'bindingRef': 'b-skeptic'},
+                    {'id': 'advisor', 'bindingRef': 'b-advisor'},
+                    {'id': 'verifier', 'bindingRef': 'b-verifier'},
+                    {'id': 'secondary-chair', 'bindingRef': 'b-secondary'},
+                ]
+            },
+            'finalReview': {'bindingRef': 'b-review'},
+        }
+
+        info = {
+            'providers': {
+                'claude': {'status': 'ok', 'catalogScope': 'account', 'models': [
+                    {'id': 'claude-sonnet-5-5', 'efforts': ['high']},
+                    {'id': 'claude-opus-5-5', 'efforts': ['high']},
+                ]},
+                'codex': {'status': 'ok', 'catalogScope': 'account', 'models': [
+                    {'id': 'gpt-6.1-sol', 'efforts': ['high']},
+                    {'id': 'gpt-6-sol', 'efforts': ['medium']},
+                ]},
+                'agy': {'status': 'ok', 'catalogScope': 'account', 'models': []},
+                'opencode': {'status': 'ok', 'catalogScope': 'client', 'models': [
+                    {'id': 'gemini-2.5-pro', 'efforts': ['medium']},
+                ]},
+            }
+        }
+
+        with patch.object(cap, 'probe', return_value={'status': 'passed', 'method': 'probe', 'reason': 'ok'}) as probe:
+            results = cap.validate(v2_cfg, info, '/')
+
+        self.assertEqual(len(results), 7)
+        self.assertEqual({r['id'] for r in results}, set(cap.ROLES_V2))
+        res_by_id = {r['id']: r for r in results}
+        # claude 和 codex 从 account catalog 命中
+        self.assertEqual(res_by_id['host']['status'], 'passed')
+        self.assertEqual(res_by_id['host']['method'], 'list')
+        self.assertEqual(res_by_id['skeptic']['status'], 'passed')
+        # opencode 是 client 目录，需走 probe 探测
+        self.assertEqual(res_by_id['advisor']['status'], 'passed')
+        self.assertEqual(res_by_id['advisor']['method'], 'probe')
+        probe.assert_called_once_with('opencode', 'gemini-2.5-pro', 'medium', '/', upstream_provider='google')
+
+    def test_opencode_probe_and_info(self):
+        # 1. opencode_info 解析真实 CLI 逐行纯文本与版本核验 (Comment 12)
+        with patch.object(cap, 'command', side_effect=[(0, 'opencode v2.0.31\n'), (0, 'google/gemini-2.5-pro\ngithub-copilot/gpt-6.1-sol\n')]):
+            p = cap.opencode_info('/')
+            self.assertEqual(p['status'], 'ok')
+            self.assertEqual(len(p['models']), 2)
+            self.assertEqual(p['models'][0]['id'], 'google/gemini-2.5-pro')
+            self.assertEqual(p['models'][1]['id'], 'github-copilot/gpt-6.1-sol')
+
+        # 不支持的版本返回错误
+        with patch.object(cap, 'command', return_value=(0, 'opencode v0.9.0\n')):
+            p = cap.opencode_info('/')
+            self.assertIn('不支持', p.get('error', ''))
+
+        # 2. opencode probe 参数构造：v2 使用 model#variant，v1 使用 --variant variant (Comment 1, Comment 12)
+        real_jsonl = '{"type":"text","part":{"type":"text","text":"MODEL_OK"}}\n'
+        # v2 分支测试
+        with patch.object(cap, 'command', side_effect=[(0, 'opencode v2.0.31\n'), (0, real_jsonl)]) as cmd_v2:
+            res = cap.probe('opencode', 'claude-3-5-sonnet', 'high', '/', upstream_provider='anthropic')
+            self.assertEqual(res['status'], 'passed', '真实 text/part.text 事件流解析成功')
+            args = cmd_v2.call_args_list[1].args[0]
+            self.assertIn('anthropic/claude-3-5-sonnet#high', args)
+
+        # v1 分支测试
+        with patch.object(cap, 'command', side_effect=[(0, 'opencode v1.2.0\n'), (0, real_jsonl)]) as cmd_v1:
+            res = cap.probe('opencode', 'claude-3-5-sonnet', 'high', '/', upstream_provider='anthropic')
+            self.assertEqual(res['status'], 'passed', 'v1 真实事件流解析成功')
+            args = cmd_v1.call_args_list[1].args[0]
+            self.assertIn('--variant', args)
+            self.assertIn('high', args)
+            self.assertIn('anthropic/claude-3-5-sonnet', args)
+            self.assertNotIn('anthropic/claude-3-5-sonnet#high', args, 'v1 分支严禁拼接 #variant 语法')
+
+    def test_claude_compat_route_probe_credentials_and_fail_closed(self):
+        # 1. 兼容路由缺失或无凭据时必须 fail-closed（不得回退探测原生 Claude）
+        with patch.dict('os.environ', {}, clear=False):
+            res_missing = cap.probe('claude', 'deepseek-r1', 'high', '/', route_id='route-nonexistent')
+            self.assertEqual(res_missing, {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'})
+
+        # 2. 通过 ROUTE_SECRET_<REF> 与默认路由文件加载模型映射与凭据
+        with patch.dict('os.environ', {'ROUTE_SECRET_CRED_DEEPSEEK_COMPAT': 'sk-deepseek-test'}, clear=False), \
+             patch.object(cap, 'command', return_value=(0, '{"type":"result","is_error":false,"result":"MODEL_OK"}')) as cmd_mock:
+            res_ok = cap.probe('claude', 'deepseek-r1', 'high', '/', route_id='route-deepseek-compat')
+            self.assertEqual(res_ok['status'], 'passed')
+            called_args = cmd_mock.call_args.args[0]
+            called_env = cmd_mock.call_args.kwargs.get('env') or {}
+            # deepseek-r1 在 route-deepseek-compat 中映射为 deepseek-reasoner
+            self.assertIn('deepseek-reasoner', called_args)
+            self.assertEqual(called_env.get('ANTHROPIC_BASE_URL'), 'https://api.deepseek.com/anthropic')
+            self.assertEqual(called_env.get('ANTHROPIC_API_KEY'), 'sk-deepseek-test')
+
+        # 3. 不同 UID 下无长期密钥读取权限时，无代理凭据则 fail-closed；通过 _probeProxy 短效代理令牌探测则成功且不污染全局环境
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_file = Path(tmp) / 'routes.secrets.json'
+            secret_file.write_text(json.dumps({'route-custom-gw': 'sk-worker-owned-secret'}))
+            secret_file.chmod(0o600)
+            custom_route = {
+                'id': 'route-custom-gw',
+                'version': '1',
+                'endpoint': 'https://gateway.example.com/anthropic',
+                'credentialRef': 'cred-custom-gw',
+                'originVendor': 'deepseek',
+                'modelFamily': 'deepseek',
+                'models': {
+                    'claude-sonnet-5-5': {'upstreamModel': 'deepseek-chat'},
+                    'claude-opus-5-5': {'upstreamModel': 'deepseek-reasoner'},
+                },
+            }
+            v2_cfg = {
+                'protocol': 2,
+                'configId': 'cfg-v2-proxy-probe',
+                'routes': [custom_route],
+                'bindings': {
+                    'b-host': {'runnerType': 'claude', 'modelId': 'claude-sonnet-5-5', 'effort': 'high', 'routeId': 'route-custom-gw'},
+                    'b-primary': {'runnerType': 'claude', 'modelId': 'claude-sonnet-5-5', 'effort': 'high', 'routeId': 'route-custom-gw'},
+                    'b-skeptic': {'runnerType': 'codex', 'modelId': 'gpt-6.1-sol', 'effort': 'high'},
+                    'b-advisor': {'runnerType': 'agy', 'modelId': 'gemini-3.8-flash-high', 'effort': 'high'},
+                    'b-verifier': {'runnerType': 'claude', 'modelId': 'claude-opus-5-5', 'effort': 'high', 'routeId': 'route-custom-gw'},
+                    'b-secondary': {'runnerType': 'codex', 'modelId': 'gpt-6-sol', 'effort': 'medium'},
+                    'b-review': {'runnerType': 'codex', 'modelId': 'gpt-6.1-sol', 'effort': 'high'},
+                },
+                'host': {'bindingRef': 'b-host'},
+                'council': {
+                    'seats': [
+                        {'id': 'primary-chair', 'bindingRef': 'b-primary'},
+                        {'id': 'skeptic', 'bindingRef': 'b-skeptic'},
+                        {'id': 'advisor', 'bindingRef': 'b-advisor'},
+                        {'id': 'verifier', 'bindingRef': 'b-verifier'},
+                        {'id': 'secondary-chair', 'bindingRef': 'b-secondary'},
+                    ]
+                },
+                'finalReview': {'bindingRef': 'b-review'},
+            }
+            info = {
+                'providers': {
+                    'claude': {'status': 'ok', 'catalogScope': 'account', 'models': []},
+                    'codex': {'status': 'ok', 'catalogScope': 'account', 'models': [
+                        {'id': 'gpt-6.1-sol', 'efforts': ['high']},
+                        {'id': 'gpt-6-sol', 'efforts': ['medium']},
+                    ]},
+                    'agy': {'status': 'ok', 'catalogScope': 'account', 'models': [
+                        {'id': 'gemini-3.8-flash-high', 'efforts': ['high']},
+                    ]},
+                }
+            }
+            # 模拟模型用户 UID 与 worker 密钥文件 owner 不同，且无 _probeProxy：直接 fail-closed 为 unauthenticated
+            with patch.dict('os.environ', {'CLAUDE_ROUTES_SECRETS_FILE': str(secret_file)}, clear=False), \
+                 patch('os.geteuid', return_value=99999):
+                res_no_proxy = {r['id']: r for r in cap.validate(v2_cfg, info, '/')}
+                self.assertEqual(res_no_proxy['verifier']['status'], 'failed')
+                self.assertEqual(res_no_proxy['host']['reason'], 'unauthenticated')
+                self.assertEqual(res_no_proxy['verifier']['reason'], 'seat-isolation-unavailable')
+
+            # 注入 worker 签发的 _probeProxy 短效代理令牌：不读取 0600 长期密钥文件，走回环代理完成真实请求模型名探测
+            v2_cfg_with_proxy = dict(v2_cfg, _probeProxy={
+                'baseUrl': 'http://127.0.0.1:43210',
+                'tokens': {'route-custom-gw': 'short-lived-proxy-token-xyz'},
+            })
+            with patch.dict('os.environ', {'CLAUDE_ROUTES_SECRETS_FILE': str(secret_file)}, clear=False), \
+                 patch('os.geteuid', return_value=99999), \
+                 patch.object(cap, 'command', return_value=(0, '{"type":"result","is_error":false,"result":"MODEL_OK"}')) as cmd_proxy:
+                res_with_proxy = {r['id']: r for r in cap.validate(v2_cfg_with_proxy, info, '/')}
+                self.assertEqual(res_with_proxy['host']['status'], 'passed')
+                self.assertEqual(res_with_proxy['host']['method'], 'probe')
+                self.assertEqual(res_with_proxy['verifier']['status'], 'failed')
+                self.assertEqual(res_with_proxy['verifier']['reason'], 'seat-isolation-unavailable')
+                self.assertEqual(res_with_proxy['verifier']['method'], 'probe')
+                called_args = cmd_proxy.call_args.args[0]
+                called_env = cmd_proxy.call_args.kwargs.get('env') or {}
+                self.assertEqual(called_env.get('ANTHROPIC_BASE_URL'), 'http://127.0.0.1:43210')
+                self.assertEqual(called_env.get('ANTHROPIC_API_KEY'), 'short-lived-proxy-token-xyz')
+                # 经回环代理探测时保持绑定请求模型名（由代理侧负责改写为 upstreamModel 并注入长期密钥）
+                self.assertIn('claude-sonnet-5-5', called_args)
 
 
 if __name__ == '__main__':

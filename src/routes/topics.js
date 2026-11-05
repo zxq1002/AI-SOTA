@@ -40,6 +40,8 @@ export function createTopicRoutes(d) {
   const mailUnavailable = !mailer ? '站点尚未配置发信服务，暂时无法发送议题邮件。'
     : !siteOrigin ? '站点尚未配置有效的 PUBLIC_URL，请管理员设置完整的 HTTP/HTTPS 站点源地址后再试。' : '';
   const submitUnavailable = () => {
+    const mErr = topics.isMaintenanceBlocked('submit');
+    if (mErr) return mErr;
     if (mailUnavailable) return mailUnavailable;
     if (!topics.isOpen()) return '管理员已暂停接收新议题，议题申请暂未开放。';
     return '';
@@ -62,6 +64,7 @@ export function createTopicRoutes(d) {
   // 发信失败不影响主流程：记入议题动态（仅后台可见）与日志
   function notify(t, msg) {
     if (!mailer || t.kind === 'report_review') return;
+    if (topics.isValidationTopic(t.id, t.public_id)) return Promise.resolve();
     if (!siteOrigin) {
       log.warn(`议题 ${t.public_id} 未发送通知：${mailUnavailable}`);
       topics.event(t.id, { kind: 'mail', message: `未发送通知（${msg.subject}）：${mailUnavailable}`, internal: true });
@@ -85,6 +88,7 @@ export function createTopicRoutes(d) {
   // 待审批、讨论完成或中断时通知管理员，复用“设置”页的 PushPlus 与邮件渠道；
   // 失败只记日志与议题内部动态，不影响状态处理。
   function notifyAdmin(t, notice = pendingApprovalPush) {
+    if (topics.isValidationTopic(t.id, t.public_id)) return Promise.resolve();
     const s = notifySettings();
     const msg = notice({ topic: t, adminUrl: mailUrl(`/admin/topics/${t.id}`) });
     const jobs = [];
@@ -115,6 +119,7 @@ export function createTopicRoutes(d) {
   function afterPublish(reportId, req) {
     const t = topics.byReport(reportId);
     if (!t) return;
+    if (topics.isValidationTopic(t.id, t.public_id)) return;
     const r = store.getReport(reportId);
     if (!r || r.status !== 'published') return;
     const announced = new Set(topics.events(t.id).filter((e) => e.kind === 'status').map((e) => e.message));
@@ -231,6 +236,8 @@ export function createTopicRoutes(d) {
       if (!t) return notFound(reply, req);
       noStore(reply);
       const again = (error, status) => sendHtml(reply, tv.topicVerifyPage({ topic: t, accessCode: newCode(req, t), baseUrl: baseUrl(req), error, ...page(req) }), status);
+      const mErr = topics.isMaintenanceBlocked('verify', { publicId: t.public_id, topicId: t.id });
+      if (mErr) return again(mErr, 503);
       if (!sameOrigin(req)) return again('来源校验失败，请刷新页面后重试。', 403);
       const key = clientKey(req.ip);
       if (verifyLimiter.blocked(key)) return again('尝试次数过多，请稍后再试。', 429);
@@ -250,6 +257,8 @@ export function createTopicRoutes(d) {
 
     app.get('/topics/confirm/:token', async (req, reply) => {
       noStore(reply);
+      const mErr = topics.isMaintenanceBlocked('verify');
+      if (mErr) return sendHtml(reply, d.messagePage({ title: '系统维护中', message: mErr, ...page(req) }), 503);
       let t;
       try {
         t = topics.verifyByToken(req.params.token);
@@ -322,9 +331,11 @@ export function createTopicRoutes(d) {
       const t = withReport(topics.getByPublicId(req.params.pid));
       if (!t || t.status === 'unverified') return notFound(reply, req);
       noStore(reply);
-      if (!hasGrant(req, t)) return reply.redirect(pidPath(t), 303);
       const b = req.body || {};
       const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000) };
+      const mErr = topics.isMaintenanceBlocked('resubmit', { publicId: t.public_id, topicId: t.id });
+      if (mErr) return detailPage(req, reply, t, { error: mErr, values }, 503);
+      if (!hasGrant(req, t)) return reply.redirect(pidPath(t), 303);
       if (!sameOrigin(req)) return detailPage(req, reply, t, { error: '来源校验失败，请刷新页面后重试。', values }, 403);
       let next;
       try {
@@ -427,6 +438,8 @@ export function createTopicRoutes(d) {
     });
 
     admin.post('/admin/reports/:id/review', async (req, reply) => {
+      const mErr = topics.isMaintenanceBlocked('review');
+      if (mErr) throw new UserError(mErr, 503);
       if (!config.workerToken) throw new UserError('讨论执行器尚未配置，请启用后再提交审议', 409);
       const b = req.body || {};
       const t = topics.createReportReview({ reportId: req.params.id, versionId: b.version, body: b.body }, actor(req));
@@ -449,6 +462,23 @@ export function createTopicRoutes(d) {
       return back(reply, '/admin/settings#topics');
     });
 
+    admin.post('/admin/settings/maintenance', async (req, reply) => {
+      const b = req.body || {};
+      const mode = b.mode;
+      if (!mode || !['normal', 'maintenance', 'validation'].includes(mode)) {
+        throw new UserError('无效的维护模式，仅支持 normal / maintenance / validation', 400);
+      }
+      let allowlist = [];
+      if (typeof b.allowlist === 'string') {
+        try { allowlist = JSON.parse(b.allowlist); } catch { /* ignore */ }
+      } else if (Array.isArray(b.allowlist)) {
+        allowlist = b.allowlist;
+      }
+      topics.setMaintenanceGate({ mode, allowlist, validationRunId: b.validationRunId }, actor(req));
+      setFlash(reply, 'ok', `维护模式已更新为：${mode}`);
+      return back(reply, '/admin/settings#topics');
+    });
+
     admin.post('/admin/settings/notify', async (req, reply) => {
       const next = saveNotifySettings(store.db, req.body, { pushAvailable: !!pusher, mailAvailable: !!mailer }, config);
       store.audit(actor(req), 'settings.notify', '', { push: next.push, mail: { enabled: next.mail.enabled } });
@@ -468,6 +498,8 @@ export function createTopicRoutes(d) {
     });
 
     admin.post('/admin/topics/:id/approve', async (req, reply) => {
+      const mErr = topics.isMaintenanceBlocked('approve', { topicId: Number(req.params.id) });
+      if (mErr) throw new UserError(mErr, 503);
       const t = topics.approve(req.params.id, actor(req));
       notify(t, mail.approvedMail({ topic: t, detailUrl: detailUrl(t), position: topics.queuePosition(t) }));
       setFlash(reply, 'ok', `已通过：${t.title}${mailUnavailable ? `；通知未发送：${mailUnavailable}` : ''}`);
@@ -489,6 +521,8 @@ export function createTopicRoutes(d) {
     });
 
     admin.post('/admin/topics/:id/requeue', async (req, reply) => {
+      const mErr = topics.isMaintenanceBlocked('requeue', { topicId: Number(req.params.id) });
+      if (mErr) throw new UserError(mErr, 503);
       const t = topics.requeue(req.params.id, actor(req));
       setFlash(reply, 'ok', '已重新排队，执行器会从中断的阶段继续');
       return back(reply, `/admin/topics/${t.id}`);
@@ -605,6 +639,13 @@ export function createTopicRoutes(d) {
 
       w.post('/internal/worker/model-config/claim', async (req) => ({ job: discussionModels.claim(req.body || {}) }));
       w.post('/internal/worker/model-config/result', async (req) => discussionModels.finish(req.body || {}));
+      // 冷启动/重启时执行器需要在领取议题前判断当前或待验配置是否仍需要官方 Claude 登录。
+      // 只返回脱敏后的执行配置；模型设置保存不再写入路由登记或长期凭据。
+      w.post('/internal/worker/model-config/state', async () => {
+        const info = discussionModels.info();
+        const pending = info.pending && ['pending', 'validating'].includes(info.pending.status) ? info.pending.config : null;
+        return { active: info.active || null, pending: pending || null };
+      });
       w.post('/internal/worker/topics/:id/model-config', async (req) => {
         const t = topics.get(req.params.id);
         if (!t) throw new UserError('议题不存在', 404);
@@ -612,13 +653,29 @@ export function createTopicRoutes(d) {
       });
       w.post('/internal/worker/claim', async (req) => {
         if (discussionModels.info().needsRevalidation) throw new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
-        if (discussionModels.active().id !== 'default' && req.body?.modelConfigProtocol !== 1) {
-          throw new UserError('当前模型配置需要新版执行器', 409);
+        const activeCfg = discussionModels.active();
+        const activeProto = activeCfg.protocol || 1;
+        const workerProto = req.body?.modelConfigProtocol || 0;
+        if (activeCfg.id !== 'default' && activeCfg.id !== 'baseline-default') {
+          if (activeProto === 2 && workerProto < 2) {
+            throw new UserError('当前模型配置需要支持 protocol 2 的新版执行器', 409);
+          }
+          if (activeProto === 1 && workerProto < 1) {
+            throw new UserError('当前模型配置需要新版执行器', 409);
+          }
         }
         const res = topics.claim();
         if (!res) return { topic: null };
-        if (res.fresh) notify(res.topic, mail.startedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) }));
-        return { topic: { ...brief(res.topic), modelConfig: res.modelConfig || null }, fresh: res.fresh };
+        if (res.fresh && !res.validation && !topics.isValidationTopic(res.topic.id, res.topic.public_id)) {
+          notify(res.topic, mail.startedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) }));
+        }
+        return {
+          topic: { ...brief(res.topic), modelConfig: res.modelConfig || null },
+          fresh: res.fresh,
+          validation: !!res.validation,
+          maintenanceGeneration: res.maintenanceGeneration,
+          leaseToken: res.leaseToken,
+        };
       });
 
       w.get('/internal/worker/topics/:id', async (req) => {
@@ -631,20 +688,31 @@ export function createTopicRoutes(d) {
         const b = req.body || {};
         return topics.report(req.params.id, {
           kind: b.kind, stage: b.stage, message: b.message, internal: !!b.internal, progress: b.progress, workdir: b.workdir,
+          generation: b.generation, leaseToken: b.leaseToken,
         });
       });
 
       w.post('/internal/worker/topics/:id/complete', async (req) => {
         const b = req.body || {};
-        const t = topics.complete(req.params.id, { markdown: b.markdown, title: b.title, summary: b.summary });
-        notify(t, mail.completedMail({ topic: t, detailUrl: detailUrl(t) }));
-        notifyAdmin(t, topicResultNotice);
+        const t = topics.complete(req.params.id, {
+          markdown: b.markdown, title: b.title, summary: b.summary,
+          generation: b.generation, leaseToken: b.leaseToken,
+        });
+        if (!t.validation && !topics.isValidationTopic(t.id, t.public_id) && topics.getMaintenanceGate().mode !== 'validation') {
+          notify(t, mail.completedMail({ topic: t, detailUrl: detailUrl(t) }));
+          notifyAdmin(t, topicResultNotice);
+        }
         return { ok: true, status: t.status };
       });
 
       w.post('/internal/worker/topics/:id/fail', async (req) => {
-        const t = topics.fail(req.params.id, String((req.body || {}).message || '').slice(0, 2000));
-        notifyAdmin(t, topicResultNotice);
+        const b = req.body || {};
+        const t = topics.fail(req.params.id, String((req.body || {}).message || '').slice(0, 2000), {
+          generation: b.generation, leaseToken: b.leaseToken,
+        });
+        if (!t.validation && !topics.isValidationTopic(t.id, t.public_id) && topics.getMaintenanceGate().mode !== 'validation') {
+          notifyAdmin(t, topicResultNotice);
+        }
         return { ok: true, status: t.status };
       });
     });

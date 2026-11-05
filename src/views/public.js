@@ -533,7 +533,7 @@ export function aboutPage({ counts, isAdmin, assetVer, modelConfig = null, model
       return row ? { ...m, model: modelNames[m.id] || known?.model || row.model, effort: efforts[row.effort] || row.effort,
         ...(changed && m.id === 'advisor' ? { desc: GROUP.configured.advisorDesc } : {}),
       } : m;
-    }), footnote: '席位与提供方固定；模型和思考强度按已校验配置执行，每个议题开始时冻结版本，不自动换席或降级。',
+    }), footnote: '默认席位与提供方固定；模型、思考强度及已登记的兼容路由按已校验配置执行，每个议题开始时冻结版本，不自动换席或降级。',
   } : GROUP;
   const body = html`
 <section class="about-hero">

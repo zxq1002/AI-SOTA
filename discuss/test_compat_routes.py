@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""讨论组兼容路由、受控回环代理与第三方核验异议全流程测试"""
+
+import hashlib
+import http.server
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+os.environ.setdefault("WORKER_STATE_DIR", tempfile.mkdtemp(prefix="worker-state-"))
+os.environ.setdefault("WORKER_USAGE_SNAPSHOTS", "0")
+os.environ.setdefault("DISCUSSION_SCRIPTS_DIR", str(Path(__file__).resolve().parent / "fixtures" / "fake-codex-review"))
+import worker
+
+
+class LoopbackProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.env_patcher = patch.dict(os.environ, {"ALLOW_HTTP_TEST": "1"})
+        self.env_patcher.start()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name)
+        self.proxy = worker.LoopbackProxy(self.state_dir)
+        self.proxy.start()
+        # 禁用环境中的 HTTP_PROXY 以便直连 127.0.0.1 回环代理
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def tearDown(self):
+        self.proxy.stop()
+        self.tmp.cleanup()
+        self.env_patcher.stop()
+
+    def test_proxy_dynamic_port_and_auth_check(self):
+        self.assertGreater(self.proxy.port, 0)
+        self.assertTrue(self.proxy.base_url.startswith("http://127.0.0.1:"))
+
+        # 未带凭据请求被 401 拦截
+        req = urllib.request.Request(f"{self.proxy.base_url}/v1/messages", data=b"{}", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(req)
+        self.assertEqual(ctx.exception.code, 401)
+
+        # 非法路径被 400 拦截
+        req = urllib.request.Request(f"{self.proxy.base_url}/v2/invalid", data=b"{}", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(req)
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_token_lifecycle_and_model_mismatch(self):
+        route = {
+            "id": "route-test",
+            "version": "1",
+            "endpoint": "http://127.0.0.1:9",  # 哑端点
+            "originVendor": "vendor-x",
+            "modelFamily": "family-x",
+            "models": {
+                "seat-model": {"upstreamModel": "actual-upstream-model"}
+            }
+        }
+        token = self.proxy.issue_token(
+            topic_pid="topic-1",
+            generation=1,
+            lease_token="lease-1",
+            stage="r1",
+            attempt=1,
+            round_num=1,
+            seat="verifier",
+            model="seat-model",
+            route=route,
+            ttl=60
+        )
+
+        # 请求不匹配的模型被 403 拦截
+        req_body = json.dumps({"model": "illegal-other-model"}).encode()
+        req = urllib.request.Request(
+            f"{self.proxy.base_url}/v1/messages",
+            data=req_body,
+            headers={"x-api-key": token, "Content-Type": "application/json"},
+            method="POST"
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(req)
+        self.assertEqual(ctx.exception.code, 403)
+
+        # 撤销凭据后被 401 拦截
+        self.proxy.revoke_token(token)
+        req = urllib.request.Request(
+            f"{self.proxy.base_url}/v1/messages",
+            data=json.dumps({"model": "seat-model"}).encode(),
+            headers={"x-api-key": token, "Content-Type": "application/json"},
+            method="POST"
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(req)
+        self.assertEqual(ctx.exception.code, 401)
+
+    def test_proxy_forwarding_and_ledger_recording(self):
+        # 启动模拟的上游服务器
+        captured = []
+
+        class UpstreamHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                clen = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(clen)
+                captured.append({"headers": dict(self.headers), "body": json.loads(body.decode())})
+                resp = json.dumps({"id": "msg-12345", "type": "message", "model": "upstream-actual-model", "content": []}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+        u_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        u_thread.start()
+
+        try:
+            route = {
+                "id": "route-test",
+                "version": "1",
+                "endpoint": f"http://127.0.0.1:{upstream.server_port}",
+                "credentialRef": "cred-test",
+                "originVendor": "vendor-mock",
+                "modelFamily": "mock-family",
+                "models": {
+                    "claude-seat-model": {"upstreamModel": "upstream-actual-model"}
+                }
+            }
+            with patch.object(worker, "load_route_secret", return_value="secret-api-key"):
+                token = self.proxy.issue_token(
+                    topic_pid="topic-42",
+                    generation=2,
+                    lease_token="lease-42",
+                    stage="r2",
+                    attempt=1,
+                    round_num=2,
+                    seat="verifier",
+                    model="claude-seat-model",
+                    route=route,
+                    ttl=120
+                )
+
+                req = urllib.request.Request(
+                    f"{self.proxy.base_url}/v1/messages",
+                    data=json.dumps({"model": "claude-seat-model", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                    headers={"x-api-key": token, "Content-Type": "application/json"},
+                    method="POST"
+                )
+                with self.opener.open(req) as resp:
+                    self.assertEqual(resp.status, 200)
+                    resp_data = json.loads(resp.read().decode())
+                    self.assertEqual(resp_data.get("id"), "msg-12345")
+
+            # 验证上游收到的请求已被改写为映射的 upstreamModel 且携带注入的 secret
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0]["body"]["model"], "upstream-actual-model")
+            auth_val = captured[0]["headers"].get("X-api-key") or captured[0]["headers"].get("x-api-key") or captured[0]["headers"].get("X-Api-Key")
+            self.assertEqual(auth_val, "secret-api-key")
+
+            # 响应结束后核对 worker 的私有诊断记录。
+            for _ in range(50):
+                if self.proxy.ledger_file.is_file():
+                    break
+                time.sleep(0.02)
+            record = json.loads(self.proxy.ledger_file.read_text())[0]
+            self.assertEqual(record["seat"], "verifier")
+            self.assertEqual(record["requestModel"], "claude-seat-model")
+            self.assertEqual(record["actualModel"], "upstream-actual-model")
+            self.assertTrue(record["modelVerified"])
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_host_cannot_claim_a_council_seat_token(self):
+        req = urllib.request.Request(
+            f"{self.proxy.base_url}/_council/seat-token",
+            data=b'{"seatId":"verifier","phase":"independent-advice"}',
+            headers={"Authorization": "Bearer fake", "X-Council-Seat-Secret": "fake"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(req)
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+    def test_stage_settings_strips_api_key_and_configured_seats_per_model_origin(self):
+        # 1. stage_settings 绝不在命令行 JSON 中暴露 ANTHROPIC_API_KEY，并支持 apiKeyHelper
+        settings_raw = worker.stage_settings(
+            None,
+            extra_env={"ANTHROPIC_BASE_URL": "http://127.0.0.1:9999", "ANTHROPIC_API_KEY": "secret-token-must-not-leak"},
+            api_key_helper="python3 -c 'print(1)'",
+        )
+        self.assertNotIn("secret-token-must-not-leak", settings_raw)
+        self.assertNotIn("ANTHROPIC_API_KEY", settings_raw)
+        parsed_settings = json.loads(settings_raw)
+        self.assertEqual(parsed_settings["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:9999")
+        self.assertEqual(parsed_settings["apiKeyHelper"], "python3 -c 'print(1)'")
+
+        # 2. configured_seats 与 issue_token 对带 per-model origin 覆盖的路由生成一致的 canonicalOriginKey
+        route = {
+            "id": "route-multi",
+            "version": "2",
+            "endpoint": "https://gateway.example.com/anthropic",
+            "originVendor": "gateway-default",
+            "modelFamily": "gateway-family",
+            "models": {
+                "claude-sonnet-5-5": {"upstreamModel": "deepseek-chat", "originVendor": "deepseek", "modelFamily": "deepseek"},
+                "deepseek-r1": {"upstreamModel": "deepseek-reasoner", "originVendor": "deepseek", "modelFamily": "deepseek-r1-family"},
+            },
+        }
+        v2_cfg = {
+            "protocol": 2,
+            "configId": "v2-multi-test",
+            "routes": [route],
+            "bindings": {
+                "b-primary": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high", "routeId": "route-multi", "routeRevision": "2"},
+                "b-skeptic": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high", "originVendor": "openai", "modelFamily": "gpt"},
+                "b-advisor": {"runnerType": "agy", "modelId": "gemini-3.8-flash-high", "effort": "high", "originVendor": "google", "modelFamily": "gemini"},
+                "b-verifier": {"runnerType": "claude", "modelId": "deepseek-r1", "effort": "high", "routeId": "route-multi", "routeRevision": "2"},
+                "b-secondary": {"runnerType": "codex", "modelId": "gpt-6-sol", "effort": "medium", "originVendor": "openai", "modelFamily": "gpt"},
+            },
+            "council": {
+                "seats": [
+                    {"id": "primary-chair", "bindingRef": "b-primary"},
+                    {"id": "skeptic", "bindingRef": "b-skeptic"},
+                    {"id": "advisor", "bindingRef": "b-advisor"},
+                    {"id": "verifier", "bindingRef": "b-verifier"},
+                    {"id": "secondary-chair", "bindingRef": "b-secondary"},
+                ]
+            },
+        }
+        defaults = json.loads(worker.MODEL_DEFAULTS.read_text(encoding="utf-8"))
+        snap = worker.configured_seats(v2_cfg, defaults)
+        verifier_seat = next(s for s in snap["seats"] if s["id"] == "verifier")
+        self.assertEqual(verifier_seat["originVendor"], "deepseek")
+        self.assertEqual(verifier_seat["modelFamily"], "deepseek-r1-family")
+        self.assertEqual(verifier_seat["canonicalOriginKey"], "deepseek:deepseek-r1-family")
+        tok = self.proxy.issue_token("t1", 1, "l1", "r2", 1, 2, "verifier", "deepseek-r1", route)
+        self.assertEqual(self.proxy.tokens[tok]["canonicalOriginKey"], verifier_seat["canonicalOriginKey"])
+
+
+    def test_upstream_model_mismatch_invalidates_proof(self):
+        captured = []
+
+        class UpstreamHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                clen = int(self.headers.get("Content-Length", 0))
+                self.rfile.read(clen)
+                body = json.dumps({"id": "msg-1", "type": "message", "model": "different-model", "content": []}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        try:
+            route = {
+                "id": "route-test", "version": "1", "endpoint": f"http://127.0.0.1:{upstream.server_port}",
+                "originVendor": "vendor", "modelFamily": "family",
+                "models": {"seat-model": {"upstreamModel": "expected-model"}},
+            }
+            token = self.proxy.issue_token("topic-m", 1, "lease", "r2", 1, 2, "verifier", "seat-model", route)
+            req = urllib.request.Request(
+                f"{self.proxy.base_url}/v1/messages",
+                data=json.dumps({"model": "seat-model"}).encode(),
+                headers={"x-api-key": token, "Content-Type": "application/json"}, method="POST")
+            with self.opener.open(req) as resp:
+                self.assertEqual(resp.status, 200)
+            time.sleep(0.1)
+            proof = json.loads(self.proxy.ledger_file.read_text())[0]
+            self.assertEqual(proof["expectedModel"], "expected-model")
+            self.assertEqual(proof["actualModel"], "different-model")
+            self.assertFalse(proof["modelVerified"])
+        finally:
+            upstream.shutdown(); upstream.server_close()
+
+
+class ObjectionProtocolAndQuorumTests(unittest.TestCase):
+    def test_compatible_seat_is_rejected_before_launch(self):
+        w = worker.Worker.__new__(worker.Worker)
+        w.model_config = {"protocol": 2, "bindings": {
+            "v": {"runnerType": "claude", "routeId": "compat"},
+        }, "council": {"seats": [{"id": "verifier", "bindingRef": "v"}]}}
+        with patch.object(w, "get_host_route") as route:
+            with self.assertRaisesRegex(RuntimeError, "缺少独立可信席位派发"):
+                w.run_claude(Path("."), "r3", 1)
+            route.assert_not_called()
+        w.model_config["council"]["seats"] = []
+        self.assertEqual(worker.compatible_council_seats(w.model_config), [])
+
+    def test_compatible_seat_aliases_share_binding_resolution(self):
+        for alias in ("runnerType", "runner", "provider"):
+            cfg = {"protocol": 2, "bindings": {"v": {alias: "claude", "model": "deepseek-r1"}},
+                   "council": {"seats": [{"id": "verifier", "bindingRef": "v", "routeId": "compat"}]}}
+            self.assertEqual(worker.compatible_council_seats(cfg), ["verifier"])
+            binding = worker.council_seat_binding(cfg, "verifier")
+            self.assertEqual((binding["runnerType"], binding["modelId"], binding["routeId"]),
+                             ("claude", "deepseek-r1", "compat"))
+        cfg["bindings"]["v"]["runnerType"] = "codex"
+        with self.assertRaisesRegex(RuntimeError, "字段冲突"):
+            worker.compatible_council_seats(cfg)
+
+    def test_control_key_is_excluded_from_settings_argv(self):
+        raw = worker.stage_settings(extra_env={"COUNCIL_CONTROL_KEY": "private-stage-key",
+                                               "COUNCIL_CONTROL_KEY_FILE": "/private/stage.control"})
+        self.assertNotIn("private-stage-key", raw)
+        self.assertEqual(json.loads(raw)["env"]["COUNCIL_CONTROL_KEY_FILE"], "/private/stage.control")
+
+    def test_compatible_host_without_compatible_seats_keeps_native_gate(self):
+        w = worker.Worker.__new__(worker.Worker)
+        w.invalid, w.quorum, w.final_review_ok, w.trusted_verdicts = set(), {}, None, None
+        with patch.object(w, "activity_snapshot", return_value=None), \
+             patch.object(worker, "progress_snapshot", return_value={}) as snapshot:
+            w.progress(Path("."))
+        self.assertFalse(snapshot.call_args.kwargs["compat"])
+
+    def test_frozen_route_must_still_match_registration(self):
+        w = worker.Worker.__new__(worker.Worker)
+        route = {"id": "compat", "version": "1", "endpoint": "https://old.example.invalid",
+                 "models": {"m": {"upstreamModel": "m"}}}
+        w.model_config = {"routes": [route]}
+        with patch.object(worker, "load_registered_routes", return_value=[dict(route)]):
+            self.assertEqual(w.get_route_by_id("compat"), route)
+        for registered in ([], [dict(route, version="2")], [dict(route, endpoint="https://new.example.invalid")]):
+            with patch.object(worker, "load_registered_routes", return_value=registered):
+                with self.assertRaisesRegex(RuntimeError, "权威登记不一致"):
+                    w.get_route_by_id("compat")
+
+    def test_verdict_quorum_met_and_final_pass_blocked(self):
+        # 插件法定人数检查保持独立语义
+        v1 = {"depth": "standard", "complete": True, "quorum_met": True, "collected_only": False}
+        self.assertTrue(worker.verdict_quorum_met(v1))
+        self.assertFalse(worker.verdict_quorum_met({"depth": "quick", "complete": True, "quorum_met": True}))
+
+        # 终审门禁检查必需交付与跨规范来源赞成票（不足 2 票时拦截）
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            (wd / "runs" / "r3-1").mkdir(parents=True)
+            (wd / "runs" / "r4-1").mkdir(parents=True)
+            v_low_origins = {
+                "depth": "standard", "complete": True, "quorum_met": True, "collected_only": False,
+                "required_delivery_met": True, "strong_objections": [], "strong_unparsed": [], "seat_verdicts": [],
+                "approving_origins": 1
+            }
+            (wd / "runs" / "r3-1" / "verdict.json").write_text(json.dumps(v_low_origins))
+            (wd / "runs" / "r4-1" / "verdict.json").write_text(json.dumps(v_low_origins))
+            (wd / "sota" / "stages").mkdir(parents=True)
+            (wd / "sota" / "stages" / "rev3.json").write_text(json.dumps({"status": "done", "need_next_round": False}))
+            
+            # 只有一家规范来源：不可跳过第 4 轮，且终审放行被拦截
+            self.assertEqual(worker.skipped_stages(wd, frozenset(), {"r3": True}), set())
+            blocked = worker.final_pass_blocked(wd, frozenset(), {"r3": True, "r4": True})
+            self.assertIsNotNone(blocked)
+            self.assertIn("同源赞成去重后不足 2 票", blocked)
+
+            # 必需交付不满足：终审放行被拦截
+            v_not_delivered = dict(v_low_origins, approving_origins=2, required_delivery_met=False)
+            (wd / "runs" / "r3-1" / "verdict.json").write_text(json.dumps(v_not_delivered))
+            (wd / "runs" / "r4-1" / "verdict.json").write_text(json.dumps(v_not_delivered))
+            self.assertEqual(worker.skipped_stages(wd, frozenset(), {"r3": True}), set())
+            blocked = worker.final_pass_blocked(wd, frozenset(), {"r3": True, "r4": True})
+            self.assertIsNotNone(blocked)
+            self.assertIn("必需交付不满足", blocked)
+
+            # 两家独立规范来源且交付满足：允许跳过第 4 轮并放行终审
+            v_pass = dict(v_low_origins, approving_origins=2, required_delivery_met=True)
+            (wd / "runs" / "r3-1" / "verdict.json").write_text(json.dumps(v_pass))
+            self.assertEqual(worker.skipped_stages(wd, frozenset(), {"r3": True}), {"r4", "rev4"})
+            blocked = worker.final_pass_blocked(wd, frozenset(), {"r3": True})
+            self.assertIsNone(blocked)
+
+    def test_compat_gates_require_trusted_verdict_and_delivery_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            (wd / "runs" / "r3-1").mkdir(parents=True)
+            (wd / "runs" / "r4-1").mkdir(parents=True)
+            (wd / "sota" / "stages").mkdir(parents=True)
+            (wd / "sota" / "stages" / "rev3.json").write_text(json.dumps({"status": "done", "need_next_round": False}))
+            quorum = {"r3": True, "r4": True}
+            # 缺少 verdict 文件：兼容模式不得跳轮或放行终审
+            self.assertEqual(worker.skipped_stages(wd, frozenset(), {"r3": True}, compat=True), set())
+            self.assertIsNotNone(worker.final_pass_blocked(wd, frozenset(), quorum, compat=True))
+            # 缺少新增交付字段：同样拒绝
+            base = {"depth": "standard", "complete": True, "quorum_met": True, "collected_only": False,
+                    "approving_origins": 2, "strong_objections": [], "strong_unparsed": [], "seat_verdicts": []}
+            (wd / "runs" / "r3-1" / "verdict.json").write_text(json.dumps(base))
+            self.assertEqual(worker.skipped_stages(wd, frozenset(), {"r3": True}, compat=True), set())
+            self.assertIsNotNone(worker.final_pass_blocked(wd, frozenset(), quorum, compat=True))
+            # 完整可信判定：允许跳过第 4 轮并放行
+            (wd / "runs" / "r3-1" / "verdict.json").write_text(json.dumps(dict(base, required_delivery_met=True)))
+            (wd / "runs" / "r4-1" / "verdict.json").write_text(json.dumps(dict(base, required_delivery_met=True)))
+            self.assertEqual(worker.skipped_stages(wd, frozenset(), {"r3": True}, compat=True), {"r4", "rev4"})
+            self.assertIsNone(worker.final_pass_blocked(wd, frozenset(), {"r3": True}, compat=True))
+            # 强席位最终异议：即使字段齐全也不能放行
+            strong = {"index": 1, "seat": "skeptic", "phase": "critiques", "verdict": "REVISE"}
+            (wd / "runs" / "r3-1" / "verdict.json").write_text(json.dumps(dict(base, required_delivery_met=True,
+                strong_objections=[strong])))
+            (wd / "runs" / "r4-1" / "verdict.json").write_text(json.dumps(dict(base, required_delivery_met=True,
+                strong_objections=[strong])))
+            self.assertEqual(worker.skipped_stages(wd, frozenset(), {"r3": True}, compat=True), set())
+            self.assertIsNotNone(worker.final_pass_blocked(wd, frozenset(), quorum, compat=True))
+
+    def test_final_review_objection_verdicts_validation(self):
+        oid1 = "a" * 64
+        oid2 = "b" * 64
+        objections = json.dumps([{"id": oid1, "proposedDisposition": {"action": "FIX"}},
+                                 {"id": oid2, "proposedDisposition": {"action": "REBUTTAL"}}])
+        materials = {"final": "final report", "diff": "diff", "request": "req", "objections": objections}
+        identity = {k: hashlib.sha256(v.encode()).hexdigest() for k, v in materials.items()}
+
+        raw_events_template = (
+            '{{"type": "thread.started", "thread_id": "t1"}}\n'
+            '{{"type": "turn.completed", "usage": {{}}}}\n'
+        )
+
+        def make_events(reply_text):
+            lines = []
+            for name, (fname, _) in worker.REVIEW_MATERIALS.items():
+                if name in materials:
+                    lines.append(json.dumps({
+                        "type": "item.completed",
+                        "item": {
+                            "type": "command_execution",
+                            "command": f"cat {fname}",
+                            "aggregated_output": materials[name],
+                            "exit_code": 0,
+                            "status": "completed"
+                        }
+                    }))
+            msg_event = json.dumps({
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": reply_text}
+            })
+            return raw_events_template + "\n".join(lines) + "\n" + msg_event
+
+        # 1. 正常放行：两项异议均一对一裁决（ACCEPT_FIX / ACCEPT_REBUTTAL）
+        valid_reply = (
+            f"OBJECTION_VERDICT: {oid1} ACCEPT_FIX\n"
+            f"OBJECTION_VERDICT: {oid2} ACCEPT_REBUTTAL\n"
+            "REQUIRES_COUNCIL: false\n"
+            "VERDICT: APPROVE\n"
+        )
+        res = worker.derive_review(make_events(valid_reply), "", 0, False, False, materials, identity)
+        self.assertTrue(res["valid"])
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["objection_verdicts"], {oid1: "ACCEPT_FIX", oid2: "ACCEPT_REBUTTAL"})
+
+        mismatch = worker.derive_review(make_events(valid_reply.replace("ACCEPT_FIX", "ACCEPT_REBUTTAL")),
+                                        "", 0, False, False, materials, identity)
+        self.assertFalse(mismatch["passed"])
+        self.assertTrue(any("处置类别不一致" in r for r in mismatch["reasons"]))
+
+        with_context = {**materials, "council": '{"synthesis":"本轮讨论结论"}'}
+        unread = worker.derive_review(make_events(valid_reply), "", 0, False, False, with_context, identity)
+        self.assertFalse(unread["passed"])
+        self.assertTrue(any("council.md" in r for r in unread["reasons"]))
+
+        # 2. 缺项拦截：漏裁决 oid2
+        missing_reply = (
+            f"OBJECTION_VERDICT: {oid1} ACCEPT_FIX\n"
+            "REQUIRES_COUNCIL: false\n"
+            "VERDICT: APPROVE\n"
+        )
+        res_missing = worker.derive_review(make_events(missing_reply), "", 0, False, False, materials, identity)
+        self.assertFalse(res_missing["passed"])
+        self.assertTrue(any("缺 1 项" in r for r in res_missing["reasons"]))
+
+        # 3. 驳回拦截：裁决了 REJECT
+        reject_reply = (
+            f"OBJECTION_VERDICT: {oid1} ACCEPT_FIX\n"
+            f"OBJECTION_VERDICT: {oid2} REJECT\n"
+            "REQUIRES_COUNCIL: false\n"
+            "VERDICT: APPROVE\n"
+        )
+        res_reject = worker.derive_review(make_events(reject_reply), "", 0, False, False, materials, identity)
+        self.assertFalse(res_reject["passed"])
+        self.assertTrue(any("REJECT" in r for r in res_reject["reasons"]))
+
+        # 4. 未知 ID 拦截
+        unknown_id = "c" * 64
+        unknown_reply = (
+            f"OBJECTION_VERDICT: {oid1} ACCEPT_FIX\n"
+            f"OBJECTION_VERDICT: {oid2} ACCEPT_FIX\n"
+            f"OBJECTION_VERDICT: {unknown_id} ACCEPT_FIX\n"
+            "REQUIRES_COUNCIL: false\n"
+            "VERDICT: APPROVE\n"
+        )
+        res_unknown = worker.derive_review(make_events(unknown_reply), "", 0, False, False, materials, identity)
+        self.assertFalse(res_unknown["passed"])
+        self.assertTrue(any("未知异议 ID" in r for r in res_unknown["reasons"]))
+
+        # 5. 重复 ID 拦截
+        duplicate_reply = (
+            f"OBJECTION_VERDICT: {oid1} ACCEPT_FIX\n"
+            f"OBJECTION_VERDICT: {oid1} ACCEPT_REBUTTAL\n"
+            f"OBJECTION_VERDICT: {oid2} ACCEPT_FIX\n"
+            "REQUIRES_COUNCIL: false\n"
+            "VERDICT: APPROVE\n"
+        )
+        res_dup = worker.derive_review(make_events(duplicate_reply), "", 0, False, False, materials, identity)
+        self.assertFalse(res_dup["passed"])
+        self.assertTrue(any("重复" in r for r in res_dup["reasons"]))
+
+    def test_resolve_topic_objections_only_updates_current_verdicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            wd = Path(tmp) / "wd"
+            wd.mkdir(parents=True)
+            with patch.object(worker, "STATE_DIR", state_dir), \
+                 patch.object(worker, "safe_write"):
+                w = worker.Worker.__new__(worker.Worker)
+                w.topic = {"publicId": "t-obj-1"}
+                oid1 = "1" * 64
+                oid2 = "2" * 64
+                source = wd / "verifier.md"
+                source.write_text("核验原文")
+                digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                for oid, stage in ((oid1, "r2"), (oid2, "r3")):
+                    w.update_objections_ledger(wd, stage, [{"id": oid, "seat": "verifier",
+                                                         "sourceFile": source.name, "fileSha256": digest}])
+                reviewed = w.load_objections_ledger(wd)["items"]
+                w.resolve_topic_objections(wd, {oid1: "ACCEPT_FIX"}, "sha-round-1", reviewed)
+                with self.assertRaisesRegex(RuntimeError, "拒绝复用 ID"):
+                    w.update_objections_ledger(wd, "r3", [{"id": oid1, "sourceFile": source.name,
+                                                         "fileSha256": "f" * 64}])
+                w.resolve_topic_objections(wd, {oid2: "ACCEPT_REBUTTAL"}, "sha-round-2", reviewed)
+                ledger = w.load_objections_ledger(wd)
+                by_id = {it["id"]: it for it in ledger["items"]}
+                self.assertEqual(by_id[oid1]["resolution"]["reportSha256"], "sha-round-1")
+                self.assertEqual(by_id[oid2]["resolution"]["reportSha256"], "sha-round-2")
+
+
+if __name__ == "__main__":
+    unittest.main()

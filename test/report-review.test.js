@@ -37,9 +37,10 @@ async function setup(t, extra = {}) {
   const submit = (r, body = '') => post(`/admin/reports/${r.id}/review`, { version: r.current_version_id, body });
   const finish = async (id, markdown = '# 原报告\n\n> 版本：v2.4\n\n经审议修订的正文。') => {
     const claim = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
-    assert.equal(claim.json().topic.id, id);
+    const c = claim.json();
+    assert.equal(c.topic.id, id);
     const done = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker,
-      payload: { markdown, title: '原报告', summary: '新版摘要' } });
+      payload: { markdown, title: '原报告', summary: '新版摘要', generation: c.maintenanceGeneration, leaseToken: c.leaseToken } });
     assert.equal(done.statusCode, 200);
   };
   return { app, db, sent, cookies, csrf, post, seed, submit, finish, denied };
@@ -157,8 +158,8 @@ test('中断重试与取消：原快照续做，已有新审议时拒绝旧任�
   const r = s.seed();
   await s.submit(r);
   const first = s.db.get('SELECT * FROM topics');
-  s.app.topics.claim();
-  s.app.topics.fail(first.id, '测试中断');
+  const cl = s.app.topics.claim();
+  s.app.topics.fail(first.id, '测试中断', { generation: cl.maintenanceGeneration, leaseToken: cl.leaseToken });
   assert.equal((await s.post(`/admin/topics/${first.id}/requeue`)).statusCode, 303);
   assert.equal(s.app.topics.get(first.id).source_snapshot, first.source_snapshot);
   await s.post(`/admin/topics/${first.id}/cancel`);
@@ -178,8 +179,8 @@ test('删除边界：原报告或审议被删除后终稿不能生成新报告�
   await s.submit(r);
   assert.equal(s.db.get('SELECT id FROM topics').id, topic.id, '复用整数 ID');
   await s.denied(s.post(`/admin/drafts/${id}/commit`, { target: r.id }), /原审议已删除/);
-  s.app.topics.claim();
-  s.app.topics.complete(topic.id, { markdown: '# 通过的新版' });
+  const c1 = s.app.topics.claim();
+  s.app.topics.complete(topic.id, { markdown: '# 通过的新版', generation: c1.maintenanceGeneration, leaseToken: c1.leaseToken });
   const nextDraft = await s.post(`/admin/topics/${topic.id}/publish`);
   assert.match(nextDraft.headers.location, /^\/admin\/drafts\//);
   assert.notEqual(nextDraft.headers.location, p.headers.location, 'ID 重用时不会选到已删除审议的旧终稿');
@@ -200,8 +201,8 @@ async function readerDraft(s) {
   const { topic } = s.app.topics.create({ title: '旧读者议题', body: '与原报告无关', email: 'old@example.com' });
   s.db.run("UPDATE topics SET status = 'pending' WHERE id = :id", { id: topic.id });
   s.app.topics.approve(topic.id, 'test');
-  s.app.topics.claim();
-  s.app.topics.complete(topic.id, { markdown: '# 旧议题终稿\n\n与被审议的原报告无关的内容。' });
+  const c2 = s.app.topics.claim();
+  s.app.topics.complete(topic.id, { markdown: '# 旧议题终稿\n\n与被审议的原报告无关的内容。', generation: c2.maintenanceGeneration, leaseToken: c2.leaseToken });
   const p = await s.post(`/admin/topics/${topic.id}/publish`);
   assert.match(p.headers.location, /^\/admin\/drafts\//);
   return { topic, draftId: p.headers.location.split('/').pop() };

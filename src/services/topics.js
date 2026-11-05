@@ -6,6 +6,7 @@ import { UserError } from './store.js';
 import { sha256, hashPassword, verifyPassword } from '../lib/auth.js';
 import { normEmail } from '../lib/mailer.js';
 import { readVersionState, headOf, reviewInputValid } from '../lib/version-state.js';
+import { computeConfigDigest } from './discussion-models.js';
 
 export const TOPIC_TITLE_MAX = 80;
 export const TOPIC_BODY_MAX = 1000;
@@ -25,6 +26,8 @@ const UNVERIFIED_TTL_HOURS = 24;    // 未完成校验的申请保留时长
 export const REJECTED_TTL_DAYS = 3; // 未通过的议题保留时长：期间未修改重新提交则物理删除
 export const RESUBMIT_MAX = 2;      // 每个议题最多修改后重新提交的次数
 export const TOPICS_OPEN_META = 'topics_open';
+export const MAINTENANCE_MODE_KEY = 'discussion_maintenance_mode';
+export const MAINTENANCE_GATE_KEY = 'discussion_maintenance_gate';
 
 /** 未通过议题的自动删除时间（ISO）；非未通过状态返回空 */
 export function rejectDeadline(t) {
@@ -59,6 +62,50 @@ function cleanText(v, max, { multiline = false } = {}) {
 }
 
 export function createTopicStore(db, { audit, discussionModels }) {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS topic_execution_leases (
+      topic_id INTEGER PRIMARY KEY,
+      public_id TEXT,
+      generation INTEGER NOT NULL,
+      lease_token TEXT NOT NULL,
+      config_digest TEXT,
+      is_validation INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS topic_validation_records (
+      topic_id INTEGER PRIMARY KEY,
+      public_id TEXT,
+      run_id TEXT,
+      created_at TEXT NOT NULL
+    )
+  `);
+
+  function isValidationTopic(topicId, publicId = null) {
+    if (!topicId) return false;
+    let pid = publicId;
+    if (!pid) {
+      const t = db.get('SELECT public_id FROM topics WHERE id = :id', { id: Number(topicId) });
+      if (!t) return false;
+      pid = t.public_id;
+    }
+    const row = db.get('SELECT 1 FROM topic_validation_records WHERE topic_id = :id AND public_id = :pid', {
+      id: Number(topicId),
+      pid: String(pid),
+    });
+    return !!row;
+  }
+
+  function recordValidationTopic(topicId, publicId, runId = null) {
+    if (!topicId || !publicId) return;
+    db.run(
+      'INSERT OR REPLACE INTO topic_validation_records (topic_id, public_id, run_id, created_at) VALUES (:topic_id, :public_id, :run_id, :created_at)',
+      { topic_id: Number(topicId), public_id: String(publicId), run_id: String(runId || ''), created_at: now() }
+    );
+  }
+
   const get = (id) => db.get('SELECT * FROM topics WHERE id = :id', { id: Number(id) || 0 }) || null;
   const getByPublicId = (pid) => db.get('SELECT * FROM topics WHERE public_id = :pid', { pid: String(pid || '').slice(0, 40) }) || null;
 
@@ -379,28 +426,304 @@ export function createTopicStore(db, { audit, discussionModels }) {
     const t = get(id);
     if (!t) throw new UserError('议题不存在', 404);
     if (t.status === 'discussing') throw new UserError('讨论中的议题不能删除，请先取消', 409);
-    db.run('DELETE FROM topics WHERE id = :id', { id: t.id });
+    db.tx(() => {
+      db.run('DELETE FROM topic_execution_leases WHERE topic_id = :id', { id: t.id });
+      db.run('DELETE FROM topic_validation_records WHERE topic_id = :id', { id: t.id });
+      db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
+      db.run('DELETE FROM topics WHERE id = :id', { id: t.id });
+    });
     audit(actor, 'topic.delete', t.public_id, { title: t.title });
+  }
+
+  function getMaintenanceGate() {
+    const rawMode = db.getMeta(MAINTENANCE_MODE_KEY);
+    const rawGate = db.getMeta(MAINTENANCE_GATE_KEY);
+    const rawGen = db.getMeta('discussion_maintenance_generation');
+    let gate = { mode: 'normal', gateRevision: '1', maintenanceGeneration: 1, validationRunId: null, allowlist: [] };
+    if (rawGate) {
+      try { gate = { ...gate, ...JSON.parse(rawGate) }; } catch { /* ignore */ }
+    }
+    if (rawGen) {
+      const gNum = Number(rawGen);
+      if (Number.isFinite(gNum) && gNum > 0) {
+        gate.maintenanceGeneration = gNum;
+      }
+    }
+    const mode = rawMode || gate.mode;
+    if (!mode || mode === 'normal') {
+      gate.mode = 'normal';
+    } else if (mode === 'validation') {
+      // 封闭验收模式：必须具备有效的 validationRunId 与合规白名单，否则故障闭锁至 maintenance
+      if (!gate.validationRunId || typeof gate.validationRunId !== 'string' || !gate.validationRunId.trim()) {
+        gate.mode = 'maintenance';
+      } else if (!Array.isArray(gate.allowlist)) {
+        gate.mode = 'maintenance';
+      } else {
+        const nowMs = Date.now();
+        gate.allowlist = gate.allowlist.filter((item) => {
+          if (!item || typeof item !== 'object') return false;
+          if (!item.configDigest || !/^[0-9a-f]{64}$/i.test(item.configDigest)) return false;
+          if (!item.expiresAt) return false;
+          const exp = Date.parse(item.expiresAt);
+          if (!Number.isFinite(exp) || exp <= nowMs) return false;
+          return true;
+        });
+        gate.mode = 'validation';
+      }
+    } else if (mode === 'maintenance') {
+      gate.mode = 'maintenance';
+    } else {
+      // 未知、畸形模式字符串，故障闭锁！一律按 maintenance 处理，严禁自动恢复 normal
+      gate.mode = 'maintenance';
+    }
+    return gate;
+  }
+
+  function setMaintenanceGate(gateInput, actor) {
+    return db.tx(() => {
+      if (!gateInput || typeof gateInput.mode !== 'string' || !['normal', 'maintenance', 'validation'].includes(gateInput.mode)) {
+        throw new UserError('无效的维护模式，仅支持 normal / maintenance / validation', 400);
+      }
+      const mode = gateInput.mode;
+      const prev = getMaintenanceGate();
+      const nextGen = (prev.maintenanceGeneration || 1) + 1;
+
+      if (mode === 'validation') {
+        if (!gateInput.validationRunId || typeof gateInput.validationRunId !== 'string' || !gateInput.validationRunId.trim()) {
+          throw new UserError('封闭验收模式必须提供有效的 validationRunId', 400);
+        }
+        if (!Array.isArray(gateInput.allowlist) || gateInput.allowlist.length === 0) {
+          throw new UserError('封闭验收模式必须提供非空的 allowlist 白名单', 400);
+        }
+        const nowMs = Date.now();
+        for (const item of gateInput.allowlist) {
+          if (!item || typeof item !== 'object') {
+            throw new UserError('验收白名单项格式错误', 400);
+          }
+          if (!item.configDigest || !/^[0-9a-f]{64}$/i.test(item.configDigest)) {
+            throw new UserError('验收白名单项必须提供有效的 64 位 SHA-256 配置摘要（禁止使用配置 ID 替代）', 400);
+          }
+          if (!item.expiresAt) {
+            throw new UserError('验收白名单项必须提供有效的 expiresAt 截止时间', 400);
+          }
+          const exp = Date.parse(item.expiresAt);
+          if (!Number.isFinite(exp) || exp <= nowMs) {
+            throw new UserError('验收白名单项的 expiresAt 必须是有效的未来时间戳', 400);
+          }
+          if (item.topicId !== undefined || item.publicId !== undefined) {
+            if (!item.topicId || !item.publicId) {
+              throw new UserError('验收白名单议题项必须同时绑定完整的 topicId 与 publicId', 400);
+            }
+          }
+        }
+      }
+
+      const next = {
+        mode,
+        gateRevision: String(gateInput.gateRevision || randomBytes(8).toString('hex')),
+        maintenanceGeneration: nextGen,
+        validationRunId: gateInput.validationRunId ? String(gateInput.validationRunId).trim() : null,
+        allowlist: Array.isArray(gateInput.allowlist) ? gateInput.allowlist.map((item) => ({
+          topicId: item.topicId ? Number(item.topicId) : null,
+          publicId: String(item.publicId || ''),
+          configDigest: item.configDigest ? String(item.configDigest).toLowerCase() : undefined,
+          expiresAt: item.expiresAt ? String(item.expiresAt) : undefined,
+        })) : [],
+      };
+      db.setMeta(MAINTENANCE_MODE_KEY, mode);
+      db.setMeta('discussion_maintenance_generation', String(nextGen));
+      db.setMeta(MAINTENANCE_GATE_KEY, JSON.stringify(next));
+      audit(actor, 'settings.maintenance', mode, { prevMode: prev.mode, nextMode: mode, generation: next.maintenanceGeneration });
+      return next;
+    });
+  }
+
+  function isMaintenanceBlocked(action, { topicId, publicId } = {}) {
+    const gate = getMaintenanceGate();
+    if (gate.mode === 'normal') return '';
+    if (gate.mode === 'maintenance') {
+      return '系统维护中，议题服务暂不可用';
+    }
+    if (gate.mode === 'validation') {
+      if (action === 'claim') {
+        const match = gate.allowlist.some((item) => (topicId && item.topicId === topicId) || (publicId && item.publicId === publicId));
+        return match ? '' : '系统处于封闭验收状态，该议题未在验收白名单中';
+      }
+      return '系统处于封闭验收状态，暂不接受公开写操作';
+    }
+    return '';
+  }
+
+  function matchValidationItem(item, topic, configDigest) {
+    if (!item || !topic) return false;
+    // 严格校验议题身份（必须同时具备 topicId 与 publicId 且完全一致）
+    if (!item.topicId || !item.publicId) return false;
+    if (Number(item.topicId) !== topic.id) return false;
+    if (String(item.publicId) !== topic.public_id) return false;
+
+    // 严格校验有效截止期（必须是未来有效时间，NaN 或已过期立即拒绝）
+    if (!item.expiresAt) return false;
+    const exp = Date.parse(item.expiresAt);
+    if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+
+    // 严格校验配置摘要（必须是 64 位 SHA-256 hex，且与快照 digest 严格一致，禁止配置 ID）
+    if (!item.configDigest || !/^[0-9a-f]{64}$/i.test(item.configDigest)) return false;
+    if (!configDigest || item.configDigest.toLowerCase() !== String(configDigest).toLowerCase()) return false;
+
+    return true;
   }
 
   // ---------- 执行器 ----------
   /** 领取任务：已有讨论中的议题则继续它（执行器重启续做）；否则把最早通过审批的议题转为讨论中。fresh 表示本次新开始 */
   function claim() {
     return db.tx(() => {
-      const active = db.get("SELECT * FROM topics WHERE status = 'discussing' ORDER BY started_at LIMIT 1");
-      if (active) return { topic: active, fresh: false, modelConfig: discussionModels?.snapshot(active) };
-      const next = db.get("SELECT * FROM topics WHERE status = 'queued' ORDER BY queued_at, id LIMIT 1");
-      if (!next) return null;
-      const modelConfig = discussionModels?.snapshot(next, { fresh: !next.started_at && !next.workdir });
-      return { topic: transition(next.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论'), fresh: true, modelConfig };
+      const gate = getMaintenanceGate();
+      if (gate.mode === 'maintenance') return null;
+
+      let chosen = null;
+      let isFresh = false;
+      let chosenConfig = null;
+      let chosenDigest = null;
+      let isValidation = false;
+
+      if (gate.mode === 'validation') {
+        if (!gate.allowlist || gate.allowlist.length === 0) return null;
+        const active = db.get("SELECT * FROM topics WHERE status = 'discussing' ORDER BY started_at LIMIT 1");
+        if (active) {
+          const saved = db.get('SELECT * FROM topic_model_configs WHERE topic_id = :id', { id: active.id });
+          let cfg = saved ? JSON.parse(saved.snapshot) : null;
+          if (!cfg) cfg = discussionModels?.snapshot(active);
+          const digest = computeConfigDigest(cfg);
+          if (cfg) cfg.configDigest = digest;
+          const allowed = gate.allowlist.some((item) => matchValidationItem(item, active, digest));
+          if (allowed) {
+            chosen = active;
+            isFresh = false;
+            chosenConfig = cfg;
+            chosenDigest = digest;
+            isValidation = true;
+          } else {
+            return null;
+          }
+        } else {
+          // 只读扫描 queued 队列：先计算候选摘要并比对白名单，禁止提前写入快照！
+          const queuedList = db.all("SELECT * FROM topics WHERE status = 'queued' ORDER BY queued_at, id");
+          const activeCfg = discussionModels?.active();
+          const activeDigest = computeConfigDigest(activeCfg);
+
+          for (const q of queuedList) {
+            const saved = db.get('SELECT * FROM topic_model_configs WHERE topic_id = :id', { id: q.id });
+            const candidateDigest = saved
+              ? computeConfigDigest(JSON.parse(saved.snapshot))
+              : activeDigest;
+
+            if (gate.allowlist.some((item) => matchValidationItem(item, q, candidateDigest))) {
+              // 匹配成功时，仅对最终选中的任务原子创建快照并转入 discussing
+              chosenConfig = discussionModels?.snapshot(q, { fresh: true });
+              chosenDigest = computeConfigDigest(chosenConfig);
+              if (chosenConfig) chosenConfig.configDigest = chosenDigest;
+              chosen = transition(q.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论');
+              isFresh = true;
+              isValidation = true;
+              break;
+            }
+          }
+          if (!chosen) return null;
+        }
+      } else {
+        const active = db.get("SELECT * FROM topics WHERE status = 'discussing' ORDER BY started_at LIMIT 1");
+        if (active) {
+          chosen = active;
+          isFresh = false;
+          chosenConfig = discussionModels?.snapshot(active);
+          chosenDigest = computeConfigDigest(chosenConfig);
+          if (chosenConfig) chosenConfig.configDigest = chosenDigest;
+          isValidation = isValidationTopic(active.id, active.public_id);
+        } else {
+          const next = db.get("SELECT * FROM topics WHERE status = 'queued' ORDER BY queued_at, id LIMIT 1");
+          if (!next) return null;
+          chosenConfig = discussionModels?.snapshot(next, { fresh: !next.started_at && !next.workdir });
+          chosenDigest = computeConfigDigest(chosenConfig);
+          if (chosenConfig) chosenConfig.configDigest = chosenDigest;
+          chosen = transition(next.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论');
+          isFresh = true;
+          isValidation = isValidationTopic(chosen.id, chosen.public_id);
+        }
+      }
+
+      if (!chosen) return null;
+
+      if (isValidation) {
+        recordValidationTopic(chosen.id, chosen.public_id, gate.validationRunId);
+      }
+
+      const leaseToken = randomBytes(16).toString('hex');
+      db.run(
+        `INSERT OR REPLACE INTO topic_execution_leases 
+         (topic_id, public_id, generation, lease_token, config_digest, is_validation, created_at, updated_at) 
+         VALUES (:topic_id, :public_id, :generation, :lease_token, :config_digest, :is_validation, :created_at, :updated_at)`,
+        {
+          topic_id: chosen.id,
+          public_id: chosen.public_id,
+          generation: gate.maintenanceGeneration,
+          lease_token: leaseToken,
+          config_digest: chosenDigest,
+          is_validation: isValidation ? 1 : 0,
+          created_at: now(),
+          updated_at: now(),
+        }
+      );
+
+      return {
+        topic: chosen,
+        fresh: isFresh,
+        validation: isValidation,
+        validationRunId: gate.validationRunId,
+        maintenanceGeneration: gate.maintenanceGeneration,
+        leaseToken,
+        modelConfig: chosenConfig,
+      };
     });
   }
 
-  // 执行器上报进度：只接受讨论中的议题，返回是否应继续（管理员取消后返回 false）
-  function report(id, { kind = 'stage', stage, message, internal = false, progress, workdir }) {
+  // 执行器上报进度：只接受讨论中的议题，返回是否应继续（管理员取消或维护中返回 false）
+  function report(id, { kind = 'stage', stage, message, internal = false, progress, workdir, generation, leaseToken } = {}) {
     const t = get(id);
     if (!t) throw new UserError('议题不存在', 404);
     if (t.status !== 'discussing') return { active: false, status: t.status };
+    const gate = getMaintenanceGate();
+
+    // 强制要求并严格验证维护代际、非空租约 token、topic/publicId 和有效租约
+    if (generation === undefined || generation === null || !leaseToken || typeof leaseToken !== 'string') {
+      throw new UserError('缺少任务维护代际或租约凭证', 409);
+    }
+
+    const lease = db.get('SELECT * FROM topic_execution_leases WHERE topic_id = :id AND public_id = :pid', {
+      id: t.id,
+      pid: t.public_id,
+    });
+    if (!lease) {
+      throw new UserError('未找到有效的任务执行租约', 409);
+    }
+    if (lease.lease_token !== leaseToken) {
+      throw new UserError('任务租约不匹配', 409);
+    }
+
+    if (gate.mode === 'maintenance') {
+      return { active: false, status: t.status, maintenance: true };
+    }
+    if (gate.mode === 'validation') {
+      const cfg = db.get('SELECT snapshot FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
+      const targetDigest = cfg ? computeConfigDigest(JSON.parse(cfg.snapshot)) : lease.config_digest;
+      const isAllowed = gate.allowlist?.some((item) => matchValidationItem(item, t, targetDigest));
+      if (!isAllowed) {
+        return { active: false, status: t.status, validationBlocked: true };
+      }
+    }
+
+    if (lease.generation !== gate.maintenanceGeneration || Number(generation) !== gate.maintenanceGeneration) {
+      throw new UserError('任务所属维护代际已过期', 409);
+    }
     if (!['stage', 'wait', 'error', 'info'].includes(kind)) throw new UserError('未知的进度类型');
     if (message) event(t.id, { kind, stage, message, internal });
     const sets = ['updated_at = :t'];
@@ -411,19 +734,96 @@ export function createTopicStore(db, { audit, discussionModels }) {
     return { active: true, status: t.status };
   }
 
-  function complete(id, { markdown, title, summary }) {
+  function complete(id, { markdown, title, summary, generation, leaseToken } = {}) {
+    const gate = getMaintenanceGate();
+    if (gate.mode === 'maintenance') {
+      throw new UserError('系统维护中，禁止提交讨论结果', 503);
+    }
+
+    const t = get(id);
+    if (!t) throw new UserError('议题不存在', 404);
+
+    // 强制要求并严格验证维护代际、非空租约 token、topic/publicId 和有效租约
+    if (generation === undefined || generation === null || !leaseToken || typeof leaseToken !== 'string') {
+      throw new UserError('缺少任务维护代际或租约凭证', 409);
+    }
+
+    const lease = db.get('SELECT * FROM topic_execution_leases WHERE topic_id = :id AND public_id = :pid', {
+      id: t.id,
+      pid: t.public_id,
+    });
+    if (!lease) {
+      throw new UserError('未找到有效的任务执行租约', 409);
+    }
+    if (lease.lease_token !== leaseToken) {
+      throw new UserError('任务租约不匹配', 409);
+    }
+
+    if (gate.mode === 'validation') {
+      const cfg = db.get('SELECT snapshot FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
+      const targetDigest = cfg ? computeConfigDigest(JSON.parse(cfg.snapshot)) : lease.config_digest;
+      const isAllowed = gate.allowlist?.some((item) => matchValidationItem(item, t, targetDigest));
+      if (!isAllowed) {
+        throw new UserError('系统处于封闭验收状态，非白名单议题禁止提交讨论结果', 503);
+      }
+    }
+
+    if (lease.generation !== gate.maintenanceGeneration || Number(generation) !== gate.maintenanceGeneration) {
+      throw new UserError('任务所属维护代际已过期', 409);
+    }
     const md = String(markdown || '');
     if (!md.trim()) throw new UserError('缺少讨论终稿');
     if (md.length > 2 * 1024 * 1024) throw new UserError('讨论终稿过大');
-    return transition(id, ['discussing'], 'completed', {
+    const isValidation = isValidationTopic(t.id, t.public_id) || (lease && lease.is_validation === 1) || gate.mode === 'validation';
+    const res = transition(id, ['discussing'], 'completed', {
       finished_at: now(), result_md: md, result_title: String(title || '').slice(0, 200) || null, result_summary: String(summary || '').slice(0, 1000) || null,
-    }, get(id)?.kind === 'report_review' ? '审议通过，等待管理员审核终稿并更新原报告' : '讨论完成，等待管理员上架');
+    }, t.kind === 'report_review' ? '审议通过，等待管理员审核终稿并更新原报告' : '讨论完成，等待管理员上架');
+    res.validation = isValidation;
+    return res;
   }
 
-  function fail(id, message) {
-    const t = transition(id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
+  function fail(id, message, { generation, leaseToken } = {}) {
+    const gate = getMaintenanceGate();
+    if (gate.mode === 'maintenance') {
+      throw new UserError('系统维护中，禁止提交任务失败状态', 503);
+    }
+
+    const t = get(id);
+    if (!t) throw new UserError('议题不存在', 404);
+
+    // 强制要求并严格验证维护代际、非空租约 token、topic/publicId 和有效租约
+    if (generation === undefined || generation === null || !leaseToken || typeof leaseToken !== 'string') {
+      throw new UserError('缺少任务维护代际或租约凭证', 409);
+    }
+
+    const lease = db.get('SELECT * FROM topic_execution_leases WHERE topic_id = :id AND public_id = :pid', {
+      id: t.id,
+      pid: t.public_id,
+    });
+    if (!lease) {
+      throw new UserError('未找到有效的任务执行租约', 409);
+    }
+    if (lease.lease_token !== leaseToken) {
+      throw new UserError('任务租约不匹配', 409);
+    }
+
+    if (gate.mode === 'validation') {
+      const cfg = db.get('SELECT snapshot FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
+      const targetDigest = cfg ? computeConfigDigest(JSON.parse(cfg.snapshot)) : lease.config_digest;
+      const isAllowed = gate.allowlist?.some((item) => matchValidationItem(item, t, targetDigest));
+      if (!isAllowed) {
+        throw new UserError('系统处于封闭验收状态，非白名单议题禁止提交任务状态', 503);
+      }
+    }
+
+    if (lease.generation !== gate.maintenanceGeneration || Number(generation) !== gate.maintenanceGeneration) {
+      throw new UserError('任务所属维护代际已过期', 409);
+    }
+    const isValidation = isValidationTopic(t.id, t.public_id) || (lease && lease.is_validation === 1) || gate.mode === 'validation';
+    const res = transition(id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
     if (message) event(t.id, { kind: 'error', message, internal: true });
-    return t;
+    res.validation = isValidation;
+    return res;
   }
 
   function linkReport(id, reportId) {
@@ -434,19 +834,32 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
   function purgeUnverified() {
     const cutoff = new Date(Date.now() - UNVERIFIED_TTL_HOURS * 3600000).toISOString();
-    return Number(db.run("DELETE FROM topics WHERE status = 'unverified' AND created_at < :cutoff", { cutoff }).changes);
+    return db.tx(() => {
+      const items = db.all("SELECT id FROM topics WHERE status = 'unverified' AND created_at < :cutoff", { cutoff });
+      for (const item of items) {
+        db.run('DELETE FROM topic_execution_leases WHERE topic_id = :id', { id: item.id });
+        db.run('DELETE FROM topic_validation_records WHERE topic_id = :id', { id: item.id });
+        db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: item.id });
+      }
+      return Number(db.run("DELETE FROM topics WHERE status = 'unverified' AND created_at < :cutoff", { cutoff }).changes);
+    });
   }
 
   /** 未通过且超过保留期限的议题物理删除；每条记一条操作记录 */
   function purgeRejected() {
     const cutoff = new Date(Date.now() - REJECTED_TTL_DAYS * 86400000).toISOString();
-    let n = 0;
-    for (const t of db.all("SELECT id, public_id, title FROM topics WHERE status = 'rejected' AND kind = 'discussion' AND reviewed_at < :cutoff", { cutoff })) {
-      if (!Number(db.run("DELETE FROM topics WHERE id = :id AND status = 'rejected' AND reviewed_at < :cutoff", { id: t.id, cutoff }).changes)) continue;
-      audit('system', 'topic.expire', t.public_id, { title: t.title });
-      n++;
-    }
-    return n;
+    return db.tx(() => {
+      let n = 0;
+      for (const t of db.all("SELECT id, public_id, title FROM topics WHERE status = 'rejected' AND kind = 'discussion' AND reviewed_at < :cutoff", { cutoff })) {
+        db.run('DELETE FROM topic_execution_leases WHERE topic_id = :id', { id: t.id });
+        db.run('DELETE FROM topic_validation_records WHERE topic_id = :id', { id: t.id });
+        db.run('DELETE FROM topic_model_configs WHERE topic_id = :id', { id: t.id });
+        if (!Number(db.run("DELETE FROM topics WHERE id = :id AND status = 'rejected' AND reviewed_at < :cutoff", { id: t.id, cutoff }).changes)) continue;
+        audit('system', 'topic.expire', t.public_id, { title: t.title });
+        n++;
+      }
+      return n;
+    });
   }
 
   const isOpen = () => db.getMeta(TOPICS_OPEN_META) !== '0';
@@ -460,5 +873,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, resubmit, withdraw, revisions, cancel, requeue, remove,
     claim, report, complete, fail, linkReport, byReport, purgeUnverified, purgeRejected, createReportReview, latestReviews,
     isOpen, setOpen,
+    getMaintenanceGate, setMaintenanceGate, isMaintenanceBlocked,
+    isValidationTopic, recordValidationTopic,
   };
 }

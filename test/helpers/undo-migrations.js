@@ -1,5 +1,11 @@
+// 迁移测试用：撤销 v21（维护闸门）。
+export function undoV21(db) {
+  db.exec("DELETE FROM meta WHERE key = 'discussion_maintenance_mode';");
+}
+
 // 迁移测试用：撤销 v20（议题模型快照）。
 export function undoV20(db) {
+  undoV21(db);
   db.exec('DROP TABLE topic_model_configs;');
 }
 

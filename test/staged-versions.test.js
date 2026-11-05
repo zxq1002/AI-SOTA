@@ -39,7 +39,16 @@ async function setup(t) {
     return { draft, res };
   };
   const staged = (reportId) => db.get('SELECT * FROM versions WHERE report_id = :id AND staged = 1', { id: reportId });
-  return { app, db, cookies, csrf, post, flash, seed, upload, staged };
+  const completeWorker = (topicId, payload) => {
+    const lease = db.get('SELECT * FROM topic_execution_leases WHERE topic_id = :id', { id: topicId });
+    return app.inject({
+      method: 'POST',
+      url: `/internal/worker/topics/${topicId}/complete`,
+      headers: worker,
+      payload: { ...payload, generation: lease?.generation, leaseToken: lease?.lease_token },
+    });
+  };
+  return { app, db, cookies, csrf, post, flash, seed, upload, staged, completeWorker };
 }
 
 test('暂存：当前版本、报告信息与上架状态不变；仅管理员可预览；不能公开、恢复或用于新报告', async (t) => {
@@ -201,8 +210,7 @@ test('再次审议以暂存版本为输入；审议期间产生新暂存版本�
 
   const claim = await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
   assert.equal(claim.json().topic.id, topic.id);
-  await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker,
-    payload: { markdown: DOC('v1.2', '审议后的修订。'), title: '暂存测试报告', summary: '审议摘要' } });
+  await s.completeWorker(topic.id, { markdown: DOC('v1.2', '审议后的修订。'), title: '暂存测试报告', summary: '审议摘要' });
   const p = await s.post(`/admin/topics/${topic.id}/publish`);
   const draftId = p.headers.location.split('/').pop();
   assert.match((await s.app.inject({ url: p.headers.location, cookies: s.cookies })).body, /value="stage" checked/);
@@ -217,8 +225,7 @@ test('再次审议以暂存版本为输入；审议期间产生新暂存版本�
   await s.post(`/admin/reports/${r2.id}/review`, { version: r2.current_version_id });
   const t2 = s.db.get('SELECT * FROM topics WHERE source_report_id = :id', { id: r2.id });
   await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
-  await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${t2.id}/complete`, headers: worker,
-    payload: { markdown: DOC('v1.2', '基于旧版的修订。'), title: '暂存测试报告', summary: '摘要' } });
+  await s.completeWorker(t2.id, { markdown: DOC('v1.2', '基于旧版的修订。'), title: '暂存测试报告', summary: '摘要' });
   const p2 = await s.post(`/admin/topics/${t2.id}/publish`);
   await s.upload(r2, 'v1.1', '审议期间的暂存。', { mode: 'stage' });
   const id2 = p2.headers.location.split('/').pop();
@@ -286,8 +293,7 @@ test('审查 P2：基于暂存版本的审议期间有新版本立即生效，�
   const topic = s.db.get('SELECT * FROM topics');
   assert.deepEqual(JSON.parse(topic.source_state), { current: r.current_version_id, staged: v.id, token: v.stage_token });
   await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
-  await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker,
-    payload: { markdown: DOC('v1.2', '基于 r2 的审议结果。'), title: '暂存测试报告', summary: '摘要' } });
+  await s.completeWorker(topic.id, { markdown: DOC('v1.2', '基于 r2 的审议结果。'), title: '暂存测试报告', summary: '摘要' });
   const early = await s.post(`/admin/topics/${topic.id}/publish`);
   const draftId = early.headers.location.split('/').pop();
   // 审议期间另一修正立即生效为 r3，暂存 r2 保持不变
@@ -365,8 +371,7 @@ test('审查 P2：以暂存版本再审议时，快照标题与终稿待审稿�
   assert.equal(JSON.parse(topic.source_snapshot).title, '暂存的新标题');
   assert.equal(topic.title, '再次审议：暂存的新标题');
   await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
-  await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker,
-    payload: { markdown: DOC('v1.2', '审议后的正文。') } });
+  await s.completeWorker(topic.id, { markdown: DOC('v1.2', '审议后的正文。') });
   const p = await s.post(`/admin/topics/${topic.id}/publish`);
   const draft = s.app.store.getDraft(p.headers.location.split('/').pop());
   assert.equal(draft.meta.title, '暂存的新标题');
@@ -429,8 +434,7 @@ test('审查（第二轮）P2：正文相同再次暂存只改报告信息时，
   await s.post(`/admin/reports/${r.id}/review`, { version: v.id });
   const topic = s.db.get('SELECT * FROM topics');
   await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
-  await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker,
-    payload: { markdown: DOC('v1.2', '审议结果。') } });
+  await s.completeWorker(topic.id, { markdown: DOC('v1.2', '审议结果。') });
   const reviewDraft = (await s.post(`/admin/topics/${topic.id}/publish`)).headers.location.split('/').pop();
   const editDraft = (await s.post(`/admin/versions/${v.id}/edit`)).headers.location.split('/').pop().replace('#edit', '');
 

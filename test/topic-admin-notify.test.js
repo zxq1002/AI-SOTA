@@ -46,8 +46,13 @@ async function setup(t, { push = true, mail = true, pushAvailable = true, mailAv
     return { topic: app.topics.approve(created.topic.id, 'test') };
   }
 
-  const result = (topic, status) => app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/${status === 'completed' ? 'complete' : 'fail'}`,
-    headers: worker, payload: status === 'completed' ? { markdown: `# 终稿\n\n${privateResult}`, title: '终稿', summary: privateResult } : { message: privateError } });
+  const result = (topic, status) => {
+    const lease = db.get('SELECT * FROM topic_execution_leases WHERE topic_id = :id', { id: topic.id });
+    return app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/${status === 'completed' ? 'complete' : 'fail'}`,
+      headers: worker, payload: status === 'completed'
+        ? { markdown: `# 终稿\n\n${privateResult}`, title: '终稿', summary: privateResult, generation: lease?.generation, leaseToken: lease?.lease_token }
+        : { message: privateError, generation: lease?.generation, leaseToken: lease?.lease_token } });
+  };
   return { app, db, sent, pushed, seed, result };
 }
 

@@ -1819,5 +1819,224 @@ class StartupConfiguration(unittest.TestCase):
                 self.assertIn("DISCUSS_AGENT_USER", str(exit.exception))
 
 
+class ConfiguredSeatsV2Tests(unittest.TestCase):
+    def setUp(self):
+        self.defaults = json.loads(worker.MODEL_DEFAULTS.read_text())
+
+    def test_configured_seats_v2_protocol(self):
+        cfg = {
+            "protocol": 2,
+            "id": "cfg-v2",
+            "bindings": {
+                "b-chair": {"runnerType": "claude", "modelId": "claude-opus-5-5", "effort": "high"},
+                "b-skeptic": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high"},
+                "b-advisor": {"runnerType": "agy", "modelId": "gemini-3.8-flash-high", "effort": "high"},
+                "b-verifier": {"runnerType": "opencode", "modelId": "deepseek/deepseek-chat", "effort": None, "upstreamProviderId": "deepseek"},
+                "b-sec": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "medium"},
+            },
+            "council": {
+                "seats": [
+                    {"id": "primary-chair", "bindingRef": "b-chair"},
+                    {"id": "skeptic", "bindingRef": "b-skeptic"},
+                    {"id": "advisor", "bindingRef": "b-advisor"},
+                    {"id": "verifier", "bindingRef": "b-verifier"},
+                    {"id": "secondary-chair", "bindingRef": "b-sec"},
+                ]
+            }
+        }
+        res = worker.configured_seats(cfg, self.defaults)
+        self.assertEqual(res["version"], 1)
+        self.assertEqual(len(res["seats"]), 5)
+        verifier = next(s for s in res["seats"] if s["id"] == "verifier")
+        self.assertEqual(verifier["provider"], "opencode")
+        self.assertEqual(verifier["model"], "deepseek/deepseek-chat")
+        self.assertIsNone(verifier["effort"])
+        self.assertNotIn("upstream", verifier)
+
+    def test_validate_collected_and_classify_v2(self):
+        raw = json.dumps({
+            "version": 2,
+            "sessions": [
+                {
+                    "runnerType": "agy",
+                    "session_id": "s-agy-1", "cwd": "/work/octopus-consultative.123.456.789012/workspace",
+                    "model": "gemini-3.8-flash-high", "effort": "high", "first_at": "2026-11-02T00:00:00Z",
+                    "last_at": "2026-11-02T00:01:00Z", "usage": {"input_tokens": 100, "output_tokens": 50},
+                    "partial": False, "marker_seen": True,
+                },
+                {
+                    "runnerType": "opencode",
+                    "session_id": "s-open-1", "cwd": "/work", "model": "deepseek/deepseek-chat",
+                    "effort": None, "first_at": "2026-11-02T00:00:00Z", "last_at": "2026-11-02T00:01:00Z",
+                    "usage": {"input_tokens": 200, "output_tokens": 80}, "partial": False, "marker_seen": True,
+                }
+            ],
+        })
+        collected = worker.validate_collected(raw)
+        self.assertIsNotNone(collected)
+        self.assertEqual(len(collected["agy"]), 1)
+        self.assertEqual(len(collected["opencode"]), 1)
+
+        host_sessions = {("opencode", "s-open-1"), ("claude", "s-host-1")}
+        self.assertEqual(worker.classify_session("opencode", "s-open-1", "/work", "", host_sessions, "/home"), "host")
+        self.assertEqual(worker.classify_session("agy", "s-agy-1", "/work/octopus-consultative.123.456.789012/workspace", "", host_sessions, "/home", owner_pids={123}), "seat")
+
+        seat_models = {("agy", "gemini-3.8-flash-high"): ["advisor"]}
+        calls, totals = worker.usage_attribution(collected, host_sessions, [], seat_models, "/home", owner_pids={123})
+        self.assertEqual(len(calls), 2)
+        agy_call = next(c for c in calls if c["provider"] == "agy")
+        self.assertEqual(agy_call["seat"], "顾问席")
+        self.assertEqual(agy_call["total_tokens"], 150)
+
+    def test_load_seat_models_v2_priority_with_rows(self):
+        # 验证 Comment 11: v2 配置即使附带 rows 投影，也必须优先按 bindings 权威解析带 upstream 的模型键
+        v2_cfg_with_rows = {
+            "protocol": 2,
+            "bindings": {
+                "b-advisor": {
+                    "runnerType": "opencode",
+                    "modelId": "gemini-2.5-pro",
+                    "upstreamProviderId": "google",
+                },
+                "b-chair": {
+                    "runnerType": "claude",
+                    "modelId": "claude-sonnet-5-5",
+                }
+            },
+            "council": {
+                "seats": [
+                    {"id": "primary-chair", "bindingRef": "b-chair"},
+                    {"id": "advisor", "bindingRef": "b-advisor"},
+                ]
+            },
+            # 模拟 attachRowsProjection 附加的平铺 rows
+            "rows": [
+                {"id": "primary-chair", "provider": "claude", "model": "claude-sonnet-5-5"},
+                {"id": "advisor", "provider": "opencode", "model": "gemini-2.5-pro"},
+            ]
+        }
+        res = worker.load_seat_models(v2_cfg_with_rows)
+        self.assertIn(("opencode", "google/gemini-2.5-pro"), res)
+        self.assertEqual(res[("opencode", "google/gemini-2.5-pro")], ["advisor"])
+
+    def test_configured_seats_rejects_conflicting_upstream_aliases(self):
+        cfg = {
+            "protocol": 2,
+            "id": "cfg-v2-conflict",
+            "bindings": {
+                "b-chair": {"runnerType": "claude", "modelId": "claude-opus-5-5", "effort": "high"},
+                "b-skeptic": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high"},
+                "b-advisor": {
+                    "runnerType": "opencode",
+                    "modelId": "gemini-2.5-pro",
+                    "effort": "high",
+                    "upstream": "google",
+                    "upstreamProviderId": "other-google-endpoint",
+                },
+                "b-verifier": {"runnerType": "claude", "modelId": "claude-opus-5-5", "effort": "high"},
+                "b-sec": {"runnerType": "codex", "modelId": "gpt-6-sol", "effort": "medium"},
+            },
+            "council": {
+                "seats": [
+                    {"id": "primary-chair", "bindingRef": "b-chair"},
+                    {"id": "skeptic", "bindingRef": "b-skeptic"},
+                    {"id": "advisor", "bindingRef": "b-advisor"},
+                    {"id": "verifier", "bindingRef": "b-verifier"},
+                    {"id": "secondary-chair", "bindingRef": "b-sec"},
+                ]
+            },
+        }
+        with self.assertRaisesRegex(RuntimeError, "上游提供方字段冲突"):
+            worker.configured_seats(cfg, self.defaults)
+        with self.assertRaisesRegex(RuntimeError, "上游提供方字段冲突"):
+            worker.load_seat_models(cfg)
+
+    def test_run_claude_effort_passed_from_host_binding(self):
+        # 验证 Comment 3: run_claude 从 HostBinding 读取并传递 --effort
+        w = worker.Worker()
+        w.model_config = {
+            "protocol": 2,
+            "bindings": {
+                "b-host": {"runnerType": "claude", "modelId": "claude-opus-5-5", "effort": "high"}
+            },
+            "host": {"bindingRef": "b-host"}
+        }
+        captured_cmd = []
+        def fake_popen(cmd, *args, **kwargs):
+            captured_cmd.extend(cmd)
+            p = unittest.mock.MagicMock()
+            p.communicate.return_value = (b"", b"")
+            p.returncode = 0
+            p.poll.return_value = 0
+            return p
+
+        with unittest.mock.patch("subprocess.Popen", side_effect=fake_popen), \
+             unittest.mock.patch.object(worker, "build_prompt", return_value="prompt"), \
+             unittest.mock.patch.object(worker, "stage_settings", return_value="settings"), \
+             unittest.mock.patch.object(worker, "prune_logs"):
+            try:
+                w.run_claude(Path(tempfile.mkdtemp()), "draft", 1)
+            except Exception:
+                pass
+        self.assertIn("--effort", captured_cmd)
+        self.assertEqual(captured_cmd[captured_cmd.index("--effort") + 1], "high")
+
+    def test_run_preflight_includes_stage_host_model(self):
+        # 验证 Comment 5: 宿主模型进入预检 args / 环境变量
+        w = worker.Worker()
+        w.model_config = {
+            "protocol": 2,
+            "bindings": {
+                "b-host": {"runnerType": "claude", "modelId": "claude-opus-5-5", "effort": "high"}
+            },
+            "host": {"bindingRef": "b-host"}
+        }
+        captured_args = []
+        def fake_run_agent(args, *a, **kw):
+            captured_args.extend(args)
+            return subprocess.CompletedProcess(args, 0, stdout="结论：可以开始\n", stderr="")
+
+        with unittest.mock.patch.object(worker, "run_agent", side_effect=fake_run_agent), \
+             unittest.mock.patch.object(Path, "is_file", return_value=True):
+            w.run_preflight(Path(tempfile.mkdtemp()), "draft")
+
+        self.assertTrue(any("QUOTA_EXTRA_CLAUDE_MODELS=claude-opus-5-5" in a for a in captured_args))
+        self.assertIn("--extra-claude-models", captured_args)
+        self.assertIn("claude-opus-5-5", captured_args)
+
+    def test_seat_usage_record_incomplete_attribution_warning(self):
+        # 验证 Comment 10: 席位包含 agy/opencode 但采集器未提供时标记 incomplete_attribution
+        w = worker.Worker()
+        w.model_config = {
+            "protocol": 2,
+            "bindings": {
+                "b-advisor": {"runnerType": "agy", "modelId": "gemini-3.8-flash-high", "effort": "high"},
+                "b-chair": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high"}
+            },
+            "council": {
+                "seats": [
+                    {"id": "primary-chair", "bindingRef": "b-chair"},
+                    {"id": "advisor", "bindingRef": "b-advisor"},
+                ]
+            }
+        }
+        # 模拟采集器仅返回 claude/codex（v1 结构，无 agy 记录）
+        fake_collected = {
+            "claude": [],
+            "codex": [],
+            "agy": [],
+            "opencode": [],
+            "claude_duplicates": 0,
+            "errors": []
+        }
+        with unittest.mock.patch.object(w, "collect_usage", return_value=(fake_collected, None)):
+            rec = w.seat_usage_record("/tmp", "council", "r1", "2026-11-02T00:00:00Z", "2026-11-02T00:01:00Z", None, None, {}, 0, [])
+        self.assertTrue(rec.get("incomplete_attribution"))
+        self.assertTrue(any("席位包含 agy" in warn for warn in rec.get("collect_warnings", [])))
+        summary = worker.seat_usage_summary(rec)
+        self.assertNotIn("席位：无", summary, "用量采集不完整时后台摘要严禁显示为“无”")
+        self.assertIn("未采集", summary)
+
+
 if __name__ == "__main__":
     unittest.main()

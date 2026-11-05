@@ -494,6 +494,7 @@ setup_discuss() {
   rcp "$ROOT/discuss/worker.py" "$stage/worker.py"
   rcp "$ROOT/discuss/model_capabilities.py" "$stage/model_capabilities.py"
   rcp "$ROOT/discuss/council-seats.default.json" "$stage/council-seats.default.json"
+  rcp "$ROOT/discuss/claude-routes.default.json" "$stage/claude-routes.default.json"
   rcp "$ROOT/discuss/usage_collect.py" "$stage/usage_collect.py"
   rcp "$ROOT/deploy/bwrap-apparmor.sh" "$stage/bwrap-apparmor.sh"
   rcp "$ROOT/scripts/check-claude-hook.py" "$stage/check-claude-hook.py"
@@ -696,6 +697,16 @@ EOF
   # 讨论执行器令牌：在服务器上生成并只保存在服务器（站点 .env 与执行器环境文件）
   if [ "$DISCUSS_ENABLED" = "true" ]; then
     rsh "cd '$DEPLOY_DIR' && grep -q '^DISCUSS_WORKER_TOKEN=.' .env || { umask 077; printf 'DISCUSS_WORKER_TOKEN=%s\\n' \"\$(head -c 64 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 48)\" >> .env; }"
+  fi
+
+  # Compose 启动前先准备普通文件，防止缺失的挂载源被创建为目录。
+  rcp "$ROOT/discuss/claude-routes.default.json" "$DEPLOY_DIR/claude-routes.default.json"
+  if [ "$DISCUSS_ENABLED" = "true" ]; then
+    rsh "if [ ! -e /etc/ai-sota-routes.json ]; then $SUDO install -m 644 '$DEPLOY_DIR/claude-routes.default.json' /etc/ai-sota-routes.json; fi; test -f /etc/ai-sota-routes.json" \
+      || die "权威路由登记 /etc/ai-sota-routes.json 不是可用的普通文件"
+    set_env CLAUDE_ROUTES_HOST_FILE /etc/ai-sota-routes.json
+  else
+    set_env CLAUDE_ROUTES_HOST_FILE ./claude-routes.default.json
   fi
 
   local pre_backup="" pre_schema=""

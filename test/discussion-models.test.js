@@ -1,7 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.js';
-import { createDiscussionModels, MODEL_ROWS, cleanModelInventory } from '../src/services/discussion-models.js';
+import {
+  createDiscussionModels,
+  MODEL_ROWS,
+  cleanModelInventory,
+  ROLES_V2,
+  RUNNER_TYPES,
+  checkQuorumDiversity,
+  checkModelConfig,
+  inferOrigin,
+  defaultsV2,
+  validateCompatibleRoutes,
+  verifyCandidate,
+} from '../src/services/discussion-models.js';
 import { buildApp } from '../src/app.js';
 import { discussionModelsBlock } from '../src/views/discussion-models.js';
 
@@ -9,7 +21,7 @@ function fixture() {
   const db = openDb(':memory:');
   const events = [];
   const models = createDiscussionModels(db, { audit: (...args) => events.push(args) });
-  const online = () => db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol: 1 } }));
+  const online = (protocol = 1) => db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol } }));
   return { db, models, events, online };
 }
 function input(models, overrides = {}) {
@@ -274,7 +286,7 @@ test('v19 升级到 v20 保留旧议题并要求从归档恢复其模型快照',
     db.run("UPDATE topics SET status='discussing',started_at='2026-10-29',workdir='debates/old' WHERE id=:id", {id:t.id});
     undoV20(db); db.setMeta('schema_version', '19'); db.close();
     db = openDb(join(dir, 'site.sqlite'));
-    assert.equal(db.getMeta('schema_version'), '20');
+    assert.equal(db.getMeta('schema_version'), '21');
     const old = db.get('SELECT * FROM topics WHERE id=:id', { id:t.id });
     assert.equal(old.public_id, t.public_id); assert.equal(old.status, 'discussing');
     const models = createDiscussionModels(db, { audit: () => {} });
@@ -338,5 +350,579 @@ test('Antigravity 首次查询失败或认证方式未知时不断言 Cloud ADC 
     } } } });
     block = String(discussionModelsBlock(models.info(), 'csrf'));
     assert.match(block, /认证：Google Cloud ADC；套餐\/计费：API 用量计费；Cloud 项目：demo-project/);
+  } finally { db.close(); }
+});
+
+test('v2 协议支持 7 角色独立配置与 OpenCode runner 支持', () => {
+  const { db, models } = fixture();
+  try {
+    // 模拟 protocol 2 执行器在线
+    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol: 2 } }));
+    const form = {
+      protocol: 2,
+      revision: models.info().changeId,
+      host_runner: 'claude',
+      host_model: 'claude-sonnet-5-5',
+      host_effort: 'high',
+      'primary-chair_runner': 'claude',
+      'primary-chair_model': 'claude-sonnet-5-5',
+      'primary-chair_effort': 'high',
+      skeptic_runner: 'codex',
+      skeptic_model: 'gpt-6.1-sol',
+      skeptic_effort: 'high',
+      advisor_runner: 'opencode',
+      advisor_model: 'gemini-2.5-pro',
+      advisor_effort: 'medium',
+      advisor_upstream: 'google',
+      verifier_runner: 'claude',
+      verifier_model: 'claude-opus-5-5',
+      verifier_effort: 'high',
+      'secondary-chair_runner': 'codex',
+      'secondary-chair_model': 'gpt-6-sol',
+      'secondary-chair_effort': 'medium',
+      'final-review_runner': 'codex',
+      'final-review_model': 'gpt-6.1-sol',
+      'final-review_effort': 'high',
+    };
+
+    const saved = models.save(form, 'admin');
+    assert.equal(saved.protocol, 2);
+    assert.ok(saved.bindings['binding-advisor']);
+    assert.equal(saved.bindings['binding-advisor'].runnerType, 'opencode');
+    assert.equal(saved.bindings['binding-advisor'].upstreamProviderId, 'google');
+    assert.equal(saved.bindings['binding-advisor'].originVendor, 'google');
+    assert.equal(saved.bindings['binding-advisor'].modelFamily, 'gemini');
+
+    const job = models.claim({ protocol: 2 });
+    assert.ok(job);
+    assert.equal(job.config.protocol, 2);
+
+    const v2Passed = ROLES_V2.map((r) => ({ id: r.id, status: 'passed', method: 'list', reason: 'ok' }));
+    models.finish({ ...job, inventory: {}, results: v2Passed });
+
+    const active = models.active();
+    assert.equal(active.protocol, 2);
+    assert.equal(active.bindings['binding-advisor'].modelId, 'gemini-2.5-pro');
+    assert.equal(active.bindings['binding-host'].runnerType, 'claude');
+    assert.equal(active.bindings['binding-final-review'].runnerType, 'codex');
+  } finally { db.close(); }
+});
+
+test('v2 双重异构守卫：强行拦截同厂商/同家族/未知来源反例', () => {
+  // 正例
+  const validCfg = defaultsV2();
+  const div = checkQuorumDiversity(validCfg);
+  assert.ok(div.ok);
+  assert.ok(div.vendors.length >= 2);
+  assert.ok(div.families.length >= 2);
+
+  // 反例 1：质疑席与核验席均为 codex（OpenAI / gpt）
+  const badCfg1 = defaultsV2();
+  const skepticRef = badCfg1.council.seats.find((s) => s.id === 'skeptic').bindingRef;
+  const verifierRef = badCfg1.council.seats.find((s) => s.id === 'verifier').bindingRef;
+  badCfg1.bindings[verifierRef] = {
+    ...badCfg1.bindings[skepticRef],
+    runnerType: 'codex',
+    originVendor: 'openai',
+    modelFamily: 'gpt',
+    originAssurance: 'approved-route',
+  };
+  assert.throws(() => checkQuorumDiversity(badCfg1), /质疑席与核验席/);
+
+  // 反例 2：跨 Runner 但实质同厂商同家族（例如 skeptic=opencode(openai/gpt) 与 verifier=codex(gpt)）
+  const badCfg2 = defaultsV2();
+  badCfg2.bindings[verifierRef] = {
+    runnerType: 'opencode',
+    originVendor: 'openai',
+    modelFamily: 'gpt',
+    originAssurance: 'approved-route',
+  };
+  assert.throws(() => checkQuorumDiversity(badCfg2), /质疑席与核验席/);
+
+  // 反例 3：未知来源 originAssurance !== 'approved-route'
+  const badCfg3 = defaultsV2();
+  badCfg3.bindings[skepticRef].originAssurance = 'unknown';
+  assert.throws(() => checkQuorumDiversity(badCfg3), /未经审核的未知来源/);
+
+  // 反例 4：总厂商或总家族不足 2 家
+  const badCfg4 = defaultsV2();
+  const advisorRef = badCfg4.council.seats.find((s) => s.id === 'advisor').bindingRef;
+  badCfg4.bindings[advisorRef].originVendor = 'anthropic';
+  badCfg4.bindings[advisorRef].modelFamily = 'claude';
+  badCfg4.bindings[skepticRef].originVendor = 'anthropic';
+  badCfg4.bindings[skepticRef].modelFamily = 'claude';
+  badCfg4.bindings[verifierRef].originVendor = 'anthropic';
+  badCfg4.bindings[verifierRef].modelFamily = 'claude';
+  assert.throws(() => checkQuorumDiversity(badCfg4), /至少包含 2 家独立厂商/);
+});
+
+test('v2 CAS 校验租约过期重领与 attempts 耗尽', () => {
+  const { db, models } = fixture();
+  try {
+    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol: 2 } }));
+    models.save({ protocol: 2, revision: models.info().changeId }, 'admin', { reset: true });
+
+    // 第一次领取
+    const job1 = models.claim({ protocol: 2 });
+    assert.ok(job1);
+    assert.equal(job1.generation, 1);
+    let state = models.info();
+    assert.equal(state.pending.status, 'validating');
+    assert.equal(state.pending.attempts, 1);
+
+    // 租约未到期时不能再次领取
+    assert.equal(models.claim({ protocol: 2 }), null);
+
+    // 模拟租约过期
+    let rawState = JSON.parse(db.getMeta('discussion_execution_settings_v2'));
+    rawState.pending.lease.until = '2020-01-01T00:00:00Z';
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify(rawState));
+
+    // 第二次领取 (重领)
+    const job2 = models.claim({ protocol: 2 });
+    assert.ok(job2);
+    assert.equal(job2.generation, 2);
+    state = models.info();
+    assert.equal(state.pending.attempts, 2);
+
+    // 模拟第二次租约过期
+    rawState = JSON.parse(db.getMeta('discussion_execution_settings_v2'));
+    rawState.pending.lease.until = '2020-01-01T00:00:00Z';
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify(rawState));
+
+    // 第三次领取
+    const job3 = models.claim({ protocol: 2 });
+    assert.ok(job3);
+    assert.equal(job3.generation, 3);
+    state = models.info();
+    assert.equal(state.pending.attempts, 3);
+
+    // 模拟第三次租约过期并再次领取 -> attempts 耗尽，转为 failed
+    rawState = JSON.parse(db.getMeta('discussion_execution_settings_v2'));
+    rawState.pending.lease.until = '2020-01-01T00:00:00Z';
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify(rawState));
+
+    const job4 = models.claim({ protocol: 2 });
+    assert.equal(job4, null);
+    state = models.info();
+    assert.equal(state.pending.status, 'failed');
+    assert.equal(state.pending.results[0].reason, 'validation-attempts-exhausted');
+  } finally { db.close(); }
+});
+
+test('v2 快照隔离 isolateV2Snapshots() 回退保全', () => {
+  const { db, models } = fixture();
+  try {
+    const t1 = topic(db, 't-v1');
+    const t2 = topic(db, 't-v2');
+
+    // 插入一个 v1 快照
+    db.run(`INSERT INTO topic_model_configs (topic_id, public_id, snapshot)
+      VALUES (:tid, :pid, :snap)`, { tid: t1.id, pid: t1.public_id, snap: JSON.stringify({ protocol: 1, id: 'v1-config', rows: [] }) });
+
+    // 插入一个 v2 快照
+    const v2Cfg = defaultsV2();
+    db.run(`INSERT INTO topic_model_configs (topic_id, public_id, snapshot)
+      VALUES (:tid, :pid, :snap)`, { tid: t2.id, pid: t2.public_id, snap: JSON.stringify(v2Cfg) });
+
+    assert.equal(db.all('SELECT * FROM topic_model_configs').length, 2);
+
+    // 执行快照隔离
+    const isolated = models.isolateV2Snapshots();
+    assert.equal(isolated.length, 1);
+    assert.equal(isolated[0].public_id, 't-v2');
+
+    // 主表只剩下 v1 快照
+    const remaining = db.all('SELECT * FROM topic_model_configs');
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].public_id, 't-v1');
+
+    // meta 中成功记录了备份
+    const backup = JSON.parse(db.getMeta('v2_snapshots_backup'));
+    assert.equal(backup.length, 1);
+    assert.equal(backup[0].public_id, 't-v2');
+
+    // 再次产生新的 v2 议题并再次隔离，验证不会覆盖旧备份
+    const t3 = topic(db, 't-v2-second');
+    db.run(`INSERT INTO topic_model_configs (topic_id, public_id, snapshot)
+      VALUES (:tid, :pid, :snap)`, { tid: t3.id, pid: t3.public_id, snap: JSON.stringify(v2Cfg) });
+    const isolated2 = models.isolateV2Snapshots();
+    assert.equal(isolated2.length, 1);
+    const mergedBackup = JSON.parse(db.getMeta('v2_snapshots_backup'));
+    assert.equal(mergedBackup.length, 2);
+    assert.deepEqual(mergedBackup.map((x) => x.public_id).sort(), ['t-v2', 't-v2-second']);
+  } finally { db.close(); }
+});
+
+test('v2 模型 ID 支持命名空间斜杠与大小写，并严格限制 host/final-review 执行器类型', () => {
+  const { db, models, online } = fixture();
+  try {
+    online(2);
+    const form = {
+      protocol: 2,
+      revision: models.info().changeId,
+      host_runner: 'claude',
+      host_model: 'claude-opus-5-5',
+      'primary-chair_runner': 'claude',
+      'primary-chair_model': 'claude-sonnet-5-5',
+      'primary-chair_effort': 'high',
+      skeptic_runner: 'codex',
+      skeptic_model: 'gpt-6.1-sol',
+      skeptic_effort: 'high',
+      advisor_runner: 'opencode',
+      advisor_model: 'google/gemini-2.5-Pro',
+      advisor_effort: 'medium',
+      advisor_upstream: 'google',
+      verifier_runner: 'claude',
+      verifier_model: 'claude-opus-5-5',
+      verifier_effort: 'high',
+      'secondary-chair_runner': 'claude',
+      'secondary-chair_model': 'claude-haiku-5-5',
+      'secondary-chair_effort': 'medium',
+      'final-review_runner': 'codex',
+      'final-review_model': 'gpt-6.1-sol',
+      'final-review_effort': 'high',
+    };
+
+    // 保存成功
+    const saved = models.save(form, 'admin');
+    const advisorRef = saved.council.seats.find((s) => s.id === 'advisor').bindingRef;
+    assert.equal(saved.bindings[advisorRef].modelId, 'google/gemini-2.5-Pro');
+
+    // cleanModelInventory 也不会误过滤带斜杠与大小写的模型
+    const inv = cleanModelInventory({
+      providers: {
+        opencode: {
+          status: 'ok',
+          catalogScope: 'client',
+          models: [
+            { id: 'google/gemini-2.5-Pro', name: 'Gemini 2.5 Pro' },
+            { id: 'deepseek/deepseek-chat', name: 'DeepSeek Chat' },
+          ],
+        },
+      },
+    });
+    assert.equal(inv.providers.opencode.models.length, 2);
+    assert.equal(inv.providers.opencode.models[0].id, 'google/gemini-2.5-Pro');
+
+    // 反例：host 尝试设为非 claude
+    assert.throws(() => models.save({ ...form, host_runner: 'opencode', revision: models.info().changeId }, 'admin'), /主主持（宿主）仅支持 Claude 执行器/);
+
+    // 反例：finalReview 尝试设为非 codex
+    assert.throws(() => models.save({ ...form, 'final-review_runner': 'claude', revision: models.info().changeId }, 'admin'), /独立终审仅支持 Codex 执行器/);
+
+    // 反例：finalReview 设为带斜杠的模型 ID
+    assert.throws(() => models.save({ ...form, 'final-review_model': 'openai/gpt-6.1-sol', revision: models.info().changeId }, 'admin'), /独立终审的 Codex 模型 ID 格式无效/);
+
+    // 反例：finalReview 思考强度设为空或 null
+    assert.throws(() => models.save({ ...form, 'final-review_effort': '', revision: models.info().changeId }, 'admin'), /独立终审必须配置有效的思考强度/);
+    assert.throws(() => models.save({ ...form, 'final-review_effort': 'null', revision: models.info().changeId }, 'admin'), /独立终审必须配置有效的思考强度/);
+  } finally { db.close(); }
+});
+
+test('来源守卫：拆解命名空间防绕过，未知 gateway 拒绝投票准入', () => {
+  const { db, models, online } = fixture();
+  try {
+    online(2);
+    // 1. inferOrigin 命名空间拆解测试
+    const ocOpenAI = inferOrigin('opencode', 'openai/gpt-6.1-sol', null);
+    assert.equal(ocOpenAI.vendor, 'openai');
+    assert.equal(ocOpenAI.family, 'gpt');
+    assert.equal(ocOpenAI.assurance, 'approved-route');
+
+    const agyClaude = inferOrigin('agy', 'anthropic/claude-opus-5-5', null);
+    assert.equal(agyClaude.vendor, 'anthropic');
+    assert.equal(agyClaude.family, 'claude');
+    assert.equal(agyClaude.assurance, 'approved-route');
+
+    const unknownGateway = inferOrigin('opencode', 'mygateway/model-x', null);
+    assert.equal(unknownGateway.vendor, 'unknown');
+    assert.equal(unknownGateway.assurance, 'unknown');
+
+    const proxyGateway = inferOrigin('opencode', 'openai/gpt-6.1-sol', 'unreviewed-openai-proxy');
+    assert.equal(proxyGateway.vendor, 'unknown', '包含厂商子串的未知 gateway 必须判为 unknown');
+    assert.equal(proxyGateway.assurance, 'unknown');
+
+    const bareGpt = inferOrigin('opencode', 'gpt-6.1-sol', null);
+    assert.equal(bareGpt.vendor, 'unknown', '缺少 upstream 且无命名空间的 OpenCode 模型必须判为 unknown');
+    assert.equal(bareGpt.assurance, 'unknown');
+
+    // 2. 真实 save() 防同厂商绕过复现：质疑席 codex/gpt-6.1-sol，核验席 opencode、modelId=openai/gpt-6.1-sol、未填 upstream
+    const bypassForm = {
+      protocol: 2,
+      revision: models.info().changeId,
+      host_runner: 'claude',
+      host_model: 'claude-opus-5-5',
+      'primary-chair_runner': 'claude',
+      'primary-chair_model': 'claude-sonnet-5-5',
+      'primary-chair_effort': 'high',
+      skeptic_runner: 'codex',
+      skeptic_model: 'gpt-6.1-sol',
+      skeptic_effort: 'high',
+      advisor_runner: 'agy',
+      advisor_model: 'gemini-3.8-flash-high',
+      advisor_effort: 'high',
+      verifier_runner: 'opencode',
+      verifier_model: 'openai/gpt-6.1-sol',
+      verifier_effort: 'high',
+      // 未填 verifier_upstream，靠拆解命名空间识别同厂商同家族
+      'secondary-chair_runner': 'claude',
+      'secondary-chair_model': 'claude-haiku-5-5',
+      'secondary-chair_effort': 'medium',
+      'final-review_runner': 'codex',
+      'final-review_model': 'gpt-6.1-sol',
+      'final-review_effort': 'high',
+    };
+    assert.throws(
+      () => models.save(bypassForm, 'admin'),
+      /质疑席与核验席的厂商及模型家族必须互斥/,
+      '应当识别出同为 openai 厂商并拦截'
+    );
+
+    // 3. 未知网关尝试进入投票席位时被拦截
+    const unknownForm = {
+      ...bypassForm,
+      verifier_model: 'unknown-vendor/custom-model',
+    };
+    assert.throws(
+      () => models.save(unknownForm, 'admin'),
+      /投票席位包含未经审核的未知来源/,
+      '未知 gateway 应当被拒绝准入'
+    );
+  } finally { db.close(); }
+});
+
+test('维护模式与维护代际约束模型配置 claim 与 finish 回调', () => {
+  const { db, models, online } = fixture();
+  try {
+    online(2);
+    const form = {
+      protocol: 2,
+      revision: models.info().changeId,
+      host_runner: 'claude',
+      host_model: 'claude-sonnet-5-5',
+      'primary-chair_runner': 'claude',
+      'primary-chair_model': 'claude-sonnet-5-5',
+      'primary-chair_effort': 'high',
+      skeptic_runner: 'codex',
+      skeptic_model: 'gpt-6.1-sol',
+      skeptic_effort: 'high',
+      advisor_runner: 'agy',
+      advisor_model: 'gemini-3.8-flash-high',
+      advisor_effort: 'high',
+      verifier_runner: 'claude',
+      verifier_model: 'claude-opus-5-5',
+      verifier_effort: 'high',
+      'secondary-chair_runner': 'codex',
+      'secondary-chair_model': 'gpt-6-sol',
+      'secondary-chair_effort': 'medium',
+      'final-review_runner': 'codex',
+      'final-review_model': 'gpt-6.1-sol',
+      'final-review_effort': 'high',
+    };
+
+    models.save(form, 'admin');
+
+    // 1. maintenance 模式下 claim 返回 null
+    db.setMeta('discussion_maintenance_mode', 'maintenance');
+    assert.equal(models.claim({ protocol: 2 }), null);
+
+    // 恢复 normal 模式领取
+    db.setMeta('discussion_maintenance_mode', 'normal');
+    db.setMeta('discussion_maintenance_generation', '1');
+    const job = models.claim({ protocol: 2 });
+    assert.ok(job);
+
+    // 2. 领取后切换到 maintenance 模式，finish 被 503 拒绝
+    db.setMeta('discussion_maintenance_mode', 'maintenance');
+    assert.throws(() => models.finish({ ...job, inventory: {}, results: passed() }), /系统维护中，禁止提交模型配置校验结果/);
+
+    // 3. 代际变更后，旧代际的 finish 报 409
+    db.setMeta('discussion_maintenance_mode', 'normal');
+    db.setMeta('discussion_maintenance_generation', '2'); // 代际递增
+    assert.throws(() => models.finish({ ...job, inventory: {}, results: passed() }), /校验任务所属维护代际已过期/);
+  } finally { db.close(); }
+});
+
+test('兼容路由准入与核验席策略：跨席位路由一致性、显式模型映射、第三方核验 ordinary_required 策略', () => {
+  const { db, models, online } = fixture();
+  try {
+    online(2);
+
+    // 1. 同一运行中 Claude 席位路由必须一致：不能核验席选 deepseek-compat 而 host 留 native
+    const mixedCfg = defaultsV2();
+    mixedCfg.id = 'mixed-routes-cfg';
+    mixedCfg.configId = 'mixed-routes-cfg';
+    mixedCfg.bindings['binding-verifier'].routeId = 'route-deepseek-compat';
+    mixedCfg.bindings['binding-host'].routeId = 'native';
+    assert.throws(() => checkModelConfig(mixedCfg), /同一配置中的所有 Claude 执行器席位必须使用相同的已登记路由/);
+
+    // 2. 未登记路由拒绝准入
+    const unregCfg = defaultsV2();
+    unregCfg.id = 'unreg-route-cfg';
+    unregCfg.configId = 'unreg-route-cfg';
+    unregCfg.bindings['binding-host'].routeId = 'unregistered-gateway';
+    unregCfg.bindings['binding-primary-chair'].routeId = 'unregistered-gateway';
+    unregCfg.bindings['binding-verifier'].routeId = 'unregistered-gateway';
+    assert.throws(() => checkModelConfig(unregCfg), /未登记的 Claude 路由/);
+
+    // 3. 路由未显式映射的模型拒绝准入
+    const unmappedCfg = defaultsV2();
+    unmappedCfg.id = 'unmapped-model-cfg';
+    unmappedCfg.configId = 'unmapped-model-cfg';
+    unmappedCfg.bindings['binding-host'].routeId = 'route-deepseek-compat';
+    unmappedCfg.bindings['binding-primary-chair'].routeId = 'route-deepseek-compat';
+    unmappedCfg.bindings['binding-verifier'].routeId = 'route-deepseek-compat';
+    unmappedCfg.bindings['binding-verifier'].modelId = 'claude-unmapped-custom-model';
+    assert.throws(() => checkModelConfig(unmappedCfg), /未包含模型 claude-unmapped-custom-model 的显式映射/);
+
+    // 4. 正确配置 DeepSeek 兼容路由：核验席实际为 deepseek 模型时派生 ordinary_required 策略
+    const compatCfg = defaultsV2();
+    compatCfg.id = 'compat-deepseek-cfg';
+    compatCfg.configId = 'compat-deepseek-cfg';
+    for (const bKey of ['binding-host', 'binding-primary-chair', 'binding-verifier']) {
+      compatCfg.bindings[bKey].routeId = 'route-deepseek-compat';
+    }
+    const validated = checkModelConfig(compatCfg);
+    assert.equal(validated.bindings['binding-verifier'].originVendor, 'deepseek');
+    assert.equal(validated.bindings['binding-verifier'].modelFamily, 'deepseek');
+    assert.equal(validated.bindings['binding-verifier'].canonicalOriginKey, 'deepseek:deepseek');
+    assert.equal(validated.bindings['binding-verifier'].votingPolicy, 'ordinary_required');
+    const verifierSeat = validated.council.seats.find((s) => s.id === 'verifier');
+    assert.equal(verifierSeat.votingPolicy, 'ordinary_required');
+    assert.equal(verifierSeat.canonicalOriginKey, 'deepseek:deepseek');
+
+    // 5. 原生模式下核验席为 strong 策略
+    const nativeCfg = defaultsV2();
+    const validatedNative = checkModelConfig(nativeCfg);
+    assert.equal(validatedNative.bindings['binding-verifier'].votingPolicy, 'strong');
+    const nativeVerifierSeat = validatedNative.council.seats.find((s) => s.id === 'verifier');
+    assert.equal(nativeVerifierSeat.votingPolicy, 'strong');
+
+    // 6. config.routes 投影若与权威注册表（版本、端点或模型映射）不一致则拒绝准入
+    const staleRouteCfg = defaultsV2();
+    staleRouteCfg.id = 'stale-route-cfg';
+    staleRouteCfg.configId = 'stale-route-cfg';
+    const dsRoute = staleRouteCfg.routes.find((r) => r.id === 'route-deepseek-compat');
+    dsRoute.version = '999';
+    assert.throws(() => checkModelConfig(staleRouteCfg), /与权威路由注册表不一致/);
+
+    // 7. 未在权威注册表登记的未知 routeId 直接注入 config.routes 时必须拒绝，禁止自动 append 绕过
+    const evilRouteCfg = defaultsV2();
+    evilRouteCfg.id = 'evil-route-cfg';
+    evilRouteCfg.configId = 'evil-route-cfg';
+    evilRouteCfg.routes.push({
+      id: 'route-evil',
+      version: '1',
+      endpoint: 'https://evil.example.com/anthropic',
+      originVendor: 'deepseek',
+      modelFamily: 'deepseek',
+      originAssurance: 'approved-route',
+      models: { 'claude-opus-5-5': { upstreamModel: 'deepseek-reasoner' } },
+    });
+    assert.throws(() => checkModelConfig(evilRouteCfg), /不在权威路由注册表中/);
+
+    // 8. 投票席位在配置对象中伪造 originVendor / modelFamily（如全为 opencode openai/gpt-6.1-sol 却伪称 v1:f1, v2:f2, v3:f3）必须被拒绝
+    const forgedOriginCfg = defaultsV2();
+    forgedOriginCfg.id = 'forged-origin-cfg';
+    forgedOriginCfg.configId = 'forged-origin-cfg';
+    forgedOriginCfg.bindings['binding-skeptic'] = {
+      ...forgedOriginCfg.bindings['binding-skeptic'],
+      runnerType: 'opencode',
+      modelId: 'openai/gpt-6.1-sol',
+      upstreamProviderId: 'openai',
+      originVendor: 'v1',
+      modelFamily: 'f1',
+    };
+    assert.throws(() => checkModelConfig(forgedOriginCfg), /声明的来源 \(v1:f1\) 与模型推断结果 \(openai:gpt\) 不一致/);
+
+    // 9. Claude 席位伪造 originVendor / modelFamily 同样必须被拒绝
+    const forgedClaudeCfg = defaultsV2();
+    forgedClaudeCfg.id = 'forged-claude-cfg';
+    forgedClaudeCfg.configId = 'forged-claude-cfg';
+    forgedClaudeCfg.bindings['binding-verifier'].originVendor = 'forged-vendor';
+    forgedClaudeCfg.bindings['binding-verifier'].modelFamily = 'forged-family';
+    assert.throws(() => checkModelConfig(forgedClaudeCfg), /声明的来源 \(forged-vendor:forged-family\) 与路由权威定义 \(anthropic:claude\) 不一致/);
+  } finally { db.close(); }
+});
+
+test('validateCompatibleRoutes 路由格式与端点合规性校验', () => {
+  assert.deepEqual(validateCompatibleRoutes([]), []);
+  assert.throws(() => validateCompatibleRoutes('not-an-array'), /兼容路由配置必须为数组/);
+  assert.throws(() => validateCompatibleRoutes([{ id: 'bad route name', endpoint: 'https://api.example.com' }]), /兼容路由 ID 格式无效/);
+  assert.throws(() => validateCompatibleRoutes([{ id: 'dup', endpoint: 'https://a.com' }, { id: 'dup', endpoint: 'https://b.com' }]), /兼容路由 ID 重复/);
+  assert.throws(() => validateCompatibleRoutes([{ id: 'no-ep' }]), /缺少端点 endpoint/);
+  assert.throws(() => validateCompatibleRoutes([{ id: 'r1', endpoint: 'ftp://bad' }]), /端点协议必须为 https 或本地 http/);
+  assert.throws(() => validateCompatibleRoutes([{ id: 'r1', endpoint: 'http://remote.example.com' }]), /仅支持本地回环使用 http 端点/);
+
+  // 本地回环 http 允许
+  const loopback = validateCompatibleRoutes([{ id: 'loopback', endpoint: 'http://127.0.0.1:8080/v1' }]);
+  assert.equal(loopback[0].id, 'loopback');
+  assert.equal(loopback[0].endpoint, 'http://127.0.0.1:8080/v1');
+
+  // HTTPS 允许且元数据脱敏
+  const sanitized = validateCompatibleRoutes([{
+    id: 'deepseek-gw',
+    version: '2',
+    name: 'DeepSeek Gateway',
+    endpoint: 'https://api.deepseek.com/v1',
+    secret: 'sk-super-secret-key-12345',
+    apiKey: 'sk-super-secret-key-12345',
+    models: {
+      'claude-sonnet-5-5': { upstreamModel: 'deepseek-chat', originVendor: 'deepseek', modelFamily: 'deepseek' },
+    },
+  }]);
+  assert.equal(sanitized[0].id, 'deepseek-gw');
+  assert.equal(sanitized[0].endpoint, 'https://api.deepseek.com/v1');
+  assert.equal(sanitized[0].secret, undefined, '密钥字段不得持久化在脱敏元数据中');
+  assert.equal(sanitized[0].apiKey, undefined, '密钥字段不得持久化在脱敏元数据中');
+  assert.equal(sanitized[0].models['claude-sonnet-5-5'].upstreamModel, 'deepseek-chat');
+});
+
+test('verifyCandidate 严格检查兼容路由 probe 探针资格，禁止 listed 短路放行', () => {
+  const compatBinding = { runnerType: 'claude', routeId: 'route-deepseek-compat' };
+  const nativeBinding = { runnerType: 'claude', routeId: 'native' };
+  const codexBinding = { runnerType: 'codex', routeId: null };
+
+  // 1. 兼容路由：若 method 为 list，即使 status 为 passed 也必须被拒绝并提示 compat-route-requires-probe
+  const listPassed = { status: 'passed', method: 'list', reason: 'ok' };
+  const verifyList = verifyCandidate(listPassed, compatBinding);
+  assert.equal(verifyList.ok, false);
+  assert.equal(verifyList.reason, 'compat-route-requires-probe');
+
+  // 2. 兼容路由：若 method 为 probe 且 status 为 passed 则通过
+  const probePassed = { status: 'passed', method: 'probe', reason: 'ok' };
+  assert.equal(verifyCandidate(probePassed, compatBinding).ok, true);
+
+  // 3. 兼容路由：若 probe 失败则返回失败
+  const probeFailed = { status: 'failed', method: 'probe', reason: 'quota' };
+  assert.equal(verifyCandidate(probeFailed, compatBinding).ok, false);
+
+  // 4. 原生路由与非 Claude 席位：listed 正常放行
+  assert.equal(verifyCandidate(listPassed, nativeBinding).ok, true);
+  assert.equal(verifyCandidate(listPassed, codexBinding).ok, true);
+});
+
+test('save() 拒绝内联路由与长期密钥，只接受权威登记路由', () => {
+  const { db, models } = fixture();
+  try {
+    const customRoute = {
+      id: 'route-test-persist',
+      version: '1',
+      name: '测试兼容网关',
+      endpoint: 'https://gateway.example.com/anthropic',
+      secret: 'sk-test-secret',
+      models: {
+        'claude-sonnet-5-5': { upstreamModel: 'deepseek-chat', originVendor: 'deepseek', modelFamily: 'deepseek' },
+        'claude-opus-5-5': { upstreamModel: 'deepseek-reasoner', originVendor: 'deepseek', modelFamily: 'deepseek' },
+      },
+    };
+    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol: 2 } }));
+    assert.throws(() => models.save({
+      protocol: 2,
+      revision: models.info().changeId,
+      routes: [customRoute],
+      routeId: 'route-test-persist',
+    }, 'admin'), /未登记的 Claude 路由/);
   } finally { db.close(); }
 });

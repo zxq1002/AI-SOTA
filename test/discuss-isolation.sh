@@ -9,7 +9,7 @@ set -euo pipefail
 [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ] || { echo '需要以 cgroup v2 挂载 /sys/fs/cgroup' >&2; exit 1; }
 DELEGATED=/sys/fs/cgroup/ai-sota-isolation
 mkdir -p /fixture/stage /fixture/site /fixture/discussion /usr/local/bin "$DELEGATED"
-cp /repo/discuss/worker.py /repo/deploy/agent-launch.sh /fixture/stage/
+cp /repo/discuss/worker.py /repo/discuss/claude-routes.default.json /repo/deploy/agent-launch.sh /fixture/stage/
 printf 'DISCUSS_WORKER_TOKEN=FAKE-TOKEN-isolation-test\n' > /fixture/site/.env
 printf '# 假讨论规约\n' > /fixture/discussion/CLAUDE.md
 printf 'root-owned\n' > /fixture/root-owned.txt

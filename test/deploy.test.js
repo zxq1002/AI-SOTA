@@ -236,7 +236,7 @@ test('deploy.sh 中的 get_db_schema_version 能正确从真实数据库读取 s
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const db = openDb(dbFile);
-  assert.equal(db.getMeta('schema_version'), '20');
+  assert.equal(db.getMeta('schema_version'), '21');
   db.close();
 
   const src = readFileSync('deploy/deploy.sh', 'utf8');
@@ -247,7 +247,7 @@ test('deploy.sh 中的 get_db_schema_version 能正确从真实数据库读取 s
 
   const r = spawnSync(process.execPath, ['-e', nodeScript], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '20');
+  assert.equal(r.stdout.trim(), '21');
 });
 
 test('cmd_rollback 在版本无法确认时主动停止回滚', () => {

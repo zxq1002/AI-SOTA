@@ -13,9 +13,11 @@ import tempfile
 import time
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+RUNNER_TYPES = ('claude', 'codex', 'agy', 'opencode')
+ROLES_V2 = ('host', 'primary-chair', 'skeptic', 'advisor', 'verifier', 'secondary-chair', 'final-review')
 PROVIDERS = {'skeptic': 'codex', 'advisor': 'agy', 'verifier': 'claude',
              'secondary-chair': 'codex', 'final-review': 'codex'}
-MODEL_RE = re.compile(r'[a-z0-9][a-z0-9._-]{0,79}\Z')
+MODEL_RE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._/-]{0,79}\Z')
 LIMIT = 1024 * 1024
 
 
@@ -24,9 +26,9 @@ class QueryFailed(Exception):
 
 
 class Channel:
-    def __init__(self, args, cwd, timeout=35):
+    def __init__(self, args, cwd, timeout=35, env=None):
         self.proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, start_new_session=True)
+                                     stderr=subprocess.DEVNULL, start_new_session=True, env=env)
         self.deadline = time.monotonic() + timeout
         self.buffer = b''
         self.size = 0
@@ -83,8 +85,8 @@ class Channel:
                 f.close()
 
 
-def command(args, cwd, timeout=35):
-    channel = Channel(args, cwd, timeout)
+def command(args, cwd, timeout=35, env=None):
+    channel = Channel(args, cwd, timeout, env=env)
     try:
         channel.proc.stdin.close()
         data = b''
@@ -205,9 +207,53 @@ def agy_info(cwd):
             'catalogScope': 'client', 'models': models}
 
 
+def opencode_info(cwd):
+    try:
+        vcode, vraw = command(['opencode', '--version'], cwd, timeout=5)
+        if vcode != 0:
+            return {'status': 'unknown', 'catalogScope': 'unknown', 'models': []}
+        # 核验已支持的 CLI 版本（v1.x 与 v2.x）
+        m = re.search(r"(\d+)\.(\d+)(?:\.\d+)?", vraw)
+        if not m or int(m.group(1)) not in (1, 2):
+            return {'status': 'unknown', 'catalogScope': 'unknown', 'models': [], 'error': f'不支持的 OpenCode CLI 版本：{vraw.strip()}'}
+        major = int(m.group(1))
+
+        # v2.x 目录命令为 opencode models（无 --format），输出逐行 provider/model 文本；v1.x 尝试 json
+        cmd = ['opencode', 'models'] if major >= 2 else ['opencode', 'models', '--format', 'json']
+        code, raw = command(cmd, cwd, timeout=10)
+        if code != 0 and major == 1:
+            code, raw = command(['opencode', 'models'], cwd, timeout=10)
+        if code == 0:
+            models = []
+            trimmed = raw.strip()
+            if trimmed.startswith('{') or trimmed.startswith('['):
+                try:
+                    parsed = json.loads(trimmed)
+                    items = parsed if isinstance(parsed, list) else parsed.get('models', [])
+                    for item in items:
+                        if isinstance(item, dict):
+                            mid = item.get('id') or item.get('name')
+                            if model_id(mid):
+                                efforts = [e for e in item.get('variants', item.get('efforts', [])) if e in EFFORTS]
+                                models.append({'id': mid, 'name': clean(item.get('name') or mid), 'efforts': efforts})
+                except ValueError:
+                    pass
+            if not models:
+                # 逐行文本格式解析（真实 CLI v2 接口）
+                for line in raw.splitlines():
+                    mid = line.strip()
+                    if mid and not mid.startswith('#') and model_id(mid):
+                        models.append({'id': mid, 'name': clean(mid), 'efforts': []})
+            return {'status': 'ok', 'account': '', 'auth': '', 'plan': '', 'catalogScope': 'client', 'models': models}
+    except (OSError, ValueError, QueryFailed, subprocess.SubprocessError):
+        pass
+    return {'status': 'unknown', 'catalogScope': 'unknown', 'models': []}
+
+
 def inventory(cwd):
     providers = {}
-    for provider, read in [('claude', claude_info), ('codex', codex_info), ('agy', agy_info)]:
+    readers = [('claude', claude_info), ('codex', codex_info), ('agy', agy_info), ('opencode', opencode_info)]
+    for provider, read in readers:
         try:
             providers[provider] = read(cwd)
         except (OSError, ValueError, TypeError, KeyError, QueryFailed, subprocess.SubprocessError):
@@ -215,25 +261,175 @@ def inventory(cwd):
     return {'providers': providers}
 
 
-def probe(provider, model, effort, cwd):
+def load_route_secret(credential_ref, route_id=""):
+    """从 0600 凭据文件、CREDENTIALS_DIRECTORY 或 ROUTE_SECRET_<REF> 环境变量读取路由长期凭据。"""
+    refs = [r for r in (credential_ref, route_id) if r]
+    if not refs:
+        return ""
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if cred_dir:
+        for r in refs:
+            f = Path(cred_dir) / r
+            if f.is_file():
+                return f.read_text(encoding="utf-8").strip()
+    for env_name in ("CLAUDE_ROUTES_SECRETS_FILE", "WORKER_ROUTE_CREDENTIALS_FILE"):
+        secret_file = os.environ.get(env_name, "/etc/ai-sota-routes.secrets.json" if env_name == "CLAUDE_ROUTES_SECRETS_FILE" else "")
+        if not secret_file:
+            continue
+        sp = Path(secret_file)
+        if sp.is_file():
+            try:
+                st = sp.stat()
+                if st.st_uid == os.geteuid() and (st.st_mode & 0o077 == 0):
+                    secrets_data = json.loads(sp.read_text(encoding="utf-8"))
+                    if isinstance(secrets_data, dict):
+                        for r in refs:
+                            if r in secrets_data:
+                                val = secrets_data[r]
+                                if isinstance(val, dict):
+                                    s = val.get("secret") or val.get("apiKey") or ""
+                                    if s:
+                                        return str(s).strip()
+                                elif val:
+                                    return str(val).strip()
+            except Exception:
+                pass
+    for r in refs:
+        env_key = f"ROUTE_SECRET_{re.sub(r'[^A-Za-z0-9_]', '_', r.upper())}"
+        if os.environ.get(env_key):
+            return os.environ[env_key].strip()
+    if "cred-anthropic-direct" in refs and os.environ.get("ANTHROPIC_API_KEY"):
+        return os.environ["ANTHROPIC_API_KEY"].strip()
+    return ""
+
+
+_ACTIVE_PROBE_CONTEXT = {"probe_proxy": None, "extra_routes": None}
+
+
+def load_route_credentials(route_id=None, extra_routes=None):
+    """读取受控路由配置及长期凭据：优先读取 WORKER_ROUTE_CREDENTIALS_FILE / CLAUDE_ROUTES_FILE 与系统/默认路径，并补齐密钥。"""
+    candidates = []
+    for env_var in ("WORKER_ROUTE_CREDENTIALS_FILE", "CLAUDE_ROUTES_FILE"):
+        val = os.environ.get(env_var)
+        if val and os.path.isfile(val):
+            candidates.append(Path(val))
+    candidates.extend([
+        Path("/etc/ai-sota-routes.json"),
+        Path(__file__).resolve().parent / "claude-routes.default.json",
+    ])
+    routes = []
+    extra_list = extra_routes if isinstance(extra_routes, list) else (_ACTIVE_PROBE_CONTEXT.get("extra_routes") or [])
+    for r in extra_list:
+        if isinstance(r, dict) and r.get("id") and not any(x.get("id") == r.get("id") for x in routes):
+            item = dict(r)
+            if not item.get("secret") and not item.get("apiKey"):
+                sec = load_route_secret(item.get("credentialRef", ""), item.get("id", ""))
+                if sec:
+                    item["secret"] = sec
+            routes.append(item)
+    for p in candidates:
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                r_list = data.get("routes", []) if isinstance(data, dict) else data if isinstance(data, list) else []
+                for r in r_list:
+                    if isinstance(r, dict) and r.get("id") and not any(x.get("id") == r.get("id") for x in routes):
+                        item = dict(r)
+                        if not item.get("secret") and not item.get("apiKey"):
+                            sec = load_route_secret(item.get("credentialRef", ""), item.get("id", ""))
+                            if sec:
+                                item["secret"] = sec
+                        routes.append(item)
+            except Exception:
+                pass
+    if route_id:
+        return next((r for r in routes if r.get("id") == route_id), None)
+    return routes
+
+
+def probe(provider, model, effort, cwd, upstream_provider=None, route_id=None, probe_proxy=None, extra_routes=None):
     prompt = 'Reply with exactly MODEL_OK. Do not use tools or read or write files.'
+    probe_env = None
     if provider == 'claude':
-        args = ['claude', '--safe-mode', '--print', prompt, '--model', model, '--effort', effort,
-                '--tools', '', '--output-format', 'json', '--no-session-persistence']
+        target_model = model
+        if route_id and route_id not in ('native', 'route-anthropic-native'):
+            eff_proxy = probe_proxy if isinstance(probe_proxy, dict) else _ACTIVE_PROBE_CONTEXT.get("probe_proxy")
+            proxy_base = eff_proxy.get("baseUrl") if isinstance(eff_proxy, dict) else None
+            proxy_tokens = (eff_proxy.get("routeTokens") or eff_proxy.get("tokens")) if isinstance(eff_proxy, dict) else None
+            proxy_token = proxy_tokens.get(route_id) if isinstance(proxy_tokens, dict) else None
+            if proxy_base and proxy_token:
+                probe_env = os.environ.copy()
+                probe_env["ANTHROPIC_BASE_URL"] = str(proxy_base).strip()
+                probe_env["ANTHROPIC_API_KEY"] = str(proxy_token).strip()
+            else:
+                route = load_route_credentials(route_id, extra_routes=extra_routes)
+                if not route or not route.get("endpoint"):
+                    return {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'}
+                api_key = route.get("secret") or route.get("apiKey") or load_route_secret(route.get("credentialRef", ""), route.get("id", ""))
+                if not api_key:
+                    return {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'}
+                probe_env = os.environ.copy()
+                probe_env["ANTHROPIC_BASE_URL"] = route["endpoint"]
+                probe_env["ANTHROPIC_API_KEY"] = api_key
+                models_map = route.get("models") or {}
+                if model in models_map and isinstance(models_map[model], dict):
+                    target_model = models_map[model].get("upstreamModel") or model
+        args = ['claude', '--safe-mode', '--print', prompt, '--model', target_model]
+        if effort:
+            args.extend(['--effort', effort])
+        args.extend(['--tools', '', '--output-format', 'json', '--no-session-persistence'])
     elif provider == 'codex':
         args = ['codex', 'exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '--json',
-                '--model', model, '-c', 'model_reasoning_effort="' + effort + '"', '-c', 'web_search="disabled"', prompt]
-    else:
+                '--model', model]
+        if effort:
+            args.extend(['-c', f'model_reasoning_effort="{effort}"'])
+        args.extend(['-c', 'web_search="disabled"', prompt])
+    elif provider == 'agy':
         args = ['agy', '--sandbox', '--mode', 'plan', '--disable-slash-commands', '--print-timeout', '60s',
-                '--model', model, '--effort', effort, '--output-format', 'json', '--print', prompt]
+                '--model', model]
+        if effort:
+            args.extend(['--effort', effort])
+        args.extend(['--output-format', 'json', '--print', prompt])
+    elif provider == 'opencode':
+        if upstream_provider and not model.startswith(f"{upstream_provider}/"):
+            model_spec = f"{upstream_provider}/{model}"
+        else:
+            model_spec = model
+
+        # 检查 OpenCode 主版本（支持 v1 与 v2 分支）：
+        # v1 语法：opencode run --format json --variant <effort> --model <spec> <prompt>
+        # v2 语法：opencode run --format json --model <spec>#<effort> <prompt>
+        major = 2
+        try:
+            vcode, vraw = command(['opencode', '--version'], cwd, timeout=5)
+            if vcode == 0:
+                m = re.search(r"(\d+)\.(\d+)(?:\.\d+)?", vraw)
+                if m:
+                    major = int(m.group(1))
+        except Exception:
+            pass
+
+        args = ['opencode', 'run', '--format', 'json']
+        if major == 1:
+            if effort:
+                args.extend(['--variant', effort])
+            args.extend(['--model', model_spec, prompt])
+        else:
+            if effort:
+                model_spec = f"{model_spec}#{effort}"
+            args.extend(['--model', model_spec, prompt])
+    else:
+        return {'status': 'failed', 'method': 'probe', 'reason': 'unavailable'}
+
     try:
-        code, output = command(args, cwd, timeout=75)
+        code, output = command(args, cwd, timeout=75, env=probe_env)
     except QueryFailed as e:
         return {'status': 'unknown', 'method': 'probe', 'reason': str(e)}
     except (OSError, subprocess.SubprocessError):
         return {'status': 'unknown', 'method': 'probe', 'reason': 'unavailable'}
     if code:
         return {'status': 'failed', 'method': 'probe', 'reason': 'unavailable'}
+
     # 只认可模型正文，不把日志、回显提示词或工具输出中的 MODEL_OK 当作成功。
     messages = []
     for line in output.splitlines():
@@ -251,46 +447,146 @@ def probe(provider, model, effort, cwd):
             item = event.get('item') or {}
             if item.get('type') == 'agent_message':
                 messages.append(item.get('text'))
-    passed = bool(messages) and isinstance(messages[-1], str) and messages[-1].strip() == 'MODEL_OK'
+        elif provider == 'opencode':
+            # 上游 v1.2.0 run.ts:455 标准文本事件：{type: "text", part: {type: "text", text: "MODEL_OK"}}
+            if event.get('type') == 'text' and isinstance(event.get('part'), dict):
+                part_text = event['part'].get('text')
+                if isinstance(part_text, str):
+                    messages.append(part_text)
+            elif event.get('type') in ('message', 'response', 'content') and isinstance(event.get('content'), str):
+                messages.append(event['content'])
+            elif event.get('type') == 'item.completed' and isinstance(event.get('item', {}).get('text'), str):
+                messages.append(event['item']['text'])
+            elif isinstance(event.get('response'), str):
+                messages.append(event['response'])
+            elif isinstance(event.get('text'), str):
+                messages.append(event['text'])
+            elif event.get('type') == 'assistant' and isinstance(event.get('message', {}).get('content'), list):
+                for part in event['message']['content']:
+                    if isinstance(part, dict) and part.get('text'):
+                        messages.append(part['text'])
+
+    passed = bool(messages) and any(isinstance(m, str) and m.strip() == 'MODEL_OK' for m in messages)
     return {'status': 'passed' if passed else 'failed', 'method': 'probe', 'reason': 'ok' if passed else 'unavailable'}
 
 
 def validate(config, info, cwd):
-    rows = config.get('rows') if isinstance(config, dict) else None
-    if not isinstance(rows, list) or len(rows) != 6 or config.get('protocol') != 1:
+    if not isinstance(config, dict):
         raise ValueError('配置结构无效')
-    if not all(isinstance(r, dict) for r in rows) or [r.get('id') for r in rows] != [
-            'primary-chair', 'skeptic', 'advisor', 'verifier', 'secondary-chair', 'final-review']:
-        raise ValueError('席位缺失或重复')
-    for row in rows[1:]:
-        if PROVIDERS.get(row.get('id')) != row.get('provider') or not model_id(row.get('model')) or row.get('effort') not in EFFORTS:
-            raise ValueError('席位或模型无效')
-    results, cache = [], {}
-    for row in rows:
-        if row.get('id') == 'primary-chair':
-            continue
-        rid, provider, model, effort = (row.get(k) for k in ('id', 'provider', 'model', 'effort'))
-        if PROVIDERS.get(rid) != provider or not model_id(model) or effort not in EFFORTS:
-            raise ValueError('席位或模型无效')
-        p = info.get('providers', {}).get(provider, {})
-        match = next((m for m in p.get('models', []) if m.get('id') == model), None)
-        if p.get('status') == 'unauthenticated':
-            result = {'status': 'failed', 'method': 'list', 'reason': 'unauthenticated'}
-        elif p.get('catalogScope') == 'account' and p.get('status') == 'ok' and not match:
-            result = {'status': 'failed', 'method': 'list', 'reason': 'not-listed'}
-        elif match and match.get('efforts') and effort not in match['efforts']:
-            result = {'status': 'failed', 'method': 'list', 'reason': 'unsupported-effort'}
-        elif match and effort in match.get('efforts', []) and p.get('status') == 'ok' and p.get('catalogScope') == 'account':
-            result = {'status': 'passed', 'method': 'list', 'reason': 'ok'}
-        else:
-            key = (provider, model, effort)
-            if key not in cache:
-                cache[key] = probe(provider, model, effort, cwd)
-            result = cache[key]
-        results.append({'id': rid, **result})
-    if {r['id'] for r in results} != set(PROVIDERS) or len(results) != len(PROVIDERS):
-        raise ValueError('席位缺失或重复')
-    return results
+
+    proto = config.get('protocol')
+    if proto == 2:
+        _ACTIVE_PROBE_CONTEXT["probe_proxy"] = config.get("_probeProxy") if isinstance(config.get("_probeProxy"), dict) else None
+        _ACTIVE_PROBE_CONTEXT["extra_routes"] = config.get("routes") if isinstance(config.get("routes"), list) else None
+        try:
+            bindings = config.get('bindings')
+            if not isinstance(bindings, dict):
+                raise ValueError('bindings 缺失或无效')
+            council = config.get('council')
+            if not isinstance(council, dict) or not isinstance(council.get('seats'), list):
+                raise ValueError('council 结构无效')
+            seats_by_id = {s.get('id'): s for s in council['seats'] if isinstance(s, dict)}
+
+            results, cache = [], {}
+            for role in ROLES_V2:
+                if role == 'host':
+                    b_ref = config.get('host', {}).get('bindingRef') if isinstance(config.get('host'), dict) else None
+                elif role == 'final-review':
+                    b_ref = config.get('finalReview', {}).get('bindingRef') if isinstance(config.get('finalReview'), dict) else None
+                else:
+                    b_ref = seats_by_id.get(role, {}).get('bindingRef')
+
+                if not b_ref or b_ref not in bindings:
+                    raise ValueError(f'角色 {role} 缺少有效绑定')
+                b = bindings[b_ref]
+                if not isinstance(b, dict):
+                    raise ValueError(f'角色 {role} 绑定内容无效')
+                runner = b.get('runnerType')
+                model = b.get('modelId')
+                effort = b.get('effort')
+                u_vals = [str(b.get(k)).strip() for k in ('upstreamProviderId', 'upstream')
+                          if b.get(k) not in (None, '') and str(b.get(k)).strip()]
+                if len(set(u_vals)) > 1:
+                    raise ValueError(f'角色 {role} 的 upstreamProviderId 与 upstream 冲突')
+                upstream = u_vals[0] if u_vals else None
+
+                if runner not in RUNNER_TYPES:
+                    raise ValueError(f'未支持的 runnerType: {runner}')
+                if not model_id(model):
+                    raise ValueError(f'模型 ID 无效: {model}')
+                if effort is not None and effort not in EFFORTS:
+                    raise ValueError(f'思考强度无效: {effort}')
+
+                p = info.get('providers', {}).get(runner, {})
+                match = next((m for m in p.get('models', []) if m.get('id') == model), None)
+                is_compat_claude = (runner == 'claude' and (
+                    (b.get('routeId') and b.get('routeId') not in ('native', 'route-anthropic-native'))
+                    or bool(os.environ.get('ANTHROPIC_BASE_URL'))
+                ))
+                if (not config.get('_seatIsolation') and role in seats_by_id and runner == 'claude'
+                        and b.get('routeId') not in (None, '', 'native', 'route-anthropic-native')):
+                    result = {'status': 'failed', 'method': 'probe', 'reason': 'seat-isolation-unavailable'}
+                elif p.get('status') == 'unauthenticated' and not is_compat_claude:
+                    result = {'status': 'failed', 'method': 'list', 'reason': 'unauthenticated'}
+                elif p.get('catalogScope') == 'account' and p.get('status') == 'ok' and not match and not is_compat_claude:
+                    result = {'status': 'failed', 'method': 'list', 'reason': 'not-listed'}
+                elif match and match.get('efforts') and effort and effort not in match['efforts']:
+                    result = {'status': 'failed', 'method': 'list', 'reason': 'unsupported-effort'}
+                elif match and (not effort or effort in match.get('efforts', [])) and p.get('status') == 'ok' and p.get('catalogScope') == 'account' and not is_compat_claude:
+                    result = {'status': 'passed', 'method': 'list', 'reason': 'ok'}
+                else:
+                    route_id = b.get('routeId') if runner == 'claude' else None
+                    key = (runner, model, effort, upstream, route_id)
+                    if key not in cache:
+                        if route_id is not None:
+                            cache[key] = probe(runner, model, effort, cwd, upstream_provider=upstream, route_id=route_id)
+                        else:
+                            cache[key] = probe(runner, model, effort, cwd, upstream_provider=upstream)
+                    result = cache[key]
+                results.append({'id': role, **result})
+            return results
+        finally:
+            _ACTIVE_PROBE_CONTEXT["probe_proxy"] = None
+            _ACTIVE_PROBE_CONTEXT["extra_routes"] = None
+
+    if proto == 1:
+        rows = config.get('rows')
+        if not isinstance(rows, list) or len(rows) != 6:
+            raise ValueError('配置结构无效')
+        if not all(isinstance(r, dict) for r in rows) or [r.get('id') for r in rows] != [
+                'primary-chair', 'skeptic', 'advisor', 'verifier', 'secondary-chair', 'final-review']:
+            raise ValueError('席位缺失或重复')
+        for row in rows[1:]:
+            if PROVIDERS.get(row.get('id')) != row.get('provider') or not model_id(row.get('model')) or row.get('effort') not in EFFORTS:
+                raise ValueError('席位或模型无效')
+        results, cache = [], {}
+        for row in rows:
+            if row.get('id') == 'primary-chair':
+                continue
+            rid, provider, model, effort = (row.get(k) for k in ('id', 'provider', 'model', 'effort'))
+            if PROVIDERS.get(rid) != provider or not model_id(model) or effort not in EFFORTS:
+                raise ValueError('席位或模型无效')
+            p = info.get('providers', {}).get(provider, {})
+            match = next((m for m in p.get('models', []) if m.get('id') == model), None)
+            if p.get('status') == 'unauthenticated':
+                result = {'status': 'failed', 'method': 'list', 'reason': 'unauthenticated'}
+            elif p.get('catalogScope') == 'account' and p.get('status') == 'ok' and not match:
+                result = {'status': 'failed', 'method': 'list', 'reason': 'not-listed'}
+            elif match and match.get('efforts') and effort not in match['efforts']:
+                result = {'status': 'failed', 'method': 'list', 'reason': 'unsupported-effort'}
+            elif match and effort in match.get('efforts', []) and p.get('status') == 'ok' and p.get('catalogScope') == 'account':
+                result = {'status': 'passed', 'method': 'list', 'reason': 'ok'}
+            else:
+                key = (provider, model, effort)
+                if key not in cache:
+                    cache[key] = probe(provider, model, effort, cwd)
+                result = cache[key]
+            results.append({'id': rid, **result})
+        if {r['id'] for r in results} != set(PROVIDERS) or len(results) != len(PROVIDERS):
+            raise ValueError('席位缺失或重复')
+        return results
+
+    raise ValueError('不支持的协议版本')
 
 
 def main():

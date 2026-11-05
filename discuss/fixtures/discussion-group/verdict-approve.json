@@ -1,5 +1,5 @@
 {
-  "commit": "a3d42a1eb1f63d852d3f000070516c44a624300d",
+  "commit": "af22559f7c1407d8434230338659a48db6250d76",
   "verdict": {
     "complete": true,
     "depth": "standard",
@@ -10,6 +10,7 @@
       "已产生 critiques 阶段产物，研讨停在独立意见阶段之后，不按意见收集采纳"
     ],
     "collected_only": false,
+    "required_delivery_met": true,
     "passable": true,
     "not_passable_reasons": [],
     "seat_verdicts": [
@@ -17,6 +18,8 @@
         "index": 0,
         "seat": "chair",
         "persona": "strategy-analyst",
+        "policy": "non_voting",
+        "canonicalOriginKey": "claude:claude-sonnet-5-5",
         "responses": "APPROVE",
         "critiques": "APPROVE",
         "final_phase": "critiques",
@@ -26,6 +29,8 @@
         "index": 1,
         "seat": "skeptic",
         "persona": "security-auditor",
+        "policy": "strong",
+        "canonicalOriginKey": "codex:gpt-6.1-sol",
         "responses": "APPROVE",
         "critiques": "APPROVE",
         "final_phase": "critiques",
@@ -35,6 +40,8 @@
         "index": 2,
         "seat": "advisor",
         "persona": "context-manager",
+        "policy": "ordinary_optional",
+        "canonicalOriginKey": "agy:gemini-3.8-flash-high",
         "responses": "APPROVE",
         "critiques": "APPROVE",
         "final_phase": "critiques",
@@ -44,6 +51,8 @@
         "index": 3,
         "seat": "verifier",
         "persona": "code-reviewer",
+        "policy": "strong",
+        "canonicalOriginKey": "claude:claude-opus-5-5",
         "responses": "APPROVE",
         "critiques": "APPROVE",
         "final_phase": "critiques",
@@ -53,6 +62,8 @@
         "index": 4,
         "seat": "chair",
         "persona": "research-synthesizer",
+        "policy": "non_voting",
+        "canonicalOriginKey": "codex:gpt-6-sol",
         "responses": "APPROVE",
         "critiques": "APPROVE",
         "final_phase": "critiques",
@@ -61,6 +72,55 @@
     ],
     "strong_objections": [],
     "strong_unparsed": [],
+    "ordinary_objections": [],
+    "seat_origin_proofs": [
+      {
+        "seatId": "primary-chair",
+        "seat": "chair",
+        "persona": "strategy-analyst",
+        "expectedOrigin": "claude:claude-sonnet-5-5",
+        "actualModel": "claude-sonnet-5-5",
+        "requestCorrelationIds": [],
+        "verified": true
+      },
+      {
+        "seatId": "skeptic",
+        "seat": "skeptic",
+        "persona": "security-auditor",
+        "expectedOrigin": "codex:gpt-6.1-sol",
+        "actualModel": "gpt-6.1-sol",
+        "requestCorrelationIds": [],
+        "verified": true
+      },
+      {
+        "seatId": "advisor",
+        "seat": "advisor",
+        "persona": "context-manager",
+        "expectedOrigin": "agy:gemini-3.8-flash-high",
+        "actualModel": "gemini-3.8-flash-high",
+        "requestCorrelationIds": [],
+        "verified": true
+      },
+      {
+        "seatId": "verifier",
+        "seat": "verifier",
+        "persona": "code-reviewer",
+        "expectedOrigin": "claude:claude-opus-5-5",
+        "actualModel": "claude-opus-5-5",
+        "requestCorrelationIds": [],
+        "verified": true
+      },
+      {
+        "seatId": "secondary-chair",
+        "seat": "chair",
+        "persona": "research-synthesizer",
+        "expectedOrigin": "codex:gpt-6-sol",
+        "actualModel": "gpt-6-sol",
+        "requestCorrelationIds": [],
+        "verified": true
+      }
+    ],
+    "approving_origins": 3,
     "degraded_seats": [],
     "problems": [],
     "status": "completed",
