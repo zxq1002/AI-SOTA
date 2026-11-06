@@ -1007,6 +1007,47 @@ test('显式路由登记文件错误不能回退，服务端与 worker 采用相
   }
 });
 
+test('兼容路由配置化：CLAUDE_ROUTES_JSON 环境变量优先，并支持通配符 * 映射新模型', () => {
+  const previousJson = process.env.CLAUDE_ROUTES_JSON;
+  try {
+    process.env.CLAUDE_ROUTES_JSON = JSON.stringify({
+      routes: [
+        {
+          id: 'route-env-custom',
+          version: '1',
+          name: '自定义环境变量路由',
+          endpoint: 'https://api.custom-ai.com/anthropic',
+          credentialRef: 'cred-custom',
+          originVendor: 'custom-vendor',
+          modelFamily: 'custom-family',
+          models: {
+            'claude-sonnet-5-5': { upstreamModel: 'custom-fast', originVendor: 'custom-vendor', modelFamily: 'custom-family' },
+            '*': { upstreamModel: '*', originVendor: 'custom-vendor', modelFamily: 'custom-family' },
+          },
+        },
+      ],
+    });
+    const routes = loadRegisteredRoutes();
+    assert.equal(routes.length, 1);
+    assert.equal(routes[0].id, 'route-env-custom');
+
+    const sanitized = validateCompatibleRoutes(routes, {
+      bindings: {
+        'b-chair': { runnerType: 'claude', routeId: 'route-env-custom', modelId: 'new-model-2027' },
+      },
+    });
+    assert.equal(sanitized[0].models['*'].upstreamModel, '*');
+
+    // 异构溯源判定通配符模型
+    const origin = inferOrigin('claude', 'new-model-2027', null, 'route-env-custom');
+    assert.equal(origin.vendor, 'custom-vendor');
+    assert.equal(origin.family, 'custom-family');
+  } finally {
+    if (previousJson === undefined) delete process.env.CLAUDE_ROUTES_JSON;
+    else process.env.CLAUDE_ROUTES_JSON = previousJson;
+  }
+});
+
 test('讨论组模型视图契约：锁定所有角色的 runner/model/effort/routeId 控件属性与 datalist ID', () => {
   const { db, models, online } = fixture();
   try {
@@ -1028,6 +1069,9 @@ test('讨论组模型视图契约：锁定所有角色的 runner/model/effort/ro
     for (const rt of RUNNER_TYPES) {
       assert.match(html, new RegExp(`id="model-catalog-${rt}"`), `缺少 model-catalog-${rt}`);
     }
+    assert.match(html, /id="model-catalog-route-route-deepseek-compat"/, '缺少兼容路由 datalist');
+    assert.match(html, /value="deepseek-flash"/, '缺少 deepseek-flash 选项');
+    assert.match(html, /value="deepseek-v4-pro"/, '缺少 deepseek-v4-pro 选项');
   } finally {
     db.close();
   }
@@ -1105,6 +1149,13 @@ test('前端 admin.js 精准校验思考强度下拉框，不误伤 runner/route
     ],
   };
 
+  const catalogRouteDeepSeek = {
+    options: [
+      { value: 'deepseek-flash', dataset: { efforts: '' } },
+      { value: 'deepseek-v4-pro', dataset: { efforts: '' } },
+    ],
+  };
+
   const document = {
     querySelector() { return null; },
     querySelectorAll(sel) {
@@ -1114,6 +1165,7 @@ test('前端 admin.js 精准校验思考强度下拉框，不误伤 runner/route
     getElementById(id) {
       if (id === 'model-catalog-claude') return catalogClaude;
       if (id === 'model-catalog-agy') return catalogAgy;
+      if (id === 'model-catalog-route-route-deepseek-compat') return catalogRouteDeepSeek;
       return null;
     },
     addEventListener() {},
@@ -1154,7 +1206,22 @@ test('前端 admin.js 精准校验思考强度下拉框，不误伤 runner/route
   assert.equal(effortSelect.validityMessage, '');
   assert.equal(effortOptions.every((o) => !o.disabled), true);
 
-  // 6. 视图漂移防护：若行内丢失 select[name$="_effort"]，触发 console.warn 显式报警而非静默失效
+  // 6. 切回 claude 并选择兼容路由：list 自动联动更新为对应兼容路由的 datalist
+  runnerSelect.value = 'claude';
+  runnerSelect.fire('change');
+  assert.equal(input.getAttribute('list'), 'model-catalog-claude');
+  assert.equal(routeSelect.disabled, false);
+
+  routeSelect.value = 'route-deepseek-compat';
+  routeSelect.fire('change');
+  assert.equal(input.getAttribute('list'), 'model-catalog-route-route-deepseek-compat');
+
+  // 切回直连 native：恢复为 model-catalog-claude
+  routeSelect.value = 'native';
+  routeSelect.fire('change');
+  assert.equal(input.getAttribute('list'), 'model-catalog-claude');
+
+  // 7. 视图漂移防护：若行内丢失 select[name$="_effort"]，触发 console.warn 显式报警而非静默失效
   const warnings = [];
   const fakeConsole = { warn: (...args) => warnings.push(args.join(' ')) };
   const orphanInput = createEl('input', { name: 'orphan_model', list: 'model-catalog-claude' }, 'claude-sonnet-5-5');

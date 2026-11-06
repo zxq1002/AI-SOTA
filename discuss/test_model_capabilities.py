@@ -319,8 +319,8 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(res_ok['status'], 'passed')
             called_args = cmd_mock.call_args.args[0]
             called_env = cmd_mock.call_args.kwargs.get('env') or {}
-            # deepseek-r1 在 route-deepseek-compat 中映射为 deepseek-reasoner
-            self.assertIn('deepseek-reasoner', called_args)
+            # deepseek-r1 在 route-deepseek-compat 中映射为 deepseek-v4-pro
+            self.assertIn('deepseek-v4-pro', called_args)
             self.assertEqual(called_env.get('ANTHROPIC_BASE_URL'), 'https://api.deepseek.com/anthropic')
             self.assertEqual(called_env.get('ANTHROPIC_API_KEY'), 'sk-deepseek-test')
 

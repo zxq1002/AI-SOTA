@@ -318,6 +318,20 @@ def load_route_credentials(route_id=None, extra_routes=None):
         Path(__file__).resolve().parent / "claude-routes.default.json",
     ])
     routes = []
+    if os.environ.get("CLAUDE_ROUTES_JSON"):
+        try:
+            raw_data = json.loads(os.environ["CLAUDE_ROUTES_JSON"])
+            raw_list = raw_data.get("routes", []) if isinstance(raw_data, dict) else raw_data if isinstance(raw_data, list) else []
+            for r in raw_list:
+                if isinstance(r, dict) and r.get("id") and not any(x.get("id") == r.get("id") for x in routes):
+                    item = dict(r)
+                    if not item.get("secret") and not item.get("apiKey"):
+                        sec = load_route_secret(item.get("credentialRef", ""), item.get("id", ""))
+                        if sec:
+                            item["secret"] = sec
+                    routes.append(item)
+        except Exception:
+            pass
     extra_list = extra_routes if isinstance(extra_routes, list) else (_ACTIVE_PROBE_CONTEXT.get("extra_routes") or [])
     for r in extra_list:
         if isinstance(r, dict) and r.get("id") and not any(x.get("id") == r.get("id") for x in routes):
@@ -374,6 +388,10 @@ def probe(provider, model, effort, cwd, upstream_provider=None, route_id=None, p
                 models_map = route.get("models") or {}
                 if model in models_map and isinstance(models_map[model], dict):
                     target_model = models_map[model].get("upstreamModel") or model
+                elif "*" in models_map and isinstance(models_map["*"], dict):
+                    target_model = models_map["*"].get("upstreamModel") or model
+                    if target_model == "*":
+                        target_model = model
         args = ['claude', '--safe-mode', '--print', prompt, '--model', target_model]
         if effort:
             args.extend(['--effort', effort])

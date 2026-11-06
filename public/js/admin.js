@@ -199,6 +199,19 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
   const runnerSelect = tr.querySelector('select[name$="_runner"]');
   const routeSelect = tr.querySelector('select[name$="_routeId"]');
 
+  const updateCatalogList = () => {
+    if (runnerSelect && runnerSelect.value === 'claude' && routeSelect && routeSelect.value && routeSelect.value !== 'native' && routeSelect.value !== 'route-anthropic-native') {
+      const routeListId = 'model-catalog-route-' + routeSelect.value;
+      if (document.getElementById(routeListId)) {
+        input.setAttribute('list', routeListId);
+        return;
+      }
+    }
+    if (runnerSelect) {
+      input.setAttribute('list', 'model-catalog-' + runnerSelect.value);
+    }
+  };
+
   const update = () => {
     const catalog = document.getElementById(input.getAttribute('list'));
     const entry = Array.from(catalog?.options || []).find((option) => option.value === input.value.trim());
@@ -212,7 +225,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
 
   if (runnerSelect) {
     runnerSelect.addEventListener('change', () => {
-      input.setAttribute('list', 'model-catalog-' + runnerSelect.value);
+      updateCatalogList();
       if (routeSelect) {
         routeSelect.disabled = runnerSelect.value !== 'claude';
       }
@@ -220,7 +233,15 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
     });
   }
 
+  if (routeSelect) {
+    routeSelect.addEventListener('change', () => {
+      updateCatalogList();
+      update();
+    });
+  }
+
   input.addEventListener('input', update);
   select.addEventListener('change', update);
+  updateCatalogList();
   update();
 }

@@ -19,7 +19,7 @@ function canonicalizeRouteModels(models) {
       sorted[mKey] = {
         modelFamily: String(mVal.modelFamily || '').trim(),
         originVendor: String(mVal.originVendor || '').trim(),
-        upstreamModel: String(mVal.upstreamModel || mKey).trim(),
+        upstreamModel: String(mVal.upstreamModel || (mKey === '*' ? '*' : mKey)).trim(),
       };
     }
   }
@@ -27,6 +27,14 @@ function canonicalizeRouteModels(models) {
 }
 
 export function loadRegisteredRoutes() {
+  if (process.env.CLAUDE_ROUTES_JSON) {
+    try {
+      const data = JSON.parse(process.env.CLAUDE_ROUTES_JSON);
+      if (data && Array.isArray(data.routes)) return data.routes;
+    } catch {
+      throw new UserError('环境变量 CLAUDE_ROUTES_JSON 格式错误', 503);
+    }
+  }
   const customPath = process.env.CLAUDE_ROUTES_FILE || '/etc/ai-sota-routes.json';
   for (const [index, file] of [customPath, DEFAULT_ROUTES_PATH].entries()) {
     try {
@@ -90,7 +98,7 @@ export function inferOrigin(runnerType, modelId = '', upstreamProviderId = null,
       const routes = loadRegisteredRoutes();
       const route = routes.find((r) => r.id === routeId);
       if (route) {
-        const mapped = route.models?.[rawModel];
+        const mapped = route.models?.[rawModel] || route.models?.['*'];
         if (!mapped) return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
         return { vendor: mapped.originVendor || route.originVendor, family: mapped.modelFamily || route.modelFamily, assurance: route.originAssurance || 'approved-route' };
       }
@@ -348,10 +356,10 @@ export function validateCompatibleRoutes(routes, config = null) {
     };
     if (r.models && typeof r.models === 'object') {
       for (const [mKey, mVal] of Object.entries(r.models)) {
-        if (!identifier(mKey)) continue;
+        if (mKey !== '*' && !identifier(mKey)) continue;
         if (mVal && typeof mVal === 'object') {
           cleanRoute.models[mKey] = {
-            upstreamModel: String(mVal.upstreamModel || mKey).trim(),
+            upstreamModel: String(mVal.upstreamModel || (mKey === '*' ? '*' : mKey)).trim(),
             originVendor: text(mVal.originVendor || cleanRoute.originVendor, 50),
             modelFamily: text(mVal.modelFamily || cleanRoute.modelFamily, 50),
           };
@@ -372,8 +380,11 @@ export function validateCompatibleRoutes(routes, config = null) {
           if (!matched) {
             throw new UserError(`未登记的 Claude 路由：${routeId}`);
           }
-          if (bObj.modelId && matched.models && !matched.models[bObj.modelId]) {
-            throw new UserError(`所选路由 ${routeId} 未包含模型 ${bObj.modelId} 的显式映射`);
+          if (bObj.modelId && matched.models) {
+            const mappedModel = matched.models[bObj.modelId] || matched.models['*'];
+            if (!mappedModel) {
+              throw new UserError(`所选路由 ${routeId} 未包含模型 ${bObj.modelId} 的显式映射`);
+            }
           }
         }
       }
@@ -1013,7 +1024,7 @@ export function createDiscussionModels(db, { audit }) {
     }
     const maintenanceMode = getMaintenanceGate().mode;
     return { ...state, capable: capable(), host, primaryDefaultChanged, maintenanceMode,
-      registeredRoutes: validateCompatibleRoutes(loadRegisteredRoutes()).map((r) => ({ id: r.id, name: r.name || r.id, version: r.version })) };
+      registeredRoutes: validateCompatibleRoutes(loadRegisteredRoutes()).map((r) => ({ id: r.id, name: r.name || r.id, version: r.version, models: r.models })) };
   };
 
   function save(input, actor, { reset = false } = {}) {

@@ -66,37 +66,52 @@
       "originAssurance": "approved-route",
       "models": {
         "claude-sonnet-5-5": {
-          "upstreamModel": "deepseek-chat",
+          "upstreamModel": "deepseek-flash",
           "originVendor": "deepseek",
           "modelFamily": "deepseek"
         },
         "claude-opus-5-5": {
-          "upstreamModel": "deepseek-reasoner",
+          "upstreamModel": "deepseek-v4-pro",
           "originVendor": "deepseek",
           "modelFamily": "deepseek"
         },
         "claude-3-7-sonnet-20250219": {
-          "upstreamModel": "deepseek-chat",
+          "upstreamModel": "deepseek-flash",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "deepseek-flash": {
+          "upstreamModel": "deepseek-flash",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "deepseek-v4-pro": {
+          "upstreamModel": "deepseek-v4-pro",
           "originVendor": "deepseek",
           "modelFamily": "deepseek"
         },
         "deepseek-chat": {
-          "upstreamModel": "deepseek-chat",
+          "upstreamModel": "deepseek-flash",
           "originVendor": "deepseek",
           "modelFamily": "deepseek"
         },
         "deepseek-reasoner": {
-          "upstreamModel": "deepseek-reasoner",
+          "upstreamModel": "deepseek-v4-pro",
           "originVendor": "deepseek",
           "modelFamily": "deepseek"
         },
         "deepseek-r1": {
-          "upstreamModel": "deepseek-reasoner",
+          "upstreamModel": "deepseek-v4-pro",
           "originVendor": "deepseek",
           "modelFamily": "deepseek"
         },
         "deepseek/deepseek-r1": {
-          "upstreamModel": "deepseek-reasoner",
+          "upstreamModel": "deepseek-v4-pro",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "*": {
+          "upstreamModel": "*",
           "originVendor": "deepseek",
           "modelFamily": "deepseek"
         }
