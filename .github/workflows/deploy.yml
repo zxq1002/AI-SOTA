@@ -4,9 +4,9 @@
 #   DEPLOY_SSH_KEY     专用部署私钥（服务器 authorized_keys 中对应公钥）
 #   DEPLOY_KNOWN_HOSTS 服务器主机指纹（ssh-keygen -F <主机> 的输出），防止中间人
 #   SITE_LOCAL_JSON    可选，deploy/site.local.json 的内容（机构名等敏感词规则）；不设置则沿用服务器上已有的
-#   DISCUSS_REPO       可选，讨论组项目仓库（所有者/仓库名）
-#   DISCUSS_REPO_KEY   可选，讨论组项目仓库的只读部署私钥（Deploy keys）；与 DISCUSS_REPO 同时设置时同步讨论组规约到服务器，
-#                      不设置则沿用服务器上的现有副本（仅在 DEPLOY_ENV 中 DISCUSS_ENABLED=true 时有意义）
+#   DISCUSS_REPO       启用执行器时必填，讨论组项目仓库（所有者/仓库名）
+#   DISCUSS_REPO_KEY   启用执行器时必填，讨论组项目仓库的只读部署私钥（Deploy keys）；与 DISCUSS_REPO 同时设置，
+#                      DEPLOY_ENV 中 DISCUSS_ENABLED=true 时缺少任一项即中止部署，不沿用未知旧副本
 # 讨论组项目默认检出 discuss/discussion-group.lock 中固定的已验证提交；discuss_ref 可指定其他版本（视为未验证，必须运行测试）
 name: deploy
 

@@ -130,7 +130,7 @@ flowchart LR
 **在站点上启用议题讨论的条件**：
 
 - `deploy/deploy.env` 设置 `DISCUSS_ENABLED=true` 与服务器上的讨论组项目目录 `DISCUSS_DIR`；部署账号为 root 或免密 sudo；服务器为 cgroup v2 且内核 5.14 以上。
-- 提供讨论组项目：本机部署用 `DISCUSS_REPO_DIR` 指向本机的 AI-Discussion-Group 仓库；GitHub Actions 部署设置 Secrets `DISCUSS_REPO` 与 `DISCUSS_REPO_KEY`。都不提供时沿用服务器上已有的副本。
+- 启用执行器必须提供讨论组项目：本机部署用 `DISCUSS_REPO_DIR` 指向本机的 AI-Discussion-Group 仓库；GitHub Actions 部署必须同时设置 Secrets `DISCUSS_REPO` 与 `DISCUSS_REPO_KEY`。缺少仓库时部署中止，不沿用未知旧副本。
 - 部署默认同步 `discuss/discussion-group.lock` 中的已验证提交，实际同步的版本记录在服务器上，并显示在后台“议题”页；指定其他版本视为未验证，部署前必须通过兼容测试。
 - 首次部署后在服务器上以模型用户登录 Claude Code、Codex 与 Antigravity。
 - 议题申请入口另需 SMTP 与有效的 `PUBLIC_URL`。

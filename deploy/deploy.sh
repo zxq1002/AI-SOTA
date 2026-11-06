@@ -400,7 +400,7 @@ discussion_bundle_digest() {
 set -euo pipefail
 cd /opt/ai-sota-discuss
 {
-  sha256sum worker.py model_capabilities.py agent-launch.sh council-seats.default.json claude-routes.default.json usage_collect.py check-claude-hook.py
+  sha256sum worker.py model_capabilities.py agent-launch.sh council-seats.default.json claude-routes.default.json usage_collect.py check-claude-hook.py bwrap-apparmor.sh
   find discussion-scripts -type f -print0 | sort -z | xargs -0 sha256sum
   sha256sum /etc/sudoers.d/ai-sota-discuss /etc/systemd/system/ai-sota-discuss.service /etc/ai-sota-routes.json
   jq -er '.commit | select(test("^[0-9a-f]{40}$"))' discussion-group.json
@@ -408,8 +408,20 @@ cd /opt/ai-sota-discuss
 REMOTE
 }
 
+# 本地开关不能证明远端没有执行器；连接失败与明确未安装必须区分。
+remote_discussion_installed() {
+  local state
+  state=$(rsh "if test -f /opt/ai-sota-discuss/worker.py || test -f /etc/systemd/system/ai-sota-discuss.service; then echo installed; else echo absent; fi") \
+    || die "无法确认远端执行器状态，已中止操作"
+  case "$state" in
+    installed) return 0 ;;
+    absent) return 1 ;;
+    *) die "远端执行器状态未知，已中止操作" ;;
+  esac
+}
+
 check_discussion_rollback() {
-  [ "$DISCUSS_ENABLED" = "true" ] || return 0
+  remote_discussion_installed || return 0
   local expected actual
   expected=$(rsh "cat '$DEPLOY_DIR/discuss-releases/$1.sha256' 2>/dev/null") \
     || die "回滚目标缺少讨论执行组件记录，请保持维护并按 docs/deployment.md 整包恢复"
@@ -502,22 +514,18 @@ setup_discuss() {
   [ -n "$DISCUSS_COMMIT" ] || { warn "未确定讨论组提交，禁止混用服务器旧副本"; return 1; }
   local stage="$DEPLOY_DIR/.discuss-upload" out
   rsh "rm -rf '$stage' && mkdir -p '$stage' && chmod 755 '$stage'" || return 1
-  if [ -n "$DISCUSS_COMMIT" ]; then
-    discuss_archive | gzip | rsh "cat > '$stage/repo.tar.gz'" || return 1
-    # 记录实际同步的版本：执行器随心跳上报，并在每个议题开始时写入后台动态
-    local verified=false vfile
-    [ "$DISCUSS_COMMIT" = "$DISCUSS_PINNED" ] && verified=true
-    vfile=$(mktemp) || return 1
-    printf '{"repo":"%s","commit":"%s","pinned":"%s","verified":%s,"ref":"%s","deployed_at":"%s"}\n' \
-      "$(sed -n 's/^DISCUSSION_REPO=//p' "$DISCUSS_LOCK" | tail -1)" "$DISCUSS_COMMIT" "$DISCUSS_PINNED" "$verified" \
-      "$(printf '%s' "${DISCUSS_REPO_REF:-lock}" | tr -cd 'A-Za-z0-9._/-' | cut -c1-80)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$vfile"
-    rcp "$vfile" "$stage/discussion-group.json" || return 1
-    rm -f "$vfile"
-    if $verified; then ok "讨论组项目 ${DISCUSS_COMMIT:0:12}（已验证版本，${DISCUSS_REPO_DIR}）"
-    else warn "讨论组项目 ${DISCUSS_COMMIT:0:12}（未验证版本，已验证版本为 ${DISCUSS_PINNED:0:12}）"; fi
-  else
-    warn "未指定或找不到讨论组项目${DISCUSS_REPO_DIR:+ ${DISCUSS_REPO_DIR}}（用 DISCUSS_REPO_DIR 或 --discuss-repo 指定仓库根目录），沿用服务器上的现有副本"
-  fi
+  discuss_archive | gzip | rsh "cat > '$stage/repo.tar.gz'" || return 1
+  # 记录实际同步的版本：执行器随心跳上报，并在每个议题开始时写入后台动态
+  local verified=false vfile
+  [ "$DISCUSS_COMMIT" = "$DISCUSS_PINNED" ] && verified=true
+  vfile=$(mktemp) || return 1
+  printf '{"repo":"%s","commit":"%s","pinned":"%s","verified":%s,"ref":"%s","deployed_at":"%s"}\n' \
+    "$(sed -n 's/^DISCUSSION_REPO=//p' "$DISCUSS_LOCK" | tail -1)" "$DISCUSS_COMMIT" "$DISCUSS_PINNED" "$verified" \
+    "$(printf '%s' "${DISCUSS_REPO_REF:-lock}" | tr -cd 'A-Za-z0-9._/-' | cut -c1-80)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$vfile" || { rm -f "$vfile" || warn "临时版本文件清理失败"; return 1; }
+  rcp "$vfile" "$stage/discussion-group.json" || return 1
+  rm -f "$vfile" || warn "临时版本文件清理失败"
+  if $verified; then ok "讨论组项目 ${DISCUSS_COMMIT:0:12}（已验证版本，${DISCUSS_REPO_DIR}）"
+  else warn "讨论组项目 ${DISCUSS_COMMIT:0:12}（未验证版本，已验证版本为 ${DISCUSS_PINNED:0:12}）"; fi
   rcp "$ROOT/discuss/worker.py" "$stage/worker.py" || return 1
   rcp "$ROOT/discuss/model_capabilities.py" "$stage/model_capabilities.py" || return 1
   rcp "$ROOT/discuss/council-seats.default.json" "$stage/council-seats.default.json" || return 1
@@ -549,11 +557,11 @@ finish_discussion_release() {
   fi
   local bundle_digest
   bundle_digest=$(discussion_bundle_digest) && [[ "$bundle_digest" =~ ^[0-9a-f]{64}$ ]] || {
-    rsh "$SUDO systemctl stop ai-sota-discuss.service" || true
+    rsh "$SUDO systemctl stop ai-sota-discuss.service" || warn "无法停止执行器，请立即人工停服"
     die "无法记录执行组件版本，部署未完成，请保持维护"
   }
   rsh "mkdir -p '$DEPLOY_DIR/discuss-releases' && printf '%s\\n' '$bundle_digest' > '$DEPLOY_DIR/discuss-releases/$1.sha256'" || {
-    rsh "$SUDO systemctl stop ai-sota-discuss.service" || true
+    rsh "$SUDO systemctl stop ai-sota-discuss.service" || warn "无法停止执行器，请立即人工停服"
     die "无法保存执行组件版本，部署未完成，请保持维护"
   }
 }
@@ -580,6 +588,9 @@ cmd_deploy() {
 
   step "检查服务器 $DEPLOY_HOST"
   detect_remote
+  if remote_discussion_installed && [ "$DISCUSS_ENABLED" != "true" ]; then
+    die "远端已安装执行器，但本地 DISCUSS_ENABLED 未开启，请先对齐部署配置，禁止仅切换站点"
+  fi
   local arch
   arch=$(rsh uname -m)
   case "$arch" in
@@ -766,8 +777,8 @@ EOF
   fi
 
   # 升级前须由运维确认无在途议题并开启维护；切换期间先停止旧 worker，避免版本混用。
-  if [ "$DISCUSS_ENABLED" = "true" ]; then
-    rsh "if systemctl cat ai-sota-discuss.service >/dev/null 2>&1; then $SUDO systemctl stop ai-sota-discuss.service; fi" || die "无法停止旧执行器，已中止站点切换"
+  if remote_discussion_installed; then
+    rsh "$SUDO systemctl stop ai-sota-discuss.service" || die "无法停止旧执行器，已中止站点切换"
   fi
   step "启动服务"
   local prev

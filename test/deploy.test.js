@@ -368,7 +368,7 @@ function deployFunction(name) {
 }
 
 test('执行器安装和上传失败均返回失败，不能继续报告部署成功', () => {
-  for (const failure of ['install', 'upload']) {
+  for (const failure of ['install', 'upload', 'version-write']) {
     const harness = `set -euo pipefail
 DEPLOY_DIR=/tmp/test-release
 DISCUSS_ENABLED=true
@@ -398,7 +398,11 @@ rsh() {
     *"bash '"*) ${failure === 'install' ? 'echo INSTALL_FAILED; return 8' : ':'} ;;
   esac
 }
-rcp() { ${failure === 'upload' ? 'return 9' : ':'}; }
+rcp() {
+  ${failure === 'upload' ? 'return 9' : ':'}
+  case "$2" in *discussion-group.json) echo VERSION_METADATA_UPLOADED ;; esac
+}
+${failure === 'version-write' ? `printf() { case "$1" in '{"repo":'*) return 1 ;; esac; builtin printf "$@"; }` : ''}
 discuss_archive() { echo archive; }
 ${deployFunction('setup_discuss')}
 ${deployFunction('finish_discussion_release')}
@@ -409,20 +413,29 @@ echo 部署完成`;
     assert.match(res.stderr, /部署未完成/);
     assert.match(res.stdout, /WORKER_STOPPED/);
     assert.ok(!res.stdout.includes('部署完成'));
+    if (failure === 'version-write') assert.ok(!res.stdout.includes('VERSION_METADATA_UPLOADED'));
   }
 });
 
-test('执行组件回滚校验拒绝缺少记录和版本不匹配，只接受相同组件', () => {
-  for (const [expected, actual, status] of [['', 'a'.repeat(64), 1], ['a'.repeat(64), 'b'.repeat(64), 1], ['a'.repeat(64), 'a'.repeat(64), 0]]) {
+test('回滚按远端安装状态校验，不受本地关闭开关影响，探测失败不放行', () => {
+  const scenarios = [
+    { enabled: false, remote: 'installed', expected: '', actual: 'a'.repeat(64), status: 1 },
+    { enabled: false, remote: 'installed', expected: 'a'.repeat(64), actual: 'b'.repeat(64), status: 1 },
+    { enabled: false, remote: 'installed', expected: 'a'.repeat(64), actual: 'a'.repeat(64), status: 0 },
+    { enabled: true, remote: 'installed', expected: 'a'.repeat(64), actual: 'b'.repeat(64), status: 1 },
+    { enabled: false, remote: 'absent', expected: '', actual: '', status: 0 },
+    { enabled: false, remote: 'unreachable', expected: '', actual: '', status: 1 },
+    { enabled: false, remote: 'garbled', expected: '', actual: '', status: 1 },
+  ];
+  for (const { enabled, remote, expected, actual, status } of scenarios) {
     const harness = `set -euo pipefail
-DISCUSS_ENABLED=true
+DISCUSS_ENABLED=${enabled}
 DEPLOY_DIR=/tmp/test-release
-rsh() { printf '%s' '${expected}'; }
-discussion_bundle_digest() { printf '%s' '${actual}'; }
-die() { echo "$*" >&2; exit 1; }
+${deployFunction('remote_discussion_installed')}
 ${deployFunction('check_discussion_rollback')}
 ${deployFunction('cmd_rollback')}
-# 通过完整回滚函数验证：拒绝必须发生在修改镜像之前。
+discussion_bundle_digest() { echo '${actual}'; }
+die() { echo "$*" >&2; exit 1; }
 detect_remote() { :; }
 get_db_schema_version() { echo 21; }
 get_image_max_schema() { echo 21; }
@@ -435,6 +448,7 @@ IMAGE=test-image
 DOCKER=docker
 rsh() {
  case "$*" in
+  *'/opt/ai-sota-discuss/worker.py'*) ${remote === 'unreachable' ? 'return 255' : `echo '${remote}'`} ;;
   *'tail -2'*) echo previous ;;
   *'tail -1'*) echo current ;;
   *'cat '*) printf '%s' '${expected}' ;;
@@ -445,31 +459,98 @@ cmd_rollback`;
     const res = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
     assert.equal(res.status, status, res.stdout + res.stderr);
     assert.equal(res.stdout.includes('IMAGE_CHANGED'), status === 0);
-    if (status) assert.match(res.stderr, /整包恢复/);
+    if (remote === 'unreachable' || remote === 'garbled') assert.match(res.stderr, /状态.*中止操作/);
+    else if (status) assert.match(res.stderr, /整包恢复/);
   }
 });
 
 test('完整执行器安装后才能记录发布，记录失败或摘要无效时停止 worker', () => {
-  for (const scenario of ['success', 'bad-digest', 'record-failed']) {
+  for (const scenario of ['success', 'bad-digest', 'record-failed', 'stop-failed', 'record-stop-failed']) {
     const harness = `set -euo pipefail
 DISCUSS_ENABLED=true
 DEPLOY_DIR=/tmp/test-release
 SUDO=''
 setup_discuss() { return 0; }
-discussion_bundle_digest() { echo '${scenario === 'bad-digest' ? '' : 'a'.repeat(64)}'; }
+discussion_bundle_digest() { echo '${['bad-digest', 'stop-failed'].includes(scenario) ? '' : 'a'.repeat(64)}'; }
 rsh() {
  case "$*" in
-  *'systemctl stop'*) echo WORKER_STOPPED ;;
-  *'mkdir -p'*) ${scenario === 'record-failed' ? 'return 1' : 'echo VERSION_RECORDED'} ;;
+  *'systemctl stop'*) ${scenario.includes('stop-failed') ? 'return 9' : 'echo WORKER_STOPPED'} ;;
+  *'mkdir -p'*) ${['record-failed', 'record-stop-failed'].includes(scenario) ? 'return 1' : 'echo VERSION_RECORDED'} ;;
  esac
 }
 die() { echo "$*" >&2; exit 1; }
+warn() { echo "$*" >&2; }
 ${deployFunction('finish_discussion_release')}
 finish_discussion_release test-release
 echo 部署完成`;
     const res = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
     assert.equal(res.status, scenario === 'success' ? 0 : 1, res.stdout + res.stderr);
     assert.equal(res.stdout.includes('部署完成'), scenario === 'success');
-    assert.equal(res.stdout.includes('WORKER_STOPPED'), scenario !== 'success');
+    assert.equal(res.stdout.includes('WORKER_STOPPED'), scenario !== 'success' && !scenario.includes('stop-failed'));
+    if (scenario.includes('stop-failed')) assert.match(res.stderr, /无法停止执行器，请立即人工停服/);
   }
+});
+
+test('远端已装执行器而本地关闭时，部署在任何版本切换前中止', () => {
+  for (const remote of ['installed', 'unreachable']) {
+    const harness = `set -euo pipefail
+DISCUSS_ENABLED=false
+DEPLOY_HOST=test-server
+${deployFunction('remote_discussion_installed')}
+${deployFunction('cmd_deploy')}
+die() { echo "$*" >&2; exit 1; }
+step() { :; }
+ok() { :; }
+detect_remote() { :; }
+docker() { :; }
+rsh() {
+ case "$*" in
+  *'/opt/ai-sota-discuss/worker.py'*) ${remote === 'unreachable' ? 'return 255' : 'echo installed'} ;;
+  *) echo UNEXPECTED_REMOTE_OPERATION ;;
+ esac
+}
+cmd_deploy`;
+    const res = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.ok(!res.stdout.includes('UNEXPECTED_REMOTE_OPERATION'));
+    assert.match(res.stderr, remote === 'installed' ? /先对齐部署配置/ : /无法确认远端执行器状态/);
+  }
+});
+
+test('修改已安装的 AppArmor 辅助脚本会改变执行组件摘要', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'discussion-bundle-'));
+  try {
+    const files = ['worker.py', 'model_capabilities.py', 'agent-launch.sh', 'council-seats.default.json',
+      'claude-routes.default.json', 'usage_collect.py', 'check-claude-hook.py', 'bwrap-apparmor.sh',
+      'sudoers', 'service', 'routes'];
+    for (const f of files) writeFileSync(join(dir, f), f);
+    writeFileSync(join(dir, 'discussion-group.json'), JSON.stringify({ commit: 'a'.repeat(40) }));
+    // 只替代远端路径及 hash 命令，以便在 macOS/Linux 均实测清单遗漏；不连接服务器。
+    writeFileSync(join(dir, 'sha256sum'), `#!${process.execPath}
+const fs=require('fs'), crypto=require('crypto');
+const names=process.argv.slice(2);
+for(const name of names.length?names:['-']) {
+ const data=fs.readFileSync(name==='-'?0:name);
+ process.stdout.write(crypto.createHash('sha256').update(data).digest('hex')+'  '+name+'\\n');
+}
+`, { mode: 0o755 });
+    const setup = spawnSync('mkdir', ['-p', join(dir, 'discussion-scripts')]);
+    assert.equal(setup.status, 0);
+    writeFileSync(join(dir, 'discussion-scripts', 'entry.sh'), 'entry');
+    const fn = deployFunction('discussion_bundle_digest').replace('cd /opt/ai-sota-discuss', `cd ${shellQuote(dir)}`)
+      .replace('/etc/sudoers.d/ai-sota-discuss', shellQuote(join(dir, 'sudoers')))
+      .replace('/etc/systemd/system/ai-sota-discuss.service', shellQuote(join(dir, 'service')))
+      .replace('/etc/ai-sota-routes.json', shellQuote(join(dir, 'routes')));
+    const run = () => {
+      const res = spawnSync('bash', ['-c', `set -euo pipefail\nSUDO=''\nrsh() { bash -s; }\n${fn}\ndiscussion_bundle_digest`], {
+        encoding: 'utf8', timeout: 5000, env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+      });
+      assert.equal(res.status, 0, res.stderr);
+      assert.match(res.stdout.trim(), /^[0-9a-f]{64}$/);
+      return res.stdout.trim();
+    };
+    const before = run();
+    writeFileSync(join(dir, 'bwrap-apparmor.sh'), 'changed');
+    assert.notEqual(run(), before);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

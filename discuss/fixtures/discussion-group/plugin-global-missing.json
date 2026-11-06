@@ -1,5 +1,5 @@
 {
-  "commit": "d343c8f13e097dbb759f5ab24c5a6348dbf5163e",
+  "commit": "fffc25505cdb88a68a775f3d40bc7722cd89d5bd",
   "exit_code": 2,
   "stdout": "讨论组额度检查\n阈值：已用 ≥80% 提示风险，≥95% 不建议开始\n\nClaude：✅ 可用\n  - 本轮 Claude 席位机型：claude-opus-5-5、claude-sonnet-5-5\n  - 数据来源：claude -p \"/usage\"（实时，不消耗额度）\n  - 5 小时窗口（当前会话）：已用 10% ✅，未提供重置时间\n  - 7 天窗口（当前周，全部模型）：已用 10% ✅，未提供重置时间\n  - Current week (Opus only)（讨论组使用的机型）：已用 10% ✅，未提供重置时间\n  - Current week (Sonnet only)（讨论组使用的机型）：已用 10% ✅，未提供重置时间\n席位配置：✅ 可用\n  - 席位计划：按固定清单的五席生成\nCodex：✅ 可用\n  - 数据来源：app-server account/rateLimits/read（实时，不消耗额度）\n  - 5 小时窗口：已用 10% ✅，重置时间未知\nAntigravity：✅ 可用\n  - 本轮 agy 席位机型：gemini-3.8-flash-high\n  - 数据来源：agy --print \"/usage\"（实时，不消耗额度）\n  - Gemini · five_hour：已用 10% ✅，重置时间未知\n  - Claude/GPT · five_hour：已用 10% ✅，未知 重置（非本席位机型，不影响定级）\n插件配置：⛔ 不可用\n  - 无法读取全局插件配置 <sandbox>/global-providers.json：[Errno 2] No such file or directory: '<sandbox>/global-providers.json'\n\n结论：不建议开始\n",
   "result": {
