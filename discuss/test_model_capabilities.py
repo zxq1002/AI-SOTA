@@ -319,8 +319,8 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(res_ok['status'], 'passed')
             called_args = cmd_mock.call_args.args[0]
             called_env = cmd_mock.call_args.kwargs.get('env') or {}
-            # deepseek-r1 在 route-deepseek-compat 中映射为 deepseek-reasoner
-            self.assertIn('deepseek-reasoner', called_args)
+            # deepseek-r1 在 route-deepseek-compat 中映射为 deepseek-v4-pro
+            self.assertIn('deepseek-v4-pro', called_args)
             self.assertEqual(called_env.get('ANTHROPIC_BASE_URL'), 'https://api.deepseek.com/anthropic')
             self.assertEqual(called_env.get('ANTHROPIC_API_KEY'), 'sk-deepseek-test')
 
@@ -406,6 +406,45 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(called_env.get('ANTHROPIC_API_KEY'), 'short-lived-proxy-token-xyz')
                 # 经回环代理探测时保持绑定请求模型名（由代理侧负责改写为 upstreamModel 并注入长期密钥）
                 self.assertIn('claude-sonnet-5-5', called_args)
+
+    def test_claude_compat_route_wildcard_probe(self):
+        # 通配符模型探测：未显式在 models 中声明的模型通过 '*' 透传
+        with patch.dict('os.environ', {'ROUTE_SECRET_CRED_DEEPSEEK_COMPAT': 'sk-deepseek-test'}, clear=False), \
+             patch.object(cap, 'command', return_value=(0, '{"type":"result","is_error":false,"result":"MODEL_OK"}')) as cmd_mock:
+            res_ok = cap.probe('claude', 'deepseek-v5-preview', 'high', '/', route_id='route-deepseek-compat')
+            self.assertEqual(res_ok['status'], 'passed')
+            called_args = cmd_mock.call_args.args[0]
+            self.assertIn('deepseek-v5-preview', called_args)
+
+    def test_claude_routes_json_env_probe_and_fail_closed(self):
+        # 1. 有效的 CLAUDE_ROUTES_JSON 能够加载并在 probe 中生效
+        env_routes = {
+            'routes': [{
+                'id': 'route-env-test',
+                'endpoint': 'https://api.env-test.com/anthropic',
+                'secret': 'sk-env-test',
+                'models': {
+                    '*': {'upstreamModel': '*'}
+                }
+            }]
+        }
+        with patch.dict('os.environ', {'CLAUDE_ROUTES_JSON': json.dumps(env_routes)}, clear=False), \
+             patch.object(cap, 'command', return_value=(0, '{"type":"result","is_error":false,"result":"MODEL_OK"}')) as cmd_mock:
+            res_ok = cap.probe('claude', 'custom-model', 'high', '/', route_id='route-env-test')
+            self.assertEqual(res_ok['status'], 'passed')
+            called_args = cmd_mock.call_args.args[0]
+            called_env = cmd_mock.call_args.kwargs.get('env') or {}
+            self.assertIn('custom-model', called_args)
+            self.assertEqual(called_env.get('ANTHROPIC_BASE_URL'), 'https://api.env-test.com/anthropic')
+
+        # 2. 格式错误的 CLAUDE_ROUTES_JSON 必须 fail-closed（向 stderr 输出警告，返回 unauthenticated，严禁回退默认文件）
+        with patch.dict('os.environ', {'CLAUDE_ROUTES_JSON': 'invalid-json'}, clear=False):
+            res_err = cap.probe('claude', 'deepseek-flash', 'high', '/', route_id='route-deepseek-compat')
+            self.assertEqual(res_err, {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'})
+
+        with patch.dict('os.environ', {'CLAUDE_ROUTES_JSON': json.dumps([{'id': 'not-dict'}])}, clear=False):
+            res_err2 = cap.probe('claude', 'deepseek-flash', 'high', '/', route_id='route-deepseek-compat')
+            self.assertEqual(res_err2, {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'})
 
 
 if __name__ == '__main__':

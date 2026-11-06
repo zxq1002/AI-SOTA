@@ -137,6 +137,8 @@ export function discussionModelsBlock(state, csrf) {
               const modelPattern = role.id === 'final-review'
                 ? '[a-z0-9][a-z0-9._-]{0,79}'
                 : '[a-zA-Z0-9][a-zA-Z0-9._/-]{0,79}';
+              const hasCustomRoute = b.runnerType === 'claude' && b.routeId && b.routeId !== 'native' && b.routeId !== 'route-anthropic-native';
+              const initialCatalog = hasCustomRoute ? `model-catalog-route-${b.routeId}` : `model-catalog-${b.runnerType}`;
               return html`<tr>
                 <td>
                   <strong>${role.name || role.label}</strong>
@@ -148,7 +150,7 @@ export function discussionModelsBlock(state, csrf) {
                   </select>
                 </td>
                 <td>
-                  <input aria-label="${role.name || role.label} 模型" name="${role.id}_model" value="${b.modelId}" list="model-catalog-${b.runnerType}" pattern="${modelPattern}" maxlength="80" required ${state.capable ? '' : raw('disabled')}>
+                  <input aria-label="${role.name || role.label} 模型" name="${role.id}_model" value="${b.modelId}" list="${initialCatalog}" pattern="${modelPattern}" maxlength="80" required ${state.capable ? '' : raw('disabled')}>
                 </td>
                 <td>
                   <select aria-label="${role.name || role.label} 思考强度" name="${role.id}_effort" ${state.capable ? '' : raw('disabled')}>
@@ -197,6 +199,7 @@ export function discussionModelsBlock(state, csrf) {
       </div>
 
       ${(isV2 ? RUNNER_TYPES : Object.keys(providersV1)).map((p) => html`<datalist id="model-catalog-${p}">${(state.inventory?.providers?.[p]?.models || []).map((m) => html`<option value="${m.id}" data-efforts="${state.inventory?.providers?.[p]?.stale ? '' : (m.efforts || []).join(',')}">${m.name || m.id}${(m.efforts || []).length ? `（${m.efforts.join(' / ')}）` : ''}</option>`)}</datalist>`)}
+      ${isV2 ? (state.registeredRoutes || []).filter((r) => r.id !== 'native' && r.id !== 'route-anthropic-native').map((r) => html`<datalist id="model-catalog-route-${r.id}">${Object.keys(r.models || {}).filter((k) => k !== '*').map((mid) => html`<option value="${mid}">${mid}${r.models[mid]?.upstreamModel && r.models[mid]?.upstreamModel !== mid ? `（映射至 ${r.models[mid].upstreamModel}）` : ''}</option>`)}</datalist>`) : ''}
 
       <div class="form-actions model-actions">
         <button class="btn primary" type="submit" ${state.capable ? '' : raw('disabled')}>保存并校验</button>

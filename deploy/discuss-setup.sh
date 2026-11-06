@@ -326,6 +326,8 @@ if [ -f "$STAGE/claude-routes.default.json" ]; then
   install -o root -g root -m 644 "$STAGE/claude-routes.default.json" "$WORKER_DIR/claude-routes.default.json"
   if [ ! -f /etc/ai-sota-routes.json ]; then
     install -o root -g root -m 644 "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json
+  elif ! cmp -s "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json 2>/dev/null; then
+    echo "警告：/etc/ai-sota-routes.json 与随包默认 claude-routes.default.json 不一致（保留已有配置）；如需启用新版 DeepSeek V4 模型映射与通配符，请手动同步" >&2
   fi
 fi
 if [ ! -f /etc/ai-sota-routes.secrets.json ]; then
