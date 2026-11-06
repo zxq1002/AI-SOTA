@@ -179,17 +179,6 @@ else
   echo "  - 已跳过 CLI 安装与升级（--skip-agents 或 DISCUSS_AGENTS_UPDATE=false）"
 fi
 
-# 席位用户有独立安装和配置，绝不使用宿主可修改的二进制。
-if [ "$AGENTS_UPDATE" = "true" ]; then
-  if [ -x "$seat_home/.local/bin/claude" ]; then
-    (cd / && sudo -H -u "$DISCUSS_SEAT_USER" timeout 900 "$seat_home/.local/bin/claude" update) \
-      || warn "独立席位 Claude Code 升级失败"
-  else
-    (cd / && sudo -H -u "$DISCUSS_SEAT_USER" timeout 900 bash -o pipefail -c 'cd "$HOME" && curl -fsSL https://claude.ai/install.sh | bash') \
-      || warn "独立席位 Claude Code 安装失败，兼容席位将拒绝启动"
-  fi
-fi
-
 # 部署不执行插件缓存中的任何脚本：插件市场安装随部署升级到未经审读的上游最新代码，以模型用户运行其脚本可接触三家 CLI
 # 的登录凭据。council 使用讨论组固定副本、阶段会话停用该插件，都不读 ~/.claude-octopus/plugin；交互会话启动时插件
 # 自己的 SessionStart 钩子会把它指向当前版本。新代码因此只在有人以模型用户开交互会话时运行。
@@ -231,6 +220,17 @@ if [ ${#need[@]} -gt 0 ]; then
 fi
 rm -f "$log"
 AGENTS
+
+# 席位用户有独立安装和配置，绝不使用宿主可修改的二进制。
+if [ "$AGENTS_UPDATE" = "true" ]; then
+  if [ -x "$seat_home/.local/bin/claude" ]; then
+    (cd / && sudo -H -u "$DISCUSS_SEAT_USER" timeout 900 "$seat_home/.local/bin/claude" update) \
+      || warn "独立席位 Claude Code 升级失败"
+  else
+    (cd / && sudo -H -u "$DISCUSS_SEAT_USER" timeout 900 bash -o pipefail -c 'cd "$HOME" && curl -fsSL https://claude.ai/install.sh | bash') \
+      || warn "独立席位 Claude Code 安装失败，兼容席位将拒绝启动"
+  fi
+fi
 
 # ---------- 4a. 讨论组 council 使用的 Octopus 插件固定副本（以模型用户执行） ----------
 # 讨论组入口默认使用 ~/.claude-octopus/pinned/<版本>-<提交前 12 位>/ 下的固定副本，版本由讨论组项目的
