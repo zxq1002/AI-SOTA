@@ -1337,3 +1337,54 @@ test('升级前保存的不兼容待校验候选自动隔离标记为失败，�
     db.close();
   }
 });
+
+test('损坏的封闭验收控制状态在议题、设置展示和候选领取中一致闭锁', () => {
+  const { db, topics, discussionModels } = setup();
+  try {
+    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol: 2 } }));
+    const candidate = discussionModels.save({ protocol: 2 }, 'admin', { reset: true });
+    const allowlist = [{ configDigest: computeConfigDigest(candidate), expiresAt: new Date(Date.now() + 3600000).toISOString() }];
+    db.setMeta('discussion_maintenance_mode', 'validation');
+    for (const raw of ['{', 'null', '[]', JSON.stringify({ validationRunId: null, allowlist }),
+      JSON.stringify({ validationRunId: 'test', allowlist: {} })]) {
+      db.setMeta('discussion_maintenance_gate', raw);
+      assert.equal(topics.getMaintenanceGate().mode, 'maintenance', raw);
+      assert.equal(discussionModels.info().maintenanceMode, 'maintenance', raw);
+      assert.equal(discussionModels.claim({ protocol: 2 }), null, raw);
+    }
+    db.setMeta('discussion_maintenance_gate', JSON.stringify({ validationRunId: 'test', allowlist: [
+      { ...allowlist[0], expiresAt: '2000-01-01T00:00:00Z' }, { configDigest: 'bad', expiresAt: allowlist[0].expiresAt },
+    ] }));
+    assert.deepEqual(topics.getMaintenanceGate().allowlist, []);
+    assert.equal(discussionModels.claim({ protocol: 2 }), null);
+    db.setMeta('discussion_maintenance_gate', JSON.stringify({ validationRunId: 'test', allowlist }));
+    db.setMeta('discussion_maintenance_generation', 'bad');
+    assert.equal(topics.getMaintenanceGate().mode, 'maintenance');
+    assert.equal(discussionModels.claim({ protocol: 2 }), null);
+    db.setMeta('discussion_maintenance_generation', '1');
+    assert.equal(topics.getMaintenanceGate().mode, 'validation');
+    assert.ok(discussionModels.claim({ protocol: 2 })?.token);
+  } finally { db.close(); }
+});
+
+test('v2 基线默认配置也拒绝旧 worker 领取，v2 worker 可正常领取', async () => {
+  const db = openDb(':memory:');
+  const app = buildApp({ db, config: { adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret',
+    dbPath: ':memory:', workerToken: 'test-worker', publicUrl: 'https://reports.test' } });
+  await app.ready();
+  try {
+    const cfg = defaultsV2();
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify({ active: cfg, changeId: cfg.id, activeContext: '[]', pending: null, refresh: null }));
+    db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,queued_at,created_at,updated_at)
+      VALUES('v2-baseline','测试','正文','test@example.com','queued','hash',datetime('now'),datetime('now'),datetime('now'))`);
+    const headers = { authorization: 'Bearer test-worker' };
+    for (const modelConfigProtocol of [0, 1]) {
+      const res = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers, payload: { modelConfigProtocol } });
+      assert.equal(res.statusCode, 409, res.body);
+      assert.match(res.body, /protocol 2/);
+    }
+    const res = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers, payload: { modelConfigProtocol: 2 } });
+    assert.equal(res.statusCode, 200, res.body);
+    assert.equal(res.json().topic.modelConfig.id, 'baseline-default');
+  } finally { await app.close(); db.close(); }
+});

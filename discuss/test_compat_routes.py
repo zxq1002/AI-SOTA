@@ -183,16 +183,37 @@ class LoopbackProxyTests(unittest.TestCase):
             upstream.server_close()
 
     def test_host_cannot_claim_a_council_seat_token(self):
+        host = self.proxy.issue_token("topic-host", 1, "lease-host", "r2", 1, 2, "host", "host-model", {
+            "id": "route-test", "models": {"host-model": {"upstreamModel": "host-model"}}})
         req = urllib.request.Request(
-            f"{self.proxy.base_url}/_council/seat-token",
-            data=b'{"seatId":"verifier","phase":"independent-advice"}',
-            headers={"Authorization": "Bearer fake", "X-Council-Seat-Secret": "fake"},
-            method="POST",
-        )
+            f"{self.proxy.base_url}/_council/dispatch",
+            data=b'{"seat":"verifier","phase":"independent-advice"}',
+            headers={"Authorization": f"Bearer {host}"}, method="POST")
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.opener.open(req)
-        self.assertEqual(ctx.exception.code, 400)
-        ctx.exception.close()
+        self.assertEqual(ctx.exception.code, 401)
+        req = urllib.request.Request(
+            f"{self.proxy.base_url}/v1/messages", data=b'{"model":"verifier-model"}',
+            headers={"x-api-key": host, "Content-Type": "application/json"}, method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(req)
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_missing_or_invalid_secret_never_contacts_upstream(self):
+        token = self.proxy.issue_token("t", 1, "l", "r2", 1, 2, "verifier", "seat-model", {
+            "id": "route-test", "endpoint": "http://127.0.0.1:9", "credentialRef": "test-ref",
+            "models": {"seat-model": {"upstreamModel": "upstream-model"}}})
+        for result in ("", worker.RouteConfigurationError("凭据文件不可读")):
+            with self.subTest(result=type(result).__name__):
+                kwargs = {"side_effect": result} if isinstance(result, Exception) else {"return_value": result}
+                req = urllib.request.Request(f"{self.proxy.base_url}/v1/messages", data=b'{"model":"seat-model"}',
+                    headers={"x-api-key": token, "Content-Type": "application/json"}, method="POST")
+                with patch.object(worker, "load_route_secret", **kwargs), patch.object(worker.urllib.request, "build_opener") as upstream:
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        self.opener.open(req)
+                    self.assertEqual(ctx.exception.code, 502)
+                    self.assertEqual(json.loads(ctx.exception.read())["error"]["type"], "route_configuration_error")
+                    upstream.assert_not_called()
 
     def test_stage_settings_strips_api_key_and_configured_seats_per_model_origin(self):
         # 1. stage_settings 绝不在命令行 JSON 中暴露 ANTHROPIC_API_KEY，并支持 apiKeyHelper
@@ -281,7 +302,7 @@ class LoopbackProxyTests(unittest.TestCase):
                 f"{self.proxy.base_url}/v1/messages",
                 data=json.dumps({"model": "seat-model"}).encode(),
                 headers={"x-api-key": token, "Content-Type": "application/json"}, method="POST")
-            with self.opener.open(req) as resp:
+            with patch.object(worker, "load_route_secret", return_value="test-secret"), self.opener.open(req) as resp:
                 self.assertEqual(resp.status, 200)
             time.sleep(0.1)
             proof = json.loads(self.proxy.ledger_file.read_text())[0]
@@ -290,6 +311,48 @@ class LoopbackProxyTests(unittest.TestCase):
             self.assertFalse(proof["modelVerified"])
         finally:
             upstream.shutdown(); upstream.server_close()
+
+
+class RouteConfigurationTests(unittest.TestCase):
+    def test_explicit_route_file_errors_do_not_fall_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "routes.json"
+            with patch.dict(os.environ, {"CLAUDE_ROUTES_FILE": str(path)}):
+                with self.assertRaisesRegex(worker.RouteConfigurationError, "不存在"):
+                    worker.load_registered_routes()
+                for raw in ("{", "[]", '{"routes":{}}'):
+                    path.write_text(raw)
+                    with self.assertRaisesRegex(worker.RouteConfigurationError, "格式错误"):
+                        worker.load_registered_routes()
+                path.write_text('{"routes":[]}')
+                self.assertEqual(worker.load_registered_routes(), [])
+
+    def test_absent_optional_system_routes_use_packaged_defaults(self):
+        default_read = Path.read_text
+        def read(path, *args, **kwargs):
+            if path == Path("/etc/ai-sota-routes.json"):
+                raise FileNotFoundError()
+            return default_read(path, *args, **kwargs)
+        with patch.dict(os.environ):
+            os.environ.pop("CLAUDE_ROUTES_FILE", None)
+            with patch.object(Path, "read_text", read):
+                self.assertIsInstance(worker.load_registered_routes(), list)
+
+    def test_secret_file_errors_are_visible_without_exposing_content(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "secrets.json"
+            with patch.dict(os.environ, {"CLAUDE_ROUTES_SECRETS_FILE": str(path),
+                    "WORKER_ROUTE_CREDENTIALS_FILE": "", "CREDENTIALS_DIRECTORY": ""}):
+                path.write_text('{"test-ref":"test-secret-do-not-log"}')
+                path.chmod(0o644)
+                with self.assertRaisesRegex(worker.RouteConfigurationError, "0600") as error:
+                    worker.load_route_secret("test-ref")
+                self.assertNotIn("test-secret-do-not-log", str(error.exception))
+                path.chmod(0o600)
+                self.assertEqual(worker.load_route_secret("test-ref"), "test-secret-do-not-log")
+                path.write_text("{")
+                with self.assertRaisesRegex(worker.RouteConfigurationError, "格式错误"):
+                    worker.load_route_secret("test-ref")
 
 
 class ObjectionProtocolAndQuorumTests(unittest.TestCase):

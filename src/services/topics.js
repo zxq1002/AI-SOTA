@@ -7,6 +7,7 @@ import { sha256, hashPassword, verifyPassword } from '../lib/auth.js';
 import { normEmail } from '../lib/mailer.js';
 import { readVersionState, headOf, reviewInputValid } from '../lib/version-state.js';
 import { computeConfigDigest } from './discussion-models.js';
+import { readDiscussionMaintenanceGate } from '../lib/discussion-maintenance.js';
 
 export const TOPIC_TITLE_MAX = 80;
 export const TOPIC_BODY_MAX = 1000;
@@ -436,47 +437,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
   }
 
   function getMaintenanceGate() {
-    const rawMode = db.getMeta(MAINTENANCE_MODE_KEY);
-    const rawGate = db.getMeta(MAINTENANCE_GATE_KEY);
-    const rawGen = db.getMeta('discussion_maintenance_generation');
-    let gate = { mode: 'normal', gateRevision: '1', maintenanceGeneration: 1, validationRunId: null, allowlist: [] };
-    if (rawGate) {
-      try { gate = { ...gate, ...JSON.parse(rawGate) }; } catch { /* ignore */ }
-    }
-    if (rawGen) {
-      const gNum = Number(rawGen);
-      if (Number.isFinite(gNum) && gNum > 0) {
-        gate.maintenanceGeneration = gNum;
-      }
-    }
-    const mode = rawMode || gate.mode;
-    if (!mode || mode === 'normal') {
-      gate.mode = 'normal';
-    } else if (mode === 'validation') {
-      // 封闭验收模式：必须具备有效的 validationRunId 与合规白名单，否则故障闭锁至 maintenance
-      if (!gate.validationRunId || typeof gate.validationRunId !== 'string' || !gate.validationRunId.trim()) {
-        gate.mode = 'maintenance';
-      } else if (!Array.isArray(gate.allowlist)) {
-        gate.mode = 'maintenance';
-      } else {
-        const nowMs = Date.now();
-        gate.allowlist = gate.allowlist.filter((item) => {
-          if (!item || typeof item !== 'object') return false;
-          if (!item.configDigest || !/^[0-9a-f]{64}$/i.test(item.configDigest)) return false;
-          if (!item.expiresAt) return false;
-          const exp = Date.parse(item.expiresAt);
-          if (!Number.isFinite(exp) || exp <= nowMs) return false;
-          return true;
-        });
-        gate.mode = 'validation';
-      }
-    } else if (mode === 'maintenance') {
-      gate.mode = 'maintenance';
-    } else {
-      // 未知、畸形模式字符串，故障闭锁！一律按 maintenance 处理，严禁自动恢复 normal
-      gate.mode = 'maintenance';
-    }
-    return gate;
+    return readDiscussionMaintenanceGate(db);
   }
 
   function setMaintenanceGate(gateInput, actor) {

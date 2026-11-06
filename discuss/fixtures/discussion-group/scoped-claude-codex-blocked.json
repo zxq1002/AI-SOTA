@@ -1,5 +1,5 @@
 {
-  "commit": "af22559f7c1407d8434230338659a48db6250d76",
+  "commit": "d343c8f13e097dbb759f5ab24c5a6348dbf5163e",
   "providers": [
     "claude",
     "codex"

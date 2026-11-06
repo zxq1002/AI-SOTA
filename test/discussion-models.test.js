@@ -1,8 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.js';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   createDiscussionModels,
+  loadRegisteredRoutes,
   MODEL_ROWS,
   cleanModelInventory,
   ROLES_V2,
@@ -432,7 +436,10 @@ test('v2 双重异构守卫：强行拦截同厂商/同家族/未知来源反例
   // 反例 2：跨 Runner 但实质同厂商同家族（例如 skeptic=opencode(openai/gpt) 与 verifier=codex(gpt)）
   const badCfg2 = defaultsV2();
   badCfg2.bindings[verifierRef] = {
+    ...badCfg2.bindings[verifierRef],
     runnerType: 'opencode',
+    modelId: 'openai/gpt-6.1-sol',
+    upstreamProviderId: 'openai',
     originVendor: 'openai',
     modelFamily: 'gpt',
     originAssurance: 'approved-route',
@@ -447,12 +454,9 @@ test('v2 双重异构守卫：强行拦截同厂商/同家族/未知来源反例
   // 反例 4：总厂商或总家族不足 2 家
   const badCfg4 = defaultsV2();
   const advisorRef = badCfg4.council.seats.find((s) => s.id === 'advisor').bindingRef;
-  badCfg4.bindings[advisorRef].originVendor = 'anthropic';
-  badCfg4.bindings[advisorRef].modelFamily = 'claude';
-  badCfg4.bindings[skepticRef].originVendor = 'anthropic';
-  badCfg4.bindings[skepticRef].modelFamily = 'claude';
-  badCfg4.bindings[verifierRef].originVendor = 'anthropic';
-  badCfg4.bindings[verifierRef].modelFamily = 'claude';
+  for (const ref of [advisorRef, skepticRef, verifierRef]) {
+    Object.assign(badCfg4.bindings[ref], { runnerType: 'claude', modelId: 'claude-opus-5-5', upstreamProviderId: null, routeId: 'native' });
+  }
   assert.throws(() => checkQuorumDiversity(badCfg4), /至少包含 2 家独立厂商/);
 });
 
@@ -925,4 +929,80 @@ test('save() 拒绝内联路由与长期密钥，只接受权威登记路由', (
       routeId: 'route-test-persist',
     }, 'admin'), /未登记的 Claude 路由/);
   } finally { db.close(); }
+});
+
+test('HTTP protocol 2 心跳启用设置，保存、领取、完成并绑定议题快照', async () => {
+  const db = openDb(':memory:');
+  const app = buildApp({ db, config: { adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret', secureCookies: false,
+    dbPath: ':memory:', workerToken: 'model-worker-token', publicUrl: 'https://reports.test' } });
+  await app.ready();
+  const headers = { authorization: 'Bearer model-worker-token' };
+  const models = createDiscussionModels(db, { audit: () => {} });
+  try {
+    const login = await app.inject({ method: 'POST', url: '/admin/login', payload: { username: 'admin', password: 'password-for-test' } });
+    const cookies = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
+    for (const protocol of [1, 2]) {
+      const heartbeat = await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers, payload: { modelConfig: { protocol } } });
+      assert.equal(heartbeat.statusCode, 200);
+      assert.equal(JSON.parse(db.getMeta('worker_status')).modelConfig.protocol, protocol);
+      assert.equal(models.info().capable, true);
+    }
+    const page = await app.inject({ url: '/admin/settings', cookies });
+    assert.match(page.body, /name="skeptic_model"/);
+    assert.ok(!page.body.includes("暂不能保存"));
+    const csrf = page.body.match(/name="_csrf" value="([^"]+)"/)[1];
+    const save = await app.inject({ method: 'POST', url: '/admin/settings/discussion-models', cookies,
+      payload: { _csrf: csrf, protocol: 2, revision: models.info().changeId, advisor_effort: 'null' } });
+    assert.equal(save.statusCode, 303, save.body);
+    assert.equal(models.info().pending.config.protocol, 2);
+    const jobReply = await app.inject({ method: 'POST', url: '/internal/worker/model-config/claim', headers, payload: { protocol: 2 } });
+    const job = jobReply.json().job;
+    assert.ok(job?.token, jobReply.body);
+    const finished = await app.inject({ method: 'POST', url: '/internal/worker/model-config/result', headers,
+      payload: { ...job, inventory: {}, results: ROLES_V2.map((r) => ({ id: r.id, status: 'passed', method: 'list', reason: 'ok' })) } });
+    assert.equal(finished.statusCode, 200, finished.body);
+    assert.equal(models.active().id, job.id);
+    assert.match((await app.inject({ url: "/admin/settings", cookies })).body, /name="host_runner"/);
+    assert.equal(models.active().bindings['binding-advisor'].effort, null);
+    assert.equal(models.active().rows.find((r) => r.id === 'advisor').effort, null);
+    const t = topic(db, 'http-v2-chain');
+    const claim = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers, payload: { modelConfigProtocol: 2 } });
+    assert.equal(claim.statusCode, 200, claim.body);
+    assert.equal(claim.json().topic.publicId, t.public_id);
+    assert.equal(claim.json().topic.modelConfig.id, job.id);
+    assert.equal(claim.json().topic.modelConfig.protocol, 2);
+    await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers, payload: { modelConfig: { protocol: 3 } } });
+    assert.equal(JSON.parse(db.getMeta('worker_status')).modelConfig, null);
+    assert.equal(models.info().capable, false);
+
+  } finally { await app.close(); db.close(); }
+});
+
+test('异构提示不能由声明厂商掩盖实际相同的执行器与模型', () => {
+  const cfg = defaultsV2();
+  for (const id of ['skeptic', 'advisor', 'verifier']) {
+    const ref = cfg.council.seats.find((s) => s.id === id).bindingRef;
+    Object.assign(cfg.bindings[ref], { runnerType: 'codex', modelId: 'gpt-6.1-sol', upstreamProviderId: null });
+  }
+  assert.throws(() => checkQuorumDiversity(cfg), /至少包含 2 家独立厂商/);
+});
+
+
+test('显式路由登记文件错误不能回退，服务端与 worker 采用相同的权威表', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'route-registry-'));
+  const previous = process.env.CLAUDE_ROUTES_FILE;
+  try {
+    process.env.CLAUDE_ROUTES_FILE = join(dir, 'routes.json');
+    assert.throws(() => loadRegisteredRoutes(), (error) => error.status === 503);
+    for (const raw of ['{', '[]', '{"routes":{}}']) {
+      writeFileSync(process.env.CLAUDE_ROUTES_FILE, raw);
+      assert.throws(() => loadRegisteredRoutes(), /路由登记文件/);
+    }
+    writeFileSync(process.env.CLAUDE_ROUTES_FILE, '{"routes":[]}');
+    assert.deepEqual(loadRegisteredRoutes(), []);
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_ROUTES_FILE;
+    else process.env.CLAUDE_ROUTES_FILE = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

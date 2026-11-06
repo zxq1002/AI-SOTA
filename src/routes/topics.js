@@ -603,8 +603,8 @@ export function createTopicRoutes(d) {
         const status = {
           at: new Date().toISOString(), version: String(b.version || '').slice(0, 40), host: String(b.host || '').slice(0, 80),
           state: String(b.state || '').slice(0, 40), message: String(b.message || '').slice(0, 500),
-          modelConfig: b.modelConfig?.protocol === 1 ? {
-            protocol: 1,
+          modelConfig: [1, 2].includes(b.modelConfig?.protocol) ? {
+            protocol: b.modelConfig.protocol,
             hostModel: String(b.modelConfig.hostModel || '').slice(0, 80),
             hostEffort: String(b.modelConfig.hostEffort || '').slice(0, 20),
             actualHostModel: String(b.modelConfig.actualHostModel || '').slice(0, 80),
@@ -656,7 +656,7 @@ export function createTopicRoutes(d) {
         const activeCfg = discussionModels.active();
         const activeProto = activeCfg.protocol || 1;
         const workerProto = req.body?.modelConfigProtocol || 0;
-        if (activeCfg.id !== 'default' && activeCfg.id !== 'baseline-default') {
+        if (!(activeProto === 1 && activeCfg.id === 'default')) {
           if (activeProto === 2 && workerProto < 2) {
             throw new UserError('当前模型配置需要支持 protocol 2 的新版执行器', 409);
           }

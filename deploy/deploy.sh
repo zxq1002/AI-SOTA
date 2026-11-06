@@ -394,6 +394,30 @@ cmd_reset_password() {
   if [ -n "$user" ]; then ok "管理员用户名：${B}${user}${N}"; fi
 }
 
+# 仅对齐已安装的非敏感执行组件；凭据不进入发布记录，也不自动恢复生产配置。
+discussion_bundle_digest() {
+  rsh "$SUDO bash -s" <<'REMOTE'
+set -euo pipefail
+cd /opt/ai-sota-discuss
+{
+  sha256sum worker.py model_capabilities.py agent-launch.sh council-seats.default.json claude-routes.default.json usage_collect.py check-claude-hook.py
+  find discussion-scripts -type f -print0 | sort -z | xargs -0 sha256sum
+  sha256sum /etc/sudoers.d/ai-sota-discuss /etc/systemd/system/ai-sota-discuss.service /etc/ai-sota-routes.json
+  jq -er '.commit | select(test("^[0-9a-f]{40}$"))' discussion-group.json
+} | sha256sum | cut -d' ' -f1
+REMOTE
+}
+
+check_discussion_rollback() {
+  [ "$DISCUSS_ENABLED" = "true" ] || return 0
+  local expected actual
+  expected=$(rsh "cat '$DEPLOY_DIR/discuss-releases/$1.sha256' 2>/dev/null") \
+    || die "回滚目标缺少讨论执行组件记录，请保持维护并按 docs/deployment.md 整包恢复"
+  actual=$(discussion_bundle_digest) || die "无法核对当前讨论执行组件，禁止仅回滚站点镜像"
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] && [ "$actual" = "$expected" ] \
+    || die "回滚目标与当前 worker、讨论组或路由版本不一致，请保持维护并整包恢复"
+}
+
 cmd_rollback() {
   detect_remote
   local prev
@@ -428,6 +452,7 @@ cmd_rollback() {
     die "已停止回滚。跨数据库迁移的回滚请先恢复升级前备份，操作步骤见 docs/deployment.md"
   fi
 
+  check_discussion_rollback "$prev"
   confirm "将从 $cur 回滚到 ${prev}，确认？" || exit 1
   step "回滚到 $prev"
   compose exec -T app node src/tasks.js backup >/dev/null 2>&1 && ok "回滚前已备份数据库" || warn "回滚前备份失败，继续回滚"
@@ -448,7 +473,8 @@ discuss_archive() { git -C "$DISCUSS_REPO_DIR" archive --format=tar "$DISCUSS_CO
 
 # 确定要同步的讨论组项目提交（默认为已验证版本），并导出到临时目录供兼容测试使用；须在本地测试之前完成
 prepare_discuss_repo() {
-  [ "$DISCUSS_ENABLED" = "true" ] && discuss_repo_ok || return 0
+  [ "$DISCUSS_ENABLED" = "true" ] || return 0
+  discuss_repo_ok || die "启用讨论执行器必须提供可用的 DISCUSS_REPO_DIR，禁止沿用未知旧副本"
   [[ "$DISCUSS_PINNED" =~ ^[0-9a-f]{40}$ ]] || die "discuss/discussion-group.lock 中缺少有效的 DISCUSSION_COMMIT"
   local ref="${DISCUSS_REPO_REF:-$DISCUSS_PINNED}"
   DISCUSS_COMMIT=$(git -C "$DISCUSS_REPO_DIR" rev-parse --verify -q "${ref}^{commit}") \
@@ -472,35 +498,36 @@ prepare_discuss_repo() {
 # 讨论组执行器：上传讨论组项目、执行器与安装脚本，在服务器上以 root 运行 discuss-setup.sh
 setup_discuss() {
   step "讨论组执行器（用户 ${DISCUSS_USER}，目录 ${DISCUSS_DIR}）"
-  if [ "$(rsh id -u)" != "0" ] && [ -z "$SUDO" ]; then warn "需要 root 或免密 sudo，跳过执行器部署"; return 0; fi
+  if [ "$(rsh id -u)" != "0" ] && [ -z "$SUDO" ]; then warn "需要 root 或免密 sudo，执行器部署失败"; return 1; fi
+  [ -n "$DISCUSS_COMMIT" ] || { warn "未确定讨论组提交，禁止混用服务器旧副本"; return 1; }
   local stage="$DEPLOY_DIR/.discuss-upload" out
-  rsh "rm -rf '$stage' && mkdir -p '$stage' && chmod 755 '$stage'"
+  rsh "rm -rf '$stage' && mkdir -p '$stage' && chmod 755 '$stage'" || return 1
   if [ -n "$DISCUSS_COMMIT" ]; then
-    discuss_archive | gzip | rsh "cat > '$stage/repo.tar.gz'"
+    discuss_archive | gzip | rsh "cat > '$stage/repo.tar.gz'" || return 1
     # 记录实际同步的版本：执行器随心跳上报，并在每个议题开始时写入后台动态
     local verified=false vfile
     [ "$DISCUSS_COMMIT" = "$DISCUSS_PINNED" ] && verified=true
-    vfile=$(mktemp)
+    vfile=$(mktemp) || return 1
     printf '{"repo":"%s","commit":"%s","pinned":"%s","verified":%s,"ref":"%s","deployed_at":"%s"}\n' \
       "$(sed -n 's/^DISCUSSION_REPO=//p' "$DISCUSS_LOCK" | tail -1)" "$DISCUSS_COMMIT" "$DISCUSS_PINNED" "$verified" \
       "$(printf '%s' "${DISCUSS_REPO_REF:-lock}" | tr -cd 'A-Za-z0-9._/-' | cut -c1-80)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$vfile"
-    rcp "$vfile" "$stage/discussion-group.json"
+    rcp "$vfile" "$stage/discussion-group.json" || return 1
     rm -f "$vfile"
     if $verified; then ok "讨论组项目 ${DISCUSS_COMMIT:0:12}（已验证版本，${DISCUSS_REPO_DIR}）"
     else warn "讨论组项目 ${DISCUSS_COMMIT:0:12}（未验证版本，已验证版本为 ${DISCUSS_PINNED:0:12}）"; fi
   else
     warn "未指定或找不到讨论组项目${DISCUSS_REPO_DIR:+ ${DISCUSS_REPO_DIR}}（用 DISCUSS_REPO_DIR 或 --discuss-repo 指定仓库根目录），沿用服务器上的现有副本"
   fi
-  rcp "$ROOT/discuss/worker.py" "$stage/worker.py"
-  rcp "$ROOT/discuss/model_capabilities.py" "$stage/model_capabilities.py"
-  rcp "$ROOT/discuss/council-seats.default.json" "$stage/council-seats.default.json"
-  rcp "$ROOT/discuss/claude-routes.default.json" "$stage/claude-routes.default.json"
-  rcp "$ROOT/discuss/usage_collect.py" "$stage/usage_collect.py"
-  rcp "$ROOT/deploy/bwrap-apparmor.sh" "$stage/bwrap-apparmor.sh"
-  rcp "$ROOT/scripts/check-claude-hook.py" "$stage/check-claude-hook.py"
-  rcp "$ROOT/deploy/agent-launch.sh" "$stage/agent-launch.sh"
-  rcp "$ROOT/deploy/discuss-setup.sh" "$stage/discuss-setup.sh"
-  out=$(rsh "$SUDO env DISCUSS_USER='$DISCUSS_USER' DISCUSS_WORKER_USER='$DISCUSS_WORKER_USER' DISCUSS_DIR='$DISCUSS_DIR' DEPLOY_DIR='$DEPLOY_DIR' STAGE='$stage' AGENTS_UPDATE='$DISCUSS_AGENTS_UPDATE' PLUGIN_UPDATE='$DISCUSS_PLUGIN_UPDATE' HOST_MODEL='$DISCUSS_HOST_MODEL' BWRAP_APPARMOR='$DISCUSS_BWRAP_APPARMOR' FORCE_RESTART='$RESTART_WORKER' bash '$stage/discuss-setup.sh'" 2>&1) || { printf '%s\n' "$out"; rsh "rm -rf '$stage'" || true; warn "执行器部署失败"; return 0; }
+  rcp "$ROOT/discuss/worker.py" "$stage/worker.py" || return 1
+  rcp "$ROOT/discuss/model_capabilities.py" "$stage/model_capabilities.py" || return 1
+  rcp "$ROOT/discuss/council-seats.default.json" "$stage/council-seats.default.json" || return 1
+  rcp "$ROOT/discuss/claude-routes.default.json" "$stage/claude-routes.default.json" || return 1
+  rcp "$ROOT/discuss/usage_collect.py" "$stage/usage_collect.py" || return 1
+  rcp "$ROOT/deploy/bwrap-apparmor.sh" "$stage/bwrap-apparmor.sh" || return 1
+  rcp "$ROOT/scripts/check-claude-hook.py" "$stage/check-claude-hook.py" || return 1
+  rcp "$ROOT/deploy/agent-launch.sh" "$stage/agent-launch.sh" || return 1
+  rcp "$ROOT/deploy/discuss-setup.sh" "$stage/discuss-setup.sh" || return 1
+  out=$(rsh "$SUDO env DISCUSS_USER='$DISCUSS_USER' DISCUSS_WORKER_USER='$DISCUSS_WORKER_USER' DISCUSS_DIR='$DISCUSS_DIR' DEPLOY_DIR='$DEPLOY_DIR' STAGE='$stage' AGENTS_UPDATE='$DISCUSS_AGENTS_UPDATE' PLUGIN_UPDATE='$DISCUSS_PLUGIN_UPDATE' HOST_MODEL='$DISCUSS_HOST_MODEL' BWRAP_APPARMOR='$DISCUSS_BWRAP_APPARMOR' FORCE_RESTART='$RESTART_WORKER' bash '$stage/discuss-setup.sh'" 2>&1) || { printf '%s\n' "$out"; rsh "rm -rf '$stage'" || true; warn "执行器部署失败"; return 1; }
   rsh "rm -rf '$stage'" || true
   printf '%s\n' "$out" | grep -v '^NEED_LOGIN' || true
   local need
@@ -512,6 +539,23 @@ setup_discuss() {
     case " $need " in *" codex "*) printf '      codex login --device-auth  # 设备码登录\n' ;; esac
     case " $need " in *" agy "*) printf '      agy                        # 按提示登录 Google 账号\n' ;; esac
   fi
+}
+
+finish_discussion_release() {
+  [ "$DISCUSS_ENABLED" = "true" ] || return 0
+  if ! setup_discuss; then
+    rsh "$SUDO systemctl stop ai-sota-discuss.service" || warn "无法停止执行器，请立即人工停服"
+    die "站点已切换，但执行器部署失败；部署未完成。请保持维护，核对整包版本后恢复"
+  fi
+  local bundle_digest
+  bundle_digest=$(discussion_bundle_digest) && [[ "$bundle_digest" =~ ^[0-9a-f]{64}$ ]] || {
+    rsh "$SUDO systemctl stop ai-sota-discuss.service" || true
+    die "无法记录执行组件版本，部署未完成，请保持维护"
+  }
+  rsh "mkdir -p '$DEPLOY_DIR/discuss-releases' && printf '%s\\n' '$bundle_digest' > '$DEPLOY_DIR/discuss-releases/$1.sha256'" || {
+    rsh "$SUDO systemctl stop ai-sota-discuss.service" || true
+    die "无法保存执行组件版本，部署未完成，请保持维护"
+  }
 }
 
 cmd_worker() {
@@ -721,13 +765,16 @@ EOF
     warn "应用容器未在运行，跳过升级前自动备份；若新版本健康检查未通过将无法自动恢复数据库"
   fi
 
+  # 升级前须由运维确认无在途议题并开启维护；切换期间先停止旧 worker，避免版本混用。
+  if [ "$DISCUSS_ENABLED" = "true" ]; then
+    rsh "if systemctl cat ai-sota-discuss.service >/dev/null 2>&1; then $SUDO systemctl stop ai-sota-discuss.service; fi" || die "无法停止旧执行器，已中止站点切换"
+  fi
   step "启动服务"
   local prev
   prev=$(rsh "tail -1 '$DEPLOY_DIR/releases' 2>/dev/null" || true)
   rsh "$DOCKER tag $IMAGE:$tag $IMAGE:latest"
   compose up -d --remove-orphans 2>&1 | tail -4
   if wait_healthy; then
-    rsh "echo '$tag' >> '$DEPLOY_DIR/releases'"
     ok "服务健康"
     reload_caddy
   else
@@ -786,7 +833,8 @@ EOF
   if [ "$code" = "200" ]; then ok "$url/healthz 可访问"
   else warn "暂时无法从本机访问 ${url}（HTTP ${code:-无响应}）。请确认 DNS 已解析到服务器、安全组放行 80/443；首次申请证书可能需要一两分钟"; fi
 
-  if [ "$DISCUSS_ENABLED" = "true" ]; then setup_discuss; fi
+  finish_discussion_release "$tag"
+  rsh "echo '$tag' >> '$DEPLOY_DIR/releases'"
 
   printf '\n%s部署完成%s  版本 %s\n' "$G$B" "$N" "$tag"
   printf '  站点      %s\n' "$url"

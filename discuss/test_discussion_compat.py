@@ -891,11 +891,14 @@ class LiveDiscussionGroup(unittest.TestCase):
             with opener.open(req, timeout=10) as response:
                 return response.read()
 
+        upstream_keys = []
+
         class Upstream(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
 
             def do_POST(self):
+                upstream_keys.append(self.headers.get("x-api-key"))
                 req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 data = json.dumps({"model": req["model"]}).encode()
                 self.send_response(200)
@@ -975,6 +978,7 @@ council_dispatch_member "$3" "$4"
         with patch.object(worker, "STATE_DIR", state), patch.object(worker, "REVIEW_SCRIPTS_DIR", Path(LIVE_DIR) / "scripts"), \
                 patch.object(worker, "seat_isolation_available", return_value=True), patch.object(worker, "run_agent", side_effect=fake_isolated_cli), \
                 patch.object(w, "get_route_by_id", return_value=route), patch.object(w, "report"), \
+                patch.object(worker, "load_route_secret", return_value="isolated-test-secret"), \
                 patch.dict(os.environ, {"ALLOW_HTTP_TEST": "1"}), \
                 patch.dict(self.box.env, {"COUNCIL_CONTROL_URL": w.proxy.base_url, "COUNCIL_CONTROL_KEY_FILE": str(key_file)}):
             with self.assertRaises(urllib.error.HTTPError) as bad:
@@ -990,6 +994,7 @@ council_dispatch_member "$3" "$4"
             stderr = (archive / "result/stderr.txt")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr + (stderr.read_text() if stderr.exists() else ""))
             self.assertEqual(len(set(issued)), 5)
+            self.assertEqual(upstream_keys, ["isolated-test-secret"] * 5)
             for token in issued:
                 self.assertNotIn(token, (archive / "verdict.json").read_text())
                 with self.assertRaises(urllib.error.HTTPError) as bad:

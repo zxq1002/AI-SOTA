@@ -85,9 +85,12 @@ test('关于页按锁定规约展示固定五席、强度与有效复审门槛�
   assert.match(page, /至少两席赞成/);
   assert.match(page, /已有报告再次审议/);
   assert.match(page, /11\.15\.3（讨论组固定副本）/);
-  assert.match(page, /2026 年 11 月 5 日/);
+  const lock = readFileSync(new URL('../discuss/discussion-group.lock', import.meta.url), 'utf8');
+  const [, year, month, day] = lock.match(/^DISCUSSION_VERIFIED_AT=(\d{4})-(\d{2})-(\d{2})$/m);
+  assert.ok(page.includes(`${year} 年 ${Number(month)} 月 ${Number(day)} 日`));
   assert.match(page, /依据 AI-Discussion-Group 项目规范 v2.0 与固定五席清单/);
-  assert.match(page, /锁定提交 af22559/);
+  const [, commit] = lock.match(/^DISCUSSION_COMMIT=([0-9a-f]{40})$/m);
+  assert.ok(page.includes(`锁定提交 ${commit.slice(0, 7)}`));
   // 规范 v1.8：顾问席或第二主持单席缺席按非强席位缺席规则采纳，强席位缺席仍不能作为通过依据
   assert.match(page, /质疑席或核验席缺席的轮次不作为通过依据；顾问席或第二主持单席临时缺席时，本轮照常采纳/);
   assert.match(page, /执行器发起 Codex 终审，复核终稿全文与自第 2 轮送审版以来的全部修订/);

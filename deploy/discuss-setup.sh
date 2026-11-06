@@ -351,10 +351,10 @@ if [ -f "$STAGE/repo.tar.gz" ]; then
     if [ -f "$WORKER_DIR/discussion-scripts/codex-review.sh" ]; then
       ok "讨论组终审入口只读副本已安装（$WORKER_DIR/discussion-scripts/）"
     else
-      warn "锁定的讨论组版本没有 scripts/codex-review.sh：执行器将在终审处暂停，直至升级讨论组锁定版本"
+      die "锁定的讨论组版本没有 scripts/codex-review.sh，安装失败"
     fi
   else
-    warn "无法从讨论组归档中取出 scripts/，保留原有的只读副本"
+    die "无法从讨论组归档中取出 scripts/，安装失败"
   fi
   rm -rf "$scripts_tmp"
 fi
@@ -473,7 +473,7 @@ else
   ok "执行器服务运行中（无变化）"
 fi
 sleep 2
-systemctl is-active --quiet "$SERVICE" || { journalctl -u "$SERVICE" -n 20 --no-pager || true; warn "执行器服务未能保持运行，见上方日志"; }
+systemctl is-active --quiet "$SERVICE" || { journalctl -u "$SERVICE" -n 20 --no-pager || true; die "执行器服务未能保持运行，安装失败，见上方日志"; }
 
 printf '\n  Claude Code 登录后（升级 CLI 后也建议），请在服务器执行一次真实自检（hook 改写与阶段会话插件停用），消耗两次短 Haiku 会话额度：\n'
 printf '    sudo -H -u %s -- %s/agent-launch.sh /usr/bin/python3 %s/check-claude-hook.py\n' "$DISCUSS_USER" "$WORKER_DIR" "$WORKER_DIR"

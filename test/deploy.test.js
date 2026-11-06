@@ -359,3 +359,117 @@ auto_rollback`;
 
 
 
+
+function deployFunction(name) {
+  const src = readFileSync('deploy/deploy.sh', 'utf8');
+  const start = src.indexOf(`${name}() {`);
+  assert.ok(start >= 0);
+  return src.slice(start, src.indexOf('\n}\n', start) + 3);
+}
+
+test('执行器安装和上传失败均返回失败，不能继续报告部署成功', () => {
+  for (const failure of ['install', 'upload']) {
+    const harness = `set -euo pipefail
+DEPLOY_DIR=/tmp/test-release
+DISCUSS_ENABLED=true
+DISCUSS_USER=aidg
+DISCUSS_WORKER_USER=aidg-worker
+DISCUSS_DIR=/tmp/discussion
+DISCUSS_COMMIT=${'a'.repeat(40)}
+DISCUSS_PINNED=$DISCUSS_COMMIT
+DISCUSS_REPO_DIR=/tmp/repo
+DISCUSS_LOCK=${shellQuote(resolve('discuss/discussion-group.lock'))}
+DISCUSS_REPO_REF=''
+DISCUSS_AGENTS_UPDATE=false
+DISCUSS_PLUGIN_UPDATE=false
+DISCUSS_HOST_MODEL=''
+DISCUSS_BWRAP_APPARMOR=true
+RESTART_WORKER=false
+ROOT=${shellQuote(resolve('.'))}
+SUDO=''
+step() { :; }
+ok() { :; }
+warn() { echo "$*" >&2; }
+die() { echo "$*" >&2; exit 1; }
+rsh() {
+  case "$*" in
+    'id -u') echo 0 ;;
+    *'systemctl stop'*) echo WORKER_STOPPED ;;
+    *"bash '"*) ${failure === 'install' ? 'echo INSTALL_FAILED; return 8' : ':'} ;;
+  esac
+}
+rcp() { ${failure === 'upload' ? 'return 9' : ':'}; }
+discuss_archive() { echo archive; }
+${deployFunction('setup_discuss')}
+${deployFunction('finish_discussion_release')}
+finish_discussion_release test-release
+echo 部署完成`;
+    const res = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stderr, /部署未完成/);
+    assert.match(res.stdout, /WORKER_STOPPED/);
+    assert.ok(!res.stdout.includes('部署完成'));
+  }
+});
+
+test('执行组件回滚校验拒绝缺少记录和版本不匹配，只接受相同组件', () => {
+  for (const [expected, actual, status] of [['', 'a'.repeat(64), 1], ['a'.repeat(64), 'b'.repeat(64), 1], ['a'.repeat(64), 'a'.repeat(64), 0]]) {
+    const harness = `set -euo pipefail
+DISCUSS_ENABLED=true
+DEPLOY_DIR=/tmp/test-release
+rsh() { printf '%s' '${expected}'; }
+discussion_bundle_digest() { printf '%s' '${actual}'; }
+die() { echo "$*" >&2; exit 1; }
+${deployFunction('check_discussion_rollback')}
+${deployFunction('cmd_rollback')}
+# 通过完整回滚函数验证：拒绝必须发生在修改镜像之前。
+detect_remote() { :; }
+get_db_schema_version() { echo 21; }
+get_image_max_schema() { echo 21; }
+confirm() { return 0; }
+step() { :; }
+ok() { :; }
+compose() { :; }
+wait_healthy() { return 0; }
+IMAGE=test-image
+DOCKER=docker
+rsh() {
+ case "$*" in
+  *'tail -2'*) echo previous ;;
+  *'tail -1'*) echo current ;;
+  *'cat '*) printf '%s' '${expected}' ;;
+  *'docker tag'*) echo IMAGE_CHANGED ;;
+ esac
+}
+cmd_rollback`;
+    const res = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(res.status, status, res.stdout + res.stderr);
+    assert.equal(res.stdout.includes('IMAGE_CHANGED'), status === 0);
+    if (status) assert.match(res.stderr, /整包恢复/);
+  }
+});
+
+test('完整执行器安装后才能记录发布，记录失败或摘要无效时停止 worker', () => {
+  for (const scenario of ['success', 'bad-digest', 'record-failed']) {
+    const harness = `set -euo pipefail
+DISCUSS_ENABLED=true
+DEPLOY_DIR=/tmp/test-release
+SUDO=''
+setup_discuss() { return 0; }
+discussion_bundle_digest() { echo '${scenario === 'bad-digest' ? '' : 'a'.repeat(64)}'; }
+rsh() {
+ case "$*" in
+  *'systemctl stop'*) echo WORKER_STOPPED ;;
+  *'mkdir -p'*) ${scenario === 'record-failed' ? 'return 1' : 'echo VERSION_RECORDED'} ;;
+ esac
+}
+die() { echo "$*" >&2; exit 1; }
+${deployFunction('finish_discussion_release')}
+finish_discussion_release test-release
+echo 部署完成`;
+    const res = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(res.status, scenario === 'success' ? 0 : 1, res.stdout + res.stderr);
+    assert.equal(res.stdout.includes('部署完成'), scenario === 'success');
+    assert.equal(res.stdout.includes('WORKER_STOPPED'), scenario !== 'success');
+  }
+});

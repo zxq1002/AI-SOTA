@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { UserError } from './store.js';
+import { readDiscussionMaintenanceGate } from '../lib/discussion-maintenance.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,29 +27,18 @@ function canonicalizeRouteModels(models) {
 }
 
 export function loadRegisteredRoutes() {
-  const byId = new Map();
-  if (fs.existsSync(DEFAULT_ROUTES_PATH)) {
-    try {
-      const data = JSON.parse(fs.readFileSync(DEFAULT_ROUTES_PATH, 'utf-8'));
-      if (Array.isArray(data.routes)) {
-        for (const r of data.routes) {
-          if (r?.id) byId.set(r.id, r);
-        }
-      }
-    } catch { /* fallback */ }
-  }
   const customPath = process.env.CLAUDE_ROUTES_FILE || '/etc/ai-sota-routes.json';
-  if (fs.existsSync(customPath)) {
+  for (const [index, file] of [customPath, DEFAULT_ROUTES_PATH].entries()) {
     try {
-      const data = JSON.parse(fs.readFileSync(customPath, 'utf-8'));
-      if (Array.isArray(data.routes)) {
-        for (const r of data.routes) {
-          if (r?.id) byId.set(r.id, r);
-        }
-      }
-    } catch { /* fallback */ }
+      const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      if (!data || !Array.isArray(data.routes)) throw new Error('invalid routes');
+      return data.routes;
+    } catch (error) {
+      if (index === 0 && error.code === 'ENOENT' && !process.env.CLAUDE_ROUTES_FILE) continue;
+      throw new UserError(`路由登记文件无法读取或格式错误：${file}`, 503);
+    }
   }
-  return Array.from(byId.values());
+  return [];
 }
 
 export const RUNNER_TYPES = ['claude', 'codex', 'agy', 'opencode'];
@@ -100,7 +90,9 @@ export function inferOrigin(runnerType, modelId = '', upstreamProviderId = null,
       const routes = loadRegisteredRoutes();
       const route = routes.find((r) => r.id === routeId);
       if (route) {
-        return { vendor: route.originVendor, family: route.modelFamily, assurance: 'approved-route' };
+        const mapped = route.models?.[rawModel];
+        if (!mapped) return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
+        return { vendor: mapped.originVendor || route.originVendor, family: mapped.modelFamily || route.modelFamily, assurance: route.originAssurance || 'approved-route' };
       }
       return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
     }
@@ -219,7 +211,7 @@ export function defaultsV2() {
       safetyRevision: 'qualified-policy-v2',
     },
     engine: {
-      discussionCommit: 'af22559f7c1407d8434230338659a48db6250d76',
+      discussionCommit: 'd343c8f13e097dbb759f5ab24c5a6348dbf5163e',
       pluginCommit: 'f6f3c73dea5d664d29a1212efb714b304ddc0741',
     },
   };
@@ -553,7 +545,7 @@ export function attachRowsProjection(config) {
       id: mr.id,
       provider: b.runnerType || mr.provider,
       model: b.modelId || mr.model,
-      effort: b.effort || mr.effort,
+      effort: b.effort === null ? null : (b.effort ?? mr.effort),
     };
   });
   return config;
@@ -591,19 +583,20 @@ export function checkQuorumDiversity(config) {
     throw new UserError('缺少投票席位配置（质疑席、顾问席、核验席）');
   }
 
-  const list = [skepticBinding, advisorBinding, verifierBinding];
-  for (const b of list) {
+  // 统一按执行器、模型和权威路由推断，展示路径也不采用自报厂商制造异构。
+  const list = [skepticBinding, advisorBinding, verifierBinding].map((b) => {
     if (b.originAssurance !== 'approved-route') {
       throw new UserError('投票席位包含未经审核的未知来源（originAssurance: unknown），禁止准入');
     }
-    if (b.modelId && b.runnerType !== 'claude') {
-      const ext = extractBindingFields(b, { strict: true, label: '投票席位' });
-      const inferred = inferOrigin(ext.runnerType, ext.modelId, ext.upstreamProviderId);
-      if (inferred.assurance !== 'approved-route') {
-        throw new UserError('投票席位包含未经审核的未知来源（originAssurance: unknown），禁止准入');
-      }
+    if (config.protocol !== 2) return b;
+    const ext = extractBindingFields(b, { strict: true, label: '投票席位' });
+    const inferred = inferOrigin(ext.runnerType, ext.modelId, ext.upstreamProviderId, b.routeId);
+    if (inferred.assurance !== 'approved-route') {
+      throw new UserError('投票席位包含未经审核的未知来源（originAssurance: unknown），禁止准入');
     }
-  }
+    return { originVendor: inferred.vendor, modelFamily: inferred.family };
+  });
+  [skepticBinding, advisorBinding, verifierBinding] = list;
 
   const uniqueVendors = new Set(list.map((b) => b.originVendor));
   const uniqueFamilies = new Set(list.map((b) => b.modelFamily));
@@ -1018,7 +1011,7 @@ export function createDiscussionModels(db, { audit }) {
       const deployed = MODEL_ROWS[0];
       primaryDefaultChanged = primary && (primary.model !== deployed.model || primary.effort !== deployed.effort);
     }
-    const maintenanceMode = db.getMeta('discussion_maintenance_mode') || 'normal';
+    const maintenanceMode = getMaintenanceGate().mode;
     return { ...state, capable: capable(), host, primaryDefaultChanged, maintenanceMode,
       registeredRoutes: validateCompatibleRoutes(loadRegisteredRoutes()).map((r) => ({ id: r.id, name: r.name || r.id, version: r.version })) };
   };
@@ -1130,28 +1123,7 @@ export function createDiscussionModels(db, { audit }) {
   }
 
   function getMaintenanceGate() {
-    const rawMode = db.getMeta('discussion_maintenance_mode');
-    const rawGate = db.getMeta('discussion_maintenance_gate');
-    const rawGen = db.getMeta('discussion_maintenance_generation');
-    let gate = { mode: 'normal', gateRevision: '1', maintenanceGeneration: 1, validationRunId: null, allowlist: [] };
-    if (rawGate) {
-      try { gate = { ...gate, ...JSON.parse(rawGate) }; } catch { /* ignore */ }
-    }
-    if (rawGen) {
-      const gNum = Number(rawGen);
-      if (Number.isFinite(gNum) && gNum > 0) {
-        gate.maintenanceGeneration = gNum;
-      }
-    }
-    const mode = rawMode || gate.mode;
-    if (!mode || mode === 'normal') {
-      gate.mode = 'normal';
-    } else if (['maintenance', 'validation'].includes(mode)) {
-      gate.mode = mode;
-    } else {
-      gate.mode = 'maintenance';
-    }
-    return gate;
+    return readDiscussionMaintenanceGate(db);
   }
 
   function claim({ protocol }) {

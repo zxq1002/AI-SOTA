@@ -69,7 +69,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -111,16 +111,25 @@ MODEL_QUERY = Path(__file__).resolve().parent / "model_capabilities.py"
 CLAUDE_ROUTES_DEFAULT_FILE = Path(__file__).resolve().parent / "claude-routes.default.json"
 
 
+class RouteConfigurationError(RuntimeError):
+    """路由或凭据配置不可用；错误只含路径与引用，不含敏感内容。"""
+
+
 def load_registered_routes():
-    custom = os.environ.get("CLAUDE_ROUTES_FILE", "/etc/ai-sota-routes.json")
-    for p in (Path(custom), CLAUDE_ROUTES_DEFAULT_FILE):
-        if p.is_file():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data.get("routes"), list):
-                    return data["routes"]
-            except Exception:
-                pass
+    custom = os.environ.get("CLAUDE_ROUTES_FILE") or "/etc/ai-sota-routes.json"
+    for index, p in enumerate((Path(custom), CLAUDE_ROUTES_DEFAULT_FILE)):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("routes"), list):
+                raise ValueError("invalid routes")
+            return data["routes"]
+        except FileNotFoundError:
+            # 未配置可选系统登记文件时才采用随包默认值；显式路径失效不能静默切换。
+            if index == 0 and not os.environ.get("CLAUDE_ROUTES_FILE"):
+                continue
+            raise RouteConfigurationError(f"路由登记文件不存在：{p}") from None
+        except (OSError, ValueError, UnicodeError):
+            raise RouteConfigurationError(f"路由登记文件无法读取或格式错误：{p}") from None
     return []
 
 
@@ -143,20 +152,21 @@ def load_route_secret(credential_ref, route_id=""):
         if sp.is_file():
             try:
                 st = sp.stat()
-                if st.st_uid == os.geteuid() and (st.st_mode & 0o077 == 0):
-                    secrets_data = json.loads(sp.read_text(encoding="utf-8"))
-                    if isinstance(secrets_data, dict):
-                        for r in refs:
-                            if r in secrets_data:
-                                val = secrets_data[r]
-                                if isinstance(val, dict):
-                                    s = val.get("secret") or val.get("apiKey") or ""
-                                    if s:
-                                        return str(s).strip()
-                                elif val:
-                                    return str(val).strip()
-            except Exception:
-                pass
+                if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                    raise RouteConfigurationError(f"凭据文件须由调度器持有且权限不宽于 0600：{sp}")
+                secrets_data = json.loads(sp.read_text(encoding="utf-8"))
+                if not isinstance(secrets_data, dict):
+                    raise ValueError("invalid credentials")
+                for r in refs:
+                    if r in secrets_data:
+                        val = secrets_data[r]
+                        if isinstance(val, dict):
+                            val = val.get("secret") or val.get("apiKey") or ""
+                        if val and isinstance(val, str):
+                            return val.strip()
+            except (OSError, ValueError, UnicodeError):
+                raise RouteConfigurationError(f"凭据文件无法读取或格式错误：{sp}") from None
+
     for r in refs:
         env_key = f"ROUTE_SECRET_{re.sub(r'[^A-Za-z0-9_]', '_', r.upper())}"
         if os.environ.get(env_key):
@@ -386,7 +396,14 @@ class LoopbackProxy:
                     self._send_error_json(403, "invalid_request_error", "Upstream endpoint must use HTTPS")
                     return
 
-                secret = load_route_secret(route.get("credentialRef", ""), route.get("id", ""))
+                try:
+                    secret = load_route_secret(route.get("credentialRef", ""), route.get("id", ""))
+                    if not secret:
+                        raise RouteConfigurationError(f"兼容路由缺少凭据：{route.get('id', '')}")
+                except (RouteConfigurationError, OSError) as exc:
+                    log(f"代理拒绝上游请求：{exc}")
+                    self._send_error_json(502, "route_configuration_error", "Registered route credentials are unavailable; check worker configuration")
+                    return
 
                 target_url = endpoint.rstrip("/") + path
                 if "?" in self.path:
@@ -3830,16 +3847,19 @@ class Worker:
                             rid = b.get("routeId")
                             if rid and rid not in ("native", "route-anthropic-native"):
                                 used_routes.add(rid)
-                registered = {r.get("id"): r for r in load_registered_routes() if isinstance(r, dict)}
-                for rid in sorted(used_routes):
-                    r = registered.get(rid)
-                    if not r:
-                        msg = f"兼容路由 {rid} 未登记"
-                        break
-                    sec = load_route_secret(r.get("credentialRef", ""), r.get("id", ""))
-                    if not sec and os.environ.get("NODE_ENV") != "test":
-                        msg = f"兼容路由 {rid} 缺少凭证配置"
-                        break
+                try:
+                    registered = {r.get("id"): r for r in load_registered_routes() if isinstance(r, dict)}
+                    for rid in sorted(used_routes):
+                        r = registered.get(rid)
+                        if not r:
+                            msg = f"兼容路由 {rid} 未登记"
+                            break
+                        sec = load_route_secret(r.get("credentialRef", ""), r.get("id", ""))
+                        if not sec and os.environ.get("NODE_ENV") != "test":
+                            msg = f"兼容路由 {rid} 缺少凭证配置"
+                            break
+                except (RouteConfigurationError, OSError) as exc:
+                    msg = str(exc)
         self.ready_at, self.ready_msg = time.time(), msg
         return msg
 
