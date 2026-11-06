@@ -192,7 +192,10 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
   const tr = input.closest('tr');
   if (!tr) continue;
   const select = tr.querySelector('select[name$="_effort"]');
-  if (!select) continue;
+  if (!select) {
+    console.warn('讨论组模型行未找到匹配的思考强度下拉框：', input.name);
+    continue;
+  }
   const runnerSelect = tr.querySelector('select[name$="_runner"]');
   const routeSelect = tr.querySelector('select[name$="_routeId"]');
 

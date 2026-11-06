@@ -1007,6 +1007,32 @@ test('显式路由登记文件错误不能回退，服务端与 worker 采用相
   }
 });
 
+test('讨论组模型视图契约：锁定所有角色的 runner/model/effort/routeId 控件属性与 datalist ID', () => {
+  const { db, models, online } = fixture();
+  try {
+    online(2);
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify({
+      changeId: 'v2-active',
+      active: defaultsV2(),
+      pending: null,
+      inventory: null,
+      refresh: null,
+    }));
+    const html = String(discussionModelsBlock(models.info(), 'csrf'));
+    for (const role of ROLES_V2) {
+      assert.match(html, new RegExp(`name="${role.id}_runner"`), `缺少 ${role.id}_runner`);
+      assert.match(html, new RegExp(`name="${role.id}_model"`), `缺少 ${role.id}_model`);
+      assert.match(html, new RegExp(`name="${role.id}_effort"`), `缺少 ${role.id}_effort`);
+      assert.match(html, new RegExp(`name="${role.id}_routeId"`), `缺少 ${role.id}_routeId`);
+    }
+    for (const rt of RUNNER_TYPES) {
+      assert.match(html, new RegExp(`id="model-catalog-${rt}"`), `缺少 model-catalog-${rt}`);
+    }
+  } finally {
+    db.close();
+  }
+});
+
 test('前端 admin.js 精准校验思考强度下拉框，不误伤 runner/route 下拉框且支持 runner 联动', async () => {
   const { readFileSync } = await import('node:fs');
   const vm = await import('node:vm');
@@ -1094,7 +1120,7 @@ test('前端 admin.js 精准校验思考强度下拉框，不误伤 runner/route
   };
 
   const script = readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8');
-  vm.runInNewContext(script, { document, window: {} });
+  vm.runInNewContext(script, { document, console, window: {} });
 
   // 1. runnerSelect 绝不能被误判为不合规，其 options 也不应被禁用
   assert.equal(runnerSelect.validityMessage, '');
@@ -1122,4 +1148,28 @@ test('前端 admin.js 精准校验思考强度下拉框，不误伤 runner/route
   runnerSelect.fire('change');
   assert.equal(input.getAttribute('list'), 'model-catalog-agy');
   assert.equal(routeSelect.disabled, true);
+  // C 状态决策核验：模型 claude-sonnet-5-5 未在 agy 目录中，前端按设计不拦截输入框（支持自定义/兼容路由模型），
+  // efforts 解禁放宽，最终可用性统一交给后端执行器探针核验
+  assert.equal(input.validityMessage, '');
+  assert.equal(effortSelect.validityMessage, '');
+  assert.equal(effortOptions.every((o) => !o.disabled), true);
+
+  // 6. 视图漂移防护：若行内丢失 select[name$="_effort"]，触发 console.warn 显式报警而非静默失效
+  const warnings = [];
+  const fakeConsole = { warn: (...args) => warnings.push(args.join(' ')) };
+  const orphanInput = createEl('input', { name: 'orphan_model', list: 'model-catalog-claude' }, 'claude-sonnet-5-5');
+  const orphanTr = { querySelector: () => null };
+  orphanInput.closest = () => orphanTr;
+  const docWithOrphan = {
+    querySelector() { return null; },
+    querySelectorAll(sel) {
+      if (sel === '#discussion-models input[list]') return [orphanInput];
+      return [];
+    },
+    getElementById() { return catalogClaude; },
+    addEventListener() {},
+  };
+  vm.runInNewContext(script, { document: docWithOrphan, console: fakeConsole, window: {} });
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /讨论组模型行未找到匹配的思考强度下拉框/);
 });
