@@ -19,7 +19,7 @@ function canonicalizeRouteModels(models) {
       sorted[mKey] = {
         modelFamily: String(mVal.modelFamily || '').trim(),
         originVendor: String(mVal.originVendor || '').trim(),
-        upstreamModel: String(mVal.upstreamModel || (mKey === '*' ? '*' : mKey)).trim(),
+        upstreamModel: String(mVal.upstreamModel || mKey).trim(),
       };
     }
   }
@@ -28,12 +28,16 @@ function canonicalizeRouteModels(models) {
 
 export function loadRegisteredRoutes() {
   if (process.env.CLAUDE_ROUTES_JSON) {
+    let data;
     try {
-      const data = JSON.parse(process.env.CLAUDE_ROUTES_JSON);
-      if (data && Array.isArray(data.routes)) return data.routes;
+      data = JSON.parse(process.env.CLAUDE_ROUTES_JSON);
     } catch {
-      throw new UserError('环境变量 CLAUDE_ROUTES_JSON 格式错误', 503);
+      throw new UserError('环境变量 CLAUDE_ROUTES_JSON 格式错误：JSON 解析失败', 503);
     }
+    if (!data || typeof data !== 'object' || !Array.isArray(data.routes)) {
+      throw new UserError('环境变量 CLAUDE_ROUTES_JSON 格式错误：必须为包含 routes 数组的 JSON 对象', 503);
+    }
+    return data.routes;
   }
   const customPath = process.env.CLAUDE_ROUTES_FILE || '/etc/ai-sota-routes.json';
   for (const [index, file] of [customPath, DEFAULT_ROUTES_PATH].entries()) {
@@ -359,7 +363,7 @@ export function validateCompatibleRoutes(routes, config = null) {
         if (mKey !== '*' && !identifier(mKey)) continue;
         if (mVal && typeof mVal === 'object') {
           cleanRoute.models[mKey] = {
-            upstreamModel: String(mVal.upstreamModel || (mKey === '*' ? '*' : mKey)).trim(),
+            upstreamModel: String(mVal.upstreamModel || mKey).trim(),
             originVendor: text(mVal.originVendor || cleanRoute.originVendor, 50),
             modelFamily: text(mVal.modelFamily || cleanRoute.modelFamily, 50),
           };
@@ -730,7 +734,7 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
       binding.routeId = effectiveRoute.id;
       binding.routeRevision = String(effectiveRoute.version || '1');
 
-      const mapped = effectiveRoute.models?.[binding.modelId];
+      const mapped = effectiveRoute.models?.[binding.modelId] || effectiveRoute.models?.['*'];
       let expVendor;
       let expFamily;
       let expAssurance;
@@ -743,7 +747,7 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
         expFamily = 'claude';
         expAssurance = 'approved-route';
       } else {
-        throw new UserError(`所选路由 ${effectiveRoute.id} 未包含模型 ${binding.modelId} 的显式映射`);
+        throw new UserError(`所选路由 ${effectiveRoute.id} 未包含模型 ${binding.modelId} 的显式映射或通配符映射`);
       }
       if (
         (binding.originVendor && !['unknown', 'anthropic', expVendor].includes(binding.originVendor)) ||

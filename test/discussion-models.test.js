@@ -770,15 +770,27 @@ test('兼容路由准入与核验席策略：跨席位路由一致性、显式�
     unregCfg.bindings['binding-verifier'].routeId = 'unregistered-gateway';
     assert.throws(() => checkModelConfig(unregCfg), /未登记的 Claude 路由/);
 
-    // 3. 路由未显式映射的模型拒绝准入
+    // 3a. 路由未显式映射且无通配符的模型拒绝准入（例如原生直连路由下传入非 claude/anthropic 且未映射的模型）
     const unmappedCfg = defaultsV2();
     unmappedCfg.id = 'unmapped-model-cfg';
     unmappedCfg.configId = 'unmapped-model-cfg';
-    unmappedCfg.bindings['binding-host'].routeId = 'route-deepseek-compat';
-    unmappedCfg.bindings['binding-primary-chair'].routeId = 'route-deepseek-compat';
-    unmappedCfg.bindings['binding-verifier'].routeId = 'route-deepseek-compat';
-    unmappedCfg.bindings['binding-verifier'].modelId = 'claude-unmapped-custom-model';
-    assert.throws(() => checkModelConfig(unmappedCfg), /未包含模型 claude-unmapped-custom-model 的显式映射/);
+    unmappedCfg.bindings['binding-host'].routeId = 'native';
+    unmappedCfg.bindings['binding-primary-chair'].routeId = 'native';
+    unmappedCfg.bindings['binding-verifier'].routeId = 'native';
+    unmappedCfg.bindings['binding-verifier'].modelId = 'unmapped-gpt-4o';
+    assert.throws(() => checkModelConfig(unmappedCfg), /未包含模型 unmapped-gpt-4o 的显式映射或通配符映射/);
+
+    // 3b. 包含通配符 * 的路由（如 route-deepseek-compat）：未显式列出的新模型通过通配符准入
+    const wildcardCfg = defaultsV2();
+    wildcardCfg.id = 'wildcard-model-cfg';
+    wildcardCfg.configId = 'wildcard-model-cfg';
+    wildcardCfg.bindings['binding-host'].routeId = 'route-deepseek-compat';
+    wildcardCfg.bindings['binding-primary-chair'].routeId = 'route-deepseek-compat';
+    wildcardCfg.bindings['binding-verifier'].routeId = 'route-deepseek-compat';
+    wildcardCfg.bindings['binding-verifier'].modelId = 'deepseek-v5-preview';
+    const checkedWildcard = checkModelConfig(wildcardCfg);
+    assert.equal(checkedWildcard.bindings['binding-verifier'].originVendor, 'deepseek');
+    assert.equal(checkedWildcard.bindings['binding-verifier'].modelFamily, 'deepseek');
 
     // 4. 正确配置 DeepSeek 兼容路由：核验席实际为 deepseek 模型时派生 ordinary_required 策略
     const compatCfg = defaultsV2();
@@ -1042,6 +1054,29 @@ test('兼容路由配置化：CLAUDE_ROUTES_JSON 环境变量优先，并支持�
     const origin = inferOrigin('claude', 'new-model-2027', null, 'route-env-custom');
     assert.equal(origin.vendor, 'custom-vendor');
     assert.equal(origin.family, 'custom-family');
+
+    // 端到端 checkModelConfig 校验通过，通配符在保存路径生效
+    const envCfg = defaultsV2();
+    envCfg.id = 'env-route-cfg';
+    envCfg.configId = 'env-route-cfg';
+    envCfg.routes = routes;
+    for (const bKey of ['binding-host', 'binding-primary-chair', 'binding-verifier']) {
+      envCfg.bindings[bKey].routeId = 'route-env-custom';
+      envCfg.bindings[bKey].modelId = 'new-model-2027';
+    }
+    const validatedEnv = checkModelConfig(envCfg);
+    assert.equal(validatedEnv.bindings['binding-verifier'].originVendor, 'custom-vendor');
+    assert.equal(validatedEnv.bindings['binding-verifier'].modelFamily, 'custom-family');
+
+    // 非法 schema 或破损 JSON 必须显式失败，严禁静默回退默认文件
+    process.env.CLAUDE_ROUTES_JSON = '{"routes": "not-an-array"}';
+    assert.throws(() => loadRegisteredRoutes(), /CLAUDE_ROUTES_JSON 格式错误：必须为包含 routes 数组的 JSON 对象/);
+
+    process.env.CLAUDE_ROUTES_JSON = JSON.stringify([{ id: 'top-level-array' }]);
+    assert.throws(() => loadRegisteredRoutes(), /CLAUDE_ROUTES_JSON 格式错误：必须为包含 routes 数组的 JSON 对象/);
+
+    process.env.CLAUDE_ROUTES_JSON = '{"routes": [broken';
+    assert.throws(() => loadRegisteredRoutes(), /CLAUDE_ROUTES_JSON 格式错误：JSON 解析失败/);
   } finally {
     if (previousJson === undefined) delete process.env.CLAUDE_ROUTES_JSON;
     else process.env.CLAUDE_ROUTES_JSON = previousJson;
@@ -1072,6 +1107,9 @@ test('讨论组模型视图契约：锁定所有角色的 runner/model/effort/ro
     assert.match(html, /id="model-catalog-route-route-deepseek-compat"/, '缺少兼容路由 datalist');
     assert.match(html, /value="deepseek-flash"/, '缺少 deepseek-flash 选项');
     assert.match(html, /value="deepseek-v4-pro"/, '缺少 deepseek-v4-pro 选项');
+    assert.doesNotMatch(html, /<option value="\*"/, '通配符 * 严禁渲染为 datalist 选项');
+    assert.match(html, /value="deepseek-chat"[^>]*>deepseek-chat（映射至 deepseek-flash）<\/option>/, '历史别名选项需展示映射提示');
+    assert.doesNotMatch(html, /id="model-catalog-route-route-deepseek-compat"[^>]*data-efforts/, '兼容路由 datalist 不预置固定 data-efforts');
   } finally {
     db.close();
   }
@@ -1215,6 +1253,9 @@ test('前端 admin.js 精准校验思考强度下拉框，不误伤 runner/route
   routeSelect.value = 'route-deepseek-compat';
   routeSelect.fire('change');
   assert.equal(input.getAttribute('list'), 'model-catalog-route-route-deepseek-compat');
+  // 切到无预置 data-efforts 的兼容路由 datalist：解禁全部 effort 选项并清除校验拦截（委托后端探针核验）
+  assert.equal(effortSelect.validityMessage, '');
+  assert.equal(effortOptions.every((o) => !o.disabled), true);
 
   // 切回直连 native：恢复为 model-catalog-claude
   routeSelect.value = 'native';

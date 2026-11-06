@@ -318,20 +318,29 @@ def load_route_credentials(route_id=None, extra_routes=None):
         Path(__file__).resolve().parent / "claude-routes.default.json",
     ])
     routes = []
-    if os.environ.get("CLAUDE_ROUTES_JSON"):
+    if "CLAUDE_ROUTES_JSON" in os.environ:
+        raw_val = os.environ["CLAUDE_ROUTES_JSON"]
+        valid_schema = False
         try:
-            raw_data = json.loads(os.environ["CLAUDE_ROUTES_JSON"])
-            raw_list = raw_data.get("routes", []) if isinstance(raw_data, dict) else raw_data if isinstance(raw_data, list) else []
-            for r in raw_list:
-                if isinstance(r, dict) and r.get("id") and not any(x.get("id") == r.get("id") for x in routes):
-                    item = dict(r)
-                    if not item.get("secret") and not item.get("apiKey"):
-                        sec = load_route_secret(item.get("credentialRef", ""), item.get("id", ""))
-                        if sec:
-                            item["secret"] = sec
-                    routes.append(item)
+            raw_data = json.loads(raw_val)
+            if isinstance(raw_data, dict) and isinstance(raw_data.get("routes"), list):
+                valid_schema = True
+                for r in raw_data["routes"]:
+                    if isinstance(r, dict) and r.get("id") and not any(x.get("id") == r.get("id") for x in routes):
+                        item = dict(r)
+                        if not item.get("secret") and not item.get("apiKey"):
+                            sec = load_route_secret(item.get("credentialRef", ""), item.get("id", ""))
+                            if sec:
+                                item["secret"] = sec
+                        routes.append(item)
         except Exception:
             pass
+        if not valid_schema:
+            sys.stderr.write("警告：环境变量 CLAUDE_ROUTES_JSON 格式错误，必须为包含 routes 列表的 JSON 对象\n")
+            return None if route_id else []
+        if route_id:
+            return next((r for r in routes if r.get("id") == route_id), None)
+        return routes
     extra_list = extra_routes if isinstance(extra_routes, list) else (_ACTIVE_PROBE_CONTEXT.get("extra_routes") or [])
     for r in extra_list:
         if isinstance(r, dict) and r.get("id") and not any(x.get("id") == r.get("id") for x in routes):

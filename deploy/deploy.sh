@@ -759,6 +759,9 @@ EOF
   if [ "$DISCUSS_ENABLED" = "true" ]; then
     rsh "if [ ! -e /etc/ai-sota-routes.json ]; then $SUDO install -m 644 '$DEPLOY_DIR/claude-routes.default.json' /etc/ai-sota-routes.json; fi; test -f /etc/ai-sota-routes.json" \
       || die "权威路由登记 /etc/ai-sota-routes.json 不是可用的普通文件"
+    if ! rsh "cmp -s '$DEPLOY_DIR/claude-routes.default.json' /etc/ai-sota-routes.json" 2>/dev/null; then
+      warn "服务器 /etc/ai-sota-routes.json 与新版随包默认路由表不一致（保留已有配置）；如需启用新版 DeepSeek V4 模型映射与通配符规则，请检查并同步更新 /etc/ai-sota-routes.json"
+    fi
     set_env CLAUDE_ROUTES_HOST_FILE /etc/ai-sota-routes.json
   else
     set_env CLAUDE_ROUTES_HOST_FILE ./claude-routes.default.json

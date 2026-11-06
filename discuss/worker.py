@@ -119,10 +119,11 @@ def load_registered_routes():
     if os.environ.get("CLAUDE_ROUTES_JSON"):
         try:
             data = json.loads(os.environ["CLAUDE_ROUTES_JSON"])
-            if isinstance(data, dict) and isinstance(data.get("routes"), list):
-                return data["routes"]
         except (ValueError, UnicodeError):
-            raise RouteConfigurationError("环境变量 CLAUDE_ROUTES_JSON 格式错误") from None
+            raise RouteConfigurationError("环境变量 CLAUDE_ROUTES_JSON 格式错误：JSON 解析失败") from None
+        if not isinstance(data, dict) or not isinstance(data.get("routes"), list):
+            raise RouteConfigurationError("环境变量 CLAUDE_ROUTES_JSON 格式错误：必须为包含 routes 列表的 JSON 对象")
+        return data["routes"]
     custom = os.environ.get("CLAUDE_ROUTES_FILE") or "/etc/ai-sota-routes.json"
     for index, p in enumerate((Path(custom), CLAUDE_ROUTES_DEFAULT_FILE)):
         try:
@@ -386,9 +387,9 @@ class LoopbackProxy:
 
                 models_dict = route.get("models") or {}
                 mapped_info = models_dict.get(req_model)
-                if mapped_info:
+                if mapped_info and isinstance(mapped_info, dict):
                     upstream_model = mapped_info.get("upstreamModel") or req_model
-                elif "*" in models_dict:
+                elif "*" in models_dict and isinstance(models_dict["*"], dict):
                     wildcard_info = models_dict["*"]
                     upstream_model = wildcard_info.get("upstreamModel") or req_model
                     if upstream_model == "*":

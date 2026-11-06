@@ -610,5 +610,36 @@ class ObjectionProtocolAndQuorumTests(unittest.TestCase):
                 self.assertEqual(by_id[oid2]["resolution"]["reportSha256"], "sha-round-2")
 
 
+class RoutesRegistrationTests(unittest.TestCase):
+    def test_load_registered_routes_env_schema_and_fail_closed(self):
+        # 1. 有效的 CLAUDE_ROUTES_JSON 能够加载并直接返回 routes 列表
+        env_routes = {
+            "routes": [
+                {
+                    "id": "route-env-worker-test",
+                    "version": "1",
+                    "endpoint": "https://api.env.com/anthropic",
+                    "models": {"*": {"upstreamModel": "*"}}
+                }
+            ]
+        }
+        with patch.dict(os.environ, {"CLAUDE_ROUTES_JSON": json.dumps(env_routes)}, clear=False):
+            loaded = worker.load_registered_routes()
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["id"], "route-env-worker-test")
+
+        # 2. 顶层为数组而非 {"routes": [...]} 必须显式抛出 RouteConfigurationError
+        with patch.dict(os.environ, {"CLAUDE_ROUTES_JSON": json.dumps([{"id": "array"}])}, clear=False):
+            with self.assertRaises(worker.RouteConfigurationError) as ctx:
+                worker.load_registered_routes()
+            self.assertIn("必须为包含 routes 列表的 JSON 对象", str(ctx.exception))
+
+        # 3. 破损 JSON 必须显式抛出 RouteConfigurationError
+        with patch.dict(os.environ, {"CLAUDE_ROUTES_JSON": "{invalid-json"}, clear=False):
+            with self.assertRaises(worker.RouteConfigurationError) as ctx:
+                worker.load_registered_routes()
+            self.assertIn("JSON 解析失败", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
