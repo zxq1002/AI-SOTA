@@ -1006,3 +1006,170 @@ test('显式路由登记文件错误不能回退，服务端与 worker 采用相
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('讨论组模型视图契约：锁定所有角色的 runner/model/effort/routeId 控件属性与 datalist ID', () => {
+  const { db, models, online } = fixture();
+  try {
+    online(2);
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify({
+      changeId: 'v2-active',
+      active: defaultsV2(),
+      pending: null,
+      inventory: null,
+      refresh: null,
+    }));
+    const html = String(discussionModelsBlock(models.info(), 'csrf'));
+    for (const role of ROLES_V2) {
+      assert.match(html, new RegExp(`name="${role.id}_runner"`), `缺少 ${role.id}_runner`);
+      assert.match(html, new RegExp(`name="${role.id}_model"`), `缺少 ${role.id}_model`);
+      assert.match(html, new RegExp(`name="${role.id}_effort"`), `缺少 ${role.id}_effort`);
+      assert.match(html, new RegExp(`name="${role.id}_routeId"`), `缺少 ${role.id}_routeId`);
+    }
+    for (const rt of RUNNER_TYPES) {
+      assert.match(html, new RegExp(`id="model-catalog-${rt}"`), `缺少 model-catalog-${rt}`);
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test('前端 admin.js 精准校验思考强度下拉框，不误伤 runner/route 下拉框且支持 runner 联动', async () => {
+  const { readFileSync } = await import('node:fs');
+  const vm = await import('node:vm');
+
+  const tr = {
+    querySelector(sel) {
+      if (sel === 'select[name$="_effort"]') return effortSelect;
+      if (sel === 'select[name$="_runner"]') return runnerSelect;
+      if (sel === 'select[name$="_routeId"]') return routeSelect;
+      if (sel === 'select') return runnerSelect;
+      return null;
+    },
+  };
+
+  const createEl = (tag, attrs = {}, value = '') => {
+    const listeners = {};
+    const el = {
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      value,
+      options: [],
+      disabled: false,
+      validityMessage: '',
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      closest(sel) { return sel === 'tr' ? tr : null; },
+      addEventListener(evt, fn) {
+        listeners[evt] = listeners[evt] || [];
+        listeners[evt].push(fn);
+      },
+      fire(evt) {
+        for (const fn of listeners[evt] || []) fn({ target: this });
+      },
+      setCustomValidity(msg) {
+        this.validityMessage = msg || '';
+      },
+    };
+    return el;
+  };
+
+  const runnerOptions = [
+    { value: 'claude', disabled: false },
+    { value: 'agy', disabled: false },
+  ];
+  const runnerSelect = createEl('select', { name: 'host_runner' }, 'claude');
+  runnerSelect.options = runnerOptions;
+
+  const input = createEl('input', { name: 'host_model', list: 'model-catalog-claude' }, 'claude-sonnet-5-5');
+
+  const effortOptions = [
+    { value: '', disabled: false },
+    { value: 'low', disabled: false },
+    { value: 'medium', disabled: false },
+    { value: 'high', disabled: false },
+    { value: 'max', disabled: false },
+  ];
+  const effortSelect = createEl('select', { name: 'host_effort' }, 'high');
+  effortSelect.options = effortOptions;
+
+  const routeSelect = createEl('select', { name: 'host_routeId' }, 'native');
+
+  const catalogClaude = {
+    options: [
+      { value: 'claude-sonnet-5-5', dataset: { efforts: 'low,medium,high' } },
+    ],
+  };
+  const catalogAgy = {
+    options: [
+      { value: 'gemini-3.8-flash-high', dataset: { efforts: 'high' } },
+    ],
+  };
+
+  const document = {
+    querySelector() { return null; },
+    querySelectorAll(sel) {
+      if (sel === '#discussion-models input[list]') return [input];
+      return [];
+    },
+    getElementById(id) {
+      if (id === 'model-catalog-claude') return catalogClaude;
+      if (id === 'model-catalog-agy') return catalogAgy;
+      return null;
+    },
+    addEventListener() {},
+  };
+
+  const script = readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8');
+  vm.runInNewContext(script, { document, console, window: {} });
+
+  // 1. runnerSelect 绝不能被误判为不合规，其 options 也不应被禁用
+  assert.equal(runnerSelect.validityMessage, '');
+  assert.equal(runnerOptions.every((o) => !o.disabled), true);
+
+  // 2. effortSelect 当前为 high，属于 low,medium,high，合规
+  assert.equal(effortSelect.validityMessage, '');
+  // max 不在 efforts 中，应被禁用；固定/无参数与 low,medium,high 不禁用
+  assert.equal(effortOptions.find((o) => o.value === 'max').disabled, true);
+  assert.equal(effortOptions.find((o) => o.value === '').disabled, false);
+  assert.equal(effortOptions.find((o) => o.value === 'high').disabled, false);
+
+  // 3. 用户修改 effort 为不支持的 max，触发拦截
+  effortSelect.value = 'max';
+  effortSelect.fire('change');
+  assert.equal(effortSelect.validityMessage, '当前模型目录不支持该思考强度，请重新选择。');
+
+  // 4. 用户切回固定/无参数，不再拦截
+  effortSelect.value = '';
+  effortSelect.fire('change');
+  assert.equal(effortSelect.validityMessage, '');
+
+  // 5. 切换 runner 为 agy：model input 的 list 联动更新，兼容路由禁用
+  runnerSelect.value = 'agy';
+  runnerSelect.fire('change');
+  assert.equal(input.getAttribute('list'), 'model-catalog-agy');
+  assert.equal(routeSelect.disabled, true);
+  // C 状态决策核验：模型 claude-sonnet-5-5 未在 agy 目录中，前端按设计不拦截输入框（支持自定义/兼容路由模型），
+  // efforts 解禁放宽，最终可用性统一交给后端执行器探针核验
+  assert.equal(input.validityMessage, '');
+  assert.equal(effortSelect.validityMessage, '');
+  assert.equal(effortOptions.every((o) => !o.disabled), true);
+
+  // 6. 视图漂移防护：若行内丢失 select[name$="_effort"]，触发 console.warn 显式报警而非静默失效
+  const warnings = [];
+  const fakeConsole = { warn: (...args) => warnings.push(args.join(' ')) };
+  const orphanInput = createEl('input', { name: 'orphan_model', list: 'model-catalog-claude' }, 'claude-sonnet-5-5');
+  const orphanTr = { querySelector: () => null };
+  orphanInput.closest = () => orphanTr;
+  const docWithOrphan = {
+    querySelector() { return null; },
+    querySelectorAll(sel) {
+      if (sel === '#discussion-models input[list]') return [orphanInput];
+      return [];
+    },
+    getElementById() { return catalogClaude; },
+    addEventListener() {},
+  };
+  vm.runInNewContext(script, { document: docWithOrphan, console: fakeConsole, window: {} });
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /讨论组模型行未找到匹配的思考强度下拉框/);
+});
