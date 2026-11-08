@@ -962,5 +962,168 @@ class RoutesRegistrationTests(unittest.TestCase):
             self.assertIn("JSON 解析失败", str(ctx.exception))
 
 
+class DeepSeekBalanceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fetch_deepseek_balance_success_and_error(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                if self.path == "/user/balance" and self.headers.get("Authorization") == "Bearer sk-test":
+                    payload = json.dumps({
+                        "is_available": True,
+                        "balance_infos": [{
+                            "currency": "CNY",
+                            "total_balance": "110.00",
+                            "granted_balance": "10.00",
+                            "topped_up_balance": "100.00"
+                        }]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1. 成功获取余额
+            data, err = worker.fetch_deepseek_balance("sk-test", endpoint=f"http://127.0.0.1:{port}")
+            self.assertIsNone(err)
+            self.assertTrue(data["is_available"])
+            self.assertEqual(data["balance_infos"][0]["total_balance"], "110.00")
+
+            # 2. 错误凭据 401
+            data, err = worker.fetch_deepseek_balance("sk-wrong", endpoint=f"http://127.0.0.1:{port}")
+            self.assertIsNone(data)
+            self.assertIn("HTTP 401", err)
+
+            # 3. 未传凭据
+            data, err = worker.fetch_deepseek_balance("", endpoint=f"http://127.0.0.1:{port}")
+            self.assertIsNone(data)
+            self.assertIn("未提供 API Key", err)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_parse_deepseek_balance(self):
+        raw_json = json.dumps({
+            "is_available": True,
+            "balance_infos": [{
+                "currency": "CNY",
+                "total_balance": "110.50",
+                "granted_balance": "10.50",
+                "topped_up_balance": "100.00"
+            }]
+        })
+        parsed = worker.parse_deepseek_balance(raw_json)
+        self.assertIsNotNone(parsed)
+        self.assertTrue(parsed["is_available"])
+        self.assertEqual(parsed["currency"], "CNY")
+        self.assertEqual(parsed["total_balance"], 110.50)
+        self.assertEqual(parsed["granted_balance"], 10.50)
+        self.assertEqual(parsed["topped_up_balance"], 100.00)
+
+        # 嵌套格式
+        wrapped = json.dumps({"provider": "deepseek", "balance": json.loads(raw_json)})
+        parsed_wrapped = worker.parse_deepseek_balance(wrapped)
+        self.assertEqual(parsed_wrapped["total_balance"], 110.50)
+
+        # 无效格式
+        self.assertIsNone(worker.parse_deepseek_balance(""))
+        self.assertIsNone(worker.parse_deepseek_balance("{}"))
+
+    def test_account_change_deepseek_balance(self):
+        pre = json.dumps({"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "110.00"}]})
+        post = json.dumps({"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "109.85"}]})
+        change = worker.account_change(pre, post, False, is_compat=True)
+        self.assertEqual(change["provider"], "deepseek")
+        self.assertEqual(change["currency"], "CNY")
+        self.assertEqual(change["pre"], 110.00)
+        self.assertEqual(change["post"], 109.85)
+        self.assertEqual(change["net"], 0.15)
+        self.assertEqual(change["status"], "ok")
+
+        # 无法解析时回退
+        fallback = worker.account_change(None, None, False, is_compat=True)
+        self.assertEqual(fallback["status"], "unknown")
+        self.assertIn("兼容路由额度未知", fallback["reason"])
+
+    def test_run_preflight_and_stage_usage_with_deepseek_balance(self):
+        ds_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-deepseek-compat"))
+        v2_cfg = {
+            "protocol": 2, "configId": "test-ds-cfg",
+            "routes": [ds_route],
+            "bindings": {
+                "b-host": {"runnerType": "claude", "modelId": "deepseek-flash", "effort": "high", "routeId": "route-deepseek-compat", "routeRevision": str(ds_route.get("version", "1")), "originVendor": "deepseek", "modelFamily": "deepseek"},
+            },
+            "host": {"bindingRef": "b-host"},
+            "council": {"seats": []},
+            "finalReview": {}
+        }
+        w = worker.Worker()
+        w.model_config = v2_cfg
+        wd = self.state_dir / "workdir"
+        (wd / "sota").mkdir(parents=True)
+
+        bal_resp = {
+            "is_available": True,
+            "balance_infos": [{"currency": "CNY", "total_balance": "100.00", "granted_balance": "0.00", "topped_up_balance": "100.00"}]
+        }
+        with patch.object(worker, "load_route_secret", return_value="sk-ds-fake"), \
+             patch.object(worker, "fetch_deepseek_balance", return_value=(bal_resp, None)), \
+             patch.object(worker, "run_agent") as mock_agent:
+            mock_proc = unittest.mock.MagicMock()
+            mock_proc.returncode = 0
+            mock_proc.stdout = "讨论组额度检查\n结论：可以开始\n"
+            mock_proc.stderr = ""
+            mock_agent.return_value = mock_proc
+
+            fake_script = self.state_dir / "scripts" / "quota-preflight.sh"
+            fake_script.parent.mkdir(parents=True, exist_ok=True)
+            fake_script.write_text("#!/bin/bash\nexit 0\n")
+            with patch.object(worker, "HOME", self.state_dir):
+                w.run_preflight(wd, "draft")
+
+            # 验证生成了 deepseek-balance.json 并作为环境变量传入
+            bal_file = wd / "sota" / "deepseek-balance.json"
+            self.assertTrue(bal_file.exists())
+            written_bal = json.loads(bal_file.read_text())
+            self.assertEqual(written_bal["status"], "ok")
+            self.assertEqual(written_bal["balance"]["balance_infos"][0]["total_balance"], "100.00")
+
+            call_args = mock_agent.call_args[0][0]
+            self.assertTrue(any(a.startswith("DEEPSEEK_BALANCE_FILE=") for a in call_args))
+
+        # 验证 record_stage_usage
+        pre_bal = json.dumps({"provider": "deepseek", "balance": bal_resp})
+        post_resp = {
+            "is_available": True,
+            "balance_infos": [{"currency": "CNY", "total_balance": "99.80", "granted_balance": "0.00", "topped_up_balance": "99.80"}]
+        }
+        post_bal = json.dumps({"provider": "deepseek", "balance": post_resp})
+        reports = []
+        with patch.object(w, "report", side_effect=lambda kind, msg, **k: reports.append(msg)):
+            w.record_stage_usage(wd, "draft", "tag1", "2026-11-08T00:00:00Z", pre_bal, post_bal, {}, 0)
+
+        host_file = wd / "sota" / "usage" / "tag1" / "host.json"
+        self.assertTrue(host_file.exists())
+        host_data = json.loads(host_file.read_text())
+        self.assertEqual(host_data["claude_usage"]["status"], "ok")
+        self.assertEqual(host_data["claude_usage"]["net_spent"], 0.20)
+        self.assertTrue(any("DeepSeek 余额 ¥100.00→¥99.80（消耗 ¥0.20）" in r for r in reports))
+
+
 if __name__ == "__main__":
     unittest.main()

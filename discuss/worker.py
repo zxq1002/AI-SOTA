@@ -64,6 +64,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -2377,6 +2378,75 @@ def parse_claude_usage(raw):
     return out
 
 
+def fetch_deepseek_balance(api_key, endpoint="https://api.deepseek.com", timeout=10):
+    """调用 DeepSeek 官方 /user/balance API 查询余额。
+    返回 (data_dict, error_str)。
+    官方文档：https://api-docs.deepseek.com/zh-cn/api/get-user-balance
+    """
+    if not api_key:
+        return None, "未提供 API Key"
+    parsed = urllib.parse.urlparse(endpoint or "")
+    base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://api.deepseek.com"
+    path = parsed.path or ""
+    if "/anthropic" in path:
+        path = path.replace("/anthropic", "")
+    url = base.rstrip("/") + path.rstrip("/")
+    if not url.endswith("/user/balance"):
+        url = url.rstrip("/") + "/user/balance"
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {api_key.strip()}",
+        "Accept": "application/json",
+        "User-Agent": "ai-sota-worker/1.0",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+            data = json.loads(body)
+            if isinstance(data, dict) and "is_available" in data:
+                return data, None
+            return None, f"响应缺少 is_available 字段：{body[:120]}"
+    except urllib.error.HTTPError as exc:
+        err_msg = ""
+        try:
+            err_msg = exc.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        return None, f"HTTP {exc.code}: {err_msg[:120] if err_msg else exc.reason}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return None, str(exc)
+
+
+def parse_deepseek_balance(raw):
+    """解析 DeepSeek /user/balance 响应，提取币种、总额、充值额、赠送额及可用状态。"""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("provider") == "deepseek" and "balance" in data and isinstance(data["balance"], dict):
+        data = data["balance"]
+    infos = data.get("balance_infos")
+    if not isinstance(infos, list) or not infos:
+        return None
+    info = infos[0] if isinstance(infos[0], dict) else {}
+    try:
+        total = float(info.get("total_balance", "0"))
+        topped_up = float(info.get("topped_up_balance", "0"))
+        granted = float(info.get("granted_balance", "0"))
+    except (ValueError, TypeError):
+        return None
+    return {
+        "is_available": bool(data.get("is_available", True)),
+        "currency": str(info.get("currency") or "CNY"),
+        "total_balance": total,
+        "topped_up_balance": topped_up,
+        "granted_balance": granted,
+    }
+
+
 def host_usage_record(res, init_model, init_plugins=None):
     """宿主会话的模型、已加载插件与用量（取自 stream-json 的 init 与 result 事件）"""
     usage = res.get("modelUsage") if isinstance(res.get("modelUsage"), dict) else {}
@@ -2884,8 +2954,24 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
 def account_change(pre_raw, post_raw, concurrent, now=None, is_compat=False):
     """Claude 账号额度在两次快照之间的变化（同期账号变化，含同一账号在其他设备上的使用）。
     快照缺失、跨过重置（重置时间变化超过数分钟或用量下降）、任一端取不到重置时间（无法确认是否跨过重置）、有并发会话或无法确认有无并发
-    （concurrent 为 None）时不算净消耗"""
+    （concurrent 为 None）时不算净消耗；兼容路由若提供 DeepSeek 余额快照则计算余额变动"""
     if is_compat:
+        ds_pre = parse_deepseek_balance(pre_raw) if pre_raw else None
+        ds_post = parse_deepseek_balance(post_raw) if post_raw else None
+        if ds_pre or ds_post:
+            curr = (ds_post or ds_pre).get("currency", "CNY")
+            net = None
+            if ds_pre and ds_post and ds_pre.get("currency") == ds_post.get("currency"):
+                net = round(ds_pre["total_balance"] - ds_post["total_balance"], 4)
+            return {
+                "label": f"同期账号变化（DeepSeek 官方余额 {curr}）",
+                "provider": "deepseek",
+                "currency": curr,
+                "pre": ds_pre.get("total_balance") if ds_pre else None,
+                "post": ds_post.get("total_balance") if ds_post else None,
+                "net": net,
+                "status": "ok" if net is not None else "missing",
+            }
         return {"label": "同期账号变化（兼容路由额度未知）", "status": "unknown", "reason": "兼容路由额度未知"}
     pre, post = parse_claude_usage(pre_raw) if pre_raw else {}, parse_claude_usage(post_raw) if post_raw else {}
     rp, rq = parse_usage_resets(pre_raw) if pre_raw else {}, parse_usage_resets(post_raw) if post_raw else {}
@@ -3754,6 +3840,49 @@ class Worker:
             return {"id": "native", "endpoint": "https://api.anthropic.com"}
         return self.get_route_by_id(rid)
 
+    def get_active_deepseek_route(self):
+        """获取当前配置中使用的 DeepSeek 兼容路由定义与凭据"""
+        if not self.model_config or self.model_config.get("protocol") != 2:
+            return None
+        bindings = self.model_config.get("bindings") or {}
+        route_ids = []
+        host_ref = (self.model_config.get("host") or {}).get("bindingRef")
+        if host_ref and host_ref in bindings:
+            b = bindings[host_ref]
+            if (b.get("runnerType") or "claude") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+                route_ids.append(b["routeId"])
+        for s in (self.model_config.get("council") or {}).get("seats", []):
+            b_ref = s.get("bindingRef")
+            if b_ref and b_ref in bindings:
+                b = bindings[b_ref]
+                if (b.get("runnerType") or "claude") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+                    route_ids.append(b["routeId"])
+            elif s.get("routeId") and s.get("routeId") not in ("native", "route-anthropic-native", None):
+                route_ids.append(s["routeId"])
+        rev_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
+        if rev_ref and rev_ref in bindings:
+            b = bindings[rev_ref]
+            if b.get("runnerType") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+                route_ids.append(b["routeId"])
+
+        for rid in route_ids:
+            route = self.get_route_by_id(rid)
+            if not route:
+                continue
+            if route.get("originVendor") == "deepseek" or rid == "route-deepseek-compat" or "deepseek" in (route.get("endpoint") or ""):
+                return route
+        return None
+
+    def get_deepseek_balance(self):
+        """查询 DeepSeek 官方余额 API（若配置了 DeepSeek 路由且存在凭据）"""
+        route = self.get_active_deepseek_route()
+        if not route:
+            return None, "未找到有效的 DeepSeek 路由"
+        secret = load_route_secret(route.get("credentialRef", ""), route.get("id", ""))
+        if not secret:
+            return None, f"未找到凭据：{route.get('credentialRef') or route.get('id')}"
+        return fetch_deepseek_balance(secret, endpoint=route.get("endpoint", "https://api.deepseek.com"))
+
     def _objections_priv_path(self, wd):
         pid = (self.topic or {}).get("publicId") or Path(wd).name
         return STATE_DIR / "objections" / f"{pid}.json"
@@ -4400,6 +4529,18 @@ class Worker:
         args = ["/usr/bin/env", f"QUOTA_RESULT_FILE={result_file}"]
         if self.has_any_compat_route():
             args.append("QUOTA_CLAUDE_COMPAT_HOST=1")
+            ds_route = self.get_active_deepseek_route()
+            if ds_route:
+                secret = load_route_secret(ds_route.get("credentialRef", ""), ds_route.get("id", ""))
+                if secret:
+                    bal_data, bal_err = fetch_deepseek_balance(secret, endpoint=ds_route.get("endpoint", "https://api.deepseek.com"))
+                    ds_file = wd / "sota" / "deepseek-balance.json"
+                    payload = {"status": "ok", "balance": bal_data} if bal_data else {"status": "failed", "error": bal_err}
+                    try:
+                        safe_write(wd, "sota", "deepseek-balance.json", data=json.dumps(payload, ensure_ascii=False, indent=2))
+                        args.append(f"DEEPSEEK_BALANCE_FILE={ds_file}")
+                    except OSError as exc:
+                        log(f"写入 DeepSeek 余额文件失败：{exc}")
         if extra_claude_models:
             args.append(f"QUOTA_EXTRA_CLAUDE_MODELS={','.join(sorted(extra_claude_models))}")
         args += ["bash", str(script)]
@@ -4737,10 +4878,15 @@ class Worker:
         return p.returncode, res, err_text
 
     def claude_usage(self):
-        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；关闭、兼容路由或失败时为 None"""
+        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；若使用 DeepSeek 兼容路由则返回官方余额快照；关闭或失败时为 None"""
         if not USAGE_SNAPSHOTS:
             return None
         if self.is_compatible_route():
+            route = self.get_active_deepseek_route()
+            if route:
+                data, err = self.get_deepseek_balance()
+                if data:
+                    return json.dumps({"provider": "deepseek", "balance": data}, ensure_ascii=False)
             return None
         # 与讨论组预检一致：在空目录运行并只加载 local 设置，避免讨论组项目与用户级的 hooks 随快照执行。
         # 目录由调度器创建，模型用户只能进入、不能写入
@@ -4838,8 +4984,23 @@ class Worker:
         额度为账号级数据，同一账号的其他会话也会计入两次快照的差值。记录失败不影响讨论。"""
         ended = now_iso()
         is_compat = self.is_compatible_route()
-        claude_usage = {"status": "unknown", "reason": "兼容路由额度未知", "pre": None, "post": None} if is_compat else {
-            "pre": parse_claude_usage(pre) if pre else None, "post": parse_claude_usage(post) if post else None}
+        ds_pre = parse_deepseek_balance(pre) if is_compat and pre else None
+        ds_post = parse_deepseek_balance(post) if is_compat and post else None
+        if is_compat and (ds_pre or ds_post):
+            net_spent = None
+            if ds_pre and ds_post and ds_pre.get("currency") == ds_post.get("currency"):
+                net_spent = round(ds_pre["total_balance"] - ds_post["total_balance"], 4)
+            claude_usage = {
+                "status": "ok",
+                "provider": "deepseek",
+                "pre": ds_pre,
+                "post": ds_post,
+                "net_spent": net_spent,
+            }
+        elif is_compat:
+            claude_usage = {"status": "unknown", "reason": "兼容路由额度未知", "pre": None, "post": None}
+        else:
+            claude_usage = {"pre": parse_claude_usage(pre) if pre else None, "post": parse_claude_usage(post) if post else None}
         host = {"stage": stage, "started_at": started, "ended_at": ended, "exit_code": code,
                 **host_usage_record(res or {}, self.init_model, self.init_plugins),
                 "claude_usage": claude_usage}
@@ -4867,7 +5028,17 @@ class Worker:
         if isinstance(host["total_cost_usd"], (int, float)):
             parts.append(f"API 等价 ${host['total_cost_usd']:.2f}")
         if is_compat:
-            parts.append("兼容路由额度未知")
+            if claude_usage.get("provider") == "deepseek" and (ds_pre or ds_post):
+                curr = (ds_post or ds_pre).get("currency", "CNY")
+                sym = "¥" if curr == "CNY" else "$" if curr == "USD" else f"{curr} "
+                if ds_pre and ds_post and ds_pre["total_balance"] != ds_post["total_balance"]:
+                    spent_text = f"（消耗 {sym}{claude_usage.get('net_spent', 0):.2f}）" if claude_usage.get("net_spent") is not None else ""
+                    parts.append(f"DeepSeek 余额 {sym}{ds_pre['total_balance']:.2f}→{sym}{ds_post['total_balance']:.2f}{spent_text}")
+                elif ds_post or ds_pre:
+                    bal = (ds_post or ds_pre)["total_balance"]
+                    parts.append(f"DeepSeek 余额 {sym}{bal:.2f}")
+            else:
+                parts.append("兼容路由额度未知")
         else:
             a, b = host["claude_usage"]["pre"] or {}, host["claude_usage"]["post"] or {}
             if a or b:
