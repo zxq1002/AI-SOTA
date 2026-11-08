@@ -238,6 +238,20 @@ class PromptsAndParsing(unittest.TestCase):
             self.assertEqual(len(re.findall(r"<\s*/\s*untrusted-topic", md, re.I)), 1, body)
             self.assertTrue(md.rstrip().endswith("</untrusted-topic>"))
 
+    def test_compatible_prompt_has_one_unambiguous_exit_four_rule(self):
+        wd = worker.HOME / "debates" / "007-sota-x"
+        cfg = {"protocol": 2, "bindings": {"v": {"runnerType": "claude", "routeId": "compat"}},
+               "council": {"seats": [{"id": "verifier", "bindingRef": "v"}]}}
+        for stage in ("r1", "r2", "r3", "r4"):
+            prompt = worker.build_prompt(wd, stage, {"modelConfig": cfg})
+            rule = next(line for line in prompt.splitlines() if line.startswith("  4 "))
+            self.assertIn("不要换新归档或重复派发", rule)
+            self.assertIn("worker 创建新控制会话", rule)
+            self.assertNotIn("后换新归档目录重跑一次", prompt)
+            self.assertIn("派发之前退出 1", prompt)
+        native = worker.build_prompt(wd, "r3")
+        self.assertIn("后换新归档目录重跑一次", native)
+
     def test_build_prompt_for_each_stage(self):
         wd = worker.HOME / "debates" / "007-sota-x"
         for key, _, _ in worker.STAGES:

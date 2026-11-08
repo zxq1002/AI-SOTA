@@ -892,6 +892,7 @@ class LiveDiscussionGroup(unittest.TestCase):
                 return response.read()
 
         upstream_keys = []
+        retried = []
 
         class Upstream(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -900,8 +901,11 @@ class LiveDiscussionGroup(unittest.TestCase):
             def do_POST(self):
                 upstream_keys.append(self.headers.get("x-api-key"))
                 req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                data = json.dumps({"model": req["model"]}).encode()
-                self.send_response(200)
+                retry = req["model"] == "deepseek-reasoner" and not retried
+                if retry:
+                    retried.append(True)
+                data = json.dumps({"model": req["model"]} if not retry else {"error": "temporarily unavailable"}).encode()
+                self.send_response(503 if retry else 200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -928,7 +932,18 @@ class LiveDiscussionGroup(unittest.TestCase):
             self.assertGreaterEqual(record["expiresAt"] - record["issuedAt"], 960)
             self.assertEqual(record["requestTimeout"], 900)
             issued.append(job["token"])
-            post("/v1/messages", job["token"], {"model": job["model"]})
+            # 重现线上：一个主主持 CLI 两次请求，一个核验 CLI 三次请求。
+            count = 2 if record["seat"] == "primary-chair" else 3
+            if record["seat"] == "verifier" and not retried:
+                count += 1
+            for request in range(count):
+                try:
+                    post("/v1/messages", job["token"], {"model": job["model"],
+                         "messages": [{"role": "user", "content": f"continuation-{request}"}]})
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 503)
+                    exc.read()
+                    exc.close()
             if "chair-synthesis" in job["prompt"]:
                 result = "# Council Synthesis"
             elif job["model"] == "deepseek-r1" and "cross-critique" in job["prompt"]:
@@ -994,7 +1009,7 @@ council_dispatch_member "$3" "$4"
             stderr = (archive / "result/stderr.txt")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr + (stderr.read_text() if stderr.exists() else ""))
             self.assertEqual(len(set(issued)), 5)
-            self.assertEqual(upstream_keys, ["isolated-test-secret"] * 5)
+            self.assertEqual(upstream_keys, ["isolated-test-secret"] * 13)
             for token in issued:
                 self.assertNotIn(token, (archive / "verdict.json").read_text())
                 with self.assertRaises(urllib.error.HTTPError) as bad:
@@ -1007,6 +1022,15 @@ council_dispatch_member "$3" "$4"
             self.assertEqual(verifier["actualModel"], "deepseek-reasoner")
             self.assertEqual(verifier["expectedOrigin"], "deepseek:deepseek")
             self.assertEqual(len(verifier["artifactSha256"]), 2)
+            self.assertEqual(len(verifier["requestCorrelationIds"]), 6)
+            self.assertEqual(len(verifier["responseSha256"]), 6)
+            failures = [row for row in json.loads(w.proxy.ledger_file.read_text()) if row["status"] != 200]
+            self.assertEqual(len(failures), 1)
+            self.assertNotIn(failures[0]["correlationId"], verifier["requestCorrelationIds"])
+            self.assertNotIn(failures[0]["responseSha256"], verifier["responseSha256"])
+            primary = next(proof for proof in verdict["seat_origin_proofs"] if proof["seatId"] == "primary-chair")
+            self.assertEqual(len(primary["requestCorrelationIds"]), 4)
+            self.assertEqual(len(control.artifacts[("primary-chair", "chair-synthesis")][1]), 2)
             self.assertEqual(verdict["approving_origins"], 3)
             self.assertTrue(verdict["required_delivery_met"])
             self.assertEqual(verdict["strong_objections"], [])
@@ -1043,6 +1067,8 @@ council_dispatch_member "$3" "$4"
             self.assertIn('"stage": "r3"', materials["council"])
             self.assertIn('"seat_origin_proofs"', materials["council"])
             self.assertEqual(len(control.calls), 5)
+            self.assertEqual([c["upstream_requests"] for c in control.calls], [2, 2, 4, 3, 2])
+            self.assertEqual([c["upstream_retry_statuses"] for c in control.calls], [[], [], [503], [], []])
             self.assertEqual(sum(c["total_tokens"] for c in control.calls), 600)
             with patch.object(w, "collect_usage", return_value=(None, "scanner unavailable")):
                 usage = w.seat_usage_record(wd, "r3", "r3-1", "start", "end", None, None, {}, 0, [])

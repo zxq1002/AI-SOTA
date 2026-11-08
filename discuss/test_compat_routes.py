@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """讨论组兼容路由、受控回环代理与第三方核验异议全流程测试"""
 
+import copy
 import hashlib
 import http.server
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,6 +15,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -353,6 +356,176 @@ class RouteConfigurationTests(unittest.TestCase):
                 path.write_text("{")
                 with self.assertRaisesRegex(worker.RouteConfigurationError, "格式错误"):
                     worker.load_route_secret("test-ref")
+
+
+class CouncilEvidenceTests(unittest.TestCase):
+    def call(self, count):
+        proxy = worker.LoopbackProxy("/unused-test-state")
+        token = proxy.issue_token("topic", 3, "private-lease", "r3", 2, 3, "verifier", "seat-model", {
+            "id": "route-test", "version": "4", "endpoint": "https://upstream.example.test",
+            "originVendor": "deepseek", "modelFamily": "deepseek",
+            "models": {"seat-model": {"upstreamModel": "actual-model"}},
+        }, call_id="test-call")
+        call = proxy.tokens[token]
+        call["messageRequests"] = count
+        rows = []
+        for index in range(count):
+            row = {k: call[k] for k in ("callId", "topicPublicId", "generation", "leaseToken", "stage", "attempt", "round", "seat", "canonicalOriginKey")}
+            row.update(routeId="route-test", routeRevision="4", endpoint="https://upstream.example.test",
+                       requestModel="seat-model", expectedModel="actual-model", actualModel="actual-model",
+                       modelVerified=True, status=200, requestSequence=index + 1,
+                       correlationId=f"request-{index + 1}", responseSha256=hashlib.sha256(str(index).encode()).hexdigest())
+            rows.append(row)
+        return call, rows
+
+    def test_one_two_three_responses_preserve_all_verified_evidence(self):
+        for count in (1, 2, 3):
+            with self.subTest(count=count):
+                call, rows = self.call(count)
+                ordered, successful, retries = worker.validate_council_evidence(list(reversed(rows)), call)
+                self.assertEqual(ordered, rows)
+                self.assertEqual(successful, rows)
+                self.assertEqual(retries, [])
+
+    def test_empty_or_incomplete_evidence_is_rejected(self):
+        call, rows = self.call(2)
+        for bad in ([], rows[:1], [rows[0], rows[0]]):
+            with self.subTest(count=len(bad)):
+                with self.assertRaisesRegex(RuntimeError, "没有收到|未完整入账"):
+                    worker.validate_council_evidence(bad, call)
+
+    def test_every_successful_response_must_match_model_and_call(self):
+        call, rows = self.call(3)
+        for index in (0, 1, 2):
+            for key, value in (("actualModel", "wrong-model"), ("actualModel", ""), ("modelVerified", False),
+                               ("canonicalOriginKey", "another:family"), ("routeId", "other-route"),
+                               ("routeRevision", "old-version"), ("leaseToken", "other-lease"),
+                               ("callId", "other-call"), ("seat", "primary-chair"), ("stage", "r2")):
+                with self.subTest(index=index, key=key):
+                    bad = copy.deepcopy(rows)
+                    bad[index][key] = value
+                    with self.assertRaisesRegex(RuntimeError, "不匹配|不一致") as ctx:
+                        worker.validate_council_evidence(bad, call)
+                    self.assertNotIn("private-lease", str(ctx.exception))
+
+    def test_retry_failures_are_diagnostic_and_do_not_contribute_proof(self):
+        for status in (429, 502, 503, 529):
+            with self.subTest(status=status):
+                call, rows = self.call(3)
+                rows[0].update(status=status, modelVerified=False, actualModel="")
+                ordered, successful, retries = worker.validate_council_evidence(rows, call)
+                self.assertEqual(ordered, rows)
+                self.assertEqual(successful, rows[1:])
+                self.assertEqual(retries, rows[:1])
+
+    def test_auth_failure_and_final_failure_still_block(self):
+        call, rows = self.call(2)
+        for index, status in ((0, 401), (0, 403), (1, 503)):
+            with self.subTest(index=index, status=status):
+                bad = copy.deepcopy(rows)
+                bad[index].update(status=status, modelVerified=False, actualModel="")
+                with self.assertRaisesRegex(RuntimeError, "失败"):
+                    worker.validate_council_evidence(bad, call)
+        for row in rows:
+            row.update(status=503, modelVerified=False, actualModel="")
+        with self.assertRaisesRegex(RuntimeError, "没有成功"):
+            worker.validate_council_evidence(rows, call)
+
+
+class CouncilDispatchResponseTests(unittest.TestCase):
+    setUp = LoopbackProxyTests.setUp
+    tearDown = LoopbackProxyTests.tearDown
+
+    def run_dispatch(self, responses, *, after_cli=None):
+        pending = list(responses)
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                status, model = pending.pop(0)
+                data = json.dumps({"model": model}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        route = {"id": "route-test", "version": "1", "endpoint": f"http://127.0.0.1:{upstream.server_port}",
+                 "originVendor": "vendor", "modelFamily": "family",
+                 "models": {"seat-model": {"upstreamModel": "actual-model"}}}
+        row = {"id": "verifier", "model": "seat-model", "routeId": "route-test", "routeRevision": "1",
+               "responsibility": "核验"}
+        w = SimpleNamespace(topic={"publicId": "topic"}, generation=1, lease_token="lease", model_config={},
+                            proxy=self.proxy, cancel=threading.Event(), get_route_by_id=lambda _: route)
+        with patch.object(worker, "configured_seats", return_value={"seats": [row]}), \
+             patch.object(worker, "compatible_council_seats", return_value=["verifier"]):
+            control = worker.CouncilDispatch(w, self.state_dir, "r3", 1)
+        control.project_env = {}
+
+        def cli(cmd, *, input_text, **_):
+            job = json.loads(input_text)
+            for _ in responses:
+                req = urllib.request.Request(self.proxy.base_url + "/v1/messages",
+                      data=json.dumps({"model": job["model"]}).encode(), headers={"x-api-key": job["token"]})
+                try:
+                    with self.opener.open(req) as response:
+                        response.read()
+                except urllib.error.HTTPError as exc:
+                    exc.read()
+                    exc.close()
+            if after_cli:
+                after_cli(w, job["token"])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "result", "is_error": False,
+                                                                  "result": "VERDICT: APPROVE"}), "")
+
+        with patch.object(worker, "seat_isolation_available", return_value=True), \
+             patch.object(worker, "load_route_secret", return_value="test-secret"), \
+             patch.object(worker, "run_agent", side_effect=cli):
+            output = control.dispatch({"seat": "verifier", "phase": "independent-advice", "prompt": "核验"})
+        self.assertEqual(output, b"VERDICT: APPROVE\n")
+        self.assertFalse(self.proxy.tokens, "调用结束后必须撤销短效凭据")
+        return control
+
+    def test_retry_and_delayed_ledger_keep_whole_call_chain(self):
+        original = self.proxy.record_ledger
+        recorded = []
+
+        def delayed(evidence):
+            # HTTP 已读完，但最后一条证据尚未写完账本。
+            time.sleep(0.1)
+            original(evidence)
+            recorded.append(evidence)
+
+        with patch.object(self.proxy, "record_ledger", side_effect=delayed):
+            control = self.run_dispatch([(200, "actual-model"), (503, ""), (200, "actual-model")])
+        self.assertEqual(len(recorded), 3)
+        self.assertEqual([r["status"] for r in control.artifacts[("verifier", "independent-advice")][1]], [200, 503, 200])
+        self.assertEqual(control.calls[0]["upstream_successes"], 2)
+        self.assertEqual(control.calls[0]["upstream_retry_statuses"], [503])
+
+    def test_last_wrong_model_is_not_hidden_by_first_success(self):
+        with self.assertRaisesRegex(RuntimeError, "响应 2 条.*#2.*模型身份不匹配"):
+            self.run_dispatch([(200, "actual-model"), (200, "wrong-model")])
+        self.assertFalse(self.proxy.tokens)
+
+    def test_expired_lease_or_token_still_blocks(self):
+        for mode in ("lease", "token"):
+            with self.subTest(mode=mode):
+                def invalidate(w, token):
+                    if mode == "lease":
+                        w.lease_token = "new-lease"
+                    else:
+                        self.proxy.tokens[token]["expiresAt"] = 0
+                with self.assertRaisesRegex(RuntimeError, "租约已失效"):
+                    self.run_dispatch([(200, "actual-model")], after_cli=invalidate)
+                self.assertFalse(self.proxy.tokens)
 
 
 class ObjectionProtocolAndQuorumTests(unittest.TestCase):
