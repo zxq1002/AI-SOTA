@@ -2385,28 +2385,28 @@ def fetch_deepseek_balance(api_key, endpoint="https://api.deepseek.com", timeout
     """
     if not api_key:
         return None, "未提供 API Key"
-    parsed = urllib.parse.urlparse(endpoint or "")
-    base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://api.deepseek.com"
-    path = re.sub(r"/(?:anthropic|v1)/?$", "", parsed.path or "")
-    url = base.rstrip("/") + path.rstrip("/")
-    if not url.endswith("/user/balance"):
-        url = url.rstrip("/") + "/user/balance"
-    req = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {api_key.strip()}",
-        "Accept": "application/json",
-        "User-Agent": "ai-sota-worker/1.0",
-    })
-    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
-
-    handlers = [_NoRedirectHandler]
-    if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
-        handlers.append(urllib.request.ProxyHandler({}))
-    opener = urllib.request.build_opener(*handlers)
     try:
+        parsed = urllib.parse.urlparse(endpoint or "")
+        base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://api.deepseek.com"
+        path = re.sub(r"/(?:anthropic|v1)/?$", "", parsed.path or "")
+        url = base.rstrip("/") + path.rstrip("/")
+        if not url.endswith("/user/balance"):
+            url = url.rstrip("/") + "/user/balance"
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Accept": "application/json",
+            "User-Agent": "ai-sota-worker/1.0",
+        })
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        handlers = [_NoRedirectHandler]
+        if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8")
+            body = resp.read().decode("utf-8", errors="replace")
             data = json.loads(body)
             if isinstance(data, dict) and "is_available" in data:
                 return data, None
@@ -2418,8 +2418,12 @@ def fetch_deepseek_balance(api_key, endpoint="https://api.deepseek.com", timeout
         except Exception:
             pass
         return None, f"HTTP {exc.code}: {err_msg[:120] if err_msg else exc.reason}"
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        return None, f"响应解析失败：{exc}"
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return None, str(exc)
+    except Exception as exc:
+        return None, f"查询异常：{exc}"
 
 
 def parse_deepseek_balance(raw):
@@ -2967,25 +2971,38 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
 def account_change(pre_raw, post_raw, concurrent, now=None, is_compat=False):
     """Claude 账号额度在两次快照之间的变化（同期账号变化，含同一账号在其他设备上的使用）。
     快照缺失、跨过重置（重置时间变化超过数分钟或用量下降）、任一端取不到重置时间（无法确认是否跨过重置）、有并发会话或无法确认有无并发
-    （concurrent 为 None）时不算净消耗；兼容路由若提供 DeepSeek 余额快照则计算余额变动"""
+    （concurrent 为 None）时不算净消耗；兼容路由若提供 DeepSeek 余额快照则计算同期账号余额变动"""
     if is_compat:
         ds_pre = parse_deepseek_balance(pre_raw) if pre_raw else None
         ds_post = parse_deepseek_balance(post_raw) if post_raw else None
         if ds_pre or ds_post:
             curr = (ds_post or ds_pre).get("currency", "CNY")
+            pre_bal = ds_pre.get("total_balance") if ds_pre else None
+            post_bal = ds_post.get("total_balance") if ds_post else None
             net = None
-            if ds_pre and ds_post and ds_pre.get("currency") == ds_post.get("currency"):
-                net = round(ds_pre["total_balance"] - ds_post["total_balance"], 4)
+            if pre_bal is None or post_bal is None:
+                status = "missing"
+            elif ds_pre.get("currency") != ds_post.get("currency"):
+                status = "currency_mismatch"
+            elif post_bal > pre_bal:
+                status = "recharged"
+            elif concurrent is None:
+                status = "unverified"
+            elif concurrent:
+                status = "concurrent"
+            else:
+                status = "ok"
+                net = round(pre_bal - post_bal, 4)
             return {
-                "label": f"同期账号变化（DeepSeek 官方余额 {curr}）",
+                "label": f"同期账号余额变化（DeepSeek 官方余额 {curr}）",
                 "provider": "deepseek",
                 "currency": curr,
-                "pre": ds_pre.get("total_balance") if ds_pre else None,
-                "post": ds_post.get("total_balance") if ds_post else None,
+                "pre": pre_bal,
+                "post": post_bal,
                 "net": net,
-                "status": "ok" if net is not None else "missing",
+                "status": status,
             }
-        return {"label": "同期账号变化（兼容路由额度未知）", "status": "unknown", "reason": "兼容路由额度未知"}
+        return {"label": "同期账号余额变化（兼容路由额度未知）", "status": "unknown", "reason": "兼容路由额度未知"}
     pre, post = parse_claude_usage(pre_raw) if pre_raw else {}, parse_claude_usage(post_raw) if post_raw else {}
     rp, rq = parse_usage_resets(pre_raw) if pre_raw else {}, parse_usage_resets(post_raw) if post_raw else {}
     out = {"label": "同期账号变化（账号级，含同一账号在其他设备上的使用）"}
@@ -3008,8 +3025,16 @@ def account_change(pre_raw, post_raw, concurrent, now=None, is_compat=False):
     return out
 
 
-ACCOUNT_STATUS = {"missing": "快照缺失", "reset": "跨过重置", "reset_unknown": "无法确认是否跨过重置",
-                  "concurrent": "有同期会话", "unverified": "无法确认有无同期会话", "unknown": "兼容路由额度未知"}
+ACCOUNT_STATUS = {
+    "missing": "快照缺失",
+    "reset": "跨过重置",
+    "reset_unknown": "无法确认是否跨过重置",
+    "concurrent": "有同期会话",
+    "unverified": "无法确认有无同期会话",
+    "unknown": "兼容路由额度未知",
+    "recharged": "余额增加（可能发生充值或赠金入账）",
+    "currency_mismatch": "币种不一致",
+}
 
 
 def seat_usage_summary(seats):
@@ -3853,30 +3878,39 @@ class Worker:
             return {"id": "native", "endpoint": "https://api.anthropic.com"}
         return self.get_route_by_id(rid)
 
-    def get_active_deepseek_route(self):
-        """获取当前配置中使用的 DeepSeek 兼容路由定义与凭据"""
+    def get_active_deepseek_route(self, stage=None):
+        """获取当前配置中（若指定 stage 则限定当前阶段实际调用的席位）使用的 DeepSeek 兼容路由定义与凭据"""
         if not self.model_config or self.model_config.get("protocol") != 2:
             return None
         bindings = self.model_config.get("bindings") or {}
         route_ids = []
+        stage_kind = STAGE_KIND.get(stage) if stage else None
+
+        # 1. 宿主 binding：在所有阶段均运行
         host_ref = (self.model_config.get("host") or {}).get("bindingRef")
         if host_ref and host_ref in bindings:
             b = bindings[host_ref]
             if (b.get("runnerType") or "claude") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
                 route_ids.append(b["routeId"])
-        for s in (self.model_config.get("council") or {}).get("seats", []):
-            b_ref = s.get("bindingRef")
-            if b_ref and b_ref in bindings:
-                b = bindings[b_ref]
-                if (b.get("runnerType") or "claude") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+
+        # 2. 讨论组席位 binding：仅在 council 阶段或全量时参与
+        if stage_kind is None or stage_kind == "council":
+            for s in (self.model_config.get("council") or {}).get("seats", []):
+                b_ref = s.get("bindingRef")
+                if b_ref and b_ref in bindings:
+                    b = bindings[b_ref]
+                    if (b.get("runnerType") or "claude") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+                        route_ids.append(b["routeId"])
+                elif s.get("routeId") and s.get("routeId") not in ("native", "route-anthropic-native", None):
+                    route_ids.append(s["routeId"])
+
+        # 3. 终审席位 binding：仅在 final 阶段或全量时参与
+        if stage_kind is None or stage_kind == "final":
+            rev_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
+            if rev_ref and rev_ref in bindings:
+                b = bindings[rev_ref]
+                if b.get("runnerType") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
                     route_ids.append(b["routeId"])
-            elif s.get("routeId") and s.get("routeId") not in ("native", "route-anthropic-native", None):
-                route_ids.append(s["routeId"])
-        rev_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
-        if rev_ref and rev_ref in bindings:
-            b = bindings[rev_ref]
-            if b.get("runnerType") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
-                route_ids.append(b["routeId"])
 
         for rid in route_ids:
             route = self.get_route_by_id(rid)
@@ -3886,15 +3920,18 @@ class Worker:
                 return route
         return None
 
-    def get_deepseek_balance(self):
+    def get_deepseek_balance(self, stage=None):
         """查询 DeepSeek 官方余额 API（若配置了 DeepSeek 路由且存在凭据）"""
-        route = self.get_active_deepseek_route()
-        if not route:
-            return None, "未找到有效的 DeepSeek 路由"
-        secret = load_route_secret(route.get("credentialRef", ""), route.get("id", ""))
-        if not secret:
-            return None, f"未找到凭据：{route.get('credentialRef') or route.get('id')}"
-        return fetch_deepseek_balance(secret, endpoint=route.get("endpoint", "https://api.deepseek.com"))
+        try:
+            route = self.get_active_deepseek_route(stage=stage)
+            if not route:
+                return None, "未找到有效的 DeepSeek 路由"
+            secret = load_route_secret(route.get("credentialRef", ""), route.get("id", ""))
+            if not secret:
+                return None, f"未找到凭据：{route.get('credentialRef') or route.get('id')}"
+            return fetch_deepseek_balance(secret, endpoint=route.get("endpoint", "https://api.deepseek.com"))
+        except Exception as exc:
+            return None, f"获取余额失败：{exc}"
 
     def _objections_priv_path(self, wd):
         pid = (self.topic or {}).get("publicId") or Path(wd).name
@@ -4540,11 +4577,11 @@ class Worker:
                         extra_claude_models.add(r["model"])
 
         args = ["/usr/bin/env", f"QUOTA_RESULT_FILE={result_file}"]
-        if self.is_compatible_route():
+        if self.get_host_route():
             args.append("QUOTA_CLAUDE_COMPAT_HOST=1")
-        ds_route = self.get_active_deepseek_route()
+        ds_route = self.get_active_deepseek_route(stage=stage)
+        ds_file = wd / "sota" / "deepseek-balance.json"
         if ds_route:
-            ds_file = wd / "sota" / "deepseek-balance.json"
             args.append(f"DEEPSEEK_BALANCE_FILE={ds_file}")
         if extra_claude_models:
             args.append(f"QUOTA_EXTRA_CLAUDE_MODELS={','.join(sorted(extra_claude_models))}")
@@ -4557,16 +4594,31 @@ class Worker:
             args += ["--providers", ",".join(scope)]
         env_reported = None  # 同一环境问题只在后台动态记录一次，复查时不重复刷屏
         while True:
-            # 每次预检与等待后复查前，若存在 DeepSeek 兼容路由，重新拉取最新余额写入 deepseek-balance.json
+            # 每次预检与等待后复查前，先使旧余额文件失效，避免沿用历史快照
+            try:
+                safe_unlink(wd, "sota", "deepseek-balance.json")
+            except OSError:
+                pass
+
+            # 仅当本阶段实际使用 DeepSeek 兼容路由时，拉取最新余额写入 deepseek-balance.json
             if ds_route:
                 secret = load_route_secret(ds_route.get("credentialRef", ""), ds_route.get("id", ""))
                 if secret:
                     bal_data, bal_err = fetch_deepseek_balance(secret, endpoint=ds_route.get("endpoint", "https://api.deepseek.com"))
-                    payload = {"status": "ok", "balance": bal_data} if bal_data else {"status": "failed", "error": bal_err}
+                    if bal_data:
+                        payload = {"status": "ok", "balance": bal_data}
+                    else:
+                        payload = {"status": "failed", "error": bal_err or "余额查询失败"}
+                else:
+                    payload = {"status": "failed", "error": f"未找到凭据：{ds_route.get('credentialRef') or ds_route.get('id')}"}
+                try:
+                    safe_write(wd, "sota", "deepseek-balance.json", data=json.dumps(payload, ensure_ascii=False, indent=2))
+                except OSError as exc:
+                    log(f"写入 DeepSeek 余额文件失败：{exc}")
                     try:
-                        safe_write(wd, "sota", "deepseek-balance.json", data=json.dumps(payload, ensure_ascii=False, indent=2))
-                    except OSError as exc:
-                        log(f"写入 DeepSeek 余额文件失败：{exc}")
+                        safe_unlink(wd, "sota", "deepseek-balance.json")
+                    except OSError:
+                        pass
             try:
                 safe_unlink(wd, "sota", "preflight.json")
             except OSError:
@@ -4710,8 +4762,9 @@ class Worker:
         if control:
             control_key_file = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys" / (secrets.token_hex(16) + ".control")
             extra_settings_env.update(COUNCIL_CONTROL_URL=self.proxy.base_url, COUNCIL_CONTROL_KEY_FILE=str(control_key_file))
+        ds_route = self.get_active_deepseek_route(stage=stage)
         ds_file = wd / "sota" / "deepseek-balance.json"
-        if ds_file.exists():
+        if ds_route and ds_file.exists():
             extra_settings_env["DEEPSEEK_BALANCE_FILE"] = str(ds_file)
         host_token = None
         host_key_file = None
@@ -5005,15 +5058,18 @@ class Worker:
         ds_pre = parse_deepseek_balance(pre) if is_compat and pre else None
         ds_post = parse_deepseek_balance(post) if is_compat and post else None
         if is_compat and (ds_pre or ds_post):
-            net_spent = None
-            if ds_pre and ds_post and ds_pre.get("currency") == ds_post.get("currency"):
-                net_spent = round(ds_pre["total_balance"] - ds_post["total_balance"], 4)
+            pre_bal = ds_pre.get("total_balance") if ds_pre else None
+            post_bal = ds_post.get("total_balance") if ds_post else None
+            curr = (ds_post or ds_pre).get("currency", "CNY")
+            diff = None
+            if pre_bal is not None and post_bal is not None and ds_pre.get("currency") == ds_post.get("currency"):
+                diff = round(pre_bal - post_bal, 4)
             claude_usage = {
-                "status": "ok",
+                "status": "ok" if (pre_bal is not None and post_bal is not None) else "missing",
                 "provider": "deepseek",
                 "pre": ds_pre,
                 "post": ds_post,
-                "net_spent": net_spent,
+                "balance_diff": diff,
             }
         elif is_compat:
             claude_usage = {"status": "unknown", "reason": "兼容路由额度未知", "pre": None, "post": None}
@@ -5049,12 +5105,21 @@ class Worker:
             if claude_usage.get("provider") == "deepseek" and (ds_pre or ds_post):
                 curr = (ds_post or ds_pre).get("currency", "CNY")
                 sym = "¥" if curr == "CNY" else "$" if curr == "USD" else f"{curr} "
-                if ds_pre and ds_post and ds_pre["total_balance"] != ds_post["total_balance"]:
-                    spent_text = f"（消耗 {sym}{claude_usage.get('net_spent', 0):.2f}）" if claude_usage.get("net_spent") is not None else ""
-                    parts.append(f"DeepSeek 余额 {sym}{ds_pre['total_balance']:.2f}→{sym}{ds_post['total_balance']:.2f}{spent_text}")
+                if ds_pre and ds_post:
+                    pre_bal = ds_pre["total_balance"]
+                    post_bal = ds_post["total_balance"]
+                    if pre_bal != post_bal:
+                        if post_bal < pre_bal:
+                            diff = pre_bal - post_bal
+                            parts.append(f"同期 DeepSeek 余额 {sym}{pre_bal:.2f}→{sym}{post_bal:.2f}（减少 {sym}{diff:.2f}）")
+                        else:
+                            diff = post_bal - pre_bal
+                            parts.append(f"同期 DeepSeek 余额 {sym}{pre_bal:.2f}→{sym}{post_bal:.2f}（增加 {sym}{diff:.2f}）")
+                    else:
+                        parts.append(f"同期 DeepSeek 余额 {sym}{pre_bal:.2f}（无变化）")
                 elif ds_post or ds_pre:
                     bal = (ds_post or ds_pre)["total_balance"]
-                    parts.append(f"DeepSeek 余额 {sym}{bal:.2f}")
+                    parts.append(f"同期 DeepSeek 余额 {sym}{bal:.2f}（单边快照）")
             else:
                 parts.append("兼容路由额度未知")
         else:

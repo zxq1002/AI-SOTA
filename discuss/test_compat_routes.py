@@ -1141,12 +1141,25 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertTrue(host_file.exists())
         host_data = json.loads(host_file.read_text())
         self.assertEqual(host_data["claude_usage"]["status"], "ok")
-        self.assertEqual(host_data["claude_usage"]["net_spent"], 0.20)
-        self.assertTrue(any("DeepSeek 余额 ¥100.00→¥99.80（消耗 ¥0.20）" in r for r in reports))
+        self.assertEqual(host_data["claude_usage"]["balance_diff"], 0.20)
+        self.assertTrue(any("同期 DeepSeek 余额 ¥100.00→¥99.80（减少 ¥0.20）" in r for r in reports))
 
     def test_run_claude_injects_deepseek_balance_file(self):
+        ds_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-deepseek-compat"))
         w = worker.Worker()
-        w.model_config = {"protocol": 2, "bindings": {}, "routes": []}
+        w.generation = 1
+        w.lease_token = "lease"
+        w.proxy = unittest.mock.MagicMock()
+        w.proxy.issue_token.return_value = "token"
+        w.model_config = {
+            "protocol": 2, "bindings": {
+                "b-ds": {"runnerType": "claude", "modelId": "deepseek-flash", "routeId": "route-deepseek-compat", "routeRevision": str(ds_route.get("version", "1")), "originVendor": "deepseek", "modelFamily": "deepseek"}
+            },
+            "routes": [ds_route],
+            "host": {"bindingRef": "b-ds"},
+            "council": {"seats": []},
+            "finalReview": {}
+        }
         wd = self.state_dir / "workdir"
         (wd / "sota").mkdir(parents=True, exist_ok=True)
         ds_file = wd / "sota" / "deepseek-balance.json"
@@ -1175,6 +1188,182 @@ class DeepSeekBalanceTests(unittest.TestCase):
 
         self.assertIn("DEEPSEEK_BALANCE_FILE", captured_settings)
         self.assertEqual(captured_settings["DEEPSEEK_BALANCE_FILE"], str(ds_file))
+
+    def test_r1_unrelated_deepseek_seat_does_not_block_draft(self):
+        """R1: 宿主使用原生 Claude，核验席走欠费 DeepSeek，draft 不应触发余额查询和阻断"""
+        ds_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-deepseek-compat"))
+        cfg = {
+            "protocol": 2,
+            "routes": [ds_route],
+            "bindings": {
+                "b-host": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "routeId": "native"},
+                "b-verifier": {"runnerType": "claude", "modelId": "deepseek-flash", "routeId": "route-deepseek-compat", "routeRevision": "1", "originVendor": "deepseek", "modelFamily": "deepseek"},
+            },
+            "host": {"bindingRef": "b-host"},
+            "council": {"seats": [{"seat": "verifier", "bindingRef": "b-verifier"}]},
+            "finalReview": {}
+        }
+        w = worker.Worker()
+        w.model_config = cfg
+        # draft 阶段不调用核验席，get_active_deepseek_route 应为 None
+        self.assertIsNone(w.get_active_deepseek_route(stage="draft"))
+        # r1 阶段调用核验席，应返回 DeepSeek 路由
+        self.assertIsNotNone(w.get_active_deepseek_route(stage="r1"))
+
+        wd = self.state_dir / "workdir-r1"
+        (wd / "sota").mkdir(parents=True, exist_ok=True)
+        # 残留一个欠费快照
+        old_ds_file = wd / "sota" / "deepseek-balance.json"
+        old_ds_file.write_text(json.dumps({"status": "ok", "balance": {"is_available": False, "total_balance": 0}}))
+
+        with patch.object(worker, "fetch_deepseek_balance") as mock_fetch, \
+             patch.object(worker, "run_agent") as mock_agent:
+            mock_proc = unittest.mock.MagicMock()
+            mock_proc.returncode = 0
+            mock_proc.stdout = "讨论组额度检查\n结论：可以开始\n"
+            mock_proc.stderr = ""
+            mock_agent.return_value = mock_proc
+
+            fake_script = self.state_dir / "scripts" / "quota-preflight.sh"
+            fake_script.parent.mkdir(parents=True, exist_ok=True)
+            fake_script.write_text("#!/bin/bash\nexit 0\n")
+            with patch.object(worker, "HOME", self.state_dir):
+                w.run_preflight(wd, "draft")
+
+            # 验证未调用 fetch_deepseek_balance
+            mock_fetch.assert_not_called()
+            # 验证未传入 DEEPSEEK_BALANCE_FILE，且残留文件被删除
+            call_args = mock_agent.call_args[0][0]
+            self.assertFalse(any(a.startswith("DEEPSEEK_BALANCE_FILE=") for a in call_args))
+            self.assertFalse(old_ds_file.exists())
+
+    def test_r2_balance_response_decode_and_json_errors_do_not_crash(self):
+        """R2: 上游返回 HTML 200、乱码或截断数据时安全返回错误，不抛异常冒泡中断议题"""
+        class ErrorHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                if self.path == "/user/balance":
+                    # 返回非 JSON 页面
+                    payload = b"<html>temporary upstream error</html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), ErrorHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            data, err = worker.fetch_deepseek_balance("sk-test", endpoint=f"http://127.0.0.1:{port}")
+            self.assertIsNone(data)
+            self.assertIsNotNone(err)
+            self.assertIn("响应解析失败", err)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_r3_stale_balance_invalidated_on_secret_or_query_failure(self):
+        """R3: 凭据缺失或更新失败时使旧余额快照失效，不沿用旧快照定级"""
+        ds_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-deepseek-compat"))
+        cfg = {
+            "protocol": 2, "routes": [ds_route],
+            "bindings": {"b-host": {"runnerType": "claude", "modelId": "deepseek-flash", "routeId": "route-deepseek-compat", "routeRevision": str(ds_route.get("version", "1")), "originVendor": "deepseek", "modelFamily": "deepseek"}},
+            "host": {"bindingRef": "b-host"},
+            "council": {"seats": []},
+            "finalReview": {}
+        }
+        w = worker.Worker()
+        w.model_config = cfg
+        wd = self.state_dir / "workdir-r3"
+        (wd / "sota").mkdir(parents=True, exist_ok=True)
+        bal_file = wd / "sota" / "deepseek-balance.json"
+        fake_script = self.state_dir / "scripts" / "quota-preflight.sh"
+        fake_script.parent.mkdir(parents=True, exist_ok=True)
+        fake_script.write_text("#!/bin/bash\nexit 0\n")
+
+        # 1. 旧成功 -> 缺凭据：写入 failed 状态，绝不保留旧成功
+        bal_file.write_text(json.dumps({"status": "ok", "balance": {"is_available": True, "total_balance": 100}}))
+        with patch.object(worker, "load_route_secret", return_value=""), \
+             patch.object(worker, "run_agent") as mock_agent:
+            mock_proc = unittest.mock.MagicMock()
+            mock_proc.returncode = 0
+            mock_proc.stdout = "ok"
+            mock_proc.stderr = ""
+            mock_agent.return_value = mock_proc
+            with patch.object(worker, "HOME", self.state_dir):
+                w.run_preflight(wd, "draft")
+            self.assertTrue(bal_file.exists())
+            written = json.loads(bal_file.read_text())
+            self.assertEqual(written["status"], "failed")
+            self.assertIn("未找到凭据", written["error"])
+
+        # 2. 写入失败时确保旧文件不残留
+        bal_file.write_text(json.dumps({"status": "ok", "balance": {"is_available": True, "total_balance": 100}}))
+        with patch.object(worker, "load_route_secret", return_value="sk-test"), \
+             patch.object(worker, "fetch_deepseek_balance", return_value=({"is_available": True}, None)), \
+             patch.object(worker, "safe_write", side_effect=OSError("disk full")), \
+             patch.object(worker, "run_agent") as mock_agent:
+            mock_agent.return_value = mock_proc
+            with patch.object(worker, "HOME", self.state_dir):
+                w.run_preflight(wd, "draft")
+            self.assertFalse(bal_file.exists())
+
+    def test_r4_account_change_and_stage_usage_diagnostics(self):
+        """R4: 覆盖已知/未知并发、充值增加、单边快照及币种变化，不把这些情况标为已确认的议题净消耗"""
+        pre_cny = json.dumps({"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "100.00"}]})
+        post_cny_recharge = json.dumps({"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "110.00"}]})
+        post_cny_consume = json.dumps({"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "90.00"}]})
+        post_usd = json.dumps({"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "90.00"}]})
+
+        # 1. 充值增加 (100 -> 110)：status=recharged, net=None
+        ch = worker.account_change(pre_cny, post_cny_recharge, False, is_compat=True)
+        self.assertEqual(ch["status"], "recharged")
+        self.assertIsNone(ch["net"])
+
+        # 2. 存在并发 (concurrent=True)：status=concurrent, net=None
+        ch = worker.account_change(pre_cny, post_cny_consume, True, is_compat=True)
+        self.assertEqual(ch["status"], "concurrent")
+        self.assertIsNone(ch["net"])
+
+        # 3. 无法确认并发 (concurrent=None)：status=unverified, net=None
+        ch = worker.account_change(pre_cny, post_cny_consume, None, is_compat=True)
+        self.assertEqual(ch["status"], "unverified")
+        self.assertIsNone(ch["net"])
+
+        # 4. 币种不一致：status=currency_mismatch, net=None
+        ch = worker.account_change(pre_cny, post_usd, False, is_compat=True)
+        self.assertEqual(ch["status"], "currency_mismatch")
+        self.assertIsNone(ch["net"])
+
+        # 5. 单边快照：status=missing, net=None
+        ch = worker.account_change(pre_cny, None, False, is_compat=True)
+        self.assertEqual(ch["status"], "missing")
+        self.assertIsNone(ch["net"])
+
+        # 6. 无并发正常消耗：status=ok, net=10.0
+        ch = worker.account_change(pre_cny, post_cny_consume, False, is_compat=True)
+        self.assertEqual(ch["status"], "ok")
+        self.assertEqual(ch["net"], 10.0)
+
+        # 7. record_stage_usage 文案验证：充值与减少
+        w = worker.Worker()
+        wd = self.state_dir / "workdir-r4"
+        (wd / "sota").mkdir(parents=True, exist_ok=True)
+        reports = []
+        with patch.object(w, "is_compatible_route", return_value=True), \
+             patch.object(w, "report", side_effect=lambda kind, msg, **k: reports.append(msg)):
+            # 充值
+            w.record_stage_usage(wd, "draft", "tag_recharge", "2026-11-08T00:00:00Z", pre_cny, post_cny_recharge, {}, 0)
+            self.assertTrue(any("同期 DeepSeek 余额 ¥100.00→¥110.00（增加 ¥10.00）" in r for r in reports))
+            reports.clear()
+            # 减少
+            w.record_stage_usage(wd, "draft", "tag_consume", "2026-11-08T00:00:00Z", pre_cny, post_cny_consume, {}, 0)
+            self.assertTrue(any("同期 DeepSeek 余额 ¥100.00→¥90.00（减少 ¥10.00）" in r for r in reports))
 
 
 if __name__ == "__main__":
