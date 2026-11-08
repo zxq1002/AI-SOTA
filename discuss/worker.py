@@ -69,7 +69,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.2"
+VERSION = "1.7.3"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -306,6 +306,27 @@ class LoopbackProxy:
                 self.wfile.write(payload)
 
             def _handle_request(self):
+                # CLI 读完 HTTP 响应时，代理可能尚未完成入账；记录在途请求，避免采纳半条调用链。
+                auth = self.headers.get("x-api-key") or self.headers.get("Authorization", "")
+                token = auth[7:].strip() if auth.startswith("Bearer ") else auth.strip()
+                active = None
+                self.message_sequence = None
+                if self.command == "POST" and posixpath.normpath(self.path.split("?")[0]) == "/v1/messages":
+                    with proxy_self.lock:
+                        rec = proxy_self.tokens.get(token)
+                        if rec and rec.get("callId") and not rec["revoked"] and time.time() <= rec["expiresAt"]:
+                            active = rec
+                            active["messageRequests"] += 1
+                            active["pendingMessages"] += 1
+                            self.message_sequence = active["messageRequests"]
+                try:
+                    self._dispatch_request()
+                finally:
+                    if active is not None:
+                        with proxy_self.lock:
+                            active["pendingMessages"] -= 1
+
+            def _dispatch_request(self):
                 raw_path = self.path.split("?")[0]
                 path = posixpath.normpath(raw_path)
                 if path in ("/_council/dispatch", "/_council/verify"):
@@ -501,6 +522,8 @@ class LoopbackProxy:
 
                 evidence = {
                     "correlationId": correlation_id,
+                    "callId": token_record.get("callId"),
+                    "requestSequence": self.message_sequence,
                     "topicPublicId": token_record.get("topicPublicId"),
                     "generation": token_record.get("generation"),
                     "leaseToken": token_record.get("leaseToken"),
@@ -567,6 +590,8 @@ class LoopbackProxy:
             "callId": call_id,
             "requestTimeout": request_timeout,
             "evidence": [],
+            "messageRequests": 0,
+            "pendingMessages": 0,
             "issuedAt": time.time(),
             "expiresAt": time.time() + ttl,
             "revoked": False,
@@ -3189,8 +3214,11 @@ def build_prompt(wd, stage, topic=None, feedback=None):
         if STAGE_KIND[stage] == "council":
             body += COUNCIL_PROMPT.format(dir=rel, stage=stage)
     if STAGE_KIND[stage] == "council" and compatible_council_seats((topic or {}).get("modelConfig")):
-        body += ("\n本阶段使用独立席位派发。每次阶段会话只允许一份正式归档；席位已经派发后，若入口退出 4，"
-                 "写入 failed 并说明原因，由 worker 发起新尝试。额度预检在派发之前退出 1 时仍可按上述方式重新运行。\n")
+        lines = body.splitlines()
+        lines = [("  4 研讨或意见收集未完成：本阶段使用独立席位派发，每次阶段会话只允许一份正式归档；"
+                  "不要换新归档或重复派发，写入 status=failed 并说明原因，由 worker 创建新控制会话后重试。")
+                 if line.startswith("  4 研讨不完整") else line for line in lines]
+        body = "\n".join(lines) + "\n额度预检在派发之前退出 1 时，仍可加 --accept-risk 重新运行。\n"
     review_hint = ""
     if topic and topic.get("kind") == "report_review":
         review_hint = f"""本任务是已有报告的再次审议，管理员审议要求见 {rel}/input/topic.md，提交时的原报告全文快照见 {rel}/input/report.md。
@@ -3319,6 +3347,46 @@ COUNCIL_PHASE_FILES = {
 }
 
 
+# 只有可恢复的上游失败可以由同一次 CLI 调用重试；失败记录保留，但不贡献票源证明。
+COUNCIL_RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504, 529}
+
+
+def validate_council_evidence(evidence, call):
+    if not evidence:
+        raise RuntimeError("没有收到本次席位调用的上游响应证据")
+    sequences = [item.get("requestSequence") for item in evidence]
+    if any(type(n) is not int for n in sequences) or sorted(sequences) != list(range(1, call["messageRequests"] + 1)):
+        raise RuntimeError("席位上游请求证据未完整入账")
+    ordered = sorted(evidence, key=lambda item: item["requestSequence"])
+    route, model = call["route"], call["model"]
+    mapped = (route.get("models") or {}).get(model) or (route.get("models") or {}).get("*") or {}
+    upstream = mapped.get("upstreamModel") or model
+    if upstream == "*":
+        upstream = model
+    expected = {key: call[key] for key in ("callId", "topicPublicId", "generation", "leaseToken", "stage", "attempt", "round", "seat", "canonicalOriginKey")}
+    expected.update(routeId=route["id"], routeRevision=str(route.get("version") or route.get("revision") or "1"),
+                    endpoint=route["endpoint"], requestModel=model, expectedModel=upstream)
+    successful, retries = [], []
+    for item in ordered:
+        number = item["requestSequence"]
+        for key, value in expected.items():
+            if item.get(key) != value:
+                raise RuntimeError(f"上游响应 #{number} 的 {key} 与冻结席位调用不一致")
+        if item.get("status") == 200:
+            if item.get("modelVerified") is not True or item.get("actualModel") != upstream:
+                raise RuntimeError(f"上游响应 #{number} 的模型身份不匹配或缺失")
+            successful.append(item)
+        elif item.get("status") in COUNCIL_RETRYABLE_STATUSES:
+            retries.append(item)
+        else:
+            raise RuntimeError(f"上游响应 #{number} 失败（HTTP {item.get('status')}），不能采纳")
+    if not successful:
+        raise RuntimeError("本次席位调用没有成功的上游响应")
+    if ordered[-1]["status"] != 200:
+        raise RuntimeError(f"最后一次上游请求失败（HTTP {ordered[-1]['status']}），不能采纳")
+    return ordered, successful, retries
+
+
 class CouncilDispatch:
     """锁定兼容席位输出和票源。summary 与运行参数来自受信任宿主，投票用于辅助判断。"""
 
@@ -3427,18 +3495,27 @@ class CouncilDispatch:
             body = result.get("result") if isinstance(result, dict) else None
             if proc.returncode or not isinstance(result, dict) or result.get("type") != "result" or result.get("is_error") is not False or not isinstance(body, str) or not body.strip():
                 raise RuntimeError("独立席位返回无效")
-            # HTTP 响应可先于代理线程入账。等待当前调用的记录，禁止使用历史租约的条目。
+            # 单次 CLI 可以续写或重试；等待所有已发起的模型请求入账，再逐条核验。
             for _ in range(100):
                 with proxy.lock:
-                    evidence = list(proxy.tokens[token]["evidence"])
-                if evidence:
+                    call = dict(proxy.tokens[token])
+                    evidence = list(call["evidence"])
+                if call["pendingMessages"] == 0 and evidence and len(evidence) == call["messageRequests"]:
                     break
                 time.sleep(0.01)
-            if (len(evidence) != 1 or not evidence[0]["modelVerified"] or evidence[0]["status"] != 200
-                    or self.closed or self.worker.cancel.is_set()):
-                raise RuntimeError("独立席位的真实上游模型无法确认")
-            self.calls[-1].update(upstream_model=evidence[0]["actualModel"],
-                                  canonicalOriginKey=evidence[0]["canonicalOriginKey"])
+            if (self.closed or self.worker.cancel.is_set() or call["revoked"] or time.time() > call["expiresAt"]
+                    or self.worker.lease_token != self.lease or self.worker.generation != self.generation):
+                raise RuntimeError("席位调用结束前会话或议题租约已失效")
+            try:
+                if call["pendingMessages"]:
+                    raise RuntimeError("席位上游请求尚未完成入账")
+                evidence, successful, retries = validate_council_evidence(evidence, call)
+            except RuntimeError as exc:
+                raise RuntimeError(f"兼容席位 {sid}/{phase}（响应 {len(evidence)} 条）：{exc}") from None
+            self.calls[-1].update(upstream_model=successful[-1]["actualModel"],
+                                  canonicalOriginKey=successful[-1]["canonicalOriginKey"],
+                                  upstream_requests=len(evidence), upstream_successes=len(successful),
+                                  upstream_retry_statuses=[item["status"] for item in retries])
             body = body.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
             if phase == "chair-synthesis" and not any(line.startswith("#") for line in body.splitlines()):
                 body = "# Council Synthesis\n\n" + body
@@ -3491,7 +3568,7 @@ class CouncilDispatch:
                         if not record or record[0] != hashlib.sha256(data.encode("utf-8")).hexdigest():
                             raise RuntimeError(f"兼容席位 {sid} 的 {phase} 产物与可信输出不一致")
                         verified_phases.add(phase)
-                        evidence.extend(record[1])
+                        evidence.extend(item for item in record[1] if item["status"] == 200)
                         hashes[phase] = record[0]
                     target.parent.mkdir(exist_ok=True)
                     target.write_text(data, encoding="utf-8")
