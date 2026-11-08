@@ -2431,19 +2431,26 @@ def parse_deepseek_balance(raw):
     infos = data.get("balance_infos")
     if not isinstance(infos, list) or not infos:
         return None
-    info = infos[0] if isinstance(infos[0], dict) else {}
-    try:
-        total = float(info.get("total_balance", "0"))
-        topped_up = float(info.get("topped_up_balance", "0"))
-        granted = float(info.get("granted_balance", "0"))
-    except (ValueError, TypeError):
+    valid_infos = []
+    for b in infos:
+        if isinstance(b, dict):
+            try:
+                tot = float(b.get("total_balance", "0"))
+                top = float(b.get("topped_up_balance", "0"))
+                grt = float(b.get("granted_balance", "0"))
+                curr = str(b.get("currency") or "CNY")
+                valid_infos.append((tot, top, grt, curr))
+            except (ValueError, TypeError):
+                pass
+    if not valid_infos:
         return None
+    tot, top, grt, curr = max(valid_infos, key=lambda x: (x[0] > 0, x[0]))
     return {
         "is_available": bool(data.get("is_available", True)),
-        "currency": str(info.get("currency") or "CNY"),
-        "total_balance": total,
-        "topped_up_balance": topped_up,
-        "granted_balance": granted,
+        "currency": curr,
+        "total_balance": tot,
+        "topped_up_balance": top,
+        "granted_balance": grt,
     }
 
 
@@ -4527,20 +4534,12 @@ class Worker:
                         extra_claude_models.add(r["model"])
 
         args = ["/usr/bin/env", f"QUOTA_RESULT_FILE={result_file}"]
-        if self.has_any_compat_route():
+        if self.is_compatible_route():
             args.append("QUOTA_CLAUDE_COMPAT_HOST=1")
-            ds_route = self.get_active_deepseek_route()
-            if ds_route:
-                secret = load_route_secret(ds_route.get("credentialRef", ""), ds_route.get("id", ""))
-                if secret:
-                    bal_data, bal_err = fetch_deepseek_balance(secret, endpoint=ds_route.get("endpoint", "https://api.deepseek.com"))
-                    ds_file = wd / "sota" / "deepseek-balance.json"
-                    payload = {"status": "ok", "balance": bal_data} if bal_data else {"status": "failed", "error": bal_err}
-                    try:
-                        safe_write(wd, "sota", "deepseek-balance.json", data=json.dumps(payload, ensure_ascii=False, indent=2))
-                        args.append(f"DEEPSEEK_BALANCE_FILE={ds_file}")
-                    except OSError as exc:
-                        log(f"写入 DeepSeek 余额文件失败：{exc}")
+        ds_route = self.get_active_deepseek_route()
+        if ds_route:
+            ds_file = wd / "sota" / "deepseek-balance.json"
+            args.append(f"DEEPSEEK_BALANCE_FILE={ds_file}")
         if extra_claude_models:
             args.append(f"QUOTA_EXTRA_CLAUDE_MODELS={','.join(sorted(extra_claude_models))}")
         args += ["bash", str(script)]
@@ -4552,6 +4551,16 @@ class Worker:
             args += ["--providers", ",".join(scope)]
         env_reported = None  # 同一环境问题只在后台动态记录一次，复查时不重复刷屏
         while True:
+            # 每次预检与等待后复查前，若存在 DeepSeek 兼容路由，重新拉取最新余额写入 deepseek-balance.json
+            if ds_route:
+                secret = load_route_secret(ds_route.get("credentialRef", ""), ds_route.get("id", ""))
+                if secret:
+                    bal_data, bal_err = fetch_deepseek_balance(secret, endpoint=ds_route.get("endpoint", "https://api.deepseek.com"))
+                    payload = {"status": "ok", "balance": bal_data} if bal_data else {"status": "failed", "error": bal_err}
+                    try:
+                        safe_write(wd, "sota", "deepseek-balance.json", data=json.dumps(payload, ensure_ascii=False, indent=2))
+                    except OSError as exc:
+                        log(f"写入 DeepSeek 余额文件失败：{exc}")
             try:
                 safe_unlink(wd, "sota", "preflight.json")
             except OSError:
@@ -4695,6 +4704,9 @@ class Worker:
         if control:
             control_key_file = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys" / (secrets.token_hex(16) + ".control")
             extra_settings_env.update(COUNCIL_CONTROL_URL=self.proxy.base_url, COUNCIL_CONTROL_KEY_FILE=str(control_key_file))
+        ds_file = wd / "sota" / "deepseek-balance.json"
+        if ds_file.exists():
+            extra_settings_env["DEEPSEEK_BALANCE_FILE"] = str(ds_file)
         host_token = None
         host_key_file = None
         host_route = self.get_host_route()

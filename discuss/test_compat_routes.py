@@ -1040,6 +1040,18 @@ class DeepSeekBalanceTests(unittest.TestCase):
         parsed_wrapped = worker.parse_deepseek_balance(wrapped)
         self.assertEqual(parsed_wrapped["total_balance"], 110.50)
 
+        # 多币种数组（USD 0.00 与 CNY 110.50）优先选取有余额的币种
+        multi_curr = json.dumps({
+            "is_available": True,
+            "balance_infos": [
+                {"currency": "USD", "total_balance": "0.00", "granted_balance": "0.00", "topped_up_balance": "0.00"},
+                {"currency": "CNY", "total_balance": "110.50", "granted_balance": "10.50", "topped_up_balance": "100.00"}
+            ]
+        })
+        parsed_multi = worker.parse_deepseek_balance(multi_curr)
+        self.assertEqual(parsed_multi["currency"], "CNY")
+        self.assertEqual(parsed_multi["total_balance"], 110.50)
+
         # 无效格式
         self.assertIsNone(worker.parse_deepseek_balance(""))
         self.assertIsNone(worker.parse_deepseek_balance("{}"))
@@ -1123,6 +1135,38 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertEqual(host_data["claude_usage"]["status"], "ok")
         self.assertEqual(host_data["claude_usage"]["net_spent"], 0.20)
         self.assertTrue(any("DeepSeek 余额 ¥100.00→¥99.80（消耗 ¥0.20）" in r for r in reports))
+
+    def test_run_claude_injects_deepseek_balance_file(self):
+        w = worker.Worker()
+        w.model_config = {"protocol": 2, "bindings": {}, "routes": []}
+        wd = self.state_dir / "workdir"
+        (wd / "sota").mkdir(parents=True, exist_ok=True)
+        ds_file = wd / "sota" / "deepseek-balance.json"
+        ds_file.write_text(json.dumps({"status": "ok"}))
+
+        captured_settings = {}
+        def fake_stage_settings(seats_file, extra_settings_env, api_key_helper=None):
+            captured_settings.update(extra_settings_env or {})
+            return "settings"
+
+        def fake_popen(cmd, *args, **kwargs):
+            p = unittest.mock.MagicMock()
+            p.communicate.return_value = (b"", b"")
+            p.returncode = 0
+            p.poll.return_value = 0
+            return p
+
+        with patch("subprocess.Popen", side_effect=fake_popen), \
+             patch.object(worker, "build_prompt", return_value="prompt"), \
+             patch.object(worker, "stage_settings", side_effect=fake_stage_settings), \
+             patch.object(worker, "prune_logs"):
+            try:
+                w.run_claude(wd, "draft", 1)
+            except Exception:
+                pass
+
+        self.assertIn("DEEPSEEK_BALANCE_FILE", captured_settings)
+        self.assertEqual(captured_settings["DEEPSEEK_BALANCE_FILE"], str(ds_file))
 
 
 if __name__ == "__main__":
