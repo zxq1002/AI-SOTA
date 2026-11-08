@@ -862,6 +862,46 @@ class ObjectionProtocolAndQuorumTests(unittest.TestCase):
         self.assertFalse(res_dup["passed"])
         self.assertTrue(any("重复" in r for r in res_dup["reasons"]))
 
+    def test_review_source_chunks_preserve_private_ledger_and_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "STATE_DIR", Path(tmp) / "state"), \
+             patch.object(worker, "load_report_snapshot", return_value=(None, None)), \
+             patch.object(worker, "safe_write"):
+            wd = Path(tmp) / "wd"
+            wd.mkdir()
+            w = worker.Worker.__new__(worker.Worker)
+            w.topic, w.trusted_verdicts = {"publicId": "chunk-review"}, {}
+            # 包括 JSON 转义、CRLF、多字节字符及控制字符，重组后必须逐字符一致。
+            source = ('核验 😀 "引文" \\路径\r\n\t\x01\b' * 700) + "结束"
+            digest = hashlib.sha256(source.encode()).hexdigest()
+            item = {"id": "a" * 64, "stage": "r3", "sourceFile": "verifier.md", "location": "verifier.md:1",
+                    "fileSha256": digest, "sourceContent": source, "status": "OPEN"}
+            w.save_objections_ledger(wd, {"version": 1, "items": [item]})
+            (wd / "final.md").write_text("终稿定位：完成修复")
+            result = {"report_file": "final.md", "objection_dispositions": {
+                item["id"]: {"action": "FIX", "location": "终稿定位", "explanation": "修复依据"}}}
+            materials = w.review_materials(wd, result)
+            reviewed = json.loads(materials["objections"])
+            chunks = reviewed[0]["sourceContent"]
+            self.assertIsInstance(chunks, list)
+            self.assertEqual("".join(chunks), source)
+            self.assertEqual(reviewed[0]["fileSha256"], digest)
+            self.assertEqual(w.load_objections_ledger(wd)["items"], [item])
+            self.assertEqual(w.objection_digest(reviewed[0]), w.objection_digest(item))
+            self.assertIn("数组各片直接拼接", materials["request"])
+            self.assertEqual(json.loads(worker.render_review_objections([{"sourceContent": "短原文"}])),
+                             [{"sourceContent": "短原文"}])
+            for changed in (chunks[:-1], chunks[::-1], chunks + ["篡改"], chunks + [1]):
+                altered = copy.deepcopy(reviewed)
+                altered[0]["sourceContent"] = changed
+                with self.assertRaises(RuntimeError):
+                    w.resolve_topic_objections(wd, {item["id"]: "ACCEPT_FIX"}, "final-sha", altered)
+                self.assertEqual(w.load_objections_ledger(wd)["items"], [item])
+            w.resolve_topic_objections(wd, {item["id"]: "ACCEPT_FIX"}, "final-sha", reviewed)
+            resolved = w.load_objections_ledger(wd)["items"][0]
+            self.assertEqual(resolved["sourceContent"], source)
+            self.assertTrue(w.objection_resolved(resolved, "final-sha"))
+            self.assertEqual(resolved["resolution"]["verdict"], "ACCEPT_FIX")
+
     def test_resolve_topic_objections_only_updates_current_verdicts(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"

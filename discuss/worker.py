@@ -69,7 +69,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.4"
+VERSION = "1.7.5"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2092,6 +2092,21 @@ _LINE_NO_PREFIX = re.compile(r"^\s*\d+(?:\t|:|: | +\| ?)")
 # Codex 调整截断规则时须同步核对。
 REVIEW_OUTPUT_MAX_LINES = 256
 REVIEW_OUTPUT_MAX_BYTES = 10 * 1024
+# JSON 将整篇原文转义成单行；128 字符即使全部转义也不足 1 KiB，入口可按原有字节预算分段交付。
+REVIEW_SOURCE_CHUNK_CHARS = 128
+
+
+def render_review_objections(items):
+    """只改变终审展示格式；私有原文、异议 ID、摘要及处置申报保持不变。"""
+    rows = []
+    for item in items:
+        row = dict(item)
+        source = row.get("sourceContent")
+        if isinstance(source, str) and len(source) > REVIEW_SOURCE_CHUNK_CHARS:
+            row["sourceContent"] = [source[i:i + REVIEW_SOURCE_CHUNK_CHARS]
+                                    for i in range(0, len(source), REVIEW_SOURCE_CHUNK_CHARS)]
+        rows.append(row)
+    return json.dumps(rows, ensure_ascii=False, indent=2)
 
 
 def prose_lines(text):
@@ -2259,6 +2274,7 @@ def review_request(topic, base_record, materials):
            "第二位：结论不变的内容完善与事实纠正；第三位：只改措辞、格式、链接、笔误）。不符时作为建议列出，不据此投 REVISE。\n"
            if topic.get("kind") == "report_review" else "")
         + ("\n7. 逐项核对第三方核验异议（见 objections.json）。对每项异议，在倒数两行之前输出：\n"
+           "   sourceContent 为原文字符串或有序分片数组；数组各片直接拼接即为完整原文，不额外插入换行。分片不是原文行号，定位仍以 sourceFile、location 为准。\n"
            "   OBJECTION_VERDICT: <完整机器 ID> ACCEPT_FIX|ACCEPT_REBUTTAL|REJECT\n"
            "   核对申报的 proposedDisposition。FIX 须能在终稿定位修复证据；REBUTTAL 须核实终稿中的反驳依据。申报有误或证据不足时投 REJECT。\n"
            if "objections" in materials else "")
@@ -3966,6 +3982,11 @@ class Worker:
     @staticmethod
     def objection_digest(item):
         material = {k: v for k, v in item.items() if k not in ("status", "resolution", "proposedDisposition")}
+        source = material.get("sourceContent")
+        if isinstance(source, list):
+            if not all(isinstance(part, str) for part in source):
+                raise RuntimeError("终审异议原文分片格式无效")
+            material["sourceContent"] = "".join(source)
         return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
     def objection_resolved(self, item, report_sha256):
@@ -5046,7 +5067,7 @@ class Worker:
                 raise RuntimeError(f"异议 {item['id']} 的处置类别、终稿定位或说明无效")
             item["proposedDisposition"] = {k: proposal[k].strip() for k in ("action", "location", "explanation")}
         if review_items:
-            materials["objections"] = json.dumps(review_items, ensure_ascii=False, indent=2)
+            materials["objections"] = render_review_objections(review_items)
         councils = getattr(self, "trusted_verdicts", None)
         latest, verdict = None, None
         for stage in ("r4", "r3", "r2", "r1"):
