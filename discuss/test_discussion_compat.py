@@ -371,12 +371,16 @@ class Sandbox:
             raise AssertionError(r.stderr)
         return json.loads(self.normalize(r.stdout))
 
-    def review(self, scenario, council_synthesis=None):
+    def review(self, scenario, council_synthesis=None, objections=None):
         """按部署方式复制 scripts/（不含 tests/）为只读副本，用替身 codex 经执行器 run_review 发起一次终审。
         返回 (派生结果, 事件流原文, 标准错误, 材料, 替身记录的调用)"""
         mode, reply, _ = REVIEW_SCENARIOS[scenario]
         if council_synthesis is not None:
             scenario += "-council"
+        if objections is not None:
+            scenario += "-objections"
+            reply = "\n".join(f"OBJECTION_VERDICT: {item['id']} ACCEPT_FIX" for item in objections)
+            reply += "\nREQUIRES_COUNCIL: false\nVERDICT: APPROVE\n"
         scripts = self.base / "discussion-scripts"
         if not scripts.exists():
             shutil.copytree(self.root / "scripts", scripts, ignore=shutil.ignore_patterns("tests", "__pycache__"))
@@ -404,9 +408,18 @@ class Sandbox:
             if council_synthesis is not None:
                 w.trusted_verdicts = {"r3": {"synthesis": council_synthesis, "seat_verdicts": [],
                                             "seat_origin_proofs": [], "summary": "runs/r3-1/result/summary.json"}}
+            result = {"report_file": "final/report.md", "sources_file": "final/sources.md"}
+            if objections is not None:
+                w.save_objections_ledger(wd, {"version": 1, "items": objections})
+                result["objection_dispositions"] = {item["id"]: {
+                    "action": "FIX", "location": "终稿第一节", "explanation": "已补充证据"} for item in objections}
+            materials = w.review_materials(wd, result)
             with patch.object(w, "report"):
-                review = w.run_review(wd, {"report_file": "final/report.md", "sources_file": "final/sources.md"}, 1)
-            materials = w.review_materials(wd, {"report_file": "final/report.md", "sources_file": "final/sources.md"})
+                review = w.run_review(wd, result, 1)
+            if objections is not None:
+                ledger = w.load_objections_ledger(wd)["items"]
+                assert all(w.objection_resolved(item, review["identity"]["final"]) for item in ledger)
+                assert [item["sourceContent"] for item in ledger] == [item["sourceContent"] for item in objections]
             private = state / "final-review" / wd.name
             events = (private / review["events_file"]).read_text(encoding="utf-8")
             stderr = (private / review["events_file"].replace(".events.jsonl", ".stderr.log")).read_text(encoding="utf-8")
@@ -761,6 +774,24 @@ class LiveDiscussionGroup(unittest.TestCase):
         self.assertFalse(missing["delivery"]["council"]["complete"])
 
 
+    def test_long_objection_sources_are_delivered_by_real_review_entry(self):
+        sources = ["".join(f"原文{n}-{i}：事实、分歧与依据。\n" for i in range(500)) for n in range(3)]
+        items = [{"id": f"{i:064x}", "sourceContent": sources[n], "sourceFile": f"review-r{n + 1}/verifier.md",
+                  "fileSha256": hashlib.sha256(sources[n].encode()).hexdigest(), "status": "OPEN"}
+                 for i, n in enumerate([0] * 12 + [1] * 2 + [2] * 2)]
+        review, raw, stderr, materials, _ = self.box.review("review-approve", objections=items)
+        self.assertTrue(review["passed"], review["reasons"])
+        self.assertTrue(review["delivery"]["objections"]["complete"])
+        self.assertEqual(review["objection_verdicts"], {item["id"]: "ACCEPT_FIX" for item in items})
+        self.assertNotIn("执行器不会把这一行计为已读", stderr)
+        exported = json.loads(materials["objections"])
+        self.assertEqual(["".join(item["sourceContent"]) for item in exported],
+                         [item["sourceContent"] for item in items])
+        commands = worker.parse_review_events(raw)["commands"]
+        reads = [output for command, output, code in commands if "objections.json" in command and code == 0]
+        self.assertGreater(len(reads), 1)
+        self.assertTrue(all(len(output.encode()) <= 8192 and output.count("\n") <= 200 for output in reads))
+
     def test_council_verdicts_match_the_contract(self):
         for name, (_, expected) in VERDICT_SCENARIOS.items():
             with self.subTest(name=name):
@@ -1097,7 +1128,8 @@ council_dispatch_member "$3" "$4"
             source.write_text("改写后的核验原文")
             materials = w.review_materials(wd, final)
             material = next(item for item in json.loads(materials["objections"]) if item["id"] == objection["id"])
-            self.assertEqual(material["sourceContent"].encode(), raw)
+            source_content = material["sourceContent"]
+            self.assertEqual(("".join(source_content) if isinstance(source_content, list) else source_content).encode(), raw)
             self.assertEqual(material["proposedDisposition"]["action"], "FIX")
             self.assertIn("# Council Synthesis\n", materials["council"])
             self.assertIn('"stage": "r3"', materials["council"])
