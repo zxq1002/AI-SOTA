@@ -1302,7 +1302,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
             self.assertEqual(written["status"], "failed")
             self.assertIn("未找到凭据", written["error"])
 
-        # 2. 写入失败时确保旧文件不残留
+        # 2. 写入失败时确保旧文件不残留，且绝不传入预检参数
         bal_file.write_text(json.dumps({"status": "ok", "balance": {"is_available": True, "total_balance": 100}}))
         with patch.object(worker, "load_route_secret", return_value="sk-test"), \
              patch.object(worker, "fetch_deepseek_balance", return_value=({"is_available": True}, None)), \
@@ -1312,6 +1312,92 @@ class DeepSeekBalanceTests(unittest.TestCase):
             with patch.object(worker, "HOME", self.state_dir):
                 w.run_preflight(wd, "draft")
             self.assertFalse(bal_file.exists())
+            call_cmd = mock_agent.call_args[0][0]
+            self.assertFalse(any("DEEPSEEK_BALANCE_FILE" in arg for arg in call_cmd))
+
+        # 3. 写入失败且删除失败（注入 I/O 故障）时，旧快照仍存在磁盘，但绝不传入预检参数
+        bal_file.write_text(json.dumps({"status": "ok", "balance": {"is_available": True, "total_balance": 100}}))
+        with patch.object(worker, "load_route_secret", return_value="sk-test"), \
+             patch.object(worker, "fetch_deepseek_balance", return_value=({"is_available": True}, None)), \
+             patch.object(worker, "safe_write", side_effect=OSError("disk full")), \
+             patch.object(worker, "safe_unlink", side_effect=OSError("unlink error")), \
+             patch.object(worker, "run_agent") as mock_agent:
+            mock_agent.return_value = mock_proc
+            with patch.object(worker, "HOME", self.state_dir):
+                w.run_preflight(wd, "draft")
+            call_cmd = mock_agent.call_args[0][0]
+            self.assertFalse(any("DEEPSEEK_BALANCE_FILE" in arg for arg in call_cmd))
+
+    def test_r1_reverse_and_forward_mixed_mode_stage_flags_and_extra_models(self):
+        """R1: 阶段调用的 Claude 席位范围及 extra_claude_models 过滤"""
+        ds_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-deepseek-compat"))
+
+        # 1. 反向混排：宿主 DeepSeek 兼容路由，核验席 原生 Claude
+        cfg_reverse = {
+            "protocol": 2, "routes": [ds_route],
+            "bindings": {
+                "b-host": {"runnerType": "claude", "modelId": "deepseek-flash", "routeId": "route-deepseek-compat", "routeRevision": "1", "originVendor": "deepseek", "modelFamily": "deepseek"},
+                "b-verifier": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "routeId": "native", "routeRevision": "1", "originVendor": "anthropic", "modelFamily": "claude"}
+            },
+            "host": {"bindingRef": "b-host"},
+            "council": {"seats": [{"bindingRef": "b-verifier", "provider": "claude"}]},
+            "finalReview": {}
+        }
+        w = worker.Worker()
+        w.model_config = cfg_reverse
+        wd = self.state_dir / "workdir-r1-reverse"
+        (wd / "sota").mkdir(parents=True, exist_ok=True)
+        fake_script = self.state_dir / "scripts" / "quota-preflight.sh"
+        fake_script.parent.mkdir(parents=True, exist_ok=True)
+        fake_script.write_text("#!/bin/bash\nexit 0\n")
+
+        with patch.object(worker, "load_route_secret", return_value="sk-test"), \
+             patch.object(worker, "fetch_deepseek_balance", return_value=({"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "50.00"}]}, None)), \
+             patch.object(worker, "run_agent") as mock_agent:
+            mock_proc = unittest.mock.MagicMock()
+            mock_proc.returncode = 0
+            mock_proc.stdout = "ok"
+            mock_proc.stderr = ""
+            mock_agent.return_value = mock_proc
+
+            with patch.object(worker, "HOME", self.state_dir):
+                # (a) draft 阶段：仅调用宿主（DeepSeek），应注入 QUOTA_STAGE_ONLY_COMPAT_CLAUDE=1，且 extra_claude_models 不含 deepseek-flash
+                w.run_preflight(wd, "draft")
+                call_cmd = mock_agent.call_args[0][0]
+                self.assertIn("QUOTA_STAGE_ONLY_COMPAT_CLAUDE=1", call_cmd)
+                self.assertNotIn("QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1", call_cmd)
+                self.assertFalse(any("deepseek-flash" in arg for arg in call_cmd))
+                self.assertFalse(any("QUOTA_EXTRA_CLAUDE_MODELS" in arg for arg in call_cmd))
+
+                # (b) council (r1) 阶段：宿主为兼容 + 核验席为原生，混排模式下不应注入任一单一标记
+                w.run_preflight(wd, "r1")
+                call_cmd = mock_agent.call_args[0][0]
+                self.assertNotIn("QUOTA_STAGE_ONLY_COMPAT_CLAUDE=1", call_cmd)
+                self.assertNotIn("QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1", call_cmd)
+
+        # 2. 正向混排：宿主 原生 Claude，核验席 DeepSeek 兼容路由
+        cfg_forward = {
+            "protocol": 2, "routes": [ds_route],
+            "bindings": {
+                "b-host": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "routeId": "native", "routeRevision": "1", "originVendor": "anthropic", "modelFamily": "claude"},
+                "b-verifier": {"runnerType": "claude", "modelId": "deepseek-flash", "routeId": "route-deepseek-compat", "routeRevision": "1", "originVendor": "deepseek", "modelFamily": "deepseek"}
+            },
+            "host": {"bindingRef": "b-host"},
+            "council": {"seats": [{"bindingRef": "b-verifier", "provider": "claude"}]},
+            "finalReview": {}
+        }
+        w.model_config = cfg_forward
+        wd_forward = self.state_dir / "workdir-r1-forward"
+        (wd_forward / "sota").mkdir(parents=True, exist_ok=True)
+
+        with patch.object(worker, "run_agent") as mock_agent:
+            mock_agent.return_value = mock_proc
+            with patch.object(worker, "HOME", self.state_dir):
+                # draft 阶段：仅调用原生 Claude 宿主，应注入 QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1
+                w.run_preflight(wd_forward, "draft")
+                call_cmd = mock_agent.call_args[0][0]
+                self.assertIn("QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1", call_cmd)
+                self.assertNotIn("QUOTA_STAGE_ONLY_COMPAT_CLAUDE=1", call_cmd)
 
     def test_r4_account_change_and_stage_usage_diagnostics(self):
         """R4: 覆盖已知/未知并发、充值增加、单边快照及币种变化，不把这些情况标为已确认的议题净消耗"""
@@ -1364,6 +1450,14 @@ class DeepSeekBalanceTests(unittest.TestCase):
             # 减少
             w.record_stage_usage(wd, "draft", "tag_consume", "2026-11-08T00:00:00Z", pre_cny, post_cny_consume, {}, 0)
             self.assertTrue(any("同期 DeepSeek 余额 ¥100.00→¥90.00（减少 ¥10.00）" in r for r in reports))
+            reports.clear()
+            # 跨币种变化（USD 10.00 -> CNY 9.00）：不计算差值，不出现增加或减少
+            pre_usd_10 = json.dumps({"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "10.00"}]})
+            post_cny_9 = json.dumps({"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "9.00"}]})
+            w.record_stage_usage(wd, "draft", "tag_diff_curr", "2026-11-08T00:00:00Z", pre_usd_10, post_cny_9, {}, 0)
+            self.assertTrue(any("同期 DeepSeek 余额 $10.00→¥9.00（币种变化，不计算差值）" in r for r in reports))
+            self.assertFalse(any("减少" in r for r in reports))
+            self.assertFalse(any("增加" in r for r in reports))
 
 
 if __name__ == "__main__":

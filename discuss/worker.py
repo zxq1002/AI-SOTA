@@ -3920,6 +3920,47 @@ class Worker:
                 return route
         return None
 
+    def is_compat_claude_binding(self, b):
+        if not isinstance(b, dict):
+            return False
+        rid = b.get("routeId")
+        return bool(rid and rid not in ("native", "route-anthropic-native"))
+
+    def get_stage_claude_bindings(self, stage=None):
+        if not self.model_config or self.model_config.get("protocol") != 2:
+            return []
+        bindings = self.model_config.get("bindings") or {}
+        stage_kind = STAGE_KIND.get(stage) if stage else None
+        res = []
+
+        # 1. 宿主 binding：在所有阶段均运行
+        host_ref = (self.model_config.get("host") or {}).get("bindingRef")
+        if host_ref and host_ref in bindings:
+            b = bindings[host_ref]
+            if (b.get("runnerType") or "claude") == "claude":
+                res.append(b)
+
+        # 2. 讨论组席位 binding：仅在 council 阶段参与
+        if stage_kind is None or stage_kind == "council":
+            for s in (self.model_config.get("council") or {}).get("seats", []):
+                b_ref = s.get("bindingRef")
+                if b_ref and b_ref in bindings:
+                    b = bindings[b_ref]
+                    if (b.get("runnerType") or "claude") == "claude":
+                        res.append(b)
+                elif s.get("provider") == "claude":
+                    res.append(s)
+
+        # 3. 终审席位 binding：仅在 final 阶段参与
+        if stage_kind is None or stage_kind == "final":
+            rev_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
+            if rev_ref and rev_ref in bindings:
+                b = bindings[rev_ref]
+                if b.get("runnerType") == "claude":
+                    res.append(b)
+
+        return res
+
     def get_deepseek_balance(self, stage=None):
         """查询 DeepSeek 官方余额 API（若配置了 DeepSeek 路由且存在凭据）"""
         try:
@@ -4562,27 +4603,34 @@ class Worker:
                 if host_ref and host_ref in (self.model_config.get("bindings") or {}):
                     hb = self.model_config["bindings"][host_ref]
                     if (hb.get("runnerType") or "claude") == "claude" and hb.get("modelId"):
-                        extra_claude_models.add(hb["modelId"])
+                        if hb.get("routeId") in ("native", "route-anthropic-native", None):
+                            extra_claude_models.add(hb["modelId"])
                 if stage == "final":
                     rev_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
                     if rev_ref and rev_ref in (self.model_config.get("bindings") or {}):
                         rb = self.model_config["bindings"][rev_ref]
                         if rb.get("runnerType") == "claude" and rb.get("modelId"):
-                            extra_claude_models.add(rb["modelId"])
+                            if rb.get("routeId") in ("native", "route-anthropic-native", None):
+                                extra_claude_models.add(rb["modelId"])
             elif proto == 1 and "rows" in self.model_config:
                 for r in self.model_config["rows"]:
                     if r.get("id") == "primary-chair" and r.get("provider") == "claude" and r.get("model"):
-                        extra_claude_models.add(r["model"])
+                        if r.get("routeId", "native") in ("native", "route-anthropic-native", None):
+                            extra_claude_models.add(r["model"])
                     if stage == "final" and r.get("id") == "final-review" and r.get("provider") == "claude" and r.get("model"):
-                        extra_claude_models.add(r["model"])
+                        if r.get("routeId", "native") in ("native", "route-anthropic-native", None):
+                            extra_claude_models.add(r["model"])
 
         args = ["/usr/bin/env", f"QUOTA_RESULT_FILE={result_file}"]
         if self.get_host_route():
             args.append("QUOTA_CLAUDE_COMPAT_HOST=1")
+        stage_claude = self.get_stage_claude_bindings(stage)
+        if stage_claude:
+            if all(self.is_compat_claude_binding(b) for b in stage_claude):
+                args.append("QUOTA_STAGE_ONLY_COMPAT_CLAUDE=1")
+            elif all(not self.is_compat_claude_binding(b) for b in stage_claude):
+                args.append("QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1")
         ds_route = self.get_active_deepseek_route(stage=stage)
-        ds_file = wd / "sota" / "deepseek-balance.json"
-        if ds_route:
-            args.append(f"DEEPSEEK_BALANCE_FILE={ds_file}")
         if extra_claude_models:
             args.append(f"QUOTA_EXTRA_CLAUDE_MODELS={','.join(sorted(extra_claude_models))}")
         args += ["bash", str(script)]
@@ -4600,7 +4648,11 @@ class Worker:
             except OSError:
                 pass
 
-            # 仅当本阶段实际使用 DeepSeek 兼容路由时，拉取最新余额写入 deepseek-balance.json
+            round_ds_file = wd / "sota" / f"deepseek-balance-{secrets.token_hex(8)}.json"
+            round_ds_written = False
+            verified_payload = None
+
+            # 仅当本阶段实际使用 DeepSeek 兼容路由时，拉取最新余额写入本轮临时快照文件
             if ds_route:
                 secret = load_route_secret(ds_route.get("credentialRef", ""), ds_route.get("id", ""))
                 if secret:
@@ -4612,20 +4664,27 @@ class Worker:
                 else:
                     payload = {"status": "failed", "error": f"未找到凭据：{ds_route.get('credentialRef') or ds_route.get('id')}"}
                 try:
-                    safe_write(wd, "sota", "deepseek-balance.json", data=json.dumps(payload, ensure_ascii=False, indent=2))
+                    payload_json = json.dumps(payload, ensure_ascii=False, indent=2)
+                    safe_write(wd, "sota", round_ds_file.name, data=payload_json)
+                    round_ds_written = True
+                    verified_payload = payload_json
                 except OSError as exc:
-                    log(f"写入 DeepSeek 余额文件失败：{exc}")
-                    try:
-                        safe_unlink(wd, "sota", "deepseek-balance.json")
-                    except OSError:
-                        pass
+                    log(f"写入 DeepSeek 临时余额文件失败：{exc}")
+                    round_ds_written = False
+
             try:
                 safe_unlink(wd, "sota", "preflight.json")
             except OSError:
                 pass
+
+            round_args = list(args)
+            if round_ds_written:
+                # 仅在临时快照明确写入成功时才传入，避免删除/写入均失败时沿用磁盘旧文件
+                round_args.insert(1, f"DEEPSEEK_BALANCE_FILE={round_ds_file}")
+
             failure = ""
             try:
-                r = run_agent(args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME))
+                r = run_agent(round_args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME))
                 out, code = r.stdout + r.stderr, r.returncode
             except subprocess.TimeoutExpired:
                 # 执行器的硬上限先于脚本自身的预算到达：额度未判定，按预检未完成（退出码 5）等待重查
@@ -4635,6 +4694,12 @@ class Worker:
                 # 无法启动（权限、启动器或解释器缺失等）：环境问题，暂停维护，修复后自动继续
                 failure = f"额度检查脚本无法启动：{e}"
                 out, code = failure + "\n", 127
+            finally:
+                if round_ds_written:
+                    try:
+                        safe_unlink(wd, "sota", round_ds_file.name)
+                    except OSError:
+                        pass
             try:
                 safe_write(wd, "sota", "preflight.txt", data=out)
             except OSError as e:
@@ -4651,6 +4716,11 @@ class Worker:
             self.preflight = {"at": now_iso(), "stage": stage, "code": code, **parsed}
             self.preflight_out = out
             if code == 0:
+                if verified_payload:
+                    try:
+                        safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
+                    except OSError:
+                        pass
                 return
             if code == 5 or (verdict and verdict.get("incomplete")):
                 # 预检超时或被中断，额度未判定；讨论组入口同样会拒绝启动，稍后重新检查
@@ -4766,6 +4836,12 @@ class Worker:
         ds_file = wd / "sota" / "deepseek-balance.json"
         if ds_route and ds_file.exists():
             extra_settings_env["DEEPSEEK_BALANCE_FILE"] = str(ds_file)
+        stage_claude = self.get_stage_claude_bindings(stage)
+        if stage_claude:
+            if all(self.is_compat_claude_binding(b) for b in stage_claude):
+                extra_settings_env["QUOTA_STAGE_ONLY_COMPAT_CLAUDE"] = "1"
+            elif all(not self.is_compat_claude_binding(b) for b in stage_claude):
+                extra_settings_env["QUOTA_STAGE_ONLY_NATIVE_CLAUDE"] = "1"
         host_token = None
         host_key_file = None
         host_route = self.get_host_route()
@@ -5103,12 +5179,17 @@ class Worker:
             parts.append(f"API 等价 ${host['total_cost_usd']:.2f}")
         if is_compat:
             if claude_usage.get("provider") == "deepseek" and (ds_pre or ds_post):
-                curr = (ds_post or ds_pre).get("currency", "CNY")
-                sym = "¥" if curr == "CNY" else "$" if curr == "USD" else f"{curr} "
+                pre_curr = ds_pre.get("currency", "CNY") if ds_pre else None
+                post_curr = ds_post.get("currency", "CNY") if ds_post else None
+                pre_sym = "¥" if pre_curr == "CNY" else "$" if pre_curr == "USD" else f"{pre_curr} " if pre_curr else ""
+                post_sym = "¥" if post_curr == "CNY" else "$" if post_curr == "USD" else f"{post_curr} " if post_curr else ""
                 if ds_pre and ds_post:
                     pre_bal = ds_pre["total_balance"]
                     post_bal = ds_post["total_balance"]
-                    if pre_bal != post_bal:
+                    if pre_curr != post_curr:
+                        parts.append(f"同期 DeepSeek 余额 {pre_sym}{pre_bal:.2f}→{post_sym}{post_bal:.2f}（币种变化，不计算差值）")
+                    elif pre_bal != post_bal:
+                        sym = post_sym or pre_sym
                         if post_bal < pre_bal:
                             diff = pre_bal - post_bal
                             parts.append(f"同期 DeepSeek 余额 {sym}{pre_bal:.2f}→{sym}{post_bal:.2f}（减少 {sym}{diff:.2f}）")
@@ -5116,9 +5197,11 @@ class Worker:
                             diff = post_bal - pre_bal
                             parts.append(f"同期 DeepSeek 余额 {sym}{pre_bal:.2f}→{sym}{post_bal:.2f}（增加 {sym}{diff:.2f}）")
                     else:
+                        sym = post_sym or pre_sym
                         parts.append(f"同期 DeepSeek 余额 {sym}{pre_bal:.2f}（无变化）")
                 elif ds_post or ds_pre:
                     bal = (ds_post or ds_pre)["total_balance"]
+                    sym = post_sym if ds_post else pre_sym
                     parts.append(f"同期 DeepSeek 余额 {sym}{bal:.2f}（单边快照）")
             else:
                 parts.append("兼容路由额度未知")
