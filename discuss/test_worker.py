@@ -249,6 +249,8 @@ class PromptsAndParsing(unittest.TestCase):
             self.assertIn("worker 创建新控制会话", rule)
             self.assertNotIn("后换新归档目录重跑一次", prompt)
             self.assertIn("派发之前退出 1", prompt)
+            self.assertIn("已采纳的历史轮次由 worker 恢复", prompt)
+            self.assertIn("不能仅复用旧归档或补写 done", prompt)
         native = worker.build_prompt(wd, "r3")
         self.assertIn("后换新归档目录重跑一次", native)
 

@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("WORKER_STATE_DIR", tempfile.mkdtemp(prefix="worker-state-"))
@@ -526,6 +527,113 @@ class CouncilDispatchResponseTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "租约已失效"):
                     self.run_dispatch([(200, "actual-model")], after_cli=invalidate)
                 self.assertFalse(self.proxy.tokens)
+
+
+class CouncilResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.wd = Path(self.tmp.name) / "debate"
+        (self.wd / "sota/stages").mkdir(parents=True)
+        self.state = Path(self.tmp.name) / "private"
+        patcher = patch.object(worker, "STATE_DIR", self.state)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.w = worker.Worker.__new__(worker.Worker)
+        self.w.topic = {"id": 12, "publicId": "resume", "title": "t"}
+        self.w.model_config = {"protocol": 2, "bindings": {"v": {"runnerType": "claude", "routeId": "compat"}},
+                               "council": {"seats": [{"id": "verifier", "bindingRef": "v"}]}}
+        self.w.trusted_verdicts = {}
+        self.w.invalid = worker.stages_from("r3")
+        self.w.quorum = {"r2": True}
+        self.w.report = Mock()
+        self.w.proxy = SimpleNamespace(revoke_tokens_for_topic=Mock())
+        self.w.council_dispatch = None
+        self.w.lock = threading.Lock()
+        self.w.activity = None
+        for stage in ("r1", "draft", "r2", "rev2"):
+            (self.wd / "sota/stages" / f"{stage}.json").write_text(json.dumps({"status": "done", "archive_dir": f"runs/{stage}-1"}))
+        self.verdict = {"depth": "standard", "complete": True, "collected_only": False, "quorum_met": True,
+                        "required_delivery_met": True, "ordinary_objections": [], "strong_objections": [],
+                        "strong_unparsed": [], "approving_origins": 2, "passable": True}
+        for stage in ("r1", "r2"):
+            self.w.save_council_checkpoint(self.wd, stage, self.verdict)
+        worker.save_invalid_stages(self.w.topic, self.w.invalid)
+        worker.save_review_quorum(self.w.topic, self.w.quorum)
+
+    def test_requeue_restarts_at_r3_and_restores_prior_verdicts(self):
+        topic = self.w.topic.copy()
+        started = []
+        def stage(wd, key):
+            started.append(key)
+            self.assertEqual(set(self.w.trusted_verdicts), {"r1", "r2"})
+            self.assertTrue(self.w.quorum["r2"])
+            raise worker.Cancelled()
+        with patch.object(worker, "ensure_workdir", return_value=self.wd), \
+             patch.object(worker, "HOME", self.wd.parent), patch.object(worker, "api_retry") as api, \
+             patch.object(self.w, "bind_model_config"), patch.object(self.w, "discussion_version", return_value=None), \
+             patch.object(self.w, "run_stage", side_effect=stage):
+            self.w.run_topic(topic, generation=99, lease_token="new-lease")
+        api.assert_not_called()
+        self.assertEqual(started, ["r3"])
+        self.assertEqual(worker.load_invalid_stages(topic), worker.stages_from("r3"))
+
+    def test_stale_checkpoint_only_invalidates_affected_round_and_later(self):
+        for field in ("configSha256", "resultSha256"):
+            with self.subTest(field=field):
+                self.w.invalid = worker.stages_from("r3")
+                self.w.quorum = {"r2": True}
+                self.w.trusted_verdicts = {}
+                self.w.save_council_checkpoint(self.wd, "r2", self.verdict)
+                data = self.w.read_council_checkpoints()
+                data["r2"][field] = "changed"
+                self.w.council_checkpoint_path().write_text(json.dumps(data))
+                self.w.restore_council_progress(self.wd)
+                self.assertEqual(set(self.w.trusted_verdicts), {"r1"})
+                self.assertNotIn("r1", self.w.invalid)
+                self.assertIn("r2", self.w.invalid)
+                self.assertNotIn("r2", self.w.quorum)
+
+    def test_invalid_future_round_is_never_restored(self):
+        (self.wd / "sota/stages/r3.json").write_text(json.dumps({"status": "done"}))
+        self.w.save_council_checkpoint(self.wd, "r3", self.verdict)
+        self.w.restore_council_progress(self.wd)
+        self.assertEqual(set(self.w.trusted_verdicts), {"r1", "r2"})
+        self.w.clear_council_checkpoints(worker.stages_from("r3"))
+        self.assertEqual(set(self.w.read_council_checkpoints()), {"r1", "r2"})
+
+    def test_missing_legacy_evidence_does_not_accept_public_done(self):
+        self.w.council_checkpoint_path().unlink()
+        with patch.object(self.w, "recover_legacy_council", side_effect=RuntimeError("私有账本不一致")):
+            self.w.restore_council_progress(self.wd)
+        self.assertEqual(self.w.trusted_verdicts, {})
+        self.assertIn("r1", self.w.invalid)
+
+    def test_current_session_cannot_claim_old_archive(self):
+        with self.assertRaisesRegex(RuntimeError, "本次归档绑定的可信判定"):
+            self.w.check_review(self.wd, "r1", {"archive_dir": "runs/r1-1"})
+
+    def test_restored_collection_does_not_become_quorum_or_approval(self):
+        verdict = dict(self.verdict, complete=False, collected_only=True, quorum_met=False,
+                       passable=False, approving_origins=0,
+                       strong_objections=[{"seat": "skeptic", "phase": "responses", "verdict": "REVISE"}])
+        self.w.save_council_checkpoint(self.wd, "r2", verdict)
+        self.w.restore_council_progress(self.wd)
+        self.assertFalse(self.w.quorum["r2"])
+        self.assertFalse(self.w.trusted_verdicts["r2"]["passable"])
+        self.assertEqual(self.w.trusted_verdicts["r2"]["strong_objections"], verdict["strong_objections"])
+
+    def test_corrupt_private_checkpoint_is_not_replaced_by_public_verdict(self):
+        self.w.council_checkpoint_path().write_text("{broken")
+        with patch.object(self.w, "recover_legacy_council") as recover:
+            with self.assertRaisesRegex(RuntimeError, "私有断点不可读"):
+                self.w.restore_council_progress(self.wd)
+        recover.assert_not_called()
+
+    def test_private_checkpoint_failure_is_not_silently_ignored(self):
+        with patch.object(worker, "_write_private_json", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.w.save_council_checkpoint(self.wd, "r2", self.verdict)
 
 
 class ObjectionProtocolAndQuorumTests(unittest.TestCase):
