@@ -69,7 +69,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.3"
+VERSION = "1.7.4"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -3200,6 +3200,7 @@ FINAL_FEEDBACK_PROMPT = """
 
 def build_prompt(wd, stage, topic=None, feedback=None):
     rel = str(wd.relative_to(HOME))
+    common = COMMON_PROMPT.format(dir=rel, stage=stage)
     plan = version_plan(topic)
     start = plan["start"] or "<原报告版本号>"
     final_hint = ("（按站点附加规约第 2 条在原报告版本号上只升一位，更新历史的定稿一行写明升位与理由）"
@@ -3219,6 +3220,8 @@ def build_prompt(wd, stage, topic=None, feedback=None):
                   "不要换新归档或重复派发，写入 status=failed 并说明原因，由 worker 创建新控制会话后重试。")
                  if line.startswith("  4 研讨不完整") else line for line in lines]
         body = "\n".join(lines) + "\n额度预检在派发之前退出 1 时，仍可加 --accept-risk 重新运行。\n"
+        common = common.replace("6. 若本阶段在之前的尝试中已部分完成（目录中已有产物），在其基础上续做，不要重复已完成的步骤。",
+                                "6. 已采纳的历史轮次由 worker 恢复，不会再次调用你。本次调用表示本阶段尚未被采纳，必须经 scripts/council-run.sh 新建正式归档并完成本会话可信核验；旧报告可作上下文，不能仅复用旧归档或补写 done。阶段结果须声明本次 archive_dir。")
     review_hint = ""
     if topic and topic.get("kind") == "report_review":
         review_hint = f"""本任务是已有报告的再次审议，管理员审议要求见 {rel}/input/topic.md，提交时的原报告全文快照见 {rel}/input/report.md。
@@ -3237,7 +3240,7 @@ def build_prompt(wd, stage, topic=None, feedback=None):
         body += SITE_RULES_FEEDBACK_PROMPT.format(problems="\n".join(f"- {p}" for p in feedback["site"]))
     elif stage == "final" and feedback:
         body += FINAL_FEEDBACK_PROMPT.format(dir=rel, verdict=feedback["verdict"], review=feedback["review_file"])
-    return COMMON_PROMPT.format(dir=rel, stage=stage) + review_hint + body
+    return common + review_hint + body
 
 
 def parse_claude_output(stdout):
@@ -3574,6 +3577,7 @@ class CouncilDispatch:
                     target.write_text(data, encoding="utf-8")
                     source_paths[(target.parent.name, target.name)] = "/".join(parts)
                 if sid in self.compat and "independent-advice" in verified_phases:
+                    evidence = list({item["correlationId"]: item for item in evidence}.values())
                     first = evidence[0]
                     proofs.append({
                         "seatId": sid, "verified": True, "modelVerified": True,
@@ -3737,6 +3741,160 @@ class Worker:
     def _objections_priv_path(self, wd):
         pid = (self.topic or {}).get("publicId") or Path(wd).name
         return STATE_DIR / "objections" / f"{pid}.json"
+
+    def council_checkpoint_path(self):
+        # 身份同时绑定整数 ID 与公开 ID；不保存或恢复旧租约、调用凭据。
+        identity = hashlib.sha256(_topic_key(self.topic).encode()).hexdigest()
+        return STATE_DIR / "council-checkpoints" / f"{identity}.json"
+
+    def read_council_checkpoints(self):
+        try:
+            data = json.loads(self.council_checkpoint_path().read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("已采纳 Council 的私有断点不可读") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError("已采纳 Council 的私有断点格式无效")
+        return data
+
+    def save_council_checkpoint(self, wd, stage, verdict):
+        records = self.read_council_checkpoints()
+        records[stage] = {
+            "configSha256": hashlib.sha256(json.dumps(self.model_config, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
+            "resultSha256": hashlib.sha256(safe_read(wd, "sota", "stages", f"{stage}.json").encode()).hexdigest(),
+            "verdict": verdict,
+        }
+        path = self.council_checkpoint_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_private_json(path, records)
+
+    def clear_council_checkpoints(self, stages):
+        records = self.read_council_checkpoints()
+        remaining = {k: v for k, v in records.items() if k not in stages}
+        if remaining != records:
+            _write_private_json(self.council_checkpoint_path(), remaining)
+        if self.trusted_verdicts is not None:
+            self.trusted_verdicts = {k: v for k, v in self.trusted_verdicts.items() if k not in stages}
+
+    def recover_legacy_council(self, wd, stage, result):
+        """旧版无私有断点：仅重核私有失效记录之前已完成的轮次，不发模型请求。"""
+        if not self.invalid or stage in self.invalid or (stage != "r1" and stage not in self.quorum):
+            raise RuntimeError("旧轮次缺少调度器已采纳记录")
+        verdict, source, warning = load_council_verdict(wd, stage, result.get("archive_dir"))
+        if warning or not verdict:
+            raise RuntimeError(warning or "旧轮次缺少归档判定")
+        parts, warning = declared_archive(wd, stage, str(Path(source).parent))
+        if warning or not parts:
+            raise RuntimeError("旧轮次归档定位无效")
+        self.verify_model_archive(wd, stage, {"archive_dir": "/".join(parts)})
+        control = CouncilDispatch(self, wd, stage, 0)
+        control.archive = wd.joinpath(*parts)
+        proofs = verdict.get("seat_origin_proofs") or []
+        proofs = {p["seatId"]: p for p in proofs if p.get("seatId") in control.compat}
+        ledger = json.loads(self.proxy.ledger_file.read_text(encoding="utf-8"))
+        ledger = {r["correlationId"]: r for r in ledger}
+        summary = verdict.get("summary")
+        summary_parts = split_rel(summary)
+        if tuple(summary_parts[:len(parts)]) != tuple(parts) or summary_parts[-1] != "summary.json":
+            raise RuntimeError("旧轮次 summary 不属于已采纳归档")
+        for index, row in enumerate(control.plan):
+            sid = row["id"]
+            if sid not in control.compat:
+                continue
+            proof = proofs.get(sid) or {}
+            if not proof:
+                continue  # 是否容忍缺席仍交由原判定器决定，不能把可选席位改成必需席位。
+            route = next((r for r in self.model_config["routes"] if r["id"] == row["routeId"]), None)
+            if not route:
+                raise RuntimeError("旧轮次的冻结路由缺失")
+            mapping = route.get("models") or {}
+            upstream = (mapping.get(row["model"]) or mapping.get("*") or {}).get("upstreamModel") or row["model"]
+            upstream = row["model"] if upstream == "*" else upstream
+            ids, hashes = proof.get("requestCorrelationIds") or [], proof.get("responseSha256") or []
+            if not ids or len(ids) != len(hashes) or len(set(ids)) != len(ids):
+                raise RuntimeError(f"旧轮次 {sid} 缺少完整请求证明")
+            evidence = []
+            for cid, digest in zip(ids, hashes):
+                item = ledger.get(cid) or {}
+                expected = {"topicPublicId": self.topic["publicId"], "stage": stage, "seat": sid,
+                            "requestModel": row["model"], "routeId": row["routeId"],
+                            "routeRevision": str(row["routeRevision"]), "canonicalOriginKey": row["canonicalOriginKey"],
+                            "responseSha256": digest, "status": 200, "modelVerified": True,
+                            "expectedModel": upstream, "actualModel": upstream}
+                if any(item.get(k) != v for k, v in expected.items()):
+                    raise RuntimeError(f"旧轮次 {sid} 的请求证明与私有账本不一致")
+                evidence.append(item)
+            artifacts = proof.get("artifactSha256") or {}
+            if "independent-advice" not in artifacts:
+                raise RuntimeError(f"旧轮次 {sid} 缺少产物绑定")
+            for phase, digest in artifacts.items():
+                if phase not in COUNCIL_PHASE_FILES or phase == "chair-synthesis":
+                    raise RuntimeError("旧轮次包含未知产物阶段")
+                filename = f"{index:02d}-{persona_slug(row['persona'])}.md"
+                raw = safe_read(wd, *summary_parts[:-1], COUNCIL_PHASE_FILES[phase], filename, errors="strict")
+                if hashlib.sha256(raw.encode()).hexdigest() != digest:
+                    raise RuntimeError(f"旧轮次 {sid}/{phase} 产物摘要已变化")
+                control.artifacts[sid, phase] = (digest, evidence)
+        control.run_id = "legacy-" + hashlib.sha256(summary.encode()).hexdigest()[:24]
+        synthesis = verdict.get("synthesis")
+        if isinstance(synthesis, str) and "primary-chair" in control.compat:
+            original = safe_read(wd, *summary_parts[:-1], "synthesis.md", errors="strict")
+            if original != synthesis:
+                raise RuntimeError("旧轮次主持综合稿与已采纳归档不一致")
+            control.artifacts["primary-chair", "chair-synthesis"] = (hashlib.sha256(original.encode()).hexdigest(), [])
+        raw = control.verify({"summary": str(wd / summary), "depth": verdict["depth"],
+                              "exitCode": verdict["plugin_exit"], "collect": verdict["collect"]}, parts)
+        recovered = json.loads(raw)
+        # 旧判定未导出控制器的随机轮次 ID：原文重新派生并逐项全字段核对后，仅保留旧异议标签。
+        def objection_key(item):
+            return json.dumps({k: v for k, v in item.items() if k not in ("id", "displayId")}, sort_keys=True, ensure_ascii=False)
+        previous = verdict.get("ordinary_objections") or []
+        old_items = {objection_key(item): item for item in previous}
+        new_items = recovered.get("ordinary_objections") or []
+        old_ids = [item.get("id") for item in previous]
+        if (len(old_items) != len(previous) or len(set(old_ids)) != len(old_ids)
+                or any(not re.fullmatch(r"[0-9a-f]{64}", str(oid)) for oid in old_ids)
+                or {objection_key(item) for item in new_items} != set(old_items)):
+            raise RuntimeError("旧轮次异议与重新派生的原文条目不一致")
+        for item in new_items:
+            original = old_items[objection_key(item)]
+            item["id"] = original["id"]
+            if "displayId" in original:
+                item["displayId"] = original["displayId"]
+        return recovered
+
+    def restore_council_progress(self, wd):
+        records = self.read_council_checkpoints()
+        config_digest = hashlib.sha256(json.dumps(self.model_config, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        for stage in ("r1", "r2", "r3", "r4"):
+            if not stage_done(wd, stage, self.invalid):
+                continue
+            try:
+                result = load_result(wd, stage)
+                saved = records.get(stage)
+                if saved is None:
+                    verdict = self.recover_legacy_council(wd, stage, result)
+                else:
+                    digest = hashlib.sha256(safe_read(wd, "sota", "stages", f"{stage}.json").encode()).hexdigest()
+                    if saved["configSha256"] != config_digest or saved["resultSha256"] != digest:
+                        raise RuntimeError("已采纳轮次的配置或阶段结果已变化")
+                    verdict = saved["verdict"]
+                if verdict.get("required_delivery_met") is not True or not (verdict.get("complete") is True or verdict.get("collected_only") is True):
+                    raise RuntimeError("已采纳轮次的必需交付不完整")
+                self.update_objections_ledger(wd, stage, verdict.get("ordinary_objections") or [])
+                self.save_council_checkpoint(wd, stage, verdict)
+                self.trusted_verdicts[stage] = verdict
+                self.quorum[stage] = verdict_quorum_met(verdict)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                # 只从首个无法恢复的轮次重做，保留它之前已采纳的进度。
+                self.invalid |= stages_from(stage)
+                save_invalid_stages(self.topic, self.invalid)
+                self.quorum = {k: v for k, v in self.quorum.items() if k not in stages_from(stage)}
+                self.clear_council_checkpoints(stages_from(stage))
+                self.report("info", f"{STAGE_NAME[stage]}断点无法核验，将从本轮重做：{exc}", internal=True)
+                break
+        save_review_quorum(self.topic, self.quorum)
 
     def load_objections_ledger(self, wd):
         priv_p = self._objections_priv_path(wd)
@@ -5173,6 +5331,8 @@ class Worker:
             save_review_quorum(self.topic, stale)
             self.quorum = stale
         # 清除本阶段及之后各阶段在私有账本中遗留的旧异议
+        if self.trusted_verdicts is not None:
+            self.clear_council_checkpoints(stages_from(stage))
         self.clear_objections_for_stages(wd, stages_from(stage))
         if stage == "r2":
             self.snapshot_review_base(wd)
@@ -5202,6 +5362,8 @@ class Worker:
                         self.verify_model_archive(wd, stage, result)
                     if stage in ("r2", "r3", "r4") or (stage == "r1" and compatible_council_seats(self.model_config)):
                         result = self.check_review(wd, stage, result)
+                        if self.trusted_verdicts is not None:
+                            self.save_council_checkpoint(wd, stage, self.trusted_verdicts[stage])
                     elif stage == "r1":
                         # 第 1 轮不核对表决，只提示缺席席位；判定无法读取时不影响本阶段
                         verdict, source, _ = load_council_verdict(wd, stage)
@@ -5264,8 +5426,7 @@ class Worker:
             self.bind_model_config(t, wd)
             self.trusted_verdicts = {} if compatible_council_seats(self.model_config) else None
             if self.trusted_verdicts is not None:
-                self.invalid |= stages_from("r1")
-                self.quorum = {}
+                self.restore_council_progress(wd)
             rel = str(wd.relative_to(HOME))
             log(f"议题 {t['publicId']}《{t['title']}》，讨论目录 {rel}")
             self.report("info", f"讨论目录：{rel}", internal=True, workdir=rel, progress=self.progress(wd))

@@ -1048,6 +1048,42 @@ council_dispatch_member "$3" "$4"
             w.council_dispatch = control
             w.check_review(wd, "r3", {"archive_dir": "runs/r3-1", "blocking": []})
             self.assertIn(objection["id"], [item["id"] for item in w.load_objections_ledger(wd)["items"]])
+            # 旧版本没有持久化可信判定：从真实入口产物及私有账本重核，不重新调用席位。
+            legacy_result = {"status": "done", "archive_dir": "runs/r3-1", "blocking": []}
+            (wd / "sota/stages").mkdir(parents=True, exist_ok=True)
+            (wd / "sota/stages/r3.json").write_text(json.dumps(legacy_result))
+            (archive / "verdict.json").write_text(json.dumps(verdict))
+            w.invalid, w.quorum = worker.stages_from("rev3"), {"r3": True}
+            recovered = w.recover_legacy_council(wd, "r3", legacy_result)
+            self.assertTrue(recovered["required_delivery_met"])
+            self.assertEqual({o["id"] for o in recovered["ordinary_objections"]},
+                             {o["id"] for o in verdict["ordinary_objections"]})
+            recovered_verifier = next(p for p in recovered["seat_origin_proofs"] if p["seatId"] == "verifier")
+            self.assertEqual(len(recovered_verifier["requestCorrelationIds"]), 6)
+            self.assertEqual(len(issued), 5, "历史复核不得额外调用模型")
+            ledger_bytes = w.proxy.ledger_file.read_bytes()
+            bad = json.loads(ledger_bytes)
+            for item in bad:
+                if item["correlationId"] == verifier["requestCorrelationIds"][0]:
+                    item["modelVerified"] = False
+            w.proxy.ledger_file.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(RuntimeError, "私有账本不一致"):
+                w.recover_legacy_council(wd, "r3", legacy_result)
+            w.proxy.ledger_file.write_bytes(ledger_bytes)
+            source.write_text("changed legacy artifact")
+            with self.assertRaisesRegex(RuntimeError, "产物摘要已变化"):
+                w.recover_legacy_council(wd, "r3", legacy_result)
+            source.write_bytes(raw)
+            # 成功恢复后改走私有断点；工作区的伪造 verdict 不再参与可信判定。
+            w.trusted_verdicts = {}
+            w.restore_council_progress(wd)
+            self.assertIn("r3", w.trusted_verdicts)
+            (archive / "verdict.json").write_text(json.dumps({"passable": True}))
+            w.council_dispatch, w.trusted_verdicts = None, {}
+            w.restore_council_progress(wd)
+            self.assertEqual({o["id"] for o in w.trusted_verdicts["r3"]["ordinary_objections"]},
+                             {o["id"] for o in verdict["ordinary_objections"]})
+            w.council_dispatch = control
             (wd / "final").mkdir()
             (wd / "final/report.md").write_text("# 终稿\n\n已补充证据。\n")
             final = {"report_file": "final/report.md"}
