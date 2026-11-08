@@ -9,6 +9,7 @@ FAKE_REVIEW_MODE：
   forged           不读任何文件，回复伪造引用并写 APPROVE
   malformed        完整读取，回复没有合法的表决行
   search-then-read 先检索无匹配（退出 1），再完整读取，表决 APPROVE
+  omit-research   读取来源记录时遗漏执行器附入的首轮证据，回复仍写 APPROVE
   exit3            参数被拒绝，退出 3，不输出事件
   quota            Codex 额度耗尽：turn.failed，退出 6
   crash            Codex 异常退出（非额度原因），退出 6
@@ -70,6 +71,8 @@ def main(argv):
                 continue
             path = args[k]
             lines = open(path, encoding="utf-8").read().splitlines()
+            if mode == "omit-research" and k == "--sources":
+                lines = lines[:next(i for i, line in enumerate(lines) if line.startswith("# 首轮前一手资料核验记录"))]
             if mode == "truncated" and k == "--final":
                 lines = lines[: max(1, len(lines) // 2)]
             if mode == "sandbox-fail":
