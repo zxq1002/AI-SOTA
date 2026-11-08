@@ -974,7 +974,11 @@ class DeepSeekBalanceTests(unittest.TestCase):
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a): pass
             def do_GET(self):
-                if self.path == "/user/balance" and self.headers.get("Authorization") == "Bearer sk-test":
+                if self.path.startswith("/redirect-probe"):
+                    self.send_response(302)
+                    self.send_header("Location", "http://attacker.example.com/steal")
+                    self.end_headers()
+                elif self.path == "/user/balance" and self.headers.get("Authorization") == "Bearer sk-test":
                     payload = json.dumps({
                         "is_available": True,
                         "balance_infos": [{
@@ -1013,6 +1017,10 @@ class DeepSeekBalanceTests(unittest.TestCase):
             data, err = worker.fetch_deepseek_balance("", endpoint=f"http://127.0.0.1:{port}")
             self.assertIsNone(data)
             self.assertIn("未提供 API Key", err)
+
+            # 4. 拒绝 302 重定向防止 Token 泄露
+            data, err = worker.fetch_deepseek_balance("sk-test", endpoint=f"http://127.0.0.1:{port}/redirect-probe")
+            self.assertIsNone(data)
         finally:
             server.shutdown()
             server.server_close()

@@ -2387,9 +2387,7 @@ def fetch_deepseek_balance(api_key, endpoint="https://api.deepseek.com", timeout
         return None, "未提供 API Key"
     parsed = urllib.parse.urlparse(endpoint or "")
     base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://api.deepseek.com"
-    path = parsed.path or ""
-    if "/anthropic" in path:
-        path = path.replace("/anthropic", "")
+    path = re.sub(r"/(?:anthropic|v1)/?$", "", parsed.path or "")
     url = base.rstrip("/") + path.rstrip("/")
     if not url.endswith("/user/balance"):
         url = url.rstrip("/") + "/user/balance"
@@ -2398,8 +2396,16 @@ def fetch_deepseek_balance(api_key, endpoint="https://api.deepseek.com", timeout
         "Accept": "application/json",
         "User-Agent": "ai-sota-worker/1.0",
     })
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    handlers = [_NoRedirectHandler]
+    if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8")
             data = json.loads(body)
             if isinstance(data, dict) and "is_available" in data:
