@@ -371,12 +371,14 @@ class Sandbox:
             raise AssertionError(r.stderr)
         return json.loads(self.normalize(r.stdout))
 
-    def review(self, scenario, council_synthesis=None, objections=None):
+    def review(self, scenario, council_synthesis=None, objections=None, research=None):
         """按部署方式复制 scripts/（不含 tests/）为只读副本，用替身 codex 经执行器 run_review 发起一次终审。
         返回 (派生结果, 事件流原文, 标准错误, 材料, 替身记录的调用)"""
         mode, reply, _ = REVIEW_SCENARIOS[scenario]
         if council_synthesis is not None:
             scenario += "-council"
+        if research is not None:
+            scenario += "-research"
         if objections is not None:
             scenario += "-objections"
             reply = "\n".join(f"OBJECTION_VERDICT: {item['id']} ACCEPT_FIX" for item in objections)
@@ -402,6 +404,8 @@ class Sandbox:
             (wd / "final").mkdir()
             (wd / "final" / "report.md").write_text(REVIEW_FINAL, encoding="utf-8")
             (wd / "final" / "sources.md").write_text("- 来源 A：已核实\n", encoding="utf-8")
+            if research is not None:
+                (wd / "sota/research.md").write_text(research, encoding="utf-8")
             worker.save_report_snapshot(topic, "r2", "report/r-v0.1.md", REVIEW_BASE)
             w = worker.Worker()
             w.topic = topic
@@ -754,6 +758,24 @@ class LiveDiscussionGroup(unittest.TestCase):
                 r = subprocess.run(["bash", str(entry), *args], capture_output=True, text=True, env=env, cwd=str(wd), timeout=60)
                 self.assertEqual(r.returncode, 3, r.stderr)
                 self.assertEqual(r.stdout, "", "参数错误时不启动 Codex、不输出事件")
+
+    def test_initial_research_is_delivered_by_real_review_entry(self):
+        research = "# 关键一手资料核验\n\n" + "".join(
+            f"R{i}：https://example.com/primary/{i}；2026-11-08 核验；章节 Limits；"
+            + "原文仅支持试点，不应外推为生产采用。" * 8 + "\n" for i in range(200))
+        self.assertGreater(len(research.encode()), 48 * 1024)
+        review, raw, stderr, materials, _ = self.box.review("review-approve", research=research)
+        self.assertTrue(review["passed"], review["reasons"])
+        self.assertIn(research, materials["sources"])
+        self.assertTrue(review["delivery"]["sources"]["complete"])
+        self.assertEqual(review["identity"]["sources"], hashlib.sha256(materials["sources"].encode()).hexdigest())
+        events = [json.loads(line) for line in raw.splitlines()]
+        reads = [i for i, event in enumerate(events) if "sources.md" in (event.get("item") or {}).get("command", "")]
+        self.assertGreater(len(reads), 1, "长研究包须按真实入口的字节预算分段读取")
+        incomplete = "\n".join(json.dumps(event) for i, event in enumerate(events) if i != reads[1])
+        missing = worker.derive_review(incomplete, stderr, 0, False, False, materials, review["identity"])
+        self.assertFalse(missing["passed"], "遗漏研究包分段后，即使仍投赞成也不能通过")
+        self.assertFalse(missing["delivery"]["sources"]["complete"])
 
     def test_long_council_synthesis_is_delivered_by_real_review_entry(self):
         synthesis = "# 本轮综合稿\n\n" + "".join(

@@ -40,6 +40,10 @@ os.makedirs(log, exist_ok=True)
 n = len([x for x in os.listdir(log) if x.startswith(stage + "-")]) + 1
 open(os.path.join(log, f"{{stage}}-{{n}}.txt"), "w").write(prompt)
 res = {{"stage": stage, "status": "done", "summary": stage + " ok"}}
+if stage == "r1" and os.environ.get("FAKE_RESEARCH"):
+    open(os.path.join(d, "sota", "research.md"), "w").write(os.environ["FAKE_RESEARCH"])
+if stage == "r1" and os.environ.get("FAKE_RESEARCH_BLOCKED"):
+    res.update(status="failed", notes="一手原文读取失败，关键版本发布状态仍待核，无法完成议题。")
 if stage in ("r2", "r3", "r4"):
     os.makedirs(os.path.join(d, "review-" + stage), exist_ok=True)
     json.dump(dict(depth="standard", complete=True, quorum_met=True, collected_only=False, passable=True, seat_verdicts=[],
@@ -160,6 +164,66 @@ class TopicRun(unittest.TestCase):
         self.assertIn("report/report-v0.2.md:3", second)
         self.assertNotIn("上一次终审未通过", second)
         self.assertTrue(any("退回定稿阶段修改一次" in str(a[1]) for a, k in self.reports if a[0] == "info"))
+
+    def test_initial_research_is_delivered_even_if_final_sources_omit_it(self):
+        # 模拟宿主定稿只写“来源 A 已核实”；执行器仍须把首轮证据送到终审，而非只转交这个自述。
+        evidence = ("R1：能力边界\n官方文档：https://example.com/primary#limits\n"
+                    "核验日期：2026-11-08\n原文位置：Limits 第 2 段\n结论：部分核实，生产采用待核。\n")
+        calls = self.run_topic({"FAKE_RESEARCH": evidence})
+        self.assertEqual(len(self.completed(calls)), 1)
+        [review] = self.private_reviews()
+        sent = (self.wd / "sota/final-review/1/sources.md").read_text()
+        self.assertIn(evidence, sent)
+        self.assertIn("- 来源 A：已核实（官方页面）", sent)
+        self.assertEqual((self.wd / "final/sources.md").read_text(), "- 来源 A：已核实（官方页面）\n",
+                         "附入只影响送审快照，不改写宿主原文件")
+        self.assertTrue(review["delivery"]["sources"]["required"])
+        self.assertTrue(review["delivery"]["sources"]["complete"])
+        self.assertEqual(review["identity"]["sources"], hashlib.sha256(sent.encode()).hexdigest())
+
+    def test_core_research_failure_stops_before_draft_or_final_review(self):
+        calls = self.run_topic({"FAKE_RESEARCH_BLOCKED": "1"})
+        self.assertEqual(self.completed(calls), [])
+        self.assertTrue(any("关键版本发布状态仍待核" in message for message in self.failure(calls)))
+        self.assertEqual(self.private_reviews(), [])
+        prompts = [p.name for p in (self.wd / "prompts").iterdir()]
+        self.assertTrue(prompts)
+        self.assertTrue(all(name.startswith("r1-") for name in prompts), "核心证据失败不能进入执笔或终审")
+
+    def test_omitting_initial_research_read_cannot_pass_review(self):
+        calls = self.run_topic({"FAKE_RESEARCH": "独有证据 R1：原文未承诺生产兼容，不能宣称保证。\n",
+                                "FAKE_REVIEW_MODE": "omit-research"})
+        self.assertEqual(self.completed(calls), [])
+        self.assertTrue(self.failure(calls))
+        for review in self.private_reviews():
+            self.assertEqual(review["verdict"], "APPROVE", "替身仍投赞成，机器须拒绝漏读")
+            self.assertFalse(review["passed"])
+            self.assertFalse(review["delivery"]["sources"]["complete"])
+            self.assertTrue(any("sources.md" in reason for reason in review["reasons"]))
+
+    def test_research_materials_support_legacy_missing_sources_and_revisions(self):
+        w = worker.Worker()
+        w.topic = self.topic
+        wd = worker.ensure_workdir(self.topic)
+        (wd / "final").mkdir()
+        (wd / "final/report.md").write_text(FINAL)
+        result = {"report_file": "final/report.md", "sources_file": "final/missing.md"}
+        legacy = w.review_materials(wd, result)
+        self.assertNotIn("sources", legacy, "历史议题没有研究包时沿用缺失来源提示，不强制重跑首轮")
+        self.assertIn("没有提供来源核实记录", legacy["request"])
+        record = wd / "sota/research.md"
+        record.write_text("R1：初次核验；仅支持试点，不支持生产采用。\n")
+        initial = w.review_materials(wd, result)
+        self.assertIn("执笔方未提供有效的终稿来源核实记录", initial["sources"])
+        self.assertIn(record.read_text(), initial["sources"])
+        record.write_text("R1：补充核验；原来源已撤回，结论待核。\n")
+        revised = w.review_materials(wd, result)
+        self.assertNotIn("仅支持试点", revised["sources"], "新终审重新读取来源，不沿用陈旧核验结果")
+        self.assertIn(record.read_text(), revised["sources"])
+        self.assertNotEqual(initial["sources"], revised["sources"])
+        record.write_text("\0")
+        with self.assertRaisesRegex(RuntimeError, "NUL"):
+            w.review_materials(wd, result)
 
     def test_site_rules_still_failing_only_warns_admin(self):
         # 退回一次后仍不合规：提示管理员审核时处理，照常终审与上传，不再退回
