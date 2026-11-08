@@ -64,6 +64,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -2377,6 +2378,92 @@ def parse_claude_usage(raw):
     return out
 
 
+def fetch_deepseek_balance(api_key, endpoint="https://api.deepseek.com", timeout=10):
+    """调用 DeepSeek 官方 /user/balance API 查询余额。
+    返回 (data_dict, error_str)。
+    官方文档：https://api-docs.deepseek.com/zh-cn/api/get-user-balance
+    """
+    if not api_key:
+        return None, "未提供 API Key"
+    try:
+        parsed = urllib.parse.urlparse(endpoint or "")
+        base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://api.deepseek.com"
+        path = re.sub(r"/(?:anthropic|v1)/?$", "", parsed.path or "")
+        url = base.rstrip("/") + path.rstrip("/")
+        if not url.endswith("/user/balance"):
+            url = url.rstrip("/") + "/user/balance"
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Accept": "application/json",
+            "User-Agent": "ai-sota-worker/1.0",
+        })
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        handlers = [_NoRedirectHandler]
+        if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(body)
+            if isinstance(data, dict) and "is_available" in data:
+                return data, None
+            return None, f"响应缺少 is_available 字段：{body[:120]}"
+    except urllib.error.HTTPError as exc:
+        err_msg = ""
+        try:
+            err_msg = exc.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        return None, f"HTTP {exc.code}: {err_msg[:120] if err_msg else exc.reason}"
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        return None, f"响应解析失败：{exc}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return None, str(exc)
+    except Exception as exc:
+        return None, f"查询异常：{exc}"
+
+
+def parse_deepseek_balance(raw):
+    """解析 DeepSeek /user/balance 响应，提取币种、总额、充值额、赠送额及可用状态。"""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("provider") == "deepseek" and "balance" in data and isinstance(data["balance"], dict):
+        data = data["balance"]
+    infos = data.get("balance_infos")
+    if not isinstance(infos, list) or not infos:
+        return None
+    valid_infos = []
+    for b in infos:
+        if isinstance(b, dict):
+            try:
+                tot = float(b.get("total_balance", "0"))
+                top = float(b.get("topped_up_balance", "0"))
+                grt = float(b.get("granted_balance", "0"))
+                curr = str(b.get("currency") or "CNY")
+                valid_infos.append((tot, top, grt, curr))
+            except (ValueError, TypeError):
+                pass
+    if not valid_infos:
+        return None
+    tot, top, grt, curr = max(valid_infos, key=lambda x: (x[0] > 0, x[0]))
+    return {
+        "is_available": bool(data.get("is_available", True)),
+        "currency": curr,
+        "total_balance": tot,
+        "topped_up_balance": top,
+        "granted_balance": grt,
+    }
+
+
 def host_usage_record(res, init_model, init_plugins=None):
     """宿主会话的模型、已加载插件与用量（取自 stream-json 的 init 与 result 事件）"""
     usage = res.get("modelUsage") if isinstance(res.get("modelUsage"), dict) else {}
@@ -2884,9 +2971,38 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
 def account_change(pre_raw, post_raw, concurrent, now=None, is_compat=False):
     """Claude 账号额度在两次快照之间的变化（同期账号变化，含同一账号在其他设备上的使用）。
     快照缺失、跨过重置（重置时间变化超过数分钟或用量下降）、任一端取不到重置时间（无法确认是否跨过重置）、有并发会话或无法确认有无并发
-    （concurrent 为 None）时不算净消耗"""
+    （concurrent 为 None）时不算净消耗；兼容路由若提供 DeepSeek 余额快照则计算同期账号余额变动"""
     if is_compat:
-        return {"label": "同期账号变化（兼容路由额度未知）", "status": "unknown", "reason": "兼容路由额度未知"}
+        ds_pre = parse_deepseek_balance(pre_raw) if pre_raw else None
+        ds_post = parse_deepseek_balance(post_raw) if post_raw else None
+        if ds_pre or ds_post:
+            curr = (ds_post or ds_pre).get("currency", "CNY")
+            pre_bal = ds_pre.get("total_balance") if ds_pre else None
+            post_bal = ds_post.get("total_balance") if ds_post else None
+            net = None
+            if pre_bal is None or post_bal is None:
+                status = "missing"
+            elif ds_pre.get("currency") != ds_post.get("currency"):
+                status = "currency_mismatch"
+            elif post_bal > pre_bal:
+                status = "recharged"
+            elif concurrent is None:
+                status = "unverified"
+            elif concurrent:
+                status = "concurrent"
+            else:
+                status = "ok"
+                net = round(pre_bal - post_bal, 4)
+            return {
+                "label": f"同期账号余额变化（DeepSeek 官方余额 {curr}）",
+                "provider": "deepseek",
+                "currency": curr,
+                "pre": pre_bal,
+                "post": post_bal,
+                "net": net,
+                "status": status,
+            }
+        return {"label": "同期账号余额变化（兼容路由额度未知）", "status": "unknown", "reason": "兼容路由额度未知"}
     pre, post = parse_claude_usage(pre_raw) if pre_raw else {}, parse_claude_usage(post_raw) if post_raw else {}
     rp, rq = parse_usage_resets(pre_raw) if pre_raw else {}, parse_usage_resets(post_raw) if post_raw else {}
     out = {"label": "同期账号变化（账号级，含同一账号在其他设备上的使用）"}
@@ -2909,8 +3025,16 @@ def account_change(pre_raw, post_raw, concurrent, now=None, is_compat=False):
     return out
 
 
-ACCOUNT_STATUS = {"missing": "快照缺失", "reset": "跨过重置", "reset_unknown": "无法确认是否跨过重置",
-                  "concurrent": "有同期会话", "unverified": "无法确认有无同期会话", "unknown": "兼容路由额度未知"}
+ACCOUNT_STATUS = {
+    "missing": "快照缺失",
+    "reset": "跨过重置",
+    "reset_unknown": "无法确认是否跨过重置",
+    "concurrent": "有同期会话",
+    "unverified": "无法确认有无同期会话",
+    "unknown": "兼容路由额度未知",
+    "recharged": "余额增加（可能发生充值或赠金入账）",
+    "currency_mismatch": "币种不一致",
+}
 
 
 def seat_usage_summary(seats):
@@ -3653,6 +3777,7 @@ class Worker:
         self.seats_file = None
         self.council_dispatch = None
         self.trusted_verdicts = None
+        self.active_balance_file = None
         # 部署更新执行器文件后，空闲时自行退出，由 systemd 重启加载新版本（不打断进行中的讨论）
         self.files = self.file_stamps()
         self.proxy = LoopbackProxy(STATE_DIR)
@@ -3753,6 +3878,102 @@ class Worker:
         if rid in ("native", "route-anthropic-native"):
             return {"id": "native", "endpoint": "https://api.anthropic.com"}
         return self.get_route_by_id(rid)
+
+    def get_active_deepseek_route(self, stage=None):
+        """获取当前配置中（若指定 stage 则限定当前阶段实际调用的席位）使用的 DeepSeek 兼容路由定义与凭据"""
+        if not self.model_config or self.model_config.get("protocol") != 2:
+            return None
+        bindings = self.model_config.get("bindings") or {}
+        route_ids = []
+        stage_kind = STAGE_KIND.get(stage) if stage else None
+
+        # 1. 宿主 binding：在所有阶段均运行
+        host_ref = (self.model_config.get("host") or {}).get("bindingRef")
+        if host_ref and host_ref in bindings:
+            b = bindings[host_ref]
+            if (b.get("runnerType") or "claude") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+                route_ids.append(b["routeId"])
+
+        # 2. 讨论组席位 binding：仅在 council 阶段或全量时参与
+        if stage_kind is None or stage_kind == "council":
+            for s in (self.model_config.get("council") or {}).get("seats", []):
+                b_ref = s.get("bindingRef")
+                if b_ref and b_ref in bindings:
+                    b = bindings[b_ref]
+                    if (b.get("runnerType") or "claude") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+                        route_ids.append(b["routeId"])
+                elif s.get("routeId") and s.get("routeId") not in ("native", "route-anthropic-native", None):
+                    route_ids.append(s["routeId"])
+
+        # 3. 终审席位 binding：仅在 final 阶段或全量时参与
+        if stage_kind is None or stage_kind == "final":
+            rev_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
+            if rev_ref and rev_ref in bindings:
+                b = bindings[rev_ref]
+                if b.get("runnerType") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+                    route_ids.append(b["routeId"])
+
+        for rid in route_ids:
+            route = self.get_route_by_id(rid)
+            if not route:
+                continue
+            if route.get("originVendor") == "deepseek" or rid == "route-deepseek-compat" or "deepseek" in (route.get("endpoint") or ""):
+                return route
+        return None
+
+    def is_compat_claude_binding(self, b):
+        if not isinstance(b, dict):
+            return False
+        rid = b.get("routeId")
+        return bool(rid and rid not in ("native", "route-anthropic-native"))
+
+    def get_stage_claude_bindings(self, stage=None):
+        if not self.model_config or self.model_config.get("protocol") != 2:
+            return []
+        bindings = self.model_config.get("bindings") or {}
+        stage_kind = STAGE_KIND.get(stage) if stage else None
+        res = []
+
+        # 1. 宿主 binding：在所有阶段均运行
+        host_ref = (self.model_config.get("host") or {}).get("bindingRef")
+        if host_ref and host_ref in bindings:
+            b = bindings[host_ref]
+            if (b.get("runnerType") or "claude") == "claude":
+                res.append(b)
+
+        # 2. 讨论组席位 binding：仅在 council 阶段参与
+        if stage_kind is None or stage_kind == "council":
+            for s in (self.model_config.get("council") or {}).get("seats", []):
+                b_ref = s.get("bindingRef")
+                if b_ref and b_ref in bindings:
+                    b = bindings[b_ref]
+                    if (b.get("runnerType") or "claude") == "claude":
+                        res.append(b)
+                elif s.get("provider") == "claude":
+                    res.append(s)
+
+        # 3. 终审席位 binding：仅在 final 阶段参与
+        if stage_kind is None or stage_kind == "final":
+            rev_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
+            if rev_ref and rev_ref in bindings:
+                b = bindings[rev_ref]
+                if b.get("runnerType") == "claude":
+                    res.append(b)
+
+        return res
+
+    def get_deepseek_balance(self, stage=None):
+        """查询 DeepSeek 官方余额 API（若配置了 DeepSeek 路由且存在凭据）"""
+        try:
+            route = self.get_active_deepseek_route(stage=stage)
+            if not route:
+                return None, "未找到有效的 DeepSeek 路由"
+            secret = load_route_secret(route.get("credentialRef", ""), route.get("id", ""))
+            if not secret:
+                return None, f"未找到凭据：{route.get('credentialRef') or route.get('id')}"
+            return fetch_deepseek_balance(secret, endpoint=route.get("endpoint", "https://api.deepseek.com"))
+        except Exception as exc:
+            return None, f"获取余额失败：{exc}"
 
     def _objections_priv_path(self, wd):
         pid = (self.topic or {}).get("publicId") or Path(wd).name
@@ -4367,6 +4588,12 @@ class Worker:
 
     # ----- 额度检查：沿用讨论组的脚本与阈值，执行器只负责按结论等待并展示状态 -----
     def run_preflight(self, wd, stage):
+        if self.active_balance_file:
+            try:
+                Path(self.active_balance_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.active_balance_file = None
         script = HOME / "scripts" / "quota-preflight.sh"
         if not script.is_file():
             self.report("info", "讨论组项目中没有 scripts/quota-preflight.sh，跳过额度检查", stage=stage, internal=True)
@@ -4383,23 +4610,34 @@ class Worker:
                 if host_ref and host_ref in (self.model_config.get("bindings") or {}):
                     hb = self.model_config["bindings"][host_ref]
                     if (hb.get("runnerType") or "claude") == "claude" and hb.get("modelId"):
-                        extra_claude_models.add(hb["modelId"])
+                        if hb.get("routeId") in ("native", "route-anthropic-native", None):
+                            extra_claude_models.add(hb["modelId"])
                 if stage == "final":
                     rev_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
                     if rev_ref and rev_ref in (self.model_config.get("bindings") or {}):
                         rb = self.model_config["bindings"][rev_ref]
                         if rb.get("runnerType") == "claude" and rb.get("modelId"):
-                            extra_claude_models.add(rb["modelId"])
+                            if rb.get("routeId") in ("native", "route-anthropic-native", None):
+                                extra_claude_models.add(rb["modelId"])
             elif proto == 1 and "rows" in self.model_config:
                 for r in self.model_config["rows"]:
                     if r.get("id") == "primary-chair" and r.get("provider") == "claude" and r.get("model"):
-                        extra_claude_models.add(r["model"])
+                        if r.get("routeId", "native") in ("native", "route-anthropic-native", None):
+                            extra_claude_models.add(r["model"])
                     if stage == "final" and r.get("id") == "final-review" and r.get("provider") == "claude" and r.get("model"):
-                        extra_claude_models.add(r["model"])
+                        if r.get("routeId", "native") in ("native", "route-anthropic-native", None):
+                            extra_claude_models.add(r["model"])
 
         args = ["/usr/bin/env", f"QUOTA_RESULT_FILE={result_file}"]
-        if self.has_any_compat_route():
+        if self.get_host_route():
             args.append("QUOTA_CLAUDE_COMPAT_HOST=1")
+        stage_claude = self.get_stage_claude_bindings(stage)
+        if stage_claude:
+            if all(self.is_compat_claude_binding(b) for b in stage_claude):
+                args.append("QUOTA_STAGE_ONLY_COMPAT_CLAUDE=1")
+            elif all(not self.is_compat_claude_binding(b) for b in stage_claude):
+                args.append("QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1")
+        ds_route = self.get_active_deepseek_route(stage=stage)
         if extra_claude_models:
             args.append(f"QUOTA_EXTRA_CLAUDE_MODELS={','.join(sorted(extra_claude_models))}")
         args += ["bash", str(script)]
@@ -4411,82 +4649,148 @@ class Worker:
             args += ["--providers", ",".join(scope)]
         env_reported = None  # 同一环境问题只在后台动态记录一次，复查时不重复刷屏
         while True:
+            # 每次预检与等待后复查前，先使旧余额文件失效，避免沿用历史快照
+            try:
+                safe_unlink(wd, "sota", "deepseek-balance.json")
+            except OSError:
+                pass
+            if self.active_balance_file:
+                try:
+                    Path(self.active_balance_file).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self.active_balance_file = None
+
+            round_ds_file = wd / "sota" / f"deepseek-balance-{secrets.token_hex(8)}.json"
+            round_ds_written = False
+            verified_payload = None
+
+            # 仅当本阶段实际使用 DeepSeek 兼容路由时，拉取最新余额写入本轮临时快照文件
+            if ds_route:
+                secret = load_route_secret(ds_route.get("credentialRef", ""), ds_route.get("id", ""))
+                if secret:
+                    bal_data, bal_err = fetch_deepseek_balance(secret, endpoint=ds_route.get("endpoint", "https://api.deepseek.com"))
+                    if bal_data:
+                        payload = {"status": "ok", "balance": bal_data}
+                    else:
+                        payload = {"status": "failed", "error": bal_err or "余额查询失败"}
+                else:
+                    payload = {"status": "failed", "error": f"未找到凭据：{ds_route.get('credentialRef') or ds_route.get('id')}"}
+                try:
+                    payload_json = json.dumps(payload, ensure_ascii=False, indent=2)
+                    safe_write(wd, "sota", round_ds_file.name, data=payload_json)
+                    round_ds_written = True
+                    verified_payload = payload_json
+                except OSError as exc:
+                    log(f"写入 DeepSeek 临时余额文件失败：{exc}")
+                    round_ds_written = False
+
             try:
                 safe_unlink(wd, "sota", "preflight.json")
             except OSError:
                 pass
-            failure = ""
+
+            round_args = list(args)
+            if round_ds_written:
+                # 仅在临时快照明确写入成功时才传入，避免删除/写入均失败时沿用磁盘旧文件
+                round_args.insert(1, f"DEEPSEEK_BALANCE_FILE={round_ds_file}")
+
+            round_passed = False
             try:
-                r = run_agent(args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME))
-                out, code = r.stdout + r.stderr, r.returncode
-            except subprocess.TimeoutExpired:
-                # 执行器的硬上限先于脚本自身的预算到达：额度未判定，按预检未完成（退出码 5）等待重查
-                failure = f"额度检查超过 {PREFLIGHT_TIMEOUT_SEC} 秒未结束，已被执行器终止"
-                out, code = failure + "\n", 5
-            except (OSError, subprocess.SubprocessError) as e:
-                # 无法启动（权限、启动器或解释器缺失等）：环境问题，暂停维护，修复后自动继续
-                failure = f"额度检查脚本无法启动：{e}"
-                out, code = failure + "\n", 127
-            try:
-                safe_write(wd, "sota", "preflight.txt", data=out)
-            except OSError as e:
-                self.report("info", f"额度检查结果写入讨论目录失败：{e}", stage=stage, internal=True)
-            try:
-                verdict = parse_preflight_verdict(safe_read(wd, "sota", "preflight.json"), scope)
-            except OSError:
-                verdict = None
-            if scope and code != 5 and (verdict is None or verdict.get("scope_error")):
-                # 指定了检查范围却拿不到相符的判定：不能按文本或旧格式放行（旧版脚本把未知参数当作退出 2），按环境问题暂停
-                failure = (verdict or {}).get("scope_error") or "按阶段检查额度时没有得到有效的判定文件（讨论组版本可能不支持 --providers）"
-                code, verdict = 3, None
-            parsed = parse_preflight(out, verdict)
-            self.preflight = {"at": now_iso(), "stage": stage, "code": code, **parsed}
-            self.preflight_out = out
-            if code == 0:
-                return
-            if code == 5 or (verdict and verdict.get("incomplete")):
-                # 预检超时或被中断，额度未判定；讨论组入口同样会拒绝启动，稍后重新检查
-                until = time.time() + RECHECK_SEC
-                why = (verdict or {}).get("reason") or failure or f"退出码 {code}"
-                self.state, self.message = "waiting", f"额度检查未完成（{STAGE_NAME[stage]}）"
-                if why != env_reported:
-                    env_reported = why
-                    self.report("error", f"讨论组额度检查未完成：{why}"[:1500], stage=stage, internal=True)
-                self.report("wait", "额度检查未完成，稍后重新检查。", stage=stage,
-                            progress=self.progress(wd, current=stage, waiting={"until": iso(until), "reason": "额度检查未完成，稍后重试"}))
-                self.sleep_until(until)
-                continue
-            if code not in (1, 2):
-                # 参数无效（3）或脚本异常：环境问题，暂停并通知管理员
-                parsed["levels"] = {"quota_level": 0, "config_level": 2, "seat_level": 0, "overall": 2}
-                detail = failure or f"异常退出（退出码 {code}）：{out.strip()[-300:]}"
-                parsed["providers"] = {**parsed["providers"], "额度检查脚本": {"level": 2, "label": LABEL[2], "lines": [detail]}}
-            elif code == 1:
-                risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
-                self.report("info", f"额度检查结论“{parsed['conclusion'] or f'退出码 {code}'}”，无人值守模式下继续讨论。{risky}"[:1500],
-                            stage=stage, internal=True)
-                return
-            resume = preflight_resume_at(parsed)
-            until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
-            until = max(until, time.time() + min(60, RECHECK_SEC))
-            reason = blocked_reason(parsed)
-            log(f"{reason}，{datetime.fromtimestamp(until).strftime('%m-%d %H:%M')} 复查")
-            if env_blocked(parsed):
-                # 环境问题与额度无关：明细（含服务器路径）只写入后台动态，前台只说明暂停
-                self.state, self.message = "waiting", f"讨论环境检查未通过，暂停（{STAGE_NAME[stage]}）"
-                waiting = {"until": iso(until), "reason": "讨论环境需要维护，暂停中", "kind": "env"}
-                if reason != env_reported:
-                    env_reported = reason
-                    self.report("error", f"讨论组环境检查未通过：{reason}。请修复后等待复查（每 {RECHECK_SEC // 60} 分钟一次），通过后自动继续。"[:1500],
+                failure = ""
+                try:
+                    r = run_agent(round_args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME))
+                    out, code = r.stdout + r.stderr, r.returncode
+                except subprocess.TimeoutExpired:
+                    # 执行器的硬上限先于脚本自身的预算到达：额度未判定，按预检未完成（退出码 5）等待重查
+                    failure = f"额度检查超过 {PREFLIGHT_TIMEOUT_SEC} 秒未结束，已被执行器终止"
+                    out, code = failure + "\n", 5
+                except (OSError, subprocess.SubprocessError) as e:
+                    # 无法启动（权限、启动器或解释器缺失等）：环境问题，暂停维护，修复后自动继续
+                    failure = f"额度检查脚本无法启动：{e}"
+                    out, code = failure + "\n", 127
+
+                try:
+                    safe_write(wd, "sota", "preflight.txt", data=out)
+                except OSError as e:
+                    self.report("info", f"额度检查结果写入讨论目录失败：{e}", stage=stage, internal=True)
+                try:
+                    verdict = parse_preflight_verdict(safe_read(wd, "sota", "preflight.json"), scope)
+                except OSError:
+                    verdict = None
+                if scope and code != 5 and (verdict is None or verdict.get("scope_error")):
+                    # 指定了检查范围却拿不到相符的判定：不能按文本或旧格式放行（旧版脚本把未知参数当作退出 2），按环境问题暂停
+                    failure = (verdict or {}).get("scope_error") or "按阶段检查额度时没有得到有效的判定文件（讨论组版本可能不支持 --providers）"
+                    code, verdict = 3, None
+                parsed = parse_preflight(out, verdict)
+                self.preflight = {"at": now_iso(), "stage": stage, "code": code, **parsed}
+                self.preflight_out = out
+                if code == 0:
+                    round_passed = True
+                    self.active_balance_file = round_ds_file if round_ds_written else None
+                    if verified_payload:
+                        try:
+                            safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
+                        except OSError:
+                            pass
+                    return
+                if code == 5 or (verdict and verdict.get("incomplete")):
+                    # 预检超时或被中断，额度未判定；讨论组入口同样会拒绝启动，稍后重新检查
+                    until = time.time() + RECHECK_SEC
+                    why = (verdict or {}).get("reason") or failure or f"退出码 {code}"
+                    self.state, self.message = "waiting", f"额度检查未完成（{STAGE_NAME[stage]}）"
+                    if why != env_reported:
+                        env_reported = why
+                        self.report("error", f"讨论组额度检查未完成：{why}"[:1500], stage=stage, internal=True)
+                    self.report("wait", "额度检查未完成，稍后重新检查。", stage=stage,
+                                progress=self.progress(wd, current=stage, waiting={"until": iso(until), "reason": "额度检查未完成，稍后重试"}))
+                    self.sleep_until(until)
+                    continue
+                if code not in (1, 2):
+                    # 参数无效（3）或脚本异常：环境问题，暂停并通知管理员
+                    parsed["levels"] = {"quota_level": 0, "config_level": 2, "seat_level": 0, "overall": 2}
+                    detail = failure or f"异常退出（退出码 {code}）：{out.strip()[-300:]}"
+                    parsed["providers"] = {**parsed["providers"], "额度检查脚本": {"level": 2, "label": LABEL[2], "lines": [detail]}}
+                elif code == 1:
+                    round_passed = True
+                    self.active_balance_file = round_ds_file if round_ds_written else None
+                    if verified_payload:
+                        try:
+                            safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
+                        except OSError:
+                            pass
+                    risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
+                    self.report("info", f"额度检查结论“{parsed['conclusion'] or f'退出码 {code}'}”，无人值守模式下继续讨论。{risky}"[:1500],
                                 stage=stage, internal=True)
-                self.report("wait", "讨论环境需要维护，暂停中，修复后自动继续。", stage=stage,
-                            progress=self.progress(wd, current=stage, waiting=waiting))
-            else:
-                self.state, self.message = "waiting", f"等待额度（{STAGE_NAME[stage]}）"
-                waiting = {"until": iso(resume or until), "reason": reason}
-                self.report("wait", f"讨论组额度检查不建议开始：{reason}。额度恢复后自动继续。", stage=stage,
-                            progress=self.progress(wd, current=stage, waiting=waiting))
-            self.sleep_until(until)
+                    return
+                resume = preflight_resume_at(parsed)
+                until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
+                until = max(until, time.time() + min(60, RECHECK_SEC))
+                reason = blocked_reason(parsed)
+                log(f"{reason}，{datetime.fromtimestamp(until).strftime('%m-%d %H:%M')} 复查")
+                if env_blocked(parsed):
+                    # 环境问题与额度无关：明细（含服务器路径）只写入后台动态，前台只说明暂停
+                    self.state, self.message = "waiting", f"讨论环境检查未通过，暂停（{STAGE_NAME[stage]}）"
+                    waiting = {"until": iso(until), "reason": "讨论环境需要维护，暂停中", "kind": "env"}
+                    if reason != env_reported:
+                        env_reported = reason
+                        self.report("error", f"讨论组环境检查未通过：{reason}。请修复后等待复查（每 {RECHECK_SEC // 60} 分钟一次），通过后自动继续。"[:1500],
+                                    stage=stage, internal=True)
+                    self.report("wait", "讨论环境需要维护，暂停中，修复后自动继续。", stage=stage,
+                                progress=self.progress(wd, current=stage, waiting=waiting))
+                else:
+                    self.state, self.message = "waiting", f"等待额度（{STAGE_NAME[stage]}）"
+                    waiting = {"until": iso(resume or until), "reason": reason}
+                    self.report("wait", f"讨论组额度检查不建议开始：{reason}。额度恢复后自动继续。", stage=stage,
+                                progress=self.progress(wd, current=stage, waiting=waiting))
+                self.sleep_until(until)
+            finally:
+                if not round_passed and round_ds_written:
+                    try:
+                        safe_unlink(wd, "sota", round_ds_file.name)
+                    except OSError:
+                        pass
+                    self.active_balance_file = None
 
     # ----- 阶段执行 -----
     def activity_snapshot(self):
@@ -4554,6 +4858,15 @@ class Worker:
         if control:
             control_key_file = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys" / (secrets.token_hex(16) + ".control")
             extra_settings_env.update(COUNCIL_CONTROL_URL=self.proxy.base_url, COUNCIL_CONTROL_KEY_FILE=str(control_key_file))
+        ds_route = self.get_active_deepseek_route(stage=stage)
+        if ds_route and self.active_balance_file and Path(self.active_balance_file).exists():
+            extra_settings_env["DEEPSEEK_BALANCE_FILE"] = str(self.active_balance_file)
+        stage_claude = self.get_stage_claude_bindings(stage)
+        if stage_claude:
+            if all(self.is_compat_claude_binding(b) for b in stage_claude):
+                extra_settings_env["QUOTA_STAGE_ONLY_COMPAT_CLAUDE"] = "1"
+            elif all(not self.is_compat_claude_binding(b) for b in stage_claude):
+                extra_settings_env["QUOTA_STAGE_ONLY_NATIVE_CLAUDE"] = "1"
         host_token = None
         host_key_file = None
         host_route = self.get_host_route()
@@ -4718,6 +5031,12 @@ class Worker:
                     host_key_file.unlink(missing_ok=True)
                 if control_key_file:
                     control_key_file.unlink(missing_ok=True)
+                if self.active_balance_file:
+                    try:
+                        Path(self.active_balance_file).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self.active_balance_file = None
                 if p:
                     for pipe in (p.stdout, p.stderr):
                         if pipe:
@@ -4737,10 +5056,15 @@ class Worker:
         return p.returncode, res, err_text
 
     def claude_usage(self):
-        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；关闭、兼容路由或失败时为 None"""
+        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；若使用 DeepSeek 兼容路由则返回官方余额快照；关闭或失败时为 None"""
         if not USAGE_SNAPSHOTS:
             return None
         if self.is_compatible_route():
+            route = self.get_active_deepseek_route()
+            if route:
+                data, err = self.get_deepseek_balance()
+                if data:
+                    return json.dumps({"provider": "deepseek", "balance": data}, ensure_ascii=False)
             return None
         # 与讨论组预检一致：在空目录运行并只加载 local 设置，避免讨论组项目与用户级的 hooks 随快照执行。
         # 目录由调度器创建，模型用户只能进入、不能写入
@@ -4838,8 +5162,26 @@ class Worker:
         额度为账号级数据，同一账号的其他会话也会计入两次快照的差值。记录失败不影响讨论。"""
         ended = now_iso()
         is_compat = self.is_compatible_route()
-        claude_usage = {"status": "unknown", "reason": "兼容路由额度未知", "pre": None, "post": None} if is_compat else {
-            "pre": parse_claude_usage(pre) if pre else None, "post": parse_claude_usage(post) if post else None}
+        ds_pre = parse_deepseek_balance(pre) if is_compat and pre else None
+        ds_post = parse_deepseek_balance(post) if is_compat and post else None
+        if is_compat and (ds_pre or ds_post):
+            pre_bal = ds_pre.get("total_balance") if ds_pre else None
+            post_bal = ds_post.get("total_balance") if ds_post else None
+            curr = (ds_post or ds_pre).get("currency", "CNY")
+            diff = None
+            if pre_bal is not None and post_bal is not None and ds_pre.get("currency") == ds_post.get("currency"):
+                diff = round(pre_bal - post_bal, 4)
+            claude_usage = {
+                "status": "ok" if (pre_bal is not None and post_bal is not None) else "missing",
+                "provider": "deepseek",
+                "pre": ds_pre,
+                "post": ds_post,
+                "balance_diff": diff,
+            }
+        elif is_compat:
+            claude_usage = {"status": "unknown", "reason": "兼容路由额度未知", "pre": None, "post": None}
+        else:
+            claude_usage = {"pre": parse_claude_usage(pre) if pre else None, "post": parse_claude_usage(post) if post else None}
         host = {"stage": stage, "started_at": started, "ended_at": ended, "exit_code": code,
                 **host_usage_record(res or {}, self.init_model, self.init_plugins),
                 "claude_usage": claude_usage}
@@ -4867,7 +5209,33 @@ class Worker:
         if isinstance(host["total_cost_usd"], (int, float)):
             parts.append(f"API 等价 ${host['total_cost_usd']:.2f}")
         if is_compat:
-            parts.append("兼容路由额度未知")
+            if claude_usage.get("provider") == "deepseek" and (ds_pre or ds_post):
+                pre_curr = ds_pre.get("currency", "CNY") if ds_pre else None
+                post_curr = ds_post.get("currency", "CNY") if ds_post else None
+                pre_sym = "¥" if pre_curr == "CNY" else "$" if pre_curr == "USD" else f"{pre_curr} " if pre_curr else ""
+                post_sym = "¥" if post_curr == "CNY" else "$" if post_curr == "USD" else f"{post_curr} " if post_curr else ""
+                if ds_pre and ds_post:
+                    pre_bal = ds_pre["total_balance"]
+                    post_bal = ds_post["total_balance"]
+                    if pre_curr != post_curr:
+                        parts.append(f"同期 DeepSeek 余额 {pre_sym}{pre_bal:.2f}→{post_sym}{post_bal:.2f}（币种变化，不计算差值）")
+                    elif pre_bal != post_bal:
+                        sym = post_sym or pre_sym
+                        if post_bal < pre_bal:
+                            diff = pre_bal - post_bal
+                            parts.append(f"同期 DeepSeek 余额 {sym}{pre_bal:.2f}→{sym}{post_bal:.2f}（减少 {sym}{diff:.2f}）")
+                        else:
+                            diff = post_bal - pre_bal
+                            parts.append(f"同期 DeepSeek 余额 {sym}{pre_bal:.2f}→{sym}{post_bal:.2f}（增加 {sym}{diff:.2f}）")
+                    else:
+                        sym = post_sym or pre_sym
+                        parts.append(f"同期 DeepSeek 余额 {sym}{pre_bal:.2f}（无变化）")
+                elif ds_post or ds_pre:
+                    bal = (ds_post or ds_pre)["total_balance"]
+                    sym = post_sym if ds_post else pre_sym
+                    parts.append(f"同期 DeepSeek 余额 {sym}{bal:.2f}（单边快照）")
+            else:
+                parts.append("兼容路由额度未知")
         else:
             a, b = host["claude_usage"]["pre"] or {}, host["claude_usage"]["post"] or {}
             if a or b:
