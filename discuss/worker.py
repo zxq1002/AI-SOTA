@@ -3777,6 +3777,7 @@ class Worker:
         self.seats_file = None
         self.council_dispatch = None
         self.trusted_verdicts = None
+        self.active_balance_file = None
         # 部署更新执行器文件后，空闲时自行退出，由 systemd 重启加载新版本（不打断进行中的讨论）
         self.files = self.file_stamps()
         self.proxy = LoopbackProxy(STATE_DIR)
@@ -4587,6 +4588,12 @@ class Worker:
 
     # ----- 额度检查：沿用讨论组的脚本与阈值，执行器只负责按结论等待并展示状态 -----
     def run_preflight(self, wd, stage):
+        if self.active_balance_file:
+            try:
+                Path(self.active_balance_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.active_balance_file = None
         script = HOME / "scripts" / "quota-preflight.sh"
         if not script.is_file():
             self.report("info", "讨论组项目中没有 scripts/quota-preflight.sh，跳过额度检查", stage=stage, internal=True)
@@ -4647,6 +4654,12 @@ class Worker:
                 safe_unlink(wd, "sota", "deepseek-balance.json")
             except OSError:
                 pass
+            if self.active_balance_file:
+                try:
+                    Path(self.active_balance_file).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self.active_balance_file = None
 
             round_ds_file = wd / "sota" / f"deepseek-balance-{secrets.token_hex(8)}.json"
             round_ds_written = False
@@ -4682,89 +4695,102 @@ class Worker:
                 # 仅在临时快照明确写入成功时才传入，避免删除/写入均失败时沿用磁盘旧文件
                 round_args.insert(1, f"DEEPSEEK_BALANCE_FILE={round_ds_file}")
 
-            failure = ""
+            round_passed = False
             try:
-                r = run_agent(round_args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME))
-                out, code = r.stdout + r.stderr, r.returncode
-            except subprocess.TimeoutExpired:
-                # 执行器的硬上限先于脚本自身的预算到达：额度未判定，按预检未完成（退出码 5）等待重查
-                failure = f"额度检查超过 {PREFLIGHT_TIMEOUT_SEC} 秒未结束，已被执行器终止"
-                out, code = failure + "\n", 5
-            except (OSError, subprocess.SubprocessError) as e:
-                # 无法启动（权限、启动器或解释器缺失等）：环境问题，暂停维护，修复后自动继续
-                failure = f"额度检查脚本无法启动：{e}"
-                out, code = failure + "\n", 127
+                failure = ""
+                try:
+                    r = run_agent(round_args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME))
+                    out, code = r.stdout + r.stderr, r.returncode
+                except subprocess.TimeoutExpired:
+                    # 执行器的硬上限先于脚本自身的预算到达：额度未判定，按预检未完成（退出码 5）等待重查
+                    failure = f"额度检查超过 {PREFLIGHT_TIMEOUT_SEC} 秒未结束，已被执行器终止"
+                    out, code = failure + "\n", 5
+                except (OSError, subprocess.SubprocessError) as e:
+                    # 无法启动（权限、启动器或解释器缺失等）：环境问题，暂停维护，修复后自动继续
+                    failure = f"额度检查脚本无法启动：{e}"
+                    out, code = failure + "\n", 127
+
+                try:
+                    safe_write(wd, "sota", "preflight.txt", data=out)
+                except OSError as e:
+                    self.report("info", f"额度检查结果写入讨论目录失败：{e}", stage=stage, internal=True)
+                try:
+                    verdict = parse_preflight_verdict(safe_read(wd, "sota", "preflight.json"), scope)
+                except OSError:
+                    verdict = None
+                if scope and code != 5 and (verdict is None or verdict.get("scope_error")):
+                    # 指定了检查范围却拿不到相符的判定：不能按文本或旧格式放行（旧版脚本把未知参数当作退出 2），按环境问题暂停
+                    failure = (verdict or {}).get("scope_error") or "按阶段检查额度时没有得到有效的判定文件（讨论组版本可能不支持 --providers）"
+                    code, verdict = 3, None
+                parsed = parse_preflight(out, verdict)
+                self.preflight = {"at": now_iso(), "stage": stage, "code": code, **parsed}
+                self.preflight_out = out
+                if code == 0:
+                    round_passed = True
+                    self.active_balance_file = round_ds_file if round_ds_written else None
+                    if verified_payload:
+                        try:
+                            safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
+                        except OSError:
+                            pass
+                    return
+                if code == 5 or (verdict and verdict.get("incomplete")):
+                    # 预检超时或被中断，额度未判定；讨论组入口同样会拒绝启动，稍后重新检查
+                    until = time.time() + RECHECK_SEC
+                    why = (verdict or {}).get("reason") or failure or f"退出码 {code}"
+                    self.state, self.message = "waiting", f"额度检查未完成（{STAGE_NAME[stage]}）"
+                    if why != env_reported:
+                        env_reported = why
+                        self.report("error", f"讨论组额度检查未完成：{why}"[:1500], stage=stage, internal=True)
+                    self.report("wait", "额度检查未完成，稍后重新检查。", stage=stage,
+                                progress=self.progress(wd, current=stage, waiting={"until": iso(until), "reason": "额度检查未完成，稍后重试"}))
+                    self.sleep_until(until)
+                    continue
+                if code not in (1, 2):
+                    # 参数无效（3）或脚本异常：环境问题，暂停并通知管理员
+                    parsed["levels"] = {"quota_level": 0, "config_level": 2, "seat_level": 0, "overall": 2}
+                    detail = failure or f"异常退出（退出码 {code}）：{out.strip()[-300:]}"
+                    parsed["providers"] = {**parsed["providers"], "额度检查脚本": {"level": 2, "label": LABEL[2], "lines": [detail]}}
+                elif code == 1:
+                    round_passed = True
+                    self.active_balance_file = round_ds_file if round_ds_written else None
+                    if verified_payload:
+                        try:
+                            safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
+                        except OSError:
+                            pass
+                    risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
+                    self.report("info", f"额度检查结论“{parsed['conclusion'] or f'退出码 {code}'}”，无人值守模式下继续讨论。{risky}"[:1500],
+                                stage=stage, internal=True)
+                    return
+                resume = preflight_resume_at(parsed)
+                until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
+                until = max(until, time.time() + min(60, RECHECK_SEC))
+                reason = blocked_reason(parsed)
+                log(f"{reason}，{datetime.fromtimestamp(until).strftime('%m-%d %H:%M')} 复查")
+                if env_blocked(parsed):
+                    # 环境问题与额度无关：明细（含服务器路径）只写入后台动态，前台只说明暂停
+                    self.state, self.message = "waiting", f"讨论环境检查未通过，暂停（{STAGE_NAME[stage]}）"
+                    waiting = {"until": iso(until), "reason": "讨论环境需要维护，暂停中", "kind": "env"}
+                    if reason != env_reported:
+                        env_reported = reason
+                        self.report("error", f"讨论组环境检查未通过：{reason}。请修复后等待复查（每 {RECHECK_SEC // 60} 分钟一次），通过后自动继续。"[:1500],
+                                    stage=stage, internal=True)
+                    self.report("wait", "讨论环境需要维护，暂停中，修复后自动继续。", stage=stage,
+                                progress=self.progress(wd, current=stage, waiting=waiting))
+                else:
+                    self.state, self.message = "waiting", f"等待额度（{STAGE_NAME[stage]}）"
+                    waiting = {"until": iso(resume or until), "reason": reason}
+                    self.report("wait", f"讨论组额度检查不建议开始：{reason}。额度恢复后自动继续。", stage=stage,
+                                progress=self.progress(wd, current=stage, waiting=waiting))
+                self.sleep_until(until)
             finally:
-                if round_ds_written:
+                if not round_passed and round_ds_written:
                     try:
                         safe_unlink(wd, "sota", round_ds_file.name)
                     except OSError:
                         pass
-            try:
-                safe_write(wd, "sota", "preflight.txt", data=out)
-            except OSError as e:
-                self.report("info", f"额度检查结果写入讨论目录失败：{e}", stage=stage, internal=True)
-            try:
-                verdict = parse_preflight_verdict(safe_read(wd, "sota", "preflight.json"), scope)
-            except OSError:
-                verdict = None
-            if scope and code != 5 and (verdict is None or verdict.get("scope_error")):
-                # 指定了检查范围却拿不到相符的判定：不能按文本或旧格式放行（旧版脚本把未知参数当作退出 2），按环境问题暂停
-                failure = (verdict or {}).get("scope_error") or "按阶段检查额度时没有得到有效的判定文件（讨论组版本可能不支持 --providers）"
-                code, verdict = 3, None
-            parsed = parse_preflight(out, verdict)
-            self.preflight = {"at": now_iso(), "stage": stage, "code": code, **parsed}
-            self.preflight_out = out
-            if code == 0:
-                if verified_payload:
-                    try:
-                        safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
-                    except OSError:
-                        pass
-                return
-            if code == 5 or (verdict and verdict.get("incomplete")):
-                # 预检超时或被中断，额度未判定；讨论组入口同样会拒绝启动，稍后重新检查
-                until = time.time() + RECHECK_SEC
-                why = (verdict or {}).get("reason") or failure or f"退出码 {code}"
-                self.state, self.message = "waiting", f"额度检查未完成（{STAGE_NAME[stage]}）"
-                if why != env_reported:
-                    env_reported = why
-                    self.report("error", f"讨论组额度检查未完成：{why}"[:1500], stage=stage, internal=True)
-                self.report("wait", "额度检查未完成，稍后重新检查。", stage=stage,
-                            progress=self.progress(wd, current=stage, waiting={"until": iso(until), "reason": "额度检查未完成，稍后重试"}))
-                self.sleep_until(until)
-                continue
-            if code not in (1, 2):
-                # 参数无效（3）或脚本异常：环境问题，暂停并通知管理员
-                parsed["levels"] = {"quota_level": 0, "config_level": 2, "seat_level": 0, "overall": 2}
-                detail = failure or f"异常退出（退出码 {code}）：{out.strip()[-300:]}"
-                parsed["providers"] = {**parsed["providers"], "额度检查脚本": {"level": 2, "label": LABEL[2], "lines": [detail]}}
-            elif code == 1:
-                risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
-                self.report("info", f"额度检查结论“{parsed['conclusion'] or f'退出码 {code}'}”，无人值守模式下继续讨论。{risky}"[:1500],
-                            stage=stage, internal=True)
-                return
-            resume = preflight_resume_at(parsed)
-            until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
-            until = max(until, time.time() + min(60, RECHECK_SEC))
-            reason = blocked_reason(parsed)
-            log(f"{reason}，{datetime.fromtimestamp(until).strftime('%m-%d %H:%M')} 复查")
-            if env_blocked(parsed):
-                # 环境问题与额度无关：明细（含服务器路径）只写入后台动态，前台只说明暂停
-                self.state, self.message = "waiting", f"讨论环境检查未通过，暂停（{STAGE_NAME[stage]}）"
-                waiting = {"until": iso(until), "reason": "讨论环境需要维护，暂停中", "kind": "env"}
-                if reason != env_reported:
-                    env_reported = reason
-                    self.report("error", f"讨论组环境检查未通过：{reason}。请修复后等待复查（每 {RECHECK_SEC // 60} 分钟一次），通过后自动继续。"[:1500],
-                                stage=stage, internal=True)
-                self.report("wait", "讨论环境需要维护，暂停中，修复后自动继续。", stage=stage,
-                            progress=self.progress(wd, current=stage, waiting=waiting))
-            else:
-                self.state, self.message = "waiting", f"等待额度（{STAGE_NAME[stage]}）"
-                waiting = {"until": iso(resume or until), "reason": reason}
-                self.report("wait", f"讨论组额度检查不建议开始：{reason}。额度恢复后自动继续。", stage=stage,
-                            progress=self.progress(wd, current=stage, waiting=waiting))
-            self.sleep_until(until)
+                    self.active_balance_file = None
 
     # ----- 阶段执行 -----
     def activity_snapshot(self):
@@ -4833,9 +4859,8 @@ class Worker:
             control_key_file = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys" / (secrets.token_hex(16) + ".control")
             extra_settings_env.update(COUNCIL_CONTROL_URL=self.proxy.base_url, COUNCIL_CONTROL_KEY_FILE=str(control_key_file))
         ds_route = self.get_active_deepseek_route(stage=stage)
-        ds_file = wd / "sota" / "deepseek-balance.json"
-        if ds_route and ds_file.exists():
-            extra_settings_env["DEEPSEEK_BALANCE_FILE"] = str(ds_file)
+        if ds_route and self.active_balance_file and Path(self.active_balance_file).exists():
+            extra_settings_env["DEEPSEEK_BALANCE_FILE"] = str(self.active_balance_file)
         stage_claude = self.get_stage_claude_bindings(stage)
         if stage_claude:
             if all(self.is_compat_claude_binding(b) for b in stage_claude):
@@ -5006,6 +5031,12 @@ class Worker:
                     host_key_file.unlink(missing_ok=True)
                 if control_key_file:
                     control_key_file.unlink(missing_ok=True)
+                if self.active_balance_file:
+                    try:
+                        Path(self.active_balance_file).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self.active_balance_file = None
                 if p:
                     for pipe in (p.stdout, p.stderr):
                         if pipe:

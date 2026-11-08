@@ -1167,6 +1167,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
 
         captured_settings = {}
         def fake_stage_settings(seats_file, extra_settings_env, api_key_helper=None):
+            captured_settings.clear()
             captured_settings.update(extra_settings_env or {})
             return "settings"
 
@@ -1176,6 +1177,22 @@ class DeepSeekBalanceTests(unittest.TestCase):
             p.returncode = 0
             p.poll.return_value = 0
             return p
+
+        # 1. 当 active_balance_file 为 None 时，即使磁盘残留固定文件，也绝不注入
+        with patch("subprocess.Popen", side_effect=fake_popen), \
+             patch.object(worker, "build_prompt", return_value="prompt"), \
+             patch.object(worker, "stage_settings", side_effect=fake_stage_settings), \
+             patch.object(worker, "prune_logs"):
+            try:
+                w.run_claude(wd, "draft", 1)
+            except Exception:
+                pass
+        self.assertNotIn("DEEPSEEK_BALANCE_FILE", captured_settings)
+
+        # 2. 当 active_balance_file 存在时，注入该临时快照，并在 run_claude 结束后清理
+        round_ds = wd / "sota" / "deepseek-balance-round1.json"
+        round_ds.write_text(json.dumps({"status": "ok", "balance": {"is_available": True}}))
+        w.active_balance_file = round_ds
 
         with patch("subprocess.Popen", side_effect=fake_popen), \
              patch.object(worker, "build_prompt", return_value="prompt"), \
@@ -1187,7 +1204,9 @@ class DeepSeekBalanceTests(unittest.TestCase):
                 pass
 
         self.assertIn("DEEPSEEK_BALANCE_FILE", captured_settings)
-        self.assertEqual(captured_settings["DEEPSEEK_BALANCE_FILE"], str(ds_file))
+        self.assertEqual(captured_settings["DEEPSEEK_BALANCE_FILE"], str(round_ds))
+        self.assertFalse(round_ds.exists(), "run_claude 执行完毕后应回收本轮临时快照")
+        self.assertIsNone(w.active_balance_file)
 
     def test_r1_unrelated_deepseek_seat_does_not_block_draft(self):
         """R1: 宿主使用原生 Claude，核验席走欠费 DeepSeek，draft 不应触发余额查询和阻断"""
@@ -1327,6 +1346,196 @@ class DeepSeekBalanceTests(unittest.TestCase):
                 w.run_preflight(wd, "draft")
             call_cmd = mock_agent.call_args[0][0]
             self.assertFalse(any("DEEPSEEK_BALANCE_FILE" in arg for arg in call_cmd))
+
+    def test_r3_regression_permission_error_on_fixed_file_uses_active_round_snapshot(self):
+        """R3 复现 A: 旧 0 -> 新 ¥100，固定文件删除/覆盖注入 PermissionError 时宿主共用已验证快照"""
+        ds_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-deepseek-compat"))
+        cfg = {
+            "protocol": 2, "routes": [ds_route],
+            "bindings": {"b-host": {"runnerType": "claude", "modelId": "deepseek-flash", "routeId": "route-deepseek-compat", "routeRevision": str(ds_route.get("version", "1")), "originVendor": "deepseek", "modelFamily": "deepseek"}},
+            "host": {"bindingRef": "b-host"},
+            "council": {"seats": []},
+            "finalReview": {}
+        }
+        w = worker.Worker()
+        w.generation = 1
+        w.lease_token = "lease"
+        w.proxy = unittest.mock.MagicMock()
+        w.proxy.issue_token.return_value = "token"
+        w.model_config = cfg
+        wd = self.state_dir / "workdir-r3-repro-a"
+        (wd / "sota").mkdir(parents=True, exist_ok=True)
+        fixed_bal_file = wd / "sota" / "deepseek-balance.json"
+        # 预置旧的 ¥0 耗尽快照
+        stale_zero_payload = json.dumps({"status": "ok", "balance": {"is_available": False, "total_balance": 0.0}})
+        fixed_bal_file.write_text(stale_zero_payload)
+
+        # 真实讨论组脚本路径（若存在）
+        real_script = Path(__file__).resolve().parent.parent.parent / "AI-Discussion-Group" / "scripts" / "quota-preflight.sh"
+        if real_script.is_file():
+            preflight_home = real_script.parent.parent
+        else:
+            preflight_home = self.state_dir
+            fake_script = self.state_dir / "scripts" / "quota-preflight.sh"
+            fake_script.parent.mkdir(parents=True, exist_ok=True)
+            fake_script.write_text("#!/bin/bash\nexit 0\n")
+
+        # 模拟 fixed 文件写与删均发生 PermissionError，但临时快照文件正常写入
+        orig_safe_write = worker.safe_write
+        orig_safe_unlink = worker.safe_unlink
+
+        def hooked_safe_write(d, *rel, data=""):
+            if rel == ("sota", "deepseek-balance.json"):
+                raise PermissionError("fixed file locked")
+            return orig_safe_write(d, *rel, data=data)
+
+        def hooked_safe_unlink(d, *rel):
+            if rel == ("sota", "deepseek-balance.json"):
+                raise PermissionError("fixed file locked")
+            return orig_safe_unlink(d, *rel)
+
+        new_balance_data = {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "100.00"}]}
+
+        with patch.object(worker, "HOME", preflight_home), \
+             patch.object(worker, "load_route_secret", return_value="sk-test"), \
+             patch.object(worker, "fetch_deepseek_balance", return_value=(new_balance_data, None)), \
+             patch.object(worker, "safe_write", side_effect=hooked_safe_write), \
+             patch.object(worker, "safe_unlink", side_effect=hooked_safe_unlink):
+            w.run_preflight(wd, "draft")
+
+        # 1. 验证外层预检判定为 0 通过
+        self.assertEqual(w.preflight["code"], 0)
+        # 2. 验证 active_balance_file 存在，是指向临时快照而非固定文件，且内容是新 ¥100
+        self.assertIsNotNone(w.active_balance_file)
+        self.assertNotEqual(Path(w.active_balance_file), fixed_bal_file)
+        self.assertTrue(Path(w.active_balance_file).exists())
+        self.assertIn("100.00", Path(w.active_balance_file).read_text())
+        # 3. 固定文件仍是旧的 ¥0（因为写/删被拦截）
+        self.assertEqual(fixed_bal_file.read_text(), stale_zero_payload)
+
+        # 4. 运行 run_claude，验证宿主拿到的是 active_balance_file（新 ¥100），而非旧固定文件
+        captured_settings = {}
+        def fake_stage_settings(seats_file, extra_settings_env, api_key_helper=None):
+            captured_settings.update(extra_settings_env or {})
+            return "settings"
+
+        def fake_popen(cmd, *args, **kwargs):
+            p = unittest.mock.MagicMock()
+            p.communicate.return_value = (b"", b"")
+            p.returncode = 0
+            p.poll.return_value = 0
+            return p
+
+        active_snapshot_path = str(w.active_balance_file)
+        with patch("subprocess.Popen", side_effect=fake_popen), \
+             patch.object(worker, "build_prompt", return_value="prompt"), \
+             patch.object(worker, "stage_settings", side_effect=fake_stage_settings), \
+             patch.object(worker, "prune_logs"):
+            try:
+                w.run_claude(wd, "draft", 1)
+            except Exception:
+                pass
+
+        self.assertIn("DEEPSEEK_BALANCE_FILE", captured_settings)
+        self.assertEqual(captured_settings["DEEPSEEK_BALANCE_FILE"], active_snapshot_path)
+        # 5. 验证执行后临时快照已安全回收
+        self.assertFalse(Path(active_snapshot_path).exists())
+        self.assertIsNone(w.active_balance_file)
+
+        # 6. 若存在真实脚本，使用捕获到的新快照路径验证内层预检判定（应为 exit=0，不被旧 ¥0 阻断）
+        if real_script.is_file():
+            # 重新写入该临时快照测试内层脚本
+            temp_test_file = wd / "sota" / "test-inner.json"
+            temp_test_file.write_text(json.dumps({"status": "ok", "balance": new_balance_data}))
+            inner_env = os.environ.copy()
+            inner_env["DEEPSEEK_BALANCE_FILE"] = str(temp_test_file)
+            inner_env["QUOTA_CLAUDE_COMPAT_HOST"] = "1"
+            inner_env["QUOTA_STAGE_ONLY_COMPAT_CLAUDE"] = "1"
+            res = subprocess.run(["bash", str(real_script), "--providers", "claude"], env=inner_env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0)
+            self.assertIn("¥100.00", res.stdout)
+            temp_test_file.unlink(missing_ok=True)
+
+    def test_r3_regression_snapshot_write_failure_falls_back_without_injecting_stale_fixed_file(self):
+        """R3 复现 B: 临时快照写失败 + 旧固定文件删失败时，降为未知且宿主绝不注入旧固定文件"""
+        ds_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-deepseek-compat"))
+        cfg = {
+            "protocol": 2, "routes": [ds_route],
+            "bindings": {"b-host": {"runnerType": "claude", "modelId": "deepseek-flash", "routeId": "route-deepseek-compat", "routeRevision": str(ds_route.get("version", "1")), "originVendor": "deepseek", "modelFamily": "deepseek"}},
+            "host": {"bindingRef": "b-host"},
+            "council": {"seats": []},
+            "finalReview": {}
+        }
+        w = worker.Worker()
+        w.generation = 1
+        w.lease_token = "lease"
+        w.proxy = unittest.mock.MagicMock()
+        w.proxy.issue_token.return_value = "token"
+        w.model_config = cfg
+        wd = self.state_dir / "workdir-r3-repro-b"
+        (wd / "sota").mkdir(parents=True, exist_ok=True)
+        fixed_bal_file = wd / "sota" / "deepseek-balance.json"
+        # 预置旧的 ¥0 耗尽快照
+        stale_zero_payload = json.dumps({"status": "ok", "balance": {"is_available": False, "total_balance": 0.0}})
+        fixed_bal_file.write_text(stale_zero_payload)
+
+        real_script = Path(__file__).resolve().parent.parent.parent / "AI-Discussion-Group" / "scripts" / "quota-preflight.sh"
+        if real_script.is_file():
+            preflight_home = real_script.parent.parent
+        else:
+            preflight_home = self.state_dir
+            fake_script = self.state_dir / "scripts" / "quota-preflight.sh"
+            fake_script.parent.mkdir(parents=True, exist_ok=True)
+            fake_script.write_text("#!/bin/bash\nexit 1\n")
+
+        with patch.object(worker, "HOME", preflight_home), \
+             patch.object(worker, "load_route_secret", return_value="sk-test"), \
+             patch.object(worker, "fetch_deepseek_balance", return_value=({"is_available": True}, None)), \
+             patch.object(worker, "safe_write", side_effect=OSError("write failed")), \
+             patch.object(worker, "safe_unlink", side_effect=OSError("unlink failed")):
+            w.run_preflight(wd, "draft")
+
+        # 1. 外层预检降为 1（额度未知），且在无人值守下放行
+        self.assertEqual(w.preflight["code"], 1)
+        # 2. 验证 active_balance_file 为 None
+        self.assertIsNone(w.active_balance_file)
+        # 3. 磁盘上旧固定文件仍存在
+        self.assertTrue(fixed_bal_file.exists())
+
+        # 4. 运行 run_claude，验证 extra_settings_env 绝不注入 DEEPSEEK_BALANCE_FILE
+        captured_settings = {}
+        def fake_stage_settings(seats_file, extra_settings_env, api_key_helper=None):
+            captured_settings.update(extra_settings_env or {})
+            return "settings"
+
+        def fake_popen(cmd, *args, **kwargs):
+            p = unittest.mock.MagicMock()
+            p.communicate.return_value = (b"", b"")
+            p.returncode = 0
+            p.poll.return_value = 0
+            return p
+
+        with patch("subprocess.Popen", side_effect=fake_popen), \
+             patch.object(worker, "build_prompt", return_value="prompt"), \
+             patch.object(worker, "stage_settings", side_effect=fake_stage_settings), \
+             patch.object(worker, "prune_logs"):
+            try:
+                w.run_claude(wd, "draft", 1)
+            except Exception:
+                pass
+
+        self.assertNotIn("DEEPSEEK_BALANCE_FILE", captured_settings)
+
+        # 5. 若存在真实脚本，验证内层不传 DEEPSEEK_BALANCE_FILE 时退出码为 1（额度未知），绝不触发 exit=2
+        if real_script.is_file():
+            inner_env = os.environ.copy()
+            inner_env.pop("DEEPSEEK_BALANCE_FILE", None)
+            inner_env.pop("QUOTA_DEEPSEEK_BALANCE_FILE", None)
+            inner_env["QUOTA_CLAUDE_COMPAT_HOST"] = "1"
+            inner_env["QUOTA_STAGE_ONLY_COMPAT_CLAUDE"] = "1"
+            res = subprocess.run(["bash", str(real_script), "--providers", "claude"], env=inner_env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("额度未知", res.stdout)
 
     def test_r1_reverse_and_forward_mixed_mode_stage_flags_and_extra_models(self):
         """R1: 阶段调用的 Claude 席位范围及 extra_claude_models 过滤"""
