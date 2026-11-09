@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 import signal
+import shlex
 import socket
 import subprocess
 from unittest.mock import patch
@@ -238,7 +239,7 @@ class PromptsAndParsing(unittest.TestCase):
                 self.assertLess(prompt.index("正式 Council 派发前先完成资料核验"), prompt.index("正式运行："))
                 self.assertIn("WebFetch", prompt, "搜索之后必须打开原文，摘要不是一手核验")
                 self.assertIn("不发起 Council，不写 done", prompt)
-                self.assertIn("--context-file debates/007-sota-x/sota/research.md", prompt,
+                self.assertIn("--context-file debates/007-sota-x/sota/r1-evidence.md", prompt,
                               "兼容席位隔离后读不到宿主文件，必须内联证据")
                 self.assertIn("原文具体位置", prompt)
                 self.assertIn("支持范围或缺口", prompt)
@@ -456,9 +457,9 @@ class PromptsAndParsing(unittest.TestCase):
                 p = worker.build_prompt(wd, stage, topic)
                 self.assertIn("引用格式", p)
                 self.assertIn("只含 ASCII 字符", p)
-                self.assertIn("debates/007-sota-x/report/report-v1.6-r2.md:12", p)
+                self.assertIn(f"debates/007-sota-x/sota/{stage}-body.md:12", p)
                 self.assertIn("/tmp", p)
-                self.assertIn("逐字节相同的副本", p)
+                self.assertIn("不能要求隔离席位另读原稿", p)
             for stage in ("draft", "rev2", "final"):
                 self.assertNotIn("引用格式（", worker.build_prompt(wd, stage, topic))
 
@@ -483,13 +484,148 @@ class PromptsAndParsing(unittest.TestCase):
 
     def test_quota_error_detection(self):
         for s in ("Claude AI usage limit reached|1790000000", "You've hit your limit · resets 3pm",
-                  "Individual quota reached", "QUOTA_EXHAUSTED", "You've hit your usage limit"):
+                  "Individual quota reached", "QUOTA_EXHAUSTED", "You've hit your usage limit",
+                  'API Error: 402 Insufficient Balance [claude-code:unrecognized_model] {"model":"deepseek-flash"}',
+                  "insufficient_quota", "Your credit balance is too low"):
             self.assertTrue(worker.looks_like_quota_error(s), s)
-        for s in ("council 完成", "额度检查通过", "Error: ENOENT"):
+        for s in ("council 完成", "额度检查通过", "Error: ENOENT", "401 Authentication Fails",
+                  "403 Forbidden", "404 model not found", "422 Invalid Parameters"):
             self.assertFalse(worker.looks_like_quota_error(s), s)
 
 
+class CouncilContextDelivery(unittest.TestCase):
+    def test_oversize_live_shape_is_rejected_before_launch_and_compact_sources_survive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 本次线上失败的输入体量；不使用生产正文。
+            (root / "report.md").write_text("文" * 42033, encoding="utf-8")
+            (root / "research.md").write_text("证" * 12848 + "X", encoding="utf-8")
+            command = "scripts/council-run.sh --collect --context-file report.md --context-file research.md review"
+            payload = {"tool_name": "Bash", "cwd": tmp, "tool_input": {"command": command}}
+            decision = worker.guard_bash_input(payload)["hookSpecificOutput"]
+            self.assertEqual(decision["permissionDecision"], "deny")
+            self.assertIn("尚未启动席位", decision["permissionDecisionReason"])
+            self.assertEqual((root / "report.md").stat().st_size, 126099, "原稿不能被截尾覆盖")
+            self.assertEqual((root / "research.md").stat().st_size, 38545)
+            (root / "body.md").write_text("文" * 6000 + "\nBODY_END\n", encoding="utf-8")
+            (root / "evidence.md").write_text("证" * 2500 + "\nR32 https://example.org/primary#section 未核实，不能证明生产采用\n", encoding="utf-8")
+            (root / "brief.md").write_text("逐项核对正文、来源限制和异议。VERDICT: APPROVE|REVISE\n", encoding="utf-8")
+            compact = "scripts/council-run.sh --collect --context-file body.md --context-file evidence.md --context-file brief.md review"
+            payload["tool_input"]["command"] = compact
+            decision = worker.guard_bash_input(payload)["hookSpecificOutput"]
+            self.assertNotIn("permissionDecision", decision)
+            self.assertIn(compact, decision["updatedInput"]["command"])
+            self.assertTrue((root / "body.md").read_text().endswith("BODY_END\n"))
+            self.assertIn("不能证明生产采用", (root / "evidence.md").read_text())
+            # 线上采用过的 cd && 写法也不能跳过体量检查。
+            self.assertIsNotNone(worker.council_context_problem("cd . && " + command, tmp))
+            self.assertIsNotNone(worker.council_context_problem(command + " '多行\n审查任务'", tmp))
+
+    def test_utf8_combined_budget_and_check_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = "scripts/council-run.sh --context-file a.md --context-file b.md review"
+            remaining = worker.COUNCIL_CONTEXT_BYTES - len(command.encode())
+            (root / "a.md").write_bytes(b"A" * (remaining // 2))
+            (root / "b.md").write_bytes(b"B" * (remaining - remaining // 2))
+            self.assertIsNone(worker.council_context_problem(command, tmp))
+            with (root / "b.md").open("ab") as f:
+                f.write("文".encode())
+            self.assertIsNotNone(worker.council_context_problem(command, tmp))
+            self.assertIsNone(worker.council_context_problem(command + " --check", tmp))
+            self.assertIsNone(worker.council_context_problem("echo " + shlex.quote(command), tmp))
+
+    def test_all_council_rounds_require_bounded_materials_and_plain_text(self):
+        wd = worker.HOME / "debates/007-sota-x"
+        for stage in ("r1", "r2", "r3", "r4"):
+            prompt = worker.build_prompt(wd, stage)
+            self.assertIn("32 KiB", prompt)
+            self.assertIn("截尾", prompt)
+            self.assertIn("不输出 DSML", prompt)
+            self.assertIn("完整原稿", prompt)
+
+
 class LifecycleRegression(unittest.TestCase):
+    def test_authentication_failure_still_exhausts_normal_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp) / "private"):
+            topic = {"id": 13, "publicId": "auth-failure", "title": "测试", "body": "正文"}
+            wd = worker.ensure_workdir(topic)
+            w = worker.Worker()
+            w.topic = topic
+            with patch.object(w, "run_preflight"), patch.object(w, "report"), \
+                    patch.object(w, "sleep_until") as sleep, patch.object(worker, "MAX_ATTEMPTS", 2), \
+                    patch.object(w, "run_claude", return_value=(1, {}, "401 Authentication Fails")) as run:
+                with self.assertRaisesRegex(RuntimeError, "连续 2 次未完成"):
+                    w.run_stage(wd, "r3")
+            self.assertEqual(run.call_count, 2)
+            sleep.assert_not_called()
+
+    def test_balance_wait_remains_cancellable(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp) / "private"):
+            topic = {"id": 13, "publicId": "cancel-balance", "title": "测试", "body": "正文"}
+            wd = worker.ensure_workdir(topic)
+            w = worker.Worker()
+            w.topic = topic
+            def run_claude(*args):
+                w.cancel.set()
+                return 1, {}, "API Error: 402 Insufficient Balance"
+            with patch.object(w, "run_preflight"), patch.object(w, "report"), \
+                    patch.object(w, "run_claude", side_effect=run_claude):
+                with self.assertRaises(worker.Cancelled):
+                    w.run_stage(wd, "r3")
+
+    def test_r3_balance_waits_past_six_rechecks_and_preserves_completed_rounds(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp) / "private"):
+            topic = {"id": 13, "publicId": "quota-resume", "title": "补研", "body": "说明"}
+            wd = worker.ensure_workdir(topic)
+            historical = {}
+            for stage in ("r1", "draft", "r2", "rev2"):
+                p = wd / "sota/stages" / (stage + ".json")
+                p.write_text(json.dumps({"status": "done", "need_next_round": True}))
+                historical[p] = p.read_bytes()
+            worker.save_review_quorum(topic, {"r2": True})
+            worker.save_invalid_stages(topic, worker.stages_from("r3"))
+            w = worker.Worker()
+            stages, attempts, waits, reports = [], [], [], []
+            original_run_stage = w.run_stage
+
+            def run_stage(path, stage):
+                stages.append(stage)
+                if stage == "rev3":
+                    raise worker.Cancelled()  # 本测试只跑到 r3 被正确采用。
+                return original_run_stage(path, stage)
+
+            def run_claude(path, stage, attempt):
+                self.assertEqual(stage, "r3")
+                attempts.append(attempt)
+                if len(attempts) == 1:
+                    return 1, {}, "席位交付不完整"  # 已占用一次普通失败重试。
+                if len(attempts) <= 9:
+                    return 1, {"is_error": True}, "API Error: 402 Insufficient Balance"
+                write_review(path, stage)
+                (path / "sota/stages/r3.json").write_text('{"status":"done","blocking":[]}')
+                return 0, {}, ""
+
+            def sleep_until(until):
+                waits.append(w.state)
+                self.assertTrue(all(p.read_bytes() == data for p, data in historical.items()))
+
+            with patch.object(w, "run_stage", side_effect=run_stage), patch.object(w, "run_claude", side_effect=run_claude), \
+                    patch.object(w, "run_preflight") as preflight, patch.object(w, "sleep_until", side_effect=sleep_until), \
+                    patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))), \
+                    patch.object(worker, "api_retry") as api:
+                w.run_topic(topic)
+            self.assertEqual(stages, ["r3", "rev3"])
+            self.assertEqual(attempts, [1] + [2] * 9, "余额等待不占用普通失败次数")
+            self.assertEqual(waits, ["waiting"] * 8)
+            self.assertEqual(preflight.call_count, 10, "每次恢复都重新查额度")
+            self.assertTrue(worker.stage_done(wd, "r3", worker.load_invalid_stages(topic)))
+            self.assertFalse(any(c.args[1].endswith("/fail") for c in api.call_args_list))
+            self.assertTrue(all(k["stage"] == "r3" for a, k in reports if a[0] == "wait"))
+
     def test_recycled_id_uses_new_directory_and_does_not_upload_old_result(self):
         with tempfile.TemporaryDirectory(prefix="worker-identity-") as tmp, patch.object(worker, "HOME", Path(tmp)):
             old = {"id": 7, "publicId": "old-public", "title": "旧议题", "body": "旧正文"}

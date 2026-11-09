@@ -398,7 +398,66 @@ test('validation 白名单绑定实际配置、身份与有效期 (P1 Comment 7)
   } finally { db.close(); }
 });
 
-test('validation 封闭验收零外部通知副作用且恢复 normal 后仍持久隔离 (P1 Comment 7, 8)', async () => {
+test('验收任务真实失败通知管理员，普通等待和完成保持静默', async () => {
+  for (const restoreNormal of [false, true]) {
+    const db = openDb(':memory:');
+    const mails = [], pushes = [];
+    const app = buildApp({ db,
+      config: { adminUser: 'admin', adminPassword: 'test-password', sessionSecret: 'secret', secureCookies: false,
+        dbPath: ':memory:', workerToken: 'worker-test', publicUrl: 'https://reports.test', brandName: 'AI-SOTA' },
+      mailer: { send: async (m) => { mails.push(m); } },
+      pusher: { send: async (m) => { pushes.push(m); } },
+    });
+    await app.ready();
+    try {
+      db.setMeta('admin_notify', JSON.stringify({ push: { enabled: true, channel: 'wechat' },
+        mail: { enabled: true, to: 'admin@example.com' } }));
+      const models = createDiscussionModels(db, { audit: () => {} });
+      const topics = createTopicStore(db, { audit: () => {}, discussionModels: models });
+      db.run(`INSERT INTO topics(id, public_id, title, body, email, status, access_hash, queued_at, created_at, updated_at)
+        VALUES(1, 'validation-failure', '补研验收', '正文', 'submitter@example.com', 'queued', 'hash',
+        '2026-11-09', '2026-11-09', '2026-11-09')`);
+      topics.setMaintenanceGate({ mode: 'validation', validationRunId: 'failure-test', allowlist: [{
+        topicId: 1, publicId: 'validation-failure', configDigest: computeConfigDigest(models.active()),
+        expiresAt: new Date(Date.now() + 3600000).toISOString(),
+      }] }, 'test');
+      const headers = { authorization: 'Bearer worker-test' };
+      const claim = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers,
+        payload: { modelConfigProtocol: 2 } })).json();
+      assert.equal(claim.validation, true);
+      if (restoreNormal) {
+        // 已登记的验收身份在 normal 下仍存在；保持租约代际以便覆盖回调分支。
+        db.setMeta('discussion_maintenance_mode', 'normal');
+        db.setMeta('discussion_maintenance_gate', JSON.stringify({ mode: 'normal',
+          maintenanceGeneration: claim.maintenanceGeneration, allowlist: [] }));
+      }
+      const lease = { generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken };
+      const wait = await app.inject({ method: 'POST', url: '/internal/worker/topics/1/report', headers,
+        payload: { ...lease, kind: 'wait', stage: 'r3', message: '余额不足，等待恢复' } });
+      assert.equal(wait.statusCode, 200);
+      assert.equal(mails.length + pushes.length, 0, '领取和等待不发通知');
+      const fail = (payload) => app.inject({ method: 'POST', url: '/internal/worker/topics/1/fail', headers,
+        payload: { ...lease, message: '席位交付不完整', ...payload } });
+      assert.equal((await fail({ leaseToken: 'wrong' })).statusCode, 409);
+      assert.equal(mails.length + pushes.length, 0, '无效回调不得触发告警');
+      assert.equal((await fail({})).statusCode, 200);
+      await new Promise((ok) => setImmediate(ok));
+      assert.equal(db.get('SELECT status FROM topics WHERE id=1').status, 'failed');
+      assert.equal(mails.length, 1);
+      assert.equal(mails[0].to, 'admin@example.com');
+      assert.match(mails[0].subject, /中断/);
+      assert.equal(pushes.length, 1);
+      assert.equal(pushes[0].channel, 'wechat');
+      assert.equal((await fail({})).statusCode, 409);
+      await new Promise((ok) => setImmediate(ok));
+      assert.equal(mails.length, 1, '重复失败回调不重复告警');
+      assert.equal(pushes.length, 1);
+      assert.equal(db.get('SELECT COUNT(*) AS n FROM reports').n, 0, '失败不得发布报告');
+    } finally { await app.close(); db.close(); }
+  }
+});
+
+test('validation 普通通知静默且恢复 normal 后仍持久隔离 (P1 Comment 7, 8)', async () => {
   const db = openDb(':memory:');
   const sentMails = [];
   const fakeMailer = {
