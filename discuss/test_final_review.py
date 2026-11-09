@@ -330,12 +330,16 @@ class TopicRun(unittest.TestCase):
 
     def test_quota_exhaustion_waits_and_rereviews(self):
         w = worker.Worker()
+        waits = []
         def sleep_until(until):
-            os.environ["FAKE_REVIEW_MODE"] = "approve"  # 额度恢复
+            waits.append(w.state)
+            if len(waits) == 8:
+                os.environ["FAKE_REVIEW_MODE"] = "approve"  # 多于六次等待后额度才恢复。
         with patch.object(w, "sleep_until", side_effect=sleep_until), patch.object(w, "run_preflight") as preflight:
             calls = self.run_topic({"FAKE_REVIEW_MODE": "quota"}, w=w)
         self.assertTrue(self.completed(calls))
-        self.assertEqual([r["exit_code"] for r in self.private_reviews()], [6, 0])
+        self.assertEqual([r["exit_code"] for r in self.private_reviews()], [6] * 8 + [0])
+        self.assertEqual(waits, ["waiting"] * 8)
         self.assertTrue(self.private_reviews()[0]["quota_exhausted"])
         self.assertIn("final", [c.args[1] for c in preflight.call_args_list], "额度恢复后重新检查额度")
 

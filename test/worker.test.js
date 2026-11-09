@@ -400,7 +400,7 @@ exit 0
   assert.equal(waits[0].message, '额度检查未完成，稍后重新检查。', '预检未完成时等待，不按“有风险”继续');
   assert.ok(s.db.get("SELECT 1 AS x FROM topic_events WHERE topic_id = :id AND internal = 1 AND message LIKE '讨论组额度检查未完成：总预算耗尽%'", { id: s.topicId }));
   // 入口额度不足：等待后重做第 1 轮研讨，不计入失败次数
-  assert.ok(waits.some((e) => /模型额度耗尽，阶段中断/.test(e.message) && e.stage === 'r1'), waits.map((e) => e.message).join('\n'));
+  assert.ok(waits.some((e) => /模型额度或余额不足，等待恢复/.test(e.message) && e.stage === 'r1'), waits.map((e) => e.message).join('\n'));
   assert.equal(readFileSync(s.log, 'utf8').trim().split('\n').filter((x) => x === 'r1').length, 2);
   // 机器可读判定写入讨论目录；讨论组项目版本写入后台动态并随心跳上报
   assert.ok(existsSync(join(s.discussHome, done.workdir, 'sota', 'preflight.json')));

@@ -88,7 +88,8 @@ export function createTopicRoutes(d) {
   // 待审批、讨论完成或中断时通知管理员，复用“设置”页的 PushPlus 与邮件渠道；
   // 失败只记日志与议题内部动态，不影响状态处理。
   function notifyAdmin(t, notice = pendingApprovalPush) {
-    if (topics.isValidationTopic(t.id, t.public_id)) return Promise.resolve();
+    // 验收仍静默普通通知，但真实失败必须让管理员获知。
+    if (t.status !== 'failed' && topics.isValidationTopic(t.id, t.public_id)) return Promise.resolve();
     const s = notifySettings();
     const msg = notice({ topic: t, adminUrl: mailUrl(`/admin/topics/${t.id}`) });
     const jobs = [];
@@ -710,9 +711,7 @@ export function createTopicRoutes(d) {
         const t = topics.fail(req.params.id, String((req.body || {}).message || '').slice(0, 2000), {
           generation: b.generation, leaseToken: b.leaseToken,
         });
-        if (!t.validation && !topics.isValidationTopic(t.id, t.public_id) && topics.getMaintenanceGate().mode !== 'validation') {
-          notifyAdmin(t, topicResultNotice);
-        }
+        notifyAdmin(t, topicResultNotice);
         return { ok: true, status: t.status };
       });
     });
