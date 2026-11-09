@@ -25,6 +25,14 @@ if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", job["endpoint"]):
 env = {"HOME": os.environ["HOME"], "PATH": os.environ["PATH"],
        "ANTHROPIC_BASE_URL": job["endpoint"], "ANTHROPIC_API_KEY": job["token"],
        "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+# 只接收调度器按已登记路由选择的数字预算，不恢复宿主环境继承。
+for key, bounds in {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": (100000, 1000000),
+                    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": (1024, 128000)}.items():
+    value = (job.get("runtimeEnv") or {}).get(key)
+    if value is not None:
+        if not isinstance(value, str) or not value.isascii() or not value.isdecimal() or not bounds[0] <= int(value) <= bounds[1]:
+            sys.exit(125)
+        env[key] = value
 cli = os.path.join(env["HOME"], ".local", "bin", "claude")
 args = [cli, "--safe-mode", "--print", "--output-format", "json", "--no-session-persistence",
         "--setting-sources", "", "--tools", "", "--model", job["model"]]

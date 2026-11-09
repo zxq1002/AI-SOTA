@@ -437,7 +437,7 @@ class CouncilDispatchResponseTests(unittest.TestCase):
     setUp = LoopbackProxyTests.setUp
     tearDown = LoopbackProxyTests.tearDown
 
-    def run_dispatch(self, responses, *, after_cli=None):
+    def run_dispatch(self, responses, *, after_cli=None, cli_result=None, cli_code=0):
         pending = list(responses)
 
         class Upstream(http.server.BaseHTTPRequestHandler):
@@ -464,11 +464,12 @@ class CouncilDispatchResponseTests(unittest.TestCase):
         row = {"id": "verifier", "model": "seat-model", "routeId": "route-test", "routeRevision": "1",
                "responsibility": "核验"}
         w = SimpleNamespace(topic={"publicId": "topic"}, generation=1, lease_token="lease", model_config={},
-                            proxy=self.proxy, cancel=threading.Event(), get_route_by_id=lambda _: route)
+                            proxy=self.proxy, cancel=threading.Event(), get_route_by_id=lambda _: route, report=Mock())
         with patch.object(worker, "configured_seats", return_value={"seats": [row]}), \
              patch.object(worker, "compatible_council_seats", return_value=["verifier"]):
             control = worker.CouncilDispatch(w, self.state_dir, "r3", 1)
         control.project_env = {}
+        self.control = control
 
         def cli(cmd, *, input_text, **_):
             job = json.loads(input_text)
@@ -483,12 +484,12 @@ class CouncilDispatchResponseTests(unittest.TestCase):
                     exc.close()
             if after_cli:
                 after_cli(w, job["token"])
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "result", "is_error": False,
-                                                                  "result": "VERDICT: APPROVE"}), "")
+            return subprocess.CompletedProcess(cmd, cli_code, json.dumps(cli_result if cli_result is not None else
+                {"type": "result", "is_error": False, "result": "VERDICT: APPROVE"}), "")
 
         with patch.object(worker, "seat_isolation_available", return_value=True), \
              patch.object(worker, "load_route_secret", return_value="test-secret"), \
-             patch.object(worker, "run_agent", side_effect=cli):
+             patch.object(worker, "run_agent", side_effect=cli), patch.object(worker, "STATE_DIR", self.state_dir):
             output = control.dispatch({"seat": "verifier", "phase": "independent-advice", "prompt": "核验"})
         self.assertEqual(output, b"VERDICT: APPROVE\n")
         self.assertFalse(self.proxy.tokens, "调用结束后必须撤销短效凭据")
@@ -527,6 +528,69 @@ class CouncilDispatchResponseTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "租约已失效"):
                     self.run_dispatch([(200, "actual-model")], after_cli=invalidate)
                 self.assertFalse(self.proxy.tokens)
+
+    def test_output_exhaustion_has_redacted_diagnostic_and_never_becomes_a_vote(self):
+        result = {"type": "result", "is_error": True, "result": "PRIVATE-PROMPT secret-token",
+                  "errors": ["Claude's response exceeded the 32000 output token maximum. PRIVATE-KEY"],
+                  "usage": {"input_tokens": 20222, "output_tokens": 128000,
+                            "output_tokens_details": {"thinking_tokens": 127000}}}
+        with self.assertRaisesRegex(worker.CouncilSeatCLIError, "输出预算耗尽.*exit=1.*128000") as error:
+            self.run_dispatch([(200, "actual-model")] * 4, cli_result=result, cli_code=1)
+        saved = list((self.state_dir / "council-cli").rglob("*.json"))
+        self.assertEqual(len(saved), 1)
+        text = saved[0].read_text()
+        diagnostic = json.loads(text)
+        self.assertEqual(diagnostic["category"], "output_budget_exhausted")
+        self.assertEqual(diagnostic["thinking_tokens"], 127000)
+        self.assertEqual(saved[0].stat().st_mode & 0o777, 0o600)
+        for private in ("PRIVATE-PROMPT", "secret-token", "PRIVATE-KEY"):
+            self.assertNotIn(private, text + str(error.exception))
+        self.assertFalse(self.control.artifacts)
+        self.assertFalse(self.proxy.tokens)
+        self.assertIn("输出预算耗尽", self.control.worker.report.call_args.args[1])
+        self.assertTrue(self.control.worker.report.call_args.kwargs["internal"])
+
+    def test_zero_exit_with_error_flag_is_still_rejected(self):
+        with self.assertRaisesRegex(worker.CouncilSeatCLIError, "category=cli_error.*exit=0"):
+            self.run_dispatch([(200, "actual-model")], cli_result={
+                "type": "result", "is_error": True, "result": "VERDICT: APPROVE", "usage": {"output_tokens": 20}})
+        self.assertFalse(self.control.artifacts)
+        self.assertFalse(self.proxy.tokens)
+
+
+class ClaudeRuntimeTests(unittest.TestCase):
+    def test_profile_uses_registered_origin_and_actual_model_without_mutating_snapshot(self):
+        route = {"originVendor": "deepseek", "models": {"claude-seat": {"upstreamModel": "deepseek-flash"}}}
+        before = copy.deepcopy(route)
+        model, env = worker.claude_route_runtime(route, "claude-seat")
+        self.assertEqual(model, "claude-seat[1m]")
+        self.assertEqual(env, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "786432", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000"})
+        self.assertEqual(route, before)
+        for other in (None, {"originVendor": "anthropic"}, {"originVendor": "other", "models": route["models"]}):
+            self.assertEqual(worker.claude_route_runtime(other, "claude-seat"), ("claude-seat", {}))
+
+    def test_launcher_accepts_only_bounded_runtime_values_and_keeps_model_identity(self):
+        launcher = (Path(__file__).resolve().parents[1] / "deploy/agent-launch.sh").read_text()
+        script = launcher.split("exec /usr/bin/setpriv --no-new-privs /usr/bin/python3 -c '\n", 1)[1].split("\n'\nfi", 1)[0]
+        wrapper = 'import os,json\nos.execve=lambda cli,args,env: print(json.dumps({"args":args,"env":env}))\n' + script
+        job = {"endpoint": "http://127.0.0.1:1234", "token": "synthetic", "model": "deepseek-flash[1m]",
+               "effort": "high", "prompt": "synthetic", "runtimeEnv": {
+                   "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "786432", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000",
+                   "ANTHROPIC_API_KEY": "HOST-KEY", "EVIL_EXTRA": "not-inherited"}}
+        def run():
+            return subprocess.run([sys.executable, "-c", wrapper], input=json.dumps(job), capture_output=True,
+                                  text=True, env={"HOME": tempfile.gettempdir(), "PATH": os.environ["PATH"]})
+        proc = run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        output = json.loads(proc.stdout)
+        self.assertEqual(output["env"]["ANTHROPIC_API_KEY"], "synthetic")
+        self.assertNotIn("EVIL_EXTRA", output["env"])
+        self.assertEqual(output["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "128000")
+        self.assertIn("deepseek-flash[1m]", output["args"])
+        self.assertEqual(output["args"][-2:], ["--effort", "high"])
+        for invalid in ("128001", "0", "$(env)", "１２８０００", 128000):
+            job["runtimeEnv"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = invalid
+            self.assertEqual(run().returncode, 125)
 
 
 class CouncilResumeTests(unittest.TestCase):

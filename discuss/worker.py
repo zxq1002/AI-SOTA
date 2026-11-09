@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.7"
+VERSION = "1.7.8"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -273,6 +273,50 @@ def compatible_council_seats(config):
             and binding["routeId"] not in ("native", "route-anthropic-native")]
 
 
+def claude_route_runtime(route, model):
+    """只调整已核实的 DeepSeek 模型运行预算，不改冻结模型或真实票源。"""
+    mapped = ((route or {}).get("models") or {}).get(model) or ((route or {}).get("models") or {}).get("*") or {}
+    vendor = mapped.get("originVendor") or (route or {}).get("originVendor")
+    upstream = mapped.get("upstreamModel") or model
+    if upstream == "*":
+        upstream = model
+    if vendor == "deepseek" and upstream in ("deepseek-flash", "deepseek-v4-pro"):
+        # DeepSeek 官方 Claude Code 接入：1M 标记与 786432 自动压缩窗口。
+        # 输出预算与上下文是两回事；128000 是 CLI 对未知模型支持的上限。
+        # https://api-docs.deepseek.com/zh-cn/quick_start/agent_integrations/claude_code/
+        return model.removesuffix("[1m]") + "[1m]", {
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "786432",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000",
+        }
+    return model, {}
+
+
+class CouncilSeatCLIError(RuntimeError):
+    """只包含固定错误类别和数字的席位失败说明，可安全返回宿主。"""
+
+
+def council_cli_diagnostic(proc, result, category=None):
+    """原始 CLI 文本仅用于分类，不保存提示词、正文、密钥或原始错误。"""
+    obj = result if isinstance(result, dict) else {}
+    usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+    details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
+    if category is None:
+        text = json.dumps([obj.get("errors"), obj.get("result"), proc.stderr], ensure_ascii=False)
+        if re.search(r"max_output_tokens|output token (?:maximum|limit)|输出预算耗尽", text, re.I):
+            category = "output_budget_exhausted"
+        else:
+            category = next((name for name in ("authentication_failed", "authentication_error", "billing_error",
+                "rate_limit", "invalid_request", "model_not_found", "server_error", "max_turns") if name in text), "cli_error")
+    return {"category": category, "exit_code": proc.returncode,
+            "result_type": "result" if obj.get("type") == "result" else "invalid",
+            "is_error": obj.get("is_error") if type(obj.get("is_error")) is bool else None,
+            "output_tokens": _nonneg_int(usage.get("output_tokens")),
+            "thinking_tokens": _nonneg_int(details.get("thinking_tokens")),
+            "input_tokens": _nonneg_int(usage.get("input_tokens")),
+            "stdout_bytes": len((proc.stdout or "").encode("utf-8")),
+            "stderr_bytes": len((proc.stderr or "").encode("utf-8"))}
+
+
 class LoopbackProxy:
     """受控回环代理：在 127.0.0.1 动态端口监听，管理短效凭据生命周期，转发至登记的 HTTPS 端点，记录私有账本。"""
 
@@ -350,7 +394,7 @@ class LoopbackProxy:
                         payload = callback(path.rsplit("/", 1)[1], data)
                     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
                         log(f"拒绝可信 Council 调用：{type(exc).__name__} {exc}")
-                        self._send_error_json(409, "dispatch_error", "Council controller rejected the request")
+                        self._send_error_json(409, "dispatch_error", str(exc) if isinstance(exc, CouncilSeatCLIError) else "Council controller rejected the request")
                         return
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(payload)))
@@ -3668,14 +3712,22 @@ class CouncilDispatch:
                                   stage_to_round(self.stage), sid, row["model"], route, ttl=timeout + 60, call_id=call_id, request_timeout=timeout)
         try:
             # 宿主只提供文本，命令、模型、路由和身份均来自冻结计划。
-            job = {"endpoint": proxy.base_url, "token": token, "model": row["model"], "effort": row.get("effort"),
+            cli_model, runtime_env = claude_route_runtime(route, row["model"])
+            job = {"endpoint": proxy.base_url, "token": token, "model": cli_model, "effort": row.get("effort"),
+                   "runtimeEnv": runtime_env,
                    "prompt": row["responsibility"] + "\n\n" + prompt}
-            proc = run_agent(["--trusted-council-seat"], timeout=timeout, cwd="/", user=SEAT_USER,
-                             input_text=json.dumps(job, ensure_ascii=False),
-                             cancelled=lambda: self.closed or self.worker.cancel.is_set())
+            try:
+                proc = run_agent(["--trusted-council-seat"], timeout=timeout, cwd="/", user=SEAT_USER,
+                                 input_text=json.dumps(job, ensure_ascii=False),
+                                 cancelled=lambda: self.closed or self.worker.cancel.is_set())
+            except subprocess.TimeoutExpired:
+                self.cli_failure(call_id, sid, phase, subprocess.CompletedProcess([], None, "", ""), None, "timeout")
             if len(proc.stdout.encode("utf-8")) > READ_LIMIT:
-                raise RuntimeError("独立席位 CLI 未成功返回")
-            result = json.loads(proc.stdout)
+                self.cli_failure(call_id, sid, phase, proc, None, "stdout_overflow")
+            try:
+                result = json.loads(proc.stdout)
+            except ValueError:
+                self.cli_failure(call_id, sid, phase, proc, None, "invalid_json")
             if isinstance(result, dict):
                 usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
                 cache = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
@@ -3696,7 +3748,7 @@ class CouncilDispatch:
                 })
             body = result.get("result") if isinstance(result, dict) else None
             if proc.returncode or not isinstance(result, dict) or result.get("type") != "result" or result.get("is_error") is not False or not isinstance(body, str) or not body.strip():
-                raise RuntimeError("独立席位返回无效")
+                self.cli_failure(call_id, sid, phase, proc, result)
             # 单次 CLI 可以续写或重试；等待所有已发起的模型请求入账，再逐条核验。
             for _ in range(100):
                 with proxy.lock:
@@ -3727,6 +3779,21 @@ class CouncilDispatch:
         finally:
             with proxy.lock:
                 proxy.tokens.pop(token, None)
+
+    def cli_failure(self, call_id, seat, phase, proc, result, category=None):
+        diagnostic = council_cli_diagnostic(proc, result, category)
+        folder = STATE_DIR / "council-cli" / self.run_id
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = folder / (call_id + ".json")
+        _write_private_json(path, {"at": now_iso(), "topicPublicId": self.topic, "stage": self.stage,
+                                  "attempt": self.attempt, "seat": seat, "phase": phase, **diagnostic})
+        path.chmod(0o600)
+        reason = "输出预算耗尽" if diagnostic["category"] == "output_budget_exhausted" else "独立席位返回无效"
+        message = (f"{reason}：{seat}/{phase}，category={diagnostic['category']}，"
+                   f"exit={diagnostic['exit_code']}，output_tokens={diagnostic['output_tokens']}")
+        # 插件的 HTTPError 只展示状态码；后台另记安全摘要，避免真正原因再次被 409 掩盖。
+        self.worker.report("info", message, stage=self.stage, internal=True)
+        raise CouncilSeatCLIError(message)
 
     def verify(self, payload, archive_parts):
         raw_summary = payload.get("summary")
@@ -4929,6 +4996,8 @@ class Worker:
         host_token = None
         host_key_file = None
         host_route = self.get_host_route()
+        cli_host_model, host_runtime_env = claude_route_runtime(host_route, host_model)
+        extra_settings_env.update(host_runtime_env)
         if host_route:
             topic = self.topic or {}
             host_token = self.proxy.issue_token(
@@ -4951,8 +5020,8 @@ class Worker:
             api_key_helper = shlex.join(["/bin/cat", str(host_key_file)])
         cmd = [CLAUDE_BIN, "-p", build_prompt(wd, stage, self.topic, self.final_feedback if stage == "final" else None), "--output-format", "stream-json", "--verbose",
                "--include-partial-messages", "--settings", stage_settings(self.seats_file, extra_settings_env, api_key_helper=api_key_helper), "--permission-mode", "bypassPermissions"]
-        if host_model:
-            cmd += ["--model", host_model]
+        if cli_host_model:
+            cmd += ["--model", cli_host_model]
         if host_effort:
             cmd += ["--effort", host_effort]
         # 日志由调度器写在私有状态目录：模型输出经管道交给调度器限量写入，模型无法把日志换成符号链接
