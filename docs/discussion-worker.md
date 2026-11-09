@@ -103,6 +103,14 @@ flowchart LR
 
 ## 4. 执行器可调参数
 
+**DeepSeek 运行预算与脱敏诊断（worker v1.7.8，2026-11-09）**
+
+按 [DeepSeek 官方 Claude Code 接入说明](https://api-docs.deepseek.com/zh-cn/quick_start/agent_integrations/claude_code/)，冻结路由的真实上游为 `deepseek-flash` / `deepseek-v4-pro` 且厂商为 DeepSeek 时，宿主及独立 Council 席位的 CLI 模型加 `[1m]`，自动压缩窗口设为 `786432`。CLI 发往代理的模型名仍为冻结的原名；不修改配置快照、路由版本或真实票源。其他提供方保持原行为，effort 继续使用冻结席位设置，不用全局环境覆盖。
+
+1M 上下文和单次输出预算分别设置：兼容调用显式使用 `CLAUDE_CODE_MAX_OUTPUT_TOKENS=128000`（[Claude Code 对未知模型 ID 的上限](https://code.claude.com/docs/en/env-vars)），保留原有总超时和尝试次数。受限启动器只接收这两项有界数字设置，不继承宿主环境或长期凭据。Council 材料仍按固定插件的 32 KiB 输入预算整理，不能用模型上下文扩容替代插件交付限制。
+
+独立 CLI 失败时，调度器在私有 `council-cli/<运行 ID>/<调用 ID>.json` 保留固定错误类别、退出码、输入/输出及思考 token 数和输出字节数；后台动态同步安全摘要。输出上限错误明确显示“输出预算耗尽”，不误作余额不足。记录和提示不含模型正文、提示词、原始错误或密钥；非零退出、错误标志及缺失产物仍拒绝采纳，计票和终审门槛不变。
+
 systemd 服务环境变量（`/etc/ai-sota-discuss.env` 与服务文件每次部署都会重新生成，覆盖值请写入 `systemctl edit ai-sota-discuss` 生成的 drop-in）：
 
 | 变量 | 默认值 | 说明 |
@@ -247,6 +255,8 @@ DISCUSS_DIR/                          讨论组项目（规约、脚本）；deb
 
 
 ## 本文更新历史
+
+- 2026-11-09 · v1.35.0 文档修订 8：说明 worker v1.7.8 的 DeepSeek 1M 上下文、受控输出预算和脱敏 CLI 失败诊断；冻结配置、完整交付、计票和终审门槛不变。
 
 - 2026-11-09 · v1.35.0 文档修订 7：说明 worker v1.7.7 的余额等待与当前阶段恢复、验收真实失败管理员告警、Council 精简材料及派发前体量检查；保留完整终审材料和投票/交付契约。
 
