@@ -162,7 +162,7 @@ systemd 服务环境变量（`/etc/ai-sota-discuss.env` 与服务文件每次部
 | `DISCUSS_AGENTS_UPDATE` | true | 部署时检查并安装或升级 Claude Code、Codex、Antigravity、OpenCode，缺失时安装插件市场的 claude-octopus（交互使用 `/octo`）；`--skip-agents` 可临时跳过。不影响 council 使用的插件固定副本，见下文 |
 | `DISCUSS_PLUGIN_UPDATE` | true | 部署时是否把插件市场安装的 claude-octopus 升级到最新版本（在 `DISCUSS_AGENTS_UPDATE` 开启时执行，部署输出显示升级前后版本），只影响服务器上交互使用的 `/octo`；false 时只在缺失时安装。council 使用讨论组固定的插件副本，讨论阶段会话停用插件市场那份插件（见 §3），均不受此项影响。升级拉取的是未经审读的上游最新代码，部署不执行插件缓存中的任何脚本（不再运行 `ensure-plugin-root.sh` 修正 `~/.claude-octopus/plugin`，council 与阶段会话都不读该路径）；新代码只在有人以模型用户开交互会话、插件钩子运行时执行，能接触该账号的三家 CLI 登录凭据，在服务器上交互使用 `/octo` 时须知悉。Claude Code 自带的插件自动更新只在交互会话中运行（发出第一条消息后随机延迟最多 10 分钟，见 Claude Code 文档 [Plugin loading reference](https://code.claude.com/docs/en/plugins/loading#when-auto-update-runs)），执行器的 `claude -p` 会话不会触发，因此以部署时升级为准。每次部署结束都以模型用户运行讨论组入口的 `--check`（只让插件 dry-run 生成席位计划，不调用模型、不消耗额度）核对插件与适配器的兼容性，未通过时告警；执行器每个阶段前的额度检查也会因同样原因判为环境问题而暂停，修复后自动继续。回退到不含固定副本机制的旧讨论组版本（如 `919d955`）时，council 会改用插件市场安装，须先确认旧版适配器支持当时安装的插件版本（`919d955` 最高支持 11.12.0） |
 
-CLI 的安装与升级使用各自官方的安装脚本：Claude Code `https://claude.ai/install.sh`（升级用 `claude update`）、Codex `https://chatgpt.com/codex/install.sh`（同一脚本升级）、Antigravity `https://antigravity.google/cli/install.sh`（升级用 `agy update`）、OpenCode `https://opencode.ai/install.sh`（升级用 `opencode update`，并在模型用户下软链接至受限 PATH）；交互使用的插件来自 `https://github.com/nyldn/plugins.git` 的 `octo@nyldn-plugins`。
+CLI 的安装与升级使用各自官方的安装脚本：Claude Code `https://claude.ai/install.sh`（升级用 `claude update`）、Codex `https://chatgpt.com/codex/install.sh`（同一脚本升级）、Antigravity `https://antigravity.google/cli/install.sh`（升级用 `agy update`）、OpenCode `https://opencode.ai/install`（升级用 `opencode upgrade`，并在模型用户下软链接至受限 PATH）；交互使用的插件来自 `https://github.com/nyldn/plugins.git` 的 `octo@nyldn-plugins`。
 
 **council 使用的插件固定副本**：讨论组入口默认使用讨论组项目 `.claude/octopus-pin.json` 固定的 claude-octopus 版本与提交，不使用插件市场的共享安装（插件市场按默认分支安装且只在版本号变化时更新，曾两次装上标签之后的未发布提交，入口摘要校验因此拒绝启动）。插件版本只由讨论组项目决定，随 `discuss/discussion-group.lock` 锁定的讨论组提交一同升级或回滚，AI-SOTA 不另行记录。部署时：
 
@@ -202,6 +202,7 @@ sudo -iu aidg
 claude                      # 按提示 /login；服务器无浏览器时复制链接到本机浏览器授权，再粘贴授权码
 codex login --device-auth   # 设备码登录
 agy                         # 按提示登录 Google 账号
+opencode auth login         # 连接模型服务商集成
 ```
 
 启用后服务器上的相关文件：
@@ -216,7 +217,7 @@ agy                         # 按提示登录 Google 账号
 /etc/sudoers.d/ai-sota-discuss        只允许调度器经启动器切换到模型用户
 DISCUSS_DIR/                          讨论组项目（规约、脚本）；debates/ 下为各议题讨论产物，部署时保留
 ~aidg-worker/.ai-sota-worker/         调度器私有状态：会话日志、失效阶段与法定人数记录、第 2 轮送审快照（snapshots/）、终审事件流与派生结果（final-review/）
-~aidg/                                模型用户家目录：三家 CLI 的登录资料；~/.claude-octopus/pinned/ 下为 council 使用的插件固定副本
+~aidg/                                模型用户家目录：各家 CLI 的登录资料；~/.claude-octopus/pinned/ 下为 council 使用的插件固定副本
 ```
 
 ## 6. 安全边界
@@ -271,7 +272,7 @@ DISCUSS_DIR/                          讨论组项目（规约、脚本）；deb
 
 ## 本文更新历史
 
-- 2026-11-10 · v1.35.0 文档修订 13：将 OpenCode CLI 纳入部署脚本的自动安装与升级；启动器与模型运行环境补齐 ~/.opencode/bin 与软链接，保持既有部署与安全边界不变。
+- 2026-11-10 · v1.35.0 文档修订 13：将 OpenCode CLI 纳入部署脚本的自动安装与升级；启动器、固定副本安装与自检运行环境补齐 ~/.opencode/bin 与软链接，连通未就绪 NEED_LOGIN 引导与首次登录示例，保持既有部署与安全边界不变。
 
 - 2026-11-10 · v1.35.0 文档修订 12：新增议题正文上限、再审议默认计数与越界显式选择、统一实测及一次局部压缩；说明数据库 v22 的旧任务 NULL 兼容，原有投票与终审门槛不变。
 

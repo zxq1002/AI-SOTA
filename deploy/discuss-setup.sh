@@ -131,7 +131,7 @@ log=$(mktemp)
 #   Claude Code  https://claude.ai/install.sh（原生安装，claude update 升级）
 #   Codex        https://chatgpt.com/codex/install.sh（同一脚本也用于升级）
 #   Antigravity  https://antigravity.google/cli/install.sh（agy update 升级）
-#   OpenCode     https://opencode.ai/install.sh（opencode update 升级）
+#   OpenCode     https://opencode.ai/install（opencode upgrade 升级）
 step_cli() { # $1 名称 $2 命令 $3 安装命令 $4 升级命令
   local before after
   before=$(ver "$2" || true)
@@ -151,8 +151,8 @@ if [ "$AGENTS_UPDATE" = "true" ]; then
   step_cli "Codex" codex "CODEX_NON_INTERACTIVE=1 curl -fsSL https://chatgpt.com/codex/install.sh | sh" "CODEX_NON_INTERACTIVE=1 curl -fsSL https://chatgpt.com/codex/install.sh | sh"
   step_cli "Antigravity" agy "curl -fsSL https://antigravity.google/cli/install.sh | bash" "agy update"
   step_cli "OpenCode" opencode \
-    "curl -fsSL https://opencode.ai/install.sh | bash && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi" \
-    "(opencode update 2>/dev/null || opencode upgrade 2>/dev/null || curl -fsSL https://opencode.ai/install.sh | bash) && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi"
+    "curl -fsSL https://opencode.ai/install | bash && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi" \
+    "(opencode upgrade 2>/dev/null || opencode update 2>/dev/null || curl -fsSL https://opencode.ai/install | bash) && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi"
   # 插件市场安装的 claude-octopus：供服务器上交互排障使用 /octo。讨论组 council 使用 4a 安装的固定副本，
   # 不依赖这里的安装与升级（锁定到不含固定副本机制的旧讨论组版本时，council 才回退使用这里的安装）
   if command -v claude >/dev/null 2>&1; then
@@ -221,6 +221,8 @@ command -v agy >/dev/null 2>&1 || need+=("agy")
 echo "  - Antigravity 登录状态无法自动检测：执行器每个阶段前运行讨论组额度检查时会探测一次"
 if command -v opencode >/dev/null 2>&1; then
   echo "  ✓ OpenCode 已就绪 $(ver opencode || true)"
+else
+  need+=("opencode")
 fi
 if [ ${#need[@]} -gt 0 ]; then
   echo "NEED_LOGIN ${need[*]}"
@@ -253,7 +255,7 @@ if (cd / && sudo -u "$DISCUSS_USER" grep -qF '.claude/octopus-pin.json' "$DISCUS
   [ -f "$DISCUSS_DIR/scripts/octopus-pin.sh" ] || die "讨论组入口使用固定插件副本，但缺少 scripts/octopus-pin.sh，无法安装"
   if pin_out=$(cd / && sudo -u "$DISCUSS_USER" -H env DISCUSS_DIR="$DISCUSS_DIR" bash -c '
     cd "$HOME" || exit 1
-    export PATH="$HOME/.local/bin:$PATH"
+    export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"
     bash "$DISCUSS_DIR/scripts/octopus-pin.sh"' 2>&1); then
     ok "Octopus $(printf '%s' "$pin_out" | tail -1)"
   else
@@ -271,7 +273,7 @@ if [ -f "$DISCUSS_DIR/scripts/council-run.sh" ]; then
   # set -e 下失败的命令替换会中止脚本：在 if 中取结果，核对未通过只告警
   if check_out=$(sudo -u "$DISCUSS_USER" -H env DISCUSS_DIR="$DISCUSS_DIR" bash -c '
     cd "$DISCUSS_DIR" || exit 3
-    export PATH="$HOME/.local/bin:$PATH"
+    export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"
     tmp=$(mktemp -d) || exit 3
     timeout 300 bash scripts/council-run.sh --check --archive-dir "$tmp/check" --goal advice --depth standard 2>&1
     rc=$?
