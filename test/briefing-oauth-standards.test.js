@@ -427,7 +427,7 @@ test('v11 文件库升级保留公共客户端、旧 access/refresh 和授权；
   db = openDb(file);
   t.after(() => db.close());
   const resumed = setup(db);
-  assert.equal(db.getMeta('schema_version'), '21');
+  assert.equal(db.getMeta('schema_version'), '22');
   const row = db.get('SELECT * FROM briefing_oauth_clients WHERE client_id=:id', { id: client.client_id });
   assert.equal(row.token_endpoint_auth_method, 'none');
   assert.equal(row.client_secret_hash, null);

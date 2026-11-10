@@ -4,6 +4,8 @@ import { layout } from './layout.js';
 import { logoMark } from './mark.js';
 import { maskEmail } from '../lib/mailer.js';
 import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX, RESUBMIT_MAX } from '../services/topics.js';
+import { REPORT_BODY_DEFAULT } from '../lib/report-length.js';
+import { reportLengthField } from './report-length.js';
 
 const pidUrl = (t) => `/topics/${encodeURIComponent(t.public_id)}`;
 const queueScope = () => html`<p class="muted-line">排队位次包含后台报告审议任务；这些任务的详情不在前台展示。</p>`;
@@ -105,6 +107,7 @@ export function topicNewPage({ values = {}, error, fromBriefing = false, assetVe
         <input id="t-email" name="email" type="email" required maxlength="254" autocomplete="email" value="${values.email || ''}">
         <span class="hint">用于校验与接收审批、讨论进度通知；前台只显示脱敏后的邮箱。</span>
       </div>
+      ${reportLengthField({ value: values.reportBodyMaxWords === undefined ? REPORT_BODY_DEFAULT : values.reportBodyMaxWords })}
       <div class="hp-field" aria-hidden="true"><label for="t-site">网站</label><input id="t-site" name="website" tabindex="-1" autocomplete="off"></div>
       <button class="btn primary" type="submit">提交并发送验证邮件</button>
     </form>
@@ -186,7 +189,7 @@ function rejectBlock(topic, deadline, canResubmit) {
 }
 
 function resubmitForm(topic, values, error) {
-  const v = values || { title: topic.title, body: topic.body };
+  const v = values || { title: topic.title, body: topic.body, reportBodyMaxWords: topic.report_body_max_words };
   return html`<section class="topic-card" id="resubmit"><h2>修改后重新提交</h2>
     <form method="post" action="${pidUrl(topic)}/resubmit">
       ${error ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
@@ -199,6 +202,8 @@ function resubmitForm(topic, values, error) {
         <textarea id="r-body" name="body" required maxlength="${TOPIC_BODY_MAX}" rows="8" data-counter="r-body-n">${v.body}</textarea>
         <span class="hint"><span id="r-body-n">${[...v.body].length}</span> / ${TOPIC_BODY_MAX} 字符；提交后议题回到管理员审批，无需再次校验邮箱。</span>
       </div>
+      ${reportLengthField({ value: v.reportBodyMaxWords === undefined ? topic.report_body_max_words : v.reportBodyMaxWords, required: topic.report_body_max_words != null })}
+      ${topic.report_body_max_words == null ? html`<p class="hint">旧议题未设置篇幅限制；留空时沿用原要求。</p>` : ''}
       <button class="btn primary" type="submit">重新提交审批</button>
     </form>
   </section>`;
@@ -239,6 +244,7 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, e
     <section class="topic-card">
       <h2>议题说明</h2>
       <div class="topic-body">${topic.body}</div>
+      ${topic.report_body_max_words != null ? html`<p class="desc">报告正文最多 ${topic.report_body_max_words} 字（附录不计）。</p>` : ''}
     </section>
     ${rejectBlock(topic, deadline, canResubmit)}
     ${error && !canResubmit ? html`<div class="error-msg" role="alert">${error}</div>` : ''}

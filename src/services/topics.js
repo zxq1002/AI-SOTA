@@ -8,6 +8,12 @@ import { normEmail } from '../lib/mailer.js';
 import { readVersionState, headOf, reviewInputValid } from '../lib/version-state.js';
 import { computeConfigDigest } from './discussion-models.js';
 import { readDiscussionMaintenanceGate } from '../lib/discussion-maintenance.js';
+import { countReportBodyWords, validReportBodyMaxWords, REPORT_BODY_DEFAULT, REPORT_BODY_USER_MAX, REPORT_BODY_ADMIN_MAX } from '../lib/report-length.js';
+
+function reportBodyLimit(value, max = REPORT_BODY_ADMIN_MAX) {
+  if (!validReportBodyMaxWords(value, max)) throw new UserError(`报告正文上限须为 1000～${max} 字的整数（附录不计）`);
+  return Number(value);
+}
 
 export const TOPIC_TITLE_MAX = 80;
 export const TOPIC_BODY_MAX = 1000;
@@ -144,7 +150,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
   }
 
   /** 新建申请；返回明文访问码、验证码与验证链接令牌（只用于本次页面与邮件） */
-  function create({ title, body, email, ip, publicBaseUrl = '' }) {
+  function create({ title, body, email, ip, publicBaseUrl = '', reportBodyMaxWords = REPORT_BODY_DEFAULT }) {
     const tt = cleanText(title, TOPIC_TITLE_MAX);
     const bb = cleanText(body, TOPIC_BODY_MAX, { multiline: true });
     const mail = normEmail(email);
@@ -153,6 +159,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     if (!bb.text) throw new UserError('请填写议题说明');
     if (bb.tooLong) throw new UserError(`议题说明不能超过 ${TOPIC_BODY_MAX} 个字符`);
     if (!mail) throw new UserError('请填写有效的电子邮箱');
+    const maxWords = reportBodyLimit(reportBodyMaxWords, REPORT_BODY_USER_MAX);
     const waiting = db.get("SELECT COUNT(*) AS n FROM topics WHERE email = :mail AND status IN ('unverified', 'pending')", { mail }).n;
     if (waiting >= PENDING_PER_EMAIL) throw new UserError(`该邮箱已有 ${PENDING_PER_EMAIL} 个议题在等待校验或审批，请处理后再提交`, 429);
     const publicId = randomBytes(9).toString('base64url');
@@ -160,10 +167,10 @@ export function createTopicStore(db, { audit, discussionModels }) {
     const v = freshVerify(publicId);
     const t = now();
     const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, public_base_url, status, access_hash, verify_code_hash, verify_token_hash,
-        verify_expires_at, verify_sends, verify_sent_at, verify_send_attempted_at, submit_ip, created_at, updated_at)
-      VALUES(:pid, :title, :body, :mail, :base, 'unverified', :ah, :vch, :vth, :vexp, 1, :t, :t, :ip, :t, :t)`, {
+        verify_expires_at, verify_sends, verify_sent_at, verify_send_attempted_at, submit_ip, created_at, updated_at, report_body_max_words)
+      VALUES(:pid, :title, :body, :mail, :base, 'unverified', :ah, :vch, :vth, :vexp, 1, :t, :t, :ip, :t, :t, :maxWords)`, {
       pid: publicId, title: tt.text, body: bb.text, mail, base: publicBaseUrl, ah: hashPassword(normAccess(accessCode)),
-      vch: v.patch.verify_code_hash, vth: v.patch.verify_token_hash, vexp: v.patch.verify_expires_at, ip: ip || null, t,
+      vch: v.patch.verify_code_hash, vth: v.patch.verify_token_hash, vexp: v.patch.verify_expires_at, ip: ip || null, t, maxWords,
     }).lastInsertRowid);
     event(id, { kind: 'status', message: '已提交申请，等待邮箱校验' });
     return { topic: get(id), accessCode, verifyCode: v.code, verifyToken: v.token };
@@ -176,7 +183,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
   // 再审议的输入是报告的最新版本：有暂存版本时为暂存版本（标题等报告信息取随它保存的值），否则为当前版本。
   // source_state 记录开始时的完整版本状态，应用结果前核对未变
-  function createReportReview({ reportId, versionId, body }, actor) {
+  function createReportReview({ reportId, versionId, body, reportBodyMaxWords }, actor) {
     return db.tx(() => {
       const r = db.get('SELECT * FROM reports WHERE id = :id', { id: Number(reportId) || 0 });
       if (!r) throw new UserError('报告不存在', 404);
@@ -190,17 +197,22 @@ export function createTopicStore(db, { audit, discussionModels }) {
       if (openReview(r.id)) throw new UserError('该报告已有审议在排队、讨论或等待更新，请先处理已有审议', 409);
       const b = cleanText(body, TOPIC_BODY_MAX, { multiline: true });
       if (b.tooLong) throw new UserError(`审议要求不能超过 ${TOPIC_BODY_MAX} 个字符`);
+      const originalWords = countReportBodyWords(v.content);
+      if (reportBodyMaxWords === undefined && !validReportBodyMaxWords(originalWords)) {
+        throw new UserError(`原报告正文为 ${originalWords} 字，超出可选范围，请明确选择 1000～20000 字的合法上限`);
+      }
+      const maxWords = reportBodyLimit(reportBodyMaxWords === undefined ? originalWords : reportBodyMaxWords);
       const t = now();
       const pid = randomBytes(9).toString('base64url');
       const snapshot = { title, seq: v.seq, label: v.label, docDate: v.doc_date, markdown: v.content };
       const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, status, access_hash, kind,
-        source_report_id, source_version_id, source_snapshot, source_state, created_at, updated_at, reviewed_at, queued_at)
-        VALUES(:pid, :title, :body, '', 'queued', :ah, 'report_review', :rid, :vid, :snapshot, :state, :t, :t, :t, :t)`, {
+        source_report_id, source_version_id, source_snapshot, source_state, created_at, updated_at, reviewed_at, queued_at, report_body_max_words)
+        VALUES(:pid, :title, :body, '', 'queued', :ah, 'report_review', :rid, :vid, :snapshot, :state, :t, :t, :t, :t, :maxWords)`, {
         pid, title: `再次审议：${title}`.slice(0, 200), body: b.text || '重新核实报告的事实、来源与结论，按讨论组规约修订并复审。',
-        ah: sha256(randomBytes(32)), rid: r.id, vid: v.id, snapshot: JSON.stringify(snapshot), state: JSON.stringify(state), t,
+        ah: sha256(randomBytes(32)), rid: r.id, vid: v.id, snapshot: JSON.stringify(snapshot), state: JSON.stringify(state), t, maxWords,
       }).lastInsertRowid);
       event(id, { kind: 'status', message: `管理员已提交报告${v.staged ? '暂存版本' : ''} r${v.seq}${v.label ? `（${v.label}）` : ''} 再次审议，进入待讨论队列` });
-      audit(actor, 'report.review', r.slug, { topic: pid, version: v.seq });
+      audit(actor, 'report.review', r.slug, { topic: pid, version: v.seq, reportBodyMaxWords: maxWords, originalBodyWords: originalWords });
       return get(id);
     });
   }
@@ -335,10 +347,16 @@ export function createTopicStore(db, { audit, discussionModels }) {
     return out;
   }
 
-  function approve(id, actor) {
-    const t = transition(id, ['pending'], 'queued', { reviewed_at: now(), queued_at: now(), reject_reason: null }, '管理员已通过审批，进入待讨论队列');
-    audit(actor, 'topic.approve', t.public_id, { title: t.title });
-    return t;
+  function approve(id, actor, { reportBodyMaxWords } = {}) {
+    return db.tx(() => {
+      const cur = get(id);
+      if (!cur) throw new UserError('议题不存在', 404);
+      const keep = reportBodyMaxWords === undefined || (reportBodyMaxWords === '' && cur.report_body_max_words === null);
+      const maxWords = keep ? cur.report_body_max_words : reportBodyLimit(reportBodyMaxWords);
+      const t = transition(id, ['pending'], 'queued', { reviewed_at: now(), queued_at: now(), reject_reason: null, report_body_max_words: maxWords }, '管理员已通过审批，进入待讨论队列');
+      audit(actor, 'topic.approve', t.public_id, { title: t.title, reportBodyMaxWords: maxWords });
+      return t;
+    });
   }
 
   /** 拒绝；allowResubmit 为真且未用完重提次数时，提交人可在删除期限前修改后重新提交 */
@@ -354,7 +372,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
   }
 
   /** 提交人修改后重新提交：保存被拒版本，议题回到待审批 */
-  function resubmit(publicId, { title, body }) {
+  function resubmit(publicId, { title, body, reportBodyMaxWords }) {
     return db.tx(() => {
       const t = getByPublicId(publicId);
       if (!t || t.kind !== 'discussion') throw new UserError('议题不存在', 404);
@@ -368,18 +386,20 @@ export function createTopicStore(db, { audit, discussionModels }) {
       if (tt.tooLong) throw new UserError(`议题标题不能超过 ${TOPIC_TITLE_MAX} 个字符`);
       if (!bb.text) throw new UserError('请填写议题说明');
       if (bb.tooLong) throw new UserError(`议题说明不能超过 ${TOPIC_BODY_MAX} 个字符`);
-      if (tt.text === t.title && bb.text === t.body) throw new UserError('标题和说明均未修改，请按未通过原因调整后再提交');
+      const maxWords = reportBodyMaxWords === undefined || (reportBodyMaxWords === '' && t.report_body_max_words === null)
+        ? t.report_body_max_words : reportBodyLimit(reportBodyMaxWords, REPORT_BODY_USER_MAX);
+      if (tt.text === t.title && bb.text === t.body && maxWords === t.report_body_max_words) throw new UserError('标题和说明均未修改，请按未通过原因调整后再提交');
       const waiting = db.get("SELECT COUNT(*) AS n FROM topics WHERE email = :mail AND status IN ('unverified', 'pending')", { mail: t.email }).n;
       if (waiting >= PENDING_PER_EMAIL) throw new UserError(`该邮箱已有 ${PENDING_PER_EMAIL} 个议题在等待校验或审批，请处理后再提交`, 429);
       const round = t.resubmits + 1;
       db.run(`INSERT INTO topic_revisions(topic_id, round, title, body, reject_reason, rejected_at)
         VALUES(:id, :round, :title, :body, :reason, :at)`, { id: t.id, round, title: t.title, body: t.body, reason: t.reject_reason, at: t.reviewed_at });
       const res = db.run(`UPDATE topics SET status = 'pending', title = :title, body = :body, resubmits = :round, resubmit_allowed = 0,
-          reject_reason = NULL, reviewed_at = NULL, queued_at = NULL, updated_at = :t
-        WHERE id = :id AND status = 'rejected' AND resubmits = :old`, { title: tt.text, body: bb.text, round, t: now(), id: t.id, old: t.resubmits });
+          reject_reason = NULL, reviewed_at = NULL, queued_at = NULL, updated_at = :t, report_body_max_words = :maxWords
+        WHERE id = :id AND status = 'rejected' AND resubmits = :old`, { title: tt.text, body: bb.text, round, t: now(), id: t.id, old: t.resubmits, maxWords });
       if (!Number(res.changes)) throw new UserError('议题状态已变化，请刷新页面后重试', 409);
       event(t.id, { kind: 'status', message: `提交人已修改议题并重新提交（第 ${round} 次），等待管理员审批` });
-      audit('submitter', 'topic.resubmit', t.public_id, { title: tt.text, round });
+      audit('submitter', 'topic.resubmit', t.public_id, { title: tt.text, round, reportBodyMaxWords: maxWords });
       return get(t.id);
     });
   }
@@ -735,6 +755,10 @@ export function createTopicStore(db, { audit, discussionModels }) {
     const md = String(markdown || '');
     if (!md.trim()) throw new UserError('缺少讨论终稿');
     if (md.length > 2 * 1024 * 1024) throw new UserError('讨论终稿过大');
+    if (t.report_body_max_words !== null) {
+      const words = countReportBodyWords(md);
+      if (words > t.report_body_max_words) throw new UserError(`报告正文 ${words} 字，超过上限 ${t.report_body_max_words} 字（附录不计），请压缩正文后重新定稿并终审`);
+    }
     const isValidation = isValidationTopic(t.id, t.public_id) || (lease && lease.is_validation === 1) || gate.mode === 'validation';
     const res = transition(id, ['discussing'], 'completed', {
       finished_at: now(), result_md: md, result_title: String(title || '').slice(0, 200) || null, result_summary: String(summary || '').slice(0, 1000) || null,

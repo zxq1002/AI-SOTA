@@ -34,7 +34,7 @@ async function setup(t, extra = {}) {
       actor: 'test', overrides: { target: 'new', category: 'external', tags: '原标签', ...opts } });
     return app.store.commitDraft(draft.id, { publish: true, password: opts.visibility === 'private' ? 'private-pass' : undefined }, 'test').report;
   };
-  const submit = (r, body = '') => post(`/admin/reports/${r.id}/review`, { version: r.current_version_id, body });
+  const submit = (r, body = '') => post(`/admin/reports/${r.id}/review`, { version: r.current_version_id, body, reportBodyMaxWords: 1000 });
   const finish = async (id, markdown = '# 原报告\n\n> 版本：v2.4\n\n经审议修订的正文。') => {
     const claim = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
     const c = claim.json();
@@ -285,7 +285,7 @@ test('历史读者终稿缺少身份时须重新生成，新的终稿正常关�
 test('前台说明排队包含后台审议，后台任务讨论时显示忙碌状态且不泄露任务详情', async (t) => {
   const s = await setup(t);
   const r = s.seed('私密的后台报告标题', { visibility: 'private' });
-  const review = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id }, 'test');
+  const review = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000 }, 'test');
   const readers = ['读者议题甲', '读者议题乙'].map((title) => {
     const topic = s.app.topics.create({ title, body: '前台议题说明', email: 'reader@example.com' }).topic;
     s.db.run("UPDATE topics SET status = 'pending' WHERE id = :id", { id: topic.id });

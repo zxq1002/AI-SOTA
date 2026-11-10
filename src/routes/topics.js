@@ -11,6 +11,7 @@ import { readNotifySettings, saveNotifySettings } from '../lib/admin-notify.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { TOPIC_ITEM_ID_MAX } from '../lib/briefing-items.js';
 import { reviewInputValid } from '../lib/version-state.js';
+import { countReportBodyWords } from '../lib/report-length.js';
 
 const NEW_COOKIE = 'rs_tnew';
 const NEW_TTL = 30 * 60;
@@ -185,7 +186,7 @@ export function createTopicRoutes(d) {
       if (unavail) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: unavail, ...page(req) }), 503);
       noStore(reply);
       const b = req.body || {};
-      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), email: String(b.email || '').slice(0, 254) };
+      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), email: String(b.email || '').slice(0, 254), reportBodyMaxWords: b.reportBodyMaxWords };
       const fail = (error, status = 400) => sendHtml(reply, tv.topicNewPage({ values, error, ...page(req) }), status);
       if (!sameOrigin(req)) return fail('来源校验失败，请刷新页面后重试。', 403);
       // 蜜罐字段：正常用户看不到，机器人填写后静默丢弃
@@ -333,7 +334,7 @@ export function createTopicRoutes(d) {
       if (!t || t.status === 'unverified') return notFound(reply, req);
       noStore(reply);
       const b = req.body || {};
-      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000) };
+      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), reportBodyMaxWords: b.reportBodyMaxWords };
       const mErr = topics.isMaintenanceBlocked('resubmit', { publicId: t.public_id, topicId: t.id });
       if (mErr) return detailPage(req, reply, t, { error: mErr, values }, 503);
       if (!hasGrant(req, t)) return reply.redirect(pidPath(t), 303);
@@ -434,8 +435,9 @@ export function createTopicRoutes(d) {
     admin.get('/admin/reports/:id/review', async (req, reply) => {
       const report = store.getReport(req.params.id);
       if (!report) return notFound(reply, req);
+      const version = store.getVersionById(report.staged_version_id || report.current_version_id);
       return sendHtml(reply, atv.reportReviewPage({ report, review: topics.latestReviews([report.id]).get(report.id),
-        worker: workerStatus(), ...ctx(req, reply) }));
+        originalBodyWords: countReportBodyWords(version?.content), worker: workerStatus(), ...ctx(req, reply) }));
     });
 
     admin.post('/admin/reports/:id/review', async (req, reply) => {
@@ -443,7 +445,7 @@ export function createTopicRoutes(d) {
       if (mErr) throw new UserError(mErr, 503);
       if (!config.workerToken) throw new UserError('讨论执行器尚未配置，请启用后再提交审议', 409);
       const b = req.body || {};
-      const t = topics.createReportReview({ reportId: req.params.id, versionId: b.version, body: b.body }, actor(req));
+      const t = topics.createReportReview({ reportId: req.params.id, versionId: b.version, body: b.body, reportBodyMaxWords: b.reportBodyMaxWords }, actor(req));
       setFlash(reply, 'ok', '已提交再次审议；通过后可审核终稿并更新原报告版本');
       return back(reply, `/admin/topics/${t.id}`);
     });
@@ -501,7 +503,7 @@ export function createTopicRoutes(d) {
     admin.post('/admin/topics/:id/approve', async (req, reply) => {
       const mErr = topics.isMaintenanceBlocked('approve', { topicId: Number(req.params.id) });
       if (mErr) throw new UserError(mErr, 503);
-      const t = topics.approve(req.params.id, actor(req));
+      const t = topics.approve(req.params.id, actor(req), { reportBodyMaxWords: req.body?.reportBodyMaxWords });
       notify(t, mail.approvedMail({ topic: t, detailUrl: detailUrl(t), position: topics.queuePosition(t) }));
       setFlash(reply, 'ok', `已通过：${t.title}${mailUnavailable ? `；通知未发送：${mailUnavailable}` : ''}`);
       return back(reply, `/admin/topics/${t.id}`);
@@ -596,6 +598,7 @@ export function createTopicRoutes(d) {
       });
 
       const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at,
+        reportBodyMaxWords: t.report_body_max_words,
         ...(t.kind === 'report_review' ? { kind: t.kind, review: JSON.parse(t.source_snapshot) } : {}),
       });
 
@@ -683,6 +686,16 @@ export function createTopicRoutes(d) {
         const t = topics.get(req.params.id);
         if (!t) throw new UserError('议题不存在', 404);
         return { topic: brief(t) };
+      });
+
+      // 与页面和完成接口共用计数器；只读检查，不改变状态或放行终审。
+      w.post('/internal/worker/topics/:id/report-length', async (req) => {
+        const t = topics.get(req.params.id);
+        if (!t) throw new UserError('议题不存在', 404);
+        const markdown = req.body?.markdown;
+        if (typeof markdown !== 'string' || markdown.length > 2 * 1024 * 1024) throw new UserError('缺少报告正文或报告过大');
+        const bodyWords = countReportBodyWords(markdown);
+        return { bodyWords, maxWords: t.report_body_max_words, withinLimit: t.report_body_max_words === null || bodyWords <= t.report_body_max_words };
       });
 
       w.post('/internal/worker/topics/:id/report', async (req) => {

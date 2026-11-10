@@ -201,8 +201,8 @@ test('再次审议以暂存版本为输入；审议期间产生新暂存版本�
   const page = (await s.app.inject({ url: `/admin/reports/${r.id}/review`, cookies: s.cookies })).body;
   assert.match(page, /本次审议基于暂存版本 r2/);
   assert.match(page, new RegExp(`name="version" value="${v.id}"`));
-  assert.match(await s.flash(await s.post(`/admin/reports/${r.id}/review`, { version: r.current_version_id })), /报告版本已变更/);
-  assert.equal((await s.post(`/admin/reports/${r.id}/review`, { version: v.id })).statusCode, 303);
+  assert.match(await s.flash(await s.post(`/admin/reports/${r.id}/review`, { reportBodyMaxWords: 1000, version: r.current_version_id })), /报告版本已变更/);
+  assert.equal((await s.post(`/admin/reports/${r.id}/review`, { reportBodyMaxWords: 1000, version: v.id })).statusCode, 303);
   const topic = s.db.get('SELECT * FROM topics');
   assert.equal(topic.source_version_id, v.id);
   assert.match(JSON.parse(topic.source_snapshot).markdown, /待审议的暂存/);
@@ -222,7 +222,7 @@ test('再次审议以暂存版本为输入；审议期间产生新暂存版本�
 
   // 以当前版本为输入的审议：期间新增暂存版本，审议结果不能覆盖它
   const r2 = s.seed();
-  await s.post(`/admin/reports/${r2.id}/review`, { version: r2.current_version_id });
+  await s.post(`/admin/reports/${r2.id}/review`, { reportBodyMaxWords: 1000, version: r2.current_version_id });
   const t2 = s.db.get('SELECT * FROM topics WHERE source_report_id = :id', { id: r2.id });
   await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
   await s.completeWorker(t2.id, { markdown: DOC('v1.2', '基于旧版的修订。'), title: '暂存测试报告', summary: '摘要' });
@@ -289,7 +289,7 @@ test('审查 P2：基于暂存版本的审议期间有新版本立即生效，�
   const r = s.seed();
   await s.upload(r, 'v1.1', '暂存 r2。', { mode: 'stage' });
   const v = s.staged(r.id);
-  await s.post(`/admin/reports/${r.id}/review`, { version: v.id });
+  await s.post(`/admin/reports/${r.id}/review`, { reportBodyMaxWords: 1000, version: v.id });
   const topic = s.db.get('SELECT * FROM topics');
   assert.deepEqual(JSON.parse(topic.source_state), { current: r.current_version_id, staged: v.id, token: v.stage_token });
   await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
@@ -325,7 +325,7 @@ test('审查 P2：丢弃后版本 ID 被复用，旧修改稿与旧审议都不�
   const first = s.staged(r.id);
   const edit = await s.post(`/admin/versions/${first.id}/edit`);
   const oldDraft = edit.headers.location.split('/').pop().replace('#edit', '');
-  await s.post(`/admin/reports/${r.id}/review`, { version: first.id });
+  await s.post(`/admin/reports/${r.id}/review`, { reportBodyMaxWords: 1000, version: first.id });
   const topic = s.db.get('SELECT * FROM topics');
   s.app.topics.cancel(topic.id, 'test');
   await s.post(`/admin/versions/${first.id}/delete`);
@@ -366,7 +366,7 @@ test('审查 P2：以暂存版本再审议时，快照标题与终稿待审稿�
   const r = s.seed();
   await s.upload(r, 'v1.1', '带新信息的暂存。', { mode: 'stage', title: '暂存的新标题', summary: '暂存摘要', tags: '待上线标签' });
   const v = s.staged(r.id);
-  await s.post(`/admin/reports/${r.id}/review`, { version: v.id });
+  await s.post(`/admin/reports/${r.id}/review`, { reportBodyMaxWords: 1000, version: v.id });
   const topic = s.db.get('SELECT * FROM topics');
   assert.equal(JSON.parse(topic.source_snapshot).title, '暂存的新标题');
   assert.equal(topic.title, '再次审议：暂存的新标题');
@@ -431,7 +431,7 @@ test('审查（第二轮）P2：正文相同再次暂存只改报告信息时，
   const r = s.seed();
   await s.upload(r, 'v1.1', '同一份暂存正文。', { mode: 'stage', title: '标题 A', tags: '标签A' });
   const v = s.staged(r.id);
-  await s.post(`/admin/reports/${r.id}/review`, { version: v.id });
+  await s.post(`/admin/reports/${r.id}/review`, { reportBodyMaxWords: 1000, version: v.id });
   const topic = s.db.get('SELECT * FROM topics');
   await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
   await s.completeWorker(topic.id, { markdown: DOC('v1.2', '审议结果。') });

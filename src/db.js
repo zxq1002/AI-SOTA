@@ -419,6 +419,9 @@ export const MIGRATIONS = [
   `
   INSERT OR IGNORE INTO meta (key, value) VALUES ('discussion_maintenance_mode', 'normal');
   `,
+  // v22：报告正文上限；旧议题保持 NULL，不追溯套用新限制。
+  `ALTER TABLE topics ADD COLUMN report_body_max_words INTEGER
+    CHECK(report_body_max_words IS NULL OR (typeof(report_body_max_words) = 'integer' AND report_body_max_words BETWEEN 1000 AND 20000));`,
 ];
 
 export function openDb(path) {

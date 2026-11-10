@@ -2,6 +2,17 @@
 (function () {
   'use strict';
 
+  // 缩短再审议篇幅只提示，不增加确认或放行门槛。
+  document.querySelectorAll('[data-report-length-original]').forEach(function (input) {
+    var warning = input.form.querySelector('[data-report-length-warning]');
+    if (!warning) return;
+    function updateLengthWarning() {
+      warning.hidden = input.value === '' || !input.validity.valid || Number(input.value) >= Number(input.getAttribute('data-report-length-original'));
+    }
+    input.addEventListener('input', updateLengthWarning);
+    updateLengthWarning();
+  });
+
   // 手机卡片布局：把表头文字写到每个单元格的 data-label
   document.querySelectorAll('table.tbl').forEach(function (t) {
     var heads = Array.prototype.map.call(t.querySelectorAll('thead th'), function (th) { return th.textContent.trim(); });

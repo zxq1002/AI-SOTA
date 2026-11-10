@@ -109,12 +109,17 @@ class TopicRun(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def run_topic(self, env=None, w=None):
+    def run_topic(self, env=None, w=None, word_counts=()):
         w = w or worker.Worker()
         calls, reports = [], []
+        counts = iter(word_counts)
+        def fake_api(method, path, body):
+            calls.append((path, body))
+            if path.endswith("/report-length"):
+                return {"bodyWords": next(counts), "maxWords": self.topic["reportBodyMaxWords"]}
         with patch.dict(os.environ, env or {}), \
                 patch.object(w, "report", side_effect=lambda *a, **k: reports.append((a, k))), \
-                patch.object(worker, "api_retry", side_effect=lambda m, p, b: calls.append((p, b))):
+                patch.object(worker, "api_retry", side_effect=fake_api):
             w.run_topic(self.topic)
         self.reports = reports
         self.wd = worker.find_workdir(self.topic)
@@ -164,6 +169,60 @@ class TopicRun(unittest.TestCase):
         self.assertIn("report/report-v0.2.md:3", second)
         self.assertNotIn("上一次终审未通过", second)
         self.assertTrue(any("退回定稿阶段修改一次" in str(a[1]) for a, k in self.reports if a[0] == "info"))
+
+    def test_word_limit_is_passed_to_all_stages_and_final_review_and_compresses_once(self):
+        self.topic["reportBodyMaxWords"] = 1000
+        calls = self.run_topic(word_counts=[1001, 1000])
+        [done] = self.completed(calls)
+        self.assertIn("终稿 FINAL-2", done["markdown"])
+        self.assertEqual(len(self.private_reviews()), 1, "只终审压缩后的完整文件")
+        for p in (self.wd / "prompts").glob("*.txt"):
+            self.assertIn("报告正文最多 1000 字", p.read_text(), p.name)
+            self.assertIn("明确写入正式任务文本", p.read_text(), p.name)
+        second = (self.wd / "prompts/final-2.txt").read_text()
+        self.assertIn("报告正文 1001 字，超过上限 1000 字", second)
+        self.assertIn("不得截尾或搬移关键正文到附录", second)
+        request = (self.wd / "sota/final-review/1/request.md").read_text()
+        self.assertIn("报告正文最多 1000 字", request)
+        self.assertIn("不得把关键结论和必要论据挪到附录", request)
+        self.assertEqual(len([p for p in (self.wd / "prompts").glob("r3-*.txt")]), 1, "局部压缩不重跑讨论")
+
+    def test_word_limit_failure_is_bounded_without_review_or_upload(self):
+        self.topic["reportBodyMaxWords"] = 1000
+        calls = self.run_topic(word_counts=[1001, 1001])
+        self.assertEqual(self.completed(calls), [])
+        self.assertTrue(any("局部压缩一次后仍超限" in m for m in self.failure(calls)))
+        self.assertEqual(self.private_reviews(), [])
+        self.assertFalse((self.wd / "prompts/final-3.txt").exists())
+
+    def test_final_review_revision_is_counted_again_and_not_silently_reused(self):
+        self.topic["reportBodyMaxWords"] = 1000
+        calls = self.run_topic({"FAKE_REVIEW_MODE": "revise-once"}, word_counts=[999, 1001, 1000])
+        [done] = self.completed(calls)
+        self.assertIn("终稿 FINAL-3", done["markdown"])
+        self.assertEqual([r["verdict"] for r in self.private_reviews()], ["REVISE", "APPROVE"])
+        self.assertEqual(len([p for p, _ in calls if p.endswith("/report-length")]), 3)
+
+    def test_legacy_topic_has_no_new_limit_or_count_request(self):
+        self.topic["reportBodyMaxWords"] = None
+        calls = self.run_topic()
+        self.assertEqual(len(self.completed(calls)), 1)
+        self.assertFalse(any(p.endswith("/report-length") for p, _ in calls))
+        self.assertNotIn("报告正文最多", (self.wd / "prompts/final-1.txt").read_text())
+
+    def test_word_limit_check_cannot_silently_fail_or_change_the_claimed_limit(self):
+        w = worker.Worker()
+        w.topic = {**self.topic, "reportBodyMaxWords": 1000}
+        wd = worker.ensure_workdir(w.topic)
+        worker.safe_write(wd, "final", "report.md", data=FINAL)
+        for result in [None, {}, {"bodyWords": True, "maxWords": 1000}, {"bodyWords": -1, "maxWords": 1000},
+                       {"bodyWords": 100, "maxWords": None}, {"bodyWords": 100, "maxWords": 20000}]:
+            with self.subTest(result=result), patch.object(worker, "api_retry", return_value=result):
+                with self.assertRaisesRegex(RuntimeError, "字数检查结果无效或上限"):
+                    w.report_length_problem(wd, {"report_file": "final/report.md"})
+        for limit in [True, "1000", 999, 20001, 1000.5]:
+            with self.subTest(limit=limit), self.assertRaisesRegex(RuntimeError, "正文上限无效"):
+                worker.report_length_prompt({"reportBodyMaxWords": limit})
 
     def test_initial_research_is_delivered_even_if_final_sources_omit_it(self):
         # 模拟宿主定稿只写“来源 A 已核实”；执行器仍须把首轮证据送到终审，而非只转交这个自述。

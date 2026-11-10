@@ -203,7 +203,7 @@ test('端到端：报告再次审议把完整快照交给各阶段，通过后�
   const raw = '# 测试报告\n\n> 版本：v2.3\n\n原报告正文。';
   const seed = s.app.store.createDraft({ raw, sourceName: '测试报告-v2.3.md', overrides: { target: 'new' }, actor: 'test' });
   const r = s.app.store.commitDraft(seed.id, { publish: true }, 'test').report;
-  const review = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, body: '核实来源' }, 'test');
+  const review = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000, body: '核实来源' }, 'test');
   const w = startWorker(s, { FAKE_REVIEW_CONTENT: raw });
   const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id = :id AND status = 'completed'", { id: review.id }));
   assert.ok(done, w.output());
