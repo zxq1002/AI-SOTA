@@ -1,5 +1,11 @@
-// 迁移测试用：撤销 v21（维护闸门）。
+// 迁移测试用：撤销 v22（报告正文上限）。
+export function undoV22(db) {
+  db.exec('ALTER TABLE topics DROP COLUMN report_body_max_words;');
+}
+
+// 迁移测试用：撤销 v21 及之后（维护闸门）。
 export function undoV21(db) {
+  undoV22(db);
   db.exec("DELETE FROM meta WHERE key = 'discussion_maintenance_mode';");
 }
 

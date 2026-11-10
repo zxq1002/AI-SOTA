@@ -38,7 +38,7 @@ async function setup(t, { push = true, mail = true, pushAvailable = true, mailAv
       const draft = app.store.createDraft({ sourceName: `待审议报告-${count}.md`, raw: '# 待审议报告\n\n原报告正文。',
         actor: 'test', overrides: { target: 'new', visibility: 'private' } });
       const report = app.store.commitDraft(draft.id, {}, 'test').report;
-      const topic = app.topics.createReportReview({ reportId: report.id, versionId: report.current_version_id, body: privateBody }, 'test');
+      const topic = app.topics.createReportReview({ reportId: report.id, versionId: report.current_version_id, reportBodyMaxWords: 1000, body: privateBody }, 'test');
       return { topic, report };
     }
     const created = app.topics.create({ title: `读者议题-${count}`, body: privateBody, email: readerEmail });
