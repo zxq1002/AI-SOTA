@@ -4,7 +4,7 @@
 # 完成以下工作（均可重复执行）：
 #   1. 安装基础依赖，创建模型用户 aidg 与持有站点令牌的调度器用户 aidg-worker；
 #   2. 把本机上传的讨论组项目文件解压到讨论目录（保留服务器上已有的 debates/ 讨论产物）；
-#   3. 安装或升级 Claude Code、Codex、Antigravity 与交互用的 claude-octopus 插件（AGENTS_UPDATE=false 时跳过安装与升级）；
+#   3. 安装或升级 Claude Code、Codex、Antigravity、OpenCode 与交互用的 claude-octopus 插件（AGENTS_UPDATE=false 时跳过安装与升级）；
 #   4. 检查三家 CLI 的登录状态，未登录时给出登录步骤；
 #   4a. 按讨论组项目的 .claude/octopus-pin.json 安装 council 使用的 Octopus 固定副本（不受 AGENTS_UPDATE 控制，失败即中止）；
 #   4c. Codex 终审只读沙箱所需的 AppArmor 配置（Ubuntu 官方 bwrap-userns-restrict，按部署前基线撤销）；
@@ -124,13 +124,14 @@ sudo -u "$DISCUSS_USER" -H env AGENTS_UPDATE="$AGENTS_UPDATE" PLUGIN_UPDATE="$PL
 set -uo pipefail
 # sudo -H 只设置 HOME，不切换工作目录；安装器不能沿用模型用户无权访问的部署账号目录。
 cd "$HOME" || exit 1
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"
 ver() { command -v "$1" >/dev/null 2>&1 && "$1" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1; }
 log=$(mktemp)
 # 安装地址均为官方文档给出的安装脚本：
 #   Claude Code  https://claude.ai/install.sh（原生安装，claude update 升级）
 #   Codex        https://chatgpt.com/codex/install.sh（同一脚本也用于升级）
 #   Antigravity  https://antigravity.google/cli/install.sh（agy update 升级）
+#   OpenCode     https://opencode.ai/install.sh（opencode update 升级）
 step_cli() { # $1 名称 $2 命令 $3 安装命令 $4 升级命令
   local before after
   before=$(ver "$2" || true)
@@ -149,6 +150,9 @@ if [ "$AGENTS_UPDATE" = "true" ]; then
   step_cli "Claude Code" claude "curl -fsSL https://claude.ai/install.sh | bash" "claude update"
   step_cli "Codex" codex "CODEX_NON_INTERACTIVE=1 curl -fsSL https://chatgpt.com/codex/install.sh | sh" "CODEX_NON_INTERACTIVE=1 curl -fsSL https://chatgpt.com/codex/install.sh | sh"
   step_cli "Antigravity" agy "curl -fsSL https://antigravity.google/cli/install.sh | bash" "agy update"
+  step_cli "OpenCode" opencode \
+    "curl -fsSL https://opencode.ai/install.sh | bash && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi" \
+    "(opencode update 2>/dev/null || opencode upgrade 2>/dev/null || curl -fsSL https://opencode.ai/install.sh | bash) && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi"
   # 插件市场安装的 claude-octopus：供服务器上交互排障使用 /octo。讨论组 council 使用 4a 安装的固定副本，
   # 不依赖这里的安装与升级（锁定到不含固定副本机制的旧讨论组版本时，council 才回退使用这里的安装）
   if command -v claude >/dev/null 2>&1; then
@@ -215,6 +219,9 @@ else need+=("claude"); fi
 if command -v codex >/dev/null 2>&1 && codex login status >/dev/null 2>&1; then echo "  ✓ Codex 已登录"; else need+=("codex"); fi
 command -v agy >/dev/null 2>&1 || need+=("agy")
 echo "  - Antigravity 登录状态无法自动检测：执行器每个阶段前运行讨论组额度检查时会探测一次"
+if command -v opencode >/dev/null 2>&1; then
+  echo "  ✓ OpenCode 已就绪 $(ver opencode || true)"
+fi
 if [ ${#need[@]} -gt 0 ]; then
   echo "NEED_LOGIN ${need[*]}"
 fi

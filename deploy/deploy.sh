@@ -14,7 +14,7 @@
 # 选项：
 #   --config <文件>        指定配置文件，默认 deploy/deploy.env
 #   --skip-tests           跳过本地测试
-#   --skip-agents          跳过讨论组 CLI（Claude Code、Codex、Antigravity、claude-octopus）的安装与升级检查
+#   --skip-agents          跳过讨论组 CLI（Claude Code、Codex、Antigravity、OpenCode、claude-octopus）的安装与升级检查
 #   --restart-worker       执行器正在讨论时也立即重启它（当前阶段会从头重做）
 #   --discuss-repo <目录>  讨论组项目目录，优先于 deploy.env 中的 DISCUSS_REPO_DIR
 #   --discuss-ref <提交>   同步讨论组项目的指定提交或标签，优先于 DISCUSS_REPO_REF；默认为 discuss/discussion-group.lock
@@ -546,6 +546,7 @@ setup_discuss() {
     case " $need " in *" claude "*) printf '      claude                     # 按提示 /login；无浏览器时复制链接到本机浏览器授权，再粘贴授权码\n' ;; esac
     case " $need " in *" codex "*) printf '      codex login --device-auth  # 设备码登录\n' ;; esac
     case " $need " in *" agy "*) printf '      agy                        # 按提示登录 Google 账号\n' ;; esac
+    case " $need " in *" opencode "*) printf '      opencode auth login        # 连接模型服务商集成\n' ;; esac
   fi
 }
 
