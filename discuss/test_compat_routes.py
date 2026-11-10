@@ -157,7 +157,8 @@ class LoopbackProxyTests(unittest.TestCase):
 
                 req = urllib.request.Request(
                     f"{self.proxy.base_url}/v1/messages",
-                    data=json.dumps({"model": "claude-seat-model", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                    data=json.dumps({"model": "claude-seat-model", "metadata": {"user_id": "native-session"},
+                                     "messages": [{"role": "user", "content": "hi"}]}).encode(),
                     headers={"x-api-key": token, "Content-Type": "application/json"},
                     method="POST"
                 )
@@ -169,6 +170,7 @@ class LoopbackProxyTests(unittest.TestCase):
             # 验证上游收到的请求已被改写为映射的 upstreamModel 且携带注入的 secret
             self.assertEqual(len(captured), 1)
             self.assertEqual(captured[0]["body"]["model"], "upstream-actual-model")
+            self.assertEqual(captured[0]["body"]["metadata"], {"user_id": "native-session"})
             auth_val = captured[0]["headers"].get("X-api-key") or captured[0]["headers"].get("x-api-key") or captured[0]["headers"].get("X-Api-Key")
             self.assertEqual(auth_val, "secret-api-key")
 
@@ -202,6 +204,90 @@ class LoopbackProxyTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.opener.open(req)
         self.assertEqual(ctx.exception.code, 403)
+
+    def test_deepseek_cache_identity_is_stable_without_merging_seat_evidence(self):
+        captured = []
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                captured.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                data = json.dumps({"model": "deepseek-flash"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        route = {"id": "deepseek-test", "version": "1", "originVendor": "deepseek", "modelFamily": "deepseek",
+                 "endpoint": f"http://127.0.0.1:{server.server_port}", "credentialRef": "test-ref",
+                 "models": {"seat-model": {"upstreamModel": "deepseek-flash"}}}
+        tokens = []
+        with patch.object(worker, "load_route_secret", return_value="test-secret"):
+            for index, seat in enumerate(("host", "primary-chair", "verifier")):
+                token = self.proxy.issue_token("topic-cache", index + 1, "lease-" + str(index), "r" + str(index + 1),
+                    index + 1, index + 1, seat, "seat-model", route, call_id="call-" + str(index))
+                tokens.append(token)
+                body = {"model": "seat-model", "output_config": {"effort": "high"},
+                        "metadata": {"user_id": "cli-session-" + str(index), "other": "keep"},
+                        "messages": [{"role": "user", "content": "Shared synthetic source.\nRole: " + seat}]}
+                request = urllib.request.Request(self.proxy.base_url + "/v1/messages", data=json.dumps(body).encode(),
+                    headers={"x-api-key": token, "Content-Type": "application/json"})
+                with self.opener.open(request) as response:
+                    response.read()
+        self.assertEqual(len(set(tokens)), 3)
+        self.assertEqual(len({row["metadata"]["user_id"] for row in captured}), 1)
+        self.assertTrue(captured[0]["metadata"]["user_id"].startswith("ai_sota_"))
+        self.assertNotIn("topic-cache", captured[0]["metadata"]["user_id"])
+        # 缓存身份不能作为凭据使用，三个席位仍是独立认证和独立证据链。
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.opener.open(urllib.request.Request(self.proxy.base_url + "/v1/messages", data=b'{}',
+                headers={"x-api-key": captured[0]["metadata"]["user_id"]}))
+        self.assertEqual(error.exception.code, 401)
+        for index, row in enumerate(captured):
+            self.assertEqual(row["model"], "deepseek-flash")
+            self.assertEqual(row["output_config"], {"effort": "high"})
+            self.assertEqual(row["metadata"]["other"], "keep")
+            evidence = self.proxy.tokens[tokens[index]]["evidence"]
+            deadline = time.monotonic() + 2
+            while not evidence and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(evidence), 1)
+            self.assertEqual(evidence[0]["seat"], ("host", "primary-chair", "verifier")[index])
+            self.assertEqual(evidence[0]["callId"], "call-" + str(index))
+            self.assertTrue(evidence[0]["modelVerified"])
+            self.assertEqual(evidence[0]["canonicalOriginKey"], "deepseek:deepseek")
+
+    def test_cache_identity_keeps_topic_route_and_provider_boundaries(self):
+        route = {"id": "route", "version": "1", "endpoint": "https://upstream.example.test",
+                 "originVendor": "deepseek", "models": {"model": {"upstreamModel": "deepseek-flash"}}}
+        identity = worker.route_cache_user_id(route, "model", "topic-1")
+        self.assertNotEqual(identity, worker.route_cache_user_id(route, "model", "topic-2"))
+        for key in ("id", "version", "endpoint"):
+            self.assertNotEqual(identity, worker.route_cache_user_id(dict(route, **{key: "other"}), "model", "topic-1"))
+        self.assertIsNone(worker.route_cache_user_id(route, "model", ""))
+        self.assertIsNone(worker.route_cache_user_id(dict(route, originVendor="anthropic"), "model", "topic-1"))
+        mixed = dict(route, models={"model": {"originVendor": "anthropic"}, "deepseek": {"originVendor": "deepseek"}})
+        self.assertIsNone(worker.route_cache_user_id(mixed, "model", "topic-1"))
+        self.assertEqual(identity, worker.route_cache_user_id(mixed, "deepseek", "topic-1"))
+
+    def test_cache_identity_normalizes_equivalent_version_and_endpoint_formats(self):
+        route = {"id": "route", "version": "1", "endpoint": "https://upstream.example.test/anthropic",
+                 "originVendor": "deepseek"}
+        expected = worker.route_cache_user_id(route, "model", "topic-1")
+        for version in (1, "1", None):
+            for suffix in ("", "/", "///"):
+                with self.subTest(version=version, suffix=suffix):
+                    equivalent = dict(route, version=version, endpoint=route["endpoint"] + suffix)
+                    self.assertEqual(expected, worker.route_cache_user_id(equivalent, "model", "topic-1"))
+        self.assertNotEqual(expected, worker.route_cache_user_id(dict(route, version="2"), "model", "topic-1"))
+        self.assertNotEqual(expected, worker.route_cache_user_id(dict(route, endpoint=route["endpoint"] + "/other"), "model", "topic-1"))
 
     def test_missing_or_invalid_secret_never_contacts_upstream(self):
         token = self.proxy.issue_token("t", 1, "l", "r2", 1, 2, "verifier", "seat-model", {
@@ -473,6 +559,8 @@ class CouncilDispatchResponseTests(unittest.TestCase):
 
         def cli(cmd, *, input_text, **_):
             job = json.loads(input_text)
+            self.assertEqual(job["prompt"], "核验\n\nSeat responsibility:\n核验")
+            self.assertNotIn("apiKey", job)
             for _ in responses:
                 req = urllib.request.Request(self.proxy.base_url + "/v1/messages",
                       data=json.dumps({"model": job["model"]}).encode(), headers={"x-api-key": job["token"]})
@@ -965,6 +1053,75 @@ class ObjectionProtocolAndQuorumTests(unittest.TestCase):
             self.assertEqual(resolved["sourceContent"], source)
             self.assertTrue(w.objection_resolved(resolved, "final-sha"))
             self.assertEqual(resolved["resolution"]["verdict"], "ACCEPT_FIX")
+
+    def test_shared_source_references_preserve_private_hashes_and_all_dispositions(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "STATE_DIR", Path(tmp) / "state"), \
+             patch.object(worker, "load_report_snapshot", return_value=(None, None)):
+            wd = Path(tmp) / "wd"
+            wd.mkdir()
+            w = worker.Worker.__new__(worker.Worker)
+            w.topic, w.trusted_verdicts = {"publicId": "shared-source"}, {}
+            source = ('核验原文 😀 "引用"\r\n' * 400) + "结束"
+            digest = hashlib.sha256(source.encode()).hexdigest()
+            items = [{"id": f"{n:064x}", "stage": "r3", "sourceFile": "verifier.md",
+                      "location": f"verifier.md:{n + 1}", "fileSha256": digest,
+                      "sourceContent": source, "status": "OPEN"} for n in range(3)]
+            w.save_objections_ledger(wd, {"version": 1, "items": items})
+            (wd / "final.md").write_text("终稿已逐项处理")
+            result = {"report_file": "final.md", "objection_dispositions": {
+                item["id"]: {"action": "FIX", "location": "终稿", "explanation": "修复依据"} for item in items}}
+            materials = w.review_materials(wd, result)
+            packed = json.loads(materials["objections"])
+            self.assertIn("sourceRef", materials["request"])
+            self.assertEqual([row.get("sourceRef") for row in packed], [None, items[0]["id"], items[0]["id"]])
+            self.assertEqual(w.load_objections_ledger(wd)["items"], items)
+            for kind in ("unknown", "forward", "different-hash", "both", "changed-source"):
+                altered = copy.deepcopy(packed)
+                if kind == "unknown": altered[1]["sourceRef"] = "f" * 64
+                elif kind == "forward": altered[1]["sourceRef"] = items[2]["id"]
+                elif kind == "different-hash": altered[1]["fileSha256"] = "b" * 64
+                elif kind == "both": altered[1]["sourceContent"] = source
+                else: altered[0]["sourceContent"].append("篡改")
+                with self.subTest(kind=kind), self.assertRaises(RuntimeError):
+                    w.resolve_topic_objections(wd, {item["id"]: "ACCEPT_FIX" for item in items}, "final-sha", altered)
+                self.assertEqual(w.load_objections_ledger(wd)["items"], items)
+            w.resolve_topic_objections(wd, {item["id"]: "ACCEPT_FIX" for item in items}, "final-sha", packed)
+            resolved = w.load_objections_ledger(wd)["items"]
+            self.assertTrue(all(w.objection_resolved(item, "final-sha") for item in resolved))
+            self.assertTrue(all(item["sourceContent"] == source and "sourceRef" not in item for item in resolved))
+
+    def test_shared_text_with_distinct_digest_spellings_roundtrips_and_reconciles(self):
+        """摘要大小写都可通过既有校验，但引用必须与展开时的摘要表示相同。"""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "STATE_DIR", Path(tmp) / "state"), \
+             patch.object(worker, "load_report_snapshot", return_value=(None, None)):
+            wd = Path(tmp) / "wd"
+            wd.mkdir()
+            w = worker.Worker.__new__(worker.Worker)
+            w.topic, w.trusted_verdicts = {"publicId": "digest-spelling"}, {}
+            source = "完整核验原文与可追溯定位。\n" * 100
+            digest = hashlib.sha256(source.encode()).hexdigest()
+            items = [{"id": f"{n:064x}", "stage": "r3", "sourceFile": f"verifier-{n}.md",
+                      "location": f"verifier-{n}.md:1", "sourceContent": source,
+                      "fileSha256": digest if n % 2 == 0 else digest.upper(), "status": "OPEN"}
+                     for n in range(4)]
+            w.save_objections_ledger(wd, {"version": 1, "items": items})
+            (wd / "final.md").write_text("终稿已处理全部异议")
+            result = {"report_file": "final.md", "objection_dispositions": {
+                item["id"]: {"action": "FIX", "location": "终稿", "explanation": "修复依据"} for item in items}}
+            packed = json.loads(w.review_materials(wd, result)["objections"])
+            self.assertEqual([row.get("sourceRef") for row in packed], [None, None, items[0]["id"], items[1]["id"]])
+            restored = worker.expand_review_objections(packed)
+            self.assertEqual([w.objection_digest(row) for row in restored], [w.objection_digest(row) for row in items])
+            altered = copy.deepcopy(packed)
+            altered[2]["sourceRef"] = items[1]["id"]
+            verdicts = {item["id"]: "ACCEPT_FIX" for item in items}
+            with self.assertRaisesRegex(RuntimeError, "原文引用无效或摘要不一致"):
+                w.resolve_topic_objections(wd, verdicts, "final-sha", altered)
+            self.assertEqual(w.load_objections_ledger(wd)["items"], items)
+            w.resolve_topic_objections(wd, verdicts, "final-sha", packed)
+            resolved = w.load_objections_ledger(wd)["items"]
+            self.assertTrue(all(w.objection_resolved(item, "final-sha") for item in resolved))
+            self.assertEqual([item["fileSha256"] for item in resolved], [item["fileSha256"] for item in items])
 
     def test_resolve_topic_objections_only_updates_current_verdicts(self):
         with tempfile.TemporaryDirectory() as tmp:
