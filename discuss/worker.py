@@ -298,7 +298,9 @@ def route_cache_user_id(route, model, topic_pid):
         return None
     # 不包含 CLI session、席位、阶段、尝试或领取代次，让同题共用资料可跨独立进程命中。
     # 议题及登记路由边界仍分开，且不把业务标识明文发送给上游。
-    scope = [API, route.get("id"), route.get("version"), route.get("endpoint"), str(topic_pid)]
+    version = str(route.get("version") or "1")
+    endpoint = (route.get("endpoint") or "").rstrip("/")
+    scope = [API, route.get("id"), version, endpoint, str(topic_pid)]
     digest = hashlib.sha256(json.dumps(scope, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     return "ai_sota_" + digest
 
@@ -2215,7 +2217,8 @@ def render_review_objections(items):
         source = row.get("sourceContent")
         if isinstance(source, str) and source:
             digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
-            first = sources.get(digest)
+            source_key = (row.get("fileSha256"), digest)
+            first = sources.get(source_key)
             if first is not None:
                 # 只引用本材料中已出现的完整原文；不跨任务、轮次或终审复用裁决。
                 row.pop("sourceContent")
@@ -2223,7 +2226,7 @@ def render_review_objections(items):
             else:
                 oid = row.get("id")
                 if isinstance(oid, str) and re.fullmatch(r"[a-f0-9]{64}", oid):
-                    sources[digest] = oid
+                    sources[source_key] = oid
                 if len(source) > REVIEW_SOURCE_CHUNK_CHARS:
                     row["sourceContent"] = [source[i:i + REVIEW_SOURCE_CHUNK_CHARS]
                                             for i in range(0, len(source), REVIEW_SOURCE_CHUNK_CHARS)]

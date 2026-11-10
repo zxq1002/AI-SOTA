@@ -277,6 +277,18 @@ class LoopbackProxyTests(unittest.TestCase):
         self.assertIsNone(worker.route_cache_user_id(mixed, "model", "topic-1"))
         self.assertEqual(identity, worker.route_cache_user_id(mixed, "deepseek", "topic-1"))
 
+    def test_cache_identity_normalizes_equivalent_version_and_endpoint_formats(self):
+        route = {"id": "route", "version": "1", "endpoint": "https://upstream.example.test/anthropic",
+                 "originVendor": "deepseek"}
+        expected = worker.route_cache_user_id(route, "model", "topic-1")
+        for version in (1, "1", None):
+            for suffix in ("", "/", "///"):
+                with self.subTest(version=version, suffix=suffix):
+                    equivalent = dict(route, version=version, endpoint=route["endpoint"] + suffix)
+                    self.assertEqual(expected, worker.route_cache_user_id(equivalent, "model", "topic-1"))
+        self.assertNotEqual(expected, worker.route_cache_user_id(dict(route, version="2"), "model", "topic-1"))
+        self.assertNotEqual(expected, worker.route_cache_user_id(dict(route, endpoint=route["endpoint"] + "/other"), "model", "topic-1"))
+
     def test_missing_or_invalid_secret_never_contacts_upstream(self):
         token = self.proxy.issue_token("t", 1, "l", "r2", 1, 2, "verifier", "seat-model", {
             "id": "route-test", "endpoint": "http://127.0.0.1:9", "credentialRef": "test-ref",
@@ -1077,6 +1089,39 @@ class ObjectionProtocolAndQuorumTests(unittest.TestCase):
             resolved = w.load_objections_ledger(wd)["items"]
             self.assertTrue(all(w.objection_resolved(item, "final-sha") for item in resolved))
             self.assertTrue(all(item["sourceContent"] == source and "sourceRef" not in item for item in resolved))
+
+    def test_shared_text_with_distinct_digest_spellings_roundtrips_and_reconciles(self):
+        """摘要大小写都可通过既有校验，但引用必须与展开时的摘要表示相同。"""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "STATE_DIR", Path(tmp) / "state"), \
+             patch.object(worker, "load_report_snapshot", return_value=(None, None)):
+            wd = Path(tmp) / "wd"
+            wd.mkdir()
+            w = worker.Worker.__new__(worker.Worker)
+            w.topic, w.trusted_verdicts = {"publicId": "digest-spelling"}, {}
+            source = "完整核验原文与可追溯定位。\n" * 100
+            digest = hashlib.sha256(source.encode()).hexdigest()
+            items = [{"id": f"{n:064x}", "stage": "r3", "sourceFile": f"verifier-{n}.md",
+                      "location": f"verifier-{n}.md:1", "sourceContent": source,
+                      "fileSha256": digest if n % 2 == 0 else digest.upper(), "status": "OPEN"}
+                     for n in range(4)]
+            w.save_objections_ledger(wd, {"version": 1, "items": items})
+            (wd / "final.md").write_text("终稿已处理全部异议")
+            result = {"report_file": "final.md", "objection_dispositions": {
+                item["id"]: {"action": "FIX", "location": "终稿", "explanation": "修复依据"} for item in items}}
+            packed = json.loads(w.review_materials(wd, result)["objections"])
+            self.assertEqual([row.get("sourceRef") for row in packed], [None, None, items[0]["id"], items[1]["id"]])
+            restored = worker.expand_review_objections(packed)
+            self.assertEqual([w.objection_digest(row) for row in restored], [w.objection_digest(row) for row in items])
+            altered = copy.deepcopy(packed)
+            altered[2]["sourceRef"] = items[1]["id"]
+            verdicts = {item["id"]: "ACCEPT_FIX" for item in items}
+            with self.assertRaisesRegex(RuntimeError, "原文引用无效或摘要不一致"):
+                w.resolve_topic_objections(wd, verdicts, "final-sha", altered)
+            self.assertEqual(w.load_objections_ledger(wd)["items"], items)
+            w.resolve_topic_objections(wd, verdicts, "final-sha", packed)
+            resolved = w.load_objections_ledger(wd)["items"]
+            self.assertTrue(all(w.objection_resolved(item, "final-sha") for item in resolved))
+            self.assertEqual([item["fileSha256"] for item in resolved], [item["fileSha256"] for item in items])
 
     def test_resolve_topic_objections_only_updates_current_verdicts(self):
         with tempfile.TemporaryDirectory() as tmp:
