@@ -4,7 +4,7 @@
 # 用法：agent-launch.sh [--cgroup <名称>] <命令> [参数...]
 set -euo pipefail
 unset DISCUSS_WORKER_TOKEN SOTA_API WORKER_ENV_FILE
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
 if [ "${1:-}" = "--cgroup" ]; then
   # 调度器为每次运行分配独立 cgroup，结束时整组回收；若 sudo 的 PAM 会话把进程移出该 cgroup，则拒绝运行
   expected="$2"
