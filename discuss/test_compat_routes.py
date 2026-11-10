@@ -157,7 +157,8 @@ class LoopbackProxyTests(unittest.TestCase):
 
                 req = urllib.request.Request(
                     f"{self.proxy.base_url}/v1/messages",
-                    data=json.dumps({"model": "claude-seat-model", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                    data=json.dumps({"model": "claude-seat-model", "metadata": {"user_id": "native-session"},
+                                     "messages": [{"role": "user", "content": "hi"}]}).encode(),
                     headers={"x-api-key": token, "Content-Type": "application/json"},
                     method="POST"
                 )
@@ -169,6 +170,7 @@ class LoopbackProxyTests(unittest.TestCase):
             # 验证上游收到的请求已被改写为映射的 upstreamModel 且携带注入的 secret
             self.assertEqual(len(captured), 1)
             self.assertEqual(captured[0]["body"]["model"], "upstream-actual-model")
+            self.assertEqual(captured[0]["body"]["metadata"], {"user_id": "native-session"})
             auth_val = captured[0]["headers"].get("X-api-key") or captured[0]["headers"].get("x-api-key") or captured[0]["headers"].get("X-Api-Key")
             self.assertEqual(auth_val, "secret-api-key")
 
@@ -202,6 +204,78 @@ class LoopbackProxyTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.opener.open(req)
         self.assertEqual(ctx.exception.code, 403)
+
+    def test_deepseek_cache_identity_is_stable_without_merging_seat_evidence(self):
+        captured = []
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                captured.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                data = json.dumps({"model": "deepseek-flash"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        route = {"id": "deepseek-test", "version": "1", "originVendor": "deepseek", "modelFamily": "deepseek",
+                 "endpoint": f"http://127.0.0.1:{server.server_port}", "credentialRef": "test-ref",
+                 "models": {"seat-model": {"upstreamModel": "deepseek-flash"}}}
+        tokens = []
+        with patch.object(worker, "load_route_secret", return_value="test-secret"):
+            for index, seat in enumerate(("host", "primary-chair", "verifier")):
+                token = self.proxy.issue_token("topic-cache", index + 1, "lease-" + str(index), "r" + str(index + 1),
+                    index + 1, index + 1, seat, "seat-model", route, call_id="call-" + str(index))
+                tokens.append(token)
+                body = {"model": "seat-model", "output_config": {"effort": "high"},
+                        "metadata": {"user_id": "cli-session-" + str(index), "other": "keep"},
+                        "messages": [{"role": "user", "content": "Shared synthetic source.\nRole: " + seat}]}
+                request = urllib.request.Request(self.proxy.base_url + "/v1/messages", data=json.dumps(body).encode(),
+                    headers={"x-api-key": token, "Content-Type": "application/json"})
+                with self.opener.open(request) as response:
+                    response.read()
+        self.assertEqual(len(set(tokens)), 3)
+        self.assertEqual(len({row["metadata"]["user_id"] for row in captured}), 1)
+        self.assertTrue(captured[0]["metadata"]["user_id"].startswith("ai_sota_"))
+        self.assertNotIn("topic-cache", captured[0]["metadata"]["user_id"])
+        # 缓存身份不能作为凭据使用，三个席位仍是独立认证和独立证据链。
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.opener.open(urllib.request.Request(self.proxy.base_url + "/v1/messages", data=b'{}',
+                headers={"x-api-key": captured[0]["metadata"]["user_id"]}))
+        self.assertEqual(error.exception.code, 401)
+        for index, row in enumerate(captured):
+            self.assertEqual(row["model"], "deepseek-flash")
+            self.assertEqual(row["output_config"], {"effort": "high"})
+            self.assertEqual(row["metadata"]["other"], "keep")
+            evidence = self.proxy.tokens[tokens[index]]["evidence"]
+            deadline = time.monotonic() + 2
+            while not evidence and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(evidence), 1)
+            self.assertEqual(evidence[0]["seat"], ("host", "primary-chair", "verifier")[index])
+            self.assertEqual(evidence[0]["callId"], "call-" + str(index))
+            self.assertTrue(evidence[0]["modelVerified"])
+            self.assertEqual(evidence[0]["canonicalOriginKey"], "deepseek:deepseek")
+
+    def test_cache_identity_keeps_topic_route_and_provider_boundaries(self):
+        route = {"id": "route", "version": "1", "endpoint": "https://upstream.example.test",
+                 "originVendor": "deepseek", "models": {"model": {"upstreamModel": "deepseek-flash"}}}
+        identity = worker.route_cache_user_id(route, "model", "topic-1")
+        self.assertNotEqual(identity, worker.route_cache_user_id(route, "model", "topic-2"))
+        for key in ("id", "version", "endpoint"):
+            self.assertNotEqual(identity, worker.route_cache_user_id(dict(route, **{key: "other"}), "model", "topic-1"))
+        self.assertIsNone(worker.route_cache_user_id(route, "model", ""))
+        self.assertIsNone(worker.route_cache_user_id(dict(route, originVendor="anthropic"), "model", "topic-1"))
+        mixed = dict(route, models={"model": {"originVendor": "anthropic"}, "deepseek": {"originVendor": "deepseek"}})
+        self.assertIsNone(worker.route_cache_user_id(mixed, "model", "topic-1"))
+        self.assertEqual(identity, worker.route_cache_user_id(mixed, "deepseek", "topic-1"))
 
     def test_missing_or_invalid_secret_never_contacts_upstream(self):
         token = self.proxy.issue_token("t", 1, "l", "r2", 1, 2, "verifier", "seat-model", {
@@ -473,6 +547,8 @@ class CouncilDispatchResponseTests(unittest.TestCase):
 
         def cli(cmd, *, input_text, **_):
             job = json.loads(input_text)
+            self.assertEqual(job["prompt"], "核验\n\nSeat responsibility:\n核验")
+            self.assertNotIn("apiKey", job)
             for _ in responses:
                 req = urllib.request.Request(self.proxy.base_url + "/v1/messages",
                       data=json.dumps({"model": job["model"]}).encode(), headers={"x-api-key": job["token"]})

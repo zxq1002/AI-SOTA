@@ -291,6 +291,18 @@ def claude_route_runtime(route, model):
     return model, {}
 
 
+def route_cache_user_id(route, model, topic_pid):
+    """DeepSeek 的缓存身份按议题稳定；不是凭据，也不参与席位认证或计票。"""
+    mapped = ((route or {}).get("models") or {}).get(model) or ((route or {}).get("models") or {}).get("*") or {}
+    if (mapped.get("originVendor") or (route or {}).get("originVendor")) != "deepseek" or not topic_pid:
+        return None
+    # 不包含 CLI session、席位、阶段、尝试或领取代次，让同题共用资料可跨独立进程命中。
+    # 议题及登记路由边界仍分开，且不把业务标识明文发送给上游。
+    scope = [API, route.get("id"), route.get("version"), route.get("endpoint"), str(topic_pid)]
+    digest = hashlib.sha256(json.dumps(scope, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return "ai_sota_" + digest
+
+
 class CouncilSeatCLIError(RuntimeError):
     """只包含固定错误类别和数字的席位失败说明，可安全返回宿主。"""
 
@@ -468,8 +480,16 @@ class LoopbackProxy:
                     self._send_error_json(403, "invalid_request_error", f"Model {req_model} is not registered in route {route.get('id')}")
                     return
 
+                rewrite_body = False
                 if body_json and upstream_model and upstream_model != req_model:
                     body_json["model"] = upstream_model
+                    rewrite_body = True
+                cache_user = route_cache_user_id(route, req_model, token_record.get("topicPublicId"))
+                metadata = body_json.get("metadata") if body_json else None
+                if cache_user and body_json and (metadata is None or isinstance(metadata, dict)):
+                    body_json["metadata"] = {**(metadata or {}), "user_id": cache_user}
+                    rewrite_body = True
+                if rewrite_body:
                     body_bytes = json.dumps(body_json).encode("utf-8")
 
                 endpoint = route.get("endpoint") or "https://api.anthropic.com"
@@ -3745,7 +3765,8 @@ class CouncilDispatch:
             cli_model, runtime_env = claude_route_runtime(route, row["model"])
             job = {"endpoint": proxy.base_url, "token": token, "model": cli_model, "effort": row.get("effort"),
                    "runtimeEnv": runtime_env,
-                   "prompt": row["responsibility"] + "\n\n" + prompt}
+                   # 共用资料前缀不混入逐席职责；职责仍来自冻结计划，不能由宿主改写。
+                   "prompt": prompt + "\n\nSeat responsibility:\n" + row["responsibility"]}
             try:
                 proc = run_agent(["--trusted-council-seat"], timeout=timeout, cwd="/", user=SEAT_USER,
                                  input_text=json.dumps(job, ensure_ascii=False),
