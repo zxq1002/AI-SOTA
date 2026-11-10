@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.8"
+VERSION = "1.7.9"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2187,16 +2187,45 @@ REVIEW_SOURCE_CHUNK_CHARS = 128
 
 
 def render_review_objections(items):
-    """只改变终审展示格式；私有原文、异议 ID、摘要及处置申报保持不变。"""
+    """同一原文仅交付一份，异议仍逐项裁决；私有账本与原文摘要不变。"""
     rows = []
+    sources = {}
     for item in items:
         row = dict(item)
         source = row.get("sourceContent")
-        if isinstance(source, str) and len(source) > REVIEW_SOURCE_CHUNK_CHARS:
-            row["sourceContent"] = [source[i:i + REVIEW_SOURCE_CHUNK_CHARS]
-                                    for i in range(0, len(source), REVIEW_SOURCE_CHUNK_CHARS)]
+        if isinstance(source, str) and source:
+            digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+            first = sources.get(digest)
+            if first is not None:
+                # 只引用本材料中已出现的完整原文；不跨任务、轮次或终审复用裁决。
+                row.pop("sourceContent")
+                row["sourceRef"] = first
+            else:
+                oid = row.get("id")
+                if isinstance(oid, str) and re.fullmatch(r"[a-f0-9]{64}", oid):
+                    sources[digest] = oid
+                if len(source) > REVIEW_SOURCE_CHUNK_CHARS:
+                    row["sourceContent"] = [source[i:i + REVIEW_SOURCE_CHUNK_CHARS]
+                                            for i in range(0, len(source), REVIEW_SOURCE_CHUNK_CHARS)]
         rows.append(row)
     return json.dumps(rows, ensure_ascii=False, indent=2)
+
+
+def expand_review_objections(items):
+    """核销前恢复同一份终审材料中的原文引用，再按原私有账本摘要对账。"""
+    expanded, sources = [], {}
+    for item in items:
+        row = dict(item)
+        if "sourceRef" in row:
+            ref = row.pop("sourceRef")
+            if ("sourceContent" in row or not isinstance(ref, str) or ref not in sources
+                    or row.get("fileSha256") != sources[ref].get("fileSha256")):
+                raise RuntimeError("终审异议原文引用无效或摘要不一致")
+            row["sourceContent"] = sources[ref]["sourceContent"]
+        elif "sourceContent" in row:
+            sources[row.get("id")] = row
+        expanded.append(row)
+    return expanded
 
 
 def prose_lines(text):
@@ -2368,7 +2397,7 @@ def review_request(topic, base_record, materials):
            "第二位：结论不变的内容完善与事实纠正；第三位：只改措辞、格式、链接、笔误）。不符时作为建议列出，不据此投 REVISE。\n"
            if topic.get("kind") == "report_review" else "")
         + ("\n7. 逐项核对第三方核验异议（见 objections.json）。对每项异议，在倒数两行之前输出：\n"
-           "   sourceContent 为原文字符串或有序分片数组；数组各片直接拼接即为完整原文，不额外插入换行。分片不是原文行号，定位仍以 sourceFile、location 为准。\n"
+           "   sourceContent 为完整原文字符串或有序分片数组，数组各片直接拼接且不另加换行。若条目含 sourceRef，按该完整异议 ID 读取同一 objections.json 中首项的 sourceContent；相同原文只交付一次，每个异议仍须独立核对和裁决。分片不是原文行号，各项定位仍以各自 sourceFile、location 为准。\n"
            "   OBJECTION_VERDICT: <完整机器 ID> ACCEPT_FIX|ACCEPT_REBUTTAL|REJECT\n"
            "   核对申报的 proposedDisposition。FIX 须能在终稿定位修复证据；REBUTTAL 须核实终稿中的反驳依据。申报有误或证据不足时投 REJECT。\n"
            if "objections" in materials else "")
@@ -2409,12 +2438,13 @@ def derive_review(raw_events, stderr_text, code, timed_out, overflow, materials,
             items = json.loads(materials["objections"])
             if not isinstance(items, list) or not items:
                 raise ValueError("empty objections")
+            items = expand_review_objections(items)
             for item in items:
                 oid = item["id"]
                 if not re.fullmatch(r"[a-f0-9]{64}", oid) or oid in expected:
                     raise ValueError("invalid objection id")
                 expected[oid] = {"FIX": "ACCEPT_FIX", "REBUTTAL": "ACCEPT_REBUTTAL"}[item["proposedDisposition"]["action"]]
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, RuntimeError):
             reasons.append("终审异议材料缺少唯一合法的 ID 或处置类别")
 
     if reply.invalid_lines:
@@ -4343,7 +4373,7 @@ class Worker:
 
     def resolve_topic_objections(self, wd, verdicts, final_report_sha256=None, reviewed_items=None):
         ledger = self.load_objections_ledger(wd)
-        reviewed = {item["id"]: self.objection_digest(item) for item in (reviewed_items or [])}
+        reviewed = {item["id"]: self.objection_digest(item) for item in expand_review_objections(reviewed_items or [])}
         if not set(verdicts) <= {item["id"] for item in ledger["items"]}:
             raise RuntimeError("终审裁决的异议不在当前私有账本中")
         for item in ledger["items"]:

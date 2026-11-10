@@ -515,6 +515,14 @@ class Derivation(unittest.TestCase):
         self.assertEqual(worker.review_delivery(single_lines, {"objections": old})["objections"]["missing"], 3)
 
         rendered = worker.render_review_objections(items)
+        packed = json.loads(rendered)
+        self.assertEqual(sum("sourceContent" in row for row in packed), 3)
+        self.assertEqual(sum("sourceRef" in row for row in packed), 13)
+        self.assertEqual([row["id"] for row in packed], [row["id"] for row in items])
+        restored = worker.expand_review_objections(packed)
+        for actual, original in zip(restored, items):
+            self.assertEqual(worker.Worker.objection_digest(actual), worker.Worker.objection_digest(original))
+        self.assertLess(len(rendered.encode()), len(old.encode()) / 3)
         self.assertTrue(all(len(line.encode()) < 1024 for line in rendered.splitlines()))
         materials = {"final": "终稿", "request": "审查要求", "diff": "差异", "objections": rendered}
         commands = []
@@ -545,7 +553,7 @@ class Derivation(unittest.TestCase):
         complete = derive(commands)
         self.assertTrue(complete["passed"], complete["reasons"])
         self.assertEqual(len(complete["objection_verdicts"]), 16)
-        # 同一原文多次出现：删除它所有副本中的一个分片，完整裁决也不能掩盖漏读。
+        # 共用原文仍须完整交付：只读引用或漏读一个分片，完整裁决也不能掩盖漏读。
         omitted = next(line for line in rendered.splitlines() if '"原文0-' in line)
         partial = [(cmd, "".join(row for row in output.splitlines(keepends=True)
                                 if row.split("\t", 1)[-1].rstrip() != omitted), code)

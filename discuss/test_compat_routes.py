@@ -966,6 +966,42 @@ class ObjectionProtocolAndQuorumTests(unittest.TestCase):
             self.assertTrue(w.objection_resolved(resolved, "final-sha"))
             self.assertEqual(resolved["resolution"]["verdict"], "ACCEPT_FIX")
 
+    def test_shared_source_references_preserve_private_hashes_and_all_dispositions(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "STATE_DIR", Path(tmp) / "state"), \
+             patch.object(worker, "load_report_snapshot", return_value=(None, None)):
+            wd = Path(tmp) / "wd"
+            wd.mkdir()
+            w = worker.Worker.__new__(worker.Worker)
+            w.topic, w.trusted_verdicts = {"publicId": "shared-source"}, {}
+            source = ('核验原文 😀 "引用"\r\n' * 400) + "结束"
+            digest = hashlib.sha256(source.encode()).hexdigest()
+            items = [{"id": f"{n:064x}", "stage": "r3", "sourceFile": "verifier.md",
+                      "location": f"verifier.md:{n + 1}", "fileSha256": digest,
+                      "sourceContent": source, "status": "OPEN"} for n in range(3)]
+            w.save_objections_ledger(wd, {"version": 1, "items": items})
+            (wd / "final.md").write_text("终稿已逐项处理")
+            result = {"report_file": "final.md", "objection_dispositions": {
+                item["id"]: {"action": "FIX", "location": "终稿", "explanation": "修复依据"} for item in items}}
+            materials = w.review_materials(wd, result)
+            packed = json.loads(materials["objections"])
+            self.assertIn("sourceRef", materials["request"])
+            self.assertEqual([row.get("sourceRef") for row in packed], [None, items[0]["id"], items[0]["id"]])
+            self.assertEqual(w.load_objections_ledger(wd)["items"], items)
+            for kind in ("unknown", "forward", "different-hash", "both", "changed-source"):
+                altered = copy.deepcopy(packed)
+                if kind == "unknown": altered[1]["sourceRef"] = "f" * 64
+                elif kind == "forward": altered[1]["sourceRef"] = items[2]["id"]
+                elif kind == "different-hash": altered[1]["fileSha256"] = "b" * 64
+                elif kind == "both": altered[1]["sourceContent"] = source
+                else: altered[0]["sourceContent"].append("篡改")
+                with self.subTest(kind=kind), self.assertRaises(RuntimeError):
+                    w.resolve_topic_objections(wd, {item["id"]: "ACCEPT_FIX" for item in items}, "final-sha", altered)
+                self.assertEqual(w.load_objections_ledger(wd)["items"], items)
+            w.resolve_topic_objections(wd, {item["id"]: "ACCEPT_FIX" for item in items}, "final-sha", packed)
+            resolved = w.load_objections_ledger(wd)["items"]
+            self.assertTrue(all(w.objection_resolved(item, "final-sha") for item in resolved))
+            self.assertTrue(all(item["sourceContent"] == source and "sourceRef" not in item for item in resolved))
+
     def test_resolve_topic_objections_only_updates_current_verdicts(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"

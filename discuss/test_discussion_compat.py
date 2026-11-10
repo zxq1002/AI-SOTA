@@ -807,7 +807,9 @@ class LiveDiscussionGroup(unittest.TestCase):
         self.assertEqual(review["objection_verdicts"], {item["id"]: "ACCEPT_FIX" for item in items})
         self.assertNotIn("执行器不会把这一行计为已读", stderr)
         exported = json.loads(materials["objections"])
-        self.assertEqual(["".join(item["sourceContent"]) for item in exported],
+        self.assertEqual(sum("sourceContent" in item for item in exported), 3)
+        self.assertEqual(sum("sourceRef" in item for item in exported), 13)
+        self.assertEqual(["".join(item["sourceContent"]) for item in worker.expand_review_objections(exported)],
                          [item["sourceContent"] for item in items])
         commands = worker.parse_review_events(raw)["commands"]
         reads = [output for command, output, code in commands if "objections.json" in command and code == 0]
