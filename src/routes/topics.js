@@ -526,7 +526,7 @@ export function createTopicRoutes(d) {
     admin.post('/admin/topics/:id/requeue', async (req, reply) => {
       const mErr = topics.isMaintenanceBlocked('requeue', { topicId: Number(req.params.id) });
       if (mErr) throw new UserError(mErr, 503);
-      const t = topics.requeue(req.params.id, actor(req));
+      const t = topics.requeue(req.params.id, actor(req), req.body?.resumeNote);
       setFlash(reply, 'ok', '已重新排队，执行器会从中断的阶段继续');
       return back(reply, `/admin/topics/${t.id}`);
     });
@@ -674,7 +674,7 @@ export function createTopicRoutes(d) {
           notify(res.topic, mail.startedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) }));
         }
         return {
-          topic: { ...brief(res.topic), modelConfig: res.modelConfig || null },
+          topic: { ...brief(res.topic), modelConfig: res.modelConfig || null, resumeGuidance: topics.resumeGuidance(res.topic) },
           fresh: res.fresh,
           validation: !!res.validation,
           maintenanceGeneration: res.maintenanceGeneration,
@@ -722,7 +722,7 @@ export function createTopicRoutes(d) {
       w.post('/internal/worker/topics/:id/fail', async (req) => {
         const b = req.body || {};
         const t = topics.fail(req.params.id, String((req.body || {}).message || '').slice(0, 2000), {
-          generation: b.generation, leaseToken: b.leaseToken,
+          generation: b.generation, leaseToken: b.leaseToken, reviewFailure: b.reviewFailure,
         });
         notifyAdmin(t, topicResultNotice);
         return { ok: true, status: t.status };

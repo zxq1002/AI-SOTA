@@ -17,6 +17,19 @@ function reportBodyLimit(value, max = REPORT_BODY_ADMIN_MAX) {
 
 export const TOPIC_TITLE_MAX = 80;
 export const TOPIC_BODY_MAX = 1000;
+export const RESUME_NOTE_MAX = 800;
+
+export function lastInterruption(topic, events) {
+  if (topic.status !== 'failed') return null;
+  const start = events.findLastIndex((e) => e.kind === 'status' && e.message === '开始讨论');
+  const recent = events.slice(start + 1);
+  const reason = recent.findLast((e) => e.kind === 'error')?.message || '';
+  const record = recent.findLast((e) => e.kind === 'review-blocked');
+  const review = record ? JSON.parse(record.message) : null;
+  // 旧执行器只有文字中断原因。提示宿主核对旧归档，不能由文字推算票数。
+  const legacyR4 = reason.includes('重新排队后将从第 4 轮复审');
+  return { reason, review, legacyR4 };
+}
 export const TOPIC_STATUS = {
   unverified: '待邮箱校验', pending: '待审批', rejected: '未通过', queued: '待讨论', discussing: '讨论中',
   completed: '已完成', failed: '讨论中断', cancelled: '已取消',
@@ -118,7 +131,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
   function event(topicId, { kind, stage = null, message, internal = false }) {
     db.run('INSERT INTO topic_events(topic_id, at, kind, stage, message, internal) VALUES(:id, :at, :kind, :stage, :message, :internal)', {
-      id: topicId, at: now(), kind, stage: stage ? String(stage).slice(0, 40) : null, message: String(message || '').slice(0, 2000), internal: internal ? 1 : 0,
+      id: topicId, at: now(), kind, stage: stage ? String(stage).slice(0, 40) : null, message: ['resume', 'review-blocked'].includes(kind) ? message : String(message || '').slice(0, 2000), internal: internal ? 1 : 0,
     });
   }
 
@@ -430,17 +443,35 @@ export function createTopicStore(db, { audit, discussionModels }) {
   }
 
   // 讨论中断或已取消的议题重新排队；执行器按讨论目录中的进度续做
-  function requeue(id, actor) {
+  function requeue(id, actor, note = '') {
     return db.tx(() => {
       const current = get(id);
       if (current?.kind === 'report_review') {
         if (!reviewInputValid(db, current)) throw new UserError('原报告已删除或版本已变更，请从报告重新提交审议', 409);
         if (openReview(current.source_report_id, current.id)) throw new UserError('该报告已有其他审议待处理', 409);
       }
+      if (typeof note !== 'string') throw new UserError('续做说明须为文本');
+      const clean = cleanText(note, RESUME_NOTE_MAX, { multiline: true });
+      if (clean.tooLong) throw new UserError(`续做说明最多 ${RESUME_NOTE_MAX} 字`);
+      const last = current ? lastInterruption(current, events(current.id, { includeInternal: true })) : null;
       const t = transition(id, ['failed', 'cancelled'], 'queued', { queued_at: now(), finished_at: null }, '管理员已重新排队');
-      audit(actor, 'topic.requeue', t.public_id, { title: t.title });
+      event(t.id, { kind: 'resume', internal: true, message: JSON.stringify({
+        queuedAt: t.queued_at, note: clean.text,
+        stage: last?.review?.stage ?? (last?.legacyR4 ? 'r4' : null),
+        review: last?.review ?? null,
+        revise: last?.review?.substantive === true, legacy: last?.legacyR4 === true && !last?.review,
+      }) });
+      audit(actor, 'topic.requeue', t.public_id, { title: t.title, hasResumeNote: Boolean(clean.text) });
       return t;
     });
+  }
+
+  function resumeGuidance(t) {
+    if (t.status !== 'discussing') return null;
+    const row = db.get("SELECT id, message FROM topic_events WHERE topic_id = :id AND kind = 'resume' ORDER BY id DESC LIMIT 1", { id: t.id });
+    if (!row) return null;
+    const guidance = JSON.parse(row.message);
+    return guidance.queuedAt === t.queued_at && (guidance.note || guidance.revise || guidance.legacy) ? { ...guidance, id: row.id } : null;
   }
 
   function remove(id, actor) {
@@ -767,7 +798,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     return res;
   }
 
-  function fail(id, message, { generation, leaseToken } = {}) {
+  function fail(id, message, { generation, leaseToken, reviewFailure } = {}) {
     const gate = getMaintenanceGate();
     if (gate.mode === 'maintenance') {
       throw new UserError('系统维护中，禁止提交任务失败状态', 503);
@@ -807,6 +838,19 @@ export function createTopicStore(db, { audit, discussionModels }) {
     const isValidation = isValidationTopic(t.id, t.public_id) || (lease && lease.is_validation === 1) || gate.mode === 'validation';
     const res = transition(id, ['discussing'], 'failed', { finished_at: now() }, '讨论中断，等待管理员处理');
     if (message) event(t.id, { kind: 'error', message, internal: true });
+    if (reviewFailure?.stage === 'r4' || reviewFailure?.stage === 'r3') {
+      const strong = Array.isArray(reviewFailure.strongObjections) ? reviewFailure.strongObjections.filter(
+        (o) => ['verifier', 'skeptic'].includes(o?.seat) && ['REVISE', 'REJECT', 'BLOCK'].includes(o?.verdict)
+      ).slice(0, 5).map(({ seat, verdict }) => ({ seat, verdict })) : [];
+      const issues = Array.isArray(reviewFailure.issues)
+        ? reviewFailure.issues.filter((x) => typeof x === 'string').slice(0, 5).map((x) => x.slice(0, 240))
+        : [];
+      const count = reviewFailure.approvingOrigins;
+      event(t.id, { kind: 'review-blocked', stage: reviewFailure.stage, internal: true, message: JSON.stringify({
+        stage: reviewFailure.stage, approvingOrigins: Number.isInteger(count) && count >= 0 && count <= 5 ? count : null,
+        strongObjections: strong, issues, substantive: reviewFailure.substantive === true,
+      }) });
+    }
     res.validation = isValidation;
     return res;
   }
@@ -855,7 +899,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
   return {
     get, getByPublicId, events, event, create, verifyByCode, verifyByToken, prepareVerifyResend, commitVerifyResend, prepareAccess, commitAccess, checkAccess,
-    listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, resubmit, withdraw, revisions, cancel, requeue, remove,
+    listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, resubmit, withdraw, revisions, cancel, requeue, resumeGuidance, remove,
     claim, report, complete, fail, linkReport, byReport, purgeUnverified, purgeRejected, createReportReview, latestReviews,
     isOpen, setOpen,
     getMaintenanceGate, setMaintenanceGate, isMaintenanceBlocked,

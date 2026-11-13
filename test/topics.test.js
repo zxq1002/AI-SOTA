@@ -1124,3 +1124,45 @@ test('后台设置独立开关：开启/关闭议题申请，前台与接口响�
   const allowedPost = await post(app, '/topics', { title: '重新放行议题', body: '正文', email: 'allowed@example.com' });
   assert.equal(allowedPost.statusCode, 303);
 });
+
+test('重新排队显示上次判定，续做说明仅交给本次领取和恢复', async () => {
+  const { app, sent } = await makeApp();
+  const { pid, grant } = await submitVerified(app, sent);
+  const id = app.topics.getByPublicId(pid).id;
+  const { cookie, csrf } = await adminCookie(app);
+  const cookies = { rs_sess: cookie };
+  const requeue = (note) => post(app, `/admin/topics/${id}/requeue`, { _csrf: csrf, ...(note === undefined ? {} : { resumeNote: note }) }, cookies);
+  const claim = async () => (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  const fail = async (lease, message, reviewFailure) => {
+    const response = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/fail`, headers: worker,
+      payload: { generation: lease.maintenanceGeneration, leaseToken: lease.leaseToken, message, reviewFailure } });
+    assert.equal(response.statusCode, 200);
+  };
+  app.topics.approve(id, 'test');
+  const initial = await claim();
+  await fail(initial, '第四轮赞成票不足', {
+    stage: 'r4', approvingOrigins: 1, strongObjections: [{ seat: 'skeptic', verdict: 'REVISE' }], substantive: true,
+  });
+  const page = await app.inject({ url: `/admin/topics/${id}`, cookies });
+  assert.match(page.body, /上次中断原因.*第四轮赞成票不足/s);
+  assert.match(page.body, /上次有效赞成 1 家。强席异议 质疑席 REVISE/);
+  assert.match(page.body, /name="resumeNote"/);
+  await requeue('字'.repeat(801));
+  assert.equal(app.topics.get(id).status, 'failed');
+  const note = '补齐 E01 <原句>\n' + '"'.repeat(785);
+  assert.equal((await requeue(note)).statusCode, 303);
+  const run = await claim();
+  assert.equal(run.topic.resumeGuidance.note, note);
+  assert.equal(run.topic.resumeGuidance.stage, 'r4');
+  assert.equal(run.topic.resumeGuidance.revise, true);
+  const publicPage = await app.inject({ url: `/topics/${pid}`, cookies: { [grant.name]: grant.value } });
+  assert.doesNotMatch(publicPage.body, /补齐 E01/);
+  assert.equal((await claim()).topic.resumeGuidance.id, run.topic.resumeGuidance.id);
+  const resumed = await claim();
+  await fail(resumed, '席位交付中断');
+  const nextPage = await app.inject({ url: `/admin/topics/${id}`, cookies });
+  assert.match(nextPage.body, /上次有效赞成 未记录。强席异议 未记录/);
+  assert.doesNotMatch(nextPage.body, /补齐 E01/);
+  await requeue();
+  assert.equal((await claim()).topic.resumeGuidance, null);
+});
