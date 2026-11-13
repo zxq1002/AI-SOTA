@@ -202,6 +202,8 @@ class Stages(unittest.TestCase):
             t = {"id": 1, "publicId": "resume-r4", "title": "t", "body": "b",
                  "resumeGuidance": {"id": 17, "stage": "r4", "revise": True, "note": "补齐 E01"}}
             wd = worker.ensure_workdir(t)
+            prompt = worker.build_prompt(wd, worker.RESUME_REVISION, t)
+            self.assertIn(f"读取 {wd.relative_to(worker.HOME)}/sota/stages/rev3.json 指定的当前工作稿", prompt)
             for key in ("r1", "draft", "r2", "rev2", "r3", "rev3"):
                 (wd / "sota/stages" / f"{key}.json").write_text('{"status":"done","need_next_round":true}')
             worker.save_invalid_stages(t, worker.stages_from("r4"))
@@ -231,6 +233,35 @@ class Stages(unittest.TestCase):
             self.assertEqual(started, [worker.RESUME_REVISION, "r4", "r4", worker.RESUME_REVISION, "r4", "r4"])
             self.assertNotIn("补齐 E01", worker.build_prompt(wd, "final", t))
             self.assertIn("正式 Council Task", worker.build_prompt(wd, "r4", t))
+
+    def test_resume_revision_does_not_adopt_stale_done_results(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
+            topic = {"id": 1, "publicId": "stale-resume-r4", "title": "测试", "body": "正文"}
+            wd = worker.ensure_workdir(topic)
+            draft = "report/rev3.md"
+            done = json.dumps({"status": "done", "report_file": draft})
+            (wd / "sota/stages/rev3.json").write_text(done)
+            result_path = wd / "sota/stages/resume-r4.json"
+            result_path.write_text(done)
+            for path in (draft, "sota/r4-body.md", "sota/r4-evidence.md", "sota/r4-brief.md"):
+                worker.safe_write(wd, *path.split("/"), data="已有材料")
+            w = worker.Worker()
+            w.topic = topic
+            w.invalid = worker.stages_from("r4")
+
+            def run_claude(_wd, _stage, attempt):
+                self.assertFalse(result_path.exists(), f"第 {attempt} 次启动前应清除旧结果")
+                if attempt == 1:
+                    result_path.write_text(done)
+                    return 1, {"timed_out": True}, "会话超时"
+                return 0, {}, ""
+
+            with patch.object(w, "run_preflight"), patch.object(w, "report"), \
+                    patch.object(worker, "MAX_ATTEMPTS", 2), patch.object(w, "run_claude", side_effect=run_claude) as run:
+                with self.assertRaisesRegex(RuntimeError, "连续 2 次未完成：未写入阶段结果文件"):
+                    w.run_stage(wd, worker.RESUME_REVISION)
+            self.assertEqual(run.call_count, 2)
 
     def test_r4_failure_details_distinguish_dissent_from_delivery(self):
         substantive = {"required_delivery_met": True, "collected_only": True, "approving_origins": 1,

@@ -3550,7 +3550,7 @@ def build_prompt(wd, stage, topic=None, feedback=None):
                   if topic and topic.get("kind") == "report_review" else " v1.0")
     if stage == RESUME_REVISION:
         body = f"""本阶段：第 4 轮续做前修订，只写稿与证据。
-读取 {{rel}}/sota/stages/rev3.json 指定的当前工作稿、上次 r4 正式归档的各席意见与判定、私有异议账本的展示副本及完整核验记录 sota/research.md。
+读取 {rel}/sota/stages/rev3.json 指定的当前工作稿、上次 r4 正式归档的各席意见与判定、私有异议账本的展示副本及完整核验记录 sota/research.md。
 逐项处理已指出的实质问题，结合本次续做说明作最小修订。直接修订原工作稿，保留原路径、内部版本号、必要证据、少数意见和历次更新历史；证据不足时收窄结论或如实标记待核。补齐核验记录和 r4-body.md、r4-evidence.md、r4-brief.md 三份送审材料，在任务书说明复核重点。保留完整路径:行号和一手来源定位，沿用 32 KiB 派发预算。
 将工作稿的相对路径写入阶段结果的 report_file。此阶段不能派发 Council、发起终审、修改表决或异议账本。完成后由调度器启动 r4。
 """
