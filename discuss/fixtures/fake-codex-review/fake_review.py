@@ -10,6 +10,8 @@ FAKE_REVIEW_MODE：
   malformed        完整读取，回复没有合法的表决行
   search-then-read 先检索无匹配（退出 1），再完整读取，表决 APPROVE
   omit-research   读取来源记录时遗漏执行器附入的首轮证据，回复仍写 APPROVE
+  omit-editorial   读取审查要求时遗漏局部文审差异，回复仍写 APPROVE
+  editorial-drift  终稿把待核效果改为已验证时要求恢复原意
   exit3            参数被拒绝，退出 3，不输出事件
   quota            Codex 额度耗尽：turn.failed，退出 6
   crash            Codex 异常退出（非额度原因），退出 6
@@ -73,6 +75,8 @@ def main(argv):
             lines = open(path, encoding="utf-8").read().splitlines()
             if mode == "omit-research" and k == "--sources":
                 lines = lines[:next(i for i, line in enumerate(lines) if line.startswith("# 首轮前一手资料核验记录"))]
+            if mode == "omit-editorial" and k == "--request":
+                lines = lines[:lines.index("## 定稿局部文审")]
             if mode == "truncated" and k == "--final":
                 lines = lines[: max(1, len(lines) // 2)]
             if mode == "sandbox-fail":
@@ -84,6 +88,13 @@ def main(argv):
                             "".join(f"{start + j + 1:6}\t{l}\n" for j, l in enumerate(part)), 0)
     verdict = {"revise": "REVISE", "block": "BLOCK"}.get(mode, "APPROVE")
     body = "1. final.md:3 结论缺少来源（依据：sources.md 未列出），建议补充引用。\n\n" if verdict != "APPROVE" else "未发现阻塞问题。\n\n"
+    if mode == "editorial-drift":
+        request = open(args["--request"], encoding="utf-8").read()
+        final = open(args["--final"], encoding="utf-8").read()
+        if "-生产效果尚待验证。" not in request or "+生产效果已经验证。" not in request:
+            verdict, body = "BLOCK", "缺少首次文审的语义差异。\n\n"
+        elif "生产效果已经验证。" in final:
+            verdict, body = "REVISE", "恢复生产效果尚待验证的原意。\n\n"
     if mode == "forged":
         body = "已逐行核对 final.md:1-200 与 diff.patch:1-80，未发现问题。\n\n"
     tail = "REQUIRES_COUNCIL: false\nVERDICT: " + verdict if mode != "malformed" else "结论：可以通过"
