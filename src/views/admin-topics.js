@@ -1,7 +1,7 @@
 // 后台议题页面：列表（按状态筛选、执行器状态）与详情（审批、取消、重新排队、上架）
 import { html, raw, dateTime } from '../lib/html.js';
 import { adminLayout, csrfField, confirmBtn, postForm } from './admin.js';
-import { TOPIC_STATUS, RESUBMIT_MAX, REJECTED_TTL_DAYS } from '../services/topics.js';
+import { TOPIC_STATUS, RESUBMIT_MAX, REJECTED_TTL_DAYS, RESUME_NOTE_MAX, lastInterruption } from '../services/topics.js';
 import { topicStatus, activityBlock } from './topics.js';
 import { REPORT_BODY_ADMIN_MAX, validReportBodyMaxWords, countReportBodyWords } from '../lib/report-length.js';
 import { reportLengthField } from './report-length.js';
@@ -60,7 +60,7 @@ export const WORKER_STAGE_NAMES = new Map([
 function workerActivity(a) {
   const tools = Array.isArray(a.tools) ? a.tools : [];
   return html`<section class="worker-activity" aria-label="当前阶段与工具">
-    <div class="worker-activity-head"><h3>当前阶段 <span>${WORKER_STAGE_NAMES.get(a.stage) || a.stage || '—'}</span></h3>
+    <div class="worker-activity-head"><h3>当前阶段 <span>${(a.stage === 'resume-r4' ? '第 4 轮续做前修订' : WORKER_STAGE_NAMES.get(a.stage)) || a.stage || '—'}</span></h3>
       ${a.topic ? html`<span class="worker-topic">议题 <code>${a.topic}</code></span>` : ''}</div>
     <dl class="worker-metrics">
       <div><dt>阶段已执行</dt><dd class="worker-elapsed">${elapsedText(a.elapsed_sec)}</dd></div>
@@ -174,6 +174,7 @@ function rejectedNote(t, deadline) {
 }
 
 export function topicAdminPage({ topic: t, events, revisions = [], deadline = '', position, draft, resultHtml, worker, csrf, ...rest }) {
+  const interruption = lastInterruption(t, events);
   const isReview = t.kind === 'report_review';
   const source = isReview ? JSON.parse(t.source_snapshot || '{}') : null;
   const progress = parseProgress(t);
@@ -187,7 +188,6 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
     <div class="actions">
       ${t.status === 'completed' ? (isReview && t.report_id ? html`<a class="btn" href="/admin/reports/${t.report_id}">查看更新版本</a>` : postForm(`/admin/topics/${t.id}/publish`, csrf, html`<button class="btn primary" type="submit">${isReview ? (draft ? '继续审核终稿' : '更新版本（进入审核）') : t.report_id ? (t.report_status === 'published' ? '已上架' : '上架报告') : draft ? '继续审核终稿' : '上架（进入审核）'}</button>`)) : ''}
       ${['queued', 'discussing'].includes(t.status) || (isReview && t.status === 'completed' && !t.report_id) ? postForm(`/admin/topics/${t.id}/cancel`, csrf, confirmBtn(isReview ? '取消审议' : '取消讨论', '确认取消', 'btn danger')) : ''}
-      ${['failed', 'cancelled'].includes(t.status) ? postForm(`/admin/topics/${t.id}/requeue`, csrf, html`<button class="btn" type="submit">重新排队</button>`) : ''}
       ${t.status !== 'discussing' ? postForm(`/admin/topics/${t.id}/delete`, csrf, confirmBtn('删除', '确认删除', 'btn danger')) : ''}
     </div>
   </div>
@@ -196,6 +196,22 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
 
   ${t.report_id && t.report_slug ? html`<div class="flash ${t.report_status === 'published' ? '' : 'warn'}">已关联报告 <a href="/admin/reports/${t.report_id}">${t.report_title || t.report_slug}</a>，${t.report_status === 'published' ? html`已上架，<a href="/r/${encodeURIComponent(t.report_slug)}" target="_blank" rel="noopener">查看公开页</a>。` : '尚未上架。'}</div>` : ''}
   ${draft ? html`<div class="flash warn">讨论终稿在待审核中：<a href="/admin/drafts/${draft.id}">${draft.meta.title}</a>。</div>` : ''}
+
+  ${['failed', 'cancelled'].includes(t.status) ? html`<section class="panel">
+    <h2>重新排队</h2>
+    ${interruption?.reason ? html`<p class="desc">上次中断原因</p><p>${interruption.reason}</p>` : ''}
+    ${interruption ? html`<p>上次有效赞成 ${interruption.review?.approvingOrigins ?? '未记录'}${interruption.review?.approvingOrigins != null ? ' 家' : ''}。强席异议 ${interruption.review
+      ? interruption.review.strongObjections.map((o) => `${o.seat === 'skeptic' ? '质疑席' : '核验席'} ${o.verdict}`).join('、') || '无'
+      : '未记录'}。</p>` : ''}
+    ${interruption?.review?.issues?.length ? html`<ul>${interruption.review.issues.map((issue) => html`<li>${issue}</li>`)}</ul>` : ''}
+    ${interruption?.review?.substantive && interruption.review.stage === 'r4' ? html`<p>执行器将先修订稿件和证据，再发起第 4 轮复核。</p>` : ''}
+    <form method="post" action="/admin/topics/${t.id}/requeue">
+      ${csrfField(csrf)}
+      <div class="field"><label for="resume-note">续做说明（可选）</label><textarea id="resume-note" name="resumeNote" maxlength="${RESUME_NOTE_MAX}" rows="3" placeholder="指出要修订的章节、待补证据或需要复核的问题"></textarea>
+        <span class="hint">仅用于本次重新排队。</span></div>
+      <button class="btn primary" type="submit">重新排队</button>
+    </form>
+  </section>` : ''}
 
   <div class="grid-2 topic-admin-grid">
     <section class="panel">
@@ -239,7 +255,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
   <section class="panel">
     <h2>动态</h2>
     <div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>类型</th><th>阶段</th><th>内容</th></tr></thead><tbody>
-      ${[...events].reverse().map((e) => html`<tr><td class="nowrap">${dateTime(e.at)}</td><td class="nowrap">${EVENT_LABEL[e.kind] || e.kind}${e.internal ? html` <span class="badge off">仅后台</span>` : ''}</td><td class="nowrap">${e.stage || ''}</td><td>${e.message}</td></tr>`)}
+      ${events.filter((e) => !['resume', 'review-blocked'].includes(e.kind)).reverse().map((e) => html`<tr><td class="nowrap">${dateTime(e.at)}</td><td class="nowrap">${EVENT_LABEL[e.kind] || e.kind}${e.internal ? html` <span class="badge off">仅后台</span>` : ''}</td><td class="nowrap">${e.stage || ''}</td><td>${e.message}</td></tr>`)}
     </tbody></table></div>
   </section>
 

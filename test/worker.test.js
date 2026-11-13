@@ -80,7 +80,7 @@ if "--safe-mode" in args:
 prompt = args[args.index("-p") + 1]
 if prompt == "/usage":
     print(json.dumps({"type": "result", "num_turns": 0, "result": "Current session: 12% used · resets 1pm\\nCurrent week (all models): 3% used · resets Oct 14"})); sys.exit(0)
-m = re.search(r"(debates/[^/\\s]+)/sota/stages/(\\w+)\\.json", prompt)
+m = re.search(r"(debates/[^/\\s]+)/sota/stages/([\\w-]+)\\.json", prompt)
 d, stage = m.group(1), m.group(2)
 if os.environ.get("FAKE_REVIEW_CONTENT"):
     assert "在原报告版本号上只升一位" in prompt
@@ -117,14 +117,20 @@ if stage in ("r1", "r2", "r3", "r4"):
     json.dump(cfg["seats"] + [dict(cfg["seats"][0], seat="chair-synthesis")], open(os.path.join(archive, "plan", "seats.json"), "w"))
     res["archive_dir"] = "runs/" + stage + "-1"
 # 复审归档：讨论组入口的 verdict.json 列出第 3 轮核验席互评阶段的 REVISE，阶段结果却没有记阻塞项（执行器应补记）
-if stage in ("r2", "r3"):
+if stage in ("r2", "r3", "r4"):
     rd = os.path.join(d, "review-" + stage)
     os.makedirs(rd, exist_ok=True)
     seats = [{"index": 0, "seat": "chair", "persona": "strategy-analyst", "responses": "APPROVE", "critiques": "APPROVE"},
              {"index": 1, "seat": "verifier", "persona": "code-reviewer", "responses": "APPROVE", "critiques": "REVISE" if stage == "r3" else "APPROVE"}]
     strong = [{"index": 1, "seat": "verifier", "phase": "critiques", "verdict": "REVISE"}] if stage == "r3" else []
+    if stage == "r4" and os.environ.get("FAKE_R4_BLOCK") == "1":
+        strong = [{"index": 1, "seat": "verifier", "phase": "critiques", "verdict": "REVISE"}]
+        seats[1]["critiques"] = "REVISE"
+    if stage == "r4" and os.environ.get("FAKE_R4_RESUMED") == "1":
+        assert "补齐 E01" in prompt and "正式 Council Task" in prompt
+        assert open(os.path.join(d, "sota/r4-evidence.md")).read() == "E01 已补齐"
     # 研讨完整、插件法定人数满足（执行器据此确认复审轮可作为通过依据；意见收集轮的门槛由 Python 单元测试覆盖）
-    json.dump({"depth": "standard", "complete": True, "quorum_met": True, "collected_only": False, "passable": not strong, "not_passable_reasons": ["强席位最终表决为异议"] if strong else [],
+    json.dump({**({"required_delivery_met": True, "approving_origins": 1 if strong else 2} if stage == "r4" else {}),"depth": "standard", "complete": True, "quorum_met": True, "collected_only": False, "passable": not strong, "not_passable_reasons": ["强席位最终表决为异议"] if strong else [],
                "seat_verdicts": seats, "strong_objections": strong, "strong_unparsed": []}, open(os.path.join(rd, "verdict.json"), "w"))
     res["blocking"] = []
     import shutil
@@ -132,8 +138,16 @@ if stage in ("r2", "r3"):
 if stage in ("draft", "rev2", "rev3"):
     os.makedirs(os.path.join(d, "report"), exist_ok=True)
     res["report_file"] = "report/测试报告-v0.1.md"
-    res["need_next_round"] = stage == "rev2"
+    res["need_next_round"] = stage == "rev2" or (stage == "rev3" and os.environ.get("FAKE_R4_BLOCK") == "1")
+if stage == "resume-r4":
+    assert "补齐 E01" in prompt
+    res["report_file"] = "report/测试报告-v0.1.md"
+    open(os.path.join(d, res["report_file"]), "w").write("工作稿已修订")
+    for filename in ("r4-body.md", "r4-evidence.md", "r4-brief.md"):
+        open(os.path.join(d, "sota", filename), "w").write("E01 已补齐")
 if stage == "final":
+    if os.environ.get("FAKE_R4_RESUMED") == "1":
+        assert "本次重排的续做说明" not in prompt
     os.makedirs(os.path.join(d, "final"), exist_ok=True)
     label = "v2.4" if os.environ.get("FAKE_REVIEW_CONTENT") else "v1.0"
     filename = "测试报告-" + label + ".md"
@@ -307,6 +321,22 @@ test('端到端：阶段连续失败后议题标记为讨论中断，重新排�
   assert.ok(done, w.output());
   assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n'), ['r2', 'rev2', 'r3', 'rev3', 'final'], '已完成的阶段不重做');
   assert.ok(existsSync(join(s.discussHome, done.workdir, 'final', '测试报告-v1.0.md')));
+});
+
+test('端到端：r4 实质异议重排先修订证据，再复核并终审', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('r4-resume');
+  const first = startWorker(s, { FAKE_R4_BLOCK: '1' });
+  assert.ok(await waitFor(() => s.app.topics.get(s.topicId).status === 'failed'), first.output());
+  const last = s.app.topics.events(s.topicId, { includeInternal: true }).findLast((e) => e.kind === 'review-blocked');
+  assert.equal(JSON.parse(last.message).approvingOrigins, 1);
+  assert.equal(JSON.parse(last.message).substantive, true);
+  first.proc.kill('SIGTERM');
+  await new Promise((resolve) => first.proc.once('exit', resolve));
+  writeFileSync(s.log, '');
+  s.app.topics.requeue(s.topicId, 'test', '补齐 E01');
+  const next = startWorker(s, { FAKE_R4_RESUMED: '1' });
+  assert.ok(await waitFor(() => s.app.topics.get(s.topicId).status === 'completed'), next.output());
+  assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n'), ['resume-r4', 'r4', 'rev4', 'final']);
 });
 
 test('端到端：按讨论组额度检查脚本的结论等待并展示状态，恢复后继续', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
