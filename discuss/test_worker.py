@@ -383,11 +383,11 @@ class PromptsAndParsing(unittest.TestCase):
         final = worker.build_prompt(wd, "final", topic)
         self.assertIn("定稿版本号为正式版本（按站点附加规约第 2 条在原报告版本号上只升一位，更新历史的定稿一行写明升位与理由）", final)
         self.assertIn("<中文报告标题>-<正式版本号>.md", final)
-        self.assertIn("沿用原报告标题与更新历史", final)
+        self.assertIn("沿用原报告标题与版本摘要", final)
         self.assertIn("正式版本在原报告版本号 v1.5 上按相对原报告的修订幅度只升一位、更低位清零", final)
         for want in ("升第一位（v2.0）", "升第二位（v1.6）", "升第三位（v1.5.1）", "version_bump 填 major、minor 或 patch"):
             self.assertIn(want, final)
-        self.assertIn("原报告中散落在正文或其他附录的版本说明、过程记录，一并移入更新历史", final)
+        self.assertIn("散落在正文或附录的详细审议过程移入内部审议记录", final)
         self.assertNotIn("正式版本 v1.0", final)
         # 讨论过程只升内部版本号：工作稿以原版本为起点
         self.assertIn("report-v1.5-r1.md", worker.build_prompt(wd, "draft", topic))
@@ -463,7 +463,7 @@ class PromptsAndParsing(unittest.TestCase):
             self.assertIn(f"站点附加规约 {worker.SITE_RULES_VERSION}", p)
             self.assertIn("低于讨论组规约与本阶段说明，冲突时以它们为准", p)
             self.assertIn("“更新日期：YYYY-MM-DD”", p)
-            self.assertIn("附录 C：更新历史", p)
+            self.assertIn("sota/editorial-history.md", p)
         for stage in ("r1", "r2", "r3", "r4"):
             self.assertNotIn("站点附加规约 v", worker.build_prompt(wd, stage))
         final = worker.build_prompt(wd, "final", None, {"site": ["文首缺少“版本：vX.Y”"]})

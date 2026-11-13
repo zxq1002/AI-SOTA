@@ -63,6 +63,19 @@ if stage == "final":
     open(os.path.join(d, "final", "report.md"), "w").write(text + "\n终稿 FINAL-%d\n" % n)
     open(os.path.join(d, "final", "sources.md"), "w").write("- 来源 A：已核实（官方页面）\n")
     res.update(report_file="final/report.md", sources_file="final/sources.md", title="测试报告", abstract="摘要", passed=True)
+    editorial = os.environ.get("FAKE_EDITORIAL")
+    if editorial and (editorial == "retry" or n == 1):
+        baseline = text + "\n终稿 FINAL-%d\n" % n
+        edited = baseline.replace("修订后的结论。", "结论已修订。")
+        if editorial == "retry":
+            baseline += "\n生产效果尚待验证。\n"
+            edited = baseline.replace("尚待验证", "已经验证")
+        if editorial == "protected":
+            baseline += "\n覆盖约 20 项，见 [来源](https://example.test/source)。\n"
+            edited = baseline.replace("20 项", "30 项").replace("/source)", "/wrong)")
+        open(os.path.join(d, "final", "report.md"), "w").write(baseline)
+        open(os.path.join(d, "sota", "final-editorial.md"), "w").write(edited)
+    res["_editorial_diff"] = "宿主伪造的差异"
     if os.environ.get("FAKE_FINAL_VERSION"):
         open(os.path.join(d, "final", "report.md"), "w").write(text.replace("版本：v1.0", "版本：" + os.environ["FAKE_FINAL_VERSION"]) + "\n终稿 FINAL-%d\n" % n)
     if os.environ.get("FAKE_FINAL_EXTRA"):
@@ -156,6 +169,85 @@ class TopicRun(unittest.TestCase):
         self.assertNotIn("把最终修订差异交给 Codex 复核", prompt)
         # 完成后清除送审快照记录
         self.assertNotIn("1:fr", json.loads((self.state / "report-snapshots.json").read_text()))
+
+    def test_editorial_candidate_reuses_final_session_and_existing_review(self):
+        calls = self.run_topic({"FAKE_EDITORIAL": "safe"})
+        [done] = self.completed(calls)
+        self.assertIn("结论已修订。", done["markdown"])
+        self.assertNotIn("修订后的结论。", done["markdown"])
+        [review] = self.private_reviews()
+        self.assertTrue(review["delivery"]["request"]["complete"])
+        self.assertEqual(review["identity"]["final"], hashlib.sha256(done["markdown"].encode()).hexdigest())
+        mdir = self.wd / "sota/final-review/1"
+        request = (mdir / "request.md").read_text()
+        self.assertIn("-修订后的结论。", request)
+        self.assertIn("+结论已修订。", request)
+        self.assertIn("实质少数意见及异议处置是否被改意", request)
+        self.assertNotIn("宿主伪造的差异", request)
+        self.assertIn("-初稿结论。", (mdir / "diff.patch").read_text())
+        self.assertIn("修订后的结论。", (self.wd / "sota/final-before-editorial.md").read_text())
+        self.assertFalse((self.wd / "prompts/final-2.txt").exists())
+        draft = (self.wd / "prompts/draft-1.txt").read_text()
+        self.assertIn("先按读者要回答的问题重排章节", draft)
+        self.assertIn("每个核心论点只在一个主章节充分论证", draft)
+        self.assertIn("sota/editorial-history.md", draft)
+        self.assertIn("证据边界及有实质影响的“少数意见”", draft)
+
+    def test_changed_protected_markers_fall_back_before_review(self):
+        calls = self.run_topic({"FAKE_EDITORIAL": "protected"})
+        [done] = self.completed(calls)
+        self.assertIn("约 20 项", done["markdown"])
+        self.assertIn("https://example.test/source", done["markdown"])
+        self.assertNotIn("约 30 项", done["markdown"])
+        self.assertEqual(len(self.private_reviews()), 1)
+        self.assertFalse((self.wd / "prompts/final-2.txt").exists())
+        request = (self.wd / "sota/final-review/1/request.md").read_text()
+        self.assertNotIn("定稿局部文审", request)
+        self.assertNotIn("宿主伪造的差异", request)
+
+    def test_editorial_candidate_over_length_falls_back_without_model_retry(self):
+        self.topic["reportBodyMaxWords"] = 1000
+        calls = self.run_topic({"FAKE_EDITORIAL": "safe"}, word_counts=[1001, 1000])
+        [done] = self.completed(calls)
+        counted = [b["markdown"] for p, b in calls if p.endswith("/report-length")]
+        self.assertIn("结论已修订。", counted[0])
+        self.assertEqual(counted[1], done["markdown"])
+        self.assertIn("修订后的结论。", done["markdown"])
+        self.assertEqual(len(self.private_reviews()), 1)
+        self.assertFalse((self.wd / "prompts/final-2.txt").exists())
+
+    def test_editorial_revision_reuses_existing_revise_and_ignores_retry_candidate(self):
+        calls = self.run_topic({"FAKE_EDITORIAL": "retry", "FAKE_REVIEW_MODE": "editorial-drift"})
+        [done] = self.completed(calls)
+        self.assertIn("生产效果尚待验证。", done["markdown"])
+        self.assertNotIn("生产效果已经验证。", done["markdown"])
+        self.assertIn("终稿 FINAL-2", done["markdown"])
+        self.assertEqual([r["verdict"] for r in self.private_reviews()], ["REVISE", "APPROVE"])
+        second = (self.wd / "prompts/final-2.txt").read_text()
+        self.assertIn("只处理下列反馈涉及的段落", second)
+        self.assertIn("sota/final-before-editorial.md", second)
+        self.assertNotIn("另写完整文审候选稿", second)
+        request = (self.wd / "sota/final-review/2/request.md").read_text()
+        self.assertIn("核对前次文审改意是否已恢复", request)
+        self.assertIn("+生产效果已经验证。", request)
+        self.assertNotIn("FINAL-2", request)
+        self.assertFalse((self.wd / "prompts/final-3.txt").exists())
+
+    def test_stale_editorial_candidate_is_cleared_before_final_session(self):
+        wd = worker.ensure_workdir(self.topic)
+        (wd / "sota/final-editorial.md").write_text(FINAL.replace("修订后的结论。", "陈旧稿件。"))
+        calls = self.run_topic()
+        [done] = self.completed(calls)
+        self.assertIn("终稿 FINAL-1", done["markdown"])
+        self.assertFalse((self.wd / "sota/final-editorial.md").exists())
+        self.assertEqual(len(self.private_reviews()), 1)
+
+    def test_unread_editorial_diff_cannot_pass_review(self):
+        calls = self.run_topic({"FAKE_EDITORIAL": "safe", "FAKE_REVIEW_MODE": "omit-editorial"})
+        self.assertFalse(self.completed(calls))
+        self.assertIn("request.md", self.failure(calls)[0])
+        self.assertTrue(all(not r["valid"] for r in self.private_reviews()))
+        self.assertFalse((self.wd / "prompts/final-2.txt").exists())
 
     def test_site_rules_return_final_once_before_review(self):
         # 终稿不符合站点附加规约：退回定稿阶段一次（不计入终审修订），改好后才发起终审
