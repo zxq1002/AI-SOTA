@@ -275,12 +275,21 @@ class SnapshotTests(unittest.TestCase):
 
     def test_opencode_probe_and_info(self):
         # 1. opencode_info 解析真实 CLI 逐行纯文本与版本核验 (Comment 12)
-        with patch.object(cap, 'command', side_effect=[(0, 'opencode v2.0.31\n'), (0, 'google/gemini-2.5-pro\ngithub-copilot/gpt-6.1-sol\n')]):
+        auth_json = json.dumps([
+            {'id': 'opencode-go', 'name': 'OpenCode Go',
+             'connections': [{'type': 'credential', 'id': 'cred_1', 'label': 'OpenCode Go', 'method': 'key'}]},
+            {'id': 'github-copilot', 'name': 'GitHub Copilot', 'connections': [{'type': 'env', 'name': 'GITHUB_TOKEN'}]},
+            {'id': 'google', 'name': 'Google', 'connections': []},
+        ])
+        with patch.object(cap, 'command', side_effect=[(0, 'opencode v2.0.31\n'), (0, 'google/gemini-2.5-pro\ngithub-copilot/gpt-6.1-sol\n'), (0, auth_json)]):
             p = cap.opencode_info('/')
             self.assertEqual(p['status'], 'ok')
             self.assertEqual(len(p['models']), 2)
             self.assertEqual(p['models'][0]['id'], 'google/gemini-2.5-pro')
             self.assertEqual(p['models'][1]['id'], 'github-copilot/gpt-6.1-sol')
+            self.assertEqual(p['account'], 'OpenCode Go、GitHub Copilot')
+            self.assertEqual(p['auth'], 'API Key（已保存）、环境变量 GITHUB_TOKEN')
+            self.assertEqual(p['plan'], 'OpenCode Go 订阅（等级未提供）')
 
         # 不支持的版本返回错误
         with patch.object(cap, 'command', return_value=(0, 'opencode v0.9.0\n')):
@@ -305,6 +314,33 @@ class SnapshotTests(unittest.TestCase):
             self.assertIn('high', args)
             self.assertIn('anthropic/claude-3-5-sonnet', args)
             self.assertNotIn('anthropic/claude-3-5-sonnet#high', args, 'v1 分支严禁拼接 #variant 语法')
+
+    def test_opencode_account_reads_auth_list_without_secrets(self):
+        # 有连接：账号取连接标签，认证取凭据方式，OpenCode Go 推断订阅
+        auth_json = json.dumps([
+            {'id': 'opencode', 'name': 'OpenCode Console',
+             'connections': [{'type': 'credential', 'id': 'c1', 'label': 'OpenCode Console', 'method': 'oauth'}]},
+            {'id': 'opencode-go', 'name': 'OpenCode Go',
+             'connections': [{'type': 'credential', 'id': 'c2', 'label': 'OpenCode Go', 'method': 'key'}]},
+            {'id': 'google', 'name': 'Google', 'connections': [{'type': 'env', 'name': 'GEMINI_API_KEY'}]},
+        ])
+        with patch.object(cap, 'command', return_value=(0, auth_json)):
+            account, auth, plan = cap.opencode_account('/')
+        self.assertEqual(account, 'OpenCode Console、OpenCode Go、Google')
+        self.assertEqual(auth, 'OAuth（已保存）、API Key（已保存）、环境变量 GEMINI_API_KEY')
+        self.assertEqual(plan, 'OpenCode Go 订阅（等级未提供）、OpenCode Console 按量计费')
+
+        # 无连接：明确显示未登录/未配置，不猜测套餐
+        with patch.object(cap, 'command', return_value=(0, '[]')):
+            account, auth, plan = cap.opencode_account('/')
+        self.assertIn('未登录或未配置', account)
+        self.assertEqual(auth, '')
+        self.assertEqual(plan, '')
+
+        # 命令失败或返回非 JSON：字段留空，由页面显示未获取
+        for result in ((1, ''), (0, 'not-json'), (0, '{"data":[]}')):
+            with patch.object(cap, 'command', return_value=result):
+                self.assertEqual(cap.opencode_account('/'), ('', '', ''))
 
     def test_claude_compat_route_probe_credentials_and_fail_closed(self):
         # 1. 兼容路由缺失或无凭据时必须 fail-closed（不得回退探测原生 Claude）
