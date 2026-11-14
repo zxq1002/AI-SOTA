@@ -347,8 +347,20 @@ try:
     t_routes = t_data.get("routes", []) if isinstance(t_data, dict) else []
     existing_by_id = {r.get("id"): r for r in t_routes if isinstance(r, dict) and r.get("id")}
     default_routes = [r for r in d_data.get("routes", []) if isinstance(r, dict) and r.get("id")]
+    # 随包曾发布的官方默认端点：仅当现有端点仍是这些已知值时才自动升级，
+    # 自定义网关端点保留并告警，避免覆盖运维反代。
+    official_endpoints = {
+        "route-opencode-compat": {
+            "https://opencode.ai/inference/anthropic",
+            "https://opencode.ai/inference/go",
+            "https://opencode.ai/inference/go/anthropic",
+        }
+    }
     added = []
     updated = []
+    versions = []
+    endpoint_updates = []
+    drifted = []
     for dr in default_routes:
         rid = dr["id"]
         if rid not in existing_by_id:
@@ -357,19 +369,32 @@ try:
             added.append(rid)
         else:
             tr = existing_by_id[rid]
+            changed = False
+            if str(tr.get("version") or "1") != str(dr.get("version") or "1"):
+                tr["version"] = dr.get("version") or "1"
+                if dr.get("name"):
+                    tr["name"] = dr["name"]
+                versions.append(rid)
+                changed = True
+            if tr.get("endpoint") and dr.get("endpoint") and tr["endpoint"] != dr["endpoint"]:
+                if tr["endpoint"] in official_endpoints.get(rid, set()):
+                    tr["endpoint"] = dr["endpoint"]
+                    endpoint_updates.append(rid)
+                    changed = True
+                else:
+                    drifted.append(rid)
             d_models = dr.get("models")
             if isinstance(d_models, dict):
                 t_models = tr.get("models")
                 if not isinstance(t_models, dict):
                     t_models = {}
                     tr["models"] = t_models
-                changed = False
                 for m_id, m_spec in d_models.items():
                     if m_id not in t_models or t_models[m_id] != m_spec:
                         t_models[m_id] = m_spec
                         changed = True
-                if changed:
-                    updated.append(rid)
+            if changed:
+                updated.append(rid)
     if added or updated:
         t_data["routes"] = t_routes
         tmp = target_path + ".tmp"
@@ -382,8 +407,14 @@ try:
         if added:
             msgs.append("新增路由 " + ", ".join(added))
         if updated:
-            msgs.append("同步模型 " + ", ".join(updated))
+            msgs.append("升级同步 " + ", ".join(updated))
+        if versions:
+            msgs.append("同步版本 " + ", ".join(versions))
+        if endpoint_updates:
+            msgs.append("同步端点 " + ", ".join(endpoint_updates))
         print("  ✓ 已自动将随包默认配置合并至 /etc/ai-sota-routes.json：" + "；".join(msgs))
+    if drifted:
+        print("  ⚠ 以下路由的端点与随包默认不同（保留现有值，请人工确认）：" + ", ".join(drifted))
 except Exception as e:
     print("路由自动合并跳过：" + str(e), file=sys.stderr)
 ' "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json 2>/dev/null || true
