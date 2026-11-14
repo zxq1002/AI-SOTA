@@ -116,7 +116,7 @@ test('deploy 脚本增量合并随包路由：新增、模型、版本与端点�
           id: 'route-opencode-compat',
           name: 'OpenCode Go',
           version: '2',
-          endpoint: 'https://opencode.ai/inference/go',
+          endpoint: 'https://opencode.ai/inference/go/anthropic',
           models: {
             'deepseek-v4.1-flash': { upstreamModel: 'deepseek-v4.1-flash', originVendor: 'deepseek' },
             'glm-5.3-flash': { upstreamModel: 'glm-5.3-flash', originVendor: 'zhipu' },
@@ -128,7 +128,7 @@ test('deploy 脚本增量合并随包路由：新增、模型、版本与端点�
     writeFileSync(targetRoutesFile, JSON.stringify({
       version: 1,
       routes: [
-        { id: 'native', name: '官方直连', version: '1', endpoint: 'https://api.anthropic.com', customKey: 'my-custom', models: { 'claude-sonnet-5-5': { upstreamModel: 'claude-sonnet-5-5' } } },
+        { id: 'native', name: '官方直连', version: '1', endpoint: 'https://my-proxy.local/anthropic', customKey: 'my-custom', models: { 'claude-sonnet-5-5': { upstreamModel: 'claude-sonnet-5-5' } } },
         {
           id: 'route-opencode-compat',
           name: 'OpenCode',
@@ -146,14 +146,17 @@ test('deploy 脚本增量合并随包路由：新增、模型、版本与端点�
     const r = spawnSync('python3', ['-c', mergeScript, defaultRoutesFile, targetRoutesFile], { encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /同步版本 route-opencode-compat/);
-    assert.match(r.stdout, /端点与随包默认不同.*route-opencode-compat/);
+    assert.match(r.stdout, /同步端点 route-opencode-compat/);
+    assert.match(r.stdout, /端点与随包默认不同.*native/);
 
     const merged = JSON.parse(readFileSync(targetRoutesFile, 'utf8'));
     assert.equal(merged.routes.length, 3);
     assert.equal(merged.routes[0].customKey, 'my-custom', '已有配置属性必须完整保留');
     const oc = merged.routes[1];
     assert.equal(oc.credentialRef, 'cred-user-key', '已配置的凭据引用必须保留');
-    assert.equal(oc.endpoint, 'https://opencode.ai/inference/anthropic', '端点保留现有值并由告警提示人工确认');
+    assert.equal(oc.endpoint, 'https://opencode.ai/inference/go/anthropic', '已知官方默认端点自动升级到当前默认');
+    assert.equal(oc.name, 'OpenCode Go', '路由名称随版本同步');
+    assert.equal(merged.routes[0].endpoint, 'https://my-proxy.local/anthropic', '自定义端点必须保留');
     assert.equal(oc.version, '2', '路由版本必须随包同步');
     assert.equal(merged.routes[2].id, 'route-deepseek-compat', '缺失的 route-deepseek-compat 必须被追加');
     assert.ok(oc.models['deepseek-v4.1-flash'], '随包新增的 deepseek-v4.1-flash 必须被合并补全');

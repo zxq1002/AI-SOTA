@@ -115,7 +115,7 @@ flowchart LR
 
 - 明确的运行时额度或余额不足（含 DeepSeek `402 Insufficient Balance`、OpenCode `402 Insufficient funds` / `429`）进入等待，每隔 `PREFLIGHT_RECHECK_MIN` 重新预检；不消耗普通失败次数，也不因等待次数过多转为失败。余额不足需充值或补充额度，不能承诺定时自动恢复。等待可以取消；恢复后继续当前阶段，已采纳轮次和异议记录不重置。401/403、模型和参数错误仍按原异常处理。
 - **OpenCode 兼容路由与额度查询（worker v1.7.10，2026-11-14）**：
-  - 登记 `route-opencode-compat` 官方 Go Anthropic 兼容端点（`https://opencode.ai/inference/go`，凭据引用 `cred-opencode-compat`，支持 `OPENCODE_API_KEY` 环境变量），模型映射按 OpenCode Go 目录（30 个模型）标注真实厂商与模型家族，未登记模型由 `*` 通配符兜底为 `opencode`。额度查询使用 Go 用量接口 `/zen/go/v1/usage`。
+  - 登记 `route-opencode-compat` 官方 Go Anthropic 兼容端点（`https://opencode.ai/inference/go/anthropic`，即 Go 基址加 Anthropic 方言路径；Claude Code 会自行追加 `/v1/messages`。凭据引用 `cred-opencode-compat`，支持 `OPENCODE_API_KEY` 环境变量），模型映射按 OpenCode Go 目录（30 个模型）标注真实厂商与模型家族，未登记模型由 `*` 通配符兜底为 `opencode`。额度查询使用 Go 用量接口 `/zen/go/v1/usage`。
   - 若阶段涉及 OpenCode 兼容路由，调度器在预检前调用 `fetch_opencode_balance` 查询官方 Go 订阅用量（`/zen/go/v1/usage`）或钱包余额，生成随机文件名的私有临时快照 `opencode-balance-<hex>.json`，通过 `OPENCODE_BALANCE_FILE` 注入预检环境；在 `run_claude` 会话中透传并在阶段结束时（`finally`）严格回收。
   - 额度解析严格遵循故障安全原则，空周期或未知结构退向未知风险，严禁静默放行；混合 DeepSeek 与 OpenCode 兼容席位时在预检中聚合评定最高风险等级。
   - `claude_usage`、`account_change` 与 `record_stage_usage` 完整支持 OpenCode 钱包余额变化及订阅用量使用率百分比变化的追踪与日志摘要播报。
@@ -251,7 +251,7 @@ DISCUSS_DIR/                          讨论组项目（规约、脚本）；deb
 
 **当前锁定**：讨论组提交 `62d80416be47cc45ee68dfa3ed5f34963b49e31f`，内部固定 claude-octopus `11.23.0`（`08ea53eef884cc62551ad47f81bcf634badd2895`），正式 Council 固定串行派发。五席模型绑定、模型快照、额度预检及终审按当前锁定版本的协议验收；引文核验由讨论组和插件负责，站点只按入口判定采纳，不重复核验。
 
-**路由模型映射升级（破坏性）**：随包默认路由的模型映射（`originVendor`/`modelFamily`）属于包所有；部署时的增量合并会把已登记路由的模型映射与 `version` 同步为包内定义（路由级字段如 `endpoint`、`credentialRef` 与额外私有模型保留）。若现有端点与随包默认不同，部署会打印“端点与随包默认不同（保留现有值，请人工确认）”告警，需要人工核对；本次 OpenCode 路由升级须把 `/etc/ai-sota-routes.json` 中 `route-opencode-compat` 的端点改为 `https://opencode.ai/inference/go`。升级后，已激活或已保存、内嵌旧路由模型快照的模型配置会被校验拒绝并隔离，active 回落到当前协议的安全基线，需要在后台重新选择路由与席位。
+**路由模型映射升级（破坏性）**：随包默认路由的模型映射（`originVendor`/`modelFamily`）属于包所有；部署时的增量合并会把已登记路由的模型映射、`version` 与 `name` 同步为包内定义（`credentialRef`、额外私有模型等自定义内容保留）。`endpoint` 仅在现有值仍属于随包曾发布的官方默认端点（如 OpenCode 的 `/inference/anthropic`、`/inference/go`、`/inference/go/anthropic`）时自动升级为当前默认；自定义网关端点保留并打印“端点与随包默认不同（保留现有值，请人工确认）”告警，需要人工核对。升级后，已激活或已保存、内嵌旧路由模型快照的模型配置会被校验拒绝并隔离，active 回落到当前协议的安全基线，需要在后台重新选择路由与席位。
 
 **版本固定**：AI-SOTA 仓库的 `discuss/discussion-group.lock` 记录已验证可配合的讨论组提交。部署时：
 

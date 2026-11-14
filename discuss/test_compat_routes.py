@@ -664,7 +664,7 @@ class ClaudeRuntimeTests(unittest.TestCase):
         route = {
             "id": "route-opencode-compat",
             "version": "2",
-            "endpoint": "https://opencode.ai/inference/go",
+            "endpoint": "https://opencode.ai/inference/go/anthropic",
             "originVendor": "opencode",
             "models": {"deepseek-v4-pro": {"upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek"}},
         }
@@ -679,7 +679,7 @@ class ClaudeRuntimeTests(unittest.TestCase):
         # 线上清单：https://opencode.ai/inference/go/v1/models（Go 计划 30 个模型）。
         # 目录混入 Console 专有、已下线或 Go 变体 ID 都会在选中时失败，这里冻结完整集合。
         route = next(r for r in worker.load_registered_routes() if r.get("id") == "route-opencode-compat")
-        self.assertEqual(route["endpoint"], "https://opencode.ai/inference/go")
+        self.assertEqual(route["endpoint"], "https://opencode.ai/inference/go/anthropic")
         self.assertEqual(str(route.get("version")), "2")
         expected = {
             "claude-haiku-5-5", "deepseek-v4.1-flash", "deepseek-v4-pro",

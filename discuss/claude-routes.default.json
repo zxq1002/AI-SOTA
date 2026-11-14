@@ -121,7 +121,7 @@
       "id": "route-opencode-compat",
       "version": "2",
       "name": "OpenCode 官方 Go Anthropic 兼容端点",
-      "endpoint": "https://opencode.ai/inference/go",
+      "endpoint": "https://opencode.ai/inference/go/anthropic",
       "credentialRef": "cred-opencode-compat",
       "originVendor": "opencode",
       "modelFamily": "opencode",
