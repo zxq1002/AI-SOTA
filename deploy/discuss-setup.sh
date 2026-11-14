@@ -131,7 +131,7 @@ log=$(mktemp)
 #   Claude Code  https://claude.ai/install.sh（原生安装，claude update 升级）
 #   Codex        https://chatgpt.com/codex/install.sh（同一脚本也用于升级）
 #   Antigravity  https://antigravity.google/cli/install.sh（agy update 升级）
-#   OpenCode     https://opencode.ai/install（固定 --version 2.3.0；opencode upgrade 2.3.0 升级）
+#   OpenCode     https://opencode.ai/install（解析 2.x 最新版本并显式 --version；安装器默认 v1）
 step_cli() { # $1 名称 $2 命令 $3 安装命令 $4 升级命令
   local before after
   before=$(ver "$2" || true)
@@ -150,9 +150,20 @@ if [ "$AGENTS_UPDATE" = "true" ]; then
   step_cli "Claude Code" claude "curl -fsSL https://claude.ai/install.sh | bash" "claude update"
   step_cli "Codex" codex "CODEX_NON_INTERACTIVE=1 curl -fsSL https://chatgpt.com/codex/install.sh | sh" "CODEX_NON_INTERACTIVE=1 curl -fsSL https://chatgpt.com/codex/install.sh | sh"
   step_cli "Antigravity" agy "curl -fsSL https://antigravity.google/cli/install.sh | bash" "agy update"
-  step_cli "OpenCode" opencode \
-    "curl -fsSL https://opencode.ai/install | bash -s -- --version 2.3.0 && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi" \
-    "(opencode upgrade 2.3.0 2>/dev/null || true); v=\$(opencode --version 2>/dev/null || true); case \"\$v\" in *2.3.0*) : ;; *) curl -fsSL https://opencode.ai/install | bash -s -- --version 2.3.0 ;; esac; mkdir -p \"\$HOME/.local/bin\"; if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi"
+  # OpenCode 2 与 1 是不同发布通道：官方安装器默认装 v1（npm opencode-ai 最新 1.x）。
+  # 这里解析 2.x 最新版本并显式传给安装器/upgrade；解析失败且当前不是 v2 时跳过，避免误装 v1。
+  oc_v2="$(curl -fsSL --max-time 10 'https://registry.npmjs.org/@opencode/cli/latest' 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true)"
+  if ! [[ "$oc_v2" =~ ^2\.[0-9]+\.[0-9]+$ ]]; then
+    oc_v2="$(curl -fsSL --max-time 20 'https://api.github.com/repos/anomalyco/opencode/releases?per_page=30' 2>/dev/null | jq -r '.[].tag_name' 2>/dev/null | grep -E '^v2\.[0-9]+\.[0-9]+$' | head -n 1 | sed 's/^v//' || true)"
+  fi
+  oc_ver="$(ver opencode || true)"
+  if [[ "$oc_ver" == 2.* || -n "$oc_v2" ]]; then
+    step_cli "OpenCode" opencode \
+      "curl -fsSL https://opencode.ai/install | bash -s -- --version $oc_v2 && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi" \
+      "v=\$(opencode --version 2>/dev/null || true); case \"\$v\" in 2.*) opencode upgrade 2>/dev/null || true ;; *) curl -fsSL https://opencode.ai/install | bash -s -- --version $oc_v2 ;; esac; v=\$(opencode --version 2>/dev/null || true); case \"\$v\" in 2.*) : ;; *) curl -fsSL https://opencode.ai/install | bash -s -- --version $oc_v2 ;; esac; mkdir -p \"\$HOME/.local/bin\"; if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi"
+  else
+    echo "  ! OpenCode：无法解析 2.x 最新版本且当前不是 v2，跳过自动安装/升级（避免装成 v1）"
+  fi
   # 插件市场安装的 claude-octopus：供服务器上交互排障使用 /octo。讨论组 council 使用 4a 安装的固定副本，
   # 不依赖这里的安装与升级（锁定到不含固定副本机制的旧讨论组版本时，council 才回退使用这里的安装）
   if command -v claude >/dev/null 2>&1; then
