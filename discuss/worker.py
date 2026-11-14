@@ -2682,7 +2682,7 @@ def fetch_opencode_balance(api_key, endpoint="https://opencode.ai", timeout=10):
 
 
 def parse_opencode_balance(raw):
-    """解析 OpenCode 使用量/额度响应，提取可用性、限额状态与最高使用率。"""
+    """解析 OpenCode 使用量/额度响应，提取可用性、限额状态与最高使用率。若为未知/空结构返回 None。"""
     if not raw:
         return None
     try:
@@ -2697,35 +2697,51 @@ def parse_opencode_balance(raw):
     if usage_data is None and any(k in data for k in ("rolling_5h", "weekly", "monthly")):
         usage_data = data
 
+    # 严格布尔检查 is_available：明确为 False 时判定不可用
+    is_available_flag = None
+    if "is_available" in data:
+        is_available_flag = data["is_available"]
+    elif isinstance(usage_data, dict) and "is_available" in usage_data:
+        is_available_flag = usage_data["is_available"]
+
+    is_avail_bool = True
+    if is_available_flag is False or str(is_available_flag).strip().lower() in ("false", "0", "no"):
+        is_avail_bool = False
+
     if isinstance(usage_data, dict):
+        found_periods = 0
         limit_reached = False
         max_pct = 0.0
         for period in ("rolling_5h", "weekly", "monthly"):
             p = usage_data.get(period)
-            if isinstance(p, dict):
+            if isinstance(p, dict) and any(k in p for k in ("limit_reached", "used_percent", "reset_at")):
+                found_periods += 1
                 limit_reached = limit_reached or bool(p.get("limit_reached"))
                 try:
                     max_pct = max(max_pct, float(p.get("used_percent") or 0.0))
                 except (ValueError, TypeError):
                     pass
-        return {
-            "is_available": not limit_reached and (data.get("is_available") is not False),
-            "limit_reached": limit_reached,
-            "max_used_percent": max_pct,
-            "type": "usage_limits"
-        }
+        if found_periods > 0:
+            return {
+                "is_available": is_avail_bool and not limit_reached,
+                "limit_reached": limit_reached,
+                "max_used_percent": max_pct,
+                "type": "usage_limits"
+            }
 
-    if "total_balance" in data or "is_available" in data:
+    bal_obj = data.get("balance") if isinstance(data.get("balance"), dict) else data
+    if "total_balance" in bal_obj:
         try:
-            tot = float(data.get("total_balance", "0"))
+            tot = float(bal_obj.get("total_balance"))
+            return {
+                "is_available": is_avail_bool and tot > 0,
+                "total_balance": tot,
+                "currency": str(bal_obj.get("currency") or "USD"),
+                "type": "wallet_balance"
+            }
         except (ValueError, TypeError):
-            tot = 0.0
-        return {
-            "is_available": bool(data.get("is_available", True)) and tot > 0,
-            "total_balance": tot,
-            "currency": str(data.get("currency") or "USD"),
-            "type": "wallet_balance"
-        }
+            return None
+
     return None
 
 
@@ -5181,6 +5197,12 @@ class Worker:
                         payload = {"status": "ok", "balance": bal_data}
                     else:
                         payload = {"status": "failed", "error": bal_err or "余额查询失败"}
+                        m = re.search(r"HTTP\s+(\d+)", bal_err or "")
+                        if m:
+                            try:
+                                payload["http_code"] = int(m.group(1))
+                            except Exception:
+                                pass
                 else:
                     payload = {"status": "failed", "error": f"未找到凭据：{ds_route.get('credentialRef') or ds_route.get('id')}"}
                 try:
@@ -5201,6 +5223,12 @@ class Worker:
                         payload = {"status": "ok", "balance": bal_data}
                     else:
                         payload = {"status": "failed", "error": bal_err or "余额查询失败"}
+                        m = re.search(r"HTTP\s+(\d+)", bal_err or "")
+                        if m:
+                            try:
+                                payload["http_code"] = int(m.group(1))
+                            except Exception:
+                                pass
                 else:
                     payload = {"status": "failed", "error": f"未找到凭据：{oc_route.get('credentialRef') or oc_route.get('id')}"}
                 try:

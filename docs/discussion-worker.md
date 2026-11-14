@@ -113,7 +113,12 @@ flowchart LR
 
 **余额等待与送审材料（worker v1.7.7，2026-11-09）**
 
-- 明确的运行时额度或余额不足（含 DeepSeek `402 Insufficient Balance`）进入等待，每隔 `PREFLIGHT_RECHECK_MIN` 重新预检；不消耗普通失败次数，也不因等待次数过多转为失败。余额不足需充值或补充额度，不能承诺定时自动恢复。等待可以取消；恢复后继续当前阶段，已采纳轮次和异议记录不重置。401/403、模型和参数错误仍按原异常处理。
+- 明确的运行时额度或余额不足（含 DeepSeek `402 Insufficient Balance`、OpenCode `402 Insufficient funds` / `429`）进入等待，每隔 `PREFLIGHT_RECHECK_MIN` 重新预检；不消耗普通失败次数，也不因等待次数过多转为失败。余额不足需充值或补充额度，不能承诺定时自动恢复。等待可以取消；恢复后继续当前阶段，已采纳轮次和异议记录不重置。401/403、模型和参数错误仍按原异常处理。
+- **OpenCode 兼容路由与额度查询（worker v1.7.10，2026-11-14）**：
+  - 登记 `route-opencode-compat` 官方 Anthropic 兼容端点（`https://opencode.ai/inference/anthropic`，凭据引用 `cred-opencode-compat`，支持 `OPENCODE_API_KEY` 环境变量），厂商与模型家族均为 `opencode`，支持主流模型映射及 `*` 通配符。
+  - 若阶段涉及 OpenCode 兼容路由，调度器在预检前调用 `fetch_opencode_balance` 查询官方 Go 订阅用量（`/zen/go/v1/usage`）或钱包余额，生成随机文件名的私有临时快照 `opencode-balance-<hex>.json`，通过 `OPENCODE_BALANCE_FILE` 注入预检环境；在 `run_claude` 会话中透传并在阶段结束时（`finally`）严格回收。
+  - 额度解析严格遵循故障安全原则，空周期或未知结构退向未知风险，严禁静默放行；混合 DeepSeek 与 OpenCode 兼容席位时在预检中聚合评定最高风险等级。
+  - `claude_usage`、`account_change` 与 `record_stage_usage` 完整支持 OpenCode 钱包余额变化及订阅用量使用率百分比变化的追踪与日志摘要播报。
 - Council 使用 `sota/rN-body.md`、`rN-evidence.md`、`rN-brief.md` 提供当前正文、关键命题证据和逐项任务，避免内联重复旧稿及完整过程附录。按章节核对精简材料，保留结论、必要论据、来源编号/URL/定位、少数意见、未决异议和证据限制，不机械截尾，不假称覆盖未提供的内容。任务及内联文件的 UTF-8 字节合计须在 32 KiB 内；Bash hook 在派发前提示超限、要求重整材料，而非交给插件静默截尾。建议正文 18 KiB、证据 8 KiB、任务书 2 KiB，给任务文本、角色指令和后续互评留余量。隔离席位按内联材料直接返回实质意见、位置和既有表决，不尝试工具调用。
 - 完整报告、`research.md`、原始席位产物和异议账本保持保留，终审仍完整读取全部必读材料、按 SHA-256 绑定并逐项对账。送审编排不改变两家有效赞成、强席位阻塞、第三方普通异议或必需交付规则。
 - 验收任务的领取、等待、完成及对提交者/读者的普通通知继续静默；真实失败通过既有设置向管理员发送邮件或 PushPlus，包括退出验收模式后仍带验收身份的任务。只有有效租约促成的失败状态转换才触发告警，重复或无效失败回调不会重发。通道关闭或发送失败仍按原设置及后台动态处理。

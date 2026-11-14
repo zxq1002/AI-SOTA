@@ -1541,7 +1541,25 @@ class DeepSeekBalanceTests(unittest.TestCase):
         parsed_wrapped = worker.parse_opencode_balance(wrapped)
         self.assertEqual(parsed_wrapped["max_used_percent"], 60.5)
 
-        # 5. 空或无效格式
+        # 5. 空数据或无周期对象字段（空/未知结构不输出 ok，返回 None）
+        empty_data = json.dumps({"success": True, "data": {}})
+        self.assertIsNone(worker.parse_opencode_balance(empty_data))
+        no_periods = json.dumps({"success": True, "data": {"other_field": 123}})
+        self.assertIsNone(worker.parse_opencode_balance(no_periods))
+
+        # 6. is_available: "false"（非布尔字符串）严格判定为 False
+        unavail_str = json.dumps({
+            "success": True,
+            "data": {
+                "is_available": "false",
+                "rolling_5h": {"used_percent": 10.0, "limit_reached": False}
+            }
+        })
+        parsed_unavail = worker.parse_opencode_balance(unavail_str)
+        self.assertIsNotNone(parsed_unavail)
+        self.assertFalse(parsed_unavail["is_available"])
+
+        # 7. 空或无效格式
         self.assertIsNone(worker.parse_opencode_balance(""))
         self.assertIsNone(worker.parse_opencode_balance("{}"))
 
