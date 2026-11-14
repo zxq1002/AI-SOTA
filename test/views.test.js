@@ -84,11 +84,11 @@ test('关于页按锁定规约展示固定五席、强度与有效复审门槛�
   assert.match(page, /或第 3 轮尚未完成有效复审（如只完成意见收集、强席位缺席、表决无法核对）时进入此轮/);
   assert.match(page, /至少两席赞成/);
   assert.match(page, /已有报告再次审议/);
-  assert.match(page, /11\.15\.3（讨论组固定副本）/);
+  assert.match(page, /11\.23\.0（讨论组固定副本）/);
   const lock = readFileSync(new URL('../discuss/discussion-group.lock', import.meta.url), 'utf8');
   const [, year, month, day] = lock.match(/^DISCUSSION_VERIFIED_AT=(\d{4})-(\d{2})-(\d{2})$/m);
   assert.ok(page.includes(`${year} 年 ${Number(month)} 月 ${Number(day)} 日`));
-  assert.match(page, /依据 AI-Discussion-Group 项目规范 v2.0 与固定五席清单/);
+  assert.match(page, /依据 AI-Discussion-Group 项目规范 v2.1 与固定五席清单/);
   const [, commit] = lock.match(/^DISCUSSION_COMMIT=([0-9a-f]{40})$/m);
   assert.ok(page.includes(`锁定提交 ${commit.slice(0, 7)}`));
   // 规范 v1.8：顾问席或第二主持单席缺席按非强席位缺席规则采纳，强席位缺席仍不能作为通过依据
