@@ -207,6 +207,53 @@ def agy_info(cwd):
             'catalogScope': 'client', 'models': models}
 
 
+def opencode_account(cwd):
+    """读取 OpenCode CLI 已配置的集成与凭据方式（不读取凭据内容），用于账号/认证/计费面板。"""
+    try:
+        code, raw = command(['opencode', 'auth', 'list', '--format', 'json'], cwd, timeout=10)
+        if code != 0:
+            return '', '', ''
+        items = json.loads(raw)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return '', '', ''
+    if not isinstance(items, list):
+        return '', '', ''
+    names, methods, plans = [], [], []
+    has_go = has_console = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        conns = item.get('connections') if isinstance(item.get('connections'), list) else []
+        if not conns:
+            continue
+        iid = str(item.get('id') or '')
+        if iid == 'opencode-go':
+            has_go = True
+        elif iid == 'opencode':
+            has_console = True
+        for conn in conns:
+            if not isinstance(conn, dict):
+                continue
+            label = clean(conn.get('label') or item.get('name') or iid)
+            if label:
+                names.append(label)
+            ctype = str(conn.get('type') or '')
+            if ctype == 'credential':
+                methods.append('OAuth（已保存）' if str(conn.get('method') or '').lower() == 'oauth' else 'API Key（已保存）')
+            elif ctype == 'env':
+                env_name = clean(conn.get('name') or '')
+                if env_name:
+                    methods.append(f'环境变量 {env_name}')
+    if not names:
+        return '未登录或未配置（opencode auth list 无连接）', '', ''
+    if has_go:
+        plans.append('OpenCode Go 订阅（等级未提供）')
+    if has_console:
+        plans.append('OpenCode Console 按量计费')
+    return (clean('、'.join(dict.fromkeys(names))), clean('、'.join(dict.fromkeys(methods))),
+            clean('、'.join(plans)))
+
+
 def opencode_info(cwd):
     try:
         vcode, vraw = command(['opencode', '--version'], cwd, timeout=5)
@@ -244,7 +291,8 @@ def opencode_info(cwd):
                     mid = line.strip()
                     if mid and not mid.startswith('#') and model_id(mid):
                         models.append({'id': mid, 'name': clean(mid), 'efforts': []})
-            return {'status': 'ok', 'account': '', 'auth': '', 'plan': '', 'catalogScope': 'client', 'models': models}
+            account, auth, plan = opencode_account(cwd)
+            return {'status': 'ok', 'account': account, 'auth': auth, 'plan': plan, 'catalogScope': 'client', 'models': models}
     except (OSError, ValueError, QueryFailed, subprocess.SubprocessError):
         pass
     return {'status': 'unknown', 'catalogScope': 'unknown', 'models': []}
