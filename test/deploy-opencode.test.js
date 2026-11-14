@@ -82,3 +82,74 @@ ver opencode
   assert.ok(existsSync(symlinkPath), '软链接应存在于 $HOME/.local/bin/opencode');
   assert.ok(lstatSync(symlinkPath).isSymbolicLink(), '必须是软链接');
 });
+
+test('deploy/discuss-setup.sh 与 deploy/deploy.sh 包含随包权威路由自动合并逻辑并保留已有配置', () => {
+  const setupContent = readFileSync(new URL('../deploy/discuss-setup.sh', import.meta.url), 'utf8');
+  assert.match(setupContent, /已自动将随包新增路由合并至/);
+  assert.match(setupContent, /not in existing_ids/);
+
+  const deployContent = readFileSync(new URL('../deploy/deploy.sh', import.meta.url), 'utf8');
+  assert.match(deployContent, /已自动将随包新增路由合并至/);
+  assert.match(deployContent, /not in existing_ids/);
+
+  // 模拟端到端路由合并行为
+  const tempDir = mkdtempSync(join(tmpdir(), 'routes-merge-test-'));
+  try {
+    const defaultRoutesFile = join(tempDir, 'claude-routes.default.json');
+    const targetRoutesFile = join(tempDir, 'ai-sota-routes.json');
+
+    // 默认文件包含 native, route-deepseek-compat, route-opencode-compat
+    writeFileSync(defaultRoutesFile, JSON.stringify({
+      version: 1,
+      routes: [
+        { id: 'native', name: '官方直连' },
+        { id: 'route-deepseek-compat', name: 'DeepSeek' },
+        { id: 'route-opencode-compat', name: 'OpenCode' },
+      ],
+    }, null, 2));
+
+    // 已有目标文件只包含 native, route-deepseek-compat，并且已有文件有定制属性
+    writeFileSync(targetRoutesFile, JSON.stringify({
+      version: 1,
+      routes: [
+        { id: 'native', name: '官方直连', customKey: 'my-custom' },
+        { id: 'route-deepseek-compat', name: 'DeepSeek' },
+      ],
+    }, null, 2));
+
+    // 执行合并命令（与 discuss-setup.sh 及 deploy.sh 中的 python3 脚本一致）
+    const mergeScript = `
+import json, sys, os
+default_path, target_path = sys.argv[1], sys.argv[2]
+with open(default_path, "r", encoding="utf-8") as f:
+    d_data = json.load(f)
+with open(target_path, "r", encoding="utf-8") as f:
+    t_data = json.load(f)
+t_routes = t_data.get("routes", []) if isinstance(t_data, dict) else []
+existing_ids = {r.get("id") for r in t_routes if isinstance(r, dict)}
+added = [r for r in d_data.get("routes", []) if isinstance(r, dict) and r.get("id") and r["id"] not in existing_ids]
+if added:
+    t_data["routes"] = t_routes + added
+    tmp = target_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(t_data, f, ensure_ascii=False, indent=2)
+        f.write("\\n")
+    os.replace(tmp, target_path)
+`;
+    const r = spawnSync('python3', ['-c', mergeScript, defaultRoutesFile, targetRoutesFile], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+
+    const merged = JSON.parse(readFileSync(targetRoutesFile, 'utf8'));
+    assert.equal(merged.routes.length, 3);
+    assert.equal(merged.routes[0].customKey, 'my-custom', '已有配置属性必须完整保留');
+    assert.equal(merged.routes[2].id, 'route-opencode-compat', '新增路由条目必须被成功追加');
+
+    // 幂等性测试：再次运行不应产生重复条目
+    const r2 = spawnSync('python3', ['-c', mergeScript, defaultRoutesFile, targetRoutesFile], { encoding: 'utf8' });
+    assert.equal(r2.status, 0, r2.stderr);
+    const merged2 = JSON.parse(readFileSync(targetRoutesFile, 'utf8'));
+    assert.equal(merged2.routes.length, 3);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});

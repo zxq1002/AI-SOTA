@@ -335,8 +335,33 @@ if [ -f "$STAGE/claude-routes.default.json" ]; then
   install -o root -g root -m 644 "$STAGE/claude-routes.default.json" "$WORKER_DIR/claude-routes.default.json"
   if [ ! -f /etc/ai-sota-routes.json ]; then
     install -o root -g root -m 644 "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json
-  elif ! cmp -s "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json 2>/dev/null; then
-    echo "警告：/etc/ai-sota-routes.json 与随包默认 claude-routes.default.json 不一致（保留已有配置）；如需启用新版 DeepSeek V4 模型映射与通配符，请手动同步" >&2
+  else
+    python3 -c '
+import json, sys, os
+default_path, target_path = sys.argv[1], sys.argv[2]
+try:
+    with open(default_path, "r", encoding="utf-8") as f:
+        d_data = json.load(f)
+    with open(target_path, "r", encoding="utf-8") as f:
+        t_data = json.load(f)
+    t_routes = t_data.get("routes", []) if isinstance(t_data, dict) else []
+    existing_ids = {r.get("id") for r in t_routes if isinstance(r, dict)}
+    added = [r for r in d_data.get("routes", []) if isinstance(r, dict) and r.get("id") and r["id"] not in existing_ids]
+    if added:
+        t_data["routes"] = t_routes + added
+        tmp = target_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(t_data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, target_path)
+        os.chmod(target_path, 0o644)
+        print("  ✓ 已自动将随包新增路由合并至 /etc/ai-sota-routes.json：" + ", ".join(r["id"] for r in added))
+except Exception as e:
+    print("路由自动合并跳过：" + str(e), file=sys.stderr)
+' "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json 2>/dev/null || true
+    if ! cmp -s "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json 2>/dev/null; then
+      echo "提示：/etc/ai-sota-routes.json 包含与随包默认不同的配置（已保留）" >&2
+    fi
   fi
 fi
 if [ ! -f /etc/ai-sota-routes.secrets.json ]; then

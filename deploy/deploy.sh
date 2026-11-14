@@ -760,8 +760,31 @@ EOF
   if [ "$DISCUSS_ENABLED" = "true" ]; then
     rsh "if [ ! -e /etc/ai-sota-routes.json ]; then $SUDO install -m 644 '$DEPLOY_DIR/claude-routes.default.json' /etc/ai-sota-routes.json; fi; test -f /etc/ai-sota-routes.json" \
       || die "权威路由登记 /etc/ai-sota-routes.json 不是可用的普通文件"
+    rsh "$SUDO python3 -c '
+import json, sys, os
+default_path, target_path = sys.argv[1], sys.argv[2]
+try:
+    with open(default_path, \"r\", encoding=\"utf-8\") as f:
+        d_data = json.load(f)
+    with open(target_path, \"r\", encoding=\"utf-8\") as f:
+        t_data = json.load(f)
+    t_routes = t_data.get(\"routes\", []) if isinstance(t_data, dict) else []
+    existing_ids = {r.get(\"id\") for r in t_routes if isinstance(r, dict)}
+    added = [r for r in d_data.get(\"routes\", []) if isinstance(r, dict) and r.get(\"id\") and r[\"id\"] not in existing_ids]
+    if added:
+        t_data[\"routes\"] = t_routes + added
+        tmp = target_path + \".tmp\"
+        with open(tmp, \"w\", encoding=\"utf-8\") as f:
+            json.dump(t_data, f, ensure_ascii=False, indent=2)
+            f.write(\"\\n\")
+        os.replace(tmp, target_path)
+        os.chmod(target_path, 0o644)
+        print(\"  ✓ 已自动将随包新增路由合并至 /etc/ai-sota-routes.json：\" + \", \".join(r[\"id\"] for r in added))
+except Exception:
+    pass
+' '$DEPLOY_DIR/claude-routes.default.json' /etc/ai-sota-routes.json" 2>/dev/null || true
     if ! rsh "cmp -s '$DEPLOY_DIR/claude-routes.default.json' /etc/ai-sota-routes.json" 2>/dev/null; then
-      warn "服务器 /etc/ai-sota-routes.json 与新版随包默认路由表不一致（保留已有配置）；如需启用新版 DeepSeek V4 模型映射与通配符规则，请检查并同步更新 /etc/ai-sota-routes.json"
+      warn "服务器 /etc/ai-sota-routes.json 包含与新版随包默认不同的配置（已保留）"
     fi
     set_env CLAUDE_ROUTES_HOST_FILE /etc/ai-sota-routes.json
   else
