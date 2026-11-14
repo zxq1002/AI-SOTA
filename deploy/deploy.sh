@@ -773,6 +773,8 @@ try:
     default_routes = [r for r in d_data.get(\"routes\", []) if isinstance(r, dict) and r.get(\"id\")]
     added = []
     updated = []
+    versions = []
+    drifted = []
     for dr in default_routes:
         rid = dr[\"id\"]
         if rid not in existing_by_id:
@@ -781,6 +783,11 @@ try:
             added.append(rid)
         else:
             tr = existing_by_id[rid]
+            if tr.get(\"version\") != dr.get(\"version\"):
+                tr[\"version\"] = dr.get(\"version\")
+                versions.append(rid)
+            if tr.get(\"endpoint\") and dr.get(\"endpoint\") and tr[\"endpoint\"] != dr[\"endpoint\"]:
+                drifted.append(rid)
             d_models = dr.get(\"models\")
             if isinstance(d_models, dict):
                 t_models = tr.get(\"models\")
@@ -794,7 +801,7 @@ try:
                         changed = True
                 if changed:
                     updated.append(rid)
-    if added or updated:
+    if added or updated or versions:
         t_data[\"routes\"] = t_routes
         tmp = target_path + \".tmp\"
         with open(tmp, \"w\", encoding=\"utf-8\") as f:
@@ -807,7 +814,11 @@ try:
             msgs.append(\"新增路由 \" + \", \".join(added))
         if updated:
             msgs.append(\"同步模型 \" + \", \".join(updated))
+        if versions:
+            msgs.append(\"同步版本 \" + \", \".join(versions))
         print(\"  ✓ 已自动将随包默认配置合并至 /etc/ai-sota-routes.json：\" + \"；\".join(msgs))
+    if drifted:
+        print(\"  ⚠ 以下路由的端点与随包默认不同（保留现有值，请人工确认）：\" + \", \".join(drifted))
 except Exception:
     pass
 ' '$DEPLOY_DIR/claude-routes.default.json' /etc/ai-sota-routes.json" 2>/dev/null || true

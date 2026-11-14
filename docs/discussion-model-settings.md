@@ -4,7 +4,7 @@
 
 本功能按模型配置方案 v1.2 及七角色解耦方案（Protocol v2）实施。入口：后台「设置 → 讨论组模型」。支持阶段宿主（`host`）、五个 Council 席位（主主持、质疑、顾问、核验、第二主持）与独立 Codex 终审（`final-review`）独立配置执行器（`claude`、`codex`、`agy`、`opencode`）、模型 ID 与思考强度，并支持已登记的 Claude 兼容路由（默认路由定义见 `discuss/claude-routes.default.json`，服务器权威路由表 `/etc/ai-sota-routes.json` 权限 `0644`、长期密钥 `/etc/ai-sota-routes.secrets.json` 权限 `0600`）。persona、职责和通过门槛固定。
 
-> 部署升级时，`/etc/ai-sota-routes.json` 会增量合并随包默认：缺失路由自动追加；已登记路由的模型映射按包内定义同步（运维自定义的模型映射会被覆盖，路由级字段与额外私有模型保留）。模型映射属包所有。升级前保存的配置若内嵌旧模型映射，会被校验隔离并回落到默认基线，需在后台重新选择路由与席位；随包路由的 `version` 在模型映射变更时递增。
+> 部署升级时，`/etc/ai-sota-routes.json` 会增量合并随包默认：缺失路由自动追加；已登记路由的模型映射与 `version` 按包内定义同步（运维自定义的模型映射会被覆盖，`endpoint`/`credentialRef` 等路由级字段与额外私有模型保留）。端点与随包默认不同时部署会打印告警，需人工确认（例如 OpenCode 路由升级需改为 `https://opencode.ai/inference/go`）。升级前保存的配置若内嵌旧模型映射，会被校验隔离并回落到默认基线，需在后台重新选择路由与席位；随包路由的 `version` 在模型映射变更时递增。
 
 > Anthropic 兼容路由可用于阶段宿主和 Council 中使用 Claude Code 的席位。Council 兼容调用由 worker 在独立的系统用户和进程组中启动。宿主只能提交提示并读取输出，模型短效凭据只交给独立席位进程。缺少隔离或票源证据时执行器拒绝采纳。兼容席位无本机工具，需用 `--context-file` 提供可引用材料。
 
