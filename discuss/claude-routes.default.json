@@ -129,43 +129,178 @@
       "models": {
         "claude-sonnet-5-5": {
           "upstreamModel": "claude-sonnet-5-5",
-          "originVendor": "opencode",
-          "modelFamily": "opencode"
+          "originVendor": "anthropic",
+          "modelFamily": "claude"
         },
         "claude-opus-5-5": {
           "upstreamModel": "claude-opus-5-5",
-          "originVendor": "opencode",
-          "modelFamily": "opencode"
+          "originVendor": "anthropic",
+          "modelFamily": "claude"
+        },
+        "claude-haiku-5-5": {
+          "upstreamModel": "claude-haiku-5-5",
+          "originVendor": "anthropic",
+          "modelFamily": "claude"
         },
         "claude-3-7-sonnet-20250219": {
           "upstreamModel": "claude-3-7-sonnet-20250219",
-          "originVendor": "opencode",
-          "modelFamily": "opencode"
+          "originVendor": "anthropic",
+          "modelFamily": "claude"
         },
-        "opencode/deepseek-v4-flash-free": {
-          "upstreamModel": "opencode/deepseek-v4-flash-free",
-          "originVendor": "opencode",
-          "modelFamily": "opencode"
+        "grok-4.7": {
+          "upstreamModel": "grok-4.7",
+          "originVendor": "xai",
+          "modelFamily": "grok"
         },
-        "opencode/glm-5.1": {
-          "upstreamModel": "opencode/glm-5.1",
-          "originVendor": "opencode",
-          "modelFamily": "opencode"
+        "glm-5.3-flash": {
+          "upstreamModel": "glm-5.3-flash",
+          "originVendor": "zhipu",
+          "modelFamily": "glm"
         },
         "glm-5.3": {
           "upstreamModel": "glm-5.3",
-          "originVendor": "opencode",
-          "modelFamily": "opencode"
+          "originVendor": "zhipu",
+          "modelFamily": "glm"
+        },
+        "glm-5.2": {
+          "upstreamModel": "glm-5.2",
+          "originVendor": "zhipu",
+          "modelFamily": "glm"
+        },
+        "gpt-6-luna": {
+          "upstreamModel": "gpt-6-luna",
+          "originVendor": "openai",
+          "modelFamily": "gpt"
+        },
+        "gpt-5.6-luna": {
+          "upstreamModel": "gpt-5.6-luna",
+          "originVendor": "openai",
+          "modelFamily": "gpt"
+        },
+        "gemini-4-argon": {
+          "upstreamModel": "gemini-4-argon",
+          "originVendor": "google",
+          "modelFamily": "gemini"
+        },
+        "kimi-k3.1-pro": {
+          "upstreamModel": "kimi-k3.1-pro",
+          "originVendor": "moonshot",
+          "modelFamily": "kimi"
         },
         "kimi-k3": {
           "upstreamModel": "kimi-k3",
-          "originVendor": "opencode",
-          "modelFamily": "opencode"
+          "originVendor": "moonshot",
+          "modelFamily": "kimi"
+        },
+        "kimi-k2.7-code": {
+          "upstreamModel": "kimi-k2.7-code",
+          "originVendor": "moonshot",
+          "modelFamily": "kimi"
+        },
+        "longcat-2.0": {
+          "upstreamModel": "longcat-2.0",
+          "originVendor": "meituan",
+          "modelFamily": "longcat"
+        },
+        "step-5-preview": {
+          "upstreamModel": "step-5-preview",
+          "originVendor": "stepfun",
+          "modelFamily": "step"
+        },
+        "beam-free": {
+          "upstreamModel": "beam-free",
+          "originVendor": "beam",
+          "modelFamily": "beam"
+        },
+        "iceman-free": {
+          "upstreamModel": "iceman-free",
+          "originVendor": "iceman",
+          "modelFamily": "iceman"
+        },
+        "longcat-2.5-free": {
+          "upstreamModel": "longcat-2.5-free",
+          "originVendor": "meituan",
+          "modelFamily": "longcat"
+        },
+        "mimo-v2.6-flash": {
+          "upstreamModel": "mimo-v2.6-flash",
+          "originVendor": "xiaomi",
+          "modelFamily": "mimo"
+        },
+        "mimo-v2.6-pro": {
+          "upstreamModel": "mimo-v2.6-pro",
+          "originVendor": "xiaomi",
+          "modelFamily": "mimo"
+        },
+        "mimo-v2.5": {
+          "upstreamModel": "mimo-v2.5",
+          "originVendor": "xiaomi",
+          "modelFamily": "mimo"
+        },
+        "mimo-v2.5-pro": {
+          "upstreamModel": "mimo-v2.5-pro",
+          "originVendor": "xiaomi",
+          "modelFamily": "mimo"
+        },
+        "minimax-m3.1-flash": {
+          "upstreamModel": "minimax-m3.1-flash",
+          "originVendor": "minimax",
+          "modelFamily": "minimax"
         },
         "minimax-m3": {
           "upstreamModel": "minimax-m3",
-          "originVendor": "opencode",
-          "modelFamily": "opencode"
+          "originVendor": "minimax",
+          "modelFamily": "minimax"
+        },
+        "muse-spark-1.3": {
+          "upstreamModel": "muse-spark-1.3",
+          "originVendor": "meta",
+          "modelFamily": "muse"
+        },
+        "muse-spark-1.2": {
+          "upstreamModel": "muse-spark-1.2",
+          "originVendor": "meta",
+          "modelFamily": "muse"
+        },
+        "qwen3.8-max": {
+          "upstreamModel": "qwen3.8-max",
+          "originVendor": "alibaba",
+          "modelFamily": "qwen"
+        },
+        "qwen3.8-flash": {
+          "upstreamModel": "qwen3.8-flash",
+          "originVendor": "alibaba",
+          "modelFamily": "qwen"
+        },
+        "qwen3.7-plus": {
+          "upstreamModel": "qwen3.7-plus",
+          "originVendor": "alibaba",
+          "modelFamily": "qwen"
+        },
+        "deepseek-v4.1-flash": {
+          "upstreamModel": "deepseek-v4.1-flash",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "deepseek-v4-pro": {
+          "upstreamModel": "deepseek-v4-pro",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
+        },
+        "hy4": {
+          "upstreamModel": "hy4",
+          "originVendor": "tencent",
+          "modelFamily": "hunyuan"
+        },
+        "hy4-preview": {
+          "upstreamModel": "hy4-preview",
+          "originVendor": "tencent",
+          "modelFamily": "hunyuan"
+        },
+        "hy3": {
+          "upstreamModel": "hy3",
+          "originVendor": "tencent",
+          "modelFamily": "hunyuan"
         },
         "*": {
           "upstreamModel": "*",

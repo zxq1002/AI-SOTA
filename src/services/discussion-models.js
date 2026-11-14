@@ -143,23 +143,65 @@ export function inferOrigin(runnerType, modelId = '', upstreamProviderId = null,
   if (runnerType === 'opencode') {
     const rawUpstream = upstreamProviderId ? String(upstreamProviderId).trim().toLowerCase() : '';
     const rawNamespace = namespace ? String(namespace).trim().toLowerCase() : '';
-    // 若两者皆提供且不一致，视为不可信路由
+    // 若两者皆提供且不一致，或均未提供，视为不可信或缺少上游
+    if (!rawUpstream && !rawNamespace) {
+      return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
+    }
     if (rawUpstream && rawNamespace && rawUpstream !== rawNamespace) {
       return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
     }
     const effectiveUp = rawUpstream || rawNamespace;
-    // 严格白名单匹配，禁止任何子串包含匹配（如 unreviewed-openai-proxy）
-    if (effectiveUp === 'anthropic' && mid.startsWith('claude')) {
-      return { vendor: 'anthropic', family: 'claude', assurance: 'approved-route' };
+
+    // 匹配 OpenCode 官方 Go 模型或指定提供方
+    if (effectiveUp === 'anthropic' || effectiveUp === 'opencode') {
+      if (mid.startsWith('claude')) return { vendor: 'anthropic', family: 'claude', assurance: 'approved-route' };
     }
-    if (effectiveUp === 'openai' && (mid.startsWith('gpt') || mid.startsWith('o1') || mid.startsWith('o3') || mid.startsWith('chatgpt'))) {
-      return { vendor: 'openai', family: 'gpt', assurance: 'approved-route' };
+    if (effectiveUp === 'openai' || effectiveUp === 'opencode') {
+      if (mid.startsWith('gpt') || mid.startsWith('o1') || mid.startsWith('o3') || mid.startsWith('chatgpt')) {
+        return { vendor: 'openai', family: 'gpt', assurance: 'approved-route' };
+      }
     }
-    if (effectiveUp === 'google' && mid.startsWith('gemini')) {
-      return { vendor: 'google', family: 'gemini', assurance: 'approved-route' };
+    if (effectiveUp === 'google' || effectiveUp === 'opencode') {
+      if (mid.startsWith('gemini')) return { vendor: 'google', family: 'gemini', assurance: 'approved-route' };
     }
-    if (effectiveUp === 'deepseek' && mid.startsWith('deepseek')) {
-      return { vendor: 'deepseek', family: 'deepseek', assurance: 'approved-route' };
+    if (effectiveUp === 'deepseek' || effectiveUp === 'opencode') {
+      if (mid.startsWith('deepseek')) return { vendor: 'deepseek', family: 'deepseek', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'zhipu' || effectiveUp === 'opencode') {
+      if (mid.startsWith('glm')) return { vendor: 'zhipu', family: 'glm', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'moonshot' || effectiveUp === 'opencode') {
+      if (mid.startsWith('kimi')) return { vendor: 'moonshot', family: 'kimi', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'minimax' || effectiveUp === 'opencode') {
+      if (mid.startsWith('minimax')) return { vendor: 'minimax', family: 'minimax', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'alibaba' || effectiveUp === 'opencode') {
+      if (mid.startsWith('qwen')) return { vendor: 'alibaba', family: 'qwen', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'xai' || effectiveUp === 'opencode') {
+      if (mid.startsWith('grok')) return { vendor: 'xai', family: 'grok', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'xiaomi' || effectiveUp === 'opencode') {
+      if (mid.startsWith('mimo')) return { vendor: 'xiaomi', family: 'mimo', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'meituan' || effectiveUp === 'opencode') {
+      if (mid.startsWith('longcat')) return { vendor: 'meituan', family: 'longcat', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'stepfun' || effectiveUp === 'opencode') {
+      if (mid.startsWith('step')) return { vendor: 'stepfun', family: 'step', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'beam' || effectiveUp === 'opencode') {
+      if (mid.startsWith('beam')) return { vendor: 'beam', family: 'beam', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'iceman' || effectiveUp === 'opencode') {
+      if (mid.startsWith('iceman')) return { vendor: 'iceman', family: 'iceman', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'meta' || effectiveUp === 'opencode') {
+      if (mid.startsWith('muse')) return { vendor: 'meta', family: 'muse', assurance: 'approved-route' };
+    }
+    if (effectiveUp === 'tencent' || effectiveUp === 'opencode') {
+      if (mid.startsWith('hy')) return { vendor: 'tencent', family: 'hunyuan', assurance: 'approved-route' };
     }
     // 未经审核确认的路由、无明确上游或未知 gateway：一律 unknown，杜绝自动 approved-vendor 绕过
     return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
@@ -223,7 +265,7 @@ export function defaultsV2() {
       safetyRevision: 'qualified-policy-v2',
     },
     engine: {
-      discussionCommit: '455399357b17b5e76ddc9b3b9a0e6b049e4bd049',
+      discussionCommit: '62d80416be47cc45ee68dfa3ed5f34963b49e31f',
       pluginCommit: '08ea53eef884cc62551ad47f81bcf634badd2895',
     },
   };
