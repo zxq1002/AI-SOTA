@@ -1,4 +1,4 @@
-// AI 讨论组介绍内容：依据锁定提交 fbf1e8b 的 CLAUDE.md v2.0 与固定五席清单，同步于 2026-11-10；
+// AI 讨论组介绍内容：依据锁定提交 f6d2a05 的 CLAUDE.md v2.1 与固定五席清单，同步于 2026-11-14；
 // 静态文案与默认显示名在此维护；运行时模型字段由 views/public.js 结合有效配置与目录显示名展示。
 
 export const GROUP = {
@@ -56,7 +56,7 @@ export const GROUP = {
     },
   ],
   // 讨论引擎：仓库地址取自插件清单 .claude-plugin/plugin.json 的 repository 字段
-  engine: { name: 'claude-octopus', url: 'https://github.com/nyldn/claude-octopus', version: '11.15.3（讨论组固定副本）' },
+  engine: { name: 'claude-octopus', url: 'https://github.com/nyldn/claude-octopus', version: '11.23.0（讨论组固定副本）' },
   // 关于页的宣发短片：文件名带版本，换片时改名，配合 /static/ 的长缓存；字幕已压制在画面中，transcript 为文字稿
   video: {
     src: '/static/media/promo-v2.2-720p.mp4',
@@ -80,5 +80,5 @@ export const GROUP = {
     ],
   },
   footnote: '默认席位与提供方固定；模型、思考强度及已登记的兼容路由按已校验配置执行，每个议题开始时冻结版本，不自动换席或降级。',
-  source: '依据 AI-Discussion-Group 项目规范 v2.0 与固定五席清单；同步于 2026 年 11 月 10 日，锁定提交 fbf1e8b。',
+  source: '依据 AI-Discussion-Group 项目规范 v2.1 与固定五席清单；同步于 2026 年 11 月 14 日，锁定提交 f6d2a05。',
 };

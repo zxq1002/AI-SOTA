@@ -223,8 +223,8 @@ export function defaultsV2() {
       safetyRevision: 'qualified-policy-v2',
     },
     engine: {
-      discussionCommit: 'fbf1e8b21658f7c25870306d6f4ba3544ed405d4',
-      pluginCommit: 'f6f3c73dea5d664d29a1212efb714b304ddc0741',
+      discussionCommit: 'f6d2a05787fe066516d8edc5a4aaf3a1586b395f',
+      pluginCommit: '08ea53eef884cc62551ad47f81bcf634badd2895',
     },
   };
   const defaultRoutes = validateCompatibleRoutes(loadRegisteredRoutes());
