@@ -2712,15 +2712,31 @@ def parse_opencode_balance(raw):
         found_periods = 0
         limit_reached = False
         max_pct = 0.0
+        has_unparseable_period = False
         for period in ("rolling_5h", "weekly", "monthly"):
             p = usage_data.get(period)
-            if isinstance(p, dict) and any(k in p for k in ("limit_reached", "used_percent", "reset_at")):
+            if isinstance(p, dict) and any(k in p for k in ("limit_reached", "used_percent")):
                 found_periods += 1
-                limit_reached = limit_reached or bool(p.get("limit_reached"))
-                try:
-                    max_pct = max(max_pct, float(p.get("used_percent") or 0.0))
-                except (ValueError, TypeError):
-                    pass
+                lr_val = p.get("limit_reached")
+                p_reached = False
+                if lr_val is True or str(lr_val).strip().lower() in ("true", "1", "yes"):
+                    p_reached = True
+
+                raw_used = p.get("used_percent")
+                if raw_used is not None:
+                    raw_str = str(raw_used).rstrip("%").strip()
+                    try:
+                        max_pct = max(max_pct, float(raw_str))
+                    except (ValueError, TypeError):
+                        has_unparseable_period = True
+                else:
+                    has_unparseable_period = True
+
+                limit_reached = limit_reached or p_reached
+
+        if has_unparseable_period and not limit_reached:
+            return None
+
         if found_periods > 0:
             return {
                 "is_available": is_avail_bool and not limit_reached,

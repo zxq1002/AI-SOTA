@@ -1559,7 +1559,45 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertIsNotNone(parsed_unavail)
         self.assertFalse(parsed_unavail["is_available"])
 
-        # 7. 空或无效格式
+        # 7. used_percent 带 % 解析，非法/仅 reset_at 判 None，limit_reached: "false" 不误阻断
+        percent_str = json.dumps({
+            "success": True,
+            "data": {
+                "rolling_5h": {"used_percent": "88%", "limit_reached": False}
+            }
+        })
+        parsed_pct = worker.parse_opencode_balance(percent_str)
+        self.assertIsNotNone(parsed_pct)
+        self.assertEqual(parsed_pct["max_used_percent"], 88.0)
+
+        unparseable_str = json.dumps({
+            "success": True,
+            "data": {
+                "rolling_5h": {"used_percent": "abc", "limit_reached": False}
+            }
+        })
+        self.assertIsNone(worker.parse_opencode_balance(unparseable_str))
+
+        reset_only_str = json.dumps({
+            "success": True,
+            "data": {
+                "rolling_5h": {"reset_at": "2026-11-14T18:00:00Z"}
+            }
+        })
+        self.assertIsNone(worker.parse_opencode_balance(reset_only_str))
+
+        lr_false_str = json.dumps({
+            "success": True,
+            "data": {
+                "rolling_5h": {"used_percent": 15.0, "limit_reached": "false"}
+            }
+        })
+        parsed_lr_false = worker.parse_opencode_balance(lr_false_str)
+        self.assertIsNotNone(parsed_lr_false)
+        self.assertFalse(parsed_lr_false["limit_reached"])
+        self.assertTrue(parsed_lr_false["is_available"])
+
+        # 8. 空或无效格式
         self.assertIsNone(worker.parse_opencode_balance(""))
         self.assertIsNone(worker.parse_opencode_balance("{}"))
 
