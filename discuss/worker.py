@@ -184,6 +184,10 @@ def load_route_secret(credential_ref, route_id=""):
             return os.environ[env_key].strip()
     if "cred-anthropic-direct" in refs and os.environ.get("ANTHROPIC_API_KEY"):
         return os.environ["ANTHROPIC_API_KEY"].strip()
+    if ("cred-opencode-compat" in refs or "route-opencode-compat" in refs) and os.environ.get("OPENCODE_API_KEY"):
+        return os.environ["OPENCODE_API_KEY"].strip()
+    if ("cred-deepseek-compat" in refs or "route-deepseek-compat" in refs) and os.environ.get("DEEPSEEK_API_KEY"):
+        return os.environ["DEEPSEEK_API_KEY"].strip()
     return ""
 
 
@@ -2628,6 +2632,135 @@ def parse_deepseek_balance(raw):
     }
 
 
+def fetch_opencode_balance(api_key, endpoint="https://opencode.ai", timeout=10):
+    """调用 OpenCode 官方 API（/zen/go/v1/usage 或通用余额）查询额度与用量。
+    返回 (data_dict, error_str)。
+    """
+    if not api_key:
+        return None, "未提供 API Key"
+    try:
+        parsed = urllib.parse.urlparse(endpoint or "")
+        base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://opencode.ai"
+        path = parsed.path or ""
+        path = re.sub(r"/(?:inference|anthropic|openai|google|v1)(?:/.*)?$", "", path)
+        path = re.sub(r"/zen/?go/?v1/?usage/?$", "", path)
+        url = base.rstrip("/") + path.rstrip("/")
+        if not url.endswith("/zen/go/v1/usage"):
+            url = url.rstrip("/") + "/zen/go/v1/usage"
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Accept": "application/json",
+            "User-Agent": "ai-sota-worker/1.0",
+        })
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        handlers = [_NoRedirectHandler]
+        if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(body)
+            if isinstance(data, dict):
+                return data, None
+            return None, f"响应不是有效的 JSON 字典：{body[:120]}"
+    except urllib.error.HTTPError as exc:
+        err_msg = ""
+        try:
+            err_msg = exc.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        return None, f"HTTP {exc.code}: {err_msg[:120] if err_msg else exc.reason}"
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        return None, f"响应解析失败：{exc}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return None, str(exc)
+    except Exception as exc:
+        return None, f"查询异常：{exc}"
+
+
+def parse_opencode_balance(raw):
+    """解析 OpenCode 使用量/额度响应，提取可用性、限额状态与最高使用率。若为未知/空结构返回 None。"""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if "balance" in data and isinstance(data["balance"], dict):
+        data = data["balance"]
+    usage_data = data.get("data") if (data.get("success") is True and isinstance(data.get("data"), dict)) else None
+    if usage_data is None and any(k in data for k in ("rolling_5h", "weekly", "monthly")):
+        usage_data = data
+
+    # 严格布尔检查 is_available：明确为 False 时判定不可用
+    is_available_flag = None
+    if "is_available" in data:
+        is_available_flag = data["is_available"]
+    elif isinstance(usage_data, dict) and "is_available" in usage_data:
+        is_available_flag = usage_data["is_available"]
+
+    is_avail_bool = True
+    if is_available_flag is False or str(is_available_flag).strip().lower() in ("false", "0", "no"):
+        is_avail_bool = False
+
+    if isinstance(usage_data, dict):
+        found_periods = 0
+        limit_reached = False
+        max_pct = 0.0
+        has_unparseable_period = False
+        for period in ("rolling_5h", "weekly", "monthly"):
+            p = usage_data.get(period)
+            if isinstance(p, dict) and any(k in p for k in ("limit_reached", "used_percent")):
+                found_periods += 1
+                lr_val = p.get("limit_reached")
+                p_reached = False
+                if lr_val is True or str(lr_val).strip().lower() in ("true", "1", "yes"):
+                    p_reached = True
+
+                raw_used = p.get("used_percent")
+                if raw_used is not None:
+                    raw_str = str(raw_used).rstrip("%").strip()
+                    try:
+                        max_pct = max(max_pct, float(raw_str))
+                    except (ValueError, TypeError):
+                        has_unparseable_period = True
+                else:
+                    has_unparseable_period = True
+
+                limit_reached = limit_reached or p_reached
+
+        if has_unparseable_period and not limit_reached:
+            return None
+
+        if found_periods > 0:
+            return {
+                "is_available": is_avail_bool and not limit_reached,
+                "limit_reached": limit_reached,
+                "max_used_percent": max_pct,
+                "type": "usage_limits"
+            }
+
+    bal_obj = data.get("balance") if isinstance(data.get("balance"), dict) else data
+    if "total_balance" in bal_obj:
+        try:
+            tot = float(bal_obj.get("total_balance"))
+            return {
+                "is_available": is_avail_bool and tot > 0,
+                "total_balance": tot,
+                "currency": str(bal_obj.get("currency") or "USD"),
+                "type": "wallet_balance"
+            }
+        except (ValueError, TypeError):
+            return None
+
+    return None
+
+
 def host_usage_record(res, init_model, init_plugins=None):
     """宿主会话的模型、已加载插件与用量（取自 stream-json 的 init 与 result 事件）"""
     usage = res.get("modelUsage") if isinstance(res.get("modelUsage"), dict) else {}
@@ -3166,6 +3299,49 @@ def account_change(pre_raw, post_raw, concurrent, now=None, is_compat=False):
                 "net": net,
                 "status": status,
             }
+        oc_pre = parse_opencode_balance(pre_raw) if pre_raw else None
+        oc_post = parse_opencode_balance(post_raw) if post_raw else None
+        if oc_pre or oc_post:
+            active_info = oc_post or oc_pre
+            if active_info.get("type") == "wallet_balance":
+                curr = active_info.get("currency", "USD")
+                pre_bal = oc_pre.get("total_balance") if oc_pre else None
+                post_bal = oc_post.get("total_balance") if oc_post else None
+                net = None
+                if pre_bal is None or post_bal is None:
+                    status = "missing"
+                elif oc_pre.get("currency") != oc_post.get("currency"):
+                    status = "currency_mismatch"
+                elif post_bal > pre_bal:
+                    status = "recharged"
+                elif concurrent is None:
+                    status = "unverified"
+                elif concurrent:
+                    status = "concurrent"
+                else:
+                    status = "ok"
+                    net = round(pre_bal - post_bal, 4)
+                return {
+                    "label": f"同期账号余额变化（OpenCode 官方余额 {curr}）",
+                    "provider": "opencode",
+                    "currency": curr,
+                    "pre": pre_bal,
+                    "post": post_bal,
+                    "net": net,
+                    "status": status,
+                }
+            else:
+                pre_pct = oc_pre.get("max_used_percent") if oc_pre else None
+                post_pct = oc_post.get("max_used_percent") if oc_post else None
+                net = round(post_pct - pre_pct, 2) if (pre_pct is not None and post_pct is not None) else None
+                return {
+                    "label": "同期账号使用量变化（OpenCode 订阅用量）",
+                    "provider": "opencode",
+                    "pre": pre_pct,
+                    "post": post_pct,
+                    "net": net,
+                    "status": "ok" if net is not None else "missing",
+                }
         return {"label": "同期账号余额变化（兼容路由额度未知）", "status": "unknown", "reason": "兼容路由额度未知"}
     pre, post = parse_claude_usage(pre_raw) if pre_raw else {}, parse_claude_usage(post_raw) if post_raw else {}
     rp, rq = parse_usage_resets(pre_raw) if pre_raw else {}, parse_usage_resets(post_raw) if post_raw else {}
@@ -4064,6 +4240,7 @@ class Worker:
         self.council_dispatch = None
         self.trusted_verdicts = None
         self.active_balance_file = None
+        self.active_opencode_balance_file = None
         # 部署更新执行器文件后，空闲时自行退出，由 systemd 重启加载新版本（不打断进行中的讨论）
         self.files = self.file_stamps()
         self.proxy = LoopbackProxy(STATE_DIR)
@@ -4207,6 +4384,48 @@ class Worker:
                 return route
         return None
 
+    def get_active_opencode_route(self, stage=None):
+        """获取当前配置中（若指定 stage 则限定当前阶段实际调用的席位）使用的 OpenCode 兼容路由定义与凭据"""
+        if not self.model_config or self.model_config.get("protocol") != 2:
+            return None
+        bindings = self.model_config.get("bindings") or {}
+        route_ids = []
+        stage_kind = STAGE_KIND.get(stage) if stage else None
+
+        # 1. 宿主 binding：在所有阶段均运行
+        host_ref = (self.model_config.get("host") or {}).get("bindingRef")
+        if host_ref and host_ref in bindings:
+            b = bindings[host_ref]
+            if (b.get("runnerType") or "claude") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+                route_ids.append(b["routeId"])
+
+        # 2. 讨论组席位 binding：仅在 council 阶段或全量时参与
+        if stage_kind is None or stage_kind == "council":
+            for s in (self.model_config.get("council") or {}).get("seats", []):
+                b_ref = s.get("bindingRef")
+                if b_ref and b_ref in bindings:
+                    b = bindings[b_ref]
+                    if (b.get("runnerType") or "claude") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+                        route_ids.append(b["routeId"])
+                elif s.get("routeId") and s.get("routeId") not in ("native", "route-anthropic-native", None):
+                    route_ids.append(s["routeId"])
+
+        # 3. 终审席位 binding：仅在 final 阶段或全量时参与
+        if stage_kind is None or stage_kind == "final":
+            rev_ref = (self.model_config.get("finalReview") or {}).get("bindingRef")
+            if rev_ref and rev_ref in bindings:
+                b = bindings[rev_ref]
+                if b.get("runnerType") == "claude" and b.get("routeId") not in ("native", "route-anthropic-native", None):
+                    route_ids.append(b["routeId"])
+
+        for rid in route_ids:
+            route = self.get_route_by_id(rid)
+            if not route:
+                continue
+            if route.get("originVendor") == "opencode" or rid == "route-opencode-compat" or "opencode" in (route.get("endpoint") or ""):
+                return route
+        return None
+
     def is_compat_claude_binding(self, b):
         if not isinstance(b, dict):
             return False
@@ -4260,6 +4479,19 @@ class Worker:
             return fetch_deepseek_balance(secret, endpoint=route.get("endpoint", "https://api.deepseek.com"))
         except Exception as exc:
             return None, f"获取余额失败：{exc}"
+
+    def get_opencode_balance(self, stage=None):
+        """查询 OpenCode 官方使用量与额度 API（若配置了 OpenCode 路由且存在凭据）"""
+        try:
+            route = self.get_active_opencode_route(stage=stage)
+            if not route:
+                return None, "未找到有效的 OpenCode 路由"
+            secret = load_route_secret(route.get("credentialRef", ""), route.get("id", ""))
+            if not secret:
+                return None, f"未找到凭据：{route.get('credentialRef') or route.get('id')}"
+            return fetch_opencode_balance(secret, endpoint=route.get("endpoint", "https://opencode.ai"))
+        except Exception as exc:
+            return None, f"获取额度失败：{exc}"
 
     def _objections_priv_path(self, wd):
         pid = (self.topic or {}).get("publicId") or Path(wd).name
@@ -4880,6 +5112,12 @@ class Worker:
             except OSError:
                 pass
             self.active_balance_file = None
+        if self.active_opencode_balance_file:
+            try:
+                Path(self.active_opencode_balance_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.active_opencode_balance_file = None
         script = HOME / "scripts" / "quota-preflight.sh"
         if not script.is_file():
             self.report("info", "讨论组项目中没有 scripts/quota-preflight.sh，跳过额度检查", stage=stage, internal=True)
@@ -4924,6 +5162,7 @@ class Worker:
             elif all(not self.is_compat_claude_binding(b) for b in stage_claude):
                 args.append("QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1")
         ds_route = self.get_active_deepseek_route(stage=stage)
+        oc_route = self.get_active_opencode_route(stage=stage)
         if extra_claude_models:
             args.append(f"QUOTA_EXTRA_CLAUDE_MODELS={','.join(sorted(extra_claude_models))}")
         args += ["bash", str(script)]
@@ -4940,16 +5179,30 @@ class Worker:
                 safe_unlink(wd, "sota", "deepseek-balance.json")
             except OSError:
                 pass
+            try:
+                safe_unlink(wd, "sota", "opencode-balance.json")
+            except OSError:
+                pass
             if self.active_balance_file:
                 try:
                     Path(self.active_balance_file).unlink(missing_ok=True)
                 except OSError:
                     pass
                 self.active_balance_file = None
+            if self.active_opencode_balance_file:
+                try:
+                    Path(self.active_opencode_balance_file).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self.active_opencode_balance_file = None
 
             round_ds_file = wd / "sota" / f"deepseek-balance-{secrets.token_hex(8)}.json"
             round_ds_written = False
             verified_payload = None
+
+            round_oc_file = wd / "sota" / f"opencode-balance-{secrets.token_hex(8)}.json"
+            round_oc_written = False
+            verified_oc_payload = None
 
             # 仅当本阶段实际使用 DeepSeek 兼容路由时，拉取最新余额写入本轮临时快照文件
             if ds_route:
@@ -4960,6 +5213,12 @@ class Worker:
                         payload = {"status": "ok", "balance": bal_data}
                     else:
                         payload = {"status": "failed", "error": bal_err or "余额查询失败"}
+                        m = re.search(r"HTTP\s+(\d+)", bal_err or "")
+                        if m:
+                            try:
+                                payload["http_code"] = int(m.group(1))
+                            except Exception:
+                                pass
                 else:
                     payload = {"status": "failed", "error": f"未找到凭据：{ds_route.get('credentialRef') or ds_route.get('id')}"}
                 try:
@@ -4971,6 +5230,32 @@ class Worker:
                     log(f"写入 DeepSeek 临时余额文件失败：{exc}")
                     round_ds_written = False
 
+            # 仅当本阶段实际使用 OpenCode 兼容路由时，拉取最新余额写入本轮临时快照文件
+            if oc_route:
+                secret = load_route_secret(oc_route.get("credentialRef", ""), oc_route.get("id", ""))
+                if secret:
+                    bal_data, bal_err = fetch_opencode_balance(secret, endpoint=oc_route.get("endpoint", "https://opencode.ai/inference/anthropic"))
+                    if bal_data:
+                        payload = {"status": "ok", "balance": bal_data}
+                    else:
+                        payload = {"status": "failed", "error": bal_err or "余额查询失败"}
+                        m = re.search(r"HTTP\s+(\d+)", bal_err or "")
+                        if m:
+                            try:
+                                payload["http_code"] = int(m.group(1))
+                            except Exception:
+                                pass
+                else:
+                    payload = {"status": "failed", "error": f"未找到凭据：{oc_route.get('credentialRef') or oc_route.get('id')}"}
+                try:
+                    payload_json = json.dumps(payload, ensure_ascii=False, indent=2)
+                    safe_write(wd, "sota", round_oc_file.name, data=payload_json)
+                    round_oc_written = True
+                    verified_oc_payload = payload_json
+                except OSError as exc:
+                    log(f"写入 OpenCode 临时余额文件失败：{exc}")
+                    round_oc_written = False
+
             try:
                 safe_unlink(wd, "sota", "preflight.json")
             except OSError:
@@ -4980,6 +5265,8 @@ class Worker:
             if round_ds_written:
                 # 仅在临时快照明确写入成功时才传入，避免删除/写入均失败时沿用磁盘旧文件
                 round_args.insert(1, f"DEEPSEEK_BALANCE_FILE={round_ds_file}")
+            if round_oc_written:
+                round_args.insert(1, f"OPENCODE_BALANCE_FILE={round_oc_file}")
 
             round_passed = False
             try:
@@ -5014,9 +5301,15 @@ class Worker:
                 if code == 0:
                     round_passed = True
                     self.active_balance_file = round_ds_file if round_ds_written else None
+                    self.active_opencode_balance_file = round_oc_file if round_oc_written else None
                     if verified_payload:
                         try:
                             safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
+                        except OSError:
+                            pass
+                    if verified_oc_payload:
+                        try:
+                            safe_write(wd, "sota", "opencode-balance.json", data=verified_oc_payload)
                         except OSError:
                             pass
                     return
@@ -5040,9 +5333,15 @@ class Worker:
                 elif code == 1:
                     round_passed = True
                     self.active_balance_file = round_ds_file if round_ds_written else None
+                    self.active_opencode_balance_file = round_oc_file if round_oc_written else None
                     if verified_payload:
                         try:
                             safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
+                        except OSError:
+                            pass
+                    if verified_oc_payload:
+                        try:
+                            safe_write(wd, "sota", "opencode-balance.json", data=verified_oc_payload)
                         except OSError:
                             pass
                     risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
@@ -5077,6 +5376,12 @@ class Worker:
                     except OSError:
                         pass
                     self.active_balance_file = None
+                if not round_passed and round_oc_written:
+                    try:
+                        safe_unlink(wd, "sota", round_oc_file.name)
+                    except OSError:
+                        pass
+                    self.active_opencode_balance_file = None
 
     # ----- 阶段执行 -----
     def activity_snapshot(self):
@@ -5147,6 +5452,9 @@ class Worker:
         ds_route = self.get_active_deepseek_route(stage=stage)
         if ds_route and self.active_balance_file and Path(self.active_balance_file).exists():
             extra_settings_env["DEEPSEEK_BALANCE_FILE"] = str(self.active_balance_file)
+        oc_route = self.get_active_opencode_route(stage=stage)
+        if oc_route and self.active_opencode_balance_file and Path(self.active_opencode_balance_file).exists():
+            extra_settings_env["OPENCODE_BALANCE_FILE"] = str(self.active_opencode_balance_file)
         stage_claude = self.get_stage_claude_bindings(stage)
         if stage_claude:
             if all(self.is_compat_claude_binding(b) for b in stage_claude):
@@ -5325,6 +5633,12 @@ class Worker:
                     except OSError:
                         pass
                     self.active_balance_file = None
+                if self.active_opencode_balance_file:
+                    try:
+                        Path(self.active_opencode_balance_file).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self.active_opencode_balance_file = None
                 if p:
                     for pipe in (p.stdout, p.stderr):
                         if pipe:
@@ -5344,15 +5658,20 @@ class Worker:
         return p.returncode, res, err_text
 
     def claude_usage(self):
-        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；若使用 DeepSeek 兼容路由则返回官方余额快照；关闭或失败时为 None"""
+        """claude -p "/usage" 的原始输出（CLI 内置命令，不消耗额度）；若使用 DeepSeek/OpenCode 兼容路由则返回官方余额快照；关闭或失败时为 None"""
         if not USAGE_SNAPSHOTS:
             return None
         if self.is_compatible_route():
-            route = self.get_active_deepseek_route()
-            if route:
+            ds_route = self.get_active_deepseek_route()
+            if ds_route:
                 data, err = self.get_deepseek_balance()
                 if data:
                     return json.dumps({"provider": "deepseek", "balance": data}, ensure_ascii=False)
+            oc_route = self.get_active_opencode_route()
+            if oc_route:
+                data, err = self.get_opencode_balance()
+                if data:
+                    return json.dumps({"provider": "opencode", "balance": data}, ensure_ascii=False)
             return None
         # 与讨论组预检一致：在空目录运行并只加载 local 设置，避免讨论组项目与用户级的 hooks 随快照执行。
         # 目录由调度器创建，模型用户只能进入、不能写入
@@ -5452,6 +5771,8 @@ class Worker:
         is_compat = self.is_compatible_route()
         ds_pre = parse_deepseek_balance(pre) if is_compat and pre else None
         ds_post = parse_deepseek_balance(post) if is_compat and post else None
+        oc_pre = parse_opencode_balance(pre) if is_compat and pre else None
+        oc_post = parse_opencode_balance(post) if is_compat and post else None
         if is_compat and (ds_pre or ds_post):
             pre_bal = ds_pre.get("total_balance") if ds_pre else None
             post_bal = ds_post.get("total_balance") if ds_post else None
@@ -5466,6 +5787,33 @@ class Worker:
                 "post": ds_post,
                 "balance_diff": diff,
             }
+        elif is_compat and (oc_pre or oc_post):
+            active_info = oc_post or oc_pre
+            if active_info.get("type") == "wallet_balance":
+                pre_bal = oc_pre.get("total_balance") if oc_pre else None
+                post_bal = oc_post.get("total_balance") if oc_post else None
+                curr = active_info.get("currency", "USD")
+                diff = None
+                if pre_bal is not None and post_bal is not None and oc_pre.get("currency") == oc_post.get("currency"):
+                    diff = round(pre_bal - post_bal, 4)
+                claude_usage = {
+                    "status": "ok" if (pre_bal is not None and post_bal is not None) else "missing",
+                    "provider": "opencode",
+                    "pre": oc_pre,
+                    "post": oc_post,
+                    "balance_diff": diff,
+                }
+            else:
+                pre_pct = oc_pre.get("max_used_percent") if oc_pre else None
+                post_pct = oc_post.get("max_used_percent") if oc_post else None
+                diff = round(post_pct - pre_pct, 2) if (pre_pct is not None and post_pct is not None) else None
+                claude_usage = {
+                    "status": "ok" if (pre_pct is not None and post_pct is not None) else "missing",
+                    "provider": "opencode",
+                    "pre": oc_pre,
+                    "post": oc_post,
+                    "usage_pct_diff": diff,
+                }
         elif is_compat:
             claude_usage = {"status": "unknown", "reason": "兼容路由额度未知", "pre": None, "post": None}
         else:
@@ -5522,6 +5870,42 @@ class Worker:
                     bal = (ds_post or ds_pre)["total_balance"]
                     sym = post_sym if ds_post else pre_sym
                     parts.append(f"同期 DeepSeek 余额 {sym}{bal:.2f}（单边快照）")
+            elif claude_usage.get("provider") == "opencode" and (oc_pre or oc_post):
+                active_info = oc_post or oc_pre
+                if active_info.get("type") == "wallet_balance":
+                    pre_curr = oc_pre.get("currency", "USD") if oc_pre else None
+                    post_curr = oc_post.get("currency", "USD") if oc_post else None
+                    pre_sym = "$" if pre_curr == "USD" else "¥" if pre_curr == "CNY" else f"{pre_curr} " if pre_curr else ""
+                    post_sym = "$" if post_curr == "USD" else "¥" if post_curr == "CNY" else f"{post_curr} " if post_curr else ""
+                    if oc_pre and oc_post:
+                        pre_bal = oc_pre["total_balance"]
+                        post_bal = oc_post["total_balance"]
+                        if pre_curr != post_curr:
+                            parts.append(f"同期 OpenCode 余额 {pre_sym}{pre_bal:.2f}→{post_sym}{post_bal:.2f}（币种变化，不计算差值）")
+                        elif pre_bal != post_bal:
+                            sym = post_sym or pre_sym
+                            if post_bal < pre_bal:
+                                diff = pre_bal - post_bal
+                                parts.append(f"同期 OpenCode 余额 {sym}{pre_bal:.2f}→{sym}{post_bal:.2f}（减少 {sym}{diff:.2f}）")
+                            else:
+                                diff = post_bal - pre_bal
+                                parts.append(f"同期 OpenCode 余额 {sym}{pre_bal:.2f}→{sym}{post_bal:.2f}（增加 {sym}{diff:.2f}）")
+                        else:
+                            sym = post_sym or pre_sym
+                            parts.append(f"同期 OpenCode 余额 {sym}{pre_bal:.2f}（无变化）")
+                    elif oc_post or oc_pre:
+                        bal = (oc_post or oc_pre)["total_balance"]
+                        sym = post_sym if oc_post else pre_sym
+                        parts.append(f"同期 OpenCode 余额 {sym}{bal:.2f}（单边快照）")
+                else:
+                    pre_pct = oc_pre.get("max_used_percent") if oc_pre else None
+                    post_pct = oc_post.get("max_used_percent") if oc_post else None
+                    if pre_pct is not None and post_pct is not None:
+                        diff = post_pct - pre_pct
+                        parts.append(f"同期 OpenCode 用量 {pre_pct:.1f}%→{post_pct:.1f}%（变化 {diff:+.1f}%）")
+                    elif post_pct is not None or pre_pct is not None:
+                        pct = post_pct if post_pct is not None else pre_pct
+                        parts.append(f"同期 OpenCode 用量 {pct:.1f}%（单边快照）")
             else:
                 parts.append("兼容路由额度未知")
         else:

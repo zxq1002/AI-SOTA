@@ -116,6 +116,63 @@
           "modelFamily": "deepseek"
         }
       }
+    },
+    {
+      "id": "route-opencode-compat",
+      "version": "1",
+      "name": "OpenCode 官方 Anthropic 兼容端点",
+      "endpoint": "https://opencode.ai/inference/anthropic",
+      "credentialRef": "cred-opencode-compat",
+      "originVendor": "opencode",
+      "modelFamily": "opencode",
+      "originAssurance": "approved-route",
+      "models": {
+        "claude-sonnet-5-5": {
+          "upstreamModel": "claude-sonnet-5-5",
+          "originVendor": "opencode",
+          "modelFamily": "opencode"
+        },
+        "claude-opus-5-5": {
+          "upstreamModel": "claude-opus-5-5",
+          "originVendor": "opencode",
+          "modelFamily": "opencode"
+        },
+        "claude-3-7-sonnet-20250219": {
+          "upstreamModel": "claude-3-7-sonnet-20250219",
+          "originVendor": "opencode",
+          "modelFamily": "opencode"
+        },
+        "opencode/deepseek-v4-flash-free": {
+          "upstreamModel": "opencode/deepseek-v4-flash-free",
+          "originVendor": "opencode",
+          "modelFamily": "opencode"
+        },
+        "opencode/glm-5.1": {
+          "upstreamModel": "opencode/glm-5.1",
+          "originVendor": "opencode",
+          "modelFamily": "opencode"
+        },
+        "glm-5.3": {
+          "upstreamModel": "glm-5.3",
+          "originVendor": "opencode",
+          "modelFamily": "opencode"
+        },
+        "kimi-k3": {
+          "upstreamModel": "kimi-k3",
+          "originVendor": "opencode",
+          "modelFamily": "opencode"
+        },
+        "minimax-m3": {
+          "upstreamModel": "minimax-m3",
+          "originVendor": "opencode",
+          "modelFamily": "opencode"
+        },
+        "*": {
+          "upstreamModel": "*",
+          "originVendor": "opencode",
+          "modelFamily": "opencode"
+        }
+      }
     }
   ]
 }
