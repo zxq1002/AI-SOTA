@@ -1429,6 +1429,281 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertFalse(round_ds.exists(), "run_claude 执行完毕后应回收本轮临时快照")
         self.assertIsNone(w.active_balance_file)
 
+    def test_fetch_opencode_balance_success_and_error(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                if self.path.startswith("/redirect-probe"):
+                    self.send_response(302)
+                    self.send_header("Location", "http://attacker.example.com/steal")
+                    self.end_headers()
+                elif self.path == "/zen/go/v1/usage" and self.headers.get("Authorization") == "Bearer sk-oc-test":
+                    payload = json.dumps({
+                        "success": True,
+                        "data": {
+                            "rolling_5h": {"used_percent": 12.5, "limit_reached": False, "reset_at": "2026-11-14T18:00:00Z"},
+                            "weekly": {"used_percent": 45.0, "limit_reached": False, "reset_at": "2026-11-16T00:00:00Z"},
+                            "monthly": {"used_percent": 30.0, "limit_reached": False, "reset_at": "2026-12-01T00:00:00Z"}
+                        }
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path == "/zen/go/v1/usage" and self.headers.get("Authorization") == "Bearer sk-oc-402":
+                    self.send_response(402)
+                    self.end_headers()
+                elif self.path == "/zen/go/v1/usage" and self.headers.get("Authorization") == "Bearer sk-oc-429":
+                    self.send_response(429)
+                    self.end_headers()
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1. 成功获取使用量
+            data, err = worker.fetch_opencode_balance("sk-oc-test", endpoint=f"http://127.0.0.1:{port}/inference/anthropic")
+            self.assertIsNone(err)
+            self.assertTrue(data["success"])
+            self.assertEqual(data["data"]["rolling_5h"]["used_percent"], 12.5)
+
+            # 2. 错误凭据 401
+            data, err = worker.fetch_opencode_balance("sk-wrong", endpoint=f"http://127.0.0.1:{port}")
+            self.assertIsNone(data)
+            self.assertIn("HTTP 401", err)
+
+            # 3. 欠费 402
+            data, err = worker.fetch_opencode_balance("sk-oc-402", endpoint=f"http://127.0.0.1:{port}")
+            self.assertIsNone(data)
+            self.assertIn("HTTP 402", err)
+
+            # 4. 限额 429
+            data, err = worker.fetch_opencode_balance("sk-oc-429", endpoint=f"http://127.0.0.1:{port}")
+            self.assertIsNone(data)
+            self.assertIn("HTTP 429", err)
+
+            # 5. 未传凭据
+            data, err = worker.fetch_opencode_balance("", endpoint=f"http://127.0.0.1:{port}")
+            self.assertIsNone(data)
+            self.assertIn("未提供 API Key", err)
+
+            # 6. 拒绝 302 重定向防止 Token 泄露
+            data, err = worker.fetch_opencode_balance("sk-oc-test", endpoint=f"http://127.0.0.1:{port}/redirect-probe")
+            self.assertIsNone(data)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_parse_opencode_balance(self):
+        # 1. Go 使用量结构
+        usage_json = json.dumps({
+            "success": True,
+            "data": {
+                "rolling_5h": {"used_percent": 15.0, "limit_reached": False},
+                "weekly": {"used_percent": 60.5, "limit_reached": False},
+                "monthly": {"used_percent": 30.0, "limit_reached": False}
+            }
+        })
+        parsed = worker.parse_opencode_balance(usage_json)
+        self.assertIsNotNone(parsed)
+        self.assertTrue(parsed["is_available"])
+        self.assertFalse(parsed["limit_reached"])
+        self.assertEqual(parsed["max_used_percent"], 60.5)
+        self.assertEqual(parsed["type"], "usage_limits")
+
+        # 2. 已达限额
+        usage_limit_json = json.dumps({
+            "rolling_5h": {"used_percent": 100.0, "limit_reached": True}
+        })
+        parsed_limit = worker.parse_opencode_balance(usage_limit_json)
+        self.assertFalse(parsed_limit["is_available"])
+        self.assertTrue(parsed_limit["limit_reached"])
+
+        # 3. 钱包余额结构
+        wallet_json = json.dumps({
+            "is_available": True,
+            "total_balance": "50.00",
+            "currency": "USD"
+        })
+        parsed_wallet = worker.parse_opencode_balance(wallet_json)
+        self.assertTrue(parsed_wallet["is_available"])
+        self.assertEqual(parsed_wallet["total_balance"], 50.0)
+        self.assertEqual(parsed_wallet["currency"], "USD")
+        self.assertEqual(parsed_wallet["type"], "wallet_balance")
+
+        # 4. 包装结构
+        wrapped = json.dumps({"provider": "opencode", "balance": json.loads(usage_json)})
+        parsed_wrapped = worker.parse_opencode_balance(wrapped)
+        self.assertEqual(parsed_wrapped["max_used_percent"], 60.5)
+
+        # 5. 空或无效格式
+        self.assertIsNone(worker.parse_opencode_balance(""))
+        self.assertIsNone(worker.parse_opencode_balance("{}"))
+
+    def test_account_change_opencode_balance(self):
+        # 钱包余额模式
+        pre = json.dumps({"is_available": True, "total_balance": "50.00", "currency": "USD"})
+        post = json.dumps({"is_available": True, "total_balance": "48.50", "currency": "USD"})
+        change = worker.account_change(pre, post, False, is_compat=True)
+        self.assertEqual(change["provider"], "opencode")
+        self.assertEqual(change["currency"], "USD")
+        self.assertEqual(change["pre"], 50.00)
+        self.assertEqual(change["post"], 48.50)
+        self.assertEqual(change["net"], 1.50)
+        self.assertEqual(change["status"], "ok")
+
+        # 使用量模式
+        pre_usage = json.dumps({"rolling_5h": {"used_percent": 20.0, "limit_reached": False}})
+        post_usage = json.dumps({"rolling_5h": {"used_percent": 25.0, "limit_reached": False}})
+        change_u = worker.account_change(pre_usage, post_usage, False, is_compat=True)
+        self.assertEqual(change_u["provider"], "opencode")
+        self.assertEqual(change_u["pre"], 20.0)
+        self.assertEqual(change_u["post"], 25.0)
+        self.assertEqual(change_u["net"], 5.0)
+        self.assertEqual(change_u["status"], "ok")
+
+    def test_run_preflight_and_stage_usage_with_opencode_balance(self):
+        oc_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-opencode-compat"))
+        v2_cfg = {
+            "protocol": 2, "configId": "test-oc-cfg",
+            "routes": [oc_route],
+            "bindings": {
+                "b-host": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high", "routeId": "route-opencode-compat", "routeRevision": str(oc_route.get("version", "1")), "originVendor": "opencode", "modelFamily": "claude"},
+            },
+            "host": {"bindingRef": "b-host"},
+            "council": {"seats": []},
+            "finalReview": {}
+        }
+        w = worker.Worker()
+        w.model_config = v2_cfg
+        wd = self.state_dir / "workdir-oc"
+        (wd / "sota").mkdir(parents=True)
+
+        bal_resp = {
+            "success": True,
+            "data": {
+                "rolling_5h": {"used_percent": 10.0, "limit_reached": False},
+                "weekly": {"used_percent": 25.0, "limit_reached": False},
+                "monthly": {"used_percent": 15.0, "limit_reached": False}
+            }
+        }
+        with patch.object(worker, "load_route_secret", return_value="sk-oc-fake"), \
+             patch.object(worker, "fetch_opencode_balance", return_value=(bal_resp, None)), \
+             patch.object(worker, "run_agent") as mock_agent:
+            mock_proc = unittest.mock.MagicMock()
+            mock_proc.returncode = 0
+            mock_proc.stdout = "讨论组额度检查\n结论：可以开始\n"
+            mock_proc.stderr = ""
+            mock_agent.return_value = mock_proc
+
+            fake_script = self.state_dir / "scripts" / "quota-preflight.sh"
+            fake_script.parent.mkdir(parents=True, exist_ok=True)
+            fake_script.write_text("#!/bin/bash\nexit 0\n")
+            with patch.object(worker, "HOME", self.state_dir):
+                w.run_preflight(wd, "draft")
+
+            # 验证生成了 opencode-balance.json 并作为环境变量传入
+            bal_file = wd / "sota" / "opencode-balance.json"
+            self.assertTrue(bal_file.exists())
+            written_bal = json.loads(bal_file.read_text())
+            self.assertEqual(written_bal["status"], "ok")
+            self.assertEqual(written_bal["balance"]["data"]["rolling_5h"]["used_percent"], 10.0)
+
+            call_args = mock_agent.call_args[0][0]
+            self.assertTrue(any(a.startswith("OPENCODE_BALANCE_FILE=") for a in call_args))
+
+        # 验证 record_stage_usage
+        pre_bal = json.dumps({"provider": "opencode", "balance": bal_resp})
+        post_resp = {
+            "success": True,
+            "data": {
+                "rolling_5h": {"used_percent": 15.0, "limit_reached": False},
+                "weekly": {"used_percent": 28.0, "limit_reached": False},
+                "monthly": {"used_percent": 18.0, "limit_reached": False}
+            }
+        }
+        post_bal = json.dumps({"provider": "opencode", "balance": post_resp})
+        reports = []
+        with patch.object(w, "report", side_effect=lambda kind, msg, **k: reports.append(msg)):
+            w.record_stage_usage(wd, "draft", "tag_oc", "2026-11-08T00:00:00Z", pre_bal, post_bal, {}, 0)
+
+        host_file = wd / "sota" / "usage" / "tag_oc" / "host.json"
+        self.assertTrue(host_file.exists())
+        host_data = json.loads(host_file.read_text())
+        self.assertEqual(host_data["claude_usage"]["status"], "ok")
+        self.assertEqual(host_data["claude_usage"]["provider"], "opencode")
+        self.assertEqual(host_data["claude_usage"]["usage_pct_diff"], 3.0)
+        self.assertTrue(any("同期 OpenCode 用量 25.0%→28.0%（变化 +3.0%）" in r for r in reports))
+
+    def test_run_claude_injects_opencode_balance_file(self):
+        oc_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-opencode-compat"))
+        w = worker.Worker()
+        w.generation = 1
+        w.lease_token = "lease"
+        w.proxy = unittest.mock.MagicMock()
+        w.proxy.issue_token.return_value = "token"
+        w.model_config = {
+            "protocol": 2, "bindings": {
+                "b-oc": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "routeId": "route-opencode-compat", "routeRevision": str(oc_route.get("version", "1")), "originVendor": "opencode", "modelFamily": "claude"}
+            },
+            "routes": [oc_route],
+            "host": {"bindingRef": "b-oc"},
+            "council": {"seats": []},
+            "finalReview": {}
+        }
+        wd = self.state_dir / "workdir-oc-claude"
+        (wd / "sota").mkdir(parents=True, exist_ok=True)
+        oc_file = wd / "sota" / "opencode-balance.json"
+        oc_file.write_text(json.dumps({"status": "ok"}))
+
+        captured_settings = {}
+        def fake_stage_settings(seats_file, extra_settings_env, api_key_helper=None):
+            captured_settings.clear()
+            captured_settings.update(extra_settings_env or {})
+            return "settings"
+
+        def fake_popen(cmd, *args, **kwargs):
+            p = unittest.mock.MagicMock()
+            p.communicate.return_value = (b"", b"")
+            p.returncode = 0
+            p.poll.return_value = 0
+            return p
+
+        # 1. 当 active_opencode_balance_file 为 None 时，即使磁盘残留固定文件，也绝不注入
+        with patch("subprocess.Popen", side_effect=fake_popen), \
+             patch.object(worker, "build_prompt", return_value="prompt"), \
+             patch.object(worker, "stage_settings", side_effect=fake_stage_settings), \
+             patch.object(worker, "prune_logs"):
+            try:
+                w.run_claude(wd, "draft", 1)
+            except Exception:
+                pass
+        self.assertNotIn("OPENCODE_BALANCE_FILE", captured_settings)
+
+        # 2. 当 active_opencode_balance_file 存在时，注入该临时快照，并在 run_claude 结束后清理
+        round_oc = wd / "sota" / "opencode-balance-round1.json"
+        round_oc.write_text(json.dumps({"status": "ok", "balance": {"is_available": True}}))
+        w.active_opencode_balance_file = round_oc
+
+        with patch("subprocess.Popen", side_effect=fake_popen), \
+             patch.object(worker, "build_prompt", return_value="prompt"), \
+             patch.object(worker, "stage_settings", side_effect=fake_stage_settings), \
+             patch.object(worker, "prune_logs"):
+            try:
+                w.run_claude(wd, "draft", 1)
+            except Exception:
+                pass
+
+        self.assertIn("OPENCODE_BALANCE_FILE", captured_settings)
+        self.assertEqual(captured_settings["OPENCODE_BALANCE_FILE"], str(round_oc))
+        self.assertFalse(round_oc.exists(), "run_claude 执行完毕后应回收本轮临时快照")
+        self.assertIsNone(w.active_opencode_balance_file)
+
     def test_r1_unrelated_deepseek_seat_does_not_block_draft(self):
         """R1: 宿主使用原生 Claude，核验席走欠费 DeepSeek，draft 不应触发余额查询和阻断"""
         ds_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-deepseek-compat"))

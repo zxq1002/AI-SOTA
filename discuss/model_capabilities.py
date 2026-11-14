@@ -300,6 +300,10 @@ def load_route_secret(credential_ref, route_id=""):
             return os.environ[env_key].strip()
     if "cred-anthropic-direct" in refs and os.environ.get("ANTHROPIC_API_KEY"):
         return os.environ["ANTHROPIC_API_KEY"].strip()
+    if ("cred-opencode-compat" in refs or "route-opencode-compat" in refs) and os.environ.get("OPENCODE_API_KEY"):
+        return os.environ["OPENCODE_API_KEY"].strip()
+    if ("cred-deepseek-compat" in refs or "route-deepseek-compat" in refs) and os.environ.get("DEEPSEEK_API_KEY"):
+        return os.environ["DEEPSEEK_API_KEY"].strip()
     return ""
 
 
@@ -394,6 +398,7 @@ def probe(provider, model, effort, cwd, upstream_provider=None, route_id=None, p
                 probe_env = os.environ.copy()
                 probe_env["ANTHROPIC_BASE_URL"] = route["endpoint"]
                 probe_env["ANTHROPIC_API_KEY"] = api_key
+                probe_env["ANTHROPIC_AUTH_TOKEN"] = api_key
                 models_map = route.get("models") or {}
                 if model in models_map and isinstance(models_map[model], dict):
                     target_model = models_map[model].get("upstreamModel") or model

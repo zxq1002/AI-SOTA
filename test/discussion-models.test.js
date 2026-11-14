@@ -1105,6 +1105,7 @@ test('讨论组模型视图契约：锁定所有角色的 runner/model/effort/ro
       assert.match(html, new RegExp(`id="model-catalog-${rt}"`), `缺少 model-catalog-${rt}`);
     }
     assert.match(html, /id="model-catalog-route-route-deepseek-compat"/, '缺少兼容路由 datalist');
+    assert.match(html, /id="model-catalog-route-route-opencode-compat"/, '缺少 OpenCode 兼容路由 datalist');
     assert.match(html, /value="deepseek-flash"/, '缺少 deepseek-flash 选项');
     assert.match(html, /value="deepseek-v4-pro"/, '缺少 deepseek-v4-pro 选项');
     assert.doesNotMatch(html, /<option value="\*"/, '通配符 * 严禁渲染为 datalist 选项');
