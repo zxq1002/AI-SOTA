@@ -119,7 +119,7 @@
     },
     {
       "id": "route-opencode-compat",
-      "version": "1",
+      "version": "2",
       "name": "OpenCode 官方 Anthropic 兼容端点",
       "endpoint": "https://opencode.ai/inference/anthropic",
       "credentialRef": "cred-opencode-compat",

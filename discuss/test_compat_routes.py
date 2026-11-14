@@ -265,7 +265,7 @@ class LoopbackProxyTests(unittest.TestCase):
             self.assertEqual(evidence[0]["canonicalOriginKey"], "deepseek:deepseek")
 
     def test_cache_identity_keeps_topic_route_and_provider_boundaries(self):
-        route = {"id": "route", "version": "1", "endpoint": "https://upstream.example.test",
+        route = {"id": "route-deepseek-compat", "version": "1", "endpoint": "https://api.deepseek.com/anthropic",
                  "originVendor": "deepseek", "models": {"model": {"upstreamModel": "deepseek-flash"}}}
         identity = worker.route_cache_user_id(route, "model", "topic-1")
         self.assertNotEqual(identity, worker.route_cache_user_id(route, "model", "topic-2"))
@@ -278,7 +278,7 @@ class LoopbackProxyTests(unittest.TestCase):
         self.assertEqual(identity, worker.route_cache_user_id(mixed, "deepseek", "topic-1"))
 
     def test_cache_identity_normalizes_equivalent_version_and_endpoint_formats(self):
-        route = {"id": "route", "version": "1", "endpoint": "https://upstream.example.test/anthropic",
+        route = {"id": "route-deepseek-compat", "version": "1", "endpoint": "https://api.deepseek.com/anthropic",
                  "originVendor": "deepseek"}
         expected = worker.route_cache_user_id(route, "model", "topic-1")
         for version in (1, "1", None):
@@ -648,7 +648,8 @@ class CouncilDispatchResponseTests(unittest.TestCase):
 
 class ClaudeRuntimeTests(unittest.TestCase):
     def test_profile_uses_registered_origin_and_actual_model_without_mutating_snapshot(self):
-        route = {"originVendor": "deepseek", "models": {"claude-seat": {"upstreamModel": "deepseek-flash"}}}
+        route = {"id": "route-deepseek-compat", "endpoint": "https://api.deepseek.com/anthropic",
+                 "originVendor": "deepseek", "models": {"claude-seat": {"upstreamModel": "deepseek-flash"}}}
         before = copy.deepcopy(route)
         model, env = worker.claude_route_runtime(route, "claude-seat")
         self.assertEqual(model, "claude-seat[1m]")
@@ -656,6 +657,23 @@ class ClaudeRuntimeTests(unittest.TestCase):
         self.assertEqual(route, before)
         for other in (None, {"originVendor": "anthropic"}, {"originVendor": "other", "models": route["models"]}):
             self.assertEqual(worker.claude_route_runtime(other, "claude-seat"), ("claude-seat", {}))
+
+    def test_other_compat_routes_never_inherit_deepseek_runtime_profile(self):
+        # OpenCode 兼容路由把 deepseek 模型映射为真实厂商，但不是 DeepSeek 官方接入：
+        # 不得加 [1m] 标记、自动压缩窗口或 DeepSeek 缓存身份。
+        route = {
+            "id": "route-opencode-compat",
+            "version": "2",
+            "endpoint": "https://opencode.ai/inference/anthropic",
+            "originVendor": "opencode",
+            "models": {"deepseek-v4-pro": {"upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek"}},
+        }
+        self.assertEqual(worker.claude_route_runtime(route, "deepseek-v4-pro"), ("deepseek-v4-pro", {}))
+        self.assertIsNone(worker.route_cache_user_id(route, "deepseek-v4-pro", "topic-1"))
+        # DeepSeek 路由本身（含自定义登记）仍保留该特例。
+        official = dict(route, id="custom-ds", originVendor="deepseek", endpoint="https://api.deepseek.com/anthropic")
+        self.assertEqual(worker.claude_route_runtime(official, "deepseek-v4-pro")[0], "deepseek-v4-pro[1m]")
+        self.assertIsNotNone(worker.route_cache_user_id(official, "deepseek-v4-pro", "topic-1"))
 
     def test_launcher_accepts_only_bounded_runtime_values_and_keeps_model_identity(self):
         launcher = (Path(__file__).resolve().parents[1] / "deploy/agent-launch.sh").read_text()

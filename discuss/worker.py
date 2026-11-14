@@ -277,14 +277,21 @@ def compatible_council_seats(config):
             and binding["routeId"] not in ("native", "route-anthropic-native")]
 
 
+def is_official_deepseek_route(route):
+    """DeepSeek Claude Code 接入的运行时特例只适用于 DeepSeek 路由本身。
+    其他兼容路由（如 OpenCode）即使把模型映射为 deepseek 厂商，也不继承
+    [1m] 标记、自动压缩窗口或 DeepSeek 缓存身份。"""
+    return isinstance(route, dict) and route.get("originVendor") == "deepseek"
+
+
 def claude_route_runtime(route, model):
-    """只调整已核实的 DeepSeek 模型运行预算，不改冻结模型或真实票源。"""
+    """只调整已核实的 DeepSeek 官方路由模型运行预算，不改冻结模型或真实票源。"""
     mapped = ((route or {}).get("models") or {}).get(model) or ((route or {}).get("models") or {}).get("*") or {}
     vendor = mapped.get("originVendor") or (route or {}).get("originVendor")
     upstream = mapped.get("upstreamModel") or model
     if upstream == "*":
         upstream = model
-    if vendor == "deepseek" and upstream in ("deepseek-flash", "deepseek-v4-pro"):
+    if is_official_deepseek_route(route) and vendor == "deepseek" and upstream in ("deepseek-flash", "deepseek-v4-pro"):
         # DeepSeek 官方 Claude Code 接入：1M 标记与 786432 自动压缩窗口。
         # 输出预算与上下文是两回事；128000 是 CLI 对未知模型支持的上限。
         # https://api-docs.deepseek.com/zh-cn/quick_start/agent_integrations/claude_code/
@@ -296,7 +303,9 @@ def claude_route_runtime(route, model):
 
 
 def route_cache_user_id(route, model, topic_pid):
-    """DeepSeek 的缓存身份按议题稳定；不是凭据，也不参与席位认证或计票。"""
+    """DeepSeek 官方路由的缓存身份按议题稳定；其他兼容路由不发送该身份。"""
+    if not is_official_deepseek_route(route):
+        return None
     mapped = ((route or {}).get("models") or {}).get(model) or ((route or {}).get("models") or {}).get("*") or {}
     if (mapped.get("originVendor") or (route or {}).get("originVendor")) != "deepseek" or not topic_pid:
         return None
