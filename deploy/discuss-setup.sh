@@ -345,17 +345,45 @@ try:
     with open(target_path, "r", encoding="utf-8") as f:
         t_data = json.load(f)
     t_routes = t_data.get("routes", []) if isinstance(t_data, dict) else []
-    existing_ids = {r.get("id") for r in t_routes if isinstance(r, dict)}
-    added = [r for r in d_data.get("routes", []) if isinstance(r, dict) and r.get("id") and r["id"] not in existing_ids]
-    if added:
-        t_data["routes"] = t_routes + added
+    existing_by_id = {r.get("id"): r for r in t_routes if isinstance(r, dict) and r.get("id")}
+    default_routes = [r for r in d_data.get("routes", []) if isinstance(r, dict) and r.get("id")]
+    added = []
+    updated = []
+    for dr in default_routes:
+        rid = dr["id"]
+        if rid not in existing_by_id:
+            t_routes.append(dr)
+            existing_by_id[rid] = dr
+            added.append(rid)
+        else:
+            tr = existing_by_id[rid]
+            d_models = dr.get("models")
+            if isinstance(d_models, dict):
+                t_models = tr.get("models")
+                if not isinstance(t_models, dict):
+                    t_models = {}
+                    tr["models"] = t_models
+                changed = False
+                for m_id, m_spec in d_models.items():
+                    if m_id not in t_models or t_models[m_id] != m_spec:
+                        t_models[m_id] = m_spec
+                        changed = True
+                if changed:
+                    updated.append(rid)
+    if added or updated:
+        t_data["routes"] = t_routes
         tmp = target_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(t_data, f, ensure_ascii=False, indent=2)
             f.write("\n")
         os.replace(tmp, target_path)
         os.chmod(target_path, 0o644)
-        print("  ✓ 已自动将随包新增路由合并至 /etc/ai-sota-routes.json：" + ", ".join(r["id"] for r in added))
+        msgs = []
+        if added:
+            msgs.append("新增路由 " + ", ".join(added))
+        if updated:
+            msgs.append("同步模型 " + ", ".join(updated))
+        print("  ✓ 已自动将随包默认配置合并至 /etc/ai-sota-routes.json：" + "；".join(msgs))
 except Exception as e:
     print("路由自动合并跳过：" + str(e), file=sys.stderr)
 ' "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json 2>/dev/null || true
