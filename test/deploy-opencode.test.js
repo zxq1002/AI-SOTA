@@ -20,8 +20,9 @@ test('deploy/discuss-setup.sh 包含 OpenCode 自动安装与升级并包含安�
   // P1: 必须使用官方 install 地址（非 .sh，避免 404）
   assert.match(content, /https:\/\/opencode\.ai\/install[ |"']/);
   assert.doesNotMatch(content, /https:\/\/opencode\.ai\/install\.sh/);
-  // P1: 优先使用 opencode upgrade
-  assert.match(content, /opencode upgrade.*opencode update/);
+  // P1/v2: 固定安装与升级到 OpenCode 2.3.0（官方安装器默认仍是 v1）
+  assert.match(content, /opencode upgrade 2\.3\.0/);
+  assert.match(content, /--version 2\.3\.0/);
   assert.match(content, /ln -sf .*opencode\/bin\/opencode.*\.local\/bin\/opencode/);
   // P2: 未就绪时追加 need+=("opencode")
   assert.match(content, /need\+=\(["']opencode["']\)/);
