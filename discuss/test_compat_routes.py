@@ -664,7 +664,7 @@ class ClaudeRuntimeTests(unittest.TestCase):
         route = {
             "id": "route-opencode-compat",
             "version": "2",
-            "endpoint": "https://opencode.ai/inference/anthropic",
+            "endpoint": "https://opencode.ai/inference/go",
             "originVendor": "opencode",
             "models": {"deepseek-v4-pro": {"upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek"}},
         }
@@ -674,6 +674,31 @@ class ClaudeRuntimeTests(unittest.TestCase):
         official = dict(route, id="custom-ds", originVendor="deepseek", endpoint="https://api.deepseek.com/anthropic")
         self.assertEqual(worker.claude_route_runtime(official, "deepseek-v4-pro")[0], "deepseek-v4-pro[1m]")
         self.assertIsNotNone(worker.route_cache_user_id(official, "deepseek-v4-pro", "topic-1"))
+
+    def test_opencode_route_targets_go_catalog_only(self):
+        # 线上清单：https://opencode.ai/inference/go/v1/models（Go 计划 30 个模型）。
+        # 目录混入 Console 专有、已下线或 Go 变体 ID 都会在选中时失败，这里冻结完整集合。
+        route = next(r for r in worker.load_registered_routes() if r.get("id") == "route-opencode-compat")
+        self.assertEqual(route["endpoint"], "https://opencode.ai/inference/go")
+        self.assertEqual(str(route.get("version")), "2")
+        expected = {
+            "claude-haiku-5-5", "deepseek-v4.1-flash", "deepseek-v4-pro",
+            "glm-5.3-flash", "glm-5.3", "glm-5.2",
+            "kimi-k3.1-pro", "kimi-k3", "kimi-k2.7-code",
+            "longcat-2.0", "longcat-2.5-free", "step-5-preview",
+            "beam-free", "iceman-contributor-free",
+            "mimo-v2.6-flash", "mimo-v2.6-pro",
+            "minimax-m3.1-flash", "minimax-m3",
+            "muse-spark-1.3-contributor", "muse-spark-1.2-contributor",
+            "qwen3.8-max", "qwen3.8-flash", "qwen3.7-plus",
+            "hy4", "hy4-preview", "hy3",
+            "grok-4.7", "gpt-6-luna", "gpt-5.6-luna", "gemini-4-argon",
+        }
+        self.assertEqual(set(route["models"]) - {"*"}, expected)
+        for model in expected:
+            spec = route["models"][model]
+            self.assertEqual(spec["upstreamModel"], model)
+            self.assertNotEqual(spec["originVendor"], "opencode", model)
 
     def test_launcher_accepts_only_bounded_runtime_values_and_keeps_model_identity(self):
         launcher = (Path(__file__).resolve().parents[1] / "deploy/agent-launch.sh").read_text()
@@ -1485,7 +1510,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
         thread.start()
         try:
             # 1. 成功获取使用量
-            data, err = worker.fetch_opencode_balance("sk-oc-test", endpoint=f"http://127.0.0.1:{port}/inference/anthropic")
+            data, err = worker.fetch_opencode_balance("sk-oc-test", endpoint=f"http://127.0.0.1:{port}/inference/go")
             self.assertIsNone(err)
             self.assertTrue(data["success"])
             self.assertEqual(data["data"]["rolling_5h"]["used_percent"], 12.5)
@@ -1647,7 +1672,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
             "protocol": 2, "configId": "test-oc-cfg",
             "routes": [oc_route],
             "bindings": {
-                "b-host": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high", "routeId": "route-opencode-compat", "routeRevision": str(oc_route.get("version", "1")), "originVendor": "opencode", "modelFamily": "claude"},
+                "b-host": {"runnerType": "claude", "modelId": "claude-haiku-5-5", "effort": "high", "routeId": "route-opencode-compat", "routeRevision": str(oc_route.get("version", "1")), "originVendor": "anthropic", "modelFamily": "claude"},
             },
             "host": {"bindingRef": "b-host"},
             "council": {"seats": []},
@@ -1723,7 +1748,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
         w.proxy.issue_token.return_value = "token"
         w.model_config = {
             "protocol": 2, "bindings": {
-                "b-oc": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "routeId": "route-opencode-compat", "routeRevision": str(oc_route.get("version", "1")), "originVendor": "opencode", "modelFamily": "claude"}
+                "b-oc": {"runnerType": "claude", "modelId": "claude-haiku-5-5", "routeId": "route-opencode-compat", "routeRevision": str(oc_route.get("version", "1")), "originVendor": "anthropic", "modelFamily": "claude"}
             },
             "routes": [oc_route],
             "host": {"bindingRef": "b-oc"},

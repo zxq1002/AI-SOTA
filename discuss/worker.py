@@ -5243,7 +5243,7 @@ class Worker:
             if oc_route:
                 secret = load_route_secret(oc_route.get("credentialRef", ""), oc_route.get("id", ""))
                 if secret:
-                    bal_data, bal_err = fetch_opencode_balance(secret, endpoint=oc_route.get("endpoint", "https://opencode.ai/inference/anthropic"))
+                    bal_data, bal_err = fetch_opencode_balance(secret, endpoint=oc_route.get("endpoint", "https://opencode.ai"))
                     if bal_data:
                         payload = {"status": "ok", "balance": bal_data}
                     else:

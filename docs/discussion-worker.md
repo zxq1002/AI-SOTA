@@ -115,7 +115,7 @@ flowchart LR
 
 - 明确的运行时额度或余额不足（含 DeepSeek `402 Insufficient Balance`、OpenCode `402 Insufficient funds` / `429`）进入等待，每隔 `PREFLIGHT_RECHECK_MIN` 重新预检；不消耗普通失败次数，也不因等待次数过多转为失败。余额不足需充值或补充额度，不能承诺定时自动恢复。等待可以取消；恢复后继续当前阶段，已采纳轮次和异议记录不重置。401/403、模型和参数错误仍按原异常处理。
 - **OpenCode 兼容路由与额度查询（worker v1.7.10，2026-11-14）**：
-  - 登记 `route-opencode-compat` 官方 Anthropic 兼容端点（`https://opencode.ai/inference/anthropic`，凭据引用 `cred-opencode-compat`，支持 `OPENCODE_API_KEY` 环境变量），厂商与模型家族均为 `opencode`，支持主流模型映射及 `*` 通配符。
+  - 登记 `route-opencode-compat` 官方 Go Anthropic 兼容端点（`https://opencode.ai/inference/go`，凭据引用 `cred-opencode-compat`，支持 `OPENCODE_API_KEY` 环境变量），模型映射按 OpenCode Go 目录（30 个模型）标注真实厂商与模型家族，未登记模型由 `*` 通配符兜底为 `opencode`。额度查询使用 Go 用量接口 `/zen/go/v1/usage`。
   - 若阶段涉及 OpenCode 兼容路由，调度器在预检前调用 `fetch_opencode_balance` 查询官方 Go 订阅用量（`/zen/go/v1/usage`）或钱包余额，生成随机文件名的私有临时快照 `opencode-balance-<hex>.json`，通过 `OPENCODE_BALANCE_FILE` 注入预检环境；在 `run_claude` 会话中透传并在阶段结束时（`finally`）严格回收。
   - 额度解析严格遵循故障安全原则，空周期或未知结构退向未知风险，严禁静默放行；混合 DeepSeek 与 OpenCode 兼容席位时在预检中聚合评定最高风险等级。
   - `claude_usage`、`account_change` 与 `record_stage_usage` 完整支持 OpenCode 钱包余额变化及订阅用量使用率百分比变化的追踪与日志摘要播报。

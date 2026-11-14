@@ -120,37 +120,27 @@
     {
       "id": "route-opencode-compat",
       "version": "2",
-      "name": "OpenCode 官方 Anthropic 兼容端点",
-      "endpoint": "https://opencode.ai/inference/anthropic",
+      "name": "OpenCode 官方 Go Anthropic 兼容端点",
+      "endpoint": "https://opencode.ai/inference/go",
       "credentialRef": "cred-opencode-compat",
       "originVendor": "opencode",
       "modelFamily": "opencode",
       "originAssurance": "approved-route",
       "models": {
-        "claude-sonnet-5-5": {
-          "upstreamModel": "claude-sonnet-5-5",
-          "originVendor": "anthropic",
-          "modelFamily": "claude"
-        },
-        "claude-opus-5-5": {
-          "upstreamModel": "claude-opus-5-5",
-          "originVendor": "anthropic",
-          "modelFamily": "claude"
-        },
         "claude-haiku-5-5": {
           "upstreamModel": "claude-haiku-5-5",
           "originVendor": "anthropic",
           "modelFamily": "claude"
         },
-        "claude-3-7-sonnet-20250219": {
-          "upstreamModel": "claude-3-7-sonnet-20250219",
-          "originVendor": "anthropic",
-          "modelFamily": "claude"
+        "deepseek-v4.1-flash": {
+          "upstreamModel": "deepseek-v4.1-flash",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
         },
-        "grok-4.7": {
-          "upstreamModel": "grok-4.7",
-          "originVendor": "xai",
-          "modelFamily": "grok"
+        "deepseek-v4-pro": {
+          "upstreamModel": "deepseek-v4-pro",
+          "originVendor": "deepseek",
+          "modelFamily": "deepseek"
         },
         "glm-5.3-flash": {
           "upstreamModel": "glm-5.3-flash",
@@ -166,21 +156,6 @@
           "upstreamModel": "glm-5.2",
           "originVendor": "zhipu",
           "modelFamily": "glm"
-        },
-        "gpt-6-luna": {
-          "upstreamModel": "gpt-6-luna",
-          "originVendor": "openai",
-          "modelFamily": "gpt"
-        },
-        "gpt-5.6-luna": {
-          "upstreamModel": "gpt-5.6-luna",
-          "originVendor": "openai",
-          "modelFamily": "gpt"
-        },
-        "gemini-4-argon": {
-          "upstreamModel": "gemini-4-argon",
-          "originVendor": "google",
-          "modelFamily": "gemini"
         },
         "kimi-k3.1-pro": {
           "upstreamModel": "kimi-k3.1-pro",
@@ -212,8 +187,8 @@
           "originVendor": "beam",
           "modelFamily": "beam"
         },
-        "iceman-free": {
-          "upstreamModel": "iceman-free",
+        "iceman-contributor-free": {
+          "upstreamModel": "iceman-contributor-free",
           "originVendor": "iceman",
           "modelFamily": "iceman"
         },
@@ -232,16 +207,6 @@
           "originVendor": "xiaomi",
           "modelFamily": "mimo"
         },
-        "mimo-v2.5": {
-          "upstreamModel": "mimo-v2.5",
-          "originVendor": "xiaomi",
-          "modelFamily": "mimo"
-        },
-        "mimo-v2.5-pro": {
-          "upstreamModel": "mimo-v2.5-pro",
-          "originVendor": "xiaomi",
-          "modelFamily": "mimo"
-        },
         "minimax-m3.1-flash": {
           "upstreamModel": "minimax-m3.1-flash",
           "originVendor": "minimax",
@@ -252,13 +217,13 @@
           "originVendor": "minimax",
           "modelFamily": "minimax"
         },
-        "muse-spark-1.3": {
-          "upstreamModel": "muse-spark-1.3",
+        "muse-spark-1.3-contributor": {
+          "upstreamModel": "muse-spark-1.3-contributor",
           "originVendor": "meta",
           "modelFamily": "muse"
         },
-        "muse-spark-1.2": {
-          "upstreamModel": "muse-spark-1.2",
+        "muse-spark-1.2-contributor": {
+          "upstreamModel": "muse-spark-1.2-contributor",
           "originVendor": "meta",
           "modelFamily": "muse"
         },
@@ -277,16 +242,6 @@
           "originVendor": "alibaba",
           "modelFamily": "qwen"
         },
-        "deepseek-v4.1-flash": {
-          "upstreamModel": "deepseek-v4.1-flash",
-          "originVendor": "deepseek",
-          "modelFamily": "deepseek"
-        },
-        "deepseek-v4-pro": {
-          "upstreamModel": "deepseek-v4-pro",
-          "originVendor": "deepseek",
-          "modelFamily": "deepseek"
-        },
         "hy4": {
           "upstreamModel": "hy4",
           "originVendor": "tencent",
@@ -301,6 +256,26 @@
           "upstreamModel": "hy3",
           "originVendor": "tencent",
           "modelFamily": "hunyuan"
+        },
+        "grok-4.7": {
+          "upstreamModel": "grok-4.7",
+          "originVendor": "xai",
+          "modelFamily": "grok"
+        },
+        "gpt-6-luna": {
+          "upstreamModel": "gpt-6-luna",
+          "originVendor": "openai",
+          "modelFamily": "gpt"
+        },
+        "gpt-5.6-luna": {
+          "upstreamModel": "gpt-5.6-luna",
+          "originVendor": "openai",
+          "modelFamily": "gpt"
+        },
+        "gemini-4-argon": {
+          "upstreamModel": "gemini-4-argon",
+          "originVendor": "google",
+          "modelFamily": "gemini"
         },
         "*": {
           "upstreamModel": "*",

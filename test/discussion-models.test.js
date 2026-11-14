@@ -643,6 +643,13 @@ test('来源守卫：拆解命名空间防绕过，未知 gateway 拒绝投票�
     assert.equal(unknownGateway.vendor, 'unknown');
     assert.equal(unknownGateway.assurance, 'unknown');
 
+    // Go 目录中的 contributor 变体按真实厂商归属
+    assert.equal(inferOrigin('opencode', 'iceman-contributor-free', 'opencode', null).vendor, 'iceman');
+    assert.deepEqual(inferOrigin('opencode', 'muse-spark-1.3-contributor', 'opencode', null),
+      { vendor: 'meta', family: 'muse', assurance: 'approved-route' });
+    assert.deepEqual(inferOrigin('opencode', 'kimi-k3.1-pro', 'opencode', null),
+      { vendor: 'moonshot', family: 'kimi', assurance: 'approved-route' });
+
     const proxyGateway = inferOrigin('opencode', 'openai/gpt-6.1-sol', 'unreviewed-openai-proxy');
     assert.equal(proxyGateway.vendor, 'unknown', '包含厂商子串的未知 gateway 必须判为 unknown');
     assert.equal(proxyGateway.assurance, 'unknown');
