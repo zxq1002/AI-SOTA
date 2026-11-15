@@ -161,7 +161,7 @@ if [ "$AGENTS_UPDATE" = "true" ]; then
   if [[ "$oc_ver" == 2.* || -n "$oc_v2" ]]; then
     step_cli "OpenCode" opencode \
       "set -o pipefail; curl -fsSL https://opencode.ai/v2/install | bash -s -- --version $oc_v2 && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi" \
-      "set -o pipefail; v=\$(opencode --version 2>/dev/null || true); case \"\$v\" in 2.*) opencode upgrade || { [ -n \"$oc_v2\" ] && curl -fsSL https://opencode.ai/v2/install | bash -s -- --version $oc_v2; } ;; *) curl -fsSL https://opencode.ai/v2/install | bash -s -- --version $oc_v2 ;; esac && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi"
+      "set -o pipefail; v=\$(opencode --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+(\\.[0-9]+)?' | head -1 || true); case \"\$v\" in 2.*) opencode upgrade || { [ -n \"$oc_v2\" ] && curl -fsSL https://opencode.ai/v2/install | bash -s -- --version $oc_v2; } ;; *) curl -fsSL https://opencode.ai/v2/install | bash -s -- --version $oc_v2 ;; esac && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi"
   else
     echo "  ! OpenCode：无法解析 2.x 最新版本且当前不是 v2，跳过自动安装/升级（避免装成 v1）"
   fi

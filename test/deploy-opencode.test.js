@@ -30,6 +30,8 @@ test('deploy/discuss-setup.sh 包含 OpenCode 自动安装与升级并包含安�
   assert.match(content, /opencode upgrade \|\| \{/);
   assert.doesNotMatch(content, /opencode upgrade.*\|\| true/);
   assert.doesNotMatch(content, /opencode upgrade 2>\/dev\/null/);
+  // B2 防回归：opencode --version 输出带 "opencode v" 前缀，升级分支前必须归一化提取纯版本号
+  assert.match(content, /opencode --version 2>\/dev\/null \| grep -oE/);
   assert.match(content, /ln -sf .*opencode\/bin\/opencode.*\.local\/bin\/opencode/);
   // P2: 未就绪时追加 need+=("opencode")
   assert.match(content, /need\+=\(["']opencode["']\)/);
@@ -181,25 +183,15 @@ test('deploy 脚本增量合并随包路由：新增、模型、版本与端点�
   }
 });
 
-test('OpenCode v2 升级失败回落与双失败错误传播验证', (t) => {
-  const tempHome = mkdtempSync(join(tmpdir(), 'opencode-fail-test-'));
+test('OpenCode v2 升级命令：归一化版本判定、upgrade 调用与回落全路径行为验证', (t) => {
+  const tempHome = mkdtempSync(join(tmpdir(), 'opencode-path-test-'));
   t.after(() => rmSync(tempHome, { recursive: true, force: true }));
 
   const binDir = join(tempHome, 'bin');
   mkdirSync(binDir, { recursive: true });
 
-  // 模拟 fake opencode 2.2.0，且 opencode upgrade 总是退出 1
-  const fakeOpencode = join(binDir, 'opencode');
-  writeFileSync(fakeOpencode, `#!/usr/bin/env bash
-if [ "$1" = "--version" ]; then
-  echo "opencode v2.2.0"
-  exit 0
-elif [ "$1" = "upgrade" ]; then
-  echo "upgrade failed error" >&2
-  exit 1
-fi
-exit 0
-`, { mode: 0o755 });
+  const upgradeMarker = join(tempHome, 'upgrade_called.marker');
+  const curlMarker = join(tempHome, 'curl_called.marker');
 
   // 提取 discuss-setup.sh 中 OpenCode 的升级命令模版并还原一层引号转义
   const setupContent = readFileSync(new URL('../deploy/discuss-setup.sh', import.meta.url), 'utf8');
@@ -207,21 +199,57 @@ exit 0
   assert.ok(match, '未能提取 OpenCode 升级命令');
   const rawUpgradeCmd = match[2].replace(/\\([$"'\\])/g, '$1');
 
-  // Case 1: curl 也失败，验证整个命令向上传播非 0
-  const fakeCurl = join(binDir, 'curl');
-  writeFileSync(fakeCurl, `#!/usr/bin/env bash\nexit 1\n`, { mode: 0o755 });
-
-  const failScript = `
+  const runCmd = () => {
+    const script = `
 export HOME="${tempHome}"
 export PATH="${binDir}:$PATH"
 oc_v2="2.3.0"
 ${rawUpgradeCmd}
 `;
-  const rFail = spawnSync('bash', ['-c', failScript], { encoding: 'utf8' });
-  assert.notEqual(rFail.status, 0, '升级失败且回落失败时必须返回非 0 退出码');
+    return spawnSync('bash', ['-c', script], { encoding: 'utf8' });
+  };
 
-  // Case 2: curl 回落安装成功，验证命令成功返回 0
+  // 路径 1: 真实 CLI 格式 "opencode v2.2.0"；opencode upgrade 成功，断言调用了 upgrade 且未调用 curl
+  const fakeOpencode = join(binDir, 'opencode');
+  writeFileSync(fakeOpencode, `#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then
+  echo "opencode v2.2.0"
+  exit 0
+elif [ "$1" = "upgrade" ]; then
+  touch "${upgradeMarker}"
+  exit 0
+fi
+exit 0
+`, { mode: 0o755 });
+
+  const fakeCurl = join(binDir, 'curl');
   writeFileSync(fakeCurl, `#!/usr/bin/env bash
+touch "${curlMarker}"
+exit 0
+`, { mode: 0o755 });
+
+  rmSync(upgradeMarker, { force: true });
+  rmSync(curlMarker, { force: true });
+  const r1 = runCmd();
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.ok(existsSync(upgradeMarker), 'B2 验证：真实 "opencode v2.2.0" 必须命中 2.* 分支并调用 opencode upgrade');
+  assert.ok(!existsSync(curlMarker), 'upgrade 成功时不应调用回落安装器');
+
+  // 路径 2: opencode upgrade 失败，回落到 curl 安装器成功
+  writeFileSync(fakeOpencode, `#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then
+  echo "opencode v2.2.0"
+  exit 0
+elif [ "$1" = "upgrade" ]; then
+  touch "${upgradeMarker}"
+  echo "network error" >&2
+  exit 1
+fi
+exit 0
+`, { mode: 0o755 });
+
+  writeFileSync(fakeCurl, `#!/usr/bin/env bash
+touch "${curlMarker}"
 cat << 'INSTALLER'
 mkdir -p "$HOME/.opencode/bin"
 cat << 'OPENCODE' > "$HOME/.opencode/bin/opencode"
@@ -232,12 +260,22 @@ chmod +x "$HOME/.opencode/bin/opencode"
 INSTALLER
 `, { mode: 0o755 });
 
-  const passScript = `
-export HOME="${tempHome}"
-export PATH="${binDir}:$PATH"
-oc_v2="2.3.0"
-${rawUpgradeCmd}
-`;
-  const rPass = spawnSync('bash', ['-c', passScript], { encoding: 'utf8' });
-  assert.equal(rPass.status, 0, rPass.stderr);
+  rmSync(upgradeMarker, { force: true });
+  rmSync(curlMarker, { force: true });
+  const r2 = runCmd();
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.ok(existsSync(upgradeMarker), '回落前必须尝试过 opencode upgrade');
+  assert.ok(existsSync(curlMarker), 'upgrade 失败后必须成功回落到安装器');
+
+  // 路径 3: opencode upgrade 失败且 curl 也失败，整条命令必须向上传播非 0 退出码
+  writeFileSync(fakeCurl, `#!/usr/bin/env bash
+touch "${curlMarker}"
+echo "curl 500 error" >&2
+exit 1
+`, { mode: 0o755 });
+
+  rmSync(upgradeMarker, { force: true });
+  rmSync(curlMarker, { force: true });
+  const r3 = runCmd();
+  assert.notEqual(r3.status, 0, '双失败时必须向上传播非 0 退出码，严禁静默掩盖');
 });
