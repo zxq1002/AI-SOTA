@@ -210,7 +210,7 @@ def agy_info(cwd):
 def opencode_account(cwd):
     """读取 OpenCode CLI 已配置的集成与凭据方式（不读取凭据内容），用于账号/认证/计费面板。"""
     try:
-        code, raw = command(['opencode', 'auth', 'list', '--format', 'json'], cwd, timeout=30)
+        code, raw = command(['opencode', '--standalone', 'auth', 'list', '--format', 'json'], cwd, timeout=30)
         if code != 0:
             return '', '', ''
         data = json.loads(raw)
@@ -304,7 +304,7 @@ def opencode_info(cwd):
     # 1. 独立采集模型目录（超时或非零退出绝不阻断后续账号采集）
     models = []
     try:
-        cmd = ['opencode', 'models'] if major >= 2 else ['opencode', 'models', '--format', 'json']
+        cmd = ['opencode', '--standalone', 'models'] if major >= 2 else ['opencode', 'models', '--format', 'json']
         code, raw = command(cmd, cwd, timeout=30)
         if code != 0 and major == 1:
             code, raw = command(['opencode', 'models'], cwd, timeout=30)
