@@ -17,9 +17,9 @@ test('deploy/discuss-setup.sh 包含 OpenCode 自动安装与升级并包含安�
   const content = readFileSync(new URL('../deploy/discuss-setup.sh', import.meta.url), 'utf8');
   assert.match(content, /export PATH="\$HOME\/\.local\/bin:\$HOME\/\.opencode\/bin:\$PATH"/);
   assert.match(content, /step_cli "OpenCode" opencode/);
-  // P1: 必须使用官方 install 地址（非 .sh，避免 404）
-  assert.match(content, /https:\/\/opencode\.ai\/install[ |"']/);
-  assert.doesNotMatch(content, /https:\/\/opencode\.ai\/install\.sh/);
+  // P1: 必须使用官方 v2 install 地址（非 .sh，避免 404）
+  assert.match(content, /https:\/\/opencode\.ai\/v2\/install[ |"']/);
+  assert.doesNotMatch(content, /https:\/\/opencode\.ai\/(v2\/)?install\.sh/);
   // v2: 动态解析 2.x 最新版本并显式传给安装器（官方安装器默认仍是 v1）
   assert.match(content, /@opencode\/cli\/latest/);
   assert.match(content, /anomalyco\/opencode\/releases/);
@@ -69,7 +69,7 @@ export HOME="${tempHome}"
 export PATH="${binDir}:$PATH"
 
 # 执行与 discuss-setup.sh 中一致的安装与软链接命令
-curl -fsSL https://opencode.ai/install | bash && mkdir -p "$HOME/.local/bin" && if [ -f "$HOME/.opencode/bin/opencode" ]; then ln -sf "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/opencode"; fi
+curl -fsSL https://opencode.ai/v2/install | bash && mkdir -p "$HOME/.local/bin" && if [ -f "$HOME/.opencode/bin/opencode" ]; then ln -sf "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/opencode"; fi
 
 # 验证 ver 函数能通过 .local/bin 正确提取版本
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"
