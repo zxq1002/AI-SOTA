@@ -207,10 +207,12 @@ def agy_info(cwd):
             'catalogScope': 'client', 'models': models}
 
 
-def opencode_account(cwd):
-    """读取 OpenCode CLI 已配置的集成与凭据方式（不读取凭据内容），用于账号/认证/计费面板。"""
+def opencode_account(cwd, major=2):
+    """读取 OpenCode CLI 已配置的集成与凭据方式（不读取凭据内容），用于账号/认证/计费面板。
+    --standalone 仅用于 v2；v1 不支持该 flag，传入会直接失败。"""
+    cmd = ['opencode'] + (['--standalone'] if major >= 2 else []) + ['auth', 'list', '--format', 'json']
     try:
-        code, raw = command(['opencode', '--standalone', 'auth', 'list', '--format', 'json'], cwd, timeout=30)
+        code, raw = command(cmd, cwd, timeout=30)
         if code != 0:
             return '', '', ''
         data = json.loads(raw)
@@ -332,7 +334,7 @@ def opencode_info(cwd):
         models = []
 
     # 2. 独立采集账号与认证信息（解耦，绝不因模型目录失败而短路跳过）
-    account, auth, plan = opencode_account(cwd)
+    account, auth, plan = opencode_account(cwd, major=major)
 
     if not account:
         # 账号采集失败（超时/非 0 退出/JSON 无效）：认证状态未知，不能报 ok

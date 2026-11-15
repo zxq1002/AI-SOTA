@@ -482,6 +482,7 @@ class SnapshotTests(unittest.TestCase):
         ]) as cmd3:
             cap.opencode_info('/')
         self.assertNotIn('--standalone', cmd3.call_args_list[1].args[0])
+        self.assertNotIn('--standalone', cmd3.call_args_list[2].args[0], 'v1 的 auth list 不得带 --standalone')
 
     def test_claude_compat_route_probe_credentials_and_fail_closed(self):
         # 1. 兼容路由缺失或无凭据时必须 fail-closed（不得回退探测原生 Claude）
