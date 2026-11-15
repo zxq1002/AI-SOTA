@@ -1690,7 +1690,20 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertFalse(parsed_real_limited["is_available"])
         self.assertTrue(parsed_real_limited["limit_reached"])
 
-        # 10. 空或无效格式
+        # 10. 官方结构缺 percent 仅带 status: "limited" 同样准确锁定阻断
+        status_only_limited_json = json.dumps({
+            "usage": {
+                "rolling": {
+                    "status": "limited"
+                }
+            }
+        })
+        parsed_status_only_limited = worker.parse_opencode_balance(status_only_limited_json)
+        self.assertIsNotNone(parsed_status_only_limited)
+        self.assertFalse(parsed_status_only_limited["is_available"])
+        self.assertTrue(parsed_status_only_limited["limit_reached"])
+
+        # 11. 空或无效格式
         self.assertIsNone(worker.parse_opencode_balance(""))
         self.assertIsNone(worker.parse_opencode_balance("{}"))
 

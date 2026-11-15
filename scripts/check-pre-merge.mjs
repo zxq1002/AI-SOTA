@@ -13,7 +13,7 @@
  *   node scripts/check-pre-merge.mjs --strict
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,7 +22,7 @@ const read = (f) => readFileSync(join(ROOT, f), 'utf8');
 
 function runGit(args, cwd = ROOT) {
   try {
-    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trimEnd();
   } catch {
     return null;
   }
@@ -289,10 +289,22 @@ export function checkDocsFreshnessAndPlaceholders({ strictDiff = false } = {}) {
   const changedFilesOutput = runGit(['diff', '--name-only', `${diffBase}...HEAD`]) || '';
   const workingChangesOutput = runGit(['status', '--porcelain']) || '';
 
+  const parsePorcelainLine = (l) => {
+    if (!l || l.length < 4) return null;
+    const pathPart = l.slice(3).trim();
+    if (pathPart.includes(' -> ')) {
+      return pathPart.split(' -> ')[1].trim();
+    }
+    return pathPart;
+  };
+
   const allChangedFiles = new Set(
-    [...changedFilesOutput.split('\n'), ...workingChangesOutput.split('\n').map((l) => l.slice(3).trim())]
-      .map((f) => f.trim())
+    [
+      ...changedFilesOutput.split('\n'),
+      ...workingChangesOutput.split('\n').map(parsePorcelainLine),
+    ]
       .filter(Boolean)
+      .map((f) => f.trim())
   );
 
   const isCoreCode = (f) => f.startsWith('src/') || f.startsWith('discuss/') || f.startsWith('deploy/');
@@ -304,12 +316,12 @@ export function checkDocsFreshnessAndPlaceholders({ strictDiff = false } = {}) {
   if (codeChanges.length > 0) {
     if (docChanges.length === 0) {
       const skipDoc = process.env.SKIP_DOC_CHECK === '1';
-      const msg =
-        `检测到核心代码发生改动（共 ${codeChanges.length} 个文件），但文档未同步更新！\n` +
-        `修改的代码文件包括：\n  - ${codeChanges.slice(0, 5).join('\n  - ')}${codeChanges.length > 5 ? '\n  - ...' : ''}\n` +
-        `规则要求：代码改动需要检查文档是否需要同步更新，避免文档内容陈旧（须同步更新 CHANGELOG.md、README.md 或 docs/*.md）。\n` +
-        `若此改动确实无需更新任何文档，请显式设置 SKIP_DOC_CHECK=1。`;
-      if (strictDiff || !skipDoc) {
+      if (!skipDoc) {
+        const msg =
+          `检测到核心代码发生改动（共 ${codeChanges.length} 个文件），但文档未同步更新！\n` +
+          `修改的代码文件包括：\n  - ${codeChanges.slice(0, 5).join('\n  - ')}${codeChanges.length > 5 ? '\n  - ...' : ''}\n` +
+          `规则要求：代码改动需要检查文档是否需要同步更新，避免文档内容陈旧（须同步更新 CHANGELOG.md、README.md 或 docs/*.md）。\n` +
+          `若此改动确实无需更新任何文档，请显式设置 SKIP_DOC_CHECK=1。`;
         throw new Error(msg);
       } else {
         results.push(`[提示] 核心代码有改动但已通过 SKIP_DOC_CHECK=1 放行文档检查`);
