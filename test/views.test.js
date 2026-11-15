@@ -297,3 +297,84 @@ test('设置页分区按账号安全、通知、订阅、模型、备份、运�
   assert.equal(rows(page('99')), 3, '页码越界取最后一页');
   assert.equal(rows(page('abc')), 10);
 });
+
+test('报告列表与详情页审议交互优化（方案二与选项 B）', async () => {
+  const { dashboardPage, reportAdminPage } = await import('../src/views/admin.js');
+  const baseReport = {
+    id: 1, title: '测试报告 A', slug: 'test-report-a', short_code: '', visibility: 'public',
+    pinned: false, status: 'published', staged_seq: null, category: 'ai-infra',
+    cur_label: 'v1.0', cur_seq: 1, version_count: 1, updated_at: '2026-11-15T12:00:00Z',
+    created_at: '2026-11-01T00:00:00Z', published_at: '2026-11-01T00:00:00Z',
+    current_version_id: 10,
+  };
+  const versions = [{
+    id: 10, report_id: 1, seq: 1, label: 'v1.0', doc_date: '2026-11-01',
+    created_at: '2026-11-01T00:00:00Z', created_by: 'admin', words: 2000, redactions: 0,
+    note: '', source_name: 'test.md', public_visible: 1, staged: 0,
+  }];
+
+  // 1. 列表页：从未审议的报告
+  const listPageFresh = String(dashboardPage({
+    list: { rows: [{ ...baseReport, review: null }], page: 1, pages: 1, total: 1 },
+    stats: {}, csrf: 'c',
+  }));
+  // 选项 B：列表操作列不出现审议按钮，绝不出现“已更新版本”
+  assert.doesNotMatch(listPageFresh, /再次提交审议/);
+  assert.doesNotMatch(listPageFresh, /已更新版本/);
+  assert.doesNotMatch(listPageFresh, />审议中<\/a>/);
+  assert.doesNotMatch(listPageFresh, />待更新版本<\/a>/);
+
+  // 2. 列表页：有进行中审议与待更新版本的报告
+  const listPageActive = String(dashboardPage({
+    list: {
+      rows: [
+        { ...baseReport, id: 1, review: { id: 101, status: 'discussing', report_id: null } },
+        { ...baseReport, id: 2, title: '测试报告 B', review: { id: 102, status: 'completed', report_id: null } },
+        { ...baseReport, id: 3, title: '测试报告 C', review: { id: 103, status: 'completed', report_id: 3 } },
+      ],
+      page: 1, pages: 1, total: 3,
+    },
+    stats: {}, csrf: 'c',
+  }));
+  // 状态列呈现徽章
+  assert.match(listPageActive, /<a class="badge ok" href="\/admin\/topics\/101" title="审议研讨进行中">审议中<\/a>/);
+  assert.match(listPageActive, /<a class="badge warn" href="\/admin\/topics\/102" title="审议已通过，等待审核终稿并更新版本">待更新版本<\/a>/);
+  // 操作列依然精简干净，不出现审议操作按钮
+  assert.doesNotMatch(listPageActive, /已更新版本/);
+  assert.doesNotMatch(listPageActive, /再次提交审议/);
+
+  // 3. 详情页：从未审议过的报告
+  const detailFresh = String(reportAdminPage({
+    report: baseReport, review: null, versions, csrf: 'c',
+  }));
+  assert.match(detailFresh, /<a class="btn" href="\/admin\/reports\/1\/review">提交审议<\/a>/);
+  assert.doesNotMatch(detailFresh, /再次提交审议/);
+  assert.doesNotMatch(detailFresh, /已更新版本/);
+  assert.doesNotMatch(detailFresh, /当前报告正在进行多轮审议研讨/);
+
+  // 4. 详情页：审议讨论中
+  const detailDiscussing = String(reportAdminPage({
+    report: baseReport, review: { id: 101, status: 'discussing', report_id: null }, versions, csrf: 'c',
+  }));
+  assert.match(detailDiscussing, /当前报告正在进行多轮审议研讨，<a href="\/admin\/topics\/101">查看实时审议进度与日志（议题 #101）<\/a>/);
+  assert.doesNotMatch(detailDiscussing, /提交审议/);
+  assert.doesNotMatch(detailDiscussing, /已更新版本/);
+
+  // 5. 详情页：审议通过待更新版本
+  const detailPendingUpdate = String(reportAdminPage({
+    report: baseReport, review: { id: 102, status: 'completed', report_id: null }, versions, csrf: 'c',
+  }));
+  assert.match(detailPendingUpdate, /审议议题 #102 已通过，<a href="\/admin\/topics\/102">前往审核终稿并更新版本<\/a>/);
+  assert.doesNotMatch(detailPendingUpdate, /提交审议/);
+  assert.doesNotMatch(detailPendingUpdate, /已更新版本/);
+
+  // 6. 详情页：审议已完成并入库
+  const detailDone = String(reportAdminPage({
+    report: baseReport, review: { id: 103, status: 'completed', report_id: 1 }, versions, csrf: 'c',
+  }));
+  assert.match(detailDone, /<a class="btn" href="\/admin\/reports\/1\/review">再次提交审议<\/a>/);
+  assert.doesNotMatch(detailDone, />已更新版本<\/a>/);
+  assert.doesNotMatch(detailDone, /当前报告正在进行多轮审议研讨/);
+  // 版本表格中精准溯源
+  assert.match(detailDone, /由 <a href="\/admin\/topics\/103">议题 #103<\/a> 审议更新/);
+});

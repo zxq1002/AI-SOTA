@@ -58,11 +58,36 @@ function postForm(action, csrf, inner, cls = 'inline') {
   return html`<form method="post" action="${action}" class="${cls}">${csrfField(csrf)}${inner}</form>`;
 }
 
-function reviewAction(report, review, small = false) {
-  const cls = small ? 'btn sm' : 'btn';
+// 报告列表页状态列微型徽章：当有活跃或待更新的审议议题时展示
+function reviewStatusBadge(review) {
+  if (!review) return '';
+  if (['queued', 'discussing'].includes(review.status)) {
+    return html` <a class="badge ok" href="/admin/topics/${review.id}" title="审议研讨进行中">审议中</a>`;
+  }
+  if (review.status === 'completed' && !review.report_id) {
+    return html` <a class="badge warn" href="/admin/topics/${review.id}" title="审议已通过，等待审核终稿并更新版本">待更新版本</a>`;
+  }
+  return '';
+}
+
+// 报告详情页操作栏发起审议按钮：当没有活跃审议时允许提交
+function reviewAction(report, review) {
   const waiting = review && (['queued', 'discussing'].includes(review.status) || (review.status === 'completed' && !review.report_id));
-  return html`${waiting ? '' : html`<a class="${cls}" href="/admin/reports/${report.id}/review">再次提交审议</a>`}
-    ${review ? html`<a class="${cls}" href="/admin/topics/${review.id}">${review.status === 'completed' ? (review.report_id ? '已更新版本' : '审议通过，待更新') : `审议${TOPIC_STATUS[review.status] || review.status}`}</a>` : ''}`;
+  if (waiting) return '';
+  const label = review && review.status === 'completed' ? '再次提交审议' : '提交审议';
+  return html`<a class="btn" href="/admin/reports/${report.id}/review">${label}</a>`;
+}
+
+// 报告详情页顶部横幅：针对进行中与待更新审议的引导提示
+function reviewBanner(review) {
+  if (!review) return '';
+  if (['queued', 'discussing'].includes(review.status)) {
+    return html`<div class="flash">当前报告正在进行多轮审议研讨，<a href="/admin/topics/${review.id}">查看实时审议进度与日志（议题 #${review.id}）</a>。</div>`;
+  }
+  if (review.status === 'completed' && !review.report_id) {
+    return html`<div class="flash warn">审议议题 #${review.id} 已通过，<a href="/admin/topics/${review.id}">前往审核终稿并更新版本</a>。</div>`;
+  }
+  return '';
 }
 
 // 导航角标：待审稿数、待审批议题数
@@ -193,14 +218,13 @@ export function dashboardPage({ list, stats, filter, q, csrf, ...rest }) {
     ${list.rows.map((r) => html`<tr>
       <td class="title-cell"><a href="/admin/reports/${r.id}">${r.title}</a>
         <span class="sub">/r/${r.slug}${r.short_code ? ` · 短链接 /s/${r.short_code}` : ''}${r.visibility === 'private' ? '（私密）' : ''}${r.pinned ? '（置顶）' : ''}</span></td>
-      <td>${statusBadge(r.status)}${r.staged_seq ? html` <span class="badge warn" title="有未上线的暂存版本">暂存 r${r.staged_seq}</span>` : ''}</td>
+      <td>${statusBadge(r.status)}${r.staged_seq ? html` <span class="badge warn" title="有未上线的暂存版本">暂存 r${r.staged_seq}</span>` : ''}${reviewStatusBadge(r.review)}</td>
       <td class="nowrap">${catName(r.category)}</td>
       <td class="num">${r.cur_label || '—'}</td>
       <td class="num">r${r.cur_seq || 0} / ${r.version_count}</td>
       <td class="nowrap">${dateTime(r.updated_at)}</td>
       <td><div class="row-actions">
         <a class="btn sm" href="/r/${encodeURIComponent(r.slug)}" target="_blank" rel="noopener">查看</a>
-        ${reviewAction(r, r.review, true)}
         ${r.status === 'published'
           ? postForm(`/admin/reports/${r.id}/status`, csrf, html`<input type="hidden" name="status" value="unpublished"><button class="btn sm" type="submit">下架</button>`)
           : postForm(`/admin/reports/${r.id}/status`, csrf, html`<input type="hidden" name="status" value="published"><button class="btn sm primary" type="submit">上架</button>`)}
@@ -443,6 +467,7 @@ export function reportAdminPage({ report, review, versions, groups = [], group =
     </div>
   </div>
 
+  ${reviewBanner(review)}
   ${stagedPanel(report, versions, subscribers, csrf)}
 
   <section class="panel">
@@ -459,7 +484,7 @@ export function reportAdminPage({ report, review, versions, groups = [], group =
           <td class="nowrap">${dateTime(v.created_at)}<span class="sub">${v.created_by || ''}</span></td>
           <td class="num">${fmtWords(v.words)}</td>
           <td class="num">${v.redactions || 0}</td>
-          <td>${v.note || ''}<span class="sub">${v.source_name || ''}</span></td>
+          <td>${v.note || ''}<span class="sub">${v.source_name || ''}</span>${isCur && review && review.report_id === report.id && review.status === 'completed' ? html`<span class="sub">由 <a href="/admin/topics/${review.id}">议题 #${review.id}</a> 审议更新</span>` : ''}</td>
           <td>${isCur ? html`<span class="muted">当前版本始终随报告可见</span>` : v.staged ? html`<span class="muted">上线前不对读者公开</span>` : postForm(`/admin/versions/${v.id}/visibility`, csrf,
             html`<input type="hidden" name="visible" value="${v.public_visible ? '0' : '1'}"><button class="btn sm" type="submit" title="点击切换">${v.public_visible ? '已公开' : '未公开'}</button>`)}</td>
           <td><div class="row-actions">

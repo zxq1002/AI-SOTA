@@ -61,6 +61,8 @@
   display: inline-flex; align-items: center; padding: 0 8px; border-radius: 999px; font-size: var(--fs-xs); line-height: 1.7;
   border: 1px solid var(--line-strong); color: var(--ink-2); white-space: nowrap; font-weight: 500;
 }
+a.badge { text-decoration: none; }
+a.badge:hover { opacity: .85; }
 .badge.ok { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
 .badge.off { background: var(--surface-2); border-color: transparent; color: var(--muted); }
 .badge.warn { background: var(--amber-soft); border-color: transparent; color: var(--amber); }
