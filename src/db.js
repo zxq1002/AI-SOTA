@@ -423,7 +423,7 @@ export const MIGRATIONS = [
   `ALTER TABLE topics ADD COLUMN report_body_max_words INTEGER
     CHECK(report_body_max_words IS NULL OR (typeof(report_body_max_words) = 'integer' AND report_body_max_words BETWEEN 1000 AND 20000));`,
   // v23：审议议题关联产出的具体版本 ID，实现精确版本溯源
-  `ALTER TABLE topics ADD COLUMN report_version_id INTEGER REFERENCES versions(id);`,
+  `ALTER TABLE topics ADD COLUMN report_version_id INTEGER REFERENCES versions(id) ON DELETE SET NULL;`,
 ];
 
 export function openDb(path) {

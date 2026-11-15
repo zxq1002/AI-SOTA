@@ -860,6 +860,7 @@ export function createStore(db, { localConfig = {} } = {}) {
     if (!v) throw new UserError('版本不存在', 404);
     const r = getReport(v.report_id);
     if (r.current_version_id === v.id) throw new UserError('当前版本不能删除；请先恢复其他版本或删除整篇报告');
+    db.run('UPDATE topics SET report_version_id = NULL WHERE report_version_id = :id', { id: v.id });
     db.run('DELETE FROM versions WHERE id = :id', { id: v.id });
     audit(actor, v.staged ? 'version.discard' : 'version.delete', `${r.slug} r${v.seq}`);
   }
@@ -1010,6 +1011,7 @@ export function createStore(db, { localConfig = {} } = {}) {
     if (!r) throw new UserError('报告不存在', 404);
     db.tx(() => {
       db.run('UPDATE reports SET current_version_id = NULL WHERE id = :id', { id: r.id });
+      db.run('UPDATE topics SET report_version_id = NULL WHERE report_version_id IN (SELECT id FROM versions WHERE report_id = :id)', { id: r.id });
       db.run('DELETE FROM versions WHERE report_id = :id', { id: r.id });
       db.run('DELETE FROM reports WHERE id = :id', { id: r.id });
       db.run('UPDATE drafts SET target_report_id = NULL WHERE target_report_id = :id', { id: r.id });
