@@ -1648,7 +1648,62 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertFalse(parsed_lr_false["limit_reached"])
         self.assertTrue(parsed_lr_false["is_available"])
 
-        # 8. 空或无效格式
+        # 8. 官方真实 usage 结构（包含 rolling, weekly, monthly, percent, status: "ok", resetsAt）
+        real_usage_json = json.dumps({
+            "usage": {
+                "rolling": {
+                    "status": "ok",
+                    "percent": 2,
+                    "resetsAt": "2026-11-15T12:23:54.000Z"
+                },
+                "weekly": {
+                    "status": "ok",
+                    "percent": 18,
+                    "resetsAt": "2026-11-16T00:00:00.000Z"
+                },
+                "monthly": {
+                    "status": "ok",
+                    "percent": 9,
+                    "resetsAt": "2026-12-14T05:26:27.000Z"
+                }
+            }
+        })
+        parsed_real = worker.parse_opencode_balance(real_usage_json)
+        self.assertIsNotNone(parsed_real)
+        self.assertTrue(parsed_real["is_available"])
+        self.assertFalse(parsed_real["limit_reached"])
+        self.assertEqual(parsed_real["max_used_percent"], 18.0)
+        self.assertEqual(parsed_real["type"], "usage_limits")
+
+        # 9. 官方结构状态异常（非 ok）触发限额阻断
+        real_limited_json = json.dumps({
+            "usage": {
+                "rolling": {
+                    "status": "limited",
+                    "percent": 100,
+                    "resetsAt": "2026-11-15T12:23:54.000Z"
+                }
+            }
+        })
+        parsed_real_limited = worker.parse_opencode_balance(real_limited_json)
+        self.assertIsNotNone(parsed_real_limited)
+        self.assertFalse(parsed_real_limited["is_available"])
+        self.assertTrue(parsed_real_limited["limit_reached"])
+
+        # 10. 官方结构缺 percent 仅带 status: "limited" 同样准确锁定阻断
+        status_only_limited_json = json.dumps({
+            "usage": {
+                "rolling": {
+                    "status": "limited"
+                }
+            }
+        })
+        parsed_status_only_limited = worker.parse_opencode_balance(status_only_limited_json)
+        self.assertIsNotNone(parsed_status_only_limited)
+        self.assertFalse(parsed_status_only_limited["is_available"])
+        self.assertTrue(parsed_status_only_limited["limit_reached"])
+
+        # 11. 空或无效格式
         self.assertIsNone(worker.parse_opencode_balance(""))
         self.assertIsNone(worker.parse_opencode_balance("{}"))
 

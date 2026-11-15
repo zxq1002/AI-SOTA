@@ -1,3 +1,4 @@
 #!/bin/sh
-# 推送前再检查一次全部已跟踪文件
-exec node scripts/check-sensitive.mjs --all
+# 推送前检查：敏感信息与合并前三大自检
+node scripts/check-sensitive.mjs --all || exit 1
+node scripts/check-pre-merge.mjs --strict || exit 1

@@ -1,6 +1,6 @@
 {
   "name": "ai-sota",
-  "version": "1.35.0",
+  "version": "1.35.1",
   "private": true,
   "description": "AI 讨论组共识报告发布站点",
   "type": "module",
@@ -14,6 +14,7 @@
     "vendor": "node scripts/vendor.mjs",
     "postinstall": "node scripts/vendor.mjs",
     "check:sensitive": "node scripts/check-sensitive.mjs --all",
+    "check:pre-merge": "node scripts/check-pre-merge.mjs",
     "prepare": "git config core.hooksPath .githooks || true"
   },
   "dependencies": {
