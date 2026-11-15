@@ -539,7 +539,10 @@ class LoopbackProxy:
                 opener = urllib.request.build_opener(*handlers)
                 req = urllib.request.Request(target_url, data=body_bytes if self.command == "POST" else None, method=self.command)
 
-                for h_name in ("anthropic-version", "anthropic-beta", "user-agent", "accept"):
+                # 会话头必须透传：OpenCode Go 依赖 Claude Code 的原生会话头路由请求，
+                # 丢弃会返回 400 MissingSessionID；x-opencode-session 兼容显式会话。
+                for h_name in ("anthropic-version", "anthropic-beta", "user-agent", "accept",
+                               "x-claude-code-session-id", "x-opencode-session"):
                     if h_name in self.headers:
                         req.add_header(h_name, self.headers[h_name])
                 req.add_header("Content-Type", "application/json")
