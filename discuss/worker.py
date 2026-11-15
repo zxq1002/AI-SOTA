@@ -2705,8 +2705,14 @@ def parse_opencode_balance(raw):
         return None
     if "balance" in data and isinstance(data["balance"], dict):
         data = data["balance"]
-    usage_data = data.get("data") if (data.get("success") is True and isinstance(data.get("data"), dict)) else None
-    if usage_data is None and any(k in data for k in ("rolling_5h", "weekly", "monthly")):
+    usage_data = None
+    if isinstance(data.get("usage"), dict):
+        usage_data = data["usage"]
+    elif data.get("success") is True and isinstance(data.get("data"), dict):
+        usage_data = data["data"]
+    elif isinstance(data.get("data"), dict) and any(k in data["data"] for k in ("rolling", "rolling_5h", "weekly", "monthly")):
+        usage_data = data["data"]
+    elif any(k in data for k in ("rolling", "rolling_5h", "weekly", "monthly")):
         usage_data = data
 
     # 严格布尔检查 is_available：明确为 False 时判定不可用
@@ -2725,16 +2731,32 @@ def parse_opencode_balance(raw):
         limit_reached = False
         max_pct = 0.0
         has_unparseable_period = False
-        for period in ("rolling_5h", "weekly", "monthly"):
-            p = usage_data.get(period)
-            if isinstance(p, dict) and any(k in p for k in ("limit_reached", "used_percent")):
+        period_keys = [
+            ("rolling", "rolling_5h"),
+            ("weekly", "week"),
+            ("monthly", "month"),
+        ]
+        for aliases in period_keys:
+            p = None
+            for k in aliases:
+                if k in usage_data and isinstance(usage_data[k], dict):
+                    p = usage_data[k]
+                    break
+            if not p:
+                continue
+
+            if any(k in p for k in ("limit_reached", "used_percent", "percent", "status")):
                 found_periods += 1
                 lr_val = p.get("limit_reached")
                 p_reached = False
                 if lr_val is True or str(lr_val).strip().lower() in ("true", "1", "yes"):
                     p_reached = True
+                p_status = p.get("status")
+                if p_status is not None:
+                    if str(p_status).strip().lower() not in ("ok", "normal", "healthy", "available"):
+                        p_reached = True
 
-                raw_used = p.get("used_percent")
+                raw_used = p.get("percent") if p.get("percent") is not None else p.get("used_percent")
                 if raw_used is not None:
                     raw_str = str(raw_used).rstrip("%").strip()
                     try:
