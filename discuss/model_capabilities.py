@@ -251,9 +251,14 @@ def opencode_account(cwd):
         for conn in conns:
             if not isinstance(conn, dict):
                 continue
-            # 优先提取具体账号/提供方名称（label、email/account 或外层集成名）
-            label = clean(conn.get('label') or conn.get('account') or conn.get('email')
-                          or conn.get('username') or item.get('name') or conn.get('name') or iid)
+            # 优先提取具体账号/提供方名称（若 label 为通用 "API key" 则优先展示具体集成名称如 OpenCode Go）
+            raw_label = clean(conn.get('label'))
+            item_name = clean(item.get('name') or iid)
+            if raw_label and raw_label.lower() in ('api key', 'key', 'token', 'credential', 'default') and item_name:
+                label = item_name
+            else:
+                label = clean(conn.get('account') or conn.get('email') or conn.get('username')
+                              or raw_label or item_name or conn.get('name') or iid)
             if label:
                 names.append(label)
             ctype = str(conn.get('type') or '').lower()
