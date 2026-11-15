@@ -363,6 +363,38 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(auth, 'OAuth（已保存）')
             self.assertIn('OpenCode Go 订阅', plan)
 
+        # 空 connections 的 opencode-go 不得推断订阅（其他集成有连接时仍正常展示）
+        empty_go = json.dumps([
+            {'id': 'opencode-go', 'name': 'OpenCode Go', 'connections': []},
+            {'id': 'github-copilot', 'name': 'GitHub Copilot',
+             'connections': [{'type': 'env', 'name': 'GITHUB_TOKEN'}]},
+        ])
+        with patch.object(cap, 'command', return_value=(0, empty_go)):
+            account, auth, plan = cap.opencode_account('/')
+        self.assertEqual(account, 'GitHub Copilot')
+        self.assertEqual(auth, '环境变量 GITHUB_TOKEN')
+        self.assertEqual(plan, '', '空 connections 不得推断 OpenCode Go 订阅')
+
+        # 仅精确匹配 opencode / opencode-console，避免自定义 opencode-* 名称误判按量计费
+        compat_json = json.dumps([
+            {'id': 'opencode-compat', 'name': 'Compat',
+             'connections': [{'type': 'credential', 'label': 'Custom', 'method': 'key'}]},
+        ])
+        with patch.object(cap, 'command', return_value=(0, compat_json)):
+            account, auth, plan = cap.opencode_account('/')
+        self.assertEqual(account, 'Custom')
+        self.assertEqual(plan, '', 'opencode-compat 不得推断 Console 按量计费')
+
+        # 显式账号字段优先于通用 label（default/api key 等）
+        explicit_json = json.dumps([
+            {'id': 'opencode-go', 'name': 'OpenCode Go',
+             'connections': [{'type': 'credential', 'label': 'default', 'email': 'user@example.com', 'method': 'key'}]},
+        ])
+        with patch.object(cap, 'command', return_value=(0, explicit_json)):
+            account, auth, plan = cap.opencode_account('/')
+        self.assertEqual(account, 'user@example.com')
+        self.assertIn('OpenCode Go 订阅', plan)
+
         # 超时抛出 QueryFailed 时优雅捕获，绝不向外冒泡
         with patch.object(cap, 'command', side_effect=cap.QueryFailed('timeout')):
             self.assertEqual(cap.opencode_account('/'), ('', '', ''))
@@ -384,6 +416,36 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(info['auth'], 'API Key（已保存）')
             self.assertEqual(info['plan'], 'OpenCode Go 订阅（等级未提供）')
             self.assertEqual(info['models'], [])
+
+        # 账号采集失败（非 0/超时/无效 JSON）时状态必须为 unknown，不能误报 ok
+        for bad_auth in ((1, ''), (0, 'not-json')):
+            with patch.object(cap, 'command', side_effect=[
+                (0, 'opencode v2.3.0\n'),
+                (0, 'google/gemini-2.5-pro\n'),
+                bad_auth,
+            ]):
+                info = cap.opencode_info('/')
+                self.assertEqual(info['status'], 'unknown', 'auth list 失败时不得报 ok')
+                self.assertEqual(info['account'], '')
+
+        # 目录与账号同时失败也必须为 unknown
+        with patch.object(cap, 'command', side_effect=[
+            (0, 'opencode v2.3.0\n'),
+            (1, ''),
+            (1, ''),
+        ]):
+            info = cap.opencode_info('/')
+            self.assertEqual(info['status'], 'unknown')
+            self.assertEqual(info['models'], [])
+
+        # 未登录（无连接）仍为 unauthenticated
+        with patch.object(cap, 'command', side_effect=[
+            (0, 'opencode v2.3.0\n'),
+            (0, ''),
+            (0, '[]'),
+        ]):
+            info = cap.opencode_info('/')
+            self.assertEqual(info['status'], 'unauthenticated')
 
         # ANSI 颜色字符逐行过滤与提取
         colored_models = "\x1b[32mopenai/gpt-4o\x1b[0m\n\x1b[34mgoogle/gemini-2.5-pro\x1b[0m\n"

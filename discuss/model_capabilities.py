@@ -237,10 +237,7 @@ def opencode_account(cwd):
         if not isinstance(item, dict):
             continue
         iid = str(item.get('id') or item.get('provider') or item.get('name') or '')
-        if iid == 'opencode-go' or 'opencode-go' in iid.lower():
-            has_go = True
-        elif iid == 'opencode' or 'opencode' in iid.lower():
-            has_console = True
+        iid_low = iid.lower()
 
         # 若显式包含 connections 列表（包括空列表），依其判定；仅在无 connections 键时视作扁平单项
         if 'connections' in item and isinstance(item['connections'], list):
@@ -251,14 +248,22 @@ def opencode_account(cwd):
         for conn in conns:
             if not isinstance(conn, dict):
                 continue
-            # 优先提取具体账号/提供方名称（若 label 为通用 "API key" 则优先展示具体集成名称如 OpenCode Go）
+            # 仅当存在有效连接时才计入套餐，避免空 connections 的集成误报
+            if iid_low == 'opencode-go':
+                has_go = True
+            elif iid_low in ('opencode', 'opencode-console'):
+                has_console = True
+
+            # 显式账号字段优先；仅在其为空时才对通用 label 做集成名回退
+            explicit = clean(conn.get('account') or conn.get('email') or conn.get('username'))
             raw_label = clean(conn.get('label'))
             item_name = clean(item.get('name') or iid)
-            if raw_label and raw_label.lower() in ('api key', 'key', 'token', 'credential', 'default') and item_name:
+            if explicit:
+                label = explicit
+            elif raw_label and raw_label.lower() in ('api key', 'key', 'token', 'credential', 'default') and item_name:
                 label = item_name
             else:
-                label = clean(conn.get('account') or conn.get('email') or conn.get('username')
-                              or raw_label or item_name or conn.get('name') or iid)
+                label = clean(raw_label or item_name or conn.get('name') or iid)
             if label:
                 names.append(label)
             ctype = str(conn.get('type') or '').lower()
@@ -329,7 +334,13 @@ def opencode_info(cwd):
     # 2. 独立采集账号与认证信息（解耦，绝不因模型目录失败而短路跳过）
     account, auth, plan = opencode_account(cwd)
 
-    status = 'unauthenticated' if '未登录' in account else 'ok'
+    if not account:
+        # 账号采集失败（超时/非 0 退出/JSON 无效）：认证状态未知，不能报 ok
+        status = 'unknown'
+    elif '未登录' in account:
+        status = 'unauthenticated'
+    else:
+        status = 'ok'
     return {'status': status, 'account': account, 'auth': auth, 'plan': plan,
             'catalogScope': 'client', 'models': models}
 
