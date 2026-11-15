@@ -207,12 +207,14 @@ class LoopbackProxyTests(unittest.TestCase):
 
     def test_deepseek_cache_identity_is_stable_without_merging_seat_evidence(self):
         captured = []
+        captured_headers = []
 
         class Upstream(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
 
             def do_POST(self):
+                captured_headers.append({k.lower(): v for k, v in self.headers.items()})
                 captured.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 data = json.dumps({"model": "deepseek-flash"}).encode()
                 self.send_response(200)
@@ -238,10 +240,16 @@ class LoopbackProxyTests(unittest.TestCase):
                         "metadata": {"user_id": "cli-session-" + str(index), "other": "keep"},
                         "messages": [{"role": "user", "content": "Shared synthetic source.\nRole: " + seat}]}
                 request = urllib.request.Request(self.proxy.base_url + "/v1/messages", data=json.dumps(body).encode(),
-                    headers={"x-api-key": token, "Content-Type": "application/json"})
+                    headers={"x-api-key": token, "Content-Type": "application/json",
+                             "X-Claude-Code-Session-Id": "test-session-1",
+                             "x-opencode-session": "oc-session-1"})
                 with self.opener.open(request) as response:
                     response.read()
         self.assertEqual(len(set(tokens)), 3)
+        # 会话头必须透传到上游（OpenCode Go 依赖 x-claude-code-session-id / x-opencode-session）
+        for headers in captured_headers:
+            self.assertEqual(headers.get("x-claude-code-session-id"), "test-session-1")
+            self.assertEqual(headers.get("x-opencode-session"), "oc-session-1")
         self.assertEqual(len({row["metadata"]["user_id"] for row in captured}), 1)
         self.assertTrue(captured[0]["metadata"]["user_id"].startswith("ai_sota_"))
         self.assertNotIn("topic-cache", captured[0]["metadata"]["user_id"])
