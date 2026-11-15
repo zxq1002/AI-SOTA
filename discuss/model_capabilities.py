@@ -210,40 +210,64 @@ def agy_info(cwd):
 def opencode_account(cwd):
     """读取 OpenCode CLI 已配置的集成与凭据方式（不读取凭据内容），用于账号/认证/计费面板。"""
     try:
-        code, raw = command(['opencode', 'auth', 'list', '--format', 'json'], cwd, timeout=10)
+        code, raw = command(['opencode', 'auth', 'list', '--format', 'json'], cwd, timeout=30)
         if code != 0:
             return '', '', ''
-        items = json.loads(raw)
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        data = json.loads(raw)
+    except Exception:
         return '', '', ''
-    if not isinstance(items, list):
-        return '', '', ''
+
+    # 自适应解析：数组或字典（Record<string, AuthInfo> / 包装对象）
+    items = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        for key in ('connections', 'providers', 'integrations', 'auth', 'data', 'items'):
+            if isinstance(data.get(key), list):
+                items = data[key]
+                break
+        else:
+            # 兼容 Record<string, AuthInfo> 字典映射，如 {"opencode-go": {...}, "opencode": {...}}
+            items = [{'id': k, **v} for k, v in data.items() if isinstance(v, dict)]
+
     names, methods, plans = [], [], []
     has_go = has_console = False
+
     for item in items:
         if not isinstance(item, dict):
             continue
-        conns = item.get('connections') if isinstance(item.get('connections'), list) else []
-        if not conns:
-            continue
-        iid = str(item.get('id') or '')
-        if iid == 'opencode-go':
+        iid = str(item.get('id') or item.get('provider') or item.get('name') or '')
+        if iid == 'opencode-go' or 'opencode-go' in iid.lower():
             has_go = True
-        elif iid == 'opencode':
+        elif iid == 'opencode' or 'opencode' in iid.lower():
             has_console = True
+
+        # 若显式包含 connections 列表（包括空列表），依其判定；仅在无 connections 键时视作扁平单项
+        if 'connections' in item and isinstance(item['connections'], list):
+            conns = item['connections']
+        else:
+            conns = [item]
+
         for conn in conns:
             if not isinstance(conn, dict):
                 continue
-            label = clean(conn.get('label') or item.get('name') or iid)
+            # 优先提取具体账号/提供方名称（label、email/account 或外层集成名）
+            label = clean(conn.get('label') or conn.get('account') or conn.get('email')
+                          or conn.get('username') or item.get('name') or conn.get('name') or iid)
             if label:
                 names.append(label)
-            ctype = str(conn.get('type') or '')
-            if ctype == 'credential':
-                methods.append('OAuth（已保存）' if str(conn.get('method') or '').lower() == 'oauth' else 'API Key（已保存）')
+            ctype = str(conn.get('type') or '').lower()
+            cmethod = str(conn.get('method') or conn.get('authMethod') or '').lower()
+            if ctype in ('credential', 'oauth') or cmethod == 'oauth':
+                methods.append('OAuth（已保存）' if cmethod == 'oauth' or ctype == 'oauth' else 'API Key（已保存）')
+            elif ctype in ('api', 'key') or cmethod in ('key', 'api', 'token'):
+                methods.append('API Key（已保存）')
             elif ctype == 'env':
-                env_name = clean(conn.get('name') or '')
-                if env_name:
-                    methods.append(f'环境变量 {env_name}')
+                env_name = clean(conn.get('name') or conn.get('env') or '')
+                methods.append(f'环境变量 {env_name}' if env_name else '环境变量凭据')
+            elif cmethod:
+                methods.append(f'{clean(cmethod)}（已保存）')
+
     if not names:
         return '未登录或未配置（opencode auth list 无连接）', '', ''
     if has_go:
@@ -256,7 +280,7 @@ def opencode_account(cwd):
 
 def opencode_info(cwd):
     try:
-        vcode, vraw = command(['opencode', '--version'], cwd, timeout=5)
+        vcode, vraw = command(['opencode', '--version'], cwd, timeout=10)
         if vcode != 0:
             return {'status': 'unknown', 'catalogScope': 'unknown', 'models': []}
         # 核验已支持的 CLI 版本（v1.x 与 v2.x）
@@ -264,14 +288,17 @@ def opencode_info(cwd):
         if not m or int(m.group(1)) not in (1, 2):
             return {'status': 'unknown', 'catalogScope': 'unknown', 'models': [], 'error': f'不支持的 OpenCode CLI 版本：{vraw.strip()}'}
         major = int(m.group(1))
+    except Exception:
+        return {'status': 'unknown', 'catalogScope': 'unknown', 'models': []}
 
-        # v2.x 目录命令为 opencode models（无 --format），输出逐行 provider/model 文本；v1.x 尝试 json
+    # 1. 独立采集模型目录（超时或非零退出绝不阻断后续账号采集）
+    models = []
+    try:
         cmd = ['opencode', 'models'] if major >= 2 else ['opencode', 'models', '--format', 'json']
-        code, raw = command(cmd, cwd, timeout=10)
+        code, raw = command(cmd, cwd, timeout=30)
         if code != 0 and major == 1:
-            code, raw = command(['opencode', 'models'], cwd, timeout=10)
+            code, raw = command(['opencode', 'models'], cwd, timeout=30)
         if code == 0:
-            models = []
             trimmed = raw.strip()
             if trimmed.startswith('{') or trimmed.startswith('['):
                 try:
@@ -286,16 +313,20 @@ def opencode_info(cwd):
                 except ValueError:
                     pass
             if not models:
-                # 逐行文本格式解析（真实 CLI v2 接口）
-                for line in raw.splitlines():
-                    mid = line.strip()
+                # 逐行文本格式解析（过滤 ANSI 颜色字符，支持真实 CLI v2 接口）
+                for raw_line in raw.splitlines():
+                    mid = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', raw_line).strip()
                     if mid and not mid.startswith('#') and model_id(mid):
                         models.append({'id': mid, 'name': clean(mid), 'efforts': []})
-            account, auth, plan = opencode_account(cwd)
-            return {'status': 'ok', 'account': account, 'auth': auth, 'plan': plan, 'catalogScope': 'client', 'models': models}
-    except (OSError, ValueError, QueryFailed, subprocess.SubprocessError):
-        pass
-    return {'status': 'unknown', 'catalogScope': 'unknown', 'models': []}
+    except Exception:
+        models = []
+
+    # 2. 独立采集账号与认证信息（解耦，绝不因模型目录失败而短路跳过）
+    account, auth, plan = opencode_account(cwd)
+
+    status = 'unauthenticated' if '未登录' in account else 'ok'
+    return {'status': status, 'account': account, 'auth': auth, 'plan': plan,
+            'catalogScope': 'client', 'models': models}
 
 
 def inventory(cwd):
