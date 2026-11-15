@@ -49,7 +49,7 @@ for u in "$DISCUSS_USER" "$DISCUSS_WORKER_USER"; do
   [[ "$u" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "非法用户名称"
 done
 previous_user=$(sed -n 's/^User=//p' "$UNIT" 2>/dev/null || true)
-before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/model_capabilities.py" "$WORKER_DIR/council-seats.default.json" "$WORKER_DIR/claude-routes.default.json" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" /etc/ai-sota-routes.json 2>/dev/null || true; } | sha256sum | cut -c1-16)
+before_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/model_capabilities.py" "$WORKER_DIR/council-seats.default.json" "$WORKER_DIR/claude-routes.default.json" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" /etc/ai-sota-routes.json || true; } | sha256sum | cut -c1-16)
 
 # ---------- 1. 依赖与用户 ----------
 missing=()
@@ -131,7 +131,7 @@ log=$(mktemp)
 #   Claude Code  https://claude.ai/install.sh（原生安装，claude update 升级）
 #   Codex        https://chatgpt.com/codex/install.sh（同一脚本也用于升级）
 #   Antigravity  https://antigravity.google/cli/install.sh（agy update 升级）
-#   OpenCode     https://opencode.ai/install（解析 2.x 最新版本并显式 --version；安装器默认 v1）
+#   OpenCode     https://opencode.ai/v2/install（OpenCode 2 官方安装器，解析 2.x 最新版本并显式 --version；已在 v2 时使用 opencode upgrade）
 step_cli() { # $1 名称 $2 命令 $3 安装命令 $4 升级命令
   local before after
   before=$(ver "$2" || true)
@@ -150,8 +150,9 @@ if [ "$AGENTS_UPDATE" = "true" ]; then
   step_cli "Claude Code" claude "curl -fsSL https://claude.ai/install.sh | bash" "claude update"
   step_cli "Codex" codex "CODEX_NON_INTERACTIVE=1 curl -fsSL https://chatgpt.com/codex/install.sh | sh" "CODEX_NON_INTERACTIVE=1 curl -fsSL https://chatgpt.com/codex/install.sh | sh"
   step_cli "Antigravity" agy "curl -fsSL https://antigravity.google/cli/install.sh | bash" "agy update"
-  # OpenCode 2 与 1 是不同发布通道：官方安装器默认装 v1（npm opencode-ai 最新 1.x）。
-  # 这里解析 2.x 最新版本并显式传给安装器/upgrade；解析失败且当前不是 v2 时跳过，避免误装 v1。
+  # OpenCode 2 与 1 是不同发布通道：官方 OpenCode 2 专属安装器为 https://opencode.ai/v2/install
+  # （历史安装器 https://opencode.ai/install 显式拦截 2.x 并报错）。
+  # 这里解析 2.x 最新版本并显式传给安装器（已在 v2 时使用 opencode upgrade）；解析失败且当前不是 v2 时跳过，避免误装 v1。
   oc_v2="$(curl -fsSL --max-time 10 'https://registry.npmjs.org/@opencode/cli/latest' 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true)"
   if ! [[ "$oc_v2" =~ ^2\.[0-9]+\.[0-9]+$ ]]; then
     oc_v2="$(curl -fsSL --max-time 20 'https://api.github.com/repos/anomalyco/opencode/releases?per_page=30' 2>/dev/null | jq -r '.[].tag_name' 2>/dev/null | grep -E '^v2\.[0-9]+\.[0-9]+$' | head -n 1 | sed 's/^v//' || true)"
@@ -159,8 +160,8 @@ if [ "$AGENTS_UPDATE" = "true" ]; then
   oc_ver="$(ver opencode || true)"
   if [[ "$oc_ver" == 2.* || -n "$oc_v2" ]]; then
     step_cli "OpenCode" opencode \
-      "curl -fsSL https://opencode.ai/install | bash -s -- --version $oc_v2 && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi" \
-      "v=\$(opencode --version 2>/dev/null || true); case \"\$v\" in 2.*) opencode upgrade 2>/dev/null || true ;; *) curl -fsSL https://opencode.ai/install | bash -s -- --version $oc_v2 ;; esac; v=\$(opencode --version 2>/dev/null || true); case \"\$v\" in 2.*) : ;; *) curl -fsSL https://opencode.ai/install | bash -s -- --version $oc_v2 ;; esac; mkdir -p \"\$HOME/.local/bin\"; if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi"
+      "set -o pipefail; curl -fsSL https://opencode.ai/v2/install | bash -s -- --version $oc_v2 && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi" \
+      "set -o pipefail; v=\$(opencode --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+(\\.[0-9]+)?' | head -1 || true); case \"\$v\" in 2.*) opencode upgrade || { [ -n \"$oc_v2\" ] && curl -fsSL https://opencode.ai/v2/install | bash -s -- --version $oc_v2; } ;; *) curl -fsSL https://opencode.ai/v2/install | bash -s -- --version $oc_v2 ;; esac && mkdir -p \"\$HOME/.local/bin\" && if [ -f \"\$HOME/.opencode/bin/opencode\" ]; then ln -sf \"\$HOME/.opencode/bin/opencode\" \"\$HOME/.local/bin/opencode\"; fi"
   else
     echo "  ! OpenCode：无法解析 2.x 最新版本且当前不是 v2，跳过自动安装/升级（避免装成 v1）"
   fi
@@ -367,10 +368,21 @@ try:
             "https://opencode.ai/inference/go/anthropic",
         }
     }
+    # 随包发布过、又在后续版本移除的模型 ID：仅清理这些已知项，
+    # 运维自行添加的模型一律保留。
+    deprecated_models = {
+        "route-opencode-compat": {
+            "claude-sonnet-5-5", "claude-opus-5-5", "claude-3-7-sonnet-20250219",
+            "iceman-free", "muse-spark-1.3", "muse-spark-1.2",
+            "mimo-v2.5", "mimo-v2.5-pro",
+            "opencode/deepseek-v4-flash-free", "opencode/glm-5.1",
+        }
+    }
     added = []
     updated = []
     versions = []
     endpoint_updates = []
+    removed = []
     drifted = []
     for dr in default_routes:
         rid = dr["id"]
@@ -400,6 +412,12 @@ try:
                 if not isinstance(t_models, dict):
                     t_models = {}
                     tr["models"] = t_models
+                dropped = [m for m in list(t_models) if m in deprecated_models.get(rid, set()) and m not in d_models]
+                for m in dropped:
+                    del t_models[m]
+                if dropped:
+                    removed.append("%s（%s）" % (rid, ", ".join(dropped)))
+                    changed = True
                 for m_id, m_spec in d_models.items():
                     if m_id not in t_models or t_models[m_id] != m_spec:
                         t_models[m_id] = m_spec
@@ -408,12 +426,19 @@ try:
                 updated.append(rid)
     if added or updated:
         t_data["routes"] = t_routes
-        tmp = target_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(t_data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-        os.replace(tmp, target_path)
-        os.chmod(target_path, 0o644)
+        tmp = f"{target_path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(t_data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            os.replace(tmp, target_path)
+            os.chmod(target_path, 0o644)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
         msgs = []
         if added:
             msgs.append("新增路由 " + ", ".join(added))
@@ -423,12 +448,14 @@ try:
             msgs.append("同步版本 " + ", ".join(versions))
         if endpoint_updates:
             msgs.append("同步端点 " + ", ".join(endpoint_updates))
+        if removed:
+            msgs.append("清理弃用模型 " + "；".join(removed))
         print("  ✓ 已自动将随包默认配置合并至 /etc/ai-sota-routes.json：" + "；".join(msgs))
     if drifted:
         print("  ⚠ 以下路由的端点与随包默认不同（保留现有值，请人工确认）：" + ", ".join(drifted))
 except Exception as e:
     print("路由自动合并跳过：" + str(e), file=sys.stderr)
-' "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json 2>/dev/null || true
+' "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json || true
     if ! cmp -s "$STAGE/claude-routes.default.json" /etc/ai-sota-routes.json 2>/dev/null; then
       echo "提示：/etc/ai-sota-routes.json 包含与随包默认不同的配置（已保留）" >&2
     fi
@@ -557,7 +584,7 @@ NR
   chmod 644 "$NEEDRESTART_CONF.tmp" && mv "$NEEDRESTART_CONF.tmp" "$NEEDRESTART_CONF"
   ok "needrestart 不再自动重启执行器（空闲时由执行器自行重启加载新库）"
 fi
-after_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/model_capabilities.py" "$WORKER_DIR/council-seats.default.json" "$WORKER_DIR/claude-routes.default.json" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" /etc/ai-sota-routes.json 2>/dev/null || true; } | sha256sum | cut -c1-16)
+after_sum=$({ cat "$WORKER_DIR/worker.py" "$WORKER_DIR/model_capabilities.py" "$WORKER_DIR/council-seats.default.json" "$WORKER_DIR/claude-routes.default.json" "$WORKER_DIR/usage_collect.py" "$WORKER_DIR/agent-launch.sh" "$WORKER_DIR/check-claude-hook.py" "$ENV_FILE" "$UNIT" "$SUDOERS" /etc/ai-sota-routes.json || true; } | sha256sum | cut -c1-16)
 
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1
