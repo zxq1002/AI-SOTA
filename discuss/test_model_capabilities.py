@@ -338,9 +338,127 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(plan, '')
 
         # 命令失败或返回非 JSON：字段留空，由页面显示未获取
-        for result in ((1, ''), (0, 'not-json'), (0, '{"data":[]}')):
+        for result in ((1, ''), (0, 'not-json')):
             with patch.object(cap, 'command', return_value=result):
                 self.assertEqual(cap.opencode_account('/'), ('', '', ''))
+
+        # 字典映射格式（Record<string, AuthInfo> 如 auth.json 原生结构）与包装对象自适应解析
+        record_json = json.dumps({
+            'opencode-go': {'type': 'oauth', 'email': 'user@opencode.ai'},
+            'github': {'type': 'env', 'name': 'GITHUB_TOKEN'},
+        })
+        with patch.object(cap, 'command', return_value=(0, record_json)):
+            account, auth, plan = cap.opencode_account('/')
+            self.assertIn('user@opencode.ai', account)
+            self.assertIn('OAuth（已保存）', auth)
+            self.assertIn('OpenCode Go 订阅', plan)
+
+        # 包装对象格式（例如 {"data": [{"id": "opencode-go", "type": "credential", "method": "oauth", "label": "GoSub"}]}）
+        wrapped_json = json.dumps({
+            'data': [{'id': 'opencode-go', 'type': 'credential', 'method': 'oauth', 'label': 'GoSub'}]
+        })
+        with patch.object(cap, 'command', return_value=(0, wrapped_json)):
+            account, auth, plan = cap.opencode_account('/')
+            self.assertEqual(account, 'GoSub')
+            self.assertEqual(auth, 'OAuth（已保存）')
+            self.assertIn('OpenCode Go 订阅', plan)
+
+        # 空 connections 的 opencode-go 不得推断订阅（其他集成有连接时仍正常展示）
+        empty_go = json.dumps([
+            {'id': 'opencode-go', 'name': 'OpenCode Go', 'connections': []},
+            {'id': 'github-copilot', 'name': 'GitHub Copilot',
+             'connections': [{'type': 'env', 'name': 'GITHUB_TOKEN'}]},
+        ])
+        with patch.object(cap, 'command', return_value=(0, empty_go)):
+            account, auth, plan = cap.opencode_account('/')
+        self.assertEqual(account, 'GitHub Copilot')
+        self.assertEqual(auth, '环境变量 GITHUB_TOKEN')
+        self.assertEqual(plan, '', '空 connections 不得推断 OpenCode Go 订阅')
+
+        # 仅精确匹配 opencode / opencode-console，避免自定义 opencode-* 名称误判按量计费
+        compat_json = json.dumps([
+            {'id': 'opencode-compat', 'name': 'Compat',
+             'connections': [{'type': 'credential', 'label': 'Custom', 'method': 'key'}]},
+        ])
+        with patch.object(cap, 'command', return_value=(0, compat_json)):
+            account, auth, plan = cap.opencode_account('/')
+        self.assertEqual(account, 'Custom')
+        self.assertEqual(plan, '', 'opencode-compat 不得推断 Console 按量计费')
+
+        # 显式账号字段优先于通用 label（default/api key 等）
+        explicit_json = json.dumps([
+            {'id': 'opencode-go', 'name': 'OpenCode Go',
+             'connections': [{'type': 'credential', 'label': 'default', 'email': 'user@example.com', 'method': 'key'}]},
+        ])
+        with patch.object(cap, 'command', return_value=(0, explicit_json)):
+            account, auth, plan = cap.opencode_account('/')
+        self.assertEqual(account, 'user@example.com')
+        self.assertIn('OpenCode Go 订阅', plan)
+
+        # 超时抛出 QueryFailed 时优雅捕获，绝不向外冒泡
+        with patch.object(cap, 'command', side_effect=cap.QueryFailed('timeout')):
+            self.assertEqual(cap.opencode_account('/'), ('', '', ''))
+
+    def test_opencode_info_decoupled_from_models_failure(self):
+        # 即使 opencode models 失败或超时，账号与认证信息依然正常返回且 status 为 ok
+        auth_json = json.dumps([
+            {'id': 'opencode-go', 'name': 'OpenCode Go',
+             'connections': [{'type': 'credential', 'label': 'GoUser', 'method': 'key'}]}
+        ])
+        with patch.object(cap, 'command', side_effect=[
+            (0, 'opencode v2.3.0\n'),                # version
+            cap.QueryFailed('timeout'),              # models timeout
+            (0, auth_json),                          # auth list
+        ]):
+            info = cap.opencode_info('/')
+            self.assertEqual(info['status'], 'ok')
+            self.assertEqual(info['account'], 'GoUser')
+            self.assertEqual(info['auth'], 'API Key（已保存）')
+            self.assertEqual(info['plan'], 'OpenCode Go 订阅（等级未提供）')
+            self.assertEqual(info['models'], [])
+
+        # 账号采集失败（非 0/超时/无效 JSON）时状态必须为 unknown，不能误报 ok
+        for bad_auth in ((1, ''), (0, 'not-json')):
+            with patch.object(cap, 'command', side_effect=[
+                (0, 'opencode v2.3.0\n'),
+                (0, 'google/gemini-2.5-pro\n'),
+                bad_auth,
+            ]):
+                info = cap.opencode_info('/')
+                self.assertEqual(info['status'], 'unknown', 'auth list 失败时不得报 ok')
+                self.assertEqual(info['account'], '')
+
+        # 目录与账号同时失败也必须为 unknown
+        with patch.object(cap, 'command', side_effect=[
+            (0, 'opencode v2.3.0\n'),
+            (1, ''),
+            (1, ''),
+        ]):
+            info = cap.opencode_info('/')
+            self.assertEqual(info['status'], 'unknown')
+            self.assertEqual(info['models'], [])
+
+        # 未登录（无连接）仍为 unauthenticated
+        with patch.object(cap, 'command', side_effect=[
+            (0, 'opencode v2.3.0\n'),
+            (0, ''),
+            (0, '[]'),
+        ]):
+            info = cap.opencode_info('/')
+            self.assertEqual(info['status'], 'unauthenticated')
+
+        # ANSI 颜色字符逐行过滤与提取
+        colored_models = "\x1b[32mopenai/gpt-4o\x1b[0m\n\x1b[34mgoogle/gemini-2.5-pro\x1b[0m\n"
+        with patch.object(cap, 'command', side_effect=[
+            (0, 'opencode v2.3.0\n'),
+            (0, colored_models),
+            (0, auth_json),
+        ]):
+            info = cap.opencode_info('/')
+            self.assertEqual(info['status'], 'ok')
+            self.assertEqual(len(info['models']), 2)
+            self.assertEqual(info['models'][0]['id'], 'openai/gpt-4o')
+            self.assertEqual(info['models'][1]['id'], 'google/gemini-2.5-pro')
 
     def test_claude_compat_route_probe_credentials_and_fail_closed(self):
         # 1. 兼容路由缺失或无凭据时必须 fail-closed（不得回退探测原生 Claude）

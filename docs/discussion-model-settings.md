@@ -8,6 +8,14 @@
 
 > Anthropic 兼容路由可用于阶段宿主和 Council 中使用 Claude Code 的席位。Council 兼容调用由 worker 在独立的系统用户和进程组中启动。宿主只能提交提示并读取输出，模型短效凭据只交给独立席位进程。缺少隔离或票源证据时执行器拒绝采纳。兼容席位无本机工具，需用 `--context-file` 提供可引用材料。
 
+### 票源证据与执行器差异
+
+Claude 兼容席位（`runnerType=claude` + 已登记兼容路由）由 worker 的回环代理派发：每次调用签发短效令牌，逐请求记录 `requestModel`/`actualModel`/`expectedModel`、`routeId`/`routeRevision`、端点、`canonicalOriginKey` 与响应 SHA-256；`validate_council_evidence` 校验证据序号完整、字段与冻结调用一致、200 响应 `modelVerified` 且实际模型与登记映射一致，并把席位产物哈希与这些记录绑定，最终写入 `verdict.json` 的 `seat_origin_proofs`。上游模型不符、证据缺失或产物被替换会直接使该席位调用失败；主主持走兼容路由时，最终综合稿也按同一产物哈希校验。
+
+`codex`、`agy`、`opencode` 席位由插件/CLI 原生派发，不经过该回环代理：worker 不校验上游响应证据与产物哈希，`seat_origin_proofs` 也不包含这些席位，模型身份由插件与 CLI 自报。插件侧的引文 grounding、投票解析、必需交付，以及配置层的厂商/模型家族独立性与法定人数仍然生效。
+
+因此，把席位从 Claude 兼容路由改为 opencode 不会改变 `votingPolicy` 或通过门槛（非 `anthropic:claude` 来源仍是 `ordinary_required`），但会失去运行时的模型身份与产物来源证明。核验席的职责是核查证据，建议保留 Claude 兼容路由；确需切换时，应在验收中确认插件日志、席位产物与用量记录足以支撑事后审计。
+
 兼容核验席保留普通票和必需交付。终稿须以完整异议 ID 申报 `FIX` 或 `REBUTTAL`，同时注明终稿位置和依据。终审读取 worker 锁定的核验原文和处置申报，逐项裁决。遗漏、重复、未知 ID、类别不符或任一驳回都会阻断放行。
 
 ### 运行与计费边界
@@ -59,6 +67,8 @@ GCP 赠金仅提供 [结算控制台入口](https://console.cloud.google.com/bil
 资料：[Codex App Server](https://learn.chatgpt.com/docs/app-server)、[Claude CLI](https://code.claude.com/docs/en/cli-reference)、[Antigravity CLI](https://antigravity.google/docs/cli/reference/)、[Cloud BillingAccount](https://docs.cloud.google.com/billing/docs/reference/rest/v1/billingAccounts)、[赠金控制台说明](https://docs.cloud.google.com/billing/docs/how-to/resolve-issues#view_promotional_credits_applied_to_your_account)。
 
 ## 更新历史
+
+- 2026-11-15：补充票源证据与执行器差异：Claude 兼容路由与 codex/agy/opencode 席位的运行时证据链、`seat_origin_proofs` 覆盖范围及切换影响。
 
 - 2026-10-30（v1.33.1）：按钮并入同一行，去掉“更新显示”改为排队提示与重新载入链接；未采集时不逐家显示“未获取”；Antigravity 账号与套餐标为“CLI 不提供”。
 - 2026-10-30：修复默认主主持升级后的快照兼容、用量标签、失败采集保留与失效任务状态；Antigravity 目录保守处理并要求短请求验证；完善默认配置和模型显示名展示。
