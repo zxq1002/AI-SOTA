@@ -422,6 +422,8 @@ export const MIGRATIONS = [
   // v22：报告正文上限；旧议题保持 NULL，不追溯套用新限制。
   `ALTER TABLE topics ADD COLUMN report_body_max_words INTEGER
     CHECK(report_body_max_words IS NULL OR (typeof(report_body_max_words) = 'integer' AND report_body_max_words BETWEEN 1000 AND 20000));`,
+  // v23：审议议题关联产出的具体版本 ID，实现精确版本溯源
+  `ALTER TABLE topics ADD COLUMN report_version_id INTEGER REFERENCES versions(id);`,
 ];
 
 export function openDb(path) {

@@ -368,13 +368,48 @@ test('报告列表与详情页审议交互优化（方案二与选项 B）', asy
   assert.doesNotMatch(detailPendingUpdate, /提交审议/);
   assert.doesNotMatch(detailPendingUpdate, /已更新版本/);
 
-  // 6. 详情页：审议已完成并入库
+  // 6. 详情页：审议已完成并入库（绑定具体 report_version_id 溯源）
   const detailDone = String(reportAdminPage({
-    report: baseReport, review: { id: 103, status: 'completed', report_id: 1 }, versions, csrf: 'c',
+    report: baseReport, review: { id: 103, status: 'completed', report_id: 1, report_version_id: 10 }, versions, csrf: 'c',
   }));
   assert.match(detailDone, /<a class="btn" href="\/admin\/reports\/1\/review">再次提交审议<\/a>/);
   assert.doesNotMatch(detailDone, />已更新版本<\/a>/);
   assert.doesNotMatch(detailDone, /当前报告正在进行多轮审议研讨/);
   // 版本表格中精准溯源
   assert.match(detailDone, /由 <a href="\/admin\/topics\/103">议题 #103<\/a> 审议更新/);
+
+  // 7. 边界防错位测试：审议产生 r1 之后，后续手工上传生成当前版本 r2
+  const multiVersions = [
+    {
+      id: 11, report_id: 1, seq: 2, label: 'v1.1', doc_date: '2026-11-15',
+      created_at: '2026-11-15T12:00:00Z', created_by: 'admin', words: 2100, redactions: 0,
+      note: '手工更新', source_name: 'manual.md', public_visible: 1, staged: 0,
+    },
+    {
+      id: 10, report_id: 1, seq: 1, label: 'v1.0', doc_date: '2026-11-01',
+      created_at: '2026-11-01T00:00:00Z', created_by: 'admin', words: 2000, redactions: 0,
+      note: '', source_name: 'test.md', public_visible: 1, staged: 0,
+    },
+  ];
+  const detailMulti = String(reportAdminPage({
+    report: { ...baseReport, current_version_id: 11, cur_seq: 2 },
+    review: { id: 103, status: 'completed', report_id: 1, report_version_id: 10 },
+    versions: multiVersions, csrf: 'c',
+  }));
+  // 仅在 r1 (id: 10) 上精准标注，当前手工版本 r2 (id: 11) 所在行绝不显示审议溯源
+  const r2Row = detailMulti.match(/<tr[^>]*>[\s\S]*?<b>r2<\/b>[\s\S]*?<\/tr>/)?.[0] || '';
+  const r1Row = detailMulti.match(/<tr[^>]*>[\s\S]*?<b>r1<\/b>[\s\S]*?<\/tr>/)?.[0] || '';
+  assert.doesNotMatch(r2Row, /由 <a href="\/admin\/topics\/103">议题 #103<\/a> 审议更新/);
+  assert.match(r1Row, /由 <a href="\/admin\/topics\/103">议题 #103<\/a> 审议更新/);
+
+  // 8. 术语全站一致性验证：议题列表状态徽章
+  const topicListPage = String(topicsAdminPage({
+    rows: [{
+      id: 103, public_id: 't-103', kind: 'report_review', status: 'completed', report_id: 1,
+      title: '再次审议：测试报告 A', body: '测试审议要求与说明正文', email: 'admin', created_at: '2026-11-01T00:00:00Z',
+    }],
+    counts: {}, csrf: 'c',
+  }));
+  assert.match(topicListPage, /<span class="badge ok">已更新原报告<\/span>/);
+  assert.doesNotMatch(topicListPage, /<span class="badge ok">已更新版本<\/span>/);
 });

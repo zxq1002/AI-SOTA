@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { openDb } from '../src/db.js';
+import { undoV22 } from './helpers/undo-migrations.js';
 import { buildApp } from '../src/app.js';
 import { countReportBodyWords, validReportBodyMaxWords } from '../src/lib/report-length.js';
 import { reportLengthField } from '../src/views/report-length.js';
@@ -169,7 +170,7 @@ test('旧数据库迁移保持 NULL；旧任务审批、重新排队及完成均
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'site.db');
   let db = openDb(path);
-  db.exec('ALTER TABLE topics DROP COLUMN report_body_max_words');
+  undoV22(db);
   db.setMeta('schema_version', 21);
   for (const status of ['pending', 'queued', 'discussing', 'failed', 'completed']) {
     db.run(`INSERT INTO topics(public_id,title,body,email,status,access_hash,created_at,updated_at) VALUES(:status,'旧题','说明','old@example.com',:status,'hash','2026-11-01','2026-11-01')`, { status });
@@ -177,7 +178,7 @@ test('旧数据库迁移保持 NULL；旧任务审批、重新排队及完成均
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '22');
+    assert.equal(db.getMeta('schema_version'), '23');
     assert.ok(db.all('SELECT report_body_max_words FROM topics').every((r) => r.report_body_max_words === null));
   } finally { db.close(); }
   const s = await setup(t);

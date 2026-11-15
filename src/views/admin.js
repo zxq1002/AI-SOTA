@@ -484,7 +484,7 @@ export function reportAdminPage({ report, review, versions, groups = [], group =
           <td class="nowrap">${dateTime(v.created_at)}<span class="sub">${v.created_by || ''}</span></td>
           <td class="num">${fmtWords(v.words)}</td>
           <td class="num">${v.redactions || 0}</td>
-          <td>${v.note || ''}<span class="sub">${v.source_name || ''}</span>${isCur && review && review.report_id === report.id && review.status === 'completed' ? html`<span class="sub">由 <a href="/admin/topics/${review.id}">议题 #${review.id}</a> 审议更新</span>` : ''}</td>
+          <td>${v.note || ''}<span class="sub">${v.source_name || ''}</span>${review && review.status === 'completed' && ((review.report_version_id && review.report_version_id === v.id) || (!review.report_version_id && isCur && review.report_id === report.id)) ? html`<span class="sub">由 <a href="/admin/topics/${review.id}">议题 #${review.id}</a> 审议更新</span>` : ''}</td>
           <td>${isCur ? html`<span class="muted">当前版本始终随报告可见</span>` : v.staged ? html`<span class="muted">上线前不对读者公开</span>` : postForm(`/admin/versions/${v.id}/visibility`, csrf,
             html`<input type="hidden" name="visible" value="${v.public_visible ? '0' : '1'}"><button class="btn sm" type="submit" title="点击切换">${v.public_visible ? '已公开' : '未公开'}</button>`)}</td>
           <td><div class="row-actions">
