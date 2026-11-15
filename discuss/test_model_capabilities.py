@@ -460,6 +460,30 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(info['models'][0]['id'], 'openai/gpt-4o')
             self.assertEqual(info['models'][1]['id'], 'google/gemini-2.5-pro')
 
+    def test_opencode_v2_uses_standalone_private_server(self):
+        # 账号与模型目录使用 --standalone 私有服务，避免共享后台服务在不可访问的 cwd 下返回 500
+        with patch.object(cap, 'command', return_value=(0, '[]')) as cmd:
+            cap.opencode_account('/')
+        self.assertIn('--standalone', cmd.call_args.args[0])
+
+        with patch.object(cap, 'command', side_effect=[
+            (0, 'opencode v2.3.0\n'),
+            (0, 'google/gemini-2.5-pro\n'),
+            (0, '[]'),
+        ]) as cmd2:
+            cap.opencode_info('/')
+        self.assertIn('--standalone', cmd2.call_args_list[1].args[0])
+
+        # v1 的 models 命令不使用 --standalone（旧 CLI 不支持该 flag）
+        with patch.object(cap, 'command', side_effect=[
+            (0, 'opencode v1.19.5\n'),
+            (0, '[{"id":"google/gemini-2.5-pro"}]'),
+            (0, '[]'),
+        ]) as cmd3:
+            cap.opencode_info('/')
+        self.assertNotIn('--standalone', cmd3.call_args_list[1].args[0])
+        self.assertNotIn('--standalone', cmd3.call_args_list[2].args[0], 'v1 的 auth list 不得带 --standalone')
+
     def test_claude_compat_route_probe_credentials_and_fail_closed(self):
         # 1. 兼容路由缺失或无凭据时必须 fail-closed（不得回退探测原生 Claude）
         with patch.dict('os.environ', {}, clear=False):
