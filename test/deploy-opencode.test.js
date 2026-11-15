@@ -99,12 +99,20 @@ test('deploy 脚本增量合并随包路由：新增、模型、版本与端点�
   assert.match(setupContent, /rid not in existing_by_id/);
   assert.match(setupContent, /同步版本/);
   assert.match(setupContent, /端点与随包默认不同/);
+  // P6: 临时文件带 PID、合并错误不再静默、调用不再 2>/dev/null
+  assert.match(setupContent, /os\.getpid\(\)/);
+  assert.match(setupContent, /清理弃用模型/);
+  assert.doesNotMatch(setupContent, /target_path \+ "\.tmp"/);
+  assert.doesNotMatch(setupContent, /ai-sota-routes\.json 2>\/dev\/null \|\| true/);
 
   const deployContent = readFileSync(new URL('../deploy/deploy.sh', import.meta.url), 'utf8');
   assert.match(deployContent, /已自动将随包默认配置合并至/);
   assert.match(deployContent, /rid not in existing_by_id/);
   assert.match(deployContent, /同步版本/);
   assert.match(deployContent, /端点与随包默认不同/);
+  assert.match(deployContent, /os\.getpid\(\)/);
+  assert.match(deployContent, /路由自动合并跳过/);
+  assert.doesNotMatch(deployContent, /ai-sota-routes\.json" 2>\/dev\/null \|\| true/);
 
   // 直接执行 discuss-setup.sh 内的真实合并脚本，避免测试副本与部署脚本漂移。
   const extracted = setupContent.match(/python3 -c '\n(import json, sys, os\n[\s\S]*?)\n' "\$STAGE\/claude-routes\.default\.json"/);
@@ -147,6 +155,7 @@ test('deploy 脚本增量合并随包路由：新增、模型、版本与端点�
           credentialRef: 'cred-user-key',
           models: {
             'glm-5.3-flash': { upstreamModel: 'glm-5.3-flash', originVendor: 'zhipu' },
+            'claude-sonnet-5-5': { upstreamModel: 'claude-sonnet-5-5', originVendor: 'anthropic' },
             'private-custom-model': { upstreamModel: 'my-model' },
           },
         },
@@ -172,6 +181,8 @@ test('deploy 脚本增量合并随包路由：新增、模型、版本与端点�
     assert.ok(oc.models['deepseek-v4.1-flash'], '随包新增的 deepseek-v4.1-flash 必须被合并补全');
     assert.ok(oc.models['private-custom-model'], '用户私有自定义模型必须保留');
     assert.ok(oc.models['glm-5.3-flash'], '已有模型保持正常');
+    assert.ok(!('claude-sonnet-5-5' in oc.models), '随包已移除的弃用模型必须清理');
+    assert.match(r.stdout, /清理弃用模型 route-opencode-compat/);
 
     // 幂等性测试：再次运行不应产生重复，端点漂移仍持续告警
     const r2 = spawnSync('python3', ['-c', mergeScript, defaultRoutesFile, targetRoutesFile], { encoding: 'utf8' });
