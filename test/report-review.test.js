@@ -50,11 +50,17 @@ test('后台报告再审议：完整快照、通过后更新原报告、保留�
   const s = await setup(t, { publicUrl: '' }); // 内部任务不依赖发信配置。
   const r = s.seed('原报告', { visibility: 'private' });
   const original = s.app.store.getVersionById(r.current_version_id);
-  for (const url of ['/admin', `/admin/reports/${r.id}`, `/admin/reports/${r.id}/review`]) {
-    const page = await s.app.inject({ url, cookies: s.cookies });
-    assert.equal(page.statusCode, 200);
-    assert.match(page.body, /再次提交审议/);
-  }
+  const adminPage = await s.app.inject({ url: '/admin', cookies: s.cookies });
+  assert.equal(adminPage.statusCode, 200);
+  assert.doesNotMatch(adminPage.body, /提交审议/, '选项 B：列表页操作列收敛，不再展示审议按钮');
+
+  const detailPage = await s.app.inject({ url: `/admin/reports/${r.id}`, cookies: s.cookies });
+  assert.equal(detailPage.statusCode, 200);
+  assert.match(detailPage.body, />提交审议<\/a>/, '首次审议前详情页操作栏展示“提交审议”');
+
+  const reviewFormPage = await s.app.inject({ url: `/admin/reports/${r.id}/review`, cookies: s.cookies });
+  assert.equal(reviewFormPage.statusCode, 200);
+  assert.match(reviewFormPage.body, /再次提交审议/);
   const submitted = await s.submit(r, '重点核实成本与来源');
   assert.equal(submitted.statusCode, 303);
   const topic = s.db.get('SELECT * FROM topics');
@@ -73,7 +79,7 @@ test('后台报告再审议：完整快照、通过后更新原报告、保留�
   await s.finish(topic.id);
   assert.equal(s.app.store.getReport(r.id).current_version_id, r.current_version_id, '通过不直接改已发布报告');
   const dashboard = await s.app.inject({ url: '/admin', cookies: s.cookies });
-  assert.match(dashboard.body, /审议通过，待更新/);
+  assert.match(dashboard.body, /待更新版本/);
   const p = await s.post(`/admin/topics/${topic.id}/publish`);
   assert.match(p.headers.location, /^\/admin\/drafts\//);
   assert.equal((await s.post(`/admin/topics/${topic.id}/publish`)).headers.location, p.headers.location, '重复点击采用同一终稿');
@@ -313,4 +319,75 @@ test('前台说明排队包含后台审议，后台任务讨论时显示忙碌�
   s.app.topics.cancel(review.id, 'test');
   const idle = await s.app.inject({ url: '/topics' });
   assert.ok(!idle.body.includes('讨论组正在处理任务'));
+});
+
+test('审议关联版本溯源：丢弃暂存、删除归档版本与删除整篇报告不触发外键阻断并清空关联', async (t) => {
+  const s = await setup(t, { publicUrl: '' });
+  const r = s.seed('外键级联测试报告', { visibility: 'private' });
+
+  // 1. 丢弃暂存版本
+  await s.submit(r, '测试丢弃暂存版本');
+  const topic1 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  await s.finish(topic1.id);
+  const p1 = await s.post(`/admin/topics/${topic1.id}/publish`);
+  const draftId1 = p1.headers.location.split('/').pop();
+  const resStage = await s.post(`/admin/drafts/${draftId1}/commit`, {
+    target: r.id, title: '外键级联测试报告', summary: '暂存摘要', category: 'external', tags: '测试', mode: 'stage',
+  });
+  assert.equal(resStage.statusCode, 303);
+  const repAfterStage = s.app.store.getReport(r.id);
+  assert.ok(repAfterStage.staged_version_id);
+  const topic1Row = s.app.topics.get(topic1.id);
+  assert.equal(topic1Row.report_version_id, repAfterStage.staged_version_id, '终稿暂存后关联暂存版本 ID');
+
+  const resDiscard = await s.post(`/admin/versions/${repAfterStage.staged_version_id}/delete`);
+  assert.equal(resDiscard.statusCode, 303, '丢弃暂存版本成功');
+  const topic1AfterDiscard = s.app.topics.get(topic1.id);
+  assert.equal(topic1AfterDiscard.report_version_id, null, '暂存版本丢弃后关联版本置空');
+
+  // 2. 删除归档版本
+  await s.submit(r, '测试删除归档版本');
+  const topic2 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  await s.finish(topic2.id);
+  const p2 = await s.post(`/admin/topics/${topic2.id}/publish`);
+  const draftId2 = p2.headers.location.split('/').pop();
+  await s.post(`/admin/drafts/${draftId2}/commit`, {
+    target: r.id, title: '外键级联测试报告', summary: '审议通过摘要', category: 'external', tags: '测试',
+  });
+  const repAfterP2 = s.app.store.getReport(r.id);
+  const reviewV2Id = repAfterP2.current_version_id;
+  const topic2Row = s.app.topics.get(topic2.id);
+  assert.equal(topic2Row.report_version_id, reviewV2Id, '直接上线后关联新版本 ID');
+
+  // 提交新版本 r3 使 r2 成为归档版本
+  const d3 = s.app.store.createDraft({ sourceName: 'v3.md', raw: '# 外键级联测试报告\n\n第三版正文内容...', actor: 'test', overrides: { target: r.id } });
+  s.app.store.commitDraft(d3.id, { target: r.id, title: '外键级联测试报告', summary: '第三版摘要', category: 'external', tags: '测试' }, 'test');
+  const repAfterV3 = s.app.store.getReport(r.id);
+  assert.notEqual(repAfterV3.current_version_id, reviewV2Id, 'r3 成为当前版本，r2 成为归档版本');
+
+  const resDelV2 = await s.post(`/admin/versions/${reviewV2Id}/delete`);
+  assert.equal(resDelV2.statusCode, 303, '删除归档版本成功');
+  const topic2AfterDel = s.app.topics.get(topic2.id);
+  assert.equal(topic2AfterDel.report_version_id, null, '归档版本删除后关联版本置空');
+
+  // 3. 删除整篇报告
+  const rB = s.seed('待整篇删除报告', { visibility: 'private' });
+  await s.submit(rB, '测试整篇删除');
+  const topic3 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  await s.finish(topic3.id);
+  const p3 = await s.post(`/admin/topics/${topic3.id}/publish`);
+  const draftId3 = p3.headers.location.split('/').pop();
+  await s.post(`/admin/drafts/${draftId3}/commit`, {
+    target: rB.id, title: '待整篇删除报告', summary: '审议后摘要', category: 'external', tags: '测试',
+  });
+  const topic3Row = s.app.topics.get(topic3.id);
+  assert.ok(topic3Row.report_version_id, '已关联版本');
+  assert.equal(topic3Row.report_id, rB.id, '已关联报告');
+
+  const resDelReport = await s.post(`/admin/reports/${rB.id}/delete`);
+  assert.equal(resDelReport.statusCode, 303, '删除整篇报告成功');
+  assert.equal(s.app.store.getReport(rB.id), null);
+  const topic3AfterDel = s.app.topics.get(topic3.id);
+  assert.equal(topic3AfterDel.report_id, null, '删除报告后 report_id 为 null');
+  assert.equal(topic3AfterDel.report_version_id, null, '删除报告后 report_version_id 为 null');
 });

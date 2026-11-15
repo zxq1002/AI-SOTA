@@ -235,7 +235,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     const ids = reportIds.map(Number).filter(Number.isSafeInteger);
     if (!ids.length) return new Map();
     const params = Object.fromEntries(ids.map((id, i) => [`r${i}`, id]));
-    const rows = db.all(`SELECT id, source_report_id, status, report_id FROM topics WHERE id IN (SELECT COALESCE(MAX(CASE WHEN status IN ('queued', 'discussing')
+    const rows = db.all(`SELECT id, source_report_id, status, report_id, report_version_id FROM topics WHERE id IN (SELECT COALESCE(MAX(CASE WHEN status IN ('queued', 'discussing')
       OR (status = 'completed' AND report_id IS NULL) THEN id END), MAX(id)) FROM topics
       WHERE kind = 'report_review' AND source_report_id IN (${ids.map((_, i) => `:r${i}`).join(',')}) GROUP BY source_report_id)`, params);
     return new Map(rows.map((t) => [t.source_report_id, t]));

@@ -1,5 +1,11 @@
+// 迁移测试用：撤销 v23（审议议题关联版本 ID）。
+export function undoV23(db) {
+  db.exec('ALTER TABLE topics DROP COLUMN report_version_id;');
+}
+
 // 迁移测试用：撤销 v22（报告正文上限）。
 export function undoV22(db) {
+  undoV23(db);
   db.exec('ALTER TABLE topics DROP COLUMN report_body_max_words;');
 }
 

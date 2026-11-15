@@ -10,7 +10,7 @@ const BADGE = {
   pending: 'warn', queued: 'ok', discussing: 'ok', completed: 'ok', published: 'ok', failed: 'danger', rejected: 'off', cancelled: 'off', unverified: 'off',
 };
 function badge(t) {
-  if (t.kind === 'report_review' && t.status === 'completed') return html`<span class="badge ok">${t.report_id ? '已更新版本' : '审议通过，待更新'}</span>`;
+  if (t.kind === 'report_review' && t.status === 'completed') return html`<span class="badge ok">${t.report_id ? '已更新原报告' : '审议通过，待更新'}</span>`;
   const s = topicStatus(t);
   return html`<span class="badge ${BADGE[s.key] || ''}">${s.label}</span>`;
 }
