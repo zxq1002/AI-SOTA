@@ -1057,13 +1057,9 @@ export function createDiscussionModels(db, { audit }) {
     try { host = JSON.parse(db.getMeta('worker_status') || '{}').modelConfig || null; } catch { /* 无心跳 */ }
     const state = read();
     let primaryDefaultChanged = false;
-    if (state.active?.protocol === 2) {
-      const bRef = state.active.council?.seats?.find((s) => s.id === 'primary-chair')?.bindingRef;
-      const primary = state.active.bindings?.[bRef];
-      const def = defaultsV2();
-      const defPrimary = def.bindings[def.council.seats.find((s) => s.id === 'primary-chair').bindingRef];
-      primaryDefaultChanged = primary && (primary.modelId !== defPrimary.modelId || primary.effort !== defPrimary.effort || primary.runnerType !== defPrimary.runnerType);
-    } else {
+    // Protocol v2 的主持（host）与主主持席位可独立配置；部署默认只作为新配置初始值，
+    // 不能把“与默认不同”误报为“默认已变化”。只读主主持约束仅适用于 v1。
+    if (state.active?.protocol !== 2) {
       const primary = state.active?.rows?.[0];
       const deployed = MODEL_ROWS[0];
       primaryDefaultChanged = primary && (primary.model !== deployed.model || primary.effort !== deployed.effort);
