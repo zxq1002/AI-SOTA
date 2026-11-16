@@ -224,15 +224,29 @@ fi
 # 登录状态
 compat_routes=""
 if [ -f /etc/ai-sota-routes.json ]; then
-  compat_routes=$(python3 -c '
-import json
+  if ! compat_routes=$(python3 -c '
+# COMPAT_ROUTES_PY_BEGIN
+import json, sys
 try:
-    routes = json.load(open("/etc/ai-sota-routes.json")).get("routes", [])
+    routes = json.load(open(sys.argv[1])).get("routes", [])
 except Exception:
-    raise SystemExit
-print(" ".join(sorted({str(r.get("id")) for r in routes
-                       if isinstance(r, dict) and r.get("id") not in ("native", "route-anthropic-native")})))
-' 2>/dev/null || true)
+    raise SystemExit(1)
+ids = set()
+for r in routes:
+    if not isinstance(r, dict):
+        continue
+    rid = r.get("id")
+    if not isinstance(rid, str):
+        continue
+    rid = rid.strip()
+    if rid and rid not in ("native", "route-anthropic-native"):
+        ids.add(rid)
+print(" ".join(sorted(ids)))
+# COMPAT_ROUTES_PY_END
+' /etc/ai-sota-routes.json 2>/dev/null); then
+    warn "无法读取兼容路由登记；按官方登录检查处理"
+    compat_routes=""
+  fi
 fi
 need=()
 if command -v claude >/dev/null 2>&1; then
