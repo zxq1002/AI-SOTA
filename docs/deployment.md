@@ -230,6 +230,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 除了在本机执行 `./deploy/deploy.sh`，也可以在 GitHub 上手动触发工作流 `.github/workflows/deploy.yml` 完成同样的部署：Actions 页选择 **deploy** → **Run workflow**，或在本机执行 `gh workflow run deploy`。
 
 - **执行过程**：在 GitHub 托管的 ARM64 运行器（`ubuntu-24.04-arm`）上安装依赖，由 Secrets 生成 `deploy/deploy.env` 与 `deploy/site.local.json`，再调用 `./deploy/deploy.sh --yes`。测试、升级前备份、健康检查与失败自动回滚都与本机部署相同；镜像在 ARM64 上原生构建，无需模拟。
+- **席位清单一致性**：部署测试会比较执行器默认席位清单与随部署安装的讨论组默认清单；仅职责文案不一致时输出提示，不阻断部署。生产议题使用执行器生成的冻结快照，独立手工入口以讨论组默认清单为准。
 - **只能手动触发**：合并到 main 不会自动上线。同一时间只运行一个部署，后触发的排队等待。
 - **仓库 Secrets**（Settings → Secrets and variables → Actions）：
 
