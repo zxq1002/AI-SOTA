@@ -211,7 +211,24 @@ test('恢复默认会创建新版本并再次校验，主主持不变', () => {
   } finally { db.close(); }
 });
 
-test('部署默认主主持变化后旧有效版本、待校验版本及议题快照仍可读，重新保存才采用新默认', () => {
+test('Protocol v2 主主持可独立配置，不误报部署默认主主持变化', () => {
+  const { db, models } = fixture();
+  try {
+    const active = defaultsV2();
+    active.id = active.configId = 'v2-custom-primary';
+    active.bindings['binding-primary-chair'].modelId = 'claude-opus-5-5';
+    active.bindings['binding-primary-chair'].effort = 'max';
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify({
+      changeId: active.id, active, pending: null, inventory: null, refresh: null,
+    }));
+    const info = models.info();
+    assert.equal(info.active.bindings['binding-primary-chair'].modelId, 'claude-opus-5-5');
+    assert.equal(info.primaryDefaultChanged, false);
+    assert.doesNotMatch(String(discussionModelsBlock(info, 'csrf')), /部署默认主主持已变化/);
+  } finally { db.close(); }
+});
+
+test('协议 v1 的只读主主持仍按部署默认值检测变化', () => {
   const { db, models, online } = fixture();
   const deployed = { ...MODEL_ROWS[0] };
   try {
