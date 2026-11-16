@@ -358,6 +358,13 @@ test('兼容路由下的 Claude 账号区块显示路由信息，不再显示 no
   assert.match(pending, /待校验配置路由：route-opencode-compat（2 个角色）（尚未生效；实际生效版本见上方）/);
   assert.doesNotMatch(pending, /生效路由：route-opencode-compat/);
 
+  const passedPending = String(discussionModelsBlock({
+    ...state(active('route-opencode-compat', 'route-opencode-compat')),
+    pending: { status: 'passed', config: active('route-opencode-compat', 'route-opencode-compat') },
+  }, 'csrf'));
+  assert.match(passedPending, /生效路由：route-opencode-compat（2 个角色）/);
+  assert.doesNotMatch(passedPending, /待校验配置路由/);
+
   const native = String(discussionModelsBlock(state(active('native', 'native')), 'csrf'));
   assert.match(native, /<dt>Claude Code<\/dt><dd>账号：未获取；认证：none；套餐\/计费：未获取/);
 });
