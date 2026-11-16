@@ -605,6 +605,19 @@ class RecordedContract(unittest.TestCase):
                     '{"quota_level": "2", "config_level": 0, "seat_level": 0, "overall": 2}', "not json"):
             self.assertIsNone(worker.parse_preflight_verdict(raw), raw)
 
+    def test_verifier_seat_requires_grounded_citations(self):
+        seats = json.loads((Path(__file__).parent / "council-seats.default.json").read_text(encoding="utf-8"))["seats"]
+        verifier = next(seat for seat in seats if seat["id"] == "verifier")
+        for text in ("完整副本按实际送审文件行号定位", "连续节选按材料标注的原稿起始行换算", "章节级精度"):
+            self.assertIn(text, verifier["responsibility"])
+
+    def test_timeout_diagnostic_marks_missing_exit_and_usage_unknown(self):
+        diagnostic = worker.council_cli_diagnostic(subprocess.CompletedProcess([], None, "", ""), None, "timeout")
+        self.assertEqual(diagnostic["category"], "timeout")
+        self.assertEqual(diagnostic["exit_code"], "unknown")
+        for key in ("output_tokens", "thinking_tokens", "input_tokens"):
+            self.assertEqual(diagnostic[key], "unknown", key)
+
     def test_prompts_use_the_entry_contract(self):
         old = worker.HOME
         worker.HOME = Path("/srv/discussion")
@@ -634,6 +647,21 @@ class RecordedContract(unittest.TestCase):
         for stage, prompt in prompts.items():
             with self.subTest(stage=stage):
                 self.assertIn("只含 ASCII 字符", prompt)
+        # 引用定位只允许三档，不再允许“行号近似”或按副本行序估算
+        for stage in ("r2", "r3", "r4"):
+            with self.subTest(stage=stage):
+                self.assertIn("完整副本按实际送审文件的行号", prompts[stage])
+                self.assertIn("连续节选按材料标注的原稿起始行换算", prompts[stage])
+                self.assertIn("章节级精度", prompts[stage])
+                self.assertIn("章节起始行索引", prompts[stage])
+                self.assertNotIn("行号在文件行数内即可近似", prompts[stage])
+        # 核验席交付：末行 VERDICT、有异议时省略通过清单、APPROVE 须附真实路径:行号
+        for stage, prompt in prompts.items():
+            with self.subTest(stage=stage):
+                self.assertIn("全文最后一个非空行", prompt)
+                self.assertIn("省略“已核验通过”清单", prompt)
+                self.assertIn("不要只写裸 `VERDICT: APPROVE`", prompt)
+                self.assertIn("VERDICT: APPROVE|REVISE|BLOCK", prompt)
         self.assertEqual(worker.council_command('scripts/council-run.sh --collect --archive-dir debates/001-sota-x/runs/r1-1 "议题" --goal advice'), "entry")
 
 
