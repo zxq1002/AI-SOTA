@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.36.0 |
-| 更新日期 | 2026-11-15 |
+| 版本 | v1.37.0 |
+| 更新日期 | 2026-11-16 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
 
@@ -175,13 +175,13 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目与文档使用同一个版本号，当前为 v1.36.0（2026-11-15）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。
+项目与文档使用同一个版本号，当前为 v1.37.0（2026-11-16）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。
 
 版本号严格遵循 `x.y.z` 三位版本规范：
 - `x`（Major）：重大架构变动（底层协议重构或破坏性升级）；
 - `y`（Minor）：功能性升级（向下兼容的功能新增）；
 - `z`（Patch）：缺陷修复或文档/界面等微小改动。
 
-讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.8.1`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），强制核验讨论组锁定同步、三位版本合规及代码文档协同。
+讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.9.0`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），强制核验讨论组锁定同步、三位版本合规及代码文档协同。
 
 后台模型与终审配置：见 [讨论组模型设置](docs/discussion-model-settings.md)。

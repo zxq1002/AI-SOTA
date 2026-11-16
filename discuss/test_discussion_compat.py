@@ -18,6 +18,7 @@ docs/codex-review-contract-v1.0.md）。分两部分校验：
 """
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -605,6 +606,19 @@ class RecordedContract(unittest.TestCase):
                     '{"quota_level": "2", "config_level": 0, "seat_level": 0, "overall": 2}', "not json"):
             self.assertIsNone(worker.parse_preflight_verdict(raw), raw)
 
+    def test_verifier_seat_requires_grounded_citations(self):
+        seats = json.loads((Path(__file__).parent / "council-seats.default.json").read_text(encoding="utf-8"))["seats"]
+        verifier = next(seat for seat in seats if seat["id"] == "verifier")
+        for text in ("完整副本按实际送审文件行号定位", "连续节选按材料标注的原稿起始行换算", "章节级精度"):
+            self.assertIn(text, verifier["responsibility"])
+
+    def test_timeout_diagnostic_marks_missing_exit_and_usage_unknown(self):
+        diagnostic = worker.council_cli_diagnostic(subprocess.CompletedProcess([], None, "", ""), None, "timeout")
+        self.assertEqual(diagnostic["category"], "timeout")
+        self.assertEqual(diagnostic["exit_code"], "unknown")
+        for key in ("output_tokens", "thinking_tokens", "input_tokens"):
+            self.assertEqual(diagnostic[key], "unknown", key)
+
     def test_prompts_use_the_entry_contract(self):
         old = worker.HOME
         worker.HOME = Path("/srv/discussion")
@@ -628,12 +642,33 @@ class RecordedContract(unittest.TestCase):
                 self.assertIn("scripts/council-run.sh --collect --archive-dir", prompt)
                 self.assertIn("collected_only", prompt)
         self.assertIn("debates/001-sota-x/sota/r1-brief.md:行号", prompts["r1"])
+        # 职责与清单以调度器注入的冻结快照为准，避免把讨论组默认清单误当权威来源
+        self.assertIn("固定职责与席位清单以调度器注入的 COUNCIL_INPUT_SEATS_CONFIG 议题冻结快照为准", prompts["r1"])
+        self.assertNotIn("固定职责与默认清单来自 .claude/council-seats.json", prompts["r1"])
         for stage in ("r2", "r3", "r4"):
             self.assertIn(f"debates/001-sota-x/sota/{stage}-body.md:行号", prompts[stage])
         # 插件引用校验只认相对项目根目录的 ASCII 路径：各轮任务写明引用格式
         for stage, prompt in prompts.items():
             with self.subTest(stage=stage):
                 self.assertIn("只含 ASCII 字符", prompt)
+        # 引用定位只允许三档，不再允许“行号近似”或按副本行序估算
+        for stage in ("r2", "r3", "r4"):
+            with self.subTest(stage=stage):
+                self.assertIn("完整副本按实际送审文件的行号", prompts[stage])
+                self.assertIn("连续节选按材料标注的原稿起始行换算", prompts[stage])
+                self.assertIn("章节级精度", prompts[stage])
+                self.assertIn("章节起始行索引", prompts[stage])
+                self.assertNotIn("行号在文件行数内即可近似", prompts[stage])
+        # 核验席交付：末行 VERDICT、有异议时省略通过清单、APPROVE 须附真实路径:行号
+        for stage, prompt in prompts.items():
+            with self.subTest(stage=stage):
+                self.assertIn("全文最后一个非空行", prompt)
+                self.assertIn("省略“已核验通过”清单", prompt)
+                self.assertIn("不要只写裸 `VERDICT: APPROVE`", prompt)
+                self.assertIn("VERDICT: APPROVE|REVISE|BLOCK", prompt)
+                self.assertIn("每条用无序列表 `- ` 开头并紧接完整路径:行号", prompt)
+                self.assertIn("不要用 `1.`、`1)` 等数字编号", prompt)
+                self.assertIn("不要写只含“异议/问题/阻塞项”等关键词的小节标题", prompt)
         self.assertEqual(worker.council_command('scripts/council-run.sh --collect --archive-dir debates/001-sota-x/runs/r1-1 "议题" --goal advice'), "entry")
 
 
@@ -677,6 +712,21 @@ class LiveDiscussionGroup(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.box.close()
+
+    def test_verifier_delivery_sample_extracts_objections(self):
+        """提示词要求交付的无序列表格式必须能被锁定解析器逐条定位，不触发兜底。"""
+        spec = importlib.util.spec_from_file_location(
+            "locked_council_result", Path(LIVE_DIR) / "scripts" / "lib" / "council-result.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        body = "debates/001-sota-x/sota/r3-body.md"
+        text = (f"- `{body}:120-128` 【问题/阻塞项】严重级别：高 | 原文摘录：\"原文 A\" | 最小修改：补充来源\n"
+                f"- `{body}:200-210` 【异议】严重级别：中 | 原文摘录：\"原文 B\" | 最小修改：修正结论\n\n"
+                "VERDICT: REVISE\n")
+        items = module.extract_objections_from_text(
+            text, Path("/tmp") / body, "verifier", "cross-critique", "topic-1", "r3", "REVISE")
+        self.assertEqual([(item["targetLocation"], item["lineAnchor"], item["isFallback"]) for item in items],
+                         [(f"{body}:120-128", "120-128", False), (f"{body}:200-210", "200-210", False)])
 
     def test_preflight_outcomes_match_the_contract(self):
         for name, (_, _, expected) in SCENARIOS.items():

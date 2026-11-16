@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.8.1"
+VERSION = "1.9.0"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -322,6 +322,11 @@ class CouncilSeatCLIError(RuntimeError):
     """只包含固定错误类别和数字的席位失败说明，可安全返回宿主。"""
 
 
+def _known_nonneg_int(v):
+    """已取得的非负整数原样保留；缺失或无效返回 unknown，避免用 0 冒充已知值。"""
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10 ** 13 else "unknown"
+
+
 def council_cli_diagnostic(proc, result, category=None):
     """原始 CLI 文本仅用于分类，不保存提示词、正文、密钥或原始错误。"""
     obj = result if isinstance(result, dict) else {}
@@ -334,12 +339,13 @@ def council_cli_diagnostic(proc, result, category=None):
         else:
             category = next((name for name in ("authentication_failed", "authentication_error", "billing_error",
                 "rate_limit", "invalid_request", "model_not_found", "server_error", "max_turns") if name in text), "cli_error")
-    return {"category": category, "exit_code": proc.returncode,
+    exit_code = proc.returncode if isinstance(proc.returncode, int) and not isinstance(proc.returncode, bool) else "unknown"
+    return {"category": category, "exit_code": exit_code,
             "result_type": "result" if obj.get("type") == "result" else "invalid",
             "is_error": obj.get("is_error") if type(obj.get("is_error")) is bool else None,
-            "output_tokens": _nonneg_int(usage.get("output_tokens")),
-            "thinking_tokens": _nonneg_int(details.get("thinking_tokens")),
-            "input_tokens": _nonneg_int(usage.get("input_tokens")),
+            "output_tokens": _known_nonneg_int(usage.get("output_tokens")),
+            "thinking_tokens": _known_nonneg_int(details.get("thinking_tokens")),
+            "input_tokens": _known_nonneg_int(usage.get("input_tokens")),
             "stdout_bytes": len((proc.stdout or "").encode("utf-8")),
             "stderr_bytes": len((proc.stderr or "").encode("utf-8"))}
 
@@ -3467,7 +3473,7 @@ COMMON_PROMPT = """你是 AI 讨论组的主持人（Claude），当前以无人
 
 STAGE_PROMPTS = {
     "r1": """本阶段：第 1 轮研讨（只收集意见）。
-- 阅读议题，先用入口的 --check 核对席位与机型，按议题性质选择 --goal。固定职责与默认清单来自 .claude/council-seats.json：Claude 为主主持与核验席，Codex 为质疑席与第二主持，agy 为顾问席。实际模型与推理强度以调度器注入的 COUNCIL_INPUT_SEATS_CONFIG 议题冻结快照和 --check 输出为准；不要覆盖该变量，不要传 --persona 或 --members（入口按清单补齐），也不要修改清单。
+- 阅读议题，先用入口的 --check 核对席位与机型，按议题性质选择 --goal。固定职责与席位清单以调度器注入的 COUNCIL_INPUT_SEATS_CONFIG 议题冻结快照为准（默认值来自执行器）：Claude 为主主持与核验席，Codex 为质疑席与第二主持，agy 为顾问席；实际模型与推理强度同样以该快照和 --check 输出为准。不要覆盖该变量，不要传 --persona 或 --members（入口按清单补齐），也不要修改清单。
 - 正式 Council 派发前先完成资料核验：列出决定结论的关键外部事实（如版本与维护现状、能力边界、采用案例），使用 WebSearch 查找、WebFetch 或可用的只读联网工具打开并阅读一手原文。优先官方文档、仓库发布记录、原始论文、规范及采用方原文；区分厂商自述、试点与生产采用。不能把搜索摘要、模型记忆或多模型一致意见当成已核实事实，不要未经尝试就假定环境离线。
 - 把核验记录先写入 {dir}/sota/research.md：每项用稳定编号列明“关键命题、发布方/标题、直接来源 URL、版本或发布日期、原文具体位置及必要短摘录、实际核验日期与方式、结论（已核实/部分核实/待核）及支持范围或缺口”。逐项换行，保留可追溯定位；检索或读取失败要如实记录尝试与原因，不能伪造链接或把来源自述升级为效果证明。
 - 核心外部事实无法核实、且缺口影响回答议题时，不发起 Council，不写 done；阶段结果写 "status": "failed"，在 summary/notes 说明缺口及所需材料，不能以“离线调研”或模型投票代替完成研究。非核心待核项从论据中移出并明确限制，可继续。纯本地分析、设计讨论或明确限定离线范围的任务，仍写 research.md 说明不适用外部核验的理由、实际材料与结论边界，不强制凑链接。
@@ -3486,8 +3492,8 @@ STAGE_PROMPTS = {
 - 本阶段特有字段："report_file"（相对 {dir} 的路径）、"title"（报告标题）。
 """,
     "review": """本阶段：第 {n} 轮复审（执行终审口径）。
-- 经入口对 {dir}/report/ 下最新版本的报告发起 council 复审（席位按讨论组固定清单，不传 --persona 或 --members）。在复审任务中要求各席以实际内联送审文件的“路径:行号”（如 {dir}/sota/r{n}-body.md:行号）标注问题位置，送审文件中保留对应原稿章节定位，格式按下文“引用格式”：插件会把篇幅较长、却没有可在项目内核实的引用的回答判为盲席（不计票）。
-- 先完整读取受审报告和 {dir}/sota/research.md，再准备 {dir}/sota/r{n}-body.md（当前正文）、r{n}-evidence.md（关键命题的证据摘要，含原稳定编号、直接 URL、原文位置、核验日期、状态及支持限制）与 r{n}-brief.md（逐项任务书）。去掉重复历史、旧稿和已记录的过程长文，逐节核对确保结论、必要论据、少数意见、未决异议与限制没有遗漏；不能机械截尾或只挑赞成证据。用 --context-file 内联这三份送审文件，各席引用实际收到的文件路径:行号，不得假称读过未内联的全文。完整原稿、核验记录及异议账本仍供宿主与终审读取。检查关键事实及新增事实的来源支持；不能把引用格式正确或多模型赞成等同于事实已核实。发现影响结论的来源缺口，明确要求补研。
+- 经入口对 {dir}/report/ 下最新版本的报告发起 council 复审（席位按讨论组固定清单，不传 --persona 或 --members）。在复审任务中要求各席以实际内联送审文件的“路径:行号”（如 {dir}/sota/r{n}-body.md:行号）标注问题位置，并写明定位精度；送审文件中保留对应原稿章节定位，格式按下文“引用格式”：插件会把篇幅较长、却没有可在项目内核实的引用的回答判为盲席（不计票）。
+- 先完整读取受审报告和 {dir}/sota/research.md，再准备 {dir}/sota/r{n}-body.md（当前正文）、r{n}-evidence.md（关键命题的证据摘要，含原稳定编号、直接 URL、原文位置、核验日期、状态及支持限制）与 r{n}-brief.md（逐项任务书）。从 r{n}-body.md 生成简短的章节起始行索引（如 `grep -n '^#'` 的结果）写入任务书；若只节选原文章节，在节选开头标注对应的原稿起始行，供席位换算。去掉重复历史、旧稿和已记录的过程长文，逐节核对确保结论、必要论据、少数意见、未决异议与限制没有遗漏；不能机械截尾或只挑赞成证据。用 --context-file 内联这三份送审文件，各席引用实际收到的文件路径:行号，不得假称读过未内联的全文。完整原稿、核验记录及异议账本仍供宿主与终审读取。检查关键事实及新增事实的来源支持；不能把引用格式正确或多模型赞成等同于事实已核实。发现影响结论的来源缺口，明确要求补研。
 - 按规约：只有会导致结论错误、主体自相矛盾或无法落地的问题才能投 REVISE，并须给出位置、依据和最小修改建议；其余有依据的不同意见作为少数意见。
 - 把正式产物归档到 {dir}/review-r{n}/，其中 summary.json、verdict.json、responses/、critiques/（互评阶段原文）、revisions/（deep 深度的修订原文，有则保留）与 synthesis.md 必须保留，文件名不改；本轮按意见收集采纳时只有 summary.json、verdict.json 与 responses/。
 - 入口输出“意见收集完成”（verdict.json 的 collected_only=true）表示插件法定人数未满足、停在独立意见阶段：本轮不能判为通过，但不是研讨未完成，不要为凑法定人数重跑。此时 strong_objections 列出的是强席位在独立作答阶段（responses）的异议，同样是本轮的阻塞项，照常写入 blocking，由修订阶段处理，下一轮复审再表决。
@@ -3517,9 +3523,11 @@ COUNCIL_PROMPT = """
 council 发起方式（讨论组规约的无人值守补充）：
 - 席位材料编排：入口命令文本（含任务）和所有 --context-file 的 UTF-8 字节合计不超过 32 KiB（先用 wc -c 核对；建议正文 18 KiB、证据 8 KiB、任务书 2 KiB，剩余留给任务指令）。超限时重新组织精简材料，不能只调高预算、依赖插件摘要或截尾；将逐项任务与引用要求放在任务文本前部。用项目根目录的一条简单入口命令派发。此预算仅用于派发输入，不限制宿主/终审读取完整原稿、来源记录和全部异议，不改变计票或交付门槛。
 - 每次任务明确要求各席：材料已内联，无工具与文件系统可用，不调用 Read/ls/find 等工具、不输出 DSML 工具片段；直接给出实质审查意见、完整送审文件路径:行号及原有 VERDICT。建议意见精炼至约 1500 字，必要异议不得为凑字数省略；互评同样保留必需位置、证据和表决。
+- 交付格式（每次任务写明）：末行单独写 `VERDICT: APPROVE|REVISE|BLOCK`，且为全文最后一个非空行，其后不得再有内容；不要用 Markdown 表格承载实质异议。有异议时只输出逐条实质异议与末行 VERDICT：每条用无序列表 `- ` 开头并紧接完整路径:行号，不要用 `1.`、`1)` 等数字编号，也不要写只含“异议/问题/阻塞项”等关键词的小节标题；省略“已核验通过”清单，避免把通过说明变成终审异议。无异议时简述一项实际核验结果并附真实路径:行号，末行写 `VERDICT: APPROVE`，不要只写裸 `VERDICT: APPROVE`（没有路径证据会被判为未核验）。
 - 只能经讨论组入口 scripts/council-run.sh 发起，不要直接调用 orchestrate.sh council 或 /octo:council（工具会拒绝）。入口拒绝 --dry-run、--output-dir、--simulate、--single-model 与“--选项=值”写法；席位由固定清单决定，入口会拒绝与清单不一致的 --persona、--members。
 - 核对席位：scripts/council-run.sh --check --archive-dir {dir}/runs/{stage}-check-<序号> --goal <目标> --depth standard。
-- 引用格式（每次正式运行的任务中都要写明，避免席位被判盲席后整轮重跑）：插件只把“路径:行号”识别为可核实的引用，路径须相对项目根目录、只含 ASCII 字符、指向存在的文件，行号不超过该文件的行数。要求各席每处引用都写完整相对路径加行号，如 {dir}/sota/{stage}-body.md:12 或 {dir}/sota/{stage}-brief.md:3；不要只写文件名或“:行号”简写，不要用别名、绝对路径（含 /tmp、/data 下的路径）或 Markdown 链接代替。实际任务以本次内联文件为准，不能要求隔离席位另读原稿或凭空给原稿行号。
+- 材料定位（每次正式运行的任务中都要写明）：从实际送审稿生成简短的章节起始行索引（可用 grep -n '^#' 的结果）随任务书内联；连续节选须在材料中标注对应的原稿起始行。不要修改正文，不要给正文加行号前缀。
+- 引用格式（每次正式运行的任务中都要写明，避免席位被判盲席后整轮重跑）：插件只把“路径:行号”识别为可核实的引用，路径须相对项目根目录、只含 ASCII 字符、指向存在的文件，行号不超过该文件的行数。要求各席每处引用都写完整相对路径加行号，如 {dir}/sota/{stage}-body.md:12 或 {dir}/sota/{stage}-brief.md:3；定位只允许三档：① 完整副本按实际送审文件的行号；② 连续节选按材料标注的原稿起始行换算到原稿行号，并引用原稿路径；③ 只能定位到章节时，引用章节起始行索引中真实的章节标题行，并注明“章节级精度”。不得编造精确行号，不得用“行号近似”“按副本行序估算”或只写章节名代替；不要只写文件名或“:行号”简写，不要用别名、绝对路径（含 /tmp、/data 下的路径）或 Markdown 链接代替。实际任务以本次内联文件为准，不能要求隔离席位另读原稿或凭空给原稿行号。
 - 引文核验（每次正式运行的任务中同样写明）：引作来源原文的文字或代码须与所引文件或已提供的差异材料相符；转述、拟议改动须明确标注，不得当作原文引用。插件 11.15.3 会核验具体引文，不实引文、核验失败或超限可能使席位成为盲席、不计有效票。遇到此类失败时查看 summary.json 中对应席位的 contribution.grounding，核对来源和引文后按退出码 4 的规则处理；不要仅因引文核验失败标记 quota_blocked，不要设置 OCTOPUS_COUNCIL_QUOTE_VERIFY=0 或降低通过门槛绕过。
 - 正式运行：scripts/council-run.sh --collect --archive-dir {dir}/runs/{stage}-<序号> "<议题或复审任务>" --goal <目标> --depth standard。--collect 是入口自己的开关（不传给插件），每次正式运行都要带：插件因投票席位的 APPROVE 不足法定人数而停在独立意见阶段时，只要投票席位的独立意见齐全且有效，入口退出 0 并输出“意见收集完成”，而不是判为研讨不完整。引用材料用 --context-file 逐份附上，隔离执行的兼容席位仅能读取提示内联的材料。入口默认 --members 5；归档目录必须不存在，每次运行换新序号。入口命令自动获得最长超时，在前台等它结束。
 - 按入口退出码处理：
@@ -4090,8 +4098,11 @@ class CouncilDispatch:
                 proc = run_agent(["--trusted-council-seat"], timeout=timeout, cwd="/", user=SEAT_USER,
                                  input_text=json.dumps(job, ensure_ascii=False),
                                  cancelled=lambda: self.closed or self.worker.cancel.is_set())
-            except subprocess.TimeoutExpired:
-                self.cli_failure(call_id, sid, phase, subprocess.CompletedProcess([], None, "", ""), None, "timeout")
+            except subprocess.TimeoutExpired as exc:
+                # 尽量保留被终止进程已写出的内容；超时诊断另从代理账本读取已完成/在途请求。
+                stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+                stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
+                self.cli_failure(call_id, sid, phase, subprocess.CompletedProcess([], None, stdout, stderr), None, "timeout", token=token)
             if len(proc.stdout.encode("utf-8")) > READ_LIMIT:
                 self.cli_failure(call_id, sid, phase, proc, None, "stdout_overflow")
             try:
@@ -4150,8 +4161,19 @@ class CouncilDispatch:
             with proxy.lock:
                 proxy.tokens.pop(token, None)
 
-    def cli_failure(self, call_id, seat, phase, proc, result, category=None):
+    def cli_failure(self, call_id, seat, phase, proc, result, category=None, token=None):
         diagnostic = council_cli_diagnostic(proc, result, category)
+        if token is not None:
+            # 只读现有代理账本：请求计数表示代理收到的请求数，不代表已转发或已完成。
+            with self.worker.proxy.lock:
+                call = self.worker.proxy.tokens.get(token)
+                if call is not None:
+                    evidence = list(call["evidence"])
+                    sequences = [item.get("requestSequence") for item in evidence
+                                 if type(item.get("requestSequence")) is int]
+                    diagnostic.update(request_count=len(evidence), message_requests=call["messageRequests"],
+                                      last_request_sequence=max(sequences) if sequences else None,
+                                      pending_messages=call["pendingMessages"])
         folder = STATE_DIR / "council-cli" / self.run_id
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = folder / (call_id + ".json")

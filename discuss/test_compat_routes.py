@@ -531,7 +531,7 @@ class CouncilDispatchResponseTests(unittest.TestCase):
     setUp = LoopbackProxyTests.setUp
     tearDown = LoopbackProxyTests.tearDown
 
-    def run_dispatch(self, responses, *, after_cli=None, cli_result=None, cli_code=0):
+    def run_dispatch(self, responses, *, after_cli=None, cli_result=None, cli_code=0, timeout=None):
         pending = list(responses)
 
         class Upstream(http.server.BaseHTTPRequestHandler):
@@ -578,6 +578,15 @@ class CouncilDispatchResponseTests(unittest.TestCase):
                 except urllib.error.HTTPError as exc:
                     exc.read()
                     exc.close()
+            if timeout is not None:
+                # 等待代理完成入账后再模拟席位进程超时被杀，避免测试与请求处理线程竞争。
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    record = self.proxy.tokens.get(job["token"])
+                    if record and record["pendingMessages"] == 0 and len(record["evidence"]) == len(responses):
+                        break
+                    time.sleep(0.01)
+                raise subprocess.TimeoutExpired(cmd, timeout[0], timeout[1], timeout[2])
             if after_cli:
                 after_cli(w, job["token"])
             return subprocess.CompletedProcess(cmd, cli_code, json.dumps(cli_result if cli_result is not None else
@@ -645,6 +654,30 @@ class CouncilDispatchResponseTests(unittest.TestCase):
         self.assertFalse(self.proxy.tokens)
         self.assertIn("输出预算耗尽", self.control.worker.report.call_args.args[1])
         self.assertTrue(self.control.worker.report.call_args.kwargs["internal"])
+
+    def test_timeout_diagnostic_reports_proxy_request_counts_and_redacts_output(self):
+        with self.assertRaisesRegex(worker.CouncilSeatCLIError,
+                                    "category=timeout.*exit=unknown.*output_tokens=unknown"):
+            self.run_dispatch([(200, "actual-model"), (200, "actual-model")],
+                              timeout=(900, "PRIVATE-STDOUT", "PRIVATE-STDERR"))
+        saved = list((self.state_dir / "council-cli").rglob("*.json"))
+        self.assertEqual(len(saved), 1)
+        text = saved[0].read_text()
+        diagnostic = json.loads(text)
+        self.assertEqual(diagnostic["category"], "timeout")
+        self.assertEqual(diagnostic["exit_code"], "unknown")
+        for key in ("output_tokens", "thinking_tokens", "input_tokens"):
+            self.assertEqual(diagnostic[key], "unknown", key)
+        self.assertEqual(diagnostic["request_count"], 2)
+        self.assertEqual(diagnostic["message_requests"], 2)
+        self.assertEqual(diagnostic["last_request_sequence"], 2)
+        self.assertEqual(diagnostic["pending_messages"], 0)
+        self.assertEqual(diagnostic["stdout_bytes"], len(b"PRIVATE-STDOUT"))
+        self.assertEqual(diagnostic["stderr_bytes"], len(b"PRIVATE-STDERR"))
+        for private in ("PRIVATE-STDOUT", "PRIVATE-STDERR", "test-secret"):
+            self.assertNotIn(private, text)
+        self.assertFalse(self.control.artifacts)
+        self.assertFalse(self.proxy.tokens)
 
     def test_zero_exit_with_error_flag_is_still_rejected(self):
         with self.assertRaisesRegex(worker.CouncilSeatCLIError, "category=cli_error.*exit=0"):
