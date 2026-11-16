@@ -63,6 +63,20 @@ export function discussionModelsBlock(state, csrf) {
   const displayed = state.pending?.config || state.active;
   const isV2 = displayed?.protocol === 2;
 
+  const claudeRoutes = [];
+  if (isV2 && displayed) {
+    for (const role of ROLES_V2) {
+      const binding = getBinding(displayed, role.id);
+      const routeId = binding?.runnerType === 'claude' ? binding.routeId : null;
+      if (routeId && routeId !== 'native' && routeId !== 'route-anthropic-native') {
+        claudeRoutes.push(routeId);
+      }
+    }
+  }
+  const claudeRouteIds = [...new Set(claudeRoutes)];
+  // checkModelConfigV2 要求所有 Claude 执行器席位使用同一路由，正常配置不会混合官方直连与兼容路由。
+  const claudeRouteLabel = state.pending ? '待校验配置路由' : '生效路由';
+
   let diversity = null;
   let diversityErr = null;
   if (isV2) {
@@ -215,6 +229,12 @@ export function discussionModelsBlock(state, csrf) {
     ${state.inventory?.at ? html`<dl>${Object.entries(isV2 ? RUNNER_LABELS : providersV1).map(([id, label]) => {
       const p = state.inventory.providers?.[id];
       const missing = id === 'agy' && p ? 'CLI 不提供' : '未获取';
+      if (id === 'claude' && claudeRouteIds.length > 0) {
+        return html`<div><dt>${label}</dt><dd>账号：不适用（兼容路由）；认证：兼容路由凭据；套餐/计费：由路由提供方计费，后台不采集；${claudeRouteLabel}：${claudeRouteIds.join('、')}（${claudeRoutes.length} 个角色）${state.pending ? '（尚未生效；实际生效版本见上方）' : ''}
+          <span class="sub">官方 Claude 账号与套餐不适用于兼容路由；路由账号与余额请以提供方控制台为准，本页不推测。</span>
+          ${p?.stale ? html`<span class="sub">刷新失败或信息未知；最近成功采集：${p.at ? dateTime(p.at) : '无记录'}</span>` : ''}
+        </dd></div>`;
+      }
       return html`<div><dt>${label}</dt><dd>账号：${p?.account || missing}；认证：${p?.auth || (id === 'agy' && p ? 'CLI 未报告认证方式' : '未知')}；套餐/计费：${p?.plan || missing}${p?.project ? `；Cloud 项目：${p.project}` : ''}${p?.location ? `；区域：${p.location}` : ''}
         ${p?.stale ? html`<span class="sub">刷新失败或信息未知；所示为过期参考信息，不作为本次校验依据。最近成功采集：${p.at ? dateTime(p.at) : '无记录'}</span>` : ''}</dd></div>`;
     })}</dl>` : ''}
