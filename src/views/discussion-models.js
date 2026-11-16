@@ -74,11 +74,7 @@ export function discussionModelsBlock(state, csrf) {
     }
   }
   const claudeRouteIds = [...new Set(claudeRoutes)];
-  const claudeHasNativeRole = claudeRouteIds.length > 0 && ROLES_V2.some((role) => {
-    const binding = getBinding(displayed, role.id);
-    return binding?.runnerType === 'claude'
-      && (!binding.routeId || binding.routeId === 'native' || binding.routeId === 'route-anthropic-native');
-  });
+  // checkModelConfigV2 要求所有 Claude 执行器席位使用同一路由，正常配置不会混合官方直连与兼容路由。
 
   let diversity = null;
   let diversityErr = null;
@@ -234,7 +230,6 @@ export function discussionModelsBlock(state, csrf) {
       const missing = id === 'agy' && p ? 'CLI 不提供' : '未获取';
       if (id === 'claude' && claudeRouteIds.length > 0) {
         return html`<div><dt>${label}</dt><dd>账号：不适用（兼容路由）；认证：兼容路由凭据；套餐/计费：由路由提供方计费，后台不采集；生效路由：${claudeRouteIds.join('、')}（${claudeRoutes.length} 个角色）
-          ${claudeHasNativeRole ? '；部分角色仍使用官方直连，需官方 Claude 登录' : ''}
           <span class="sub">官方 Claude 账号与套餐不适用于兼容路由；路由账号与余额请以提供方控制台为准，本页不推测。</span>
           ${p?.stale ? html`<span class="sub">刷新失败或信息未知；最近成功采集：${p.at ? dateTime(p.at) : '无记录'}</span>` : ''}
         </dd></div>`;

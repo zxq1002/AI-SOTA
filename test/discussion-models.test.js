@@ -343,15 +343,13 @@ test('兼容路由下的 Claude 账号区块显示路由信息，不再显示 no
     capable: true,
   });
 
+  // 有效配置要求所有 Claude 执行器席位使用同一路由（checkModelConfigV2），不存在混合显示。
   const allCompat = String(discussionModelsBlock(state(active('route-opencode-compat', 'route-opencode-compat')), 'csrf'));
   assert.match(allCompat, /账号：不适用（兼容路由）/);
   assert.match(allCompat, /认证：兼容路由凭据/);
   assert.match(allCompat, /套餐\/计费：由路由提供方计费，后台不采集/);
   assert.match(allCompat, /生效路由：route-opencode-compat（2 个角色）/);
   assert.doesNotMatch(allCompat, /认证：none/);
-
-  const mixed = String(discussionModelsBlock(state(active('native', 'route-opencode-compat')), 'csrf'));
-  assert.match(mixed, /部分角色仍使用官方直连，需官方 Claude 登录/);
 
   const native = String(discussionModelsBlock(state(active('native', 'native')), 'csrf'));
   assert.match(native, /<dt>Claude Code<\/dt><dd>账号：未获取；认证：none；套餐\/计费：未获取/);
