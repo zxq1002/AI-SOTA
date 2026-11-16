@@ -1,6 +1,6 @@
 # 本地开发
 
-> 版本 v1.37.2 · 更新日期 2026-11-16 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.37.3 · 更新日期 2026-11-16 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
 
