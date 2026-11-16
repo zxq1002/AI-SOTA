@@ -222,10 +222,38 @@ else
 fi
 
 # 登录状态
+compat_routes=""
+if [ -f /etc/ai-sota-routes.json ]; then
+  if ! compat_routes=$(python3 -c '
+# COMPAT_ROUTES_PY_BEGIN
+import json, sys
+try:
+    routes = json.load(open(sys.argv[1])).get("routes", [])
+except Exception:
+    raise SystemExit(1)
+ids = set()
+for r in routes:
+    if not isinstance(r, dict):
+        continue
+    rid = r.get("id")
+    if not isinstance(rid, str):
+        continue
+    rid = rid.strip()
+    if rid and rid not in ("native", "route-anthropic-native"):
+        ids.add(rid)
+print(" ".join(sorted(ids)))
+# COMPAT_ROUTES_PY_END
+' /etc/ai-sota-routes.json 2>/dev/null); then
+    warn "无法读取兼容路由登记；按官方登录检查处理"
+    compat_routes=""
+  fi
+fi
 need=()
 if command -v claude >/dev/null 2>&1; then
   if claude auth status --json 2>/dev/null | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("loggedIn") else 1)' 2>/dev/null; then
     echo "  ✓ Claude Code 已登录"
+  elif [ -n "$compat_routes" ]; then
+    echo "  ✓ Claude Code 未使用官方登录；已登记兼容路由：${compat_routes}（执行器按冻结模型配置校验路由凭据，官方直连才要求登录）"
   else need+=("claude"); fi
 else need+=("claude"); fi
 if command -v codex >/dev/null 2>&1 && codex login status >/dev/null 2>&1; then echo "  ✓ Codex 已登录"; else need+=("codex"); fi

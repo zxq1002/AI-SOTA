@@ -1,6 +1,6 @@
 # 讨论组模型设置
 
-> 版本 v1.37.0 · 更新日期 2026-11-16 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.37.1 · 更新日期 2026-11-16 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本功能按模型配置方案 v1.2 及七角色解耦方案（Protocol v2）实施。入口：后台「设置 → 讨论组模型」。支持阶段宿主（`host`）、五个 Council 席位（主主持、质疑、顾问、核验、第二主持）与独立 Codex 终审（`final-review`）独立配置执行器（`claude`、`codex`、`agy`、`opencode`）、模型 ID 与思考强度，并支持已登记的 Claude 兼容路由（默认路由定义见 `discuss/claude-routes.default.json`，服务器权威路由表 `/etc/ai-sota-routes.json` 权限 `0644`、长期密钥 `/etc/ai-sota-routes.secrets.json` 权限 `0600`）。persona、职责和通过门槛固定。
 
@@ -50,7 +50,7 @@ Claude 兼容席位（`runnerType=claude` + 已登记兼容路由）由 worker �
 
 ## 账号、认证及 GCP
 
-账号信息通过隔离启动器以模型用户读取，站点只保存白名单字段，凭据不进入心跳、校验结果或审计。Codex 使用 account/read 与 model/list；Claude 使用初始化元数据与 auth status；Antigravity 使用 agy models；该 CLI 没有账号或登录状态查询命令，后台把账号与套餐显示为“CLI 不提供”，只有服务器以 Google Cloud ADC 认证时才显示认证方式、计费方式与 Cloud 项目。OpenCode 使用 `opencode auth list --format json` 读取已配置集成与凭据方式（不读取凭据内容）：账号显示集成名称，认证显示 API Key/OAuth/环境变量；存在 OpenCode Go 集成时套餐显示订阅（等级 Go/Plus/Teams 由 CLI 未提供），存在 OpenCode Console 集成时显示按量计费；无连接时显示“未登录或未配置”。宿主未固定模型或未报告强度时同样显示未知，不根据模型名称推断套餐。
+账号信息通过隔离启动器以模型用户读取，站点只保存白名单字段，凭据不进入心跳、校验结果或审计。Codex 使用 account/read 与 model/list；Claude 使用初始化元数据与 auth status（使用兼容路由时官方登录状态不适用，执行器按冻结配置校验路由凭据）；Antigravity 使用 `agy models`，实机 `agy 1.5.9` 没有账号、认证或计费查询子命令，后台把账号与套餐显示为“CLI 不提供”，只有服务器以 Google Cloud ADC 认证时才显示认证方式、计费方式、Cloud 项目与区域。兼容路由的账号与计费不在提供方账号区块推测，逐角色路由与上游模型见上方配置。OpenCode 使用 `opencode auth list --format json` 读取已配置集成与凭据方式（不读取凭据内容）：账号显示集成名称，认证显示 API Key/OAuth/环境变量；存在 OpenCode Go 集成时套餐显示订阅（等级 Go/Plus/Teams 由 CLI 未提供），存在 OpenCode Console 集成时显示按量计费；无连接时显示“未登录或未配置”。宿主未固定模型或未报告强度时同样显示未知，不根据模型名称推断套餐。
 
 「刷新目录与账号信息」在执行器空闲时采集（议题讨论中会等到讨论结束），时间戳标明数据新旧；页面不会自动更新，需重新载入查看结果。已知账号、套餐、项目或认证方式明确变化时，暂停领取议题并要求重新保存校验；仅查询失败或字段未返回不冒称账号已变化。查询超时、异常或某家返回未知时，保留上次成功采集的账号与目录，标记过期并显示最近成功时间；旧目录仅供参考，不能参与本次可用性或身份变化判断。其他提供方成功采集的数据独立更新，校验任务整体失败时不会激活候选配置。不能识别的身份变化需管理员主动重新校验；不要在议题执行途中切换服务器登录。
 
