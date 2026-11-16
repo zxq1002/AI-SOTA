@@ -642,6 +642,9 @@ class RecordedContract(unittest.TestCase):
                 self.assertIn("scripts/council-run.sh --collect --archive-dir", prompt)
                 self.assertIn("collected_only", prompt)
         self.assertIn("debates/001-sota-x/sota/r1-brief.md:行号", prompts["r1"])
+        # 职责与清单以调度器注入的冻结快照为准，避免把讨论组默认清单误当权威来源
+        self.assertIn("固定职责与席位清单以调度器注入的 COUNCIL_INPUT_SEATS_CONFIG 议题冻结快照为准", prompts["r1"])
+        self.assertNotIn("固定职责与默认清单来自 .claude/council-seats.json", prompts["r1"])
         for stage in ("r2", "r3", "r4"):
             self.assertIn(f"debates/001-sota-x/sota/{stage}-body.md:行号", prompts[stage])
         # 插件引用校验只认相对项目根目录的 ASCII 路径：各轮任务写明引用格式
