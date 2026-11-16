@@ -541,7 +541,7 @@ setup_discuss() {
   local need
   need=$(printf '%s\n' "$out" | sed -n 's/^NEED_LOGIN //p')
   if [ -n "$need" ]; then
-    warn "以下 CLI 尚未登录：${need}。执行器在 Claude Code 登录前不会领取议题。请登录服务器后执行："
+    warn "以下 CLI 尚未登录：${need}。执行器在所需 CLI 就绪前不会领取议题。请登录服务器后执行："
     printf '      ssh %s\n      sudo -iu %s\n' "$DEPLOY_HOST" "$DISCUSS_USER"
     case " $need " in *" claude "*) printf '      claude                     # 按提示 /login；无浏览器时复制链接到本机浏览器授权，再粘贴授权码\n' ;; esac
     case " $need " in *" codex "*) printf '      codex login --device-auth  # 设备码登录\n' ;; esac
