@@ -328,6 +328,35 @@ test('模型设置按钮同排，刷新排队时提示重新载入；未采集�
   } finally { db.close(); }
 });
 
+test('兼容路由下的 Claude 账号区块显示路由信息，不再显示 none/未获取', () => {
+  const binding = (routeId) => ({ runnerType: 'claude', modelId: 'deepseek-v4.1-flash', effort: 'high', routeId, routeRevision: '2' });
+  const active = (hostRoute, verifierRoute) => ({
+    protocol: 2, configId: 'v2-compat',
+    host: { bindingRef: 'binding-host' },
+    council: { seats: [{ id: 'verifier', bindingRef: 'binding-verifier' }] },
+    bindings: { 'binding-host': binding(hostRoute), 'binding-verifier': binding(verifierRoute) },
+  });
+  const state = (config) => ({
+    active: config,
+    registeredRoutes: [{ id: 'route-opencode-compat', name: 'OpenCode Go' }],
+    inventory: { at: '2026-11-16T00:00:00Z', providers: { claude: { status: 'unauthenticated', auth: 'none', models: [] } } },
+    capable: true,
+  });
+
+  const allCompat = String(discussionModelsBlock(state(active('route-opencode-compat', 'route-opencode-compat')), 'csrf'));
+  assert.match(allCompat, /账号：不适用（兼容路由）/);
+  assert.match(allCompat, /认证：兼容路由凭据/);
+  assert.match(allCompat, /套餐\/计费：由路由提供方计费，后台不采集/);
+  assert.match(allCompat, /生效路由：route-opencode-compat（2 个角色）/);
+  assert.doesNotMatch(allCompat, /认证：none/);
+
+  const mixed = String(discussionModelsBlock(state(active('native', 'route-opencode-compat')), 'csrf'));
+  assert.match(mixed, /部分角色仍使用官方直连，需官方 Claude 登录/);
+
+  const native = String(discussionModelsBlock(state(active('native', 'native')), 'csrf'));
+  assert.match(native, /<dt>Claude Code<\/dt><dd>账号：未获取；认证：none；套餐\/计费：未获取/);
+});
+
 test('恢复默认与整张表单一起提交时忽略表单中的模型值', () => {
   const { db, models, online } = fixture();
   try {
