@@ -411,7 +411,7 @@ r3-2 也补了“按内联副本行序估算，勿编造”，两轮都通过。
   - `debates/014-sota-BgqQgyyp1TcI/sota/r3-body.md:120-128` 【问题/阻塞项】严重级别：高 | 原文摘录："..." | 最小修改：...
   ```
   该格式命中现有 `loc_re`，能填充 `targetLocation`/`lineAnchor`；不需要改 `council-result.py`。
-- **有异议时**：只输出“逐条实质异议 + 末行 `VERDICT`”，**省略“已核验通过”清单/小节**。锁定判定器实测：在“已核验通过”里用带路径的列表会产生一条普通异议；改成自由段落仍会额外生成 `residual` 兜底项。首版不写该小节，避免把通过说明变成终审异议。
+- **有异议时**：只输出“逐条实质异议 + 末行 `VERDICT`”，**省略“已核验通过”清单/小节**。锁定判定器实测：在“已核验通过”里用带路径的列表会产生一条普通异议；改成自由段落仍会额外生成 `residual` 兜底项。逐条异议须用无序列表 `- ` 开头；锁定 `loc_re` 不接受 `1.`/`1)` 编号，编号行会被并入上一条或退化为 full-text，只含“异议/问题/阻塞项”的小节标题也会单独生成一条异议。首版不写该通过小节，避免把通过说明变成终审异议。
 - 无异议/APPROVE 时：**不要只写裸 `VERDICT: APPROVE`**。应简述一项实际核验结果并附真实 `path:line`，末行写 `VERDICT: APPROVE`；这与现有任务“实质意见 + 送审文件定位”的要求一致。固定版本 11.23.0 的判定中，裸 APPROVE 会给 `valid-unverified`；带有效 `path:line` 才是 `valid-grounded`。该赞成依据不会派生成普通异议（判定器只对 `OBJECTIONS` 派生），不会增加终审对账项。
 - 不要用 Markdown 表格承载实质异议，表格行不匹配 `heading_re`/`loc_re`，会退化为 full-text 兜底。
 - 约 1500 字仅作提示；**实质异议全部保留**，不因字数提示删减。
@@ -517,6 +517,7 @@ r3-2 也补了“按内联副本行序估算，勿编造”，两轮都通过。
    - `discuss/council-seats.default.json` 的核验席 responsibility 包含“完整副本按实际文件 / 连续节选按原稿起始行 / 章节级引用真实标题行并标注精度”；
    - `COUNCIL_PROMPT` 包含同一三档规则，不含“行号近似”表述；
    - review 提示要求核验席：有异议时只输出“逐条实质异议 + 末行 VERDICT”，不写“已核验通过”小节；1500 字仅作提示；
+   - 锁定 `council-result.py` 能逐条提取提示词示例中的无序列表 `- ` 异议，不触发兜底；
    - `dispatch()` 的超时诊断能读取 `request_count`/`message_requests`/`last_request_sequence`/`pending_messages`，未取得字段标 `unknown`；
    - 不修改 `validate_council_evidence()`、代理 200/502 判定或 `BrokenPipe` 行为。
 2. 讨论组仓库单测（仅当同步独立手动入口时）：

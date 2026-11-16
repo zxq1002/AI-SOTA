@@ -18,6 +18,7 @@ docs/codex-review-contract-v1.0.md）。分两部分校验：
 """
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -662,6 +663,9 @@ class RecordedContract(unittest.TestCase):
                 self.assertIn("省略“已核验通过”清单", prompt)
                 self.assertIn("不要只写裸 `VERDICT: APPROVE`", prompt)
                 self.assertIn("VERDICT: APPROVE|REVISE|BLOCK", prompt)
+                self.assertIn("每条用无序列表 `- ` 开头并紧接完整路径:行号", prompt)
+                self.assertIn("不要用 `1.`、`1)` 等数字编号", prompt)
+                self.assertIn("不要写只含“异议/问题/阻塞项”等关键词的小节标题", prompt)
         self.assertEqual(worker.council_command('scripts/council-run.sh --collect --archive-dir debates/001-sota-x/runs/r1-1 "议题" --goal advice'), "entry")
 
 
@@ -705,6 +709,21 @@ class LiveDiscussionGroup(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.box.close()
+
+    def test_verifier_delivery_sample_extracts_objections(self):
+        """提示词要求交付的无序列表格式必须能被锁定解析器逐条定位，不触发兜底。"""
+        spec = importlib.util.spec_from_file_location(
+            "locked_council_result", Path(LIVE_DIR) / "scripts" / "lib" / "council-result.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        body = "debates/001-sota-x/sota/r3-body.md"
+        text = (f"- `{body}:120-128` 【问题/阻塞项】严重级别：高 | 原文摘录：\"原文 A\" | 最小修改：补充来源\n"
+                f"- `{body}:200-210` 【异议】严重级别：中 | 原文摘录：\"原文 B\" | 最小修改：修正结论\n\n"
+                "VERDICT: REVISE\n")
+        items = module.extract_objections_from_text(
+            text, Path("/tmp") / body, "verifier", "cross-critique", "topic-1", "r3", "REVISE")
+        self.assertEqual([(item["targetLocation"], item["lineAnchor"], item["isFallback"]) for item in items],
+                         [(f"{body}:120-128", "120-128", False), (f"{body}:200-210", "200-210", False)])
 
     def test_preflight_outcomes_match_the_contract(self):
         for name, (_, _, expected) in SCENARIOS.items():
