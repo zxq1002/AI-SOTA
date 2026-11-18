@@ -3,7 +3,7 @@
 # 不保留调度器环境；模型会话及其后代不得通过 setuid 程序提权。
 # 用法：agent-launch.sh [--cgroup <名称>] <命令> [参数...]
 set -euo pipefail
-unset DISCUSS_WORKER_TOKEN SOTA_API WORKER_ENV_FILE
+unset DISCUSS_WORKER_TOKEN SOTA_API WORKER_ENV_FILE EXA_API_KEY SOTA_RESEARCH_URL SOTA_RESEARCH_TOKEN_FILE
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
 if [ "${1:-}" = "--cgroup" ]; then
   # 调度器为每次运行分配独立 cgroup，结束时整组回收；若 sudo 的 PAM 会话把进程移出该 cgroup，则拒绝运行
@@ -65,7 +65,7 @@ if [ -f "$AGENT_ENV_FILE" ]; then
       continue
     fi
     case "$key" in
-      DISCUSS_WORKER_TOKEN|SOTA_API|WORKER_ENV_FILE|PATH|HOME|USER|LOGNAME)
+      DISCUSS_WORKER_TOKEN|SOTA_API|WORKER_ENV_FILE|EXA_API_KEY|SOTA_RESEARCH_URL|SOTA_RESEARCH_TOKEN_FILE|PATH|HOME|USER|LOGNAME)
         echo "agent-launch: 忽略受保护的变量 $key" >&2
         continue ;;
     esac
