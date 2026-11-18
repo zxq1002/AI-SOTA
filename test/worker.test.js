@@ -29,7 +29,7 @@ test('部署门槛：指定讨论组目录时必须具备 python3', { skip: !dep
 });
 
 test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装 python3' }, () => {
-  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py', 'discuss/test_final_review.py', 'discuss/test_usage.py', 'discuss/test_preflight_scope.py', 'discuss/test_model_capabilities.py', 'discuss/test_compat_routes.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
+  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss/test_worker.py', 'discuss/test_final_review.py', 'discuss/test_usage.py', 'discuss/test_preflight_scope.py', 'discuss/test_model_capabilities.py', 'discuss/test_compat_routes.py', 'discuss/test_research_exa.py'], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'ut-state') } });
   assert.equal(r.status, 0, r.stderr);
 });
 
