@@ -83,7 +83,9 @@ flowchart LR
 
 抓取文本保存为 `sota/sources/<SHA-256>.md`，包含请求 URL、来源 URL、抓取时间和文本范围，摘要覆盖整个文件。它是服务返回的网页文本，可能有节选或截断。宿主在既有 `research.md` 和送审证据中记录版本、支持范围及 `sota/sources/<SHA-256>.md:行号`（连续区间可写 `:首行-末行`），审核后复用同版本材料。终审在既有 `sources.md` 中收到引用到的有限片段；摘要不符、路径失效或行号不符时会看到缺口提示。其余快照留在议题归档，发布正文继续使用公开的一手来源链接。
 
-启用时通过 `ai-sota-discuss.service` 的独立 systemd 配置片段引用仅 root 可读的环境文件，例如 `[Service]` 下配置 `EnvironmentFile=/etc/ai-sota-discuss-research.env`（文件权限 `0600`，内含 `EXA_API_KEY`）。密钥由调度器读取，不放入模型用户可读的 `/etc/ai-sota-discuss-agent.env`。仅 r1 宿主获得短效访问，席位派发不会继承，阶段退出即失效。上线前用公开测试议题核对生产出站、Exa 额度、快照引用和终审材料的完整读取。
+启用时通过 `ai-sota-discuss.service` 的独立 systemd 配置片段引用仅 root 可读的环境文件，例如 `[Service]` 下配置 `EnvironmentFile=/etc/ai-sota-discuss-research.env`（文件权限 `0600`，内含 `EXA_API_KEY`）。密钥由调度器读取，不放入模型用户可读的 `/etc/ai-sota-discuss-agent.env`。新增或修改配置后，在无在途议题时运行 `sudo systemctl daemon-reload` 和 `sudo systemctl restart ai-sota-discuss` 使其生效。
+
+仅 r1 宿主获发短效访问，阶段退出即失效。Bash 命令默认清除检索环境，仅规范的单条检索命令保留；兼容席位仍使用独立用户，原生席位与宿主同用户运行，环境清理用于防止默认继承。上线前用公开测试议题核对生产出站、Exa 额度、快照引用和终审材料的完整读取。
 
 - **兼容议题断点续做（worker v1.7.4）**：已采纳的 Council 判定以议题整数 ID、公开 ID、冻结配置摘要及阶段结果摘要绑定，原子保存于调度器私有状态目录的 `council-checkpoints/`。重新领取时恢复已采纳轮次的判定、法定人数和原有异议，保留私有失效记录中的实际断点，不复用旧租约或调用凭据。旧版无断点记录时，只对私有进度确认已完成的轮次，使用冻结计划、原始席位产物及私有请求账本离线重核；异议逐项内容相同时保留原 ID。缺证或摘要变化时仅从最早无法核验的轮次重做。实际调用宿主执行的轮次必须建立新归档、获得当前控制会话的可信判定，不能仅补写旧结果为 done；原生模式的续做规则不变。
 

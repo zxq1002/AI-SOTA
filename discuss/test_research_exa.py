@@ -34,9 +34,10 @@ class ExaResearch(unittest.TestCase):
     def test_r1_host_uses_real_local_entry_and_revokes_it_before_r2(self):
         host = self.home / "fake-claude"
         host.write_text(f"""#!{sys.executable}
-import json, os, subprocess, sys
+import json, os, shlex, subprocess, sys
 from pathlib import Path
-settings = json.loads(sys.argv[sys.argv.index('--settings') + 1])['env']
+config = json.loads(sys.argv[sys.argv.index('--settings') + 1])
+settings = config['env']
 assert 'EXA_API_KEY' not in os.environ and 'EXA_API_KEY' not in settings
 env = dict(os.environ, **settings)
 evidence = {{}}
@@ -45,8 +46,13 @@ if 'SOTA_RESEARCH_TOKEN_FILE' in settings:
     key_file = Path(settings['SOTA_RESEARCH_TOKEN_FILE'])
     evidence.update(token=key_file.read_text().strip(), key_file=str(key_file))
     def call(action, value):
-        return json.loads(subprocess.check_output(
-            [sys.executable, {str(Path(worker.__file__))!r}, '--research', action, value], env=env))
+        entry = shlex.join([sys.executable, {str(Path(worker.__file__).resolve())!r}, '--research', action])
+        command = entry + " '" + value + "'"
+        payload = {{'tool_name': 'Bash', 'tool_input': {{'command': command}}}}
+        hook = config['hooks']['PreToolUse'][0]['hooks'][0]['command']
+        response = json.loads(subprocess.check_output(shlex.split(hook), input=json.dumps(payload), text=True, env=env))
+        wrapped = response['hookSpecificOutput']['updatedInput']['command']
+        return json.loads(subprocess.check_output(['bash', '-c', wrapped], env=env))
     results = call('search', 'public release announcement')
     snapshot = call('fetch', results['results'][0]['url'])
     assert call('fetch', results['results'][0]['url'] + '#feature') == snapshot
@@ -96,23 +102,47 @@ print(json.dumps({{'type': 'result', 'is_error': False}}))
         entry.parent.mkdir()
         entry.write_text("#!/bin/bash\ntest -z \"$SOTA_RESEARCH_URL$SOTA_RESEARCH_TOKEN_FILE\"\n")
         entry.chmod(0o700)
-        with patch.dict(os.environ, {"SOTA_RESEARCH_TOKEN_FILE": "/tmp/test-token", "SOTA_RESEARCH_URL": "http://127.0.0.1:8000"}):
-            for command in ("scripts/council-run.sh task", "cd . && scripts/council-run.sh task | cat"):
+        seat_command = "scripts/council-run.sh task"
+        marker = "# AI-SOTA non-interactive stdin\n"
+        shell_env = dict(os.environ, SOTA_RESEARCH_TOKEN_FILE="/tmp/test-token", SOTA_RESEARCH_URL="http://127.0.0.1:8000")
+        # 检查 hook 未收到配置、而实际 Bash 进程有环境变量时仍会清理。
+        for command in (seat_command, "cd . && " + seat_command + " | cat",
+                        marker + seat_command, marker + "{\n" + seat_command + "\n} </dev/null"):
+            with self.subTest(command=command), patch.dict(os.environ, {"SOTA_RESEARCH_TOKEN_FILE": "", "SOTA_RESEARCH_URL": ""}):
                 result = worker.guard_bash_input({
                     "tool_name": "Bash", "cwd": str(self.home), "tool_input": {"command": command, "timeout": 120000},
                 })["hookSpecificOutput"]
                 self.assertNotEqual(result.get("permissionDecision"), "deny")
                 subprocess.run(["bash", "-o", "pipefail", "-c", result["updatedInput"]["command"]],
-                               cwd=self.home, check=True, timeout=3)
-            research_command = shlex.join([*worker.research_cli_entry(), "search", "公开发布"])
-            result = worker.guard_bash_input({"tool_name": "Bash", "tool_input": {"command": research_command}})
-            self.assertNotIn("unset SOTA_RESEARCH_URL", result["hookSpecificOutput"]["updatedInput"]["command"])
+                               cwd=self.home, env=shell_env, check=True, timeout=3)
+
+    def test_only_canonical_single_research_command_preserves_access(self):
+        entry = shlex.join(worker.research_cli_entry())
+        # 仅比较处理结果，不执行非规范的 shell 片段。
+        for arg in ('"$RESEARCH_SAMPLE"', '"$(…)"', '"`…`"', "one;two"):
+            with self.subTest(arg=arg):
+                outcome = worker.guard_bash_input({"tool_name": "Bash", "tool_input": {"command": f"{entry} search {arg}"}})
+                self.assertIn("unset SOTA_RESEARCH_URL", outcome["hookSpecificOutput"]["updatedInput"]["command"])
+        command = shlex.join([*worker.research_cli_entry(), "search", "Codex release notes, price $5"])
+        outcome = worker.guard_bash_input({"tool_name": "Bash", "tool_input": {"command": "  " + command}})
+        rendered = outcome["hookSpecificOutput"]["updatedInput"]["command"]
+        self.assertIn("\n" + command + "\n", rendered)
+        self.assertNotIn("unset SOTA_RESEARCH_URL", rendered)
 
     def test_no_key_uses_existing_research_prompt(self):
         prompt = worker.build_prompt(self.wd, "r1")
         self.assertIn("使用 WebSearch", prompt)
         self.assertNotIn("--research search", prompt)
         self.assertNotIn("--research search", worker.build_prompt(self.wd, "final", exa_research=True))
+
+    def test_configured_r1_uses_exa_for_discovery_and_keeps_research_requirements(self):
+        prompt = worker.build_prompt(self.wd, "r1", exa_research=True)
+        self.assertNotIn("使用 WebSearch 查找", prompt)
+        self.assertIn(shlex.join(worker.research_cli_entry()) + " search ", prompt)
+        self.assertIn(shlex.join(worker.research_cli_entry()) + " fetch ", prompt)
+        self.assertIn("不能把搜索摘要", prompt)
+        self.assertIn("核心外部事实无法核实", prompt)
+        self.assertIn("仍可按需使用现有 WebFetch", prompt)
 
     def test_invalid_or_empty_capture_does_not_leave_a_snapshot(self):
         research = worker.ResearchSession(self.wd, "unused", 60)
