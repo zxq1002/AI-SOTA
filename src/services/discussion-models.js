@@ -150,7 +150,9 @@ export function inferOrigin(runnerType, modelId = '', upstreamProviderId = null,
     if (rawUpstream && rawNamespace && rawUpstream !== rawNamespace) {
       return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
     }
-    const effectiveUp = rawUpstream || rawNamespace;
+    const upstream = rawUpstream || rawNamespace;
+    // Go 使用自己的 CLI 命名空间，来源识别沿用官方 OpenCode 网关规则。
+    const effectiveUp = upstream === 'opencode-go' ? 'opencode' : upstream;
 
     // 匹配 OpenCode 官方 Go 模型或指定提供方
     if (effectiveUp === 'anthropic' || effectiveUp === 'opencode') {
@@ -687,7 +689,10 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
   for (const [bKey, bObj] of Object.entries(config.bindings)) {
     const ext = extractBindingFields(bObj, { strict: true, label: bKey });
     bObj.runnerType = ext.runnerType;
-    bObj.modelId = ext.modelId;
+    // 新保存的 Go 配置用目录中的完整 ID，供校验、冻结和派发共用。
+    bObj.modelId = saving && ext.runnerType === 'opencode' && ext.upstreamProviderId === 'opencode-go'
+      ? ext.effectiveDispatchModel
+      : ext.modelId;
     bObj.effort = ext.effort;
     bObj.upstreamProviderId = ext.upstreamProviderId;
     delete bObj.runner;

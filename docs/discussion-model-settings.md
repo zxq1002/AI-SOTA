@@ -1,6 +1,6 @@
 # 讨论组模型设置
 
-> 版本 v1.38.2 · 更新日期 2026-11-19 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.38.3 · 更新日期 2026-11-19 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本功能按模型配置方案 v1.2 及七角色解耦方案（Protocol v2）实施。入口：后台「设置 → 讨论组模型」。支持阶段宿主（`host`）、五个 Council 席位（主主持、质疑、顾问、核验、第二主持）与独立 Codex 终审（`final-review`）独立配置执行器（`claude`、`codex`、`agy`、`opencode`）、模型 ID 与思考强度，并支持已登记的 Claude 兼容路由（默认路由定义见 `discuss/claude-routes.default.json`，服务器权威路由表 `/etc/ai-sota-routes.json` 权限 `0644`、长期密钥 `/etc/ai-sota-routes.secrets.json` 权限 `0600`）。persona、职责和通过门槛固定。
 
@@ -25,6 +25,8 @@ Claude 兼容席位（`runnerType=claude` + 已登记兼容路由）由 worker �
 终审材料 `council.md` 保留综合稿的 Markdown 换行，并附上表决和票源摘要，并随终稿一起核对和记录摘要。终审需核实终稿采纳或调整讨论结论的依据。宿主受信任，原生席位归档、summary 和运行参数仍由宿主提供，投票辅助判断，最终发布由人决定。
 
 当前站点保存候选配置时将字段归一化为 `runnerType`、`modelId` 与 `upstreamProviderId`。worker 对旧冻结席位中的字段别名保留兼容读取。
+
+Council 席位使用原生 OpenCode Go 时，选择 `opencode` 执行器，模型填目录里的完整 ID，例如 `opencode-go/glm-5.3` 或 `opencode-go/deepseek-v4.1-flash`，上游 Provider 留空或填 `opencode-go`。分栏填写短模型 ID 和 `opencode-go` 也会保存为同一个完整模型 ID，供目录核对、短请求校验和正式派发使用。来源仍按真实厂商和模型家族判定，例如 `zhipu:glm`、`deepseek:deepseek`。目录列出模型后仍须通过现有账号和强度校验。
 
 ## 保存与校验
 
