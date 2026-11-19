@@ -306,6 +306,45 @@ test('机密客户端的稳定 refresh token 仍随授权吊销失效', (t) => {
   );
 });
 
+test('升级前机密客户端的历史已消费令牌只拒绝本次刷新，不吊销当前授权', (t) => {
+  const { oauth, db } = fixture(t);
+  const original = authorizedConfidential(oauth);
+  const grantId = original.approved.grantId;
+  const grant = db.get('SELECT * FROM briefing_oauth_grants WHERE grant_id=:id', { id: grantId });
+  const legacyHash = hash(original.tokens.refresh_token);
+  const current = 'bsr_upgraded_current_token';
+  const currentHash = hash(current);
+  // 模拟旧版轮换：历史令牌已消费，当前 refresh 由它签发，父链指向历史令牌。
+  db.run("UPDATE briefing_oauth_tokens SET consumed_at=:time, child_hash=:child WHERE token_hash=:hash", {
+    time: grant.authorized_at,
+    child: currentHash,
+    hash: legacyHash,
+  });
+  db.run(
+    "INSERT INTO briefing_oauth_tokens(token_hash,grant_id,kind,created_at,expires_at,parent_hash,scope) VALUES(:hash,:grant,'refresh',:time,:expires,:parent,:scope)",
+    {
+      hash: currentHash,
+      grant: grantId,
+      time: grant.authorized_at,
+      expires: Math.min(grant.idle_expires_at, grant.absolute_expires_at),
+      parent: legacyHash,
+      scope: grant.scope,
+    }
+  );
+  // 历史令牌只返回 invalid_grant，保留当前授权与当前 refresh。
+  assert.throws(
+    () => oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token), { authorization: basic(original.client) }),
+    error('invalid_grant')
+  );
+  const after = db.get('SELECT revoked_at, revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id', { id: grantId });
+  assert.equal(after.revoked_at, null);
+  assert.equal(after.revoke_reason, null);
+  // 当前令牌仍可稳定刷新，且不吊销。
+  const next = oauth.token(refreshBody(oauth, original.client, current), { authorization: basic(original.client) });
+  assert.equal(next.refresh_token, current);
+  assert.equal(db.get('SELECT revoked_at FROM briefing_oauth_grants WHERE grant_id=:id', { id: grantId }).revoked_at, null);
+});
+
 test('invalid scope and PKCE requests cannot consume the authenticated grant allowance', (t) => {
   const { oauth } = fixture(t);
   const original = authorized(oauth);

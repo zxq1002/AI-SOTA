@@ -740,9 +740,17 @@ export function createBriefingOAuth(
         const grant = row && db.get('SELECT * FROM briefing_oauth_grants WHERE grant_id=:id', { id: row.grant_id });
         if (!row || !grant || grant.client_id !== body.client_id || grant.resource !== resource)
           return { error: 'Invalid refresh token binding' };
+        // 公开客户端（无密钥 + PKCE）轮换并严格检测重放；机密客户端保持同一 refresh token，
+        // 只滑动过期，避免 Google Account Linking 等集群客户端在收到新 token 前复用旧 token 时被误吊销。
+        const rotateRefresh = body.authMethod === 'none';
         if (row.consumed_at !== null) {
-          revokeGrantInternal(grant.grant_id, 'refresh_token_replay');
-          return { error: 'Refresh token already used; authorize again' };
+          if (rotateRefresh) {
+            revokeGrantInternal(grant.grant_id, 'refresh_token_replay');
+            return { error: 'Refresh token already used; authorize again' };
+          }
+          // 升级过渡：旧版轮换为机密客户端留下的历史令牌只拒绝本次请求；
+          // 吊销会误伤已同步到当前令牌的实例，且无法恢复该授权链。
+          return { error: 'Refresh token already used; use the current refresh token' };
         }
         const issuedScope =
           body.scope === undefined
@@ -754,9 +762,6 @@ export function createBriefingOAuth(
         if (row.revoked_at !== null || row.expires_at <= now() || !grant.offline_access || !validGrant(grant))
           return { error: 'Refresh token expired or revoked' };
         const time = now();
-        // 公开客户端（无密钥 + PKCE）保持轮换与严格重放检测；机密客户端保持同一 refresh token，
-        // 只滑动过期，避免 Google Account Linking 等集群客户端在收到新 token 前复用旧 token 时被误吊销。
-        const rotateRefresh = body.authMethod === 'none';
         grant.last_refresh_at = time;
         grant.idle_expires_at = Math.min(time + 30 * DAY, grant.absolute_expires_at);
         db.run('UPDATE briefing_oauth_grants SET last_refresh_at=:time,idle_expires_at=:idle WHERE grant_id=:id', {
