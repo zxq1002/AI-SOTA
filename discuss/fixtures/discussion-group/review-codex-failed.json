@@ -1,5 +1,5 @@
 {
-  "commit": "62d80416be47cc45ee68dfa3ed5f34963b49e31f",
+  "commit": "be2cbb6a68fafe7b340a5c59d238a2bde6e42b9e",
   "exit_code": 6,
   "stderr": "codex-review: v1 model=gpt-6.1-sol effort=high sandbox=read-only\ncodex-review: codex 退出码 7\n",
   "events": "{\"type\": \"thread.started\", \"thread_id\": \"thread-compat\"}\n{\"type\": \"turn.started\"}\n",
