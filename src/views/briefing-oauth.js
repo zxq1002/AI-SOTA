@@ -98,7 +98,7 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
         <details class="fold"><summary>永久删除客户端</summary><form method="post" action="/admin/oauth/clients/${encodeURIComponent(client.client_id)}/delete">${csrfField(csrf)}<p class="hint">删除会吊销授权。客户端可能缓存旧 ID（例如 ChatGPT）；需先开注册窗口，再在相应客户端删除并重建连接器。</p><label class="check"><input type="checkbox" name="confirm" value="delete" required> 确认永久删除</label><div class="form-actions"><button class="btn danger" data-confirm="确认永久删除">删除客户端</button></div></form></details>
       </article>`)}</div>` : html`<p class="oauth-empty">尚无客户端。完成上面的首次连接后，客户端会显示在这里。</p>`}
     </section>
-    <section class="panel"><h2>授权记录</h2><p class="desc">刷新令牌轮换采用严格重放吊销。并发重试或响应丢失可能需要重新授权，请在到期提醒后及时处理。</p>
+    <section class="panel"><h2>授权记录</h2><p class="desc">公开客户端（无密钥，如 ChatGPT）刷新时轮换 refresh token 并严格检测重放；机密客户端（client_secret_basic，如 Google Account Linking、Claude）保持同一 refresh token 并滑动过期，避免集群并发刷新被误判为重放。刷新失败或授权吊销后需要重新授权，请在到期提醒后及时处理。</p>
       ${state.grants.length ? html`${active.length ? html`<div class="oauth-list">${active.map(grantItem)}</div>` : html`<p class="oauth-empty">当前没有有效授权。</p>`}
         ${ended.length ? html`<details class="fold oauth-revoked"><summary>已失效的授权（吊销或过期，${ended.length}）</summary><div class="oauth-list">${ended.map(grantItem)}</div></details>` : ''}` : html`<p class="oauth-empty">尚无授权记录。批准连接器授权后，记录会显示在这里。</p>`}
     </section>`;

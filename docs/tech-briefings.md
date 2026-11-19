@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.38.0 · 更新日期 2026-11-18 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.38.1 · 更新日期 2026-11-19 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。推送来源、系列、归属日、标题、生成／接收／上架时间、正文及新闻引用分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。筛选栏常用条件（关键词、来源、系列）一行排开，日期范围与标签在“更多条件”中，默认折叠、已设置时展开。
 
@@ -91,7 +91,7 @@ MCP 与 HTTP 推送接口拒绝请求（4xx）时，应用日志写入一条 `Br
 
 刷新时可省略 scope 使用原授权范围，也可请求其子集；越界或无效范围返回 invalid_scope，不消费 refresh。缩小后的业务权限持久化在新 access token 上，MCP 准入及最终写入分别按令牌范围校验。缩小不改写原授权，也不撤销旧 access token；新 refresh 保留原始授权范围，后续省略 scope 仍可得到原范围，因此需要持续只读时应申请只读授权。
 
-CIMD 尚未实现；后台没有直接创建预注册 client_id 的入口，但可将 DCR 获得的 ID 手工配置到支持静态 ID 的客户端。浏览器跨域直连（CORS）、HTTP localhost 回调、client_secret_post 及其他客户端认证方法暂不支持。网页端智能体若由云端后端发请求，通常不需要浏览器 CORS；仅浏览器直接请求的客户端暂不能连接。不宣称所有平台连接器均已兼容，也不主动抓取客户端元数据或回调地址。授权码 S256、60 秒、单次且持久化；access 最长一小时，refresh 每次轮换，闲置 30 天、首次授权起绝对 90 天。旧 refresh 重放吊销授权链，可能需要重新授权；不会无限复用旧 token 来掩盖故障。
+CIMD 尚未实现；后台没有直接创建预注册 client_id 的入口，但可将 DCR 获得的 ID 手工配置到支持静态 ID 的客户端。浏览器跨域直连（CORS）、HTTP localhost 回调、client_secret_post 及其他客户端认证方法暂不支持。网页端智能体若由云端后端发请求，通常不需要浏览器 CORS；仅浏览器直接请求的客户端暂不能连接。不宣称所有平台连接器均已兼容，也不主动抓取客户端元数据或回调地址。授权码 S256、60 秒、单次且持久化；access 最长一小时，闲置 30 天、首次授权起绝对 90 天。公开客户端（`token_endpoint_auth_method=none`，如 ChatGPT）每次刷新轮换 refresh token，旧 refresh 重放即吊销授权链；机密客户端（`client_secret_basic`，如 Google Account Linking、Claude）保持同一 refresh token 并滑动过期，避免 Google 集群在收到新 token 前复用旧 token 时被误判为重放。不会无限复用旧 token 来掩盖故障。
 
 曾授权 client_id 不自动清理。到期／吊销后可沿用原 ID 重新授权；永久删除客户端后，需先开新窗口，再在相应客户端删除并重建连接器。授权链到期前七天／一天的提醒复用后台管理员通知设置；失败在连接页显示并重试。
 

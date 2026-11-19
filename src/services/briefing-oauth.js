@@ -566,6 +566,7 @@ export function createBriefingOAuth(
     grant,
     parentHash = null,
     issuedScope = grant.scope + (grant.offline_access ? ' offline_access' : ''),
+    { rotateRefresh = true } = {},
   ) {
     const time = now();
     const access = random('bsa_');
@@ -591,7 +592,7 @@ export function createBriefingOAuth(
       expires_in: Math.max(0, Math.floor((accessUntil - time) / 1000)),
       scope: issuedScope,
     };
-    if (grant.offline_access) {
+    if (grant.offline_access && rotateRefresh) {
       const refresh = random('bsr_');
       insert(refresh, 'refresh', Math.min(grant.idle_expires_at, grant.absolute_expires_at), grant.scope);
       result.refresh_token = refresh;
@@ -642,7 +643,7 @@ export function createBriefingOAuth(
         (method === 'client_secret_basic' && !equal(row.client_secret_hash, digest(secret)))
       )
         fail('invalid_client', 'Client authentication failed', 401);
-      return { ...body, client_id: id };
+      return { ...body, client_id: id, authMethod: method };
     } catch (error) {
       if (!(error instanceof BriefingOAuthError) && !(error instanceof URIError) && !(error instanceof TypeError))
         throw error;
@@ -753,7 +754,9 @@ export function createBriefingOAuth(
         if (row.revoked_at !== null || row.expires_at <= now() || !grant.offline_access || !validGrant(grant))
           return { error: 'Refresh token expired or revoked' };
         const time = now();
-        db.run('UPDATE briefing_oauth_tokens SET consumed_at=:time WHERE token_hash=:hash', { time, hash });
+        // 公开客户端（无密钥 + PKCE）保持轮换与严格重放检测；机密客户端保持同一 refresh token，
+        // 只滑动过期，避免 Google Account Linking 等集群客户端在收到新 token 前复用旧 token 时被误吊销。
+        const rotateRefresh = body.authMethod === 'none';
         grant.last_refresh_at = time;
         grant.idle_expires_at = Math.min(time + 30 * DAY, grant.absolute_expires_at);
         db.run('UPDATE briefing_oauth_grants SET last_refresh_at=:time,idle_expires_at=:idle WHERE grant_id=:id', {
@@ -761,7 +764,18 @@ export function createBriefingOAuth(
           idle: grant.idle_expires_at,
           id: grant.grant_id,
         });
-        return { value: issue(grant, hash, issuedScope) };
+        const value = issue(grant, hash, issuedScope, { rotateRefresh });
+        if (rotateRefresh) {
+          db.run('UPDATE briefing_oauth_tokens SET consumed_at=:time WHERE token_hash=:hash', { time, hash });
+        } else {
+          db.run('UPDATE briefing_oauth_tokens SET expires_at=:expires WHERE token_hash=:hash', {
+            expires: Math.min(grant.idle_expires_at, grant.absolute_expires_at),
+            hash,
+          });
+          // 兼容只保存响应中 refresh_token 的客户端：保持原值。
+          value.refresh_token = body.refresh_token;
+        }
+        return { value };
       });
     } else fail('unsupported_grant_type', 'Unsupported grant type');
     if (outcome.error) fail('invalid_grant', outcome.error);
