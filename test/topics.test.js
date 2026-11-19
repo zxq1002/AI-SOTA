@@ -225,6 +225,11 @@ test('后台可隐藏前台议题：默认显示，隐藏后列表与匿名详�
   assert.match(mine.body, /背景与问题说明/);
   const asAdmin = await app.inject({ url: `/topics/${pid}`, cookies: admin });
   assert.match(asAdmin.body, /需隐藏议题/);
+  const hiddenAdmin = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+  assert.match(hiddenAdmin.body, /前台已隐藏/);
+  assert.ok(!hiddenAdmin.body.includes('name="visible" value="1" checked'), '隐藏后后台复选框未勾选');
+  const adminList = await app.inject({ url: '/admin/topics', cookies: admin });
+  assert.match(adminList.body, /已隐藏/);
   r = await post(app, `/admin/topics/${id}/visibility`, { _csrf: csrf, visible: '1' }, admin);
   assert.equal(topicRow(db, pid).public_visible, 1);
   list = await app.inject({ url: '/topics' });
