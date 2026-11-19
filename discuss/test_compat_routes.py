@@ -1598,6 +1598,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertTrue(parsed["is_available"])
         self.assertFalse(parsed["limit_reached"])
         self.assertEqual(parsed["max_used_percent"], 60.5)
+        self.assertEqual(parsed["status"], "ok")
         self.assertEqual(parsed["type"], "usage_limits")
 
         # 2. 已达限额
@@ -1607,6 +1608,8 @@ class DeepSeekBalanceTests(unittest.TestCase):
         parsed_limit = worker.parse_opencode_balance(usage_limit_json)
         self.assertFalse(parsed_limit["is_available"])
         self.assertTrue(parsed_limit["limit_reached"])
+        self.assertEqual(parsed_limit["max_used_percent"], 100.0)
+        self.assertEqual(parsed_limit["status"], "blocked")
 
         # 3. 钱包余额结构
         wallet_json = json.dumps({
@@ -1642,6 +1645,9 @@ class DeepSeekBalanceTests(unittest.TestCase):
         parsed_unavail = worker.parse_opencode_balance(unavail_str)
         self.assertIsNotNone(parsed_unavail)
         self.assertFalse(parsed_unavail["is_available"])
+        self.assertFalse(parsed_unavail["limit_reached"])
+        self.assertEqual(parsed_unavail["max_used_percent"], 10.0)
+        self.assertEqual(parsed_unavail["status"], "blocked")
 
         # 7. used_percent 带 % 解析，非法/仅 reset_at 判 None，limit_reached: "false" 不误阻断
         percent_str = json.dumps({
@@ -1653,6 +1659,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
         parsed_pct = worker.parse_opencode_balance(percent_str)
         self.assertIsNotNone(parsed_pct)
         self.assertEqual(parsed_pct["max_used_percent"], 88.0)
+        self.assertEqual(parsed_pct["status"], "ok")
 
         unparseable_str = json.dumps({
             "success": True,
@@ -1661,6 +1668,11 @@ class DeepSeekBalanceTests(unittest.TestCase):
             }
         })
         self.assertIsNone(worker.parse_opencode_balance(unparseable_str))
+        for invalid_percent in ("NaN", "Infinity", -5):
+            invalid_str = json.dumps({
+                "usage": {"rolling": {"status": "ok", "percent": invalid_percent}}
+            })
+            self.assertIsNone(worker.parse_opencode_balance(invalid_str))
 
         reset_only_str = json.dumps({
             "success": True,
@@ -1706,6 +1718,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertTrue(parsed_real["is_available"])
         self.assertFalse(parsed_real["limit_reached"])
         self.assertEqual(parsed_real["max_used_percent"], 18.0)
+        self.assertEqual(parsed_real["status"], "ok")
         self.assertEqual(parsed_real["type"], "usage_limits")
 
         # 9. 官方结构状态异常（非 ok）触发限额阻断
@@ -1722,6 +1735,8 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertIsNotNone(parsed_real_limited)
         self.assertFalse(parsed_real_limited["is_available"])
         self.assertTrue(parsed_real_limited["limit_reached"])
+        self.assertEqual(parsed_real_limited["max_used_percent"], 100.0)
+        self.assertEqual(parsed_real_limited["status"], "blocked")
 
         # 10. 官方结构缺 percent 仅带 status: "limited" 同样准确锁定阻断
         status_only_limited_json = json.dumps({
@@ -1735,8 +1750,33 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertIsNotNone(parsed_status_only_limited)
         self.assertFalse(parsed_status_only_limited["is_available"])
         self.assertTrue(parsed_status_only_limited["limit_reached"])
+        self.assertIsNone(parsed_status_only_limited["max_used_percent"])
+        self.assertEqual(parsed_status_only_limited["status"], "blocked")
 
-        # 11. 空或无效格式
+        # 12. warning / near_limit 只记录告警，不冒充限额
+        for status_value in ("warning", "near_limit"):
+            warning_json = json.dumps({
+                "usage": {"rolling": {"status": status_value, "percent": 85}}
+            })
+            parsed_warning = worker.parse_opencode_balance(warning_json)
+            self.assertIsNotNone(parsed_warning)
+            self.assertTrue(parsed_warning["is_available"])
+            self.assertFalse(parsed_warning["limit_reached"])
+            self.assertEqual(parsed_warning["max_used_percent"], 85.0)
+            self.assertEqual(parsed_warning["status"], "warning")
+
+        # 13. 未知状态保留 unknown，不冒充限额
+        unknown_json = json.dumps({
+            "usage": {"rolling": {"status": "mystery", "percent": 10}}
+        })
+        parsed_unknown = worker.parse_opencode_balance(unknown_json)
+        self.assertIsNotNone(parsed_unknown)
+        self.assertTrue(parsed_unknown["is_available"])
+        self.assertFalse(parsed_unknown["limit_reached"])
+        self.assertEqual(parsed_unknown["max_used_percent"], 10.0)
+        self.assertEqual(parsed_unknown["status"], "unknown")
+
+        # 14. 空或无效格式
         self.assertIsNone(worker.parse_opencode_balance(""))
         self.assertIsNone(worker.parse_opencode_balance("{}"))
 
