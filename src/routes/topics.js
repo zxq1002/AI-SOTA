@@ -323,8 +323,9 @@ export function createTopicRoutes(d) {
       if (!t) return notFound(reply, req);
       if (t.status === 'unverified') return reply.redirect(`${pidPath(t)}/verify`);
       noStore(reply);
-      const position = topics.queuePosition(t);
-      if (!req.admin && !hasGrant(req, t)) return sendHtml(reply, tv.topicAccessPage({ topic: t, position, ...page(req) }));
+      const hidden = t.public_visible === 0;
+      const position = hidden ? 0 : topics.queuePosition(t);
+      if (!req.admin && !hasGrant(req, t)) return sendHtml(reply, tv.topicAccessPage({ topic: t, position, hidden, ...page(req) }));
       return detailPage(req, reply, t, { notice: OK_NOTICE[req.query.ok] || null });
     });
 
@@ -371,8 +372,9 @@ export function createTopicRoutes(d) {
       const t = topics.getByPublicId(req.params.pid);
       if (!t || t.status === 'unverified') return notFound(reply, req);
       noStore(reply);
-      const position = topics.queuePosition(t);
-      const again = (error, status) => sendHtml(reply, tv.topicAccessPage({ topic: withReport(t), position, error, ...page(req) }), status);
+      const hidden = t.public_visible === 0;
+      const position = hidden ? 0 : topics.queuePosition(t);
+      const again = (error, status) => sendHtml(reply, tv.topicAccessPage({ topic: withReport(t), position, hidden, error, ...page(req) }), status);
       if (!sameOrigin(req)) return again('来源校验失败，请刷新页面后重试。', 403);
       const key = `${clientKey(req.ip)}#${t.id}`;
       const tkey = `topic#${t.id}`;
@@ -391,8 +393,9 @@ export function createTopicRoutes(d) {
       const t = topics.getByPublicId(req.params.pid);
       if (!t || t.status === 'unverified') return notFound(reply, req);
       noStore(reply);
-      const position = topics.queuePosition(t);
-      const again = (o, status = 200) => sendHtml(reply, tv.topicAccessPage({ topic: withReport(t), position, ...o, ...page(req) }), status);
+      const hidden = t.public_visible === 0;
+      const position = hidden ? 0 : topics.queuePosition(t);
+      const again = (o, status = 200) => sendHtml(reply, tv.topicAccessPage({ topic: withReport(t), position, hidden, ...o, ...page(req) }), status);
       if (mailUnavailable) return again({ error: mailUnavailable }, 503);
       if (!sameOrigin(req)) return again({ error: '来源校验失败，请刷新页面后重试。' }, 403);
       if (recovering.has(t.public_id)) return again({ error: '访问码邮件正在发送，请稍后再试。' }, 429);
@@ -520,6 +523,13 @@ export function createTopicRoutes(d) {
     admin.post('/admin/topics/:id/cancel', async (req, reply) => {
       const t = topics.cancel(req.params.id, actor(req));
       setFlash(reply, 'ok', '已取消。讨论中的议题会在执行器下次上报进度时停止');
+      return back(reply, `/admin/topics/${t.id}`);
+    });
+
+    admin.post('/admin/topics/:id/visibility', async (req, reply) => {
+      const visible = (req.body || {}).visible === '1';
+      const t = topics.setPublicVisible(req.params.id, visible, actor(req));
+      setFlash(reply, 'ok', visible ? '已恢复前台显示' : '已隐藏：前台列表不再展示，详情仅提交人与管理员可见');
       return back(reply, `/admin/topics/${t.id}`);
     });
 

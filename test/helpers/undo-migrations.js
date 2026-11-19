@@ -1,5 +1,11 @@
-// 迁移测试用：撤销 v23（审议议题关联版本 ID）。
+// 迁移测试用：撤销 v24（前台议题显示开关）。
+export function undoV24(db) {
+  db.exec('ALTER TABLE topics DROP COLUMN public_visible;');
+}
+
+// 迁移测试用：撤销 v23（审议议题关联版本 ID）及之后。
 export function undoV23(db) {
+  undoV24(db);
   db.exec('ALTER TABLE topics DROP COLUMN report_version_id;');
 }
 

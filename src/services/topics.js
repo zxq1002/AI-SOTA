@@ -329,6 +329,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
         t.progress, r.slug AS report_slug, r.status AS report_status, r.visibility AS report_visibility
       FROM topics t LEFT JOIN reports r ON r.id = t.report_id
       WHERE t.kind = 'discussion' AND t.status IN ('queued', 'discussing', 'completed', 'failed')
+        AND t.public_visible = 1
       ORDER BY CASE t.status WHEN 'discussing' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
         CASE WHEN t.status = 'queued' THEN t.queued_at END ASC, COALESCE(t.finished_at, t.updated_at) DESC
       LIMIT 200`);
@@ -897,11 +898,26 @@ export function createTopicStore(db, { audit, discussionModels }) {
     audit(actor, 'settings.topics', '', { open: !!open });
   }
 
+  /** 读者议题是否在前台列表与详情中公开展示；报告再审议只在后台，不能设置。 */
+  function setPublicVisible(id, visible, actor) {
+    return db.tx(() => {
+      const t = get(id);
+      if (!t) throw new UserError('议题不存在', 404);
+      if (t.kind !== 'discussion') throw new UserError('只能设置前台议题的显示状态', 400);
+      const next = visible ? 1 : 0;
+      if (t.public_visible === next) return t;
+      db.run('UPDATE topics SET public_visible=:visible, updated_at=:time WHERE id=:id', { visible: next, time: now(), id: t.id });
+      audit(actor, 'topic.visibility', t.public_id, { visible: !!visible });
+      return get(id);
+    });
+  }
+
   return {
     get, getByPublicId, events, event, create, verifyByCode, verifyByToken, prepareVerifyResend, commitVerifyResend, prepareAccess, commitAccess, checkAccess,
     listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, resubmit, withdraw, revisions, cancel, requeue, resumeGuidance, remove,
     claim, report, complete, fail, linkReport, byReport, purgeUnverified, purgeRejected, createReportReview, latestReviews,
     isOpen, setOpen,
+    setPublicVisible,
     getMaintenanceGate, setMaintenanceGate, isMaintenanceBlocked,
     isValidationTopic, recordValidationTopic,
   };
