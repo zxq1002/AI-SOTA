@@ -372,6 +372,70 @@ class PromptsAndParsing(unittest.TestCase):
         self.assertIn("固定为 false", worker.build_prompt(wd, "rev4"))
         self.assertIn("v1.0", worker.build_prompt(wd, "final"))
 
+    def test_report_type_spec_reaches_all_stage_prompts_and_final_review(self):
+        wd = worker.HOME / "debates" / "007-sota-x"
+        # 缺字段、None 或空串按默认 research；显式非法值明确报错
+        self.assertEqual(worker.resolve_report_type({}), "research")
+        self.assertEqual(worker.resolve_report_type({"reportType": None}), "research")
+        self.assertEqual(worker.resolve_report_type({"reportType": ""}), "research")
+        self.assertEqual(worker.resolve_report_type({"reportType": "strategy"}), "strategy")
+        for bad in ("whitepaper", "RESEARCH", 5, {"research": True}, ["research"]):
+            with self.assertRaises(RuntimeError):
+                worker.resolve_report_type({"reportType": bad})
+        # 全阶段宿主提示均含类型要求、正文重点与阻断口径，并要求写入各席任务书
+        topic = {"reportType": "implementation"}
+        for key, _, _ in worker.STAGES:
+            p = worker.build_prompt(wd, key, topic)
+            self.assertIn("报告类型要求（站点已确认的任务参数）：implementation（实施方案／技术问题）", p, key)
+            self.assertIn("依赖、责任、实施步骤、验收与回退", p, key)
+            self.assertIn("关键步骤无法执行，验收缺失，建设准入或回退条件冲突", p, key)
+            self.assertIn("写入正式任务文本（Task）", p, key)
+        self.assertIn("报告类型要求", worker.build_prompt(wd, worker.RESUME_REVISION, topic))
+        # 旧任务缺字段沿用默认尺度
+        default_p = worker.build_prompt(wd, "draft")
+        self.assertIn("research（技术调研／选型（默认））", default_p)
+        # strategy 的差异化边界说明只出现在 strategy
+        self.assertIn("后续方案验证", worker.build_prompt(wd, "draft", {"reportType": "strategy"}))
+        self.assertNotIn("后续方案验证", default_p)
+        # 非法类型在构建提示时即报错，不会落到提示词
+        with self.assertRaises(RuntimeError):
+            worker.build_prompt(wd, "draft", {"reportType": "oops"})
+        # 终审 request.md 写入类型与判定要点
+        rr = worker.review_request({"reportType": "strategy", "title": "T"}, {"file": "f", "sha256": "x"}, {})
+        self.assertIn("报告类型：strategy（务虚研讨／方向研判）", rr)
+        self.assertIn("推荐方向、排序理由、关键假设、适用边界与下一步验证", rr)
+        self.assertIn("前提变化足以改变推荐", rr)
+        rr2 = worker.review_request({}, None, {})
+        self.assertIn("报告类型：research（技术调研／选型（默认））", rr2)
+        with self.assertRaises(RuntimeError):
+            worker.review_request({"reportType": "oops"}, None, {})
+
+    def test_cross_section_consistency_prompts_for_revise_resume_and_review(self):
+        wd = worker.HOME / "debates" / "007-sota-x"
+        # 常规修订（rev2/rev3/rev4）：跨章节口径核对 + 对照表落盘 cross-check.md
+        for stage in ("rev2", "rev3", "rev4"):
+            p = worker.build_prompt(wd, stage)
+            self.assertIn("跨章节口径核对", p, stage)
+            self.assertIn("sota/cross-check.md", p, stage)
+            self.assertIn("摘要、落地段、实施路线、评级表和降级规则", p, stage)
+            self.assertIn("不能只改一处", p, stage)
+        # 复审（r2/r3/r4）：任务书并入对照表，正文保留可验证争议的完整段落
+        for stage in ("r2", "r3", "r4"):
+            p = worker.build_prompt(wd, stage)
+            self.assertIn("cross-check.md", p, stage)
+            self.assertIn(f"并入 r{stage[1]}-brief.md", p, stage)
+            self.assertIn("优先保留能直接验证争议的完整段落", p, stage)
+        # 续做前修订：自己准备 r4 送审材料，对照表直接进任务书
+        resume = worker.build_prompt(wd, worker.RESUME_REVISION)
+        self.assertIn("跨章节口径核对", resume)
+        self.assertIn("r4-brief.md 放一张精简的跨章节口径对照表", resume)
+        self.assertIn("优先保留能直接验证争议的完整段落", resume)
+        self.assertIn("必须可回查", resume)
+        # 终审任务书：跨章节矛盾属实质异议
+        rr = worker.review_request({"title": "T"}, None, {})
+        self.assertIn("摘要、落地段、实施路线、评级表与降级规则之间相互矛盾时属主体自相矛盾", rr)
+        self.assertIn("须指出位置并投 REVISE", rr)
+
     def test_report_review_keeps_source_history_and_increments_document_version(self):
         wd = worker.HOME / "debates" / "007-sota-x"
         topic = {"kind": "report_review", "review": {"label": "v1.5"}}

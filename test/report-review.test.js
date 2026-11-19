@@ -252,6 +252,31 @@ test('编号重用：旧读者议题终稿不能更新再审议原报告或关�
   }
 });
 
+test('报告再审议的报告类型：按报告关联预选原议题类型，可覆盖，无关联默认 research', async (t) => {
+  const s = await setup(t);
+  const r = s.seed('关联报告');
+  // 无关联的报告：默认 research，表单预选
+  let page = await s.app.inject({ url: `/admin/reports/${r.id}/review`, cookies: s.cookies });
+  assert.match(page.body, /<option value="research" selected>/);
+  // 报告关联的读者议题为 implementation：再审议预选该类型并沿用
+  const created = s.app.topics.create({ title: '实施方案议题', body: '依赖与验收说明', email: 'impl@example.com', reportType: 'implementation' });
+  s.db.run("UPDATE topics SET status = 'pending' WHERE id = :id", { id: created.topic.id });
+  s.app.topics.approve(created.topic.id, 'test');
+  s.app.topics.linkReport(created.topic.id, r.id);
+  page = await s.app.inject({ url: `/admin/reports/${r.id}/review`, cookies: s.cookies });
+  assert.match(page.body, /<option value="implementation" selected>/);
+  const t1 = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000 }, 'test');
+  assert.equal(t1.report_type, 'implementation', '未传时沿用报告关联的原议题类型');
+  s.app.topics.cancel(t1.id, 'test');
+  const t2 = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000, reportType: 'strategy' }, 'test');
+  assert.equal(t2.report_type, 'strategy', '管理员可覆盖');
+  s.app.topics.cancel(t2.id, 'test');
+  // 非法值拒绝且不创建任务
+  const before = s.db.get("SELECT COUNT(*) AS n FROM topics WHERE kind = 'report_review'").n;
+  await s.denied(s.post(`/admin/reports/${r.id}/review`, { version: r.current_version_id, reportBodyMaxWords: 1000, reportType: 'whitepaper' }), /报告类型须为务虚研讨、技术调研或实施方案/);
+  assert.equal(s.db.get("SELECT COUNT(*) AS n FROM topics WHERE kind = 'report_review'").n, before);
+});
+
 test('取消审议只清理同一公开标识的终稿，保留编号重用前的读者终稿', async (t) => {
   const s = await setup(t);
   const r = s.seed();

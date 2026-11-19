@@ -1,5 +1,11 @@
+// 迁移测试用：撤销 v25（报告类型）。
+export function undoV25(db) {
+  db.exec('ALTER TABLE topics DROP COLUMN report_type;');
+}
+
 // 迁移测试用：撤销 v24（前台议题显示开关）。
 export function undoV24(db) {
+  undoV25(db);
   db.exec('ALTER TABLE topics DROP COLUMN public_visible;');
 }
 

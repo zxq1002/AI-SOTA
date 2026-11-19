@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.38.5 |
-| 更新日期 | 2026-11-19 |
+| 版本 | v1.39.0 |
+| 更新日期 | 2026-11-20 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
 
@@ -41,7 +41,7 @@
 | 站点地图 | `/sitemap.xml` 按 Sitemaps 协议实时列出首页、关于、议题列表、有公开报告的分类与分组，以及全部已上架的公开报告（`lastmod` 取当前版本时间）、资讯列表与全部已上架资讯正文；源站随上架、下架更新，沿用 10 分钟缓存；`robots.txt` 以 `Sitemap:` 引用它。绝对地址只取 `PUBLIC_URL`，未配置时不提供 |
 | AI 代理读取 | 首页、分组页、报告页与公开的历史版本支持内容协商：请求头 `Accept: text/markdown`（且不低于 HTML 偏好）时返回 Markdown，报告直接返回原文，首页与分组页返回带链接与摘要的报告目录；浏览器仍得到 HTML，响应带 `Vary: Accept`。公开页面的 `Link` 响应头声明 Markdown 表示、RSS 与 sitemap。访问控制与网页一致：私密报告须解锁，未上架报告不可见 |
 | AI 使用偏好 | `robots.txt` 按 [Content Signals Policy](https://contentsignals.org/) 声明 `search=yes, ai-input=yes, ai-train=no`：允许搜索索引与 AI 实时读取、引用，不允许用于训练或微调模型；政策正文以注释置于文件开头。信号只表达偏好与权利保留，不构成技术限制；取值在 `src/lib/robots.js` 的 `CONTENT_SIGNAL` 中修改 |
-| 议题申请与讨论 | 读者在 `/topics` 提交议题（说明不超过 1000 字符）并留下邮箱；邮件链接或验证码校验后进入审批；管理员通过后排队，由服务器上的讨论执行器按讨论组项目规约逐个讨论（同一时间只讨论一个）；提交人凭固定链接与访问码查看进度与结果；讨论完成后管理员上架，报告才公开。见[议题申请与讨论执行器](docs/discussion-worker.md) |
+| 议题申请与讨论 | 读者在 `/topics` 提交议题（说明不超过 1000 字符）并留下邮箱，提交时选择报告类型（务虚研讨／技术调研（默认）／实施方案，决定审稿与写作口径；被拒重提保留原选择，管理员审批可修正，报告再审议按报告关联预选）；邮件链接或验证码校验后进入审批；管理员通过后排队，由服务器上的讨论执行器按讨论组项目规约逐个讨论（同一时间只讨论一个）；提交人凭固定链接与访问码查看进度与结果；讨论完成后管理员上架，报告才公开。见[议题申请与讨论执行器](docs/discussion-worker.md) |
 
 ## 2. 架构总览
 
@@ -175,7 +175,7 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目与文档使用同一个版本号，当前为 v1.38.5（2026-11-19）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。
+项目与文档使用同一个版本号，当前为 v1.39.0（2026-11-20）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 `docs/` 各文档的版本与更新日期、[CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。
 
 版本号严格遵循 `x.y.z` 三位版本规范：
 - `x`（Major）：重大架构变动（底层协议重构或破坏性升级）；

@@ -1,10 +1,11 @@
 // 后台议题页面：列表（按状态筛选、执行器状态）与详情（审批、取消、重新排队、上架）
 import { html, raw, dateTime } from '../lib/html.js';
 import { adminLayout, csrfField, confirmBtn, postForm } from './admin.js';
-import { TOPIC_STATUS, RESUBMIT_MAX, REJECTED_TTL_DAYS, RESUME_NOTE_MAX, lastInterruption } from '../services/topics.js';
+import { TOPIC_STATUS, RESUBMIT_MAX, REJECTED_TTL_DAYS, RESUME_NOTE_MAX, lastInterruption, reportTypeLabel } from '../services/topics.js';
 import { topicStatus, activityBlock } from './topics.js';
 import { REPORT_BODY_ADMIN_MAX, validReportBodyMaxWords, countReportBodyWords } from '../lib/report-length.js';
 import { reportLengthField } from './report-length.js';
+import { reportTypeField } from './report-type.js';
 
 const BADGE = {
   pending: 'warn', queued: 'ok', discussing: 'ok', completed: 'ok', published: 'ok', failed: 'danger', rejected: 'off', cancelled: 'off', unverified: 'off',
@@ -19,7 +20,7 @@ function parseProgress(t) {
   try { return JSON.parse(t.progress || '{}') || {}; } catch { return {}; }
 }
 
-const EVENT_LABEL = { status: '状态', stage: '阶段', wait: '等待', mail: '邮件', error: '错误', info: '信息' };
+const EVENT_LABEL = { status: '状态', stage: '阶段', wait: '等待', mail: '邮件', error: '错误', info: '信息', notify: '通知' };
 
 const LEVEL_BADGE = ['ok', 'warn', 'danger'];
 
@@ -106,7 +107,7 @@ function workerPanel(w) {
 
 const FILTERS = ['', 'pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled'];
 
-export function reportReviewPage({ report: r, review, worker, csrf, originalBodyWords, ...rest }) {
+export function reportReviewPage({ report: r, review, worker, csrf, originalBodyWords, reportType, ...rest }) {
   const waiting = review && (['queued', 'discussing'].includes(review.status) || (review.status === 'completed' && !review.report_id));
   // 有暂存版本时以暂存版本为输入（上线前再审议），否则为当前版本
   const staged = r.staged_version_id ? { id: r.staged_version_id, seq: r.staged_seq } : null;
@@ -120,6 +121,7 @@ export function reportReviewPage({ report: r, review, worker, csrf, originalBody
         <input type="hidden" name="version" value="${staged ? staged.id : r.current_version_id || ''}">
         <div class="field"><label for="review-body">审议要求（可选）</label><textarea id="review-body" name="body" maxlength="1000" placeholder="例如：核实最新技术进展、补充来源，重点复核成本与落地条件。"></textarea>
           <span class="hint">最多 1000 个字符；留空时全面核实事实、来源与结论。原报告全文会作为本次审议的输入。</span></div>
+        ${reportTypeField({ value: reportType })}
         ${reportLengthField({ value: validReportBodyMaxWords(originalBodyWords) ? originalBodyWords : '', max: REPORT_BODY_ADMIN_MAX, originalWords: originalBodyWords })}
         <div class="form-actions"><button class="btn primary" type="submit">提交讨论组审议</button></div>
       </form>`}
@@ -183,7 +185,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
   const body = html`
   <div class="page-head">
     <div><h1>${t.title}</h1>
-      <p>${badge(t)}${!isReview && t.public_visible === 0 ? html` <span class="badge off">前台已隐藏</span>` : ''} ${position ? `排队第 ${position} 位，` : ''}${isReview ? '后台报告再审议（仅后台可见）' : `提交人 ${t.email}`}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}${t.resubmits ? `，已修改重新提交 ${t.resubmits} 次` : ''}。
+      <p>${badge(t)}${!isReview && t.public_visible === 0 ? html` <span class="badge off">前台已隐藏</span>` : ''} ${position ? `排队第 ${position} 位，` : ''}${isReview ? '后台报告再审议（仅后台可见）' : `提交人 ${t.email}`}，报告类型 ${reportTypeLabel(t)}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}${t.resubmits ? `，已修改重新提交 ${t.resubmits} 次` : ''}。
       ${isReview ? '' : html`<a href="/topics/${encodeURIComponent(t.public_id)}" target="_blank" rel="noopener">前台详情页</a>`}</p></div>
     <div class="actions">
       ${t.status === 'completed' ? (isReview && t.report_id ? html`<a class="btn" href="/admin/reports/${t.report_id}">查看更新版本</a>` : postForm(`/admin/topics/${t.id}/publish`, csrf, html`<button class="btn primary" type="submit">${isReview ? (draft ? '继续审核终稿' : '更新版本（进入审核）') : t.report_id ? (t.report_status === 'published' ? '已上架' : '上架报告') : draft ? '继续审核终稿' : '上架（进入审核）'}</button>`)) : ''}
@@ -230,6 +232,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
       <p class="desc">${t.report_body_max_words != null ? html`报告正文最多 ${t.report_body_max_words} 字（附录不计）。` : '旧任务未设置篇幅限制，不追溯套用新上限。'}${t.result_md ? html`终稿正文实际 ${countReportBodyWords(t.result_md)} 字。` : ''}</p>
       ${t.status === 'pending' ? html`<form method="post" action="/admin/topics/${t.id}/approve">
         ${csrfField(csrf)}
+        ${reportTypeField({ value: t.report_type })}
         ${reportLengthField({ value: t.report_body_max_words, max: REPORT_BODY_ADMIN_MAX, required: t.report_body_max_words != null })}
         ${t.report_body_max_words == null ? html`<p class="hint">留空时沿用旧任务要求，不增加限制。</p>` : ''}
         <button class="btn primary" type="submit">通过审批</button>

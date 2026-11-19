@@ -6,7 +6,7 @@ import { renderMarkdown } from '../lib/markdown.js';
 import * as tv from '../views/topics.js';
 import * as atv from '../views/admin-topics.js';
 import * as mail from '../lib/topic-mail.js';
-import { pendingApprovalPush, topicResultNotice } from '../lib/pushplus.js';
+import { pendingApprovalPush, topicResultNotice, PushPlusError } from '../lib/pushplus.js';
 import { readNotifySettings, saveNotifySettings } from '../lib/admin-notify.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { TOPIC_ITEM_ID_MAX } from '../lib/briefing-items.js';
@@ -88,22 +88,53 @@ export function createTopicRoutes(d) {
 
   // 待审批、讨论完成或中断时通知管理员，复用“设置”页的 PushPlus 与邮件渠道；
   // 失败只记日志与议题内部动态，不影响状态处理。
+  // PushPlus 显式启用三次请求策略：首次立即发出，失败后按 3 秒、9 秒退避重试，受理即停；
+  // 每次通知触发记录一条最终结果（渠道、尝试次数与流水号）。邮件沿用失败记录，成功不新增动态。
+  function pushFailureText(e) {
+    if (!(e instanceof PushPlusError)) return `${e?.message || e}`;
+    const bits = [e.message];
+    if (e.code !== null && e.code !== undefined) bits.push(`业务码 ${e.code}`);
+    else if (e.httpStatus) bits.push(`HTTP ${e.httpStatus}`);
+    if (e.attempts) bits.push(`尝试 ${e.attempts} 次`);
+    const finalState = e.outcome === 'unknown' ? (e.timedOut ? '请求超时，送达未知' : '送达未知') : '发送失败';
+    return `${bits.join('，')}，${finalState}`;
+  }
+
+  function recordPushResult(t, title, receipt, error) {
+    const message = receipt
+      ? `管理员 PushPlus 通知已受理（${title}，${receipt.serial ? `流水号 ${receipt.serial}` : '缺少流水号'}，尝试 ${receipt.attempts} 次）`
+      : `管理员 PushPlus 通知发送失败（${title}）：${pushFailureText(error)}`;
+    try {
+      if (topics.get(t.id)?.public_id === t.public_id) topics.event(t.id, { kind: 'notify', message, internal: true });
+    } catch (recordError) {
+      log.error(recordError, `议题 ${t.public_id} 通知结果记录写入失败`);
+    }
+  }
+
   function notifyAdmin(t, notice = pendingApprovalPush) {
     // 验收仍静默普通通知，但真实失败必须让管理员获知。
     if (t.status !== 'failed' && topics.isValidationTopic(t.id, t.public_id)) return Promise.resolve();
     const s = notifySettings();
     const msg = notice({ topic: t, adminUrl: mailUrl(`/admin/topics/${t.id}`) });
     const jobs = [];
-    if (pusher && s.push.enabled) jobs.push(['PushPlus', () => pusher.send({ ...msg, channel: s.push.channel })]);
+    if (pusher && s.push.enabled) jobs.push(['PushPlus', () => Promise.resolve()
+      .then(() => pusher.send({ ...msg, channel: s.push.channel }, { maxAttempts: 3, backoffMs: [3000, 9000] }))
+      .then((receipt) => recordPushResult(t, msg.title, receipt || { serial: null, attempts: 1 }))
+      .catch((e) => {
+        log.error(e, `议题 ${t.public_id} 管理员PushPlus通知发送失败`);
+        recordPushResult(t, msg.title, null, e);
+      })]);
     if (mailer && s.mail.enabled && s.mail.to) {
       jobs.push(['邮件', () => mailer.send({ to: s.mail.to, subject: `【${config.brandName}】${msg.title}`.slice(0, 160), text: `${msg.content}${mail.sign()}` })]);
     }
     return Promise.all(jobs.map(([name, run]) => Promise.resolve().then(run).catch((e) => {
-      log.error(e, `议题 ${t.public_id} 管理员${name}通知发送失败`);
-      try {
-        if (topics.get(t.id)?.public_id === t.public_id) topics.event(t.id, { kind: 'mail', message: `管理员${name}通知发送失败（${msg.title}）：${e.message}`, internal: true });
-      } catch (recordError) {
-        log.error(recordError, `议题 ${t.public_id} 通知失败记录写入失败`);
+      if (name !== 'PushPlus') {
+        log.error(e, `议题 ${t.public_id} 管理员${name}通知发送失败`);
+        try {
+          if (topics.get(t.id)?.public_id === t.public_id) topics.event(t.id, { kind: 'mail', message: `管理员${name}通知发送失败（${msg.title}）：${e.message}`, internal: true });
+        } catch (recordError) {
+          log.error(recordError, `议题 ${t.public_id} 通知失败记录写入失败`);
+        }
       }
     })));
   }
@@ -186,7 +217,7 @@ export function createTopicRoutes(d) {
       if (unavail) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: unavail, ...page(req) }), 503);
       noStore(reply);
       const b = req.body || {};
-      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), email: String(b.email || '').slice(0, 254), reportBodyMaxWords: b.reportBodyMaxWords };
+      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), email: String(b.email || '').slice(0, 254), reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType };
       const fail = (error, status = 400) => sendHtml(reply, tv.topicNewPage({ values, error, ...page(req) }), status);
       if (!sameOrigin(req)) return fail('来源校验失败，请刷新页面后重试。', 403);
       // 蜜罐字段：正常用户看不到，机器人填写后静默丢弃
@@ -335,7 +366,7 @@ export function createTopicRoutes(d) {
       if (!t || t.status === 'unverified') return notFound(reply, req);
       noStore(reply);
       const b = req.body || {};
-      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), reportBodyMaxWords: b.reportBodyMaxWords };
+      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType };
       const mErr = topics.isMaintenanceBlocked('resubmit', { publicId: t.public_id, topicId: t.id });
       if (mErr) return detailPage(req, reply, t, { error: mErr, values }, 503);
       if (!hasGrant(req, t)) return reply.redirect(pidPath(t), 303);
@@ -440,7 +471,7 @@ export function createTopicRoutes(d) {
       if (!report) return notFound(reply, req);
       const version = store.getVersionById(report.staged_version_id || report.current_version_id);
       return sendHtml(reply, atv.reportReviewPage({ report, review: topics.latestReviews([report.id]).get(report.id),
-        originalBodyWords: countReportBodyWords(version?.content), worker: workerStatus(), ...ctx(req, reply) }));
+        originalBodyWords: countReportBodyWords(version?.content), reportType: topics.byReport(report.id)?.report_type, worker: workerStatus(), ...ctx(req, reply) }));
     });
 
     admin.post('/admin/reports/:id/review', async (req, reply) => {
@@ -448,7 +479,7 @@ export function createTopicRoutes(d) {
       if (mErr) throw new UserError(mErr, 503);
       if (!config.workerToken) throw new UserError('讨论执行器尚未配置，请启用后再提交审议', 409);
       const b = req.body || {};
-      const t = topics.createReportReview({ reportId: req.params.id, versionId: b.version, body: b.body, reportBodyMaxWords: b.reportBodyMaxWords }, actor(req));
+      const t = topics.createReportReview({ reportId: req.params.id, versionId: b.version, body: b.body, reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType }, actor(req));
       setFlash(reply, 'ok', '已提交再次审议；通过后可审核终稿并更新原报告版本');
       return back(reply, `/admin/topics/${t.id}`);
     });
@@ -506,7 +537,7 @@ export function createTopicRoutes(d) {
     admin.post('/admin/topics/:id/approve', async (req, reply) => {
       const mErr = topics.isMaintenanceBlocked('approve', { topicId: Number(req.params.id) });
       if (mErr) throw new UserError(mErr, 503);
-      const t = topics.approve(req.params.id, actor(req), { reportBodyMaxWords: req.body?.reportBodyMaxWords });
+      const t = topics.approve(req.params.id, actor(req), { reportBodyMaxWords: req.body?.reportBodyMaxWords, reportType: req.body?.reportType });
       notify(t, mail.approvedMail({ topic: t, detailUrl: detailUrl(t), position: topics.queuePosition(t) }));
       setFlash(reply, 'ok', `已通过：${t.title}${mailUnavailable ? `；通知未发送：${mailUnavailable}` : ''}`);
       return back(reply, `/admin/topics/${t.id}`);
@@ -608,7 +639,7 @@ export function createTopicRoutes(d) {
       });
 
       const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at,
-        reportBodyMaxWords: t.report_body_max_words,
+        reportBodyMaxWords: t.report_body_max_words, reportType: t.report_type,
         ...(t.kind === 'report_review' ? { kind: t.kind, review: JSON.parse(t.source_snapshot) } : {}),
       });
 

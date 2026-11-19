@@ -42,9 +42,9 @@ async function adminCookie(app) {
 const post = (app, url, data, cookies) => app.inject({ method: 'POST', url, headers: form, cookies, payload: new URLSearchParams(data).toString() });
 const fromMail = (msg, re) => (msg.text.match(re) || [])[1];
 
-// 提交并完成邮箱校验，返回议题公开标识与访问码
-async function submitVerified(app, sent, { title = '如何评估智能体可观测性', email = 'user@example.com' } = {}) {
-  const res = await post(app, '/topics', { title, body: '背景与问题说明', email });
+// 提交并完成邮箱校验，返回议题公开标识与访问码；附加字段（如 reportType）随表单提交
+async function submitVerified(app, sent, { title = '如何评估智能体可观测性', email = 'user@example.com', ...extra } = {}) {
+  const res = await post(app, '/topics', { title, body: '背景与问题说明', email, ...extra });
   assert.equal(res.statusCode, 303);
   const pid = res.headers.location.split('/')[2];
   const msg = sent[sent.length - 1];
@@ -195,6 +195,80 @@ test('后台审批：通过进入队列并发信，拒绝须填原因并邮件�
   assert.match(list.body, /排队第 1 位/);
   // 审计
   assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'topic.reject'"));
+});
+
+test('报告类型：提交默认与校验、重提保留与仅改类型、审批修正、领取透传与页面展示', async () => {
+  const { app, sent, db } = await makeApp();
+  // 未传与留空均默认 research；非法值拒绝
+  const a = await submitVerified(app, sent, { title: '默认类型议题' });
+  assert.equal(topicRow(db, a.pid).report_type, 'research');
+  const bad = await post(app, '/topics', { title: '非法类型', body: '说明', email: 'bad@example.com', reportType: 'whitepaper' });
+  assert.equal(bad.statusCode, 400);
+  assert.match(bad.body, /报告类型须为务虚研讨、技术调研或实施方案/);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM topics WHERE email = 'bad@example.com'").n, 0, '非法类型不落库');
+
+  // 提交 strategy：审批页预填提交值，未传保留原值，审批入队后冻结
+  const sv = await submitVerified(app, sent, { title: '务虚研讨议题', email: 's@example.com', reportType: 'strategy' });
+  const pid = sv.pid;
+  const mineS = { [sv.grant.name]: sv.grant.value };
+  const { cookie, csrf } = await adminCookie(app);
+  const admin = { rs_sess: cookie };
+  const id = topicRow(db, pid).id;
+  let page = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+  assert.match(page.body, /<option value="strategy" selected>/, '审批页预填提交值');
+  assert.match(page.body, /报告类型 务虚研讨／方向研判/);
+  await post(app, `/admin/topics/${id}/approve`, { _csrf: csrf }, admin);
+  assert.equal(topicRow(db, pid).report_type, 'strategy');
+  // 领取契约透传 reportType；旧任务缺列时为 null
+  const claim = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker, payload: {} });
+  assert.equal(claim.statusCode, 200);
+  assert.equal(claim.json().topic.reportType, 'strategy');
+  const info = await app.inject({ url: `/internal/worker/topics/${id}`, headers: worker });
+  assert.equal(info.json().topic.reportType, 'strategy');
+  // 前台详情展示类型
+  const detail = await app.inject({ url: `/topics/${pid}`, cookies: mineS });
+  assert.equal(detail.statusCode, 200);
+  assert.match(detail.body, /报告类型 务虚研讨／方向研判/);
+
+  // 审批修正：管理员显式修改生效，非法值拒绝
+  const b = await submitVerified(app, sent, { title: '修正类型议题', email: 'fix@example.com' });
+  const bid = topicRow(db, b.pid).id;
+  await post(app, `/admin/topics/${bid}/approve`, { _csrf: csrf, reportType: 'implementation' }, admin);
+  assert.equal(topicRow(db, b.pid).report_type, 'implementation');
+  const c = await submitVerified(app, sent, { title: '审批非法类型', email: 'c@example.com' });
+  const cid = topicRow(db, c.pid).id;
+  const denied = await post(app, `/admin/topics/${cid}/approve`, { _csrf: csrf, reportType: 'synthesis' }, admin);
+  assert.equal(denied.statusCode, 303);
+  const flashPage = await app.inject({ url: denied.headers.location, cookies: { rs_sess: cookie, ...Object.fromEntries(denied.cookies.map((x) => [x.name, x.value])) } });
+  assert.match(flashPage.body, /报告类型须为务虚研讨、技术调研或实施方案/);
+  assert.equal(topicRow(db, c.pid).status, 'pending', '非法值不改变状态');
+  assert.equal(topicRow(db, c.pid).report_type, 'research', '非法值不写入');
+
+  // 重提：未传保留原选择；仅修改报告类型也计为有效改动；表单预填原选择
+  await post(app, `/admin/topics/${cid}/reject`, { _csrf: csrf, reason: '请收窄方向', allow_resubmit: '1' }, admin);
+  const accessRes = await post(app, `/topics/${c.pid}/access`, { code: c.access });
+  assert.equal(accessRes.statusCode, 303);
+  const grantCookie = accessRes.cookies.find((x) => x.name.startsWith('rs_t'));
+  const mine = { [grantCookie.name]: grantCookie.value };
+  let r = await post(app, `/topics/${c.pid}/resubmit`, { title: '审批非法类型', body: '背景与问题说明' }, mine);
+  assert.equal(r.statusCode, 400);
+  assert.match(r.body, /标题和说明均未修改/);
+  r = await post(app, `/topics/${c.pid}/resubmit`, { title: '审批非法类型', body: '背景与问题说明', reportType: 'bad-type' }, mine);
+  assert.equal(r.statusCode, 400);
+  assert.match(r.body, /报告类型须为务虚研讨、技术调研或实施方案/);
+  page = await app.inject({ url: `/topics/${c.pid}`, cookies: mine });
+  assert.match(page.body, /<option value="research" selected>/, '重提表单预填原选择');
+  r = await post(app, `/topics/${c.pid}/resubmit`, { title: '审批非法类型', body: '背景与问题说明', reportType: 'implementation' }, mine);
+  assert.equal(r.statusCode, 303, '仅修改报告类型也计为有效改动');
+  assert.equal(topicRow(db, c.pid).report_type, 'implementation');
+  assert.equal(topicRow(db, c.pid).status, 'pending');
+
+  // 旧任务 NULL：页面显示默认尺度
+  db.run(`UPDATE topics SET report_type = NULL WHERE public_id = '${a.pid}'`);
+  const legacy = await app.inject({ url: `/topics/${a.pid}`, cookies: { [a.grant.name]: a.grant.value } });
+  assert.match(legacy.body, /报告类型 技术调研／选型/);
+  const adminLegacy = await app.inject({ url: `/admin/topics/${topicRow(db, a.pid).id}`, cookies: admin });
+  assert.match(adminLegacy.body, /报告类型 技术调研／选型/);
 });
 
 test('后台可隐藏前台议题：默认显示，隐藏后列表与匿名详情不可见，提交人和管理员仍可查看', async () => {
@@ -735,7 +809,7 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '24');
+    assert.equal(db.getMeta('schema_version'), '25');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
     assert.equal(topic.kind, 'discussion');
@@ -962,12 +1036,17 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '24');
+    assert.equal(db.getMeta('schema_version'), '25');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);
     assert.equal(t.verify_sent_at, '2026-10-02');
     assert.equal(t.verify_send_attempted_at, null);
+    // v25：旧议题报告类型保持 NULL；三值约束拒绝白名单外的显式值
+    assert.equal(t.report_type, null);
+    db.run("UPDATE topics SET report_type = 'strategy' WHERE public_id = 'v7'");
+    assert.equal(db.get("SELECT report_type FROM topics WHERE public_id='v7'").report_type, 'strategy');
+    assert.throws(() => db.run("UPDATE topics SET report_type = 'whitepaper' WHERE public_id = 'v7'"), /CHECK constraint failed/);
   } finally { db.close(); }
 });
 

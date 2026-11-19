@@ -1,30 +1,143 @@
 // 管理员通知：PushPlus（https://www.pushplus.plus/doc/guide/api.html），默认走“新消息ClawBot”渠道
+// 发送契约：请求受理（HTTP 成功且业务码 200）即停止并返回结构化回执；未确认受理时拒绝 Promise，
+// 错误携带分类、HTTP 状态、业务码、实际尝试次数与送达结果，供内部动态记录。
+// 重试分类采用白名单：只有明确可短时重试的故障（超时/连接失败、HTTP 429/5xx、业务码 500）按退避重试；
+// PushPlus 官方要求收到业务码 900 后停止继续请求，其余明确拒绝的业务码同样立即停止。
+// 已经超时且始终没有确认受理的请求可能实际已被上游接收，重试可能产生重复提醒，故超时类终态记为「送达未知」。
 export const PUSH_CHANNELS = { cmcc: '新消息ClawBot', wechat: '微信服务号' };
 export const DEFAULT_PUSH_CHANNEL = 'cmcc';
 // 仅接受自有属性：避免 constructor、__proto__ 等继承属性被当作有效渠道
 export const isPushChannel = (c) => typeof c === 'string' && Object.hasOwn(PUSH_CHANNELS, c);
 // 未配置令牌时返回 null，通知功能关闭
 
+// 立即停止的业务码：拒绝的含义明确，重试只会重复打扰
+// 900 账号受限、903 令牌无效、905 未实名、999 服务端校验错误
+export const PUSH_CODE_STOP_ACCOUNT = new Map([
+  [900, '账号受限'], [903, '令牌无效'], [905, '未实名'], [999, '服务端校验错误'],
+]);
+// 302 未登录、401 未授权、403 无权限、600 数据错误、805 应用未审核、888 账户问题
+export const PUSH_CODE_STOP_OTHER = new Map([
+  [302, '登录问题'], [401, '授权问题'], [403, '权限问题'], [600, '数据问题'], [805, '应用未审核'], [888, '账户问题'],
+]);
+// 明确可短时重试的业务码：500 为 PushPlus 系统异常
+const CODE_RETRY = new Set([500]);
+
+/** 发送失败错误：分类与终态供调用方记录；outcome 为 unknown 表示送达未知（请求可能已被上游接收） */
+export class PushPlusError extends Error {
+  constructor(message, { category, httpStatus = null, code = null, attempts = 0, outcome = 'failed' } = {}) {
+    super(message);
+    this.name = 'PushPlusError';
+    this.category = category;
+    this.httpStatus = httpStatus;
+    this.code = code;
+    this.attempts = attempts;
+    this.outcome = outcome;
+  }
+}
+
+// 生产退避等待：不阻止 Node 退出的定时器；测试注入等待函数以断言 3 秒、9 秒等参数
+const unrefWait = (ms) => new Promise((resolve) => {
+  const timer = setTimeout(resolve, ms);
+  timer.unref?.();
+});
+
 /**
  * @param {{ pushplus?: { token: string, channel: string } }} config
- * @returns {{ send(msg: { title: string, content: string, channel?: string }): Promise<void> } | null}
+ * @returns {{ send(msg: { title: string, content: string, channel?: string }, options?: { maxAttempts?: number, backoffMs?: number[], waitImpl?: (ms: number) => Promise<void> }): Promise<{ status: 'accepted', serial: string | null, attempts: number }> } | null}
  */
 export function createPushNotifier(config, fetchImpl = globalThis.fetch) {
   const p = config.pushplus || {};
   if (!p.token) return null;
-  return {
-    async send({ title, content, channel }) {
-      const res = await fetchImpl('https://www.pushplus.plus/send', {
+
+  // 单次请求：受理返回 { serial }；否则抛出带分类的 PushPlusError（retryable 表示可在额度内重试）
+  async function requestOnce(msg) {
+    let res;
+    let data = null;
+    try {
+      res = await fetchImpl('https://www.pushplus.plus/send', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ token: p.token, title: String(title).slice(0, 100), content, template: 'txt', channel: isPushChannel(channel) ? channel : (isPushChannel(p.channel) ? p.channel : DEFAULT_PUSH_CHANNEL) }),
+        body: JSON.stringify({ token: p.token, title: String(msg.title).slice(0, 100), content: msg.content, template: 'txt', channel: isPushChannel(msg.channel) ? msg.channel : (isPushChannel(p.channel) ? p.channel : DEFAULT_PUSH_CHANNEL) }),
         signal: AbortSignal.timeout(10000),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.code !== 200) throw new Error(`PushPlus 返回 ${data.code ?? res.status}：${data.msg || '未知错误'}`);
+      // 每次请求与读取响应共用同一 10 秒时限（AbortSignal 覆盖响应体读取）
+      data = await res.json().catch(() => null);
+    } catch (e) {
+      const timeout = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+      throw new PushPlusError(timeout ? '请求超时' : `连接失败：${e?.message || e}`, {
+        category: timeout ? 'timeout' : 'network', outcome: 'unknown',
+      });
+    }
+    const body = data && typeof data === 'object' ? data : null;
+    const code = body && Number.isFinite(Number(body.code)) ? Number(body.code) : null;
+
+    if (res.ok) {
+      if (code === 200) {
+        // 流水号取响应的 data.data；缺失时为 null，由调用方标记「已受理（缺少流水号）」
+        const raw = body.data?.data;
+        const serial = raw === null || raw === undefined ? null : String(raw).trim() || null;
+        return { serial };
+      }
+      if (code !== null && CODE_RETRY.has(code)) {
+        throw new PushPlusError(`PushPlus 系统异常（业务码 ${code}）`, { category: 'server_busy', httpStatus: res.status, code, outcome: 'unknown' });
+      }
+      if (code !== null && PUSH_CODE_STOP_ACCOUNT.has(code)) {
+        throw new PushPlusError(`PushPlus 拒绝：${PUSH_CODE_STOP_ACCOUNT.get(code)}（业务码 ${code}）`, { category: 'rejected', httpStatus: res.status, code, outcome: 'failed' });
+      }
+      if (code !== null && PUSH_CODE_STOP_OTHER.has(code)) {
+        throw new PushPlusError(`PushPlus 拒绝：${PUSH_CODE_STOP_OTHER.get(code)}（业务码 ${code}）`, { category: 'rejected', httpStatus: res.status, code, outcome: 'failed' });
+      }
+      // HTTP 成功但业务码未知或响应无法判读：停止并记录错误，缺少可判读回执标记送达未知
+      throw new PushPlusError(code !== null ? `PushPlus 返回未知业务码 ${code}` : 'PushPlus 响应无法判读', {
+        category: code !== null ? 'unknown_code' : 'unreadable', httpStatus: res.status, code, outcome: 'unknown',
+      });
+    }
+
+    // HTTP 拒绝：分开解析 HTTP 状态与响应体业务码，明确拒绝的业务码优先停止
+    if (code !== null && !CODE_RETRY.has(code) && (PUSH_CODE_STOP_ACCOUNT.has(code) || PUSH_CODE_STOP_OTHER.has(code))) {
+      throw new PushPlusError(`PushPlus 拒绝：${PUSH_CODE_STOP_ACCOUNT.get(code) || PUSH_CODE_STOP_OTHER.get(code)}（业务码 ${code}，HTTP ${res.status}）`, {
+        category: 'rejected', httpStatus: res.status, code, outcome: 'failed',
+      });
+    }
+    if (res.status === 429 || res.status >= 500) {
+      throw new PushPlusError(`HTTP ${res.status}`, { category: 'http_retryable', httpStatus: res.status, code, outcome: 'unknown' });
+    }
+    throw new PushPlusError(`HTTP ${res.status}${code !== null ? `（业务码 ${code}）` : ''}`, {
+      category: 'http_rejected', httpStatus: res.status, code, outcome: 'unknown',
+    });
+  }
+
+  return {
+    /**
+     * 发送一条通知。默认单次请求（简报等共用方沿用）；议题管理员通知显式启用三次请求策略：
+     * 首次立即发出，之后每次失败分别等待 backoffMs 中的 3 秒、9 秒再重试，受理即停。
+     * 受理时返回 { status: 'accepted', serial, attempts }；未确认受理时拒绝 Promise。
+     */
+    async send(msg, { maxAttempts = 1, backoffMs = [], waitImpl = unrefWait } = {}) {
+      const total = Math.max(1, Math.min(3, Number(maxAttempts) || 1));
+      let lastError = null;
+      let sawTimeout = false;
+      for (let attempt = 1; attempt <= total; attempt++) {
+        if (attempt > 1) await waitImpl(Number(backoffMs[attempt - 2]) || 0);
+        try {
+          const { serial } = await requestOnce(msg);
+          return { status: 'accepted', serial, attempts: attempt };
+        } catch (e) {
+          lastError = e instanceof PushPlusError ? e : new PushPlusError(`发送异常：${e?.message || e}`, { category: 'unknown', outcome: 'unknown' });
+          lastError.attempts = attempt;
+          if (lastError.category === 'timeout') sawTimeout = true;
+          if (!RETRYABLE.has(lastError.category)) break;
+        }
+      }
+      // 已有超时请求且最终未获确认时保留「请求超时，送达未知」：请求可能已被上游接收
+      if (lastError && sawTimeout && lastError.outcome === 'unknown') lastError.timedOut = true;
+      throw lastError;
     },
   };
 }
+
+// 可重试分类：超时、确认可恢复的连接故障、HTTP 429/5xx、业务码 500（系统异常）
+const RETRYABLE = new Set(['timeout', 'network', 'http_retryable', 'server_busy']);
 
 export function pendingApprovalPush({ topic, adminUrl }) {
   const body = String(topic.body || '').replace(/\s+/g, ' ').trim();
