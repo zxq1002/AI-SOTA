@@ -223,9 +223,9 @@ class SnapshotTests(unittest.TestCase):
                 'b-host': {'runnerType': 'claude', 'modelId': 'claude-sonnet-5-5', 'effort': 'high', 'upstreamProviderId': None},
                 'b-primary': {'runnerType': 'claude', 'modelId': 'claude-sonnet-5-5', 'effort': 'high', 'upstreamProviderId': None},
                 'b-skeptic': {'runnerType': 'codex', 'modelId': 'gpt-6.1-sol', 'effort': 'high', 'upstreamProviderId': None},
-                'b-advisor': {'runnerType': 'opencode', 'modelId': 'gemini-2.5-pro', 'effort': 'medium', 'upstreamProviderId': 'google'},
+                'b-advisor': {'runnerType': 'opencode', 'modelId': 'opencode-go/glm-5.3', 'effort': 'high', 'upstreamProviderId': None},
                 'b-verifier': {'runnerType': 'claude', 'modelId': 'claude-opus-5-5', 'effort': 'high', 'upstreamProviderId': None},
-                'b-secondary': {'runnerType': 'codex', 'modelId': 'gpt-6-sol', 'effort': 'medium', 'upstreamProviderId': None},
+                'b-secondary': {'runnerType': 'opencode', 'modelId': 'opencode-go/deepseek-v4.1-flash', 'effort': 'high', 'upstreamProviderId': 'opencode-go'},
                 'b-review': {'runnerType': 'codex', 'modelId': 'gpt-6.1-sol', 'effort': 'high', 'upstreamProviderId': None},
             },
             'host': {'bindingRef': 'b-host'},
@@ -253,7 +253,8 @@ class SnapshotTests(unittest.TestCase):
                 ]},
                 'agy': {'status': 'ok', 'catalogScope': 'account', 'models': []},
                 'opencode': {'status': 'ok', 'catalogScope': 'client', 'models': [
-                    {'id': 'gemini-2.5-pro', 'efforts': ['medium']},
+                    {'id': 'opencode-go/glm-5.3', 'efforts': ['high']},
+                    {'id': 'opencode-go/deepseek-v4.1-flash', 'efforts': ['high']},
                 ]},
             }
         }
@@ -271,7 +272,27 @@ class SnapshotTests(unittest.TestCase):
         # opencode 是 client 目录，需走 probe 探测
         self.assertEqual(res_by_id['advisor']['status'], 'passed')
         self.assertEqual(res_by_id['advisor']['method'], 'probe')
-        probe.assert_called_once_with('opencode', 'gemini-2.5-pro', 'medium', '/', upstream_provider='google')
+        self.assertEqual(res_by_id['secondary-chair']['method'], 'probe')
+        self.assertEqual(probe.call_count, 2)
+        probe.assert_any_call('opencode', 'opencode-go/glm-5.3', 'high', '/', upstream_provider=None)
+        probe.assert_any_call('opencode', 'opencode-go/deepseek-v4.1-flash', 'high', '/', upstream_provider='opencode-go')
+        frozen = worker.configured_seats(v2_cfg, json.loads(worker.MODEL_DEFAULTS.read_text()))
+        expected = {'advisor': 'opencode-go/glm-5.3', 'secondary-chair': 'opencode-go/deepseek-v4.1-flash'}
+        self.assertEqual({s['id']: s['model'] for s in frozen['seats'] if s['id'] in expected}, expected)
+        self.assertTrue(all('upstream' not in s for s in frozen['seats'] if s['id'] in expected))
+
+    def test_opencode_go_probe_preserves_namespace_for_both_cli_versions(self):
+        result_event = '{"type":"text","part":{"type":"text","text":"MODEL_OK"}}\n'
+        for version, model, upstream, args in (
+            ('2.0.31', 'opencode-go/glm-5.3', None, ['--model', 'opencode-go/glm-5.3#high']),
+            ('1.2.0', 'opencode-go/deepseek-v4.1-flash', 'opencode-go',
+             ['--variant', 'high', '--model', 'opencode-go/deepseek-v4.1-flash']),
+        ):
+            with self.subTest(version=version, model=model), patch.object(
+                cap, 'command', side_effect=[(0, f'opencode v{version}'), (0, result_event)],
+            ) as cmd:
+                self.assertEqual(cap.probe('opencode', model, 'high', '/', upstream_provider=upstream)['status'], 'passed')
+                self.assertEqual(cmd.call_args_list[1].args[0][4:-1], args)
 
     def test_opencode_probe_and_info(self):
         # 1. opencode_info 解析真实 CLI 逐行纯文本与版本核验 (Comment 12)

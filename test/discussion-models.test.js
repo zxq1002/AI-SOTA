@@ -474,6 +474,47 @@ test('v2 协议支持 7 角色独立配置与 OpenCode runner 支持', () => {
   } finally { db.close(); }
 });
 
+test('OpenCode Go 保存、校验领取和议题冻结使用完整模型 ID 及真实来源', () => {
+  const { db, models, online } = fixture();
+  try {
+    online(2);
+    const form = input(models, {
+      verifier_runner: 'opencode',
+      verifier_model: 'opencode-go/glm-5.3',
+      verifier_effort: 'high',
+      'secondary-chair_runner': 'opencode',
+      'secondary-chair_model': 'deepseek-v4.1-flash',
+      'secondary-chair_upstream': 'opencode-go',
+      'secondary-chair_effort': 'high',
+    });
+    assert.throws(() => models.save({ ...form, verifier_upstream: 'opencode' }, 'admin'), /命名空间.*冲突/);
+    assert.throws(() => models.save({ ...form, verifier_model: 'unregistered-gateway/glm-5.3' }, 'admin'), /未知来源/);
+    assert.throws(() => models.save({ ...form, verifier_model: 'opencode-go/gpt-6-luna' }, 'admin'), /厂商及模型家族必须互斥/);
+
+    const saved = models.save(form, 'admin');
+    const job = models.claim({ protocol: 2 });
+    models.finish({ ...job, inventory: {}, results: ROLES_V2.map((r) => (
+      { id: r.id, status: 'passed', method: 'probe', reason: 'ok' }
+    )) });
+    const t = topic(db);
+    const frozen = models.snapshot(t, { fresh: true });
+    for (const config of [saved, job.config, models.active(), frozen, models.snapshot(t)]) {
+      for (const [role, modelId, origin, policy] of [
+        ['verifier', 'opencode-go/glm-5.3', 'zhipu:glm', 'ordinary_required'],
+        ['secondary-chair', 'opencode-go/deepseek-v4.1-flash', 'deepseek:deepseek', 'non_voting'],
+      ]) {
+        const seat = config.council.seats.find((s) => s.id === role);
+        const binding = config.bindings[seat.bindingRef];
+        assert.equal(binding.runnerType, 'opencode');
+        assert.equal(binding.modelId, modelId);
+        assert.equal(binding.canonicalOriginKey, origin);
+        assert.equal(seat.canonicalOriginKey, origin);
+        assert.equal(seat.votingPolicy, policy);
+      }
+    }
+  } finally { db.close(); }
+});
+
 test('v2 双重异构守卫：强行拦截同厂商/同家族/未知来源反例', () => {
   // 正例
   const validCfg = defaultsV2();
