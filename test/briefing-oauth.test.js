@@ -56,6 +56,16 @@ function authorized(oauth, extra = {}) {
 function refreshBody(oauth, client, token) {
   return { grant_type: 'refresh_token', client_id: client.client_id, resource: oauth.resource, refresh_token: token };
 }
+function basic(client) {
+  return 'Basic ' + Buffer.from(`${client.client_id}:${client.client_secret}`).toString('base64');
+}
+function authorizedConfidential(oauth, extra = {}) {
+  const client = register(oauth, { token_endpoint_auth_method: 'client_secret_basic' });
+  const requested = authorization(oauth, client, extra.request);
+  const approved = approval(oauth, requested, extra.approval);
+  const body = codeBody(oauth, client, approved);
+  return { client, approved, body, tokens: oauth.token(body, { authorization: basic(client) }) };
+}
 
 test('OAuth 适用于所有来源，但只授权已启用 MCP 的同来源系列；关协议后旧授权不能继续提交', t=>{
   const {db,oauth,time}=fixture(t),client=register(oauth),requested=authorization(oauth,client);
@@ -254,6 +264,85 @@ test('已轮换的旧 refresh token 带越界或无效 scope 重放仍触发重�
     'refresh_token_replay'
   );
   assert.throws(() => oauth.authenticateAccess(next.access_token), error('invalid_token', 401));
+});
+
+test('机密客户端刷新保持同一 refresh token 并滑动过期，并发重试不吊销授权链', (t) => {
+  const { oauth, db, advance } = fixture(t);
+  const original = authorizedConfidential(oauth);
+  assert.match(original.tokens.refresh_token, /^bsr_/);
+  const grantId = original.approved.grantId;
+  const before = db.get('SELECT idle_expires_at, absolute_expires_at FROM briefing_oauth_grants WHERE grant_id=:id', { id: grantId });
+  const first = oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token), { authorization: basic(original.client) });
+  assert.equal(first.refresh_token, original.tokens.refresh_token);
+  assert.notEqual(first.access_token, original.tokens.access_token);
+  const stored = db.get("SELECT consumed_at, child_hash FROM briefing_oauth_tokens WHERE token_hash=:hash AND kind='refresh'", { hash: hash(original.tokens.refresh_token) });
+  assert.equal(stored.consumed_at, null);
+  assert.equal(stored.child_hash, null);
+  // 同一 token 再次刷新（模拟 Google Account Linking 集群的并发/重试）仍成功，且不吊销
+  const second = oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token), { authorization: basic(original.client) });
+  assert.equal(second.refresh_token, original.tokens.refresh_token);
+  assert.notEqual(second.access_token, first.access_token);
+  const grant = db.get('SELECT idle_expires_at, revoked_at, revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id', { id: grantId });
+  assert.equal(grant.revoked_at, null);
+  assert.equal(grant.revoke_reason, null);
+  // 滑动过期：grant 与 refresh token 行同步延长，绝对上限不变
+  advance(20 * DAY);
+  const third = oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token), { authorization: basic(original.client) });
+  assert.equal(third.refresh_token, original.tokens.refresh_token);
+  const after = db.get('SELECT idle_expires_at, absolute_expires_at FROM briefing_oauth_grants WHERE grant_id=:id', { id: grantId });
+  assert.equal(after.idle_expires_at, before.idle_expires_at + 20 * DAY);
+  assert.equal(after.absolute_expires_at, before.absolute_expires_at);
+  const slid = db.get("SELECT expires_at FROM briefing_oauth_tokens WHERE token_hash=:hash AND kind='refresh'", { hash: hash(original.tokens.refresh_token) });
+  assert.equal(slid.expires_at, Math.min(after.idle_expires_at, after.absolute_expires_at));
+});
+
+test('机密客户端的稳定 refresh token 仍随授权吊销失效', (t) => {
+  const { oauth } = fixture(t);
+  const original = authorizedConfidential(oauth);
+  oauth.revokeGrant(original.approved.grantId);
+  assert.throws(
+    () => oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token), { authorization: basic(original.client) }),
+    error('invalid_grant')
+  );
+});
+
+test('升级前机密客户端的历史已消费令牌只拒绝本次刷新，不吊销当前授权', (t) => {
+  const { oauth, db } = fixture(t);
+  const original = authorizedConfidential(oauth);
+  const grantId = original.approved.grantId;
+  const grant = db.get('SELECT * FROM briefing_oauth_grants WHERE grant_id=:id', { id: grantId });
+  const legacyHash = hash(original.tokens.refresh_token);
+  const current = 'bsr_upgraded_current_token';
+  const currentHash = hash(current);
+  // 模拟旧版轮换：历史令牌已消费，当前 refresh 由它签发，父链指向历史令牌。
+  db.run("UPDATE briefing_oauth_tokens SET consumed_at=:time, child_hash=:child WHERE token_hash=:hash", {
+    time: grant.authorized_at,
+    child: currentHash,
+    hash: legacyHash,
+  });
+  db.run(
+    "INSERT INTO briefing_oauth_tokens(token_hash,grant_id,kind,created_at,expires_at,parent_hash,scope) VALUES(:hash,:grant,'refresh',:time,:expires,:parent,:scope)",
+    {
+      hash: currentHash,
+      grant: grantId,
+      time: grant.authorized_at,
+      expires: Math.min(grant.idle_expires_at, grant.absolute_expires_at),
+      parent: legacyHash,
+      scope: grant.scope,
+    }
+  );
+  // 历史令牌只返回 invalid_grant，保留当前授权与当前 refresh。
+  assert.throws(
+    () => oauth.token(refreshBody(oauth, original.client, original.tokens.refresh_token), { authorization: basic(original.client) }),
+    error('invalid_grant')
+  );
+  const after = db.get('SELECT revoked_at, revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id', { id: grantId });
+  assert.equal(after.revoked_at, null);
+  assert.equal(after.revoke_reason, null);
+  // 当前令牌仍可稳定刷新，且不吊销。
+  const next = oauth.token(refreshBody(oauth, original.client, current), { authorization: basic(original.client) });
+  assert.equal(next.refresh_token, current);
+  assert.equal(db.get('SELECT revoked_at FROM briefing_oauth_grants WHERE grant_id=:id', { id: grantId }).revoked_at, null);
 });
 
 test('invalid scope and PKCE requests cannot consume the authenticated grant allowance', (t) => {
