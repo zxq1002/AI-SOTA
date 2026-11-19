@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.10.0"
+VERSION = "1.10.1"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2936,6 +2936,21 @@ def fetch_opencode_balance(api_key, endpoint="https://opencode.ai", timeout=10):
         return None, f"查询异常：{exc}"
 
 
+# 与 AI-Discussion-Group scripts/quota-preflight.sh 的 eval_opencode_balance 状态集合保持一致。
+# 本解析器只用于阶段前后的账号用量记录，不参与预检拦截；告警/未知状态不应被记成限额。
+OPENCODE_BLOCKING_STATUSES = frozenset({
+    "limit_reached", "limit-reached", "limited", "rate_limited", "rate-limited",
+    "over_limit", "over-limit", "quota_exceeded", "quota-exceeded", "exceeded",
+    "exhausted", "blocked", "unavailable", "disabled", "suspended", "denied",
+    "error", "failed",
+})
+OPENCODE_WARNING_STATUSES = frozenset({
+    "warning", "warn", "near_limit", "near-limit", "approaching_limit",
+    "approaching-limit", "high_usage", "high-usage", "degraded",
+})
+OPENCODE_HEALTHY_STATUSES = frozenset({"ok", "normal", "healthy", "available", "active", "enabled"})
+
+
 def parse_opencode_balance(raw):
     """解析 OpenCode 使用量/额度响应，提取可用性、限额状态与最高使用率。若为未知/空结构返回 None。"""
     if not raw:
@@ -2972,8 +2987,10 @@ def parse_opencode_balance(raw):
     if isinstance(usage_data, dict):
         found_periods = 0
         limit_reached = False
-        max_pct = 0.0
+        max_pct = None
         has_unparseable_period = False
+        status_warned = False
+        status_unknown = False
         period_keys = [
             ("rolling", "rolling_5h"),
             ("weekly", "week"),
@@ -2991,34 +3008,58 @@ def parse_opencode_balance(raw):
             if any(k in p for k in ("limit_reached", "used_percent", "percent", "status")):
                 found_periods += 1
                 lr_val = p.get("limit_reached")
-                p_reached = False
+                p_blocked = False
                 if lr_val is True or str(lr_val).strip().lower() in ("true", "1", "yes"):
-                    p_reached = True
+                    p_blocked = True
+
                 p_status = p.get("status")
-                if p_status is not None:
-                    if str(p_status).strip().lower() not in ("ok", "normal", "healthy", "available"):
-                        p_reached = True
+                p_warned = False
+                p_unknown = False
+                if p_status is not None and str(p_status).strip():
+                    s = str(p_status).strip().lower()
+                    if s in OPENCODE_BLOCKING_STATUSES:
+                        p_blocked = True
+                    elif s in OPENCODE_WARNING_STATUSES:
+                        p_warned = True
+                    elif s not in OPENCODE_HEALTHY_STATUSES:
+                        p_unknown = True
 
                 raw_used = p.get("percent") if p.get("percent") is not None else p.get("used_percent")
+                p_used = None
                 if raw_used is not None:
                     raw_str = str(raw_used).rstrip("%").strip()
                     try:
-                        max_pct = max(max_pct, float(raw_str))
+                        p_used = float(raw_str)
+                        if not math.isfinite(p_used) or p_used < 0:
+                            p_used = None
                     except (ValueError, TypeError):
-                        has_unparseable_period = True
-                else:
+                        p_used = None
+                if p_used is None:
                     has_unparseable_period = True
+                else:
+                    max_pct = p_used if max_pct is None else max(max_pct, p_used)
 
-                limit_reached = limit_reached or p_reached
+                limit_reached = limit_reached or p_blocked
+                status_warned = status_warned or p_warned
+                status_unknown = status_unknown or p_unknown
 
         if has_unparseable_period and not limit_reached:
             return None
 
         if found_periods > 0:
+            if limit_reached or not is_avail_bool:
+                status = "blocked"
+            elif status_warned:
+                status = "warning"
+            elif status_unknown:
+                status = "unknown"
+            else:
+                status = "ok"
             return {
                 "is_available": is_avail_bool and not limit_reached,
                 "limit_reached": limit_reached,
                 "max_used_percent": max_pct,
+                "status": status,
                 "type": "usage_limits"
             }
 
