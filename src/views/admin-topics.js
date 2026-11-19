@@ -141,7 +141,7 @@ export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError,
   ${rows.length ? html`<div class="tbl-wrap"><table class="tbl">
     <thead><tr><th>议题</th><th>状态</th><th>提交人</th><th>提交时间</th><th>操作</th></tr></thead>
     <tbody>${rows.map((t) => html`<tr>
-      <td class="title-cell"><a href="/admin/topics/${t.id}">${t.title}</a><span class="sub">${t.body.slice(0, 80)}${t.body.length > 80 ? '…' : ''}</span></td>
+      <td class="title-cell"><a href="/admin/topics/${t.id}">${t.title}</a>${t.kind !== 'report_review' && t.public_visible === 0 ? html` <span class="badge off">已隐藏</span>` : ''}<span class="sub">${t.body.slice(0, 80)}${t.body.length > 80 ? '…' : ''}</span></td>
       <td class="nowrap">${badge(t)}</td>
       <td class="nowrap">${t.kind === 'report_review' ? '后台报告再审议' : t.email}</td>
       <td class="nowrap">${dateTime(t.created_at)}</td>
@@ -183,7 +183,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
   const body = html`
   <div class="page-head">
     <div><h1>${t.title}</h1>
-      <p>${badge(t)} ${position ? `排队第 ${position} 位，` : ''}${isReview ? '后台报告再审议（仅后台可见）' : `提交人 ${t.email}`}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}${t.resubmits ? `，已修改重新提交 ${t.resubmits} 次` : ''}。
+      <p>${badge(t)}${!isReview && t.public_visible === 0 ? html` <span class="badge off">前台已隐藏</span>` : ''} ${position ? `排队第 ${position} 位，` : ''}${isReview ? '后台报告再审议（仅后台可见）' : `提交人 ${t.email}`}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}${t.resubmits ? `，已修改重新提交 ${t.resubmits} 次` : ''}。
       ${isReview ? '' : html`<a href="/topics/${encodeURIComponent(t.public_id)}" target="_blank" rel="noopener">前台详情页</a>`}</p></div>
     <div class="actions">
       ${t.status === 'completed' ? (isReview && t.report_id ? html`<a class="btn" href="/admin/reports/${t.report_id}">查看更新版本</a>` : postForm(`/admin/topics/${t.id}/publish`, csrf, html`<button class="btn primary" type="submit">${isReview ? (draft ? '继续审核终稿' : '更新版本（进入审核）') : t.report_id ? (t.report_status === 'published' ? '已上架' : '上架报告') : draft ? '继续审核终稿' : '上架（进入审核）'}</button>`)) : ''}
@@ -193,6 +193,16 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
   </div>
 
   ${isReview ? html`<div class="flash">审议输入：${t.source_report_id ? html`<a href="/admin/reports/${t.source_report_id}">${source.title}</a>` : `${source.title || '原报告'}（已删除）`}，${source.label || '未标注文档版本'} · r${source.seq || 0}。通过后更新原报告，旧版本自动归档。</div>` : ''}
+
+  ${!isReview ? html`<section class="panel">
+    <h2>前台显示</h2>
+    <form method="post" action="/admin/topics/${t.id}/visibility">
+      ${csrfField(csrf)}
+      <label class="check"><input type="checkbox" name="visible" value="1" ${t.public_visible === 0 ? '' : raw('checked')}> 在前台议题列表和详情中公开展示</label>
+      <p class="desc">默认显示。隐藏后，前台列表不再出现该议题；未持有访问码的访客只看到通用提示。隐藏不影响已上架报告，如需隐藏报告请使用报告的可见性设置。</p>
+      <button class="btn sm" type="submit">保存显示设置</button>
+    </form>
+  </section>` : ''}
 
   ${t.report_id && t.report_slug ? html`<div class="flash ${t.report_status === 'published' ? '' : 'warn'}">已关联报告 <a href="/admin/reports/${t.report_id}">${t.report_title || t.report_slug}</a>，${t.report_status === 'published' ? html`已上架，<a href="/r/${encodeURIComponent(t.report_slug)}" target="_blank" rel="noopener">查看公开页</a>。` : '尚未上架。'}</div>` : ''}
   ${draft ? html`<div class="flash warn">讨论终稿在待审核中：<a href="/admin/drafts/${draft.id}">${draft.meta.title}</a>。</div>` : ''}

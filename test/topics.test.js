@@ -197,6 +197,45 @@ test('后台审批：通过进入队列并发信，拒绝须填原因并邮件�
   assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'topic.reject'"));
 });
 
+test('后台可隐藏前台议题：默认显示，隐藏后列表与匿名详情不可见，提交人和管理员仍可查看', async () => {
+  const { app, sent, db } = await makeApp();
+  const { pid, grant } = await submitVerified(app, sent, { title: '需隐藏议题' });
+  const id = topicRow(db, pid).id;
+  const { cookie, csrf } = await adminCookie(app);
+  const admin = { rs_sess: cookie };
+  await post(app, `/admin/topics/${id}/approve`, { _csrf: csrf }, admin);
+  assert.equal(topicRow(db, pid).public_visible, 1, '新议题默认显示');
+  let list = await app.inject({ url: '/topics' });
+  assert.match(list.body, /需隐藏议题/);
+  const page = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+  assert.match(page.body, /name="visible" value="1" checked/);
+  let r = await post(app, `/admin/topics/${id}/visibility`, { _csrf: csrf }, admin);
+  assert.equal(r.statusCode, 303);
+  assert.equal(topicRow(db, pid).public_visible, 0);
+  assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action='topic.visibility' AND detail LIKE '%\"visible\":false%'"));
+  list = await app.inject({ url: '/topics' });
+  assert.ok(!list.body.includes('需隐藏议题'), '隐藏后不出现在前台列表');
+  const anon = await app.inject({ url: `/topics/${pid}` });
+  assert.equal(anon.statusCode, 200);
+  assert.ok(!anon.body.includes('需隐藏议题'));
+  assert.ok(!anon.body.includes('背景与问题说明'));
+  assert.match(anon.body, /未公开展示/);
+  const mine = await app.inject({ url: `/topics/${pid}`, cookies: { [grant.name]: grant.value } });
+  assert.match(mine.body, /需隐藏议题/);
+  assert.match(mine.body, /背景与问题说明/);
+  const asAdmin = await app.inject({ url: `/topics/${pid}`, cookies: admin });
+  assert.match(asAdmin.body, /需隐藏议题/);
+  const hiddenAdmin = await app.inject({ url: `/admin/topics/${id}`, cookies: admin });
+  assert.match(hiddenAdmin.body, /前台已隐藏/);
+  assert.ok(!hiddenAdmin.body.includes('name="visible" value="1" checked'), '隐藏后后台复选框未勾选');
+  const adminList = await app.inject({ url: '/admin/topics', cookies: admin });
+  assert.match(adminList.body, /已隐藏/);
+  r = await post(app, `/admin/topics/${id}/visibility`, { _csrf: csrf, visible: '1' }, admin);
+  assert.equal(topicRow(db, pid).public_visible, 1);
+  list = await app.inject({ url: '/topics' });
+  assert.match(list.body, /需隐藏议题/);
+});
+
 const tick = () => new Promise((ok) => setImmediate(ok));
 const topicRow = (db, pid) => db.get('SELECT * FROM topics WHERE public_id = :pid', { pid });
 
@@ -696,7 +735,7 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '23');
+    assert.equal(db.getMeta('schema_version'), '24');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
     assert.equal(topic.kind, 'discussion');
@@ -923,7 +962,7 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '23');
+    assert.equal(db.getMeta('schema_version'), '24');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);

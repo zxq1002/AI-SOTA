@@ -149,18 +149,18 @@ export function topicVerifyPage({ topic, accessCode, baseUrl, error, notice, ass
 }
 
 // 未凭访问码时只显示概要
-export function topicAccessPage({ topic, position, error, notice, assetVer, isAdmin }) {
+export function topicAccessPage({ topic, position, error, notice, hidden = false, assetVer, isAdmin }) {
   const body = html`<div class="narrow topic-form">
     ${logoMark({ size: 44 })}
-    <h1>${topic.title && ['queued', 'discussing', 'completed', 'failed'].includes(topic.status) ? topic.title : '讨论议题'}</h1>
-    <div class="ti-meta topic-summary">
+    <h1>${!hidden && topic.title && ['queued', 'discussing', 'completed', 'failed'].includes(topic.status) ? topic.title : '讨论议题'}</h1>
+    ${hidden ? '' : html`<div class="ti-meta topic-summary">
       ${statusTag(topic)}
       ${position ? html`<span>排队第 ${position} 位</span>` : ''}
       <span>提交人 ${maskEmail(topic.email)}</span>
       <span>提交于 ${dateTime(topic.created_at)}</span>
     </div>
-    ${position ? queueScope() : ''}
-    <p>讨论详情与报告只对提交人开放。请输入提交时页面显示、邮件中提供的访问码。</p>
+    ${position ? queueScope() : ''}`}
+    <p>${hidden ? '该议题未公开展示。提交人可输入访问码查看。' : '讨论详情与报告只对提交人开放。请输入提交时页面显示、邮件中提供的访问码。'}</p>
     <form class="card-form" method="post" action="${pidUrl(topic)}/access">
       ${error ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
       ${notice ? html`<div class="notice-msg" role="status">${notice}</div>` : ''}
