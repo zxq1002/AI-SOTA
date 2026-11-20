@@ -207,11 +207,14 @@ class TopicRun(unittest.TestCase):
 
     def test_editorial_candidate_over_length_falls_back_without_model_retry(self):
         self.topic["reportBodyMaxWords"] = 1000
-        calls = self.run_topic({"FAKE_EDITORIAL": "safe"}, word_counts=[1001, 1000])
+        calls = self.run_topic({"FAKE_EDITORIAL": "safe"}, word_counts=[1001, 1000, 1000])
         [done] = self.completed(calls)
         counted = [b["markdown"] for p, b in calls if p.endswith("/report-length")]
         self.assertIn("结论已修订。", counted[0])
-        self.assertEqual(counted[1], done["markdown"])
+        self.assertEqual(counted[1:], [done["markdown"], done["markdown"]])
+        request = (self.wd / "sota/final-review/1/request.md").read_text()
+        self.assertIn("本次送审的 final.md 全文重算：报告正文 1000 字", request)
+        self.assertNotIn("报告正文 1001 字", request)
         self.assertIn("修订后的结论。", done["markdown"])
         self.assertEqual(len(self.private_reviews()), 1)
         self.assertFalse((self.wd / "prompts/final-2.txt").exists())
@@ -264,7 +267,7 @@ class TopicRun(unittest.TestCase):
 
     def test_word_limit_is_passed_to_all_stages_and_final_review_and_compresses_once(self):
         self.topic["reportBodyMaxWords"] = 1000
-        calls = self.run_topic(word_counts=[1001, 1000])
+        calls = self.run_topic(word_counts=[1001, 1000, 1000])
         [done] = self.completed(calls)
         self.assertIn("终稿 FINAL-2", done["markdown"])
         self.assertEqual(len(self.private_reviews()), 1, "只终审压缩后的完整文件")
@@ -289,11 +292,42 @@ class TopicRun(unittest.TestCase):
 
     def test_final_review_revision_is_counted_again_and_not_silently_reused(self):
         self.topic["reportBodyMaxWords"] = 1000
-        calls = self.run_topic({"FAKE_REVIEW_MODE": "revise-once"}, word_counts=[999, 1001, 1000])
+        calls = self.run_topic({"FAKE_REVIEW_MODE": "revise-once"}, word_counts=[998, 998, 1001, 999, 999])
         [done] = self.completed(calls)
         self.assertIn("终稿 FINAL-3", done["markdown"])
         self.assertEqual([r["verdict"] for r in self.private_reviews()], ["REVISE", "APPROVE"])
-        self.assertEqual(len([p for p, _ in calls if p.endswith("/report-length")]), 3)
+        first, second = [self.wd / "sota/final-review" / str(n) for n in (1, 2)]
+        counted = [b["markdown"] for p, b in calls if p.endswith("/report-length")]
+        self.assertEqual(counted[1], (first / "final.md").read_text())
+        self.assertEqual(counted[-1], (second / "final.md").read_text())
+        self.assertNotEqual(counted[1], counted[-1])
+        self.assertIn("报告正文 998 字", (first / "request.md").read_text())
+        self.assertIn("报告正文 999 字", (second / "request.md").read_text())
+        self.assertNotIn("报告正文 998 字", (second / "request.md").read_text())
+
+    def test_accepted_editorial_candidate_is_counted_as_the_actual_review_material(self):
+        self.topic["reportBodyMaxWords"] = 10000
+        calls = self.run_topic({"FAKE_EDITORIAL": "safe"}, word_counts=[9320, 9320])
+        [done] = self.completed(calls)
+        final_dir = self.wd / "sota/final-review/1"
+        final = (final_dir / "final.md").read_text()
+        self.assertIn("结论已修订。", final)
+        self.assertEqual(final, done["markdown"])
+        self.assertEqual([b["markdown"] for p, b in calls if p.endswith("/report-length")], [final, final])
+        request = (final_dir / "request.md").read_text()
+        self.assertIn("报告正文最多 10000 字，附录不计", request)
+        self.assertIn("本次送审的 final.md 全文重算：报告正文 9320 字", request)
+
+    def test_objection_disposition_guidance_uses_the_current_text_and_actual_change(self):
+        prompt = worker.build_prompt(self.home, "final", self.topic)
+        self.assertIn("对照原异议、修改前稿件与当前拟送审终稿", prompt)
+        self.assertIn("实际为该异议改动正文或证据的申报 FIX", prompt)
+        self.assertIn("保留原判断的才申报 REBUTTAL", prompt)
+        self.assertIn("列为待验证的事项不得写成已完成实测", prompt)
+        self.assertIn("勿填写旧稿数字或估算值", prompt)
+        request = worker.review_request(self.topic, None, {"objections": "[]"})
+        self.assertIn("核对针对原异议的反驳依据", request)
+        self.assertIn("申报有误或证据不足时投 REJECT", request)
 
     def test_legacy_topic_has_no_new_limit_or_count_request(self):
         self.topic["reportBodyMaxWords"] = None
