@@ -153,6 +153,7 @@ if stage == "resume-r4":
     assert "已执行／部分执行／未执行" in prompt and "真实路径:行号和原因" in prompt
     assert "report/工作稿.md:42" in prompt
     assert "相关章节是否还有等义旧表述" in prompt
+    assert "适用对象、触发条件和处置范围" in prompt and "更窄或更宽" in prompt
     res["report_file"] = "report/测试报告-v0.1.md"
     open(os.path.join(d, res["report_file"]), "w").write("工作稿已修订")
     for filename in ("r4-body.md", "r4-evidence.md"):
