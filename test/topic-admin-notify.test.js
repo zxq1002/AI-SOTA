@@ -88,7 +88,13 @@ for (const kind of ['discussion', 'report_review']) {
         else assert.match(content, kind === 'report_review' ? /原报告尚未更新/ : /报告尚未发布/);
       }
       const readerMessages = s.sent.filter((msg) => msg.to === readerEmail);
-      assert.equal(readerMessages.length, kind === 'discussion' && status === 'completed' ? 1 : 0);
+      assert.equal(readerMessages.length, kind === 'discussion' ? 1 : 0);
+      if (kind === 'discussion') {
+        assert.match(readerMessages[0].subject, status === 'completed' ? /讨论完成/ : /讨论中断/);
+        assert.ok(readerMessages[0].text.includes(`https://reports.test/topics/${topic.public_id}`));
+        // 提交人邮件不携带面向管理员的内部正文与中断详情
+        for (const hidden of [privateBody, privateResult, privateError]) assert.ok(!readerMessages[0].text.includes(hidden));
+      }
       assert.ok(s.sent.every((msg) => [adminEmail, readerEmail].includes(msg.to)));
       if (report) assert.equal(s.app.store.getReport(report.id).current_version_id, report.current_version_id);
       // 每次通知触发记录一条 PushPlus 最终结果；注入的桩推送无回执，按「已受理（缺少流水号）」记录
@@ -120,6 +126,16 @@ for (const kind of ['discussion', 'report_review']) {
     assert.match(s.pushed[0].title, /中断/);
     assert.match(s.pushed[1].title, /中断/);
     assert.match(s.pushed[2].title, /完成/);
+    // 提交人侧：discussion 中断两次各发一封通用中断邮件，完成发完成邮件；report_review 不发
+    const readerMails = s.sent.filter((msg) => msg.to === readerEmail);
+    if (kind === 'discussion') {
+      assert.equal(readerMails.length, 3);
+      assert.match(readerMails[0].subject, /讨论中断/);
+      assert.match(readerMails[1].subject, /讨论中断/);
+      assert.match(readerMails[2].subject, /讨论完成/);
+    } else {
+      assert.equal(readerMails.length, 0);
+    }
   });
 }
 

@@ -731,11 +731,15 @@ export function createTopicRoutes(d) {
         const res = topics.claim();
         if (!res) return { topic: null };
         if (res.fresh && !res.validation && !topics.isValidationTopic(res.topic.id, res.topic.public_id)) {
-          notify(res.topic, mail.startedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) }));
+          // 首次开始发开始通知；重新排队续做发恢复通知，避免把断点续做误报为“已开始讨论”
+          notify(res.topic, res.resumed
+            ? mail.resumedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) })
+            : mail.startedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) }));
         }
         return {
           topic: { ...brief(res.topic), modelConfig: res.modelConfig || null, resumeGuidance: topics.resumeGuidance(res.topic) },
           fresh: res.fresh,
+          resumed: !!res.resumed,
           validation: !!res.validation,
           maintenanceGeneration: res.maintenanceGeneration,
           leaseToken: res.leaseToken,
@@ -784,6 +788,10 @@ export function createTopicRoutes(d) {
         const t = topics.fail(req.params.id, String((req.body || {}).message || '').slice(0, 2000), {
           generation: b.generation, leaseToken: b.leaseToken, reviewFailure: b.reviewFailure,
         });
+        // 与完成回调同构的守卫：验收任务与封闭验收模式不发提交人邮件；中断详情面向管理员，用户邮件用通用文案
+        if (!t.validation && !topics.isValidationTopic(t.id, t.public_id) && topics.getMaintenanceGate().mode !== 'validation') {
+          notify(t, mail.interruptedMail({ topic: t, detailUrl: detailUrl(t) }));
+        }
         notifyAdmin(t, topicResultNotice);
         return { ok: true, status: t.status };
       });

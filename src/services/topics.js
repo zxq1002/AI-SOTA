@@ -623,6 +623,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
       let chosen = null;
       let isFresh = false;
+      let isResumed = false;
       let chosenConfig = null;
       let chosenDigest = null;
       let isValidation = false;
@@ -660,6 +661,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
             if (gate.allowlist.some((item) => matchValidationItem(item, q, candidateDigest))) {
               // 匹配成功时，仅对最终选中的任务原子创建快照并转入 discussing
+              isResumed = Boolean(q.started_at || q.workdir);
               chosenConfig = discussionModels?.snapshot(q, { fresh: true });
               chosenDigest = computeConfigDigest(chosenConfig);
               if (chosenConfig) chosenConfig.configDigest = chosenDigest;
@@ -683,7 +685,9 @@ export function createTopicStore(db, { audit, discussionModels }) {
         } else {
           const next = db.get("SELECT * FROM topics WHERE status = 'queued' ORDER BY queued_at, id LIMIT 1");
           if (!next) return null;
-          chosenConfig = discussionModels?.snapshot(next, { fresh: !next.started_at && !next.workdir });
+          // 与模型快照同口径：已有 started_at/workdir 的是重新排队续做，不是首次开始
+          isResumed = Boolean(next.started_at || next.workdir);
+          chosenConfig = discussionModels?.snapshot(next, { fresh: !isResumed });
           chosenDigest = computeConfigDigest(chosenConfig);
           if (chosenConfig) chosenConfig.configDigest = chosenDigest;
           chosen = transition(next.id, ['queued'], 'discussing', { started_at: now(), finished_at: null }, '开始讨论');
@@ -718,6 +722,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
       return {
         topic: chosen,
         fresh: isFresh,
+        resumed: isResumed,
         validation: isValidation,
         validationRunId: gate.validationRunId,
         maintenanceGeneration: gate.maintenanceGeneration,
