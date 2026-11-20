@@ -118,14 +118,16 @@ export function createTopicRoutes(d) {
     if (e.code !== null && e.code !== undefined && !e.message.includes(`业务码 ${e.code}`)) bits.push(`业务码 ${e.code}`);
     else if (e.httpStatus && !e.message.includes(`HTTP ${e.httpStatus}`)) bits.push(`HTTP ${e.httpStatus}`);
     if (e.attempts) bits.push(`尝试 ${e.attempts} 次`);
-    // 有超时请求且最终未确认受理（含后续明确拒绝）：首次请求可能已被上游受理，
-    // 整条动态以「请求超时，送达未知」为最终状态，与详情口径一致；业务码与尝试次数随后保留。
+    // 整条动态以已判定的最终状态开头，标题与详情口径一致：
+    // 有超时请求且未确认受理（含后续明确拒绝）→「请求超时，送达未知」（首次请求可能已被上游受理）；
+    // 缺少可判读回执等送达未知场景 →「送达未知」；其余 →「发送失败」。业务码与尝试次数随后保留。
     if (e.timedOut) {
       recordNotifyEvent(t, `管理员 PushPlus 通知：请求超时，送达未知（${title}）——${bits.join('，')}`);
-      return;
+    } else if (e.outcome === 'unknown') {
+      recordNotifyEvent(t, `管理员 PushPlus 通知：送达未知（${title}）——${bits.join('，')}`);
+    } else {
+      recordNotifyEvent(t, `管理员 PushPlus 通知发送失败（${title}）：${bits.join('，')}`);
     }
-    const finalState = e.outcome === 'unknown' ? '送达未知' : '发送失败';
-    recordNotifyEvent(t, `管理员 PushPlus 通知发送失败（${title}）：${bits.join('，')}，${finalState}`);
   }
 
   function notifyAdmin(t, notice = pendingApprovalPush) {

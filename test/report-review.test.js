@@ -282,6 +282,16 @@ test('报告再审议的报告类型：按报告关联预选原议题类型，�
   const t4 = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000 }, 'test');
   assert.equal(t4.report_type, 'strategy', '完成的审议修正被二次审议继承');
   s.app.topics.cancel(t4.id, 'test');
+  // 中断的再审议不参与预选：未写回报告的修正不改变下次默认类型
+  const t5 = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000, reportType: 'implementation' }, 'test');
+  s.db.run("UPDATE topics SET status = 'failed', finished_at = '2026-11-20T00:00:00.000Z' WHERE id = :id", { id: t5.id });
+  const t6 = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000 }, 'test');
+  assert.equal(t6.report_type, 'strategy', '中断的审议不参与回溯，默认值仍来自已应用的记录');
+  s.app.topics.cancel(t6.id, 'test');
+  // 中断的原任务重新排队沿用自身冻结值，不走回溯
+  s.app.topics.requeue(t5.id, 'test');
+  assert.equal(s.app.topics.get(t5.id).report_type, 'implementation', '重新排队沿用自身冻结值');
+  s.app.topics.cancel(t5.id, 'test');
   // 非法值拒绝且不创建任务
   const before = s.db.get("SELECT COUNT(*) AS n FROM topics WHERE kind = 'report_review'").n;
   await s.denied(s.post(`/admin/reports/${r.id}/review`, { version: r.current_version_id, reportBodyMaxWords: 1000, reportType: 'whitepaper' }), /报告类型须为务虚研讨、技术调研或实施方案/);

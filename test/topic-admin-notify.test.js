@@ -214,6 +214,22 @@ test('有超时请求且未确认受理时，整条动态以「请求超时，�
   assert.ok(!events[0].message.includes('通知发送失败'), '不再以「发送失败」开头与终态矛盾');
 });
 
+test('「送达未知」场景的整条动态同样以最终状态开头', async (t) => {
+  const { PushPlusError } = await import('../src/lib/pushplus.js');
+  // HTTP 200 缺少业务码：响应无法判读、送达未知（非超时场景）
+  const err = new PushPlusError('PushPlus 响应无法判读', { category: 'unreadable', outcome: 'unknown', attempts: 1 });
+  const s = await setup(t, { pushError: err });
+  const { topic } = s.seed();
+  s.app.topics.claim();
+  assert.equal((await s.result(topic, 'failed')).statusCode, 200);
+  await flush();
+  const events = s.app.topics.events(topic.id, { includeInternal: true }).filter((e) => e.kind === 'notify');
+  assert.equal(events.length, 1);
+  assert.match(events[0].message, /^管理员 PushPlus 通知：送达未知（/, '以「送达未知」开头');
+  assert.ok(events[0].message.includes('PushPlus 响应无法判读'));
+  assert.ok(!events[0].message.includes('通知发送失败'), '标题与终态一致');
+});
+
 test('再审议没有 SMTP 或 PUBLIC_URL 时仍可完成并推送，省略不可用的链接', async (t) => {
   const s = await setup(t, { mailAvailable: false, publicUrl: '' });
   const { topic } = s.seed();
