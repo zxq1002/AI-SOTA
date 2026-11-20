@@ -1,6 +1,6 @@
 # 核验席失败复盘与优化方案
 
-> 版本 v1.39.1 · 更新日期 2026-11-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.39.2 · 更新日期 2026-11-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 - 文档日期：2026-11-16（v3，首版范围收窄）
 - 适用议题：议题 15《再次审议：智能体评测与评估体系调研：从共享底座到分层建设》
@@ -190,7 +190,7 @@
 
 - 早停会失去 critiques 的额外发现（r2-2 的 C1/C2）；但 V1-1 已从源头减少假盲席，真 blind 时 responses 原文仍可供宿主使用。若未来评估，可先只记录 would-trigger，比较净收益。
 
-`council-fixed.sh` 属于 **AI-Discussion-Group** 仓库（当前固定 `f82f3e64d72`），不在 AI-SOTA；任何未来改动都要单独升固定版本并重新部署。
+`council-fixed.sh` 属于 **AI-Discussion-Group** 仓库（当前固定 `041a6da219d`），不在 AI-SOTA；任何未来改动都要单独升固定版本并重新部署。
 
 ### 3.2 意见二.1：章节起始行号目录 + 任务书要求
 
