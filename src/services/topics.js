@@ -19,6 +19,25 @@ export const TOPIC_TITLE_MAX = 80;
 export const TOPIC_BODY_MAX = 1000;
 export const RESUME_NOTE_MAX = 800;
 
+// 报告类型：差异化审稿口径；旧任务为 NULL，页面与执行器按默认尺度（research）处理
+export const REPORT_TYPES = {
+  strategy: '务虚研讨／方向研判',
+  research: '技术调研／选型',
+  implementation: '实施方案／技术问题',
+};
+export const REPORT_TYPE_DEFAULT = 'research';
+export const reportTypeLabel = (t) => REPORT_TYPES[t?.report_type] || REPORT_TYPES[REPORT_TYPE_DEFAULT];
+/** 显式值必须是字符串且在白名单内；未传、空值或纯空白返回 null，由各入口决定默认或保留原值。
+ * 非字符串输入（数组、对象、数字等）直接拒绝，与执行器 resolve_report_type 的口径一致。 */
+export function validReportType(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new UserError('报告类型须为务虚研讨、技术调研或实施方案');
+  const v = value.trim();
+  if (!v) return null;
+  if (!Object.hasOwn(REPORT_TYPES, v)) throw new UserError('报告类型须为务虚研讨、技术调研或实施方案');
+  return v;
+}
+
 export function lastInterruption(topic, events) {
   if (topic.status !== 'failed') return null;
   const start = events.findLastIndex((e) => e.kind === 'status' && e.message === '开始讨论');
@@ -162,8 +181,8 @@ export function createTopicStore(db, { audit, discussionModels }) {
     };
   }
 
-  /** 新建申请；返回明文访问码、验证码与验证链接令牌（只用于本次页面与邮件） */
-  function create({ title, body, email, ip, publicBaseUrl = '', reportBodyMaxWords = REPORT_BODY_DEFAULT }) {
+  /** 新建申请；返回明文访问码、验证码与验证链接令牌（只用于本次页面与邮件）。报告类型留空默认 research。 */
+  function create({ title, body, email, ip, publicBaseUrl = '', reportBodyMaxWords = REPORT_BODY_DEFAULT, reportType = '' }) {
     const tt = cleanText(title, TOPIC_TITLE_MAX);
     const bb = cleanText(body, TOPIC_BODY_MAX, { multiline: true });
     const mail = normEmail(email);
@@ -173,6 +192,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     if (bb.tooLong) throw new UserError(`议题说明不能超过 ${TOPIC_BODY_MAX} 个字符`);
     if (!mail) throw new UserError('请填写有效的电子邮箱');
     const maxWords = reportBodyLimit(reportBodyMaxWords, REPORT_BODY_USER_MAX);
+    const rtype = validReportType(reportType) ?? REPORT_TYPE_DEFAULT;
     const waiting = db.get("SELECT COUNT(*) AS n FROM topics WHERE email = :mail AND status IN ('unverified', 'pending')", { mail }).n;
     if (waiting >= PENDING_PER_EMAIL) throw new UserError(`该邮箱已有 ${PENDING_PER_EMAIL} 个议题在等待校验或审批，请处理后再提交`, 429);
     const publicId = randomBytes(9).toString('base64url');
@@ -180,10 +200,10 @@ export function createTopicStore(db, { audit, discussionModels }) {
     const v = freshVerify(publicId);
     const t = now();
     const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, public_base_url, status, access_hash, verify_code_hash, verify_token_hash,
-        verify_expires_at, verify_sends, verify_sent_at, verify_send_attempted_at, submit_ip, created_at, updated_at, report_body_max_words)
-      VALUES(:pid, :title, :body, :mail, :base, 'unverified', :ah, :vch, :vth, :vexp, 1, :t, :t, :ip, :t, :t, :maxWords)`, {
+        verify_expires_at, verify_sends, verify_sent_at, verify_send_attempted_at, submit_ip, created_at, updated_at, report_body_max_words, report_type)
+      VALUES(:pid, :title, :body, :mail, :base, 'unverified', :ah, :vch, :vth, :vexp, 1, :t, :t, :ip, :t, :t, :maxWords, :rtype)`, {
       pid: publicId, title: tt.text, body: bb.text, mail, base: publicBaseUrl, ah: hashPassword(normAccess(accessCode)),
-      vch: v.patch.verify_code_hash, vth: v.patch.verify_token_hash, vexp: v.patch.verify_expires_at, ip: ip || null, t, maxWords,
+      vch: v.patch.verify_code_hash, vth: v.patch.verify_token_hash, vexp: v.patch.verify_expires_at, ip: ip || null, t, maxWords, rtype,
     }).lastInsertRowid);
     event(id, { kind: 'status', message: '已提交申请，等待邮箱校验' });
     return { topic: get(id), accessCode, verifyCode: v.code, verifyToken: v.token };
@@ -195,8 +215,9 @@ export function createTopicStore(db, { audit, discussionModels }) {
   { rid: Number(reportId), id: exceptId }) || null;
 
   // 再审议的输入是报告的最新版本：有暂存版本时为暂存版本（标题等报告信息取随它保存的值），否则为当前版本。
-  // source_state 记录开始时的完整版本状态，应用结果前核对未变
-  function createReportReview({ reportId, versionId, body, reportBodyMaxWords }, actor) {
+  // source_state 记录开始时的完整版本状态，应用结果前核对未变。
+  // 报告类型通过站内报告关联取得原议题类型并预选；无关联或原值缺失时默认 research，管理员可显式覆盖。
+  function createReportReview({ reportId, versionId, body, reportBodyMaxWords, reportType }, actor) {
     return db.tx(() => {
       const r = db.get('SELECT * FROM reports WHERE id = :id', { id: Number(reportId) || 0 });
       if (!r) throw new UserError('报告不存在', 404);
@@ -215,17 +236,19 @@ export function createTopicStore(db, { audit, discussionModels }) {
         throw new UserError(`原报告正文为 ${originalWords} 字，超出可选范围，请明确选择 1000～20000 字的合法上限`);
       }
       const maxWords = reportBodyLimit(reportBodyMaxWords === undefined ? originalWords : reportBodyMaxWords);
+      // 报告类型按最新关联记录回溯预选（含前次再审议修正过的类型）；无关联或原值缺失时默认 research，管理员可显式覆盖
+      const rtype = validReportType(reportType) ?? inheritedReportType(r.id) ?? REPORT_TYPE_DEFAULT;
       const t = now();
       const pid = randomBytes(9).toString('base64url');
       const snapshot = { title, seq: v.seq, label: v.label, docDate: v.doc_date, markdown: v.content };
       const id = Number(db.run(`INSERT INTO topics(public_id, title, body, email, status, access_hash, kind,
-        source_report_id, source_version_id, source_snapshot, source_state, created_at, updated_at, reviewed_at, queued_at, report_body_max_words)
-        VALUES(:pid, :title, :body, '', 'queued', :ah, 'report_review', :rid, :vid, :snapshot, :state, :t, :t, :t, :t, :maxWords)`, {
+        source_report_id, source_version_id, source_snapshot, source_state, created_at, updated_at, reviewed_at, queued_at, report_body_max_words, report_type)
+        VALUES(:pid, :title, :body, '', 'queued', :ah, 'report_review', :rid, :vid, :snapshot, :state, :t, :t, :t, :t, :maxWords, :rtype)`, {
         pid, title: `再次审议：${title}`.slice(0, 200), body: b.text || '重新核实报告的事实、来源与结论，按讨论组规约修订并复审。',
-        ah: sha256(randomBytes(32)), rid: r.id, vid: v.id, snapshot: JSON.stringify(snapshot), state: JSON.stringify(state), t, maxWords,
+        ah: sha256(randomBytes(32)), rid: r.id, vid: v.id, snapshot: JSON.stringify(snapshot), state: JSON.stringify(state), t, maxWords, rtype,
       }).lastInsertRowid);
       event(id, { kind: 'status', message: `管理员已提交报告${v.staged ? '暂存版本' : ''} r${v.seq}${v.label ? `（${v.label}）` : ''} 再次审议，进入待讨论队列` });
-      audit(actor, 'report.review', r.slug, { topic: pid, version: v.seq, reportBodyMaxWords: maxWords, originalBodyWords: originalWords });
+      audit(actor, 'report.review', r.slug, { topic: pid, version: v.seq, reportBodyMaxWords: maxWords, originalBodyWords: originalWords, reportType: rtype });
       return get(id);
     });
   }
@@ -361,14 +384,17 @@ export function createTopicStore(db, { audit, discussionModels }) {
     return out;
   }
 
-  function approve(id, actor, { reportBodyMaxWords } = {}) {
+  function approve(id, actor, { reportBodyMaxWords, reportType } = {}) {
     return db.tx(() => {
       const cur = get(id);
       if (!cur) throw new UserError('议题不存在', 404);
       const keep = reportBodyMaxWords === undefined || (reportBodyMaxWords === '' && cur.report_body_max_words === null);
       const maxWords = keep ? cur.report_body_max_words : reportBodyLimit(reportBodyMaxWords);
-      const t = transition(id, ['pending'], 'queued', { reviewed_at: now(), queued_at: now(), reject_reason: null, report_body_max_words: maxWords }, '管理员已通过审批，进入待讨论队列');
-      audit(actor, 'topic.approve', t.public_id, { title: t.title, reportBodyMaxWords: maxWords });
+      // 报告类型未传、留空或纯空白时保留提交人选择；显式值须在白名单内。审批入队后冻结。
+      const nextType = validReportType(reportType);
+      const rtype = nextType === null ? cur.report_type : nextType;
+      const t = transition(id, ['pending'], 'queued', { reviewed_at: now(), queued_at: now(), reject_reason: null, report_body_max_words: maxWords, report_type: rtype }, '管理员已通过审批，进入待讨论队列');
+      audit(actor, 'topic.approve', t.public_id, { title: t.title, reportBodyMaxWords: maxWords, reportType: rtype });
       return t;
     });
   }
@@ -385,8 +411,8 @@ export function createTopicStore(db, { audit, discussionModels }) {
     return t;
   }
 
-  /** 提交人修改后重新提交：保存被拒版本，议题回到待审批 */
-  function resubmit(publicId, { title, body, reportBodyMaxWords }) {
+  /** 提交人修改后重新提交：保存被拒版本，议题回到待审批。报告类型表单未传或留空时保留原选择，仅修改报告类型也计为有效改动 */
+  function resubmit(publicId, { title, body, reportBodyMaxWords, reportType }) {
     return db.tx(() => {
       const t = getByPublicId(publicId);
       if (!t || t.kind !== 'discussion') throw new UserError('议题不存在', 404);
@@ -402,18 +428,20 @@ export function createTopicStore(db, { audit, discussionModels }) {
       if (bb.tooLong) throw new UserError(`议题说明不能超过 ${TOPIC_BODY_MAX} 个字符`);
       const maxWords = reportBodyMaxWords === undefined || (reportBodyMaxWords === '' && t.report_body_max_words === null)
         ? t.report_body_max_words : reportBodyLimit(reportBodyMaxWords, REPORT_BODY_USER_MAX);
-      if (tt.text === t.title && bb.text === t.body && maxWords === t.report_body_max_words) throw new UserError('标题和说明均未修改，请按未通过原因调整后再提交');
+      const rtype = validReportType(reportType) ?? t.report_type;
+      // 严格比较：旧议题（NULL）显式选择类型即视为采用新审稿尺度，属有效改动
+      if (tt.text === t.title && bb.text === t.body && maxWords === t.report_body_max_words && rtype === t.report_type) throw new UserError('标题和说明均未修改，请按未通过原因调整后再提交');
       const waiting = db.get("SELECT COUNT(*) AS n FROM topics WHERE email = :mail AND status IN ('unverified', 'pending')", { mail: t.email }).n;
       if (waiting >= PENDING_PER_EMAIL) throw new UserError(`该邮箱已有 ${PENDING_PER_EMAIL} 个议题在等待校验或审批，请处理后再提交`, 429);
       const round = t.resubmits + 1;
       db.run(`INSERT INTO topic_revisions(topic_id, round, title, body, reject_reason, rejected_at)
         VALUES(:id, :round, :title, :body, :reason, :at)`, { id: t.id, round, title: t.title, body: t.body, reason: t.reject_reason, at: t.reviewed_at });
       const res = db.run(`UPDATE topics SET status = 'pending', title = :title, body = :body, resubmits = :round, resubmit_allowed = 0,
-          reject_reason = NULL, reviewed_at = NULL, queued_at = NULL, updated_at = :t, report_body_max_words = :maxWords
-        WHERE id = :id AND status = 'rejected' AND resubmits = :old`, { title: tt.text, body: bb.text, round, t: now(), id: t.id, old: t.resubmits, maxWords });
+          reject_reason = NULL, reviewed_at = NULL, queued_at = NULL, updated_at = :t, report_body_max_words = :maxWords, report_type = :rtype
+        WHERE id = :id AND status = 'rejected' AND resubmits = :old`, { title: tt.text, body: bb.text, round, t: now(), id: t.id, old: t.resubmits, maxWords, rtype });
       if (!Number(res.changes)) throw new UserError('议题状态已变化，请刷新页面后重试', 409);
       event(t.id, { kind: 'status', message: `提交人已修改议题并重新提交（第 ${round} 次），等待管理员审批` });
-      audit('submitter', 'topic.resubmit', t.public_id, { title: tt.text, round, reportBodyMaxWords: maxWords });
+      audit('submitter', 'topic.resubmit', t.public_id, { title: tt.text, round, reportBodyMaxWords: maxWords, reportType: rtype });
       return get(t.id);
     });
   }
@@ -862,6 +890,18 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
   const byReport = (reportId) => db.get("SELECT * FROM topics WHERE report_id = :rid AND kind = 'discussion' ORDER BY id DESC LIMIT 1", { rid: Number(reportId) || 0 }) || null;
 
+  /** 再审议的报告类型预选：按已应用记录回溯——产出该报告的读者议题，或终稿已写回报告且写回版本仍存在的
+   * 再审议任务（report_id/report_version_id 在版本写回时设置；丢弃写回版本会把 report_version_id 置空，
+   * 因此中断、已取消、未写回与写回被丢弃的审议都不参与，未生效或被撤销的修正不改变下次预选）。
+   * 无则返回 null（调用方默认 research）。中断的原任务重新排队继续使用自身冻结值，不走本回溯。 */
+  function inheritedReportType(reportId) {
+    const row = db.get(`SELECT report_type FROM topics
+      WHERE report_id = :rid AND report_type IS NOT NULL
+        AND (kind = 'discussion' OR report_version_id IS NOT NULL)
+      ORDER BY id DESC LIMIT 1`, { rid: Number(reportId) || 0 });
+    return row?.report_type || null;
+  }
+
   function purgeUnverified() {
     const cutoff = new Date(Date.now() - UNVERIFIED_TTL_HOURS * 3600000).toISOString();
     return db.tx(() => {
@@ -916,6 +956,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     get, getByPublicId, events, event, create, verifyByCode, verifyByToken, prepareVerifyResend, commitVerifyResend, prepareAccess, commitAccess, checkAccess,
     listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, resubmit, withdraw, revisions, cancel, requeue, resumeGuidance, remove,
     claim, report, complete, fail, linkReport, byReport, purgeUnverified, purgeRejected, createReportReview, latestReviews,
+    inheritedReportType,
     isOpen, setOpen,
     setPublicVisible,
     getMaintenanceGate, setMaintenanceGate, isMaintenanceBlocked,

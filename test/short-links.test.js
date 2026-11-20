@@ -159,7 +159,7 @@ test('v17 数据库升级到 v18 后，存量报告在启动时补齐互不相�
   db.close();
 
   db = openDb(path);
-  assert.equal(db.getMeta('schema_version'), '24');
+  assert.equal(db.getMeta('schema_version'), '25');
   assert.equal(db.get('SELECT COUNT(*) AS n FROM reports WHERE short_code IS NULL').n, 30);
   store = createStore(db);
   const codes = db.all('SELECT slug, short_code FROM reports ORDER BY id').map((r) => ({ ...r }));

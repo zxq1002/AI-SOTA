@@ -426,6 +426,9 @@ export const MIGRATIONS = [
   `ALTER TABLE topics ADD COLUMN report_version_id INTEGER REFERENCES versions(id) ON DELETE SET NULL;`,
   // v24：读者议题可在后台单独隐藏；默认显示，旧议题不受影响。
   `ALTER TABLE topics ADD COLUMN public_visible INTEGER NOT NULL DEFAULT 1 CHECK(public_visible IN (0, 1));`,
+  // v25：报告类型（差异化审稿口径）。可空列 + 三值约束保留旧行；旧任务的 NULL 沿用默认尺度（research）。
+  `ALTER TABLE topics ADD COLUMN report_type TEXT
+    CHECK(report_type IS NULL OR report_type IN ('strategy','research','implementation'));`,
 ];
 
 export function openDb(path) {
