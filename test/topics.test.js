@@ -271,8 +271,30 @@ test('报告类型：提交默认与校验、重提保留与仅改类型、审�
   db.run(`UPDATE topics SET report_type = NULL WHERE public_id = '${a.pid}'`);
   const legacy = await app.inject({ url: `/topics/${a.pid}`, cookies: { [a.grant.name]: a.grant.value } });
   assert.match(legacy.body, /报告类型 技术调研／选型/);
-  const adminLegacy = await app.inject({ url: `/admin/topics/${topicRow(db, a.pid).id}`, cookies: admin });
+  const aid = topicRow(db, a.pid).id;
+  const adminLegacy = await app.inject({ url: `/admin/topics/${aid}`, cookies: admin });
   assert.match(adminLegacy.body, /报告类型 技术调研／选型/);
+  // 旧议题审批表单提供「未设置」选项：提交空值沿用原规约（保持 NULL），不套用类型审稿尺度
+  assert.match(adminLegacy.body, /<option value="" selected>未设置（沿用旧任务规约）<\/option>/);
+  await post(app, `/admin/topics/${aid}/approve`, { _csrf: csrf, reportType: '' }, admin);
+  assert.equal(topicRow(db, a.pid).report_type, null, '提交「未设置」保持 NULL');
+  assert.equal(topicRow(db, a.pid).status, 'queued');
+  const briefNull = await app.inject({ url: `/internal/worker/topics/${aid}`, headers: worker });
+  assert.equal(briefNull.json().topic.reportType, null, '领取契约透传 null，执行器沿用原规约');
+  // 管理员为旧议题显式选择类型：采用新审稿尺度（服务层构造，避免触发路由提交限流）
+  const old2 = app.topics.create({ title: '旧议题采用类型', body: '说明', email: 'legacy2@example.com' });
+  db.run('UPDATE topics SET status = :pending, report_type = NULL WHERE id = :id', { pending: 'pending', id: old2.topic.id });
+  const old2Id = old2.topic.id;
+  const old2Page = await app.inject({ url: `/admin/topics/${old2Id}`, cookies: admin });
+  assert.match(old2Page.body, /<option value="" selected>未设置（沿用旧任务规约）<\/option>/);
+  await post(app, `/admin/topics/${old2Id}/approve`, { _csrf: csrf, reportType: 'research' }, admin);
+  assert.equal(topicRow(db, old2.topic.public_id).report_type, 'research', '显式选择为旧议题设置类型');
+
+  // 两端口径一致：非字符串（数组、对象、数字）显式值拒绝，与执行器 resolve_report_type 一致
+  for (const bad of [['strategy'], { reportType: 'strategy' }, 42]) {
+    assert.throws(() => app.topics.create({ title: '坏类型', body: '说明', email: 'type@example.com', reportType: bad }), /报告类型须为务虚研讨、技术调研或实施方案/, JSON.stringify(bad));
+    assert.throws(() => app.topics.approve(old2Id, 'test', { reportType: bad }), /报告类型须为务虚研讨、技术调研或实施方案/, JSON.stringify(bad));
+  }
 });
 
 test('后台可隐藏前台议题：默认显示，隐藏后列表与匿名详情不可见，提交人和管理员仍可查看', async () => {

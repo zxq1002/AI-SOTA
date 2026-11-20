@@ -2665,10 +2665,14 @@ def review_request(topic, base_record, materials, editorial_diff=""):
     # 标题为单行纯文本：尖括号一律换成全角、换行换成空格，任何写法都无法伪造或提前闭合标记
     title = re.sub(r"\s+", " ", str(topic.get("title") or "")).replace("<", "＜").replace(">", "＞")[:300]
     kind = "报告再审议（original.md 为提交时的原报告）" if topic.get("kind") == "report_review" else "读者议题"
+    # 旧任务（reportType 为 None）沿用原规约：终审任务书不附报告类型判定要点
     rtype = resolve_report_type(topic)
-    rtype_label, rtype_focus, rtype_blocking = REPORT_TYPES[rtype]
-    type_line = (f"类型：{kind}\n\n报告类型：{rtype}（{rtype_label}）。判定要点：正文应侧重{rtype_focus}；"
-                 f"该类型下足以阻断的典型问题：{rtype_blocking}。\n\n")
+    if rtype is None:
+        type_line = f"类型：{kind}\n\n"
+    else:
+        rtype_label, rtype_focus, rtype_blocking = REPORT_TYPES[rtype]
+        type_line = (f"类型：{kind}\n\n报告类型：{rtype}（{rtype_label}）。判定要点：正文应侧重{rtype_focus}；"
+                     f"该类型下足以阻断的典型问题：{rtype_blocking}。\n\n")
     if base_record:
         base = f"base.md 是第 2 轮复审实际送审的报告（{base_record.get('file')}，SHA-256 {base_record.get('sha256')}），diff.patch 是它到终稿的完整差异。"
     else:
@@ -4045,7 +4049,8 @@ def report_length_prompt(topic):
 
 
 # 报告类型（差异化审稿口径）：与站点 src/services/topics.js 的 REPORT_TYPES 白名单一致；
-# 旧任务领取响应缺字段或为 NULL 时按默认 research 处理，显式值不在白名单内直接报错。
+# 旧任务领取响应缺字段或值为 NULL/空串时返回 None，沿用原规约（不附类型要求，宿主与终审不套用默认尺度）；
+# 显式值不在白名单内或不是字符串时直接报错。
 REPORT_TYPES = {
     "strategy": ("务虚研讨／方向研判",
                  "推荐方向、排序理由、关键假设、适用边界与下一步验证",
@@ -4060,18 +4065,26 @@ REPORT_TYPES = {
 
 
 def resolve_report_type(topic):
-    """解析任务的报告类型；返回机器值。缺字段、None 或空串按默认 research，非法值明确报错。"""
+    """解析任务的报告类型；返回机器值或 None（旧任务未设置，沿用原规约）。
+    缺字段、None、空串或纯空白表示未设置；非字符串或不在白名单内的显式值明确报错。"""
     value = (topic or {}).get("reportType")
-    if value is None or value == "":
-        return "research"
-    if not isinstance(value, str) or value not in REPORT_TYPES:
+    if value is None:
+        return None
+    if not isinstance(value, str):
         raise RuntimeError("任务的报告类型无效，须为 strategy、research 或 implementation")
-    return value
+    if not value.strip():
+        return None
+    if value.strip() not in REPORT_TYPES:
+        raise RuntimeError("任务的报告类型无效，须为 strategy、research 或 implementation")
+    return value.strip()
 
 
 def report_type_prompt(topic):
-    """报告类型要求来自任务参数，不从不可信议题原文派生；覆盖宿主全阶段提示。"""
+    """报告类型要求来自任务参数，不从不可信议题原文派生；覆盖宿主全阶段提示。
+    旧任务（None）沿用原规约，不附类型要求。"""
     value = resolve_report_type(topic)
+    if value is None:
+        return ""
     label, focus, blocking = REPORT_TYPES[value]
     extra = ("务虚研讨可将具体版本号、测试矩阵、接口字段和审批细节交由后续方案验证，并在研究档案中保留意见；"
              "正文保留足以影响优先级、建设时机和结论的条件。" if value == "strategy" else "")

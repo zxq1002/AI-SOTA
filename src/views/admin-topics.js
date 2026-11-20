@@ -232,7 +232,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
       <p class="desc">${t.report_body_max_words != null ? html`报告正文最多 ${t.report_body_max_words} 字（附录不计）。` : '旧任务未设置篇幅限制，不追溯套用新上限。'}${t.result_md ? html`终稿正文实际 ${countReportBodyWords(t.result_md)} 字。` : ''}</p>
       ${t.status === 'pending' ? html`<form method="post" action="/admin/topics/${t.id}/approve">
         ${csrfField(csrf)}
-        ${reportTypeField({ value: t.report_type })}
+        ${reportTypeField({ value: t.report_type, legacy: t.report_type == null })}
         ${reportLengthField({ value: t.report_body_max_words, max: REPORT_BODY_ADMIN_MAX, required: t.report_body_max_words != null })}
         ${t.report_body_max_words == null ? html`<p class="hint">留空时沿用旧任务要求，不增加限制。</p>` : ''}
         <button class="btn primary" type="submit">通过审批</button>

@@ -27,9 +27,12 @@ export const REPORT_TYPES = {
 };
 export const REPORT_TYPE_DEFAULT = 'research';
 export const reportTypeLabel = (t) => REPORT_TYPES[t?.report_type] || REPORT_TYPES[REPORT_TYPE_DEFAULT];
-/** 显式值必须在白名单内；未传、空值或纯空白返回 null，由各入口决定默认或保留原值（口径与正文上限一致） */
+/** 显式值必须是字符串且在白名单内；未传、空值或纯空白返回 null，由各入口决定默认或保留原值。
+ * 非字符串输入（数组、对象、数字等）直接拒绝，与执行器 resolve_report_type 的口径一致。 */
 export function validReportType(value) {
-  const v = String(value ?? '').trim();
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new UserError('报告类型须为务虚研讨、技术调研或实施方案');
+  const v = value.trim();
   if (!v) return null;
   if (!Object.hasOwn(REPORT_TYPES, v)) throw new UserError('报告类型须为务虚研讨、技术调研或实施方案');
   return v;
@@ -233,8 +236,8 @@ export function createTopicStore(db, { audit, discussionModels }) {
         throw new UserError(`原报告正文为 ${originalWords} 字，超出可选范围，请明确选择 1000～20000 字的合法上限`);
       }
       const maxWords = reportBodyLimit(reportBodyMaxWords === undefined ? originalWords : reportBodyMaxWords);
-      const originalTopic = byReport(r.id);
-      const rtype = validReportType(reportType) ?? originalTopic?.report_type ?? REPORT_TYPE_DEFAULT;
+      // 报告类型按最新关联记录回溯预选（含前次再审议修正过的类型）；无关联或原值缺失时默认 research，管理员可显式覆盖
+      const rtype = validReportType(reportType) ?? inheritedReportType(r.id) ?? REPORT_TYPE_DEFAULT;
       const t = now();
       const pid = randomBytes(9).toString('base64url');
       const snapshot = { title, seq: v.seq, label: v.label, docDate: v.doc_date, markdown: v.content };
@@ -426,8 +429,8 @@ export function createTopicStore(db, { audit, discussionModels }) {
       const maxWords = reportBodyMaxWords === undefined || (reportBodyMaxWords === '' && t.report_body_max_words === null)
         ? t.report_body_max_words : reportBodyLimit(reportBodyMaxWords, REPORT_BODY_USER_MAX);
       const rtype = validReportType(reportType) ?? t.report_type;
-      if (tt.text === t.title && bb.text === t.body && maxWords === t.report_body_max_words
-        && (rtype || REPORT_TYPE_DEFAULT) === (t.report_type || REPORT_TYPE_DEFAULT)) throw new UserError('标题和说明均未修改，请按未通过原因调整后再提交');
+      // 严格比较：旧议题（NULL）显式选择类型即视为采用新审稿尺度，属有效改动
+      if (tt.text === t.title && bb.text === t.body && maxWords === t.report_body_max_words && rtype === t.report_type) throw new UserError('标题和说明均未修改，请按未通过原因调整后再提交');
       const waiting = db.get("SELECT COUNT(*) AS n FROM topics WHERE email = :mail AND status IN ('unverified', 'pending')", { mail: t.email }).n;
       if (waiting >= PENDING_PER_EMAIL) throw new UserError(`该邮箱已有 ${PENDING_PER_EMAIL} 个议题在等待校验或审批，请处理后再提交`, 429);
       const round = t.resubmits + 1;
@@ -887,6 +890,15 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
   const byReport = (reportId) => db.get("SELECT * FROM topics WHERE report_id = :rid AND kind = 'discussion' ORDER BY id DESC LIMIT 1", { rid: Number(reportId) || 0 }) || null;
 
+  /** 再审议的报告类型预选：按最新记录回溯——最近一次关联该报告且已明确类型的任务（含前次再审议修正过的类型），
+   * 无则返回 null（调用方默认 research）。读者议题与再审议任务都参与回溯，保证二次审议继承前次修正。 */
+  function inheritedReportType(reportId) {
+    const row = db.get(`SELECT report_type FROM topics
+      WHERE (report_id = :rid OR (kind = 'report_review' AND source_report_id = :rid)) AND report_type IS NOT NULL
+      ORDER BY id DESC LIMIT 1`, { rid: Number(reportId) || 0 });
+    return row?.report_type || null;
+  }
+
   function purgeUnverified() {
     const cutoff = new Date(Date.now() - UNVERIFIED_TTL_HOURS * 3600000).toISOString();
     return db.tx(() => {
@@ -941,6 +953,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     get, getByPublicId, events, event, create, verifyByCode, verifyByToken, prepareVerifyResend, commitVerifyResend, prepareAccess, commitAccess, checkAccess,
     listPublic, pendingCount, queuePosition, queueBusy, listAdmin, counts, approve, reject, resubmit, withdraw, revisions, cancel, requeue, resumeGuidance, remove,
     claim, report, complete, fail, linkReport, byReport, purgeUnverified, purgeRejected, createReportReview, latestReviews,
+    inheritedReportType,
     isOpen, setOpen,
     setPublicVisible,
     getMaintenanceGate, setMaintenanceGate, isMaintenanceBlocked,

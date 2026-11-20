@@ -205,7 +205,7 @@ function resubmitForm(topic, values, error) {
         <textarea id="r-body" name="body" required maxlength="${TOPIC_BODY_MAX}" rows="8" data-counter="r-body-n">${v.body}</textarea>
         <span class="hint"><span id="r-body-n">${[...v.body].length}</span> / ${TOPIC_BODY_MAX} 字符；提交后议题回到管理员审批，无需再次校验邮箱。</span>
       </div>
-      ${reportTypeField({ value: v.reportType !== undefined ? v.reportType : topic.report_type })}
+      ${reportTypeField({ value: v.reportType !== undefined ? v.reportType : topic.report_type, legacy: topic.report_type == null })}
       ${reportLengthField({ value: v.reportBodyMaxWords === undefined ? topic.report_body_max_words : v.reportBodyMaxWords, required: topic.report_body_max_words != null })}
       ${topic.report_body_max_words == null ? html`<p class="hint">旧议题未设置篇幅限制；留空时沿用原要求。</p>` : ''}
       <button class="btn primary" type="submit">重新提交审批</button>

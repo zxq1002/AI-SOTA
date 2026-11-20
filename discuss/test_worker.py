@@ -374,15 +374,24 @@ class PromptsAndParsing(unittest.TestCase):
 
     def test_report_type_spec_reaches_all_stage_prompts_and_final_review(self):
         wd = worker.HOME / "debates" / "007-sota-x"
-        # 缺字段、None 或空串按默认 research；显式非法值明确报错
-        self.assertEqual(worker.resolve_report_type({}), "research")
-        self.assertEqual(worker.resolve_report_type({"reportType": None}), "research")
-        self.assertEqual(worker.resolve_report_type({"reportType": ""}), "research")
+        # 缺字段、None、空串或纯空白表示旧任务未设置：返回 None 沿用原规约；非字符串或非法显式值报错
+        self.assertIsNone(worker.resolve_report_type({}))
+        self.assertIsNone(worker.resolve_report_type({"reportType": None}))
+        self.assertIsNone(worker.resolve_report_type({"reportType": ""}))
+        self.assertIsNone(worker.resolve_report_type({"reportType": "  "}))
         self.assertEqual(worker.resolve_report_type({"reportType": "strategy"}), "strategy")
-        for bad in ("whitepaper", "RESEARCH", 5, {"research": True}, ["research"]):
+        self.assertEqual(worker.resolve_report_type({"reportType": " implementation "}), "implementation")
+        for bad in ("whitepaper", "RESEARCH", 5, True, {"research": True}, ["research"]):
             with self.assertRaises(RuntimeError):
                 worker.resolve_report_type({"reportType": bad})
-        # 全阶段宿主提示均含类型要求、正文重点与阻断口径，并要求写入各席任务书
+        # 旧任务（未设置）：全阶段宿主提示、续做前修订与终审任务书均不附类型要求，不套用默认尺度
+        for key, _, _ in worker.STAGES:
+            self.assertNotIn("报告类型要求", worker.build_prompt(wd, key), key)
+        self.assertNotIn("报告类型要求", worker.build_prompt(wd, worker.RESUME_REVISION))
+        rr_none = worker.review_request({}, None, {})
+        self.assertIn("类型：读者议题", rr_none)
+        self.assertNotIn("报告类型：", rr_none)
+        # 显式类型：全阶段宿主提示均含类型要求、正文重点与阻断口径，并要求写入各席任务书
         topic = {"reportType": "implementation"}
         for key, _, _ in worker.STAGES:
             p = worker.build_prompt(wd, key, topic)
@@ -391,12 +400,9 @@ class PromptsAndParsing(unittest.TestCase):
             self.assertIn("关键步骤无法执行，验收缺失，建设准入或回退条件冲突", p, key)
             self.assertIn("写入正式任务文本（Task）", p, key)
         self.assertIn("报告类型要求", worker.build_prompt(wd, worker.RESUME_REVISION, topic))
-        # 旧任务缺字段沿用默认尺度
-        default_p = worker.build_prompt(wd, "draft")
-        self.assertIn("research（技术调研／选型（默认））", default_p)
         # strategy 的差异化边界说明只出现在 strategy
         self.assertIn("后续方案验证", worker.build_prompt(wd, "draft", {"reportType": "strategy"}))
-        self.assertNotIn("后续方案验证", default_p)
+        self.assertNotIn("后续方案验证", worker.build_prompt(wd, "draft", {"reportType": "research"}))
         # 非法类型在构建提示时即报错，不会落到提示词
         with self.assertRaises(RuntimeError):
             worker.build_prompt(wd, "draft", {"reportType": "oops"})
@@ -405,8 +411,6 @@ class PromptsAndParsing(unittest.TestCase):
         self.assertIn("报告类型：strategy（务虚研讨／方向研判）", rr)
         self.assertIn("推荐方向、排序理由、关键假设、适用边界与下一步验证", rr)
         self.assertIn("前提变化足以改变推荐", rr)
-        rr2 = worker.review_request({}, None, {})
-        self.assertIn("报告类型：research（技术调研／选型（默认））", rr2)
         with self.assertRaises(RuntimeError):
             worker.review_request({"reportType": "oops"}, None, {})
 

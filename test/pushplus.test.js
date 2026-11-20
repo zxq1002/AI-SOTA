@@ -170,6 +170,46 @@ test('HTTP 成功但业务码未知或响应无法判读：停止并标记送达
     assert.equal(e.outcome, 'unknown');
     return true;
   });
+  // 缺码形态不隐式转成 0：null、空串、false 与缺失均归「响应无法判读」而非「未知业务码 0」
+  for (const body of [{ msg: 'no code' }, { code: null, msg: 'x' }, { code: '', msg: 'x' }, { code: false, msg: 'x' }]) {
+    const missing = createPushNotifier(cfg, responder([json(body)]));
+    await assert.rejects(missing.send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async () => {} }), (e) => {
+      assert.equal(e.category, 'unreadable', JSON.stringify(body));
+      assert.equal(e.code, null, JSON.stringify(body));
+      assert.match(e.message, /无法判读/, JSON.stringify(body));
+      return true;
+    });
+  }
+});
+
+test('响应体读取超时或断连进入重试；仅 JSON 格式错误归为无法判读', async () => {
+  const hangBody = () => ({ ok: true, status: 200, json: () => Promise.reject(timeoutError()) });
+  // 200 响应头后挂起响应体：按请求超时进入退避重试，恢复后受理
+  const recovers = createPushNotifier(cfg, responder([hangBody(), accepted('SP-BODY')]));
+  const waits = [];
+  const receipt = await recovers.send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async (ms) => { waits.push(ms); } });
+  assert.deepEqual(receipt, { status: 'accepted', serial: 'SP-BODY', attempts: 2 });
+  assert.deepEqual(waits, [3000]);
+  // 连续三次响应体超时：3 秒、9 秒退避后拒绝，保留「请求超时，送达未知」
+  const alwaysHang = createPushNotifier(cfg, responder([hangBody()]));
+  await assert.rejects(alwaysHang.send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async () => {} }), (e) => {
+    assert.equal(e.category, 'timeout');
+    assert.equal(e.attempts, 3);
+    assert.equal(e.timedOut, true);
+    return true;
+  });
+  // 响应体读取中断连（非超时、非 JSON 语法错误）：按连接失败重试
+  const dropped = () => ({ ok: true, status: 200, json: () => Promise.reject(new TypeError('terminated')) });
+  const reconnect = createPushNotifier(cfg, responder([dropped(), accepted('SP-DROP')]));
+  assert.deepEqual(await reconnect.send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async () => {} }),
+    { status: 'accepted', serial: 'SP-DROP', attempts: 2 });
+  // JSON 语法错误（无法判读）不重试
+  const badJson = createPushNotifier(cfg, responder([{ ok: true, status: 200, json: () => Promise.reject(new SyntaxError('Unexpected token')) }]));
+  await assert.rejects(badJson.send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async () => {} }), (e) => {
+    assert.equal(e.category, 'unreadable');
+    assert.equal(e.attempts, 1);
+    return true;
+  });
 });
 
 test('其他 HTTP 拒绝（4xx）：不重试，缺少可判读回执标记送达未知', async () => {
@@ -203,12 +243,19 @@ test('连接失败按可恢复处理：重试后受理', async () => {
   assert.deepEqual(receipt, { status: 'accepted', serial: 'SP-N', attempts: 2 });
 });
 
-test('超时后转为明确拒绝：终态为发送失败而非送达未知', async () => {
+test('首次超时、后续明确拒绝：停止重试并保留业务码，整次通知按「请求超时，送达未知」记录', async () => {
   const fetchImpl = responder([timeoutError, json({ code: 900, msg: '受限' })]);
   const pusher = createPushNotifier(cfg, fetchImpl);
-  await assert.rejects(pusher.send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async () => {} }), (e) => {
+  const waits = [];
+  await assert.rejects(pusher.send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async (ms) => { waits.push(ms); } }), (e) => {
     assert.equal(e.category, 'rejected');
-    assert.equal(e.outcome, 'failed');
+    assert.equal(e.code, 900);
+    assert.equal(e.attempts, 2);
+    // 首次超时的请求可能已被上游受理：整次通知终态为「请求超时，送达未知」，业务码与尝试次数保留
+    assert.equal(e.timedOut, true);
+    assert.ok(e.message.includes('业务码 900'));
     return true;
   });
+  assert.deepEqual(waits, [3000]);
+  assert.equal(fetchImpl.callCount(), 2);
 });

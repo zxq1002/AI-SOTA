@@ -53,7 +53,6 @@ export function createPushNotifier(config, fetchImpl = globalThis.fetch) {
   // 单次请求：受理返回 { serial }；否则抛出带分类的 PushPlusError（retryable 表示可在额度内重试）
   async function requestOnce(msg) {
     let res;
-    let data = null;
     try {
       res = await fetchImpl('https://www.pushplus.plus/send', {
         method: 'POST',
@@ -61,16 +60,33 @@ export function createPushNotifier(config, fetchImpl = globalThis.fetch) {
         body: JSON.stringify({ token: p.token, title: String(msg.title).slice(0, 100), content: msg.content, template: 'txt', channel: isPushChannel(msg.channel) ? msg.channel : (isPushChannel(p.channel) ? p.channel : DEFAULT_PUSH_CHANNEL) }),
         signal: AbortSignal.timeout(10000),
       });
-      // 每次请求与读取响应共用同一 10 秒时限（AbortSignal 覆盖响应体读取）
-      data = await res.json().catch(() => null);
     } catch (e) {
+      // 请求阶段超时或连接失败：可恢复，进入退避重试
       const timeout = e?.name === 'TimeoutError' || e?.name === 'AbortError';
       throw new PushPlusError(timeout ? '请求超时' : `连接失败：${e?.message || e}`, {
         category: timeout ? 'timeout' : 'network', outcome: 'unknown',
       });
     }
+    // 每次请求与读取响应共用同一 10 秒时限（AbortSignal 覆盖响应体读取）。
+    // 响应体读取超时或断连与请求阶段同样进入重试；只有 JSON 格式错误归为无法判读。
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (e) {
+      if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
+        throw new PushPlusError('请求超时', { category: 'timeout', outcome: 'unknown' });
+      }
+      if (!(e instanceof SyntaxError)) {
+        throw new PushPlusError(`连接失败：${e?.message || e}`, { category: 'network', outcome: 'unknown' });
+      }
+      data = null;
+    }
     const body = data && typeof data === 'object' ? data : null;
-    const code = body && Number.isFinite(Number(body.code)) ? Number(body.code) : null;
+    // 业务码只接受数字或非空数字串：null/空串/布尔等缺失形态不隐式转成 0，归为响应无法判读
+    const rawCode = body === null ? undefined : body.code;
+    const code = (typeof rawCode === 'number' && Number.isFinite(rawCode))
+      || (typeof rawCode === 'string' && rawCode.trim() !== '' && Number.isFinite(Number(rawCode)))
+      ? Number(rawCode) : null;
 
     if (res.ok) {
       if (code === 200) {
@@ -135,8 +151,9 @@ export function createPushNotifier(config, fetchImpl = globalThis.fetch) {
           if (!RETRYABLE.has(lastError.category)) break;
         }
       }
-      // 已有超时请求且最终未获确认时保留「请求超时，送达未知」：请求可能已被上游接收
-      if (lastError && sawTimeout && lastError.outcome === 'unknown') lastError.timedOut = true;
+      // 已有超时请求且最终未确认受理（含后续明确拒绝）：整次通知保留「请求超时，送达未知」——
+      // 首次超时的请求可能已被上游受理，明确拒绝的业务码与尝试次数仍保留在错误信息中。
+      if (lastError && sawTimeout) lastError.timedOut = true;
       throw lastError;
     },
   };

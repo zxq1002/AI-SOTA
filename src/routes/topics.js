@@ -93,10 +93,12 @@ export function createTopicRoutes(d) {
   function pushFailureText(e) {
     if (!(e instanceof PushPlusError)) return `${e?.message || e}`;
     const bits = [e.message];
-    if (e.code !== null && e.code !== undefined) bits.push(`业务码 ${e.code}`);
-    else if (e.httpStatus) bits.push(`HTTP ${e.httpStatus}`);
+    // 错误信息已包含业务码或 HTTP 状态时不重复拼接
+    if (e.code !== null && e.code !== undefined && !e.message.includes(`业务码 ${e.code}`)) bits.push(`业务码 ${e.code}`);
+    else if (e.httpStatus && !e.message.includes(`HTTP ${e.httpStatus}`)) bits.push(`HTTP ${e.httpStatus}`);
     if (e.attempts) bits.push(`尝试 ${e.attempts} 次`);
-    const finalState = e.outcome === 'unknown' ? (e.timedOut ? '请求超时，送达未知' : '送达未知') : '发送失败';
+    // 已有超时请求且最终未确认受理（含后续明确拒绝）：整次通知按「请求超时，送达未知」记录，首次请求可能已被上游受理
+    const finalState = e.timedOut ? '请求超时，送达未知' : (e.outcome === 'unknown' ? '送达未知' : '发送失败');
     return `${bits.join('，')}，${finalState}`;
   }
 
@@ -481,7 +483,7 @@ export function createTopicRoutes(d) {
       if (!report) return notFound(reply, req);
       const version = store.getVersionById(report.staged_version_id || report.current_version_id);
       return sendHtml(reply, atv.reportReviewPage({ report, review: topics.latestReviews([report.id]).get(report.id),
-        originalBodyWords: countReportBodyWords(version?.content), reportType: topics.byReport(report.id)?.report_type, worker: workerStatus(), ...ctx(req, reply) }));
+        originalBodyWords: countReportBodyWords(version?.content), reportType: topics.inheritedReportType(report.id), worker: workerStatus(), ...ctx(req, reply) }));
     });
 
     admin.post('/admin/reports/:id/review', async (req, reply) => {
