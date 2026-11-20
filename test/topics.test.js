@@ -1285,6 +1285,28 @@ test('后台设置独立开关：开启/关闭议题申请，前台与接口响�
   assert.equal(allowedPost.statusCode, 303);
 });
 
+test('动态长消息折叠展示并保留换行，短消息原样', async () => {
+  const { app, sent } = await makeApp();
+  const { pid, grant } = await submitVerified(app, sent);
+  const id = app.topics.getByPublicId(pid).id;
+  app.topics.approve(id, 'test');
+  const claim = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  const report = (kind, stage, message) => app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/report`, headers: worker,
+    payload: { kind, stage, message, generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken } });
+  const long = '一、依据：verdict.json 与五席 responses/critiques、synthesis。\n二、修订：\n1）第八节降级条改为分立表述；\n2）P0-2 现状改写为各自触发。';
+  await report('info', 'resume-r4', long);
+  await report('stage', 'r1', '三方立场已形成');
+  const { cookie } = await adminCookie(app);
+  const adminPage = await app.inject({ url: `/admin/topics/${id}`, cookies: { rs_sess: cookie } });
+  assert.equal((adminPage.body.match(/evt-fold/g) || []).length, 1, '长消息折叠、短消息不折叠');
+  assert.match(adminPage.body, /一、依据：verdict\.json 与五席 responses\/critiques、synthesis。\s*<details class="evt-fold">/);
+  assert.match(adminPage.body, /<div class="evt-msg">一、依据：verdict\.json[^\n]*\n二、修订：/, '展开区保留原始换行（配合 pre-wrap 显示）');
+  assert.match(adminPage.body, /展开全文（\d+ 字）/);
+  const publicPage = await app.inject({ url: `/topics/${pid}`, cookies: { [grant.name]: grant.value } });
+  assert.match(publicPage.body, /evt-fold/);
+  assert.match(publicPage.body, /evt-body/);
+});
+
 test('重新排队显示上次判定，续做说明仅交给本次领取和恢复', async () => {
   const { app, sent } = await makeApp();
   const { pid, grant } = await submitVerified(app, sent);

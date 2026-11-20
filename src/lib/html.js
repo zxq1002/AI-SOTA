@@ -25,6 +25,17 @@ export function html(strings, ...vals) {
   return new Raw(out);
 }
 
+// 议题动态消息：短消息原样；长消息（超 120 字或含换行）折叠为首行预览，展开后按原始换行显示
+const EVENT_INLINE_MAX = 120;
+export function eventMessage(message) {
+  const text = String(message ?? '');
+  if (!text) return '';
+  if (text.length <= EVENT_INLINE_MAX && !text.includes('\n')) return text;
+  const firstLine = text.split('\n')[0].trim();
+  const preview = firstLine.length > EVENT_INLINE_MAX ? `${firstLine.slice(0, EVENT_INLINE_MAX)}…` : firstLine;
+  return html`${preview} <details class="evt-fold"><summary>展开全文（${text.length} 字）</summary><div class="evt-msg">${text}</div></details>`;
+}
+
 // 格式化日期（UTC ISO → 本地可读）；服务端统一按 Asia/Shanghai 展示
 const fmtDate = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
