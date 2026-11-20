@@ -6,7 +6,8 @@ import { createPushNotifier, PushPlusError, PUSH_CODE_STOP_ACCOUNT, PUSH_CODE_ST
 const cfg = { pushplus: { token: 'test-token' } };
 const msg = { title: '标题', content: '正文' };
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-const accepted = (data) => json({ code: 200, msg: 'ok', data: { data } });
+// 官方 /send 异步响应：code 200 时流水号直接放在 data 字段（字符串），见消息接口文档
+const accepted = (data) => json({ code: 200, msg: '请求成功', data });
 const timeoutError = () => { const e = new Error('The operation was aborted due to timeout'); e.name = 'TimeoutError'; return e; };
 
 // 逐步响应：第 i 次调用取 steps[i]，越界沿用最后一步；函数值表示抛出；Response 每次调用克隆一份
@@ -28,21 +29,26 @@ test('未配置令牌返回 null', () => {
 });
 
 test('受理返回结构化回执；受理即停不等待', async () => {
-  const fetchImpl = responder([accepted('SP123')]);
+  const fetchImpl = responder([accepted('3cbc5eab19fe512e80677540fbde332a')]);
   const waits = [];
   const pusher = createPushNotifier(cfg, fetchImpl);
   const receipt = await pusher.send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async (ms) => { waits.push(ms); } });
-  assert.deepEqual(receipt, { status: 'accepted', serial: 'SP123', attempts: 1 });
+  assert.deepEqual(receipt, { status: 'accepted', serial: '3cbc5eab19fe512e80677540fbde332a', attempts: 1 });
   assert.equal(fetchImpl.callCount(), 1);
   assert.deepEqual(waits, []);
 });
 
-test('受理但缺少流水号时 serial 为 null', async () => {
-  const pusher = createPushNotifier(cfg, responder([accepted(null), accepted(''), accepted(undefined)]));
+test('受理但缺少流水号时 serial 为 null；data 为对象时按 batchSend 形态取 shortCode', async () => {
+  const missing = createPushNotifier(cfg, responder([accepted(null), accepted(''), accepted(undefined)]));
   for (let i = 0; i < 3; i++) {
-    const receipt = await pusher.send(msg);
+    const receipt = await missing.send(msg);
     assert.deepEqual(receipt, { status: 'accepted', serial: null, attempts: 1 });
   }
+  // 兜底：若上游按 batchSend 形态返回对象，取 shortCode（或 data）作为流水号
+  const shaped = createPushNotifier(cfg, responder([json({ code: 200, data: { shortCode: 'SC-9', code: 200 } })]));
+  assert.deepEqual(await shaped.send(msg), { status: 'accepted', serial: 'SC-9', attempts: 1 });
+  const nested = createPushNotifier(cfg, responder([json({ code: 200, data: { data: 'NEST-1' } })]));
+  assert.deepEqual(await nested.send(msg), { status: 'accepted', serial: 'NEST-1', attempts: 1 });
 });
 
 test('首次超时、第二次受理：按 3 秒退避重试一次', async () => {

@@ -235,6 +235,10 @@ test('报告类型：提交默认与校验、重提保留与仅改类型、审�
   const bid = topicRow(db, b.pid).id;
   await post(app, `/admin/topics/${bid}/approve`, { _csrf: csrf, reportType: 'implementation' }, admin);
   assert.equal(topicRow(db, b.pid).report_type, 'implementation');
+  // 纯空白与留空同口径：保留提交人原选择，不按非法值拒绝
+  const w = await submitVerified(app, sent, { title: '空白类型议题', email: 'w@example.com', reportType: 'strategy' });
+  await post(app, `/admin/topics/${topicRow(db, w.pid).id}/approve`, { _csrf: csrf, reportType: '   ' }, admin);
+  assert.equal(topicRow(db, w.pid).report_type, 'strategy', '纯空白按留空保留原值');
   const c = await submitVerified(app, sent, { title: '审批非法类型', email: 'c@example.com' });
   const cid = topicRow(db, c.pid).id;
   const denied = await post(app, `/admin/topics/${cid}/approve`, { _csrf: csrf, reportType: 'synthesis' }, admin);

@@ -27,10 +27,10 @@ export const REPORT_TYPES = {
 };
 export const REPORT_TYPE_DEFAULT = 'research';
 export const reportTypeLabel = (t) => REPORT_TYPES[t?.report_type] || REPORT_TYPES[REPORT_TYPE_DEFAULT];
-/** 显式值必须在白名单内；空值返回 null，由各入口决定默认或保留原值 */
+/** 显式值必须在白名单内；未传、空值或纯空白返回 null，由各入口决定默认或保留原值（口径与正文上限一致） */
 export function validReportType(value) {
-  if (value === undefined || value === null || value === '') return null;
-  const v = String(value).trim();
+  const v = String(value ?? '').trim();
+  if (!v) return null;
   if (!Object.hasOwn(REPORT_TYPES, v)) throw new UserError('报告类型须为务虚研讨、技术调研或实施方案');
   return v;
 }
@@ -387,8 +387,9 @@ export function createTopicStore(db, { audit, discussionModels }) {
       if (!cur) throw new UserError('议题不存在', 404);
       const keep = reportBodyMaxWords === undefined || (reportBodyMaxWords === '' && cur.report_body_max_words === null);
       const maxWords = keep ? cur.report_body_max_words : reportBodyLimit(reportBodyMaxWords);
-      // 报告类型未传或留空时保留提交人选择；显式值须在白名单内。审批入队后冻结。
-      const rtype = reportType === undefined || reportType === '' ? cur.report_type : validReportType(reportType);
+      // 报告类型未传、留空或纯空白时保留提交人选择；显式值须在白名单内。审批入队后冻结。
+      const nextType = validReportType(reportType);
+      const rtype = nextType === null ? cur.report_type : nextType;
       const t = transition(id, ['pending'], 'queued', { reviewed_at: now(), queued_at: now(), reject_reason: null, report_body_max_words: maxWords, report_type: rtype }, '管理员已通过审批，进入待讨论队列');
       audit(actor, 'topic.approve', t.public_id, { title: t.title, reportBodyMaxWords: maxWords, reportType: rtype });
       return t;

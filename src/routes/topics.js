@@ -100,15 +100,24 @@ export function createTopicRoutes(d) {
     return `${bits.join('，')}，${finalState}`;
   }
 
-  function recordPushResult(t, title, receipt, error) {
-    const message = receipt
-      ? `管理员 PushPlus 通知已受理（${title}，${receipt.serial ? `流水号 ${receipt.serial}` : '缺少流水号'}，尝试 ${receipt.attempts} 次）`
-      : `管理员 PushPlus 通知发送失败（${title}）：${pushFailureText(error)}`;
+  function recordNotifyEvent(t, message) {
     try {
       if (topics.get(t.id)?.public_id === t.public_id) topics.event(t.id, { kind: 'notify', message, internal: true });
     } catch (recordError) {
       log.error(recordError, `议题 ${t.public_id} 通知结果记录写入失败`);
     }
+  }
+
+  // 共享客户端回执为对象；注入的桩推送可能返回任意值（如数组 push 的返回长度甚至 undefined），
+  // 非对象回执一律按「已受理（缺少流水号，1 次）」记录，避免出现「尝试 undefined 次」。
+  function recordPushResult(t, title, receipt) {
+    const serial = receipt && typeof receipt === 'object' && receipt.serial ? String(receipt.serial) : null;
+    const attempts = receipt && typeof receipt === 'object' && Number.isInteger(receipt.attempts) ? receipt.attempts : 1;
+    recordNotifyEvent(t, `管理员 PushPlus 通知已受理（${title}，${serial ? `流水号 ${serial}` : '缺少流水号'}，尝试 ${attempts} 次）`);
+  }
+
+  function recordPushFailure(t, title, e) {
+    recordNotifyEvent(t, `管理员 PushPlus 通知发送失败（${title}）：${pushFailureText(e)}`);
   }
 
   function notifyAdmin(t, notice = pendingApprovalPush) {
@@ -119,10 +128,10 @@ export function createTopicRoutes(d) {
     const jobs = [];
     if (pusher && s.push.enabled) jobs.push(['PushPlus', () => Promise.resolve()
       .then(() => pusher.send({ ...msg, channel: s.push.channel }, { maxAttempts: 3, backoffMs: [3000, 9000] }))
-      .then((receipt) => recordPushResult(t, msg.title, receipt || { serial: null, attempts: 1 }))
+      .then((receipt) => recordPushResult(t, msg.title, receipt))
       .catch((e) => {
         log.error(e, `议题 ${t.public_id} 管理员PushPlus通知发送失败`);
-        recordPushResult(t, msg.title, null, e);
+        recordPushFailure(t, msg.title, e);
       })]);
     if (mailer && s.mail.enabled && s.mail.to) {
       jobs.push(['邮件', () => mailer.send({ to: s.mail.to, subject: `【${config.brandName}】${msg.title}`.slice(0, 160), text: `${msg.content}${mail.sign()}` })]);

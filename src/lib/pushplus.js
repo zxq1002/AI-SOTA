@@ -73,9 +73,12 @@ export function createPushNotifier(config, fetchImpl = globalThis.fetch) {
 
     if (res.ok) {
       if (code === 200) {
-        // 流水号取响应的 data.data；缺失时为 null，由调用方标记「已受理（缺少流水号）」
-        const raw = body.data?.data;
-        const serial = raw === null || raw === undefined ? null : String(raw).trim() || null;
+        // 官方 /send 异步响应把消息流水号直接放在 data 字段（字符串）；缺失时为 null，
+        // 由调用方标记「已受理（缺少流水号）」。data 为对象时按 batchSend 形态取 shortCode/data 兜底。
+        const raw = body.data;
+        let serial = null;
+        if (typeof raw === 'string') serial = raw.trim() || null;
+        else if (raw && typeof raw === 'object') serial = String(raw.shortCode ?? raw.data ?? '').trim() || null;
         return { serial };
       }
       if (code !== null && CODE_RETRY.has(code)) {
