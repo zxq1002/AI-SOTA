@@ -295,6 +295,22 @@ test('报告类型：提交默认与校验、重提保留与仅改类型、审�
     assert.throws(() => app.topics.create({ title: '坏类型', body: '说明', email: 'type@example.com', reportType: bad }), /报告类型须为务虚研讨、技术调研或实施方案/, JSON.stringify(bad));
     assert.throws(() => app.topics.approve(old2Id, 'test', { reportType: bad }), /报告类型须为务虚研讨、技术调研或实施方案/, JSON.stringify(bad));
   }
+
+  // 旧议题重提：首次因内容未修改被拒后，重渲染表单仍预选「未设置」；仅修改标题重提后保留 NULL
+  const lr = app.topics.create({ title: '旧议题重提', body: '说明', email: 'lr@example.com' });
+  db.run('UPDATE topics SET status = :pending, report_type = NULL WHERE id = :id', { pending: 'pending', id: lr.topic.id });
+  await post(app, `/admin/topics/${lr.topic.id}/reject`, { _csrf: csrf, reason: '请收窄范围', allow_resubmit: '1' }, admin);
+  const lrAccess = await post(app, `/topics/${lr.topic.public_id}/access`, { code: lr.accessCode });
+  assert.equal(lrAccess.statusCode, 303);
+  const lrGrant = lrAccess.cookies.find((x) => x.name.startsWith('rs_t'));
+  const lrMine = { [lrGrant.name]: lrGrant.value };
+  let lrRes = await post(app, `/topics/${lr.topic.public_id}/resubmit`, { title: '旧议题重提', body: '说明', reportType: '' }, lrMine);
+  assert.equal(lrRes.statusCode, 400);
+  assert.match(lrRes.body, /标题和说明均未修改/);
+  assert.match(lrRes.body, /<option value="" selected>未设置（沿用旧任务规约）<\/option>/, '校验失败重渲染仍预选「未设置」而非 research');
+  lrRes = await post(app, `/topics/${lr.topic.public_id}/resubmit`, { title: '旧议题重提（收窄）', body: '说明', reportType: '' }, lrMine);
+  assert.equal(lrRes.statusCode, 303, '仅修改标题重提成功');
+  assert.equal(topicRow(db, lr.topic.public_id).report_type, null, '重提后仍保留 NULL，不静默套用新审稿尺度');
 });
 
 test('后台可隐藏前台议题：默认显示，隐藏后列表与匿名详情不可见，提交人和管理员仍可查看', async () => {

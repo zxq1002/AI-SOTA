@@ -271,12 +271,17 @@ test('报告再审议的报告类型：按报告关联预选原议题类型，�
   const t2 = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000, reportType: 'strategy' }, 'test');
   assert.equal(t2.report_type, 'strategy', '管理员可覆盖');
   s.app.topics.cancel(t2.id, 'test');
-  // 二次审议按最新记录回溯：继承前次再审议修正过的类型，而非只看产出报告的读者议题
+  // 已取消的再审议不参与预选回溯：被放弃的修正不改变下次默认类型，恢复按原议题（implementation）
   const t3 = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000 }, 'test');
-  assert.equal(t3.report_type, 'strategy', '二次审议继承前次修正');
+  assert.equal(t3.report_type, 'implementation', '取消的审议不改变下次默认类型');
   s.app.topics.cancel(t3.id, 'test');
   page = await s.app.inject({ url: `/admin/reports/${r.id}/review`, cookies: s.cookies });
-  assert.match(page.body, /<option value="strategy" selected>/, '表单预填同样按最新记录回溯');
+  assert.match(page.body, /<option value="implementation" selected>/, '表单预填恢复按有效记录回溯');
+  // 完成过的再审议仍被继承：前次修正对二次审议有效
+  s.db.run("UPDATE topics SET status = 'completed', report_id = :rid WHERE id = :id", { rid: r.id, id: t2.id });
+  const t4 = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000 }, 'test');
+  assert.equal(t4.report_type, 'strategy', '完成的审议修正被二次审议继承');
+  s.app.topics.cancel(t4.id, 'test');
   // 非法值拒绝且不创建任务
   const before = s.db.get("SELECT COUNT(*) AS n FROM topics WHERE kind = 'report_review'").n;
   await s.denied(s.post(`/admin/reports/${r.id}/review`, { version: r.current_version_id, reportBodyMaxWords: 1000, reportType: 'whitepaper' }), /报告类型须为务虚研讨、技术调研或实施方案/);

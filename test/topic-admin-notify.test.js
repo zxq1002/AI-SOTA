@@ -13,7 +13,7 @@ const privateError = '内部诊断详情，不应直接推送。';
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 async function setup(t, { push = true, mail = true, pushAvailable = true, mailAvailable = true,
-  failPush = false, failMail = false, hangPush = false, pushReturns = undefined, publicUrl = 'https://reports.test' } = {}) {
+  failPush = false, failMail = false, hangPush = false, pushReturns = undefined, pushError = null, publicUrl = 'https://reports.test' } = {}) {
   const db = openDb(':memory:');
   const sent = [], pushed = [];
   db.setMeta('admin_notify', JSON.stringify({ push: { enabled: push, channel: 'wechat' }, mail: { enabled: mail, to: adminEmail } }));
@@ -22,6 +22,7 @@ async function setup(t, { push = true, mail = true, pushAvailable = true, mailAv
     workerToken: 'admin-notice-worker', secureCookies: false, maxUploadMB: 5,
     localConfigPath: '/nonexistent/topic-admin-notice.json',
   }, pusher: pushAvailable ? { send: async (msg) => {
+    if (pushError) throw pushError;
     if (failPush) throw new Error('push unavailable');
     // 模拟三次请求都在等待响应：send 永不结束，验证业务状态先落库、接口先返回
     if (hangPush) return new Promise(() => {});
@@ -193,6 +194,24 @@ test('桩推送返回非对象或异常回执时按「已受理（缺少流水�
     assert.ok(!events[0].message.includes('undefined'), JSON.stringify(weird));
     assert.ok(!events[0].message.includes('[object Object]'), JSON.stringify(weird));
   }
+});
+
+test('有超时请求且未确认受理时，整条动态以「请求超时，送达未知」开头并保留业务码与尝试次数', async (t) => {
+  const { PushPlusError } = await import('../src/lib/pushplus.js');
+  // 首次超时、第二次业务码 900：停止重试，最终状态为请求超时，送达未知
+  const err = new PushPlusError('PushPlus 拒绝：账号受限（业务码 900）', { category: 'rejected', code: 900, attempts: 2, outcome: 'failed' });
+  err.timedOut = true;
+  const s = await setup(t, { pushError: err });
+  const { topic } = s.seed();
+  s.app.topics.claim();
+  assert.equal((await s.result(topic, 'failed')).statusCode, 200);
+  await flush();
+  const events = s.app.topics.events(topic.id, { includeInternal: true }).filter((e) => e.kind === 'notify');
+  assert.equal(events.length, 1);
+  assert.match(events[0].message, /^管理员 PushPlus 通知：请求超时，送达未知（/, '标题与最终状态一致');
+  assert.ok(events[0].message.includes('业务码 900'));
+  assert.ok(events[0].message.includes('尝试 2 次'));
+  assert.ok(!events[0].message.includes('通知发送失败'), '不再以「发送失败」开头与终态矛盾');
 });
 
 test('再审议没有 SMTP 或 PUBLIC_URL 时仍可完成并推送，省略不可用的链接', async (t) => {

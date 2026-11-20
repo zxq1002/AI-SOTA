@@ -90,17 +90,6 @@ export function createTopicRoutes(d) {
   // 失败只记日志与议题内部动态，不影响状态处理。
   // PushPlus 显式启用三次请求策略：首次立即发出，失败后按 3 秒、9 秒退避重试，受理即停；
   // 每次通知触发记录一条最终结果（渠道、尝试次数与流水号）。邮件沿用失败记录，成功不新增动态。
-  function pushFailureText(e) {
-    if (!(e instanceof PushPlusError)) return `${e?.message || e}`;
-    const bits = [e.message];
-    // 错误信息已包含业务码或 HTTP 状态时不重复拼接
-    if (e.code !== null && e.code !== undefined && !e.message.includes(`业务码 ${e.code}`)) bits.push(`业务码 ${e.code}`);
-    else if (e.httpStatus && !e.message.includes(`HTTP ${e.httpStatus}`)) bits.push(`HTTP ${e.httpStatus}`);
-    if (e.attempts) bits.push(`尝试 ${e.attempts} 次`);
-    // 已有超时请求且最终未确认受理（含后续明确拒绝）：整次通知按「请求超时，送达未知」记录，首次请求可能已被上游受理
-    const finalState = e.timedOut ? '请求超时，送达未知' : (e.outcome === 'unknown' ? '送达未知' : '发送失败');
-    return `${bits.join('，')}，${finalState}`;
-  }
 
   function recordNotifyEvent(t, message) {
     try {
@@ -120,7 +109,23 @@ export function createTopicRoutes(d) {
   }
 
   function recordPushFailure(t, title, e) {
-    recordNotifyEvent(t, `管理员 PushPlus 通知发送失败（${title}）：${pushFailureText(e)}`);
+    if (!(e instanceof PushPlusError)) {
+      recordNotifyEvent(t, `管理员 PushPlus 通知发送失败（${title}）：${e?.message || e}`);
+      return;
+    }
+    const bits = [e.message];
+    // 错误信息已包含业务码或 HTTP 状态时不重复拼接
+    if (e.code !== null && e.code !== undefined && !e.message.includes(`业务码 ${e.code}`)) bits.push(`业务码 ${e.code}`);
+    else if (e.httpStatus && !e.message.includes(`HTTP ${e.httpStatus}`)) bits.push(`HTTP ${e.httpStatus}`);
+    if (e.attempts) bits.push(`尝试 ${e.attempts} 次`);
+    // 有超时请求且最终未确认受理（含后续明确拒绝）：首次请求可能已被上游受理，
+    // 整条动态以「请求超时，送达未知」为最终状态，与详情口径一致；业务码与尝试次数随后保留。
+    if (e.timedOut) {
+      recordNotifyEvent(t, `管理员 PushPlus 通知：请求超时，送达未知（${title}）——${bits.join('，')}`);
+      return;
+    }
+    const finalState = e.outcome === 'unknown' ? '送达未知' : '发送失败';
+    recordNotifyEvent(t, `管理员 PushPlus 通知发送失败（${title}）：${bits.join('，')}，${finalState}`);
   }
 
   function notifyAdmin(t, notice = pendingApprovalPush) {

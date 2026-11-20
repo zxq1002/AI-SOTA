@@ -243,6 +243,37 @@ test('连接失败按可恢复处理：重试后受理', async () => {
   assert.deepEqual(receipt, { status: 'accepted', serial: 'SP-N', attempts: 2 });
 });
 
+test('明确拒绝的 HTTP 状态在响应体读取失败时按 HTTP 拒绝处理，不重试', async () => {
+  for (const status of [401, 403]) {
+    // 已收到明确拒绝的响应头、读取响应体时超时：不再发起第二次请求
+    const hang = () => ({ ok: false, status, json: () => Promise.reject(timeoutError()) });
+    const fetchImpl = responder([hang()]);
+    await assert.rejects(createPushNotifier(cfg, fetchImpl).send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async () => {} }), (e) => {
+      assert.equal(e.category, 'http_rejected', `HTTP ${status}`);
+      assert.equal(e.httpStatus, status);
+      assert.equal(e.attempts, 1);
+      return true;
+    });
+    assert.equal(fetchImpl.callCount(), 1, `HTTP ${status} 不重试`);
+    // 响应体断连形态同样按 HTTP 拒绝
+    const drop = () => ({ ok: false, status, json: () => Promise.reject(new TypeError('terminated')) });
+    const fetchImpl2 = responder([drop()]);
+    await assert.rejects(createPushNotifier(cfg, fetchImpl2).send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async () => {} }), (e) => {
+      assert.equal(e.category, 'http_rejected', `HTTP ${status} 断连`);
+      assert.equal(e.attempts, 1);
+      return true;
+    });
+    assert.equal(fetchImpl2.callCount(), 1);
+  }
+  // 429 与 5xx 的响应体读取超时保留为暂时故障，按退避重试
+  for (const status of [429, 503]) {
+    const hang = () => ({ ok: status < 500, status, json: () => Promise.reject(timeoutError()) });
+    const fetchImpl = responder([hang(), accepted(`SP-${status}`)]);
+    const receipt = await createPushNotifier(cfg, fetchImpl).send(msg, { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: async () => {} });
+    assert.deepEqual(receipt, { status: 'accepted', serial: `SP-${status}`, attempts: 2 }, `HTTP ${status}`);
+  }
+});
+
 test('首次超时、后续明确拒绝：停止重试并保留业务码，整次通知按「请求超时，送达未知」记录', async () => {
   const fetchImpl = responder([timeoutError, json({ code: 900, msg: '受限' })]);
   const pusher = createPushNotifier(cfg, fetchImpl);

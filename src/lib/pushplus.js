@@ -69,14 +69,23 @@ export function createPushNotifier(config, fetchImpl = globalThis.fetch) {
     }
     // 每次请求与读取响应共用同一 10 秒时限（AbortSignal 覆盖响应体读取）。
     // 响应体读取超时或断连与请求阶段同样进入重试；只有 JSON 格式错误归为无法判读。
+    // 已知 HTTP 状态为明确拒绝（非 429 的 4xx）时，响应体读取失败仍按 HTTP 拒绝处理，不重试；
+    // 200、429 与 5xx 的响应体读取失败保留为暂时故障重试。
+    const rejectedStatus = () => res.status >= 400 && res.status < 500 && res.status !== 429;
     let data = null;
     try {
       data = await res.json();
     } catch (e) {
       if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
+        if (rejectedStatus()) {
+          throw new PushPlusError(`HTTP ${res.status}（响应体读取超时）`, { category: 'http_rejected', httpStatus: res.status, code: null, outcome: 'unknown' });
+        }
         throw new PushPlusError('请求超时', { category: 'timeout', outcome: 'unknown' });
       }
       if (!(e instanceof SyntaxError)) {
+        if (rejectedStatus()) {
+          throw new PushPlusError(`HTTP ${res.status}（响应体读取失败）`, { category: 'http_rejected', httpStatus: res.status, code: null, outcome: 'unknown' });
+        }
         throw new PushPlusError(`连接失败：${e?.message || e}`, { category: 'network', outcome: 'unknown' });
       }
       data = null;

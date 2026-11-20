@@ -890,11 +890,13 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
   const byReport = (reportId) => db.get("SELECT * FROM topics WHERE report_id = :rid AND kind = 'discussion' ORDER BY id DESC LIMIT 1", { rid: Number(reportId) || 0 }) || null;
 
-  /** 再审议的报告类型预选：按最新记录回溯——最近一次关联该报告且已明确类型的任务（含前次再审议修正过的类型），
+  /** 再审议的报告类型预选：按最新有效关联记录回溯——最近一次关联该报告且已明确类型的任务
+   * （含前次再审议修正过的类型；已取消的审议不参与，被放弃的修正不改变下次预选），
    * 无则返回 null（调用方默认 research）。读者议题与再审议任务都参与回溯，保证二次审议继承前次修正。 */
   function inheritedReportType(reportId) {
     const row = db.get(`SELECT report_type FROM topics
-      WHERE (report_id = :rid OR (kind = 'report_review' AND source_report_id = :rid)) AND report_type IS NOT NULL
+      WHERE (report_id = :rid OR (kind = 'report_review' AND source_report_id = :rid))
+        AND report_type IS NOT NULL AND status <> 'cancelled'
       ORDER BY id DESC LIMIT 1`, { rid: Number(reportId) || 0 });
     return row?.report_type || null;
   }

@@ -4,12 +4,13 @@ import { REPORT_TYPES, REPORT_TYPE_DEFAULT } from '../services/topics.js';
 
 /**
  * @param {object} p
- * @param {string | null} p.value 当前存储值；新提交未设置为 undefined（默认选技术调研）
+ * @param {string | null} p.value 当前值；未传、空串与 NULL 均按未设置处理
+ *   （重提校验失败重渲染时，用户提交的「未设置」是空串，不能被当成已选 research 预填）
  * @param {boolean} [p.legacy] 旧议题（report_type 为 NULL）的审批与重提表单：提供「未设置」选项，
  *   提交空值沿用旧任务规约（不套用类型审稿尺度）；显式选择类型则为旧议题采用新尺度
  */
 export function reportTypeField({ value, legacy = false }) {
-  const unset = value === null || value === undefined;
+  const unset = value === null || value === undefined || value === '';
   const v = !unset && Object.hasOwn(REPORT_TYPES, value) ? value : REPORT_TYPE_DEFAULT;
   return html`<div class="field">
     <label for="report-type">报告类型</label>
