@@ -1300,9 +1300,14 @@ test('重新排队显示上次判定，续做说明仅交给本次领取和恢�
   };
   app.topics.approve(id, 'test');
   const initial = await claim();
+  assert.equal(initial.resumed, false);
   await fail(initial, '第四轮赞成票不足', {
     stage: 'r4', approvingOrigins: 1, strongObjections: [{ seat: 'skeptic', verdict: 'REVISE' }], substantive: true,
   });
+  await new Promise((ok) => setImmediate(ok));
+  assert.match(sent.at(-1).subject, /讨论中断/);
+  assert.ok(sent.at(-1).text.includes(`https://reports.test/topics/${pid}`), '中断邮件附前台进度链接');
+  assert.ok(!sent.at(-1).text.includes('第四轮赞成票不足'), '中断邮件不携带面向管理员的内部中断详情');
   const page = await app.inject({ url: `/admin/topics/${id}`, cookies });
   assert.match(page.body, /上次中断原因.*第四轮赞成票不足/s);
   assert.match(page.body, /上次有效赞成 1 家。强席异议 质疑席 REVISE/);
@@ -1312,6 +1317,10 @@ test('重新排队显示上次判定，续做说明仅交给本次领取和恢�
   const note = '补齐 E01 <原句>\n' + '"'.repeat(785);
   assert.equal((await requeue(note)).statusCode, 303);
   const run = await claim();
+  assert.equal(run.resumed, true, '重新排队领取应标记为续做');
+  await new Promise((ok) => setImmediate(ok));
+  assert.match(sent.at(-1).subject, /已恢复讨论/);
+  assert.doesNotMatch(sent.at(-1).subject, /开始讨论/, '续做不得再发“开始讨论”通知');
   assert.equal(run.topic.resumeGuidance.note, note);
   assert.equal(run.topic.resumeGuidance.stage, 'r4');
   assert.equal(run.topic.resumeGuidance.revise, true);

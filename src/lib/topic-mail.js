@@ -32,7 +32,7 @@ export function approvedMail({ topic, detailUrl, position }) {
     subject: `【${config.brandName}】议题已通过审批：${topic.title}`.slice(0, 160),
     text: `你好，
 
-你提交的议题${quoteTitle(topic)}已通过管理员审批，进入待讨论队列${position ? `（当前排第 ${position} 位）` : ''}。排队位次包含后台报告审议任务，部分任务不在前台列表展示。讨论组同一时间只讨论一个议题，开始讨论与讨论完成时会再发邮件通知你。
+你提交的议题${quoteTitle(topic)}已通过管理员审批，进入待讨论队列${position ? `（当前排第 ${position} 位）` : ''}。排队位次包含后台报告审议任务，部分任务不在前台列表展示。讨论组同一时间只讨论一个议题，开始讨论、讨论中断与恢复、讨论完成时会再发邮件通知你。
 
 查看进度：${detailUrl}
 访问码见提交时的验证邮件；遗忘时可在该页面申请发送新访问码。${sign()}`,
@@ -60,13 +60,37 @@ ${next}${detailUrl ? `
   };
 }
 
-// detailUrl 为空的兜底文案属防御性保留：当前路由在未配置有效 PUBLIC_URL 时不会发送这两类通知
+// detailUrl 为空的兜底文案属防御性保留：当前路由在未配置有效 PUBLIC_URL 时不会发送这四类通知
 export function startedMail({ topic, detailUrl }) {
   return {
     subject: `【${config.brandName}】议题开始讨论：${topic.title}`.slice(0, 160),
     text: `你好，
 
 你提交的议题${quoteTitle(topic)}已开始讨论。讨论按讨论组规约进行，默认 1 轮研讨加 2 轮复审，通常需要数小时；额度不足时会暂停，额度恢复后自动继续。
+
+${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定链接查看进度。'}${sign()}`,
+  };
+}
+
+/** 讨论中断：通用文案，不携带面向管理员的内部中断详情（原因在议题详情页查看） */
+export function interruptedMail({ topic, detailUrl }) {
+  return {
+    subject: `【${config.brandName}】议题讨论中断：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的议题${quoteTitle(topic)}的讨论暂时中断。管理员处理后重新排队，讨论将从当前进度继续，已完成的阶段不会重做；恢复讨论时会再发邮件通知你。
+
+${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定链接查看进度。'}${sign()}`,
+  };
+}
+
+/** 重新排队后恢复讨论（断点续做）：与中断通知配对，区别于首次开始的措辞 */
+export function resumedMail({ topic, detailUrl }) {
+  return {
+    subject: `【${config.brandName}】议题已恢复讨论：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的议题${quoteTitle(topic)}已恢复讨论，从中断处的进度继续，已完成的阶段不会重做，无需重新提交。
 
 ${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定链接查看进度。'}${sign()}`,
   };

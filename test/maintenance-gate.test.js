@@ -522,6 +522,27 @@ test('validation 普通通知静默且恢复 normal 后仍持久隔离 (P1 Comme
     // 验证：绝对不应调用 mailer.send 发送邮件
     assert.equal(sentMails.length, 0, 'validation 领取任务严禁触发 startedMail');
 
+    // 验收任务中断与重新排队续做同样严禁向提交人发送邮件（中断邮件/恢复邮件均不触发）
+    const failRes = await app.inject({
+      method: 'POST',
+      url: '/internal/worker/topics/1/fail',
+      headers: { authorization: 'Bearer model-worker-token' },
+      payload: { message: '验收运行中断', generation: 2, leaseToken: claimData.leaseToken },
+    });
+    assert.equal(failRes.statusCode, 200);
+    app.topics.requeue(1, 'test');
+    const reclaimRes = await app.inject({
+      method: 'POST',
+      url: '/internal/worker/claim',
+      headers: { authorization: 'Bearer model-worker-token' },
+      payload: { modelConfigProtocol: 2 },
+    });
+    assert.equal(reclaimRes.statusCode, 200);
+    const reclaimData = JSON.parse(reclaimRes.body);
+    assert.equal(reclaimData.validation, true);
+    assert.equal(reclaimData.resumed, true, '验收任务重新排队领取应标记为续做');
+    assert.equal(sentMails.length, 0, 'validation 中断与续做恢复严禁发送提交人邮件');
+
     // 关键回归复现：管理员结束验收，恢复为 normal 模式
     db.setMeta('discussion_maintenance_mode', 'normal');
     const normalGate = { mode: 'normal', maintenanceGeneration: 2, allowlist: [] };
@@ -537,7 +558,7 @@ test('validation 普通通知静默且恢复 normal 后仍持久隔离 (P1 Comme
         title: '完成标题',
         summary: '完成摘要',
         generation: 2,
-        leaseToken: claimData.leaseToken,
+        leaseToken: reclaimData.leaseToken,
       },
     });
     assert.equal(compRes.statusCode, 200);
