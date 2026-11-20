@@ -890,13 +890,14 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
   const byReport = (reportId) => db.get("SELECT * FROM topics WHERE report_id = :rid AND kind = 'discussion' ORDER BY id DESC LIMIT 1", { rid: Number(reportId) || 0 }) || null;
 
-  /** 再审议的报告类型预选：按已应用记录回溯——产出该报告的读者议题，或终稿已写回报告的再审议任务
-   * （report_id 只在上架/版本写回时设置：中断、已取消与已完成未写回的审议都不参与，
-   * 被放弃或未生效的修正不改变下次预选）。无则返回 null（调用方默认 research）。
-   * 中断的原任务重新排队继续使用自身冻结值，不走本回溯。 */
+  /** 再审议的报告类型预选：按已应用记录回溯——产出该报告的读者议题，或终稿已写回报告且写回版本仍存在的
+   * 再审议任务（report_id/report_version_id 在版本写回时设置；丢弃写回版本会把 report_version_id 置空，
+   * 因此中断、已取消、未写回与写回被丢弃的审议都不参与，未生效或被撤销的修正不改变下次预选）。
+   * 无则返回 null（调用方默认 research）。中断的原任务重新排队继续使用自身冻结值，不走本回溯。 */
   function inheritedReportType(reportId) {
     const row = db.get(`SELECT report_type FROM topics
       WHERE report_id = :rid AND report_type IS NOT NULL
+        AND (kind = 'discussion' OR report_version_id IS NOT NULL)
       ORDER BY id DESC LIMIT 1`, { rid: Number(reportId) || 0 });
     return row?.report_type || null;
   }

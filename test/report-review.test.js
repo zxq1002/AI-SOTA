@@ -277,8 +277,9 @@ test('报告再审议的报告类型：按报告关联预选原议题类型，�
   s.app.topics.cancel(t3.id, 'test');
   page = await s.app.inject({ url: `/admin/reports/${r.id}/review`, cookies: s.cookies });
   assert.match(page.body, /<option value="implementation" selected>/, '表单预填恢复按有效记录回溯');
-  // 完成过的再审议仍被继承：前次修正对二次审议有效
-  s.db.run("UPDATE topics SET status = 'completed', report_id = :rid WHERE id = :id", { rid: r.id, id: t2.id });
+  // 完成过的再审议仍被继承：前次修正对二次审议有效（写回版本仍存在）
+  s.db.run("UPDATE topics SET status = 'completed', report_id = :rid, report_version_id = :vid WHERE id = :id",
+    { rid: r.id, vid: r.current_version_id, id: t2.id });
   const t4 = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000 }, 'test');
   assert.equal(t4.report_type, 'strategy', '完成的审议修正被二次审议继承');
   s.app.topics.cancel(t4.id, 'test');
@@ -292,6 +293,13 @@ test('报告再审议的报告类型：按报告关联预选原议题类型，�
   s.app.topics.requeue(t5.id, 'test');
   assert.equal(s.app.topics.get(t5.id).report_type, 'implementation', '重新排队沿用自身冻结值');
   s.app.topics.cancel(t5.id, 'test');
+  // 写回版本被丢弃（deleteVersion 置空 report_version_id）：该次审议不再参与预选，回退原议题类型
+  s.db.run('UPDATE topics SET report_version_id = NULL WHERE id = :id', { id: t2.id });
+  const t7 = s.app.topics.createReportReview({ reportId: r.id, versionId: r.current_version_id, reportBodyMaxWords: 1000 }, 'test');
+  assert.equal(t7.report_type, 'implementation', '已丢弃的写回不参与回溯，预选回退原议题类型');
+  s.app.topics.cancel(t7.id, 'test');
+  page = await s.app.inject({ url: `/admin/reports/${r.id}/review`, cookies: s.cookies });
+  assert.match(page.body, /<option value="implementation" selected>/, '表单预填同样回退');
   // 非法值拒绝且不创建任务
   const before = s.db.get("SELECT COUNT(*) AS n FROM topics WHERE kind = 'report_review'").n;
   await s.denied(s.post(`/admin/reports/${r.id}/review`, { version: r.current_version_id, reportBodyMaxWords: 1000, reportType: 'whitepaper' }), /报告类型须为务虚研讨、技术调研或实施方案/);
