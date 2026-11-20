@@ -190,7 +190,7 @@
 
 - 早停会失去 critiques 的额外发现（r2-2 的 C1/C2）；但 V1-1 已从源头减少假盲席，真 blind 时 responses 原文仍可供宿主使用。若未来评估，可先只记录 would-trigger，比较净收益。
 
-`council-fixed.sh` 属于 **AI-Discussion-Group** 仓库（当前固定 `be2cbb6a68fa`），不在 AI-SOTA；任何未来改动都要单独升固定版本并重新部署。
+`council-fixed.sh` 属于 **AI-Discussion-Group** 仓库（当前固定 `f82f3e64d72`），不在 AI-SOTA；任何未来改动都要单独升固定版本并重新部署。
 
 ### 3.2 意见二.1：章节起始行号目录 + 任务书要求
 
