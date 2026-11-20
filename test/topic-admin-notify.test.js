@@ -13,7 +13,7 @@ const privateError = '内部诊断详情，不应直接推送。';
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 async function setup(t, { push = true, mail = true, pushAvailable = true, mailAvailable = true,
-  failPush = false, failMail = false, hangPush = false, publicUrl = 'https://reports.test' } = {}) {
+  failPush = false, failMail = false, hangPush = false, pushReturns = undefined, publicUrl = 'https://reports.test' } = {}) {
   const db = openDb(':memory:');
   const sent = [], pushed = [];
   db.setMeta('admin_notify', JSON.stringify({ push: { enabled: push, channel: 'wechat' }, mail: { enabled: mail, to: adminEmail } }));
@@ -26,6 +26,8 @@ async function setup(t, { push = true, mail = true, pushAvailable = true, mailAv
     // 模拟三次请求都在等待响应：send 永不结束，验证业务状态先落库、接口先返回
     if (hangPush) return new Promise(() => {});
     pushed.push(msg);
+    // 桩推送可能返回任意非对象值（如数组 push 的返回长度），验证回执归一
+    return pushReturns;
   } } : null, mailer: mailAvailable ? { send: async (msg) => {
     if (failMail && msg.to === adminEmail) throw new Error('mail unavailable');
     sent.push(msg);
@@ -176,6 +178,21 @@ test('推送发送仍挂起时，中断已先落库并返回，终态通知动�
   assert.equal(s.app.topics.get(topic.id).status, 'failed', '发送挂起时业务状态已落库');
   const notifyEvents = s.app.topics.events(topic.id, { includeInternal: true }).filter((e) => e.kind === 'notify');
   assert.equal(notifyEvents.length, 0, '发送未结束时没有终态通知动态');
+});
+
+test('桩推送返回非对象或异常回执时按「已受理（缺少流水号，1 次）」记录', async (t) => {
+  for (const weird of [7, true, 'ok', [1], { serial: { nested: true } }, { attempts: 'x' }]) {
+    const s = await setup(t, { pushReturns: weird });
+    const { topic } = s.seed();
+    s.app.topics.claim();
+    assert.equal((await s.result(topic, 'failed')).statusCode, 200);
+    await flush();
+    const events = s.app.topics.events(topic.id, { includeInternal: true }).filter((e) => e.kind === 'notify');
+    assert.equal(events.length, 1, JSON.stringify(weird));
+    assert.match(events[0].message, /管理员 PushPlus 通知已受理（.*，缺少流水号，尝试 1 次）/, JSON.stringify(weird));
+    assert.ok(!events[0].message.includes('undefined'), JSON.stringify(weird));
+    assert.ok(!events[0].message.includes('[object Object]'), JSON.stringify(weird));
+  }
 });
 
 test('再审议没有 SMTP 或 PUBLIC_URL 时仍可完成并推送，省略不可用的链接', async (t) => {

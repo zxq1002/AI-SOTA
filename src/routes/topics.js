@@ -109,9 +109,10 @@ export function createTopicRoutes(d) {
   }
 
   // 共享客户端回执为对象；注入的桩推送可能返回任意值（如数组 push 的返回长度甚至 undefined），
-  // 非对象回执一律按「已受理（缺少流水号，1 次）」记录，避免出现「尝试 undefined 次」。
+  // 非对象回执一律按「已受理（缺少流水号，1 次）」记录；serial 只接受字符串或数字，避免对象被 stringify。
   function recordPushResult(t, title, receipt) {
-    const serial = receipt && typeof receipt === 'object' && receipt.serial ? String(receipt.serial) : null;
+    const rawSerial = receipt && typeof receipt === 'object' ? receipt.serial : null;
+    const serial = (typeof rawSerial === 'string' || typeof rawSerial === 'number') && String(rawSerial).trim() ? String(rawSerial).trim() : null;
     const attempts = receipt && typeof receipt === 'object' && Number.isInteger(receipt.attempts) ? receipt.attempts : 1;
     recordNotifyEvent(t, `管理员 PushPlus 通知已受理（${title}，${serial ? `流水号 ${serial}` : '缺少流水号'}，尝试 ${attempts} 次）`);
   }

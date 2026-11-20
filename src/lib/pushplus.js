@@ -15,9 +15,10 @@ export const isPushChannel = (c) => typeof c === 'string' && Object.hasOwn(PUSH_
 export const PUSH_CODE_STOP_ACCOUNT = new Map([
   [900, '账号受限'], [903, '令牌无效'], [905, '未实名'], [999, '服务端校验错误'],
 ]);
-// 302 未登录、401 未授权、403 无权限、600 数据错误、805 应用未审核、888 账户问题
+// 302 未登录、401 请求未授权、403 请求 IP 未授权、600 数据异常、805 无权查看、888 积分不足（需充值）
+// 标签与官方返回码说明（https://www.pushplus.plus/doc/guide/code.html）一致
 export const PUSH_CODE_STOP_OTHER = new Map([
-  [302, '登录问题'], [401, '授权问题'], [403, '权限问题'], [600, '数据问题'], [805, '应用未审核'], [888, '账户问题'],
+  [302, '未登录'], [401, '请求未授权'], [403, '请求IP未授权'], [600, '数据异常'], [805, '无权查看'], [888, '积分不足'],
 ]);
 // 明确可短时重试的业务码：500 为 PushPlus 系统异常
 const CODE_RETRY = new Set([500]);
@@ -74,11 +75,13 @@ export function createPushNotifier(config, fetchImpl = globalThis.fetch) {
     if (res.ok) {
       if (code === 200) {
         // 官方 /send 异步响应把消息流水号直接放在 data 字段（字符串）；缺失时为 null，
-        // 由调用方标记「已受理（缺少流水号）」。data 为对象时按 batchSend 形态取 shortCode/data 兜底。
+        // 由调用方标记「已受理（缺少流水号）」。data 为对象时按 batchSend 形态取 shortCode/data 兜底，
+        // 只接受字符串或数字，避免把嵌套对象 stringify 成垃圾流水号。
         const raw = body.data;
+        const pick = (v) => (typeof v === 'string' || typeof v === 'number') && String(v).trim() ? String(v).trim() : null;
         let serial = null;
-        if (typeof raw === 'string') serial = raw.trim() || null;
-        else if (raw && typeof raw === 'object') serial = String(raw.shortCode ?? raw.data ?? '').trim() || null;
+        if (typeof raw === 'string' || typeof raw === 'number') serial = pick(raw);
+        else if (raw && typeof raw === 'object') serial = pick(raw.shortCode) ?? pick(raw.data);
         return { serial };
       }
       if (code !== null && CODE_RETRY.has(code)) {

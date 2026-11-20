@@ -49,6 +49,11 @@ test('受理但缺少流水号时 serial 为 null；data 为对象时按 batchSe
   assert.deepEqual(await shaped.send(msg), { status: 'accepted', serial: 'SC-9', attempts: 1 });
   const nested = createPushNotifier(cfg, responder([json({ code: 200, data: { data: 'NEST-1' } })]));
   assert.deepEqual(await nested.send(msg), { status: 'accepted', serial: 'NEST-1', attempts: 1 });
+  // 兜底字段是嵌套对象或数字流水号以外的类型时不 stringify 成垃圾流水号
+  const garbage = createPushNotifier(cfg, responder([json({ code: 200, data: { shortCode: { x: 1 }, data: { y: 2 } } })]));
+  assert.deepEqual(await garbage.send(msg), { status: 'accepted', serial: null, attempts: 1 });
+  const numeric = createPushNotifier(cfg, responder([json({ code: 200, data: 20261120 })]));
+  assert.deepEqual(await numeric.send(msg), { status: 'accepted', serial: '20261120', attempts: 1 });
 });
 
 test('首次超时、第二次受理：按 3 秒退避重试一次', async () => {
