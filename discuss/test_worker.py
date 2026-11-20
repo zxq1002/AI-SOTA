@@ -234,6 +234,23 @@ class Stages(unittest.TestCase):
             self.assertNotIn("补齐 E01", worker.build_prompt(wd, "final", t))
             self.assertIn("正式 Council Task", worker.build_prompt(wd, "r4", t))
 
+    def test_r4_resume_disposition_only_applies_to_a_noted_revision(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)):
+            t = {"id": 1, "publicId": "r4-note", "title": "测试", "body": "正文"}
+            wd = worker.ensure_workdir(t)
+            heading = "续做说明执行情况"
+            note = "删去 P0-2 旧前提并统一跨章节口径"
+            for revise, text in ((False, ""), (False, note), (True, ""), (True, note)):
+                t["resumeGuidance"] = {"stage": "r4", "revise": revise, "note": text}
+                with self.subTest(revise=revise, has_note=bool(text)):
+                    prompt = worker.build_prompt(wd, "r4", t)
+                    self.assertEqual(heading in prompt, revise and bool(text))
+                    self.assertEqual(note in prompt, bool(text))
+            for stage in ("r3", "rev4", "final"):
+                prompt = worker.build_prompt(wd, stage, t)
+                self.assertNotIn(heading, prompt)
+                self.assertNotIn(note, prompt)
+
     def test_resume_revision_does_not_adopt_stale_done_results(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
                 patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
