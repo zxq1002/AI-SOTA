@@ -1,5 +1,5 @@
 // 前台议题页面：议题列表、提交申请、邮箱校验、访问码、讨论详情
-import { html, raw, esc, dateTime } from '../lib/html.js';
+import { html, raw, esc, dateTime, eventMessage } from '../lib/html.js';
 import { layout } from './layout.js';
 import { logoMark } from './mark.js';
 import { maskEmail } from '../lib/mailer.js';
@@ -269,7 +269,7 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, e
     ${stageList(progress) ? html`<section class="topic-card"><h2>讨论进度</h2>${topic.status === 'discussing' ? activityBlock(progress.activity) : ''}${stageList(progress)}</section>` : ''}
     <section class="topic-card">
       <h2>动态</h2>
-      <ol class="topic-events">${[...events].reverse().map((e) => html`<li class="te-${e.kind}"><time>${dateTime(e.at)}</time><p>${e.message}</p></li>`)}</ol>
+      <ol class="topic-events">${[...events].reverse().map((e) => html`<li class="te-${e.kind}"><time>${dateTime(e.at)}</time><div class="evt-body">${eventMessage(e.message)}</div></li>`)}</ol>
     </section>
   </aside>
 </div>`;

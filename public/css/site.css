@@ -1098,8 +1098,11 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .ts-skipped { opacity: .55; }
 .topic-events { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; font-size: var(--fs-sm); max-height: 480px; overflow: auto; }
 .topic-events time { display: block; color: var(--faint); font-size: var(--fs-xs); }
-.topic-events p { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; }
-.topic-events .te-wait p { color: var(--amber); }
+.topic-events .evt-body { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; }
+.topic-events .te-wait .evt-body { color: var(--amber); }
+/* 长消息折叠：展开后按原始换行显示 */
+.evt-fold > summary { cursor: pointer; color: var(--accent); white-space: nowrap; padding: 2px 0; }
+.evt-msg { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); font-size: var(--fs-xs); line-height: 1.6; max-height: 420px; overflow: auto; }
 @media (max-width: 960px) {
   .topic-detail { grid-template-columns: minmax(0, 1fr); }
   .topic-side { order: -1; }

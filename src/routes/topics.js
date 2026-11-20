@@ -785,7 +785,7 @@ export function createTopicRoutes(d) {
 
       w.post('/internal/worker/topics/:id/fail', async (req) => {
         const b = req.body || {};
-        const t = topics.fail(req.params.id, String((req.body || {}).message || '').slice(0, 2000), {
+        const t = topics.fail(req.params.id, String((req.body || {}).message || '').slice(0, 8000), {
           generation: b.generation, leaseToken: b.leaseToken, reviewFailure: b.reviewFailure,
         });
         // 与完成回调同构的守卫：验收任务与封闭验收模式不发提交人邮件；中断详情面向管理员，用户邮件用通用文案

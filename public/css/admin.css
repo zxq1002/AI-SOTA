@@ -50,6 +50,10 @@
 .tbl tbody tr:hover td { background: color-mix(in srgb, var(--surface-2) 45%, transparent); }
 .tbl .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tbl .nowrap { white-space: nowrap; }
+/* 议题动态内容列：长消息折叠，展开后按原始换行显示 */
+.tbl td.evt { overflow-wrap: anywhere; min-width: 220px; }
+.evt-fold > summary { cursor: pointer; color: var(--accent); white-space: nowrap; padding: 2px 0; }
+.evt-msg { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); font-size: var(--fs-xs); line-height: 1.6; max-height: 420px; overflow: auto; }
 .tbl .title-cell a { color: var(--ink); font-weight: 600; text-decoration: none; }
 .tbl .title-cell a:hover { color: var(--accent); }
 .tbl .sub { display: block; color: var(--muted); font-size: var(--fs-xs); margin-top: 2px; word-break: break-all; }

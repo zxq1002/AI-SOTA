@@ -150,7 +150,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
   function event(topicId, { kind, stage = null, message, internal = false }) {
     db.run('INSERT INTO topic_events(topic_id, at, kind, stage, message, internal) VALUES(:id, :at, :kind, :stage, :message, :internal)', {
-      id: topicId, at: now(), kind, stage: stage ? String(stage).slice(0, 40) : null, message: ['resume', 'review-blocked'].includes(kind) ? message : String(message || '').slice(0, 2000), internal: internal ? 1 : 0,
+      id: topicId, at: now(), kind, stage: stage ? String(stage).slice(0, 40) : null, message: ['resume', 'review-blocked'].includes(kind) ? message : String(message || '').slice(0, 8000), internal: internal ? 1 : 0,
     });
   }
 

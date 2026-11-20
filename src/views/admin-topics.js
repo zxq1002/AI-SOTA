@@ -1,5 +1,5 @@
 // 后台议题页面：列表（按状态筛选、执行器状态）与详情（审批、取消、重新排队、上架）
-import { html, raw, dateTime } from '../lib/html.js';
+import { html, raw, dateTime, eventMessage } from '../lib/html.js';
 import { adminLayout, csrfField, confirmBtn, postForm } from './admin.js';
 import { TOPIC_STATUS, RESUBMIT_MAX, REJECTED_TTL_DAYS, RESUME_NOTE_MAX, lastInterruption, reportTypeLabel } from '../services/topics.js';
 import { topicStatus, activityBlock } from './topics.js';
@@ -268,7 +268,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
   <section class="panel">
     <h2>动态</h2>
     <div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>类型</th><th>阶段</th><th>内容</th></tr></thead><tbody>
-      ${events.filter((e) => !['resume', 'review-blocked'].includes(e.kind)).reverse().map((e) => html`<tr><td class="nowrap">${dateTime(e.at)}</td><td class="nowrap">${EVENT_LABEL[e.kind] || e.kind}${e.internal ? html` <span class="badge off">仅后台</span>` : ''}</td><td class="nowrap">${e.stage || ''}</td><td>${e.message}</td></tr>`)}
+      ${events.filter((e) => !['resume', 'review-blocked'].includes(e.kind)).reverse().map((e) => html`<tr><td class="nowrap">${dateTime(e.at)}</td><td class="nowrap">${EVENT_LABEL[e.kind] || e.kind}${e.internal ? html` <span class="badge off">仅后台</span>` : ''}</td><td class="nowrap">${e.stage || ''}</td><td class="evt">${eventMessage(e.message)}</td></tr>`)}
     </tbody></table></div>
   </section>
 
