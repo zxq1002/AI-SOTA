@@ -612,7 +612,8 @@ class PromptsAndParsing(unittest.TestCase):
             with self.subTest(stage=stage):
                 p = worker.build_prompt(wd, stage)
                 self.assertIn("引文核验（每次正式运行的任务中同样写明）", p)
-                self.assertIn("转述、拟议改动须明确标注", p)
+                self.assertIn("逐字引文须与定位到的文字或代码一致", p)
+                self.assertIn("改写标为“转述”，不加引号或块引用，两者都要附真实路径:行号", p)
                 self.assertIn("contribution.grounding", p)
                 self.assertIn("按退出码 4 的规则处理", p)
                 self.assertIn("不要仅因引文核验失败标记 quota_blocked", p)
@@ -2177,6 +2178,8 @@ class ConfiguredSeatsV2Tests(unittest.TestCase):
         verifier = next(s for s in res["seats"] if s["id"] == "verifier")
         self.assertEqual(verifier["provider"], "opencode")
         self.assertEqual(verifier["model"], "deepseek/deepseek-chat")
+        self.assertIn("逐字引文须与所定位原文逐字一致", verifier["responsibility"])
+        self.assertIn("改写标为“转述”，不加引号或块引用", verifier["responsibility"])
         self.assertIsNone(verifier["effort"])
         self.assertNotIn("upstream", verifier)
 
