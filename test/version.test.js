@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GROUP } from '../src/content/group.js';
+import { defaultsV2 } from '../src/services/discussion-models.js';
 import {
   parseSemver,
   assertValidBump,
@@ -33,6 +34,7 @@ test('自检 1：讨论组更新后，AI-SOTA 项目同步更新锁定版本与�
 
   const [, commit] = read('discuss/discussion-group.lock').match(/^DISCUSSION_COMMIT=([0-9a-f]{40})$/m) || [];
   assert.ok(commit, '讨论组锁定文件须声明完整提交号');
+  assert.equal(defaultsV2().engine.discussionCommit, commit, 'Protocol v2 默认快照必须标记当前讨论组锁定提交');
   assert.ok(GROUP.source.includes(`锁定提交 ${commit.slice(0, 7)}`), '关于页不能展示过时的讨论组来源提交');
 });
 
