@@ -47,7 +47,10 @@ export function lastInterruption(topic, events) {
   const review = record ? JSON.parse(record.message) : null;
   // 旧执行器只有文字中断原因。提示宿主核对旧归档，不能由文字推算票数。
   const legacyR4 = reason.includes('重新排队后将从第 4 轮复审');
-  return { reason, review, legacyR4 };
+  const fromFinal = review?.source === 'final-review'
+    || (!review && recent.some((e) => e.kind === 'error' && e.stage === 'final'));
+  const previousFinalQueuedAt = fromFinal ? topic.queued_at : null;
+  return { reason, review, legacyR4, previousFinalQueuedAt };
 }
 export const TOPIC_STATUS = {
   unverified: '待邮箱校验', pending: '待审批', rejected: '未通过', queued: '待讨论', discussing: '讨论中',
@@ -488,6 +491,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
         queuedAt: t.queued_at, note: clean.text,
         stage: last?.review?.stage ?? (last?.legacyR4 ? 'r4' : null),
         review: last?.review ?? null,
+        ...(last?.previousFinalQueuedAt ? { previousFinalQueuedAt: last.previousFinalQueuedAt } : {}),
         revise: last?.review?.substantive === true, legacy: last?.legacyR4 === true && !last?.review,
       }) });
       audit(actor, 'topic.requeue', t.public_id, { title: t.title, hasResumeNote: Boolean(clean.text) });
@@ -500,7 +504,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     const row = db.get("SELECT id, message FROM topic_events WHERE topic_id = :id AND kind = 'resume' ORDER BY id DESC LIMIT 1", { id: t.id });
     if (!row) return null;
     const guidance = JSON.parse(row.message);
-    return guidance.queuedAt === t.queued_at && (guidance.note || guidance.revise || guidance.legacy) ? { ...guidance, id: row.id } : null;
+    return guidance.queuedAt === t.queued_at && (guidance.note || guidance.revise || guidance.legacy || guidance.previousFinalQueuedAt) ? { ...guidance, id: row.id } : null;
   }
 
   function remove(id, actor) {
@@ -881,7 +885,9 @@ export function createTopicStore(db, { audit, discussionModels }) {
         : [];
       const count = reviewFailure.approvingOrigins;
       event(t.id, { kind: 'review-blocked', stage: reviewFailure.stage, internal: true, message: JSON.stringify({
-        stage: reviewFailure.stage, approvingOrigins: Number.isInteger(count) && count >= 0 && count <= 5 ? count : null,
+        stage: reviewFailure.stage,
+        ...(reviewFailure.stage === 'r4' && reviewFailure.source === 'final-review' ? { source: 'final-review' } : {}),
+        approvingOrigins: Number.isInteger(count) && count >= 0 && count <= 5 ? count : null,
         strongObjections: strong, issues, substantive: reviewFailure.substantive === true,
       }) });
     }

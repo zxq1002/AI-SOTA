@@ -216,7 +216,8 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
       ? interruption.review.strongObjections.map((o) => `${o.seat === 'skeptic' ? '质疑席' : '核验席'} ${o.verdict}`).join('、') || '无'
       : '未记录'}。</p>` : ''}
     ${interruption?.review?.issues?.length ? html`<ul>${interruption.review.issues.map((issue) => html`<li>${issue}</li>`)}</ul>` : ''}
-    ${interruption?.review?.substantive && interruption.review.stage === 'r4' ? html`<p>执行器将先修订稿件和证据，再发起第 4 轮复核。</p>` : ''}
+    ${interruption?.review?.source === 'final-review' ? html`<p>终审要求全员复审。重新排队后将先按终审反馈修订，再从第 4 轮复核。</p>`
+      : interruption?.review?.substantive && interruption.review.stage === 'r4' ? html`<p>执行器将先修订稿件和证据，再发起第 4 轮复核。</p>` : ''}
     <form method="post" action="/admin/topics/${t.id}/requeue">
       ${csrfField(csrf)}
       <div class="field"><label for="resume-note">续做说明（可选）</label><textarea id="resume-note" name="resumeNote" maxlength="${RESUME_NOTE_MAX}" rows="3" placeholder="指出要修订的章节、待补证据或需要复核的问题"></textarea>

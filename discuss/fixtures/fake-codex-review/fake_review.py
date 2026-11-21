@@ -4,6 +4,8 @@ FAKE_REVIEW_MODE：
   approve（默认）  完整读取各材料，表决 APPROVE
   revise / block   完整读取，表决 REVISE / BLOCK
   revise-once      第 1 次终审（材料目录序号为 1）表决 REVISE，之后 APPROVE
+  reject-once      第 1 次逐项裁决为 REJECT，之后按申报类别接受
+  council          完整读取材料，要求全员复审
   sandbox-fail     读取命令全部失败（bwrap 报错），回复仍写 APPROVE
   truncated        终稿只读了前半部分，回复写 APPROVE
   forged           不读任何文件，回复伪造引用并写 APPROVE
@@ -19,9 +21,10 @@ FAKE_REVIEW_MODE：
 import json
 import os
 import sys
+from pathlib import Path
 
 REQUIRED = ("--workdir", "--final", "--diff", "--request")
-OPTIONAL = ("--base", "--sources", "--original", "--council", "--model", "--effort")
+OPTIONAL = ("--base", "--sources", "--original", "--council", "--objections", "--model", "--effort")
 
 
 def emit(obj):
@@ -68,7 +71,7 @@ def main(argv):
     if mode == "search-then-read":
         command(f"bash -lc \"rg -n 'NOT_PRESENT' {args['--final']}\"", "", 1)
     if mode != "forged":
-        for k in ("--request", "--final", "--diff", "--sources", "--base", "--council"):
+        for k in ("--request", "--final", "--diff", "--sources", "--base", "--council", "--objections"):
             if k not in args:
                 continue
             path = args[k]
@@ -86,7 +89,7 @@ def main(argv):
                     part, last = lines[start:start + 100], start + 100
                     command(f"awk 'NR>={start + 1} && NR<={last} {{printf \"%6d\\t%s\\n\", NR, $0}} NR>{last} {{exit}}' {path}",
                             "".join(f"{start + j + 1:6}\t{l}\n" for j, l in enumerate(part)), 0)
-    verdict = {"revise": "REVISE", "block": "BLOCK"}.get(mode, "APPROVE")
+    verdict = {"revise": "REVISE", "block": "BLOCK", "council": "REVISE"}.get(mode, "APPROVE")
     body = "1. final.md:3 结论缺少来源（依据：sources.md 未列出），建议补充引用。\n\n" if verdict != "APPROVE" else "未发现阻塞问题。\n\n"
     if mode == "editorial-drift":
         request = open(args["--request"], encoding="utf-8").read()
@@ -97,7 +100,13 @@ def main(argv):
             verdict, body = "REVISE", "恢复生产效果尚待验证的原意。\n\n"
     if mode == "forged":
         body = "已逐行核对 final.md:1-200 与 diff.patch:1-80，未发现问题。\n\n"
-    tail = "REQUIRES_COUNCIL: false\nVERDICT: " + verdict if mode != "malformed" else "结论：可以通过"
+    council = "true" if mode == "council" else "false"
+    tail = f"REQUIRES_COUNCIL: {council}\nVERDICT: {verdict}" if mode != "malformed" else "结论：可以通过"
+    if "--objections" in args:
+        items = json.loads(Path(args["--objections"]).read_text())
+        decisions = ["REJECT" if mode == "reject-once" and seq == "1" else "ACCEPT_" + item["proposedDisposition"]["action"]
+                     for item in items]
+        tail = "".join(f"OBJECTION_VERDICT: {item['id']} {decision}\n" for item, decision in zip(items, decisions)) + tail
     emit({"type": "item.completed", "item": {"id": f"item_{n + 1}", "type": "agent_message", "text": body + tail}})
     emit({"type": "turn.completed", "usage": {"input_tokens": 1200, "cached_input_tokens": 800, "output_tokens": 90, "reasoning_output_tokens": 10}})
     return 0

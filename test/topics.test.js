@@ -1307,6 +1307,29 @@ test('动态长消息折叠展示并保留换行，短消息原样', async () =>
   assert.match(publicPage.body, /evt-body/);
 });
 
+test('终审要求全员复审，后台说明并携带 r4 修订上下文', async () => {
+  const { app, sent } = await makeApp();
+  const { pid } = await submitVerified(app, sent);
+  const id = app.topics.getByPublicId(pid).id;
+  app.topics.approve(id, 'test');
+  const claim = async () => (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  const initial = await claim();
+  assert.equal(initial.topic.queuedAt, app.topics.get(id).queued_at);
+  const failure = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/fail`, headers: worker,
+    payload: { generation: initial.maintenanceGeneration, leaseToken: initial.leaseToken, message: '终审要求全员复审',
+      reviewFailure: { stage: 'r4', source: 'final-review', substantive: true, issues: ['按照终审第 1 次意见修订'] } } });
+  assert.equal(failure.statusCode, 200);
+  const { cookie, csrf } = await adminCookie(app);
+  const cookies = { rs_sess: cookie };
+  const page = await app.inject({ url: `/admin/topics/${id}`, cookies });
+  assert.match(page.body, /先按终审反馈修订，再从第 4 轮复核/);
+  assert.equal((await post(app, `/admin/topics/${id}/requeue`, { _csrf: csrf }, cookies)).statusCode, 303);
+  const resumed = await claim();
+  assert.equal(resumed.topic.resumeGuidance.review.source, 'final-review');
+  assert.equal(resumed.topic.resumeGuidance.stage, 'r4');
+  assert.equal(resumed.topic.resumeGuidance.revise, true);
+});
+
 test('重新排队显示上次判定，续做说明仅交给本次领取和恢复', async () => {
   const { app, sent } = await makeApp();
   const { pid, grant } = await submitVerified(app, sent);

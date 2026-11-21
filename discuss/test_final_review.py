@@ -33,7 +33,7 @@ FINAL = "# 测试报告\n\n> 版本：v1.0\n> 更新日期：2026-10-30\n\n## �
 FAKE_CLAUDE = r'''#!{python}
 import json, os, re, sys
 prompt = sys.argv[sys.argv.index("-p") + 1]
-m = re.search(r"(debates/[^/\s]+)/sota/stages/(\w+)\.json", prompt)
+m = re.search(r"(debates/[^/\s]+)/sota/stages/([\w-]+)\.json", prompt)
 d, stage = m.group(1), m.group(2)
 log = os.path.join(d, "prompts")
 os.makedirs(log, exist_ok=True)
@@ -56,10 +56,16 @@ if stage == "draft":
 if stage in ("rev2", "rev3"):
     open(os.path.join(d, "report", "report-v0.2.md"), "w").write({rev!r})
     res.update(report_file="report/report-v0.2.md", need_next_round=stage == "rev2")
+if stage == "resume-r4":
+    res["report_file"] = "report/report-v0.2.md"
+    for name in ("r4-brief.md", "r4-body.md", "r4-evidence.md"):
+        open(os.path.join(d, "sota", name), "w").write("终审反馈已逐项处置")
 if stage == "final":
     os.makedirs(os.path.join(d, "final"), exist_ok=True)
     bad = os.environ.get("FAKE_SITE_BAD")
     text = {rev!r} + "\n见 report/report-v0.2.md:3\n" if bad == "always" or (bad == "once" and n == 1) else {final!r}
+    if os.environ.get("FAKE_UNCHANGED"):
+        n = 1
     open(os.path.join(d, "final", "report.md"), "w").write(text + "\n终稿 FINAL-%d\n" % n)
     open(os.path.join(d, "final", "sources.md"), "w").write("- 来源 A：已核实（官方页面）\n")
     res.update(report_file="final/report.md", sources_file="final/sources.md", title="测试报告", abstract="摘要", passed=True)
@@ -75,6 +81,9 @@ if stage == "final":
             edited = baseline.replace("20 项", "30 项").replace("/source)", "/wrong)")
         open(os.path.join(d, "final", "report.md"), "w").write(baseline)
         open(os.path.join(d, "sota", "final-editorial.md"), "w").write(edited)
+    if os.environ.get("FAKE_OBJECTION"):
+        oid = os.environ["FAKE_OBJECTION"]
+        res["objection_dispositions"] = {{oid: {{"action": "FIX", "location": "结论", "explanation": "正文已修订"}}}}
     res["_editorial_diff"] = "宿主伪造的差异"
     if os.environ.get("FAKE_FINAL_VERSION"):
         open(os.path.join(d, "final", "report.md"), "w").write(text.replace("版本：v1.0", "版本：" + os.environ["FAKE_FINAL_VERSION"]) + "\n终稿 FINAL-%d\n" % n)
@@ -324,7 +333,8 @@ class TopicRun(unittest.TestCase):
         self.assertIn("实际为该异议改动正文或证据的申报 FIX", prompt)
         self.assertIn("保留原判断的才申报 REBUTTAL", prompt)
         self.assertIn("列为待验证的事项不得写成已完成实测", prompt)
-        self.assertIn("勿填写旧稿数字或估算值", prompt)
+        self.assertIn("{{BODY_WORDS}}", prompt)
+        self.assertIn("请勿手写数字", prompt)
         request = worker.review_request(self.topic, None, {"objections": "[]"})
         self.assertIn("核对针对原异议的反驳依据", request)
         self.assertIn("申报有误或证据不足时投 REJECT", request)
@@ -461,6 +471,84 @@ class TopicRun(unittest.TestCase):
         second = (self.wd / "prompts" / "final-2.txt").read_text()
         self.assertIn("上一次终审未通过（表决 REVISE）", second)
         self.assertIn("sota/final-review/1/review.md", second)
+
+    def test_rejected_objection_reaches_host_and_is_not_resolved_early(self):
+        w = worker.Worker()
+        original = "核验发现原稿口径不统一"
+        item = {"id": "a" * 64, "stage": "r3", "fileSha256": hashlib.sha256(original.encode()).hexdigest(),
+                "sourceContent": original, "status": "OPEN"}
+        run = w.run_stage
+
+        def stage(wd, key):
+            if key == "final":
+                self.assertEqual(w.load_objections_ledger(wd)["items"][0]["status"], "OPEN")
+            result = run(wd, key)
+            if key == "r3":
+                w.save_objections_ledger(wd, {"topicId": self.topic["publicId"], "items": [item]})
+            return result
+
+        with patch.object(w, "run_stage", side_effect=stage):
+            calls = self.run_topic({"FAKE_REVIEW_MODE": "reject-once", "FAKE_OBJECTION": item["id"]}, w=w)
+        first, second = self.private_reviews()
+        self.assertTrue(first["valid"])
+        self.assertFalse(first["passed"])
+        self.assertEqual(first["objection_verdicts"], {item["id"]: "REJECT"})
+        self.assertEqual(second["objection_verdicts"], {item["id"]: "ACCEPT_FIX"})
+        self.assertIn(item["id"], (self.wd / "prompts/final-2.txt").read_text())
+        self.assertEqual(len(self.completed(calls)), 1)
+
+    def test_unchanged_host_revision_does_not_rereview(self):
+        calls = self.run_topic({"FAKE_REVIEW_MODE": "revise", "FAKE_UNCHANGED": "1"})
+        self.assertFalse(self.completed(calls))
+        self.assertIn("均未变化", self.failure(calls)[0])
+        self.assertEqual(len(self.private_reviews()), 1)
+
+    def test_council_request_waits_for_requeue_then_forces_fresh_r4(self):
+        self.topic["queuedAt"] = "2026-11-21T01:00:00Z"
+        calls = self.run_topic({"FAKE_REVIEW_MODE": "council"})
+        self.assertFalse(self.completed(calls))
+        self.assertFalse((self.wd / "prompts/r4-1.txt").exists(), "原议题此前跳过 r4")
+        [review] = self.private_reviews()
+        self.assertTrue(review["valid"])
+        self.assertFalse(review["passed"])
+        self.assertEqual(next(b for p, b in calls if p.endswith("/fail"))["reviewFailure"]["source"], "final-review")
+
+        replay = self.run_topic()
+        self.assertIn("重新排队", self.failure(replay)[0], "同一队列重启不能触发复审")
+        self.assertEqual(len(self.private_reviews()), 1)
+
+        displayed = self.wd / "sota/final-review/1/review.md"
+        displayed.write_text("试图覆盖终审反馈")
+        shown_draft = self.wd / "sota/final-review/1/final.md"
+        shown_draft.write_text("试图覆盖送审终稿")
+        self.topic.update(queuedAt="2026-11-21T02:00:00Z", resumeGuidance={"id": 42, "stage": "r4", "revise": True})
+        calls = self.run_topic()
+        [done] = self.completed(calls)
+        self.assertIn("终稿 FINAL-2", done["markdown"])
+        self.assertEqual(displayed.read_text(), review["message"])
+        self.assertEqual(hashlib.sha256(shown_draft.read_bytes()).hexdigest(), review["identity"]["final"])
+        self.assertIn("sota/final-review/1/review.md", (self.wd / "prompts/resume-r4-1.txt").read_text())
+        self.assertIn("逐项复核终审反馈", (self.wd / "prompts/r4-1.txt").read_text())
+        self.assertIn("恢复后第 4 轮", (self.wd / "sota/final-review/2/council.md").read_text())
+        self.assertIn("只有仍未被该轮覆盖", (self.wd / "sota/final-review/2/request.md").read_text())
+        self.assertFalse(list((self.state / "final-council").glob("*.json")))
+
+    def test_legacy_rejected_final_review_recovers_only_on_requeue(self):
+        prior = "2026-11-21T01:00:00Z"
+        self.topic["queuedAt"] = prior
+        self.run_topic({"FAKE_REVIEW_MODE": "council"})
+        [review] = self.private_reviews()
+        # 模拟旧版只因明确 REJECT 把完整终审判成无效，且未写入全员复审恢复记录。
+        review.update(started_at="2026-11-21T01:20:00Z", valid=False,
+                      reasons=["终审判定驳回第三方核验异议处置（REJECT），不予放行"])
+        (self.state / "final-review" / self.wd.name / "1.json").write_text(json.dumps(review))
+        next((self.state / "final-council").glob("*.json")).unlink()
+        self.topic.update(queuedAt="2026-11-21T02:00:00Z",
+                          resumeGuidance={"id": 23, "previousFinalQueuedAt": prior})
+        calls = self.run_topic()
+        self.assertEqual(len(self.completed(calls)), 1)
+        self.assertIn("sota/final-review/1/review.md", (self.wd / "prompts/resume-r4-1.txt").read_text())
+        self.assertTrue((self.wd / "prompts/r4-1.txt").exists())
 
     def test_revision_limit_interrupts_without_completing(self):
         calls = self.run_topic({"FAKE_REVIEW_MODE": "revise"})
@@ -724,7 +812,7 @@ class Derivation(unittest.TestCase):
             if group:
                 commands.append((f"awk 'NR>={first}' {fname}", "".join(group), 0))
         reply = "\n".join(f"OBJECTION_VERDICT: {item['id']} ACCEPT_FIX" for item in items)
-        reply += "\nREQUIRES_COUNCIL: true\nVERDICT: APPROVE\n"
+        reply += "\nREQUIRES_COUNCIL: false\nVERDICT: APPROVE\n"
 
         def derive(reads):
             events = [{"type": "thread.started", "thread_id": "test-long-source"},

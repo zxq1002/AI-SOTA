@@ -170,6 +170,10 @@ if stage == "final":
     label = "v2.4" if os.environ.get("FAKE_REVIEW_CONTENT") else "v1.0"
     filename = "测试报告-" + label + ".md"
     open(os.path.join(d, "final", filename), "w").write("# 测试报告\\n\\n> 版本：" + label + "\\n> 更新日期：2026-10-30\\n\\n## 结论\\n\\n终态结论。\\n")
+    if os.environ.get("FAKE_REVIEW_MODE") == "revise":
+        n = open(log).read().splitlines().count("final")
+        with open(os.path.join(d, "final", filename), "a") as f:
+            f.write("第 %d 次修订内容。\\n" % n)
     res.update(report_file="final/" + filename, title="测试报告", abstract="测试摘要", passed=os.environ.get("FAKE_FINAL_PASSED", "true") == "true",
                version_bump="minor" if os.environ.get("FAKE_REVIEW_CONTENT") else "new")
     if os.environ.get("FAKE_FINAL_PASSED") == "missing": res.pop("passed")

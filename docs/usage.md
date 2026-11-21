@@ -1,6 +1,6 @@
 # 日常使用
 
-> 版本 v1.39.5 · 更新日期 2026-11-21 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.39.6 · 更新日期 2026-11-21 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地发布命令与后台管理。三种发布入口的对比见[架构与流程 §2](architecture.md#2-发布流程)。
 

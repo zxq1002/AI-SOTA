@@ -657,7 +657,7 @@ export function createTopicRoutes(d) {
         }
       });
 
-      const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at,
+      const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at, queuedAt: t.queued_at,
         reportBodyMaxWords: t.report_body_max_words, reportType: t.report_type,
         ...(t.kind === 'report_review' ? { kind: t.kind, review: JSON.parse(t.source_snapshot) } : {}),
       });
