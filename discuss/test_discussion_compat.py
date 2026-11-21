@@ -193,7 +193,7 @@ CODEX_TRAILER = "\n</external-cli-output>\n\n## END UNVERIFIED CONSULTATIVE OUTP
 VERDICT_SCENARIOS = {
     "verdict-approve": ({}, 0),
     "verdict-strategy-advice": ({("critiques", 1): "## 专项建议\n- 增补演练用例。\n\nVERDICT: APPROVE\n"}, 0),
-    "verdict-strategy-strong": ({("critiques", 1): "## 表决依据\n关键决策的生产边界被改窄。\n\nVERDICT: REJECT\n"}, 1),
+    "verdict-strategy-strong": ({("critiques", 1): "### 表决依据（1 条）：\n关键决策的生产边界被改窄。\n\nVERDICT: REJECT\n"}, 1),
     # 002 第 3 轮：核验席独立作答 APPROVE，互评阶段改投 REVISE
     "verdict-critique-revise": ({("critiques", 3): "## 阻塞项（1 条）\nB1：图文矛盾\n\nVERDICT: REVISE\n"}, 1),
     # 质疑席表决行之后还有正文：入口判为无法解析，本轮不能通过
