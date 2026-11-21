@@ -1,6 +1,6 @@
 # 架构与流程
 
-> 版本 v1.39.5 · 更新日期 2026-11-21 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.39.6 · 更新日期 2026-11-21 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 站点的设计要点、报告发布流程、格式选择与视觉规范。总体结构图与组件职责见 [README §2 架构总览](../README.md#2-架构总览)。
 

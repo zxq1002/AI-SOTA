@@ -906,6 +906,7 @@ class ObjectionProtocolAndQuorumTests(unittest.TestCase):
     def test_compatible_host_without_compatible_seats_keeps_native_gate(self):
         w = worker.Worker.__new__(worker.Worker)
         w.invalid, w.quorum, w.final_review_ok, w.trusted_verdicts = set(), {}, None, None
+        w.final_council = None
         with patch.object(w, "activity_snapshot", return_value=None), \
              patch.object(worker, "progress_snapshot", return_value={}) as snapshot:
             w.progress(Path("."))
@@ -1072,6 +1073,14 @@ class ObjectionProtocolAndQuorumTests(unittest.TestCase):
         res_reject = worker.derive_review(make_events(reject_reply), "", 0, False, False, materials, identity)
         self.assertFalse(res_reject["passed"])
         self.assertTrue(any("REJECT" in r for r in res_reject["reasons"]))
+        self.assertTrue(res_reject["valid"], "材料完整且逐项裁决可用，驳回转宿主修订")
+        incomplete = worker.derive_review(make_events(reject_reply), "", 0, False, False, with_context, identity)
+        self.assertFalse(incomplete["valid"], "缺少必读材料的驳回仍走技术重试")
+        needs_council = worker.derive_review(make_events(valid_reply.replace("COUNCIL: false", "COUNCIL: true")),
+                                             "", 0, False, False, materials, identity)
+        self.assertTrue(needs_council["valid"])
+        self.assertFalse(needs_council["passed"], "要求全员复审的终稿不能放行")
+
 
         # 4. 未知 ID 拦截
         unknown_id = "c" * 64
@@ -1097,6 +1106,30 @@ class ObjectionProtocolAndQuorumTests(unittest.TestCase):
         res_dup = worker.derive_review(make_events(duplicate_reply), "", 0, False, False, materials, identity)
         self.assertFalse(res_dup["passed"])
         self.assertTrue(any("重复" in r for r in res_dup["reasons"]))
+
+    def test_disposition_uses_same_measured_body_as_request(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "STATE_DIR", Path(tmp) / "state"):
+            wd = Path(tmp) / "wd"
+            wd.mkdir()
+            w = worker.Worker.__new__(worker.Worker)
+            w.topic = {"id": 1, "publicId": "length-review", "reportBodyMaxWords": 10000}
+            w.trusted_verdicts = {}
+            original = "旧稿字数与申报不符"
+            oid = "d" * 64
+            item = {"id": oid, "status": "OPEN", "stage": "r3", "sourceContent": original,
+                    "fileSha256": hashlib.sha256(original.encode()).hexdigest()}
+            w.save_objections_ledger(wd, {"topicId": "length-review", "items": [item]})
+            result = {"report_file": "final.md", "objection_dispositions": {
+                oid: {"action": "FIX", "location": "全文", "explanation": "站点实测 {{BODY_WORDS}} 字"}}}
+            for text, words in (("文审前稿", 9277), ("实际送审的文审稿", 9292)):
+                (wd / "final.md").write_text(text)
+                with patch.object(w, "count_report_body", return_value=words) as count:
+                    review = w.review_materials(wd, result)
+                count.assert_called_once_with(text)
+                self.assertIn(f"报告正文 {words} 字", review["request"])
+                proposal = json.loads(review["objections"])[0]["proposedDisposition"]
+                self.assertEqual(proposal["explanation"], f"站点实测 {words} 字")
+            self.assertNotIn("proposedDisposition", w.load_objections_ledger(wd)["items"][0])
 
     def test_review_source_chunks_preserve_private_ledger_and_reconciliation(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "STATE_DIR", Path(tmp) / "state"), \

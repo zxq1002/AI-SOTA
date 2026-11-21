@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.11.2"
+VERSION = "1.11.3"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2202,12 +2202,12 @@ def verdict_quorum_met(verdict):
         and verdict.get("quorum_met") is True and verdict.get("collected_only") is not True
 
 
-def skipped_stages(wd, invalid=frozenset(), quorum=None, compat=False, trusted=None):
+def skipped_stages(wd, invalid=frozenset(), quorum=None, compat=False, trusted=None, force_r4=False):
     """第 4 轮只在第 3 轮修订后仍有阻塞项时进行（规约：第 4 轮为硬上限）；第 3 轮修订结果失效时不据此跳过。
     给出 quorum（调度器记录的复审法定人数）时，第 3 轮未确认达到法定人数则不跳过：须再有一轮复审才可能满足通过门槛。
     quorum 为 None 时只用于展示进度，不作为门槛。
     第 3 轮只有普通核验异议且控制器锁定终审必查时，可按原修订条件跳过第 4 轮；若必需交付未达成则不能跳过"""
-    if "rev3" in invalid or (quorum is not None and quorum.get("r3") is not True):
+    if force_r4 or "rev3" in invalid or (quorum is not None and quorum.get("r3") is not True):
         return set()
     rev3 = load_result(wd, "rev3")
     if rev3 and rev3.get("status") == "done" and not rev3.get("need_next_round"):
@@ -2234,9 +2234,9 @@ def skipped_stages(wd, invalid=frozenset(), quorum=None, compat=False, trusted=N
     return set()
 
 
-def final_pass_blocked(wd, invalid, quorum, compat=False, trusted=None):
+def final_pass_blocked(wd, invalid, quorum, compat=False, trusted=None, force_r4=False):
     """进入第 4 轮修订或终审前的门槛：最近一轮复审须经入口判定确认达到插件法定人数且必需交付与票源合格。不满足时返回原因，否则 None"""
-    last = "r3" if "r4" in skipped_stages(wd, invalid, quorum, compat=compat, trusted=trusted) else "r4"
+    last = "r3" if "r4" in skipped_stages(wd, invalid, quorum, compat=compat, trusted=trusted, force_r4=force_r4) else "r4"
     if quorum.get(last) is not True:
         return (f"{STAGE_NAME[last]}未达到插件法定人数（只完成意见收集，或表决无法核对），"
                 "第 4 轮已是复审硬上限，按规约不能判为通过；讨论中断，请管理员查看各轮复审意见后处理")
@@ -2270,9 +2270,9 @@ def stage_done(wd, stage, invalid=frozenset()):
     return bool(r and r.get("status") == "done" and (stage != "final" or r.get("passed") is True))
 
 
-def progress_snapshot(wd, current=None, waiting=None, failed=None, invalid=frozenset(), quorum=None, final_reviewed=None, compat=False, trusted=None):
+def progress_snapshot(wd, current=None, waiting=None, failed=None, invalid=frozenset(), quorum=None, final_reviewed=None, compat=False, trusted=None, force_r4=False):
     """final_reviewed 为 False 时（执行器尚未确认终审通过），定稿阶段即使已写出终稿也不显示为完成；None 时只看阶段结果"""
-    skip = skipped_stages(wd, invalid, quorum, compat=compat, trusted=trusted)
+    skip = skipped_stages(wd, invalid, quorum, compat=compat, trusted=trusted, force_r4=force_r4)
     stages = []
     stages_to_show = STAGES
     if RESUME_REVISION in (current, failed):
@@ -2458,6 +2458,7 @@ def missing_strong_objections(result, verdict, artifact_dir):
 #   表决      最后一条 agent_message 按讨论组 council-result.py 的严格规则解析，倒数第二行为 REQUIRES_COUNCIL。
 # 交付完整只证明材料到了模型面前，不证明模型理解了全文。
 REVIEW_RESULT_VERSION = 1
+BODY_WORDS_PLACEHOLDER = "{{BODY_WORDS}}"
 EDITORIAL_CANDIDATE = "final-editorial.md"
 EDITORIAL_BASE = "final-before-editorial.md"
 EDITORIAL_DIFF_MAX_BYTES = 16 * 1024
@@ -2660,7 +2661,7 @@ def review_entry_header(stderr_text):
     return {"version": int(m.group(1)), **{k: fields[k][:80] for k in ("model", "effort", "sandbox") if k in fields}}
 
 
-def review_request(topic, base_record, materials, editorial_diff="", *, body_words=None):
+def review_request(topic, base_record, materials, editorial_diff="", *, body_words=None, recovered_r4=False):
     """执行器写给终审的审查要求（request.md）；议题标题属不可信数据，只作审查对象"""
     # 标题为单行纯文本：尖括号一律换成全角、换行换成空格，任何写法都无法伪造或提前闭合标记
     title = re.sub(r"\s+", " ", str(topic.get("title") or "")).replace("<", "＜").replace(">", "＞")[:300]
@@ -2696,7 +2697,11 @@ def review_request(topic, base_record, materials, editorial_diff="", *, body_wor
         "纯本地分析或不依赖外部事实的设计讨论不强制外部链接；历史议题缺少首轮记录也不单独构成阻塞，仍须判断实际证据是否充分。\n"
         "4. 只有会导致结论错误、主体自相矛盾或无法落地的问题才投 REVISE、REJECT；其余有依据的不同意见作为建议列出。"
         "终稿中建设、准入、评级或降级条件在摘要、落地段、实施路线、评级表与降级规则之间相互矛盾时属主体自相矛盾，须指出位置并投 REVISE。\n"
-        "5. 判断自 base.md 以来的修订是否需要全员复审：改变结论或建议优先级、或新增前几轮未核实的外部事实时为 true。\n"
+        + ("5. 判断是否仍需要全员复审：改变结论或建议优先级、或新增前几轮未核实的外部事实时为 true。"
+           "核对 council.md 所载恢复后正式 r4 的审查范围及工作稿到终稿的差异，"
+           "沿用 base.md 和 diff.patch 核对历史；只有仍未被该轮覆盖的实质改动才要求再审。\n"
+           if recovered_r4 else
+           "5. 判断自 base.md 以来的修订是否需要全员复审：改变结论或建议优先级、或新增前几轮未核实的外部事实时为 true。\n")
         + ("6. 核对终稿文首版本号相对 original.md 的升位是否与修订幅度相符（第一位：核心结论、总体建议或建议优先级改变，或范围、主体结构重写；"
            "第二位：结论不变的内容完善与事实纠正；第三位：只改措辞、格式、链接、笔误）。不符时作为建议列出，不据此投 REVISE。\n"
            if topic.get("kind") == "report_review" else "")
@@ -2768,17 +2773,19 @@ def derive_review(raw_events, stderr_text, code, timed_out, overflow, materials,
     unknown_ids = reply.objections.keys() - expected.keys()
     if unknown_ids:
         reasons.append("终审回复包含未登记的未知异议 ID：" + "、".join(sorted(unknown_ids)[:3]))
-    rejected_ids = [oid for oid, dec in reply.objections.items() if dec == "REJECT"]
-    if rejected_ids:
-        reasons.append("终审判定驳回第三方核验异议处置（REJECT），不予放行：" + "、".join(sorted(rejected_ids)[:3]))
     mismatched = [oid for oid in expected.keys() & reply.objections.keys()
                   if reply.objections[oid] not in (expected[oid], "REJECT")]
     if mismatched:
         reasons.append("终审裁决与申报处置类别不一致：" + "、".join(sorted(mismatched)[:3]))
 
     valid = not reasons
+    rejected_ids = sorted(oid for oid, dec in reply.objections.items() if dec == "REJECT")
+    if rejected_ids:
+        reasons.append("终审判定驳回第三方核验异议处置（REJECT），不予放行：" + "、".join(rejected_ids[:3]))
     if valid and verdict != "APPROVE":
         reasons.append(f"终审表决为 {verdict}")
+    if valid and requires == "true":
+        reasons.append("终审明确要求全员复审")
     quota = any(looks_like_quota_error(x) for x in ev["errors"]) or (code != 0 and looks_like_quota_error((stderr_text or "")[-4000:]))
     return {
         "version": REVIEW_RESULT_VERSION, "derived_at": now_iso(), "exit_code": code, "timed_out": bool(timed_out),
@@ -2786,7 +2793,7 @@ def derive_review(raw_events, stderr_text, code, timed_out, overflow, materials,
         "delivery": delivery, "commands": len(ev["commands"]), "verdict": verdict, "requires_council": requires,
         "objection_verdicts": reply.objections,
         "usage": ev["usage"], "turns": ev["turns"], "errors": ev["errors"][:20], "quota_exhausted": quota,
-        "valid": valid, "passed": valid and verdict == "APPROVE", "reasons": reasons,
+        "valid": valid, "passed": valid and verdict == "APPROVE" and not rejected_ids and requires != "true", "reasons": reasons,
         "message": (ev["message"] or "")[:65536],
     }
 
@@ -3803,7 +3810,7 @@ STAGE_PROMPTS = {
 - 把终稿引用来源的核实情况写入 {dir}/final/sources.md：对照 {dir}/sota/research.md（历史议题如无则补核所需事实），逐条列明“终稿关键命题及章节、直接来源 URL、原文位置、版本/日期、核验日期与方式、结论及支持范围”。正文保留可公开追溯的对应来源链接；来源无法公开时说明材料性质、可追溯定位与限制，不编造 URL。终稿不再采用或尚未核实的资料明确标记，不能把首轮已核实状态直接套到改写后的新命题。
 - 核心事实仍待核且影响结论时先补研，不能仅以投票通过、添加免责声明或删除“离线”提示定稿；无法补齐时 passed=false 并说明。研究方式必须区分宿主检索核验与终审抽查，按实际覆盖说明；明确限定离线范围或纯本地任务不声称完成联网核验。
 - 按讨论组规约，终审由调度器经讨论组终审入口发起，复核终稿全文与自第 2 轮送审版以来的全部修订。本阶段不要调用 codex 或 codex-review.sh（工具会拒绝），也不要自行找其他模型代替终审。
-- 如有第三方核验异议，读取 {dir}/objections.json 的展示副本，在阶段结果提供 "objection_dispositions" 对象，键为每项完整异议 ID，值包含 "action"（FIX 或 REBUTTAL）、"location"（终稿章节位置）及 "explanation"（修复说明或反驳依据）。逐项对照原异议、修改前稿件与当前拟送审终稿：实际为该异议改动正文或证据的申报 FIX，并说明改了什么；保留原判断的才申报 REBUTTAL，指出驳回该主张的具体证据。不得把已经修订的异议申报为驳回。位置写当前终稿实际存在的章节或行号，说明只写已完成的修改；列为待验证的事项不得写成已完成实测。采用局部文审时也要保留定位。涉及正文篇幅时，说明实际处理，引用站点按本次送审 final.md 重算的正文计数，勿填写旧稿数字或估算值。终审独立核对。
+- 如有第三方核验异议，读取 {dir}/objections.json 的展示副本，在阶段结果提供 "objection_dispositions" 对象，键为每项完整异议 ID，值包含 "action"（FIX 或 REBUTTAL）、"location"（终稿章节位置）及 "explanation"（修复说明或反驳依据）。逐项对照原异议、修改前稿件与当前拟送审终稿：实际为该异议改动正文或证据的申报 FIX，并说明改了什么；保留原判断的才申报 REBUTTAL，指出驳回该主张的具体证据。不得把已经修订的异议申报为驳回。位置写当前终稿实际存在的章节或行号，说明只写已完成的修改；列为待验证的事项不得写成已完成实测。采用局部文审时也要保留定位。设有正文上限且异议涉及篇幅时，说明实际处理，在 explanation 用 {{{{BODY_WORDS}}}} 引用站点实测正文字数；执行器在送审时填值，请勿手写数字。终审独立核对。
 - 本阶段特有字段："report_file"（终稿相对 {dir} 的路径，位于 final/ 下）、"sources_file"（来源核实记录相对 {dir} 的路径）、"title"（报告标题）、"abstract"（报告摘要，200 字以内）、"passed"（除终审外是否满足规约的通过门槛，true/false；为 false 时调度器不发起终审）、"version_bump"（正式版本的升位：新议题填 new，报告再审议填 major、minor 或 patch，须与文首版本号一致）、"minority"（少数意见概述，可选）。
 """,
 }
@@ -4193,10 +4200,24 @@ def build_prompt(wd, stage, topic=None, feedback=None, exa_research=False):
                      + "。只做必要的局部压缩，保留结论、必要证据、少数意见及异议处置；不得截尾或搬移关键正文到附录。写回完整终稿，随后重新终审。\n")
         if feedback.get("verdict"):
             body += FINAL_FEEDBACK_PROMPT.format(dir=rel, verdict=feedback["verdict"], review=feedback["review_file"])
+            if feedback.get("rejected_ids"):
+                body += ("\n本次须优先修订这些被驳回的异议处置，保留完整 ID 并重填实际处置与证据："
+                         + "、".join(feedback["rejected_ids"]) + "。\n")
             if feedback.get("editorial"):
                 body += (f"如终审指出文审改意，对照 {rel}/sota/{EDITORIAL_BASE} 的原文局部恢复，"
                          "保留其余已核对的内容。\n")
     guidance = (topic or {}).get("resumeGuidance") or {}
+    final_review = guidance.get("finalReview")
+    if type(final_review) is int and final_review > 0:
+        if stage == RESUME_REVISION:
+            path = f"{rel}/sota/final-review/{final_review}"
+            body += (f"\n本次全员复审来自独立终审。先读取 {path}/review.md 与 {path}/final.md，"
+                     "将该次送审终稿的有效内容衔接到原工作稿，逐项修订终审指出的问题，"
+                     "保留原工作稿路径与内部版本号。在 r4-brief.md 写明反馈、实际修订、稿件定位和证据。\n")
+        elif stage == "r4":
+            body += (f"\n本次复核使用 {rel}/sota/stages/resume-r4.json 指定的已修订工作稿。"
+                     "正式 Council Task 必须逐项复核终审反馈以及修订依据；"
+                     "随任务内联新的 r4-brief.md、r4-body.md 和 r4-evidence.md，沿用 32 KiB 预算。\n")
     if guidance.get("stage") == stage or (stage == RESUME_REVISION and guidance.get("stage") == "r4"):
         note = guidance.get("note")
         if note:
@@ -4261,6 +4282,12 @@ def looks_like_quota_error(text):
 # ---------------------------------------------------------------------------
 class Cancelled(Exception):
     pass
+
+
+class FinalCouncilRequired(RuntimeError):
+    def __init__(self, seq):
+        self.seq = seq
+        super().__init__(f"终审第 {seq} 次明确要求全员复审。管理员重新排队后将先按终审反馈修订，再从第 4 轮复核。")
 
 
 def prune_logs(root, reserve=0):
@@ -4657,6 +4684,7 @@ class Worker:
         self.preflight_out = None  # 本阶段放行时的额度检查原始输出
         self.host_session = None  # 最近一次阶段会话 init 事件报告的会话 ID（用量归属）
         self.agent_pids = set()  # 最近一次阶段会话期间在其 cgroup 中出现过的进程号（席位用量归属）
+        self.final_council = None
         self.final_feedback = None  # 上一次终审未通过时交给定稿阶段的意见：{"verdict", "review_file"}
         self.final_review_ok = None  # 本议题已通过的终审结果（私有派生结果），上传前核对终稿摘要
         self.model_config = None
@@ -6428,6 +6456,8 @@ class Worker:
                 self.report("info", "以下章节可能是讨论过程记录，请审核终稿时确认是否应归入内部审议记录（不影响终审）：" + "、".join(hints),
                             stage="final", internal=True)
             review = self.final_review(wd, result)
+            if review["requires_council"] == "true":
+                raise FinalCouncilRequired(review["seq"])
             if review["passed"]:
                 self.final_review_ok = review
                 summary = str(result.get("summary") or "").strip()[:400]
@@ -6441,7 +6471,8 @@ class Worker:
                 raise RuntimeError(msg)
             revisions += 1
             self.final_feedback = {"verdict": review["verdict"], "review_file": f"{review['display']}/review.md",
-                                   "editorial": bool(editorial_diff)}
+                                   "editorial": bool(editorial_diff), "identity": review["identity"],
+                                   "rejected_ids": [oid for oid, verdict in review["objection_verdicts"].items() if verdict == "REJECT"]}
             self.report("info", f"Codex 终审提出修改意见，按意见修订终稿后重新复核（第 {revisions} 次）", stage="final",
                         progress=self.progress(wd, current="final"))
 
@@ -6636,6 +6667,7 @@ class Worker:
                     self.save_objections_ledger(wd, ledger)
                     it_copy["sourceContent"] = content
                 review_items.append(it_copy)
+        body_words = self.count_report_body(final)
         dispositions = result.get("objection_dispositions", {})
         if not isinstance(dispositions, dict) or dispositions.keys() != {it["id"] for it in review_items}:
             raise RuntimeError("终稿须按私有异议账本逐项申报处置，不能遗漏或使用未知异议 ID")
@@ -6645,7 +6677,12 @@ class Worker:
                     or any(not isinstance(proposal.get(k), str) or not proposal[k].strip() or len(proposal[k]) > 2000
                            for k in ("location", "explanation"))):
                 raise RuntimeError(f"异议 {item['id']} 的处置类别、终稿定位或说明无效")
-            item["proposedDisposition"] = {k: proposal[k].strip() for k in ("action", "location", "explanation")}
+            disposition = {k: proposal[k].strip() for k in ("action", "location", "explanation")}
+            if BODY_WORDS_PLACEHOLDER in disposition["explanation"]:
+                if body_words is None:
+                    raise RuntimeError("未设置正文上限的议题不能申报站点实测字数")
+                disposition["explanation"] = disposition["explanation"].replace(BODY_WORDS_PLACEHOLDER, str(body_words))
+            item["proposedDisposition"] = disposition
         if review_items:
             materials["objections"] = render_review_objections(review_items)
         councils = getattr(self, "trusted_verdicts", None)
@@ -6681,8 +6718,17 @@ class Worker:
         if not final.strip():
             raise RuntimeError(f"终稿为空：{result.get('report_file')}，不能发起终审")
         # 同一份文本用于正文字数、终审材料与摘要校验，局部文审和退修稿也按实送内容计数。
+        recovery_record, recovery_base = load_report_snapshot(self.topic, "r4") if getattr(self, "final_council", None) else (None, None)
+        recovered_r4 = latest == "r4" and recovery_record is not None
+        if recovered_r4:
+            delta = difflib.unified_diff(recovery_base.splitlines(), final.splitlines(),
+                                         fromfile="r4-reviewed.md", tofile="final.md", lineterm="")
+            materials["council"] += ("\n## 恢复后第 4 轮工作稿到终稿的差异\n\n"
+                                     f"第 4 轮工作稿 SHA-256：{recovery_record['sha256']}。"
+                                     "实际已审范围以本轮正式任务、送审材料及席位意见为准。\n\n"
+                                     + "\n".join(delta) + "\n")
         materials["request"] = review_request(self.topic or {}, record, materials, result.get("_editorial_diff", ""),
-                                              body_words=self.count_report_body(final))
+                                              body_words=body_words, recovered_r4=recovered_r4)
         bad = [REVIEW_MATERIALS.get(n, (f"{n}.md", True))[0] for n, t in materials.items() if "\0" in t]
         if bad:
             raise RuntimeError(f"终审材料含 NUL 字符（{'、'.join(bad)}），不能发起终审；请检查终稿与来源核实记录")
@@ -6691,6 +6737,10 @@ class Worker:
     def run_review(self, wd, result, attempt):
         """写出材料、经入口发起一次终审并派生结果；原始事件流与派生结果存在私有目录，讨论目录只放展示副本"""
         materials = self.review_materials(wd, result)
+        identity = {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in materials.items()}
+        previous = (self.final_feedback or {}).get("identity")
+        if previous and all(identity.get(k) == previous.get(k) for k in ("final", "objections", "sources")):
+            raise RuntimeError("终审退修后，终稿、证据与异议处置申报均未变化，不再复核同一稿件")
         nums = [int(n) for n in safe_subdirs(wd, "sota", "final-review") if n.isdigit()]
         seq = str(max(nums, default=0) + 1)
         for name, text in materials.items():
@@ -6723,11 +6773,12 @@ class Worker:
         assert_contained()
         raw = events.read_text(encoding="utf-8", errors="replace")
         stderr_text = errlog.read_text(encoding="utf-8", errors="replace")
-        identity = {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in materials.items()}
         review = derive_review(raw, stderr_text, code, timed_out, overflow, materials, identity)
         review.update(topic=(self.topic or {}).get("publicId"), seq=int(seq), started_at=started, ended_at=now_iso(),
                       events_file=events.name, display=f"sota/final-review/{seq}", stderr_tail=stderr_text[-2000:])
         _write_private_json(priv / f"{seq}.json", review)
+        if review["valid"] and review["requires_council"] == "true":
+            self.save_final_council(review, materials["final"], (self.topic or {}).get("queuedAt"))
         if review["passed"] and review.get("objection_verdicts"):
             final_report_sha256 = identity.get("final")
             self.resolve_topic_objections(wd, review["objection_verdicts"], final_report_sha256, json.loads(materials["objections"]))
@@ -6909,7 +6960,8 @@ class Worker:
 
     def progress(self, wd, **kw):
         progress = progress_snapshot(wd, invalid=self.invalid, quorum=self.quorum, final_reviewed=self.final_review_ok is not None,
-                                     compat=self.trusted_verdicts is not None, trusted=self.trusted_verdicts, **kw)
+                                     compat=self.trusted_verdicts is not None, trusted=self.trusted_verdicts,
+                                     force_r4=self.final_council is not None, **kw)
         activity = self.activity_snapshot()
         if activity and kw.get("current") == activity["stage"]:
             progress["activity"] = {k: activity[k] for k in ("started_at", "last_activity_at", "elapsed_sec")}
@@ -6938,7 +6990,8 @@ class Worker:
         if stage != RESUME_REVISION:
             if self.trusted_verdicts is not None:
                 self.clear_council_checkpoints(affected)
-            self.clear_objections_for_stages(wd, affected)
+            if not (self.final_council and stage == "r4"):
+                self.clear_objections_for_stages(wd, affected)
         if stage == "r2":
             self.snapshot_review_base(wd)
         while True:
@@ -7038,6 +7091,53 @@ class Worker:
             if not material.strip():
                 raise RuntimeError(f"续做前修订缺少材料：{path}")
 
+    def final_council_path(self):
+        identity = hashlib.sha256(_topic_key(self.topic).encode()).hexdigest()
+        return STATE_DIR / "final-council" / f"{identity}.json"
+
+    def save_final_council(self, review, final, queued_at):
+        record = save_report_snapshot(self.topic, "final-council", "final.md", final)
+        if record["sha256"] != review["identity"]["final"]:
+            raise RuntimeError("需全员复审的终稿与私有终审摘要不符")
+        pending = {"seq": review["seq"], "queuedAt": queued_at, "sha256": record["sha256"], "prepared": False}
+        path = self.final_council_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_private_json(path, pending)
+        return pending
+
+    def load_final_council(self, wd, guidance):
+        try:
+            return json.loads(self.final_council_path().read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        previous = guidance.get("previousFinalQueuedAt")
+        current = self.topic.get("queuedAt")
+        if not current:
+            return None
+        # 恢复本次队列已落盘的终审，或上次队列中仅因 REJECT 被旧版判无效的终审。
+        private = STATE_DIR / "final-review" / wd.name
+        attempts = [p for p in private.glob("*.json") if p.stem.isdecimal()]
+        if not attempts:
+            return None
+        review = json.loads(max(attempts, key=lambda p: int(p.stem)).read_text(encoding="utf-8"))
+        if (review.get("topic") != self.topic.get("publicId") or review.get("passed")
+                or review.get("requires_council") != "true" or not review.get("started_at")):
+            return None
+        started = datetime.fromisoformat(review["started_at"])
+        if started >= datetime.fromisoformat(current):
+            origin = current
+        elif previous and started >= datetime.fromisoformat(previous):
+            origin = previous
+        else:
+            return None
+        legacy_reject = (origin == previous and review.get("exit_code") == 0 and not review.get("timed_out")
+                         and len(review.get("reasons") or []) == 1
+                         and review["reasons"][0].startswith("终审判定驳回第三方核验异议处置（REJECT）"))
+        if not (review.get("valid") or legacy_reject):
+            return None
+        final = safe_read(wd, "sota", "final-review", str(review["seq"]), "final.md", errors="strict")
+        return self.save_final_council(review, final, origin)
+
     def prepare_r4_resume(self, wd, guidance):
         if not (guidance.get("revise") or guidance.get("legacy")):
             return
@@ -7047,7 +7147,9 @@ class Worker:
             prepared = json.loads(marker.read_text(encoding="utf-8"))
         except FileNotFoundError:
             prepared = None
-        if prepared == guidance["id"]:
+        final_review = guidance.get("finalReview")
+        already_prepared = (self.final_council.get("prepared") if final_review else prepared == guidance["id"])
+        if already_prepared:
             self.check_resume_revision(wd, load_result(wd, RESUME_REVISION) or {})
             guidance["revise"] = True
             return
@@ -7058,20 +7160,33 @@ class Worker:
             guidance["revise"] = bool((guidance["review"] or {}).get("substantive"))
         if not guidance.get("revise"):
             return
+        if final_review:
+            seq = str(final_review)
+            record, final = load_report_snapshot(self.topic, "final-council")
+            review = json.loads((STATE_DIR / "final-review" / wd.name / f"{seq}.json").read_text(encoding="utf-8"))
+            if (not record or record["sha256"] != self.final_council["sha256"]
+                    or review.get("topic") != self.topic["publicId"] or review["identity"]["final"] != record["sha256"]):
+                raise RuntimeError("全员复审所需的私有终稿或终审记录无法验证")
+            safe_write(wd, "sota", "final-review", seq, "final.md", data=final)
+            safe_write(wd, "sota", "final-review", seq, "review.md", data=review["message"])
         try:
             self.run_stage(wd, RESUME_REVISION)
         except RuntimeError as exc:
             self.report("error", str(exc)[:1500], stage=RESUME_REVISION, internal=True,
                         progress=self.progress(wd, failed=RESUME_REVISION))
             raise
-        _write_private_json(marker, guidance["id"])
+        if final_review:
+            self.final_council.update(prepared=True, resumeQueuedAt=self.topic.get("queuedAt"))
+            _write_private_json(self.final_council_path(), self.final_council)
+        else:
+            _write_private_json(marker, guidance["id"])
 
     def run_topic(self, t, generation=None, lease_token=None):
         self.topic, self.cancel = t, threading.Event()
         self.generation = generation if generation is not None else (t.get("maintenanceGeneration") if isinstance(t, dict) else None)
         self.lease_token = lease_token if lease_token is not None else (t.get("leaseToken") if isinstance(t, dict) else None)
         self.stage, self.invalid, self.quorum = None, set(), {}
-        self.final_feedback, self.final_review_ok = None, None
+        self.final_feedback, self.final_review_ok, self.final_council = None, None, None
         review_failure = None
         try:
             self.invalid = load_invalid_stages(t)
@@ -7079,6 +7194,24 @@ class Worker:
             # 讨论目录被替换为符号链接等异常同样按讨论中断上报，不中止执行器
             wd = ensure_workdir(t)
             self.bind_model_config(t, wd)
+            guidance = t.get("resumeGuidance")
+            from_final = ((guidance or {}).get("review") or {}).get("source") == "final-review"
+            if from_final:
+                self.stage = RESUME_REVISION
+            self.final_council = self.load_final_council(wd, guidance or {})
+            if from_final and not self.final_council:
+                raise RuntimeError("无法核验要求全员复审的私有终审记录")
+            if self.final_council:
+                if t.get("queuedAt") == self.final_council["queuedAt"]:
+                    self.stage = "final"
+                    raise FinalCouncilRequired(self.final_council["seq"])
+                if not self.final_council["prepared"]:
+                    self.invalid |= stages_from("r4")
+                    save_invalid_stages(t, self.invalid)
+                if not self.final_council["prepared"] or self.final_council.get("resumeQueuedAt") == t.get("queuedAt"):
+                    guidance = {**(guidance or {}), "stage": "r4", "revise": True,
+                                "finalReview": self.final_council["seq"]}
+                    t = self.topic = {**t, "resumeGuidance": guidance}
             self.trusted_verdicts = {} if compatible_council_seats(self.model_config) else None
             if self.trusted_verdicts is not None:
                 self.restore_council_progress(wd)
@@ -7087,18 +7220,21 @@ class Worker:
             self.report("info", f"讨论目录：{rel}", internal=True, workdir=rel, progress=self.progress(wd))
             # 记录本次讨论实际使用的讨论组项目版本，便于追溯规约与脚本
             self.report("info", f"讨论组项目版本：{describe_discussion_version(self.discussion_version())}", internal=True)
-            guidance = t.get("resumeGuidance")
+            force_r4 = self.final_council is not None
             if guidance:
                 # 说明只进入本次续做的第一个实际阶段，重启后仍以同一重排记录为准。
-                skipped = skipped_stages(wd, self.invalid, self.quorum, compat=self.trusted_verdicts is not None, trusted=self.trusted_verdicts)
+                skipped = skipped_stages(wd, self.invalid, self.quorum, compat=self.trusted_verdicts is not None,
+                                         trusted=self.trusted_verdicts, force_r4=force_r4)
                 if guidance.get("stage") is None:
                     guidance = {**guidance, "stage": next(k for k, _, _ in STAGES if k not in skipped and (k == "final" or not stage_done(wd, k, self.invalid)))}
                     t = self.topic = {**t, "resumeGuidance": guidance}
             for key, _, _ in STAGES:
-                skip = skipped_stages(wd, self.invalid, self.quorum, compat=self.trusted_verdicts is not None, trusted=self.trusted_verdicts)
+                skip = skipped_stages(wd, self.invalid, self.quorum, compat=self.trusted_verdicts is not None,
+                                      trusted=self.trusted_verdicts, force_r4=force_r4)
                 if key in ("rev4", "final") and key not in skip:
                     # 唯一的通过门槛检查点：最近一轮复审未达到法定人数时，修订与终审都无法让本议题通过，不再空跑
-                    blocked = final_pass_blocked(wd, self.invalid, self.quorum, compat=self.trusted_verdicts is not None, trusted=self.trusted_verdicts)
+                    blocked = final_pass_blocked(wd, self.invalid, self.quorum, compat=self.trusted_verdicts is not None,
+                                                 trusted=self.trusted_verdicts, force_r4=force_r4)
                     if blocked:
                         # 上一次的复审结果不影响重新排队：最近一轮复审及之后各阶段记为失效、清除其法定人数记录，
                         # 重新排队后从该轮复审重新开始
@@ -7116,8 +7252,12 @@ class Worker:
                 # 定稿阶段每次都重新进行（终审结果只在本次运行中有效，失效标记保留到上传成功）
                 if key in skip or (key != "final" and stage_done(wd, key, self.invalid)):
                     continue
-                if key == "r4" and guidance and guidance.get("stage") == "r4":
-                    self.prepare_r4_resume(wd, guidance)
+                if key == "r4":
+                    if guidance and guidance.get("stage") == "r4":
+                        self.prepare_r4_resume(wd, guidance)
+                    if force_r4:
+                        draft = (load_result(wd, "rev3") or {}).get("report_file")
+                        save_report_snapshot(t, "r4", draft, safe_read(wd, *split_rel(draft)))
                 if key == "final":
                     self.run_final(wd)
                 else:
@@ -7151,6 +7291,7 @@ class Worker:
             try:
                 save_invalid_stages(t, set())
                 save_review_quorum(t, {})
+                self.final_council_path().unlink(missing_ok=True)
                 clear_report_snapshots(t)
             except (OSError, RuntimeError) as e:
                 log(f"清除失效阶段、法定人数或送审快照记录失败：{e}")
@@ -7174,7 +7315,10 @@ class Worker:
                 log(f"上报中断失败：{e2}")
         except Exception as e:  # 阶段失败或意外错误：标记中断，等待管理员处理（重新排队后从中断处继续）
             log(f"议题 {t['publicId']} 讨论中断：{e}")
-            if self.stage == RESUME_REVISION:
+            if isinstance(e, FinalCouncilRequired):
+                review_failure = {"stage": "r4", "source": "final-review", "substantive": True,
+                                  "issues": [f"按终审第 {e.seq} 次反馈修订后全员复审"]}
+            elif self.stage == RESUME_REVISION:
                 review_failure = (t.get("resumeGuidance") or {}).get("review")
             elif review_failure is None and self.stage == "r4":
                 control = self.council_dispatch
