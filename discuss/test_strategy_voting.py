@@ -1,5 +1,6 @@
 """务虚表决的任务身份、条文冻结与实际送审材料。"""
 import json
+import sys
 import tempfile
 import threading
 import unittest
@@ -7,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import worker
 
 
@@ -131,6 +133,98 @@ class StrategyVotingTests(unittest.TestCase):
             control.request("context", payload)
         self.write("sota/r1-evidence.md", block)
         self.assertEqual(json.loads(control.request("context", payload)), {"voting_mode": "strategy"})
+
+    def test_switch_from_r3_preserves_earlier_and_later_open_ids_before_dispatch(self):
+        self.register()
+        w = worker.Worker.__new__(worker.Worker)
+        w.topic, w.invalid, w.quorum = self.topic, set(), {}
+        w.trusted_verdicts, w.final_council = {}, None
+        items = [{"id": str(i) * 64, "stage": stage, "status": "OPEN"}
+                 for i, stage in enumerate(("r1", "r3", "r4"), 1)]
+        w.save_objections_ledger(self.wd, {"items": items})
+        guidance = {"id": 17, "stage": "r3", "strategySwitch": True}
+        w.preserve_strategy_objections = w.prepare_strategy_switch(self.topic, guidance)
+        self.assertEqual(worker.load_invalid_stages(self.topic), worker.stages_from("r3"))
+
+        def stop_before_dispatch(*_):
+            raise worker.Cancelled()
+
+        w.run_preflight = stop_before_dispatch
+        with self.assertRaises(worker.Cancelled):
+            w.run_stage(self.wd, "r3")
+        self.assertEqual(w.load_objections_ledger(self.wd)["items"], items)
+        self.assertTrue(w.prepare_strategy_switch({**self.topic, "queuedAt": "later"}, {}))
+
+    def test_reclaim_same_strategy_switch_reuses_r4_and_still_checks_clause_version(self):
+        record = self.register()
+        topic = {**self.topic, "title": "务虚研讨", "body": "",
+                 "resumeGuidance": {"id": 17, "stage": "r4", "strategySwitch": True}}
+        complete = '{"status":"done","need_next_round":true}'
+        for stage, _, _ in worker.STAGES:
+            if stage != "final":
+                self.write(f"sota/stages/{stage}.json", complete)
+        verdict = {"depth": "standard", "complete": True, "required_delivery_met": True,
+                   "quorum_met": True, "passable": True, "strong_objections": [],
+                   "strong_unparsed": [], "approving_origins": 2}
+        current = {**verdict, "voting_mode": "strategy", "locked_clauses_sha256": record["sha256"]}
+
+        def make_worker():
+            w = worker.Worker.__new__(worker.Worker)
+            w.topic, w.model_config = topic, {}
+            w.proxy = SimpleNamespace(revoke_tokens_for_topic=lambda *_: None)
+            w.report = lambda *_a, **_k: None
+            w.progress = lambda *_a, **_k: {}
+            w.bind_model_config = lambda *_: None
+            w.discussion_version = lambda: {}
+            return w
+
+        first = make_worker()
+        for stage in ("r1", "r2", "r3", "r4"):
+            first.save_council_checkpoint(self.wd, stage, verdict)
+        started = []
+
+        def stop_at_final(_):
+            started.append("final")
+            raise worker.Cancelled()
+
+        def complete_strategy_stage(wd, stage):
+            started.append(stage)
+            self.assertIn(stage, first.invalid)
+            if stage == "r4":
+                self.write("sota/stages/r4.json", '{"status":"done","strategy":true}')
+                first.save_council_checkpoint(wd, stage, current)
+                first.trusted_verdicts[stage] = current
+                first.quorum[stage] = True
+                worker.save_review_quorum(topic, first.quorum)
+            first.invalid.discard(stage)
+            worker.save_invalid_stages(topic, first.invalid | {"final"})
+
+        first.run_stage = complete_strategy_stage
+        first.run_final = stop_at_final
+        with patch.object(worker, "ensure_workdir", return_value=self.wd):
+            first.run_topic(topic, generation=1, lease_token="first")
+            self.assertEqual(started, ["r4", "rev4", "final"])
+            second = make_worker()
+            second.run_final = stop_at_final
+
+            def stop_at_council(_wd, stage):
+                started.append(stage)
+                raise worker.Cancelled()
+
+            second.run_stage = stop_at_council
+            started.clear()
+            second.run_topic(topic, generation=1, lease_token="second")
+            self.assertEqual(started, ["final"])
+            self.assertEqual(worker.load_invalid_stages(topic), {"final"})
+
+            # 相同重排记录不能替代条文版本核验，错误版本仍须重跑。
+            third = make_worker()
+            third.save_council_checkpoint(self.wd, "r4", {**current, "locked_clauses_sha256": "other"})
+            third.run_stage = stop_at_council
+            third.run_final = stop_at_final
+            started.clear()
+            third.run_topic(topic, generation=1, lease_token="third")
+            self.assertEqual(started, ["r4"])
 
     def test_strategy_requires_current_bound_verdict_with_native_plan(self):
         w = worker.Worker.__new__(worker.Worker)

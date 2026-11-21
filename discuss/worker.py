@@ -7227,11 +7227,14 @@ class Worker:
         if stale != self.quorum:
             save_review_quorum(self.topic, stale)
             self.quorum = stale
-        # 清除本阶段及之后各阶段在私有账本中遗留的旧异议
+        # 切换表决模式可使阶段结果失效，原异议仍须按原 ID 终审。
         if stage != RESUME_REVISION:
             if self.trusted_verdicts is not None:
                 self.clear_council_checkpoints(affected)
-            if not (stage == "r4" and (self.final_council or resolve_report_type(self.topic) == "strategy")):
+            keep_objections = getattr(self, "preserve_strategy_objections", False) or (
+                stage == "r4" and (self.final_council or resolve_report_type(self.topic) == "strategy")
+            )
+            if not keep_objections:
                 self.clear_objections_for_stages(wd, affected)
         if stage == "r2":
             self.snapshot_review_base(wd)
@@ -7426,6 +7429,26 @@ class Worker:
         else:
             _write_private_json(marker, guidance["id"])
 
+    def prepare_strategy_switch(self, topic, guidance):
+        """同一重排只失效一次，并在后续领取与重排保留已登记异议。"""
+        path = locked_clause_dir(topic) / "strategy-switch.json"
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            previous = None
+        if not guidance.get("strategySwitch"):
+            return previous is not None
+        marker = {"id": guidance["id"], "queuedAt": topic["queuedAt"]}
+        if previous == marker:
+            return True
+        start = guidance.get("stage")
+        if start in ("r2", "r3", "r4"):
+            self.invalid |= stages_from(start)
+            save_invalid_stages(topic, self.invalid)
+        # 先持久化失效，再记切换。落盘失败时本次尚未启动后续阶段，重领可安全重试。
+        _write_private_json(path, marker)
+        return True
+
     def run_topic(self, t, generation=None, lease_token=None):
         self.topic, self.cancel = t, threading.Event()
         self.generation = generation if generation is not None else (t.get("maintenanceGeneration") if isinstance(t, dict) else None)
@@ -7460,11 +7483,7 @@ class Worker:
                                 "finalReview": self.final_council["seq"]}
                     t = self.topic = {**t, "resumeGuidance": guidance}
             self.trusted_verdicts = {} if compatible_council_seats(self.model_config) or strategy else None
-            if strategy and (guidance or {}).get("strategySwitch"):
-                start = guidance.get("stage")
-                if start in ("r2", "r3", "r4"):
-                    self.invalid |= stages_from(start)
-                    save_invalid_stages(t, self.invalid)
+            self.preserve_strategy_objections = strategy and self.prepare_strategy_switch(t, guidance or {})
             if self.trusted_verdicts is not None:
                 self.restore_council_progress(wd)
             rel = str(wd.relative_to(HOME))
