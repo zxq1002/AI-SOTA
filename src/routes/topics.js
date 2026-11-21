@@ -586,7 +586,7 @@ export function createTopicRoutes(d) {
     admin.post('/admin/topics/:id/requeue', async (req, reply) => {
       const mErr = topics.isMaintenanceBlocked('requeue', { topicId: Number(req.params.id) });
       if (mErr) throw new UserError(mErr, 503);
-      const t = topics.requeue(req.params.id, actor(req), req.body?.resumeNote);
+      const t = topics.requeue(req.params.id, actor(req), req.body?.resumeNote, { reportType: req.body?.resumeReportType });
       setFlash(reply, 'ok', '已重新排队，执行器会从中断的阶段继续');
       return back(reply, `/admin/topics/${t.id}`);
     });

@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.11.4"
+VERSION = "1.12.0"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -413,7 +413,7 @@ class LoopbackProxy:
                 if path in ("/_research/search", "/_research/fetch"):
                     self._dispatch_research(path.rsplit("/", 1)[1])
                     return
-                if path in ("/_council/dispatch", "/_council/verify"):
+                if path in ("/_council/context", "/_council/dispatch", "/_council/verify"):
                     auth = self.headers.get("Authorization", "")
                     key = auth[7:] if auth.startswith("Bearer ") else ""
                     with proxy_self.lock:
@@ -2117,6 +2117,145 @@ def save_review_quorum(t, quorum):
 # ----- 第 2 轮送审快照 -----
 # 终审复核“第 2 轮实际送审的报告 → 最终提交的字节”的完整差异。第 2 轮开始前，调度器把当时的最新报告复制到私有状态目录
 # （模型不可写），记录其 SHA-256；之后讨论目录中的报告无论如何改动，比较基准都不变。快照按内容寻址保存，同一内容只存一份。
+
+LOCKED_CLAUSE_MAX_COUNT = 6
+LOCKED_CLAUSE_MAX_BYTES = 4096
+LOCKED_CLAUSE_ID = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}"
+LOCKED_CLAUSE_MARKER = re.compile(rf"^<!-- (/?LOCKED_CLAUSE:({LOCKED_CLAUSE_ID})) -->$")
+
+
+def locked_clause_dir(topic):
+    return STATE_DIR / "locked-clauses" / hashlib.sha256(_topic_key(topic).encode()).hexdigest()
+
+
+def locked_clause_digest(record):
+    data = {k: v for k, v in record.items() if k != "sha256"}
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def render_locked_clause(row):
+    return (f"<!-- LOCKED_CLAUSE:{row['id']} -->\n{row['text']}\n"
+            f"[{row['locator']}]({row['source']})\n<!-- /LOCKED_CLAUSE:{row['id']} -->")
+
+
+def validate_locked_clause_rows(rows):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= LOCKED_CLAUSE_MAX_COUNT:
+        raise ValueError("固定条文须为 1 至 6 条")
+    ids = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"id", "source", "locator", "text"}:
+            raise ValueError("固定条文必须提供 id、source、locator、text")
+        if any(not isinstance(v, str) or not v or v != v.strip() or "\0" in v or "\r" in v
+               or "LOCKED_CLAUSE:" in v for v in row.values()):
+            raise ValueError("固定条文含空值或非法字符")
+        if (not re.fullmatch(LOCKED_CLAUSE_ID, row["id"]) or row["id"] in ids
+                or not re.fullmatch(r"https://[^\s<>()]+", row["source"])
+                or not re.fullmatch(r"[^\n\[\]]+", row["locator"])
+                or re.search(r"(?m)^ {0,3}(?:```|~~~)", row["text"])):
+            raise ValueError("固定条文 ID、来源、定位或正文无效")
+        ids.add(row["id"])
+    if len("\n\n".join(map(render_locked_clause, rows)).encode()) > LOCKED_CLAUSE_MAX_BYTES:
+        raise ValueError("固定条文渲染后超过 4 KiB")
+    return rows
+
+
+def locked_clause_version(directory):
+    return max((int(path.stem) for path in directory.glob("*.json") if path.stem.isascii()
+                and path.stem.isdecimal()), default=0)
+
+
+def freeze_locked_clauses(topic):
+    """同一次排队始终读取同一版本，包括没有登记条文的情况。"""
+    if resolve_report_type(topic) != "strategy":
+        return None
+    directory = locked_clause_dir(topic)
+    active = directory / "claim.json"
+    try:
+        claim = json.loads(active.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        claim = None
+    queued = topic["queuedAt"]
+    if not claim or claim["queuedAt"] != queued:
+        version = locked_clause_version(directory)
+        claim = {"queuedAt": queued, "version": version}
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _write_private_json(active, claim)
+    version = claim["version"]
+    if version == 0:
+        return None
+    try:
+        record = json.loads((directory / f"{version}.json").read_text(encoding="utf-8"))
+        if (record["topic"] != _topic_key(topic) or record["version"] != version
+                or record["sha256"] != locked_clause_digest(record)):
+            raise ValueError("身份或摘要不一致")
+        validate_locked_clause_rows(record["clauses"])
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"无法读取已冻结的关键条文版本 {version}：{exc}") from exc
+    return record
+
+
+def record_locked_clauses(topic, expected_version, actor, rows):
+    """管理员在执行器服务账号下登记；版本文件一次写入，保留历史。"""
+    validate_locked_clause_rows(rows)
+    if (not isinstance(actor, str) or not actor.strip() or len(actor) > 120
+            or any(ord(ch) < 32 for ch in actor)):
+        raise ValueError("须提供可审计的确认人")
+    directory = locked_clause_dir(topic)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if locked_clause_version(directory) != expected_version:
+        raise ValueError("固定条文版本已变化，请重新核对")
+    version = expected_version + 1
+    record = {"topic": _topic_key(topic), "version": version, "confirmedBy": actor,
+              "confirmedAt": now_iso(), "clauses": rows}
+    record["sha256"] = locked_clause_digest(record)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory) as output:
+        json.dump(record, output, ensure_ascii=False)
+        output.flush()
+        os.fsync(output.fileno())
+        try:
+            os.link(output.name, directory / f"{version}.json")
+        except FileExistsError:
+            raise ValueError("固定条文版本已变化，请重新核对") from None
+    return record
+
+
+def check_locked_clauses(text, record, label):
+    """锚点必须在正文，避免同一条文出现两套规范表述。"""
+    if not record:
+        return
+    expected = {row["id"]: render_locked_clause(row) for row in record["clauses"]}
+    lines = text.splitlines()
+    opened, seen, fence = None, set(), None
+    for index, line in enumerate(lines):
+        fence_match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence_match:
+            marks, tail = fence_match.groups()
+            if fence is None:
+                fence = marks
+            elif marks[0] == fence[0] and len(marks) >= len(fence) and not tail.strip():
+                fence = None
+        marker = LOCKED_CLAUSE_MARKER.fullmatch(line)
+        if not marker:
+            if "LOCKED_CLAUSE:" in line:
+                raise RuntimeError(f"{label}含格式错误的固定条文锚点")
+            continue
+        tag, cid = marker.groups()
+        if fence or cid not in expected:
+            raise RuntimeError(f"{label}含无效的固定条文锚点 {cid}")
+        if tag.startswith("/"):
+            if not opened or opened[0] != cid or "\n".join(lines[opened[1]:index+1]) != expected[cid]:
+                raise RuntimeError(f"{label}固定条文 {cid} 内容与确认版本不一致")
+            seen.add(cid)
+            opened = None
+        else:
+            if opened or cid in seen:
+                raise RuntimeError(f"{label}固定条文 {cid} 重复或嵌套")
+            opened = (cid, index)
+    missing = expected.keys() - seen
+    if missing:
+        raise RuntimeError(f"{label}缺少完整固定条文：{', '.join(sorted(missing))}")
+
+
 def _snapshot_index():
     return STATE_DIR / "report-snapshots.json"
 
@@ -2674,6 +2813,10 @@ def review_request(topic, base_record, materials, editorial_diff="", *, body_wor
         rtype_label, rtype_focus, rtype_blocking = REPORT_TYPES[rtype]
         type_line = (f"类型：{kind}\n\n报告类型：{rtype}（{rtype_label}）。判定要点：正文应侧重{rtype_focus}；"
                      f"该类型下足以阻断的典型问题：{rtype_blocking}。\n\n")
+    if rtype == "strategy":
+        type_line += ("务虚表决只针对方向、评级、投入顺位、建设时机、关键证据和生产资格。"
+                      "无实质影响的实施细节列专项建议。逐项核对私有账本，已核实条文与相关章节口径一致；"
+                      "仅按原规则判断是否需要全员复审。\n\n")
     if base_record:
         base = f"base.md 是第 2 轮复审实际送审的报告（{base_record.get('file')}，SHA-256 {base_record.get('sha256')}），diff.patch 是它到终稿的完整差异。"
     else:
@@ -2695,8 +2838,11 @@ def review_request(topic, base_record, materials, editorial_diff="", *, body_wor
         "sources.md 如附有首轮前核验记录，须与终稿来源及研究方式交叉核对，不能只检查多模型是否赞成。"
         "核心外部事实仍待核且影响结论时投 REVISE，要求补研；非核心待核项已移出论据、明确限制且不影响结论时不据此阻塞。"
         "纯本地分析或不依赖外部事实的设计讨论不强制外部链接；历史议题缺少首轮记录也不单独构成阻塞，仍须判断实际证据是否充分。\n"
-        "4. 只有会导致结论错误、主体自相矛盾或无法落地的问题才投 REVISE、REJECT；其余有依据的不同意见作为建议列出。"
-        "终稿中建设、准入、评级或降级条件在摘要、落地段、实施路线、评级表与降级规则之间相互矛盾时属主体自相矛盾，须指出位置并投 REVISE。\n"
+        + ("4. 务虚研判按实际决策影响复核。只有会改变方向、评级、顺位、建设时机、关键证据或生产资格的问题可阻断。"
+           "实质异议写明位置和影响。实施细节单列建议。\n"
+           if rtype == "strategy" else
+           "4. 只有会导致结论错误、主体自相矛盾或无法落地的问题才投 REVISE、REJECT；其余有依据的不同意见作为建议列出。")
+        + "终稿中建设、准入、评级或降级条件在摘要、落地段、实施路线、评级表与降级规则之间相互矛盾时属主体自相矛盾，须指出位置并投 REVISE。\n"
         + ("5. 判断是否仍需要全员复审：改变结论或建议优先级、或新增前几轮未核实的外部事实时为 true。"
            "核对 council.md 所载恢复后正式 r4 的审查范围及工作稿到终稿的差异，"
            "沿用 base.md 和 diff.patch 核对历史；只有仍未被该轮覆盖的实质改动才要求再审。\n"
@@ -3790,7 +3936,7 @@ STAGE_PROMPTS = {
     "review": """本阶段：第 {n} 轮复审（执行终审口径）。
 - 经入口对 {dir}/report/ 下最新版本的报告发起 council 复审（席位按讨论组固定清单，不传 --persona 或 --members）。在复审任务中要求各席以实际内联送审文件的“路径:行号”（如 {dir}/sota/r{n}-body.md:行号）标注问题位置，并写明定位精度；送审文件中保留对应原稿章节定位，格式按下文“引用格式”：插件会把篇幅较长、却没有可在项目内核实的引用的回答判为盲席（不计票）。
 - 先完整读取受审报告和 {dir}/sota/research.md，再准备 {dir}/sota/r{n}-body.md（当前正文）、r{n}-evidence.md（关键命题的证据摘要，含原稳定编号、直接 URL、原文位置、核验日期、状态及支持限制）与 r{n}-brief.md（逐项任务书）。若 {dir}/sota/cross-check.md 存在（修订阶段生成的跨章节口径对照表），先核对报告相关章节口径是否与之一致，再把该表（保留真实路径与行号）并入 r{n}-brief.md 供各席核对；r{n}-body.md 优先保留能直接验证争议的完整段落，重复说明压缩为定位与摘要。从 r{n}-body.md 生成简短的章节起始行索引（如 `grep -n '^#'` 的结果）写入任务书；若只节选原文章节，在节选开头标注对应的原稿起始行，供席位换算。去掉重复历史、旧稿和已记录的过程长文，逐节核对确保结论、必要论据、少数意见、未决异议与限制没有遗漏；不能机械截尾或只挑赞成证据。用 --context-file 内联这三份送审文件，各席引用实际收到的文件路径:行号，不得假称读过未内联的全文。完整原稿、核验记录及异议账本仍供宿主与终审读取。检查关键事实及新增事实的来源支持；不能把引用格式正确或多模型赞成等同于事实已核实。发现影响结论的来源缺口，明确要求补研。
-- 按规约：只有会导致结论错误、主体自相矛盾或无法落地的问题才能投 REVISE，并须给出位置、依据和最小修改建议；其余有依据的不同意见作为少数意见。
+- 按规约：{decision_scope}
 - 把正式产物归档到 {dir}/review-r{n}/，其中 summary.json、verdict.json、responses/、critiques/（互评阶段原文）、revisions/（deep 深度的修订原文，有则保留）与 synthesis.md 必须保留，文件名不改；本轮按意见收集采纳时只有 summary.json、verdict.json 与 responses/。
 - 入口输出“意见收集完成”（verdict.json 的 collected_only=true）表示插件法定人数未满足、停在独立意见阶段：本轮不能判为通过，但不是研讨未完成，不要为凑法定人数重跑。此时 strong_objections 列出的是强席位在独立作答阶段（responses）的异议，同样是本轮的阻塞项，照常写入 blocking，由修订阶段处理，下一轮复审再表决。
 - 判定阻塞项以 verdict.json 为准：summary.json 的法定人数只反映独立作答阶段；verdict.json 的 strong_objections 列出核验席、质疑席最终表决为异议的席位，strong_unparsed 列出表决无法解析的强席位，passable=false 时本轮不能判为通过（原因见 not_passable_reasons）。对其中每个席位，读该席位对应阶段的原文，把阻塞项写入 blocking。
@@ -4150,7 +4296,12 @@ def build_prompt(wd, stage, topic=None, feedback=None, exa_research=False):
 将工作稿的相对路径写入阶段结果的 report_file。此阶段不能派发 Council、发起终审、修改表决或异议账本。完成后由调度器启动 r4。
 """
     elif stage in ("r2", "r3", "r4"):
-        body = STAGE_PROMPTS["review"].format(dir=rel, n=stage[1]) + COUNCIL_PROMPT.format(dir=rel, stage=stage)
+        decision_scope = (
+            "只有会改变方向、评级、投入顺位、建设时机、关键证据或生产资格的问题进入表决；须给出位置、依据及决策影响。实施细节单列专项建议。"
+            if resolve_report_type(topic) == "strategy" else
+            "只有会导致结论错误、主体自相矛盾或无法落地的问题才能投 REVISE，并须给出位置、依据和最小修改建议；其余有依据的不同意见作为少数意见。"
+        )
+        body = STAGE_PROMPTS["review"].format(dir=rel, n=stage[1], decision_scope=decision_scope) + COUNCIL_PROMPT.format(dir=rel, stage=stage)
     elif stage.startswith("rev"):
         n = stage[3]
         body = STAGE_PROMPTS["revise"].format(dir=rel, n=n, next_hint=NEXT_HINT[n], start=start)
@@ -4434,6 +4585,8 @@ class CouncilDispatch:
             self.project_env = {}
         self.calls = []
         self.archive = None
+        self.voting_mode = "strategy" if resolve_report_type(worker.topic) == "strategy" else None
+        self.voting_context = None
         self.closed = False
         self.artifacts = {}
         self.verdict = None
@@ -4455,10 +4608,57 @@ class CouncilDispatch:
                 raise ValueError("不属于本阶段的 Council 归档")
             if self.archive is not None and self.archive != archive:
                 raise ValueError("每次阶段尝试只允许一份 Council 归档")
+            if action == "context":
+                if self.voting_mode != "strategy" or self.voting_context is not None or self.calls:
+                    raise RuntimeError("本次 Council 不接受务虚模式初始化")
+                args = payload.get("args")
+                self.voting_context = self.check_voting_context(parts, args)
+                self.archive = archive
+                return b'{"voting_mode":"strategy"}'
+            if self.voting_mode == "strategy" and self.voting_context is None:
+                raise RuntimeError("Council 未取得已冻结的务虚表决模式")
             self.archive = archive
             if action == "dispatch":
                 return self.dispatch(payload)
             return self.verify(payload, parts)
+
+    def check_voting_context(self, archive_parts, args):
+        if not isinstance(args, list) or not args or any(not isinstance(arg, str) for arg in args):
+            raise ValueError("Council 派发参数无效")
+        saved = safe_read(self.wd, *archive_parts, "plan", "args.json", limit=COUNCIL_CONTEXT_BYTES)
+        if json.loads(saved) != args:
+            raise RuntimeError("Council 归档参数与正式派发不一致")
+        paths = [args[index + 1] for index, arg in enumerate(args[:-1]) if arg == "--context-file"]
+        context_hashes = {}
+        draft_hash = None
+        total = len(shlex.join(args).encode())
+        clause_file = f"sota/{self.stage}-" + ("evidence.md" if self.stage == "r1" else "body.md")
+        record = getattr(self.worker, "locked_clauses", None)
+        if record and self.stage != "r1":
+            stage_draft = {"r2": "draft", "r3": "rev2", "r4": "rev3"}[self.stage]
+            report_file = (load_result(self.wd, stage_draft) or {}).get("report_file")
+            if not report_file:
+                raise RuntimeError("固定条文缺少可核对的工作稿")
+            draft = safe_read(self.wd, *split_rel(report_file), errors="strict")
+            check_locked_clauses(draft, record, report_file)
+            draft_hash = hashlib.sha256(draft.encode()).hexdigest()
+        for path in paths:
+            absolute = Path(path)
+            if not absolute.is_absolute():
+                absolute = HOME / absolute
+            parts = absolute.relative_to(self.wd).parts
+            text = safe_read(self.wd, *parts, limit=COUNCIL_CONTEXT_BYTES, errors="strict")
+            total += len(text.encode())
+            rel = "/".join(parts)
+            if record and rel == clause_file:
+                check_locked_clauses(text, record, rel)
+            context_hashes[rel] = hashlib.sha256(text.encode()).hexdigest()
+        if record and clause_file not in context_hashes:
+            raise RuntimeError(f"Council 实际送审材料缺少 {clause_file}")
+        if total > COUNCIL_CONTEXT_BYTES:
+            raise RuntimeError("Council 任务及实际送审材料超过 32 KiB")
+        return {"argsSha256": hashlib.sha256(saved.encode()).hexdigest(), "draftSha256": draft_hash,
+                "context": context_hashes}
 
     def dispatch(self, payload):
         sid, phase, prompt = (payload.get(k) for k in ("seat", "phase", "prompt"))
@@ -4589,6 +4789,12 @@ class CouncilDispatch:
         raise CouncilSeatCLIError(message)
 
     def verify(self, payload, archive_parts):
+        if payload.get("voting_mode") != self.voting_mode:
+            raise RuntimeError("Council 核验模式与冻结任务不一致")
+        if self.voting_mode == "strategy":
+            args = json.loads(safe_read(self.wd, *archive_parts, "plan", "args.json", limit=COUNCIL_CONTEXT_BYTES))
+            if self.check_voting_context(archive_parts, args) != self.voting_context:
+                raise RuntimeError("Council 送审材料在派发后发生变化")
         raw_summary = payload.get("summary")
         if not isinstance(raw_summary, str):
             raise ValueError("缺少 Council summary")
@@ -4659,7 +4865,9 @@ class CouncilDispatch:
                         synthesis = None  # 插件可在仅收集意见时留下占位综合稿
                 if synthesis is not None:
                     (root / "synthesis.md").write_text(synthesis, encoding="utf-8")
-            verdict = mod.verify(plan_path, summary_path, depth, rc, collect, self.topic, self.run_id, proofs)
+            verdict = mod.verify(plan_path, summary_path, depth, rc, collect, self.topic, self.run_id, proofs, voting_mode=self.voting_mode)
+            if self.voting_mode == "strategy":
+                verdict["locked_clauses_sha256"] = (getattr(self.worker, "locked_clauses", None) or {}).get("sha256")
             for objection in verdict["ordinary_objections"]:
                 objection["sourceFile"] = source_paths[(objection["stage"], objection["sourceFile"])]
                 objection["canonicalOriginKey"] = origins[objection["seat"]]
@@ -5003,9 +5211,10 @@ class Worker:
         self.verify_model_archive(wd, stage, {"archive_dir": "/".join(parts)})
         control = CouncilDispatch(self, wd, stage, 0)
         control.archive = wd.joinpath(*parts)
+        control.voting_mode = None  # 继承旧轮次原文与异议，不按新模式重新解释。
         proofs = verdict.get("seat_origin_proofs") or []
         proofs = {p["seatId"]: p for p in proofs if p.get("seatId") in control.compat}
-        ledger = json.loads(self.proxy.ledger_file.read_text(encoding="utf-8"))
+        ledger = json.loads(self.proxy.ledger_file.read_text(encoding="utf-8")) if control.compat else []
         ledger = {r["correlationId"]: r for r in ledger}
         summary = verdict.get("summary")
         summary_parts = split_rel(summary)
@@ -5079,6 +5288,8 @@ class Worker:
 
     def restore_council_progress(self, wd):
         records = self.read_council_checkpoints()
+        strategy = resolve_report_type(self.topic) == "strategy"
+        clause_digest = (getattr(self, "locked_clauses", None) or {}).get("sha256")
         config_digest = hashlib.sha256(json.dumps(self.model_config, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         for stage in ("r1", "r2", "r3", "r4"):
             if not stage_done(wd, stage, self.invalid):
@@ -5098,7 +5309,11 @@ class Worker:
                 self.update_objections_ledger(wd, stage, verdict.get("ordinary_objections") or [])
                 self.save_council_checkpoint(wd, stage, verdict)
                 self.trusted_verdicts[stage] = verdict
-                self.quorum[stage] = verdict_quorum_met(verdict)
+                current_policy = (not strategy or (verdict.get("voting_mode") == "strategy"
+                                                   and verdict.get("locked_clauses_sha256") == clause_digest))
+                if stage == "r4" and not current_policy:
+                    raise RuntimeError("旧第 4 轮判定的表决模式或固定条文版本已变化")
+                self.quorum[stage] = verdict_quorum_met(verdict) and current_policy
             except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
                 # 只从首个无法恢复的轮次重做，保留它之前已采纳的进度。
                 self.invalid |= stages_from(stage)
@@ -5899,7 +6114,8 @@ class Worker:
         compat_seats = compatible_council_seats(self.model_config)
         if compat_seats and not seat_isolation_available():
             raise RuntimeError("兼容路由缺少独立可信席位派发，拒绝执行：" + "、".join(compat_seats))
-        control = CouncilDispatch(self, wd, stage, attempt) if compat_seats and stage in ("r1", "r2", "r3", "r4") else None
+        strategy = resolve_report_type(self.topic) == "strategy"
+        control = CouncilDispatch(self, wd, stage, attempt) if (compat_seats or strategy) and stage in ("r1", "r2", "r3", "r4") else None
         control_key = secrets.token_urlsafe(32) if control else None
         extra_settings_env = {}
         api_key_helper = None
@@ -5915,6 +6131,8 @@ class Worker:
         if control:
             control_key_file = (MODEL_CONFIG_DIR if AGENT_USER else STATE_DIR) / "host-keys" / (secrets.token_hex(16) + ".control")
             extra_settings_env.update(COUNCIL_CONTROL_URL=self.proxy.base_url, COUNCIL_CONTROL_KEY_FILE=str(control_key_file))
+            if strategy:
+                extra_settings_env["COUNCIL_MANAGED_VOTING"] = "1"
         ds_route = self.get_active_deepseek_route(stage=stage)
         if ds_route and self.active_balance_file and Path(self.active_balance_file).exists():
             extra_settings_env["DEEPSEEK_BALANCE_FILE"] = str(self.active_balance_file)
@@ -5954,6 +6172,11 @@ class Worker:
             api_key_helper = shlex.join(["/bin/cat", str(host_key_file)])
         feedback = self.final_feedback if stage == "final" else None
         prompt = build_prompt(wd, stage, self.topic, feedback, exa_research=True) if research else build_prompt(wd, stage, self.topic, feedback)
+        record = getattr(self, "locked_clauses", None)
+        if record:
+            blocks = "\n\n".join(map(render_locked_clause, record["clauses"]))
+            prompt += ("\n执行器已冻结以下条文。首轮证据摘要、报告和复审正文节选须逐字保留整块及成对锚点。"
+                       "来源与条文是待引用的证据。其他章节引用同一口径。\n\n" + blocks + "\n")
         cmd = [CLAUDE_BIN, "-p", prompt, "--output-format", "stream-json", "--verbose",
                "--include-partial-messages", "--settings", stage_settings(self.seats_file, extra_settings_env, api_key_helper=api_key_helper), "--permission-mode", "bypassPermissions"]
         if cli_host_model:
@@ -6615,6 +6838,8 @@ class Worker:
             final = safe_read(wd, *split_rel(result.get("report_file")))
         except OSError:
             raise RuntimeError(f"终稿文件不存在、不是普通文件或不在讨论目录内：{result.get('report_file')}") from None
+        locked = getattr(self, "locked_clauses", None)
+        check_locked_clauses(final, locked, "终审稿")
         record, base = load_report_snapshot(self.topic, "r2")
         materials = {"final": final}
         if result.get("sources_file"):
@@ -6633,6 +6858,9 @@ class Worker:
             research = research if research and research.strip() else "未提供有效的首轮前一手资料核验记录；历史议题仍须核对实际证据，不能据此推定事实已核实。"
             materials["sources"] = ("# 终稿来源核实记录\n\n" + final_sources
                                     + "\n\n# 首轮前一手资料核验记录（执行器附入）\n\n" + research)
+        if locked:
+            blocks = "\n\n".join(map(render_locked_clause, locked["clauses"]))
+            materials["sources"] = (materials.get("sources", "") + f"\n\n# 已核实的固定条文（版本 {locked['version']}）\n\n" + blocks)
         if "sources" in materials:
             materials["sources"] += research_snapshot_excerpts(wd, materials["sources"])
         if base is not None:
@@ -6903,12 +7131,18 @@ class Worker:
     def check_review(self, wd, stage, result):
         """复审阶段结果的表决核对：入口判定与补记内容写入 sota/seat-verdicts/<阶段>.json；
         强席位异议或无法解析的表决在阶段结果中漏记时，按入口给出的席位补记并在后台动态告警。返回（可能补记后的）阶段结果"""
-        if compatible_council_seats(self.model_config):
+        strategy = resolve_report_type(self.topic) == "strategy"
+        if compatible_council_seats(self.model_config) or strategy:
             control = self.council_dispatch
             selected, _ = declared_archive(wd, stage, result.get("archive_dir")) if result.get("archive_dir") else (latest_council_archive(wd, stage), None)
             if not control or not control.verdict or not selected or wd.joinpath(*selected) != control.archive:
-                raise RuntimeError("兼容 Council 缺少与本次归档绑定的可信判定")
+                raise RuntimeError("可信 Council 缺少与本次归档绑定的判定" if strategy else "兼容 Council 缺少与本次归档绑定的可信判定")
             verdict, warning = control.verdict, None
+            if strategy and verdict.get("voting_mode") != "strategy":
+                raise RuntimeError("Council 判定的务虚表决模式与任务不一致")
+            if verdict.get("voting_contract_problems"):
+                names = "、".join(item["seat"] for item in verdict["voting_contract_problems"])
+                raise RuntimeError(f"务虚表决规约交付失败：{names} 的负面票缺少表决依据")
             if verdict.get("required_delivery_met") is not True:
                 raise RuntimeError("兼容 Council 必需交付或票源证明无效")
             if verdict.get("complete") is not True and verdict.get("collected_only") is not True:
@@ -6928,7 +7162,8 @@ class Worker:
             record.update({"source": verdict["_source"],
                            **{k: verdict.get(k) for k in ("passable", "not_passable_reasons", "collected_only", "seat_verdicts",
                                              "strong_objections", "strong_unparsed", "degraded_seats",
-                                             "ordinary_objections", "approving_origins", "required_delivery_met", "seat_origin_proofs") if k in verdict}})
+                                             "ordinary_objections", "approving_origins", "required_delivery_met", "seat_origin_proofs",
+                                             "voting_mode", "voting_contract_problems") if k in verdict}})
         try:
             safe_write(wd, "sota", "seat-verdicts", f"{stage}.json", data=json.dumps(record, ensure_ascii=False, indent=1))
         except OSError as e:
@@ -6992,11 +7227,14 @@ class Worker:
         if stale != self.quorum:
             save_review_quorum(self.topic, stale)
             self.quorum = stale
-        # 清除本阶段及之后各阶段在私有账本中遗留的旧异议
+        # 切换表决模式可使阶段结果失效，原异议仍须按原 ID 终审。
         if stage != RESUME_REVISION:
             if self.trusted_verdicts is not None:
                 self.clear_council_checkpoints(affected)
-            if not (self.final_council and stage == "r4"):
+            keep_objections = getattr(self, "preserve_strategy_objections", False) or (
+                stage == "r4" and (self.final_council or resolve_report_type(self.topic) == "strategy")
+            )
+            if not keep_objections:
                 self.clear_objections_for_stages(wd, affected)
         if stage == "r2":
             self.snapshot_review_base(wd)
@@ -7033,7 +7271,7 @@ class Worker:
                 if result and result.get("status") == "done" and not res.get("timed_out"):
                     if stage in ("r1", "r2", "r3", "r4") and self.model_config:
                         self.verify_model_archive(wd, stage, result)
-                    if stage in ("r2", "r3", "r4") or (stage == "r1" and compatible_council_seats(self.model_config)):
+                    if stage in ("r2", "r3", "r4") or (stage == "r1" and self.trusted_verdicts is not None):
                         result = self.check_review(wd, stage, result)
                         if self.trusted_verdicts is not None:
                             self.save_council_checkpoint(wd, stage, self.trusted_verdicts[stage])
@@ -7098,6 +7336,8 @@ class Worker:
                 raise RuntimeError(f"续做前修订无法读取材料：{path}") from exc
             if not material.strip():
                 raise RuntimeError(f"续做前修订缺少材料：{path}")
+            if path in (original, "sota/r4-body.md"):
+                check_locked_clauses(material, getattr(self, "locked_clauses", None), path)
 
     def final_council_path(self):
         identity = hashlib.sha256(_topic_key(self.topic).encode()).hexdigest()
@@ -7189,6 +7429,26 @@ class Worker:
         else:
             _write_private_json(marker, guidance["id"])
 
+    def prepare_strategy_switch(self, topic, guidance):
+        """同一重排只失效一次，并在后续领取与重排保留已登记异议。"""
+        path = locked_clause_dir(topic) / "strategy-switch.json"
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            previous = None
+        if not guidance.get("strategySwitch"):
+            return previous is not None
+        marker = {"id": guidance["id"], "queuedAt": topic["queuedAt"]}
+        if previous == marker:
+            return True
+        start = guidance.get("stage")
+        if start in ("r2", "r3", "r4"):
+            self.invalid |= stages_from(start)
+            save_invalid_stages(topic, self.invalid)
+        # 先持久化失效，再记切换。落盘失败时本次尚未启动后续阶段，重领可安全重试。
+        _write_private_json(path, marker)
+        return True
+
     def run_topic(self, t, generation=None, lease_token=None):
         self.topic, self.cancel = t, threading.Event()
         self.generation = generation if generation is not None else (t.get("maintenanceGeneration") if isinstance(t, dict) else None)
@@ -7202,6 +7462,8 @@ class Worker:
             # 讨论目录被替换为符号链接等异常同样按讨论中断上报，不中止执行器
             wd = ensure_workdir(t)
             self.bind_model_config(t, wd)
+            self.locked_clauses = freeze_locked_clauses(t)
+            strategy = resolve_report_type(t) == "strategy"
             guidance = t.get("resumeGuidance")
             from_final = ((guidance or {}).get("review") or {}).get("source") == "final-review"
             if from_final:
@@ -7220,7 +7482,8 @@ class Worker:
                     guidance = {**(guidance or {}), "stage": "r4", "revise": True,
                                 "finalReview": self.final_council["seq"]}
                     t = self.topic = {**t, "resumeGuidance": guidance}
-            self.trusted_verdicts = {} if compatible_council_seats(self.model_config) else None
+            self.trusted_verdicts = {} if compatible_council_seats(self.model_config) or strategy else None
+            self.preserve_strategy_objections = strategy and self.prepare_strategy_switch(t, guidance or {})
             if self.trusted_verdicts is not None:
                 self.restore_council_progress(wd)
             rel = str(wd.relative_to(HOME))
@@ -7527,6 +7790,19 @@ def self_test_review(argv):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--lock-clauses"]:
+        if len(sys.argv) != 7:
+            sys.exit("用法：worker.py --lock-clauses TOPIC_ID PUBLIC_ID PREVIOUS_VERSION CONFIRMED_BY CLAUSES_JSON")
+        try:
+            _, _, topic_id, public_id, expected, actor, filename = sys.argv
+            if int(topic_id) < 1 or int(expected) < 0 or not re.fullmatch(r"[A-Za-z0-9_-]+", public_id):
+                raise ValueError("议题标识或版本无效")
+            record = record_locked_clauses({"id": int(topic_id), "publicId": public_id}, int(expected), actor,
+                                           json.loads(Path(filename).read_text(encoding="utf-8")))
+            print(json.dumps({k: record[k] for k in ("topic", "version", "confirmedBy", "confirmedAt", "sha256")}, ensure_ascii=False))
+            sys.exit(0)
+        except (OSError, ValueError) as exc:
+            sys.exit(f"登记固定条文失败：{exc}")
     if sys.argv[1:2] == ["--research"]:
         sys.exit(research_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["--guard-bash"]:

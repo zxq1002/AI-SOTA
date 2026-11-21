@@ -475,7 +475,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
   }
 
   // 讨论中断或已取消的议题重新排队；执行器按讨论目录中的进度续做
-  function requeue(id, actor, note = '') {
+  function requeue(id, actor, note = '', { reportType } = {}) {
     return db.tx(() => {
       const current = get(id);
       if (current?.kind === 'report_review') {
@@ -485,16 +485,24 @@ export function createTopicStore(db, { audit, discussionModels }) {
       if (typeof note !== 'string') throw new UserError('续做说明须为文本');
       const clean = cleanText(note, RESUME_NOTE_MAX, { multiline: true });
       if (clean.tooLong) throw new UserError(`续做说明最多 ${RESUME_NOTE_MAX} 字`);
+      const strategySwitch = reportType === 'strategy' && current?.report_type === null;
+      if (reportType !== undefined && reportType !== '' && !strategySwitch) {
+        throw new UserError('仅可在重新排队时将未设置报告类型的议题设为务虚研讨');
+      }
       const last = current ? lastInterruption(current, events(current.id, { includeInternal: true })) : null;
-      const t = transition(id, ['failed', 'cancelled'], 'queued', { queued_at: now(), finished_at: null }, '管理员已重新排队');
+      const t = transition(id, ['failed', 'cancelled'], 'queued', {
+        queued_at: now(), finished_at: null, ...(strategySwitch ? { report_type: 'strategy' } : {}),
+      }, '管理员已重新排队');
       event(t.id, { kind: 'resume', internal: true, message: JSON.stringify({
         queuedAt: t.queued_at, note: clean.text,
         stage: last?.review?.stage ?? (last?.legacyR4 ? 'r4' : null),
         review: last?.review ?? null,
+        ...(strategySwitch ? { strategySwitch: true } : {}),
         ...(last?.previousFinalQueuedAt ? { previousFinalQueuedAt: last.previousFinalQueuedAt } : {}),
         revise: last?.review?.substantive === true, legacy: last?.legacyR4 === true && !last?.review,
       }) });
-      audit(actor, 'topic.requeue', t.public_id, { title: t.title, hasResumeNote: Boolean(clean.text) });
+      audit(actor, 'topic.requeue', t.public_id, { title: t.title, hasResumeNote: Boolean(clean.text),
+        ...(strategySwitch ? { reportType: { from: null, to: 'strategy' } } : {}) });
       return t;
     });
   }
@@ -504,7 +512,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     const row = db.get("SELECT id, message FROM topic_events WHERE topic_id = :id AND kind = 'resume' ORDER BY id DESC LIMIT 1", { id: t.id });
     if (!row) return null;
     const guidance = JSON.parse(row.message);
-    return guidance.queuedAt === t.queued_at && (guidance.note || guidance.revise || guidance.legacy || guidance.previousFinalQueuedAt) ? { ...guidance, id: row.id } : null;
+    return guidance.queuedAt === t.queued_at && (guidance.note || guidance.revise || guidance.legacy || guidance.previousFinalQueuedAt || guidance.strategySwitch) ? { ...guidance, id: row.id } : null;
   }
 
   function remove(id, actor) {

@@ -1,5 +1,5 @@
 {
-  "commit": "041a6da219d85e220880b8a8e41e0eb81208d55f",
+  "commit": "d39e345354c6ce19243072e3f9bac52508781a4e",
   "verdict": {
     "complete": false,
     "depth": "standard",
@@ -13,6 +13,8 @@
       "仅完成意见收集：插件法定人数未满足，没有互评与主持综合，最终表决取独立意见阶段",
       "强席位最终表决为异议"
     ],
+    "voting_mode": null,
+    "voting_contract_problems": [],
     "seat_verdicts": [
       {
         "index": 0,
