@@ -1,5 +1,5 @@
 {
-  "commit": "041a6da219d85e220880b8a8e41e0eb81208d55f",
+  "commit": "d39e345354c6ce19243072e3f9bac52508781a4e",
   "verdict": {
     "complete": true,
     "depth": "standard",
@@ -16,6 +16,8 @@
       "质疑或核验席必需交付未满足（缺席、表决无法解析或票源无效）",
       "强席位或必需席位最终表决无法解析"
     ],
+    "voting_mode": null,
+    "voting_contract_problems": [],
     "seat_verdicts": [
       {
         "index": 0,

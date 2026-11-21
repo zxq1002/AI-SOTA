@@ -1330,6 +1330,27 @@ test('终审要求全员复审，后台说明并携带 r4 修订上下文', asyn
   assert.equal(resumed.topic.resumeGuidance.revise, true);
 });
 
+test('只有管理员显式选择才把历史 NULL 任务切换为务虚并在同次续做留痕', async () => {
+  const { app, db, sent } = await makeApp();
+  const { pid } = await submitVerified(app, sent);
+  const { id } = app.topics.getByPublicId(pid);
+  app.topics.approve(id, 'test');
+  db.run("UPDATE topics SET status='failed', report_type=NULL WHERE id=:id", { id });
+  const { cookie, csrf } = await adminCookie(app);
+  const cookies = { rs_sess: cookie };
+  const route = `/admin/topics/${id}/requeue`;
+  assert.match((await app.inject({ url: `/admin/topics/${id}`, cookies })).body, /name="resumeReportType"/);
+  await post(app, route, { _csrf: csrf, resumeReportType: 'implementation' }, cookies);
+  assert.equal(app.topics.get(id).status, 'failed');
+  assert.equal(app.topics.get(id).report_type, null);
+  assert.equal((await post(app, route, { _csrf: csrf, resumeReportType: 'strategy' }, cookies)).statusCode, 303);
+  const claim = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  assert.equal(claim.topic.reportType, 'strategy');
+  assert.equal(claim.topic.resumeGuidance.strategySwitch, true);
+  const event = db.get("SELECT detail FROM audit WHERE action='topic.requeue' AND target=:pid", { pid });
+  assert.deepEqual(JSON.parse(event.detail).reportType, { from: null, to: 'strategy' });
+});
+
 test('重新排队显示上次判定，续做说明仅交给本次领取和恢复', async () => {
   const { app, sent } = await makeApp();
   const { pid, grant } = await submitVerified(app, sent);

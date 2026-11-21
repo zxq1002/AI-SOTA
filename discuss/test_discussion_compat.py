@@ -192,6 +192,8 @@ REVIEW_HEADER = {"version": 1, "model": "gpt-6.1-sol", "effort": "high", "sandbo
 CODEX_TRAILER = "\n</external-cli-output>\n\n## END UNVERIFIED CONSULTATIVE OUTPUT\n"
 VERDICT_SCENARIOS = {
     "verdict-approve": ({}, 0),
+    "verdict-strategy-advice": ({("critiques", 1): "## 专项建议\n- 增补演练用例。\n\nVERDICT: APPROVE\n"}, 0),
+    "verdict-strategy-strong": ({("critiques", 1): "## 表决依据\n关键决策的生产边界被改窄。\n\nVERDICT: REJECT\n"}, 1),
     # 002 第 3 轮：核验席独立作答 APPROVE，互评阶段改投 REVISE
     "verdict-critique-revise": ({("critiques", 3): "## 阻塞项（1 条）\nB1：图文矛盾\n\nVERDICT: REVISE\n"}, 1),
     # 质疑席表决行之后还有正文：入口判为无法解析，本轮不能通过
@@ -215,7 +217,7 @@ VERDICT_ABSENT = {
 COLLECT_SCENARIOS = {OPINIONS_SCENARIO, ADVISOR_ABSENT}
 # 与样本逐项比对的 verdict.json 字段：执行器与阶段提示词依赖的全部字段
 VERDICT_KEYS = ("depth", "complete", "collect", "collected_only", "opinions_complete", "opinion_problems", "passable",
-                "seat_verdicts", "strong_objections", "strong_unparsed", "degraded_seats")
+                "seat_verdicts", "strong_objections", "strong_unparsed", "degraded_seats", "voting_mode", "voting_contract_problems")
 
 
 
@@ -366,6 +368,8 @@ class Sandbox:
         (run / "summary.json").write_text(json.dumps({"status": "partial" if collect else "completed", "budget": {},
                                                       "quorum": {"met": not collect}, "execution": {"mode": "multi-provider"}, "seats": seats}), encoding="utf-8")
         args = [str(run / "plan.json"), str(run / "summary.json"), "standard", "1" if collect else "0"] + (["--collect"] if collect else [])
+        if scenario.startswith("verdict-strategy-"):
+            args.extend(("--voting-mode", "strategy"))
         r = subprocess.run([sys.executable, str(self.root / "scripts/lib/council-result.py"), *args],
                            capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
@@ -532,6 +536,8 @@ class RecordedContract(unittest.TestCase):
             with self.subTest(name=name):
                 verdict = self.load(name)["verdict"]
                 self.assertEqual(verdict["passable"], expected == 0)
+                self.assertEqual(verdict.get("voting_mode"), "strategy" if name.startswith("verdict-strategy-") else None)
+                self.assertEqual(verdict.get("voting_contract_problems"), [])
                 missing = backfilled(verdict)
                 self.assertEqual(len(missing), expected)
                 if name == "verdict-critique-revise":

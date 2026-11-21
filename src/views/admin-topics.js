@@ -222,6 +222,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
       ${csrfField(csrf)}
       <div class="field"><label for="resume-note">续做说明（可选）</label><textarea id="resume-note" name="resumeNote" maxlength="${RESUME_NOTE_MAX}" rows="3" placeholder="指出要修订的章节、待补证据或需要复核的问题"></textarea>
         <span class="hint">仅用于本次重新排队。</span></div>
+      ${t.report_type == null ? html`<label><input type="checkbox" name="resumeReportType" value="strategy"> 将未设置的报告类型设为务虚研讨</label>` : ''}
       <button class="btn primary" type="submit">重新排队</button>
     </form>
   </section>` : ''}

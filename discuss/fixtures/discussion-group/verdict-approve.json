@@ -1,5 +1,5 @@
 {
-  "commit": "041a6da219d85e220880b8a8e41e0eb81208d55f",
+  "commit": "d39e345354c6ce19243072e3f9bac52508781a4e",
   "verdict": {
     "complete": true,
     "depth": "standard",
@@ -13,6 +13,8 @@
     "required_delivery_met": true,
     "passable": true,
     "not_passable_reasons": [],
+    "voting_mode": null,
+    "voting_contract_problems": [],
     "seat_verdicts": [
       {
         "index": 0,
