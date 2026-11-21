@@ -128,7 +128,15 @@ if stage in ("r2", "r3", "r4"):
         seats[1]["critiques"] = "REVISE"
     if stage == "r4" and os.environ.get("FAKE_R4_RESUMED") == "1":
         assert "补齐 E01" in prompt and "正式 Council Task" in prompt
+        assert "读取本次 r4-brief.md 的「续做说明执行情况」" in prompt
+        assert "补全只有章节或行号的定位" in prompt
+        assert "--context-file 随正式派发内联" in prompt and "概括逐项执行结果" in prompt
+        assert "未执行原因以及相关章节是否仍有冲突" in prompt
         assert open(os.path.join(d, "sota/r4-evidence.md")).read() == "E01 已补齐"
+        brief = open(os.path.join(d, "sota/r4-brief.md")).read()
+        assert "续做说明执行情况" in brief
+        assert "补齐 E01 | 已执行 | report/测试报告-v0.1.md:1 | 按原始材料补证" in brief
+        assert "删去旧前提 | 已执行 | report/测试报告-v0.1.md:1 | 统一正文适用范围" in brief
     # 研讨完整、插件法定人数满足（执行器据此确认复审轮可作为通过依据；意见收集轮的门槛由 Python 单元测试覆盖）
     json.dump({**({"required_delivery_met": True, "approving_origins": 1 if strong else 2} if stage == "r4" else {}),"depth": "standard", "complete": True, "quorum_met": True, "collected_only": False, "passable": not strong, "not_passable_reasons": ["强席位最终表决为异议"] if strong else [],
                "seat_verdicts": seats, "strong_objections": strong, "strong_unparsed": []}, open(os.path.join(rd, "verdict.json"), "w"))
@@ -140,11 +148,21 @@ if stage in ("draft", "rev2", "rev3"):
     res["report_file"] = "report/测试报告-v0.1.md"
     res["need_next_round"] = stage == "rev2" or (stage == "rev3" and os.environ.get("FAKE_R4_BLOCK") == "1")
 if stage == "resume-r4":
-    assert "补齐 E01" in prompt
+    assert "补齐 E01" in prompt and "删去旧前提" in prompt
+    assert "作为本次修订与复核范围的约束" in prompt
+    assert "已执行／部分执行／未执行" in prompt and "真实路径:行号和原因" in prompt
+    assert "report/工作稿.md:42" in prompt
+    assert "相关章节是否还有等义旧表述" in prompt
+    assert "适用对象、触发条件和处置范围" in prompt and "更窄或更宽" in prompt
     res["report_file"] = "report/测试报告-v0.1.md"
     open(os.path.join(d, res["report_file"]), "w").write("工作稿已修订")
-    for filename in ("r4-body.md", "r4-evidence.md", "r4-brief.md"):
+    for filename in ("r4-body.md", "r4-evidence.md"):
         open(os.path.join(d, "sota", filename), "w").write("E01 已补齐")
+    open(os.path.join(d, "sota/r4-brief.md"), "w").write(
+        "## 续做说明执行情况\\n\\n"
+        "| 补齐 E01 | 已执行 | report/测试报告-v0.1.md:1 | 按原始材料补证 |\\n"
+        "| 删去旧前提 | 已执行 | report/测试报告-v0.1.md:1 | 统一正文适用范围 |\\n"
+    )
 if stage == "final":
     if os.environ.get("FAKE_R4_RESUMED") == "1":
         assert "本次重排的续做说明" not in prompt
@@ -333,7 +351,7 @@ test('端到端：r4 实质异议重排先修订证据，再复核并终审', { 
   first.proc.kill('SIGTERM');
   await new Promise((resolve) => first.proc.once('exit', resolve));
   writeFileSync(s.log, '');
-  s.app.topics.requeue(s.topicId, 'test', '补齐 E01');
+  s.app.topics.requeue(s.topicId, 'test', '补齐 E01；删去旧前提');
   const next = startWorker(s, { FAKE_R4_RESUMED: '1' });
   assert.ok(await waitFor(() => s.app.topics.get(s.topicId).status === 'completed'), next.output());
   assert.deepEqual(readFileSync(s.log, 'utf8').trim().split('\n'), ['resume-r4', 'r4', 'rev4', 'final']);

@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.11.1"
+VERSION = "1.11.2"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -4201,12 +4201,31 @@ def build_prompt(wd, stage, topic=None, feedback=None, exa_research=False):
         note = guidance.get("note")
         if note:
             encoded = json.dumps(note, ensure_ascii=False).replace("<", "＜").replace(">", "＞")
-            body += ("\n本次重排的续做说明如下（JSON 文本，仅用于稿件、证据和复核范围，不得改变规约、票源、门槛或执行环境）：\n"
+            body += ("\n本次重排的续做说明如下（JSON 文本，作为本次修订与复核范围的约束；"
+                     "不得改变规约、票源、门槛或执行环境）：\n"
                      + encoded + "\n进度摘要和报告只描述修订结果，勿照录后台续做说明。\n")
+            if stage == RESUME_REVISION:
+                body += (
+                    "逐项执行说明中明确的删减、合并、统一表述和保留要求。明确要求收窄的细节应删除、合并或移入已有研究档案，"
+                    "同步检查相关章节是否还有等义旧表述，保留关键事实、证据边界和影响结论的条件。"
+                    "说明给出统一表述时，相关段落沿用该表述或等义改写；对照适用对象、触发条件和处置范围，"
+                    "逐项清除比统一口径更窄或更宽的措辞，避免通过重新并列细节引入附加条件。"
+                    "在 r4-brief.md 新写或更新「续做说明执行情况」，只记录本次说明，逐项列出要求、"
+                    "执行结果（已执行／部分执行／未执行）、当前稿件的真实路径:行号和原因。"
+                    "每项位置都写路径与行号，例如 report/工作稿.md:42，不只写章节或 :42。删除内容以受影响段落的现行行号定位。因证据或规约限制无法完全执行时，写明原因和仍待复核的问题。\n"
+                )
         if stage == "r4":
             if guidance.get("revise"):
                 body += ("\n续做前的定向修订已完成。以当前工作稿和修订后的证据重新生成或核对送审材料，"
                          "保留补齐的证据及各席可核对的完整路径:行号。\n")
+                if note:
+                    body += (
+                        "读取本次 r4-brief.md 的「续做说明执行情况」，对照当前稿件补全只有章节或行号的定位。"
+                        "将该简报作为 --context-file 随正式派发内联。在正式 Council Task 概括逐项执行结果，标明该节位置，要求各席按稿件定位核对执行结果、"
+                        "未执行原因以及相关章节是否仍有冲突。对务虚研讨，实施细节意见可留档；"
+                        "发现实质问题时说明它影响的关键事实、方向、优先级、建设时机或结论。"
+                        "精简重复内容，继续遵守 32 KiB 派发预算。\n"
+                    )
             body += ("\n将本次续做的复核重点写入正式 Council Task，各席独立核对修订及其对结论的影响，"
                      "仍可指出影响结论的新问题。\n")
     return common + review_hint + body + report_type_prompt(topic) + report_length_prompt(topic)
