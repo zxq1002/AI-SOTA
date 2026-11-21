@@ -792,6 +792,29 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
    正文排版
    ============================================================ */
 .prose { font-size: 1.0625rem; line-height: 1.9; color: var(--ink); overflow-wrap: break-word; padding-bottom: 40px; }
+
+/* 中英对照块：en/zh 成对围栏渲染为左右双栏；报告页提供对照/仅中文/仅英文切换（默认对照），窄屏上下堆叠 */
+.bi-bar { display: flex; justify-content: flex-end; margin: 0 0 16px; }
+.bi-switch { display: inline-flex; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-2); }
+.bi-switch button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: var(--fs-xs); padding: 4px 12px; border-radius: 999px; cursor: pointer; }
+.bi-switch button:hover { color: var(--ink); }
+.bi-switch button[aria-pressed="true"] { background: var(--surface); color: var(--ink); font-weight: 600; }
+.prose .bi-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 22px; margin: 0 0 1.2em; align-items: start; }
+.prose .bi-pair .bi-en, .prose .bi-pair .bi-zh { min-width: 0; overflow-wrap: anywhere; }
+.prose .bi-pair .bi-zh { border-left: 1px solid var(--line); padding-left: 22px; }
+.prose .bi-pair > div > :last-child { margin-bottom: 0; }
+.prose .bi-pair h3, .prose .bi-pair h4 { margin: 1.1em 0 .5em; }
+.prose[data-bi-mode="all"] .bi-en::before, .prose[data-bi-mode="all"] .bi-zh::before { display: block; font-size: var(--fs-xs); color: var(--faint); letter-spacing: .05em; margin-bottom: 4px; }
+.prose[data-bi-mode="all"] .bi-en::before { content: 'English · 原文'; }
+.prose[data-bi-mode="all"] .bi-zh::before { content: '中文 · 译文'; }
+.prose[data-bi-mode="zh"] .bi-pair, .prose[data-bi-mode="en"] .bi-pair { grid-template-columns: minmax(0, 1fr); }
+.prose[data-bi-mode="zh"] .bi-en, .prose[data-bi-mode="en"] .bi-zh { display: none; }
+.prose[data-bi-mode="zh"] .bi-pair .bi-zh, .prose[data-bi-mode="en"] .bi-pair .bi-en { border-left: 0; padding-left: 0; }
+@media (max-width: 720px) {
+  .prose .bi-pair { grid-template-columns: minmax(0, 1fr); gap: 10px 0; }
+  .prose .bi-pair .bi-zh { border-left: 0; padding-left: 0; border-top: 1px solid var(--line); padding-top: 10px; }
+}
+
 .prose p, .prose ul, .prose ol, .prose blockquote, .prose .table-wrap, .prose pre, .prose figure, .prose dl, .prose details { margin: 0 0 1.2em; }
 .prose > :first-child { margin-top: 24px; }
 .prose h1, .prose h2, .prose h3, .prose h4, .prose h5 { position: relative; line-height: 1.4; margin: 1.5em 0 .65em; scroll-margin-top: var(--reading-top, 80px); color: var(--ink); }
