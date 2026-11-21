@@ -203,6 +203,21 @@ test('无章节报告不生成空目录栏，正文与下载入口仍可用', ()
   assert.match(page, /reading-layout\/raw.md/);
 });
 
+test('中英对照报告页显示三态切换并默认对照，普通报告不显示切换', () => {
+  const pair = ['## 一、原文', '', '```en', 'English', '```', '', '```zh', '中文', '```', '', '## 二、解读', '', '正文'].join('\n');
+  const page = readingPage(pair);
+  assert.match(page, /<div class="prose" data-prose data-bi-mode="all">/, '正文容器带默认对照模式');
+  assert.match(page, /<div class="bi-switch" data-bi-switch>/);
+  assert.equal((page.match(/data-bi-mode-btn/g) || []).length, 3);
+  assert.match(page, /data-bi-mode-btn="all" aria-pressed="true"/);
+  assert.match(page, /data-bi-mode-btn="zh" aria-pressed="false"/);
+  assert.ok(page.includes('双语对照') && page.includes('仅中文') && page.includes('仅英文'));
+  assert.match(page, /<div class="bi-pair"><div class="bi-en"><p>English<\/p>/);
+  const plain = readingPage('普通正文，没有对照块。');
+  assert.ok(!plain.includes('data-bi-switch') && !plain.includes('data-bi-mode'), '无对照块时不渲染切换');
+  assert.match(plain, /<div class="prose" data-prose>/);
+});
+
 test('首页刻度盘外圈为六站闭环：顺序与宣发短片一致，只播一轮，减少动态效果时直接显示终态', async () => {
   const { dial, FLOW_STEPS } = await import('../src/views/mark.js');
   assert.deepEqual(FLOW_STEPS, ['资讯提交', '读者议题', '讨论与质询', '审核发布', '再次审议', '更新通知']);

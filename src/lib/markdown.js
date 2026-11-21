@@ -10,7 +10,8 @@ import { plainText, countWords, normTitle } from './meta.js';
 import { applyHistory, removeLines, frontMatterKeepsHistory, dropTitleHeading } from './doc-history.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
-export const RENDER_REV = 8;
+// 9：en/zh 成对围栏渲染为中英对照双栏（bi-pair）
+export const RENDER_REV = 9;
 
 // 页面自身使用的元素 ID，正文标题不得占用（否则会干扰页面脚本）
 const RESERVED_IDS = new Set(['main', 'toc-panel', 'ver-select', 'q', 'reports', 'hero-dial', 'band-dial', 'about-dial', 'pw', 'mermaid']);
@@ -28,7 +29,7 @@ function headingSlug(s) {
   return RESERVED_IDS.has(out) ? `sec-${out}` : out;
 }
 
-function createMd() {
+function createMd({ anchors = true } = {}) {
   const md = new MarkdownIt({
     html: true,
     linkify: true,
@@ -36,7 +37,7 @@ function createMd() {
     breaks: false,
   });
   md.use(footnote);
-  md.use(anchor, {
+  if (anchors) md.use(anchor, {
     level: [1, 2, 3, 4],
     slugify: headingSlug,
     permalink: anchor.permalink.linkInsideHeader({
@@ -47,11 +48,20 @@ function createMd() {
     }),
   });
 
-  // 代码块：mermaid 交给前端；其他语言服务端高亮
-  md.renderer.rules.fence = (tokens, idx) => {
+  // 代码块：mermaid 交给前端；其他语言服务端高亮。
+  // 中英对照：```en 围栏紧跟 ```zh 围栏（中间只允许空行）→ 左右双栏 bi-pair，
+  // 块内按普通 Markdown 递归渲染（对照实例不启用锚点，块内标题不进目录、不产生锚点 id）；
+  // 不成对（缺另一侧、中间隔了正文、顺序颠倒）时降级为普通代码块，内容不丢失。
+  md.renderer.rules.fence = (tokens, idx, options, env) => {
     const token = tokens[idx];
     const info = (token.info || '').trim().split(/\s+/)[0].toLowerCase();
     const code = token.content;
+    const neighborInfo = (t) => (t && t.type === 'fence' ? ((t.info || '').trim().split(/\s+/)[0] || '').toLowerCase() : '');
+    if (info === 'en' && neighborInfo(tokens[idx + 1]) === 'zh') {
+      const innerEnv = { removeImages: !!env.removeImages };
+      return `<div class="bi-pair"><div class="bi-en">${biInner.render(code, innerEnv)}</div><div class="bi-zh">${biInner.render(tokens[idx + 1].content, innerEnv)}</div></div>\n`;
+    }
+    if (info === 'zh' && neighborInfo(tokens[idx - 1]) === 'en') return ''; // 已并入前一个对照块
     if (info === 'mermaid') {
       return `<figure class="diagram"><pre class="mermaid-src">${esc(code)}</pre></figure>\n`;
     }
@@ -92,6 +102,8 @@ function createMd() {
 }
 
 const md = createMd();
+// 对照块内部渲染：与主实例同规则，但不加标题锚点（不进目录、不产生重复 id）
+const biInner = createMd({ anchors: false });
 
 // 白名单过滤：未列出的标签转义为文本（报告里常见 `<name>` 这类占位写法，不能直接删掉）
 function keepId(attribs, re) {
@@ -146,7 +158,7 @@ const SANITIZE = {
     pre: ['code', 'mermaid-src'],
     code: ['hljs', 'language-*'],
     span: ['hljs-*', 'language-*'],
-    div: ['table-wrap'],
+    div: ['table-wrap', 'bi-pair', 'bi-en', 'bi-zh'],
     figure: ['diagram'],
     section: ['footnotes'],
     ol: ['footnotes-list'],
@@ -185,7 +197,7 @@ const SANITIZE = {
  * @param {object} opts { title, removeImages, hideHistory, history } 简报模式移除所有图像，报告默认行为保持；
  *   hideHistory 去掉“版本与更新历史”章节（前台阅读用），目录与字数随之排除；
  *   history 为识别规则 { hide, keep, mode }（后台补充词、例外词与单篇设置），front matter 的 history: keep 同样整篇保留
- * @returns {{ html: string, toc: Array<{level:number,id:string,text:string}>, words: number, diagrams: number, hiddenSections: string[] }}
+ * @returns {{ html: string, toc: Array<{level:number,id:string,text:string}>, words: number, diagrams: number, bilingual: number, hiddenSections: string[] }}
  */
 export function renderMarkdown(source, opts = {}) {
   let body = String(source || '');
@@ -237,5 +249,6 @@ export function renderMarkdown(source, opts = {}) {
   } : SANITIZE;
   const html = sanitizeHtml(rendered, sanitize);
   const diagrams = (html.match(/class="mermaid-src"/g) || []).length;
-  return { html, toc, words: countWords(visible), diagrams, hiddenSections, ...(opts.audit ? { body, hiddenLines } : {}) };
+  const bilingual = (html.match(/class="bi-pair"/g) || []).length;
+  return { html, toc, words: countWords(visible), diagrams, bilingual, hiddenSections, ...(opts.audit ? { body, hiddenLines } : {}) };
 }

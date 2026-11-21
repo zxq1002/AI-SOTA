@@ -224,3 +224,71 @@ test('指引句只认纯历史导航描述：逗号连接的混合正文保留',
     assert.deepEqual(render(p).hiddenSections, ['指向已隐藏章节的说明', '附录 A：更新历史'], p);
   }
 });
+
+// 中英对照块：```en 围栏紧跟 ```zh 围栏 → bi-pair 双栏；不成对降级为普通代码块
+test('en/zh 成对围栏渲染为对照双栏，块内按普通 Markdown 渲染且不进目录、不产生锚点', () => {
+  const src = [
+    '# 报告',
+    '',
+    '## 一、原文对照',
+    '',
+    '```en',
+    '### Headline',
+    '',
+    'Platform **engineering** matters.',
+    '',
+    '- 54% developers',
+    '```',
+    '',
+    '```zh',
+    '### 标题',
+    '',
+    '平台**工程**很重要。',
+    '',
+    '- 54% 的开发者',
+    '```',
+    '',
+    '## 二、解读',
+    '',
+    '正文。',
+  ].join('\n');
+  const r = renderMarkdown(src, { title: '报告' });
+  assert.equal(r.bilingual, 1);
+  assert.match(r.html, /<div class="bi-pair"><div class="bi-en"><h3>Headline<\/h3>/);
+  assert.match(r.html, /<div class="bi-zh"><h3>标题<\/h3>/);
+  assert.ok(r.html.includes('<strong>工程</strong>'));
+  const enBlock = r.html.match(/<div class="bi-en">([\s\S]*?)<\/div><div class="bi-zh">/)?.[1] || '';
+  const zhBlock = r.html.match(/<div class="bi-zh">([\s\S]*?)<\/div><\/div>/)?.[1] || '';
+  assert.ok(enBlock && zhBlock, '两栏内容均存在');
+  assert.ok(!/<h[1-6][^>]*id=/.test(enBlock + zhBlock), '块内标题不生成锚点 id');
+  assert.deepEqual(r.toc.map((t) => t.text), ['一、原文对照', '二、解读'], '块内标题不进目录');
+  assert.ok(r.html.includes('<li>54% 的开发者</li>'), '块内列表正常渲染');
+});
+
+test('不成对或顺序错误的 en/zh 围栏降级为普通代码块，多对逐对配对、落单的降级', () => {
+  const zhOnly = renderMarkdown('```zh\n只有中文\n```');
+  assert.equal(zhOnly.bilingual, 0);
+  assert.match(zhOnly.html, /<pre class="code"><code class="hljs">只有中文\n<\/code><\/pre>/);
+  const separated = renderMarkdown('```en\nEnglish\n```\n\n中间隔了正文段落。\n\n```zh\n中文\n```');
+  assert.equal(separated.bilingual, 0);
+  assert.ok(separated.html.includes('<code class="hljs">English') && separated.html.includes('<code class="hljs">中文'), '两侧均按代码块显示');
+  const multi = renderMarkdown(['```en', 'A', '```', '', '```zh', '甲', '```', '', '```en', 'B', '```', '', '```zh', '乙', '```', '', '```en', 'C', '```'].join('\n'));
+  assert.equal(multi.bilingual, 2, '前两对配对');
+  assert.match(multi.html, /<div class="bi-en"><p>A<\/p>/);
+  assert.match(multi.html, /<div class="bi-zh"><p>乙<\/p>/);
+  assert.ok(multi.html.includes('<code class="hljs">C'), '落单的 en 块降级为代码块');
+  // 中间只隔空行仍然配对
+  const blank = renderMarkdown('```en\nA\n```\n\n```zh\n甲\n```');
+  assert.equal(blank.bilingual, 1);
+});
+
+test('对照块内的脚本与危险属性同样被过滤，块内 mermaid 照常计数', () => {
+  const src = ['```en', '<script>alert(1)</script>', '', '<img src=x onerror=alert(1)>', '```', '', '```zh', '中文', '```'].join('\n');
+  const r = renderMarkdown(src);
+  assert.equal(r.bilingual, 1);
+  assert.ok(!/<script/i.test(r.html));
+  assert.ok(!/onerror/i.test(r.html));
+  const m = renderMarkdown('```en\nA\n```\n\n```zh\n```mermaid\ngraph TD; A-->B\n```\n```');
+  assert.equal(m.bilingual, 1);
+  assert.equal(m.diagrams, 1);
+});

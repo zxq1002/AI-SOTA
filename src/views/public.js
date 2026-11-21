@@ -357,6 +357,8 @@ export function shareCard(report) {
 // subscribe：订阅表单状态，null 不显示；{ adminOnly } 显示（公开订阅未开放时只对管理员显示）
 export function reportPage({ report, version, versions, isAdmin, isHistory, canDownload, assetVer, group = null, members = [], primaryId = null, hiddenSections = [], subscribe = null }) {
   const toc = JSON.parse(version.toc || '[]');
+  // 中英对照块（en/zh 成对围栏）：阅读页提供对照/仅中文/仅英文切换，默认对照；切换由 site.js 记忆在本地
+  const bi = /class="bi-pair"/.test(version.html || '');
   const base = `/r/${encodeURIComponent(report.slug)}`;
   const isD = isConsensus(report.category);
   // 历史版本页不提供分享：短链接总是指向当前版本
@@ -465,7 +467,14 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
   <div class="scrim" data-scrim hidden></div>
 
   <article class="doc-main">
-    <div class="prose" data-prose>${raw(version.html)}</div>
+    ${bi ? html`<div class="bi-bar" role="group" aria-label="原文与译文显示模式">
+      <div class="bi-switch" data-bi-switch>
+        <button type="button" data-bi-mode-btn="all" aria-pressed="true">双语对照</button>
+        <button type="button" data-bi-mode-btn="zh" aria-pressed="false">仅中文</button>
+        <button type="button" data-bi-mode-btn="en" aria-pressed="false">仅英文</button>
+      </div>
+    </div>` : ''}
+    <div class="prose" data-prose${bi ? raw(' data-bi-mode="all"') : ''}>${raw(version.html)}</div>
     ${pager}
     ${isD ? html`<aside class="doc-end" aria-label="关于这份报告">
       ${logoMark({ size: 44 })}

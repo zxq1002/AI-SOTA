@@ -24,6 +24,27 @@
     if (mq.addEventListener) mq.addEventListener('change', onSys); else if (mq.addListener) mq.addListener(onSys);
   }
 
+  // ---------- 中英对照显示模式：双语对照 / 仅中文 / 仅英文，选择记忆在本地 ----------
+  var biProse = document.querySelector('.prose[data-bi-mode]');
+  var biSwitch = document.querySelector('[data-bi-switch]');
+  if (biProse && biSwitch) {
+    var setBiMode = function (mode, persist) {
+      if (!/^(all|zh|en)$/.test(mode)) mode = 'all';
+      biProse.setAttribute('data-bi-mode', mode);
+      biSwitch.querySelectorAll('[data-bi-mode-btn]').forEach(function (b) {
+        b.setAttribute('aria-pressed', b.getAttribute('data-bi-mode-btn') === mode ? 'true' : 'false');
+      });
+      if (persist) { try { localStorage.setItem('bi-mode', mode); } catch (e) {} }
+    };
+    biSwitch.addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-bi-mode-btn]');
+      if (btn) setBiMode(btn.getAttribute('data-bi-mode-btn'), true);
+    });
+    var savedBiMode = null;
+    try { savedBiMode = localStorage.getItem('bi-mode'); } catch (err) {}
+    if (savedBiMode) setBiMode(savedBiMode, false);
+  }
+
   // ---------- 分类说明提示：悬停/聚焦由 CSS 处理；触屏点按 ⓘ 切换；自动避开屏幕边缘 ----------
   function placeTip(wrap) {
     var tip = wrap.querySelector('.tip');

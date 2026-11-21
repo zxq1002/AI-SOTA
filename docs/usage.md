@@ -1,6 +1,6 @@
 # 日常使用
 
-> 版本 v1.39.6 · 更新日期 2026-11-21 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.39.7 · 更新日期 2026-11-21 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地发布命令与后台管理。三种发布入口的对比见[架构与流程 §2](architecture.md#2-发布流程)。
 
@@ -18,6 +18,7 @@
 常用选项：`--group-primary`（设为所属分组的主报告）、`--category <类型标识>`（`discussion` 讨论组共识、`research` 技术研究、`interpretation` 报告解读，或后台新增的类型）、`--group <分组名称或标识>`（加入关联分组，不存在则新建，配合 `--group-order 序号`）、`--tags a,b`、`--note 版本备注`、`--draft`（只进待审核）、`--no-publish`（生成版本但不上架）、`--no-notify`（本次新版本不邮件通知订阅者；配合 `--draft` 时作为审核页的默认选项）、`--private`（新报告设为私密，口令在后台设置）、`--slug`（指定链接标识，也用于匹配已有报告）、`--new`（强制新建）。
 
 - front matter（可选）：报告开头可用 `---` 包裹 YAML（或以 `---json` 开头、符合 JSON 语法的对象）指定 `title`、`version`、`date`、`summary`（或 `description`）、`tags`、`category`、`slug`，优先于从正文识别的值；结束的 `---` 须独占一行。其他语言（如 `---js`）不解析，整段按正文处理。
+- 中英对照：正文用成对的 `en`/`zh` 围栏代码块（`en` 在前、`zh` 紧随，块内为普通 Markdown）即渲染为逐段双语双栏，阅读页可切换「双语对照／仅中文／仅英文」（默认对照）；不成对时降级为普通代码块。语法、完整模板与自查清单见[报告双语对照格式规范](report-bilingual-format.md)。
 - 分类：未指定时按文件所在的本地报告目录（配置文件 `sources` 中每个目录的 `category`）决定，其他默认为“技术研究”；已有报告沿用原分类。
 - 标签：不指定时，新报告按标题与正文在领域词表（可观测性、GitOps、Kubernetes、模型网关、限流、故障分析等，另可在本地配置中补充内部词条）中的命中情况建议最多 4 个；已有报告沿用原标签。
 - `status` 与 `pick` 扫描个人配置文件 `~/.config/ai-report-site/config.json` 中 `sources` 列出的目录（代码中不写任何本机路径），同一报告只取版本号最高的文件，并跳过审阅意见、prompt、synthesis 等过程文件。格式：`"sources": [{ "path": "~/报告目录", "depth": 1, "category": "research" }]`。
