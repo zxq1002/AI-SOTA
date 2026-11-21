@@ -292,3 +292,32 @@ test('对照块内的脚本与危险属性同样被过滤，块内 mermaid 照�
   assert.equal(m.bilingual, 1);
   assert.equal(m.diagrams, 1);
 });
+
+// CJK 宽容强调：收型全角标点收尾、后接汉字的加粗可正常闭合（线上报告的实际踩坑形态）
+test('CJK 加粗：全角标点收尾后紧跟汉字正常闭合；启型标点与对照块内同样生效；非 CJK 语境保持 CommonMark 严格行为', () => {
+  const cases = [
+    ['本报告由**云原生计算基金会（CNCF）**与机构发布。', /<strong>云原生计算基金会（CNCF）<\/strong>与/],
+    ['必须将**成本熔断（Cost Circuit Breaking）**内嵌在网关层。', /<strong>成本熔断（Cost Circuit Breaking）<\/strong>内/],
+    ['增幅最大的是**跨团队编排（33% → 39%）**与自动化监控。', /<strong>跨团队编排（33% → 39%）<\/strong>与/],
+    ['建立**“面向 AI 的可观测性（Observability of AI）”与“AI 赋能的可观测性”**的双向闭环。', /<strong>“面向 AI 的可观测性（Observability of AI）”与“AI 赋能的可观测性”<\/strong>的/],
+  ];
+  for (const [src, re] of cases) {
+    const r = renderMarkdown(src);
+    assert.match(r.html, re, src);
+    assert.ok(!/\*\*/.test(r.html), `${src} 不再出现字面星号`);
+  }
+  // 非 CJK 语境维持 CommonMark：收尾标点后是英文字母仍不闭合
+  const en = renderMarkdown('foo**bar）**baz');
+  assert.ok(en.html.includes('**bar）**'), '非 CJK 语境不放宽');
+  // 跨词下划线不加粗、普通加粗斜体不受影响
+  assert.ok(!renderMarkdown('foo_bar_baz').html.includes('<em>'));
+  assert.ok(renderMarkdown('普通 **b** 与 *i*。').html.includes('<strong>b</strong>') && renderMarkdown('普通 **b** 与 *i*。').html.includes('<em>i</em>'));
+  // 对照块内（独立渲染实例）同样生效
+  const bi = renderMarkdown('```en\nA **x（Y）**乙\n```\n\n```zh\n**甲（A）**乙\n```');
+  assert.equal(bi.bilingual, 1);
+  assert.match(bi.html, /<strong>甲（A）<\/strong>乙/);
+  assert.ok(!/\*\*/.test(bi.html));
+  // 收尾标点后是拉丁字母（非 CJK 语境）时，对照块内同样不放宽
+  const biStrict = renderMarkdown('```en\nA **x（Y）**z\n```\n\n```zh\n中文\n```');
+  assert.ok(biStrict.html.includes('**x（Y）**z'));
+});

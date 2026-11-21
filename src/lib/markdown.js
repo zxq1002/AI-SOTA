@@ -11,7 +11,8 @@ import { applyHistory, removeLines, frontMatterKeepsHistory, dropTitleHeading } 
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
 // 9：en/zh 成对围栏渲染为中英对照双栏（bi-pair）
-export const RENDER_REV = 9;
+// 10：CJK 宽容强调——收尾全角标点后紧跟汉字的加粗可正常闭合
+export const RENDER_REV = 10;
 
 // 页面自身使用的元素 ID，正文标题不得占用（否则会干扰页面脚本）
 const RESERVED_IDS = new Set(['main', 'toc-panel', 'ver-select', 'q', 'reports', 'hero-dial', 'band-dial', 'about-dial', 'pw', 'mermaid']);
@@ -27,6 +28,54 @@ function headingSlug(s) {
     .replace(/^-|-$/g, '');
   const out = slug || 'section';
   return RESERVED_IDS.has(out) ? `sec-${out}` : out;
+}
+
+// CJK 宽容强调：CommonMark 侧翼判定把全角标点一律当标点，导致「**…（X）**汉字」「**“…”**的」这类
+// 收尾紧跟汉字的加粗不闭合、星号原样显示在页面上。CJK 排版里收型全角标点归属前文、启型归属后文，
+// 故仅在 CJK 邻接语境把它们按文字参与判定；非 CJK 语境与 CommonMark 行为完全一致。
+const CJK_TEXT_CHAR = /[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
+const CJK_CLOSE_PUNCT = /[）」』】〉》”’、。！？；：…—]/;
+const CJK_OPEN_PUNCT = /[（「『【〈《“‘]/;
+
+// 与 StateInline.scanDelims 同构（markdown-it 15），仅在全角标点侧翼判定处追加 CJK 宽容
+function scanDelimsCjk(state, start, canSplitWord, utils) {
+  const max = state.posMax;
+  const marker = state.src.charCodeAt(start);
+  let lastChar;
+  if (start === 0) lastChar = 32;
+  else if (start === 1) {
+    lastChar = state.src.charCodeAt(0);
+    if ((lastChar & 63488) === 55296) lastChar = 65533;
+  } else {
+    lastChar = state.src.charCodeAt(start - 1);
+    if ((lastChar & 64512) === 56320) {
+      const highSurr = state.src.charCodeAt(start - 2);
+      lastChar = (highSurr & 64512) === 55296 ? 65536 + ((highSurr - 55296) << 10) + (lastChar - 56320) : 65533;
+    } else if ((lastChar & 64512) === 55296) lastChar = 65533;
+  }
+  let pos = start;
+  while (pos < max && state.src.charCodeAt(pos) === marker) pos++;
+  const count = pos - start;
+  let nextChar = pos < max ? state.src.charCodeAt(pos) : 32;
+  if ((nextChar & 64512) === 55296) {
+    const lowSurr = state.src.charCodeAt(pos + 1);
+    nextChar = (lowSurr & 64512) === 56320 ? 65536 + ((nextChar - 55296) << 10) + (lowSurr - 56320) : 65533;
+  } else if ((nextChar & 64512) === 56320) nextChar = 65533;
+  let isLastPunctChar = utils.isMdAsciiPunct(lastChar) || utils.isPunctCharCode(lastChar);
+  let isNextPunctChar = utils.isMdAsciiPunct(nextChar) || utils.isPunctCharCode(nextChar);
+  const isLastWhiteSpace = utils.isWhiteSpace(lastChar);
+  const isNextWhiteSpace = utils.isWhiteSpace(nextChar);
+  const lastStr = String.fromCodePoint(lastChar);
+  const nextStr = String.fromCodePoint(nextChar);
+  if (isLastPunctChar && CJK_CLOSE_PUNCT.test(lastStr) && CJK_TEXT_CHAR.test(nextStr)) isLastPunctChar = false;
+  if (isNextPunctChar && CJK_OPEN_PUNCT.test(nextStr) && CJK_TEXT_CHAR.test(lastStr)) isNextPunctChar = false;
+  const left_flanking = !isNextWhiteSpace && (!isNextPunctChar || isLastWhiteSpace || isLastPunctChar);
+  const right_flanking = !isLastWhiteSpace && (!isLastPunctChar || isNextWhiteSpace || isNextPunctChar);
+  return {
+    can_open: left_flanking && (canSplitWord || !right_flanking || isLastPunctChar),
+    can_close: right_flanking && (canSplitWord || !left_flanking || isNextPunctChar),
+    length: count,
+  };
 }
 
 function createMd({ anchors = true } = {}) {
@@ -46,6 +95,23 @@ function createMd({ anchors = true } = {}) {
       class: 'h-anchor',
       ariaHidden: true,
     }),
+  });
+
+  // 替换 emphasis 的 tokenize（ruler2 的配对逻辑沿用原实现）：侧翼判定改用 CJK 宽容版本，
+  // delimiter 结构（marker/length/token/end/open/close）与原版完全一致
+  md.inline.ruler.at('emphasis', (state, silent) => {
+    const start = state.pos;
+    const marker = state.src.charCodeAt(start);
+    if (silent) return false;
+    if (marker !== 95 && marker !== 42) return false;
+    const scanned = scanDelimsCjk(state, start, marker === 42, md.utils);
+    for (let i = 0; i < scanned.length; i++) {
+      const token = state.push('text', '', 0);
+      token.content = String.fromCharCode(marker);
+      state.delimiters.push({ marker, length: scanned.length, token: state.tokens.length - 1, end: -1, open: scanned.can_open, close: scanned.can_close });
+    }
+    state.pos += scanned.length;
+    return true;
   });
 
   // 代码块：mermaid 交给前端；其他语言服务端高亮。
