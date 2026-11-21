@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.11.3"
+VERSION = "1.11.4"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -4136,8 +4136,14 @@ def build_prompt(wd, stage, topic=None, feedback=None, exa_research=False):
     final_hint = ("（按站点附加规约第 2 条在原报告版本号上只升一位，更新历史的定稿一行写明升位与理由）"
                   if topic and topic.get("kind") == "report_review" else " v1.0")
     if stage == RESUME_REVISION:
+        draft = (load_result(wd, "rev3") or {}).get("report_file")
+        draft_hint = ""
+        if isinstance(draft, str) and draft:
+            draft_hint = (f"本阶段唯一工作稿为 {json.dumps(f'{rel}/{draft}', ensure_ascii=False)}；"
+                          f'写回该文件，阶段结果必须原样填写 "report_file": {json.dumps(draft, ensure_ascii=False)}。'
+                          "旧第 4 轮稿和终审送审稿只用于对照，不作为保存目标。\n")
         body = f"""本阶段：第 4 轮续做前修订，只写稿与证据。
-读取 {rel}/sota/stages/rev3.json 指定的当前工作稿、上次 r4 正式归档的各席意见与判定、私有异议账本的展示副本及完整核验记录 sota/research.md。
+{draft_hint}读取 {rel}/sota/stages/rev3.json 指定的当前工作稿、上次 r4 正式归档的各席意见与判定、私有异议账本的展示副本及完整核验记录 sota/research.md。
 逐项处理已指出的实质问题，结合本次续做说明作最小修订。直接修订原工作稿，保留原路径、内部版本号、必要证据、少数意见和历次更新历史；证据不足时收窄结论或如实标记待核。
 跨章节口径核对：本次修订涉及建设、准入、评级或降级条件（含实施路线中的门禁、准备项、例外与回退）时，一次性查看摘要、落地段、实施路线、评级表和降级规则中的相关表述并统一口径，不能只改一处；在 r4-brief.md 放一张精简的跨章节口径对照表（仅列相关位置、真实路径与行号及规则要点）。
 补齐核验记录和 r4-body.md、r4-evidence.md、r4-brief.md 三份送审材料，在任务书说明复核重点；r4-body.md 优先保留能直接验证争议的完整段落，重复说明压缩为定位与摘要。保留完整路径:行号和一手来源定位，沿用 32 KiB 派发预算，决定放行的条件与关键异议证据必须可回查。
@@ -7081,8 +7087,10 @@ class Worker:
 
     def check_resume_revision(self, wd, result):
         original = (load_result(wd, "rev3") or {}).get("report_file")
-        if not original or result.get("report_file") != original:
-            raise RuntimeError("续做前修订须写回第 3 轮工作稿")
+        actual = result.get("report_file")
+        if not original or actual != original:
+            raise RuntimeError("续做前修订须写回第 3 轮工作稿"
+                               f"（期望 report_file={repr(original)[:240]}，实际 report_file={repr(actual)[:240]}）")
         for path in (original, "sota/r4-body.md", "sota/r4-evidence.md", "sota/r4-brief.md"):
             try:
                 material = safe_read(wd, *split_rel(path))

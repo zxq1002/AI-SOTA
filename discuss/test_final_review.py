@@ -58,6 +58,8 @@ if stage in ("rev2", "rev3"):
     res.update(report_file="report/report-v0.2.md", need_next_round=stage == "rev2")
 if stage == "resume-r4":
     res["report_file"] = "report/report-v0.2.md"
+    if os.environ.get("FAKE_RESUME_USES_OLD_R4") and n == 1:
+        res["report_file"] = "report/report-v0.2-r4.md"
     for name in ("r4-brief.md", "r4-body.md", "r4-evidence.md"):
         open(os.path.join(d, "sota", name), "w").write("终审反馈已逐项处置")
 if stage == "final":
@@ -521,13 +523,22 @@ class TopicRun(unittest.TestCase):
         displayed.write_text("试图覆盖终审反馈")
         shown_draft = self.wd / "sota/final-review/1/final.md"
         shown_draft.write_text("试图覆盖送审终稿")
+        (self.wd / "report/report-v0.2-r4.md").write_text("旧第四轮稿")
         self.topic.update(queuedAt="2026-11-21T02:00:00Z", resumeGuidance={"id": 42, "stage": "r4", "revise": True})
-        calls = self.run_topic()
+        calls = self.run_topic({"FAKE_RESUME_USES_OLD_R4": "1"})
         [done] = self.completed(calls)
         self.assertIn("终稿 FINAL-2", done["markdown"])
         self.assertEqual(displayed.read_text(), review["message"])
         self.assertEqual(hashlib.sha256(shown_draft.read_bytes()).hexdigest(), review["identity"]["final"])
-        self.assertIn("sota/final-review/1/review.md", (self.wd / "prompts/resume-r4-1.txt").read_text())
+        resume_prompt = (self.wd / "prompts/resume-r4-1.txt").read_text()
+        self.assertIn("sota/final-review/1/review.md", resume_prompt)
+        self.assertIn(f'"{self.wd.relative_to(self.home)}/report/report-v0.2.md"', resume_prompt)
+        self.assertIn('"report_file": "report/report-v0.2.md"', resume_prompt)
+        errors = [args[1] for args, kw in self.reports if args[0] == "error" and kw.get("internal")]
+        self.assertIn("期望 report_file='report/report-v0.2.md'，实际 report_file='report/report-v0.2-r4.md'",
+                      "\n".join(errors))
+        started = [kw["stage"] for args, kw in self.reports if args[0] == "stage" and args[1].startswith("开始：")]
+        self.assertEqual(started[:3], ["resume-r4", "resume-r4", "r4"])
         self.assertIn("逐项复核终审反馈", (self.wd / "prompts/r4-1.txt").read_text())
         self.assertIn("恢复后第 4 轮", (self.wd / "sota/final-review/2/council.md").read_text())
         self.assertIn("只有仍未被该轮覆盖", (self.wd / "sota/final-review/2/request.md").read_text())
