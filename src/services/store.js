@@ -1032,10 +1032,11 @@ export function createStore(db, { localConfig = {} } = {}) {
    * 新建待审稿
    * overrides: { slug, category, tags, title, summary, visibility, target: 'new' | reportId }
    */
-  function createDraft({ sourceName, raw, origin = 'web', actor, overrides = {} }) {
+  function createDraft({ sourceName, raw, origin = 'web', actor, overrides = {}, mcp }) {
     const text = String(raw || '').replace(/^﻿/, '').replace(/\r\n/g, '\n');
     if (!text.trim()) throw new UserError(`${sourceName || '内容'} 为空`);
     if (text.includes('\u0000')) throw new UserError(`${sourceName || '内容'} 不是文本文件`);
+    if (mcp !== undefined && origin !== 'mcp') throw new UserError('mcp 元数据仅随 MCP 通道草稿保存');
     let m = extractMeta(text, sourceName || '', { history: historyOptions(null) });
     let target = null;
     if (overrides.target && overrides.target !== 'new') target = getReport(overrides.target);
@@ -1074,9 +1075,25 @@ export function createStore(db, { localConfig = {} } = {}) {
       stage: overrides.stage ? true : undefined,
       stageOf: overrides.stageOf ? Number(overrides.stageOf) : undefined,
       stageState: overrides.stageState || undefined,
+      // MCP 通道草稿：待审查重去重键与待审原因（PR3 的发布工具写入，终态记录于 report_mcp_draft_outcomes）
+      mcpClientId: mcp?.clientId ? String(mcp.clientId).slice(0, 256) : undefined,
+      mcpSourceSha: mcp ? sha256(text) : undefined,
+      mcpReason: mcp?.reason ? String(mcp.reason).slice(0, 40) : undefined,
     };
     const id = randomBytes(9).toString('base64url');
     const t = now();
+    // MCP 待审查重：同一客户端提交相同内容且仍有待审草稿时，返回原草稿（幂等回执，不重复建稿、不重复通知）
+    if (mcp?.clientId) {
+      for (const row of db.all(
+        "SELECT * FROM drafts WHERE origin = 'mcp' AND created_by = :client ORDER BY created_at DESC LIMIT 50",
+        { client: String(mcp.clientId).slice(0, 256) },
+      )) {
+        if (JSON.parse(row.meta).mcpSourceSha === meta.mcpSourceSha) {
+          const existing = draftView(row);
+          return { ...existing, duplicate: true, mcp_reason: JSON.parse(row.meta).mcpReason || null };
+        }
+      }
+    }
     db.run(`INSERT INTO drafts(id, source_name, raw, meta, target_report_id, origin, created_at, updated_at, created_by)
       VALUES(:id, :sourceName, :raw, :meta, :target, :origin, :t, :t, :actor)`, {
       id, sourceName: sourceName || null, raw: text, meta: JSON.stringify(meta), target: target ? target.id : null, origin, t, actor: actor || null,
@@ -1105,9 +1122,16 @@ export function createStore(db, { localConfig = {} } = {}) {
   }
 
   function deleteDraft(id, actor) {
-    const d = db.get('SELECT source_name FROM drafts WHERE id = :id', { id });
-    db.run('DELETE FROM drafts WHERE id = :id', { id });
-    if (d) audit(actor, 'draft.discard', d.source_name || id);
+    const d = db.get('SELECT source_name, meta, origin FROM drafts WHERE id = :id', { id });    db.run('DELETE FROM drafts WHERE id = :id', { id });
+    if (d) {
+      audit(actor, 'draft.discard', d.source_name || id);
+      // MCP 待审草稿终态：丢弃与发布一样留痕，轮询方据此区分两种结局而不是 404
+      let mcpClient = null;
+      try { mcpClient = d.origin === 'mcp' ? JSON.parse(d.meta).mcpClientId : null; } catch { mcpClient = null; }
+      if (mcpClient)
+        db.run(`INSERT OR REPLACE INTO report_mcp_draft_outcomes(draft_id, state, report_id, slug, at, client)
+          VALUES(:id, 'discarded', NULL, NULL, :t, :client)`, { id: String(id), t: now(), client: mcpClient });
+    }
   }
 
   /**
@@ -1252,6 +1276,10 @@ export function createStore(db, { localConfig = {} } = {}) {
       if (topic) db.run('UPDATE topics SET report_id = :rid, report_version_id = :vid, updated_at = :t WHERE id = :id AND public_id = :pid',
         { rid: report.id, vid: version.id, t, id: topic.id, pid: savedMeta.topicPublicId });
       db.run('DELETE FROM drafts WHERE id = :id', { id: row.id });
+      // MCP 待审草稿终态：审核结束后 drafts 行删除，凭 draft_id 轮询的 Agent 仍可查到 published 归属
+      if (row.origin === 'mcp' && savedMeta.mcpClientId)
+        db.run(`INSERT OR REPLACE INTO report_mcp_draft_outcomes(draft_id, state, report_id, slug, at, client)
+          VALUES(:id, 'published', :report, :slug, :t, :client)`, { id: row.id, report: report.id, slug: report.slug, t, client: savedMeta.mcpClientId });
       audit(actor, created ? 'report.create' : 'version.create', report.slug, {
         seq: version.seq, label: meta.label, masked, unchanged, publish: !!input.publish && !stage, stage: stage || undefined,
       });
@@ -1336,6 +1364,21 @@ export function createStore(db, { localConfig = {} } = {}) {
     return row || null;
   }
 
+  // ---------- 报告发布 MCP ----------
+  // 「MCP 发布自动上架」站点开关（默认开）：开 = 干净扫描且未显式待审 → 直发；关 = 全部转人工审核
+  function reportMcpAutoPublish() {
+    return db.getMeta('report_mcp_auto_publish') !== '0';
+  }
+  function setReportMcpAutoPublish(active, actor) {
+    db.setMeta('report_mcp_auto_publish', active ? '1' : '0');
+    audit(actor, 'report.mcp.auto_publish', '', { enabled: !!active });
+    return reportMcpAutoPublish();
+  }
+  // MCP 待审草稿终态（drafts 行已删除）：published 附 report 归属，discarded 无归属
+  function reportMcpDraftOutcome(draftId) {
+    return db.get('SELECT * FROM report_mcp_draft_outcomes WHERE draft_id = :id', { id: String(draftId) }) || null;
+  }
+
   // ---------- 维护 ----------
   function rerenderStale() {
     const rows = db.all(`SELECT v.id, v.content, r.title, r.history_mode, r.history_hide FROM versions v JOIN reports r ON r.id = v.report_id
@@ -1402,6 +1445,8 @@ export function createStore(db, { localConfig = {} } = {}) {
     createDraft, getDraft, listDrafts, updateDraftContent, deleteDraft, commitDraft,
     rescanAll, applyRescan, autoTagReports,
     listTokens, createToken, deleteToken, verifyToken,
+    // 报告发布 MCP（PR2：内核守卫；端点在 PR3）
+    reportMcpAutoPublish, setReportMcpAutoPublish, reportMcpDraftOutcome,
     rerenderStale, fillMissingDocDates, historyRules, historyOptions, saveHistoryRules, setReportHistory, historyOverview,
     purgeExpiredDrafts, backup, deleteBackup, pruneBackups, backupStatus, backupIfDue, backupPolicy, saveBackupPolicy, listBackupFiles,
     listCategories, saveCategory, deleteCategory,

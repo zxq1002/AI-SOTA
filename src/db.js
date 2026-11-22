@@ -441,6 +441,13 @@ export const MIGRATIONS = [
   CREATE TABLE report_oauth_codes (code_hash TEXT PRIMARY KEY,grant_id TEXT NOT NULL REFERENCES report_oauth_grants(grant_id) ON DELETE CASCADE,client_id TEXT NOT NULL,redirect_uri TEXT NOT NULL,code_challenge TEXT NOT NULL,resource TEXT NOT NULL,scope TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,consumed_at INTEGER,revoked_at INTEGER);
   CREATE INDEX idx_report_oauth_codes_grant ON report_oauth_codes(grant_id);
   `,
+  // v27：报告发布 MCP 的待审草稿终态。drafts 行在审核结束后物理删除，凭 draft_id 轮询的
+  // Agent 会在批准/丢弃瞬间得到 404；本表留存轻量终态映射（published|discarded + report 归属）。
+  // 回滚 = DROP 本表（须连同迁移前备份回退）。
+  `
+  CREATE TABLE report_mcp_draft_outcomes (draft_id TEXT PRIMARY KEY,state TEXT NOT NULL CHECK(state IN ('published','discarded')),report_id INTEGER,slug TEXT,at INTEGER NOT NULL,client TEXT);
+  CREATE INDEX idx_report_mcp_draft_outcomes_report ON report_mcp_draft_outcomes(report_id);
+  `,
 ];
 
 export function openDb(path) {
