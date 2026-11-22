@@ -13,6 +13,7 @@ import { createStore, ADMIN_PASSWORD_MIN } from './services/store.js';
 import { hashPassword } from './lib/auth.js';
 import { createBriefingStore } from './services/briefings.js';
 import { createBriefingOAuth } from './services/briefing-oauth.js';
+import { createReportOAuth } from './services/report-oauth.js';
 import { formatAudit } from './lib/history-audit.js';
 
 // 生成的备份等文件仅属主可读写
@@ -56,9 +57,11 @@ try {
     // Run while the public application is stopped, after restoring a database.
     const briefings = createBriefingStore(db, { store, publicUrl: config.publicUrl, draftTtlDays: config.draftTtlDays });
     const oauth = createBriefingOAuth(db, { briefings, store, publicUrl: config.publicUrl });
+    const reportOauth = createReportOAuth(db, { store, publicUrl: config.publicUrl });
     const result = db.tx(() => {
       const fixed = briefings.invalidateAfterRestore('cli').fixed_tokens;
       oauth.invalidateAfterRestore('cli');
+      reportOauth.invalidateAfterRestore('cli');
       const sessions = store.deleteAllSessions();
       store.audit('cli', 'briefing.restore_recovery', '', { fixedDisabled: fixed, sessionsRevoked: sessions });
       return { fixed, sessions };

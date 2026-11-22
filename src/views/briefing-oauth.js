@@ -57,6 +57,7 @@ export function briefingOAuthConnectionsBody({ enabled, resource, issuer, state,
     ${message ? html`<p class="flash error" role="alert">${message}</p>` : ''}
     <section class="panel"><h2>连接地址</h2><p class="desc">在支持 OAuth 的 MCP 客户端创建连接时填写下面的地址。OAuth 可用于所有简报来源，实际权限由管理员批准的系列决定。</p>
       ${enabled ? html`<div class="token-once">${resource}</div>` : html`<p class="flash error" role="alert">尚未配置可信的 HTTPS 站点地址，OAuth 连接暂不可用。</p>`}
+      <p class="hint">报告发布 MCP（/mcp/reports）使用同一客户端注册表与回调信任，授权单独管理，见<a href="/admin/report-oauth">报告发布 OAuth 授权</a>。</p>
     </section>
     <div class="oauth-setup-grid">
       <section class="panel"><h2>HTTPS 站点地址 <span class="badge ${enabled ? 'ok' : 'warn'}">${enabled ? '已配置' : '待配置'}</span></h2>

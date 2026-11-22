@@ -429,6 +429,18 @@ export const MIGRATIONS = [
   // v25：报告类型（差异化审稿口径）。可空列 + 三值约束保留旧行；旧任务的 NULL 沿用默认尺度（research）。
   `ALTER TABLE topics ADD COLUMN report_type TEXT
     CHECK(report_type IS NULL OR report_type IN ('strategy','research','implementation'));`,
+  // v26：报告发布 MCP 的 OAuth 授权存储（/mcp/reports 资源）。
+  // 与简报 OAuth 共享 briefing_oauth_clients（客户端注册与回调信任），但授权码、令牌与授权记录
+  // 物理隔离：briefing_oauth_tokens/codes 的硬外键指向 briefing_oauth_grants，report 的 grant_id 无法
+  // 写入旧表，故新增三张独立表，外键指向 report_oauth_grants。回滚 = DROP 三张新表（须连同迁移前备份回退）。
+  `
+  CREATE TABLE report_oauth_grants (grant_id TEXT PRIMARY KEY,client_id TEXT NOT NULL REFERENCES briefing_oauth_clients(client_id) ON DELETE CASCADE,scope TEXT NOT NULL,offline_access INTEGER NOT NULL DEFAULT 0,resource TEXT NOT NULL,authorized_at INTEGER NOT NULL,last_refresh_at INTEGER,idle_expires_at INTEGER NOT NULL,absolute_expires_at INTEGER NOT NULL,revoked_at INTEGER,revoke_reason TEXT,reminders TEXT NOT NULL DEFAULT '{}');
+  CREATE INDEX idx_report_oauth_grants_client ON report_oauth_grants(client_id);
+  CREATE TABLE report_oauth_tokens (token_hash TEXT PRIMARY KEY,grant_id TEXT NOT NULL REFERENCES report_oauth_grants(grant_id) ON DELETE CASCADE,kind TEXT NOT NULL CHECK(kind IN ('access','refresh')),created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,consumed_at INTEGER,revoked_at INTEGER,parent_hash TEXT,child_hash TEXT,scope TEXT);
+  CREATE INDEX idx_report_oauth_tokens_grant ON report_oauth_tokens(grant_id);
+  CREATE TABLE report_oauth_codes (code_hash TEXT PRIMARY KEY,grant_id TEXT NOT NULL REFERENCES report_oauth_grants(grant_id) ON DELETE CASCADE,client_id TEXT NOT NULL,redirect_uri TEXT NOT NULL,code_challenge TEXT NOT NULL,resource TEXT NOT NULL,scope TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,consumed_at INTEGER,revoked_at INTEGER);
+  CREATE INDEX idx_report_oauth_codes_grant ON report_oauth_codes(grant_id);
+  `,
 ];
 
 export function openDb(path) {
