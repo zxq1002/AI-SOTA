@@ -20,6 +20,7 @@ export function createBriefingOAuth(
     maxPending = 100,
     maxPendingPerClient = 10,
     legacyRedirectPaths = [],
+    clientDisabledHook, // 共享客户端被停用（如撤销回调信任）时扇出到其余资源实例（app 层接线）
   } = {},
 ) {
   const core = createResourceOAuth(db, {
@@ -41,6 +42,7 @@ export function createBriefingOAuth(
     maxUnauthorizedClients,
     maxPending,
     maxPendingPerClient,
+    clientDisabledHook,
     validateGrant: (grant, time) => validBriefingOAuthGrant(db, grant, { now: time }),
     readAccess: (tokenHash, time) => readBriefingOAuthAccess(db, tokenHash, time),
     // 同意页提交的系列选择：形状校验（事务外，与既有错误码一致）

@@ -224,3 +224,60 @@ test('路由层：停用共享客户端同时吊销两个资源的授权', async
   assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_grants WHERE revoked_at IS NOT NULL').n, 1);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants WHERE revoked_at IS NOT NULL').n, 1);
 });
+
+test('RFC 7009 吊销不带 resource：按令牌前缀路由，报告令牌真实吊销', async (t) => {
+  const { reportOauth, briefingOauth, app } = await routeApp(t);
+  const client = register(briefingOauth);
+  // 报告授权并取得令牌
+  const approved = approveReport(reportOauth, authorize(reportOauth, client, RESOURCE));
+  const tokens = reportOauth.token(tokenBody(reportOauth, client, approved));
+  assert.equal(reportOauth.authenticateAccess(tokens.access_token).resource, RESOURCE);
+  // 客户端吊销请求不带 resource（RFC 7009 常态）→ 仍应吊销报告令牌
+  const revoke = await app.inject({ method: 'POST', url: '/oauth/revoke', headers: { ...httpsHeaders, 'content-type': 'application/x-www-form-urlencoded' }, payload: new URLSearchParams({ client_id: client.client_id, token: tokens.refresh_token }).toString() });
+  assert.equal(revoke.statusCode, 200);
+  assert.throws(() => reportOauth.authenticateAccess(tokens.access_token), error('invalid_token', 401), '报告授权链应被整体吊销');
+  // 简报令牌同样路径可用：两侧前缀各归各
+  const briefRequest = authorize(briefingOauth, client, briefingOauth.resource, { scope: 'briefings:submit offline_access' });
+  briefingOauth.requestForSession(briefRequest.id, 's');
+  const briefApproved = briefingOauth.consent(briefRequest.id, { sessionId: 's', approve: true, feedIds: ['feed-chatgpt'], scopes: ['briefings:submit'], offlineAccess: true, totpVerified: true });
+  const briefTokens = briefingOauth.token(tokenBody(briefingOauth, client, briefApproved));
+  const briefRevoke = await app.inject({ method: 'POST', url: '/oauth/revoke', headers: { ...httpsHeaders, 'content-type': 'application/x-www-form-urlencoded' }, payload: new URLSearchParams({ client_id: client.client_id, token: briefTokens.access_token }).toString() });
+  assert.equal(briefRevoke.statusCode, 200);
+  assert.throws(() => briefingOauth.authenticateAccess(briefTokens.access_token), error('invalid_token', 401));
+});
+
+test('撤销受信回调停用客户端时，报告侧授权同步吊销（clientDisabledHook 扇出）', async (t) => {
+  const { db } = fixture(t);
+  let reportOauth;
+  const briefingOauth = createBriefingOAuth(db, { publicUrl: 'https://reports.test', clock: () => Date.parse('2026-11-23T12:00:00Z'), store: { audit: () => {} }, clientDisabledHook: (id, actor) => reportOauth?.setClientEnabled(id, false, actor) });
+  reportOauth = createReportOAuth(db, { publicUrl: 'https://reports.test', clock: () => Date.parse('2026-11-23T12:00:00Z'), store: { audit: () => {} } });
+  const customCallback = 'https://agent.example/oauth/callback';
+  briefingOauth.openRegistration();
+  const revision = briefingOauth.setTrustedRedirects([customCallback], briefingOauth.trustedRedirects().revision).revision;
+  const client = briefingOauth.register({ redirect_uris: [customCallback], client_name: '自定义回调客户端', token_endpoint_auth_method: 'none' }, { ip: '127.0.0.1' });
+  // 两侧授权
+  approveReport(reportOauth, authorize(reportOauth, client, RESOURCE, { redirect_uri: customCallback }));
+  const briefRequest = authorize(briefingOauth, client, briefingOauth.resource, { scope: 'briefings:submit offline_access', redirect_uri: customCallback });
+  briefingOauth.requestForSession(briefRequest.id, 's');
+  briefingOauth.consent(briefRequest.id, { sessionId: 's', approve: true, feedIds: ['feed-chatgpt'], scopes: ['briefings:submit'], offlineAccess: true, totpVerified: true });
+  // 撤销该回调的信任 → 停用客户端 → 两侧授权都吊销（修复前报告侧留存）
+  briefingOauth.setTrustedRedirects([], revision);
+  assert.equal(db.get('SELECT disabled_at FROM briefing_oauth_clients WHERE client_id=:id', { id: client.client_id }).disabled_at !== null, true);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants WHERE revoked_at IS NOT NULL').n, 1);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_grants WHERE revoked_at IS NOT NULL').n, 1, '撤销回调信任须同步吊销报告侧授权');
+});
+
+test('授权服务器元数据：双资源时 scopes_supported 取并集，仅简报时保持历史输出', async (t) => {
+  const { app } = await routeApp(t);
+  const both = await app.inject({ url: '/.well-known/oauth-authorization-server', headers: httpsHeaders });
+  assert.deepEqual(both.json().scopes_supported.sort(), ['briefings:read-own', 'briefings:submit', 'offline_access', 'reports:publish', 'reports:read']);
+  // 仅简报资源（不传 reportOauth）时输出不变
+  const setup = fixture(t);
+  const app2 = Fastify({ trustProxy: true, logger: false });
+  app2.register(formbody);
+  registerBriefingOAuth(app2, { oauth: setup.briefingOauth });
+  await app2.ready();
+  t.after(() => app2.close());
+  const single = await app2.inject({ url: '/.well-known/oauth-authorization-server', headers: httpsHeaders });
+  assert.deepEqual(single.json().scopes_supported, ['briefings:submit', 'briefings:read-own', 'offline_access']);
+});

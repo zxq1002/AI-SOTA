@@ -75,6 +75,7 @@ export function createResourceOAuth(
     consentExtras,
     identityExtras,
     listGrants,
+    clientDisabledHook, // 共享客户端被停用（如撤销回调信任）时扇出到其余资源实例
   } = {},
 ) {
   const ALL_SCOPES = [...businessScopes, 'offline_access'];
@@ -210,9 +211,12 @@ export function createResourceOAuth(
       const next = { revision: current.revision + 1, uris: values };
       db.setMeta(TRUSTED_REDIRECTS_KEY, JSON.stringify(next));
       // 撤销信任同时停用相关客户端，避免已有授权绕过新规则。
+      // 共享客户端注册表：本实例只吊销自己的授权，其余资源实例经 clientDisabledHook 扇出。
       for (const row of db.all('SELECT client_id,redirect_uris FROM briefing_oauth_clients')) {
-        if (JSON.parse(row.redirect_uris).some((uri) => removed.includes(uri)))
+        if (JSON.parse(row.redirect_uris).some((uri) => removed.includes(uri))) {
           setClientEnabled(row.client_id, false, actor);
+          clientDisabledHook?.(row.client_id, actor);
+        }
       }
       audit('callbacks.update', '', { count: values.length, removed: removed.length }, actor);
       return next;

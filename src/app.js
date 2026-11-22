@@ -164,7 +164,9 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   const mailer = mailerOverride !== undefined ? mailerOverride : createMailer(config);
   const pusher = pusherOverride !== undefined ? pusherOverride : createPushNotifier(config);
   const briefings = createBriefingStore(db, { store, publicUrl: config.publicUrl, draftTtlDays: config.draftTtlDays });
-  const briefingOAuth = createBriefingOAuth(db, { briefings, store, publicUrl: config.publicUrl, notify: async (notice) => {
+  // 晚绑定：撤销受信回调停用共享客户端时，扇出吊销报告侧授权（reportOAuth 在下方创建）
+  let reportOAuthRef = null;
+  const briefingOAuth = createBriefingOAuth(db, { briefings, store, publicUrl: config.publicUrl, clientDisabledHook: (id, actor) => reportOAuthRef?.setClientEnabled(id, false, actor), notify: async (notice) => {
     const settings = readNotifySettings(db, config);
     const labels = { replay: '简报连接因令牌重放已吊销', expires_7_days: '简报连接将在七天内到期', expires_1_day: '简报连接将在一天内到期' };
     const title = labels[notice.type] || '简报连接需要处理';
@@ -178,7 +180,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (results.some((result) => result.status === 'rejected')) app.log.warn({ code: 'BRIEFING_NOTICE_FAILED', grantId: notice.grantId }, '简报连接通知发送失败');
     return results.some((result) => result.status === 'fulfilled');
   } });
-  // 报告发布 OAuth（/mcp/reports）：与简报共享客户端注册表与回调信任；授权/令牌/授权码独立存储
+  // 报告发布 OAuth（/mcp/reports）：与简报共享客户端注册表与回调信任；授权/令牌/授权码独立存储。
+  // 创建完成后绑定到简报实例的停用扇出钩子（撤销回调信任 → 停用客户端 → 双侧授权吊销）
   const reportOAuth = createReportOAuth(db, { store, publicUrl: config.publicUrl, notify: async (notice) => {
     const settings = readNotifySettings(db, config);
     const labels = { replay: '报告发布连接因令牌重放已吊销', expires_7_days: '报告发布连接将在七天内到期', expires_1_day: '报告发布连接将在一天内到期' };
@@ -193,6 +196,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (results.some((result) => result.status === 'rejected')) app.log.warn({ code: 'REPORT_OAUTH_NOTICE_FAILED', grantId: notice.grantId }, '报告发布连接通知发送失败');
     return results.some((result) => result.status === 'fulfilled');
   } });
+  reportOAuthRef = reportOAuth;
   const discussionModels = createDiscussionModels(db, { audit: store.audit });
   const topics = createTopicStore(db, { audit: store.audit, discussionModels });
   const subscriptions = createSubscriptionStore(db, { audit: store.audit });

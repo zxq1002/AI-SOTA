@@ -105,9 +105,16 @@ export function registerBriefingOAuth(app, { oauth, reportOauth, config = {} } =
     // 报告资源的受保护资源元数据：scopes 与简报资源互不混用（RFC 8707 严格隔离）
     if (reportOauth?.enabled)
       machine.get('/.well-known/oauth-protected-resource/mcp/reports', { config: MACHINE_CONFIG, preHandler: metadataLimit }, () => reportOauth.protectedResourceMetadata());
-    // 授权服务器元数据描述共享端点，保持简报实例的历史输出不变（报告客户端的 scopes 经
-    // 各自受保护资源元数据发现，符合 RFC 8707 的按资源发现模式）
-    machine.get('/.well-known/oauth-authorization-server', { config: MACHINE_CONFIG, preHandler: metadataLimit }, () => oauth.authorizationMetadata());
+    // 授权服务器元数据描述共享端点；报告资源启用时 scopes_supported 取两资源并集，
+    // 避免严格按 RFC 8414 交叉校验的客户端拒绝 reports:*（各资源的 PRM 仍严格隔离）。
+    // 仅简报资源时输出与历史完全一致。
+    const authorizationServerMetadata = () => {
+      const metadata = oauth.authorizationMetadata();
+      if (reportOauth?.enabled)
+        metadata.scopes_supported = [...new Set([...metadata.scopes_supported, ...reportOauth.protectedResourceMetadata().scopes_supported])];
+      return metadata;
+    };
+    machine.get('/.well-known/oauth-authorization-server', { config: MACHINE_CONFIG, preHandler: metadataLimit }, () => authorizationServerMetadata());
     machine.post('/oauth/register', { bodyLimit: 32768, config: MACHINE_CONFIG }, (req, reply) => {
       if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) return malformedReply(req, reply, { error: 'invalid_request', error_description: 'Registration requires application/json' }, 415);
       return reply.code(201).send(oauth.register(req.body, { ip: req.ip }));
@@ -119,7 +126,12 @@ export function registerBriefingOAuth(app, { oauth, reportOauth, config = {} } =
     for (const endpoint of ['token', 'revoke']) {
       machine.post(`/oauth/${endpoint}`, { bodyLimit: 32768, config: MACHINE_CONFIG }, (req, reply) => {
         if (!/^application\/x-www-form-urlencoded(?:;|$)/i.test(req.headers['content-type'] || '')) return malformedReply(req, reply, { error: 'invalid_request', error_description: 'Token requests require form-urlencoded data' }, 415);
-        const value = instanceFor(req.body?.resource, oauth, reportOauth)[endpoint](req.body, { ip: req.ip, authorization: req.headers.authorization });
+        // RFC 7009 吊销请求通常不带 resource：按令牌前缀路由到所属资源实例（rsa_/rsr_ → 报告），
+        // 前缀不属于任何已启用实例时按简报实例处理（未匹配令牌按规范返回 200，不泄露存在性）
+        const target = endpoint === 'token' || req.body?.resource !== undefined
+          ? instanceFor(req.body?.resource, oauth, reportOauth)
+          : (reportOauth?.enabled && typeof req.body?.token === 'string' && /^(rsa_|rsr_)/.test(req.body.token) ? reportOauth : oauth);
+        const value = target[endpoint](req.body, { ip: req.ip, authorization: req.headers.authorization });
         return endpoint === 'revoke' ? reply.code(200).send('') : value;
       });
     }
