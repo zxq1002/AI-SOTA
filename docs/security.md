@@ -1,6 +1,6 @@
 # 安全与敏感信息
 
-> 版本 v1.40.2 · 更新日期 2026-11-22 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.41.0 · 更新日期 2026-11-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 面向互联网的安全设计、报告内容的敏感信息检测与脱敏，以及代码仓库的去敏约束。讨论执行器的隔离与边界见[议题申请与讨论执行器 §6](discussion-worker.md#6-安全边界)。
 

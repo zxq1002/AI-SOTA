@@ -50,6 +50,7 @@ async function maintenance() {
     // Briefing TTL and OAuth codes/windows use their own lifecycle, not report drafts.
     app.briefings.purgeExpiredCandidates();
     await app.briefingOAuth.maintain();
+    if (app.reportOAuth) await app.reportOAuth.maintain();
     if (config.dbPath !== ':memory:') {
       const file = store.backupIfDue(config.backupDir);
       if (file) app.log.info(`已备份：${file}`);

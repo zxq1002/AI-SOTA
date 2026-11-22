@@ -2,12 +2,17 @@ import { BriefingOAuthError } from '../services/briefing-oauth.js';
 import { html } from '../lib/html.js';
 import { adminLayout } from '../views/admin.js';
 import { briefingOAuthConnectionsBody, briefingOAuthConsentBody } from '../views/briefing-oauth.js';
+import { reportOAuthConnectionsBody, reportOAuthConsentBody } from '../views/report-oauth.js';
 import { createThrottle, clientKey } from '../lib/auth.js';
 
 const MACHINE_CONFIG = { briefingMachine: true, briefingOAuth: true };
 const CONSENT_CONFIG = { briefingOAuthConsent: true };
 const array = (value) => value === undefined ? [] : Array.isArray(value) ? value : [value];
 const errorJson = (error) => ({ error: error.error || 'server_error', error_description: error instanceof BriefingOAuthError ? error.message : 'OAuth request could not be processed' });
+// 共享 /oauth/* 端点按 RFC 8707 resource 参数分发到资源实例；未匹配的资源交给简报实例的
+// target() 拒绝（invalid_target），与历史行为一致。/oauth/register 面向共享客户端注册表，不区分资源。
+const instanceFor = (resource, oauth, reportOauth) =>
+  reportOauth?.enabled && resource === reportOauth.resource ? reportOauth : oauth;
 
 // 诊断日志只按白名单记录请求形状；密钥、授权码、令牌、state 与 PKCE 参数一律不记录。
 const DIAGNOSTIC_FIELDS = ['client_id', 'client_name', 'redirect_uri', 'redirect_uris', 'response_type', 'response_types',
@@ -35,7 +40,7 @@ function diagnosticFields(req) {
 }
 
 // OAuth 机器入口独立于报告 API 与后台认证插件。
-export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
+export function registerBriefingOAuth(app, { oauth, reportOauth, config = {} } = {}) {
   if (!oauth?.enabled) return;
   app.register(async (machine) => {
     // 解析、媒体类型与认证方法错误发生在服务校验之前。
@@ -97,19 +102,24 @@ export function registerBriefingOAuth(app, { oauth, config = {} } = {}) {
       return reply.code(status).send(errorJson(error));
     });
     machine.get('/.well-known/oauth-protected-resource/mcp/briefings', { config: MACHINE_CONFIG, preHandler: metadataLimit }, () => oauth.protectedResourceMetadata());
+    // 报告资源的受保护资源元数据：scopes 与简报资源互不混用（RFC 8707 严格隔离）
+    if (reportOauth?.enabled)
+      machine.get('/.well-known/oauth-protected-resource/mcp/reports', { config: MACHINE_CONFIG, preHandler: metadataLimit }, () => reportOauth.protectedResourceMetadata());
+    // 授权服务器元数据描述共享端点，保持简报实例的历史输出不变（报告客户端的 scopes 经
+    // 各自受保护资源元数据发现，符合 RFC 8707 的按资源发现模式）
     machine.get('/.well-known/oauth-authorization-server', { config: MACHINE_CONFIG, preHandler: metadataLimit }, () => oauth.authorizationMetadata());
     machine.post('/oauth/register', { bodyLimit: 32768, config: MACHINE_CONFIG }, (req, reply) => {
       if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) return malformedReply(req, reply, { error: 'invalid_request', error_description: 'Registration requires application/json' }, 415);
       return reply.code(201).send(oauth.register(req.body, { ip: req.ip }));
     });
     machine.get('/oauth/authorize', { config: MACHINE_CONFIG }, (req, reply) => {
-      const result = oauth.authorize(req.query, { ip: req.ip, queryBytes: Buffer.byteLength(req.url.split('?')[1] || '') });
+      const result = instanceFor(req.query?.resource, oauth, reportOauth).authorize(req.query, { ip: req.ip, queryBytes: Buffer.byteLength(req.url.split('?')[1] || '') });
       return reply.code(303).redirect(result.consentPath);
     });
     for (const endpoint of ['token', 'revoke']) {
       machine.post(`/oauth/${endpoint}`, { bodyLimit: 32768, config: MACHINE_CONFIG }, (req, reply) => {
         if (!/^application\/x-www-form-urlencoded(?:;|$)/i.test(req.headers['content-type'] || '')) return malformedReply(req, reply, { error: 'invalid_request', error_description: 'Token requests require form-urlencoded data' }, 415);
-        const value = oauth[endpoint](req.body, { ip: req.ip, authorization: req.headers.authorization });
+        const value = instanceFor(req.body?.resource, oauth, reportOauth)[endpoint](req.body, { ip: req.ip, authorization: req.headers.authorization });
         return endpoint === 'revoke' ? reply.code(200).send('') : value;
       });
     }
@@ -162,10 +172,12 @@ export function validateCallbackLines(rawText) {
 
 // 必须注册在已有的后台认证和 CSRF 插件内。
 export function registerBriefingOAuthAdmin(admin, {
-  oauth, briefings, ctx = () => ({}), sendHtml = (reply, value, status = 200) => reply.code(status).type('text/html; charset=utf-8').send(String(value)),
+  oauth, reportOauth, briefings, ctx = () => ({}), sendHtml = (reply, value, status = 200) => reply.code(status).type('text/html; charset=utf-8').send(String(value)),
   totpSecret = () => '', checkTotp = () => false,
 } = {}) {
   if (!oauth) return;
+  // 客户端注册表共享：停用/删除/恢复须同时作用于两个资源实例的授权，避免只吊销一侧
+  const eachInstance = (fn) => { const out = []; out.push(fn(oauth)); if (reportOauth) out.push(fn(reportOauth)); return out; };
   // 后台 OAuth 页面不向其他站点发送 Referer，同时保留表单提交的真实 Origin。
   const headers = (reply) => reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'same-origin');
   const page = (req, reply, title, body, status = 200) => {
@@ -242,7 +254,7 @@ export function registerBriefingOAuthAdmin(admin, {
   admin.post('/admin/oauth/registration', (req, reply) => {
     if (req.body.action === 'open') oauth.openRegistration(req.admin.user);
     else if (req.body.action === 'close') oauth.closeRegistration(req.admin.user);
-    else if (req.body.action === 'cleanup') oauth.cleanUnregistered(req.admin.user);
+    else if (req.body.action === 'cleanup') eachInstance((o) => o.cleanUnregistered(req.admin.user));
     else throw new BriefingOAuthError('invalid_request', 'Invalid registration action');
     headers(reply);
     return reply.code(303).redirect('/admin/oauth');
@@ -256,10 +268,51 @@ export function registerBriefingOAuthAdmin(admin, {
     admin.post(`/admin/oauth/clients/:id/${action}`, (req, reply) => {
       if (action === 'delete') {
         if (req.body.confirm !== 'delete') throw new BriefingOAuthError('invalid_request', 'Explicit deletion confirmation is required');
-        oauth.deleteClient(req.params.id, req.admin.user);
-      } else oauth.setClientEnabled(req.params.id, action === 'enable', req.admin.user);
+        eachInstance((o) => o.deleteClient(req.params.id, req.admin.user));
+      } else eachInstance((o) => o.setClientEnabled(req.params.id, action === 'enable', req.admin.user));
       headers(reply);
       return reply.code(303).redirect('/admin/oauth');
     });
   }
+  // ============ 报告发布资源（/mcp/reports）的授权管理 ============
+  if (!reportOauth) return;
+  const reportPage = (req, reply, title, body, status = 200) => {
+    headers(reply);
+    return sendHtml(reply, adminLayout({ ...ctx(req, reply), title, nav: 'reports', csrf: req.admin.csrf,
+      body: html`<div class="page-head"><div><h1>${title}</h1><p>管理报告发布 MCP 客户端的授权。</p></div><a class="btn" href="/admin/oauth">返回 OAuth 管理</a></div><div class="oauth-admin">${body}</div>` }), status);
+  };
+  function reportConsentPage(req, reply, item, message = '', status = 200) {
+    return reportPage(req, reply, 'MCP 报告发布授权确认', reportOAuthConsentBody({
+      item, message, totpEnabled: Boolean(totpSecret()), csrf: req.admin.csrf,
+    }), status);
+  }
+  admin.get('/admin/report-oauth/consent/:id', { config: CONSENT_CONFIG }, (req, reply) => {
+    try { return reportConsentPage(req, reply, reportOauth.requestForSession(req.params.id, req.admin.sid)); }
+    catch (error) { return reportPage(req, reply, '授权请求无效', html`<section class="panel"><p class="flash error" role="alert">${error instanceof BriefingOAuthError ? error.message : '授权请求无法处理'}</p></section>`, error.status || 500); }
+  });
+  admin.post('/admin/report-oauth/consent/:id', { bodyLimit: 16384, config: CONSENT_CONFIG }, (req, reply) => {
+    headers(reply);
+    let item;
+    try {
+      item = reportOauth.requestForSession(req.params.id, req.admin.sid);
+      const approve = req.body?.decision === 'approve';
+      if (!approve && req.body?.decision !== 'deny') throw new BriefingOAuthError('invalid_request', '请选择批准或拒绝');
+      if (approve && !totpSecret()) throw new BriefingOAuthError('access_denied', '请先在后台安全设置中配置TOTP两步验证，再批准授权。', 403);
+      if (approve && !checkTotp(req.body.code)) throw new BriefingOAuthError('access_denied', '验证码无效或已使用，请等待下一验证码。', 403);
+      const result = reportOauth.consent(req.params.id, { sessionId: req.admin.sid, approve, scopes: array(req.body.scopes), offlineAccess: req.body.offline_access === '1', totpVerified: approve, actor: req.admin.user });
+      return reply.code(303).redirect(result.redirect);
+    } catch (error) {
+      const message = error instanceof BriefingOAuthError ? error.message : '授权请求无法处理';
+      return item ? reportConsentPage(req, reply, item, message, error.status || 500) : reportPage(req, reply, '授权请求无效', html`<section class="panel"><p class="flash error" role="alert">${message}</p></section>`, error.status || 500);
+    }
+  });
+  const reportConnections = (req, reply, message = '', status = 200) => reportPage(req, reply, '报告发布 OAuth 授权', reportOAuthConnectionsBody({
+    enabled: reportOauth.enabled, resource: reportOauth.resource, state: reportOauth.listConnections(), csrf: req.admin.csrf, message,
+  }), status);
+  admin.get('/admin/report-oauth', (req, reply) => reportConnections(req, reply));
+  admin.post('/admin/report-oauth/grants/:id/revoke', (req, reply) => {
+    reportOauth.revokeGrant(req.params.id, req.admin.user);
+    headers(reply);
+    return reply.code(303).redirect('/admin/report-oauth');
+  });
 }
