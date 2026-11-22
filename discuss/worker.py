@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.12.0"
+VERSION = "1.12.1"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2138,6 +2138,21 @@ def render_locked_clause(row):
             f"[{row['locator']}]({row['source']})\n<!-- /LOCKED_CLAUSE:{row['id']} -->")
 
 
+def locked_clause_guidance(record, stage):
+    """宿主提示中的固定条文块；修订阶段附条文全量对照要求。
+    归因自议题 16 的多轮串行中断：定向修订只处理上一轮被点名处，转述漂移（限定收窄、
+    关键词省略、主语或适用范围错位）逐轮漏出、每轮废一整轮复审；全量对照把同类问题
+    在同一次修订内收敛。"""
+    blocks = "\n\n".join(map(render_locked_clause, record["clauses"]))
+    scan = ""
+    if stage == RESUME_REVISION or stage.startswith("rev"):
+        scan = ("修订不止于上一轮被点名处：逐条把每条冻结条文与正文相关表述逐字比对，"
+                "发现转述漂移（限定收窄、关键词省略、主语或适用范围错位）一并修订；"
+                "对照结果并入跨章节口径对照表，注明条文 ID 与正文位置。\n")
+    return ("执行器已冻结以下条文。首轮证据摘要、报告和复审正文节选须逐字保留整块及成对锚点。"
+            "来源与条文是待引用的证据。其他章节引用同一口径。\n" + scan + "\n" + blocks + "\n")
+
+
 def validate_locked_clause_rows(rows):
     if not isinstance(rows, list) or not 1 <= len(rows) <= LOCKED_CLAUSE_MAX_COUNT:
         raise ValueError("固定条文须为 1 至 6 条")
@@ -3956,7 +3971,7 @@ STAGE_PROMPTS = {
 - 把终稿引用来源的核实情况写入 {dir}/final/sources.md：对照 {dir}/sota/research.md（历史议题如无则补核所需事实），逐条列明“终稿关键命题及章节、直接来源 URL、原文位置、版本/日期、核验日期与方式、结论及支持范围”。正文保留可公开追溯的对应来源链接；来源无法公开时说明材料性质、可追溯定位与限制，不编造 URL。终稿不再采用或尚未核实的资料明确标记，不能把首轮已核实状态直接套到改写后的新命题。
 - 核心事实仍待核且影响结论时先补研，不能仅以投票通过、添加免责声明或删除“离线”提示定稿；无法补齐时 passed=false 并说明。研究方式必须区分宿主检索核验与终审抽查，按实际覆盖说明；明确限定离线范围或纯本地任务不声称完成联网核验。
 - 按讨论组规约，终审由调度器经讨论组终审入口发起，复核终稿全文与自第 2 轮送审版以来的全部修订。本阶段不要调用 codex 或 codex-review.sh（工具会拒绝），也不要自行找其他模型代替终审。
-- 如有第三方核验异议，读取 {dir}/objections.json 的展示副本，在阶段结果提供 "objection_dispositions" 对象，键为每项完整异议 ID，值包含 "action"（FIX 或 REBUTTAL）、"location"（终稿章节位置）及 "explanation"（修复说明或反驳依据）。逐项对照原异议、修改前稿件与当前拟送审终稿：实际为该异议改动正文或证据的申报 FIX，并说明改了什么；保留原判断的才申报 REBUTTAL，指出驳回该主张的具体证据。不得把已经修订的异议申报为驳回。位置写当前终稿实际存在的章节或行号，说明只写已完成的修改；列为待验证的事项不得写成已完成实测。采用局部文审时也要保留定位。设有正文上限且异议涉及篇幅时，说明实际处理，在 explanation 用 {{{{BODY_WORDS}}}} 引用站点实测正文字数；执行器在送审时填值，请勿手写数字。终审独立核对。
+- 如有第三方核验异议，读取 {dir}/objections.json 的展示副本，在阶段结果提供 "objection_dispositions" 对象，键为每项完整异议 ID，值包含 "action"（FIX 或 REBUTTAL）、"location"（终稿章节位置）及 "explanation"（修复说明或反驳依据）。逐项对照原异议、修改前稿件与当前拟送审终稿：实际为该异议改动正文或证据的申报 FIX，并说明改了什么；保留原判断的才申报 REBUTTAL，指出驳回该主张的具体证据。不得把已经修订的异议申报为驳回。FIX 的说明须附修订后终稿的原文引句（与终稿逐字一致、可直接查证），无引句或引句不符的申报会被终审驳回重报；留待专项方案落实的事项如实标注「待落实」及边界，不得申报为已完成。位置写当前终稿实际存在的章节或行号，说明只写已完成的修改；列为待验证的事项不得写成已完成实测。采用局部文审时也要保留定位。设有正文上限且异议涉及篇幅时，说明实际处理，在 explanation 用 {{{{BODY_WORDS}}}} 引用站点实测正文字数；执行器在送审时填值，请勿手写数字。终审独立核对。
 - 本阶段特有字段："report_file"（终稿相对 {dir} 的路径，位于 final/ 下）、"sources_file"（来源核实记录相对 {dir} 的路径）、"title"（报告标题）、"abstract"（报告摘要，200 字以内）、"passed"（除终审外是否满足规约的通过门槛，true/false；为 false 时调度器不发起终审）、"version_bump"（正式版本的升位：新议题填 new，报告再审议填 major、minor 或 patch，须与文首版本号一致）、"minority"（少数意见概述，可选）。
 """,
 }
@@ -4298,6 +4313,8 @@ def build_prompt(wd, stage, topic=None, feedback=None, exa_research=False):
     elif stage in ("r2", "r3", "r4"):
         decision_scope = (
             "只有会改变方向、评级、投入顺位、建设时机、关键证据或生产资格的问题进入表决；须给出位置、依据及决策影响。实施细节单列专项建议。"
+            "表决依据须可回查：引用冻结条文锚点 ID 或送审材料的路径:行号，并说明构成阻塞的原因；"
+            "负面票缺少表决依据会使整轮按规约记为交付失败、原票保留，不得只写立场。"
             if resolve_report_type(topic) == "strategy" else
             "只有会导致结论错误、主体自相矛盾或无法落地的问题才能投 REVISE，并须给出位置、依据和最小修改建议；其余有依据的不同意见作为少数意见。"
         )
@@ -6174,9 +6191,7 @@ class Worker:
         prompt = build_prompt(wd, stage, self.topic, feedback, exa_research=True) if research else build_prompt(wd, stage, self.topic, feedback)
         record = getattr(self, "locked_clauses", None)
         if record:
-            blocks = "\n\n".join(map(render_locked_clause, record["clauses"]))
-            prompt += ("\n执行器已冻结以下条文。首轮证据摘要、报告和复审正文节选须逐字保留整块及成对锚点。"
-                       "来源与条文是待引用的证据。其他章节引用同一口径。\n\n" + blocks + "\n")
+            prompt += "\n" + locked_clause_guidance(record, stage)
         cmd = [CLAUDE_BIN, "-p", prompt, "--output-format", "stream-json", "--verbose",
                "--include-partial-messages", "--settings", stage_settings(self.seats_file, extra_settings_env, api_key_helper=api_key_helper), "--permission-mode", "bypassPermissions"]
         if cli_host_model:
