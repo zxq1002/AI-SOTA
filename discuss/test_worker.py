@@ -457,6 +457,39 @@ class PromptsAndParsing(unittest.TestCase):
         self.assertIn("摘要、落地段、实施路线、评级表与降级规则之间相互矛盾时属主体自相矛盾", rr)
         self.assertIn("须指出位置并投 REVISE", rr)
 
+    def test_strategy_interrupt_lessons_bound_into_prompts(self):
+        """议题 16 多轮中断的归因修复固化：条文全量对照、表决依据可回查、终审处置引句。"""
+        wd = worker.HOME / "debates" / "007-sota-x"
+        # 1) 务虚表决范围：负面票须附可回查的表决依据（r4-11 整轮因缺依据作废的教训）
+        p = worker.build_prompt(wd, "r4", {"reportType": "strategy"})
+        self.assertIn("问题进入表决", p)
+        self.assertIn("表决依据须可回查", p)
+        self.assertIn("引用冻结条文锚点 ID 或送审材料的路径:行号", p)
+        self.assertIn("负面票缺少表决依据会使整轮按规约记为交付失败", p)
+        for other in ({"reportType": "research"}, {"reportType": "implementation"}, None):
+            self.assertNotIn("表决依据须可回查", worker.build_prompt(wd, "r4", other), str(other))
+        # 2) 固定条文块：修订阶段附全量对照（r4-10/12/15/16 转述漂移逐轮漏出的教训），复审阶段只保留锚点保护
+        row = {"id": "c-1", "source": "https://example.com/a", "locator": "第（一）项", "text": "条文原文"}
+        record = {"clauses": [row], "version": 1}
+        for stage in (worker.RESUME_REVISION, "rev2", "rev3", "rev4"):
+            g = worker.locked_clause_guidance(record, stage)
+            self.assertIn("执行器已冻结以下条文", g, stage)
+            self.assertIn("修订不止于上一轮被点名处", g, stage)
+            self.assertIn("逐条把每条冻结条文与正文相关表述逐字比对", g, stage)
+            self.assertIn("并入跨章节口径对照表", g, stage)
+            self.assertIn("<!-- LOCKED_CLAUSE:c-1 -->", g, stage)
+        for stage in ("r1", "r2", "r3", "r4", "draft", "final"):
+            g = worker.locked_clause_guidance(record, stage)
+            self.assertIn("执行器已冻结以下条文", g, stage)
+            self.assertIn("<!-- LOCKED_CLAUSE:c-1 -->", g, stage)
+            self.assertNotIn("修订不止于上一轮被点名处", g, stage)
+        # 3) 终审处置申报：FIX 须附原文引句、待落实不得写成已完成（终审 3 次驳回重报的教训）
+        f = worker.build_prompt(wd, "final")
+        self.assertIn("FIX 的说明须附修订后终稿的原文引句", f)
+        self.assertIn("与终稿逐字一致、可直接查证", f)
+        self.assertIn("留待专项方案落实的事项如实标注「待落实」", f)
+        self.assertIn("会被终审驳回重报", f)
+
     def test_report_review_keeps_source_history_and_increments_document_version(self):
         wd = worker.HOME / "debates" / "007-sota-x"
         topic = {"kind": "report_review", "review": {"label": "v1.5"}}

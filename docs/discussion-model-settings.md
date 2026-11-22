@@ -1,6 +1,6 @@
 # 讨论组模型设置
 
-> 版本 v1.40.1 · 更新日期 2026-11-22 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.40.2 · 更新日期 2026-11-22 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本功能按模型配置方案 v1.2 及七角色解耦方案（Protocol v2）实施。入口：后台「设置 → 讨论组模型」。支持阶段宿主（`host`）、五个 Council 席位（主主持、质疑、顾问、核验、第二主持）与独立 Codex 终审（`final-review`）独立配置执行器（`claude`、`codex`、`agy`、`opencode`）、模型 ID 与思考强度，并支持已登记的 Claude 兼容路由（默认路由定义见 `discuss/claude-routes.default.json`，服务器权威路由表 `/etc/ai-sota-routes.json` 权限 `0644`、长期密钥 `/etc/ai-sota-routes.secrets.json` 权限 `0600`）。persona、职责和通过门槛固定。
 
