@@ -223,6 +223,7 @@ export function countWords(md) {
 
 // 标签建议：标题命中权重高，正文按出现次数计分；上传时报告未带标签才使用，后台可修改
 export const TAG_DICT = [
+  ['人工智能', /人工智能|\bAI\b/gi],
   ['智能体', /智能体|AI Agent/g],
   ['大模型', /大模型|\bLLM\b/g],
   ['可观测性', /可观测|OpenTelemetry|\bOTel\b|链路追踪|\bTrace\b/g],

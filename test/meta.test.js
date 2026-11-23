@@ -46,6 +46,7 @@ test('slug 与字数', () => {
 
 test('标签建议：标题命中优先，正文需达到一定频次', () => {
   assert.deepEqual(suggestTags('GitOps 实践总结', '正文'), ['GitOps']);
+  assert.deepEqual(suggestTags('AI 与工作', '正文'), ['人工智能']);
   assert.deepEqual(suggestTags('无关标题', 'Kubernetes '.repeat(5)), [], '正文频次不足不建议');
   assert.ok(suggestTags('某报告', 'Kubernetes '.repeat(20)).includes('Kubernetes'));
 });
