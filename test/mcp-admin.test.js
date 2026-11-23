@@ -12,10 +12,11 @@ const form = { 'content-type': 'application/x-www-form-urlencoded' };
 
 async function setup(t) {
   const db = openDb(':memory:');
-  const app = buildApp({ db, config: {
+  const config = {
     siteTitle: '测试站点', publicUrl: 'https://reports.test', adminUser: 'admin', adminPassword: 'mcp-pass', trustProxy: true,
     sessionSecret: 'test-secret', secureCookies: false, maxUploadMB: 5, localConfigPath: '/nonexistent/mcp-config.json',
-  } });
+  };
+  const app = buildApp({ db, config });
   await app.ready();
   t.after(async () => { await app.close(); db.close(); });
   const login = await app.inject({ method: 'POST', url: '/admin/login', headers: form, payload: 'username=admin&password=mcp-pass' });
@@ -58,7 +59,7 @@ async function setup(t) {
     grant_type: 'authorization_code', client_id: client.client_id, resource: app.reportOAuth.resource,
     redirect_uri: redirectUri, code: new URL(approved.redirect).searchParams.get('code'), code_verifier: verifier,
   });
-  return { app, db, feed, cookies, csrf, get, post, register, authorizeReport, authorizeBriefing, exchangeReport, exchangeBriefing };
+  return { app, db, config, feed, cookies, csrf, get, post, register, authorizeReport, authorizeBriefing, exchangeReport, exchangeBriefing };
 }
 
 test('MCP 总览与共享客户端：报告/简报授权计数、待兑换、最近令牌分开显示', async (t) => {
@@ -97,6 +98,7 @@ test('MCP 总览与共享客户端：报告/简报授权计数、待兑换、最
   assert.match(filtered, /正在筛选客户端/);
   assert.match(filtered, /清除筛选/);
   assert.match(filtered, /待兑换：授权码/);
+  assert.match(filtered, /href="\/admin\/mcp\/clients#client-/);
 });
 
 test('报告授权兑换后最近令牌更新，待兑换归零；服务卡不展示可调用结论', async (t) => {
@@ -211,4 +213,75 @@ test('共享删除清理两侧授权与客户端行', async (t) => {
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants WHERE client_id=:id', { id: client.client_id }).n, 0);
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM report_oauth_grants WHERE client_id=:id', { id: client.client_id }).n, 0);
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM briefing_oauth_clients WHERE client_id=:id', { id: client.client_id }).n, 0);
+});
+
+test('授权页客户端筛选区分缺省、合法单值、未知与非法/重复参数', async (t) => {
+  const s = await setup(t);
+  const first = s.register(s.app.reportOAuth);
+  const second = s.register(s.app.reportOAuth);
+  s.authorizeReport(first);
+  s.authorizeReport(second);
+  s.authorizeBriefing(first);
+  s.authorizeBriefing(second);
+  const grants = s.app.reportOAuth.listConnections().grants;
+  assert.equal(grants.length, 2);
+  const briefingGrants = s.app.briefingOAuth.listConnections().grants;
+  const firstBriefGrant = briefingGrants.find((g) => g.client_id === first.client_id);
+  const firstGrant = grants.find((g) => g.client_id === first.client_id);
+  const secondGrant = grants.find((g) => g.client_id === second.client_id);
+
+  const all = (await s.get('/admin/mcp/reports/authorizations')).body;
+  assert.ok(all.includes(firstGrant.grant_id) && all.includes(secondGrant.grant_id));
+
+  const one = (await s.get(`/admin/mcp/reports/authorizations?client=${encodeURIComponent(first.client_id)}`)).body;
+  assert.ok(one.includes(firstGrant.grant_id) && !one.includes(secondGrant.grant_id));
+
+  const star = (await s.get('/admin/mcp/reports/authorizations?client=%2A')).body;
+  assert.match(star, /筛选参数无效，已显示空结果/);
+  assert.ok(!star.includes(firstGrant.grant_id) && !star.includes(secondGrant.grant_id));
+
+  const repeated = (await s.get(`/admin/mcp/reports/authorizations?client=${encodeURIComponent(first.client_id)}&client=${encodeURIComponent(second.client_id)}`)).body;
+  assert.match(repeated, /筛选参数无效，已显示空结果/);
+  assert.ok(!repeated.includes(firstGrant.grant_id));
+
+  const unknown = (await s.get('/admin/mcp/reports/authorizations?client=not-a-client')).body;
+  assert.match(unknown, /该客户端暂无授权记录/);
+  assert.ok(!unknown.includes(firstGrant.grant_id));
+
+  const briefStar = (await s.get('/admin/mcp/briefings/authorizations?client=%2A')).body;
+  assert.match(briefStar, /筛选参数无效，已显示空结果/);
+  assert.ok(!briefStar.includes(firstBriefGrant.grant_id));
+  const briefOne = (await s.get(`/admin/mcp/briefings/authorizations?client=${encodeURIComponent(first.client_id)}`)).body;
+  assert.ok(briefOne.includes(firstBriefGrant.grant_id));
+
+  const revoked = await s.post(`/admin/mcp/reports/authorizations/${encodeURIComponent(firstGrant.grant_id)}/revoke`, { client: first.client_id });
+  assert.equal(revoked.statusCode, 303);
+  assert.match(revoked.headers.location, new RegExp(`\\?client=${encodeURIComponent(first.client_id)}$`));
+});
+
+test('OAuth 配置未启用时仍展示已保存的报告授权与共享计数', async (t) => {
+  const s = await setup(t);
+  const client = s.register(s.app.reportOAuth);
+  s.authorizeReport(client);
+  const grantId = s.app.reportOAuth.listConnections().grants[0].grant_id;
+  const app2 = buildApp({ db: s.db, config: { ...s.config, publicUrl: '' } });
+  await app2.ready();
+  t.after(() => app2.close());
+  const login = await app2.inject({ method: 'POST', url: '/admin/login', headers: form, payload: 'username=admin&password=mcp-pass' });
+  const cookies = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
+  const clients = (await app2.inject({ url: '/admin/mcp/clients', cookies })).body;
+  assert.match(clients, /报告授权<\/dt><dd>现存 1 · 待兑换 1/);
+  const auth = (await app2.inject({ url: '/admin/mcp/reports/authorizations', cookies })).body;
+  assert.ok(auth.includes(grantId));
+  assert.match(auth, /OAuth 连接暂不可用/);
+  const overview = (await app2.inject({ url: '/admin/mcp', cookies })).body;
+  assert.match(overview, /报告发布 MCP/);
+  assert.match(overview, /未配置/);
+});
+
+test('MCP 总览的来源数使用来源而非系列数', async (t) => {
+  const s = await setup(t);
+  s.app.briefings.createFeed({ channel_key: 'muse', name: '科技日报', transports: ['mcp'] }, 'admin');
+  assert.match((await s.get('/admin/mcp')).body, /4 个来源/);
+  assert.match((await s.get('/admin/mcp/briefings')).body, /来源<\/dt><dd>4 个/);
 });

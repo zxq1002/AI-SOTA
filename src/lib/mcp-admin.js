@@ -1,10 +1,19 @@
 // MCP 后台聚合：共享客户端注册表 + 两个资源的授权/令牌统计。
 // 列表口径只使用“现存授权记录 / 待兑换 / 最近令牌”，不把授权有效期当成“可调用”。
 
-export function sanitizeClientFilter(value) {
-  if (typeof value !== 'string') return '';
+// 查询参数三态：缺省（不过滤）、有效单值（精确过滤）、非法/重复（空结果）。
+// 不能把非法值折叠成空值，否则 ?client=%2A 会意外扩大为全量列表。
+export function parseClientFilter(value) {
+  if (value === undefined) return { provided: false, valid: false, value: '' };
+  if (Array.isArray(value) || typeof value !== 'string') return { provided: true, valid: false, value: '' };
   const v = value.trim();
-  return /^[A-Za-z0-9_-]{1,128}$/.test(v) ? v : '';
+  if (!v || !/^[A-Za-z0-9_-]{1,128}$/.test(v)) return { provided: true, valid: false, value: '' };
+  return { provided: true, valid: true, value: v };
+}
+
+export function sanitizeClientFilter(value) {
+  const parsed = parseClientFilter(value);
+  return parsed.valid ? parsed.value : '';
 }
 
 export function filterGrants(grants, clientId) {

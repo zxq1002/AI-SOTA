@@ -4,7 +4,7 @@ import { adminLayout } from '../views/admin.js';
 import { html } from '../lib/html.js';
 import { BriefingOAuthError } from '../services/briefing-oauth.js';
 import { validateCallbackLines } from './briefing-oauth.js';
-import { filterGrants, mergeMcpClients, sanitizeClientFilter, serviceSummary, clientsForService } from '../lib/mcp-admin.js';
+import { filterGrants, mergeMcpClients, parseClientFilter, sanitizeClientFilter, serviceSummary, clientsForService } from '../lib/mcp-admin.js';
 import {
   mcpTopTabs, serviceTabs, mcpOverviewBody, mcpServiceOverviewBody, reportCategoriesPanel,
   mcpAuthorizationsBody, mcpAccessClientsBody, mcpClientsBody, mcpReportSettingsBody,
@@ -24,7 +24,7 @@ export function registerMcpAdmin(admin, {
   const both = (fn) => tx(() => eachInstance(fn));
   const state = () => {
     const briefing = oauth.listConnections();
-    const report = reportOauth?.enabled ? reportOauth.listConnections() : { clients: [], grants: [] };
+    const report = reportOauth ? reportOauth.listConnections() : { clients: [], grants: [] };
     return { briefing, report, merged: mergeMcpClients(briefing, report) };
   };
   const render = (req, reply, { title, active, service, sub, body, status = 200 }) => {
@@ -43,7 +43,7 @@ export function registerMcpAdmin(admin, {
         briefing: { enabled: Boolean(oauth.enabled), resource: oauth.resource || '未配置', scopes: BRIEFING_SCOPES, summary: serviceSummary(data.briefing, 'briefing') },
         report: { enabled: Boolean(reportOauth?.enabled), resource: reportOauth?.resource || '未配置', scopes: REPORT_SCOPES, summary: serviceSummary(data.report, 'report') },
         autoPublish: store ? store.reportMcpAutoPublish() : true,
-        sourceCount: briefings ? briefings.listFeeds().length : 0,
+        sourceCount: briefings ? briefings.listChannels().length : 0,
         fixedTokens: briefings ? briefings.listTokens() : [],
         clients: data.merged.clients,
       }),
@@ -58,20 +58,23 @@ export function registerMcpAdmin(admin, {
       body: mcpServiceOverviewBody({
         service: 'briefing', enabled: Boolean(oauth.enabled), resource: oauth.resource || '未配置', scopes: BRIEFING_SCOPES,
         summary: serviceSummary(data.briefing, 'briefing'),
-        extra: [['来源', `${briefings ? briefings.listFeeds().length : 0} 个`], ['固定令牌', `${briefings ? briefings.listTokens().length : 0} 个`]],
+        extra: [['来源', `${briefings ? briefings.listChannels().length : 0} 个`], ['固定令牌', `${briefings ? briefings.listTokens().length : 0} 个`]],
       }),
     });
   });
 
   admin.get('/admin/mcp/briefings/authorizations', (req, reply) => {
     const data = state();
-    const client = sanitizeClientFilter(req.query?.client);
+    const filter = parseClientFilter(req.query?.client);
+    const client = filter.valid ? filter.value : '';
     const clientName = data.merged.clients.find((c) => c.client_id === client)?.client_name || '';
+    const grants = filter.provided ? (filter.valid ? filterGrants(data.briefing.grants, client) : []) : data.briefing.grants;
     return render(req, reply, {
       title: '科技资讯简报 MCP · 授权管理', active: 'briefing', service: 'briefing', sub: 'authorizations',
       body: mcpAuthorizationsBody({
         service: 'briefing', enabled: oauth.enabled, resource: oauth.resource,
-        grants: filterGrants(data.briefing.grants, client), clientFilter: client, clientName, csrf: req.admin.csrf,
+        grants, clientFilter: client, clientFilterProvided: filter.provided, clientFilterInvalid: filter.provided && !filter.valid,
+        clientName, csrf: req.admin.csrf,
       }),
     });
   });
@@ -98,13 +101,16 @@ export function registerMcpAdmin(admin, {
 
   admin.get('/admin/mcp/reports/authorizations', (req, reply) => {
     const data = state();
-    const client = sanitizeClientFilter(req.query?.client);
+    const filter = parseClientFilter(req.query?.client);
+    const client = filter.valid ? filter.value : '';
     const clientName = data.merged.clients.find((c) => c.client_id === client)?.client_name || '';
+    const grants = filter.provided ? (filter.valid ? filterGrants(data.report.grants, client) : []) : data.report.grants;
     return render(req, reply, {
       title: '报告发布 MCP · 授权管理', active: 'report', service: 'report', sub: 'authorizations',
       body: mcpAuthorizationsBody({
         service: 'report', enabled: Boolean(reportOauth?.enabled), resource: reportOauth?.resource || '',
-        grants: filterGrants(data.report.grants, client), clientFilter: client, clientName, csrf: req.admin.csrf,
+        grants, clientFilter: client, clientFilterProvided: filter.provided, clientFilterInvalid: filter.provided && !filter.valid,
+        clientName, csrf: req.admin.csrf,
       }),
     });
   });
@@ -203,7 +209,7 @@ export function registerMcpAdmin(admin, {
   });
   admin.post('/admin/mcp/reports/authorizations/:id/revoke', (req, reply) => {
     const client = sanitizeClientFilter(req.body?.client);
-    reportOauth.revokeGrant(req.params.id, actor(req));
+    reportOauth?.revokeGrant(req.params.id, actor(req));
     return reply.code(303).redirect(backTo('/admin/mcp/reports/authorizations', client));
   });
 

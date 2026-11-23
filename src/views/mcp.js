@@ -118,11 +118,11 @@ const grantStatus = (grant) => {
   return `最长有效至 ${at(grant.absolute_expires_at)}`;
 };
 
-export function mcpAuthorizationsBody({ service, enabled, resource, grants, clientFilter, clientName, csrf, message }) {
+export function mcpAuthorizationsBody({ service, enabled, resource, grants, clientFilter, clientFilterProvided = false, clientFilterInvalid = false, clientName, csrf, message }) {
   const base = service === 'briefing' ? '/admin/mcp/briefings' : '/admin/mcp/reports';
   const revoke = service === 'briefing' ? (id) => `/admin/mcp/briefings/authorizations/${encodeURIComponent(id)}/revoke` : (id) => `/admin/mcp/reports/authorizations/${encodeURIComponent(id)}/revoke`;
   const grantItem = (grant) => html`<article class="oauth-connection">
-    <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>客户端</dt><dd>${grant.client_name || ''} · <code>${grant.client_id}</code></dd>
+    <dl class="oauth-facts"><dt>授权 ID</dt><dd><code>${grant.grant_id}</code></dd><dt>客户端</dt><dd><a href="${clientHref(grant.client_id)}">${grant.client_name || ''} · <code>${grant.client_id}</code></a></dd>
       ${service === 'briefing' ? html`<dt>来源 / 系列</dt><dd>${grant.channel_name || grant.channel_key || ''} · ${(grant.feed_names || []).join('、')}</dd>` : ''}
       <dt>允许权限</dt><dd>${grant.scope.split(' ').map((s) => permissionName(service, s)).join('、')}</dd><dt>离线刷新</dt><dd>${grant.offline_access ? '已允许（闲置 30 天、首次授权起最长 90 天）' : '未请求：没有刷新令牌，访问令牌约 1 小时后失效'}</dd><dt>状态</dt><dd>${grantStatus(grant)}</dd></dl>
     ${grant.revoked_at === null && !grant.expired ? html`<form class="form-actions" method="post" action="${revoke(grant.grant_id)}">${csrfField(csrf)}${clientFilter ? html`<input type="hidden" name="client" value="${clientFilter}">` : ''}<button class="btn danger" data-confirm="确认吊销授权">吊销授权</button><span class="hint">保留客户端 ID，方便重新授权。</span></form>` : ''}
@@ -135,7 +135,7 @@ export function mcpAuthorizationsBody({ service, enabled, resource, grants, clie
     <section class="panel"><h2>连接地址</h2><p class="desc">${service === 'briefing' ? '科技资讯简报 MCP 的 OAuth 资源地址。实际权限由管理员批准的来源与系列决定。' : '报告发布 MCP 的 OAuth 资源地址。授权由管理员在确认页批准。'}</p>
       ${enabled ? html`<div class="token-once">${resource}</div>` : html`<p class="flash error" role="alert">尚未配置可信的 HTTPS 站点地址，OAuth 连接暂不可用。</p>`}
     </section>
-    ${clientFilter ? html`<p class="flash">正在筛选客户端：<strong>${clientName || clientFilter}</strong> · <code>${clientFilter}</code> · <a href="${base}/authorizations">清除筛选</a></p>` : ''}
+    ${clientFilterProvided ? (clientFilterInvalid ? html`<p class="flash">筛选参数无效，已显示空结果 · <a href="${base}/authorizations">清除筛选</a></p>` : html`<p class="flash">正在筛选客户端：<strong>${clientName || clientFilter}</strong> · <code>${clientFilter}</code> · <a href="${base}/authorizations">清除筛选</a></p>`) : ''}
     <section class="panel"><h2>授权记录</h2><p class="desc">公开客户端刷新时轮换 refresh token 并严格检测重放；机密客户端保持同一 refresh token 并滑动过期。授权确认页需 TOTP。</p>
       ${grants.length ? html`${active.length ? html`<div class="oauth-list">${active.map(grantItem)}</div>` : html`<p class="oauth-empty">当前没有有效授权。</p>`}${ended.length ? html`<details class="fold oauth-revoked"><summary>已失效的授权（吊销或过期，${ended.length}）</summary><div class="oauth-list">${ended.map(grantItem)}</div></details>` : ''}` : html`<p class="oauth-empty">${clientFilter ? '该客户端暂无授权记录。' : '尚无授权记录。外部 Agent 发起连接后，到确认页批准。'}</p>`}
     </section>`;

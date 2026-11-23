@@ -682,5 +682,5 @@ test('same-name clients show registration, last token time and active grant coun
   assert.match(page.body,/报告授权<\/dt><dd>现存 0 · 待兑换 0/);
   assert.ok(!page.body.includes('客户端无法调用'));
   const grants=await app.inject({url:'/admin/mcp/briefings/authorizations',headers:adminHeaders});
-  assert.ok(grants.body.includes(`<dt>客户端<\/dt><dd>测试客户端 · <code>${fresh.client.client_id}</code>`));
+  assert.ok(grants.body.includes(`<a href="/admin/mcp/clients#client-${fresh.client.client_id}">测试客户端 · <code>${fresh.client.client_id}</code></a>`));
 });
