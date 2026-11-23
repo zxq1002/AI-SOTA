@@ -2,8 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import Fastify from 'fastify';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
+import { registerMcpAdmin } from '../src/routes/mcp-admin.js';
 
 const verifier = 'm'.repeat(43);
 const challenge = createHash('sha256').update(verifier).digest('base64url');
@@ -284,4 +286,18 @@ test('MCP 总览的来源数使用来源而非系列数', async (t) => {
   s.app.briefings.createFeed({ channel_key: 'muse', name: '科技日报', transports: ['mcp'] }, 'admin');
   assert.match((await s.get('/admin/mcp')).body, /4 个来源/);
   assert.match((await s.get('/admin/mcp/briefings')).body, /来源<\/dt><dd>4 个/);
+});
+
+test('仅挂载简报实例时不注册报告吊销入口', async (t) => {
+  const app = Fastify({ logger: false });
+  app.register(async (admin) => {
+    registerMcpAdmin(admin, {
+      oauth: { enabled: true, resource: 'https://reports.test/mcp/briefings' },
+      briefings: { listFeeds: () => [], listChannels: () => [], listTokens: () => [] },
+    });
+  });
+  await app.ready();
+  t.after(() => app.close());
+  const res = await app.inject({ method: 'POST', url: '/admin/mcp/reports/authorizations/x/revoke', headers: form, payload: '_csrf=x' });
+  assert.equal(res.statusCode, 404);
 });

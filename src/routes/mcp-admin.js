@@ -207,9 +207,10 @@ export function registerMcpAdmin(admin, {
     oauth.revokeGrant(req.params.id, actor(req));
     return reply.code(303).redirect(backTo('/admin/mcp/briefings/authorizations', client));
   });
-  admin.post('/admin/mcp/reports/authorizations/:id/revoke', (req, reply) => {
+  // 只有注入报告实例时才注册报告吊销入口；避免独立挂载简报实例时静默返回 303。
+  if (reportOauth) admin.post('/admin/mcp/reports/authorizations/:id/revoke', (req, reply) => {
     const client = sanitizeClientFilter(req.body?.client);
-    reportOauth?.revokeGrant(req.params.id, actor(req));
+    reportOauth.revokeGrant(req.params.id, actor(req));
     return reply.code(303).redirect(backTo('/admin/mcp/reports/authorizations', client));
   });
 
