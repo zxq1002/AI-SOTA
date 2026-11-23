@@ -228,6 +228,8 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
   }
   function statusTool(args, identity) {
     if (args.report !== undefined && args.draft_id !== undefined) fail(400, 'invalid_arguments', 'Provide report or draft_id, not both');
+    // 后台审核链接只回给具备发布权限的客户端；纯只读凭证拿不到也无权使用
+    const canPublish = (identity.scopes || []).includes('reports:publish');
     if (args.report !== undefined) {
       if (typeof args.report !== 'string' && !Number.isSafeInteger(args.report)) fail(400, 'invalid_arguments', 'Invalid report');
       const row = /^\d+$/.test(String(args.report)) ? store.getReport(Number(args.report)) : store.getReportBySlug(slugify(String(args.report)));
@@ -241,7 +243,7 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
         status: row.status, visibility: row.visibility,
         current_version: { seq: row.cur_seq, label: row.cur_label || null, updated_at: row.cur_created_at || row.updated_at },
         url: publicUrlFor(row.slug),
-        ...(ownDraft ? { pending_draft: { draft_id: ownDraft.id, mcp_reason: ownDraft.meta?.mcpReason || null, created_at: ownDraft.created_at, review_url: reviewUrlFor(ownDraft.id) } } : {}),
+        ...(ownDraft ? { pending_draft: { draft_id: ownDraft.id, mcp_reason: ownDraft.meta?.mcpReason || null, created_at: ownDraft.created_at, ...(canPublish ? { review_url: reviewUrlFor(ownDraft.id) } : {}) } } : {}),
       };
     }
     if (args.draft_id !== undefined) {
@@ -250,7 +252,7 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
       const outcome = store.reportMcpDraftOutcome(args.draft_id);
       if (outcome) {
         if (outcome.client !== identity.clientId) fail(404, 'not_found', 'Draft not found');
-        return { draft: { draft_id: outcome.draft_id, state: outcome.state, report_id: outcome.report_id, slug: outcome.slug, at: outcome.at } };
+        return { draft: { draft_id: outcome.draft_id, state: outcome.state, report_id: outcome.report_id, slug: outcome.slug, at: outcome.at, ...(outcome.slug ? { url: publicUrlFor(outcome.slug) } : {}) } };
       }
       const draft = store.getDraft(args.draft_id);
       if (!draft || draft.created_by !== identity.clientId || !draft.meta?.mcpClientId) fail(404, 'not_found', 'Draft not found');
@@ -258,7 +260,7 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
         draft: {
           draft_id: draft.id, state: 'pending_review', mcp_reason: draft.meta.mcpReason || null,
           report_id: draft.target_report_id || null, slug: draft.meta.slug || null,
-          created_at: draft.created_at, review_url: reviewUrlFor(draft.id),
+          created_at: draft.created_at, ...(canPublish ? { review_url: reviewUrlFor(draft.id) } : {}),
         },
       };
     }

@@ -89,7 +89,11 @@ export const REPORT_MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      properties: { report: { ...str(256), minLength: 1 }, draft_id: { ...str(64), minLength: 1 } },
+      properties: {
+        // 发布回执返回整型 report_id；字符串（slug 或数字串）与整数都接受
+        report: { anyOf: [{ type: 'integer', minimum: 1 }, { ...str(256), minLength: 1 }] },
+        draft_id: { ...str(64), minLength: 1 },
+      },
     },
     outputSchema: resultSchema({
       report_id: { type: 'integer' },

@@ -69,7 +69,7 @@ async function fixture(t, options = {}) {
     return { result: body.result, isError: body.result.isError, value: body.result.structuredContent };
   };
   const content = (title = '双语解读') => `# ${title}\n\n\`\`\`en\n${title} body\n\`\`\`\n\n\`\`\`zh\n${title} 正文\n\`\`\``;
-  return { app, db, store, oauth, client, tokens, readerTokens, published, pending, rpc, call, content };
+  return { app, db, store, oauth, client, tokens, reader, readerTokens, published, pending, rpc, call, content };
 }
 
 test('工具注册表驱动 tools/list：三个工具、分类条目仅报告解读、scope 映射完整', async (t) => {
@@ -190,11 +190,13 @@ test('按 slug 更新既有报告解读为新版本；状态查询：公开已�
   assert.equal(second.value.report_id, first.value.report_id);
   assert.equal(second.value.status, 'updated');
   assert.equal(second.value.version.seq, 2);
-  // 状态查询（公开已上架）
+  // 状态查询（公开已上架）；整数 report_id 与 slug 均可
   const status = await f.call('get_report_status', { report: slug });
   assert.equal(status.value.report_id, first.value.report_id);
   assert.equal(status.value.status, 'published');
   assert.equal(status.value.current_version.seq, 2);
+  const byId = await f.call('get_report_status', { report: first.value.report_id });
+  assert.equal(byId.value.slug, slug, '整型 report_id 直接可用（与发布回执字段一致）');
   // 未上架与私密统一 404
   const draftPrivate = f.store.createDraft({ sourceName: 'p2.md', raw: '# 私密二', origin: 'web', actor: 'admin', overrides: { title: '私密二', category: 'interpretation', visibility: 'private' } });
   f.store.commitDraft(draftPrivate.id, { publish: true }, 'admin');
@@ -211,11 +213,20 @@ test('按 slug 更新既有报告解读为新版本；状态查询：公开已�
   const mineStatus = await f.call('get_report_status', { draft_id: mine.value.draft_id });
   assert.equal(mineStatus.value.draft.state, 'pending_review');
   assert.equal(mineStatus.value.draft.mcp_reason, 'manual-only');
+  assert.match(mineStatus.value.draft.review_url, /^https:\/\/reports\.test\/admin\/drafts\//, '具备发布权限时返回后台审核链接');
   const other = register(f.oauth);
   const otherTokens = tokenFor(f.oauth, other, ['reports:publish', 'reports:read']);
   const foreign = await f.call('get_report_status', { draft_id: mine.value.draft_id }, { token: otherTokens.access_token });
   assert.equal(foreign.isError, true);
   assert.equal(foreign.value.error.code, 'not_found');
+  // 纯只读客户端：即使（越权构造的）归属草稿可见，也不返回后台审核链接
+  const owned = f.store.createDraft({
+    sourceName: 'reader.md', raw: f.content('只读客户端的草稿'), origin: 'mcp', actor: f.reader.client_id,
+    overrides: { category: 'interpretation', target: 'new' }, mcp: { clientId: f.reader.client_id, reason: 'manual-only' },
+  });
+  const readStatus = await f.call('get_report_status', { draft_id: owned.id }, { token: f.readerTokens.access_token });
+  assert.equal(readStatus.value.draft.state, 'pending_review');
+  assert.equal(readStatus.value.draft.review_url, undefined, '只读凭证不返回后台审核链接');
 });
 
 test('终态追踪：审核发布后 draft_id 查 published 归属，丢弃后查 discarded；报告状态回显本人待审草稿', async (t) => {
@@ -229,6 +240,7 @@ test('终态追踪：审核发布后 draft_id 查 published 归属，丢弃后�
   assert.equal(published.value.draft.state, 'published');
   assert.equal(published.value.draft.report_id, committed.report.id);
   assert.equal(published.value.draft.slug, committed.report.slug);
+  assert.equal(published.value.draft.url, `https://reports.test/r/${committed.report.slug}`, '终态 published 附直达 URL');
   // 本人待审草稿在报告状态中回显
   const again = await f.call('publish_interpretation_report', { content: `${f.content('终态稿')}\n\n第二版。`, slug: committed.report.slug });
   assert.equal(again.value.status, 'pending_review');
