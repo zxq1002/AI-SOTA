@@ -194,7 +194,8 @@ export function dashboardPage({ list, stats, filter, q, csrf, ...rest }) {
   <div class="page-head">
     <div><h1>报告</h1><p>上架后读者可见；每次上传新内容会自动归档旧版本。</p></div>
     <div class="actions">
-      ${stats.untagged ? postForm('/admin/reports/auto-tag', csrf, html`<button class="btn" type="submit" title="按正文内容为没有标签的报告补充建议标签">为 ${stats.untagged} 篇无标签报告补充标签</button>`) : ''}
+      ${stats.taggable ? postForm('/admin/reports/auto-tag', csrf, html`<button class="btn" type="submit" title="按正文内容为没有标签的报告补充建议标签">为 ${stats.taggable} 篇无标签报告补充标签</button>`) : ''}
+      ${stats.untaggedUnmatched?.length ? html`<span class="desc">${stats.untaggedUnmatched.length} 篇无标签报告未匹配到内置词表，请手动补充：${stats.untaggedUnmatched.slice(0, 3).map((r, i) => html`${i ? '、' : ''}<a href="/admin/reports/${r.id}">${r.title}</a>`)}${stats.untaggedUnmatched.length > 3 ? ` 等 ${stats.untaggedUnmatched.length} 篇` : ''}</span>` : ''}
       <a class="btn primary" href="/admin/upload">上传报告</a>
     </div>
   </div>

@@ -729,13 +729,36 @@ export function createStore(db, { localConfig = {} } = {}) {
     return { items, total, reports: counts.reports, page, pages, pageSize };
   }
 
+  // 无标签报告的当前版本：仪表盘计数与一键补充共用同一口径（没有当前版本的报告无法按正文建议）
+  function untaggedRows() {
+    return db.all(`SELECT r.id, r.slug, r.title, v.content FROM reports r
+      JOIN versions v ON v.id = r.current_version_id WHERE r.tags = '' ORDER BY r.updated_at DESC`);
+  }
+  function tagSuggestion(row) {
+    return normTags(suggestTags(row.title, row.content, { extra: extraTags }));
+  }
+  // 统计里区分“无标签”与“可按词表补充”：避免出现“显示 N 篇、点击补充 0 篇”的矛盾
+  function untaggedSummary() {
+    const items = untaggedRows().map((row) => ({ id: row.id, title: row.title, tags: tagSuggestion(row) }));
+    return {
+      total: items.length,
+      taggable: items.filter((item) => item.tags).length,
+      unmatched: items.filter((item) => !item.tags).map(({ id, title }) => ({ id, title })),
+    };
+  }
+
   function stats() {
-    return db.get(`SELECT
-      (SELECT COUNT(*) FROM reports) AS reports,
-      (SELECT COUNT(*) FROM reports WHERE status = 'published') AS published,
-      (SELECT COUNT(*) FROM versions) AS versions,
-      (SELECT COUNT(*) FROM drafts) AS drafts,
-      (SELECT COUNT(*) FROM reports WHERE tags = '') AS untagged`);
+    const untagged = untaggedSummary();
+    return {
+      ...db.get(`SELECT
+        (SELECT COUNT(*) FROM reports) AS reports,
+        (SELECT COUNT(*) FROM reports WHERE status = 'published') AS published,
+        (SELECT COUNT(*) FROM versions) AS versions,
+        (SELECT COUNT(*) FROM drafts) AS drafts`),
+      untagged: untagged.total,
+      taggable: untagged.taggable,
+      untaggedUnmatched: untagged.unmatched,
+    };
   }
 
   // ---------- 版本 ----------
@@ -1296,10 +1319,10 @@ export function createStore(db, { localConfig = {} } = {}) {
 
   // 为没有标签的报告按当前版本内容补充建议标签
   function autoTagReports(actor) {
-    const rows = db.all("SELECT r.id, r.slug, r.title, v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.tags = ''");
+    const rows = untaggedRows();
     let n = 0;
     for (const r of rows) {
-      const tags = normTags(suggestTags(r.title, r.content, { extra: extraTags }));
+      const tags = tagSuggestion(r);
       if (!tags) continue;
       db.run('UPDATE reports SET tags = :tags, updated_at = :t WHERE id = :id', { tags, t: now(), id: r.id });
       audit(actor, 'report.update', r.slug, { fields: ['tags'], tags, reason: 'auto-tag' });

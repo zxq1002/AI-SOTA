@@ -837,7 +837,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
     admin.post('/admin/reports/auto-tag', async (req, reply) => {
       const r = store.autoTagReports(actor(req));
-      setFlash(reply, 'ok', r.updated ? `已为 ${r.updated} 篇报告补充标签，可在各报告详情中调整` : '没有可以自动补充标签的报告');
+      const message = r.updated
+        ? `已为 ${r.updated} 篇报告补充标签，可在各报告详情中调整`
+        : r.scanned
+          ? `扫描了 ${r.scanned} 篇无标签报告，未匹配到建议标签；可在报告详情中手动补充`
+          : '没有需要补充标签的报告';
+      setFlash(reply, r.updated || !r.scanned ? 'ok' : 'warn', message);
       return redirectBack(reply, '/admin');
     });
 
