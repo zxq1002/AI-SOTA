@@ -14,8 +14,8 @@ const MODERN = '2026-07-28';
 const MCP_PATH = '/mcp/briefings';
 const HTTP_PATH = '/briefings-api/v1/briefings';
 const MACHINE_CONFIG = { briefingMachine: true, briefingIngest: true };
-const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const own = (value, key) => Object.hasOwn(value, key);
+export const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const own = (value, key) => Object.hasOwn(value, key);
 const serverInfo = { name: 'ai-sota-briefings', version: packageInfo.version };
 // null 表示具备任一业务权限即可调用。
 const scopes = { submit_tech_briefing: 'briefings:submit', get_briefing_submission_status: 'briefings:read-own', list_authorized_feeds: null };
@@ -71,18 +71,18 @@ export const BRIEFING_TOOLS = [
   { name: 'list_authorized_feeds', title: '列出已授权系列', description: 'List the briefing series this credential may use, with the feed_id required by submit_tech_briefing and get_briefing_submission_status, plus current_brief_date: the current business date (Asia/Shanghai), which brief_date may differ from by at most one day. accepts_submissions is false when the series is paused, does not allow this transport, or the credential lacks submit permission.', inputSchema: { type: 'object', additionalProperties: false, properties: {} }, outputSchema: feedListSchema, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
 ];
 
-class TransportError extends Error {
+export class TransportError extends Error {
   constructor(status, code, message, rpcCode = -32000, data) { super(message); Object.assign(this, { status, code, rpcCode, data }); }
 }
-const fail = (...args) => { throw new TransportError(...args); };
-function rpcId(body) { return object(body) && (typeof body.id === 'string' || (typeof body.id === 'number' && Number.isFinite(body.id))) ? body.id : undefined; }
-function rpcError(body, code, message, data) { const id = rpcId(body); return { jsonrpc: '2.0', ...(id === undefined ? {} : { id }), error: { code, message, ...(data === undefined ? {} : { data }) } }; }
-function normalizeHost(value) {
+export const fail = (...args) => { throw new TransportError(...args); };
+export function rpcId(body) { return object(body) && (typeof body.id === 'string' || (typeof body.id === 'number' && Number.isFinite(body.id))) ? body.id : undefined; }
+export function rpcError(body, code, message, data) { const id = rpcId(body); return { jsonrpc: '2.0', ...(id === undefined ? {} : { id }), error: { code, message, ...(data === undefined ? {} : { data }) } }; }
+export function normalizeHost(value) {
   if (typeof value !== 'string' || !value || value !== value.trim() || /[\\/@?#\s,]/u.test(value)) return '';
   try { const url = new URL(`https://${value}`); return url.username || url.password || url.pathname !== '/' ? '' : url.host; } catch { return ''; }
 }
-function secureOrigin(value) { const origin = trustedSiteOrigin(value); return origin && new URL(origin).protocol === 'https:' ? origin : ''; }
-function hostConfig(config) {
+export function secureOrigin(value) { const origin = trustedSiteOrigin(value); return origin && new URL(origin).protocol === 'https:' ? origin : ''; }
+export function hostConfig(config) {
   const configured = trustedSiteOrigin(config.publicUrl);
   const hosts = new Set((Array.isArray(config.briefingsAllowedHosts) ? config.briefingsAllowedHosts : []).map(normalizeHost).filter(Boolean));
   if (configured) hosts.add(new URL(configured).host);
@@ -90,7 +90,7 @@ function hostConfig(config) {
   for (const value of config.briefingsAllowedOrigins || []) { const origin = secureOrigin(value); if (origin) origins.add(origin); }
   return { hosts, origins };
 }
-function fixedWindow({ max, windowMs = 60000, clock, maxKeys = 4096 }) {
+export function fixedWindow({ max, windowMs = 60000, clock, maxKeys = 4096 }) {
   const keys = new Map();
   return key => {
     const now = Number(clock());
@@ -114,7 +114,7 @@ function decodeHeader(value) {
   }
   return value;
 }
-function checkProtocol(req) {
+export function checkProtocol(req) {
   const body = req.body;
   if (!object(body) || body.jsonrpc !== '2.0' || typeof body.method !== 'string' || !body.method || (own(body, 'id') && rpcId(body) === undefined) || (own(body, 'params') && !object(body.params)) || own(body, 'result') || own(body, 'error')) fail(400, 'invalid_request', 'Invalid JSON-RPC request', -32600);
   const params = body.params || {};
@@ -145,7 +145,7 @@ function checkProtocol(req) {
   }
   return version;
 }
-function publicFailure(error) {
+export function publicFailure(error) {
   const known = error instanceof BriefingError || error instanceof BriefingOAuthError || error instanceof TransportError;
   const status = known ? error.status : error.statusCode || 500;
   // 错误消息使用服务端固定模板，不序列化异常、请求头、
@@ -230,7 +230,7 @@ function safeOutput(value) {
 // SDK 每创建一个 json 模式处理器就 console.warn 一次固定提示；本服务按请求创建处理器且有意不推送中途通知，
 // 只过滤这一条，避免每次 MCP 调用刷屏淹没诊断日志。创建过程是同步的，临时替换不会影响其他请求的输出。
 const JSON_MODE_NOTICE = "responseMode: 'json' drops mid-call notifications.";
-function quietMcpHandler(factory, options) {
+export function quietMcpHandler(factory, options) {
   const warn = console.warn;
   console.warn = (...args) => { if (!(typeof args[0] === 'string' && args[0].startsWith(JSON_MODE_NOTICE))) warn.apply(console, args); };
   try { return createMcpHandler(factory, options); } finally { console.warn = warn; }

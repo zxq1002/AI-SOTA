@@ -1,6 +1,6 @@
 # 日常使用
 
-> 版本 v1.42.0 · 更新日期 2026-11-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.43.0 · 更新日期 2026-11-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地发布命令与后台管理。三种发布入口的对比见[架构与流程 §2](architecture.md#2-发布流程)。
 
@@ -24,6 +24,7 @@
 - `status` 与 `pick` 扫描个人配置文件 `~/.config/ai-report-site/config.json` 中 `sources` 列出的目录（代码中不写任何本机路径），同一报告只取版本号最高的文件，并跳过审阅意见、prompt、synthesis 等过程文件。格式：`"sources": [{ "path": "~/报告目录", "depth": 1, "category": "research" }]`。
 - 环境变量 `REPORT_SITE_URL`、`REPORT_SITE_TOKEN` 可覆盖配置文件中的站点地址与令牌。
 - 退出码：0 成功，1 失败，3 有文件转入待审核。
+- **MCP 发布（报告解读，v1.43.0 起）**：外部智能体经 MCP OAuth 接入 `{PUBLIC_URL}/mcp/reports`（权限 `reports:publish`/`reports:read`），先调用 `get_interpretation_format_spec` 取当前部署版格式规约与自查要点，再 `publish_interpretation_report` 提交：未命中敏感词且后台开启「MCP 发布自动上架」时直接上架，命中扫描或显式 `draft: true` 转人工审核（站点开关关闭时全部待审）；同一客户端重复提交相同内容返回原待审草稿（幂等）；回执附非阻断的 en/zh 围栏配对统计。`get_report_status` 按报告 slug/ID 查公开已上架报告的状态，或按 `draft_id` 跟踪本人草稿（审核后返回 published/unpublished/discarded 终态）；私密与未上架报告不可查、他人草稿不可见。OAuth 授权与自动上架开关在后台「报告发布 OAuth 授权」页维护。
 
 **本地讨论定稿后发布**：在本机讨论组工作区完成的议题，council 终稿通过、Codex 完成差异复核后，执行 `publish.sh <议题目录>/报告-vX.Y.md --note "第 N 轮复审定稿"`。经站点提交的议题由服务器上的执行器讨论，终稿在后台上架，不经过发布命令，见[议题申请与讨论执行器](discussion-worker.md)。
 

@@ -37,7 +37,7 @@ export function createReportOAuth(
     maxPendingPerClient,
     validateGrant: (grant, time) => validGrant(db, grant, { now: time }),
     readAccess: (tokenHash, time) => readAccess(db, tokenHash, time),
-    // 报告资源没有系列选择：同意页只选 scopes；身份无附加主体（工具级 scope 校验由 /mcp/reports 承担）
-    identityExtras: () => ({ fields: {}, check: () => {} }),
+    // 报告资源没有系列选择：同意页只选 scopes；身份附带共享客户端 ID（待审查重与草稿归属的键）
+    identityExtras: (grant) => ({ fields: { clientId: grant.client_id }, check: () => {} }),
   });
 }
