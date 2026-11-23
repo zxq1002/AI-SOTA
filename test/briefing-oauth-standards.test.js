@@ -12,7 +12,7 @@ import { createBriefingStore } from '../src/services/briefings.js';
 import { createBriefingOAuth } from '../src/services/briefing-oauth.js';
 import { registerBriefingOAuth } from '../src/routes/briefing-oauth.js';
 import { registerBriefingIngest } from '../src/routes/briefing-ingest.js';
-import { briefingOAuthConnectionsBody } from '../src/views/briefing-oauth.js';
+import { mcpClientsBody } from '../src/views/mcp.js';
 import { undoV17 } from './helpers/undo-migrations.js';
 
 const uri = 'https://client.example.test/oauth/callback?deployment=cloud';
@@ -190,18 +190,18 @@ test('DCR 按标准默认签发 Basic 客户端密钥，仅返回一次，数据
   assert.ok(!JSON.stringify(row).includes(client.client_secret));
   const state = JSON.stringify(f.oauth.listConnections());
   assert.ok(!state.includes(client.client_secret) && !state.includes(row.client_secret_hash));
-  const page = String(
-    briefingOAuthConnectionsBody({
-      enabled: true,
-      resource: f.oauth.resource,
-      issuer: f.oauth.issuer,
-      state: f.oauth.listConnections(),
-      totpEnabled: true,
-      csrf: 'csrf',
-    }),
-  );
+  const connections = f.oauth.listConnections();
+  const page = String(mcpClientsBody({
+    clients: connections.clients.map((c) => ({ ...c, briefing_existing: 0, briefing_awaiting: 0, briefing_last_token_at: c.last_token_at, report_existing: 0, report_awaiting: 0, report_last_token_at: null })),
+    registration: connections.registration,
+    callbacks: connections.trustedRedirects,
+    candidates: [],
+    totpEnabled: true,
+    enabled: true,
+    csrf: 'csrf',
+  }));
   assert.match(page, /机密客户端 · HTTP Basic/);
-  assert.match(page, /客户端兼容范围/);
+  assert.match(page, /MCP 客户端与回调/);
   assert.ok(!page.includes(client.client_secret) && !page.includes(row.client_secret_hash));
   assert.equal(register(f).client_secret, undefined);
   assert.deepEqual(f.oauth.authorizationMetadata().token_endpoint_auth_methods_supported, [

@@ -7,6 +7,7 @@ import { openDb } from '../src/db.js';
 import { createBriefingOAuth } from '../src/services/briefing-oauth.js';
 import { createReportOAuth } from '../src/services/report-oauth.js';
 import { registerBriefingOAuth, registerBriefingOAuthAdmin } from '../src/routes/briefing-oauth.js';
+import { registerMcpAdmin } from '../src/routes/mcp-admin.js';
 
 const verifier = 'v'.repeat(43);
 const challenge = createHash('sha256').update(verifier).digest('base64url');
@@ -154,6 +155,7 @@ async function routeApp(t) {
       if (req.method === 'POST' && req.body?._csrf !== req.admin.csrf) return reply.code(403).send('CSRF invalid');
     });
     registerBriefingOAuthAdmin(admin, { oauth: setup.briefingOauth, reportOauth: setup.reportOauth, totpSecret: () => 'configured-secret', checkTotp: (code) => code === '123456' });
+    registerMcpAdmin(admin, { oauth: setup.briefingOauth, reportOauth: setup.reportOauth, totpSecret: () => 'configured-secret', checkTotp: (code) => code === '123456' });
   });
   await app.ready();
   t.after(() => app.close());
@@ -198,11 +200,11 @@ test('路由层：/mcp/reports 元数据端点、authorize/token 按 resource �
   assert.equal(wrong.statusCode, 400);
   assert.equal(wrong.json().error, 'invalid_grant');
   // 报告授权管理页与吊销
-  const list = await app.inject({ url: '/admin/report-oauth', headers: { ...httpsHeaders, 'x-admin-session': 'admin-session' } });
+  const list = await app.inject({ url: '/admin/mcp/reports/authorizations', headers: { ...httpsHeaders, 'x-admin-session': 'admin-session' } });
   assert.equal(list.statusCode, 200);
-  assert.ok(list.body.includes('报告发布 OAuth 授权'));
+  assert.ok(list.body.includes('报告发布 MCP · 授权管理'));
   const grantId = reportOauth.listConnections().grants[0].grant_id;
-  const revoke = await app.inject({ method: 'POST', url: `/admin/report-oauth/grants/${encodeURIComponent(grantId)}/revoke`, headers: adminHeaders, payload: new URLSearchParams({ _csrf: 'csrf-test' }).toString() });
+  const revoke = await app.inject({ method: 'POST', url: `/admin/mcp/reports/authorizations/${encodeURIComponent(grantId)}/revoke`, headers: adminHeaders, payload: new URLSearchParams({ _csrf: 'csrf-test' }).toString() });
   assert.equal(revoke.statusCode, 303);
   assert.throws(() => reportOauth.authenticateAccess(tokens.json().access_token), error('invalid_token', 401));
 });
@@ -219,7 +221,7 @@ test('路由层：停用共享客户端同时吊销两个资源的授权', async
   assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_grants WHERE revoked_at IS NULL').n, 1);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants WHERE revoked_at IS NULL').n, 1);
   // 共享页停用客户端 → 两侧授权都吊销
-  const disable = await app.inject({ method: 'POST', url: `/admin/oauth/clients/${encodeURIComponent(client.client_id)}/disable`, headers: adminHeaders, payload: new URLSearchParams({ _csrf: 'csrf-test' }).toString() });
+  const disable = await app.inject({ method: 'POST', url: `/admin/mcp/clients/${encodeURIComponent(client.client_id)}/disable`, headers: adminHeaders, payload: new URLSearchParams({ _csrf: 'csrf-test' }).toString() });
   assert.equal(disable.statusCode, 303);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM report_oauth_grants WHERE revoked_at IS NOT NULL').n, 1);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM briefing_oauth_grants WHERE revoked_at IS NOT NULL').n, 1);

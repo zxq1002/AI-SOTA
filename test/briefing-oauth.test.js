@@ -9,6 +9,7 @@ import formbody from '@fastify/formbody';
 import { openDb } from '../src/db.js';
 import { createBriefingOAuth } from '../src/services/briefing-oauth.js';
 import { registerBriefingOAuth, registerBriefingOAuthAdmin } from '../src/routes/briefing-oauth.js';
+import { registerMcpAdmin } from '../src/routes/mcp-admin.js';
 import { createStore } from '../src/services/store.js';
 import { createBriefingStore } from '../src/services/briefings.js';
 
@@ -442,7 +443,9 @@ async function routeApp(t, options = {}) {
       req.admin = { sid: req.headers['x-admin-session'], user: 'admin', csrf: 'csrf-test' };
       if (req.method === 'POST' && req.body?._csrf !== req.admin.csrf) return reply.code(403).send('CSRF invalid');
     });
-    registerBriefingOAuthAdmin(admin, { oauth: setup.oauth, briefings: { listFeeds: () => setup.db.all('SELECT * FROM briefing_feeds').map(row=>({...row,transports:JSON.parse(row.transports)})) }, totpSecret: () => options.totp === false ? '' : 'configured-secret', checkTotp: (code) => code === '123456' });
+    const briefingStore = { listFeeds: () => setup.db.all('SELECT * FROM briefing_feeds').map(row=>({...row,transports:JSON.parse(row.transports)})), listTokens: () => [] };
+    registerBriefingOAuthAdmin(admin, { oauth: setup.oauth, briefings: briefingStore, totpSecret: () => options.totp === false ? '' : 'configured-secret', checkTotp: (code) => code === '123456' });
+    registerMcpAdmin(admin, { oauth: setup.oauth, briefings: briefingStore, totpSecret: () => options.totp === false ? '' : 'configured-secret', checkTotp: (code) => code === '123456' });
   });
   await app.ready();
   t.after(() => app.close());
@@ -454,13 +457,12 @@ const adminHeaders = { ...httpsHeaders, 'x-admin-session': 'admin-session', 'con
 test('OAuth management uses the admin shell and shows actual HTTPS/TOTP readiness with setup links',async t=>{
   for(const options of [{totp:false},{totp:true},{publicUrl:'http://briefings.test',totp:false}]) {
     const {app,oauth}=await routeApp(t,options);
-    const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+    const page=await app.inject({url:'/admin/mcp/clients',headers:adminHeaders});
     assert.equal(page.statusCode,200);assert.match(page.body,/<body class="is-admin">/);assert.match(page.body,/\/static\/css\/admin\.css/);
-    assert.match(page.body,/href="\/admin\/settings#security"/);assert.match(page.body,/DEPLOY_ENV/);assert.match(page.body,/每 30 秒更新的 6 位验证码/);
-    assert.match(page.body,/尚无客户端/);assert.match(page.body,/尚无授权记录/);assert.ok(!page.body.includes('configured-secret'));
+    assert.match(page.body,/MCP 客户端与回调/);assert.match(page.body,/注册窗口/);assert.match(page.body,/受信客户端回调/);
+    assert.match(page.body,/尚无客户端/);assert.ok(!page.body.includes('configured-secret'));
     const open=page.body.match(/<button[^>]*name="action" value="open"[^>]*>/)?.[0];assert.ok(open);
     assert.equal(open.includes('disabled'),!oauth.enabled||options.totp===false);
-    assert.equal(page.body.includes('当前应用已识别此地址'),oauth.enabled);
     assert.equal(page.headers['cache-control'],'no-store');assert.match(page.headers['content-security-policy'],/form-action 'self'/);
   }
 });
@@ -472,7 +474,7 @@ test('consent and expired-request errors keep the admin shell; no enabled feed o
   const page=await app.inject({url:item.consentPath,headers:adminHeaders});
   assert.match(page.body,/\/static\/css\/admin\.css/);assert.match(page.body,/尚无可授权的 MCP 系列/);
   assert.match(page.body,/创建新系列，或为已有系列开启“允许智能体推送”/);
-  assert.match(page.body,/href="\/admin\/briefings\/connections"/);assert.match(page.body,/value="approve" disabled/);
+  assert.match(page.body,/href="\/admin\/mcp\/briefings\/sources"/);assert.match(page.body,/value="approve" disabled/);
   assert.match(page.body,/value="deny" formnovalidate/);assert.ok(!page.headers['content-security-policy'].includes('form-action'));
   const bad=await app.inject({url:'/admin/oauth/consent/not-a-real-request',headers:adminHeaders});
   assert.equal(bad.statusCode,410);assert.match(bad.body,/\/static\/css\/admin\.css/);assert.equal(bad.headers['cache-control'],'no-store');
@@ -484,7 +486,7 @@ test('grant history explains revocation in Chinese and safely handles unknown re
   const cases=[['administrator_revocation','管理员已吊销授权'],['refresh_token_replay','检测到旧刷新凭据重复使用'],['unexpected_internal_reason','授权已失效，请重新授权']];
   for(const [reason,message] of cases){
     db.run('UPDATE briefing_oauth_grants SET revoked_at=:at,revoke_reason=:reason WHERE grant_id=:id',{at:1,reason,id:original.approved.grantId});
-    const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+    const page=await app.inject({url:'/admin/mcp/briefings/authorizations',headers:adminHeaders});
     assert.equal(page.statusCode,200);assert.ok(page.body.includes(message));assert.ok(!page.body.includes(reason));
     assert.equal(db.get('SELECT revoke_reason FROM briefing_oauth_grants WHERE grant_id=:id',{id:original.approved.grantId}).revoke_reason,reason);
   }
@@ -492,10 +494,10 @@ test('grant history explains revocation in Chinese and safely handles unknown re
 
 test('revoked grants are folded by default while active grants stay visible',async t=>{
   const {app,oauth,db}=await routeApp(t),original=authorized(oauth);
-  const active=await app.inject({url:'/admin/oauth',headers:adminHeaders});
-  assert.ok(active.body.includes(`/admin/oauth/grants/${original.approved.grantId}/revoke`));assert.ok(!active.body.includes('已吊销的授权'));
+  const active=await app.inject({url:'/admin/mcp/briefings/authorizations',headers:adminHeaders});
+  assert.ok(active.body.includes(`/admin/mcp/briefings/authorizations/${original.approved.grantId}/revoke`));assert.ok(!active.body.includes('已吊销的授权'));
   db.run('UPDATE briefing_oauth_grants SET revoked_at=:at,revoke_reason=:reason WHERE grant_id=:id',{at:1,reason:'administrator_revocation',id:original.approved.grantId});
-  const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  const page=await app.inject({url:'/admin/mcp/briefings/authorizations',headers:adminHeaders});
   assert.match(page.body,/当前没有有效授权/);
   const folded=page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/);
   assert.ok(folded,'吊销记录应位于默认折叠的 details 中');assert.match(folded[0],/<summary>已失效的授权（吊销或过期，1）<\/summary>/);
@@ -506,14 +508,14 @@ test('grants without offline_access are flagged and fold once their last access 
   const {app,oauth,advance}=await routeApp(t);
   const {approved}=authorized(oauth,{request:{scope:'briefings:submit briefings:read-own'},approval:{offlineAccess:false}});
   const id=approved.grantId;
-  let page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  let page=await app.inject({url:'/admin/mcp/briefings/authorizations',headers:adminHeaders});
   assert.match(page.body,/<dt>离线刷新<\/dt><dd>未请求：没有刷新令牌/);assert.match(page.body,/未获离线刷新权限：访问令牌于 /);
-  assert.ok(page.body.includes(`/admin/oauth/grants/${id}/revoke`));assert.equal(page.body.match(/<details class="fold oauth-revoked">/),null);
+  assert.ok(page.body.includes(`/admin/mcp/briefings/authorizations/${id}/revoke`));assert.equal(page.body.match(/<details class="fold oauth-revoked">/),null);
   advance(3600000+1000);
-  page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  page=await app.inject({url:'/admin/mcp/briefings/authorizations',headers:adminHeaders});
   const folded=page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/);
   assert.ok(folded&&folded[1].includes(id));assert.match(folded[1],/已过期：未获离线刷新权限/);
-  assert.ok(!page.body.includes(`/admin/oauth/grants/${id}/revoke`));
+  assert.ok(!page.body.includes(`/admin/mcp/briefings/authorizations/${id}/revoke`));
 });
 
 test('grants awaiting code exchange stay active and revocable, then expire if the code is never redeemed',async t=>{
@@ -522,8 +524,8 @@ test('grants awaiting code exchange stay active and revocable, then expire if th
   const approved=approval(oauth,requested,{offlineAccess:false}),id=approved.grantId;
   const grant=()=>oauth.listConnections().grants.find(g=>g.grant_id===id);
   assert.equal(grant().access_expires_at,null);assert.equal(grant().expired,false);assert.equal(grant().awaiting_exchange,true);
-  let page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
-  assert.match(page.body,/待兑换：授权码 /);assert.ok(page.body.includes(`/admin/oauth/grants/${id}/revoke`));
+  let page=await app.inject({url:'/admin/mcp/briefings/authorizations',headers:adminHeaders});
+  assert.match(page.body,/待兑换：授权码 /);assert.ok(page.body.includes(`/admin/mcp/briefings/authorizations/${id}/revoke`));
   assert.equal(page.body.match(/<details class="fold oauth-revoked">/),null);
   // 兑换窗口内仍能取得访问令牌，之后按访问令牌计算
   const pending=authorized(oauth,{request:{scope:'briefings:submit briefings:read-own'},approval:{offlineAccess:false}});
@@ -533,10 +535,10 @@ test('grants awaiting code exchange stay active and revocable, then expire if th
   // 授权码过期且从未兑换：归入折叠区
   advance(61000);
   assert.equal(grant().expired_reason,'no_refresh');
-  page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  page=await app.inject({url:'/admin/mcp/briefings/authorizations',headers:adminHeaders});
   const folded=page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/);
   assert.ok(folded&&folded[1].includes(id));assert.match(folded[1],/授权码未兑换即失效/);
-  assert.ok(!page.body.includes(`/admin/oauth/grants/${id}/revoke`));
+  assert.ok(!page.body.includes(`/admin/mcp/briefings/authorizations/${id}/revoke`));
 });
 
 test('consent page warns when the client did not request offline_access',async t=>{
@@ -549,16 +551,16 @@ test('consent page warns when the client did not request offline_access',async t
 
 test('naturally expired grants are folded with revoked ones and labelled as expired',async t=>{
   const {app,oauth,db,time}=await routeApp(t),original=authorized(oauth),id=original.approved.grantId;
-  const fold=async()=>{const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});return {page,folded:page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/)};};
+  const fold=async()=>{const page=await app.inject({url:'/admin/mcp/briefings/authorizations',headers:adminHeaders});return {page,folded:page.body.match(/<details class="fold oauth-revoked">([\s\S]*?)<\/details>/)};};
   const past=time()-1000,future=time()+86400000;
   db.run('UPDATE briefing_oauth_grants SET idle_expires_at=:past,absolute_expires_at=:future WHERE grant_id=:id',{past,future,id});
   let {page,folded}=await fold();
   assert.ok(folded&&folded[1].includes(id));assert.match(folded[1],/已过期：闲置超过 30 天/);assert.match(page.body,/当前没有有效授权/);
-  assert.ok(!page.body.includes(`/admin/oauth/grants/${id}/revoke`),'已过期授权不再提供吊销按钮');
+  assert.ok(!page.body.includes(`/admin/mcp/briefings/authorizations/${id}/revoke`),'已过期授权不再提供吊销按钮');
   db.run('UPDATE briefing_oauth_grants SET idle_expires_at=:future,absolute_expires_at=:past WHERE grant_id=:id',{past,future,id});
   ({folded}=await fold());assert.match(folded[1],/已过期：已满最长有效期/);
   db.run('UPDATE briefing_oauth_grants SET idle_expires_at=:future,absolute_expires_at=:future WHERE grant_id=:id',{future,id});
-  ({page,folded}=await fold());assert.equal(folded,null);assert.ok(page.body.includes(`/admin/oauth/grants/${id}/revoke`));
+  ({page,folded}=await fold());assert.equal(folded,null);assert.ok(page.body.includes(`/admin/mcp/briefings/authorizations/${id}/revoke`));
 });
 
 test('OAuth metadata has independent shared per-IP and global bounded throttles',async t=>{
@@ -634,7 +636,7 @@ test('consent HTML escapes client text, retains route-specific CSP on errors, re
   const denied = await app.inject({ method: 'POST', url: item.consentPath, headers: adminHeaders, payload: new URLSearchParams({ _csrf: 'csrf-test', decision: 'deny' }).toString() });
   assert.equal(denied.statusCode, 303);
   assert.equal(new URL(denied.headers.location).searchParams.get('error'), 'access_denied');
-  const regular = await app.inject({ url: '/admin/oauth', headers: adminHeaders });
+  const regular = await app.inject({ url: '/admin/mcp/clients', headers: adminHeaders });
   assert.ok(regular.headers['content-security-policy'].includes("form-action 'self'"));
 });
 
@@ -658,27 +660,27 @@ test('HTTPS-disabled OAuth has no discovery/token routes and successful consent 
 test('registration window shows a single toggle button that matches its state',async t=>{
   const {app,oauth}=await routeApp(t);
   const buttons=body=>[...body.matchAll(/<button[^>]*name="action" value="(open|close)"[^>]*>/g)].map(m=>m[1]);
-  const closed=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  const closed=await app.inject({url:'/admin/mcp/clients',headers:adminHeaders});
   assert.deepEqual(buttons(closed.body),['open']);assert.match(closed.body,/已关闭<\/span>/);
   oauth.openRegistration('tester');
-  const opened=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  const opened=await app.inject({url:'/admin/mcp/clients',headers:adminHeaders});
   assert.deepEqual(buttons(opened.body),['close']);assert.match(opened.body,/已开启<\/span>/);assert.match(opened.body,/自动关闭（北京时间）/);
   oauth.closeRegistration('tester');
-  assert.deepEqual(buttons((await app.inject({url:'/admin/oauth',headers:adminHeaders})).body),['open']);
+  assert.deepEqual(buttons((await app.inject({url:'/admin/mcp/clients',headers:adminHeaders})).body),['open']);
 });
 
 test('same-name clients show registration, last token time and active grant count; grants show client IDs',async t=>{
   const {app,oauth}=await routeApp(t);
   const old=authorized(oauth),fresh=authorized(oauth),idle=register(oauth);
   oauth.revokeGrant(old.approved.grantId,'tester');
-  const page=await app.inject({url:'/admin/oauth',headers:adminHeaders});
+  const page=await app.inject({url:'/admin/mcp/clients',headers:adminHeaders});
   const state=oauth.listConnections(),byId=Object.fromEntries(state.clients.map(c=>[c.client_id,c]));
   assert.equal(byId[old.client.client_id].active_grants,0);assert.equal(byId[fresh.client.client_id].active_grants,1);
   assert.ok(byId[fresh.client.client_id].last_token_at>0);assert.equal(byId[idle.client_id].last_token_at,null);
-  const card=id=>page.body.match(new RegExp(`<article class="oauth-connection">(?:(?!</article>)[\\s\\S])*?${id}[\\s\\S]*?</article>`))?.[0]||'';
-  assert.match(card(fresh.client.client_id),/注册时间/);assert.match(card(fresh.client.client_id),/有效授权<\/dt><dd>1 条/);
-  assert.match(card(fresh.client.client_id),/曾成功授权，最近一次 /);
-  assert.match(card(old.client.client_id),/有效授权<\/dt><dd>无（客户端无法调用/);
-  assert.match(card(idle.client_id),/从未授权/);assert.match(card(idle.client_id),/最近取得令牌<\/dt><dd>无/);
-  assert.ok(page.body.includes(`<dt>客户端</dt><dd>测试客户端 · <code>${fresh.client.client_id}</code>`));
+  assert.match(page.body,/注册时间/);
+  assert.match(page.body,/简报授权<\/dt><dd>现存 1 · 待兑换 0/);
+  assert.match(page.body,/报告授权<\/dt><dd>现存 0 · 待兑换 0/);
+  assert.ok(!page.body.includes('客户端无法调用'));
+  const grants=await app.inject({url:'/admin/mcp/briefings/authorizations',headers:adminHeaders});
+  assert.ok(grants.body.includes(`<dt>客户端<\/dt><dd>测试客户端 · <code>${fresh.client.client_id}</code>`));
 });

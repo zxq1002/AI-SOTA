@@ -102,15 +102,15 @@ const cas = (b) => ({ pending_revision: String(b.pending_revision), current_vers
 
 test('后台新增自定义来源并配置协议，可改名、编辑协议并在公开筛选显示名称',async t=>{
   const {app,service,post}=await fixture(t);
-  const created=await post('/admin/briefings/feeds',{channel_key:'__new__',channel_name:'自建 <Bot>',name:'每日资讯',enabled:'1',transports:'http'});
+  const created=await post('/admin/mcp/briefings/sources/feeds',{channel_key:'__new__',channel_name:'自建 <Bot>',name:'每日资讯',enabled:'1',transports:'http'});
   assert.equal(created.statusCode,303,created.body);
   const source=service.listChannels().find(c=>c.name==='自建 <Bot>');assert.ok(source);
   const feed=service.listFeeds().find(f=>f.channel_key===source.channel_key);assert.deepEqual(feed.transports,['http']);assert.equal(feed.publish_policy,'manual_review');
-  const connections=await app.inject('/admin/briefings/connections');assert.match(connections.body,/自建 &lt;Bot&gt;/);assert.ok(!connections.body.includes('自建 <Bot>'));
-  const missing=await post('/admin/briefings/feeds',{channel_key:'__new__',channel_name:'不应残留',name:'无协议'});assert.equal(missing.statusCode,400);
+  const connections=await app.inject('/admin/mcp/briefings/sources');assert.match(connections.body,/自建 &lt;Bot&gt;/);assert.ok(!connections.body.includes('自建 <Bot>'));
+  const missing=await post('/admin/mcp/briefings/sources/feeds',{channel_key:'__new__',channel_name:'不应残留',name:'无协议'});assert.equal(missing.statusCode,400);
   assert.ok(!service.listChannels().some(c=>c.name==='不应残留'));
-  assert.equal((await post(`/admin/briefings/channels/${source.channel_key}`,{name:'新的来源名称'})).statusCode,303);
-  assert.equal((await post(`/admin/briefings/feeds/${feed.id}`,{name:feed.name,enabled:'1',publish_policy:'manual_review',transports:'mcp'})).statusCode,303);
+  assert.equal((await post(`/admin/mcp/briefings/sources/channels/${source.channel_key}`,{name:'新的来源名称'})).statusCode,303);
+  assert.equal((await post(`/admin/mcp/briefings/sources/feeds/${feed.id}`,{name:feed.name,enabled:'1',publish_policy:'manual_review',transports:'mcp'})).statusCode,303);
   assert.deepEqual(service.getFeed(feed.id).transports,['mcp']);assert.equal(service.getFeed(feed.id).channel_key,source.channel_key);
   const entry=service.submitAdmin(input(feed));service.adoptCandidate(entry.briefing_id,{...service.previewCandidate(entry.briefing_id),publish:true});
   const publicPage=await app.inject('/briefings');assert.match(publicPage.body,/新的来源名称/);
@@ -138,7 +138,7 @@ test('恢复后停用令牌在后台显示停用，且不再提供吊销按钮',
   const {app,service,feed}=await fixture(t);
   const token=service.createToken({name:'恢复前的连接',channel_key:'chatgpt',feed_ids:[feed.id],scopes:['briefings:submit'],transports:['mcp']});
   service.invalidateAfterRestore('test-admin');
-  const page=await app.inject('/admin/briefings/connections');
+  const page=await app.inject('/admin/mcp/briefings/sources');
   assert.match(page.body,/已吊销 \/ 停用/);assert.ok(!page.body.includes(`/tokens/${token.id}/revoke`));
 });
 
@@ -177,12 +177,12 @@ test('真实服务路由闭环：补录隐藏、采用上架、编辑建立候�
 
 test('固定令牌仅签发响应显示明文，管理响应no-store，GET不可再次取得', async (t) => {
   const { app, feed, post } = await fixture(t);
-  const issued = await post('/admin/briefings/tokens', { name: '测试固定连接', channel_key: 'chatgpt', feed_ids: feed.id, scopes: 'briefings:submit', transports: 'mcp' });
+  const issued = await post('/admin/mcp/briefings/sources/tokens', { name: '测试固定连接', channel_key: 'chatgpt', feed_ids: feed.id, scopes: 'briefings:submit', transports: 'mcp' });
   assert.equal(issued.statusCode, 200, issued.body);
   assert.equal(issued.headers['cache-control'], 'no-store');
   const token = issued.body.match(/bsf_[A-Za-z0-9_-]{20,}/)?.[0];
   assert.ok(token);
-  const subsequent = await app.inject('/admin/briefings/connections');
+  const subsequent = await app.inject('/admin/mcp/briefings/sources');
   assert.equal(subsequent.headers['cache-control'], 'no-store');
   assert.ok(!subsequent.body.includes(token));
 });
@@ -244,18 +244,18 @@ test('admin.css 包含隐藏自定义来源输入框与授权选项的样式规�
 test('新增系列可下拉选择已有系列名称或自定义，同一来源下名称不能重复',async t=>{
   const {app,db,service,post,feed}=await fixture(t);
   // 已有系列“前台测试系列”（ChatGPT）出现在下拉中，并注明已用来源
-  const page=(await app.inject('/admin/briefings/connections')).body;
+  const page=(await app.inject('/admin/mcp/briefings/sources')).body;
   assert.match(page,/<select id="feed-name-choice" name="name_choice" data-briefing-name><option value="__custom__">自定义名称…<\/option><optgroup label="已有系列名称"><option value="前台测试系列">前台测试系列（已用于：ChatGPT）<\/option>/);
   assert.match(page,/<div class="field" data-briefing-custom-name><label for="feed-name">自定义系列名称<\/label>/);
   // 选择已有名称用于其他来源
-  assert.equal((await post('/admin/briefings/feeds',{channel_key:'claude',name_choice:'前台测试系列',name:'',enabled:'1',transports:'mcp'})).statusCode,303);
+  assert.equal((await post('/admin/mcp/briefings/sources/feeds',{channel_key:'claude',name_choice:'前台测试系列',name:'',enabled:'1',transports:'mcp'})).statusCode,303);
   assert.ok(service.listFeeds().some(f=>f.channel_key==='claude'&&f.name==='前台测试系列'));
   // 自定义名称
-  assert.equal((await post('/admin/briefings/feeds',{channel_key:'claude',name_choice:'__custom__',name:'Claude 晚报',enabled:'1',transports:'mcp'})).statusCode,303);
+  assert.equal((await post('/admin/mcp/briefings/sources/feeds',{channel_key:'claude',name_choice:'__custom__',name:'Claude 晚报',enabled:'1',transports:'mcp'})).statusCode,303);
   assert.ok(service.listFeeds().some(f=>f.name==='Claude 晚报'));
   // 同一来源下重名（忽略全半角、空白与大小写）被拒，不产生系列
   const before=service.listFeeds().length;
-  assert.equal((await post('/admin/briefings/feeds',{channel_key:'chatgpt',name_choice:'前台测试系列',enabled:'1',transports:'mcp'})).statusCode,409);
+  assert.equal((await post('/admin/mcp/briefings/sources/feeds',{channel_key:'chatgpt',name_choice:'前台测试系列',enabled:'1',transports:'mcp'})).statusCode,409);
   assert.throws(()=>service.createFeed({channel_key:'claude',name:' claude　晚报 ',transports:['mcp']}),e=>e.code==='duplicate_feed_name');
   assert.equal(service.listFeeds().length,before);
   // 改名为同来源已有名称被拒；保留原名修改其他设置不受影响（含历史遗留的重名系列）

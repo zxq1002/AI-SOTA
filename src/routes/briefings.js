@@ -126,30 +126,30 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
       briefings.setAutoPublishPaused(value === '1', actor(req));
       return go(reply, '/admin/briefings');
     });
-    admin.get('/admin/briefings/connections', async (req, reply) => connections(req, reply));
-    admin.post('/admin/briefings/feeds', { bodyLimit: 32768 }, async (req, reply) => {
+    admin.get('/admin/mcp/briefings/sources', async (req, reply) => connections(req, reply));
+    admin.post('/admin/mcp/briefings/sources/feeds', { bodyLimit: 32768 }, async (req, reply) => {
       const b = req.body || {};
       const source = b.channel_key === '__new__' ? { channel_name: text(b.channel_name, '来源名称') } : { channel_key: text(b.channel_key, '来源') };
       // 下拉选择已有名称时以选项为准，“自定义名称…”或无下拉时取输入框
       const name = typeof b.name_choice === 'string' && b.name_choice && b.name_choice !== '__custom__' ? b.name_choice : b.name;
       briefings.createFeed({ ...source, name: text(name, '系列名称'), transports: arrayOf(b.transports), enabled: b.enabled === '1', publish_policy: 'manual_review' }, actor(req));
-      return go(reply, '/admin/briefings/connections');
+      return go(reply, '/admin/mcp/briefings/sources');
     });
-    admin.post('/admin/briefings/feeds/:id', { bodyLimit: 32768 }, async (req, reply) => {
+    admin.post('/admin/mcp/briefings/sources/feeds/:id', { bodyLimit: 32768 }, async (req, reply) => {
       const b = req.body || {};
       briefings.updateFeed(req.params.id, { name: text(b.name, '系列名称'), transports: arrayOf(b.transports), enabled: b.enabled === '1', publish_policy: text(b.publish_policy, '发布策略') }, actor(req));
-      return go(reply, '/admin/briefings/connections');
+      return go(reply, '/admin/mcp/briefings/sources');
     });
-    admin.post('/admin/briefings/channels/:id', { bodyLimit: 16384 }, async (req, reply) => {
+    admin.post('/admin/mcp/briefings/sources/channels/:id', { bodyLimit: 16384 }, async (req, reply) => {
       const b = req.body || {};
       const changes = {};
       if (b.name !== undefined) changes.name = text(b.name, '来源名称');
       if (b.item_format !== undefined) changes.item_format = text(b.item_format, '条目格式');
       briefings.updateChannel(req.params.id, changes, actor(req));
       setFlash(reply, 'ok', '来源设置已保存');
-      return go(reply, '/admin/briefings/connections');
+      return go(reply, '/admin/mcp/briefings/sources');
     });
-    admin.post('/admin/briefings/tokens', { bodyLimit: 32768 }, async (req, reply) => {
+    admin.post('/admin/mcp/briefings/sources/tokens', { bodyLimit: 32768 }, async (req, reply) => {
       const b = req.body || {};
       const input = { name: text(b.name, '用途名称'), channel_key: text(b.channel_key, '来源'),
         feed_ids: arrayOf(b.feed_ids), scopes: arrayOf(b.scopes), transports: arrayOf(b.transports) };
@@ -158,9 +158,9 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
       // Plaintext is rendered in this response only, never stored in a cookie or redirect query.
       return connections(req, reply, created);
     });
-    admin.post('/admin/briefings/tokens/:id/revoke', { bodyLimit: 16384 }, async (req, reply) => {
+    admin.post('/admin/mcp/briefings/sources/tokens/:id/revoke', { bodyLimit: 16384 }, async (req, reply) => {
       briefings.revokeToken(req.params.id, actor(req));
-      return go(reply, '/admin/briefings/connections');
+      return go(reply, '/admin/mcp/briefings/sources');
     });
     admin.get('/admin/briefings/new', async (req, reply) => sendHtml(reply, view.briefingNewPage({ feeds: briefings.listFeeds(), ...adminContext(req, reply) })));
     admin.post('/admin/briefings/new', { bodyLimit: ADMIN_BODY_LIMIT }, async (req, reply) => {

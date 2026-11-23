@@ -25,6 +25,7 @@ const NAV = [
   ['drafts', '/admin/drafts', '待审核'],
   ['topics', '/admin/topics', '议题'],
   ['briefings', '/admin/briefings', '科技资讯'],
+  ['mcp', '/admin/mcp', 'MCP 服务'],
   ['rules', '/admin/rules', '脱敏规则'],
   ['rescan', '/admin/rescan', '全量复查'],
   ['history', '/admin/history', '更新历史识别'],
@@ -32,10 +33,12 @@ const NAV = [
   ['audit', '/admin/audit', '操作记录'],
   ['settings', '/admin/settings', '设置'],
 ];
+const navGroup = (...keys) => keys.map((key) => NAV.find(([k]) => k === key));
 const NAV_GROUPS = [
-  ['报告与发布', NAV.slice(0, 7)],
-  ['内容治理', NAV.slice(7, 10)],
-  ['系统管理', NAV.slice(10)],
+  ['报告与发布', navGroup('reports', 'upload', 'groups', 'categories', 'drafts', 'topics')],
+  ['接入与集成', navGroup('briefings', 'mcp')],
+  ['内容治理', navGroup('rules', 'rescan', 'history')],
+  ['系统管理', navGroup('tokens', 'audit', 'settings')],
 ];
 
 const csrfField = (t) => html`<input type="hidden" name="_csrf" value="${t}">`;
