@@ -15,7 +15,7 @@ const REVOCATION_REASONS = {
 };
 const revocationReason = (reason) => Object.hasOwn(REVOCATION_REASONS, reason) ? REVOCATION_REASONS[reason] : '授权已失效，请重新授权';
 
-export function reportOAuthConnectionsBody({ enabled, resource, state, csrf, message }) {
+export function reportOAuthConnectionsBody({ enabled, resource, state, autoPublish = true, csrf, message }) {
   const at = (ms) => `${dateTime(new Date(ms).toISOString())}（北京时间）`;
   const grantStatus = (grant) => {
     if (grant.revoked_at !== null) return `已吊销：${revocationReason(grant.revoke_reason)}`;
@@ -39,6 +39,12 @@ export function reportOAuthConnectionsBody({ enabled, resource, state, csrf, mes
     ${message ? html`<p class="flash error" role="alert">${message}</p>` : ''}
     <section class="panel"><h2>连接地址</h2><p class="desc">报告发布 MCP 的 OAuth 资源地址。授权由管理员在确认页批准；客户端注册与回调信任在<a href="/admin/oauth">简报 OAuth 管理</a>页共享维护。</p>
       ${enabled ? html`<div class="token-once">${resource}</div>` : html`<p class="flash error" role="alert">尚未配置可信的 HTTPS 站点地址，OAuth 连接暂不可用。</p>`}
+    </section>
+    <section class="panel"><h2>自动上架 <span class="badge ${autoPublish ? 'ok' : 'warn'}">${autoPublish ? '已开启' : '已关闭'}</span></h2>
+      <p class="desc">开启时，经 MCP 提交且未命中敏感词的报告解读直接上架，命中则自动转入待审核；关闭时全部转人工审核。显式要求待审不受此开关影响。</p>
+      <form class="form-actions" method="post" action="/admin/report-oauth/auto-publish">${csrfField(csrf)}
+        <button class="btn ${autoPublish ? '' : 'primary'}" name="enabled" value="${autoPublish ? '0' : '1'}" data-confirm="${autoPublish ? '确认关闭自动上架（MCP 提交全部转待审）' : '确认开启自动上架（干净扫描的 MCP 提交直接上架）'}">${autoPublish ? '关闭自动上架' : '开启自动上架'}</button>
+      </form>
     </section>
     <section class="panel"><h2>授权记录</h2><p class="desc">报告发布权限（reports:publish）与只读权限（reports:read）分离授权；只读客户端无法发布。公开客户端刷新时轮换 refresh token 并严格检测重放；机密客户端保持同一 refresh token 并滑动过期。</p>
       ${state.grants.length ? html`${active.length ? html`<div class="oauth-list">${active.map(grantItem)}</div>` : html`<p class="oauth-empty">当前没有有效授权。</p>`}

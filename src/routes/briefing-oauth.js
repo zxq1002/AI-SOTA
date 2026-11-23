@@ -184,7 +184,7 @@ export function validateCallbackLines(rawText) {
 
 // 必须注册在已有的后台认证和 CSRF 插件内。
 export function registerBriefingOAuthAdmin(admin, {
-  oauth, reportOauth, briefings, ctx = () => ({}), sendHtml = (reply, value, status = 200) => reply.code(status).type('text/html; charset=utf-8').send(String(value)),
+  oauth, reportOauth, briefings, store, ctx = () => ({}), sendHtml = (reply, value, status = 200) => reply.code(status).type('text/html; charset=utf-8').send(String(value)),
   totpSecret = () => '', checkTotp = () => false,
 } = {}) {
   if (!oauth) return;
@@ -319,9 +319,17 @@ export function registerBriefingOAuthAdmin(admin, {
     }
   });
   const reportConnections = (req, reply, message = '', status = 200) => reportPage(req, reply, '报告发布 OAuth 授权', reportOAuthConnectionsBody({
-    enabled: reportOauth.enabled, resource: reportOauth.resource, state: reportOauth.listConnections(), csrf: req.admin.csrf, message,
+    enabled: reportOauth.enabled, resource: reportOauth.resource, state: reportOauth.listConnections(),
+    autoPublish: store ? store.reportMcpAutoPublish() : true, csrf: req.admin.csrf, message,
   }), status);
   admin.get('/admin/report-oauth', (req, reply) => reportConnections(req, reply));
+  // 「MCP 发布自动上架」站点开关（默认开）：关闭后 MCP 提交全部转人工审核
+  admin.post('/admin/report-oauth/auto-publish', (req, reply) => {
+    if (!store) throw new BriefingOAuthError('temporarily_unavailable', '存储不可用', 503);
+    store.setReportMcpAutoPublish(req.body?.enabled !== '0', req.admin.user);
+    headers(reply);
+    return reply.code(303).redirect('/admin/report-oauth');
+  });
   admin.post('/admin/report-oauth/grants/:id/revoke', (req, reply) => {
     reportOauth.revokeGrant(req.params.id, req.admin.user);
     headers(reply);

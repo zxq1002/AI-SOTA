@@ -25,8 +25,9 @@ const FORBIDDEN = [
   [/(^|\/)id_(rsa|ed25519)/, 'SSH 私钥'],
   [/\.(html?|pdf|docx?|pptx|xlsx)$/i, '报告类文件'],
 ];
-// 项目文档：根目录 README、CHANGELOG，docs/ 下一层的文档，字体许可说明；其他 Markdown 视为报告文件
-const MD_ALLOWED = new Set(['README.md', 'CHANGELOG.md', 'public/fonts/README.md']);
+// 项目文档：根目录 README、CHANGELOG，docs/ 下一层的文档，字体许可说明；其他 Markdown 视为报告文件。
+// 例外：src/content/report-format-spec.md 为随镜像部署的格式规约副本（与 .gitignore 的放行规则保持一致）。
+const MD_ALLOWED = new Set(['README.md', 'CHANGELOG.md', 'public/fonts/README.md', 'src/content/report-format-spec.md']);
 export const isProjectDoc = (f) => MD_ALLOWED.has(f) || /^docs\/[^/]+\.md$/.test(f);
 
 // 2. 真实凭据：复用站点的内置规则；test/ 下是构造样例，不查这一类

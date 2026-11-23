@@ -1,5 +1,11 @@
+// 迁移测试用：撤销 v27（报告 MCP 待审草稿终态表）。
+export function undoV27(db) {
+  db.exec('DROP TABLE report_mcp_draft_outcomes;');
+}
+
 // 迁移测试用：撤销 v26（报告发布 MCP 的 OAuth 存储）。
 export function undoV26(db) {
+  undoV27(db);
   db.exec('DROP TABLE report_oauth_codes; DROP TABLE report_oauth_tokens; DROP TABLE report_oauth_grants;');
 }
 

@@ -785,7 +785,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     topicRoutes.registerAdmin(admin);
     subRoutes.registerAdmin(admin);
     briefingRoutes.registerAdmin(admin);
-    registerBriefingOAuthAdmin(admin, { oauth: briefingOAuth, reportOauth: reportOAuth, briefings, config, ctx, sendHtml, totpSecret, checkTotp });
+    registerBriefingOAuthAdmin(admin, { oauth: briefingOAuth, reportOauth: reportOAuth, briefings, store, config, ctx, sendHtml, totpSecret, checkTotp });
 
     admin.post('/admin/logout', async (req, reply) => {
       store.deleteSession(req.admin.sid);

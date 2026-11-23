@@ -26,6 +26,8 @@ reports/
 !/CHANGELOG.md
 !/docs/*.md
 !/public/fonts/README.md
+# 部署内嵌的格式规约副本（生产镜像不含 docs/，由 test/report-publish-guards.test.js 同步守护）
+!/src/content/report-format-spec.md
 
 # 实际环境配置、敏感词表与密钥
 .env
