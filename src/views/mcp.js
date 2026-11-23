@@ -164,8 +164,11 @@ export function mcpClientsBody({ clients, registration, callbacks, candidates, t
       <button class="btn" name="action" value="cleanup">清理一小时前从未授权的客户端</button>
     </form>
   </section>`;
+  const nameCounts = new Map();
+  for (const client of clients) nameCounts.set(client.client_name, (nameCounts.get(client.client_name) || 0) + 1);
+  const sameName = (client) => (nameCounts.get(client.client_name) || 0) > 1;
   const clientItem = (client) => html`<article class="oauth-connection" id="client-${encodeURIComponent(client.client_id)}">
-    <div class="page-head"><strong>${client.client_name}</strong>${badge(client.disabled_at === null, '启用', '停用')}</div>
+    <div class="page-head"><strong>${client.client_name}</strong>${sameName(client) ? html`<span class="badge warn" title="同名仅按客户端自报名称提示；身份仍以 client_id 区分">同名客户端 ${nameCounts.get(client.client_name)} 个</span>` : ''}${badge(client.disabled_at === null, '启用', '停用')}</div>
     <dl class="oauth-facts"><dt>客户端 ID</dt><dd><code>${client.client_id}</code></dd>
       <dt>客户端认证</dt><dd>${client.token_endpoint_auth_method === 'client_secret_basic' ? '机密客户端 · HTTP Basic' : '公共客户端 · none'}</dd>
       <dt>回调地址</dt><dd class="oauth-code">${JSON.parse(client.redirect_uris || '[]').join('、')}</dd>
@@ -194,7 +197,7 @@ export function mcpClientsBody({ clients, registration, callbacks, candidates, t
       <details class="fold"><summary>手动配置其他客户端回调</summary><form method="post" action="/admin/mcp/clients/callbacks">${csrfField(csrf)}<input type="hidden" name="revision" value="${callbacks.revision}"><div class="field"><label for="oauth-trusted-callbacks">允许注册的精确 HTTPS 回调地址</label><textarea id="oauth-trusted-callbacks" name="trusted_redirects" rows="4" spellcheck="false" placeholder="https://你的客户端域名/oauth/callback">${callbacks.uris.join('\n')}</textarea><span class="hint">每行一个，最多 20 个；不支持通配符、片段、用户名密码或 OAuth 响应参数。</span></div><p class="hint">保存会替换此列表。移除回调会停用使用它的已注册客户端，并吊销其授权；重新加入地址后仍需手动恢复客户端并重新授权。</p><div class="field oauth-code-field"><label for="oauth-callback-code">本次验证码</label><input id="oauth-callback-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></div><button class="btn" type="submit" data-confirm="确认更新受信回调" ${enabled && totpEnabled ? '' : raw('disabled')}>保存回调配置</button></form></details>
     </section>
     <details class="fold"><summary>客户端兼容范围</summary><p class="hint">支持云端后端通过动态注册（DCR）接入，授权码与刷新流程均使用可信 MCP 地址作为 resource。机密客户端通过 HTTP Basic 在兑换、刷新和吊销时认证，仍须验证 PKCE；不接受把密钥放进正文或网址。访问 MCP 仍使用 Bearer 访问令牌。目前未提供 CIMD、后台直接创建预注册 client_id、浏览器跨域直连（CORS）或 HTTP localhost 回调；仅支持这些方式的客户端暂不能直接连接，DCR 取得的 client_id 可手工填入支持静态 ID 的客户端。</p></details>
-    <section class="panel"><h2>客户端（${clients.length}）</h2><p class="desc">已授权客户端会保留，方便到期或吊销后重新授权。同名客户端可按注册时间、最近令牌与现存授权区分。</p>
+    <section class="panel"><h2>客户端（${clients.length}）</h2><p class="desc">已授权客户端会保留，方便到期或吊销后重新授权。客户端身份以 <code>client_id</code> 为准；同一个智能体可能因多个连接器注册出多个客户端，同名卡片仅作只读提示，不会合并授权，停用与删除仍按各自 <code>client_id</code> 生效。</p>
       ${clients.length ? html`<div class="oauth-list">${clients.map(clientItem)}</div>` : html`<p class="oauth-empty">尚无客户端。完成首次连接后，客户端会显示在这里。</p>`}
     </section>`;
 }
