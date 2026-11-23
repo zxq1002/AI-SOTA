@@ -80,11 +80,11 @@ test('MCP 待审草稿：同客户端同内容查重返回原稿，不同内容�
   db.close();
 });
 
-test('MCP 待审草稿终态：发布与丢弃都留痕，draft_id 可查 published/discarded 归属', () => {
+test('MCP 待审草稿终态：发布、未上架提交与丢弃分别留痕，draft_id 可查归属', () => {
   const db = openDb(':memory:');
   const store = createStore(db);
   const draft = store.createDraft({
-    sourceName: 'report.md', raw: '# 终稿\n\n```en\na\n```\n\n```zh\n甲\n```', origin: 'mcp', actor: 'client-a',
+    sourceName: 'a.md', raw: '# 终稿\n\n```en\na\n```\n\n```zh\n甲\n```', origin: 'mcp', actor: 'client-a',
     overrides: { title: '终稿', category: 'interpretation' }, mcp: { clientId: 'client-a', reason: 'needs-review' },
   });
   const res = store.commitDraft(draft.id, { publish: true }, 'admin');
@@ -96,15 +96,40 @@ test('MCP 待审草稿终态：发布与丢弃都留痕，draft_id 可查 publis
   assert.equal(outcome.report_id, res.report.id);
   assert.equal(outcome.slug, res.report.slug);
   assert.equal(outcome.client, 'client-a');
+  // 未上架提交（publish: false）→ unpublished，仍附报告归属
+  const draftUnpub = store.createDraft({
+    sourceName: 'b.md', raw: '# 未上架\n\n```en\nb\n```\n\n```zh\n乙\n```', origin: 'mcp', actor: 'client-a',
+    overrides: { title: '未上架', category: 'interpretation' }, mcp: { clientId: 'client-a' },
+  });
+  const unpub = store.commitDraft(draftUnpub.id, { publish: false }, 'admin');
+  assert.notEqual(unpub.report.status, 'published');
+  const outcomeUnpub = store.reportMcpDraftOutcome(draftUnpub.id);
+  assert.equal(outcomeUnpub.state, 'unpublished');
+  assert.equal(outcomeUnpub.report_id, unpub.report.id);
+  // 暂存提交（stage: true，仅已有报告可暂存）→ unpublished
+  const stagedDraft = store.createDraft({
+    sourceName: 'c.md', raw: '# 暂存版\n\n```en\nc\n```\n\n```zh\n丙\n```', origin: 'mcp', actor: 'client-a',
+    overrides: { target: String(unpub.report.id) }, mcp: { clientId: 'client-a' },
+  });
+  store.commitDraft(stagedDraft.id, { stage: true }, 'admin');
+  assert.equal(store.reportMcpDraftOutcome(stagedDraft.id).state, 'unpublished');
+  // 已上架报告提交 publish: false 的新版本：状态保持已上架 → published
+  const publishedTarget = store.createDraft({
+    sourceName: 'a.md', raw: '# 终稿2\n\n```en\nd\n```\n\n```zh\n丁\n```', origin: 'mcp', actor: 'client-a',
+    overrides: { target: String(res.report.id) }, mcp: { clientId: 'client-a' },
+  });
+  store.commitDraft(publishedTarget.id, { publish: false }, 'admin');
+  assert.equal(store.reportMcpDraftOutcome(publishedTarget.id).state, 'published');
   // 丢弃路径
   const draft2 = store.createDraft({
-    sourceName: 'report.md', raw: '# 待丢弃\n\n```en\nb\n```\n\n```zh\n乙\n```', origin: 'mcp', actor: 'client-a',
+    sourceName: 'e.md', raw: '# 待丢弃\n\n```en\ne\n```\n\n```zh\n戊\n```', origin: 'mcp', actor: 'client-a',
     overrides: { title: '待丢弃', category: 'interpretation' }, mcp: { clientId: 'client-a' },
   });
   store.deleteDraft(draft2.id, 'admin');
   const outcome2 = store.reportMcpDraftOutcome(draft2.id);
   assert.equal(outcome2.state, 'discarded');
   assert.equal(outcome2.report_id, null);
+  assert.match(outcome2.at, /^\d{4}-\d{2}-\d{2}T/, 'at 为 ISO 文本，与 drafts/reports 时间列一致');
   // 非 MCP 草稿不留终态
   const plain = store.createDraft({ sourceName: 'web.md', raw: '# 普通待审稿', origin: 'web', actor: 'admin', overrides: { title: 'W' } });
   store.deleteDraft(plain.id, 'admin');

@@ -1082,11 +1082,13 @@ export function createStore(db, { localConfig = {} } = {}) {
     };
     const id = randomBytes(9).toString('base64url');
     const t = now();
+    // 查重键与写入列同源：MCP 草稿的 created_by 固定为客户端标识（与 dedup 查询列一致，避免 PR3 传不同 actor 时查重失效）
+    const createdBy = mcp?.clientId ? String(mcp.clientId).slice(0, 256) : (actor || null);
     // MCP 待审查重：同一客户端提交相同内容且仍有待审草稿时，返回原草稿（幂等回执，不重复建稿、不重复通知）
     if (mcp?.clientId) {
       for (const row of db.all(
         "SELECT * FROM drafts WHERE origin = 'mcp' AND created_by = :client ORDER BY created_at DESC LIMIT 50",
-        { client: String(mcp.clientId).slice(0, 256) },
+        { client: createdBy },
       )) {
         if (JSON.parse(row.meta).mcpSourceSha === meta.mcpSourceSha) {
           const existing = draftView(row);
@@ -1096,7 +1098,7 @@ export function createStore(db, { localConfig = {} } = {}) {
     }
     db.run(`INSERT INTO drafts(id, source_name, raw, meta, target_report_id, origin, created_at, updated_at, created_by)
       VALUES(:id, :sourceName, :raw, :meta, :target, :origin, :t, :t, :actor)`, {
-      id, sourceName: sourceName || null, raw: text, meta: JSON.stringify(meta), target: target ? target.id : null, origin, t, actor: actor || null,
+      id, sourceName: sourceName || null, raw: text, meta: JSON.stringify(meta), target: target ? target.id : null, origin, t, actor: createdBy,
     });
     audit(actor, 'draft.create', sourceName || id, { origin, target: target ? target.slug : null });
     return draftView(db.get('SELECT * FROM drafts WHERE id = :id', { id }));
@@ -1276,10 +1278,13 @@ export function createStore(db, { localConfig = {} } = {}) {
       if (topic) db.run('UPDATE topics SET report_id = :rid, report_version_id = :vid, updated_at = :t WHERE id = :id AND public_id = :pid',
         { rid: report.id, vid: version.id, t, id: topic.id, pid: savedMeta.topicPublicId });
       db.run('DELETE FROM drafts WHERE id = :id', { id: row.id });
-      // MCP 待审草稿终态：审核结束后 drafts 行删除，凭 draft_id 轮询的 Agent 仍可查到 published 归属
-      if (row.origin === 'mcp' && savedMeta.mcpClientId)
+      // MCP 待审草稿终态：审核结束后 drafts 行删除，凭 draft_id 轮询的 Agent 仍可查到归属。
+      // 仅当内容真正上线（非暂存，且直发使状态为已上架，或原报告本已上架）才记 published。
+      if (row.origin === 'mcp' && savedMeta.mcpClientId) {
+        const outcomeState = !stage && (input.publish || report.status === 'published') ? 'published' : 'unpublished';
         db.run(`INSERT OR REPLACE INTO report_mcp_draft_outcomes(draft_id, state, report_id, slug, at, client)
-          VALUES(:id, 'published', :report, :slug, :t, :client)`, { id: row.id, report: report.id, slug: report.slug, t, client: savedMeta.mcpClientId });
+          VALUES(:id, :state, :report, :slug, :t, :client)`, { id: row.id, state: outcomeState, report: report.id, slug: report.slug, t, client: savedMeta.mcpClientId });
+      }
       audit(actor, created ? 'report.create' : 'version.create', report.slug, {
         seq: version.seq, label: meta.label, masked, unchanged, publish: !!input.publish && !stage, stage: stage || undefined,
       });

@@ -1,7 +1,7 @@
 // 报告解读（interpretation 分类）发布的格式规约内嵌副本：生产镜像不含 docs/，
 // MCP 工具 get_interpretation_format_spec 经本模块返回当前部署版本的规约全文与机器可读要点，
 // 保证生成端与站点永远同版（R1）。正文与 docs/report-bilingual-format.md 逐字一致，由
-// test/report-format-spec.test.js 的同步测试守护；规约更新须同时改两处。
+// test/report-publish-guards.test.js 的同步测试守护；规约更新须同时改两处。
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 

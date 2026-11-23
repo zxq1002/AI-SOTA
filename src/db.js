@@ -442,10 +442,11 @@ export const MIGRATIONS = [
   CREATE INDEX idx_report_oauth_codes_grant ON report_oauth_codes(grant_id);
   `,
   // v27：报告发布 MCP 的待审草稿终态。drafts 行在审核结束后物理删除，凭 draft_id 轮询的
-  // Agent 会在批准/丢弃瞬间得到 404；本表留存轻量终态映射（published|discarded + report 归属）。
+  // Agent 会在批准/丢弃瞬间得到 404；本表留存轻量终态映射（published|unpublished|discarded +
+  // report 归属；at 为 ISO 文本，与 drafts/reports 的时间列一致）。
   // 回滚 = DROP 本表（须连同迁移前备份回退）。
   `
-  CREATE TABLE report_mcp_draft_outcomes (draft_id TEXT PRIMARY KEY,state TEXT NOT NULL CHECK(state IN ('published','discarded')),report_id INTEGER,slug TEXT,at INTEGER NOT NULL,client TEXT);
+  CREATE TABLE report_mcp_draft_outcomes (draft_id TEXT PRIMARY KEY,state TEXT NOT NULL CHECK(state IN ('published','unpublished','discarded')),report_id INTEGER,slug TEXT,at TEXT NOT NULL,client TEXT);
   CREATE INDEX idx_report_mcp_draft_outcomes_report ON report_mcp_draft_outcomes(report_id);
   `,
 ];
