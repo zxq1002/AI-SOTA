@@ -39,9 +39,11 @@ import { createReportOAuth } from './services/report-oauth.js';
 import { createBriefingRoutes } from './routes/briefings.js';
 import { topicDraft } from './lib/briefing-items.js';
 import { registerBriefingIngest } from './routes/briefing-ingest.js';
+import { registerReportMcp } from './routes/report-mcp.js';
 import { registerBriefingOAuth, registerBriefingOAuthAdmin } from './routes/briefing-oauth.js';
 import { readNotifySettings } from './lib/admin-notify.js';
 import { createBriefingPendingNotifier } from './lib/briefing-notify.js';
+import { createReportMcpPendingNotifier } from './lib/report-mcp-notify.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = join(ROOT, 'public');
@@ -528,6 +530,10 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   registerBriefingIngest(app, { briefings, oauth: briefingOAuth, config, log: app.log,
     onPendingReview: createBriefingPendingNotifier({ db, config, briefings, pusher, mailer, log: app.log }) });
   registerBriefingOAuth(app, { oauth: briefingOAuth, reportOauth: reportOAuth, briefings, config, sendHtml });
+  // 报告发布 MCP（/mcp/reports）：通用服务 + 分类工具注册表（本期仅报告解读）
+  registerReportMcp(app, { oauth: reportOAuth, store, config, log: app.log,
+    onPendingReview: createReportMcpPendingNotifier({ db, config, pusher, mailer, log: app.log }),
+    onPublished: reportChanged });
 
   // 访问控制：未上架仅管理员可见；私密需口令
   function resolveReport(req, reply) {

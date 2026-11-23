@@ -1,6 +1,6 @@
 # 科技资讯简报
 
-> 版本 v1.42.0 · 更新日期 2026-11-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.43.0 · 更新日期 2026-11-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 简报独立于普通报告及讨论议题，公开入口为 `/briefings`。推送来源、系列、归属日、标题、生成／接收／上架时间、正文及新闻引用分别展示；原报告首页、分类、RSS 和发布令牌不混入简报。首期简报只提供 HTML 页面，不加入报告 sitemap、RSS 或 Markdown 内容协商。公开系列筛选只显示有上架简报的系列；停用机器接收不隐藏已有上架内容。筛选栏常用条件（关键词、来源、系列）一行排开，日期范围与标签在“更多条件”中，默认折叠、已设置时展开。
 
@@ -60,7 +60,7 @@ HTTP 提交：`POST /briefings-api/v1/briefings`，Authorization 为 Bearer 固�
 
 要求可信 HTTPS `PUBLIC_URL`，后台已配置 TOTP。OAuth 是 MCP 的授权方式，适用于预置和自定义来源；系列必须启用推送并允许 MCP。HTTP-only 系列不出现在确认页，服务端也拒绝伪造选择。每份授权限定同一来源下的指定系列及提交／查询权限，来源由服务端核对实际系列归属，不能由客户端名称推断。客户端品牌与简报来源可以不同。唯一 MCP 地址为 `{PUBLIC_URL}/mcp/briefings`，不要添加末尾斜杠、查询或改变路径大小写。
 
-自 v1.41.0 起 OAuth 支持多个 MCP 资源：客户端注册表与受信回调两个资源共用（在简报的 OAuth 连接页维护）；授权、令牌与授权码按资源物理隔离，简报凭据不能访问报告资源，反之亦然。报告发布 MCP（`{PUBLIC_URL}/mcp/reports`，`reports:publish`/`reports:read` 权限）的授权确认与吊销在后台「报告发布 OAuth 授权」页（`/admin/report-oauth`）单独管理；该页含「MCP 发布自动上架」开关（默认开：干净扫描的 MCP 提交直接上架、命中转待审；关闭后全部转人工审核），并记录 MCP 待审草稿的终态（发布后凭 draft_id 可查报告归属，丢弃同样留痕）；在共享连接页停用或删除客户端会同时吊销两个资源的授权。
+自 v1.41.0 起 OAuth 支持多个 MCP 资源：客户端注册表与受信回调两个资源共用（在简报的 OAuth 连接页维护）；授权、令牌与授权码按资源物理隔离，简报凭据不能访问报告资源，反之亦然。报告发布 MCP（`{PUBLIC_URL}/mcp/reports`，`reports:publish`/`reports:read` 权限，v1.43.0 起可用三个工具：查格式规约、发布报告解读、查发布状态）的授权确认与吊销在后台「报告发布 OAuth 授权」页（`/admin/report-oauth`）单独管理；该页含「MCP 发布自动上架」开关（默认开：干净扫描的 MCP 提交直接上架、命中转待审；关闭后全部转人工审核），并记录 MCP 待审草稿的终态（发布后凭 draft_id 可查报告归属，丢弃同样留痕）；在共享连接页停用或删除客户端会同时吊销两个资源的授权。
 
 配置位置：使用 GitHub Actions 部署时，在仓库 Settings → Secrets and variables → Actions 的 `DEPLOY_ENV` 中设置 `DOMAIN=你的域名`，然后执行 deploy；本机部署则编辑 `deploy/deploy.env` 后重新部署。使用本项目部署脚本的 HTTPS 模式时，`PUBLIC_URL` 可省略，默认自动设为 `https://DOMAIN`，仅在需要指定不同对外地址时显式设置；已有地址正常识别时无需修改 Secret。直接使用 Docker 或 Node 启动应用、不经过部署脚本时，仍需在应用环境中提供可信的 HTTPS `PUBLIC_URL`。本项目的 Caddy 部署会自动申请 HTTPS 证书。连接页显示“HTTPS 已配置”表示应用已识别可信地址，不替代公网证书和连通性验证。
 
