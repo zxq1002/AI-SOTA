@@ -1,6 +1,6 @@
 # 安全与敏感信息
 
-> 版本 v1.43.1 · 更新日期 2026-11-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.44.0 · 更新日期 2026-11-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 面向互联网的安全设计、报告内容的敏感信息检测与脱敏，以及代码仓库的去敏约束。讨论执行器的隔离与边界见[议题申请与讨论执行器 §6](discussion-worker.md#6-安全边界)。
 
@@ -121,3 +121,5 @@ flowchart LR
 ## 简报 OAuth 接入边界
 
 客户端支持 none 与 client_secret_basic，均须 PKCE S256，客户端密钥仅在 DCR 注册响应返回，库中只存摘要；MCP 访问使用 Bearer 访问令牌。客户端认证失败统一返回 invalid_client，不消耗真实授权链的限流额度；不记录 Authorization、密钥、code、state 或 verifier；被拒请求只按白名单记录协议参数用于诊断，并限制日志速率；MCP 与 HTTP 推送接口的被拒请求同样只记录请求形状（方法、协议版本、字段名、客户端名称），不记录参数值、正文与令牌。刷新缩小 scope 会约束新 access token，接收及最终写入均按实际令牌权限复核；原授权和旧访问令牌不会因此自动收窄。具体接入条件及暂不支持的客户端见[科技资讯简报](tech-briefings.md#3-mcp-oauth-授权)。
+
+后台 MCP 管理页统一位于 `/admin/mcp`，响应带 `Cache-Control: no-store` 与 `Referrer-Policy: same-origin`；回调配置与待确认回调沿用 `bodyLimit`、CSRF 与 TOTP 校验。简报 HTTP 状态查询只接受具有 `briefings:read-own` 和对应系列权限的固定令牌，简报与报告两类 OAuth 访问令牌均拒绝；简报 OAuth 的 scope 与系列校验在 `/mcp/briefings` 完成。

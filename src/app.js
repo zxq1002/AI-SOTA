@@ -41,6 +41,7 @@ import { topicDraft } from './lib/briefing-items.js';
 import { registerBriefingIngest } from './routes/briefing-ingest.js';
 import { registerReportMcp } from './routes/report-mcp.js';
 import { registerBriefingOAuth, registerBriefingOAuthAdmin } from './routes/briefing-oauth.js';
+import { registerMcpAdmin } from './routes/mcp-admin.js';
 import { readNotifySettings } from './lib/admin-notify.js';
 import { createBriefingPendingNotifier } from './lib/briefing-notify.js';
 import { createReportMcpPendingNotifier } from './lib/report-mcp-notify.js';
@@ -173,7 +174,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const labels = { replay: '简报连接因令牌重放已吊销', expires_7_days: '简报连接将在七天内到期', expires_1_day: '简报连接将在一天内到期' };
     const title = labels[notice.type] || '简报连接需要处理';
     const origin = trustedSiteOrigin(config.publicUrl);
-    const content = `${title}。请在后台 OAuth 连接页检查并重新授权。${origin ? `\n${origin}/admin/oauth` : ''}`;
+    const content = `${title}。请在后台「MCP 服务 → 科技资讯简报 MCP → 授权管理」检查并重新授权。${origin ? `\n${origin}/admin/mcp/briefings/authorizations` : ''}`;
     const jobs = [];
     if (pusher && settings.push.enabled) jobs.push(Promise.resolve().then(() => pusher.send({ title, content, channel: settings.push.channel })));
     if (mailer && settings.mail.enabled && settings.mail.to) jobs.push(Promise.resolve().then(() => mailer.send({ to: settings.mail.to, subject: `【${config.siteTitle}】${title}`, text: content })));
@@ -189,7 +190,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const labels = { replay: '报告发布连接因令牌重放已吊销', expires_7_days: '报告发布连接将在七天内到期', expires_1_day: '报告发布连接将在一天内到期' };
     const title = labels[notice.type] || '报告发布连接需要处理';
     const origin = trustedSiteOrigin(config.publicUrl);
-    const content = `${title}。请在后台报告发布授权页检查并重新授权。${origin ? `\n${origin}/admin/report-oauth` : ''}`;
+    const content = `${title}。请在后台「MCP 服务 → 报告发布 MCP → 授权管理」检查并重新授权。${origin ? `\n${origin}/admin/mcp/reports/authorizations` : ''}`;
     const jobs = [];
     if (pusher && settings.push.enabled) jobs.push(Promise.resolve().then(() => pusher.send({ title, content, channel: settings.push.channel })));
     if (mailer && settings.mail.enabled && settings.mail.to) jobs.push(Promise.resolve().then(() => mailer.send({ to: settings.mail.to, subject: `【${config.siteTitle}】${title}`, text: content })));
@@ -367,6 +368,11 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return true;
   }
 
+  const pathOnly = (url) => String(url || '').split('?')[0];
+  const isMcpAdminPath = (url) => { const p = pathOnly(url); return p === '/admin/mcp' || p.startsWith('/admin/mcp/'); };
+  const isBriefingAdminPath = (url) => { const p = pathOnly(url); return p === '/admin/briefings' || p.startsWith('/admin/briefings/') || p === '/admin/mcp/briefings/sources' || p.startsWith('/admin/mcp/briefings/sources/'); };
+  const isSanitizedAdminPath = (url) => isBriefingAdminPath(url) || isMcpAdminPath(url) || url.startsWith('/admin/oauth/') || url.startsWith('/admin/report-oauth/');
+
   // ---------- 安全响应头 ----------
   app.addHook('onSend', async (req, reply, payload) => {
     for (const [name, value] of Object.entries(BASE_SECURITY_HEADERS)) reply.header(name, value);
@@ -374,7 +380,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const oauthPage = oauthConsent || req.url.startsWith('/oauth/');
     // 授权确认页用 same-origin：跳回客户端回调时不带 Referer，而本站表单提交仍带真实 Origin；
     // no-referrer 会让浏览器提交 Origin: null，被后台同源校验拒绝。
-    reply.header('Referrer-Policy', oauthConsent ? 'same-origin' : oauthPage ? 'no-referrer' : 'strict-origin-when-cross-origin');
+    reply.header('Referrer-Policy', oauthConsent || isMcpAdminPath(req.url) ? 'same-origin' : oauthPage ? 'no-referrer' : 'strict-origin-when-cross-origin');
     const type = String(reply.getHeader('content-type') || '');
     if (type.startsWith('text/html')) reply.header('Content-Security-Policy', oauthConsent
       ? CSP.split('; ').filter((directive) => !directive.startsWith('form-action ')).join('; ') : CSP);
@@ -427,13 +433,13 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   app.setErrorHandler((err, req, reply) => {
     const status = err instanceof UserError ? err.status : (err.statusCode && err.statusCode < 500 ? err.statusCode : 500);
     if (status >= 500) {
-      if (isBriefingMachinePath(req.url) || req.url.startsWith('/admin/briefings') || req.url.startsWith('/admin/oauth/')) {
+      if (isBriefingMachinePath(req.url) || isSanitizedAdminPath(req.url)) {
         req.log.error({ code: 'BRIEFING_REQUEST_FAILED' }, '简报请求处理失败');
       } else req.log.error(err);
     }
     const message = status >= 500 ? '服务器内部错误，请查看日志' : (err.code === 'FST_REQ_FILE_TOO_LARGE' ? `文件超过 ${config.maxUploadMB} MB 限制` : err.message);
     if (req.url.startsWith('/api/') || req.url.startsWith('/internal/') || isBriefingMachinePath(req.url)) return reply.code(status).send({ error: message });
-    if (req.admin && req.url.startsWith('/admin/briefings') && status < 500) {
+    if (req.admin && isBriefingAdminPath(req.url) && status < 500) {
       return sendHtml(reply, pub.messagePage({ title: '简报操作未完成', message, assetVer, isAdmin: true }), status);
     }
     if (req.admin && req.url.startsWith('/admin') && req.method === 'POST' && status < 500) {
@@ -791,7 +797,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     topicRoutes.registerAdmin(admin);
     subRoutes.registerAdmin(admin);
     briefingRoutes.registerAdmin(admin);
-    registerBriefingOAuthAdmin(admin, { oauth: briefingOAuth, reportOauth: reportOAuth, briefings, store, config, ctx, sendHtml, totpSecret, checkTotp });
+    registerBriefingOAuthAdmin(admin, { oauth: briefingOAuth, reportOauth: reportOAuth, briefings, ctx, sendHtml, totpSecret, checkTotp });
+    registerMcpAdmin(admin, { oauth: briefingOAuth, reportOauth: reportOAuth, briefings, store, ctx, sendHtml, totpSecret, checkTotp, tx: (fn) => db.tx(fn) });
 
     admin.post('/admin/logout', async (req, reply) => {
       store.deleteSession(req.admin.sid);

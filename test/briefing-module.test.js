@@ -177,7 +177,7 @@ test('到期提醒复用管理员通知设置并去重，恢复保护失效凭�
   const time=Date.now(),feed=app.briefings.createFeed({name:'提醒测试',channel_key:'chatgpt'},'admin');
   db.run("INSERT INTO briefing_oauth_clients(client_id,client_name,redirect_uris,created_at,first_authorized_at) VALUES('notice-client','提醒连接','[]',:time,:time)",{time});
   db.run("INSERT INTO briefing_oauth_grants(grant_id,client_id,channel_key,feed_ids,scope,offline_access,resource,authorized_at,idle_expires_at,absolute_expires_at) VALUES('notice-grant','notice-client','chatgpt',:feeds,'briefings:submit',1,'https://briefings.test/mcp/briefings',:time,:idle,:absolute)",{feeds:JSON.stringify([feed.id]),time,idle:time+30*86400000,absolute:time+6*86400000});
-  const first=await app.briefingOAuth.maintain();assert.equal(first.notificationsSent,1);assert.equal(sent.length,1);assert.equal(sent[0].channel,'cmcc');assert.match(sent[0].content,/https:\/\/briefings.test\/admin\/oauth/);
+  const first=await app.briefingOAuth.maintain();assert.equal(first.notificationsSent,1);assert.equal(sent.length,1);assert.equal(sent[0].channel,'cmcc');assert.match(sent[0].content,/https:\/\/briefings.test\/admin\/mcp\/briefings\/authorizations/);
   await app.briefingOAuth.maintain();assert.equal(sent.length,1);
   db.tx(()=>{app.briefings.invalidateAfterRestore('test');app.briefingOAuth.invalidateAfterRestore('test');app.store.deleteAllSessions();});
   assert.equal(app.briefings.getAutoPublishState().paused,true);
@@ -291,20 +291,20 @@ test('条目格式按来源在后台设置：回执带格式自检，新来源�
   assert.match(detail,/条目识别（标准格式 v1）：<strong>未识别<\/strong>，编号须从 1 起连续/,'待审候选的自检');
   assert.match(detail,/条目识别（标准格式 v1）：识别 3 条。/,'当前版本的自检');
   // 设置页：每个来源可选格式，模板可复制
-  const page=(await get('/admin/briefings/connections')).body;
+  const page=(await get('/admin/mcp/briefings/sources')).body;
   assert.ok(page.includes(BRIEFING_PROMPT_TEMPLATE.split('\n')[0]),'设置页展示提示词模板');
-  assert.match(page,/action="\/admin\/briefings\/channels\/muse"[\s\S]*?<option value="standard_v1" selected>标准格式 v1<\/option>/);
+  assert.match(page,/action="\/admin\/mcp\/briefings\/sources\/channels\/muse"[\s\S]*?<option value="standard_v1" selected>标准格式 v1<\/option>/);
   // 预置来源可改格式（不改名）；改为不识别后前台回退原卡片，修改记入操作记录
-  const saved=await post('/admin/briefings/channels/muse',{item_format:'none'});assert.equal(saved.statusCode,303);
+  const saved=await post('/admin/mcp/briefings/sources/channels/muse',{item_format:'none'});assert.equal(saved.statusCode,303);
   assert.equal(db.get("SELECT item_format FROM briefing_channels WHERE channel_key='muse'").item_format,'none');
   assert.equal(db.get("SELECT name FROM briefing_channels WHERE channel_key='muse'").name,'Muse');
   assert.ok(!(await app.inject('/briefings')).body.includes('has-items'),'不识别时按原卡片展示');
   assert.ok(db.get("SELECT detail FROM audit WHERE action='briefing.source_item_format'").detail.includes('"to":"none"'));
-  assert.equal((await post('/admin/briefings/channels/muse',{item_format:'standard_v2'})).statusCode,400,'未知格式被拒绝');
-  assert.equal((await post('/admin/briefings/channels/muse',{item_format:'chatgpt_legacy'})).statusCode,400,'旧写法只读兼容，不可选择');
+  assert.equal((await post('/admin/mcp/briefings/sources/channels/muse',{item_format:'standard_v2'})).statusCode,400,'未知格式被拒绝');
+  assert.equal((await post('/admin/mcp/briefings/sources/channels/muse',{item_format:'chatgpt_legacy'})).statusCode,400,'旧写法只读兼容，不可选择');
   assert.ok(!page.includes('chatgpt_legacy'),'设置页不提供旧写法选项');
   // 新增自定义来源默认标准格式
-  const created=await post('/admin/briefings/feeds',{channel_key:'__new__',channel_name:'自建情报 Agent',name:'情报日报',transports:'http',enabled:'1'});
+  const created=await post('/admin/mcp/briefings/sources/feeds',{channel_key:'__new__',channel_name:'自建情报 Agent',name:'情报日报',transports:'http',enabled:'1'});
   assert.equal(created.statusCode,303);
   assert.equal(db.get("SELECT item_format FROM briefing_channels WHERE name='自建情报 Agent'").item_format,'standard_v1');
 });
@@ -349,16 +349,16 @@ test('格式自检的回执快照与来源设置的原子保存',async t=>{
   assert.deepEqual(missing.item_check.issues,['第 1 条缺少来源括号（来源 · 日期 · 类型）']);
   assert.match((await get(`/admin/briefings/${b.id}`)).body,/<li>第 1 条缺少来源括号（来源 · 日期 · 类型）<\/li>/);
   // 改名与非法格式一起提交：整体失败，名称、格式与审计都不变
-  const created=await post('/admin/briefings/feeds',{channel_key:'__new__',channel_name:'Origin Agent',name:'情报日报',transports:'http',enabled:'1'});
+  const created=await post('/admin/mcp/briefings/sources/feeds',{channel_key:'__new__',channel_name:'Origin Agent',name:'情报日报',transports:'http',enabled:'1'});
   assert.equal(created.statusCode,303);
   const key=db.get("SELECT channel_key FROM briefing_channels WHERE name='Origin Agent'").channel_key;
   const audits=()=>db.get("SELECT COUNT(*) AS n FROM audit WHERE action IN ('briefing.source_rename','briefing.source_item_format')").n;
   const before=audits();
-  assert.equal((await post(`/admin/briefings/channels/${key}`,{name:'Renamed Agent',item_format:'bogus'})).statusCode,400);
+  assert.equal((await post(`/admin/mcp/briefings/sources/channels/${key}`,{name:'Renamed Agent',item_format:'bogus'})).statusCode,400);
   assert.deepEqual({...db.get('SELECT name,item_format FROM briefing_channels WHERE channel_key=:key',{key})},{name:'Origin Agent',item_format:'standard_v1'});
   assert.equal(audits(),before,'失败请求不留审计');
   // 合法时名称与格式同时保存，各记一条审计
-  assert.equal((await post(`/admin/briefings/channels/${key}`,{name:'Renamed Agent',item_format:'none'})).statusCode,303);
+  assert.equal((await post(`/admin/mcp/briefings/sources/channels/${key}`,{name:'Renamed Agent',item_format:'none'})).statusCode,303);
   assert.deepEqual({...db.get('SELECT name,item_format FROM briefing_channels WHERE channel_key=:key',{key})},{name:'Renamed Agent',item_format:'none'});
   assert.equal(audits(),before+2);
 });

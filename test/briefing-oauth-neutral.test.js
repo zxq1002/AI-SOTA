@@ -8,6 +8,7 @@ import { createStore } from '../src/services/store.js';
 import { createBriefingStore } from '../src/services/briefings.js';
 import { createBriefingOAuth, callbackCandidateKey as key } from '../src/services/briefing-oauth.js';
 import { registerBriefingOAuthAdmin } from '../src/routes/briefing-oauth.js';
+import { registerMcpAdmin } from '../src/routes/mcp-admin.js';
 
 const verifier = 'test-verifier-'.repeat(5);
 const challenge = createHash('sha256').update(verifier).digest('base64url');
@@ -224,6 +225,12 @@ async function routes(t, { configured = true } = {}) {
       totpSecret: () => (configured ? 'configured' : ''),
       checkTotp: (value) => value === '123456',
     });
+    registerMcpAdmin(admin, {
+      oauth: f.oauth,
+      briefings: f.briefings,
+      totpSecret: () => (configured ? 'configured' : ''),
+      checkTotp: (value) => value === '123456',
+    });
   });
   await app.ready();
   t.after(() => app.close());
@@ -231,7 +238,7 @@ async function routes(t, { configured = true } = {}) {
   const post = (body, extra = {}) =>
     app.inject({
       method: 'POST',
-      url: '/admin/oauth/callbacks',
+      url: '/admin/mcp/clients/callbacks',
       headers: { ...headers, ...extra },
       payload: new URLSearchParams({
         _csrf: 'csrf',
@@ -255,9 +262,9 @@ test('回调管理由后台登录、CSRF、已配置 TOTP 和配置修订保护�
   assert.equal((await f.post({})).statusCode, 303);
   assert.equal((await f.post({ trusted_redirects: alternate })).statusCode, 409);
   assert.deepEqual(f.oauth.trustedRedirects().uris, [callback]);
-  const page = await f.app.inject({ url: '/admin/oauth', headers: f.headers });
-  assert.match(page.body, /OAuth 授权管理/);
-  assert.match(page.body, /所有简报来源/);
+  const page = await f.app.inject({ url: '/admin/mcp/clients', headers: f.headers });
+  assert.match(page.body, /MCP 客户端与回调/);
+  assert.match(page.body, /客户端注册表与回调信任由两个 MCP 服务共用/);
   assert.match(page.body, /https:\/\/agent.example.test:8443\/oauth\/callback\?deployment=cloud/);
   assert.equal(page.headers['cache-control'], 'no-store');
   const unconfigured = await routes(t, { configured: false });
@@ -360,8 +367,8 @@ test('待确认回调的信任须登录、CSRF 与 TOTP，忽略无需验证码�
   const f = await routes(t);
   f.oauth.openRegistration();
   assert.throws(() => f.oauth.register({ client_name: '<script>x</script>', redirect_uris: [callback], token_endpoint_auth_method: 'none' }, { ip: '127.0.0.1' }), hasError('invalid_redirect_uri'));
-  const post = (body, extra = {}) => f.app.inject({ method: 'POST', url: '/admin/oauth/callbacks/candidates', headers: { ...f.headers, ...extra }, payload: new URLSearchParams({ _csrf: 'csrf', action: 'trust', candidate: key(callback), revision: '0', code: '123456', ...body }).toString() });
-  const page = (await f.app.inject({ url: '/admin/oauth', headers: f.headers })).body;
+  const post = (body, extra = {}) => f.app.inject({ method: 'POST', url: '/admin/mcp/clients/callbacks/candidates', headers: { ...f.headers, ...extra }, payload: new URLSearchParams({ _csrf: 'csrf', action: 'trust', candidate: key(callback), revision: '0', code: '123456', ...body }).toString() });
+  const page = (await f.app.inject({ url: '/admin/mcp/clients', headers: f.headers })).body;
   assert.match(page, /待确认回调（1）/);
   assert.ok(page.includes('&lt;script&gt;x&lt;/script&gt;') && !page.includes('<script>x</script>'));
   assert.equal((await post({}, { 'x-admin': '' })).statusCode, 401);
@@ -372,7 +379,7 @@ test('待确认回调的信任须登录、CSRF 与 TOTP，忽略无需验证码�
   assert.deepEqual(f.oauth.trustedRedirects().uris, []);
   assert.equal((await post({})).statusCode, 303);
   assert.deepEqual(f.oauth.trustedRedirects().uris, [callback]);
-  assert.match((await f.app.inject({ url: '/admin/oauth', headers: f.headers })).body, /暂无待确认回调/);
+  assert.match((await f.app.inject({ url: '/admin/mcp/clients', headers: f.headers })).body, /暂无待确认回调/);
   // 忽略
   assert.throws(() => f.oauth.register({ client_name: 'other', redirect_uris: [alternate], token_endpoint_auth_method: 'none' }, { ip: '127.0.0.2' }), hasError('invalid_redirect_uri'));
   assert.equal((await post({ action: 'dismiss', candidate: key(alternate), code: '' })).statusCode, 303);
@@ -388,13 +395,13 @@ test('待确认回调可勾选多条，用一个验证码一次信任或一次�
   );
   f.oauth.openRegistration();
   assert.throws(() => f.oauth.register({ client_name: 'Google', redirect_uris: gemini }, { ip: '127.0.0.1' }), hasError('invalid_redirect_uri'));
-  const page = (await f.app.inject({ url: '/admin/oauth', headers: f.headers })).body;
+  const page = (await f.app.inject({ url: '/admin/mcp/clients', headers: f.headers })).body;
   assert.match(page, /待确认回调（6）/);
   assert.equal((page.match(/name="candidate" value="[0-9a-f]{64}"/g) || []).length, 6, '每条一个勾选框，值为地址摘要');
   assert.ok(gemini.every((u) => page.includes(`value="${key(u)}"`)));
-  assert.equal((page.match(/action="\/admin\/oauth\/callbacks\/candidates"/g) || []).length, 1, '只有一个表单');
+  assert.equal((page.match(/action="\/admin\/mcp\/clients\/callbacks\/candidates"/g) || []).length, 1, '只有一个表单');
   assert.match(page, /data-check-all="candidate"/);
-  const post = (pairs) => f.app.inject({ method: 'POST', url: '/admin/oauth/callbacks/candidates', headers: f.headers, payload: new URLSearchParams([['_csrf', 'csrf'], ...pairs]).toString() });
+  const post = (pairs) => f.app.inject({ method: 'POST', url: '/admin/mcp/clients/callbacks/candidates', headers: f.headers, payload: new URLSearchParams([['_csrf', 'csrf'], ...pairs]).toString() });
   // 未勾选
   assert.equal((await post([['action', 'trust'], ['revision', '0'], ['code', '123456']])).statusCode, 400);
   // 含一条不在待确认列表的地址：整体拒绝，不信任任何一条；摘要格式不对直接拒绝
@@ -429,7 +436,7 @@ test('一次信任 20 条最长回调（含转义字符或国际化域名）的�
     assert.equal(f.oauth.callbackCandidates().length, 20, name);
     const payload = new URLSearchParams([['_csrf', 'csrf'], ['action', 'trust'], ['revision', '0'], ['code', '123456'], ...uris.map((u) => ['candidate', key(u)])]).toString();
     assert.ok(payload.length < 2000, `${name} 正文 ${payload.length} 字节`);
-    const res = await f.app.inject({ method: 'POST', url: '/admin/oauth/callbacks/candidates', headers: f.headers, payload });
+    const res = await f.app.inject({ method: 'POST', url: '/admin/mcp/clients/callbacks/candidates', headers: f.headers, payload });
     assert.equal(res.statusCode, 303, `${name}: ${res.body.slice(0, 200)}`);
     assert.equal(f.oauth.trustedRedirects().uris.length, 20, name);
     assert.deepEqual(f.oauth.callbackCandidates(), [], name);

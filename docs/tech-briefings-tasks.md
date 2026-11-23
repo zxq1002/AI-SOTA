@@ -1,6 +1,6 @@
 # 科技资讯简报实施与验收
 
-> 版本 v1.43.1 · 更新日期 2026-11-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.44.0 · 更新日期 2026-11-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 实施依据：科技资讯简报设计 v1.4（2026-10-13），初始代码基线 main `659c61a`（v1.14.2）；2026-10-14 已变基到 `87a6a0c`（v1.17.0），简报候选版本调整为 v1.18.0，功能分支 `feature/tech-briefings-v1.18`。本模块独立于报告与讨论执行器；合格机器新槽首稿可按系列策略自动发布，其他输入待审，新增系列默认人工审核。
 
@@ -319,7 +319,7 @@ ChatGPT 授权打通后，提交工具要求 `feed_id`，但智能体只能从�
 - 新增系列表单的“系列名称”改为下拉：首项“自定义名称…”展开输入框，其后为已有系列名称（注明已用于的来源）。路由以下拉选项为准，选“自定义名称…”或无下拉时取输入框。
 - `feedInput` 在新建与改名时检查同一来源下的重名（NFKC、空白折叠、忽略大小写），返回 409 `duplicate_feed_name`；名称未变时不检查，兼容历史重名系列。
 - `register` 在注册窗口内拒绝未登记回调前，把格式合规、非内置规则的地址记入 meta `briefing_oauth_callback_candidates`（客户端自报名称去控制字符、截断 80 字，首次与最近时间、次数；24 小时过期，最多 20 条）。窗口外在此之前已拒绝，不写入。
-- 新增 `trustCandidate`（按配置修订号经 `setTrustedRedirects` 原子加入，移出待确认）与 `dismissCandidate`；路由 `POST /admin/oauth/callbacks/candidates` 的信任须 TOTP，忽略无需验证码；后台“受信客户端回调”显示待确认列表，原手动登记收进“手动配置其他客户端回调”。
+- 新增 `trustCandidate`（按配置修订号经 `setTrustedRedirects` 原子加入，移出待确认）与 `dismissCandidate`；路由 `POST /admin/oauth/callbacks/candidates`（后迁至 `POST /admin/mcp/clients/callbacks/candidates`）的信任须 TOTP，忽略无需验证码；后台“受信客户端回调”显示待确认列表，原手动登记收进“手动配置其他客户端回调”。
 - 测试：下拉渲染与转义、选择已有名称与自定义、同来源重名拒绝（含全角与大小写）、改名重名拒绝、历史重名可改其他设置；待确认回调仅在窗口内、格式合规且非内置时记录，次数累计、修订冲突、信任后可注册、忽略、24 小时过期、20 条上限、名称清洗；路由的登录、CSRF、TOTP 校验与错误不回显验证码，页面转义自报名称。
 
 ## 28. 列表条目标题与议题联动（v1.26.0，2026-10-20）

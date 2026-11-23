@@ -1,8 +1,8 @@
 import { BriefingOAuthError } from '../services/briefing-oauth.js';
 import { html } from '../lib/html.js';
 import { adminLayout } from '../views/admin.js';
-import { briefingOAuthConnectionsBody, briefingOAuthConsentBody } from '../views/briefing-oauth.js';
-import { reportOAuthConnectionsBody, reportOAuthConsentBody } from '../views/report-oauth.js';
+import { briefingOAuthConsentBody } from '../views/briefing-oauth.js';
+import { reportOAuthConsentBody } from '../views/report-oauth.js';
 import { createThrottle, clientKey } from '../lib/auth.js';
 
 const MACHINE_CONFIG = { briefingMachine: true, briefingOAuth: true };
@@ -183,19 +183,18 @@ export function validateCallbackLines(rawText) {
 }
 
 // 必须注册在已有的后台认证和 CSRF 插件内。
+// 管理页面已迁到 /admin/mcp（routes/mcp-admin.js）；本函数只保留授权确认页，
+// 其地址是 OAuth 流程的一部分，保持 /admin/*/consent/:id 不变。
 export function registerBriefingOAuthAdmin(admin, {
-  oauth, reportOauth, briefings, store, ctx = () => ({}), sendHtml = (reply, value, status = 200) => reply.code(status).type('text/html; charset=utf-8').send(String(value)),
+  oauth, reportOauth, briefings, ctx = () => ({}), sendHtml = (reply, value, status = 200) => reply.code(status).type('text/html; charset=utf-8').send(String(value)),
   totpSecret = () => '', checkTotp = () => false,
 } = {}) {
   if (!oauth) return;
-  // 客户端注册表共享：停用/删除/恢复须同时作用于两个资源实例的授权，避免只吊销一侧
-  const eachInstance = (fn) => { const out = []; out.push(fn(oauth)); if (reportOauth) out.push(fn(reportOauth)); return out; };
-  // 后台 OAuth 页面不向其他站点发送 Referer，同时保留表单提交的真实 Origin。
   const headers = (reply) => reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'same-origin');
   const page = (req, reply, title, body, status = 200) => {
     headers(reply);
-    return sendHtml(reply, adminLayout({ ...ctx(req, reply), title, nav: 'briefings', csrf: req.admin.csrf,
-      body: html`<div class="page-head"><div><h1>${title}</h1><p>管理 MCP 客户端的简报连接、回调地址与授权范围。</p></div><a class="btn" href="/admin/briefings">返回简报管理</a></div><div class="oauth-admin">${body}</div>` }), status);
+    return sendHtml(reply, adminLayout({ ...ctx(req, reply), title, nav: 'mcp', csrf: req.admin.csrf,
+      body: html`<div class="page-head"><div><h1>${title}</h1><p>确认后授权生效；忘记或拒绝时客户端需重新发起连接。</p></div><a class="btn" href="/admin/mcp">返回 MCP 服务</a></div><div class="oauth-admin">${body}</div>` }), status);
   };
   function consentPage(req, reply, item, message = '', status = 200) {
     const available = (briefings?.listFeeds?.() || []).filter((feed) => feed.enabled && feed.transports.includes('mcp'));
@@ -223,84 +222,15 @@ export function registerBriefingOAuthAdmin(admin, {
       return item ? consentPage(req, reply, item, message, error.status || 500) : page(req, reply, '授权请求无效', html`<section class="panel"><p class="flash error" role="alert">${message}</p></section>`, error.status || 500);
     }
   });
-  const connections = (req, reply, message = '', status = 200) => page(req, reply, 'OAuth 授权管理', briefingOAuthConnectionsBody({
-    enabled: oauth.enabled, resource: oauth.resource, issuer: oauth.issuer, state: oauth.listConnections(),
-    totpEnabled: Boolean(totpSecret()), csrf: req.admin.csrf, message,
-  }), status);
-  admin.get('/admin/oauth', (req, reply) => connections(req, reply));
-  admin.post('/admin/oauth/callbacks', { bodyLimit: 131072 }, (req, reply) => {
-    try {
-      if (!totpSecret() || !checkTotp(req.body?.code)) throw new BriefingOAuthError('access_denied', '请使用已配置验证器中的新 TOTP 验证码确认回调配置。', 403);
-      const b = req.body || {};
-      if (typeof b.trusted_redirects !== 'string' || typeof b.revision !== 'string' || !/^\d{1,10}$/.test(b.revision)) throw new BriefingOAuthError('invalid_request', '回调配置格式无效，请刷新后重试');
-      const uris = validateCallbackLines(b.trusted_redirects);
-      oauth.setTrustedRedirects(uris, Number(b.revision), req.admin.user);
-      headers(reply);
-      return reply.code(303).redirect('/admin/oauth');
-    } catch (error) {
-      return connections(req, reply, error instanceof BriefingOAuthError ? error.message : '回调配置无法保存', error.status || 500);
-    }
-  });
-  // 待确认回调：信任须 TOTP（与手工保存回调一致），忽略只移出列表
-  // 勾选的待确认回调以地址摘要提交（最多 20 个，每个 64 位十六进制），正文大小与回调地址无关
-  admin.post('/admin/oauth/callbacks/candidates', { bodyLimit: 16384 }, (req, reply) => {
-    try {
-      const b = req.body || {};
-      const keys = b.candidate === undefined ? [] : [b.candidate].flat();
-      if (!keys.length) throw new BriefingOAuthError('invalid_request', '请先勾选要处理的待确认回调');
-      if (keys.length > 20 || keys.some((key) => typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)))
-        throw new BriefingOAuthError('invalid_request', '待确认回调无效，请刷新后重试');
-      if (b.action === 'trust') {
-        if (!totpSecret() || !checkTotp(b.code)) throw new BriefingOAuthError('access_denied', '请使用已配置验证器中的新 TOTP 验证码确认信任所选回调。', 403);
-        if (typeof b.revision !== 'string' || !/^\d{1,10}$/.test(b.revision)) throw new BriefingOAuthError('invalid_request', '回调配置格式无效，请刷新后重试');
-        oauth.trustCandidates(oauth.candidateUris(keys), Number(b.revision), req.admin.user);
-      } else if (b.action === 'dismiss') {
-        oauth.dismissCandidates(oauth.candidateUris(keys), req.admin.user);
-      } else throw new BriefingOAuthError('invalid_request', '操作无效');
-      headers(reply);
-      return reply.code(303).redirect('/admin/oauth');
-    } catch (error) {
-      return connections(req, reply, error instanceof BriefingOAuthError ? error.message : '待确认回调无法处理', error.status || 500);
-    }
-  });
-  admin.post('/admin/oauth/registration', (req, reply) => {
-    if (req.body.action === 'open') oauth.openRegistration(req.admin.user);
-    else if (req.body.action === 'close') oauth.closeRegistration(req.admin.user);
-    else if (req.body.action === 'cleanup') eachInstance((o) => o.cleanUnregistered(req.admin.user));
-    else throw new BriefingOAuthError('invalid_request', 'Invalid registration action');
-    headers(reply);
-    return reply.code(303).redirect('/admin/oauth');
-  });
-  admin.post('/admin/oauth/grants/:id/revoke', (req, reply) => {
-    oauth.revokeGrant(req.params.id, req.admin.user);
-    headers(reply);
-    return reply.code(303).redirect('/admin/oauth');
-  });
-  for (const action of ['enable', 'disable', 'delete']) {
-    admin.post(`/admin/oauth/clients/:id/${action}`, (req, reply) => {
-      if (action === 'delete') {
-        if (req.body.confirm !== 'delete') throw new BriefingOAuthError('invalid_request', 'Explicit deletion confirmation is required');
-        eachInstance((o) => o.deleteClient(req.params.id, req.admin.user));
-      } else eachInstance((o) => o.setClientEnabled(req.params.id, action === 'enable', req.admin.user));
-      headers(reply);
-      return reply.code(303).redirect('/admin/oauth');
-    });
-  }
-  // ============ 报告发布资源（/mcp/reports）的授权管理 ============
   if (!reportOauth) return;
-  const reportPage = (req, reply, title, body, status = 200) => {
-    headers(reply);
-    return sendHtml(reply, adminLayout({ ...ctx(req, reply), title, nav: 'reports', csrf: req.admin.csrf,
-      body: html`<div class="page-head"><div><h1>${title}</h1><p>管理报告发布 MCP 客户端的授权。</p></div><a class="btn" href="/admin/oauth">返回 OAuth 管理</a></div><div class="oauth-admin">${body}</div>` }), status);
-  };
   function reportConsentPage(req, reply, item, message = '', status = 200) {
-    return reportPage(req, reply, 'MCP 报告发布授权确认', reportOAuthConsentBody({
+    return page(req, reply, 'MCP 报告发布授权确认', reportOAuthConsentBody({
       item, message, totpEnabled: Boolean(totpSecret()), csrf: req.admin.csrf,
     }), status);
   }
   admin.get('/admin/report-oauth/consent/:id', { config: CONSENT_CONFIG }, (req, reply) => {
     try { return reportConsentPage(req, reply, reportOauth.requestForSession(req.params.id, req.admin.sid)); }
-    catch (error) { return reportPage(req, reply, '授权请求无效', html`<section class="panel"><p class="flash error" role="alert">${error instanceof BriefingOAuthError ? error.message : '授权请求无法处理'}</p></section>`, error.status || 500); }
+    catch (error) { return page(req, reply, '授权请求无效', html`<section class="panel"><p class="flash error" role="alert">${error instanceof BriefingOAuthError ? error.message : '授权请求无法处理'}</p></section>`, error.status || 500); }
   });
   admin.post('/admin/report-oauth/consent/:id', { bodyLimit: 16384, config: CONSENT_CONFIG }, (req, reply) => {
     headers(reply);
@@ -315,24 +245,7 @@ export function registerBriefingOAuthAdmin(admin, {
       return reply.code(303).redirect(result.redirect);
     } catch (error) {
       const message = error instanceof BriefingOAuthError ? error.message : '授权请求无法处理';
-      return item ? reportConsentPage(req, reply, item, message, error.status || 500) : reportPage(req, reply, '授权请求无效', html`<section class="panel"><p class="flash error" role="alert">${message}</p></section>`, error.status || 500);
+      return item ? reportConsentPage(req, reply, item, message, error.status || 500) : page(req, reply, '授权请求无效', html`<section class="panel"><p class="flash error" role="alert">${message}</p></section>`, error.status || 500);
     }
-  });
-  const reportConnections = (req, reply, message = '', status = 200) => reportPage(req, reply, '报告发布 OAuth 授权', reportOAuthConnectionsBody({
-    enabled: reportOauth.enabled, resource: reportOauth.resource, state: reportOauth.listConnections(),
-    autoPublish: store ? store.reportMcpAutoPublish() : true, csrf: req.admin.csrf, message,
-  }), status);
-  admin.get('/admin/report-oauth', (req, reply) => reportConnections(req, reply));
-  // 「MCP 发布自动上架」站点开关（默认开）：关闭后 MCP 提交全部转人工审核
-  admin.post('/admin/report-oauth/auto-publish', (req, reply) => {
-    if (!store) throw new BriefingOAuthError('temporarily_unavailable', '存储不可用', 503);
-    store.setReportMcpAutoPublish(req.body?.enabled !== '0', req.admin.user);
-    headers(reply);
-    return reply.code(303).redirect('/admin/report-oauth');
-  });
-  admin.post('/admin/report-oauth/grants/:id/revoke', (req, reply) => {
-    reportOauth.revokeGrant(req.params.id, req.admin.user);
-    headers(reply);
-    return reply.code(303).redirect('/admin/report-oauth');
   });
 }
