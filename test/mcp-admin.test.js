@@ -301,3 +301,15 @@ test('仅挂载简报实例时不注册报告吊销入口', async (t) => {
   const res = await app.inject({ method: 'POST', url: '/admin/mcp/reports/authorizations/x/revoke', headers: form, payload: '_csrf=x' });
   assert.equal(res.statusCode, 404);
 });
+
+test('同名客户端只读提示，不合并授权与操作', async (t) => {
+  const s = await setup(t);
+  const first = s.register(s.app.reportOAuth);
+  const second = s.register(s.app.reportOAuth);
+  const page = (await s.get('/admin/mcp/clients')).body;
+  assert.match(page, /同一个智能体可能因多个连接器注册出多个客户端/);
+  assert.match(page, /同名客户端 2 个/);
+  assert.equal((page.match(/class="oauth-connection" id="client-/g) || []).length, 2);
+  assert.ok(page.includes(first.client_id) && page.includes(second.client_id));
+  assert.equal((page.match(/\/admin\/mcp\/clients\/[^/]+\/disable/g) || []).length, 2, '每个身份独立停用');
+});
