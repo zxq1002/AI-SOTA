@@ -182,11 +182,16 @@ export function extractJsonObject(text) {
   } catch {
     // 输出前后可能带日志，继续扫描
   }
-  let start = text.indexOf('{');
-  while (start !== -1) {
+  // 无代码块时取最后一个可解析的平衡 JSON 对象（CLI 可能先输出 JSON 事件日志）。
+  let last = null;
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf('{', cursor);
+    if (start === -1) break;
     let depth = 0;
     let inString = false;
     let escaped = false;
+    let end = -1;
     for (let i = start; i < text.length; i++) {
       const ch = text[i];
       if (inString) {
@@ -200,17 +205,20 @@ export function extractJsonObject(text) {
       else if (ch === '}') {
         depth--;
         if (depth === 0) {
-          try {
-            return JSON.parse(text.slice(start, i + 1));
-          } catch {
-            break;
-          }
+          end = i;
+          break;
         }
       }
     }
-    start = text.indexOf('{', start + 1);
+    if (end === -1) break;
+    try {
+      last = JSON.parse(text.slice(start, end + 1));
+      cursor = end + 1;
+    } catch {
+      cursor = start + 1;
+    }
   }
-  return null;
+  return last;
 }
 
 const clip = (value, max = 4000) => String(value ?? '').slice(0, max);
@@ -321,10 +329,12 @@ export function readZipEntry(buffer, wanted = 'receipt.json') {
   if (eocd < 0) throw new Error('ZIP 缺少中央目录');
   const count = buf.readUInt16LE(eocd + 10);
   const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (count === 0xffff || cdOffset === 0xffffffff) throw new Error('不支持 ZIP64 格式');
   if (cdOffset >= buf.length) throw new Error('ZIP 中央目录偏移无效');
   let offset = cdOffset;
   let fallback = null;
   for (let i = 0; i < count; i++) {
+    if (offset + 46 > buf.length) throw new Error('ZIP 中央目录越界');
     if (buf.readUInt32LE(offset) !== 0x02014b50) throw new Error('ZIP 中央目录条目损坏');
     const flags = buf.readUInt16LE(offset + 8);
     const method = buf.readUInt16LE(offset + 10);
@@ -333,6 +343,7 @@ export function readZipEntry(buffer, wanted = 'receipt.json') {
     const extraLen = buf.readUInt16LE(offset + 30);
     const commentLen = buf.readUInt16LE(offset + 32);
     const localOffset = buf.readUInt32LE(offset + 42);
+    if (compSize === 0xffffffff || localOffset === 0xffffffff) throw new Error('不支持 ZIP64 格式');
     const name = buf.subarray(offset + 46, offset + 46 + nameLen).toString('utf8');
     if (flags & 0x1) throw new Error('不支持加密 ZIP');
     if (name === wanted || (!fallback && !name.endsWith('/') && name.endsWith('.json'))) {
@@ -342,6 +353,7 @@ export function readZipEntry(buffer, wanted = 'receipt.json') {
       const localNameLen = buf.readUInt16LE(localOffset + 26);
       const localExtraLen = buf.readUInt16LE(localOffset + 28);
       const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+      if (dataStart + compSize > buf.length) throw new Error('ZIP 数据区越界');
       const compressed = buf.subarray(dataStart, dataStart + compSize);
       let data;
       if (method === 0) data = Buffer.from(compressed);
@@ -373,6 +385,7 @@ export class GitHubApi {
     this.token = token;
     this.fetchImpl = fetchImpl;
     this.apiBase = apiBase.replace(/\/$/, '');
+    this.workflowRunCache = new Map();
   }
 
   authHeaders(extra = {}) {
@@ -413,8 +426,26 @@ export class GitHubApi {
     return this.request('GET', `/repos/${this.repo}/pulls/${number}`);
   }
 
+  async getWorkflowRun(id) {
+    const key = String(id);
+    if (this.workflowRunCache.has(key)) return this.workflowRunCache.get(key);
+    const run = await this.request('GET', `/repos/${this.repo}/actions/runs/${id}`);
+    this.workflowRunCache.set(key, run);
+    return run;
+  }
+
   async getIssue(number) {
     return this.request('GET', `/repos/${this.repo}/issues/${number}`);
+  }
+
+  async listPullCommits(number) {
+    const out = [];
+    for (let page = 1; page <= 30; page++) {
+      const rows = await this.request('GET', `/repos/${this.repo}/pulls/${number}/commits?per_page=100&page=${page}`);
+      out.push(...rows);
+      if (rows.length < 100) break;
+    }
+    return out;
   }
 
   async getPullFiles(number) {
@@ -500,11 +531,24 @@ export class GitHubApi {
         continue;
       }
       const run = artifact.workflow_run || {};
-      if (run.head_branch && run.head_branch !== 'main') {
+      // Artifacts API 的 workflow_run 不含 path 字段，必须按 run.id 回查运行记录；
+      // 字段缺失一律 Fail-Closed，避免来源校验被跳过。
+      if (!Number.isInteger(run.id) || run.id <= 0) {
+        errors.push(`${reviewer} 回执缺少来源运行 id`);
+        continue;
+      }
+      if (run.head_branch !== 'main') {
         errors.push(`${reviewer} 回执来源分支非 main`);
         continue;
       }
-      if (run.path && !String(run.path).endsWith('/tri-agent-dev.yml')) {
+      let workflowRun;
+      try {
+        workflowRun = await this.getWorkflowRun(run.id);
+      } catch (error) {
+        errors.push(`${reviewer} 回执来源运行读取失败：${error.message}`);
+        continue;
+      }
+      if (workflowRun?.path !== '.github/workflows/tri-agent-dev.yml') {
         errors.push(`${reviewer} 回执来源工作流不符`);
         continue;
       }
@@ -523,7 +567,7 @@ export class GitHubApi {
         errors.push(`${reviewer} 回执无效：${validated.errors[0]}`);
         continue;
       }
-      if (run.id && validated.receipt.run_id !== run.id) {
+      if (validated.receipt.run_id !== run.id) {
         errors.push(`${reviewer} 回执 run_id 与来源运行不一致`);
         continue;
       }

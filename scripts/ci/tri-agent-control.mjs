@@ -48,7 +48,6 @@ const FORBIDDEN_CODE_PATHS = [
   'deploy/site.local.json',
   'site.local.json',
   '.sensitive-words',
-  '.env',
   '.git/',
   '.githooks/',
   'node_modules/',
@@ -152,24 +151,55 @@ function prBody({ marker, phase, builder, reviewers, issueNumber, planPath, revi
   return `${lines.join('\n')}\n`;
 }
 
-function patchFiles(patchFile) {
-  return runGit(['apply', '--numstat', patchFile], { cwd: WORKSPACE(), allowFailure: false })
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => line.split('\t').slice(2).join('\t'));
+export function parseRawDiff(raw) {
+  const tokens = String(raw || '').split('\0');
+  const changes = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const header = tokens[i];
+    if (!header || !header.startsWith(':')) continue;
+    const fields = header.slice(1).split(' ');
+    if (fields.length < 5) continue;
+    const [oldMode, newMode, , , status] = fields;
+    const path = tokens[++i];
+    if (!path) continue;
+    changes.push({ oldMode, newMode, status: status[0], path });
+  }
+  return changes;
 }
 
-export function validateChangedPaths(phase, files) {
+export function readIndexChanges(cwd = WORKSPACE()) {
+  const raw = execFileSync('git', ['-c', 'core.quotePath=false', 'diff', '--cached', '--raw', '--no-renames', '-z'], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return parseRawDiff(raw);
+}
+
+export function validateChanges(phase, issueNumber, changes) {
   const errors = [];
-  if (!files.length) errors.push('补丁没有产生任何文件变更');
-  if (files.length > MAX_PATCH_FILES) errors.push(`变更文件过多（${files.length} > ${MAX_PATCH_FILES}）`);
-  for (const file of files) {
+  if (!changes.length) errors.push('补丁没有产生任何文件变更');
+  if (changes.length > MAX_PATCH_FILES) errors.push(`变更文件过多（${changes.length} > ${MAX_PATCH_FILES}）`);
+  const paths = [];
+  for (const change of changes) {
+    const file = change.path;
+    paths.push(file);
     if (!file || file.startsWith('/') || file.includes('..')) {
       errors.push(`文件路径非法：${file}`);
       continue;
     }
+    if (change.oldMode === '120000' || change.newMode === '120000') errors.push(`补丁包含符号链接：${file}`);
+    if (change.oldMode === '160000' || change.newMode === '160000') errors.push(`补丁包含子模块：${file}`);
+    if (/(^|\/)\.env($|\.)/.test(file)) errors.push(`禁止提交环境变量文件：${file}`);
     if (phase === 'design') {
-      if (!/^docs\/plans\/issue-\d+-[^/]+\.md$/.test(file)) errors.push(`方案 PR 只允许修改 docs/plans/issue-<N>-*.md：${file}`);
+      const planPattern = issueNumber
+        ? new RegExp(`^docs/plans/issue-${issueNumber}-[^/]+\\.md$`)
+        : /^docs\/plans\/issue-\d+-[^/]+\.md$/;
+      if (!planPattern.test(file)) {
+        errors.push(`方案 PR 只允许修改本 Issue 的 docs/plans/issue-<N>-*.md：${file}`);
+      }
+      if (!['A', 'M'].includes(change.status)) errors.push(`方案 PR 不允许删除或重命名文件：${file}`);
       continue;
     }
     for (const forbidden of FORBIDDEN_CODE_PATHS) {
@@ -177,16 +207,14 @@ export function validateChangedPaths(phase, files) {
     }
     if (/\.(db|db-wal|db-shm|sqlite3?)$/i.test(file)) errors.push(`禁止提交数据库文件：${file}`);
   }
-  return errors;
+  if (phase === 'design' && changes.length !== 1) {
+    errors.push(`方案 PR 必须且只能包含 1 个文件变更，实际 ${changes.length} 个`);
+  }
+  return { errors, paths };
 }
 
-function ensureNoSymlinks(files) {
-  const records = runGit(['ls-files', '-s', '--', ...files], { cwd: WORKSPACE() });
-  for (const line of records.split('\n').filter(Boolean)) {
-    const mode = line.split(/\s+/)[0];
-    if (mode === '120000') throw new Error('补丁包含符号链接，已拒绝');
-    if (mode === '160000') throw new Error('补丁包含子模块，已拒绝');
-  }
+export function validateChangedPaths(phase, files, issueNumber = null) {
+  return validateChanges(phase, issueNumber, files.map((path) => ({ path, oldMode: '100644', newMode: '100644', status: 'M' }))).errors;
 }
 
 function remoteBranchExists(branch) {
@@ -253,6 +281,8 @@ async function prepare(args) {
       planPath = findChangedPlanFile(files, classification.issue_number);
     }
     const issue = classification.issue_number ? await api.getIssue(classification.issue_number) : null;
+    const commits = await api.listPullCommits(pr.number);
+    const revisionsUsed = commits.filter((row) => /Tri-Agent-Revision:\s*1/.test(row.commit?.message || '')).length;
     Object.assign(context, {
       phase: classification.phase,
       builder: classification.builder,
@@ -266,6 +296,7 @@ async function prepare(args) {
       plan_path: planPath,
       reviewers: toRun,
       existing_reviewers: reviewers.filter((reviewer) => !toRun.includes(reviewer)),
+      revisions_used: revisionsUsed,
     });
   } else {
     const issueNumber = Number(args.issue);
@@ -302,6 +333,7 @@ async function prepare(args) {
       plan_path: planPath,
       reviewers: legalReviewers(builder),
       existing_reviewers: [],
+      revisions_used: 0,
     });
 
     // 断点续做：若同一工作分支已存在纳管 PR 且有阻塞回执，把阻塞意见带给 Builder，
@@ -358,11 +390,12 @@ async function prepare(args) {
     branch: context.branch,
     plan_path: context.plan_path || '',
     max_auto_revisions: String(context.max_auto_revisions),
+    revisions_used: String(context.revisions_used || 0),
   });
   console.log(JSON.stringify(context, null, 2));
 }
 
-function renderPrompt(args) {
+export function renderPrompt(args) {
   const templateFile = args.template;
   const contextFile = args.context;
   const outFile = args.out;
@@ -385,9 +418,14 @@ function renderPrompt(args) {
   }
   let text = readText(templateFile);
   if (!text) throw new Error(`提示词模板为空或不存在：${templateFile}`);
-  text = text.replace(/\{\{([A-Z0-9_]+)\}\}/g, (whole, key) => (key in vars ? vars[key] : whole));
-  const missing = [...new Set([...text.matchAll(/\{\{([A-Z0-9_]+)\}\}/g)].map((match) => match[1]))];
-  if (missing.length) throw new Error(`提示词仍有未绑定占位符：${missing.join(', ')}`);
+  // 只检查模板自身的占位符；展开后的正文（Issue/方案/修订输入）可能包含 {{示例}}，不得二次扫描。
+  const missing = new Set();
+  text = text.replace(/\{\{([A-Z0-9_]+)\}\}/g, (whole, key) => {
+    if (key in vars) return vars[key];
+    missing.add(key);
+    return whole;
+  });
+  if (missing.size) throw new Error(`提示词仍有未绑定占位符：${[...missing].join(', ')}`);
   writeFileSync(outFile, text);
   console.log(`提示词已渲染：${outFile}（${text.length} 字符）`);
 }
@@ -411,22 +449,21 @@ async function publish(args) {
   if (!exists && patchBytes === 0) throw new Error('补丁为空，且目标分支不存在，无法继续');
   runGit(['checkout', '-B', branch, exists ? `origin/${branch}` : `origin/${baseBranch}`], { cwd: WORKSPACE() });
 
-  let files = [];
   let changed = [];
   if (patchBytes > 0) {
-    files = patchFiles(patchFile);
-    const pathErrors = validateChangedPaths(phase, files);
-    if (pathErrors.length) throw new Error(`补丁路径校验失败：\n- ${pathErrors.join('\n- ')}`);
-    if (phase === 'design' && !findChangedPlanFile(files, issueNumber)) {
-      throw new Error('方案 PR 必须且只能新增/修改一个 docs/plans/issue-<N>-*.md');
-    }
     try {
       runGit(['apply', '--index', '--binary', patchFile], { cwd: WORKSPACE() });
     } catch (error) {
       throw new Error(`补丁无法应用到 ${branch}：${error.message}`);
     }
-    ensureNoSymlinks(files);
-    changed = runGit(['diff', '--cached', '--name-only'], { cwd: WORKSPACE() }).split('\n').filter(Boolean);
+    // 以真实索引为准：-z + quotePath=false 覆盖非 ASCII、重命名与删除，避免 numstat 的引号/重命名绕过。
+    const changes = readIndexChanges();
+    const { errors, paths } = validateChanges(phase, issueNumber, changes);
+    if (errors.length) throw new Error(`补丁路径校验失败：\n- ${errors.join('\n- ')}`);
+    changed = [...new Set(paths)];
+  }
+  if (args.revision && !changed.length) {
+    throw new Error('自动修订没有产生实际变更，已拒绝静默复用旧提交');
   }
 
   const planPath = phase === 'design'
@@ -443,6 +480,7 @@ async function publish(args) {
       `Tri-Agent-Phase: ${phase}`,
       `Tri-Agent-Builder: ${builder}`,
       `Tri-Agent-Issue: ${issueNumber}`,
+      ...(args.revision ? ['Tri-Agent-Revision: 1'] : []),
     ].join('\n');
     const commitArgs = [
       '-c', 'user.name=tri-agent[bot]',
@@ -537,14 +575,14 @@ async function publish(args) {
 function parseReceiptFile(file) {
   try {
     if (!existsSync(file)) return null;
-    const parsed = extractJsonObject(readFile(file));
+    const parsed = extractJsonObject(readText(file));
     return parsed;
   } catch {
     return null;
   }
 }
 
-function archive(args) {
+export function archive(args) {
   const action = args.action;
   const phase = args.phase;
   const builder = args.builder;
@@ -559,6 +597,7 @@ function archive(args) {
   const existingDir = args['existing-dir'] || join(WORKSPACE(), '.tri-agent/existing');
   const outDir = ensureDir(args['out-dir'] || join(WORKSPACE(), '.tri-agent/receipts'));
   const runId = Number(process.env.GITHUB_RUN_ID || 0);
+  const revisionsUsed = Number(args['revisions-used'] || 0);
   const reviewers = legalReviewers(builder);
   const records = {};
 
@@ -613,7 +652,9 @@ function archive(args) {
   const blockingTotal = valid.reduce((sum, reviewer) => sum + records[reviewer].receipt.blocking.length, 0);
   const approved = valid.length === reviewers.length && valid.every((reviewer) => records[reviewer].receipt.verdict === 'APPROVE' && records[reviewer].receipt.blocking.length === 0);
   const paused = valid.length < reviewers.length;
-  const canRevise = action !== 'review_pr' && round === 1 && !paused && !approved && Number(args['max-revisions'] || 1) >= 1;
+  const canRevise = round === 1 && !paused && !approved
+    && Number(args['max-revisions'] || 1) >= 1
+    && (action !== 'review_pr' || revisionsUsed < 1);
   const escalated = !paused && !approved && !canRevise;
   const summary = {
     schema: 1,
@@ -624,6 +665,7 @@ function archive(args) {
     issue_number: issueNumber,
     checked_out_sha: sha,
     round,
+    revisions_used: revisionsUsed,
     reviewers: records,
     valid_count: valid.length,
     blocking_count: blockingTotal,
@@ -670,11 +712,13 @@ function archive(args) {
   if (approved) {
     lines.push('**双审通过**：两家 Reviewer 均对当前 head_sha 给出 APPROVE 且无阻塞意见。请维护者核对后进行人工合并。');
   } else if (paused) {
-    lines.push('**暂停**：尚未收齐两位法定 Reviewer 的有效回执，本次不消耗自动修订额度。恢复登录/额度后执行 `review_pr` 仅补跑缺席或失败方。');
+    lines.push('**暂停**：尚未收齐两位法定 Reviewer 的有效回执，本次不消耗自动修订额度。恢复登录/额度后执行 `review_pr` 仅补跑缺席或失败方；补齐后将按规则决定是否进入 1 次自动修订。');
   } else if (canRevise) {
     lines.push('**自动修订**：存在阻塞意见，将消耗唯一 1 次自动修订额度；修订推送后会显式触发两家重新审核。');
   } else {
-    lines.push('**停止自动修订**：仍有阻塞意见，请维护者介入处理实质分歧。');
+    lines.push(revisionsUsed >= 1
+      ? '**停止自动修订**：1 次自动修订额度已使用，仍有阻塞意见，请维护者介入处理实质分歧。'
+      : '**停止自动修订**：仍有阻塞意见，请维护者介入处理实质分歧。');
   }
   lines.push('', `- 关联议题：Relates to #${issueNumber}`, `- 运行：${args['run-url'] || ''}`);
   const comment = `${lines.join('\n')}\n`;

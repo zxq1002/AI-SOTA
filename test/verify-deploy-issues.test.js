@@ -10,6 +10,7 @@ import {
   referencesIssue,
   resolveSiteUrl,
   selectLinkedCodePrs,
+  timelineSourceMatchesRepo,
 } from '../scripts/ci/verify-deploy-issues.mjs';
 
 const DEPLOYED = 'a'.repeat(40);
@@ -21,6 +22,7 @@ function pr(number, overrides = {}) {
     merged: true,
     merge_commit_sha: MERGED,
     base: { ref: 'main' },
+    head: { ref: 'feat/issue-88-demo' },
     body: `实现改动。\n\nRelates to #88`,
     ...overrides,
   };
@@ -75,6 +77,34 @@ test('selectLinkedCodePrs：只保留已合并到 main 且普通引用的 PR', (
     ],
   });
   assert.deepEqual(selected.map((row) => row.number), [1]);
+});
+
+test('selectLinkedCodePrs：排除 Design PR 与设计分支', () => {
+  const designMarker = `<!-- tri-agent-managed\n${JSON.stringify({
+    schema: 1, pr_number: 9, issue_number: 88, phase: 'design',
+    builder: 'antigravity', branch: 'design/issue-88-demo', plan_path: 'docs/plans/issue-88-demo.md',
+  })}\n-->\n\nRelates to #88`;
+  const codeMarker = `<!-- tri-agent-managed\n${JSON.stringify({
+    schema: 1, pr_number: 10, issue_number: 88, phase: 'code',
+    builder: 'codex', branch: 'feat/issue-88-demo', plan_path: 'docs/plans/issue-88-demo.md',
+  })}\n-->\n\nRelates to #88`;
+  const selected = selectLinkedCodePrs({
+    issueNumber: 88,
+    pullRequests: [
+      pr(1),
+      pr(2, { head: { ref: 'design/issue-88-demo' } }),
+      pr(3, { body: designMarker }),
+      pr(4, { body: codeMarker, head: { ref: 'feat/issue-88-demo' } }),
+    ],
+  });
+  assert.deepEqual(selected.map((row) => row.number), [1, 4]);
+});
+
+test('timelineSourceMatchesRepo：只接受当前仓库的来源 Issue', () => {
+  assert.equal(timelineSourceMatchesRepo({ repository_url: 'https://api.github.com/repos/o/r' }, 'o/r'), true);
+  assert.equal(timelineSourceMatchesRepo({ repository_url: 'https://api.github.com/repos/o/r/' }, 'o/r'), true);
+  assert.equal(timelineSourceMatchesRepo({ repository_url: 'https://api.github.com/repos/other/r' }, 'o/r'), false);
+  assert.equal(timelineSourceMatchesRepo({}, 'o/r'), false);
 });
 
 test('evaluateIssue：合并提交是部署提交祖先时关单', () => {

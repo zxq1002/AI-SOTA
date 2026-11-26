@@ -25,7 +25,7 @@ Issue 正文：
 
 ## 先读这些内容
 
-1. 根目录 `AGENTS.md`，逐条遵守代码与审查规则；
+1. `docs/development.md`、`docs/security.md` 与 `docs/usage.md`，遵守本地运行、测试与安全规则；
 2. 方案中列出的相关文件；
 3. `docs/development.md` 的本地运行与测试说明；
 4. 现有模块的错误处理、日志、事务、权限与测试风格。

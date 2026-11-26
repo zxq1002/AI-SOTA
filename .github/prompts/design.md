@@ -18,7 +18,7 @@ Issue 正文：
 
 ## 先读这些内容
 
-1. 根目录 `AGENTS.md`（审查清单与项目规则）；
+1. `docs/development.md`（本地运行、测试与目录结构）与 `docs/security.md`（安全边界与提交前检查）；
 2. `README.md` 的功能概览与文档索引；
 3. 与需求相关的 `docs/*.md`、`src/`、`discuss/`、`scripts/`、`test/`；
 4. 现有实现风格、测试风格与错误处理方式。
@@ -26,6 +26,7 @@ Issue 正文：
 ## 必须遵守
 
 - **只创建或修改 `{{PLAN_PATH}}` 一个文件**；不得修改 `package.json`、`CHANGELOG.md`、代码、测试或 workflow。
+- **不要执行 `git commit`、`git push` 或创建 PR**；可信发布 Job 负责提交、推送与纳管。
 - 文件首行必须是一级标题；前 10 行必须逐字包含下面这一行（版本与日期由流水线给出，不要自行改动）：
   `> 版本 v{{PROJECT_VERSION}} · 更新日期 {{CHANGELOG_DATE}} · 状态：待实施`
 - 关联 Issue 一律写 `Relates to #{{ISSUE_NUMBER}}`；**禁止**使用 `Closes`、`Fixes` 等会自动关单的关键字。

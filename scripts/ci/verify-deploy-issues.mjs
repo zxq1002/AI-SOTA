@@ -15,6 +15,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseManagedMarker } from './tri-agent-lib.mjs';
 
 const ALLOWED_ENV_KEYS = new Set(['DEPLOY_HOST', 'DEPLOY_PORT', 'DOMAIN', 'CHECK_URL', 'PUBLIC_URL', 'DISCUSS_ENABLED']);
 
@@ -64,14 +65,26 @@ export function referencesIssue(body, issueNumber) {
   return new RegExp(`\\bRelates to:?\\s+#${issueNumber}\\b`, 'i').test(String(body || ''));
 }
 
+export function timelineSourceMatchesRepo(sourceIssue, repo) {
+  const url = sourceIssue?.repository_url;
+  if (!url) return false;
+  return String(url).replace(/\/+$/, '').endsWith(`/repos/${repo}`);
+}
+
 export function selectLinkedCodePrs({ issueNumber, pullRequests = [], baseRef = 'main' }) {
-  return (pullRequests || []).filter((pr) => (
-    pr
-    && pr.merged === true
-    && /^[0-9a-f]{40}$/.test(String(pr.merge_commit_sha || ''))
-    && (pr.base?.ref || pr.baseRefName) === baseRef
-    && referencesIssue(pr.body, issueNumber)
-  ));
+  return (pullRequests || []).filter((pr) => {
+    if (!pr || pr.merged !== true) return false;
+    if (!/^[0-9a-f]{40}$/.test(String(pr.merge_commit_sha || ''))) return false;
+    if ((pr.base?.ref || pr.baseRefName) !== baseRef) return false;
+    if (!referencesIssue(pr.body, issueNumber)) return false;
+    // Design PR 也合入 main 且正文含 Relates to #N；不能作为 Code PR 触发关单。
+    const marker = parseManagedMarker(pr.body);
+    if (marker.present) {
+      if (marker.error || marker.marker?.phase !== 'code') return false;
+    }
+    if (/^design\/issue-\d+/.test(pr.head?.ref || '')) return false;
+    return true;
+  });
 }
 
 export function evaluateIssue({ issueNumber, pullRequests, deployedSha, isAncestor }) {
@@ -118,13 +131,14 @@ export function checkWorkerHealth({ target, port, keyPath, execImpl = execFileSy
   const args = [
     '-o', 'BatchMode=yes',
     '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'ConnectTimeout=10',
     ...(existsSync(key) ? ['-i', key] : []),
     ...(port ? ['-p', String(port)] : []),
     target,
     'systemctl is-active ai-sota-discuss',
   ];
   try {
-    const out = execImpl('ssh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    const out = execImpl('ssh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 }).trim();
     return { ok: out === 'active', status: out };
   } catch (error) {
     const detail = error.stderr ? String(error.stderr).trim().split('\n').slice(-1)[0] : error.message;
@@ -149,7 +163,8 @@ async function fetchLinkedPullRequests(api, repo, issueNumber) {
     });
     for (const event of events || []) {
       if (event?.event === 'cross-referenced' && event?.source?.issue?.pull_request) {
-        numbers.add(event.source.issue.number);
+        // 只接受当前仓库的跨引用，避免其他仓库同号 PR 被误当成本仓库关联 PR。
+        if (timelineSourceMatchesRepo(event.source.issue, repo)) numbers.add(event.source.issue.number);
       }
     }
     if (!events || events.length < 100) break;
@@ -231,7 +246,9 @@ async function main() {
   const api = dryRun ? null : makeApi();
 
   if (!healthy) {
-    console.error('生产健康未确认，所有关联 Issue 保持打开');
+    console.error('::warning::生产健康未确认，所有关联 Issue 保持打开');
+    if (!health.http.ok) console.error(`::warning::外部 /healthz 未确认：${health.http.error || health.http.status || '无响应'}`);
+    if (!health.worker.ok) console.error(`::warning::讨论执行器健康未确认：${health.worker.error || health.worker.status || '未知'}`);
     for (const issueNumber of issueNumbers) {
       const body = issueComment({
         issueNumber,
@@ -273,7 +290,7 @@ async function main() {
         await api(`/repos/${repo}/issues/${issueNumber}`, { method: 'PATCH', body: { state: 'closed', state_reason: 'completed' } });
         console.log(`✅ 已关闭 Issue #${issueNumber}`);
       } else {
-        console.log(`ℹ️ 保持 Issue #${issueNumber} 打开：${result.reason}`);
+        console.log(`::warning::保持 Issue #${issueNumber} 打开：${result.reason}`);
       }
     } catch (error) {
       console.error(`❌ 回写 Issue #${issueNumber} 失败，保持打开：${error.message}`);

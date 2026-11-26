@@ -1,6 +1,10 @@
-# 自动测试门禁：单元测试、敏感扫描、合并前自检、Design PR 方案文档专项检查、
-# 跨仓讨论组兼容测试；完成后重读 PR 当前 head.sha，一致时才写入固定 Commit Status `ci`。
-# Job 名使用 run-ci，避免与 Commit Status 上下文重名。
+# 自动测试门禁：按信任边界拆分为
+#   detect（只读，判定 PR 阶段/改动范围）→
+#   test（无 Token、无跨仓私钥，运行不可信 PR 代码）→
+#   cross-repo-checkout（仅持只读跨仓私钥，检出并打包锁定版本，不执行 PR 代码）→
+#   cross-repo-test（无跨仓私钥，运行跨仓兼容测试）→
+#   report-status（干净 VM，仅持 statuses:write，写入 Commit Status `ci`）。
+# Job 名使用 run-* 前缀，避免与 Commit Status 上下文重名。
 name: ci
 
 on:
@@ -21,16 +25,28 @@ permissions:
   contents: read
   statuses: write
   pull-requests: read
-  actions: read
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || inputs.pr_number }}-${{ github.event.pull_request.head.sha || inputs.head_sha }}
   cancel-in-progress: true
 
 jobs:
-  run-ci:
+  detect:
+    name: detect
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.target.outputs.pr }}
+      sha: ${{ steps.target.outputs.sha }}
+      base: ${{ steps.target.outputs.base }}
+      skip: ${{ steps.target.outputs.skip }}
+      phase: ${{ steps.detect.outputs.phase }}
+      discuss: ${{ steps.detect.outputs.discuss }}
+      design_docs_count: ${{ steps.detect.outputs.design_docs_count }}
+      design_docs: ${{ steps.detect.outputs.design_docs }}
     steps:
       - name: 解析目标 PR 与 SHA
         id: target
@@ -62,25 +78,15 @@ jobs:
             echo "skip=false"
           } >> "$GITHUB_OUTPUT"
 
-      - name: 检出待审提交
+      - name: 检出 main 上的可信判定逻辑
         if: success() && steps.target.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.target.outputs.sha }}
-          fetch-depth: 0
+          ref: main
+          fetch-depth: 1
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        if: success() && steps.target.outputs.skip != 'true'
-        with:
-          node-version: '26'
-          cache: npm
-
-      - name: 安装依赖
-        if: success() && steps.target.outputs.skip != 'true'
-        run: npm ci
-
-      - name: 判定改动范围与 PR 阶段
+      - name: 判定 PR 阶段与改动范围
         id: detect
         if: success() && steps.target.outputs.skip != 'true'
         env:
@@ -88,66 +94,131 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PR: ${{ steps.target.outputs.pr }}
           SHA: ${{ steps.target.outputs.sha }}
-          BASE_SHA: ${{ steps.target.outputs.base }}
         run: |
           set -euo pipefail
-          # 私有仓库下 persist-credentials:false 不能直接 fetch，使用只读 token 补齐 main 引用
-          if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
-            if git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main >/dev/null 2>&1; then
-              git update-ref refs/remotes/origin/main FETCH_HEAD
-            fi
+          if [ -f scripts/ci/tri-agent-lib.mjs ]; then
+            node scripts/ci/tri-agent-lib.mjs inspect --pr "$PR" > "$RUNNER_TEMP/inspect.json"
+            phase=$(node -e "const d=require(process.argv[1]); process.stdout.write(d.phase||'normal')" "$RUNNER_TEMP/inspect.json")
+          else
+            # 首次合入前 main 尚无共享库：用内联只读逻辑判定阶段，executing no PR code。
+            gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" > "$RUNNER_TEMP/pr.json"
+            phase=$(node -e '
+              const fs = require("fs");
+              const pr = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              const body = pr.body || "";
+              const branch = pr.head && pr.head.ref || "";
+              const m = body.match(/<!--\s*tri-agent-managed\s*\r?\n([\s\S]*?)-->/);
+              let phase = null;
+              if (m) { try { const j = JSON.parse(m[1]); if (["design", "code"].includes(j.phase)) phase = j.phase; } catch {} }
+              if (!phase) { const b = /^(design|feat)\/issue-\d+/.exec(branch); if (b) phase = b[1] === "design" ? "design" : "code"; }
+              process.stdout.write(phase || "normal");
+            ' "$RUNNER_TEMP/pr.json")
           fi
-          # 控制脚本优先取 main 的可信副本；首次合入前退回当前检出内容
-          mkdir -p "$RUNNER_TEMP/ci-control"
-          for name in tri-agent-lib.mjs check-design-docs.mjs; do
-            if git show origin/main:"scripts/ci/$name" > "$RUNNER_TEMP/ci-control/$name" 2>/dev/null; then
-              :
-            else
-              cp "scripts/ci/$name" "$RUNNER_TEMP/ci-control/$name"
-            fi
-          done
-          node "$RUNNER_TEMP/ci-control/tri-agent-lib.mjs" inspect --pr "$PR" > "$RUNNER_TEMP/ci-inspect.json"
-          phase=$(node -e "const d=require(process.argv[1]); process.stdout.write(d.phase||'normal')" "$RUNNER_TEMP/ci-inspect.json")
-          merge_base=$(git merge-base "$BASE_SHA" "$SHA" 2>/dev/null || echo "$BASE_SHA")
-          files=$(git diff --name-only "$merge_base" "$SHA" || true)
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
+            --jq '.[] | [.filename, .status, (.previous_filename // "")] | @tsv' > "$RUNNER_TEMP/files.tsv"
           if [ "$phase" = "design" ]; then
-            bad=$(printf '%s\n' "$files" | grep -vE '^docs/plans/.*\.md$' | grep -v '^$' | head -1 || true)
+            bad=$(awk -F '\t' '$1 !~ /^docs\/plans\/.*\.md$/ || ($2 == "renamed" && $3 !~ /^docs\/plans\/.*\.md$/) { print $1; exit }' "$RUNNER_TEMP/files.tsv")
             if [ -n "$bad" ]; then
               echo "Design PR 只允许修改 docs/plans/*.md；发现：$bad" >&2
               exit 1
             fi
           fi
           discuss=false
-          if printf '%s\n' "$files" | grep -Eq '^discuss/'; then discuss=true; fi
-          printf '%s\n' "$files" | grep -E '^docs/plans/.*\.md$' > "$RUNNER_TEMP/design-docs.txt" || true
-          design_docs_count=$(wc -l < "$RUNNER_TEMP/design-docs.txt" | tr -d ' ')
-          pinned=$(sed -n 's/^DISCUSSION_COMMIT=//p' discuss/discussion-group.lock | tail -1)
+          if awk -F '\t' '$1 ~ /^discuss\// { found=1; exit } END { exit found ? 0 : 1 }' "$RUNNER_TEMP/files.tsv"; then discuss=true; fi
+          design_docs=$(awk -F '\t' '$2 != "removed" && $1 ~ /^docs\/plans\/.*\.md$/ { print $1 }' "$RUNNER_TEMP/files.tsv")
+          design_docs_count=$(printf '%s\n' "$design_docs" | grep -c . || true)
           {
             echo "phase=${phase}"
             echo "discuss=${discuss}"
             echo "design_docs_count=${design_docs_count}"
-            echo "pinned=${pinned}"
+            echo "design_docs<<EOF_DESIGN_DOCS"
+            printf '%s\n' "$design_docs"
+            echo "EOF_DESIGN_DOCS"
           } >> "$GITHUB_OUTPUT"
-          printf '变更文件：\n%s\n' "$files"
+          printf 'PR #%s 阶段=%s，discuss=%s，方案文档=%s\n' "$PR" "$phase" "$discuss" "$design_docs_count"
+
+  test:
+    name: test
+    needs: detect
+    if: needs.detect.result == 'success' && needs.detect.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: 检出待审提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.detect.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+          cache: npm
+
+      - name: 补齐 main 引用（只读 token，仅此步骤暴露）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+            if git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main >/dev/null 2>&1; then
+              git update-ref refs/remotes/origin/main FETCH_HEAD
+            fi
+          fi
+
+      # 不可信 PR 代码从这里开始执行；本 Job 不持有 statuses:write 与跨仓私钥。
+      - name: 安装依赖
+        run: npm ci
 
       - name: 敏感信息扫描
-        if: success() && steps.target.outputs.skip != 'true'
         run: npm run check:sensitive
 
       - name: 单元测试与回归
-        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.phase != 'design'
+        if: needs.detect.outputs.phase != 'design'
         run: npm test
 
       - name: 合并前三大自检
-        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.phase != 'design'
+        if: needs.detect.outputs.phase != 'design'
         run: npm run check:pre-merge
 
+      - name: 写出方案文档列表
+        if: needs.detect.outputs.design_docs_count != '0'
+        env:
+          DESIGN_DOCS: ${{ needs.detect.outputs.design_docs }}
+        run: printf '%s\n' "$DESIGN_DOCS" > "$RUNNER_TEMP/design-docs.txt"
+
       - name: Design PR 方案文档专项检查
-        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.design_docs_count != '0'
-        run: node "$RUNNER_TEMP/ci-control/check-design-docs.mjs" --files-from "$RUNNER_TEMP/design-docs.txt"
+        if: needs.detect.outputs.design_docs_count != '0'
+        run: node scripts/ci/check-design-docs.mjs --files-from "$RUNNER_TEMP/design-docs.txt"
+
+  cross-repo-checkout:
+    name: cross-repo-checkout
+    needs: detect
+    if: needs.detect.result == 'success' && needs.detect.outputs.skip != 'true' && needs.detect.outputs.discuss == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: 读取锁定提交（不检出 PR 代码）
+        id: pinned
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.detect.outputs.sha }}
+        run: |
+          set -euo pipefail
+          content=$(gh api "repos/${GITHUB_REPOSITORY}/contents/discuss/discussion-group.lock?ref=${SHA}" --jq .content)
+          ref=$(printf '%s' "$content" | base64 -d | sed -n 's/^DISCUSSION_COMMIT=//p' | tail -1)
+          if ! printf '%s' "$ref" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "无法从 PR 锁定文件解析 DISCUSSION_COMMIT" >&2
+            exit 1
+          fi
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
 
       - name: 校验跨仓讨论组凭据
-        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.discuss == 'true'
         env:
           DISCUSS_REPO: ${{ secrets.DISCUSS_REPO }}
           DISCUSS_REPO_KEY: ${{ secrets.DISCUSS_REPO_KEY }}
@@ -156,42 +227,102 @@ jobs:
           test -n "$DISCUSS_REPO_KEY" || { echo "改动涉及 discuss/，但缺少 Secret：DISCUSS_REPO_KEY" >&2; exit 1; }
 
       - name: 检出锁定版本的讨论组项目
-        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.discuss == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ secrets.DISCUSS_REPO }}
-          ref: ${{ steps.detect.outputs.pinned }}
+          ref: ${{ steps.pinned.outputs.ref }}
           ssh-key: ${{ secrets.DISCUSS_REPO_KEY }}
           path: _discuss/repo
           persist-credentials: false
 
-      - name: 跨仓讨论组兼容测试
-        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.discuss == 'true'
-        env:
-          PINNED: ${{ steps.detect.outputs.pinned }}
+      - name: 断言锁定提交并打包
         run: |
           set -euo pipefail
-          test -d _discuss/repo || { echo "讨论组项目未检出到 _discuss/repo" >&2; exit 1; }
           actual=$(git -C _discuss/repo rev-parse HEAD)
-          test "$actual" = "$PINNED" || { echo "讨论组 HEAD ${actual} 与锁定提交 ${PINNED} 不一致" >&2; exit 1; }
+          test "$actual" = "${{ steps.pinned.outputs.ref }}" || { echo "讨论组 HEAD ${actual} 与锁定提交 ${{ steps.pinned.outputs.ref }} 不一致" >&2; exit 1; }
+          mkdir -p .tri-agent-artifacts
+          tar -C _discuss -czf .tri-agent-artifacts/discuss-repo.tgz repo
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-discuss-repo
+          path: .tri-agent-artifacts/discuss-repo.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  cross-repo-test:
+    name: cross-repo-test
+    needs: [detect, cross-repo-checkout]
+    if: always() && needs.detect.result == 'success' && needs.detect.outputs.skip != 'true' && needs.detect.outputs.discuss == 'true' && needs.cross-repo-checkout.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: 检出待审提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.detect.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+          cache: npm
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-discuss-repo
+          path: .tri-agent-artifacts
+
+      - name: 解包讨论组锁定版本
+        run: |
+          set -euo pipefail
+          mkdir -p _discuss
+          tar -xzf .tri-agent-artifacts/discuss-repo.tgz -C _discuss
+          test -d _discuss/repo
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 跨仓讨论组兼容测试
+        run: |
+          set -euo pipefail
           DISCUSSION_GROUP_DIR="$PWD/_discuss/repo" python3 discuss/test_discussion_compat.py
           DISCUSSION_GROUP_DIR="$PWD/_discuss/repo" npm test
 
+  report-status:
+    name: report-status
+    needs: [detect, test, cross-repo-test]
+    if: always() && needs.detect.result == 'success' && needs.detect.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pull-requests: read
+      statuses: write
+    steps:
       - name: 写入 ci Commit Status
-        if: always() && steps.target.outputs.skip != 'true' && steps.target.outputs.pr != '' && steps.target.outputs.sha != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ job.status }}
-          PR: ${{ steps.target.outputs.pr }}
-          SHA: ${{ steps.target.outputs.sha }}
+          PR: ${{ needs.detect.outputs.pr }}
+          SHA: ${{ needs.detect.outputs.sha }}
+          PHASE: ${{ needs.detect.outputs.phase }}
+          DISCUSS: ${{ needs.detect.outputs.discuss }}
+          TEST_RESULT: ${{ needs.test.result }}
+          CROSS_RESULT: ${{ needs.cross-repo-test.result }}
         run: |
           set -euo pipefail
-          if [ "$RESULT" = "success" ]; then
+          if [ "$TEST_RESULT" = "success" ] && { [ "$DISCUSS" != "true" ] || [ "$CROSS_RESULT" = "success" ]; }; then
             state=success
-            desc="单元测试、敏感扫描与合并前自检通过"
+            if [ "$PHASE" = "design" ]; then
+              desc="设计方案检查与敏感扫描通过"
+            else
+              desc="单元测试、敏感扫描与合并前自检通过"
+            fi
           else
             state=failure
-            desc="CI 存在失败步骤，请查看运行日志"
+            desc="CI 存在失败或未运行的必要步骤，请查看运行日志"
           fi
           current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha 2>/dev/null || true)
           if [ "$current" != "$SHA" ]; then

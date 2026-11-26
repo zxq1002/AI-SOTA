@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { evaluateGate } from '../scripts/ci/check-tri-agent-gate.mjs';
 import { checkDesignDoc } from '../scripts/ci/check-design-docs.mjs';
-import { validateChangedPaths } from '../scripts/ci/tri-agent-control.mjs';
+import { archive, parseRawDiff, readIndexChanges, renderPrompt, validateChangedPaths, validateChanges } from '../scripts/ci/tri-agent-control.mjs';
 import {
   GitHubApi,
   classifyManagement,
@@ -199,10 +203,11 @@ test('validateReceipt：严格匹配 PR/阶段/SHA/Builder/Reviewer', () => {
   assert.ok(result.errors.length >= 3);
 });
 
-test('extractJsonObject：支持日志包裹与 json 代码块', () => {
+test('extractJsonObject：支持日志包裹与 json 代码块，无围栏时取最后一个对象', () => {
   const parsed = extractJsonObject('前置日志\n```json\n{"ok":true}\n```\n后置日志');
   assert.deepEqual(parsed, { ok: true });
   assert.deepEqual(extractJsonObject('前缀 {"a":{"b":1}} 后缀'), { a: { b: 1 } });
+  assert.deepEqual(extractJsonObject('事件 {"event":1} 结果 {"result":2}'), { result: 2 });
 });
 
 test('readZipEntry：读取 stored ZIP 中的 receipt.json', () => {
@@ -212,11 +217,20 @@ test('readZipEntry：读取 stored ZIP 中的 receipt.json', () => {
   assert.deepEqual(JSON.parse(entry.data.toString('utf8')), { schema: 2 });
 });
 
+test('readZipEntry：拒绝截断与 ZIP64 哨兵', () => {
+  const zip = makeStoredZip('receipt.json', '{}');
+  assert.throws(() => readZipEntry(zip.subarray(0, zip.length - 5)));
+  const zip64 = Buffer.from(zip);
+  zip64.writeUInt16LE(0xffff, zip64.length - 22 + 10);
+  assert.throws(() => readZipEntry(zip64), /ZIP64/);
+});
+
 test('GitHubApi.findReceipt：读取并获得最新有效归档回执', async () => {
   const api = new GitHubApi({ repo: 'o/r', token: 't', fetchImpl: async () => { throw new Error('不应联网'); } });
   api.listArtifacts = async () => [
-    { id: 8, expired: false, workflow_run: { id: 123, head_branch: 'main', path: '.github/workflows/tri-agent-dev.yml' } },
+    { id: 8, expired: false, workflow_run: { id: 123, head_branch: 'main' } },
   ];
+  api.getWorkflowRun = async () => ({ path: '.github/workflows/tri-agent-dev.yml' });
   api.downloadArtifactZip = async () => makeStoredZip('receipt.json', JSON.stringify(receipt('antigravity')));
   const found = await api.findReceipt({ prNumber: 112, sha: SHA, phase: 'code', builder: 'codex', reviewer: 'antigravity', issueNumber: 88 });
   assert.equal(found.ok, true);
@@ -226,7 +240,7 @@ test('GitHubApi.findReceipt：读取并获得最新有效归档回执', async ()
 test('GitHubApi.findReceipt：Artifact 过期时阻塞', async () => {
   const api = new GitHubApi({ repo: 'o/r', token: 't', fetchImpl: async () => { throw new Error('不应联网'); } });
   api.listArtifacts = async () => [
-    { id: 8, expired: true, workflow_run: { id: 123, head_branch: 'main', path: '.github/workflows/tri-agent-dev.yml' } },
+    { id: 8, expired: true, workflow_run: { id: 123, head_branch: 'main' } },
   ];
   const found = await api.findReceipt({ prNumber: 112, sha: SHA, phase: 'code', builder: 'codex', reviewer: 'antigravity', issueNumber: 88 });
   assert.equal(found.ok, false);
@@ -236,12 +250,33 @@ test('GitHubApi.findReceipt：Artifact 过期时阻塞', async () => {
 test('GitHubApi.findReceipt：run_id 与来源运行不一致时拒绝', async () => {
   const api = new GitHubApi({ repo: 'o/r', token: 't', fetchImpl: async () => { throw new Error('不应联网'); } });
   api.listArtifacts = async () => [
-    { id: 8, expired: false, workflow_run: { id: 999, head_branch: 'main', path: '.github/workflows/tri-agent-dev.yml' } },
+    { id: 8, expired: false, workflow_run: { id: 999, head_branch: 'main' } },
   ];
+  api.getWorkflowRun = async () => ({ path: '.github/workflows/tri-agent-dev.yml' });
   api.downloadArtifactZip = async () => makeStoredZip('receipt.json', JSON.stringify(receipt('antigravity')));
   const found = await api.findReceipt({ prNumber: 112, sha: SHA, phase: 'code', builder: 'codex', reviewer: 'antigravity', issueNumber: 88 });
   assert.equal(found.ok, false);
   assert.match(found.reason, /run_id/);
+});
+
+test('GitHubApi.findReceipt：缺少来源运行 id 或 head_branch 时 Fail-Closed', async () => {
+  for (const workflow_run of [{ head_branch: 'main' }, { id: 123 }]) {
+    const api = new GitHubApi({ repo: 'o/r', token: 't', fetchImpl: async () => { throw new Error('不应联网'); } });
+    api.listArtifacts = async () => [{ id: 8, expired: false, workflow_run }];
+    api.downloadArtifactZip = async () => makeStoredZip('receipt.json', JSON.stringify(receipt('antigravity')));
+    const found = await api.findReceipt({ prNumber: 112, sha: SHA, phase: 'code', builder: 'codex', reviewer: 'antigravity', issueNumber: 88 });
+    assert.equal(found.ok, false);
+  }
+});
+
+test('GitHubApi.findReceipt：来源运行工作流不符时 Fail-Closed', async () => {
+  const api = new GitHubApi({ repo: 'o/r', token: 't', fetchImpl: async () => { throw new Error('不应联网'); } });
+  api.listArtifacts = async () => [{ id: 8, expired: false, workflow_run: { id: 123, head_branch: 'main' } }];
+  api.getWorkflowRun = async () => ({ path: '.github/workflows/other.yml' });
+  api.downloadArtifactZip = async () => makeStoredZip('receipt.json', JSON.stringify(receipt('antigravity')));
+  const found = await api.findReceipt({ prNumber: 112, sha: SHA, phase: 'code', builder: 'codex', reviewer: 'antigravity', issueNumber: 88 });
+  assert.equal(found.ok, false);
+  assert.match(found.reason, /来源工作流/);
 });
 
 test('validateChangedPaths：方案阶段只允许 docs/plans/issue-<N>-*.md', () => {
@@ -254,6 +289,152 @@ test('validateChangedPaths：代码阶段拒绝控制面与敏感路径', () => 
   assert.deepEqual(validateChangedPaths('code', ['src/app.js', 'test/a.test.js', 'docs/usage.md']), []);
   for (const file of ['.github/workflows/deploy.yml', '.github/tri-agent.json', 'scripts/ci/tri-agent-lib.mjs', 'deploy/deploy.env', 'data/site.db']) {
     assert.ok(validateChangedPaths('code', [file]).length > 0, `${file} 应被拒绝`);
+  }
+});
+
+test('parseRawDiff/validateChanges：封堵非 ASCII、重命名、符号链接与子目录 .env 绕过', () => {
+  const raw = [
+    ':000000 100644 000 111 A\0.github/workflows/中文.yml\0',
+    ':100644 000000 111 000 D\0.github/workflows/deploy.yml\0',
+    ':000000 100644 000 111 A\0src/moved.yml\0',
+    ':000000 120000 000 111 A\0link-to-secret\0',
+    ':000000 100644 000 111 A\0deploy/.env\0',
+    ':000000 100644 000 111 A\0src/.env.local\0',
+  ].join('');
+  const changes = parseRawDiff(raw);
+  assert.equal(changes[0].path, '.github/workflows/中文.yml');
+  const errors = validateChanges('code', 88, changes).errors;
+  assert.ok(errors.some((e) => e.includes('中文.yml')));
+  assert.ok(errors.some((e) => e.includes('deploy.yml')));
+  assert.ok(errors.some((e) => e.includes('符号链接')));
+  assert.ok(errors.some((e) => e.includes('deploy/.env')));
+  assert.ok(errors.some((e) => e.includes('src/.env.local')));
+});
+
+test('validateChanges：Design PR 只允许本 Issue 的单个方案文件', () => {
+  const two = parseRawDiff([
+    ':000000 100644 000 111 A\0docs/plans/issue-88-a.md\0',
+    ':000000 100644 000 111 A\0docs/plans/issue-99-b.md\0',
+  ].join(''));
+  const errors = validateChanges('design', 88, two).errors;
+  assert.ok(errors.some((e) => e.includes('只能包含 1 个')));
+  assert.ok(errors.some((e) => e.includes('issue-99-b.md')));
+  const renamed = parseRawDiff([
+    ':100644 000000 111 000 D\0.github/workflows/deploy.yml\0',
+    ':000000 100644 000 111 A\0docs/plans/issue-88-a.md\0',
+  ].join(''));
+  assert.ok(validateChanges('design', 88, renamed).errors.some((e) => e.includes('只能包含 1 个')));
+});
+
+test('readIndexChanges：真实 git 索引覆盖非 ASCII 路径', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-index-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    writeFileSync(join(dir, 'a.txt'), 'a');
+    execFileSync('git', ['add', 'a.txt'], { cwd: dir });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], { cwd: dir });
+    mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
+    writeFileSync(join(dir, '.github', 'workflows', '中文.yml'), 'x');
+    execFileSync('git', ['add', '-A'], { cwd: dir });
+    const changes = readIndexChanges(dir);
+    assert.ok(changes.some((c) => c.path === '.github/workflows/中文.yml'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('renderPrompt：--extra 覆盖 null，且正文中的 {{...}} 不触发误报', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-prompt-'));
+  const oldWorkspace = process.env.GITHUB_WORKSPACE;
+  try {
+    const template = join(dir, 't.md');
+    const context = join(dir, 'c.json');
+    const out = join(dir, 'o.md');
+    writeFileSync(template, 'PR={{PR_NUMBER}} SHA={{HEAD_SHA}} BODY={{ISSUE_BODY}}');
+    writeFileSync(context, JSON.stringify({ pr_number: null, head_sha: null, issue_body: '示例 {{TOKEN}}' }));
+    process.env.GITHUB_WORKSPACE = dir;
+    renderPrompt({ template, context, out, extra: `PR_NUMBER=114,HEAD_SHA=${SHA}` });
+    const rendered = readFileSync(out, 'utf8');
+    assert.match(rendered, /PR=114/);
+    assert.match(rendered, new RegExp(`SHA=${SHA}`));
+    assert.match(rendered, /\{\{TOKEN\}\}/);
+  } finally {
+    if (oldWorkspace === undefined) delete process.env.GITHUB_WORKSPACE;
+    else process.env.GITHUB_WORKSPACE = oldWorkspace;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('archive：读取真实临时目录并归档有效回执', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-archive-'));
+  const oldRun = process.env.GITHUB_RUN_ID;
+  const oldOut = process.env.GITHUB_OUTPUT;
+  try {
+    const raw = join(dir, 'raw');
+    const existing = join(dir, 'existing');
+    const out = join(dir, 'out');
+    mkdirSync(raw, { recursive: true });
+    mkdirSync(existing, { recursive: true });
+    const rawReceipt = (reviewer, extra = {}) => ({
+      schema: 2, pr_number: 114, issue_number: 88, phase: 'code',
+      checked_out_sha: SHA, builder: 'codex', reviewer,
+      verdict: 'APPROVE', blocking: [], suggestions: [], ...extra,
+    });
+    writeFileSync(join(raw, 'review-antigravity.json'), JSON.stringify(rawReceipt('antigravity')));
+    writeFileSync(join(raw, 'review-opencode.json'), JSON.stringify(rawReceipt('opencode')));
+    process.env.GITHUB_RUN_ID = '12345';
+    delete process.env.GITHUB_OUTPUT;
+    archive({
+      action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+      'raw-dir': raw, 'existing-dir': existing, 'out-dir': out,
+      'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
+      'revision-out': join(dir, 'revision.json'), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
+    });
+    const receipt = JSON.parse(readFileSync(join(out, 'antigravity', 'receipt.json'), 'utf8'));
+    assert.equal(receipt.run_id, 12345);
+    assert.match(readFileSync(join(dir, 'comment.md'), 'utf8'), /双审通过/);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8')).approved, true);
+  } finally {
+    if (oldRun === undefined) delete process.env.GITHUB_RUN_ID; else process.env.GITHUB_RUN_ID = oldRun;
+    if (oldOut === undefined) delete process.env.GITHUB_OUTPUT; else process.env.GITHUB_OUTPUT = oldOut;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('archive：阻塞意见生成修订请求，缺一家则暂停', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-archive-'));
+  const oldRun = process.env.GITHUB_RUN_ID;
+  const oldOut = process.env.GITHUB_OUTPUT;
+  try {
+    const raw = join(dir, 'raw');
+    const existing = join(dir, 'existing');
+    mkdirSync(raw, { recursive: true });
+    mkdirSync(existing, { recursive: true });
+    const base = { schema: 2, pr_number: 114, issue_number: 88, phase: 'code', checked_out_sha: SHA, builder: 'codex' };
+    writeFileSync(join(raw, 'review-antigravity.json'), JSON.stringify({ ...base, reviewer: 'antigravity', verdict: 'REQUEST_CHANGES', blocking: [{ location: 'src/a.js:1', detail: '需要修复' }], suggestions: [] }));
+    writeFileSync(join(raw, 'review-opencode.json'), JSON.stringify({ ...base, reviewer: 'opencode', verdict: 'APPROVE', blocking: [], suggestions: [] }));
+    process.env.GITHUB_RUN_ID = '12345';
+    delete process.env.GITHUB_OUTPUT;
+    archive({
+      action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+      'raw-dir': raw, 'existing-dir': existing, 'out-dir': join(dir, 'out'),
+      'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
+      'revision-out': join(dir, 'revision.json'), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
+    });
+    assert.match(readFileSync(join(dir, 'comment.md'), 'utf8'), /自动修订/);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'revision.json'), 'utf8')).blocking.length, 1);
+    rmSync(join(raw, 'review-opencode.json'));
+    archive({
+      action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+      'raw-dir': raw, 'existing-dir': existing, 'out-dir': join(dir, 'out2'),
+      'comment-out': join(dir, 'comment2.md'), 'summary-out': join(dir, 'summary2.json'),
+      'revision-out': join(dir, 'revision2.json'), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
+    });
+    assert.match(readFileSync(join(dir, 'comment2.md'), 'utf8'), /暂停/);
+  } finally {
+    if (oldRun === undefined) delete process.env.GITHUB_RUN_ID; else process.env.GITHUB_RUN_ID = oldRun;
+    if (oldOut === undefined) delete process.env.GITHUB_OUTPUT; else process.env.GITHUB_OUTPUT = oldOut;
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

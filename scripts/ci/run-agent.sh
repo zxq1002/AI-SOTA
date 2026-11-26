@@ -30,7 +30,15 @@ case "$AGENT" in codex|antigravity|opencode) ;; *) echo "未知 Agent：$AGENT" 
 case "$ROLE" in builder|reviewer) ;; *) echo "未知角色：$ROLE" >&2; exit 2 ;; esac
 [ -f "$PROMPT" ] || { echo "提示词不存在：$PROMPT" >&2; exit 2; }
 [ -d "$WORKDIR" ] || { echo "工作目录不存在：$WORKDIR" >&2; exit 2; }
-command -v "$AGENT" >/dev/null 2>&1 || { echo "未安装 CLI：$AGENT" >&2; exit 1; }
+
+# 非登录 shell 下补入工作站常用安装目录；antigravity 的实际二进制名为 agy。
+export PATH="${HOME:-}/.local/bin:${HOME:-}/.opencode/bin:$PATH"
+case "$AGENT" in
+  codex) BIN=codex ;;
+  antigravity) BIN=agy ;;
+  opencode) BIN=opencode ;;
+esac
+command -v "$BIN" >/dev/null 2>&1 || { echo "未安装 CLI：$AGENT（期望命令 $BIN）" >&2; exit 1; }
 
 # 仅允许订阅凭据：清除按量 API 与 GitHub 令牌，避免 CLI 静默回退到按量计费或越权写入。
 unset OPENAI_API_KEY OPENAI_API_BASE OPENAI_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_BASE_URL \
@@ -48,7 +56,7 @@ mkdir -p "$(dirname "$OUT")"
 run_codex() {
   local sandbox="read-only"
   [ "$ROLE" = "builder" ] && sandbox="workspace-write"
-  local cmd=(codex exec --sandbox "$sandbox" --skip-git-repo-check --color never -C "$WORKDIR")
+  local cmd=("$BIN" exec --sandbox "$sandbox" --skip-git-repo-check --color never -C "$WORKDIR")
   if [ -n "${TRI_AGENT_CODEX_MODEL:-}" ]; then cmd+=(-m "$TRI_AGENT_CODEX_MODEL"); fi
   cmd+=(-o "$OUT" -)
   ( cd "$WORKDIR" && "${cmd[@]}" < "$PROMPT" > "$LOG" 2>&1 )
@@ -59,11 +67,12 @@ run_agy() {
   [ "$ROLE" = "builder" ] && mode="accept-edits"
   local prompt_text
   prompt_text="$(cat "$PROMPT")"
-  local cmd=(agy -p "$prompt_text" --mode "$mode" --output-format text)
+  local cmd=("$BIN" -p "$prompt_text" --mode "$mode" --output-format text)
   if [ "$ROLE" = "reviewer" ]; then cmd+=(--sandbox); fi
   if [ -n "${TRI_AGENT_AGY_MODEL:-}" ]; then cmd+=(--model "$TRI_AGENT_AGY_MODEL"); fi
   if [ -n "${TRI_AGENT_AGY_EFFORT:-}" ]; then cmd+=(--effort "$TRI_AGENT_AGY_EFFORT"); fi
-  cmd+=(--dangerously-skip-permissions)
+  # 仅 Builder 自动批准工具权限；Reviewer 依赖 --sandbox + plan 模式保持只读。
+  [ "$ROLE" = "builder" ] && cmd+=(--dangerously-skip-permissions)
   ( cd "$WORKDIR" && "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
 }
 
@@ -78,7 +87,7 @@ run_opencode() {
   local prompt_text
   prompt_text="$(cat "$PROMPT")"
   # --auto 仅自动批准未被策略显式拒绝的权限；Reviewer 仍使用 plan Agent，不允许写入。
-  ( cd "$WORKDIR" && opencode run --model "$model" --agent "$agent" --auto --format default "$prompt_text" </dev/null > "$OUT" 2> "$LOG" )
+  ( cd "$WORKDIR" && "$BIN" run --model "$model" --agent "$agent" --auto --format default "$prompt_text" </dev/null > "$OUT" 2> "$LOG" )
 }
 
 case "$AGENT" in
@@ -89,7 +98,7 @@ esac
 code=$?
 
 if [ "$code" -ne 0 ]; then
-  combined="$(cat "$LOG" 2>/dev/null || true)"
+  combined="$(cat "$LOG" 2>/dev/null || true)$(cat "$OUT" 2>/dev/null || true)"
   if printf '%s' "$combined" | grep -Eiq 'not logged in|please (log ?in|login)|sign ?in|authentication failed|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(entication)? expired|401'; then
     echo "AUTH_EXPIRED：$AGENT 订阅登录态已失效，请在工作站重新登录后重试" >&2
     exit 10
@@ -98,13 +107,13 @@ if [ "$code" -ne 0 ]; then
     echo "QUOTA_EXHAUSTED：$AGENT 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
     exit 11
   fi
-  echo "$AGENT 执行失败（退出码 $code），日志：$LOG" >&2
+  echo "$AGENT（$BIN）执行失败（退出码 $code），日志：$LOG" >&2
   tail -n 40 "$LOG" >&2 || true
   exit "$code"
 fi
 
 if [ ! -s "$OUT" ]; then
-  echo "$AGENT 未产生输出，日志：$LOG" >&2
+  echo "$AGENT（$BIN）未产生输出，日志：$LOG" >&2
   tail -n 40 "$LOG" >&2 || true
   exit 1
 fi

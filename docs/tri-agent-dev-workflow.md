@@ -119,7 +119,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 - 两家均通过 → 结束，等待人工合并；
 - 存在阻塞意见 → Builder 原地修订 **最多 1 次**，由可信发布 Job 推送新提交，并 `workflow_dispatch` 触发 `review_pr`；
 - 1 次修订后仍有阻塞 → 停止并汇总分歧，由维护者处理；
-- `review_pr` 本身不触发自动修订，避免无限循环。
+- `review_pr` 只补缺席或失败方；若首轮因缺席暂停且**尚未使用**自动修订额度，补齐两家后仍可进入 1 次自动修订；已使用则停止，避免无限循环。
 
 两类中断：
 
@@ -148,7 +148,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 | 方案文档专项检查 | 改动含 `docs/plans/*.md` | 头部版本/日期与 `package.json`、`CHANGELOG.md` 一致；禁止占位符 |
 | 跨仓讨论组兼容测试 | 改动含 `discuss/` | 断言 `DISCUSS_REPO`/`DISCUSS_REPO_KEY` 非空、检出 `HEAD === DISCUSSION_COMMIT`，实跑跨仓兼容测试与 `npm test` |
 
-CI 完成后重读 PR 当前 `head.sha`，一致时才写入固定 Commit Status `ci`。
+CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无跨仓私钥，运行 PR 代码）→ `cross-repo-checkout`（仅持只读跨仓私钥，检出并打包锁定版本，不执行 PR 代码）→ `cross-repo-test`（无跨仓私钥，运行兼容测试）→ `report-status`（干净 VM，仅持 `statuses: write` 写入 `ci`）。`report-status` 重读 PR 当前 `head.sha`，一致时才写入固定 Commit Status `ci`。
 
 ## 7. 部署、健康核验与精准关单
 
@@ -172,6 +172,7 @@ CI 完成后重读 PR 当前 `head.sha`，一致时才写入固定 Commit Status
 - Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
 - Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
 - OpenCode 只允许 `opencode-go/` 前缀的 Go 订阅模型，防止按量回退；
+- `ci.yml` 按信任边界拆分 Job：`npm ci`/`npm test` 不暴露 GitHub Token；跨仓私钥只出现在不执行 PR 代码的 `cross-repo-checkout` Job；写 `ci` 状态的 `report-status` Job 不检出或执行 PR 代码；
 - Runner 用户不应持有生产 SSH 私钥或带写权限的长期 PAT。
 
 > 提示词与 Issue 正文可能包含不可信内容。Runner 必须按「专用非生产机 + 专用账号」部署，不能把生产凭据放进 Runner 用户环境。
@@ -200,6 +201,7 @@ scripts/ci/
 test/
   tri-agent-gate.test.js
   verify-deploy-issues.test.js
+  run-agent.test.js
 ```
 
 常用本地校验：

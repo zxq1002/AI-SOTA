@@ -183,7 +183,7 @@ jobs:
   # 部署失败时也必须回写结果并保持 Issue 打开（沿用 deploy.sh 的自动回滚边界）。
   report-deploy-failure:
     needs: deploy
-    if: failure() && inputs.issue_numbers != ''
+    if: failure() && inputs.issue_numbers != '' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -198,12 +198,15 @@ jobs:
       - name: 回写部署失败并保持 Issue 打开
         run: |
           set -euo pipefail
-          body="### 部署失败
+          body=$(cat <<EOF
+          ### 部署失败
 
           - 部署提交：\`${DEPLOYED_SHA}\`
           - 运行记录：${RUN_URL}
 
-          本次部署未成功，关联 Issue 保持打开。请先按 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/docs/deployment.md 核对站点是否已自动回滚、执行器是否需要人工恢复，再重新发起部署。"
+          本次部署未成功，关联 Issue 保持打开。请先按 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/docs/deployment.md 核对站点是否已自动回滚、执行器是否需要人工恢复，再重新发起部署。
+          EOF
+          )
           for raw in $(printf '%s' "$ISSUE_NUMBERS" | tr ',，' '  '); do
             n="${raw#\#}"
             case "$n" in ''|*[!0-9]*) continue ;; esac
