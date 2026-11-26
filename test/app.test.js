@@ -611,3 +611,83 @@ test('启动维护只为缺日期的版本补文档日期，已有日期不变',
   for (const o of others) assert.equal(db.get('SELECT doc_date FROM versions WHERE id = :id', { id: o.id }).doc_date, o.doc_date);
   assert.equal(app.store.fillMissingDocDates(), 0, '再次运行没有可补的版本');
 });
+
+test('后台报告导航合并与列表分页切换（保留筛选、搜索词与每页条数）', async () => {
+  // 批量创建超过默认每页 20 篇的报告，使用唯一关键词避免混淆
+  for (let i = 1; i <= 25; i += 1) {
+    const n = String(i).padStart(2, '0');
+    const content = `# 分页验证报告 ${n}\n\n这是分页验证报告 ${n} 的正文摘要，用于检查后台列表分页与检索保留。\n`;
+    const r = await api('POST', '/api/v1/publish', { filename: `分页验证-${n}.md`, content, category: 'external' });
+    assert.equal(r.statusCode, 200);
+  }
+  // 同时制造 1 篇待审核稿件验证导航与二级标签角标（密码字段命中人工确认）
+  const pendingRes = await api('POST', '/api/v1/publish', {
+    filename: '分页待审示例.md',
+    content: '# 分页待审示例\n\n```\npassword: SecretPass99!\n```\n',
+  });
+  assert.equal(pendingRes.statusCode, 202);
+  const draftId = pendingRes.json().reviewUrl.split('/').pop();
+  const draftTotal = db.get('SELECT COUNT(*) AS n FROM drafts').n;
+
+  // 1. 默认分页：每页 20 篇
+  const defPage = await adminGet('/admin');
+  assert.equal(defPage.statusCode, 200);
+  const countTableRows = (body) => (body.match(/<tbody>[\s\S]*?<\/tbody>/)?.[0]?.match(/<tr>/g) || []).length;
+  assert.equal(countTableRows(defPage.body), 20);
+  assert.match(defPage.body, /aria-current="true" aria-label="每页 20 篇">20<\/a>/);
+  assert.match(defPage.body, /第 1 \/ \d+ 页/);
+  assert.doesNotMatch(defPage.body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '', /href="\/admin\/upload"/);
+  assert.doesNotMatch(defPage.body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '', /href="\/admin\/drafts"/);
+  assert.match(defPage.body, /href="\/admin\/groups"\s*>关联分组<\/a>/);
+  assert.match(defPage.body, /href="\/admin\/categories"\s*>报告类型<\/a>/);
+  assert.match(defPage.body, new RegExp(`href="/admin" aria-current="page">报告<span class="badge warn"[^>]*>${draftTotal}`));
+
+  // 2. 切换为每页 10 篇 + 过滤与关键词 + 翻到第 2 页
+  const qEnc = encodeURIComponent('分页验证报告');
+  const p2 = await adminGet(`/admin?status=published&q=${qEnc}&pageSize=10&page=2`);
+  assert.equal(p2.statusCode, 200);
+  assert.equal(countTableRows(p2.body), 10);
+  assert.match(p2.body, /第 2 \/ 3 页，共 25 篇/);
+  assert.match(p2.body, /href="\/admin\?status=published&amp;q=%E5%88%86%E9%A1%B5%E9%AA%8C%E8%AF%81%E6%8A%A5%E5%91%8A&amp;pageSize=10">上一页<\/a>/);
+  assert.match(p2.body, /href="\/admin\?status=published&amp;q=%E5%88%86%E9%A1%B5%E9%AA%8C%E8%AF%81%E6%8A%A5%E5%91%8A&amp;pageSize=10&amp;page=3">下一页<\/a>/);
+  assert.match(p2.body, /<input type="hidden" name="pageSize" value="10">/);
+
+  // 3. 切换为每页 50 篇时共 1 页，仍保留每页条数切换栏且高亮 50
+  const p50 = await adminGet(`/admin?status=published&q=${qEnc}&pageSize=50`);
+  assert.equal(p50.statusCode, 200);
+  assert.equal(countTableRows(p50.body), 25);
+  assert.match(p50.body, /第 1 \/ 1 页，共 25 篇/);
+  assert.match(p50.body, /aria-current="true" aria-label="每页 50 篇">50<\/a>/);
+
+  // 4. 非法、带后缀、小数或重复 pageSize 参数均回落到默认值 20
+  for (const badUrl of ['/admin?pageSize=999', '/admin?pageSize=50abc', '/admin?pageSize=10.5', '/admin?pageSize=100&pageSize=20']) {
+    const invalidSize = await adminGet(badUrl);
+    assert.equal(invalidSize.statusCode, 200);
+    assert.equal(countTableRows(invalidSize.body), 20, `${badUrl} 应回落至 20 条`);
+    assert.match(invalidSize.body, /aria-current="true" aria-label="每页 20 篇">20<\/a>/);
+  }
+
+  // 5. 待审核列表、审核页、上传页与报告详情页共用“报告”一级导航与二级标签页
+  const draftsRes = await adminGet('/admin/drafts');
+  assert.equal(draftsRes.statusCode, 200);
+  assert.match(draftsRes.body, /href="\/admin" aria-current="page">报告/);
+  assert.match(draftsRes.body, /<a class="btn" href="\/admin\/drafts" aria-current="page">待审核/);
+
+  const reviewRes = await adminGet(`/admin/drafts/${draftId}`);
+  assert.equal(reviewRes.statusCode, 200);
+  assert.match(reviewRes.body, /href="\/admin" aria-current="page">报告/);
+  assert.match(reviewRes.body, /<a class="btn" href="\/admin\/drafts" aria-current="page">待审核/);
+
+  const uploadRes = await adminGet('/admin/upload');
+  assert.equal(uploadRes.statusCode, 200);
+  assert.match(uploadRes.body, /href="\/admin" aria-current="page">报告/);
+  assert.match(uploadRes.body, /<a class="btn" href="\/admin\/upload" aria-current="page">上传报告<\/a>/);
+
+  const anyReport = db.get("SELECT id FROM reports WHERE slug = '分页验证-25'");
+  const detailRes = await adminGet(`/admin/reports/${anyReport.id}`);
+  assert.equal(detailRes.statusCode, 200);
+  assert.match(detailRes.body, /href="\/admin" aria-current="page">报告/);
+  const detailTabs = detailRes.body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
+  assert.match(detailTabs, /href="\/admin" aria-current="page">报告列表<\/a>/);
+  assert.match(detailTabs, new RegExp(`href="/admin/drafts"\\s*>待审核<span class="badge warn">${draftTotal}`));
+});

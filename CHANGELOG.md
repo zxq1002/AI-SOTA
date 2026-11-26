@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.44.2 · 更新日期 2026-11-26 · 返回 [README](README.md)
+> 当前版本 v1.44.3 · 更新日期 2026-11-26 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.44.3 | 2026-11-26 | 后台「报告」顶部导航合并「上传」与「待审核」为报告管理二级标签页（保留「关联分组」与「报告类型」独立菜单，原有 `/admin`、`/admin/upload`、`/admin/drafts`、`/admin/drafts/:id` 路由不变，待审核角标迁至「报告」与「待审核」标签）；报告列表默认每页条数由 50 调整为 20，支持在 `10 / 20 / 50 / 100` 间切换（非法值回落至 20）并修复分页链接丢失搜索词 `q` 的问题，筛选、搜索与分页间统一保留 `status`、`q`、`pageSize`。执行器 1.12.2，无数据库迁移。 |
 | v1.44.2 | 2026-11-26 | 补齐 Antigravity (`agy`) 席位 Token 消耗采集与归属统计：`discuss/usage_collect.py` 升级至 `VERSION=2`（统一输出 `sessions[]` 与 `supported_runners`），只读扫描 `~/.gemini/antigravity-cli/brain/<会话ID>/.system_generated/logs/transcript.jsonl`（缺失或符号链接跳过后回退 `transcript_full.jsonl`）按 `step_index` 去重、按模型累计 `PLANNER_RESPONSE` 的 `input_tokens`、`cache_read_tokens` 与 `output_tokens`，并只读查询 `conversation_summaries.db`（`?mode=ro`，WAL 只读目录回退 `immutable=1`）解析 `workspace_uris` 复用 cgroup PID 归属席位（DB 缺失/损坏/缺行显式报错）；`discuss/worker.py` 更新 `AGY_TOKEN_KEYS` 与 `call_total_tokens` 将不重叠的 `cache_read_tokens` 计入总量，缺 `cwd` 的 `agy` 会话归为 `unbound` 并标记归属不完整，缺 `model` 的历史记录仅在唯一 `agy` 席位时回退归属、多 `agy` 席位时不猜测并告警，按阶段类型保留 Council 阶段 `agy` 缺失告警并消除非 Council 阶段误报。同步补充真实边界回归测试与文档。执行器 1.12.2，无数据库迁移。 |
 | v1.44.1 | 2026-11-23 | 共享客户端页增加同名客户端只读提示：客户端身份仍以 `client_id` 为准，同一智能体因多个连接器注册出多个客户端时，卡片显示「同名客户端 N 个」与说明，不合并授权、停用或删除操作。执行器 1.12.1、数据库 schema 不变。 |
 | v1.44.0 | 2026-11-23 | MCP 服务后台管理与菜单重构：新增一级「MCP 服务」（`/admin/mcp`）与两服务概览，科技资讯简报 MCP 与报告发布 MCP 各自有概览、授权管理、接入客户端与专属设置；共享客户端页聚合两类授权计数、待兑换与最近令牌，停用/删除明确影响两个服务，停用用外层事务保证两侧一致；报告服务按工具注册表展示已开放分类（本期仅报告解读），不按分类拆服务；简报来源与推送迁到 `/admin/mcp/briefings/sources`，旧后台 OAuth/来源管理 URL 下线；全局 `Referrer-Policy` 覆盖 `/admin/mcp`，来源表单保留 400/409 错误分支；简报 HTTP 状态查询只接受固定令牌，两类 OAuth 令牌均拒绝；首版不展示“可调用/可刷新”，待兑换以授权码有效期为准。执行器 1.12.1、数据库 schema 不变。 |

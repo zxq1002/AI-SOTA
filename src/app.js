@@ -811,7 +811,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     admin.get('/admin', async (req, reply) => {
       const status = ['published', 'unpublished', 'draft'].includes(req.query.status) ? req.query.status : '';
       const q = String(req.query.q || '').trim().slice(0, 80);
-      const list = store.listReports({ status, q, page: req.query.page, pageSize: 50 });
+      const pageSize = adm.normalizeAdminReportPageSize(req.query.pageSize);
+      const list = store.listReports({ status, q, page: req.query.page, pageSize });
       const reviews = topics.latestReviews(list.rows.map((r) => r.id));
       list.rows = list.rows.map((r) => ({ ...r, review: reviews.get(r.id) }));
       return sendHtml(reply, adm.dashboardPage({ list, stats: store.stats(), filter: status, q, ...ctx(req, reply) }));
