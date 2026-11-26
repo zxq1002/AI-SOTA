@@ -428,3 +428,69 @@ test('报告列表与详情页审议交互优化（方案二与选项 B）', asy
   assert.match(topicListPage, /<span class="badge ok">已更新原报告<\/span>/);
   assert.doesNotMatch(topicListPage, /<span class="badge ok">已更新版本<\/span>/);
 });
+
+test('后台报告导航合并（仅含报告列表、待审核、上传报告）与分页渲染', async () => {
+  const { dashboardPage, uploadPage, draftsPage, draftReviewPage } = await import('../src/views/admin.js');
+  const rows = Array.from({ length: 10 }, (_, i) => ({
+    id: i + 1, title: `报告 ${i + 1}`, slug: `report-${i + 1}`, short_code: '', visibility: 'public',
+    pinned: false, status: 'published', staged_seq: null, category: 'ai-infra',
+    cur_label: 'v1.0', cur_seq: 1, version_count: 1, updated_at: '2026-11-15T12:00:00Z',
+    review: null,
+  }));
+
+  const dash = String(dashboardPage({
+    list: { rows, total: 95, page: 5, pages: 10, pageSize: 10 },
+    stats: { reports: 95, published: 95, versions: 95, drafts: 3 },
+    filter: 'published', q: '算力 集群', csrf: 'c', draftCount: 3,
+  }));
+
+  // 顶级导航：保留关联分组和报告类型，移除独立上传与待审核，并在“报告”展示待审角标
+  const topNav = dash.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '';
+  assert.doesNotMatch(topNav, /href="\/admin\/upload"/);
+  assert.doesNotMatch(topNav, /href="\/admin\/drafts"/);
+  assert.match(topNav, /href="\/admin\/groups"\s*>关联分组<\/a>/);
+  assert.match(topNav, /href="\/admin\/categories"\s*>报告类型<\/a>/);
+  assert.match(topNav, /href="\/admin" aria-current="page">报告<span class="badge warn"[^>]*>3/);
+
+  const mobileNav = dash.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.doesNotMatch(mobileNav, /href="\/admin\/upload"/);
+  assert.doesNotMatch(mobileNav, /href="\/admin\/drafts"/);
+  assert.match(mobileNav, /href="\/admin\/groups"\s*>关联分组<\/a>/);
+  assert.match(mobileNav, /href="\/admin\/categories"\s*>报告类型<\/a>/);
+
+  // 报告二级标签页
+  const subTabs = dash.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
+  assert.match(subTabs, /href="\/admin" aria-current="page">报告列表<\/a>/);
+  assert.match(subTabs, /href="\/admin\/drafts"\s*>待审核<span class="badge warn">3/);
+  assert.match(subTabs, /href="\/admin\/upload"\s*>上传报告<\/a>/);
+
+  // 筛选、搜索、每页条数与页码链接均保留 status / q / pageSize
+  assert.match(dash, /href="\/admin\?status=published&amp;q=%E7%AE%97%E5%8A%9B\+%E9%9B%86%E7%BE%A4&amp;pageSize=10" aria-current="true">已上架<\/a>/);
+  assert.match(dash, /<input type="hidden" name="pageSize" value="10">/);
+  assert.match(dash, /href="\/admin\?status=published&amp;q=%E7%AE%97%E5%8A%9B\+%E9%9B%86%E7%BE%A4&amp;pageSize=10" aria-current="true" aria-label="每页 10 篇">10<\/a>/);
+  assert.match(dash, /href="\/admin\?status=published&amp;q=%E7%AE%97%E5%8A%9B\+%E9%9B%86%E7%BE%A4&amp;pageSize=10&amp;page=4">上一页<\/a>/);
+  assert.match(dash, /href="\/admin\?status=published&amp;q=%E7%AE%97%E5%8A%9B\+%E9%9B%86%E7%BE%A4&amp;pageSize=10&amp;page=6">下一页<\/a>/);
+  assert.match(dash, /<span class="pager-gap" aria-hidden="true">…<\/span>/);
+  assert.match(dash, /aria-current="page" aria-label="第 5 页">5<\/a>/);
+
+  // 上传、待审核、审核详情页均高亮顶级“报告”与各自二级标签
+  const up = String(uploadPage({ csrf: 'c', reports: [], target: '', maxMB: 5, draftCount: 2 }));
+  assert.match(up, /href="\/admin" aria-current="page">报告/);
+  assert.match(up, /<a class="btn" href="\/admin\/upload" aria-current="page">上传报告<\/a>/);
+
+  const dr = String(draftsPage({ drafts: [], csrf: 'c', draftCount: 2 }));
+  assert.match(dr, /href="\/admin" aria-current="page">报告/);
+  assert.match(dr, /<a class="btn" href="\/admin\/drafts" aria-current="page">待审核/);
+
+  const rev = String(draftReviewPage({
+    draft: {
+      id: 'd1', raw: '# 标题\n正文', source_name: 'a.md', origin: 'web',
+      meta: { title: '待审', category: 'external', tags: '', slug: 's', summary: '' },
+      scan: { hits: [], summary: { total: 0, byAction: {}, byRule: {} } },
+      target: null,
+    },
+    reports: [], subscribers: 0, csrf: 'c', draftCount: 2,
+  }));
+  assert.match(rev, /href="\/admin" aria-current="page">报告/);
+  assert.match(rev, /<a class="btn" href="\/admin\/drafts" aria-current="page">待审核/);
+});

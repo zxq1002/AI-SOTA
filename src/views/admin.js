@@ -19,10 +19,8 @@ const shortUrl = (code) => `${siteRefs()?.origin || ''}${shortPath(code)}`;
 
 const NAV = [
   ['reports', '/admin', '报告'],
-  ['upload', '/admin/upload', '上传'],
   ['groups', '/admin/groups', '关联分组'],
   ['categories', '/admin/categories', '报告类型'],
-  ['drafts', '/admin/drafts', '待审核'],
   ['topics', '/admin/topics', '议题'],
   ['briefings', '/admin/briefings', '科技资讯'],
   ['mcp', '/admin/mcp', 'MCP 服务'],
@@ -35,11 +33,53 @@ const NAV = [
 ];
 const navGroup = (...keys) => keys.map((key) => NAV.find(([k]) => k === key));
 const NAV_GROUPS = [
-  ['报告与发布', navGroup('reports', 'upload', 'groups', 'categories', 'drafts', 'topics')],
+  ['报告与发布', navGroup('reports', 'groups', 'categories', 'topics')],
   ['接入与集成', navGroup('briefings', 'mcp')],
   ['内容治理', navGroup('rules', 'rescan', 'history')],
   ['系统管理', navGroup('tokens', 'audit', 'settings')],
 ];
+
+export const ADMIN_REPORT_PAGE_SIZES = [10, 20, 50, 100];
+export const ADMIN_REPORT_DEFAULT_PAGE_SIZE = 20;
+
+export function normalizeAdminReportPageSize(v) {
+  const n = Number.parseInt(String(v ?? ''), 10);
+  return ADMIN_REPORT_PAGE_SIZES.includes(n) ? n : ADMIN_REPORT_DEFAULT_PAGE_SIZE;
+}
+
+// 统一构造后台报告列表地址，切换筛选/搜索/每页条数时省略默认值，非第 1 页才保留 page
+function adminReportsUrl({ status, q, page, pageSize } = {}) {
+  const p = new URLSearchParams();
+  if (status) p.set('status', status);
+  if (q) p.set('q', q);
+  const size = normalizeAdminReportPageSize(pageSize);
+  if (size !== ADMIN_REPORT_DEFAULT_PAGE_SIZE) p.set('pageSize', String(size));
+  if (Number(page) > 1) p.set('page', String(Number(page)));
+  const qs = p.toString();
+  return qs ? `/admin?${qs}` : '/admin';
+}
+
+// 紧凑页码序列：总页数 <= 7 全列，否则保留首尾与当前页前后各 1 页
+function reportPageNumbers(current, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const picked = [...new Set([1, current - 1, current, current + 1, total].filter((n) => n >= 1 && n <= total))].sort((a, b) => a - b);
+  const items = [];
+  for (let i = 0; i < picked.length; i += 1) {
+    if (i > 0) {
+      const gap = picked[i] - picked[i - 1];
+      if (gap === 2) items.push(picked[i - 1] + 1);
+      else if (gap > 2) items.push('…');
+    }
+    items.push(picked[i]);
+  }
+  return items;
+}
+
+function reportTabs(active, draftCount = 0) {
+  const tab = (key, href, label, badge = '') => html`<a class="btn" href="${href}" ${active === key ? raw('aria-current="page"') : ''}>${label}${badge}</a>`;
+  const draftBadge = draftCount ? html`<span class="badge warn">${draftCount}<span class="visually-hidden"> 篇</span></span>` : '';
+  return html`<nav class="briefing-admin-tabs" aria-label="报告管理">${tab('list', '/admin', '报告列表')}${tab('drafts', '/admin/drafts', '待审核', draftBadge)}${tab('upload', '/admin/upload', '上传报告')}</nav>`;
+}
 
 const csrfField = (t) => html`<input type="hidden" name="_csrf" value="${t}">`;
 
@@ -95,7 +135,9 @@ function reviewBanner(review) {
 
 // 导航角标：待审稿数、待审批议题数
 function navBadge(k, draftCount, topicCount, briefingCount) {
-  if (k === 'drafts' && draftCount) return html`<span class="badge warn">${draftCount}</span>`;
+  if (k === 'reports' && draftCount) {
+    return html`<span class="badge warn" title="有 ${draftCount} 篇待审核稿件">${draftCount}<span class="visually-hidden"> 篇待审核</span></span>`;
+  }
   if (k === 'topics' && topicCount) return html`<span class="badge warn">${topicCount}</span>`;
   if (k === 'briefings' && briefingCount) return html`<span class="badge warn">${briefingCount}</span>`;
   return '';
@@ -191,16 +233,20 @@ export function totpSetupPage({ secret, uri, error, csrf, ...rest }) {
 }
 
 // ---------- 报告列表 ----------
-export function dashboardPage({ list, stats, filter, q, csrf, ...rest }) {
+export function dashboardPage({ list, stats, filter, q, csrf, draftCount = 0, ...rest }) {
   const tabs = [['', '全部'], ['published', '已上架'], ['unpublished', '已下架'], ['draft', '未上架']];
+  const pendingDrafts = draftCount || stats?.drafts || 0;
+  const pageSize = normalizeAdminReportPageSize(list.pageSize);
+  const pageNumbers = list.pages > 1 ? reportPageNumbers(list.page, list.pages) : [];
+  const hasActions = !!(stats?.taggable || stats?.untaggedUnmatched?.length);
   const body = html`
+  ${reportTabs('list', pendingDrafts)}
   <div class="page-head">
     <div><h1>报告</h1><p>上架后读者可见；每次上传新内容会自动归档旧版本。</p></div>
-    <div class="actions">
+    ${hasActions ? html`<div class="actions">
       ${stats.taggable ? postForm('/admin/reports/auto-tag', csrf, html`<button class="btn" type="submit" title="按正文内容为没有标签的报告补充建议标签">为 ${stats.taggable} 篇无标签报告补充标签</button>`) : ''}
       ${stats.untaggedUnmatched?.length ? html`<span class="desc">${stats.untaggedUnmatched.length} 篇无标签报告未匹配到内置词表，请手动补充：${stats.untaggedUnmatched.slice(0, 3).map((r, i) => html`${i ? '、' : ''}<a href="/admin/reports/${r.id}">${r.title}</a>`)}${stats.untaggedUnmatched.length > 3 ? ` 等 ${stats.untaggedUnmatched.length} 篇` : ''}</span>` : ''}
-      <a class="btn primary" href="/admin/upload">上传报告</a>
-    </div>
+    </div>` : ''}
   </div>
   <div class="stats">
     <div class="stat"><b>${stats.reports}</b><span>报告总数</span></div>
@@ -209,9 +255,10 @@ export function dashboardPage({ list, stats, filter, q, csrf, ...rest }) {
     <div class="stat"><a href="/admin/drafts"><b>${stats.drafts}</b><span>待审核</span></a></div>
   </div>
   <div class="controls" style="border-top-width:1px;margin-bottom:16px">
-    <nav class="seg">${tabs.map(([k, l]) => html`<a href="/admin${k ? `?status=${k}` : ''}${q ? `${k ? '&' : '?'}q=${encodeURIComponent(q)}` : ''}" aria-current="${(filter || '') === k ? 'true' : 'false'}">${l}</a>`)}</nav>
+    <nav class="seg" aria-label="按状态筛选">${tabs.map(([k, l]) => html`<a href="${adminReportsUrl({ status: k, q, pageSize })}" aria-current="${(filter || '') === k ? 'true' : 'false'}">${l}</a>`)}</nav>
     <form class="search" method="get" action="/admin">
       ${filter ? html`<input type="hidden" name="status" value="${filter}">` : ''}
+      ${pageSize !== ADMIN_REPORT_DEFAULT_PAGE_SIZE ? html`<input type="hidden" name="pageSize" value="${pageSize}">` : ''}
       <input name="q" type="search" value="${q || ''}" placeholder="搜索标题或正文" aria-label="搜索报告">
       <button type="submit">搜索</button>
     </form>
@@ -235,18 +282,28 @@ export function dashboardPage({ list, stats, filter, q, csrf, ...rest }) {
       </div></td>
     </tr>`)}
     </tbody></table></div>
-    ${list.pages > 1 ? html`<nav class="pager">
-      ${list.page > 1 ? html`<a href="?page=${list.page - 1}${filter ? `&status=${filter}` : ''}">上一页</a>` : html`<span></span>`}
-      <span>第 ${list.page} / ${list.pages} 页，共 ${list.total} 篇</span>
-      ${list.page < list.pages ? html`<a href="?page=${list.page + 1}${filter ? `&status=${filter}` : ''}">下一页</a>` : html`<span></span>`}
-    </nav>` : ''}`
+    ${list.total > 0 ? html`<div class="admin-pager">
+      <div class="page-size" role="group" aria-labelledby="report-page-size-label">
+        <span id="report-page-size-label">每页</span>
+        ${ADMIN_REPORT_PAGE_SIZES.map((n) => html`<a href="${adminReportsUrl({ status: filter, q, pageSize: n })}" ${n === pageSize ? raw('aria-current="true"') : ''} aria-label="每页 ${n} 篇">${n}</a>`)}
+      </div>
+      <span class="pager-meta">第 ${list.page} / ${list.pages} 页，共 ${list.total} 篇</span>
+      ${list.pages > 1 ? html`<nav class="pager-nav" aria-label="报告列表分页">
+        ${list.page > 1 ? html`<a class="pager-btn" href="${adminReportsUrl({ status: filter, q, page: list.page - 1, pageSize })}">上一页</a>` : ''}
+        ${pageNumbers.map((p) => p === '…'
+          ? html`<span class="pager-gap" aria-hidden="true">…</span>`
+          : html`<a class="pager-num" href="${adminReportsUrl({ status: filter, q, page: p, pageSize })}" ${p === list.page ? raw('aria-current="page"') : ''} aria-label="第 ${p} 页">${p}</a>`)}
+        ${list.page < list.pages ? html`<a class="pager-btn" href="${adminReportsUrl({ status: filter, q, page: list.page + 1, pageSize })}">下一页</a>` : ''}
+      </nav>` : ''}
+    </div>` : ''}`
     : html`<div class="panel empty"><strong>${q || filter ? '没有符合条件的报告' : '还没有报告'}</strong>${q || filter ? '' : html`<a href="/admin/upload">上传第一篇报告</a>，或用本地命令 <code class="inline">publish.sh</code> 发布。`}</div>`}`;
-  return adminLayout({ title: '报告', body, nav: 'reports', csrf, ...rest });
+  return adminLayout({ title: '报告', body, nav: 'reports', csrf, draftCount: pendingDrafts, ...rest });
 }
 
 // ---------- 上传 ----------
-export function uploadPage({ csrf, reports, target, maxMB, ...rest }) {
+export function uploadPage({ csrf, reports, target, maxMB, draftCount = 0, ...rest }) {
   const body = html`
+  ${reportTabs('upload', draftCount)}
   <div class="page-head"><div><h1>上传报告</h1><p>支持 Markdown（.md）。上传后先进入敏感信息审核，确认后才会生成版本。</p></div></div>
   <form class="panel" method="post" action="/admin/upload" enctype="multipart/form-data" data-upload-form>
     ${csrfField(csrf)}
@@ -277,14 +334,15 @@ export function uploadPage({ csrf, reports, target, maxMB, ...rest }) {
     </details>
     <div class="form-actions"><button class="btn primary" type="submit">上传并检查</button></div>
   </form>`;
-  return adminLayout({ title: '上传报告', body, nav: 'upload', csrf, ...rest });
+  return adminLayout({ title: '上传报告', body, nav: 'reports', csrf, draftCount, ...rest });
 }
 
 // ---------- 待审列表 ----------
-export function draftsPage({ drafts, csrf, ...rest }) {
+export function draftsPage({ drafts, csrf, draftCount = 0, ...rest }) {
+  const pendingDrafts = draftCount || drafts.length;
   const body = html`
-  <div class="page-head"><div><h1>待审核</h1><p>待审稿保存原文，提交或丢弃后删除；${config.draftTtlDays} 天未处理的会自动清理。</p></div>
-    <div class="actions"><a class="btn primary" href="/admin/upload">上传报告</a></div></div>
+  ${reportTabs('drafts', pendingDrafts)}
+  <div class="page-head"><div><h1>待审核</h1><p>待审稿保存原文，提交或丢弃后删除；${config.draftTtlDays} 天未处理的会自动清理。</p></div></div>
   ${drafts.length ? html`<div class="tbl-wrap"><table class="tbl">
     <thead><tr><th>文件</th><th>归入</th><th>来源</th><th>上传时间</th><th>操作</th></tr></thead>
     <tbody>${drafts.map((d) => html`<tr>
@@ -296,11 +354,11 @@ export function draftsPage({ drafts, csrf, ...rest }) {
         ${postForm(`/admin/drafts/${d.id}/discard`, csrf, confirmBtn('丢弃', '确认丢弃'))}</div></td>
     </tr>`)}</tbody></table></div>`
     : html`<div class="panel empty"><strong>没有待审核的稿件</strong>上传的报告检查通过后会直接出现在报告列表。</div>`}`;
-  return adminLayout({ title: '待审核', body, nav: 'drafts', csrf, ...rest });
+  return adminLayout({ title: '待审核', body, nav: 'reports', csrf, draftCount: pendingDrafts, ...rest });
 }
 
 // ---------- 审核页 ----------
-export function draftReviewPage({ draft, reports, subscribers = 0, csrf, ...rest }) {
+export function draftReviewPage({ draft, reports, subscribers = 0, csrf, draftCount = 0, ...rest }) {
   const { meta, scan, target } = draft;
   const hits = scan.hits;
   const s = scan.summary;
@@ -309,6 +367,7 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, ...rest
   // 提交方式默认值：再审议终稿与暂存版本的修改默认暂存，其他默认立即生效
   const stageDefault = !!(meta.reportReview || meta.stage);
   const body = html`
+  ${reportTabs('drafts', draftCount)}
   <div class="page-head">
     <div><h1>审核：${meta.title}</h1>
       <p>${draft.source_name || '粘贴内容'}${meta.label ? `，文档版本 ${meta.label}` : ''}${meta.docDate ? `，文档日期 ${meta.docDate}` : ''}。
@@ -415,7 +474,7 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, ...rest
       </form>
     </details>
   </section>`}`;
-  return adminLayout({ title: '审核', body, nav: 'drafts', csrf, ...rest });
+  return adminLayout({ title: '审核', body, nav: 'reports', csrf, draftCount, ...rest });
 }
 
 // ---------- 报告详情 ----------
