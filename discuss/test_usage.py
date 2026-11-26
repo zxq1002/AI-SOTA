@@ -48,7 +48,9 @@ def user_line(session, cwd, text):
 
 def agy_step(step_index, ts, model, inp, cache_read, out, effort=None):
     obj = {"step_index": step_index, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-           "created_at": ts, "model": model, "input_tokens": inp, "cache_read_tokens": cache_read, "output_tokens": out}
+           "created_at": ts, "input_tokens": inp, "cache_read_tokens": cache_read, "output_tokens": out}
+    if model is not None:
+        obj["model"] = model
     if effort is not None:
         obj["effort"] = effort
     return json.dumps(obj)
@@ -194,7 +196,7 @@ class Collector(unittest.TestCase):
             root = Path(tmp)
             empty = root / "empty"
             empty.mkdir()
-            # 1. DB 缺失时静默降级（cwd=""、无 errors），缺失 transcript.jsonl 回退 transcript_full.jsonl，单会话多模型拆桶
+            # 1. DB 缺失时在 errors 中明确报错，缺失 transcript.jsonl 回退 transcript_full.jsonl，且空 cwd 的 agy 归为 unbound（不是 other）
             agy1 = root / "agy1"
             logs1 = agy1 / "brain" / "conv-fallback" / ".system_generated" / "logs"
             logs1.mkdir(parents=True)
@@ -206,13 +208,16 @@ class Collector(unittest.TestCase):
                                  "--claude-dir", str(empty), "--codex-dir", str(empty), "--agy-dir", str(agy1)],
                                 capture_output=True, text=True, check=True)
             d1 = worker.validate_collected(r1.stdout)
-            self.assertEqual(d1["errors"], [])
+            self.assertTrue(any("缺少 conversation_summaries.db" in e for e in d1["errors"]))
             self.assertEqual(len(d1["agy"]), 2)
             self.assertTrue(all(s["cwd"] == "" for s in d1["agy"]))
             calls1, totals1 = worker.usage_attribution(d1, "", [], {("agy", "gemini-3.8-flash-high"): ["advisor"],
                                                                      ("agy", "gemini-4-neon-high"): ["advisor"]}, "/home")
             self.assertEqual(len(calls1), 2)
-            # 2. DB 损坏时在 errors 中记录，但不阻塞 token 采集
+            self.assertTrue(all(c["kind"] == "unbound" for c in calls1))
+            self.assertNotIn("other", totals1)
+            self.assertEqual(totals1["unbound"]["sessions"], 1)
+            # 2. DB 损坏时在 errors 中记录，不阻塞 token 采集，且空 cwd 归为 unbound
             (agy1 / "conversation_summaries.db").write_text("not a sqlite file")
             r2 = subprocess.run([sys.executable, "-I", str(COLLECTOR), "--since", SINCE, "--until", UNTIL,
                                  "--claude-dir", str(empty), "--codex-dir", str(empty), "--agy-dir", str(agy1)],
@@ -220,7 +225,24 @@ class Collector(unittest.TestCase):
             d2 = worker.validate_collected(r2.stdout)
             self.assertEqual(len(d2["agy"]), 2)
             self.assertTrue(any("conversation_summaries.db" in e for e in d2["errors"]))
-            # 3. 多 URI 与 URL 编码路径优先选择 octopus-consultative，且同时存在 transcript.jsonl 与 transcript_full.jsonl 不双计
+            calls2, _ = worker.usage_attribution(d2, "", [], {("agy", "gemini-3.8-flash-high"): ["advisor"],
+                                                              ("agy", "gemini-4-neon-high"): ["advisor"]}, "/home")
+            self.assertTrue(all(c["kind"] == "unbound" for c in calls2))
+            # 3. DB 存在但缺少会话行时明确报缺行并归为 unbound
+            agy_missing_row = root / "agy_missing_row"
+            logs_mr = agy_missing_row / "brain" / "conv-no-row" / ".system_generated" / "logs"
+            logs_mr.mkdir(parents=True)
+            (logs_mr / "transcript.jsonl").write_text(agy_step(1, "2026-10-20T10:07:00.000Z", "gemini-3.8-flash-high", 50, 0, 20) + "\n")
+            write_agy_db(agy_missing_row, [("other-conv", json.dumps([f"file://{AGY_CWD}"]))])
+            r_mr = subprocess.run([sys.executable, "-I", str(COLLECTOR), "--since", SINCE, "--until", UNTIL,
+                                   "--claude-dir", str(empty), "--codex-dir", str(empty), "--agy-dir", str(agy_missing_row)],
+                                  capture_output=True, text=True, check=True)
+            d_mr = worker.validate_collected(r_mr.stdout)
+            self.assertTrue(any("缺少 1 个 agy 会话的工作目录记录" in e for e in d_mr["errors"]))
+            calls_mr, totals_mr = worker.usage_attribution(d_mr, "", [], {("agy", "gemini-3.8-flash-high"): ["advisor"]}, "/home")
+            self.assertEqual(calls_mr[0]["kind"], "unbound")
+            self.assertNotIn("other", totals_mr)
+            # 4. 多 URI 与 URL 编码路径优先选择 octopus-consultative，且同时存在 transcript.jsonl 与 transcript_full.jsonl 不双计
             agy2 = root / "agy2"
             logs2 = agy2 / "brain" / "conv-uri" / ".system_generated" / "logs"
             logs2.mkdir(parents=True)
@@ -245,6 +267,67 @@ class Collector(unittest.TestCase):
                                                   owner_pids=OWNER_PIDS)
             self.assertEqual(totals3["seat:agy:顾问席"]["tokens"], 111 + 22 + 33 + 200 + 50)
             self.assertEqual(totals3["seat:agy:顾问席"]["sessions"], 1, "单会话切模型时去重计数会话数")
+
+    def test_agy_missing_model_and_symlink_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty = root / "empty"
+            empty.mkdir()
+            agy = root / "agy"
+            logs = agy / "brain" / "conv-nomodel" / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            # transcript.jsonl 为符号链接时跳过（不跟随）并回退读取普通文件 transcript_full.jsonl；且真实无 model 字段
+            outside = root / "outside.jsonl"
+            outside.write_text(agy_step(99, "2026-10-20T10:12:00.000Z", "evil", 99999, 0, 99999) + "\n")
+            (logs / "transcript.jsonl").symlink_to(outside)
+            (logs / "transcript_full.jsonl").write_text("\n".join([
+                agy_step(1, "2026-10-20T10:12:00.000Z", None, 400, 100, 250),
+                agy_step(2, "2026-10-20T10:13:00.000Z", None, 100, 0, 50),
+            ]) + "\n")
+            write_agy_db(agy, [("conv-nomodel", json.dumps([f"file://{AGY_CWD}"]))])
+            r = subprocess.run([sys.executable, "-I", str(COLLECTOR), "--since", SINCE, "--until", UNTIL,
+                                "--claude-dir", str(empty), "--codex-dir", str(empty), "--agy-dir", str(agy)],
+                               capture_output=True, text=True, check=True)
+            d = worker.validate_collected(r.stdout)
+            self.assertEqual(d["errors"], [])
+            self.assertEqual(len(d["agy"]), 1)
+            self.assertIsNone(d["agy"][0]["model"])
+            self.assertEqual(d["agy"][0]["usage"], {"input_tokens": 500, "cache_read_tokens": 100, "output_tokens": 300})
+
+            # 1. 唯一 agy 席位时回退归属到顾问席，不记成 unknown
+            calls_one, totals_one = worker.usage_attribution(
+                d, "", [], {("agy", "gemini-3.8-flash-high"): ["advisor"]}, "/home", owner_pids=OWNER_PIDS)
+            self.assertEqual(calls_one[0]["seat"], "顾问席")
+            self.assertIn("seat:agy:顾问席", totals_one)
+            self.assertNotIn("seat:agy:unknown", totals_one)
+            self.assertEqual(totals_one["seat:agy:顾问席"]["tokens"], 900)
+
+            # 2. 多个 agy 席位时不猜测，在 seat_usage_record 标记归属不完整并在摘要提示
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "u"}
+            w.agent_pids = set(OWNER_PIDS)
+            w.model_config = {
+                "protocol": 2,
+                "bindings": {
+                    "b-adv": {"runnerType": "agy", "modelId": "gemini-3.8-flash-high"},
+                    "b-sec": {"runnerType": "agy", "modelId": "gemini-4-neon-high"},
+                },
+                "council": {"seats": [{"id": "advisor", "bindingRef": "b-adv"}, {"id": "secondary-chair", "bindingRef": "b-sec"}]},
+            }
+            with patch.object(worker, "USAGE_SNAPSHOTS", True), patch.object(w, "collect_usage", return_value=(d, None)):
+                rec_multi = w.seat_usage_record(root, "r1", "r1-1", SINCE, UNTIL, None, None, {}, 0, [])
+            self.assertTrue(rec_multi.get("incomplete_attribution"))
+            self.assertEqual(rec_multi.get("attribution_issues"), ["agy席位模型缺失"])
+            self.assertIn("agy席位模型缺失", worker.seat_usage_summary(rec_multi))
+
+            # 3. 单 agy 席位下完整 seat_usage_record 正常归属顾问席且无告警
+            w.model_config["council"]["seats"] = [{"id": "advisor", "bindingRef": "b-adv"}]
+            with patch.object(worker, "USAGE_SNAPSHOTS", True), patch.object(w, "collect_usage", return_value=(d, None)):
+                rec_single = w.seat_usage_record(root, "r1", "r1-1", SINCE, UNTIL, None, None, {}, 0, [])
+            self.assertFalse(rec_single.get("incomplete_attribution"))
+            summary_single = worker.seat_usage_summary(rec_single)
+            self.assertIn("顾问席（agy）", summary_single)
+            self.assertNotIn("unknown", summary_single)
 
     def test_untrusted_output_is_validated(self):
         self.assertIsNone(worker.validate_collected("not json"))
@@ -408,6 +491,33 @@ class StageRecords(unittest.TestCase):
         self.assertIn("质疑席（codex）", summary)
         self.assertIn("同期其他会话 1 个（不计入）", summary)
         self.assertIn("账号额度变化不计净消耗（有同期会话）", summary)
+
+    def test_agy_missing_db_marks_incomplete_and_reports_unbound_in_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_only = Path(tmp) / "agy"
+            logs = agy_only / "brain" / "conv-nodb" / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            (logs / "transcript.jsonl").write_text(
+                agy_step(1, "2026-10-20T10:15:00.000Z", "gemini-3.8-flash-high", 100, 0, 50) + "\n")
+            empty = Path(tmp) / "empty"
+            empty.mkdir()
+            w = worker.Worker()
+            w.topic = {"id": 1, "publicId": "u"}
+            w.host_session = HOST
+            w.agent_pids = set(OWNER_PIDS)
+            with patch.object(worker, "USAGE_COLLECT_ARGS", ["--claude-dir", str(empty), "--codex-dir", str(empty), "--agy-dir", str(agy_only)]), \
+                    patch.object(worker, "now_iso", return_value=UNTIL), patch.object(w, "report") as report:
+                w.record_stage_usage(self.wd, "r1", "r1-x-a1", SINCE, None, None, {}, 0, ["r1-1"])
+            rec = json.loads((self.wd / "sota/usage/r1-x-a1/seats.json").read_text())
+            self.assertTrue(rec.get("incomplete_attribution"))
+            self.assertEqual(rec.get("attribution_issues"), ["agy工作目录缺失"])
+            self.assertTrue(any("conversation_summaries.db" in warn for warn in rec.get("collect_warnings", [])))
+            self.assertEqual(rec["totals"]["unbound"]["sessions"], 1)
+            self.assertNotIn("other", rec["totals"])
+            summary = [c.args[1] for c in report.call_args_list if c.args[0] == "info"][0]
+            self.assertIn("agy工作目录缺失", summary)
+            self.assertIn("未能证明属于本议题的席位会话 1 个（不计入）", summary)
+            self.assertNotIn("同期其他会话", summary)
 
     def test_run_claude_records_cgroup_pids_for_seat_binding(self):
         """阶段会话运行期间每秒记录一次本次尝试 cgroup 中的进程号，供席位归属使用"""

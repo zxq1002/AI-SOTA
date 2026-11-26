@@ -2419,19 +2419,25 @@ class ConfiguredSeatsV2Tests(unittest.TestCase):
         self.assertNotIn("席位：无", summary, "用量采集不完整时后台摘要严禁显示为“无”")
         self.assertIn("未采集", summary)
 
-        # v2 采集器已支持 agy 时，非 Council 阶段无 agy 会话不误报缺失；而包含未接入的 opencode 时仍报缺失
+        # v2 采集器已支持 agy 时，非 Council 阶段无 agy 会话不误报缺失；但 Council 阶段未采到 agy 席位仍须告警，包含未接入的 opencode 时也仍报缺失
         supported_agy_collected = {**fake_collected, "supported_runners": ["claude", "codex", "agy"]}
         with unittest.mock.patch.object(w, "collect_usage", return_value=(supported_agy_collected, None)):
             rec_draft = w.seat_usage_record("/tmp", "draft", "draft-1", "2026-11-02T00:00:00Z", "2026-11-02T00:01:00Z", None, None, {}, 0, [])
         self.assertFalse(rec_draft.get("incomplete_attribution"))
         self.assertNotIn("missing_runners", rec_draft)
 
+        with unittest.mock.patch.object(w, "collect_usage", return_value=(supported_agy_collected, None)):
+            rec_council_missing_agy = w.seat_usage_record("/tmp", "r1", "r1-1", "2026-11-02T00:00:00Z", "2026-11-02T00:01:00Z", None, None, {}, 0, [])
+        self.assertTrue(rec_council_missing_agy.get("incomplete_attribution"))
+        self.assertEqual(rec_council_missing_agy.get("missing_runners"), ["agy"])
+        self.assertIn("agy未采集", worker.seat_usage_summary(rec_council_missing_agy))
+
         w.model_config["bindings"]["b-verifier"] = {"runnerType": "opencode", "modelId": "deepseek/deepseek-chat"}
         w.model_config["council"]["seats"].append({"id": "verifier", "bindingRef": "b-verifier"})
         with unittest.mock.patch.object(w, "collect_usage", return_value=(supported_agy_collected, None)):
             rec_opencode = w.seat_usage_record("/tmp", "r1", "r1-1", "2026-11-02T00:00:00Z", "2026-11-02T00:01:00Z", None, None, {}, 0, [])
         self.assertTrue(rec_opencode.get("incomplete_attribution"))
-        self.assertEqual(rec_opencode.get("missing_runners"), ["opencode"])
+        self.assertEqual(set(rec_opencode.get("missing_runners") or []), {"agy", "opencode"})
 
 
 if __name__ == "__main__":

@@ -3703,6 +3703,8 @@ def classify_session(provider, session_id, cwd, project, host_session, home, wor
         return "host"
     if "octopus-consultative" in cwd or "octopus-consultative" in project:
         return "seat" if seat_owner_pid(cwd, project) in owner_pids else "unbound"
+    if provider == "agy" and not cwd:
+        return "unbound"
     if _under(cwd, workdir):
         return "discussion"
     return "other"
@@ -3710,6 +3712,10 @@ def classify_session(provider, session_id, cwd, project, host_session, home, wor
 
 def seat_label(provider, model, seat_models):
     ids = seat_models.get((provider, model)) or []
+    if not ids and provider == "agy" and (not model or model == "unknown"):
+        agy_ids = list(dict.fromkeys(i for (p, _), v in seat_models.items() if p == "agy" for i in v))
+        if len(agy_ids) == 1:
+            ids = agy_ids
     return "、".join(SEAT_LABELS.get(i, i) for i in ids) if ids else None
 
 
@@ -3761,7 +3767,7 @@ def usage_attribution(collected, host_session, archives, seat_models, home, on=N
                       "tokens": x["usage"], "cost_usd": None, "cost_estimated": False})
     totals = {}
     for c in calls:
-        key = c["kind"] if c["kind"] != "seat" else f"seat:{c['provider']}:{c['seat'] or c['model']}"
+        key = c["kind"] if c["kind"] != "seat" else f"seat:{c['provider']}:{c['seat'] or c['model'] or 'unknown'}"
         t = totals.setdefault(key, {"cost_usd": 0.0, "priced": True, "tokens": 0, "sessions": set()})
         t["sessions"].add(c["session_id"])
         c["total_tokens"] = call_total_tokens(c["provider"], c["tokens"])
@@ -3888,7 +3894,7 @@ ACCOUNT_STATUS = {
 
 
 def seat_usage_summary(seats):
-    """后台动态的席位用量摘要：可归属成本按宿主与各席位列出，Codex 无单价时列 token 数；账号变化单列"""
+    """后台动态的席位用量摘要：可归属成本按宿主与各席位列出，Codex/Antigravity 无单价时列 token 数；账号变化单列"""
     if seats.get("collect_error") and not seats.get("calls"):
         return f"席位用量未采集（{seats['collect_error']}）"
     totals = seats.get("totals") or {}
@@ -3897,8 +3903,13 @@ def seat_usage_summary(seats):
     items = [f"{key.split(':', 2)[2]}（{key.split(':', 2)[1]}）{money(t)}" for key, t in sorted(totals.items()) if key.startswith("seat:")]
     
     missing_runners = seats.get("missing_runners") or []
+    attribution_issues = seats.get("attribution_issues") or []
     incomplete = bool(seats.get("incomplete_attribution"))
-    missing_desc = f"{'、'.join(missing_runners)}未采集" if missing_runners else "部分席位未采集"
+    issue_parts = []
+    if missing_runners:
+        issue_parts.append(f"{'、'.join(missing_runners)}未采集")
+    issue_parts.extend(str(x) for x in attribution_issues if x)
+    missing_desc = "、".join(issue_parts) if issue_parts else "部分席位未采集"
 
     if items:
         out = "席位：" + "、".join(items)
@@ -6468,13 +6479,29 @@ class Worker:
             missing_runners = []
             involved_runners = {provider for (provider, model) in seat_models.keys()}
             supported_runners = set(collected.get("supported_runners") or ("claude", "codex"))
+            is_council = STAGE_KIND.get(stage) == "council" or stage == "council"
             for runner in ("agy", "opencode"):
-                if runner in involved_runners and runner not in supported_runners and not collected.get(runner):
+                if runner in involved_runners and not collected.get(runner) and (runner not in supported_runners or is_council):
                     missing_runners.append(runner)
             if missing_runners:
-                warnings.append(f"席位包含 {'、'.join(missing_runners)}，但底层采集器尚未提供对应 Runner 会话记录，用量统计不完整")
+                unsupported = [r for r in missing_runners if r not in supported_runners]
+                if unsupported:
+                    warnings.append(f"席位包含 {'、'.join(missing_runners)}，但底层采集器尚未提供对应 Runner 会话记录，用量统计不完整")
+                else:
+                    warnings.append(f"席位包含 {'、'.join(missing_runners)}，但本阶段未采集到对应 Runner 会话记录，用量统计不完整")
                 record["incomplete_attribution"] = True
                 record["missing_runners"] = missing_runners
+            unattributed_reasons = []
+            if any(not x.get("cwd") for x in collected.get("agy", [])) and (is_council or "agy" in involved_runners):
+                unattributed_reasons.append("agy工作目录缺失")
+                warnings.append("部分 agy 会话缺少工作目录（conversation_summaries.db 缺失、不可读或缺少对应记录），已归为未能证明归属")
+                record["incomplete_attribution"] = True
+            if any(c["provider"] == "agy" and c["kind"] == "seat" and not c.get("seat") for c in calls):
+                unattributed_reasons.append("agy席位模型缺失")
+                warnings.append("部分 agy 席位会话缺少模型信息且存在多个 agy 席位，无法自动归属具体席位")
+                record["incomplete_attribution"] = True
+            if unattributed_reasons:
+                record["attribution_issues"] = unattributed_reasons
             record.update(claude_duplicates=collected["claude_duplicates"], collect_warnings=warnings)
         control = getattr(self, "council_dispatch", None)
         if control and control.stage == stage:

@@ -185,6 +185,6 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 - `y`（Minor）：功能性升级（向下兼容的功能新增）；
 - `z`（Patch）：缺陷修复或文档/界面等微小改动。
 
-讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.12.0`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），强制核验讨论组锁定同步、三位版本合规及代码文档协同。
+讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.12.2`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），强制核验讨论组锁定同步、三位版本合规及代码文档协同。
 
 后台模型与终审配置：见 [讨论组模型设置](docs/discussion-model-settings.md)。

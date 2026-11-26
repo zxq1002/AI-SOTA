@@ -278,18 +278,19 @@ def _query_agy_db(uri):
 
 
 def _load_agy_workspaces(root, errors):
-    """只读打开 conversation_summaries.db，返回 {conversation_id: cwd}；缺失静默返回空映射"""
+    """只读打开 conversation_summaries.db，返回 ({conversation_id: cwd}, db_ok)；缺失或损坏记入 errors"""
     db_path = root / "conversation_summaries.db"
     try:
         st = db_path.lstat()
     except FileNotFoundError:
-        return {}
+        errors.append("缺少 conversation_summaries.db，无法获取 agy 会话工作目录")
+        return {}, False
     except OSError as e:
         errors.append(f"无法读取 conversation_summaries.db：{e.strerror}")
-        return {}
+        return {}, False
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         errors.append("conversation_summaries.db 不是普通文件或为符号链接，已跳过")
-        return {}
+        return {}, False
     quoted = urllib.parse.quote(os.path.abspath(str(db_path)), safe="/")
     try:
         try:
@@ -298,18 +299,18 @@ def _load_agy_workspaces(root, errors):
             rows = _query_agy_db(f"file:{quoted}?mode=ro&immutable=1")
     except sqlite3.Error as e:
         errors.append(f"读取 conversation_summaries.db 失败：{e}")
-        return {}
+        return {}, False
     out = {}
     for cid, ws_raw in rows:
         if isinstance(cid, str) and cid:
             cwd = _parse_workspace_uris(ws_raw)
             if cwd:
                 out[cid] = cwd
-    return out
+    return out, True
 
 
-def _agy_transcript_path(conv_dir):
-    """定位单个 agy 会话的日志路径：优先 transcript.jsonl，缺失时回退 transcript_full.jsonl；不跟随符号链接"""
+def _agy_transcript_path(conv_dir, errors):
+    """定位单个 agy 会话的日志路径：优先 transcript.jsonl，缺失时回退 transcript_full.jsonl；绝不跟随符号链接"""
     logs_dir = conv_dir / ".system_generated" / "logs"
     for name in ("transcript.jsonl", "transcript_full.jsonl"):
         tp = logs_dir / name
@@ -317,10 +318,11 @@ def _agy_transcript_path(conv_dir):
             st = tp.lstat()
         except FileNotFoundError:
             continue
-        except OSError:
-            return None, None
+        except OSError as e:
+            errors.append(f"无法读取 {conv_dir.name}/{name}：{e.strerror}")
+            continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return None, None
+            continue
         return tp, st
     return None, None
 
@@ -347,7 +349,7 @@ def collect_agy(root, since, until, budget, errors, marker=""):
                 except OSError as e:
                     errors.append(f"无法读取 {entry.name}：{e.strerror}")
                     continue
-                tp, st = _agy_transcript_path(Path(entry.path))
+                tp, st = _agy_transcript_path(Path(entry.path), errors)
                 if tp is not None and st.st_mtime >= since - MTIME_SLACK_SEC:
                     candidates.append((st.st_mtime, entry.name, tp))
     except OSError as e:
@@ -355,8 +357,7 @@ def collect_agy(root, since, until, budget, errors, marker=""):
         return []
     if not candidates:
         return []
-    workspaces = _load_agy_workspaces(root, errors)
-    out = []
+    parsed = []
     for _, conv_id, tp in sorted(candidates):
         if not budget.take(tp):
             continue
@@ -394,16 +395,26 @@ def collect_agy(root, since, until, budget, errors, marker=""):
                 if ts > until:
                     after = True
                     continue
-                model = (e.get("model") if isinstance(e.get("model"), str) and e.get("model") else "unknown")[:80]
+                model = e["model"][:80] if isinstance(e.get("model"), str) and e.get("model") else None
                 effort = e.get("effort")[:20] if isinstance(e.get("effort"), str) and e.get("effort") else None
-                b = buckets.setdefault(model, {"model": model, "effort": effort, "first_at": ts, "last_at": ts,
-                                               "usage": {k: 0 for k in AGY_KEYS}})
+                b = buckets.setdefault(model or "", {"model": model, "effort": effort, "first_at": ts, "last_at": ts,
+                                                     "usage": {k: 0 for k in AGY_KEYS}})
                 b["first_at"], b["last_at"] = min(b["first_at"], ts), max(b["last_at"], ts)
                 if not b["effort"] and effort:
                     b["effort"] = effort
                 for k in AGY_KEYS:
                     b["usage"][k] += num(e.get(k))
+        if buckets:
+            parsed.append((conv_id, buckets, before or after, marked))
+    if not parsed:
+        return []
+    workspaces, db_ok = _load_agy_workspaces(root, errors)
+    out = []
+    missing_cwd = 0
+    for conv_id, buckets, partial, marked in parsed:
         cwd = workspaces.get(conv_id, "")[:300]
+        if db_ok and not cwd:
+            missing_cwd += 1
         for b in buckets.values():
             out.append({
                 "runnerType": "agy",
@@ -414,9 +425,11 @@ def collect_agy(root, since, until, budget, errors, marker=""):
                 "first_at": iso(b["first_at"]),
                 "last_at": iso(b["last_at"]),
                 "usage": b["usage"],
-                "partial": before or after,
+                "partial": partial,
                 "marker_seen": marked,
             })
+    if db_ok and missing_cwd:
+        errors.append(f"conversation_summaries.db 缺少 {missing_cwd} 个 agy 会话的工作目录记录")
     return sorted(out, key=lambda s: s["first_at"])
 
 
