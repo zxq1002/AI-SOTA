@@ -678,7 +678,10 @@ function archive(args) {
   }
   lines.push('', `- 关联议题：Relates to #${issueNumber}`, `- 运行：${args['run-url'] || ''}`);
   const comment = `${lines.join('\n')}\n`;
-  writeFileSync(args['comment-out'] || join(WORKSPACE(), '.tri-agent/comment.md'), comment);
+  const safeComment = comment.length > 60000
+    ? `${comment.slice(0, 59000)}\n\n…（汇总过长已截断；完整回执见 Actions Artifact）\n`
+    : comment;
+  writeFileSync(args['comment-out'] || join(WORKSPACE(), '.tri-agent/comment.md'), safeComment);
 
   if (canRevise) {
     const request = {
