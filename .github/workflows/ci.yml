@@ -35,6 +35,7 @@ jobs:
       - name: 解析目标 PR 与 SHA
         id: target
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_PR: ${{ github.event.pull_request.number }}
           EVENT_SHA: ${{ github.event.pull_request.head.sha }}
           INPUT_PR: ${{ inputs.pr_number }}
