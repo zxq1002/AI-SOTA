@@ -430,7 +430,15 @@ test('报告列表与详情页审议交互优化（方案二与选项 B）', asy
 });
 
 test('后台报告导航合并（仅含报告列表、待审核、上传报告）与分页渲染', async () => {
-  const { dashboardPage, uploadPage, draftsPage, draftReviewPage } = await import('../src/views/admin.js');
+  const { dashboardPage, uploadPage, draftsPage, draftReviewPage, reportAdminPage, normalizeAdminReportPageSize } = await import('../src/views/admin.js');
+
+  // normalizeAdminReportPageSize 严格白名单边界校验
+  for (const ok of [10, 20, 50, 100, '10', '20', '50', '100', ' 50 ']) {
+    assert.equal(normalizeAdminReportPageSize(ok), Number(String(ok).trim()));
+  }
+  for (const bad of ['50abc', '10.5', ['100', '20'], '020', 10.5, Number.NaN, '', null, undefined]) {
+    assert.equal(normalizeAdminReportPageSize(bad), 20);
+  }
   const rows = Array.from({ length: 10 }, (_, i) => ({
     id: i + 1, title: `报告 ${i + 1}`, slug: `report-${i + 1}`, short_code: '', visibility: 'public',
     pinned: false, status: 'published', staged_seq: null, category: 'ai-infra',
@@ -493,4 +501,27 @@ test('后台报告导航合并（仅含报告列表、待审核、上传报告�
   }));
   assert.match(rev, /href="\/admin" aria-current="page">报告/);
   assert.match(rev, /<a class="btn" href="\/admin\/drafts" aria-current="page">待审核/);
+
+  // 报告详情页复用二级导航并保留直达待审核入口与待审计数
+  const detail = String(reportAdminPage({
+    report: {
+      id: 1, title: '详情测试报告', slug: 'detail-test', short_code: '', visibility: 'public',
+      pinned: false, status: 'published', staged_seq: null, category: 'ai-infra',
+      cur_label: 'v1.0', cur_seq: 1, version_count: 1, updated_at: '2026-11-15T12:00:00Z',
+      created_at: '2026-11-01T00:00:00Z', published_at: '2026-11-01T00:00:00Z',
+      current_version_id: 10,
+    },
+    review: null,
+    versions: [{
+      id: 10, report_id: 1, seq: 1, label: 'v1.0', doc_date: '2026-11-01',
+      created_at: '2026-11-01T00:00:00Z', created_by: 'admin', words: 2000, redactions: 0,
+      note: '', source_name: 'test.md', public_visible: 1, staged: 0,
+    }],
+    csrf: 'c', draftCount: 4,
+  }));
+  const detailTabs = detail.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
+  assert.match(detail, /href="\/admin" aria-current="page">报告<span class="badge warn"[^>]*>4/);
+  assert.match(detailTabs, /href="\/admin" aria-current="page">报告列表<\/a>/);
+  assert.match(detailTabs, /href="\/admin\/drafts"\s*>待审核<span class="badge warn">4/);
+  assert.match(detailTabs, /href="\/admin\/upload"\s*>上传报告<\/a>/);
 });

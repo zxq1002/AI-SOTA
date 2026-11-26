@@ -41,10 +41,18 @@ const NAV_GROUPS = [
 
 export const ADMIN_REPORT_PAGE_SIZES = [10, 20, 50, 100];
 export const ADMIN_REPORT_DEFAULT_PAGE_SIZE = 20;
+const ADMIN_REPORT_PAGE_SIZE_STRINGS = new Set(ADMIN_REPORT_PAGE_SIZES.map(String));
 
+// 严格匹配单一白名单值，拒绝数字前缀、小数与重复查询参数数组
 export function normalizeAdminReportPageSize(v) {
-  const n = Number.parseInt(String(v ?? ''), 10);
-  return ADMIN_REPORT_PAGE_SIZES.includes(n) ? n : ADMIN_REPORT_DEFAULT_PAGE_SIZE;
+  if (typeof v === 'number') {
+    return Number.isInteger(v) && ADMIN_REPORT_PAGE_SIZES.includes(v) ? v : ADMIN_REPORT_DEFAULT_PAGE_SIZE;
+  }
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    return ADMIN_REPORT_PAGE_SIZE_STRINGS.has(trimmed) ? Number(trimmed) : ADMIN_REPORT_DEFAULT_PAGE_SIZE;
+  }
+  return ADMIN_REPORT_DEFAULT_PAGE_SIZE;
 }
 
 // 统一构造后台报告列表地址，切换筛选/搜索/每页条数时省略默认值，非第 1 页才保留 page
@@ -513,9 +521,10 @@ function stagedPanel(report, versions, subscribers, csrf) {
   </section>`;
 }
 
-export function reportAdminPage({ report, review, versions, groups = [], group = null, subscribers = null, csrf, ...rest }) {
+export function reportAdminPage({ report, review, versions, groups = [], group = null, subscribers = null, csrf, draftCount = 0, ...rest }) {
   const base = `/r/${encodeURIComponent(report.slug)}`;
   const body = html`
+  ${reportTabs('list', draftCount)}
   <div class="page-head">
     <div><h1>${report.title}</h1>
       <p>${statusBadge(report.status)} ${report.visibility === 'private' ? html`<span class="badge warn">私密</span>` : ''}
@@ -617,7 +626,7 @@ export function reportAdminPage({ report, review, versions, groups = [], group =
     <p class="desc">删除报告及其全部 ${report.version_count} 个版本，无法恢复。只想暂时不让读者看到的话，请用“下架”。</p>
     ${postForm(`/admin/reports/${report.id}/delete`, csrf, confirmBtn('删除报告', '再次点击确认删除', 'btn danger'))}
   </section>`;
-  return adminLayout({ title: report.title, body, nav: 'reports', csrf, ...rest });
+  return adminLayout({ title: report.title, body, nav: 'reports', csrf, draftCount, ...rest });
 }
 
 // ---------- 前台隐藏版本与更新历史 ----------

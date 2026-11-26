@@ -659,13 +659,15 @@ test('后台报告导航合并与列表分页切换（保留筛选、搜索词�
   assert.match(p50.body, /第 1 \/ 1 页，共 25 篇/);
   assert.match(p50.body, /aria-current="true" aria-label="每页 50 篇">50<\/a>/);
 
-  // 4. 非法 pageSize 回落到默认值 20
-  const invalidSize = await adminGet('/admin?pageSize=999');
-  assert.equal(invalidSize.statusCode, 200);
-  assert.equal(countTableRows(invalidSize.body), 20);
-  assert.match(invalidSize.body, /aria-current="true" aria-label="每页 20 篇">20<\/a>/);
+  // 4. 非法、带后缀、小数或重复 pageSize 参数均回落到默认值 20
+  for (const badUrl of ['/admin?pageSize=999', '/admin?pageSize=50abc', '/admin?pageSize=10.5', '/admin?pageSize=100&pageSize=20']) {
+    const invalidSize = await adminGet(badUrl);
+    assert.equal(invalidSize.statusCode, 200);
+    assert.equal(countTableRows(invalidSize.body), 20, `${badUrl} 应回落至 20 条`);
+    assert.match(invalidSize.body, /aria-current="true" aria-label="每页 20 篇">20<\/a>/);
+  }
 
-  // 5. 待审核列表、审核页、上传页共用“报告”一级导航与二级标签页
+  // 5. 待审核列表、审核页、上传页与报告详情页共用“报告”一级导航与二级标签页
   const draftsRes = await adminGet('/admin/drafts');
   assert.equal(draftsRes.statusCode, 200);
   assert.match(draftsRes.body, /href="\/admin" aria-current="page">报告/);
@@ -680,4 +682,12 @@ test('后台报告导航合并与列表分页切换（保留筛选、搜索词�
   assert.equal(uploadRes.statusCode, 200);
   assert.match(uploadRes.body, /href="\/admin" aria-current="page">报告/);
   assert.match(uploadRes.body, /<a class="btn" href="\/admin\/upload" aria-current="page">上传报告<\/a>/);
+
+  const anyReport = db.get("SELECT id FROM reports WHERE slug = '分页验证-25'");
+  const detailRes = await adminGet(`/admin/reports/${anyReport.id}`);
+  assert.equal(detailRes.statusCode, 200);
+  assert.match(detailRes.body, /href="\/admin" aria-current="page">报告/);
+  const detailTabs = detailRes.body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
+  assert.match(detailTabs, /href="\/admin" aria-current="page">报告列表<\/a>/);
+  assert.match(detailTabs, new RegExp(`href="/admin/drafts"\\s*>待审核<span class="badge warn">${draftTotal}`));
 });
