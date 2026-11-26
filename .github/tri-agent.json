@@ -1,0 +1,8 @@
+{
+  "agents": ["codex", "antigravity", "opencode"],
+  "defaults": {
+    "design_builder": "antigravity",
+    "code_builder": "codex"
+  },
+  "max_auto_revisions": 1
+}

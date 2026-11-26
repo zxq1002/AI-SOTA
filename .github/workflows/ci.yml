@@ -1,0 +1,204 @@
+# 自动测试门禁：单元测试、敏感扫描、合并前自检、Design PR 方案文档专项检查、
+# 跨仓讨论组兼容测试；完成后重读 PR 当前 head.sha，一致时才写入固定 Commit Status `ci`。
+# Job 名使用 run-ci，避免与 Commit Status 上下文重名。
+name: ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR 编号（由可信发布 Job 显式接力）
+        required: true
+        type: string
+      head_sha:
+        description: 需要核验的 head SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  statuses: write
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || inputs.pr_number }}-${{ github.event.pull_request.head.sha || inputs.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  run-ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 解析目标 PR 与 SHA
+        id: target
+        env:
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          EVENT_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          INPUT_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          pr="${INPUT_PR:-${EVENT_PR:-}}"
+          sha="${INPUT_SHA:-${EVENT_SHA:-}}"
+          if [ -z "$pr" ]; then echo "缺少 PR 编号" >&2; exit 1; fi
+          if [ -z "$sha" ]; then
+            sha=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq .head.sha)
+          fi
+          current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq .head.sha)
+          if [ "$current" != "$sha" ]; then
+            echo "PR 当前 head 已变化（${current}），跳过旧 SHA 的 CI"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq .base.sha)
+          {
+            echo "pr=${pr}"
+            echo "sha=${sha}"
+            echo "base=${base}"
+            echo "skip=false"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 检出待审提交
+        if: success() && steps.target.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: success() && steps.target.outputs.skip != 'true'
+        with:
+          node-version: '26'
+          cache: npm
+
+      - name: 安装依赖
+        if: success() && steps.target.outputs.skip != 'true'
+        run: npm ci
+
+      - name: 判定改动范围与 PR 阶段
+        id: detect
+        if: success() && steps.target.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+          BASE_SHA: ${{ steps.target.outputs.base }}
+        run: |
+          set -euo pipefail
+          # 私有仓库下 persist-credentials:false 不能直接 fetch，使用只读 token 补齐 main 引用
+          if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+            if git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main >/dev/null 2>&1; then
+              git update-ref refs/remotes/origin/main FETCH_HEAD
+            fi
+          fi
+          # 控制脚本优先取 main 的可信副本；首次合入前退回当前检出内容
+          mkdir -p "$RUNNER_TEMP/ci-control"
+          for name in tri-agent-lib.mjs check-design-docs.mjs; do
+            if git show origin/main:"scripts/ci/$name" > "$RUNNER_TEMP/ci-control/$name" 2>/dev/null; then
+              :
+            else
+              cp "scripts/ci/$name" "$RUNNER_TEMP/ci-control/$name"
+            fi
+          done
+          node "$RUNNER_TEMP/ci-control/tri-agent-lib.mjs" inspect --pr "$PR" > "$RUNNER_TEMP/ci-inspect.json"
+          phase=$(node -e "const d=require(process.argv[1]); process.stdout.write(d.phase||'normal')" "$RUNNER_TEMP/ci-inspect.json")
+          merge_base=$(git merge-base "$BASE_SHA" "$SHA" 2>/dev/null || echo "$BASE_SHA")
+          files=$(git diff --name-only "$merge_base" "$SHA" || true)
+          if [ "$phase" = "design" ]; then
+            bad=$(printf '%s\n' "$files" | grep -vE '^docs/plans/.*\.md$' | grep -v '^$' | head -1 || true)
+            if [ -n "$bad" ]; then
+              echo "Design PR 只允许修改 docs/plans/*.md；发现：$bad" >&2
+              exit 1
+            fi
+          fi
+          discuss=false
+          if printf '%s\n' "$files" | grep -Eq '^discuss/'; then discuss=true; fi
+          printf '%s\n' "$files" | grep -E '^docs/plans/.*\.md$' > "$RUNNER_TEMP/design-docs.txt" || true
+          design_docs_count=$(wc -l < "$RUNNER_TEMP/design-docs.txt" | tr -d ' ')
+          pinned=$(sed -n 's/^DISCUSSION_COMMIT=//p' discuss/discussion-group.lock | tail -1)
+          {
+            echo "phase=${phase}"
+            echo "discuss=${discuss}"
+            echo "design_docs_count=${design_docs_count}"
+            echo "pinned=${pinned}"
+          } >> "$GITHUB_OUTPUT"
+          printf '变更文件：\n%s\n' "$files"
+
+      - name: 敏感信息扫描
+        if: success() && steps.target.outputs.skip != 'true'
+        run: npm run check:sensitive
+
+      - name: 单元测试与回归
+        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.phase != 'design'
+        run: npm test
+
+      - name: 合并前三大自检
+        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.phase != 'design'
+        run: npm run check:pre-merge
+
+      - name: Design PR 方案文档专项检查
+        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.design_docs_count != '0'
+        run: node "$RUNNER_TEMP/ci-control/check-design-docs.mjs" --files-from "$RUNNER_TEMP/design-docs.txt"
+
+      - name: 校验跨仓讨论组凭据
+        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.discuss == 'true'
+        env:
+          DISCUSS_REPO: ${{ secrets.DISCUSS_REPO }}
+          DISCUSS_REPO_KEY: ${{ secrets.DISCUSS_REPO_KEY }}
+        run: |
+          test -n "$DISCUSS_REPO" || { echo "改动涉及 discuss/，但缺少 Secret：DISCUSS_REPO" >&2; exit 1; }
+          test -n "$DISCUSS_REPO_KEY" || { echo "改动涉及 discuss/，但缺少 Secret：DISCUSS_REPO_KEY" >&2; exit 1; }
+
+      - name: 检出锁定版本的讨论组项目
+        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.discuss == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.DISCUSS_REPO }}
+          ref: ${{ steps.detect.outputs.pinned }}
+          ssh-key: ${{ secrets.DISCUSS_REPO_KEY }}
+          path: _discuss/repo
+          persist-credentials: false
+
+      - name: 跨仓讨论组兼容测试
+        if: success() && steps.target.outputs.skip != 'true' && steps.detect.outputs.discuss == 'true'
+        env:
+          PINNED: ${{ steps.detect.outputs.pinned }}
+        run: |
+          set -euo pipefail
+          test -d _discuss/repo || { echo "讨论组项目未检出到 _discuss/repo" >&2; exit 1; }
+          actual=$(git -C _discuss/repo rev-parse HEAD)
+          test "$actual" = "$PINNED" || { echo "讨论组 HEAD ${actual} 与锁定提交 ${PINNED} 不一致" >&2; exit 1; }
+          DISCUSSION_GROUP_DIR="$PWD/_discuss/repo" python3 discuss/test_discussion_compat.py
+          DISCUSSION_GROUP_DIR="$PWD/_discuss/repo" npm test
+
+      - name: 写入 ci Commit Status
+        if: always() && steps.target.outputs.skip != 'true' && steps.target.outputs.pr != '' && steps.target.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$RESULT" = "success" ]; then
+            state=success
+            desc="单元测试、敏感扫描与合并前自检通过"
+          else
+            state=failure
+            desc="CI 存在失败步骤，请查看运行日志"
+          fi
+          current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha 2>/dev/null || true)
+          if [ "$current" != "$SHA" ]; then
+            echo "PR 当前 head 已变化（${current:-未知}），跳过写入旧 SHA 的 ci 状态"
+            exit 0
+          fi
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" \
+            -f state="$state" \
+            -f context=ci \
+            -f description="$desc" \
+            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"

@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# 三家订阅 CLI 的统一无头适配脚本。
+#
+# 用法：
+#   run-agent.sh <codex|antigravity|opencode> <builder|reviewer> <prompt_file> <workdir> <output_file>
+#
+# 约定：
+# - 只允许官方订阅登录态；启动前强制清除按量 API Key 与 GitHub 令牌，禁止静默回退；
+# - Reviewer 以只读模式运行，Builder 在受限工作副本内产出补丁；
+# - 退出码：0 成功；10 AUTH_EXPIRED 登录态过期；11 QUOTA_EXHAUSTED 订阅限流/额度耗尽；其他为执行异常。
+#
+# 可覆盖的模型环境变量（默认使用各 CLI 自身订阅默认模型）：
+#   TRI_AGENT_CODEX_MODEL
+#   TRI_AGENT_AGY_MODEL
+#   TRI_AGENT_AGY_EFFORT
+#   TRI_AGENT_OPENCODE_MODEL（必须是 opencode-go/ 前缀的 Go 订阅模型）
+set -uo pipefail
+
+AGENT="${1:-}"
+ROLE="${2:-}"
+PROMPT="${3:-}"
+WORKDIR="${4:-}"
+OUT="${5:-}"
+
+if [ -z "$AGENT" ] || [ -z "$ROLE" ] || [ -z "$PROMPT" ] || [ -z "$WORKDIR" ] || [ -z "$OUT" ]; then
+  echo "用法：run-agent.sh <codex|antigravity|opencode> <builder|reviewer> <prompt_file> <workdir> <output_file>" >&2
+  exit 2
+fi
+case "$AGENT" in codex|antigravity|opencode) ;; *) echo "未知 Agent：$AGENT" >&2; exit 2 ;; esac
+case "$ROLE" in builder|reviewer) ;; *) echo "未知角色：$ROLE" >&2; exit 2 ;; esac
+[ -f "$PROMPT" ] || { echo "提示词不存在：$PROMPT" >&2; exit 2; }
+[ -d "$WORKDIR" ] || { echo "工作目录不存在：$WORKDIR" >&2; exit 2; }
+command -v "$AGENT" >/dev/null 2>&1 || { echo "未安装 CLI：$AGENT" >&2; exit 1; }
+
+# 仅允许订阅凭据：清除按量 API 与 GitHub 令牌，避免 CLI 静默回退到按量计费或越权写入。
+unset OPENAI_API_KEY OPENAI_API_BASE OPENAI_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_BASE_URL \
+      GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS OPENROUTER_API_KEY \
+      GITHUB_TOKEN GH_TOKEN 2>/dev/null || true
+export NO_COLOR=1
+export CI=1
+export TERM=dumb
+export GIT_TERMINAL_PROMPT=0
+
+LOG="${OUT}.log"
+mkdir -p "$(dirname "$OUT")"
+: > "$LOG"
+
+run_codex() {
+  local sandbox="read-only"
+  [ "$ROLE" = "builder" ] && sandbox="workspace-write"
+  local cmd=(codex exec --sandbox "$sandbox" --skip-git-repo-check --color never -C "$WORKDIR")
+  if [ -n "${TRI_AGENT_CODEX_MODEL:-}" ]; then cmd+=(-m "$TRI_AGENT_CODEX_MODEL"); fi
+  cmd+=(-o "$OUT" -)
+  ( cd "$WORKDIR" && "${cmd[@]}" < "$PROMPT" > "$LOG" 2>&1 )
+}
+
+run_agy() {
+  local mode="plan"
+  [ "$ROLE" = "builder" ] && mode="accept-edits"
+  local prompt_text
+  prompt_text="$(cat "$PROMPT")"
+  local cmd=(agy -p "$prompt_text" --mode "$mode" --output-format text)
+  if [ "$ROLE" = "reviewer" ]; then cmd+=(--sandbox); fi
+  if [ -n "${TRI_AGENT_AGY_MODEL:-}" ]; then cmd+=(--model "$TRI_AGENT_AGY_MODEL"); fi
+  if [ -n "${TRI_AGENT_AGY_EFFORT:-}" ]; then cmd+=(--effort "$TRI_AGENT_AGY_EFFORT"); fi
+  cmd+=(--dangerously-skip-permissions)
+  ( cd "$WORKDIR" && "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
+}
+
+run_opencode() {
+  local model="${TRI_AGENT_OPENCODE_MODEL:-opencode-go/kimi-k3}"
+  case "$model" in
+    opencode-go/*) ;;
+    *) echo "OpenCode 只允许 Go 订阅模型（opencode-go/ 前缀），当前为：$model" >&2; return 1 ;;
+  esac
+  local agent="plan"
+  [ "$ROLE" = "builder" ] && agent="build"
+  local prompt_text
+  prompt_text="$(cat "$PROMPT")"
+  # --auto 仅自动批准未被策略显式拒绝的权限；Reviewer 仍使用 plan Agent，不允许写入。
+  ( cd "$WORKDIR" && opencode run --model "$model" --agent "$agent" --auto --format default "$prompt_text" </dev/null > "$OUT" 2> "$LOG" )
+}
+
+case "$AGENT" in
+  codex) run_codex ;;
+  antigravity) run_agy ;;
+  opencode) run_opencode ;;
+esac
+code=$?
+
+if [ "$code" -ne 0 ]; then
+  combined="$(cat "$LOG" 2>/dev/null || true)"
+  if printf '%s' "$combined" | grep -Eiq 'not logged in|please (log ?in|login)|sign ?in|authentication failed|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(entication)? expired|401'; then
+    echo "AUTH_EXPIRED：$AGENT 订阅登录态已失效，请在工作站重新登录后重试" >&2
+    exit 10
+  fi
+  if printf '%s' "$combined" | grep -Eiq 'quota|rate[ _-]?limit|usage limit|limit reached|insufficient (quota|credits)|exceeded[^\n]*(limit|quota)|too many requests|429|resets? at'; then
+    echo "QUOTA_EXHAUSTED：$AGENT 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
+    exit 11
+  fi
+  echo "$AGENT 执行失败（退出码 $code），日志：$LOG" >&2
+  tail -n 40 "$LOG" >&2 || true
+  exit "$code"
+fi
+
+if [ ! -s "$OUT" ]; then
+  echo "$AGENT 未产生输出，日志：$LOG" >&2
+  tail -n 40 "$LOG" >&2 || true
+  exit 1
+fi
+echo "$AGENT（$ROLE）执行完成：$OUT"

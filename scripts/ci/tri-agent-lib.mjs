@@ -1,0 +1,687 @@
+#!/usr/bin/env node
+/**
+ * 三工具自动化研发流水线共享库（零 npm 依赖）。
+ *
+ * 统一处理：
+ * - PR 正文中的持久纳管标记（仅可信发布 Job 写入）；
+ * - 审核回执 Schema 校验与 JSON 提取；
+ * - GitHub API（PR / Issue / Artifact / Commit Status）；
+ * - Actions Artifact ZIP 读取（回执只存 Artifact，不依赖 PR 评论或标签）。
+ *
+ * 命令行子命令：
+ *   inspect         读取 PR 并判断纳管身份/阶段/Builder
+ *   validate-review 从 Reviewer 原始输出提取并校验结构化回执
+ *   post-status     仅在目标 SHA 仍是 PR 当前 head 时写入 Commit Status
+ */
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { inflateRawSync } from 'node:zlib';
+
+export const AGENTS = ['codex', 'antigravity', 'opencode'];
+export const PHASES = ['design', 'code'];
+export const GATE_CONTEXT = 'tri-agent-gate';
+export const CI_CONTEXT = 'ci';
+export const MANAGED_SCHEMA = 1;
+export const RECEIPT_SCHEMA = 2;
+const MARKER_RE = /<!--\s*tri-agent-managed\s*\r?\n([\s\S]*?)-->/;
+
+export function parseArgs(argv = process.argv.slice(2)) {
+  const out = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (!token.startsWith('--')) {
+      out._.push(token);
+      continue;
+    }
+    const eq = token.indexOf('=');
+    if (eq > 2) {
+      out[token.slice(2, eq)] = token.slice(eq + 1);
+      continue;
+    }
+    const key = token.slice(2);
+    const next = argv[i + 1];
+    if (next !== undefined && !next.startsWith('--')) {
+      out[key] = next;
+      i++;
+    } else {
+      out[key] = true;
+    }
+  }
+  return out;
+}
+
+export function legalReviewers(builder) {
+  return AGENTS.filter((agent) => agent !== builder);
+}
+
+export function normalizeAgent(value) {
+  const v = String(value || '').trim().toLowerCase();
+  return AGENTS.includes(v) ? v : null;
+}
+
+export function parsePipelineBranch(branch) {
+  const m = /^(design|feat)\/issue-(\d+)(?:-|$)/.exec(String(branch || ''));
+  if (!m) return null;
+  return { phase: m[1] === 'design' ? 'design' : 'code', issue_number: Number(m[2]) };
+}
+
+/** 解析 PR 正文中的持久纳管标记；present 表示出现了标记片段，但可能无效。 */
+export function parseManagedMarker(body) {
+  const text = String(body || '');
+  if (!text.includes('tri-agent-managed')) return { present: false, marker: null, error: null };
+  const match = text.match(MARKER_RE);
+  if (!match) return { present: true, marker: null, error: '纳管标记格式不完整' };
+  let marker;
+  try {
+    marker = JSON.parse(match[1].trim());
+  } catch {
+    return { present: true, marker: null, error: '纳管标记不是有效 JSON' };
+  }
+  const errors = [];
+  if (!marker || typeof marker !== 'object') {
+    return { present: true, marker: null, error: '纳管标记不是 JSON 对象' };
+  }
+  if (marker.schema !== MANAGED_SCHEMA) errors.push(`schema 必须为 ${MANAGED_SCHEMA}`);
+  for (const key of ['pr_number', 'issue_number']) {
+    if (!Number.isInteger(marker[key]) || marker[key] <= 0) errors.push(`${key} 无效`);
+  }
+  if (!PHASES.includes(marker.phase)) errors.push('phase 无效');
+  if (!AGENTS.includes(marker.builder)) errors.push('builder 无效');
+  if (typeof marker.branch !== 'string' || !marker.branch.trim()) errors.push('branch 无效');
+  if (errors.length) return { present: true, marker: null, error: `纳管标记无效：${errors.join('；')}` };
+  return { present: true, marker, error: null };
+}
+
+export function renderManagedMarker(marker) {
+  const ordered = {
+    schema: MANAGED_SCHEMA,
+    pr_number: marker.pr_number,
+    issue_number: marker.issue_number,
+    phase: marker.phase,
+    builder: marker.builder,
+    branch: marker.branch,
+    plan_path: marker.plan_path || null,
+  };
+  return `<!-- tri-agent-managed\n${JSON.stringify(ordered, null, 2)}\n-->`;
+}
+
+/**
+ * 门禁判定顺序：先判持久纳管身份，再查审核产物。
+ * - 有有效标记：纳管；
+ * - 标记损坏/缺失但分支命中 design/issue-<N> 或 feat/issue-<N>：仍按纳管处理并阻塞（Fail-Closed）；
+ * - 两者都不命中：普通人工 PR，豁免双审。
+ */
+export function classifyManagement(pr) {
+  const body = pr?.body || '';
+  const branch = pr?.head?.ref || '';
+  const branchInfo = parsePipelineBranch(branch);
+  const parsed = parseManagedMarker(body);
+  const base = {
+    managed: false,
+    branch,
+    phase: branchInfo?.phase || null,
+    issue_number: branchInfo?.issue_number || null,
+    builder: null,
+    plan_path: null,
+    marker: null,
+    error: null,
+    branch_rule: branchInfo,
+  };
+  if (parsed.error) {
+    return { ...base, managed: true, error: parsed.error };
+  }
+  if (parsed.marker) {
+    const marker = parsed.marker;
+    if (pr?.number && marker.pr_number !== pr.number) {
+      return { ...base, managed: true, error: `纳管标记 PR 编号（${marker.pr_number}）与当前 PR（${pr.number}）不一致` };
+    }
+    if (marker.branch !== branch) {
+      return { ...base, managed: true, error: `纳管标记分支（${marker.branch}）与 PR 分支（${branch}）不一致` };
+    }
+    if (branchInfo && (branchInfo.phase !== marker.phase || branchInfo.issue_number !== marker.issue_number)) {
+      return {
+        ...base,
+        managed: true,
+        error: `纳管标记阶段/议题（${marker.phase} #${marker.issue_number}）与分支规约（${branchInfo.phase} #${branchInfo.issue_number}）不一致`,
+      };
+    }
+    return {
+      ...base,
+      managed: true,
+      phase: marker.phase,
+      issue_number: marker.issue_number,
+      builder: marker.builder,
+      plan_path: marker.plan_path || null,
+      marker,
+    };
+  }
+  if (branchInfo) {
+    return {
+      ...base,
+      managed: true,
+      error: '缺失持久纳管标记（仅可信发布步骤可写入）',
+    };
+  }
+  return base;
+}
+
+/** 从模型输出中提取最后一个可解析的 JSON 对象（优先 ```json 代码块）。 */
+export function extractJsonObject(text) {
+  if (typeof text !== 'string') return null;
+  const fences = [...text.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)```/gi)];
+  for (let i = fences.length - 1; i >= 0; i--) {
+    try {
+      return JSON.parse(fences[i][1].trim());
+    } catch {
+      // 继续尝试其他代码块
+    }
+  }
+  try {
+    return JSON.parse(text.trim());
+  } catch {
+    // 输出前后可能带日志，继续扫描
+  }
+  let start = text.indexOf('{');
+  while (start !== -1) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          try {
+            return JSON.parse(text.slice(start, i + 1));
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+    start = text.indexOf('{', start + 1);
+  }
+  return null;
+}
+
+const clip = (value, max = 4000) => String(value ?? '').slice(0, max);
+
+function normalizeItems(items) {
+  if (!Array.isArray(items)) return [];
+  return items.slice(0, 100).map((item) => ({
+    location: clip(item?.location, 300),
+    detail: clip(item?.detail ?? item?.message, 4000),
+  }));
+}
+
+/**
+ * 校验结构性审核回执。
+ * expected 中的 pr_number / issue_number / phase / checked_out_sha / builder / reviewer 必须严格匹配。
+ * requireRunId=false 用于模型原始输出；最终归档回执必须带可信 run_id。
+ */
+export function validateReceipt(raw, expected = {}, { requireRunId = true } = {}) {
+  const errors = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, errors: ['回执不是 JSON 对象'], receipt: null };
+  }
+  if (raw.schema !== RECEIPT_SCHEMA) errors.push(`schema 必须为 ${RECEIPT_SCHEMA}`);
+  for (const key of ['pr_number', 'issue_number']) {
+    if (!Number.isInteger(raw[key]) || raw[key] <= 0) errors.push(`${key} 无效`);
+  }
+  if (!PHASES.includes(raw.phase)) errors.push('phase 无效');
+  if (!/^[0-9a-f]{40}$/.test(String(raw.checked_out_sha || ''))) errors.push('checked_out_sha 必须是 40 位小写十六进制');
+  if (!AGENTS.includes(raw.builder)) errors.push('builder 无效');
+  if (!AGENTS.includes(raw.reviewer)) errors.push('reviewer 无效');
+  if (!['APPROVE', 'REQUEST_CHANGES'].includes(raw.verdict)) errors.push('verdict 无效');
+  if (!Array.isArray(raw.blocking)) errors.push('blocking 必须是数组');
+  if (!Array.isArray(raw.suggestions)) errors.push('suggestions 必须是数组');
+  if (requireRunId && (!Number.isInteger(raw.run_id) || raw.run_id <= 0)) errors.push('run_id 无效');
+
+  const checks = [
+    ['pr_number', expected.pr_number],
+    ['issue_number', expected.issue_number],
+    ['phase', expected.phase],
+    ['checked_out_sha', expected.checked_out_sha],
+    ['builder', expected.builder],
+    ['reviewer', expected.reviewer],
+  ];
+  for (const [key, want] of checks) {
+    if (want !== undefined && want !== null && raw[key] !== want) {
+      errors.push(`${key} 期望 ${want}，实际 ${raw[key]}`);
+    }
+  }
+  if (raw.reviewer && raw.builder && raw.reviewer === raw.builder) errors.push('reviewer 不能与 builder 相同');
+  if (Array.isArray(raw.blocking) && Array.isArray(raw.suggestions)) {
+    const items = [...raw.blocking, ...raw.suggestions];
+    if (items.length > 200) errors.push('回执条目过多');
+    if (raw.verdict === 'APPROVE' && raw.blocking.length > 0) errors.push('存在阻塞意见时 verdict 必须为 REQUEST_CHANGES');
+    if (raw.verdict === 'REQUEST_CHANGES' && raw.blocking.length === 0) errors.push('REQUEST_CHANGES 必须至少包含一条阻塞意见');
+    for (const item of raw.blocking) {
+      if (!item || typeof item !== 'object' || !String(item.detail || '').trim()) errors.push('blocking 项缺少 detail');
+    }
+  }
+  if (errors.length) return { ok: false, errors, receipt: null };
+
+  return {
+    ok: true,
+    errors: [],
+    receipt: {
+      schema: RECEIPT_SCHEMA,
+      pr_number: raw.pr_number,
+      issue_number: raw.issue_number,
+      phase: raw.phase,
+      checked_out_sha: raw.checked_out_sha,
+      builder: raw.builder,
+      reviewer: raw.reviewer,
+      verdict: raw.verdict,
+      blocking: normalizeItems(raw.blocking),
+      suggestions: normalizeItems(raw.suggestions),
+      run_id: requireRunId ? raw.run_id : (Number.isInteger(raw.run_id) ? raw.run_id : undefined),
+    },
+  };
+}
+
+export function artifactName(prNumber, sha, reviewer) {
+  return `tri-agent-receipt-pr${prNumber}-${sha}-${reviewer}`;
+}
+
+export function rawArtifactName(round, sha, reviewer) {
+  return `tri-agent-raw-r${round}-${sha}-${reviewer}`;
+}
+
+export function truncate(value, max = 140) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
+}
+
+/**
+ * 读取 ZIP 中的指定文件（GitHub Actions Artifact 即 ZIP）。
+ * 仅支持 stored/deflate，足够读取小型 JSON 回执。
+ */
+export function readZipEntry(buffer, wanted = 'receipt.json') {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  if (buf.length < 22) throw new Error('不是有效的 ZIP 文件');
+  let eocd = -1;
+  const stop = Math.max(0, buf.length - 22 - 0xffff);
+  for (let i = buf.length - 22; i >= stop; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('ZIP 缺少中央目录');
+  const count = buf.readUInt16LE(eocd + 10);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (cdOffset >= buf.length) throw new Error('ZIP 中央目录偏移无效');
+  let offset = cdOffset;
+  let fallback = null;
+  for (let i = 0; i < count; i++) {
+    if (buf.readUInt32LE(offset) !== 0x02014b50) throw new Error('ZIP 中央目录条目损坏');
+    const flags = buf.readUInt16LE(offset + 8);
+    const method = buf.readUInt16LE(offset + 10);
+    const compSize = buf.readUInt32LE(offset + 20);
+    const nameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    const localOffset = buf.readUInt32LE(offset + 42);
+    const name = buf.subarray(offset + 46, offset + 46 + nameLen).toString('utf8');
+    if (flags & 0x1) throw new Error('不支持加密 ZIP');
+    if (name === wanted || (!fallback && !name.endsWith('/') && name.endsWith('.json'))) {
+      if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
+        throw new Error('ZIP 本地文件头损坏');
+      }
+      const localNameLen = buf.readUInt16LE(localOffset + 26);
+      const localExtraLen = buf.readUInt16LE(localOffset + 28);
+      const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+      const compressed = buf.subarray(dataStart, dataStart + compSize);
+      let data;
+      if (method === 0) data = Buffer.from(compressed);
+      else if (method === 8) data = inflateRawSync(compressed);
+      else throw new Error(`不支持的 ZIP 压缩方法 ${method}`);
+      if (name === wanted) return { name, data };
+      fallback = { name, data };
+    }
+    offset += 46 + nameLen + extraLen + commentLen;
+  }
+  return fallback;
+}
+
+export class GitHubApiError extends Error {
+  constructor(status, message, body) {
+    super(message);
+    this.name = 'GitHubApiError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+export class GitHubApi {
+  constructor({ repo, token, fetchImpl = globalThis.fetch, apiBase = 'https://api.github.com' } = {}) {
+    if (!repo || !/^[^/]+\/[^/]+$/.test(repo)) throw new Error(`仓库名无效：${repo}`);
+    if (!token) throw new Error('缺少 GITHUB_TOKEN');
+    if (typeof fetchImpl !== 'function') throw new Error('当前 Node 环境缺少 fetch');
+    this.repo = repo;
+    this.token = token;
+    this.fetchImpl = fetchImpl;
+    this.apiBase = apiBase.replace(/\/$/, '');
+  }
+
+  authHeaders(extra = {}) {
+    return {
+      accept: 'application/vnd.github+json',
+      authorization: `Bearer ${this.token}`,
+      'user-agent': 'ai-sota-tri-agent',
+      'x-github-api-version': '2022-11-28',
+      ...extra,
+    };
+  }
+
+  async request(method, path, { body, accept } = {}) {
+    const res = await this.fetchImpl(`${this.apiBase}${path}`, {
+      method,
+      headers: this.authHeaders({
+        ...(accept ? { accept } : {}),
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      }),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'follow',
+    });
+    const text = await res.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = text;
+    }
+    if (!res.ok) {
+      const message = data?.message || `${method} ${path} 返回 HTTP ${res.status}`;
+      throw new GitHubApiError(res.status, message, data);
+    }
+    return data;
+  }
+
+  async getPull(number) {
+    return this.request('GET', `/repos/${this.repo}/pulls/${number}`);
+  }
+
+  async getIssue(number) {
+    return this.request('GET', `/repos/${this.repo}/issues/${number}`);
+  }
+
+  async getPullFiles(number) {
+    const out = [];
+    for (let page = 1; page <= 30; page++) {
+      const rows = await this.request('GET', `/repos/${this.repo}/pulls/${number}/files?per_page=100&page=${page}`);
+      out.push(...rows);
+      if (rows.length < 100) break;
+    }
+    return out;
+  }
+
+  async findOpenPullByHead(branch) {
+    const owner = this.repo.split('/')[0];
+    const rows = await this.request('GET', `/repos/${this.repo}/pulls?head=${owner}:${encodeURIComponent(branch)}&state=open&per_page=20`);
+    return rows.find((row) => row.head?.ref === branch) || null;
+  }
+
+  async createPull({ title, head, base = 'main', body }) {
+    return this.request('POST', `/repos/${this.repo}/pulls`, { body: { title, head, base, body } });
+  }
+
+  async updatePull(number, patch) {
+    return this.request('PATCH', `/repos/${this.repo}/pulls/${number}`, { body: patch });
+  }
+
+  async commentIssue(number, body) {
+    return this.request('POST', `/repos/${this.repo}/issues/${number}/comments`, { body: { body } });
+  }
+
+  async closeIssue(number) {
+    return this.request('PATCH', `/repos/${this.repo}/issues/${number}`, { body: { state: 'closed', state_reason: 'completed' } });
+  }
+
+  async postStatus(sha, { state, context, description, target_url }) {
+    return this.request('POST', `/repos/${this.repo}/statuses/${sha}`, {
+      body: { state, context, description: truncate(description, 140), target_url },
+    });
+  }
+
+  async dispatchWorkflow(workflow, ref, inputs) {
+    return this.request('POST', `/repos/${this.repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`, {
+      body: { ref, inputs },
+    });
+  }
+
+  async listArtifacts(name) {
+    const data = await this.request('GET', `/repos/${this.repo}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=100`);
+    return (data?.artifacts || []).filter((row) => row.name === name);
+  }
+
+  async downloadArtifactZip(id) {
+    const url = `${this.apiBase}/repos/${this.repo}/actions/artifacts/${id}/zip`;
+    let res = await this.fetchImpl(url, { headers: this.authHeaders(), redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) throw new Error('回执下载重定向缺少 Location');
+      // 不向对象存储转发 Authorization 头
+      res = await this.fetchImpl(location, { redirect: 'follow' });
+    }
+    if (!res.ok) throw new Error(`下载回执 Artifact 失败（HTTP ${res.status}）`);
+    return Buffer.from(await res.arrayBuffer());
+  }
+
+  /**
+   * 查找某 PR/SHA/reviewer 的最新有效回执。
+   * 同一名称的 Artifact 可能因重跑存在多份，取最新一份；最新一份过期/无效时继续向前尝试。
+   */
+  async findReceipt({ prNumber, sha, phase, builder, reviewer, issueNumber }) {
+    const name = artifactName(prNumber, sha, reviewer);
+    let artifacts;
+    try {
+      artifacts = await this.listArtifacts(name);
+    } catch (error) {
+      return { ok: false, reason: `读取回执失败：${error.message}` };
+    }
+    if (!artifacts.length) return { ok: false, reason: `${reviewer} 回执缺失` };
+    const sorted = [...artifacts].sort((a, b) => Number(b.id) - Number(a.id));
+    const errors = [];
+    for (const artifact of sorted) {
+      if (artifact.expired) {
+        errors.push(`${reviewer} 回执 Artifact 已过期`);
+        continue;
+      }
+      const run = artifact.workflow_run || {};
+      if (run.head_branch && run.head_branch !== 'main') {
+        errors.push(`${reviewer} 回执来源分支非 main`);
+        continue;
+      }
+      if (run.path && !String(run.path).endsWith('/tri-agent-dev.yml')) {
+        errors.push(`${reviewer} 回执来源工作流不符`);
+        continue;
+      }
+      let parsed;
+      try {
+        const zip = await this.downloadArtifactZip(artifact.id);
+        const entry = readZipEntry(zip, 'receipt.json');
+        if (!entry) throw new Error('Artifact 内缺少 receipt.json');
+        parsed = JSON.parse(entry.data.toString('utf8'));
+      } catch (error) {
+        errors.push(`${reviewer} 回执读取失败：${error.message}`);
+        continue;
+      }
+      const validated = validateReceipt(parsed, { pr_number: prNumber, checked_out_sha: sha, phase, builder, reviewer, issue_number: issueNumber });
+      if (!validated.ok) {
+        errors.push(`${reviewer} 回执无效：${validated.errors[0]}`);
+        continue;
+      }
+      if (run.id && validated.receipt.run_id !== run.id) {
+        errors.push(`${reviewer} 回执 run_id 与来源运行不一致`);
+        continue;
+      }
+      return { ok: true, receipt: validated.receipt, artifact };
+    }
+    return { ok: false, reason: errors[0] || `${reviewer} 回执无效` };
+  }
+}
+
+/** 仅在目标 SHA 仍是 PR 当前 head 时写入 Commit Status，避免竞态覆盖新提交。 */
+export async function postStatusIfCurrent({ api, prNumber, sha, state, context, description, targetUrl }) {
+  const pr = await api.getPull(prNumber);
+  if (pr.head?.sha !== sha) {
+    return { posted: false, reason: `PR 当前 head 已变化为 ${pr.head?.sha || '未知'}，跳过写入旧 SHA 状态` };
+  }
+  await api.postStatus(sha, { state, context, description, target_url: targetUrl });
+  return { posted: true };
+}
+
+export function writeGitHubOutput(values, file = process.env.GITHUB_OUTPUT) {
+  if (!file) return;
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined || value === null) continue;
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    const delimiter = `ghadelim_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    writeFileSync(file, `${key}<<${delimiter}\n${text}\n${delimiter}\n`, { flag: 'a' });
+  }
+}
+
+export function runGit(args, { cwd = process.cwd(), allowFailure = false } = {}) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 64 * 1024 * 1024,
+    }).trim();
+  } catch (error) {
+    if (allowFailure) return null;
+    const stderr = error.stderr ? String(error.stderr).trim() : '';
+    throw new Error(`git ${args.join(' ')} 失败${stderr ? `：${stderr}` : ''}`);
+  }
+}
+
+export function readJson(file) {
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+export function fileExists(file) {
+  return existsSync(file);
+}
+
+export function businessDate(date = new Date()) {
+  return new Date(date.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+export function slugifyTitle(title) {
+  const ascii = String(title || '')
+    .normalize('NFKD')
+    .replace(/[^\x00-\x7f]/g, ' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40)
+    .replace(/-+$/g, '');
+  return ascii || 'plan';
+}
+
+async function inspectPull(api, prNumber) {
+  const pr = await api.getPull(prNumber);
+  const classification = classifyManagement(pr);
+  return {
+    pr_number: pr.number,
+    state: pr.state,
+    head_sha: pr.head?.sha || null,
+    base_sha: pr.base?.sha || null,
+    base_ref: pr.base?.ref || null,
+    branch: pr.head?.ref || null,
+    managed: classification.managed,
+    phase: classification.phase,
+    builder: classification.builder,
+    issue_number: classification.issue_number,
+    plan_path: classification.plan_path,
+    error: classification.error,
+  };
+}
+
+function defaultApi() {
+  return new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
+}
+
+async function main() {
+  const args = parseArgs();
+  const command = args._[0];
+  if (!command || command === 'help') {
+    console.log('用法：tri-agent-lib.mjs <inspect|validate-review|post-status> [参数]');
+    return;
+  }
+  if (command === 'inspect') {
+    const prNumber = Number(args.pr);
+    if (!Number.isInteger(prNumber) || prNumber <= 0) throw new Error('缺少 --pr');
+    const result = await inspectPull(defaultApi(), prNumber);
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (command === 'validate-review') {
+    const rawFile = args.raw;
+    const outFile = args.out;
+    if (!rawFile || !outFile) throw new Error('缺少 --raw / --out');
+    if (!existsSync(rawFile)) throw new Error(`原始输出不存在：${rawFile}`);
+    const raw = readFileSync(rawFile, 'utf8');
+    const parsed = extractJsonObject(raw);
+    if (!parsed) throw new Error('未能从 Reviewer 输出中提取 JSON 回执');
+    const expected = {
+      pr_number: Number(args.pr),
+      issue_number: Number(args.issue),
+      phase: args.phase,
+      checked_out_sha: args.sha,
+      builder: args.builder,
+      reviewer: args.reviewer,
+    };
+    const validated = validateReceipt(parsed, expected, { requireRunId: false });
+    if (!validated.ok) throw new Error(`回执校验失败：${validated.errors.join('；')}`);
+    const receipt = { ...validated.receipt, run_id: Number(args['run-id'] || process.env.GITHUB_RUN_ID) };
+    const again = validateReceipt(receipt, expected);
+    if (!again.ok) throw new Error(`回执校验失败：${again.errors.join('；')}`);
+    writeFileSync(outFile, `${JSON.stringify(again.receipt, null, 2)}\n`);
+    console.log(`回执有效：${again.receipt.reviewer} ${again.receipt.verdict}（blocking ${again.receipt.blocking.length}）`);
+    return;
+  }
+  if (command === 'post-status') {
+    const prNumber = Number(args.pr);
+    const sha = args.sha;
+    const state = args.state;
+    const context = args.context;
+    if (!Number.isInteger(prNumber) || !sha || !state || !context) throw new Error('缺少 --pr / --sha / --state / --context');
+    if (!['success', 'failure', 'pending', 'error'].includes(state)) throw new Error(`状态无效：${state}`);
+    const repo = process.env.GITHUB_REPOSITORY;
+    const runId = process.env.GITHUB_RUN_ID;
+    const targetUrl = args['target-url'] || (repo && runId ? `${process.env.GITHUB_SERVER_URL || 'https://github.com'}/${repo}/actions/runs/${runId}` : undefined);
+    const result = await postStatusIfCurrent({
+      api: defaultApi(),
+      prNumber,
+      sha,
+      state,
+      context,
+      description: args.description || '',
+      targetUrl,
+    });
+    console.log(JSON.stringify(result));
+    return;
+  }
+  throw new Error(`未知子命令：${command}`);
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
+  main().catch((error) => {
+    console.error(`❌ ${error.message}`);
+    process.exitCode = 1;
+  });
+}

@@ -1,0 +1,105 @@
+# 三工具双审门禁：先判持久纳管身份，再校验两位法定 Reviewer 对当前 head_sha 的权威回执。
+# 固定 Commit Status 上下文为 tri-agent-gate；Job 名使用 evaluate-gate，避免与必需检查重名。
+name: tri-agent-gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR 编号（由可信发布 Job 显式接力）
+        required: true
+        type: string
+      head_sha:
+        description: 需要裁决的 head SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  statuses: write
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: tri-agent-gate-${{ github.event.pull_request.number || inputs.pr_number }}-${{ github.event.pull_request.head.sha || inputs.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  evaluate-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 解析目标 PR 与 SHA
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          EVENT_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          INPUT_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          pr="${INPUT_PR:-${EVENT_PR:-}}"
+          sha="${INPUT_SHA:-${EVENT_SHA:-}}"
+          if [ -z "$pr" ]; then echo "缺少 PR 编号" >&2; exit 1; fi
+          if [ -z "$sha" ]; then
+            sha=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq .head.sha)
+          fi
+          current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq .head.sha)
+          if [ "$current" != "$sha" ]; then
+            echo "PR 当前 head 已变化（${current}），跳过旧 SHA 门禁"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "pr=${pr}"
+            echo "sha=${sha}"
+            echo "skip=false"
+          } >> "$GITHUB_OUTPUT"
+
+      # 门禁脚本只从默认分支加载，绝不用待审 PR 内的脚本做裁决
+      - name: 检出默认分支控制逻辑
+        if: success() && steps.target.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: 检查门禁脚本是否已在 main 可用
+        id: bootstrap
+        if: success() && steps.target.outputs.skip != 'true'
+        run: |
+          if [ -f scripts/ci/check-tri-agent-gate.mjs ] && [ -f scripts/ci/tri-agent-lib.mjs ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main 尚未包含门禁脚本（首次引入阶段），本次不写 Commit Status"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 评估双审门禁
+        id: gate
+        if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          node scripts/ci/check-tri-agent-gate.mjs --pr "$PR" --sha "$SHA"
+
+      - name: 门禁执行异常兜底
+        if: failure() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          node scripts/ci/tri-agent-lib.mjs post-status \
+            --pr "$PR" \
+            --sha "$SHA" \
+            --context tri-agent-gate \
+            --state failure \
+            --description "门禁评估异常，请查看运行日志"

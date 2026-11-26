@@ -1,0 +1,65 @@
+name: 需求 / Feature Request
+description: 提交一个可由三工具自动化研发流水线处理的需求（背景、范围、验收条件）
+title: "[需求] "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本模板用于三工具自动化研发流水线。请把需求写清楚：方案与代码阶段都由不同工具独立审核，验收条件越明确，双审越容易通过。
+        方案 PR 与代码 PR 会使用 `Relates to #本 Issue` 关联，不会在合入时自动关单；上线核验通过后才由部署工作流关闭本 Issue。
+  - type: textarea
+    id: background
+    attributes:
+      label: 背景与问题
+      description: 现在是什么状态、为什么需要改、影响谁。
+      placeholder: 说明现状、痛点与期望收益。
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 范围
+      description: 明确要做什么、不做什么；涉及哪些页面、接口、执行器或文档。
+      placeholder: 例如：只改后台议题页；不改数据库 schema；不引入新依赖。
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收条件
+      description: 写成可核验的条目，最好包含正常路径、边界与失败路径。
+      placeholder: |
+        - [ ] 正常路径……
+        - [ ] 边界/失败路径……
+        - [ ] 新增或更新回归测试……
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: 约束与风险
+      description: 版本兼容、迁移、回滚、安全边界、订阅额度或其他限制。
+      placeholder: 例如：必须向后兼容；需要数据库迁移；不得改动部署回滚边界。
+    validations:
+      required: false
+  - type: dropdown
+    id: phase_hint
+    attributes:
+      label: 建议起始阶段
+      description: 只是提示，维护者仍可在触发时覆盖。
+      options:
+        - 先方案后开发（默认）
+        - 需求已明确，可直接开发
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 已确认需求不包含密钥、真实用户数据或生产凭据。
+          required: true
+        - label: 已确认验收条件可以通过测试或人工步骤核验。
+          required: true
