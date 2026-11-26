@@ -22,7 +22,7 @@ os.environ.setdefault("DISCUSSION_SCRIPTS_DIR", str(FAKE_REVIEW_DIR))
 import worker  # noqa: E402
 
 _EMPTY_SESSIONS = tempfile.mkdtemp(prefix="no-sessions-")
-worker.USAGE_COLLECT_ARGS = ["--claude-dir", _EMPTY_SESSIONS, "--codex-dir", _EMPTY_SESSIONS]
+worker.USAGE_COLLECT_ARGS = ["--claude-dir", _EMPTY_SESSIONS, "--codex-dir", _EMPTY_SESSIONS, "--agy-dir", _EMPTY_SESSIONS]
 
 DRAFT = "# 测试报告\n\n> 版本 v0.1\n\n## 结论\n\n初稿结论。\n\n## 来源\n\n- 来源 A\n"
 REV = "# 测试报告\n\n> 版本 v0.2\n\n## 结论\n\n修订后的结论。\n\n## 来源\n\n- 来源 A\n"

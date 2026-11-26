@@ -1,6 +1,6 @@
 # 核验席失败复盘与优化方案
 
-> 版本 v1.44.1 · 更新日期 2026-11-23 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.44.2 · 更新日期 2026-11-26 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 - 文档日期：2026-11-16（v3，首版范围收窄）
 - 适用议题：议题 15《再次审议：智能体评测与评估体系调研：从共享底座到分层建设》
@@ -276,7 +276,7 @@ r3-2 也补了“按内联副本行序估算，勿编造”，两轮都通过。
 | **Blocker 2**：V1-2 的“首行或末行 VERDICT”和 Markdown 表格与解析器冲突 | **成立** | `council-result.py` 的 `read_verdict()` 要求最后一个非空行严格为 `VERDICT: <枚举>`；`heading_re`/`loc_re` 不匹配以 `|` 开头的表格行，表格会退化为 full-text 兜底。V1-2 已按此修正。 |
 | **Major 1**：第三次请求未入账、BrokenPipe 误报 502、CLI JSON 缓冲导致 stdout 为空 | **部分成立；首版只做诊断** | `dispatch()` 确实丢弃了 `exc.stdout/stderr`；`--output-format json` 在 SIGKILL 时可能为空；下游断连会被 `except Exception` 覆写为 502。**但** `record_ledger()` 不是 `finally`，而是请求处理末尾无条件调用；`run_agent` 在 `force_kill` 后已最多等 5s，额外 0.2s 不可靠。V1-3 只复用现有请求序号/诊断并补 `request_count`/`message_requests`；`message_requests` 只证明代理收到请求，不推断已转发/300 秒。BrokenPipe/200 与 inflight 状态机推迟到后续代理断连处理。 |
 | **Major 2**：早停与 `--collect`、quorum、互评阶段 seam 的交互 | **部分成立；D-2 推迟** | seam 列表只包了 advice；但 v3 首版不启用早停，所以不需要新 seam。若未来 D-2 触发，候选实现需评估 quorum 语义与判定器影响，**不预设** `COUNCIL_QUORUM_MET=false` 或是否中断。 |
-| **Minor**：顾问席未采集的代码根因 | **成立；独立评估** | `usage_collect.py` 仍是 `VERSION = 1`，`main()`（参考 237–255 行）只采集 claude/codex；`worker.py` 已有 `ver == 2` 的校验分支，但采集器没有升级。 |
+| **Minor**：顾问席未采集的代码根因 | **成立；独立评估** | `usage_collect.py` 仍是 `VERSION = 1`，`main()`（参考 237–255 行）只采集 claude/codex；`worker.py` 已有 `ver == 2` 的校验分支，但采集器没有升级。（后续进展：v1.44.2 已将 `usage_collect.py` 升级至 `VERSION=2` 并补齐 agy 采集，`opencode` 仍独立评估） |
 | 1500s + `API_TIMEOUT_MS` 的取值建议 | **推迟（D-1）** | 只保留触发条件：V1-2 精简交付后 r3-1 仍反复 900s 超时。届时候选方案再评估，不预设 1500。 |
 | advice 失败直接停 critiques + synthesis | **推迟（D-2）** | 只保留触发条件：同类 required 席位失败复发。r2-2 critiques 实际补出 C1/C2，净收益不确定；不预设 quorum 写法或是否中断。 |
 | P2-2 盲席定向重问 | **不纳入本次，独立评估** | V1-1 已从源头减少假盲席；打破 `(seat, phase)` 唯一派发不变量，收益低。 |
@@ -307,7 +307,7 @@ r3-2 也补了“按内联副本行序估算，勿编造”，两轮都通过。
 | D-3 | 逐席 `timeoutSeconds` schema | 单席差异化 | 独立评估 |
 | D-4 | 自动重问（P2-2） | 单席恢复 | 独立评估 |
 | D-5 | 换模型/路由 | 异构与可用性 | 独立评估 |
-| D-6 | `usage_collect` VERSION=2 | 补齐 agy/opencode | 独立评估 |
+| D-6 | `usage_collect` VERSION=2 | 补齐 agy/opencode | 部分完成（v1.44.2 已补齐 agy；opencode 仍独立评估） |
 | - | 输入侧 PreToolUse 门禁 | - | 不做 |
 | - | `--accept-risk` 动态注入 | - | 已实现 |
 
@@ -429,7 +429,7 @@ r3-2 也补了“按内联副本行序估算，勿编造”，两轮都通过。
 - 逐席 `timeoutSeconds` schema：全局加时本身已推迟；逐席配置留到预算真的需要差异化时再评估。
 - 自动重问（P2-2）：V1-1 已从源头消除假盲席；真 blind 的 responses 原文可供宿主读取。打破 `(seat, phase)` 唯一派发不变量，收益低，独立评估。
 - 换模型/路由：当前配置是 verifier=`deepseek-v4.1-flash`、skeptic=`gpt-6.1-sol`；换来源/模型需单独评估质量、成本与票源多样性。
-- `usage_collect.py` 升级 `VERSION=2`：补齐 agy/opencode 用量，是独立报表问题，不影响本次引用/交付/诊断修复。
+- `usage_collect.py` 升级 `VERSION=2`：补齐 agy/opencode 用量，是独立报表问题，不影响本次引用/交付/诊断修复。（后续进展：v1.44.2 已升级 `VERSION=2` 并补齐 `agy` 采集与归属，`opencode` 留待后续独立评估）
 
 ### 4.8 明确不做 / 首版推迟
 
@@ -474,7 +474,7 @@ r3-2 也补了“按内联副本行序估算，勿编造”，两轮都通过。
 
 - 你给出的 `council-fixed.sh 117–120 / 194–201`、`council-env.sh 183–187`、`council-plugin.py 200`、`council-result.py 48–64 / 125–255 / 319–357`、`usage_collect.py 25 / 215–232` 与当前本地 `1ff798e`、pinned `62d80416`、线上部署文件**均不一致**，可能来自另一个分支、另一个工作区或未提交状态。建议先用 `git rev-parse --short HEAD` 和 `sha256sum` 确认；补丁统一按函数/符号定位，不按行号。
 - AI-Discussion-Group 仓库 HEAD `1ff798e` 与 pinned `62d80416` 整体不同，但本次要改的四个目标文件逐字节一致；不要直接部署整个 `1ff798e`，应在部署基线（`62d80416`）或团队指定的新基线上提交补丁，再把 `discussion-group.lock` 升到新提交。
-- AI-SOTA 的 `usage_collect.py` 本地与线上一致；其 `VERSION=1`、`main()` 只采集 claude/codex，是 D-6 的独立问题，不影响首版。
+- （2026-11-16 核验基线）AI-SOTA 的 `usage_collect.py` 本地与线上一致；当时 `VERSION=1`、`main()` 只采集 claude/codex，是 D-6 的独立问题，不影响首版。（后续 v1.44.2 已升级至 `VERSION=2` 补齐 `agy` 采集）
 
 ### 5.2 验收标准
 
