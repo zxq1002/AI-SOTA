@@ -5,6 +5,7 @@
 """
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,13 +22,16 @@ import worker  # noqa: E402
 COLLECTOR = Path(__file__).parent / "usage_collect.py"
 SINCE, UNTIL = "2026-10-20T10:00:00.000Z", "2026-10-20T11:00:00.000Z"
 HOST, SEAT, OTHER, UNRELATED = "host-session", "seat-session", "other-session", "unrelated-council-session"
+AGY_SEAT, AGY_UNRELATED = "agy-seat-conv", "agy-unrelated-conv"
 MARKER = "001-sota-x"
 # 插件的席位临时目录：octopus-consultative.<派发 shell 的进程号>.<随机数>.<6 位>/workspace
-SEAT_PID, CODEX_PID, UNRELATED_PID = 4242, 4343, 9999
+SEAT_PID, CODEX_PID, AGY_PID, UNRELATED_PID, AGY_UNRELATED_PID = 4242, 4343, 4444, 9999, 8888
 SEAT_CWD = f"/tmp/octopus-consultative.{SEAT_PID}.123456.AbCdEf/workspace"
 UNRELATED_CWD = f"/tmp/octopus-consultative.{UNRELATED_PID}.777.XyZabc/workspace"
 CODEX_CWD = f"/tmp/octopus-consultative.{CODEX_PID}.55.QwErTy/workspace"
-OWNER_PIDS = frozenset({SEAT_PID, CODEX_PID, 1, 2})
+AGY_CWD = f"/tmp/octopus-consultative.{AGY_PID}.66.AgYws1/workspace"
+AGY_UNRELATED_CWD = f"/tmp/octopus-consultative.{AGY_UNRELATED_PID}.99.AgYws2/workspace"
+OWNER_PIDS = frozenset({SEAT_PID, CODEX_PID, AGY_PID, 1, 2})
 USAGE = ("Current session: {s}% used · resets {r5}\n"
          "Current week (all models): {w}% used · resets Oct 27, 3am (Asia/Shanghai)\n")
 
@@ -42,9 +46,27 @@ def user_line(session, cwd, text):
                        "message": {"role": "user", "content": text}}, ensure_ascii=False)
 
 
+def agy_step(step_index, ts, model, inp, cache_read, out, effort=None):
+    obj = {"step_index": step_index, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+           "created_at": ts, "model": model, "input_tokens": inp, "cache_read_tokens": cache_read, "output_tokens": out}
+    if effort is not None:
+        obj["effort"] = effort
+    return json.dumps(obj)
+
+
+def write_agy_db(agy_root, rows):
+    db = agy_root / "conversation_summaries.db"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, workspace_uris text NOT NULL)")
+    con.executemany("INSERT INTO conversation_summaries VALUES (?, ?)", rows)
+    con.commit()
+    con.close()
+    return db
+
+
 def write_fixture(root, home, marker=MARKER):
     """合成服务器上的会话记录：宿主、Claude 席位（任务引用当前讨论目录）、同期另一个研讨的席位（同样在 octopus 临时目录，
-    但没有出现当前讨论目录名）、同期无关会话、Codex 席位"""
+    但没有出现当前讨论目录名）、同期无关会话、Codex 席位、Antigravity (agy) 席位与同期无关 agy 会话"""
     claude = root / "claude"
     (claude / "-data-dg").mkdir(parents=True)
     (claude / f"-tmp-octopus-consultative-{SEAT_PID}-123456-AbCdEf-workspace").mkdir()
@@ -99,13 +121,37 @@ def write_fixture(root, home, marker=MARKER):
         tc("2026-10-20T10:30:00.000Z", {"input_tokens": 300, "cached_input_tokens": 150, "output_tokens": 30, "reasoning_output_tokens": 3}),
         tc("2026-10-20T11:30:00.000Z", {"input_tokens": 900, "cached_input_tokens": 450, "output_tokens": 90, "reasoning_output_tokens": 9}),
     ]) + "\n")
-    return claude, root / "codex"
+    agy = root / "agy"
+    for cid, lines in (
+        (AGY_SEAT, [
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-10-20T09:54:00.000Z",
+                        "content": f"复核 debates/{marker}/report/r-v0.2.md"}, ensure_ascii=False),
+            agy_step(1, "2026-10-20T09:55:00.000Z", "gemini-3.8-flash-high", 999, 100, 99),
+            agy_step(2, "2026-10-20T10:15:00.000Z", "gemini-3.8-flash-high", 1000, 500, 200),
+            agy_step(2, "2026-10-20T10:15:01.000Z", "gemini-3.8-flash-high", 1000, 500, 200),
+            agy_step(3, "2026-10-20T10:16:00.000Z", "gemini-3.8-flash-high", 300, 0, 100),
+        ]),
+        (AGY_UNRELATED, [
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-10-20T10:20:00.000Z",
+                        "content": "其他议题"}, ensure_ascii=False),
+            agy_step(1, "2026-10-20T10:21:00.000Z", "gemini-3.8-flash-high", 5000, 1000, 500),
+        ]),
+    ):
+        logs_dir = agy / "brain" / cid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        (logs_dir / "transcript.jsonl").write_text("\n".join(lines) + "\n")
+    write_agy_db(agy, [
+        (AGY_SEAT, json.dumps([f"file://{AGY_CWD}"])),
+        (AGY_UNRELATED, json.dumps([f"file://{AGY_UNRELATED_CWD}"])),
+    ])
+    return claude, root / "codex", agy
 
 
 def collect(root, home):
-    claude, codex = write_fixture(root, home)
+    claude, codex, agy = write_fixture(root, home)
     r = subprocess.run([sys.executable, "-I", str(COLLECTOR), "--since", SINCE, "--until", UNTIL, "--marker", MARKER,
-                        "--claude-dir", str(claude), "--codex-dir", str(codex)], capture_output=True, text=True, check=True)
+                        "--claude-dir", str(claude), "--codex-dir", str(codex), "--agy-dir", str(agy)],
+                       capture_output=True, text=True, check=True)
     return r.stdout
 
 
@@ -113,7 +159,11 @@ class Collector(unittest.TestCase):
     def test_dedupe_window_and_cumulative_codex_delta(self):
         with tempfile.TemporaryDirectory() as tmp:
             raw = collect(Path(tmp), "/data/dg/debates/001-sota-x")
+        raw_obj = json.loads(raw)
+        self.assertEqual(raw_obj["version"], 2)
+        self.assertEqual(raw_obj["supported_runners"], ["claude", "codex", "agy"])
         data = worker.validate_collected(raw)
+        self.assertEqual(data["supported_runners"], ["claude", "codex", "agy"])
         self.assertEqual(data["claude_duplicates"], 1)
         sessions = {s["session_id"]: s for s in data["claude"]}
         self.assertEqual(set(sessions), {HOST, SEAT, OTHER, UNRELATED})
@@ -130,6 +180,71 @@ class Collector(unittest.TestCase):
         self.assertTrue(cx["partial"])
         self.assertEqual((cx["model"], cx["effort"]), ("gpt-6.1-sol", "high"))
         self.assertTrue(cx["marker_seen"])
+        agy_sessions = {s["session_id"]: s for s in data["agy"]}
+        self.assertEqual(set(agy_sessions), {AGY_SEAT, AGY_UNRELATED})
+        agy_seat = agy_sessions[AGY_SEAT]
+        self.assertEqual(agy_seat["cwd"], AGY_CWD)
+        self.assertEqual(agy_seat["model"], "gemini-3.8-flash-high")
+        self.assertEqual(agy_seat["usage"], {"input_tokens": 1300, "cache_read_tokens": 500, "output_tokens": 300})
+        self.assertTrue(agy_seat["partial"])
+        self.assertTrue(agy_seat["marker_seen"])
+
+    def test_agy_db_missing_corrupted_uri_fallback_and_multimodel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty = root / "empty"
+            empty.mkdir()
+            # 1. DB 缺失时静默降级（cwd=""、无 errors），缺失 transcript.jsonl 回退 transcript_full.jsonl，单会话多模型拆桶
+            agy1 = root / "agy1"
+            logs1 = agy1 / "brain" / "conv-fallback" / ".system_generated" / "logs"
+            logs1.mkdir(parents=True)
+            (logs1 / "transcript_full.jsonl").write_text("\n".join([
+                agy_step(1, "2026-10-20T10:05:00.000Z", "gemini-3.8-flash-high", 100, 20, 30),
+                agy_step(2, "2026-10-20T10:06:00.000Z", "gemini-4-neon-high", 200, 50, 40),
+            ]) + "\n")
+            r1 = subprocess.run([sys.executable, "-I", str(COLLECTOR), "--since", SINCE, "--until", UNTIL,
+                                 "--claude-dir", str(empty), "--codex-dir", str(empty), "--agy-dir", str(agy1)],
+                                capture_output=True, text=True, check=True)
+            d1 = worker.validate_collected(r1.stdout)
+            self.assertEqual(d1["errors"], [])
+            self.assertEqual(len(d1["agy"]), 2)
+            self.assertTrue(all(s["cwd"] == "" for s in d1["agy"]))
+            calls1, totals1 = worker.usage_attribution(d1, "", [], {("agy", "gemini-3.8-flash-high"): ["advisor"],
+                                                                     ("agy", "gemini-4-neon-high"): ["advisor"]}, "/home")
+            self.assertEqual(len(calls1), 2)
+            # 2. DB 损坏时在 errors 中记录，但不阻塞 token 采集
+            (agy1 / "conversation_summaries.db").write_text("not a sqlite file")
+            r2 = subprocess.run([sys.executable, "-I", str(COLLECTOR), "--since", SINCE, "--until", UNTIL,
+                                 "--claude-dir", str(empty), "--codex-dir", str(empty), "--agy-dir", str(agy1)],
+                                capture_output=True, text=True, check=True)
+            d2 = worker.validate_collected(r2.stdout)
+            self.assertEqual(len(d2["agy"]), 2)
+            self.assertTrue(any("conversation_summaries.db" in e for e in d2["errors"]))
+            # 3. 多 URI 与 URL 编码路径优先选择 octopus-consultative，且同时存在 transcript.jsonl 与 transcript_full.jsonl 不双计
+            agy2 = root / "agy2"
+            logs2 = agy2 / "brain" / "conv-uri" / ".system_generated" / "logs"
+            logs2.mkdir(parents=True)
+            (logs2 / "transcript.jsonl").write_text("\n".join([
+                agy_step(1, "2026-10-20T10:10:00.000Z", "gemini-3.8-flash-high", 111, 22, 33),
+                agy_step(2, "2026-10-20T10:11:00.000Z", "gemini-4-neon-high", 200, 0, 50),
+            ]) + "\n")
+            (logs2 / "transcript_full.jsonl").write_text(
+                agy_step(1, "2026-10-20T10:10:00.000Z", "gemini-3.8-flash-high", 9999, 9999, 9999) + "\n")
+            encoded_seat = f"/tmp/dir%20with%20space/octopus-consultative.{AGY_PID}.1.abcdef/workspace"
+            write_agy_db(agy2, [("conv-uri", json.dumps(["file:///tmp/other%20dir", f"file://{encoded_seat}"]))])
+            r3 = subprocess.run([sys.executable, "-I", str(COLLECTOR), "--since", SINCE, "--until", UNTIL,
+                                 "--claude-dir", str(empty), "--codex-dir", str(empty), "--agy-dir", str(agy2)],
+                                capture_output=True, text=True, check=True)
+            d3 = worker.validate_collected(r3.stdout)
+            self.assertEqual(d3["errors"], [])
+            self.assertEqual(len(d3["agy"]), 2)
+            expected_cwd = f"/tmp/dir with space/octopus-consultative.{AGY_PID}.1.abcdef/workspace"
+            self.assertTrue(all(s["cwd"] == expected_cwd for s in d3["agy"]))
+            _, totals3 = worker.usage_attribution(d3, "", [], {("agy", "gemini-3.8-flash-high"): ["advisor"],
+                                                               ("agy", "gemini-4-neon-high"): ["advisor"]}, "/home",
+                                                  owner_pids=OWNER_PIDS)
+            self.assertEqual(totals3["seat:agy:顾问席"]["tokens"], 111 + 22 + 33 + 200 + 50)
+            self.assertEqual(totals3["seat:agy:顾问席"]["sessions"], 1, "单会话切模型时去重计数会话数")
 
     def test_untrusted_output_is_validated(self):
         self.assertIsNone(worker.validate_collected("not json"))
@@ -138,6 +253,7 @@ class Collector(unittest.TestCase):
                                                   "codex": [{"usage": {"input_tokens": "9"}}]}))
         self.assertEqual((v["claude"][0]["models"][0]["input"], v["claude"][0]["models"][0]["output"]), (0, 0))
         self.assertEqual(v["codex"][0]["usage"]["input_tokens"], 0)
+        self.assertEqual(v["supported_runners"], ["claude", "codex"])
 
 
 class Attribution(unittest.TestCase):
@@ -146,7 +262,7 @@ class Attribution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             data = worker.validate_collected(collect(Path(tmp), home + "/debates/001-sota-x"))
         seat_models = {("claude", "claude-sonnet-5-5"): ["primary-chair"], ("claude", "claude-opus-5-5"): ["verifier"],
-                       ("codex", "gpt-6.1-sol"): ["skeptic"]}
+                       ("codex", "gpt-6.1-sol"): ["skeptic"], ("agy", "gemini-3.8-flash-high"): ["advisor"]}
         calls, totals = worker.usage_attribution(data, HOST, ["r2-1"], seat_models, home, on="2026-10-20", workdir=home + "/debates/" + MARKER,
                                                  owner_pids=OWNER_PIDS)
         kinds = {(c["provider"], c["session_id"]): c["kind"] for c in calls}
@@ -154,6 +270,8 @@ class Attribution(unittest.TestCase):
         self.assertEqual(kinds[("claude", SEAT)], "seat")
         self.assertEqual(kinds[("claude", OTHER)], "other")
         self.assertEqual(kinds[("claude", UNRELATED)], "unbound", "属主进程不在本次尝试的 cgroup 中，正文含目录名也不认领")
+        self.assertEqual(kinds[("agy", AGY_SEAT)], "seat")
+        self.assertEqual(kinds[("agy", AGY_UNRELATED)], "unbound")
         # 属主进程在 cgroup 中出现过才是席位；不在则即使任务引用当前目录也不认领
         self.assertEqual(worker.classify_session("claude", "s", SEAT_CWD, "", HOST, home, "", False, OWNER_PIDS), "seat")
         self.assertEqual(worker.classify_session("claude", "s", SEAT_CWD, "", HOST, home, "", True, frozenset({1})), "unbound")
@@ -171,11 +289,14 @@ class Attribution(unittest.TestCase):
         self.assertAlmostEqual(seat["cost_usd"], (200 + 10000 + 2000 + 20000) / 1e6, places=6)
         self.assertTrue([c for c in calls if c["session_id"] == SEAT][0]["cost_estimated"])
         self.assertFalse(totals["seat:codex:质疑席"]["priced"], "Codex 没有登记单价，只记 token")
-        self.assertEqual([c["archive"] for c in calls if c["kind"] == "seat"], ["r2-1", "r2-1"])
+        self.assertFalse(totals["seat:agy:顾问席"]["priced"], "Antigravity 没有登记单价，只记 token")
+        self.assertEqual(totals["seat:agy:顾问席"]["tokens"], 2100)
+        self.assertEqual([c["archive"] for c in calls if c["kind"] == "seat"], ["r2-1", "r2-1", "r2-1"])
         # Codex 的缓存输入、推理输出分别是输入、输出的分项：合计只取输入加输出（窗内增量 200 + 20）
         self.assertEqual(totals["seat:codex:质疑席"]["tokens"], 220)
         self.assertEqual(worker.call_total_tokens("codex", {"input_tokens": 1000, "cached_input_tokens": 900,
                                                             "output_tokens": 100, "reasoning_output_tokens": 80}), 1100)
+        self.assertEqual(worker.call_total_tokens("agy", {"input_tokens": 1000, "cache_read_tokens": 400, "output_tokens": 200}), 1600)
         self.assertEqual(totals["other"]["sessions"], 1)
         self.assertIsNone(worker.price_for("gpt-6.1-sol")[0])
         self.assertEqual(worker.price_for("claude-opus-5-5-20261001")[1], "claude-opus-5-5", "最长前缀优先")
@@ -244,7 +365,8 @@ class StageRecords(unittest.TestCase):
         (self.home / ".claude").mkdir()
         (self.home / ".claude" / "council-seats.json").write_text(json.dumps({"seats": [
             {"id": "primary-chair", "provider": "claude", "model": "claude-sonnet-5-5"},
-            {"id": "skeptic", "provider": "codex", "model": "gpt-6.1-sol"}]}))
+            {"id": "skeptic", "provider": "codex", "model": "gpt-6.1-sol"},
+            {"id": "advisor", "provider": "agy", "model": "gemini-3.8-flash-high"}]}))
         self.patches = [patch.object(worker, "HOME", self.home), patch.object(worker, "AGENT_USER", ""),
                         patch.object(worker, "USAGE_SNAPSHOTS", True)]
         for p in self.patches:
@@ -257,14 +379,14 @@ class StageRecords(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_retries_each_get_their_own_record_from_real_collector(self):
-        claude, codex = write_fixture(Path(self.tmp.name), str(self.wd), marker=self.wd.name)
+        claude, codex, agy = write_fixture(Path(self.tmp.name), str(self.wd), marker=self.wd.name)
         w = worker.Worker()
         w.topic = {"id": 1, "publicId": "u"}
         w.host_session = HOST
         w.agent_pids = set(OWNER_PIDS)
         pre = json.dumps({"result": USAGE.format(s=10, w=40, r5="Oct 20, 1pm")})
         post = json.dumps({"result": USAGE.format(s=14, w=40, r5="Oct 20, 1pm")})
-        with patch.object(worker, "USAGE_COLLECT_ARGS", ["--claude-dir", str(claude), "--codex-dir", str(codex)]), \
+        with patch.object(worker, "USAGE_COLLECT_ARGS", ["--claude-dir", str(claude), "--codex-dir", str(codex), "--agy-dir", str(agy)]), \
                 patch.object(worker, "now_iso", return_value=UNTIL), patch.object(w, "report") as report:
             w.record_stage_usage(self.wd, "r2", "r2-x-a1", SINCE, pre, post, {"timed_out": True, "is_error": True}, 1, ["r2-1"])
             w.record_stage_usage(self.wd, "r2", "r2-x-a2", SINCE, pre, post, {"total_cost_usd": 0.2}, 0, ["r2-2"])
@@ -274,11 +396,15 @@ class StageRecords(unittest.TestCase):
         self.assertEqual(first["exit_code"], 1)
         self.assertEqual(second["archives"], ["r2-2"])
         self.assertEqual(first["account"]["session"]["status"], "concurrent", "窗口内有无关会话，额度变化不算净消耗")
-        self.assertEqual(first["totals"]["unbound"]["sessions"], 1)
+        self.assertEqual(first["totals"]["unbound"]["sessions"], 2)
         self.assertIn("seat:claude:主主持", first["totals"])
+        self.assertEqual(first["totals"]["seat:agy:顾问席"]["tokens"], 2100)
+        self.assertFalse(first.get("incomplete_attribution"))
         self.assertIsNotNone(second["reconcile"]["diff_usd"], "与 CLI 自报的宿主成本对账")
         summary = [c.args[1] for c in report.call_args_list if c.args[0] == "info"][0]
-        self.assertIn("席位：主主持（claude）$", summary)
+        self.assertIn("席位：顾问席（agy）", summary)
+        self.assertIn("主主持（claude）$", summary)
+        self.assertNotIn("agy未采集", summary)
         self.assertIn("质疑席（codex）", summary)
         self.assertIn("同期其他会话 1 个（不计入）", summary)
         self.assertIn("账号额度变化不计净消耗（有同期会话）", summary)
@@ -304,7 +430,9 @@ class StageRecords(unittest.TestCase):
         """采集返回部分结果与警告（读取失败、超过扫描上限）时，未读到的可能正是同期会话：保留已采集明细，不算净消耗"""
         w = worker.Worker()
         w.topic = {"id": 1, "publicId": "u"}
-        partial = {"claude": [], "codex": [], "claude_duplicates": 0, "errors": ["会话记录超过单次采集上限，部分文件未读取"]}
+        partial = {"claude": [], "codex": [], "agy": [], "opencode": [],
+                   "supported_runners": ["claude", "codex", "agy"], "claude_duplicates": 0,
+                   "errors": ["会话记录超过单次采集上限，部分文件未读取"]}
         pre = json.dumps({"result": USAGE.format(s=10, w=40, r5="Oct 20, 1pm")})
         post = json.dumps({"result": USAGE.format(s=15, w=40, r5="Oct 20, 1pm")})
         with patch.object(w, "collect_usage", return_value=(partial, None)), patch.object(w, "report"):

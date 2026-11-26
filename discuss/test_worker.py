@@ -24,7 +24,7 @@ import worker  # noqa: E402
 
 # 用量采集只读空目录：测试不得扫描本机真实的会话记录（打开快照的用例另行指定合成记录）
 _EMPTY_SESSIONS = tempfile.mkdtemp(prefix="no-sessions-")
-worker.USAGE_COLLECT_ARGS = ["--claude-dir", _EMPTY_SESSIONS, "--codex-dir", _EMPTY_SESSIONS]
+worker.USAGE_COLLECT_ARGS = ["--claude-dir", _EMPTY_SESSIONS, "--codex-dir", _EMPTY_SESSIONS, "--agy-dir", _EMPTY_SESSIONS]
 
 # 讨论组 scripts/quota-preflight.sh 的典型输出
 PREFLIGHT_BLOCKED = """讨论组额度检查
@@ -2236,12 +2236,13 @@ class ConfiguredSeatsV2Tests(unittest.TestCase):
     def test_validate_collected_and_classify_v2(self):
         raw = json.dumps({
             "version": 2,
+            "supported_runners": ["claude", "codex", "agy"],
             "sessions": [
                 {
                     "runnerType": "agy",
                     "session_id": "s-agy-1", "cwd": "/work/octopus-consultative.123.456.789012/workspace",
                     "model": "gemini-3.8-flash-high", "effort": "high", "first_at": "2026-11-02T00:00:00Z",
-                    "last_at": "2026-11-02T00:01:00Z", "usage": {"input_tokens": 100, "output_tokens": 50},
+                    "last_at": "2026-11-02T00:01:00Z", "usage": {"input_tokens": 100, "cache_read_tokens": 40, "output_tokens": 50},
                     "partial": False, "marker_seen": True,
                 },
                 {
@@ -2254,6 +2255,7 @@ class ConfiguredSeatsV2Tests(unittest.TestCase):
         })
         collected = worker.validate_collected(raw)
         self.assertIsNotNone(collected)
+        self.assertEqual(collected["supported_runners"], ["claude", "codex", "agy"])
         self.assertEqual(len(collected["agy"]), 1)
         self.assertEqual(len(collected["opencode"]), 1)
 
@@ -2266,7 +2268,7 @@ class ConfiguredSeatsV2Tests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         agy_call = next(c for c in calls if c["provider"] == "agy")
         self.assertEqual(agy_call["seat"], "顾问席")
-        self.assertEqual(agy_call["total_tokens"], 150)
+        self.assertEqual(agy_call["total_tokens"], 190)
 
     def test_load_seat_models_v2_priority_with_rows(self):
         # 验证 Comment 11: v2 配置即使附带 rows 投影，也必须优先按 bindings 权威解析带 upstream 的模型键
@@ -2416,6 +2418,20 @@ class ConfiguredSeatsV2Tests(unittest.TestCase):
         summary = worker.seat_usage_summary(rec)
         self.assertNotIn("席位：无", summary, "用量采集不完整时后台摘要严禁显示为“无”")
         self.assertIn("未采集", summary)
+
+        # v2 采集器已支持 agy 时，非 Council 阶段无 agy 会话不误报缺失；而包含未接入的 opencode 时仍报缺失
+        supported_agy_collected = {**fake_collected, "supported_runners": ["claude", "codex", "agy"]}
+        with unittest.mock.patch.object(w, "collect_usage", return_value=(supported_agy_collected, None)):
+            rec_draft = w.seat_usage_record("/tmp", "draft", "draft-1", "2026-11-02T00:00:00Z", "2026-11-02T00:01:00Z", None, None, {}, 0, [])
+        self.assertFalse(rec_draft.get("incomplete_attribution"))
+        self.assertNotIn("missing_runners", rec_draft)
+
+        w.model_config["bindings"]["b-verifier"] = {"runnerType": "opencode", "modelId": "deepseek/deepseek-chat"}
+        w.model_config["council"]["seats"].append({"id": "verifier", "bindingRef": "b-verifier"})
+        with unittest.mock.patch.object(w, "collect_usage", return_value=(supported_agy_collected, None)):
+            rec_opencode = w.seat_usage_record("/tmp", "r1", "r1-1", "2026-11-02T00:00:00Z", "2026-11-02T00:01:00Z", None, None, {}, 0, [])
+        self.assertTrue(rec_opencode.get("incomplete_attribution"))
+        self.assertEqual(rec_opencode.get("missing_runners"), ["opencode"])
 
 
 if __name__ == "__main__":

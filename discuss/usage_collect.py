@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""讨论执行器的用量采集脚本（只读）：按时间窗汇总模型用户本机的 Claude Code 与 Codex 会话记录中的 token 用量。
+"""讨论执行器的用量采集脚本（只读）：按时间窗汇总模型用户本机的 Claude Code、Codex 与 Antigravity (agy) 会话记录中的 token 用量。
 
 由执行器经限定启动器以模型用户身份、在独立 cgroup 中运行（见 worker.py 的 collect_usage），只读不写；
-结果以 JSON 输出到标准输出，执行器按不可信数据校验后计算 API 等价成本、按会话归属到宿主或席位。
+结果以 JSON 输出到标准输出（version=2 统一输出 sessions[] 与 supported_runners），执行器按不可信数据校验后计算 API 等价成本、
+按会话归属到宿主或席位。
 
-  python3 usage_collect.py --since <ISO 时间> --until <ISO 时间> [--marker 讨论目录名] [--claude-dir 目录] [--codex-dir 目录]
+  python3 usage_collect.py --since <ISO 时间> --until <ISO 时间> [--marker 讨论目录名] [--claude-dir 目录] [--codex-dir 目录] [--agy-dir 目录]
 
 --marker：当前议题的讨论目录名。会话记录中任意一行出现该名称时标记 marker_seen=true，执行器据此确认席位会话属于
 当前议题（研讨任务都引用该目录下的文件）；同一账号同期的其他研讨不会出现该名称，不被认领。
@@ -13,17 +14,23 @@
   Claude Code  ~/.claude/projects/<项目>/<会话>.jsonl：assistant 消息的 message.usage，
                按“消息 ID + 请求 ID”去重（同一次请求的多个内容块会重复记录同一份用量）；
   Codex        ~/.codex/sessions/**/rollout-*.jsonl：token_count 事件的累计用量 total_token_usage，
-               取时间窗内最后一次累计值减去时间窗开始前最后一次累计值，跨窗口的会话只计窗内部分。
+               取时间窗内最后一次累计值减去时间窗开始前最后一次累计值，跨窗口的会话只计窗内部分；
+  Antigravity  ~/.gemini/antigravity-cli/brain/<会话ID>/.system_generated/logs/transcript.jsonl（缺失时回退 transcript_full.jsonl）：
+               PLANNER_RESPONSE 步骤的 input_tokens / cache_read_tokens / output_tokens，按 step_index 去重并按模型累计；
+               工作目录从 conversation_summaries.db 的 conversation_summaries.workspace_uris 只读关联。
 只依赖 Python 3 标准库。
 """
 import argparse
 import json
 import os
+import sqlite3
+import stat
 import sys
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = 1
+VERSION = 2
 # 一次采集最多读取的字节数与文件数，防止异常增长的记录拖慢阶段收尾；超过时在 errors 中注明
 MAX_BYTES = 512 * 1024 * 1024
 MAX_FILES = 5000
@@ -33,6 +40,8 @@ MTIME_SLACK_SEC = 120
 LONG_PROMPT_TOKENS = 100000
 CLAUDE_KEYS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h", "cache_write_unsplit")
 CODEX_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")
+AGY_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
+SUPPORTED_RUNNERS = ("claude", "codex", "agy")
 
 
 def parse_ts(value):
@@ -234,6 +243,183 @@ def collect_codex(root, since, until, budget, errors, marker=""):
     return sorted(out, key=lambda s: s["first_at"])
 
 
+def _parse_workspace_uris(raw):
+    """解析 conversation_summaries.workspace_uris 的 file:// URI 列表；优先返回含 octopus-consultative 的路径"""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    try:
+        uris = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(uris, list):
+        return ""
+    paths = []
+    for u in uris:
+        if not isinstance(u, str) or not u.startswith("file://"):
+            continue
+        parsed = urllib.parse.urlparse(u)
+        if parsed.scheme != "file":
+            continue
+        path = urllib.parse.unquote(parsed.path or "")
+        if path:
+            paths.append(path)
+    for p in paths:
+        if "octopus-consultative" in p:
+            return p
+    return paths[0] if paths else ""
+
+
+def _query_agy_db(uri):
+    con = sqlite3.connect(uri, uri=True, timeout=2.0)
+    try:
+        return con.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries").fetchall()
+    finally:
+        con.close()
+
+
+def _load_agy_workspaces(root, errors):
+    """只读打开 conversation_summaries.db，返回 {conversation_id: cwd}；缺失静默返回空映射"""
+    db_path = root / "conversation_summaries.db"
+    try:
+        st = db_path.lstat()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        errors.append(f"无法读取 conversation_summaries.db：{e.strerror}")
+        return {}
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        errors.append("conversation_summaries.db 不是普通文件或为符号链接，已跳过")
+        return {}
+    quoted = urllib.parse.quote(os.path.abspath(str(db_path)), safe="/")
+    try:
+        try:
+            rows = _query_agy_db(f"file:{quoted}?mode=ro")
+        except sqlite3.OperationalError:
+            rows = _query_agy_db(f"file:{quoted}?mode=ro&immutable=1")
+    except sqlite3.Error as e:
+        errors.append(f"读取 conversation_summaries.db 失败：{e}")
+        return {}
+    out = {}
+    for cid, ws_raw in rows:
+        if isinstance(cid, str) and cid:
+            cwd = _parse_workspace_uris(ws_raw)
+            if cwd:
+                out[cid] = cwd
+    return out
+
+
+def _agy_transcript_path(conv_dir):
+    """定位单个 agy 会话的日志路径：优先 transcript.jsonl，缺失时回退 transcript_full.jsonl；不跟随符号链接"""
+    logs_dir = conv_dir / ".system_generated" / "logs"
+    for name in ("transcript.jsonl", "transcript_full.jsonl"):
+        tp = logs_dir / name
+        try:
+            st = tp.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None, None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None, None
+        return tp, st
+    return None, None
+
+
+def collect_agy(root, since, until, budget, errors, marker=""):
+    """汇总 Antigravity (agy) 会话在时间窗内的 PLANNER_RESPONSE token 用量"""
+    brain_dir = root / "brain"
+    try:
+        bst = brain_dir.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        errors.append(f"无法读取 brain 目录：{e.strerror}")
+        return []
+    if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode):
+        return []
+    candidates = []
+    try:
+        with os.scandir(brain_dir) as it:
+            for entry in it:
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError as e:
+                    errors.append(f"无法读取 {entry.name}：{e.strerror}")
+                    continue
+                tp, st = _agy_transcript_path(Path(entry.path))
+                if tp is not None and st.st_mtime >= since - MTIME_SLACK_SEC:
+                    candidates.append((st.st_mtime, entry.name, tp))
+    except OSError as e:
+        errors.append(f"无法遍历 brain 目录：{e.strerror}")
+        return []
+    if not candidates:
+        return []
+    workspaces = _load_agy_workspaces(root, errors)
+    out = []
+    for _, conv_id, tp in sorted(candidates):
+        if not budget.take(tp):
+            continue
+        try:
+            fh = open(tp, encoding="utf-8", errors="replace")
+        except OSError as e:
+            errors.append(f"无法打开 {tp.name}：{e.strerror}")
+            continue
+        seen_steps, buckets, before, after, marked = set(), {}, False, False, False
+        with fh:
+            for line in fh:
+                if marker and not marked and marker in line:
+                    marked = True
+                if '"input_tokens"' not in line and '"output_tokens"' not in line and '"cache_read_tokens"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict) or e.get("type") != "PLANNER_RESPONSE":
+                    continue
+                if not any(isinstance(e.get(k), int) and not isinstance(e.get(k), bool) for k in AGY_KEYS):
+                    continue
+                si = e.get("step_index")
+                if isinstance(si, int) and not isinstance(si, bool):
+                    if si in seen_steps:
+                        continue
+                    seen_steps.add(si)
+                ts = parse_ts(e.get("created_at"))
+                if ts is None:
+                    continue
+                if ts < since:
+                    before = True
+                    continue
+                if ts > until:
+                    after = True
+                    continue
+                model = (e.get("model") if isinstance(e.get("model"), str) and e.get("model") else "unknown")[:80]
+                effort = e.get("effort")[:20] if isinstance(e.get("effort"), str) and e.get("effort") else None
+                b = buckets.setdefault(model, {"model": model, "effort": effort, "first_at": ts, "last_at": ts,
+                                               "usage": {k: 0 for k in AGY_KEYS}})
+                b["first_at"], b["last_at"] = min(b["first_at"], ts), max(b["last_at"], ts)
+                if not b["effort"] and effort:
+                    b["effort"] = effort
+                for k in AGY_KEYS:
+                    b["usage"][k] += num(e.get(k))
+        cwd = workspaces.get(conv_id, "")[:300]
+        for b in buckets.values():
+            out.append({
+                "runnerType": "agy",
+                "session_id": conv_id[:80],
+                "cwd": cwd,
+                "model": b["model"],
+                "effort": b["effort"],
+                "first_at": iso(b["first_at"]),
+                "last_at": iso(b["last_at"]),
+                "usage": b["usage"],
+                "partial": before or after,
+                "marker_seen": marked,
+            })
+    return sorted(out, key=lambda s: s["first_at"])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--since", required=True)
@@ -241,6 +427,7 @@ def main(argv=None):
     ap.add_argument("--marker", default="")
     ap.add_argument("--claude-dir", default=str(Path.home() / ".claude" / "projects"))
     ap.add_argument("--codex-dir", default=str(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"))
+    ap.add_argument("--agy-dir", default=str(Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini" / "antigravity-cli")))
     ap.add_argument("--max-bytes", type=int, default=MAX_BYTES)
     args = ap.parse_args(argv)
     since, until = parse_ts(args.since), parse_ts(args.until)
@@ -250,10 +437,23 @@ def main(argv=None):
     budget = Budget(args.max_bytes, MAX_FILES)
     claude, duplicates = collect_claude(Path(args.claude_dir), since, until, budget, errors, args.marker)
     codex = collect_codex(Path(args.codex_dir), since, until, budget, errors, args.marker)
+    agy = collect_agy(Path(args.agy_dir), since, until, budget, errors, args.marker)
     if budget.exhausted:
         errors.append("会话记录超过单次采集上限，部分文件未读取")
-    json.dump({"version": VERSION, "since": iso(since), "until": iso(until), "claude": claude, "codex": codex,
-               "claude_duplicates": duplicates, "errors": errors[:50]}, sys.stdout, ensure_ascii=False)
+    sessions = (
+        [{"runnerType": "claude", **s} for s in claude]
+        + [{"runnerType": "codex", **s} for s in codex]
+        + agy
+    )
+    json.dump({
+        "version": VERSION,
+        "since": iso(since),
+        "until": iso(until),
+        "supported_runners": list(SUPPORTED_RUNNERS),
+        "sessions": sessions,
+        "claude_duplicates": duplicates,
+        "errors": errors[:50],
+    }, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
     return 0
 

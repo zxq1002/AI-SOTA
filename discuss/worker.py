@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.12.1"
+VERSION = "1.12.2"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -3351,6 +3351,7 @@ PRICE_TABLE = [
 ]
 CLAUDE_TOKEN_KEYS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h", "cache_write_unsplit")
 CODEX_TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")
+AGY_TOKEN_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
 SEAT_LABELS = {"primary-chair": "主主持", "verifier": "核验席", "skeptic": "质疑席", "secondary-chair": "第二主持", "advisor": "顾问席"}
 KIND_LABELS = {"host": "宿主会话", "seat": "席位", "discussion": "讨论目录内其他会话",
                "unbound": "未能证明属于本议题的席位会话（不计入）", "other": "同期其他会话（不计入）"}
@@ -3402,6 +3403,7 @@ def validate_collected(raw):
     codex = []
     agy = []
     opencode = []
+    known_runners = ("claude", "codex", "agy", "opencode")
     if ver == 2:
         for s in v.get("sessions", [])[:5000]:
             if not isinstance(s, dict):
@@ -3425,7 +3427,7 @@ def validate_collected(raw):
                 agy.append({"session_id": str(s.get("session_id") or "")[:80], "cwd": str(s.get("cwd") or "")[:300],
                             "model": str(s.get("model") or "")[:80] or None, "effort": str(s.get("effort") or "")[:20] or None,
                             "first_at": str(s.get("first_at") or "")[:30], "last_at": str(s.get("last_at") or "")[:30],
-                            "usage": {k: _nonneg_int(s["usage"].get(k)) for k in ("input_tokens", "output_tokens")},
+                            "usage": {k: _nonneg_int(s["usage"].get(k)) for k in AGY_TOKEN_KEYS},
                             "partial": s.get("partial") is True, "marker_seen": s.get("marker_seen") is True})
             elif r == "opencode" and isinstance(s.get("usage"), dict):
                 opencode.append({"session_id": str(s.get("session_id") or "")[:80], "cwd": str(s.get("cwd") or "")[:300],
@@ -3433,7 +3435,14 @@ def validate_collected(raw):
                                 "first_at": str(s.get("first_at") or "")[:30], "last_at": str(s.get("last_at") or "")[:30],
                                 "usage": {k: _nonneg_int(s["usage"].get(k)) for k in ("input_tokens", "output_tokens")},
                                 "partial": s.get("partial") is True, "marker_seen": s.get("marker_seen") is True})
+        if isinstance(v.get("supported_runners"), list):
+            supported_runners = list(dict.fromkeys(str(r) for r in v["supported_runners"][:10] if r in known_runners))
+        else:
+            seen_runners = {s.get("runnerType") for s in v.get("sessions", [])[:5000]
+                            if isinstance(s, dict) and s.get("runnerType") in known_runners}
+            supported_runners = [r for r in known_runners if r in ("claude", "codex") or r in seen_runners]
     else:
+        supported_runners = ["claude", "codex"]
         for x in v.get("claude", [])[:2000]:
             if not isinstance(x, dict) or not isinstance(x.get("models"), list):
                 continue
@@ -3453,7 +3462,9 @@ def validate_collected(raw):
                           "usage": {k: _nonneg_int(x["usage"].get(k)) for k in CODEX_TOKEN_KEYS}, "partial": x.get("partial") is True,
                           "marker_seen": x.get("marker_seen") is True})
     errors = [str(e)[:300] for e in v.get("errors", [])[:50]] if isinstance(v.get("errors"), list) else []
-    return {"claude": claude, "codex": codex, "agy": agy, "opencode": opencode, "claude_duplicates": _nonneg_int(v.get("claude_duplicates")), "errors": errors}
+    return {"claude": claude, "codex": codex, "agy": agy, "opencode": opencode,
+            "supported_runners": supported_runners,
+            "claude_duplicates": _nonneg_int(v.get("claude_duplicates")), "errors": errors}
 
 
 def configured_seats(config, defaults):
@@ -3703,10 +3714,12 @@ def seat_label(provider, model, seat_models):
 
 
 def call_total_tokens(provider, tokens):
-    """不重叠的 token 总量。Claude 的输入、输出、缓存读取与缓存写入分别计费、互不包含，直接相加；
+    """不重叠的 token 总量。Claude 与 Antigravity 的输入、输出、缓存读取分别计费、互不包含，直接相加；
     Codex 的 cached_input_tokens 是 input_tokens 的分项、reasoning_output_tokens 是 output_tokens 的分项
     （见 openai/codex 的 codex-rs/protocol/src/protocol.rs：non_cached_input = input - cached），只取输入加输出"""
-    if provider in ("codex", "agy", "opencode"):
+    if provider == "agy":
+        return sum(tokens.get(k, 0) for k in AGY_TOKEN_KEYS)
+    if provider in ("codex", "opencode"):
         return tokens.get("input_tokens", 0) + tokens.get("output_tokens", 0)
     return sum(tokens.get(k, 0) for k in CLAUDE_TOKEN_KEYS)
 
@@ -6454,10 +6467,10 @@ class Worker:
             warnings = list(collected["errors"])
             missing_runners = []
             involved_runners = {provider for (provider, model) in seat_models.keys()}
-            if "agy" in involved_runners and not collected.get("agy"):
-                missing_runners.append("agy")
-            if "opencode" in involved_runners and not collected.get("opencode"):
-                missing_runners.append("opencode")
+            supported_runners = set(collected.get("supported_runners") or ("claude", "codex"))
+            for runner in ("agy", "opencode"):
+                if runner in involved_runners and runner not in supported_runners and not collected.get(runner):
+                    missing_runners.append(runner)
             if missing_runners:
                 warnings.append(f"席位包含 {'、'.join(missing_runners)}，但底层采集器尚未提供对应 Runner 会话记录，用量统计不完整")
                 record["incomplete_attribution"] = True
