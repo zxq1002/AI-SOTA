@@ -172,23 +172,24 @@ test('简报 HTTP 状态查询只接受固定令牌，两类 OAuth 访问令牌�
     scopes: ['briefings:submit', 'briefings:read-own'], transports: ['http'],
   }, 'admin');
   const identity = s.app.briefings.authenticate(fixed.token, 'http');
+  const briefDate = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
   s.app.briefings.submit({
-    feed_id: s.feed.id, brief_date: '2026-11-23', title: '状态测试',
-    generated_at: '2026-11-23T09:00:00+08:00', markdown: '这是一段完整的公开科技资讯内容。',
+    feed_id: s.feed.id, brief_date: briefDate, title: '状态测试',
+    generated_at: new Date().toISOString(), markdown: '这是一段完整的公开科技资讯内容。',
   }, identity, { transport: 'http' });
   const headers = { host: 'reports.test', 'x-forwarded-proto': 'https' };
-  const status = await s.app.inject({ url: `/briefings-api/v1/briefings/${s.feed.id}/2026-11-23/status`, headers: { ...headers, authorization: `Bearer ${fixed.token}` } });
+  const status = await s.app.inject({ url: `/briefings-api/v1/briefings/${s.feed.id}/${briefDate}/status`, headers: { ...headers, authorization: `Bearer ${fixed.token}` } });
   assert.equal(status.statusCode, 200, status.body);
   assert.equal(status.json().feed_id, s.feed.id);
 
   const client = s.register(s.app.reportOAuth);
   const reportTokens = s.exchangeReport(client, s.authorizeReport(client));
-  const reportDenied = await s.app.inject({ url: `/briefings-api/v1/briefings/${s.feed.id}/2026-11-23/status`, headers: { ...headers, authorization: `Bearer ${reportTokens.access_token}` } });
+  const reportDenied = await s.app.inject({ url: `/briefings-api/v1/briefings/${s.feed.id}/${briefDate}/status`, headers: { ...headers, authorization: `Bearer ${reportTokens.access_token}` } });
   assert.equal(reportDenied.statusCode, 401, reportDenied.body);
 
   const briefClient = s.register(s.app.briefingOAuth);
   const briefTokens = s.exchangeBriefing(briefClient, s.authorizeBriefing(briefClient));
-  const briefDenied = await s.app.inject({ url: `/briefings-api/v1/briefings/${s.feed.id}/2026-11-23/status`, headers: { ...headers, authorization: `Bearer ${briefTokens.access_token}` } });
+  const briefDenied = await s.app.inject({ url: `/briefings-api/v1/briefings/${s.feed.id}/${briefDate}/status`, headers: { ...headers, authorization: `Bearer ${briefTokens.access_token}` } });
   assert.equal(briefDenied.statusCode, 401, briefDenied.body);
 });
 
