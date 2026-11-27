@@ -421,6 +421,10 @@ test('tri-agent-dev.yml：prepare 输出复审下限并完整传到 archive', ()
   assert.match(workflow, /--review-min-run-attempt "\$\{REVIEW_MIN_RUN_ATTEMPT:-\}"/);
   assert.match(workflow, /REVIEW_MIN_RUN_ID: \$\{\{ needs\.prepare\.outputs\.review_min_run_id \}\}/);
   assert.match(workflow, /REVIEW_MIN_RUN_ATTEMPT: \$\{\{ needs\.prepare\.outputs\.review_min_run_attempt \}\}/);
+
+  const archiveJob = workflow.slice(workflow.indexOf('\n  archive:'), workflow.indexOf('\n  revise:'));
+  assert.equal((archiveJob.match(/actions\/upload-artifact@/g) || []).length, 4);
+  assert.equal((archiveJob.match(/overwrite: true/g) || []).length, 4);
 });
 
 test('GitHubApi.findReceipt：较新回执过期时不回退旧批准', async () => {
@@ -476,7 +480,7 @@ test('validateChangedPaths：方案阶段只允许 docs/plans/issue-<N>-*.md', (
 
 test('validateChangedPaths：代码阶段拒绝控制面与敏感路径', () => {
   assert.deepEqual(validateChangedPaths('code', ['src/app.js', 'test/a.test.js', 'docs/usage.md']), []);
-  for (const file of ['.github/workflows/deploy.yml', '.github/tri-agent.json', 'scripts/ci/tri-agent-lib.mjs', 'deploy/deploy.env', 'data/site.db']) {
+  for (const file of ['.github/workflows/deploy.yml', '.github/tri-agent.json', 'scripts/ci/tri-agent-lib.mjs', 'deploy/deploy.env', 'data/site.db', '.tri-agent/prompt.md', '.tri-agent-artifacts/context.json']) {
     assert.ok(validateChangedPaths('code', [file]).length > 0, `${file} 应被拒绝`);
   }
 });
@@ -1224,6 +1228,80 @@ test('prepare(full_review)：主窗口后持续 503 时不删回执并报告确�
     /未被门禁入口受理.*查询门禁受理状态失败/,
   );
   assert.equal(fixture.deletedArtifacts.length, 0);
+});
+
+test('prepare(draft_design)：断点续做按复审下限过滤回执并快速拒绝 Builder 不一致', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-resume-'));
+  const saved = {
+    GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
+    GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+  };
+  const branch = 'design/issue-88-plan';
+  const receiptCalls = [];
+  const existingPr = pr({
+    body: managedBody({
+      phase: 'design', branch, builder: 'codex', plan_path: 'docs/plans/issue-88-plan.md',
+      review_min_run_id: 600, review_min_run_attempt: 2,
+    }),
+    head: { ref: branch, sha: SHA },
+  });
+  const api = {
+    async getIssue() { return { number: 88, title: '示例需求', state: 'open', body: '内容' }; },
+    async findOpenPullByHead() { return existingPr; },
+    async findReceipt(args) {
+      receiptCalls.push(args);
+      return { ok: true, receipt: { blocking: [{ detail: '需要修复' }] } };
+    },
+  };
+  try {
+    mkdirSync(join(dir, '.github'), { recursive: true });
+    writeFileSync(join(dir, '.github', 'tri-agent.json'), JSON.stringify({
+      agents: ['codex', 'antigravity', 'opencode'],
+      defaults: { design_builder: 'codex', code_builder: 'codex' },
+      max_auto_revisions: 1,
+    }));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '1.45.0' }));
+    writeFileSync(join(dir, 'CHANGELOG.md'), '| v1.45.0 | 2026-11-26 | 初始 |\n');
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+    writeFileSync(join(dir, 'seed.txt'), 'seed\n');
+    execFileSync('git', ['add', '.'], { cwd: dir });
+    execFileSync('git', ['commit', '-qm', 'init'], { cwd: dir });
+    process.env.GITHUB_REPOSITORY = 'o/r';
+    process.env.GITHUB_WORKSPACE = dir;
+    delete process.env.GITHUB_OUTPUT;
+
+    const baseArgs = {
+      action: 'draft_design',
+      issue: '88',
+      'context-out': join(dir, '.tri-agent', 'context.json'),
+      'existing-dir': join(dir, '.tri-agent', 'existing'),
+    };
+    await prepare({ ...baseArgs, builder: 'codex' }, { api });
+    assert.equal(receiptCalls.length, 2);
+    for (const call of receiptCalls) {
+      assert.equal(call.minRunId, 600);
+      assert.equal(call.minRunAttempt, 2);
+    }
+    const revision = JSON.parse(readFileSync(join(dir, '.tri-agent', 'revision-request.json'), 'utf8'));
+    assert.equal(revision.blocking.length, 2);
+    assert.equal(revision.builder, 'codex');
+
+    const before = receiptCalls.length;
+    await assert.rejects(
+      () => prepare({ ...baseArgs, builder: 'opencode' }, { api }),
+      /Builder 为 codex，与本次 opencode 不一致/,
+    );
+    assert.equal(receiptCalls.length, before);
+  } finally {
+    for (const [key, val] of Object.entries(saved)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('beginFullReview：确认 POST 201 已返回时不因回读 503 撤销受理', async () => {

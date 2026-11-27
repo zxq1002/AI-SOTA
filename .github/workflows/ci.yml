@@ -4,7 +4,7 @@
 #   cross-repo-checkout（仅持只读跨仓私钥，检出并打包锁定版本，不执行 PR 代码）→
 #   cross-repo-test（无跨仓私钥，运行跨仓兼容测试）→
 #   report-status（干净 VM，仅持 statuses:write，写入 Commit Status `ci`）。
-# Job 名使用 run-* 前缀，避免与 Commit Status 上下文重名。
+# Job 名使用 detect/test/cross-repo-checkout/cross-repo-test/report-status，均与 Commit Status 上下文 `ci` 不重名。
 name: ci
 
 on:

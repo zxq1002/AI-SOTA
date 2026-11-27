@@ -116,7 +116,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 5. 写 Commit Status 前重新读取 PR 当前 `head.sha`，不一致则跳过，避免竞态覆盖新提交；
 6. 所有未知异常按阻塞处理，绝不静默放行。
 
-固定上下文名为 **`ci`** 与 **`tri-agent-gate`**；工作流 Job 名分别为 `run-ci`、`evaluate-gate`，避免与 Commit Status 重名。
+固定上下文名为 **`ci`** 与 **`tri-agent-gate`**；`ci` 工作流 Job 名为 `detect`/`test`/`cross-repo-checkout`/`cross-repo-test`/`report-status`，`tri-agent-gate` 工作流 Job 名为 `evaluate-gate`，均与 Commit Status 上下文不重名。
 
 接力时机：`ci` 在发布或修订推送后立即显式触发；`tri-agent-gate` 由可信 `archive` Job 在权威回执归档完成后再触发，避免「尚未收到回执的早期运行」与「回执齐全后的最终状态」互相覆盖。人工直接向纳管分支推送时，`pull_request` 事件仍会触发门禁并按 Fail-Closed 阻塞，直到运行 `review_pr` 补齐回执。
 
@@ -145,7 +145,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 ## 6. CI 自动测试
 
-`.github/workflows/ci.yml` 同时支持 `pull_request` 与 `workflow_dispatch`，Job 名 `run-ci`：
+`.github/workflows/ci.yml` 同时支持 `pull_request` 与 `workflow_dispatch`，Job 按信任边界拆分为 `detect`/`test`/`cross-repo-checkout`/`cross-repo-test`/`report-status`：
 
 | 检查项 | 触发范围 | 内容 |
 |---|---|---|
@@ -178,7 +178,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 - `run-agent.sh` 启动任何 CLI 前强制 `unset`：`OPENAI_API_KEY`、`OPENAI_API_BASE`、`OPENAI_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_APPLICATION_CREDENTIALS`、`OPENROUTER_API_KEY`、`GITHUB_TOKEN`、`GH_TOKEN`；
 - Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
 - Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
-- Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
+- Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`.tri-agent/`、`.tri-agent-artifacts/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
 - OpenCode 只允许 `opencode-go/` 前缀的 Go 订阅模型，防止按量回退；
 - `ci.yml` 按信任边界拆分 Job：`npm ci`/`npm test` 不暴露 GitHub Token；跨仓私钥只出现在不执行 PR 代码的 `cross-repo-checkout` Job；写 `ci` 状态的 `report-status` Job 不检出或执行 PR 代码；
 - Runner 用户不应持有生产 SSH 私钥或带写权限的长期 PAT。
@@ -215,7 +215,7 @@ test/
 常用本地校验：
 
 ```bash
-node --test test/tri-agent-gate.test.js test/verify-deploy-issues.test.js
+node --test test/tri-agent-gate.test.js test/verify-deploy-issues.test.js test/run-agent.test.js
 node scripts/ci/check-tri-agent-gate.mjs --pr 456 --sha <40位SHA> --no-post
 node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 ```

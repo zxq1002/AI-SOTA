@@ -49,7 +49,7 @@ permissions:
   statuses: read
 
 concurrency:
-  # 按 PR/Issue 分组；模型执行 Job 另有 tri-agent-agent 全局串行，避免不同任务互相挤掉 pending。
+  # 按 PR/Issue 分组；模型执行 Job 按 github.run_id 分组，跨运行由单实例自托管 Runner 串行，避免不同任务互相挤掉 pending。
   group: tri-agent-dev-${{ inputs.pr_number || inputs.issue_number || github.run_id }}
   cancel-in-progress: false
 
@@ -513,6 +513,7 @@ jobs:
           path: .tri-agent/receipts/codex/receipt.json
           if-no-files-found: error
           include-hidden-files: true
+          overwrite: true
           retention-days: 90
 
       - name: 归档 antigravity 权威回执
@@ -523,6 +524,7 @@ jobs:
           path: .tri-agent/receipts/antigravity/receipt.json
           if-no-files-found: error
           include-hidden-files: true
+          overwrite: true
           retention-days: 90
 
       - name: 归档 opencode 权威回执
@@ -533,6 +535,7 @@ jobs:
           path: .tri-agent/receipts/opencode/receipt.json
           if-no-files-found: error
           include-hidden-files: true
+          overwrite: true
           retention-days: 90
 
       - name: 归档自动修订请求
@@ -543,6 +546,7 @@ jobs:
           path: .tri-agent/revision-request.json
           if-no-files-found: error
           include-hidden-files: true
+          overwrite: true
           retention-days: 30
 
       - name: 发布双审汇总评论

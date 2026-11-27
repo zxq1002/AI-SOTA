@@ -57,6 +57,8 @@ const FORBIDDEN_CODE_PATHS = [
   '.sensitive-words',
   '.git/',
   '.githooks/',
+  '.tri-agent/',
+  '.tri-agent-artifacts/',
   'node_modules/',
   'public/vendor/',
   'dist/',
@@ -522,6 +524,10 @@ export async function prepare(args, options = {}) {
       const classification = classifyManagement(existingPr);
       if (classification.managed && !classification.error
           && classification.issue_number === issueNumber && classification.phase === phase) {
+        // 续做必须沿用原 Builder，避免跑完自托管 build 后才在 publish 阶段失败。
+        if (classification.builder !== builder) {
+          throw new Error(`已有纳管 PR #${existingPr.number} 的 Builder 为 ${classification.builder}，与本次 ${builder} 不一致；请使用原 Builder 续做`);
+        }
         const blocking = [];
         for (const reviewer of legalReviewers(builder)) {
           const found = await api.findReceipt({
@@ -531,6 +537,8 @@ export async function prepare(args, options = {}) {
             builder,
             reviewer,
             issueNumber,
+            minRunId: classification.review_min_run_id,
+            minRunAttempt: classification.review_min_run_attempt,
           });
           if (found.ok) blocking.push(...found.receipt.blocking.map((item) => ({ reviewer, ...item })));
         }
