@@ -24,10 +24,14 @@ import {
   businessDate,
   classifyManagement,
   extractJsonObject,
+  formatPendingDescription,
+  formatReviewEpoch,
+  isExpectedPendingStatus,
   legalReviewers,
   normalizeAgent,
   parseArgs,
   parsePipelineBranch,
+  postStatusIfCurrent,
   readJson,
   renderManagedMarker,
   runGit,
@@ -115,7 +119,7 @@ function findChangedPlanFile(files, issueNumber) {
   return matched.length === 1 ? matched[0] : null;
 }
 
-function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath, reviewMinRunId }) {
+function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath, reviewMinRunId, reviewMinRunAttempt }) {
   return {
     schema: 1,
     pr_number: prNumber,
@@ -125,6 +129,7 @@ function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath, re
     branch,
     plan_path: planPath || null,
     review_min_run_id: Number.isInteger(reviewMinRunId) ? reviewMinRunId : undefined,
+    review_min_run_attempt: Number.isInteger(reviewMinRunAttempt) ? reviewMinRunAttempt : undefined,
   };
 }
 
@@ -229,19 +234,47 @@ function checkPatchFile(patchFile) {
   if (size > MAX_PATCH_BYTES) throw new Error(`补丁过大（${size} 字节）`);
 }
 
-async function prepare(args) {
+async function postFullReviewFailure({ api, prNumber, sha, reviewEpoch, runUrl, description }) {
+  try {
+    const result = await postStatusIfCurrent({
+      api,
+      prNumber,
+      sha,
+      state: 'failure',
+      context: GATE_CONTEXT,
+      description: truncate(description, 140),
+      targetUrl: runUrl,
+      expectedReviewEpoch: reviewEpoch,
+    });
+    if (!result.posted) console.error(`ℹ️ 跳过全量复审失败状态写回：${result.reason}`);
+    return result;
+  } catch (error) {
+    console.error(`⚠️ 全量复审失败状态写回异常：${error.message}`);
+    return { posted: false, reason: error.message };
+  }
+}
+
+export async function prepare(args, options = {}) {
   const config = loadConfig();
   const action = args.action;
   if (!['draft_design', 'implement_code', 'review_pr'].includes(action)) {
     throw new Error(`action 无效：${action}`);
   }
-  const api = new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
+  const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
+  const rawPollAttempts = options.pollAttempts ?? Number(process.env.TRI_AGENT_PENDING_POLL_ATTEMPTS || 20);
+  const rawPollInterval = options.pollIntervalMs ?? Number(process.env.TRI_AGENT_PENDING_POLL_MS || 3000);
+  const pollAttempts = Number.isInteger(rawPollAttempts) && rawPollAttempts > 0 ? rawPollAttempts : 20;
+  const pollIntervalMs = Number.isFinite(rawPollInterval) && rawPollInterval >= 0 ? rawPollInterval : 3000;
+  const sleep = options.sleep || ((ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms)));
+  const runId = Number(process.env.GITHUB_RUN_ID || 0);
+  const runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
   const context = {
     schema: 1,
     action,
     repo: process.env.GITHUB_REPOSITORY,
-    run_id: Number(process.env.GITHUB_RUN_ID || 0),
-    run_url: `${process.env.GITHUB_SERVER_URL || 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID || 0}`,
+    run_id: runId,
+    run_attempt: runAttempt,
+    run_url: `${process.env.GITHUB_SERVER_URL || 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${runId}`,
     project_version: projectVersion(),
     changelog_date: latestChangelogDate(),
     today: businessDate(),
@@ -263,47 +296,132 @@ async function prepare(args) {
     const fullReview = String(args['full-review'] || '') === 'true';
     const toRun = [];
     if (fullReview) {
-      // 先把本轮最小 run_id 写入纳管标记，后续门禁只采信不早于该运行的迟到/旧回执。
-      const marker = { ...classification.marker, review_min_run_id: context.run_id };
+      if (!Number.isInteger(context.run_id) || context.run_id <= 0) {
+        throw new Error('full_review 缺少有效的 GITHUB_RUN_ID');
+      }
+      if (!Number.isInteger(context.run_attempt) || context.run_attempt <= 0) {
+        throw new Error('full_review 缺少有效的 GITHUB_RUN_ATTEMPT');
+      }
+      const reviewEpoch = formatReviewEpoch(context.run_id, context.run_attempt);
+      // 先把本轮 `<run_id>.<run_attempt>` 写入纳管标记，使更早运行/更早尝试的回执与门禁写回立即失效。
+      const marker = {
+        ...classification.marker,
+        review_min_run_id: context.run_id,
+        review_min_run_attempt: context.run_attempt,
+      };
       const rest = stripMarker(pr.body);
       await api.updatePull(pr.number, {
         body: rest ? `${renderManagedMarker(marker)}\n\n${rest}\n` : `${renderManagedMarker(marker)}\n`,
       });
-      // 通过 tri-agent-gate 工作流在 PR 级串行组内写 pending；确认本轮 pending 已在目标 SHA 生效后才继续。
-      await api.dispatchWorkflow('tri-agent-gate.yml', 'main', {
-        pr_number: String(pr.number),
-        head_sha: pr.head.sha,
-        mode: 'pending',
-        review_epoch: String(context.run_id),
-      });
-      const pendingNeedle = `#${context.run_id}`;
+      // 1) 在可信入口接受全量复审后同步写入 pending，立即清除目标 SHA 上的旧 success。
+      let syncPosted;
+      try {
+        syncPosted = await postStatusIfCurrent({
+          api,
+          prNumber: pr.number,
+          sha: pr.head.sha,
+          state: 'pending',
+          context: GATE_CONTEXT,
+          description: formatPendingDescription(reviewEpoch, { stage: 'prepare' }),
+          targetUrl: context.run_url,
+          expectedReviewEpoch: reviewEpoch,
+        });
+      } catch (error) {
+        await postFullReviewFailure({
+          api,
+          prNumber: pr.number,
+          sha: pr.head.sha,
+          reviewEpoch,
+          runUrl: context.run_url,
+          description: `全量复审写入启动 pending 失败 #${reviewEpoch}，旧批准已作废`,
+        });
+        throw new Error(`全量复审同步写入 pending 失败：${error.message}`);
+      }
+      if (!syncPosted.posted) {
+        throw new Error(`全量复审占位已中止（${reviewEpoch}）：${syncPosted.reason}`);
+      }
+
+      // 2) 通过 tri-agent-gate 工作流在 PR 级串行组内写入正式占位；
+      //    按组合状态接口确认目标 SHA 的最新生效状态确认为本次 `<run_id>.<run_attempt>` 的 pending 后才继续。
+      try {
+        await api.dispatchWorkflow('tri-agent-gate.yml', 'main', {
+          pr_number: String(pr.number),
+          head_sha: pr.head.sha,
+          mode: 'pending',
+          review_epoch: reviewEpoch,
+        });
+      } catch (error) {
+        await postFullReviewFailure({
+          api,
+          prNumber: pr.number,
+          sha: pr.head.sha,
+          reviewEpoch,
+          runUrl: context.run_url,
+          description: `全量复审派发占位失败 #${reviewEpoch}，旧批准已作废`,
+        });
+        throw new Error(`全量复审派发 tri-agent-gate 失败：${error.message}`);
+      }
+
       let pendingReady = false;
-      for (let attempt = 0; attempt < 20; attempt++) {
-        const statuses = await api.listCommitStatuses(pr.head.sha);
-        if (statuses.some((row) => row.context === GATE_CONTEXT
-            && row.state === 'pending'
-            && String(row.description || '').includes(pendingNeedle))) {
-          pendingReady = true;
-          break;
+      try {
+        for (let attempt = 0; attempt < pollAttempts; attempt++) {
+          const latest = await api.getLatestCommitStatus(pr.head.sha, GATE_CONTEXT);
+          if (isExpectedPendingStatus(latest, reviewEpoch)) {
+            pendingReady = true;
+            break;
+          }
+          if (attempt + 1 < pollAttempts && pollIntervalMs > 0) {
+            await sleep(pollIntervalMs);
+          }
         }
-        await new Promise((resolve) => setTimeout(resolve, 3000));
+      } catch (error) {
+        await postFullReviewFailure({
+          api,
+          prNumber: pr.number,
+          sha: pr.head.sha,
+          reviewEpoch,
+          runUrl: context.run_url,
+          description: `全量复审确认 pending 失败 #${reviewEpoch}，旧批准已作废`,
+        });
+        throw new Error(`全量复审查询 tri-agent-gate 最新状态失败：${error.message}`);
       }
       if (!pendingReady) {
-        // 占位未生效时至少写入 failure，避免旧 success 继续放行；随后停止启动。
-        await api.postStatus(pr.head.sha, {
-          state: 'failure',
-          context: GATE_CONTEXT,
-          description: '全量复审 pending 未生效，旧批准已作废',
-          target_url: context.run_url,
+        await postFullReviewFailure({
+          api,
+          prNumber: pr.number,
+          sha: pr.head.sha,
+          reviewEpoch,
+          runUrl: context.run_url,
+          description: `全量复审 pending 未生效 #${reviewEpoch}，旧批准已作废`,
         });
-        throw new Error(`全量复审 pending 未在 ${pr.head.sha.slice(0, 7)} 生效（可能延迟、失败或被并发组替换），已停止启动`);
+        throw new Error(`全量复审 pending 未在 ${pr.head.sha.slice(0, 7)}（${reviewEpoch}）成为最新生效状态，已停止启动`);
       }
-      for (const reviewer of reviewers) {
-        const artifacts = await api.listArtifacts(artifactName(pr.number, pr.head.sha, reviewer));
-        for (const artifact of artifacts) await api.deleteArtifact(artifact.id);
+
+      try {
+        for (const reviewer of reviewers) {
+          const artifacts = await api.listArtifacts(artifactName(pr.number, pr.head.sha, reviewer));
+          for (const artifact of artifacts) {
+            try {
+              await api.deleteArtifact(artifact.id);
+            } catch (error) {
+              if (error?.status !== 404) throw error;
+            }
+          }
+        }
+      } catch (error) {
+        await postFullReviewFailure({
+          api,
+          prNumber: pr.number,
+          sha: pr.head.sha,
+          reviewEpoch,
+          runUrl: context.run_url,
+          description: `全量复审清理旧回执失败 #${reviewEpoch}，已停止启动`,
+        });
+        throw new Error(`全量复审清理历史回执失败：${error.message}`);
       }
+      context.review_epoch = reviewEpoch;
       toRun.push(...reviewers);
-      console.log(`ℹ️ 全量复审：已作废 PR #${pr.number} 在 ${pr.head.sha.slice(0, 7)} 上的历史回执`);
+      console.log(`ℹ️ 全量复审（${reviewEpoch}）：已确认门禁 pending 生效并作废 PR #${pr.number} 在 ${pr.head.sha.slice(0, 7)} 上的历史回执`);
     } else {
       for (const reviewer of reviewers) {
         const found = await api.findReceipt({
@@ -314,6 +432,7 @@ async function prepare(args) {
           reviewer,
           issueNumber: classification.issue_number,
           minRunId: classification.review_min_run_id,
+          minRunAttempt: classification.review_min_run_attempt,
         });
         if (found.ok && found.receipt.verdict === 'APPROVE' && found.receipt.blocking.length === 0) {
           writeFileSync(join(existingDir, `${reviewer}.json`), `${JSON.stringify(found.receipt, null, 2)}\n`);
@@ -580,6 +699,7 @@ async function publish(args) {
       branch,
       planPath,
       reviewMinRunId: classification.marker?.review_min_run_id,
+      reviewMinRunAttempt: classification.marker?.review_min_run_attempt,
     });
     const rest = stripMarker(pr.body);
     const mergedBody = rest
@@ -662,6 +782,7 @@ export function archive(args) {
   const existingDir = args['existing-dir'] || join(WORKSPACE(), '.tri-agent/existing');
   const outDir = ensureDir(args['out-dir'] || join(WORKSPACE(), '.tri-agent/receipts'));
   const runId = Number(process.env.GITHUB_RUN_ID || 0);
+  const runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
   const revisionsUsed = Number(args['revisions-used'] || 0);
   const reviewers = legalReviewers(builder);
   const records = {};
@@ -677,7 +798,7 @@ export function archive(args) {
       const parsed = parseReceiptFile(rawFile);
       if (!parsed) errors.push(`${reviewer}：本轮原始回执不是有效 JSON`);
       else {
-        const withRun = { ...parsed, run_id: runId };
+        const withRun = { ...parsed, run_id: runId, run_attempt: runAttempt };
         const checked = validateReceipt(withRun, expected);
         if (checked.ok) {
           receipt = checked.receipt;
@@ -691,9 +812,9 @@ export function archive(args) {
       const parsed = parseReceiptFile(existingFile);
       const checked = parsed ? validateReceipt(parsed, expected) : { ok: false, errors: ['已有回执不是有效 JSON'] };
       if (checked.ok) {
-        // 既有回执由本次可信 archive 重新认证并刷新保留期；run_id 绑定当前归档运行，
+        // 既有回执由本次可信 archive 重新认证并刷新保留期；run_id/run_attempt 绑定当前归档运行，
         // 保证门禁读取该 Artifact 时 run_id 与来源 workflow_run 一致。
-        const refreshed = validateReceipt({ ...checked.receipt, run_id: runId }, expected);
+        const refreshed = validateReceipt({ ...checked.receipt, run_id: runId, run_attempt: runAttempt }, expected);
         if (refreshed.ok) {
           receipt = refreshed.receipt;
           source = '既有';

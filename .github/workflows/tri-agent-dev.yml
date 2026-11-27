@@ -381,7 +381,8 @@ jobs:
                   --sha "$SHA" \
                   --builder "$BUILDER" \
                   --reviewer "$REVIEWER" \
-                  --run-id "$GITHUB_RUN_ID"
+                  --run-id "$GITHUB_RUN_ID" \
+                  --run-attempt "${GITHUB_RUN_ATTEMPT:-1}"
                 rc=$?
                 set -e
                 [ "$rc" -eq 0 ] || echo "Reviewer ${REVIEWER} 回执校验失败"

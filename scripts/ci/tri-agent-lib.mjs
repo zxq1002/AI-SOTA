@@ -93,6 +93,13 @@ export function parseManagedMarker(body) {
       && (!Number.isInteger(marker.review_min_run_id) || marker.review_min_run_id < 0)) {
     errors.push('review_min_run_id 无效');
   }
+  if (marker.review_min_run_attempt !== undefined) {
+    if (!Number.isInteger(marker.review_min_run_attempt) || marker.review_min_run_attempt <= 0) {
+      errors.push('review_min_run_attempt 无效');
+    } else if (!Number.isInteger(marker.review_min_run_id) || marker.review_min_run_id <= 0) {
+      errors.push('review_min_run_attempt 缺少有效的 review_min_run_id');
+    }
+  }
   if (errors.length) return { present: true, marker: null, error: `纳管标记无效：${errors.join('；')}` };
   return { present: true, marker, error: null };
 }
@@ -108,7 +115,67 @@ export function renderManagedMarker(marker) {
     plan_path: marker.plan_path || null,
   };
   if (Number.isInteger(marker.review_min_run_id)) ordered.review_min_run_id = marker.review_min_run_id;
+  if (Number.isInteger(marker.review_min_run_attempt)) ordered.review_min_run_attempt = marker.review_min_run_attempt;
   return `<!-- tri-agent-managed\n${JSON.stringify(ordered, null, 2)}\n-->`;
+}
+
+/** 生成统一的复审轮次标识 `<run_id>.<run_attempt>`；无有效 run_id 时返回 null。 */
+export function formatReviewEpoch(runId, runAttempt = 1) {
+  if (!Number.isInteger(runId) || runId <= 0) return null;
+  const attempt = Number.isInteger(runAttempt) && runAttempt > 0 ? runAttempt : 1;
+  return `${runId}.${attempt}`;
+}
+
+/** 归一化复审轮次；避免直接转数字把 `500.10` 折叠成 `500.1`。 */
+export function normalizeReviewEpoch(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value < 0) throw new Error(`复审轮次无效：${value}`);
+    return value === 0 ? null : `${value}.1`;
+  }
+  if (typeof value === 'object') {
+    const rawId = value.run_id ?? value.runId;
+    const rawAttempt = value.run_attempt ?? value.runAttempt ?? 1;
+    if (rawId === undefined || rawId === null || rawId === 0) return null;
+    if (!Number.isInteger(rawId) || rawId < 0 || !Number.isInteger(rawAttempt) || rawAttempt <= 0) {
+      throw new Error(`复审轮次无效：${JSON.stringify(value)}`);
+    }
+    return `${rawId}.${rawAttempt}`;
+  }
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return null;
+    if (/^\d+$/.test(text)) {
+      const runId = Number(text);
+      if (!Number.isSafeInteger(runId) || runId < 0) throw new Error(`复审轮次无效：${value}`);
+      return runId === 0 ? null : `${runId}.1`;
+    }
+    const pair = /^(\d+)\.(\d+)$/.exec(text);
+    if (pair) {
+      const runId = Number(pair[1]);
+      const attempt = Number(pair[2]);
+      if (!Number.isSafeInteger(runId) || runId <= 0 || !Number.isSafeInteger(attempt) || attempt <= 0) {
+        throw new Error(`复审轮次无效：${value}`);
+      }
+      return `${runId}.${attempt}`;
+    }
+  }
+  throw new Error(`复审轮次无效：${value}`);
+}
+
+export function formatPendingDescription(reviewEpoch, { stage = 'gate' } = {}) {
+  const normalized = normalizeReviewEpoch(reviewEpoch);
+  if (!normalized) throw new Error(`全量复审轮次无效：${reviewEpoch}`);
+  return stage === 'prepare'
+    ? `全量复审启动 pending #${normalized}`
+    : `全量复审 pending #${normalized}`;
+}
+
+export function isExpectedPendingStatus(statusRow, expectedEpoch, { stage = 'gate' } = {}) {
+  if (!statusRow || typeof statusRow !== 'object') return false;
+  if (statusRow.context !== GATE_CONTEXT || statusRow.state !== 'pending') return false;
+  return String(statusRow.description || '').trim() === formatPendingDescription(expectedEpoch, { stage });
 }
 
 /**
@@ -130,6 +197,8 @@ export function classifyManagement(pr) {
     builder: null,
     plan_path: null,
     review_min_run_id: null,
+    review_min_run_attempt: null,
+    review_epoch: null,
     marker: null,
     error: null,
     branch_rule: branchInfo,
@@ -152,6 +221,13 @@ export function classifyManagement(pr) {
         error: `纳管标记阶段/议题（${marker.phase} #${marker.issue_number}）与分支规约（${branchInfo.phase} #${branchInfo.issue_number}）不一致`,
       };
     }
+    const reviewMinRunId = Number.isInteger(marker.review_min_run_id) ? marker.review_min_run_id : null;
+    const reviewMinRunAttempt = reviewMinRunId !== null && reviewMinRunId > 0
+      ? (Number.isInteger(marker.review_min_run_attempt) ? marker.review_min_run_attempt : 1)
+      : null;
+    const reviewEpoch = reviewMinRunId !== null && reviewMinRunId > 0
+      ? formatReviewEpoch(reviewMinRunId, reviewMinRunAttempt)
+      : null;
     return {
       ...base,
       managed: true,
@@ -159,7 +235,9 @@ export function classifyManagement(pr) {
       issue_number: marker.issue_number,
       builder: marker.builder,
       plan_path: marker.plan_path || null,
-      review_min_run_id: Number.isInteger(marker.review_min_run_id) ? marker.review_min_run_id : null,
+      review_min_run_id: reviewMinRunId,
+      review_min_run_attempt: reviewMinRunAttempt,
+      review_epoch: reviewEpoch,
       marker,
     };
   }
@@ -260,6 +338,9 @@ export function validateReceipt(raw, expected = {}, { requireRunId = true } = {}
   if (!Array.isArray(raw.blocking)) errors.push('blocking 必须是数组');
   if (!Array.isArray(raw.suggestions)) errors.push('suggestions 必须是数组');
   if (requireRunId && (!Number.isInteger(raw.run_id) || raw.run_id <= 0)) errors.push('run_id 无效');
+  if (raw.run_attempt !== undefined && (!Number.isInteger(raw.run_attempt) || raw.run_attempt <= 0)) {
+    errors.push('run_attempt 无效');
+  }
 
   const checks = [
     ['pr_number', expected.pr_number],
@@ -286,6 +367,7 @@ export function validateReceipt(raw, expected = {}, { requireRunId = true } = {}
   }
   if (errors.length) return { ok: false, errors, receipt: null };
 
+  const normalizedAttempt = Number.isInteger(raw.run_attempt) ? raw.run_attempt : undefined;
   return {
     ok: true,
     errors: [],
@@ -301,6 +383,7 @@ export function validateReceipt(raw, expected = {}, { requireRunId = true } = {}
       blocking: normalizeItems(raw.blocking),
       suggestions: normalizeItems(raw.suggestions),
       run_id: requireRunId ? raw.run_id : (Number.isInteger(raw.run_id) ? raw.run_id : undefined),
+      ...(normalizedAttempt ? { run_attempt: normalizedAttempt } : {}),
     },
   };
 }
@@ -384,7 +467,7 @@ export class GitHubApiError extends Error {
 }
 
 export class GitHubApi {
-  constructor({ repo, token, fetchImpl = globalThis.fetch, apiBase = 'https://api.github.com' } = {}) {
+  constructor({ repo, token, fetchImpl = globalThis.fetch, apiBase = process.env.GITHUB_API_URL || 'https://api.github.com' } = {}) {
     if (!repo || !/^[^/]+\/[^/]+$/.test(repo)) throw new Error(`仓库名无效：${repo}`);
     if (!token) throw new Error('缺少 GITHUB_TOKEN');
     if (typeof fetchImpl !== 'function') throw new Error('当前 Node 环境缺少 fetch');
@@ -453,6 +536,18 @@ export class GitHubApi {
       if (rows.length < 100) break;
     }
     return out;
+  }
+
+  /** 读取 GitHub 组合状态接口；statuses 中每个 context 至多一条，即当前最新生效记录。 */
+  async getCombinedStatus(sha) {
+    return this.request('GET', `/repos/${this.repo}/commits/${sha}/status`);
+  }
+
+  /** 按 GitHub 判定口径读取指定 context 在目标 SHA 上的当前最新生效状态。 */
+  async getLatestCommitStatus(sha, context) {
+    const combined = await this.getCombinedStatus(sha);
+    const rows = Array.isArray(combined?.statuses) ? combined.statuses : [];
+    return rows.find((row) => row.context === context) || null;
   }
 
   async listPullCommits(number) {
@@ -536,7 +631,7 @@ export class GitHubApi {
    * 只采信最新 Artifact：较新产物过期、不可读或无效时直接阻塞，不回退到更早的旧批准，
    * 避免全量复审/失败重跑时沿用历史 APPROVE。
    */
-  async findReceipt({ prNumber, sha, phase, builder, reviewer, issueNumber, minRunId = null }) {
+  async findReceipt({ prNumber, sha, phase, builder, reviewer, issueNumber, minRunId = null, minRunAttempt = null }) {
     const name = artifactName(prNumber, sha, reviewer);
     let artifacts;
     try {
@@ -580,6 +675,12 @@ export class GitHubApi {
     if (validated.receipt.run_id !== run.id) {
       return { ok: false, reason: `${reviewer} 回执 run_id 与来源运行不一致` };
     }
+    if (minRunId !== null && run.id === minRunId && Number.isInteger(minRunAttempt) && minRunAttempt > 1) {
+      const receiptAttempt = Number.isInteger(validated.receipt.run_attempt) ? validated.receipt.run_attempt : 1;
+      if (receiptAttempt < minRunAttempt) {
+        return { ok: false, reason: `${reviewer} 回执来源尝试早于全量复审基线` };
+      }
+    }
     return { ok: true, receipt: validated.receipt, artifact };
   }
 }
@@ -591,14 +692,15 @@ export async function postStatusIfCurrent({ api, prNumber, sha, state, context, 
     return { posted: false, reason: `PR 当前 head 已变化为 ${pr.head?.sha || '未知'}，跳过写入旧 SHA 状态` };
   }
   if (expectedReviewEpoch !== undefined) {
+    const expected = normalizeReviewEpoch(expectedReviewEpoch);
     const classification = classifyManagement(pr);
     if (classification.error) {
       return { posted: false, reason: '纳管标记在写入前失效，跳过状态写入' };
     }
-    if (classification.managed && classification.review_min_run_id !== expectedReviewEpoch) {
+    if (classification.managed && classification.review_epoch !== expected) {
       return {
         posted: false,
-        reason: `复审轮次已变化（计算时 ${expectedReviewEpoch ?? '无'}，当前 ${classification.review_min_run_id ?? '无'}），跳过旧结论写入`,
+        reason: `复审轮次已变化（计算时 ${expected ?? '无'}，当前 ${classification.review_epoch ?? '无'}），跳过旧结论写入`,
       };
     }
   }
@@ -710,7 +812,12 @@ async function main() {
     };
     const validated = validateReceipt(parsed, expected, { requireRunId: false });
     if (!validated.ok) throw new Error(`回执校验失败：${validated.errors.join('；')}`);
-    const receipt = { ...validated.receipt, run_id: Number(args['run-id'] || process.env.GITHUB_RUN_ID) };
+    const runAttempt = Number(args['run-attempt'] || process.env.GITHUB_RUN_ATTEMPT || 1);
+    const receipt = {
+      ...validated.receipt,
+      run_id: Number(args['run-id'] || process.env.GITHUB_RUN_ID),
+      run_attempt: runAttempt,
+    };
     const again = validateReceipt(receipt, expected);
     if (!again.ok) throw new Error(`回执校验失败：${again.errors.join('；')}`);
     writeFileSync(outFile, `${JSON.stringify(again.receipt, null, 2)}\n`);
@@ -729,7 +836,7 @@ async function main() {
     const targetUrl = args['target-url'] || (repo && runId ? `${process.env.GITHUB_SERVER_URL || 'https://github.com'}/${repo}/actions/runs/${runId}` : undefined);
     const expectedReviewEpoch = args['review-epoch'] === undefined
       ? undefined
-      : (args['review-epoch'] === '' ? null : Number(args['review-epoch']));
+      : normalizeReviewEpoch(args['review-epoch']);
     const result = await postStatusIfCurrent({
       api: defaultApi(),
       prNumber,

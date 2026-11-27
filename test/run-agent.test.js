@@ -7,11 +7,11 @@ import test from 'node:test';
 
 const SCRIPT = new URL('../scripts/ci/run-agent.sh', import.meta.url).pathname;
 
-function setupAgent(body) {
+function setupAgent(body, binName = 'agy') {
   const dir = mkdtempSync(join(tmpdir(), 'tri-run-agent-'));
   const bin = join(dir, '.local', 'bin');
   mkdirSync(bin, { recursive: true });
-  const agent = join(bin, 'agy');
+  const agent = join(bin, binName);
   writeFileSync(agent, `#!/bin/sh\n${body}\n`);
   chmodSync(agent, 0o755);
   const prompt = join(dir, 'prompt.md');
@@ -22,8 +22,8 @@ function setupAgent(body) {
   return { dir, prompt, work, out };
 }
 
-function run(fixture, extraEnv = {}) {
-  return spawnSync('bash', [SCRIPT, 'antigravity', 'reviewer', fixture.prompt, fixture.work, fixture.out], {
+function run(fixture, extraEnv = {}, { agent = 'antigravity', role = 'reviewer' } = {}) {
+  return spawnSync('bash', [SCRIPT, agent, role, fixture.prompt, fixture.work, fixture.out], {
     env: { HOME: fixture.dir, PATH: '/usr/bin:/bin', LANG: 'C', ...extraEnv },
     encoding: 'utf8',
     timeout: 20000,
@@ -76,6 +76,50 @@ test('run-agent.sh：单次调用超时返回 124，不阻塞后续任务', () =
   try {
     const result = run(fixture, { TRI_AGENT_TIMEOUT_SECONDS: '1' });
     assert.equal(result.status, 124, result.stderr);
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test('run-agent.sh：opencode builder 彻底关闭 shell 并保留工作副本编辑权限', () => {
+  const fixture = setupAgent(
+    'printf "%s\\n" "$OPENCODE_CONFIG_CONTENT" > "${PWD}/captured-config.json"\nprintf "%s\\n" "$*" > "${PWD}/captured-args.txt"\nprintf "{\\"ok\\":true}\\n"',
+    'opencode',
+  );
+  try {
+    const result = run(fixture, {}, { agent: 'opencode', role: 'builder' });
+    assert.equal(result.status, 0, result.stderr);
+    const args = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8');
+    assert.match(args, /--agent build/);
+    assert.match(args, /--auto/);
+    const config = JSON.parse(readFileSync(join(fixture.work, 'captured-config.json'), 'utf8'));
+    const denyActions = config.permissions.filter((p) => p.effect === 'deny').map((p) => p.action);
+    assert.ok(denyActions.includes('shell'));
+    assert.ok(denyActions.includes('external_directory'));
+    assert.ok(denyActions.includes('webfetch'));
+    assert.ok(denyActions.includes('websearch'));
+    assert.equal(config.permissions.some((p) => p.action === 'shell' && p.effect === 'allow'), false);
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test('run-agent.sh：opencode reviewer 禁止编辑与外部目录且仅保留只读 git/rg shell', () => {
+  const fixture = setupAgent(
+    'printf "%s\\n" "$OPENCODE_CONFIG_CONTENT" > "${PWD}/captured-config.json"\nprintf "%s\\n" "$*" > "${PWD}/captured-args.txt"\nprintf "{\\"ok\\":true}\\n"',
+    'opencode',
+  );
+  try {
+    const result = run(fixture, {}, { agent: 'opencode', role: 'reviewer' });
+    assert.equal(result.status, 0, result.stderr);
+    const args = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8');
+    assert.match(args, /--agent plan/);
+    assert.doesNotMatch(args, /--auto/);
+    const config = JSON.parse(readFileSync(join(fixture.work, 'captured-config.json'), 'utf8'));
+    assert.ok(config.permissions.some((p) => p.action === 'edit' && p.effect === 'deny'));
+    assert.ok(config.permissions.some((p) => p.action === 'external_directory' && p.effect === 'deny'));
+    const shellAllows = config.permissions.filter((p) => p.action === 'shell' && p.effect === 'allow').map((p) => p.resource);
+    assert.deepEqual(shellAllows, ['git diff *', 'git status *', 'git log *', 'git show *', 'rg *']);
   } finally {
     rmSync(fixture.dir, { recursive: true, force: true });
   }

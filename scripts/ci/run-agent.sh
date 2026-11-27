@@ -112,8 +112,8 @@ run_opencode() {
   cmd+=("$prompt_text")
   local config
   if [ "$ROLE" = "builder" ]; then
-    # Builder 只允许项目内写操作；禁止外部目录/联网；仓库测试/自检交给隔离 CI，shell 仅保留只读检查。
-    config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"},{"action":"shell","resource":"git diff *","effect":"allow"},{"action":"shell","resource":"git status *","effect":"allow"},{"action":"shell","resource":"git log *","effect":"allow"},{"action":"shell","resource":"git show *","effect":"allow"},{"action":"shell","resource":"rg *","effect":"allow"}]}'
+    # Builder 彻底关闭 shell（仓库测试/自检由隔离 CI 执行），仅使用内置文件工具编辑受外部目录限制的工作副本。
+    config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"}]}'
   else
     # Reviewer 禁止编辑与外部目录，只允许只读 git/rg 命令。
     config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"edit","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"},{"action":"shell","resource":"git diff *","effect":"allow"},{"action":"shell","resource":"git status *","effect":"allow"},{"action":"shell","resource":"git log *","effect":"allow"},{"action":"shell","resource":"git show *","effect":"allow"},{"action":"shell","resource":"rg *","effect":"allow"}]}'

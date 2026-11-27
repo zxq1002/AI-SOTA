@@ -62,7 +62,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       managed: true,
       description: truncate(`双审阻塞：${classification.error}`),
       details: [classification.error],
-      review_epoch: classification.review_min_run_id,
+      review_epoch: classification.review_epoch,
     };
   }
   if (!classification.builder) {
@@ -71,7 +71,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       managed: true,
       description: '双审阻塞：纳管标记缺少有效 Builder',
       details: ['纳管标记缺少 builder'],
-      review_epoch: classification.review_min_run_id,
+      review_epoch: classification.review_epoch,
     };
   }
 
@@ -89,6 +89,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       reviewer,
       issueNumber: classification.issue_number,
       minRunId: classification.review_min_run_id,
+      minRunAttempt: classification.review_min_run_attempt,
     });
     if (!result.ok) {
       const reason = String(result.reason || '回执无效');
@@ -114,7 +115,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       description: truncate(`双审阻塞：${reasons.join('；')}`),
       details: reasons,
       approved,
-      review_epoch: classification.review_min_run_id,
+      review_epoch: classification.review_epoch,
     };
   }
   if (blocking.length) {
@@ -124,7 +125,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       description: truncate(`双审阻塞：${blocking.join('；')}`),
       details: blocking,
       approved,
-      review_epoch: classification.review_min_run_id,
+      review_epoch: classification.review_epoch,
     };
   }
   return {
@@ -133,7 +134,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
     description: truncate(`双审通过：${approved.join('、')}`),
     details: [],
     approved,
-    review_epoch: classification.review_min_run_id,
+    review_epoch: classification.review_epoch,
   };
 }
 

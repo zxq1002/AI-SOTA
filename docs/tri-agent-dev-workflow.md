@@ -61,7 +61,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 | Job | 运行位置 | 权限 |
 |---|---|---|
-| `prepare` | GitHub-hosted | `contents: read`、`pull-requests: read`、`issues: read`、`actions: read` |
+| `prepare` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: read`、`actions: write`、`statuses: write` |
 | `build` / `review` / `revise` | 自托管 | `contents: read`，`persist-credentials: false` |
 | `publish` / `publish-revision` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: read`、`actions: write` |
 | `archive` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: write`、`actions: write` |
@@ -99,7 +99,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 - Reviewer 只输出结构化 JSON（`schema: 2`），由可信归档 Job 二次校验并注入 `run_id`；
 - 归档为固定命名的 Actions Artifact：`tri-agent-receipt-pr<PR>-<sha>-<reviewer>`，保留 90 天；
 - 交接目录为 `.tri-agent/` / `.tri-agent-artifacts/`，所有 `upload-artifact` 步骤显式启用 `include-hidden-files: true`，避免默认排除隐藏目录导致上传为空；
-- 回执绑定 `pr_number`、`issue_number`、`phase`、`checked_out_sha`、`builder`、`reviewer`、`verdict`、`blocking`、`suggestions`、`run_id`；
+- 回执绑定 `pr_number`、`issue_number`、`phase`、`checked_out_sha`、`builder`、`reviewer`、`verdict`、`blocking`、`suggestions`、`run_id` 与可选 `run_attempt`；
 - Artifact 过期、缺失、来源分支不是 `main`、来源工作流不是 `tri-agent-dev.yml`、`run_id` 不匹配或 Schema 无效，均视为缺失并阻塞。
 
 ### 4.2 门禁裁决
@@ -124,7 +124,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 - 存在阻塞意见 → Builder 原地修订 **最多 1 次**，由可信发布 Job 推送新提交，并 `workflow_dispatch` 触发 `review_pr`；
 - 1 次修订后仍有阻塞 → 停止并汇总分歧，由维护者处理；
 - `review_pr` 默认只补缺席或失败方；若首轮因缺席暂停且**尚未使用**自动修订额度，补齐两家后仍可进入 1 次自动修订；已使用则停止，避免无限循环。
-- `review_pr` 带 `full_review=true` 时，可信 `prepare` 先删除同一 SHA 的历史权威回执，两家都重新审核；任一家缺失/失败都保持阻塞，旧批准不会被复用。
+- `review_pr` 带 `full_review=true` 时，可信 `prepare` 先将本轮 `<run_id>.<run_attempt>` 写入纳管标记并同步向 `tri-agent-gate` 写入 `pending` 立即清除旧 `success`，再派发 `tri-agent-gate.yml`（PR 级串行组）写入正式占位；通过组合状态接口确认目标 SHA 的最新生效状态确认为本轮 `#<run_id>.<run_attempt>` 的 `pending` 后才删除历史权威回执并启动两家重审；若占位延迟、被覆盖、取消或 API 异常，则以同一套 SHA 与轮次校验写回 `failure` 并停止，不删除旧回执；任一家缺失/失败都保持阻塞，旧批准不会被复用。
 
 两类中断：
 
@@ -173,7 +173,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 ## 8. 安全边界与订阅计费
 
 - `run-agent.sh` 启动任何 CLI 前强制 `unset`：`OPENAI_API_KEY`、`OPENAI_API_BASE`、`OPENAI_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_APPLICATION_CREDENTIALS`、`OPENROUTER_API_KEY`、`GITHUB_TOKEN`、`GH_TOKEN`；
-- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`；OpenCode Builder 使用 `build` + `--auto`，Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
+- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
 - Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
 - Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
 - OpenCode 只允许 `opencode-go/` 前缀的 Go 订阅模型，防止按量回退；
@@ -225,7 +225,7 @@ node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 2. 验证四条路径：自动开 PR、自动修订推送、同 SHA 补审、普通人工 PR；以 PR 合并框实际识别并更新两项必需检查为准；
 3. 负例：纳管 PR 回执缺失仍阻塞；新提交使旧批准失效；PR 创建前额度耗尽可续做；PR 创建后单家退出码 11 不提前修订；缺一即停；部署失败不关单；外部 `/healthz` 或执行器健康未确认不关单；误填无关 Issue 不关单；
 4. 跨仓与方案文档：涉及 `discuss/` 的改动实际检出锁定提交并跑兼容测试；Design PR 的 `docs/plans/*.md` 头部与占位符检查生效；
-5. 订阅与权限：三家仅使用官方订阅凭据、按量回退被阻断、Extra Usage 与 AI Credits 自动扣减已关闭；模型 Job 的 `contents: read` 与 `persist-credentials: false` 生效；
+5. 订阅与权限：三家仅使用官方订阅凭据、按量回退被阻断、Extra Usage 与 AI Credits 自动扣减已关闭；模型 Job 的 `contents: read` 与 `persist-credentials: false` 生效；并在目标 Runner 上用无敏感数据的工作副本验证 OpenCode Builder 副本内可编辑且工作副本外临时目录写入被拒绝；
 6. 全部通过后，再在正式仓库 `main` 启用 `ci` 与 `tri-agent-gate` 必需检查。
 
 ## 11. 故障排查
