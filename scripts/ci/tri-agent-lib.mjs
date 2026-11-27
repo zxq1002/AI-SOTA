@@ -806,6 +806,25 @@ export async function beginFullReview({
     throw new Error(`全量复审 pending 未成为 ${sha.slice(0, 7)} 当前最新状态，保持本次申请未受理`);
   }
 
+  const expiredBeforeMarker = checkDeadline();
+  if (expiredBeforeMarker) {
+    try {
+      await postStatusIfCurrent({
+        api,
+        prNumber,
+        sha,
+        state: 'failure',
+        context: GATE_CONTEXT,
+        description: truncate(`全量复审受理超时 #${target.epoch}，已取消本次占位`),
+        targetUrl,
+        expectedReviewEpoch: currentEpoch,
+      });
+    } catch (secondary) {
+      console.error(`⚠️ 全量复审超时后补写 failure 异常：${secondary.message}`);
+    }
+    return expiredBeforeMarker;
+  }
+
   const nextMarker = {
     ...classification.marker,
     review_min_run_id: target.run_id,

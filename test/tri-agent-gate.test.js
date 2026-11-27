@@ -1181,6 +1181,61 @@ test('prepare 超时后，排队中的 beginFullReview 因超过截止时间被�
   assert.equal(fixture.deletedArtifacts.length, 0);
 });
 
+test('beginFullReview 写入 pending 请求跨过截止时间时，不推进轮次并补写 failure，prepare 超时退出不清理回执', async () => {
+  let nowMs = 1_700_000_000_000;
+  const clock = {
+    now: () => nowMs,
+    sleep: async (ms) => { nowMs += ms; },
+  };
+  let dispatchedInputs = null;
+  let gateResult = null;
+  let invokationAttempted = false;
+
+  const fixture = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'success', description: '双审通过' }],
+    onDispatch: ({ payload }) => {
+      dispatchedInputs = payload.inputs;
+    },
+    onPostStatus: ({ payload }) => {
+      if (payload.state === 'pending') {
+        // 模拟 pending 写入耗时并跨过截止时间（截止后 +2000ms 返回）
+        nowMs = Number(dispatchedInputs.deadline_ms) + 2000;
+      }
+    },
+    onStatusQuery: async ({ count, api }) => {
+      if (count === 2 && !invokationAttempted) {
+        invokationAttempted = true;
+        // 在截止前 1ms 发起 beginFullReview，但 postStatus('pending') 返回时已超时 2s
+        nowMs = Number(dispatchedInputs.deadline_ms) - 1;
+        gateResult = await beginFullReview({
+          api,
+          prNumber: 112,
+          sha: SHA,
+          reviewEpoch: dispatchedInputs.review_epoch,
+          targetUrl: 'https://g/r/600',
+          deadlineMs: dispatchedInputs.deadline_ms,
+          now: clock.now,
+        });
+      }
+    },
+  });
+
+  await assert.rejects(
+    () => runFullReviewPrepare(fixture, { runId: '600', runAttempt: '1', pollAttempts: 3, pollIntervalMs: 3000, clock }),
+    /未被门禁入口受理/,
+  );
+  assert.equal(gateResult?.accepted, false);
+  assert.match(gateResult?.reason || '', /超过截止时间/);
+  assert.equal(classifyManagement(fixture.currentPr).review_epoch, '550.1');
+  assert.equal(fixture.patchCalls.length, 0);
+  assert.equal(fixture.deletedArtifacts.length, 0);
+  assert.equal(fixture.statusHistory[1].state, 'pending');
+  assert.equal(fixture.statusHistory[1].description, '全量复审 pending #600.1');
+  assert.equal(fixture.statusHistory[0].state, 'failure');
+  assert.match(fixture.statusHistory[0].description, /受理超时 #600\.1/);
+});
+
 function makeStoredZip(name, text) {
   const data = Buffer.from(text, 'utf8');
   const nameBuf = Buffer.from(name, 'utf8');
