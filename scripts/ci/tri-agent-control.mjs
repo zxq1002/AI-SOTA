@@ -23,19 +23,19 @@ import {
   artifactName,
   businessDate,
   classifyManagement,
+  compareReviewEpochs,
   extractJsonObject,
-  formatPendingDescription,
   formatReviewEpoch,
   isExpectedPendingStatus,
   legalReviewers,
   normalizeAgent,
   parseArgs,
   parsePipelineBranch,
-  postStatusIfCurrent,
   readJson,
   renderManagedMarker,
   runGit,
   slugifyTitle,
+  stripManagedMarker,
   truncate,
   validateReceipt,
   writeGitHubOutput,
@@ -131,10 +131,6 @@ function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath, re
     review_min_run_id: Number.isInteger(reviewMinRunId) ? reviewMinRunId : undefined,
     review_min_run_attempt: Number.isInteger(reviewMinRunAttempt) ? reviewMinRunAttempt : undefined,
   };
-}
-
-function stripMarker(body) {
-  return String(body || '').replace(/<!--\s*tri-agent-managed[\s\S]*?-->/g, '').trim();
 }
 
 function prBody({ marker, phase, builder, reviewers, issueNumber, planPath, revision }) {
@@ -234,26 +230,6 @@ function checkPatchFile(patchFile) {
   if (size > MAX_PATCH_BYTES) throw new Error(`补丁过大（${size} 字节）`);
 }
 
-async function postFullReviewFailure({ api, prNumber, sha, reviewEpoch, runUrl, description }) {
-  try {
-    const result = await postStatusIfCurrent({
-      api,
-      prNumber,
-      sha,
-      state: 'failure',
-      context: GATE_CONTEXT,
-      description: truncate(description, 140),
-      targetUrl: runUrl,
-      expectedReviewEpoch: reviewEpoch,
-    });
-    if (!result.posted) console.error(`ℹ️ 跳过全量复审失败状态写回：${result.reason}`);
-    return result;
-  } catch (error) {
-    console.error(`⚠️ 全量复审失败状态写回异常：${error.message}`);
-    return { posted: false, reason: error.message };
-  }
-}
-
 export async function prepare(args, options = {}) {
   const config = loadConfig();
   const action = args.action;
@@ -303,46 +279,12 @@ export async function prepare(args, options = {}) {
         throw new Error('full_review 缺少有效的 GITHUB_RUN_ATTEMPT');
       }
       const reviewEpoch = formatReviewEpoch(context.run_id, context.run_attempt);
-      // 先把本轮 `<run_id>.<run_attempt>` 写入纳管标记，使更早运行/更早尝试的回执与门禁写回立即失效。
-      const marker = {
-        ...classification.marker,
-        review_min_run_id: context.run_id,
-        review_min_run_attempt: context.run_attempt,
-      };
-      const rest = stripMarker(pr.body);
-      await api.updatePull(pr.number, {
-        body: rest ? `${renderManagedMarker(marker)}\n\n${rest}\n` : `${renderManagedMarker(marker)}\n`,
-      });
-      // 1) 在可信入口接受全量复审后同步写入 pending，立即清除目标 SHA 上的旧 success。
-      let syncPosted;
-      try {
-        syncPosted = await postStatusIfCurrent({
-          api,
-          prNumber: pr.number,
-          sha: pr.head.sha,
-          state: 'pending',
-          context: GATE_CONTEXT,
-          description: formatPendingDescription(reviewEpoch, { stage: 'prepare' }),
-          targetUrl: context.run_url,
-          expectedReviewEpoch: reviewEpoch,
-        });
-      } catch (error) {
-        await postFullReviewFailure({
-          api,
-          prNumber: pr.number,
-          sha: pr.head.sha,
-          reviewEpoch,
-          runUrl: context.run_url,
-          description: `全量复审写入启动 pending 失败 #${reviewEpoch}，旧批准已作废`,
-        });
-        throw new Error(`全量复审同步写入 pending 失败：${error.message}`);
-      }
-      if (!syncPosted.posted) {
-        throw new Error(`全量复审占位已中止（${reviewEpoch}）：${syncPosted.reason}`);
+      if (classification.review_epoch !== null && compareReviewEpochs(reviewEpoch, classification.review_epoch) <= 0) {
+        throw new Error(`全量复审轮次早于或等于当前轮次（当前 ${classification.review_epoch}，本次 ${reviewEpoch}），拒绝回退`);
       }
 
-      // 2) 通过 tri-agent-gate 工作流在 PR 级串行组内写入正式占位；
-      //    按组合状态接口确认目标 SHA 的最新生效状态确认为本次 `<run_id>.<run_attempt>` 的 pending 后才继续。
+      // 全量复审的轮次推进与 pending 写入收敛到 PR 级串行的 tri-agent-gate 入口；
+      // prepare 保持只读，不直接修改纳管标记或写入 Commit Status。
       try {
         await api.dispatchWorkflow('tri-agent-gate.yml', 'main', {
           pr_number: String(pr.number),
@@ -351,77 +293,60 @@ export async function prepare(args, options = {}) {
           review_epoch: reviewEpoch,
         });
       } catch (error) {
-        await postFullReviewFailure({
-          api,
-          prNumber: pr.number,
-          sha: pr.head.sha,
-          reviewEpoch,
-          runUrl: context.run_url,
-          description: `全量复审派发占位失败 #${reviewEpoch}，旧批准已作废`,
-        });
         throw new Error(`全量复审派发 tri-agent-gate 失败：${error.message}`);
       }
 
-      let pendingReady = false;
-      try {
-        for (let attempt = 0; attempt < pollAttempts; attempt++) {
-          const latest = await api.getLatestCommitStatus(pr.head.sha, GATE_CONTEXT);
-          if (isExpectedPendingStatus(latest, reviewEpoch)) {
-            pendingReady = true;
-            break;
-          }
-          if (attempt + 1 < pollAttempts && pollIntervalMs > 0) {
-            await sleep(pollIntervalMs);
-          }
+      let accepted = false;
+      let lastReason = '尚未生效';
+      for (let attempt = 0; attempt < pollAttempts; attempt++) {
+        let latestPr;
+        let latestStatus;
+        try {
+          latestPr = await api.getPull(pr.number);
+          latestStatus = await api.getLatestCommitStatus(pr.head.sha, GATE_CONTEXT);
+        } catch (error) {
+          throw new Error(`全量复审查询门禁受理状态失败：${error.message}`);
         }
-      } catch (error) {
-        await postFullReviewFailure({
-          api,
-          prNumber: pr.number,
-          sha: pr.head.sha,
-          reviewEpoch,
-          runUrl: context.run_url,
-          description: `全量复审确认 pending 失败 #${reviewEpoch}，旧批准已作废`,
-        });
-        throw new Error(`全量复审查询 tri-agent-gate 最新状态失败：${error.message}`);
+        if (latestPr.head?.sha !== pr.head.sha) {
+          throw new Error(`全量复审已中止：PR 当前 head 已变化为 ${latestPr.head?.sha || '未知'}`);
+        }
+        const latestClass = classifyManagement(latestPr);
+        if (latestClass.error) {
+          throw new Error(`全量复审已中止：${latestClass.error}`);
+        }
+        if (latestClass.review_epoch && compareReviewEpochs(latestClass.review_epoch, reviewEpoch) > 0) {
+          throw new Error(`全量复审已中止：已有更高轮次 ${latestClass.review_epoch} 接管`);
+        }
+        if (latestClass.review_epoch === reviewEpoch && isExpectedPendingStatus(latestStatus, reviewEpoch)) {
+          accepted = true;
+          break;
+        }
+        if (latestClass.review_epoch !== reviewEpoch) {
+          lastReason = `纳管标记轮次仍为 ${latestClass.review_epoch ?? '无'}`;
+        } else {
+          lastReason = `门禁最新状态为 ${latestStatus ? `${latestStatus.state}:${latestStatus.description || ''}` : '无'}`;
+        }
+        if (attempt + 1 < pollAttempts && pollIntervalMs > 0) {
+          await sleep(pollIntervalMs);
+        }
       }
-      if (!pendingReady) {
-        await postFullReviewFailure({
-          api,
-          prNumber: pr.number,
-          sha: pr.head.sha,
-          reviewEpoch,
-          runUrl: context.run_url,
-          description: `全量复审 pending 未生效 #${reviewEpoch}，旧批准已作废`,
-        });
-        throw new Error(`全量复审 pending 未在 ${pr.head.sha.slice(0, 7)}（${reviewEpoch}）成为最新生效状态，已停止启动`);
+      if (!accepted) {
+        throw new Error(`全量复审未被门禁入口受理（${pr.head.sha.slice(0, 7)} / ${reviewEpoch}，${lastReason}），已停止启动`);
       }
 
-      try {
-        for (const reviewer of reviewers) {
-          const artifacts = await api.listArtifacts(artifactName(pr.number, pr.head.sha, reviewer));
-          for (const artifact of artifacts) {
-            try {
-              await api.deleteArtifact(artifact.id);
-            } catch (error) {
-              if (error?.status !== 404) throw error;
-            }
+      for (const reviewer of reviewers) {
+        const artifacts = await api.listArtifacts(artifactName(pr.number, pr.head.sha, reviewer));
+        for (const artifact of artifacts) {
+          try {
+            await api.deleteArtifact(artifact.id);
+          } catch (error) {
+            if (error?.status !== 404) throw error;
           }
         }
-      } catch (error) {
-        await postFullReviewFailure({
-          api,
-          prNumber: pr.number,
-          sha: pr.head.sha,
-          reviewEpoch,
-          runUrl: context.run_url,
-          description: `全量复审清理旧回执失败 #${reviewEpoch}，已停止启动`,
-        });
-        throw new Error(`全量复审清理历史回执失败：${error.message}`);
       }
       context.review_epoch = reviewEpoch;
       toRun.push(...reviewers);
-      console.log(`ℹ️ 全量复审（${reviewEpoch}）：已确认门禁 pending 生效并作废 PR #${pr.number} 在 ${pr.head.sha.slice(0, 7)} 上的历史回执`);
+      console.log(`ℹ️ 全量复审（${reviewEpoch}）：已确认门禁串行入口受理并作废 PR #${pr.number} 在 ${pr.head.sha.slice(0, 7)} 上的历史回执`);
     } else {
       for (const reviewer of reviewers) {
         const found = await api.findReceipt({
@@ -701,7 +626,7 @@ async function publish(args) {
       reviewMinRunId: classification.marker?.review_min_run_id,
       reviewMinRunAttempt: classification.marker?.review_min_run_attempt,
     });
-    const rest = stripMarker(pr.body);
+    const rest = stripManagedMarker(pr.body);
     const mergedBody = rest
       ? `${renderManagedMarker(marker)}\n\n${rest}\n`
       : prBody({

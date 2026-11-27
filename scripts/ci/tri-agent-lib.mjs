@@ -104,6 +104,10 @@ export function parseManagedMarker(body) {
   return { present: true, marker, error: null };
 }
 
+export function stripManagedMarker(body) {
+  return String(body || '').replace(/<!--\s*tri-agent-managed[\s\S]*?-->/g, '').trim();
+}
+
 export function renderManagedMarker(marker) {
   const ordered = {
     schema: MANAGED_SCHEMA,
@@ -164,18 +168,39 @@ export function normalizeReviewEpoch(value) {
   throw new Error(`复审轮次无效：${value}`);
 }
 
-export function formatPendingDescription(reviewEpoch, { stage = 'gate' } = {}) {
-  const normalized = normalizeReviewEpoch(reviewEpoch);
-  if (!normalized) throw new Error(`全量复审轮次无效：${reviewEpoch}`);
-  return stage === 'prepare'
-    ? `全量复审启动 pending #${normalized}`
-    : `全量复审 pending #${normalized}`;
+export function parseReviewEpoch(value) {
+  const normalized = normalizeReviewEpoch(value);
+  if (!normalized) return null;
+  const [runIdStr, attemptStr] = normalized.split('.');
+  return {
+    run_id: Number(runIdStr),
+    run_attempt: Number(attemptStr),
+    epoch: normalized,
+  };
 }
 
-export function isExpectedPendingStatus(statusRow, expectedEpoch, { stage = 'gate' } = {}) {
+/** 数值比较两个复审轮次 `(run_id, run_attempt)`；null 视为最小。 */
+export function compareReviewEpochs(a, b) {
+  const pa = parseReviewEpoch(a);
+  const pb = parseReviewEpoch(b);
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  if (pa.run_id !== pb.run_id) return pa.run_id < pb.run_id ? -1 : 1;
+  if (pa.run_attempt !== pb.run_attempt) return pa.run_attempt < pb.run_attempt ? -1 : 1;
+  return 0;
+}
+
+export function formatPendingDescription(reviewEpoch) {
+  const normalized = normalizeReviewEpoch(reviewEpoch);
+  if (!normalized) throw new Error(`全量复审轮次无效：${reviewEpoch}`);
+  return `全量复审 pending #${normalized}`;
+}
+
+export function isExpectedPendingStatus(statusRow, expectedEpoch) {
   if (!statusRow || typeof statusRow !== 'object') return false;
   if (statusRow.context !== GATE_CONTEXT || statusRow.state !== 'pending') return false;
-  return String(statusRow.description || '').trim() === formatPendingDescription(expectedEpoch, { stage });
+  return String(statusRow.description || '').trim() === formatPendingDescription(expectedEpoch);
 }
 
 /**
@@ -708,6 +733,101 @@ export async function postStatusIfCurrent({ api, prNumber, sha, state, context, 
   return { posted: true };
 }
 
+/**
+ * 在按 PR 串行的可信门禁入口中原子受理全量复审：
+ * 1. 按 (run_id, run_attempt) 单调递增校验，拒绝早于/等于当前轮次的回退请求；
+ * 2. 先写入 pending 并确认其成为目标 SHA 最新生效状态后，再推进 PR 纳管标记；
+ * 3. 若写 pending 或确认失败，纳管标记保持不变，本次请求维持未受理；
+ * 4. 推进纳管标记后复核 pending 未被覆盖，否则尽力补写 failure 并中止。
+ */
+export async function beginFullReview({ api, prNumber, sha, reviewEpoch, targetUrl }) {
+  const target = parseReviewEpoch(reviewEpoch);
+  if (!target) throw new Error(`全量复审轮次无效：${reviewEpoch}`);
+
+  const pr = await api.getPull(prNumber);
+  if (pr.state !== 'open') {
+    return { accepted: false, reason: 'PR 非打开状态，拒绝受理全量复审' };
+  }
+  if (pr.head?.sha !== sha) {
+    return { accepted: false, reason: `PR 当前 head 已变化为 ${pr.head?.sha || '未知'}，跳过旧 SHA 全量复审` };
+  }
+  const classification = classifyManagement(pr);
+  if (!classification.managed || classification.error || !classification.builder || !classification.marker) {
+    return { accepted: false, reason: classification.error || '非有效纳管 PR，拒绝受理全量复审' };
+  }
+
+  const currentEpoch = classification.review_epoch;
+  if (currentEpoch !== null && compareReviewEpochs(target.epoch, currentEpoch) <= 0) {
+    return {
+      accepted: false,
+      reason: `复审轮次早于或等于当前轮次（当前 ${currentEpoch}，请求 ${target.epoch}），拒绝回退`,
+    };
+  }
+
+  await api.postStatus(sha, {
+    state: 'pending',
+    context: GATE_CONTEXT,
+    description: formatPendingDescription(target.epoch),
+    target_url: targetUrl,
+  });
+
+  const latestBefore = await api.getLatestCommitStatus(sha, GATE_CONTEXT);
+  if (!isExpectedPendingStatus(latestBefore, target.epoch)) {
+    throw new Error(`全量复审 pending 未成为 ${sha.slice(0, 7)} 当前最新状态，保持本次申请未受理`);
+  }
+
+  const nextMarker = {
+    ...classification.marker,
+    review_min_run_id: target.run_id,
+    review_min_run_attempt: target.run_attempt,
+  };
+  const rest = stripManagedMarker(pr.body);
+  const nextBody = rest
+    ? `${renderManagedMarker(nextMarker)}\n\n${rest}\n`
+    : `${renderManagedMarker(nextMarker)}\n`;
+
+  try {
+    await api.updatePull(prNumber, { body: nextBody });
+  } catch (error) {
+    try {
+      await postStatusIfCurrent({
+        api,
+        prNumber,
+        sha,
+        state: 'failure',
+        context: GATE_CONTEXT,
+        description: truncate(`全量复审受理失败 #${target.epoch}：更新纳管标记失败`),
+        targetUrl,
+        expectedReviewEpoch: currentEpoch,
+      });
+    } catch (secondary) {
+      console.error(`⚠️ 全量复审受理失败后补写 failure 异常：${secondary.message}`);
+    }
+    throw error;
+  }
+
+  const latestAfter = await api.getLatestCommitStatus(sha, GATE_CONTEXT);
+  if (!isExpectedPendingStatus(latestAfter, target.epoch)) {
+    try {
+      await postStatusIfCurrent({
+        api,
+        prNumber,
+        sha,
+        state: 'failure',
+        context: GATE_CONTEXT,
+        description: truncate(`全量复审 pending 已被覆盖 #${target.epoch}，旧批准已作废`),
+        targetUrl,
+        expectedReviewEpoch: target.epoch,
+      });
+    } catch (secondary) {
+      console.error(`⚠️ 全量复审 pending 被覆盖后补写 failure 异常：${secondary.message}`);
+    }
+    throw new Error(`全量复审 pending 在更新轮次后已被覆盖（${sha.slice(0, 7)} / ${target.epoch}）`);
+  }
+
+  return { accepted: true, review_epoch: target.epoch };
+}
+
 export function writeGitHubOutput(values, file = process.env.GITHUB_OUTPUT) {
   if (!file) return;
   for (const [key, value] of Object.entries(values)) {
@@ -784,7 +904,7 @@ async function main() {
   const args = parseArgs();
   const command = args._[0];
   if (!command || command === 'help') {
-    console.log('用法：tri-agent-lib.mjs <inspect|validate-review|post-status> [参数]');
+    console.log('用法：tri-agent-lib.mjs <inspect|validate-review|post-status|begin-full-review> [参数]');
     return;
   }
   if (command === 'inspect') {
@@ -848,6 +968,27 @@ async function main() {
       expectedReviewEpoch,
     });
     console.log(JSON.stringify(result));
+    return;
+  }
+  if (command === 'begin-full-review') {
+    const prNumber = Number(args.pr);
+    const sha = args.sha;
+    const reviewEpoch = args['review-epoch'];
+    if (!Number.isInteger(prNumber) || prNumber <= 0 || !sha || !reviewEpoch) {
+      throw new Error('缺少 --pr / --sha / --review-epoch');
+    }
+    const repo = process.env.GITHUB_REPOSITORY;
+    const runId = process.env.GITHUB_RUN_ID;
+    const targetUrl = args['target-url'] || (repo && runId ? `${process.env.GITHUB_SERVER_URL || 'https://github.com'}/${repo}/actions/runs/${runId}` : undefined);
+    const result = await beginFullReview({
+      api: defaultApi(),
+      prNumber,
+      sha,
+      reviewEpoch,
+      targetUrl,
+    });
+    console.log(JSON.stringify(result));
+    if (!result.accepted) throw new Error(result.reason || '全量复审未获受理');
     return;
   }
   throw new Error(`未知子命令：${command}`);

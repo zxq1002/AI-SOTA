@@ -46,7 +46,7 @@ permissions:
   pull-requests: write
   issues: write
   actions: write
-  statuses: write
+  statuses: read
 
 concurrency:
   # 按 PR/Issue 分组；模型执行 Job 另有 tri-agent-agent 全局串行，避免不同任务互相挤掉 pending。
@@ -60,10 +60,10 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
       issues: read
       actions: write
-      statuses: write
+      statuses: read
     outputs:
       action: ${{ steps.prepare.outputs.action }}
       phase: ${{ steps.prepare.outputs.phase }}

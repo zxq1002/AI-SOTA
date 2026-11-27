@@ -11,7 +11,9 @@ import { archive, parseRawDiff, prepare, readIndexChanges, renderPrompt, validat
 import {
   GATE_CONTEXT,
   GitHubApi,
+  beginFullReview,
   classifyManagement,
+  compareReviewEpochs,
   extractJsonObject,
   formatPendingDescription,
   isExpectedPendingStatus,
@@ -190,16 +192,20 @@ test('postStatusIfCurrent：复审轮次变化时拒绝旧结论写回', async (
   assert.equal(posted, 1);
 });
 
-test('review_epoch 与 pending 状态精确匹配：区分 .1/.10 与不同 run_id', () => {
+test('review_epoch 数值比较与 pending 状态精确匹配：区分 .1/.10 与高低轮次', () => {
   assert.equal(normalizeReviewEpoch('500.10'), '500.10');
   assert.equal(normalizeReviewEpoch(500), '500.1');
+  assert.equal(compareReviewEpochs(null, '500.1'), -1);
+  assert.equal(compareReviewEpochs('500.1', '500.2'), -1);
+  assert.equal(compareReviewEpochs('500.2', '500.10'), -1);
+  assert.equal(compareReviewEpochs('500.2', '550.1'), -1);
+  assert.equal(compareReviewEpochs('550.1', '550.1'), 0);
+  assert.equal(compareReviewEpochs('550.1', '500.2'), 1);
   assert.equal(formatPendingDescription('500.10'), '全量复审 pending #500.10');
-  assert.equal(formatPendingDescription('500.10', { stage: 'prepare' }), '全量复审启动 pending #500.10');
   assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.1' }, '500.1'), true);
   assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #5001.1' }, '500.1'), false);
   assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.10' }, '500.1'), false);
   assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'success', description: '全量复审 pending #500.1' }, '500.1'), false);
-  assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审启动 pending #500.1' }, '500.1'), false);
 });
 
 test('classifyManagement：普通分支 + 无标记 = 非纳管', () => {
@@ -573,15 +579,19 @@ test('checkDesignDoc：校验头部版本/日期与占位符', () => {
 });
 
 function createPrepareFixture({
+  initialBody = managedBody(),
   initialStatuses = [{ context: GATE_CONTEXT, state: 'success', description: '双审通过：antigravity、opencode' }],
   onDispatch = null,
   onStatusQuery = null,
+  onPostStatus = null,
+  onPatchPull = null,
   artifacts = {
     [`tri-agent-receipt-pr112-${SHA}-antigravity`]: [{ id: 101 }],
     [`tri-agent-receipt-pr112-${SHA}-opencode`]: [{ id: 102 }],
   },
+  receiptPayloads = {},
 } = {}) {
-  const currentPr = pr({ body: managedBody() });
+  const currentPr = pr({ body: initialBody });
   const statusHistory = [...initialStatuses];
   const dispatched = [];
   const deletedArtifacts = [];
@@ -603,6 +613,10 @@ function createPrepareFixture({
 
       if (method === 'GET' && pathname === '/repos/o/r/pulls/112') return jsonRes(currentPr);
       if (method === 'PATCH' && pathname === '/repos/o/r/pulls/112') {
+        if (onPatchPull) {
+          const override = onPatchPull({ payload, currentPr, statusHistory, jsonRes });
+          if (override) return override;
+        }
         currentPr.body = payload.body;
         return jsonRes(currentPr);
       }
@@ -611,6 +625,10 @@ function createPrepareFixture({
       }
       if (method === 'GET' && pathname === '/repos/o/r/pulls/112/commits') return jsonRes([]);
       if (method === 'POST' && pathname === `/repos/o/r/statuses/${SHA}`) {
+        if (onPostStatus) {
+          const override = onPostStatus({ payload, currentPr, statusHistory, jsonRes });
+          if (override) return override;
+        }
         statusHistory.unshift({
           context: payload.context,
           state: payload.state,
@@ -621,7 +639,7 @@ function createPrepareFixture({
       if (method === 'GET' && pathname === `/repos/o/r/commits/${SHA}/status`) {
         statusPollCount += 1;
         if (onStatusQuery) {
-          const override = onStatusQuery({ count: statusPollCount, statusHistory, currentPr, jsonRes });
+          const override = await onStatusQuery({ count: statusPollCount, statusHistory, currentPr, jsonRes, api });
           if (override) return override;
         }
         const latestByContext = new Map();
@@ -633,7 +651,7 @@ function createPrepareFixture({
       if (method === 'POST' && pathname === '/repos/o/r/actions/workflows/tri-agent-gate.yml/dispatches') {
         dispatched.push(payload);
         if (onDispatch) {
-          const override = onDispatch({ payload, statusHistory, currentPr, jsonRes });
+          const override = await onDispatch({ payload, statusHistory, currentPr, jsonRes, api });
           if (override) return override;
         }
         return jsonRes(null, 204);
@@ -642,6 +660,24 @@ function createPrepareFixture({
         const name = new URL(url).searchParams.get('name');
         const rows = (artifacts[name] || []).map((row) => ({ ...row, name }));
         return jsonRes({ artifacts: rows });
+      }
+      const runMatch = /^\/repos\/o\/r\/actions\/runs\/(\d+)$/.exec(pathname);
+      if (method === 'GET' && runMatch) {
+        return jsonRes({ id: Number(runMatch[1]), path: '.github/workflows/tri-agent-dev.yml' });
+      }
+      const zipMatch = /^\/repos\/o\/r\/actions\/artifacts\/(\d+)\/zip$/.exec(pathname);
+      if (method === 'GET' && zipMatch) {
+        const artifactId = Number(zipMatch[1]);
+        const payloadObj = receiptPayloads[artifactId];
+        if (!payloadObj) return jsonRes({ message: 'Not Found' }, 404);
+        const zip = makeStoredZip('receipt.json', JSON.stringify(payloadObj));
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          arrayBuffer: async () => zip,
+          text: async () => '',
+        };
       }
       const delMatch = /^\/repos\/o\/r\/actions\/artifacts\/(\d+)$/.exec(pathname);
       if (method === 'DELETE' && delMatch) {
@@ -708,77 +744,126 @@ async function runFullReviewPrepare(fixture, { runId = '500', runAttempt = '1', 
   }
 }
 
-test('prepare(full_review)：同步写入启动 pending 并等待组合状态出现本轮门禁 pending 后才删除旧回执', async () => {
-  const seenStatesDuringPoll = [];
+test('prepare(full_review)：仅在串行门禁入口受理（推进标记且写入最新 pending）后才删除旧回执', async () => {
+  let pendingEpoch = null;
+  let deletedBeforeGateAccept = -1;
   const fixture = createPrepareFixture({
-    onStatusQuery: ({ count, statusHistory }) => {
-      seenStatesDuringPoll.push({ ...statusHistory[0] });
-      if (count === 3) {
-        statusHistory.unshift({ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.1' });
+    onDispatch: ({ payload }) => {
+      pendingEpoch = payload.inputs.review_epoch;
+    },
+    onStatusQuery: async ({ count, api }) => {
+      if (count === 3 && pendingEpoch) {
+        deletedBeforeGateAccept = fixture.deletedArtifacts.length;
+        await beginFullReview({ api, prNumber: 112, sha: SHA, reviewEpoch: pendingEpoch, targetUrl: 'https://g/r/500' });
       }
     },
   });
-  const ctx = await runFullReviewPrepare(fixture, { runId: '500', runAttempt: '1', pollAttempts: 4 });
-  assert.equal(seenStatesDuringPoll[0].state, 'pending');
-  assert.equal(seenStatesDuringPoll[0].description, '全量复审启动 pending #500.1');
-  assert.equal(fixture.getStatusPollCount(), 3);
+  const ctx = await runFullReviewPrepare(fixture, { runId: '500', runAttempt: '1', pollAttempts: 5 });
+  assert.equal(deletedBeforeGateAccept, 0);
+  assert.ok(fixture.getStatusPollCount() >= 5);
   assert.equal(fixture.dispatched[0].inputs.review_epoch, '500.1');
+  assert.equal(classifyManagement(fixture.currentPr).review_epoch, '500.1');
+  assert.equal(fixture.statusHistory[0].state, 'pending');
+  assert.equal(fixture.statusHistory[0].description, '全量复审 pending #500.1');
   assert.deepEqual(fixture.deletedArtifacts, [101, 102]);
   assert.deepEqual(ctx.reviewers, ['antigravity', 'opencode']);
   assert.equal(ctx.review_epoch, '500.1');
 });
 
-test('prepare(full_review)：历史 pending 已被最新 success 覆盖时拒绝启动并写回 failure', async () => {
-  const fixture = createPrepareFixture({
-    // 历史列表里即使出现过 #500.1 pending，只要最新生效状态是 success 就绝不能通过。
-    initialStatuses: [
-      { context: GATE_CONTEXT, state: 'success', description: '双审通过' },
-      { context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.1' },
-    ],
-    onStatusQuery: ({ count, statusHistory }) => {
-      if (count === 1) {
-        statusHistory.unshift({ context: GATE_CONTEXT, state: 'success', description: '晚到的旧 success' });
+test('prepare(full_review) + beginFullReview：串行旧裁决先收口且在途迟到覆盖不推进标记', async () => {
+  // 1) 模拟 PR 级严格串行（cancel-in-progress: false）：
+  // 在途旧裁决先提交 success，随后排队的 beginFullReview 推进到 500.1 并覆盖为 pending #500.1，不会出现回跳。
+  const serialized = createPrepareFixture({
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'pending', description: '等待旧裁决' }],
+    onDispatch: async ({ payload, api }) => {
+      await postStatusIfCurrent({
+        api, prNumber: 112, sha: SHA, state: 'success', context: GATE_CONTEXT,
+        description: '旧裁决先收口', expectedReviewEpoch: null,
+      });
+      await beginFullReview({
+        api, prNumber: 112, sha: SHA, reviewEpoch: payload.inputs.review_epoch, targetUrl: 'https://g/r/500',
+      });
+    },
+  });
+  await runFullReviewPrepare(serialized, { runId: '500', runAttempt: '1', pollAttempts: 2 });
+  assert.equal(serialized.statusHistory[0].state, 'pending');
+  assert.equal(serialized.statusHistory[0].description, '全量复审 pending #500.1');
+  assert.equal(serialized.statusHistory[1].state, 'success');
+  assert.equal(classifyManagement(serialized.currentPr).review_epoch, '500.1');
+  assert.deepEqual(serialized.deletedArtifacts, [101, 102]);
+
+  // 2) 对抗场景：若在 beginFullReview 写完 pending 后、推进纳管标记前，在途旧请求仍写入了 success，
+  // beginFullReview 必须拒绝对 PR 纳管标记的推进并报错，prepare 也不删旧回执。
+  const raceBeforePatch = createPrepareFixture({
+    onPostStatus: ({ payload, statusHistory }) => {
+      if (payload.state === 'pending') {
+        statusHistory.unshift({ context: payload.context, state: payload.state, description: payload.description });
+        // 紧随其后由在途请求覆写为旧 success
+        statusHistory.unshift({ context: GATE_CONTEXT, state: 'success', description: '在途旧裁决覆盖' });
+        return { ok: true, status: 201, text: async () => '{}' };
       }
     },
   });
   await assert.rejects(
-    () => runFullReviewPrepare(fixture, { runId: '500', runAttempt: '1', pollAttempts: 3 }),
-    /成为最新生效状态/,
+    () => beginFullReview({
+      api: raceBeforePatch.api, prNumber: 112, sha: SHA, reviewEpoch: '500.1', targetUrl: 'https://g/r/500',
+    }),
+    /未成为 .* 当前最新状态/,
   );
-  assert.equal(fixture.deletedArtifacts.length, 0);
-  assert.equal(fixture.statusHistory[0].state, 'failure');
-  assert.match(fixture.statusHistory[0].description, /#500\.1/);
+  assert.equal(classifyManagement(raceBeforePatch.currentPr).review_epoch, null);
+  await assert.rejects(
+    () => runFullReviewPrepare(raceBeforePatch, { runId: '500', runAttempt: '1', pollAttempts: 2 }),
+    /未被门禁入口受理/,
+  );
+  assert.equal(raceBeforePatch.deletedArtifacts.length, 0);
 });
 
-test('prepare(full_review)：占位任务被取消时不保留旧 success，且已切换新轮次时不误写 failure', async () => {
-  const cancelledFixture = createPrepareFixture();
-  await assert.rejects(
-    () => runFullReviewPrepare(cancelledFixture, { runId: '500', runAttempt: '1', pollAttempts: 3 }),
-    /成为最新生效状态/,
-  );
-  // 从进入轮询到失败写回，没有任何时刻允许旧 success 留在最新状态，最终以 failure 收口。
-  assert.equal(cancelledFixture.statusHistory.at(-1).state, 'success');
-  assert.equal(cancelledFixture.statusHistory[1].state, 'pending');
-  assert.equal(cancelledFixture.statusHistory[0].state, 'failure');
-  assert.equal(cancelledFixture.deletedArtifacts.length, 0);
-
-  // 若等待期间更高轮次（#501.1）已接管 PR 纳管标记，旧轮次的 failure 写回必须被 postStatusIfCurrent 跳过。
-  const supersededFixture = createPrepareFixture({
-    onStatusQuery: ({ count, currentPr }) => {
-      if (count === 2) {
-        currentPr.body = managedBody({ review_min_run_id: 501, review_min_run_attempt: 1 });
-      }
-    },
+test('beginFullReview + prepare：写 pending 失败或更新标记与补写 failure 均返回 503 时保持未受理且不推进标记', async () => {
+  // 1) postStatus(pending) 返回 503：纳管标记必须保持不变，prepare 未受理且不删旧回执
+  const pending503 = createPrepareFixture({
+    onPostStatus: ({ jsonRes }) => jsonRes({ message: 'Service Unavailable' }, 503),
   });
   await assert.rejects(
-    () => runFullReviewPrepare(supersededFixture, { runId: '500', runAttempt: '1', pollAttempts: 3 }),
-    /成为最新生效状态/,
+    () => beginFullReview({ api: pending503.api, prNumber: 112, sha: SHA, reviewEpoch: '500.1', targetUrl: 'https://g/r/500' }),
+    /Service Unavailable/,
   );
-  assert.equal(supersededFixture.statusHistory[0].state, 'pending');
-  assert.equal(supersededFixture.statusHistory[0].description, '全量复审启动 pending #500.1');
+  assert.equal(classifyManagement(pending503.currentPr).review_epoch, null);
+  assert.equal(pending503.statusHistory[0].state, 'success');
+
+  // 2) updatePull(PATCH) 返回 503，且补写 failure 也返回 503：必须保持未受理并向上抛出原始错误，不推进标记
+  let postCount = 0;
+  const both503 = createPrepareFixture({
+    onPostStatus: ({ payload, jsonRes }) => {
+      postCount += 1;
+      if (payload.state === 'failure') {
+        return jsonRes({ message: 'Fallback 503' }, 503);
+      }
+    },
+    onPatchPull: ({ jsonRes }) => jsonRes({ message: 'PR Update 503' }, 503),
+  });
+  await assert.rejects(
+    () => beginFullReview({ api: both503.api, prNumber: 112, sha: SHA, reviewEpoch: '500.1', targetUrl: 'https://g/r/500' }),
+    /PR Update 503/,
+  );
+  assert.equal(postCount, 2);
+  assert.equal(classifyManagement(both503.currentPr).review_epoch, null);
+  await assert.rejects(
+    () => runFullReviewPrepare(both503, { runId: '500', runAttempt: '1', pollAttempts: 2 }),
+    /未被门禁入口受理/,
+  );
+  assert.equal(both503.deletedArtifacts.length, 0);
 });
 
-test('prepare(full_review)：派发或查询状态返回 HTTP 503 时写回 failure 并中止', async () => {
+test('prepare(full_review)：派发/查询 503、占位取消与更高轮次接管均中止且不改写标记和回执', async () => {
+  const cancelled = createPrepareFixture();
+  await assert.rejects(
+    () => runFullReviewPrepare(cancelled, { runId: '500', runAttempt: '1', pollAttempts: 3 }),
+    /未被门禁入口受理/,
+  );
+  assert.equal(classifyManagement(cancelled.currentPr).review_epoch, null);
+  assert.equal(cancelled.statusHistory[0].state, 'success');
+  assert.equal(cancelled.deletedArtifacts.length, 0);
+
   const dispatch503 = createPrepareFixture({
     onDispatch: ({ jsonRes }) => jsonRes({ message: 'Service Unavailable' }, 503),
   });
@@ -786,7 +871,8 @@ test('prepare(full_review)：派发或查询状态返回 HTTP 503 时写回 fail
     () => runFullReviewPrepare(dispatch503, { runId: '500', runAttempt: '1', pollAttempts: 3 }),
     /派发 tri-agent-gate 失败.*Service Unavailable/,
   );
-  assert.equal(dispatch503.statusHistory[0].state, 'failure');
+  assert.equal(classifyManagement(dispatch503.currentPr).review_epoch, null);
+  assert.equal(dispatch503.statusHistory[0].state, 'success');
   assert.equal(dispatch503.deletedArtifacts.length, 0);
 
   const query503 = createPrepareFixture({
@@ -794,36 +880,80 @@ test('prepare(full_review)：派发或查询状态返回 HTTP 503 时写回 fail
   });
   await assert.rejects(
     () => runFullReviewPrepare(query503, { runId: '500', runAttempt: '1', pollAttempts: 3 }),
-    /查询 tri-agent-gate 最新状态失败.*Service Unavailable/,
+    /查询门禁受理状态失败.*Service Unavailable/,
   );
-  assert.equal(query503.statusHistory[0].state, 'failure');
   assert.equal(query503.deletedArtifacts.length, 0);
-});
 
-test('prepare(full_review)：同一 run_id 重跑（run_attempt=2）拒绝上一轮 #500.1 占位并在 #500.2 后通过', async () => {
-  const attempt1Only = createPrepareFixture({
-    initialStatuses: [{ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.1' }],
-  });
-  await assert.rejects(
-    () => runFullReviewPrepare(attempt1Only, { runId: '500', runAttempt: '2', pollAttempts: 3 }),
-    /500\.2/,
-  );
-  assert.equal(attempt1Only.dispatched[0].inputs.review_epoch, '500.2');
-  assert.equal(attempt1Only.statusHistory[0].state, 'failure');
-  assert.equal(attempt1Only.deletedArtifacts.length, 0);
-
-  const attempt2Ready = createPrepareFixture({
-    initialStatuses: [{ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.1' }],
-    onStatusQuery: ({ count, statusHistory }) => {
+  const superseded = createPrepareFixture({
+    onStatusQuery: ({ count, currentPr, statusHistory }) => {
       if (count === 2) {
-        statusHistory.unshift({ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.2' });
+        currentPr.body = managedBody({ review_min_run_id: 501, review_min_run_attempt: 1 });
+        statusHistory.unshift({ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #501.1' });
       }
     },
   });
-  const ctx = await runFullReviewPrepare(attempt2Ready, { runId: '500', runAttempt: '2', pollAttempts: 3 });
+  await assert.rejects(
+    () => runFullReviewPrepare(superseded, { runId: '500', runAttempt: '1', pollAttempts: 3 }),
+    /已有更高轮次 501\.1 接管/,
+  );
+  assert.equal(classifyManagement(superseded.currentPr).review_epoch, '501.1');
+  assert.equal(superseded.deletedArtifacts.length, 0);
+});
+
+test('full_review 单调轮次：当前 550.1 时重跑更早 500.2 被拒绝，且同一 run_id 重跑 500.1 -> 500.2 正常通过', async () => {
+  // 1) 当前已处于 550.1，并保有两份 550.1 有效 APPROVE 回执；尝试重跑更早工作流 500.2。
+  const rollbackFixture = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'failure', description: '旧状态' }],
+    artifacts: {
+      [`tri-agent-receipt-pr112-${SHA}-antigravity`]: [{ id: 201, expired: false, workflow_run: { id: 550, head_branch: 'main' } }],
+      [`tri-agent-receipt-pr112-${SHA}-opencode`]: [{ id: 202, expired: false, workflow_run: { id: 550, head_branch: 'main' } }],
+    },
+    receiptPayloads: {
+      201: receipt('antigravity', { run_id: 550, run_attempt: 1 }),
+      202: receipt('opencode', { run_id: 550, run_attempt: 1 }),
+    },
+  });
+
+  await assert.rejects(
+    () => runFullReviewPrepare(rollbackFixture, { runId: '500', runAttempt: '2', pollAttempts: 2 }),
+    /早于或等于当前轮次（当前 550\.1，本次 500\.2）/,
+  );
+  assert.equal(rollbackFixture.dispatched.length, 0);
+  assert.equal(rollbackFixture.deletedArtifacts.length, 0);
+  assert.equal(classifyManagement(rollbackFixture.currentPr).review_epoch, '550.1');
+
+  const gateRes = await beginFullReview({
+    api: rollbackFixture.api, prNumber: 112, sha: SHA, reviewEpoch: '500.2', targetUrl: 'https://g/r/500',
+  });
+  assert.equal(gateRes.accepted, false);
+  assert.match(gateRes.reason, /拒绝回退/);
+  assert.equal(classifyManagement(rollbackFixture.currentPr).review_epoch, '550.1');
+
+  // 若旧工作流（500.2）已留存过更早回执，基线仍稳固停留在 550.1，门禁会拒绝 500.2 回执且采信 550.1。
+  const gatedWith550 = await evaluateGate({ api: rollbackFixture.api, prNumber: 112, expectedSha: SHA });
+  assert.equal(gatedWith550.state, 'success');
+  assert.equal(gatedWith550.review_epoch, '550.1');
+
+  // 2) 同一 run_id 正常重跑：500.1 -> 500.2 必须放行，且拒绝 500.1 的旧占位直到 500.2 生效。
+  let dispatchedEpoch = null;
+  const rerunFixture = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 500, review_min_run_attempt: 1 }),
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.1' }],
+    onDispatch: ({ payload }) => {
+      dispatchedEpoch = payload.inputs.review_epoch;
+    },
+    onStatusQuery: async ({ count, api }) => {
+      if (count === 2 && dispatchedEpoch) {
+        await beginFullReview({ api, prNumber: 112, sha: SHA, reviewEpoch: dispatchedEpoch, targetUrl: 'https://g/r/500' });
+      }
+    },
+  });
+  const ctx = await runFullReviewPrepare(rerunFixture, { runId: '500', runAttempt: '2', pollAttempts: 3 });
   assert.equal(ctx.review_epoch, '500.2');
-  assert.deepEqual(attempt2Ready.deletedArtifacts, [101, 102]);
-  assert.equal(classifyManagement(attempt2Ready.currentPr).review_epoch, '500.2');
+  assert.equal(classifyManagement(rerunFixture.currentPr).review_epoch, '500.2');
+  assert.equal(rerunFixture.statusHistory[0].description, '全量复审 pending #500.2');
+  assert.deepEqual(rerunFixture.deletedArtifacts, [101, 102]);
 });
 
 function makeStoredZip(name, text) {

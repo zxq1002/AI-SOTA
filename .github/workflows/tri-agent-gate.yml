@@ -31,13 +31,13 @@ on:
 permissions:
   contents: read
   statuses: write
-  pull-requests: read
+  pull-requests: write
   actions: read
 
 concurrency:
-  # PR 级串行：全量复审 pending 与最终裁决共享同一组，旧任务不会与新状态交错写回。
+  # PR 级严格串行（不取消进行中任务）：全量复审轮次推进、pending 与最终裁决收敛于此入口。
   group: tri-agent-gate-${{ github.event.pull_request.number || inputs.pr_number }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   evaluate-gate:
@@ -91,7 +91,7 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: 写入全量复审 pending
+      - name: 受理全量复审并写入 pending
         if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode == 'pending'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -102,14 +102,10 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "${REVIEW_EPOCH}" ] || { echo "mode=pending 缺少 review_epoch" >&2; exit 1; }
-          desc="全量复审 pending #${REVIEW_EPOCH}"
-          node scripts/ci/tri-agent-lib.mjs post-status \
+          node scripts/ci/tri-agent-lib.mjs begin-full-review \
             --pr "$PR" \
             --sha "$SHA" \
-            --context tri-agent-gate \
-            --state pending \
-            --review-epoch "$REVIEW_EPOCH" \
-            --description "$desc"
+            --review-epoch "$REVIEW_EPOCH"
 
       - name: 评估双审门禁
         id: gate

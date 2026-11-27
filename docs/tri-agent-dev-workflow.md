@@ -61,7 +61,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 | Job | 运行位置 | 权限 |
 |---|---|---|
-| `prepare` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: read`、`actions: write`、`statuses: write` |
+| `prepare` | GitHub-hosted | `contents: read`、`pull-requests: read`、`issues: read`、`actions: write`、`statuses: read` |
 | `build` / `review` / `revise` | 自托管 | `contents: read`，`persist-credentials: false` |
 | `publish` / `publish-revision` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: read`、`actions: write` |
 | `archive` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: write`、`actions: write` |
@@ -124,7 +124,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 - 存在阻塞意见 → Builder 原地修订 **最多 1 次**，由可信发布 Job 推送新提交，并 `workflow_dispatch` 触发 `review_pr`；
 - 1 次修订后仍有阻塞 → 停止并汇总分歧，由维护者处理；
 - `review_pr` 默认只补缺席或失败方；若首轮因缺席暂停且**尚未使用**自动修订额度，补齐两家后仍可进入 1 次自动修订；已使用则停止，避免无限循环。
-- `review_pr` 带 `full_review=true` 时，可信 `prepare` 先将本轮 `<run_id>.<run_attempt>` 写入纳管标记并同步向 `tri-agent-gate` 写入 `pending` 立即清除旧 `success`，再派发 `tri-agent-gate.yml`（PR 级串行组）写入正式占位；通过组合状态接口确认目标 SHA 的最新生效状态确认为本轮 `#<run_id>.<run_attempt>` 的 `pending` 后才删除历史权威回执并启动两家重审；若占位延迟、被覆盖、取消或 API 异常，则以同一套 SHA 与轮次校验写回 `failure` 并停止，不删除旧回执；任一家缺失/失败都保持阻塞，旧批准不会被复用。
+- `review_pr` 带 `full_review=true` 时，`prepare` 仅按 `(run_id, run_attempt)` 预校验轮次单调递增，并派发 `tri-agent-gate.yml`（`mode=pending`）；全量复审轮次推进、`pending` 占位与最终裁决全部收敛于 `tri-agent-gate.yml` 的 PR 级严格串行入口（`cancel-in-progress: false`）；`begin-full-review` 按数值比较 `(run_id, run_attempt)` 拒绝旧轮次重跑回退，先写 `pending` 并确认其成为目标 SHA 最新生效状态后才推进 PR 纳管标记（写失败则保持本次申请未受理）；`prepare` 通过轮询同时确认 PR 纳管标记轮次与 `tri-agent-gate` 最新生效状态均为本轮 `pending #<run_id>.<run_attempt>` 后才删除历史权威回执并启动两家重审；任一家缺失/失败都保持阻塞，旧批准不会被复用。
 
 两类中断：
 
