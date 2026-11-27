@@ -293,6 +293,11 @@ jobs:
   review:
     name: review
     needs: [prepare, publish]
+    outputs:
+      raw_artifact: ${{ steps.raw-meta.outputs.name }}
+      review_run_id: ${{ steps.raw-meta.outputs.run_id }}
+      review_run_attempt: ${{ steps.raw-meta.outputs.run_attempt }}
+      review_sha: ${{ steps.raw-meta.outputs.sha }}
     if: >-
       always() && needs.prepare.result == 'success' && needs.prepare.outputs.reviewers != '' && needs.prepare.outputs.reviewers != '[]'
       && (needs.publish.result == 'success' || needs.prepare.outputs.action == 'review_pr')
@@ -395,10 +400,22 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: 记录原始回执产物的确切运行与尝试
+        id: raw-meta
+        if: always()
+        run: |
+          set -euo pipefail
+          sha="${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}"
+          attempt="${GITHUB_RUN_ATTEMPT:-1}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "run_id=${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+          echo "run_attempt=${attempt}" >> "$GITHUB_OUTPUT"
+          echo "name=tri-agent-raw-${GITHUB_RUN_ID}-${attempt}-${sha}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: tri-agent-raw-${{ github.run_id }}-${{ github.run_attempt }}-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          name: ${{ steps.raw-meta.outputs.name }}
           path: |
             .tri-agent/review-*.json
             .tri-agent/raw-*.txt.log
@@ -443,12 +460,13 @@ jobs:
           name: tri-agent-context
           path: .tri-agent
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - name: 下载 review 声明的原始回执（仅重跑归档时沿用原尝试产物）
+        if: needs.review.outputs.raw_artifact != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
         continue-on-error: true
         with:
-          pattern: tri-agent-raw-${{ github.run_id }}-${{ github.run_attempt }}-*
+          name: ${{ needs.review.outputs.raw_artifact }}
           path: .tri-agent/raw
-          merge-multiple: true
 
       - name: 校验回执并生成汇总结论
         id: archive
@@ -459,6 +477,10 @@ jobs:
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
           MAX_REVISIONS: ${{ needs.prepare.outputs.max_auto_revisions }}
           REVISIONS_USED: ${{ needs.prepare.outputs.revisions_used }}
+          RAW_REVIEW_RUN_ID: ${{ needs.review.outputs.review_run_id }}
+          RAW_REVIEW_RUN_ATTEMPT: ${{ needs.review.outputs.review_run_attempt }}
+          REVIEW_MIN_RUN_ID: ${{ needs.prepare.outputs.review_min_run_id }}
+          REVIEW_MIN_RUN_ATTEMPT: ${{ needs.prepare.outputs.review_min_run_attempt }}
         run: |
           node scripts/ci/tri-agent-control.mjs archive \
             --action "$ACTION" \
@@ -475,7 +497,11 @@ jobs:
             --revision-out ".tri-agent/revision-request.json" \
             --max-revisions "$MAX_REVISIONS" \
             --revisions-used "$REVISIONS_USED" \
-            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --review-run-id "${RAW_REVIEW_RUN_ID:-$GITHUB_RUN_ID}" \
+            --review-run-attempt "${RAW_REVIEW_RUN_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}" \
+            --review-min-run-id "${REVIEW_MIN_RUN_ID:-}" \
+            --review-min-run-attempt "${REVIEW_MIN_RUN_ATTEMPT:-}"
 
       - name: 归档 codex 权威回执
         if: hashFiles('.tri-agent/receipts/codex/receipt.json') != ''

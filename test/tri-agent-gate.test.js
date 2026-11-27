@@ -573,6 +573,139 @@ test('archive：旧运行/旧尝试的原始回执不会被改写成本轮结果
   }
 });
 
+test('archive：仅重跑归档时用 review 声明的原尝试原始回执接续审核', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-archive-'));
+  const oldRun = process.env.GITHUB_RUN_ID;
+  const oldAttempt = process.env.GITHUB_RUN_ATTEMPT;
+  const oldOut = process.env.GITHUB_OUTPUT;
+  try {
+    const raw = join(dir, 'raw');
+    const existing = join(dir, 'existing');
+    mkdirSync(raw, { recursive: true });
+    mkdirSync(existing, { recursive: true });
+    const base = { schema: 2, pr_number: 114, issue_number: 88, phase: 'code', checked_out_sha: SHA, builder: 'codex', verdict: 'APPROVE', blocking: [], suggestions: [], run_id: 12345, run_attempt: 2 };
+    writeFileSync(join(raw, 'review-antigravity.json'), JSON.stringify({ ...base, reviewer: 'antigravity' }));
+    writeFileSync(join(raw, 'review-opencode.json'), JSON.stringify({ ...base, reviewer: 'opencode' }));
+    process.env.GITHUB_RUN_ID = '12345';
+    process.env.GITHUB_RUN_ATTEMPT = '3';
+    delete process.env.GITHUB_OUTPUT;
+    archive({
+      action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+      'raw-dir': raw, 'existing-dir': existing, 'out-dir': join(dir, 'out'),
+      'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
+      'revision-out': join(dir, 'revision.json'), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
+      'review-run-id': '12345', 'review-run-attempt': '2',
+      'review-min-run-id': '12345', 'review-min-run-attempt': '2',
+    });
+    const summary = JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8'));
+    assert.equal(summary.approved, true);
+    const receipt = JSON.parse(readFileSync(join(dir, 'out', 'antigravity', 'receipt.json'), 'utf8'));
+    assert.equal(receipt.run_id, 12345);
+    assert.equal(receipt.run_attempt, 3);
+    assert.equal(receipt.review_run_id, 12345);
+    assert.equal(receipt.review_run_attempt, 2);
+  } finally {
+    if (oldRun === undefined) delete process.env.GITHUB_RUN_ID; else process.env.GITHUB_RUN_ID = oldRun;
+    if (oldAttempt === undefined) delete process.env.GITHUB_RUN_ATTEMPT; else process.env.GITHUB_RUN_ATTEMPT = oldAttempt;
+    if (oldOut === undefined) delete process.env.GITHUB_OUTPUT; else process.env.GITHUB_OUTPUT = oldOut;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('archive：全量重跑缺少新审核时拒绝旧尝试原始回执', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-archive-'));
+  const oldRun = process.env.GITHUB_RUN_ID;
+  const oldAttempt = process.env.GITHUB_RUN_ATTEMPT;
+  const oldOut = process.env.GITHUB_OUTPUT;
+  try {
+    const raw = join(dir, 'raw');
+    const existing = join(dir, 'existing');
+    mkdirSync(raw, { recursive: true });
+    mkdirSync(existing, { recursive: true });
+    const base = { schema: 2, pr_number: 114, issue_number: 88, phase: 'code', checked_out_sha: SHA, builder: 'codex', verdict: 'APPROVE', blocking: [], suggestions: [], run_id: 12345, run_attempt: 1 };
+    writeFileSync(join(raw, 'review-antigravity.json'), JSON.stringify({ ...base, reviewer: 'antigravity' }));
+    writeFileSync(join(raw, 'review-opencode.json'), JSON.stringify({ ...base, reviewer: 'opencode' }));
+    process.env.GITHUB_RUN_ID = '12345';
+    process.env.GITHUB_RUN_ATTEMPT = '2';
+    delete process.env.GITHUB_OUTPUT;
+    archive({
+      action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+      'raw-dir': raw, 'existing-dir': existing, 'out-dir': join(dir, 'out'),
+      'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
+      'revision-out': join(dir, 'revision.json'), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
+      'review-run-id': '12345', 'review-run-attempt': '2',
+      'review-min-run-id': '12345', 'review-min-run-attempt': '2',
+    });
+    const summary = JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8'));
+    assert.equal(summary.approved, false);
+    assert.equal(summary.paused, true);
+    assert.match(readFileSync(join(dir, 'comment.md'), 'utf8'), /暂停/);
+    assert.equal(existsSync(join(dir, 'out', 'antigravity', 'receipt.json')), false);
+    assert.match(summary.reviewers.antigravity.errors[0], /run_attempt 期望 2，实际 1/);
+  } finally {
+    if (oldRun === undefined) delete process.env.GITHUB_RUN_ID; else process.env.GITHUB_RUN_ID = oldRun;
+    if (oldAttempt === undefined) delete process.env.GITHUB_RUN_ATTEMPT; else process.env.GITHUB_RUN_ATTEMPT = oldAttempt;
+    if (oldOut === undefined) delete process.env.GITHUB_OUTPUT; else process.env.GITHUB_OUTPUT = oldOut;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('archive：连续补审保留原始审核身份，仅旧格式回填', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-archive-'));
+  const oldRun = process.env.GITHUB_RUN_ID;
+  const oldAttempt = process.env.GITHUB_RUN_ATTEMPT;
+  const oldOut = process.env.GITHUB_OUTPUT;
+  try {
+    const base = { schema: 2, pr_number: 114, issue_number: 88, phase: 'code', checked_out_sha: SHA, builder: 'codex', verdict: 'APPROVE', blocking: [], suggestions: [], run_id: 550, run_attempt: 4, review_run_id: 550, review_run_attempt: 4 };
+    mkdirSync(join(dir, 'existing1'), { recursive: true });
+    const writeExisting = (agent) => {
+      writeFileSync(join(dir, 'existing1', `${agent}.json`), JSON.stringify({ ...base, reviewer: agent }));
+    };
+    writeExisting('antigravity');
+    writeExisting('opencode');
+    delete process.env.GITHUB_OUTPUT;
+    const runArchive = (runId, attempt, existingDir, outDir) => {
+      process.env.GITHUB_RUN_ID = String(runId);
+      process.env.GITHUB_RUN_ATTEMPT = String(attempt);
+      archive({
+        action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+        'raw-dir': join(dir, 'raw'), 'existing-dir': existingDir, 'out-dir': outDir,
+        'comment-out': join(dir, `comment-${attempt}.md`), 'summary-out': join(dir, `summary-${attempt}.json`),
+        'revision-out': join(dir, `revision-${attempt}.json`), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
+        'review-min-run-id': '550', 'review-min-run-attempt': '4',
+      });
+      return JSON.parse(readFileSync(join(outDir, 'antigravity', 'receipt.json'), 'utf8'));
+    };
+    const first = runArchive(600, 2, join(dir, 'existing1'), join(dir, 'out1'));
+    assert.equal(first.run_id, 600);
+    assert.equal(first.run_attempt, 2);
+    assert.equal(first.review_run_id, 550);
+    assert.equal(first.review_run_attempt, 4);
+    mkdirSync(join(dir, 'existing2'), { recursive: true });
+    for (const agent of ['antigravity', 'opencode']) {
+      writeFileSync(join(dir, 'existing2', `${agent}.json`), readFileSync(join(dir, 'out1', agent, 'receipt.json')));
+    }
+    const second = runArchive(700, 1, join(dir, 'existing2'), join(dir, 'out2'));
+    assert.equal(second.run_id, 700);
+    assert.equal(second.run_attempt, 1);
+    assert.equal(second.review_run_id, 550);
+    assert.equal(second.review_run_attempt, 4);
+    {
+      const legacyDir = join(dir, 'legacy');
+      mkdirSync(legacyDir, { recursive: true });
+      writeFileSync(join(legacyDir, 'antigravity.json'), JSON.stringify({ ...base, reviewer: 'antigravity', run_id: 600, run_attempt: 5, review_run_id: undefined, review_run_attempt: undefined }));
+      const legacy = runArchive(800, 1, legacyDir, join(dir, 'out3'));
+      assert.equal(legacy.review_run_id, 600);
+      assert.equal(legacy.review_run_attempt, 5);
+    }
+  } finally {
+    if (oldRun === undefined) delete process.env.GITHUB_RUN_ID; else process.env.GITHUB_RUN_ID = oldRun;
+    if (oldAttempt === undefined) delete process.env.GITHUB_RUN_ATTEMPT; else process.env.GITHUB_RUN_ATTEMPT = oldAttempt;
+    if (oldOut === undefined) delete process.env.GITHUB_OUTPUT; else process.env.GITHUB_OUTPUT = oldOut;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('archive：阻塞意见生成修订请求，缺一家则暂停', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-archive-'));
   const oldRun = process.env.GITHUB_RUN_ID;
@@ -950,6 +1083,72 @@ test('prepare(full_review)：确认查询窗口内持续 503 时不删回执并�
   });
   await assert.rejects(
     () => runFullReviewPrepare(fixture, { runId: '600', runAttempt: '1', pollAttempts: 3, pollIntervalMs: 100, clock }),
+    /未被门禁入口受理.*查询门禁受理状态失败/,
+  );
+  assert.equal(fixture.deletedArtifacts.length, 0);
+});
+
+test('prepare(full_review)：主窗口末次查询 503 后仍在确认窗口内重试并受理', async () => {
+  let nowMs = 1_700_000_000_000;
+  const clock = { now: () => nowMs, sleep: async (ms) => { nowMs += ms; } };
+  let dispatchInputs = null;
+  let armed = false;
+  let mainQueries = 0;
+  let heldAccepted = null;
+  const fixture = createPrepareFixture({
+    onDispatch: async ({ payload, statusHistory, api }) => {
+      dispatchInputs = payload.inputs;
+      const result = await beginFullReview({
+        api, prNumber: 112, sha: SHA, reviewEpoch: dispatchInputs.review_epoch, targetUrl: 'https://g/r/600',
+        deadlineMs: Number(dispatchInputs.deadline_ms),
+        confirmDeadlineMs: Number(dispatchInputs.confirm_deadline_ms),
+        now: clock.now, sleep: clock.sleep,
+      });
+      assert.equal(result.accepted, true);
+      // 隐藏受理状态，模拟主窗口内迟迟读不到、末次查询又遇到 503。
+      heldAccepted = statusHistory.shift();
+      assert.match(heldAccepted.description, /全量复审已受理 #600\.1/);
+      armed = true;
+      return null;
+    },
+    onStatusQuery: ({ statusHistory, jsonRes }) => {
+      if (!armed) return null;
+      mainQueries += 1;
+      if (mainQueries === 2) return jsonRes({ message: 'Service Unavailable' }, 503);
+      if (mainQueries === 3 && heldAccepted) statusHistory.unshift(heldAccepted);
+      return null;
+    },
+  });
+  const ctx = await runFullReviewPrepare(fixture, { runId: '600', runAttempt: '1', pollAttempts: 2, pollIntervalMs: 1000, clock });
+  assert.equal(ctx.review_epoch, '600.1');
+  assert.equal(ctx.review_min_run_id, 600);
+  assert.equal(ctx.review_min_run_attempt, 1);
+  assert.ok(mainQueries >= 3);
+  assert.deepEqual(fixture.deletedArtifacts, [101, 102]);
+});
+
+test('prepare(full_review)：主窗口后持续 503 时不删回执并报告确认未读取', async () => {
+  let nowMs = 1_700_000_000_000;
+  const clock = { now: () => nowMs, sleep: async (ms) => { nowMs += ms; } };
+  let dispatchInputs = null;
+  let armed = false;
+  const fixture = createPrepareFixture({
+    onDispatch: async ({ payload, statusHistory, api }) => {
+      dispatchInputs = payload.inputs;
+      await beginFullReview({
+        api, prNumber: 112, sha: SHA, reviewEpoch: dispatchInputs.review_epoch, targetUrl: 'https://g/r/600',
+        deadlineMs: Number(dispatchInputs.deadline_ms),
+        confirmDeadlineMs: Number(dispatchInputs.confirm_deadline_ms),
+        now: clock.now, sleep: clock.sleep,
+      });
+      statusHistory.shift();
+      armed = true;
+      return null;
+    },
+    onStatusQuery: ({ jsonRes }) => (armed ? jsonRes({ message: 'Service Unavailable' }, 503) : null),
+  });
+  await assert.rejects(
+    () => runFullReviewPrepare(fixture, { runId: '600', runAttempt: '1', pollAttempts: 2, pollIntervalMs: 1000, clock }),
     /未被门禁入口受理.*查询门禁受理状态失败/,
   );
   assert.equal(fixture.deletedArtifacts.length, 0);

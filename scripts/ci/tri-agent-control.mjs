@@ -329,6 +329,8 @@ export async function prepare(args, options = {}) {
       let sawPending = false;
       let lastStatus = null;
       let lastReason = '尚未生效';
+      // 主窗口末次查询若因临时错误失败，即使此前未观测到占位，也允许在剩余确认窗口内继续有界重试。
+      let lastQueryFailed = false;
       const checkAcceptedOnce = async () => {
         let latestPr;
         let latestStatus;
@@ -337,9 +339,11 @@ export async function prepare(args, options = {}) {
           latestStatus = await api.getLatestCommitStatus(pr.head.sha, GATE_CONTEXT);
         } catch (error) {
           // 窗口内对网络/5xx/429 查询失败继续轮询；窗口耗尽后由最终错误报告未读取。
+          lastQueryFailed = true;
           lastReason = `全量复审查询门禁受理状态失败：${error.message}`;
           return false;
         }
+        lastQueryFailed = false;
         lastStatus = latestStatus;
         if (latestPr.head?.sha !== pr.head.sha) {
           throw new Error(`全量复审已中止：PR 当前 head 已变化为 ${latestPr.head?.sha || '未知'}`);
@@ -393,7 +397,9 @@ export async function prepare(args, options = {}) {
       // 若已观测到本轮占位且仍在等待门禁发布显式受理确认，
       // 在有界的确认窗口 [deadlineMs, confirmDeadlineMs) 内继续轮询，且每次查询均不得跨越 confirmDeadlineMs。
       const confirmStepMs = pollIntervalMs > 0 ? Math.min(pollIntervalMs, 3000) : 0;
-      while (!accepted && sawPending && isExpectedPendingStatus(lastStatus, reviewEpoch) && now() < confirmDeadlineMs && confirmStepMs > 0) {
+      // 末次查询失败时即使尚未读到占位也继续重试；查询成功后会重新按占位/受理状态收敛。
+      const keepConfirming = () => lastQueryFailed || (sawPending && isExpectedPendingStatus(lastStatus, reviewEpoch));
+      while (!accepted && keepConfirming() && now() < confirmDeadlineMs && confirmStepMs > 0) {
         const remaining = confirmDeadlineMs - now();
         const waitMs = remaining > confirmStepMs
           ? confirmStepMs
@@ -463,6 +469,14 @@ export async function prepare(args, options = {}) {
       revisions_used: revisionsUsed,
       full_review: fullReview,
     });
+    if (fullReview) {
+      // 全量复审在门禁受理后才推进轮次，以本次运行/尝试作为归档读取原始回执的轮次下限。
+      context.review_min_run_id = context.run_id;
+      context.review_min_run_attempt = context.run_attempt;
+    } else {
+      context.review_min_run_id = classification.review_min_run_id ?? undefined;
+      context.review_min_run_attempt = classification.review_min_run_attempt ?? undefined;
+    }
   } else {
     const issueNumber = Number(args.issue);
     if (!Number.isInteger(issueNumber) || issueNumber <= 0) throw new Error(`${action} 缺少 --issue`);
@@ -557,6 +571,8 @@ export async function prepare(args, options = {}) {
     max_auto_revisions: String(context.max_auto_revisions),
     revisions_used: String(context.revisions_used || 0),
     full_review: String(Boolean(context.full_review)),
+    review_min_run_id: Number.isInteger(context.review_min_run_id) ? String(context.review_min_run_id) : undefined,
+    review_min_run_attempt: Number.isInteger(context.review_min_run_attempt) ? String(context.review_min_run_attempt) : undefined,
   });
   console.log(JSON.stringify(context, null, 2));
 }
@@ -815,9 +831,28 @@ export function archive(args) {
   const outDir = ensureDir(args['out-dir'] || join(WORKSPACE(), '.tri-agent/receipts'));
   const runId = Number(process.env.GITHUB_RUN_ID || 0);
   const runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
+  // review Job 通过依赖输出提供原始回执的确切生产运行/尝试；缺省时回退到当前运行（兼容手工调用）。
+  // 仅重跑归档时当前尝试会递增，因此绝不能再用归档自身尝试去要求原始回执。
+  const rawReviewRunId = Number(args['review-run-id'] || 0);
+  const rawReviewRunAttempt = Number(args['review-run-attempt'] || 0);
+  const expectedReviewRunId = Number.isInteger(rawReviewRunId) && rawReviewRunId > 0 ? rawReviewRunId : runId;
+  const expectedReviewRunAttempt = Number.isInteger(rawReviewRunAttempt) && rawReviewRunAttempt > 0
+    ? rawReviewRunAttempt
+    : runAttempt;
+  const minReviewRunId = Number(args['review-min-run-id'] || 0);
+  const minReviewRunAttempt = Number(args['review-min-run-attempt'] || 0);
+  const reviewMin = Number.isInteger(minReviewRunId) && minReviewRunId > 0
+    ? {
+      run_id: minReviewRunId,
+      attempt: Number.isInteger(minReviewRunAttempt) && minReviewRunAttempt > 0 ? minReviewRunAttempt : 1,
+    }
+    : null;
+  const belowReviewMin = (id, attempt) => reviewMin !== null
+    && (id < reviewMin.run_id || (id === reviewMin.run_id && attempt < reviewMin.attempt));
   const revisionsUsed = Number(args['revisions-used'] || 0);
   const reviewers = legalReviewers(builder);
   const records = {};
+  const rawSourceBelowMin = belowReviewMin(expectedReviewRunId, expectedReviewRunAttempt);
 
   for (const reviewer of reviewers) {
     const expected = { pr_number: prNumber, issue_number: issueNumber, phase, checked_out_sha: sha, builder, reviewer };
@@ -829,16 +864,30 @@ export function archive(args) {
     if (existsSync(rawFile)) {
       const parsed = parseReceiptFile(rawFile);
       if (!parsed) errors.push(`${reviewer}：本轮原始回执不是有效 JSON`);
-      else {
-        // 原始回执必须来自本轮/本尝试，绝不把旧原始产物改写成当前运行后放行。
-        const checked = validateReceipt(parsed, { ...expected, run_id: runId, run_attempt: runAttempt });
+      else if (rawSourceBelowMin) {
+        errors.push(`${reviewer}：原始回执来源轮次早于当前复审基线`);
+      } else {
+        // 原始回执必须来自 review Job 声明的确切运行/尝试，绝不把旧原始产物改写成当前运行后放行。
+        const checked = validateReceipt(parsed, {
+          ...expected,
+          run_id: expectedReviewRunId,
+          run_attempt: expectedReviewRunAttempt,
+        });
         if (checked.ok) {
-          receipt = {
+          // 权威回执的 run_id 绑定当前归档运行，原始审核身份保留在 review_run_id/review_run_attempt。
+          const authoritative = validateReceipt({
             ...checked.receipt,
-            review_run_id: Number.isInteger(parsed.review_run_id) ? parsed.review_run_id : checked.receipt.run_id,
-            review_run_attempt: Number.isInteger(parsed.review_run_attempt) ? parsed.review_run_attempt : (checked.receipt.run_attempt ?? 1),
-          };
-          source = '本轮';
+            run_id: runId,
+            run_attempt: runAttempt,
+            review_run_id: expectedReviewRunId,
+            review_run_attempt: expectedReviewRunAttempt,
+          }, expected);
+          if (authoritative.ok) {
+            receipt = authoritative.receipt;
+            source = '本轮';
+          } else {
+            errors.push(`${reviewer}：${authoritative.errors[0]}`);
+          }
         } else {
           errors.push(`${reviewer}：${checked.errors[0]}`);
         }
@@ -848,20 +897,31 @@ export function archive(args) {
       const parsed = parseReceiptFile(existingFile);
       const checked = parsed ? validateReceipt(parsed, expected) : { ok: false, errors: ['已有回执不是有效 JSON'] };
       if (checked.ok) {
-        // 既有回执由本次可信 archive 重新认证并刷新保留期；run_id/run_attempt 绑定当前归档运行，
-        // 保证门禁读取该 Artifact 时 run_id 与来源 workflow_run 一致。
-        const refreshed = validateReceipt({
-          ...checked.receipt,
-          review_run_id: checked.receipt.run_id,
-          review_run_attempt: checked.receipt.run_attempt ?? 1,
-          run_id: runId,
-          run_attempt: runAttempt,
-        }, expected);
-        if (refreshed.ok) {
-          receipt = refreshed.receipt;
-          source = '既有';
+        // 连续补审保留已有原始审核身份；仅在旧格式缺失时从 run_id/run_attempt 回填。
+        const reviewIdentityId = Number.isInteger(checked.receipt.review_run_id) && checked.receipt.review_run_id > 0
+          ? checked.receipt.review_run_id
+          : checked.receipt.run_id;
+        const reviewIdentityAttempt = Number.isInteger(checked.receipt.review_run_attempt) && checked.receipt.review_run_attempt > 0
+          ? checked.receipt.review_run_attempt
+          : (checked.receipt.run_attempt ?? 1);
+        if (belowReviewMin(reviewIdentityId, reviewIdentityAttempt)) {
+          errors.push(`${reviewer}：已有回执来源轮次早于当前复审基线`);
         } else {
-          errors.push(`${reviewer}：${refreshed.errors[0]}`);
+          // 既有回执由本次可信 archive 重新认证并刷新保留期；run_id/run_attempt 绑定当前归档运行，
+          // 保证门禁读取该 Artifact 时 run_id 与来源 workflow_run 一致。
+          const refreshed = validateReceipt({
+            ...checked.receipt,
+            review_run_id: reviewIdentityId,
+            review_run_attempt: reviewIdentityAttempt,
+            run_id: runId,
+            run_attempt: runAttempt,
+          }, expected);
+          if (refreshed.ok) {
+            receipt = refreshed.receipt;
+            source = '既有';
+          } else {
+            errors.push(`${reviewer}：${refreshed.errors[0]}`);
+          }
         }
       } else {
         errors.push(`${reviewer}：${checked.errors[0]}`);
