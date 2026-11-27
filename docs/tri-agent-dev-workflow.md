@@ -99,6 +99,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 - Reviewer 只输出结构化 JSON（`schema: 2`），由可信归档 Job 二次校验并注入 `run_id`；
 - 归档为固定命名的 Actions Artifact：`tri-agent-receipt-pr<PR>-<sha>-<reviewer>`，保留 90 天；
 - 交接目录为 `.tri-agent/` / `.tri-agent-artifacts/`，所有 `upload-artifact` 步骤显式启用 `include-hidden-files: true`，避免默认排除隐藏目录导致上传为空；
+- Reviewer 原始回执 Artifact 名称包含 `run_id`/`run_attempt`/`sha`；归档 Job 只下载本次尝试的产物，并校验原始回执的 `run_id`/`run_attempt` 后再归档，避免重跑时复用旧原始输出；
 - 回执绑定 `pr_number`、`issue_number`、`phase`、`checked_out_sha`、`builder`、`reviewer`、`verdict`、`blocking`、`suggestions`、`run_id` 与可选 `run_attempt`；
 - Artifact 过期、缺失、来源分支不是 `main`、来源工作流不是 `tri-agent-dev.yml`、`run_id` 不匹配或 Schema 无效，均视为缺失并阻塞。
 
@@ -124,7 +125,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 - 存在阻塞意见 → Builder 原地修订 **最多 1 次**，由可信发布 Job 推送新提交，并 `workflow_dispatch` 触发 `review_pr`；
 - 1 次修订后仍有阻塞 → 停止并汇总分歧，由维护者处理；
 - `review_pr` 默认只补缺席或失败方；若首轮因缺席暂停且**尚未使用**自动修订额度，补齐两家后仍可进入 1 次自动修订；已使用则停止，避免无限循环。
-- `review_pr` 带 `full_review=true` 时，`prepare` 仅按 `(run_id, run_attempt)` 预校验轮次单调递增，并携带受理截止时间戳（`deadline_ms`）与确认截止时间戳（`confirm_deadline_ms`）派发 `tri-agent-gate.yml`（`mode=pending`）；全量复审轮次推进、`pending` 两段式占位/确认、纳管元数据同步（`mode=sync-marker`）与最终裁决全部收敛于 `tri-agent-gate.yml` 的 PR 级严格串行入口（`cancel-in-progress: false`）；`begin-full-review` 拒绝超时后的迟到占位并按数值比较 `(run_id, run_attempt)` 拒绝旧轮次重跑回退，先写临时占位 `全量复审占位 #<run_id>.<run_attempt>` 并确认其成为目标 SHA 最新生效状态后，再次复核截止时间（若跨过截止时间则保持原轮次、以有界重试补记 `failure` 并如实反馈是否关闭后返回未受理）才推进 PR 纳管标记（写失败则保持本次申请未受理）；`PATCH` 返回后重新核验 PR/SHA/轮次仍一致并发布显式受理确认状态 `全量复审已受理 #<run_id>.<run_attempt>`；随后以该状态在 GitHub 的 `created_at` 可见时间判断是否在 `confirm_deadline_ms` 前生效；若确认在截止后才可见（即使 HTTP 响应在截止前发起），则保留已单调递增的新轮次（绝不回退），在串行入口内以有界重试补写可重试 `failure` 并如实返回收口结果（持续失败时明确提示占位可能残留及重试指引）；`publish` 发现已有纳管标记元数据无变化时跳过正文更新，确需更新时也通过 `mode=sync-marker` 读取最新正文并保留现有复审轮次；`prepare` 仅在确认状态 `created_at < confirm_deadline_ms`（以可见时间为准，而非查询/HTTP 响应时间）且 PR 纳管标记轮次、`tri-agent-gate` 最新生效状态为 `全量复审已受理 #<run_id>.<run_attempt>` 后，才删除历史权威回执并启动两家重审；任一家缺失/失败都保持阻塞，旧批准不会被复用。
+- `review_pr` 带 `full_review=true` 时，`prepare` 仅按 `(run_id, run_attempt)` 预校验轮次单调递增，并携带受理截止时间戳（`deadline_ms`）与确认截止时间戳（`confirm_deadline_ms`）派发 `tri-agent-gate.yml`（`mode=pending`）；全量复审轮次推进、`pending` 两段式占位/确认、纳管元数据同步（`mode=sync-marker`）与最终裁决全部收敛于 `tri-agent-gate.yml` 的 PR 级严格串行入口（`cancel-in-progress: false`）；`begin-full-review` 拒绝超时后的迟到占位并按数值比较 `(run_id, run_attempt)` 拒绝旧轮次重跑回退，先写临时占位 `全量复审占位 #<run_id>.<run_attempt>` 并确认其成为目标 SHA 最新生效状态后，再次复核截止时间（若跨过截止时间则保持原轮次、以有界重试补记 `failure` 并如实反馈是否关闭后返回未受理）才推进 PR 纳管标记（写失败则保持本次申请未受理）；`PATCH` 返回后重新核验 PR/SHA/轮次仍一致并发布显式受理确认状态 `全量复审已受理 #<run_id>.<run_attempt>`；随后以该状态在 GitHub 的 `created_at` 可见时间（对齐整秒、严格早于截止）判断是否生效；确认优先使用 POST 201 返回记录，回读 503 时不以 failure 撤销已成功写入的确认；`prepare` 查询 503 时在确认窗口内有界重试。若确认在截止后才可见（即使 HTTP 响应在截止前发起），则保留已单调递增的新轮次（绝不回退），在串行入口内以有界重试补写可重试 `failure` 并如实返回收口结果（持续失败时明确提示占位可能残留及重试指引）；`publish` 发现已有纳管标记元数据无变化时跳过正文更新，确需更新时也通过 `mode=sync-marker` 读取最新正文并保留现有复审轮次；`prepare` 仅在确认状态 `created_at < confirm_deadline_ms`（以可见时间为准，而非查询/HTTP 响应时间）且 PR 纳管标记轮次、`tri-agent-gate` 最新生效状态为 `全量复审已受理 #<run_id>.<run_attempt>` 后，才删除历史权威回执并启动两家重审；任一家缺失/失败都保持阻塞，旧批准不会被复用。
 
 两类中断：
 

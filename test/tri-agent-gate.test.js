@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -518,7 +518,7 @@ test('archive：读取真实临时目录并归档有效回执', () => {
     const rawReceipt = (reviewer, extra = {}) => ({
       schema: 2, pr_number: 114, issue_number: 88, phase: 'code',
       checked_out_sha: SHA, builder: 'codex', reviewer,
-      verdict: 'APPROVE', blocking: [], suggestions: [], ...extra,
+      verdict: 'APPROVE', blocking: [], suggestions: [], run_id: 12345, run_attempt: 1, ...extra,
     });
     writeFileSync(join(raw, 'review-antigravity.json'), JSON.stringify(rawReceipt('antigravity')));
     writeFileSync(join(raw, 'review-opencode.json'), JSON.stringify(rawReceipt('opencode')));
@@ -541,6 +541,38 @@ test('archive：读取真实临时目录并归档有效回执', () => {
   }
 });
 
+test('archive：旧运行/旧尝试的原始回执不会被改写成本轮结果', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-archive-'));
+  const oldRun = process.env.GITHUB_RUN_ID;
+  const oldOut = process.env.GITHUB_OUTPUT;
+  try {
+    const raw = join(dir, 'raw');
+    const existing = join(dir, 'existing');
+    mkdirSync(raw, { recursive: true });
+    mkdirSync(existing, { recursive: true });
+    const base = { schema: 2, pr_number: 114, issue_number: 88, phase: 'code', checked_out_sha: SHA, builder: 'codex', verdict: 'APPROVE', blocking: [], suggestions: [] };
+    writeFileSync(join(raw, 'review-antigravity.json'), JSON.stringify({ ...base, reviewer: 'antigravity', run_id: 11111, run_attempt: 1 }));
+    writeFileSync(join(raw, 'review-opencode.json'), JSON.stringify({ ...base, reviewer: 'opencode', run_id: 11111, run_attempt: 1 }));
+    process.env.GITHUB_RUN_ID = '12345';
+    delete process.env.GITHUB_OUTPUT;
+    archive({
+      action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+      'raw-dir': raw, 'existing-dir': existing, 'out-dir': join(dir, 'out'),
+      'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
+      'revision-out': join(dir, 'revision.json'), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
+    });
+    const summary = JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8'));
+    assert.equal(summary.approved, false);
+    assert.equal(summary.paused, true);
+    assert.match(readFileSync(join(dir, 'comment.md'), 'utf8'), /暂停/);
+    assert.equal(existsSync(join(dir, 'out', 'antigravity', 'receipt.json')), false);
+  } finally {
+    if (oldRun === undefined) delete process.env.GITHUB_RUN_ID; else process.env.GITHUB_RUN_ID = oldRun;
+    if (oldOut === undefined) delete process.env.GITHUB_OUTPUT; else process.env.GITHUB_OUTPUT = oldOut;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('archive：阻塞意见生成修订请求，缺一家则暂停', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-archive-'));
   const oldRun = process.env.GITHUB_RUN_ID;
@@ -550,7 +582,7 @@ test('archive：阻塞意见生成修订请求，缺一家则暂停', () => {
     const existing = join(dir, 'existing');
     mkdirSync(raw, { recursive: true });
     mkdirSync(existing, { recursive: true });
-    const base = { schema: 2, pr_number: 114, issue_number: 88, phase: 'code', checked_out_sha: SHA, builder: 'codex' };
+    const base = { schema: 2, pr_number: 114, issue_number: 88, phase: 'code', checked_out_sha: SHA, builder: 'codex', run_id: 12345, run_attempt: 1 };
     writeFileSync(join(raw, 'review-antigravity.json'), JSON.stringify({ ...base, reviewer: 'antigravity', verdict: 'REQUEST_CHANGES', blocking: [{ location: 'src/a.js:1', detail: '需要修复' }], suggestions: [] }));
     writeFileSync(join(raw, 'review-opencode.json'), JSON.stringify({ ...base, reviewer: 'opencode', verdict: 'APPROVE', blocking: [], suggestions: [] }));
     process.env.GITHUB_RUN_ID = '12345';
@@ -772,6 +804,9 @@ test('isStatusVisibleBefore：以 created_at 判定可见时点，不按本地�
   const deadline = Date.parse('2026-11-27T00:00:00Z');
   assert.equal(isStatusVisibleBefore({ created_at: '2026-11-26T23:59:59Z' }, deadline, deadline + 1000), true);
   assert.equal(isStatusVisibleBefore({ created_at: '2026-11-27T00:00:01Z' }, deadline, deadline - 1000), false);
+  assert.equal(isStatusVisibleBefore({ created_at: '2026-11-27T00:00:00Z' }, deadline, deadline - 1000), false);
+  assert.equal(isStatusVisibleBefore({ created_at: '2026-11-27T00:00:00Z' }, deadline + 400, deadline + 1000), false);
+  assert.equal(isStatusVisibleBefore({ created_at: '2026-11-26T23:59:59Z' }, deadline + 400, deadline + 1000), true);
   assert.equal(isStatusVisibleBefore({}, deadline, deadline - 1), true);
 });
 
@@ -868,6 +903,89 @@ test('prepare(full_review)：仅在串行门禁入口受理（推进标记且写
   assert.deepEqual(fixture.deletedArtifacts, [101, 102]);
   assert.deepEqual(ctx.reviewers, ['antigravity', 'opencode']);
   assert.equal(ctx.review_epoch, '500.1');
+});
+
+test('prepare(full_review)：确认查询首次 503 后在确认窗口内重试并受理', async () => {
+  let nowMs = 1_700_000_000_000;
+  const clock = { now: () => nowMs, sleep: async (ms) => { nowMs += ms; } };
+  let gateDone = false;
+  let prepareQueries = 0;
+  const fixture = createPrepareFixture({
+    onDispatch: async ({ payload, api }) => {
+      await beginFullReview({
+        api, prNumber: 112, sha: SHA, reviewEpoch: payload.inputs.review_epoch, targetUrl: 'https://g/r/600',
+        deadlineMs: payload.inputs.deadline_ms, confirmDeadlineMs: payload.inputs.confirm_deadline_ms,
+        now: clock.now, sleep: clock.sleep,
+      });
+      gateDone = true;
+    },
+    onStatusQuery: ({ jsonRes }) => {
+      if (gateDone) {
+        prepareQueries += 1;
+        if (prepareQueries === 1) return jsonRes({ message: 'Service Unavailable' }, 503);
+      }
+      return null;
+    },
+  });
+  const ctx = await runFullReviewPrepare(fixture, { runId: '600', runAttempt: '1', pollAttempts: 4, pollIntervalMs: 1000, clock });
+  assert.equal(ctx.review_epoch, '600.1');
+  assert.ok(prepareQueries >= 2);
+  assert.deepEqual(fixture.deletedArtifacts, [101, 102]);
+});
+
+test('prepare(full_review)：确认查询窗口内持续 503 时不删回执并报告未读取', async () => {
+  let nowMs = 1_700_000_000_000;
+  const clock = { now: () => nowMs, sleep: async (ms) => { nowMs += ms; } };
+  let gateDone = false;
+  const fixture = createPrepareFixture({
+    onDispatch: async ({ payload, api }) => {
+      await beginFullReview({
+        api, prNumber: 112, sha: SHA, reviewEpoch: payload.inputs.review_epoch, targetUrl: 'https://g/r/600',
+        deadlineMs: payload.inputs.deadline_ms, confirmDeadlineMs: payload.inputs.confirm_deadline_ms,
+        now: clock.now, sleep: clock.sleep,
+      });
+      gateDone = true;
+    },
+    onStatusQuery: ({ jsonRes }) => (gateDone ? jsonRes({ message: 'Service Unavailable' }, 503) : null),
+  });
+  await assert.rejects(
+    () => runFullReviewPrepare(fixture, { runId: '600', runAttempt: '1', pollAttempts: 3, pollIntervalMs: 100, clock }),
+    /未被门禁入口受理.*查询门禁受理状态失败/,
+  );
+  assert.equal(fixture.deletedArtifacts.length, 0);
+});
+
+test('beginFullReview：确认 POST 201 已返回时不因回读 503 撤销受理', async () => {
+  const deadline = Date.parse('2026-11-27T00:00:00Z');
+  const confirm = deadline + 2000;
+  const now = deadline - 100;
+  let acceptedCreated = false;
+  let postAcceptedQueries = 0;
+  const fixture = createPrepareFixture({
+    onPostStatus: ({ payload, statusHistory, jsonRes }) => {
+      if (payload.description === formatAcceptedDescription('600.1')) {
+        acceptedCreated = true;
+        const row = { context: GATE_CONTEXT, state: 'pending', description: payload.description, created_at: new Date(confirm - 1000).toISOString() };
+        statusHistory.unshift(row);
+        return jsonRes(row, 201);
+      }
+      return null;
+    },
+    onStatusQuery: ({ jsonRes }) => {
+      if (acceptedCreated) {
+        postAcceptedQueries += 1;
+        return jsonRes({ message: 'Service Unavailable' }, 503);
+      }
+      return null;
+    },
+  });
+  const result = await beginFullReview({
+    api: fixture.api, prNumber: 112, sha: SHA, reviewEpoch: '600.1', targetUrl: 'https://g/r/600',
+    deadlineMs: deadline, confirmDeadlineMs: confirm, now: () => now,
+  });
+  assert.equal(result.accepted, true);
+  assert.equal(postAcceptedQueries, 0);
+  assert.equal(fixture.statusHistory[0].description, '全量复审已受理 #600.1');
 });
 
 test('prepare(full_review) + beginFullReview：串行旧裁决先收口且在途迟到覆盖不推进标记', async () => {

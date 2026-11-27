@@ -226,7 +226,10 @@ export function isStatusVisibleBefore(statusRow, deadlineMs, fallbackNow = null)
   if (!Number.isFinite(deadlineMs)) return true;
   const raw = statusRow?.created_at || statusRow?.updated_at;
   const visibleAt = raw ? Date.parse(raw) : NaN;
-  if (Number.isFinite(visibleAt)) return visibleAt < deadlineMs;
+  if (Number.isFinite(visibleAt)) {
+    // GitHub 状态时间为秒级；把截止对齐到整秒，严格早于截止才受理，同一秒内迟到按超时。
+    return visibleAt < Math.floor(deadlineMs / 1000) * 1000;
+  }
   if (Number.isFinite(fallbackNow)) return fallbackNow < deadlineMs;
   return false;
 }
@@ -408,6 +411,12 @@ export function validateReceipt(raw, expected = {}, { requireRunId = true } = {}
       errors.push(`${key} 期望 ${want}，实际 ${raw[key]}`);
     }
   }
+  if (expected.run_id !== undefined && raw.run_id !== expected.run_id) {
+    errors.push(`run_id 期望 ${expected.run_id}，实际 ${raw.run_id}`);
+  }
+  if (expected.run_attempt !== undefined && (Number.isInteger(raw.run_attempt) ? raw.run_attempt : 1) !== expected.run_attempt) {
+    errors.push(`run_attempt 期望 ${expected.run_attempt}，实际 ${raw.run_attempt}`);
+  }
   if (raw.reviewer && raw.builder && raw.reviewer === raw.builder) errors.push('reviewer 不能与 builder 相同');
   if (Array.isArray(raw.blocking) && Array.isArray(raw.suggestions)) {
     const items = [...raw.blocking, ...raw.suggestions];
@@ -437,6 +446,8 @@ export function validateReceipt(raw, expected = {}, { requireRunId = true } = {}
       suggestions: normalizeItems(raw.suggestions),
       run_id: requireRunId ? raw.run_id : (Number.isInteger(raw.run_id) ? raw.run_id : undefined),
       ...(normalizedAttempt ? { run_attempt: normalizedAttempt } : {}),
+      ...(Number.isInteger(raw.review_run_id) && raw.review_run_id > 0 ? { review_run_id: raw.review_run_id } : {}),
+      ...(Number.isInteger(raw.review_run_attempt) && raw.review_run_attempt > 0 ? { review_run_attempt: raw.review_run_attempt } : {}),
     },
   };
 }
@@ -1068,8 +1079,9 @@ export async function beginFullReview({
     return closeLateConfirm(`全量复审轮次确认已超过截止时间（${new Date(parsedConfirmDeadline).toISOString()}）`);
   }
 
+  let createdStatus;
   try {
-    await api.postStatus(sha, {
+    createdStatus = await api.postStatus(sha, {
       state: 'pending',
       context: GATE_CONTEXT,
       description: formatAcceptedDescription(target.epoch),
@@ -1090,11 +1102,30 @@ export async function beginFullReview({
     throw error;
   }
 
-  let acceptedStatus;
-  try {
-    acceptedStatus = await api.getLatestCommitStatus(sha, GATE_CONTEXT);
-  } catch (error) {
-    return closeLateConfirm(`确认状态回读失败：${error.message}`);
+  // 优先使用 POST 201 返回的状态记录（真实 API 携带 context/description/created_at）；
+  // 只有返回信息不足时才回读，避免回读临时 503 撤销已被发起方采纳的确认。
+  let acceptedStatus = createdStatus && isExpectedAcceptedStatus(createdStatus, target.epoch) ? createdStatus : null;
+  if (!acceptedStatus) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        acceptedStatus = await api.getLatestCommitStatus(sha, GATE_CONTEXT);
+        lastError = null;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (attempt < 3) await sleep(200);
+      }
+    }
+    if (!acceptedStatus) {
+      return {
+        accepted: false,
+        review_epoch: target.epoch,
+        status_closed: false,
+        cleanup_posted: false,
+        reason: `确认写入已返回，但回读状态失败（${lastError?.message || '未知'}）；未改写确认状态，请检查实际状态或触发新的复审尝试`,
+      };
+    }
   }
   if (!isExpectedAcceptedStatus(acceptedStatus, target.epoch)) {
     return closeLateConfirm(`确认状态未保持为受理 #${target.epoch}`);

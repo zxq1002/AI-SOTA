@@ -336,7 +336,9 @@ export async function prepare(args, options = {}) {
           latestPr = await api.getPull(pr.number);
           latestStatus = await api.getLatestCommitStatus(pr.head.sha, GATE_CONTEXT);
         } catch (error) {
-          throw new Error(`全量复审查询门禁受理状态失败：${error.message}`);
+          // 窗口内对网络/5xx/429 查询失败继续轮询；窗口耗尽后由最终错误报告未读取。
+          lastReason = `全量复审查询门禁受理状态失败：${error.message}`;
+          return false;
         }
         lastStatus = latestStatus;
         if (latestPr.head?.sha !== pr.head.sha) {
@@ -401,7 +403,7 @@ export async function prepare(args, options = {}) {
         if (await checkAcceptedOnce()) break;
       }
       if (!accepted) {
-        throw new Error(`全量复审未被门禁入口受理（${pr.head.sha.slice(0, 7)} / ${reviewEpoch}，${lastReason}），已停止启动`);
+        throw new Error(`全量复审未被门禁入口受理（${pr.head.sha.slice(0, 7)} / ${reviewEpoch}，${lastReason}），已停止启动；如确认已受理但查询失败，请触发新的复审尝试恢复`);
       }
       for (const reviewer of reviewers) {
         const artifacts = await api.listArtifacts(artifactName(pr.number, pr.head.sha, reviewer));
@@ -828,10 +830,14 @@ export function archive(args) {
       const parsed = parseReceiptFile(rawFile);
       if (!parsed) errors.push(`${reviewer}：本轮原始回执不是有效 JSON`);
       else {
-        const withRun = { ...parsed, run_id: runId, run_attempt: runAttempt };
-        const checked = validateReceipt(withRun, expected);
+        // 原始回执必须来自本轮/本尝试，绝不把旧原始产物改写成当前运行后放行。
+        const checked = validateReceipt(parsed, { ...expected, run_id: runId, run_attempt: runAttempt });
         if (checked.ok) {
-          receipt = checked.receipt;
+          receipt = {
+            ...checked.receipt,
+            review_run_id: Number.isInteger(parsed.review_run_id) ? parsed.review_run_id : checked.receipt.run_id,
+            review_run_attempt: Number.isInteger(parsed.review_run_attempt) ? parsed.review_run_attempt : (checked.receipt.run_attempt ?? 1),
+          };
           source = '本轮';
         } else {
           errors.push(`${reviewer}：${checked.errors[0]}`);
@@ -844,7 +850,13 @@ export function archive(args) {
       if (checked.ok) {
         // 既有回执由本次可信 archive 重新认证并刷新保留期；run_id/run_attempt 绑定当前归档运行，
         // 保证门禁读取该 Artifact 时 run_id 与来源 workflow_run 一致。
-        const refreshed = validateReceipt({ ...checked.receipt, run_id: runId, run_attempt: runAttempt }, expected);
+        const refreshed = validateReceipt({
+          ...checked.receipt,
+          review_run_id: checked.receipt.run_id,
+          review_run_attempt: checked.receipt.run_attempt ?? 1,
+          run_id: runId,
+          run_attempt: runAttempt,
+        }, expected);
         if (refreshed.ok) {
           receipt = refreshed.receipt;
           source = '既有';
