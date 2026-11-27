@@ -15,7 +15,9 @@ import {
   classifyManagement,
   compareReviewEpochs,
   extractJsonObject,
+  formatAcceptedDescription,
   formatPendingDescription,
+  isExpectedAcceptedStatus,
   isExpectedPendingStatus,
   normalizeReviewEpoch,
   postStatusIfCurrent,
@@ -202,11 +204,15 @@ test('review_epoch 数值比较与 pending 状态精确匹配：区分 .1/.10 �
   assert.equal(compareReviewEpochs('500.2', '550.1'), -1);
   assert.equal(compareReviewEpochs('550.1', '550.1'), 0);
   assert.equal(compareReviewEpochs('550.1', '500.2'), 1);
-  assert.equal(formatPendingDescription('500.10'), '全量复审 pending #500.10');
-  assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.1' }, '500.1'), true);
-  assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #5001.1' }, '500.1'), false);
-  assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.10' }, '500.1'), false);
-  assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'success', description: '全量复审 pending #500.1' }, '500.1'), false);
+  assert.equal(formatPendingDescription('500.10'), '全量复审占位 #500.10');
+  assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审占位 #500.1' }, '500.1'), true);
+  assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审占位 #5001.1' }, '500.1'), false);
+  assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审占位 #500.10' }, '500.1'), false);
+  assert.equal(isExpectedPendingStatus({ context: GATE_CONTEXT, state: 'success', description: '全量复审占位 #500.1' }, '500.1'), false);
+  assert.equal(formatAcceptedDescription('500.10'), '全量复审已受理 #500.10');
+  assert.equal(isExpectedAcceptedStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审已受理 #500.1' }, '500.1'), true);
+  assert.equal(isExpectedAcceptedStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审占位 #500.1' }, '500.1'), false);
+  assert.equal(isExpectedAcceptedStatus({ context: GATE_CONTEXT, state: 'pending', description: '全量复审已受理 #500.10' }, '500.1'), false);
 });
 
 test('classifyManagement：普通分支 + 无标记 = 非纳管', () => {
@@ -781,7 +787,8 @@ test('prepare(full_review)：仅在串行门禁入口受理（推进标记且写
   assert.equal(fixture.dispatched[0].inputs.review_epoch, '500.1');
   assert.equal(classifyManagement(fixture.currentPr).review_epoch, '500.1');
   assert.equal(fixture.statusHistory[0].state, 'pending');
-  assert.equal(fixture.statusHistory[0].description, '全量复审 pending #500.1');
+  assert.equal(fixture.statusHistory[0].description, '全量复审已受理 #500.1');
+  assert.equal(fixture.statusHistory[1].description, '全量复审占位 #500.1');
   assert.deepEqual(fixture.deletedArtifacts, [101, 102]);
   assert.deepEqual(ctx.reviewers, ['antigravity', 'opencode']);
   assert.equal(ctx.review_epoch, '500.1');
@@ -804,8 +811,9 @@ test('prepare(full_review) + beginFullReview：串行旧裁决先收口且在途
   });
   await runFullReviewPrepare(serialized, { runId: '500', runAttempt: '1', pollAttempts: 2 });
   assert.equal(serialized.statusHistory[0].state, 'pending');
-  assert.equal(serialized.statusHistory[0].description, '全量复审 pending #500.1');
-  assert.equal(serialized.statusHistory[1].state, 'success');
+  assert.equal(serialized.statusHistory[0].description, '全量复审已受理 #500.1');
+  assert.equal(serialized.statusHistory[1].description, '全量复审占位 #500.1');
+  assert.equal(serialized.statusHistory[2].state, 'success');
   assert.equal(classifyManagement(serialized.currentPr).review_epoch, '500.1');
   assert.deepEqual(serialized.deletedArtifacts, [101, 102]);
 
@@ -859,10 +867,17 @@ test('beginFullReview + prepare：写 pending 失败或更新标记与补写 fai
     onPatchPull: ({ jsonRes }) => jsonRes({ message: 'PR Update 503' }, 503),
   });
   await assert.rejects(
-    () => beginFullReview({ api: both503.api, prNumber: 112, sha: SHA, reviewEpoch: '500.1', targetUrl: 'https://g/r/500' }),
+    () => beginFullReview({
+      api: both503.api,
+      prNumber: 112,
+      sha: SHA,
+      reviewEpoch: '500.1',
+      targetUrl: 'https://g/r/500',
+      statusCloseRetryDelayMs: 0,
+    }),
     /PR Update 503/,
   );
-  assert.equal(postCount, 2);
+  assert.equal(postCount, 4);
   assert.equal(classifyManagement(both503.currentPr).review_epoch, null);
   await assert.rejects(
     () => runFullReviewPrepare(both503, { runId: '500', runAttempt: '1', pollAttempts: 2 }),
@@ -905,7 +920,7 @@ test('prepare(full_review)：派发/查询 503、占位取消与更高轮次接�
     onStatusQuery: ({ count, currentPr, statusHistory }) => {
       if (count === 2) {
         currentPr.body = managedBody({ review_min_run_id: 501, review_min_run_attempt: 1 });
-        statusHistory.unshift({ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #501.1' });
+        statusHistory.unshift({ context: GATE_CONTEXT, state: 'pending', description: '全量复审占位 #501.1' });
       }
     },
   });
@@ -956,7 +971,7 @@ test('full_review 单调轮次：当前 550.1 时重跑更早 500.2 被拒绝，
   let dispatchedEpoch = null;
   const rerunFixture = createPrepareFixture({
     initialBody: managedBody({ review_min_run_id: 500, review_min_run_attempt: 1 }),
-    initialStatuses: [{ context: GATE_CONTEXT, state: 'pending', description: '全量复审 pending #500.1' }],
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'pending', description: '全量复审占位 #500.1' }],
     onDispatch: ({ payload }) => {
       dispatchedEpoch = payload.inputs.review_epoch;
     },
@@ -969,7 +984,7 @@ test('full_review 单调轮次：当前 550.1 时重跑更早 500.2 被拒绝，
   const ctx = await runFullReviewPrepare(rerunFixture, { runId: '500', runAttempt: '2', pollAttempts: 3 });
   assert.equal(ctx.review_epoch, '500.2');
   assert.equal(classifyManagement(rerunFixture.currentPr).review_epoch, '500.2');
-  assert.equal(rerunFixture.statusHistory[0].description, '全量复审 pending #500.2');
+  assert.equal(rerunFixture.statusHistory[0].description, '全量复审已受理 #500.2');
   assert.deepEqual(rerunFixture.deletedArtifacts, [101, 102]);
 });
 
@@ -1066,7 +1081,7 @@ test('publish 与 full_review 交错：空补丁续做跳过更新，且需要�
     assert.equal(fixture.patchCalls.length, patchesAfterBeginFullReview);
     assert.equal(classifyManagement(fixture.currentPr).review_epoch, '600.1');
     assert.equal(fixture.statusHistory[0].state, 'pending');
-    assert.equal(fixture.statusHistory[0].description, '全量复审 pending #600.1');
+    assert.equal(fixture.statusHistory[0].description, '全量复审已受理 #600.1');
     const gated = await evaluateGate({ api: fixture.api, prNumber: 112, expectedSha: headSha });
     assert.equal(gated.state, 'failure');
     assert.equal(gated.review_epoch, '600.1');
@@ -1231,7 +1246,7 @@ test('beginFullReview 写入 pending 请求跨过截止时间时，不推进轮�
   assert.equal(fixture.patchCalls.length, 0);
   assert.equal(fixture.deletedArtifacts.length, 0);
   assert.equal(fixture.statusHistory[1].state, 'pending');
-  assert.equal(fixture.statusHistory[1].description, '全量复审 pending #600.1');
+  assert.equal(fixture.statusHistory[1].description, '全量复审占位 #600.1');
   assert.equal(fixture.statusHistory[0].state, 'failure');
   assert.match(fixture.statusHistory[0].description, /受理超时 #600\.1/);
 });
@@ -1290,6 +1305,8 @@ test('PATCH 跨截止时间：确认窗口内落地则启动复审，超出确�
   assert.equal(gateResultA?.review_epoch, '600.1');
   assert.equal(classifyManagement(fixtureA.currentPr).review_epoch, '600.1');
   assert.equal(fixtureA.statusHistory[0].state, 'pending');
+  assert.equal(fixtureA.statusHistory[0].description, '全量复审已受理 #600.1');
+  assert.equal(fixtureA.statusHistory[1].description, '全量复审占位 #600.1');
   assert.deepEqual(fixtureA.deletedArtifacts, [101, 102]);
   assert.deepEqual(ctxA.reviewers, ['antigravity', 'opencode']);
   assert.equal(ctxA.confirm_deadline_ms, Number(dispatchedA.confirm_deadline_ms));
@@ -1336,7 +1353,7 @@ test('PATCH 跨截止时间：确认窗口内落地则启动复审，超出确�
 
   await assert.rejects(
     () => runFullReviewPrepare(fixtureB, { runId: '600', runAttempt: '1', pollAttempts: 3, pollIntervalMs: 3000, clock: clockB }),
-    /未被门禁入口受理/,
+    /确认已超过截止时间|未被门禁入口受理/,
   );
   assert.equal(fixtureB.deletedArtifacts.length, 0);
   assert.equal(nowB, Number(dispatchedB.confirm_deadline_ms));
@@ -1348,11 +1365,317 @@ test('PATCH 跨截止时间：确认窗口内落地则启动复审，超出确�
 
   assert.equal(gateResultB?.accepted, false);
   assert.equal(gateResultB?.review_epoch, '600.1');
+  assert.equal(gateResultB?.status_closed, true);
+  assert.equal(gateResultB?.cleanup_posted, true);
   assert.match(gateResultB?.reason || '', /确认已超过截止时间/);
+  assert.match(gateResultB?.reason || '', /关闭待决状态/);
   assert.equal(classifyManagement(fixtureB.currentPr).review_epoch, '600.1');
   assert.equal(fixtureB.deletedArtifacts.length, 0);
   assert.equal(fixtureB.statusHistory[0].state, 'failure');
   assert.match(fixtureB.statusHistory[0].description, /轮次确认超时 #600\.1/);
+});
+
+test('prepare 末次查询跨过确认截止时间时不误受理且不删回执', async () => {
+  // 子场景 1A：PATCH 在确认截止后 +2ms 才完成且暂缓补写 failure，prepare 不应在确认截止处越界放行
+  let now1A = 1_700_000_200_000;
+  let dispatched1A = null;
+  let gatePromise1A = null;
+  let gateResult1A = null;
+  let releasePatch1A = null;
+  const patchGate1A = new Promise((resolve) => { releasePatch1A = resolve; });
+
+  const fixture1A = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'success', description: '双审通过' }],
+    onDispatch: ({ payload, api }) => {
+      dispatched1A = payload.inputs;
+      gatePromise1A = (async () => {
+        gateResult1A = await beginFullReview({
+          api,
+          prNumber: 112,
+          sha: SHA,
+          reviewEpoch: dispatched1A.review_epoch,
+          targetUrl: 'https://g/r/600',
+          deadlineMs: dispatched1A.deadline_ms,
+          confirmDeadlineMs: dispatched1A.confirm_deadline_ms,
+          now: () => now1A,
+        });
+      })();
+    },
+    onPatchPull: async () => {
+      await patchGate1A;
+    },
+  });
+
+  await assert.rejects(
+    () => runFullReviewPrepare(fixture1A, {
+      runId: '600',
+      runAttempt: '1',
+      pollAttempts: 3,
+      pollIntervalMs: 3000,
+      clock: {
+        now: () => now1A,
+        sleep: async (ms) => {
+          now1A += ms;
+          await Promise.resolve();
+        },
+      },
+    }),
+    /未被门禁入口受理/,
+  );
+  assert.equal(fixture1A.deletedArtifacts.length, 0);
+
+  now1A = Number(dispatched1A.confirm_deadline_ms) + 2;
+  releasePatch1A();
+  await gatePromise1A;
+  assert.equal(gateResult1A?.accepted, false);
+  assert.equal(gateResult1A?.status_closed, true);
+  assert.equal(fixture1A.statusHistory[0].state, 'failure');
+  assert.equal(fixture1A.deletedArtifacts.length, 0);
+
+  // 子场景 1B：临近确认截止前的末次查询返回前时钟跨过 confirmDeadlineMs + 2ms，即便远端已呈已受理也不得放行
+  let now1B = 1_700_000_300_000;
+  let dispatched1B = null;
+  let boundaryAdvanced = false;
+
+  const fixture1B = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'success', description: '双审通过' }],
+    onDispatch: ({ payload }) => {
+      dispatched1B = payload.inputs;
+    },
+    onStatusQuery: ({ count, currentPr, statusHistory }) => {
+      if (count === 2) {
+        statusHistory.unshift({ context: GATE_CONTEXT, state: 'pending', description: '全量复审占位 #600.1' });
+      }
+      if (!boundaryAdvanced && dispatched1B && now1B >= Number(dispatched1B.confirm_deadline_ms) - 10) {
+        boundaryAdvanced = true;
+        currentPr.body = managedBody({ review_min_run_id: 600, review_min_run_attempt: 1 });
+        statusHistory.unshift({ context: GATE_CONTEXT, state: 'pending', description: '全量复审已受理 #600.1' });
+        now1B = Number(dispatched1B.confirm_deadline_ms) + 2;
+      }
+    },
+  });
+
+  await assert.rejects(
+    () => runFullReviewPrepare(fixture1B, {
+      runId: '600',
+      runAttempt: '1',
+      pollAttempts: 3,
+      pollIntervalMs: 3000,
+      clock: {
+        now: () => now1B,
+        sleep: async (ms) => { now1B += ms; },
+      },
+    }),
+    /已超过确认截止时间|未被门禁入口受理/,
+  );
+  assert.equal(boundaryAdvanced, true);
+  assert.equal(fixture1B.deletedArtifacts.length, 0);
+});
+
+test('PR 标记早于 PATCH 响应可见时，未收到门禁确认信号前 prepare 不提前受理，迟到响应后双方一致未受理', async () => {
+  let nowMs = 1_700_000_400_000;
+  let dispatchedInputs = null;
+  let gatePromise = null;
+  let gateResult = null;
+  let releasePatch = null;
+  const patchGate = new Promise((resolve) => { releasePatch = resolve; });
+  let sawNewEpochWithHoldInsideWindow = false;
+
+  const fixture = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'success', description: '双审通过' }],
+    onDispatch: ({ payload, api }) => {
+      dispatchedInputs = payload.inputs;
+      gatePromise = (async () => {
+        gateResult = await beginFullReview({
+          api,
+          prNumber: 112,
+          sha: SHA,
+          reviewEpoch: dispatchedInputs.review_epoch,
+          targetUrl: 'https://g/r/600',
+          deadlineMs: dispatchedInputs.deadline_ms,
+          confirmDeadlineMs: dispatchedInputs.confirm_deadline_ms,
+          now: () => nowMs,
+        });
+      })();
+    },
+    onPatchPull: async ({ payload, currentPr }) => {
+      // 模拟 GitHub 服务端已先落盘 PR 正文（600.1 可见），但 PATCH HTTP 响应滞后返回
+      currentPr.body = payload.body;
+      await patchGate;
+    },
+    onStatusQuery: ({ currentPr, statusHistory }) => {
+      if (
+        dispatchedInputs
+        && nowMs < Number(dispatchedInputs.confirm_deadline_ms)
+        && classifyManagement(currentPr).review_epoch === '600.1'
+        && statusHistory[0]?.description === '全量复审占位 #600.1'
+      ) {
+        sawNewEpochWithHoldInsideWindow = true;
+      }
+    },
+  });
+
+  await assert.rejects(
+    () => runFullReviewPrepare(fixture, {
+      runId: '600',
+      runAttempt: '1',
+      pollAttempts: 3,
+      pollIntervalMs: 3000,
+      clock: {
+        now: () => nowMs,
+        sleep: async (ms) => {
+          nowMs += ms;
+          await Promise.resolve();
+        },
+      },
+    }),
+    /未被门禁入口受理/,
+  );
+  assert.equal(sawNewEpochWithHoldInsideWindow, true);
+  assert.equal(fixture.deletedArtifacts.length, 0);
+
+  // PATCH 响应最终在 confirmDeadlineMs + 2000 返回：门禁不得发布“全量复审已受理”，双方一致未受理
+  nowMs = Number(dispatchedInputs.confirm_deadline_ms) + 2000;
+  releasePatch();
+  await gatePromise;
+
+  assert.equal(fixture.statusHistory.some((row) => String(row.description || '').includes('全量复审已受理')), false);
+  assert.equal(gateResult?.accepted, false);
+  assert.equal(gateResult?.review_epoch, '600.1');
+  assert.equal(gateResult?.status_closed, true);
+  assert.equal(gateResult?.cleanup_posted, true);
+  assert.equal(classifyManagement(fixture.currentPr).review_epoch, '600.1');
+  assert.equal(fixture.statusHistory[0].state, 'failure');
+  assert.equal(fixture.deletedArtifacts.length, 0);
+});
+
+test('迟到 PATCH 补写 failure 遭遇 503 时有界重试并如实报告状态（成功 / 持续失败 / head 变化跳过）', async () => {
+  // 3A：迟到 PATCH 后连续 3 次补写 failure 均返回 503，保留 600.1 与原占位并如实告知占位可能残留
+  let now3A = 1_700_000_500_000;
+  const deadline3A = now3A + 6000;
+  const confirmDeadline3A = deadline3A + 15000;
+  let failureAttempts3A = 0;
+
+  const fixture3A = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    onPostStatus: ({ payload, jsonRes }) => {
+      if (payload.state === 'failure') {
+        failureAttempts3A += 1;
+        return jsonRes({ message: 'HTTP 503 Service Unavailable' }, 503);
+      }
+    },
+    onPatchPull: () => {
+      now3A = confirmDeadline3A + 2000;
+    },
+  });
+
+  const res3A = await beginFullReview({
+    api: fixture3A.api,
+    prNumber: 112,
+    sha: SHA,
+    reviewEpoch: '600.1',
+    targetUrl: 'https://g/r/600',
+    deadlineMs: deadline3A,
+    confirmDeadlineMs: confirmDeadline3A,
+    statusCloseRetries: 3,
+    statusCloseRetryDelayMs: 0,
+    now: () => now3A,
+  });
+
+  assert.equal(failureAttempts3A, 3);
+  assert.equal(classifyManagement(fixture3A.currentPr).review_epoch, '600.1');
+  assert.equal(fixture3A.statusHistory[0].state, 'pending');
+  assert.equal(fixture3A.statusHistory[0].description, '全量复审占位 #600.1');
+  assert.equal(res3A.accepted, false);
+  assert.equal(res3A.review_epoch, '600.1');
+  assert.equal(res3A.status_closed, false);
+  assert.equal(res3A.cleanup_posted, false);
+  assert.match(res3A.cleanup_error || '', /503/);
+  assert.match(res3A.reason, /pending 占位可能仍残留/);
+  assert.match(res3A.reason, /新的复审尝试/);
+  assert.doesNotMatch(res3A.reason, /已关闭待决状态/);
+
+  // 3B：首次补写 failure 返回 503，第 2 次重试成功收口
+  let now3B = 1_700_000_600_000;
+  const deadline3B = now3B + 6000;
+  const confirmDeadline3B = deadline3B + 15000;
+  let failureAttempts3B = 0;
+
+  const fixture3B = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    onPostStatus: ({ payload, jsonRes }) => {
+      if (payload.state === 'failure') {
+        failureAttempts3B += 1;
+        if (failureAttempts3B === 1) {
+          return jsonRes({ message: 'HTTP 503 Transient' }, 503);
+        }
+      }
+    },
+    onPatchPull: () => {
+      now3B = confirmDeadline3B + 2000;
+    },
+  });
+
+  const res3B = await beginFullReview({
+    api: fixture3B.api,
+    prNumber: 112,
+    sha: SHA,
+    reviewEpoch: '600.1',
+    targetUrl: 'https://g/r/600',
+    deadlineMs: deadline3B,
+    confirmDeadlineMs: confirmDeadline3B,
+    statusCloseRetries: 3,
+    statusCloseRetryDelayMs: 0,
+    now: () => now3B,
+  });
+
+  assert.equal(failureAttempts3B, 2);
+  assert.equal(res3B.accepted, false);
+  assert.equal(res3B.status_closed, true);
+  assert.equal(res3B.cleanup_posted, true);
+  assert.equal(fixture3B.statusHistory[0].state, 'failure');
+  assert.match(res3B.reason, /关闭待决状态/);
+
+  // 3C：补写阶段 PR head SHA 已切换导致 postStatusIfCurrent 返回 posted: false，不得误报已关闭
+  let now3C = 1_700_000_700_000;
+  const deadline3C = now3C + 6000;
+  const confirmDeadline3C = deadline3C + 15000;
+  let failureAttempts3C = 0;
+
+  const fixture3C = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    onPostStatus: ({ payload }) => {
+      if (payload.state === 'failure') failureAttempts3C += 1;
+    },
+    onPatchPull: ({ payload, currentPr }) => {
+      currentPr.body = payload.body;
+      currentPr.head.sha = 'cccccccccccccccccccccccccccccccccccccccc';
+      now3C = confirmDeadline3C + 2000;
+    },
+  });
+
+  const res3C = await beginFullReview({
+    api: fixture3C.api,
+    prNumber: 112,
+    sha: SHA,
+    reviewEpoch: '600.1',
+    targetUrl: 'https://g/r/600',
+    deadlineMs: deadline3C,
+    confirmDeadlineMs: confirmDeadline3C,
+    statusCloseRetries: 3,
+    statusCloseRetryDelayMs: 0,
+    now: () => now3C,
+  });
+
+  assert.equal(failureAttempts3C, 0);
+  assert.equal(res3C.accepted, false);
+  assert.equal(res3C.status_closed, false);
+  assert.equal(res3C.cleanup_posted, false);
+  assert.match(res3C.reason, /未覆盖门禁状态/);
+  assert.doesNotMatch(res3C.reason, /已关闭待决状态/);
 });
 
 function makeStoredZip(name, text) {

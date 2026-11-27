@@ -27,6 +27,7 @@ import {
   compareReviewEpochs,
   extractJsonObject,
   formatReviewEpoch,
+  isExpectedAcceptedStatus,
   isExpectedPendingStatus,
   legalReviewers,
   normalizeAgent,
@@ -347,15 +348,24 @@ export async function prepare(args, options = {}) {
         if (latestClass.review_epoch && compareReviewEpochs(latestClass.review_epoch, reviewEpoch) > 0) {
           throw new Error(`全量复审已中止：已有更高轮次 ${latestClass.review_epoch} 接管`);
         }
-        if (isExpectedPendingStatus(latestStatus, reviewEpoch)) {
+        const isHold = isExpectedPendingStatus(latestStatus, reviewEpoch);
+        const isConfirmed = isExpectedAcceptedStatus(latestStatus, reviewEpoch);
+        if (isHold || isConfirmed) {
           sawPending = true;
         }
-        if (latestClass.review_epoch === reviewEpoch && isExpectedPendingStatus(latestStatus, reviewEpoch)) {
+        if (latestClass.review_epoch === reviewEpoch && isConfirmed) {
+          // 即使远端已写入确认信号，若查询返回时已跨过确认截止边界仍须拒绝，避免与门禁晚到超时产生相反结论。
+          if (now() >= confirmDeadlineMs) {
+            lastReason = `查询返回时已超过确认截止时间（${new Date(confirmDeadlineMs).toISOString()}）`;
+            return false;
+          }
           accepted = true;
           return true;
         }
         if (latestClass.review_epoch !== reviewEpoch) {
           lastReason = `纳管标记轮次仍为 ${latestClass.review_epoch ?? '无'}`;
+        } else if (isHold) {
+          lastReason = `已写入占位但尚未收到门禁受理确认（${latestStatus.description || ''}）`;
         } else {
           lastReason = `门禁最新状态为 ${latestStatus ? `${latestStatus.state}:${latestStatus.description || ''}` : '无'}`;
         }
@@ -369,20 +379,35 @@ export async function prepare(args, options = {}) {
         }
       }
       if (!accepted && now() < deadlineMs && pollIntervalMs > 0) {
-        await sleep(deadlineMs - now() + 1);
-        await checkAcceptedOnce();
+        if (deadlineMs - now() > 1) {
+          await sleep(deadlineMs - now() - 1);
+          await checkAcceptedOnce();
+        }
+        if (!accepted && now() < deadlineMs) {
+          await sleep(deadlineMs - now());
+        }
       }
-      // 若已观测到本轮 pending 且仅等待 PR 纳管标记 PATCH 落地，
-      // 在有界的确认窗口 [deadlineMs, confirmDeadlineMs) 内继续轮询，避免晚到 PATCH 留下无人接手的 pending。
+      // 若已观测到本轮占位且仍在等待门禁发布显式受理确认，
+      // 在有界的确认窗口 [deadlineMs, confirmDeadlineMs) 内继续轮询，且每次查询均不得跨越 confirmDeadlineMs。
       const confirmStepMs = pollIntervalMs > 0 ? Math.min(pollIntervalMs, 3000) : 0;
       while (!accepted && sawPending && isExpectedPendingStatus(lastStatus, reviewEpoch) && now() < confirmDeadlineMs && confirmStepMs > 0) {
-        const waitMs = Math.min(confirmStepMs, confirmDeadlineMs - now());
+        const remaining = confirmDeadlineMs - now();
+        const waitMs = remaining > confirmStepMs
+          ? confirmStepMs
+          : (remaining > 1 ? remaining - 1 : remaining);
         if (waitMs <= 0) break;
         await sleep(waitMs);
+        if (now() >= confirmDeadlineMs) {
+          lastReason = `已超过确认截止时间（${new Date(confirmDeadlineMs).toISOString()}）`;
+          break;
+        }
         if (await checkAcceptedOnce()) break;
       }
       if (!accepted) {
         throw new Error(`全量复审未被门禁入口受理（${pr.head.sha.slice(0, 7)} / ${reviewEpoch}，${lastReason}），已停止启动`);
+      }
+      if (now() >= confirmDeadlineMs) {
+        throw new Error(`全量复审确认已超过截止时间（${pr.head.sha.slice(0, 7)} / ${reviewEpoch}，${new Date(confirmDeadlineMs).toISOString()}），已停止启动`);
       }
 
       for (const reviewer of reviewers) {

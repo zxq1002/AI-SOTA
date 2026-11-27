@@ -25,6 +25,8 @@ export const CI_CONTEXT = 'ci';
 export const MANAGED_SCHEMA = 1;
 export const RECEIPT_SCHEMA = 2;
 export const DEFAULT_PATCH_CONFIRM_GRACE_MS = 15000;
+export const DEFAULT_STATUS_CLOSE_RETRIES = 3;
+export const DEFAULT_STATUS_CLOSE_RETRY_DELAY_MS = 200;
 const MARKER_RE = /<!--\s*tri-agent-managed\s*\r?\n([\s\S]*?)-->/;
 
 export function parseArgs(argv = process.argv.slice(2)) {
@@ -195,13 +197,25 @@ export function compareReviewEpochs(a, b) {
 export function formatPendingDescription(reviewEpoch) {
   const normalized = normalizeReviewEpoch(reviewEpoch);
   if (!normalized) throw new Error(`全量复审轮次无效：${reviewEpoch}`);
-  return `全量复审 pending #${normalized}`;
+  return `全量复审占位 #${normalized}`;
+}
+
+export function formatAcceptedDescription(reviewEpoch) {
+  const normalized = normalizeReviewEpoch(reviewEpoch);
+  if (!normalized) throw new Error(`全量复审轮次无效：${reviewEpoch}`);
+  return `全量复审已受理 #${normalized}`;
 }
 
 export function isExpectedPendingStatus(statusRow, expectedEpoch) {
   if (!statusRow || typeof statusRow !== 'object') return false;
   if (statusRow.context !== GATE_CONTEXT || statusRow.state !== 'pending') return false;
   return String(statusRow.description || '').trim() === formatPendingDescription(expectedEpoch);
+}
+
+export function isExpectedAcceptedStatus(statusRow, expectedEpoch) {
+  if (!statusRow || typeof statusRow !== 'object') return false;
+  if (statusRow.context !== GATE_CONTEXT || statusRow.state !== 'pending') return false;
+  return String(statusRow.description || '').trim() === formatAcceptedDescription(expectedEpoch);
 }
 
 /**
@@ -734,13 +748,87 @@ export async function postStatusIfCurrent({ api, prNumber, sha, state, context, 
   return { posted: true };
 }
 
+/** 在串行门禁入口内为失败路径补写可重试 failure，返回真实落盘状态。 */
+async function closePendingWithRetry({
+  api,
+  prNumber,
+  sha,
+  description,
+  targetUrl,
+  expectedReviewEpoch,
+  maxAttempts = DEFAULT_STATUS_CLOSE_RETRIES,
+  retryDelayMs = DEFAULT_STATUS_CLOSE_RETRY_DELAY_MS,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+}) {
+  const limit = Math.max(1, Number(maxAttempts) || 1);
+  const delay = Math.max(0, Number(retryDelayMs) || 0);
+  let lastError = null;
+  for (let attempt = 1; attempt <= limit; attempt++) {
+    try {
+      const res = await postStatusIfCurrent({
+        api,
+        prNumber,
+        sha,
+        state: 'failure',
+        context: GATE_CONTEXT,
+        description: truncate(description),
+        targetUrl,
+        expectedReviewEpoch,
+      });
+      if (res.posted) {
+        return { closed: true, posted: true, attempts: attempt, reason: null, error: null };
+      }
+      return {
+        closed: false,
+        posted: false,
+        attempts: attempt,
+        reason: res.reason || '状态写入被跳过',
+        error: null,
+      };
+    } catch (error) {
+      lastError = error;
+      const retryable = !error?.status || error.status >= 500 || error.status === 429;
+      if (!retryable || attempt >= limit) {
+        console.error(`⚠️ 全量复审补写 failure 第 ${attempt}/${limit} 次失败：${error.message}`);
+        return {
+          closed: false,
+          posted: false,
+          attempts: attempt,
+          reason: null,
+          error: lastError?.message || String(lastError),
+        };
+      }
+      if (delay > 0) await sleep(delay);
+    }
+  }
+  return {
+    closed: false,
+    posted: false,
+    attempts: limit,
+    reason: null,
+    error: lastError?.message || '未知写入异常',
+  };
+}
+
+function formatCloseOutcomeNote(closeResult, retainedEpoch) {
+  if (closeResult.closed) {
+    return retainedEpoch
+      ? `已保留单调轮次 ${retainedEpoch} 并补写可重试失败以关闭待决状态`
+      : '已保留原轮次并补写可重试失败以关闭待决状态';
+  }
+  if (closeResult.error) {
+    return `补写失败重试 ${closeResult.attempts} 次后仍出错（${closeResult.error}），当前 pending 占位可能仍残留；已保留当前轮次 ${retainedEpoch ?? '原值'}，请触发新的复审尝试重试`;
+  }
+  return `未覆盖门禁状态（${closeResult.reason}），已保留当前轮次 ${retainedEpoch ?? '原值'}`;
+}
+
 /**
  * 在按 PR 串行的可信门禁入口中原子受理全量复审：
  * 1. 按 (run_id, run_attempt) 单调递增校验，拒绝早于/等于当前轮次的回退请求；
- * 2. 先写入 pending 并确认其成为目标 SHA 最新生效状态后，复核受理截止时间，再推进 PR 纳管标记；
- * 3. 若写 pending、确认或截止复核失败，纳管标记保持不变，本次请求维持未受理；
- * 4. 推进纳管标记后检查确认截止时间，若跨过则保留已推进轮次并补写可重试 failure；
- * 5. 最后复核 pending 未被覆盖，否则尽力补写 failure 并中止。
+ * 2. 先写入临时占位 pending 并确认成为最新状态，复核受理截止时间后再推进 PR 纳管标记；
+ * 3. 若写占位、确认或截止复核失败，纳管标记保持不变并对已写入的占位做有界重试补写 failure；
+ * 4. 推进纳管标记后复核 SHA/轮次与确认截止时间，超限则保留单调轮次并补写 failure（如实反馈是否关闭）；
+ * 5. 全部核验通过且仍在确认窗口内时，发布显式受理确认状态，供发起方核对后启动重审。
  */
 export async function beginFullReview({
   api,
@@ -751,6 +839,9 @@ export async function beginFullReview({
   deadlineMs = null,
   confirmDeadlineMs = null,
   patchConfirmGraceMs = DEFAULT_PATCH_CONFIRM_GRACE_MS,
+  statusCloseRetries = DEFAULT_STATUS_CLOSE_RETRIES,
+  statusCloseRetryDelayMs = DEFAULT_STATUS_CLOSE_RETRY_DELAY_MS,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = () => Date.now(),
 }) {
   const target = parseReviewEpoch(reviewEpoch);
@@ -825,21 +916,25 @@ export async function beginFullReview({
 
   const expiredBeforeMarker = checkDeadline();
   if (expiredBeforeMarker) {
-    try {
-      await postStatusIfCurrent({
-        api,
-        prNumber,
-        sha,
-        state: 'failure',
-        context: GATE_CONTEXT,
-        description: truncate(`全量复审受理超时 #${target.epoch}，已取消本次占位`),
-        targetUrl,
-        expectedReviewEpoch: currentEpoch,
-      });
-    } catch (secondary) {
-      console.error(`⚠️ 全量复审超时后补写 failure 异常：${secondary.message}`);
-    }
-    return expiredBeforeMarker;
+    const closeResult = await closePendingWithRetry({
+      api,
+      prNumber,
+      sha,
+      description: `全量复审受理超时 #${target.epoch}，已取消本次占位`,
+      targetUrl,
+      expectedReviewEpoch: currentEpoch,
+      maxAttempts: statusCloseRetries,
+      retryDelayMs: statusCloseRetryDelayMs,
+      sleep,
+    });
+    return {
+      accepted: false,
+      review_epoch: currentEpoch,
+      status_closed: closeResult.closed,
+      cleanup_posted: closeResult.posted,
+      ...(closeResult.error ? { cleanup_error: closeResult.error } : {}),
+      reason: `${expiredBeforeMarker.reason}；${formatCloseOutcomeNote(closeResult, currentEpoch)}`,
+    };
   }
 
   const nextMarker = {
@@ -855,62 +950,131 @@ export async function beginFullReview({
   try {
     await api.updatePull(prNumber, { body: nextBody });
   } catch (error) {
-    try {
-      await postStatusIfCurrent({
-        api,
-        prNumber,
-        sha,
-        state: 'failure',
-        context: GATE_CONTEXT,
-        description: truncate(`全量复审受理失败 #${target.epoch}：更新纳管标记失败`),
-        targetUrl,
-        expectedReviewEpoch: currentEpoch,
-      });
-    } catch (secondary) {
-      console.error(`⚠️ 全量复审受理失败后补写 failure 异常：${secondary.message}`);
-    }
+    await closePendingWithRetry({
+      api,
+      prNumber,
+      sha,
+      description: `全量复审受理失败 #${target.epoch}：更新纳管标记失败`,
+      targetUrl,
+      expectedReviewEpoch: currentEpoch,
+      maxAttempts: statusCloseRetries,
+      retryDelayMs: statusCloseRetryDelayMs,
+      sleep,
+    });
     throw error;
   }
 
-  if (parsedConfirmDeadline !== null && now() >= parsedConfirmDeadline) {
-    try {
-      await postStatusIfCurrent({
-        api,
-        prNumber,
-        sha,
-        state: 'failure',
-        context: GATE_CONTEXT,
-        description: truncate(`全量复审轮次确认超时 #${target.epoch}，请重试`),
-        targetUrl,
-        expectedReviewEpoch: target.epoch,
-      });
-    } catch (secondary) {
-      console.error(`⚠️ 全量复审确认超时后补写 failure 异常：${secondary.message}`);
-    }
+  const closeLateConfirm = async () => {
+    const closeResult = await closePendingWithRetry({
+      api,
+      prNumber,
+      sha,
+      description: `全量复审轮次确认超时 #${target.epoch}，请重试`,
+      targetUrl,
+      expectedReviewEpoch: target.epoch,
+      maxAttempts: statusCloseRetries,
+      retryDelayMs: statusCloseRetryDelayMs,
+      sleep,
+    });
     return {
       accepted: false,
       review_epoch: target.epoch,
-      reason: `全量复审轮次确认已超过截止时间（${new Date(parsedConfirmDeadline).toISOString()}），已保留单调轮次并关闭待决状态`,
+      status_closed: closeResult.closed,
+      cleanup_posted: closeResult.posted,
+      ...(closeResult.error ? { cleanup_error: closeResult.error } : {}),
+      reason: `全量复审轮次确认已超过截止时间（${new Date(parsedConfirmDeadline).toISOString()}）；${formatCloseOutcomeNote(closeResult, target.epoch)}`,
     };
+  };
+
+  if (parsedConfirmDeadline !== null && now() >= parsedConfirmDeadline) {
+    return closeLateConfirm();
   }
 
   const latestAfter = await api.getLatestCommitStatus(sha, GATE_CONTEXT);
   if (!isExpectedPendingStatus(latestAfter, target.epoch)) {
-    try {
-      await postStatusIfCurrent({
-        api,
-        prNumber,
-        sha,
-        state: 'failure',
-        context: GATE_CONTEXT,
-        description: truncate(`全量复审 pending 已被覆盖 #${target.epoch}，旧批准已作废`),
-        targetUrl,
-        expectedReviewEpoch: target.epoch,
-      });
-    } catch (secondary) {
-      console.error(`⚠️ 全量复审 pending 被覆盖后补写 failure 异常：${secondary.message}`);
-    }
+    await closePendingWithRetry({
+      api,
+      prNumber,
+      sha,
+      description: `全量复审 pending 已被覆盖 #${target.epoch}，旧批准已作废`,
+      targetUrl,
+      expectedReviewEpoch: target.epoch,
+      maxAttempts: statusCloseRetries,
+      retryDelayMs: statusCloseRetryDelayMs,
+      sleep,
+    });
     throw new Error(`全量复审 pending 在更新轮次后已被覆盖（${sha.slice(0, 7)} / ${target.epoch}）`);
+  }
+
+  // 发布确认信号前再次核验 PR 状态、head SHA 与纳管轮次，避免 PATCH 返回期间发生提交变更或高轮次接管。
+  const confirmPr = await api.getPull(prNumber);
+  if (confirmPr.state !== 'open') {
+    const closeResult = await closePendingWithRetry({
+      api,
+      prNumber,
+      sha,
+      description: `全量复审中止 #${target.epoch}：PR 已非打开状态`,
+      targetUrl,
+      expectedReviewEpoch: target.epoch,
+      maxAttempts: statusCloseRetries,
+      retryDelayMs: statusCloseRetryDelayMs,
+      sleep,
+    });
+    return {
+      accepted: false,
+      review_epoch: target.epoch,
+      status_closed: closeResult.closed,
+      cleanup_posted: closeResult.posted,
+      ...(closeResult.error ? { cleanup_error: closeResult.error } : {}),
+      reason: `PR 已非打开状态，终止确认；${formatCloseOutcomeNote(closeResult, target.epoch)}`,
+    };
+  }
+  if (confirmPr.head?.sha !== sha) {
+    return {
+      accepted: false,
+      review_epoch: target.epoch,
+      status_closed: false,
+      cleanup_posted: false,
+      reason: `PR 当前 head 已变化为 ${confirmPr.head?.sha || '未知'}，跳过旧 SHA 确认`,
+    };
+  }
+  const confirmClass = classifyManagement(confirmPr);
+  if (confirmClass.error || confirmClass.review_epoch !== target.epoch) {
+    return {
+      accepted: false,
+      review_epoch: target.epoch,
+      status_closed: false,
+      cleanup_posted: false,
+      reason: confirmClass.error
+        ? `纳管标记校验失败：${confirmClass.error}`
+        : `PR 纳管轮次已变化为 ${confirmClass.review_epoch ?? '无'}，跳过过时确认`,
+    };
+  }
+
+  if (parsedConfirmDeadline !== null && now() >= parsedConfirmDeadline) {
+    return closeLateConfirm();
+  }
+
+  try {
+    await api.postStatus(sha, {
+      state: 'pending',
+      context: GATE_CONTEXT,
+      description: formatAcceptedDescription(target.epoch),
+      target_url: targetUrl,
+    });
+  } catch (error) {
+    await closePendingWithRetry({
+      api,
+      prNumber,
+      sha,
+      description: `全量复审受理失败 #${target.epoch}：写入确认信号失败`,
+      targetUrl,
+      expectedReviewEpoch: target.epoch,
+      maxAttempts: statusCloseRetries,
+      retryDelayMs: statusCloseRetryDelayMs,
+      sleep,
+    });
+    throw error;
   }
 
   return { accepted: true, review_epoch: target.epoch };
