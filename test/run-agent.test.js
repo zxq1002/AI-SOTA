@@ -22,9 +22,9 @@ function setupAgent(body) {
   return { dir, prompt, work, out };
 }
 
-function run(fixture) {
+function run(fixture, extraEnv = {}) {
   return spawnSync('bash', [SCRIPT, 'antigravity', 'reviewer', fixture.prompt, fixture.work, fixture.out], {
-    env: { HOME: fixture.dir, PATH: '/usr/bin:/bin', LANG: 'C' },
+    env: { HOME: fixture.dir, PATH: '/usr/bin:/bin', LANG: 'C', ...extraEnv },
     encoding: 'utf8',
     timeout: 20000,
   });
@@ -56,6 +56,16 @@ test('run-agent.sh：stdout 中的限流输出归类为退出码 11', () => {
   try {
     const result = run(fixture);
     assert.equal(result.status, 11, result.stderr);
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test('run-agent.sh：单次调用超时返回 124，不阻塞后续任务', () => {
+  const fixture = setupAgent("sleep 10; printf 'late\\n'");
+  try {
+    const result = run(fixture, { TRI_AGENT_TIMEOUT_SECONDS: '1' });
+    assert.equal(result.status, 124, result.stderr);
   } finally {
     rmSync(fixture.dir, { recursive: true, force: true });
   }

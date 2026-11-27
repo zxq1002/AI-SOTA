@@ -575,10 +575,22 @@ export class GitHubApi {
 }
 
 /** 仅在目标 SHA 仍是 PR 当前 head 时写入 Commit Status，避免竞态覆盖新提交。 */
-export async function postStatusIfCurrent({ api, prNumber, sha, state, context, description, targetUrl }) {
+export async function postStatusIfCurrent({ api, prNumber, sha, state, context, description, targetUrl, expectedReviewEpoch }) {
   const pr = await api.getPull(prNumber);
   if (pr.head?.sha !== sha) {
     return { posted: false, reason: `PR 当前 head 已变化为 ${pr.head?.sha || '未知'}，跳过写入旧 SHA 状态` };
+  }
+  if (expectedReviewEpoch !== undefined) {
+    const classification = classifyManagement(pr);
+    if (classification.error) {
+      return { posted: false, reason: '纳管标记在写入前失效，跳过状态写入' };
+    }
+    if (classification.managed && classification.review_min_run_id !== expectedReviewEpoch) {
+      return {
+        posted: false,
+        reason: `复审轮次已变化（计算时 ${expectedReviewEpoch ?? '无'}，当前 ${classification.review_min_run_id ?? '无'}），跳过旧结论写入`,
+      };
+    }
   }
   await api.postStatus(sha, { state, context, description, target_url: targetUrl });
   return { posted: true };
@@ -705,6 +717,9 @@ async function main() {
     const repo = process.env.GITHUB_REPOSITORY;
     const runId = process.env.GITHUB_RUN_ID;
     const targetUrl = args['target-url'] || (repo && runId ? `${process.env.GITHUB_SERVER_URL || 'https://github.com'}/${repo}/actions/runs/${runId}` : undefined);
+    const expectedReviewEpoch = args['review-epoch'] === undefined
+      ? undefined
+      : (args['review-epoch'] === '' ? null : Number(args['review-epoch']));
     const result = await postStatusIfCurrent({
       api: defaultApi(),
       prNumber,
@@ -713,6 +728,7 @@ async function main() {
       context,
       description: args.description || '',
       targetUrl,
+      expectedReviewEpoch,
     });
     console.log(JSON.stringify(result));
     return;

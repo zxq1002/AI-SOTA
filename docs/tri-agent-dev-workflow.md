@@ -173,7 +173,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 ## 8. 安全边界与订阅计费
 
 - `run-agent.sh` 启动任何 CLI 前强制 `unset`：`OPENAI_API_KEY`、`OPENAI_API_BASE`、`OPENAI_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_APPLICATION_CREDENTIALS`、`OPENROUTER_API_KEY`、`GITHUB_TOKEN`、`GH_TOKEN`；
-- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`；OpenCode Builder 使用 `build` + `--auto`，Reviewer 使用 `plan` Agent 且不加 `--auto`；
+- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`；OpenCode Builder 使用 `build` + `--auto`，Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；
 - Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
 - Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
 - OpenCode 只允许 `opencode-go/` 前缀的 Go 订阅模型，防止按量回退；

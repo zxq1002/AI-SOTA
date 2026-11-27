@@ -128,6 +128,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
     description: truncate(`双审通过：${approved.join('、')}`),
     details: [],
     approved,
+    review_epoch: classification.review_min_run_id,
   };
 }
 
@@ -175,6 +176,7 @@ async function main() {
         context: GATE_CONTEXT,
         description: result.description,
         targetUrl,
+        expectedReviewEpoch: result.review_epoch,
       });
       console.log(JSON.stringify(posted));
     } catch (error) {
@@ -189,6 +191,7 @@ async function main() {
     state: result.state,
     description: result.description,
     managed: String(result.managed),
+    review_epoch: result.review_epoch === undefined || result.review_epoch === null ? '' : String(result.review_epoch),
   });
 }
 

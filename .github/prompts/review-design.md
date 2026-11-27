@@ -27,7 +27,7 @@ Issue 正文：
 ## 审核方式
 
 - **只读审核**：不得修改、创建或删除任何文件，不得安装依赖，不得执行会写工作区的命令。
-- 允许使用 `git diff {{BASE_SHA}}...{{HEAD_SHA}}`、`rg`、`sed`、`cat` 等只读命令核对仓库现状。
+- 允许使用只读文件工具，以及 `git diff {{BASE_SHA}}...{{HEAD_SHA}}`、`git status`、`git log`、`git show`、`rg`；不要使用 `sed`、`cat` 等未授权的 shell 命令。
 - 先读 `docs/development.md`、`docs/security.md` 与 `scripts/check-pre-merge.mjs` 的检查口径，再对照方案与现有代码/文档/测试判断可行性。
 
 ## 逐项检查

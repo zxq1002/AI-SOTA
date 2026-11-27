@@ -347,6 +347,7 @@ jobs:
           SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
           PLAN_PATH: ${{ needs.publish.outputs.plan_path || needs.prepare.outputs.plan_path }}
           REVIEWERS: ${{ needs.prepare.outputs.reviewers }}
+          TRI_AGENT_TIMEOUT_SECONDS: '2700'
         run: |
           set -euo pipefail
           template="$RUNNER_TEMP/control/review-design.md"

@@ -12,6 +12,7 @@ import {
   GitHubApi,
   classifyManagement,
   extractJsonObject,
+  postStatusIfCurrent,
   readZipEntry,
   renderManagedMarker,
   validateReceipt,
@@ -166,6 +167,20 @@ test('门禁：读取 PR 异常时阻塞（Fail-Closed）', async () => {
 test('门禁：已关闭 PR 不再视为通过', async () => {
   const result = await evaluateGate({ api: fakeApi({ pull: pr({ state: 'closed', body: managedBody() }) }), prNumber: 112, expectedSha: SHA });
   assert.equal(result.state, 'failure');
+});
+
+test('postStatusIfCurrent：复审轮次变化时拒绝旧结论写回', async () => {
+  let posted = 0;
+  const api = {
+    getPull: async () => pr({ body: managedBody({ review_min_run_id: 200 }) }),
+    postStatus: async () => { posted += 1; },
+  };
+  const stale = await postStatusIfCurrent({ api, prNumber: 112, sha: SHA, state: 'success', context: 'tri-agent-gate', description: '旧结论', expectedReviewEpoch: 100 });
+  assert.equal(stale.posted, false);
+  assert.equal(posted, 0);
+  const current = await postStatusIfCurrent({ api, prNumber: 112, sha: SHA, state: 'success', context: 'tri-agent-gate', description: '当前结论', expectedReviewEpoch: 200 });
+  assert.equal(current.posted, true);
+  assert.equal(posted, 1);
 });
 
 test('classifyManagement：普通分支 + 无标记 = 非纳管', () => {

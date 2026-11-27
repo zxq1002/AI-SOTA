@@ -40,6 +40,28 @@ case "$AGENT" in
 esac
 command -v "$BIN" >/dev/null 2>&1 || { echo "未安装 CLI：$AGENT（期望命令 $BIN）" >&2; exit 1; }
 
+# 单次调用硬超时：用独立进程组启动，超时后整组终止，避免一家卡住另一家。
+if [ -n "${TRI_AGENT_TIMEOUT_SECONDS:-}" ] && [ "$TRI_AGENT_TIMEOUT_SECONDS" != "0" ] && [ -z "${TRI_AGENT_TIMEOUT_WRAPPED:-}" ]; then
+  export TRI_AGENT_TIMEOUT_WRAPPED=1
+  exec python3 -c '
+import os, signal, subprocess, sys
+timeout = float(os.environ["TRI_AGENT_TIMEOUT_SECONDS"])
+p = subprocess.Popen(["bash", *sys.argv[1:]], start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=timeout))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        p.wait(timeout=5)
+    except Exception:
+        pass
+    sys.exit(124)
+' "$0" "$@"
+fi
+
 # 仅允许订阅凭据：清除按量 API 与 GitHub 令牌，避免 CLI 静默回退到按量计费或越权写入。
 unset OPENAI_API_KEY OPENAI_API_BASE OPENAI_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_BASE_URL \
       GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS OPENROUTER_API_KEY \
@@ -67,8 +89,7 @@ run_agy() {
   [ "$ROLE" = "builder" ] && mode="accept-edits"
   local prompt_text
   prompt_text="$(cat "$PROMPT")"
-  local cmd=("$BIN" -p "$prompt_text" --mode "$mode" --output-format text)
-  if [ "$ROLE" = "reviewer" ]; then cmd+=(--sandbox); fi
+  local cmd=("$BIN" -p "$prompt_text" --mode "$mode" --output-format text --sandbox)
   if [ -n "${TRI_AGENT_AGY_MODEL:-}" ]; then cmd+=(--model "$TRI_AGENT_AGY_MODEL"); fi
   if [ -n "${TRI_AGENT_AGY_EFFORT:-}" ]; then cmd+=(--effort "$TRI_AGENT_AGY_EFFORT"); fi
   # 不启用 --dangerously-skip-permissions：Builder 依赖 accept-edits，Reviewer 依赖 sandbox + plan。
@@ -89,7 +110,15 @@ run_opencode() {
   # 只有 Builder 自动批准编辑；Reviewer 使用 plan Agent 且不加 --auto，避免写计划文件或执行变更命令。
   [ "$ROLE" = "builder" ] && cmd+=(--auto)
   cmd+=("$prompt_text")
-  ( cd "$WORKDIR" && "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
+  local config
+  if [ "$ROLE" = "builder" ]; then
+    # Builder 只允许项目内写操作；禁止外部目录、联网抓取与搜索。
+    config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"}]}'
+  else
+    # Reviewer 禁止编辑与外部目录，只允许只读 git/rg 命令。
+    config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"edit","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"},{"action":"shell","resource":"git diff *","effect":"allow"},{"action":"shell","resource":"git status *","effect":"allow"},{"action":"shell","resource":"git log *","effect":"allow"},{"action":"shell","resource":"git show *","effect":"allow"},{"action":"shell","resource":"rg *","effect":"allow"}]}'
+  fi
+  ( cd "$WORKDIR" && OPENCODE_CONFIG_CONTENT="$config" "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
 }
 
 case "$AGENT" in
