@@ -369,7 +369,21 @@ test('GitHubApi.findReceipt：按原始审核身份而非归档运行尝试校�
   assert.equal(continued.receipt.review_run_id, 600);
   assert.equal(continued.receipt.review_run_attempt, 1);
 
+  // 较早的普通补审运行只刷新封装：原审核 600.1 满足下限 600.1，仍应放行。
+  api.listArtifacts = async () => [{ id: 7, expired: false, workflow_run: { id: 590, head_branch: 'main' } }];
+  api.getWorkflowRun = async () => ({ path: '.github/workflows/tri-agent-dev.yml' });
+  api.downloadArtifactZip = async () => makeStoredZip('receipt.json', JSON.stringify(receipt('antigravity', {
+    run_id: 590, run_attempt: 2, review_run_id: 600, review_run_attempt: 1,
+  })));
+  const earlierArchive = await api.findReceipt({
+    prNumber: 112, sha: SHA, phase: 'code', builder: 'codex', reviewer: 'antigravity', issueNumber: 88,
+    minRunId: 600, minRunAttempt: 1,
+  });
+  assert.equal(earlierArchive.ok, true);
+  assert.equal(earlierArchive.receipt.review_run_id, 600);
+
   // 全量复审已推进到 600.2，旧审核 600.1 即使封装到 600.2 也必须拒绝。
+  api.listArtifacts = async () => [{ id: 8, expired: false, workflow_run: { id: 600, head_branch: 'main' } }];
   api.downloadArtifactZip = async () => withIdentity({ review_run_id: 600, review_run_attempt: 1 });
   const staleAttempt = await api.findReceipt({
     prNumber: 112, sha: SHA, phase: 'code', builder: 'codex', reviewer: 'antigravity', issueNumber: 88,

@@ -710,9 +710,8 @@ export class GitHubApi {
     if (!Number.isInteger(run.id) || run.id <= 0) {
       return { ok: false, reason: `${reviewer} 回执缺少来源运行 id` };
     }
-    if (minRunId !== null && run.id < minRunId) {
-      return { ok: false, reason: `${reviewer} 回执来源运行早于全量复审基线` };
-    }
+    // 不能用归档运行编号提前判定下限：较早的普通补审运行可能刚刷新了合法审核的封装，
+    // 真实下限在解析回执后按原审核身份 review_run_id/review_run_attempt 判定。
     if (run.head_branch !== 'main') {
       return { ok: false, reason: `${reviewer} 回执来源分支非 main` };
     }
