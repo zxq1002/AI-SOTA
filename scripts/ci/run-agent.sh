@@ -26,8 +26,8 @@ if [ -z "$AGENT" ] || [ -z "$ROLE" ] || [ -z "$PROMPT" ] || [ -z "$WORKDIR" ] ||
   echo "用法：run-agent.sh <codex|antigravity|opencode> <builder|reviewer> <prompt_file> <workdir> <output_file>" >&2
   exit 2
 fi
-case "$AGENT" in codex|antigravity|opencode) ;; *) echo "未知 Agent：$AGENT" >&2; exit 2 ;; esac
-case "$ROLE" in builder|reviewer) ;; *) echo "未知角色：$ROLE" >&2; exit 2 ;; esac
+case "$AGENT" in codex|antigravity|opencode) ;; *) echo "未知 Agent：${AGENT}" >&2; exit 2 ;; esac
+case "$ROLE" in builder|reviewer) ;; *) echo "未知角色：${ROLE}" >&2; exit 2 ;; esac
 [ -f "$PROMPT" ] || { echo "提示词不存在：$PROMPT" >&2; exit 2; }
 [ -d "$WORKDIR" ] || { echo "工作目录不存在：$WORKDIR" >&2; exit 2; }
 
@@ -38,7 +38,7 @@ case "$AGENT" in
   antigravity) BIN=agy ;;
   opencode) BIN=opencode ;;
 esac
-command -v "$BIN" >/dev/null 2>&1 || { echo "未安装 CLI：$AGENT（期望命令 $BIN）" >&2; exit 1; }
+command -v "$BIN" >/dev/null 2>&1 || { echo "未安装 CLI：${AGENT}（期望命令 ${BIN}）" >&2; exit 1; }
 
 # 单次调用硬超时：用独立进程组启动，超时后整组终止，避免一家卡住另一家。
 if [ -n "${TRI_AGENT_TIMEOUT_SECONDS:-}" ] && [ "$TRI_AGENT_TIMEOUT_SECONDS" != "0" ] && [ -z "${TRI_AGENT_TIMEOUT_WRAPPED:-}" ]; then
@@ -112,8 +112,8 @@ run_opencode() {
   cmd+=("$prompt_text")
   local config
   if [ "$ROLE" = "builder" ]; then
-    # Builder 只允许项目内写操作；禁止外部目录、联网抓取与搜索。
-    config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"}]}'
+    # Builder 只允许项目内写操作；禁止外部目录/联网，并把 shell 限定在开发与自检命令。
+    config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"},{"action":"shell","resource":"git diff *","effect":"allow"},{"action":"shell","resource":"git status *","effect":"allow"},{"action":"shell","resource":"git log *","effect":"allow"},{"action":"shell","resource":"git show *","effect":"allow"},{"action":"shell","resource":"rg *","effect":"allow"},{"action":"shell","resource":"npm ci --ignore-scripts *","effect":"allow"},{"action":"shell","resource":"npm test *","effect":"allow"},{"action":"shell","resource":"npm run check:sensitive *","effect":"allow"},{"action":"shell","resource":"npm run check:pre-merge *","effect":"allow"},{"action":"shell","resource":"ALLOW_STALE_DISCUSSION_LOCK=1 npm run check:pre-merge *","effect":"allow"},{"action":"shell","resource":"npm run vendor *","effect":"allow"},{"action":"shell","resource":"node --test *","effect":"allow"},{"action":"shell","resource":"python3 -m unittest *","effect":"allow"},{"action":"shell","resource":"python3 -m py_compile *","effect":"allow"}]}'
   else
     # Reviewer 禁止编辑与外部目录，只允许只读 git/rg 命令。
     config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"edit","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"},{"action":"shell","resource":"git diff *","effect":"allow"},{"action":"shell","resource":"git status *","effect":"allow"},{"action":"shell","resource":"git log *","effect":"allow"},{"action":"shell","resource":"git show *","effect":"allow"},{"action":"shell","resource":"rg *","effect":"allow"}]}'
@@ -131,21 +131,21 @@ code=$?
 if [ "$code" -ne 0 ]; then
   combined="$(printf '%s\n%s' "$(cat "$LOG" 2>/dev/null || true)" "$(cat "$OUT" 2>/dev/null || true)")"
   if printf '%s' "$combined" | grep -Eiq 'not logged in|please (log ?in|login)|sign ?in|authentication failed|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(entication)? expired|401'; then
-    echo "AUTH_EXPIRED：$AGENT 订阅登录态已失效，请在工作站重新登录后重试" >&2
+    echo "AUTH_EXPIRED：${AGENT} 订阅登录态已失效，请在工作站重新登录后重试" >&2
     exit 10
   fi
   if printf '%s' "$combined" | grep -Eiq 'quota|rate[ _-]?limit|usage limit|limit reached|insufficient (quota|credits)|exceeded[^\n]*(limit|quota)|too many requests|429|resets? at'; then
-    echo "QUOTA_EXHAUSTED：$AGENT 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
+    echo "QUOTA_EXHAUSTED：${AGENT} 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
     exit 11
   fi
-  echo "$AGENT（$BIN）执行失败（退出码 $code），日志：$LOG" >&2
+  echo "${AGENT}（${BIN}）执行失败（退出码 ${code}），日志：${LOG}" >&2
   tail -n 40 "$LOG" >&2 || true
   exit "$code"
 fi
 
 if [ ! -s "$OUT" ]; then
-  echo "$AGENT（$BIN）未产生输出，日志：$LOG" >&2
+  echo "${AGENT}（${BIN}）未产生输出，日志：${LOG}" >&2
   tail -n 40 "$LOG" >&2 || true
   exit 1
 fi
-echo "$AGENT（$ROLE）执行完成：$OUT"
+echo "${AGENT}（${ROLE}）执行完成：${OUT}"

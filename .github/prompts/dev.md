@@ -59,8 +59,8 @@ Issue 正文：
 在结束前依次执行并修复问题：
 
 ```bash
-# 若 node_modules 不存在，先安装依赖但跳过生命周期脚本
-[ -d node_modules ] || npm ci --ignore-scripts
+# 若尚未安装依赖，先执行 npm ci --ignore-scripts（不要执行生命周期脚本）
+npm ci --ignore-scripts
 npm test
 npm run check:sensitive
 npm run check:pre-merge

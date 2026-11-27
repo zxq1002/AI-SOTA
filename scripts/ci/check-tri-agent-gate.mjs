@@ -53,6 +53,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       managed: false,
       description: '非流水线纳管 PR，豁免双审',
       details: [],
+      review_epoch: null,
     };
   }
   if (classification.error) {
@@ -61,6 +62,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       managed: true,
       description: truncate(`双审阻塞：${classification.error}`),
       details: [classification.error],
+      review_epoch: classification.review_min_run_id,
     };
   }
   if (!classification.builder) {
@@ -69,6 +71,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       managed: true,
       description: '双审阻塞：纳管标记缺少有效 Builder',
       details: ['纳管标记缺少 builder'],
+      review_epoch: classification.review_min_run_id,
     };
   }
 
@@ -111,6 +114,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       description: truncate(`双审阻塞：${reasons.join('；')}`),
       details: reasons,
       approved,
+      review_epoch: classification.review_min_run_id,
     };
   }
   if (blocking.length) {
@@ -120,6 +124,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       description: truncate(`双审阻塞：${blocking.join('；')}`),
       details: blocking,
       approved,
+      review_epoch: classification.review_min_run_id,
     };
   }
   return {

@@ -15,6 +15,14 @@ on:
         description: 需要裁决的 head SHA
         required: true
         type: string
+      mode:
+        description: evaluate（默认裁决）或 pending（全量复审启动占位）
+        required: false
+        type: choice
+        options:
+          - evaluate
+          - pending
+        default: evaluate
 
 permissions:
   contents: read
@@ -23,7 +31,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: tri-agent-gate-${{ github.event.pull_request.number || inputs.pr_number }}-${{ github.event.pull_request.head.sha || inputs.head_sha }}
+  # PR 级串行：全量复审 pending 与最终裁决共享同一组，旧任务不会与新状态交错写回。
+  group: tri-agent-gate-${{ github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
@@ -78,9 +87,24 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: 写入全量复审 pending
+        if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode == 'pending'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          node scripts/ci/tri-agent-lib.mjs post-status \
+            --pr "$PR" \
+            --sha "$SHA" \
+            --context tri-agent-gate \
+            --state pending \
+            --description "全量复审进行中：旧批准已作废"
+
       - name: 评估双审门禁
         id: gate
-        if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true'
+        if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode != 'pending'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -90,7 +114,7 @@ jobs:
           node scripts/ci/check-tri-agent-gate.mjs --pr "$PR" --sha "$SHA"
 
       - name: 门禁执行异常兜底
-        if: failure() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true'
+        if: failure() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode != 'pending'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}

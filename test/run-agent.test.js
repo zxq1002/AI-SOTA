@@ -41,6 +41,16 @@ test('run-agent.sh：antigravity 映射到 agy，并补入 ~/.local/bin', () => 
   }
 });
 
+test('run-agent.sh：macOS Bash 3.2 UTF-8 成功日志不因全角括号触发 unbound variable', () => {
+  const fixture = setupAgent("printf '{\"ok\":true}\\n'");
+  try {
+    const result = run(fixture, { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' });
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
 test('run-agent.sh：stdout 中的登录失效输出归类为退出码 10', () => {
   const fixture = setupAgent("printf 'not logged in\\n'; exit 1");
   try {

@@ -269,12 +269,11 @@ async function prepare(args) {
       await api.updatePull(pr.number, {
         body: rest ? `${renderManagedMarker(marker)}\n\n${rest}\n` : `${renderManagedMarker(marker)}\n`,
       });
-      // 再把旧的双审成功标记降为 pending，随后作废历史权威回执。
-      await api.postStatus(pr.head.sha, {
-        state: 'pending',
-        context: GATE_CONTEXT,
-        description: '全量复审进行中：旧批准已作废',
-        target_url: context.run_url,
+      // 通过 tri-agent-gate 工作流在 PR 级串行组内写 pending，随后作废历史权威回执。
+      await api.dispatchWorkflow('tri-agent-gate.yml', 'main', {
+        pr_number: String(pr.number),
+        head_sha: pr.head.sha,
+        mode: 'pending',
       });
       for (const reviewer of reviewers) {
         const artifacts = await api.listArtifacts(artifactName(pr.number, pr.head.sha, reviewer));
