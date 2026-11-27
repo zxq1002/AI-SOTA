@@ -406,16 +406,18 @@ export function renderPrompt(args) {
     if (value === null || value === undefined) continue;
     vars[String(key).toUpperCase()] = typeof value === 'string' ? value : JSON.stringify(value);
   }
-  vars.PLAN_CONTENT = context.plan_path ? readText(join(WORKSPACE(), context.plan_path)) : '';
   vars.REVISION_REQUEST = args.revision && existsSync(args.revision) ? readText(args.revision) : '（无）';
   vars.ROUND = String(args.round || '1');
   if (args.reviewer) vars.REVIEWER = String(args.reviewer);
+  // 先合入 --extra，再按最终 PLAN_PATH 读取正文，避免 publish 采纳自定义文件名后仍读旧路径。
   if (args.extra) {
     for (const pair of String(args.extra).split(',')) {
       const eq = pair.indexOf('=');
       if (eq > 0) vars[pair.slice(0, eq).toUpperCase()] = pair.slice(eq + 1);
     }
   }
+  const planPath = vars.PLAN_PATH || context.plan_path || '';
+  vars.PLAN_CONTENT = planPath ? readText(join(WORKSPACE(), planPath)) : '';
   let text = readText(templateFile);
   if (!text) throw new Error(`提示词模板为空或不存在：${templateFile}`);
   // 只检查模板自身的占位符；展开后的正文（Issue/方案/修订输入）可能包含 {{示例}}，不得二次扫描。
@@ -652,8 +654,9 @@ export function archive(args) {
   const blockingTotal = valid.reduce((sum, reviewer) => sum + records[reviewer].receipt.blocking.length, 0);
   const approved = valid.length === reviewers.length && valid.every((reviewer) => records[reviewer].receipt.verdict === 'APPROVE' && records[reviewer].receipt.blocking.length === 0);
   const paused = valid.length < reviewers.length;
+  const maxRevisions = args['max-revisions'] === undefined ? 1 : Number(args['max-revisions']);
   const canRevise = round === 1 && !paused && !approved
-    && Number(args['max-revisions'] || 1) >= 1
+    && maxRevisions >= 1
     && (action !== 'review_pr' || revisionsUsed < 1);
   const escalated = !paused && !approved && !canRevise;
   const summary = {

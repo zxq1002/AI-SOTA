@@ -42,7 +42,7 @@ test('run-agent.sh：antigravity 映射到 agy，并补入 ~/.local/bin', () => 
 });
 
 test('run-agent.sh：stdout 中的登录失效输出归类为退出码 10', () => {
-  const fixture = setupAgent("printf 'not logged in\\n' >&2; exit 1");
+  const fixture = setupAgent("printf 'not logged in\\n'; exit 1");
   try {
     const result = run(fixture);
     assert.equal(result.status, 10, result.stderr);

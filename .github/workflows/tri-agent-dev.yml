@@ -235,6 +235,7 @@ jobs:
       pr_number: ${{ steps.publish.outputs.pr_number }}
       head_sha: ${{ steps.publish.outputs.head_sha }}
       branch: ${{ steps.publish.outputs.branch }}
+      plan_path: ${{ steps.publish.outputs.plan_path }}
     permissions:
       contents: write
       pull-requests: write
@@ -302,6 +303,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
       - name: 获取 main 上的可信控制脚本
         env:
           GH_TOKEN: ${{ github.token }}
@@ -332,7 +337,7 @@ jobs:
           REVIEWER: ${{ matrix.reviewer }}
           PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
           SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
-          PLAN_PATH: ${{ needs.prepare.outputs.plan_path }}
+          PLAN_PATH: ${{ needs.publish.outputs.plan_path || needs.prepare.outputs.plan_path }}
         run: |
           set -euo pipefail
           template="$RUNNER_TEMP/control/review-design.md"
@@ -576,6 +581,7 @@ jobs:
       - name: 渲染修订提示词
         env:
           PHASE: ${{ needs.prepare.outputs.phase }}
+          PLAN_PATH: ${{ needs.publish.outputs.plan_path || needs.prepare.outputs.plan_path }}
         run: |
           set -euo pipefail
           template="$RUNNER_TEMP/control/design.md"
@@ -585,6 +591,7 @@ jobs:
             --context ".tri-agent/context.json" \
             --revision ".tri-agent/revision-request.json" \
             --round 1 \
+            --extra "PLAN_PATH=${PLAN_PATH}" \
             --out ".tri-agent/prompt.md"
 
       - name: 运行 Builder 原地修订（仅 1 次）

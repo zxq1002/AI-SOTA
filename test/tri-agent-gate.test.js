@@ -365,6 +365,29 @@ test('renderPrompt：--extra 覆盖 null，且正文中的 {{...}} 不触发误�
   }
 });
 
+test('renderPrompt：--extra 覆盖 PLAN_PATH 后按新路径读取 PLAN_CONTENT', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-prompt-'));
+  const oldWorkspace = process.env.GITHUB_WORKSPACE;
+  try {
+    mkdirSync(join(dir, 'docs', 'plans'), { recursive: true });
+    writeFileSync(join(dir, 'docs', 'plans', 'issue-88-custom.md'), '# 自定义方案\n\n正文内容。\n');
+    const template = join(dir, 't.md');
+    const context = join(dir, 'c.json');
+    const out = join(dir, 'o.md');
+    writeFileSync(template, 'PATH={{PLAN_PATH}}\nCONTENT={{PLAN_CONTENT}}');
+    writeFileSync(context, JSON.stringify({ plan_path: 'docs/plans/issue-88-old.md' }));
+    process.env.GITHUB_WORKSPACE = dir;
+    renderPrompt({ template, context, out, extra: 'PLAN_PATH=docs/plans/issue-88-custom.md' });
+    const rendered = readFileSync(out, 'utf8');
+    assert.match(rendered, /PATH=docs\/plans\/issue-88-custom\.md/);
+    assert.match(rendered, /自定义方案/);
+  } finally {
+    if (oldWorkspace === undefined) delete process.env.GITHUB_WORKSPACE;
+    else process.env.GITHUB_WORKSPACE = oldWorkspace;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('archive：读取真实临时目录并归档有效回执', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-archive-'));
   const oldRun = process.env.GITHUB_RUN_ID;

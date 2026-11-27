@@ -148,7 +148,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 | 方案文档专项检查 | 改动含 `docs/plans/*.md` | 头部版本/日期与 `package.json`、`CHANGELOG.md` 一致；禁止占位符 |
 | 跨仓讨论组兼容测试 | 改动含 `discuss/` | 断言 `DISCUSS_REPO`/`DISCUSS_REPO_KEY` 非空、检出 `HEAD === DISCUSSION_COMMIT`，实跑跨仓兼容测试与 `npm test` |
 
-CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无跨仓私钥，运行 PR 代码）→ `cross-repo-checkout`（仅持只读跨仓私钥，检出并打包锁定版本，不执行 PR 代码）→ `cross-repo-test`（无跨仓私钥，运行兼容测试）→ `report-status`（干净 VM，仅持 `statuses: write` 写入 `ci`）。`report-status` 重读 PR 当前 `head.sha`，一致时才写入固定 Commit Status `ci`。
+CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无跨仓私钥，运行 PR 代码）→ `cross-repo-checkout`（仅持只读跨仓私钥，检出并打包锁定版本，不执行 PR 代码）→ `cross-repo-test`（无跨仓私钥，运行兼容测试）→ `report-status`（干净 VM，仅持 `statuses: write` 写入 `ci`）。`report-status` 即使 `detect` 失败也会回退 event/input 中的 PR/SHA 写入 `failure`，避免合并框一直停在 `Expected`；写入前重读 PR 当前 `head.sha`，一致时才写入固定 Commit Status `ci`。
 
 ## 7. 部署、健康核验与精准关单
 

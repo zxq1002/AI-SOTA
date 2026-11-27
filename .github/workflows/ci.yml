@@ -117,7 +117,7 @@ jobs:
           gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
             --jq '.[] | [.filename, .status, (.previous_filename // "")] | @tsv' > "$RUNNER_TEMP/files.tsv"
           if [ "$phase" = "design" ]; then
-            bad=$(awk -F '\t' '$1 !~ /^docs\/plans\/.*\.md$/ || ($2 == "renamed" && $3 !~ /^docs\/plans\/.*\.md$/) { print $1; exit }' "$RUNNER_TEMP/files.tsv")
+            bad=$(awk -F '\t' '$1 !~ /^docs\/plans\/[^/]+\.md$/ || $2 == "removed" || ($2 == "renamed" && $3 !~ /^docs\/plans\/[^/]+\.md$/) { print $1; exit }' "$RUNNER_TEMP/files.tsv")
             if [ -n "$bad" ]; then
               echo "Design PR 只允许修改 docs/plans/*.md；发现：$bad" >&2
               exit 1
@@ -295,7 +295,7 @@ jobs:
   report-status:
     name: report-status
     needs: [detect, test, cross-repo-test]
-    if: always() && needs.detect.result == 'success' && needs.detect.outputs.skip != 'true'
+    if: always() && needs.detect.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -305,15 +305,20 @@ jobs:
       - name: 写入 ci Commit Status
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ needs.detect.outputs.pr }}
-          SHA: ${{ needs.detect.outputs.sha }}
+          PR: ${{ needs.detect.outputs.pr || github.event.pull_request.number || inputs.pr_number }}
+          SHA: ${{ needs.detect.outputs.sha || github.event.pull_request.head.sha || inputs.head_sha }}
           PHASE: ${{ needs.detect.outputs.phase }}
           DISCUSS: ${{ needs.detect.outputs.discuss }}
+          DETECT_RESULT: ${{ needs.detect.result }}
           TEST_RESULT: ${{ needs.test.result }}
           CROSS_RESULT: ${{ needs.cross-repo-test.result }}
         run: |
           set -euo pipefail
-          if [ "$TEST_RESULT" = "success" ] && { [ "$DISCUSS" != "true" ] || [ "$CROSS_RESULT" = "success" ]; }; then
+          if [ -z "$PR" ] || [ -z "$SHA" ]; then
+            echo "缺少 PR/SHA，跳过写入 ci 状态"
+            exit 0
+          fi
+          if [ "$DETECT_RESULT" = "success" ] && [ "$TEST_RESULT" = "success" ] && { [ "$DISCUSS" != "true" ] || [ "$CROSS_RESULT" = "success" ]; }; then
             state=success
             if [ "$PHASE" = "design" ]; then
               desc="设计方案检查与敏感扫描通过"

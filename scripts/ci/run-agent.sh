@@ -98,7 +98,7 @@ esac
 code=$?
 
 if [ "$code" -ne 0 ]; then
-  combined="$(cat "$LOG" 2>/dev/null || true)$(cat "$OUT" 2>/dev/null || true)"
+  combined="$(printf '%s\n%s' "$(cat "$LOG" 2>/dev/null || true)" "$(cat "$OUT" 2>/dev/null || true)")"
   if printf '%s' "$combined" | grep -Eiq 'not logged in|please (log ?in|login)|sign ?in|authentication failed|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(entication)? expired|401'; then
     echo "AUTH_EXPIRED：$AGENT 订阅登录态已失效，请在工作站重新登录后重试" >&2
     exit 10
