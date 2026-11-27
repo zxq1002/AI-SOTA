@@ -445,6 +445,16 @@ export class GitHubApi {
     return this.request('GET', `/repos/${this.repo}/issues/${number}`);
   }
 
+  async listCommitStatuses(sha) {
+    const out = [];
+    for (let page = 1; page <= 10; page++) {
+      const rows = await this.request('GET', `/repos/${this.repo}/commits/${sha}/statuses?per_page=100&page=${page}`);
+      out.push(...rows);
+      if (rows.length < 100) break;
+    }
+    return out;
+  }
+
   async listPullCommits(number) {
     const out = [];
     for (let page = 1; page <= 30; page++) {

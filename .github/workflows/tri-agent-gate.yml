@@ -23,6 +23,10 @@ on:
           - evaluate
           - pending
         default: evaluate
+      review_epoch:
+        description: 全量复审轮次（pending 描述中回传，供启动方确认）
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -94,13 +98,17 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PR: ${{ steps.target.outputs.pr }}
           SHA: ${{ steps.target.outputs.sha }}
+          REVIEW_EPOCH: ${{ inputs.review_epoch }}
         run: |
+          set -euo pipefail
+          desc="全量复审 pending"
+          [ -n "${REVIEW_EPOCH}" ] && desc="${desc} #${REVIEW_EPOCH}"
           node scripts/ci/tri-agent-lib.mjs post-status \
             --pr "$PR" \
             --sha "$SHA" \
             --context tri-agent-gate \
             --state pending \
-            --description "全量复审进行中：旧批准已作废"
+            --description "$desc"
 
       - name: 评估双审门禁
         id: gate

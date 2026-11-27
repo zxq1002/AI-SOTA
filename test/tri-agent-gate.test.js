@@ -240,6 +240,18 @@ test('readZipEntry：拒绝截断与 ZIP64 哨兵', () => {
   assert.throws(() => readZipEntry(zip64), /ZIP64/);
 });
 
+test('GitHubApi.listCommitStatuses：读取目标 SHA 的 pending 状态', async () => {
+  const api = new GitHubApi({
+    repo: 'o/r',
+    token: 't',
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify([{ context: 'tri-agent-gate', state: 'pending', description: '全量复审 pending #123' }]) }),
+  });
+  const rows = await api.listCommitStatuses(SHA);
+  assert.equal(rows[0].context, 'tri-agent-gate');
+  assert.equal(rows[0].state, 'pending');
+  assert.match(rows[0].description, /#123/);
+});
+
 test('GitHubApi.findReceipt：读取并获得最新有效归档回执', async () => {
   const api = new GitHubApi({ repo: 'o/r', token: 't', fetchImpl: async () => { throw new Error('不应联网'); } });
   api.listArtifacts = async () => [

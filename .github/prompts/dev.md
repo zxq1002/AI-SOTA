@@ -56,17 +56,7 @@ Issue 正文：
 
 ## 自检
 
-在结束前依次执行并修复问题：
-
-```bash
-# 若尚未安装依赖，先执行 npm ci --ignore-scripts（不要执行生命周期脚本）
-npm ci --ignore-scripts
-npm test
-npm run check:sensitive
-npm run check:pre-merge
-```
-
-如果 `check:pre-merge` 仅因本机存在更新更早的外部讨论组仓库而失败（报「外部讨论组仓库主干已更新」），且本 Issue 不涉及讨论组版本升级，可用 `ALLOW_STALE_DISCUSSION_LOCK=1 npm run check:pre-merge` 复跑，并在总结中说明；其他失败不得绕过。
+提交前的单元测试、敏感扫描与合并前自检由 GitHub Actions 的 `ci.yml` 在隔离环境执行；**不要**在 Builder 环境运行 `npm test`、`npm run check:*` 等会执行仓库代码的命令。最终总结中说明“测试由 CI 执行”即可。
 
 ## 最终输出
 

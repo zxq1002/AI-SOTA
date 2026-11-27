@@ -269,12 +269,35 @@ async function prepare(args) {
       await api.updatePull(pr.number, {
         body: rest ? `${renderManagedMarker(marker)}\n\n${rest}\n` : `${renderManagedMarker(marker)}\n`,
       });
-      // 通过 tri-agent-gate 工作流在 PR 级串行组内写 pending，随后作废历史权威回执。
+      // 通过 tri-agent-gate 工作流在 PR 级串行组内写 pending；确认本轮 pending 已在目标 SHA 生效后才继续。
       await api.dispatchWorkflow('tri-agent-gate.yml', 'main', {
         pr_number: String(pr.number),
         head_sha: pr.head.sha,
         mode: 'pending',
+        review_epoch: String(context.run_id),
       });
+      const pendingNeedle = `#${context.run_id}`;
+      let pendingReady = false;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const statuses = await api.listCommitStatuses(pr.head.sha);
+        if (statuses.some((row) => row.context === GATE_CONTEXT
+            && row.state === 'pending'
+            && String(row.description || '').includes(pendingNeedle))) {
+          pendingReady = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+      if (!pendingReady) {
+        // 占位未生效时至少写入 failure，避免旧 success 继续放行；随后停止启动。
+        await api.postStatus(pr.head.sha, {
+          state: 'failure',
+          context: GATE_CONTEXT,
+          description: '全量复审 pending 未生效，旧批准已作废',
+          target_url: context.run_url,
+        });
+        throw new Error(`全量复审 pending 未在 ${pr.head.sha.slice(0, 7)} 生效（可能延迟、失败或被并发组替换），已停止启动`);
+      }
       for (const reviewer of reviewers) {
         const artifacts = await api.listArtifacts(artifactName(pr.number, pr.head.sha, reviewer));
         for (const artifact of artifacts) await api.deleteArtifact(artifact.id);
