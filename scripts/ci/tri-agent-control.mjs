@@ -17,6 +17,7 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   AGENTS,
+  DEFAULT_PATCH_CONFIRM_GRACE_MS,
   GATE_CONTEXT,
   GitHubApi,
   PHASES,
@@ -292,6 +293,20 @@ export async function prepare(args, options = {}) {
       const deadlineMs = options.deadlineMs !== undefined
         ? Number(options.deadlineMs)
         : (now() + Math.max(0, acceptWindowMs));
+      const patchConfirmGraceMs = options.patchConfirmGraceMs !== undefined
+        ? Number(options.patchConfirmGraceMs)
+        : (process.env.TRI_AGENT_PATCH_CONFIRM_GRACE_MS !== undefined
+          ? Number(process.env.TRI_AGENT_PATCH_CONFIRM_GRACE_MS)
+          : DEFAULT_PATCH_CONFIRM_GRACE_MS);
+      if (!Number.isFinite(patchConfirmGraceMs) || patchConfirmGraceMs < 0) {
+        throw new Error(`全量复审确认宽限期无效：${patchConfirmGraceMs}`);
+      }
+      const confirmDeadlineMs = options.confirmDeadlineMs !== undefined
+        ? Number(options.confirmDeadlineMs)
+        : (deadlineMs + patchConfirmGraceMs);
+      if (!Number.isFinite(confirmDeadlineMs) || confirmDeadlineMs < deadlineMs) {
+        throw new Error(`全量复审确认截止时间无效：${confirmDeadlineMs}`);
+      }
 
       // 全量复审的轮次推进与 pending 写入收敛到 PR 级串行的 tri-agent-gate 入口；
       // prepare 保持只读，不直接修改纳管标记或写入 Commit Status。
@@ -302,12 +317,15 @@ export async function prepare(args, options = {}) {
           mode: 'pending',
           review_epoch: reviewEpoch,
           deadline_ms: String(deadlineMs),
+          confirm_deadline_ms: String(confirmDeadlineMs),
         });
       } catch (error) {
         throw new Error(`全量复审派发 tri-agent-gate 失败：${error.message}`);
       }
 
       let accepted = false;
+      let sawPending = false;
+      let lastStatus = null;
       let lastReason = '尚未生效';
       const checkAcceptedOnce = async () => {
         let latestPr;
@@ -318,6 +336,7 @@ export async function prepare(args, options = {}) {
         } catch (error) {
           throw new Error(`全量复审查询门禁受理状态失败：${error.message}`);
         }
+        lastStatus = latestStatus;
         if (latestPr.head?.sha !== pr.head.sha) {
           throw new Error(`全量复审已中止：PR 当前 head 已变化为 ${latestPr.head?.sha || '未知'}`);
         }
@@ -327,6 +346,9 @@ export async function prepare(args, options = {}) {
         }
         if (latestClass.review_epoch && compareReviewEpochs(latestClass.review_epoch, reviewEpoch) > 0) {
           throw new Error(`全量复审已中止：已有更高轮次 ${latestClass.review_epoch} 接管`);
+        }
+        if (isExpectedPendingStatus(latestStatus, reviewEpoch)) {
+          sawPending = true;
         }
         if (latestClass.review_epoch === reviewEpoch && isExpectedPendingStatus(latestStatus, reviewEpoch)) {
           accepted = true;
@@ -350,6 +372,15 @@ export async function prepare(args, options = {}) {
         await sleep(deadlineMs - now() + 1);
         await checkAcceptedOnce();
       }
+      // 若已观测到本轮 pending 且仅等待 PR 纳管标记 PATCH 落地，
+      // 在有界的确认窗口 [deadlineMs, confirmDeadlineMs) 内继续轮询，避免晚到 PATCH 留下无人接手的 pending。
+      const confirmStepMs = pollIntervalMs > 0 ? Math.min(pollIntervalMs, 3000) : 0;
+      while (!accepted && sawPending && isExpectedPendingStatus(lastStatus, reviewEpoch) && now() < confirmDeadlineMs && confirmStepMs > 0) {
+        const waitMs = Math.min(confirmStepMs, confirmDeadlineMs - now());
+        if (waitMs <= 0) break;
+        await sleep(waitMs);
+        if (await checkAcceptedOnce()) break;
+      }
       if (!accepted) {
         throw new Error(`全量复审未被门禁入口受理（${pr.head.sha.slice(0, 7)} / ${reviewEpoch}，${lastReason}），已停止启动`);
       }
@@ -366,6 +397,7 @@ export async function prepare(args, options = {}) {
       }
       context.review_epoch = reviewEpoch;
       context.accept_deadline_ms = deadlineMs;
+      context.confirm_deadline_ms = confirmDeadlineMs;
       toRun.push(...reviewers);
       console.log(`ℹ️ 全量复审（${reviewEpoch}）：已确认门禁串行入口受理并作废 PR #${pr.number} 在 ${pr.head.sha.slice(0, 7)} 上的历史回执`);
     } else {

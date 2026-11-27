@@ -24,6 +24,7 @@ export const GATE_CONTEXT = 'tri-agent-gate';
 export const CI_CONTEXT = 'ci';
 export const MANAGED_SCHEMA = 1;
 export const RECEIPT_SCHEMA = 2;
+export const DEFAULT_PATCH_CONFIRM_GRACE_MS = 15000;
 const MARKER_RE = /<!--\s*tri-agent-managed\s*\r?\n([\s\S]*?)-->/;
 
 export function parseArgs(argv = process.argv.slice(2)) {
@@ -736,9 +737,10 @@ export async function postStatusIfCurrent({ api, prNumber, sha, state, context, 
 /**
  * 在按 PR 串行的可信门禁入口中原子受理全量复审：
  * 1. 按 (run_id, run_attempt) 单调递增校验，拒绝早于/等于当前轮次的回退请求；
- * 2. 先写入 pending 并确认其成为目标 SHA 最新生效状态后，再推进 PR 纳管标记；
- * 3. 若写 pending 或确认失败，纳管标记保持不变，本次请求维持未受理；
- * 4. 推进纳管标记后复核 pending 未被覆盖，否则尽力补写 failure 并中止。
+ * 2. 先写入 pending 并确认其成为目标 SHA 最新生效状态后，复核受理截止时间，再推进 PR 纳管标记；
+ * 3. 若写 pending、确认或截止复核失败，纳管标记保持不变，本次请求维持未受理；
+ * 4. 推进纳管标记后检查确认截止时间，若跨过则保留已推进轮次并补写可重试 failure；
+ * 5. 最后复核 pending 未被覆盖，否则尽力补写 failure 并中止。
  */
 export async function beginFullReview({
   api,
@@ -747,6 +749,8 @@ export async function beginFullReview({
   reviewEpoch,
   targetUrl,
   deadlineMs = null,
+  confirmDeadlineMs = null,
+  patchConfirmGraceMs = DEFAULT_PATCH_CONFIRM_GRACE_MS,
   now = () => Date.now(),
 }) {
   const target = parseReviewEpoch(reviewEpoch);
@@ -758,6 +762,19 @@ export async function beginFullReview({
     if (!Number.isSafeInteger(parsedDeadline) || parsedDeadline <= 0) {
       throw new Error(`全量复审受理截止时间无效：${deadlineMs}`);
     }
+  }
+  let parsedConfirmDeadline = null;
+  if (confirmDeadlineMs !== undefined && confirmDeadlineMs !== null && confirmDeadlineMs !== '') {
+    parsedConfirmDeadline = Number(confirmDeadlineMs);
+    if (!Number.isSafeInteger(parsedConfirmDeadline) || parsedConfirmDeadline <= 0) {
+      throw new Error(`全量复审确认截止时间无效：${confirmDeadlineMs}`);
+    }
+    if (parsedDeadline !== null && parsedConfirmDeadline < parsedDeadline) {
+      throw new Error(`全量复审确认截止时间早于受理截止时间：${confirmDeadlineMs} < ${parsedDeadline}`);
+    }
+  } else if (parsedDeadline !== null) {
+    const grace = Number(patchConfirmGraceMs);
+    parsedConfirmDeadline = parsedDeadline + (Number.isFinite(grace) && grace >= 0 ? grace : 0);
   }
   const checkDeadline = () => {
     if (parsedDeadline !== null && now() >= parsedDeadline) {
@@ -853,6 +870,28 @@ export async function beginFullReview({
       console.error(`⚠️ 全量复审受理失败后补写 failure 异常：${secondary.message}`);
     }
     throw error;
+  }
+
+  if (parsedConfirmDeadline !== null && now() >= parsedConfirmDeadline) {
+    try {
+      await postStatusIfCurrent({
+        api,
+        prNumber,
+        sha,
+        state: 'failure',
+        context: GATE_CONTEXT,
+        description: truncate(`全量复审轮次确认超时 #${target.epoch}，请重试`),
+        targetUrl,
+        expectedReviewEpoch: target.epoch,
+      });
+    } catch (secondary) {
+      console.error(`⚠️ 全量复审确认超时后补写 failure 异常：${secondary.message}`);
+    }
+    return {
+      accepted: false,
+      review_epoch: target.epoch,
+      reason: `全量复审轮次确认已超过截止时间（${new Date(parsedConfirmDeadline).toISOString()}），已保留单调轮次并关闭待决状态`,
+    };
   }
 
   const latestAfter = await api.getLatestCommitStatus(sha, GATE_CONTEXT);
@@ -1132,6 +1171,7 @@ async function main() {
       reviewEpoch,
       targetUrl,
       deadlineMs: args['deadline-ms'],
+      confirmDeadlineMs: args['confirm-deadline-ms'],
     });
     console.log(JSON.stringify(result));
     if (!result.accepted) throw new Error(result.reason || '全量复审未获受理');

@@ -32,6 +32,10 @@ on:
         description: 全量复审受理截止时间戳（UTC 毫秒，超时后拒绝迟到排队占位）
         required: false
         type: string
+      confirm_deadline_ms:
+        description: 全量复审轮次确认截止时间戳（UTC 毫秒，PATCH 跨过确认窗口则保留轮次并补写可重试失败）
+        required: false
+        type: string
       marker_json:
         description: 需要同步的发布侧纳管元数据 JSON（mode=sync-marker 时使用）
         required: false
@@ -109,11 +113,13 @@ jobs:
           SHA: ${{ steps.target.outputs.sha }}
           REVIEW_EPOCH: ${{ inputs.review_epoch }}
           DEADLINE_MS: ${{ inputs.deadline_ms }}
+          CONFIRM_DEADLINE_MS: ${{ inputs.confirm_deadline_ms }}
         run: |
           set -euo pipefail
           [ -n "${REVIEW_EPOCH}" ] || { echo "mode=pending 缺少 review_epoch" >&2; exit 1; }
           args=(begin-full-review --pr "$PR" --sha "$SHA" --review-epoch "$REVIEW_EPOCH")
           [ -n "${DEADLINE_MS}" ] && args+=(--deadline-ms "$DEADLINE_MS")
+          [ -n "${CONFIRM_DEADLINE_MS}" ] && args+=(--confirm-deadline-ms "$CONFIRM_DEADLINE_MS")
           node scripts/ci/tri-agent-lib.mjs "${args[@]}"
 
       - name: 同步 PR 纳管标记

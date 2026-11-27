@@ -627,7 +627,7 @@ function createPrepareFixture({
       if (method === 'PATCH' && pathname === '/repos/o/r/pulls/112') {
         patchCalls.push(payload);
         if (onPatchPull) {
-          const override = onPatchPull({ payload, currentPr, statusHistory, jsonRes });
+          const override = await onPatchPull({ payload, currentPr, statusHistory, jsonRes });
           if (override) return override;
         }
         currentPr.body = payload.body;
@@ -1234,6 +1234,125 @@ test('beginFullReview 写入 pending 请求跨过截止时间时，不推进轮�
   assert.equal(fixture.statusHistory[1].description, '全量复审 pending #600.1');
   assert.equal(fixture.statusHistory[0].state, 'failure');
   assert.match(fixture.statusHistory[0].description, /受理超时 #600\.1/);
+});
+
+test('PATCH 跨截止时间：确认窗口内落地则启动复审，超出确认窗口则保留单调轮次并收口为可重试 failure', async () => {
+  // 子场景 A：PATCH 在 [deadlineMs, confirmDeadlineMs) 内落地，prepare 在有界确认窗口内完成确认并启动复审
+  let nowA = 1_700_000_000_000;
+  let dispatchedA = null;
+  let gatePromiseA = null;
+  let gateResultA = null;
+  let releasePatchA = null;
+  const patchGateA = new Promise((resolve) => { releasePatchA = resolve; });
+
+  const fixtureA = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'success', description: '双审通过' }],
+    onDispatch: ({ payload, api }) => {
+      dispatchedA = payload.inputs;
+      gatePromiseA = (async () => {
+        gateResultA = await beginFullReview({
+          api,
+          prNumber: 112,
+          sha: SHA,
+          reviewEpoch: dispatchedA.review_epoch,
+          targetUrl: 'https://g/r/600',
+          deadlineMs: dispatchedA.deadline_ms,
+          confirmDeadlineMs: dispatchedA.confirm_deadline_ms,
+          now: () => nowA,
+        });
+      })();
+    },
+    onPatchPull: async () => {
+      await patchGateA;
+    },
+  });
+
+  const clockA = {
+    now: () => nowA,
+    sleep: async (ms) => {
+      nowA += ms;
+      if (dispatchedA && nowA >= Number(dispatchedA.deadline_ms) + 2000) {
+        releasePatchA();
+        await gatePromiseA;
+      }
+    },
+  };
+
+  const ctxA = await runFullReviewPrepare(fixtureA, {
+    runId: '600',
+    runAttempt: '1',
+    pollAttempts: 3,
+    pollIntervalMs: 3000,
+    clock: clockA,
+  });
+  assert.equal(gateResultA?.accepted, true);
+  assert.equal(gateResultA?.review_epoch, '600.1');
+  assert.equal(classifyManagement(fixtureA.currentPr).review_epoch, '600.1');
+  assert.equal(fixtureA.statusHistory[0].state, 'pending');
+  assert.deepEqual(fixtureA.deletedArtifacts, [101, 102]);
+  assert.deepEqual(ctxA.reviewers, ['antigravity', 'opencode']);
+  assert.equal(ctxA.confirm_deadline_ms, Number(dispatchedA.confirm_deadline_ms));
+  assert.ok(nowA < Number(dispatchedA.confirm_deadline_ms));
+
+  // 子场景 B：PATCH 晚于 confirmDeadlineMs 才落地，prepare 超时不删回执，beginFullReview 保留单调轮次并补写可重试 failure
+  let nowB = 1_700_000_100_000;
+  let dispatchedB = null;
+  let gatePromiseB = null;
+  let gateResultB = null;
+  let releasePatchB = null;
+  const patchGateB = new Promise((resolve) => { releasePatchB = resolve; });
+
+  const fixtureB = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'success', description: '双审通过' }],
+    onDispatch: ({ payload, api }) => {
+      dispatchedB = payload.inputs;
+      gatePromiseB = (async () => {
+        gateResultB = await beginFullReview({
+          api,
+          prNumber: 112,
+          sha: SHA,
+          reviewEpoch: dispatchedB.review_epoch,
+          targetUrl: 'https://g/r/600',
+          deadlineMs: dispatchedB.deadline_ms,
+          confirmDeadlineMs: dispatchedB.confirm_deadline_ms,
+          now: () => nowB,
+        });
+      })();
+    },
+    onPatchPull: async () => {
+      await patchGateB;
+    },
+  });
+
+  const clockB = {
+    now: () => nowB,
+    sleep: async (ms) => {
+      nowB += ms;
+      await Promise.resolve();
+    },
+  };
+
+  await assert.rejects(
+    () => runFullReviewPrepare(fixtureB, { runId: '600', runAttempt: '1', pollAttempts: 3, pollIntervalMs: 3000, clock: clockB }),
+    /未被门禁入口受理/,
+  );
+  assert.equal(fixtureB.deletedArtifacts.length, 0);
+  assert.equal(nowB, Number(dispatchedB.confirm_deadline_ms));
+
+  // 确认窗口过后晚到的 PATCH 终于返回：不得回退已推进轮次，必须写入可重试 failure 并返回未受理
+  nowB = Number(dispatchedB.confirm_deadline_ms) + 2000;
+  releasePatchB();
+  await gatePromiseB;
+
+  assert.equal(gateResultB?.accepted, false);
+  assert.equal(gateResultB?.review_epoch, '600.1');
+  assert.match(gateResultB?.reason || '', /确认已超过截止时间/);
+  assert.equal(classifyManagement(fixtureB.currentPr).review_epoch, '600.1');
+  assert.equal(fixtureB.deletedArtifacts.length, 0);
+  assert.equal(fixtureB.statusHistory[0].state, 'failure');
+  assert.match(fixtureB.statusHistory[0].description, /轮次确认超时 #600\.1/);
 });
 
 function makeStoredZip(name, text) {
