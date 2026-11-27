@@ -76,6 +76,8 @@ jobs:
       plan_path: ${{ steps.prepare.outputs.plan_path }}
       max_auto_revisions: ${{ steps.prepare.outputs.max_auto_revisions }}
       revisions_used: ${{ steps.prepare.outputs.revisions_used }}
+      review_min_run_id: ${{ steps.prepare.outputs.review_min_run_id }}
+      review_min_run_attempt: ${{ steps.prepare.outputs.review_min_run_attempt }}
     steps:
       - name: 仅允许从 main 触发
         run: |

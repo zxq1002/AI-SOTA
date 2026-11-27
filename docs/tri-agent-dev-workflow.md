@@ -102,7 +102,8 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 - Reviewer 原始回执 Artifact 名称包含 `run_id`/`run_attempt`/`sha`；`review` Job 输出确切产物名与生产 `run_id`/`run_attempt`，`archive` 按依赖输出精确下载（仅重跑归档时沿用原尝试产物），
   并校验原始回执同一 SHA、生产运行/尝试及当前复审轮次下限后再归档；权威回执的 `run_id`/`run_attempt` 绑定归档运行，原始审核身份保留在 `review_run_id`/`review_run_attempt`（连续补审只在旧格式缺失时回填），避免复用旧原始输出或丢失审核溯源；
 - 回执绑定 `pr_number`、`issue_number`、`phase`、`checked_out_sha`、`builder`、`reviewer`、`verdict`、`blocking`、`suggestions`、`run_id`、可选 `run_attempt` 与可选原始审核身份 `review_run_id`/`review_run_attempt`；
-- Artifact 过期、缺失、来源分支不是 `main`、来源工作流不是 `tri-agent-dev.yml`、`run_id` 不匹配或 Schema 无效，均视为缺失并阻塞。
+- Artifact 过期、缺失、来源分支不是 `main`、来源工作流不是 `tri-agent-dev.yml`、`run_id` 不匹配或 Schema 无效，均视为缺失并阻塞；
+- 最终门禁以 `review_run_id`/`review_run_attempt`（旧格式缺失时回填 `run_id`/`run_attempt`）比较 PR 当前复审轮次下限，仅重跑归档更新封装尝试不会绕过下限。
 
 ### 4.2 门禁裁决
 

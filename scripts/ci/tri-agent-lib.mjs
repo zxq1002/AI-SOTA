@@ -739,9 +739,20 @@ export class GitHubApi {
     if (validated.receipt.run_id !== run.id) {
       return { ok: false, reason: `${reviewer} 回执 run_id 与来源运行不一致` };
     }
-    if (minRunId !== null && run.id === minRunId && Number.isInteger(minRunAttempt) && minRunAttempt > 1) {
-      const receiptAttempt = Number.isInteger(validated.receipt.run_attempt) ? validated.receipt.run_attempt : 1;
-      if (receiptAttempt < minRunAttempt) {
+    // 轮次下限按原始审核身份判定：仅重跑归档时封装运行/尝试会更新，
+    // 必须回看 review_run_id/review_run_attempt；旧格式缺失时回填原 run_id/run_attempt。
+    const reviewIdentityId = Number.isInteger(validated.receipt.review_run_id) && validated.receipt.review_run_id > 0
+      ? validated.receipt.review_run_id
+      : validated.receipt.run_id;
+    const reviewIdentityAttempt = Number.isInteger(validated.receipt.review_run_attempt) && validated.receipt.review_run_attempt > 0
+      ? validated.receipt.review_run_attempt
+      : (Number.isInteger(validated.receipt.run_attempt) ? validated.receipt.run_attempt : 1);
+    if (minRunId !== null) {
+      const minAttempt = Number.isInteger(minRunAttempt) && minRunAttempt > 0 ? minRunAttempt : 1;
+      if (reviewIdentityId < minRunId) {
+        return { ok: false, reason: `${reviewer} 回执来源运行早于全量复审基线` };
+      }
+      if (reviewIdentityId === minRunId && reviewIdentityAttempt < minAttempt) {
         return { ok: false, reason: `${reviewer} 回执来源尝试早于全量复审基线` };
       }
     }
