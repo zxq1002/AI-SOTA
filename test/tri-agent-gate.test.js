@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 import { evaluateGate } from '../scripts/ci/check-tri-agent-gate.mjs';
 import { checkDesignDoc } from '../scripts/ci/check-design-docs.mjs';
-import { archive, parseRawDiff, prepare, readIndexChanges, renderPrompt, validateChangedPaths, validateChanges } from '../scripts/ci/tri-agent-control.mjs';
+import { archive, parseRawDiff, prepare, publish, readIndexChanges, renderPrompt, validateChangedPaths, validateChanges } from '../scripts/ci/tri-agent-control.mjs';
 import {
   GATE_CONTEXT,
   GitHubApi,
@@ -21,6 +21,7 @@ import {
   postStatusIfCurrent,
   readZipEntry,
   renderManagedMarker,
+  syncManagedMarker,
   validateReceipt,
 } from '../scripts/ci/tri-agent-lib.mjs';
 
@@ -579,22 +580,25 @@ test('checkDesignDoc：校验头部版本/日期与占位符', () => {
 });
 
 function createPrepareFixture({
-  initialBody = managedBody(),
+  headSha = SHA,
+  initialBody = managedBody({ head_sha: headSha }),
   initialStatuses = [{ context: GATE_CONTEXT, state: 'success', description: '双审通过：antigravity、opencode' }],
   onDispatch = null,
   onStatusQuery = null,
   onPostStatus = null,
   onPatchPull = null,
+  onFindOpenPull = null,
   artifacts = {
-    [`tri-agent-receipt-pr112-${SHA}-antigravity`]: [{ id: 101 }],
-    [`tri-agent-receipt-pr112-${SHA}-opencode`]: [{ id: 102 }],
+    [`tri-agent-receipt-pr112-${headSha}-antigravity`]: [{ id: 101 }],
+    [`tri-agent-receipt-pr112-${headSha}-opencode`]: [{ id: 102 }],
   },
   receiptPayloads = {},
 } = {}) {
-  const currentPr = pr({ body: initialBody });
+  const currentPr = pr({ body: initialBody, head: { ref: 'feat/issue-88-demo', sha: headSha } });
   const statusHistory = [...initialStatuses];
   const dispatched = [];
   const deletedArtifacts = [];
+  const patchCalls = [];
   let statusPollCount = 0;
 
   const jsonRes = (data, status = 200) => ({
@@ -607,12 +611,21 @@ function createPrepareFixture({
     repo: 'o/r',
     token: 't',
     fetchImpl: async (url, init = {}) => {
-      const { pathname } = new URL(url);
+      const parsedUrl = new URL(url);
+      const { pathname } = parsedUrl;
       const method = init.method || 'GET';
       const payload = init.body ? JSON.parse(init.body) : null;
 
+      if (method === 'GET' && pathname === '/repos/o/r/pulls') {
+        const snapshot = structuredClone(currentPr);
+        if (onFindOpenPull) {
+          await onFindOpenPull({ snapshot, currentPr, statusHistory, api });
+        }
+        return jsonRes([snapshot]);
+      }
       if (method === 'GET' && pathname === '/repos/o/r/pulls/112') return jsonRes(currentPr);
       if (method === 'PATCH' && pathname === '/repos/o/r/pulls/112') {
+        patchCalls.push(payload);
         if (onPatchPull) {
           const override = onPatchPull({ payload, currentPr, statusHistory, jsonRes });
           if (override) return override;
@@ -624,7 +637,7 @@ function createPrepareFixture({
         return jsonRes({ number: 88, title: '示例需求', body: '内容' });
       }
       if (method === 'GET' && pathname === '/repos/o/r/pulls/112/commits') return jsonRes([]);
-      if (method === 'POST' && pathname === `/repos/o/r/statuses/${SHA}`) {
+      if (method === 'POST' && pathname === `/repos/o/r/statuses/${headSha}`) {
         if (onPostStatus) {
           const override = onPostStatus({ payload, currentPr, statusHistory, jsonRes });
           if (override) return override;
@@ -636,7 +649,7 @@ function createPrepareFixture({
         });
         return jsonRes({ state: payload.state }, 201);
       }
-      if (method === 'GET' && pathname === `/repos/o/r/commits/${SHA}/status`) {
+      if (method === 'GET' && pathname === `/repos/o/r/commits/${headSha}/status`) {
         statusPollCount += 1;
         if (onStatusQuery) {
           const override = await onStatusQuery({ count: statusPollCount, statusHistory, currentPr, jsonRes, api });
@@ -648,16 +661,16 @@ function createPrepareFixture({
         }
         return jsonRes({ state: latestByContext.get(GATE_CONTEXT)?.state || 'pending', statuses: [...latestByContext.values()] });
       }
-      if (method === 'POST' && pathname === '/repos/o/r/actions/workflows/tri-agent-gate.yml/dispatches') {
-        dispatched.push(payload);
+      if (method === 'POST' && pathname.startsWith('/repos/o/r/actions/workflows/') && pathname.endsWith('/dispatches')) {
+        dispatched.push({ workflow: pathname.split('/')[6], ...payload });
         if (onDispatch) {
-          const override = await onDispatch({ payload, statusHistory, currentPr, jsonRes, api });
+          const override = await onDispatch({ workflow: pathname.split('/')[6], payload, statusHistory, currentPr, jsonRes, api });
           if (override) return override;
         }
         return jsonRes(null, 204);
       }
       if (method === 'GET' && pathname === '/repos/o/r/actions/artifacts') {
-        const name = new URL(url).searchParams.get('name');
+        const name = parsedUrl.searchParams.get('name');
         const rows = (artifacts[name] || []).map((row) => ({ ...row, name }));
         return jsonRes({ artifacts: rows });
       }
@@ -694,11 +707,12 @@ function createPrepareFixture({
     statusHistory,
     dispatched,
     deletedArtifacts,
+    patchCalls,
     getStatusPollCount: () => statusPollCount,
   };
 }
 
-async function runFullReviewPrepare(fixture, { runId = '500', runAttempt = '1', pollAttempts = 3 } = {}) {
+async function runFullReviewPrepare(fixture, { runId = '500', runAttempt = '1', pollAttempts = 3, pollIntervalMs = 3000, clock = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tri-prepare-'));
   const saved = {
     GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
@@ -708,6 +722,9 @@ async function runFullReviewPrepare(fixture, { runId = '500', runAttempt = '1', 
     GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
     GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
   };
+  let nowMs = 1_700_000_000_000;
+  const now = clock ? clock.now : () => nowMs;
+  const sleep = clock ? clock.sleep : async (ms) => { nowMs += ms; };
   try {
     mkdirSync(join(dir, '.github'), { recursive: true });
     writeFileSync(join(dir, '.github', 'tri-agent.json'), JSON.stringify({
@@ -732,7 +749,7 @@ async function runFullReviewPrepare(fixture, { runId = '500', runAttempt = '1', 
         'context-out': join(dir, '.tri-agent', 'context.json'),
         'existing-dir': join(dir, '.tri-agent', 'existing'),
       },
-      { api: fixture.api, pollAttempts, pollIntervalMs: 0 },
+      { api: fixture.api, pollAttempts, pollIntervalMs, now, sleep },
     );
     return JSON.parse(readFileSync(join(dir, '.tri-agent', 'context.json'), 'utf8'));
   } finally {
@@ -954,6 +971,214 @@ test('full_review 单调轮次：当前 550.1 时重跑更早 500.2 被拒绝，
   assert.equal(classifyManagement(rerunFixture.currentPr).review_epoch, '500.2');
   assert.equal(rerunFixture.statusHistory[0].description, '全量复审 pending #500.2');
   assert.deepEqual(rerunFixture.deletedArtifacts, [101, 102]);
+});
+
+test('publish 与 full_review 交错：空补丁续做跳过更新，且需要同步元数据时通过门禁入口保留最新轮次', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-publish-race-'));
+  const origin = join(dir, 'origin.git');
+  const work = join(dir, 'work');
+  const saved = {
+    GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+    GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
+    GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+  };
+  try {
+    execFileSync('git', ['init', '--bare', '-q', origin]);
+    execFileSync('git', ['init', '-q', '-b', 'main', work]);
+    writeFileSync(join(work, 'README.md'), 'init\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: work });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'main'], { cwd: work });
+    execFileSync('git', ['remote', 'add', 'origin', origin], { cwd: work });
+    execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: work });
+    execFileSync('git', ['checkout', '-q', '-b', 'feat/issue-88-demo'], { cwd: work });
+    writeFileSync(join(work, 'app.js'), 'export const x = 1;\n');
+    execFileSync('git', ['add', 'app.js'], { cwd: work });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'feat'], { cwd: work });
+    execFileSync('git', ['push', '-q', 'origin', 'feat/issue-88-demo'], { cwd: work });
+    const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: work, encoding: 'utf8' }).trim();
+    execFileSync('git', ['checkout', '-q', 'main'], { cwd: work });
+
+    const patchFile = join(dir, 'empty.patch');
+    const contextFile = join(dir, 'context.json');
+    writeFileSync(patchFile, '');
+    writeFileSync(contextFile, JSON.stringify({
+      phase: 'code',
+      issue_number: 88,
+      issue_title: '示例需求',
+      builder: 'codex',
+      branch: 'feat/issue-88-demo',
+      plan_path: 'docs/plans/issue-88-demo.md',
+    }));
+
+    let interleaved = false;
+    let patchesAfterBeginFullReview = -1;
+    const fixture = createPrepareFixture({
+      headSha,
+      initialBody: renderManagedMarker({
+        schema: 1,
+        pr_number: 112,
+        issue_number: 88,
+        phase: 'code',
+        builder: 'codex',
+        branch: 'feat/issue-88-demo',
+        plan_path: 'docs/plans/issue-88-demo.md',
+        review_min_run_id: 550,
+        review_min_run_attempt: 1,
+      }),
+      initialStatuses: [{ context: GATE_CONTEXT, state: 'success', description: '双审通过：antigravity、opencode' }],
+      onFindOpenPull: async ({ api }) => {
+        if (!interleaved) {
+          interleaved = true;
+          const res = await beginFullReview({
+            api, prNumber: 112, sha: headSha, reviewEpoch: '600.1', targetUrl: 'https://g/r/600',
+          });
+          assert.equal(res.accepted, true);
+          patchesAfterBeginFullReview = fixture.patchCalls.length;
+        }
+      },
+      artifacts: {
+        [`tri-agent-receipt-pr112-${headSha}-antigravity`]: [{ id: 301, expired: false, workflow_run: { id: 550, head_branch: 'main' } }],
+        [`tri-agent-receipt-pr112-${headSha}-opencode`]: [{ id: 302, expired: false, workflow_run: { id: 550, head_branch: 'main' } }],
+      },
+      receiptPayloads: {
+        301: receipt('antigravity', { checked_out_sha: headSha, run_id: 550, run_attempt: 1 }),
+        302: receipt('opencode', { checked_out_sha: headSha, run_id: 550, run_attempt: 1 }),
+      },
+    });
+
+    process.env.GITHUB_REPOSITORY = 'o/r';
+    process.env.GITHUB_TOKEN = 't';
+    process.env.GITHUB_WORKSPACE = work;
+    delete process.env.GITHUB_OUTPUT;
+
+    await publish({
+      phase: 'code',
+      issue: '88',
+      builder: 'codex',
+      branch: 'feat/issue-88-demo',
+      patch: patchFile,
+      context: contextFile,
+    }, { api: fixture.api, pollAttempts: 3, pollIntervalMs: 0 });
+
+    // 空补丁续做期间已有 600.1 受理：publish 自身未发出任何 PATCH（仅 beginFullReview 产生 1 次 PATCH），且旧 550.1 回执继续被拒
+    assert.equal(patchesAfterBeginFullReview, 1);
+    assert.equal(fixture.patchCalls.length, patchesAfterBeginFullReview);
+    assert.equal(classifyManagement(fixture.currentPr).review_epoch, '600.1');
+    assert.equal(fixture.statusHistory[0].state, 'pending');
+    assert.equal(fixture.statusHistory[0].description, '全量复审 pending #600.1');
+    const gated = await evaluateGate({ api: fixture.api, prNumber: 112, expectedSha: headSha });
+    assert.equal(gated.state, 'failure');
+    assert.equal(gated.review_epoch, '600.1');
+
+    // 若确实需要更新元数据（例如方案路径变更），委派到 tri-agent-gate mode=sync-marker 保留最新轮次 600.1
+    const syncFixture = createPrepareFixture({
+      headSha,
+      initialBody: renderManagedMarker({
+        schema: 1,
+        pr_number: 112,
+        issue_number: 88,
+        phase: 'design',
+        builder: 'codex',
+        branch: 'design/issue-88-demo',
+        plan_path: 'docs/plans/issue-88-old.md',
+        review_min_run_id: 550,
+        review_min_run_attempt: 1,
+      }),
+      onDispatch: async ({ workflow, payload, api }) => {
+        if (workflow === 'tri-agent-gate.yml' && payload.inputs.mode === 'sync-marker') {
+          const meta = JSON.parse(payload.inputs.marker_json);
+          await syncManagedMarker({
+            api,
+            prNumber: Number(payload.inputs.pr_number),
+            sha: payload.inputs.head_sha,
+            issueNumber: Number(meta.issue_number),
+            phase: meta.phase,
+            builder: meta.builder,
+            branch: meta.branch,
+            planPath: meta.plan_path,
+          });
+        }
+      },
+    });
+    syncFixture.currentPr.head.ref = 'design/issue-88-demo';
+    await beginFullReview({
+      api: syncFixture.api, prNumber: 112, sha: headSha, reviewEpoch: '600.1', targetUrl: 'https://g/r/600',
+    });
+    const designBranchWork = work;
+    execFileSync('git', ['checkout', '-q', '-b', 'design/issue-88-demo'], { cwd: designBranchWork });
+    mkdirSync(join(designBranchWork, 'docs', 'plans'), { recursive: true });
+    writeFileSync(join(designBranchWork, 'docs', 'plans', 'issue-88-custom.md'), '# 新方案\n');
+    execFileSync('git', ['add', 'docs/plans/issue-88-custom.md'], { cwd: designBranchWork });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'design'], { cwd: designBranchWork });
+    execFileSync('git', ['push', '-q', 'origin', 'design/issue-88-demo'], { cwd: designBranchWork });
+    const designSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: designBranchWork, encoding: 'utf8' }).trim();
+    syncFixture.currentPr.head.sha = designSha;
+    execFileSync('git', ['checkout', '-q', 'main'], { cwd: designBranchWork });
+
+    writeFileSync(contextFile, JSON.stringify({
+      phase: 'design',
+      issue_number: 88,
+      issue_title: '示例需求',
+      builder: 'codex',
+      branch: 'design/issue-88-demo',
+      plan_path: 'docs/plans/issue-88-custom.md',
+    }));
+    await publish({
+      phase: 'design',
+      issue: '88',
+      builder: 'codex',
+      branch: 'design/issue-88-demo',
+      patch: patchFile,
+      context: contextFile,
+    }, { api: syncFixture.api, pollAttempts: 3, pollIntervalMs: 0 });
+    const syncedClass = classifyManagement(syncFixture.currentPr);
+    assert.equal(syncedClass.plan_path, 'docs/plans/issue-88-custom.md');
+    assert.equal(syncedClass.review_epoch, '600.1');
+  } finally {
+    for (const [key, val] of Object.entries(saved)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('prepare 超时后，排队中的 beginFullReview 因超过截止时间被拒绝且保持状态/轮次/回执原样', async () => {
+  let nowMs = 1_700_000_000_000;
+  const clock = {
+    now: () => nowMs,
+    sleep: async (ms) => { nowMs += ms; },
+  };
+  const fixture = createPrepareFixture({
+    initialBody: managedBody({ review_min_run_id: 550, review_min_run_attempt: 1 }),
+    initialStatuses: [{ context: GATE_CONTEXT, state: 'success', description: '双审通过' }],
+  });
+
+  await assert.rejects(
+    () => runFullReviewPrepare(fixture, { runId: '600', runAttempt: '1', pollAttempts: 3, pollIntervalMs: 3000, clock }),
+    /未被门禁入口受理/,
+  );
+  const queuedInputs = fixture.dispatched[0]?.inputs;
+  assert.ok(queuedInputs?.deadline_ms);
+  assert.equal(fixture.deletedArtifacts.length, 0);
+
+  // prepare 已超时退出；此时排队中的门禁任务终于获得执行机会，必须立即拒绝并保持一切原样
+  const lateResult = await beginFullReview({
+    api: fixture.api,
+    prNumber: 112,
+    sha: SHA,
+    reviewEpoch: queuedInputs.review_epoch,
+    targetUrl: 'https://g/r/600',
+    deadlineMs: queuedInputs.deadline_ms,
+    now: clock.now,
+  });
+  assert.equal(lateResult.accepted, false);
+  assert.match(lateResult.reason, /超过截止时间/);
+  assert.equal(classifyManagement(fixture.currentPr).review_epoch, '550.1');
+  assert.equal(fixture.statusHistory.length, 1);
+  assert.equal(fixture.statusHistory[0].state, 'success');
+  assert.equal(fixture.deletedArtifacts.length, 0);
 });
 
 function makeStoredZip(name, text) {

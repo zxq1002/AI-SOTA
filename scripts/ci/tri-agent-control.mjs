@@ -242,6 +242,7 @@ export async function prepare(args, options = {}) {
   const pollAttempts = Number.isInteger(rawPollAttempts) && rawPollAttempts > 0 ? rawPollAttempts : 20;
   const pollIntervalMs = Number.isFinite(rawPollInterval) && rawPollInterval >= 0 ? rawPollInterval : 3000;
   const sleep = options.sleep || ((ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms)));
+  const now = options.now || (() => Date.now());
   const runId = Number(process.env.GITHUB_RUN_ID || 0);
   const runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
   const context = {
@@ -283,6 +284,15 @@ export async function prepare(args, options = {}) {
         throw new Error(`全量复审轮次早于或等于当前轮次（当前 ${classification.review_epoch}，本次 ${reviewEpoch}），拒绝回退`);
       }
 
+      const acceptWindowMs = options.acceptWindowMs !== undefined
+        ? Number(options.acceptWindowMs)
+        : (process.env.TRI_AGENT_ACCEPT_WINDOW_MS !== undefined
+          ? Number(process.env.TRI_AGENT_ACCEPT_WINDOW_MS)
+          : Math.max(0, (pollAttempts - 1) * pollIntervalMs));
+      const deadlineMs = options.deadlineMs !== undefined
+        ? Number(options.deadlineMs)
+        : (now() + Math.max(0, acceptWindowMs));
+
       // 全量复审的轮次推进与 pending 写入收敛到 PR 级串行的 tri-agent-gate 入口；
       // prepare 保持只读，不直接修改纳管标记或写入 Commit Status。
       try {
@@ -291,6 +301,7 @@ export async function prepare(args, options = {}) {
           head_sha: pr.head.sha,
           mode: 'pending',
           review_epoch: reviewEpoch,
+          deadline_ms: String(deadlineMs),
         });
       } catch (error) {
         throw new Error(`全量复审派发 tri-agent-gate 失败：${error.message}`);
@@ -298,7 +309,7 @@ export async function prepare(args, options = {}) {
 
       let accepted = false;
       let lastReason = '尚未生效';
-      for (let attempt = 0; attempt < pollAttempts; attempt++) {
+      const checkAcceptedOnce = async () => {
         let latestPr;
         let latestStatus;
         try {
@@ -319,16 +330,25 @@ export async function prepare(args, options = {}) {
         }
         if (latestClass.review_epoch === reviewEpoch && isExpectedPendingStatus(latestStatus, reviewEpoch)) {
           accepted = true;
-          break;
+          return true;
         }
         if (latestClass.review_epoch !== reviewEpoch) {
           lastReason = `纳管标记轮次仍为 ${latestClass.review_epoch ?? '无'}`;
         } else {
           lastReason = `门禁最新状态为 ${latestStatus ? `${latestStatus.state}:${latestStatus.description || ''}` : '无'}`;
         }
+        return false;
+      };
+
+      for (let attempt = 0; attempt < pollAttempts; attempt++) {
+        if (await checkAcceptedOnce()) break;
         if (attempt + 1 < pollAttempts && pollIntervalMs > 0) {
           await sleep(pollIntervalMs);
         }
+      }
+      if (!accepted && now() < deadlineMs && pollIntervalMs > 0) {
+        await sleep(deadlineMs - now() + 1);
+        await checkAcceptedOnce();
       }
       if (!accepted) {
         throw new Error(`全量复审未被门禁入口受理（${pr.head.sha.slice(0, 7)} / ${reviewEpoch}，${lastReason}），已停止启动`);
@@ -345,6 +365,7 @@ export async function prepare(args, options = {}) {
         }
       }
       context.review_epoch = reviewEpoch;
+      context.accept_deadline_ms = deadlineMs;
       toRun.push(...reviewers);
       console.log(`ℹ️ 全量复审（${reviewEpoch}）：已确认门禁串行入口受理并作废 PR #${pr.number} 在 ${pr.head.sha.slice(0, 7)} 上的历史回执`);
     } else {
@@ -525,7 +546,24 @@ export function renderPrompt(args) {
   console.log(`提示词已渲染：${outFile}（${text.length} 字符）`);
 }
 
-async function publish(args) {
+function publishMetadataMatches(classification, { prNumber, issueNumber, phase, builder, branch, planPath }) {
+  if (classification.error || !classification.marker) return false;
+  const m = classification.marker;
+  return m.pr_number === prNumber
+    && m.issue_number === issueNumber
+    && m.phase === phase
+    && m.builder === builder
+    && m.branch === branch
+    && (m.plan_path || null) === (planPath || null);
+}
+
+export async function publish(args, options = {}) {
+  const rawPollAttempts = options.pollAttempts ?? Number(process.env.TRI_AGENT_PENDING_POLL_ATTEMPTS || 20);
+  const rawPollInterval = options.pollIntervalMs ?? Number(process.env.TRI_AGENT_PENDING_POLL_MS || 3000);
+  const pollAttempts = Number.isInteger(rawPollAttempts) && rawPollAttempts > 0 ? rawPollAttempts : 20;
+  const pollIntervalMs = Number.isFinite(rawPollInterval) && rawPollInterval >= 0 ? rawPollInterval : 3000;
+  const sleep = options.sleep || ((ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms)));
+
   const context = readJson(args.context);
   const phase = args.phase || context.phase;
   const issueNumber = Number(args.issue || context.issue_number);
@@ -599,7 +637,7 @@ async function publish(args) {
     console.log(`ℹ️ 补丁无新增变更，复用分支 ${branch} 的已有提交 ${headSha}`);
   }
 
-  const api = new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
+  const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
   const reviewers = legalReviewers(builder);
   let pr = await api.findOpenPullByHead(branch);
   if (pr) {
@@ -609,36 +647,53 @@ async function publish(args) {
     if (!classification.managed || (classification.error && !ownsBranch)) {
       throw new Error(`分支 ${branch} 已被非纳管 PR #${pr.number} 占用（${classification.error || '非流水线分支'}）`);
     }
-    if (classification.error) {
-      // 断点续做：上次推送后 PR 已创建但标记尚未写全（例如 pr_number 占位 0），可信发布步骤负责修复。
-      console.log(`ℹ️ 修复 PR #${pr.number} 的纳管标记：${classification.error}`);
-    }
     if (classification.builder && classification.builder !== builder) {
       throw new Error(`PR #${pr.number} 已绑定 Builder ${classification.builder}，本次为 ${builder}`);
     }
-    const marker = markerFor({
+    const desiredMeta = {
       prNumber: pr.number,
       issueNumber,
       phase,
       builder,
       branch,
       planPath,
-      reviewMinRunId: classification.marker?.review_min_run_id,
-      reviewMinRunAttempt: classification.marker?.review_min_run_attempt,
-    });
-    const rest = stripManagedMarker(pr.body);
-    const mergedBody = rest
-      ? `${renderManagedMarker(marker)}\n\n${rest}\n`
-      : prBody({
-        marker,
-        phase,
-        builder,
-        reviewers,
-        issueNumber,
-        planPath,
-        revision: Boolean(args.revision),
+    };
+    if (publishMetadataMatches(classification, desiredMeta)) {
+      console.log(`ℹ️ PR #${pr.number} 纳管标记元数据无变化，跳过正文更新（避免回退复审轮次）`);
+    } else {
+      // 需要修复或更新纳管元数据时，委派到同一个按 PR 串行的门禁入口读取最新正文并保留当前复审轮次。
+      console.log(`ℹ️ 同步 PR #${pr.number} 的纳管标记元数据：${classification.error || '更新方案路径'}`);
+      await api.dispatchWorkflow('tri-agent-gate.yml', 'main', {
+        pr_number: String(pr.number),
+        head_sha: headSha,
+        mode: 'sync-marker',
+        marker_json: JSON.stringify({
+          issue_number: issueNumber,
+          phase,
+          builder,
+          branch,
+          plan_path: planPath || null,
+        }),
       });
-    await api.updatePull(pr.number, { body: mergedBody });
+      let synced = false;
+      for (let attempt = 0; attempt < pollAttempts; attempt++) {
+        const latestPr = await api.getPull(pr.number);
+        if (latestPr.head?.sha !== headSha) {
+          throw new Error(`PR #${pr.number} head 已变化为 ${latestPr.head?.sha || '未知'}，中止旧 SHA 标记同步`);
+        }
+        const latestClass = classifyManagement(latestPr);
+        if (publishMetadataMatches(latestClass, desiredMeta)) {
+          synced = true;
+          break;
+        }
+        if (attempt + 1 < pollAttempts && pollIntervalMs > 0) {
+          await sleep(pollIntervalMs);
+        }
+      }
+      if (!synced) {
+        throw new Error(`PR #${pr.number} 纳管标记未在门禁串行入口同步完成`);
+      }
+    }
   } else {
     pr = await api.createPull({
       title: `${phase === 'design' ? '[设计]' : '[开发]'} #${issueNumber} ${context.issue_title || ''}`.trim(),

@@ -740,9 +740,36 @@ export async function postStatusIfCurrent({ api, prNumber, sha, state, context, 
  * 3. 若写 pending 或确认失败，纳管标记保持不变，本次请求维持未受理；
  * 4. 推进纳管标记后复核 pending 未被覆盖，否则尽力补写 failure 并中止。
  */
-export async function beginFullReview({ api, prNumber, sha, reviewEpoch, targetUrl }) {
+export async function beginFullReview({
+  api,
+  prNumber,
+  sha,
+  reviewEpoch,
+  targetUrl,
+  deadlineMs = null,
+  now = () => Date.now(),
+}) {
   const target = parseReviewEpoch(reviewEpoch);
   if (!target) throw new Error(`全量复审轮次无效：${reviewEpoch}`);
+
+  let parsedDeadline = null;
+  if (deadlineMs !== undefined && deadlineMs !== null && deadlineMs !== '') {
+    parsedDeadline = Number(deadlineMs);
+    if (!Number.isSafeInteger(parsedDeadline) || parsedDeadline <= 0) {
+      throw new Error(`全量复审受理截止时间无效：${deadlineMs}`);
+    }
+  }
+  const checkDeadline = () => {
+    if (parsedDeadline !== null && now() >= parsedDeadline) {
+      return {
+        accepted: false,
+        reason: `全量复审受理请求已超过截止时间（${new Date(parsedDeadline).toISOString()}），拒绝迟到占位`,
+      };
+    }
+    return null;
+  };
+  const expiredBeforeFetch = checkDeadline();
+  if (expiredBeforeFetch) return expiredBeforeFetch;
 
   const pr = await api.getPull(prNumber);
   if (pr.state !== 'open') {
@@ -763,6 +790,9 @@ export async function beginFullReview({ api, prNumber, sha, reviewEpoch, targetU
       reason: `复审轮次早于或等于当前轮次（当前 ${currentEpoch}，请求 ${target.epoch}），拒绝回退`,
     };
   }
+
+  const expiredBeforeWrite = checkDeadline();
+  if (expiredBeforeWrite) return expiredBeforeWrite;
 
   await api.postStatus(sha, {
     state: 'pending',
@@ -826,6 +856,102 @@ export async function beginFullReview({ api, prNumber, sha, reviewEpoch, targetU
   }
 
   return { accepted: true, review_epoch: target.epoch };
+}
+
+function extractPreservedEpoch(prBodyText, classification) {
+  if (classification.marker) {
+    return {
+      reviewMinRunId: Number.isInteger(classification.marker.review_min_run_id)
+        ? classification.marker.review_min_run_id
+        : undefined,
+      reviewMinRunAttempt: Number.isInteger(classification.marker.review_min_run_attempt)
+        ? classification.marker.review_min_run_attempt
+        : undefined,
+    };
+  }
+  const match = String(prBodyText || '').match(MARKER_RE);
+  if (!match) return { reviewMinRunId: undefined, reviewMinRunAttempt: undefined };
+  try {
+    const raw = JSON.parse(match[1].trim());
+    const id = Number.isInteger(raw?.review_min_run_id) && raw.review_min_run_id > 0
+      ? raw.review_min_run_id
+      : undefined;
+    const attempt = id && Number.isInteger(raw?.review_min_run_attempt) && raw.review_min_run_attempt > 0
+      ? raw.review_min_run_attempt
+      : undefined;
+    return { reviewMinRunId: id, reviewMinRunAttempt: attempt };
+  } catch {
+    return { reviewMinRunId: undefined, reviewMinRunAttempt: undefined };
+  }
+}
+
+/**
+ * 在按 PR 串行的门禁入口同步发布侧纳管元数据（例如修复 pr_number 或更新 plan_path），
+ * 总是基于最新 PR 正文读取并保留现有 (review_min_run_id, review_min_run_attempt)，避免回退轮次。
+ */
+export async function syncManagedMarker({ api, prNumber, sha, issueNumber, phase, builder, branch, planPath = null }) {
+  if (!Number.isInteger(prNumber) || prNumber <= 0) throw new Error('syncManagedMarker 缺少有效 prNumber');
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) throw new Error('syncManagedMarker 缺少有效 issueNumber');
+  if (!PHASES.includes(phase)) throw new Error(`phase 无效：${phase}`);
+  if (!AGENTS.includes(builder)) throw new Error(`builder 无效：${builder}`);
+  if (typeof branch !== 'string' || !branch.trim()) throw new Error('syncManagedMarker 缺少有效 branch');
+
+  const pr = await api.getPull(prNumber);
+  if (pr.state !== 'open') {
+    return { updated: false, skipped: true, reason: 'PR 非打开状态，跳过纳管标记更新' };
+  }
+  if (sha && pr.head?.sha !== sha) {
+    return {
+      updated: false,
+      skipped: true,
+      reason: `PR 当前 head 已变化为 ${pr.head?.sha || '未知'}，跳过旧 SHA 纳管标记更新`,
+    };
+  }
+  if (pr.head?.ref !== branch) {
+    throw new Error(`PR 分支（${pr.head?.ref || '未知'}）与目标分支（${branch}）不一致`);
+  }
+
+  const classification = classifyManagement(pr);
+  const branchInfo = parsePipelineBranch(branch);
+  const ownsBranch = Boolean(branchInfo && branchInfo.phase === phase && branchInfo.issue_number === issueNumber);
+  if (!classification.managed || (classification.error && !ownsBranch)) {
+    throw new Error(`分支 ${branch} 已被非纳管 PR #${pr.number} 占用（${classification.error || '非流水线分支'}）`);
+  }
+  if (classification.builder && classification.builder !== builder) {
+    throw new Error(`PR #${pr.number} 已绑定 Builder ${classification.builder}，本次为 ${builder}`);
+  }
+
+  const normalizedPlanPath = planPath || null;
+  if (!classification.error && classification.marker) {
+    const m = classification.marker;
+    if (m.pr_number === pr.number
+        && m.issue_number === issueNumber
+        && m.phase === phase
+        && m.builder === builder
+        && m.branch === branch
+        && (m.plan_path || null) === normalizedPlanPath) {
+      return { updated: false, skipped: true, marker: m, reason: '纳管标记元数据无变化' };
+    }
+  }
+
+  const { reviewMinRunId, reviewMinRunAttempt } = extractPreservedEpoch(pr.body, classification);
+  const nextMarker = {
+    schema: MANAGED_SCHEMA,
+    pr_number: pr.number,
+    issue_number: issueNumber,
+    phase,
+    builder,
+    branch,
+    plan_path: normalizedPlanPath,
+    ...(reviewMinRunId ? { review_min_run_id: reviewMinRunId } : {}),
+    ...(reviewMinRunAttempt ? { review_min_run_attempt: reviewMinRunAttempt } : {}),
+  };
+  const rest = stripManagedMarker(pr.body);
+  const nextBody = rest
+    ? `${renderManagedMarker(nextMarker)}\n\n${rest}\n`
+    : `${renderManagedMarker(nextMarker)}\n`;
+  await api.updatePull(pr.number, { body: nextBody });
+  return { updated: true, skipped: false, marker: nextMarker };
 }
 
 export function writeGitHubOutput(values, file = process.env.GITHUB_OUTPUT) {
@@ -904,7 +1030,7 @@ async function main() {
   const args = parseArgs();
   const command = args._[0];
   if (!command || command === 'help') {
-    console.log('用法：tri-agent-lib.mjs <inspect|validate-review|post-status|begin-full-review> [参数]');
+    console.log('用法：tri-agent-lib.mjs <inspect|validate-review|post-status|begin-full-review|sync-managed-marker> [参数]');
     return;
   }
   if (command === 'inspect') {
@@ -986,9 +1112,31 @@ async function main() {
       sha,
       reviewEpoch,
       targetUrl,
+      deadlineMs: args['deadline-ms'],
     });
     console.log(JSON.stringify(result));
     if (!result.accepted) throw new Error(result.reason || '全量复审未获受理');
+    return;
+  }
+  if (command === 'sync-managed-marker') {
+    const prNumber = Number(args.pr);
+    const sha = args.sha;
+    const rawMeta = args['marker-json'];
+    if (!Number.isInteger(prNumber) || prNumber <= 0 || !rawMeta) {
+      throw new Error('缺少 --pr / --marker-json');
+    }
+    const meta = JSON.parse(rawMeta);
+    const result = await syncManagedMarker({
+      api: defaultApi(),
+      prNumber,
+      sha: sha || null,
+      issueNumber: Number(meta.issue_number),
+      phase: meta.phase,
+      builder: meta.builder,
+      branch: meta.branch,
+      planPath: meta.plan_path || null,
+    });
+    console.log(JSON.stringify(result));
     return;
   }
   throw new Error(`未知子命令：${command}`);

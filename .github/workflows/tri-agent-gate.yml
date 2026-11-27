@@ -16,15 +16,24 @@ on:
         required: true
         type: string
       mode:
-        description: evaluate（默认裁决）或 pending（全量复审启动占位）
+        description: evaluate（默认裁决）、pending（全量复审启动占位）或 sync-marker（同步发布元数据）
         required: false
         type: choice
         options:
           - evaluate
           - pending
+          - sync-marker
         default: evaluate
       review_epoch:
         description: 全量复审轮次（pending 描述中回传，供启动方确认）
+        required: false
+        type: string
+      deadline_ms:
+        description: 全量复审受理截止时间戳（UTC 毫秒，超时后拒绝迟到排队占位）
+        required: false
+        type: string
+      marker_json:
+        description: 需要同步的发布侧纳管元数据 JSON（mode=sync-marker 时使用）
         required: false
         type: string
 
@@ -99,17 +108,33 @@ jobs:
           PR: ${{ steps.target.outputs.pr }}
           SHA: ${{ steps.target.outputs.sha }}
           REVIEW_EPOCH: ${{ inputs.review_epoch }}
+          DEADLINE_MS: ${{ inputs.deadline_ms }}
         run: |
           set -euo pipefail
           [ -n "${REVIEW_EPOCH}" ] || { echo "mode=pending 缺少 review_epoch" >&2; exit 1; }
-          node scripts/ci/tri-agent-lib.mjs begin-full-review \
+          args=(begin-full-review --pr "$PR" --sha "$SHA" --review-epoch "$REVIEW_EPOCH")
+          [ -n "${DEADLINE_MS}" ] && args+=(--deadline-ms "$DEADLINE_MS")
+          node scripts/ci/tri-agent-lib.mjs "${args[@]}"
+
+      - name: 同步 PR 纳管标记
+        if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode == 'sync-marker'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+          MARKER_JSON: ${{ inputs.marker_json }}
+        run: |
+          set -euo pipefail
+          [ -n "${MARKER_JSON}" ] || { echo "mode=sync-marker 缺少 marker_json" >&2; exit 1; }
+          node scripts/ci/tri-agent-lib.mjs sync-managed-marker \
             --pr "$PR" \
             --sha "$SHA" \
-            --review-epoch "$REVIEW_EPOCH"
+            --marker-json "$MARKER_JSON"
 
       - name: 评估双审门禁
         id: gate
-        if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode != 'pending'
+        if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode != 'pending' && inputs.mode != 'sync-marker'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -119,7 +144,7 @@ jobs:
           node scripts/ci/check-tri-agent-gate.mjs --pr "$PR" --sha "$SHA"
 
       - name: 门禁执行异常兜底
-        if: failure() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode != 'pending'
+        if: failure() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode != 'pending' && inputs.mode != 'sync-marker'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
