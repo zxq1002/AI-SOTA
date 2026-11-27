@@ -98,6 +98,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 - Reviewer 只输出结构化 JSON（`schema: 2`），由可信归档 Job 二次校验并注入 `run_id`；
 - 归档为固定命名的 Actions Artifact：`tri-agent-receipt-pr<PR>-<sha>-<reviewer>`，保留 90 天；
+- 交接目录为 `.tri-agent/` / `.tri-agent-artifacts/`，所有 `upload-artifact` 步骤显式启用 `include-hidden-files: true`，避免默认排除隐藏目录导致上传为空；
 - 回执绑定 `pr_number`、`issue_number`、`phase`、`checked_out_sha`、`builder`、`reviewer`、`verdict`、`blocking`、`suggestions`、`run_id`；
 - Artifact 过期、缺失、来源分支不是 `main`、来源工作流不是 `tri-agent-dev.yml`、`run_id` 不匹配或 Schema 无效，均视为缺失并阻塞。
 
