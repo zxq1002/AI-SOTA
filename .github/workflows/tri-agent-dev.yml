@@ -35,12 +35,18 @@ on:
         description: 临时覆盖 Builder（codex / antigravity / opencode；留空使用 .github/tri-agent.json 默认值）
         required: false
         type: string
+      full_review:
+        description: 对同一 head_sha 作废旧批准并全量重审（仅 review_pr）
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   pull-requests: write
   issues: write
   actions: write
+  statuses: write
 
 concurrency:
   # 按 PR/Issue 分组；模型执行 Job 另有 tri-agent-agent 全局串行，避免不同任务互相挤掉 pending。
@@ -56,7 +62,8 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
-      actions: read
+      actions: write
+      statuses: write
     outputs:
       action: ${{ steps.prepare.outputs.action }}
       phase: ${{ steps.prepare.outputs.phase }}
@@ -92,12 +99,14 @@ jobs:
           ISSUE: ${{ inputs.issue_number }}
           PR: ${{ inputs.pr_number }}
           BUILDER: ${{ inputs.builder }}
+          FULL_REVIEW: ${{ inputs.full_review }}
         run: |
           set -euo pipefail
           args=(prepare --action "$ACTION" --context-out ".tri-agent/context.json" --existing-dir ".tri-agent/existing")
           [ -n "$ISSUE" ] && args+=(--issue "$ISSUE")
           [ -n "$PR" ] && args+=(--pr "$PR")
           [ -n "$BUILDER" ] && args+=(--builder "$BUILDER")
+          [ "$FULL_REVIEW" = "true" ] && args+=(--full-review)
           node scripts/ci/tri-agent-control.mjs "${args[@]}"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -105,6 +114,7 @@ jobs:
           name: tri-agent-context
           path: .tri-agent/
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 30
 
   build:
@@ -116,7 +126,7 @@ jobs:
     permissions:
       contents: read
     concurrency:
-      group: tri-agent-agent
+      group: tri-agent-agent-${{ github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -223,6 +233,7 @@ jobs:
             .tri-agent/builder.out.log
             .tri-agent/prompt.md
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 30
 
   publish:
@@ -280,22 +291,18 @@ jobs:
             --context ".tri-agent/context.json"
 
   review:
-    name: review (${{ matrix.reviewer }})
+    name: review
     needs: [prepare, publish]
     if: >-
       always() && needs.prepare.result == 'success' && needs.prepare.outputs.reviewers != '' && needs.prepare.outputs.reviewers != '[]'
       && (needs.publish.result == 'success' || needs.prepare.outputs.action == 'review_pr')
     runs-on: [self-hosted, ai-sota-agent]
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
     concurrency:
-      group: tri-agent-agent
+      group: tri-agent-agent-${{ github.run_id }}
       cancel-in-progress: false
-    strategy:
-      fail-fast: false
-      matrix:
-        reviewer: ${{ fromJSON(needs.prepare.outputs.reviewers) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -331,77 +338,70 @@ jobs:
           name: tri-agent-context
           path: .tri-agent
 
-      - name: 渲染独立审核提示词
+      - name: 顺序运行两家 Reviewer（单 Job，避免并发组替换待运行任务）
         env:
           PHASE: ${{ needs.prepare.outputs.phase }}
-          REVIEWER: ${{ matrix.reviewer }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
           PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
           SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
           PLAN_PATH: ${{ needs.publish.outputs.plan_path || needs.prepare.outputs.plan_path }}
+          REVIEWERS: ${{ needs.prepare.outputs.reviewers }}
         run: |
           set -euo pipefail
           template="$RUNNER_TEMP/control/review-design.md"
           [ "$PHASE" = "code" ] && template="$RUNNER_TEMP/control/review-code.md"
-          node "$RUNNER_TEMP/control/tri-agent-control.mjs" render-prompt \
-            --template "$template" \
-            --context ".tri-agent/context.json" \
-            --reviewer "$REVIEWER" \
-            --extra "PR_NUMBER=${PR},HEAD_SHA=${SHA},PLAN_PATH=${PLAN_PATH}" \
-            --out ".tri-agent/prompt.md"
-
-      - name: 运行 Reviewer（${{ matrix.reviewer }}，只读）
-        id: agent
-        continue-on-error: true
-        env:
-          REVIEWER: ${{ matrix.reviewer }}
-        run: |
-          bash "$RUNNER_TEMP/control/run-agent.sh" "$REVIEWER" reviewer ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/raw-${REVIEWER}.txt"
-
-      - name: 只读校验与回执校验
-        id: validate
-        if: always()
-        continue-on-error: true
-        env:
-          PHASE: ${{ needs.prepare.outputs.phase }}
-          BUILDER: ${{ needs.prepare.outputs.builder }}
-          REVIEWER: ${{ matrix.reviewer }}
-          ISSUE: ${{ needs.prepare.outputs.issue_number }}
-          PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
-          SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.agent.outcome }}" != "success" ]; then
-            echo "Reviewer 未成功执行，跳过回执校验"
-            exit 1
-          fi
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "Reviewer 修改了工作区，拒绝其回执："
-            git status --short
-            exit 1
-          fi
-          test "$(git rev-parse HEAD)" = "$SHA" || {
-            echo "Reviewer 导致 HEAD 变化（期望 ${SHA}，实际 $(git rev-parse HEAD)）" >&2
-            exit 1
-          }
-          node "$RUNNER_TEMP/control/tri-agent-lib.mjs" validate-review \
-            --raw ".tri-agent/raw-${REVIEWER}.txt" \
-            --out ".tri-agent/review-${REVIEWER}.json" \
-            --pr "$PR" \
-            --issue "$ISSUE" \
-            --phase "$PHASE" \
-            --sha "$SHA" \
-            --builder "$BUILDER" \
-            --reviewer "$REVIEWER" \
-            --run-id "$GITHUB_RUN_ID"
+          for REVIEWER in $(node -e 'const a = JSON.parse(process.argv[1]); for (const x of a) console.log(x)' "$REVIEWERS"); do
+            echo "::group::Reviewer ${REVIEWER}"
+            node "$RUNNER_TEMP/control/tri-agent-control.mjs" render-prompt \
+              --template "$template" \
+              --context ".tri-agent/context.json" \
+              --reviewer "$REVIEWER" \
+              --extra "PR_NUMBER=${PR},HEAD_SHA=${SHA},PLAN_PATH=${PLAN_PATH}" \
+              --out ".tri-agent/prompt-${REVIEWER}.md"
+            set +e
+            bash "$RUNNER_TEMP/control/run-agent.sh" "$REVIEWER" reviewer ".tri-agent/prompt-${REVIEWER}.md" "$GITHUB_WORKSPACE" ".tri-agent/raw-${REVIEWER}.txt"
+            code=$?
+            set -e
+            if [ "$code" -eq 0 ]; then
+              if [ -n "$(git status --porcelain)" ]; then
+                echo "Reviewer ${REVIEWER} 修改了工作区，拒绝其回执"
+                git status --short
+              elif [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+                echo "Reviewer ${REVIEWER} 导致 HEAD 变化，拒绝其回执"
+              else
+                set +e
+                node "$RUNNER_TEMP/control/tri-agent-lib.mjs" validate-review \
+                  --raw ".tri-agent/raw-${REVIEWER}.txt" \
+                  --out ".tri-agent/review-${REVIEWER}.json" \
+                  --pr "$PR" \
+                  --issue "$ISSUE" \
+                  --phase "$PHASE" \
+                  --sha "$SHA" \
+                  --builder "$BUILDER" \
+                  --reviewer "$REVIEWER" \
+                  --run-id "$GITHUB_RUN_ID"
+                rc=$?
+                set -e
+                [ "$rc" -eq 0 ] || echo "Reviewer ${REVIEWER} 回执校验失败"
+              fi
+            else
+              echo "Reviewer ${REVIEWER} 执行失败（退出码 ${code}）"
+            fi
+            git reset --hard "$SHA" >/dev/null 2>&1 || true
+            git clean -fd >/dev/null 2>&1 || true
+            echo "::endgroup::"
+          done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: tri-agent-raw-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}-${{ matrix.reviewer }}
+          name: tri-agent-raw-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
           path: |
-            .tri-agent/review-${{ matrix.reviewer }}.json
-            .tri-agent/raw-${{ matrix.reviewer }}.txt.log
+            .tri-agent/review-*.json
+            .tri-agent/raw-*.txt.log
           if-no-files-found: ignore
+          include-hidden-files: true
           retention-days: 30
 
   archive:
@@ -482,6 +482,7 @@ jobs:
           name: tri-agent-receipt-pr${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}-codex
           path: .tri-agent/receipts/codex/receipt.json
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 90
 
       - name: 归档 antigravity 权威回执
@@ -491,6 +492,7 @@ jobs:
           name: tri-agent-receipt-pr${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}-antigravity
           path: .tri-agent/receipts/antigravity/receipt.json
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 90
 
       - name: 归档 opencode 权威回执
@@ -500,6 +502,7 @@ jobs:
           name: tri-agent-receipt-pr${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}-opencode
           path: .tri-agent/receipts/opencode/receipt.json
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 90
 
       - name: 归档自动修订请求
@@ -509,6 +512,7 @@ jobs:
           name: tri-agent-revision-request
           path: .tri-agent/revision-request.json
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 30
 
       - name: 发布双审汇总评论
@@ -529,8 +533,10 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+    outputs:
+      base_sha: ${{ steps.start.outputs.base_sha }}
     concurrency:
-      group: tri-agent-agent
+      group: tri-agent-agent-${{ github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -540,7 +546,11 @@ jobs:
           persist-credentials: false
 
       - name: 记录 Builder 起始提交
-        run: git rev-parse HEAD > "$RUNNER_TEMP/tri-agent-start-sha"
+        id: start
+        run: |
+          sha=$(git rev-parse HEAD)
+          printf '%s' "$sha" > "$RUNNER_TEMP/tri-agent-start-sha"
+          echo "base_sha=${sha}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -626,6 +636,7 @@ jobs:
             .tri-agent/revise.out.log
             .tri-agent/prompt.md
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 30
 
   publish-revision:
@@ -671,12 +682,14 @@ jobs:
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
           BUILDER: ${{ needs.prepare.outputs.builder }}
           BRANCH: ${{ needs.publish.outputs.branch || needs.prepare.outputs.branch }}
+          BASE_SHA: ${{ needs.revise.outputs.base_sha }}
         run: |
           node scripts/ci/tri-agent-control.mjs publish \
             --phase "$PHASE" \
             --issue "$ISSUE" \
             --builder "$BUILDER" \
             --branch "$BRANCH" \
+            --base-sha "$BASE_SHA" \
             --revision \
             --patch ".tri-agent/revision/change.patch" \
             --context ".tri-agent/context.json"

@@ -71,8 +71,7 @@ run_agy() {
   if [ "$ROLE" = "reviewer" ]; then cmd+=(--sandbox); fi
   if [ -n "${TRI_AGENT_AGY_MODEL:-}" ]; then cmd+=(--model "$TRI_AGENT_AGY_MODEL"); fi
   if [ -n "${TRI_AGENT_AGY_EFFORT:-}" ]; then cmd+=(--effort "$TRI_AGENT_AGY_EFFORT"); fi
-  # 仅 Builder 自动批准工具权限；Reviewer 依赖 --sandbox + plan 模式保持只读。
-  [ "$ROLE" = "builder" ] && cmd+=(--dangerously-skip-permissions)
+  # 不启用 --dangerously-skip-permissions：Builder 依赖 accept-edits，Reviewer 依赖 sandbox + plan。
   ( cd "$WORKDIR" && "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
 }
 
@@ -86,8 +85,11 @@ run_opencode() {
   [ "$ROLE" = "builder" ] && agent="build"
   local prompt_text
   prompt_text="$(cat "$PROMPT")"
-  # --auto 仅自动批准未被策略显式拒绝的权限；Reviewer 仍使用 plan Agent，不允许写入。
-  ( cd "$WORKDIR" && "$BIN" run --model "$model" --agent "$agent" --auto --format default "$prompt_text" </dev/null > "$OUT" 2> "$LOG" )
+  local cmd=("$BIN" run --model "$model" --agent "$agent" --format default)
+  # 只有 Builder 自动批准编辑；Reviewer 使用 plan Agent 且不加 --auto，避免写计划文件或执行变更命令。
+  [ "$ROLE" = "builder" ] && cmd+=(--auto)
+  cmd+=("$prompt_text")
+  ( cd "$WORKDIR" && "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
 }
 
 case "$AGENT" in

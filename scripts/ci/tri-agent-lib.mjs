@@ -497,6 +497,10 @@ export class GitHubApi {
     return (data?.artifacts || []).filter((row) => row.name === name);
   }
 
+  async deleteArtifact(id) {
+    await this.request('DELETE', `/repos/${this.repo}/actions/artifacts/${id}`);
+  }
+
   async downloadArtifactZip(id) {
     const url = `${this.apiBase}/repos/${this.repo}/actions/artifacts/${id}/zip`;
     let res = await this.fetchImpl(url, { headers: this.authHeaders(), redirect: 'manual' });
@@ -511,8 +515,9 @@ export class GitHubApi {
   }
 
   /**
-   * 查找某 PR/SHA/reviewer 的最新有效回执。
-   * 同一名称的 Artifact 可能因重跑存在多份，取最新一份；最新一份过期/无效时继续向前尝试。
+   * 查找某 PR/SHA/reviewer 最新的一份回执。
+   * 只采信最新 Artifact：较新产物过期、不可读或无效时直接阻塞，不回退到更早的旧批准，
+   * 避免全量复审/失败重跑时沿用历史 APPROVE。
    */
   async findReceipt({ prNumber, sha, phase, builder, reviewer, issueNumber }) {
     const name = artifactName(prNumber, sha, reviewer);
@@ -523,57 +528,39 @@ export class GitHubApi {
       return { ok: false, reason: `读取回执失败：${error.message}` };
     }
     if (!artifacts.length) return { ok: false, reason: `${reviewer} 回执缺失` };
-    const sorted = [...artifacts].sort((a, b) => Number(b.id) - Number(a.id));
-    const errors = [];
-    for (const artifact of sorted) {
-      if (artifact.expired) {
-        errors.push(`${reviewer} 回执 Artifact 已过期`);
-        continue;
-      }
-      const run = artifact.workflow_run || {};
-      // Artifacts API 的 workflow_run 不含 path 字段，必须按 run.id 回查运行记录；
-      // 字段缺失一律 Fail-Closed，避免来源校验被跳过。
-      if (!Number.isInteger(run.id) || run.id <= 0) {
-        errors.push(`${reviewer} 回执缺少来源运行 id`);
-        continue;
-      }
-      if (run.head_branch !== 'main') {
-        errors.push(`${reviewer} 回执来源分支非 main`);
-        continue;
-      }
-      let workflowRun;
-      try {
-        workflowRun = await this.getWorkflowRun(run.id);
-      } catch (error) {
-        errors.push(`${reviewer} 回执来源运行读取失败：${error.message}`);
-        continue;
-      }
-      if (workflowRun?.path !== '.github/workflows/tri-agent-dev.yml') {
-        errors.push(`${reviewer} 回执来源工作流不符`);
-        continue;
-      }
-      let parsed;
-      try {
-        const zip = await this.downloadArtifactZip(artifact.id);
-        const entry = readZipEntry(zip, 'receipt.json');
-        if (!entry) throw new Error('Artifact 内缺少 receipt.json');
-        parsed = JSON.parse(entry.data.toString('utf8'));
-      } catch (error) {
-        errors.push(`${reviewer} 回执读取失败：${error.message}`);
-        continue;
-      }
-      const validated = validateReceipt(parsed, { pr_number: prNumber, checked_out_sha: sha, phase, builder, reviewer, issue_number: issueNumber });
-      if (!validated.ok) {
-        errors.push(`${reviewer} 回执无效：${validated.errors[0]}`);
-        continue;
-      }
-      if (validated.receipt.run_id !== run.id) {
-        errors.push(`${reviewer} 回执 run_id 与来源运行不一致`);
-        continue;
-      }
-      return { ok: true, receipt: validated.receipt, artifact };
+    const artifact = [...artifacts].sort((a, b) => Number(b.id) - Number(a.id))[0];
+    if (artifact.expired) return { ok: false, reason: `${reviewer} 回执 Artifact 已过期` };
+    const run = artifact.workflow_run || {};
+    if (!Number.isInteger(run.id) || run.id <= 0) {
+      return { ok: false, reason: `${reviewer} 回执缺少来源运行 id` };
     }
-    return { ok: false, reason: errors[0] || `${reviewer} 回执无效` };
+    if (run.head_branch !== 'main') {
+      return { ok: false, reason: `${reviewer} 回执来源分支非 main` };
+    }
+    let workflowRun;
+    try {
+      workflowRun = await this.getWorkflowRun(run.id);
+    } catch (error) {
+      return { ok: false, reason: `${reviewer} 回执来源运行读取失败：${error.message}` };
+    }
+    if (workflowRun?.path !== '.github/workflows/tri-agent-dev.yml') {
+      return { ok: false, reason: `${reviewer} 回执来源工作流不符` };
+    }
+    let parsed;
+    try {
+      const zip = await this.downloadArtifactZip(artifact.id);
+      const entry = readZipEntry(zip, 'receipt.json');
+      if (!entry) throw new Error('Artifact 内缺少 receipt.json');
+      parsed = JSON.parse(entry.data.toString('utf8'));
+    } catch (error) {
+      return { ok: false, reason: `${reviewer} 回执读取失败：${error.message}` };
+    }
+    const validated = validateReceipt(parsed, { pr_number: prNumber, checked_out_sha: sha, phase, builder, reviewer, issue_number: issueNumber });
+    if (!validated.ok) return { ok: false, reason: `${reviewer} 回执无效：${validated.errors[0]}` };
+    if (validated.receipt.run_id !== run.id) {
+      return { ok: false, reason: `${reviewer} 回执 run_id 与来源运行不一致` };
+    }
+    return { ok: true, receipt: validated.receipt, artifact };
   }
 }
 

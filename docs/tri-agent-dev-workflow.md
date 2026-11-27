@@ -29,6 +29,9 @@ gh workflow run tri-agent-dev.yml --ref main -f action=implement_code -f issue_n
 # 3. 同 SHA 补审 / 失败补跑（只补缺席或失败方）
 gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=456
 
+# 3b. 同 SHA 全量复审（作废旧批准，两家都必须重新产出）
+gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=456 -f full_review=true
+
 # 可选：临时覆盖 Builder（默认读取 .github/tri-agent.json）
 gh workflow run tri-agent-dev.yml --ref main -f action=draft_design -f issue_number=88 -f builder=codex
 
@@ -52,7 +55,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
   - `opencode auth login`
 - 在 OpenCode Go 控制台关闭 **Extra Usage**；在 Antigravity CLI 设置中关闭自动扣减 **AI Credits**；
 - 可用 Runner 环境变量覆盖默认模型：`TRI_AGENT_CODEX_MODEL`、`TRI_AGENT_AGY_MODEL`、`TRI_AGENT_AGY_EFFORT`、`TRI_AGENT_OPENCODE_MODEL`（必须是 `opencode-go/` 前缀的 Go 订阅模型；默认 `opencode-go/kimi-k3`）；
-- Runner 全局串行：`concurrency: group: tri-agent-agent` 一次只跑一个模型任务。
+- 模型任务串行：`ai-sota-agent` Runner 一次只执行一个模型 Job；workflow 内按 `github.run_id` 分组，Reviewer 在单个 Job 内顺序运行，避免全局并发组替换待运行任务。
 
 ### 2.2 Job 权限
 
@@ -119,7 +122,8 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 - 两家均通过 → 结束，等待人工合并；
 - 存在阻塞意见 → Builder 原地修订 **最多 1 次**，由可信发布 Job 推送新提交，并 `workflow_dispatch` 触发 `review_pr`；
 - 1 次修订后仍有阻塞 → 停止并汇总分歧，由维护者处理；
-- `review_pr` 只补缺席或失败方；若首轮因缺席暂停且**尚未使用**自动修订额度，补齐两家后仍可进入 1 次自动修订；已使用则停止，避免无限循环。
+- `review_pr` 默认只补缺席或失败方；若首轮因缺席暂停且**尚未使用**自动修订额度，补齐两家后仍可进入 1 次自动修订；已使用则停止，避免无限循环。
+- `review_pr` 带 `full_review=true` 时，可信 `prepare` 先删除同一 SHA 的历史权威回执，两家都重新审核；任一家缺失/失败都保持阻塞，旧批准不会被复用。
 
 两类中断：
 
@@ -168,7 +172,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 ## 8. 安全边界与订阅计费
 
 - `run-agent.sh` 启动任何 CLI 前强制 `unset`：`OPENAI_API_KEY`、`OPENAI_API_BASE`、`OPENAI_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_APPLICATION_CREDENTIALS`、`OPENROUTER_API_KEY`、`GITHUB_TOKEN`、`GH_TOKEN`；
-- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Reviewer 使用 `--sandbox --mode plan`；OpenCode Reviewer 使用 `plan` Agent；
+- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`；OpenCode Builder 使用 `build` + `--auto`，Reviewer 使用 `plan` Agent 且不加 `--auto`；
 - Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
 - Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
 - OpenCode 只允许 `opencode-go/` 前缀的 Go 订阅模型，防止按量回退；

@@ -259,20 +259,37 @@ async function prepare(args) {
     if (classification.error) throw new Error(classification.error);
     if (!classification.builder) throw new Error('纳管标记缺少有效 Builder');
     const reviewers = legalReviewers(classification.builder);
+    const fullReview = String(args['full-review'] || '') === 'true';
     const toRun = [];
-    for (const reviewer of reviewers) {
-      const found = await api.findReceipt({
-        prNumber: pr.number,
-        sha: pr.head.sha,
-        phase: classification.phase,
-        builder: classification.builder,
-        reviewer,
-        issueNumber: classification.issue_number,
+    if (fullReview) {
+      // 先把旧的双审成功标记降为 pending，再作废历史权威回执；任一步失败都不会留下旧成功状态。
+      await api.postStatus(pr.head.sha, {
+        state: 'pending',
+        context: GATE_CONTEXT,
+        description: '全量复审进行中：旧批准已作废',
+        target_url: context.run_url,
       });
-      if (found.ok && found.receipt.verdict === 'APPROVE' && found.receipt.blocking.length === 0) {
-        writeFileSync(join(existingDir, `${reviewer}.json`), `${JSON.stringify(found.receipt, null, 2)}\n`);
-      } else {
-        toRun.push(reviewer);
+      for (const reviewer of reviewers) {
+        const artifacts = await api.listArtifacts(artifactName(pr.number, pr.head.sha, reviewer));
+        for (const artifact of artifacts) await api.deleteArtifact(artifact.id);
+      }
+      toRun.push(...reviewers);
+      console.log(`ℹ️ 全量复审：已作废 PR #${pr.number} 在 ${pr.head.sha.slice(0, 7)} 上的历史回执`);
+    } else {
+      for (const reviewer of reviewers) {
+        const found = await api.findReceipt({
+          prNumber: pr.number,
+          sha: pr.head.sha,
+          phase: classification.phase,
+          builder: classification.builder,
+          reviewer,
+          issueNumber: classification.issue_number,
+        });
+        if (found.ok && found.receipt.verdict === 'APPROVE' && found.receipt.blocking.length === 0) {
+          writeFileSync(join(existingDir, `${reviewer}.json`), `${JSON.stringify(found.receipt, null, 2)}\n`);
+        } else {
+          toRun.push(reviewer);
+        }
       }
     }
     let planPath = classification.plan_path;
@@ -297,6 +314,7 @@ async function prepare(args) {
       reviewers: toRun,
       existing_reviewers: reviewers.filter((reviewer) => !toRun.includes(reviewer)),
       revisions_used: revisionsUsed,
+      full_review: fullReview,
     });
   } else {
     const issueNumber = Number(args.issue);
@@ -391,6 +409,7 @@ async function prepare(args) {
     plan_path: context.plan_path || '',
     max_auto_revisions: String(context.max_auto_revisions),
     revisions_used: String(context.revisions_used || 0),
+    full_review: String(Boolean(context.full_review)),
   });
   console.log(JSON.stringify(context, null, 2));
 }
@@ -449,6 +468,12 @@ async function publish(args) {
   const baseBranch = 'main';
   const exists = remoteBranchExists(branch);
   if (!exists && patchBytes === 0) throw new Error('补丁为空，且目标分支不存在，无法继续');
+  if (args.revision && args['base-sha']) {
+    const remoteHead = runGit(['rev-parse', '--verify', `origin/${branch}`], { cwd: WORKSPACE(), allowFailure: true });
+    if (remoteHead !== args['base-sha']) {
+      throw new Error(`分支 ${branch} 已变化（评审基线 ${String(args['base-sha']).slice(0, 7)}，远端 ${remoteHead ? remoteHead.slice(0, 7) : '缺失'}），请对新提交重新触发 review_pr`);
+    }
+  }
   runGit(['checkout', '-B', branch, exists ? `origin/${branch}` : `origin/${baseBranch}`], { cwd: WORKSPACE() });
 
   let changed = [];

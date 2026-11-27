@@ -247,6 +247,19 @@ test('GitHubApi.findReceipt：Artifact 过期时阻塞', async () => {
   assert.match(found.reason, /过期/);
 });
 
+test('GitHubApi.findReceipt：较新回执过期时不回退旧批准', async () => {
+  const api = new GitHubApi({ repo: 'o/r', token: 't', fetchImpl: async () => { throw new Error('不应联网'); } });
+  api.listArtifacts = async () => [
+    { id: 9, expired: true, workflow_run: { id: 123, head_branch: 'main' } },
+    { id: 8, expired: false, workflow_run: { id: 123, head_branch: 'main' } },
+  ];
+  api.getWorkflowRun = async () => ({ path: '.github/workflows/tri-agent-dev.yml' });
+  api.downloadArtifactZip = async () => makeStoredZip('receipt.json', JSON.stringify(receipt('antigravity')));
+  const found = await api.findReceipt({ prNumber: 112, sha: SHA, phase: 'code', builder: 'codex', reviewer: 'antigravity', issueNumber: 88 });
+  assert.equal(found.ok, false);
+  assert.match(found.reason, /过期/);
+});
+
 test('GitHubApi.findReceipt：run_id 与来源运行不一致时拒绝', async () => {
   const api = new GitHubApi({ repo: 'o/r', token: 't', fetchImpl: async () => { throw new Error('不应联网'); } });
   api.listArtifacts = async () => [
