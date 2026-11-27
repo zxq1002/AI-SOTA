@@ -28,6 +28,7 @@ import {
   extractJsonObject,
   formatReviewEpoch,
   isExpectedAcceptedStatus,
+  isStatusVisibleBefore,
   isExpectedPendingStatus,
   legalReviewers,
   normalizeAgent,
@@ -354,9 +355,9 @@ export async function prepare(args, options = {}) {
           sawPending = true;
         }
         if (latestClass.review_epoch === reviewEpoch && isConfirmed) {
-          // 即使远端已写入确认信号，若查询返回时已跨过确认截止边界仍须拒绝，避免与门禁晚到超时产生相反结论。
-          if (now() >= confirmDeadlineMs) {
-            lastReason = `查询返回时已超过确认截止时间（${new Date(confirmDeadlineMs).toISOString()}）`;
+          // 以状态在 GitHub 的可见时间为准：截止前已生效、仅查询响应晚到仍应受理；截止后才生效则拒绝。
+          if (!isStatusVisibleBefore(latestStatus, confirmDeadlineMs, now())) {
+            lastReason = `确认状态在截止后生效（${latestStatus?.created_at || '无可见时间'}）`;
             return false;
           }
           accepted = true;
@@ -397,19 +398,11 @@ export async function prepare(args, options = {}) {
           : (remaining > 1 ? remaining - 1 : remaining);
         if (waitMs <= 0) break;
         await sleep(waitMs);
-        if (now() >= confirmDeadlineMs) {
-          lastReason = `已超过确认截止时间（${new Date(confirmDeadlineMs).toISOString()}）`;
-          break;
-        }
         if (await checkAcceptedOnce()) break;
       }
       if (!accepted) {
         throw new Error(`全量复审未被门禁入口受理（${pr.head.sha.slice(0, 7)} / ${reviewEpoch}，${lastReason}），已停止启动`);
       }
-      if (now() >= confirmDeadlineMs) {
-        throw new Error(`全量复审确认已超过截止时间（${pr.head.sha.slice(0, 7)} / ${reviewEpoch}，${new Date(confirmDeadlineMs).toISOString()}），已停止启动`);
-      }
-
       for (const reviewer of reviewers) {
         const artifacts = await api.listArtifacts(artifactName(pr.number, pr.head.sha, reviewer));
         for (const artifact of artifacts) {

@@ -19,6 +19,7 @@ import {
   formatPendingDescription,
   isExpectedAcceptedStatus,
   isExpectedPendingStatus,
+  isStatusVisibleBefore,
   normalizeReviewEpoch,
   postStatusIfCurrent,
   readZipEntry,
@@ -766,6 +767,81 @@ async function runFullReviewPrepare(fixture, { runId = '500', runAttempt = '1', 
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test('isStatusVisibleBefore：以 created_at 判定可见时点，不按本地响应时间', () => {
+  const deadline = Date.parse('2026-11-27T00:00:00Z');
+  assert.equal(isStatusVisibleBefore({ created_at: '2026-11-26T23:59:59Z' }, deadline, deadline + 1000), true);
+  assert.equal(isStatusVisibleBefore({ created_at: '2026-11-27T00:00:01Z' }, deadline, deadline - 1000), false);
+  assert.equal(isStatusVisibleBefore({}, deadline, deadline - 1), true);
+});
+
+test('beginFullReview：确认状态在截止后才可见时收口为可重试 failure', async () => {
+  const deadline = Date.parse('2026-11-27T00:00:00Z');
+  const confirm = deadline + 2000;
+  const now = deadline - 100;
+  const fixture = createPrepareFixture({
+    onPostStatus: ({ payload, statusHistory, jsonRes }) => {
+      if (payload.description === formatAcceptedDescription('600.1')) {
+        statusHistory.unshift({
+          context: GATE_CONTEXT,
+          state: 'pending',
+          description: payload.description,
+          created_at: new Date(confirm + 1000).toISOString(),
+        });
+        return jsonRes({ state: payload.state }, 201);
+      }
+      return null;
+    },
+  });
+  const result = await beginFullReview({
+    api: fixture.api,
+    prNumber: 112,
+    sha: SHA,
+    reviewEpoch: '600.1',
+    targetUrl: 'https://g/r/600',
+    deadlineMs: deadline,
+    confirmDeadlineMs: confirm,
+    now: () => now,
+  });
+  assert.equal(result.accepted, false);
+  assert.equal(result.status_closed, true);
+  assert.match(result.reason, /截止后生效/);
+  assert.equal(fixture.statusHistory[0].state, 'failure');
+});
+
+test('beginFullReview：确认状态截止前已可见、仅 HTTP 响应晚到时仍受理', async () => {
+  const deadline = Date.parse('2026-11-27T00:00:00Z');
+  const confirm = deadline + 2000;
+  let now = deadline - 100;
+  const fixture = createPrepareFixture({
+    onPostStatus: ({ payload, statusHistory, jsonRes }) => {
+      if (payload.description === formatAcceptedDescription('600.1')) {
+        statusHistory.unshift({
+          context: GATE_CONTEXT,
+          state: 'pending',
+          description: payload.description,
+          created_at: new Date(confirm - 1000).toISOString(),
+        });
+        now = confirm + 1000;
+        return jsonRes({ state: payload.state }, 201);
+      }
+      return null;
+    },
+  });
+  const result = await beginFullReview({
+    api: fixture.api,
+    prNumber: 112,
+    sha: SHA,
+    reviewEpoch: '600.1',
+    targetUrl: 'https://g/r/600',
+    deadlineMs: deadline,
+    confirmDeadlineMs: confirm,
+    now: () => now,
+  });
+  assert.equal(result.accepted, true);
+  assert.equal(classifyManagement(fixture.currentPr).review_epoch, '600.1');
+  assert.equal(fixture.statusHistory[0].description, '全量复审已受理 #600.1');
+});
 
 test('prepare(full_review)：仅在串行门禁入口受理（推进标记且写入最新 pending）后才删除旧回执', async () => {
   let pendingEpoch = null;

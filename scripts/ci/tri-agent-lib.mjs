@@ -219,6 +219,19 @@ export function isExpectedAcceptedStatus(statusRow, expectedEpoch) {
 }
 
 /**
+ * 以状态在 GitHub 的可见时间（created_at/updated_at）判断是否在截止前生效；
+ * 旧测试/极少数缺少时间字段的响应回退到调用方提供的本地时间，真实 API 始终携带 created_at。
+ */
+export function isStatusVisibleBefore(statusRow, deadlineMs, fallbackNow = null) {
+  if (!Number.isFinite(deadlineMs)) return true;
+  const raw = statusRow?.created_at || statusRow?.updated_at;
+  const visibleAt = raw ? Date.parse(raw) : NaN;
+  if (Number.isFinite(visibleAt)) return visibleAt < deadlineMs;
+  if (Number.isFinite(fallbackNow)) return fallbackNow < deadlineMs;
+  return false;
+}
+
+/**
  * 门禁判定顺序：先判持久纳管身份，再查审核产物。
  * - 有有效标记：纳管；
  * - 标记损坏/缺失但分支命中 design/issue-<N> 或 feat/issue-<N>：仍按纳管处理并阻塞（Fail-Closed）；
@@ -964,7 +977,7 @@ export async function beginFullReview({
     throw error;
   }
 
-  const closeLateConfirm = async () => {
+  const closeLateConfirm = async (reasonPrefix) => {
     const closeResult = await closePendingWithRetry({
       api,
       prNumber,
@@ -982,12 +995,12 @@ export async function beginFullReview({
       status_closed: closeResult.closed,
       cleanup_posted: closeResult.posted,
       ...(closeResult.error ? { cleanup_error: closeResult.error } : {}),
-      reason: `全量复审轮次确认已超过截止时间（${new Date(parsedConfirmDeadline).toISOString()}）；${formatCloseOutcomeNote(closeResult, target.epoch)}`,
+      reason: `${reasonPrefix}；${formatCloseOutcomeNote(closeResult, target.epoch)}`,
     };
   };
 
   if (parsedConfirmDeadline !== null && now() >= parsedConfirmDeadline) {
-    return closeLateConfirm();
+    return closeLateConfirm(`全量复审轮次确认已超过截止时间（${new Date(parsedConfirmDeadline).toISOString()}）`);
   }
 
   const latestAfter = await api.getLatestCommitStatus(sha, GATE_CONTEXT);
@@ -1052,7 +1065,7 @@ export async function beginFullReview({
   }
 
   if (parsedConfirmDeadline !== null && now() >= parsedConfirmDeadline) {
-    return closeLateConfirm();
+    return closeLateConfirm(`全量复审轮次确认已超过截止时间（${new Date(parsedConfirmDeadline).toISOString()}）`);
   }
 
   try {
@@ -1077,6 +1090,18 @@ export async function beginFullReview({
     throw error;
   }
 
+  let acceptedStatus;
+  try {
+    acceptedStatus = await api.getLatestCommitStatus(sha, GATE_CONTEXT);
+  } catch (error) {
+    return closeLateConfirm(`确认状态回读失败：${error.message}`);
+  }
+  if (!isExpectedAcceptedStatus(acceptedStatus, target.epoch)) {
+    return closeLateConfirm(`确认状态未保持为受理 #${target.epoch}`);
+  }
+  if (!isStatusVisibleBefore(acceptedStatus, parsedConfirmDeadline, now())) {
+    return closeLateConfirm(`确认状态在截止后生效（${acceptedStatus?.created_at || '无可见时间'}）`);
+  }
   return { accepted: true, review_epoch: target.epoch };
 }
 
