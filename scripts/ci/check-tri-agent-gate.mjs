@@ -85,6 +85,7 @@ export async function evaluateGate({ api, prNumber, expectedSha }) {
       builder: classification.builder,
       reviewer,
       issueNumber: classification.issue_number,
+      minRunId: classification.review_min_run_id,
     });
     if (!result.ok) {
       const reason = String(result.reason || '回执无效');

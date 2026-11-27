@@ -115,7 +115,7 @@ function findChangedPlanFile(files, issueNumber) {
   return matched.length === 1 ? matched[0] : null;
 }
 
-function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath }) {
+function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath, reviewMinRunId }) {
   return {
     schema: 1,
     pr_number: prNumber,
@@ -124,6 +124,7 @@ function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath }) 
     builder,
     branch,
     plan_path: planPath || null,
+    review_min_run_id: Number.isInteger(reviewMinRunId) ? reviewMinRunId : undefined,
   };
 }
 
@@ -262,7 +263,13 @@ async function prepare(args) {
     const fullReview = String(args['full-review'] || '') === 'true';
     const toRun = [];
     if (fullReview) {
-      // 先把旧的双审成功标记降为 pending，再作废历史权威回执；任一步失败都不会留下旧成功状态。
+      // 先把本轮最小 run_id 写入纳管标记，后续门禁只采信不早于该运行的迟到/旧回执。
+      const marker = { ...classification.marker, review_min_run_id: context.run_id };
+      const rest = stripMarker(pr.body);
+      await api.updatePull(pr.number, {
+        body: rest ? `${renderManagedMarker(marker)}\n\n${rest}\n` : `${renderManagedMarker(marker)}\n`,
+      });
+      // 再把旧的双审成功标记降为 pending，随后作废历史权威回执。
       await api.postStatus(pr.head.sha, {
         state: 'pending',
         context: GATE_CONTEXT,
@@ -284,6 +291,7 @@ async function prepare(args) {
           builder: classification.builder,
           reviewer,
           issueNumber: classification.issue_number,
+          minRunId: classification.review_min_run_id,
         });
         if (found.ok && found.receipt.verdict === 'APPROVE' && found.receipt.blocking.length === 0) {
           writeFileSync(join(existingDir, `${reviewer}.json`), `${JSON.stringify(found.receipt, null, 2)}\n`);
@@ -542,7 +550,15 @@ async function publish(args) {
     if (classification.builder && classification.builder !== builder) {
       throw new Error(`PR #${pr.number} 已绑定 Builder ${classification.builder}，本次为 ${builder}`);
     }
-    const marker = markerFor({ prNumber: pr.number, issueNumber, phase, builder, branch, planPath });
+    const marker = markerFor({
+      prNumber: pr.number,
+      issueNumber,
+      phase,
+      builder,
+      branch,
+      planPath,
+      reviewMinRunId: classification.marker?.review_min_run_id,
+    });
     const rest = stripMarker(pr.body);
     const mergedBody = rest
       ? `${renderManagedMarker(marker)}\n\n${rest}\n`

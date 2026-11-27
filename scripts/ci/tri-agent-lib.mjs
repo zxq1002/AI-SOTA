@@ -89,6 +89,10 @@ export function parseManagedMarker(body) {
   if (!PHASES.includes(marker.phase)) errors.push('phase 无效');
   if (!AGENTS.includes(marker.builder)) errors.push('builder 无效');
   if (typeof marker.branch !== 'string' || !marker.branch.trim()) errors.push('branch 无效');
+  if (marker.review_min_run_id !== undefined
+      && (!Number.isInteger(marker.review_min_run_id) || marker.review_min_run_id < 0)) {
+    errors.push('review_min_run_id 无效');
+  }
   if (errors.length) return { present: true, marker: null, error: `纳管标记无效：${errors.join('；')}` };
   return { present: true, marker, error: null };
 }
@@ -103,6 +107,7 @@ export function renderManagedMarker(marker) {
     branch: marker.branch,
     plan_path: marker.plan_path || null,
   };
+  if (Number.isInteger(marker.review_min_run_id)) ordered.review_min_run_id = marker.review_min_run_id;
   return `<!-- tri-agent-managed\n${JSON.stringify(ordered, null, 2)}\n-->`;
 }
 
@@ -124,6 +129,7 @@ export function classifyManagement(pr) {
     issue_number: branchInfo?.issue_number || null,
     builder: null,
     plan_path: null,
+    review_min_run_id: null,
     marker: null,
     error: null,
     branch_rule: branchInfo,
@@ -153,6 +159,7 @@ export function classifyManagement(pr) {
       issue_number: marker.issue_number,
       builder: marker.builder,
       plan_path: marker.plan_path || null,
+      review_min_run_id: Number.isInteger(marker.review_min_run_id) ? marker.review_min_run_id : null,
       marker,
     };
   }
@@ -519,7 +526,7 @@ export class GitHubApi {
    * 只采信最新 Artifact：较新产物过期、不可读或无效时直接阻塞，不回退到更早的旧批准，
    * 避免全量复审/失败重跑时沿用历史 APPROVE。
    */
-  async findReceipt({ prNumber, sha, phase, builder, reviewer, issueNumber }) {
+  async findReceipt({ prNumber, sha, phase, builder, reviewer, issueNumber, minRunId = null }) {
     const name = artifactName(prNumber, sha, reviewer);
     let artifacts;
     try {
@@ -533,6 +540,9 @@ export class GitHubApi {
     const run = artifact.workflow_run || {};
     if (!Number.isInteger(run.id) || run.id <= 0) {
       return { ok: false, reason: `${reviewer} 回执缺少来源运行 id` };
+    }
+    if (minRunId !== null && run.id < minRunId) {
+      return { ok: false, reason: `${reviewer} 回执来源运行早于全量复审基线` };
     }
     if (run.head_branch !== 'main') {
       return { ok: false, reason: `${reviewer} 回执来源分支非 main` };
