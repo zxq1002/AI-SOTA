@@ -425,6 +425,21 @@ test('tri-agent-dev.yml：prepare 输出复审下限并完整传到 archive', ()
   const archiveJob = workflow.slice(workflow.indexOf('\n  archive:'), workflow.indexOf('\n  revise:'));
   assert.equal((archiveJob.match(/actions\/upload-artifact@/g) || []).length, 4);
   assert.equal((archiveJob.match(/overwrite: true/g) || []).length, 4);
+  assert.match(archiveJob, /- name: 显式刷新 tri-agent-gate\n        if: \$\{\{ !cancelled\(\) \}\}/);
+});
+
+test('归档上传失败后仍刷新门禁：缺失回执把旧绿灯收口为 failure', async () => {
+  const workflow = readFileSync(new URL('../.github/workflows/tri-agent-dev.yml', import.meta.url), 'utf8');
+  const archiveJob = workflow.slice(workflow.indexOf('\n  archive:'), workflow.indexOf('\n  revise:'));
+  assert.match(archiveJob, /if: \$\{\{ !cancelled\(\) \}\}/);
+
+  const result = await evaluateGate({
+    api: fakeApi({ pull: pr({ body: managedBody() }), receipts: { antigravity: receipt('antigravity') } }),
+    prNumber: 112,
+    expectedSha: SHA,
+  });
+  assert.equal(result.state, 'failure');
+  assert.match(result.description, /opencode 回执缺失/);
 });
 
 test('GitHubApi.findReceipt：较新回执过期时不回退旧批准', async () => {
@@ -480,7 +495,7 @@ test('validateChangedPaths：方案阶段只允许 docs/plans/issue-<N>-*.md', (
 
 test('validateChangedPaths：代码阶段拒绝控制面与敏感路径', () => {
   assert.deepEqual(validateChangedPaths('code', ['src/app.js', 'test/a.test.js', 'docs/usage.md']), []);
-  for (const file of ['.github/workflows/deploy.yml', '.github/tri-agent.json', 'scripts/ci/tri-agent-lib.mjs', 'deploy/deploy.env', 'data/site.db', '.tri-agent/prompt.md', '.tri-agent-artifacts/context.json']) {
+  for (const file of ['.github/workflows/deploy.yml', '.github/tri-agent.json', 'scripts/ci/tri-agent-lib.mjs', 'deploy/deploy.env', 'data/site.db', '.tri-agent/prompt.md', '.tri-agent-artifacts/context.json', '.tri-agent', '.tri-agent-artifacts']) {
     assert.ok(validateChangedPaths('code', [file]).length > 0, `${file} 应被拒绝`);
   }
 });

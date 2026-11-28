@@ -210,7 +210,11 @@ export function validateChanges(phase, issueNumber, changes) {
       continue;
     }
     for (const forbidden of FORBIDDEN_CODE_PATHS) {
-      if (file === forbidden || file.startsWith(forbidden)) errors.push(`禁止自动修改控制面或敏感路径：${file}`);
+      // 目录规则同时拦截目录名本身（同名普通文件）及其子路径。
+      const bare = forbidden.replace(/\/$/, '');
+      if (file === forbidden || file === bare || file.startsWith(forbidden)) {
+        errors.push(`禁止自动修改控制面或敏感路径：${file}`);
+      }
     }
     if (/\.(db|db-wal|db-shm|sqlite3?)$/i.test(file)) errors.push(`禁止提交数据库文件：${file}`);
   }
