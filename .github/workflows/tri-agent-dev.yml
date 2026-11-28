@@ -1,0 +1,766 @@
+# 三工具自动化研发唯一调度入口。
+#
+# 手动触发（必须从 main）：
+#   gh workflow run tri-agent-dev.yml --ref main \
+#     -f action=draft_design -f issue_number=123
+#   gh workflow run tri-agent-dev.yml --ref main \
+#     -f action=implement_code -f issue_number=123
+#   gh workflow run tri-agent-dev.yml --ref main \
+#     -f action=review_pr -f pr_number=456
+#
+# 模型执行 Job 仅在 [self-hosted, ai-sota-agent] 上运行，显式 contents:read + persist-credentials:false；
+# 可信发布 Job 在 GitHub-hosted Runner 上从 main 加载控制逻辑，负责推送分支、开 PR、写标记、发评论与显式接力。
+name: tri-agent-dev
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 操作
+        required: true
+        type: choice
+        options:
+          - draft_design
+          - implement_code
+          - review_pr
+      issue_number:
+        description: 需求 Issue 编号（draft_design / implement_code 必填）
+        required: false
+        type: string
+      pr_number:
+        description: PR 编号（review_pr 必填）
+        required: false
+        type: string
+      builder:
+        description: 临时覆盖 Builder（codex / antigravity / opencode；留空使用 .github/tri-agent.json 默认值）
+        required: false
+        type: string
+      full_review:
+        description: 对同一 head_sha 作废旧批准并全量重审（仅 review_pr）
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+  statuses: read
+
+concurrency:
+  # 按 PR/Issue 分组；模型执行 Job 按 github.run_id 分组，跨运行由单实例自托管 Runner 串行，避免不同任务互相挤掉 pending。
+  group: tri-agent-dev-${{ inputs.pr_number || inputs.issue_number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: write
+      statuses: read
+    outputs:
+      action: ${{ steps.prepare.outputs.action }}
+      phase: ${{ steps.prepare.outputs.phase }}
+      builder: ${{ steps.prepare.outputs.builder }}
+      reviewers: ${{ steps.prepare.outputs.reviewers }}
+      issue_number: ${{ steps.prepare.outputs.issue_number }}
+      pr_number: ${{ steps.prepare.outputs.pr_number }}
+      head_sha: ${{ steps.prepare.outputs.head_sha }}
+      branch: ${{ steps.prepare.outputs.branch }}
+      plan_path: ${{ steps.prepare.outputs.plan_path }}
+      max_auto_revisions: ${{ steps.prepare.outputs.max_auto_revisions }}
+      revisions_used: ${{ steps.prepare.outputs.revisions_used }}
+      review_min_run_id: ${{ steps.prepare.outputs.review_min_run_id }}
+      review_min_run_attempt: ${{ steps.prepare.outputs.review_min_run_attempt }}
+    steps:
+      - name: 仅允许从 main 触发
+        run: |
+          test "$GITHUB_REF" = "refs/heads/main" || { echo "只允许从 main 触发三工具流水线" >&2; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - name: 解析 Issue / PR 与法定 Reviewer
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ACTION: ${{ inputs.action }}
+          ISSUE: ${{ inputs.issue_number }}
+          PR: ${{ inputs.pr_number }}
+          BUILDER: ${{ inputs.builder }}
+          FULL_REVIEW: ${{ inputs.full_review }}
+        run: |
+          set -euo pipefail
+          args=(prepare --action "$ACTION" --context-out ".tri-agent/context.json" --existing-dir ".tri-agent/existing")
+          [ -n "$ISSUE" ] && args+=(--issue "$ISSUE")
+          [ -n "$PR" ] && args+=(--pr "$PR")
+          [ -n "$BUILDER" ] && args+=(--builder "$BUILDER")
+          [ "$FULL_REVIEW" = "true" ] && args+=(--full-review)
+          node scripts/ci/tri-agent-control.mjs "${args[@]}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-context
+          path: .tri-agent/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 30
+
+  build:
+    name: build (${{ needs.prepare.outputs.builder }})
+    needs: prepare
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.action != 'review_pr'
+    runs-on: [self-hosted, ai-sota-agent]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    concurrency:
+      group: tri-agent-agent-${{ github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 复用已有工作分支（断点续做）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify "origin/$BRANCH" >/dev/null 2>&1; then
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+            echo "已复用分支 $BRANCH"
+          elif git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$BRANCH" >/dev/null 2>&1; then
+            git checkout -B "$BRANCH" FETCH_HEAD
+            echo "已拉取并复用分支 $BRANCH"
+          else
+            echo "分支 $BRANCH 尚不存在，从 main 开始"
+          fi
+
+      - name: 记录 Builder 起始提交
+        run: git rev-parse HEAD > "$RUNNER_TEMP/tri-agent-start-sha"
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - name: 获取 main 上的可信控制脚本与提示词
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            ref=origin/main
+          else
+            git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main >/dev/null
+            ref=FETCH_HEAD
+          fi
+          mkdir -p "$RUNNER_TEMP/control"
+          for file in scripts/ci/tri-agent-control.mjs scripts/ci/tri-agent-lib.mjs .github/prompts/design.md .github/prompts/dev.md; do
+            mkdir -p "$RUNNER_TEMP/control/$(dirname "$file")"
+            git show "$ref:$file" > "$RUNNER_TEMP/control/$file"
+          done
+          git show "$ref:scripts/ci/run-agent.sh" > "$RUNNER_TEMP/control/run-agent.sh"
+          chmod +x "$RUNNER_TEMP/control/run-agent.sh"
+
+      - name: 安装依赖（跳过生命周期脚本，避免在自托管机上执行仓库脚本）
+        run: npm ci --ignore-scripts
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-context
+          path: .tri-agent
+
+      - name: 渲染方案/开发提示词
+        env:
+          PHASE: ${{ needs.prepare.outputs.phase }}
+        run: |
+          set -euo pipefail
+          template="$RUNNER_TEMP/control/.github/prompts/design.md"
+          [ "$PHASE" = "code" ] && template="$RUNNER_TEMP/control/.github/prompts/dev.md"
+          extra=()
+          [ -f ".tri-agent/revision-request.json" ] && extra+=(--revision ".tri-agent/revision-request.json")
+          node "$RUNNER_TEMP/control/scripts/ci/tri-agent-control.mjs" render-prompt \
+            --template "$template" \
+            --context ".tri-agent/context.json" \
+            ${extra[@]+"${extra[@]}"} \
+            --out ".tri-agent/prompt.md"
+
+      - name: 运行 Builder（${{ needs.prepare.outputs.builder }}，${{ needs.prepare.outputs.phase }}）
+        env:
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+        run: |
+          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/builder.out"
+
+      - name: 断言 Builder 未自行提交
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(cat "$RUNNER_TEMP/tri-agent-start-sha")" || {
+            echo "Builder 不得执行 git commit/git push；请把改动留在工作区" >&2
+            exit 1
+          }
+
+      - name: 导出待发布补丁
+        run: |
+          set -euo pipefail
+          git add -A
+          git diff --cached --binary > .tri-agent/change.patch
+          git diff --cached --name-only > .tri-agent/change.files
+          git status --short > .tri-agent/change.status
+          printf '变更文件数：%s\n' "$(wc -l < .tri-agent/change.files)"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-builder
+          path: |
+            .tri-agent/change.patch
+            .tri-agent/change.files
+            .tri-agent/change.status
+            .tri-agent/builder.out.log
+            .tri-agent/prompt.md
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 30
+
+  publish:
+    name: publish PR
+    needs: [prepare, build]
+    if: needs.prepare.result == 'success' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      pr_number: ${{ steps.publish.outputs.pr_number }}
+      head_sha: ${{ steps.publish.outputs.head_sha }}
+      branch: ${{ steps.publish.outputs.branch }}
+      plan_path: ${{ steps.publish.outputs.plan_path }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-context
+          path: .tri-agent
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-builder
+          path: .tri-agent/builder
+
+      - name: 校验补丁、推送分支并开/更新 PR
+        id: publish
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PHASE: ${{ needs.prepare.outputs.phase }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+        run: |
+          node scripts/ci/tri-agent-control.mjs publish \
+            --phase "$PHASE" \
+            --issue "$ISSUE" \
+            --builder "$BUILDER" \
+            --branch "$BRANCH" \
+            --patch ".tri-agent/builder/change.patch" \
+            --context ".tri-agent/context.json"
+
+  review:
+    name: review
+    needs: [prepare, publish]
+    outputs:
+      raw_artifact: ${{ steps.raw-meta.outputs.name }}
+      review_run_id: ${{ steps.raw-meta.outputs.run_id }}
+      review_run_attempt: ${{ steps.raw-meta.outputs.run_attempt }}
+      review_sha: ${{ steps.raw-meta.outputs.sha }}
+    if: >-
+      always() && needs.prepare.result == 'success' && needs.prepare.outputs.reviewers != '' && needs.prepare.outputs.reviewers != '[]'
+      && (needs.publish.result == 'success' || needs.prepare.outputs.action == 'review_pr')
+    runs-on: [self-hosted, ai-sota-agent]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    concurrency:
+      group: tri-agent-agent-${{ github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - name: 获取 main 上的可信控制脚本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            ref=origin/main
+          else
+            git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main >/dev/null
+            ref=FETCH_HEAD
+          fi
+          mkdir -p "$RUNNER_TEMP/control"
+          git show "$ref:scripts/ci/tri-agent-control.mjs" > "$RUNNER_TEMP/control/tri-agent-control.mjs"
+          git show "$ref:scripts/ci/tri-agent-lib.mjs" > "$RUNNER_TEMP/control/tri-agent-lib.mjs"
+          git show "$ref:scripts/ci/run-agent.sh" > "$RUNNER_TEMP/control/run-agent.sh"
+          chmod +x "$RUNNER_TEMP/control/run-agent.sh"
+          git show "$ref:.github/prompts/review-design.md" > "$RUNNER_TEMP/control/review-design.md"
+          git show "$ref:.github/prompts/review-code.md" > "$RUNNER_TEMP/control/review-code.md"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-context
+          path: .tri-agent
+
+      - name: 顺序运行两家 Reviewer（单 Job，避免并发组替换待运行任务）
+        env:
+          PHASE: ${{ needs.prepare.outputs.phase }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
+          SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          PLAN_PATH: ${{ needs.publish.outputs.plan_path || needs.prepare.outputs.plan_path }}
+          REVIEWERS: ${{ needs.prepare.outputs.reviewers }}
+          TRI_AGENT_TIMEOUT_SECONDS: '2700'
+        run: |
+          set -euo pipefail
+          template="$RUNNER_TEMP/control/review-design.md"
+          [ "$PHASE" = "code" ] && template="$RUNNER_TEMP/control/review-code.md"
+          for REVIEWER in $(node -e 'const a = JSON.parse(process.argv[1]); for (const x of a) console.log(x)' "$REVIEWERS"); do
+            echo "::group::Reviewer ${REVIEWER}"
+            node "$RUNNER_TEMP/control/tri-agent-control.mjs" render-prompt \
+              --template "$template" \
+              --context ".tri-agent/context.json" \
+              --reviewer "$REVIEWER" \
+              --extra "PR_NUMBER=${PR},HEAD_SHA=${SHA},PLAN_PATH=${PLAN_PATH}" \
+              --out ".tri-agent/prompt-${REVIEWER}.md"
+            set +e
+            bash "$RUNNER_TEMP/control/run-agent.sh" "$REVIEWER" reviewer ".tri-agent/prompt-${REVIEWER}.md" "$GITHUB_WORKSPACE" ".tri-agent/raw-${REVIEWER}.txt"
+            code=$?
+            set -e
+            if [ "$code" -eq 0 ]; then
+              if [ -n "$(git status --porcelain)" ]; then
+                echo "Reviewer ${REVIEWER} 修改了工作区，拒绝其回执"
+                git status --short
+              elif [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+                echo "Reviewer ${REVIEWER} 导致 HEAD 变化，拒绝其回执"
+              else
+                set +e
+                node "$RUNNER_TEMP/control/tri-agent-lib.mjs" validate-review \
+                  --raw ".tri-agent/raw-${REVIEWER}.txt" \
+                  --out ".tri-agent/review-${REVIEWER}.json" \
+                  --pr "$PR" \
+                  --issue "$ISSUE" \
+                  --phase "$PHASE" \
+                  --sha "$SHA" \
+                  --builder "$BUILDER" \
+                  --reviewer "$REVIEWER" \
+                  --run-id "$GITHUB_RUN_ID" \
+                  --run-attempt "${GITHUB_RUN_ATTEMPT:-1}"
+                rc=$?
+                set -e
+                [ "$rc" -eq 0 ] || echo "Reviewer ${REVIEWER} 回执校验失败"
+              fi
+            else
+              echo "Reviewer ${REVIEWER} 执行失败（退出码 ${code}）"
+            fi
+            git reset --hard "$SHA" >/dev/null 2>&1 || true
+            git clean -fd >/dev/null 2>&1 || true
+            echo "::endgroup::"
+          done
+
+      - name: 记录原始回执产物的确切运行与尝试
+        id: raw-meta
+        if: always()
+        run: |
+          set -euo pipefail
+          sha="${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}"
+          attempt="${GITHUB_RUN_ATTEMPT:-1}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "run_id=${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+          echo "run_attempt=${attempt}" >> "$GITHUB_OUTPUT"
+          echo "name=tri-agent-raw-${GITHUB_RUN_ID}-${attempt}-${sha}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: ${{ steps.raw-meta.outputs.name }}
+          path: |
+            .tri-agent/review-*.json
+            .tri-agent/raw-*.txt.log
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 30
+
+  archive:
+    name: archive reviews
+    needs: [prepare, publish, review]
+    if: >-
+      always() && needs.prepare.result == 'success'
+      && (needs.publish.result == 'success' || needs.prepare.outputs.action == 'review_pr')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      actions: write
+    outputs:
+      revise: ${{ steps.archive.outputs.revise }}
+      approved: ${{ steps.archive.outputs.approved }}
+      paused: ${{ steps.archive.outputs.paused }}
+      escalated: ${{ steps.archive.outputs.escalated }}
+    env:
+      PR_NUMBER: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-context
+          path: .tri-agent
+
+      - name: 下载 review 声明的原始回执（仅重跑归档时沿用原尝试产物）
+        if: needs.review.outputs.raw_artifact != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        continue-on-error: true
+        with:
+          name: ${{ needs.review.outputs.raw_artifact }}
+          path: .tri-agent/raw
+
+      - name: 校验回执并生成汇总结论
+        id: archive
+        env:
+          ACTION: ${{ needs.prepare.outputs.action }}
+          PHASE: ${{ needs.prepare.outputs.phase }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          MAX_REVISIONS: ${{ needs.prepare.outputs.max_auto_revisions }}
+          REVISIONS_USED: ${{ needs.prepare.outputs.revisions_used }}
+          RAW_REVIEW_RUN_ID: ${{ needs.review.outputs.review_run_id }}
+          RAW_REVIEW_RUN_ATTEMPT: ${{ needs.review.outputs.review_run_attempt }}
+          REVIEW_MIN_RUN_ID: ${{ needs.prepare.outputs.review_min_run_id }}
+          REVIEW_MIN_RUN_ATTEMPT: ${{ needs.prepare.outputs.review_min_run_attempt }}
+        run: |
+          node scripts/ci/tri-agent-control.mjs archive \
+            --action "$ACTION" \
+            --phase "$PHASE" \
+            --builder "$BUILDER" \
+            --pr "$PR_NUMBER" \
+            --sha "$HEAD_SHA" \
+            --issue "$ISSUE" \
+            --round 1 \
+            --raw-dir ".tri-agent/raw" \
+            --existing-dir ".tri-agent/existing" \
+            --out-dir ".tri-agent/receipts" \
+            --comment-out ".tri-agent/comment.md" \
+            --revision-out ".tri-agent/revision-request.json" \
+            --max-revisions "$MAX_REVISIONS" \
+            --revisions-used "$REVISIONS_USED" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --review-run-id "${RAW_REVIEW_RUN_ID:-$GITHUB_RUN_ID}" \
+            --review-run-attempt "${RAW_REVIEW_RUN_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}" \
+            --review-min-run-id "${REVIEW_MIN_RUN_ID:-}" \
+            --review-min-run-attempt "${REVIEW_MIN_RUN_ATTEMPT:-}"
+
+      - name: 归档 codex 权威回执
+        if: hashFiles('.tri-agent/receipts/codex/receipt.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-receipt-pr${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}-codex
+          path: .tri-agent/receipts/codex/receipt.json
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 90
+
+      - name: 归档 antigravity 权威回执
+        if: hashFiles('.tri-agent/receipts/antigravity/receipt.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-receipt-pr${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}-antigravity
+          path: .tri-agent/receipts/antigravity/receipt.json
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 90
+
+      - name: 归档 opencode 权威回执
+        if: hashFiles('.tri-agent/receipts/opencode/receipt.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-receipt-pr${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}-opencode
+          path: .tri-agent/receipts/opencode/receipt.json
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 90
+
+      - name: 归档自动修订请求
+        if: steps.archive.outputs.revise == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-revision-request
+          path: .tri-agent/revision-request.json
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 30
+
+      - name: 发布双审汇总评论
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr comment "$PR_NUMBER" --body-file .tri-agent/comment.md
+
+      - name: 显式刷新 tri-agent-gate
+        # 归档失败或运行被取消时仍发起一次短门禁重判，避免覆盖上传中途取消后残留旧绿灯。
+        if: ${{ always() && env.PR_NUMBER && env.HEAD_SHA }}
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run tri-agent-gate.yml --ref main -f pr_number="$PR_NUMBER" -f head_sha="$HEAD_SHA"
+
+  revise:
+    name: revise (${{ needs.prepare.outputs.builder }})
+    needs: [prepare, publish, archive]
+    if: always() && needs.archive.result == 'success' && needs.archive.outputs.revise == 'true'
+    runs-on: [self-hosted, ai-sota-agent]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      base_sha: ${{ steps.start.outputs.base_sha }}
+    concurrency:
+      group: tri-agent-agent-${{ github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 记录 Builder 起始提交
+        id: start
+        run: |
+          sha=$(git rev-parse HEAD)
+          printf '%s' "$sha" > "$RUNNER_TEMP/tri-agent-start-sha"
+          echo "base_sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - name: 安装依赖（跳过生命周期脚本）
+        run: npm ci --ignore-scripts
+
+      - name: 获取 main 上的可信控制脚本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            ref=origin/main
+          else
+            git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main >/dev/null
+            ref=FETCH_HEAD
+          fi
+          mkdir -p "$RUNNER_TEMP/control"
+          git show "$ref:scripts/ci/tri-agent-control.mjs" > "$RUNNER_TEMP/control/tri-agent-control.mjs"
+          git show "$ref:scripts/ci/tri-agent-lib.mjs" > "$RUNNER_TEMP/control/tri-agent-lib.mjs"
+          git show "$ref:scripts/ci/run-agent.sh" > "$RUNNER_TEMP/control/run-agent.sh"
+          chmod +x "$RUNNER_TEMP/control/run-agent.sh"
+          git show "$ref:.github/prompts/design.md" > "$RUNNER_TEMP/control/design.md"
+          git show "$ref:.github/prompts/dev.md" > "$RUNNER_TEMP/control/dev.md"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-context
+          path: .tri-agent
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-revision-request
+          path: .tri-agent
+
+      - name: 渲染修订提示词
+        env:
+          PHASE: ${{ needs.prepare.outputs.phase }}
+          PLAN_PATH: ${{ needs.publish.outputs.plan_path || needs.prepare.outputs.plan_path }}
+        run: |
+          set -euo pipefail
+          template="$RUNNER_TEMP/control/design.md"
+          [ "$PHASE" = "code" ] && template="$RUNNER_TEMP/control/dev.md"
+          node "$RUNNER_TEMP/control/tri-agent-control.mjs" render-prompt \
+            --template "$template" \
+            --context ".tri-agent/context.json" \
+            --revision ".tri-agent/revision-request.json" \
+            --round 1 \
+            --extra "PLAN_PATH=${PLAN_PATH}" \
+            --out ".tri-agent/prompt.md"
+
+      - name: 运行 Builder 原地修订（仅 1 次）
+        env:
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+        run: |
+          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/revise.out"
+
+      - name: 断言 Builder 未自行提交
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(cat "$RUNNER_TEMP/tri-agent-start-sha")" || {
+            echo "Builder 不得执行 git commit/git push；请把改动留在工作区" >&2
+            exit 1
+          }
+
+      - name: 导出修订补丁
+        run: |
+          set -euo pipefail
+          git add -A
+          git diff --cached --binary > .tri-agent/change.patch
+          git diff --cached --name-only > .tri-agent/change.files
+          git status --short > .tri-agent/change.status
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-revision
+          path: |
+            .tri-agent/change.patch
+            .tri-agent/change.files
+            .tri-agent/change.status
+            .tri-agent/revise.out.log
+            .tri-agent/prompt.md
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 30
+
+  publish-revision:
+    name: publish revision
+    needs: [prepare, publish, revise]
+    if: always() && needs.revise.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      pr_number: ${{ steps.publish_revision.outputs.pr_number }}
+      head_sha: ${{ steps.publish_revision.outputs.head_sha }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-context
+          path: .tri-agent
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-revision
+          path: .tri-agent/revision
+
+      - name: 推送修订并刷新 CI
+        id: publish_revision
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PHASE: ${{ needs.prepare.outputs.phase }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+          BRANCH: ${{ needs.publish.outputs.branch || needs.prepare.outputs.branch }}
+          BASE_SHA: ${{ needs.revise.outputs.base_sha }}
+        run: |
+          node scripts/ci/tri-agent-control.mjs publish \
+            --phase "$PHASE" \
+            --issue "$ISSUE" \
+            --builder "$BUILDER" \
+            --branch "$BRANCH" \
+            --base-sha "$BASE_SHA" \
+            --revision \
+            --patch ".tri-agent/revision/change.patch" \
+            --context ".tri-agent/context.json"
+
+  dispatch-review:
+    name: dispatch re-review
+    needs: [prepare, publish-revision]
+    if: needs.publish-revision.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - name: 显式触发两家重审
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ needs.publish-revision.outputs.pr_number }}
+          SHA: ${{ needs.publish-revision.outputs.head_sha }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+        run: |
+          node scripts/ci/tri-agent-control.mjs dispatch-review \
+            --pr "$PR" \
+            --sha "$SHA" \
+            --issue "$ISSUE"

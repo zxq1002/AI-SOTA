@@ -29,9 +29,19 @@ on:
         description: 讨论组项目的提交或标签（留空使用已验证版本；其他版本视为未验证）
         type: string
         default: ''
+      issue_numbers:
+        description: 上线后需要核验并尝试关闭的关联 Issue 编号（逗号分隔；留空则跳过关单）
+        type: string
+        default: ''
+      site_url:
+        description: 独立健康核验使用的生产站点地址（留空从 DEPLOY_ENV 的 CHECK_URL / PUBLIC_URL / DOMAIN 推导）
+        type: string
+        default: ''
 
 permissions:
   contents: read
+  issues: write
+  pull-requests: read
 
 # 同一时间只允许一个部署；排队而不取消，避免中途打断切换
 concurrency:
@@ -43,9 +53,15 @@ jobs:
     runs-on: ubuntu-24.04-arm
     # 讨论组 CLI 的安装与升级需要额外时间
     timeout-minutes: 45
+    permissions:
+      contents: read
     env:
       HAS_DISCUSS_KEY: ${{ secrets.DISCUSS_REPO_KEY != '' && secrets.DISCUSS_REPO != '' }}
     steps:
+      - name: 仅允许从 main 部署
+        run: |
+          test "$GITHUB_REF" = "refs/heads/main" || { echo "部署只允许从 main 触发（当前 ${GITHUB_REF}）" >&2; exit 1; }
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -114,3 +130,87 @@ jobs:
       - name: 清理凭据
         if: always()
         run: rm -f ~/.ssh/id_ed25519 deploy/deploy.env deploy/site.local.json
+
+  # 独立于 deploy.sh 的生产健康核验与精准关单：
+  # deploy.sh 对外部 /healthz 失败只告警，不能以其退出码作为关单依据。
+  verify-issues:
+    needs: deploy
+    if: needs.deploy.result == 'success' && inputs.issue_numbers != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - name: 写入 SSH 凭据（用于独立核验执行器健康）
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
+          printf 'Host *\n  StrictHostKeyChecking yes\n  IdentitiesOnly yes\n  IdentityFile ~/.ssh/id_ed25519\n' > ~/.ssh/config
+
+      - name: 独立健康核验与精准关单
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DEPLOY_ENV: ${{ secrets.DEPLOY_ENV }}
+          ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
+          SITE_URL: ${{ inputs.site_url }}
+          DEPLOYED_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/ci/verify-deploy-issues.mjs
+
+      - name: 清理 SSH 凭据
+        if: always()
+        run: rm -f ~/.ssh/id_ed25519 ~/.ssh/known_hosts ~/.ssh/config
+
+  # 部署失败时也必须回写结果并保持 Issue 打开（沿用 deploy.sh 的自动回滚边界）。
+  report-deploy-failure:
+    needs: deploy
+    if: failure() && inputs.issue_numbers != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      DEPLOYED_SHA: ${{ github.sha }}
+    steps:
+      - name: 回写部署失败并保持 Issue 打开
+        run: |
+          set -euo pipefail
+          body=$(cat <<EOF
+          ### 部署失败
+
+          - 部署提交：\`${DEPLOYED_SHA}\`
+          - 运行记录：${RUN_URL}
+
+          本次部署未成功，关联 Issue 保持打开。请先按 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/docs/deployment.md 核对站点是否已自动回滚、执行器是否需要人工恢复，再重新发起部署。
+          EOF
+          )
+          for raw in $(printf '%s' "$ISSUE_NUMBERS" | tr ',，' '  '); do
+            n="${raw#\#}"
+            case "$n" in ''|*[!0-9]*) continue ;; esac
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${n}/comments" -f body="$body" >/dev/null \
+              && echo "已回写 Issue #${n}" \
+              || echo "回写 Issue #${n} 失败（保持打开）" >&2
+          done

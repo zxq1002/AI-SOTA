@@ -1,0 +1,165 @@
+# 三工具双审门禁：先判持久纳管身份，再校验两位法定 Reviewer 对当前 head_sha 的权威回执。
+# 固定 Commit Status 上下文为 tri-agent-gate；Job 名使用 evaluate-gate，避免与必需检查重名。
+name: tri-agent-gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR 编号（由可信发布 Job 显式接力）
+        required: true
+        type: string
+      head_sha:
+        description: 需要裁决的 head SHA
+        required: true
+        type: string
+      mode:
+        description: evaluate（默认裁决）、pending（全量复审启动占位）或 sync-marker（同步发布元数据）
+        required: false
+        type: choice
+        options:
+          - evaluate
+          - pending
+          - sync-marker
+        default: evaluate
+      review_epoch:
+        description: 全量复审轮次（pending 描述中回传，供启动方确认）
+        required: false
+        type: string
+      deadline_ms:
+        description: 全量复审受理截止时间戳（UTC 毫秒，超时后拒绝迟到排队占位）
+        required: false
+        type: string
+      confirm_deadline_ms:
+        description: 全量复审轮次确认截止时间戳（UTC 毫秒，PATCH 跨过确认窗口则保留轮次并补写可重试失败）
+        required: false
+        type: string
+      marker_json:
+        description: 需要同步的发布侧纳管元数据 JSON（mode=sync-marker 时使用）
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  statuses: write
+  pull-requests: write
+  actions: read
+
+concurrency:
+  # PR 级严格串行（不取消进行中任务）：全量复审轮次推进、pending 与最终裁决收敛于此入口。
+  group: tri-agent-gate-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  evaluate-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 解析目标 PR 与 SHA
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          EVENT_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          INPUT_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          pr="${INPUT_PR:-${EVENT_PR:-}}"
+          sha="${INPUT_SHA:-${EVENT_SHA:-}}"
+          if [ -z "$pr" ]; then echo "缺少 PR 编号" >&2; exit 1; fi
+          if [ -z "$sha" ]; then
+            sha=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq .head.sha)
+          fi
+          current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq .head.sha)
+          if [ "$current" != "$sha" ]; then
+            echo "PR 当前 head 已变化（${current}），跳过旧 SHA 门禁"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "pr=${pr}"
+            echo "sha=${sha}"
+            echo "skip=false"
+          } >> "$GITHUB_OUTPUT"
+
+      # 门禁脚本只从默认分支加载，绝不用待审 PR 内的脚本做裁决
+      - name: 检出默认分支控制逻辑
+        if: success() && steps.target.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: 检查门禁脚本是否已在 main 可用
+        id: bootstrap
+        if: success() && steps.target.outputs.skip != 'true'
+        run: |
+          if [ -f scripts/ci/check-tri-agent-gate.mjs ] && [ -f scripts/ci/tri-agent-lib.mjs ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main 尚未包含门禁脚本（首次引入阶段），本次不写 Commit Status"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 受理全量复审并写入 pending
+        if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode == 'pending'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+          REVIEW_EPOCH: ${{ inputs.review_epoch }}
+          DEADLINE_MS: ${{ inputs.deadline_ms }}
+          CONFIRM_DEADLINE_MS: ${{ inputs.confirm_deadline_ms }}
+        run: |
+          set -euo pipefail
+          [ -n "${REVIEW_EPOCH}" ] || { echo "mode=pending 缺少 review_epoch" >&2; exit 1; }
+          args=(begin-full-review --pr "$PR" --sha "$SHA" --review-epoch "$REVIEW_EPOCH")
+          [ -n "${DEADLINE_MS}" ] && args+=(--deadline-ms "$DEADLINE_MS")
+          [ -n "${CONFIRM_DEADLINE_MS}" ] && args+=(--confirm-deadline-ms "$CONFIRM_DEADLINE_MS")
+          node scripts/ci/tri-agent-lib.mjs "${args[@]}"
+
+      - name: 同步 PR 纳管标记
+        if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode == 'sync-marker'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+          MARKER_JSON: ${{ inputs.marker_json }}
+        run: |
+          set -euo pipefail
+          [ -n "${MARKER_JSON}" ] || { echo "mode=sync-marker 缺少 marker_json" >&2; exit 1; }
+          node scripts/ci/tri-agent-lib.mjs sync-managed-marker \
+            --pr "$PR" \
+            --sha "$SHA" \
+            --marker-json "$MARKER_JSON"
+
+      - name: 评估双审门禁
+        id: gate
+        if: success() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode != 'pending' && inputs.mode != 'sync-marker'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          node scripts/ci/check-tri-agent-gate.mjs --pr "$PR" --sha "$SHA"
+
+      - name: 门禁执行异常兜底
+        if: failure() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode != 'pending' && inputs.mode != 'sync-marker'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          node scripts/ci/tri-agent-lib.mjs post-status \
+            --pr "$PR" \
+            --sha "$SHA" \
+            --context tri-agent-gate \
+            --state failure \
+            --description "门禁评估异常，请查看运行日志"

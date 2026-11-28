@@ -21,8 +21,15 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (f) => readFileSync(join(ROOT, f), 'utf8');
 
 function runGit(args, cwd = ROOT) {
+  // 作为 pre-push 钩子运行时，Git 会向子进程注入当前仓库的 GIT_DIR/GIT_WORK_TREE；
+  // 这里统一清除，确保 `git -C <外部目录>` 真正读取目标仓库，而不是外层推送仓库。
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  delete env.GIT_COMMON_DIR;
   try {
-    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trimEnd();
+    return execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trimEnd();
   } catch {
     return null;
   }

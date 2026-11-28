@@ -3,6 +3,10 @@ node_modules/
 public/vendor/
 dist/
 
+# 三工具流水线运行产物（上下文、补丁、回执；只存在于 Runner 本地）
+.tri-agent/
+.tri-agent-artifacts/
+
 # 数据库、备份（含报告正文）
 data/
 backups/
@@ -25,6 +29,8 @@ reports/
 !/README.md
 !/CHANGELOG.md
 !/docs/*.md
+!/docs/plans/*.md
+!/.github/prompts/*.md
 !/public/fonts/README.md
 # 部署内嵌的格式规约副本（生产镜像不含 docs/，由 test/report-publish-guards.test.js 同步守护）
 !/src/content/report-format-spec.md

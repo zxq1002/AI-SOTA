@@ -1,0 +1,253 @@
+# 三工具自动化研发工作流
+
+> 版本 v1.45.0 · 更新日期 2026-11-26 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-11-26；上行为项目版本日期。
+
+面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
+
+> **启用状态**：代码与工作流已交付，但正式仓库 `main` 的 `ci`、`tri-agent-gate` 两项必需检查**尚未启用**。必须先在隔离仓库完成 §10 验收，再开启分支保护。
+
+## 1. 五环节与手动入口
+
+| 环节 | 自动执行 | 维护者操作 |
+|---|---|---|
+| 需求 | 提供统一 Issue 模板（背景、范围、验收条件） | 确认需求清晰后触发方案 |
+| 方案 | Builder 起草 `docs/plans/issue-<N>-<slug>.md`，开 Design PR；两家独立审核并汇总 | 核对双审结果，人工合并 Design PR |
+| 开发 | Builder 依据已合并方案写代码与测试，开 Code PR；两家独立复审；最多自动修订 1 次 | 确认进入开发；有分歧时介入 |
+| 验收 | GitHub-hosted CI 跑单测、敏感扫描、合并前自检、方案文档专项检查、跨仓兼容测试 | 在合并框确认当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为绿色后人工合并 |
+| 上线 | 现有 ARM64 部署 + 独立 `/healthz` / 执行器健康核验 + 合并提交包含性核对 + 精准关单 | 确认无在途议题、开启维护、核对备份，手动触发部署 |
+
+触发命令（必须从 `main`）：
+
+```bash
+# 1. 方案阶段
+gh workflow run tri-agent-dev.yml --ref main -f action=draft_design -f issue_number=88
+
+# 2. 开发阶段（方案 PR 已合并后）
+gh workflow run tri-agent-dev.yml --ref main -f action=implement_code -f issue_number=88
+
+# 3. 同 SHA 补审 / 失败补跑（只补缺席或失败方）
+gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=456
+
+# 3b. 同 SHA 全量复审（作废旧批准，两家都必须重新产出）
+gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=456 -f full_review=true
+
+# 可选：临时覆盖 Builder（默认读取 .github/tri-agent.json）
+gh workflow run tri-agent-dev.yml --ref main -f action=draft_design -f issue_number=88 -f builder=codex
+
+# 4. 上线（可选：回写并关闭已包含于本次部署的 Issue）
+gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://reports.example.com
+```
+
+方案 PR 与代码 PR 正文一律使用 `Relates to #N` 普通引用，**禁止** `Closes` / `Fixes`，避免合入 `main` 时提前关单。
+
+## 2. Runner 与权限隔离
+
+### 2.1 自托管 Runner
+
+模型执行 Job 固定运行在 `[self-hosted, ai-sota-agent]`。要求：
+
+- **非生产机**：独立工作站或专用开发机，不得与生产站点、生产数据库、生产 SSH 凭据共用账号；
+- Node.js 26、Python 3、Git 已安装；
+- 使用专用 OS 用户运行 Runner，`HOME` 下只放三家工具的**官方订阅登录态**：
+  - `codex login`
+  - `agy`（首次交互登录）
+  - `opencode auth login`
+- 在 OpenCode Go 控制台关闭 **Extra Usage**；在 Antigravity CLI 设置中关闭自动扣减 **AI Credits**；
+- 可用 Runner 环境变量覆盖默认模型：`TRI_AGENT_CODEX_MODEL`、`TRI_AGENT_AGY_MODEL`、`TRI_AGENT_AGY_EFFORT`、`TRI_AGENT_OPENCODE_MODEL`（必须是 `opencode-go/` 前缀的 Go 订阅模型；默认 `opencode-go/kimi-k3`）；
+- 模型任务串行：`ai-sota-agent` Runner 一次只执行一个模型 Job；workflow 内按 `github.run_id` 分组，Reviewer 在单个 Job 内顺序运行，避免全局并发组替换待运行任务。
+
+### 2.2 Job 权限
+
+| Job | 运行位置 | 权限 |
+|---|---|---|
+| `prepare` | GitHub-hosted | `contents: read`、`pull-requests: read`、`issues: read`、`actions: write`、`statuses: read` |
+| `build` / `review` / `revise` | 自托管 | `contents: read`，`persist-credentials: false` |
+| `publish` / `publish-revision` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: read`、`actions: write` |
+| `archive` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: write`、`actions: write` |
+| `dispatch-review` | GitHub-hosted | `pull-requests: write`、`issues: write`、`actions: write` |
+
+可信发布 Job 只从 `main` 加载控制脚本，不执行 PR 代码、不 `npm install` 待审仓库。模型 Job 在 `review` / `revise` 阶段从 `main` 取提示词与校验脚本，避免被待审分支篡改。
+
+## 3. 持久纳管标记
+
+纳管身份只由可信发布 Job 写入 PR 正文顶部的隐藏 HTML 注释：
+
+```html
+<!-- tri-agent-managed
+{
+  "schema": 1,
+  "pr_number": 456,
+  "issue_number": 88,
+  "phase": "code",
+  "builder": "codex",
+  "branch": "feat/issue-88-demo",
+  "plan_path": "docs/plans/issue-88-demo.md"
+}
+-->
+```
+
+- 标记绑定 `pr_number`、`issue_number`、`phase`、`builder`、分支与方案路径；
+- 门禁判定顺序：**先判纳管身份，再查审核产物**；
+- 标记损坏、缺失但分支命中 `design/issue-<N>` / `feat/issue-<N>`、或 GitHub API 暂不可用时，一律 **Fail-Closed**；
+- 只有明确确认既无标记、也不命中流水线分支规约的普通人工 PR，才豁免双审并写入 `success`。
+
+## 4. 审核回执与双审门禁
+
+### 4.1 权威回执
+
+- Reviewer 只输出结构化 JSON（`schema: 2`），由可信归档 Job 二次校验并注入 `run_id`；
+- 归档为固定命名的 Actions Artifact：`tri-agent-receipt-pr<PR>-<sha>-<reviewer>`，保留 90 天；
+- 交接目录为 `.tri-agent/` / `.tri-agent-artifacts/`，所有 `upload-artifact` 步骤显式启用 `include-hidden-files: true`，避免默认排除隐藏目录导致上传为空；
+- Reviewer 原始回执 Artifact 名称包含 `run_id`/`run_attempt`/`sha`；`review` Job 输出确切产物名与生产 `run_id`/`run_attempt`，`archive` 按依赖输出精确下载（仅重跑归档时沿用原尝试产物），
+  并校验原始回执同一 SHA、生产运行/尝试及当前复审轮次下限后再归档；权威回执的 `run_id`/`run_attempt` 绑定归档运行，原始审核身份保留在 `review_run_id`/`review_run_attempt`（连续补审只在旧格式缺失时回填），避免复用旧原始输出或丢失审核溯源；
+- 回执绑定 `pr_number`、`issue_number`、`phase`、`checked_out_sha`、`builder`、`reviewer`、`verdict`、`blocking`、`suggestions`、`run_id`、可选 `run_attempt` 与可选原始审核身份 `review_run_id`/`review_run_attempt`；
+- Artifact 过期、缺失、来源分支不是 `main`、来源工作流不是 `tri-agent-dev.yml`、`run_id` 不匹配或 Schema 无效，均视为缺失并阻塞；
+- 最终门禁以 `review_run_id`/`review_run_attempt`（旧格式缺失时回填 `run_id`/`run_attempt`）比较 PR 当前复审轮次下限，仅重跑归档更新封装尝试不会绕过下限。
+
+### 4.2 门禁裁决
+
+`scripts/ci/check-tri-agent-gate.mjs` 的规则：
+
+1. 纳管 PR 必须收齐两位法定 Reviewer（`AGENTS \ {builder}`）针对**当前 head_sha**、**当前 phase** 的有效回执；
+2. 两位均 `APPROVE` 且 `blocking.length === 0` 才写入 `tri-agent-gate = success`；
+3. 新提交立即作废旧批准，两家必须对新 SHA 重新审核；
+4. 同一 SHA 重跑 `review_pr` 时只补缺席或失败方，已有有效 `APPROVE` 自动跳过；
+5. 写 Commit Status 前重新读取 PR 当前 `head.sha`，不一致则跳过，避免竞态覆盖新提交；
+6. 所有未知异常按阻塞处理，绝不静默放行。
+
+固定上下文名为 **`ci`** 与 **`tri-agent-gate`**；`ci` 工作流 Job 名为 `detect`/`test`/`cross-repo-checkout`/`cross-repo-test`/`report-status`，`tri-agent-gate` 工作流 Job 名为 `evaluate-gate`，均与 Commit Status 上下文不重名。
+
+接力时机：`ci` 在发布或修订推送后立即显式触发；`tri-agent-gate` 由可信 `archive` Job 在权威回执归档完成后再触发，避免「尚未收到回执的早期运行」与「回执齐全后的最终状态」互相覆盖。归档 Job 的固定命名产物声明 `overwrite: true`；归档失败或运行被取消时，门禁刷新步骤以 `always()` 和 2 分钟超时仍发起一次重判，防止覆盖上传中途取消后残留旧绿灯。人工直接向纳管分支推送时，`pull_request` 事件仍会触发门禁并按 Fail-Closed 阻塞，直到运行 `review_pr` 补齐回执。
+
+## 5. 自动修订、重审与断点续做
+
+- 首轮收齐两家回执后才判断；任一家缺席或失败时暂停，**不提前消耗**自动修订额度；
+- 两家均通过 → 结束，等待人工合并；
+- 存在阻塞意见 → Builder 原地修订 **最多 1 次**，由可信发布 Job 推送新提交，并 `workflow_dispatch` 触发 `review_pr`；
+- 1 次修订后仍有阻塞 → 停止并汇总分歧，由维护者处理；
+- `review_pr` 默认只补缺席或失败方；若首轮因缺席暂停且**尚未使用**自动修订额度，补齐两家后仍可进入 1 次自动修订；已使用则停止，避免无限循环。
+- `review_pr` 带 `full_review=true` 时，`prepare` 仅按 `(run_id, run_attempt)` 预校验轮次单调递增，并携带受理截止时间戳（`deadline_ms`）与确认截止时间戳（`confirm_deadline_ms`）派发 `tri-agent-gate.yml`（`mode=pending`）；全量复审轮次推进、`pending` 两段式占位/确认、纳管元数据同步（`mode=sync-marker`）与最终裁决全部收敛于 `tri-agent-gate.yml` 的 PR 级严格串行入口（`cancel-in-progress: false`）；`begin-full-review` 拒绝超时后的迟到占位并按数值比较 `(run_id, run_attempt)` 拒绝旧轮次重跑回退，先写临时占位 `全量复审占位 #<run_id>.<run_attempt>` 并确认其成为目标 SHA 最新生效状态后，再次复核截止时间（若跨过截止时间则保持原轮次、以有界重试补记 `failure` 并如实反馈是否关闭后返回未受理）才推进 PR 纳管标记（写失败则保持本次申请未受理）；`PATCH` 返回后重新核验 PR/SHA/轮次仍一致并发布显式受理确认状态 `全量复审已受理 #<run_id>.<run_attempt>`；随后以该状态在 GitHub 的 `created_at` 可见时间（对齐整秒、严格早于截止）判断是否生效；确认优先使用 POST 201 返回记录，回读 503 时不以 failure 撤销已成功写入的确认；`prepare` 查询 503 时在确认窗口内有界重试，主窗口末次查询失败（即使此前未读到占位）也会在剩余确认窗口内继续有界重试。若确认在截止后才可见（即使 HTTP 响应在截止前发起），则保留已单调递增的新轮次（绝不回退），在串行入口内以有界重试补写可重试 `failure` 并如实返回收口结果（持续失败时明确提示占位可能残留及重试指引）；`publish` 发现已有纳管标记元数据无变化时跳过正文更新，确需更新时也通过 `mode=sync-marker` 读取最新正文并保留现有复审轮次；`prepare` 仅在确认状态 `created_at < confirm_deadline_ms`（以可见时间为准，而非查询/HTTP 响应时间）且 PR 纳管标记轮次、`tri-agent-gate` 最新生效状态为 `全量复审已受理 #<run_id>.<run_attempt>` 后，才删除历史权威回执并启动两家重审；任一家缺失/失败都保持阻塞，旧批准不会被复用。
+
+两类中断：
+
+1. **PR 创建前**（Builder 登录过期 / 额度耗尽 / 推送失败）：恢复后重新触发原入口（同一 `issue_number`）。`build` Job 会探测并复用已有工作分支；
+2. **PR 创建后**（单家 Reviewer 失败或退出码 11）：PR、分支、标记与另一家有效回执保留；恢复后对 PR 执行 `review_pr`，只补缺席或失败方。
+
+`run-agent.sh` 统一退出码：
+
+| 退出码 | 含义 | 处理 |
+|---|---|---|
+| `0` | 成功且产出可校验 | 继续 |
+| `10` | `AUTH_EXPIRED` 订阅登录态过期 | 在 Runner 用户下重新登录后重跑 |
+| `11` | `QUOTA_EXHAUSTED` 订阅限流/额度耗尽 | 等待窗口恢复后重跑 |
+| 其他 | 执行异常 | 查看 Job 日志与 `.tri-agent/*.log` |
+
+## 6. CI 自动测试
+
+`.github/workflows/ci.yml` 同时支持 `pull_request` 与 `workflow_dispatch`，Job 按信任边界拆分为 `detect`/`test`/`cross-repo-checkout`/`cross-repo-test`/`report-status`：
+
+| 检查项 | 触发范围 | 内容 |
+|---|---|---|
+| 单元测试与回归 | Code PR / 普通 PR | `npm test`（Node 26） |
+| 敏感信息扫描 | 全部 PR | `npm run check:sensitive` |
+| 合并前三大自检 | Code PR / 普通 PR | `npm run check:pre-merge` |
+| Design PR 路径范围 | 纳管阶段为 `design` | 只允许改动 `docs/plans/*.md`；发现代码、文档或其他路径直接失败，防止以设计分支绕过测试 |
+| 方案文档专项检查 | 改动含 `docs/plans/*.md` | 头部版本/日期与 `package.json`、`CHANGELOG.md` 一致；禁止占位符 |
+| 跨仓讨论组兼容测试 | 改动含 `discuss/` | 断言 `DISCUSS_REPO`/`DISCUSS_REPO_KEY` 非空、检出 `HEAD === DISCUSSION_COMMIT`，实跑跨仓兼容测试与 `npm test` |
+
+CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无跨仓私钥，运行 PR 代码）→ `cross-repo-checkout`（仅持只读跨仓私钥，检出并打包锁定版本，不执行 PR 代码）→ `cross-repo-test`（无跨仓私钥，运行兼容测试）→ `report-status`（干净 VM，仅持 `statuses: write` 写入 `ci`）。`report-status` 即使 `detect` 失败也会回退 event/input 中的 PR/SHA 写入 `failure`，避免合并框一直停在 `Expected`；写入前重读 PR 当前 `head.sha`，一致时才写入固定 Commit Status `ci`。
+
+## 7. 部署、健康核验与精准关单
+
+`deploy.yml` 保留单一手动入口，并新增：
+
+- 仅允许从 `main` 部署；
+- 输入 `issue_numbers`（逗号分隔）与可选 `site_url`；
+- 独立 `verify-issues` Job（`needs: deploy`）：
+  1. 独立实测生产 `/healthz` 返回 200；
+  2. `DISCUSS_ENABLED=true` 时通过 SSH 确认 `systemctl is-active ai-sota-discuss` 为 `active`；
+  3. 任一健康项未确认 → 所有关联 Issue 保持打开并回写原因；
+  4. 健康全部确认后，逐个 Issue 校验存在已合并到 `main`、正文含 `Relates to #N` 的 Code PR，且其 `merge_commit_sha` 是本次 `deployed_sha` 的祖先；
+  5. 全部满足才回写部署提交、站点版本与运行链接并关闭 Issue；无关或未包含的 Issue 保持打开并输出跳过说明。
+
+`deploy.sh` 退出 0 不再被视为关单依据；外部健康未确认时 Job 不会关闭任何 Issue。
+
+## 8. 安全边界与订阅计费
+
+- `run-agent.sh` 启动任何 CLI 前强制 `unset`：`OPENAI_API_KEY`、`OPENAI_API_BASE`、`OPENAI_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_APPLICATION_CREDENTIALS`、`OPENROUTER_API_KEY`、`GITHUB_TOKEN`、`GH_TOKEN`；
+- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
+- Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
+- Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`.tri-agent/`、`.tri-agent-artifacts/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
+- OpenCode 只允许 `opencode-go/` 前缀的 Go 订阅模型，防止按量回退；
+- `ci.yml` 按信任边界拆分 Job：`npm ci`/`npm test` 不暴露 GitHub Token；跨仓私钥只出现在不执行 PR 代码的 `cross-repo-checkout` Job；写 `ci` 状态的 `report-status` Job 不检出或执行 PR 代码；
+- Runner 用户不应持有生产 SSH 私钥或带写权限的长期 PAT。
+
+> 提示词与 Issue 正文可能包含不可信内容。Runner 必须按「专用非生产机 + 专用账号」部署，不能把生产凭据放进 Runner 用户环境。
+
+## 9. 文件与命令
+
+```text
+.github/
+  tri-agent.json                 三工具默认分工与 max_auto_revisions
+  ISSUE_TEMPLATE/feature-request.yml
+  prompts/design.md              方案起草
+  prompts/dev.md                 代码开发
+  prompts/review-design.md       方案独立审核
+  prompts/review-code.md         代码独立审核
+  workflows/tri-agent-dev.yml    唯一调度入口
+  workflows/ci.yml               自动测试与 Commit Status ci
+  workflows/tri-agent-gate.yml   双审门禁与 Commit Status tri-agent-gate
+  workflows/deploy.yml           现有 ARM64 部署 + 独立健康核验与关单
+scripts/ci/
+  tri-agent-lib.mjs              标记/回执/API/ZIP 共享库
+  tri-agent-control.mjs          prepare / render-prompt / publish / archive / dispatch-review
+  check-tri-agent-gate.mjs       门禁裁决
+  check-design-docs.mjs          方案文档专项检查
+  verify-deploy-issues.mjs       部署后健康核验与精准关单
+  run-agent.sh                   三家订阅 CLI 无头适配（退出码 0/10/11）
+test/
+  tri-agent-gate.test.js
+  verify-deploy-issues.test.js
+  run-agent.test.js
+```
+
+常用本地校验：
+
+```bash
+node --test test/tri-agent-gate.test.js test/verify-deploy-issues.test.js test/run-agent.test.js
+node scripts/ci/check-tri-agent-gate.mjs --pr 456 --sha <40位SHA> --no-post
+node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
+```
+
+## 10. 验收清单（启用必需检查前）
+
+在隔离仓库配置真实分支保护（必需检查 `ci`、`tri-agent-gate`）后逐项验收：
+
+1. 用一个真实小需求走通「Issue → `draft_design` → 合并 Design PR → `implement_code` → 合并 Code PR（确认未提前关单）→ 部署 → 独立健康核验 → 关单」；
+2. 验证四条路径：自动开 PR、自动修订推送、同 SHA 补审、普通人工 PR；以 PR 合并框实际识别并更新两项必需检查为准；
+3. 负例：纳管 PR 回执缺失仍阻塞；新提交使旧批准失效；PR 创建前额度耗尽可续做；PR 创建后单家退出码 11 不提前修订；缺一即停；部署失败不关单；外部 `/healthz` 或执行器健康未确认不关单；误填无关 Issue 不关单；
+4. 跨仓与方案文档：涉及 `discuss/` 的改动实际检出锁定提交并跑兼容测试；Design PR 的 `docs/plans/*.md` 头部与占位符检查生效；
+5. 订阅与权限：三家仅使用官方订阅凭据、按量回退被阻断、Extra Usage 与 AI Credits 自动扣减已关闭；模型 Job 的 `contents: read` 与 `persist-credentials: false` 生效；并在目标 Runner 上用无敏感数据的工作副本验证 OpenCode Builder 副本内可编辑且工作副本外临时目录写入被拒绝；
+6. 全部通过后，再在正式仓库 `main` 启用 `ci` 与 `tri-agent-gate` 必需检查。
+
+## 11. 故障排查
+
+| 现象 | 排查 |
+|---|---|
+| `AUTH_EXPIRED` / 退出码 10 | 在 Runner 用户下重新登录对应 CLI；确认 `HOME` 未被 Job 覆盖 |
+| `QUOTA_EXHAUSTED` / 退出码 11 | 等待订阅窗口恢复；确认 Extra Usage / AI Credits 未开启。若发生在自动修订阶段，恢复后对同一 Issue 重新触发 `draft_design` / `implement_code`：会复用已有分支，并把该 PR 的阻塞回执写入重跑提示词 |
+| 自动修订后仍有阻塞 | 查看 `archive` 汇总评论；这是设计上的停止点，不会进行第 3 次自动修订 |
+| 门禁一直红、提示回执缺失 | 查看 `tri-agent-dev` 的 `review` Job 是否失败；恢复后跑 `review_pr` |
+| 回执 Artifact 过期 | 对同一 SHA 跑 `review_pr` 重新生成回执 |
+| `ci` 不在合并框出现 | 确认分支保护已启用且必需检查名为 `ci`/`tri-agent-gate`；确认写入前 head 未变化 |
+| 本地 `check:pre-merge` 报外部讨论组更新 | 若本 Issue 不涉及讨论组升级，可 `ALLOW_STALE_DISCUSSION_LOCK=1 npm run check:pre-merge`；CI 不依赖本地外部目录 |
+| PR 分支被非纳管 PR 占用 | 换一个分支前缀或先关闭冲突 PR；流水线不会接管人工 PR |
+
+## 12. 已知限制
+
+- Actions Artifact 默认保留 90 天；过期后纳管 PR 会阻塞，需重跑 `review_pr` 生成新回执；
+- 自托管 Runner 离线时工作流排队，不会在 GitHub-hosted Runner 上执行模型调用；
+- 来自 Fork 的 PR 默认拿不到仓库 Secrets 与写权限，跨仓兼容测试与状态写入会失败并保持阻塞；
+- `pull_request` 事件使用 PR 分支的 workflow 定义；正式启用必需检查后，仍应只允许可信维护者推送分支；
+- 三家 CLI 的只读能力不完全一致，Reviewer 的最终保障是「只读参数 + 运行后工作区清洁断言 + 可信归档校验」，不是操作系统级沙箱。

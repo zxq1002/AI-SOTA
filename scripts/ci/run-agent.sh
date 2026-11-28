@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# 三家订阅 CLI 的统一无头适配脚本。
+#
+# 用法：
+#   run-agent.sh <codex|antigravity|opencode> <builder|reviewer> <prompt_file> <workdir> <output_file>
+#
+# 约定：
+# - 只允许官方订阅登录态；启动前强制清除按量 API Key 与 GitHub 令牌，禁止静默回退；
+# - Reviewer 以只读模式运行，Builder 在受限工作副本内产出补丁；
+# - 退出码：0 成功；10 AUTH_EXPIRED 登录态过期；11 QUOTA_EXHAUSTED 订阅限流/额度耗尽；其他为执行异常。
+#
+# 可覆盖的模型环境变量（默认使用各 CLI 自身订阅默认模型）：
+#   TRI_AGENT_CODEX_MODEL
+#   TRI_AGENT_AGY_MODEL
+#   TRI_AGENT_AGY_EFFORT
+#   TRI_AGENT_OPENCODE_MODEL（必须是 opencode-go/ 前缀的 Go 订阅模型）
+set -uo pipefail
+
+AGENT="${1:-}"
+ROLE="${2:-}"
+PROMPT="${3:-}"
+WORKDIR="${4:-}"
+OUT="${5:-}"
+
+if [ -z "$AGENT" ] || [ -z "$ROLE" ] || [ -z "$PROMPT" ] || [ -z "$WORKDIR" ] || [ -z "$OUT" ]; then
+  echo "用法：run-agent.sh <codex|antigravity|opencode> <builder|reviewer> <prompt_file> <workdir> <output_file>" >&2
+  exit 2
+fi
+case "$AGENT" in codex|antigravity|opencode) ;; *) echo "未知 Agent：${AGENT}" >&2; exit 2 ;; esac
+case "$ROLE" in builder|reviewer) ;; *) echo "未知角色：${ROLE}" >&2; exit 2 ;; esac
+[ -f "$PROMPT" ] || { echo "提示词不存在：$PROMPT" >&2; exit 2; }
+[ -d "$WORKDIR" ] || { echo "工作目录不存在：$WORKDIR" >&2; exit 2; }
+
+# 非登录 shell 下补入工作站常用安装目录；antigravity 的实际二进制名为 agy。
+export PATH="${HOME:-}/.local/bin:${HOME:-}/.opencode/bin:$PATH"
+case "$AGENT" in
+  codex) BIN=codex ;;
+  antigravity) BIN=agy ;;
+  opencode) BIN=opencode ;;
+esac
+command -v "$BIN" >/dev/null 2>&1 || { echo "未安装 CLI：${AGENT}（期望命令 ${BIN}）" >&2; exit 1; }
+
+# 单次调用硬超时：用独立进程组启动，超时后整组终止，避免一家卡住另一家。
+if [ -n "${TRI_AGENT_TIMEOUT_SECONDS:-}" ] && [ "$TRI_AGENT_TIMEOUT_SECONDS" != "0" ] && [ -z "${TRI_AGENT_TIMEOUT_WRAPPED:-}" ]; then
+  export TRI_AGENT_TIMEOUT_WRAPPED=1
+  exec python3 -c '
+import os, signal, subprocess, sys
+timeout = float(os.environ["TRI_AGENT_TIMEOUT_SECONDS"])
+p = subprocess.Popen(["bash", *sys.argv[1:]], start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=timeout))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        p.wait(timeout=5)
+    except Exception:
+        pass
+    sys.exit(124)
+' "$0" "$@"
+fi
+
+# 仅允许订阅凭据：清除按量 API 与 GitHub 令牌，避免 CLI 静默回退到按量计费或越权写入。
+unset OPENAI_API_KEY OPENAI_API_BASE OPENAI_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_BASE_URL \
+      GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS OPENROUTER_API_KEY \
+      GITHUB_TOKEN GH_TOKEN 2>/dev/null || true
+export NO_COLOR=1
+export CI=1
+export TERM=dumb
+export GIT_TERMINAL_PROMPT=0
+
+LOG="${OUT}.log"
+mkdir -p "$(dirname "$OUT")"
+: > "$LOG"
+
+run_codex() {
+  local sandbox="read-only"
+  [ "$ROLE" = "builder" ] && sandbox="workspace-write"
+  local cmd=("$BIN" exec --sandbox "$sandbox" --skip-git-repo-check --color never -C "$WORKDIR")
+  if [ -n "${TRI_AGENT_CODEX_MODEL:-}" ]; then cmd+=(-m "$TRI_AGENT_CODEX_MODEL"); fi
+  cmd+=(-o "$OUT" -)
+  ( cd "$WORKDIR" && "${cmd[@]}" < "$PROMPT" > "$LOG" 2>&1 )
+}
+
+run_agy() {
+  local mode="plan"
+  [ "$ROLE" = "builder" ] && mode="accept-edits"
+  local prompt_text
+  prompt_text="$(cat "$PROMPT")"
+  local cmd=("$BIN" -p "$prompt_text" --mode "$mode" --output-format text --sandbox)
+  if [ -n "${TRI_AGENT_AGY_MODEL:-}" ]; then cmd+=(--model "$TRI_AGENT_AGY_MODEL"); fi
+  if [ -n "${TRI_AGENT_AGY_EFFORT:-}" ]; then cmd+=(--effort "$TRI_AGENT_AGY_EFFORT"); fi
+  # 不启用 --dangerously-skip-permissions：Builder 依赖 accept-edits，Reviewer 依赖 sandbox + plan。
+  ( cd "$WORKDIR" && "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
+}
+
+run_opencode() {
+  local model="${TRI_AGENT_OPENCODE_MODEL:-opencode-go/kimi-k3}"
+  case "$model" in
+    opencode-go/*) ;;
+    *) echo "OpenCode 只允许 Go 订阅模型（opencode-go/ 前缀），当前为：$model" >&2; return 1 ;;
+  esac
+  local agent="plan"
+  [ "$ROLE" = "builder" ] && agent="build"
+  local prompt_text
+  prompt_text="$(cat "$PROMPT")"
+  local cmd=("$BIN" run --model "$model" --agent "$agent" --format default)
+  # 只有 Builder 自动批准编辑；Reviewer 使用 plan Agent 且不加 --auto，避免写计划文件或执行变更命令。
+  [ "$ROLE" = "builder" ] && cmd+=(--auto)
+  cmd+=("$prompt_text")
+  local config
+  if [ "$ROLE" = "builder" ]; then
+    # Builder 彻底关闭 shell（仓库测试/自检由隔离 CI 执行），仅使用内置文件工具编辑受外部目录限制的工作副本。
+    config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"}]}'
+  else
+    # Reviewer 禁止编辑与外部目录，只允许只读 git/rg 命令。
+    config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"edit","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"},{"action":"shell","resource":"git diff *","effect":"allow"},{"action":"shell","resource":"git status *","effect":"allow"},{"action":"shell","resource":"git log *","effect":"allow"},{"action":"shell","resource":"git show *","effect":"allow"},{"action":"shell","resource":"rg *","effect":"allow"}]}'
+  fi
+  ( cd "$WORKDIR" && OPENCODE_CONFIG_CONTENT="$config" "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
+}
+
+case "$AGENT" in
+  codex) run_codex ;;
+  antigravity) run_agy ;;
+  opencode) run_opencode ;;
+esac
+code=$?
+
+if [ "$code" -ne 0 ]; then
+  combined="$(printf '%s\n%s' "$(cat "$LOG" 2>/dev/null || true)" "$(cat "$OUT" 2>/dev/null || true)")"
+  if printf '%s' "$combined" | grep -Eiq 'not logged in|please (log ?in|login)|sign ?in|authentication failed|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(entication)? expired|401'; then
+    echo "AUTH_EXPIRED：${AGENT} 订阅登录态已失效，请在工作站重新登录后重试" >&2
+    exit 10
+  fi
+  if printf '%s' "$combined" | grep -Eiq 'quota|rate[ _-]?limit|usage limit|limit reached|insufficient (quota|credits)|exceeded[^\n]*(limit|quota)|too many requests|429|resets? at'; then
+    echo "QUOTA_EXHAUSTED：${AGENT} 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
+    exit 11
+  fi
+  echo "${AGENT}（${BIN}）执行失败（退出码 ${code}），日志：${LOG}" >&2
+  tail -n 40 "$LOG" >&2 || true
+  exit "$code"
+fi
+
+if [ ! -s "$OUT" ]; then
+  echo "${AGENT}（${BIN}）未产生输出，日志：${LOG}" >&2
+  tail -n 40 "$LOG" >&2 || true
+  exit 1
+fi
+echo "${AGENT}（${ROLE}）执行完成：${OUT}"
