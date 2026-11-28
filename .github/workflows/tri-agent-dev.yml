@@ -555,7 +555,9 @@ jobs:
         run: gh pr comment "$PR_NUMBER" --body-file .tri-agent/comment.md
 
       - name: 显式刷新 tri-agent-gate
-        if: ${{ !cancelled() }}
+        # 归档失败或运行被取消时仍发起一次短门禁重判，避免覆盖上传中途取消后残留旧绿灯。
+        if: ${{ always() && env.PR_NUMBER && env.HEAD_SHA }}
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run tri-agent-gate.yml --ref main -f pr_number="$PR_NUMBER" -f head_sha="$HEAD_SHA"

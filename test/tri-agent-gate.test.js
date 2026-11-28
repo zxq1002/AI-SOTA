@@ -425,13 +425,17 @@ test('tri-agent-dev.yml：prepare 输出复审下限并完整传到 archive', ()
   const archiveJob = workflow.slice(workflow.indexOf('\n  archive:'), workflow.indexOf('\n  revise:'));
   assert.equal((archiveJob.match(/actions\/upload-artifact@/g) || []).length, 4);
   assert.equal((archiveJob.match(/overwrite: true/g) || []).length, 4);
-  assert.match(archiveJob, /- name: 显式刷新 tri-agent-gate\n        if: \$\{\{ !cancelled\(\) \}\}/);
+  const refreshStep = archiveJob.slice(archiveJob.indexOf('- name: 显式刷新 tri-agent-gate'));
+  assert.match(refreshStep, /if: \$\{\{ always\(\) && env\.PR_NUMBER && env\.HEAD_SHA \}\}/);
+  assert.match(refreshStep, /timeout-minutes: 2/);
 });
 
-test('归档上传失败后仍刷新门禁：缺失回执把旧绿灯收口为 failure', async () => {
+test('归档覆盖上传期间取消后仍刷新门禁：缺失回执把旧绿灯收口为 failure', async () => {
   const workflow = readFileSync(new URL('../.github/workflows/tri-agent-dev.yml', import.meta.url), 'utf8');
   const archiveJob = workflow.slice(workflow.indexOf('\n  archive:'), workflow.indexOf('\n  revise:'));
-  assert.match(archiveJob, /if: \$\{\{ !cancelled\(\) \}\}/);
+  const refreshStep = archiveJob.slice(archiveJob.indexOf('- name: 显式刷新 tri-agent-gate'));
+  assert.match(refreshStep, /if: \$\{\{ always\(\) && env\.PR_NUMBER && env\.HEAD_SHA \}\}/);
+  assert.match(refreshStep, /timeout-minutes: 2/);
 
   const result = await evaluateGate({
     api: fakeApi({ pull: pr({ body: managedBody() }), receipts: { antigravity: receipt('antigravity') } }),

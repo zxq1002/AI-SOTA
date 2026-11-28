@@ -118,7 +118,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 固定上下文名为 **`ci`** 与 **`tri-agent-gate`**；`ci` 工作流 Job 名为 `detect`/`test`/`cross-repo-checkout`/`cross-repo-test`/`report-status`，`tri-agent-gate` 工作流 Job 名为 `evaluate-gate`，均与 Commit Status 上下文不重名。
 
-接力时机：`ci` 在发布或修订推送后立即显式触发；`tri-agent-gate` 由可信 `archive` Job 在权威回执归档完成后再触发，避免「尚未收到回执的早期运行」与「回执齐全后的最终状态」互相覆盖。人工直接向纳管分支推送时，`pull_request` 事件仍会触发门禁并按 Fail-Closed 阻塞，直到运行 `review_pr` 补齐回执。
+接力时机：`ci` 在发布或修订推送后立即显式触发；`tri-agent-gate` 由可信 `archive` Job 在权威回执归档完成后再触发，避免「尚未收到回执的早期运行」与「回执齐全后的最终状态」互相覆盖。归档 Job 的固定命名产物声明 `overwrite: true`；归档失败或运行被取消时，门禁刷新步骤以 `always()` 和 2 分钟超时仍发起一次重判，防止覆盖上传中途取消后残留旧绿灯。人工直接向纳管分支推送时，`pull_request` 事件仍会触发门禁并按 Fail-Closed 阻塞，直到运行 `review_pr` 补齐回执。
 
 ## 5. 自动修订、重审与断点续做
 
