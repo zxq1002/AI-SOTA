@@ -33,7 +33,7 @@ usage() {
       [--cpu-percent N] [--memory-high-mib N] [--memory-max-mib N]
       [--swap-gib N] [--token-stdin] [模型选项]
   sudo ai-sota-runner login codex|antigravity|opencode
-  sudo ai-sota-runner models [模型选项]
+  sudo ai-sota-runner models [--list [codex|antigravity|opencode] | --interactive | 模型选项]
   sudo ai-sota-runner verify|start|status|stop
 
 模型选项（default 恢复安装默认值）
@@ -44,7 +44,9 @@ usage() {
 install 安装工具、服务并注册 Runner。首次注册默认从终端读取短效令牌。
 start 在冷安装和三家短调用均通过后，启动 Runner 并设为开机启动。
 stop 停止 Runner 并撤销开机启动，请在无任务时执行。
-models 无参数时显示模型；带参数时只修改指定模型，须先停止 Runner。
+models 无参数时显示当前模型；--list 查询三家可用模型目录（不修改配置）；
+       --interactive/-i 交互选择并保存模型；带模型选项时只修改指定模型。
+       修改或交互保存前须先停止 Runner。
 资源默认按本机配置生成，--swap-gib 0 禁用 Runner Swap，保留系统现有 Swap。
 HELP
 }
@@ -187,6 +189,16 @@ preflight() {
     "/sys/fs/cgroup$group/memory.events"
 }
 
+list_models_inner() {
+  local target="${1:-all}"
+  export PATH="$tool_path"
+  [[ -f "$libexec/runner-model-catalog.py" ]] || die "缺少模型目录查询脚本，请用原仓库重新运行 install"
+  RUNNER_CODEX_BIN="$agent_bin/codex" \
+    RUNNER_AGY_BIN="$agy_bin" \
+    RUNNER_OPENCODE_BIN="$agent_bin/opencode" \
+    python3 "$libexec/runner-model-catalog.py" "$target"
+}
+
 case "${1:-}" in
   --help|-h|"") usage; exit 0 ;;
   _toolchain) [[ "$(id -un)" == "$account" ]] || die "工具链应以专用用户运行"; toolchain "$2"; exit ;;
@@ -194,6 +206,7 @@ case "${1:-}" in
   _check-cli) [[ "$(id -un)" == "$account" ]] || die "CLI 校验应以专用用户运行"; check_managed_cli; exit ;;
   _wait-keyring) wait_keyring; exit ;;
   _preflight) [[ "$(id -un)" == "$account" ]] || die "短调用应以专用用户运行"; preflight; exit ;;
+  _list-models) [[ "$(id -un)" == "$account" ]] || die "模型目录查询应以专用用户运行"; list_models_inner "${2:-all}"; exit ;;
 esac
 [[ "$EUID" == 0 ]] || die "请使用 sudo 执行"
 [[ -r /sys/fs/cgroup/cgroup.controllers && -d /run/systemd/system ]] ||
@@ -213,10 +226,10 @@ idle_service() {
 }
 
 validate_models() {
-  local id_pattern='^[A-Za-z0-9][A-Za-z0-9._:/-]*$'
-  [[ -z "$codex_model" || "$codex_model" =~ $id_pattern ]] || die "Codex 模型 ID 无效"
-  [[ -z "$antigravity_model" || "$antigravity_model" =~ $id_pattern ]] || die "Antigravity 模型 ID 无效"
-  [[ "$opencode_model" =~ ^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "仅支持 opencode-go/ 模型"
+  local id_pattern='^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
+  [[ -z "$codex_model" || ( "$codex_model" != default && "$codex_model" != auto && "$codex_model" =~ $id_pattern ) ]] || die "Codex 模型 ID 无效"
+  [[ -z "$antigravity_model" || ( "$antigravity_model" != default && "$antigravity_model" != auto && "$antigravity_model" =~ $id_pattern ) ]] || die "Antigravity 模型 ID 无效"
+  [[ "$opencode_model" =~ ^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]{0,115}$ ]] || die "仅支持 opencode-go/ 模型"
 }
 
 read_models() {
@@ -262,6 +275,192 @@ write_models() {
     rm -f -- "$temp"
     die "无法保存模型配置"
   fi
+}
+
+fetch_model_catalog() {
+  local target="${1:-all}"
+  case "$target" in
+    all|codex|antigravity|opencode) ;;
+    *) die "未知查询目标 $target（可选 codex、antigravity 或 opencode）" ;;
+  esac
+  if [[ "$target" == all || "$target" == antigravity ]]; then
+    systemctl start "$keyring" >/dev/null 2>&1 || true
+    as_runner "$control" _wait-keyring >/dev/null 2>&1 || true
+  fi
+  cpu="$(read_setting cpu)"
+  memory_high="$(read_setting memory-high)"
+  memory_max="$(read_setting memory-max)"
+  runner_swap=$(( $(read_setting swap-gib) * 768 ))
+  run_limited "ai-sota-runner-models-$$" _list-models "$target"
+}
+
+print_model_catalog() {
+  local catalog_json="$1" py_script
+  IFS= read -r -d '' py_script <<'PY' || true
+import json, sys
+
+data = json.load(sys.stdin)
+current = {
+    'codex': sys.argv[1],
+    'antigravity': sys.argv[2],
+    'opencode': sys.argv[3],
+}
+default_opencode = sys.argv[4]
+titles = {
+    'codex': 'Codex',
+    'antigravity': 'Antigravity',
+    'opencode': 'OpenCode (opencode-go/)',
+}
+providers = data.get('providers', {})
+for key in ('codex', 'antigravity', 'opencode'):
+    if key not in providers:
+        continue
+    info = providers[key]
+    cur = current[key]
+    cur_label = cur or 'CLI 默认'
+    if key == 'opencode' and cur == default_opencode:
+        cur_label = f'{cur}（安装默认）'
+    print(f'=== {titles[key]}（当前配置：{cur_label}）===')
+    if info.get('status') != 'ok':
+        err = info.get('error') or '查询失败'
+        print(f'  [不可用] {err}')
+        continue
+    for idx, item in enumerate(info.get('models', []), 1):
+        mid = item.get('id', '')
+        name = item.get('name', '') or mid
+        mark = ' *' if mid == cur else ''
+        if name != mid:
+            print(f'  {idx}. {mid}  ({name}){mark}')
+        else:
+            print(f'  {idx}. {mid}{mark}')
+PY
+  python3 -c "$py_script" "$codex_model" "$antigravity_model" "$opencode_model" "$default_opencode_model" <<<"$catalog_json"
+}
+
+cleanup_interactive_files() {
+  rm -f -- "${interactive_catalog_file:-}" "${interactive_result_file:-}"
+}
+
+interactive_models() {
+  local catalog_json="$1" line rc py_script
+  interactive_catalog_file=
+  interactive_result_file=
+  trap 'cleanup_interactive_files' RETURN INT TERM EXIT
+  interactive_catalog_file="$(mktemp "$settings/.catalog.XXXXXX")"
+  interactive_result_file="$(mktemp "$settings/.interactive-models.XXXXXX")"
+  printf '%s\n' "$catalog_json" > "$interactive_catalog_file"
+  IFS= read -r -d '' py_script <<'PY' || true
+import json, re, sys
+
+with open(sys.argv[1], encoding='utf-8') as fh:
+    data = json.load(fh)
+current = {
+    'codex': sys.argv[2],
+    'antigravity': sys.argv[3],
+    'opencode': sys.argv[4],
+}
+default_opencode = sys.argv[5]
+result_file = sys.argv[6]
+providers = data.get('providers', {})
+generic_re = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
+opencode_re = re.compile(r'^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]{0,115}$')
+titles = {
+    'codex': 'Codex',
+    'antigravity': 'Antigravity',
+    'opencode': 'OpenCode (opencode-go/)',
+}
+
+def fmt_val(key, val):
+    if not val:
+        return 'CLI 默认'
+    if key == 'opencode' and val == default_opencode:
+        return f'{val}（安装默认）'
+    return val
+
+def valid_manual(key, val):
+    if key == 'opencode':
+        return bool(opencode_re.fullmatch(val))
+    return bool(generic_re.fullmatch(val)) and val not in ('default', 'auto')
+
+selected = dict(current)
+try:
+    for key in ('codex', 'antigravity', 'opencode'):
+        info = providers.get(key, {'status': 'error', 'models': [], 'error': '未查询'})
+        models = info.get('models', []) if info.get('status') == 'ok' else []
+        cur = current[key]
+        print(f'\n=== {titles[key]}（当前：{fmt_val(key, cur)}）===')
+        if info.get('status') != 'ok':
+            err = info.get('error') or '查询失败'
+            print(f'  [不可用] {err}')
+        else:
+            for idx, item in enumerate(models, 1):
+                mid = item.get('id', '')
+                name = item.get('name', '') or mid
+                mark = ' *' if mid == cur else ''
+                if name != mid:
+                    print(f'  {idx}. {mid}  ({name}){mark}')
+                else:
+                    print(f'  {idx}. {mid}{mark}')
+        default_hint = default_opencode if key == 'opencode' else 'CLI 默认'
+        print(f'  0. 保持当前（{fmt_val(key, cur)}）')
+        print(f'  d. 恢复默认（{default_hint}）')
+        print('  m. 手工输入模型 ID')
+        while True:
+            range_hint = f'/1-{len(models)}' if models else ''
+            choice = input(f'请选择 {titles[key]} [0/d/m{range_hint}]（回车保持当前）：').strip()
+            if choice in ('', '0'):
+                selected[key] = cur
+                break
+            if choice.lower() == 'd':
+                selected[key] = default_opencode if key == 'opencode' else ''
+                break
+            if choice.lower() == 'm':
+                manual = input(f'请输入 {titles[key]} 模型 ID：').strip()
+                if valid_manual(key, manual):
+                    selected[key] = manual
+                    break
+                if key == 'opencode':
+                    print('输入无效：OpenCode 模型须以 opencode-go/ 开头，且总长度不超过 128 字符。')
+                else:
+                    print('输入无效：仅允许字母、数字及 ._:/-，长度不超过 128，且不能为 default/auto。')
+                continue
+            if choice.isdigit():
+                idx = int(choice)
+                if 1 <= idx <= len(models):
+                    selected[key] = models[idx - 1]['id']
+                    break
+            print('无效选择，请重新输入。')
+
+    print('\n即将保存以下模型配置：')
+    for key in ('codex', 'antigravity', 'opencode'):
+        print(f'  {titles[key]}: {fmt_val(key, selected[key])}')
+    confirm = input('确认保存？[y/N]：').strip().lower()
+    if confirm not in ('y', 'yes'):
+        print('已取消，未修改配置。')
+        sys.exit(10)
+    with open(result_file, 'w', encoding='utf-8') as fh:
+        fh.write(f"codex={selected['codex']}\n")
+        fh.write(f"antigravity={selected['antigravity']}\n")
+        fh.write(f"opencode={selected['opencode']}\n")
+except (EOFError, KeyboardInterrupt):
+    print('\n已取消，未修改配置。')
+    sys.exit(10)
+PY
+  rc=0
+  python3 -c "$py_script" "$interactive_catalog_file" "$codex_model" "$antigravity_model" "$opencode_model" \
+    "$default_opencode_model" "$interactive_result_file" || rc=$?
+  if (( rc != 0 )); then
+    (( rc == 10 )) && return 10
+    die "交互式模型配置失败"
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      codex=*) codex_model="${line#codex=}" ;;
+      antigravity=*) antigravity_model="${line#antigravity=}" ;;
+      opencode=*) opencode_model="${line#opencode=}" ;;
+    esac
+  done < "$interactive_result_file"
+  validate_models
 }
 
 check_runner_boundary() {
@@ -422,7 +621,7 @@ install_runner() {
   command -v apt-get >/dev/null || die "安装支持 Debian/Ubuntu"
   case "$(uname -m)" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; *) die "仅支持 x86_64 和 arm64" ;; esac
   source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-  [[ -f "$source_dir/run-agent.sh" && -f "$source_dir/../../package-lock.json" && -f "$source_dir/../../package.json" ]] ||
+  [[ -f "$source_dir/run-agent.sh" && -f "$source_dir/runner-model-catalog.py" && -f "$source_dir/../../package-lock.json" && -f "$source_dir/../../package.json" ]] ||
     die "请从 AI-SOTA checkout 执行安装"
   lock_runner
   idle_service
@@ -509,6 +708,7 @@ install_runner() {
   install -d -m 0755 "$libexec"
   install -m 0755 "${BASH_SOURCE[0]}" "$control"
   install -m 0755 "$source_dir/run-agent.sh" "$libexec/run-agent.sh"
+  install -m 0755 "$source_dir/runner-model-catalog.py" "$libexec/runner-model-catalog.py"
   install -m 0644 "$source_dir/../../package.json" "$source_dir/../../package-lock.json" "$libexec/"
   if [[ ! -s "$settings/keyring-password" ]]; then
     openssl rand -hex 32 > "$settings/keyring-password"
@@ -555,7 +755,7 @@ if [[ "$command_name" == install ]]; then
 fi
 [[ -s "$settings/repo" && -x "$control" ]] || die "请先执行 install"
 if [[ "$command_name" == login || "$command_name" == verify || "$command_name" == start || "$command_name" == stop ||
-  ( "$command_name" == models && $# -gt 0 ) ]]; then
+  ( "$command_name" == models && $# -gt 0 && "${1:-}" != --list ) ]]; then
   lock_runner
 fi
 if [[ "$command_name" == login || "$command_name" == verify || "$command_name" == start || "$command_name" == models ]]; then
@@ -575,16 +775,44 @@ case "$command_name" in
       *) die "未知订阅 $1" ;;
     esac ;;
   models)
-    if (($#)); then
-      idle_service
-      read_models
-      apply_model_options "$@"
-      write_models
-    else
-      read_models
-    fi
-    printf 'Codex: %s\nAntigravity: %s\nOpenCode: %s\n' \
-      "${codex_model:-CLI 默认}" "${antigravity_model:-CLI 默认}" "$opencode_model" ;;
+    case "${1:-}" in
+      --list)
+        shift
+        (($# <= 1)) || die "models --list 最多接受一个目标参数（codex|antigravity|opencode）"
+        read_models
+        catalog_rc=0
+        catalog_json="$(fetch_model_catalog "${1:-all}")" || catalog_rc=$?
+        [[ -n "$catalog_json" ]] || die "无法查询可用模型目录"
+        print_model_catalog "$catalog_json"
+        (( catalog_rc == 0 )) || exit "$catalog_rc" ;;
+      --interactive|-i)
+        shift
+        (($# == 0)) || die "models --interactive 不接受额外参数"
+        [[ -t 0 && -t 1 ]] || die "请在交互终端运行 models --interactive"
+        idle_service
+        read_models
+        catalog_rc=0
+        catalog_json="$(fetch_model_catalog all)" || catalog_rc=$?
+        [[ -n "$catalog_json" ]] || die "无法查询可用模型目录"
+        interactive_rc=0
+        interactive_models "$catalog_json" || interactive_rc=$?
+        if (( interactive_rc == 0 )); then
+          write_models
+          printf '已保存模型配置：\nCodex: %s\nAntigravity: %s\nOpenCode: %s\n' \
+            "${codex_model:-CLI 默认}" "${antigravity_model:-CLI 默认}" "$opencode_model"
+        fi ;;
+      *)
+        if (($#)); then
+          idle_service
+          read_models
+          apply_model_options "$@"
+          write_models
+        else
+          read_models
+        fi
+        printf 'Codex: %s\nAntigravity: %s\nOpenCode: %s\n' \
+          "${codex_model:-CLI 默认}" "${antigravity_model:-CLI 默认}" "$opencode_model" ;;
+    esac ;;
   verify|start)
     [[ $# == 0 ]] || die "$command_name 不接受参数"
     idle_service

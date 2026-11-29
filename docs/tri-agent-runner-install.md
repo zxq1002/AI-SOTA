@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
 > 适用项目版本 v1.45.0 · 更新日期 2026-11-26 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.1.1 · 修订日期 2026-11-29
+> 手册版本 v1.2.0 · 修订日期 2026-11-29
 
 ## 1. 准备主机和仓库
 
@@ -50,15 +50,32 @@ sudo bash scripts/ci/install-runner.sh install --repo OWNER/PRIVATE_REPO \
 | `--antigravity-model` | 使用专用用户的 Antigravity CLI 默认模型 |
 | `--opencode-model` | 使用 `opencode-go/deepseek-v4.1-flash`。自选模型须填写完整的 `opencode-go/…` ID |
 
-安装后运行 `sudo ai-sota-runner models` 查看三家模型。等 GitHub 上的任务结束后，停止 Runner，再用同一命令修改指定模型。未传的选项保留原值，`default` 可单独恢复某家默认值。无需重新注册或登录已有订阅。
+安装并完成三家订阅登录后，可用以下方式查看当前配置、查询各家订阅实际可用的模型目录或交互调整模型：
 
 ```bash
+# 查看当前已保存的三家默认模型
+sudo ai-sota-runner models
+
+# 只读查询三家（或单家）订阅当前可用的模型 ID 列表
+sudo ai-sota-runner models --list
+sudo ai-sota-runner models --list codex
+sudo ai-sota-runner models --list antigravity
+sudo ai-sota-runner models --list opencode
+
+# 等 GitHub 作业空闲后停止 Runner，进入交互式菜单选择模型并保存
+sudo ai-sota-runner stop
+sudo ai-sota-runner models --interactive
+sudo ai-sota-runner start
+
+# 或继续通过命令行参数精确修改指定模型
 sudo ai-sota-runner stop
 sudo ai-sota-runner models --codex-model default --opencode-model opencode-go/glm-5.3
 sudo ai-sota-runner start
 ```
 
-systemd 从 root 管理的 `/etc/ai-sota-runner/models.env` 给预检和 Runner 服务传入同一组模型，Actions 的 Builder 和 Reviewer 继承 Runner 的设置。需要固定模型时，请填写明确的模型 ID。`start` 会用保存的设置重跑短调用，验证账号和模型实际可用后才启动 Runner。若预检失败，可以用 `models` 改回可用模型，再运行 `start`。 [systemd 环境文件](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#EnvironmentFile=)
+- `--list` 会在与预检相同的 systemd 文件与资源隔离边界下调用专用用户目录中的三家 CLI（Codex 通过 `codex app-server` 的 `model/list` 查询并默认排除隐藏模型；Antigravity 调用 `agy models`，解析按 `agy 1.5.18` 的制表符分隔格式验证，若上游输出格式变更则降级为 `[不可用]`；OpenCode 调用 `opencode --standalone models` 并仅展示 `opencode-go/` 模型），不修改配置。Runner 运行中执行 `--list` 为尽力查询（best-effort），不抢占安装锁，但若查询目标全部失败则返回非零退出码；与当前已保存配置值匹配的目录项末尾标 `*`（未配置时标题显示 `CLI 默认` 且不标 `*`，已保存值不在当前目录时也不标 `*`）。
+- `--interactive`（简写 `-i`）仅在交互终端且 Runner 已停止时运行。每家支持按序号选择、输入 `0`/回车保持当前、输入 `d` 恢复默认、输入 `m` 手工录入模型 ID（长度不超过 128 字符，不允许 `default`/`auto` 保留字，OpenCode 须以 `opencode-go/` 开头）；单家目录暂不可用时仍可继续选择其他家或手工输入。最后统一确认 `y` 后原子写入 `/etc/ai-sota-runner/models.env`，输入其他内容或 `Ctrl+C` 则不改配置。
+- 命令行修改时，未传的选项保留原值，`default` 可单独恢复某家默认值，无需重新注册或登录已有订阅。systemd 从 root 管理的 `/etc/ai-sota-runner/models.env` 给预检和 Runner 服务传入同一组模型，Actions 的 Builder 和 Reviewer 继承 Runner 的设置。需要固定模型时，请填写明确的模型 ID。`start` 会用保存的设置重跑短调用，验证账号和模型实际可用后才启动 Runner。若预检失败，可以用 `models` 改回可用模型，再运行 `start`。 [systemd 环境文件](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#EnvironmentFile=)
 
 从旧安装器升级时，先停 Runner，再用原仓库重跑 `install`。旧安装器保存的 Go 模型会自动沿用。若曾用 `systemctl edit` 手工设置 Codex 或 Antigravity 模型，升级时用对应参数迁入，并移除旧的模型覆盖项，保留其他服务配置。模型统一用 `models` 维护。
 
@@ -80,7 +97,7 @@ sudo bash scripts/ci/install-runner.sh install \
 ```
 
 - `--swap-gib 0` 不创建文件或改动 `fstab`，Runner 不会使用系统现有 Swap。设置正数时，有足够活动 Swap 就复用，否则在 ext4/XFS 根分区创建并登记脚本自己的文件。已有脚本 Swap 文件大小不同会退出，先停 Runner、检查主机内存是否足以承受 `swapoff`，再由管理员处理本文件及对应的 `fstab` 条目。
-- 重装同一仓库可更新资源参数，既有注册和订阅登录保留。先确认目标 Runner 空闲并执行 `sudo ai-sota-runner stop`，在 checkout 用相同仓库和名称重跑安装，再执行 `start`。未传的参数沿用已保存值。只改模型时使用 `models`。仓库更新 `scripts/ci/run-agent.sh`、`package.json` 或 `package-lock.json` 后，也用这一步同步 `/usr/local/libexec/ai-sota-runner/` 中的预检副本。Actions 从仓库检出这些文件。
+- 重装同一仓库可更新资源参数，既有注册和订阅登录保留。先确认目标 Runner 空闲并执行 `sudo ai-sota-runner stop`，在 checkout 用相同仓库和名称重跑安装，再执行 `start`。未传的参数沿用已保存值。只改模型时使用 `models`。仓库更新 `scripts/ci/run-agent.sh`、`scripts/ci/runner-model-catalog.py`、`package.json` 或 `package-lock.json` 后，也用这一步同步 `/usr/local/libexec/ai-sota-runner/` 中的副本。Actions 从仓库检出这些文件。
 - 共用生产主机时只运行自己控制的可信私有仓库、工作流及分支。Runner 和生产服务使用不同 UID，不给 Runner 加 Docker、sudo 或生产服务组。预检和 Runner 服务均限制文件写入范围，并屏蔽其他家目录、常见生产目录、讨论组环境文件、兼容路由登记及长期凭据文件、容器管理套接字。文件系统保护不隔离本机网络服务，生产 API 仍需独立鉴权。 [GitHub 自托管 Runner 信任边界](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [systemd 文件系统保护](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
 - 同机启用前按本机实际路径核对生产数据、备份和凭据不可被 Runner 账号访问。用 `sudo systemctl edit ai-sota-runner.service` 增加实际需要屏蔽的 `InaccessiblePaths=`，保留原有限额。登录和注册 CLI 本身以独立 UID 运行，仍要检查生产文件的操作系统权限。脚本遇到已有同名但未由它创建的用户或服务会退出，ora2 的手工环境继续保留。可在新主机（或经计划注销并迁移旧 Runner 后）使用脚本。
 
@@ -136,6 +153,7 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.2.0 | 2026-11-29 | 新增 `models --list` 查询三家可用模型目录与 `models --interactive` 交互式选择默认模型。 |
 | v1.1.1 | 2026-11-29 | 固定已安装 CLI 的调用路径，补齐 Ubuntu 24.04 排障、预检副本同步和同机隔离说明。 |
 | v1.1.0 | 2026-11-29 | 安装和运维统一管理三家默认模型，预检与 Actions 读取同一份配置。 |
 | v1.0.0 | 2026-11-29 | 整理安装、交互授权和隔离验收流程，补充小主机与生产同机的资源设置。 |
