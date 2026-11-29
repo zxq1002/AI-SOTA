@@ -229,7 +229,7 @@ validate_models() {
   local id_pattern='^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
   [[ -z "$codex_model" || ( "$codex_model" != default && "$codex_model" != auto && "$codex_model" =~ $id_pattern ) ]] || die "Codex 模型 ID 无效"
   [[ -z "$antigravity_model" || ( "$antigravity_model" != default && "$antigravity_model" != auto && "$antigravity_model" =~ $id_pattern ) ]] || die "Antigravity 模型 ID 无效"
-  [[ "$opencode_model" =~ ^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || die "仅支持 opencode-go/ 模型"
+  [[ "$opencode_model" =~ ^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]{0,115}$ ]] || die "仅支持 opencode-go/ 模型"
 }
 
 read_models() {
@@ -278,7 +278,7 @@ write_models() {
 }
 
 fetch_model_catalog() {
-  local target="$1"
+  local target="${1:-all}"
   case "$target" in
     all|codex|antigravity|opencode) ;;
     *) die "未知查询目标 $target（可选 codex、antigravity 或 opencode）" ;;
@@ -295,17 +295,17 @@ fetch_model_catalog() {
 }
 
 print_model_catalog() {
-  local catalog_json="$1"
-  python3 - "$catalog_json" "$codex_model" "$antigravity_model" "$opencode_model" "$default_opencode_model" <<'PY'
+  local catalog_json="$1" py_script
+  IFS= read -r -d '' py_script <<'PY' || true
 import json, sys
 
-data = json.loads(sys.argv[1])
+data = json.load(sys.stdin)
 current = {
-    'codex': sys.argv[2],
-    'antigravity': sys.argv[3],
-    'opencode': sys.argv[4],
+    'codex': sys.argv[1],
+    'antigravity': sys.argv[2],
+    'opencode': sys.argv[3],
 }
-default_opencode = sys.argv[5]
+default_opencode = sys.argv[4]
 titles = {
     'codex': 'Codex',
     'antigravity': 'Antigravity',
@@ -334,15 +334,24 @@ for key in ('codex', 'antigravity', 'opencode'):
         else:
             print(f'  {idx}. {mid}{mark}')
 PY
+  python3 -c "$py_script" "$codex_model" "$antigravity_model" "$opencode_model" "$default_opencode_model" <<<"$catalog_json"
+}
+
+cleanup_interactive_files() {
+  rm -f -- "${interactive_catalog_file:-}" "${interactive_result_file:-}"
 }
 
 interactive_models() {
-  local catalog_json="$1" result_file line rc py_script
-  result_file="$(mktemp "$settings/.interactive-models.XXXXXX")"
+  local catalog_json="$1" line rc py_script
+  interactive_catalog_file="$(mktemp "$settings/.catalog.XXXXXX")"
+  interactive_result_file="$(mktemp "$settings/.interactive-models.XXXXXX")"
+  trap 'cleanup_interactive_files' RETURN INT TERM EXIT
+  printf '%s\n' "$catalog_json" > "$interactive_catalog_file"
   IFS= read -r -d '' py_script <<'PY' || true
 import json, re, sys
 
-data = json.loads(sys.argv[1])
+with open(sys.argv[1], encoding='utf-8') as fh:
+    data = json.load(fh)
 current = {
     'codex': sys.argv[2],
     'antigravity': sys.argv[3],
@@ -352,7 +361,7 @@ default_opencode = sys.argv[5]
 result_file = sys.argv[6]
 providers = data.get('providers', {})
 generic_re = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
-opencode_re = re.compile(r'^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
+opencode_re = re.compile(r'^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]{0,115}$')
 titles = {
     'codex': 'Codex',
     'antigravity': 'Antigravity',
@@ -409,7 +418,7 @@ try:
                     selected[key] = manual
                     break
                 if key == 'opencode':
-                    print('输入无效：OpenCode 模型须以 opencode-go/ 开头，且长度不超过 128 个有效字符。')
+                    print('输入无效：OpenCode 模型须以 opencode-go/ 开头，且总长度不超过 128 字符。')
                 else:
                     print('输入无效：仅允许字母、数字及 ._:/-，长度不超过 128，且不能为 default/auto。')
                 continue
@@ -436,10 +445,9 @@ except (EOFError, KeyboardInterrupt):
     sys.exit(10)
 PY
   rc=0
-  python3 -c "$py_script" "$catalog_json" "$codex_model" "$antigravity_model" "$opencode_model" \
-    "$default_opencode_model" "$result_file" || rc=$?
+  python3 -c "$py_script" "$interactive_catalog_file" "$codex_model" "$antigravity_model" "$opencode_model" \
+    "$default_opencode_model" "$interactive_result_file" || rc=$?
   if (( rc != 0 )); then
-    rm -f -- "$result_file"
     (( rc == 10 )) && return 10
     die "交互式模型配置失败"
   fi
@@ -449,8 +457,7 @@ PY
       antigravity=*) antigravity_model="${line#antigravity=}" ;;
       opencode=*) opencode_model="${line#opencode=}" ;;
     esac
-  done < "$result_file"
-  rm -f -- "$result_file"
+  done < "$interactive_result_file"
   validate_models
 }
 

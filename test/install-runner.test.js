@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -265,6 +265,7 @@ function installFakeCatalogClis(root, opts = {}) {
 
   if (opts.codex !== false) {
     const emptyCodex = opts.codexEmpty ? 'True' : 'False';
+    const largePages = opts.codexLargePages || 0;
     execFile(join(agentBin, 'codex'), `#!/usr/bin/env python3
 import json, os, sys
 assert 'OPENAI_API_KEY' not in os.environ, 'OPENAI_API_KEY should be stripped'
@@ -277,7 +278,18 @@ for line in sys.stdin:
     elif msg.get('method') == 'model/list':
         params = msg.get('params', {})
         assert params.get('includeHidden') is False, f'expected includeHidden=False, got {params}'
-        if ${emptyCodex}:
+        if ${largePages} > 0:
+            page = int(params.get('cursor') or 0)
+            start = page * 100 + 1
+            items = [
+                {'id': f'large-model-{i:04d}-' + ('m' * 40), 'displayName': f'Large Model {i:04d} ' + ('x' * 95)}
+                for i in range(start, start + 100)
+            ]
+            res = {'data': items}
+            if page + 1 < ${largePages}:
+                res['nextCursor'] = str(page + 1)
+            print(json.dumps({'id': msg['id'], 'result': res}), flush=True)
+        elif ${emptyCodex}:
             print(json.dumps({'id': msg['id'], 'result': {'data': []}}), flush=True)
         elif not params.get('cursor'):
             print(json.dumps({'id': msg['id'], 'result': {
@@ -427,24 +439,26 @@ test('models --list 单家降级退出 0，全部失败仍输出详情并退出�
   assert.match(allFail.stdout, /OpenCode[\s\S]*\[不可用\]/);
 });
 
-test('命令行模型校验统一限制 128 字符并拒绝 auto 保留字', (t) => {
+test('命令行模型校验统一限制总长 128 字符并拒绝 auto 保留字', (t) => {
   const { ok, run, models } = fixture(t);
   ok(install);
   const initial = modelFile();
   const tooLong = 'a'.repeat(129);
   const maxValid = 'a'.repeat(128);
+  const opencodeTooLong = `opencode-go/${'a'.repeat(117)}`; // 总长 129
+  const opencodeMaxValid = `opencode-go/${'a'.repeat(116)}`; // 总长 128
   for (const [opt, val] of [
     ['--codex-model', 'auto'],
     ['--antigravity-model', 'auto'],
     ['--codex-model', tooLong],
     ['--antigravity-model', tooLong],
-    ['--opencode-model', `opencode-go/${tooLong}`],
+    ['--opencode-model', opencodeTooLong],
   ]) {
     assert.notEqual(run(['models', opt, val]).status, 0);
     assert.equal(readFileSync(models, 'utf8'), initial);
   }
-  ok(['models', '--codex-model', maxValid, '--opencode-model', `opencode-go/${maxValid}`]);
-  assert.equal(readFileSync(models, 'utf8'), modelFile(maxValid, '', `opencode-go/${maxValid}`));
+  ok(['models', '--codex-model', maxValid, '--opencode-model', opencodeMaxValid]);
+  assert.equal(readFileSync(models, 'utf8'), modelFile(maxValid, '', opencodeMaxValid));
 });
 
 test('models --interactive 支持 PTY 选择、手工输入校验、取消不落盘与运行中拒绝', (t) => {
@@ -500,4 +514,34 @@ test('models --interactive 支持 PTY 选择、手工输入校验、取消不落
   );
   assert.equal(reset.status, 0, reset.stdout);
   assert.equal(readFileSync(models, 'utf8'), modelFile());
+});
+
+test('models --list 与 --interactive 支持超过 128 KiB 的大目录 JSON 且清理临时文件', (t) => {
+  const { root, settings, ok, run, models } = fixture(t);
+  ok(install);
+  installFakeCatalogClis(root, { codexLargePages: 10 });
+  const command = join(root, 'scripts/ci/install-runner.sh');
+  const baseEnv = {
+    FIXTURE: root,
+    BASH_ENV: join(root, 'mock-system'),
+    HOME: join(root, 'runner'),
+    PATH: '/usr/bin:/bin',
+  };
+
+  const listed = run(['models', '--list', 'codex']);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.ok(Buffer.byteLength(listed.stdout, 'utf8') > 150 * 1024);
+  assert.match(listed.stdout, /1\. large-model-0001-/);
+  assert.match(listed.stdout, /1000\. large-model-1000-/);
+
+  const picked = runInPty(
+    '/bin/bash',
+    [command, 'models', '--interactive'],
+    ['1000', '0', '0', 'y'],
+    baseEnv,
+  );
+  assert.equal(picked.status, 0, picked.stdout);
+  assert.equal(readFileSync(models, 'utf8'), modelFile(`large-model-1000-${'m'.repeat(40)}`));
+  const leftover = readdirSync(settings).filter((name) => name.startsWith('.catalog.') || name.startsWith('.interactive-models.'));
+  assert.deepEqual(leftover, []);
 });
