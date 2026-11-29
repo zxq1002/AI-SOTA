@@ -242,7 +242,7 @@ node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 | 门禁一直红、提示回执缺失 | 查看 `tri-agent-dev` 的 `review` Job 是否失败；恢复后跑 `review_pr` |
 | 回执 Artifact 过期 | 对同一 SHA 跑 `review_pr` 重新生成回执 |
 | `ci` 不在合并框出现 | 确认分支保护已启用且必需检查名为 `ci`/`tri-agent-gate`；确认写入前 head 未变化 |
-| 本地 `check:pre-merge` 报外部讨论组更新 | 若本 Issue 不涉及讨论组升级，可 `ALLOW_STALE_DISCUSSION_LOCK=1 npm run check:pre-merge`；CI 不依赖本地外部目录 |
+| 本地 `check:pre-merge` 提示外部讨论组有更新 | 允许 AI-SOTA 暂不跟随讨论组最新版本，该提示不阻断本地测试与门禁；需要同步升级锁定版本时再按 [讨论执行器文档 §7](discussion-worker.md#7-与-ai-discussion-group-的版本配合) 处理 |
 | PR 分支被非纳管 PR 占用 | 换一个分支前缀或先关闭冲突 PR；流水线不会接管人工 PR |
 
 ## 12. 已知限制

@@ -281,7 +281,7 @@ DISCUSS_DIR/                          讨论组项目（规约、脚本）；deb
 
 **路由模型映射升级（破坏性）**：随包默认路由的模型映射（`originVendor`/`modelFamily`）属于包所有；部署时的增量合并会把已登记路由的模型映射、`version` 与 `name` 同步为包内定义（`credentialRef`、额外私有模型等自定义内容保留）。`endpoint` 仅在现有值仍属于随包曾发布的官方默认端点（如 OpenCode 的 `/inference/anthropic`、`/inference/go`、`/inference/go/anthropic`）时自动升级为当前默认；自定义网关端点保留并打印“端点与随包默认不同（保留现有值，请人工确认）”告警，需要人工核对。升级后，已激活或已保存、内嵌旧路由模型快照的模型配置会被校验拒绝并隔离，active 回落到当前协议的安全基线，需要在后台重新选择路由与席位。
 
-**版本固定**：AI-SOTA 仓库的 `discuss/discussion-group.lock` 记录已验证可配合的讨论组提交。部署时：
+**版本固定**：AI-SOTA 仓库的 `discuss/discussion-group.lock` 记录已验证可配合的讨论组提交。本项目允许保持在当前锁定提交、不强制跟随 `AI-Discussion-Group` 最新主干：`npm test` 与 `npm run check:pre-merge` 强校验本仓锁定文件与契约样本的一致性，在探测到外部讨论组仓库存在新提交时仅作校验提示、不阻断测试与门禁。部署时：
 
 - 本机部署（`DISCUSS_REPO_DIR` 或 `--discuss-repo`）默认同步锁定的提交，与该仓库当前检出的分支无关，工作区修改也不会同步；本机仓库没有该提交时部署在连接服务器前中止，提示先 `git fetch`。
 - GitHub Actions 部署按锁定文件检出讨论组项目；运行参数 `discuss_ref` 可指定其他版本。

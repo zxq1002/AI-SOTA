@@ -3,7 +3,7 @@
  * 合并前自检脚本 (Pre-merge Verification)
  *
  * 每次合并前必须执行以下三大自检：
- * 1. 讨论组更新后，AI-SOTA 项目有没有同步更新锁定版本与契约样本；
+ * 1. 本仓讨论组锁定文件与契约样本一致性检查（探测到外部讨论组有新提交时仅做校验提示，不阻断）；
  * 2. 本项目及文档版本号、执行器版本号在涉及改动时需要同步更新，x.y.z 三位版本规则为：
  *    x 代表重大架构变动，y 代表功能性升级，z 代表缺陷修复或文档界面等微小改动；
  * 3. 代码改动需要检查文档是否需要同步更新，避免文档内容陈旧。
@@ -80,9 +80,10 @@ export function assertValidBump(prev, next, context = '') {
 }
 
 /**
- * 检查点 1：讨论组更新后，AI-SOTA 项目有没有同步更新锁定版本与契约样本
+ * 检查点 1：本仓讨论组锁定版本与契约样本一致性检查；
+ * 探测到外部讨论组主干存在不同提交时仅作校验提示，不做阻断。
  */
-export function checkDiscussionLockSync({ allowStale = false } = {}) {
+export function checkDiscussionLockSync({ candidateDirs } = {}) {
   const results = [];
   const lockFile = 'discuss/discussion-group.lock';
   if (!existsSync(join(ROOT, lockFile))) {
@@ -121,17 +122,19 @@ export function checkDiscussionLockSync({ allowStale = false } = {}) {
     results.push(`已核对 ${verifiedCount} 个契约样本的提交哈希与锁定文件一致`);
   }
 
-  // 1.3 跨仓联动检查：探测讨论组本地或上游更新
-  const candidateDirs = [
-    process.env.DISCUSSION_GROUP_DIR,
-    join(ROOT, '../AI-Discussion-Group'),
-    join(ROOT, '../AI-Discussion-Group2'),
-    '/data/AI-Discussion-Group',
-  ].filter(Boolean);
+  // 1.3 跨仓联动检查：探测讨论组本地或上游更新（仅提示，不阻断）
+  const dirsToCheck = Array.isArray(candidateDirs)
+    ? candidateDirs.filter(Boolean)
+    : [
+        process.env.DISCUSSION_GROUP_DIR,
+        join(ROOT, '../AI-Discussion-Group'),
+        join(ROOT, '../AI-Discussion-Group2'),
+        '/data/AI-Discussion-Group',
+      ].filter(Boolean);
 
   let detectedUpstream = null;
-  for (const dir of candidateDirs) {
-    if (existsSync(join(dir, '.git')) || existsSync(join(dir, 'CLAUDE.md'))) {
+  for (const dir of dirsToCheck) {
+    if (existsSync(join(dir, '.git'))) {
       const mainCommit = runGit(['rev-parse', 'main'], dir) || runGit(['rev-parse', 'master'], dir);
       if (mainCommit) {
         detectedUpstream = { dir, mainCommit };
@@ -143,17 +146,13 @@ export function checkDiscussionLockSync({ allowStale = false } = {}) {
   if (detectedUpstream) {
     const { dir, mainCommit } = detectedUpstream;
     if (mainCommit !== pinnedCommit) {
-      // 检查 upstream 的 mainCommit 是否是已合并更新
-      const msg = `外部讨论组仓库 (${dir}) 主干分支已更新至新提交 ${mainCommit.slice(0, 7)}，但 AI-SOTA 项目锁定版本仍停留在 ${pinnedCommit.slice(0, 7)}！\n` +
-        `讨论组更新后，AI-SOTA 项目必须同步更新锁定版本与契约样本：\n` +
-        `  1. 更新 discuss/discussion-group.lock 中的 DISCUSSION_COMMIT 与 DISCUSSION_VERIFIED_AT\n` +
-        `  2. 运行 python3 discuss/test_discussion_compat.py --regenerate <讨论组目录> 更新契约样本\n` +
-        `  3. 更新 docs/discussion-worker.md 与 src/content/group.js 对应展示提交`;
-      if (allowStale || process.env.ALLOW_STALE_DISCUSSION_LOCK === '1') {
-        results.push(`[警告] ${msg}`);
-      } else {
-        throw new Error(msg);
-      }
+      const msg =
+        `外部讨论组仓库 (${dir}) 主干分支为 ${mainCommit.slice(0, 7)}，AI-SOTA 当前锁定版本为 ${pinnedCommit.slice(0, 7)}（允许暂不跟随讨论组最新版本，仅提示不阻断）。\n` +
+        `    如需升级锁定版本，可按以下步骤同步：\n` +
+        `      1. 更新 discuss/discussion-group.lock 中的 DISCUSSION_COMMIT 与 DISCUSSION_VERIFIED_AT\n` +
+        `      2. 运行 python3 discuss/test_discussion_compat.py --regenerate <讨论组目录> 更新契约样本\n` +
+        `      3. 更新 docs/discussion-worker.md 与 src/content/group.js 对应展示提交`;
+      results.push(`[提示] ${msg}`);
     } else {
       results.push(`与外部讨论组仓库 (${dir}) 主干提交保持完全同步 (${pinnedCommit.slice(0, 7)})`);
     }
@@ -350,20 +349,22 @@ export function runAllChecks(options = {}) {
   const summary = [];
   summary.push('==================== 合并前自检 (Pre-merge Checks) ====================');
 
+  const formatResultLine = (r) => (/^\[(?:提示|警告)\]/.test(r) ? `  ⚠ ${r}` : `  ✔ ${r}`);
+
   // 1. 讨论组更新与锁定检查
-  summary.push('\n[检查项 1/3] 讨论组锁定版本与更新同步检查');
+  summary.push('\n[检查项 1/3] 讨论组锁定一致性检查（外部更新仅提示）');
   const res1 = checkDiscussionLockSync(options);
-  res1.forEach((r) => summary.push(`  ✔ ${r}`));
+  res1.forEach((r) => summary.push(formatResultLine(r)));
 
   // 2. 版本规范与执行器检查
   summary.push('\n[检查项 2/3] x.y.z 三位版本规范、全源一致性与执行器版本检查');
   const res2 = checkSemverAndExecutors(options);
-  res2.forEach((r) => summary.push(`  ✔ ${r}`));
+  res2.forEach((r) => summary.push(formatResultLine(r)));
 
   // 3. 文档防陈旧与代码改动联动检查
   summary.push('\n[检查项 3/3] 文档时效性、防占位符遗留与代码文档协同检查');
   const res3 = checkDocsFreshnessAndPlaceholders(options);
-  res3.forEach((r) => summary.push(`  ✔ ${r}`));
+  res3.forEach((r) => summary.push(formatResultLine(r)));
 
   summary.push('\n==================== 全部自检项目均已通过 ====================');
   return summary.join('\n');
