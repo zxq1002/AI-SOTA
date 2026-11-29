@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
 > 适用项目版本 v1.45.1 · 更新日期 2026-11-29 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.2.1 · 修订日期 2026-11-29
+> 手册版本 v1.2.2 · 修订日期 2026-11-29
 
 ## 1. 准备主机和仓库
 
@@ -73,8 +73,8 @@ sudo ai-sota-runner models --codex-model default --opencode-model 'opencode-go/d
 sudo ai-sota-runner start
 ```
 
-- `--list` 会在与预检相同的 systemd 文件与资源隔离边界下调用专用用户目录中的三家 CLI（Codex 通过 `codex app-server` 的 `model/list` 查询并默认排除隐藏模型；Antigravity 调用 `agy models`，解析按 `agy 1.5.18` 的制表符分隔格式验证，若上游输出格式变更则降级为 `[不可用]`；OpenCode 调用 `opencode --standalone models` 并仅展示 `opencode-go/` 模型），不修改配置。Runner 运行中执行 `--list` 为尽力查询（best-effort），不抢占安装锁，但若查询目标全部失败则返回非零退出码；与当前已保存配置值匹配的目录项末尾标 `*`（未配置时标题显示 `CLI 默认` 且不标 `*`，已保存值不在当前目录时也不标 `*`）。
-- `--interactive`（简写 `-i`）仅在交互终端且 Runner 已停止时运行。每家支持按序号选择、输入 `0`/回车保持当前、输入 `d` 恢复默认、输入 `m` 手工录入模型 ID。指定 OpenCode 思考档位时，用 `m` 输入完整的 `opencode-go/MODEL#VARIANT`，模型和档位合计最多 128 字符。Codex 和 Antigravity 的手工 ID 同样最多 128 字符，`default` 和 `auto` 为保留字。单家目录暂不可用时仍可选择其他家或手工输入。确认 `y` 后原子写入 `/etc/ai-sota-runner/models.env`，输入其他内容或按 `Ctrl+C` 可取消。
+- `--list` 会在与预检相同的 systemd 文件与资源隔离边界下调用专用用户目录中的三家 CLI（Codex 通过 `codex app-server` 的 `model/list` 查询并默认排除隐藏模型；Antigravity 调用 `agy models`，解析按 `agy 1.5.18` 的制表符分隔格式验证，若上游输出格式变更则降级为 `[不可用]`；OpenCode 调用 `opencode --standalone models` 并仅展示 `opencode-go/` 模型），不修改配置。Runner 运行中执行 `--list` 为尽力查询（best-effort），不抢占安装锁，但若查询目标全部失败则返回非零退出码；与当前已保存配置的模型匹配的目录项末尾标 `*`，带档位时显示 `* (#VARIANT)`（未配置时标题显示 `CLI 默认` 且不标 `*`，已保存模型不在当前目录时也不标 `*`）。
+- `--interactive`（简写 `-i`）仅在交互终端且 Runner 已停止时运行。每家支持按序号选择、输入 `0`/回车保持当前、输入 `d` 恢复默认、输入 `m` 手工录入模型 ID。指定 OpenCode 思考档位时，用 `m` 输入完整的 `opencode-go/MODEL#VARIANT`，模型和档位合计最多 128 字符；按序号选择同名模型时会保留当前档位，如需去掉档位，用 `m` 输入不带 `#VARIANT` 的完整 ID，或按 `d` 恢复默认。`#VARIANT` 的合法取值以 OpenCode 及模型提供方文档为准（例如 `high`）。Codex 和 Antigravity 的手工 ID 同样最多 128 字符，`default` 和 `auto` 为保留字。单家目录暂不可用时仍可选择其他家或手工输入。确认 `y` 后原子写入 `/etc/ai-sota-runner/models.env`，输入其他内容或按 `Ctrl+C` 可取消。
 - 命令行修改时，未传的选项保留原值，`default` 可单独恢复某家默认值，无需重新注册或登录已有订阅。systemd 从 root 管理的 `/etc/ai-sota-runner/models.env` 给预检和 Runner 服务传入同一组模型，Actions 的 Builder 和 Reviewer 继承 Runner 的设置。需要固定模型时，请填写明确的模型 ID。`start` 会用保存的设置重跑短调用，验证账号和模型实际可用后才启动 Runner。若预检失败，可以用 `models` 改回可用模型，再运行 `start`。 [systemd 环境文件](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#EnvironmentFile=)
 
 从旧安装器升级时，先停 Runner，再用原仓库重跑 `install`。旧安装器保存的 Go 模型会自动沿用。若曾用 `systemctl edit` 手工设置 Codex 或 Antigravity 模型，升级时用对应参数迁入，并移除旧的模型覆盖项，保留其他服务配置。模型统一用 `models` 维护。
@@ -153,6 +153,7 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.2.2 | 2026-11-29 | `models --list`/`--interactive` 识别并标记变体档位；按序号选择同名模型时保留当前档位；支持目录返回带档位的 Go 模型。 |
 | v1.2.1 | 2026-11-29 | 支持安装和运维时指定 OpenCode Go 思考档位，预检和 Actions 共用完整模型设置。 |
 | v1.2.0 | 2026-11-29 | 新增 `models --list` 查询三家可用模型目录与 `models --interactive` 交互式选择默认模型。 |
 | v1.1.1 | 2026-11-29 | 固定已安装 CLI 的调用路径，补齐 Ubuntu 24.04 排障、预检副本同步和同机隔离说明。 |

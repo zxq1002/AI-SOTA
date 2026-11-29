@@ -313,6 +313,13 @@ titles = {
     'antigravity': 'Antigravity',
     'opencode': 'OpenCode (opencode-go/)',
 }
+
+def current_mark(mid, cur):
+    base, sep, variant = cur.partition('#')
+    if mid != base:
+        return ''
+    return f' * (#{variant})' if sep else ' *'
+
 providers = data.get('providers', {})
 for key in ('codex', 'antigravity', 'opencode'):
     if key not in providers:
@@ -330,7 +337,7 @@ for key in ('codex', 'antigravity', 'opencode'):
     for idx, item in enumerate(info.get('models', []), 1):
         mid = item.get('id', '')
         name = item.get('name', '') or mid
-        mark = ' *' if mid == cur else ''
+        mark = current_mark(mid, cur)
         if name != mid:
             print(f'  {idx}. {mid}  ({name}){mark}')
         else:
@@ -384,6 +391,12 @@ def valid_manual(key, val):
         return len(val) <= 128 and bool(opencode_re.fullmatch(val))
     return bool(generic_re.fullmatch(val)) and val not in ('default', 'auto')
 
+def current_mark(mid, cur):
+    base, sep, variant = cur.partition('#')
+    if mid != base:
+        return ''
+    return f' * (#{variant})' if sep else ' *'
+
 selected = dict(current)
 try:
     for key in ('codex', 'antigravity', 'opencode'):
@@ -398,7 +411,7 @@ try:
             for idx, item in enumerate(models, 1):
                 mid = item.get('id', '')
                 name = item.get('name', '') or mid
-                mark = ' *' if mid == cur else ''
+                mark = current_mark(mid, cur)
                 if name != mid:
                     print(f'  {idx}. {mid}  ({name}){mark}')
                 else:
@@ -429,7 +442,12 @@ try:
             if choice.isdigit():
                 idx = int(choice)
                 if 1 <= idx <= len(models):
-                    selected[key] = models[idx - 1]['id']
+                    chosen = models[idx - 1]['id']
+                    base, sep, variant = cur.partition('#')
+                    if key == 'opencode' and sep and chosen == base:
+                        selected[key] = f'{chosen}#{variant}'
+                    else:
+                        selected[key] = chosen
                     break
             print('无效选择，请重新输入。')
 

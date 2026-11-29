@@ -330,9 +330,10 @@ printf 'gemini-3.1-pro\\tGemini 3.1 Pro\\nclaude-opus-4.6\\tClaude Opus 4.6\\nau
   }
 
   if (opts.opencode !== false) {
+    const variantLine = opts.opencodeVariant ? 'opencode-go/deepseek-v4.1-flash#high\\n' : '';
     execFile(join(agentBin, 'opencode'), `#!/bin/sh
 if [ "$1" != "--standalone" ] || [ "$2" != "models" ]; then exit 2; fi
-printf 'opencode-go/deepseek-v4.1-flash\\nopencode-go/glm-5.3\\nopenai/gpt-5.4\\nanthropic/claude-opus-4-6\\n'
+printf 'opencode-go/deepseek-v4.1-flash\\n${variantLine}opencode-go/glm-5.3\\nopenai/gpt-5.4\\nanthropic/claude-opus-4-6\\n'
 `);
   }
 }
@@ -543,6 +544,35 @@ test('models --interactive 支持 PTY 选择、手工输入校验、取消不落
   );
   assert.equal(reset.status, 0, reset.stdout);
   assert.equal(readFileSync(models, 'utf8'), modelFile());
+});
+
+test('models --list 标记带档位的当前模型，交互选择同名模型时保留档位', (t) => {
+  const { root, ok, models } = fixture(t);
+  ok(install);
+  installFakeCatalogClis(root, { opencodeVariant: true });
+  const command = join(root, 'scripts/ci/install-runner.sh');
+  const baseEnv = {
+    FIXTURE: root,
+    BASH_ENV: join(root, 'mock-system'),
+    HOME: join(root, 'runner'),
+    PATH: '/usr/bin:/bin',
+  };
+
+  ok(['models', '--opencode-model', goHigh]);
+  const listed = ok(['models', '--list', 'opencode']);
+  assert.match(listed, /当前配置：opencode-go\/deepseek-v4\.1-flash#high/);
+  assert.match(listed, /1\. opencode-go\/deepseek-v4\.1-flash \* \(#high\)/);
+  assert.match(listed, /2\. opencode-go\/deepseek-v4\.1-flash#high/);
+
+  const keep = runInPty(
+    '/bin/bash',
+    [command, 'models', '--interactive'],
+    ['0', '0', '1', 'y'],
+    baseEnv,
+  );
+  assert.equal(keep.status, 0, keep.stdout);
+  assert.match(keep.stdout, /deepseek-v4\.1-flash \* \(#high\)/);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('', '', goHigh));
 });
 
 test('models --list 与 --interactive 支持超过 128 KiB 的大目录 JSON 且清理临时文件', (t) => {
