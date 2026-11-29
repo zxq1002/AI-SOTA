@@ -13,26 +13,84 @@
  *   node scripts/check-pre-merge.mjs --strict
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (f) => readFileSync(join(ROOT, f), 'utf8');
 
-function runGit(args, cwd = ROOT) {
-  // 作为 pre-push 钩子运行时，Git 会向子进程注入当前仓库的 GIT_DIR/GIT_WORK_TREE；
-  // 这里统一清除，确保 `git -C <外部目录>` 真正读取目标仓库，而不是外层推送仓库。
+function cleanGitEnv() {
+  // 作为 pre-push 或 git -c 钩子运行时，Git 会向子进程注入仓库上下文变量；
+  // 这里统一清除，确保读取目标外部仓库而不是外层推送仓库。
   const env = { ...process.env };
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_INDEX_FILE;
   delete env.GIT_COMMON_DIR;
+  delete env.GIT_PREFIX;
+  delete env.GIT_NAMESPACE;
+  delete env.GIT_CONFIG_PARAMETERS;
+  delete env.GIT_CONFIG_COUNT;
+  return env;
+}
+
+function runGit(args, cwd = ROOT) {
   try {
-    return execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trimEnd();
+    return execFileSync('git', args, { cwd, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trimEnd();
   } catch {
     return null;
   }
+}
+
+function runGitOk(args, cwd = ROOT) {
+  try {
+    execFileSync('git', args, { cwd, env: cleanGitEnv(), stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveReal(targetPath) {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return resolve(targetPath);
+  }
+}
+
+function getGitCommonDir(dir) {
+  const commonDir = runGit(['rev-parse', '--git-common-dir'], dir);
+  return commonDir ? resolveReal(resolve(dir, commonDir)) : null;
+}
+
+function isOwnGitRepo(dir) {
+  if (!existsSync(dir)) return false;
+  const rootCommonDir = getGitCommonDir(ROOT);
+  if (existsSync(join(dir, '.git'))) {
+    const top = runGit(['rev-parse', '--show-toplevel'], dir);
+    const commonDir = getGitCommonDir(dir);
+    return Boolean(
+      top &&
+      commonDir &&
+      resolveReal(top) === resolveReal(dir) &&
+      (!rootCommonDir || commonDir !== rootCommonDir)
+    );
+  }
+  // 仅允许独立的裸仓库（bare/mirror）；无 .git 的导出/部署目录没有 Git 历史，
+  // 跳过可避免 git rev-parse 向上回溯误读外层 Git 仓库的主干提交。
+  if (existsSync(join(dir, 'HEAD')) && runGit(['rev-parse', '--is-bare-repository'], dir) === 'true') {
+    const gitDir = runGit(['rev-parse', '--git-dir'], dir);
+    const commonDir = getGitCommonDir(dir);
+    return Boolean(
+      gitDir &&
+      commonDir &&
+      resolveReal(resolve(dir, gitDir)) === resolveReal(dir) &&
+      (!rootCommonDir || commonDir !== rootCommonDir)
+    );
+  }
+  return false;
 }
 
 /**
@@ -77,6 +135,42 @@ export function assertValidBump(prev, next, context = '') {
     );
   }
   return isMajor ? 'major' : isMinor ? 'minor' : 'patch';
+}
+
+const UPGRADE_STEPS =
+  `    如需升级锁定版本，可按以下步骤同步：\n` +
+  `      1. 更新 discuss/discussion-group.lock 中的 DISCUSSION_COMMIT 与 DISCUSSION_VERIFIED_AT\n` +
+  `      2. 运行 python3 discuss/test_discussion_compat.py --regenerate <讨论组目录> 更新契约样本\n` +
+  `      3. 更新 docs/discussion-worker.md 与 src/content/group.js 对应展示提交`;
+
+/**
+ * 判定外部讨论组主干提交与当前锁定提交的方向关系（同步 / 领先 / 落后 / 分叉）。
+ */
+export function describeUpstreamSync(dir, mainCommit, pinnedCommit) {
+  const mainShort = mainCommit.slice(0, 7);
+  const pinnedShort = pinnedCommit.slice(0, 7);
+
+  if (mainCommit === pinnedCommit) {
+    return `与外部讨论组仓库 (${dir}) 主干提交保持完全同步 (${pinnedShort})`;
+  }
+  if (runGitOk(['merge-base', '--is-ancestor', pinnedCommit, mainCommit], dir)) {
+    return (
+      `[提示] 外部讨论组仓库 (${dir}) 主干分支 ${mainShort} 领先于当前锁定提交 ${pinnedShort}` +
+      `（允许暂不跟随讨论组最新版本，仅提示不阻断）。\n` +
+      UPGRADE_STEPS
+    );
+  }
+  if (runGitOk(['merge-base', '--is-ancestor', mainCommit, pinnedCommit], dir)) {
+    return (
+      `[提示] 外部讨论组仓库 (${dir}) 主干分支 ${mainShort} 落后于当前锁定提交 ${pinnedShort}` +
+      `（当前锁定版本更新，无需降级；如需在本地同步，可先在外部仓库拉取最新主干，仅提示不阻断）。`
+    );
+  }
+  return (
+    `[提示] 外部讨论组仓库 (${dir}) 主干分支 ${mainShort} 与当前锁定提交 ${pinnedShort}` +
+    ` 已分叉或缺少锁定提交历史（请人工核对后再决定是否同步，仅提示不阻断）。\n` +
+    UPGRADE_STEPS
+  );
 }
 
 /**
@@ -134,8 +228,10 @@ export function checkDiscussionLockSync({ candidateDirs } = {}) {
 
   let detectedUpstream = null;
   for (const dir of dirsToCheck) {
-    if (existsSync(join(dir, '.git'))) {
-      const mainCommit = runGit(['rev-parse', 'main'], dir) || runGit(['rev-parse', 'master'], dir);
+    if (isOwnGitRepo(dir)) {
+      const mainCommit =
+        runGit(['rev-parse', '--verify', 'refs/heads/main'], dir) ||
+        runGit(['rev-parse', '--verify', 'refs/heads/master'], dir);
       if (mainCommit) {
         detectedUpstream = { dir, mainCommit };
         break;
@@ -145,17 +241,7 @@ export function checkDiscussionLockSync({ candidateDirs } = {}) {
 
   if (detectedUpstream) {
     const { dir, mainCommit } = detectedUpstream;
-    if (mainCommit !== pinnedCommit) {
-      const msg =
-        `外部讨论组仓库 (${dir}) 主干分支为 ${mainCommit.slice(0, 7)}，AI-SOTA 当前锁定版本为 ${pinnedCommit.slice(0, 7)}（允许暂不跟随讨论组最新版本，仅提示不阻断）。\n` +
-        `    如需升级锁定版本，可按以下步骤同步：\n` +
-        `      1. 更新 discuss/discussion-group.lock 中的 DISCUSSION_COMMIT 与 DISCUSSION_VERIFIED_AT\n` +
-        `      2. 运行 python3 discuss/test_discussion_compat.py --regenerate <讨论组目录> 更新契约样本\n` +
-        `      3. 更新 docs/discussion-worker.md 与 src/content/group.js 对应展示提交`;
-      results.push(`[提示] ${msg}`);
-    } else {
-      results.push(`与外部讨论组仓库 (${dir}) 主干提交保持完全同步 (${pinnedCommit.slice(0, 7)})`);
-    }
+    results.push(describeUpstreamSync(dir, mainCommit, pinnedCommit));
   } else {
     results.push(`未探测到本地外部讨论组主干目录，已完成静态锁与契约样本校验`);
   }
@@ -313,7 +399,8 @@ export function checkDocsFreshnessAndPlaceholders({ strictDiff = false } = {}) {
       .map((f) => f.trim())
   );
 
-  const isCoreCode = (f) => f.startsWith('src/') || f.startsWith('discuss/') || f.startsWith('deploy/');
+  const isCoreCode = (f) =>
+    f.startsWith('src/') || f.startsWith('discuss/') || f.startsWith('deploy/') || f.startsWith('scripts/');
   const isDocFile = (f) => f === 'CHANGELOG.md' || f === 'README.md' || f.startsWith('docs/');
 
   const codeChanges = [...allChangedFiles].filter(isCoreCode);
@@ -343,31 +430,45 @@ export function checkDocsFreshnessAndPlaceholders({ strictDiff = false } = {}) {
 }
 
 /**
- * 完整执行合并前自检
+ * 格式化合并前自检汇总输出，并统计非阻断 [提示] 条数。
  */
-export function runAllChecks(options = {}) {
+export function buildCheckSummary({ lockResults = [], versionResults = [], docResults = [] }) {
   const summary = [];
   summary.push('==================== 合并前自检 (Pre-merge Checks) ====================');
 
-  const formatResultLine = (r) => (/^\[(?:提示|警告)\]/.test(r) ? `  ⚠ ${r}` : `  ✔ ${r}`);
+  const isNotice = (r) => r.startsWith('[提示]');
+  const formatResultLine = (r) => (isNotice(r) ? `  ⚠ ${r}` : `  ✔ ${r}`);
 
   // 1. 讨论组更新与锁定检查
   summary.push('\n[检查项 1/3] 讨论组锁定一致性检查（外部更新仅提示）');
-  const res1 = checkDiscussionLockSync(options);
-  res1.forEach((r) => summary.push(formatResultLine(r)));
+  lockResults.forEach((r) => summary.push(formatResultLine(r)));
 
   // 2. 版本规范与执行器检查
   summary.push('\n[检查项 2/3] x.y.z 三位版本规范、全源一致性与执行器版本检查');
-  const res2 = checkSemverAndExecutors(options);
-  res2.forEach((r) => summary.push(formatResultLine(r)));
+  versionResults.forEach((r) => summary.push(formatResultLine(r)));
 
   // 3. 文档防陈旧与代码改动联动检查
   summary.push('\n[检查项 3/3] 文档时效性、防占位符遗留与代码文档协同检查');
-  const res3 = checkDocsFreshnessAndPlaceholders(options);
-  res3.forEach((r) => summary.push(formatResultLine(r)));
+  docResults.forEach((r) => summary.push(formatResultLine(r)));
 
-  summary.push('\n==================== 全部自检项目均已通过 ====================');
+  const noticeCount = [...lockResults, ...versionResults, ...docResults].filter(isNotice).length;
+  const footer =
+    noticeCount > 0
+      ? `\n==================== 全部自检项目均已通过（含 ${noticeCount} 条提示） ====================`
+      : '\n==================== 全部自检项目均已通过 ====================';
+  summary.push(footer);
   return summary.join('\n');
+}
+
+/**
+ * 完整执行合并前自检
+ */
+export function runAllChecks(options = {}) {
+  return buildCheckSummary({
+    lockResults: checkDiscussionLockSync(options),
+    versionResults: checkSemverAndExecutors(options),
+    docResults: checkDocsFreshnessAndPlaceholders(options),
+  });
 }
 
 // CLI 直接运行支持

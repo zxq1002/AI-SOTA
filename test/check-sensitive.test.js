@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isProjectDoc } from '../scripts/check-sensitive.mjs';
+import { isProjectDoc, FORBIDDEN } from '../scripts/check-sensitive.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DOCS = ['README.md', 'CHANGELOG.md', 'public/fonts/README.md', 'docs/architecture.md', 'docs/新文档.md'];
@@ -20,4 +20,13 @@ test('.gitignore 与提交前检查的文档范围一致', () => {
   const ignored = (f) => spawnSync('git', ['check-ignore', '-q', '--no-index', f], { cwd: ROOT }).status === 0;
   for (const f of DOCS) assert.equal(ignored(f), false, `${f} 不应被忽略`);
   for (const f of REPORTS) assert.equal(ignored(f), true, `${f} 应被忽略`);
+});
+
+test('.gitignore 与 FORBIDDEN 规则共同拦截 .api-key.* 本地密钥文件', () => {
+  const ignored = (f) => spawnSync('git', ['check-ignore', '-q', '--no-index', f], { cwd: ROOT }).status === 0;
+  const keys = ['.api-key.ds', '.api-key.exa', '.api-key.tavily', 'nested/.api-key.token'];
+  for (const f of keys) {
+    assert.equal(ignored(f), true, `${f} 应被 .gitignore 忽略`);
+    assert.ok(FORBIDDEN.some(([re]) => re.test(f)), `${f} 应命中 FORBIDDEN 拦截规则`);
+  }
 });

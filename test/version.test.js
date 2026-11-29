@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,8 @@ import { defaultsV2 } from '../src/services/discussion-models.js';
 import {
   parseSemver,
   assertValidBump,
+  describeUpstreamSync,
+  buildCheckSummary,
   checkDiscussionLockSync,
   checkSemverAndExecutors,
   checkDocsFreshnessAndPlaceholders,
@@ -40,44 +42,124 @@ test('自检 1：本仓锁定与契约样本一致（外部讨论组版本不同
   assert.ok(GROUP.source.includes(`锁定提交 ${commit.slice(0, 7)}`), '关于页不能展示过时的讨论组来源提交');
 });
 
-test('自检 1 细则：外部讨论组主干与锁定版本不同时仅输出提示、不阻断自检', () => {
+test('自检 1 细则：外部讨论组区分同步/领先/落后/分叉，兼容裸仓库与 master 回退且排除本仓与无 .git 子目录', () => {
   const [, pinnedCommit] = read('discuss/discussion-group.lock').match(/^DISCUSSION_COMMIT=([0-9a-f]{40})$/m) || [];
   assert.ok(pinnedCommit, '讨论组锁定文件须声明完整提交号');
 
-  const tmpDir = mkdtempSync(join(tmpdir(), 'ai-sota-discuss-mock-'));
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'ai-sota-discuss-mock-'));
+  const repoDir = join(tmpRoot, 'repo');
+  const bareDir = join(tmpRoot, 'bare.git');
+  const masterDir = join(tmpRoot, 'master-only');
+  const shallowDir = join(tmpRoot, 'shallow');
+  const nestedExportDir = join(repoDir, 'export-copy');
+  mkdirSync(repoDir);
+  mkdirSync(masterDir);
+
   const cleanEnv = { ...process.env };
   delete cleanEnv.GIT_DIR;
   delete cleanEnv.GIT_WORK_TREE;
   delete cleanEnv.GIT_INDEX_FILE;
   delete cleanEnv.GIT_COMMON_DIR;
-  delete cleanEnv.ALLOW_STALE_DISCUSSION_LOCK;
 
-  try {
-    execFileSync('git', ['init', '-b', 'main'], { cwd: tmpDir, env: cleanEnv, stdio: 'ignore' });
+  const gitCommit = (msg, cwd = repoDir) => {
     execFileSync(
       'git',
-      ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'mock upstream'],
-      { cwd: tmpDir, env: cleanEnv, stdio: 'ignore' }
+      ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', msg],
+      { cwd, env: cleanEnv, stdio: 'ignore' }
     );
-    const mockHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpDir, env: cleanEnv, encoding: 'utf8' }).trim();
-    assert.notEqual(mockHead, pinnedCommit);
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd, env: cleanEnv, encoding: 'utf8' }).trim();
+  };
 
-    const results = checkDiscussionLockSync({ candidateDirs: [tmpDir] });
-    const notice = results.find((item) => item.includes('[提示]'));
-    assert.ok(notice, '应输出非阻断的 [提示] 条目');
-    assert.ok(notice.includes(mockHead.slice(0, 7)), '提示应包含外部讨论组主干短提交号');
-    assert.ok(notice.includes(pinnedCommit.slice(0, 7)), '提示应包含当前锁定短提交号');
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, env: cleanEnv, stdio: 'ignore' });
+    const baseCommit = gitCommit('base');
+    const newerCommit = gitCommit('newer');
+    execFileSync('git', ['checkout', '-b', 'side', baseCommit], { cwd: repoDir, env: cleanEnv, stdio: 'ignore' });
+    const sideCommit = gitCommit('side');
+    execFileSync('git', ['checkout', 'main'], { cwd: repoDir, env: cleanEnv, stdio: 'ignore' });
 
-    const cliOutput = execFileSync('node', [join(ROOT, 'scripts/check-pre-merge.mjs'), '--strict'], {
+    const syncedMsg = describeUpstreamSync(repoDir, baseCommit, baseCommit);
+    assert.ok(!syncedMsg.includes('[提示]'), '完全同步时不应产生提示');
+    assert.match(syncedMsg, /保持完全同步/);
+
+    const aheadMsg = describeUpstreamSync(repoDir, newerCommit, baseCommit);
+    assert.match(aheadMsg, /\[提示\]/);
+    assert.match(aheadMsg, /领先于当前锁定提交/);
+    assert.match(aheadMsg, /如需升级锁定版本/);
+
+    const behindMsg = describeUpstreamSync(repoDir, baseCommit, newerCommit);
+    assert.match(behindMsg, /\[提示\]/);
+    assert.match(behindMsg, /落后于当前锁定提交/);
+    assert.match(behindMsg, /无需降级/);
+    assert.ok(!behindMsg.includes('如需升级锁定版本'), '外部落后时不应展示可能引导降级的升级步骤');
+
+    const divergedMsg = describeUpstreamSync(repoDir, sideCommit, newerCommit);
+    assert.match(divergedMsg, /\[提示\]/);
+    assert.match(divergedMsg, /已分叉/);
+    assert.match(divergedMsg, /人工核对/);
+    assert.match(divergedMsg, /如需升级锁定版本/);
+
+    // 浅克隆缺少锁定提交历史时，归入「已分叉或缺少锁定提交历史」降级提示
+    execFileSync('git', ['clone', '--depth', '1', `file://${repoDir}`, shallowDir], { env: cleanEnv, stdio: 'ignore' });
+    const shallowMsg = describeUpstreamSync(shallowDir, newerCommit, baseCommit);
+    assert.match(shallowMsg, /\[提示\]/);
+    assert.match(shallowMsg, /已分叉或缺少锁定提交历史/);
+    assert.match(shallowMsg, /如需升级锁定版本/);
+
+    // 裸仓库（bare）应正常被探测
+    execFileSync('git', ['clone', '--bare', repoDir, bareDir], { env: cleanEnv, stdio: 'ignore' });
+    const bareResults = checkDiscussionLockSync({ candidateDirs: [bareDir] });
+    const bareNotice = bareResults.find((item) => item.includes('[提示]'));
+    assert.ok(bareNotice, '裸仓库应触发非阻断提示而不是被跳过');
+    assert.ok(bareNotice.includes(newerCommit.slice(0, 7)), '裸仓库提示应包含其 main 短提交号');
+
+    // 仅含 master 分支时应正常回退探测
+    execFileSync('git', ['init', '-b', 'master'], { cwd: masterDir, env: cleanEnv, stdio: 'ignore' });
+    const masterCommit = gitCommit('master-head', masterDir);
+    const masterResults = checkDiscussionLockSync({ candidateDirs: [masterDir] });
+    const masterNotice = masterResults.find((item) => item.includes('[提示]'));
+    assert.ok(masterNotice, '仅含 master 分支时应触发非阻断提示');
+    assert.ok(masterNotice.includes(masterCommit.slice(0, 7)), 'master 回退提示应包含 master 短提交号');
+
+    // 位于父 Git 仓库内但无 .git 的导出副本，不应向上回溯误读父仓库提交；本仓 ROOT 也不得被误认为外部讨论组
+    mkdirSync(nestedExportDir);
+    writeFileSync(join(nestedExportDir, 'CLAUDE.md'), '# exported copy\n', 'utf8');
+    const nestedResults = checkDiscussionLockSync({ candidateDirs: [nestedExportDir] });
+    assert.ok(nestedResults.some((item) => item.includes('未探测到本地外部讨论组主干目录')));
+    assert.ok(!nestedResults.some((item) => item.includes(newerCommit.slice(0, 7))), '无 .git 子目录不得误读父仓库提交');
+
+    const selfResults = checkDiscussionLockSync({ candidateDirs: [ROOT] });
+    assert.ok(selfResults.some((item) => item.includes('未探测到本地外部讨论组主干目录')), '本仓自身不应被误判为外部讨论组仓库');
+
+    // 页脚汇总文案：0 条提示不带计数，N 条提示精确标注（含 N 条提示）
+    const cleanSummary = buildCheckSummary({
+      lockResults: ['锁定通过'],
+      versionResults: ['版本通过'],
+      docResults: ['文档通过'],
+    });
+    assert.match(cleanSummary, /^==================== 全部自检项目均已通过 ====================$/m);
+    assert.ok(!cleanSummary.includes('（含 '), '无提示时不应输出提示计数');
+
+    const noticedSummary = buildCheckSummary({
+      lockResults: ['[提示] 外部领先'],
+      versionResults: ['版本通过'],
+      docResults: ['[提示] 手动放行文档检查'],
+    });
+    assert.match(noticedSummary, /  ⚠ \[提示\] 外部领先/);
+    assert.match(noticedSummary, /^==================== 全部自检项目均已通过（含 2 条提示） ====================$/m);
+
+    // CLI 端到端验证（不假设工作区额外提示条数为 0）
+    const cliOutput = execFileSync(process.execPath, [join(ROOT, 'scripts/check-pre-merge.mjs'), '--strict'], {
       cwd: ROOT,
-      env: { ...cleanEnv, DISCUSSION_GROUP_DIR: tmpDir },
+      env: { ...cleanEnv, DISCUSSION_GROUP_DIR: repoDir },
       encoding: 'utf8',
     });
-    assert.match(cliOutput, /\[提示\]/);
-    assert.ok(cliOutput.includes(mockHead.slice(0, 7)), 'CLI 输出应包含外部讨论组主干短提交号');
-    assert.match(cliOutput, /全部自检项目均已通过/);
+    assert.match(cliOutput, /⚠ \[提示\]/);
+    assert.ok(cliOutput.includes(newerCommit.slice(0, 7)), 'CLI 输出应包含外部讨论组主干短提交号');
+    assert.ok(cliOutput.includes(pinnedCommit.slice(0, 7)), 'CLI 输出应包含当前锁定短提交号');
+    assert.match(cliOutput, /全部自检项目均已通过（含 \d+ 条提示）/);
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 

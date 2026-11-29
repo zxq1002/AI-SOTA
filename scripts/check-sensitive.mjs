@@ -14,13 +14,14 @@ const mode = process.argv.includes('--all') ? 'all' : 'staged';
 const git = (...args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 
 // 1. 不允许入库的路径与类型
-const FORBIDDEN = [
+export const FORBIDDEN = [
   [/^(data|backups|reports)\//, '数据、备份或报告目录'],
   [/\.(db|db-wal|db-shm|sqlite3?)$/i, '数据库文件'],
   [/(^|\/)\.env(\..+)?$/, '环境变量文件'],
   [/(^|\/)(deploy\.env|\.deploy\.env)$/, '部署配置'],
   [/(^|\/)site\.local\.json$/, '本地配置（敏感关键词）'],
   [/(^|\/)\.sensitive-words$/, '本地敏感词表'],
+  [/(^|\/)\.api-key\..+$/, '本地 API 密钥文件'],
   [/\.(pem|key|p12|pfx)$/i, '私钥或证书'],
   [/(^|\/)id_(rsa|ed25519)/, 'SSH 私钥'],
   [/\.(html?|pdf|docx?|pptx|xlsx)$/i, '报告类文件'],

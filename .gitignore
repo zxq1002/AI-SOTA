@@ -43,6 +43,7 @@ deploy/deploy.env
 site.local.json
 deploy/site.local.json
 .sensitive-words
+.api-key.*
 *.pem
 *.key
 *.p12
