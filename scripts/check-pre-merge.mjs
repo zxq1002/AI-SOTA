@@ -148,7 +148,7 @@ const DOC_PROJECT_VERSION_RE = /(?:适用项目版本|站点版本|版本)\s*\**
 export function parseDocProjectVersionHeader(text) {
   for (const line of String(text || '').split('\n').slice(0, 24)) {
     if (!/^\s*>/.test(line)) continue;
-    if (/文档版本|手册版本/.test(line)) continue;
+    if (/文档版本|手册版本/.test(line) && !/适用项目版本|站点版本/.test(line)) continue;
     const match = line.match(DOC_PROJECT_VERSION_RE);
     if (match) return { version: match[1], date: match[2], line: line.trim() };
   }
@@ -160,13 +160,14 @@ export function parseDocProjectVersionHeader(text) {
  * 未修改文档不要求跟随站点版本升级；文档自身的「文档版本/手册版本」可独立维护。
  */
 export function assertDocProjectVersion(file, currentText, projectVersion) {
+  const expected = String(projectVersion || '').replace(/^v/, '');
+  const sampleVersion = expected ? `v${expected}` : 'vX.Y.Z';
   const current = parseDocProjectVersionHeader(currentText);
   if (!current) {
     throw new Error(
-      `${file} 头部未声明项目版本与更新日期（示例：> 版本 v1.45.1 · 更新日期 YYYY-MM-DD）`
+      `${file} 头部未声明项目版本与更新日期（示例：> 版本 ${sampleVersion} · 更新日期 YYYY-MM-DD）`
     );
   }
-  const expected = String(projectVersion || '').replace(/^v/, '');
   const actual = current.version.replace(/^v/, '');
   if (expected && actual !== expected) {
     throw new Error(
@@ -334,7 +335,7 @@ export function checkSemverAndExecutors() {
   }
   results.push(`CHANGELOG 全部 ${historyEntries.length} 个历史版本演进 100% 满足 x.y.z 升位规则`);
 
-  // 2.3 README.md 与站点版本一致；docs/*.md 使用独立文档版本
+  // 2.3 README.md 与站点版本一致；docs/*.md 使用项目版本基线
   const readme = read('README.md');
   if (!new RegExp(`^\\| 版本 \\| ${v} \\|$`, 'm').test(readme)) {
     throw new Error(`README.md 首页表格未声明版本 ${v}`);
@@ -352,7 +353,7 @@ export function checkSemverAndExecutors() {
     for (const f of docFiles) {
       const header = parseDocProjectVersionHeader(read(`docs/${f}`));
       if (!header) {
-        throw new Error(`docs/${f} 头部未声明项目版本与更新日期（示例：> 版本 v1.45.1 · 更新日期 YYYY-MM-DD）`);
+        throw new Error(`docs/${f} 头部未声明项目版本与更新日期（示例：> 版本 ${v} · 更新日期 YYYY-MM-DD）`);
       }
     }
     results.push(`已核验 docs/ 下全部 ${docFiles.length} 篇文档的项目版本头格式`);

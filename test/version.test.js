@@ -181,6 +181,11 @@ test('自检 2 细则：解析项目版本基线，忽略文档自身修订号',
     '> 版本 v1.45.1 · 更新日期 2026-11-29 · 状态：v2.2\n\n> **文档版本**：v1.2.4 · **更新日期**：2026-11-05'
   );
   assert.equal(withDocVersion.version, 'v1.45.1', '应读取项目版本，而不是文档自身修订号');
+  assert.equal(
+    parseDocProjectVersionHeader('> **适用项目版本**：v1.45.1 · 更新日期 2026-11-29 · **手册版本**：v1.2.2').version,
+    'v1.45.1',
+    '同一行混写手册版本时仍应读取项目版本'
+  );
   assert.equal(parseDocProjectVersionHeader('> **文档版本**：v1.2.4 · **更新日期**：2026-11-05'), null);
   assert.equal(parseDocProjectVersionHeader('普通正文，无版本头'), null);
 });
@@ -193,8 +198,8 @@ test('自检 2 细则：文档内容修改要求项目版本基线等于当前�
     /项目版本应为 v1\.45\.1/
   );
   assert.throws(
-    () => assertDocProjectVersion('docs/example.md', '正文没有版本头\n', '1.45.1'),
-    /头部未声明项目版本/
+    () => assertDocProjectVersion('docs/example.md', '正文没有版本头\n', '1.46.0'),
+    /头部未声明项目版本.*v1\.46\.0/
   );
   const withDocVersion = '> 版本 v1.45.1 · 更新日期 2026-11-29\n\n> **文档版本**：v2.4 · **更新日期**：2026-11-29\n';
   assert.equal(assertDocProjectVersion('docs/example.md', withDocVersion, '1.45.1').version, 'v1.45.1');
