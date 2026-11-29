@@ -4,8 +4,9 @@
  *
  * 每次合并前必须执行以下三大自检：
  * 1. 本仓讨论组锁定文件与契约样本一致性检查（探测到外部讨论组有新提交时仅做校验提示，不阻断）；
- * 2. 本项目及文档版本号、执行器版本号在涉及改动时需要同步更新，x.y.z 三位版本规则为：
+ * 2. 本项目、README 与执行器版本号在涉及改动时需要同步更新，x.y.z 三位版本规则为：
  *    x 代表重大架构变动，y 代表功能性升级，z 代表缺陷修复或文档界面等微小改动；
+ *    docs/ 文档未修改时保留原项目版本基线；内容修改时更新为当前项目版本，不要求未变更文档跟随站点版本升级；
  * 3. 代码改动需要检查文档是否需要同步更新，避免文档内容陈旧。
  *
  * 用法：
@@ -137,6 +138,44 @@ export function assertValidBump(prev, next, context = '') {
   return isMajor ? 'major' : isMinor ? 'minor' : 'patch';
 }
 
+const DOC_PROJECT_VERSION_RE = /(?:适用项目版本|站点版本|版本)\s*\**\s*[:：]?\s*\**\s*(v?\d+\.\d+\.\d+)[^\n]*?更新日期\s*\**\s*[:：]?\s*\**\s*(\d{4}-\d{2}-\d{2})/;
+
+/**
+ * 解析 docs/*.md 头部的项目版本基线。
+ * 兼容「> 版本 vX.Y.Z · 更新日期 …」「> 适用项目版本 …」「> **适用代码基线**：站点版本 …」。
+ * 「文档版本」「手册版本」是文档自身的修订号，不作为项目版本基线。
+ */
+export function parseDocProjectVersionHeader(text) {
+  for (const line of String(text || '').split('\n').slice(0, 24)) {
+    if (!/^\s*>/.test(line)) continue;
+    if (/文档版本|手册版本/.test(line)) continue;
+    const match = line.match(DOC_PROJECT_VERSION_RE);
+    if (match) return { version: match[1], date: match[2], line: line.trim() };
+  }
+  return null;
+}
+
+/**
+ * 文档内容发生修改时，要求文档头部的项目版本基线等于当前项目版本。
+ * 未修改文档不要求跟随站点版本升级；文档自身的「文档版本/手册版本」可独立维护。
+ */
+export function assertDocProjectVersion(file, currentText, projectVersion) {
+  const current = parseDocProjectVersionHeader(currentText);
+  if (!current) {
+    throw new Error(
+      `${file} 头部未声明项目版本与更新日期（示例：> 版本 v1.45.1 · 更新日期 YYYY-MM-DD）`
+    );
+  }
+  const expected = String(projectVersion || '').replace(/^v/, '');
+  const actual = current.version.replace(/^v/, '');
+  if (expected && actual !== expected) {
+    throw new Error(
+      `${file} 内容已修改，文档头部的项目版本应为 v${expected}（当前为 ${current.version}），请更新项目版本与更新日期`
+    );
+  }
+  return current;
+}
+
 const UPGRADE_STEPS =
   `    如需升级锁定版本，可按以下步骤同步：\n` +
   `      1. 更新 discuss/discussion-group.lock 中的 DISCUSSION_COMMIT 与 DISCUSSION_VERIFIED_AT\n` +
@@ -250,7 +289,8 @@ export function checkDiscussionLockSync({ candidateDirs } = {}) {
 }
 
 /**
- * 检查点 2：本项目及文档版本号、执行器版本号在涉及改动时同步更新，严格遵循 x.y.z 三位版本规则
+ * 检查点 2：本项目、README 与执行器版本号在涉及改动时同步更新，严格遵循 x.y.z 三位版本规则；
+ * docs/ 文档未变更时保留原项目版本；内容变更时项目版本基线必须等于当前项目版本。
  */
 export function checkSemverAndExecutors() {
   const results = [];
@@ -294,7 +334,7 @@ export function checkSemverAndExecutors() {
   }
   results.push(`CHANGELOG 全部 ${historyEntries.length} 个历史版本演进 100% 满足 x.y.z 升位规则`);
 
-  // 2.3 README.md 与 docs/*.md 版本与日期全源一致性
+  // 2.3 README.md 与站点版本一致；docs/*.md 使用独立文档版本
   const readme = read('README.md');
   if (!new RegExp(`^\\| 版本 \\| ${v} \\|$`, 'm').test(readme)) {
     throw new Error(`README.md 首页表格未声明版本 ${v}`);
@@ -310,12 +350,12 @@ export function checkSemverAndExecutors() {
   if (existsSync(docsDir)) {
     const docFiles = readdirSync(docsDir).filter((f) => f.endsWith('.md'));
     for (const f of docFiles) {
-      const content = read(`docs/${f}`);
-      if (!new RegExp(`版本 ${v} · 更新日期 ${latestDate} ·`).test(content)) {
-        throw new Error(`docs/${f} 头部未声明「版本 ${v} · 更新日期 ${latestDate} ·」`);
+      const header = parseDocProjectVersionHeader(read(`docs/${f}`));
+      if (!header) {
+        throw new Error(`docs/${f} 头部未声明项目版本与更新日期（示例：> 版本 v1.45.1 · 更新日期 YYYY-MM-DD）`);
       }
     }
-    results.push(`已核验 README.md 与 docs/ 下全部 ${docFiles.length} 篇文档版本与日期同步`);
+    results.push(`已核验 docs/ 下全部 ${docFiles.length} 篇文档的项目版本头格式`);
   }
 
   // 2.4 执行器（discuss/worker.py）版本校验与 CHANGELOG 联动
@@ -406,6 +446,18 @@ export function checkDocsFreshnessAndPlaceholders({ strictDiff = false } = {}) {
   const codeChanges = [...allChangedFiles].filter(isCoreCode);
   const docChanges = [...allChangedFiles].filter(isDocFile);
 
+  // 3.2.1 docs/*.md 内容修改时，项目版本基线必须等于当前项目版本；未修改文档保留原基线
+  const changedDocFiles = [...allChangedFiles].filter(
+    (f) => /^docs\/[^/]+\.md$/.test(f) && existsSync(join(ROOT, f))
+  );
+  if (changedDocFiles.length) {
+    const projectVersion = JSON.parse(read('package.json')).version;
+    for (const f of changedDocFiles) {
+      assertDocProjectVersion(f, read(f), projectVersion);
+    }
+    results.push(`已核验 ${changedDocFiles.length} 篇变更文档的项目版本基线为 v${projectVersion}`);
+  }
+
   if (codeChanges.length > 0) {
     if (docChanges.length === 0) {
       const skipDoc = process.env.SKIP_DOC_CHECK === '1';
@@ -444,7 +496,7 @@ export function buildCheckSummary({ lockResults = [], versionResults = [], docRe
   lockResults.forEach((r) => summary.push(formatResultLine(r)));
 
   // 2. 版本规范与执行器检查
-  summary.push('\n[检查项 2/3] x.y.z 三位版本规范、全源一致性与执行器版本检查');
+  summary.push('\n[检查项 2/3] x.y.z 项目版本规范、docs 项目版本头与执行器版本检查');
   versionResults.forEach((r) => summary.push(formatResultLine(r)));
 
   // 3. 文档防陈旧与代码改动联动检查

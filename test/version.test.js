@@ -1,7 +1,7 @@
-// 版本号与更新日期一致：package.json、README、docs/ 各文档与 CHANGELOG 最新条目
+// 版本号与更新日期：package.json、README 与 CHANGELOG 站点版本一致；docs/ 未修改保留项目版本基线，内容修改时更新为当前项目版本
 // 包含合并前三大自检：
 // 1. 本仓讨论组锁定文件与契约样本一致性检查（外部讨论组主干领先或不同时仅提示、不阻断）；
-// 2. 本项目及文档版本号、执行器版本号在涉及改动时同步更新，遵循 x.y.z 三位版本规则；
+// 2. 本项目/README/执行器版本号同步更新；docs/ 文档未修改保留原项目版本，内容修改时对齐当前项目版本；
 // 3. 代码改动需要检查文档是否需要同步更新，避免文档内容陈旧。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,6 +15,8 @@ import { defaultsV2 } from '../src/services/discussion-models.js';
 import {
   parseSemver,
   assertValidBump,
+  parseDocProjectVersionHeader,
+  assertDocProjectVersion,
   describeUpstreamSync,
   buildCheckSummary,
   checkDiscussionLockSync,
@@ -163,9 +165,39 @@ test('自检 1 细则：外部讨论组区分同步/领先/落后/分叉，兼�
   }
 });
 
-test('自检 2：本项目及文档版本号、执行器版本号符合 x.y.z 三位版本规则并全源同步', () => {
+test('自检 2：项目/README/执行器版本同步，docs 使用项目版本基线', () => {
   const results = checkSemverAndExecutors();
   assert.ok(results.length >= 3, '版本规范与一致性自检必须输出完整结果');
+  assert.ok(results.some((item) => /docs\/ 下全部 \d+ 篇文档的项目版本头格式/.test(item)));
+});
+
+test('自检 2 细则：解析项目版本基线，忽略文档自身修订号', () => {
+  assert.deepEqual(parseDocProjectVersionHeader('> 版本 v1.45.1 · 更新日期 2026-11-29 · 返回 README'), {
+    version: 'v1.45.1', date: '2026-11-29', line: '> 版本 v1.45.1 · 更新日期 2026-11-29 · 返回 README',
+  });
+  assert.equal(parseDocProjectVersionHeader('> 适用项目版本 v1.45.1 · 更新日期 2026-11-29 · 见工作流').version, 'v1.45.1');
+  assert.equal(parseDocProjectVersionHeader('> **适用代码基线**：站点版本 v1.45.1 · 更新日期 2026-11-29').version, 'v1.45.1');
+  const withDocVersion = parseDocProjectVersionHeader(
+    '> 版本 v1.45.1 · 更新日期 2026-11-29 · 状态：v2.2\n\n> **文档版本**：v1.2.4 · **更新日期**：2026-11-05'
+  );
+  assert.equal(withDocVersion.version, 'v1.45.1', '应读取项目版本，而不是文档自身修订号');
+  assert.equal(parseDocProjectVersionHeader('> **文档版本**：v1.2.4 · **更新日期**：2026-11-05'), null);
+  assert.equal(parseDocProjectVersionHeader('普通正文，无版本头'), null);
+});
+
+test('自检 2 细则：文档内容修改要求项目版本基线等于当前项目版本', () => {
+  const current = '> 版本 v1.45.1 · 更新日期 2026-11-29\n\n正文\n';
+  assert.equal(assertDocProjectVersion('docs/example.md', current, '1.45.1').version, 'v1.45.1');
+  assert.throws(
+    () => assertDocProjectVersion('docs/example.md', current.replace('v1.45.1', 'v1.45.0'), '1.45.1'),
+    /项目版本应为 v1\.45\.1/
+  );
+  assert.throws(
+    () => assertDocProjectVersion('docs/example.md', '正文没有版本头\n', '1.45.1'),
+    /头部未声明项目版本/
+  );
+  const withDocVersion = '> 版本 v1.45.1 · 更新日期 2026-11-29\n\n> **文档版本**：v2.4 · **更新日期**：2026-11-29\n';
+  assert.equal(assertDocProjectVersion('docs/example.md', withDocVersion, '1.45.1').version, 'v1.45.1');
 });
 
 test('自检 2 细则：x.y.z 升位规则算法单元测试（正例与反例）', () => {
