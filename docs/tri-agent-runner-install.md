@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
 > 适用项目版本 v1.45.0 · 更新日期 2026-11-26 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.0.0 · 修订日期 2026-11-29
+> 手册版本 v1.1.0 · 修订日期 2026-11-29
 
 ## 1. 准备主机和仓库
 
@@ -32,7 +32,36 @@ sudo ai-sota-runner start
 
 预检使用仓库原有的 `run-agent.sh`，保留角色权限和沙箱。OpenCode 关闭共享后台，确保模型 CLI 和它启动的服务计入同一限额。Antigravity 使用专用 D-Bus 与密钥环，密钥环解锁材料由 root 写入，仅 root 和 Runner 专用组可读。重启时用同一材料解锁，保留原登录态，订阅续登按各家要求处理。 [OpenCode 独立进程](https://opencode.ai/docs/cli/#background-service) · [systemd 服务隔离](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
 
-## 3. 资源档位与生产同机
+## 3. 配置与调整默认模型
+
+首次安装可同时指定三家模型。把示例中的 `CODEX_MODEL_ID` 和 `ANTIGRAVITY_MODEL_ID` 换成对应订阅下 CLI 实际可用的模型 ID。
+
+```bash
+sudo bash scripts/ci/install-runner.sh install --repo OWNER/PRIVATE_REPO \
+  --codex-model CODEX_MODEL_ID \
+  --antigravity-model ANTIGRAVITY_MODEL_ID \
+  --opencode-model opencode-go/deepseek-v4.1-flash
+```
+
+| 参数 | 首次安装省略或传 `default` 的效果 |
+| --- | --- |
+| `--codex-model` | 使用专用用户的 Codex CLI 默认模型 |
+| `--antigravity-model` | 使用专用用户的 Antigravity CLI 默认模型 |
+| `--opencode-model` | 使用 `opencode-go/deepseek-v4.1-flash`。自选模型须填写完整的 `opencode-go/…` ID |
+
+安装后运行 `sudo ai-sota-runner models` 查看三家模型。等 GitHub 上的任务结束后，停止 Runner，再用同一命令修改指定模型。未传的选项保留原值，`default` 可单独恢复某家默认值。无需重新注册或登录已有订阅。
+
+```bash
+sudo ai-sota-runner stop
+sudo ai-sota-runner models --codex-model default --opencode-model opencode-go/glm-5.3
+sudo ai-sota-runner start
+```
+
+systemd 从 root 管理的 `/etc/ai-sota-runner/models.env` 给预检和 Runner 服务传入同一组模型，Actions 的 Builder 和 Reviewer 继承 Runner 的设置。需要固定模型时，请填写明确的模型 ID。`start` 会用保存的设置重跑短调用，验证账号和模型实际可用后才启动 Runner。若预检失败，可以用 `models` 改回可用模型，再运行 `start`。 [systemd 环境文件](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#EnvironmentFile=)
+
+从旧安装器升级时，先停 Runner，再用原仓库重跑 `install`。旧安装器保存的 Go 模型会自动沿用。若曾用 `systemctl edit` 手工设置 Codex 或 Antigravity 模型，升级时用对应参数迁入，并移除旧的模型覆盖项，保留其他服务配置。模型统一用 `models` 维护。
+
+## 4. 资源档位与生产同机
 
 | 本机配置 | 自动 CPU 上限 | 自动内存限额 | Swap |
 | --- | --- | --- | --- |
@@ -50,11 +79,11 @@ sudo bash scripts/ci/install-runner.sh install \
 ```
 
 - `--swap-gib 0` 不创建文件或改动 `fstab`，Runner 不会使用系统现有 Swap。设置正数时，有足够活动 Swap 就复用，否则在 ext4/XFS 根分区创建并登记脚本自己的文件。已有脚本 Swap 文件大小不同会退出，先停 Runner、检查主机内存是否足以承受 `swapoff`，再由管理员处理本文件及对应的 `fstab` 条目。
-- 重装同一仓库可更新资源参数或 Go 模型，既有注册和订阅登录保留。先确认目标 Runner 空闲并执行 `sudo ai-sota-runner stop`，在 checkout 用相同仓库和名称重跑安装，再执行 `start`。未传的参数沿用已保存值。
+- 重装同一仓库可更新资源参数，既有注册和订阅登录保留。先确认目标 Runner 空闲并执行 `sudo ai-sota-runner stop`，在 checkout 用相同仓库和名称重跑安装，再执行 `start`。未传的参数沿用已保存值。只改模型时使用 `models`。
 - 共用生产主机时只运行自己控制的可信私有仓库、工作流及分支。Runner 和生产服务使用不同 UID，不给 Runner 加 Docker、sudo 或生产服务组。服务在 systemd 私有文件系统视图中，只显式放开 Runner 家目录写入，屏蔽其他家目录、常见生产目录、讨论组环境文件和容器管理套接字。文件系统保护不隔离本机网络服务，生产 API 仍需独立鉴权。 [GitHub 自托管 Runner 信任边界](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [systemd 文件系统保护](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
 - 同机启用前按本机实际路径核对生产数据、备份和凭据不可被 Runner 账号访问。用 `sudo systemctl edit ai-sota-runner.service` 增加实际需要屏蔽的 `InaccessiblePaths=`，保留原有限额。登录和注册 CLI 本身以独立 UID 运行，仍要检查生产文件的操作系统权限。脚本遇到已有同名但未由它创建的用户或服务会退出，ora2 的手工环境继续保留。可在新主机（或经计划注销并迁移旧 Runner 后）使用脚本。
 
-## 4. 验收与运维
+## 5. 验收与运维
 
 ```bash
 sudo ai-sota-runner status
@@ -82,4 +111,5 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.1.0 | 2026-11-29 | 安装和运维统一管理三家默认模型，预检与 Actions 读取同一份配置。 |
 | v1.0.0 | 2026-11-29 | 整理安装、交互授权和隔离验收流程，补充小主机与生产同机的资源设置。 |

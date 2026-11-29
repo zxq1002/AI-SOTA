@@ -51,6 +51,32 @@ test('run-agent.sh：macOS Bash 3.2 UTF-8 成功日志不因全角括号触发 u
   }
 });
 
+test('run-agent.sh：三家模型设置同时用于 Builder 和 Reviewer', (t) => {
+  const body = `
+printf '%s\\n' "$@" > "$PWD/captured-args.txt"
+if [ "\${0##*/}" = codex ]; then
+  while [ "$1" != -o ]; do shift; done
+  printf 'ready\\n' > "$2"
+else
+  printf 'ready\\n'
+fi`;
+  for (const [agent, bin, option, variable, model] of [
+    ['codex', 'codex', '-m', 'TRI_AGENT_CODEX_MODEL', 'codex-test'],
+    ['antigravity', 'agy', '--model', 'TRI_AGENT_AGY_MODEL', 'agy-test'],
+    ['opencode', 'opencode', '--model', 'TRI_AGENT_OPENCODE_MODEL', 'opencode-go/test'],
+  ]) {
+    const fixture = setupAgent(body, bin);
+    t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+    for (const role of ['builder', 'reviewer']) {
+      const result = run(fixture, { [variable]: model }, { agent, role });
+      assert.equal(result.status, 0, result.stderr);
+      const args = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8').split('\n');
+      assert.ok(args.includes(option), `${agent}/${role} 未收到模型参数`);
+      assert.equal(args[args.indexOf(option) + 1], model, `${agent}/${role}`);
+    }
+  }
+});
+
 test('run-agent.sh：stdout 中的登录失效输出归类为退出码 10', () => {
   const fixture = setupAgent("printf 'not logged in\\n'; exit 1");
   try {

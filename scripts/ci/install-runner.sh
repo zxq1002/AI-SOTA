@@ -7,6 +7,8 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 account=ai-sota-runner
 runner_home=/home/$account
 settings=/etc/ai-sota-runner
+models_file="$settings/models.env"
+default_opencode_model=opencode-go/deepseek-v4.1-flash
 libexec=/usr/local/libexec/ai-sota-runner
 control=/usr/local/sbin/ai-sota-runner
 service=ai-sota-runner.service
@@ -25,13 +27,20 @@ usage() {
 用法
   sudo bash scripts/ci/install-runner.sh install --repo OWNER/REPO [--name NAME]
       [--cpu-percent N] [--memory-high-mib N] [--memory-max-mib N]
-      [--swap-gib N] [--opencode-model opencode-go/MODEL] [--token-stdin]
+      [--swap-gib N] [--token-stdin] [模型选项]
   sudo ai-sota-runner login codex|antigravity|opencode
+  sudo ai-sota-runner models [模型选项]
   sudo ai-sota-runner verify|start|status|stop
+
+模型选项（default 恢复安装默认值）
+  --codex-model MODEL|default
+  --antigravity-model MODEL|default
+  --opencode-model opencode-go/MODEL|default
 
 install 安装工具、服务并注册 Runner。首次注册默认从终端读取短效令牌。
 start 在冷安装和三家短调用均通过后，启动 Runner 并设为开机启动。
 stop 停止 Runner 并撤销开机启动，请在无任务时执行。
+models 无参数时显示模型；带参数时只修改指定模型，须先停止 Runner。
 资源默认按本机配置生成，--swap-gib 0 禁用 Runner Swap，保留系统现有 Swap。
 HELP
 }
@@ -167,9 +176,66 @@ esac
 
 read_setting() { cat "$settings/$1"; }
 
+lock_runner() {
+  exec 9>/run/lock/ai-sota-runner-install.lock
+  flock -n 9 || die "正在安装、调整模型或运行预检，请稍后重试"
+}
+
 idle_service() {
   if systemctl is-active --quiet "$service"; then
     die "Runner 服务仍在运行，请确认 GitHub 上无作业后执行 ai-sota-runner stop"
+  fi
+}
+
+validate_models() {
+  local id_pattern='^[A-Za-z0-9][A-Za-z0-9._:/-]*$'
+  [[ -z "$codex_model" || "$codex_model" =~ $id_pattern ]] || die "Codex 模型 ID 无效"
+  [[ -z "$antigravity_model" || "$antigravity_model" =~ $id_pattern ]] || die "Antigravity 模型 ID 无效"
+  [[ "$opencode_model" =~ ^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "仅支持 opencode-go/ 模型"
+}
+
+read_models() {
+  local codex_line agy_line opencode_line extra
+  [[ -f "$models_file" ]] || die "缺少模型配置，请用原仓库重新运行 install"
+  {
+    IFS= read -r codex_line && [[ "$codex_line" = TRI_AGENT_CODEX_MODEL=* ]] &&
+      IFS= read -r agy_line && [[ "$agy_line" = TRI_AGENT_AGY_MODEL=* ]] &&
+      IFS= read -r opencode_line && [[ "$opencode_line" = TRI_AGENT_OPENCODE_MODEL=* ]] &&
+      ! IFS= read -r extra && [[ -z "$extra" ]]
+  } < "$models_file" || die "模型配置格式错误：$models_file"
+  codex_model="${codex_line#*=}"
+  antigravity_model="${agy_line#*=}"
+  opencode_model="${opencode_line#*=}"
+  validate_models
+}
+
+apply_model_options() {
+  local option value
+  while (($#)); do
+    option="$1"
+    shift
+    [[ -n "${1:-}" ]] || die "$option 缺少模型 ID，请用 default 恢复默认值"
+    value="$1"
+    shift
+    [[ "$value" != default ]] || value=
+    case "$option" in
+      --codex-model) codex_model="$value" ;;
+      --antigravity-model) antigravity_model="$value" ;;
+      --opencode-model) opencode_model="${value:-$default_opencode_model}" ;;
+      *) die "未知模型选项 $option" ;;
+    esac
+  done
+  validate_models
+}
+
+write_models() {
+  local temp
+  temp="$(mktemp "$settings/.models.XXXXXX")"
+  if ! printf 'TRI_AGENT_CODEX_MODEL=%s\nTRI_AGENT_AGY_MODEL=%s\nTRI_AGENT_OPENCODE_MODEL=%s\n' \
+    "$codex_model" "$antigravity_model" "$opencode_model" > "$temp" ||
+    ! mv -f -- "$temp" "$models_file"; then
+    rm -f -- "$temp"
+    die "无法保存模型配置"
   fi
 }
 
@@ -187,7 +253,7 @@ run_limited() {
   shift
   systemd-run --collect --wait --pipe --unit="$unit" --uid="$account" --gid="$account" \
     --working-directory="$runner_home" --setenv="HOME=$runner_home" \
-    --setenv="TRI_AGENT_OPENCODE_MODEL=$model" \
+    -p "EnvironmentFile=$models_file" \
     --setenv="DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" --setenv="XDG_RUNTIME_DIR=$runtime" \
     -p "CPUQuota=$cpu%" -p "MemoryHigh=${memory_high}M" -p "MemoryMax=${memory_max}M" \
     -p "MemorySwapMax=${runner_swap}M" -p CPUWeight=10 -p TasksMax=192 \
@@ -270,7 +336,7 @@ Environment=HOME=$runner_home
 Environment=PATH=$tool_path
 Environment=XDG_RUNTIME_DIR=$runtime
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus
-Environment=TRI_AGENT_OPENCODE_MODEL=$model
+EnvironmentFile=$models_file
 ExecStartPre=$control _wait-keyring
 ExecStart=$runner_home/actions-runner/run.sh
 Restart=on-failure
@@ -300,14 +366,16 @@ UNIT
 }
 
 install_runner() {
-  local repo= name= model= cpu= memory_high= memory_max= swap_gib= token_stdin=false
+  local repo= name= cpu= memory_high= memory_max= swap_gib= token_stdin=false
+  local codex_model= antigravity_model= opencode_model="$default_opencode_model"
+  local model_options=()
   local option ram_mib cpus arch token config_url source_dir icu value
   while (($#)); do
     option="$1"
     shift
     case "$option" in
       --token-stdin) token_stdin=true ;;
-      --repo|--name|--cpu-percent|--memory-high-mib|--memory-max-mib|--swap-gib|--opencode-model)
+      --repo|--name|--cpu-percent|--memory-high-mib|--memory-max-mib|--swap-gib|--codex-model|--antigravity-model|--opencode-model)
         (($#)) || die "$option 缺少值"
         case "$option" in
           --repo) repo="$1" ;;
@@ -316,7 +384,7 @@ install_runner() {
           --memory-high-mib) memory_high="$1" ;;
           --memory-max-mib) memory_max="$1" ;;
           --swap-gib) swap_gib="$1" ;;
-          --opencode-model) model="$1" ;;
+          --codex-model|--antigravity-model|--opencode-model) model_options+=("$option" "$1") ;;
         esac
         shift ;;
       *) die "未知选项 $option" ;;
@@ -329,14 +397,17 @@ install_runner() {
   source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   [[ -f "$source_dir/run-agent.sh" && -f "$source_dir/../../package-lock.json" && -f "$source_dir/../../package.json" ]] ||
     die "请从 AI-SOTA checkout 执行安装"
-  exec 9>/run/lock/ai-sota-runner-install.lock
-  flock -n 9 || die "已有安装任务"
+  lock_runner
   idle_service
   if [[ -f "$settings/repo" ]]; then
     [[ "$(read_setting repo)" == "$repo" ]] || die "已配置仓库不同，请先按手册注销原 Runner"
     name="${name:-$(read_setting name)}"
     [[ "$name" == "$(read_setting name)" ]] || die "已注册 Runner 名称不可通过重装修改"
-    model="${model:-$(read_setting model)}"
+    if [[ -f "$models_file" ]]; then
+      read_models
+    elif [[ -s "$settings/model" ]]; then
+      opencode_model="$(read_setting model)"
+    fi
     cpu="${cpu:-$(read_setting cpu)}"
     memory_high="${memory_high:-$(read_setting memory-high)}"
     memory_max="${memory_max:-$(read_setting memory-max)}"
@@ -345,9 +416,8 @@ install_runner() {
     die "已有同名用户或服务且不属于本脚本，请保留原环境并选择新主机"
   fi
   name="${name:-$(hostname -s)-ai-sota-agent}"
-  model="${model:-opencode-go/deepseek-v4.1-flash}"
   [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || die "Runner 名称无效，请使用 --name"
-  [[ "$model" =~ ^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "仅支持 opencode-go/ 模型"
+  apply_model_options ${model_options[@]+"${model_options[@]}"}
   for value in "$cpu" "$memory_max" "$memory_high" "$swap_gib"; do
     [[ -z "$value" || "$value" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "资源参数必须为非负整数"
   done
@@ -380,7 +450,7 @@ install_runner() {
   install -d -m 0700 "$settings"
   rm -f -- "$settings/ready"
   printf '%s\n' "$name" > "$settings/name"
-  printf '%s\n' "$model" > "$settings/model"
+  write_models
   printf '%s\n' "$cpu" > "$settings/cpu"
   printf '%s\n' "$memory_high" > "$settings/memory-high"
   printf '%s\n' "$memory_max" > "$settings/memory-max"
@@ -450,7 +520,11 @@ if [[ "$command_name" == install ]]; then
   exit
 fi
 [[ -s "$settings/repo" && -x "$control" ]] || die "请先执行 install"
-if [[ "$command_name" == login || "$command_name" == verify || "$command_name" == start ]]; then
+if [[ "$command_name" == verify || "$command_name" == start || "$command_name" == stop ||
+  ( "$command_name" == models && $# -gt 0 ) ]]; then
+  lock_runner
+fi
+if [[ "$command_name" == login || "$command_name" == verify || "$command_name" == start || "$command_name" == models ]]; then
   [[ -f "$settings/ready" ]] || die "安装尚未完成，请重新运行 install"
 fi
 case "$command_name" in
@@ -466,12 +540,23 @@ case "$command_name" in
       opencode) as_runner opencode auth login opencode-go ;;
       *) die "未知订阅 $1" ;;
     esac ;;
+  models)
+    if (($#)); then
+      idle_service
+      read_models
+      apply_model_options "$@"
+      write_models
+    else
+      read_models
+    fi
+    printf 'Codex: %s\nAntigravity: %s\nOpenCode: %s\n' \
+      "${codex_model:-CLI 默认}" "${antigravity_model:-CLI 默认}" "$opencode_model" ;;
   verify|start)
     [[ $# == 0 ]] || die "$command_name 不接受参数"
     idle_service
+    read_models
     check_runner_boundary
     systemctl start "$keyring"
-    model="$(read_setting model)"
     cpu="$(read_setting cpu)"
     memory_high="$(read_setting memory-high)"
     memory_max="$(read_setting memory-max)"
