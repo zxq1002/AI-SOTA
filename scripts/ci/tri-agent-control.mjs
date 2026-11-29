@@ -104,8 +104,21 @@ function countRevisions(messages) {
   return messages.filter((message) => /\n\n(?:[^\n]+\n)*Tri-Agent-Revision:[ \t]+[12]$/.test(message.trimEnd())).length;
 }
 
-async function countPullRevisions(api, prNumber) {
-  const commits = await api.listPullCommits(prNumber);
+async function countPullRevisions(api, pr, marker) {
+  const base = marker.revision_base_sha;
+  if (base) {
+    const head = pr.head.sha;
+    const cwd = WORKSPACE();
+    if (base === head) return 0;
+    const ancestor = runGit(['merge-base', base, head], { cwd, allowFailure: true });
+    if (ancestor !== base) {
+      throw new Error(`PR #${pr.number} 的当前提交无法追溯到初始 SHA ${base}，请检查分支历史后重试`);
+    }
+    const commits = runGit(['log', '--first-parent', '--ancestry-path', '--format=%B%x00', `${base}..${head}`], { cwd });
+    return countRevisions(commits.split('\0'));
+  }
+  // 已有 PR 没有创建时的 SHA，沿用原提交记录，避免升级时重置额度。
+  const commits = await api.listPullCommits(pr.number);
   const messages = new Map(commits.map(({ sha, commit }) => [sha, commit?.message || '']));
   return countRevisions([...messages.values()]);
 }
@@ -134,7 +147,7 @@ function findChangedPlanFile(files, issueNumber) {
   return matched.length === 1 ? matched[0] : null;
 }
 
-function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath, reviewMinRunId, reviewMinRunAttempt }) {
+function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath, revisionBaseSha }) {
   return {
     schema: 1,
     pr_number: prNumber,
@@ -143,8 +156,7 @@ function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath, re
     builder,
     branch,
     plan_path: planPath || null,
-    review_min_run_id: Number.isInteger(reviewMinRunId) ? reviewMinRunId : undefined,
-    review_min_run_attempt: Number.isInteger(reviewMinRunAttempt) ? reviewMinRunAttempt : undefined,
+    revision_base_sha: revisionBaseSha,
   };
 }
 
@@ -287,6 +299,7 @@ export async function prepare(args, options = {}) {
     if (!classification.managed) throw new Error('该 PR 不是三工具纳管 PR，拒绝 review_pr');
     if (classification.error) throw new Error(classification.error);
     if (!classification.builder) throw new Error('纳管标记缺少有效 Builder');
+    const revisionsUsed = await countPullRevisions(api, pr, classification.marker);
     const reviewers = legalReviewers(classification.builder);
     const fullReview = String(args['full-review'] || '') === 'true';
     const toRun = [];
@@ -466,7 +479,6 @@ export async function prepare(args, options = {}) {
       planPath = findChangedPlanFile(files, classification.issue_number);
     }
     const issue = classification.issue_number ? await api.getIssue(classification.issue_number) : null;
-    const revisionsUsed = await countPullRevisions(api, pr.number);
     Object.assign(context, {
       phase: classification.phase,
       builder: classification.builder,
@@ -542,7 +554,7 @@ export async function prepare(args, options = {}) {
         }
         builder = classification.builder;
         const reviewers = legalReviewers(builder);
-        const revisionsUsed = await countPullRevisions(api, existingPr.number);
+        const revisionsUsed = await countPullRevisions(api, existingPr, classification.marker);
         if (revisionsUsed >= config.max_auto_revisions) {
           throw new Error(`PR #${existingPr.number} 已无自动修订额度（${revisionsUsed}/${config.max_auto_revisions}），请维护者处理阻塞意见并运行 review_pr`);
         }
@@ -685,9 +697,7 @@ export async function publish(args, options = {}) {
   const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
   let pr = await api.findOpenPullByHead(branch);
   const revision = Boolean(args.revision || context.retry_sha);
-  let revisionsUsed = remoteHead
-    ? countRevisions(runGit(['log', '--format=%B%x00', `origin/${baseBranch}..${remoteHead}`], { cwd: WORKSPACE() }).split('\0'))
-    : 0;
+  let revisionsUsed = 0;
   if (revision) {
     const baseSha = args['base-sha'] || context.retry_sha;
     if (!baseSha || !pr || remoteHead !== baseSha || pr.head.sha !== baseSha) {
@@ -698,6 +708,7 @@ export async function publish(args, options = {}) {
         || classification.issue_number !== issueNumber || classification.builder !== builder) {
       throw new Error(`PR #${pr.number} 的纳管身份与修订请求不一致，已停止发布`);
     }
+    revisionsUsed = await countPullRevisions(api, pr, classification.marker);
     const maxRevisions = context.max_auto_revisions ?? 1;
     if (revisionsUsed >= maxRevisions) {
       throw new Error(`PR #${pr.number} 已无自动修订额度（${revisionsUsed}/${maxRevisions}），请维护者处理阻塞意见并运行 review_pr`);
@@ -759,7 +770,7 @@ export async function publish(args, options = {}) {
 
   const reviewers = legalReviewers(builder);
   if (pr) {
-    const classification = classifyManagement(pr);
+    let classification = classifyManagement(pr);
     const branchInfo = parsePipelineBranch(branch);
     const ownsBranch = Boolean(branchInfo && branchInfo.phase === phase && branchInfo.issue_number === issueNumber);
     if (!classification.managed || (classification.error && !ownsBranch)) {
@@ -801,6 +812,8 @@ export async function publish(args, options = {}) {
         }
         const latestClass = classifyManagement(latestPr);
         if (publishMetadataMatches(latestClass, desiredMeta)) {
+          pr = latestPr;
+          classification = latestClass;
           synced = true;
           break;
         }
@@ -812,13 +825,19 @@ export async function publish(args, options = {}) {
         throw new Error(`PR #${pr.number} 纳管标记未在门禁串行入口同步完成`);
       }
     }
+    if (!revision) {
+      if (pr.head.sha !== headSha) {
+        throw new Error(`PR #${pr.number} head 已变化，请对当前提交重新触发 review_pr`);
+      }
+      revisionsUsed = await countPullRevisions(api, pr, classification.marker);
+    }
   } else {
     pr = await api.createPull({
       title: `${phase === 'design' ? '[设计]' : '[开发]'} #${issueNumber} ${context.issue_title || ''}`.trim(),
       head: branch,
       base: baseBranch,
       body: prBody({
-        marker: markerFor({ prNumber: 0, issueNumber, phase, builder, branch, planPath }),
+        marker: markerFor({ prNumber: 0, issueNumber, phase, builder, branch, planPath, revisionBaseSha: headSha }),
         phase,
         builder,
         reviewers,
@@ -826,9 +845,10 @@ export async function publish(args, options = {}) {
         planPath,
       }),
     });
+    const initialSha = pr.head.sha;
     await api.updatePull(pr.number, {
       body: prBody({
-        marker: markerFor({ prNumber: pr.number, issueNumber, phase, builder, branch, planPath }),
+        marker: markerFor({ prNumber: pr.number, issueNumber, phase, builder, branch, planPath, revisionBaseSha: initialSha }),
         phase,
         builder,
         reviewers,
@@ -836,6 +856,9 @@ export async function publish(args, options = {}) {
         planPath,
       }),
     });
+    if (initialSha !== headSha) {
+      throw new Error(`PR #${pr.number} 创建时 head 已变化，请核对当前提交并重新触发 CI 和 review_pr`);
+    }
   }
 
   // 推送由 GITHUB_TOKEN 完成，不会自动触发新的 workflow；必须显式接力。

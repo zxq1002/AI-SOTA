@@ -126,14 +126,16 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 ## 5. 自动修订、重审与断点续做
 
 - 每次都以当前 SHA 的两家有效回执判定。任一家缺席或失败就暂停，现有有效批准可由 `review_pr` 补审复用。
-- 收齐后仍有阻塞且额度未用尽，原 Builder 定向修订。设计 PR 与代码 PR 各有 **2 次**，只有成功推送带修订编号的新提交才计一次。空补丁、推送失败、仅补审和归档重跑均不计数，同一修订 SHA 只计一次。
+- 收齐后仍有阻塞且额度未用尽，原 Builder 定向修订。设计 PR 与代码 PR 各有 **2 次**，从创建 PR 时的初始 SHA 之后开始统计成功推送的修订提交。复用旧分支新开 PR 从 0 开始。同一 PR 关闭后重开沿用原次数。空补丁、推送失败、仅补审和归档重跑均不计数。
 - 可信发布 Job 对新 SHA 触发 CI 和双审。两家给出有效批准无阻塞且该 SHA 的 `ci`、`tri-agent-gate` 均通过后，由维护者人工合并。
 - `review_pr` 带 `full_review=true` 时，`prepare` 仅按 `(run_id, run_attempt)` 预校验轮次单调递增，并携带受理截止时间戳（`deadline_ms`）与确认截止时间戳（`confirm_deadline_ms`）派发 `tri-agent-gate.yml`（`mode=pending`）；全量复审轮次推进、`pending` 两段式占位/确认、纳管元数据同步（`mode=sync-marker`）与最终裁决全部收敛于 `tri-agent-gate.yml` 的 PR 级严格串行入口（`cancel-in-progress: false`）；`begin-full-review` 拒绝超时后的迟到占位并按数值比较 `(run_id, run_attempt)` 拒绝旧轮次重跑回退，先写临时占位 `全量复审占位 #<run_id>.<run_attempt>` 并确认其成为目标 SHA 最新生效状态后，再次复核截止时间（若跨过截止时间则保持原轮次、以有界重试补记 `failure` 并如实反馈是否关闭后返回未受理）才推进 PR 纳管标记（写失败则保持本次申请未受理）；`PATCH` 返回后重新核验 PR/SHA/轮次仍一致并发布显式受理确认状态 `全量复审已受理 #<run_id>.<run_attempt>`；随后以该状态在 GitHub 的 `created_at` 可见时间（对齐整秒、严格早于截止）判断是否生效；确认优先使用 POST 201 返回记录，回读 503 时不以 failure 撤销已成功写入的确认；`prepare` 查询 503 时在确认窗口内有界重试，主窗口末次查询失败（即使此前未读到占位）也会在剩余确认窗口内继续有界重试。若确认在截止后才可见（即使 HTTP 响应在截止前发起），则保留已单调递增的新轮次（绝不回退），在串行入口内以有界重试补写可重试 `failure` 并如实返回收口结果（持续失败时明确提示占位可能残留及重试指引）；`publish` 发现已有纳管标记元数据无变化时跳过正文更新，确需更新时也通过 `mode=sync-marker` 读取最新正文并保留现有复审轮次；`prepare` 仅在确认状态 `created_at < confirm_deadline_ms`（以可见时间为准，而非查询/HTTP 响应时间）且 PR 纳管标记轮次、`tri-agent-gate` 最新生效状态为 `全量复审已受理 #<run_id>.<run_attempt>` 后，才删除历史权威回执并启动两家重审；任一家缺失/失败都保持阻塞，旧批准不会被复用。
 
-两类中断：
+中断后的恢复入口取决于修订提交是否已推送。
 
-1. **PR 创建前**（Builder 登录过期 / 额度耗尽 / 推送失败）：恢复后重新触发原入口（同一 `issue_number`）。`build` Job 会探测并复用已有工作分支；
-2. **PR 创建后**（单家 Reviewer 失败或退出码 11）：PR、分支、标记与另一家有效回执保留；恢复后对 PR 执行 `review_pr`，只补缺席或失败方。
+1. **PR 创建前失败**：恢复后按同一 `issue_number` 重跑 `draft_design` 或 `implement_code`，复用已有分支。
+2. **自动修订推送前失败**：恢复后可重跑原入口。当前 SHA 仍须具备两家有效回执、至少一条阻塞意见和剩余修订次数。任一家回执缺失时，先运行 `review_pr`。
+3. **修订已推送，复审缺失或未完成**：对原 PR 运行 `review_pr`，补齐当前 SHA 的回执。CI 接力中断时，对该 SHA 重新触发 CI。
+4. **双审已通过，CI 失败**：偶发执行异常只需重跑同一 SHA 的 CI。需要改代码时，由维护者在原 PR 分支修正并推送新提交，再运行 `review_pr`，核对新 SHA 的两项检查。
 
 ### 用完两次自动修订后的处理
 
@@ -249,7 +251,8 @@ node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 | 现象 | 排查 |
 |---|---|
 | `AUTH_EXPIRED` / 退出码 10 | 在 Runner 用户下重新登录对应 CLI；确认 `HOME` 未被 Job 覆盖 |
-| `QUOTA_EXHAUSTED` / 退出码 11 | 等待订阅窗口恢复；确认 Extra Usage / AI Credits 未开启。若发生在自动修订阶段，恢复后对同一 Issue 重新触发 `draft_design` / `implement_code`：会复用已有分支，并把该 PR 的阻塞回执写入重跑提示词 |
+| `QUOTA_EXHAUSTED` / 退出码 11 | 等待订阅窗口恢复，确认 Extra Usage / AI Credits 未开启。按[恢复入口说明](#5-自动修订重审与断点续做)检查修订 SHA 是否已推送，再选择重跑原入口或补审 |
+| 双审通过但 `ci` 失败 | 偶发失败可重跑同一 SHA 的 CI；若须改代码，人工推送新 SHA 后执行 `review_pr` |
 | 自动修订已用 2/2 且仍有阻塞 | 按[超限处理流程](#用完两次自动修订后的处理)在原 PR 人工修订并复审 |
 | 门禁一直红、提示回执缺失 | 查看 `tri-agent-dev` 的 `review` Job 是否失败；恢复后跑 `review_pr` |
 | 回执 Artifact 过期 | 对同一 SHA 跑 `review_pr` 重新生成回执 |
