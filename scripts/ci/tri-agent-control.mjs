@@ -94,10 +94,20 @@ function loadConfig() {
     if (!AGENTS.includes(config.defaults?.[key])) throw new Error(`tri-agent.json defaults.${key} 无效`);
   }
   const revisions = config.max_auto_revisions;
-  if (!Number.isInteger(revisions) || revisions < 0 || revisions > 1) {
-    throw new Error('tri-agent.json max_auto_revisions 目前只允许 0 或 1');
+  if (!Number.isInteger(revisions) || revisions < 0 || revisions > 2) {
+    throw new Error('tri-agent.json max_auto_revisions 只允许 0、1 或 2');
   }
   return config;
+}
+
+function countRevisions(messages) {
+  return messages.filter((message) => /\n\n(?:[^\n]+\n)*Tri-Agent-Revision:[ \t]+[12]$/.test(message.trimEnd())).length;
+}
+
+async function countPullRevisions(api, prNumber) {
+  const commits = await api.listPullCommits(prNumber);
+  const messages = new Map(commits.map(({ sha, commit }) => [sha, commit?.message || '']));
+  return countRevisions([...messages.values()]);
 }
 
 function projectVersion() {
@@ -138,7 +148,7 @@ function markerFor({ prNumber, issueNumber, phase, builder, branch, planPath, re
   };
 }
 
-function prBody({ marker, phase, builder, reviewers, issueNumber, planPath, revision }) {
+function prBody({ marker, phase, builder, reviewers, issueNumber, planPath }) {
   const lines = [
     renderManagedMarker(marker),
     '',
@@ -150,7 +160,6 @@ function prBody({ marker, phase, builder, reviewers, issueNumber, planPath, revi
     `- 关联议题：Relates to #${issueNumber}`,
   ];
   if (planPath) lines.push(`- 方案文档：\`${planPath}\``);
-  if (revision) lines.push('- 本次提交：第 1 次自动修订');
   lines.push(
     '',
     '> 本 PR 由 `.github/workflows/tri-agent-dev.yml` 创建或纳管；两家 Reviewer 针对当前 head_sha 的独立回执与 `tri-agent-gate` 状态以 PR 检查为准。',
@@ -228,9 +237,9 @@ export function validateChangedPaths(phase, files, issueNumber = null) {
   return validateChanges(phase, issueNumber, files.map((path) => ({ path, oldMode: '100644', newMode: '100644', status: 'M' }))).errors;
 }
 
-function remoteBranchExists(branch) {
-  runGit(['fetch', '--no-tags', 'origin'], { cwd: WORKSPACE(), allowFailure: true });
-  return Boolean(runGit(['rev-parse', '--verify', `origin/${branch}`], { cwd: WORKSPACE(), allowFailure: true }));
+function readRemoteHead(branch) {
+  runGit(['fetch', '--no-tags', '--prune', 'origin'], { cwd: WORKSPACE() });
+  return runGit(['rev-parse', '--verify', `origin/${branch}`], { cwd: WORKSPACE(), allowFailure: true });
 }
 
 function checkPatchFile(patchFile) {
@@ -457,8 +466,7 @@ export async function prepare(args, options = {}) {
       planPath = findChangedPlanFile(files, classification.issue_number);
     }
     const issue = classification.issue_number ? await api.getIssue(classification.issue_number) : null;
-    const commits = await api.listPullCommits(pr.number);
-    const revisionsUsed = commits.filter((row) => /Tri-Agent-Revision:\s*1/.test(row.commit?.message || '')).length;
+    const revisionsUsed = await countPullRevisions(api, pr.number);
     Object.assign(context, {
       phase: classification.phase,
       builder: classification.builder,
@@ -491,7 +499,7 @@ export async function prepare(args, options = {}) {
     if (issue.state !== 'open') throw new Error(`Issue #${issueNumber} 不是打开状态`);
     const phase = action === 'draft_design' ? 'design' : 'code';
     const requestedBuilder = String(args.builder || '').trim();
-    const builder = requestedBuilder
+    let builder = requestedBuilder
       ? normalizeAgent(requestedBuilder)
       : config.defaults[phase === 'design' ? 'design_builder' : 'code_builder'];
     if (!builder) throw new Error(`Builder 无效：${requestedBuilder}（只允许 ${AGENTS.join(' / ')}）`);
@@ -529,11 +537,17 @@ export async function prepare(args, options = {}) {
       if (classification.managed && !classification.error
           && classification.issue_number === issueNumber && classification.phase === phase) {
         // 续做必须沿用原 Builder，避免跑完自托管 build 后才在 publish 阶段失败。
-        if (classification.builder !== builder) {
+        if (requestedBuilder && classification.builder !== builder) {
           throw new Error(`已有纳管 PR #${existingPr.number} 的 Builder 为 ${classification.builder}，与本次 ${builder} 不一致；请使用原 Builder 续做`);
         }
+        builder = classification.builder;
+        const reviewers = legalReviewers(builder);
+        const revisionsUsed = await countPullRevisions(api, existingPr.number);
+        if (revisionsUsed >= config.max_auto_revisions) {
+          throw new Error(`PR #${existingPr.number} 已无自动修订额度（${revisionsUsed}/${config.max_auto_revisions}），请维护者处理阻塞意见并运行 review_pr`);
+        }
         const blocking = [];
-        for (const reviewer of legalReviewers(builder)) {
+        for (const reviewer of reviewers) {
           const found = await api.findReceipt({
             prNumber: existingPr.number,
             sha: existingPr.head.sha,
@@ -544,25 +558,32 @@ export async function prepare(args, options = {}) {
             minRunId: classification.review_min_run_id,
             minRunAttempt: classification.review_min_run_attempt,
           });
-          if (found.ok) blocking.push(...found.receipt.blocking.map((item) => ({ reviewer, ...item })));
+          if (!found.ok) {
+            throw new Error(`PR #${existingPr.number} 尚缺 ${reviewer} 的有效回执，请先运行 review_pr`);
+          }
+          blocking.push(...found.receipt.blocking.map((item) => ({ reviewer, ...item })));
         }
-        if (blocking.length) {
-          context.retry_pr_number = existingPr.number;
-          context.retry_sha = existingPr.head.sha;
-          ensureDir(join(WORKSPACE(), '.tri-agent'));
-          writeFileSync(
-            join(WORKSPACE(), '.tri-agent/revision-request.json'),
-            `${JSON.stringify({
-              pr_number: existingPr.number,
-              issue_number: issueNumber,
-              checked_out_sha: existingPr.head.sha,
-              phase,
-              builder,
-              blocking,
-            }, null, 2)}\n`,
-          );
-          console.log(`ℹ️ 检测到 PR #${existingPr.number} 的 ${blocking.length} 条阻塞意见，已写入重跑修订上下文`);
+        if (!blocking.length) {
+          throw new Error(`PR #${existingPr.number} 没有待自动修订的阻塞意见，如需复审请运行 review_pr`);
         }
+        Object.assign(context, {
+          builder, reviewers, revisions_used: revisionsUsed,
+          retry_pr_number: existingPr.number, retry_sha: existingPr.head.sha,
+        });
+        ensureDir(join(WORKSPACE(), '.tri-agent'));
+        writeFileSync(
+          join(WORKSPACE(), '.tri-agent/revision-request.json'),
+          `${JSON.stringify({
+            pr_number: existingPr.number,
+            issue_number: issueNumber,
+            checked_out_sha: existingPr.head.sha,
+            phase,
+            builder,
+            revision_number: revisionsUsed + 1,
+            blocking,
+          }, null, 2)}\n`,
+        );
+        console.log(`ℹ️ 检测到 PR #${existingPr.number} 的 ${blocking.length} 条阻塞意见，准备续做第 ${revisionsUsed + 1} 次自动修订`);
       }
     }
   }
@@ -600,8 +621,9 @@ export function renderPrompt(args) {
     if (value === null || value === undefined) continue;
     vars[String(key).toUpperCase()] = typeof value === 'string' ? value : JSON.stringify(value);
   }
-  vars.REVISION_REQUEST = args.revision && existsSync(args.revision) ? readText(args.revision) : '（无）';
-  vars.ROUND = String(args.round || '1');
+  const revision = args.revision && existsSync(args.revision);
+  vars.REVISION_REQUEST = revision ? readText(args.revision) : '（无）';
+  vars.ROUND = String(revision ? (readJson(args.revision).revision_number ?? 1) : (args.round || 1));
   if (args.reviewer) vars.REVIEWER = String(args.reviewer);
   // 先合入 --extra，再按最终 PLAN_PATH 读取正文，避免 publish 采纳自定义文件名后仍读旧路径。
   if (args.extra) {
@@ -658,15 +680,32 @@ export async function publish(args, options = {}) {
   const branch = args.branch || context.branch;
   if (!branch) throw new Error('缺少目标分支');
   const baseBranch = 'main';
-  const exists = remoteBranchExists(branch);
-  if (!exists && patchBytes === 0) throw new Error('补丁为空，且目标分支不存在，无法继续');
-  if (args.revision && args['base-sha']) {
-    const remoteHead = runGit(['rev-parse', '--verify', `origin/${branch}`], { cwd: WORKSPACE(), allowFailure: true });
-    if (remoteHead !== args['base-sha']) {
-      throw new Error(`分支 ${branch} 已变化（评审基线 ${String(args['base-sha']).slice(0, 7)}，远端 ${remoteHead ? remoteHead.slice(0, 7) : '缺失'}），请对新提交重新触发 review_pr`);
+  const remoteHead = readRemoteHead(branch);
+  if (!remoteHead && patchBytes === 0) throw new Error('补丁为空，且目标分支不存在，无法继续');
+  const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
+  let pr = await api.findOpenPullByHead(branch);
+  const revision = Boolean(args.revision || context.retry_sha);
+  let revisionsUsed = remoteHead
+    ? countRevisions(runGit(['log', '--format=%B%x00', `origin/${baseBranch}..${remoteHead}`], { cwd: WORKSPACE() }).split('\0'))
+    : 0;
+  if (revision) {
+    const baseSha = args['base-sha'] || context.retry_sha;
+    if (!baseSha || !pr || remoteHead !== baseSha || pr.head.sha !== baseSha) {
+      throw new Error(`分支 ${branch} 或 PR 已偏离评审基线，请核对当前提交的 CI，并重新触发 review_pr`);
     }
+    const classification = classifyManagement(pr);
+    if (!classification.managed || classification.error || classification.phase !== phase
+        || classification.issue_number !== issueNumber || classification.builder !== builder) {
+      throw new Error(`PR #${pr.number} 的纳管身份与修订请求不一致，已停止发布`);
+    }
+    const maxRevisions = context.max_auto_revisions ?? 1;
+    if (revisionsUsed >= maxRevisions) {
+      throw new Error(`PR #${pr.number} 已无自动修订额度（${revisionsUsed}/${maxRevisions}），请维护者处理阻塞意见并运行 review_pr`);
+    }
+  } else if (pr && patchBytes > 0) {
+    throw new Error(`分支已有 PR #${pr.number}，旧构建不能覆盖其提交，请对当前提交运行 review_pr`);
   }
-  runGit(['checkout', '-B', branch, exists ? `origin/${branch}` : `origin/${baseBranch}`], { cwd: WORKSPACE() });
+  runGit(['checkout', '-B', branch, remoteHead || `origin/${baseBranch}`], { cwd: WORKSPACE() });
 
   let changed = [];
   if (patchBytes > 0) {
@@ -681,7 +720,7 @@ export async function publish(args, options = {}) {
     if (errors.length) throw new Error(`补丁路径校验失败：\n- ${errors.join('\n- ')}`);
     changed = [...new Set(paths)];
   }
-  if (args.revision && !changed.length) {
+  if (revision && !changed.length) {
     throw new Error('自动修订没有产生实际变更，已拒绝静默复用旧提交');
   }
 
@@ -699,7 +738,7 @@ export async function publish(args, options = {}) {
       `Tri-Agent-Phase: ${phase}`,
       `Tri-Agent-Builder: ${builder}`,
       `Tri-Agent-Issue: ${issueNumber}`,
-      ...(args.revision ? ['Tri-Agent-Revision: 1'] : []),
+      ...(revision ? [`Tri-Agent-Revision: ${revisionsUsed + 1}`] : []),
     ].join('\n');
     const commitArgs = [
       '-c', 'user.name=tri-agent[bot]',
@@ -708,6 +747,7 @@ export async function publish(args, options = {}) {
     ];
     runGit(commitArgs, { cwd: WORKSPACE() });
     runGit(['push', 'origin', `HEAD:refs/heads/${branch}`], { cwd: WORKSPACE() });
+    if (revision) revisionsUsed += 1;
     headSha = runGit(['rev-parse', 'HEAD'], { cwd: WORKSPACE() });
   } else {
     // 断点续做：补丁没有新增变更时，复用已有分支/提交（仅在分支确实领先 main 时继续）
@@ -717,9 +757,7 @@ export async function publish(args, options = {}) {
     console.log(`ℹ️ 补丁无新增变更，复用分支 ${branch} 的已有提交 ${headSha}`);
   }
 
-  const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
   const reviewers = legalReviewers(builder);
-  let pr = await api.findOpenPullByHead(branch);
   if (pr) {
     const classification = classifyManagement(pr);
     const branchInfo = parsePipelineBranch(branch);
@@ -786,7 +824,6 @@ export async function publish(args, options = {}) {
         reviewers,
         issueNumber,
         planPath,
-        revision: Boolean(args.revision),
       }),
     });
     await api.updatePull(pr.number, {
@@ -797,7 +834,6 @@ export async function publish(args, options = {}) {
         reviewers,
         issueNumber,
         planPath,
-        revision: Boolean(args.revision),
       }),
     });
   }
@@ -813,6 +849,7 @@ export async function publish(args, options = {}) {
     branch,
     reviewers: JSON.stringify(reviewers),
     plan_path: planPath || '',
+    revisions_used: String(revisionsUsed),
   });
   console.log(`已发布 PR #${pr.number}（${headSha}），已接力 ci；门禁将在回执归档后刷新。`);
 }
@@ -833,7 +870,6 @@ export function archive(args) {
   const builder = args.builder;
   const prNumber = Number(args.pr);
   const sha = args.sha;
-  const round = Number(args.round || 1);
   const issueNumber = Number(args.issue);
   if (!PHASES.includes(phase)) throw new Error(`phase 无效：${phase}`);
   if (!AGENTS.includes(builder)) throw new Error(`builder 无效：${builder}`);
@@ -862,6 +898,7 @@ export function archive(args) {
   const belowReviewMin = (id, attempt) => reviewMin !== null
     && (id < reviewMin.run_id || (id === reviewMin.run_id && attempt < reviewMin.attempt));
   const revisionsUsed = Number(args['revisions-used'] || 0);
+  const round = revisionsUsed + 1;
   const reviewers = legalReviewers(builder);
   const records = {};
   const rawSourceBelowMin = belowReviewMin(expectedReviewRunId, expectedReviewRunAttempt);
@@ -953,9 +990,7 @@ export function archive(args) {
   const approved = valid.length === reviewers.length && valid.every((reviewer) => records[reviewer].receipt.verdict === 'APPROVE' && records[reviewer].receipt.blocking.length === 0);
   const paused = valid.length < reviewers.length;
   const maxRevisions = args['max-revisions'] === undefined ? 1 : Number(args['max-revisions']);
-  const canRevise = round === 1 && !paused && !approved
-    && maxRevisions >= 1
-    && (action !== 'review_pr' || revisionsUsed < 1);
+  const canRevise = !paused && !approved && revisionsUsed < maxRevisions;
   const escalated = !paused && !approved && !canRevise;
   const summary = {
     schema: 1,
@@ -983,6 +1018,7 @@ export function archive(args) {
     `- 目标提交：\`${sha}\``,
     `- 阶段：${phase === 'design' ? '方案设计' : '代码开发'}`,
     `- Builder：\`${builder}\``,
+    `- 自动修订已用：${revisionsUsed}/${maxRevisions}`,
     '',
     '| Reviewer | 结论 | 阻塞 | 建议 | 来源 |',
     '|---|---|---|---|---|',
@@ -1013,13 +1049,11 @@ export function archive(args) {
   if (approved) {
     lines.push('**双审通过**：两家 Reviewer 均对当前 head_sha 给出 APPROVE 且无阻塞意见。请维护者核对后进行人工合并。');
   } else if (paused) {
-    lines.push('**暂停**：尚未收齐两位法定 Reviewer 的有效回执，本次不消耗自动修订额度。恢复登录/额度后执行 `review_pr` 仅补跑缺席或失败方；补齐后将按规则决定是否进入 1 次自动修订。');
+    lines.push('**暂停**：尚未收齐两位法定 Reviewer 的有效回执，本次不消耗自动修订额度。恢复后执行 `review_pr` 仅补跑缺席或失败方。');
   } else if (canRevise) {
-    lines.push('**自动修订**：存在阻塞意见，将消耗唯一 1 次自动修订额度；修订推送后会显式触发两家重新审核。');
+    lines.push(`**自动修订**：存在阻塞意见，将进行第 ${round} 次自动修订。成功推送后计数，并触发新提交的 CI 和两家重新审核。`);
   } else {
-    lines.push(revisionsUsed >= 1
-      ? '**停止自动修订**：1 次自动修订额度已使用，仍有阻塞意见，请维护者介入处理实质分歧。'
-      : '**停止自动修订**：仍有阻塞意见，请维护者介入处理实质分歧。');
+    lines.push('**停止自动修订**：已达自动修订上限，仍有阻塞意见。请维护者在当前 PR 分支修正后执行 `review_pr`，核对新提交的两项检查。');
   }
   lines.push('', `- 关联议题：Relates to #${issueNumber}`, `- 运行：${args['run-url'] || ''}`);
   const comment = `${lines.join('\n')}\n`;
@@ -1035,6 +1069,7 @@ export function archive(args) {
       checked_out_sha: sha,
       phase,
       builder,
+      revision_number: round,
       blocking: blockingItems,
     };
     writeFileSync(args['revision-out'] || join(WORKSPACE(), '.tri-agent/revision-request.json'), `${JSON.stringify(request, null, 2)}\n`);
@@ -1057,7 +1092,7 @@ async function dispatchReview(args) {
   if (!Number.isInteger(prNumber) || !sha) throw new Error('dispatch-review 缺少 --pr / --sha');
   const api = new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
   await api.commentIssue(prNumber, [
-    `已推送第 1 次自动修订（\`${sha}\`）。`,
+    `已推送第 ${args['revision-number'] || 1} 次自动修订（\`${sha}\`）。`,
     '',
     '正在显式触发两家 Reviewer 对新的 head_sha 重新审核；旧提交上的批准已自动失效。',
     '',

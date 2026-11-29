@@ -1,6 +1,6 @@
-# AI-SOTA 三工具自动化研发工作流设计方案（v2.2 定稿）
+# AI-SOTA 三工具自动化研发工作流设计方案（v2.3）
 
-> 版本 v1.45.1 · 更新日期 2026-11-29 · 状态：v2.2 已按本文一次性实现（运行手册见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)；正式启用必需检查前仍需在隔离仓库完成验收） · 返回 [README](../README.md)
+> 版本 v1.45.1 · 更新日期 2026-11-29 · 状态：v2.3（运行手册见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)；正式启用必需检查前仍需在隔离仓库完成验收） · 返回 [README](../README.md)
 
 ## 1. 背景与目标
 
@@ -24,16 +24,16 @@ AI-SOTA 当前已具备成熟的本地校验与部署能力（`npm test`、`npm 
 |---|---|---|
 | **1. 需求** | 提供统一 Issue 模板（背景、范围、验收条件）；后续 Design PR 与 Code PR 使用普通引用（如 `Relates to #N`）关联，**不使用 `Closes/Fixes` 关键字**以防合入 `main` 时提前关单 | 确认需求清晰后，手动触发方案阶段 |
 | **2. 方案** | Builder 创建分支并起草 `docs/plans/issue-<N>-<slug>.md` 开启 Design PR（写入持久纳管标记）；另外两家在同一次工作流中分别独立审核当前 `head_sha`，由可信发布步骤汇总为一份 PR 评论并显式接力写入 `ci` 与 `tri-agent-gate` Commit Status | 核对双审汇总结果，确认通过后手动合并 Design PR |
-| **3. 开发** | Builder 依据已合并的方案起草代码与测试、创建 Code PR（写入持久纳管标记）；另外两家分别独立复审；单次启动最多自动修订 **1 次**，修订推送后显式触发两家重审并刷新 `ci` 与 `tri-agent-gate` 状态 | 确认进入开发；若 1 次修订后仍有阻塞异议，介入处理实质分歧 |
+| **3. 开发** | Builder 依据已合并的方案起草代码与测试、创建 Code PR（写入持久纳管标记）；另外两家分别独立复审。每个 PR 最多自动修订 **2 次**，修订推送后显式触发两家重审并刷新 `ci` 与 `tri-agent-gate` 状态 | 确认进入开发。用完两次仍有阻塞时人工处理并复审 |
 | **4. 验收** | GitHub 托管 Runner 跑 CI（单测、敏感扫描、`check:pre-merge`、Design PR 专项检查 `docs/plans/*.md`）；涉及执行器、讨论组锁定版本或契约样本时，实跑锁定版本的跨仓兼容测试 | 在 PR 合并框核对当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 两项必需检查均为绿色后手动合并 |
 | **5. 上线** | 复用现有 `.github/workflows/deploy.yml`（ARM64），按明确的 `main` 提交部署；部署后**独立核对生产 `/healthz`（启用执行器时一并核对执行器健康）**，再核对关联 Code PR 已合并且合并提交包含在本次部署 SHA 中，全部确认后回写并关闭对应 Issue | 确认无在途议题、开启维护、核对备份，再通过现有 `workflow_dispatch` 显式发起部署 |
 
 ```mermaid
 flowchart LR
     I["1. 需求 Issue<br/>普通引用关联（禁用 Closes）"] -->|"workflow_dispatch<br/>draft_design"| D["2. Design PR<br/>写入持久纳管标记<br/>1 产出 + 2 独立审核"]
-    D -->|"阻塞意见<br/>（最多自动修订 1 次）"| D
+    D -->|"阻塞意见<br/>（最多自动修订 2 次）"| D
     D -->|"双审通过 + 人工合并"| C["3. Code PR<br/>workflow_dispatch<br/>implement_code"]
-    C -->|"阻塞意见<br/>（最多自动修订 1 次）"| C
+    C -->|"阻塞意见<br/>（最多自动修订 2 次）"| C
     C -->|"合并框 ci + tri-agent-gate 全绿<br/>+ 人工合并 main"| R["4. 显式发布<br/>deploy.yml<br/>(workflow_dispatch)"]
     R -->|"独立核验生产 /healthz & 执行器<br/>+ 核对合并提交已包含于部署 SHA"| OK["回写版本与链接<br/>关闭已包含的关联 Issue"]
     R -->|"部署失败 / 健康未确认 / 未包含"| FAIL["保持 Issue 打开并记录原因<br/>沿用自动回滚 / 人工整包核对边界"]
@@ -81,14 +81,14 @@ flowchart TB
   "agents": ["codex", "antigravity", "opencode"],
   "defaults": {
     "design_builder": "antigravity",
-    "code_builder": "codex"
+    "code_builder": "opencode"
   },
-  "max_auto_revisions": 1
+  "max_auto_revisions": 2
 }
 ```
 
 - 触发 `draft_design` / `implement_code` 时若不指定 `builder`，自动读取 `.github/tri-agent.json` 对应默认值；单次触发可在表单中临时覆盖；
-- 方案与代码两阶段相互独立，可自由切换 Builder；`builder:<tool>` 等标签仅作展示辅助。
+- 方案与代码两阶段可各自选择 Builder。既有纳管 PR 续做沿用原 Builder，`builder:<tool>` 等标签仅作展示辅助。
 
 ## 4. 双审门禁、持久纳管标记与权威回执
 
@@ -133,13 +133,11 @@ flowchart TB
 
 ## 5. 有界修订、两类断点续做与订阅计费防线
 
-### 5.1 有界修订（每次启动最多自动修订 1 次）
+### 5.1 每个 PR 最多自动修订 2 次
 
-- 触发 `draft_design` 或 `implement_code` 后，**仅在收齐两位法定 Reviewer 的完整首轮审核结果后**，才决定是否使用唯一 1 次自动修订额度：
-  - 若两家均 `APPROVE`（无阻塞意见），直接结束并等待维护者合并；
-  - 若收齐两家后存在任一 `blocking` 意见，汇总两家阻塞意见交由 Builder **原地修订最多 1 次**、由可信发布 Job 推送新提交，随后显式触发两家针对新 `head_sha` 重新审核并刷新 `ci` / `tri-agent-gate`；
-  - 若首轮因额度耗尽或异常只收到一家有效审核，**不提前消耗自动修订**，先暂停等待补齐另一家审核后再判断；
-  - 若 1 次修订后仍有阻塞意见，工作流立即停止并汇总分歧交由维护者处理。
+- 收齐当前 SHA 的两家有效审核后才决定是否修订。两家均批准时等待维护者核对 CI 与双审并合并。额度耗尽或异常只收到一家时，暂停补审。
+- 有阻塞且仍有额度时，由原 Builder 按当前意见修订。可信发布 Job 成功推送新 SHA 后计一次，再对该 SHA 触发 CI 和双审。设计和开发各自计数，重跑沿用既有记录。
+- 两次后仍有阻塞时停止自动修订，按[运行手册](tri-agent-dev-workflow.md#用完两次自动修订后的处理)在原 PR 人工修订并复审。
 
 ### 5.2 两类断点续做：PR 创建前 vs PR 创建后
 
@@ -240,6 +238,7 @@ test/
 
 | 版本 | 日期 | 变更摘要 |
 |---|---|---|
+| v2.3 | 2026-11-29 | 开发默认 OpenCode Go。设计、开发各最多自动修订两次，按已推送修订提交计数，补充超限处理指引。 |
 | v2.2 | 2026-11-26 | 闭环正式启用前最后 3 项 P1 与 1 项 P2 边界：① **纳管身份与审核产物解耦（P1-1）**：由可信发布步骤写入持久纳管标记，Artifact 仅承载审核结果；已纳管或身份暂无法确认时一律 Fail-Closed 阻塞，验收补纳管 PR 产物缺失仍无法合并负例；② **固定两项必需检查发布方式与名称（P1-2）**：唯一选用 Commit Status 发布固定上下文 `ci` 与 `tri-agent-gate`（工作流 Job 避让重名），写入前重读 PR 当前 `head.sha`，验收以隔离仓库真实分支保护下 PR 合并框识别为准；③ **关单前独立生产健康核验（P1-3）**：补齐 `deploy.sh` 外部 `/healthz` 只告警缺口，关单前独立实测外部 `/healthz` 及讨论执行器健康，任一项未确认均保持 Issue 打开；④ **Job 权限写实（P2）**：模型执行 Job 显式声明 `permissions: { contents: read }` 与 `persist-credentials: false`，三家 Reviewer 只读运行。 |
 | v2.1 | 2026-11-26 | 闭环 CI/门禁显式接力、回执绑定 PR 与写权限隔离、部署包含性核对后关 Issue、两类断点续做、订阅凭据验收与跨仓/方案文档显式断言。 |
 | v2.0 | 2026-11-26 | 按评审意见收敛定稿：一次性交付完整五环节流水线；收敛为单一手动入口与非生产机单串行订阅 Runner；区分「阻塞意见」与「改进建议」；单次启动最多自动修订 1 次；沿用 `deploy.yml` 单一人工发布入口与双失败边界。 |
@@ -248,13 +247,13 @@ test/
 | v1.1 | 2026-11-24 | 锁定三家订阅套餐架构与防账单泄漏守卫。 |
 | v1.0 | 2026-11-23 | 初版提案，定义五阶段 Issue/PR 自动化研发流与“1 开发 + 2 审核”交叉门禁。 |
 
-## 10. 实施状态（2026-11-26）
+## 10. 实施状态（2026-11-29）
 
-本方案已按 v2.2 一次性交付，运行手册、Runner 安装、凭据边界与验收清单见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)。落地要点：
+首版按 v2.2 一次性交付。当前运行手册、Runner 安装、凭据边界与验收清单见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)。落地要点：
 
 - **持久纳管标记**写入 PR 正文隐藏 HTML 注释（仅可信发布 Job 写入），与 Actions Artifact 中的审核回执解耦；已纳管 PR 回执缺失、过期或身份暂无法确认时一律 Fail-Closed。
 - **固定必需检查**为 Commit Status `ci` 与 `tri-agent-gate`；工作流 Job 名为 `run-ci`、`evaluate-gate`，写入前重读 PR 当前 `head.sha`。
-- **自动修订**仅在第一轮收齐两家回执且存在阻塞意见时消耗 1 次；修订推送后通过 `workflow_dispatch` 显式触发 `review_pr` 重审，旧提交批准自动失效。
+- **自动修订**每个 PR 最多两次。收齐两家有效回执并有阻塞时才修订，成功推送后计数。新提交重新通过 CI 和双审。
 - **部署关单**由 `deploy.yml` 的独立 `verify-issues` Job 执行：外部 `/healthz` 200、启用执行器时 `systemctl is-active ai-sota-discuss` 为 active，且关联 Code PR 的 `merge_commit_sha` 是 `deployed_sha` 的祖先，全部满足才关闭 Issue。
 - **内部辅助脚本**：在方案第 7 节清单外，新增 `scripts/ci/tri-agent-lib.mjs`（标记/回执/API/ZIP 共享库）、`scripts/ci/tri-agent-control.mjs`（prepare/publish/archive 等控制逻辑）与 `scripts/ci/check-design-docs.mjs`（方案文档专项检查），用于复用、单测与保持 workflow 薄层；方案清单内 3 个脚本仍按要求交付。
 - **尚未启用**：正式仓库 `main` 的 `ci`、`tri-agent-gate` 必需检查保持关闭，待隔离仓库完成第 8 节全部验收后再启用。

@@ -2,7 +2,7 @@
   "agents": ["codex", "antigravity", "opencode"],
   "defaults": {
     "design_builder": "antigravity",
-    "code_builder": "codex"
+    "code_builder": "opencode"
   },
-  "max_auto_revisions": 1
+  "max_auto_revisions": 2
 }

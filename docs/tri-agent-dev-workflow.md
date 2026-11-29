@@ -12,10 +12,12 @@
 | 环节 | 自动执行 | 维护者操作 |
 |---|---|---|
 | 需求 | 提供统一 Issue 模板（背景、范围、验收条件） | 确认需求清晰后触发方案 |
-| 方案 | Builder 起草 `docs/plans/issue-<N>-<slug>.md`，开 Design PR；两家独立审核并汇总 | 核对双审结果，人工合并 Design PR |
-| 开发 | Builder 依据已合并方案写代码与测试，开 Code PR；两家独立复审；最多自动修订 1 次 | 确认进入开发；有分歧时介入 |
+| 方案 | 默认 Antigravity 起草方案并开 Design PR，由 Codex 与 OpenCode 双审。最多自动修订 2 次 | 核对双审结果，人工合并 Design PR |
+| 开发 | 默认 OpenCode Go 依据已合并方案写代码与测试并开 Code PR，由 Codex 与 Antigravity 双审。最多自动修订 2 次 | 确认进入开发，超限时介入 |
 | 验收 | GitHub-hosted CI 跑单测、敏感扫描、合并前自检、方案文档专项检查、跨仓兼容测试 | 在合并框确认当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为绿色后人工合并 |
 | 上线 | 现有 ARM64 部署 + 独立 `/healthz` / 执行器健康核验 + 合并提交包含性核对 + 精准关单 | 确认无在途议题、开启维护、核对备份，手动触发部署 |
+
+模型和思考档位由 Runner 提供。ora2 的 OpenCode Go 配置为 `opencode-go/deepseek-v4.1-flash#high`。默认 Builder 适用于新 PR，既有 PR 续做时沿用纳管标记中的 Builder。配置方法见 [Runner 安装与操作手册](tri-agent-runner-install.md)。
 
 触发命令（必须从 `main`）：
 
@@ -123,17 +125,27 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 ## 5. 自动修订、重审与断点续做
 
-- 首轮收齐两家回执后才判断；任一家缺席或失败时暂停，**不提前消耗**自动修订额度；
-- 两家均通过 → 结束，等待人工合并；
-- 存在阻塞意见 → Builder 原地修订 **最多 1 次**，由可信发布 Job 推送新提交，并 `workflow_dispatch` 触发 `review_pr`；
-- 1 次修订后仍有阻塞 → 停止并汇总分歧，由维护者处理；
-- `review_pr` 默认只补缺席或失败方；若首轮因缺席暂停且**尚未使用**自动修订额度，补齐两家后仍可进入 1 次自动修订；已使用则停止，避免无限循环。
+- 每次都以当前 SHA 的两家有效回执判定。任一家缺席或失败就暂停，现有有效批准可由 `review_pr` 补审复用。
+- 收齐后仍有阻塞且额度未用尽，原 Builder 定向修订。设计 PR 与代码 PR 各有 **2 次**，只有成功推送带修订编号的新提交才计一次。空补丁、推送失败、仅补审和归档重跑均不计数，同一修订 SHA 只计一次。
+- 可信发布 Job 对新 SHA 触发 CI 和双审。两家给出有效批准无阻塞且该 SHA 的 `ci`、`tri-agent-gate` 均通过后，由维护者人工合并。
 - `review_pr` 带 `full_review=true` 时，`prepare` 仅按 `(run_id, run_attempt)` 预校验轮次单调递增，并携带受理截止时间戳（`deadline_ms`）与确认截止时间戳（`confirm_deadline_ms`）派发 `tri-agent-gate.yml`（`mode=pending`）；全量复审轮次推进、`pending` 两段式占位/确认、纳管元数据同步（`mode=sync-marker`）与最终裁决全部收敛于 `tri-agent-gate.yml` 的 PR 级严格串行入口（`cancel-in-progress: false`）；`begin-full-review` 拒绝超时后的迟到占位并按数值比较 `(run_id, run_attempt)` 拒绝旧轮次重跑回退，先写临时占位 `全量复审占位 #<run_id>.<run_attempt>` 并确认其成为目标 SHA 最新生效状态后，再次复核截止时间（若跨过截止时间则保持原轮次、以有界重试补记 `failure` 并如实反馈是否关闭后返回未受理）才推进 PR 纳管标记（写失败则保持本次申请未受理）；`PATCH` 返回后重新核验 PR/SHA/轮次仍一致并发布显式受理确认状态 `全量复审已受理 #<run_id>.<run_attempt>`；随后以该状态在 GitHub 的 `created_at` 可见时间（对齐整秒、严格早于截止）判断是否生效；确认优先使用 POST 201 返回记录，回读 503 时不以 failure 撤销已成功写入的确认；`prepare` 查询 503 时在确认窗口内有界重试，主窗口末次查询失败（即使此前未读到占位）也会在剩余确认窗口内继续有界重试。若确认在截止后才可见（即使 HTTP 响应在截止前发起），则保留已单调递增的新轮次（绝不回退），在串行入口内以有界重试补写可重试 `failure` 并如实返回收口结果（持续失败时明确提示占位可能残留及重试指引）；`publish` 发现已有纳管标记元数据无变化时跳过正文更新，确需更新时也通过 `mode=sync-marker` 读取最新正文并保留现有复审轮次；`prepare` 仅在确认状态 `created_at < confirm_deadline_ms`（以可见时间为准，而非查询/HTTP 响应时间）且 PR 纳管标记轮次、`tri-agent-gate` 最新生效状态为 `全量复审已受理 #<run_id>.<run_attempt>` 后，才删除历史权威回执并启动两家重审；任一家缺失/失败都保持阻塞，旧批准不会被复用。
 
 两类中断：
 
 1. **PR 创建前**（Builder 登录过期 / 额度耗尽 / 推送失败）：恢复后重新触发原入口（同一 `issue_number`）。`build` Job 会探测并复用已有工作分支；
 2. **PR 创建后**（单家 Reviewer 失败或退出码 11）：PR、分支、标记与另一家有效回执保留；恢复后对 PR 执行 `review_pr`，只补缺席或失败方。
+
+### 用完两次自动修订后的处理
+
+1. 打开当前 PR 的双审汇总，逐条确认当前 SHA 的剩余阻塞。若涉及需求范围或取舍，先在 Issue 写清维护者的决定。
+2. 在原 PR 分支人工修正并推送新提交，保留纳管标记与既有修订记录。若只是审核执行失败或回执缺失，直接运行 `review_pr` 补审即可。
+3. 对原 PR 运行 `review_pr`。在合并前核对当前 SHA 的两家有效批准、`ci` 和 `tri-agent-gate`。两次额度用尽后，重跑和全量复审均不会再触发自动修订。
+4. 若修订已推送但 CI 接力中断，对当前 SHA 重新触发 CI，再运行 `review_pr`。
+
+```bash
+gh workflow run ci.yml --ref main -f pr_number=456 -f head_sha=当前PR提交SHA
+gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=456
+```
 
 `run-agent.sh` 统一退出码：
 
@@ -238,7 +250,7 @@ node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 |---|---|
 | `AUTH_EXPIRED` / 退出码 10 | 在 Runner 用户下重新登录对应 CLI；确认 `HOME` 未被 Job 覆盖 |
 | `QUOTA_EXHAUSTED` / 退出码 11 | 等待订阅窗口恢复；确认 Extra Usage / AI Credits 未开启。若发生在自动修订阶段，恢复后对同一 Issue 重新触发 `draft_design` / `implement_code`：会复用已有分支，并把该 PR 的阻塞回执写入重跑提示词 |
-| 自动修订后仍有阻塞 | 查看 `archive` 汇总评论；这是设计上的停止点，不会进行第 3 次自动修订 |
+| 自动修订已用 2/2 且仍有阻塞 | 按[超限处理流程](#用完两次自动修订后的处理)在原 PR 人工修订并复审 |
 | 门禁一直红、提示回执缺失 | 查看 `tri-agent-dev` 的 `review` Job 是否失败；恢复后跑 `review_pr` |
 | 回执 Artifact 过期 | 对同一 SHA 跑 `review_pr` 重新生成回执 |
 | `ci` 不在合并框出现 | 确认分支保护已启用且必需检查名为 `ci`/`tri-agent-gate`；确认写入前 head 未变化 |
