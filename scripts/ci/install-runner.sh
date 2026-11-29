@@ -1,0 +1,610 @@
+#!/usr/bin/env bash
+# 安装 AI-SOTA 三工具流水线的 GitHub 仓库级自托管 Runner。
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+account=ai-sota-runner
+runner_home=/home/$account
+settings=/etc/ai-sota-runner
+models_file="$settings/models.env"
+default_opencode_model=opencode-go/deepseek-v4.1-flash
+libexec=/usr/local/libexec/ai-sota-runner
+control=/usr/local/sbin/ai-sota-runner
+service=ai-sota-runner.service
+keyring=ai-sota-runner-keyring.service
+runtime=/run/ai-sota-runner-keyring
+swapfile=/swap-ai-sota-runner
+node_version=26.13.1
+codex_version=0.172.0
+opencode_version=2.3.0
+node_home="$runner_home/.local/tri-agent/node"
+agent_home="$runner_home/.local/tri-agent/agents"
+agent_bin="$agent_home/node_modules/.bin"
+agy_bin="$runner_home/.local/bin/agy"
+tool_path="$node_home/bin:$agent_bin:$PATH"
+inaccessible_paths='-/opt/ai-report-site -/opt/ai-sota-discuss -/etc/ai-sota-discuss.env -/etc/ai-sota-discuss-agent.env -/etc/ai-sota-routes.json -/etc/ai-sota-routes.secrets.json -/run/docker.sock -/run/podman/podman.sock'
+
+die() { printf '错误：%s\n' "$*" >&2; exit 1; }
+usage() {
+  cat <<'HELP'
+用法
+  sudo bash scripts/ci/install-runner.sh install --repo OWNER/REPO [--name NAME]
+      [--cpu-percent N] [--memory-high-mib N] [--memory-max-mib N]
+      [--swap-gib N] [--token-stdin] [模型选项]
+  sudo ai-sota-runner login codex|antigravity|opencode
+  sudo ai-sota-runner models [模型选项]
+  sudo ai-sota-runner verify|start|status|stop
+
+模型选项（default 恢复安装默认值）
+  --codex-model MODEL|default
+  --antigravity-model MODEL|default
+  --opencode-model opencode-go/MODEL|default
+
+install 安装工具、服务并注册 Runner。首次注册默认从终端读取短效令牌。
+start 在冷安装和三家短调用均通过后，启动 Runner 并设为开机启动。
+stop 停止 Runner 并撤销开机启动，请在无任务时执行。
+models 无参数时显示模型；带参数时只修改指定模型，须先停止 Runner。
+资源默认按本机配置生成，--swap-gib 0 禁用 Runner Swap，保留系统现有 Swap。
+HELP
+}
+
+as_runner() {
+  runuser -u "$account" -- env -i HOME="$runner_home" USER="$account" LOGNAME="$account" \
+    PATH="$tool_path" LANG=C.UTF-8 TERM="${TERM:-dumb}" \
+    SSH_CONNECTION="${SSH_CONNECTION:-}" XDG_RUNTIME_DIR="$runtime" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" "$@" 9>&-
+}
+
+download() {
+  curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$@"
+}
+
+locked_cli_versions_match() {
+  local codex_actual opencode_actual
+  [[ -x "$agent_bin/codex" && -x "$agent_bin/opencode" ]] || return 1
+  codex_actual="$("$agent_bin/codex" --version)" || return 1
+  opencode_actual="$("$agent_bin/opencode" --version)" || return 1
+  [[ "$codex_actual" == "codex-cli $codex_version" && "$opencode_actual" == "opencode v$opencode_version" ]]
+}
+
+check_managed_cli() {
+  export PATH="$tool_path"
+  locked_cli_versions_match || die "专用目录的 Codex/OpenCode 须为 $codex_version / $opencode_version，请重跑 install"
+  [[ -x "$agy_bin" ]] || die "专用 Antigravity CLI 缺失，请重跑 install"
+}
+
+toolchain() {
+  local arch="$1" tmp archive release tag asset checksum
+  export PATH="$tool_path"
+  tmp="$(mktemp -d "$HOME/.runner-install.XXXXXX")"
+  install_temp="$tmp"
+  trap 'rm -rf -- "$install_temp"' EXIT
+  mkdir -p "$HOME/.local/tri-agent" "$HOME/actions-runner"
+  if [[ ! -x "$node_home/bin/node" ]]; then
+    archive="node-v$node_version-linux-$arch.tar.xz"
+    download "https://nodejs.org/dist/v$node_version/$archive" -o "$tmp/$archive"
+    download "https://nodejs.org/dist/v$node_version/SHASUMS256.txt" -o "$tmp/node.sha256"
+    (cd "$tmp"; awk -v file="$archive" '$2==file {print}' node.sha256 | sha256sum -c -)
+    mkdir "$tmp/node"
+    tar -xJf "$tmp/$archive" --strip-components=1 -C "$tmp/node"
+    mv -T "$tmp/node" "$node_home"
+  fi
+  if ! locked_cli_versions_match; then
+    npm install --prefix "$agent_home" --save-exact --no-fund --no-audit \
+      "@openai/codex@$codex_version" "@opencode/cli@$opencode_version"
+  fi
+  if [[ ! -x "$agy_bin" ]]; then
+    download https://antigravity.google/cli/install.sh -o "$tmp/agy-install.sh"
+    bash "$tmp/agy-install.sh"
+  fi
+  check_managed_cli
+  "$agent_bin/opencode" service set disabled true
+  node --version
+  "$agent_bin/codex" --version
+  "$agy_bin" --version
+  "$agent_bin/opencode" --version
+  if [[ ! -x "$HOME/actions-runner/config.sh" ]]; then
+    release="$(download https://api.github.com/repos/actions/runner/releases/latest)"
+    tag="$(jq -er .tag_name <<<"$release")"
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "无法识别 GitHub Runner 版本"
+    archive="actions-runner-linux-$arch-${tag#v}.tar.gz"
+    asset="https://github.com/actions/runner/releases/download/$tag/$archive"
+    checksum="$(jq -er --arg file "$archive" --arg url "$asset" \
+      '.assets[] | select(.name==$file and .browser_download_url==$url) | .digest | select(type=="string")' <<<"$release")" ||
+      die "官方 Runner 发布未提供此架构的 SHA-256"
+    [[ "$checksum" =~ ^sha256:[a-f0-9]{64}$ ]] || die "官方 Runner 摘要格式无效"
+    download "$asset" -o "$tmp/$archive"
+    (cd "$tmp"; printf '%s  %s\n' "${checksum#sha256:}" "$archive" | sha256sum -c -)
+    mkdir "$tmp/runner"
+    tar -xzf "$tmp/$archive" -C "$tmp/runner"
+    cp -a "$tmp/runner/." "$HOME/actions-runner/"
+  fi
+  for binary in Runner.Listener Runner.Worker; do
+    local libraries
+    libraries="$(ldd "$HOME/actions-runner/bin/$binary")"
+    [[ "$libraries" != *'not found'* ]] || die "$binary 缺少系统库：$libraries"
+  done
+}
+
+wait_keyring() {
+  local attempt
+  for attempt in {1..25}; do
+    if dbus-send --session --dest=org.freedesktop.secrets --print-reply \
+      /org/freedesktop/secrets org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+      return
+    fi
+    sleep 1
+  done
+  die "Antigravity 专用密钥环未就绪"
+}
+
+serve_keyring() {
+  dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --fork
+  gnome-keyring-daemon --unlock --components=secrets --control-directory="$runtime/keyring" \
+    < "$settings/keyring-password" >/dev/null
+  wait_keyring
+  exec sleep infinity
+}
+
+check_bwrap() {
+  /usr/bin/bwrap --unshare-user --unshare-net --ro-bind / / --proc /proc --dev /dev -- /usr/bin/true ||
+    die "Bubblewrap 预检失败。Ubuntu 24.04 请按手册检查 /usr/bin/bwrap 的 bwrap-userns-restrict AppArmor 配置，保留全局用户命名空间限制。"
+}
+
+preflight() {
+  local temp agent rc group
+  export TRI_AGENT_MANAGED_CLI=1 TRI_AGENT_TIMEOUT_SECONDS=90
+  check_managed_cli
+  temp="$(mktemp -d "$HOME/preflight.XXXXXX")"
+  preflight_temp="$temp"
+  trap 'result=$?; if (( result == 0 )); then rm -rf -- "$preflight_temp"; else printf "预检日志保留在 %s（专用用户可读）\n" "$preflight_temp" >&2; fi' EXIT
+  wait_keyring
+  check_bwrap
+  mkdir "$temp/work"
+  cp "$libexec/package.json" "$libexec/package-lock.json" "$temp/work/"
+  (cd "$temp/work"; /usr/bin/time -f '冷安装耗时 %e 秒，进程峰值 RSS %M KiB' \
+    npm ci --ignore-scripts --no-fund --no-audit --cache "$temp/npm-cache")
+  git init -q "$temp/work"
+  "$agent_bin/codex" login status 2>&1 | grep -Fi 'Logged in using ChatGPT' >/dev/null ||
+    die "请先在专用账号完成 Codex ChatGPT 登录"
+  [[ "$("$agent_bin/opencode" service get disabled)" == true ]] || die "OpenCode 共享后台须保持关闭"
+  printf '%s\n' 'Reply with exactly AI_SOTA_RUNNER_READY. Do not call any tools.' > "$temp/prompt.txt"
+  for agent in codex antigravity opencode; do
+    rc=0
+    /usr/bin/time -f "$agent 耗时 %e 秒，进程峰值 RSS %M KiB" \
+      bash "$libexec/run-agent.sh" "$agent" reviewer "$temp/prompt.txt" "$temp/work" "$temp/$agent.out" \
+      > "$temp/$agent.log" 2>&1 || rc=$?
+    (( rc == 0 )) || die "$agent 短调用失败，退出码 $rc"
+    tr -d '\r' < "$temp/$agent.out" | grep -Fxq AI_SOTA_RUNNER_READY || die "$agent 未返回验收文本"
+    tail -n 1 "$temp/$agent.log"
+  done
+  group="$(awk -F: '$1=="0" {print $3}' /proc/self/cgroup)"
+  if [[ -r "/sys/fs/cgroup$group/memory.peak" ]]; then
+    awk '{printf "预检资源组内存峰值 %.1f MiB\n",$1/1048576}' "/sys/fs/cgroup$group/memory.peak"
+  fi
+  awk '$1=="oom" || $1=="oom_kill" {print; failed+=($2!=0)} END{exit (failed!=0)}' \
+    "/sys/fs/cgroup$group/memory.events"
+}
+
+case "${1:-}" in
+  --help|-h|"") usage; exit 0 ;;
+  _toolchain) [[ "$(id -un)" == "$account" ]] || die "工具链应以专用用户运行"; toolchain "$2"; exit ;;
+  _keyring) [[ "$(id -un)" == "$account" ]] || die "密钥环应以专用用户运行"; serve_keyring; exit ;;
+  _check-cli) [[ "$(id -un)" == "$account" ]] || die "CLI 校验应以专用用户运行"; check_managed_cli; exit ;;
+  _wait-keyring) wait_keyring; exit ;;
+  _preflight) [[ "$(id -un)" == "$account" ]] || die "短调用应以专用用户运行"; preflight; exit ;;
+esac
+[[ "$EUID" == 0 ]] || die "请使用 sudo 执行"
+[[ -r /sys/fs/cgroup/cgroup.controllers && -d /run/systemd/system ]] ||
+  die "需要 systemd 和 cgroup v2 的 Linux 主机"
+
+read_setting() { cat "$settings/$1"; }
+
+lock_runner() {
+  exec 9>/run/lock/ai-sota-runner-install.lock
+  flock -n 9 || die "正在安装、调整模型或运行预检，请稍后重试"
+}
+
+idle_service() {
+  if systemctl is-active --quiet "$service"; then
+    die "Runner 服务仍在运行，请确认 GitHub 上无作业后执行 ai-sota-runner stop"
+  fi
+}
+
+validate_models() {
+  local id_pattern='^[A-Za-z0-9][A-Za-z0-9._:/-]*$'
+  [[ -z "$codex_model" || "$codex_model" =~ $id_pattern ]] || die "Codex 模型 ID 无效"
+  [[ -z "$antigravity_model" || "$antigravity_model" =~ $id_pattern ]] || die "Antigravity 模型 ID 无效"
+  [[ "$opencode_model" =~ ^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "仅支持 opencode-go/ 模型"
+}
+
+read_models() {
+  local codex_line agy_line opencode_line extra
+  [[ -f "$models_file" ]] || die "缺少模型配置，请用原仓库重新运行 install"
+  {
+    IFS= read -r codex_line && [[ "$codex_line" = TRI_AGENT_CODEX_MODEL=* ]] &&
+      IFS= read -r agy_line && [[ "$agy_line" = TRI_AGENT_AGY_MODEL=* ]] &&
+      IFS= read -r opencode_line && [[ "$opencode_line" = TRI_AGENT_OPENCODE_MODEL=* ]] &&
+      ! IFS= read -r extra && [[ -z "$extra" ]]
+  } < "$models_file" || die "模型配置格式错误：$models_file"
+  codex_model="${codex_line#*=}"
+  antigravity_model="${agy_line#*=}"
+  opencode_model="${opencode_line#*=}"
+  validate_models
+}
+
+apply_model_options() {
+  local option value
+  while (($#)); do
+    option="$1"
+    shift
+    [[ -n "${1:-}" ]] || die "$option 缺少模型 ID，请用 default 恢复默认值"
+    value="$1"
+    shift
+    [[ "$value" != default ]] || value=
+    case "$option" in
+      --codex-model) codex_model="$value" ;;
+      --antigravity-model) antigravity_model="$value" ;;
+      --opencode-model) opencode_model="${value:-$default_opencode_model}" ;;
+      *) die "未知模型选项 $option" ;;
+    esac
+  done
+  validate_models
+}
+
+write_models() {
+  local temp
+  temp="$(mktemp "$settings/.models.XXXXXX")"
+  if ! printf 'TRI_AGENT_CODEX_MODEL=%s\nTRI_AGENT_AGY_MODEL=%s\nTRI_AGENT_OPENCODE_MODEL=%s\n' \
+    "$codex_model" "$antigravity_model" "$opencode_model" > "$temp" ||
+    ! mv -f -- "$temp" "$models_file"; then
+    rm -f -- "$temp"
+    die "无法保存模型配置"
+  fi
+}
+
+check_runner_boundary() {
+  local properties required
+  properties="$(systemctl show "$service" -p User -p NoNewPrivileges -p ProtectHome -p ProtectSystem -p PrivateTmp)"
+  for required in "User=$account" NoNewPrivileges=yes ProtectHome=tmpfs ProtectSystem=strict PrivateTmp=yes; do
+    grep -Fx "$required" <<<"$properties" >/dev/null ||
+      die "systemd 未应用 $required；当前主机不满足 Runner 文件与权限隔离要求"
+  done
+}
+
+run_limited() {
+  local unit="$1"
+  shift
+  systemd-run --collect --wait --pipe --unit="$unit" --uid="$account" --gid="$account" \
+    --working-directory="$runner_home" --setenv="HOME=$runner_home" \
+    -p "EnvironmentFile=$models_file" \
+    --setenv="DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" --setenv="XDG_RUNTIME_DIR=$runtime" \
+    -p "CPUQuota=$cpu%" -p "MemoryHigh=${memory_high}M" -p "MemoryMax=${memory_max}M" \
+    -p "MemorySwapMax=${runner_swap}M" -p CPUWeight=10 -p TasksMax=192 \
+    -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectProc=invisible -p ProtectSystem=strict \
+    -p ProtectHome=tmpfs -p "BindPaths=$runner_home" \
+    -p "ReadWritePaths=$runner_home" -p "InaccessiblePaths=$inaccessible_paths" \
+    -p UMask=0077 -p RuntimeMaxSec=30min "$control" "$@"
+}
+
+configure_swap() {
+  (( swap_gib > 0 )) || return 0
+  local requested_mib=$((swap_gib * 1024)) active_kib file_bytes filesystem
+  active_kib="$(awk '$1=="SwapTotal:" {print $2}' /proc/meminfo)"
+  if [[ ! -e "$swapfile" && ! -L "$swapfile" ]]; then
+    (( active_kib >= requested_mib * 1024 - 64 )) && return 0
+    filesystem="$(findmnt -n -o FSTYPE -T /)"
+    [[ "$filesystem" == ext4 || "$filesystem" == xfs ]] ||
+      die "自动 Swap 支持 ext4/xfs，请先手工配置此文件系统的 Swap"
+    local temporary_swap
+    temporary_swap="$(mktemp /${swapfile#/}.XXXXXX)"
+    if ! dd if=/dev/zero of="$temporary_swap" bs=1M count="$requested_mib" status=none ||
+       ! mkswap "$temporary_swap" >/dev/null; then
+      rm -f -- "$temporary_swap"
+      die "创建 Swap 失败，检查磁盘空间"
+    fi
+    mv -T -- "$temporary_swap" "$swapfile"
+  fi
+  [[ -f "$swapfile" && ! -L "$swapfile" && "$(stat -c '%u:%a' "$swapfile")" == 0:600 ]] ||
+    die "现有 $swapfile 必须是 root:0600 的普通文件"
+  file_bytes="$(stat -c %s "$swapfile")"
+  (( file_bytes == requested_mib * 1048576 )) ||
+    die "现有 $swapfile 大小与请求不同，请先按手册处理"
+  if ! swapon --noheadings --raw --show=NAME | grep -Fx "$swapfile" >/dev/null; then
+    swapon "$swapfile"
+  fi
+  if ! awk -v file="$swapfile" '$1==file && $3=="swap" {found=1} END{exit !found}' /etc/fstab; then
+    printf '\n%s none swap sw 0 0\n' "$swapfile" >> /etc/fstab
+  fi
+}
+
+write_units() {
+  cat > "/etc/systemd/system/$keyring" <<UNIT
+[Unit]
+Description=Private Secret Service for AI-SOTA Runner
+
+[Service]
+User=$account
+Group=$account
+WorkingDirectory=$runner_home
+RuntimeDirectory=ai-sota-runner-keyring
+RuntimeDirectoryMode=0700
+Environment=HOME=$runner_home
+Environment=XDG_RUNTIME_DIR=$runtime
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus
+ExecStart=$control _keyring
+Restart=on-failure
+RestartSec=5s
+MemoryMax=64M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=$runner_home
+ReadWritePaths=$runner_home
+UMask=0077
+UNIT
+  cat > "/etc/systemd/system/$service" <<UNIT
+[Unit]
+Description=AI-SOTA GitHub Actions Runner
+AssertPathExists=$settings/ready
+After=network-online.target $keyring
+Wants=network-online.target
+Requires=$keyring
+
+[Service]
+User=$account
+Group=$account
+WorkingDirectory=$runner_home/actions-runner
+Environment=HOME=$runner_home
+Environment=PATH=$tool_path
+Environment=XDG_RUNTIME_DIR=$runtime
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus
+Environment=TRI_AGENT_MANAGED_CLI=1
+EnvironmentFile=$models_file
+ExecStartPre=$control _check-cli
+ExecStartPre=$control _wait-keyring
+ExecStart=$runner_home/actions-runner/run.sh
+Restart=on-failure
+RestartSec=5s
+CPUWeight=10
+CPUQuota=$cpu%
+MemoryHigh=${memory_high}M
+MemoryMax=${memory_max}M
+MemorySwapMax=${runner_swap}M
+TasksMax=192
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=$runner_home
+ReadWritePaths=$runner_home
+InaccessiblePaths=$inaccessible_paths
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  chmod 0644 "/etc/systemd/system/$keyring" "/etc/systemd/system/$service"
+  systemd-analyze verify "/etc/systemd/system/$keyring" "/etc/systemd/system/$service"
+  systemctl daemon-reload
+}
+
+install_runner() {
+  local repo= name= cpu= memory_high= memory_max= swap_gib= token_stdin=false
+  local codex_model= antigravity_model= opencode_model="$default_opencode_model"
+  local model_options=()
+  local option ram_mib cpus arch token config_url source_dir icu value previous_keyring=
+  while (($#)); do
+    option="$1"
+    shift
+    case "$option" in
+      --token-stdin) token_stdin=true ;;
+      --repo|--name|--cpu-percent|--memory-high-mib|--memory-max-mib|--swap-gib|--codex-model|--antigravity-model|--opencode-model)
+        (($#)) || die "$option 缺少值"
+        case "$option" in
+          --repo) repo="$1" ;;
+          --name) name="$1" ;;
+          --cpu-percent) cpu="$1" ;;
+          --memory-high-mib) memory_high="$1" ;;
+          --memory-max-mib) memory_max="$1" ;;
+          --swap-gib) swap_gib="$1" ;;
+          --codex-model|--antigravity-model|--opencode-model) model_options+=("$option" "$1") ;;
+        esac
+        shift ;;
+      *) die "未知选项 $option" ;;
+    esac
+  done
+  [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$ && "${repo#*/}" != . && "${repo#*/}" != .. ]] ||
+    die "请使用 --repo OWNER/REPO"
+  command -v apt-get >/dev/null || die "安装支持 Debian/Ubuntu"
+  case "$(uname -m)" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; *) die "仅支持 x86_64 和 arm64" ;; esac
+  source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  [[ -f "$source_dir/run-agent.sh" && -f "$source_dir/../../package-lock.json" && -f "$source_dir/../../package.json" ]] ||
+    die "请从 AI-SOTA checkout 执行安装"
+  lock_runner
+  idle_service
+  if [[ -f "$settings/repo" ]]; then
+    [[ "$(read_setting repo)" == "$repo" ]] || die "已配置仓库不同，请先按手册注销原 Runner"
+    name="${name:-$(read_setting name)}"
+    [[ "$name" == "$(read_setting name)" ]] || die "已注册 Runner 名称不可通过重装修改"
+    if [[ -f "$models_file" ]]; then
+      read_models
+    elif [[ -s "$settings/model" ]]; then
+      opencode_model="$(read_setting model)"
+    fi
+    cpu="${cpu:-$(read_setting cpu)}"
+    memory_high="${memory_high:-$(read_setting memory-high)}"
+    memory_max="${memory_max:-$(read_setting memory-max)}"
+    swap_gib="${swap_gib:-$(read_setting swap-gib)}"
+  elif id "$account" >/dev/null 2>&1 || [[ -e "/etc/systemd/system/$service" || -e "/etc/systemd/system/$keyring" ]]; then
+    die "已有同名用户或服务且不属于本脚本，请保留原环境并选择新主机"
+  fi
+  name="${name:-$(hostname -s)-ai-sota-agent}"
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || die "Runner 名称无效，请使用 --name"
+  apply_model_options ${model_options[@]+"${model_options[@]}"}
+  for value in "$cpu" "$memory_max" "$memory_high" "$swap_gib"; do
+    [[ -z "$value" || "$value" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "资源参数必须为非负整数"
+  done
+  ram_mib="$(awk '$1=="MemTotal:" {print int($2/1024)}' /proc/meminfo)"
+  cpus="$(nproc)"
+  if (( ram_mib < 2048 )); then
+    cpu="${cpu:-100}"
+    memory_max="${memory_max:-$((ram_mib > 912 ? 784 : ram_mib - 128))}"
+    memory_high="${memory_high:-$((memory_max >= 784 ? 640 : memory_max * 4 / 5))}"
+    swap_gib="${swap_gib:-2}"
+  else
+    cpu="${cpu:-$((cpus >= 4 ? 200 : 100))}"
+    memory_max="${memory_max:-$((ram_mib / 2 < 4096 ? ram_mib / 2 : 4096))}"
+    memory_high="${memory_high:-$((memory_max * 3 / 4))}"
+    swap_gib="${swap_gib:-0}"
+  fi
+  (( cpu >= 1 && cpu <= cpus * 100 && memory_high >= 256 &&
+     memory_high <= memory_max && memory_max < ram_mib && swap_gib <= 64 )) ||
+    die "资源参数超出本机范围"
+  runner_swap=$((swap_gib * 768))
+  printf 'Runner 资源：CPUQuota=%s%% MemoryHigh=%s MiB MemoryMax=%s MiB Swap 配额=%s MiB\n' \
+    "$cpu" "$memory_high" "$memory_max" "$runner_swap"
+
+  if "$token_stdin" && [[ ! -s "$runner_home/actions-runner/.runner" ]]; then
+    IFS= read -r token || [[ -n "${token:-}" ]] || die "未收到注册令牌"
+    [[ "$token" =~ ^[A-Za-z0-9_-]{10,512}$ ]] || die "注册令牌格式无效"
+  fi
+  exec </dev/null
+
+  install -d -m 0700 "$settings"
+  rm -f -- "$settings/ready"
+  printf '%s\n' "$name" > "$settings/name"
+  write_models
+  printf '%s\n' "$cpu" > "$settings/cpu"
+  printf '%s\n' "$memory_high" > "$settings/memory-high"
+  printf '%s\n' "$memory_max" > "$settings/memory-max"
+  printf '%s\n' "$swap_gib" > "$settings/swap-gib"
+  printf '%s\n' "$repo" > "$settings/repo"
+  if ! id "$account" >/dev/null 2>&1; then
+    [[ ! -e "$runner_home" && ! -L "$runner_home" ]] || die "预期用户家目录已存在"
+    useradd --create-home --user-group --home-dir "$runner_home" --shell /usr/sbin/nologin "$account"
+  fi
+  [[ "$(getent passwd "$account" | cut -d: -f6)" == "$runner_home" &&
+     "$(id -Gn "$account")" == "$account" &&
+     "$(passwd -S "$account" | awk '{print $2}')" == L &&
+     -d "$runner_home" && ! -L "$runner_home" ]] ||
+    die "Runner 账号须使用独立家目录、锁定密码且仅属同名组"
+  chmod 0700 "$runner_home"
+  if as_runner sudo -n -- id -u >/dev/null 2>&1; then
+    die "Runner 账号可以 sudo"
+  fi
+  configure_swap
+  apt-get -q update
+  apt-get install -y --no-upgrade --no-install-recommends ca-certificates curl git jq xz-utils \
+    libatomic1 bubblewrap dbus gnome-keyring openssl python3 ripgrep time
+  if ! ldconfig -p | grep 'libicuuc.so' >/dev/null; then
+    icu="$(apt-cache search --names-only '^libicu[0-9]+$' | awk '{print $1}' | sort -V | tail -n 1)"
+    [[ -n "$icu" ]] || die "找不到 ICU 运行库"
+    apt-get install -y --no-upgrade --no-install-recommends "$icu"
+  fi
+
+  install -d -m 0755 "$libexec"
+  install -m 0755 "${BASH_SOURCE[0]}" "$control"
+  install -m 0755 "$source_dir/run-agent.sh" "$libexec/run-agent.sh"
+  install -m 0644 "$source_dir/../../package.json" "$source_dir/../../package-lock.json" "$libexec/"
+  if [[ ! -s "$settings/keyring-password" ]]; then
+    openssl rand -hex 32 > "$settings/keyring-password"
+  fi
+  chgrp "$account" "$settings" "$settings/keyring-password"
+  chmod 0710 "$settings"
+  chmod 0640 "$settings/keyring-password"
+
+  run_limited ai-sota-runner-toolchain _toolchain "$arch"
+  if as_runner test -s "$runner_home/actions-runner/.runner"; then
+    config_url="$(as_runner jq -er '.GitHubUrl // .gitHubUrl' "$runner_home/actions-runner/.runner")"
+    [[ "${config_url%/}" == "https://github.com/$repo" ]] || die "已登记仓库与请求不一致"
+  else
+    if ! "$token_stdin"; then
+      [[ -r /dev/tty ]] || die "无终端，请使用 --token-stdin"
+      IFS= read -rs -p '请输入 GitHub 仓库 Runner 短效注册令牌：' token </dev/tty || die "未收到注册令牌"
+      printf '\n' >&2
+    fi
+    [[ "$token" =~ ^[A-Za-z0-9_-]{10,512}$ ]] || die "注册令牌格式无效"
+    as_runner /bin/bash -c 'cd "$HOME/actions-runner"; exec ./config.sh "$@"' runner \
+      --url "https://github.com/$repo" --token "$token" --name "$name" \
+      --labels ai-sota-agent --unattended --work _work
+    unset token
+  fi
+  if [[ -f "/etc/systemd/system/$keyring" ]]; then
+    previous_keyring="$(<"/etc/systemd/system/$keyring")"
+  fi
+  write_units
+  if [[ -n "$previous_keyring" && "$previous_keyring" != "$(<"/etc/systemd/system/$keyring")" ]]; then
+    systemctl restart "$keyring"
+  else
+    systemctl start "$keyring"
+  fi
+  as_runner "$control" _wait-keyring
+  touch "$settings/ready"
+  printf '安装完成。用 sudo %s login 登录三家订阅，再执行 start。\n' "$control"
+}
+
+command_name="$1"
+shift
+if [[ "$command_name" == install ]]; then
+  install_runner "$@"
+  exit
+fi
+[[ -s "$settings/repo" && -x "$control" ]] || die "请先执行 install"
+if [[ "$command_name" == login || "$command_name" == verify || "$command_name" == start || "$command_name" == stop ||
+  ( "$command_name" == models && $# -gt 0 ) ]]; then
+  lock_runner
+fi
+if [[ "$command_name" == login || "$command_name" == verify || "$command_name" == start || "$command_name" == models ]]; then
+  [[ -f "$settings/ready" ]] || die "安装尚未完成，请重新运行 install"
+fi
+case "$command_name" in
+  login)
+    [[ $# == 1 && -t 0 && -t 1 ]] || die "请在交互终端指定 codex、antigravity 或 opencode"
+    idle_service
+    cd "$runner_home"
+    systemctl start "$keyring"
+    as_runner "$control" _wait-keyring
+    case "$1" in
+      codex) as_runner "$agent_bin/codex" login --device-auth ;;
+      antigravity) as_runner "$agy_bin" ;;
+      opencode) as_runner "$agent_bin/opencode" auth login opencode-go ;;
+      *) die "未知订阅 $1" ;;
+    esac ;;
+  models)
+    if (($#)); then
+      idle_service
+      read_models
+      apply_model_options "$@"
+      write_models
+    else
+      read_models
+    fi
+    printf 'Codex: %s\nAntigravity: %s\nOpenCode: %s\n' \
+      "${codex_model:-CLI 默认}" "${antigravity_model:-CLI 默认}" "$opencode_model" ;;
+  verify|start)
+    [[ $# == 0 ]] || die "$command_name 不接受参数"
+    idle_service
+    read_models
+    check_runner_boundary
+    systemctl start "$keyring"
+    cpu="$(read_setting cpu)"
+    memory_high="$(read_setting memory-high)"
+    memory_max="$(read_setting memory-max)"
+    runner_swap=$(( $(read_setting swap-gib) * 768 ))
+    run_limited ai-sota-runner-preflight _preflight
+    if [[ "$command_name" == start ]]; then
+      systemctl start "$service"
+      systemctl enable "$service"
+    fi ;;
+  status)
+    systemctl show "$service" -p ActiveState -p UnitFileState -p User -p CPUQuotaPerSecUSec \
+      -p MemoryHigh -p MemoryMax -p MemoryPeak -p MemorySwapMax -p MemorySwapPeak \
+      -p NoNewPrivileges -p ProtectHome -p ProtectSystem -p PrivateTmp -p InaccessiblePaths
+    swapon --show ;;
+  stop) systemctl disable --now "$service" ;;
+  *) usage >&2; exit 2 ;;
+esac

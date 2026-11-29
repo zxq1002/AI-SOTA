@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -48,6 +48,49 @@ test('run-agent.sh：macOS Bash 3.2 UTF-8 成功日志不因全角括号触发 u
     assert.equal(result.status, 0, result.stderr);
   } finally {
     rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test('run-agent.sh：Builder 和 Reviewer 传递三家模型并使用专用 CLI', (t) => {
+  const body = `
+printf '%s\\n' "$@" > "$PWD/captured-args.txt"
+if [ "\${0##*/}" = codex ]; then
+  while [ "$1" != -o ]; do shift; done
+  printf 'ready\\n' > "$2"
+else
+  printf 'ready\\n'
+fi`;
+  for (const [agent, bin, option, variable, model] of [
+    ['codex', 'codex', '-m', 'TRI_AGENT_CODEX_MODEL', 'codex-test'],
+    ['antigravity', 'agy', '--model', 'TRI_AGENT_AGY_MODEL', 'agy-test'],
+    ['opencode', 'opencode', '--model', 'TRI_AGENT_OPENCODE_MODEL', 'opencode-go/test'],
+  ]) {
+    const fixture = setupAgent(body, bin);
+    t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+    const systemBin = join(fixture.dir, 'system-bin');
+    const localBin = join(fixture.dir, '.local/bin', bin);
+    mkdirSync(systemBin);
+    writeFileSync(join(systemBin, bin), '#!/bin/sh\nexit 77\n', { mode: 0o755 });
+    let installedBin = localBin;
+    if (agent !== 'antigravity') {
+      const managedBin = join(fixture.dir, '.local/tri-agent/agents/node_modules/.bin');
+      mkdirSync(managedBin, { recursive: true });
+      installedBin = join(managedBin, bin);
+      renameSync(localBin, installedBin);
+      writeFileSync(localBin, '#!/bin/sh\nexit 78\n', { mode: 0o755 });
+    }
+    const env = { TRI_AGENT_MANAGED_CLI: '1', PATH: `${systemBin}:/usr/bin:/bin`, [variable]: model };
+    for (const role of ['builder', 'reviewer']) {
+      const result = run(fixture, env, { agent, role });
+      assert.equal(result.status, 0, result.stderr);
+      const args = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8').split('\n');
+      assert.ok(args.includes(option), `${agent}/${role} 未收到模型参数`);
+      assert.equal(args[args.indexOf(option) + 1], model, `${agent}/${role}`);
+    }
+    rmSync(installedBin);
+    const missing = run(fixture, env, { agent });
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /未安装 CLI/);
   }
 });
 
