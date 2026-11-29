@@ -343,9 +343,11 @@ cleanup_interactive_files() {
 
 interactive_models() {
   local catalog_json="$1" line rc py_script
+  interactive_catalog_file=
+  interactive_result_file=
+  trap 'cleanup_interactive_files' RETURN INT TERM EXIT
   interactive_catalog_file="$(mktemp "$settings/.catalog.XXXXXX")"
   interactive_result_file="$(mktemp "$settings/.interactive-models.XXXXXX")"
-  trap 'cleanup_interactive_files' RETURN INT TERM EXIT
   printf '%s\n' "$catalog_json" > "$interactive_catalog_file"
   IFS= read -r -d '' py_script <<'PY' || true
 import json, re, sys

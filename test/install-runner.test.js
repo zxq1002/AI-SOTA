@@ -297,6 +297,7 @@ for line in sys.stdin:
                     {'id': 'gpt-5.4', 'model': 'gpt-5.4', 'displayName': 'GPT-5.4', 'hidden': False},
                     {'id': 'codex-auto-review', 'model': 'codex-auto-review', 'displayName': 'Auto Review', 'hidden': True},
                     {'id': 'gpt-5.4-fallback', 'model': 'bad model id!', 'displayName': 'Fallback ID'},
+                    {'id': 'bad id!', 'model': 'gpt-5.4-model-fallback', 'displayName': 'Model Field Fallback'},
                 ],
                 'nextCursor': 'page-2',
             }}), flush=True)
@@ -382,6 +383,7 @@ test('models --list 等待密钥环就绪、隔离查询三家目录、过滤隐
   assert.equal(first.status, 0, first.stderr);
   assert.match(first.stdout, /gpt-5\.4  \(GPT-5\.4\)/);
   assert.match(first.stdout, /gpt-5\.4-fallback  \(Fallback ID\)/);
+  assert.match(first.stdout, /gpt-5\.4-model-fallback  \(Model Field Fallback\)/);
   assert.match(first.stdout, /gpt-5\.4-mini  \(GPT-5\.4 Mini\)/);
   assert.doesNotMatch(first.stdout, /codex-auto-review/);
   assert.match(first.stdout, /gemini-3\.1-pro  \(Gemini 3\.1 Pro\)/);
@@ -405,9 +407,12 @@ test('models --list 等待密钥环就绪、隔离查询三家目录、过滤隐
   assert.ok(flags1.some((line) => line.startsWith('EnvironmentFile=') && line.endsWith('/models.env')));
   assert.ok(flags1.some((line) => line.startsWith('InaccessiblePaths=') && line.includes('-/etc/ai-sota-routes.secrets.json')));
 
-  // 再次执行应产生不同瞬态单元名，避免并发冲突
+  // 再次执行应产生不同瞬态单元名，且单目标查询不输出其他 Provider
   const second = run(['models', '--list', 'opencode']);
   assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /=== OpenCode \(opencode-go\/\)/);
+  assert.doesNotMatch(second.stdout, /=== Codex/);
+  assert.doesNotMatch(second.stdout, /=== Antigravity/);
   const flags2 = readFileSync(join(root, 'list-models-flags'), 'utf8').trim().split('\n');
   const unit2 = flags2.find((line) => line.startsWith('--unit='));
   assert.match(unit2, /^--unit=ai-sota-runner-models-\d+$/);
@@ -544,4 +549,27 @@ test('models --list 与 --interactive 支持超过 128 KiB 的大目录 JSON 且
   assert.equal(readFileSync(models, 'utf8'), modelFile(`large-model-1000-${'m'.repeat(40)}`));
   const leftover = readdirSync(settings).filter((name) => name.startsWith('.catalog.') || name.startsWith('.interactive-models.'));
   assert.deepEqual(leftover, []);
+});
+
+test('models --interactive 在三家目录全部不可用时仍支持手工输入并保存', (t) => {
+  const { root, ok, models } = fixture(t);
+  ok(install);
+  const command = join(root, 'scripts/ci/install-runner.sh');
+  const baseEnv = {
+    FIXTURE: root,
+    BASH_ENV: join(root, 'mock-system'),
+    HOME: join(root, 'runner'),
+    PATH: '/usr/bin:/bin',
+  };
+  const manualAll = runInPty(
+    '/bin/bash',
+    [command, 'models', '--interactive'],
+    ['m', 'gpt-5.4', 'm', 'gemini-3.1-pro', 'm', 'opencode-go/glm-5.3', 'y'],
+    baseEnv,
+  );
+  assert.equal(manualAll.status, 0, manualAll.stdout);
+  assert.match(manualAll.stdout, /Codex[\s\S]*\[不可用\]/);
+  assert.match(manualAll.stdout, /Antigravity[\s\S]*\[不可用\]/);
+  assert.match(manualAll.stdout, /OpenCode[\s\S]*\[不可用\]/);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', 'opencode-go/glm-5.3'));
 });
