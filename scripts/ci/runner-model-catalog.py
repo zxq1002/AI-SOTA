@@ -279,7 +279,7 @@ def query_opencode(cwd, timeout, env):
             pass
     if not models:
         for raw_line in output.splitlines():
-            mid = clean_text(raw_line, 128)
+            mid = clean_text(raw_line, 256)
             if not mid or mid.startswith('#'):
                 continue
             if not valid_opencode_go_model(mid) or mid in seen:

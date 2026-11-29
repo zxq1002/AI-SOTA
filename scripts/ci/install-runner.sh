@@ -314,11 +314,15 @@ titles = {
     'opencode': 'OpenCode (opencode-go/)',
 }
 
-def current_mark(mid, cur):
-    base, sep, variant = cur.partition('#')
-    if mid != base:
+def current_mark(mid, cur, exact_ids, allow_variant):
+    if mid == cur:
+        return ' *'
+    if not allow_variant:
         return ''
-    return f' * (#{variant})' if sep else ' *'
+    base, sep, variant = cur.partition('#')
+    if sep and cur not in exact_ids and mid == base:
+        return f' * (#{variant})'
+    return ''
 
 providers = data.get('providers', {})
 for key in ('codex', 'antigravity', 'opencode'):
@@ -334,10 +338,11 @@ for key in ('codex', 'antigravity', 'opencode'):
         err = info.get('error') or '查询失败'
         print(f'  [不可用] {err}')
         continue
+    exact_ids = {item.get('id', '') for item in info.get('models', [])}
     for idx, item in enumerate(info.get('models', []), 1):
         mid = item.get('id', '')
         name = item.get('name', '') or mid
-        mark = current_mark(mid, cur)
+        mark = current_mark(mid, cur, exact_ids, key == 'opencode')
         if name != mid:
             print(f'  {idx}. {mid}  ({name}){mark}')
         else:
@@ -391,11 +396,15 @@ def valid_manual(key, val):
         return len(val) <= 128 and bool(opencode_re.fullmatch(val))
     return bool(generic_re.fullmatch(val)) and val not in ('default', 'auto')
 
-def current_mark(mid, cur):
-    base, sep, variant = cur.partition('#')
-    if mid != base:
+def current_mark(mid, cur, exact_ids, allow_variant):
+    if mid == cur:
+        return ' *'
+    if not allow_variant:
         return ''
-    return f' * (#{variant})' if sep else ' *'
+    base, sep, variant = cur.partition('#')
+    if sep and cur not in exact_ids and mid == base:
+        return f' * (#{variant})'
+    return ''
 
 selected = dict(current)
 try:
@@ -408,10 +417,11 @@ try:
             err = info.get('error') or '查询失败'
             print(f'  [不可用] {err}')
         else:
+            exact_ids = {item.get('id', '') for item in models}
             for idx, item in enumerate(models, 1):
                 mid = item.get('id', '')
                 name = item.get('name', '') or mid
-                mark = current_mark(mid, cur)
+                mark = current_mark(mid, cur, exact_ids, key == 'opencode')
                 if name != mid:
                     print(f'  {idx}. {mid}  ({name}){mark}')
                 else:
