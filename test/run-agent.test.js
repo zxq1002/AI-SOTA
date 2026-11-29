@@ -63,7 +63,7 @@ fi`;
   for (const [agent, bin, option, variable, model] of [
     ['codex', 'codex', '-m', 'TRI_AGENT_CODEX_MODEL', 'codex-test'],
     ['antigravity', 'agy', '--model', 'TRI_AGENT_AGY_MODEL', 'agy-test'],
-    ['opencode', 'opencode', '--model', 'TRI_AGENT_OPENCODE_MODEL', 'opencode-go/test'],
+    ['opencode', 'opencode', '--model', 'TRI_AGENT_OPENCODE_MODEL', 'opencode-go/deepseek-v4.1-flash#high'],
   ]) {
     const fixture = setupAgent(body, bin);
     t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));

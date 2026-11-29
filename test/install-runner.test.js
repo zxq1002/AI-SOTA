@@ -7,6 +7,7 @@ import test from 'node:test';
 
 const installer = new URL('../scripts/ci/install-runner.sh', import.meta.url);
 const goDefault = 'opencode-go/deepseek-v4.1-flash';
+const goHigh = `${goDefault}#high`;
 const repo = 'owner/private-repo';
 
 function modelFile(codex = '', agy = '', opencode = goDefault) {
@@ -138,17 +139,17 @@ systemctl() {
 
 const install = ['install', '--repo', repo, '--name', 'test-runner', '--swap-gib', '0'];
 
-test('安装器保存三家模型，预检和 Runner 服务读取同一个文件', (t) => {
+test('首次安装与后续调整保留 OpenCode variant，预检和 Runner 服务读取同一配置', (t) => {
   const { root, ok, run, models, log, unit } = fixture(t);
-  ok([...install, '--codex-model', 'codex-test', '--antigravity-model', 'agy-test', '--opencode-model', 'opencode-go/test']);
-  const expected = modelFile('codex-test', 'agy-test', 'opencode-go/test');
+  ok([...install, '--codex-model', 'codex-test', '--antigravity-model', 'agy-test', '--opencode-model', goHigh]);
+  const expected = modelFile('codex-test', 'agy-test', goHigh);
   assert.equal(readFileSync(models, 'utf8'), expected);
   assert.equal(statSync(models).mode & 0o777, 0o600);
   const unitLines = readFileSync(unit, 'utf8').split('\n');
   assert.ok(unitLines.includes(`EnvironmentFile=${models}`));
   assert.ok(unitLines.includes('Environment=TRI_AGENT_MANAGED_CLI=1'));
   assert.ok(unitLines.includes(`ExecStartPre=${join(root, 'control')} _check-cli`));
-  assert.match(ok(['models']), /Codex: codex-test\nAntigravity: agy-test\nOpenCode: opencode-go\/test/);
+  assert.equal(ok(['models']), `Codex: codex-test\nAntigravity: agy-test\nOpenCode: ${goHigh}\n`);
 
   assert.notEqual(run(['start'], { PREFLIGHT_FAIL: '1' }).status, 0);
   assert.equal(readFileSync(log, 'utf8'), `preflight\n${expected}`);
@@ -163,9 +164,14 @@ test('安装器保存三家模型，预检和 Runner 服务读取同一个文件
   assert.equal(readFileSync(models, 'utf8'), expected);
   ok(['stop']);
   ok(['models', '--codex-model', 'new']);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('new', 'agy-test', goHigh));
+  const newOpenCode = 'opencode-go/test#high';
+  ok(['models', '--opencode-model', newOpenCode]);
+  const updated = modelFile('new', 'agy-test', newOpenCode);
+  assert.equal(readFileSync(models, 'utf8'), updated);
+  ok(['verify']);
   ok(['start']);
-  const updated = modelFile('new', 'agy-test', 'opencode-go/test');
-  assert.ok(readFileSync(log, 'utf8').endsWith(`preflight\n${updated}runner\n${updated}`));
+  assert.ok(readFileSync(log, 'utf8').endsWith(`preflight\n${updated}preflight\n${updated}runner\n${updated}`));
 });
 
 test('已安装的 Runner 可部分调整模型、拒绝非法值并恢复默认值', (t) => {
@@ -178,6 +184,10 @@ test('已安装的 Runner 可部分调整模型、拒绝非法值并恢复默认
   assert.equal(readFileSync(models, 'utf8'), expected);
   for (const [option, value] of [
     ['--opencode-model', 'other/test'],
+    ['--opencode-model', 'other/test#high'],
+    ['--opencode-model', 'opencode-go/test#'],
+    ['--opencode-model', 'opencode-go/test#high#low'],
+    ['--opencode-model', 'opencode-go/test#high\nTRI_AGENT_AGY_MODEL=other'],
     ['--codex-model', 'test\nTRI_AGENT_AGY_MODEL=other'],
     ['--antigravity-model', ''],
   ]) {
@@ -452,18 +462,22 @@ test('命令行模型校验统一限制总长 128 字符并拒绝 auto 保留字
   const maxValid = 'a'.repeat(128);
   const opencodeTooLong = `opencode-go/${'a'.repeat(117)}`; // 总长 129
   const opencodeMaxValid = `opencode-go/${'a'.repeat(116)}`; // 总长 128
+  const variantMaxValid = `opencode-go/${'a'.repeat(111)}#high`;
   for (const [opt, val] of [
     ['--codex-model', 'auto'],
     ['--antigravity-model', 'auto'],
     ['--codex-model', tooLong],
     ['--antigravity-model', tooLong],
     ['--opencode-model', opencodeTooLong],
+    ['--opencode-model', variantMaxValid + 'x'],
   ]) {
     assert.notEqual(run(['models', opt, val]).status, 0);
     assert.equal(readFileSync(models, 'utf8'), initial);
   }
   ok(['models', '--codex-model', maxValid, '--opencode-model', opencodeMaxValid]);
   assert.equal(readFileSync(models, 'utf8'), modelFile(maxValid, '', opencodeMaxValid));
+  ok(['models', '--opencode-model', variantMaxValid]);
+  assert.equal(readFileSync(models, 'utf8'), modelFile(maxValid, '', variantMaxValid));
 });
 
 test('models --interactive 支持 PTY 选择、手工输入校验、取消不落盘与运行中拒绝', (t) => {
@@ -499,6 +513,16 @@ test('models --interactive 支持 PTY 选择、手工输入校验、取消不落
   assert.match(save.stdout, /输入无效/);
   assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', 'opencode-go/glm-5.3'));
 
+  const saveVariant = runInPty(
+    '/bin/bash',
+    [command, 'models', '--interactive'],
+    ['0', '0', 'm', `${goDefault}#`, 'm', goHigh, 'y'],
+    baseEnv,
+  );
+  assert.equal(saveVariant.status, 0, saveVariant.stdout);
+  assert.match(saveVariant.stdout, /输入无效/);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', goHigh));
+
   // 取消确认（n）不修改配置
   const cancel = runInPty(
     '/bin/bash',
@@ -508,7 +532,7 @@ test('models --interactive 支持 PTY 选择、手工输入校验、取消不落
   );
   assert.equal(cancel.status, 0, cancel.stdout);
   assert.match(cancel.stdout, /已取消，未修改配置/);
-  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', 'opencode-go/glm-5.3'));
+  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', goHigh));
 
   // 确认恢复默认（d/d/d + y）
   const reset = runInPty(
