@@ -49,7 +49,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 模型执行 Job 固定运行在 `[self-hosted, ai-sota-agent]`。安装、登录和资源配置见[自托管 Runner 安装手册](tri-agent-runner-install.md)。要求：
 
-- 优先使用独立工作站或专用开发机。确需同机运行时，只接可信私有仓库，并按安装手册验证独立 UID、生产路径访问边界和高峰资源余量；
+- 优先使用独立工作站或专用开发机；也允许复用生产服务器，但必须满足[方案 §3.2](tri-agent-dev-workflow-proposal.md)与[安装手册 §4](tri-agent-runner-install.md#4-资源档位与生产同机)的私有开发仓库、独立用户、cgroup 配额、生产路径/凭据隔离、网络边界和高峰余量约束。任一项不满足时改用独立开发机或虚拟机；
 - Node.js 26、Python 3、Git 已安装；
 - 使用专用 OS 用户运行 Runner，`HOME` 下只放三家工具的**官方订阅登录态**：
   - `codex login`

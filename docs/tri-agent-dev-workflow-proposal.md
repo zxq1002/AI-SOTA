@@ -1,6 +1,6 @@
-# AI-SOTA 三工具自动化研发工作流设计方案（v2.3）
+# AI-SOTA 三工具自动化研发工作流设计方案（v2.4）
 
-> 版本 v1.45.1 · 更新日期 2026-11-29 · 状态：v2.3（运行手册见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)；正式启用必需检查前仍需在隔离仓库完成验收） · 返回 [README](../README.md)
+> 版本 v1.45.1 · 更新日期 2026-11-29 · 状态：v2.4（运行手册见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)；正式启用必需检查前仍需在隔离仓库完成验收） · 返回 [README](../README.md)
 
 ## 1. 背景与目标
 
@@ -10,11 +10,11 @@ AI-SOTA 当前已具备成熟的本地校验与部署能力（`npm test`、`npm 
 
 1. **双审交叉门禁**：方案设计与程序开发两阶段均由 `{codex, antigravity, opencode}` 中的 **1 个工具产出（Builder）**、**另外 2 个工具独立审核（Reviewer）**同一 `head_sha`，双审通过方可推进；
 2. **人工把控关键节点**：自动完成建分支、开 PR、汇总双审、跑测试与回写上线结果；维护者只负责确认需求、合并 PR 与显式发起上线；
-3. **只消耗既有订阅额度**：三家工具全部运行在非生产机上，**仅使用各家官方订阅凭据**（禁止按量 API 回退），并核验订阅侧超额自动扣费开关均已关闭。
+3. **只消耗既有订阅额度**：三家工具只运行在受控 Runner 主机（工作站、专用开发机，或满足 §3.2 约束的生产服务器）的专用用户下，**仅使用各家官方订阅凭据**（禁止按量 API 回退），并核验订阅侧超额自动扣费开关均已关闭。
 
 **非目标与已裁减项（相对 v1.3 收敛）**：
 
-- 不在生产服务器上部署自动开发 Runner（生产机独立账号仍不足以隔离自动开发与依赖执行）；
+- 不把自动开发 Runner 与生产服务置于同一信任边界：允许复用生产服务器，但仅限满足 §3.2 的私有开发仓库、独立用户、资源配额、生产路径/凭据隔离与串行约束；任一项不满足时使用独立开发机或虚拟机；
 - 不引入 `auto-start`、六种斜杠命令、多 Bot 身份、每日定时巡检、PushPlus 通知、GitHub Environment 二次审批与自动合并开关；
 - 不改动 AI-SOTA 业务运行时代码（`src/`、`discuss/`）及现有部署回滚边界。
 
@@ -46,7 +46,7 @@ flowchart LR
 ```mermaid
 flowchart TB
     M["维护者手动触发<br/>GitHub Actions UI / gh workflow run"]
-    M -->|"tri-agent-dev.yml<br/>draft_design / implement_code / review_pr"| AGENT["非生产机 / 工作站 Self-hosted Runner<br/>[self-hosted, ai-sota-agent]<br/>模型执行 Job（permissions: contents:read · persist-credentials:false）"]
+    M -->|"tri-agent-dev.yml<br/>draft_design / implement_code / review_pr"| AGENT["受控 Self-hosted Runner<br/>工作站 / 专用开发机 / 生产服务器（须满足 §3.2）<br/>[self-hosted, ai-sota-agent]<br/>模型执行 Job（permissions: contents:read · persist-credentials:false）"]
     AGENT -->|"上传经校验的结构化产物"| CTRL["可信发布/记账 Job（从 main 加载控制逻辑）<br/>单一发布身份 · 写持久纳管标记 / 推分支 / 开 PR / 发评论"]
     CTRL -->|"显式 workflow_dispatch 接力<br/>写入前重读 PR 当前 head.sha"| GATE["GitHub-hosted Runner (ubuntu-latest)<br/>写入固定 Commit Status：ci & tri-agent-gate"]
     PR["普通人工 PR<br/>pull_request 事件"] -->|"原生触发"| GATE
@@ -65,7 +65,14 @@ flowchart TB
 
 ### 3.2 Job 级权限与待审代码物理隔离（P1-2 / P2 闭环）
 
-- **不部署在生产服务器**：订阅 Runner 仅运行在维护者工作站（macOS/Linux）或现有非生产机上，遵循 [GitHub Self-hosted Runner 加固说明](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)，全局串行 `concurrency` 一次只处理 1 个任务；
+- **部署位置与生产服务器复用约束**：订阅 Runner 可运行在维护者工作站（macOS/Linux）、专用开发机，或复用生产服务器；复用生产服务器必须同时满足以下约束（安装手册 §4 提供对应参数、检查与同机示例）：
+  1. **私有开发仓库**：Runner 只注册到自己的私有开发仓库（`--repo`），不注册到公开仓库或生产业务仓库；仓库 Actions 权限保持最小化；
+  2. **独立用户**：安装器建立独立的 `ai-sota-runner` 用户/组，Runner、预检与三家 CLI 均以该 UID 运行；不加入 `sudo`、`docker` 或生产服务组；
+  3. **资源配额**：通过 systemd cgroup 设置 `CPUQuota`、`MemoryHigh`、`MemoryMax`、`MemorySwapMax`、`TasksMax`，并在生产高峰保留余量；安装器按本机配置生成初值，可用安装参数覆盖；
+  4. **生产路径与凭据隔离**：启用 `ProtectSystem=strict`、`ProtectHome=tmpfs`、`PrivateTmp`、`NoNewPrivileges`、`ProtectProc=invisible`，并用 `InaccessiblePaths` 阻断生产站点/执行器目录、环境文件、路由登记与容器 socket；Runner 只保存三家订阅登录态，不接触生产凭据；
+  5. **网络与并发边界**：文件系统隔离不隔离本机网络，生产 API 须独立鉴权并配置防火墙；模型 Job 全局串行，避让生产高峰；
+  6. **启用前验收**：冷安装与三家短调用通过，核对 cgroup 内存峰值/OOM、生产健康与高峰余量，并按安装手册 §4 确认生产数据、备份和凭据路径不可被 Runner 账号访问；
+  任一项不满足时，改用独立开发机或虚拟机，不启用生产同机 Runner。生产同机不改变 `deploy.yml` 手动部署、健康核验与回滚边界；
 - **模型执行 Job 权限写实（P2 闭环）**：
   - 工作流模板在模型执行 Job 上**显式禁用仓库写权限**（`permissions: { contents: read }`，遵循 [GitHub 令牌权限说明](https://docs.github.com/en/actions/tutorials/authenticate-with-github_token)，不依赖单靠 `unset GITHUB_TOKEN` 限权）；
   - 检出步骤强制设置 `persist-credentials: false`；
@@ -131,7 +138,7 @@ flowchart TB
 5. **以实体事实判断进度**：真实状态完全由 GitHub 实体（Issue 开闭、PR 状态、当前 `head_sha`、持久纳管标记与可信运行记录）决定；标签与 PR 评论仅作人类可视化展示；
 6. **门禁启用时机**：在隔离仓库用真实分支保护完成全部验收后，再在正式仓库 `main` 启用 `ci` 与 `tri-agent-gate` 为必需检查。
 
-## 5. 有界修订、两类断点续做与订阅计费防线
+## 5. 有界修订、恢复入口与订阅计费防线
 
 ### 5.1 每个 PR 最多自动修订 2 次
 
@@ -139,12 +146,14 @@ flowchart TB
 - 有阻塞且仍有额度时，由原 Builder 按当前意见修订。可信发布 Job 成功推送新 SHA 后计一次，再对该 SHA 触发 CI 和双审。每个新 PR 从初始 SHA 起算，原 PR 重跑或重开沿用既有记录。
 - 两次后仍有阻塞时停止自动修订，按[运行手册](tri-agent-dev-workflow.md#用完两次自动修订后的处理)在原 PR 人工修订并复审。
 
-### 5.2 两类断点续做：PR 创建前 vs PR 创建后
+### 5.2 中断后的恢复入口：按修订 SHA 是否已推送区分
 
-`scripts/ci/run-agent.sh` 统一退出码：`0`（成功且通过 JSON 校验）、`10`（`AUTH_EXPIRED` 登录态过期）、`11`（`QUOTA_EXHAUSTED` 订阅窗口限流/额度耗尽）、其他非零（执行异常）。遇 `10`/`11` 时停在原处、保留现场，按阶段分两条路径续做：
+`scripts/ci/run-agent.sh` 统一退出码：`0`（成功且通过 JSON 校验）、`10`（`AUTH_EXPIRED` 登录态过期）、`11`（`QUOTA_EXHAUSTED` 订阅窗口限流/额度耗尽）、其他非零（执行异常）。遇 `10`/`11` 时停在原处、保留现场，并按以下四类入口恢复：
 
-- **PR 创建前中断（Builder 在开 PR 前额度耗尽或登录失效）**：此时尚无 `pr_number` 可供 `review_pr` 使用。维护者恢复后直接重新触发原入口 `draft_design` 或 `implement_code`（传同一 `issue_number`），控制逻辑自动探测并复用已有分支或已提交工作成果继续完成开 PR；
-- **PR 创建后中断（单家或两家 Reviewer 缺席/失败）**：保留分支、PR、持久纳管标记与另一家已产出的有效权威审核记录；维护者恢复后对该 PR 执行 `review_pr`，仅补跑缺席或失败方，补齐后再按 §5.1 决定是否进入自动修订或放行。
+- **PR 创建前失败**：此时尚无 `pr_number` 可供 `review_pr` 使用。维护者恢复后直接重新触发原入口 `draft_design` 或 `implement_code`（传同一 `issue_number`），控制逻辑自动探测并复用已有分支或已提交工作成果继续完成开 PR；
+- **自动修订推送前失败**：重新触发原入口；当前 SHA 仍须具备两家有效回执、至少一条阻塞意见和剩余修订次数。任一家回执缺失时，先运行 `review_pr` 补齐；
+- **修订已推送，复审缺失或未完成**：保留已推送的修订提交与纳管标记，对原 PR 运行 `review_pr` 补齐当前 SHA 的回执；CI 接力中断时，对该 SHA 重新触发 `ci.yml`；
+- **双审通过但 CI 失败**：偶发执行异常只需重跑同一 SHA 的 CI；确需改代码时，由维护者在原 PR 分支修正并推送新提交，再运行 `review_pr`，核对新 SHA 的 `ci` 与 `tri-agent-gate`。
 
 ### 5.3 计费目标：仅使用订阅凭据，禁止按量回退
 
@@ -156,7 +165,7 @@ flowchart TB
 2. **订阅侧超额扣费开关核验（启用前必查）**：
    - **OpenCode Go**：控制台确认 **Extra Usage** 已关闭（[OpenCode Go 用量规则](https://opencode.ai/docs/console/go/#usage-beyond-limits)）；
    - **Antigravity CLI（`agy`）**：配置中确认自动扣减 **AI Credits** 已关闭（[Antigravity CLI 设置](https://antigravity.google/docs/cli-settings)）；
-3. **跨平台无头适配**：`run-agent.sh` 封装 `codex exec`（`--sandbox read-only` / `workspace-write`）、`agy -p`（显式 `--mode`、`</dev/null`）与 `opencode run`，兼容 macOS 与 Linux 工作站工具链。
+3. **跨平台无头适配**：`run-agent.sh` 封装 `codex exec`（`--sandbox read-only` / `workspace-write`）、`agy -p`（显式 `--mode`、`</dev/null`）与 `opencode run`，兼容 macOS 与 Linux（工作站、专用开发机或受控生产服务器）工具链。
 
 ## 6. 自动测试门禁与既有部署流程衔接
 
@@ -223,7 +232,7 @@ test/
 3. **七项边界与负例验证**：
    - **纳管 PR 审核产物缺失仍阻塞（P1-1）**：模拟纳管 PR 的审核产物未写入、过期或读取失败，确认 `tri-agent-gate` 保持阻塞且 PR 合并框无法合并（绝不误落入普通 PR 豁免）；
    - **新提交使旧批准失效**：双审通过后推送 1 个新提交，确认 `tri-agent-gate` 立即转红，需两家重审后恢复通过；
-   - **两类续做验证**：① PR 创建前 Builder 额度耗尽，重跑原入口复用已有分支完成开 PR；② PR 创建后单家审核返回退出码 `11`，确认保留另一家有效审核且不提前触发自动修订，补齐另一家后再按规则推进；
+   - **四类恢复入口验证**：① PR 创建前 Builder 额度耗尽，重跑原入口复用已有分支完成开 PR；② 自动修订推送前单家审核返回退出码 `11`，确认当前 SHA 仍须两家回执、阻塞意见和剩余额度，缺回执时先补审；③ 修订已推送但复审未完成，运行 `review_pr` 补齐当前 SHA；④ 双审通过但 CI 失败，先重跑同一 SHA 的 CI，确需改代码时人工推送新 SHA 后复审；
    - **缺一即停**：双审缺一方、任一方含 `blocking` 意见、或 CI 失败时合并框禁止合并；
    - **部署失败不关 Issue**：模拟部署失败，确认关联 Issue 保持打开并记录失败结果与运行链接；
    - **外部 `/healthz` 或执行器健康未确认不关 Issue（P1-3）**：模拟 `deploy.sh` 退出 0 但外部 `/healthz`（或执行器状态）未确认，确认 Issue 保持打开并记录待核验原因；
@@ -232,12 +241,14 @@ test/
    - 用 1 项涉及 `discuss/` 或锁定文件的改动，确认 `ci.yml` 实际检出锁定提交、核对 `HEAD === DISCUSSION_COMMIT` 并执行跨仓测试（缺凭据/不匹配直接失败）；
    - 用 1 个 Design PR 验证 `docs/plans/*.md` 头部版本与占位符检查生效；
 5. **订阅凭据无头调用与 Job 权限验收（P2）**：确认三家仅使用各自官方订阅凭据完成真实无头调用、按量 API 回退被阻断、OpenCode Go Extra Usage 与 Antigravity 自动扣减 AI Credits 均已关闭；核对模型执行 Job 的 `permissions: contents: read`、`persist-credentials: false` 与三家 Reviewer 只读运行生效；
-6. **正式启用门禁**：隔离仓库全部验证通过后，在正式仓库 `main` 分支保护中启用 `ci` 与 `tri-agent-gate` 必需检查。
+6. **生产同机复用验收（如适用）**：按 §3.2 核对 Runner 仅注册到私有开发仓库、使用独立 `ai-sota-runner` UID、cgroup CPU/内存/Swap 限额生效、生产路径与凭据不可访问、本机网络服务有独立鉴权；冷安装与三家短调用通过，`memory.events` 无 OOM，生产高峰仍有余量；任一项不满足则不启用生产同机 Runner；
+7. **正式启用门禁**：隔离仓库全部验证通过后，在正式仓库 `main` 分支保护中启用 `ci` 与 `tri-agent-gate` 必需检查。
 
 ## 9. 修订记录
 
 | 版本 | 日期 | 变更摘要 |
 |---|---|---|
+| v2.4 | 2026-11-29 | 按 PR #121 实现同步：开发默认 OpenCode Go，每个 PR 最多自动修订两次并按初始 SHA 之后的已推送修订提交计数；允许复用生产服务器部署 Runner，补充私有开发仓库、独立用户、cgroup 配额、生产路径/凭据隔离、网络边界与启用前验收约束。 |
 | v2.3 | 2026-11-29 | 开发默认 OpenCode Go。设计、开发各最多自动修订两次，按已推送修订提交计数，补充超限处理指引。 |
 | v2.2 | 2026-11-26 | 闭环正式启用前最后 3 项 P1 与 1 项 P2 边界：① **纳管身份与审核产物解耦（P1-1）**：由可信发布步骤写入持久纳管标记，Artifact 仅承载审核结果；已纳管或身份暂无法确认时一律 Fail-Closed 阻塞，验收补纳管 PR 产物缺失仍无法合并负例；② **固定两项必需检查发布方式与名称（P1-2）**：唯一选用 Commit Status 发布固定上下文 `ci` 与 `tri-agent-gate`（工作流 Job 避让重名），写入前重读 PR 当前 `head.sha`，验收以隔离仓库真实分支保护下 PR 合并框识别为准；③ **关单前独立生产健康核验（P1-3）**：补齐 `deploy.sh` 外部 `/healthz` 只告警缺口，关单前独立实测外部 `/healthz` 及讨论执行器健康，任一项未确认均保持 Issue 打开；④ **Job 权限写实（P2）**：模型执行 Job 显式声明 `permissions: { contents: read }` 与 `persist-credentials: false`，三家 Reviewer 只读运行。 |
 | v2.1 | 2026-11-26 | 闭环 CI/门禁显式接力、回执绑定 PR 与写权限隔离、部署包含性核对后关 Issue、两类断点续做、订阅凭据验收与跨仓/方案文档显式断言。 |
@@ -249,7 +260,7 @@ test/
 
 ## 10. 实施状态（2026-11-29）
 
-首版按 v2.2 一次性交付。当前运行手册、Runner 安装、凭据边界与验收清单见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)。落地要点：
+本方案按 v2.4 交付。当前运行手册、Runner 安装、凭据边界与验收清单见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)。落地要点：
 
 - **持久纳管标记**写入 PR 正文隐藏 HTML 注释（仅可信发布 Job 写入），与 Actions Artifact 中的审核回执解耦；已纳管 PR 回执缺失、过期或身份暂无法确认时一律 Fail-Closed。
 - **固定必需检查**为 Commit Status `ci` 与 `tri-agent-gate`；工作流 Job 名为 `run-ci`、`evaluate-gate`，写入前重读 PR 当前 `head.sha`。
