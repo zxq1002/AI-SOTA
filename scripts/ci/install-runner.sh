@@ -19,7 +19,11 @@ node_version=26.13.1
 codex_version=0.172.0
 opencode_version=2.3.0
 node_home="$runner_home/.local/tri-agent/node"
-tool_path="$node_home/bin:$runner_home/.local/tri-agent/agents/node_modules/.bin:$runner_home/.local/bin:$PATH"
+agent_home="$runner_home/.local/tri-agent/agents"
+agent_bin="$agent_home/node_modules/.bin"
+agy_bin="$runner_home/.local/bin/agy"
+tool_path="$node_home/bin:$agent_bin:$PATH"
+inaccessible_paths='-/opt/ai-report-site -/opt/ai-sota-discuss -/etc/ai-sota-discuss.env -/etc/ai-sota-discuss-agent.env -/etc/ai-sota-routes.json -/etc/ai-sota-routes.secrets.json -/run/docker.sock -/run/podman/podman.sock'
 
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 usage() {
@@ -56,6 +60,20 @@ download() {
   curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$@"
 }
 
+locked_cli_versions_match() {
+  local codex_actual opencode_actual
+  [[ -x "$agent_bin/codex" && -x "$agent_bin/opencode" ]] || return 1
+  codex_actual="$("$agent_bin/codex" --version)" || return 1
+  opencode_actual="$("$agent_bin/opencode" --version)" || return 1
+  [[ "$codex_actual" == "codex-cli $codex_version" && "$opencode_actual" == "opencode v$opencode_version" ]]
+}
+
+check_managed_cli() {
+  export PATH="$tool_path"
+  locked_cli_versions_match || die "专用目录的 Codex/OpenCode 须为 $codex_version / $opencode_version，请重跑 install"
+  [[ -x "$agy_bin" ]] || die "专用 Antigravity CLI 缺失，请重跑 install"
+}
+
 toolchain() {
   local arch="$1" tmp archive release tag asset checksum
   export PATH="$tool_path"
@@ -72,19 +90,20 @@ toolchain() {
     tar -xJf "$tmp/$archive" --strip-components=1 -C "$tmp/node"
     mv -T "$tmp/node" "$node_home"
   fi
-  if ! command -v codex >/dev/null || ! command -v opencode >/dev/null; then
-    npm install --prefix "$HOME/.local/tri-agent/agents" --no-fund --no-audit \
+  if ! locked_cli_versions_match; then
+    npm install --prefix "$agent_home" --save-exact --no-fund --no-audit \
       "@openai/codex@$codex_version" "@opencode/cli@$opencode_version"
   fi
-  if [[ ! -x "$HOME/.local/bin/agy" ]]; then
+  if [[ ! -x "$agy_bin" ]]; then
     download https://antigravity.google/cli/install.sh -o "$tmp/agy-install.sh"
     bash "$tmp/agy-install.sh"
   fi
-  opencode service set disabled true
+  check_managed_cli
+  "$agent_bin/opencode" service set disabled true
   node --version
-  codex --version
-  agy --version
-  opencode --version
+  "$agent_bin/codex" --version
+  "$agy_bin" --version
+  "$agent_bin/opencode" --version
   if [[ ! -x "$HOME/actions-runner/config.sh" ]]; then
     release="$(download https://api.github.com/repos/actions/runner/releases/latest)"
     tag="$(jq -er .tag_name <<<"$release")"
@@ -128,23 +147,28 @@ serve_keyring() {
   exec sleep infinity
 }
 
+check_bwrap() {
+  /usr/bin/bwrap --unshare-user --unshare-net --ro-bind / / --proc /proc --dev /dev -- /usr/bin/true ||
+    die "Bubblewrap 预检失败。Ubuntu 24.04 请按手册检查 /usr/bin/bwrap 的 bwrap-userns-restrict AppArmor 配置，保留全局用户命名空间限制。"
+}
+
 preflight() {
   local temp agent rc group
-  export PATH="$tool_path" TRI_AGENT_TIMEOUT_SECONDS=90
+  export TRI_AGENT_MANAGED_CLI=1 TRI_AGENT_TIMEOUT_SECONDS=90
+  check_managed_cli
   temp="$(mktemp -d "$HOME/preflight.XXXXXX")"
   preflight_temp="$temp"
   trap 'result=$?; if (( result == 0 )); then rm -rf -- "$preflight_temp"; else printf "预检日志保留在 %s（专用用户可读）\n" "$preflight_temp" >&2; fi' EXIT
   wait_keyring
-  bwrap --unshare-user --ro-bind / / --proc /proc --dev /dev -- /usr/bin/true ||
-    die "Bubblewrap 无法在当前系统策略下运行"
+  check_bwrap
   mkdir "$temp/work"
   cp "$libexec/package.json" "$libexec/package-lock.json" "$temp/work/"
   (cd "$temp/work"; /usr/bin/time -f '冷安装耗时 %e 秒，进程峰值 RSS %M KiB' \
     npm ci --ignore-scripts --no-fund --no-audit --cache "$temp/npm-cache")
   git init -q "$temp/work"
-  codex login status 2>&1 | grep -Fi 'Logged in using ChatGPT' >/dev/null ||
+  "$agent_bin/codex" login status 2>&1 | grep -Fi 'Logged in using ChatGPT' >/dev/null ||
     die "请先在专用账号完成 Codex ChatGPT 登录"
-  [[ "$(opencode service get disabled)" == true ]] || die "OpenCode 共享后台须保持关闭"
+  [[ "$("$agent_bin/opencode" service get disabled)" == true ]] || die "OpenCode 共享后台须保持关闭"
   printf '%s\n' 'Reply with exactly AI_SOTA_RUNNER_READY. Do not call any tools.' > "$temp/prompt.txt"
   for agent in codex antigravity opencode; do
     rc=0
@@ -167,6 +191,7 @@ case "${1:-}" in
   --help|-h|"") usage; exit 0 ;;
   _toolchain) [[ "$(id -un)" == "$account" ]] || die "工具链应以专用用户运行"; toolchain "$2"; exit ;;
   _keyring) [[ "$(id -un)" == "$account" ]] || die "密钥环应以专用用户运行"; serve_keyring; exit ;;
+  _check-cli) [[ "$(id -un)" == "$account" ]] || die "CLI 校验应以专用用户运行"; check_managed_cli; exit ;;
   _wait-keyring) wait_keyring; exit ;;
   _preflight) [[ "$(id -un)" == "$account" ]] || die "短调用应以专用用户运行"; preflight; exit ;;
 esac
@@ -259,7 +284,7 @@ run_limited() {
     -p "MemorySwapMax=${runner_swap}M" -p CPUWeight=10 -p TasksMax=192 \
     -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectProc=invisible -p ProtectSystem=strict \
     -p ProtectHome=tmpfs -p "BindPaths=$runner_home" \
-    -p "ReadWritePaths=$runner_home" -p 'InaccessiblePaths=-/opt/ai-report-site -/opt/ai-sota-discuss -/etc/ai-sota-discuss.env -/run/docker.sock -/run/podman/podman.sock' \
+    -p "ReadWritePaths=$runner_home" -p "InaccessiblePaths=$inaccessible_paths" \
     -p UMask=0077 -p RuntimeMaxSec=30min "$control" "$@"
 }
 
@@ -336,7 +361,9 @@ Environment=HOME=$runner_home
 Environment=PATH=$tool_path
 Environment=XDG_RUNTIME_DIR=$runtime
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus
+Environment=TRI_AGENT_MANAGED_CLI=1
 EnvironmentFile=$models_file
+ExecStartPre=$control _check-cli
 ExecStartPre=$control _wait-keyring
 ExecStart=$runner_home/actions-runner/run.sh
 Restart=on-failure
@@ -354,7 +381,7 @@ ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=$runner_home
 ReadWritePaths=$runner_home
-InaccessiblePaths=-/opt/ai-report-site -/opt/ai-sota-discuss -/etc/ai-sota-discuss.env -/run/docker.sock -/run/podman/podman.sock
+InaccessiblePaths=$inaccessible_paths
 UMask=0077
 
 [Install]
@@ -369,7 +396,7 @@ install_runner() {
   local repo= name= cpu= memory_high= memory_max= swap_gib= token_stdin=false
   local codex_model= antigravity_model= opencode_model="$default_opencode_model"
   local model_options=()
-  local option ram_mib cpus arch token config_url source_dir icu value
+  local option ram_mib cpus arch token config_url source_dir icu value previous_keyring=
   while (($#)); do
     option="$1"
     shift
@@ -506,8 +533,15 @@ install_runner() {
       --labels ai-sota-agent --unattended --work _work
     unset token
   fi
+  if [[ -f "/etc/systemd/system/$keyring" ]]; then
+    previous_keyring="$(<"/etc/systemd/system/$keyring")"
+  fi
   write_units
-  systemctl start "$keyring"
+  if [[ -n "$previous_keyring" && "$previous_keyring" != "$(<"/etc/systemd/system/$keyring")" ]]; then
+    systemctl restart "$keyring"
+  else
+    systemctl start "$keyring"
+  fi
   as_runner "$control" _wait-keyring
   touch "$settings/ready"
   printf '安装完成。用 sudo %s login 登录三家订阅，再执行 start。\n' "$control"
@@ -520,7 +554,7 @@ if [[ "$command_name" == install ]]; then
   exit
 fi
 [[ -s "$settings/repo" && -x "$control" ]] || die "请先执行 install"
-if [[ "$command_name" == verify || "$command_name" == start || "$command_name" == stop ||
+if [[ "$command_name" == login || "$command_name" == verify || "$command_name" == start || "$command_name" == stop ||
   ( "$command_name" == models && $# -gt 0 ) ]]; then
   lock_runner
 fi
@@ -535,9 +569,9 @@ case "$command_name" in
     systemctl start "$keyring"
     as_runner "$control" _wait-keyring
     case "$1" in
-      codex) as_runner codex login --device-auth ;;
-      antigravity) as_runner agy ;;
-      opencode) as_runner opencode auth login opencode-go ;;
+      codex) as_runner "$agent_bin/codex" login --device-auth ;;
+      antigravity) as_runner "$agy_bin" ;;
+      opencode) as_runner "$agent_bin/opencode" auth login opencode-go ;;
       *) die "未知订阅 $1" ;;
     esac ;;
   models)

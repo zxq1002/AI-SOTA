@@ -1,11 +1,12 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
 > 适用项目版本 v1.45.0 · 更新日期 2026-11-26 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.1.0 · 修订日期 2026-11-29
+> 手册版本 v1.1.1 · 修订日期 2026-11-29
 
 ## 1. 准备主机和仓库
 
 - 使用 Debian 12+ 或 Ubuntu 24.04+ 的 x86_64/arm64 Linux，启用 systemd 和 cgroup v2。主机须能出站访问 GitHub、Node.js、npm 和订阅服务。工作流使用裸机任务，安装脚本无需 Docker。若容器平台覆盖 systemd 的文件或权限隔离参数，预检会停止并保持 Runner 离线。
+- Ubuntu 24.04 默认启用 AppArmor 对非特权用户命名空间的限制。若首次预检报 Bubblewrap 失败，按[排障步骤](#ubuntu-2404-bubblewrap-预检失败)检查 `/usr/bin/bwrap` 的配置。 [Ubuntu 24.04 发行说明](https://documentation.ubuntu.com/release-notes/24.04/)
 - 在目标**私有仓库**的 Settings → Actions → Runners → New self-hosted runner 获取短效注册令牌。脚本只注册到指定仓库，标签为工作流使用的 `ai-sota-agent`，保留 GitHub Runner 自动更新。私有免费仓库可以启动工作流，合并前人工核对同一 SHA 的两个检查。 [注册 Runner](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [分支保护的套餐范围](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)
 - 准备 Codex 的 ChatGPT 订阅、Antigravity 的 Google 订阅和 OpenCode Go 订阅。使用自己的账号在终端完成授权，关闭 OpenCode Go Extra Usage 和 Antigravity 自动扣用 AI Credits。 [Codex 登录](https://developers.openai.com/codex/auth) · [Antigravity SSH 授权](https://antigravity.google/docs/cli-install) · [OpenCode Go](https://opencode.ai/docs/console/go/)
 
@@ -17,7 +18,7 @@
 sudo bash scripts/ci/install-runner.sh install --repo OWNER/PRIVATE_REPO
 ```
 
-输入时注册令牌不回显。安装器建立锁定密码、仅有同名组的 `ai-sota-runner` 用户，安装 Node.js、三家 CLI 和 Runner，生成 systemd 服务与专用密钥环。GitHub Runner 下载后按官方发布资产的 SHA-256 校验，Node.js 按官方版本摘要校验。CLI 安装进专用家目录，版本显示在安装输出中。脚本也支持 `--token-stdin`，通过标准输入接收一行短效令牌。令牌由管理员在 GitHub 一侧获取，Runner 账号无需长期 PAT。远程安装可在 tmux 中执行，连接中断后用同一仓库和参数重试。
+输入时注册令牌不回显。安装器建立锁定密码、仅有同名组的 `ai-sota-runner` 用户，安装 Node.js、三家 CLI 和 Runner，生成 systemd 服务与专用密钥环。GitHub Runner 下载后按官方发布资产的 SHA-256 校验，Node.js 按官方版本摘要校验。Codex 和 OpenCode 在专用目录安装固定 npm 版本，预检与 Actions 均调用对应二进制。Antigravity 通过 Google 官方在线脚本在受限的专用用户进程中安装到 `~/.local/bin/agy`。三家版本显示在安装输出中。脚本也支持 `--token-stdin`，通过标准输入接收一行短效令牌。令牌由管理员在 GitHub 一侧获取，Runner 账号无需长期 PAT。远程安装可在 tmux 中执行，连接中断后用同一仓库和参数重试。 [Antigravity 官方 CLI 安装](https://antigravity.google/docs/cli-install)
 
 在交互终端依次登录。Codex 在浏览器完成设备授权；Antigravity 通过 SSH 给出的链接完成 Google 授权，再把一次性码填回终端，进入会话后可用 `Ctrl+C` 退出；OpenCode 在提示时输入 Go 订阅对应的凭据。
 
@@ -79,8 +80,8 @@ sudo bash scripts/ci/install-runner.sh install \
 ```
 
 - `--swap-gib 0` 不创建文件或改动 `fstab`，Runner 不会使用系统现有 Swap。设置正数时，有足够活动 Swap 就复用，否则在 ext4/XFS 根分区创建并登记脚本自己的文件。已有脚本 Swap 文件大小不同会退出，先停 Runner、检查主机内存是否足以承受 `swapoff`，再由管理员处理本文件及对应的 `fstab` 条目。
-- 重装同一仓库可更新资源参数，既有注册和订阅登录保留。先确认目标 Runner 空闲并执行 `sudo ai-sota-runner stop`，在 checkout 用相同仓库和名称重跑安装，再执行 `start`。未传的参数沿用已保存值。只改模型时使用 `models`。
-- 共用生产主机时只运行自己控制的可信私有仓库、工作流及分支。Runner 和生产服务使用不同 UID，不给 Runner 加 Docker、sudo 或生产服务组。服务在 systemd 私有文件系统视图中，只显式放开 Runner 家目录写入，屏蔽其他家目录、常见生产目录、讨论组环境文件和容器管理套接字。文件系统保护不隔离本机网络服务，生产 API 仍需独立鉴权。 [GitHub 自托管 Runner 信任边界](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [systemd 文件系统保护](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
+- 重装同一仓库可更新资源参数，既有注册和订阅登录保留。先确认目标 Runner 空闲并执行 `sudo ai-sota-runner stop`，在 checkout 用相同仓库和名称重跑安装，再执行 `start`。未传的参数沿用已保存值。只改模型时使用 `models`。仓库更新 `scripts/ci/run-agent.sh`、`package.json` 或 `package-lock.json` 后，也用这一步同步 `/usr/local/libexec/ai-sota-runner/` 中的预检副本。Actions 从仓库检出这些文件。
+- 共用生产主机时只运行自己控制的可信私有仓库、工作流及分支。Runner 和生产服务使用不同 UID，不给 Runner 加 Docker、sudo 或生产服务组。预检和 Runner 服务均限制文件写入范围，并屏蔽其他家目录、常见生产目录、讨论组环境文件、兼容路由登记及长期凭据文件、容器管理套接字。文件系统保护不隔离本机网络服务，生产 API 仍需独立鉴权。 [GitHub 自托管 Runner 信任边界](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [systemd 文件系统保护](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
 - 同机启用前按本机实际路径核对生产数据、备份和凭据不可被 Runner 账号访问。用 `sudo systemctl edit ai-sota-runner.service` 增加实际需要屏蔽的 `InaccessiblePaths=`，保留原有限额。登录和注册 CLI 本身以独立 UID 运行，仍要检查生产文件的操作系统权限。脚本遇到已有同名但未由它创建的用户或服务会退出，ora2 的手工环境继续保留。可在新主机（或经计划注销并迁移旧 Runner 后）使用脚本。
 
 ## 5. 验收与运维
@@ -105,11 +106,36 @@ sudo journalctl -u ai-sota-runner.service -u ai-sota-runner-keyring.service -n 8
 3. 登录过期或额度用尽时，等作业空闲再停止服务、补登录或等待额度恢复，重跑预检。失败日志留在专用家目录的 `preflight.*`；成功后会清理临时依赖。检查 OOM 时以同一资源组的 `memory.events` 为准。生产同机遇到系统压力时先停止 Runner，核对生产服务后再调配额。
 4. 退役时，先确认空闲并执行 `sudo ai-sota-runner stop`，再从目标仓库的 Settings → Actions → Runners 删除该实例。专用家目录内的订阅登录态和工作区继续受权限保护，由管理员按保留要求处理。脚本不会删除用户或清空数据目录。
 
+### Ubuntu 24.04 Bubblewrap 预检失败
+
+先用 `sysctl -n kernel.apparmor_restrict_unprivileged_userns` 确认全局限制为 `1`。再用 `sudo journalctl -k -g 'apparmor="DENIED"' -n 50` 确认失败是否来自 Bubblewrap 及其用户命名空间。若主机已有 `bwrap-userns-restrict` 配置，请核对是否已加载及是否适用于 `/usr/bin/bwrap`。若缺少配置，可从 Ubuntu 软件包中仅提取并加载该 profile。以下步骤保留已有 profile 和全局限制。 [Ubuntu AppArmor 文档](https://ubuntu.com/server/docs/security-apparmor/)
+
+```bash
+(
+  set -e
+  profile=/etc/apparmor.d/bwrap-userns-restrict
+  if ! sudo test -e "$profile"; then
+    work_dir=$(mktemp -d)
+    trap 'rm -rf -- "$work_dir"' EXIT
+    cd "$work_dir"
+    apt-get download apparmor-profiles
+    dpkg-deb -x ./apparmor-profiles_*.deb .
+    sudo install -o root -g root -m 0644 \
+      ./usr/share/apparmor/extra-profiles/bwrap-userns-restrict "$profile"
+  fi
+  sudo apparmor_parser -r "$profile"
+  sudo ai-sota-runner verify
+)
+```
+
+若内核日志指向其他限制，请保留 Runner 离线并按实际报错排查。容器宿主限制或文件系统挂载失败也可能导致 Bubblewrap 探测失败。
+
 ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水线峰值约 641 MiB 内存和 310 MiB Swap，0 OOM。PR #116 同步后的新 Issue 也在 ora2 完成了 Antigravity 构建和自动修订，两次无命令确认。该测试的设计 PR 在同一 SHA 上 CI 通过、双审门禁因方案内容异议阻断。 [资源验收](https://github.com/zxq1002/AI-SOTA/pull/114#issuecomment-7234733292) · [真机 Actions](https://github.com/zxq1002/ai-sota-pr114-actions-acceptance/actions/runs/46164156766) · [设计 PR #14](https://github.com/zxq1002/ai-sota-pr114-actions-acceptance/pull/14)
 
 ## 更新历史
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.1.1 | 2026-11-29 | 固定已安装 CLI 的调用路径，补齐 Ubuntu 24.04 排障、预检副本同步和同机隔离说明。 |
 | v1.1.0 | 2026-11-29 | 安装和运维统一管理三家默认模型，预检与 Actions 读取同一份配置。 |
 | v1.0.0 | 2026-11-29 | 整理安装、交互授权和隔离验收流程，补充小主机与生产同机的资源设置。 |

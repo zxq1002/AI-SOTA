@@ -31,13 +31,20 @@ case "$ROLE" in builder|reviewer) ;; *) echo "未知角色：${ROLE}" >&2; exit 
 [ -f "$PROMPT" ] || { echo "提示词不存在：$PROMPT" >&2; exit 2; }
 [ -d "$WORKDIR" ] || { echo "工作目录不存在：$WORKDIR" >&2; exit 2; }
 
-# 非登录 shell 下补入工作站常用安装目录；antigravity 的实际二进制名为 agy。
-export PATH="${HOME:-}/.local/bin:${HOME:-}/.opencode/bin:$PATH"
 case "$AGENT" in
   codex) BIN=codex ;;
   antigravity) BIN=agy ;;
   opencode) BIN=opencode ;;
 esac
+if [ "${TRI_AGENT_MANAGED_CLI:-}" = 1 ]; then
+  # 安装器管理的 Runner 从专用目录取 CLI，避免被工作站通用目录或系统 PATH 覆盖。
+  case "$AGENT" in
+    antigravity) BIN="$HOME/.local/bin/agy" ;;
+    *) BIN="$HOME/.local/tri-agent/agents/node_modules/.bin/$BIN" ;;
+  esac
+else
+  export PATH="${HOME:-}/.local/bin:${HOME:-}/.opencode/bin:$PATH"
+fi
 command -v "$BIN" >/dev/null 2>&1 || { echo "未安装 CLI：${AGENT}（期望命令 ${BIN}）" >&2; exit 1; }
 
 # 单次调用硬超时：用独立进程组启动，超时后整组终止，避免一家卡住另一家。
