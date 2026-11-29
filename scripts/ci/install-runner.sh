@@ -9,6 +9,7 @@ runner_home=/home/$account
 settings=/etc/ai-sota-runner
 models_file="$settings/models.env"
 default_opencode_model=opencode-go/deepseek-v4.1-flash
+opencode_model_pattern='^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]*([#][A-Za-z0-9][A-Za-z0-9_.-]*)?$'
 libexec=/usr/local/libexec/ai-sota-runner
 control=/usr/local/sbin/ai-sota-runner
 service=ai-sota-runner.service
@@ -39,7 +40,7 @@ usage() {
 模型选项（default 恢复安装默认值）
   --codex-model MODEL|default
   --antigravity-model MODEL|default
-  --opencode-model opencode-go/MODEL|default
+  --opencode-model opencode-go/MODEL[#VARIANT]|default
 
 install 安装工具、服务并注册 Runner。首次注册默认从终端读取短效令牌。
 start 在冷安装和三家短调用均通过后，启动 Runner 并设为开机启动。
@@ -229,7 +230,8 @@ validate_models() {
   local id_pattern='^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
   [[ -z "$codex_model" || ( "$codex_model" != default && "$codex_model" != auto && "$codex_model" =~ $id_pattern ) ]] || die "Codex 模型 ID 无效"
   [[ -z "$antigravity_model" || ( "$antigravity_model" != default && "$antigravity_model" != auto && "$antigravity_model" =~ $id_pattern ) ]] || die "Antigravity 模型 ID 无效"
-  [[ "$opencode_model" =~ ^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]{0,115}$ ]] || die "仅支持 opencode-go/ 模型"
+  [[ ${#opencode_model} -le 128 && "$opencode_model" =~ $opencode_model_pattern ]] ||
+    die "OpenCode 仅支持 opencode-go/MODEL 及可选的 #VARIANT，总长度不能超过 128 字符"
 }
 
 read_models() {
@@ -363,7 +365,7 @@ default_opencode = sys.argv[5]
 result_file = sys.argv[6]
 providers = data.get('providers', {})
 generic_re = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
-opencode_re = re.compile(r'^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]{0,115}$')
+opencode_re = re.compile(sys.argv[7])
 titles = {
     'codex': 'Codex',
     'antigravity': 'Antigravity',
@@ -379,7 +381,7 @@ def fmt_val(key, val):
 
 def valid_manual(key, val):
     if key == 'opencode':
-        return bool(opencode_re.fullmatch(val))
+        return len(val) <= 128 and bool(opencode_re.fullmatch(val))
     return bool(generic_re.fullmatch(val)) and val not in ('default', 'auto')
 
 selected = dict(current)
@@ -420,7 +422,7 @@ try:
                     selected[key] = manual
                     break
                 if key == 'opencode':
-                    print('输入无效：OpenCode 模型须以 opencode-go/ 开头，且总长度不超过 128 字符。')
+                    print('输入无效：请用 opencode-go/MODEL，可加 #VARIANT，总长度不超过 128 字符。')
                 else:
                     print('输入无效：仅允许字母、数字及 ._:/-，长度不超过 128，且不能为 default/auto。')
                 continue
@@ -448,7 +450,7 @@ except (EOFError, KeyboardInterrupt):
 PY
   rc=0
   python3 -c "$py_script" "$interactive_catalog_file" "$codex_model" "$antigravity_model" "$opencode_model" \
-    "$default_opencode_model" "$interactive_result_file" || rc=$?
+    "$default_opencode_model" "$interactive_result_file" "$opencode_model_pattern" || rc=$?
   if (( rc != 0 )); then
     (( rc == 10 )) && return 10
     die "交互式模型配置失败"
