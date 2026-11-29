@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
 > 版本 v1.45.0 · 更新日期 2026-11-26 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-11-26；上行为项目版本日期。
+> 文档修订日期：2026-11-29；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -45,9 +45,9 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 ### 2.1 自托管 Runner
 
-模型执行 Job 固定运行在 `[self-hosted, ai-sota-agent]`。要求：
+模型执行 Job 固定运行在 `[self-hosted, ai-sota-agent]`。安装、登录和资源配置见[自托管 Runner 安装手册](tri-agent-runner-install.md)。要求：
 
-- **非生产机**：独立工作站或专用开发机，不得与生产站点、生产数据库、生产 SSH 凭据共用账号；
+- 优先使用独立工作站或专用开发机。确需同机运行时，只接可信私有仓库，并按安装手册验证独立 UID、生产路径访问边界和高峰资源余量；
 - Node.js 26、Python 3、Git 已安装；
 - 使用专用 OS 用户运行 Runner，`HOME` 下只放三家工具的**官方订阅登录态**：
   - `codex login`
@@ -183,7 +183,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 - `ci.yml` 按信任边界拆分 Job：`npm ci`/`npm test` 不暴露 GitHub Token；跨仓私钥只出现在不执行 PR 代码的 `cross-repo-checkout` Job；写 `ci` 状态的 `report-status` Job 不检出或执行 PR 代码；
 - Runner 用户不应持有生产 SSH 私钥或带写权限的长期 PAT。
 
-> 提示词与 Issue 正文可能包含不可信内容。Runner 必须按「专用非生产机 + 专用账号」部署，不能把生产凭据放进 Runner 用户环境。
+> 提示词与 Issue 正文可能包含不可信内容。Runner 须使用专用账号。生产同机时仅处理维护者控制的可信输入，生产服务的身份、数据和凭据与 Runner 隔离。
 
 ## 9. 文件与命令
 
