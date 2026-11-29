@@ -249,6 +249,7 @@ jobs:
       head_sha: ${{ steps.publish.outputs.head_sha }}
       branch: ${{ steps.publish.outputs.branch }}
       plan_path: ${{ steps.publish.outputs.plan_path }}
+      revisions_used: ${{ steps.publish.outputs.revisions_used }}
     permissions:
       contents: write
       pull-requests: write
@@ -478,7 +479,7 @@ jobs:
           BUILDER: ${{ needs.prepare.outputs.builder }}
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
           MAX_REVISIONS: ${{ needs.prepare.outputs.max_auto_revisions }}
-          REVISIONS_USED: ${{ needs.prepare.outputs.revisions_used }}
+          REVISIONS_USED: ${{ needs.publish.outputs.revisions_used || needs.prepare.outputs.revisions_used }}
           RAW_REVIEW_RUN_ID: ${{ needs.review.outputs.review_run_id }}
           RAW_REVIEW_RUN_ATTEMPT: ${{ needs.review.outputs.review_run_attempt }}
           REVIEW_MIN_RUN_ID: ${{ needs.prepare.outputs.review_min_run_id }}
@@ -491,7 +492,6 @@ jobs:
             --pr "$PR_NUMBER" \
             --sha "$HEAD_SHA" \
             --issue "$ISSUE" \
-            --round 1 \
             --raw-dir ".tri-agent/raw" \
             --existing-dir ".tri-agent/existing" \
             --out-dir ".tri-agent/receipts" \
@@ -637,11 +637,10 @@ jobs:
             --template "$template" \
             --context ".tri-agent/context.json" \
             --revision ".tri-agent/revision-request.json" \
-            --round 1 \
             --extra "PLAN_PATH=${PLAN_PATH}" \
             --out ".tri-agent/prompt.md"
 
-      - name: 运行 Builder 原地修订（仅 1 次）
+      - name: 运行 Builder 原地修订
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
         run: |
@@ -685,6 +684,7 @@ jobs:
     outputs:
       pr_number: ${{ steps.publish_revision.outputs.pr_number }}
       head_sha: ${{ steps.publish_revision.outputs.head_sha }}
+      revisions_used: ${{ steps.publish_revision.outputs.revisions_used }}
     permissions:
       contents: write
       pull-requests: write
@@ -759,8 +759,10 @@ jobs:
           PR: ${{ needs.publish-revision.outputs.pr_number }}
           SHA: ${{ needs.publish-revision.outputs.head_sha }}
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          REVISION_NUMBER: ${{ needs.publish-revision.outputs.revisions_used }}
         run: |
           node scripts/ci/tri-agent-control.mjs dispatch-review \
             --pr "$PR" \
             --sha "$SHA" \
-            --issue "$ISSUE"
+            --issue "$ISSUE" \
+            --revision-number "$REVISION_NUMBER"

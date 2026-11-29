@@ -421,6 +421,8 @@ test('tri-agent-dev.yml：prepare 输出复审下限并完整传到 archive', ()
   assert.match(workflow, /--review-min-run-attempt "\$\{REVIEW_MIN_RUN_ATTEMPT:-\}"/);
   assert.match(workflow, /REVIEW_MIN_RUN_ID: \$\{\{ needs\.prepare\.outputs\.review_min_run_id \}\}/);
   assert.match(workflow, /REVIEW_MIN_RUN_ATTEMPT: \$\{\{ needs\.prepare\.outputs\.review_min_run_attempt \}\}/);
+  assert.match(workflow, /REVISIONS_USED: \$\{\{ needs\.publish\.outputs\.revisions_used \|\| needs\.prepare\.outputs\.revisions_used \}\}/);
+  assert.match(workflow, /--revision-number "\$REVISION_NUMBER"/);
 
   const archiveJob = workflow.slice(workflow.indexOf('\n  archive:'), workflow.indexOf('\n  revise:'));
   assert.equal((archiveJob.match(/actions\/upload-artifact@/g) || []).length, 4);
@@ -801,7 +803,7 @@ test('archive：连续补审保留原始审核身份，仅旧格式回填', () =
   }
 });
 
-test('archive：阻塞意见生成修订请求，缺一家则暂停', () => {
+test('archive：两次自动修订用尽后停止，缺一家则暂停', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-archive-'));
   const oldRun = process.env.GITHUB_RUN_ID;
   const oldOut = process.env.GITHUB_OUTPUT;
@@ -815,22 +817,44 @@ test('archive：阻塞意见生成修订请求，缺一家则暂停', () => {
     writeFileSync(join(raw, 'review-opencode.json'), JSON.stringify({ ...base, reviewer: 'opencode', verdict: 'APPROVE', blocking: [], suggestions: [] }));
     process.env.GITHUB_RUN_ID = '12345';
     delete process.env.GITHUB_OUTPUT;
-    archive({
+    const args = {
       action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
       'raw-dir': raw, 'existing-dir': existing, 'out-dir': join(dir, 'out'),
       'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
-      'revision-out': join(dir, 'revision.json'), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
-    });
-    assert.match(readFileSync(join(dir, 'comment.md'), 'utf8'), /自动修订/);
-    assert.equal(JSON.parse(readFileSync(join(dir, 'revision.json'), 'utf8')).blocking.length, 1);
+      'revision-out': join(dir, 'revision.json'), 'max-revisions': '2', 'run-url': 'https://x',
+    };
+    for (const used of [0, 1]) {
+      archive({ ...args, action: used ? 'review_pr' : 'implement_code', 'revisions-used': String(used) });
+      const revision = JSON.parse(readFileSync(args['revision-out'], 'utf8'));
+      assert.equal(revision.revision_number, used + 1);
+      assert.equal(revision.checked_out_sha, SHA);
+      assert.equal(revision.blocking.length, 1);
+      assert.match(readFileSync(args['comment-out'], 'utf8'), new RegExp(`第 ${used + 1} 次自动修订`));
+    }
+    rmSync(args['revision-out']);
+    for (const action of ['review_pr', 'implement_code', 'draft_design']) {
+      archive({ ...args, action, 'revisions-used': '2' });
+      const summary = JSON.parse(readFileSync(args['summary-out'], 'utf8'));
+      assert.equal(summary.revise, false);
+      assert.equal(summary.escalated, true);
+      assert.equal(existsSync(args['revision-out']), false);
+    }
+    assert.match(readFileSync(args['comment-out'], 'utf8'), /已达自动修订上限.*review_pr/);
+    for (const [limit, used, revise] of [[0, 0, false], [1, 0, true], [1, 1, false]]) {
+      rmSync(args['revision-out'], { force: true });
+      archive({ ...args, 'max-revisions': String(limit), 'revisions-used': String(used) });
+      assert.equal(existsSync(args['revision-out']), revise);
+      assert.equal(JSON.parse(readFileSync(args['summary-out'], 'utf8')).escalated, !revise);
+      assert.match(readFileSync(args['comment-out'], 'utf8'), new RegExp(`自动修订已用：${used}/${limit}`));
+    }
     rmSync(join(raw, 'review-opencode.json'));
     archive({
-      action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
-      'raw-dir': raw, 'existing-dir': existing, 'out-dir': join(dir, 'out2'),
-      'comment-out': join(dir, 'comment2.md'), 'summary-out': join(dir, 'summary2.json'),
-      'revision-out': join(dir, 'revision2.json'), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
+      ...args, action: 'review_pr', 'revisions-used': '1', 'out-dir': join(dir, 'out2'),
     });
-    assert.match(readFileSync(join(dir, 'comment2.md'), 'utf8'), /暂停/);
+    const paused = JSON.parse(readFileSync(args['summary-out'], 'utf8'));
+    assert.equal(paused.revisions_used, 1);
+    assert.equal(paused.paused, true);
+    assert.equal(paused.revise, false);
   } finally {
     if (oldRun === undefined) delete process.env.GITHUB_RUN_ID; else process.env.GITHUB_RUN_ID = oldRun;
     if (oldOut === undefined) delete process.env.GITHUB_OUTPUT; else process.env.GITHUB_OUTPUT = oldOut;
@@ -1249,7 +1273,7 @@ test('prepare(full_review)：主窗口后持续 503 时不删回执并报告确�
   assert.equal(fixture.deletedArtifacts.length, 0);
 });
 
-test('prepare(draft_design)：断点续做按复审下限过滤回执并快速拒绝 Builder 不一致', async () => {
+test('prepare：新开发默认 OpenCode，断点续做保留原 Builder、复审下限和修订次数', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-resume-'));
   const saved = {
     GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
@@ -1258,6 +1282,10 @@ test('prepare(draft_design)：断点续做按复审下限过滤回执并快速�
   };
   const branch = 'design/issue-88-plan';
   const receiptCalls = [];
+  const revisionOne = { sha: '1'.repeat(40), commit: { message: 'revise\n\nTri-Agent-Revision: 1\n' } };
+  const commits = [revisionOne, revisionOne]; // 分页重复的 SHA 只计一次
+  let existing = null;
+  let receiptMode = 'blocked';
   const existingPr = pr({
     body: managedBody({
       phase: 'design', branch, builder: 'codex', plan_path: 'docs/plans/issue-88-plan.md',
@@ -1267,19 +1295,17 @@ test('prepare(draft_design)：断点续做按复审下限过滤回执并快速�
   });
   const api = {
     async getIssue() { return { number: 88, title: '示例需求', state: 'open', body: '内容' }; },
-    async findOpenPullByHead() { return existingPr; },
+    async findOpenPullByHead() { return existing; },
+    async listPullCommits() { return commits; },
     async findReceipt(args) {
       receiptCalls.push(args);
-      return { ok: true, receipt: { blocking: [{ detail: '需要修复' }] } };
+      if (receiptMode === 'missing') return { ok: false };
+      return { ok: true, receipt: { blocking: receiptMode === 'blocked' ? [{ detail: '需要修复' }] : [] } };
     },
   };
   try {
     mkdirSync(join(dir, '.github'), { recursive: true });
-    writeFileSync(join(dir, '.github', 'tri-agent.json'), JSON.stringify({
-      agents: ['codex', 'antigravity', 'opencode'],
-      defaults: { design_builder: 'codex', code_builder: 'codex' },
-      max_auto_revisions: 1,
-    }));
+    writeFileSync(join(dir, '.github', 'tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '1.45.0' }));
     writeFileSync(join(dir, 'CHANGELOG.md'), '| v1.45.0 | 2026-11-26 | 初始 |\n');
     execFileSync('git', ['init', '-q'], { cwd: dir });
@@ -1298,7 +1324,23 @@ test('prepare(draft_design)：断点续做按复审下限过滤回执并快速�
       'context-out': join(dir, '.tri-agent', 'context.json'),
       'existing-dir': join(dir, '.tri-agent', 'existing'),
     };
-    await prepare({ ...baseArgs, builder: 'codex' }, { api });
+    mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+    writeFileSync(join(dir, 'docs/plans/issue-88-plan.md'), '# 方案\n');
+    await prepare({ ...baseArgs, action: 'implement_code' }, { api });
+    const readContext = () => JSON.parse(readFileSync(baseArgs['context-out'], 'utf8'));
+    assert.equal(readContext().builder, 'opencode');
+    assert.deepEqual(readContext().reviewers, ['codex', 'antigravity']);
+    assert.equal(readContext().revisions_used, 0);
+    assert.equal(readContext().max_auto_revisions, 2);
+    rmSync(join(dir, 'docs'), { recursive: true });
+
+    await prepare(baseArgs, { api });
+    assert.equal(readContext().builder, 'antigravity');
+    assert.equal(readContext().revisions_used, 0);
+    existing = existingPr;
+    await prepare(baseArgs, { api });
+    assert.equal(readContext().builder, 'codex');
+    assert.equal(readContext().revisions_used, 1);
     assert.equal(receiptCalls.length, 2);
     for (const call of receiptCalls) {
       assert.equal(call.minRunId, 600);
@@ -1307,6 +1349,12 @@ test('prepare(draft_design)：断点续做按复审下限过滤回执并快速�
     const revision = JSON.parse(readFileSync(join(dir, '.tri-agent', 'revision-request.json'), 'utf8'));
     assert.equal(revision.blocking.length, 2);
     assert.equal(revision.builder, 'codex');
+    assert.equal(revision.revision_number, 2);
+    const template = join(dir, 'template.md');
+    const prompt = join(dir, 'prompt.md');
+    writeFileSync(template, '第 {{ROUND}} 次修订\n{{REVISION_REQUEST}}\n');
+    renderPrompt({ template, context: baseArgs['context-out'], revision: join(dir, '.tri-agent', 'revision-request.json'), out: prompt });
+    assert.match(readFileSync(prompt, 'utf8'), /^第 2 次修订/);
 
     const before = receiptCalls.length;
     await assert.rejects(
@@ -1314,6 +1362,14 @@ test('prepare(draft_design)：断点续做按复审下限过滤回执并快速�
       /Builder 为 codex，与本次 opencode 不一致/,
     );
     assert.equal(receiptCalls.length, before);
+    receiptMode = 'approved';
+    await assert.rejects(() => prepare(baseArgs, { api }), /没有待自动修订的阻塞意见.*review_pr/);
+    receiptMode = 'missing';
+    await assert.rejects(() => prepare(baseArgs, { api }), /尚缺.*有效回执.*review_pr/);
+    commits.push({ sha: '2'.repeat(40), commit: { message: 'revise\n\nTri-Agent-Revision: 2\n' } });
+    const beforeLimit = receiptCalls.length;
+    await assert.rejects(() => prepare(baseArgs, { api }), /已无自动修订额度（2\/2）/);
+    assert.equal(receiptCalls.length, beforeLimit);
   } finally {
     for (const [key, val] of Object.entries(saved)) {
       if (val === undefined) delete process.env[key];
@@ -1550,6 +1606,170 @@ test('full_review 单调轮次：当前 550.1 时重跑更早 500.2 被拒绝，
   assert.deepEqual(rerunFixture.deletedArtifacts, [101, 102]);
 });
 
+test('publish / prepare：同一 PR 重开保留次数，复用旧分支开新 PR 从 0 开始', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-publish-revisions-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const origin = join(dir, 'origin.git');
+  const work = join(dir, 'work');
+  const branch = 'feat/issue-88-demo';
+  const patch = join(dir, 'change.patch');
+  const context = join(dir, 'context.json');
+  const output = join(dir, 'output');
+  const git = (...args) => execFileSync('git', args, { cwd: work, encoding: 'utf8', stdio: 'pipe' });
+  const remote = (...args) => git('--git-dir', origin, ...args).trim();
+  const head = () => remote('rev-parse', branch);
+  const trailers = () => remote('log', '--format=%B', branch).match(/^Tri-Agent-Revision: [12]$/gm) || [];
+  const makePatch = (line) => {
+    writeFileSync(join(work, 'app.js'), `${line}\n`);
+    writeFileSync(patch, git('diff', '--binary', '--', 'app.js'));
+    git('restore', 'app.js');
+  };
+  const dispatches = [];
+  let currentPr;
+  const getPr = () => ({ ...currentPr, head: { sha: head(), ref: branch } });
+  const api = {
+    async findOpenPullByHead() {
+      return currentPr.state === 'open' ? getPr() : null;
+    },
+    async createPull({ body }) {
+      currentPr = pr({ number: 113, body });
+      return getPr();
+    },
+    async updatePull(number, { body }) {
+      assert.equal(number, currentPr.number);
+      currentPr.body = body;
+    },
+    async getPull(number) { assert.equal(number, currentPr.number); return getPr(); },
+    async getIssue() { return { number: 88, title: 'Demo', state: 'open' }; },
+    async listPullCommits() { assert.fail('具有初始 SHA 的 PR 不应采用旧历史计数'); },
+    async findReceipt() { return { ok: false }; },
+    async dispatchWorkflow(workflow, ref, inputs) {
+      dispatches.push({ workflow, ref, inputs });
+    },
+  };
+  const saved = { GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE, GITHUB_OUTPUT: process.env.GITHUB_OUTPUT };
+  try {
+    mkdirSync(work);
+    git('init', '--bare', '-q', origin);
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.name', 'Tester');
+    git('config', 'user.email', 't@example.com');
+    mkdirSync(join(work, '.github'), { recursive: true });
+    mkdirSync(join(work, 'docs/plans'), { recursive: true });
+    writeFileSync(join(work, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+    writeFileSync(join(work, 'docs/plans/issue-88-demo.md'), '# 方案\n');
+    writeFileSync(join(work, 'app.js'), 'initial\n');
+    git('add', '.');
+    git('commit', '-qm', 'initial');
+    git('remote', 'add', 'origin', origin);
+    git('push', '-q', 'origin', 'main');
+    git('checkout', '-qb', branch);
+    writeFileSync(join(work, 'app.js'), 'draft\n');
+    git('commit', '-qam', 'initial draft');
+    git('push', '-q', 'origin', branch);
+
+    process.env.GITHUB_WORKSPACE = work;
+    process.env.GITHUB_OUTPUT = output;
+    const original = head();
+    currentPr = pr({ body: managedBody({ builder: 'opencode', revision_base_sha: original }) });
+    const input = {
+      phase: 'code', builder: 'opencode', issue_number: 88, branch,
+      plan_path: 'docs/plans/issue-88-demo.md', max_auto_revisions: 2,
+    };
+    writeFileSync(context, JSON.stringify(input));
+    const first = { context, patch, revision: true, 'base-sha': original };
+    writeFileSync(patch, '');
+    await assert.rejects(() => publish(first, { api }), /没有产生实际变更/);
+
+    makePatch('first revision');
+    const hook = join(origin, 'hooks/pre-receive');
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    await assert.rejects(() => publish(first, { api }), /git push/);
+    assert.equal(head(), original);
+    assert.deepEqual(trailers(), []);
+    assert.equal(dispatches.length, 0);
+    rmSync(hook);
+
+    await publish(first, { api });
+    const firstSha = head();
+    assert.notEqual(firstSha, original);
+    assert.deepEqual(trailers(), ['Tri-Agent-Revision: 1']);
+    await assert.rejects(() => publish(first, { api }), /偏离评审基线/);
+
+    makePatch('second revision on resume');
+    const resumed = { context, patch };
+    writeFileSync(context, JSON.stringify({ ...input, retry_sha: firstSha, revisions_used: 1 }));
+    await publish(resumed, { api });
+    const secondSha = head();
+    assert.notEqual(secondSha, firstSha);
+    assert.deepEqual(trailers(), ['Tri-Agent-Revision: 2', 'Tri-Agent-Revision: 1']);
+    assert.match(readFileSync(output, 'utf8'), /revisions_used<<[^\n]+\n2\n/);
+    await assert.rejects(() => publish(resumed, { api }), /偏离评审基线/);
+    await assert.rejects(
+      () => publish({ ...first, 'base-sha': secondSha }, { api }),
+      /已无自动修订额度（2\/2）/,
+    );
+    writeFileSync(context, JSON.stringify(input));
+    await assert.rejects(() => publish(resumed, { api }), /旧构建不能覆盖/);
+    assert.equal(head(), secondSha);
+    assert.deepEqual(dispatches, [firstSha, secondSha].map((sha) => ({
+      workflow: 'ci.yml', ref: 'main', inputs: { pr_number: '112', head_sha: sha },
+    })));
+
+    const request = { action: 'review_pr', pr: '112', 'context-out': context, 'existing-dir': join(dir, 'existing') };
+    const readContext = () => JSON.parse(readFileSync(context, 'utf8'));
+    currentPr.state = 'closed';
+    await assert.rejects(() => prepare(request, { api }), /只支持打开状态/);
+    currentPr.state = 'open';
+    await prepare(request, { api });
+    assert.equal(readContext().revisions_used, 2);
+    assert.equal(classifyManagement(getPr()).marker.revision_base_sha, original);
+
+    currentPr.state = 'closed';
+    await prepare({ ...request, action: 'implement_code', issue: '88' }, { api });
+    assert.equal(readContext().revisions_used, 0);
+    writeFileSync(patch, '');
+    writeFileSync(output, '');
+    await publish({ context, patch }, { api });
+    assert.equal(head(), secondSha);
+    assert.equal(classifyManagement(getPr()).marker.revision_base_sha, secondSha);
+    assert.match(readFileSync(output, 'utf8'), /revisions_used<<[^\n]+\n0\n/);
+    await prepare({ ...request, pr: '113' }, { api });
+    assert.equal(readContext().revisions_used, 0);
+    makePatch('first revision for the new PR');
+    await publish({ ...first, 'base-sha': secondSha }, { api });
+    await prepare({ ...request, pr: '113' }, { api });
+    assert.equal(readContext().revisions_used, 1);
+    currentPr.body = managedBody({ pr_number: 113, builder: 'opencode', revision_base_sha: BASE });
+    await assert.rejects(() => prepare({ ...request, pr: '113' }, { api }), /无法追溯到初始 SHA/);
+  } finally {
+    for (const [key, val] of Object.entries(saved)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+  }
+});
+
+test('syncManagedMarker：补写新 PR 编号时保留创建时的初始 SHA', async () => {
+  const pull = pr({ body: managedBody({ pr_number: 0, revision_base_sha: BASE }) });
+  const api = {
+    async getPull() { return pull; },
+    async updatePull(number, { body }) {
+      assert.equal(number, pull.number);
+      pull.body = body;
+    },
+  };
+  const input = {
+    api, prNumber: 112, sha: SHA, issueNumber: 88, phase: 'code', builder: 'codex',
+    branch: pull.head.ref, planPath: 'docs/plans/issue-88-demo.md',
+  };
+  const result = await syncManagedMarker(input);
+  assert.equal(result.updated, true);
+  assert.equal(classifyManagement(pull).marker.revision_base_sha, BASE);
+  pull.body = managedBody({ pr_number: 111, revision_base_sha: BASE });
+  await assert.rejects(() => syncManagedMarker(input), /修订计数起点无效或不属于本 PR/);
+});
+
 test('publish 与 full_review 交错：空补丁续做跳过更新，且需要同步元数据时通过门禁入口保留最新轮次', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-publish-race-'));
   const origin = join(dir, 'origin.git');
@@ -1600,6 +1820,7 @@ test('publish 与 full_review 交错：空补丁续做跳过更新，且需要�
         builder: 'codex',
         branch: 'feat/issue-88-demo',
         plan_path: 'docs/plans/issue-88-demo.md',
+        revision_base_sha: headSha,
         review_min_run_id: 550,
         review_min_run_attempt: 1,
       }),
@@ -1659,6 +1880,7 @@ test('publish 与 full_review 交错：空补丁续做跳过更新，且需要�
         builder: 'codex',
         branch: 'design/issue-88-demo',
         plan_path: 'docs/plans/issue-88-old.md',
+        revision_base_sha: headSha,
         review_min_run_id: 550,
         review_min_run_attempt: 1,
       }),
@@ -1712,6 +1934,7 @@ test('publish 与 full_review 交错：空补丁续做跳过更新，且需要�
     const syncedClass = classifyManagement(syncFixture.currentPr);
     assert.equal(syncedClass.plan_path, 'docs/plans/issue-88-custom.md');
     assert.equal(syncedClass.review_epoch, '600.1');
+    assert.equal(syncedClass.marker.revision_base_sha, headSha);
   } finally {
     for (const [key, val] of Object.entries(saved)) {
       if (val === undefined) delete process.env[key];

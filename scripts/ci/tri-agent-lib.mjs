@@ -28,6 +28,7 @@ export const DEFAULT_PATCH_CONFIRM_GRACE_MS = 15000;
 export const DEFAULT_STATUS_CLOSE_RETRIES = 3;
 export const DEFAULT_STATUS_CLOSE_RETRY_DELAY_MS = 200;
 const MARKER_RE = /<!--\s*tri-agent-managed\s*\r?\n([\s\S]*?)-->/;
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 
 export function parseArgs(argv = process.argv.slice(2)) {
   const out = { _: [] };
@@ -92,6 +93,10 @@ export function parseManagedMarker(body) {
   if (!PHASES.includes(marker.phase)) errors.push('phase 无效');
   if (!AGENTS.includes(marker.builder)) errors.push('builder 无效');
   if (typeof marker.branch !== 'string' || !marker.branch.trim()) errors.push('branch 无效');
+  if (marker.revision_base_sha !== undefined
+      && (typeof marker.revision_base_sha !== 'string' || !COMMIT_SHA_RE.test(marker.revision_base_sha))) {
+    errors.push('revision_base_sha 无效');
+  }
   if (marker.review_min_run_id !== undefined
       && (!Number.isInteger(marker.review_min_run_id) || marker.review_min_run_id < 0)) {
     errors.push('review_min_run_id 无效');
@@ -121,6 +126,7 @@ export function renderManagedMarker(marker) {
     branch: marker.branch,
     plan_path: marker.plan_path || null,
   };
+  if (marker.revision_base_sha !== undefined) ordered.revision_base_sha = marker.revision_base_sha;
   if (Number.isInteger(marker.review_min_run_id)) ordered.review_min_run_id = marker.review_min_run_id;
   if (Number.isInteger(marker.review_min_run_attempt)) ordered.review_min_run_attempt = marker.review_min_run_attempt;
   return `<!-- tri-agent-managed\n${JSON.stringify(ordered, null, 2)}\n-->`;
@@ -1146,36 +1152,33 @@ export async function beginFullReview({
   return { accepted: true, review_epoch: target.epoch };
 }
 
-function extractPreservedEpoch(prBodyText, classification) {
-  if (classification.marker) {
-    return {
-      reviewMinRunId: Number.isInteger(classification.marker.review_min_run_id)
-        ? classification.marker.review_min_run_id
-        : undefined,
-      reviewMinRunAttempt: Number.isInteger(classification.marker.review_min_run_attempt)
-        ? classification.marker.review_min_run_attempt
-        : undefined,
-    };
+function extractPreservedMarkerFields(pr, classification) {
+  let marker = classification.marker;
+  if (!marker) {
+    try {
+      marker = JSON.parse(String(pr.body || '').match(MARKER_RE)?.[1] ?? 'null');
+    } catch {
+      return {};
+    }
   }
-  const match = String(prBodyText || '').match(MARKER_RE);
-  if (!match) return { reviewMinRunId: undefined, reviewMinRunAttempt: undefined };
-  try {
-    const raw = JSON.parse(match[1].trim());
-    const id = Number.isInteger(raw?.review_min_run_id) && raw.review_min_run_id > 0
-      ? raw.review_min_run_id
-      : undefined;
-    const attempt = id && Number.isInteger(raw?.review_min_run_attempt) && raw.review_min_run_attempt > 0
-      ? raw.review_min_run_attempt
-      : undefined;
-    return { reviewMinRunId: id, reviewMinRunAttempt: attempt };
-  } catch {
-    return { reviewMinRunId: undefined, reviewMinRunAttempt: undefined };
+  const revisionBase = marker?.revision_base_sha;
+  if (revisionBase !== undefined && (typeof revisionBase !== 'string' || !COMMIT_SHA_RE.test(revisionBase)
+      || ![0, pr.number].includes(marker.pr_number))) {
+    throw new Error('现有修订计数起点无效或不属于本 PR，已停止同步纳管标记');
   }
+  const id = marker?.review_min_run_id;
+  const attempt = marker?.review_min_run_attempt;
+  const hasReviewId = Number.isInteger(id) && id > 0;
+  return {
+    revision_base_sha: revisionBase,
+    review_min_run_id: hasReviewId ? id : undefined,
+    review_min_run_attempt: hasReviewId && Number.isInteger(attempt) && attempt > 0 ? attempt : undefined,
+  };
 }
 
 /**
  * 在按 PR 串行的门禁入口同步发布侧纳管元数据（例如修复 pr_number 或更新 plan_path），
- * 总是基于最新 PR 正文读取并保留现有 (review_min_run_id, review_min_run_attempt)，避免回退轮次。
+ * 从最新 PR 正文保留修订计数起点和复审轮次。
  */
 export async function syncManagedMarker({ api, prNumber, sha, issueNumber, phase, builder, branch, planPath = null }) {
   if (!Number.isInteger(prNumber) || prNumber <= 0) throw new Error('syncManagedMarker 缺少有效 prNumber');
@@ -1222,7 +1225,6 @@ export async function syncManagedMarker({ api, prNumber, sha, issueNumber, phase
     }
   }
 
-  const { reviewMinRunId, reviewMinRunAttempt } = extractPreservedEpoch(pr.body, classification);
   const nextMarker = {
     schema: MANAGED_SCHEMA,
     pr_number: pr.number,
@@ -1231,8 +1233,7 @@ export async function syncManagedMarker({ api, prNumber, sha, issueNumber, phase
     builder,
     branch,
     plan_path: normalizedPlanPath,
-    ...(reviewMinRunId ? { review_min_run_id: reviewMinRunId } : {}),
-    ...(reviewMinRunAttempt ? { review_min_run_attempt: reviewMinRunAttempt } : {}),
+    ...extractPreservedMarkerFields(pr, classification),
   };
   const rest = stripManagedMarker(pr.body);
   const nextBody = rest
