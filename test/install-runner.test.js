@@ -330,9 +330,17 @@ printf 'gemini-3.1-pro\\tGemini 3.1 Pro\\nclaude-opus-4.6\\tClaude Opus 4.6\\nau
   }
 
   if (opts.opencode !== false) {
+    const models = opts.opencodeModels || [
+      'opencode-go/deepseek-v4.1-flash',
+      ...(opts.opencodeVariant ? ['opencode-go/deepseek-v4.1-flash#high'] : []),
+      'opencode-go/glm-5.3',
+      'openai/gpt-5.4',
+      'anthropic/claude-opus-4-6',
+    ];
+    const modelArgs = models.map((model) => `'${model}'`).join(' ');
     execFile(join(agentBin, 'opencode'), `#!/bin/sh
 if [ "$1" != "--standalone" ] || [ "$2" != "models" ]; then exit 2; fi
-printf 'opencode-go/deepseek-v4.1-flash\\nopencode-go/glm-5.3\\nopenai/gpt-5.4\\nanthropic/claude-opus-4-6\\n'
+printf '%s\\n' ${modelArgs}
 `);
   }
 }
@@ -543,6 +551,113 @@ test('models --interactive 支持 PTY 选择、手工输入校验、取消不落
   );
   assert.equal(reset.status, 0, reset.stdout);
   assert.equal(readFileSync(models, 'utf8'), modelFile());
+});
+
+test('models --list 优先精确匹配档位条目，交互选择基础项时保留档位', (t) => {
+  const { root, ok, models } = fixture(t);
+  ok(install);
+  installFakeCatalogClis(root, { opencodeVariant: true });
+  const command = join(root, 'scripts/ci/install-runner.sh');
+  const baseEnv = {
+    FIXTURE: root,
+    BASH_ENV: join(root, 'mock-system'),
+    HOME: join(root, 'runner'),
+    PATH: '/usr/bin:/bin',
+  };
+
+  ok(['models', '--opencode-model', goHigh]);
+  const listed = ok(['models', '--list', 'opencode']);
+  assert.match(listed, /当前配置：opencode-go\/deepseek-v4\.1-flash#high/);
+  assert.doesNotMatch(listed, /1\. opencode-go\/deepseek-v4\.1-flash \*/);
+  assert.match(listed, /2\. opencode-go\/deepseek-v4\.1-flash#high \*/);
+
+  const keep = runInPty(
+    '/bin/bash',
+    [command, 'models', '--interactive'],
+    ['0', '0', '1', 'y'],
+    baseEnv,
+  );
+  assert.equal(keep.status, 0, keep.stdout);
+  assert.match(keep.stdout, /2\. opencode-go\/deepseek-v4\.1-flash#high \*/);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('', '', goHigh));
+});
+
+test('models --list 在目录只有基础模型时用档位标注当前配置', (t) => {
+  const { root, ok, models } = fixture(t);
+  ok(install);
+  installFakeCatalogClis(root);
+  const command = join(root, 'scripts/ci/install-runner.sh');
+  const baseEnv = {
+    FIXTURE: root,
+    BASH_ENV: join(root, 'mock-system'),
+    HOME: join(root, 'runner'),
+    PATH: '/usr/bin:/bin',
+  };
+
+  ok(['models', '--opencode-model', goHigh]);
+  const listed = ok(['models', '--list', 'opencode']);
+  assert.match(listed, /当前配置：opencode-go\/deepseek-v4\.1-flash#high/);
+  assert.match(listed, /1\. opencode-go\/deepseek-v4\.1-flash \* \(#high\)/);
+  assert.doesNotMatch(listed, /^\s+\d+\. .*#high$/m);
+
+  const keep = runInPty(
+    '/bin/bash',
+    [command, 'models', '--interactive'],
+    ['0', '0', '1', 'y'],
+    baseEnv,
+  );
+  assert.equal(keep.status, 0, keep.stdout);
+  assert.match(keep.stdout, /1\. opencode-go\/deepseek-v4\.1-flash \* \(#high\)/);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('', '', goHigh));
+});
+
+test('交互选择其他模型清除档位，选择目录档位项直接保存，非法项被过滤', (t) => {
+  const { root, ok, models } = fixture(t);
+  ok(install);
+  installFakeCatalogClis(root, {
+    opencodeModels: [
+      'opencode-go/modelA#high',
+      'opencode-go/modelA#low',
+      'opencode-go/modelB',
+      'opencode-go/bad#',
+      'opencode-go/#bad',
+      `opencode-go/${'a'.repeat(117)}`,
+    ],
+  });
+  const command = join(root, 'scripts/ci/install-runner.sh');
+  const baseEnv = {
+    FIXTURE: root,
+    BASH_ENV: join(root, 'mock-system'),
+    HOME: join(root, 'runner'),
+    PATH: '/usr/bin:/bin',
+  };
+
+  ok(['models', '--opencode-model', 'opencode-go/modelA#high']);
+  const listed = ok(['models', '--list', 'opencode']);
+  assert.match(listed, /1\. opencode-go\/modelA#high \*/);
+  assert.match(listed, /2\. opencode-go\/modelA#low/);
+  assert.match(listed, /3\. opencode-go\/modelB/);
+  assert.doesNotMatch(listed, /opencode-go\/bad#/);
+  assert.doesNotMatch(listed, /opencode-go\/#bad/);
+  assert.doesNotMatch(listed, /a{117}/);
+
+  const toBare = runInPty(
+    '/bin/bash',
+    [command, 'models', '--interactive'],
+    ['0', '0', '3', 'y'],
+    baseEnv,
+  );
+  assert.equal(toBare.status, 0, toBare.stdout);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('', '', 'opencode-go/modelB'));
+
+  const toVariant = runInPty(
+    '/bin/bash',
+    [command, 'models', '--interactive'],
+    ['0', '0', '2', 'y'],
+    baseEnv,
+  );
+  assert.equal(toVariant.status, 0, toVariant.stdout);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('', '', 'opencode-go/modelA#low'));
 });
 
 test('models --list 与 --interactive 支持超过 128 KiB 的大目录 JSON 且清理临时文件', (t) => {

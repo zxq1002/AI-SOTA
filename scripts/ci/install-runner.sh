@@ -313,6 +313,17 @@ titles = {
     'antigravity': 'Antigravity',
     'opencode': 'OpenCode (opencode-go/)',
 }
+
+def current_mark(mid, cur, exact_ids, allow_variant):
+    if mid == cur:
+        return ' *'
+    if not allow_variant:
+        return ''
+    base, sep, variant = cur.partition('#')
+    if sep and cur not in exact_ids and mid == base:
+        return f' * (#{variant})'
+    return ''
+
 providers = data.get('providers', {})
 for key in ('codex', 'antigravity', 'opencode'):
     if key not in providers:
@@ -327,10 +338,11 @@ for key in ('codex', 'antigravity', 'opencode'):
         err = info.get('error') or '查询失败'
         print(f'  [不可用] {err}')
         continue
+    exact_ids = {item.get('id', '') for item in info.get('models', [])}
     for idx, item in enumerate(info.get('models', []), 1):
         mid = item.get('id', '')
         name = item.get('name', '') or mid
-        mark = ' *' if mid == cur else ''
+        mark = current_mark(mid, cur, exact_ids, key == 'opencode')
         if name != mid:
             print(f'  {idx}. {mid}  ({name}){mark}')
         else:
@@ -384,6 +396,16 @@ def valid_manual(key, val):
         return len(val) <= 128 and bool(opencode_re.fullmatch(val))
     return bool(generic_re.fullmatch(val)) and val not in ('default', 'auto')
 
+def current_mark(mid, cur, exact_ids, allow_variant):
+    if mid == cur:
+        return ' *'
+    if not allow_variant:
+        return ''
+    base, sep, variant = cur.partition('#')
+    if sep and cur not in exact_ids and mid == base:
+        return f' * (#{variant})'
+    return ''
+
 selected = dict(current)
 try:
     for key in ('codex', 'antigravity', 'opencode'):
@@ -395,10 +417,11 @@ try:
             err = info.get('error') or '查询失败'
             print(f'  [不可用] {err}')
         else:
+            exact_ids = {item.get('id', '') for item in models}
             for idx, item in enumerate(models, 1):
                 mid = item.get('id', '')
                 name = item.get('name', '') or mid
-                mark = ' *' if mid == cur else ''
+                mark = current_mark(mid, cur, exact_ids, key == 'opencode')
                 if name != mid:
                     print(f'  {idx}. {mid}  ({name}){mark}')
                 else:
@@ -429,7 +452,12 @@ try:
             if choice.isdigit():
                 idx = int(choice)
                 if 1 <= idx <= len(models):
-                    selected[key] = models[idx - 1]['id']
+                    chosen = models[idx - 1]['id']
+                    base, sep, variant = cur.partition('#')
+                    if key == 'opencode' and sep and chosen == base:
+                        selected[key] = f'{chosen}#{variant}'
+                    else:
+                        selected[key] = chosen
                     break
             print('无效选择，请重新输入。')
 

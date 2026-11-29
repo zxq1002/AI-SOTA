@@ -55,7 +55,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
   - `opencode auth login`
 - 在 OpenCode Go 控制台关闭 **Extra Usage**；在 Antigravity CLI 设置中关闭自动扣减 **AI Credits**；
 - 使用安装器时，通过安装参数或 `sudo ai-sota-runner models` 管理三家默认模型，预检与 Actions 共用同一份配置。见[配置与调整默认模型](tri-agent-runner-install.md#3-配置与调整默认模型)；
-- 手工配置的 Runner 可用 `TRI_AGENT_CODEX_MODEL`、`TRI_AGENT_AGY_MODEL`、`TRI_AGENT_OPENCODE_MODEL` 指定模型。OpenCode 只接收 `opencode-go/` 前缀，未指定时调用脚本默认使用 `opencode-go/kimi-k3`。调用脚本也支持用 `TRI_AGENT_AGY_EFFORT` 单独设置 Antigravity 思考强度；
+- 手工配置的 Runner 可用 `TRI_AGENT_CODEX_MODEL`、`TRI_AGENT_AGY_MODEL`、`TRI_AGENT_OPENCODE_MODEL` 指定模型。OpenCode 只接收 `opencode-go/` 前缀，可附加档位（如 `opencode-go/deepseek-v4.1-flash#high`），未指定时调用脚本默认使用 `opencode-go/kimi-k3`。调用脚本也支持用 `TRI_AGENT_AGY_EFFORT` 单独设置 Antigravity 思考强度；
 - 模型任务串行：`ai-sota-agent` Runner 一次只执行一个模型 Job；workflow 内按 `github.run_id` 分组，Reviewer 在单个 Job 内顺序运行，避免全局并发组替换待运行任务。
 
 ### 2.2 Job 权限

@@ -29,7 +29,7 @@ import time
 
 PROVIDERS = ('codex', 'antigravity', 'opencode')
 GENERIC_MODEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
-OPENCODE_GO_RE = re.compile(r'^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]{0,115}$')
+OPENCODE_GO_RE = re.compile(r'^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]*(#[A-Za-z0-9][A-Za-z0-9_.-]*)?$')
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
 OUTPUT_LIMIT = 1024 * 1024
@@ -68,7 +68,7 @@ def valid_generic_model(value):
 
 
 def valid_opencode_go_model(value):
-    return isinstance(value, str) and bool(OPENCODE_GO_RE.fullmatch(value))
+    return isinstance(value, str) and len(value) <= 128 and bool(OPENCODE_GO_RE.fullmatch(value))
 
 
 def clean_env():
@@ -279,7 +279,7 @@ def query_opencode(cwd, timeout, env):
             pass
     if not models:
         for raw_line in output.splitlines():
-            mid = clean_text(raw_line, 128)
+            mid = clean_text(raw_line, 256)
             if not mid or mid.startswith('#'):
                 continue
             if not valid_opencode_go_model(mid) or mid in seen:
