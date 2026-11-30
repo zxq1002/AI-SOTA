@@ -540,9 +540,20 @@ test('报告子页面统一展示报告二级菜单并正确高亮，全量脱�
   const { groupsPage, groupEditPage, categoriesPage, rescanPage, historyPage, diffPage, rulesPage } = await import('../src/views/admin.js');
   const { reportReviewPage } = await import('../src/views/admin-topics.js');
   const assertReportShell = (page, activeHref) => {
-    assert.match(page, /<nav class="admin-nav"[\s\S]*href="\/admin" aria-current="page">报告/);
-    assert.match(page, /<a class="btn" href="\/admin\/drafts"\s*>待审核<span class="badge warn">5/);
+    // 分别提取桌面顶栏、窄屏折叠菜单与二级标签栏，避免跨 </nav> 匹配造成假绿
+    const topNav = page.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '';
+    const mobileNav = page.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+    assert.match(topNav, /href="\/admin" aria-current="page">报告<span class="badge warn"[^>]*>5/, '桌面顶栏高亮报告并保留待审角标');
+    assert.doesNotMatch(topNav, /href="\/admin\/(?:drafts|upload|groups|categories|rescan|history|tokens)"/);
+    assert.match(mobileNav, /<summary>后台菜单 <strong>报告<\/strong><\/summary>/, '窄屏摘要显示当前一级菜单');
+    assert.match(mobileNav, /href="\/admin" aria-current="page">报告<span class="badge warn"[^>]*>5/, '窄屏菜单高亮报告并保留待审角标');
+    assert.deepEqual(
+      [...mobileNav.matchAll(/<a href="([^"]+)"/g)].map((m) => m[1]),
+      [...topNav.matchAll(/<a href="([^"]+)"/g)].map((m) => m[1]),
+      '桌面与窄屏一级入口一致',
+    );
     const tabs = page.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
+    assert.match(tabs, /href="\/admin\/drafts"\s*>待审核<span class="badge warn">5/, '二级待审核角标与顶栏一致');
     assert.ok(tabs.includes(`href="${activeHref}" aria-current="page"`), `${activeHref} 应为当前二级项`);
   };
 
@@ -614,10 +625,15 @@ test('设置二级菜单包含系统设置与发布令牌，发布令牌保持�
   }));
   assert.match(settings, /href="\/admin\/settings" aria-current="page">设置/);
   const settingsTabs = settings.match(/<nav class="briefing-admin-tabs" aria-label="设置管理">[\s\S]*?<\/nav>/)?.[0] || '';
+  assert.equal((settingsTabs.match(/<a class="btn"/g) || []).length, 2, '设置二级菜单恰为 2 项');
   assert.match(settingsTabs, /href="\/admin\/settings" aria-current="page">系统设置<\/a>/);
   assert.match(settingsTabs, /href="\/admin\/tokens"\s*>发布令牌<\/a>/);
   const toc = settings.match(/<nav class="settings-toc"[\s\S]*?<\/nav>/)?.[0] || '';
   assert.doesNotMatch(toc, /\/admin\/tokens/, '设置分区目录不得重复列出发布令牌');
+  const settingsMobile = settings.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.match(settingsMobile, /<summary>后台菜单 <strong>设置<\/strong><\/summary>/);
+  assert.match(settingsMobile, /href="\/admin\/settings" aria-current="page">设置/);
+  assert.doesNotMatch(settingsMobile, /href="\/admin\/tokens"/);
 
   const tokens = String(tokensPage({ tokens: [], csrf: 'c', baseUrl: 'https://reports.test', envToken: false }));
   assert.match(tokens, /href="\/admin\/settings" aria-current="page">设置/);
@@ -626,12 +642,20 @@ test('设置二级菜单包含系统设置与发布令牌，发布令牌保持�
   assert.match(tokenTabs, /href="\/admin\/tokens" aria-current="page">发布令牌<\/a>/);
   const topNav = tokens.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '';
   assert.doesNotMatch(topNav, /href="\/admin\/tokens"/);
+  const tokenMobile = tokens.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.match(tokenMobile, /<summary>后台菜单 <strong>设置<\/strong><\/summary>/);
+  assert.match(tokenMobile, /href="\/admin\/settings" aria-current="page">设置/);
+  assert.doesNotMatch(tokenMobile, /href="\/admin\/tokens"/);
 
   const totp = String(totpSetupPage({ secret: 'JBSWY3DPEHPK3PXP', uri: 'otpauth://totp/x', csrf: 'c' }));
   assert.match(totp, /href="\/admin\/settings" aria-current="page">设置/);
   const totpTabs = totp.match(/<nav class="briefing-admin-tabs" aria-label="设置管理">[\s\S]*?<\/nav>/)?.[0] || '';
   assert.match(totpTabs, /href="\/admin\/settings" aria-current="page">系统设置<\/a>/);
   assert.match(totpTabs, /href="\/admin\/tokens"\s*>发布令牌<\/a>/);
+  const totpMobile = totp.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.match(totpMobile, /<summary>后台菜单 <strong>设置<\/strong><\/summary>/);
+  assert.match(totpMobile, /href="\/admin\/settings" aria-current="page">设置/);
+  assert.doesNotMatch(totpMobile, /href="\/admin\/tokens"/);
 });
 
 test('后台导航样式保留 720px 折叠、二级标签换行与复查确认按钮折行规则', () => {
@@ -639,6 +663,15 @@ test('后台导航样式保留 720px 折叠、二级标签换行与复查确认�
   assert.match(css, /\.admin-nav \.wrap \{[^}]*display: flex;[^}]*overflow-x: auto;/);
   assert.match(css, /@media \(max-width: 720px\) \{[\s\S]*?\.admin-nav \{ display: none; \}[\s\S]*?\.admin-menu \{ display: block;/);
   assert.match(css, /\.briefing-admin-tabs \{[^}]*display: flex;[^}]*flex-wrap: wrap;/);
-  assert.match(css, /\.rescan-confirm\.armed \{[^}]*height: auto;[^}]*white-space: normal;/);
+  const rescanRule = css.match(/\.rescan-confirm\.armed \{[^}]*\}/)?.[0] || '';
+  assert.match(rescanRule, /height: auto;/);
+  assert.match(rescanRule, /white-space: normal;/);
+  assert.match(rescanRule, /max-width: 100%;/, '375px 下确认态按钮不得横向溢出');
+  assert.match(rescanRule, /line-height: 1\.35;/, '折行后的确认文案保持可读行高');
   assert.match(css, /@media \(forced-colors: active\) \{[\s\S]*?\.briefing-admin-tabs \[aria-current="page"\]/);
+  // 二次确认交互：首次点击进入 armed 确认态，第二次点击才提交，窄屏折行不改变提交路径
+  const script = readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8');
+  assert.match(script, /if \(btn\.dataset\.armed === '1'\) return;/);
+  assert.match(script, /btn\.classList\.add\('armed'\)/);
+  assert.match(script, /btn\.textContent = btn\.getAttribute\('data-confirm'\)/);
 });

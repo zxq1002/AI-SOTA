@@ -746,6 +746,24 @@ test('报告相关子页面直接访问均高亮对应菜单，设置与发布�
   const createdGroup = await adminPost('/admin/groups', { title: '导航回归分组', slug: 'nav-regression-group', description: '' });
   assert.equal(createdGroup.statusCode, 303);
   const groupId = createdGroup.headers.location.split('/').pop();
+  const draftTotal = db.get('SELECT COUNT(*) AS n FROM drafts').n;
+  const assertReportNav = (body, label) => {
+    const topNav = body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '';
+    const mobileNav = body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+    const tabs = body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
+    assert.match(topNav, /href="\/admin" aria-current="page">报告/, `${label} 桌面高亮报告`);
+    assert.match(mobileNav, /href="\/admin" aria-current="page">报告/, `${label} 窄屏高亮报告`);
+    assert.match(mobileNav, /<summary>后台菜单 <strong>报告<\/strong><\/summary>/, `${label} 窄屏摘要为报告`);
+    if (draftTotal) {
+      const badge = new RegExp(`href="/admin" aria-current="page">报告<span class="badge warn"[^>]*>${draftTotal}`);
+      assert.match(topNav, badge, `${label} 桌面报告角标`);
+      assert.match(mobileNav, badge, `${label} 窄屏报告角标`);
+      assert.match(tabs, new RegExp(`href="/admin/drafts"\\s*>待审核<span class="badge warn">${draftTotal}`), `${label} 二级待审核角标`);
+    } else {
+      assert.doesNotMatch(topNav, /href="\/admin" aria-current="page">报告<span class="badge/);
+      assert.doesNotMatch(tabs, /href="\/admin\/drafts"\s*>待审核<span class="badge/);
+    }
+  };
 
   const pages = [
     ['/admin/groups', '/admin/groups'],
@@ -757,7 +775,7 @@ test('报告相关子页面直接访问均高亮对应菜单，设置与发布�
   for (const [url, active] of pages) {
     const res = await adminGet(url);
     assert.equal(res.statusCode, 200, url);
-    assert.match(res.body, /href="\/admin" aria-current="page">报告/, `${url} 高亮顶级报告`);
+    assertReportNav(res.body, url);
     const tabs = res.body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
     assert.ok(tabs.includes(`href="${active}" aria-current="page"`), `${url} 高亮二级 ${active}`);
   }
@@ -768,11 +786,12 @@ test('报告相关子页面直接访问均高亮对应菜单，设置与发布�
   const historyTest = await adminPost('/admin/history/test', { text: '# 更新历史\n\n旧内容' });
   assert.equal(historyTest.statusCode, 200);
   assert.match(historyTest.body, /<a class="btn" href="\/admin\/history" aria-current="page">更新历史识别<\/a>/);
+  assertReportNav(historyTest.body, 'POST /admin/history/test');
 
   const report = db.get("SELECT id FROM reports WHERE slug = '分页验证-25'");
   const review = await adminGet(`/admin/reports/${report.id}/review`);
   assert.equal(review.statusCode, 200);
-  assert.match(review.body, /href="\/admin" aria-current="page">报告/);
+  assertReportNav(review.body, '报告再审议页');
   assert.match(review.body, /<a class="btn" href="\/admin" aria-current="page">报告列表<\/a>/);
 
   // 设置与发布令牌：二级菜单唯一入口，/admin/settings 的分区目录不重复
@@ -782,17 +801,27 @@ test('报告相关子页面直接访问均高亮对应菜单，设置与发布�
   const settingsTabs = settings.body.match(/<nav class="briefing-admin-tabs" aria-label="设置管理">[\s\S]*?<\/nav>/)?.[0] || '';
   assert.match(settingsTabs, /href="\/admin\/tokens"\s*>发布令牌<\/a>/);
   assert.doesNotMatch(settings.body.match(/<nav class="settings-toc"[\s\S]*?<\/nav>/)?.[0] || '', /\/admin\/tokens/);
+  const settingsMobile = settings.body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.match(settingsMobile, /<summary>后台菜单 <strong>设置<\/strong><\/summary>/);
+  assert.match(settingsMobile, /href="\/admin\/settings" aria-current="page">设置/);
+  assert.doesNotMatch(settingsMobile, /href="\/admin\/tokens"/);
 
   const tokensBefore = await adminGet('/admin/tokens');
   assert.equal(tokensBefore.statusCode, 200);
   assert.match(tokensBefore.body, /href="\/admin\/settings" aria-current="page">设置/);
   assert.match(tokensBefore.body, /<a class="btn" href="\/admin\/tokens" aria-current="page">发布令牌<\/a>/);
   assert.doesNotMatch(tokensBefore.body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '', /href="\/admin\/tokens"/);
+  const tokensMobile = tokensBefore.body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.match(tokensMobile, /<summary>后台菜单 <strong>设置<\/strong><\/summary>/);
+  assert.match(tokensMobile, /href="\/admin\/settings" aria-current="page">设置/);
+  assert.doesNotMatch(tokensMobile, /href="\/admin\/tokens"/);
 
   const created = await adminPost('/admin/tokens', { name: '导航回归令牌' });
   assert.equal(created.statusCode, 200);
   assert.match(created.body, /href="\/admin\/settings" aria-current="page">设置/);
   assert.match(created.body, /<a class="btn" href="\/admin\/tokens" aria-current="page">发布令牌<\/a>/);
+  const createdMobile = created.body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.match(createdMobile, /<summary>后台菜单 <strong>设置<\/strong><\/summary>/);
   const token = created.body.match(/<div class="token-once">([^<]+)<\/div>/)?.[1];
   assert.ok(token, '创建令牌后直出明文');
   assert.equal((await api('GET', '/api/v1/ping', undefined, token)).statusCode, 200);
@@ -842,6 +871,53 @@ test('全量脱敏复查：仅元数据命中时更新元数据但不生成新�
     assert.match(updated.tags, /\[元数据已脱敏\]/);
     assert.equal(updated.current_version_id, report.current_version_id, '仅元数据命中不推进当前版本');
     assert.equal(iso.db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: report.id }).n, versionsBefore);
+  } finally {
+    await iso.close();
+  }
+});
+
+test('全量脱敏复查：单字段规则可命中但列表合并扫描时展示空态文案', async () => {
+  const iso = await makeIsolatedAdmin();
+  try {
+    // 摘要恰为锚定词，标题、正文、标签均不相同；front matter 保证正文不含锚定词
+    const content = `---
+title: 空态复查示例
+summary: 验收锚定词
+tags: 合并扫描示例
+---
+
+# 空态复查示例
+
+这是用于验证列表合并扫描口径的正文，不含复查锚定词。
+`;
+    const published = await iso.publish({ filename: '空态复查示例-v1.0.md', content, category: 'external' });
+    assert.equal(published.statusCode, 200);
+    const report = iso.db.get("SELECT id, title, summary, tags FROM reports WHERE slug = '空态复查示例'");
+    assert.equal(report.summary, '验收锚定词');
+    assert.notEqual(report.title, '验收锚定词');
+    assert.notEqual(report.tags, '验收锚定词');
+    const current = iso.db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: report.id });
+    const bodyAfterFrontMatter = current.content.replace(/^---[\s\S]*?\n---\s*/, '');
+    assert.doesNotMatch(bodyAfterFrontMatter, /验收锚定词/, '正文主体不含锚定词，仅摘要字段命中');
+
+    assert.equal((await iso.post('/admin/rules', {
+      name: '验收锚定词', kind: 'regex', pattern: '^验收锚定词$', replacement: '[已脱敏]', action: 'mask', enabled: '1',
+    })).statusCode, 303);
+
+    // 单字段规则测试确认摘要单独命中
+    const tested = await iso.post('/admin/rules/test', { text: '验收锚定词' });
+    assert.equal(tested.statusCode, 200);
+    assert.match(tested.body, /<mark>验收锚定词<\/mark>/);
+    assert.doesNotMatch(tested.body, /没有命中/);
+
+    // 列表把标题、摘要、标签拼接后扫描，^...$ 不再命中，应展示空态而非全部通过
+    const rescan = await iso.get('/admin/rescan');
+    assert.equal(rescan.statusCode, 200);
+    assert.match(rescan.body, /本次复查列表未检出命中/);
+    assert.match(rescan.body, /列表将标题、摘要和标签合并扫描/);
+    assert.match(rescan.body, /提交时按最新规则重扫当前版本并逐字段检查元数据/);
+    assert.doesNotMatch(rescan.body, /所有报告的当前版本都通过了当前规则/);
+    assert.doesNotMatch(rescan.body, /重新扫描并脱敏/);
   } finally {
     await iso.close();
   }
