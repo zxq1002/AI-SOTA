@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.45.4 · 更新日期 2026-11-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.45.5 · 更新日期 2026-11-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-11-30；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -193,7 +193,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 ## 8. 安全边界与订阅计费
 
 - `run-agent.sh` 启动任何 CLI 前强制 `unset`：`OPENAI_API_KEY`、`OPENAI_API_BASE`、`OPENAI_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_APPLICATION_CREDENTIALS`、`OPENROUTER_API_KEY`、`GITHUB_TOKEN`、`GH_TOKEN`；
-- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
+- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`，并通过 `--settings` 仅授予 `git diff/status/log/show/rev-parse` 与 `rg` 只读命令，避免无头模式因命令权限无法交互确认而缺失回执；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
 - Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
 - Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`.tri-agent/`、`.tri-agent-artifacts/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
 - OpenCode 只允许 `opencode-go/` 前缀的 Go 订阅模型，防止按量回退；
