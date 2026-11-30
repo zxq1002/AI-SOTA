@@ -734,7 +734,8 @@ jobs:
   dispatch-review:
     name: dispatch re-review
     needs: [prepare, publish-revision]
-    if: needs.publish-revision.result == 'success'
+    # review_pr 会跳过首次 publish。接力只依赖本次准备和修订发布的结果。
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.publish-revision.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

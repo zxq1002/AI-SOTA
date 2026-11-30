@@ -432,6 +432,14 @@ test('tri-agent-dev.yml：prepare 输出复审下限并完整传到 archive', ()
   assert.match(refreshStep, /timeout-minutes: 2/);
 });
 
+test('tri-agent-dev.yml：从 review_pr 发布修订后跳过隐含成功条件，取消和发布失败仍不接力', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/tri-agent-dev.yml', import.meta.url), 'utf8');
+  const dispatchJob = workflow.slice(workflow.indexOf('\n  dispatch-review:'));
+  assert.match(dispatchJob, /^    needs: \[prepare, publish-revision\]$/m);
+  assert.match(dispatchJob, /^    if: \$\{\{ !cancelled\(\) && needs\.prepare\.result == 'success' && needs\.publish-revision\.result == 'success' \}\}$/m);
+  assert.match(dispatchJob, /SHA: \$\{\{ needs\.publish-revision\.outputs\.head_sha \}\}/);
+});
+
 test('归档覆盖上传期间取消后仍刷新门禁：缺失回执把旧绿灯收口为 failure', async () => {
   const workflow = readFileSync(new URL('../.github/workflows/tri-agent-dev.yml', import.meta.url), 'utf8');
   const archiveJob = workflow.slice(workflow.indexOf('\n  archive:'), workflow.indexOf('\n  revise:'));

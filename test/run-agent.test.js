@@ -114,6 +114,44 @@ test('run-agent.sh：stdout 中的限流输出归类为退出码 11', () => {
   }
 });
 
+test('run-agent.sh：Codex 按末条 CLI 错误分类，忽略工具输出中的状态码', async (t) => {
+  const cases = [
+    {
+      name: '工具输出含 401，真正的订阅额度耗尽返回 11',
+      log: 'src/app.js:755: return reply.code(401);\nERROR: You’ve hit your usage limit. Try again at 12:26 PM.\ntokens used\n35,219',
+      status: 11,
+      diagnostic: /QUOTA_EXHAUSTED/,
+    },
+    {
+      name: '工具输出含 429，真正的登录失效返回 10',
+      log: 'src/app.js:748: return reply.code(429);\nERROR: unexpected status 401 Unauthorized',
+      status: 10,
+      diagnostic: /AUTH_EXPIRED/,
+    },
+    {
+      name: 'Codex 未登录的直接错误仍返回 10',
+      log: 'Not logged in',
+      status: 10,
+      diagnostic: /AUTH_EXPIRED/,
+    },
+    {
+      name: '只有工具输出含 401 和 429，无可信订阅错误时保留原退出码',
+      log: 'src/app.js:755: return reply.code(401);\nsrc/app.js:748: return reply.code(429);\nERROR: failed to start subprocess',
+      status: 7,
+      diagnostic: /退出码 7/,
+    },
+  ];
+  for (const { name, log, status, diagnostic } of cases) {
+    await t.test(name, (subtest) => {
+      const fixture = setupAgent(`cat >&2 <<'LOG'\n${log}\nLOG\nexit 7`, 'codex');
+      subtest.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+      const result = run(fixture, {}, { agent: 'codex' });
+      assert.equal(result.status, status, result.stderr);
+      assert.match(result.stderr, diagnostic);
+    });
+  }
+});
+
 test('run-agent.sh：单次调用超时返回 124，不阻塞后续任务', () => {
   const fixture = setupAgent("sleep 10; printf 'late\\n'");
   try {
