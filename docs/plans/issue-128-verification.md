@@ -1,6 +1,6 @@
 # Issue #128 实测验证：后台操作记录页列宽与分页
 
-> 版本 v1.45.5 · 更新日期 2026-11-30 · 状态：已验证
+> 版本 v1.45.6 · 更新日期 2026-11-30 · 状态：已验证
 
 Relates to #128
 
@@ -93,4 +93,4 @@ Relates to #128
 
 - 本地 `npm test`：791 个测试，790 通过、1 跳过、0 失败，耗时约 81 秒。
 - `npm run check:sensitive` 与 `npm run check:pre-merge` 由 CI 执行；本次提交的 `ci` 检查通过后，`tri-agent-gate` 再按当前 `head_sha` 裁决。
-- CI 通过 `ci.yml` 的 `workflow_dispatch` 显式触发（`pr_number=132`、`head_sha=当前提交`），运行 `npm test`、敏感扫描与合并前自检；PR 事件产生的重复运行不影响该权威状态。
+- CI 以当前 `head_sha` 的 `ci` Commit Status 为准；运行 `npm test`、敏感扫描与合并前自检。PR 事件运行因并发组冲突被取消时，使用 `ci.yml` 的 `workflow_dispatch`（`pr_number=132`、`head_sha=当前提交`）补跑，最终以该 SHA 的 `ci` 状态为准。
