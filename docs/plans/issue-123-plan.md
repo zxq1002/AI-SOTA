@@ -35,7 +35,7 @@ Relates to #123
 
 1. **顶级导航收敛**：桌面端 `.admin-nav` 与窄屏 `<details class="admin-menu">` 一级入口从 12 项收敛为 **7 项**（`报告`、`议题`、`科技资讯`、`MCP 服务`、`脱敏规则`、`操作记录`、`设置`），桌面与窄屏一级项集合完全一致、零重复。
 2. **报告二级菜单统一**：点击顶级「报告」仍直接打开 `/admin` 报告列表；报告二级菜单统一承载 **7 个**报告相关入口（`报告列表`、`待审核`、`上传报告`、`关联分组`、`报告类型`、`全量脱敏复查`、`更新历史识别`），所有报告子页面直接访问、刷新或表单重渲染后，顶级「报告」与对应二级菜单项均带有正确的 `aria-current="page"` 高亮，且待审核角标计数不丢失。
-3. **「全量脱敏复查」文案一致**：导航标签、页面 `<title>`、`<h1>`、页面说明、条件式操作按钮/确认文案及 `/admin/rules` 跳转按钮文案均准确反映真实扫描与写入范围（扫描所有报告的当前版本正文及标题/摘要/标签，不含暂存版本与科技资讯；提交时按最新规则重新扫描当前版本，正文有可脱敏命中时会生成新版本，仅元数据变化时原地更新对应字段且不生成新版本，实际结果由现有 flash 提示报告）。
+3. **「全量脱敏复查」文案一致**：导航标签、页面 `<title>`、`<h1>`、页面说明、条件式操作按钮/确认文案及 `/admin/rules` 跳转按钮文案均准确反映真实扫描与写入范围（扫描所有报告的当前版本正文及标题/摘要/标签，不含暂存版本与科技资讯；提交时按最新规则重新扫描当前版本，正文有待脱敏命中时生成新版本；正文无此类命中且元数据发生变化时，仅更新元数据。以提交后提示为准）。
 4. **「发布令牌」单一入口与兼容**：归入「设置」二级菜单（`系统设置`、`发布令牌`），顶级导航与设置页内分区目录（`.settings-toc`）均不重复列出；原有 `/admin/tokens` 路由与全部接口行为 100% 保持不变。
 5. **回归验证齐全**：桌面端与窄屏菜单结构、入口链接、高亮状态、原有链接可用性及文案均有自动化回归测试覆盖，`npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过。
 
@@ -99,13 +99,13 @@ Relates to #123
   - GET 扫描反映页面打开瞬间的规则与当前版本命中，包含两项：报告当前版本正文 `v.content`（`scanText(r.content)`），以及将报告元数据拼接为 `` `${r.title}\n${r.abstract}\n${r.tags}` `` 后的扫描结果（`scanText(...)` 过滤掉 `warn`）。
   - `applyRescan(reportId, actor)`（`src/services/store.js` L1345-1366，在 `POST /admin/rescan/:id/apply` 时运行）会在事务内按**提交当时**的最新规则重新扫描**提交当时**的当前版本，行为分两段：
     - 先对正文执行 `applyDecisions(v.content, res.hits, {})`（L1351），再对 `r.title`、`r.summary`、`r.tags` **逐字段**执行 `maskText`（L1352-1357）；若 `metaChanged` 为真，则原地更新 `reports` 表并写入审计 `report.update`（`reason: 'rescan'`）。
-    - 随后在 **L1358** 检查 `if (!masked) return { masked: 0, metaChanged }`——**仅当提交时正文发生脱敏替换（`masked > 0`）**，才继续调用 `insertVersion()` 生成新版本（`notify: false`，审计 `version.redact`）并推进 `reports.current_version_id`；若提交时正文未发生替换，则提前返回，保持 `current_version_id` 不变。
+    - 随后在 **L1358** 检查 `if (!masked) return { masked: 0, metaChanged }`——正文有按默认处置待脱敏的命中（`masked > 0`）时，调用 `insertVersion()` 生成新版本（`notify: false`，审计 `version.redact`）并推进 `reports.current_version_id`。`masked` 统计待脱敏的命中数，即使替换文本与命中文本相同也计数。正文无此类命中时保持 `current_version_id` 不变；若元数据发生变化，仅更新元数据。
     - 需要注意两类 GET 与 POST 差异：① GET 与 POST 之间若脱敏规则或报告当前版本发生变化，即使打开页面时仅见元数据命中，提交时仍可能命中正文并生成新版本（或反之无命中）；② GET 将三个元数据字段拼接后扫描而 POST 逐字段扫描，部分跨字段/多行正则的命中结果可能不同。现行 `src/app.js` L1185-1188 已按 `applyRescan` 的真实返回值通过 flash 报告实际结果（`正文脱敏 N 处，生成新版本 rX`、`标题、摘要或标签已脱敏` 或 `没有需要脱敏的内容`）。
-    - 现行 `src/views/admin.js` L834-835 统一显示无条件承诺「脱敏并生成新版本 / 确认生成新版本」并不准确；同理，按钮也不能承诺「不生成新版本」。本次在不改动 `store.rescanAll()`、`store.applyRescan()` 及 `POST /admin/rescan/:id/apply` 处理与 flash 逻辑的前提下，改用**条件式**页面说明、按钮与确认文案，明确告知提交时会重新扫描、正文有可脱敏命中时会生成新版本，实际结果由既有 flash 提示报告。
+    - 现行 `src/views/admin.js` L834-835 统一显示无条件承诺「脱敏并生成新版本 / 确认生成新版本」并不准确；同理，按钮也不能承诺「不生成新版本」。本次在不改动 `store.rescanAll()`、`store.applyRescan()` 及 `POST /admin/rescan/:id/apply` 处理与 flash 逻辑的前提下，改用**条件式**页面说明、按钮与确认文案，明确告知提交时会重新扫描、正文有待脱敏命中时生成新版本，实际结果由既有 flash 提示报告。
   - **不包含**报告暂存版本（`staged = 1`）、历史归档版本、待审稿（`drafts`）、议题（`topics`），也**完全不涉及**科技资讯简报（`briefings` / `briefing_versions`）。
 - **评估与决定**：
   1. **纳入「报告」二级菜单：合理且采纳**。其唯一管理对象是报告的当前版本，操作直接治理报告内容与元数据合规，属于报告域操作。同时，`/admin/rules`（`脱敏规则`）**保留为顶级菜单**，因为 `rules` 与 `whitelist` 表由报告与科技资讯简报共同消费（`src/db.js` L227-232 触发器联动 `scan_config_revision`，`src/services/briefings.js` L4 复用脱敏引擎）。
-  2. **更名为「全量脱敏复查」并校准页面与条件式确认文案：采纳**。同步修正 `/admin/rules` 跳转按钮文案（旧按钮写「用当前规则复查已发布报告」，实际扫描的是所有报告的当前版本，含未上架与已下架报告；新文案为「前往全量脱敏复查」），并在 `/admin/rescan` 页面说明及操作按钮中使用条件式表述（说明提交时会按最新规则重新扫描当前版本，正文有可脱敏命中时会生成新版本，仅元数据变化时不生成新版本，实际结果以提交后的提示为准）。
+  2. **更名为「全量脱敏复查」并校准页面与条件式确认文案：采纳**。同步修正 `/admin/rules` 跳转按钮文案（旧按钮写「用当前规则复查已发布报告」，实际扫描的是所有报告的当前版本，含未上架与已下架报告；新文案为「前往全量脱敏复查」），并在 `/admin/rescan` 页面说明及操作按钮中使用条件式表述（说明提交时会按最新规则重新扫描当前版本，正文有待脱敏命中时生成新版本；正文无此类命中且元数据发生变化时，仅更新元数据。以提交后提示为准）。
 
 #### 2. 「更新历史识别」（`/admin/history`）
 
@@ -245,7 +245,7 @@ flowchart TB
 | `historyPage`（L658-712） | `GET /admin/history`、`POST /admin/history/test` | 参数解构 `draftCount = 0`；`body` 顶部增加 `${reportTabs('history', draftCount)}`；`adminLayout` 改为 `nav: 'reports', draftCount`。 |
 | `diffPage`（L715-727） | `GET /admin/reports/:id/diff?from=<seq>&to=<seq>` | 参数解构 `draftCount = 0`；`body` 顶部增加 `${reportTabs('list', draftCount)}`；`adminLayout` 保持 `nav: 'reports'` 并透传 `draftCount`（路由层沿用 `src/app.js` L943-948 对必填 `from`/`to` 的校验，缺参或版本不存在仍返回 404）。 |
 | `rulesPage`（L730-820） | `GET /admin/rules`、`POST /admin/rules/test` | 保持 `nav: 'rules'`；L738 顶部按钮文案由「用当前规则复查已发布报告」更新为「前往全量脱敏复查」（`href="/admin/rescan"` 不变）。 |
-| `rescanPage`（L823-845） | `GET /admin/rescan` | 参数解构 `draftCount = 0`；`body` 顶部增加 `${reportTabs('rescan', draftCount)}`；`<h1>` 由「全量复查」改为「全量脱敏复查」；说明 `<p>` 改为「用当前脱敏规则检查所有报告的当前版本（含正文与标题、摘要、标签；不含暂存版本与科技资讯）。提交时会按当时的最新规则重新扫描当前版本：正文有可脱敏命中时会生成新版本，仅标题、摘要或标签变化时只更新对应元数据且不生成新版本，实际结果以提交后的提示为准。」；操作按钮沿用现行 L834-836 的两分支结构（不按 GET 瞬时命中作出「必然生成/不生成新版本」的无条件承诺）：① 存在任一可脱敏命中（`r.summary.byAction.mask || r.summary.byAction.block || r.metaHits`）时，统一渲染条件式按钮 `confirmBtn('重新扫描并脱敏', '确认重扫并脱敏（正文有可脱敏命中会生成新版本）', 'btn primary rescan-confirm')`；② 正文仅 `warn` 且 `r.metaHits === 0` 时维持「只有提示项，无需处理」；`adminLayout` 改为 `title: '全量脱敏复查', nav: 'reports', draftCount`。现有 `store.rescanAll()`、`store.applyRescan()` 及 `POST /admin/rescan/:id/apply` 处理逻辑与 `src/app.js` L1185-1188 的 flash 提示原样保留。 |
+| `rescanPage`（L823-845） | `GET /admin/rescan` | 参数解构 `draftCount = 0`；`body` 顶部增加 `${reportTabs('rescan', draftCount)}`；`<h1>` 由「全量复查」改为「全量脱敏复查」；说明 `<p>` 改为「用当前脱敏规则检查所有报告的当前版本（含正文与标题、摘要、标签；不含暂存版本与科技资讯）。提交时会按当时的最新规则重新扫描当前版本：正文有待脱敏命中时生成新版本。正文无此类命中且标题、摘要或标签发生变化时，仅更新元数据。以提交后提示为准。」；操作按钮沿用现行 L834-836 的两分支结构（不按 GET 瞬时命中作出「必然生成/不生成新版本」的无条件承诺）：① 存在任一可脱敏命中（`r.summary.byAction.mask || r.summary.byAction.block || r.metaHits`）时，统一渲染条件式按钮 `confirmBtn('重新扫描并脱敏', '确认重扫并脱敏（正文有待脱敏命中时生成新版本）', 'btn primary rescan-confirm')`；② 正文仅 `warn` 且 `r.metaHits === 0` 时维持「只有提示项，无需处理」；`adminLayout` 改为 `title: '全量脱敏复查', nav: 'reports', draftCount`。现有 `store.rescanAll()`、`store.applyRescan()` 及 `POST /admin/rescan/:id/apply` 处理逻辑与 `src/app.js` L1185-1188 的 flash 提示原样保留。 |
 | `tokensPage`（L848-875） | `GET /admin/tokens`、`POST /admin/tokens` | `body` 顶部增加 `${settingsTabs('tokens')}`；`adminLayout` 由 `nav: 'tokens'` 改为 `nav: 'settings'`。 |
 | `settingsPage`（L932-1077） | `GET /admin/settings` | `body` 顶部增加 `${settingsTabs('general')}`；保持 `nav: 'settings'`、`<nav class="settings-toc">` 及其全部锚点与分区顺序不变。 |
 | `categoriesPage`（L1096-1134） | `GET /admin/categories` | 参数解构 `draftCount = 0`；`body` 顶部增加 `${reportTabs('categories', draftCount)}`；`adminLayout` 改为 `nav: 'reports', draftCount`。 |
@@ -276,7 +276,7 @@ flowchart TB
 #### Step D：命令行帮助与项目文档同步（仅代码 PR 阶段执行）
 
 - `cli/publish.mjs`（L239）：帮助文本 `令牌在后台“发布令牌”页创建` 同步为 `令牌在后台“设置 → 发布令牌”页创建`（无参数或逻辑变化）。
-- `docs/usage.md`（L10, L37, L41, L46-52）：同步「报告」7 项二级菜单、「全量脱敏复查」名称及「设置 → 发布令牌」位置说明。改写现有复查条目，说明提交时按最新规则重新扫描当前版本，正文发生脱敏时生成新版本，仅元数据变化时原地更新，实际结果以提交后的页面提示为准。更新头部项目版本与日期。
+- `docs/usage.md`（L10, L37, L41, L46-52）：同步「报告」7 项二级菜单、「全量脱敏复查」名称及「设置 → 发布令牌」位置说明。改写现有复查条目，说明提交时按最新规则重新扫描当前版本，正文有待脱敏命中时生成新版本。正文无此类命中且元数据发生变化时，仅更新元数据。以提交后的页面提示为准。更新头部项目版本与日期。
 - `docs/security.md`（L89）：`到“全量复查”` 同步为 `到“报告 → 全量脱敏复查”`，更新头部项目版本与日期。
 - `docs/deployment.md`（L67, L208）：同步 `更新历史识别`（`报告 → 更新历史识别`）与 `发布令牌`（`设置 → 发布令牌`）的路径提示，更新头部项目版本与日期。
 - `README.md`（L32 及版本表）、`CHANGELOG.md`、`package.json`、`package-lock.json`：按 `scripts/check-pre-merge.mjs` 规则进行 Patch 升位（`1.45.1 -> 1.45.2`，注明「执行器 1.12.2 不变，无数据库迁移」）。
@@ -308,7 +308,7 @@ flowchart TB
 | Issue 验收条件 | 对应验证点 | 验证方式 |
 |---|---|---|
 | 「报告」仍可直接打开报告列表，报告相关二级入口清楚且不重复；从子页面直接访问或刷新后，当前菜单项可辨认。 | ① 顶级 `NAV` 与窄屏 `NAV_GROUPS` 仅含 7 项，不含 `groups` / `categories` / `rescan` / `history` / `tokens`；② `GET /admin` 返回报告列表且顶级「报告」+ 二级「报告列表」均带 `aria-current="page"`；③ 直接 GET `/admin/groups`、`/admin/groups/:id`、`/admin/categories`、`/admin/rescan`、`/admin/history`、`/admin/drafts`、`/admin/drafts/:id`、`/admin/upload`、`/admin/reports/:id`、`/admin/reports/:id/diff?from=<seq>&to=<seq>`（带该报告已有版本序号，如 `?from=2&to=4`；同时保留缺参或无效版本返回 404 的契约）、`/admin/reports/:id/review` 以及 `POST /admin/history/test`，均高亮顶级「报告」与各自正确二级项，且报告待审角标在顶栏和「待审核」二级标签保持一致。 | 视图单测（`test/views.test.js`）+ 路由集成测试（`test/app.test.js`） |
-| 「全量脱敏复查」的名称与实际用途相符，关联任何必要的导航或页面标题文案。 | ① 报告二级菜单标签为 `全量脱敏复查`（不再出现 `全量复查`）；② `/admin/rescan` 的 `<title>` 与 `<h1>` 均为 `全量脱敏复查`，说明文案明确扫描所有报告的当前版本、提交时按最新规则重新扫描且正文有可脱敏命中时会生成新版本、实际结果以提交后提示为准；③ 存在正文 `mask`/`block` 或元数据命中时，操作按钮统一使用条件式确认文案「重新扫描并脱敏 / 确认重扫并脱敏（正文有可脱敏命中会生成新版本）」，仅 `warn` 时显示「只有提示项，无需处理」；④ `/admin/rules` 跳转按钮文案同步为 `前往全量脱敏复查` 并指向 `/admin/rescan`；⑤ 正文命中、仅元数据命中以及 **GET 与 POST 之间规则变化**三条 `POST /admin/rescan/:id/apply` 路径均按既有逻辑工作，且由现有 flash 准确报告实际结果。 | 视图单测 + `test/app.test.js` 全量脱敏复查用例（含正文命中、仅元数据命中、GET 与 POST 之间规则变化） |
+| 「全量脱敏复查」的名称与实际用途相符，关联任何必要的导航或页面标题文案。 | ① 报告二级菜单标签为 `全量脱敏复查`（不再出现 `全量复查`）；② `/admin/rescan` 的 `<title>` 与 `<h1>` 均为 `全量脱敏复查`，说明文案明确扫描所有报告的当前版本、提交时按最新规则重新扫描且正文有待脱敏命中时生成新版本、实际结果以提交后提示为准；③ 存在正文 `mask`/`block` 或元数据命中时，操作按钮统一使用条件式确认文案「重新扫描并脱敏 / 确认重扫并脱敏（正文有待脱敏命中时生成新版本）」，仅 `warn` 时显示「只有提示项，无需处理」；④ `/admin/rules` 跳转按钮文案同步为 `前往全量脱敏复查` 并指向 `/admin/rescan`；⑤ 正文命中、仅元数据命中以及 **GET 与 POST 之间规则变化**三条 `POST /admin/rescan/:id/apply` 路径均按既有逻辑工作，且由现有 flash 准确报告实际结果。 | 视图单测 + `test/app.test.js` 全量脱敏复查用例（含正文命中、仅元数据命中、GET 与 POST 之间规则变化） |
 | 「发布令牌」从设计选定的位置可访问，原有链接仍可使用。 | ① `GET /admin/settings` 展示 `设置管理` 二级菜单（`系统设置` 高亮、`发布令牌` 指向 `/admin/tokens`），且 `.settings-toc` 不重复出现 `/admin/tokens`；② 直接 `GET /admin/tokens` 与 `POST /admin/tokens`（创建令牌后直出页）均返回 200、高亮顶级「设置」与二级「发布令牌」；③ 顶栏 `.admin-nav` 与窄屏 `.admin-menu` 均不再列出 `/admin/tokens`；④ 令牌创建、API 鉴权（`/api/v1/ping`）、吊销（`POST /admin/tokens/:id/delete`）功能零回归。 | 视图单测 + 路由集成测试 |
 | 核对桌面与窄屏菜单，补齐针对导航结构和入口链接的回归验证。 | ① 断言 `.admin-nav` 与 `<details class="admin-menu">` 的链接集合、数量（均为 7 个）与 `href` 完全一致、无 `undefined`、无重复；② 断言窄屏 `<summary>` 在报告子页显示 `报告`、在 `/admin/tokens` 显示 `设置`；③ 断言 `public/css/admin.css` 保留 `.admin-nav` / `.admin-menu` 720px 断点切换及 `.briefing-admin-tabs` 换行与 `forced-colors` 规则；④ 人工在桌面与手机视口目视核验。 | 自动化测试 + 手工核验清单 |
 
@@ -320,19 +320,19 @@ flowchart TB
      - `mobileNav`（`<details class="admin-menu">`）与 `topNav` 链接集合完全一致（同样 7 个、零重复、无旧链接）。
      - `subTabs`（`<nav class="briefing-admin-tabs" aria-label="报告管理">`）精确包含 7 个链接且按顺序排列：`报告列表`、`待审核`（含角标）、`上传报告`、`关联分组`、`报告类型`、`全量脱敏复查`、`更新历史识别`。
    - 新增独立视图测试用例覆盖：
-     - `groupsPage`、`groupEditPage`、`categoriesPage`、`rescanPage`、`historyPage`、`diffPage`、`reportReviewPage` 各自渲染时，顶栏与窄屏高亮 `报告`（且保留 `draftCount` 角标）、二级标签栏高亮对应项，且 `rescanPage` 标题与 `<h1>` 为 `全量脱敏复查`、说明文案明确提交时按最新规则重新扫描且正文有可脱敏命中时会生成新版本、不再出现旧称 `全量复查`。
-     - `rescanPage` 按钮与确认文案分支断言：① 正文含 `mask` 或 `block` 命中，或仅元数据命中（`metaHits > 0` 且正文 `mask === 0 && block === 0`，含正文仅有 `warn` 的情况）时，均渲染 `重新扫描并脱敏` 与 `data-confirm="确认重扫并脱敏（正文有可脱敏命中会生成新版本）"`，且不出现旧文案 `脱敏并生成新版本`、`确认生成新版本` 或不可保证的 `确认脱敏（不生成新版本）`；② 正文仅 `warn` 且 `metaHits === 0` 时渲染 `只有提示项，无需处理` 且不渲染提交按钮。
+     - `groupsPage`、`groupEditPage`、`categoriesPage`、`rescanPage`、`historyPage`、`diffPage`、`reportReviewPage` 各自渲染时，顶栏与窄屏高亮 `报告`（且保留 `draftCount` 角标）、二级标签栏高亮对应项，且 `rescanPage` 标题与 `<h1>` 为 `全量脱敏复查`、说明文案明确提交时按最新规则重新扫描且正文有待脱敏命中时生成新版本、不再出现旧称 `全量复查`。
+     - `rescanPage` 按钮与确认文案分支断言：① 正文含 `mask` 或 `block` 命中，或仅元数据命中（`metaHits > 0` 且正文 `mask === 0 && block === 0`，含正文仅有 `warn` 的情况）时，均渲染 `重新扫描并脱敏` 与 `data-confirm="确认重扫并脱敏（正文有待脱敏命中时生成新版本）"`，且不出现旧文案 `脱敏并生成新版本`、`确认生成新版本` 或不可保证的 `确认脱敏（不生成新版本）`；② 正文仅 `warn` 且 `metaHits === 0` 时渲染 `只有提示项，无需处理` 且不渲染提交按钮。
      - `rulesPage` 顶部入口链接指向 `/admin/rescan` 且文案含 `全量脱敏复查`。
      - `settingsPage`、`totpSetupPage`、`tokensPage` 均高亮顶级 `设置`，并渲染 `aria-label="设置管理"` 的 2 项二级标签（`系统设置`、`发布令牌`），各自高亮正确；验证 `.settings-toc` 不含 `/admin/tokens`（保证单一入口）。
 2. **更新与扩展 `test/app.test.js`（L185-211、L615-693）**：
    - 更新 L639-643：断言 `.admin-nav` 不含 `/admin/groups`、`/admin/categories`、`/admin/rescan`、`/admin/history`、`/admin/tokens`，而 `aria-label="报告管理"` 含全部 7 个入口。
    - **新增仅元数据命中的全量脱敏复查回归用例**（紧邻 L185-194 现有正文脱敏用例，沿用现有 `store.rescanAll` / `store.applyRescan` 扫描与写入逻辑）：
      - 发布一篇正文不含目标词、但元数据（`tags` 或经后台更新的 `title`/`summary`）包含特定关键词的报告，新增针对该词的 `action: 'mask'` 规则，并记录执行前的 `reports.current_version_id` 与该报告在 `versions` 表中的版本总数。
-     - `GET /admin/rescan` 返回 200，命中卡片展示「标题/摘要/标签」徽章以及条件式按钮 `重新扫描并脱敏`（`data-confirm="确认重扫并脱敏（正文有可脱敏命中会生成新版本）"`）。
+     - `GET /admin/rescan` 返回 200，命中卡片展示「标题/摘要/标签」徽章以及条件式按钮 `重新扫描并脱敏`（`data-confirm="确认重扫并脱敏（正文有待脱敏命中时生成新版本）"`）。
      - `POST /admin/rescan/:id/apply` 返回 303 重定向至 `/admin/rescan`；携带响应中的 flash Cookie 访问 `GET /admin/rescan` 确认 flash 仅报告 `标题、摘要或标签已脱敏`（不含 `生成新版本`）；断言数据库中该报告的标题/摘要/标签已完成脱敏更新，且 **`reports.current_version_id` 保持原值**、`versions` 记录数未增加。
    - **新增 GET 与 POST 之间规则变化的全量脱敏复查回归用例**（验证 `store.applyRescan` 提交时按最新规则重新扫描并由既有 flash 报告真实结果）：
      - 准备一篇正文含特定词（如 `正文延迟敏感词`）且元数据（`tags` 或 `title`/`summary`）含另一关键词（如 `元数据先行敏感词`）的报告，初始仅新增针对 `元数据先行敏感词` 的 `action: 'mask'` 规则，并记录执行前的 `reports.current_version_id` 与该报告 `versions` 记录总数。
-     - 执行 `GET /admin/rescan`（200）：断言命中卡片此时仅展示「标题/摘要/标签」徽章（无正文 `自动脱敏`/`人工确认` 徽章）与条件式按钮 `重新扫描并脱敏`（`data-confirm="确认重扫并脱敏（正文有可脱敏命中会生成新版本）"`）。
+     - 执行 `GET /admin/rescan`（200）：断言命中卡片此时仅展示「标题/摘要/标签」徽章（无正文 `自动脱敏`/`人工确认` 徽章）与条件式按钮 `重新扫描并脱敏`（`data-confirm="确认重扫并脱敏（正文有待脱敏命中时生成新版本）"`）。
      - 在提交前通过 `POST /admin/rules` 新增针对正文 `正文延迟敏感词` 的 `action: 'mask'` 规则（模拟 GET 与 POST 之间规则变化）。
      - 执行 `POST /admin/rescan/:id/apply`：返回 303 重定向至 `/admin/rescan`；携带响应中的 flash Cookie 访问 `GET /admin/rescan`，断言既有 flash 同时报告正文脱敏生成新版本（含 `正文脱敏` 与 `生成新版本 r`）以及 `标题、摘要或标签已脱敏`；断言数据库中该报告的元数据已脱敏、`reports.current_version_id` 已推进至新版本、`versions` 记录数加 1，且新版本正文中的 `正文延迟敏感词` 已被脱敏替换。
    - **复用并扩展 `test/app.test.js` L204 版本对比用例**：
@@ -399,7 +399,7 @@ flowchart TB
 脚本使用操作系统分配的端口。仅在本次进程报告监听地址并通过健康检查后，才使用输出的地址和一次性凭据。在全新的浏览器隐私会话登录，确认地址和账号与脚本输出一致；启动、健康检查或登录失败时停止写入验收。在隔离实例准备以下样本：
 - **含两个版本的报告**：经「报告 → 上传报告」上传并审核通过 1 篇示例报告（生成 `r1`），再上传一份同名更新版并审核通过（生成 `r2`），确保 `/admin/reports/:id/diff?from=1&to=2` 可用；同时可建 1 个关联分组并将该报告加入，便于核验 `/admin/groups/:id`。
 - **待审稿样本**：再上传 1 份含 `password: VerifyTemp99!`（触发人工确认）的 Markdown 文档使其停留在 `/admin/drafts`，用于核验顶栏「报告」与二级「待审核」角标及审核页高亮。
-- **全量脱敏复查样本（必需）**：在「脱敏规则」新增一条仅命中报告标签或标题的 `mask` 规则，便于核验页面说明、条件式二次确认按钮与提交后的 flash 提示。
+- **全量脱敏复查样本（必需）**：准备两篇独立报告，使用仅命中它们各自标签或标题的 `mask` 规则。确认两篇都在复查列表中，桌面使用第一篇，375px 使用第二篇。桌面提交后，复查列表要仍显示第二篇；若已无命中，在窄屏验证前重新准备该样本。
 
 随后按以下清单核验。结束后在启动终端按 Enter 停止进程并清理临时目录：
 
@@ -410,7 +410,7 @@ flowchart TB
    - 点击「设置」进入系统设置，确认页首显示「系统设置 / 发布令牌」二级标签，下方「设置分区」目录仍正常锚点跳转且无重复「发布令牌」入口；切到「发布令牌」，在隔离实例中创建并吊销一枚测试令牌后刷新页面，确认高亮仍为「设置 → 发布令牌」。
 2. **窄屏（375px 与 720px）**：
    - 确认顶栏切换为「后台菜单」折叠条，展开后 3 组共 7 项排列整齐、无重复或空白占位。
-   - 确认「报告」7 个二级标签在 375px 宽度下自然折行、无横向撑破页面、点击热区易点按；亮色与暗色主题下激活态对比度清晰。使用命中样本在 375px 下点击「重新扫描并脱敏」进入确认态，核对文案折行、按钮无横向溢出，第二次点击可提交并显示实际处置结果。
+   - 确认「报告」7 个二级标签在 375px 宽度下自然折行、无横向撑破页面、点击热区易点按；亮色与暗色主题下激活态对比度清晰。使用为窄屏预留的独立命中样本，在 375px 下点击「重新扫描并脱敏」进入确认态，核对文案折行、按钮无横向溢出，第二次点击可提交并显示实际处置结果。
 
 #### 5.3.2 部署后线上核验（严格只读）
 
@@ -461,7 +461,7 @@ flowchart TB
    - 扩展并导出 `reportTabs`（7 项，含「全量脱敏复查」），新增 `settingsTabs`（2 项）。
    - 更新 `groupsPage`、`groupEditPage`、`categoriesPage`、`rescanPage`（含条件式页面说明与按钮/确认文案，不修改扫描、写入与 flash 逻辑）、`historyPage`、`diffPage`、`reportReviewPage`、`rulesPage`、`settingsPage`、`totpSetupPage`、`tokensPage` 的二级菜单渲染、文案与 `nav` / `draftCount` 透传。
 2. **步骤 2：核对与微调窄屏样式（`public/css/admin.css`）**
-   - 在 `<= 720px` 与 `pointer: coarse` 媒体查询下核对 `.briefing-admin-tabs` 折行、间距与点按尺寸，并补充仅作用于复查确认按钮的窄屏 `.rescan-confirm.armed` 折行样式。使用命中样本在 375px 验证二次确认的折行和提交。
+   - 在 `<= 720px` 与 `pointer: coarse` 媒体查询下核对 `.briefing-admin-tabs` 折行、间距与点按尺寸，并补充仅作用于复查确认按钮的窄屏 `.rescan-confirm.armed` 折行样式。使用独立于桌面验收的命中样本，在 375px 验证二次确认的折行和提交。
 3. **步骤 3：更新并补齐回归测试（`test/views.test.js`、`test/app.test.js`）**
    - 更新旧导航断言，补全 7 项顶栏/窄屏一致性、报告 7 项二级菜单、设置 2 项二级菜单、「全量脱敏复查」文案与条件式按钮断言、仅元数据命中不生成新版本回归、GET 与 POST 之间规则变化时重新扫描并由 flash 报告结果的回归、带有效 `from`/`to` 的版本对比高亮及缺参/无效版本 404 契约、直接访问/刷新/POST 重渲染高亮，以及 `/admin/tokens` 全流程与未登录鉴权回归测试。
 4. **步骤 4：同步帮助文案、文档与版本号（`cli/publish.mjs`、`docs/usage.md`、`docs/security.md`、`docs/deployment.md`、`README.md`、`CHANGELOG.md`、`package.json`、`package-lock.json`）**
