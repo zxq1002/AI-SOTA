@@ -97,9 +97,13 @@ run_agy() {
   local prompt_text
   prompt_text="$(cat "$PROMPT")"
   local cmd=("$BIN" -p "$prompt_text" --mode "$mode" --output-format text --sandbox)
+  if [ "$ROLE" = "reviewer" ]; then
+    # 无头 Reviewer 无法交互确认命令；仅授予提示词约定的只读命令，写操作仍由 plan + sandbox 阻断。
+    cmd+=(--settings '{"permissions":{"allow":["command(git diff)","command(git status)","command(git log)","command(git show)","command(git rev-parse)","command(rg)"]}}')
+  fi
   if [ -n "${TRI_AGENT_AGY_MODEL:-}" ]; then cmd+=(--model "$TRI_AGENT_AGY_MODEL"); fi
   if [ -n "${TRI_AGENT_AGY_EFFORT:-}" ]; then cmd+=(--effort "$TRI_AGENT_AGY_EFFORT"); fi
-  # 不启用 --dangerously-skip-permissions：Builder 依赖 accept-edits，Reviewer 依赖 sandbox + plan。
+  # 不启用 --dangerously-skip-permissions：Builder 依赖 accept-edits，Reviewer 依赖 sandbox + plan + 只读命令白名单。
   ( cd "$WORKDIR" && "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
 }
 

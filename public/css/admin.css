@@ -450,3 +450,25 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 .settings-toc a:hover { border-color: var(--ink-2); color: var(--ink); }
 .panel[id] { scroll-margin-top: 16px; }
 .settings-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin-top: 12px; font-size: var(--fs-sm); color: var(--muted); }
+
+/* 操作记录表：固定列分配防止长操作人/长对象挤压详情列，<=720px 回退手机卡片布局 */
+.tbl-audit { table-layout: fixed; min-width: 936px; }
+.tbl-audit .col-time { width: 152px; }
+.tbl-audit .col-actor { width: 152px; }
+.tbl-audit .col-action { width: 156px; }
+.tbl-audit .col-target { width: 196px; }
+.tbl-audit td.audit-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tbl-audit td.audit-actor,
+.tbl-audit td.audit-action,
+.tbl-audit td.audit-target { word-break: normal; overflow-wrap: anywhere; }
+.tbl-audit td.audit-detail { min-width: 280px; word-break: normal; overflow-wrap: anywhere; }
+.tbl-audit .audit-detail-text { margin-top: 0; word-break: normal; overflow-wrap: anywhere; }
+.tbl-audit .evt-fold { max-width: 100%; min-width: 0; }
+.tbl-audit .evt-fold > summary { white-space: normal; overflow-wrap: anywhere; }
+.tbl-audit .evt-msg { max-width: 100%; }
+@media (max-width: 720px) {
+  .tbl-audit { table-layout: auto; min-width: 0; width: 100%; }
+  .tbl-audit colgroup { display: none; }
+  .tbl-audit td.audit-time { white-space: normal; }
+  .tbl-audit td.audit-detail { min-width: 0; }
+}

@@ -1206,7 +1206,11 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     });
 
     // ----- 操作记录与设置 -----
-    admin.get('/admin/audit', async (req, reply) => sendHtml(reply, adm.auditPage({ rows: store.listAudit(300), ...ctx(req, reply) })));
+    admin.get('/admin/audit', async (req, reply) => {
+      const pageSize = adm.normalizeAdminAuditPageSize(req.query.pageSize);
+      const list = store.listAudit({ page: req.query.page, pageSize });
+      return sendHtml(reply, adm.auditPage({ list, ...ctx(req, reply) }));
+    });
 
     admin.get('/admin/settings', async (req, reply) => {
       let dbSize = '内存数据库';

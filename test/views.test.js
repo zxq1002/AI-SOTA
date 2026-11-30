@@ -756,3 +756,113 @@ test('复查条件式确认按钮：首次点击进入确认态，第二次点�
   assert.ok(!classes.has('armed'));
   assert.equal(button.textContent, '重新扫描并脱敏', '超时后恢复原始按钮文案');
 });
+
+test('操作记录页使用专用表格、分页器与空状态，长详情可展开且内容转义', async () => {
+  const { auditPage, normalizeAdminAuditPageSize, adminAuditUrl, ADMIN_AUDIT_PAGE_SIZES, ADMIN_AUDIT_DEFAULT_PAGE_SIZE } =
+    await import('../src/views/admin.js');
+  const row = (over = {}) => ({
+    at: '2026-11-30T10:00:00Z', actor: 'admin', action: 'report.update', target: 'report-1', detail: '{}', ...over,
+  });
+
+  assert.deepEqual(ADMIN_AUDIT_PAGE_SIZES, [20, 50, 100, 200]);
+  assert.equal(ADMIN_AUDIT_DEFAULT_PAGE_SIZE, 50);
+  for (const ok of [20, 50, 100, 200, '20', '50', ' 100 ']) {
+    assert.equal(normalizeAdminAuditPageSize(ok), Number(String(ok).trim()));
+  }
+  for (const bad of ['10', '30', '50abc', '20.5', '0x14', '5e1', '050', '-50', ['20', '50'], '5'.repeat(100),
+    10.5, 0, Number.NaN, null, undefined]) {
+    assert.equal(normalizeAdminAuditPageSize(bad), 50, `非法每页条数应回退 50：${String(bad)}`);
+  }
+  assert.equal(adminAuditUrl(), '/admin/audit');
+  assert.equal(adminAuditUrl({ pageSize: 50 }), '/admin/audit');
+  assert.equal(adminAuditUrl({ pageSize: 20 }), '/admin/audit?pageSize=20');
+  assert.equal(adminAuditUrl({ page: 1, pageSize: 50 }), '/admin/audit');
+  assert.equal(adminAuditUrl({ page: 2 }), '/admin/audit?page=2');
+  assert.equal(adminAuditUrl({ page: '2' }), '/admin/audit?page=2');
+  assert.equal(adminAuditUrl({ page: '0x10' }), '/admin/audit');
+  assert.equal(adminAuditUrl({ page: '1e2' }), '/admin/audit');
+  assert.equal(adminAuditUrl({ page: 3, pageSize: 100 }), '/admin/audit?pageSize=100&page=3');
+
+  const empty = String(auditPage({ list: { rows: [], total: 0, page: 1, pageSize: 50, pages: 1 }, csrf: 'c' }));
+  assert.match(empty, /暂无操作记录/);
+  assert.doesNotMatch(empty, /<table/);
+  assert.doesNotMatch(empty, /<thead>/);
+  assert.doesNotMatch(empty, /pager-nav/);
+  assert.match(empty, /后台和发布接口操作审计记录。/);
+  assert.doesNotMatch(empty, /最近 300 条/);
+
+  const one = String(auditPage({
+    list: { rows: [row()], total: 10, page: 1, pageSize: 50, pages: 1 }, csrf: 'c',
+  }));
+  assert.match(one, /第 1 \/ 1 页，共 10 条/);
+  assert.match(one, /aria-label="每页 50 条">50<\/a>/);
+  assert.doesNotMatch(one, /class="pager-nav"/);
+
+  const longActor = 'a'.repeat(40);
+  const longTarget = 'b'.repeat(60);
+  const detail100 = JSON.stringify({ reason: 'x'.repeat(84) }).slice(0, 100);
+  const rows = Array.from({ length: 5 }, (_, i) => row({
+    actor: longActor, target: longTarget, detail: detail100, at: `2026-11-30T10:0${i}:00Z`,
+  }));
+  const multi = String(auditPage({
+    list: { rows, total: 120, page: 2, pageSize: 50, pages: 3 }, csrf: 'c',
+  }));
+  assert.match(multi, /<table class="tbl tbl-audit">/);
+  assert.match(multi, /<colgroup><col class="col-time"><col class="col-actor"><col class="col-action"><col class="col-target"><col class="col-detail"><\/colgroup>/);
+  assert.equal((multi.match(/<th>/g) || []).length, 5);
+  assert.equal((multi.match(/<td class="/g) || []).length, 25);
+  assert.match(multi, /第 2 \/ 3 页，共 120 条/);
+  assert.match(multi, /href="\/admin\/audit">上一页<\/a>/);
+  assert.match(multi, /href="\/admin\/audit\?page=3">下一页<\/a>/);
+  assert.match(multi, /href="\/admin\/audit\?page=2" aria-current="page" aria-label="第 2 页">2<\/a>/);
+  assert.ok(multi.includes(longActor), '40 字符操作人完整展示');
+  assert.ok(multi.includes(longTarget), '60 字符对象完整展示');
+  assert.ok(multi.includes('x'.repeat(84)), '100 字符详情完整展示');
+
+  const longDetail = `${'y'.repeat(320)}\nsecond line`;
+  const folded = String(auditPage({
+    list: { rows: [row({ detail: longDetail })], total: 1, page: 1, pageSize: 50, pages: 1 }, csrf: 'c',
+  }));
+  assert.match(folded, /<details class="evt-fold"><summary>展开全文（\d+ 字）<\/summary><div class="evt-msg">/);
+  assert.ok(folded.includes('y'.repeat(300)), '超长详情保留首段预览');
+  assert.ok(folded.includes('second line'), '展开区保留完整原文');
+
+  const unsafe = String(auditPage({
+    list: {
+      rows: [row({ actor: '<script>', target: '<b>', detail: '<script>alert(1)</script>' })],
+      total: 1, page: 1, pageSize: 50, pages: 1,
+    },
+    csrf: 'c',
+  }));
+  assert.doesNotMatch(unsafe, /<script>alert/);
+  assert.match(unsafe, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+
+  const nulls = String(auditPage({
+    list: { rows: [row({ target: null, detail: null })], total: 1, page: 1, pageSize: 50, pages: 1 }, csrf: 'c',
+  }));
+  assert.match(nulls, /修改报告信息/);
+
+  const legacy = String(auditPage({ rows: [row()], csrf: 'c' }));
+  assert.match(legacy, /第 1 \/ 1 页，共 1 条/);
+});
+
+test('操作记录表样式限定作用域并保留手机卡片布局', () => {
+  const css = readFileSync(new URL('../public/css/admin.css', import.meta.url), 'utf8');
+  const start = css.indexOf('/* 操作记录表');
+  assert.ok(start > 0, '存在操作记录表样式段');
+  const auditCss = css.slice(start);
+  assert.match(auditCss, /\.tbl-audit \{ table-layout: fixed; min-width: 936px; \}/);
+  const widths = [...auditCss.matchAll(/\.tbl-audit \.col-(?:time|actor|action|target) \{ width: (\d+)px; \}/g)]
+    .map((m) => Number(m[1]));
+  assert.equal(widths.length, 4);
+  assert.ok(widths.reduce((a, b) => a + b, 0) <= 656, '前四列宽度之和不超过 656px');
+  assert.match(auditCss, /\.tbl-audit td\.audit-detail \{[^}]*min-width: 280px;[^}]*overflow-wrap: anywhere;/);
+  assert.match(auditCss, /\.tbl-audit \.evt-fold > summary \{[^}]*white-space: normal;[^}]*overflow-wrap: anywhere;/);
+  assert.match(auditCss, /\.tbl-audit \.evt-fold \{[^}]*max-width: 100%;/);
+  assert.match(auditCss, /\.tbl-audit \.evt-msg \{[^}]*max-width: 100%;/);
+  assert.doesNotMatch(auditCss, /\.tbl-audit[^{]*\{[^}]*text-overflow\s*:\s*ellipsis/);
+  assert.match(auditCss, /@media \(max-width: 720px\) \{[\s\S]*\.tbl-audit \{ table-layout: auto; min-width: 0; width: 100%; \}[\s\S]*\.tbl-audit colgroup \{ display: none; \}/);
+  // 通用表格与全局折叠标题规则保持不变
+  assert.match(css, /\.tbl \{ width: 100%; border-collapse: collapse;/);
+  assert.match(css, /\.evt-fold > summary \{ cursor: pointer; color: var\(--accent\); white-space: nowrap;/);
+});
