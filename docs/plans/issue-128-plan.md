@@ -47,8 +47,8 @@ Relates to #128
 - **路由层（`src/app.js`）**：更新 `GET /admin/audit` 读取并归一化 `req.query.page` 与 `req.query.pageSize`（白名单 `20/50/100/200`，默认 `50`），并将运行实例的实际 `retentionDays: config.auditRetentionDays` 显式传入视图。
 - **审计视图与分页（`src/views/admin.js`）**：
   - 新增并导出 `ADMIN_AUDIT_PAGE_SIZES`、`ADMIN_AUDIT_DEFAULT_PAGE_SIZE`、`normalizeAdminAuditPageSize`、`adminAuditUrl`，仅用于操作记录页；复用既有紧凑页码算法 `reportPageNumbers` 与现有 `.admin-pager` 样式类名。
-  - 更新 `auditPage`：根据路由显式传入的 `retentionDays` 准确展示保留策略或停用清理文案；总数为 0 时渲染空状态（不渲染空表头）；表格使用专用类 `.tbl-audit` 与 `<colgroup>`，去除长内容列 `.nowrap` 与 `word-break: break-all`，超长详情（`> 300` 字符或含换行）复用 `.evt-fold` 折叠展开。
-- **样式层（`public/css/admin.css`）**：新增严格限定在 `.tbl-audit` 作用域内的桌面列宽、换行规则与 `<= 720px` 移动端重置规则。
+  - 更新 `auditPage`：根据路由显式传入的 `retentionDays` 原始数值准确展示保留策略（含 `0.5` 等正小数）或停用清理文案；总数为 0 时渲染空状态（不渲染空表头）；表格使用专用类 `.tbl-audit` 与 `<colgroup>`，去除长内容列 `.nowrap` 与 `word-break: break-all`，渲染 `detail` 前先经 `String(detail ?? '')` 归一化以兼容历史 `NULL` 记录，超长详情（`> 300` 字符或含换行）复用 `.evt-fold` 折叠展开。
+- **样式层（`public/css/admin.css`）**：新增严格限定在 `.tbl-audit` 作用域内的桌面列宽、换行规则、`.evt-fold > summary` 换行覆盖与 `<= 720px` 移动端重置规则。
 - **文档与测试同步（代码 PR 阶段）**：更新 `docs/usage.md` 中的操作记录描述、版本与更新日期，并更新 `package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md`（Patch 升位）及补齐 `test/` 回归测试。
 
 ### 2.2 非目标
@@ -219,19 +219,18 @@ readTx(fn) {
 
 3. **更新 `auditPage({ list, rows, retentionDays, ...rest })`（L915–922）**：
    - **签名兼容**：若传入 `list`，使用 `list`；若仅传旧参数 `rows`（如直接单元测试调用），按单页兼容对象 `{ rows, total: rows.length, page: 1, pageSize: ADMIN_AUDIT_DEFAULT_PAGE_SIZE, pages: 1 }` 处理。
-   - **页头描述（不读全局 `config`，与 `purgeAudit` 实际逻辑一致）**：
+   - **页头描述（不读全局 `config`，按原始数值与 `purgeAudit` 实际逻辑保持一致）**：
      ```js
      function auditRetentionNote(retentionDays) {
        if (typeof retentionDays !== 'number' || !Number.isFinite(retentionDays)) {
          return '后台和发布接口操作审计记录。';
        }
-       const days = Math.trunc(retentionDays);
-       return days > 0
-         ? `后台和发布接口操作审计记录（保留最近 ${days} 天）。`
+       return retentionDays > 0
+         ? `后台和发布接口操作审计记录（保留最近 ${retentionDays} 天）。`
          : '后台和发布接口操作审计记录（已停用自动清理）。';
      }
      ```
-     - 正数（如 `365` / `90`）显示「保留最近 365 天」；`0` 或负数（`store.purgeAudit` 跳过清理）显示「已停用自动清理」；未传 `retentionDays` 时显示中性文案。
+     - 必须按 `retentionDays` 原始数值判定是否启用自动清理（与 `store.purgeAudit(days)` 的 `if (!days || days <= 0) return 0;` 保持完全一致），禁止使用 `Math.trunc` 截断：正整数（如 `365` / `90`）显示「保留最近 365 天」，正小数（如 `0.5`，实际会清理超过 12 小时的记录）显示「保留最近 0.5 天」而非误报「已停用自动清理」；`0` 或负数显示「已停用自动清理」；未传或非有限数值（如 `NaN`）时显示中性文案。
    - **空状态**：当 `data.total === 0` 或 `data.rows.length === 0` 时，不渲染 `<table class="tbl tbl-audit">` 与空表头，直接渲染：
      ```html
      <div class="panel empty"><strong>暂无操作记录</strong>后台登录、报告变更与规则调整等操作会自动记录在这里。</div>
@@ -245,14 +244,29 @@ readTx(fn) {
        - `<td class="audit-action">${AUDIT_LABEL[r.action] || r.action}</td>`
        - `<td class="audit-target">${r.target}</td>`
        - `<td class="audit-detail">${auditDetail(r.detail)}</td>`
-     - `auditDetail(detail)` 辅助函数：
-       - 空串返回 `''`。
-       - 若长度 `<= 300` 且不含换行符 `\n`，直接渲染 `<span class="sub audit-detail-text">${text}</span>`（100 字符 JSON 等常见详情完整内联展示，不折叠、不截断）。
-       - 若长度 `> 300` 或包含 `\n`，先提取首行/前 300 字符预览，再附 `<details class="evt-fold"><summary>展开全文（${text.length} 字）</summary><div class="evt-msg">${text}</div></details>`，复用全站既有折叠交互与样式，保证极长异常记录不撑爆行高且全文可查。
+     - `auditDetail(detail)` 辅助函数（兼容 `audit.detail` 为 `NULL` 的历史行并沿用 `html` 默认转义）：
+       ```js
+       const AUDIT_DETAIL_INLINE_MAX = 300;
+       function auditDetail(detail) {
+         const text = String(detail ?? '');
+         if (!text) return '';
+         if (text.length <= AUDIT_DETAIL_INLINE_MAX && !text.includes('\n')) {
+           return html`<span class="sub audit-detail-text">${text}</span>`;
+         }
+         const firstLine = text.split('\n')[0].trim();
+         const preview = firstLine.length > AUDIT_DETAIL_INLINE_MAX
+           ? `${firstLine.slice(0, AUDIT_DETAIL_INLINE_MAX)}…`
+           : firstLine;
+         return html`${preview ? html`<span class="sub audit-detail-text">${preview}</span>` : ''}<details class="evt-fold"><summary>展开全文（${text.length} 字）</summary><div class="evt-msg">${text}</div></details>`;
+       }
+       ```
+       - 现有 `audit` 表结构中 `target` 与 `detail` 均允许为 SQL `NULL`（`src/db.js` L101–102）。在访问 `.length` 与 `.includes('\n')` 前必须先执行 `const text = String(detail ?? '');`（与 `src/lib/html.js` 中 `eventMessage` 一致），避免 `NULL`/`undefined` 触发 `TypeError` 导致整页 500；`r.target` 为 `NULL` 时经 `html` 模板 `renderValue` 自动渲染为空串。
+       - `preview` 与 `text` 均直接通过 `html` 标签模板插值输出，沿用 `src/lib/html.js` 的默认 HTML 转义（`esc()`），绝不对审计内容调用 `raw()`。
+       - 长度 `<= 300` 且不含换行符 `\n` 时内联展示（100 字符 JSON 等常见详情不折叠、不截断）；超过 300 字符或含 `\n` 时渲染首行/前 300 字符预览并附 `<details class="evt-fold">`，保证极长异常记录不撑爆行高且全文可查。
 
 ### 4.5 Step 5：限定作用域的样式方案（`public/css/admin.css`）
 
-在 `public/css/admin.css` 末尾追加严格限定在 `.tbl-audit` 的样式规则，不改动任何通用 `.tbl` 或 `.admin-pager` 规则：
+在 `public/css/admin.css` 末尾追加严格限定在 `.tbl-audit` 的样式规则，不改动任何通用 `.tbl`、`.evt-fold` 或 `.admin-pager` 规则：
 
 ```css
 /* 操作记录表：固定列分配防止长操作人/长对象挤压详情列，<=720px 回退手机卡片布局 */
@@ -267,6 +281,9 @@ readTx(fn) {
 .tbl-audit td.audit-target { word-break: normal; overflow-wrap: anywhere; }
 .tbl-audit td.audit-detail { min-width: 280px; word-break: normal; overflow-wrap: anywhere; }
 .tbl-audit .audit-detail-text { margin-top: 0; word-break: normal; overflow-wrap: anywhere; }
+.tbl-audit .evt-fold { max-width: 100%; min-width: 0; }
+.tbl-audit .evt-fold > summary { white-space: normal; overflow-wrap: anywhere; }
+.tbl-audit .evt-msg { max-width: 100%; }
 @media (max-width: 720px) {
   .tbl-audit { table-layout: auto; min-width: 0; width: 100%; }
   .tbl-audit colgroup { display: none; }
@@ -284,14 +301,14 @@ readTx(fn) {
 | 1440px / 1280px | 1134px | 1134px | **478px**（`>= 400px`） | 页面无滚动，`.tbl-wrap` 无滚动 |
 | 1024px | 958px | 958px | **302px**（`>= 280px`） | 页面无滚动，`.tbl-wrap` 无滚动 |
 | 800px（721–1001px 平板） | 734px | 936px | **280px**（`>= 280px`） | 页面主体不溢出，仅 `.tbl-wrap` 内部横向滚动 |
-| `<= 720px`（手机） | 全宽卡片 | 100% | 卡片单列全宽 | 走通用 `.tbl` 手机卡片流，`data-label` 正常注入，无溢出 |
+| `<= 720px`（含 375px / 280px 窄手机） | 全宽卡片 | 100% | 卡片单列全宽 | 走通用 `.tbl` 手机卡片流，`data-label` 正常注入；长详情折叠标题与展开区 `.evt-msg` 均在卡片内换行不溢出 |
 
 要点说明：
 - **时间列（152px）**：`YYYY-MM-DD HH:MM` 约 120–126px，加左右 padding 24px 约 150px，单行不折行且无多余留白。
 - **操作人列（152px）**：常规 `admin` / `system` 单行显示；40 字符长用户名在 128px 内容区内换行成约 3 行，不再撑宽列。
 - **操作列（156px）**：`AUDIT_LABEL` 最长标签「刷新模型与账号信息」（9 汉字约 130px + 24px padding = 154px）仍可单行展示；若出现未映射的超长英文 action 名则安全换行。
 - **对象列（196px）**：常规 slug/IP 单行展示，60 字符长路径/slug 在 172px 内容区内换行成约 3 行。
-- **详情列（剩余宽度，最小 280px）**：覆盖 `.tbl .sub` 的 `word-break: break-all` 为 `word-break: normal; overflow-wrap: anywhere;`，消除逐字换行与大片空白。
+- **详情列（剩余宽度，最小 280px）**：覆盖 `.tbl .sub` 的 `word-break: break-all` 为 `word-break: normal; overflow-wrap: anywhere;`，消除逐字换行与大片空白。同时通过 `.tbl-audit .evt-fold > summary { white-space: normal; overflow-wrap: anywhere; }` 与 `max-width: 100%` 覆盖全局 `.evt-fold > summary` 的 `white-space: nowrap`（`public/css/admin.css` L55），确保手机端左侧预留 `6.2em` 字段名后（如 `280px` 窄视口下详情内容区约 `129px`），带字数的展开标题与展开后的 `.evt-msg` 都能在卡片内部换行并保持在卡片边界内，且不影响议题页等其他 `.evt-fold`。
 
 ### 4.6 Step 6：文档与版本同步（代码 PR 阶段）
 
@@ -331,12 +348,13 @@ readTx(fn) {
        - `page=999999` → 钳制到 `第 3 / 3 页` 并返回末页 20 行（`id` 20→1）。
      - 各类异常 `pageSize` 在 120 条多页夹具上断言返回 200 且回退每页 50 条：`pageSize=999`、`pageSize=50abc`、`pageSize=20.5`、`pageSize=0x32`、`pageSize=5e1`、`pageSize=050`、`pageSize=-50`、`pageSize=100&pageSize=20`、`pageSize=10`、`pageSize=${'5'.repeat(100)}`。
    - 超过 300 条可达性（独立库清理后插入精确 320 条）：请求 `/admin/audit?page=7` 返回最后 20 条最早记录，`第 7 / 7 页，共 320 条`。
-   - 保留天数配置注入验证：分别构造 `buildApp({ config: { ...config, auditRetentionDays: 90 } })` 与 `auditRetentionDays: 0`（及 `-1`）实例，访问 `/admin/audit` 验证页头分别显示「保留最近 90 天」与「已停用自动清理」。
+   - 保留天数配置注入验证：分别构造 `buildApp({ config: { ...config, auditRetentionDays: 90 } })`、`auditRetentionDays: 0.5` 与 `auditRetentionDays: 0`（及 `-1`）实例，访问 `/admin/audit` 验证页头分别显示「保留最近 90 天」、「保留最近 0.5 天」（不得误显示「已停用自动清理」）与「已停用自动清理」。
+   - 数据库 `NULL` 历史记录兼容回归：在独立分页夹具中通过 SQL 直接插入 `target` 与 `detail` 为 `NULL` 的记录（`INSERT INTO audit(at, actor, action, target, detail) VALUES(..., NULL, NULL)`），访问 `GET /admin/audit` 断言返回 `200`（不返回 500）且对应单元格安全渲染为空。
 3. **视图、长文本与样式契约测试（`test/views.test.js`）**：
    - `normalizeAdminAuditPageSize` 与 `adminAuditUrl` 单元测试（覆盖整数、合法字符串、前后空白、非白名单值 `10`、小数、十六进制、科学计数法、前导零、负数、后缀、数组、超长串、空值；验证 `adminAuditUrl` 忽略 `'0x10'`/`'1e2'` 等非十进制 `page`）。
-   - `auditPage` 渲染：验证 `<table class="tbl tbl-audit">` 及 `<colgroup>` 5 列，5 个 `<td>` 类名与表头列数严格匹配；无「最近 300 条」残留文案；验证 `retentionDays` 为 `365`、`0`、`-1` 及省略时的页头文案；验证报告列表 `dashboardPage` 输出未被回归修改。
+   - `auditPage` 渲染：验证 `<table class="tbl tbl-audit">` 及 `<colgroup>` 5 列，5 个 `<td>` 类名与表头列数严格匹配；无「最近 300 条」残留文案；验证 `detail: null`、`detail: undefined`、`target: null` 不抛出异常且安全渲染为空；验证 `detail` 中包含 `<script>` 等特殊字符（内联与折叠两种分支）被 `html` 默认转义；验证 `retentionDays` 为 `365`、`0.5`、`0`、`-1` 及省略/`NaN` 时的页头文案；验证报告列表 `dashboardPage` 输出未被回归修改。
    - 长文本渲染：40 字符操作人 + 60 字符对象 + 100 字符详情 JSON 完整输出在 DOM 中（不被截断），超 300 字符详情渲染 `<details class="evt-fold">` 可展开全文。
-   - CSS 规则契约检查（读取 `public/css/admin.css`）：验证 `.tbl-audit` 存在 `table-layout: fixed`、前 4 列宽度之和 `<= 656px`、`td.audit-detail` 具备 `min-width: 280px` 与 `overflow-wrap: anywhere`、未出现 `text-overflow: ellipsis` 截断规则，且 `@media (max-width: 720px)` 内重置 `.tbl-audit` `min-width: 0` 与 `colgroup { display: none; }`；验证通用 `.tbl` 选择器规则未被改动。
+   - CSS 规则契约检查（读取 `public/css/admin.css`）：验证 `.tbl-audit` 存在 `table-layout: fixed`、前 4 列宽度之和 `<= 656px`、`td.audit-detail` 具备 `min-width: 280px` 与 `overflow-wrap: anywhere`、`.tbl-audit .evt-fold > summary` 显式设置 `white-space: normal` 与 `overflow-wrap: anywhere`、`.tbl-audit .evt-fold` 与 `.tbl-audit .evt-msg` 约束 `max-width: 100%`、未出现 `text-overflow: ellipsis` 截断规则，且 `@media (max-width: 720px)` 内重置 `.tbl-audit` `min-width: 0` 与 `colgroup { display: none; }`；验证通用 `.tbl` 及全局 `.evt-fold > summary` 选择器规则未被改动。
 
 ### 5.2 SQLite 性能基准实测与手工浏览器核验
 
@@ -360,7 +378,7 @@ readTx(fn) {
 | `>= 1280px` 下 40 字符操作人 + 60 字符对象 + 100 字符 JSON 详情，「详情」`>= 400px`、无横向滚动、不逐字换行 | `.tbl-audit` 固定布局（前 4 列合计 656px，1134px 容器下详情列 478px）+ `word-break: normal; overflow-wrap: anywhere` | 代码阶段启动临时实例用 Headless Chrome 实测 `getBoundingClientRect().width`、`scrollWidth <= clientWidth` 及行高 |
 | `1024px` 下同样例「详情」`>= 280px`、主体不溢出 | 958px 容器下详情列 302px；`min-width: 936px` 保障窄桌面仅 `.tbl-wrap` 滚动 | Headless Chrome 在 `1024×768` 及 `800×768` 视口实测 |
 | 长「操作人」「对象」换行不无限撑宽、不 CSS 截断 | `table-layout: fixed` + `overflow-wrap: anywhere`，无 `ellipsis`/`overflow: hidden` | 自动化视图测试 + 浏览器实测 |
-| `<= 720px` 手机卡片布局与 `data-label` 正常 | `@media (max-width: 720px)` 重置 `.tbl-audit`，`thead`/`tbody` 5 列结构不变 | Headless Chrome 在 `375×812` 实测 `::before` `data-label` |
+| `<= 720px` 手机卡片布局与 `data-label` 正常，窄屏长详情不溢出卡片 | `@media (max-width: 720px)` 重置 `.tbl-audit`，`thead`/`tbody` 5 列结构不变；`.tbl-audit .evt-fold > summary` 覆盖 `nowrap` 允许换行，`.evt-fold`/`.evt-msg` 限 `max-width: 100%` | Headless Chrome 在 `375×812` 与 `280×653` 视口实测 `::before` `data-label` 及超 300 字长详情收起/展开两种状态均保持在 `.tbl tr` 卡片边界内且无横向溢出 |
 | 常规数据详情列无大片空白或异常折行 | 前 4 列按实测内容贴合定宽（152/152/156/196px），详情列 478px | 浏览器对比常规数据渲染 |
 | 分页全部 8 项验收点 | `db.readTx` + `store.listAudit`（`COUNT(*)` + `LIMIT/OFFSET`）+ `parseAuditPositiveInt` + `normalizeAdminAuditPageSize` + `adminAuditUrl` + 空状态 | `test/store.test.js`、`test/app.test.js`、`test/views.test.js` |
 | 质量门禁 | `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` | CI 自动门禁与本地命令执行 |
@@ -395,5 +413,5 @@ readTx(fn) {
 
 1. **Step 1 — 只读快照与 Store 分页校验**：在 `src/db.js` 增加 `readTx(fn)`（`BEGIN DEFERRED`），在 `src/services/store.js` 新增 `parseAuditPositiveInt` 并改造 `listAudit`（保持 `pageInteger` 不变）；在 `test/store.test.js` 补充十进制正整数校验、多页落页区间、上限截断、并发读写快照隔离测试，并执行临时文件库合成数据基准测试。
 2. **Step 2 — 审计视图与路由**：在 `src/views/admin.js` 新增 `ADMIN_AUDIT_PAGE_SIZES`、`normalizeAdminAuditPageSize`、`adminAuditUrl` 与 `auditPage` 改造（复用 `reportPageNumbers` 与 `.admin-pager`，显式接收 `retentionDays`，不改动 `dashboardPage`），在 `src/app.js` 更新 `GET /admin/audit`；在 `test/app.test.js`（每个场景独立实例登录后仅清理 `audit` 表并校验会话有效）与 `test/views.test.js` 补全路由和视图测试。
-3. **Step 3 — 专用样式与响应式适配**：更新 `public/css/admin.css` 添加 `.tbl-audit` 规则及 `<= 720px` 重置规则，在 `test/views.test.js` 补充 CSS 契约测试，并使用本地临时实例在 1440px / 1280px / 1024px / 375px 视口实测验证列宽与无溢出。
+3. **Step 3 — 专用样式与响应式适配**：更新 `public/css/admin.css` 添加 `.tbl-audit` 规则（含 `.evt-fold > summary` 换行覆盖）及 `<= 720px` 重置规则，在 `test/views.test.js` 补充 CSS 契约测试，并使用本地临时实例在 1440px / 1280px / 1024px / 375px / 280px 视口实测验证列宽、长详情收起/展开态卡片边界与无溢出。
 4. **Step 4 — 文档与版本收口**：更新 `docs/usage.md`、`README.md`、`CHANGELOG.md`、`package.json`、`package-lock.json`，运行 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过后提交 Code PR。
