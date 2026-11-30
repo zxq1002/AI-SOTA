@@ -245,7 +245,7 @@ flowchart TB
 | `historyPage`（L658-712） | `GET /admin/history`、`POST /admin/history/test` | 参数解构 `draftCount = 0`；`body` 顶部增加 `${reportTabs('history', draftCount)}`；`adminLayout` 改为 `nav: 'reports', draftCount`。 |
 | `diffPage`（L715-727） | `GET /admin/reports/:id/diff?from=<seq>&to=<seq>` | 参数解构 `draftCount = 0`；`body` 顶部增加 `${reportTabs('list', draftCount)}`；`adminLayout` 保持 `nav: 'reports'` 并透传 `draftCount`（路由层沿用 `src/app.js` L943-948 对必填 `from`/`to` 的校验，缺参或版本不存在仍返回 404）。 |
 | `rulesPage`（L730-820） | `GET /admin/rules`、`POST /admin/rules/test` | 保持 `nav: 'rules'`；L738 顶部按钮文案由「用当前规则复查已发布报告」更新为「前往全量脱敏复查」（`href="/admin/rescan"` 不变）。 |
-| `rescanPage`（L823-845） | `GET /admin/rescan` | 参数解构 `draftCount = 0`；`body` 顶部增加 `${reportTabs('rescan', draftCount)}`；`<h1>` 由「全量复查」改为「全量脱敏复查」；说明 `<p>` 改为「用当前脱敏规则检查所有报告的当前版本（含正文与标题、摘要、标签；不含暂存版本与科技资讯）。提交时会按当时的最新规则重新扫描当前版本：正文有可脱敏命中时会生成新版本，仅标题、摘要或标签变化时只更新对应元数据且不生成新版本，实际结果以提交后的提示为准。」；操作按钮沿用现行 L834-836 的两分支结构（不按 GET 瞬时命中作出「必然生成/不生成新版本」的无条件承诺）：① 存在任一可脱敏命中（`r.summary.byAction.mask || r.summary.byAction.block || r.metaHits`）时，统一渲染条件式按钮 `confirmBtn('重新扫描并脱敏', '确认重扫并脱敏（正文有可脱敏命中会生成新版本）', 'btn primary')`；② 正文仅 `warn` 且 `r.metaHits === 0` 时维持「只有提示项，无需处理」；`adminLayout` 改为 `title: '全量脱敏复查', nav: 'reports', draftCount`。现有 `store.rescanAll()`、`store.applyRescan()` 及 `POST /admin/rescan/:id/apply` 处理逻辑与 `src/app.js` L1185-1188 的 flash 提示原样保留。 |
+| `rescanPage`（L823-845） | `GET /admin/rescan` | 参数解构 `draftCount = 0`；`body` 顶部增加 `${reportTabs('rescan', draftCount)}`；`<h1>` 由「全量复查」改为「全量脱敏复查」；说明 `<p>` 改为「用当前脱敏规则检查所有报告的当前版本（含正文与标题、摘要、标签；不含暂存版本与科技资讯）。提交时会按当时的最新规则重新扫描当前版本：正文有可脱敏命中时会生成新版本，仅标题、摘要或标签变化时只更新对应元数据且不生成新版本，实际结果以提交后的提示为准。」；操作按钮沿用现行 L834-836 的两分支结构（不按 GET 瞬时命中作出「必然生成/不生成新版本」的无条件承诺）：① 存在任一可脱敏命中（`r.summary.byAction.mask || r.summary.byAction.block || r.metaHits`）时，统一渲染条件式按钮 `confirmBtn('重新扫描并脱敏', '确认重扫并脱敏（正文有可脱敏命中会生成新版本）', 'btn primary rescan-confirm')`；② 正文仅 `warn` 且 `r.metaHits === 0` 时维持「只有提示项，无需处理」；`adminLayout` 改为 `title: '全量脱敏复查', nav: 'reports', draftCount`。现有 `store.rescanAll()`、`store.applyRescan()` 及 `POST /admin/rescan/:id/apply` 处理逻辑与 `src/app.js` L1185-1188 的 flash 提示原样保留。 |
 | `tokensPage`（L848-875） | `GET /admin/tokens`、`POST /admin/tokens` | `body` 顶部增加 `${settingsTabs('tokens')}`；`adminLayout` 由 `nav: 'tokens'` 改为 `nav: 'settings'`。 |
 | `settingsPage`（L932-1077） | `GET /admin/settings` | `body` 顶部增加 `${settingsTabs('general')}`；保持 `nav: 'settings'`、`<nav class="settings-toc">` 及其全部锚点与分区顺序不变。 |
 | `categoriesPage`（L1096-1134） | `GET /admin/categories` | 参数解构 `draftCount = 0`；`body` 顶部增加 `${reportTabs('categories', draftCount)}`；`adminLayout` 改为 `nav: 'reports', draftCount`。 |
@@ -260,18 +260,23 @@ flowchart TB
 #### Step C：窄屏样式微调 `public/css/admin.css`
 
 - 保留 `.briefing-admin-tabs` 既有桌面样式与 `forced-colors: active` 无障碍样式（L317-320、L351-357）。
-- 在 `@media (max-width: 720px)` 区块中补充紧凑间距与长确认文案折行规则，确保「报告」7 项二级标签在 375px 手机屏幕下换行紧凑且保持充足点按面积，同时避免条件式二次确认按钮（`.btn.armed`）在窄屏下因 `.btn` 的 `white-space: nowrap` 溢出：
+- 复用既有二级标签的换行，确认 375px 下报告标签无溢出。复查按钮增加专用类 `rescan-confirm`，窄屏折行规则仅匹配进入二次确认的复查按钮：
   ```css
-  .briefing-admin-tabs { gap: 6px; margin-bottom: 16px; }
-  .briefing-admin-tabs .btn { padding: 0 12px; }
-  .btn.armed { height: auto; min-height: 36px; padding: 8px 14px; white-space: normal; line-height: 1.35; text-align: center; }
+  .rescan-confirm.armed {
+    height: auto;
+    min-height: 36px;
+    padding: 8px 14px;
+    max-width: 100%;
+    white-space: normal;
+    line-height: 1.35;
+  }
   ```
-- 核对 `@media (pointer: coarse)` 下的二级标签点击热区（`.btn` 默认高度 `36px`，可按需在 `pointer: coarse` 下为 `.briefing-admin-tabs .btn` 设 `min-height: 40px`），提升移动端触屏操作体验。
+- 沿用现有二次确认交互和按钮尺寸。删除报告、取消议题、吊销令牌等页面照常使用原有样式。
 
 #### Step D：命令行帮助与项目文档同步（仅代码 PR 阶段执行）
 
 - `cli/publish.mjs`（L239）：帮助文本 `令牌在后台“发布令牌”页创建` 同步为 `令牌在后台“设置 → 发布令牌”页创建`（无参数或逻辑变化）。
-- `docs/usage.md`（L10, L37, L41, L46-52）：同步「报告」7 项二级菜单、「全量脱敏复查」名称及「设置 → 发布令牌」位置说明，更新头部项目版本与日期。
+- `docs/usage.md`（L10, L37, L41, L46-52）：同步「报告」7 项二级菜单、「全量脱敏复查」名称及「设置 → 发布令牌」位置说明。改写现有复查条目，说明提交时按最新规则重新扫描当前版本，正文发生脱敏时生成新版本，仅元数据变化时原地更新，实际结果以提交后的页面提示为准。更新头部项目版本与日期。
 - `docs/security.md`（L89）：`到“全量复查”` 同步为 `到“报告 → 全量脱敏复查”`，更新头部项目版本与日期。
 - `docs/deployment.md`（L67, L208）：同步 `更新历史识别`（`报告 → 更新历史识别`）与 `发布令牌`（`设置 → 发布令牌`）的路径提示，更新头部项目版本与日期。
 - `README.md`（L32 及版本表）、`CHANGELOG.md`、`package.json`、`package-lock.json`：按 `scripts/check-pre-merge.mjs` 规则进行 Patch 升位（`1.45.1 -> 1.45.2`，注明「执行器 1.12.2 不变，无数据库迁移」）。
@@ -353,23 +358,50 @@ flowchart TB
   set -euo pipefail
   TMP_DATA="$(mktemp -d)" || { echo "创建临时数据目录失败，已中止启动" >&2; exit 1; }
   [ -n "$TMP_DATA" ] && [ -d "$TMP_DATA" ] || { echo "临时数据目录路径无效，已中止启动" >&2; exit 1; }
-  trap 'rm -rf -- "$TMP_DATA"' EXIT
-  VERIFY_PASS="$(node -e "process.stdout.write(require('node:crypto').randomBytes(12).toString('hex'))")" || { echo "生成一次性密码失败，已中止启动" >&2; exit 1; }
-  VERIFY_SECRET="$(node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))")" || { echo "生成会话密钥失败，已中止启动" >&2; exit 1; }
-  [ -n "$VERIFY_PASS" ] && [ -n "$VERIFY_SECRET" ] || { echo "随机凭据为空，已中止启动" >&2; exit 1; }
-  printf '测试账号: verify-admin  一次性密码: %s  临时目录: %s\n' "$VERIFY_PASS" "$TMP_DATA"
-  HOST=127.0.0.1 PORT=3123 DATA_DIR="$TMP_DATA" \
+  server_pid=
+  cleanup() {
+    if [ -n "$server_pid" ]; then
+      kill "$server_pid" 2>/dev/null || true
+      wait "$server_pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$TMP_DATA"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  VERIFY_PASS="$(node -e "process.stdout.write(require('node:crypto').randomBytes(12).toString('hex'))")"
+  VERIFY_SECRET="$(node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))")"
+  [ -n "$VERIFY_PASS" ] && [ -n "$VERIFY_SECRET" ] || exit 1
+  : > "$TMP_DATA/server.log"
+  env -i PATH="$PATH" HOST=127.0.0.1 PORT=0 DATA_DIR="$TMP_DATA" \
     ADMIN_USER=verify-admin ADMIN_PASSWORD="$VERIFY_PASS" SESSION_SECRET="$VERIFY_SECRET" \
-    npm run dev
+    node src/server.js > "$TMP_DATA/server.log" 2>&1 &
+  server_pid=$!
+  address=
+  for _ in $(seq 1 30); do
+    kill -0 "$server_pid" 2>/dev/null || break
+    address="$(sed -nE 's/.*Server listening at (http:\/\/127\.0\.0\.1:[0-9]+).*/\1/p' "$TMP_DATA/server.log" | head -1)"
+    if [ -n "$address" ]; then
+      curl -fsS --max-time 2 "$address/healthz" > /dev/null && break
+      address=
+    fi
+    sleep 1
+  done
+  if [ -z "$address" ] || ! kill -0 "$server_pid" 2>/dev/null; then
+    echo '隔离站点未就绪，停止验收。' >&2
+    exit 1
+  fi
+  printf '测试地址 %s/admin\n账号 verify-admin，一次性密码 %s\n' "$address" "$VERIFY_PASS"
+  read -r -p '按 Enter 停止隔离实例并清理临时数据。'
 )
 ```
 
-登录 `http://127.0.0.1:3123/admin` 后，先在隔离实例内准备验收样本：
+脚本使用操作系统分配的端口。仅在本次进程报告监听地址并通过健康检查后，才使用输出的地址和一次性凭据。在全新的浏览器隐私会话登录，确认地址和账号与脚本输出一致；启动、健康检查或登录失败时停止写入验收。在隔离实例准备以下样本：
 - **含两个版本的报告**：经「报告 → 上传报告」上传并审核通过 1 篇示例报告（生成 `r1`），再上传一份同名更新版并审核通过（生成 `r2`），确保 `/admin/reports/:id/diff?from=1&to=2` 可用；同时可建 1 个关联分组并将该报告加入，便于核验 `/admin/groups/:id`。
 - **待审稿样本**：再上传 1 份含 `password: VerifyTemp99!`（触发人工确认）的 Markdown 文档使其停留在 `/admin/drafts`，用于核验顶栏「报告」与二级「待审核」角标及审核页高亮。
-- **全量脱敏复查样本（可选）**：在「脱敏规则」新增一条仅命中报告标签或标题的 `mask` 规则，便于核验页面说明、条件式二次确认按钮与提交后的 flash 提示。
+- **全量脱敏复查样本（必需）**：在「脱敏规则」新增一条仅命中报告标签或标题的 `mask` 规则，便于核验页面说明、条件式二次确认按钮与提交后的 flash 提示。
 
-随后按以下清单核验（验收完毕后按 `Ctrl+C` 停止进程，子 Shell 退出时 `trap` 会自动清理临时目录 `$TMP_DATA`）：
+随后按以下清单核验。结束后在启动终端按 Enter 停止进程并清理临时目录：
 
 1. **桌面端（1280px 及 860px 中等宽度）**：
    - 确认顶栏恰好 7 项，无横向滚动条、无溢出折行。
@@ -378,7 +410,7 @@ flowchart TB
    - 点击「设置」进入系统设置，确认页首显示「系统设置 / 发布令牌」二级标签，下方「设置分区」目录仍正常锚点跳转且无重复「发布令牌」入口；切到「发布令牌」，在隔离实例中创建并吊销一枚测试令牌后刷新页面，确认高亮仍为「设置 → 发布令牌」。
 2. **窄屏（375px 与 720px）**：
    - 确认顶栏切换为「后台菜单」折叠条，展开后 3 组共 7 项排列整齐、无重复或空白占位。
-   - 确认「报告」7 个二级标签在 375px 宽度下自然折行、无横向撑破页面、点击热区易点按；亮色与暗色主题下激活态对比度清晰。
+   - 确认「报告」7 个二级标签在 375px 宽度下自然折行、无横向撑破页面、点击热区易点按；亮色与暗色主题下激活态对比度清晰。使用命中样本在 375px 下点击「重新扫描并脱敏」进入确认态，核对文案折行、按钮无横向溢出，第二次点击可提交并显示实际处置结果。
 
 #### 5.3.2 部署后线上核验（严格只读）
 
@@ -406,7 +438,7 @@ flowchart TB
   - `./deploy/deploy.sh rollback`（`deploy/deploy.sh` L433-475）会从 `$DEPLOY_DIR/releases` 选取上一条镜像标签，并依次检查：① 存在可回滚的上一个版本；② 当前数据库 `schema_version` 不高于目标镜像支持的最大迁移版本（且两者均可确认，L441-465）；③ 若远端已安装讨论执行器（`remote_discussion_installed`），目标镜像对应的 `$DEPLOY_DIR/discuss-releases/<prev>.sha256` 必须存在且与当前已安装讨论执行组件摘要完全一致（`check_discussion_rollback`，L423-431）。
   - **仅当回滚目标通过上述全部检查时**，才可执行 `./deploy/deploy.sh rollback` 保留当前数据直接回退站点镜像（脚本会在切换前自动尝试备份数据库）。
 - **条件二：检查拒绝时的标准撤回路径（推荐，保留当前数据）**：
-  - 若 `deploy.sh rollback` 因缺少上一版本记录、数据库版本不匹配/无法确认，或讨论执行组件摘要缺失/不一致而拒绝直接回滚，**不得绕过检查强行切换旧镜像**。应通过 `git revert` 撤回本次导航改动的提交，沿正常发布流程（`./deploy/deploy.sh` 或 GitHub Actions `deploy` 工作流）构建并部署撤回改动的新版本，在不回退数据库与执行器的前提下恢复旧导航。
+  - 若 `deploy.sh rollback` 因缺少上一版本记录、数据库版本不匹配/无法确认，或讨论执行组件摘要缺失/不一致而拒绝直接回滚，**不得绕过检查强行切换旧镜像**。从届时的当前主线创建前向修复，撤回本次导航及配套样式、测试和说明文案，保留已发布的 CHANGELOG 记录。在当前版本基础上升 Patch，更新版本文件及受影响文档，通过正常 CI 后走标准发布流程，保留数据库与执行器版本。
 - **条件三：确需跨版本恢复时的整包恢复**：
   - 若因其他线上异常确需回退到跨数据库版本或跨讨论执行组件版本的历史镜像，必须保持维护状态并严格遵循 `docs/deployment.md` 的「讨论组配套升级与回退」与「跨数据库迁移版本回滚与备份恢复」整包恢复流程（停服并停止 worker、恢复升级前数据库备份、切换目标镜像标签、执行 `briefings-recover`、恢复配套执行组件并验收后再恢复服务）。
 
@@ -429,7 +461,7 @@ flowchart TB
    - 扩展并导出 `reportTabs`（7 项，含「全量脱敏复查」），新增 `settingsTabs`（2 项）。
    - 更新 `groupsPage`、`groupEditPage`、`categoriesPage`、`rescanPage`（含条件式页面说明与按钮/确认文案，不修改扫描、写入与 flash 逻辑）、`historyPage`、`diffPage`、`reportReviewPage`、`rulesPage`、`settingsPage`、`totpSetupPage`、`tokensPage` 的二级菜单渲染、文案与 `nav` / `draftCount` 透传。
 2. **步骤 2：核对与微调窄屏样式（`public/css/admin.css`）**
-   - 在 `<= 720px` 与 `pointer: coarse` 媒体查询下核对 `.briefing-admin-tabs` 折行、间距与点按尺寸，并补充窄屏 `.btn.armed` 折行样式，确保桌面与窄屏均无溢出错位。
+   - 在 `<= 720px` 与 `pointer: coarse` 媒体查询下核对 `.briefing-admin-tabs` 折行、间距与点按尺寸，并补充仅作用于复查确认按钮的窄屏 `.rescan-confirm.armed` 折行样式。使用命中样本在 375px 验证二次确认的折行和提交。
 3. **步骤 3：更新并补齐回归测试（`test/views.test.js`、`test/app.test.js`）**
    - 更新旧导航断言，补全 7 项顶栏/窄屏一致性、报告 7 项二级菜单、设置 2 项二级菜单、「全量脱敏复查」文案与条件式按钮断言、仅元数据命中不生成新版本回归、GET 与 POST 之间规则变化时重新扫描并由 flash 报告结果的回归、带有效 `from`/`to` 的版本对比高亮及缺参/无效版本 404 契约、直接访问/刷新/POST 重渲染高亮，以及 `/admin/tokens` 全流程与未登录鉴权回归测试。
 4. **步骤 4：同步帮助文案、文档与版本号（`cli/publish.mjs`、`docs/usage.md`、`docs/security.md`、`docs/deployment.md`、`README.md`、`CHANGELOG.md`、`package.json`、`package-lock.json`）**
