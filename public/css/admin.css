@@ -318,6 +318,15 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 .briefing-admin-tabs .btn { gap: 6px; }
 .briefing-admin-tabs .badge { margin-left: 2px; }
 .briefing-admin-tabs [aria-current="page"] { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+/* 全量脱敏复查的二次确认按钮：文案较长，窄屏折行而不横向溢出 */
+.rescan-confirm.armed {
+  height: auto;
+  min-height: 36px;
+  padding: 8px 14px;
+  max-width: 100%;
+  white-space: normal;
+  line-height: 1.35;
+}
 
 /* 后台报告列表分页与每页条数切换 */
 .admin-pager {

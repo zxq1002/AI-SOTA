@@ -1,6 +1,6 @@
 // 后台议题页面：列表（按状态筛选、执行器状态）与详情（审批、取消、重新排队、上架）
 import { html, raw, dateTime, eventMessage } from '../lib/html.js';
-import { adminLayout, csrfField, confirmBtn, postForm } from './admin.js';
+import { adminLayout, csrfField, confirmBtn, postForm, reportTabs } from './admin.js';
 import { TOPIC_STATUS, RESUBMIT_MAX, REJECTED_TTL_DAYS, RESUME_NOTE_MAX, lastInterruption, reportTypeLabel } from '../services/topics.js';
 import { topicStatus, activityBlock } from './topics.js';
 import { REPORT_BODY_ADMIN_MAX, validReportBodyMaxWords, countReportBodyWords } from '../lib/report-length.js';
@@ -107,11 +107,11 @@ function workerPanel(w) {
 
 const FILTERS = ['', 'pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled'];
 
-export function reportReviewPage({ report: r, review, worker, csrf, originalBodyWords, reportType, ...rest }) {
+export function reportReviewPage({ report: r, review, worker, csrf, originalBodyWords, reportType, draftCount = 0, ...rest }) {
   const waiting = review && (['queued', 'discussing'].includes(review.status) || (review.status === 'completed' && !review.report_id));
   // 有暂存版本时以暂存版本为输入（上线前再审议），否则为当前版本
   const staged = r.staged_version_id ? { id: r.staged_version_id, seq: r.staged_seq } : null;
-  const body = html`<div class="page-head"><div><h1>再次提交审议</h1><p>以${staged ? '暂存版本' : '当前版本'}重新核实、修订并复审；审议通过后，审核终稿并暂存或更新原报告版本。</p></div>
+  const body = html`${reportTabs('list', draftCount)}<div class="page-head"><div><h1>再次提交审议</h1><p>以${staged ? '暂存版本' : '当前版本'}重新核实、修订并复审；审议通过后，审核终稿并暂存或更新原报告版本。</p></div>
     <a class="btn" href="/admin/reports/${r.id}">返回报告</a></div>
     <section class="panel"><h2>${r.title}</h2><p class="desc">${staged
       ? html`本次审议基于暂存版本 r${staged.seq}（未上线）。讨论期间读者仍看到当前版本 r${r.cur_seq || 0}；审议结果可再次暂存或直接上线。`
@@ -126,7 +126,7 @@ export function reportReviewPage({ report: r, review, worker, csrf, originalBody
         <div class="form-actions"><button class="btn primary" type="submit">提交讨论组审议</button></div>
       </form>`}
     </section>${workerPanel(worker)}`;
-  return adminLayout({ title: '再次提交审议', body, nav: 'reports', csrf, ...rest });
+  return adminLayout({ title: '再次提交审议', body, nav: 'reports', csrf, draftCount, ...rest });
 }
 
 export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError, topicsOpen = true, csrf, ...rest }) {

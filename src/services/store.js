@@ -1331,7 +1331,7 @@ export function createStore(db, { localConfig = {} } = {}) {
     return { updated: n, scanned: rows.length };
   }
 
-  // ---------- 全量复查：用当前规则扫描所有报告的当前版本 ----------
+  // ---------- 全量脱敏复查：用当前规则扫描所有报告的当前版本 ----------
   function rescanAll() {
     const rows = db.all(`SELECT r.id, r.slug, r.title, r.summary AS abstract, r.tags, r.status, v.content FROM reports r JOIN versions v ON v.id = r.current_version_id ORDER BY r.updated_at DESC`);
     return rows.map((r) => {

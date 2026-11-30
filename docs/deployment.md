@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.45.1 · 更新日期 2026-11-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.45.2 · 更新日期 2026-11-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-11-06；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
@@ -64,7 +64,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 | `./deploy/deploy.sh worker` | 查看讨论组执行器的服务状态与最近 60 行日志 |
 | `docker compose exec app node src/tasks.js disable-2fa` | 在服务器部署目录执行：验证器丢失时停用两步验证（所有会话随之失效） |
 | `docker compose run --rm --no-deps app node src/tasks.js briefings-recover` | 停止应用、恢复备份并切换镜像标签到旧版本后执行：停用所有简报固定凭据与 OAuth 授权、撤销后台会话并暂停自动上架；保留客户端 ID。重新签发／授权后再启动应用，见[简报恢复步骤](tech-briefings.md#5-待审历史与恢复) |
-| `docker compose exec app node src/tasks.js history-check` | 在服务器部署目录执行（只读）：按后台词表与单篇设置，列出每篇报告当前版本在前台隐藏的版本与更新历史章节（位置、行号、内容预览），以及标题或文首短行含相关词但未隐藏的待复核项；覆盖私密与未上架报告。部署前可在本地仓库执行 `node scripts/check-history.mjs https://站点地址` 核对全部公开报告（只用内置规则）；后台“更新历史识别”页可直接查看各报告结果 |
+| `docker compose exec app node src/tasks.js history-check` | 在服务器部署目录执行（只读）：按后台词表与单篇设置，列出每篇报告当前版本在前台隐藏的版本与更新历史章节（位置、行号、内容预览），以及标题或文首短行含相关词但未隐藏的待复核项；覆盖私密与未上架报告。部署前可在本地仓库执行 `node scripts/check-history.mjs https://站点地址` 核对全部公开报告（只用内置规则）；后台“报告 → 更新历史识别”页可直接查看各报告结果 |
 | `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
 
 ### 报告订阅上线验收
@@ -205,7 +205,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `BRIEFINGS_ALLOWED_HOSTS` | 空 | 简报接收额外允许的 Host，逗号分隔；可信 PUBLIC_URL 的主机自动允许。可选额外主机直接在服务器 .env 配置，部署脚本不管理此项。不作为 OAuth resource 的替代地址，接口始终要求 HTTPS |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | admin / 空 | 管理员用户名与初始密码。用户名可在 `deploy/deploy.env` 中设置 `ADMIN_USER`，每次部署同步到服务器，修改后重新部署即生效（密码不变）；密码在后台“设置”中修改后以数据库中的值为准 |
 | `SESSION_SECRET` | 启动时随机 | 会话签名密钥；未设置则重启后需重新登录 |
-| `PUBLISH_TOKEN` | 空 | 引导发布令牌；后台“发布令牌”页可另建、吊销 |
+| `PUBLISH_TOKEN` | 空 | 引导发布令牌；后台“设置 → 发布令牌”页可另建、吊销 |
 | `SECURE_COOKIES` | 生产环境为 true | HTTPS 部署时 Cookie 带 Secure 标记 |
 | `MAX_UPLOAD_MB` | 15 | 单文件上传上限 |
 | `DRAFT_TTL_DAYS` | 14 | 待审稿自动清理期限 |
