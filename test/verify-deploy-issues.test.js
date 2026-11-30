@@ -8,6 +8,7 @@ import {
   parseDeployEnv,
   parseIssueNumbers,
   referencesIssue,
+  resolveLinkedIssue,
   resolveSiteUrl,
   selectLinkedCodePrs,
   timelineSourceMatchesRepo,
@@ -128,6 +129,86 @@ test('evaluateIssue：无关联 Code PR 时保持打开', () => {
 test('evaluateIssue：未合并 PR 不触发关单', () => {
   const result = evaluateIssue({ issueNumber: 88, pullRequests: [pr(1, { merged: false })], deployedSha: DEPLOYED, isAncestor: () => true });
   assert.equal(result.close, false);
+});
+
+function listedPr(number, overrides = {}) {
+  const { merged, ...listed } = pr(number, overrides);
+  return { ...listed, merged_at: merged ? '2026-11-30T04:42:05Z' : null };
+}
+
+const discovery = {
+  repo: 'o/r',
+  issueNumber: 123,
+  deployedSha: DEPLOYED,
+  isAncestor: (mergeSha, deployedSha) => mergeSha === MERGED && deployedSha === DEPLOYED,
+};
+
+function crossReference(number) {
+  return { event: 'cross-referenced', source: { issue: {
+    number,
+    repository_url: 'https://api.github.com/repos/o/r',
+    pull_request: {},
+  } } };
+}
+
+test('resolveLinkedIssue：时间线已确认可关单时无需读取 PR 列表', async () => {
+  const paths = [];
+  const api = async (path) => {
+    paths.push(path);
+    if (path.includes('/timeline?')) return [crossReference(125)];
+    if (path === '/repos/o/r/pulls/125') return pr(125, { body: 'Relates to #123' });
+    assert.fail(path);
+  };
+  const result = await resolveLinkedIssue({ ...discovery, api });
+  assert.equal(result.pr.number, 125);
+  assert.deepEqual(paths, ['/repos/o/r/issues/123/timeline?per_page=100&page=1', '/repos/o/r/pulls/125']);
+});
+
+test('resolveLinkedIssue：时间线只有普通引用时，按页查找已合并代码 PR', async () => {
+  const pages = [];
+  const api = async (path) => {
+    if (path.includes('/timeline?')) return [{ event: 'referenced', commit_id: MERGED }];
+    const url = new URL(path, 'https://api.github.com');
+    assert.equal(url.pathname, '/repos/o/r/pulls');
+    assert.equal(url.searchParams.get('state'), 'closed');
+    assert.equal(url.searchParams.get('base'), 'main');
+    const page = Number(url.searchParams.get('page'));
+    pages.push(page);
+    if (page === 1) return [
+      listedPr(124, { body: 'Relates to #123', head: { ref: 'design/issue-123-plan' } }),
+      listedPr(123, { body: 'Relates to #123', merged: false }),
+      ...Array.from({ length: 98 }, (_, index) => listedPr(200 + index, { body: 'Relates to #1234' })),
+    ];
+    assert.equal(page, 2);
+    return [listedPr(125, { body: 'Relates to #123' })];
+  };
+  const result = await resolveLinkedIssue({ ...discovery, api });
+  assert.equal(result.close, true);
+  assert.equal(result.pr.number, 125);
+  assert.deepEqual(pages, [1, 2]);
+});
+
+test('resolveLinkedIssue：时间线只找到未随本次部署的 PR 时，回退仍核验包含性', async () => {
+  const newer = pr(127, { body: 'Relates to #123', merge_commit_sha: 'c'.repeat(40) });
+  const api = async (path) => {
+    if (path.includes('/timeline?')) return [crossReference(127)];
+    if (path === '/repos/o/r/pulls/127') return newer;
+    return [listedPr(127, newer), listedPr(125, { body: 'Relates to #123' })];
+  };
+  const included = await resolveLinkedIssue({ ...discovery, api });
+  assert.equal(included.pr.number, 125);
+  assert.deepEqual(included.linked.map((candidate) => candidate.number), [127, 125]);
+  const excluded = await resolveLinkedIssue({ ...discovery, api, isAncestor: () => false });
+  assert.equal(excluded.close, false);
+  assert.match(excluded.reason, /#127、#125.*不在本次部署提交内/);
+});
+
+test('resolveLinkedIssue：回退列表读取失败时不产生可关单结果', async () => {
+  const api = async (path) => {
+    if (path.includes('/timeline?')) return [];
+    throw new Error('GitHub API unavailable');
+  };
+  await assert.rejects(resolveLinkedIssue({ ...discovery, api }), /GitHub API unavailable/);
 });
 
 test('checkHttpHealth：仅 200 视为健康', async () => {

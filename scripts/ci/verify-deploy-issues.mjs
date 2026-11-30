@@ -2,7 +2,7 @@
 /**
  * 部署后独立健康核验与精准关单（纯 Node.js 零 npm 依赖）。
  *
- * 设计要点（对应 docs/tri-agent-dev-workflow.md §5）：
+ * 设计要点（对应 docs/tri-agent-dev-workflow.md §7）：
  * 1. 不把 deploy/deploy.sh 退出 0 当作关单依据；独立实测生产 /healthz。
  * 2. DISCUSS_ENABLED=true 时再独立确认讨论执行器 systemd 服务处于 active。
  * 3. 任一健康项未确认，所有关联 Issue 保持打开并回写原因。
@@ -180,6 +180,25 @@ async function fetchLinkedPullRequests(api, repo, issueNumber) {
   return pullRequests;
 }
 
+export async function resolveLinkedIssue({ api, repo, issueNumber, deployedSha, isAncestor: checkAncestor = isAncestor }) {
+  const evaluate = (pullRequests) => evaluateIssue({ issueNumber, pullRequests, deployedSha, isAncestor: checkAncestor });
+  let result = evaluate(await fetchLinkedPullRequests(api, repo, issueNumber));
+  if (result.close) return result;
+
+  // 正文中的普通引用未必出现在时间线里。列表用 merged_at 区分已合并与仅关闭的 PR。
+  const candidates = new Map(result.linked.map((pr) => [pr.number, pr]));
+  for (let page = 1; ; page++) {
+    const rows = await api(`/repos/${repo}/pulls?state=closed&base=main&per_page=100&page=${page}`);
+    for (const pr of rows) {
+      if (pr.merged_at && referencesIssue(pr.body, issueNumber) && !candidates.has(pr.number)) {
+        candidates.set(pr.number, { ...pr, merged: true });
+      }
+    }
+    result = evaluate([...candidates.values()]);
+    if (result.close || rows.length < 100) return result;
+  }
+}
+
 function makeApi() {
   const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
   if (!token) throw new Error('缺少 GH_TOKEN / GITHUB_TOKEN');
@@ -274,8 +293,7 @@ async function main() {
   for (const issueNumber of issueNumbers) {
     let result;
     try {
-      const pullRequests = await fetchLinkedPullRequests(api, repo, issueNumber);
-      result = evaluateIssue({ issueNumber, pullRequests, deployedSha, isAncestor });
+      result = await resolveLinkedIssue({ api, repo, issueNumber, deployedSha });
     } catch (error) {
       result = { close: false, reason: `读取关联 PR 失败：${error.message}` };
     }
