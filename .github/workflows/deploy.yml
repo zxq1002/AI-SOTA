@@ -66,6 +66,16 @@ jobs:
         run: |
           test "$GITHUB_REF" = "refs/heads/main" || { echo "部署只允许从 main 触发（当前 ${GITHUB_REF}）" >&2; exit 1; }
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ inputs.auto_merge_sha != '' && '0' || '1' }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+          cache: npm
+
       - name: 核对自动接力的部署目标
         if: inputs.auto_merge_sha != ''
         env:
@@ -75,18 +85,15 @@ jobs:
           RESTART_WORKER: ${{ inputs.restart_worker }}
           DISCUSS_REF_INPUT: ${{ inputs.discuss_ref }}
         run: |
-          case "$AUTO_PAUSED" in
-            [Tt][Rr][Uu][Ee]) echo "TRI_AGENT_AUTO_PAUSED=true，自动部署已停止" >&2; exit 1 ;;
-          esac
+          paused=$(node -p '(process.env.AUTO_PAUSED || "").trim().toLowerCase()') || exit 1
+          if [ "$paused" = "true" ]; then
+            echo "TRI_AGENT_AUTO_PAUSED=true，自动部署已停止" >&2
+            exit 1
+          fi
           [[ "$AUTO_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$AUTO_MERGE_SHA" = "$GITHUB_SHA" ] \
             || { echo "main 已变化或合并 SHA 无效，请按手动流程核对并部署" >&2; exit 1; }
           [ "$SKIP_TESTS" != "true" ] && [ "$RESTART_WORKER" != "true" ] && [ -z "$DISCUSS_REF_INPUT" ] \
             || { echo "自动部署禁止跳过测试、强制重启或覆盖讨论组锁定版本" >&2; exit 1; }
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: ${{ inputs.auto_merge_sha != '' && '0' || '1' }}
-          persist-credentials: false
 
       - name: 确定讨论组项目版本
         id: discuss
@@ -107,11 +114,6 @@ jobs:
           ssh-key: ${{ secrets.DISCUSS_REPO_KEY }}
           path: _discuss/repo
           persist-credentials: false
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '26'
-          cache: npm
 
       - name: 安装依赖
         run: npm ci
@@ -216,19 +218,26 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
+      AUTO_MERGE_SHA: ${{ inputs.auto_merge_sha }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       DEPLOYED_SHA: ${{ github.sha }}
     steps:
       - name: 回写部署失败并保持 Issue 打开
         run: |
           set -euo pipefail
+          title="部署失败"
+          summary="本次部署未成功，关联 Issue 保持打开。请先按 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/docs/deployment.md 核对站点是否已自动回滚、执行器是否需要人工恢复，再重新发起部署。"
+          if [ -n "$AUTO_MERGE_SHA" ]; then
+            title="自动部署未完成"
+            summary="关联 Issue 保持打开。请查看日志确认是护栏拦截还是切换失败，再按 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/docs/deployment.md 处理。"
+          fi
           body=$(cat <<EOF
-          ### 部署失败
+          ### ${title}
 
           - 部署提交：\`${DEPLOYED_SHA}\`
           - 运行记录：${RUN_URL}
 
-          本次部署未成功，关联 Issue 保持打开。请先按 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/docs/deployment.md 核对站点是否已自动回滚、执行器是否需要人工恢复，再重新发起部署。
+          ${summary}
           EOF
           )
           for raw in $(printf '%s' "$ISSUE_NUMBERS" | tr ',，' '  '); do

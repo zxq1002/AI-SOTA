@@ -2,9 +2,10 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const db = new DatabaseSync(join(process.env.DATA_DIR || './data', 'site.db'), { readOnly: true });
+let db;
 try {
-  db.exec('BEGIN');
+  db = new DatabaseSync(join(process.env.DATA_DIR || './data', 'site.db'), { readOnly: true });
+  db.exec('PRAGMA busy_timeout=3000; BEGIN');
   const meta = db.prepare('SELECT value FROM meta WHERE key = ?');
   const mode = meta.get('discussion_maintenance_mode')?.value;
   const raw = meta.get('discussion_maintenance_gate')?.value;
@@ -28,5 +29,5 @@ try {
   console.error(`自动部署维护检查未通过：${error.message}`);
   process.exitCode = 1;
 } finally {
-  db.close();
+  db?.close();
 }

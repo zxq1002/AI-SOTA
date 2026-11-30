@@ -27,8 +27,8 @@ function wantsLite(body) {
 }
 
 function liteAvailable(config) {
-  return Array.isArray(config.require_design_paths) && config.require_design_paths.length > 0
-    && /^ {6}skip_design:/m.test(readFileSync('.github/workflows/tri-agent-dev.yml', 'utf8'));
+  // 轻量通道引入了 require_design_paths；旧配置没有该契约时只走方案。
+  return Array.isArray(config.require_design_paths) && config.require_design_paths.length > 0;
 }
 
 function deployPatterns(config) {
@@ -85,7 +85,7 @@ async function eligibleIssue(api, number) {
 }
 
 export async function handleAutomation({
-  api, config, eventName, event, paused = false, findPlan = findPlanFile, hasLite = liteAvailable,
+  api, config, eventName, event, paused = false, findPlan = findPlanFile,
 }) {
   if (paused) return skipped('TRI_AGENT_AUTO_PAUSED=true，自动接力已暂停');
   if (event.repository?.full_name !== api.repo) return skipped('事件仓库不匹配');
@@ -105,7 +105,7 @@ export async function handleAutomation({
     if (findPlan(number) || await hasOpenPipelinePr(api, number, ['design', 'code'])) {
       return skipped('Issue 已有方案或打开的纳管分支 PR');
     }
-    const lite = rule.respect_skip_design_hint === true && wantsLite(issue.body) && hasLite(config);
+    const lite = rule.respect_skip_design_hint === true && wantsLite(issue.body) && liteAvailable(config);
     return dispatchOnce(api, number, ISSUE_STEP, 'tri-agent-dev.yml', {
       issue_number: String(number), action: lite ? 'implement_code' : 'draft_design',
       ...(lite ? { skip_design: 'true' } : {}),
@@ -166,7 +166,8 @@ export function verifyDeployRange(from, config, cwd = process.cwd()) {
   if (!/^[0-9a-f]{7,40}$/.test(from || '')) throw new Error('无法识别线上发布版本的 Git 提交');
   const base = runGit(['rev-parse', '--verify', `${from}^{commit}`], { cwd });
   const head = runGit(['rev-parse', 'HEAD'], { cwd });
-  if (base === head || runGit(['merge-base', base, head], { cwd }) !== base) {
+  if (base === head) return 'already-deployed';
+  if (runGit(['merge-base', base, head], { cwd }) !== base) {
     throw new Error('线上版本与目标版本没有可自动部署的前进关系，请手动核验');
   }
   const patterns = deployPatterns(config);
@@ -174,11 +175,12 @@ export function verifyDeployRange(from, config, cwd = process.cwd()) {
   if (paths.some((path) => protectionMatch(path, patterns))) {
     throw new Error('从线上版本到目标提交的完整差异包含高风险路径，需按手动部署流程核验');
   }
+  return 'forward';
 }
 
 async function main() {
   if (process.argv[2] === 'verify-deploy-range') {
-    verifyDeployRange(process.argv[3], readConfig());
+    console.log(verifyDeployRange(process.argv[3], readConfig()));
     return;
   }
   const paused = String(process.env.TRI_AGENT_AUTO_PAUSED || '').trim().toLowerCase() === 'true';

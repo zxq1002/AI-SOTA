@@ -1,7 +1,7 @@
 // 部署配置校验使用假的 SSH，避免测试连接或修改服务器。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -553,4 +553,83 @@ for(const name of names.length?names:['-']) {
     writeFileSync(join(dir, 'bwrap-apparmor.sh'), 'changed');
     assert.notEqual(run(), before);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('自动部署脚本校验工作区及有效的讨论组 ref，只有干净镜像才可标注源码提交', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'deploy-image-revision-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git('init', '-q');
+  for (const dir of ['src', '_discuss/repo', 'public/vendor']) mkdirSync(join(root, dir), { recursive: true });
+  writeFileSync(join(root, '.gitignore'), 'src/local.js\n/public/vendor/\n');
+  writeFileSync(join(root, 'src/main.js'), 'tracked\n');
+  git('add', '.');
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'image source');
+  const sha = git('rev-parse', 'HEAD');
+  writeFileSync(join(root, '_discuss/repo/checkout'), 'not in the image\n');
+  writeFileSync(join(root, 'public/vendor/generated.js'), 'regenerated inside the image\n');
+  const lock = 'a'.repeat(40);
+  const check = (mode, extra = {}) => spawnSync('bash', ['-uc', `set -e
+${deployFunction('clean_image_revision')}
+${deployFunction('check_auto_deploy_inputs')}
+die() { echo "$*" >&2; exit 1; }
+${mode}`], {
+    encoding: 'utf8', env: {
+      ...process.env, ROOT: root, AUTO_MERGE_SHA: sha, DISCUSS_PINNED: lock,
+      DISCUSS_REPO_REF: '', RESTART_WORKER: 'false', SKIP_TESTS: 'false', ...extra,
+    },
+  });
+  assert.equal(check('clean_image_revision').stdout.trim(), sha);
+  assert.equal(check('check_auto_deploy_inputs').status, 0);
+  assert.equal(check('check_auto_deploy_inputs', { DISCUSS_REPO_REF: lock }).status, 0);
+  assert.match(check('check_auto_deploy_inputs', { DISCUSS_REPO_REF: 'other-ref' }).stderr, /禁止覆盖讨论组锁定版本/);
+  assert.equal(check('check_auto_deploy_inputs', { AUTO_MERGE_SHA: '', DISCUSS_REPO_REF: 'other-ref' }).status, 0);
+  writeFileSync(join(root, 'src/local.js'), 'ignored file that would be copied by Docker\n');
+  assert.equal(check('clean_image_revision').status, 1);
+  rmSync(join(root, 'src/local.js'));
+  writeFileSync(join(root, 'src/main.js'), 'working copy drift\n');
+  assert.equal(check('clean_image_revision').status, 1);
+  assert.match(check('check_auto_deploy_inputs').stderr, /干净的工作区/);
+});
+
+test('自动部署从运行镜像读取已部署提交，目标已上线时跳过维护与重复切换', () => {
+  const revision = 'a'.repeat(40);
+  const probe = (imageRevision, range) => spawnSync('bash', ['-uc', `set -e
+${deployFunction('check_auto_deploy')}
+die() { echo "$*" >&2; exit 1; }
+ok() { echo "$*"; }
+check_auto_maintenance() { echo "CHECK_MAINTENANCE"; }
+node() { printf '%s\\n' "$RANGE"; }
+rsh() {
+  case "$*" in
+    *tail*) echo "20261201-000000-${revision.slice(0, 7)}" ;;
+    *'image inspect'*) printf 'sha256:test %s\\n' "$IMAGE_REVISION" ;;
+    *'inspect --type container'*) echo "healthy sha256:test" ;;
+  esac
+}
+check_auto_deploy
+echo "CONTINUE_DEPLOY"
+`], {
+    encoding: 'utf8', env: {
+      ...process.env, ROOT: process.cwd(), DEPLOY_DIR: '/opt/test', IMAGE: 'ai-report-site',
+      DOCKER: 'docker', IMAGE_REVISION: imageRevision, RANGE: range,
+    },
+  });
+  const deployed = probe(revision, 'already-deployed');
+  assert.equal(deployed.status, 0, deployed.stderr);
+  assert.match(deployed.stdout, /跳过重复切换，继续独立健康核验/);
+  assert.doesNotMatch(deployed.stdout, /CHECK_MAINTENANCE|CONTINUE_DEPLOY/);
+  const fresh = probe(revision, 'forward');
+  assert.equal(fresh.status, 0, fresh.stderr);
+  assert.match(fresh.stdout, /CHECK_MAINTENANCE\nCONTINUE_DEPLOY/);
+  for (const label of ['', 'b'.repeat(40)]) {
+    const unverified = probe(label, 'forward');
+    assert.equal(unverified.status, 1);
+    assert.match(unverified.stderr, /缺少与发布记录一致的干净构建提交/);
+    assert.doesNotMatch(unverified.stdout, /CONTINUE_DEPLOY/);
+  }
 });

@@ -20,7 +20,19 @@ const mergeSha = 'b'.repeat(40);
 const start = { action: 'opened', repository, issue: { number } };
 const close = { action: 'closed', repository, pull_request: { number: prNumber, merged: true, base: { ref: 'main' } } };
 const label = { name: 'tri-agent:start' };
-const configFromMain = () => JSON.parse(readFileSync(new URL('../.github/tri-agent.json', import.meta.url), 'utf8'));
+function testConfig() {
+  return {
+    require_design_paths: ['.github/', 'discuss/'],
+    automation: {
+      issue_to_design: { enabled: false, allowed_authors: ['zxq1002'], trigger_label: label.name },
+      design_merge_to_code: { enabled: true, allowed_mergers: ['zxq1002'] },
+      code_merge_to_deploy: {
+        enabled: false, allowed_mergers: ['zxq1002'],
+        skip_if_paths: ['deploy/**', 'src/db/**', 'src/db.js'],
+      },
+    },
+  };
+}
 
 function pull(phase, overrides = {}) {
   const ref = branch(phase === 'design' ? 'design' : 'feat');
@@ -41,7 +53,7 @@ function pull(phase, overrides = {}) {
 }
 
 function fixture() {
-  const config = configFromMain();
+  const config = testConfig();
   const calls = [];
   const comments = new Map();
   const scenario = {
@@ -53,8 +65,6 @@ function fixture() {
     open: [],
     files: [{ filename: 'src/views/example.js' }],
     plan: null,
-    lite: true,
-    ops: Object.entries(config.automation),
     statuses: [{ context: 'ci', state: 'success' }, { context: 'tri-agent-gate', state: 'success' }],
   };
   const api = {
@@ -97,19 +107,21 @@ function fixture() {
     },
   };
   scenario.run = (event = start, eventName = event.issue ? 'issues' : 'pull_request_target', options = {}) => handleAutomation({
-    api, config, eventName, event, findPlan: () => scenario.plan, hasLite: () => scenario.lite, ...options,
+    api, config, eventName, event, findPlan: () => scenario.plan, ...options,
   });
   scenario.enable = (step) => { config.automation[step].enabled = true; };
   return scenario;
 }
 
-test('默认启停与总闸：Issue、生产自动部署关闭，暂停时三条路径均无写操作', async () => {
+test('关闭节点与总闸均不产生写操作', async () => {
   const f = fixture();
   assert.match((await f.run()).message, /未启用/);
-  assert.equal(f.config.automation.design_merge_to_code.enabled, true);
+  assert.match((await f.run(close)).message, /未启用/);
+  f.config.automation.design_merge_to_code.enabled = false;
+  f.pr = pull('design');
   assert.match((await f.run(close)).message, /未启用/);
 
-  for (const [step] of f.ops) f.enable(step);
+  for (const step of Object.keys(f.config.automation)) f.enable(step);
   for (const [phase, event] of [['code', start], ['design', close], ['code', close]]) {
     f.pr = pull(phase);
     assert.match((await f.run(event, undefined, { paused: true })).message, /TRI_AGENT_AUTO_PAUSED=true/);
@@ -158,7 +170,7 @@ test('轻量联动仅采纳模板的明确选项，并且必须存在轻量入�
     const f = fixture();
     f.enable('issue_to_design');
     f.config.automation.issue_to_design.respect_skip_design_hint = respect;
-    f.lite = available;
+    if (!available) delete f.config.require_design_paths;
     f.issue.body = `### 背景与问题\r\n此处提及需求已明确，可直接开发不算\r\n\r\n### 建议起始阶段\r\n\r\n${hint}\r\n\r\n### 提交前确认\r\n已确认\r\n`;
     await f.run();
     assert.equal(f.calls[0].inputs.action, expected ? 'implement_code' : 'draft_design');
@@ -277,10 +289,10 @@ test('生产部署检查完整线上差异，后续低风险 PR 无法夹带先�
   const risky = commit('risky merged');
   writeFileSync(join(dir, 'app.js'), '2\n');
   const head = commit('ordinary merged');
-  const config = configFromMain();
-  assert.doesNotThrow(() => verifyDeployRange(risky.slice(0, 7), config, dir));
+  const config = testConfig();
+  assert.equal(verifyDeployRange(risky.slice(0, 7), config, dir), 'forward');
   assert.throws(() => verifyDeployRange(base, config, dir), /完整差异包含高风险路径/);
-  assert.throws(() => verifyDeployRange(head, config, dir), /没有可自动部署的前进关系/);
+  assert.equal(verifyDeployRange(head, config, dir), 'already-deployed');
   assert.throws(() => verifyDeployRange('', config, dir), /无法识别/);
 
   git('checkout', '-qb', 'divergent', base);
@@ -303,9 +315,10 @@ test('维护检查读取真实 SQLite：仅显式维护且无在途讨论时通�
     setMeta.run('discussion_maintenance_generation', '2');
   };
   const script = readFileSync(new URL('../scripts/ci/check-deploy-maintenance.mjs', import.meta.url), 'utf8');
-  const check = () => spawnSync(process.execPath, ['--input-type=module', '-'], {
-    input: script, env: { ...process.env, DATA_DIR: dir }, encoding: 'utf8',
+  const check = (dataDir = dir) => spawnSync(process.execPath, ['--input-type=module', '-'], {
+    input: script, env: { ...process.env, DATA_DIR: dataDir }, encoding: 'utf8',
   });
+  assert.match(check(join(dir, 'missing')).stderr, /自动部署维护检查未通过/);
   assert.match(check().stderr, /尚未确认管理员开启维护/);
   mode('normal');
   assert.equal(check().status, 1);
@@ -313,6 +326,10 @@ test('维护检查读取真实 SQLite：仅显式维护且无在途讨论时通�
   assert.equal(check().status, 1);
   mode('maintenance', '{}');
   assert.equal(check().status, 1);
+  mode('maintenance', '{bad');
+  assert.match(check().stderr, /维护状态无法解析/);
+  mode('maintenance', JSON.stringify({ mode: 'maintenance', maintenanceGeneration: 1 }));
+  assert.match(check().stderr, /尚未确认管理员开启维护/);
   mode('maintenance');
   fixture.exec("INSERT INTO topics VALUES ('discussing')");
   assert.match(check().stderr, /仍有讨论中的议题/);
@@ -326,8 +343,16 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
   assert.deepEqual(auto.on.pull_request_target, { types: ['closed'], branches: ['main'] });
   const dispatch = auto.jobs.dispatch;
   assert.equal(dispatch['runs-on'], 'ubuntu-latest');
-  assert.deepEqual(dispatch.steps[0].with, { ref: 'main', 'persist-credentials': false });
+  const checkout = dispatch.steps.find((step) => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(checkout.with.ref, 'main');
+  assert.equal(checkout.with['persist-credentials'], false);
 
+  // 轻量能力取自配置契约。实际受信任入口须继续暴露相应布尔参数。
+  const mainConfig = JSON.parse(readFileSync(new URL('../.github/tri-agent.json', import.meta.url), 'utf8'));
+  assert.ok(mainConfig.require_design_paths.length > 0);
+  const input = readWorkflow('tri-agent-dev').on.workflow_dispatch.inputs.skip_design;
+  assert.equal(input.type, 'boolean');
+  assert.equal(input.default, false);
   const deploy = readWorkflow('deploy');
   assert.equal(deploy.on.workflow_dispatch.inputs.auto_merge_sha.default, '');
   assert.equal(deploy.on.workflow_dispatch.inputs.restart_worker.default, false);
@@ -343,9 +368,29 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
     },
   });
   assert.equal(check().status, 0);
-  assert.match(check({ AUTO_PAUSED: 'TRUE' }).stderr, /自动部署已停止/);
+  assert.match(check({ AUTO_PAUSED: '\u00a0\tTrUe  \n' }).stderr, /自动部署已停止/);
   assert.match(check({ GITHUB_SHA: headSha }).stderr, /main 已变化/);
   for (const overrides of [{ SKIP_TESTS: 'true' }, { RESTART_WORKER: 'true' }, { DISCUSS_REF_INPUT: 'dev' }]) {
     assert.match(check(overrides).stderr, /自动部署禁止/);
   }
+});
+
+test('自动部署规则缺失或无效时拒绝派发', async () => {
+  for (const paths of [undefined, [42], ['/deploy/**'], ['../deploy/**']]) {
+    const f = fixture();
+    f.enable('code_merge_to_deploy');
+    f.config.automation.code_merge_to_deploy.skip_if_paths = paths;
+    await assert.rejects(() => f.run(close), /路径规则缺失或无效/);
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.comments.size, 0);
+  }
+});
+
+test('分发器入口识别带空白与大小写的暂停变量，直接退出', () => {
+  const cli = new URL('../scripts/ci/tri-agent-auto.mjs', import.meta.url).pathname;
+  const paused = spawnSync(process.execPath, [cli], {
+    encoding: 'utf8', env: { ...process.env, TRI_AGENT_AUTO_PAUSED: '\u00a0\tTrUe \n', GITHUB_EVENT_PATH: '' },
+  });
+  assert.equal(paused.status, 0, paused.stderr);
+  assert.match(paused.stdout, /自动接力已暂停/);
 });

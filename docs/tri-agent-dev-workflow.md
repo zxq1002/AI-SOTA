@@ -54,7 +54,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 ### 1.2 配置阶段自动接力
 
-`.github/tri-agent.json` 的 `automation` 控制三个节点。配置从 `main` 读取，节点可以独立开关。仓库 Actions 变量 `TRI_AGENT_AUTO_PAUSED=true` 暂停全部自动接力，既有手动入口仍可用。已派发的模型任务继续由 Actions 管理，自动部署在进入部署 Job 时再次检查暂停状态。
+`.github/tri-agent.json` 的 `automation` 控制三个节点。配置从 `main` 读取，节点可以独立开关。仓库 Actions 变量 `TRI_AGENT_AUTO_PAUSED=true` 暂停全部自动接力，既有手动入口仍可用。已派发的模型任务继续由 Actions 管理，自动部署在进入部署 Job 时再次检查暂停状态。变量值忽略首尾空白和大小写。
 
 | 节点 | 默认 | 触发条件 |
 |---|---|---|
