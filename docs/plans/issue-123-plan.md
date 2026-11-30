@@ -326,6 +326,7 @@ flowchart TB
      - `settingsPage`、`totpSetupPage`、`tokensPage` 均高亮顶级 `设置`，并渲染 `aria-label="设置管理"` 的 2 项二级标签（`系统设置`、`发布令牌`），各自高亮正确；验证 `.settings-toc` 不含 `/admin/tokens`（保证单一入口）。
 2. **更新与扩展 `test/app.test.js`（L185-211、L615-693）**：
    - 更新 L639-643：断言 `.admin-nav` 不含 `/admin/groups`、`/admin/categories`、`/admin/rescan`、`/admin/history`、`/admin/tokens`，而 `aria-label="报告管理"` 含全部 7 个入口。
+   - **复查用例的数据隔离**：新增的三条复查集成用例各自用 `openDb(':memory:')` 和 `buildApp` 创建数据库与应用，测试结束后关闭，独立创建所需的管理员会话、规则和报告。报告卡片断言限定到含目标 `/admin/reports/:id` 链接的卡片，flash 断言限定到反馈区。空态用例只创建一篇锚定词报告及其规则，避免共享夹具和执行顺序影响结果。
    - **新增仅元数据命中的全量脱敏复查回归用例**（紧邻 L185-194 现有正文脱敏用例，沿用现有 `store.rescanAll` / `store.applyRescan` 扫描与写入逻辑）：
      - 发布一篇正文不含目标词、但元数据（`tags` 或经后台更新的 `title`/`summary`）包含特定关键词的报告，新增针对该词的 `action: 'mask'` 规则，并记录执行前的 `reports.current_version_id` 与该报告在 `versions` 表中的版本总数。
      - `GET /admin/rescan` 返回 200，命中卡片展示「标题/摘要/标签」徽章以及条件式按钮 `重新扫描并脱敏`（`data-confirm="确认重扫并脱敏（正文有待脱敏命中时生成新版本）"`）。
