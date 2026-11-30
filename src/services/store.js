@@ -28,6 +28,26 @@ export const REPORT_PASSWORD_MIN = 8;
 export const ADMIN_PASSWORD_MIN = 10;
 export const STATUS_LABEL = { draft: '未上架', published: '已上架', unpublished: '已下架' };
 
+// 操作记录分页：默认 50 条，存储层硬上限 200 条，避免无上限查询
+export const AUDIT_DEFAULT_PAGE_SIZE = 50;
+export const AUDIT_MAX_PAGE_SIZE = 200;
+const AUDIT_INT_MAX_LEN = 32;
+const AUDIT_INT_RE = /^[1-9]\d{0,14}$/;
+
+// 严格解析十进制正整数：拒绝 Number() 的宽松形式（小数、十六进制、科学计数法、前导零、后缀与超长输入）
+export function parseAuditPositiveInt(value, fallback) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 1 ? value : fallback;
+  }
+  if (typeof value === 'string') {
+    if (value.length > AUDIT_INT_MAX_LEN) return fallback;
+    const trimmed = value.trim();
+    if (!AUDIT_INT_RE.test(trimmed)) return fallback;
+    return Number(trimmed);
+  }
+  return fallback;
+}
+
 export function normTags(v) {
   const list = Array.isArray(v) ? v : String(v || '').split(/[,，、\n]/);
   return [...new Set(list.map((s) => String(s).trim()).filter(Boolean).map((s) => s.slice(0, 24)))].slice(0, 12).join(',');
@@ -372,8 +392,27 @@ export function createStore(db, { localConfig = {} } = {}) {
     });
   }
 
-  function listAudit(limit = 200) {
-    return db.all('SELECT * FROM audit ORDER BY id DESC LIMIT :limit', { limit });
+  // 审计分页：在单次只读快照内完成 COUNT(*) 与 LIMIT/OFFSET 取页，保证 total、pages 与 rows 自洽。
+  // 不使用 db.tx（BEGIN IMMEDIATE），避免与运维脚本等外部写连接争抢写锁；连接已在事务中时直接失败。
+  function listAudit(opts = {}) {
+    const input = typeof opts === 'number' ? { pageSize: opts } : (opts && typeof opts === 'object' ? opts : {});
+    const parsedSize = parseAuditPositiveInt(input.pageSize, AUDIT_DEFAULT_PAGE_SIZE);
+    const pageSize = Math.min(parsedSize, AUDIT_MAX_PAGE_SIZE);
+    db.exec('BEGIN DEFERRED');
+    try {
+      const total = db.get('SELECT COUNT(*) AS n FROM audit').n;
+      const pages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.min(parseAuditPositiveInt(input.page, 1), pages);
+      const rows = db.all(
+        'SELECT * FROM audit ORDER BY id DESC LIMIT :limit OFFSET :offset',
+        { limit: pageSize, offset: (page - 1) * pageSize }
+      );
+      db.exec('COMMIT');
+      return { rows, total, page, pageSize, pages };
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+      throw e;
+    }
   }
 
   // ---------- 规则 ----------

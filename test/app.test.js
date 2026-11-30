@@ -977,3 +977,136 @@ test('全量脱敏复查：GET 与 POST 之间新增正文规则时按最新规�
     await iso.close();
   }
 });
+
+function seedIsolatedAudit(iso, count) {
+  iso.db.run('DELETE FROM audit');
+  for (let i = 1; i <= count; i += 1) {
+    iso.db.run(`INSERT INTO audit(at, actor, action, target, detail)
+      VALUES(:at, :actor, :action, :target, :detail)`, {
+      at: new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString(),
+      actor: 'admin', action: 'report.update', target: `report-${i}`, detail: `{"i":${i}}`,
+    });
+  }
+}
+
+const auditRowCount = (body) => {
+  const tbody = body.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] || '';
+  return (tbody.match(/<tr>/g) || []).length;
+};
+
+test('操作记录页：分页参数归一化、空状态与超过 300 条历史可达', async () => {
+  const iso = await makeIsolatedAdmin();
+  try {
+    iso.db.run('DELETE FROM audit');
+    assert.equal(iso.db.get('SELECT COUNT(*) AS n FROM audit').n, 0);
+    let res = await iso.get('/admin/audit');
+    assert.equal(res.statusCode, 200);
+    assert.match(res.body, /暂无操作记录/);
+    assert.doesNotMatch(res.body, /<thead>/);
+    assert.doesNotMatch(res.body, /class="pager-nav"/);
+
+    // 未登录访问仍跳转登录
+    const anon = await iso.app.inject('/admin/audit');
+    assert.equal(anon.statusCode, 302);
+    assert.match(anon.headers.location, /^\/admin\/login/);
+
+    // 只有 1 页时不渲染无效翻页控件
+    seedIsolatedAudit(iso, 10);
+    res = await iso.get('/admin/audit');
+    assert.equal(res.statusCode, 200);
+    assert.equal(auditRowCount(res.body), 10);
+    assert.match(res.body, /第 1 \/ 1 页，共 10 条/);
+    assert.doesNotMatch(res.body, /class="pager-nav"/);
+    assert.match(res.body, /aria-label="每页 50 条">50<\/a>/);
+
+    // 默认第 1 页、每页 50 条，页码与每页条数链接省略默认值
+    seedIsolatedAudit(iso, 120);
+    res = await iso.get('/admin/audit');
+    assert.equal(res.statusCode, 200);
+    assert.equal(auditRowCount(res.body), 50);
+    assert.match(res.body, /第 1 \/ 3 页，共 120 条/);
+    assert.match(res.body, /href="\/admin\/audit" aria-current="true" aria-label="每页 50 条">50<\/a>/);
+    assert.match(res.body, /report-120/);
+    assert.doesNotMatch(res.body, /report-70/);
+
+    res = await iso.get('/admin/audit?pageSize=20&page=2');
+    assert.equal(res.statusCode, 200);
+    assert.equal(auditRowCount(res.body), 20);
+    assert.match(res.body, /第 2 \/ 6 页，共 120 条/);
+    assert.match(res.body, /href="\/admin\/audit\?pageSize=20">上一页<\/a>/);
+    assert.match(res.body, /href="\/admin\/audit\?pageSize=20&amp;page=3">下一页<\/a>/);
+    assert.match(res.body, /href="\/admin\/audit\?pageSize=20" aria-current="true" aria-label="每页 20 条">20<\/a>/);
+    assert.match(res.body, /href="\/admin\/audit"\s+aria-label="每页 50 条">50<\/a>/);
+
+    // 非法/重复页码回退第 1 页，越界页码钳制到末页
+    for (const query of ['page=0', 'page=-1', 'page=abc', 'page=2.5', 'page=0x10', 'page=1e2', 'page=02',
+      'page=1&page=2', `page=${'9'.repeat(100)}`, 'page=999999999999999999999']) {
+      const r = await iso.get(`/admin/audit?${query}`);
+      assert.equal(r.statusCode, 200, query);
+      assert.match(r.body, /第 1 \/ 3 页，共 120 条/, query);
+      assert.match(r.body, /report-120/, query);
+      assert.doesNotMatch(r.body, /report-70/, query);
+    }
+    const clamped = await iso.get('/admin/audit?page=999999');
+    assert.equal(clamped.statusCode, 200);
+    assert.equal(auditRowCount(clamped.body), 20);
+    assert.match(clamped.body, /第 3 \/ 3 页，共 120 条/);
+    assert.match(clamped.body, /report-20/);
+    assert.doesNotMatch(clamped.body, /report-21/);
+
+    // 非法每页条数一律回退默认 50
+    for (const query of ['pageSize=999', 'pageSize=50abc', 'pageSize=20.5', 'pageSize=0x32', 'pageSize=5e1',
+      'pageSize=050', 'pageSize=-50', 'pageSize=100&pageSize=20', 'pageSize=10', `pageSize=${'5'.repeat(100)}`]) {
+      const r = await iso.get(`/admin/audit?${query}`);
+      assert.equal(r.statusCode, 200, query);
+      assert.equal(auditRowCount(r.body), 50, query);
+      assert.match(r.body, /第 1 \/ 3 页，共 120 条/, query);
+      assert.match(r.body, /href="\/admin\/audit" aria-current="true" aria-label="每页 50 条">50<\/a>/, query);
+    }
+
+    // 超过 300 条后仍可翻到最早记录
+    seedIsolatedAudit(iso, 320);
+    const older = await iso.get('/admin/audit?page=7');
+    assert.equal(older.statusCode, 200);
+    assert.equal(auditRowCount(older.body), 20);
+    assert.match(older.body, /第 7 \/ 7 页，共 320 条/);
+    assert.match(older.body, /report-20/);
+    assert.doesNotMatch(older.body, /report-21/);
+
+    // 历史 NULL 记录不触发 500，单元格安全渲染为空
+    iso.db.run('DELETE FROM audit');
+    iso.db.run(`INSERT INTO audit(at, actor, action, target, detail)
+      VALUES(:at, 'admin', 'report.update', NULL, NULL)`, { at: new Date().toISOString() });
+    const nulls = await iso.get('/admin/audit');
+    assert.equal(nulls.statusCode, 200);
+    assert.match(nulls.body, /修改报告信息/);
+    assert.match(nulls.body, /第 1 \/ 1 页，共 1 条/);
+  } finally {
+    await iso.close();
+  }
+});
+
+test('操作记录页头使用中性文案，不随保留天数配置变化', async () => {
+  for (const days of [90, 0.5, 0, -1, Number.NaN]) {
+    const idb = openDb(':memory:');
+    const iapp = buildApp({ config: { ...config, auditRetentionDays: days }, db: idb });
+    await iapp.ready();
+    try {
+      const login = await iapp.inject({
+        method: 'POST', url: '/admin/login', payload: 'username=admin&password=pass-for-test',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      });
+      assert.equal(login.statusCode, 303);
+      const cookie = login.cookies.find((c) => c.name === 'rs_sess').value;
+      const res = await iapp.inject({ method: 'GET', url: '/admin/audit', cookies: { rs_sess: cookie } });
+      assert.equal(res.statusCode, 200);
+      assert.match(res.body, /后台和发布接口操作审计记录。/);
+      assert.doesNotMatch(res.body, /最近 300 条/);
+      assert.doesNotMatch(res.body, /已停用自动清理/);
+      assert.doesNotMatch(res.body, /保留\s*\d+\s*天/);
+    } finally {
+      await iapp.close();
+      idb.close();
+    }
+  }
+});
