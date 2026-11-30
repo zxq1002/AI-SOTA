@@ -604,7 +604,7 @@ check_auto_deploy() {
 }
 
 cmd_deploy() {
-  if [ -n "$AUTO_MERGE_SHA" ]; then
+  if [ -n "${AUTO_MERGE_SHA:-}" ]; then
     [[ "$AUTO_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$(git -C "$ROOT" rev-parse HEAD)" = "$AUTO_MERGE_SHA" ] \
       || die "自动部署只能部署事件指定的合并提交"
     [ "$RESTART_WORKER" = "false" ] && [ "$SKIP_TESTS" = "false" ] || die "自动部署禁止强制重启执行器或跳过测试"
@@ -616,7 +616,7 @@ cmd_deploy() {
 
   step "检查服务器 $DEPLOY_HOST"
   detect_remote
-  if [ -n "$AUTO_MERGE_SHA" ]; then check_auto_deploy; fi
+  if [ -n "${AUTO_MERGE_SHA:-}" ]; then check_auto_deploy; fi
   if remote_discussion_installed && [ "$DISCUSS_ENABLED" != "true" ]; then
     die "远端已安装执行器，但本地 DISCUSS_ENABLED 未开启，请先对齐部署配置，禁止仅切换站点"
   fi
@@ -916,7 +916,7 @@ except Exception as e:
     warn "应用容器未在运行，跳过升级前自动备份；若新版本健康检查未通过将无法自动恢复数据库"
   fi
 
-  if [ -n "$AUTO_MERGE_SHA" ]; then
+  if [ -n "${AUTO_MERGE_SHA:-}" ]; then
     [ -n "$pre_backup" ] || die "自动部署未取得升级前备份"
     check_auto_maintenance
   fi
