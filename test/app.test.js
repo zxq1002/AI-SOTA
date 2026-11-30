@@ -42,6 +42,33 @@ const adminPost = (url, form, extra = {}) => app.inject({
   payload: new URLSearchParams({ _csrf: csrf, ...form }).toString(),
 });
 
+// 报告域页面统一断言：分别提取桌面顶栏、窄屏折叠菜单与报告二级标签，避免跨 </nav> 假绿
+function assertReportNavShell(body, label, { activeHref, draftTotal = 0 } = {}) {
+  const topNav = body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '';
+  const mobileNav = body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  const tabs = body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
+  assert.ok(topNav, `${label} 缺少桌面顶栏`);
+  assert.ok(mobileNav, `${label} 缺少窄屏菜单`);
+  assert.ok(tabs, `${label} 缺少报告二级菜单`);
+  assert.match(topNav, /href="\/admin" aria-current="page">报告/, `${label} 桌面顶栏高亮报告`);
+  assert.match(mobileNav, /href="\/admin" aria-current="page">报告/, `${label} 窄屏菜单高亮报告`);
+  assert.match(mobileNav, /<summary>后台菜单 <strong>报告<\/strong><\/summary>/, `${label} 窄屏摘要为报告`);
+  if (draftTotal) {
+    const badge = new RegExp(`href="/admin" aria-current="page">报告<span class="badge warn"[^>]*>${draftTotal}`);
+    assert.match(topNav, badge, `${label} 桌面顶栏报告角标`);
+    assert.match(mobileNav, badge, `${label} 窄屏菜单报告角标`);
+    assert.match(tabs, new RegExp(`href="/admin/drafts"\\s*>待审核<span class="badge warn">${draftTotal}`), `${label} 二级待审核角标`);
+  } else {
+    assert.doesNotMatch(topNav, /href="\/admin" aria-current="page">报告<span class="badge/, `${label} 无待审稿时桌面顶栏不显示角标`);
+    assert.doesNotMatch(mobileNav, /href="\/admin" aria-current="page">报告<span class="badge/, `${label} 无待审稿时窄屏菜单不显示角标`);
+    assert.doesNotMatch(tabs, /href="\/admin\/drafts"\s*>待审核<span class="badge/, `${label} 无待审稿时二级标签不显示角标`);
+  }
+  if (activeHref) {
+    assert.ok(tabs.includes(`href="${activeHref}" aria-current="page"`), `${label} 高亮二级 ${activeHref}`);
+  }
+  return { topNav, mobileNav, tabs };
+}
+
 before(async () => {
   db = openDb(':memory:');
   app = buildApp({ config, db });
@@ -182,7 +209,7 @@ test('后台鉴权与 CSRF', async () => {
   assert.equal((await app.inject({ url: '/admin', cookies: { rs_sess: adminCookie.replace(/.$/, (c) => (c === 'a' ? 'b' : 'a')) } })).statusCode, 302);
 });
 
-test('新增关键词规则后全量复查并补充脱敏', async () => {
+test('新增关键词规则后全量脱敏复查并补充脱敏', async () => {
   assert.equal((await adminPost('/admin/rules', { name: '内部代号', kind: 'keyword', pattern: '第一章', replacement: '[代号]', action: 'mask', enabled: '1', ignore_case: '1' })).statusCode, 303);
   const rescan = await adminGet('/admin/rescan');
   assert.ok(rescan.body.includes('测试报告'));
@@ -204,6 +231,16 @@ test('恢复旧版本生成新版本，差异对比可用', async () => {
   const diff = await adminGet(`/admin/reports/${r.id}/diff?from=2&to=4`);
   assert.equal(diff.statusCode, 200);
   assert.ok(diff.body.includes('行新增'));
+  const draftTotal = db.get('SELECT COUNT(*) AS n FROM drafts').n;
+  assertReportNavShell(diff.body, '版本对比页', { activeHref: '/admin', draftTotal });
+  // 缺参或无效版本仍保持 404 契约
+  for (const url of [
+    `/admin/reports/${r.id}/diff`,
+    `/admin/reports/${r.id}/diff?from=2`,
+    `/admin/reports/${r.id}/diff?from=2&to=999`,
+  ]) {
+    assert.equal((await adminGet(url)).statusCode, 404, `${url} 应返回 404`);
+  }
   // 当前版本不能删除
   const curRow = db.get('SELECT current_version_id AS id FROM reports WHERE id = :id', { id: r.id });
   await adminPost(`/admin/versions/${curRow.id}/delete`, {});
@@ -636,10 +673,20 @@ test('后台报告导航合并与列表分页切换（保留筛选、搜索词�
   assert.equal(countTableRows(defPage.body), 20);
   assert.match(defPage.body, /aria-current="true" aria-label="每页 20 篇">20<\/a>/);
   assert.match(defPage.body, /第 1 \/ \d+ 页/);
-  assert.doesNotMatch(defPage.body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '', /href="\/admin\/upload"/);
-  assert.doesNotMatch(defPage.body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '', /href="\/admin\/drafts"/);
-  assert.match(defPage.body, /href="\/admin\/groups"\s*>关联分组<\/a>/);
-  assert.match(defPage.body, /href="\/admin\/categories"\s*>报告类型<\/a>/);
+  const topNav = defPage.body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '';
+  const topLinks = [...topNav.matchAll(/<a href="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(topLinks, ['/admin', '/admin/topics', '/admin/briefings', '/admin/mcp', '/admin/rules', '/admin/audit', '/admin/settings']);
+  for (const href of ['/admin/upload', '/admin/drafts', '/admin/groups', '/admin/categories', '/admin/rescan', '/admin/history', '/admin/tokens']) {
+    assert.doesNotMatch(topNav, new RegExp(`href="${href}"`), `${href} 不应出现在顶级导航`);
+  }
+  assert.match(topNav, new RegExp(`href="/admin" aria-current="page">报告<span class="badge warn"[^>]*>${draftTotal}`));
+  const mobileNav = defPage.body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.deepEqual([...mobileNav.matchAll(/<a href="([^"]+)"/g)].map((m) => m[1]), topLinks);
+  const reportTabs = defPage.body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
+  assert.match(reportTabs, /href="\/admin\/groups"\s*>关联分组<\/a>/);
+  assert.match(reportTabs, /href="\/admin\/categories"\s*>报告类型<\/a>/);
+  assert.match(reportTabs, /href="\/admin\/rescan"\s*>全量脱敏复查<\/a>/);
+  assert.match(reportTabs, /href="\/admin\/history"\s*>更新历史识别<\/a>/);
   assert.match(defPage.body, new RegExp(`href="/admin" aria-current="page">报告<span class="badge warn"[^>]*>${draftTotal}`));
 
   // 2. 切换为每页 10 篇 + 过滤与关键词 + 翻到第 2 页
@@ -690,4 +737,243 @@ test('后台报告导航合并与列表分页切换（保留筛选、搜索词�
   const detailTabs = detailRes.body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
   assert.match(detailTabs, /href="\/admin" aria-current="page">报告列表<\/a>/);
   assert.match(detailTabs, new RegExp(`href="/admin/drafts"\\s*>待审核<span class="badge warn">${draftTotal}`));
+
+  // 6. 版本对比路由在有待审稿时仍向视图透传 draftCount：桌面、窄屏与二级标签三个角标一致
+  const testReport = db.get("SELECT id FROM reports WHERE slug = '测试报告'");
+  const diffWithDraft = await adminGet(`/admin/reports/${testReport.id}/diff?from=2&to=4`);
+  assert.equal(diffWithDraft.statusCode, 200);
+  assertReportNavShell(diffWithDraft.body, '有待审稿的版本对比页', { activeHref: '/admin', draftTotal });
+});
+
+// 独立内存实例：用于扫描/规则变化的复查回归，避免共享夹具与执行顺序影响
+async function makeIsolatedAdmin() {
+  const idb = openDb(':memory:');
+  const iapp = buildApp({ config: { ...config }, db: idb });
+  await iapp.ready();
+  const res = await iapp.inject({
+    method: 'POST', url: '/admin/login', payload: 'username=admin&password=pass-for-test',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+  });
+  assert.equal(res.statusCode, 303);
+  const cookie = res.cookies.find((c) => c.name === 'rs_sess').value;
+  const page = await iapp.inject({ method: 'GET', url: '/admin', cookies: { rs_sess: cookie } });
+  const token = page.body.match(/name="_csrf" value="([^"]+)"/)[1];
+  const get = (url, extraCookies = {}) => iapp.inject({ method: 'GET', url, cookies: { rs_sess: cookie, ...extraCookies } });
+  const post = (url, form = {}) => iapp.inject({
+    method: 'POST', url, cookies: { rs_sess: cookie },
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({ _csrf: token, ...form }).toString(),
+  });
+  const publish = (payload) => iapp.inject({
+    method: 'POST', url: '/api/v1/publish', payload,
+    headers: { authorization: 'Bearer env-token' },
+  });
+  return { app: iapp, db: idb, get, post, publish, close: async () => { await iapp.close(); idb.close(); } };
+}
+
+const flashText = (body) => body.match(/<div class="flash[^"]*" role="status">([\s\S]*?)<\/div>/)?.[1] || '';
+
+test('报告相关子页面直接访问均高亮对应菜单，设置与发布令牌保持单一入口', async () => {
+  // 关联分组：先创建再进入编辑页
+  const createdGroup = await adminPost('/admin/groups', { title: '导航回归分组', slug: 'nav-regression-group', description: '' });
+  assert.equal(createdGroup.statusCode, 303);
+  const groupId = createdGroup.headers.location.split('/').pop();
+  const draftTotal = db.get('SELECT COUNT(*) AS n FROM drafts').n;
+  const assertReportNav = (body, label) => assertReportNavShell(body, label, { draftTotal });
+
+  const pages = [
+    ['/admin/groups', '/admin/groups'],
+    [`/admin/groups/${groupId}`, '/admin/groups'],
+    ['/admin/categories', '/admin/categories'],
+    ['/admin/rescan', '/admin/rescan'],
+    ['/admin/history', '/admin/history'],
+  ];
+  for (const [url, active] of pages) {
+    const res = await adminGet(url);
+    assert.equal(res.statusCode, 200, url);
+    assertReportNav(res.body, url);
+    const tabs = res.body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
+    assert.ok(tabs.includes(`href="${active}" aria-current="page"`), `${url} 高亮二级 ${active}`);
+  }
+  const rescan = await adminGet('/admin/rescan');
+  assert.match(rescan.body, /<h1>全量脱敏复查<\/h1>/);
+  assert.match((await adminGet('/admin/rules')).body, /href="\/admin\/rescan">前往全量脱敏复查<\/a>/);
+
+  const historyTest = await adminPost('/admin/history/test', { text: '# 更新历史\n\n旧内容' });
+  assert.equal(historyTest.statusCode, 200);
+  assert.match(historyTest.body, /<a class="btn" href="\/admin\/history" aria-current="page">更新历史识别<\/a>/);
+  assertReportNav(historyTest.body, 'POST /admin/history/test');
+
+  const report = db.get("SELECT id FROM reports WHERE slug = '分页验证-25'");
+  const review = await adminGet(`/admin/reports/${report.id}/review`);
+  assert.equal(review.statusCode, 200);
+  assertReportNav(review.body, '报告再审议页');
+  assert.match(review.body, /<a class="btn" href="\/admin" aria-current="page">报告列表<\/a>/);
+
+  // 设置与发布令牌：二级菜单唯一入口，/admin/settings 的分区目录不重复
+  const settings = await adminGet('/admin/settings');
+  assert.equal(settings.statusCode, 200);
+  assert.match(settings.body, /href="\/admin\/settings" aria-current="page">设置/);
+  const settingsTabs = settings.body.match(/<nav class="briefing-admin-tabs" aria-label="设置管理">[\s\S]*?<\/nav>/)?.[0] || '';
+  assert.match(settingsTabs, /href="\/admin\/tokens"\s*>发布令牌<\/a>/);
+  assert.doesNotMatch(settings.body.match(/<nav class="settings-toc"[\s\S]*?<\/nav>/)?.[0] || '', /\/admin\/tokens/);
+  const settingsMobile = settings.body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.match(settingsMobile, /<summary>后台菜单 <strong>设置<\/strong><\/summary>/);
+  assert.match(settingsMobile, /href="\/admin\/settings" aria-current="page">设置/);
+  assert.doesNotMatch(settingsMobile, /href="\/admin\/tokens"/);
+
+  const tokensBefore = await adminGet('/admin/tokens');
+  assert.equal(tokensBefore.statusCode, 200);
+  assert.match(tokensBefore.body, /href="\/admin\/settings" aria-current="page">设置/);
+  assert.match(tokensBefore.body, /<a class="btn" href="\/admin\/tokens" aria-current="page">发布令牌<\/a>/);
+  assert.doesNotMatch(tokensBefore.body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '', /href="\/admin\/tokens"/);
+  const tokensMobile = tokensBefore.body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.match(tokensMobile, /<summary>后台菜单 <strong>设置<\/strong><\/summary>/);
+  assert.match(tokensMobile, /href="\/admin\/settings" aria-current="page">设置/);
+  assert.doesNotMatch(tokensMobile, /href="\/admin\/tokens"/);
+
+  const created = await adminPost('/admin/tokens', { name: '导航回归令牌' });
+  assert.equal(created.statusCode, 200);
+  assert.match(created.body, /href="\/admin\/settings" aria-current="page">设置/);
+  assert.match(created.body, /<a class="btn" href="\/admin\/tokens" aria-current="page">发布令牌<\/a>/);
+  const createdMobile = created.body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  assert.match(createdMobile, /<summary>后台菜单 <strong>设置<\/strong><\/summary>/);
+  const token = created.body.match(/<div class="token-once">([^<]+)<\/div>/)?.[1];
+  assert.ok(token, '创建令牌后直出明文');
+  assert.equal((await api('GET', '/api/v1/ping', undefined, token)).statusCode, 200);
+
+  const tokenRow = db.get("SELECT id FROM tokens WHERE name = '导航回归令牌'");
+  const revoked = await adminPost(`/admin/tokens/${tokenRow.id}/delete`, {});
+  assert.equal(revoked.statusCode, 303);
+  assert.equal(revoked.headers.location, '/admin/tokens');
+  assert.equal((await api('GET', '/api/v1/ping', undefined, token)).statusCode, 401);
+
+  // 未登录访问报告治理与设置子页仍跳转登录
+  for (const url of ['/admin/groups', '/admin/categories', '/admin/rescan', '/admin/history', '/admin/tokens']) {
+    const anon = await app.inject(url);
+    assert.equal(anon.statusCode, 302, url);
+    assert.match(anon.headers.location, /^\/admin\/login\?next=/, `${url} 跳转登录`);
+  }
+});
+
+test('全量脱敏复查：仅元数据命中时更新元数据但不生成新版本', async () => {
+  const iso = await makeIsolatedAdmin();
+  try {
+    const content = '# 元数据复查示例\n\n这是一篇正文不含目标词、仅标签需要脱敏的报告。\n';
+    const published = await iso.publish({ filename: '元数据复查示例-v1.0.md', content, category: 'external', tags: '元数据先行敏感词' });
+    assert.equal(published.statusCode, 200);
+    const report = iso.db.get("SELECT id, current_version_id FROM reports WHERE slug = '元数据复查示例'");
+    const versionsBefore = iso.db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: report.id }).n;
+    assert.equal((await iso.post('/admin/rules', { name: '元数据先行敏感词', kind: 'keyword', pattern: '元数据先行敏感词', replacement: '[元数据已脱敏]', action: 'mask', enabled: '1' })).statusCode, 303);
+
+    const rescan = await iso.get('/admin/rescan');
+    assert.equal(rescan.statusCode, 200);
+    const card = rescan.body.match(new RegExp(`<section class="panel">[\\s\\S]*?href="/admin/reports/${report.id}"[\\s\\S]*?</section>`))?.[0] || '';
+    assert.match(card, /标题\/摘要\/标签 1/);
+    assert.match(card, /重新扫描并脱敏/);
+    assert.match(card, /data-confirm="确认重扫并脱敏（正文有待脱敏命中时生成新版本）"/);
+    assert.doesNotMatch(card, /自动脱敏|人工确认 [1-9]/);
+
+    const applied = await iso.post(`/admin/rescan/${report.id}/apply`, {});
+    assert.equal(applied.statusCode, 303);
+    assert.equal(applied.headers.location, '/admin/rescan');
+    const flash = applied.cookies.find((c) => c.name === 'rs_flash');
+    const after = await iso.get('/admin/rescan', { rs_flash: flash.value });
+    const feedback = flashText(after.body);
+    assert.match(feedback, /标题、摘要或标签已脱敏/);
+    assert.doesNotMatch(feedback, /生成新版本/);
+
+    const updated = iso.db.get('SELECT tags, current_version_id FROM reports WHERE id = :id', { id: report.id });
+    assert.match(updated.tags, /\[元数据已脱敏\]/);
+    assert.equal(updated.current_version_id, report.current_version_id, '仅元数据命中不推进当前版本');
+    assert.equal(iso.db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: report.id }).n, versionsBefore);
+  } finally {
+    await iso.close();
+  }
+});
+
+test('全量脱敏复查：单字段规则可命中但列表合并扫描时展示空态文案', async () => {
+  const iso = await makeIsolatedAdmin();
+  try {
+    // 摘要恰为锚定词，标题、正文、标签均不相同；front matter 保证正文不含锚定词
+    const content = `---
+title: 空态复查示例
+summary: 验收锚定词
+tags: 合并扫描示例
+---
+
+# 空态复查示例
+
+这是用于验证列表合并扫描口径的正文，不含复查锚定词。
+`;
+    const published = await iso.publish({ filename: '空态复查示例-v1.0.md', content, category: 'external' });
+    assert.equal(published.statusCode, 200);
+    const report = iso.db.get("SELECT id, title, summary, tags FROM reports WHERE slug = '空态复查示例'");
+    assert.equal(report.summary, '验收锚定词');
+    assert.notEqual(report.title, '验收锚定词');
+    assert.notEqual(report.tags, '验收锚定词');
+    const current = iso.db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: report.id });
+    const bodyAfterFrontMatter = current.content.replace(/^---[\s\S]*?\n---\s*/, '');
+    assert.doesNotMatch(bodyAfterFrontMatter, /验收锚定词/, '正文主体不含锚定词，仅摘要字段命中');
+
+    assert.equal((await iso.post('/admin/rules', {
+      name: '验收锚定词', kind: 'regex', pattern: '^验收锚定词$', replacement: '[已脱敏]', action: 'mask', enabled: '1',
+    })).statusCode, 303);
+
+    // 单字段规则测试确认摘要单独命中
+    const tested = await iso.post('/admin/rules/test', { text: '验收锚定词' });
+    assert.equal(tested.statusCode, 200);
+    assert.match(tested.body, /<mark>验收锚定词<\/mark>/);
+    assert.doesNotMatch(tested.body, /没有命中/);
+
+    // 列表把标题、摘要、标签拼接后扫描，^...$ 不再命中，应展示空态而非全部通过
+    const rescan = await iso.get('/admin/rescan');
+    assert.equal(rescan.statusCode, 200);
+    assert.match(rescan.body, /本次复查列表未检出命中/);
+    assert.match(rescan.body, /列表将标题、摘要和标签合并扫描/);
+    assert.match(rescan.body, /提交时按最新规则重扫当前版本并逐字段检查元数据/);
+    assert.doesNotMatch(rescan.body, /所有报告的当前版本都通过了当前规则/);
+    assert.doesNotMatch(rescan.body, /重新扫描并脱敏/);
+  } finally {
+    await iso.close();
+  }
+});
+
+test('全量脱敏复查：GET 与 POST 之间新增正文规则时按最新规则重扫并生成新版本', async () => {
+  const iso = await makeIsolatedAdmin();
+  try {
+    const content = '# 延迟复查示例\n\n正文包含正文延迟敏感词，需要提交时按最新规则处理。\n';
+    const published = await iso.publish({ filename: '延迟复查示例-v1.0.md', content, category: 'external', tags: '元数据先行敏感词' });
+    assert.equal(published.statusCode, 200);
+    const report = iso.db.get("SELECT id, current_version_id FROM reports WHERE slug = '延迟复查示例'");
+    const versionsBefore = iso.db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: report.id }).n;
+    assert.equal((await iso.post('/admin/rules', { name: '元数据先行敏感词', kind: 'keyword', pattern: '元数据先行敏感词', replacement: '[元数据已脱敏]', action: 'mask', enabled: '1' })).statusCode, 303);
+
+    const rescan = await iso.get('/admin/rescan');
+    const card = rescan.body.match(new RegExp(`<section class="panel">[\\s\\S]*?href="/admin/reports/${report.id}"[\\s\\S]*?</section>`))?.[0] || '';
+    assert.match(card, /标题\/摘要\/标签 1/);
+    assert.doesNotMatch(card, /自动脱敏|人工确认 [1-9]/);
+    assert.match(card, /data-confirm="确认重扫并脱敏（正文有待脱敏命中时生成新版本）"/);
+
+    // 模拟打开复查页后、提交前新增正文规则
+    assert.equal((await iso.post('/admin/rules', { name: '正文延迟敏感词', kind: 'keyword', pattern: '正文延迟敏感词', replacement: '[正文已脱敏]', action: 'mask', enabled: '1' })).statusCode, 303);
+
+    const applied = await iso.post(`/admin/rescan/${report.id}/apply`, {});
+    assert.equal(applied.statusCode, 303);
+    const flash = applied.cookies.find((c) => c.name === 'rs_flash');
+    const after = await iso.get('/admin/rescan', { rs_flash: flash.value });
+    const feedback = flashText(after.body);
+    assert.match(feedback, /正文脱敏 1 处，生成新版本 r/);
+    assert.match(feedback, /标题、摘要或标签已脱敏/);
+
+    const updated = iso.db.get('SELECT current_version_id, tags FROM reports WHERE id = :id', { id: report.id });
+    assert.notEqual(updated.current_version_id, report.current_version_id, '正文命中推进当前版本');
+    assert.match(updated.tags, /\[元数据已脱敏\]/);
+    assert.equal(iso.db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: report.id }).n, versionsBefore + 1);
+    const newContent = iso.db.get('SELECT content FROM versions WHERE id = :id', { id: updated.current_version_id }).content;
+    assert.match(newContent, /\[正文已脱敏\]/);
+    assert.doesNotMatch(newContent, /正文延迟敏感词/);
+  } finally {
+    await iso.close();
+  }
 });

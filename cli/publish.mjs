@@ -236,7 +236,7 @@ function printHelp() {
   console.log(`报告发布工具
 
 用法：
-  publish.sh login <站点地址> <令牌>     保存站点地址和发布令牌（令牌在后台“发布令牌”页创建）
+  publish.sh login <站点地址> <令牌>     保存站点地址和发布令牌（令牌在后台“设置 → 发布令牌”页创建）
   publish.sh <文件.md> [更多文件] [选项]   发布报告；同名报告（忽略版本号）自动作为新版本
   publish.sh scan <文件.md>              只做敏感信息检查，不发布
   publish.sh status [目录…]              对比本地报告与站点的发布状态

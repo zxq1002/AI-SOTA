@@ -19,24 +19,18 @@ const shortUrl = (code) => `${siteRefs()?.origin || ''}${shortPath(code)}`;
 
 const NAV = [
   ['reports', '/admin', '报告'],
-  ['groups', '/admin/groups', '关联分组'],
-  ['categories', '/admin/categories', '报告类型'],
   ['topics', '/admin/topics', '议题'],
   ['briefings', '/admin/briefings', '科技资讯'],
   ['mcp', '/admin/mcp', 'MCP 服务'],
   ['rules', '/admin/rules', '脱敏规则'],
-  ['rescan', '/admin/rescan', '全量复查'],
-  ['history', '/admin/history', '更新历史识别'],
-  ['tokens', '/admin/tokens', '发布令牌'],
   ['audit', '/admin/audit', '操作记录'],
   ['settings', '/admin/settings', '设置'],
 ];
-const navGroup = (...keys) => keys.map((key) => NAV.find(([k]) => k === key));
+const navGroup = (...keys) => keys.map((key) => NAV.find(([k]) => k === key)).filter(Boolean);
 const NAV_GROUPS = [
-  ['报告与发布', navGroup('reports', 'groups', 'categories', 'topics')],
-  ['接入与集成', navGroup('briefings', 'mcp')],
-  ['内容治理', navGroup('rules', 'rescan', 'history')],
-  ['系统管理', navGroup('tokens', 'audit', 'settings')],
+  ['内容管理', navGroup('reports', 'topics', 'briefings')],
+  ['接入与治理', navGroup('mcp', 'rules')],
+  ['系统管理', navGroup('audit', 'settings')],
 ];
 
 export const ADMIN_REPORT_PAGE_SIZES = [10, 20, 50, 100];
@@ -83,10 +77,32 @@ function reportPageNumbers(current, total) {
   return items;
 }
 
-function reportTabs(active, draftCount = 0) {
-  const tab = (key, href, label, badge = '') => html`<a class="btn" href="${href}" ${active === key ? raw('aria-current="page"') : ''}>${label}${badge}</a>`;
+const REPORT_TABS = [
+  ['list', '/admin', '报告列表'],
+  ['drafts', '/admin/drafts', '待审核'],
+  ['upload', '/admin/upload', '上传报告'],
+  ['groups', '/admin/groups', '关联分组'],
+  ['categories', '/admin/categories', '报告类型'],
+  ['rescan', '/admin/rescan', '全量脱敏复查'],
+  ['history', '/admin/history', '更新历史识别'],
+];
+
+export function reportTabs(active, draftCount = 0) {
   const draftBadge = draftCount ? html`<span class="badge warn">${draftCount}<span class="visually-hidden"> 篇</span></span>` : '';
-  return html`<nav class="briefing-admin-tabs" aria-label="报告管理">${tab('list', '/admin', '报告列表')}${tab('drafts', '/admin/drafts', '待审核', draftBadge)}${tab('upload', '/admin/upload', '上传报告')}</nav>`;
+  return html`<nav class="briefing-admin-tabs" aria-label="报告管理">${REPORT_TABS.map(([key, href, label]) =>
+    html`<a class="btn" href="${href}" ${active === key ? raw('aria-current="page"') : ''}>${label}${key === 'drafts' ? draftBadge : ''}</a>`
+  )}</nav>`;
+}
+
+const SETTINGS_TABS = [
+  ['general', '/admin/settings', '系统设置'],
+  ['tokens', '/admin/tokens', '发布令牌'],
+];
+
+function settingsTabs(active) {
+  return html`<nav class="briefing-admin-tabs" aria-label="设置管理">${SETTINGS_TABS.map(([key, href, label]) =>
+    html`<a class="btn" href="${href}" ${active === key ? raw('aria-current="page"') : ''}>${label}</a>`
+  )}</nav>`;
 }
 
 const csrfField = (t) => html`<input type="hidden" name="_csrf" value="${t}">`;
@@ -212,6 +228,7 @@ export function loginPage({ error, next, totp = false, assetVer }) {
 export function totpSetupPage({ secret, uri, error, csrf, ...rest }) {
   const grouped = secret.replace(/(.{4})/g, '$1 ').trim();
   const body = html`
+  ${settingsTabs('general')}
   <div class="page-head"><div><h1>启用两步验证</h1><p>用手机上的验证器应用添加账户，再输入它显示的 6 位验证码完成启用。</p></div></div>
   <section class="panel">
     ${error ? html`<div class="flash error" role="alert">${error}</div>` : ''}
@@ -655,9 +672,10 @@ function historyPanel(report, csrf) {
   </form>`;
 }
 
-export function historyPage({ rules, overview, test, csrf, ...rest }) {
+export function historyPage({ rules, overview, test, csrf, draftCount = 0, ...rest }) {
   const STATUS = { published: '已上架', unpublished: '已下架', draft: '未上架' };
   const body = html`
+  ${reportTabs('history', draftCount)}
   <div class="page-head"><div><h1>更新历史识别</h1>
     <p>前台报告页默认隐藏正文中的版本与更新历史，原文、Markdown 下载、内容协商与版本对比不变。识别的结构规则（标题章节、加粗伪标题、引用块、元信息表中的历史行、文首无标题历史表、指向已隐藏附录的指引句）固定在程序中；这里维护识别用的标题词。保存后立即按新规则重新生成全部报告的前台页面。</p></div></div>
 
@@ -708,12 +726,13 @@ export function historyPage({ rules, overview, test, csrf, ...rest }) {
         <td><a class="btn sm" href="/admin/reports/${r.id}#history">设置</a></td></tr>`)}
     </tbody></table></div>` : html`<p class="muted">暂无报告。</p>`}
   </section>`;
-  return adminLayout({ title: '更新历史识别', body, nav: 'history', csrf, ...rest });
+  return adminLayout({ title: '更新历史识别', body, nav: 'reports', csrf, draftCount, ...rest });
 }
 
 // ---------- 差异对比 ----------
-export function diffPage({ report, from, to, rows, stat, ...rest }) {
+export function diffPage({ report, from, to, rows, stat, csrf, draftCount = 0, ...rest }) {
   const body = html`
+  ${reportTabs('list', draftCount)}
   <div class="page-head">
     <div><h1>版本对比</h1><p><a href="/admin/reports/${report.id}">${report.title}</a>：r${from.seq} ${from.label || ''} → r${to.seq} ${to.label || ''}</p></div>
   </div>
@@ -723,7 +742,7 @@ export function diffPage({ report, from, to, rows, stat, ...rest }) {
       ? html`<tr class="gap"><td colspan="4">省略 ${r.count} 行未改动内容</td></tr>`
       : html`<tr class="${r.type}"><td class="ln">${r.a || ''}</td><td class="ln">${r.b || ''}</td><td class="mark">${r.type === 'add' ? '+' : r.type === 'del' ? '-' : ' '}</td><td class="code">${r.text}</td></tr>`)}
   </tbody></table></div>` : html`<div class="panel empty"><strong>两个版本内容相同</strong></div>`}`;
-  return adminLayout({ title: '版本对比', body, nav: 'reports', ...rest });
+  return adminLayout({ title: '版本对比', body, nav: 'reports', csrf, draftCount, ...rest });
 }
 
 // ---------- 规则 ----------
@@ -735,7 +754,7 @@ export function rulesPage({ rules, whitelist, csrf, test, ...rest }) {
   const body = html`
   <div class="page-head"><div><h1>脱敏规则</h1>
     <p>上传和发布时按以下规则检查。“自动脱敏”直接替换；“人工确认”会拦截命令行发布，转入待审核；“仅提示”默认保留原文。</p></div>
-    <div class="actions"><a class="btn" href="/admin/rescan">用当前规则复查已发布报告</a></div></div>
+    <div class="actions"><a class="btn" href="/admin/rescan">前往全量脱敏复查</a></div></div>
 
   <section class="panel">
     <h2>标准规则</h2>
@@ -819,10 +838,11 @@ export function rulesPage({ rules, whitelist, csrf, test, ...rest }) {
   return adminLayout({ title: '脱敏规则', body, nav: 'rules', csrf, ...rest });
 }
 
-// ---------- 全量复查 ----------
-export function rescanPage({ results, csrf, ...rest }) {
+// ---------- 全量脱敏复查 ----------
+export function rescanPage({ results, csrf, draftCount = 0, ...rest }) {
   const body = html`
-  <div class="page-head"><div><h1>全量复查</h1><p>用当前规则检查所有报告的当前版本。新增关键词后，可以在这里找出已发布报告中的遗漏。</p></div></div>
+  ${reportTabs('rescan', draftCount)}
+  <div class="page-head"><div><h1>全量脱敏复查</h1><p>用当前脱敏规则检查所有报告的当前版本（含正文与标题、摘要、标签；不含暂存版本与科技资讯）。列表将标题、摘要和标签合并扫描。提交时按最新规则重扫当前版本，并逐字段检查元数据。正文有待脱敏命中时生成新版本。正文无此类命中且标题、摘要或标签发生变化时，仅更新元数据。以提交后提示为准。</p></div></div>
   ${results.length ? results.map((r) => html`<section class="panel">
     <div class="page-head" style="margin-bottom:8px">
       <div><h2 style="font-family:var(--font-serif);font-size:var(--fs-lg);margin:0"><a href="/admin/reports/${r.id}">${r.title}</a></h2>
@@ -832,21 +852,22 @@ export function rescanPage({ results, csrf, ...rest }) {
           ${r.summary.byAction.warn ? html`<span class="badge act-warn">仅提示 ${r.summary.byAction.warn}</span>` : ''}
           ${r.metaHits ? html`<span class="badge act-block">标题/摘要/标签 ${r.metaHits}</span>` : ''}</div></div>
       ${(r.summary.byAction.mask || r.summary.byAction.block || r.metaHits)
-        ? postForm(`/admin/rescan/${r.id}/apply`, csrf, confirmBtn('脱敏并生成新版本', '确认生成新版本', 'btn primary'))
-        : html`<span class="muted" style="font-size:var(--fs-sm)">只有提示项，无需处理</span>`}
+        ? postForm(`/admin/rescan/${r.id}/apply`, csrf, confirmBtn('重新扫描并脱敏', '确认重扫并脱敏（正文有待脱敏命中时生成新版本）', 'btn primary rescan-confirm'))
+        : html`<span class="muted" style="font-size:var(--fs-sm)">本次列表仅检出提示项</span>`}
     </div>
     ${r.hits.length ? html`<details class="fold"><summary>查看正文 ${r.hits.length} 处命中</summary>
       <div class="tbl-wrap"><table class="tbl hits"><thead><tr><th class="num">行</th><th>规则</th><th>上下文</th><th>替换为</th></tr></thead><tbody>
         ${r.hits.slice(0, 300).map((h) => html`<tr><td class="num">${h.line}</td><td class="nowrap">${h.ruleName}<br>${actionBadge(h.action)}</td><td><div class="ctx">${h.before}<mark>${h.text}</mark>${h.after}</div></td><td class="rep">${h.action === 'warn' ? '（保留）' : h.replacement}</td></tr>`)}
       </tbody></table></div>
     </details>` : ''}
-  </section>`) : html`<div class="panel empty"><strong>没有发现需要处理的内容</strong>所有报告的当前版本都通过了当前规则。</div>`}`;
-  return adminLayout({ title: '全量复查', body, nav: 'rescan', csrf, ...rest });
+  </section>`) : html`<div class="panel empty"><strong>本次复查列表未检出命中</strong>列表将标题、摘要和标签合并扫描；提交时按最新规则重扫当前版本并逐字段检查元数据，正文有待脱敏命中时生成新版本。</div>`}`;
+  return adminLayout({ title: '全量脱敏复查', body, nav: 'reports', csrf, draftCount, ...rest });
 }
 
 // ---------- 令牌 ----------
 export function tokensPage({ tokens, created, csrf, baseUrl, envToken, ...rest }) {
   const body = html`
+  ${settingsTabs('tokens')}
   <div class="page-head"><div><h1>发布令牌</h1><p>本地命令 <code class="inline">publish.sh</code> 通过令牌调用发布接口。令牌只在创建时显示一次。</p></div></div>
   ${created ? html`<section class="panel">
     <h2>新令牌已创建</h2>
@@ -871,7 +892,7 @@ export function tokensPage({ tokens, created, csrf, baseUrl, envToken, ...rest }
         <td>${postForm(`/admin/tokens/${t.id}/delete`, csrf, confirmBtn('吊销', '确认吊销'))}</td></tr>`)}
     </tbody></table></div>` : html`<p class="muted" style="margin:0;font-size:var(--fs-sm)">还没有令牌。</p>`}
   </section>`;
-  return adminLayout({ title: '发布令牌', body, nav: 'tokens', csrf, ...rest });
+  return adminLayout({ title: '发布令牌', body, nav: 'settings', csrf, ...rest });
 }
 
 // ---------- 操作记录 ----------
@@ -936,6 +957,7 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
   const backupRows = { page: backupCurrent, pages: backupPages, offset: (backupCurrent - 1) * BACKUP_PAGE_SIZE,
     items: backup.files.slice((backupCurrent - 1) * BACKUP_PAGE_SIZE, backupCurrent * BACKUP_PAGE_SIZE) };
   const body = html`
+  ${settingsTabs('general')}
   <div class="page-head"><div><h1>设置</h1></div></div>
   <nav class="settings-toc" aria-label="设置分区">
     <a href="#account">账号与登录安全</a><a href="#notify">通知</a>${topics ? html`<a href="#topics">议题申请</a>` : ''}${subscriptions ? html`<a href="#subscriptions">报告订阅</a>` : ''}${discussionModels ? html`<a href="#discussion-models">讨论组模型</a>` : ''}<a href="#backup">数据备份</a><a href="#runtime">运行信息</a>
@@ -1093,8 +1115,9 @@ function iconPicker(current, form = '', idPrefix = 'ico') {
   </div>`;
 }
 
-export function categoriesPage({ cats, csrf, ...rest }) {
+export function categoriesPage({ cats, csrf, draftCount = 0, ...rest }) {
   const body = html`
+  ${reportTabs('categories', draftCount)}
   <div class="page-head"><div><h1>报告类型</h1><p>类型决定前台的分类筛选与悬浮说明。标识用于链接（/?cat=标识），创建后不可修改；“讨论组样式”会显示三色标记与讨论组介绍。</p></div></div>
   <section class="panel">
     <h2>现有类型</h2>
@@ -1130,12 +1153,13 @@ export function categoriesPage({ cats, csrf, ...rest }) {
     <div class="field"><label for="c-desc">说明</label><textarea id="c-desc" name="description" maxlength="300" placeholder="一两句话说明这类报告是什么，显示在前台分类的悬浮提示中"></textarea></div>
     <button class="btn primary" type="submit">新增</button>
   </form>`;
-  return adminLayout({ title: '报告类型', body, nav: 'categories', csrf, ...rest });
+  return adminLayout({ title: '报告类型', body, nav: 'reports', csrf, draftCount, ...rest });
 }
 
 // ---------- 关联分组 ----------
-export function groupsPage({ groups, csrf, ...rest }) {
+export function groupsPage({ groups, csrf, draftCount = 0, ...rest }) {
   const body = html`
+  ${reportTabs('groups', draftCount)}
   <div class="page-head"><div><h1>关联分组</h1><p>同一主题拆分成的多篇报告放进一个分组：前台清单合并为一组展示，报告页显示组内导航与上一篇、下一篇。</p></div></div>
   ${groups.length ? html`<div class="tbl-wrap" style="margin-bottom:20px"><table class="tbl">
     <thead><tr><th>分组</th><th class="num">报告数</th><th>最近更新</th><th>操作</th></tr></thead>
@@ -1155,11 +1179,12 @@ export function groupsPage({ groups, csrf, ...rest }) {
     <div class="field"><label for="g-desc">说明</label><textarea id="g-desc" name="description" maxlength="400" placeholder="这组报告共同回答的问题、建议的阅读顺序"></textarea></div>
     <button class="btn primary" type="submit">新建并添加报告</button>
   </form>`;
-  return adminLayout({ title: '关联分组', body, nav: 'groups', csrf, ...rest });
+  return adminLayout({ title: '关联分组', body, nav: 'reports', csrf, draftCount, ...rest });
 }
 
-export function groupEditPage({ group, members, candidates, primaryId = null, csrf, ...rest }) {
+export function groupEditPage({ group, members, candidates, primaryId = null, csrf, draftCount = 0, ...rest }) {
   const body = html`
+  ${reportTabs('groups', draftCount)}
   <div class="page-head">
     <div><h1>${group.title}</h1><p>关联分组，${members.length} 篇报告。前台地址 <a href="/g/${encodeURIComponent(group.slug)}" target="_blank" rel="noopener">/g/${group.slug}</a></p></div>
   </div>
@@ -1204,6 +1229,6 @@ export function groupEditPage({ group, members, candidates, primaryId = null, cs
     <p class="desc">只删除分组本身，组内报告保留，恢复为独立展示。</p>
     ${postForm(`/admin/groups/${group.id}/delete`, csrf, confirmBtn('删除分组', '再次点击确认删除', 'btn danger'))}
   </section>`;
-  return adminLayout({ title: group.title, body, nav: 'groups', csrf, ...rest });
+  return adminLayout({ title: group.title, body, nav: 'reports', csrf, draftCount, ...rest });
 }
 export { csrfField, confirmBtn, postForm };

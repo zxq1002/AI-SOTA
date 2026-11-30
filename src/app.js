@@ -1178,7 +1178,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       return redirectBack(reply, '/admin/rules');
     });
 
-    // ----- 全量复查 -----
+    // ----- 全量脱敏复查 -----
     admin.get('/admin/rescan', async (req, reply) => sendHtml(reply, adm.rescanPage({ results: store.rescanAll(), ...ctx(req, reply) })));
     admin.post('/admin/rescan/:id/apply', async (req, reply) => {
       const res = store.applyRescan(Number(req.params.id), actor(req));
