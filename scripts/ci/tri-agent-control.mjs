@@ -165,7 +165,7 @@ function latestChangelogDate() {
   return match ? match[2] : businessDate();
 }
 
-function findPlanFile(issueNumber) {
+export function findPlanFile(issueNumber) {
   const dir = join(WORKSPACE(), 'docs/plans');
   if (!existsSync(dir)) return null;
   const files = readdirSync(dir)

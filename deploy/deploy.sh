@@ -29,6 +29,7 @@ SKIP_TESTS=false
 ASSUME_YES=false
 SKIP_AGENTS=false
 RESTART_WORKER=false
+AUTO_MERGE_SHA=""
 DISCUSS_REPO_ARG=""
 DISCUSS_REF_ARG=""
 IMAGE=ai-report-site
@@ -41,6 +42,7 @@ while [ $# -gt 0 ]; do
     --skip-tests) SKIP_TESTS=true; shift ;;
     --skip-agents) SKIP_AGENTS=true; shift ;;
     --restart-worker) RESTART_WORKER=true; shift ;;
+    --auto-merge-sha) AUTO_MERGE_SHA="${2:?缺少自动部署的合并 SHA}"; shift 2 ;;
     --discuss-repo) DISCUSS_REPO_ARG="$2"; shift 2 ;;
     --discuss-ref) DISCUSS_REF_ARG="$2"; shift 2 ;;
     --yes|-y) ASSUME_YES=true; shift ;;
@@ -581,7 +583,32 @@ cmd_worker() {
   rsh "$SUDO journalctl -u ai-sota-discuss -n 60 --no-pager 2>/dev/null || journalctl -u ai-sota-discuss -n 60 --no-pager" || true
 }
 
+check_auto_maintenance() {
+  rsh "$DOCKER exec -i ai-report-site node --input-type=module -" < "$ROOT/scripts/ci/check-deploy-maintenance.mjs" \
+    || die "无法确认维护模式且无在途讨论，自动部署已停止"
+}
+
+check_auto_deploy() {
+  [ -n "$DOCKER" ] || die "自动部署需有可访问的既有站点，首次安装请手动部署"
+  check_auto_maintenance
+  local deployed_tag deployed_image active
+  deployed_tag=$(rsh "tail -n 1 '$DEPLOY_DIR/releases'") || die "无法确认已部署版本"
+  [[ "$deployed_tag" =~ ^[0-9]{8}-[0-9]{6}-([0-9a-f]{7,40})$ ]] || die "已部署版本缺少可核对的 Git 提交"
+  local deployed_sha="${BASH_REMATCH[1]}"
+  deployed_image=$(rsh "$DOCKER image inspect --format '{{.Id}}' '$IMAGE:$deployed_tag'") || die "无法确认已部署镜像"
+  active=$(rsh "$DOCKER inspect --type container --format '{{.State.Health.Status}} {{.Image}}' ai-report-site") \
+    || die "无法确认当前站点容器"
+  [ -n "$deployed_image" ] && [ "$active" = "healthy $deployed_image" ] || die "站点不健康或与已部署版本记录不符"
+  (cd "$ROOT" && node scripts/ci/tri-agent-auto.mjs verify-deploy-range "$deployed_sha") \
+    || die "自动部署范围核对未通过，请按手动流程部署"
+}
+
 cmd_deploy() {
+  if [ -n "$AUTO_MERGE_SHA" ]; then
+    [[ "$AUTO_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$(git -C "$ROOT" rev-parse HEAD)" = "$AUTO_MERGE_SHA" ] \
+      || die "自动部署只能部署事件指定的合并提交"
+    [ "$RESTART_WORKER" = "false" ] && [ "$SKIP_TESTS" = "false" ] || die "自动部署禁止强制重启执行器或跳过测试"
+  fi
   step "检查本机环境"
   command -v docker >/dev/null || die "本机未安装 Docker"
   docker buildx version >/dev/null 2>&1 || die "本机 Docker 缺少 buildx 插件"
@@ -589,6 +616,7 @@ cmd_deploy() {
 
   step "检查服务器 $DEPLOY_HOST"
   detect_remote
+  if [ -n "$AUTO_MERGE_SHA" ]; then check_auto_deploy; fi
   if remote_discussion_installed && [ "$DISCUSS_ENABLED" != "true" ]; then
     die "远端已安装执行器，但本地 DISCUSS_ENABLED 未开启，请先对齐部署配置，禁止仅切换站点"
   fi
@@ -888,6 +916,10 @@ except Exception as e:
     warn "应用容器未在运行，跳过升级前自动备份；若新版本健康检查未通过将无法自动恢复数据库"
   fi
 
+  if [ -n "$AUTO_MERGE_SHA" ]; then
+    [ -n "$pre_backup" ] || die "自动部署未取得升级前备份"
+    check_auto_maintenance
+  fi
   # 升级前须由运维确认无在途议题并开启维护；切换期间先停止旧 worker，避免版本混用。
   if remote_discussion_installed; then
     rsh "$SUDO systemctl stop ai-sota-discuss.service" || die "无法停止旧执行器，已中止站点切换"

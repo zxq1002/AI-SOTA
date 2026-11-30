@@ -13,6 +13,10 @@ name: deploy
 on:
   workflow_dispatch:
     inputs:
+      auto_merge_sha:
+        description: 自动接力传入的完整合并 SHA（手工部署留空）
+        type: string
+        default: ''
       skip_tests:
         description: 跳过测试（仅在紧急回滚性质的部署时使用）
         type: boolean
@@ -62,8 +66,26 @@ jobs:
         run: |
           test "$GITHUB_REF" = "refs/heads/main" || { echo "部署只允许从 main 触发（当前 ${GITHUB_REF}）" >&2; exit 1; }
 
+      - name: 核对自动接力的部署目标
+        if: inputs.auto_merge_sha != ''
+        env:
+          AUTO_MERGE_SHA: ${{ inputs.auto_merge_sha }}
+          AUTO_PAUSED: ${{ vars.TRI_AGENT_AUTO_PAUSED }}
+          SKIP_TESTS: ${{ inputs.skip_tests }}
+          RESTART_WORKER: ${{ inputs.restart_worker }}
+          DISCUSS_REF_INPUT: ${{ inputs.discuss_ref }}
+        run: |
+          case "$AUTO_PAUSED" in
+            [Tt][Rr][Uu][Ee]) echo "TRI_AGENT_AUTO_PAUSED=true，自动部署已停止" >&2; exit 1 ;;
+          esac
+          [[ "$AUTO_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$AUTO_MERGE_SHA" = "$GITHUB_SHA" ] \
+            || { echo "main 已变化或合并 SHA 无效，请按手动流程核对并部署" >&2; exit 1; }
+          [ "$SKIP_TESTS" != "true" ] && [ "$RESTART_WORKER" != "true" ] && [ -z "$DISCUSS_REF_INPUT" ] \
+            || { echo "自动部署禁止跳过测试、强制重启或覆盖讨论组锁定版本" >&2; exit 1; }
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: ${{ inputs.auto_merge_sha != '' && '0' || '1' }}
           persist-credentials: false
 
       - name: 确定讨论组项目版本
@@ -115,11 +137,13 @@ jobs:
 
       - name: 部署
         env:
+          AUTO_MERGE_SHA: ${{ inputs.auto_merge_sha }}
           SKIP_TESTS: ${{ inputs.skip_tests }}
           SKIP_AGENTS: ${{ inputs.skip_agents }}
           RESTART_WORKER: ${{ inputs.restart_worker }}
         run: |
           args=(--yes)
+          [ -n "$AUTO_MERGE_SHA" ] && args+=(--auto-merge-sha "$AUTO_MERGE_SHA")
           [ "$SKIP_TESTS" = "true" ] && args+=(--skip-tests)
           [ "$SKIP_AGENTS" = "true" ] && args+=(--skip-agents)
           [ "$RESTART_WORKER" = "true" ] && args+=(--restart-worker)
