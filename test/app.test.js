@@ -42,6 +42,33 @@ const adminPost = (url, form, extra = {}) => app.inject({
   payload: new URLSearchParams({ _csrf: csrf, ...form }).toString(),
 });
 
+// 报告域页面统一断言：分别提取桌面顶栏、窄屏折叠菜单与报告二级标签，避免跨 </nav> 假绿
+function assertReportNavShell(body, label, { activeHref, draftTotal = 0 } = {}) {
+  const topNav = body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '';
+  const mobileNav = body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
+  const tabs = body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
+  assert.ok(topNav, `${label} 缺少桌面顶栏`);
+  assert.ok(mobileNav, `${label} 缺少窄屏菜单`);
+  assert.ok(tabs, `${label} 缺少报告二级菜单`);
+  assert.match(topNav, /href="\/admin" aria-current="page">报告/, `${label} 桌面顶栏高亮报告`);
+  assert.match(mobileNav, /href="\/admin" aria-current="page">报告/, `${label} 窄屏菜单高亮报告`);
+  assert.match(mobileNav, /<summary>后台菜单 <strong>报告<\/strong><\/summary>/, `${label} 窄屏摘要为报告`);
+  if (draftTotal) {
+    const badge = new RegExp(`href="/admin" aria-current="page">报告<span class="badge warn"[^>]*>${draftTotal}`);
+    assert.match(topNav, badge, `${label} 桌面顶栏报告角标`);
+    assert.match(mobileNav, badge, `${label} 窄屏菜单报告角标`);
+    assert.match(tabs, new RegExp(`href="/admin/drafts"\\s*>待审核<span class="badge warn">${draftTotal}`), `${label} 二级待审核角标`);
+  } else {
+    assert.doesNotMatch(topNav, /href="\/admin" aria-current="page">报告<span class="badge/, `${label} 无待审稿时桌面顶栏不显示角标`);
+    assert.doesNotMatch(mobileNav, /href="\/admin" aria-current="page">报告<span class="badge/, `${label} 无待审稿时窄屏菜单不显示角标`);
+    assert.doesNotMatch(tabs, /href="\/admin\/drafts"\s*>待审核<span class="badge/, `${label} 无待审稿时二级标签不显示角标`);
+  }
+  if (activeHref) {
+    assert.ok(tabs.includes(`href="${activeHref}" aria-current="page"`), `${label} 高亮二级 ${activeHref}`);
+  }
+  return { topNav, mobileNav, tabs };
+}
+
 before(async () => {
   db = openDb(':memory:');
   app = buildApp({ config, db });
@@ -204,9 +231,8 @@ test('恢复旧版本生成新版本，差异对比可用', async () => {
   const diff = await adminGet(`/admin/reports/${r.id}/diff?from=2&to=4`);
   assert.equal(diff.statusCode, 200);
   assert.ok(diff.body.includes('行新增'));
-  assert.match(diff.body, /<nav class="admin-nav"[\s\S]*href="\/admin" aria-current="page">报告/);
-  const diffTabs = diff.body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
-  assert.match(diffTabs, /href="\/admin" aria-current="page">报告列表<\/a>/);
+  const draftTotal = db.get('SELECT COUNT(*) AS n FROM drafts').n;
+  assertReportNavShell(diff.body, '版本对比页', { activeHref: '/admin', draftTotal });
   // 缺参或无效版本仍保持 404 契约
   for (const url of [
     `/admin/reports/${r.id}/diff`,
@@ -711,6 +737,12 @@ test('后台报告导航合并与列表分页切换（保留筛选、搜索词�
   const detailTabs = detailRes.body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
   assert.match(detailTabs, /href="\/admin" aria-current="page">报告列表<\/a>/);
   assert.match(detailTabs, new RegExp(`href="/admin/drafts"\\s*>待审核<span class="badge warn">${draftTotal}`));
+
+  // 6. 版本对比路由在有待审稿时仍向视图透传 draftCount：桌面、窄屏与二级标签三个角标一致
+  const testReport = db.get("SELECT id FROM reports WHERE slug = '测试报告'");
+  const diffWithDraft = await adminGet(`/admin/reports/${testReport.id}/diff?from=2&to=4`);
+  assert.equal(diffWithDraft.statusCode, 200);
+  assertReportNavShell(diffWithDraft.body, '有待审稿的版本对比页', { activeHref: '/admin', draftTotal });
 });
 
 // 独立内存实例：用于扫描/规则变化的复查回归，避免共享夹具与执行顺序影响
@@ -747,23 +779,7 @@ test('报告相关子页面直接访问均高亮对应菜单，设置与发布�
   assert.equal(createdGroup.statusCode, 303);
   const groupId = createdGroup.headers.location.split('/').pop();
   const draftTotal = db.get('SELECT COUNT(*) AS n FROM drafts').n;
-  const assertReportNav = (body, label) => {
-    const topNav = body.match(/<nav class="admin-nav"[\s\S]*?<\/nav>/)?.[0] || '';
-    const mobileNav = body.match(/<details class="admin-menu">[\s\S]*?<\/details>/)?.[0] || '';
-    const tabs = body.match(/<nav class="briefing-admin-tabs" aria-label="报告管理">[\s\S]*?<\/nav>/)?.[0] || '';
-    assert.match(topNav, /href="\/admin" aria-current="page">报告/, `${label} 桌面高亮报告`);
-    assert.match(mobileNav, /href="\/admin" aria-current="page">报告/, `${label} 窄屏高亮报告`);
-    assert.match(mobileNav, /<summary>后台菜单 <strong>报告<\/strong><\/summary>/, `${label} 窄屏摘要为报告`);
-    if (draftTotal) {
-      const badge = new RegExp(`href="/admin" aria-current="page">报告<span class="badge warn"[^>]*>${draftTotal}`);
-      assert.match(topNav, badge, `${label} 桌面报告角标`);
-      assert.match(mobileNav, badge, `${label} 窄屏报告角标`);
-      assert.match(tabs, new RegExp(`href="/admin/drafts"\\s*>待审核<span class="badge warn">${draftTotal}`), `${label} 二级待审核角标`);
-    } else {
-      assert.doesNotMatch(topNav, /href="\/admin" aria-current="page">报告<span class="badge/);
-      assert.doesNotMatch(tabs, /href="\/admin\/drafts"\s*>待审核<span class="badge/);
-    }
-  };
+  const assertReportNav = (body, label) => assertReportNavShell(body, label, { draftTotal });
 
   const pages = [
     ['/admin/groups', '/admin/groups'],

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { html } from '../src/lib/html.js';
 import { config } from '../src/config.js';
 import { headlineHtml, homePage, reportPage, aboutPage } from '../src/views/public.js';
@@ -584,14 +585,14 @@ test('报告子页面统一展示报告二级菜单并正确高亮，全量脱�
   }));
   assertReportShell(review, '/admin');
 
-  const rescan = String(rescanPage({
-    results: [
-      { id: 1, title: '正文命中', status: 'published', summary: { byAction: { mask: 2, block: 0, warn: 0 } }, metaHits: 0, hits: [] },
-      { id: 2, title: '元数据命中', status: 'published', summary: { byAction: { mask: 0, block: 0, warn: 0 } }, metaHits: 1, hits: [] },
-      { id: 3, title: '仅提示', status: 'published', summary: { byAction: { mask: 0, block: 0, warn: 1 } }, metaHits: 0, hits: [] },
-    ],
-    csrf: 'c', draftCount: 5,
-  }));
+  const rescanResults = [
+    { id: 1, title: '正文自动脱敏', status: 'published', summary: { byAction: { mask: 2, block: 0, warn: 0 } }, metaHits: 0, hits: [] },
+    { id: 2, title: '正文人工确认', status: 'published', summary: { byAction: { mask: 0, block: 1, warn: 0 } }, metaHits: 0, hits: [] },
+    { id: 3, title: '仅元数据命中', status: 'published', summary: { byAction: { mask: 0, block: 0, warn: 0 } }, metaHits: 1, hits: [] },
+    { id: 4, title: '仅提示无元数据', status: 'published', summary: { byAction: { mask: 0, block: 0, warn: 1 } }, metaHits: 0, hits: [] },
+    { id: 5, title: '仅提示且元数据命中', status: 'published', summary: { byAction: { mask: 0, block: 0, warn: 1 } }, metaHits: 1, hits: [] },
+  ];
+  const rescan = String(rescanPage({ results: rescanResults, csrf: 'c', draftCount: 5 }));
   assertReportShell(rescan, '/admin/rescan');
   assert.match(rescan, /<title>全量脱敏复查 \| 后台/);
   assert.match(rescan, /<h1>全量脱敏复查<\/h1>/);
@@ -600,9 +601,38 @@ test('报告子页面统一展示报告二级菜单并正确高亮，全量脱�
   assert.match(rescan, /提交时按最新规则重扫当前版本/);
   assert.match(rescan, /正文有待脱敏命中时生成新版本/);
   assert.match(rescan, /以提交后提示为准/);
-  assert.match(rescan, /class="btn primary rescan-confirm" data-confirm="确认重扫并脱敏（正文有待脱敏命中时生成新版本）">重新扫描并脱敏<\/button>/);
-  assert.equal((rescan.match(/重新扫描并脱敏<\/button>/g) || []).length, 2);
-  assert.match(rescan, /本次列表仅检出提示项/);
+
+  // 按报告 ID 定位卡片，逐个核对按钮归属与确认文案，避免全页计数掩盖错位
+  const rescanCards = [...rescan.matchAll(/<section class="panel">[\s\S]*?<\/section>/g)].map((m) => m[0]);
+  assert.equal(rescanCards.length, rescanResults.length, '每篇命中报告各一张复查卡片');
+  const cardFor = (id) => rescanCards.find((card) => card.includes(`href="/admin/reports/${id}"`)) || '';
+  const assertSubmitCard = (id) => {
+    const card = cardFor(id);
+    assert.ok(card, `报告 ${id} 的复查卡片存在`);
+    assert.match(card, new RegExp(`<form method="post" action="/admin/rescan/${id}/apply"`), `报告 ${id} 的提交表单指向自身`);
+    assert.match(card, /class="btn primary rescan-confirm" data-confirm="确认重扫并脱敏（正文有待脱敏命中时生成新版本）">重新扫描并脱敏<\/button>/, `报告 ${id} 使用条件式确认文案`);
+    assert.doesNotMatch(card, /脱敏并生成新版本|确认生成新版本|确认脱敏（不生成新版本）/, `报告 ${id} 不承诺提交结果`);
+    return card;
+  };
+
+  const maskCard = assertSubmitCard(1);
+  assert.match(maskCard, /自动脱敏 2/);
+  assert.doesNotMatch(maskCard, /人工确认|标题\/摘要\/标签/);
+  const blockCard = assertSubmitCard(2);
+  assert.match(blockCard, /人工确认 1/);
+  assert.doesNotMatch(blockCard, /自动脱敏|标题\/摘要\/标签/);
+  const metaCard = assertSubmitCard(3);
+  assert.match(metaCard, /标题\/摘要\/标签 1/);
+  assert.doesNotMatch(metaCard, /自动脱敏|人工确认|仅提示/);
+  const warnWithMetaCard = assertSubmitCard(5);
+  assert.match(warnWithMetaCard, /仅提示 1[\s\S]*标题\/摘要\/标签 1/);
+  assert.equal((rescan.match(/重新扫描并脱敏<\/button>/g) || []).length, 4, '仅提示且无元数据命中的卡片不渲染提交按钮');
+
+  const warnOnlyCard = cardFor(4);
+  assert.ok(warnOnlyCard, '仅提示且无元数据命中的卡片存在');
+  assert.match(warnOnlyCard, /仅提示 1/);
+  assert.match(warnOnlyCard, /本次列表仅检出提示项/);
+  assert.doesNotMatch(warnOnlyCard, /<form|重新扫描并脱敏<\/button>/, '仅提示且无元数据命中的卡片不提供提交按钮');
   assert.doesNotMatch(rescan, /脱敏并生成新版本|确认生成新版本|只有提示项，无需处理/);
 
   const empty = String(rescanPage({ results: [], csrf: 'c', draftCount: 5 }));
@@ -674,4 +704,55 @@ test('后台导航样式保留 720px 折叠、二级标签换行与复查确认�
   assert.match(script, /if \(btn\.dataset\.armed === '1'\) return;/);
   assert.match(script, /btn\.classList\.add\('armed'\)/);
   assert.match(script, /btn\.textContent = btn\.getAttribute\('data-confirm'\)/);
+});
+
+test('复查条件式确认按钮：首次点击进入确认态，第二次点击放行，超时复原', () => {
+  const script = readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8');
+  const listeners = {};
+  const timers = [];
+  const classes = new Set();
+  const confirmText = '确认重扫并脱敏（正文有待脱敏命中时生成新版本）';
+  const button = {
+    dataset: {},
+    attrs: { 'data-confirm': confirmText },
+    textContent: '重新扫描并脱敏',
+    classList: {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+    },
+    getAttribute(name) { return this.attrs[name] || null; },
+  };
+  const document = {
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
+    createElement: () => ({ appendChild() {}, setAttribute() {}, style: {} }),
+  };
+  runInNewContext(script, { document, setTimeout: (fn) => { timers.push(fn); return 0; }, console });
+
+  const click = () => {
+    const event = {
+      target: { closest: () => button },
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+    };
+    for (const fn of listeners.click || []) fn(event);
+    return event;
+  };
+
+  const first = click();
+  assert.equal(first.defaultPrevented, true, '首次点击只进入确认态，不提交表单');
+  assert.equal(button.dataset.armed, '1');
+  assert.ok(classes.has('armed'), '确认态启用窄屏折行样式');
+  assert.equal(button.textContent, confirmText, '确认态显示条件式完整文案');
+
+  const second = click();
+  assert.equal(second.defaultPrevented, false, '第二次点击不再拦截，交由表单提交');
+  assert.equal(button.dataset.armed, '1');
+  assert.equal(timers.length, 1, '重复点击不重复启动复原计时器');
+
+  timers[0]();
+  assert.equal(button.dataset.armed, '');
+  assert.ok(!classes.has('armed'));
+  assert.equal(button.textContent, '重新扫描并脱敏', '超时后恢复原始按钮文案');
 });
