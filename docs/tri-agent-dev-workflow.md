@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.45.4 · 更新日期 2026-11-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.46.0 · 更新日期 2026-11-30 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-11-30；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -11,9 +11,9 @@
 
 | 环节 | 自动执行 | 维护者操作 |
 |---|---|---|
-| 需求 | 提供统一 Issue 模板（背景、范围、验收条件） | 确认需求清晰后触发方案 |
+| 需求 | 提供统一 Issue 模板（背景、范围、验收条件） | 按改动范围选择标准或轻量通道 |
 | 方案 | 默认 Antigravity 起草方案并开 Design PR，由 Codex 与 OpenCode 双审。最多自动修订 2 次 | 核对双审结果，人工合并 Design PR |
-| 开发 | 默认 OpenCode Go 依据已合并方案写代码与测试并开 Code PR，由 Codex 与 Antigravity 双审。最多自动修订 2 次 | 确认进入开发，超限时介入 |
+| 开发 | 默认 OpenCode Go 依据已合并方案或轻量 Issue 写代码与测试并开 Code PR，由 Codex 与 Antigravity 双审。最多自动修订 2 次 | 确认进入开发，超限时介入 |
 | 验收 | GitHub-hosted CI 跑单测、敏感扫描、合并前自检、方案文档专项检查、跨仓兼容测试 | 在合并框确认当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为绿色后人工合并 |
 | 上线 | 现有 ARM64 部署 + 独立 `/healthz` / 执行器健康核验 + 合并提交包含性核对 + 精准关单 | 确认无在途议题、开启维护、核对备份，手动触发部署 |
 
@@ -27,6 +27,9 @@ gh workflow run tri-agent-dev.yml --ref main -f action=draft_design -f issue_num
 
 # 2. 开发阶段（方案 PR 已合并后）
 gh workflow run tri-agent-dev.yml --ref main -f action=implement_code -f issue_number=88
+
+# 2b. 轻量通道（需求、改动范围和验收条件已在 Issue 写清）
+gh workflow run tri-agent-dev.yml --ref main -f action=implement_code -f issue_number=89 -f skip_design=true
 
 # 3. 同 SHA 补审 / 失败补跑（只补缺席或失败方）
 gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=456
@@ -42,6 +45,12 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 ```
 
 方案 PR 与代码 PR 正文一律使用 `Relates to #N` 普通引用，**禁止** `Closes` / `Fixes`，避免合入 `main` 时提前关单。
+
+### 1.1 轻量通道适用范围
+
+低风险小缺陷、页面样式和文档修正可跳过 Design PR。Issue 正文须写清范围与验收条件，作为开发和审核的唯一需求基线。默认仍走标准通道，`skip_design` 仅对 `implement_code` 生效。
+
+轻量通道使用 `fix/issue-<N>-<slug>`，同样需要当前 SHA 的 CI 和两家独立审批，自动修订上限仍为 2 次。`.github/tri-agent.json` 的 `require_design_paths` 定义禁入路径。可信发布从 `main` 读取规则，并检查已有分支改动和当前补丁，包括续做及自动修订。执行器、部署、数据库迁移等高风险改动请先走标准 Design PR。自动化原本禁止修改的控制面和敏感文件仍由维护者处理。
 
 ## 2. Runner 与权限隔离
 
@@ -90,9 +99,9 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 -->
 ```
 
-- 标记绑定 `pr_number`、`issue_number`、`phase`、`builder`、分支与方案路径；
+- 标记绑定 `pr_number`、`issue_number`、`phase`、`builder`、分支与方案路径。轻量通道按 `fix/issue-<N>` 分支识别，使用同一 Schema，且 `plan_path` 必须为 `null`；
 - 门禁判定顺序：**先判纳管身份，再查审核产物**；
-- 标记损坏、缺失但分支命中 `design/issue-<N>` / `feat/issue-<N>`、或 GitHub API 暂不可用时，一律 **Fail-Closed**；
+- 标记损坏、缺失但分支命中 `design/issue-<N>` / `feat/issue-<N>` / `fix/issue-<N>`、或 GitHub API 暂不可用时，一律 **Fail-Closed**；
 - 只有明确确认既无标记、也不命中流水线分支规约的普通人工 PR，才豁免双审并写入 `success`。
 
 ## 4. 审核回执与双审门禁
@@ -127,12 +136,13 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 - 每次都以当前 SHA 的两家有效回执判定。任一家缺席或失败就暂停，现有有效批准可由 `review_pr` 补审复用。
 - 收齐后仍有阻塞且额度未用尽，原 Builder 定向修订。设计 PR 与代码 PR 各有 **2 次**，从创建 PR 时的初始 SHA 之后开始统计成功推送的修订提交。复用旧分支新开 PR 从 0 开始。同一 PR 关闭后重开沿用原次数。空补丁、推送失败、仅补审和归档重跑均不计数。
+- 代码复审读取上轮有效回执的阻塞意见作为核对线索，仍独立审核新 SHA。阻塞意见需说明触发路径、实际后果和最小修正方式。
 - 可信发布 Job 对新 SHA 触发 CI 和双审。两家给出有效批准无阻塞且该 SHA 的 `ci`、`tri-agent-gate` 均通过后，由维护者人工合并。
 - `review_pr` 带 `full_review=true` 时，`prepare` 仅按 `(run_id, run_attempt)` 预校验轮次单调递增，并携带受理截止时间戳（`deadline_ms`）与确认截止时间戳（`confirm_deadline_ms`）派发 `tri-agent-gate.yml`（`mode=pending`）；全量复审轮次推进、`pending` 两段式占位/确认、纳管元数据同步（`mode=sync-marker`）与最终裁决全部收敛于 `tri-agent-gate.yml` 的 PR 级严格串行入口（`cancel-in-progress: false`）；`begin-full-review` 拒绝超时后的迟到占位并按数值比较 `(run_id, run_attempt)` 拒绝旧轮次重跑回退，先写临时占位 `全量复审占位 #<run_id>.<run_attempt>` 并确认其成为目标 SHA 最新生效状态后，再次复核截止时间（若跨过截止时间则保持原轮次、以有界重试补记 `failure` 并如实反馈是否关闭后返回未受理）才推进 PR 纳管标记（写失败则保持本次申请未受理）；`PATCH` 返回后重新核验 PR/SHA/轮次仍一致并发布显式受理确认状态 `全量复审已受理 #<run_id>.<run_attempt>`；随后以该状态在 GitHub 的 `created_at` 可见时间（对齐整秒、严格早于截止）判断是否生效；确认优先使用 POST 201 返回记录，回读 503 时不以 failure 撤销已成功写入的确认；`prepare` 查询 503 时在确认窗口内有界重试，主窗口末次查询失败（即使此前未读到占位）也会在剩余确认窗口内继续有界重试。若确认在截止后才可见（即使 HTTP 响应在截止前发起），则保留已单调递增的新轮次（绝不回退），在串行入口内以有界重试补写可重试 `failure` 并如实返回收口结果（持续失败时明确提示占位可能残留及重试指引）；`publish` 发现已有纳管标记元数据无变化时跳过正文更新，确需更新时也通过 `mode=sync-marker` 读取最新正文并保留现有复审轮次；`prepare` 仅在确认状态 `created_at < confirm_deadline_ms`（以可见时间为准，而非查询/HTTP 响应时间）且 PR 纳管标记轮次、`tri-agent-gate` 最新生效状态为 `全量复审已受理 #<run_id>.<run_attempt>` 后，才删除历史权威回执并启动两家重审；任一家缺失/失败都保持阻塞，旧批准不会被复用。
 
 中断后的恢复入口取决于修订提交是否已推送。
 
-1. **PR 创建前失败**：恢复后按同一 `issue_number` 重跑 `draft_design` 或 `implement_code`，复用已有分支。
+1. **PR 创建前失败**：恢复后按同一 `issue_number` 重跑 `draft_design` 或 `implement_code`，复用已有分支。轻量通道重跑开发时仍需传 `skip_design=true`，复审时从 PR 分支识别。
 2. **自动修订推送前失败**：恢复后可重跑原入口。当前 SHA 仍须具备两家有效回执、至少一条阻塞意见和剩余修订次数。任一家回执缺失时，先运行 `review_pr`。
 3. **修订已推送，复审缺失或未完成**：对原 PR 运行 `review_pr`，补齐当前 SHA 的回执。CI 接力中断时，对该 SHA 重新触发 CI。
 4. **双审已通过，CI 失败**：偶发执行异常只需重跑同一 SHA 的 CI。需要改代码时，由维护者在原 PR 分支修正并推送新提交，再运行 `review_pr`，核对新 SHA 的两项检查。
@@ -246,7 +256,8 @@ node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 3. 负例：纳管 PR 回执缺失仍阻塞；新提交使旧批准失效；PR 创建前额度耗尽可续做；PR 创建后单家退出码 11 不提前修订；缺一即停；部署失败不关单；外部 `/healthz` 或执行器健康未确认不关单；误填无关 Issue 不关单；
 4. 跨仓与方案文档：涉及 `discuss/` 的改动实际检出锁定提交并跑兼容测试；Design PR 的 `docs/plans/*.md` 头部与占位符检查生效；
 5. 订阅与权限：三家仅使用官方订阅凭据、按量回退被阻断、Extra Usage 与 AI Credits 自动扣减已关闭；模型 Job 的 `contents: read` 与 `persist-credentials: false` 生效；并在目标 Runner 上用无敏感数据的工作副本验证 OpenCode Builder 副本内可编辑且工作副本外临时目录写入被拒绝；
-6. 全部通过后，再在正式仓库 `main` 启用 `ci` 与 `tri-agent-gate` 必需检查。
+6. 以无方案的小需求跑通轻量 Code PR，核对同一 SHA 的 CI 与双审；补一例红线改动，确认在推送前被拒绝。
+7. 全部通过后，再在正式仓库 `main` 启用 `ci` 与 `tri-agent-gate` 必需检查。
 
 ## 11. 故障排查
 
