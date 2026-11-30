@@ -205,3 +205,31 @@ test('run-agent.sh：opencode reviewer 禁止编辑与外部目录且仅保留�
     rmSync(fixture.dir, { recursive: true, force: true });
   }
 });
+
+test('run-agent.sh：antigravity reviewer 注入只读命令白名单，builder 不注入', () => {
+  const body = 'printf "%s\\n" "$@" > "${PWD}/captured-args.txt"\nprintf "ready\\n"';
+  for (const role of ['reviewer', 'builder']) {
+    const fixture = setupAgent(body);
+    try {
+      const result = run(fixture, {}, { role });
+      assert.equal(result.status, 0, result.stderr);
+      const args = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8').trim().split('\n');
+      if (role === 'builder') {
+        assert.equal(args.includes('--settings'), false, 'Builder 不应获得命令白名单');
+        continue;
+      }
+      const index = args.indexOf('--settings');
+      assert.ok(index >= 0, 'Reviewer 必须注入 --settings');
+      const settings = JSON.parse(args[index + 1]);
+      assert.deepEqual(settings.permissions.allow, [
+        'command(git diff)', 'command(git status)', 'command(git log)',
+        'command(git show)', 'command(git rev-parse)', 'command(rg)',
+      ]);
+      assert.equal(args[args.indexOf('--mode') + 1], 'plan');
+      assert.ok(args.includes('--sandbox'));
+      assert.equal(args.includes('--dangerously-skip-permissions'), false);
+    } finally {
+      rmSync(fixture.dir, { recursive: true, force: true });
+    }
+  }
+});
