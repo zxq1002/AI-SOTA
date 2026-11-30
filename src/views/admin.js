@@ -77,6 +77,48 @@ function reportPageNumbers(current, total) {
   return items;
 }
 
+// 操作记录分页：默认每页 50 条，HTTP 层严格白名单 20/50/100/200
+export const ADMIN_AUDIT_PAGE_SIZES = [20, 50, 100, 200];
+export const ADMIN_AUDIT_DEFAULT_PAGE_SIZE = 50;
+const ADMIN_AUDIT_PAGE_SIZE_STRINGS = new Set(ADMIN_AUDIT_PAGE_SIZES.map(String));
+
+export function normalizeAdminAuditPageSize(v) {
+  if (typeof v === 'number') {
+    return Number.isInteger(v) && ADMIN_AUDIT_PAGE_SIZES.includes(v) ? v : ADMIN_AUDIT_DEFAULT_PAGE_SIZE;
+  }
+  if (typeof v === 'string') {
+    if (v.length > 32) return ADMIN_AUDIT_DEFAULT_PAGE_SIZE;
+    const trimmed = v.trim();
+    return ADMIN_AUDIT_PAGE_SIZE_STRINGS.has(trimmed) ? Number(trimmed) : ADMIN_AUDIT_DEFAULT_PAGE_SIZE;
+  }
+  return ADMIN_AUDIT_DEFAULT_PAGE_SIZE;
+}
+
+// 页码只接受严格十进制正整数，第 1 页省略 page，避免 '0x10' / '1e2' 等宽松值进入 URL
+function auditPageParam(page) {
+  if (typeof page === 'number') {
+    return Number.isSafeInteger(page) && page > 1 ? page : null;
+  }
+  if (typeof page === 'string') {
+    if (page.length > 32) return null;
+    const trimmed = page.trim();
+    if (!/^[1-9]\d{0,14}$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return n > 1 ? n : null;
+  }
+  return null;
+}
+
+export function adminAuditUrl({ page, pageSize } = {}) {
+  const p = new URLSearchParams();
+  const size = normalizeAdminAuditPageSize(pageSize);
+  if (size !== ADMIN_AUDIT_DEFAULT_PAGE_SIZE) p.set('pageSize', String(size));
+  const n = auditPageParam(page);
+  if (n) p.set('page', String(n));
+  const qs = p.toString();
+  return qs ? `/admin/audit?${qs}` : '/admin/audit';
+}
+
 const REPORT_TABS = [
   ['list', '/admin', '报告列表'],
   ['drafts', '/admin/drafts', '待审核'],
@@ -912,12 +954,58 @@ const AUDIT_LABEL = {
   'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'password.change.fail': '修改密码失败', 'backup.create': '手动备份',
 };
 
-export function auditPage({ rows, ...rest }) {
+const AUDIT_DETAIL_INLINE_MAX = 300;
+
+// 详情为空或较短时内联展示；超长或含换行时保留首行预览并提供展开全文，不截断隐藏审计信息
+function auditDetail(detail) {
+  const text = String(detail ?? '');
+  if (!text) return '';
+  if (text.length <= AUDIT_DETAIL_INLINE_MAX && !text.includes('\n')) {
+    return html`<span class="sub audit-detail-text">${text}</span>`;
+  }
+  const firstLine = text.split('\n')[0].trim();
+  const preview = firstLine.length > AUDIT_DETAIL_INLINE_MAX
+    ? `${firstLine.slice(0, AUDIT_DETAIL_INLINE_MAX)}…`
+    : firstLine;
+  return html`${preview ? html`<span class="sub audit-detail-text">${preview}</span>` : ''}<details class="evt-fold"><summary>展开全文（${text.length} 字）</summary><div class="evt-msg">${text}</div></details>`;
+}
+
+function auditPager(list) {
+  const pageNumbers = reportPageNumbers(list.page, list.pages);
+  return html`<div class="admin-pager">
+    <div class="page-size" role="group" aria-labelledby="audit-page-size-label">
+      <span id="audit-page-size-label">每页</span>
+      ${ADMIN_AUDIT_PAGE_SIZES.map((n) => html`<a href="${adminAuditUrl({ pageSize: n })}" ${n === list.pageSize ? raw('aria-current="true"') : ''} aria-label="每页 ${n} 条">${n}</a>`)}
+    </div>
+    <span class="pager-meta">第 ${list.page} / ${list.pages} 页，共 ${list.total} 条</span>
+    ${list.pages > 1 ? html`<nav class="pager-nav" aria-label="操作记录分页">
+      ${list.page > 1 ? html`<a class="pager-btn" href="${adminAuditUrl({ page: list.page - 1, pageSize: list.pageSize })}">上一页</a>` : ''}
+      ${pageNumbers.map((p) => p === '…'
+        ? html`<span class="pager-gap" aria-hidden="true">…</span>`
+        : html`<a class="pager-num" href="${adminAuditUrl({ page: p, pageSize: list.pageSize })}" ${p === list.page ? raw('aria-current="page"') : ''} aria-label="第 ${p} 页">${p}</a>`)}
+      ${list.page < list.pages ? html`<a class="pager-btn" href="${adminAuditUrl({ page: list.page + 1, pageSize: list.pageSize })}">下一页</a>` : ''}
+    </nav>` : ''}
+  </div>`;
+}
+
+export function auditPage({ list, rows, ...rest }) {
+  const data = list || {
+    rows: Array.isArray(rows) ? rows : [],
+    total: Array.isArray(rows) ? rows.length : 0,
+    page: 1,
+    pageSize: ADMIN_AUDIT_DEFAULT_PAGE_SIZE,
+    pages: 1,
+  };
+  const empty = !data.total || !data.rows.length;
   const body = html`
-  <div class="page-head"><div><h1>操作记录</h1><p>最近 300 条后台和发布接口操作。</p></div></div>
-  <div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>操作人</th><th>操作</th><th>对象</th><th>详情</th></tr></thead><tbody>
-    ${rows.map((r) => html`<tr><td class="nowrap">${dateTime(r.at)}</td><td class="nowrap">${r.actor}</td><td class="nowrap">${AUDIT_LABEL[r.action] || r.action}</td><td>${r.target}</td><td><span class="sub" style="margin:0">${r.detail}</span></td></tr>`)}
-  </tbody></table></div>`;
+  <div class="page-head"><div><h1>操作记录</h1><p>后台和发布接口操作审计记录。</p></div></div>
+  ${empty ? html`<div class="panel empty"><strong>暂无操作记录</strong>后台登录、报告变更与规则调整等操作会自动记录在这里。</div>` : html`
+  <div class="tbl-wrap"><table class="tbl tbl-audit">
+    <colgroup><col class="col-time"><col class="col-actor"><col class="col-action"><col class="col-target"><col class="col-detail"></colgroup>
+    <thead><tr><th>时间</th><th>操作人</th><th>操作</th><th>对象</th><th>详情</th></tr></thead><tbody>
+    ${data.rows.map((r) => html`<tr><td class="audit-time">${dateTime(r.at)}</td><td class="audit-actor">${r.actor}</td><td class="audit-action">${AUDIT_LABEL[r.action] || r.action}</td><td class="audit-target">${r.target}</td><td class="audit-detail">${auditDetail(r.detail)}</td></tr>`)}
+  </tbody></table></div>
+  ${auditPager(data)}`}`;
   return adminLayout({ title: '操作记录', body, nav: 'audit', ...rest });
 }
 
