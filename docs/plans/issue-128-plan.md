@@ -25,14 +25,16 @@ Relates to #128
 
 1. **桌面端列宽可控且可读**：
    - 在 `>= 1280px` 视口下（`.wrap` 内表格容器净宽 1134px），用「40 字符操作人 + 60 字符对象 + 100 字符详情 JSON」5 行样例渲染：「详情」列宽度 `>= 400px`（设计目标 478px），页面与 `.tbl-wrap` 均无横向滚动，不出现逐字换行。
-   - 在 `1024px` 视口下（`.wrap` 内表格容器净宽 958px），同一组样例的「详情」列宽度 `>= 280px`（设计目标 302px），页面主体不溢出，721–935px 区间仅 `.tbl-wrap` 内部横向滚动。
+   - 在 `1024px` 视口下（`.wrap` 内表格容器净宽 958px），同一组样例的「详情」列宽度 `>= 280px`（设计目标 302px），页面主体不溢出，721–1001px 区间仅 `.tbl-wrap` 内部横向滚动。
    - 长「操作人」「对象」在各自列宽内完整换行展示，不撑变形表格、不以 `text-overflow: ellipsis` 或 `overflow: hidden` 截断审计内容。
 2. **移动端零回归**：`<= 720px` 仍走现有手机卡片布局，`public/js/admin.js` 注入的 `data-label` 正常显示「时间」「操作人」「操作」「对象」「详情」，无横向溢出。
 3. **服务端分页完整可用**：
-   - 默认第 1 页、每页 50 条；支持 `page` 与 `pageSize`（白名单 `20 / 50 / 100 / 200`），越界/非法/数组参数安全回退默认值或钳制到有效页，绝不返回 500、绝不无上限查询。
-   - 使用 `COUNT(*)` + `LIMIT / OFFSET` 按 `id DESC` 只查询当前页；总数、页码、上一页/下一页与页码导航准确（仅 1 页时不渲染无效翻页控件，0 条时渲染空状态「暂无操作记录」且不渲染空表头）。
-   - 分页 URL 省略默认值（第 1 页省略 `page`，50 条省略 `pageSize`），切换 `pageSize` 后回到第 1 页，保留 `/admin/audit` 直达可用。
-4. **质量门禁全部通过**：新增 store、路由与视图/样式回归测试，`npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过。
+   - 默认第 1 页、每页 50 条；HTTP 层 `pageSize` 白名单为 `20 / 50 / 100 / 200`，越界/非法/数组/超长输入安全回退默认值 `50`，`page` 仅接受十进制正整数并钳制到 `[1, pages]`，绝不返回 500、绝不无上限查询。
+   - 在单次 SQLite 只读快照（`BEGIN DEFERRED`）内执行 `COUNT(*)`、总页数计算、页码钳制与 `ORDER BY id DESC LIMIT :limit OFFSET :offset` 查询；总数、页码、上一页/下一页与页码导航准确（仅 1 页时不渲染无效翻页控件，0 条时渲染空状态「暂无操作记录」且不渲染空表头）。
+   - 分页 URL 只保留非默认参数（第 1 页省略 `page`，50 条省略 `pageSize`），切换 `pageSize` 后回到第 1 页，保留 `/admin/audit` 直达可用。
+4. **性能与质量门禁全部通过**：
+   - 完成基于合成数据的 SQLite 查询计划与延迟实测，验证在预期保留量及更高数据量下满足延迟目标；
+   - 新增 db、store、路由与视图/样式回归测试，`npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过。
 
 ---
 
@@ -40,17 +42,18 @@ Relates to #128
 
 ### 2.1 本次范围
 
-- **数据查询层（`src/services/store.js`）**：改造 `listAudit` 支持基于 `COUNT(*)` 与 `ORDER BY id DESC LIMIT :limit OFFSET :offset` 的服务端分页，返回 `{ rows, total, page, pageSize, pages }`，并加固 `pageInteger` 排除非字符串/非数字输入（如数组）。
-- **路由层（`src/app.js`）**：更新 `GET /admin/audit` 读取并归一化 `req.query.page` 与 `req.query.pageSize`（白名单 `20/50/100/200`，默认 `50`），透传分页结果至视图。
-- **视图与分页器（`src/views/admin.js`）**：
-  - 为操作记录表增加专用类 `.tbl-audit` 与 `<colgroup>`，去除长内容列 `.nowrap` 与 `word-break: break-all`，超长详情（> 300 字符或含换行）支持复用 `.evt-fold` 折叠展开。
-  - 新增 `ADMIN_AUDIT_PAGE_SIZES`、`normalizeAdminAuditPageSize`、`adminAuditUrl`，抽取公共 `adminPager` 与报告列表共用分页条 UI；总数为 0 时渲染空状态。
-  - 更新页头描述文案（移除「最近 300 条」，体现保留天数 `config.auditRetentionDays`）。
+- **数据库只读快照辅助（`src/db.js`）**：在 `wrap(db)` 中新增不预先争抢写锁的只读事务方法 `readTx(fn)`（使用 `BEGIN DEFERRED`）。
+- **审计分页查询（`src/services/store.js`）**：新增审计专用的十进制正整数校验函数 `parseAuditPositiveInt(value, fallback)`，并改造 `listAudit(opts = {})` 在 `db.readTx` 单次只读快照内完成 `COUNT(*)`、页码钳制与 `ORDER BY id DESC LIMIT :limit OFFSET :offset`，返回 `{ rows, total, page, pageSize, pages }`。
+- **路由层（`src/app.js`）**：更新 `GET /admin/audit` 读取并归一化 `req.query.page` 与 `req.query.pageSize`（白名单 `20/50/100/200`，默认 `50`），并将运行实例的实际 `retentionDays: config.auditRetentionDays` 显式传入视图。
+- **审计视图与分页（`src/views/admin.js`）**：
+  - 新增并导出 `ADMIN_AUDIT_PAGE_SIZES`、`ADMIN_AUDIT_DEFAULT_PAGE_SIZE`、`normalizeAdminAuditPageSize`、`adminAuditUrl`，仅用于操作记录页；复用既有紧凑页码算法 `reportPageNumbers` 与现有 `.admin-pager` 样式类名。
+  - 更新 `auditPage`：根据路由显式传入的 `retentionDays` 准确展示保留策略或停用清理文案；总数为 0 时渲染空状态（不渲染空表头）；表格使用专用类 `.tbl-audit` 与 `<colgroup>`，去除长内容列 `.nowrap` 与 `word-break: break-all`，超长详情（`> 300` 字符或含换行）复用 `.evt-fold` 折叠展开。
 - **样式层（`public/css/admin.css`）**：新增严格限定在 `.tbl-audit` 作用域内的桌面列宽、换行规则与 `<= 720px` 移动端重置规则。
 - **文档与测试同步（代码 PR 阶段）**：更新 `docs/usage.md` 中的操作记录描述、版本与更新日期，并更新 `package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md`（Patch 升位）及补齐 `test/` 回归测试。
 
 ### 2.2 非目标
 
+- **不修改报告列表与公开列表的既有逻辑**：不改动 `src/services/store.js` 中供 `listReports` / `listFolded` 使用的 `pageInteger`，不重构 `src/views/admin.js` 中的 `dashboardPage`、`normalizeAdminReportPageSize` 与 `adminReportsUrl`。
 - **不修改数据库 Schema 与索引**：不改动 `audit` 表结构、`idx_audit_at` 索引、写入点 `store.audit()` 及 `purgeAudit` 365 天保留策略，无数据库迁移。
 - **不改动登录与审计写入逻辑**：保留 `src/app.js` L754 登录失败用户名 40 字符截断等写入规则。
 - **不新增筛选、搜索或导出功能**：本期不添加按操作人/操作类型/时间筛选框，保持 `/admin/audit` 纯分页浏览。
@@ -65,108 +68,178 @@ Relates to #128
 
 | 模块 | 路径 | 当前状态与关联点 |
 |---|---|---|
-| 审计表定义 | `src/db.js` L96–104 | `audit(id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT, detail TEXT)`，索引 `idx_audit_at ON audit(at)`。`id` 为自增 rowid 主键。 |
-| 审计写入与清理 | `src/services/store.js` L362–377；`src/server.js` L40–41 | `audit(actor, action, target, detail)` 写入记录；`purgeAudit(days)` 每日按 `config.auditRetentionDays`（默认 365 天）清理过期行。`listAudit(limit = 200)` 当前只做 `ORDER BY id DESC LIMIT :limit`。 |
-| 分页整型辅助 | `src/services/store.js` L45–48 | `pageInteger(value, fallback)` 用于 `listReports` 和 `listFolded`。注意：`Number(['2']) === 2`，若未预先过滤数组类型，单元素数组不会被拒绝（虽然 Fastify 仅在重复参数时生成数组）。 |
-| 后台路由 | `src/app.js` L1209 | `admin.get('/admin/audit', ...)` 在受鉴权保护的 `admin` 插件内注册（L764–777），当前固定传 `store.listAudit(300)`。 |
-| 后台视图与报告分页基准 | `src/views/admin.js` L36–78、L261–326、L899–922 | 已实现 `ADMIN_REPORT_PAGE_SIZES`、`normalizeAdminReportPageSize`、`adminReportsUrl`、`reportPageNumbers` 及 `.admin-pager` 渲染；`auditPage` 位于 L915–922，其中 `AUDIT_LABEL` 最长中文操作标签为 9 个汉字（`刷新模型与账号信息`）。 |
-| 全局与后台样式 | `public/css/site.css` L53–56, L102, L131；`public/css/admin.css` L45–60, L180–199, L332–366 | `.wrap` 最大宽度 `1200px`，`>= 720px` 时 `--gutter: 32px`（左右共 64px），`.tbl-wrap` 含 2px 边框：1280px+ 视口表格净宽 **1134px**，1024px 视口表格净宽 **958px**。`.evt-fold` / `.evt-msg` 折叠样式已在 `admin.css` L55–56 定义；`.admin-pager` 样式已在 L332–366 定义；`<= 720px` 卡片布局在 L180–199。 |
+| 数据库封装 | `src/db.js` L96–104, L454–526 | `audit(id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT, detail TEXT)`，索引 `idx_audit_at ON audit(at)`。`openDb` 启用 `WAL` 与 `busy_timeout = 5000`；`db.tx(fn)` 使用 `BEGIN IMMEDIATE`（会预先获取写锁）。 |
+| 运维脚本连接 | `src/tasks.js` L23–69 | `backup`、`reset-password`、`disable-2fa`、`revoke-sessions`、`briefings-recover` 等 CLI 命令会通过独立数据库连接向 `audit` 写入记录，可能与 Web 进程并发。 |
+| 审计写入与清理 | `src/services/store.js` L362–377；`src/server.js` L40–41 | `audit(...)` 写入记录；`purgeAudit(days)` 在 `days <= 0` 或假值时跳过清理（不删除任何记录），否则按天数清理。`listAudit(limit = 200)` 当前只做 `ORDER BY id DESC LIMIT :limit`。 |
+| 后台路由与配置 | `src/app.js` L155–166, L754–759, L1209 | `buildApp({ config, db })` 支持注入自定义 `config`（默认 `auditRetentionDays: 365`）。`POST /admin/login` 成功登录时会写入一条 `login.ok` 审计记录（L759）。`GET /admin/audit` 当前固定传 `store.listAudit(300)`。 |
+| 后台视图与分页样式基准 | `src/views/admin.js` L36–78, L310–323, L899–922 | `reportPageNumbers` 实现紧凑页码序列；`.admin-pager` 样式已在 `public/css/admin.css` L332–366 定义；`AUDIT_LABEL` 最长中文操作标签为 9 个汉字（`刷新模型与账号信息`）。注意 `admin.js` L4 导入了全局 `config`，不能用于替代 `buildApp` 注入的实例配置。 |
+| 全局与后台样式 | `public/css/site.css` L53–56, L102, L131；`public/css/admin.css` L45–60, L180–199 | `.wrap` 最大宽度 `1200px`，`>= 720px` 时 `--gutter: 32px`（左右共 64px），`.tbl-wrap` 含 2px 边框：1280px+ 视口表格净宽 **1134px**，1024px 视口表格净宽 **958px**。`.evt-fold` / `.evt-msg` 在 L55–56；`<= 720px` 卡片布局在 L180–199。 |
 | 移动端表头注入 | `public/js/admin.js` L17–25 | 遍历所有 `table.tbl`，读取 `thead th` 文本并按列索引写入 `tbody tr > td[data-label]`，不依赖 `<colgroup>` 结构，仅要求 `thead th` 与 `tbody td` 列数一致且无跨列。 |
 
 ### 3.2 约束、性能与兼容性边界
 
-1. **查询参数安全**：Fastify 解析重复查询参数（如 `?pageSize=100&pageSize=20`、`?page=1&page=2`）会生成数组；攻击者或脚本也可能传入超长字符串、`1.5`、`50abc`、`Infinity`、负数等。`pageSize` 必须严格沿用 `normalizeAdminReportPageSize` 的白名单字符串/整数校验，禁止 `Number()` 直接透传；`page` 必须过滤非字符串/非标量数字并钳制在 `[1, pages]`。
-2. **分页漂移取舍（`OFFSET` vs `id` 游标）**：
-   - **选定方案**：使用 `COUNT(*)` + `ORDER BY id DESC LIMIT :limit OFFSET :offset`。
-   - **取舍理由**：需求明确要求显示「第 x / y 页，共 n 条」、支持直接点击页码跳转且 SQL 使用 `COUNT(*)` + `LIMIT/OFFSET`。游标分页无法直接跳转任意页码或渲染页码条。当新审计记录在翻页期间并发插入时，`OFFSET` 分页可能使相邻两页边界产生轻微位移（重复条目），这在低频后台审计查阅场景完全可接受。
-3. **SQLite 性能**：`audit.id` 为 `INTEGER PRIMARY KEY`（聚簇主键），`ORDER BY id DESC LIMIT :limit OFFSET :offset` 按主键 B-tree 倒序扫描，无需文件排序；`COUNT(*)` 在 365 天保留周期的数据量级（数千至数万条）下耗时在毫秒级，且单页最多读取 200 行，不会一次加载全表。
-4. **样式隔离与响应式边界**：所有表格布局规则必须挂载在 `.tbl-audit` 下，不得修改 `.tbl` 基类（尤其是 `.tbl .sub` 的通用规则）。`<= 720px` 断点内必须显式重置 `.tbl-audit` 的 `min-width` 与 `colgroup` 显示，确保不破坏手机卡片流布局。
-5. **只读核查覆盖边界**：本方案基于内置文件工具直接读取核心源码、CSS/JS、文档与 `test/app.test.js`、`test/store.test.js`、`test/views.test.js`、`test/version.test.js`、`test/check-sensitive.test.js` 完成。代码阶段启动前，实施者应先全仓检索是否还有其他文件调用 `store.listAudit` 或引用 `/admin/audit` 文案。
+1. **查询参数安全**：Fastify 解析重复查询参数会生成数组；攻击者或脚本也可能传入超长字符串、小数（`2.5`）、十六进制（`0x10`）、科学计数法（`1e2`）、带前导零（`050`）、带后缀（`50abc`）、负数或超出安全整数范围的数字。审计页的 `page` 与 `pageSize` 必须禁止 `Number()` 宽松解析，严格限制为规范十进制正整数（以及 HTTP 层的精确白名单）。
+2. **快照一致性与分页漂移边界**：
+   - `src/tasks.js` 可通过另一条数据库连接并发写入审计记录。若 `COUNT(*)` 与分页 `SELECT` 作为两次独立查询执行，同一响应内的 `total`、`pages` 末页判断与 `rows` 可能来自不同快照。
+   - **选定方案**：在 `src/db.js` 提供 `readTx(fn)`（`BEGIN DEFERRED`），在单次 SQLite WAL 只读快照中完成 `COUNT(*)`、`pages` 计算、`page` 钳制与 `LIMIT / OFFSET` 查询。这样既不会像 `db.tx`（`BEGIN IMMEDIATE`）那样预先争抢写锁导致与外部写连接互堵，又把 Issue 可接受的 `OFFSET` 分页漂移严格限定在**不同请求之间**，保证单次响应内部完全自洽。
+   - **游标取舍**：需求明确要求显示「第 x / y 页，共 n 条」、直接点击页码跳转且 SQL 使用 `COUNT(*)` + `LIMIT / OFFSET`，因此不采用无法任意跳页的纯 `id` 游标分页。
+3. **SQLite `COUNT(*)` 与深分页 `OFFSET` 性能边界**：
+   - `audit.id` 为 `INTEGER PRIMARY KEY`，`ORDER BY id DESC LIMIT :limit OFFSET :offset` 按主键 B-tree 倒序扫描，无需文件排序；但 `LIMIT` 只限制返回行数，深分页仍需跳过 `OFFSET` 指定的行（复杂度 `O(offset + limit)`），且 `SELECT COUNT(*) FROM audit` 需统计全表记录数。
+   - 不做未经实测的耗时断言；代码阶段验收（见 §5.2）必须使用接近生产配置的文件型 SQLite 数据库生成合成数据，按预期 365 天保留量（如 20,000 条）和更高压测数据量（如 200,000 条）分别记录 `EXPLAIN QUERY PLAN` 与重复测量耗时，明确可接受延迟上限及超限处置方案。
+4. **样式隔离与响应式边界**：所有表格布局规则必须挂载在 `.tbl-audit` 下，不得修改 `.tbl` 基类。`<= 720px` 断点内必须显式重置 `.tbl-audit` 的 `min-width` 与 `colgroup` 显示，确保不破坏手机卡片流布局。
+5. **只读核查覆盖边界**：本方案基于内置文件工具直接读取核心源码、CSS/JS、文档与 `test/` 核验文件完成。代码阶段启动前，实施者应先全仓检索确认除 `src/app.js` L1209 外是否还有其他文件调用 `store.listAudit`。
 
 ---
 
 ## 4. 方案设计
 
-### 4.1 Step 1：数据查询层（`src/services/store.js`）
+### 4.1 Step 1：只读快照事务辅助（`src/db.js`）
 
-1. **加固 `pageInteger(value, fallback)`（L45–48）**：
-   - 增加标量类型守卫，拒绝数组、对象、布尔值等非预期输入：
+在 `wrap(db)` 返回对象（L501–515 旁）新增 `readTx(fn)`，复用同一 `depth` 嵌套计数：
+
+```js
+readTx(fn) {
+  if (depth > 0) return fn();
+  db.exec('BEGIN DEFERRED');
+  depth++;
+  try {
+    const r = fn();
+    db.exec('COMMIT');
+    return r;
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  } finally {
+    depth--;
+  }
+},
+```
+
+- **行为与并发保证**：
+  - 在 WAL 模式下，`BEGIN DEFERRED` 在 `BEGIN` 时不申请写锁也不会阻塞其他写连接（即使另一连接正持有 `BEGIN IMMEDIATE` 写事务）；当 `fn()` 内执行首条 `SELECT COUNT(*) AS n FROM audit` 时，SQLite 固定该事务的 WAL 读快照，随后的 `SELECT * FROM audit ...` 在同一快照下执行。
+  - 若外部调用已在 `db.tx(...)` 或 `db.readTx(...)` 中（`depth > 0`），直接复用外层事务而不嵌套 `BEGIN`。
+
+### 4.2 Step 2：数据查询层（`src/services/store.js`）
+
+保持现有 `pageInteger`（L45–48）及其调用方 `listReports`、`listFolded` 原样不动。为审计分页新增专用解析与查询契约：
+
+1. **导出常量与十进制正整数解析 `parseAuditPositiveInt(value, fallback)`**：
+   - 定义并导出常量：`AUDIT_DEFAULT_PAGE_SIZE = 50`、`AUDIT_MAX_PAGE_SIZE = 200`。
+   - 校验规则（`AUDIT_INT_RE = /^[1-9]\d{0,14}$/`，字符串最大允许 15 位数字，远低于 `Number.MAX_SAFE_INTEGER`）：
      ```js
-     function pageInteger(value, fallback) {
-       if (typeof value !== 'number' && typeof value !== 'string') return fallback;
-       const n = Number(value);
-       return Number.isFinite(n) && n !== 0 ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.trunc(n))) : fallback;
+     const AUDIT_INT_MAX_LEN = 32;
+     const AUDIT_INT_RE = /^[1-9]\d{0,14}$/;
+
+     export function parseAuditPositiveInt(value, fallback) {
+       if (typeof value === 'number') {
+         return Number.isSafeInteger(value) && value >= 1 ? value : fallback;
+       }
+       if (typeof value === 'string') {
+         if (value.length > AUDIT_INT_MAX_LEN) return fallback;
+         const trimmed = value.trim();
+         if (!AUDIT_INT_RE.test(trimmed)) return fallback;
+         return Number(trimmed);
+       }
+       return fallback;
      }
      ```
-2. **导出审计分页常量并改造 `listAudit(opts = {})`（L375–377）**：
-   - 定义默认与硬上限常量（模块内或导出供测试核对）：`AUDIT_DEFAULT_PAGE_SIZE = 50`，`AUDIT_MAX_PAGE_SIZE = 200`。
-   - 入参兼容：支持对象 `{ page, pageSize } = {}`；若调用方传入裸数字（如旧调用 `listAudit(n)`），归一化为 `{ pageSize: n }` 防止破坏兼容性。
-   - 查询契约：
-     ```js
-     function listAudit(opts = {}) {
-       const input = typeof opts === 'number' ? { pageSize: opts } : (opts && typeof opts === 'object' ? opts : {});
-       const pageSize = Math.min(pageInteger(input.pageSize, AUDIT_DEFAULT_PAGE_SIZE), AUDIT_MAX_PAGE_SIZE);
+   - **各类输入行为**：
+     - 拒绝 `0`、负数（`-1`、`'-5'`）、小数（`2.5`、`'2.5'`）、十六进制（`'0x10'`）、科学计数法（`'1e2'`、`'1e309'`）、前导零（`'02'`、`'050'`）、前导加号（`'+2'`）、非数字后缀（`'50abc'`）、`NaN`、`Infinity`、数组（`['2', '3']`）、对象、布尔值与空白串，全部返回 `fallback`。
+     - **超长输入防护**：`value.length > 32` 时在 `trim()` 与正则之前直接 `O(1)` 返回 `fallback`；超过 15 位数字（如 `'999999999999999999999'`）同样安全回退 `fallback`，避免精度丢失或阻塞。
+     - **页码钳制规则**：先确定有效 `pageSize` 与快照总条数 `total`，计算 `pages = Math.max(1, Math.ceil(total / pageSize))`，再计算 `page = Math.min(parseAuditPositiveInt(input.page, 1), pages)`。因此 1–15 位合法正整数越界页码（如 `page=999999`）钳制到末页 `pages`，非法/负数/非十进制/超长输入回退第 `1` 页。
+
+2. **改造 `listAudit(opts = {})`（L375–377）**：
+   ```js
+   function listAudit(opts = {}) {
+     const input = typeof opts === 'number' ? { pageSize: opts } : (opts && typeof opts === 'object' ? opts : {});
+     const parsedSize = parseAuditPositiveInt(input.pageSize, AUDIT_DEFAULT_PAGE_SIZE);
+     const pageSize = Math.min(parsedSize, AUDIT_MAX_PAGE_SIZE);
+     const runRead = db.readTx ? (fn) => db.readTx(fn) : (fn) => fn();
+     return runRead(() => {
        const total = db.get('SELECT COUNT(*) AS n FROM audit').n;
        const pages = Math.max(1, Math.ceil(total / pageSize));
-       const page = Math.min(pageInteger(input.page, 1), pages);
+       const page = Math.min(parseAuditPositiveInt(input.page, 1), pages);
        const rows = db.all(
          'SELECT * FROM audit ORDER BY id DESC LIMIT :limit OFFSET :offset',
          { limit: pageSize, offset: (page - 1) * pageSize }
        );
        return { rows, total, page, pageSize, pages };
-     }
-     ```
-   - **边界行为**：
-     - 表空（`total === 0`）：`pages = 1`，`page = 1`，`rows = []`。
-     - `page <= 0` / `'abc'` / `NaN` / `Infinity` / 数组：归一化为 `1`。
-     - `page > pages`（如 `999999`）：钳制为 `pages`。
-     - `pageSize` 超过 200（如 `99999`）：硬截断至 `200`，绝不无上限查询；`pageSize <= 0` 或非数字回退 `50`。
+     });
+   }
+   ```
+   - **Store 层 vs HTTP 层 `pageSize` 契约明确区分**：
+     - **Store 层**：接受任意 `1..200` 的正整数 `pageSize`（兼容内部或单测传 `listAudit(10)`、`listAudit({ pageSize: 20 })`），超过 `200` 硬截断至 `200`（如 `listAudit(300)` 或 `listAudit({ pageSize: 999999 })` 返回 200 条）；负数、`0`、小数、十六进制、科学计数法、非标量或超长输入一律回退 `50`（绝不归一化为 `1`）。
+     - **HTTP 层**：仅允许 `[20, 50, 100, 200]` 白名单（见 §4.3），不在白名单的值（如 `10`、`30`、`-50`、`999`、数组等）在路由层即回退为 `50`，再传入 `store.listAudit`。
 
-### 4.2 Step 2：路由层（`src/app.js`）
+### 4.3 Step 3：路由层（`src/app.js`）
 
 1. **更新 `GET /admin/audit`（L1209）**：
    ```js
    admin.get('/admin/audit', async (req, reply) => {
      const pageSize = adm.normalizeAdminAuditPageSize(req.query.pageSize);
      const list = store.listAudit({ page: req.query.page, pageSize });
-     return sendHtml(reply, adm.auditPage({ list, ...ctx(req, reply) }));
+     return sendHtml(reply, adm.auditPage({
+       list,
+       retentionDays: config.auditRetentionDays,
+       ...ctx(req, reply),
+     }));
    });
    ```
-2. **失败与异常路径**：
-   - `req.query.pageSize` 经 `normalizeAdminAuditPageSize` 严格白名单过滤，任何不在 `[20, 50, 100, 200]` 的值（含数组、小数、`50abc`、超长串）均回退到 `50`。
-   - `req.query.page` 交给 `store.listAudit` 中的 `pageInteger` 与 `Math.min(..., pages)` 归一化并钳制到 `[1, pages]`，不抛 `UserError`、不触发 400/500，确保恶意/错拼 URL 与书签安全落入有效页。
+2. **契约与失败路径**：
+   - `req.query.pageSize` 经 `adm.normalizeAdminAuditPageSize` 严格白名单过滤，任何不在 `[20, 50, 100, 200]` 的值（含数组、`10`、`-50`、`050`、`20.5`、`0x32`、`5e1`、`50abc`、超长串）均回退到 `50`。
+   - `req.query.page` 交给 `store.listAudit` 内的 `parseAuditPositiveInt` 与 `Math.min(..., pages)` 归一化并钳制到 `[1, pages]`，不抛 `UserError`、不触发 400/500。
+   - `retentionDays` 由路由从运行实例 `config.auditRetentionDays`（包含 `buildApp({ config })` 注入的配置）显式传入视图，不依赖模块全局配置。
 
-### 4.3 Step 3：视图与公共分页器（`src/views/admin.js`）
+### 4.4 Step 4：审计视图与分页器（`src/views/admin.js`）
 
-1. **统一分页大小白名单归一化与 URL 构造（L36–62）**：
-   - 提取通用辅助函数 `normalizePageSize(v, sizes, sizeStrings, defaultSize)`，避免报告列表与操作记录逻辑重复：
-     - 报告列表沿用：`ADMIN_REPORT_PAGE_SIZES = [10, 20, 50, 100]`、`ADMIN_REPORT_DEFAULT_PAGE_SIZE = 20`、`normalizeAdminReportPageSize(v)`（保持原导出签名与行为 100% 不变）。
-     - 操作记录新增并导出：
-       - `ADMIN_AUDIT_PAGE_SIZES = [20, 50, 100, 200]`
-       - `ADMIN_AUDIT_DEFAULT_PAGE_SIZE = 50`
-       - `normalizeAdminAuditPageSize(v)`：仅接受白名单整数或 `trim()` 后精确命中 `'20' | '50' | '100' | '200'` 的字符串，其余（含数组、带非数字后缀、小数、前导零 `'050'`、负数、超长串）全部回退 `50`。
-   - 新增 `adminAuditUrl({ page, pageSize } = {})`（可导出供单元测试）：
-     - 若 `size !== ADMIN_AUDIT_DEFAULT_PAGE_SIZE`，写入 `pageSize`。
-     - 若 `Number.isInteger(Number(page)) && Number(page) > 1`（且传入有限正整数 > 1），写入 `page`。
-     - 第 1 页且默认 50 条时返回 `/admin/audit`，切换 `pageSize` 时不传 `page` 从而自动回到第 1 页。
-2. **抽取共享分页栏组件 `adminPager`**：
-   - 将 `dashboardPage`（L310–323）的 `.admin-pager` 渲染提取为公共辅助函数 `adminPager({ list, pageSize, sizes, unit, labelId, navLabel, buildUrl })`，复用现有 `reportPageNumbers(current, total)` 紧凑页码算法（总页数 `<= 7` 全列，否则 `1 … cur-1 cur cur+1 … total`）。
-   - `dashboardPage` 调用 `adminPager` 传 `unit: '篇'`、`sizes: ADMIN_REPORT_PAGE_SIZES`，输出 HTML 与既有测试断言完全一致。
-   - `auditPage` 调用 `adminPager` 传 `unit: '条'`、`labelId: 'audit-page-size-label'`、`navLabel: '操作记录分页'`、`sizes: ADMIN_AUDIT_PAGE_SIZES`、`buildUrl: (p) => adminAuditUrl(p)`：
-     - 显示 `每页 20 50 100 200` 切换栏（当前条数带 `aria-current="true"` 与 `aria-label="每页 N 条"`）。
-     - 显示 `第 x / y 页，共 n 条`。
-     - 仅当 `list.pages > 1` 时渲染 `<nav class="pager-nav" aria-label="操作记录分页">`（含 `上一页`、页码、`下一页`）；`pages === 1` 时不渲染翻页控件。
-3. **重构 `auditPage`（L915–922）**：
-   - 签名兼容：`export function auditPage({ list, rows, ...rest })`，若未传 `list` 仅传 `rows` 则构造单页 `list` 兼容对象。
-   - 页头描述：`<p>后台和发布接口操作审计记录（保留最近 ${config.auditRetentionDays} 天）。</p>`。
-   - 空状态：当 `data.rows.length === 0`（或 `data.total === 0`）时，不渲染 `<table class="tbl tbl-audit">` 与空表头，直接渲染：
+保持 `ADMIN_REPORT_PAGE_SIZES`、`normalizeAdminReportPageSize`、`adminReportsUrl` 和 `dashboardPage` 原样不动。仅在操作记录区块增加/更新以下实现：
+
+1. **审计分页常量、白名单归一化与 URL 构造（仅用于操作记录页）**：
+   - 新增并导出：
+     - `ADMIN_AUDIT_PAGE_SIZES = [20, 50, 100, 200]`
+     - `ADMIN_AUDIT_DEFAULT_PAGE_SIZE = 50`
+     - `const ADMIN_AUDIT_PAGE_SIZE_STRINGS = new Set(ADMIN_AUDIT_PAGE_SIZES.map(String));`
+     - `normalizeAdminAuditPageSize(v)`：
+       - `typeof v === 'number'`：仅 `Number.isInteger(v) && ADMIN_AUDIT_PAGE_SIZES.includes(v)` 返回 `v`，否则返回 `50`。
+       - `typeof v === 'string'`：先检查 `v.length <= 32`，再判断 `ADMIN_AUDIT_PAGE_SIZE_STRINGS.has(v.trim())`，命中返回 `Number(v.trim())`，其余（小数、十六进制、科学计数法、前导零 `'050'`、负数、后缀、超长串）一律返回 `50`。
+       - 其他类型（数组、对象、null、undefined 等）返回 `50`。
+     - `adminAuditUrl({ page, pageSize } = {})`（导出供单元测试）：
+       - `const p = new URLSearchParams();`
+       - `const size = normalizeAdminAuditPageSize(pageSize);`
+       - `if (size !== ADMIN_AUDIT_DEFAULT_PAGE_SIZE) p.set('pageSize', String(size));`
+       - `page` 采用与 store 一致的十进制正整数校验（`Number.isSafeInteger(page) && page > 1`，或 `typeof page === 'string' && page.length <= 32 && /^[1-9]\d{0,14}$/.test(page.trim()) && Number(page.trim()) > 1`），仅在严格为 `> 1` 的正整数时写入 `p.set('page', ...)`，禁止宽松 `Number(page)` 接收 `'0x10'`/`'1e2'`。
+       - 拼接 `/admin/audit`（无参数时不带 `?`）；切换 `pageSize` 时调用 `adminAuditUrl({ pageSize: n })`（不传 `page`），自动回到第 1 页。
+
+2. **审计分页栏渲染 `auditPager(list)`**：
+   - 仅用于 `auditPage`，直接复用现有 `reportPageNumbers(list.page, list.pages)` 紧凑页码算法与现有 `.admin-pager` CSS 类：
+     - 仅当 `list.total > 0` 时渲染 `<div class="admin-pager">`：
+       - `<div class="page-size" role="group" aria-labelledby="audit-page-size-label">`：列出 `20 / 50 / 100 / 200`，当前 `pageSize` 带 `aria-current="true"` 与 `aria-label="每页 N 条"`。
+       - `<span class="pager-meta">第 ${list.page} / ${list.pages} 页，共 ${list.total} 条</span>`。
+       - 仅当 `list.pages > 1` 时渲染 `<nav class="pager-nav" aria-label="操作记录分页">`（含 `上一页`、页码、`下一页`）；`list.pages === 1` 时不渲染翻页控件。
+
+3. **更新 `auditPage({ list, rows, retentionDays, ...rest })`（L915–922）**：
+   - **签名兼容**：若传入 `list`，使用 `list`；若仅传旧参数 `rows`（如直接单元测试调用），按单页兼容对象 `{ rows, total: rows.length, page: 1, pageSize: ADMIN_AUDIT_DEFAULT_PAGE_SIZE, pages: 1 }` 处理。
+   - **页头描述（不读全局 `config`，与 `purgeAudit` 实际逻辑一致）**：
+     ```js
+     function auditRetentionNote(retentionDays) {
+       if (typeof retentionDays !== 'number' || !Number.isFinite(retentionDays)) {
+         return '后台和发布接口操作审计记录。';
+       }
+       const days = Math.trunc(retentionDays);
+       return days > 0
+         ? `后台和发布接口操作审计记录（保留最近 ${days} 天）。`
+         : '后台和发布接口操作审计记录（已停用自动清理）。';
+     }
+     ```
+     - 正数（如 `365` / `90`）显示「保留最近 365 天」；`0` 或负数（`store.purgeAudit` 跳过清理）显示「已停用自动清理」；未传 `retentionDays` 时显示中性文案。
+   - **空状态**：当 `data.total === 0` 或 `data.rows.length === 0` 时，不渲染 `<table class="tbl tbl-audit">` 与空表头，直接渲染：
      ```html
      <div class="panel empty"><strong>暂无操作记录</strong>后台登录、报告变更与规则调整等操作会自动记录在这里。</div>
      ```
-   - 表格结构与超长详情处理：
+   - **表格结构与超长详情处理**：
      - 使用 `<div class="tbl-wrap"><table class="tbl tbl-audit">`，内含 `<colgroup>` 定义 5 列：
        `<col class="col-time"><col class="col-actor"><col class="col-action"><col class="col-target"><col class="col-detail">`
-     - `<tbody>` 每行 5 个 `<td>`（与 `<thead>` 一一对应，确保 `admin.js` 准确写入 `data-label`）：
+     - `<tbody>` 每行 5 个 `<td>`（与 `<thead>` 5 个 `<th>` 严格一一对应，确保 `public/js/admin.js` 准确写入 `data-label`）：
        - `<td class="audit-time">${dateTime(r.at)}</td>`
        - `<td class="audit-actor">${r.actor}</td>`
        - `<td class="audit-action">${AUDIT_LABEL[r.action] || r.action}</td>`
@@ -177,9 +250,9 @@ Relates to #128
        - 若长度 `<= 300` 且不含换行符 `\n`，直接渲染 `<span class="sub audit-detail-text">${text}</span>`（100 字符 JSON 等常见详情完整内联展示，不折叠、不截断）。
        - 若长度 `> 300` 或包含 `\n`，先提取首行/前 300 字符预览，再附 `<details class="evt-fold"><summary>展开全文（${text.length} 字）</summary><div class="evt-msg">${text}</div></details>`，复用全站既有折叠交互与样式，保证极长异常记录不撑爆行高且全文可查。
 
-### 4.4 Step 4：限定作用域的样式方案（`public/css/admin.css`）
+### 4.5 Step 5：限定作用域的样式方案（`public/css/admin.css`）
 
-在 `public/css/admin.css` 末尾追加严格限定在 `.tbl-audit` 的样式规则，不改动任何通用 `.tbl` 规则：
+在 `public/css/admin.css` 末尾追加严格限定在 `.tbl-audit` 的样式规则，不改动任何通用 `.tbl` 或 `.admin-pager` 规则：
 
 ```css
 /* 操作记录表：固定列分配防止长操作人/长对象挤压详情列，<=720px 回退手机卡片布局 */
@@ -215,12 +288,12 @@ Relates to #128
 
 要点说明：
 - **时间列（152px）**：`YYYY-MM-DD HH:MM` 约 120–126px，加左右 padding 24px 约 150px，单行不折行且无多余留白。
-- **操作人列（152px）**：常规 `admin` / `system` 单行显示；40 字符长用户名在 128px 内容区内按字符折成约 3 行，不再撑宽列。
+- **操作人列（152px）**：常规 `admin` / `system` 单行显示；40 字符长用户名在 128px 内容区内换行成约 3 行，不再撑宽列。
 - **操作列（156px）**：`AUDIT_LABEL` 最长标签「刷新模型与账号信息」（9 汉字约 130px + 24px padding = 154px）仍可单行展示；若出现未映射的超长英文 action 名则安全换行。
-- **对象列（196px）**：常规 slug/IP 单行展示，60 字符长路径/slug 在 172px 内容区内折成约 3 行。
+- **对象列（196px）**：常规 slug/IP 单行展示，60 字符长路径/slug 在 172px 内容区内换行成约 3 行。
 - **详情列（剩余宽度，最小 280px）**：覆盖 `.tbl .sub` 的 `word-break: break-all` 为 `word-break: normal; overflow-wrap: anywhere;`，消除逐字换行与大片空白。
 
-### 4.5 Step 5：文档与版本同步（代码 PR 阶段）
+### 4.6 Step 6：文档与版本同步（代码 PR 阶段）
 
 依据 `scripts/check-pre-merge.mjs` 检查规则，修改 `src/` 代码时必须同步文档与项目版本：
 1. `docs/usage.md`（L52）：将「另有最近 300 条操作审计」更新为分页说明（默认每页 50 条，支持 `20 / 50 / 100 / 200` 切换与翻页），并同步更新顶部项目版本号与日期。
@@ -232,25 +305,55 @@ Relates to #128
 
 ### 5.1 自动化回归测试清单
 
-1. **Store 层分页与边界测试（`test/store.test.js`）**：
-   - 预置 120 条 `audit` 记录：验证默认第 1 页返回 50 条（`id` 120→71）、第 2 页 50 条（70→21）、第 3 页 20 条（20→1），`total === 120`、`pages === 3`，跨页合并后按 `id` 严格倒序、无重复无遗漏。
-   - 预置 > 300 条（如 320 条）记录：验证可翻到最后 1 页读取最早的记录（`id` 20→1）。
-   - 验证 `pageSize` 上限保护：传入 `pageSize: 999999` 最多返回 200 条。
-   - 验证空表（0 条）与非法参数（`0`、`-1`、`'abc'`、`'1.5'`、`'Infinity'`、`'999999'`、`['2', '3']`）均返回有效结构且不抛异常。
+1. **DB 与 Store 层分页、校验、快照隔离测试（`test/store.test.js`）**：
+   - `parseAuditPositiveInt` 与边界验证：
+     - 合法十进制正整数（`1`、`2`、`'2'`、`' 50 '`、`'999999'`）精确解析。
+     - 非法输入在多页数据（如 120 条、`pageSize=50`、共 3 页）上逐一验证实际落到的页码与返回区间：
+       - `page` 为 `0`、`-1`、`'0'`、`'-5'`、`'abc'`、`2.5`、`'2.5'`、`'0x10'`、`'1e2'`、`'1e309'`、`'02'`、`'+2'`、`['2', '3']`、超长字符串 `'9'.repeat(100)`、超安全位数 `'999999999999999999999'` → 全部回退到 **第 1 页**（返回 `id` 120→71）。
+       - `page` 为 `'999999'` / `999999` → 钳制到 **第 3 页**（返回 `id` 20→1）。
+     - Store 层 `pageSize` 契约验证：
+       - `pageSize` 为 `-5`、`'-10'`、`0`、`2.5`、`'2.5'`、`'0x32'`、`'5e1'`、`'50abc'`、`['20']`、`'9'.repeat(100)` → 全部回退 **`50`**（返回 50 条），绝不归一化为 `1`。
+       - `pageSize` 为 `10`、`20` → 返回对应条数；`pageSize: 999999` 或旧调用 `listAudit(300)` → 硬上限截断为 **`200`** 条。
+   - 多页排序与完备性：预置 120 条记录验证第 1 页（`120→71`）、第 2 页（`70→21`）、第 3 页（`20→1`），跨页合并无重复无遗漏；预置 320 条记录验证可翻到第 7 页读取最早记录（`20→1`）；空表（0 条）返回 `{ rows: [], total: 0, page: 1, pageSize: 50, pages: 1 }`。
+   - **单次只读快照与不争抢写锁测试**（基于临时目录文件库 `openDb(file)` 双连接）：
+     - 连接 2 持有 `BEGIN IMMEDIATE` 写事务期间，连接 1 调用 `store.listAudit()`（`db.readTx` / `BEGIN DEFERRED`）立即成功返回，不触发 `SQLITE_BUSY`；
+     - 在连接 1 执行 `listAudit` 的 `COUNT(*)` 之后、`SELECT` 之前，通过包装 `db.get` 触发连接 2 提交一条新 `INSERT INTO audit`；断言连接 1 返回的 `total` 与 `rows` 均属于提交前的同一快照（`total` 不比实际多 1，首行也不包含刚插入的新行）。
 2. **路由与参数归一化测试（`test/app.test.js`）**：
+   - **独立测试库与登录后清理夹具**：由于 `POST /admin/login` 会写入一条 `login.ok`（`src/app.js:759`），空表、10 条、120 条、320 条每个场景均使用各自独立的 `makeIsolatedAdmin()` 测试库；登录后仅执行 `iso.db.run('DELETE FROM audit')`（保留 `sessions`），并先断言 `SELECT COUNT(*) AS n FROM audit` 为 `0` 且访问 `/admin/audit` 返回 `200`（未触发 302 跳转登录，验证会话仍有效），再保持空表或插入精确数量样本。
    - 鉴权保持：未登录访问 `GET /admin/audit` 仍 302 跳转 `/admin/login`。
-   - 空状态：全新实例 0 条审计时渲染「暂无操作记录」，不渲染 `<thead>` 表头与翻页条。
-   - 默认分页：插入 120 条（或 > 100 条）数据后，请求 `/admin/audit` 返回 50 行，高亮 `每页 50 条`，显示 `第 1 / 3 页，共 120 条`（或实际总数），第 1 页链接省略 `page` 与 `pageSize=50`。
-   - 参数组合与 URL 清洁度：`/admin/audit?pageSize=20&page=2` 返回 20 行、高亮 `每页 20 条` 与 `第 2 页`，上一页链接为 `/admin/audit?pageSize=20`（省略 `page=1`），下一页链接为 `/admin/audit?pageSize=20&page=3`；切换每页条数链接不带 `page`（回到第 1 页）。
-   - 只有 1 页时（如 10 条数据或 `pageSize=200` 覆盖 120 条）：不渲染 `<nav class="pager-nav"`，仍显示总数与每页条数切换。
-   - 非法/越界/重复参数：`page=0`、`page=-1`、`page=abc`、`page=999999`、`page=1&page=2`、`pageSize=999`、`pageSize=50abc`、`pageSize=20.5`、`pageSize=100&pageSize=20`、`pageSize=10` 全部返回 200，越界 `pageSize` 回退 50，不返回 500。
+   - 空状态（独立库清理后 0 条）：返回 200，渲染「暂无操作记录」，不渲染 `<thead>` 表头与 `<nav class="pager-nav"`。
+   - 只有 1 页时（独立库清理后插入精确 10 条）：渲染 `第 1 / 1 页，共 10 条`，显示每页条数切换，不渲染 `<nav class="pager-nav"`。
+   - 120 条样本多页验证（独立库清理后插入精确 120 条）：
+     - 默认 `/admin/audit` 返回 50 行，高亮 `每页 50 条`，显示 `第 1 / 3 页，共 120 条`，第 1 页链接省略 `page` 与 `pageSize=50`。
+     - `/admin/audit?pageSize=20&page=2` 返回 20 行、`第 2 / 6 页，共 120 条`，上一页为 `/admin/audit?pageSize=20`（省略 `page=1`），下一页为 `/admin/audit?pageSize=20&page=3`；切换 `pageSize` 链接不带 `page`。
+     - 各类异常 `page` 在 120 条多页夹具上逐一断言返回 200 与实际落页：
+       - `page=0`、`page=-1`、`page=abc`、`page=2.5`、`page=0x10`、`page=1e2`、`page=02`、`page=1&page=2`、`page=${'9'.repeat(100)}`、`page=999999999999999999999` → 均落到 `第 1 / 3 页` 并返回首行最新记录（`id` 120→71）；
+       - `page=999999` → 钳制到 `第 3 / 3 页` 并返回末页 20 行（`id` 20→1）。
+     - 各类异常 `pageSize` 在 120 条多页夹具上断言返回 200 且回退每页 50 条：`pageSize=999`、`pageSize=50abc`、`pageSize=20.5`、`pageSize=0x32`、`pageSize=5e1`、`pageSize=050`、`pageSize=-50`、`pageSize=100&pageSize=20`、`pageSize=10`、`pageSize=${'5'.repeat(100)}`。
+   - 超过 300 条可达性（独立库清理后插入精确 320 条）：请求 `/admin/audit?page=7` 返回最后 20 条最早记录，`第 7 / 7 页，共 320 条`。
+   - 保留天数配置注入验证：分别构造 `buildApp({ config: { ...config, auditRetentionDays: 90 } })` 与 `auditRetentionDays: 0`（及 `-1`）实例，访问 `/admin/audit` 验证页头分别显示「保留最近 90 天」与「已停用自动清理」。
 3. **视图、长文本与样式契约测试（`test/views.test.js`）**：
-   - `normalizeAdminAuditPageSize` 单元测试（覆盖整数、合法字符串、前后空白、非白名单值、小数、后缀、数组、空值）。
-   - `auditPage` 渲染 `<table class="tbl tbl-audit">` 及 `<colgroup>` 5 列，5 个 `<td>` 类名与表头列数严格匹配；无「最近 300 条」残留文案。
+   - `normalizeAdminAuditPageSize` 与 `adminAuditUrl` 单元测试（覆盖整数、合法字符串、前后空白、非白名单值 `10`、小数、十六进制、科学计数法、前导零、负数、后缀、数组、超长串、空值；验证 `adminAuditUrl` 忽略 `'0x10'`/`'1e2'` 等非十进制 `page`）。
+   - `auditPage` 渲染：验证 `<table class="tbl tbl-audit">` 及 `<colgroup>` 5 列，5 个 `<td>` 类名与表头列数严格匹配；无「最近 300 条」残留文案；验证 `retentionDays` 为 `365`、`0`、`-1` 及省略时的页头文案；验证报告列表 `dashboardPage` 输出未被回归修改。
    - 长文本渲染：40 字符操作人 + 60 字符对象 + 100 字符详情 JSON 完整输出在 DOM 中（不被截断），超 300 字符详情渲染 `<details class="evt-fold">` 可展开全文。
    - CSS 规则契约检查（读取 `public/css/admin.css`）：验证 `.tbl-audit` 存在 `table-layout: fixed`、前 4 列宽度之和 `<= 656px`、`td.audit-detail` 具备 `min-width: 280px` 与 `overflow-wrap: anywhere`、未出现 `text-overflow: ellipsis` 截断规则，且 `@media (max-width: 720px)` 内重置 `.tbl-audit` `min-width: 0` 与 `colgroup { display: none; }`；验证通用 `.tbl` 选择器规则未被改动。
 
-### 5.2 验收条件逐条映射与手工浏览器核验
+### 5.2 SQLite 性能基准实测与手工浏览器核验
+
+1. **SQLite 合成数据基准实测（代码阶段必跑并记录实测结果）**：
+   - **测试方法**：使用临时文件数据库 `openDb(tmpFile)`（启用 WAL 与生产同款 PRAGMA，避免 `:memory:` 失真），生成结构接近生产的合成 `audit` 行（ISO 时间戳、`40` 字符 `actor`、`action`、`60` 字符 `target`、`120` 字符 JSON `detail`）。
+   - **数据量档位**：
+     1. 预期 365 天保留量：**20,000 条**（按日均 ~55 条后台/接口操作估算）；
+     2. 更高压力保留量：**200,000 条**（10 倍冗余）。
+   - **采集指标**（每档先预热 3 次再重复测量 20 次 `store.listAudit({ page, pageSize: 50 })`，记录中位数与 p95/最大耗时，并记录 `EXPLAIN QUERY PLAN`）：
+     - `SELECT COUNT(*) AS n FROM audit` 的查询计划与耗时；
+     - 首页（`page = 1`, `OFFSET 0`）查询计划与 `listAudit` 单快照总耗时；
+     - 末页（`page = pages`, `OFFSET total - 50`）查询计划与 `listAudit` 单快照总耗时。
+   - **可接受延迟门槛与超限处理**：
+     - 可接受阈值：20,000 条下，单次 `listAudit` 首页 `<= 30 ms`、末页 `<= 50 ms`；200,000 条下，首页 `<= 150 ms`、末页 `<= 300 ms`。
+     - 超限处理：若实测超过上述阈值，须在代码 PR 中如实记录测量数据与瓶颈分析（`COUNT(*)` 全扫描 vs `OFFSET` 跳过行），不擅自修改 `audit` 表结构或引入非预期迁移，由维护者评估是否缩短 `AUDIT_RETENTION_DAYS` 或在后续独立 Issue 中引入 `id` 范围游标 / 覆写计数策略。
+
+2. **Issue 验收条件逐条映射与浏览器核验**：
 
 | Issue 验收条件 | 方案对应保证 | 验证方式 |
 |---|---|---|
@@ -259,7 +362,7 @@ Relates to #128
 | 长「操作人」「对象」换行不无限撑宽、不 CSS 截断 | `table-layout: fixed` + `overflow-wrap: anywhere`，无 `ellipsis`/`overflow: hidden` | 自动化视图测试 + 浏览器实测 |
 | `<= 720px` 手机卡片布局与 `data-label` 正常 | `@media (max-width: 720px)` 重置 `.tbl-audit`，`thead`/`tbody` 5 列结构不变 | Headless Chrome 在 `375×812` 实测 `::before` `data-label` |
 | 常规数据详情列无大片空白或异常折行 | 前 4 列按实测内容贴合定宽（152/152/156/196px），详情列 478px | 浏览器对比常规数据渲染 |
-| 分页全部 8 项验收点 | `store.listAudit`（`COUNT(*)` + `LIMIT/OFFSET`）+ `normalizeAdminAuditPageSize` + `adminAuditUrl` + `adminPager` + 空状态 | `test/store.test.js`、`test/app.test.js`、`test/views.test.js` |
+| 分页全部 8 项验收点 | `db.readTx` + `store.listAudit`（`COUNT(*)` + `LIMIT/OFFSET`）+ `parseAuditPositiveInt` + `normalizeAdminAuditPageSize` + `adminAuditUrl` + 空状态 | `test/store.test.js`、`test/app.test.js`、`test/views.test.js` |
 | 质量门禁 | `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` | CI 自动门禁与本地命令执行 |
 
 ---
@@ -270,10 +373,11 @@ Relates to #128
 
 | 风险 | 影响 | 缓解措施 |
 |---|---|---|
-| 高并发写入时 `OFFSET` 分页边界位移 | 翻到下一页时可能看到上一页末条重复出现 | 审计场景可接受；排序使用唯一递增 `ORDER BY id DESC` 保证无并发时严格稳定。 |
-| 移动端 `<= 720px` 样式优先级覆盖失败 | 手机端表格仍保持 `min-width: 936px` 导致页面横向溢出 | 将 `@media (max-width: 720px) { .tbl-audit ... }` 置于 `.tbl-audit` 基础规则之后，并在 CI CSS 契约测试与 375px 浏览器中双校验。 |
+| 跨请求期间并发写入导致 `OFFSET` 翻页位移 | 用户从第 1 页翻到第 2 页时可能看到第 1 页末条重复出现 | 单次请求内已通过 `db.readTx`（`BEGIN DEFERRED`）锁定同一快照，保证同页总数与行完全自洽；跨请求轻微位移在后台审计查阅场景可接受。 |
+| 外部进程写锁竞争 | 若采用 `BEGIN IMMEDIATE` 读分页会与 `src/tasks.js` 写锁冲突 | 选用 `BEGIN DEFERRED` 只读事务，不申请写锁；并在 `test/store.test.js` 中显式测试并发写事务下的无阻塞读取。 |
+| 移动端 `<= 720px` 样式优先级覆盖失败 | 手机端表格仍保持 `min-width: 936px` 导致页面横向溢出 | 将 `@media (max-width: 720px) { .tbl-audit ... }` 置于 `.tbl-audit` 基础规则之后，并在 CSS 契约测试与 375px 浏览器中双校验。 |
 | `public/js/admin.js` 列索引错位 | 手机卡片 `data-label` 错位或缺失 | `<colgroup>` 不影响 `thead th` 与 `tbody tr.children`，保持 5 个 `<th>` 与 5 个 `<td>` 严格一一对应。 |
-| 其它后台页面误受样式影响 | 报告/议题/简报等表格列宽异常 | 所有新规则均带 `.tbl-audit` 限定符，不修改 `.tbl` 通用类。 |
+| 其它后台页面或共用分页函数受影响 | 报告/公开列表行为改变或表格列宽异常 | 不修改 `pageInteger` 与 `dashboardPage`；所有新 CSS 规则均带 `.tbl-audit` 限定符。 |
 
 ### 6.2 回滚边界与人工确认点
 
@@ -289,7 +393,7 @@ Relates to #128
 
 代码阶段建议按以下可独立验证的小步顺序推进：
 
-1. **Step 1 — Store 分页与参数守卫**：修改 `src/services/store.js` 的 `pageInteger` 与 `listAudit`，在 `test/store.test.js` 补充 120 条/320 条分页、排序、上限与非法参数测试。
-2. **Step 2 — 视图、分页器与路由**：修改 `src/views/admin.js`（抽取 `normalizePageSize` 与 `adminPager`，新增 `ADMIN_AUDIT_PAGE_SIZES`、`normalizeAdminAuditPageSize`、`adminAuditUrl`，更新 `auditPage`）和 `src/app.js`（`GET /admin/audit`），并在 `test/app.test.js` 与 `test/views.test.js` 补全路由和视图测试。
+1. **Step 1 — 只读快照与 Store 分页校验**：在 `src/db.js` 增加 `readTx(fn)`（`BEGIN DEFERRED`），在 `src/services/store.js` 新增 `parseAuditPositiveInt` 并改造 `listAudit`（保持 `pageInteger` 不变）；在 `test/store.test.js` 补充十进制正整数校验、多页落页区间、上限截断、并发读写快照隔离测试，并执行临时文件库合成数据基准测试。
+2. **Step 2 — 审计视图与路由**：在 `src/views/admin.js` 新增 `ADMIN_AUDIT_PAGE_SIZES`、`normalizeAdminAuditPageSize`、`adminAuditUrl` 与 `auditPage` 改造（复用 `reportPageNumbers` 与 `.admin-pager`，显式接收 `retentionDays`，不改动 `dashboardPage`），在 `src/app.js` 更新 `GET /admin/audit`；在 `test/app.test.js`（每个场景独立实例登录后仅清理 `audit` 表并校验会话有效）与 `test/views.test.js` 补全路由和视图测试。
 3. **Step 3 — 专用样式与响应式适配**：更新 `public/css/admin.css` 添加 `.tbl-audit` 规则及 `<= 720px` 重置规则，在 `test/views.test.js` 补充 CSS 契约测试，并使用本地临时实例在 1440px / 1280px / 1024px / 375px 视口实测验证列宽与无溢出。
 4. **Step 4 — 文档与版本收口**：更新 `docs/usage.md`、`README.md`、`CHANGELOG.md`、`package.json`、`package-lock.json`，运行 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过后提交 Code PR。
