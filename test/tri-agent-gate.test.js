@@ -106,6 +106,44 @@ test('门禁：两家 APPROVE 才通过', async () => {
   assert.equal(result.managed, true);
 });
 
+test('门禁：轻量分支仍要求有效纳管标记和同 SHA 的两家审批', async () => {
+  const branch = 'fix/issue-88-demo';
+  const head = { ref: branch, sha: SHA };
+  for (const body of [
+    '',
+    '<!-- tri-agent-managed\n{ invalid } -->',
+    managedBody({ branch }),
+    managedBody({ branch, plan_path: undefined }),
+    managedBody({ branch, phase: 'design', plan_path: null }),
+  ]) {
+    const result = await evaluateGate({ api: fakeApi({ pull: pr({ head, body }) }), prNumber: 112, expectedSha: SHA });
+    assert.equal(result.managed, true);
+    assert.equal(result.state, 'failure');
+  }
+  const pull = pr({ head, body: managedBody({ branch, plan_path: null }) });
+  const classification = classifyManagement(pull);
+  assert.equal(classification.phase, 'code');
+  assert.equal(classification.plan_path, null);
+  assert.equal(classification.branch_rule.mode, 'lite');
+  const receipts = { antigravity: receipt('antigravity'), opencode: receipt('opencode') };
+  const checked = [];
+  const api = {
+    async getPull() { return pull; },
+    async findReceipt({ sha, reviewer }) {
+      checked.push(sha);
+      const candidate = receipts[reviewer];
+      return candidate.checked_out_sha === sha ? { ok: true, receipt: candidate } : { ok: false, reason: '仅有旧 SHA 回执' };
+    },
+  };
+  receipts.opencode.checked_out_sha = BASE;
+  const result = await evaluateGate({ api, prNumber: 112, expectedSha: SHA });
+  assert.equal(result.state, 'failure');
+  assert.match(result.description, /旧 SHA 回执/);
+  receipts.opencode.checked_out_sha = SHA;
+  assert.equal((await evaluateGate({ api, prNumber: 112, expectedSha: SHA })).state, 'success');
+  assert.deepEqual(checked, [SHA, SHA, SHA, SHA]);
+});
+
 test('门禁：纳管 PR 缺一家回执仍阻塞', async () => {
   const result = await evaluateGate({
     api: fakeApi({ pull: pr({ body: managedBody() }), receipts: { antigravity: receipt('antigravity') } }),
@@ -1332,17 +1370,30 @@ test('prepare：新开发默认 OpenCode，断点续做保留原 Builder、复�
       'context-out': join(dir, '.tri-agent', 'context.json'),
       'existing-dir': join(dir, '.tri-agent', 'existing'),
     };
+    const readContext = () => JSON.parse(readFileSync(baseArgs['context-out'], 'utf8'));
+    const codeArgs = { ...baseArgs, action: 'implement_code' };
+    for (const standardArgs of [codeArgs, { ...codeArgs, 'skip-design': 'false' }]) {
+      await assert.rejects(() => prepare(standardArgs, { api }), /未找到.*已合并的方案文档/);
+    }
+    await prepare({ ...codeArgs, 'skip-design': true }, { api });
+    assert.match(readContext().branch, /^fix\/issue-88-/);
+    assert.equal(readContext().plan_path, null);
+    assert.equal(readContext().issue_body, '内容');
+    assert.deepEqual(readContext().reviewers, ['codex', 'antigravity']);
+
     mkdirSync(join(dir, 'docs/plans'), { recursive: true });
     writeFileSync(join(dir, 'docs/plans/issue-88-plan.md'), '# 方案\n');
-    await prepare({ ...baseArgs, action: 'implement_code' }, { api });
-    const readContext = () => JSON.parse(readFileSync(baseArgs['context-out'], 'utf8'));
+    await prepare(codeArgs, { api });
+    assert.match(readContext().branch, /^feat\/issue-88-/);
+    assert.equal(readContext().plan_path, 'docs/plans/issue-88-plan.md');
     assert.equal(readContext().builder, 'opencode');
     assert.deepEqual(readContext().reviewers, ['codex', 'antigravity']);
     assert.equal(readContext().revisions_used, 0);
     assert.equal(readContext().max_auto_revisions, 2);
     rmSync(join(dir, 'docs'), { recursive: true });
 
-    await prepare(baseArgs, { api });
+    await prepare({ ...baseArgs, 'skip-design': true }, { api });
+    assert.match(readContext().branch, /^design\/issue-88-/);
     assert.equal(readContext().builder, 'antigravity');
     assert.equal(readContext().revisions_used, 0);
     existing = existingPr;
@@ -2519,3 +2570,168 @@ function makeStoredZip(name, text) {
   eocd.writeUInt16LE(0, 20);
   return Buffer.concat([localRecord, centralRecord, eocd]);
 }
+
+test('轻量通道：发布、续做、修订与复审走同一纳管分支，可信发布拦截红线', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-lite-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const origin = join(dir, 'origin.git');
+  const work = join(dir, 'work');
+  const branch = 'fix/issue-88-demo';
+  const patch = join(dir, 'change.patch');
+  const context = join(dir, 'context.json');
+  const git = (...args) => execFileSync('git', args, { cwd: work, encoding: 'utf8', stdio: 'pipe' });
+  const remoteHead = () => git('ls-remote', '--heads', 'origin', branch).split('\t')[0];
+  const baseConfig = readFileSync(new URL('../.github/tri-agent.json', import.meta.url));
+  const makePatch = (path, content) => {
+    writeFileSync(join(work, path), content);
+    writeFileSync(patch, git('diff', '--binary', '--', path));
+    git('restore', '--', path);
+  };
+  const readContext = () => JSON.parse(readFileSync(context, 'utf8'));
+  const start = { action: 'implement_code', issue: '88', 'skip-design': true, 'context-out': context };
+  const review = { action: 'review_pr', pr: '112', 'context-out': context };
+  const submit = { context, patch };
+  let openPr = null;
+  let blockedSha;
+  const dispatches = [];
+  const writes = [];
+  const receiptCalls = [];
+  const getPr = () => ({ ...openPr, head: { ref: branch, sha: remoteHead() } });
+  const api = {
+    async getIssue() { return { number: 88, title: 'Demo', state: 'open', body: '唯一验收基线：修复显示。' }; },
+    async getPull() { return getPr(); },
+    async findOpenPullByHead(head) {
+      assert.equal(head, branch);
+      return openPr ? getPr() : null;
+    },
+    async createPull(args) {
+      assert.equal(args.head, branch);
+      writes.push('create');
+      openPr = pr({ body: args.body });
+      return getPr();
+    },
+    async updatePull(number, { body }) {
+      assert.equal(number, openPr.number);
+      writes.push('update');
+      openPr.body = body;
+    },
+    async dispatchWorkflow(workflow, ref, inputs) { dispatches.push({ workflow, ref, inputs }); },
+    async getPullFiles() { assert.fail('轻量复审不能寻找或读取候选方案文档'); },
+    async findReceipt({ sha, reviewer }) {
+      receiptCalls.push([sha, reviewer]);
+      if (sha !== blockedSha) return { ok: false };
+      const blocking = reviewer === 'codex' ? [{ location: 'app.js:1', detail: '修复显示边界' }] : [];
+      return { ok: true, receipt: { blocking, verdict: blocking.length ? 'REQUEST_CHANGES' : 'APPROVE' } };
+    },
+  };
+
+  mkdirSync(work);
+  git('init', '--bare', '-q', origin);
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'Tester');
+  git('config', 'user.email', 't@example.com');
+  for (const path of ['.github', 'discuss', 'deploy', 'src/db']) mkdirSync(join(work, path), { recursive: true });
+  writeFileSync(join(work, '.github/tri-agent.json'), baseConfig);
+  for (const path of ['app.js', 'discuss/worker.py', 'deploy/install.sh', 'src/db.js', 'src/db/migration.js']) {
+    writeFileSync(join(work, path), 'initial\n');
+  }
+  git('add', '.');
+  git('commit', '-qm', 'initial');
+  git('remote', 'add', 'origin', origin);
+  git('push', '-q', 'origin', 'main');
+  const saved = {
+    GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
+    GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+  };
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.GITHUB_REPOSITORY = 'o/r';
+  process.env.GITHUB_WORKSPACE = work;
+  delete process.env.GITHUB_OUTPUT;
+
+  await prepare(start, { api });
+  assert.equal(readContext().branch, branch);
+  assert.equal(readContext().plan_path, null);
+  assert.equal(readContext().max_auto_revisions, 2);
+  assert.deepEqual(readContext().reviewers, ['codex', 'antigravity']);
+  const out = join(dir, 'prompt.md');
+  renderPrompt({ context, out, template: new URL('../.github/prompts/dev.md', import.meta.url) });
+  assert.match(readFileSync(out, 'utf8'), /开发通道：轻量通道/);
+  assert.match(readFileSync(out, 'utf8'), /唯一验收基线：修复显示/);
+  assert.match(readFileSync(out, 'utf8'), /已合并方案：`（无）`/);
+
+  for (const path of ['.github/tri-agent.json', 'discuss/worker.py', 'deploy/install.sh', 'src/db.js', 'src/db/migration.js']) {
+    makePatch(path, 'changed\n');
+    await assert.rejects(() => publish(submit, { api }), (error) =>
+      error.message.includes(path) && error.message.includes('请先走标准 Design PR'));
+    assert.equal(remoteHead(), '');
+    git('reset', '--hard');
+  }
+  assert.deepEqual(writes, []);
+  assert.deepEqual(dispatches, []);
+
+  makePatch('app.js', 'first draft\n');
+  await publish(submit, { api });
+  blockedSha = remoteHead();
+  assert.equal(classifyManagement(getPr()).plan_path, null);
+  assert.equal(classifyManagement(getPr()).marker.revision_base_sha, blockedSha);
+  assert.deepEqual(writes, ['create', 'update']);
+
+  await prepare(start, { api });
+  assert.equal(readContext().retry_sha, blockedSha);
+  assert.deepEqual(receiptCalls, [[blockedSha, 'codex'], [blockedSha, 'antigravity']]);
+  makePatch('src/db.js', 'unsafe revision\n');
+  await assert.rejects(() => publish(submit, { api }), /高风险路径.*src\/db\.js/);
+  assert.equal(remoteHead(), blockedSha);
+  git('reset', '--hard');
+
+  makePatch('app.js', 'revised\n');
+  await publish(submit, { api });
+  const revisedSha = remoteHead();
+  assert.notEqual(revisedSha, blockedSha);
+  assert.deepEqual(dispatches, [blockedSha, revisedSha].map((sha) => ({
+    workflow: 'ci.yml', ref: 'main', inputs: { pr_number: '112', head_sha: sha },
+  })));
+  receiptCalls.length = 0;
+  await prepare(review, { api });
+  assert.equal(readContext().plan_path, null);
+  assert.equal(readContext().revisions_used, 1);
+  assert.deepEqual(readContext().reviewers, ['codex', 'antigravity']);
+  assert.deepEqual(receiptCalls, [revisedSha, blockedSha].flatMap((sha) => [[sha, 'codex'], [sha, 'antigravity']]));
+  assert.deepEqual(readContext().previous_review, {
+    sha: blockedSha,
+    blocking: [{ reviewer: 'codex', location: 'app.js:1', detail: '修复显示边界' }],
+  });
+  renderPrompt({
+    context, out, template: new URL('../.github/prompts/review-code.md', import.meta.url),
+    reviewer: 'codex', extra: 'PLAN_PATH=docs/plans/issue-88-untrusted.md',
+  });
+  assert.match(readFileSync(out, 'utf8'), /已合并方案：`（无）`/);
+  assert.match(readFileSync(out, 'utf8'), /修复显示边界/);
+
+  openPr = null;
+  await prepare(start, { api });
+  writeFileSync(patch, '');
+  await publish(submit, { api });
+  assert.equal(remoteHead(), revisedSha);
+  assert.equal(classifyManagement(getPr()).marker.revision_base_sha, revisedSha);
+
+  // 模拟 PR 创建前留下的分支，红线检查不能读取候选分支篡改过的配置。
+  openPr = null;
+  writeFileSync(join(work, '.github/tri-agent.json'), '{"require_design_paths":["path-that-matches-nothing"]}\n');
+  writeFileSync(join(work, 'src/db.js'), 'unsafe retained commit\n');
+  git('commit', '-qam', 'unsafe retained commit');
+  git('push', '-q', 'origin', branch);
+  const unsafeHead = remoteHead();
+  const writeCount = writes.length;
+  const dispatchCount = dispatches.length;
+  await assert.rejects(() => publish(submit, { api }), /高风险路径.*\.github\/tri-agent\.json.*src\/db\.js/);
+  assert.equal(remoteHead(), unsafeHead);
+  assert.equal(writes.length, writeCount);
+  assert.equal(dispatches.length, dispatchCount);
+});

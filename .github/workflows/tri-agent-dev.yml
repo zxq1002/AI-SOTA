@@ -35,6 +35,11 @@ on:
         description: 临时覆盖 Builder（codex / antigravity / opencode；留空使用 .github/tri-agent.json 默认值）
         required: false
         type: string
+      skip_design:
+        description: 跳过 Design PR，按 Issue 正文进入轻量通道（仅 implement_code）
+        required: false
+        type: boolean
+        default: false
       full_review:
         description: 对同一 head_sha 作废旧批准并全量重审（仅 review_pr）
         required: false
@@ -102,6 +107,7 @@ jobs:
           PR: ${{ inputs.pr_number }}
           BUILDER: ${{ inputs.builder }}
           FULL_REVIEW: ${{ inputs.full_review }}
+          SKIP_DESIGN: ${{ inputs.skip_design }}
         run: |
           set -euo pipefail
           args=(prepare --action "$ACTION" --context-out ".tri-agent/context.json" --existing-dir ".tri-agent/existing")
@@ -109,6 +115,7 @@ jobs:
           [ -n "$PR" ] && args+=(--pr "$PR")
           [ -n "$BUILDER" ] && args+=(--builder "$BUILDER")
           [ "$FULL_REVIEW" = "true" ] && args+=(--full-review)
+          [ "$ACTION" = "implement_code" ] && [ "$SKIP_DESIGN" = "true" ] && args+=(--skip-design)
           node scripts/ci/tri-agent-control.mjs "${args[@]}"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

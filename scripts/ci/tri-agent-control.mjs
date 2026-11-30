@@ -100,8 +100,12 @@ function loadConfig() {
   return config;
 }
 
+function isAutoRevision(message) {
+  return /\n\n(?:[^\n]+\n)*Tri-Agent-Revision:[ \t]+[12]$/.test(message.trimEnd());
+}
+
 function countRevisions(messages) {
-  return messages.filter((message) => /\n\n(?:[^\n]+\n)*Tri-Agent-Revision:[ \t]+[12]$/.test(message.trimEnd())).length;
+  return messages.filter(isAutoRevision).length;
 }
 
 async function countPullRevisions(api, pr, marker) {
@@ -121,6 +125,34 @@ async function countPullRevisions(api, pr, marker) {
   const commits = await api.listPullCommits(pr.number);
   const messages = new Map(commits.map(({ sha, commit }) => [sha, commit?.message || '']));
   return countRevisions([...messages.values()]);
+}
+
+async function readPreviousBlocking(api, pr, classification, reviewers) {
+  const cwd = WORKSPACE();
+  const message = runGit(['show', '-s', '--format=%B', pr.head.sha], { cwd, allowFailure: true });
+  if (!message || !isAutoRevision(message)) return null;
+  const sha = runGit(['rev-parse', '--verify', `${pr.head.sha}^`], { cwd, allowFailure: true });
+  if (!sha) return null;
+  const blocking = [];
+  for (const reviewer of reviewers) {
+    try {
+      const found = await api.findReceipt({
+        prNumber: pr.number,
+        sha,
+        phase: classification.phase,
+        builder: classification.builder,
+        reviewer,
+        issueNumber: classification.issue_number,
+        minRunId: classification.review_min_run_id,
+        minRunAttempt: classification.review_min_run_attempt,
+      });
+      if (found.ok) blocking.push(...found.receipt.blocking.map((item) => ({ reviewer, ...item })));
+    } catch {
+      // 历史回执只提供复审线索；当前 SHA 的双审仍照常执行。
+      console.warn(`未能读取 PR #${pr.number} 上轮 ${reviewer} 的审核意见`);
+    }
+  }
+  return blocking.length ? { sha, blocking } : null;
 }
 
 function projectVersion() {
@@ -171,6 +203,9 @@ function prBody({ marker, phase, builder, reviewers, issueNumber, planPath }) {
     `- Reviewer：${reviewers.map((reviewer) => `\`${reviewer}\``).join('、')}`,
     `- 关联议题：Relates to #${issueNumber}`,
   ];
+  if (parsePipelineBranch(marker.branch)?.mode === 'lite') {
+    lines.push('- 通道：轻量（以 Issue 正文为验收基线）');
+  }
   if (planPath) lines.push(`- 方案文档：\`${planPath}\``);
   lines.push(
     '',
@@ -195,8 +230,10 @@ export function parseRawDiff(raw) {
   return changes;
 }
 
-export function readIndexChanges(cwd = WORKSPACE()) {
-  const raw = execFileSync('git', ['-c', 'core.quotePath=false', 'diff', '--cached', '--raw', '--no-renames', '-z'], {
+export function readIndexChanges(cwd = WORKSPACE(), base = null) {
+  const args = ['-c', 'core.quotePath=false', 'diff', '--cached', '--raw', '--no-renames', '-z'];
+  if (base) args.push(base);
+  const raw = execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -252,6 +289,23 @@ export function validateChangedPaths(phase, files, issueNumber = null) {
 function readRemoteHead(branch) {
   runGit(['fetch', '--no-tags', '--prune', 'origin'], { cwd: WORKSPACE() });
   return runGit(['rev-parse', '--verify', `origin/${branch}`], { cwd: WORKSPACE(), allowFailure: true });
+}
+
+function checkLitePaths(cwd, baseBranch, stagedChanges) {
+  const baseRef = `origin/${baseBranch}`;
+  // 发布已获取远端 main，规则不能从候选分支或补丁读取。
+  const { require_design_paths: rules } = JSON.parse(runGit(['show', `${baseRef}:.github/tri-agent.json`], { cwd }));
+  if (!Array.isArray(rules) || !rules.length || rules.some((rule) => typeof rule !== 'string'
+      || !rule || rule.startsWith('/') || rule.includes('..') || rule !== rule.trim())) {
+    throw new Error('main 的 tri-agent.json 缺少有效的 require_design_paths，已停止轻量通道发布');
+  }
+  const mergeBase = runGit(['merge-base', baseRef, 'HEAD'], { cwd });
+  const paths = new Set([...readIndexChanges(cwd, mergeBase), ...stagedChanges].map(({ path }) => path));
+  const blocked = [...paths].filter((path) => rules.some((rule) =>
+    path === rule || (rule.endsWith('/') && (path === rule.slice(0, -1) || path.startsWith(rule)))));
+  if (blocked.length) {
+    throw new Error(`轻量通道命中高风险路径，已拒绝发布：${blocked.join('、')}。请先走标准 Design PR 流程；自动化禁止修改的控制面或敏感路径须由维护者处理。`);
+  }
 }
 
 function checkPatchFile(patchFile) {
@@ -474,7 +528,7 @@ export async function prepare(args, options = {}) {
       }
     }
     let planPath = classification.plan_path;
-    if (!planPath) {
+    if (!planPath && classification.branch_rule?.mode !== 'lite') {
       const files = (await api.getPullFiles(pr.number)).map((row) => row.filename);
       planPath = findChangedPlanFile(files, classification.issue_number);
     }
@@ -495,6 +549,9 @@ export async function prepare(args, options = {}) {
       revisions_used: revisionsUsed,
       full_review: fullReview,
     });
+    if (classification.phase === 'code' && revisionsUsed > 0 && toRun.length) {
+      context.previous_review = await readPreviousBlocking(api, pr, classification, toRun);
+    }
     if (fullReview) {
       // 全量复审在门禁受理后才推进轮次，以本次运行/尝试作为归档读取原始回执的轮次下限。
       context.review_min_run_id = context.run_id;
@@ -510,18 +567,19 @@ export async function prepare(args, options = {}) {
     if (issue.pull_request) throw new Error(`#${issueNumber} 是 PR，不是需求 Issue`);
     if (issue.state !== 'open') throw new Error(`Issue #${issueNumber} 不是打开状态`);
     const phase = action === 'draft_design' ? 'design' : 'code';
+    const lite = action === 'implement_code' && String(args['skip-design']) === 'true';
     const requestedBuilder = String(args.builder || '').trim();
     let builder = requestedBuilder
       ? normalizeAgent(requestedBuilder)
       : config.defaults[phase === 'design' ? 'design_builder' : 'code_builder'];
     if (!builder) throw new Error(`Builder 无效：${requestedBuilder}（只允许 ${AGENTS.join(' / ')}）`);
     const slug = slugifyTitle(issue.title);
-    let planPath;
+    let planPath = null;
     if (phase === 'design') {
       const merged = findPlanFile(issueNumber);
       if (merged) throw new Error(`方案文档已存在（${merged}），请改用 implement_code 或 review_pr`);
       planPath = `docs/plans/issue-${issueNumber}-${slug}.md`;
-    } else {
+    } else if (!lite) {
       planPath = findPlanFile(issueNumber);
       if (!planPath) throw new Error(`未找到 Issue #${issueNumber} 已合并的方案文档 docs/plans/issue-${issueNumber}-*.md`);
     }
@@ -534,7 +592,7 @@ export async function prepare(args, options = {}) {
       pr_number: null,
       head_sha: null,
       base_sha: runGit(['rev-parse', 'HEAD'], { cwd: WORKSPACE() }),
-      branch: `${phase === 'design' ? 'design' : 'feat'}/issue-${issueNumber}-${slug}`,
+      branch: `${phase === 'design' ? 'design' : lite ? 'fix' : 'feat'}/issue-${issueNumber}-${slug}`,
       plan_path: planPath,
       reviewers: legalReviewers(builder),
       existing_reviewers: [],
@@ -644,8 +702,12 @@ export function renderPrompt(args) {
       if (eq > 0) vars[pair.slice(0, eq).toUpperCase()] = pair.slice(eq + 1);
     }
   }
-  const planPath = vars.PLAN_PATH || context.plan_path || '';
-  vars.PLAN_CONTENT = planPath ? readText(join(WORKSPACE(), planPath)) : '';
+  const lite = parsePipelineBranch(context.branch)?.mode === 'lite';
+  const planPath = lite ? '' : (vars.PLAN_PATH || context.plan_path || '');
+  vars.WORKFLOW_MODE = lite ? '轻量通道' : '标准通道';
+  vars.PLAN_PATH = planPath || '（无）';
+  vars.PLAN_CONTENT = planPath ? readText(join(WORKSPACE(), planPath)) : '（无）';
+  vars.PREVIOUS_REVIEW = context.previous_review ? JSON.stringify(context.previous_review, null, 2) : '（无）';
   let text = readText(templateFile);
   if (!text) throw new Error(`提示词模板为空或不存在：${templateFile}`);
   // 只检查模板自身的占位符；展开后的正文（Issue/方案/修订输入）可能包含 {{示例}}，不得二次扫描。
@@ -691,6 +753,11 @@ export async function publish(args, options = {}) {
 
   const branch = args.branch || context.branch;
   if (!branch) throw new Error('缺少目标分支');
+  const branchInfo = parsePipelineBranch(branch);
+  const lite = branchInfo?.mode === 'lite';
+  if (lite && (phase !== 'code' || branchInfo.issue_number !== issueNumber || context.plan_path !== null)) {
+    throw new Error('轻量通道发布须匹配代码阶段、分支议题，且 plan_path 为 null');
+  }
   const baseBranch = 'main';
   const remoteHead = readRemoteHead(branch);
   if (!remoteHead && patchBytes === 0) throw new Error('补丁为空，且目标分支不存在，无法继续');
@@ -718,16 +785,21 @@ export async function publish(args, options = {}) {
   }
   runGit(['checkout', '-B', branch, remoteHead || `origin/${baseBranch}`], { cwd: WORKSPACE() });
 
-  let changed = [];
+  let stagedChanges = [];
   if (patchBytes > 0) {
     try {
       runGit(['apply', '--index', '--binary', patchFile], { cwd: WORKSPACE() });
     } catch (error) {
       throw new Error(`补丁无法应用到 ${branch}：${error.message}`);
     }
-    // 以真实索引为准：-z + quotePath=false 覆盖非 ASCII、重命名与删除，避免 numstat 的引号/重命名绕过。
-    const changes = readIndexChanges();
-    const { errors, paths } = validateChanges(phase, issueNumber, changes);
+    // 以真实索引为准，覆盖非 ASCII 路径、重命名和删除。
+    stagedChanges = readIndexChanges();
+  }
+  // 累计校验候选分支和本次暂存补丁，空补丁续做也不能复用含红线改动的分支。
+  if (lite) checkLitePaths(WORKSPACE(), baseBranch, stagedChanges);
+  let changed = [];
+  if (patchBytes > 0) {
+    const { errors, paths } = validateChanges(phase, issueNumber, stagedChanges);
     if (errors.length) throw new Error(`补丁路径校验失败：\n- ${errors.join('\n- ')}`);
     changed = [...new Set(paths)];
   }
@@ -771,7 +843,6 @@ export async function publish(args, options = {}) {
   const reviewers = legalReviewers(builder);
   if (pr) {
     let classification = classifyManagement(pr);
-    const branchInfo = parsePipelineBranch(branch);
     const ownsBranch = Boolean(branchInfo && branchInfo.phase === phase && branchInfo.issue_number === issueNumber);
     if (!classification.managed || (classification.error && !ownsBranch)) {
       throw new Error(`分支 ${branch} 已被非纳管 PR #${pr.number} 占用（${classification.error || '非流水线分支'}）`);

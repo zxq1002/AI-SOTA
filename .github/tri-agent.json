@@ -4,5 +4,6 @@
     "design_builder": "antigravity",
     "code_builder": "opencode"
   },
-  "max_auto_revisions": 2
+  "max_auto_revisions": 2,
+  "require_design_paths": [".github/", "scripts/ci/", "discuss/", "deploy/", "src/db/", "src/db.js"]
 }

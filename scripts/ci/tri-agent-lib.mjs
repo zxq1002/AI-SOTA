@@ -65,9 +65,13 @@ export function normalizeAgent(value) {
 }
 
 export function parsePipelineBranch(branch) {
-  const m = /^(design|feat)\/issue-(\d+)(?:-|$)/.exec(String(branch || ''));
+  const m = /^(design|feat|fix)\/issue-(\d+)(?:-|$)/.exec(String(branch || ''));
   if (!m) return null;
-  return { phase: m[1] === 'design' ? 'design' : 'code', issue_number: Number(m[2]) };
+  return {
+    phase: m[1] === 'design' ? 'design' : 'code',
+    issue_number: Number(m[2]),
+    ...(m[1] === 'fix' ? { mode: 'lite' } : {}),
+  };
 }
 
 /** 解析 PR 正文中的持久纳管标记；present 表示出现了标记片段，但可能无效。 */
@@ -93,6 +97,9 @@ export function parseManagedMarker(body) {
   if (!PHASES.includes(marker.phase)) errors.push('phase 无效');
   if (!AGENTS.includes(marker.builder)) errors.push('builder 无效');
   if (typeof marker.branch !== 'string' || !marker.branch.trim()) errors.push('branch 无效');
+  if (parsePipelineBranch(marker.branch)?.mode === 'lite' && marker.plan_path !== null) {
+    errors.push('轻量通道的 plan_path 必须为 null');
+  }
   if (marker.revision_base_sha !== undefined
       && (typeof marker.revision_base_sha !== 'string' || !COMMIT_SHA_RE.test(marker.revision_base_sha))) {
     errors.push('revision_base_sha 无效');
@@ -243,7 +250,7 @@ export function isStatusVisibleBefore(statusRow, deadlineMs, fallbackNow = null)
 /**
  * 门禁判定顺序：先判持久纳管身份，再查审核产物。
  * - 有有效标记：纳管；
- * - 标记损坏/缺失但分支命中 design/issue-<N> 或 feat/issue-<N>：仍按纳管处理并阻塞（Fail-Closed）；
+ * - 标记损坏/缺失但分支命中 design/issue-<N>、feat/issue-<N> 或 fix/issue-<N>：仍按纳管处理并阻塞（Fail-Closed）；
  * - 两者都不命中：普通人工 PR，豁免双审。
  */
 export function classifyManagement(pr) {
@@ -1213,6 +1220,9 @@ export async function syncManagedMarker({ api, prNumber, sha, issueNumber, phase
   }
 
   const normalizedPlanPath = planPath || null;
+  if (branchInfo?.mode === 'lite' && (!ownsBranch || normalizedPlanPath !== null)) {
+    throw new Error('轻量通道纳管标记必须匹配代码阶段、分支议题，且 plan_path 为 null');
+  }
   if (!classification.error && classification.marker) {
     const m = classification.marker;
     if (m.pr_number === pr.number
