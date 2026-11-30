@@ -33,8 +33,8 @@ Relates to #128
    - 在单次 SQLite 只读快照（`BEGIN DEFERRED`）内执行 `COUNT(*)`、总页数计算、页码钳制与 `ORDER BY id DESC LIMIT :limit OFFSET :offset` 查询；总数、页码、上一页/下一页与页码导航准确（仅 1 页时不渲染无效翻页控件，0 条时渲染空状态「暂无操作记录」且不渲染空表头）。
    - 分页 URL 只保留非默认参数（第 1 页省略 `page`，50 条省略 `pageSize`），切换 `pageSize` 后回到第 1 页，保留 `/admin/audit` 直达可用。
 4. **性能与质量门禁全部通过**：
-   - 完成基于合成数据的 SQLite 查询计划与延迟实测，验证在预期保留量及更高数据量下满足延迟目标；
-   - 新增 db、store、路由与视图/样式回归测试，`npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过。
+   - 完成基于合成数据的 SQLite 查询计划与延迟实测，以 **p95** 为达标统计量（同时记录中位数与最大值），验证在预期保留量及更高数据量下满足延迟目标；超限时不得默认放行，须按 §5.2 优化复测或由维护者明确接受；
+   - 新增 store、路由与视图/样式回归测试，`npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过。
 
 ---
 
@@ -42,8 +42,7 @@ Relates to #128
 
 ### 2.1 本次范围
 
-- **数据库只读快照辅助（`src/db.js`）**：在 `wrap(db)` 中新增不预先争抢写锁的只读事务方法 `readTx(fn)`（使用 `BEGIN DEFERRED`）。
-- **审计分页查询（`src/services/store.js`）**：新增审计专用的十进制正整数校验函数 `parseAuditPositiveInt(value, fallback)`，并改造 `listAudit(opts = {})` 在 `db.readTx` 单次只读快照内完成 `COUNT(*)`、页码钳制与 `ORDER BY id DESC LIMIT :limit OFFSET :offset`，返回 `{ rows, total, page, pageSize, pages }`。
+- **审计分页查询（`src/services/store.js`）**：新增审计专用的十进制正整数校验函数 `parseAuditPositiveInt(value, fallback)`，并改造 `listAudit(opts = {})`，在函数内部以 `BEGIN DEFERRED` 包裹固定的 `COUNT(*)` 与 `ORDER BY id DESC LIMIT :limit OFFSET :offset` 两条只读查询，返回 `{ rows, total, page, pageSize, pages }`；不新增通用数据库事务 API。
 - **路由层（`src/app.js`）**：更新 `GET /admin/audit` 读取并归一化 `req.query.page` 与 `req.query.pageSize`（白名单 `20/50/100/200`，默认 `50`）；页头使用中性文案，不从保留天数配置推导，避免配置来源不一致导致误报。
 - **审计视图与分页（`src/views/admin.js`）**：
   - 新增并导出 `ADMIN_AUDIT_PAGE_SIZES`、`ADMIN_AUDIT_DEFAULT_PAGE_SIZE`、`normalizeAdminAuditPageSize`、`adminAuditUrl`，仅用于操作记录页；复用既有紧凑页码算法 `reportPageNumbers` 与现有 `.admin-pager` 样式类名。
@@ -81,7 +80,7 @@ Relates to #128
 1. **查询参数安全**：Fastify 解析重复查询参数会生成数组；攻击者或脚本也可能传入超长字符串、小数（`2.5`）、十六进制（`0x10`）、科学计数法（`1e2`）、带前导零（`050`）、带后缀（`50abc`）、负数或超出安全整数范围的数字。审计页的 `page` 与 `pageSize` 必须禁止 `Number()` 宽松解析，严格限制为规范十进制正整数（以及 HTTP 层的精确白名单）。
 2. **快照一致性与分页漂移边界**：
    - `src/tasks.js` 可通过另一条数据库连接并发写入审计记录。若 `COUNT(*)` 与分页 `SELECT` 作为两次独立查询执行，同一响应内的 `total`、`pages` 末页判断与 `rows` 可能来自不同快照。
-   - **选定方案**：在 `src/db.js` 提供 `readTx(fn)`（`BEGIN DEFERRED`），在单次 SQLite WAL 只读快照中完成 `COUNT(*)`、`pages` 计算、`page` 钳制与 `LIMIT / OFFSET` 查询。这样既不会像 `db.tx`（`BEGIN IMMEDIATE`）那样预先争抢写锁导致与外部写连接互堵，又把 Issue 可接受的 `OFFSET` 分页漂移严格限定在**不同请求之间**，保证单次响应内部完全自洽。
+   - **选定方案**：不新增 `db.readTx` 等通用事务 API，也不复用 `db.tx` 的 `depth` 计数；仅在 `store.listAudit` 内部用 `BEGIN DEFERRED` 包裹固定的 `COUNT(*)` 与分页 `SELECT` 两条只读查询，在单次 SQLite WAL 只读快照中完成计数、`pages` 计算、`page` 钳制与取页。这样既不会像 `db.tx`（`BEGIN IMMEDIATE`）那样预先争抢写锁导致与外部写连接互堵，也把 Issue 可接受的 `OFFSET` 分页漂移严格限定在**不同请求之间**，保证单次响应内部完全自洽。
    - **游标取舍**：需求明确要求显示「第 x / y 页，共 n 条」、直接点击页码跳转且 SQL 使用 `COUNT(*)` + `LIMIT / OFFSET`，因此不采用无法任意跳页的纯 `id` 游标分页。
 3. **SQLite `COUNT(*)` 与深分页 `OFFSET` 性能边界**：
    - `audit.id` 为 `INTEGER PRIMARY KEY`，`ORDER BY id DESC LIMIT :limit OFFSET :offset` 按主键 B-tree 倒序扫描，无需文件排序；但 `LIMIT` 只限制返回行数，深分页仍需跳过 `OFFSET` 指定的行（复杂度 `O(offset + limit)`），且 `SELECT COUNT(*) FROM audit` 需统计全表记录数。
@@ -93,31 +92,28 @@ Relates to #128
 
 ## 4. 方案设计
 
-### 4.1 Step 1：只读快照事务辅助（`src/db.js`）
+### 4.1 Step 1：审计分页只读快照（`src/services/store.js`）
 
-在 `wrap(db)` 返回对象（L501–515 旁）新增 `readTx(fn)`，复用同一 `depth` 嵌套计数：
+不新增通用数据库事务 API，也不复用 `db.tx` 的 `depth` 计数。快照边界严格限制在 `store.listAudit` 内部的固定只读查询上，结构如下：
 
 ```js
-readTx(fn) {
-  if (depth > 0) return fn();
-  db.exec('BEGIN DEFERRED');
-  depth++;
-  try {
-    const r = fn();
-    db.exec('COMMIT');
-    return r;
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
-  } finally {
-    depth--;
-  }
-},
+db.exec('BEGIN DEFERRED');
+try {
+  const total = db.get('SELECT COUNT(*) AS n FROM audit').n;
+  // 计算 pages / 钳制 page
+  const rows = db.all('SELECT * FROM audit ORDER BY id DESC LIMIT :limit OFFSET :offset', params);
+  db.exec('COMMIT');
+  return { rows, total, page, pageSize, pages };
+} catch (e) {
+  try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+  throw e;
+}
 ```
 
-- **行为与并发保证**：
-  - 在 WAL 模式下，`BEGIN DEFERRED` 在 `BEGIN` 时不申请写锁也不会阻塞其他写连接（即使另一连接正持有 `BEGIN IMMEDIATE` 写事务）；当 `fn()` 内执行首条 `SELECT COUNT(*) AS n FROM audit` 时，SQLite 固定该事务的 WAL 读快照，随后的 `SELECT * FROM audit ...` 在同一快照下执行。
-  - 若外部调用已在 `db.tx(...)` 或 `db.readTx(...)` 中（`depth > 0`），直接复用外层事务而不嵌套 `BEGIN`。
+- **只读边界**：事务内只执行上述两条固定 `SELECT`，禁止任何写语句、`db.run` 或 `db.tx`。后续若需在审计页增加写操作，必须移到快照之外，不能把 `BEGIN DEFERRED` 当作可读写事务复用。
+- **并发保证**：WAL 模式下 `BEGIN DEFERRED` 在开始时只申请读锁，不会阻塞其他写连接（即使另一连接正持有 `BEGIN IMMEDIATE`）；首条 `SELECT COUNT(*)` 执行后固定 WAL 读快照，后续分页 `SELECT` 在同一快照下执行。
+- **禁止嵌套与静默复用**：若调用时连接已处于事务中，`BEGIN DEFERRED` 会直接失败，不会被 `depth` 静默吞掉。`listAudit` 只允许在请求处理顶层调用；当前唯一调用点 `GET /admin/audit` 满足该约束。
+- **异常可恢复**：任一步骤抛错时执行 `ROLLBACK` 并保留原始异常，回滚失败不覆盖原始异常；测试需验证失败后同一连接仍可正常开启下一次事务和执行 `listAudit`。
 
 ### 4.2 Step 2：数据查询层（`src/services/store.js`）
 
@@ -154,10 +150,8 @@ readTx(fn) {
      const input = typeof opts === 'number' ? { pageSize: opts } : (opts && typeof opts === 'object' ? opts : {});
      const parsedSize = parseAuditPositiveInt(input.pageSize, AUDIT_DEFAULT_PAGE_SIZE);
      const pageSize = Math.min(parsedSize, AUDIT_MAX_PAGE_SIZE);
-     if (typeof db.readTx !== 'function') {
-       throw new TypeError('listAudit 需要 db.readTx 提供的只读快照事务');
-     }
-     return db.readTx(() => {
+     db.exec('BEGIN DEFERRED');
+     try {
        const total = db.get('SELECT COUNT(*) AS n FROM audit').n;
        const pages = Math.max(1, Math.ceil(total / pageSize));
        const page = Math.min(parseAuditPositiveInt(input.page, 1), pages);
@@ -165,11 +159,16 @@ readTx(fn) {
          'SELECT * FROM audit ORDER BY id DESC LIMIT :limit OFFSET :offset',
          { limit: pageSize, offset: (page - 1) * pageSize }
        );
+       db.exec('COMMIT');
        return { rows, total, page, pageSize, pages };
-     });
+     } catch (e) {
+       try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+       throw e;
+     }
    }
    ```
-   - **`readTx` 是必需契约，不设静默回退**：`createStore` 只接受 `openDb()` 返回的包装对象（`wrap` 统一提供 `readTx`）。若测试替身或未来适配器未实现 `readTx`，`listAudit` 立即抛出 `TypeError`，不得退化为两条独立查询；任何替代适配器必须提供等价的单快照保证。
+   - **快照只限固定只读查询**：`BEGIN DEFERRED` 只包裹上述两条 `SELECT`，不在其中执行写语句或调用 `db.tx`；连接已处于事务中时 `BEGIN DEFERRED` 直接失败，不做嵌套或静默复用。当前唯一调用点 `GET /admin/audit` 位于请求处理顶层。
+   - **异常后连接可复用**：`ROLLBACK` 失败不覆盖原始异常；测试需覆盖“查询抛错后同一连接仍能开启下一次事务并正常执行 `listAudit`”。
    - **Store 层 vs HTTP 层 `pageSize` 契约明确区分**：
      - **Store 层**：接受任意 `1..200` 的正整数 `pageSize`（兼容内部或单测传 `listAudit(10)`、`listAudit({ pageSize: 20 })`），超过 `200` 硬截断至 `200`（如 `listAudit(300)` 或 `listAudit({ pageSize: 999999 })` 返回 200 条）；负数、`0`、小数、十六进制、科学计数法、非标量或超长输入一律回退 `50`（绝不归一化为 `1`）。
      - **HTTP 层**：仅允许 `[20, 50, 100, 200]` 白名单（见 §4.3），不在白名单的值（如 `10`、`30`、`-50`、`999`、数组等）在路由层即回退为 `50`，再传入 `store.listAudit`。
@@ -313,7 +312,7 @@ readTx(fn) {
 
 ### 5.1 自动化回归测试清单
 
-1. **DB 与 Store 层分页、校验、快照隔离测试（`test/store.test.js`）**：
+1. **Store 层分页、校验与快照隔离测试（`test/store.test.js`）**：
    - `parseAuditPositiveInt` 与边界验证：
      - 合法十进制正整数（`1`、`2`、`'2'`、`' 50 '`、`'999999'`）精确解析。
      - 非法输入在多页数据（如 120 条、`pageSize=50`、共 3 页）上逐一验证实际落到的页码与返回区间：
@@ -323,9 +322,11 @@ readTx(fn) {
        - `pageSize` 为 `-5`、`'-10'`、`0`、`2.5`、`'2.5'`、`'0x32'`、`'5e1'`、`'50abc'`、`['20']`、`'9'.repeat(100)` → 全部回退 **`50`**（返回 50 条），绝不归一化为 `1`。
        - `pageSize` 为 `10`、`20` → 返回对应条数；`pageSize: 999999` 或旧调用 `listAudit(300)` → 硬上限截断为 **`200`** 条。
    - 多页排序与完备性：预置 120 条记录验证第 1 页（`120→71`）、第 2 页（`70→21`）、第 3 页（`20→1`），跨页合并无重复无遗漏；预置 320 条记录验证可翻到第 7 页读取最早记录（`20→1`）；空表（0 条）返回 `{ rows: [], total: 0, page: 1, pageSize: 50, pages: 1 }`。
-   - **单次只读快照与不争抢写锁测试**（基于临时目录文件库 `openDb(file)` 双连接）：
-     - 连接 2 持有 `BEGIN IMMEDIATE` 写事务期间，连接 1 调用 `store.listAudit()`（`db.readTx` / `BEGIN DEFERRED`）立即成功返回，不触发 `SQLITE_BUSY`；
-     - 在连接 1 执行 `listAudit` 的 `COUNT(*)` 之后、`SELECT` 之前，通过包装 `db.get` 触发连接 2 提交一条新 `INSERT INTO audit`；断言连接 1 返回的 `total` 与 `rows` 均属于提交前的同一快照（`total` 不比实际多 1，首行也不包含刚插入的新行）。
+   - **单次只读快照、写锁不阻塞与异常恢复测试**（基于临时目录文件库 `openDb(file)` 双连接）：
+     - 连接 2 持有 `BEGIN IMMEDIATE` 写事务期间，连接 1 调用 `store.listAudit()`（内部 `BEGIN DEFERRED`）立即成功返回，不触发 `SQLITE_BUSY`；
+     - 在连接 1 执行 `listAudit` 的 `COUNT(*)` 之后、`SELECT` 之前，通过包装 `db.get` 触发连接 2 提交一条新 `INSERT INTO audit`；断言连接 1 返回的 `total` 与 `rows` 均属于提交前的同一快照（`total` 不比实际多 1，首行也不包含刚插入的新行）；
+     - 临时把连接 1 的 `db.get` 替换为抛错函数，调用 `listAudit` 必须抛错且触发 `ROLLBACK`；恢复 `db.get` 后，同一连接的下一次 `listAudit` 与 `db.tx` 写入必须成功，证明失败事务没有残留；
+     - 在 `db.tx` 内调用 `listAudit` 必须直接失败（`BEGIN DEFERRED` 拒绝嵌套），不得静默复用外层事务。
 2. **路由与参数归一化测试（`test/app.test.js`）**：
    - **独立测试库与登录后清理夹具**：由于 `POST /admin/login` 会写入一条 `login.ok`（`src/app.js:759`），空表、10 条、120 条、320 条每个场景均使用各自独立的 `makeIsolatedAdmin()` 测试库；登录后仅执行 `iso.db.run('DELETE FROM audit')`（保留 `sessions`），并先断言 `SELECT COUNT(*) AS n FROM audit` 为 `0` 且访问 `/admin/audit` 返回 `200`（未触发 302 跳转登录，验证会话仍有效），再保持空表或插入精确数量样本。
    - 鉴权保持：未登录访问 `GET /admin/audit` 仍 302 跳转 `/admin/login`。
@@ -354,13 +355,18 @@ readTx(fn) {
    - **数据量档位**：
      1. 预期 365 天保留量：**20,000 条**（按日均 ~55 条后台/接口操作估算）；
      2. 更高压力保留量：**200,000 条**（10 倍冗余）。
-   - **采集指标**（每档先预热 3 次再重复测量 20 次 `store.listAudit({ page, pageSize: 50 })`，记录中位数与 p95/最大耗时，并记录 `EXPLAIN QUERY PLAN`）：
+   - **采集指标与统计量**（每档先预热 3 次再重复测量 20 次 `store.listAudit({ page, pageSize: 50 })`，记录中位数、p95 与最大值，并记录 `EXPLAIN QUERY PLAN`）：
      - `SELECT COUNT(*) AS n FROM audit` 的查询计划与耗时；
      - 首页（`page = 1`, `OFFSET 0`）查询计划与 `listAudit` 单快照总耗时；
      - 末页（`page = pages`, `OFFSET total - 50`）查询计划与 `listAudit` 单快照总耗时。
-   - **可接受延迟门槛与超限处理**：
-     - 可接受阈值：20,000 条下，单次 `listAudit` 首页 `<= 30 ms`、末页 `<= 50 ms`；200,000 条下，首页 `<= 150 ms`、末页 `<= 300 ms`。
-     - 超限处理：若实测超过上述阈值，须在代码 PR 中如实记录测量数据与瓶颈分析（`COUNT(*)` 全扫描 vs `OFFSET` 跳过行），不擅自修改 `audit` 表结构或引入非预期迁移，由维护者评估是否缩短 `AUDIT_RETENTION_DAYS` 或在后续独立 Issue 中引入 `id` 范围游标 / 覆写计数策略。
+   - **可接受延迟门槛（以 p95 为准）**：
+     - 20,000 条：单次 `listAudit` 首页 p95 `<= 30 ms`、末页 p95 `<= 50 ms`；
+     - 200,000 条：首页 p95 `<= 150 ms`、末页 p95 `<= 300 ms`；
+     - 中位数与最大值同时记录用于定位抖动；单次最大值不参与放行判定，但若最大值超过 p95 阈值的 3 倍，需在 PR 中说明原因与复测结果。
+   - **超限处理（不得默认放行）**：
+     1. 首先在本次范围内优化并复测：确认 `ORDER BY id DESC` 未产生额外排序、COUNT 与分页查询命中预期索引、快照内无重复查询；同步 SQLite 查询是单线程阻塞，需说明对事件循环的影响。
+     2. 优化后仍超过 p95 阈值时，代码 PR 必须如实记录两档数据、查询计划与瓶颈分析，并暂停等待维护者书面决定：明确接受当前延迟（记录接受理由与适用数据量），或另开独立 Issue 引入 `id` 范围游标/覆写计数策略。
+     3. 不得擅自修改 `audit` 表结构、索引或缩短 `AUDIT_RETENTION_DAYS` 来“通过”基准；保留策略调整留待独立决策。
 
 2. **Issue 验收条件逐条映射与浏览器核验**：
 
@@ -371,7 +377,7 @@ readTx(fn) {
 | 长「操作人」「对象」换行不无限撑宽、不 CSS 截断 | `table-layout: fixed` + `overflow-wrap: anywhere`，无 `ellipsis`/`overflow: hidden` | 自动化视图测试 + 浏览器实测 |
 | `<= 720px` 手机卡片布局与 `data-label` 正常，窄屏长详情不溢出卡片 | `@media (max-width: 720px)` 重置 `.tbl-audit`，`thead`/`tbody` 5 列结构不变；`.tbl-audit .evt-fold > summary` 覆盖 `nowrap` 允许换行，`.evt-fold`/`.evt-msg` 限 `max-width: 100%` | Headless Chrome 在 `375×812` 与 `280×653` 视口实测 `::before` `data-label` 及超 300 字长详情收起/展开两种状态均保持在 `.tbl tr` 卡片边界内且无横向溢出 |
 | 常规数据详情列无大片空白或异常折行 | 前 4 列按实测内容贴合定宽（152/152/156/196px），详情列 478px | 浏览器对比常规数据渲染 |
-| 分页全部 8 项验收点 | `db.readTx` + `store.listAudit`（`COUNT(*)` + `LIMIT/OFFSET`）+ `parseAuditPositiveInt` + `normalizeAdminAuditPageSize` + `adminAuditUrl` + 空状态 | `test/store.test.js`、`test/app.test.js`、`test/views.test.js` |
+| 分页全部 8 项验收点 | `store.listAudit` 内的 `BEGIN DEFERRED` 快照（`COUNT(*)` + `LIMIT/OFFSET`）+ `parseAuditPositiveInt` + `normalizeAdminAuditPageSize` + `adminAuditUrl` + 空状态 | `test/store.test.js`、`test/app.test.js`、`test/views.test.js` |
 | 质量门禁 | `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` | CI 自动门禁与本地命令执行 |
 
 ---
@@ -382,7 +388,7 @@ readTx(fn) {
 
 | 风险 | 影响 | 缓解措施 |
 |---|---|---|
-| 跨请求期间并发写入导致 `OFFSET` 翻页位移 | 用户从第 1 页翻到第 2 页时可能看到第 1 页末条重复出现 | 单次请求内已通过 `db.readTx`（`BEGIN DEFERRED`）锁定同一快照，保证同页总数与行完全自洽；跨请求轻微位移在后台审计查阅场景可接受。 |
+| 跨请求期间并发写入导致 `OFFSET` 翻页位移 | 用户从第 1 页翻到第 2 页时可能看到第 1 页末条重复出现 | 单次请求内已通过 `listAudit` 内的 `BEGIN DEFERRED` 锁定同一快照，保证同页总数与行完全自洽；跨请求轻微位移在后台审计查阅场景可接受。 |
 | 外部进程写锁竞争 | 若采用 `BEGIN IMMEDIATE` 读分页会与 `src/tasks.js` 写锁冲突 | 选用 `BEGIN DEFERRED` 只读事务，不申请写锁；并在 `test/store.test.js` 中显式测试并发写事务下的无阻塞读取。 |
 | 移动端 `<= 720px` 样式优先级覆盖失败 | 手机端表格仍保持 `min-width: 936px` 导致页面横向溢出 | 将 `@media (max-width: 720px) { .tbl-audit ... }` 置于 `.tbl-audit` 基础规则之后，并在 CSS 契约测试与 375px 浏览器中双校验。 |
 | `public/js/admin.js` 列索引错位 | 手机卡片 `data-label` 错位或缺失 | `<colgroup>` 不影响 `thead th` 与 `tbody tr.children`，保持 5 个 `<th>` 与 5 个 `<td>` 严格一一对应。 |
@@ -404,7 +410,7 @@ readTx(fn) {
 
 代码阶段建议按以下可独立验证的小步顺序推进：
 
-1. **Step 1 — 只读快照与 Store 分页校验**：在 `src/db.js` 增加 `readTx(fn)`（`BEGIN DEFERRED`），在 `src/services/store.js` 新增 `parseAuditPositiveInt` 并改造 `listAudit`（保持 `pageInteger` 不变）；在 `test/store.test.js` 补充十进制正整数校验、多页落页区间、上限截断、并发读写快照隔离测试，并执行临时文件库合成数据基准测试。
+1. **Step 1 — 只读快照与 Store 分页校验**：在 `src/services/store.js` 新增 `parseAuditPositiveInt`，改造 `listAudit` 在函数内用 `BEGIN DEFERRED` 包裹固定的 `COUNT(*)` 与分页 `SELECT`（保持 `pageInteger` 不变，不新增 `src/db.js` 事务 API）；在 `test/store.test.js` 补充十进制正整数校验、多页落页区间、上限截断、快照隔离、异常回滚后可复用及嵌套事务拒绝测试，并执行临时文件库合成数据基准测试。
 2. **Step 2 — 审计视图与路由**：在 `src/views/admin.js` 新增 `ADMIN_AUDIT_PAGE_SIZES`、`normalizeAdminAuditPageSize`、`adminAuditUrl` 与 `auditPage` 改造（复用 `reportPageNumbers` 与 `.admin-pager`，页头使用中性文案，不改动 `dashboardPage`），在 `src/app.js` 更新 `GET /admin/audit`；在 `test/app.test.js`（每个场景独立实例登录后仅清理 `audit` 表并校验会话有效）与 `test/views.test.js` 补全路由和视图测试。
 3. **Step 3 — 专用样式与响应式适配**：更新 `public/css/admin.css` 添加 `.tbl-audit` 规则（含 `.evt-fold > summary` 换行覆盖）及 `<= 720px` 重置规则，在 `test/views.test.js` 补充 CSS 契约测试，并使用本地临时实例在 1440px / 1280px / 1024px / 375px / 280px 视口实测验证列宽、长详情收起/展开态卡片边界与无溢出。
 4. **Step 4 — 文档与版本收口**：更新 `docs/usage.md`、`README.md`、`CHANGELOG.md`、`package.json`、`package-lock.json`，运行 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过后提交 Code PR。
