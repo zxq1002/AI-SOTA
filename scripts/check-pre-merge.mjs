@@ -9,6 +9,8 @@
  *    docs/ 文档未修改时保留原项目版本基线；内容修改时更新为当前项目版本，不要求未变更文档跟随站点版本升级；
  * 3. 代码改动需要检查文档是否需要同步更新，避免文档内容陈旧。
  *
+ * 更新面向开发或审核的校验规则时，同步 scripts/ci/tri-agent-control.mjs 中供四份提示词共用的 PROJECT_RULES。
+ *
  * 用法：
  *   node scripts/check-pre-merge.mjs
  *   node scripts/check-pre-merge.mjs --strict

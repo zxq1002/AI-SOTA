@@ -31,6 +31,12 @@ Issue 正文：
 {{PREVIOUS_REVIEW}}
 ```
 
+## 项目规则与按需阅读
+
+{{PROJECT_RULES}}
+
+需要核实模块或测试方式时，查阅 `docs/development.md` 对应部分。涉及安全、鉴权、公开输入、OAuth 或执行器隔离时，查阅 `docs/security.md` 相应小节。仅当改动涉及自检脚本时，才查阅 `scripts/check-pre-merge.mjs`。
+
 ## 审核方式
 
 - **只读审核**：不得修改、创建或删除任何文件，不得安装依赖，不得执行会写工作区或访问真实凭据的命令。
@@ -52,8 +58,7 @@ Issue 正文：
 
 - 标准通道核对已合并方案及其偏差说明。轻量通道无方案文档，以 Issue 正文为唯一验收基线，并核对是否触及 `.github/tri-agent.json` 的 `require_design_paths`。
 - 正常、边界、失败路径是否有回归测试；测试是否可能因日期、时区、网络或环境而假绿/假红。
-- 版本与文档是否同步：`package.json`/`package-lock.json`/`CHANGELOG.md`/`README.md`/`docs/*.md`；执行器改动是否提升 `discuss/worker.py` 的 `VERSION`。
-- 是否包含敏感信息、真实凭据、生产数据或不应入库的文件。
+- 核对上述项目规则及相关敏感信息、生产数据与不应入库的文件。
 - 是否修改了控制面：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、部署凭据。
 - PR 是否使用 `Relates to #N` 普通引用；不得使用自动关单关键字。
 - `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 的结论是否可信；是否存在条件跳过导致的假绿。

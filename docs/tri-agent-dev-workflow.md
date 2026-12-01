@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.47.0 · 更新日期 2026-12-01 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.48.0 · 更新日期 2026-12-01 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-01；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -65,6 +65,12 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 分发器在 GitHub 托管 Runner 上运行，PR 合并使用可信的 `pull_request_target: closed` 定义，只检出 `main`。它从 GitHub 读取当前 Issue/PR 记录，并使用来源 Issue 或 PR 上的 Actions 机器人登记避免重复派发。若登记后派发失败或运行缺失，先核对 Actions 和目标 PR，再使用对应手动入口恢复。正常接力开始后直接跟进其 Actions 运行。
 
 启用自动部署后，现有部署队列接收关联 Issue 编号和触发 PR 的合并 SHA，默认 `skip_agents=true`。部署前管理员仍需开启维护并保持至健康核验通过，详见[部署文档](deployment.md#讨论组配套升级与回退)。线上发布版本不明、实际部署范围含高风险改动、`main` 已推进、生产有在途讨论或维护检查失败，均停止自动部署。此时先核对 Actions，再按手动流程择机部署。正常手动部署调用时省略 `auto_merge_sha`。
+
+### 1.3 提示词与执行耗时
+
+四份提示词内联合并前校验和安全规则摘要。方案在「方案设计」开头列出改动路径、关键函数或路由、对应测试文件，供后续审核和实现按需查阅。自动修订从第 1 次开始，优先处理阻塞项关联的文件和章节。规则变更时同步 `scripts/ci/tri-agent-control.mjs` 的 `PROJECT_RULES`，CI 仍执行完整的合并前自检。
+
+Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印工具名、耗时秒数和退出码。两家 Reviewer 各有一条计时，便于区分模型耗时与工作排队。流程仍按现有次序运行。
 
 ## 2. Runner 与权限隔离
 
@@ -151,7 +157,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 - 每次都以当前 SHA 的两家有效回执判定。任一家缺席或失败就暂停，现有有效批准可由 `review_pr` 补审复用。
 - 收齐后仍有阻塞且额度未用尽，原 Builder 定向修订。设计 PR 与代码 PR 各有 **2 次**，从创建 PR 时的初始 SHA 之后开始统计成功推送的修订提交。复用旧分支新开 PR 从 0 开始。同一 PR 关闭后重开沿用原次数。空补丁、推送失败、仅补审和归档重跑均不计数。
-- 代码复审读取上轮有效回执的阻塞意见作为核对线索，仍独立审核新 SHA。阻塞意见需说明触发路径、实际后果和最小修正方式。
+- 方案和代码的自动修订复审读取上轮有效回执中的阻塞意见作为核对线索，仍独立审核新 SHA。每条阻塞意见需说明触发路径、实际后果和最小修正方式。
 - 可信发布 Job 对新 SHA 触发 CI 和双审。两家给出有效批准无阻塞且该 SHA 的 `ci`、`tri-agent-gate` 均通过后，由维护者人工合并。
 - `review_pr` 带 `full_review=true` 时，`prepare` 仅按 `(run_id, run_attempt)` 预校验轮次单调递增，并携带受理截止时间戳（`deadline_ms`）与确认截止时间戳（`confirm_deadline_ms`）派发 `tri-agent-gate.yml`（`mode=pending`）；全量复审轮次推进、`pending` 两段式占位/确认、纳管元数据同步（`mode=sync-marker`）与最终裁决全部收敛于 `tri-agent-gate.yml` 的 PR 级严格串行入口（`cancel-in-progress: false`）；`begin-full-review` 拒绝超时后的迟到占位并按数值比较 `(run_id, run_attempt)` 拒绝旧轮次重跑回退，先写临时占位 `全量复审占位 #<run_id>.<run_attempt>` 并确认其成为目标 SHA 最新生效状态后，再次复核截止时间（若跨过截止时间则保持原轮次、以有界重试补记 `failure` 并如实反馈是否关闭后返回未受理）才推进 PR 纳管标记（写失败则保持本次申请未受理）；`PATCH` 返回后重新核验 PR/SHA/轮次仍一致并发布显式受理确认状态 `全量复审已受理 #<run_id>.<run_attempt>`；随后以该状态在 GitHub 的 `created_at` 可见时间（对齐整秒、严格早于截止）判断是否生效；确认优先使用 POST 201 返回记录，回读 503 时不以 failure 撤销已成功写入的确认；`prepare` 查询 503 时在确认窗口内有界重试，主窗口末次查询失败（即使此前未读到占位）也会在剩余确认窗口内继续有界重试。若确认在截止后才可见（即使 HTTP 响应在截止前发起），则保留已单调递增的新轮次（绝不回退），在串行入口内以有界重试补写可重试 `failure` 并如实返回收口结果（持续失败时明确提示占位可能残留及重试指引）；`publish` 发现已有纳管标记元数据无变化时跳过正文更新，确需更新时也通过 `mode=sync-marker` 读取最新正文并保留现有复审轮次；`prepare` 仅在确认状态 `created_at < confirm_deadline_ms`（以可见时间为准，而非查询/HTTP 响应时间）且 PR 纳管标记轮次、`tri-agent-gate` 最新生效状态为 `全量复审已受理 #<run_id>.<run_attempt>` 后，才删除历史权威回执并启动两家重审；任一家缺失/失败都保持阻塞，旧批准不会被复用。
 
