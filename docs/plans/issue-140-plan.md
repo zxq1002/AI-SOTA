@@ -121,7 +121,7 @@ Relates to #140
 
 1. **复用 `MarkdownIt` 与 `parseFrontMatter` 替代无容器感知的逐行正则**：
    - 引入 `MarkdownIt({ html: true, linkify: true })`（与 `src/lib/markdown.js`、`src/lib/report-length.js` 一致）及 `parseFrontMatter`（`try { body = parseFrontMatter(body).content; } catch {}`，使合法 front matter 被剥离、非法 front matter 与站点一致按正文处理）。
-   - 将 `body` 统一 `\r\n?` → `\n`，切分 `lines = normalized.split('\n')`，并以确保结尾含 `\n` 的 `src = normalized.endsWith('\n') ? normalized : normalized + '\n'` 调用 `md.parse(src, {})` 获取 `tokens`。该预处理抽取为共享 helper `parseBodyTokens(body)`，`report-length.js` 复用；`countReportBodyWords` 不得直接 `parser.parse(body)`，否则末尾无换行的未闭合围栏会被 map 公式误判为闭合。
+   - 将 `body` 统一 `\r\n?` → `\n`，切分 `lines = normalized.split('\n')`，并以确保结尾含 `\n` 的 `src = normalized.endsWith('\n') ? normalized : normalized + '\n'` 调用 `md.parse(src, {})` 获取 `tokens`。该预处理抽取为共享 helper `parseBodyTokens(body, parser)`，**由调用方传入自己的 MarkdownIt 实例**：`report-format-check.js` 传其 `md`，`report-length.js` 传已注册 `footnote` 的 `parser`，保持现有脚注用例（`正文[^a]` + `[^a]: ...` 仍计 2 字）；`countReportBodyWords` 不得直接 `parser.parse(body)`，否则末尾无换行的未闭合围栏会被 map 公式误判为闭合。
    - 对每个 `t.type === 'fence'` 词元计算：
      - `closed`：因 `src` 末行必含 `\n`，`markdown-it` 对每行内容均在 `t.content` 保留一个 `\n`，故闭合围栏精确满足 `Array.isArray(t.map) && t.map[1] - t.map[0] === contentLines + 2`（其中 `contentLines = t.content ? t.content.split('\n').length - 1 : 0`），而到达 EOF 或因父容器结束而自动终止的围栏满足 `t.map[1] - t.map[0] === contentLines + 1`（`closed = false`）。
      - `lang`：当 `t.markup[0] === '`'` 时取 `t.info.replace(/^[ \t]+|[ \t]+$/g, '').toLowerCase()`；若为 `'en'` 或 `'zh'` 则计入对应 `en_fences` / `zh_fences`（无论是否闭合，延续原语义）。
@@ -138,7 +138,7 @@ Relates to #140
 1. **提取可递归的正文收集辅助函数 `collectBodyParts(tokens, lines, parts, opts)`**：
    - 将当前 `countReportBodyWords` 的 `tokens` 遍历抽离为 `collectBodyParts(tokens, lines, parts, { topLevel = true, allowBilingual = true })`，返回结束时的 `atStart` 状态。
    - **仅当 `topLevel === true` 时**：保留首个一级标题（`!titleSeen && t.tag === 'h1' && atStart`）与文首元信息（`atStart && lines.every(METADATA)`）跳过逻辑；`topLevel === false`（`zh` 块内部）不跳过首个标题或前导行。
-   - **共享解析预处理**：`countReportBodyWords` 在调用 `parser.parse` 前必须使用与 `analyzeFencePairs` 相同的 `parseBodyTokens(body)`（统一换行并确保末尾 `\n`）；否则 `zh` 未闭合且末行无换行时，`t.content` 无换行、map 跨两行，`contentLines + 2` 会误判为闭合。
+   - **共享解析预处理**：`countReportBodyWords` 在调用 `parser.parse` 前必须使用与 `analyzeFencePairs` 相同的 `parseBodyTokens(body, parser)`（统一换行并确保末尾 `\n`，并传入各自注册了所需插件的实例）；否则 `zh` 未闭合且末行无换行时，`t.content` 无换行、map 跨两行，`contentLines + 2` 会误判为闭合。
    - **章节排除作用域隔离**：`excludedLevel` 归属单次 `collectBodyParts` 调用。外层 `## 目录`、`## 附录`、`## 参考文献`、`## 更新历史` 的排除状态覆盖其下的双语围栏；`zh` 块内部出现小节标题不会污染外层。
 2. **同容器配对 `zh` 围栏识别与计数（`isPairedZhFence`）**：
    - 在 `excludedLevel === null && allowBilingual` 下遇到 `t.type === 'fence'` 时检查：
@@ -171,7 +171,7 @@ Relates to #140
           - 类型 6（标准块级 HTML 标签）与类型 7（仅在 `not in_paragraph` 时启动的单标签起止行）：延续至下一个 `_is_blank_line` 结束。
        3. **容器回退与懒惰续行**：处于子容器帧时，若当前行不满足该容器续行条件（如非引用行且非可懒惰续行段落，或 `leading_cols < frame.indent` 且不能懒惰续行段落），逐层弹出退出的子容器帧（随之终止其中未闭合的 `active_fence`/`active_html`），再在外层帧重新判定该行。
        4. **缩进代码块**：在 `not in_paragraph` 且相对当前容器 `leading_cols - frame_indent >= 4` 时标记缩进代码块并跳过；在 `in_paragraph` 下 `>= 4` 属段落续行同样不打开围栏。围栏开栏可中断段落（CommonMark），因此 `in_paragraph` 不阻止 fence 启动；它只影响缩进代码块与类型 7 HTML 的启动。
-       5. **引用链接定义**：在 `not in_paragraph` 且无 `active_fence`/`active_html` 时，若行匹配 `^ {0,3}\[(?:\\.|[^\]\\\n])+\]:`（支持 `\]` 等转义标签）且 destination/title 符合 CommonMark 定义语法（支持同行或下一行标题、尖括号 destination），消费定义行（可多行）并保持在块起始状态：仅含定义的行不开启段落，后续非定义行才开启段落；**仅当行匹配上述定义起始形状（含 `]:`）但无法完整解析 destination/title 时**，才把当前容器标记为 `uncertain`，在该容器内禁用配对直到下一个空行或容器边界；普通链接 `[原文](https://example.com)` 不以 `]:` 结尾，不进入该回退，也不禁用配对。这保证 `[ref]: ...` 或 `[a\]]: ...` 后的类型 7 HTML 行仍在 `not in_paragraph` 下启动 HTML 块。
+       5. **引用链接定义**：在 `not in_paragraph` 且无 `active_fence`/`active_html` 时，若行匹配 `^ {0,3}\[(?:\\.|[^\]\\\n])+\]:`（支持 `\]` 等转义标签）且 destination/title 符合 CommonMark 定义语法（支持同行或下一行标题、尖括号 destination），消费定义行（可多行）并保持在块起始状态：仅含定义的行不开启段落，后续非定义行才开启段落。若行以 `^ {0,3}\[` 开头但本行尚无 `]:`，在最多 3 行内继续拼接标签行（允许标签内换行，不含空行），出现 `]:` 后按同一规则解析并消费；**仅当命中上述定义起始形状（含跨行后得到的 `]:`）但无法完整解析 destination/title 时**，才把当前容器标记为 `uncertain`，在该容器内禁用配对直到下一个空行或容器边界；普通链接 `[原文](https://example.com)` 不以 `]:` 结尾，不进入该回退，也不禁用配对。这保证 `[ref]: ...`、`[a\]]: ...` 与跨行标签后的类型 7 HTML 行仍在 `not in_paragraph` 下启动 HTML 块。
        6. **任意容器帧的围栏收集与严格配对**：每个容器帧维护最近一个已闭合的兄弟块；在任意帧（根、列表项、引用块）捕获并闭合的围栏块记录 `open_idx`、`close_idx`、`closed`、`char`、`fence_len`、`open_indent`（相对当前帧内容缩进）、`info`，并把 `zh` 与**同一帧内紧邻的已闭合 `en`**（间隔行先剥离当前容器引用前缀 `>` 与容器缩进后全部满足 `_is_blank_line`）配对，输出有效配对列表 `[(en_b, zh_b, frame_id), ...]`。引用块帧在围栏开闭与空行判定前先剥离当前层 `>` 前缀，列表帧按 `frame.indent` 归一；围栏内部的示例、HTML 块内部、缩进代码块、未闭合围栏不进入配对；退出容器时随容器销毁其未闭合状态。
 
 2. **拼接上下文中的展开安全性检查、英文去缩进提取与边界补全（`preprocess_bilingual_report(text, front_matter=None)`）**：
@@ -181,17 +181,18 @@ Relates to #140
      - `stripped`：反映**是否实际剥离了至少一对安全可展开且含非空白英文正文的双语块**。
    - 若 `pairs` 为空，直接返回 `BilingualPreprocessResult(text, False, False)`。
    - **容器状态随输出推进**：对 `body` 规范化换行并切分 `lines` 后，维护已确定输出的正文行 `out` 与 `state_out`（对 `out` 运行同一块状态机得到的容器帧栈、`active_fence`、`active_html`、段落与缩进代码状态，包含尚未结束的列表/引用容器）。每对（含列表/引用容器内的配对）的安全检查从 `state_out` 的克隆出发，而不是从顶层根状态出发。
-   - **原稿状态基线与实际待写文本**：预先按行扫描 `lines[:i]` 一次，得到每个行位点的 `orig_state[i]`（同一块状态机）；每对使用 `orig_state[zh_b["close_idx"] + 1]` 作为原稿基线，使用 `state_out` 的克隆作为候选基线。按最终写入规则生成 `candidate_block`：前边界空行（`out` 非空、`out[-1]` 非空、`en_lines[0]` 非空时补 `_container_blank(state_out.frames)`）→ `_dedent_fence_lines(en_lines, open_indent)`（保留当前帧容器缩进）→ 后边界空行（`en_lines[-1]` 非空且紧随的原文行非空时同样补 `_container_blank`）。`_container_blank` 返回仅含当前容器前缀的空行（顶层为 `""`，引用块为 `>`，列表内为对应缩进或 `    > ` 等组合前缀），**不得在引用块内插入裸空行**（会终止引用块）；由此 `> 导语`、英文、`> 分析` 展开后仍在同一引用块。若 `en` 或 `zh` 开栏行在反引号前含列表标记（`- `、`+ `、`* `、`1. ` 等），替换会删除创建容器的标记；候选文本必须保留该标记并重新缩进内容，无法保证时直接 `not safe_unwrap`。引用块前缀 `>` 可随 `en_lines` 原样保留。安全检查与最终写入必须使用同一个 `candidate_block`，不得只在检查时补空行。
+   - **原稿状态基线与实际待写文本**：预先按行扫描 `lines[:i]` 一次，得到每个行位点的 `orig_state[i]`（同一块状态机）；每对使用 `orig_state[zh_b["close_idx"] + 1]` 作为原稿基线，使用 `state_out` 的克隆作为候选基线。按最终写入规则生成 `candidate_block`：前边界空行（`out` 非空、`out[-1]` 非空、`en_lines[0]` 非空时补 `_container_blank(state_out.frames)`）→ `_dedent_fence_lines(en_lines, open_indent)`（保留当前帧容器缩进）→ 后边界空行（`en_lines[-1]` 非空且紧随的原文行非空时补 `_container_blank(state_after_en.frames)`，其中 `state_after_en` 是克隆 `state_out` 并推进 `en_lines` 后的状态）。这样 `> ```en` 自身开启引用块时，后边界是 `>` 而不是裸空行，引用块不会被切断。`_container_blank` 返回仅含当前容器前缀的空行（顶层为 `""`，引用块为 `>`，列表内为对应缩进或 `    > ` 等组合前缀），**不得在引用块内插入裸空行**；由此 `> 导语`、英文、`> 分析` 展开后仍在同一引用块。若 `en` 或 `zh` 开栏行在反引号前含列表标记（`- `、`+ `、`* `、`1. ` 等），替换会删除创建容器的标记；候选文本必须保留该标记并重新缩进内容，无法保证时直接 `not safe_unwrap`。引用块前缀 `>` 可随 `en_lines` 原样保留。安全检查与最终写入必须使用同一个 `candidate_block`，不得只在检查时补空行。
    - **`safe_unwrap` 判定（逐行后缀比较）**：
-     - `has_usable_en = any(line.strip() for line in en_lines)`；
+     - `has_usable_en = any(not _is_content_blank(line, pair_frame) for line in en_lines)`：`pair_frame` 是该对捕获围栏时的容器帧（包含开栏行自身创建的引用块/列表项，不能只看 `state_out`）；`_is_content_blank` 先剥离该帧的容器前缀（引用块 `>`、列表缩进）与围栏内容缩进，再按 ASCII 空白判定；引用块内仅有 `>` 的行不算英文正文，避免把唯一中文译文删除。
      - 候选侧从 `state_out` 克隆并按 `candidate_block` 推进；原稿侧从 `orig_state[zh_b["close_idx"] + 1]` 出发；随后对 `lines[zh_b["close_idx"] + 1:]` 的每一行同时推进两份状态；
      - 对每个非 ASCII 空行比较块分类（段落/标题/列表项/围栏/HTML/缩进代码）与容器路径；出现差异即 `not safe_unwrap`；
      - 若两份状态在某个非空行前完全一致（帧栈、`active_fence`/`active_html`、`in_paragraph`、缩进代码一致），后续行必然一致，可提前判定安全；
      - 扫描到文末时，比较两侧的**安全性状态**：`active_fence`、类型 1–5 `active_html`、缩进代码与容器帧栈必须一致，且候选不得新引入未闭合块；`in_paragraph` 允许因普通段落自然结束而不同（例如原稿以闭合围栏收尾、末尾无换行，候选以英文段落收尾）。类型 6–7 HTML 已在空行处终止，不计入差异。
      - `witness`（紧随的首个非空行）只作为快速拒绝路径，不能替代后缀比较与末尾状态比较；扫描遇到 `uncertain` 容器时保守保留该对。
    - **不可安全展开或无可用英文正文**：将 `lines[en_b["open_idx"] : zh_b["close_idx"] + 1]` 原样追加到 `out`，并把这段原文喂给 `state_out`，不剥离该对（外层 `en`/`zh` 围栏继续把内部未闭合块限定在英文块内，后续正文不会被吞）。
-   - **安全展开**：把 `candidate_block` 原样追加到 `out` 并喂给 `state_out`（包含前后边界空行）；`stripped_count += 1`。`state_out` 因而保留未结束的列表/引用容器，供下一对安全检查使用。
-   - 最后追加 `lines[cursor:]`，输出 `prefix + "\n".join(out)`。若 `stripped_count == 0` 或重组后正文为空，返回 `BilingualPreprocessResult(text, has_bilingual_pairs, False)`（原稿逐字节不变，但保留 `has_bilingual_pairs` 检测结果）；否则保留原文末换行风格返回 `BilingualPreprocessResult(processed_text, True, True)`。
+   - **安全展开**：把 `candidate_block` 原样追加到 `out` 并喂给 `state_out`（包含前后边界空行）；同时记录替换区间 `[en_open_start, zh_close_end)` 与按该区间原始 EOL 风格渲染的 `candidate_text`，`stripped_count += 1`。`state_out` 因而保留未结束的列表/引用容器，供下一对安全检查使用。
+   - **只替换配对区间，保留区间外字节**：不重新拼接规范化行；维护 `body` 原始字符串与每行起止偏移（保留 `\r\n`/`\n`），按替换区间从后往前应用 `candidate_text`，区间外内容逐字节原样保留。这样 CRLF 原稿中未配对围栏、普通代码块和普通段落不会被改成 LF。`candidate_text` 的行分隔使用该区间起始行原有的 EOL（无 EOL 时用 `\n`），插入的边界空行同此风格。
+   - 若 `stripped_count == 0` 或替换后正文为空，返回原稿 `text` 逐字节不变；否则返回 `prefix + 替换后的 body`，保留原文末换行风格。
    - **关键回归样例**：
      - **列表上下文未闭合围栏**：`- 前文\n```en\n    ```js\n    sample\n```\n```zh\n译文\n```\n  后续中文分析`。单独扫描英文片段时 4 空格在顶层是缩进代码块；但 `out` 中列表项未结束，展开后 4 空格相对列表正文只有 2 空格，会打开未闭合 `js` 围栏并吞掉 `  后续中文分析`。后缀比较在该行发现分类变化，判定不安全并保留该对。
      - **块段合并**：`En` 紧贴 `zh` 闭栏、后面紧跟 `  第一段`；若检查时不写入后边界空行，检查时是两段、落盘后却合并为一段。按实际 `candidate_block` 写入后边界空行，后缀比较确认 `  第一段` 仍是独立段落。
@@ -224,7 +225,10 @@ Relates to #140
   - 原稿仅含空 `en` 块与有正文的 `zh` 块：
     - `countReportBodyWords` 仍统计 `zh` 正文字数；若管理员显式选择 1000～20000 合法上限发起再审议，`preprocess_bilingual_report` 返回 `(原稿, True, False)`，`ensure_workdir` 将完整原稿写入 `input/report.md`，`build_prompt` 保留「原报告全文快照」表述且不注入「英文原文可供核验」，同时仍注入「终稿须输出纯中文、不要保留双语围栏」要求。
   - **列表/引用容器内的有效配对**：`- 项\n\n  ```en\n  a\n  ```\n\n  ```zh\n  甲\n  ``` `、`1. 项...` 与 `> ` 引用块内的 `en`/`zh` 计入 `zh` 字并参与预处理；展开时保留容器缩进，不把英文拉出列表/引用。发布回执、计字与 worker 三端一致。
-  - **引用链接定义 + 类型 7 HTML**：`[ref]: https://example.com\n<custom>\n...en/zh...`（无空行）或转义标签 `[a\]]: ...` 由站点/worker 按 HTML 块处理，`analyzeFencePairs` 返回 0 对、计字 0、worker 返回 `(原稿, False, False)` 且不注入双语提示；状态机在块起始处消费引用定义（支持 `\]` 转义），仅对“`]:` 形状但 destination/title 解析失败”的疑似定义进入 `uncertain`；普通链接 `[原文](https://example.com)` 不触发该回退，后续闭合 `en`/`zh` 仍正常配对。
+  - **引用链接定义 + 类型 7 HTML**：`[ref]: https://example.com\n<custom>\n...en/zh...`（无空行）、转义标签 `[a\]]: ...` 或跨行标签 `[来源\n一]: ...` 由站点/worker 按 HTML 块处理，`analyzeFencePairs` 返回 0 对、计字 0、worker 返回 `(原稿, False, False)` 且不注入双语提示；状态机在块起始处消费引用定义（支持 `\]` 转义与最多 3 行的跨行标签），仅对“`]:` 形状但 destination/title 解析失败”的疑似定义进入 `uncertain`；普通链接 `[原文](https://example.com)` 不触发该回退，后续闭合 `en`/`zh` 仍正常配对。
+  - **配对自身开启引用块**：原稿以 `> ```en ...` 开头时，`state_out` 仍在根层；后边界必须用推进英文后的 `state_after_en.frames` 生成 `>`，否则裸空行会切断引用块。断言展开后导语、英文、分析仍在同一引用块。
+  - **容器前缀下的空英文**：引用块内 `en` 只有 `>` 行时，剥离容器前缀后为空白，`has_usable_en=False`；保留该对与原中文译文，仍注入纯中文终稿提示。
+  - **CRLF 区间外逐字节保留**：只替换配对区间，区间外（含普通代码块、未配对围栏与普通段落）保持原 CRLF；`candidate_text` 使用区间起始行的 EOL，插入的边界空行同风格。
   - **开栏行自带列表标记**：`- ```en` 同时创建列表项，替换开栏行会删除 `- ` 标记；候选文本无法保证保留容器标记时直接保留该对（`has_bilingual_pairs=True, stripped=False`），仍注入纯中文终稿约束。
   - **无后续正文的新引入未闭合块**：`en` 末尾开启未闭合 ```js 或 `<!--` 且 zh 后仅有空行时，文末比较安全状态；候选 `active_fence`/`active_html`/缩进代码/容器帧与原稿不等即保留该对，不把未闭合块写入 `input/report.md`。若只是正常段落结束（如闭合围栏收尾、无末尾换行），`in_paragraph` 差异不触发保留。
   - **拼接上下文中存在未闭合块**：`en` 片段单独看可能只是缩进代码块，但与 `out` 中未结束的列表/引用拼接后会打开未闭合围栏或类型 1–5 HTML；安全检查按实际 `candidate_block`（含前后边界空行）与 `orig_state` 对后续行做逐行后缀比较：
@@ -251,6 +255,7 @@ Relates to #140
    - **连续 `en`/`en`/`zh`（三块均闭合）**：首个 `en` 落单，第二个 `en` 与 `zh` 成对，断言 `pairs: 1`（与 `markdown.js` 的邻接渲染一致）。
    - **引用块与深层列表闭栏**：`> ```en\n> a\n> ```\n>\n> ```zh\n> 甲\n> ``` ` 与 `10. 项\n\n     ```en\n     a\n     ```\n\n     ```zh\n     甲\n     ``` ` 均返回 `pairs: 1`；闭栏由词元 map 判定，间隔行移除 `>` 前缀后判定为 ASCII 空行。
    - **引用定义转义标签**：`[a\]]: https://example.com\n<custom>\n...en/zh...`（无空行）断言 `pairs: 0`（定义被消费，示例归入类型 7 HTML 块）。
+   - **跨行引用定义标签**：`[来源\n一]: /ref\n<custom>\n...en/zh...`（无空行）断言 `pairs: 0`；标签可跨行、不可含空行。
    - **无末尾换行的闭栏判定**：` ```en\nEnglish\n```\n```zh\n中文 `（`zh` 未闭合且末行无换行）断言 `pairs: 0`；` ```en\nEnglish\n```\n```zh\n中文\n``` `（闭合且末行无换行）断言 `pairs: 1`，两处 JS 共用 `parseBodyTokens` 补 LF。
    - **列表内嵌引用**：`10. 项\n\n    > ```en\n    > English\n    > ```\n    >\n    > ```zh\n    > 中文\n    > ``` ` 断言 `pairs: 1`（间隔行按容器前缀归一后为空行）。
    - **普通链接紧邻双语对**：`[原文](https://example.com)\n```en\nEnglish\n```\n```zh\n中文\n``` ` 断言 `pairs: 1`，普通链接不以 `]:` 结尾，不触发 `uncertain`。
@@ -265,6 +270,7 @@ Relates to #140
    - **HTML 可见文字计字**：`<div>中文正文</div>` 等 `html_block` 仍按既有 `sanitizeHtml` 计可见文字（4 字），仅其内部围栏不参与双语配对；纯中文报告计字结果与现状一致。
    - **无末尾换行与列表内嵌引用**：` ```zh ` 未闭合且末行无换行时计 0 字；闭合时正常计 `zh`；`10. 项\n\n    > ```en ...` 的 `zh` 正常计字（共享 `parseBodyTokens` 与容器归一）。
    - **普通链接紧邻双语对**：`[原文](https://example.com)` 后直接接闭合 `en`/`zh`，`zh` 正常计字，不因 `[` 开头被禁用。
+   - **共享解析器脚注回归**：`正文[^a]\n\n[^a]: 脚注参考资料` 仍计 2 字；`report-length` 传注册 footnote 的 parser，`report-format-check` 传其 md，`parseBodyTokens` 只做换行/补 LF，不替换调用方实例。
    - **连续 `en`/`en`/`zh`（三块均闭合）**：首个 `en` 落单，第二个 `en` 与 `zh` 成对，`zh` 计字；若首个 `en` 未闭合导致后续被吞，归入“未闭合围栏”用例（计 0 字）。
    - **front matter 边界对齐（与 `parseFrontMatter` 共用样例）**：孤立 CR 头部与重复 `title` 头部均按正文解析并计入 `zh` 字数；有效 YAML front matter 内的示例计 0 字，确保与 `analyzeFencePairs`、worker 三端一致。
    - **非法 JSON front matter 回归（与 Python 侧共用样例）**：原稿以 `---json` 开头、下方含非法 JSON 与顶层 `en`/`zh` 对、末尾有独占一行的 `---`，断言 `countReportBodyWords` 按正文解析并计入 `zh` 字数。
@@ -291,6 +297,10 @@ Relates to #140
      - **列表内嵌引用**：`10. 项\n\n    > ```en\n    > English\n    > ```\n    >\n    > ```zh\n    > 中文\n    > ``` ` 返回 `stripped=True`，输出保留 `    > ` 容器前缀，后续内容仍在该列表项引用块内。
      - **同一引用块内的导语/英文/分析**：`> 导语\n> ```en\n> English\n> ```\n> ```zh\n> 中文\n> ```\n> 分析` 展开后仍为同一引用块，边界空行使用 `>` 而非裸空行，导语、英文、分析均保留 `>` 前缀。
      - **普通链接紧邻双语对**：`[原文](https://example.com)\n```en\nEnglish\n```\n```zh\n中文\n``` ` 返回 `stripped=True`，普通链接不以 `]:` 结尾，不触发 `uncertain`。
+     - **跨行引用定义标签**：`[来源\n一]: /ref\n<custom>\n...en/zh...` 返回 `(原稿, False, False)`，不注入双语提示；站点侧 `pairs: 0` 与 worker 一致。
+     - **配对自身开启引用块**：原稿以 `> ```en\n> English\n> ```\n> ```zh\n> 中文\n> ```\n> 分析` 开头，展开后后边界使用 `>`（由推进英文后的 `state_after_en` 生成），断言 `stripped=True` 且 `> 分析` 仍在同一引用块。
+     - **容器前缀下的空英文判定**：`> ```en\n>\n> ```\n> ```zh\n> 中文\n> ``` ` 的 `en_lines` 仅有 `>`，剥离容器前缀后为空白；断言 `has_bilingual_pairs=True, stripped=False`，保留中文译文并仍注入纯中文终稿提示。
+     - **CRLF 区间外逐字节保留**：CRLF 原稿含一对可展开围栏和一个普通代码块；展开后断言普通代码块与配对区间外的文本仍为 CRLF，仅配对区间被替换。
    - **缩进提取与段落边界**：
      - `   ```en`（`open_indent = 3`）首行缩进 4 空格（`    Indented line`）：提取后变为 1 空格普通段落（`" Indented line"`），不退化为 4 空格缩进代码块；
      - 紧贴围栏外前后段落（`前文\n```en\nEn\n```\n```zh\n中\n```\n后文`）以及连续紧邻多对双语块：自动补足空行边界，不把英文与相邻中文或上下两段英文合并成一段。
