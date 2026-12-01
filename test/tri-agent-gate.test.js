@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { load as loadYaml } from 'js-yaml';
 
 import { evaluateGate } from '../scripts/ci/check-tri-agent-gate.mjs';
 import { checkDesignDoc } from '../scripts/ci/check-design-docs.mjs';
@@ -2734,4 +2735,163 @@ test('轻量通道：发布、续做、修订与复审走同一纳管分支，�
   assert.equal(remoteHead(), unsafeHead);
   assert.equal(writes.length, writeCount);
   assert.equal(dispatches.length, dispatchCount);
+});
+
+test('四份真实提示词均内联规则，首轮为 0，自动修订收到对应轮次与阻塞', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-prompt-rules-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const context = join(dir, 'context.json');
+  const out = join(dir, 'prompt.md');
+  const revision = join(dir, 'request.json');
+  const plan = 'docs/plans/issue-88-demo.md';
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, plan), '方案正文测试资料\n');
+  const previousWorkspace = process.env.GITHUB_WORKSPACE;
+  process.env.GITHUB_WORKSPACE = dir;
+  t.after(() => {
+    if (previousWorkspace === undefined) delete process.env.GITHUB_WORKSPACE;
+    else process.env.GITHUB_WORKSPACE = previousWorkspace;
+  });
+  writeFileSync(context, JSON.stringify({
+    repo: 'demo/repo', issue_number: 88, issue_title: '真实模板渲染', issue_body: '正文示例 {{LITERAL}}',
+    builder: 'opencode', pr_number: 112, base_sha: BASE, head_sha: SHA, plan_path: plan,
+    project_version: '1.48.0', today: '2026-12-01', changelog_date: '2026-12-01',
+  }));
+  writeFileSync(revision, JSON.stringify({ revision_number: 2, blocking: [{ detail: '聚焦的修订意见' }] }));
+  for (const name of ['design', 'dev', 'review-design', 'review-code']) {
+    const template = new URL(`../.github/prompts/${name}.md`, import.meta.url);
+    const rendered = () => readFileSync(out, 'utf8');
+    const args = { template, context, out, reviewer: 'codex' };
+    renderPrompt(args);
+    const prompt = rendered();
+    assert.doesNotMatch(prompt, /\{\{(?!LITERAL\}\})[A-Z0-9_]+\}\}/);
+    assert.match(prompt, /\{\{LITERAL\}\}/);
+    for (const rule of [/x\.y\.z/, /有内容变更的 `docs\/\*\.md`/, /worker\.py.*VERSION/,
+      /占位符.*契约样本/, /CSP 禁内联脚本和外链图片/, /front matter.*禁止执行代码/,
+      /CSRF.*Origin.*PUBLIC_URL.*敏感凭据禁止入库/]) assert.match(prompt, rule);
+    assert.doesNotMatch(prompt, /先读 `docs\/development\.md`/);
+    if (name === 'design') assert.match(prompt, /文件路径、关键函数或路由名及对应测试文件路径/);
+    if (name === 'dev' || name === 'design') {
+      assert.match(prompt, /自动修订轮次.*为 0/);
+      assert.match(prompt, /ROUND > 0.*跳过全局文档通读/);
+      renderPrompt({ ...args, revision });
+      assert.match(rendered(), /自动修订轮次.*为 2/);
+      assert.match(rendered(), /聚焦的修订意见/);
+    } else {
+      assert.match(prompt, /方案正文测试资料/);
+      assert.match(prompt, /具体触发路径.*最小修正方式/);
+      assert.match(prompt, /自动修订后的复审优先核实上轮阻塞/);
+    }
+  }
+});
+
+test('设计自动修订复审带入父提交的有效阻塞，评审名单仍以当前 SHA 的回执决定', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-design-followup-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = 'docs/plans/issue-88-demo.md';
+  const branch = 'design/issue-88-demo';
+  const context = join(dir, 'context.json');
+  const out = join(dir, 'prompt.md');
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(dir, path), '旧方案\n');
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const commit = (...args) => git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', ...args);
+  git('init', '-q');
+  git('add', '.');
+  commit('-m', 'initial plan');
+  const initial = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, path), '本轮方案\n');
+  commit('-am', 'Address review', '-m', 'Tri-Agent-Revision: 1');
+  const revised = git('rev-parse', 'HEAD');
+  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+  const applyEnv = (values) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  applyEnv(env);
+  t.after(() => applyEnv(previousEnv));
+  const lookups = [];
+  const api = {
+    async getPull() {
+      return pr({
+        body: managedBody({
+          branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: initial,
+        }),
+        head: { ref: branch, sha: revised },
+      });
+    },
+    async getIssue() { return { title: '重新审查', body: '核对方案契约' }; },
+    async findReceipt({ sha, phase, reviewer }) {
+      lookups.push({ sha, reviewer });
+      assert.equal(phase, 'design');
+      if (sha !== initial) return { ok: false };
+      const blocking = reviewer === 'codex' ? [{ location: `${path}:1`, detail: '补充原阻塞涉及的失败路径' }] : [];
+      return { ok: true, receipt: { verdict: blocking.length ? 'REQUEST_CHANGES' : 'APPROVE', blocking } };
+    },
+  };
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, { api });
+  const prepared = JSON.parse(readFileSync(context, 'utf8'));
+  assert.deepEqual(prepared.reviewers, ['codex', 'opencode']);
+  assert.deepEqual(prepared.existing_reviewers, []);
+  assert.deepEqual(lookups.map((entry) => entry.sha), [revised, revised, initial, initial]);
+  assert.equal(prepared.previous_review.sha, initial);
+  renderPrompt({ template: new URL('../.github/prompts/review-design.md', import.meta.url), context, out, reviewer: 'codex' });
+  const prompt = readFileSync(out, 'utf8');
+  assert.match(prompt, /补充原阻塞涉及的失败路径/);
+  assert.match(prompt, /本轮方案/);
+});
+
+test('Actions 逐次记录 Builder、修订及 Reviewer 耗时，保留退出码且失败后继续审核', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-agent-timing-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const control = join(dir, 'control');
+  const work = join(dir, 'work');
+  mkdirSync(control);
+  mkdirSync(work);
+  const git = (...args) => execFileSync('git', args, { cwd: work, encoding: 'utf8', stdio: 'pipe' }).trim();
+  git('init', '-q');
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'review target');
+  const reviewSha = git('rev-parse', 'HEAD');
+  writeFileSync(join(control, 'run-agent.sh'), `
+if [ "$2" = builder ]; then exit "$BUILDER_CODE"; fi
+if [ "$1" = codex ]; then sleep 1.1; exit 11; fi
+exit 0
+`);
+  writeFileSync(join(control, 'tri-agent-control.mjs'), '');
+  writeFileSync(join(control, 'tri-agent-lib.mjs'), 'console.log("回执校验 " + process.argv[process.argv.indexOf("--reviewer") + 1]);\n');
+  const { jobs } = loadYaml(readFileSync(new URL('../.github/workflows/tri-agent-dev.yml', import.meta.url), 'utf8'));
+  const runStep = (job, label, builderCode) => {
+    const step = jobs[job].steps.find((candidate) => candidate.name?.startsWith(label));
+    assert.ok(step, job);
+    return spawnSync('bash', ['-eo', 'pipefail', '-c', step.run], {
+      cwd: work, timeout: 10000, encoding: 'utf8', env: {
+        ...process.env, RUNNER_TEMP: dir, GITHUB_WORKSPACE: work, BUILDER: 'opencode',
+        BUILDER_CODE: String(builderCode), PHASE: 'design', REVIEWERS: '["codex","antigravity"]',
+        ISSUE: '88', PR: '112', SHA: reviewSha, PLAN_PATH: 'docs/plans/issue-88-demo.md',
+        GITHUB_RUN_ID: '10', GITHUB_RUN_ATTEMPT: '1',
+      },
+    });
+  };
+  for (const [job, label, expected, status] of [
+    ['build', '运行 Builder（', /Builder opencode 耗时：\d+s（退出码 0）/, 0],
+    ['build', '运行 Builder（', /Builder opencode 耗时：\d+s（退出码 11）/, 11],
+    ['revise', '运行 Builder 原地修订', /Revise Builder opencode 耗时：\d+s（退出码 10）/, 10],
+  ]) {
+    const run = runStep(job, label, status);
+    assert.equal(run.status, status, run.stderr);
+    assert.match(run.stdout, expected);
+  }
+  const review = runStep('review', '顺序运行两家 Reviewer', 0);
+  assert.equal(review.status, 0, review.stderr);
+  const codex = /Reviewer codex 耗时：(\d+)s（退出码 11）/.exec(review.stdout);
+  assert.ok(codex && Number(codex[1]) >= 1, review.stdout);
+  assert.match(review.stdout, /Reviewer antigravity 耗时：\d+s（退出码 0）/);
+  assert.ok(review.stdout.indexOf('Reviewer codex 耗时') < review.stdout.indexOf('Reviewer antigravity 耗时'));
+  assert.match(review.stdout, /回执校验 antigravity/);
+  assert.doesNotMatch(review.stdout, /回执校验 codex/);
 });

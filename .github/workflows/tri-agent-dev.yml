@@ -213,7 +213,11 @@ jobs:
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
         run: |
-          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/builder.out"
+          started=$SECONDS
+          code=0
+          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/builder.out" || code=$?
+          printf 'Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
+          exit "$code"
 
       - name: 断言 Builder 未自行提交
         run: |
@@ -375,10 +379,10 @@ jobs:
               --reviewer "$REVIEWER" \
               --extra "PR_NUMBER=${PR},HEAD_SHA=${SHA},PLAN_PATH=${PLAN_PATH}" \
               --out ".tri-agent/prompt-${REVIEWER}.md"
-            set +e
-            bash "$RUNNER_TEMP/control/run-agent.sh" "$REVIEWER" reviewer ".tri-agent/prompt-${REVIEWER}.md" "$GITHUB_WORKSPACE" ".tri-agent/raw-${REVIEWER}.txt"
-            code=$?
-            set -e
+            started=$SECONDS
+            code=0
+            bash "$RUNNER_TEMP/control/run-agent.sh" "$REVIEWER" reviewer ".tri-agent/prompt-${REVIEWER}.md" "$GITHUB_WORKSPACE" ".tri-agent/raw-${REVIEWER}.txt" || code=$?
+            printf 'Reviewer %s 耗时：%ss（退出码 %s）\n' "$REVIEWER" "$((SECONDS - started))" "$code"
             if [ "$code" -eq 0 ]; then
               if [ -n "$(git status --porcelain)" ]; then
                 echo "Reviewer ${REVIEWER} 修改了工作区，拒绝其回执"
@@ -651,7 +655,11 @@ jobs:
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
         run: |
-          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/revise.out"
+          started=$SECONDS
+          code=0
+          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/revise.out" || code=$?
+          printf 'Revise Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
+          exit "$code"
 
       - name: 断言 Builder 未自行提交
         run: |

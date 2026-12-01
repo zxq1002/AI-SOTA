@@ -44,6 +44,15 @@ import {
   writeGitHubOutput,
 } from './tri-agent-lib.mjs';
 
+// 四份提示词共用。规则变更时对照 scripts/check-pre-merge.mjs 与 docs/security.md。
+const PROJECT_RULES = [
+  '- 合并前同步 x.y.z 版本。架构变更升 major，新增功能升 minor，小修升 patch。同步 `package.json`、`package-lock.json`、`README.md` 和 `CHANGELOG.md`。',
+  '- 仅为有内容变更的 `docs/*.md` 更新项目版本基线和日期。改动 `discuss/worker.py` 时提升其 `VERSION` 并同步 `CHANGELOG.md`。',
+  '- 核心代码改动同步相关文档，清除未完成的占位符。改动 `discuss/` 时核对锁定提交与契约样本。',
+  '- CSP 禁内联脚本和外链图片。Markdown 按标签和属性白名单过滤，front matter 仅作 YAML/JSON 数据解析，禁止执行代码。',
+  '- 后台写操作校验与会话绑定的 CSRF 令牌及 Origin。站点生成的对外链接只信有效 `PUBLIC_URL`。敏感凭据禁止入库。',
+].join('\n');
+
 const MAX_PATCH_BYTES = 5 * 1024 * 1024;
 const MAX_PATCH_FILES = 300;
 const WORKSPACE = () => process.env.GITHUB_WORKSPACE || process.cwd();
@@ -549,7 +558,7 @@ export async function prepare(args, options = {}) {
       revisions_used: revisionsUsed,
       full_review: fullReview,
     });
-    if (classification.phase === 'code' && revisionsUsed > 0 && toRun.length) {
+    if (revisionsUsed > 0 && toRun.length) {
       context.previous_review = await readPreviousBlocking(api, pr, classification, toRun);
     }
     if (fullReview) {
@@ -693,7 +702,7 @@ export function renderPrompt(args) {
   }
   const revision = args.revision && existsSync(args.revision);
   vars.REVISION_REQUEST = revision ? readText(args.revision) : '（无）';
-  vars.ROUND = String(revision ? (readJson(args.revision).revision_number ?? 1) : (args.round || 1));
+  vars.ROUND = String(revision ? (readJson(args.revision).revision_number ?? 1) : (args.round ?? 0));
   if (args.reviewer) vars.REVIEWER = String(args.reviewer);
   // 先合入 --extra，再按最终 PLAN_PATH 读取正文，避免 publish 采纳自定义文件名后仍读旧路径。
   if (args.extra) {
@@ -705,6 +714,7 @@ export function renderPrompt(args) {
   const lite = parsePipelineBranch(context.branch)?.mode === 'lite';
   const planPath = lite ? '' : (vars.PLAN_PATH || context.plan_path || '');
   vars.WORKFLOW_MODE = lite ? '轻量通道' : '标准通道';
+  vars.PROJECT_RULES = PROJECT_RULES;
   vars.PLAN_PATH = planPath || '（无）';
   vars.PLAN_CONTENT = planPath ? readText(join(WORKSPACE(), planPath)) : '（无）';
   vars.PREVIOUS_REVIEW = context.previous_review ? JSON.stringify(context.previous_review, null, 2) : '（无）';
