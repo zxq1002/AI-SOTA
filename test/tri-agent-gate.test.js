@@ -2853,6 +2853,152 @@ test('设计自动修订复审带入父提交的有效阻塞，评审名单仍�
   assert.match(prompt, /本轮方案/);
 });
 
+test('维护者手动修复（无 Auto-Revision 且跨越未审提交）同样透传最近已审提交的 blocking', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-manual-followup-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = 'docs/plans/issue-88-demo.md';
+  const branch = 'design/issue-88-demo';
+  const context = join(dir, 'context.json');
+  const out = join(dir, 'prompt.md');
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(dir, path), '初版方案\n');
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const commit = (...args) => git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', ...args);
+  git('init', '-q');
+  git('add', '.');
+  commit('-m', 'initial plan');
+  const initial = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, path), '中间修订（未跑审）\n');
+  commit('-am', 'wip intermediate tweak');
+  const intermediate = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, path), '人工最终修复版\n');
+  commit('-am', 'fix design manually without auto-revision footer');
+  const manual = git('rev-parse', 'HEAD');
+  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+  const applyEnv = (values) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  applyEnv(env);
+  t.after(() => applyEnv(previousEnv));
+  const lookups = [];
+  const api = {
+    async getPull() {
+      return pr({
+        body: managedBody({
+          branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: initial,
+        }),
+        head: { ref: branch, sha: manual },
+      });
+    },
+    async getIssue() { return { title: '手动修复复审', body: '验证手动修复不失忆' }; },
+    async findReceipt({ sha, reviewer }) {
+      lookups.push({ sha, reviewer });
+      if (sha === initial) {
+        const blocking = reviewer === 'codex' ? [{ location: `${path}:12`, detail: '修正接口字段契约' }] : [];
+        return { ok: true, receipt: { verdict: blocking.length ? 'REQUEST_CHANGES' : 'APPROVE', blocking } };
+      }
+      return { ok: false };
+    },
+  };
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, { api });
+  const prepared = JSON.parse(readFileSync(context, 'utf8'));
+  assert.equal(prepared.revisions_used, 0);
+  assert.deepEqual(prepared.previous_review, {
+    sha: initial,
+    blocking: [{ reviewer: 'codex', location: `${path}:12`, detail: '修正接口字段契约' }],
+  });
+  // 检索顺序：当前 manual → 中间未审 intermediate → 最近已审 initial
+  assert.deepEqual(lookups.map((entry) => entry.sha), [manual, manual, intermediate, intermediate, initial, initial]);
+  renderPrompt({ template: new URL('../.github/prompts/review-design.md', import.meta.url), context, out, reviewer: 'codex' });
+  const prompt = readFileSync(out, 'utf8');
+  assert.match(prompt, /修正接口字段契约/);
+  assert.match(prompt, /维护者手动修复提交同样适用/);
+});
+
+test('首轮提交不回查父提交回执，本地缺少提交历史时通过 listPullCommits 回退查找', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-first-and-fallback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = 'docs/plans/issue-88-demo.md';
+  const branch = 'design/issue-88-demo';
+  const context = join(dir, 'context.json');
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(dir, path), '方案\n');
+  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+  const applyEnv = (values) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  applyEnv(env);
+  t.after(() => applyEnv(previousEnv));
+
+  // 1) 首轮提交（head === revision_base_sha）不回查祖先、不调用 listPullCommits
+  let listCalls = 0;
+  const firstLookups = [];
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({
+            branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: SHA,
+          }),
+          head: { ref: branch, sha: SHA },
+        });
+      },
+      async getIssue() { return { title: '首轮', body: '首轮审查' }; },
+      async listPullCommits() { listCalls += 1; return []; },
+      async findReceipt({ sha, reviewer }) { firstLookups.push({ sha, reviewer }); return { ok: false }; },
+    },
+  });
+  const firstPrepared = JSON.parse(readFileSync(context, 'utf8'));
+  assert.equal(listCalls, 0);
+  assert.equal(firstPrepared.previous_review, null);
+  assert.deepEqual(firstLookups.map((e) => e.sha), [SHA, SHA]);
+
+  // 2) 本地工作区不含 PR 分支提交历史时，通过 listPullCommits 找到远端祖先阻塞回执
+  const remotePrev = '1'.repeat(40);
+  const remoteFix = '2'.repeat(40);
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({
+            branch, phase: 'design', builder: 'antigravity', plan_path: path,
+          }),
+          head: { ref: branch, sha: remoteFix },
+        });
+      },
+      async getIssue() { return { title: '远端回退', body: '回退' }; },
+      async listPullCommits() {
+        listCalls += 1;
+        return [{ sha: remotePrev, commit: { message: 'initial' } }, { sha: remoteFix, commit: { message: 'manual fix' } }];
+      },
+      async findReceipt({ sha, reviewer }) {
+        if (sha !== remotePrev) return { ok: false };
+        const blocking = reviewer === 'codex' ? [{ location: `${path}:3`, detail: '远端祖先阻塞' }] : [];
+        return { ok: true, receipt: { verdict: blocking.length ? 'REQUEST_CHANGES' : 'APPROVE', blocking } };
+      },
+    },
+  });
+  const remotePrepared = JSON.parse(readFileSync(context, 'utf8'));
+  // countPullRevisions（无 revision_base_sha 时）与 collectPreviousCommits 共调用 listPullCommits
+  assert.ok(listCalls >= 1);
+  assert.deepEqual(remotePrepared.previous_review, {
+    sha: remotePrev,
+    blocking: [{ reviewer: 'codex', location: `${path}:3`, detail: '远端祖先阻塞' }],
+  });
+});
+
 test('Actions 逐次记录 Builder、修订及 Reviewer 耗时，保留退出码且失败后继续审核', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-agent-timing-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

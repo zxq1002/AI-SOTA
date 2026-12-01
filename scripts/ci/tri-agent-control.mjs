@@ -136,32 +136,68 @@ async function countPullRevisions(api, pr, marker) {
   return countRevisions([...messages.values()]);
 }
 
-async function readPreviousBlocking(api, pr, classification, reviewers) {
+function collectPreviousCommits(api, pr, marker) {
+  const headSha = pr.head.sha;
+  const baseSha = pr.base?.sha;
+  const revisionBaseSha = marker?.revision_base_sha;
+  if (!headSha || headSha === baseSha || headSha === revisionBaseSha) return Promise.resolve([]);
   const cwd = WORKSPACE();
-  const message = runGit(['show', '-s', '--format=%B', pr.head.sha], { cwd, allowFailure: true });
-  if (!message || !isAutoRevision(message)) return null;
-  const sha = runGit(['rev-parse', '--verify', `${pr.head.sha}^`], { cwd, allowFailure: true });
-  if (!sha) return null;
-  const blocking = [];
-  for (const reviewer of reviewers) {
-    try {
-      const found = await api.findReceipt({
-        prNumber: pr.number,
-        sha,
-        phase: classification.phase,
-        builder: classification.builder,
-        reviewer,
-        issueNumber: classification.issue_number,
-        minRunId: classification.review_min_run_id,
-        minRunAttempt: classification.review_min_run_attempt,
-      });
-      if (found.ok) blocking.push(...found.receipt.blocking.map((item) => ({ reviewer, ...item })));
-    } catch {
-      // 历史回执只提供复审线索；当前 SHA 的双审仍照常执行。
-      console.warn(`未能读取 PR #${pr.number} 上轮 ${reviewer} 的审核意见`);
+  const limit = 10;
+  const localRaw = runGit(['rev-list', '--first-parent', '-n', '20', `${headSha}^`], { cwd, allowFailure: true });
+  if (localRaw) {
+    const out = [];
+    for (const sha of localRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
+      if (sha === baseSha) break;
+      out.push(sha);
+      if (sha === revisionBaseSha || out.length >= limit) break;
     }
+    if (out.length) return Promise.resolve(out);
   }
-  return blocking.length ? { sha, blocking } : null;
+  if (typeof api.listPullCommits !== 'function') return Promise.resolve([]);
+  return Promise.resolve(api.listPullCommits(pr.number)).then((rows) => {
+    const shas = Array.isArray(rows) ? rows.map((row) => row?.sha).filter(Boolean) : [];
+    const headIdx = shas.lastIndexOf(headSha);
+    const prior = headIdx >= 0 ? shas.slice(0, headIdx) : shas.filter((sha) => sha !== headSha);
+    const out = [];
+    for (let i = prior.length - 1; i >= 0; i--) {
+      const sha = prior[i];
+      if (sha === baseSha) break;
+      out.push(sha);
+      if (sha === revisionBaseSha || out.length >= limit) break;
+    }
+    return out;
+  }).catch(() => []);
+}
+
+async function readPreviousBlocking(api, pr, classification, reviewers) {
+  const candidates = await collectPreviousCommits(api, pr, classification.marker);
+  for (const sha of candidates) {
+    const blocking = [];
+    let anyReceipt = false;
+    for (const reviewer of reviewers) {
+      try {
+        const found = await api.findReceipt({
+          prNumber: pr.number,
+          sha,
+          phase: classification.phase,
+          builder: classification.builder,
+          reviewer,
+          issueNumber: classification.issue_number,
+          minRunId: classification.review_min_run_id,
+          minRunAttempt: classification.review_min_run_attempt,
+        });
+        if (found.ok) {
+          anyReceipt = true;
+          blocking.push(...found.receipt.blocking.map((item) => ({ reviewer, ...item })));
+        }
+      } catch {
+        // 历史回执只提供复审线索；当前 SHA 的双审仍照常执行。
+        console.warn(`未能读取 PR #${pr.number} 上轮 ${reviewer} 的审核意见`);
+      }
+    }
+    if (anyReceipt) return blocking.length ? { sha, blocking } : null;
+  }
+  return null;
 }
 
 function projectVersion() {
@@ -558,8 +594,8 @@ export async function prepare(args, options = {}) {
       revisions_used: revisionsUsed,
       full_review: fullReview,
     });
-    if (revisionsUsed > 0 && toRun.length) {
-      context.previous_review = await readPreviousBlocking(api, pr, classification, toRun);
+    if (!fullReview && toRun.length) {
+      context.previous_review = await readPreviousBlocking(api, pr, classification, reviewers);
     }
     if (fullReview) {
       // 全量复审在门禁受理后才推进轮次，以本次运行/尝试作为归档读取原始回执的轮次下限。
