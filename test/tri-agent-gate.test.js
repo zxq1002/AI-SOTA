@@ -2766,10 +2766,17 @@ test('四份真实提示词均内联规则，首轮为 0，自动修订收到对
     const prompt = rendered();
     assert.doesNotMatch(prompt, /\{\{(?!LITERAL\}\})[A-Z0-9_]+\}\}/);
     assert.match(prompt, /\{\{LITERAL\}\}/);
-    for (const rule of [/x\.y\.z/, /有内容变更的 `docs\/\*\.md`/, /worker\.py.*VERSION/,
-      /占位符.*契约样本/, /CSP 禁内联脚本和外链图片/, /front matter.*禁止执行代码/,
-      /CSRF.*Origin.*PUBLIC_URL.*敏感凭据禁止入库/]) assert.match(prompt, rule);
+    for (const rule of [
+      /x\.y\.z/, /重大架构变动.*底层协议重构.*破坏性升级.*major/, /向下兼容的功能新增.*minor/,
+      /缺陷修复.*文档\/界面.*微小改动.*patch/, /有内容变更的 `docs\/\*\.md`/, /worker\.py.*VERSION/,
+      /占位符.*契约样本/, /CSP.*禁止.*内联脚本.*第三方脚本.*外链图片/,
+      /仅在 `CF_WEB_ANALYTICS=true`.*放行.*Cloudflare Web Analytics.*脚本/, /front matter.*禁止执行代码/,
+      /CSRF.*Origin/, /议题与报告订阅邮件链接.*PUBLIC_URL/, /敏感凭据禁止入库/,
+    ]) assert.match(prompt, rule);
     assert.doesNotMatch(prompt, /先读 `docs\/development\.md`/);
+    if (name.endsWith('design')) {
+      assert.match(prompt, /方案 PR 只交付方案 Markdown.*版本和文档更新写入实施计划.*方案头部沿用当前项目版本/);
+    }
     if (name === 'design') assert.match(prompt, /文件路径、关键函数或路由名及对应测试文件路径/);
     if (name === 'dev' || name === 'design') {
       assert.match(prompt, /自动修订轮次.*为 0/);

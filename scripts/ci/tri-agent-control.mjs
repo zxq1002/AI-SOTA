@@ -46,11 +46,11 @@ import {
 
 // 四份提示词共用。规则变更时对照 scripts/check-pre-merge.mjs 与 docs/security.md。
 const PROJECT_RULES = [
-  '- 合并前同步 x.y.z 版本。架构变更升 major，新增功能升 minor，小修升 patch。同步 `package.json`、`package-lock.json`、`README.md` 和 `CHANGELOG.md`。',
+  '- 合并前同步 x.y.z 版本。重大架构变动（底层协议重构或破坏性升级）升 major，向下兼容的功能新增升 minor，缺陷修复或文档/界面等微小改动升 patch。同步 `package.json`、`package-lock.json`、`README.md` 和 `CHANGELOG.md`。',
   '- 仅为有内容变更的 `docs/*.md` 更新项目版本基线和日期。改动 `discuss/worker.py` 时提升其 `VERSION` 并同步 `CHANGELOG.md`。',
   '- 核心代码改动同步相关文档，清除未完成的占位符。改动 `discuss/` 时核对锁定提交与契约样本。',
-  '- CSP 禁内联脚本和外链图片。Markdown 按标签和属性白名单过滤，front matter 仅作 YAML/JSON 数据解析，禁止执行代码。',
-  '- 后台写操作校验与会话绑定的 CSRF 令牌及 Origin。站点生成的对外链接只信有效 `PUBLIC_URL`。敏感凭据禁止入库。',
+  '- CSP 默认禁止内联脚本、第三方脚本和外链图片。仅在 `CF_WEB_ANALYTICS=true` 时放行 Cloudflare Web Analytics 统计脚本。Markdown 按标签和属性白名单过滤，front matter 仅作 YAML/JSON 数据解析，禁止执行代码。',
+  '- 后台写操作校验与会话绑定的 CSRF 令牌及 Origin。议题与报告订阅邮件链接只使用有效的 `PUBLIC_URL`。敏感凭据禁止入库。',
 ].join('\n');
 
 const MAX_PATCH_BYTES = 5 * 1024 * 1024;

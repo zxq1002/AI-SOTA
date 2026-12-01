@@ -32,6 +32,8 @@ Issue 正文：
 
 ## 项目规则与按需阅读
 
+方案 PR 只交付方案 Markdown，版本和文档更新写入实施计划。方案头部沿用当前项目版本。
+
 {{PROJECT_RULES}}
 
 从方案的定位清单检查相关代码和测试。没有清单时沿方案描述的入口定位，自行验证关键调用与风险。涉及安全、鉴权、公开输入、OAuth 或执行器隔离时，查阅 `docs/security.md` 相应小节。需要定位模块或确认测试方式时，查阅 `docs/development.md` 对应部分。仅当方案涉及修改自检脚本时，才查阅 `scripts/check-pre-merge.mjs`。
