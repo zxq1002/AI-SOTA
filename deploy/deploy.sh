@@ -19,6 +19,7 @@
 #   --discuss-repo <目录>  讨论组项目目录，优先于 deploy.env 中的 DISCUSS_REPO_DIR
 #   --discuss-ref <提交>   同步讨论组项目的指定提交或标签，优先于 DISCUSS_REPO_REF；默认为 discuss/discussion-group.lock
 #                          中固定的已验证提交。指定其他版本时视为未验证，不能与 --skip-tests 同用
+#   --auto-merge-sha <SHA>  仅自动接力使用。绑定合并提交并执行上线范围和维护检查
 #   --yes                  不询问确认
 set -euo pipefail
 
@@ -29,6 +30,7 @@ SKIP_TESTS=false
 ASSUME_YES=false
 SKIP_AGENTS=false
 RESTART_WORKER=false
+AUTO_MERGE_SHA=""
 DISCUSS_REPO_ARG=""
 DISCUSS_REF_ARG=""
 IMAGE=ai-report-site
@@ -41,10 +43,11 @@ while [ $# -gt 0 ]; do
     --skip-tests) SKIP_TESTS=true; shift ;;
     --skip-agents) SKIP_AGENTS=true; shift ;;
     --restart-worker) RESTART_WORKER=true; shift ;;
+    --auto-merge-sha) AUTO_MERGE_SHA="${2:?缺少自动部署的合并 SHA}"; shift 2 ;;
     --discuss-repo) DISCUSS_REPO_ARG="$2"; shift 2 ;;
     --discuss-ref) DISCUSS_REF_ARG="$2"; shift 2 ;;
     --yes|-y) ASSUME_YES=true; shift ;;
-    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     deploy|rollback|backup|status|logs|reset-password|cert|worker) CMD="$1"; shift ;;
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
@@ -581,6 +584,56 @@ cmd_worker() {
   rsh "$SUDO journalctl -u ai-sota-discuss -n 60 --no-pager 2>/dev/null || journalctl -u ai-sota-discuss -n 60 --no-pager" || true
 }
 
+clean_image_revision() {
+  local sha changes ignored_inputs
+  sha=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null) || return 1
+  # Actions 检出的讨论组仓库单独按 lock 核对，且由 .dockerignore 排除。
+  changes=$(git -C "$ROOT" status --porcelain --untracked-files=all -- . ':(exclude)_discuss/' 2>/dev/null) || return 1
+  [ -z "$changes" ] || return 1
+  # Git 忽略的额外文件仍可能进入镜像。vendor 由构建阶段生成，不使用工作区副本。
+  ignored_inputs=$(git -C "$ROOT" ls-files --others --ignored --exclude-standard -- src public scripts \
+    ':(exclude)public/vendor/' 2>/dev/null) || return 1
+  [ -z "$ignored_inputs" ] || return 1
+  printf '%s\n' "$sha"
+}
+
+check_auto_deploy_inputs() {
+  [ -n "${AUTO_MERGE_SHA:-}" ] || return 0
+  [[ "$AUTO_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$(clean_image_revision)" = "$AUTO_MERGE_SHA" ] \
+    || die "自动部署必须使用事件指定的合并提交和干净的工作区"
+  [ "$RESTART_WORKER" = "false" ] && [ "$SKIP_TESTS" = "false" ] || die "自动部署禁止强制重启执行器或跳过测试"
+  [ -z "$DISCUSS_REPO_REF" ] || [ "$DISCUSS_REPO_REF" = "$DISCUSS_PINNED" ] \
+    || die "自动部署禁止覆盖讨论组锁定版本"
+}
+
+check_auto_maintenance() {
+  rsh "$DOCKER exec -i ai-report-site node --input-type=module -" < "$ROOT/scripts/ci/check-deploy-maintenance.mjs" \
+    || die "无法确认维护模式且无在途讨论，自动部署已停止"
+}
+
+check_auto_deploy() {
+  [ -n "$DOCKER" ] || die "自动部署需有可访问的既有站点，首次安装请手动部署"
+  local deployed_tag image_record deployed_image deployed_sha active range
+  deployed_tag=$(rsh "tail -n 1 '$DEPLOY_DIR/releases'") || die "无法确认已部署版本"
+  [[ "$deployed_tag" =~ ^[0-9]{8}-[0-9]{6}-([0-9a-f]{7,40})$ ]] || die "已部署版本缺少可核对的 Git 提交"
+  local tag_sha="${BASH_REMATCH[1]}"
+  image_record=$(rsh "$DOCKER image inspect --format '{{.Id}} {{index .Config.Labels \"org.opencontainers.image.revision\"}}' '$IMAGE:$deployed_tag'") \
+    || die "无法确认已部署镜像"
+  read -r deployed_image deployed_sha <<< "$image_record"
+  [[ "$deployed_sha" =~ ^[0-9a-f]{40}$ && "$deployed_sha" == "$tag_sha"* ]] \
+    || die "线上镜像缺少与发布记录一致的干净构建提交，请先手动部署"
+  active=$(rsh "$DOCKER inspect --type container --format '{{.State.Health.Status}} {{.Image}}' ai-report-site") \
+    || die "无法确认当前站点容器"
+  [ -n "$deployed_image" ] && [ "$active" = "healthy $deployed_image" ] || die "站点不健康或与已部署版本记录不符"
+  range=$(cd "$ROOT" && node scripts/ci/tri-agent-auto.mjs verify-deploy-range "$deployed_sha") \
+    || die "自动部署范围核对未通过，请按手动流程部署"
+  case "$range" in
+    already-deployed) ok "目标提交已部署，跳过重复切换，继续独立健康核验"; exit 0 ;;
+    forward) check_auto_maintenance ;;
+    *) die "无法确认自动部署范围" ;;
+  esac
+}
+
 cmd_deploy() {
   step "检查本机环境"
   command -v docker >/dev/null || die "本机未安装 Docker"
@@ -589,6 +642,7 @@ cmd_deploy() {
 
   step "检查服务器 $DEPLOY_HOST"
   detect_remote
+  if [ -n "${AUTO_MERGE_SHA:-}" ]; then check_auto_deploy; fi
   if remote_discussion_installed && [ "$DISCUSS_ENABLED" != "true" ]; then
     die "远端已安装执行器，但本地 DISCUSS_ENABLED 未开启，请先对齐部署配置，禁止仅切换站点"
   fi
@@ -629,12 +683,20 @@ cmd_deploy() {
     ok "$(grep -E '^ℹ pass' /tmp/ai-report-site-test.log | sed 's/ℹ //')"
   fi
 
-  local tag
+  local tag revision
   tag="$(date +%Y%m%d-%H%M%S)"
   if git -C "$ROOT" rev-parse --short HEAD >/dev/null 2>&1; then tag="$tag-$(git -C "$ROOT" rev-parse --short HEAD)"; fi
+  revision=$(clean_image_revision || true)
+  if [ -n "${AUTO_MERGE_SHA:-}" ] && [ "$revision" != "$AUTO_MERGE_SHA" ]; then
+    die "构建前的工作区或提交发生变化，已停止自动部署"
+  fi
+  local build_args=(--platform linux/arm64 -t "$IMAGE:$tag" --load)
+  if [ -n "$revision" ]; then
+    build_args+=(--label "org.opencontainers.image.revision=$revision")
+  fi
 
   step "构建镜像 $IMAGE:${tag}（linux/arm64）"
-  docker buildx build --platform linux/arm64 -t "$IMAGE:$tag" --load "$ROOT" 2>&1 | tail -3
+  docker buildx build "${build_args[@]}" "$ROOT" 2>&1 | tail -3
   ok "镜像大小 $(docker image inspect "$IMAGE:$tag" --format '{{.Size}}' | awk '{printf "%.0f MB", $1/1024/1024}')"
 
   step "传输镜像到服务器"
@@ -888,6 +950,10 @@ except Exception as e:
     warn "应用容器未在运行，跳过升级前自动备份；若新版本健康检查未通过将无法自动恢复数据库"
   fi
 
+  if [ -n "${AUTO_MERGE_SHA:-}" ]; then
+    [ -n "$pre_backup" ] || die "自动部署未取得升级前备份"
+    check_auto_maintenance
+  fi
   # 升级前须由运维确认无在途议题并开启维护；切换期间先停止旧 worker，避免版本混用。
   if remote_discussion_installed; then
     rsh "$SUDO systemctl stop ai-sota-discuss.service" || die "无法停止旧执行器，已中止站点切换"
@@ -972,7 +1038,7 @@ except Exception as e:
 
 case "$CMD" in
   # 先在本机确定讨论组项目版本（失败时不触碰服务器），再部署
-  deploy) prepare_discuss_repo; cmd_deploy ;;
+  deploy) check_auto_deploy_inputs; prepare_discuss_repo; cmd_deploy ;;
   rollback) cmd_rollback ;;
   backup) cmd_backup ;;
   status) cmd_status ;;

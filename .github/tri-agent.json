@@ -5,5 +5,23 @@
     "code_builder": "opencode"
   },
   "max_auto_revisions": 2,
-  "require_design_paths": [".github/", "scripts/ci/", "discuss/", "deploy/", "src/db/", "src/db.js"]
+  "require_design_paths": [".github/", "scripts/ci/", "discuss/", "deploy/", "src/db/", "src/db.js"],
+  "automation": {
+    "issue_to_design": {
+      "enabled": false,
+      "allowed_authors": ["zxq1002"],
+      "trigger_label": "tri-agent:start",
+      "respect_skip_design_hint": false
+    },
+    "design_merge_to_code": {
+      "enabled": true,
+      "allowed_mergers": ["zxq1002"]
+    },
+    "code_merge_to_deploy": {
+      "enabled": false,
+      "allowed_mergers": ["zxq1002"],
+      "skip_if_paths": ["discuss/**", "deploy/**", "src/db/**", "src/db.js"],
+      "skip_agents": true
+    }
+  }
 }
