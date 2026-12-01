@@ -1,6 +1,6 @@
 # AI-SOTA 三工具自动化研发工作流设计方案（v2.4）
 
-> 版本 v1.45.1 · 更新日期 2026-11-29 · 状态：v2.4（运行手册见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)；正式启用必需检查前仍需在隔离仓库完成验收） · 返回 [README](../README.md)
+> 版本 v1.48.1 · 更新日期 2026-12-01 · 状态：v2.4（运行手册见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)；隔离仓库验收已完成并归档，正式仓已上线；受 GitHub 私有免费仓限制未启用平台分支保护，采用合并前人工核对同一 `head_sha` 的 `ci` 与 `tri-agent-gate` 双绿灯） · 返回 [README](../README.md)
 
 ## 1. 背景与目标
 
@@ -258,7 +258,7 @@ test/
 | v1.1 | 2026-11-24 | 锁定三家订阅套餐架构与防账单泄漏守卫。 |
 | v1.0 | 2026-11-23 | 初版提案，定义五阶段 Issue/PR 自动化研发流与“1 开发 + 2 审核”交叉门禁。 |
 
-## 10. 实施状态（2026-11-29）
+## 10. 实施状态（2026-12-01）
 
 本方案按 v2.4 交付。当前运行手册、Runner 安装、凭据边界与验收清单见 [三工具自动化研发工作流](tri-agent-dev-workflow.md)。落地要点：
 
@@ -267,4 +267,4 @@ test/
 - **自动修订**每个 PR 最多两次。收齐两家有效回执并有阻塞时才修订，成功推送后计数。新提交重新通过 CI 和双审。
 - **部署关单**由 `deploy.yml` 的独立 `verify-issues` Job 执行：外部 `/healthz` 200、启用执行器时 `systemctl is-active ai-sota-discuss` 为 active，且关联 Code PR 的 `merge_commit_sha` 是 `deployed_sha` 的祖先，全部满足才关闭 Issue。
 - **内部辅助脚本**：在方案第 7 节清单外，新增 `scripts/ci/tri-agent-lib.mjs`（标记/回执/API/ZIP 共享库）、`scripts/ci/tri-agent-control.mjs`（prepare/publish/archive 等控制逻辑）与 `scripts/ci/check-design-docs.mjs`（方案文档专项检查），用于复用、单测与保持 workflow 薄层；方案清单内 3 个脚本仍按要求交付。
-- **尚未启用**：正式仓库 `main` 的 `ci`、`tri-agent-gate` 必需检查保持关闭，待隔离仓库完成第 8 节全部验收后再启用。
+- **已上线运行**：隔离仓库验收已完成并归档；正式仓库三工具研发流水线已上线运行。因正式仓库为 GitHub 私有免费仓库，未启用平台级 `main` 分支保护，合并 PR 前由维护者人工核对当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为绿灯（阶段自动接力仍自动校验原 `head_sha` 的双绿灯）。
