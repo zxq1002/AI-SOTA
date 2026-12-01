@@ -1,11 +1,11 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.48.0 · 更新日期 2026-12-01 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.48.1 · 更新日期 2026-12-01 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-01；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
-> **启用状态**：代码与工作流已交付，但正式仓库 `main` 的 `ci`、`tri-agent-gate` 两项必需检查**尚未启用**。必须先在隔离仓库完成 §10 验收，再开启分支保护。
+> **启用状态**：隔离仓库验收已完成并归档，正式仓库三工具研发流水线已上线运行。因正式仓库为 GitHub 私有免费仓库，无法开启平台级 `main` 分支保护；合并 PR 前由维护者人工核对当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为绿灯，阶段自动接力仍会自动校验原 `head_sha` 的双绿灯。
 
 ## 1. 五环节与手动入口
 
@@ -268,9 +268,9 @@ node scripts/ci/check-tri-agent-gate.mjs --pr 456 --sha <40位SHA> --no-post
 node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 ```
 
-## 10. 验收清单（启用必需检查前）
+## 10. 验收清单（回归参考）
 
-在隔离仓库配置真实分支保护（必需检查 `ci`、`tri-agent-gate`）后逐项验收：
+隔离仓库验收已完成并归档。以下清单保留为后续流程大改、更换 Runner 或仓库能力变化时的回归参考；涉及隔离仓库真实分支保护的验收项需在具备平台分支保护能力的仓库重跑：
 
 1. 用一个真实小需求走通「Issue → `draft_design` → 合并 Design PR → `implement_code` → 合并 Code PR（确认未提前关单）→ 部署 → 独立健康核验 → 关单」；
 2. 验证四条路径：自动开 PR、自动修订推送、同 SHA 补审、普通人工 PR；以 PR 合并框实际识别并更新两项必需检查为准；
@@ -279,7 +279,7 @@ node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 5. 订阅与权限：三家仅使用官方订阅凭据、按量回退被阻断、Extra Usage 与 AI Credits 自动扣减已关闭；模型 Job 的 `contents: read` 与 `persist-credentials: false` 生效；并在目标 Runner 上用无敏感数据的工作副本验证 OpenCode Builder 副本内可编辑且工作副本外临时目录写入被拒绝；
 6. 以无方案的小需求跑通轻量 Code PR，核对同一 SHA 的 CI 与双审；补一例红线改动，确认在推送前被拒绝。
 7. 由白名单维护者合并双绿 Design PR，验证仅自动派发一次编码，已开 Code PR 或暂停时跳过。在隔离环境启用另外两个节点，核对标签、白名单、实际部署范围及维护和在途讨论保护。
-8. 全部通过后，再在正式仓库 `main` 启用 `ci` 与 `tri-agent-gate` 必需检查。
+8. 全部通过后按正式仓上线方式运行：合并 PR 前由维护者人工核对同一 `head_sha` 的 `ci` 与 `tri-agent-gate` 双绿灯；若未来仓库能力允许，再在正式仓库 `main` 启用平台级必需检查。
 
 ## 11. 故障排查
 
