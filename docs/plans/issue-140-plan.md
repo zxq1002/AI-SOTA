@@ -22,9 +22,9 @@ Relates to #140
 
 可量化成功标准：
 1. 统一三处入口（`src/lib/report-format-check.js`、`src/lib/report-length.js`、`discuss/worker.py`）的双语候选围栏语法、空行判定与有效 front matter 边界：仅识别长度为 `>= 3` 个反引号（包含 ` ``` ` 与 ```` ```` ````）且 info 去除首尾 ASCII 空白后转小写精确为 `en` / `zh` 的闭合围栏；配对间隔仅允许只含 ASCII 空格（` `）与制表符（`\t`）的空行，行切分统一按 `\r\n` / `\r` / `\n` 规范化；front matter 解析失败时三端均回退为按正文扫描。执行器不再自行判断 YAML 是否有效：站点在领取时下发 `parseFrontMatter` 实际剥离的精确前缀 `review.frontMatter`（含 BOM；解析失败为空串，无 front matter 时为空串或仅 BOM），worker 按该前缀切分正文；旧快照缺失该字段或前缀与原文不匹配时，回退到与站点同口径的严格检测。
-2. `countReportBodyWords` 仅对顶层（`t.level === 0`）有效配对中的 `zh` 围栏正文按常规 Markdown 正文计字；配对中的 `en` 侧、容器内嵌套围栏（列表、引用、`html_block` 注释）、孤立未配对围栏、普通代码块与 Mermaid 仍计 0 字；附录/目录/参考文献/更新历史章节内的双语围栏同样排除；非双语报告计字结果保持 100% 一致。
+2. `countReportBodyWords` 对**任意容器内**的有效配对（同一列表项/引用块内相邻且闭合的 `en`/`zh`，以及顶层配对）中的 `zh` 围栏正文按常规 Markdown 正文计字；配对中的 `en` 侧、代码围栏/`html_block`/缩进代码块内部的围栏、孤立未配对围栏、普通代码块与 Mermaid 仍计 0 字；附录/目录/参考文献/更新历史章节内的双语围栏同样排除；非双语报告计字结果保持 100% 一致。
 3. 双语报告在 `GET /admin/reports/:id/review` 与 `createReportReview` 中计算的 `originalBodyWords` 与默认 `report_body_max_words` 与中文正文体量对齐。
-4. `discuss/worker.py` 通过容器感知的 CommonMark 块扫描器识别顶层有效配对（按站点下发的 `review.frontMatter` 前缀跳过头部元信息，并跳过 `html_block`、引用块、列表嵌套与缩进代码块）；仅当配对中存在非空白英文正文，且**在拼接后的容器上下文**（从已输出前缀的容器状态出发，含必要的边界空行与紧随该对的首个非空正文行）中不会留下跨空行未闭合块、也不会把后续正文吞入围栏代码块、类型 1–5 HTML 或缩进代码块时，才剥离 `zh`、按开栏缩进 `open_indent` 去缩进提取 `en` 并补足段落边界写入 `input/report.md`；不满足安全展开条件或缺失可用英文正文时保留该对原样，全篇无实际剥离时保持原稿逐字节不变。
+4. `discuss/worker.py` 通过容器感知的 CommonMark 块扫描器识别**任意容器内**的有效配对（按站点下发的 `review.frontMatter` 前缀跳过头部元信息，并跳过代码围栏、`html_block` 与缩进代码块内部的围栏；同一列表项/引用块内相邻且闭合的 `en`/`zh` 计入有效配对）；仅当配对中存在非空白英文正文，且**按实际待写文本**（含前后边界空行）推进后，后续原文行的块分类与容器路径相对原稿不发生改变、也不会把后续正文吞入围栏代码块、类型 1–5 HTML 或缩进代码块时，才剥离 `zh`、按开栏缩进 `open_indent` 去缩进提取 `en` 并保留所在列表/引用缩进写入 `input/report.md`；不满足安全展开条件或缺失可用英文正文时保留该对原样，全篇无实际剥离时保持原稿逐字节不变。
 5. `preprocess_bilingual_report` 在同一次检测中独立返回 `(processed_text, has_bilingual_pairs, stripped)`：`build_prompt` 只要 `has_bilingual_pairs` 为真即要求终稿统一输出纯中文、不保留双语围栏；仅当 `stripped` 为真时才替换 `input/report.md` 的「原报告全文快照」表述并说明已保留英文原文供核验；非双语原稿提示词零变更。
 6. `Worker.review_materials` 对 `report_review` 优先从站点快照 `topic["review"]["markdown"]` 生成终审材料 `original.md`，使讨论路径使用预处理输入、终审路径收到完整提交原稿。
 7. 新增单测及全量 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过。
@@ -36,11 +36,11 @@ Relates to #140
 ### 2.1 本次范围
 
 - 修改 `src/lib/report-format-check.js`：将 `analyzeFencePairs` 升级为基于 `MarkdownIt` 与 `parseFrontMatter`（失败回退正文）的容器感知围栏配对统计，统一支持 3+/4+ 反引号、`~~~` 屏障随父容器结束与 ASCII 空行判定，同时保持返回字段结构及既有闭合列表内配对断言不变。
-- 修改 `src/lib/report-length.js`：`countReportBodyWords` 支持顶层有效配对 `zh` 围栏内 Markdown 正文计字，并统一 ASCII 空行判定。
+- 修改 `src/lib/report-length.js`：`countReportBodyWords` 支持任意容器内有效配对的 `zh` 围栏正文计字，并统一 ASCII 空行判定。
 - 修改 `src/lib/front-matter.js`：新增 `frontMatterPrefix(input)`，返回 `parseFrontMatter` 实际剥离的精确前缀（含 BOM；解析失败为空串，无 front matter 时为空串或仅 BOM），作为三端共享的正文边界来源。
-- 修改 `src/routes/topics.js`：`brief(t)` 在 `report_review` 领取响应中为 `review` 附加只读字段 `frontMatter`，不写入 `source_snapshot`，无数据库迁移。
+- 修改 `src/routes/topics.js`：`POST /internal/worker/claim` 处理器在 `brief(t)` 结果上仅对 `report_review` 附加只读字段 `review.frontMatter`；`GET /internal/worker/topics/:id` 继续返回原始 `review`（不新增字段），`test/report-review.test.js` 的 `topic.review` deepEqual 不需要修改；不写入 `source_snapshot`，无数据库迁移。
 - 修改 `discuss/worker.py`：
-  - 新增容器感知的顶层双语围栏解析与预处理函数 `parse_bilingual_fence_pairs`、`preprocess_bilingual_report`（按 `review.frontMatter` 切分正文，缺失时回退严格 `_front_matter_end`；含拼接上下文展开安全性检查）；
+  - 新增容器感知的双语围栏解析与预处理函数 `parse_bilingual_fence_pairs`、`preprocess_bilingual_report`（按 `review.frontMatter` 切分正文，缺失时回退严格 `_front_matter_end`；含拼接上下文展开安全性检查）；
   - 接入 `ensure_workdir`（写入预处理后的 `input/report.md`）与 `build_prompt`（基于同一次检测的 `has_bilingual_pairs` 与 `stripped` 分别控制纯中文终稿约束及 `input/report.md` 英文原文核验说明）；
   - 更新 `Worker.review_materials`：从 `topic["review"]["markdown"]` 读取 `original.md` 交付终审。
 - 补齐 `test/front-matter.test.js`、`test/topics.test.js`、`test/report-publish-guards.test.js`、`test/report-length.test.js` 与 `discuss/test_worker.py` 的单测与交叉回归用例。
@@ -67,7 +67,7 @@ Relates to #140
    - `src/services/topics.js`：`createReportReview` 调用 `countReportBodyWords(v.content)` 计算 `originalWords` 与默认 `report_body_max_words`；`complete` 对终稿再次校验上限。
 
 2. **执行器再审议输入、提示词与终审链路**：
-   - `src/routes/topics.js`：`POST /internal/worker/claim` 经 `brief(t)` 为 `report_review` 下发 `kind: "report_review"` 与 `review: JSON.parse(t.source_snapshot)`（含不可变原稿快照 `markdown`、`title`、`seq`、`label`、`docDate`）。本次在 `brief(t)` 中额外计算 `review.frontMatter = frontMatterPrefix(review.markdown)`，即站点 `parseFrontMatter` 实际剥离的精确前缀（含 BOM；解析失败为空串，无 front matter 时为空串或仅 BOM），使 worker 与站点共享同一正文起点，避免 Python 侧复刻 YAML 产生边界分裂。
+   - `src/routes/topics.js`：`POST /internal/worker/claim` 经 `brief(t)` 为 `report_review` 下发 `kind: "report_review"` 与 `review: JSON.parse(t.source_snapshot)`（含不可变原稿快照 `markdown`、`title`、`seq`、`label`、`docDate`）。本次仅在 **claim 处理器**中额外计算 `review.frontMatter = frontMatterPrefix(review.markdown)`，即站点 `parseFrontMatter` 实际剥离的精确前缀（含 BOM；解析失败为空串，无 front matter 时为空串或仅 BOM），使 worker 与站点共享同一正文起点；`GET /internal/worker/topics/:id` 的 `brief(t)` 响应保持原样，避免改变既有读取契约。
    - `discuss/worker.py`：`ensure_workdir(t)` 校验 `review["markdown"]` 非空后写入 `wd/input/report.md`；`build_prompt` 在 `topic.get("kind") == "report_review"` 时生成 `review_hint` 拼入各阶段提示词；`Worker.review_materials`（第 6923–6927 行）目前从 `wd/input/report.md` 读取 `original.md` 并在 `review_request` 第 6 条（第 2866–2868 行）要求终审核对相对 `original.md` 的版本升位幅度。
 
 ### 3.2 兼容性、安全边界与规范约束
@@ -88,12 +88,12 @@ Relates to #140
 | 已有（本次修改） | `src/lib/report-length.js` | `countReportBodyWords`、拟新增 `collectBodyParts` / `isPairedZhFence` | `test/report-length.test.js` |
 | 已有（本次修改） | `src/lib/front-matter.js` | 拟新增 `frontMatterPrefix`（返回站点实际剥离的精确前缀） | `test/front-matter.test.js` |
 | 已有（复用调用，不改） | `src/services/topics.js` | `createReportReview`、`complete` | `test/report-length.test.js` |
-| 已有（本次修改） | `src/routes/topics.js` | `GET /admin/reports/:id/review`、`POST /internal/worker/topics/:id/report-length`、`brief` 的 `review.frontMatter` | `test/report-length.test.js`、`test/topics.test.js` |
+| 已有（本次修改） | `src/routes/topics.js` | `GET /admin/reports/:id/review`、`POST /internal/worker/topics/:id/report-length`、claim 的 `review.frontMatter`（GET 不变） | `test/report-length.test.js`、`test/topics.test.js` |
 | 已有（本次修改） | `discuss/worker.py` | `ensure_workdir`、`build_prompt`、`Worker.review_materials`、拟新增 `parse_bilingual_fence_pairs` / `preprocess_bilingual_report` | `discuss/test_worker.py`、`test/worker.test.js` |
 | 已有（本次补充测试） | `test/front-matter.test.js` | `frontMatterPrefix` 对 BOM、孤立 CR、重复键、非法 JSON 与无 front matter 的边界 | 本身 |
 | 已有（本次补充测试） | `test/report-publish-guards.test.js` | 4 反引号、容器结束屏障、`U+00A0` 间隔、孤立 CR 与重复键/非法 JSON front matter 回归 | 本身 |
 | 已有（本次补充测试） | `test/report-length.test.js` | 双语计字、容器跳过、`U+00A0` 间隔、孤立 CR 与重复键/非法 JSON front matter、`createReportReview` 单测 | 本身 |
-| 已有（本次补充测试） | `discuss/test_worker.py` | 容器跳过、`review.frontMatter` 边界、拼接上下文展开安全、空 `en` 提示拆分与双路径终审原稿单测 | 本身 |
+| 已有（本次补充测试） | `discuss/test_worker.py` | 容器排除与列表/引用配对、`review.frontMatter` 边界、后缀比较展开安全、空 `en` 提示拆分与双路径终审原稿单测 | 本身 |
 | 已有（代码阶段同步文档） | `docs/discussion-worker.md` | 「报告再次审议」「报告正文篇幅」章节及头部版本基线 | `test/version.test.js` |
 
 ### 4.2 统一双语围栏语法、空行判定与严格配对规则
@@ -109,9 +109,10 @@ Relates to #140
    - 所有合法围栏（含无语言 ` ``` `、```` ````markdown ````、`~~~` 等）均在其所属容器内作为完整围栏块消费内部行，使块内示例 ` ```en ` / ` ```zh ` 不泄漏到外层参与配对，同时容器内的未闭合屏障（如列表内缩进 `  ~~~`）在退回顶层时随之终止，不吞掉后续顶层配对。
 3. **双语候选资格**：
    - 仅**闭合**（`closed = true`）的反引号围栏（`char === '`'`，`fence_len >= 3`，统一支持 3 反引号与 4+ 反引号写法），且去除首尾 ASCII 空白（`[ \t]*`）并转小写后精确等于 `en` 或 `zh` 时，才具有双语候选资格（不匹配 `en title="x"` 等多词 info、含 `U+00A0` 尾缀的 info 与波浪线 `~~~en`）。
-4. **顶层容器限制（`report-length.js` 与 `worker.py`）**：
-   - 篇幅计数与讨论组预处理**仅识别顶层（`level === 0`）围栏**：位于有效 front matter、`html_block`（如 `<!-- ... -->` 注释或 `<pre>...</pre>`）、引用块（`>`）、列表项容器（如 `- 项\n\n  ```en` 或 `1. 项\n\n   ```en`）及 4 空格/制表符缩进代码块内的围栏，在 `markdown-it` 与执行器状态机中均不视为顶层双语围栏，统一跳过。
-   - **既有接口兼容说明**：`src/lib/report-format-check.js` 作为发布回执的非阻断格式统计，须保持 `test/report-publish-guards.test.js` 中对**同一闭合列表项内**缩进 `en`/`zh` 围栏返回 `pairs: 1` 的既有断言（与 `src/lib/markdown.js` 渲染器在词元流中邻接配对的口径一致）；同时引入容器边界终止，确保列表内未闭合 `~~~` 等屏障随列表结束而关闭，不吞噬后续顶层配对。
+4. **容器范围与有效配对（`report-length.js` 与 `worker.py`）**：
+   - 篇幅计数与讨论组预处理识别**同一容器内相邻且闭合的 `en`/`zh` 围栏**：顶层、列表项内、引用块内均可；要求两者处于同一容器帧（`markdown-it` 中 `level` 相同且词元直接邻接），间隔仅 ASCII 空行。列表项内示例 `- 项\n\n  ```en\n  a\n  ```\n\n  ```zh\n  甲\n  ``` ` 与顶层配对一样计入 `zh` 字并参与预处理，展开时保留列表内容缩进（`open_indent` 相对当前容器计算，内容行保留容器缩进，不把英文拉出列表）。
+   - **排除范围**：有效 front matter、`html_block`（`<!-- ... -->`、`<pre>...</pre>` 等类型 1–7）、普通代码围栏（无语言/`markdown` 等）内部、缩进代码块（4 空格/制表符）、未闭合围栏与无语言围栏不作为配对来源；引用链接定义（`[ref]: ...`）按 CommonMark 在块起始处消费，避免其后的类型 7 HTML 行被误判为段落。
+   - **既有接口兼容说明**：`src/lib/report-format-check.js` 作为发布回执的非阻断格式统计，须保持 `test/report-publish-guards.test.js` 中对**同一闭合列表项内**缩进 `en`/`zh` 围栏返回 `pairs: 1` 的既有断言（与 `src/lib/markdown.js` 渲染器在词元流中邻接配对的口径一致）；本次把该口径同步到计字与预处理，不再保留“发布回执算一对、计字/执行器跳过”的有意差异。
 5. **严格配对判定**：
    - 按顺序扫描同一容器层级内邻接的块序列，当且仅当第 `k` 块为闭合 `en`、第 `k + 1` 块为闭合 `zh`（无中间段落、引用链接定义 `[ref]: ...`、非空行或其它块），且第 `k` 块闭栏行到第 `k + 1` 块开栏行之间**仅有 ASCII 空行**（`/^[ \t]*$/`）时，构成一对有效配对，随后指针步进 2。
    - 中间插非空行（含仅含 `U+00A0` 的行）、顺序颠倒（`zh` 在前）、孤立单侧、连续 `en`/`en`/`zh` 中落单的首个 `en`、跨容器边界以及任一侧未闭合均不配对。
@@ -138,19 +139,19 @@ Relates to #140
    - 将当前 `countReportBodyWords` 的 `tokens` 遍历抽离为 `collectBodyParts(tokens, lines, parts, { topLevel = true, allowBilingual = true })`，返回结束时的 `atStart` 状态。
    - **仅当 `topLevel === true` 时**：保留首个一级标题（`!titleSeen && t.tag === 'h1' && atStart`）与文首元信息（`atStart && lines.every(METADATA)`）跳过逻辑；`topLevel === false`（`zh` 块内部）不跳过首个标题或前导行。
    - **章节排除作用域隔离**：`excludedLevel` 归属单次 `collectBodyParts` 调用。外层 `## 目录`、`## 附录`、`## 参考文献`、`## 更新历史` 的排除状态覆盖其下的双语围栏；`zh` 块内部出现小节标题不会污染外层。
-2. **顶层配对 `zh` 围栏识别与计数（`isPairedZhFence`）**：
-   - 在 `excludedLevel === null && allowBilingual` 下遇到 `t.type === 'fence' && t.level === 0` 时检查：
-     - `prev = tokens[i - 1]` 满足 `prev.type === 'fence' && prev.level === 0`；
+2. **同容器配对 `zh` 围栏识别与计数（`isPairedZhFence`）**：
+   - 在 `excludedLevel === null && allowBilingual` 下遇到 `t.type === 'fence'` 时检查：
+     - `prev = tokens[i - 1]` 满足 `prev.type === 'fence' && prev.level === t.level`（同一容器层级且词元直接邻接，顶层、列表项内、引用块内均适用）；
      - 双方均为反引号围栏（`prev.markup[0] === '`' && t.markup[0] === '`'`，含 ` ``` ` 与 ```` ```` ```` 等）；
      - 去除首尾 ASCII 空白 `[ \t]*` 并转小写后，`prev` 为 `'en'` 且 `t` 为 `'zh'`；
      - 验证 `isClosedFence(prev, lines)` 与 `isClosedFence(t, lines)`（`map[1] - 1` 行存在且匹配 `^ {0,3}` + 同字符长度 `>= markup.length` + `[ \t]*$`），且 `prev.map[1]` 到 `t.map[0]` 之间每行均满足 `/^[ \t]*$/`。
    - 命中有效配对时，用既有 `parser.parse(t.content, {})` 解析 `t.content`，并调用 `collectBodyParts(innerTokens, innerLines, parts, { topLevel: false, allowBilingual: false })`；若收集到非空文本则置外层 `atStart = false`。
-   - 容器内嵌套围栏（`t.level > 0`）、`html_block` 内的 `<!-- ... -->`（`sanitizeHtml` 去标签和注释后为空）、`code_block` 缩进代码块、配对 `en` 侧、未配对围栏、普通代码块与 Mermaid 均不计字。
+   - `html_block` 内文本、`code_block` 缩进代码块、配对 `en` 侧、未配对围栏、普通代码块与 Mermaid 均不计字；列表/引用容器内的有效配对按 `zh` 正文计字。
 
 ### 4.5 改动步骤三：执行器预处理、提示词与终审原稿保留（`discuss/worker.py`）
 
 1. **正文边界由站点下发与容器感知扫描器（`frontMatterPrefix`、`review.frontMatter`、`parse_bilingual_fence_pairs`）**：
-   - **站点侧精确前缀 `frontMatterPrefix(input)`（`src/lib/front-matter.js`）**：调用 `parseFrontMatter(input)`；成功时返回 `input.slice(0, input.length - content.length)`，即站点实际从正文中剥离的精确前缀（`parseFrontMatter` 已处理 BOM，因此返回的 `prefix` 在存在 BOM 时包含 BOM）；解析失败时返回 `''`（与站点“解析失败保留原文”的回退一致）；无 front matter 时返回被站点移除的 BOM 前缀（通常为空串）。`src/routes/topics.js` 的 `brief(t)` 在 `report_review` 领取响应中附加 `review.frontMatter = frontMatterPrefix(review.markdown)`，不写入 `source_snapshot`，无数据库迁移。
+   - **站点侧精确前缀 `frontMatterPrefix(input)`（`src/lib/front-matter.js`）**：调用 `parseFrontMatter(input)`；成功时返回 `input.slice(0, input.length - content.length)`，即站点实际从正文中剥离的精确前缀（`parseFrontMatter` 已处理 BOM，因此返回的 `prefix` 在存在 BOM 时包含 BOM）；解析失败时返回 `''`（与站点“解析失败保留原文”的回退一致）；无 front matter 时返回被站点移除的 BOM 前缀（通常为空串）。`src/routes/topics.js` 的 **claim 处理器**在 `brief(t)` 结果上附加 `review.frontMatter = frontMatterPrefix(review.markdown)`；GET `/internal/worker/topics/:id` 不附加，不写入 `source_snapshot`，无数据库迁移。
    - **Worker 切分 `_split_site_front_matter(text, front_matter)`**：仅当 `isinstance(front_matter, str)` 且 `text.startswith(front_matter)` 时返回 `(front_matter, text[len(front_matter):])`；否则回退 `_front_matter_end(text)`（旧快照或字段异常）。由于前缀由站点 `parseFrontMatter` 一次性决定，孤立 CR、重复 `title`、`---js`、BOM、孤立 `---` 水平线等边界不再由 Python 复刻 YAML 语义，三端天然一致。
    - **旧快照回退 `_front_matter_end(text)`（raw-text 语义，不先规范化换行）**：
      - 去掉 BOM 后要求首行以 `---` 开头且第 4 个字符不是 `-`；用 `\r?\n|$` 定位首行行尾，`lang` 仅接受空、`yaml`、`yml`、`json`（其余返回 `('', text)`，与站点抛错后按正文处理一致）。
@@ -169,7 +170,8 @@ Relates to #140
           - 类型 6（标准块级 HTML 标签）与类型 7（仅在 `not in_paragraph` 时启动的单标签起止行）：延续至下一个 `_is_blank_line` 结束。
        3. **容器回退与懒惰续行**：处于子容器帧时，若当前行不满足该容器续行条件（如非引用行且非可懒惰续行段落，或 `leading_cols < frame.indent` 且不能懒惰续行段落），逐层弹出退出的子容器帧（随之终止其中未闭合的 `active_fence`/`active_html`），再在外层帧重新判定该行。
        4. **缩进代码块**：在 `not in_paragraph` 且相对当前容器 `leading_cols - frame_indent >= 4` 时标记缩进代码块并跳过；在 `in_paragraph` 下 `>= 4` 属段落续行同样不打开围栏。
-       5. **顶层围栏收集与严格配对**：仅在根帧（`len(frames) == 1`）捕获并闭合的围栏块记录 `open_idx`、`close_idx`、`closed`、`char`、`fence_len`、`open_indent`、`info`，按 §4.2 第 3、5 条（含间隔行全部满足 `_is_blank_line`）输出有效配对列表 `[(en_b, zh_b), ...]`。
+       5. **引用链接定义**：在 `not in_paragraph` 且无 `active_fence`/`active_html` 时，若行匹配 `^ {0,3}\[[^\]\n]+\]:` 且 destination/title 符合 CommonMark 定义语法（支持同行或下一行标题、尖括号 destination），消费定义行（可多行）并保持在块起始状态：仅含定义的行不开启段落，后续非定义行才开启段落；无法完整确认时把当前容器标记为 `uncertain`，在该容器内禁用配对直到下一个空行或容器边界（宁可保留原样，不删除）。这保证 `[ref]: ...` 后的类型 7 HTML 行仍在 `not in_paragraph` 下启动 HTML 块。
+       6. **任意容器帧的围栏收集与严格配对**：每个容器帧维护最近一个已闭合的兄弟块；在任意帧（根、列表项、引用块）捕获并闭合的围栏块记录 `open_idx`、`close_idx`、`closed`、`char`、`fence_len`、`open_indent`（相对当前帧内容缩进）、`info`，并把 `zh` 与**同一帧内紧邻的已闭合 `en`**（间隔行全部满足 `_is_blank_line`）配对，输出有效配对列表 `[(en_b, zh_b, frame_id), ...]`。围栏内部的示例、HTML 块内部、缩进代码块、未闭合围栏不进入配对；退出容器时随容器销毁其未闭合状态。
 
 2. **拼接上下文中的展开安全性检查、英文去缩进提取与边界补全（`preprocess_bilingual_report(text, front_matter=None)`）**：
    - 先按 §4.5.1 切出 `(prefix, body)`；仅对 `body` 做扫描与重组，输出时原样保留 `prefix`。`has_bilingual_pairs` 仅由 `body` 中的有效配对决定。
@@ -177,17 +179,21 @@ Relates to #140
      - `has_bilingual_pairs = bool(pairs)`：反映是否检测到至少一对严格有效配对（**与是否实际剥离解耦**）。
      - `stripped`：反映**是否实际剥离了至少一对安全可展开且含非空白英文正文的双语块**。
    - 若 `pairs` 为空，直接返回 `BilingualPreprocessResult(text, False, False)`。
-   - **容器状态随输出推进**：对 `body` 规范化换行并切分 `lines` 后，维护已确定输出的正文行 `out` 与 `state_out`（对 `out` 运行同一块状态机得到的容器帧栈、`active_fence`、`active_html`、段落与缩进代码状态，包含尚未结束的列表/引用容器）。每对 `(en_b, zh_b)` 的安全检查从 `state_out` 的克隆出发，而不是从顶层根状态出发。
-   - **候选拼装**：按最终输出顺序构造候选：`out` 末尾必要时补边界空行 → `en_lines` → 一个 ASCII 空行 `""`（强制终止段落与类型 6–7 HTML）→ 紧随该对的**首个非 ASCII 空行原文行** `witness`（若后续仅有空行则 `None`）。
-   - **`safe_unwrap` 判定**：
+   - **容器状态随输出推进**：对 `body` 规范化换行并切分 `lines` 后，维护已确定输出的正文行 `out` 与 `state_out`（对 `out` 运行同一块状态机得到的容器帧栈、`active_fence`、`active_html`、段落与缩进代码状态，包含尚未结束的列表/引用容器）。每对（含列表/引用容器内的配对）的安全检查从 `state_out` 的克隆出发，而不是从顶层根状态出发。
+   - **原稿状态基线与实际待写文本**：预先按行扫描 `lines[:i]` 一次，得到每个行位点的 `orig_state[i]`（同一块状态机）；每对使用 `orig_state[zh_b["close_idx"] + 1]` 作为原稿基线，使用 `state_out` 的克隆作为候选基线。按最终写入规则生成 `candidate_block`：前边界空行（`out` 非空、`out[-1]` 非空、`en_lines[0]` 非空时补 `""`）→ `_dedent_fence_lines(en_lines, open_indent)`（保留当前帧容器缩进）→ 后边界空行（`en_lines[-1]` 非空且紧随的原文行非空时补 `""`）。安全检查与最终写入必须使用同一个 `candidate_block`，不得只在检查时补空行。
+   - **`safe_unwrap` 判定（逐行后缀比较）**：
      - `has_usable_en = any(line.strip() for line in en_lines)`；
-     - 克隆 `state_out` 后依次喂入候选行；若 `witness` 落入跨空行仍未闭合的围栏代码块、类型 1–5 HTML（`<!--`、`<pre>` 等）或缩进代码块，则不安全；
-     - 若 `witness is None`，则要求附加 `""` 后不残留未闭合 `active_fence` 或类型 1–5 `active_html`；
-     - 任一条件不满足即 `not safe_unwrap`。
+     - 候选侧从 `state_out` 克隆并按 `candidate_block` 推进；原稿侧从 `orig_state[zh_b["close_idx"] + 1]` 出发；随后对 `lines[zh_b["close_idx"] + 1:]` 的每一行同时推进两份状态；
+     - 对每个非 ASCII 空行比较块分类（段落/标题/列表项/围栏/HTML/缩进代码）与容器路径；出现差异即 `not safe_unwrap`；
+     - 若两份状态在某个非空行前完全一致（帧栈、`active_fence`/`active_html`、`in_paragraph`、缩进代码一致），后续行必然一致，可提前判定安全；扫到文末仍无差异也安全；
+     - `witness`（紧随的首个非空行）只作为快速拒绝路径，不能替代后缀比较；扫描遇到 `uncertain` 容器时保守保留该对。
    - **不可安全展开或无可用英文正文**：将 `lines[en_b["open_idx"] : zh_b["close_idx"] + 1]` 原样追加到 `out`，并把这段原文喂给 `state_out`，不剥离该对（外层 `en`/`zh` 围栏继续把内部未闭合块限定在英文块内，后续正文不会被吞）。
-   - **安全展开**：按前边界规则（若 `out` 非空且 `not _is_blank_line(out[-1])` 且 `not _is_blank_line(en_lines[0])`，先追加 `""`）追加 `en_lines`，并喂给 `state_out`；`stripped_count += 1`。`state_out` 因而保留未结束的列表/引用容器，供下一对安全检查使用。
+   - **安全展开**：把 `candidate_block` 原样追加到 `out` 并喂给 `state_out`（包含前后边界空行）；`stripped_count += 1`。`state_out` 因而保留未结束的列表/引用容器，供下一对安全检查使用。
    - 最后追加 `lines[cursor:]`，输出 `prefix + "\n".join(out)`。若 `stripped_count == 0` 或重组后正文为空，返回 `BilingualPreprocessResult(text, has_bilingual_pairs, False)`（原稿逐字节不变，但保留 `has_bilingual_pairs` 检测结果）；否则保留原文末换行风格返回 `BilingualPreprocessResult(processed_text, True, True)`。
-   - **与旧实现的关键差异**：不再使用只扫描 `en_lines` 的 `_has_unclosed_block`。例：`- 前文\n```en\n    ```js\n    sample\n```\n```zh\n译文\n```\n  后续中文分析` 中，单独扫描英文片段时 4 空格在顶层是缩进代码块；但 `out` 里仍有未结束的列表项时，4 空格相对列表正文只有 2 空格，会打开未闭合的 `js` 围栏并把 `  后续中文分析` 吞入代码块。从 `state_out` 克隆并喂入 `witness` 后该行落入围栏，判定不安全，保留该对。
+   - **关键回归样例**：
+     - **列表上下文未闭合围栏**：`- 前文\n```en\n    ```js\n    sample\n```\n```zh\n译文\n```\n  后续中文分析`。单独扫描英文片段时 4 空格在顶层是缩进代码块；但 `out` 中列表项未结束，展开后 4 空格相对列表正文只有 2 空格，会打开未闭合 `js` 围栏并吞掉 `  后续中文分析`。后缀比较在该行发现分类变化，判定不安全并保留该对。
+     - **块段合并**：`En` 紧贴 `zh` 闭栏、后面紧跟 `  第一段`；若检查时不写入后边界空行，检查时是两段、落盘后却合并为一段。按实际 `candidate_block` 写入后边界空行，后缀比较确认 `  第一段` 仍是独立段落。
+     - **后续块吞并**：英文以 `- Fact` 结尾，`zh` 后依次是 `  第一段`、空行、`    ```js`、`  后续分析`；首个非空行只是列表内段落，但后缀比较在 `js` 围栏处发现 `  后续分析` 由正文变为代码，判定不安全并保留该对。
 
 3. **接入 `ensure_workdir(t)`、`build_prompt` 与 `Worker.review_materials`**：
    - **`ensure_workdir(t)`**：在 `t.get("kind") == "report_review"` 校验 `review["markdown"]` 非空后，调用 `report_md, _, _ = preprocess_bilingual_report(review["markdown"], review.get("frontMatter"))`，通过 `safe_write(wd, "input", "report.md", data=report_md)` 落盘。
@@ -208,19 +214,23 @@ Relates to #140
 
 ### 4.6 接口、契约与失败路径
 
-- **内部接口契约**：`POST /internal/worker/claim` 的 `review` 仅新增向后兼容的只读字段 `frontMatter: string`（站点 `parseFrontMatter` 实际剥离的精确前缀，含 BOM；解析失败为空串，无 front matter 时为空串或仅 BOM），不写入 `source_snapshot`，无数据库迁移；旧 worker 忽略该字段，新 worker 在字段缺失或与 `markdown` 前缀不匹配时回退 `_front_matter_end`。`POST /internal/worker/topics/:id/report-length`、`POST /internal/worker/topics/:id/complete` 及 `analyzeFencePairs` 的请求/响应字段无破坏性变更。
+- **内部接口契约**：仅 `POST /internal/worker/claim` 的 `review` 新增向后兼容的只读字段 `frontMatter: string`（站点 `parseFrontMatter` 实际剥离的精确前缀，含 BOM；解析失败为空串，无 front matter 时为空串或仅 BOM），`GET /internal/worker/topics/:id` 保持原响应不变（`test/report-review.test.js` 的 deepEqual 不受影响）；不写入 `source_snapshot`，无数据库迁移。旧 worker 忽略该字段，新 worker 在字段缺失或与 `markdown` 前缀不匹配时回退 `_front_matter_end`。`POST /internal/worker/topics/:id/report-length`、`POST /internal/worker/topics/:id/complete` 及 `analyzeFencePairs` 的请求/响应字段无破坏性变更。
 - **失败路径**：
   - `report_review` 缺少 `review["markdown"]` 或为空白：沿用 `ensure_workdir` 既有行为抛出 `ValueError("报告再审议缺少原报告快照")`。
   - **孤立 CR 分行的 front matter**：站点 `parseFrontMatter` 的 `CLOSE_RE` 只认 `\r?\n`，该头部不会被视为有效 front matter，按正文返回（`frontMatter = ''`）；`countReportBodyWords` 与 `analyzeFencePairs` 将其中的 `en`/`zh` 按正文处理。worker 收到空前缀后从第 0 行扫描，剥离配对 `zh` 并注入纯中文终稿约束，三端结果一致。
   - **重复 `title` 键**：`js-yaml` 抛出 `duplicated mapping key`，`frontMatterPrefix` 捕获后返回 `''`；计字与发布回执按正文处理，worker 同样从第 0 行扫描并剥离 `zh`，不再出现“站点按正文、执行器按 YAML 跳过”的分裂。
   - 原稿仅含空 `en` 块与有正文的 `zh` 块：
     - `countReportBodyWords` 仍统计 `zh` 正文字数；若管理员显式选择 1000～20000 合法上限发起再审议，`preprocess_bilingual_report` 返回 `(原稿, True, False)`，`ensure_workdir` 将完整原稿写入 `input/report.md`，`build_prompt` 保留「原报告全文快照」表述且不注入「英文原文可供核验」，同时仍注入「终稿须输出纯中文、不要保留双语围栏」要求。
-  - **拼接上下文中存在未闭合块**：`en` 片段单独看可能只是缩进代码块，但与 `out` 中未结束的列表/引用拼接后会打开未闭合围栏或类型 1–5 HTML：
+  - **列表/引用容器内的有效配对**：`- 项\n\n  ```en\n  a\n  ```\n\n  ```zh\n  甲\n  ``` `、`1. 项...` 与 `> ` 引用块内的 `en`/`zh` 计入 `zh` 字并参与预处理；展开时保留容器缩进，不把英文拉出列表/引用。发布回执、计字与 worker 三端一致。
+  - **引用链接定义 + 类型 7 HTML**：`[ref]: https://example.com\n<custom>\n...en/zh...`（无空行）由站点/worker 按 HTML 块处理，`analyzeFencePairs` 返回 0 对、计字 0、worker 返回 `(原稿, False, False)` 且不注入双语提示；状态机在块起始处消费引用定义，使 `<custom>` 在 `not in_paragraph` 下启动 HTML 块。
+  - **拼接上下文中存在未闭合块**：`en` 片段单独看可能只是缩进代码块，但与 `out` 中未结束的列表/引用拼接后会打开未闭合围栏或类型 1–5 HTML；安全检查按实际 `candidate_block`（含前后边界空行）与 `orig_state` 对后续行做逐行后缀比较：
     - 若该对不安全：`preprocess_bilingual_report` 保留该对原样并写入 `input/report.md`（返回 `(原稿, True, False)`），后续中文分析不被吞入代码块，且 `build_prompt` 仍要求纯中文终稿；
-    - 若另有可安全展开的有效对：不安全对保留原样，其余有效对剥离 `zh` 并展开 `en`（`stripped=True`），后续中文分析与其它配对均按顶层正文正常解析。
-    - 典型样例：`- 前文\n```en\n    ```js\n    sample\n```\n```zh\n译文\n```\n  后续中文分析` 判定为不安全并保留；若 `js` 围栏在 `en` 内闭合，则同一片段可安全展开（见 §5.1）。
+    - 若另有可安全展开的有效对：不安全对保留原样，其余有效对剥离 `zh` 并展开 `en`（`stripped=True`），后续中文分析与其它配对均按原文正文正常解析。
+    - 典型样例一：`- 前文\n```en\n    ```js\n    sample\n```\n```zh\n译文\n```\n  后续中文分析` 判定为不安全并保留；若 `js` 围栏在 `en` 内闭合，则同一片段可安全展开。
+    - 典型样例二：英文以 `- Fact` 结尾，`zh` 后依次为 `  第一段`、空行、`    ```js`、`  后续分析`；首个非空行看似安全，但后缀比较在 `js` 围栏处发现 `  后续分析` 由正文变为代码，判定不安全并保留该对。
+    - 后边界：`En` 紧贴 `zh` 闭栏后接中文时，写入必须补后边界空行；检查使用同一 `candidate_block`，避免检查时两段、落盘后合并成一段。
   - 原稿以 `---json` 开头但内部为非法 JSON 且后接 `---`：站点 `parseFrontMatter` 抛出异常并按正文处理（计入 `zh`），`frontMatterPrefix` 返回 `''`；worker 从第 0 行按正文扫描，剥离配对 `zh` 且注入纯中文输出约束。
-  - 若宿主机升级前已有进行中的双语再审议任务，恢复领取时 `brief` 仍会按当前 `parseFrontMatter` 重新计算 `frontMatter` 并随 claim 下发；`ensure_workdir` 据此更新 `input/report.md`，同时 `review_materials` 始终从 `topic["review"]["markdown"]` 提供完整 `original.md`。
+  - 若宿主机升级前已有进行中的双语再审议任务，恢复领取时 claim 处理器仍会按当前 `parseFrontMatter` 重新计算 `frontMatter` 并随 claim 下发；`ensure_workdir` 据此更新 `input/report.md`，同时 `review_materials` 始终从 `topic["review"]["markdown"]` 提供完整 `original.md`。
 
 ---
 
@@ -231,15 +241,18 @@ Relates to #140
 1. **`test/report-publish-guards.test.js`（发布检查对齐）**：
    - 新增 4 反引号双语对照原稿（含块内嵌套 ` ```js ` 与 ` ```mermaid `）断言：`analyzeFencePairs` 返回 `pairs: 1, unpaired: 0, strictly_alternating: true`。
    - 新增普通代码块屏障用例：```` ````markdown ```` 示例块与无语言 ` ``` ` 块内部的 ` ```en ` / ` ```zh ` 返回 `pairs: 0`。
-   - **容器结束屏障回归**：保留既有闭合列表内配对（`- 项\n\n  ```en\n  a\n  ```\n\n  ```zh\n  甲\n  ``` `）返回 `pairs: 1`；新增列表项内两空格缩进未闭合 `  ~~~` 写入示例后直接退回顶格开启有效 ` ```en ` / ` ```zh ` 对的用例，断言 `analyzeFencePairs` 返回 `pairs: 1`（屏障随列表容器结束，不吞噬后续顶层配对）。
+   - **容器结束屏障回归**：保留既有闭合列表内配对（`- 项\n\n  ```en\n  a\n  ```\n\n  ```zh\n  甲\n  ``` `）返回 `pairs: 1`，并断言同一原稿在 `countReportBodyWords` 中计入 `zh`、在 worker 中剥离 `zh` 且保留列表缩进；新增列表项内两空格缩进未闭合 `  ~~~` 写入示例后直接退回顶格开启有效 ` ```en ` / ` ```zh ` 对的用例，断言 `analyzeFencePairs` 返回 `pairs: 1`（屏障随列表容器结束，不吞噬后续顶层配对）。
    - **三端共用 `U+00A0` 间隔回归**：`en` 闭栏与 `zh` 开栏之间存在只含不换行空格 `U+00A0` 的行，断言 `analyzeFencePairs` 返回 `pairs: 0, unpaired: 2`。
    - **front matter 边界对齐（与 `parseFrontMatter` 共用样例）**：孤立 CR 分行且以 `---` 包住 `notes: |`（其后留一空行）与两空格缩进 `en`/`zh` 的头部（站点按正文处理）断言 `pairs: 1`；同一头部加入重复 `title` 键（`js-yaml` 拒绝）断言同样按正文识别 `pairs: 1`；有效 YAML front matter 内的 `en`/`zh` 示例断言 `pairs: 0`。
+   - **连续 `en`/`en`/`zh`（三块均闭合）**：首个 `en` 落单，第二个 `en` 与 `zh` 成对，断言 `pairs: 1`（与 `markdown.js` 的邻接渲染一致）。
 
 2. **`test/report-length.test.js`（篇幅计数与再审议发起）**：
    - 标准 `en`/`zh` 成对围栏（0 个或多个空行）：只计 `zh`、不计 `en`；同一份 4 反引号双语原稿（含嵌套 ` ```js ` / ` ```mermaid `）计数仅统计 `zh` 正文。
    - `zh` 围栏内部常规 Markdown 要素（`###` 小标题、列表、表格、加粗、行内代码、链接仅计显示文字、忽略 URL 与图片）正常计字，嵌套代码块与 Mermaid 不计字。
    - 围栏外中文 + 双语混合，以及位于 `## 附录` / `## 更新历史` / `## 目录` / `## 参考文献` 下的对照块整节排除（计 0 字）。
-   - 配对失效与容器跳过（与 Python 侧共用等价样例）：中间插非空行（含 `[ref]: ...` 与**三端共用只含 `U+00A0` 的隔断行**）、顺序颠倒、孤立 `en`/`zh`、`en`+`en`+`zh`、未闭合围栏、`<!-- ... -->` HTML 注释内双语示例、列表项下 2 空格（`- 项\n\n  ```en`）与 3 空格（`1. 项\n\n   ```en`）嵌套围栏、引用块 `>` 与 4 空格/制表符缩进代码块内示例、普通 ```` ````markdown ```` 块内示例均不按双语配对计字（`zh` 译文计 0 字）。
+   - 配对失效与真正排除的容器（与 Python 侧共用等价样例）：中间插非空行（含 `[ref]: ...` 与**三端共用只含 `U+00A0` 的隔断行**）、顺序颠倒、孤立 `en`/`zh`、未闭合围栏、`<!-- ... -->` HTML 注释内双语示例、引用块/列表项内的普通代码围栏或缩进代码块内部示例、普通 ```` ````markdown ```` 块内示例均不按双语配对计字（`zh` 译文计 0 字）。
+   - **列表/引用容器内的有效配对**：`- 项\n\n  ```en\n  a\n  ```\n\n  ```zh\n  甲\n  ``` ` 与 `1. 项\n\n   ```en\n   a\n   ```\n\n   ```zh\n   甲\n   ``` ` 中的 `zh` 正常计字，与发布回执、渲染器一致；展开时保留列表/引用缩进。
+   - **连续 `en`/`en`/`zh`（三块均闭合）**：首个 `en` 落单，第二个 `en` 与 `zh` 成对，`zh` 计字；若首个 `en` 未闭合导致后续被吞，归入“未闭合围栏”用例（计 0 字）。
    - **front matter 边界对齐（与 `parseFrontMatter` 共用样例）**：孤立 CR 头部与重复 `title` 头部均按正文解析并计入 `zh` 字数；有效 YAML front matter 内的示例计 0 字，确保与 `analyzeFencePairs`、worker 三端一致。
    - **非法 JSON front matter 回归（与 Python 侧共用样例）**：原稿以 `---json` 开头、下方含非法 JSON 与顶层 `en`/`zh` 对、末尾有独占一行的 `---`，断言 `countReportBodyWords` 按正文解析并计入 `zh` 字数。
    - `createReportReview` 与 `GET /admin/reports/:id/review` 集成测试：围栏外 200 字 + 配对 `zh` 1200 字不再报不足 1000 字错误，默认 `report_body_max_words` 等于 1400。
@@ -247,13 +260,16 @@ Relates to #140
 3. **`discuss/test_worker.py`（预处理、提示词与终审双路径）**：
    - **三入口一致样例**：同一份 4 反引号双语原稿在预处理中展开 ```` ````en ````（保留已闭合的内部 ` ```js ` / ` ```mermaid `）并剥离 ```` ````zh ````，返回 `has_bilingual_pairs=True, stripped=True`；`build_prompt` 替换「原报告全文快照」表述并同时注入英文原文核验与纯中文终稿输出提示。
    - **三端共用 `U+00A0` 间隔回归**：同一份在 `en` 闭栏与 `zh` 开栏之间夹入仅含 `U+00A0` 行的原稿，`preprocess_bilingual_report` 返回 `(原稿, False, False)`（原样保留），`build_prompt` 不注入双语/纯中文提示。
-   - **容器跳过与 `countReportBodyWords` 共用样例**：`<!-- ... -->` HTML 注释内双语示例、`- 项\n\n  ```en`（2 空格）与 `1. 项\n\n   ```en`（3 空格）列表嵌套围栏、`> ` 引用块内围栏、4 空格与 `\t` 缩进代码块、有效 YAML/JSON front matter 内示例、```` ````markdown ```` 示例块内 ` ```en ` / ` ```zh `，全部保持原样返回 `(text, False, False)` 且 `build_prompt` 不注入双语提示；另有列表内缩进未闭合 `  ~~~` 后退回顶格开启有效 `en`/`zh` 对的用例正常剥离 `zh`。
+   - **容器排除与列表/引用有效配对**：`<!-- ... -->` HTML 注释内双语示例、4 空格与 `\t` 缩进代码块、有效 YAML/JSON front matter 内示例、```` ````markdown ```` 示例块内 ` ```en ` / ` ```zh ` 保持原样返回 `(text, False, False)` 且 `build_prompt` 不注入双语提示；`- 项\n\n  ```en\n  a\n  ```\n\n  ```zh\n  甲\n  ``` `、`1. 项\n\n   ```en\n   a\n   ```\n\n   ```zh\n   甲\n   ``` ` 与 `> ` 引用块内的有效配对返回 `stripped=True`，展开后保留列表/引用缩进；列表内缩进未闭合 `  ~~~` 后退回顶格开启有效 `en`/`zh` 对的用例仍正常剥离 `zh`。
+   - **连续 `en`/`en`/`zh`（三块均闭合）**：首个 `en` 落单保留，第二个 `en` 与 `zh` 成对，`preprocess_bilingual_report` 剥离 `zh` 并保留第二个 `en`（`stripped=True`），与发布回执/计字一致。
    - **非法 JSON front matter 回归（与站点共用样例）**：以 `---json` 开头、含非法 JSON 与顶层 `en`/`zh` 对、末尾独占一行 `---` 的原稿，`frontMatterPrefix` 返回 `''`（站点 `parseFrontMatter` 抛错），`_front_matter_end` 回退同样得到空前缀；`preprocess_bilingual_report` 按正文剥离 `zh` 并展开 `en`（`has_bilingual_pairs=True, stripped=True`），`build_prompt` 注入纯中文输出约束。
    - **`review.frontMatter` 前缀路径**：`ensure_workdir` 与 `build_prompt` 使用 claim 下发的 `review.frontMatter` 切分正文；对有效 YAML/JSON front matter，断言 `input/report.md` 保留前缀且不把头部内的示例当作双语对；缺失字段时回退 `_front_matter_end` 并得到相同结果。
    - **展开边界未闭合块保护（拼接上下文）**：
      - **blocker 样例**：`- 前文\n```en\n    ```js\n    sample\n```\n```zh\n译文\n```\n  后续中文分析`。单独扫描英文片段时 4 空格是顶层缩进代码块，但 `out` 中列表项尚未结束，展开后 4 空格相对列表正文只有 2 空格，会打开未闭合 `js` 围栏并吞掉后续中文。断言 `preprocess_bilingual_report` 返回 `(原稿, True, False)`，该对保留原样，`  后续中文分析` 仍按正文解析；`build_prompt` 仍要求纯中文终稿。
      - **安全对照一**：同一结构但在 `en` 内把 ` ```js ` 闭合（`    ```js\n    sample\n    ``` `），断言可安全展开（`stripped=True`），后续中文仍是正文。
      - **安全对照二**：去掉 `- 前文` 列表前缀后，`    ```js ` 在顶层是缩进代码块，展开后下一行 `  后续中文分析` 仍是段落，断言可安全展开，证明判定依赖 `state_out` 的容器上下文。
+     - **后边界空行与段落合并**：`En` 紧贴 `zh` 闭栏后接 `  第一段`，断言实际写入补后边界空行，`  第一段` 与英文分属不同段落，不被合并；检查与落盘使用同一份 `candidate_block`。
+     - **后续块吞并**：英文以 `- Fact` 结尾，`zh` 后依次为 `  第一段`、空行、`    ```js`、`  后续分析`；首个非空行只是列表内段落，但后缀比较在 `js` 围栏处发现 `  后续分析` 由正文变为代码，断言保留该对且后续中文仍按正文解析。
      - **无后续正文**：4 反引号 `en` 末尾开启未闭合 3 反引号 ` ```js ` 或未闭合 `<!--`，且后续仅有空行时，断言返回 `(原稿, True, False)`，保持原稿不变并仍要求纯中文终稿。
    - **缩进提取与段落边界**：
      - `   ```en`（`open_indent = 3`）首行缩进 4 空格（`    Indented line`）：提取后变为 1 空格普通段落（`" Indented line"`），不退化为 4 空格缩进代码块；
@@ -266,8 +282,9 @@ Relates to #140
 
 4. **`test/front-matter.test.js` 与 `test/topics.test.js`（正文边界契约）**：
    - `frontMatterPrefix`：有效 YAML/JSON（含 BOM）返回含 BOM 的精确前缀，且 `markdown.slice(prefix.length) === parseFrontMatter(markdown).content`；孤立 CR、重复 `title`、`---js`、非法 JSON、孤立 `---` 水平线均返回 `''`。
-   - worker claim：创建 `report_review` 任务后，`brief` 返回的 `review.frontMatter` 与 `frontMatterPrefix(snapshot.markdown)` 逐字符一致；有效 YAML、孤立 CR、重复键三类样例均覆盖；旧快照无该字段时 worker 回退并保持三端一致。
+   - worker claim：创建 `report_review` 任务后，claim 响应中的 `review.frontMatter` 与 `frontMatterPrefix(snapshot.markdown)` 逐字符一致；`GET /internal/worker/topics/:id` 仍返回原始 `review`，`test/report-review.test.js` 的 deepEqual 保持不变；有效 YAML、孤立 CR、重复键三类样例均覆盖；旧快照无该字段时 worker 回退并保持三端一致。
    - 三端交叉：同一份含孤立 CR 或重复键头部的原稿，`analyzeFencePairs` 的 `pairs`、`countReportBodyWords` 的 `zh` 字数与 `preprocess_bilingual_report` 的 `stripped` 同时为真；有效 YAML 头部三端同时跳过。
+   - **引用链接定义 + 类型 7 HTML**：`[ref]: https://example.com\n<custom>\n...en/zh...`（无空行）在 `analyzeFencePairs` 返回 `pairs: 0`、`countReportBodyWords` 对 `zh` 计 0、`preprocess_bilingual_report` 返回 `(原稿, False, False)` 且不注入双语提示，三端一致。
 
 ### 5.2 全量校验与手工核验步骤
 
@@ -284,7 +301,7 @@ Relates to #140
 ### 6.1 失败模式与边界
 
 1. **容器状态机与 `markdown-it` 的极端语法差异**：极端嵌套结构（如复杂 Setext 标题或跨容器打断的非常规写法）若存在边界差异，最坏情况仅表现为某段围栏未被识别为双语对而保留原样进入讨论组（安全降级，不会丢失正文或误删普通内容）。
-2. **列表缩进围栏在发布检查中的有意差异**：`analyzeFencePairs` 遵循既有测试契约继续将 `- 项\n\n  ```en` 计入 `pairs`，而 `countReportBodyWords` 与 `worker.py` 按顶层限制跳过它。规范文档 `docs/report-bilingual-format.md` 已建议对照对置于顶层，实践中属于极少数异常排版。
+2. **列表/引用容器内的配对口径已统一**：`analyzeFencePairs`、`countReportBodyWords` 与 `worker.py` 均把同一列表项/引用块内相邻且闭合的 `en`/`zh` 视为有效配对，展开时保留容器缩进；规范文档仍建议对照对置于顶层，但不再存在“回执算一对、计字/执行器跳过”的差异。
 3. **`zh` 围栏内标题被误当附录**：受限于 `collectBodyParts` 内部作用域，`zh` 块内出现 `### 附录` 仅排除该块内该标题之后的内容，不影响外层其余段落。
 4. **终审 `original.md` 与 `input/report.md` 的一致性**：`Worker.review_materials` 直接读取 `topic["review"]["markdown"]`，因此即使讨论目录中 `input/report.md` 被预处理或修改，终审 `original.md` 始终反映管理员提交再审议时的不可变原稿快照。
 5. **YAML front matter 校验边界**：新领取由站点 `parseFrontMatter` 计算并下发 `review.frontMatter` 精确前缀，worker 不再复刻 YAML，因此孤立 CR、重复键、`---js` 等差异不会影响正文起点；`_front_matter_end` 仅作为旧快照回退，并已对重复键、前导制表符等已知差异做保守对齐。即使回退误判，最坏情况是某对双语块未被剥离而原样进入讨论组（安全降级），不会丢失正文或误删普通内容。
@@ -305,6 +322,6 @@ Relates to #140
 
 代码阶段可按以下可独立验证的小步顺序推进：
 
-1. **步骤 1（正文边界契约、发布检查对齐与篇幅计数器）**：修改 `src/lib/front-matter.js` 新增 `frontMatterPrefix`，修改 `src/routes/topics.js` 的 `brief` 下发 `review.frontMatter`；补全 `test/front-matter.test.js` 与 `test/topics.test.js`（含有效 YAML/BOM、孤立 CR、重复键、非法 JSON 与 claim 字段一致性）。随后修改 `src/lib/report-format-check.js` 与 `src/lib/report-length.js`；补全 `test/report-publish-guards.test.js` 与 `test/report-length.test.js`（含 4 反引号、容器跳过、孤立 CR/重复键与 `createReportReview` 用例），运行 `node --test test/front-matter.test.js test/topics.test.js test/report-publish-guards.test.js test/report-length.test.js` 验证。
-2. **步骤 2（执行器预处理、提示词与终审原稿保留）**：修改 `discuss/worker.py` 新增 `_split_site_front_matter`、容器感知的 `parse_bilingual_fence_pairs` 与 `preprocess_bilingual_report`，按 `review.frontMatter` 切分正文并使用 `state_out` 做拼接上下文安全判定；接入 `ensure_workdir`、`build_prompt` 与 `Worker.review_materials`；在 `discuss/test_worker.py` 补全全部单元测试（含 blocker 列表拼接样例与安全对照）并运行 `python3 -m unittest discuss/test_worker.py discuss/test_final_review.py` 与 `node --test test/worker.test.js` 验证。
+1. **步骤 1（正文边界契约、发布检查对齐与篇幅计数器）**：修改 `src/lib/front-matter.js` 新增 `frontMatterPrefix`，在 claim 处理器中下发 `review.frontMatter`（GET 不变）；补全 `test/front-matter.test.js` 与 `test/topics.test.js`（含有效 YAML/BOM、孤立 CR、重复键、非法 JSON 与 claim 字段一致性），`test/report-review.test.js` 保持原断言。随后修改 `src/lib/report-format-check.js` 与 `src/lib/report-length.js`；补全 `test/report-publish-guards.test.js` 与 `test/report-length.test.js`（含 4 反引号、列表内配对、孤立 CR/重复键与 `createReportReview` 用例），运行 `node --test test/front-matter.test.js test/topics.test.js test/report-review.test.js test/report-publish-guards.test.js test/report-length.test.js` 验证。
+2. **步骤 2（执行器预处理、提示词与终审原稿保留）**：修改 `discuss/worker.py` 新增 `_split_site_front_matter`、容器感知的 `parse_bilingual_fence_pairs` 与 `preprocess_bilingual_report`，按 `review.frontMatter` 切分正文；支持列表/引用容器内配对与引用链接定义消费；落盘使用与检查一致的 `candidate_block`（含前后边界空行），以 `orig_state` 为基线对后续行做逐行后缀比较；接入 `ensure_workdir`、`build_prompt` 与 `Worker.review_materials`；在 `discuss/test_worker.py` 补全全部单元测试（含列表配对、blocker 列表拼接、后续块吞并、后边界空行与引用定义样例）并运行 `python3 -m unittest discuss/test_worker.py discuss/test_final_review.py` 与 `node --test test/worker.test.js` 验证。
 3. **步骤 3（文档、版本同步与门禁校验）**：更新 `docs/discussion-worker.md` 补充双语报告再审议预处理、终审 `original.md` 口径与计字说明；同步更新 `package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md`、`discuss/worker.py` `VERSION` 及 `docs/discussion-worker.md` 头部版本日期；执行全量 `npm test`、`npm run check:sensitive` 与 `npm run check:pre-merge` 全部通过。
