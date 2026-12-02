@@ -3527,6 +3527,56 @@ test('单家历史批准时始终记录 sources：缺席方在方案与代码提
   }
 });
 
+test('旧版 previous_review 缺少 sources 时，方案与代码提示词均输出 self_previous_sha: null 并保持完整审核', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-legacy-prev-no-sources-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const plan = 'docs/plans/issue-88-demo.md';
+  const context = join(dir, 'context.json');
+  const out = join(dir, 'prompt.md');
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, plan), '方案正文\n');
+  const previousWorkspace = process.env.GITHUB_WORKSPACE;
+  process.env.GITHUB_WORKSPACE = dir;
+  t.after(() => {
+    if (previousWorkspace === undefined) delete process.env.GITHUB_WORKSPACE;
+    else process.env.GITHUB_WORKSPACE = previousWorkspace;
+  });
+
+  // 模拟旧版 prepare（无 sources）仅记录了 Codex 在 shaA 的阻塞回执，缺席方 OpenCode 无回执
+  writeFileSync(context, JSON.stringify({
+    repo: 'demo/repo',
+    issue_number: 88,
+    issue_title: '旧版上下文兼容',
+    issue_body: '核对完整独立审核',
+    builder: 'antigravity',
+    pr_number: 112,
+    base_sha: BASE,
+    head_sha: SHA,
+    branch: 'feat/issue-88-demo',
+    plan_path: plan,
+    project_version: '1.48.2',
+    today: '2026-12-02',
+    changelog_date: '2026-12-02',
+    previous_review: {
+      sha: BASE,
+      blocking: [{ reviewer: 'codex', location: `${plan}:1`, detail: '旧版上下文仅有Codex阻塞' }],
+    },
+  }));
+
+  for (const tplName of ['review-design', 'review-code']) {
+    const template = new URL(`../.github/prompts/${tplName}.md`, import.meta.url);
+    for (const reviewer of ['opencode', 'codex']) {
+      renderPrompt({ template, context, out, reviewer });
+      const rendered = readFileSync(out, 'utf8');
+      assert.match(rendered, /"self_previous_sha": null/);
+      assert.doesNotMatch(rendered, new RegExp(`"self_previous_sha": "${BASE}"`));
+      assert.match(rendered, /旧版上下文仅有Codex阻塞/);
+      assert.match(rendered, /完整(独立)?审核/);
+      assert.match(rendered, /不得.*因其他席位已有批准或历史/);
+    }
+  }
+});
+
 test('Actions 逐次记录 Builder、修订及 Reviewer 耗时，保留退出码且失败后继续审核', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-agent-timing-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

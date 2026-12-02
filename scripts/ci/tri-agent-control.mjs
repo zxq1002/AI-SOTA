@@ -834,8 +834,9 @@ export function renderPrompt(args) {
       ? {
         ...prev,
         self_previous_sha: prev.sources && typeof prev.sources === 'object'
-          ? (prev.sources[reviewer] || null)
-          : (prev.sha || null),
+          && typeof prev.sources[reviewer] === 'string' && prev.sources[reviewer]
+          ? prev.sources[reviewer]
+          : null,
       }
       : prev;
     vars.PREVIOUS_REVIEW = JSON.stringify(renderedPrev, null, 2);
