@@ -2791,7 +2791,8 @@ test('四份真实提示词均内联规则，首轮为 0，自动修订收到对
       assert.match(prompt, /维护者手动修复提交同样适用/);
       assert.match(prompt, /此前漏审的 Issue 核心验收或项目硬性交付缺口/);
       if (name === 'review-code') {
-        assert.match(prompt, /已合并方案明确的架构路线、范围与非目标视为既定基线/);
+        assert.match(prompt, /已合并方案在符合 Issue 已确认范围的前提下.*架构路线、范围与非目标视为既定基线/);
+        assert.match(prompt, /要求维护者明确验收范围后再放行/);
       }
     }
   }
@@ -3114,7 +3115,7 @@ test('现行带 revision_base_sha 标记在本地缺少 head 时自动补取并�
   });
   const run = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
   const cmt = (cwd, ...args) => run(cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', ...args);
-  run(bare, 'init', '--bare', '-q');
+  run(bare, 'init', '--bare', '-q', '-b', 'main');
   run(author, 'init', '-q', '-b', 'main');
   mkdirSync(join(author, '.github'), { recursive: true });
   mkdirSync(join(author, 'docs/plans'), { recursive: true });
@@ -3128,7 +3129,7 @@ test('现行带 revision_base_sha 标记在本地缺少 head 时自动补取并�
   run(author, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
 
   // runner 仅克隆了 main（包含 A，尚未拉取分支上的 B）
-  run(runner, 'clone', '-q', bare, '.');
+  run(runner, 'clone', '-q', '-b', 'main', bare, '.');
   const context = join(runner, 'context.json');
 
   // author 继续提交自动修订并推送 B（runner 本地尚无 B）
@@ -3325,6 +3326,62 @@ test('远端列表缺少固定 head 或存在合并旁支时，跳过错位回�
     sha: shaA,
     blocking: [{ reviewer: 'codex', location: `${path}:4`, detail: '第一父链A阻塞' }],
   });
+});
+
+test('代码复审提示词在标准通道与轻量通道均保留漏审核心验收阻塞口径，标准通道冲突时要求维护者明确范围', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-code-rereview-channels-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const plan = 'docs/plans/issue-88-demo.md';
+  const context = join(dir, 'context.json');
+  const out = join(dir, 'prompt.md');
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, plan), '## 2. 非目标\n- 暂不覆盖既有输入的兼容性用例\n');
+  const previousWorkspace = process.env.GITHUB_WORKSPACE;
+  process.env.GITHUB_WORKSPACE = dir;
+  t.after(() => {
+    if (previousWorkspace === undefined) delete process.env.GITHUB_WORKSPACE;
+    else process.env.GITHUB_WORKSPACE = previousWorkspace;
+  });
+
+  const template = new URL('../.github/prompts/review-code.md', import.meta.url);
+  const basePayload = {
+    repo: 'demo/repo',
+    issue_number: 88,
+    issue_title: '复审双通道核心验收口径',
+    issue_body: '## 验收条件\n- 必须覆盖既有输入的兼容性用例',
+    builder: 'opencode',
+    pr_number: 112,
+    base_sha: BASE,
+    head_sha: SHA,
+    plan_path: plan,
+    project_version: '1.48.2',
+    today: '2026-12-02',
+    changelog_date: '2026-12-02',
+    previous_review: {
+      sha: BASE,
+      blocking: [{ reviewer: 'codex', location: 'src/a.js:10', detail: '上一轮已修复的问题' }],
+    },
+  };
+
+  // 1) 标准通道：带历史回执且方案非目标与 Issue 必验场景冲突
+  writeFileSync(context, JSON.stringify({ ...basePayload, branch: 'feat/issue-88-demo' }));
+  renderPrompt({ template, context, out, reviewer: 'codex' });
+  const stdPrompt = readFileSync(out, 'utf8');
+  assert.match(stdPrompt, /开发通道：标准通道/);
+  assert.match(stdPrompt, /上一轮已修复的问题/);
+  assert.match(stdPrompt, /此前漏审的 Issue 核心验收或项目硬性交付缺口/);
+  assert.match(stdPrompt, /已合并方案在符合 Issue 已确认范围的前提下/);
+  assert.match(stdPrompt, /须开 `blocking` 要求维护者明确验收范围后再放行/);
+
+  // 2) 轻量通道：无方案文档，带历史回执时同样保留漏审核心验收阻塞口径
+  writeFileSync(context, JSON.stringify({ ...basePayload, branch: 'fix/issue-88-demo', plan_path: null }));
+  renderPrompt({ template, context, out, reviewer: 'opencode' });
+  const litePrompt = readFileSync(out, 'utf8');
+  assert.match(litePrompt, /开发通道：轻量通道/);
+  assert.match(litePrompt, /已合并方案：`（无）`/);
+  assert.match(litePrompt, /以 Issue 正文为唯一验收基线/);
+  assert.match(litePrompt, /上一轮已修复的问题/);
+  assert.match(litePrompt, /此前漏审的 Issue 核心验收或项目硬性交付缺口/);
 });
 
 test('Actions 逐次记录 Builder、修订及 Reviewer 耗时，保留退出码且失败后继续审核', (t) => {
