@@ -125,13 +125,13 @@ export function stripManagedMarker(body) {
 
 /**
  * 解析 Design PR 维护者收敛放行指令：
- * 评论必须从开头直接以 `/tri-agent converge <7-40位hex SHA> <放行理由>` 起首（单空格分隔、无前导空行/空格），
- * 与 `.github/workflows/tri-agent-gate.yml` 的 `startsWith` 触发条件保持完全一致。
+ * 评论必须从开头直接以 `/tri-agent converge <7-40位hex SHA> <放行理由>` 起首（指令前缀忽略大小写，
+ * 与 `.github/workflows/tri-agent-gate.yml` 的 `startsWith` 前缀预筛保持一致；单空格分隔、无前导空行/空格）。
  */
 export function parseDesignConvergeCommand(body) {
-  if (typeof body !== 'string' || !body.startsWith('/tri-agent converge ')) return null;
+  if (typeof body !== 'string') return null;
   const firstLine = body.split(/\r?\n/, 1)[0];
-  const match = /^\/tri-agent converge ([0-9a-fA-F]{7,40}) (.+)$/.exec(firstLine);
+  const match = /^\/tri-agent converge ([0-9a-f]{7,40}) (.+)$/i.exec(firstLine);
   if (!match) return null;
   const reason = match[2].trim();
   if (!reason) return null;
@@ -797,9 +797,12 @@ export class GitHubApi {
   }
 }
 
-/** 仅在目标 SHA 仍是 PR 当前 head 时写入 Commit Status，避免竞态覆盖新提交。 */
-export async function postStatusIfCurrent({ api, prNumber, sha, state, context, description, targetUrl, expectedReviewEpoch }) {
+/** 仅在 PR 仍处于打开状态（默认要求）且目标 SHA 仍是当前 head 时写入 Commit Status，避免竞态覆盖已关闭/合并 PR 或新提交。 */
+export async function postStatusIfCurrent({ api, prNumber, sha, state, context, description, targetUrl, expectedReviewEpoch, requireOpen = true }) {
   const pr = await api.getPull(prNumber);
+  if (requireOpen && pr.state !== 'open') {
+    return { posted: false, reason: `PR 当前状态为 ${pr.state || '未知'}（非 open），跳过状态写入` };
+  }
   if (pr.head?.sha !== sha) {
     return { posted: false, reason: `PR 当前 head 已变化为 ${pr.head?.sha || '未知'}，跳过写入旧 SHA 状态` };
   }

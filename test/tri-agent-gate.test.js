@@ -3628,7 +3628,7 @@ exit 0
   assert.doesNotMatch(review.stdout, /回执校验 codex/);
 });
 
-test('解析：parseDesignConvergeCommand 与工作流 startsWith 前缀保持完全一致', () => {
+test('解析：parseDesignConvergeCommand 与工作流 startsWith 忽略大小写前缀预筛对齐', () => {
   assert.deepEqual(parseDesignConvergeCommand('/tri-agent converge 2d51115 核心设计已批准，转代码实测'), {
     sha: '2d51115',
     reason: '核心设计已批准，转代码实测',
@@ -3637,11 +3637,19 @@ test('解析：parseDesignConvergeCommand 与工作流 startsWith 前缀保持�
     sha: SHA,
     reason: '同意收敛',
   });
-  // 与工作流 startsWith(comment.body, '/tri-agent converge ') 对齐：不接受前导空行/空格、双空格或不同动词
+  // 与工作流 startsWith(comment.body, '/tri-agent converge ') 忽略大小写规则对齐：接受大写或混合大小写指令前缀
+  assert.deepEqual(parseDesignConvergeCommand(`/TRI-AGENT CONVERGE ${SHA} 大写指令`), {
+    sha: SHA,
+    reason: '大写指令',
+  });
+  assert.deepEqual(parseDesignConvergeCommand(`/Tri-Agent Converge ${SHA.slice(0, 7)} 混合大小写`), {
+    sha: SHA.slice(0, 7),
+    reason: '混合大小写',
+  });
+  // 不接受前导空行/空格、双空格或不同动词
   assert.equal(parseDesignConvergeCommand(`\n/tri-agent converge ${SHA} 有前导空行`), null);
   assert.equal(parseDesignConvergeCommand(`  /tri-agent converge ${SHA} 有前导空格`), null);
   assert.equal(parseDesignConvergeCommand(`/tri-agent  converge ${SHA} 双空格`), null);
-  assert.equal(parseDesignConvergeCommand(`/TRI-AGENT converge ${SHA} 大写指令`), null);
   assert.equal(parseDesignConvergeCommand(`/tri-agent converged ${SHA} 动词不符`), null);
   assert.equal(parseDesignConvergeCommand('/tri-agent converge 2d51115'), null);
   assert.equal(parseDesignConvergeCommand('/tri-agent converge 2d5111 缺少7位hex'), null);
@@ -3839,11 +3847,189 @@ test('门禁：Design PR 维护者收敛放行校验（仅限 Design、严格时
   const gateJob = gateYml.jobs['evaluate-gate'];
   assert.equal(gateJob.concurrency['cancel-in-progress'], false);
   assert.match(gateJob.concurrency.group, /github\.event\.issue\.number/);
+  assert.match(gateJob.if, /github\.event\.issue\.state == 'open'/);
   assert.match(gateJob.if, /startsWith\(github\.event\.comment\.body,\s*'\/tri-agent converge '\)/);
   assert.match(gateJob.if, /github\.event\.changes\.body\.from/);
+  const targetStep = gateJob.steps.find((s) => s.id === 'target');
+  assert.match(targetStep.run, /EVENT_NAME:-.*issue_comment.*current_state.*open/);
+  const evalStep = gateJob.steps.find((s) => s.id === 'gate');
+  assert.match(evalStep.run, /--skip-closed/);
 
   const designPrompt = readFileSync(new URL('../.github/prompts/review-design.md', import.meta.url), 'utf8');
   assert.match(designPrompt, /无实质后果的人工运维或回滚操作手册/);
   assert.match(designPrompt, /无论出现在自动化流程还是人工步骤，一律优先适用前述 `blocking` 判准/);
   assert.match(designPrompt, /禁止围绕无实质后果的同一局部措辞/);
+});
+
+test('门禁：已合并 Design PR 删改放行评论或队列竞态不得覆盖原 SHA 绿灯，打开 PR 删除唯一放行仍写回 failure', async () => {
+  const designBranch = 'design/issue-88-demo';
+  const planPath = 'docs/plans/issue-88-demo.md';
+  const designBody = managedBody({ branch: designBranch, phase: 'design', builder: 'antigravity', plan_path: planPath });
+  const gateConfig = {
+    gate: {
+      design_maintainer_override: {
+        enabled: true,
+        allowed_approvers: ['zxq1002'],
+        require_at_least_one_approve: true,
+      },
+    },
+  };
+  const recs = {
+    opencode: {
+      receipt: receipt('opencode', { phase: 'design', builder: 'antigravity', verdict: 'APPROVE', blocking: [] }),
+      artifact: { created_at: '2026-12-02T08:00:00Z' },
+    },
+    codex: {
+      receipt: receipt('codex', {
+        phase: 'design',
+        builder: 'antigravity',
+        verdict: 'REQUEST_CHANGES',
+        blocking: [{ location: `${planPath}:281`, detail: '人工回滚步骤' }],
+      }),
+      artifact: { created_at: '2026-12-02T08:00:00Z' },
+    },
+  };
+
+  function setupScenario({ mutateAfterEval = false } = {}) {
+    const currentPr = pr({ branch: designBranch, head: { ref: designBranch, sha: SHA }, body: designBody });
+    const comments = [{
+      id: 201,
+      user: { login: 'zxq1002', type: 'User' },
+      created_at: '2026-12-02T08:01:00Z',
+      body: `/tri-agent converge ${SHA} 确认收敛放行`,
+    }];
+    const statusHistory = [];
+    const api = {
+      async getPull() {
+        const snapshot = { ...currentPr, head: { ...currentPr.head } };
+        if (mutateAfterEval && currentPr.state === 'open') {
+          currentPr.state = 'closed';
+          currentPr.merged = true;
+        }
+        return snapshot;
+      },
+      async findReceipt({ reviewer }) {
+        const entry = recs[reviewer];
+        return { ok: true, receipt: entry.receipt, artifact: entry.artifact };
+      },
+      async listIssueComments() {
+        return [...comments];
+      },
+      async postStatus(sha, payload) {
+        statusHistory.unshift({ sha, ...payload });
+      },
+    };
+    return { currentPr, comments, statusHistory, api };
+  }
+
+  // 场景 A：合并后删除原放行评论 — 评论入口 skipClosed=true 直接跳过，直接 postStatusIfCurrent 也拒绝写入，原绿灯保留
+  const mergedScenario = setupScenario();
+  const initialEval = await evaluateGate({ api: mergedScenario.api, prNumber: 112, expectedSha: SHA, config: gateConfig, skipClosed: true });
+  assert.equal(initialEval.state, 'success');
+  const initialPost = await postStatusIfCurrent({
+    api: mergedScenario.api,
+    prNumber: 112,
+    sha: SHA,
+    state: initialEval.state,
+    context: GATE_CONTEXT,
+    description: initialEval.description,
+    expectedReviewEpoch: initialEval.review_epoch,
+  });
+  assert.equal(initialPost.posted, true);
+  assert.equal(mergedScenario.statusHistory[0].state, 'success');
+
+  mergedScenario.currentPr.state = 'closed';
+  mergedScenario.currentPr.merged = true;
+  mergedScenario.comments.length = 0;
+
+  const skippedOnMerged = await evaluateGate({
+    api: mergedScenario.api,
+    prNumber: 112,
+    expectedSha: SHA,
+    config: gateConfig,
+    skipClosed: true,
+  });
+  assert.equal(skippedOnMerged.skip, true);
+
+  const nonSkippedEval = await evaluateGate({
+    api: mergedScenario.api,
+    prNumber: 112,
+    expectedSha: SHA,
+    config: gateConfig,
+  });
+  assert.equal(nonSkippedEval.state, 'failure');
+  const blockedPostOnMerged = await postStatusIfCurrent({
+    api: mergedScenario.api,
+    prNumber: 112,
+    sha: SHA,
+    state: nonSkippedEval.state,
+    context: GATE_CONTEXT,
+    description: nonSkippedEval.description,
+  });
+  assert.equal(blockedPostOnMerged.posted, false);
+  assert.match(blockedPostOnMerged.reason, /非 open/);
+  assert.equal(mergedScenario.statusHistory.length, 1);
+  assert.equal(mergedScenario.statusHistory[0].state, 'success');
+
+  // 场景 B：竞态（删除评论并进入评估时 PR 仍 open，写回前 PR 已 merged）— 写回被拒绝，原绿灯保留
+  const raceScenario = setupScenario();
+  const raceInit = await evaluateGate({ api: raceScenario.api, prNumber: 112, expectedSha: SHA, config: gateConfig, skipClosed: true });
+  await postStatusIfCurrent({
+    api: raceScenario.api,
+    prNumber: 112,
+    sha: SHA,
+    state: raceInit.state,
+    context: GATE_CONTEXT,
+    description: raceInit.description,
+  });
+  assert.equal(raceScenario.statusHistory[0].state, 'success');
+
+  raceScenario.comments.length = 0;
+  // evaluateGate 时仍为 open → 判 failure；随即切换为 merged 再调用 postStatusIfCurrent
+  const raceEval = await evaluateGate({ api: raceScenario.api, prNumber: 112, expectedSha: SHA, config: gateConfig, skipClosed: true });
+  assert.equal(raceEval.state, 'failure');
+  raceScenario.currentPr.state = 'closed';
+  raceScenario.currentPr.merged = true;
+  const racePost = await postStatusIfCurrent({
+    api: raceScenario.api,
+    prNumber: 112,
+    sha: SHA,
+    state: raceEval.state,
+    context: GATE_CONTEXT,
+    description: raceEval.description,
+    expectedReviewEpoch: raceEval.review_epoch,
+  });
+  assert.equal(racePost.posted, false);
+  assert.equal(raceScenario.statusHistory.length, 1);
+  assert.equal(raceScenario.statusHistory[0].state, 'success');
+
+  // 场景 C：PR 保持 open 时删除唯一放行评论 — 仍正常重算并写回 failure 覆盖旧绿灯
+  const openScenario = setupScenario();
+  const openInit = await evaluateGate({ api: openScenario.api, prNumber: 112, expectedSha: SHA, config: gateConfig, skipClosed: true });
+  await postStatusIfCurrent({
+    api: openScenario.api,
+    prNumber: 112,
+    sha: SHA,
+    state: openInit.state,
+    context: GATE_CONTEXT,
+    description: openInit.description,
+  });
+  assert.equal(openScenario.statusHistory[0].state, 'success');
+
+  openScenario.comments.length = 0;
+  const openAfterDelete = await evaluateGate({ api: openScenario.api, prNumber: 112, expectedSha: SHA, config: gateConfig, skipClosed: true });
+  assert.equal(openAfterDelete.skip, undefined);
+  assert.equal(openAfterDelete.state, 'failure');
+  const openPost = await postStatusIfCurrent({
+    api: openScenario.api,
+    prNumber: 112,
+    sha: SHA,
+    state: openAfterDelete.state,
+    context: GATE_CONTEXT,
+    description: openAfterDelete.description,
+    expectedReviewEpoch: openAfterDelete.review_epoch,
+  });
+  assert.equal(openPost.posted, true);
+  assert.equal(openScenario.statusHistory.length, 2);
+  assert.equal(openScenario.statusHistory[0].state, 'failure');
 });

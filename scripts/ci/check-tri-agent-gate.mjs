@@ -9,7 +9,7 @@
  *    任一缺失、过期、无效或 verdict 不是 APPROVE / blocking 非空，都写入 failure。
  * 3. 仅当明确确认既无纳管标记、也不属于 design/issue-<N> 或 feat/issue-<N> 分支时，
  *    才写入 success（说明「非流水线纳管 PR，豁免双审」）。
- * 4. 写入 Commit Status 前重新读取 PR 当前 head.sha，只允许写当前提交，避免竞态。
+ * 4. 写入 Commit Status 前重新读取 PR 当前 state 与 head.sha，非 open 或 SHA 不一致则跳过，避免竞态覆盖。
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -37,7 +37,7 @@ export function loadGateConfig(cwd = process.cwd()) {
   }
 }
 
-export async function evaluateGate({ api, prNumber, expectedSha, config = undefined }) {
+export async function evaluateGate({ api, prNumber, expectedSha, config = undefined, skipClosed = false }) {
   let pr;
   try {
     pr = await api.getPull(prNumber);
@@ -57,6 +57,13 @@ export async function evaluateGate({ api, prNumber, expectedSha, config = undefi
     };
   }
   if (pr.state !== 'open') {
+    if (skipClosed) {
+      return {
+        skip: true,
+        managed: true,
+        description: truncate(`PR 当前状态为 ${pr.state || '未知'}（非 open），跳过门禁状态更新`),
+      };
+    }
     return { state: 'failure', managed: true, description: 'PR 非打开状态，无法确认双审', details: [] };
   }
 
@@ -222,13 +229,14 @@ async function main() {
   const sha = args.sha;
   if (!Number.isInteger(prNumber) || prNumber <= 0) throw new Error('缺少 --pr');
   if (!sha) throw new Error('缺少 --sha');
+  const skipClosed = Boolean(args['skip-closed']);
   const repo = process.env.GITHUB_REPOSITORY;
   const token = process.env.GITHUB_TOKEN;
   const api = new GitHubApi({ repo, token });
 
   let result;
   try {
-    result = await evaluateGate({ api, prNumber, expectedSha: sha, config: loadGateConfig() });
+    result = await evaluateGate({ api, prNumber, expectedSha: sha, config: loadGateConfig(), skipClosed });
   } catch (error) {
     // 所有未知异常都按阻塞处理，绝不静默放行。
     result = {

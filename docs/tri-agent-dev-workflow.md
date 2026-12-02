@@ -145,10 +145,10 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 
 1. 纳管 PR 必须收齐两位法定 Reviewer（`AGENTS \ {builder}`）针对**当前 head_sha**、**当前 phase** 的有效回执；
 2. 两位均 `APPROVE` 且 `blocking.length === 0` 才写入 `tri-agent-gate = success`；
-3. **Design PR 维护者收敛放行（`gate.design_maintainer_override`）**：仅限 `phase === 'design'` 且两家均已产出当前 `head_sha` 有效回执、默认至少一家已 `APPROVE`（`require_at_least_one_approve: true`）但仍被局部问题阻塞时，允许配置白名单中的人类维护者（`user.type === 'User'` 且在 `.github/tri-agent.json` `gate.design_maintainer_override.allowed_approvers` 中）发表**从评论开头直接以 `/tri-agent converge <7-40位head_sha前缀> <放行理由>` 起首（单空格分隔、无前导空行/空格，与工作流 `startsWith` 条件完全一致）**的评论。门禁要求每份阻塞回执均具备有效时间且评论 `created_at` **严格晚于（`>`）**最新阻塞回执时间（同秒、缺失或不可解析时间一律 Fail-Closed 阻塞；同 SHA 重跑 `review_pr`/`full_review` 产生新阻塞回执即作废旧指令）；命中后写入 `tri-agent-gate = success`，合并后仍可自动触发 `design_merge_to_code` 进入有单测与代码双审护航的 Code 阶段。**编辑或删除有效放行评论**会触发同一串行 `evaluate-gate` Job 重算，唯一放行撤回后门禁自动恢复 `failure`；PR 级并发锁置于通过命令过滤条件后的 `evaluate-gate` Job 上，普通 PR 评论不会挤掉已排队的门禁刷新；Code PR 永不适用该放行；
+3. **Design PR 维护者收敛放行（`gate.design_maintainer_override`）**：仅限 `phase === 'design'` 且两家均已产出当前 `head_sha` 有效回执、默认至少一家已 `APPROVE`（`require_at_least_one_approve: true`）但仍被局部问题阻塞时，允许配置白名单中的人类维护者（`user.type === 'User'` 且在 `.github/tri-agent.json` `gate.design_maintainer_override.allowed_approvers` 中）发表**从评论开头直接以 `/tri-agent converge <7-40位head_sha前缀> <放行理由>` 起首（指令前缀按忽略大小写匹配、单空格分隔、无前导空行/空格；工作流 `startsWith` 条件作打开 PR 的忽略大小写前缀预筛，`parseDesignConvergeCommand` 负责完整格式校验）**的评论。门禁要求每份阻塞回执均具备有效时间且评论 `created_at` **严格晚于（`>`）**最新阻塞回执时间（同秒、缺失或不可解析时间一律 Fail-Closed 阻塞；同 SHA 重跑 `review_pr`/`full_review` 产生新阻塞回执即作废旧指令）；命中后写入 `tri-agent-gate = success`，合并后仍可自动触发 `design_merge_to_code` 进入有单测与代码双审护航的 Code 阶段。**仅对 `open` 状态 PR 的有效放行评论编辑或删除**触发同一串行 `evaluate-gate` Job 重算，唯一放行撤回后门禁自动恢复 `failure`；已关闭或已合并 PR 在评论入口即跳过且写回前仍会再次核对 `pr.state === 'open'`，防止队列竞态或合并后删改评论覆盖原绿灯；PR 级并发锁置于通过命令过滤条件后的 `evaluate-gate` Job 上，普通 PR 评论不会挤掉已排队的门禁刷新；Code PR 永不适用该放行；
 4. 新提交立即作废旧批准与旧放行指令，两家必须对新 SHA 重新审核；
 5. 同一 SHA 重跑 `review_pr` 时只补缺席或失败方，已有有效 `APPROVE` 自动跳过；
-6. 写 Commit Status 前重新读取 PR 当前 `head.sha`，不一致则跳过，避免竞态覆盖新提交；
+6. 写 Commit Status 前重新读取 PR 当前 `state` 与 `head.sha`，非 `open` 或 SHA 不一致则跳过，避免竞态覆盖已关闭/合并 PR 或新提交；
 7. 所有未知异常按阻塞处理，绝不静默放行。
 
 固定上下文名为 **`ci`** 与 **`tri-agent-gate`**；`ci` 工作流 Job 名为 `detect`/`test`/`cross-repo-checkout`/`cross-repo-test`/`report-status`，`tri-agent-gate` 工作流 Job 名为 `evaluate-gate`，均与 Commit Status 上下文不重名。
