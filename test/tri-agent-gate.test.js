@@ -2706,6 +2706,7 @@ test('轻量通道：发布、续做、修订与复审走同一纳管分支，�
   assert.deepEqual(receiptCalls, [revisedSha, blockedSha].flatMap((sha) => [[sha, 'codex'], [sha, 'antigravity']]));
   assert.deepEqual(readContext().previous_review, {
     sha: blockedSha,
+    sources: { codex: blockedSha, antigravity: blockedSha },
     blocking: [{ reviewer: 'codex', location: 'app.js:1', detail: '修复显示边界' }],
   });
   renderPrompt({
@@ -2917,6 +2918,7 @@ test('维护者手动修复（无 Auto-Revision 且跨越未审提交）同样�
   assert.equal(prepared.revisions_used, 0);
   assert.deepEqual(prepared.previous_review, {
     sha: initial,
+    sources: { codex: initial, opencode: initial },
     blocking: [{ reviewer: 'codex', location: `${path}:12`, detail: '修正接口字段契约' }],
   });
   // 检索顺序：当前 manual → 中间未审 intermediate → 最近已审 initial
@@ -3004,6 +3006,7 @@ test('首轮提交不回查父提交回执，本地缺少提交历史时通过 l
   assert.ok(listCalls >= 1);
   assert.deepEqual(remotePrepared.previous_review, {
     sha: remotePrev,
+    sources: { codex: remotePrev, opencode: remotePrev },
     blocking: [{ reviewer: 'codex', location: `${path}:3`, detail: '远端祖先阻塞' }],
   });
 });
@@ -3097,7 +3100,11 @@ test('按 Reviewer 分别追溯最近有效回执：单家批准不截断另一�
     },
   });
   const res2 = JSON.parse(readFileSync(context, 'utf8'));
-  assert.deepEqual(res2.previous_review, { sha: shaB, blocking: [] });
+  assert.deepEqual(res2.previous_review, {
+    sha: shaB,
+    sources: { codex: shaB, opencode: shaB },
+    blocking: [],
+  });
 });
 
 test('现行带 revision_base_sha 标记在本地缺少 head 时自动补取并核对祖先链路，无法补取或分叉仍 Fail-Closed', async (t) => {
@@ -3173,6 +3180,7 @@ test('现行带 revision_base_sha 标记在本地缺少 head 时自动补取并�
   assert.equal(fetchedPrepared.revisions_used, 1);
   assert.deepEqual(fetchedPrepared.previous_review, {
     sha: shaA,
+    sources: { codex: shaA },
     blocking: [{ reviewer: 'codex', location: `${path}:1`, detail: '来自A的阻塞' }],
   });
 
@@ -3217,6 +3225,7 @@ test('现行带 revision_base_sha 标记在本地缺少 head 时自动补取并�
   assert.equal(offlinePrepared.revisions_used, 1);
   assert.deepEqual(offlinePrepared.previous_review, {
     sha: remoteA,
+    sources: { codex: remoteA },
     blocking: [{ reviewer: 'codex', location: `${path}:2`, detail: '离线第一父链阻塞' }],
   });
 
@@ -3324,6 +3333,7 @@ test('远端列表缺少固定 head 或存在合并旁支时，跳过错位回�
   const mergeRes = JSON.parse(readFileSync(context, 'utf8'));
   assert.deepEqual(mergeRes.previous_review, {
     sha: shaA,
+    sources: { codex: shaA },
     blocking: [{ reviewer: 'codex', location: `${path}:4`, detail: '第一父链A阻塞' }],
   });
 });
@@ -3359,6 +3369,7 @@ test('代码复审提示词在标准通道与轻量通道均保留漏审核心�
     changelog_date: '2026-12-02',
     previous_review: {
       sha: BASE,
+      sources: { codex: BASE, opencode: BASE },
       blocking: [{ reviewer: 'codex', location: 'src/a.js:10', detail: '上一轮已修复的问题' }],
     },
   };
@@ -3382,6 +3393,138 @@ test('代码复审提示词在标准通道与轻量通道均保留漏审核心�
   assert.match(litePrompt, /以 Issue 正文为唯一验收基线/);
   assert.match(litePrompt, /上一轮已修复的问题/);
   assert.match(litePrompt, /此前漏审的 Issue 核心验收或项目硬性交付缺口/);
+});
+
+test('单家历史批准时始终记录 sources：缺席方在方案与代码提示词中保持完整审核，双家均有历史时各自按本人来源聚焦复审', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-single-reviewer-sources-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = 'docs/plans/issue-88-demo.md';
+  const branch = 'design/issue-88-demo';
+  const context = join(dir, 'context.json');
+  const out = join(dir, 'prompt.md');
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(dir, path), 'A\n');
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const commit = (...args) => git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', ...args);
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  commit('-m', 'A');
+  const shaA = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, path), 'B\n');
+  commit('-am', 'B');
+  const shaB = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, path), 'C\n');
+  commit('-am', 'C');
+  const shaC = git('rev-parse', 'HEAD');
+
+  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+  const applyEnv = (values) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  applyEnv(env);
+  t.after(() => applyEnv(previousEnv));
+
+  const designTpl = new URL('../.github/prompts/review-design.md', import.meta.url);
+  const codeTpl = new URL('../.github/prompts/review-code.md', import.meta.url);
+
+  // 场景 1：仅 Codex 在 B 批准，OpenCode 在全部可回溯历史中均无回执
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
+          head: { ref: branch, sha: shaC },
+        });
+      },
+      async getIssue() { return { title: '单家批准不收窄缺席方', body: '核验完整独立审核' }; },
+      async findReceipt({ sha, reviewer }) {
+        if (sha === shaB && reviewer === 'codex') {
+          return { ok: true, receipt: { verdict: 'APPROVE', blocking: [] } };
+        }
+        return { ok: false };
+      },
+    },
+  });
+  const s1 = JSON.parse(readFileSync(context, 'utf8'));
+  assert.deepEqual(s1.previous_review, {
+    sha: shaB,
+    sources: { codex: shaB },
+    blocking: [],
+  });
+  for (const tpl of [designTpl, codeTpl]) {
+    renderPrompt({ template: tpl, context, out, reviewer: 'opencode' });
+    const absentPrompt = readFileSync(out, 'utf8');
+    assert.match(absentPrompt, /"self_previous_sha": null/);
+    assert.match(absentPrompt, new RegExp(`"codex": "${shaB}"`));
+    assert.match(absentPrompt, /不得.*因其他席位已有批准或历史/);
+    assert.match(absentPrompt, /完整(独立)?审核/);
+
+    renderPrompt({ template: tpl, context, out, reviewer: 'codex' });
+    const presentPrompt = readFileSync(out, 'utf8');
+    assert.match(presentPrompt, new RegExp(`"self_previous_sha": "${shaB}"`));
+    assert.match(presentPrompt, /优先以本人来源 SHA/);
+  }
+
+  // 场景 2：A 有 OpenCode 阻塞、B 有 Codex 批准 → 各自在两类提示词中优先用本人来源 SHA
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
+          head: { ref: branch, sha: shaC },
+        });
+      },
+      async getIssue() { return { title: '跨SHA各用本人来源', body: '核验本人SHA' }; },
+      async findReceipt({ sha, reviewer }) {
+        if (sha === shaB && reviewer === 'codex') return { ok: true, receipt: { verdict: 'APPROVE', blocking: [] } };
+        if (sha === shaA && reviewer === 'opencode') {
+          return { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ location: `${path}:1`, detail: 'A的阻塞' }] } };
+        }
+        return { ok: false };
+      },
+    },
+  });
+  for (const tpl of [designTpl, codeTpl]) {
+    renderPrompt({ template: tpl, context, out, reviewer: 'opencode' });
+    assert.match(readFileSync(out, 'utf8'), new RegExp(`"self_previous_sha": "${shaA}"`));
+    renderPrompt({ template: tpl, context, out, reviewer: 'codex' });
+    assert.match(readFileSync(out, 'utf8'), new RegExp(`"self_previous_sha": "${shaB}"`));
+  }
+
+  // 场景 3：B 上两家均批准 → sources 含双方且均可聚焦复审
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
+          head: { ref: branch, sha: shaC },
+        });
+      },
+      async getIssue() { return { title: '双方均批准', body: '聚焦复审' }; },
+      async findReceipt({ sha }) {
+        if (sha === shaB) return { ok: true, receipt: { verdict: 'APPROVE', blocking: [] } };
+        return { ok: false };
+      },
+    },
+  });
+  const s3 = JSON.parse(readFileSync(context, 'utf8'));
+  assert.deepEqual(s3.previous_review, {
+    sha: shaB,
+    sources: { codex: shaB, opencode: shaB },
+    blocking: [],
+  });
+  for (const tpl of [designTpl, codeTpl]) {
+    for (const reviewer of ['codex', 'opencode']) {
+      renderPrompt({ template: tpl, context, out, reviewer });
+      assert.match(readFileSync(out, 'utf8'), new RegExp(`"self_previous_sha": "${shaB}"`));
+    }
+  }
 });
 
 test('Actions 逐次记录 Builder、修订及 Reviewer 耗时，保留退出码且失败后继续审核', (t) => {

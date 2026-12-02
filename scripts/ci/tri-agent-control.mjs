@@ -270,9 +270,7 @@ async function readPreviousBlocking(api, pr, classification, reviewers, commitCa
     }
   }
   if (!latestSha) return null;
-  const distinctShas = new Set(Object.values(sources));
-  if (distinctShas.size > 1) return { sha: latestSha, sources, blocking };
-  return { sha: latestSha, blocking };
+  return { sha: latestSha, sources, blocking };
 }
 
 function projectVersion() {
@@ -829,7 +827,21 @@ export function renderPrompt(args) {
   vars.PROJECT_RULES = PROJECT_RULES;
   vars.PLAN_PATH = planPath || '（无）';
   vars.PLAN_CONTENT = planPath ? readText(join(WORKSPACE(), planPath)) : '（无）';
-  vars.PREVIOUS_REVIEW = context.previous_review ? JSON.stringify(context.previous_review, null, 2) : '（无）';
+  if (context.previous_review) {
+    const prev = context.previous_review;
+    const reviewer = args.reviewer ? String(args.reviewer) : '';
+    const renderedPrev = reviewer
+      ? {
+        ...prev,
+        self_previous_sha: prev.sources && typeof prev.sources === 'object'
+          ? (prev.sources[reviewer] || null)
+          : (prev.sha || null),
+      }
+      : prev;
+    vars.PREVIOUS_REVIEW = JSON.stringify(renderedPrev, null, 2);
+  } else {
+    vars.PREVIOUS_REVIEW = '（无）';
+  }
   let text = readText(templateFile);
   if (!text) throw new Error(`提示词模板为空或不存在：${templateFile}`);
   // 只检查模板自身的占位符；展开后的正文（Issue/方案/修订输入）可能包含 {{示例}}，不得二次扫描。
