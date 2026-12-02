@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.48.1 · 更新日期 2026-12-01 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-01；上行为项目版本日期。
+> 版本 v1.48.3 · 更新日期 2026-12-02 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-02；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -96,7 +96,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 | `prepare` | GitHub-hosted | `contents: read`、`pull-requests: read`、`issues: read`、`actions: write`、`statuses: read` |
 | `build` / `review` / `revise` | 自托管 | `contents: read`，`persist-credentials: false` |
 | `publish` / `publish-revision` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: read`、`actions: write` |
-| `archive` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: write`、`actions: write` |
+| `tri-agent-gate / evaluate-gate` | GitHub-hosted | `contents: read`、`statuses: write`、`pull-requests: write`、`issues: read`、`actions: read` |
 | `dispatch-review` | GitHub-hosted | `pull-requests: write`、`issues: write`、`actions: write` |
 | `tri-agent-auto / dispatch` | GitHub-hosted | `contents: read`、`pull-requests: read`、`statuses: read`、`issues: write`、`actions: write` |
 
@@ -144,10 +144,11 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 
 1. 纳管 PR 必须收齐两位法定 Reviewer（`AGENTS \ {builder}`）针对**当前 head_sha**、**当前 phase** 的有效回执；
 2. 两位均 `APPROVE` 且 `blocking.length === 0` 才写入 `tri-agent-gate = success`；
-3. 新提交立即作废旧批准，两家必须对新 SHA 重新审核；
-4. 同一 SHA 重跑 `review_pr` 时只补缺席或失败方，已有有效 `APPROVE` 自动跳过；
-5. 写 Commit Status 前重新读取 PR 当前 `head.sha`，不一致则跳过，避免竞态覆盖新提交；
-6. 所有未知异常按阻塞处理，绝不静默放行。
+3. **Design PR 维护者收敛放行（`gate.design_maintainer_override`）**：仅限 `phase === 'design'` 且两家均已产出当前 `head_sha` 有效回执、默认至少一家已 `APPROVE`（`require_at_least_one_approve: true`）但仍被局部非架构问题阻塞时，允许配置白名单中的人类维护者（`user.type === 'User'` 且在 `.github/tri-agent.json` `gate.design_maintainer_override.allowed_approvers` 中）在 PR 评论区首条非空行发表 `/tri-agent converge <7-40位head_sha前缀> <放行理由>`。门禁校验评论时间不早于最新阻塞回执创建时间（同 SHA 下重新跑 `review_pr`/`full_review` 产生新阻塞回执即作废旧指令），命中后写入 `tri-agent-gate = success`，后续由维护者合并仍可正常触发 `design_merge_to_code` 进入有单测与代码双审护航的 Code 阶段；Code PR 永不适用该放行；
+4. 新提交立即作废旧批准与旧放行指令，两家必须对新 SHA 重新审核；
+5. 同一 SHA 重跑 `review_pr` 时只补缺席或失败方，已有有效 `APPROVE` 自动跳过；
+6. 写 Commit Status 前重新读取 PR 当前 `head.sha`，不一致则跳过，避免竞态覆盖新提交；
+7. 所有未知异常按阻塞处理，绝不静默放行。
 
 固定上下文名为 **`ci`** 与 **`tri-agent-gate`**；`ci` 工作流 Job 名为 `detect`/`test`/`cross-repo-checkout`/`cross-repo-test`/`report-status`，`tri-agent-gate` 工作流 Job 名为 `evaluate-gate`，均与 Commit Status 上下文不重名。
 
@@ -172,8 +173,9 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 
 1. 打开当前 PR 的双审汇总，逐条确认当前 SHA 的剩余阻塞。若涉及需求范围或取舍，先在 Issue 写清维护者的决定。
 2. 在原 PR 分支人工修正并推送新提交，保留纳管标记与既有修订记录。若只是审核执行失败或回执缺失，直接运行 `review_pr` 补审即可。
-3. 对原 PR 运行 `review_pr`。在合并前核对当前 SHA 的两家有效批准、`ci` 和 `tri-agent-gate`。两次额度用尽后，重跑和全量复审均不会再触发自动修订。
-4. 若修订已推送但 CI 接力中断，对当前 SHA 重新触发 CI，再运行 `review_pr`。
+3. **Design PR 收敛止损（可选）**：`.github/prompts/review-design.md` 已禁止将人工运维/回滚手册措辞及多轮层层加码的次级前提列为 Design `blocking`。若方案阶段已收齐两家有效回执、核心设计已获至少一方 `APPROVE`、仅余局部细节或运维措辞争议导致拉锯，白名单维护者可在确认范围后于该 Design PR 下发表评论 `/tri-agent converge <当前SHA前7位或完整SHA> <收敛理由>` 触发 `tri-agent-gate` 放行，合并后直接转入 Code 阶段以真实实现与单测收口。
+4. 对原 PR 运行 `review_pr`。在合并前核对当前 SHA 的两家有效批准（或合法 Design 收敛放行）、`ci` 和 `tri-agent-gate`。两次额度用尽后，重跑和全量复审均不会再触发自动修订。
+5. 若修订已推送但 CI 接力中断，对当前 SHA 重新触发 CI，再运行 `review_pr`。
 
 ```bash
 gh workflow run ci.yml --ref main -f pr_number=456 -f head_sha=当前PR提交SHA

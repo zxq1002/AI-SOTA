@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { load as loadYaml } from 'js-yaml';
 
-import { evaluateGate } from '../scripts/ci/check-tri-agent-gate.mjs';
+import { evaluateGate, loadGateConfig } from '../scripts/ci/check-tri-agent-gate.mjs';
 import { checkDesignDoc } from '../scripts/ci/check-design-docs.mjs';
 import { archive, parseRawDiff, prepare, publish, readIndexChanges, renderPrompt, validateChangedPaths, validateChanges } from '../scripts/ci/tri-agent-control.mjs';
 import {
@@ -22,6 +22,7 @@ import {
   isExpectedPendingStatus,
   isStatusVisibleBefore,
   normalizeReviewEpoch,
+  parseDesignConvergeCommand,
   postStatusIfCurrent,
   readZipEntry,
   renderManagedMarker,
@@ -3625,4 +3626,177 @@ exit 0
   assert.ok(review.stdout.indexOf('Reviewer codex 耗时') < review.stdout.indexOf('Reviewer antigravity 耗时'));
   assert.match(review.stdout, /回执校验 antigravity/);
   assert.doesNotMatch(review.stdout, /回执校验 codex/);
+});
+
+test('解析：parseDesignConvergeCommand 严格匹配首行 /tri-agent converge <SHA> <理由>', () => {
+  assert.deepEqual(parseDesignConvergeCommand('/tri-agent converge 2d51115 核心设计已批准，转代码实测'), {
+    sha: '2d51115',
+    reason: '核心设计已批准，转代码实测',
+  });
+  assert.deepEqual(parseDesignConvergeCommand(`\n\n  /tri-agent   converge   ${SHA.toUpperCase()}   同意收敛\n补充说明`), {
+    sha: SHA,
+    reason: '同意收敛',
+  });
+  assert.equal(parseDesignConvergeCommand('/tri-agent converge 2d51115'), null);
+  assert.equal(parseDesignConvergeCommand('/tri-agent converge 2d5111 缺少7位hex'), null);
+  assert.equal(parseDesignConvergeCommand('说明：\n/tri-agent converge 2d51115 非首行命令'), null);
+  assert.equal(parseDesignConvergeCommand('普通评论'), null);
+});
+
+test('门禁：Design PR 维护者收敛放行校验（仅限 Design、SHA 绑定、白名单人类用户与最新阻塞时间戳）', async () => {
+  const designBranch = 'design/issue-88-demo';
+  const planPath = 'docs/plans/issue-88-demo.md';
+  const designBody = managedBody({ branch: designBranch, phase: 'design', builder: 'antigravity', plan_path: planPath });
+  const designPull = pr({ branch: designBranch, head: { ref: designBranch, sha: SHA }, body: designBody });
+  const codePull = pr({ body: managedBody() });
+  const gateConfig = {
+    gate: {
+      design_maintainer_override: {
+        enabled: true,
+        allowed_approvers: ['zxq1002'],
+        require_at_least_one_approve: true,
+      },
+    },
+  };
+
+  const makeReceipts = ({ opencodeApprove = true, blockingAt = '2026-12-02T08:00:00Z' } = {}) => ({
+    opencode: {
+      receipt: receipt('opencode', {
+        phase: 'design',
+        builder: 'antigravity',
+        verdict: opencodeApprove ? 'APPROVE' : 'REQUEST_CHANGES',
+        blocking: opencodeApprove ? [] : [{ location: `${planPath}:1`, detail: '尚有分歧' }],
+      }),
+      artifact: { created_at: blockingAt },
+    },
+    codex: {
+      receipt: receipt('codex', {
+        phase: 'design',
+        builder: 'antigravity',
+        verdict: 'REQUEST_CHANGES',
+        blocking: [{ location: `${planPath}:281`, detail: '人工回滚步骤补充说明' }],
+      }),
+      artifact: { created_at: blockingAt },
+    },
+  });
+
+  const makeApi = ({ pull = designPull, recs = makeReceipts(), comments = [], commentsError = null } = {}) => ({
+    async getPull() { return pull; },
+    async findReceipt({ reviewer }) {
+      const entry = recs[reviewer];
+      if (!entry) return { ok: false, reason: `${reviewer} 回执缺失` };
+      return { ok: true, receipt: entry.receipt, artifact: entry.artifact };
+    },
+    async listIssueComments() {
+      if (commentsError) throw new Error(commentsError);
+      return comments;
+    },
+  });
+
+  // 1. 合法白名单人类维护者、SHA 前缀一致、时间晚于最新阻塞回执且至少一方 APPROVE → 放行 success
+  const allowed = await evaluateGate({
+    api: makeApi({
+      comments: [{
+        id: 101,
+        user: { login: 'zxq1002', type: 'User' },
+        created_at: '2026-12-02T08:05:00Z',
+        body: `/tri-agent converge ${SHA.slice(0, 7)} 核心设计获批，转代码阶段实测收敛`,
+      }],
+    }),
+    prNumber: 112,
+    expectedSha: SHA,
+    config: gateConfig,
+  });
+  assert.equal(allowed.state, 'success');
+  assert.equal(allowed.overridden, true);
+  assert.equal(allowed.override.approver, 'zxq1002');
+  assert.match(allowed.description, /设计门禁维护者收敛放行.*zxq1002/);
+
+  // 2. Code PR 即使存在相同合法评论也绝不放行
+  const codeResult = await evaluateGate({
+    api: makeApi({
+      pull: codePull,
+      recs: {
+        antigravity: { receipt: receipt('antigravity'), artifact: { created_at: '2026-12-02T08:00:00Z' } },
+        opencode: {
+          receipt: receipt('opencode', { verdict: 'REQUEST_CHANGES', blocking: [{ location: 'src/a.js:1', detail: '阻' }] }),
+          artifact: { created_at: '2026-12-02T08:00:00Z' },
+        },
+      },
+      comments: [{
+        id: 102,
+        user: { login: 'zxq1002', type: 'User' },
+        created_at: '2026-12-02T08:05:00Z',
+        body: `/tri-agent converge ${SHA} 代码阶段不适用`,
+      }],
+    }),
+    prNumber: 112,
+    expectedSha: SHA,
+    config: gateConfig,
+  });
+  assert.equal(codeResult.state, 'failure');
+  assert.equal(codeResult.overridden, undefined);
+
+  // 3. 缺席一方或两方均未 APPROVE、非白名单或 Bot、旧 SHA、早于阻塞时间、读评论失败或开关关闭 → 全保持 failure
+  const staleAndInvalidCases = [
+    // Bot / 非白名单
+    {
+      comments: [{ id: 1, user: { login: 'zxq1002', type: 'Bot' }, created_at: '2026-12-02T08:05:00Z', body: `/tri-agent converge ${SHA} bot` }],
+    },
+    {
+      comments: [{ id: 2, user: { login: 'other', type: 'User' }, created_at: '2026-12-02T08:05:00Z', body: `/tri-agent converge ${SHA} other` }],
+    },
+    // 旧 SHA 不匹配
+    {
+      comments: [{ id: 3, user: { login: 'zxq1002', type: 'User' }, created_at: '2026-12-02T08:05:00Z', body: `/tri-agent converge ${BASE.slice(0, 7)} wrong sha` }],
+    },
+    // 早于最新阻塞回执（模拟同 SHA 全量复审重新阻塞）
+    {
+      comments: [{ id: 4, user: { login: 'zxq1002', type: 'User' }, created_at: '2026-12-02T07:59:59Z', body: `/tri-agent converge ${SHA} stale` }],
+    },
+    // 两家都未 APPROVE（require_at_least_one_approve: true）
+    {
+      recs: makeReceipts({ opencodeApprove: false }),
+      comments: [{ id: 5, user: { login: 'zxq1002', type: 'User' }, created_at: '2026-12-02T08:05:00Z', body: `/tri-agent converge ${SHA} no approve` }],
+    },
+    // 一方回执缺失（即使有评论也不放行）
+    {
+      recs: { opencode: makeReceipts().opencode },
+      comments: [{ id: 6, user: { login: 'zxq1002', type: 'User' }, created_at: '2026-12-02T08:05:00Z', body: `/tri-agent converge ${SHA} missing receipt` }],
+    },
+    // 拉取评论报错 Fail-Closed
+    {
+      commentsError: 'API 502',
+    },
+  ];
+  for (const scenario of staleAndInvalidCases) {
+    const res = await evaluateGate({ api: makeApi(scenario), prNumber: 112, expectedSha: SHA, config: gateConfig });
+    assert.equal(res.state, 'failure');
+    assert.equal(res.overridden, undefined);
+  }
+  const disabledRes = await evaluateGate({
+    api: makeApi({
+      comments: [{ id: 7, user: { login: 'zxq1002', type: 'User' }, created_at: '2026-12-02T08:05:00Z', body: `/tri-agent converge ${SHA} disabled` }],
+    }),
+    prNumber: 112,
+    expectedSha: SHA,
+    config: { gate: { design_maintainer_override: { enabled: false, allowed_approvers: ['zxq1002'] } } },
+  });
+  assert.equal(disabledRes.state, 'failure');
+
+  // 4. 校验工作流与审查提示词与主配置对齐
+  const loadedCfg = loadGateConfig(new URL('..', import.meta.url).pathname);
+  assert.equal(loadedCfg.gate.design_maintainer_override.enabled, true);
+  assert.deepEqual(loadedCfg.gate.design_maintainer_override.allowed_approvers, ['zxq1002']);
+
+  const gateYml = readFileSync(new URL('../.github/workflows/tri-agent-gate.yml', import.meta.url), 'utf8');
+  assert.match(gateYml, /issue_comment:\s*\n\s*types:\s*\[created\]/);
+  assert.match(gateYml, /issues:\s*read/);
+  assert.match(gateYml, /EVENT_ISSUE_PR:\s*\$\{\{\s*github\.event\.issue\.number\s*\}\}/);
+  assert.match(gateYml, /startsWith\(github\.event\.comment\.body,\s*'\/tri-agent converge'\)/);
+
+  const designPrompt = readFileSync(new URL('../.github/prompts/review-design.md', import.meta.url), 'utf8');
+  assert.match(designPrompt, /人工运维或回滚操作手册/);
+  assert.match(designPrompt, /不得作为 Design `blocking`/);
+  assert.match(designPrompt, /禁止围绕同一局部段落或运维条款/);
 });

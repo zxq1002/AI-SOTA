@@ -123,6 +123,21 @@ export function stripManagedMarker(body) {
   return String(body || '').replace(/<!--\s*tri-agent-managed[\s\S]*?-->/g, '').trim();
 }
 
+/**
+ * 解析 Design PR 维护者收敛放行指令：
+ * 首条非空行必须严格匹配 `/tri-agent converge <7-40位hex SHA> <放行理由>`。
+ */
+export function parseDesignConvergeCommand(body) {
+  const lines = String(body || '').split(/\r?\n/).map((line) => line.trim());
+  const first = lines.find(Boolean);
+  if (!first) return null;
+  const match = /^\/tri-agent[ \t]+converge[ \t]+([0-9a-f]{7,40})[ \t]+(.+)$/i.exec(first);
+  if (!match) return null;
+  const reason = match[2].trim();
+  if (!reason) return null;
+  return { sha: match[1].toLowerCase(), reason };
+}
+
 export function renderManagedMarker(marker) {
   const ordered = {
     schema: MANAGED_SCHEMA,
@@ -659,6 +674,16 @@ export class GitHubApi {
 
   async updatePull(number, patch) {
     return this.request('PATCH', `/repos/${this.repo}/pulls/${number}`, { body: patch });
+  }
+
+  async listIssueComments(number) {
+    const out = [];
+    for (let page = 1; page <= 30; page++) {
+      const rows = await this.request('GET', `/repos/${this.repo}/issues/${number}/comments?per_page=100&page=${page}`);
+      out.push(...rows);
+      if (rows.length < 100) break;
+    }
+    return out;
   }
 
   async commentIssue(number, body) {

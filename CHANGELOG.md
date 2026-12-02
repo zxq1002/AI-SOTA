@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.48.2 · 更新日期 2026-12-02 · 返回 [README](README.md)
+> 当前版本 v1.48.3 · 更新日期 2026-12-02 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.48.3 | 2026-12-02 | 优化三工具方案评审止损与收敛机制：① `.github/prompts/review-design.md` 明确将人工运维或回滚操作手册的措辞细节、前置提醒与步骤顺序归入 `suggestions`，禁止围绕同一局部运维段落逐轮层层加码开 `blocking`；② 新增仅限 Design PR 的维护者收敛放行机制（`gate.design_maintainer_override`）：当 Design PR 已收齐两位法定 Reviewer 有效回执且至少一方 `APPROVE`、仅余局部问题拉锯时，允许白名单人类维护者通过评论 `/tri-agent converge <SHA> <理由>`（校验当前 `head_sha` 前缀且晚于最新阻塞回执时间戳）写入 `tri-agent-gate = success`，合入后无缝接力 `design_merge_to_code` 转由代码阶段单测与双审收口；Code PR 仍保持严格零豁免；同步 `.github/workflows/tri-agent-gate.yml` 与 `docs/tri-agent-dev-workflow.md` 并补全 `test/tri-agent-gate.test.js` 单测。仅控制面、工作流与文档配置调整，无运行时或数据库迁移变更。 |
 | v1.48.2 | 2026-12-02 | 优化三工具 Design/Code 阶段复审收敛机制：`scripts/ci/tri-agent-control.mjs` 的 `readPreviousBlocking` 支持沿 PR 祖先提交（本地 git 或 `listPullCommits`）追溯最近已审提交，确保维护者手动修复提交不再丢失上轮回执与阻塞项；`.github/prompts/review-design.md` 明确高返工代价/高现实后果/硬性缺口开放判准、代码阶段下放建议边界与复审收敛纪律；`.github/prompts/review-code.md` 同步明确标准通道尊重已合并方案基线、保留首轮严格代码审校并对复审实行收敛聚焦；`.github/prompts/design.md` 约束方案粒度避免堆砌算法伪代码；补齐 `test/tri-agent-gate.test.js` 回归测试。仅控制面与提示词调整，无运行时或数据库迁移变更。 |
 | v1.48.1 | 2026-12-01 | 同步三工具研发工作流文档的上线状态：注明隔离仓库验收已完成并归档、正式仓流水线已上线；因正式仓为 GitHub 私有免费仓库未启用平台级分支保护，合并 PR 前人工核对同一 `head_sha` 的 `ci` 与 `tri-agent-gate` 双绿灯，§10 验收清单转为回归参考。仅文档变更，无运行时行为变化。 |
 | v1.48.0 | 2026-12-01 | 三工具提示词共用合并前与安全规则摘要，长文档按需查阅。方案列出文件、函数或路由及测试定位，设计审核按实质风险收敛，自动修订聚焦阻塞项。Actions 分别记录 Builder、每家 Reviewer 和修订 Builder 的耗时及退出码。 |
