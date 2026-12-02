@@ -22,7 +22,7 @@ Relates to #140
 3. **讨论组入组留英文、终稿出中文**：
    - `report_review` 领取任务（`POST /internal/worker/claim`）时由站点执行有界双语预处理并随只读响应下发结果；
    - 仅剥离安全可展开配对的 `zh` 围栏并展开 `en` 原文正文（完整保留围栏外中文导语、摘要、分析段落与合法 Front Matter）；存在语法歧义、会引入/覆盖外部链接引用或脚注定义、`en` 内容为空或触及有界重解析预算时，保守保留相应或剩余配对；
-   - `discuss/worker.py` 先执行既有快照完整性 fail-closed 校验，再写入 `input/report.md`，按「非双语 / 已剥离 / 保守保留」三态注入准确提示词，终稿统一输出无 `en`/`zh` 双语围栏的纯中文研判报告；
+   - `discuss/worker.py` 先执行既有快照完整性 fail-closed 校验，**将讨论输入与提示状态固定到调度器私有 `STATE_DIR`**（并锁定跨版本升级的在途旧任务与站点回退/降级时的在途剥离任务），再写入 `input/report.md` 并按固定后的「非双语 / 已剥离 / 保守保留」三态注入提示词，保证断点续做与跨版本重领后 `input/report.md:<行号>` 引用绝不漂移，终稿统一输出无 `en`/`zh` 双语围栏的纯中文研判报告；
    - `GET /internal/worker/topics/:id` 与数据库 `source_snapshot` 不变，Codex 终审继续以完整未剥离原稿作为 `original.md`；非双语报告行为零变更。
 
 ---
@@ -37,7 +37,7 @@ Relates to #140
 | `src/lib/report-format-check.js`（修改） | `analyzeFencePairs` 委托 `src/lib/bilingual-fences.js` 实现 | 统一采用 Issue #140 与既有 `report-format-check` 的严格 3 反引号单语言词口径（不改 `src/lib/markdown.js` 渲染器），解析异常时 Fail-Safe 不阻塞草稿回执 |
 | `src/lib/report-length.js`（修改） | `countReportBodyWords` 共用 `splitFrontMatterRaw` 与 `findBilingualPairs`，抽取 `collectBodyParts` 递归统计配对 `zh` 正文 | 有效配对内仅计 `zh` 字数，`en` 与未配对围栏计 `0` 字，保留既有排除章节与脚注跳过语义 |
 | `src/routes/topics.js`（修改） | 在 `POST /internal/worker/claim` 返回体中对 `report_review` 附加 `topic.review.bilingual`（`try/catch` Fail-Safe 兜底） | 只读下发预处理结果；解析异常或超限时安全退回完整原稿，不阻塞已提交租约的 `claim` 响应；`GET /internal/worker/topics/:id` 与持久化状态不变 |
-| `discuss/worker.py`（修改） | 新增 `resolve_bilingual_review`；接入 `ensure_workdir`（保留 fail-closed 校验）、`build_prompt`（同步传递 Council Task 核验约束）、`Worker.review_materials`；递增 `VERSION` 至 `1.13.0` | Fail-Safe 消费站点下发字段、落盘、三态提示词拼接与席位任务传播、终审原稿兜底与执行器版本同步 |
+| `discuss/worker.py`（修改） | 新增 `resolve_bilingual_review`、`STATE_DIR` 讨论输入与提示状态固定/清理（`report-review-inputs.json` + 内容寻址快照）；接入 `ensure_workdir`（保留 fail-closed 校验与跨版本/回滚锁定）、`build_prompt`（优先读固定提示状态并同步传递 Council Task 核验约束）、`Worker.review_materials`；递增 `VERSION` 至 `1.13.0` | Fail-Safe 消费站点下发字段、落盘与 `STATE_DIR` 固定、跨版本/回滚续做行号防漂移、三态提示词拼接与席位任务传播、终审原稿兜底与执行器版本同步 |
 | `docs/discussion-worker.md`、`package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md`（同步） | 升级项目功能版本 minor 位（至 `1.49.0`）与发布记录；更新执行器文档再审议输入、终审原稿及版本日期；核对 `discuss/discussion-group.lock` | 满足合并前自检对版本、`CHANGELOG.md`、文档时效性与讨论组锁定一致性要求 |
 | `test/bilingual-fences.test.js`（新增） | 覆盖 Front Matter、精确 3 反引号单语言词配对、引用式链接/图片/脚注双向反绑防护、前置超限早退（`> 4 MiB` 零解析）、完整联合复验、解析抛错 Fail-Safe 与压测 | 保障核心模块边界精确、引用/图片绑定不漂移、异常零崩溃与事件循环响应性 |
 | `test/report-length.test.js`（更新） | 新增双语配对计字、排除章节嵌套、多行/非法 Front Matter 与 Type-7 HTML 块等单测 | 验证篇幅计数口径与边界一致性 |
@@ -64,7 +64,7 @@ Relates to #140
    - `Worker.review_materials` 在生成 `materials["original"]` 时须优先读取 `self.topic["review"]["markdown"]`，确保 Codex 终审始终以未剥离的完整原稿作为 `original.md`。
 3. **事件循环耗时与滚动升级约束**：
    - 预处理在 `topics.claim()` 提交租约后同步执行，必须将全文重解析总工作量严格限制在固定常数级上界内（Stage 1 线性本地预筛 + Stage 2 单次整批重解析 + Stage 3 有界二分回退），防止数万对短围栏触发 $O(N^2)$ 阻塞事件循环或超过执行器 `30s` HTTP 超时；
-   - 老执行器自动忽略多余 JSON 字段；新执行器对缺失或非法 `review.bilingual` Fail-Safe 回退为 `(review["markdown"], False, False)`。
+   - 老执行器自动忽略多余 JSON 字段；新执行器对缺失或非法 `review.bilingual` Fail-Safe 回退为 `(review["markdown"], False, False)`；且 `report_review` 任务一经启动即在 `STATE_DIR` 固定讨论输入与提示状态，避免跨版本升级、站点回退或预处理降级在重领续做时覆盖 `input/report.md` 导致既有行号引用错位。
 
 ---
 
@@ -80,10 +80,10 @@ flowchart LR
   E -->|"冲突或预算不足"| G["Stage 3: 固定预算二分回退<br/>(每次 tryFullParse 先检后扣, 超限直接保留)"]
   F --> H["review.bilingual<br/>{markdown, detected, stripped, ...}"]
   G --> H
-  H --> I["worker.py ensure_workdir<br/>先 fail-closed 校验再 resolve_bilingual_review"]
-  I -->|"stripped=true"| J["input/report.md 写预处理稿<br/>prompt 声明已留 en 删 zh 须出纯中文"]
-  I -->|"detected=true, stripped=false"| K["input/report.md 写完整原稿<br/>prompt 声明保留全文并须出纯中文"]
-  I -->|"detected=false / 降级"| L["input/report.md 写原稿<br/>沿用原版 review_hint"]
+  H --> I["worker.py ensure_workdir<br/>先 fail-closed 校验并按 STATE_DIR 固定输入与提示状态"]
+  I -->|"首次固定 stripped=true 或已固定剥离态"| J["input/report.md 写固定预处理稿<br/>prompt 声明已留 en 删 zh 须出纯中文"]
+  I -->|"首次固定 detected=true, stripped=false"| K["input/report.md 写固定完整原稿<br/>prompt 声明保留全文并须出纯中文"]
+  I -->|"首次固定 detected=false / 降级 / 旧任务锁定"| L["input/report.md 写固定原稿<br/>沿用原版 review_hint"]
   A --> M["Worker.review_materials<br/>materials.original"]
 ```
 
@@ -219,18 +219,26 @@ export function splitFrontMatterRaw(source) {
      - 校验 `bi = review.get("bilingual")` 是否为 `dict`、`bi.get("markdown")` 是否为非空 `str`、`type(bi.get("detected")) is bool`、`type(bi.get("stripped")) is bool`，且 `not bi["stripped"] or bi["detected"]`；
      - 合法时：若 `bi["stripped"]` 为真返回 `(bi["markdown"], True, True)`；否则返回 `(review["markdown"], bi["detected"], False)`；
      - 缺失或任一校验失败时 Fail-Safe 返回 `(review["markdown"], False, False)`（当输入 `review` 非 `dict` 或缺有效 `markdown` 时返回 `("", False, False)`）。
-   - **`ensure_workdir(t)`（严格保留缺失快照 fail-closed 校验）**：
-     ```python
-     if t.get("kind") == "report_review":
-         review = t.get("review")
-         if not isinstance(review, dict) or not isinstance(review.get("markdown"), str) or not review["markdown"].strip():
-             raise ValueError("报告再审议缺少原报告快照")
-         discussion_md, _, _ = resolve_bilingual_review(review)
-         safe_write(wd, "input", "report.md", data=discussion_md)
-     ```
-     确保 `review` 为 `None`、非 `dict` 或 `markdown` 为空/纯空白（即便混入伪造 `bilingual` 字段）仍按现有契约立即抛出 `ValueError("报告再审议缺少原报告快照")`，绝不以空文件继续讨论。
-   - **`build_prompt(wd, stage, topic=None, feedback=None, exa_research=False)`**：当 `topic.get("kind") == "report_review"` 时复用 `resolve_bilingual_review(topic.get("review"))` 返回的 `(has_bilingual, stripped)` 驱动三分支。**沿用现有篇幅要求向隔离席位传递的方式**，在所有 `has_bilingual == True` 的分支（全量剥离、部分剥离、全量保守保留）中，除约束宿主外，均在 `review_hint` 明确要求宿主**将英文事实核验与纯中文终稿约束写入任务书与正式 Council Task 传递给各隔离席位**（即便内联材料因保守保留仍带有 ` ```zh ` 译文围栏，各席位也须以英文原文为事实与推理依据，终稿统一输出无双语围栏的规范纯中文报告）：
-     - **非双语（`not has_bilingual`）**：`review_hint` 与现状一字不差；
+   - **调度器私有讨论输入与提示状态固定（`STATE_DIR`，模型进程不可写）**：
+     沿用既有 `save_report_snapshot` / `freeze_locked_clauses` / `_invalid_path` 的私有持久化模式，新增内容寻址快照与状态索引，避免已开始的任务在升级重领、站点回退或预处理降级时被覆盖导致 `input/report.md:<行号>` 引用错位：
+     - 索引文件 `STATE_DIR / "report-review-inputs.json"`（按 `_topic_key(t)` 即 `f"{t['id']}:{t['publicId']}"` 索引，经 `_write_private_json` 原子写入）与内容寻址只读正文 `STATE_DIR / "report-review-inputs" / f"{sha256}.md"`（原子临时文件 + `os.replace`）；
+     - 每条固定记录结构：`{ "topic": _topic_key(t), "sha256": str, "detected": bool, "stripped": bool, "source": "preprocessed" | "preserved" | "original" | "legacy_original" | "recovered_stripped", "pinned_at": str }`；
+     - **`load_pinned_review_input(topic)`**：当 `topic` 非 `dict` 或缺少 `id`/`publicId`（如仅传入 `{ "kind": "report_review", "review": ... }` 的轻量单测桩）或索引中无该议题记录时返回 `None`；若索引 JSON 损坏、记录缺字段或类型不合法（`sha256` 非 64 位小写 hex、`detected`/`stripped` 非 `bool`、`stripped and not detected`、`topic != _topic_key(topic)`），Fail-Closed 抛出 `RuntimeError`；
+     - **`pin_review_input(topic, text, detected, stripped, source)`**：计算 `sha256 = sha256(text.encode("utf-8"))`，写入内容寻址 blob 并原子更新索引；
+     - **`clear_pinned_review_input(topic)`**：在 `Worker.run_topic` 上报 `POST /internal/worker/topics/:id/complete` 成功后与 `clear_report_snapshots(t)` 一并清除当前议题索引条目，并在无其他在途议题引用同一 `sha256` 时删除对应 blob；
+     - **`has_report_review_progress(wd)`**：通过既有安全读取/列目录接口判定讨论是否已产出阶段结果（`sota/stages/<stage>.json` 任一 `load_result(wd, key) is not None`、`safe_subdirs(wd, "runs")` 非空、或 `safe_read(wd, "sota", "research.md", limit=1)` 存在）。
+   - **`ensure_workdir(t)`（先 fail-closed 校验快照，再执行跨版本/回滚固定并始终走 `safe_write` 落盘）**：
+     1. 先执行缺失快照 fail-closed 校验：若 `review` 为 `None`、非 `dict` 或 `review.get("markdown")` 为空/纯空白（即便混入伪造 `bilingual` 字段），仍按现有契约立即抛出 `ValueError("报告再审议缺少原报告快照")`；
+     2. 计算当前下发状态 `live_md, live_detected, live_stripped = resolve_bilingual_review(review)` 与 `live_source = "preprocessed" if live_stripped else ("preserved" if live_detected else "original")`；
+     3. 查询 `pinned = load_pinned_review_input(t)`，按三分支决定写入内容与固定状态：
+        - **分支 A（`pinned` 已存在——已固定任务续做）**：读取 `STATE_DIR / "report-review-inputs" / f"{pinned['sha256']}.md"` 并校验 `sha256` 严格匹配（blob 缺失或摘要不一致则 Fail-Closed 抛出 `RuntimeError`）；**忽略本次 `claim` 携带或缺失的 `review.bilingual`**，无条件调用 `safe_write(wd, "input", "report.md", data=pinned_md)`（既锁定已固定的原稿或剥离稿行号、抵御站点回退或预处理降级导致的反向错位，又保留对模型篡改 `input/report.md` 的自动恢复与 `O_NOFOLLOW` 符号链接拒绝）；
+        - **分支 B（`pinned` 不存在，但既有工作目录已产生阶段产物 `has_report_review_progress(wd)`——跨版本旧任务首次升级重领保护）**：经 `safe_read(wd, "input", "report.md")` 读取既有讨论输入（`FileNotFoundError` 视作 `None`，若为符号链接触发 `OSError` 则直接上抛 Fail-Closed）：
+          - 若 `existing_md == review["markdown"]`：确认为旧版（`<= 1.12.2`）基于完整原稿启动并已产出首轮结果的在途任务，调用 `pin_review_input(t, review["markdown"], False, False, "legacy_original")` 将其永久锁定为原稿及原版提示状态，并调用 `safe_write(wd, "input", "report.md", data=review["markdown"])`，**严禁以剥离稿覆盖**，保障既有 `input/report.md:<行号>` 引用与原版提示口径完全不漂移；
+          - 若 `live_stripped and existing_md == live_md`：调用 `pin_review_input(t, live_md, True, True, "recovered_stripped")` 并 `safe_write`；
+          - 否则（已产生阶段产物却无固定记录且既有 `input/report.md` 缺失或与当前原稿、剥离稿均不匹配）：Fail-Closed 抛出 `RuntimeError`，拒绝静默覆盖；
+        - **分支 C（`pinned` 不存在且尚未产生阶段产物——全新任务或首阶段尚未启动前重领）**：调用 `pin_review_input(t, live_md, live_detected, live_stripped, live_source)`（若 `t` 含 `id`/`publicId`），再调用 `safe_write(wd, "input", "report.md", data=live_md)`。
+   - **`build_prompt(wd, stage, topic=None, feedback=None, exa_research=False)`**：当 `topic.get("kind") == "report_review"` 时，**优先读取 `pinned = load_pinned_review_input(topic)`**；若存在固定记录则严格使用 `(has_bilingual=pinned["detected"], stripped=pinned["stripped"])` 驱动三分支（确保在途续做全流程的提示口径与 `input/report.md` 绑定一致，不随升级、站点回退或预处理降级漂移）；仅在无固定记录时（如无状态轻量化单测桩）回退调用 `resolve_bilingual_review(topic.get("review"))`。**沿用现有篇幅要求向隔离席位传递的方式**，在所有 `has_bilingual == True` 的分支（全量剥离、部分剥离、全量保守保留）中，除约束宿主外，均在 `review_hint` 明确要求宿主**将英文事实核验与纯中文终稿约束写入任务书与正式 Council Task 传递给各隔离席位**（即便内联材料因保守保留仍带有 ` ```zh ` 译文围栏，各席位也须以英文原文为事实与推理依据，终稿统一输出无双语围栏的规范纯中文报告）：
+     - **非双语 / 旧版固定原稿（`not has_bilingual`）**：`review_hint` 与现状一字不差（`"提交时的原报告全文快照见 {rel}/input/report.md。"` 等原始提示保持完全一致）；
      - **已剥离 / 部分剥离（`has_bilingual and stripped`）**：将首句 `"提交时的原报告全文快照见 {rel}/input/report.md。"` 替换为 `"提交时的原报告经双语预处理后的讨论输入见 {rel}/input/report.md（已剥离可安全展开的成对 \`\`\`zh 译文围栏，保留英文原文正文与围栏外中文内容；若存在因结构或引用校验保守保留的配对，文中可能仍残留少量原双语围栏）。"`，明确要求宿主自身及在派发 Council Task 时通知各隔离席位以英文原文为事实与数据核验依据，终稿统一输出无 ` ```en ` / ` ```zh ` 双语围栏的规范纯中文研判报告；
      - **检测到双语但全量保守保留（`has_bilingual and not stripped`）**：保持首句 `"提交时的原报告全文快照见 {rel}/input/report.md。"` 不变（不虚报已剥离），明确要求宿主在任务书及派发 Council Task 时告知各隔离席位：输入因保守保留仍含原双语围栏，须以保留的英文原文为事实与推理依据、终稿统一输出无 ` ```en ` / ` ```zh ` 双语围栏的规范纯中文研判报告。
    - **`Worker.review_materials(self, wd, result)`**：对 `report_review` 优先取 `(self.topic.get("review") or {}).get("markdown")`（仅当非空 `str`）写入 `materials["original"]`，缺失时回退 `safe_read(wd, "input", "report.md")`。
@@ -251,7 +259,7 @@ export function splitFrontMatterRaw(source) {
 | `test/report-length.test.js` | 纯中文、标准双语（只计 `zh`）、标准 3 反引号 `en`/`zh` 配对内嵌 `~~~mermaid ... ~~~`、双语+围栏外中文、隔断失效、引用块内配对/`>= 4` 空格缩进列表配对/波浪号/4 反引号/`en title` 不计字、排除章节内双语、合法多行 YAML + 非法 Front Matter、4 行引用定义 + `<custom>` Type-7 HTML 块 | 口径与 `findBilingualPairs` 一致；`zh` 侧 `~~~mermaid` 计 `0` 字，仅计 `zh` 常规正文；引用块与 `>= 4` 空格列表均 `pairs: 0` 且不误计 `zh` 字数；Type-7 HTML 块 `pairs: 0`，继续沿用 `report-length.js` 既有 `html_block` + `sanitizeHtml` 可见文本计字 |
 | `test/report-publish-guards.test.js` | 既有全量测试（含 2 空格列表缩进 `- 项\n\n  \`\`\`en` 维持 `pairs: 1`）+ 引用块 `> \`\`\`en ... > \`\`\`zh` / `>= 4` 空格缩进列表 `10. 项\n\n    \`\`\`en ...` / 列表首行 `- \`\`\`en` 回归（`pairs: 0`）+ 非法 YAML/JSON/`---js` + 抛出异常解析器 Fail-Safe + 未闭合/波浪号/4 反引号/` ```en title `（固定与 `markdown.js` 渲染器差异）+ 外层代码块/4 行引用定义 + Type-7 块 | 既有契约全通，保留既有开闭栏及空行口径（仅通过 `markdown-it` 排除代码块/HTML 误识别），严格口径及已知差异由测试固定；解析异常返回保守零统计不产生 500 |
 | `test/report-review.test.js` | 双语原稿提交后 `claim` 返回 `topic.review.bilingual`，`GET /internal/worker/topics/:id` 与 `source_snapshot` 不含 `bilingual`；非法 Front Matter 与注入异常在 `claim` 不抛错 | `claim` 含只读 `bilingual` 且不异常中断；`GET /internal/worker/topics/:id` 通过既有 `assert.deepEqual(..., snapshot)` |
-| `discuss/test_worker.py` | 保留/扩展 `test_report_review_missing_snapshot_fails_closed`；覆盖 `resolve_bilingual_review` 降级、部分剥离/全量剥离/全量保守保留三态 `build_prompt`（均验证要求将英文事实核验与纯中文终稿约束写入 Council Task）与 `review_materials` 原稿兜底 | `ensure_workdir` 对损坏快照严格 fail-closed；三态 `build_prompt` 均把英文核验约束透传至 Council Task；`original.md` 来自完整原稿 |
+| `discuss/test_worker.py` | 保留并扩展 `test_report_review_snapshot_is_written_and_reused_after_restart`（防篡改从 `STATE_DIR` 恢复、符号链接拒绝 `OSError`）与 `test_report_review_missing_snapshot_fails_closed`；覆盖 `resolve_bilingual_review` 降级、部分剥离/全量剥离/全量保守保留三态 `build_prompt`（均验证要求将英文事实核验与纯中文终稿约束写入 Council Task）、`Worker.review_materials` 原稿兜底，以及**首轮完成（`sota/stages/r1.json`）后跨版本重领回归**：1) `<= 1.12.2` 无固定记录的在途原稿任务升级携带 `stripped=True` 重领；2) 已固定剥离稿任务遭遇站点回退（无 `bilingual`）或预处理降级（`stripped=False`）重领；3) 执行器先升再升站点（原稿先固定后站点返 `stripped=True`）；4) `STATE_DIR` blob 缺失/摘要不符及无固定记录且已有产物目录内容不匹配 fail-closed，与 `/complete` 清理无引用 blob | `ensure_workdir` 缺失快照严格 `ValueError`；已开始任务跨版本/回滚/降级重领时 `input/report.md` 与 `build_prompt` 提示状态均严格锁定不发生行号偏移；`STATE_DIR` 损坏严格 `RuntimeError` fail-closed；`original.md` 始终来自完整原稿 |
 
 ### 5.2 验证命令
 
@@ -266,10 +274,10 @@ export function splitFrontMatterRaw(source) {
 
 | 风险 | 应对策略 |
 |---|---|
-| 前后端滚动升级期间站点与执行器版本不一致 | 新增字段仅放在 `POST /internal/worker/claim` 响应体的 `topic.review.bilingual`：老执行器自动忽略多余 JSON 字段；新执行器校验失败或缺失字段时 Fail-Safe 回退 `review["markdown"]`。 |
+| 前后端滚动升级、站点回退或预处理降级 | 新增字段仅放在 `POST /internal/worker/claim` 响应体的 `topic.review.bilingual`：老执行器自动忽略多余 JSON 字段；新执行器校验失败或缺失字段时 Fail-Safe 回退 `review["markdown"]`。且任务一经启动即在 `STATE_DIR` 固定 `input/report.md` 与提示状态，并识别无固定记录的旧版在途任务，保证无论「执行器先升 / 站点先升 / 站点回退 / 预处理降级」续做时行号引用与提示口径均保持锁定。 |
 | 极端多围栏或超大文档（如 `> 4 MiB`）导致 `claim` 阻塞事件循环或触发 `30s` 请求超时 | 入口率先按 `MAX_PREPROCESS_CHARS = 4 MiB` 早退，超大报告在拆行及初次解析前 $O(1)$ 回退原稿（零解析开销）；同时采用 3 阶段有界验证与前置 `tryFullParse` 预算守卫，超限时整篇或按已验证子集回退；所有解析入口均带 `try/catch` Fail-Safe 兜底，不阻塞租约或返回 500。 |
 | 复杂 Markdown 结构、跨块引用/图片/脚注变化或跨对合并干扰 | 强制比对 `origEnv`/`candEnv` 与 `localBindings`（含 `link_open`、`image`、`footnote_ref`）及完整联合 `verifyBatch`（含 EOF 哨兵），未通过完整校验绝不采用合并结果；所有检测到双语的状态均将英文事实核验约束写入 Council Task 传递给隔离席位，`Worker.review_materials` 始终以未剥离完整原稿作为终审基准。 |
-| 回归或回滚 | 无数据库结构迁移、无历史数据改写与无 `RENDER_VERSION` 变更，可直接回退提交 PR 恢复原行为。 |
+| 回归或回滚 | 无数据库结构迁移、无历史数据改写与无 `RENDER_VERSION` 变更：回滚站点后已启动的剥离态任务继续由 `STATE_DIR` 固定行号受保护；若需将执行器本身回退至 `<= 1.12.2`（该旧版无 `STATE_DIR` 固定会无条件用 `review["markdown"]` 覆写 `input/report.md`），需先排空在途剥离态 `report_review` 任务或对受影响在途任务失效从 `r1` 重跑。 |
 
 ---
 
@@ -278,7 +286,7 @@ export function splitFrontMatterRaw(source) {
 1. **站点共享核心**：新增 `src/lib/bilingual-fences.js`（`splitFrontMatterRaw`、`findBilingualPairs`、`analyzeFencePairs`、`preprocessBilingualForReview` 3 阶段有界校验与 `env` 引用守卫）及专项单测 `test/bilingual-fences.test.js`。
 2. **格式检查与篇幅计数接入**：重构 `src/lib/report-format-check.js` 与 `src/lib/report-length.js` 复用 `src/lib/bilingual-fences.js`，补齐 `test/report-publish-guards.test.js` 与 `test/report-length.test.js`。
 3. **站点接口接入**：更新 `src/routes/topics.js` 的 `POST /internal/worker/claim` 只读附加 `topic.review.bilingual`（`GET /internal/worker/topics/:id` 不变），补充 `test/report-review.test.js`。
-4. **执行器薄消费接入**：更新 `discuss/worker.py`（保留 `ensure_workdir` fail-closed 校验、新增 `resolve_bilingual_review`、更新 `build_prompt` 三分支与 `Worker.review_materials` 原稿兜底），补充 `discuss/test_worker.py`。
+4. **执行器薄消费与输入固定接入**：更新 `discuss/worker.py`（保留 `ensure_workdir` fail-closed 校验、新增 `resolve_bilingual_review` 与 `STATE_DIR` 私有输入/提示状态固定及完成清理 `report-review-inputs.json`、更新 `build_prompt` 优先读取固定状态与三分支、保留 `Worker.review_materials` 原稿兜底），补充 `discuss/test_worker.py` 跨版本重领与 fail-closed 回归测试。
 5. **版本、发布记录、文档与锁定交付同步**：
    - 按语义化版本规则递增项目功能版本 minor 位（至 `1.49.0`，同步 `package.json`、`package-lock.json`、`README.md` 与 `CHANGELOG.md`）；
    - 同步递增 `discuss/worker.py` 顶部 `VERSION`（`1.12.2 -> 1.13.0`）；
