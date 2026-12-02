@@ -172,7 +172,12 @@ test('回滚新建再审议：已取消与先取消待写回两条路径均分�
   };
   const claim = async () => (await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
 
-  const assertStripped = (oldClaim) => {
+  const finishStripped = async (old) => {
+    assert.equal((await s.post(`/admin/topics/${old.id}/cancel`)).statusCode, 303);
+    const note = '上一轮任务的续做说明';
+    assert.equal((await s.post(`/admin/topics/${old.id}/requeue`, { resumeNote: note })).statusCode, 303);
+    const oldClaim = await s.finish(old.id);
+    assert.equal(oldClaim.topic.resumeGuidance.note, note);
     assert.match(oldClaim.topic.review.markdown, /原报告对应译文。/);
     const pinned = oldClaim.topic.review.bilingual;
     assert.equal(pinned.detected, true);
@@ -185,7 +190,7 @@ test('回滚新建再审议：已取消与先取消待写回两条路径均分�
   const r1 = seedReport('回滚已取消报告', 'v2.3');
   await s.submit(r1);
   const old1 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
-  assertStripped(await s.finish(old1.id));
+  await finishStripped(old1);
   assert.equal(s.app.topics.get(old1.id).status, 'completed');
   assert.equal((await s.post(`/admin/topics/${old1.id}/cancel`)).statusCode, 303);
   assert.equal(s.app.topics.get(old1.id).status, 'cancelled');
@@ -204,11 +209,15 @@ test('回滚新建再审议：已取消与先取消待写回两条路径均分�
   const r2 = seedReport('回滚待写回报告', 'v2.3');
   await s.submit(r2);
   const old2 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
-  assertStripped(await s.finish(old2.id));
+  await finishStripped(old2);
   assert.equal(s.app.topics.get(old2.id).status, 'completed');
   assert.equal(s.app.topics.get(old2.id).report_id, null);
   await s.denied(s.submit(r2), /该报告已有审议/);
+  const pending = await s.post(`/admin/topics/${old2.id}/publish`);
+  assert.match(pending.headers.location, /^\/admin\/drafts\//);
+  const draftId = pending.headers.location.split('/').pop();
   assert.equal((await s.post(`/admin/topics/${old2.id}/cancel`)).statusCode, 303);
+  assert.equal(s.app.store.getDraft(draftId), null);
   assert.equal((await s.submit(r2)).statusCode, 303);
   const created2 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
   assert.notEqual(created2.id, old2.id);
