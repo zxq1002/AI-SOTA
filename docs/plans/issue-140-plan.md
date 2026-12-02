@@ -114,12 +114,18 @@ export function splitFrontMatterRaw(source) {
 
 给定经 `\r\n? -> \n` 规范化且末尾保证含 `\n` 的正文 `padded`（行数组 `lines = padded.split('\n')`）以及 `env = {}; tokens = md.parse(padded, env)`：
 
-1. **精确 3 反引号单语言词围栏识别**（保留现有 `report-format-check.js` 严格口径）：
-   - `isStrictBilingualFence(t)` 要求 `t?.type === 'fence'`、`t.markup === '```'`（**仅精确 3 反引号**，排除 ```` ````en ```` 等 4+ 反引号及波浪号 `~~~`），且信息串仅允许单一语言词 `/^[ \t]*(en|zh)[ \t]*$/i`（排除 ` ```en title `、` ```zh title ` 等附加参数）；语言取 `fenceLang(t) = t.info.trim().toLowerCase()`。
-2. **精确闭合判定**：`isClosedFence(t, lines)` 要求 `Boolean(t?.map)`，设 `contentLines = t.content === '' ? 0 : t.content.split('\n').length - 1`，满足 `(t.map[1] - t.map[0]) === contentLines + 2 && t.map[1] <= lines.length` 且闭栏行 `lines[t.map[1] - 1]` 匹配 `/^[ \t>]*```[ \t]*$/`（准确排除 EOF 未闭合及外层引用块/列表提前退栈截断的未闭合围栏）。
-3. **相邻配对规则**：按序扫描 `tokens`，当相邻 `tokens[i]` 与 `tokens[i + 1]` 满足：`isStrictBilingualFence(en) && isStrictBilingualFence(zh)`、`fenceLang(en) === 'en' && fenceLang(zh) === 'zh'`、`en.level === zh.level`、`isClosedFence(en, lines) && isClosedFence(zh, lines)`，且区间 `[en.map[1], zh.map[0])` 每一原始行均匹配容器空白行 `/^[ \t>]*$/`（接受 `""`、`>`、`>  >`、`    >  >`；拒绝 `U+00A0`、正文、链接引用定义 `[ref]: /url` 与脚注定义 `[^a]: ...`）时，构成一对 `{ enIdx: i, zhIdx: i + 1, en, zh }` 并消费 `zh`（`i += 2`）。
+1. **双语外层严格原始行判定（完整保留现有 `report-format-check.js` 开栏、闭栏与空行口径）**：
+   - 定义三条与现有 [src/lib/report-format-check.js](../../src/lib/report-format-check.js) 对齐的原始行正则：
+     - `RAW_BILINGUAL_OPEN = /^ {0,3}```[ \t]*(en|zh)[ \t]*$/i`
+     - `RAW_BILINGUAL_CLOSE = /^ {0,3}```[ \t]*$/`
+     - `RAW_BLANK_LINE = /^[ \t]*$/`
+   - `isStrictBilingualFence(t, lines)` 要求 `t?.type === 'fence' && Boolean(t.map) && t.markup === '```'` 且原始开栏行 `lines[t.map[0]]` 匹配 `RAW_BILINGUAL_OPEN`（仅允许 `0–3` 个前导 ASCII 空格 + 精确 3 反引号 + 单一语言词 `en`/`zh`：自动排除引用块 `> \`\`\`en `、列表首行标记 `- \`\`\`en `、`>= 4` 空格缩进列表项 `    \`\`\`en `、4+ 反引号 ```` ````en ````、波浪号 `~~~en` 及 ` ```en title `；保留既有 2 空格列表缩进 `- 项\n\n  \`\`\`en`）；语言取 `fenceLang(t) = t.info.trim().toLowerCase()`。
+2. **通用 CommonMark 闭合判定 `isClosedFence(t, lines)` 与双语外层闭合 `isStrictBilingualClosed(t, lines)` 分离**：
+   - **通用 `isClosedFence(t, lines)`**（用于 Stage 1 英文块内嵌围栏、`verifyBatch` 替换切片内嵌围栏，以及作为外层闭合前提）：要求 `t?.type === 'fence' && Boolean(t.map) && typeof t.markup === 'string' && t.markup.length >= 3 && (t.markup[0] === '`' || t.markup[0] === '~')`，设 `contentLines = t.content === '' ? 0 : t.content.split('\n').length - 1`，满足 `(t.map[1] - t.map[0]) === contentLines + 2 && t.map[1] <= lines.length`，且闭栏行 `lines[t.map[1] - 1]` 匹配同字符闭合围栏 `new RegExp('^[ \\t>]*' + ch + '{' + t.markup.length + ',}[ \\t]*$')`（同时支持反引号与 `~~~mermaid` 等任意 `>= 3` 长度 CommonMark 合法围栏，准确排除 EOF 未闭合及外层容器退栈截断的未闭合围栏）。
+   - **双语外层 `isStrictBilingualClosed(t, lines)`**：要求 `isStrictBilingualFence(t, lines) && isClosedFence(t, lines) && RAW_BILINGUAL_CLOSE.test(lines[t.map[1] - 1])`（排除 EOF 未闭合、带 `>` 闭栏、`>= 4` 空格缩进闭栏及 4+ 反引号闭栏）。
+3. **相邻配对规则**：按序扫描 `tokens`，当相邻 `tokens[i]`（`en`）与 `tokens[i + 1]`（`zh`）满足：`isStrictBilingualClosed(en, lines) && isStrictBilingualClosed(zh, lines)`、`fenceLang(en) === 'en' && fenceLang(zh) === 'zh'`、`en.level === zh.level`，且区间 `[en.map[1], zh.map[0])` 每一原始行均匹配纯 ASCII 空白行 `RAW_BLANK_LINE`（`/^[ \t]*$/`，拒绝 `>`、`>  >`、`U+00A0`、正文、链接引用定义 `[ref]: /url` 与脚注定义 `[^a]: ...`）时，构成一对 `{ enIdx: i, zhIdx: i + 1, en, zh }` 并消费 `zh`（`i += 2`）。
 
-> 边界说明：发布回执（`report-format-check.js`）、篇幅计数（`report-length.js`）与再审议预处理（`preprocessBilingualForReview`）三处统一采用与现有 `report-format-check.js` 对齐的精确 3 反引号单语言词配对口径，并借助 `markdown-it` token 过滤位于普通代码块、Type-7 HTML 块等非双语上下文中的误识别；既有页面渲染器 `src/lib/markdown.js` 保持不改（其 `md.renderer.rules.fence` 仅检查相邻 `fence` token 首词语言，对 `~~~en`/`~~~zh`、` ````en ````、` ```en title ` 及未闭合围栏存在已知差异）。
+> 边界说明：发布回执（`report-format-check.js`）、篇幅计数（`report-length.js`）与再审议预处理（`preprocessBilingualForReview`）三处统一保留现有 `report-format-check.js` 的精确 3 反引号单语言词原始行开闭栏与纯空行口径，并用 `markdown-it` token 过滤位于外层普通代码块、Type-7 HTML 块等非双语上下文中的误识别；因此引用块内配对（`> \`\`\`en ... > \`\`\`zh`）、列表首行标记开栏（`- \`\`\`en`）及 `>= 4` 空格缩进列表内配对同样不计入配对，既有页面渲染器 `src/lib/markdown.js` 保持不改（其 `md.renderer.rules.fence` 仅检查相邻 `fence` token 首词语言，对 `~~~en`/`~~~zh`、` ````en ````、` ```en title `、引用块/`>= 4` 空格缩进列表及未闭合围栏存在已知差异）。
 
 ### 4.2 发布格式检查（`src/lib/report-format-check.js`）
 
@@ -127,7 +133,7 @@ export function splitFrontMatterRaw(source) {
 
 1. 使用 `try/catch` 包裹整段解析与统计逻辑：一旦 `markdown-it` 解析或内部处理抛出任何异常，记录告警日志并 Fail-Safe 返回保守零统计 `{ en_fences: 0, zh_fences: 0, pairs: 0, unpaired: 0, strictly_alternating: false }`，保证非阻断发布回执（含已创建草稿后的 `format_check`）绝不演变为 500；
 2. 正常路径下调用 `splitFrontMatterRaw(text).body` 剥离合法 Front Matter（非法头部不抛异常）；
-3. 对规范化后的正文运行 `findBilingualPairs`，统计全部合法 3 反引号单语言词 `en` 围栏总数 `en_fences` 与 `zh` 围栏总数 `zh_fences`（未闭合围栏计入总数与 `unpaired`，不进入 `pairs`）；
+3. 对规范化后的正文运行 `findBilingualPairs`，按 `isStrictBilingualFence(t, lines)` 统计全部合法 3 反引号单语言词 `en` 围栏总数 `en_fences` 与 `zh` 围栏总数 `zh_fences`（未严格闭合的双语开栏仍计入 `en_fences`/`zh_fences` 与 `unpaired`，不进入 `pairs`；引用块 `> \`\`\`en `、`>= 4` 空格缩进列表及 `- \`\`\`en ` 不满足 `RAW_BILINGUAL_OPEN`，均不计入）；
 4. `pairs = result.pairs.length`，`unpaired = en_fences + zh_fences - pairs * 2`，`strictly_alternating = pairs > 0 && pairs * 2 === en_fences + zh_fences`。
 
 ### 4.3 篇幅计数改造（`src/lib/report-length.js`）
@@ -173,17 +179,17 @@ export function splitFrontMatterRaw(source) {
    对每对的 `en.content` 单独执行一次轻量 `md.parse(enPadded, enEnv)`（只解析围栏自身内容，不重解析外部正文），满足下列任一情况即直接剔除（保守保留）：
    - `en.content.trim() === ''`（空英文内容）；
    - `enEnv.references` 非空或 `enEnv.footnotes?.refs` 非空（防止英文内 `[ref]: /english` 或 `[^a]: ...` 泄漏或覆盖围栏外同名引用/脚注定义）；
-   - `en` 内部出现未闭合 `fence`（`!isClosedFence`）或延伸至末尾的未闭合 CommonMark Type 1–5 `html_block`（`<pre|script|style|textarea>`、`<!--`、`<?`、`<!A`、`<![CDATA[`）。
+   - `en` 内部出现未闭合 `fence`（使用**通用 CommonMark 闭合判定** `!isClosedFence(t, enLines)`，支持反引号与 `~~~mermaid` 等波浪号围栏，不套用外层 3 反引号严格限制）或延伸至末尾的未闭合 CommonMark Type 1–5 `html_block`（`<pre|script|style|textarea>`、`<!--`、`<?`、`<!A`、`<![CDATA[`）。
    对通过初筛的配对，提取其独立 `enTokens` 中全部 `inline.children` 的有序参考绑定签名序列 `localBindings`（同时涵盖三类受 `env.references`/`env.footnotes` 影响的 token：**`link_open`（`href`/`title`）、`image`（`src`/`title`/`content`/alt）与 `footnote_ref`（内部/外部目标标识）**；未配对定义的 `[Evidence][ref]` 或 `![Evidence][ref]` 在独立解析时均不产生外链/外图绑定）。若 `candidates` 为空，直接返回原 `rawSource`（`detected: true, stripped: false`）。
-4. **容器前缀与候选构建（`buildReplacementLines` / `extractContainerPrefix`）**：
-   - 取 `en` 开栏行首个 `` ` `` 前的前缀 `raw`；若匹配列表项标记 `/^(.*?)([-+*]|\d{1,9}[.)])([ \t]+)$/`，首行保留 `raw`、续行缩进等长空格且 `hasListMarker = true`；否则 `firstLinePrefix = contPrefix = raw`、`hasListMarker = false`。续行空行输出 `contPrefix.trimEnd()`。
-   - 在 `padMode === 'auto'` 时，若 `!hasListMarker && enStart > 0 && !isContainerBlankLine(prevLine)` 则前置容器空行 `contPrefix.trimEnd()`，若 `zhEnd < bodyLines.length && !isContainerBlankLine(nextLine)` 则后置容器空行；在 `padMode === 'none'` 时不额外插入前后空行。
+4. **缩进前缀与候选构建（`buildReplacementLines`）**：
+   - 因配对的 `en` 开栏行严格匹配 `RAW_BILINGUAL_OPEN`（`/^ {0,3}```[ \t]*en[ \t]*$/i`），其首个 `` ` `` 前的前缀 `indent = openLine.slice(0, openLine.indexOf('`'))` 仅可能为 `0–3` 个 ASCII 空格（不含 `>` 或 `- ` 等列表标记）：非空展开行前置 `indent`，空行输出 `''`；
+   - 在 `padMode === 'auto'` 时，若 `enStart > 0 && !RAW_BLANK_LINE.test(prevLine)` 则前置空行 `''`，若 `zhEnd < bodyLines.length && !RAW_BLANK_LINE.test(nextLine)` 则后置空行 `''`；在 `padMode === 'none'` 时不额外插入前后空行。
 5. **统一预算前置解析器与批次 5 重安全校验（`tryFullParse` + `verifyBatch`）**：
    - **前置预算守卫 `tryFullParse(str, md, budget)`**：所有全文重解析入口（Stage 2 首次批量校验、Stage 3 二分拆解、EOF 哨兵校验以及 Stage 3 最终联合校验）在调用 `md.parse(str, env)` **之前**，均必须先检查 `budget.parses >= 1 && budget.chars >= str.length`；若任一不满足则**立即中止且不执行解析**（返回 `{ ok: false, budgetExceeded: true }`），满足后才扣减 `budget.parses -= 1; budget.chars -= str.length` 并解析 `str`。
    - **`verifyBatch` 5 重校验**：通过 `tryFullParse(candStr, md, budget)` 解析拼接后的候选全文并核对：
      1. **引用与脚注环境不变（`envRefsEqual(origEnv, candEnv)`）**：`candEnv.references` 的全部 key、`href`、`title` 与 `origEnv.references` 完全一致，`candEnv.footnotes?.refs` 的 key 集合与 `origEnv.footnotes?.refs` 完全一致；
      2. **未改动区间结构不变**：步进核对每个未改动段的 `(type, tag, level)` 一致、替换前紧邻已结束 token 不延伸进替换内容首行、替换后继 token 的 `map[0]` 精确偏移 `delta`；
-     3. **替换区内闭合与容器一致**：每个替换区间的 token 切片非空、首 token `level === en.level`、全区 `level >= en.level` 且 `map[1] <= candEnd`、无未闭合 `fence` 与 Type 1–5 `html_block`；
+     3. **替换区内闭合与容器一致**：每个替换区间的 token 切片非空、首 token `level === en.level`、全区 `level >= en.level` 且 `map[1] <= candEnd`、无未闭合 `fence`（使用通用 `isClosedFence`，兼容内嵌 `~~~mermaid` 等波浪号围栏）与 Type 1–5 `html_block`；
      4. **替换区链接、图片与脚注实际绑定不变**：提取候选全文各替换切片 `inside` 内全部 `inline.children` 的 `link_open`（`href`/`title`）、`image`（`src`/`title`/`content`）与 `footnote_ref` 绑定序列，要求与 Stage 1 记录的 `localBindings` 完全一致；若 `en` 原先未绑定的 `[Evidence][ref]`、`![Evidence][ref]` 或 `[^note]` 展开后新绑定到了围栏外分析段落中的定义，立即判校验失败并保守保留该对；
      5. **EOF 哨兵校验**：若最后一个被替换配对的 `zhEnd === bodyLines.length`，通过同一个 `tryFullParse(sentinelStr, md, budget)`（同样在解析前核对并扣减预算）解析文末附加 `\n\nSENTINEL_PARAGRAPH\n` 的候选全文，验证末尾段落仍为 `level === 0` 且内容为 `SENTINEL_PARAGRAPH`（若哨兵步预算不足同样按 `budgetExceeded` 处理）。
 6. **Stage 2 & Stage 3：快速通过 + 有界二分回退**：
@@ -238,12 +244,12 @@ export function splitFrontMatterRaw(source) {
 | 测试文件 | 核心验收用例 | 预期结果 |
 |---|---|---|
 | `test/bilingual-fences.test.js` | 合法多行 YAML 标量头部（内含 ` ```en `/` ```zh `）、UTF-8 BOM、混合 `\r\n`/`\n`、非法 YAML/JSON 及不支持语言（`---js`） | `splitFrontMatterRaw` 与 `preprocessBilingualForReview` 全部正确切分并零异常放行，未触及行及换行逐字节保留 |
-| `test/bilingual-fences.test.js` | 标准配对、相邻无空行、嵌套引用 `>  >` 空行、列表首行 `- \`\`\`en `、文末 `- Fact` 结尾 | 准确配对并安全展开 `en`、剥离 `zh`，引用/列表容器前缀保持连续不断开 |
+| `test/bilingual-fences.test.js` | 标准配对、相邻无空行、`0–3` 空格缩进列表内配对（如 `- 项\n\n  \`\`\`en`）、文末 `- Fact` 结尾，以及标准 3 反引号 `en`/`zh` 配对内嵌闭合 `~~~mermaid ... ~~~` 图表 | 准确配对并安全展开 `en`、剥离 `zh`，2 空格列表缩进保持连续；英文侧 `~~~mermaid ... ~~~` 原样保留且对应 `zh` 译文被剥离 |
 | `test/bilingual-fences.test.js` | **引用式链接/图片与脚注双向防护**：1) `en` 内含 `[ref]: /english` 劫持外部；2) `en` 内仅写 `[Evidence][ref]` 或引用式图片 `![Evidence][ref]`（内部无定义）反绑围栏外 `[ref]: https://example.com/...`；3) `en` 内独立脚注定义/引用与外部互动 | Stage 1、`envRefsEqual` 与切片 `localBindings`（含 `link_open`、`image`、`footnote_ref`）拦截并保守保留（`stripped: false`），外部引用/图片语义不漂移 |
-| `test/bilingual-fences.test.js` | 4 行引用定义 + `<custom>` Type-7 HTML 块、4 反引号 ```` ````en ````/```` ````zh ````、` ```en title `/` ```zh title `、波浪号 `~~~`、外层 4 反引号代码块、`U+00A0`/引用定义/脚注定义隔断、未闭合围栏 | `findBilingualPairs` 全部判 `pairs: 0`（或仅计未闭合 `unpaired`），原文逐字节保留 |
+| `test/bilingual-fences.test.js` | 4 行引用定义 + `<custom>` Type-7 HTML 块、引用块内配对（`> \`\`\`en ... > \`\`\`zh`）、`>= 4` 空格缩进列表配对（如 `10. 项\n\n    \`\`\`en ...`）、列表首行带标记开栏（`- \`\`\`en`/`- \`\`\`zh`）、4 反引号闭栏（`\`\`\`en ... \`\`\`\``）、4 反引号开栏 ```` ````en ````/```` ````zh ````、` ```en title `/` ```zh title `、波浪号 `~~~en`/`~~~zh`、外层 4 反引号代码块、`U+00A0`/引用定义/脚注定义隔断、未闭合围栏 | 全部判 `pairs: 0`（其中引用块、`>= 4` 空格缩进列表及双侧 `- \`\`\`en`/`- \`\`\`zh` 的 `en_fences`/`zh_fences` 均为 `0`，单侧合法开栏但未严格闭合的仅计入 `unpaired`），`preprocessBilingualForReview` 对原文逐字节保留（`stripped: false`） |
 | `test/bilingual-fences.test.js` | **入口超限前置早退、完整联合复验与异常 Fail-Safe**：1) `> 4 MiB` 双语报告（含大附录或大 `zh` 译文，注入计数 `md`）；2) 相邻有序列表对 `1. Alpha` / `7. Beta`；3) 10,000–20,000 对短标准对；4) 5,000 对冲突对；5) 注入抛错解析器 | 超限输入 `initialParses === 0` / `localParses === 0` / `candidateParses === 0` 且原样回退（`detected: false, stripped: false`）；相邻列表被联合完整 `verifyBatch` 拦截并仅采用单个已验证安全子集；抛错解析器安全返回且不抛出 |
-| `test/report-length.test.js` | 纯中文、标准双语（只计 `zh`）、双语+围栏外中文、隔断失效、波浪号/4 反引号/`en title` 不计字、排除章节内双语、合法多行 YAML + 非法 Front Matter、4 行引用定义 + `<custom>` Type-7 HTML 块 | 口径与 `findBilingualPairs` 一致；Type-7 HTML 块 `pairs: 0`，继续沿用 `report-length.js` 既有 `html_block` + `sanitizeHtml` 可见文本计字 |
-| `test/report-publish-guards.test.js` | 既有全量测试 + 非法 YAML/JSON/`---js` + 抛出异常解析器 Fail-Safe + 未闭合/波浪号/4 反引号/` ```en title `（固定与 `markdown.js` 渲染器差异）/4 行引用定义 + Type-7 块 | 既有契约全通，严格口径及已知差异由测试固定；解析异常返回保守零统计不产生 500 |
+| `test/report-length.test.js` | 纯中文、标准双语（只计 `zh`）、标准 3 反引号 `en`/`zh` 配对内嵌 `~~~mermaid ... ~~~`、双语+围栏外中文、隔断失效、引用块内配对/`>= 4` 空格缩进列表配对/波浪号/4 反引号/`en title` 不计字、排除章节内双语、合法多行 YAML + 非法 Front Matter、4 行引用定义 + `<custom>` Type-7 HTML 块 | 口径与 `findBilingualPairs` 一致；`zh` 侧 `~~~mermaid` 计 `0` 字，仅计 `zh` 常规正文；引用块与 `>= 4` 空格列表均 `pairs: 0` 且不误计 `zh` 字数；Type-7 HTML 块 `pairs: 0`，继续沿用 `report-length.js` 既有 `html_block` + `sanitizeHtml` 可见文本计字 |
+| `test/report-publish-guards.test.js` | 既有全量测试（含 2 空格列表缩进 `- 项\n\n  \`\`\`en` 维持 `pairs: 1`）+ 引用块 `> \`\`\`en ... > \`\`\`zh` / `>= 4` 空格缩进列表 `10. 项\n\n    \`\`\`en ...` / 列表首行 `- \`\`\`en` 回归（`pairs: 0`）+ 非法 YAML/JSON/`---js` + 抛出异常解析器 Fail-Safe + 未闭合/波浪号/4 反引号/` ```en title `（固定与 `markdown.js` 渲染器差异）+ 外层代码块/4 行引用定义 + Type-7 块 | 既有契约全通，保留既有开闭栏及空行口径（仅通过 `markdown-it` 排除代码块/HTML 误识别），严格口径及已知差异由测试固定；解析异常返回保守零统计不产生 500 |
 | `test/report-review.test.js` | 双语原稿提交后 `claim` 返回 `topic.review.bilingual`，`GET /internal/worker/topics/:id` 与 `source_snapshot` 不含 `bilingual`；非法 Front Matter 与注入异常在 `claim` 不抛错 | `claim` 含只读 `bilingual` 且不异常中断；`GET /internal/worker/topics/:id` 通过既有 `assert.deepEqual(..., snapshot)` |
 | `discuss/test_worker.py` | 保留/扩展 `test_report_review_missing_snapshot_fails_closed`；覆盖 `resolve_bilingual_review` 降级、部分剥离/全量剥离/全量保守保留三态 `build_prompt`（均验证要求将英文事实核验与纯中文终稿约束写入 Council Task）与 `review_materials` 原稿兜底 | `ensure_workdir` 对损坏快照严格 fail-closed；三态 `build_prompt` 均把英文核验约束透传至 Council Task；`original.md` 来自完整原稿 |
 
