@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.49.1 · 更新日期 2026-12-02 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-02；上行为项目版本日期。
+> 版本 v1.49.3 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-03；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -15,7 +15,7 @@
 | 方案 | 默认 Antigravity 起草方案并开 Design PR，由 Codex 与 OpenCode 双审。最多自动修订 2 次 | 核对双审结果，人工合并 Design PR |
 | 开发 | 默认 OpenCode Go 依据已合并方案或轻量 Issue 写代码与测试并开 Code PR，由 Codex 与 Antigravity 双审。最多自动修订 2 次 | 标准通道默认在方案合并后接力，未派发时可手动启动，超限时介入 |
 | 验收 | GitHub-hosted CI 跑单测、敏感扫描、合并前自检、方案文档专项检查、跨仓兼容测试 | 在合并框确认当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为绿色后人工合并 |
-| 上线 | 现有 ARM64 部署 + 独立 `/healthz` / 执行器健康核验 + 合并提交包含性核对 + 精准关单 | 确认无在途议题、开启维护、核对备份，手动触发部署 |
+| 上线与关单 | 需部署的变更经现有 ARM64 部署、独立健康核验与提交包含性核对后关单。免部署变更可经合并接力直接关单 | 手动部署前确认无在途议题、开启维护并备份 |
 
 模型和思考档位由 Runner 提供。ora2 的 OpenCode Go 配置为 `opencode-go/deepseek-v4.1-flash#high`。默认 Builder 适用于新 PR，既有 PR 续做时沿用纳管标记中的 Builder。配置方法见 [Runner 安装与操作手册](tri-agent-runner-install.md)。
 
@@ -44,7 +44,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=draft_design -f issue_num
 gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://reports.example.com
 ```
 
-方案 PR 与代码 PR 正文一律使用 `Relates to #N` 普通引用，**禁止** `Closes` / `Fixes`，避免合入 `main` 时提前关单。
+方案 PR 与代码 PR 正文一律使用 `Relates to #N` 普通引用，**禁止** `Closes` / `Fixes`，关单由免部署接力或部署验收负责。
 
 ### 1.1 轻量通道适用范围
 
@@ -62,7 +62,17 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 |---|---|---|
 | `issue_to_design` | 开启 | Issue 创建或添加 `tri-agent:start` 时，当前仍打开且有该标签，作者在 `allowed_authors`，且没有已合并方案或打开的设计、代码 PR。首次合格运行读取实时标签：仅 `tri-agent:start` 派发 `draft_design`；同时有 `tri-agent:lite` 且 `require_design_paths` 字面契约有效时派发 `implement_code` + `skip_design=true`；仅 `tri-agent:lite` 不启动；正文提示不生效。`trigger_label` 必须精确等于 `tri-agent:start`。 |
 | `design_merge_to_code` | 开启 | 本仓纳管 Design PR 合并到 `main`，合并者在 `allowed_mergers`，原 head 的 `ci` 和 `tri-agent-gate` 均绿，已存在方案，且没有打开的标准或轻量 Code PR。 |
-| `code_merge_to_deploy` | 关闭 | 本仓纳管 Code PR 合并到 `main`，合并者在 `allowed_mergers`，原 head 双绿，关联 Issue 仍打开。命中 `skip_if_paths` 或轻量通道核心红线时只在 Issue 提示人工部署。路径为仓库相对 glob，支持 `dir/**`，改名同时检查新旧路径。 |
+| `code_merge_to_deploy` | 关闭 | 启用后，本仓纳管 Code PR 合并到 `main`、合并者在 `allowed_mergers`、原 head 双绿、关联 Issue 仍打开时，按下表决定部署与关单。 |
+
+| 分类 | 动作 |
+|---|---|
+| `manual` | 命中 `require_design_paths` 且不属于免部署清单，或免部署 Issue 带 `tri-agent:require-deploy`。仅留言提示人工部署，保持 Issue 打开。 |
+| `no-deploy` | 全部改动属于 `no_deploy_paths`，或仅变更受支持包清单的自身版本字段。没有其他打开的关联设计或代码 PR 时，先记一次核验评论，再关单。关单失败可重跑原接力，已有评论只用于避免重复写入，仍会重新核验。 |
+| `deploy` | 包含其他运行时或未知路径，或者包清单内容无法核验。派发正常部署，健康与提交包含性核验通过后关单。 |
+
+改名需分别核对新旧路径，文件和 PR 都按 `manual` > `deploy` > `no-deploy` 取最高优先级。`no_deploy_paths` 仅接受精确文件和 `目录/**`，其匹配优先于 `require_design_paths`。生产使用的脚本保留在部署范围，例如 `scripts/check-claude-hook.py`。版本特判只比较 `package.json` 和 `package-lock.json` 的项目自身版本字段，依赖或 scripts 变化仍需部署。分类配置异常或文件清单不完整时停止接力。完成过需部署改动的多 PR 议题，在实际部署前可加 `tri-agent:require-deploy` 保持打开。
+
+先合入实现并保持节点关闭，按三态在隔离仓库验收后，再通过独立配置 PR 启用。关闭时该节点既不派发部署，也不自动关单，手动入口沿用现有流程。仅版本号变化可以免部署，因此生产 `/api/v1/ping` 仍显示上次部署的版本，直到下一次部署。
 
 **标签规范**（在 GitHub Settings → Labels 手工创建，代码不自动建删）：
 
@@ -70,6 +80,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 |---|---|---|
 | `tri-agent:start` | `#0E8A16` | 唯一启动闸门；Issue 当前仍带该标签且作者在白名单才会派发。 |
 | `tri-agent:lite` | `#1D76DB` | 与 `tri-agent:start` 并存时，在首次合格运行读取实时标签时走轻量通道；单独使用不启动。 |
+| `tri-agent:require-deploy` | `#B60205` | 将原本免部署的合并改为等待人工部署，保持关联 Issue 打开。用于需要经真实部署验收的改动。 |
 
 **打标顺序与实时裁决**：通道只由首次合格运行（尚未写入 `<!-- tri-agent-auto:issue_to_design -->` 登记）调用 `getIssue` 时读到的实时标签决定；写入登记后补打或摘除标签不会改道、不会重派。要稳定走轻量，先加 `tri-agent:lite` 再加 `tri-agent:start`，或建单时同时附加；要稳定走标准方案，请勿在启动运行期间提前补打 `tri-agent:lite`。仅 `labeled(tri-agent:lite)` 会在工作流 `if` 预筛跳过，不进入并发队列，不会挤掉排队中的 `tri-agent:start` 启动事件。
 
@@ -222,7 +233,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 
 ## 7. 部署、健康核验与精准关单
 
-`deploy.yml` 保留单一手动入口，并新增：
+运行时变更由 `deploy.yml` 完成部署与健康核验。免部署的合并接力见 [§1.2](#12-配置阶段自动接力)。`deploy.yml` 的部署验收约定如下。
 
 - 仅允许从 `main` 部署；
 - 输入 `issue_numbers`（逗号分隔）与可选 `site_url`；
