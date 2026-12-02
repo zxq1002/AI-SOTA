@@ -12,6 +12,7 @@ import { trustedSiteOrigin } from '../lib/site-url.js';
 import { TOPIC_ITEM_ID_MAX } from '../lib/briefing-items.js';
 import { reviewInputValid } from '../lib/version-state.js';
 import { countReportBodyWords } from '../lib/report-length.js';
+import { preprocessBilingualForReview } from '../lib/bilingual-fences.js';
 
 const NEW_COOKIE = 'rs_tnew';
 const NEW_TTL = 30 * 60;
@@ -736,8 +737,18 @@ export function createTopicRoutes(d) {
             ? mail.resumedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) })
             : mail.startedMail({ topic: res.topic, detailUrl: detailUrl(res.topic) }));
         }
+        const claimed = brief(res.topic);
+        if (claimed.kind === 'report_review' && claimed.review && typeof claimed.review.markdown === 'string') {
+          let bilingual;
+          try {
+            bilingual = preprocessBilingualForReview(claimed.review.markdown);
+          } catch {
+            bilingual = { markdown: claimed.review.markdown, detected: false, stripped: false, pairs: 0, strippedPairs: 0, preservedPairs: 0 };
+          }
+          claimed.review = { ...claimed.review, bilingual };
+        }
         return {
-          topic: { ...brief(res.topic), modelConfig: res.modelConfig || null, resumeGuidance: topics.resumeGuidance(res.topic) },
+          topic: { ...claimed, modelConfig: res.modelConfig || null, resumeGuidance: topics.resumeGuidance(res.topic) },
           fresh: res.fresh,
           resumed: !!res.resumed,
           validation: !!res.validation,

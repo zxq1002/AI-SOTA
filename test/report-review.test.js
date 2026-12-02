@@ -42,6 +42,7 @@ async function setup(t, extra = {}) {
     const done = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker,
       payload: { markdown, title: '原报告', summary: '新版摘要', generation: c.maintenanceGeneration, leaseToken: c.leaseToken } });
     assert.equal(done.statusCode, 200);
+    return c;
   };
   return { app, db, sent, cookies, csrf, post, seed, submit, finish, denied };
 }
@@ -108,6 +109,124 @@ test('后台报告再审议：完整快照、通过后更新原报告、保留�
   const second = await s.submit(current);
   assert.equal(second.statusCode, 303);
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM topics').n, 2, '再次审议使用新任务，保留上次记录');
+});
+
+test('再审议领取附带只读双语预处理结果，GET 与数据库快照保持完整原稿', async (t) => {
+  const s = await setup(t);
+  const raw = '# 双语报告\n\n> 版本：v2.3\n\n中文导语。\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文。\n```\n\n中文结尾。';
+  const draft = s.app.store.createDraft({ sourceName: '双语报告-v2.3.md', raw, actor: 'test', overrides: { target: 'new', category: 'external' } });
+  const r = s.app.store.commitDraft(draft.id, { publish: true }, 'test').report;
+  await s.submit(r, '重点核对英文原文');
+  const topic = s.db.get("SELECT * FROM topics WHERE kind = 'report_review'");
+  const snapshot = JSON.parse(topic.source_snapshot);
+  const claim = (await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  assert.equal(claim.topic.id, topic.id);
+  const bilingual = claim.topic.review.bilingual;
+  assert.equal(bilingual.detected, true);
+  assert.equal(bilingual.stripped, true);
+  assert.match(bilingual.markdown, /中文导语。/);
+  assert.match(bilingual.markdown, /English body\./);
+  assert.doesNotMatch(bilingual.markdown, /中文正文。/);
+  assert.match(bilingual.markdown, /中文结尾。/);
+  const info = await s.app.inject({ url: `/internal/worker/topics/${topic.id}`, headers: worker });
+  assert.deepEqual(info.json().topic.review, snapshot);
+  assert.equal(s.app.topics.get(topic.id).source_snapshot, topic.source_snapshot);
+});
+
+test('再审议完成取消重排后重领沿用同一双语预处理输入', async (t) => {
+  const s = await setup(t);
+  const raw = '# 双语报告\n\n> 版本：v2.3\n\n中文导语。\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文。\n```\n\n中文结尾。';
+  const draft = s.app.store.createDraft({ sourceName: '双语重排-v2.3.md', raw, actor: 'test', overrides: { target: 'new', category: 'external' } });
+  const r = s.app.store.commitDraft(draft.id, { publish: true }, 'test').report;
+  await s.submit(r, '重点核对英文原文');
+  const old = s.db.get("SELECT * FROM topics WHERE kind = 'report_review'");
+  const first = (await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  assert.equal(first.topic.id, old.id);
+  const firstBilingual = first.topic.review.bilingual;
+  assert.equal(firstBilingual.detected, true);
+  assert.equal(firstBilingual.stripped, true);
+  const done = await s.app.inject({ method: 'POST', url: `/internal/worker/topics/${old.id}/complete`, headers: worker,
+    payload: { markdown: '# 双语报告\n\n> 版本：v2.4\n\n经审议修订的纯中文正文。', title: '双语报告', summary: '新版摘要',
+      generation: first.maintenanceGeneration, leaseToken: first.leaseToken } });
+  assert.equal(done.statusCode, 200);
+  // 已完成但尚未写回原报告：取消后重新排队，状态目录固定输入必须继续沿用。
+  assert.equal((await s.post(`/admin/topics/${old.id}/cancel`)).statusCode, 303);
+  assert.equal(s.app.topics.get(old.id).status, 'cancelled');
+  assert.equal((await s.post(`/admin/topics/${old.id}/requeue`)).statusCode, 303);
+  assert.equal(s.app.topics.get(old.id).status, 'queued');
+  const second = (await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  assert.equal(second.topic.id, old.id);
+  assert.deepEqual(second.topic.review.bilingual, firstBilingual);
+  assert.equal(second.topic.review.markdown, first.topic.review.markdown);
+  assert.equal(second.topic.review.bilingual.markdown, firstBilingual.markdown);
+  assert.equal(s.app.topics.get(old.id).source_snapshot, old.source_snapshot);
+});
+
+test('回滚新建再审议：已取消与先取消待写回两条路径均分配全新身份', async (t) => {
+  const s = await setup(t);
+  const seedReport = (title, version) => {
+    const raw = `# ${title}\n\n> 版本：${version}\n\n原报告导语。\n\n`
+      + '```en\nOriginal English evidence.\n```\n\n```zh\n原报告对应译文。\n```\n';
+    const draft = s.app.store.createDraft({ sourceName: `${title}-${version}.md`, raw, actor: 'test', overrides: { target: 'new', category: 'external' } });
+    return s.app.store.commitDraft(draft.id, { publish: true }, 'test').report;
+  };
+  const claim = async () => (await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+
+  const finishStripped = async (old) => {
+    assert.equal((await s.post(`/admin/topics/${old.id}/cancel`)).statusCode, 303);
+    const note = '上一轮任务的续做说明';
+    assert.equal((await s.post(`/admin/topics/${old.id}/requeue`, { resumeNote: note })).statusCode, 303);
+    const oldClaim = await s.finish(old.id);
+    assert.equal(oldClaim.topic.resumeGuidance.note, note);
+    assert.match(oldClaim.topic.review.markdown, /原报告对应译文。/);
+    const pinned = oldClaim.topic.review.bilingual;
+    assert.equal(pinned.detected, true);
+    assert.equal(pinned.stripped, true);
+    assert.match(pinned.markdown, /Original English evidence\./);
+    assert.doesNotMatch(pinned.markdown, /原报告对应译文。/);
+  };
+
+  // 路径一：回滚前已处于 cancelled 的旧剥离态议题，跳过重复取消直接新建。
+  const r1 = seedReport('回滚已取消报告', 'v2.3');
+  await s.submit(r1);
+  const old1 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  await finishStripped(old1);
+  assert.equal(s.app.topics.get(old1.id).status, 'completed');
+  assert.equal((await s.post(`/admin/topics/${old1.id}/cancel`)).statusCode, 303);
+  assert.equal(s.app.topics.get(old1.id).status, 'cancelled');
+  await s.denied(s.post(`/admin/topics/${old1.id}/cancel`), /不能执行该操作/);
+  const created1 = s.app.topics.createReportReview({ reportId: r1.id, versionId: r1.current_version_id, reportBodyMaxWords: 1000 }, 'test');
+  assert.notEqual(created1.id, old1.id);
+  assert.notEqual(created1.public_id, old1.public_id);
+  assert.equal(created1.source_snapshot, old1.source_snapshot);
+  const claim1 = await claim();
+  assert.equal(claim1.topic.id, created1.id);
+  assert.equal(claim1.topic.publicId, created1.public_id);
+  assert.equal(claim1.topic.resumeGuidance, null);
+  await s.post(`/admin/topics/${created1.id}/cancel`);
+
+  // 路径二：回滚中先取消尚未写回原报告的 completed 旧任务，再新建。
+  const r2 = seedReport('回滚待写回报告', 'v2.3');
+  await s.submit(r2);
+  const old2 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  await finishStripped(old2);
+  assert.equal(s.app.topics.get(old2.id).status, 'completed');
+  assert.equal(s.app.topics.get(old2.id).report_id, null);
+  await s.denied(s.submit(r2), /该报告已有审议/);
+  const pending = await s.post(`/admin/topics/${old2.id}/publish`);
+  assert.match(pending.headers.location, /^\/admin\/drafts\//);
+  const draftId = pending.headers.location.split('/').pop();
+  assert.equal((await s.post(`/admin/topics/${old2.id}/cancel`)).statusCode, 303);
+  assert.equal(s.app.store.getDraft(draftId), null);
+  assert.equal((await s.submit(r2)).statusCode, 303);
+  const created2 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
+  assert.notEqual(created2.id, old2.id);
+  assert.notEqual(created2.public_id, old2.public_id);
+  assert.equal(created2.source_snapshot, old2.source_snapshot);
+  const claim2 = await claim();
+  assert.equal(claim2.topic.id, created2.id);
+  assert.equal(claim2.topic.publicId, created2.public_id);
+  assert.equal(claim2.topic.resumeGuidance, null);
 });
 
 test('私密报告再审议：匿名不可提交，CSRF 必须有效，所有前台详情和邮件接口隐藏任务', async (t) => {

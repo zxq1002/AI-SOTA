@@ -435,6 +435,53 @@ class TopicRun(unittest.TestCase):
         return {"id": 20 + i, "publicId": f"rr{i}", "title": "再审议", "body": "要求", "kind": "report_review",
                 "review": {"title": "原报告", "seq": 1, "label": "v1.9", "docDate": None, "markdown": "# 原报告\n\n> 版本：v1.9\n\n正文\n"}}
 
+    def test_completed_bilingual_review_keeps_pinned_bytes_and_prompt_after_reclaim(self):
+        original = (
+            "# 原报告\n\n> 版本：v1.9\n\n中文导语。\n\n"
+            "```en\nEnglish evidence.\n```\n\n```zh\n对应译文。\n```\n"
+        )
+        stripped = "# 原报告\n\n> 版本：v1.9\n\n中文导语。\n\nEnglish evidence.\n"
+        preprocessed = {"markdown": stripped, "detected": True, "stripped": True}
+        downgraded = {"markdown": original, "detected": True, "stripped": False}
+        env = {"FAKE_REVIEW_MODE": "approve", "FAKE_FINAL_VERSION": "v1.10", "FAKE_BUMPS": '["minor"]'}
+        for i, fallback in enumerate((None, downgraded)):
+            with self.subTest(bilingual=fallback):
+                self.topic = self.review_topic(10 + i)
+                review = {**self.topic["review"], "markdown": original}
+                self.topic["review"] = {**review, "bilingual": preprocessed}
+
+                calls = self.run_topic(env)
+                self.assertEqual(self.failure(calls), [])
+                self.assertEqual(len(self.completed(calls)), 1)
+                [first_review] = self.private_reviews()
+                self.assertTrue(first_review["passed"])
+                wd = self.wd
+                report = wd / "input" / "report.md"
+                self.assertEqual(report.read_bytes(), stripped.encode("utf-8"))
+                self.assertEqual((wd / "sota/final-review/1/original.md").read_bytes(), original.encode("utf-8"))
+                first_prompt = worker.build_prompt(wd, "r1", self.topic)
+                for marker in ("已剥离", "纯中文", "Council Task"):
+                    self.assertIn(marker, first_prompt)
+                # 真实 run_topic 成功上报后已清理送审快照，讨论输入的固定记录仍保留。
+                self.assertEqual(worker.load_report_snapshot(self.topic, "r2"), (None, None))
+                pinned = worker.load_pinned_review_input(self.topic)
+                self.assertIsNotNone(pinned)
+                self.assertEqual(pinned["source"], "preprocessed")
+                self.assertTrue(pinned["stripped"])
+
+                payload = review if fallback is None else {**review, "bilingual": fallback}
+                self.topic = {**self.topic, "review": payload}
+                # 工作目录里的输入被换回原稿时，应从私有固定记录恢复原字节。
+                report.write_text(original, encoding="utf-8")
+                calls = self.run_topic(env)
+                self.assertEqual(self.failure(calls), [])
+                self.assertEqual(len(self.completed(calls)), 1)
+                self.assertEqual(self.wd, wd)
+                self.assertEqual(report.read_bytes(), stripped.encode("utf-8"))
+                self.assertEqual(worker.build_prompt(wd, "r1", self.topic), first_prompt)
+                self.assertEqual(worker.load_pinned_review_input(self.topic), pinned)
+                self.assertEqual(len(list((wd / "prompts").glob("r1-*.txt"))), 1, "重领不重跑已完成的首轮")
+
     def test_invalid_version_bump_types_return_final_once_without_interrupting(self):
         # 模型写出的 version_bump 为数组、对象、null 或错误字符串：按格式问题退回一次，改对后照常终审与上传
         for i, bad in enumerate(([], {}, None, "huge")):
