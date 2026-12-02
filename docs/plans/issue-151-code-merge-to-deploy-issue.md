@@ -48,11 +48,12 @@
   - 确定性判定顺序：生产部署护栏精确例外（`scripts/ci/check-deploy-maintenance.mjs`）优先归入 `manual`；其余路径 `no_deploy_paths` 优先于 `require_design_paths`；PR 级聚合先全量校验文件清单（含 `status === 'renamed'` 必备有效 `previous_filename`）并全量扫描所有新旧路径命中 `manual`，严格保证 `manual > deploy > no-deploy`；
   - 新增 `tri-agent:require-deploy` 标签覆盖判定（将 `no-deploy` 提升为 `manual`）；
   - 新增 `no-deploy` 关单分支：确认 Issue 打开、以统一同仓关联规则（纳管标记 / 流水线分支 / 正文 `Relates to #<N>` 与 `Relates to: #<N>`，复用 `referencesIssue`，排除当前 PR）确认无其他打开的关联 PR 且无其他已合并但存在未确认部署义务的关联 Code PR、原 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为 `success`；写入一次性评论标记（评论回执仅用于评论去重；评论前复核 Issue 状态与标签，评论成功但关单失败后重投仅跳过重复评论），并在分页查询和评论步骤结束后、调用 `api.closeIssue` 前通过同一 `scanBlockingPrs`（`state=all`）复查打开与已合并未确认部署的关联 PR，再最后实时读取 Issue 状态与 `tri-agent:require-deploy` 覆盖标签（发现新出现/新合并的阻塞 PR 时延期留言；发现覆盖标签时转写人工部署提示；均保持打开）；
-  - 新增共享分类模块 `scripts/ci/tri-agent-delivery.mjs`（名称可等价）：导出 `classifyPath`、`classifyFile`、`isVersionOnlyChange`、`isValidNoDeployPaths`、`isRelatedIssuePr`，供 `tri-agent-auto.mjs` 与 `verify-deploy-issues.mjs` 共用，避免两套判定漂移；
+  - 新增共享分类模块 `scripts/ci/tri-agent-delivery.mjs`（名称可等价）：导出 `classifyPath`、`classifyFile`、`isVersionOnlyChange`、`isValidNoDeployPaths`、`isRelatedIssuePr`（含 `requireSameHeadRepo` 选项），供 `tri-agent-auto.mjs` 与 `verify-deploy-issues.mjs` 共用，避免两套判定漂移；
   - `scripts/ci/verify-deploy-issues.mjs`：
     - `resolveLinkedIssue` 先**完整收集**关联 Code PR：时间线全部页的 cross-referenced PR + 仓库 `state=closed&base=main` 全部页中 `merged_at` 非空、按纳管标记/流水线分支/`referencesIssue` 关联的 PR，按编号去重；任一页读取失败、分页不完整或无法确认候选范围时保持打开，不再在时间线命中或某一页满足时提前返回；
-    - 在完整候选集上判定包含性：已包含于 `deployedSha` 的 PR 通过；未包含的 PR 用共享分类器判定，只有可证明 `no-deploy` 才豁免，`deploy`/`manual` 或分类失败均阻塞并列出；
-    - 自动部署（`auto_merge_sha` 非空）关单前实时读取标签，含 `tri-agent:require-deploy` 时不关单；手动部署带标签时要求全部关联 PR 已包含（不允许 no-deploy 豁免）；无标签时自动/手动均允许 no-deploy 豁免；
+    - 部署候选按 `base.repo.full_name === repo` 且 `base.ref === 'main'` 限定，不要求 head 同仓，保留从 fork 合并到本仓 main 的 Code PR；分发器的打开 PR 扫描仍要求 head 同仓（安全边界）；
+    - 在完整候选集上判定包含性：至少一个关联 Code PR 已包含于 `deployedSha`；对其余未包含的 PR 用共享分类器判定，只有可证明 `no-deploy` 才豁免，`deploy`/`manual` 或分类失败均阻塞并列出；
+    - 自动和手动模式都在 `closeIssue` 前实时读取标签：自动模式含 `tri-agent:require-deploy` 时不关单；手动模式含标签且本次使用过 `no-deploy` 豁免时不关单，全部关联 PR 已包含时可关单；标签读取失败/结构非法时两种模式均不关单；
   - `.github/workflows/deploy.yml` 仅向 `verify-issues` Job 透传 `auto_merge_sha` 以区分手动/自动模式；部署 Job、检出 SHA 与健康核验流程不变；
   - 改造 `verifyDeployRange`，改为仅阻断 `classifyPath === 'manual'` 的路径（保留对 `scripts/ci/check-deploy-maintenance.mjs` 等人工部署路径的拦截）。
 - **回归测试**（`test/tri-agent-auto.test.js`、`test/verify-deploy-issues.test.js`）：
@@ -237,16 +238,19 @@ pull_request_target(closed, merged=true, base=main)
 
 因此：
 
-1. **完整候选收集**：`resolveLinkedIssue` 先收集时间线全部页的 cross-referenced PR 与仓库 `state=closed&base=main` 全部页中 `merged_at` 非空、按纳管标记/流水线分支/`referencesIssue` 关联的 PR，按编号去重；任一页读取失败、分页结果不完整或无法确认候选范围时，直接返回 `close: false` 并留言，不再提前返回。
+1. **完整候选收集**：`resolveLinkedIssue` 先收集时间线全部页的 cross-referenced PR 与仓库 `state=closed&base=main` 全部页中 `merged_at` 非空、按纳管标记/流水线分支/`referencesIssue` 关联的 PR，按编号去重；候选按 `base.repo.full_name === repo` 且 `base.ref === 'main'` 限定，**不要求 head 同仓**，以保留从 fork 合并到本仓 main 的 Code PR；分发器的打开 PR 扫描仍要求 head 同仓。任一页读取失败、分页结果不完整或无法确认候选范围时，直接返回 `close: false` 并留言，不再提前返回。
 2. **包含性与 no-deploy 豁免**：在完整候选集上：
+   - 前提：至少一个关联 Code PR 已包含于 `deployedSha`；若一个都没有，直接 `close: false`，不进入豁免；
    - 已包含于 `deployedSha` 的 Code PR 通过；
-   - 未包含的 Code PR 用共享分类器（`classifyFile`，含版本号特判）判定：仅当可证明为 `no-deploy` 时豁免；`deploy`/`manual` 或读取/校验/版本比较失败均阻塞并列出 PR。
+   - 对其余未包含的 Code PR 用共享分类器（`classifyFile`，含版本号特判）判定：仅当可证明为 `no-deploy` 时豁免；`deploy`/`manual` 或读取/校验/版本比较失败均阻塞并列出 PR。
 3. **模式与标签矩阵**：
 
 | 模式 | 无 `tri-agent:require-deploy` | 有 `tri-agent:require-deploy` |
 |---|---|---|
 | 自动部署（`auto_merge_sha` 非空） | 允许 `no-deploy` 豁免；其余未包含 PR 阻塞 | 不关单，留言等待人工部署 |
-| 手动部署（显式传 `issue_numbers`） | 允许 `no-deploy` 豁免 | 要求全部关联 Code PR 已包含（不允许豁免） |
+| 手动部署（显式传 `issue_numbers`） | 允许 `no-deploy` 豁免 | 本次使用过豁免 → 不关单并留言；全部关联 PR 已包含 → 可关单 |
+
+两种模式都在 `closeIssue` 前最后读取标签；读取失败或 `labels` 结构非法时，两种模式均不关单（Fail-Safe）。
 
 4. **部署与健康核验不变**；只有关单判定被上述规则约束。
 5. **切换边界**：已派发运行的工作流定义与脚本由触发 SHA 固定。实现合并前派发的旧部署没有这些检查，无法追溯修复；启用或依赖该保护前，先确认没有使用旧脚本的 `verify-issues` 在途运行（必要时等待其结束或人工处理）。实现合并后派发的运行，其 SHA 已包含本检查，因此能拦截后续新增标签。
@@ -309,7 +313,7 @@ pull_request_target(closed, merged=true, base=main)
 1. **`scripts/check-*` 收窄为精确清单（重点建议确认）**：Issue 正文列出 `scripts/check-*`，但核查 `deploy/deploy.sh:406,538` 发现 `scripts/check-claude-hook.py` 会上传至服务器 `/opt/ai-sota-discuss/` 并计入 `discussion_bundle_digest`；同一脚本第 167–179 行还会在部署时执行 `scripts/check-public-url.mjs` 并写入生产 `PUBLIC_URL`。本方案将免部署规则收窄为精确清单 `scripts/check-history.mjs`、`scripts/check-pre-merge.mjs`、`scripts/check-sensitive.mjs`，`scripts/check-claude-hook.py` 与 `scripts/check-public-url.mjs` 保持 `deploy`。请维护者确认是否采纳该收窄。
 2. **生产维护护栏精确例外路径（重点建议确认）**：Issue 正文将 `scripts/ci/**` 列入 `no_deploy_paths`，但核查 `deploy/deploy.sh:609` 发现 `scripts/ci/check-deploy-maintenance.mjs` 会直接经 stdin 送入线上容器执行。本方案将其设为 `DEPLOY_GUARD_MANUAL_PATHS` 精确例外，使 PR 分类与 `verifyDeployRange` 均保留 `manual` 人工部署拦截，而普通 `scripts/ci/**`（如 `scripts/ci/tri-agent-auto.mjs`、`scripts/ci/verify-deploy-issues.mjs`）保持 `no-deploy`。请维护者确认。
 3. **实施版本号与控制面双审入口同步**：Issue 正文写 `v1.49.1 → v1.49.2`，但 `v1.49.2` 已被 #150 占用。本方案头部已对齐当前 `main`（`v1.49.2` / `2026-12-03`），并将代码实施目标调整为基于实施时 `main` 递增的下一 patch 版本（当前为 `v1.49.3`）；同时因 `FORBIDDEN_CODE_PATHS` 禁止自动化提交 `.github/` 与 `scripts/ci/`，代码阶段将由维护者本地创建标准 `feat/issue-151-*` PR 并经 `tri-agent-gate.yml`（`mode=sync-marker`）+ `tri-agent-dev.yml`（`action=review_pr`）走完整双审流程（详见 §7）。请维护者确认。
-4. **`tri-agent:require-deploy` 与包含性契约**：标签把 `no-deploy` 提升为 `manual`，自动部署一律不关单；带标签的手动部署要求全部关联 Code PR 已包含（不允许 `no-deploy` 豁免）。无标签时，未包含的 PR 仅在可证明 `no-deploy` 时豁免。维护者完成手动部署后移除标签。
+4. **`tri-agent:require-deploy` 与包含性契约**：标签把 `no-deploy` 提升为 `manual`，自动部署一律不关单；带标签的手动部署若本次使用过豁免则保持打开，只有全部关联 Code PR 已包含才关单。无标签时，未包含的 PR 仅在可证明 `no-deploy` 时豁免；任何模式下都必须至少有一个关联 Code PR 已包含。维护者完成手动部署后移除标签。
 
 ---
 
@@ -335,8 +339,8 @@ pull_request_target(closed, merged=true, base=main)
 | 12 | `tri-agent:require-deploy` 可把 `no-deploy` 提升为人工部署 | 纯 `scripts/ci/verify-deploy-issues.mjs` 改动且 Issue 带 `tri-agent:require-deploy`（覆盖入口即存在、查询期间新增及评论发出后、`closeIssue` 前新增三种时机）：断言不派发、不关单、写入一次性人工部署提示；大小写错误变体（`Tri-Agent:Require-Deploy`）不生效 |
 | 13 | `verifyDeployRange` 差异含 `docs/**` / `.github/**` 允许自动部署，含 `discuss/**` 或护栏脚本阻断 | 在临时 Git 仓库分别提交 `docs/a.md`、`.github/workflows/ci.yml`、`scripts/ci/tri-agent-auto.mjs`、`scripts/ci/check-design-docs.mjs` → 返回 `'forward'`；提交 `discuss/worker.py` / `deploy/deploy.sh` / `src/db/m.js` / `scripts/ci/check-deploy-maintenance.mjs` → 抛错阻断 |
 | 14 | 全量自检通过 | 代码阶段执行 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部退出 0 |
-| 15 | 自动部署关单入口尊重 `tri-agent:require-deploy`，手动部署有明确契约 | 在 `test/verify-deploy-issues.test.js` 覆盖模式矩阵：自动模式含标签 → `closeIssue` 零调用并写去重提示；自动模式无标签但未包含的 B 为 `deploy` → 不关单；未包含的 B 为 `no-deploy` → 豁免并关单；手动模式含标签 → 要求全部关联 PR 已包含，B 为 `no-deploy` 未包含也不豁免；标签读取失败/结构非法 → 不关单；`deploy.yml` 静态断言 `verify-issues` 透传 `auto_merge_sha` 且仍按部署 SHA 检出。旧工作流切换边界由 §5.2 手工步骤覆盖 |
-| 16 | 候选收集完整性与合并顺序 | ① 时间线只返回 A、B 位于 closed 列表后续页：`resolveLinkedIssue` 必须扫完全部页后才判定，B 未包含且为 `deploy` 时 `closeIssue` 零调用；② 任一页读取失败 → `close: false`；③ 无标签时先合并运行时 A 并派发部署，再合并纯文档 B：A 的关单检查将 B 判为 `no-deploy` 并豁免，A 健康核验通过后关单，无需第二次部署；④ 有标签时同样的 A/B 顺序：A 的自动关单被标签拦截，B 走人工部署提示 |
+| 15 | 自动/手动关单入口尊重 `tri-agent:require-deploy` | 模式矩阵：自动+标签 → 不关单；自动无标签、未包含 B 为 `deploy` → 不关单；自动无标签、B 为 `no-deploy` → 豁免并关单；手动+标签且本次使用过豁免 → 不关单；手动+标签且全部已包含 → 可关单；两种模式在 `closeIssue` 前读取标签失败/结构非法 → 不关单；手动核验期间新增标签 → 不关单。`deploy.yml` 静态断言透传 `auto_merge_sha` 且仍按部署 SHA 检出。旧工作流切换边界由 §5.2 手工步骤覆盖 |
+| 16 | 候选完整性、包含性前提与 fork PR | ① 时间线只返回 A、B 位于 closed 列表后续页：扫完全部页后判定，B 未包含且为 `deploy` → `closeIssue` 零调用；② 任一页读取失败 → `close: false`；③ 唯一候选 B 为 `no-deploy` 且未包含 → 因“至少一个关联 Code PR 已包含”前提不满足而零关单；④ A 已包含、B 为 `no-deploy` 未包含 → 豁免并关单，无需第二次部署；⑤ 未包含的 fork 运行时 PR（head 为 fork、base 为本仓 main、正文 `Relates to`）→ 阻塞；⑥ 有标签时同样的 A/B 顺序 → 自动关单被拦截 |
 
 ### 5.2 手工核验步骤（代码 PR 合并及后续启用阶段）
 
@@ -346,7 +350,8 @@ pull_request_target(closed, merged=true, base=main)
 4. 开启后可用一个仅修改文档的小需求 PR 验证 `no-deploy` 自动关单，以及在维护模式开启下用一个低风险运行时 PR 验证 `deploy` 链路。
 5. `tri-agent:require-deploy` 的完成契约：
    - 自动部署不会关闭带标签的 Issue；
-   - 手动部署可通过显式传入 `issue_numbers` 关闭：无标签时，未包含的 PR 仅在可证明 `no-deploy` 时豁免；带标签时要求全部关联 Code PR 已包含；
+   - 手动部署可通过显式传入 `issue_numbers` 关闭：无标签时，未包含的 PR 仅在可证明 `no-deploy` 时豁免；带标签时，若本次使用过豁免则保持打开，只有全部关联 Code PR 已包含才关单；
+   - 两种模式都在 `closeIssue` 前最后复核标签；
    - 关单后由维护者移除标签；若手动部署未满足包含性要求，Issue 保持打开并列出缺失 PR。
 6. **切换边界**：启用或依赖该保护前，确认没有实现合并前派发的旧脚本 `verify-issues` 在途运行；若有，等待其结束或人工核对，避免旧脚本按旧规则关单。
 
@@ -386,7 +391,7 @@ pull_request_target(closed, merged=true, base=main)
 
 1. **暂停自动编码并准备本地代码分支**：合并本方案 PR 前设置 `TRI_AGENT_AUTO_PAUSED=true`（避免 `design_merge_to_code` 自动编码因触碰禁入路径报错）；合并后恢复开关，由维护者基于最新 `main` 在本地创建标准代码分支 `feat/issue-151-code-merge-to-deploy-issue`。
 2. **配置契约更新**：修改 `.github/tri-agent.json`，移除 `skip_if_paths`，新增 `no_deploy_paths`（精确清单 `scripts/check-history.mjs`、`scripts/check-pre-merge.mjs`、`scripts/check-sensitive.mjs`，不含 `scripts/check-public-url.mjs`）与 `version_only_paths`，保持 `enabled: false`。
-3. **共享分类、分发器、部署关单与范围校验实现**：新增 `scripts/ci/tri-agent-delivery.mjs`，落地规则校验（白名单前缀 + 探针负向断言）、`DEPLOY_GUARD_MANUAL_PATHS`、`classifyPath`、`isVersionOnlyChange`、`classifyFile`、`isRelatedIssuePr`，由 `tri-agent-auto.mjs` 与 `verify-deploy-issues.mjs` 共用；修改 `scripts/ci/tri-agent-auto.mjs`，落地 `tri-agent:require-deploy` 提升、`scanBlockingPrs` 保守延期、`no-deploy` 关单分支与 `verifyDeployRange` 仅阻断 `manual`；修改 `scripts/ci/verify-deploy-issues.mjs`，完整收集候选、对未包含 PR 做 `no-deploy` 豁免、自动/手动模式与标签矩阵；在 `scripts/ci/tri-agent-lib.mjs` 导出 `REQUIRE_DEPLOY_LABEL`；将 `.github/workflows/deploy.yml` 的 `verify-issues` 透传 `auto_merge_sha`。`deploy` Job、检出 SHA 与 `deploy.sh` 不变。
+3. **共享分类、分发器、部署关单与范围校验实现**：新增 `scripts/ci/tri-agent-delivery.mjs`，落地规则校验（白名单前缀 + 探针负向断言）、`DEPLOY_GUARD_MANUAL_PATHS`、`classifyPath`、`isVersionOnlyChange`、`classifyFile`、`isRelatedIssuePr`，由 `tri-agent-auto.mjs` 与 `verify-deploy-issues.mjs` 共用；修改 `scripts/ci/tri-agent-auto.mjs`，落地 `tri-agent:require-deploy` 提升、`scanBlockingPrs` 保守延期、`no-deploy` 关单分支与 `verifyDeployRange` 仅阻断 `manual`；修改 `scripts/ci/verify-deploy-issues.mjs`，完整收集候选（按 base 仓库与目标分支限定，保留 fork PR）、要求至少一个关联 PR 已包含、对未包含 PR 做 `no-deploy` 豁免、两种模式关单前复核标签；在 `scripts/ci/tri-agent-lib.mjs` 导出 `REQUIRE_DEPLOY_LABEL`；将 `.github/workflows/deploy.yml` 的 `verify-issues` 透传 `auto_merge_sha`。`deploy` Job、检出 SHA 与 `deploy.sh` 不变。
 4. **测试补齐与本地自检**：更新 `test/tri-agent-auto.test.js` 覆盖 §5.1 第 1–14 项验收条件与新增对抗用例，更新 `test/verify-deploy-issues.test.js` 覆盖第 15–16 项（模式矩阵、完整候选收集、后续页 B、A/B 合并顺序）；更新 `docs/tri-agent-dev-workflow.md`、`docs/deployment.md`，并将 `package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md` 同步递增至基于实施时 `main` 的下一 patch 版本（当前基线 `v1.49.2 → v1.49.3`），同时同步两篇文档头部版本；本地运行 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过。
 5. **推送标准 Code PR 并同步纳管身份**：推送 `feat/issue-151-code-merge-to-deploy-issue` 并创建指向 `main` 的 PR（正文写 `Relates to #151`；不要使用普通分支豁免双审）。随后通过 `tri-agent-gate.yml` 的 `sync-marker` 入口为 PR 建立持久纳管标记：
    ```text
