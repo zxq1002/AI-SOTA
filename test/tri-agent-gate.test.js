@@ -2788,6 +2788,10 @@ test('四份真实提示词均内联规则，首轮为 0，自动修订收到对
       assert.match(prompt, /方案正文测试资料/);
       assert.match(prompt, /具体触发路径.*最小修正方式/);
       assert.match(prompt, /自动修订后的复审优先核实上轮阻塞/);
+      assert.match(prompt, /维护者手动修复提交同样适用/);
+      if (name === 'review-code') {
+        assert.match(prompt, /已合并方案明确的架构路线、范围与非目标视为既定基线/);
+      }
     }
   }
 });
