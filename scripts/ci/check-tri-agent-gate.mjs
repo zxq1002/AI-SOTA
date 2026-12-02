@@ -95,6 +95,7 @@ export async function evaluateGate({ api, prNumber, expectedSha, config = undefi
   const blocking = [];
   const approved = [];
   const blockingArtifactTimes = [];
+  let blockingTimestampMissing = false;
   for (const reviewer of reviewers) {
     const result = await api.findReceipt({
       prNumber: pr.number,
@@ -118,6 +119,7 @@ export async function evaluateGate({ api, prNumber, expectedSha, config = undefi
       blocking.push(`${reviewer} 含 ${result.receipt.blocking.length} 条阻塞意见`);
       const ts = Date.parse(result.artifact?.created_at || '');
       if (Number.isFinite(ts)) blockingArtifactTimes.push(ts);
+      else blockingTimestampMissing = true;
     }
   }
 
@@ -145,9 +147,11 @@ export async function evaluateGate({ api, prNumber, expectedSha, config = undefi
         ? overrideCfg.allowed_approvers.filter((name) => typeof name === 'string' && name.trim())
         : [];
       const requireApprove = overrideCfg?.require_at_least_one_approve !== false;
+      const hasValidBlockingTimestamps = !blockingTimestampMissing && blockingArtifactTimes.length === blocking.length;
       const eligible = overrideCfg?.enabled === true
         && approvers.length > 0
         && (!requireApprove || approved.length >= 1)
+        && hasValidBlockingTimestamps
         && typeof api.listIssueComments === 'function';
       if (eligible) {
         let comments;
@@ -163,7 +167,7 @@ export async function evaluateGate({ api, prNumber, expectedSha, config = undefi
             review_epoch: classification.review_epoch,
           };
         }
-        const latestBlockingMs = blockingArtifactTimes.length ? Math.max(...blockingArtifactTimes) : null;
+        const latestBlockingMs = Math.max(...blockingArtifactTimes);
         const headLower = pr.head.sha.toLowerCase();
         const ordered = [...(Array.isArray(comments) ? comments : [])]
           .sort((a, b) => Number(b?.id || 0) - Number(a?.id || 0));
@@ -173,10 +177,8 @@ export async function evaluateGate({ api, prNumber, expectedSha, config = undefi
           if (!approvers.some((name) => name.toLowerCase() === login.toLowerCase())) continue;
           const parsed = parseDesignConvergeCommand(comment.body);
           if (!parsed || !headLower.startsWith(parsed.sha)) continue;
-          if (latestBlockingMs !== null) {
-            const commentMs = Date.parse(comment.created_at || '');
-            if (!Number.isFinite(commentMs) || commentMs < latestBlockingMs) continue;
-          }
+          const commentMs = Date.parse(comment.created_at || '');
+          if (!Number.isFinite(commentMs) || commentMs <= latestBlockingMs) continue;
           return {
             state: 'success',
             managed: true,

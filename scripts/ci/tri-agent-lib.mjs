@@ -125,13 +125,13 @@ export function stripManagedMarker(body) {
 
 /**
  * 解析 Design PR 维护者收敛放行指令：
- * 首条非空行必须严格匹配 `/tri-agent converge <7-40位hex SHA> <放行理由>`。
+ * 评论必须从开头直接以 `/tri-agent converge <7-40位hex SHA> <放行理由>` 起首（单空格分隔、无前导空行/空格），
+ * 与 `.github/workflows/tri-agent-gate.yml` 的 `startsWith` 触发条件保持完全一致。
  */
 export function parseDesignConvergeCommand(body) {
-  const lines = String(body || '').split(/\r?\n/).map((line) => line.trim());
-  const first = lines.find(Boolean);
-  if (!first) return null;
-  const match = /^\/tri-agent[ \t]+converge[ \t]+([0-9a-f]{7,40})[ \t]+(.+)$/i.exec(first);
+  if (typeof body !== 'string' || !body.startsWith('/tri-agent converge ')) return null;
+  const firstLine = body.split(/\r?\n/, 1)[0];
+  const match = /^\/tri-agent converge ([0-9a-fA-F]{7,40}) (.+)$/.exec(firstLine);
   if (!match) return null;
   const reason = match[2].trim();
   if (!reason) return null;

@@ -145,7 +145,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 
 1. 纳管 PR 必须收齐两位法定 Reviewer（`AGENTS \ {builder}`）针对**当前 head_sha**、**当前 phase** 的有效回执；
 2. 两位均 `APPROVE` 且 `blocking.length === 0` 才写入 `tri-agent-gate = success`；
-3. **Design PR 维护者收敛放行（`gate.design_maintainer_override`）**：仅限 `phase === 'design'` 且两家均已产出当前 `head_sha` 有效回执、默认至少一家已 `APPROVE`（`require_at_least_one_approve: true`）但仍被局部非架构问题阻塞时，允许配置白名单中的人类维护者（`user.type === 'User'` 且在 `.github/tri-agent.json` `gate.design_maintainer_override.allowed_approvers` 中）在 PR 评论区首条非空行发表 `/tri-agent converge <7-40位head_sha前缀> <放行理由>`。门禁校验评论时间不早于最新阻塞回执创建时间（同 SHA 下重新跑 `review_pr`/`full_review` 产生新阻塞回执即作废旧指令），命中后写入 `tri-agent-gate = success`，后续由维护者合并仍可正常触发 `design_merge_to_code` 进入有单测与代码双审护航的 Code 阶段；Code PR 永不适用该放行；
+3. **Design PR 维护者收敛放行（`gate.design_maintainer_override`）**：仅限 `phase === 'design'` 且两家均已产出当前 `head_sha` 有效回执、默认至少一家已 `APPROVE`（`require_at_least_one_approve: true`）但仍被局部问题阻塞时，允许配置白名单中的人类维护者（`user.type === 'User'` 且在 `.github/tri-agent.json` `gate.design_maintainer_override.allowed_approvers` 中）发表**从评论开头直接以 `/tri-agent converge <7-40位head_sha前缀> <放行理由>` 起首（单空格分隔、无前导空行/空格，与工作流 `startsWith` 条件完全一致）**的评论。门禁要求每份阻塞回执均具备有效时间且评论 `created_at` **严格晚于（`>`）**最新阻塞回执时间（同秒、缺失或不可解析时间一律 Fail-Closed 阻塞；同 SHA 重跑 `review_pr`/`full_review` 产生新阻塞回执即作废旧指令）；命中后写入 `tri-agent-gate = success`，合并后仍可自动触发 `design_merge_to_code` 进入有单测与代码双审护航的 Code 阶段。**编辑或删除有效放行评论**会触发同一串行 `evaluate-gate` Job 重算，唯一放行撤回后门禁自动恢复 `failure`；PR 级并发锁置于通过命令过滤条件后的 `evaluate-gate` Job 上，普通 PR 评论不会挤掉已排队的门禁刷新；Code PR 永不适用该放行；
 4. 新提交立即作废旧批准与旧放行指令，两家必须对新 SHA 重新审核；
 5. 同一 SHA 重跑 `review_pr` 时只补缺席或失败方，已有有效 `APPROVE` 自动跳过；
 6. 写 Commit Status 前重新读取 PR 当前 `head.sha`，不一致则跳过，避免竞态覆盖新提交；
@@ -174,7 +174,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 
 1. 打开当前 PR 的双审汇总，逐条确认当前 SHA 的剩余阻塞。若涉及需求范围或取舍，先在 Issue 写清维护者的决定。
 2. 在原 PR 分支人工修正并推送新提交，保留纳管标记与既有修订记录。若只是审核执行失败或回执缺失，直接运行 `review_pr` 补审即可。
-3. **Design PR 收敛止损（可选）**：`.github/prompts/review-design.md` 已禁止将人工运维/回滚手册措辞及多轮层层加码的次级前提列为 Design `blocking`。若方案阶段已收齐两家有效回执、核心设计已获至少一方 `APPROVE`、仅余局部细节或运维措辞争议导致拉锯，白名单维护者可在确认范围后于该 Design PR 下发表评论 `/tri-agent converge <当前SHA前7位或完整SHA> <收敛理由>` 触发 `tri-agent-gate` 放行，合并后直接转入 Code 阶段以真实实现与单测收口。
+3. **Design PR 收敛止损（可选）**：`.github/prompts/review-design.md` 已明确仅无实质后果的人工运维/回滚手册措辞及次级提醒归入 `suggestions`（人工步骤中涉及数据丢失、权限、回滚不可行或核心验收缺口的问题仍按 `blocking` 优先拦截）。若方案阶段已收齐两家有效回执、核心设计已获至少一方 `APPROVE`、仅余无实质数据/安全风险的措辞或局部细节拉锯，白名单维护者可在确认范围后于该 Design PR 下发表**直接以 `/tri-agent converge <当前SHA前7位或完整SHA> <收敛理由>` 开头**（单空格分隔、无前导空行或空格）的评论触发 `tri-agent-gate` 放行，合并后直接转入 Code 阶段以真实实现与单测收口；若之后编辑改走或删除该放行评论，门禁会自动重算回退为阻塞。
 4. 对原 PR 运行 `review_pr`。在合并前核对当前 SHA 的两家有效批准（或合法 Design 收敛放行）、`ci` 和 `tri-agent-gate`。两次额度用尽后，重跑和全量复审均不会再触发自动修订。
 5. 若修订已推送但 CI 接力中断，对当前 SHA 重新触发 CI，再运行 `review_pr`。
 

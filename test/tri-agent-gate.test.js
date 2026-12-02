@@ -3628,22 +3628,28 @@ exit 0
   assert.doesNotMatch(review.stdout, /回执校验 codex/);
 });
 
-test('解析：parseDesignConvergeCommand 严格匹配首行 /tri-agent converge <SHA> <理由>', () => {
+test('解析：parseDesignConvergeCommand 与工作流 startsWith 前缀保持完全一致', () => {
   assert.deepEqual(parseDesignConvergeCommand('/tri-agent converge 2d51115 核心设计已批准，转代码实测'), {
     sha: '2d51115',
     reason: '核心设计已批准，转代码实测',
   });
-  assert.deepEqual(parseDesignConvergeCommand(`\n\n  /tri-agent   converge   ${SHA.toUpperCase()}   同意收敛\n补充说明`), {
+  assert.deepEqual(parseDesignConvergeCommand(`/tri-agent converge ${SHA.toUpperCase()} 同意收敛\n补充说明`), {
     sha: SHA,
     reason: '同意收敛',
   });
+  // 与工作流 startsWith(comment.body, '/tri-agent converge ') 对齐：不接受前导空行/空格、双空格或不同动词
+  assert.equal(parseDesignConvergeCommand(`\n/tri-agent converge ${SHA} 有前导空行`), null);
+  assert.equal(parseDesignConvergeCommand(`  /tri-agent converge ${SHA} 有前导空格`), null);
+  assert.equal(parseDesignConvergeCommand(`/tri-agent  converge ${SHA} 双空格`), null);
+  assert.equal(parseDesignConvergeCommand(`/TRI-AGENT converge ${SHA} 大写指令`), null);
+  assert.equal(parseDesignConvergeCommand(`/tri-agent converged ${SHA} 动词不符`), null);
   assert.equal(parseDesignConvergeCommand('/tri-agent converge 2d51115'), null);
   assert.equal(parseDesignConvergeCommand('/tri-agent converge 2d5111 缺少7位hex'), null);
   assert.equal(parseDesignConvergeCommand('说明：\n/tri-agent converge 2d51115 非首行命令'), null);
   assert.equal(parseDesignConvergeCommand('普通评论'), null);
 });
 
-test('门禁：Design PR 维护者收敛放行校验（仅限 Design、SHA 绑定、白名单人类用户与最新阻塞时间戳）', async () => {
+test('门禁：Design PR 维护者收敛放行校验（仅限 Design、严格时序、撤回重算与工作流隔离）', async () => {
   const designBranch = 'design/issue-88-demo';
   const planPath = 'docs/plans/issue-88-demo.md';
   const designBody = managedBody({ branch: designBranch, phase: 'design', builder: 'antigravity', plan_path: planPath });
@@ -3676,7 +3682,7 @@ test('门禁：Design PR 维护者收敛放行校验（仅限 Design、SHA 绑�
         verdict: 'REQUEST_CHANGES',
         blocking: [{ location: `${planPath}:281`, detail: '人工回滚步骤补充说明' }],
       }),
-      artifact: { created_at: blockingAt },
+      artifact: blockingAt == null ? undefined : { created_at: blockingAt },
     },
   });
 
@@ -3693,13 +3699,13 @@ test('门禁：Design PR 维护者收敛放行校验（仅限 Design、SHA 绑�
     },
   });
 
-  // 1. 合法白名单人类维护者、SHA 前缀一致、时间晚于最新阻塞回执且至少一方 APPROVE → 放行 success
+  // 1. 合法白名单人类维护者、SHA 前缀一致、时间严格晚于(+1s)最新阻塞回执且至少一方 APPROVE → 放行 success
   const allowed = await evaluateGate({
     api: makeApi({
       comments: [{
         id: 101,
         user: { login: 'zxq1002', type: 'User' },
-        created_at: '2026-12-02T08:05:00Z',
+        created_at: '2026-12-02T08:00:01Z',
         body: `/tri-agent converge ${SHA.slice(0, 7)} 核心设计获批，转代码阶段实测收敛`,
       }],
     }),
@@ -3712,7 +3718,29 @@ test('门禁：Design PR 维护者收敛放行校验（仅限 Design、SHA 绑�
   assert.equal(allowed.override.approver, 'zxq1002');
   assert.match(allowed.description, /设计门禁维护者收敛放行.*zxq1002/);
 
-  // 2. Code PR 即使存在相同合法评论也绝不放行
+  // 2. P2-3：撤回（删除或编辑改写）唯一有效放行评论后重新裁决，状态回退 failure
+  const liveComments = [{
+    id: 105,
+    user: { login: 'zxq1002', type: 'User' },
+    created_at: '2026-12-02T08:01:00Z',
+    body: `/tri-agent converge ${SHA} 暂时收敛放行`,
+  }];
+  const dynamicApi = makeApi({ comments: liveComments });
+  assert.equal((await evaluateGate({ api: dynamicApi, prNumber: 112, expectedSha: SHA, config: gateConfig })).state, 'success');
+  // 编辑改写为普通文本
+  liveComments[0] = { ...liveComments[0], body: '已编辑：暂缓放行' };
+  const afterEdit = await evaluateGate({ api: dynamicApi, prNumber: 112, expectedSha: SHA, config: gateConfig });
+  assert.equal(afterEdit.state, 'failure');
+  assert.equal(afterEdit.overridden, undefined);
+  // 恢复后删除评论
+  liveComments[0] = { ...liveComments[0], body: `/tri-agent converge ${SHA} 再次放行` };
+  assert.equal((await evaluateGate({ api: dynamicApi, prNumber: 112, expectedSha: SHA, config: gateConfig })).state, 'success');
+  liveComments.length = 0;
+  const afterDelete = await evaluateGate({ api: dynamicApi, prNumber: 112, expectedSha: SHA, config: gateConfig });
+  assert.equal(afterDelete.state, 'failure');
+  assert.equal(afterDelete.overridden, undefined);
+
+  // 3. Code PR 即使存在相同合法评论也绝不放行
   const codeResult = await evaluateGate({
     api: makeApi({
       pull: codePull,
@@ -3737,8 +3765,22 @@ test('门禁：Design PR 维护者收敛放行校验（仅限 Design、SHA 绑�
   assert.equal(codeResult.state, 'failure');
   assert.equal(codeResult.overridden, undefined);
 
-  // 3. 缺席一方或两方均未 APPROVE、非白名单或 Bot、旧 SHA、早于阻塞时间、读评论失败或开关关闭 → 全保持 failure
+  // 4. P2-1 与 Fail-Closed：同秒、阻塞时间缺失/非法、早于阻塞时间、Bot/非白名单、旧 SHA、零 APPROVE、缺失回执、读评论报错、禁用 → 全保持 failure
   const staleAndInvalidCases = [
+    // P2-1：同秒无法判定先后 → 必须保持 failure
+    {
+      comments: [{ id: 10, user: { login: 'zxq1002', type: 'User' }, created_at: '2026-12-02T08:00:00Z', body: `/tri-agent converge ${SHA} same-second` }],
+    },
+    // P2-1：阻塞回执缺少 artifact 或 created_at → Fail-Closed
+    {
+      recs: makeReceipts({ blockingAt: null }),
+      comments: [{ id: 11, user: { login: 'zxq1002', type: 'User' }, created_at: '2026-12-02T08:05:00Z', body: `/tri-agent converge ${SHA} missing artifact time` }],
+    },
+    // P2-1：阻塞回执时间不可解析 → Fail-Closed
+    {
+      recs: makeReceipts({ blockingAt: 'not-a-timestamp' }),
+      comments: [{ id: 12, user: { login: 'zxq1002', type: 'User' }, created_at: '2026-12-02T08:05:00Z', body: `/tri-agent converge ${SHA} invalid artifact time` }],
+    },
     // Bot / 非白名单
     {
       comments: [{ id: 1, user: { login: 'zxq1002', type: 'Bot' }, created_at: '2026-12-02T08:05:00Z', body: `/tri-agent converge ${SHA} bot` }],
@@ -3750,7 +3792,7 @@ test('门禁：Design PR 维护者收敛放行校验（仅限 Design、SHA 绑�
     {
       comments: [{ id: 3, user: { login: 'zxq1002', type: 'User' }, created_at: '2026-12-02T08:05:00Z', body: `/tri-agent converge ${BASE.slice(0, 7)} wrong sha` }],
     },
-    // 早于最新阻塞回执（模拟同 SHA 全量复审重新阻塞）
+    // 早于最新阻塞回执
     {
       comments: [{ id: 4, user: { login: 'zxq1002', type: 'User' }, created_at: '2026-12-02T07:59:59Z', body: `/tri-agent converge ${SHA} stale` }],
     },
@@ -3784,19 +3826,24 @@ test('门禁：Design PR 维护者收敛放行校验（仅限 Design、SHA 绑�
   });
   assert.equal(disabledRes.state, 'failure');
 
-  // 4. 校验工作流与审查提示词与主配置对齐
+  // 5. P2-2 / P2-3 / P2-4 / P3：校验工作流并发域、撤回事件、解析一致性与提示词实质风险优先级
   const loadedCfg = loadGateConfig(new URL('..', import.meta.url).pathname);
   assert.equal(loadedCfg.gate.design_maintainer_override.enabled, true);
   assert.deepEqual(loadedCfg.gate.design_maintainer_override.allowed_approvers, ['zxq1002']);
 
-  const gateYml = readFileSync(new URL('../.github/workflows/tri-agent-gate.yml', import.meta.url), 'utf8');
-  assert.match(gateYml, /issue_comment:\s*\n\s*types:\s*\[created\]/);
-  assert.match(gateYml, /issues:\s*read/);
-  assert.match(gateYml, /EVENT_ISSUE_PR:\s*\$\{\{\s*github\.event\.issue\.number\s*\}\}/);
-  assert.match(gateYml, /startsWith\(github\.event\.comment\.body,\s*'\/tri-agent converge'\)/);
+  const gateYmlRaw = readFileSync(new URL('../.github/workflows/tri-agent-gate.yml', import.meta.url), 'utf8');
+  const gateYml = loadYaml(gateYmlRaw);
+  assert.equal(gateYml.concurrency, undefined, '工作流顶层不能挂 PR 并发锁，以免普通评论挤掉待运行的门禁刷新');
+  assert.deepEqual(gateYml.on.issue_comment.types, ['created', 'edited', 'deleted']);
+  assert.equal(gateYml.permissions.issues, 'read');
+  const gateJob = gateYml.jobs['evaluate-gate'];
+  assert.equal(gateJob.concurrency['cancel-in-progress'], false);
+  assert.match(gateJob.concurrency.group, /github\.event\.issue\.number/);
+  assert.match(gateJob.if, /startsWith\(github\.event\.comment\.body,\s*'\/tri-agent converge '\)/);
+  assert.match(gateJob.if, /github\.event\.changes\.body\.from/);
 
   const designPrompt = readFileSync(new URL('../.github/prompts/review-design.md', import.meta.url), 'utf8');
-  assert.match(designPrompt, /人工运维或回滚操作手册/);
-  assert.match(designPrompt, /不得作为 Design `blocking`/);
-  assert.match(designPrompt, /禁止围绕同一局部段落或运维条款/);
+  assert.match(designPrompt, /无实质后果的人工运维或回滚操作手册/);
+  assert.match(designPrompt, /无论出现在自动化流程还是人工步骤，一律优先适用前述 `blocking` 判准/);
+  assert.match(designPrompt, /禁止围绕无实质后果的同一局部措辞/);
 });
