@@ -110,6 +110,28 @@ test('后台报告再审议：完整快照、通过后更新原报告、保留�
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM topics').n, 2, '再次审议使用新任务，保留上次记录');
 });
 
+test('再审议领取附带只读双语预处理结果，GET 与数据库快照保持完整原稿', async (t) => {
+  const s = await setup(t);
+  const raw = '# 双语报告\n\n> 版本：v2.3\n\n中文导语。\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文。\n```\n\n中文结尾。';
+  const draft = s.app.store.createDraft({ sourceName: '双语报告-v2.3.md', raw, actor: 'test', overrides: { target: 'new', category: 'external' } });
+  const r = s.app.store.commitDraft(draft.id, { publish: true }, 'test').report;
+  await s.submit(r, '重点核对英文原文');
+  const topic = s.db.get("SELECT * FROM topics WHERE kind = 'report_review'");
+  const snapshot = JSON.parse(topic.source_snapshot);
+  const claim = (await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  assert.equal(claim.topic.id, topic.id);
+  const bilingual = claim.topic.review.bilingual;
+  assert.equal(bilingual.detected, true);
+  assert.equal(bilingual.stripped, true);
+  assert.match(bilingual.markdown, /中文导语。/);
+  assert.match(bilingual.markdown, /English body\./);
+  assert.doesNotMatch(bilingual.markdown, /中文正文。/);
+  assert.match(bilingual.markdown, /中文结尾。/);
+  const info = await s.app.inject({ url: `/internal/worker/topics/${topic.id}`, headers: worker });
+  assert.deepEqual(info.json().topic.review, snapshot);
+  assert.equal(s.app.topics.get(topic.id).source_snapshot, topic.source_snapshot);
+});
+
 test('私密报告再审议：匿名不可提交，CSRF 必须有效，所有前台详情和邮件接口隐藏任务', async (t) => {
   const s = await setup(t);
   const r = s.seed('仅后台可见的标题', { visibility: 'private' });

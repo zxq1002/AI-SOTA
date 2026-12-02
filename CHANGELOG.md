@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.48.3 · 更新日期 2026-12-02 · 返回 [README](README.md)
+> 当前版本 v1.49.0 · 更新日期 2026-12-02 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.49.0 | 2026-12-02 | 双语对照报告的篇幅计数与再审议输入预处理（Issue #140）：新增站点单一真源 `src/lib/bilingual-fences.js`，统一按 `markdown-it` 块级解析识别严格 3 反引号单语言词 `en`/`zh` 配对，并让发布回执 `analyzeFencePairs` 与篇幅计数 `countReportBodyWords` 复用同一口径；成对双语只计 `zh` 译文与围栏外正文，`en`、未配对围栏、普通代码块与 Mermaid 仍不计字。`report_review` 领取时经 `POST /internal/worker/claim` 只读下发 `review.bilingual`：有界、保守地展开安全配对的英文原文并剥离 `zh` 译文，围栏外中文、非法 Front Matter、未配对与引用/脚注冲突均原样保留；`GET /internal/worker/topics/:id`、数据库 `source_snapshot` 与 Codex 终审 `original.md` 保持完整原稿。执行器 1.13.0 以调度器私有 `STATE_DIR` 固定讨论输入与提示状态，兼容跨版本升级、站点回退与预处理降级，并在检测到双语时提示宿主向各隔离席位传递“英文原文核验、终稿纯中文且不留双语围栏”的约束。同步补充双语文档与回归测试。 |
 | v1.48.3 | 2026-12-02 | 优化三工具方案评审止损与收敛机制：① `.github/prompts/review-design.md` 明确将无实质后果的人工运维或回滚操作手册措辞细节与次级提醒归入 `suggestions` 并禁止就同一局部段落逐轮加码，同时明确无论自动化流程还是人工步骤，涉及数据丢失、权限、回滚不可行或核心验收缺口的实质问题仍优先按 `blocking` 处理；② 新增仅限 Design PR 的维护者收敛放行机制（`gate.design_maintainer_override`）：当 Design PR 收齐两家有效回执且至少一方 `APPROVE`、仅余局部争议时，允许白名单人类维护者发表开头直接匹配 `/tri-agent converge <SHA> <理由>`（忽略大小写、单空格分隔，与工作流 `startsWith` 前缀预筛对齐）的评论触发 `tri-agent-gate = success`，要求全部阻塞回执具备有效时间且评论时间严格晚于最新阻塞回执（同秒/缺失/非法时间一律 Fail-Closed），支持在 PR 打开期间编辑/删除放行评论后自动重算收回绿灯；已关闭或已合并 PR 在评论入口跳过且 `postStatusIfCurrent` 写回前复核 `pr.state === 'open'`，确保合并后删改评论或队列竞态不会覆盖原绿灯；将 `.github/workflows/tri-agent-gate.yml` 并发锁移至通过命令过滤后的 `evaluate-gate` Job，避免普通评论挤占门禁刷新；Code PR 仍严格零豁免；同步 `docs/tri-agent-dev-workflow.md` 并补全 `test/tri-agent-gate.test.js` 单测。仅控制面、工作流与文档配置调整，无运行时或数据库迁移变更。 |
 | v1.48.2 | 2026-12-02 | 优化三工具 Design/Code 阶段复审收敛机制：`scripts/ci/tri-agent-control.mjs` 的 `readPreviousBlocking` 支持沿 PR 祖先提交（本地 git 或 `listPullCommits`）追溯最近已审提交，确保维护者手动修复提交不再丢失上轮回执与阻塞项；`.github/prompts/review-design.md` 明确高返工代价/高现实后果/硬性缺口开放判准、代码阶段下放建议边界与复审收敛纪律；`.github/prompts/review-code.md` 同步明确标准通道尊重已合并方案基线、保留首轮严格代码审校并对复审实行收敛聚焦；`.github/prompts/design.md` 约束方案粒度避免堆砌算法伪代码；补齐 `test/tri-agent-gate.test.js` 回归测试。仅控制面与提示词调整，无运行时或数据库迁移变更。 |
 | v1.48.1 | 2026-12-01 | 同步三工具研发工作流文档的上线状态：注明隔离仓库验收已完成并归档、正式仓流水线已上线；因正式仓为 GitHub 私有免费仓库未启用平台级分支保护，合并 PR 前人工核对同一 `head_sha` 的 `ci` 与 `tri-agent-gate` 双绿灯，§10 验收清单转为回归参考。仅文档变更，无运行时行为变化。 |

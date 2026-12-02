@@ -2,7 +2,7 @@
 import MarkdownIt from 'markdown-it';
 import footnote from 'markdown-it-footnote';
 import sanitizeHtml from 'sanitize-html';
-import { parseFrontMatter } from './front-matter.js';
+import { findBilingualPairs, splitFrontMatterRaw } from './bilingual-fences.js';
 import { isHistoryTitle, normalizeTitle } from './doc-history.js';
 
 export const REPORT_BODY_DEFAULT = 5000;
@@ -18,43 +18,56 @@ const inlineText = (t) => (t.children || []).filter((c) => ['text', 'code_inline
 
 /** 中文逐字、英文/数字按词；只统计正文的可读文本，不计链接地址、代码和附录。 */
 export function countReportBodyWords(source) {
-  let body = String(source || '');
-  try { body = parseFrontMatter(body).content; } catch { /* 元信息损坏时仍统计正文。 */ }
-  const tokens = parser.parse(body, {});
+  const { body } = splitFrontMatterRaw(source);
+  const { tokens, pairs } = findBilingualPairs(body, parser);
+  const pairedEnIdx = new Set(pairs.map((pair) => pair.enIdx));
+  const pairedZhIdx = new Set(pairs.map((pair) => pair.zhIdx));
   const parts = [];
-  let excludedLevel = null;
-  let titleSeen = false;
-  let atStart = true;
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (t.type === 'footnote_block_open') break; // 脚注属于参考材料。
-    if (t.type === 'heading_open' && t.level === 0) {
-      const level = Number(t.tag.slice(1));
-      const title = inlineText(tokens[i + 1]);
-      if (excludedLevel !== null && level <= excludedLevel) excludedLevel = null;
-      if (excludedLevel !== null) continue;
-      if (APPENDIX.test(title.trim()) || APPENDIX.test(normalizeTitle(title)) || NON_BODY.test(normalizeTitle(title)) || isHistoryTitle(title)) {
-        excludedLevel = level;
-        continue;
+  const collect = (list, allowBilingualPairs, startAtStart, startTitleSeen) => {
+    let excludedLevel = null;
+    let titleSeen = startTitleSeen;
+    let atStart = startAtStart;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      if (t.type === 'footnote_block_open') break; // 脚注属于参考材料。
+      if (t.type === 'heading_open' && t.level === 0) {
+        const level = Number(t.tag.slice(1));
+        const title = inlineText(list[i + 1]);
+        if (excludedLevel !== null && level <= excludedLevel) excludedLevel = null;
+        if (excludedLevel !== null) continue;
+        if (APPENDIX.test(title.trim()) || APPENDIX.test(normalizeTitle(title)) || NON_BODY.test(normalizeTitle(title)) || isHistoryTitle(title)) {
+          excludedLevel = level;
+          continue;
+        }
+        // 第一个一级标题是报告总标题，其余章节标题属于正文。
+        if (!titleSeen && t.tag === 'h1' && atStart) { i += 2; titleSeen = true; continue; }
+        titleSeen = true;
+        atStart = false;
       }
-      // 第一个一级标题是报告总标题，其余章节标题属于正文。
-      if (!titleSeen && t.tag === 'h1' && atStart) { i += 2; titleSeen = true; continue; }
-      titleSeen = true;
-      atStart = false;
+      if (excludedLevel !== null) continue;
+      if (t.type === 'inline') {
+        const text = inlineText(t);
+        const lines = text.split('\n').filter((s) => s.trim());
+        if (atStart && lines.length && lines.every((s) => METADATA.test(s.trim()))) continue;
+        if (text.trim()) atStart = false;
+        parts.push(text);
+      } else if (t.type === 'html_block') {
+        const text = sanitizeHtml(t.content, { allowedTags: [], allowedAttributes: {} });
+        if (text.trim()) atStart = false;
+        parts.push(text);
+      } else if (t.type === 'fence') {
+        if (allowBilingualPairs && pairedEnIdx.has(i)) continue;
+        if (allowBilingualPairs && pairedZhIdx.has(i)) {
+          const content = t.content.endsWith('\n') ? t.content : `${t.content}\n`;
+          const before = parts.length;
+          collect(parser.parse(content, {}), false, false, false);
+          if (parts.length > before) atStart = false;
+        }
+      }
     }
-    if (excludedLevel !== null) continue;
-    if (t.type === 'inline') {
-      const text = inlineText(t);
-      const lines = text.split('\n').filter((s) => s.trim());
-      if (atStart && lines.length && lines.every((s) => METADATA.test(s.trim()))) continue;
-      if (text.trim()) atStart = false;
-      parts.push(text);
-    } else if (t.type === 'html_block') {
-      const text = sanitizeHtml(t.content, { allowedTags: [], allowedAttributes: {} });
-      if (text.trim()) atStart = false;
-      parts.push(text);
-    }
-  }
+    return { atStart, titleSeen };
+  };
+  collect(tokens, true, true, false);
   const text = parts.join('\n').replace(/(?:https?:\/\/|www\.)[^\s<>]+/gi, ' ');
   const han = (text.match(/\p{Script=Han}/gu) || []).length;
   const words = (text.replace(/\p{Script=Han}/gu, ' ').match(/[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*/g) || []).length;

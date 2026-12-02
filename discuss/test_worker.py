@@ -2440,5 +2440,116 @@ class ConfiguredSeatsV2Tests(unittest.TestCase):
         self.assertEqual(set(rec_opencode.get("missing_runners") or []), {"agy", "opencode"})
 
 
+class BilingualReportReview(unittest.TestCase):
+    """报告再审议：双语预处理消费、输入固定与提示三态。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="worker-bilingual-")
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self.state = Path(self.tmp.name) / "state"
+        self.p_home = patch.object(worker, "HOME", self.home)
+        self.p_state = patch.object(worker, "STATE_DIR", self.state)
+        self.p_home.start()
+        self.p_state.start()
+
+    def tearDown(self):
+        self.p_home.stop()
+        self.p_state.stop()
+        self.tmp.cleanup()
+
+    def make_topic(self, markdown, bilingual=None, topic_id=41, public_id="bi"):
+        review = {"markdown": markdown}
+        if bilingual is not None:
+            review["bilingual"] = bilingual
+        return {"id": topic_id, "publicId": public_id, "title": "双语报告", "body": "核对英文",
+                "kind": "report_review", "review": review}
+
+    def test_resolve_bilingual_review_fail_safe(self):
+        base = {"markdown": "# 原报告"}
+        self.assertEqual(worker.resolve_bilingual_review(base), ("# 原报告", False, False))
+        stripped = {"markdown": "# 原报告", "bilingual": {"markdown": "# 英文", "detected": True, "stripped": True}}
+        self.assertEqual(worker.resolve_bilingual_review(stripped), ("# 英文", True, True))
+        preserved = {"markdown": "# 原报告", "bilingual": {"markdown": "# 原报告", "detected": True, "stripped": False}}
+        self.assertEqual(worker.resolve_bilingual_review(preserved), ("# 原报告", True, False))
+        for bad in (
+            {"markdown": "", "bilingual": {"markdown": "# 英文", "detected": True, "stripped": True}},
+            {"markdown": "# 原报告", "bilingual": {"markdown": "", "detected": True, "stripped": True}},
+            {"markdown": "# 原报告", "bilingual": {"markdown": "# 英文", "detected": 1, "stripped": True}},
+            {"markdown": "# 原报告", "bilingual": {"markdown": "# 英文", "detected": False, "stripped": True}},
+            {"markdown": "# 原报告", "bilingual": {"markdown": "# 英文", "detected": True, "stripped": "yes"}},
+            [],
+        ):
+            self.assertEqual(worker.resolve_bilingual_review(bad), ("# 原报告", False, False) if isinstance(bad, dict) and bad.get("markdown") else ("", False, False))
+        self.assertEqual(worker.resolve_bilingual_review(None), ("", False, False))
+
+    def test_ensure_workdir_pins_stripped_input_and_prompt_across_rollback(self):
+        original = '# 报告\n\n中文导语\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文\n```'
+        stripped = '# 报告\n\n中文导语\n\nEnglish body.\n'
+        topic = self.make_topic(original, {"markdown": stripped, "detected": True, "stripped": True})
+        wd = worker.ensure_workdir(topic)
+        self.assertEqual((wd / "input" / "report.md").read_text(), stripped)
+        prompt = worker.build_prompt(wd, "r1", topic)
+        self.assertIn("已剥离", prompt)
+        self.assertIn("纯中文", prompt)
+        self.assertIn("Council Task", prompt)
+
+        # 站点回退或预处理降级后重新领取：固定记录优先，忽略本次缺少的 bilingual 字段。
+        rolled_back = self.make_topic(original)
+        self.assertEqual(worker.ensure_workdir(rolled_back), wd)
+        self.assertEqual((wd / "input" / "report.md").read_text(), stripped)
+        self.assertIn("已剥离", worker.build_prompt(wd, "r1", rolled_back))
+
+    def test_ensure_workdir_preserved_state_prompts_pure_chinese_without_stripping(self):
+        original = '# 报告\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文\n```'
+        topic = self.make_topic(original, {"markdown": original, "detected": True, "stripped": False}, topic_id=42, public_id="keep")
+        wd = worker.ensure_workdir(topic)
+        self.assertEqual((wd / "input" / "report.md").read_text(), original)
+        prompt = worker.build_prompt(wd, "r1", topic)
+        self.assertIn("保守保留", prompt)
+        self.assertIn("纯中文", prompt)
+        self.assertIn("Council Task", prompt)
+
+    def test_unpaired_or_code_only_input_is_written_unchanged(self):
+        src = '# 报告\n\n```js\nconst x = 1;\n```\n\n```en\nonly english\n```\n'
+        topic = self.make_topic(src, topic_id=45, public_id="plain")
+        wd = worker.ensure_workdir(topic)
+        self.assertEqual((wd / "input" / "report.md").read_text(), src)
+        prompt = worker.build_prompt(wd, "r1", topic)
+        self.assertNotIn("已剥离", prompt)
+        self.assertNotIn("保守保留", prompt)
+
+    def test_legacy_inflight_task_keeps_full_original_and_original_prompt(self):
+        generic = {"id": 43, "publicId": "legacy", "title": "旧任务", "body": "说明"}
+        wd = worker.ensure_workdir(generic)
+        original = '# 旧报告\n\n```en\nEnglish.\n```\n\n```zh\n中文。\n```'
+        worker.safe_write(wd, "input", "report.md", data=original)
+        worker.safe_write(wd, "sota", "research.md", data="已有研究记录")
+        stripped = '# 旧报告\n\nEnglish.\n'
+        topic = self.make_topic(original, {"markdown": stripped, "detected": True, "stripped": True}, topic_id=43, public_id="legacy")
+        self.assertEqual(worker.ensure_workdir(topic), wd)
+        self.assertEqual((wd / "input" / "report.md").read_text(), original)
+        self.assertNotIn("已剥离", worker.build_prompt(wd, "r1", topic))
+        pinned = worker.load_pinned_review_input(topic)
+        self.assertEqual(pinned["source"], "legacy_original")
+        self.assertFalse(pinned["detected"])
+
+    def test_review_materials_uses_full_original_not_stripped_input(self):
+        original = '# 报告\n\n中文导语\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文\n```'
+        stripped = '# 报告\n\n中文导语\n\nEnglish body.\n'
+        topic = self.make_topic(original, {"markdown": stripped, "detected": True, "stripped": True}, topic_id=44, public_id="materials")
+        wd = worker.ensure_workdir(topic)
+        worker.safe_write(wd, "final", "report.md", data="# 终稿\n\n经审议修订的正文。\n")
+        w = worker.Worker.__new__(worker.Worker)
+        w.topic = topic
+        w.locked_clauses = None
+        w.final_council = None
+        w.trusted_verdicts = {}
+        w.load_objections_ledger = lambda _wd: {"items": []}
+        w.count_report_body = lambda _text: None
+        materials = w.review_materials(wd, {"report_file": "final/report.md"})
+        self.assertEqual(materials["original"], original)
+
+
 if __name__ == "__main__":
     unittest.main()

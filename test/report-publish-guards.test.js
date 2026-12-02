@@ -45,6 +45,27 @@ test('围栏配对统计：成对交替、零围栏、隔断、单侧与降级�
   assert.equal(analyzeFencePairs(indented).pairs, 1);
 });
 
+test('围栏配对统计：严格 3 反引号单语言词口径与既有渲染差异固定', () => {
+  for (const doc of [
+    '> ```en\n> a\n> ```\n>\n> ```zh\n> 甲\n> ```',
+    '10. 項\n\n    ```en\n    a\n    ```\n\n    ```zh\n    甲\n    ```',
+    '- ```en\n- ```zh',
+    '````en\na\n````\n\n````zh\n甲\n````',
+    '~~~en\na\n~~~\n\n~~~zh\n甲\n~~~',
+    '```en title\na\n```\n\n```zh title\n甲\n```',
+  ]) {
+    const r = analyzeFencePairs(doc);
+    assert.equal(r.pairs, 0, doc);
+    assert.equal(r.en_fences + r.zh_fences, 0, doc);
+  }
+  const unclosed = analyzeFencePairs('```en\na\n');
+  assert.deepEqual([unclosed.en_fences, unclosed.zh_fences, unclosed.pairs, unclosed.unpaired], [1, 0, 0, 1]);
+  const type7 = analyzeFencePairs('<custom>\n```en\na\n```\n\n```zh\n甲\n```');
+  assert.equal(type7.pairs, 0);
+  const invalid = analyzeFencePairs('---js\nfoo\n---\n\n```en\na\n```\n\n```zh\n甲\n```');
+  assert.equal(typeof invalid.pairs, 'number');
+});
+
 test('MCP 待审草稿：同客户端同内容查重返回原稿，不同内容新建；mcp 元数据拒绝非 MCP 通道', () => {
   const db = openDb(':memory:');
   const store = createStore(db);

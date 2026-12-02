@@ -27,6 +27,25 @@ test('正文字数：按章节层级排除目录、附录、参考文献和更�
   assert.equal(countReportBodyWords('# 标题\n\n正文\n\n## 9. 附录 A：来源\n\n附录内容'), 2);
 });
 
+test('正文字数：成对双语只计 zh 译文，围栏外中文与英文原文分别按原口径处理', () => {
+  const doc = '# 标题\n\n中文导语 hello\n\n```en\nEnglish only words\n```\n\n```zh\n中文正文 world\n```\n\n尾部 ending\n';
+  assert.equal(countReportBodyWords(doc), 13, '只计 zh 与围栏外正文，不计 en 原文');
+  const withFrontMatter = '---\ntitle: 双语\n---\n# 标题\n\n```en\na b\n```\n\n```zh\n中文\n```';
+  assert.equal(countReportBodyWords(withFrontMatter), 2);
+  const nested = '# 标题\n\n```en\na\n```\n\n```zh\n中文\n\n~~~mermaid\ngraph LR\nA-->B\n~~~\n```';
+  assert.equal(countReportBodyWords(nested), 2, 'zh 内的 Mermaid 仍不计字');
+  const separated = '# 标题\n\n```en\nEnglish words\n```\n\n隔断\n\n```zh\n中文\n```';
+  assert.equal(countReportBodyWords(separated), 2, '配对失效后 en/zh 均不计字');
+  const code = '# 标题\n\n正文\n\n```js\nconst x = 1;\n```\n\n~~~mermaid\ngraph LR\nA-->B\n~~~\n';
+  assert.equal(countReportBodyWords(code), 2);
+});
+
+test('正文字数：排除章节中的双语配对不泄露计字，非法 Front Matter 安全统计原文', () => {
+  const doc = '# 标题\n\n正文\n\n## 附录 A：双语\n\n```en\nEnglish\n```\n\n```zh\n附录中文\n```\n';
+  assert.equal(countReportBodyWords(doc), 2);
+  assert.ok(Number.isSafeInteger(countReportBodyWords('---js\nfoo\n---\n# 标题\n\n正文')));
+});
+
 test('上限严格校验：仅允许范围内整数，不接受布尔、数组、小数及指数写法', () => {
   for (const v of [1000, '1000', 5000, 10000, 20000]) assert.ok(validReportBodyMaxWords(v), String(v));
   for (const v of [null, undefined, '', true, [], [1000], {}, 999, 20001, '1000.0', '1e3', 1000.5, Infinity]) {
