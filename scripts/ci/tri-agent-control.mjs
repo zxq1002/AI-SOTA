@@ -117,51 +117,160 @@ function countRevisions(messages) {
   return messages.filter(isAutoRevision).length;
 }
 
-async function countPullRevisions(api, pr, marker) {
+function hasLocalCommit(sha, cwd) {
+  if (!sha) return false;
+  return runGit(['rev-parse', '--verify', '--quiet', `${sha}^{commit}`], { cwd, allowFailure: true }) === sha;
+}
+
+function firstParentSha(commitRow) {
+  return Array.isArray(commitRow?.parents) && commitRow.parents[0]?.sha ? String(commitRow.parents[0].sha) : '';
+}
+
+function ensureCommitsLocal(pr, shas, cwd) {
+  const missing = [...new Set(shas.filter(Boolean))].filter((sha) => !hasLocalCommit(sha, cwd));
+  if (!missing.length) return;
+  const hasOrigin = runGit(['remote', 'get-url', 'origin'], { cwd, allowFailure: true });
+  if (!hasOrigin) return;
+  for (const sha of missing) {
+    runGit(['fetch', '--no-tags', 'origin', sha], { cwd, allowFailure: true });
+  }
+  if (pr?.head?.sha && !hasLocalCommit(pr.head.sha, cwd) && pr?.number) {
+    runGit(['fetch', '--no-tags', 'origin', `refs/pull/${pr.number}/head`], { cwd, allowFailure: true });
+  }
+}
+
+async function fetchPullCommitsOnce(api, pr, cache) {
+  if (cache?.loaded) return cache.rows;
+  if (typeof api?.listPullCommits !== 'function') {
+    if (cache) { cache.loaded = true; cache.rows = null; }
+    return null;
+  }
+  const rows = await api.listPullCommits(pr.number);
+  const normalized = Array.isArray(rows) ? rows : null;
+  if (cache) { cache.loaded = true; cache.rows = normalized; }
+  return normalized;
+}
+
+async function countPullRevisions(api, pr, marker, commitCache) {
   const base = marker.revision_base_sha;
   if (base) {
     const head = pr.head.sha;
     const cwd = WORKSPACE();
     if (base === head) return 0;
-    const ancestor = runGit(['merge-base', base, head], { cwd, allowFailure: true });
-    if (ancestor !== base) {
-      throw new Error(`PR #${pr.number} 的当前提交无法追溯到初始 SHA ${base}，请检查分支历史后重试`);
+    ensureCommitsLocal(pr, [head, base], cwd);
+    if (hasLocalCommit(head, cwd)) {
+      if (!hasLocalCommit(base, cwd)) {
+        throw new Error(`PR #${pr.number} 的当前提交无法追溯到初始 SHA ${base}，请检查分支历史后重试`);
+      }
+      const ancestor = runGit(['merge-base', base, head], { cwd, allowFailure: true });
+      if (ancestor !== base) {
+        throw new Error(`PR #${pr.number} 的当前提交无法追溯到初始 SHA ${base}，请检查分支历史后重试`);
+      }
+      const commits = runGit(['log', '--first-parent', '--ancestry-path', '--format=%B%x00', `${base}..${head}`], { cwd });
+      return countRevisions(commits.split('\0'));
     }
-    const commits = runGit(['log', '--first-parent', '--ancestry-path', '--format=%B%x00', `${base}..${head}`], { cwd });
-    return countRevisions(commits.split('\0'));
+    const rows = await fetchPullCommitsOnce(api, pr, commitCache);
+    if (rows) {
+      const bySha = new Map(rows.filter((row) => row?.sha).map((row) => [row.sha, row]));
+      if (bySha.has(head)) {
+        const messages = [];
+        const visited = new Set();
+        let cur = head;
+        while (cur && cur !== base && bySha.has(cur) && !visited.has(cur)) {
+          visited.add(cur);
+          const row = bySha.get(cur);
+          messages.push(row.commit?.message || '');
+          cur = firstParentSha(row);
+        }
+        if (cur === base) return countRevisions(messages);
+      }
+    }
+    throw new Error(`PR #${pr.number} 的当前提交无法追溯到初始 SHA ${base}，请检查分支历史后重试`);
   }
   // 已有 PR 没有创建时的 SHA，沿用原提交记录，避免升级时重置额度。
-  const commits = await api.listPullCommits(pr.number);
+  const commits = (await fetchPullCommitsOnce(api, pr, commitCache)) || [];
   const messages = new Map(commits.map(({ sha, commit }) => [sha, commit?.message || '']));
   return countRevisions([...messages.values()]);
 }
 
-async function readPreviousBlocking(api, pr, classification, reviewers) {
+async function collectPreviousCommits(api, pr, marker, commitCache) {
+  const headSha = pr.head.sha;
+  const baseSha = pr.base?.sha;
+  const revisionBaseSha = marker?.revision_base_sha;
+  if (!headSha || headSha === baseSha || headSha === revisionBaseSha) return [];
   const cwd = WORKSPACE();
-  const message = runGit(['show', '-s', '--format=%B', pr.head.sha], { cwd, allowFailure: true });
-  if (!message || !isAutoRevision(message)) return null;
-  const sha = runGit(['rev-parse', '--verify', `${pr.head.sha}^`], { cwd, allowFailure: true });
-  if (!sha) return null;
-  const blocking = [];
-  for (const reviewer of reviewers) {
-    try {
-      const found = await api.findReceipt({
-        prNumber: pr.number,
-        sha,
-        phase: classification.phase,
-        builder: classification.builder,
-        reviewer,
-        issueNumber: classification.issue_number,
-        minRunId: classification.review_min_run_id,
-        minRunAttempt: classification.review_min_run_attempt,
-      });
-      if (found.ok) blocking.push(...found.receipt.blocking.map((item) => ({ reviewer, ...item })));
-    } catch {
-      // 历史回执只提供复审线索；当前 SHA 的双审仍照常执行。
-      console.warn(`未能读取 PR #${pr.number} 上轮 ${reviewer} 的审核意见`);
+  const limit = 10;
+  ensureCommitsLocal(pr, [headSha], cwd);
+  if (hasLocalCommit(headSha, cwd)) {
+    const localRaw = runGit(['rev-list', '--first-parent', '-n', '20', `${headSha}^`], { cwd, allowFailure: true });
+    if (localRaw) {
+      const out = [];
+      for (const sha of localRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
+        if (sha === baseSha) break;
+        out.push(sha);
+        if (sha === revisionBaseSha || out.length >= limit) break;
+      }
+      if (out.length) return out;
     }
   }
-  return blocking.length ? { sha, blocking } : null;
+  let rows = null;
+  try {
+    rows = await fetchPullCommitsOnce(api, pr, commitCache);
+  } catch {
+    return [];
+  }
+  if (!rows) return [];
+  const bySha = new Map(rows.filter((row) => row?.sha).map((row) => [row.sha, row]));
+  // 提交列表缺少固定 head 时跳过历史线索恢复；存在时严格沿第一父链收集，排除合并旁支。
+  if (!bySha.has(headSha)) return [];
+  const out = [];
+  const visited = new Set([headSha]);
+  let cur = firstParentSha(bySha.get(headSha));
+  while (cur && bySha.has(cur) && !visited.has(cur) && cur !== baseSha && out.length < limit) {
+    visited.add(cur);
+    out.push(cur);
+    if (cur === revisionBaseSha) break;
+    cur = firstParentSha(bySha.get(cur));
+  }
+  return out;
+}
+
+async function readPreviousBlocking(api, pr, classification, reviewers, commitCache) {
+  const candidates = await collectPreviousCommits(api, pr, classification.marker, commitCache);
+  const pending = new Set(reviewers);
+  let latestSha = null;
+  const sources = {};
+  const blocking = [];
+  for (const sha of candidates) {
+    if (pending.size === 0) break;
+    for (const reviewer of [...pending]) {
+      try {
+        const found = await api.findReceipt({
+          prNumber: pr.number,
+          sha,
+          phase: classification.phase,
+          builder: classification.builder,
+          reviewer,
+          issueNumber: classification.issue_number,
+          minRunId: classification.review_min_run_id,
+          minRunAttempt: classification.review_min_run_attempt,
+        });
+        if (found.ok) {
+          pending.delete(reviewer);
+          if (!latestSha) latestSha = sha;
+          sources[reviewer] = sha;
+          for (const item of found.receipt.blocking) {
+            blocking.push({ reviewer, ...item, ...(sha !== latestSha ? { sha } : {}) });
+          }
+        }
+      } catch {
+        // 历史回执只提供复审线索；当前 SHA 的双审仍照常执行。
+        console.warn(`未能读取 PR #${pr.number} 上轮 ${reviewer} 的审核意见`);
+      }
+    }
+  }
+  if (!latestSha) return null;
+  return { sha: latestSha, sources, blocking };
 }
 
 function projectVersion() {
@@ -362,7 +471,8 @@ export async function prepare(args, options = {}) {
     if (!classification.managed) throw new Error('该 PR 不是三工具纳管 PR，拒绝 review_pr');
     if (classification.error) throw new Error(classification.error);
     if (!classification.builder) throw new Error('纳管标记缺少有效 Builder');
-    const revisionsUsed = await countPullRevisions(api, pr, classification.marker);
+    const commitCache = { loaded: false, rows: null };
+    const revisionsUsed = await countPullRevisions(api, pr, classification.marker, commitCache);
     const reviewers = legalReviewers(classification.builder);
     const fullReview = String(args['full-review'] || '') === 'true';
     const toRun = [];
@@ -558,8 +668,8 @@ export async function prepare(args, options = {}) {
       revisions_used: revisionsUsed,
       full_review: fullReview,
     });
-    if (revisionsUsed > 0 && toRun.length) {
-      context.previous_review = await readPreviousBlocking(api, pr, classification, toRun);
+    if (!fullReview && toRun.length) {
+      context.previous_review = await readPreviousBlocking(api, pr, classification, reviewers, commitCache);
     }
     if (fullReview) {
       // 全量复审在门禁受理后才推进轮次，以本次运行/尝试作为归档读取原始回执的轮次下限。
@@ -717,7 +827,22 @@ export function renderPrompt(args) {
   vars.PROJECT_RULES = PROJECT_RULES;
   vars.PLAN_PATH = planPath || '（无）';
   vars.PLAN_CONTENT = planPath ? readText(join(WORKSPACE(), planPath)) : '（无）';
-  vars.PREVIOUS_REVIEW = context.previous_review ? JSON.stringify(context.previous_review, null, 2) : '（无）';
+  if (context.previous_review) {
+    const prev = context.previous_review;
+    const reviewer = args.reviewer ? String(args.reviewer) : '';
+    const renderedPrev = reviewer
+      ? {
+        ...prev,
+        self_previous_sha: prev.sources && typeof prev.sources === 'object'
+          && typeof prev.sources[reviewer] === 'string' && prev.sources[reviewer]
+          ? prev.sources[reviewer]
+          : null,
+      }
+      : prev;
+    vars.PREVIOUS_REVIEW = JSON.stringify(renderedPrev, null, 2);
+  } else {
+    vars.PREVIOUS_REVIEW = '（无）';
+  }
   let text = readText(templateFile);
   if (!text) throw new Error(`提示词模板为空或不存在：${templateFile}`);
   // 只检查模板自身的占位符；展开后的正文（Issue/方案/修订输入）可能包含 {{示例}}，不得二次扫描。
