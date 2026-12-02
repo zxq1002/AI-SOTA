@@ -343,6 +343,13 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
   assert.deepEqual(auto.on.pull_request_target, { types: ['closed'], branches: ['main'] });
   const dispatch = auto.jobs.dispatch;
   assert.equal(dispatch['runs-on'], 'ubuntu-latest');
+  assert.deepEqual(dispatch.permissions, {
+    contents: 'read',
+    issues: 'write',
+    'pull-requests': 'write',
+    actions: 'write',
+    statuses: 'read',
+  });
   const checkout = dispatch.steps.find((step) => step.uses?.startsWith('actions/checkout@'));
   assert.equal(checkout.with.ref, 'main');
   assert.equal(checkout.with['persist-credentials'], false);
