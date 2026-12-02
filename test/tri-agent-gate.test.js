@@ -2789,6 +2789,7 @@ test('四份真实提示词均内联规则，首轮为 0，自动修订收到对
       assert.match(prompt, /具体触发路径.*最小修正方式/);
       assert.match(prompt, /自动修订后的复审优先核实上轮阻塞/);
       assert.match(prompt, /维护者手动修复提交同样适用/);
+      assert.match(prompt, /此前漏审的 Issue 核心验收或项目硬性交付缺口/);
       if (name === 'review-code') {
         assert.match(prompt, /已合并方案明确的架构路线、范围与非目标视为既定基线/);
       }
@@ -2969,7 +2970,7 @@ test('首轮提交不回查父提交回执，本地缺少提交历史时通过 l
   assert.equal(firstPrepared.previous_review, null);
   assert.deepEqual(firstLookups.map((e) => e.sha), [SHA, SHA]);
 
-  // 2) 本地工作区不含 PR 分支提交历史时，通过 listPullCommits 找到远端祖先阻塞回执
+  // 2) 本地工作区不含 PR 分支提交历史时，通过 listPullCommits 沿第一父链找回远端祖先阻塞回执
   const remotePrev = '1'.repeat(40);
   const remoteFix = '2'.repeat(40);
   await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
@@ -2985,7 +2986,10 @@ test('首轮提交不回查父提交回执，本地缺少提交历史时通过 l
       async getIssue() { return { title: '远端回退', body: '回退' }; },
       async listPullCommits() {
         listCalls += 1;
-        return [{ sha: remotePrev, commit: { message: 'initial' } }, { sha: remoteFix, commit: { message: 'manual fix' } }];
+        return [
+          { sha: remotePrev, commit: { message: 'initial' }, parents: [] },
+          { sha: remoteFix, commit: { message: 'manual fix' }, parents: [{ sha: remotePrev }] },
+        ];
       },
       async findReceipt({ sha, reviewer }) {
         if (sha !== remotePrev) return { ok: false };
@@ -2995,11 +2999,331 @@ test('首轮提交不回查父提交回执，本地缺少提交历史时通过 l
     },
   });
   const remotePrepared = JSON.parse(readFileSync(context, 'utf8'));
-  // countPullRevisions（无 revision_base_sha 时）与 collectPreviousCommits 共调用 listPullCommits
+  // countPullRevisions（无 revision_base_sha 时）与 collectPreviousCommits 共享缓存，仅调用 1 次 listPullCommits
   assert.ok(listCalls >= 1);
   assert.deepEqual(remotePrepared.previous_review, {
     sha: remotePrev,
     blocking: [{ reviewer: 'codex', location: `${path}:3`, detail: '远端祖先阻塞' }],
+  });
+});
+
+test('按 Reviewer 分别追溯最近有效回执：单家批准不截断另一家历史阻塞，双家批准保留比较基准', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-per-reviewer-lookup-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = 'docs/plans/issue-88-demo.md';
+  const branch = 'design/issue-88-demo';
+  const context = join(dir, 'context.json');
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(dir, path), 'A\n');
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const commit = (...args) => git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', ...args);
+  git('init', '-q');
+  git('add', '.');
+  commit('-m', 'A');
+  const shaA = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, path), 'B\n');
+  commit('-am', 'B');
+  const shaB = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, path), 'C\n');
+  commit('-am', 'C');
+  const shaC = git('rev-parse', 'HEAD');
+
+  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+  const applyEnv = (values) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  applyEnv(env);
+  t.after(() => applyEnv(previousEnv));
+
+  // 场景 1：A 有 OpenCode 阻塞 + Codex 旧阻塞；B 仅归档 Codex APPROVE；C 为手动修复
+  const calls1 = [];
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
+          head: { ref: branch, sha: shaC },
+        });
+      },
+      async getIssue() { return { title: '按席位回溯', body: '验证不遗漏缺席方阻塞' }; },
+      async findReceipt({ sha, reviewer }) {
+        calls1.push([sha, reviewer]);
+        if (sha === shaB && reviewer === 'codex') {
+          return { ok: true, receipt: { verdict: 'APPROVE', blocking: [] } };
+        }
+        if (sha === shaA && reviewer === 'codex') {
+          return { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ location: `${path}:1`, detail: 'Codex旧阻塞不应带回' }] } };
+        }
+        if (sha === shaA && reviewer === 'opencode') {
+          return { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ location: `${path}:2`, detail: 'OpenCode待修复阻塞' }] } };
+        }
+        return { ok: false };
+      },
+    },
+  });
+  const res1 = JSON.parse(readFileSync(context, 'utf8'));
+  assert.deepEqual(calls1, [
+    [shaC, 'codex'], [shaC, 'opencode'],
+    [shaB, 'codex'], [shaB, 'opencode'],
+    [shaA, 'opencode'],
+  ]);
+  assert.deepEqual(res1.previous_review, {
+    sha: shaB,
+    sources: { codex: shaB, opencode: shaA },
+    blocking: [{ reviewer: 'opencode', location: `${path}:2`, detail: 'OpenCode待修复阻塞', sha: shaA }],
+  });
+
+  // 场景 2：B 上两家均 APPROVE、C 为后续提交 → 保留 sha: shaB 与 blocking: [] 作为增量比较基准
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
+          head: { ref: branch, sha: shaC },
+        });
+      },
+      async getIssue() { return { title: '双家批准基准', body: '验证保留对比 SHA' }; },
+      async findReceipt({ sha }) {
+        if (sha === shaB) return { ok: true, receipt: { verdict: 'APPROVE', blocking: [] } };
+        return { ok: false };
+      },
+    },
+  });
+  const res2 = JSON.parse(readFileSync(context, 'utf8'));
+  assert.deepEqual(res2.previous_review, { sha: shaB, blocking: [] });
+});
+
+test('现行带 revision_base_sha 标记在本地缺少 head 时自动补取并核对祖先链路，无法补取或分叉仍 Fail-Closed', async (t) => {
+  const path = 'docs/plans/issue-88-demo.md';
+  const branch = 'design/issue-88-demo';
+
+  // 1) 工作副本只有 A、缺 B，但存在 origin 裸仓 → 自动 fetch 固定 SHA B 完成祖先校验、计数与回溯（不调 listPullCommits）
+  const bare = mkdtempSync(join(tmpdir(), 'tri-bare-origin-'));
+  const author = mkdtempSync(join(tmpdir(), 'tri-author-'));
+  const runner = mkdtempSync(join(tmpdir(), 'tri-runner-'));
+  t.after(() => {
+    rmSync(bare, { recursive: true, force: true });
+    rmSync(author, { recursive: true, force: true });
+    rmSync(runner, { recursive: true, force: true });
+  });
+  const run = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const cmt = (cwd, ...args) => run(cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', ...args);
+  run(bare, 'init', '--bare', '-q');
+  run(author, 'init', '-q', '-b', 'main');
+  mkdirSync(join(author, '.github'), { recursive: true });
+  mkdirSync(join(author, 'docs/plans'), { recursive: true });
+  writeFileSync(join(author, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(author, path), 'A\n');
+  run(author, 'add', '.');
+  cmt(author, '-m', 'base A');
+  const shaA = run(author, 'rev-parse', 'HEAD');
+  run(author, 'remote', 'add', 'origin', bare);
+  run(author, 'push', '-q', 'origin', 'main');
+  run(author, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
+
+  // runner 仅克隆了 main（包含 A，尚未拉取分支上的 B）
+  run(runner, 'clone', '-q', bare, '.');
+  const context = join(runner, 'context.json');
+
+  // author 继续提交自动修订并推送 B（runner 本地尚无 B）
+  writeFileSync(join(author, path), 'B\n');
+  cmt(author, '-am', 'revise B', '-m', 'Tri-Agent-Revision: 1');
+  const shaB = run(author, 'rev-parse', 'HEAD');
+  run(author, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
+
+  const env = { GITHUB_WORKSPACE: runner, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+  const applyEnv = (values) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  applyEnv(env);
+  t.after(() => applyEnv(previousEnv));
+
+  let listCalls = 0;
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
+          head: { ref: branch, sha: shaB },
+        });
+      },
+      async getIssue() { return { title: '补取固定head', body: '验证fetch' }; },
+      async listPullCommits() { listCalls += 1; return []; },
+      async findReceipt({ sha, reviewer }) {
+        if (sha === shaA && reviewer === 'codex') {
+          return { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ location: `${path}:1`, detail: '来自A的阻塞' }] } };
+        }
+        return { ok: false };
+      },
+    },
+  });
+  const fetchedPrepared = JSON.parse(readFileSync(context, 'utf8'));
+  assert.equal(listCalls, 0);
+  assert.equal(fetchedPrepared.revisions_used, 1);
+  assert.deepEqual(fetchedPrepared.previous_review, {
+    sha: shaA,
+    blocking: [{ reviewer: 'codex', location: `${path}:1`, detail: '来自A的阻塞' }],
+  });
+
+  // 2) 本地缺 PR 提交且无远端可用时，按模拟 API 第一父链计数与回溯；断链或分叉仍 Fail-Closed 抛错
+  const offline = mkdtempSync(join(tmpdir(), 'tri-offline-fallback-'));
+  t.after(() => rmSync(offline, { recursive: true, force: true }));
+  mkdirSync(join(offline, '.github'), { recursive: true });
+  mkdirSync(join(offline, 'docs/plans'), { recursive: true });
+  writeFileSync(join(offline, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(offline, path), 'offline\n');
+  process.env.GITHUB_WORKSPACE = offline;
+  const offlineContext = join(offline, 'context.json');
+  const remoteA = '1'.repeat(40);
+  const remoteB = '2'.repeat(40);
+  let offlineListCalls = 0;
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': offlineContext }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: remoteA }),
+          head: { ref: branch, sha: remoteB },
+        });
+      },
+      async getIssue() { return { title: '离线现行标记回退', body: '第一父链' }; },
+      async listPullCommits() {
+        offlineListCalls += 1;
+        return [
+          { sha: remoteA, commit: { message: 'initial' }, parents: [] },
+          { sha: remoteB, commit: { message: 'fix\n\nTri-Agent-Revision: 1' }, parents: [{ sha: remoteA }] },
+        ];
+      },
+      async findReceipt({ sha, reviewer }) {
+        if (sha === remoteA && reviewer === 'codex') {
+          return { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ location: `${path}:2`, detail: '离线第一父链阻塞' }] } };
+        }
+        return { ok: false };
+      },
+    },
+  });
+  const offlinePrepared = JSON.parse(readFileSync(offlineContext, 'utf8'));
+  assert.equal(offlineListCalls, 1);
+  assert.equal(offlinePrepared.revisions_used, 1);
+  assert.deepEqual(offlinePrepared.previous_review, {
+    sha: remoteA,
+    blocking: [{ reviewer: 'codex', location: `${path}:2`, detail: '离线第一父链阻塞' }],
+  });
+
+  // 断链或不可达提交（无法沿第一父链追溯至 remoteA）必须 Fail-Closed 抛错
+  await assert.rejects(
+    prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+      api: {
+        async getPull() {
+          return pr({
+            body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
+            head: { ref: branch, sha: 'f'.repeat(40) },
+          });
+        },
+        async getIssue() { return { title: '缺失拒绝', body: '无法追溯' }; },
+        async listPullCommits() { return [{ sha: 'f'.repeat(40), commit: { message: 'orphan' }, parents: [{ sha: 'e'.repeat(40) }] }]; },
+        async findReceipt() { return { ok: false }; },
+      },
+    }),
+    /无法追溯到初始 SHA/,
+  );
+});
+
+test('远端列表缺少固定 head 或存在合并旁支时，跳过错位回执且只沿第一父链选取基准', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-merge-sidebranch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = 'docs/plans/issue-88-demo.md';
+  const branch = 'design/issue-88-demo';
+  const context = join(dir, 'context.json');
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(dir, path), '方案\n');
+  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+  const applyEnv = (values) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  applyEnv(env);
+  t.after(() => applyEnv(previousEnv));
+
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const shaC = 'c'.repeat(40);
+  const shaSide = 'd'.repeat(40);
+  const shaM = 'e'.repeat(40);
+
+  // 1) 旧标记远端列表只含 A、C（缺少固定 head B），即使 C 有回执也跳过历史恢复
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path }),
+          head: { ref: branch, sha: shaB },
+        });
+      },
+      async getIssue() { return { title: '缺失head跳过', body: '不认C' }; },
+      async listPullCommits() {
+        return [
+          { sha: shaA, commit: { message: 'A' }, parents: [] },
+          { sha: shaC, commit: { message: 'C' }, parents: [{ sha: shaA }] },
+        ];
+      },
+      async findReceipt({ sha }) {
+        if (sha === shaC) {
+          return { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ location: `${path}:1`, detail: '旁支C回执不应采用' }] } };
+        }
+        return { ok: false };
+      },
+    },
+  });
+  const missingHeadRes = JSON.parse(readFileSync(context, 'utf8'));
+  assert.equal(missingHeadRes.previous_review, null);
+
+  // 2) 含合并提交 M（parents: [shaA, shaSide]），且 listPullCommits 顺序上 shaSide 紧邻 M 之前：仅沿第一父链选中 shaA
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': context }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path }),
+          head: { ref: branch, sha: shaM },
+        });
+      },
+      async getIssue() { return { title: '合并分支第一父链', body: '排除旁支' }; },
+      async listPullCommits() {
+        return [
+          { sha: shaA, commit: { message: 'A' }, parents: [] },
+          { sha: shaSide, commit: { message: 'Side' }, parents: [] },
+          { sha: shaM, commit: { message: 'Merge Side into branch' }, parents: [{ sha: shaA }, { sha: shaSide }] },
+        ];
+      },
+      async findReceipt({ sha, reviewer }) {
+        if (sha === shaSide) {
+          return { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ location: `${path}:9`, detail: '旁支阻塞不得选入' }] } };
+        }
+        if (sha === shaA && reviewer === 'codex') {
+          return { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ location: `${path}:4`, detail: '第一父链A阻塞' }] } };
+        }
+        return { ok: false };
+      },
+    },
+  });
+  const mergeRes = JSON.parse(readFileSync(context, 'utf8'));
+  assert.deepEqual(mergeRes.previous_review, {
+    sha: shaA,
+    blocking: [{ reviewer: 'codex', location: `${path}:4`, detail: '第一父链A阻塞' }],
   });
 });
 
