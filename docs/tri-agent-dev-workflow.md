@@ -96,8 +96,9 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 | `prepare` | GitHub-hosted | `contents: read`、`pull-requests: read`、`issues: read`、`actions: write`、`statuses: read` |
 | `build` / `review` / `revise` | 自托管 | `contents: read`，`persist-credentials: false` |
 | `publish` / `publish-revision` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: read`、`actions: write` |
-| `tri-agent-gate / evaluate-gate` | GitHub-hosted | `contents: read`、`statuses: write`、`pull-requests: write`、`issues: read`、`actions: read` |
+| `archive` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: write`、`actions: write` |
 | `dispatch-review` | GitHub-hosted | `pull-requests: write`、`issues: write`、`actions: write` |
+| `tri-agent-gate / evaluate-gate` | GitHub-hosted | `contents: read`、`statuses: write`、`pull-requests: write`、`issues: read`、`actions: read` |
 | `tri-agent-auto / dispatch` | GitHub-hosted | `contents: read`、`pull-requests: read`、`statuses: read`、`issues: write`、`actions: write` |
 
 可信发布 Job 只从 `main` 加载控制脚本，不执行 PR 代码、不 `npm install` 待审仓库。模型 Job 在 `review` / `revise` 阶段从 `main` 取提示词与校验脚本，避免被待审分支篡改。
