@@ -146,22 +146,25 @@ function bindingsEqual(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function unclosedHtmlBlock(token, lines) {
-  if (!token || token.type !== 'html_block' || !Array.isArray(token.map) || token.map[1] < lines.length - 1) return false;
+function unclosedHtmlBlock(token) {
+  if (!token || token.type !== 'html_block' || !Array.isArray(token.map)) return false;
   const content = String(token.content || '');
-  if (/^<(?:pre|script|style|textarea)\b/i.test(content)
-      && !/<\/(?:pre|script|style|textarea)>/i.test(content)) return true;
-  if (content.startsWith('<!--') && !content.includes('-->')) return true;
-  if (content.startsWith('<?') && !content.includes('?>')) return true;
-  if (content.startsWith('<![CDATA[') && !content.includes(']]>')) return true;
-  if (/^<![A-Z]/i.test(content) && !content.includes('>')) return true;
+  // CommonMark 允许 HTML 块起始行前置 0–3 个空格；markdown-it 的 content 会保留这些空格。
+  const trimmed = content.replace(/^[ \t]{0,3}/, '');
+  const tag = /^<(pre|script|style|textarea)\b/i.exec(trimmed);
+  if (tag) return !new RegExp('</' + tag[1] + '>', 'i').test(content);
+  if (trimmed.startsWith('<!--')) return !content.includes('-->');
+  if (trimmed.startsWith('<?')) return !content.includes('?>');
+  if (trimmed.startsWith('<![CDATA[')) return !content.includes(']]>');
+  if (/^<![A-Z]/i.test(trimmed)) return !content.includes('>');
   return false;
 }
 
 function analyzeEnBlock(pair, md) {
   const content = String(pair.en.content || '');
   if (!content.trim()) return null;
-  if (/\[\^[^\]]+\]/.test(content)) return null; // 脚注引用/定义一律保守保留，避免与围栏外定义互相影响。
+  // 单次线性扫描：任何脚注引用/定义都保守保留，避免与围栏外定义互相影响（不做回溯正则）。
+  if (content.includes('[^')) return null;
   const norm = normalize(content);
   const env = {};
   const tokens = md.parse(norm, env);
@@ -169,7 +172,7 @@ function analyzeEnBlock(pair, md) {
   const lines = norm.split('\n');
   for (const token of tokens) {
     if (token.type === 'fence' && !isClosedFence(token, lines)) return null;
-    if (unclosedHtmlBlock(token, lines)) return null;
+    if (unclosedHtmlBlock(token)) return null;
   }
   return { bindings: collectBindings(tokens) };
 }
@@ -259,39 +262,127 @@ function tryFullParse(text, md, budget) {
   }
 }
 
+function shiftOriginalLine(line, oldRanges) {
+  let delta = 0;
+  for (const range of oldRanges) {
+    if (range.oldEnd <= line) delta += range.delta;
+  }
+  return line + delta;
+}
+
+// 把候选稿 token 划分为“替换区切片”和“未改动区”。任何只覆盖替换区一部分的 token
+// 都意味着展开内容与围栏外结构发生了跨界合并（例如相邻有序列表被并成同一列表），直接拒绝。
+function classifyCandidateTokens(tokens, regions) {
+  const slices = regions.map(() => []);
+  const outside = [];
+  const openRegion = new Map();
+  for (const token of tokens) {
+    let region = -1;
+    if (token.nesting === -1) {
+      region = openRegion.has(token.level) ? openRegion.get(token.level) : -1;
+    } else {
+      const parentRegion = token.level > 0 && openRegion.has(token.level - 1)
+        ? openRegion.get(token.level - 1) : -1;
+      if (Array.isArray(token.map)) {
+        let inside = -1;
+        let spanning = false;
+        for (let index = 0; index < regions.length; index += 1) {
+          const reg = regions[index];
+          const overlaps = token.map[1] > reg.start && token.map[0] < reg.end;
+          if (!overlaps) continue;
+          if (token.map[0] >= reg.start && token.map[1] <= reg.end) {
+            inside = index;
+          } else if (token.map[0] < reg.start && token.map[1] > reg.end) {
+            spanning = true;
+          } else {
+            return { ok: false };
+          }
+        }
+        if (inside >= 0) region = inside;
+        else if (spanning) region = -1;
+        else region = parentRegion;
+      } else {
+        region = parentRegion;
+      }
+    }
+    if (token.nesting === 1) openRegion.set(token.level, region);
+    if (region >= 0) slices[region].push(token);
+    else outside.push(token);
+  }
+  return { ok: true, slices, outside };
+}
+
+function unchangedTokens(tokens, oldRanges) {
+  const out = [];
+  for (const token of tokens) {
+    let replaced = false;
+    if (Array.isArray(token.map)) {
+      for (const range of oldRanges) {
+        if (token.map[0] >= range.oldStart && token.map[1] <= range.oldEnd) {
+          replaced = true;
+          break;
+        }
+      }
+    }
+    if (!replaced) out.push(token);
+  }
+  return out;
+}
+
 function verifyCandidate(candidate, original, md, budget, needsSentinel) {
   const parsed = tryFullParse(candidate.text, md, budget);
   if (!parsed.ok) return parsed;
   if (!envRefsEqual(original.env, parsed.env)) return { ok: false };
   const candNorm = normalize(candidate.text);
   const candLines = candNorm.split('\n');
-  const slices = candidate.regions.map(() => []);
-  let regionIndex = 0;
-  for (const token of parsed.tokens) {
-    if (!Array.isArray(token.map)) continue;
-    while (regionIndex < candidate.regions.length && token.map[0] >= candidate.regions[regionIndex].end) regionIndex += 1;
-    if (regionIndex >= candidate.regions.length) break;
-    const region = candidate.regions[regionIndex];
-    if (token.map[0] >= region.start && token.map[1] <= region.end) slices[regionIndex].push(token);
+  const oldRanges = candidate.regions.map((region) => {
+    const oldStart = region.entry.pair.en.map[0];
+    const oldEnd = region.entry.pair.zh.map[1];
+    return { oldStart, oldEnd, delta: (region.end - region.start) - (oldEnd - oldStart) };
+  });
+  const classified = classifyCandidateTokens(parsed.tokens, candidate.regions);
+  if (!classified.ok) return { ok: false };
+  // 未改动区间必须与原稿完全同构：类型、标签、层级一致，map 按累计行差精确偏移。
+  const originalOutside = unchangedTokens(original.tokens, oldRanges);
+  if (originalOutside.length !== classified.outside.length) return { ok: false };
+  for (let index = 0; index < originalOutside.length; index += 1) {
+    const before = originalOutside[index];
+    const after = classified.outside[index];
+    if (before.type !== after.type || before.tag !== after.tag || before.level !== after.level) return { ok: false };
+    const beforeMap = Array.isArray(before.map);
+    const afterMap = Array.isArray(after.map);
+    if (beforeMap !== afterMap) return { ok: false };
+    if (beforeMap && (after.map[0] !== shiftOriginalLine(before.map[0], oldRanges)
+        || after.map[1] !== shiftOriginalLine(before.map[1], oldRanges))) return { ok: false };
   }
   for (let index = 0; index < candidate.regions.length; index += 1) {
     const region = candidate.regions[index];
-    const slice = slices[index];
+    const slice = classified.slices[index];
     if (!slice.length) return { ok: false };
     const level = region.entry.pair.en.level;
     if (slice[0].level !== level || slice.some((token) => token.level < level)) return { ok: false };
     for (const token of slice) {
       if (token.type === 'fence' && !isClosedFence(token, candLines)) return { ok: false };
-      if (unclosedHtmlBlock(token, candLines)) return { ok: false };
+      if (unclosedHtmlBlock(token)) return { ok: false };
     }
     if (!bindingsEqual(collectBindings(slice), region.entry.bindings)) return { ok: false };
   }
   if (needsSentinel) {
-    const base = candidate.text.endsWith('\n') ? candidate.text : candidate.text + '\n';
-    const sentinel = tryFullParse(base + '\n' + SENTINEL + '\n', md, budget);
+    const sentinel = tryFullParse(normalize(candidate.text) + '\n' + SENTINEL + '\n', md, budget);
     if (!sentinel.ok) return sentinel;
-    const inline = [...sentinel.tokens].reverse().find((token) => token.type === 'inline');
-    if (!inline || String(inline.content || '').trim() !== SENTINEL) return { ok: false };
+    let index = -1;
+    for (let i = sentinel.tokens.length - 1; i >= 0; i -= 1) {
+      const token = sentinel.tokens[i];
+      if (token.type === 'inline' && String(token.content || '').trim() === SENTINEL) {
+        index = i;
+        break;
+      }
+    }
+    if (index < 1 || index + 1 >= sentinel.tokens.length) return { ok: false };
+    const open = sentinel.tokens[index - 1];
+    const close = sentinel.tokens[index + 1];
+    if (open.type !== 'paragraph_open' || open.level !== 0) return { ok: false };
+    if (close.type !== 'paragraph_close' || close.level !== 0) return { ok: false };
   }
   return { ok: true };
 }

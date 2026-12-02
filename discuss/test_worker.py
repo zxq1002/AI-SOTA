@@ -1,4 +1,5 @@
 """讨论执行器的纯逻辑测试：python3 -m unittest discuss/test_worker.py（npm test 会一并运行）"""
+import hashlib
 import json
 import re
 import os
@@ -2549,6 +2550,140 @@ class BilingualReportReview(unittest.TestCase):
         w.count_report_body = lambda _text: None
         materials = w.review_materials(wd, {"report_file": "final/report.md"})
         self.assertEqual(materials["original"], original)
+
+    def test_ensure_workdir_rejects_forged_bilingual_with_empty_markdown(self):
+        topic = {"id": 46, "publicId": "forged", "title": "伪造", "body": "说明", "kind": "report_review",
+                 "review": {"markdown": "   ", "bilingual": {"markdown": "# 英文", "detected": True, "stripped": True}}}
+        with self.assertRaises(ValueError):
+            worker.ensure_workdir(topic)
+
+    def test_pinned_record_and_blob_tampering_fail_closed(self):
+        original = '# 报告\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文\n```'
+        stripped = '# 报告\n\nEnglish body.\n'
+        topic = self.make_topic(original, {"markdown": stripped, "detected": True, "stripped": True},
+                                topic_id=47, public_id="tamper")
+        worker.ensure_workdir(topic)
+        index = self.state / "report-review-inputs.json"
+        data = json.loads(index.read_text())
+        key = next(iter(data))
+        digest = data[key]["sha256"]
+
+        blob = self.state / "report-review-inputs" / f"{digest}.md"
+        blob.write_text("被篡改的输入")
+        with self.assertRaises(RuntimeError):
+            worker.ensure_workdir(topic)
+
+        blob.unlink()
+        with self.assertRaises(RuntimeError):
+            worker.ensure_workdir(topic)
+
+        # 还原 blob，损坏索引结构同样 fail-closed
+        blob.write_text(stripped)
+        broken = dict(data[key])
+        broken["detected"] = "yes"
+        index.write_text(json.dumps({key: broken}))
+        with self.assertRaises(RuntimeError):
+            worker.load_pinned_review_input(topic)
+
+        index.write_text("{不是合法 JSON")
+        with self.assertRaises(RuntimeError):
+            worker.load_pinned_review_input(topic)
+
+    def test_progress_without_pin_mismatch_and_symlinked_research_fail_closed(self):
+        original = '# 报告\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文\n```'
+        generic = {"id": 48, "publicId": "mismatch", "title": "旧工作目录", "body": "说明"}
+        wd = worker.ensure_workdir(generic)
+        worker.safe_write(wd, "input", "report.md", data="无法核对的其他内容")
+        worker.safe_write(wd, "sota", "research.md", data="已有研究记录")
+        topic = self.make_topic(original, topic_id=48, public_id="mismatch")
+        with self.assertRaises(RuntimeError):
+            worker.ensure_workdir(topic)
+
+        other = {"id": 49, "publicId": "symlink", "title": "符号链接", "body": "说明"}
+        link_wd = worker.ensure_workdir(other)
+        target = Path(self.tmp.name) / "outside-research.md"
+        target.write_text("外部文件")
+        (link_wd / "sota" / "research.md").symlink_to(target)
+        linked = self.make_topic(original, topic_id=49, public_id="symlink")
+        with self.assertRaises(OSError):
+            worker.ensure_workdir(linked)
+
+    def test_pinned_stripped_input_survives_complete_cancel_requeue_and_downgrade(self):
+        original = '# 报告\n\n中文导语\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文\n```'
+        stripped = '# 报告\n\n中文导语\n\nEnglish body.\n'
+        topic = self.make_topic(original, {"markdown": stripped, "detected": True, "stripped": True},
+                                topic_id=50, public_id="lifecycle")
+        wd = worker.ensure_workdir(topic)
+        # 模拟讨论已完成后再取消并重新排队：状态目录中的固定记录必须继续生效。
+        for key, _, _ in worker.STAGES:
+            if key != "final":
+                worker.safe_write(wd, "sota", "stages", f"{key}.json",
+                                  data=json.dumps({"status": "done", "need_next_round": True}))
+        requeued = self.make_topic(original, None, topic_id=50, public_id="lifecycle")
+        requeued["status"] = "queued"
+        self.assertEqual(worker.ensure_workdir(requeued), wd)
+        self.assertEqual((wd / "input" / "report.md").read_text(), stripped)
+        self.assertIn("已剥离", worker.build_prompt(wd, "r1", requeued))
+
+        # 站点回退后预处理降级为 stripped=False：仍沿用已固定的剥离稿与提示口径。
+        degraded = self.make_topic(original, {"markdown": original, "detected": True, "stripped": False},
+                                   topic_id=50, public_id="lifecycle")
+        self.assertEqual(worker.ensure_workdir(degraded), wd)
+        self.assertEqual((wd / "input" / "report.md").read_text(), stripped)
+        prompt = worker.build_prompt(wd, "r1", degraded)
+        self.assertIn("已剥离", prompt)
+        self.assertIn("纯中文", prompt)
+
+    def test_new_report_review_after_rollback_starts_clean_from_r1(self):
+        original = '# 报告\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文\n```'
+        stripped = '# 报告\n\nEnglish body.\n'
+        w = worker.Worker()
+        # 两类旧剥离态议题：回滚前已 cancelled 与回滚中取消；两者都按新建 report_review 处理。
+        for old_id, old_public, new_id, new_public in (
+            (51, "oldcancelled", 52, "newfromcancelled"),
+            (53, "oldcancelledagain", 54, "newfromcancelagain"),
+        ):
+            old = self.make_topic(original, {"markdown": stripped, "detected": True, "stripped": True},
+                                  topic_id=old_id, public_id=old_public)
+            old["status"] = "cancelled"
+            old_wd = worker.ensure_workdir(old)
+            worker.safe_write(old_wd, "sota", "stages", "r1.json", data=json.dumps({"status": "done"}))
+            identity = hashlib.sha256(worker._topic_key(old).encode()).hexdigest()
+            final_council = self.state / "final-council" / f"{identity}.json"
+            final_council.parent.mkdir(parents=True, exist_ok=True)
+            final_council.write_text(json.dumps({"seq": 3, "queuedAt": "2026-12-01T00:00:00Z",
+                                                 "sha256": "a" * 64, "prepared": True}))
+            final_review = self.state / "final-review" / old_wd.name
+            final_review.mkdir(parents=True, exist_ok=True)
+            (final_review / "3.json").write_text(json.dumps({
+                "topic": old_public, "passed": False, "requires_council": "true", "seq": 3,
+                "started_at": "2026-12-01T00:00:00Z", "valid": True, "message": "旧终审意见"}))
+            worker.save_report_snapshot(old, "final-council", "final.md", "旧终稿内容")
+
+            fresh = self.make_topic(original, None, topic_id=new_id, public_id=new_public)
+            started = []
+
+            def stage(wd, key, _started=started):
+                _started.append(key)
+                raise RuntimeError("停在首个阶段")
+
+            with patch.object(w, "run_stage", side_effect=stage), patch.object(w, "report"), \
+                    patch.object(worker, "api_retry"), \
+                    patch.object(w, "bind_model_config", lambda *a: None), \
+                    patch.object(worker, "freeze_locked_clauses", lambda *a: None), \
+                    patch.object(w, "restore_council_progress", lambda *a: None):
+                w.run_topic(fresh)
+
+            new_wd = worker.find_workdir(fresh)
+            self.assertIsNotNone(new_wd)
+            self.assertNotEqual(new_wd, old_wd)
+            self.assertEqual(started, ["r1"])
+            self.assertEqual((new_wd / "input" / "report.md").read_text(), original)
+            self.assertFalse(worker.stage_done(new_wd, "r1"))
+            checker = worker.Worker.__new__(worker.Worker)
+            checker.topic = fresh
+            self.assertIsNone(checker.load_final_council(new_wd, {}))
+            self.assertNotIn("旧终审意见", "".join(p.read_text() for p in new_wd.rglob("*") if p.is_file()))
 
 
 if __name__ == "__main__":

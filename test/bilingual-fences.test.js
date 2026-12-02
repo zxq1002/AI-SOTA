@@ -108,11 +108,107 @@ test('预处理：超大输入在前置解析前 O(1) 回退，解析异常 Fail
   assert.equal(safe.detected, false);
 });
 
-test('预处理：存在无法安全展开的配对时保留整篇，但不影响其他独立配对判定', () => {
-  const src = '# 标题\n\n[ref]: https://example.com/a\n\n```en\nSee [Evidence][ref].\n```\n\n```zh\n见证据。\n```\n';
+test('预处理：多对中仅剥离独立安全子集，引用反绑的配对保守保留', () => {
+  const src = '# 标题\n\n[ref]: https://example.com/a\n\n'
+    + '```en\nSafe English body.\n```\n\n```zh\n安全中文正文。\n```\n\n'
+    + '```en\nSee [Evidence][ref].\n```\n\n```zh\n见证据。\n```\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.detected, true);
+  assert.equal(out.stripped, true);
+  assert.equal(out.pairs, 2);
+  assert.equal(out.strippedPairs, 1);
+  assert.equal(out.preservedPairs, 1);
+  assert.ok(out.markdown.includes('Safe English body.'));
+  assert.ok(!out.markdown.includes('安全中文正文。'));
+  assert.ok(out.markdown.includes('[Evidence][ref]'));
+  assert.ok(out.markdown.includes('见证据。'));
+});
+
+test('预处理：表格内的行内链接绑定参与校验并可安全展开', () => {
+  const src = '# 报告\n\n```en\n| Claim | Source |\n| --- | --- |\n| Fact | [Source](https://example.com/a) |\n```\n\n'
+    + '```zh\n| 主张 | 来源 |\n| --- | --- |\n| 事实 | [来源](https://example.com/a) |\n```\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.detected, true);
+  assert.equal(out.stripped, true);
+  assert.ok(out.markdown.includes('[Source](https://example.com/a)'));
+  assert.ok(!out.markdown.includes('主张'));
+});
+
+test('预处理：表格内未定义引用链接/图片不得反绑围栏外定义', () => {
+  const src = '# 报告\n\n[ref]: https://example.com/outer\n\n'
+    + '```en\n| Claim | Source |\n| --- | --- |\n| Fact | [Evidence][ref] |\n```\n\n'
+    + '```zh\n| 主张 | 来源 |\n| --- | --- |\n| 事实 | 证据 |\n```\n';
   const out = preprocessBilingualForReview(src);
   assert.equal(out.detected, true);
   assert.equal(out.stripped, false);
-  assert.equal(out.strippedPairs, 0);
-  assert.equal(out.preservedPairs, 1);
+  assert.equal(out.markdown, src);
+  const image = src.replace('[Evidence][ref]', '![Evidence][ref]');
+  const imageOut = preprocessBilingualForReview(image);
+  assert.equal(imageOut.stripped, false);
+  assert.equal(imageOut.markdown, image);
+});
+
+test('预处理：英文围栏内引用定义不得覆盖围栏外定义', () => {
+  const src = '# 报告\n\n[ref]: https://example.com/outer\n\n'
+    + '```en\nSee [x][ref].\n\n[ref]: /english\n```\n\n```zh\n见 [x][ref]。\n```\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.detected, true);
+  assert.equal(out.stripped, false);
+  assert.equal(out.markdown, src);
+});
+
+test('预处理：英文内嵌闭合 Mermaid 保留且译文剥离', () => {
+  const src = '# 报告\n\n```en\nFlow:\n\n~~~mermaid\ngraph LR\nA --> B\n~~~\n```\n\n'
+    + '```zh\n流程：\n\n~~~mermaid\ngraph LR\nA --> B\n~~~\n```\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.detected, true);
+  assert.equal(out.stripped, true);
+  assert.ok(out.markdown.includes('Flow:'));
+  assert.ok(out.markdown.includes('~~~mermaid'));
+  assert.ok(!out.markdown.includes('流程：'));
+});
+
+test('预处理：跨替换边界合并有序列表的候选被拒绝', () => {
+  const src = '# 报告\n\n```en\nEvidence.\n\n7. English fact\n```\n\n'
+    + '```zh\n证据。\n\n7. 英文事实\n```\n\n42. 中文分析\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.detected, true);
+  assert.equal(out.stripped, false);
+  assert.equal(out.markdown, src);
+});
+
+test('预处理：相邻有序列表不得因跨对合并而同时展开', () => {
+  const src = '# 报告\n\n```en\n1. Alpha\n```\n\n```zh\n1. 甲\n```\n\n'
+    + '```en\n7. Beta\n```\n\n```zh\n7. 乙\n```\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.detected, true);
+  assert.ok(out.strippedPairs <= 1, '相邻有序列表被合并为同一列表');
+});
+
+test('预处理：英文内未闭合 HTML 块（含缩进/闭合标签不匹配）拒绝展开', () => {
+  for (const src of [
+    '# 报告\n\n```en\nEvidence.\n\n  <!-- unclosed\n```\n\n```zh\n证据\n```\n\n## 后续中文分析\n',
+    '# 报告\n\n```en\nEvidence.\n\n<pre>\nfoo\n</style>\n```\n\n```zh\n证据\n```\n\n## 后续中文分析\n',
+  ]) {
+    const out = preprocessBilingualForReview(src);
+    assert.equal(out.detected, true);
+    assert.equal(out.stripped, false, src);
+    assert.equal(out.markdown, src);
+  }
+});
+
+test('预处理：重解析预算不足时整篇保守保留', () => {
+  const src = '# 报告\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文。\n```\n';
+  const out = preprocessBilingualForReview(src, { maxFullReparses: 0 });
+  assert.equal(out.detected, true);
+  assert.equal(out.stripped, false);
+  assert.equal(out.markdown, src);
+});
+
+test('预处理：大量未闭合脚注起始符按线性路径安全处理', () => {
+  const filler = '[^'.repeat(50000);
+  const src = '```en\n' + filler + '\n```\n\n```zh\n中文\n```\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(typeof out.markdown, 'string');
+  assert.equal(out.detected, true);
 });
