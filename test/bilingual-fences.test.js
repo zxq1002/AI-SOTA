@@ -64,6 +64,34 @@ test('预处理：保留围栏外中文与英文原文，仅剥离可安全展�
   assert.match(out.markdown, /English body\.\n/);
 });
 
+test('预处理：顶层围栏的缩进不把英文段落变成代码块', () => {
+  const src = '# 报告\n\n  ```en\n    English evidence.\n  ```\n\n  ```zh\n  中文译文。\n  ```\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.strippedPairs, 1);
+  assert.equal(out.markdown, '# 报告\n\n  English evidence.\n');
+  const tokens = new MarkdownIt().parse(out.markdown, {});
+  assert.ok(tokens.some((token) => token.type === 'inline' && token.content === 'English evidence.'));
+  assert.ok(!tokens.some((token) => token.type === 'code_block'));
+});
+
+test('预处理：列表缩进无法保持英文块类型时保守保留原配对', () => {
+  const src = '- 列表项\n\n   ```en\n      English evidence.\n   ```\n\n'
+    + '   ```zh\n   中文译文。\n   ```\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.detected, true);
+  assert.equal(out.stripped, false);
+  assert.equal(out.markdown, src);
+});
+
+test('预处理：保留英文原来已有的缩进代码块', () => {
+  const src = '  ```en\n  English evidence.\n\n      example()\n  ```\n\n  ```zh\n  中文译文。\n  ```\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.strippedPairs, 1);
+  assert.equal(out.markdown, 'English evidence.\n\n    example()\n');
+  const code = new MarkdownIt().parse(out.markdown, {}).find((token) => token.type === 'code_block');
+  assert.equal(code?.content, 'example()\n');
+});
+
 test('预处理：隔断失效、普通代码块与 Mermaid 保持原文逐字节不变', () => {
   for (const src of [
     '```en\na\n```\n\n隔断正文\n\n```zh\n甲\n```\n',

@@ -174,7 +174,8 @@ function analyzeEnBlock(pair, md) {
     if (token.type === 'fence' && !isClosedFence(token, lines)) return null;
     if (unclosedHtmlBlock(token)) return null;
   }
-  return { bindings: collectBindings(tokens) };
+  const codeBlocks = tokens.filter((token) => token.type === 'code_block').map((token) => token.content);
+  return { bindings: collectBindings(tokens), codeBlocks };
 }
 
 function splitPhysicalLines(text) {
@@ -205,7 +206,8 @@ function buildReplacement(pair, bodyLines, padMode) {
   const open = bodyLines[enStart];
   const close = bodyLines[zhEnd - 1];
   if (!open || !close) return null;
-  const indent = open.text.slice(0, open.text.indexOf('`'));
+  // content 已去除围栏缩进；只有嵌在容器里的正文需要补回缩进。
+  const indent = pair.en.level === 0 ? '' : open.text.slice(0, open.text.indexOf('`'));
   const content = String(pair.en.content || '').replace(/\r\n?/g, '\n');
   const raw = content.endsWith('\n') ? content.slice(0, -1) : content;
   const contentLines = raw.split('\n');
@@ -388,10 +390,18 @@ function verifyCandidate(candidate, original, md, budget, needsSentinel) {
     if (!slice.length) return { ok: false };
     const level = region.entry.pair.en.level;
     if (slice[0].level !== level || slice.some((token) => token.level < level)) return { ok: false };
+    const { codeBlocks } = region.entry;
+    let codeIndex = 0;
     for (const token of slice) {
       if (token.type === 'fence' && !isClosedFence(token, candLines)) return { ok: false };
       if (unclosedHtmlBlock(token)) return { ok: false };
+      // 容器缩进也不能把原来的段落变成缩进代码块。
+      if (token.type === 'code_block') {
+        if (token.content !== codeBlocks[codeIndex]) return { ok: false };
+        codeIndex += 1;
+      }
     }
+    if (codeIndex !== codeBlocks.length) return { ok: false };
     if (!bindingsEqual(collectBindings(slice), region.entry.bindings)) return { ok: false };
   }
   if (needsSentinel) {
@@ -464,7 +474,7 @@ export function preprocessBilingualForReview(source, options = {}) {
     const candidates = [];
     for (const pair of original.pairs) {
       const analyzed = analyzeEnBlock(pair, md);
-      if (analyzed) candidates.push({ pair, bindings: analyzed.bindings });
+      if (analyzed) candidates.push({ pair, ...analyzed });
     }
     if (!candidates.length) {
       return { markdown: rawSource, detected: true, stripped: false, pairs: original.pairs.length,
