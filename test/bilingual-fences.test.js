@@ -209,6 +209,26 @@ test('预处理：列表项在译文闭栏处结束时允许保持既有容器�
   assert.doesNotMatch(out.markdown, /```zh/);
 });
 
+test('预处理：列表容器使用候选稿行号核对，在长列表和前置配对后仍可剥离', () => {
+  const list = '- 中文条目\n\n  ```en\n  English fact.\n  ```\n\n  ```zh\n  列表内译文。\n  ```\n';
+  const tail = Array.from({ length: 6 }, (_, i) => `- 后续条目 ${i + 1}\n`).join('');
+  const leading = '```en\nTop-level fact.\n```\n\n```zh\n顶层译文。\n```\n\n'
+    + '围栏外分析。\n\n';
+  for (const [label, src, pairs] of [
+    ['配对后还有多个列表项', list + tail, 1],
+    ['列表前已有一对顶层围栏', leading + list, 2],
+  ]) {
+    const out = preprocessBilingualForReview(src);
+    assert.equal(out.pairs, pairs, label);
+    assert.equal(out.strippedPairs, pairs, label);
+    assert.equal(out.preservedPairs, 0, label);
+    assert.match(out.markdown, /(?:^|\n)- 中文条目\n\n  English fact\./, label);
+    assert.doesNotMatch(out.markdown, /列表内译文|顶层译文|```(?:en|zh)/, label);
+    if (pairs === 1) assert.ok(out.markdown.endsWith(tail), label);
+    else assert.match(out.markdown, /Top-level fact\.\n+围栏外分析。/, label);
+  }
+});
+
 test('预处理：多配对压力下保持线性校验并全部安全剥离', () => {
   const n = 10000;
   const parts = ['# 报告\n'];

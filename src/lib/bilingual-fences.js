@@ -301,8 +301,8 @@ function originalOutsideTokens(originalTokens, oldRanges) {
   return out;
 }
 
-function originalTokenKey(token, shift) {
-  return `${token.type}\u0000${token.tag}\u0000${token.level}\u0000${shift(token.map[0])}\u0000${shift(token.map[1])}`;
+function tokenKey(token, start, end) {
+  return `${token.type}\u0000${token.tag}\u0000${token.level}\u0000${start}\u0000${end}`;
 }
 
 // 把候选稿 token 划分为“替换区切片”和“未改动区”。只覆盖替换区一部分的 token
@@ -316,7 +316,7 @@ function classifyCandidateTokens(tokens, regions, originalTokens, oldRanges, shi
   const originalIndex = new Map();
   for (const token of originalOutsideTokens(originalTokens, oldRanges)) {
     if (!Array.isArray(token.map)) continue;
-    const key = originalTokenKey(token, shift);
+    const key = tokenKey(token, shift(token.map[0]), shift(token.map[1]));
     if (!originalIndex.has(key)) originalIndex.set(key, token);
   }
   let regionCursor = 0;
@@ -341,7 +341,7 @@ function classifyCandidateTokens(tokens, regions, originalTokens, oldRanges, shi
             continue;
           }
           // 部分覆盖：仅接受边界经位移后与原稿容器完全一致的既有容器。
-          if (!originalIndex.has(originalTokenKey(token, shift))) return { ok: false };
+          if (!originalIndex.has(tokenKey(token, token.map[0], token.map[1]))) return { ok: false };
         }
         region = inside >= 0 ? inside : parentRegion;
       } else {

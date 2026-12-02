@@ -42,6 +42,7 @@ async function setup(t, extra = {}) {
     const done = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker,
       payload: { markdown, title: '原报告', summary: '新版摘要', generation: c.maintenanceGeneration, leaseToken: c.leaseToken } });
     assert.equal(done.statusCode, 200);
+    return c;
   };
   return { app, db, sent, cookies, csrf, post, seed, submit, finish, denied };
 }
@@ -164,17 +165,27 @@ test('再审议完成取消重排后重领沿用同一双语预处理输入', as
 test('回滚新建再审议：已取消与先取消待写回两条路径均分配全新身份', async (t) => {
   const s = await setup(t);
   const seedReport = (title, version) => {
-    const raw = `# ${title}\n\n> 版本：${version}\n\n原报告正文。`;
+    const raw = `# ${title}\n\n> 版本：${version}\n\n原报告导语。\n\n`
+      + '```en\nOriginal English evidence.\n```\n\n```zh\n原报告对应译文。\n```\n';
     const draft = s.app.store.createDraft({ sourceName: `${title}-${version}.md`, raw, actor: 'test', overrides: { target: 'new', category: 'external' } });
     return s.app.store.commitDraft(draft.id, { publish: true }, 'test').report;
   };
   const claim = async () => (await s.app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
 
+  const assertStripped = (oldClaim) => {
+    assert.match(oldClaim.topic.review.markdown, /原报告对应译文。/);
+    const pinned = oldClaim.topic.review.bilingual;
+    assert.equal(pinned.detected, true);
+    assert.equal(pinned.stripped, true);
+    assert.match(pinned.markdown, /Original English evidence\./);
+    assert.doesNotMatch(pinned.markdown, /原报告对应译文。/);
+  };
+
   // 路径一：回滚前已处于 cancelled 的旧剥离态议题，跳过重复取消直接新建。
   const r1 = seedReport('回滚已取消报告', 'v2.3');
   await s.submit(r1);
   const old1 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
-  await s.finish(old1.id);
+  assertStripped(await s.finish(old1.id));
   assert.equal(s.app.topics.get(old1.id).status, 'completed');
   assert.equal((await s.post(`/admin/topics/${old1.id}/cancel`)).statusCode, 303);
   assert.equal(s.app.topics.get(old1.id).status, 'cancelled');
@@ -185,6 +196,7 @@ test('回滚新建再审议：已取消与先取消待写回两条路径均分�
   assert.equal(created1.source_snapshot, old1.source_snapshot);
   const claim1 = await claim();
   assert.equal(claim1.topic.id, created1.id);
+  assert.equal(claim1.topic.publicId, created1.public_id);
   assert.equal(claim1.topic.resumeGuidance, null);
   await s.post(`/admin/topics/${created1.id}/cancel`);
 
@@ -192,7 +204,7 @@ test('回滚新建再审议：已取消与先取消待写回两条路径均分�
   const r2 = seedReport('回滚待写回报告', 'v2.3');
   await s.submit(r2);
   const old2 = s.db.get("SELECT * FROM topics WHERE kind = 'report_review' ORDER BY id DESC LIMIT 1");
-  await s.finish(old2.id);
+  assertStripped(await s.finish(old2.id));
   assert.equal(s.app.topics.get(old2.id).status, 'completed');
   assert.equal(s.app.topics.get(old2.id).report_id, null);
   await s.denied(s.submit(r2), /该报告已有审议/);
@@ -204,6 +216,7 @@ test('回滚新建再审议：已取消与先取消待写回两条路径均分�
   assert.equal(created2.source_snapshot, old2.source_snapshot);
   const claim2 = await claim();
   assert.equal(claim2.topic.id, created2.id);
+  assert.equal(claim2.topic.publicId, created2.public_id);
   assert.equal(claim2.topic.resumeGuidance, null);
 });
 
