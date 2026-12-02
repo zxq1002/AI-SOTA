@@ -1,9 +1,9 @@
 // 三工具阶段自动接力。事件仅确定候选对象，写操作前再以 GitHub 当前记录核对。
-import { readFileSync } from 'node:fs';
-import { posix } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { join, posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { findPlanFile } from './tri-agent-control.mjs';
+import { findPlanFile, isValidRequireDesignPaths } from './tri-agent-control.mjs';
 import { classifyManagement, GATE_CONTEXT, GitHubApi, parsePipelineBranch, runGit } from './tri-agent-lib.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -11,6 +11,8 @@ const BASE = 'main';
 const ISSUE_STEP = 'issue_to_design';
 const DESIGN_STEP = 'design_merge_to_code';
 const DEPLOY_STEP = 'code_merge_to_deploy';
+const START_LABEL = 'tri-agent:start';
+const LITE_LABEL = 'tri-agent:lite';
 const readConfig = () => JSON.parse(readFileSync('.github/tri-agent.json', 'utf8'));
 const positiveNumber = (value) => Number.isSafeInteger(value) && value > 0;
 const skipped = (message) => ({ outcome: 'skipped', message });
@@ -20,15 +22,19 @@ function allowed(list, login) {
     && list.some((name) => typeof name === 'string' && name.toLowerCase() === login.toLowerCase());
 }
 
-function wantsLite(body) {
-  const sections = String(body || '').split(/^###[ \t]+/m);
-  const hints = sections.filter((section) => /^建议起始阶段[ \t]*\r?\n/.test(section));
-  return hints.length === 1 && hints[0].split(/\r?\n/).slice(1).join('\n').trim() === '需求已明确，可直接开发';
+function pathType(cwd, path) {
+  try {
+    const stat = statSync(join(cwd, path));
+    return stat.isDirectory() ? 'dir' : stat.isFile() ? 'file' : null;
+  } catch {
+    return null;
+  }
 }
 
-function liteAvailable(config) {
-  // 轻量通道引入了 require_design_paths；旧配置没有该契约时只走方案。
-  return Array.isArray(config.require_design_paths) && config.require_design_paths.length > 0;
+function liteAvailable(config, cwd = process.cwd()) {
+  return isValidRequireDesignPaths(config.require_design_paths, {
+    getPathType: (path) => pathType(cwd, path),
+  });
 }
 
 function deployPatterns(config) {
@@ -85,7 +91,7 @@ async function eligibleIssue(api, number) {
 }
 
 export async function handleAutomation({
-  api, config, eventName, event, paused = false, findPlan = findPlanFile,
+  api, config, eventName, event, paused = false, findPlan = findPlanFile, cwd = process.cwd(),
 }) {
   if (paused) return skipped('TRI_AGENT_AUTO_PAUSED=true，自动接力已暂停');
   if (event.repository?.full_name !== api.repo) return skipped('事件仓库不匹配');
@@ -95,20 +101,35 @@ export async function handleAutomation({
     if (rule?.enabled !== true) return skipped('Issue 自动接力未启用');
     const number = event.issue?.number;
     if (!positiveNumber(number)) return skipped('Issue 编号无效');
-    if (typeof rule.trigger_label !== 'string' || !rule.trigger_label.trim()
-        || (event.action === 'labeled' && event.label?.name !== rule.trigger_label)) {
-      return skipped('事件未命中启动标签');
+    if (rule.trigger_label !== START_LABEL) {
+      return skipped('启动标签配置缺失或无效（必须精确等于 tri-agent:start）');
+    }
+    if (event.action === 'labeled' && event.label?.name !== START_LABEL) {
+      return skipped(event.label?.name === LITE_LABEL
+        ? '事件未命中启动标签（仅 tri-agent:lite 不会启动）'
+        : '事件未命中启动标签');
     }
     const issue = await eligibleIssue(api, number);
     if (!issue || !allowed(rule.allowed_authors, issue.user?.login)) return skipped('Issue 状态或作者不符合接力条件');
-    if (!issue.labels?.some((label) => label.name === rule.trigger_label)) return skipped('Issue 当前没有启动标签');
+    if (!Array.isArray(issue.labels) || issue.labels.some((item) => !item || typeof item.name !== 'string')) {
+      return skipped('Issue 标签列表无效，已跳过自动接力');
+    }
+    const hasStart = issue.labels.some((item) => item.name === START_LABEL);
+    const hasLite = issue.labels.some((item) => item.name === LITE_LABEL);
+    if (!hasStart) {
+      return skipped(hasLite
+        ? 'Issue 当前没有启动标签（仅 tri-agent:lite 不会启动）'
+        : 'Issue 当前没有启动标签');
+    }
     if (findPlan(number) || await hasOpenPipelinePr(api, number, ['design', 'code'])) {
       return skipped('Issue 已有方案或打开的纳管分支 PR');
     }
-    const lite = rule.respect_skip_design_hint === true && wantsLite(issue.body) && liteAvailable(config);
+    if (hasLite && !liteAvailable(config, cwd)) {
+      return skipped('require_design_paths 配置缺失或无效，已跳过轻量通道派发');
+    }
     return dispatchOnce(api, number, ISSUE_STEP, 'tri-agent-dev.yml', {
-      issue_number: String(number), action: lite ? 'implement_code' : 'draft_design',
-      ...(lite ? { skip_design: 'true' } : {}),
+      issue_number: String(number), action: hasLite ? 'implement_code' : 'draft_design',
+      ...(hasLite ? { skip_design: 'true' } : {}),
     });
   }
 

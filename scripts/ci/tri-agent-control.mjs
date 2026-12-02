@@ -409,13 +409,49 @@ function readRemoteHead(branch) {
   return runGit(['rev-parse', '--verify', `origin/${branch}`], { cwd: WORKSPACE(), allowFailure: true });
 }
 
-function checkLitePaths(cwd, baseBranch, stagedChanges) {
+const GLOB_META = /[*?[\]{}!]/;
+const DOT_SEGMENT = /(^|\/)\.(\/|$)/;
+
+/**
+ * 校验 require_design_paths 的字面路径契约。
+ * 派发侧（tri-agent-auto）与可信发布侧（checkLitePaths）共用，避免一侧放行、另一侧拒绝。
+ * options.getPathType(path) 可返回 'dir'、'file' 或 null；null 表示主分支尚不存在。
+ */
+export function isValidRequireDesignPaths(rules, { getPathType } = {}) {
+  if (!Array.isArray(rules) || rules.length === 0) return false;
+  for (const rule of rules) {
+    if (typeof rule !== 'string' || !rule || rule !== rule.trim()
+        || rule.startsWith('/') || rule.includes('\\') || rule.includes('..')
+        || rule.includes('//') || DOT_SEGMENT.test(rule) || GLOB_META.test(rule)) {
+      return false;
+    }
+    const isDir = rule.endsWith('/');
+    const bare = isDir ? rule.slice(0, -1) : rule;
+    if (!bare) return false;
+    const type = typeof getPathType === 'function' ? getPathType(bare) : null;
+    if (type !== null && type !== undefined) {
+      if (type !== 'dir' && type !== 'file') return false;
+      if (isDir ? type !== 'dir' : type !== 'file') return false;
+    } else if (!isDir && !/^[^.].*\.[^.]+$/.test(rule)) {
+      // 尚不存在的精确路径必须是带扩展名的文件名，避免把裸目录名误当文件规则。
+      return false;
+    }
+  }
+  return true;
+}
+
+export function checkLitePaths(cwd, baseBranch, stagedChanges) {
   const baseRef = `origin/${baseBranch}`;
   // 发布已获取远端 main，规则不能从候选分支或补丁读取。
   const { require_design_paths: rules } = JSON.parse(runGit(['show', `${baseRef}:.github/tri-agent.json`], { cwd }));
-  if (!Array.isArray(rules) || !rules.length || rules.some((rule) => typeof rule !== 'string'
-      || !rule || rule.startsWith('/') || rule.includes('..') || rule !== rule.trim())) {
-    throw new Error('main 的 tri-agent.json 缺少有效的 require_design_paths，已停止轻量通道发布');
+  const getPathType = (path) => {
+    const type = String(runGit(['cat-file', '-t', `${baseRef}:${path}`], { cwd, allowFailure: true }) || '').trim();
+    if (type === 'tree') return 'dir';
+    if (type === 'blob') return 'file';
+    return null;
+  };
+  if (!isValidRequireDesignPaths(rules, { getPathType })) {
+    throw new Error('main 的 tri-agent.json 缺少有效或统一的 require_design_paths，已停止轻量通道发布');
   }
   const mergeBase = runGit(['merge-base', baseRef, 'HEAD'], { cwd });
   const paths = new Set([...readIndexChanges(cwd, mergeBase), ...stagedChanges].map(({ path }) => path));

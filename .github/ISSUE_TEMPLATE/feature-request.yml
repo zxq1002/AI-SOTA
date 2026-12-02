@@ -9,6 +9,9 @@ body:
       value: |
         本模板用于三工具自动化研发流水线。请把需求写清楚：方案与代码阶段都由不同工具独立审核，验收条件越明确，双审越容易通过。
         方案 PR 与代码 PR 会使用 `Relates to #本 Issue` 关联，不会在合入时自动关单；上线核验通过后才由部署工作流关闭本 Issue。
+        默认走「先方案后开发」标准通道。是否跳过方案进入轻量通道，仅由维护者通过仓库标签或手动触发 `tri-agent-dev.yml`（`skip_design=true`）决定，Issue 正文不触发轻量通道。
+        自动接力会在首次合格启动运行读取实时标签时确定通道（写入登记后补打标签不再改道、不重派）。要稳定走轻量，请先加 `tri-agent:lite` 再加 `tri-agent:start`，或建单时同时附加；要稳定走标准方案，请勿在启动运行期间提前补打 `tri-agent:lite`。
+        涉及 `require_design_paths` 高风险路径（控制面、执行器、部署、数据库等）的需求必须先走标准方案 PR。
   - type: textarea
     id: background
     attributes:
@@ -44,16 +47,6 @@ body:
       placeholder: 例如：必须向后兼容；需要数据库迁移；不得改动部署回滚边界。
     validations:
       required: false
-  - type: dropdown
-    id: phase_hint
-    attributes:
-      label: 建议起始阶段
-      description: 只是提示，维护者仍可在触发时覆盖。
-      options:
-        - 先方案后开发（默认）
-        - 需求已明确，可直接开发
-    validations:
-      required: true
   - type: checkboxes
     id: confirmation
     attributes:

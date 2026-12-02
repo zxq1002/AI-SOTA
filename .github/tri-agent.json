@@ -8,10 +8,9 @@
   "require_design_paths": [".github/", "scripts/ci/", "discuss/", "deploy/", "src/db/", "src/db.js"],
   "automation": {
     "issue_to_design": {
-      "enabled": false,
+      "enabled": true,
       "allowed_authors": ["zxq1002"],
-      "trigger_label": "tri-agent:start",
-      "respect_skip_design_hint": false
+      "trigger_label": "tri-agent:start"
     },
     "design_merge_to_code": {
       "enabled": true,
