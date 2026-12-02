@@ -552,6 +552,49 @@ class TopicRun(unittest.TestCase):
         self.assertIn("均未变化", self.failure(calls)[0])
         self.assertEqual(len(self.private_reviews()), 1)
 
+    def test_consecutive_requeues_rerun_r4_when_completed_run_cleared_quorum(self):
+        self.topic = self.review_topic(23)
+        source = "核验发现原稿口径不统一"
+        item = {"id": "a" * 64, "stage": "r3", "fileSha256": hashlib.sha256(source.encode()).hexdigest(),
+                "sourceContent": source, "status": "OPEN"}
+        env = {"FAKE_OBJECTION": item["id"], "FAKE_FINAL_VERSION": "v1.10", "FAKE_BUMPS": '["minor"]'}
+        w = worker.Worker()
+        run_stage = w.run_stage
+
+        def record_r3_objection(wd, stage):
+            result = run_stage(wd, stage)
+            if stage == "r3":
+                w.save_objections_ledger(wd, {"topicId": self.topic["publicId"], "items": [item]})
+            return result
+
+        self.topic["queuedAt"] = "2026-12-02T01:00:00Z"
+        with patch.object(w, "run_stage", side_effect=record_r3_objection):
+            self.assertEqual(len(self.completed(self.run_topic(env, w=w))), 1)
+        self.assertFalse(worker.stage_done(self.wd, "r4"))
+        self.assertEqual(worker.load_review_quorum(self.topic), {})
+        early = {path: path.read_bytes() for path in (self.wd / "sota/stages").glob("*.json") if path.stem != "final"}
+
+        for attempt in (1, 2):
+            with self.subTest(requeue=attempt):
+                queued_at = f"2026-12-02T0{attempt + 1}:00:00Z"
+                note = f"第 {attempt} 次重排核对口径"
+                self.topic.update(queuedAt=queued_at, resumeGuidance={"id": attempt, "queuedAt": queued_at, "note": note, "stage": None})
+                calls = self.run_topic(env)
+                self.assertEqual(self.failure(calls), [])
+                [done] = self.completed(calls)
+                started = [kw["stage"] for args, kw in self.reports if args[0] == "stage" and args[1].startswith("开始：")]
+                self.assertEqual(started, ["r4", "rev4", "final"])
+                self.assertIn(note, (self.wd / "prompts" / f"r4-{attempt}.txt").read_text())
+                self.assertTrue(all(path.read_bytes() == content for path, content in early.items()))
+                self.assertTrue(worker.stage_done(self.wd, "r4"))
+                self.assertEqual(worker.load_review_quorum(self.topic), {})
+                review = self.private_reviews()[-1]
+                self.assertEqual(review["seq"], attempt + 1)
+                self.assertTrue(review["passed"])
+                self.assertTrue(review["delivery"]["objections"]["complete"])
+                self.assertEqual(review["objection_verdicts"], {item["id"]: "ACCEPT_FIX"})
+                self.assertEqual(review["identity"]["final"], hashlib.sha256(done["markdown"].encode()).hexdigest())
+
     def test_council_request_waits_for_requeue_then_forces_fresh_r4(self):
         self.topic["queuedAt"] = "2026-11-21T01:00:00Z"
         calls = self.run_topic({"FAKE_REVIEW_MODE": "council"})

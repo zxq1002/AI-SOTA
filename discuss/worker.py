@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.13.0"
+VERSION = "1.13.1"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -7704,6 +7704,11 @@ class Worker:
             self.preserve_strategy_objections = strategy and self.prepare_strategy_switch(t, guidance or {})
             if self.trusted_verdicts is not None:
                 self.restore_council_progress(wd)
+            # 完成后会清理私有法定人数记录，但工作区仍留有 done。缺记录时直接重做 r4 及后续阶段，
+            # 让续做说明进入实际复审阶段。已记录的 False 仍交给原放行门槛处理。
+            if "r4" not in self.quorum and stage_done(wd, "r4", self.invalid):
+                self.invalid |= stages_from("r4")
+                save_invalid_stages(t, self.invalid)
             rel = str(wd.relative_to(HOME))
             log(f"议题 {t['publicId']}《{t['title']}》，讨论目录 {rel}")
             self.report("info", f"讨论目录：{rel}", internal=True, workdir=rel, progress=self.progress(wd))
