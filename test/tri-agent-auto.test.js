@@ -20,6 +20,7 @@ const mergeSha = 'b'.repeat(40);
 const start = { action: 'opened', repository, issue: { number } };
 const close = { action: 'closed', repository, pull_request: { number: prNumber, merged: true, base: { ref: 'main' } } };
 const label = { name: 'tri-agent:start' };
+const liteLabel = { name: 'tri-agent:lite' };
 function testConfig() {
   return {
     require_design_paths: ['.github/', 'discuss/'],
@@ -159,22 +160,112 @@ test('Issue 接力核对当前作者、标签和已有 PR，分页覆盖所有�
   assert.equal(f.calls.length, 1);
 });
 
-test('轻量联动仅采纳模板的明确选项，并且必须存在轻量入口', async () => {
-  for (const [hint, respect, available, expected] of [
-    ['需求已明确，可直接开发', true, true, true],
-    ['需求已明确，可直接开发', true, false, false],
-    ['需求已明确，可直接开发', false, true, false],
-    ['先方案后开发（默认）', true, true, false],
-    ['需求已明确，可直接开发\r\n\r\n### 建议起始阶段\r\n先方案后开发（默认）', true, true, false],
-  ]) {
+test('轻量通道由 tri-agent:lite 标签决定，正文提示与旧开关不生效', async () => {
+  // 仅 tri-agent:start：即使正文含旧提示、配置残留旧开关，仍走标准方案。
+  {
     const f = fixture();
     f.enable('issue_to_design');
-    f.config.automation.issue_to_design.respect_skip_design_hint = respect;
-    if (!available) delete f.config.require_design_paths;
-    f.issue.body = `### 背景与问题\r\n此处提及需求已明确，可直接开发不算\r\n\r\n### 建议起始阶段\r\n\r\n${hint}\r\n\r\n### 提交前确认\r\n已确认\r\n`;
+    f.issue.body = '### 建议起始阶段\r\n\r\n需求已明确，可直接开发\r\n';
+    f.config.automation.issue_to_design.respect_skip_design_hint = true;
+    assert.equal((await f.run()).outcome, 'dispatched');
+    assert.deepEqual(f.calls[0].inputs, { issue_number: '131', action: 'draft_design' });
+  }
+  // tri-agent:start + tri-agent:lite：轻量开发。
+  {
+    const f = fixture();
+    f.enable('issue_to_design');
+    f.issue.labels = [label, liteLabel];
+    assert.equal((await f.run()).outcome, 'dispatched');
+    assert.deepEqual(f.calls[0].inputs, { issue_number: '131', action: 'implement_code', skip_design: 'true' });
+  }
+  // 仅 tri-agent:lite（opened）：不派发、不登记。
+  {
+    const f = fixture();
+    f.enable('issue_to_design');
+    f.issue.labels = [liteLabel];
+    const result = await f.run();
+    assert.equal(result.outcome, 'skipped');
+    assert.match(result.message, /没有启动标签/);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.comments.size, 0);
+  }
+  // 仅 tri-agent:lite（labeled）：事件预筛即跳过。
+  {
+    const f = fixture();
+    f.enable('issue_to_design');
+    f.issue.labels = [liteLabel];
+    const result = await f.run({ ...start, action: 'labeled', label: liteLabel });
+    assert.equal(result.outcome, 'skipped');
+    assert.match(result.message, /仅 tri-agent:lite/);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.comments.size, 0);
+  }
+  // 大小写变体不命中轻量。
+  {
+    const f = fixture();
+    f.enable('issue_to_design');
+    f.issue.labels = [label, { name: 'Tri-Agent:Lite' }];
     await f.run();
-    assert.equal(f.calls[0].inputs.action, expected ? 'implement_code' : 'draft_design');
-    assert.equal(f.calls[0].inputs.skip_design, expected ? 'true' : undefined);
+    assert.equal(f.calls[0].inputs.action, 'draft_design');
+  }
+  // 事件载荷过期：getIssue 实时标签为双标签时按实时状态走轻量。
+  {
+    const f = fixture();
+    f.enable('issue_to_design');
+    f.issue.labels = [label, liteLabel];
+    await f.run({ ...start, issue: { number, labels: [label] } });
+    assert.deepEqual(f.calls[0].inputs, { issue_number: '131', action: 'implement_code', skip_design: 'true' });
+  }
+  // 登记后补打 lite 不改道、不重派。
+  {
+    const f = fixture();
+    f.enable('issue_to_design');
+    await f.run();
+    assert.equal(f.calls[0].inputs.action, 'draft_design');
+    f.issue.labels = [label, liteLabel];
+    assert.match((await f.run({ ...start, action: 'labeled', label: liteLabel })).message, /仅 tri-agent:lite/);
+    assert.match((await f.run({ ...start, action: 'labeled', label })).message, /已登记/);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0].inputs.action, 'draft_design');
+  }
+});
+
+test('启动标签配置、Issue 标签结构与 require_design_paths 异常时 Fail-Safe', async () => {
+  for (const value of [undefined, '', ' enhancement ', 'enhancement', 'Tri-Agent:Start', 'tri-agent:lite']) {
+    const f = fixture();
+    f.enable('issue_to_design');
+    if (value === undefined) delete f.config.automation.issue_to_design.trigger_label;
+    else f.config.automation.issue_to_design.trigger_label = value;
+    const result = await f.run();
+    assert.equal(result.outcome, 'skipped');
+    assert.match(result.message, /启动标签配置缺失或无效/);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.comments.size, 0);
+  }
+
+  for (const labels of [[null], [{ name: 1 }], 'tri-agent:start']) {
+    const f = fixture();
+    f.enable('issue_to_design');
+    f.issue.labels = labels;
+    const result = await f.run();
+    assert.match(result.message, /标签列表无效/);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.comments.size, 0);
+  }
+
+  const invalidRules = [undefined, [], ['src/db..js'], ['../discuss/'], ['src/db/**'], ['discuss/**'], ['deploy/*'],
+    ['discuss'], ['deploy'], ['src/db'], ['.github'], ['src/db.js/'], ['/discuss/'], ['discuss\\']];
+  for (const rules of invalidRules) {
+    const f = fixture();
+    f.enable('issue_to_design');
+    f.issue.labels = [label, liteLabel];
+    if (rules === undefined) delete f.config.require_design_paths;
+    else f.config.require_design_paths = rules;
+    const result = await f.run();
+    assert.equal(result.outcome, 'skipped');
+    assert.match(result.message, /require_design_paths/);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.comments.size, 0);
   }
 });
 
@@ -341,8 +432,15 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
   const readWorkflow = (name) => loadYaml(readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8'));
   const auto = readWorkflow('tri-agent-auto');
   assert.deepEqual(auto.on.pull_request_target, { types: ['closed'], branches: ['main'] });
+  assert.equal(auto.concurrency, undefined);
   const dispatch = auto.jobs.dispatch;
   assert.equal(dispatch['runs-on'], 'ubuntu-latest');
+  assert.deepEqual(dispatch.concurrency, {
+    group: 'tri-agent-auto-${{ github.event_name }}-${{ github.event.issue.number || github.event.pull_request.number }}',
+    'cancel-in-progress': false,
+  });
+  assert.match(dispatch.if, /tri-agent:start/);
+  assert.match(dispatch.if, /github\.event\.action == 'opened'/);
   assert.deepEqual(dispatch.permissions, {
     contents: 'read',
     issues: 'write',
@@ -357,6 +455,12 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
   // 轻量能力取自配置契约。实际受信任入口须继续暴露相应布尔参数。
   const mainConfig = JSON.parse(readFileSync(new URL('../.github/tri-agent.json', import.meta.url), 'utf8'));
   assert.ok(mainConfig.require_design_paths.length > 0);
+  assert.equal(mainConfig.automation.issue_to_design.enabled, true);
+  assert.equal(mainConfig.automation.issue_to_design.trigger_label, 'tri-agent:start');
+  assert.equal('respect_skip_design_hint' in mainConfig.automation.issue_to_design, false);
+  const template = readFileSync(new URL('../.github/ISSUE_TEMPLATE/feature-request.yml', import.meta.url), 'utf8');
+  assert.doesNotMatch(template, /phase_hint/);
+  assert.doesNotMatch(template, /需求已明确，可直接开发/);
   const input = readWorkflow('tri-agent-dev').on.workflow_dispatch.inputs.skip_design;
   assert.equal(input.type, 'boolean');
   assert.equal(input.default, false);

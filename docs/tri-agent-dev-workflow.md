@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.48.4 · 更新日期 2026-12-02 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.49.1 · 更新日期 2026-12-02 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-02；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -11,7 +11,7 @@
 
 | 环节 | 自动执行 | 维护者操作 |
 |---|---|---|
-| 需求 | 提供统一 Issue 模板（背景、范围、验收条件） | 按改动范围选择标准或轻量通道 |
+| 需求 | 提供统一 Issue 模板（背景、范围、验收条件） | 通过 `tri-agent:start` / `tri-agent:lite` 标签选择标准或轻量通道，或使用手动入口 |
 | 方案 | 默认 Antigravity 起草方案并开 Design PR，由 Codex 与 OpenCode 双审。最多自动修订 2 次 | 核对双审结果，人工合并 Design PR |
 | 开发 | 默认 OpenCode Go 依据已合并方案或轻量 Issue 写代码与测试并开 Code PR，由 Codex 与 Antigravity 双审。最多自动修订 2 次 | 标准通道默认在方案合并后接力，未派发时可手动启动，超限时介入 |
 | 验收 | GitHub-hosted CI 跑单测、敏感扫描、合并前自检、方案文档专项检查、跨仓兼容测试 | 在合并框确认当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为绿色后人工合并 |
@@ -50,17 +50,30 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 低风险小缺陷、页面样式和文档修正可跳过 Design PR。Issue 正文须写清范围与验收条件，作为开发和审核的唯一需求基线。默认仍走标准通道，`skip_design` 仅对 `implement_code` 生效。
 
-轻量通道使用 `fix/issue-<N>-<slug>`，同样需要当前 SHA 的 CI 和两家独立审批，自动修订上限仍为 2 次。`.github/tri-agent.json` 的 `require_design_paths` 定义禁入路径。可信发布从 `main` 读取规则，并检查已有分支改动和当前补丁，包括续做及自动修订。执行器、部署、数据库迁移等高风险改动请先走标准 Design PR。自动化原本禁止修改的控制面和敏感文件仍由维护者处理。
+自动接力的轻量入口是仓库标签：Issue 在**首次合格启动运行读取实时标签**时同时带有 `tri-agent:start` 与 `tri-agent:lite`，即派发 `implement_code` + `skip_design=true`；只带 `tri-agent:start` 仍派发 `draft_design`。也可以手动执行 `gh workflow run tri-agent-dev.yml --ref main -f action=implement_code -f issue_number=<N> -f skip_design=true`。Issue 正文不再参与通道判定。
+
+轻量通道使用 `fix/issue-<N>-<slug>`，同样需要当前 SHA 的 CI 和两家独立审批，自动修订上限仍为 2 次。`.github/tri-agent.json` 的 `require_design_paths` 定义禁入路径，且必须是字面路径契约：目录规则以 `/` 结尾、精确文件规则带扩展名，禁止 glob、`..`、`.` 路径段、反斜杠和前导 `/`；派发侧与可信发布侧共用 `isValidRequireDesignPaths`，配置异常时零登记、零派发。执行器、部署、数据库迁移等高风险改动请先走标准 Design PR。自动化原本禁止修改的控制面和敏感文件仍由维护者处理。
 
 ### 1.2 配置阶段自动接力
 
 `.github/tri-agent.json` 的 `automation` 控制三个节点。配置从 `main` 读取，节点可以独立开关。仓库 Actions 变量 `TRI_AGENT_AUTO_PAUSED=true` 暂停全部自动接力，既有手动入口仍可用。已派发的模型任务继续由 Actions 管理，自动部署在进入部署 Job 时再次检查暂停状态。变量值忽略首尾空白和大小写。
 
-| 节点 | 默认 | 触发条件 |
+| 节点 | 当前 | 触发条件 |
 |---|---|---|
-| `issue_to_design` | 关闭 | Issue 创建或添加 `trigger_label` 时，当前仍打开且有该标签，作者在 `allowed_authors`，且没有已合并方案或打开的设计、代码 PR。启用 `respect_skip_design_hint` 后，才采纳模板「需求已明确，可直接开发」选项并走轻量。启动标签需先在仓库建好。 |
+| `issue_to_design` | 开启 | Issue 创建或添加 `tri-agent:start` 时，当前仍打开且有该标签，作者在 `allowed_authors`，且没有已合并方案或打开的设计、代码 PR。首次合格运行读取实时标签：仅 `tri-agent:start` 派发 `draft_design`；同时有 `tri-agent:lite` 且 `require_design_paths` 字面契约有效时派发 `implement_code` + `skip_design=true`；仅 `tri-agent:lite` 不启动；正文提示不生效。`trigger_label` 必须精确等于 `tri-agent:start`。 |
 | `design_merge_to_code` | 开启 | 本仓纳管 Design PR 合并到 `main`，合并者在 `allowed_mergers`，原 head 的 `ci` 和 `tri-agent-gate` 均绿，已存在方案，且没有打开的标准或轻量 Code PR。 |
 | `code_merge_to_deploy` | 关闭 | 本仓纳管 Code PR 合并到 `main`，合并者在 `allowed_mergers`，原 head 双绿，关联 Issue 仍打开。命中 `skip_if_paths` 或轻量通道核心红线时只在 Issue 提示人工部署。路径为仓库相对 glob，支持 `dir/**`，改名同时检查新旧路径。 |
+
+**标签规范**（在 GitHub Settings → Labels 手工创建，代码不自动建删）：
+
+| 标签 | 建议颜色 | 说明 |
+|---|---|---|
+| `tri-agent:start` | `#0E8A16` | 唯一启动闸门；Issue 当前仍带该标签且作者在白名单才会派发。 |
+| `tri-agent:lite` | `#1D76DB` | 与 `tri-agent:start` 并存时，在首次合格运行读取实时标签时走轻量通道；单独使用不启动。 |
+
+**打标顺序与实时裁决**：通道只由首次合格运行（尚未写入 `<!-- tri-agent-auto:issue_to_design -->` 登记）调用 `getIssue` 时读到的实时标签决定；写入登记后补打或摘除标签不会改道、不会重派。要稳定走轻量，先加 `tri-agent:lite` 再加 `tri-agent:start`，或建单时同时附加；要稳定走标准方案，请勿在启动运行期间提前补打 `tri-agent:lite`。仅 `labeled(tri-agent:lite)` 会在工作流 `if` 预筛跳过，不进入并发队列，不会挤掉排队中的 `tri-agent:start` 启动事件。
+
+**迁移说明**：`respect_skip_design_hint` 已从配置和脚本移除，Issue 正文里的「需求已明确，可直接开发」不再生效，也不会为旧 Issue 回填标签。旧 Issue 若确需轻量，在尚未写入自动接力登记前补打 `tri-agent:lite` 再触发 `tri-agent:start`；若已登记自动接力，改用手动入口 `skip_design=true`。
 
 分发器在 GitHub 托管 Runner 上运行，PR 合并使用可信的 `pull_request_target: closed` 定义，只检出 `main`。它从 GitHub 读取当前 Issue/PR 记录，并使用来源 Issue 或 PR 上的 Actions 机器人登记避免重复派发。若登记后派发失败或运行缺失，先核对 Actions 和目标 PR，再使用对应手动入口恢复。正常接力开始后直接跟进其 Actions 运行。
 
