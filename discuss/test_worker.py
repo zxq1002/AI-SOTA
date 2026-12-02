@@ -2614,23 +2614,35 @@ class BilingualReportReview(unittest.TestCase):
         topic = self.make_topic(original, {"markdown": stripped, "detected": True, "stripped": True},
                                 topic_id=50, public_id="lifecycle")
         wd = worker.ensure_workdir(topic)
-        # 模拟讨论已完成后再取消并重新排队：状态目录中的固定记录必须继续生效。
+        first_prompt = worker.build_prompt(wd, "r1", topic)
+        # 模拟执行器完成后的清理：阶段产物、失效记录、法定人数与送审快照都被处理，
+        # 但调度器私有输入固定记录必须随议题生命周期保留。
         for key, _, _ in worker.STAGES:
-            if key != "final":
-                worker.safe_write(wd, "sota", "stages", f"{key}.json",
-                                  data=json.dumps({"status": "done", "need_next_round": True}))
+            worker.safe_write(wd, "sota", "stages", f"{key}.json",
+                              data=json.dumps({"status": "done", "need_next_round": True}))
+        worker.save_invalid_stages(topic, set())
+        worker.save_review_quorum(topic, {})
+        worker.save_report_snapshot(topic, "final-council", "final.md", "旧终稿内容")
+        checker = worker.Worker.__new__(worker.Worker)
+        checker.topic = topic
+        checker.final_council_path().unlink(missing_ok=True)
+        worker.clear_report_snapshots(topic)
+        self.assertEqual(worker.load_pinned_review_input(topic)["source"], "preprocessed")
+
+        # 站点完成 → 取消 → 重排后重新领取；执行器首次仅缺 bilingual 字段。
         requeued = self.make_topic(original, None, topic_id=50, public_id="lifecycle")
         requeued["status"] = "queued"
         self.assertEqual(worker.ensure_workdir(requeued), wd)
         self.assertEqual((wd / "input" / "report.md").read_text(), stripped)
-        self.assertIn("已剥离", worker.build_prompt(wd, "r1", requeued))
+        self.assertEqual(worker.build_prompt(wd, "r1", requeued), first_prompt)
 
-        # 站点回退后预处理降级为 stripped=False：仍沿用已固定的剥离稿与提示口径。
+        # 站点回退后预处理降级为 stripped=False：固定记录优先，仍沿用剥离稿与提示口径。
         degraded = self.make_topic(original, {"markdown": original, "detected": True, "stripped": False},
                                    topic_id=50, public_id="lifecycle")
         self.assertEqual(worker.ensure_workdir(degraded), wd)
         self.assertEqual((wd / "input" / "report.md").read_text(), stripped)
         prompt = worker.build_prompt(wd, "r1", degraded)
+        self.assertEqual(prompt, first_prompt)
         self.assertIn("已剥离", prompt)
         self.assertIn("纯中文", prompt)
 
@@ -2638,14 +2650,15 @@ class BilingualReportReview(unittest.TestCase):
         original = '# 报告\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文\n```'
         stripped = '# 报告\n\nEnglish body.\n'
         w = worker.Worker()
-        # 两类旧剥离态议题：回滚前已 cancelled 与回滚中取消；两者都按新建 report_review 处理。
-        for old_id, old_public, new_id, new_public in (
-            (51, "oldcancelled", 52, "newfromcancelled"),
-            (53, "oldcancelledagain", 54, "newfromcancelagain"),
+        # 两类旧剥离态议题：回滚前已 cancelled 与回滚中刚取消（completed 待写回）；
+        # 站点会为新建再审议分配全新 id/publicId，执行器不得恢复旧议题私有状态。
+        for old_id, old_public, new_id, new_public, old_status in (
+            (51, "oldcancelled", 52, "newfromcancelled", "cancelled"),
+            (53, "oldcancelledagain", 54, "newfromcancelagain", "completed"),
         ):
             old = self.make_topic(original, {"markdown": stripped, "detected": True, "stripped": True},
                                   topic_id=old_id, public_id=old_public)
-            old["status"] = "cancelled"
+            old["status"] = old_status
             old_wd = worker.ensure_workdir(old)
             worker.safe_write(old_wd, "sota", "stages", "r1.json", data=json.dumps({"status": "done"}))
             identity = hashlib.sha256(worker._topic_key(old).encode()).hexdigest()
@@ -2661,6 +2674,7 @@ class BilingualReportReview(unittest.TestCase):
             worker.save_report_snapshot(old, "final-council", "final.md", "旧终稿内容")
 
             fresh = self.make_topic(original, None, topic_id=new_id, public_id=new_public)
+            fresh["resumeGuidance"] = None
             started = []
 
             def stage(wd, key, _started=started):

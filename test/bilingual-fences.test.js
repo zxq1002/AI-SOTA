@@ -197,6 +197,36 @@ test('预处理：英文内未闭合 HTML 块（含缩进/闭合标签不匹配�
   }
 });
 
+test('预处理：列表项在译文闭栏处结束时允许保持既有容器并剥离译文', () => {
+  const src = '- 中文条目\n\n  ```en\n  English fact.\n  ```\n\n  ```zh\n  中文事实。\n  ```\n';
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.detected, true);
+  assert.equal(out.stripped, true);
+  assert.equal(out.strippedPairs, 1);
+  assert.ok(out.markdown.includes('- 中文条目'));
+  assert.ok(out.markdown.includes('  English fact.'));
+  assert.ok(!out.markdown.includes('中文事实。'));
+  assert.doesNotMatch(out.markdown, /```zh/);
+});
+
+test('预处理：多配对压力下保持线性校验并全部安全剥离', () => {
+  const n = 10000;
+  const parts = ['# 报告\n'];
+  for (let i = 0; i < n; i += 1) {
+    parts.push(`\`\`\`en\nFact ${i}.\n\`\`\`\n\n\`\`\`zh\n事实 ${i}。\n\`\`\`\n`);
+  }
+  const src = parts.join('');
+  const out = preprocessBilingualForReview(src);
+  assert.equal(out.detected, true);
+  assert.equal(out.stripped, true);
+  assert.equal(out.pairs, n);
+  assert.equal(out.strippedPairs, n);
+  assert.equal(out.preservedPairs, 0);
+  assert.doesNotMatch(out.markdown, /```zh/);
+  assert.match(out.markdown, /Fact 0\./);
+  assert.match(out.markdown, new RegExp(`Fact ${n - 1}\\.`));
+});
+
 test('预处理：重解析预算不足时整篇保守保留', () => {
   const src = '# 报告\n\n```en\nEnglish body.\n```\n\n```zh\n中文正文。\n```\n';
   const out = preprocessBilingualForReview(src, { maxFullReparses: 0 });

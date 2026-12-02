@@ -262,20 +262,64 @@ function tryFullParse(text, md, budget) {
   }
 }
 
-function shiftOriginalLine(line, oldRanges) {
-  let delta = 0;
+// 原稿行号到候选行号的位移查询：oldRanges 已按 oldStart 升序且互不重叠，
+// 预计算前缀行差后用二分定位，避免逐 token 全量扫描区间（O(N²)）。
+function makeLineShifter(oldRanges) {
+  const ends = oldRanges.map((range) => range.oldEnd);
+  const prefix = [];
+  let total = 0;
   for (const range of oldRanges) {
-    if (range.oldEnd <= line) delta += range.delta;
+    total += range.delta;
+    prefix.push(total);
   }
-  return line + delta;
+  return (line) => {
+    let lo = 0;
+    let hi = ends.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (ends[mid] <= line) lo = mid + 1;
+      else hi = mid;
+    }
+    return line + (lo ? prefix[lo - 1] : 0);
+  };
 }
 
-// 把候选稿 token 划分为“替换区切片”和“未改动区”。任何只覆盖替换区一部分的 token
-// 都意味着展开内容与围栏外结构发生了跨界合并（例如相邻有序列表被并成同一列表），直接拒绝。
-function classifyCandidateTokens(tokens, regions) {
+function originalOutsideTokens(originalTokens, oldRanges) {
+  const out = [];
+  let cursor = 0;
+  for (const token of originalTokens) {
+    if (!Array.isArray(token.map)) {
+      out.push(token);
+      continue;
+    }
+    const start = token.map[0];
+    while (cursor < oldRanges.length && oldRanges[cursor].oldEnd <= start) cursor += 1;
+    const range = cursor < oldRanges.length ? oldRanges[cursor] : null;
+    const replaced = Boolean(range) && start >= range.oldStart && token.map[1] <= range.oldEnd;
+    if (!replaced) out.push(token);
+  }
+  return out;
+}
+
+function originalTokenKey(token, shift) {
+  return `${token.type}\u0000${token.tag}\u0000${token.level}\u0000${shift(token.map[0])}\u0000${shift(token.map[1])}`;
+}
+
+// 把候选稿 token 划分为“替换区切片”和“未改动区”。只覆盖替换区一部分的 token
+// 只有在与“位移后边界完全一致的既有容器”对上时才允许；否则说明展开内容与围栏外
+// 结构发生了跨界合并（例如相邻有序列表被并成同一列表），直接拒绝。
+function classifyCandidateTokens(tokens, regions, originalTokens, oldRanges, shift) {
   const slices = regions.map(() => []);
   const outside = [];
   const openRegion = new Map();
+  // 仅用未改动的原稿 token 建立容器索引；按位移后的边界 O(1) 查询。
+  const originalIndex = new Map();
+  for (const token of originalOutsideTokens(originalTokens, oldRanges)) {
+    if (!Array.isArray(token.map)) continue;
+    const key = originalTokenKey(token, shift);
+    if (!originalIndex.has(key)) originalIndex.set(key, token);
+  }
+  let regionCursor = 0;
   for (const token of tokens) {
     let region = -1;
     if (token.nesting === -1) {
@@ -285,22 +329,21 @@ function classifyCandidateTokens(tokens, regions) {
         ? openRegion.get(token.level - 1) : -1;
       if (Array.isArray(token.map)) {
         let inside = -1;
-        let spanning = false;
-        for (let index = 0; index < regions.length; index += 1) {
+        // token 按文档顺序出现，区间游标单调前移，整体为线性扫描。
+        while (regionCursor < regions.length && regions[regionCursor].end <= token.map[0]) {
+          regionCursor += 1;
+        }
+        for (let index = regionCursor; index < regions.length && regions[index].start < token.map[1]; index += 1) {
           const reg = regions[index];
-          const overlaps = token.map[1] > reg.start && token.map[0] < reg.end;
-          if (!overlaps) continue;
+          if (token.map[1] <= reg.start || token.map[0] >= reg.end) continue;
           if (token.map[0] >= reg.start && token.map[1] <= reg.end) {
             inside = index;
-          } else if (token.map[0] < reg.start && token.map[1] > reg.end) {
-            spanning = true;
-          } else {
-            return { ok: false };
+            continue;
           }
+          // 部分覆盖：仅接受边界经位移后与原稿容器完全一致的既有容器。
+          if (!originalIndex.has(originalTokenKey(token, shift))) return { ok: false };
         }
-        if (inside >= 0) region = inside;
-        else if (spanning) region = -1;
-        else region = parentRegion;
+        region = inside >= 0 ? inside : parentRegion;
       } else {
         region = parentRegion;
       }
@@ -310,23 +353,6 @@ function classifyCandidateTokens(tokens, regions) {
     else outside.push(token);
   }
   return { ok: true, slices, outside };
-}
-
-function unchangedTokens(tokens, oldRanges) {
-  const out = [];
-  for (const token of tokens) {
-    let replaced = false;
-    if (Array.isArray(token.map)) {
-      for (const range of oldRanges) {
-        if (token.map[0] >= range.oldStart && token.map[1] <= range.oldEnd) {
-          replaced = true;
-          break;
-        }
-      }
-    }
-    if (!replaced) out.push(token);
-  }
-  return out;
 }
 
 function verifyCandidate(candidate, original, md, budget, needsSentinel) {
@@ -340,10 +366,11 @@ function verifyCandidate(candidate, original, md, budget, needsSentinel) {
     const oldEnd = region.entry.pair.zh.map[1];
     return { oldStart, oldEnd, delta: (region.end - region.start) - (oldEnd - oldStart) };
   });
-  const classified = classifyCandidateTokens(parsed.tokens, candidate.regions);
+  const shift = makeLineShifter(oldRanges);
+  const classified = classifyCandidateTokens(parsed.tokens, candidate.regions, original.tokens, oldRanges, shift);
   if (!classified.ok) return { ok: false };
   // 未改动区间必须与原稿完全同构：类型、标签、层级一致，map 按累计行差精确偏移。
-  const originalOutside = unchangedTokens(original.tokens, oldRanges);
+  const originalOutside = originalOutsideTokens(original.tokens, oldRanges);
   if (originalOutside.length !== classified.outside.length) return { ok: false };
   for (let index = 0; index < originalOutside.length; index += 1) {
     const before = originalOutside[index];
@@ -352,8 +379,8 @@ function verifyCandidate(candidate, original, md, budget, needsSentinel) {
     const beforeMap = Array.isArray(before.map);
     const afterMap = Array.isArray(after.map);
     if (beforeMap !== afterMap) return { ok: false };
-    if (beforeMap && (after.map[0] !== shiftOriginalLine(before.map[0], oldRanges)
-        || after.map[1] !== shiftOriginalLine(before.map[1], oldRanges))) return { ok: false };
+    if (beforeMap && (after.map[0] !== shift(before.map[0])
+        || after.map[1] !== shift(before.map[1]))) return { ok: false };
   }
   for (let index = 0; index < candidate.regions.length; index += 1) {
     const region = candidate.regions[index];
