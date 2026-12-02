@@ -5,6 +5,8 @@ name: tri-agent-gate
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created, edited, deleted]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -45,15 +47,26 @@ permissions:
   contents: read
   statuses: write
   pull-requests: write
+  issues: read
   actions: read
-
-concurrency:
-  # PR 级严格串行（不取消进行中任务）：全量复审轮次推进、pending 与最终裁决收敛于此入口。
-  group: tri-agent-gate-${{ github.event.pull_request.number || inputs.pr_number }}
-  cancel-in-progress: false
 
 jobs:
   evaluate-gate:
+    # 评论入口仅对打开中的 PR 做忽略大小写前缀预筛；完整 <SHA> <理由> 校验由 parseDesignConvergeCommand 执行。
+    if: >-
+      github.event_name != 'issue_comment' || (
+        github.event.issue.pull_request != null &&
+        github.event.issue.state == 'open' && (
+          startsWith(github.event.comment.body, '/tri-agent converge ') || (
+            github.event.action == 'edited' &&
+            startsWith(github.event.changes.body.from, '/tri-agent converge ')
+          )
+        )
+      )
+    concurrency:
+      # PR 级严格串行（放至通过 if 过滤后的裁决 Job，避免普通评论挤掉已排队的门禁刷新）。
+      group: tri-agent-gate-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -61,19 +74,26 @@ jobs:
         id: target
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           EVENT_PR: ${{ github.event.pull_request.number }}
+          EVENT_ISSUE_PR: ${{ github.event.issue.number }}
           EVENT_SHA: ${{ github.event.pull_request.head.sha }}
           INPUT_PR: ${{ inputs.pr_number }}
           INPUT_SHA: ${{ inputs.head_sha }}
         run: |
           set -euo pipefail
-          pr="${INPUT_PR:-${EVENT_PR:-}}"
+          pr="${INPUT_PR:-${EVENT_PR:-${EVENT_ISSUE_PR:-}}}"
           sha="${INPUT_SHA:-${EVENT_SHA:-}}"
           if [ -z "$pr" ]; then echo "缺少 PR 编号" >&2; exit 1; fi
-          if [ -z "$sha" ]; then
-            sha=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq .head.sha)
+          IFS=$'\t' read -r current_state current < <(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '[.state, .head.sha] | @tsv')
+          if [ "${EVENT_NAME:-}" = "issue_comment" ] && [ "$current_state" != "open" ]; then
+            echo "PR 当前状态为 ${current_state}（非 open），跳过评论触发的门禁刷新"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq .head.sha)
+          if [ -z "$sha" ]; then
+            sha="$current"
+          fi
           if [ "$current" != "$sha" ]; then
             echo "PR 当前 head 已变化（${current}），跳过旧 SHA 门禁"
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -144,10 +164,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           PR: ${{ steps.target.outputs.pr }}
           SHA: ${{ steps.target.outputs.sha }}
         run: |
-          node scripts/ci/check-tri-agent-gate.mjs --pr "$PR" --sha "$SHA"
+          args=(--pr "$PR" --sha "$SHA")
+          if [ "${EVENT_NAME:-}" = "issue_comment" ]; then
+            args+=(--skip-closed)
+          fi
+          node scripts/ci/check-tri-agent-gate.mjs "${args[@]}"
 
       - name: 门禁执行异常兜底
         if: failure() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode != 'pending' && inputs.mode != 'sync-marker'

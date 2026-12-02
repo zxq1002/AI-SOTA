@@ -23,5 +23,12 @@
       "skip_if_paths": ["discuss/**", "deploy/**", "src/db/**", "src/db.js"],
       "skip_agents": true
     }
+  },
+  "gate": {
+    "design_maintainer_override": {
+      "enabled": true,
+      "allowed_approvers": ["zxq1002"],
+      "require_at_least_one_approve": true
+    }
   }
 }
