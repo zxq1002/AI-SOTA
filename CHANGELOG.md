@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.49.1 · 更新日期 2026-12-02 · 返回 [README](README.md)
+> 当前版本 v1.49.2 · 更新日期 2026-12-03 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.49.2 | 2026-12-03 | 修复已完成的再审议取消后连续重排时，工作区仍标记第 4 轮完成、私有法定人数记录已清理而导致中断的问题。执行器 1.13.1 在确需第 4 轮且无法恢复私有计票时，直接从该轮重新复审并执行修订和终审。保留早期进度、现有计票和终审逐项对账规则。 |
 | v1.49.1 | 2026-12-02 | 三工具 Issue 自动接力的轻量通道改为标签单一事实来源（Issue #147）：`tri-agent:start` 仍是唯一启动闸门，首次合格运行读取实时标签，同时带 `tri-agent:lite` 时派发 `implement_code` + `skip_design=true`；移除 `respect_skip_design_hint` 与 Issue 正文 `### 建议起始阶段` 解析，删除模板下拉；`require_design_paths` 抽取共享 `isValidRequireDesignPaths` 字面契约，派发侧与可信发布侧共同校验，异常零登记零派发；工作流并发下沉到过滤后的 `dispatch` Job，避免非启动标签挤掉 `labeled(tri-agent:start)`；主仓开启 `issue_to_design`，标签由维护者在 Settings → Labels 创建。补齐标签矩阵、实时标签交错、登记后不改道、误配置与非法路径回归。执行器版本不变，无数据库迁移。 |
 | v1.49.0 | 2026-12-02 | 双语对照报告的篇幅计数与再审议输入预处理（Issue #140）：新增站点单一真源 `src/lib/bilingual-fences.js`，统一按 `markdown-it` 块级解析识别严格 3 反引号单语言词 `en`/`zh` 配对，并让发布回执 `analyzeFencePairs` 与篇幅计数 `countReportBodyWords` 复用同一口径；成对双语只计 `zh` 译文与围栏外正文，`en`、未配对围栏、普通代码块与 Mermaid 仍不计字。`report_review` 领取时经 `POST /internal/worker/claim` 只读下发 `review.bilingual`：有界、保守地展开安全配对的英文原文并剥离 `zh` 译文，围栏外中文、非法 Front Matter、未配对与引用/脚注冲突均原样保留；`GET /internal/worker/topics/:id`、数据库 `source_snapshot` 与 Codex 终审 `original.md` 保持完整原稿。执行器 1.13.0 以调度器私有 `STATE_DIR` 固定讨论输入与提示状态，兼容跨版本升级、站点回退与预处理降级，并在检测到双语时提示宿主向各隔离席位传递“英文原文核验、终稿纯中文且不留双语围栏”的约束。同步补充双语文档与回归测试。 |
 | v1.48.4 | 2026-12-02 | 修复 `.github/workflows/tri-agent-auto.yml` 合并 PR 自动接力权限不足问题：将 `jobs.dispatch.permissions.pull-requests` 由 `read` 调整为 `write`，避免 `scripts/ci/tri-agent-auto.mjs` 在源 PR 写入一次性接力登记评论时因 HTTP 403（`Resource not accessible by integration`）中断；同步更新 [`docs/tri-agent-dev-workflow.md`](docs/tri-agent-dev-workflow.md) 的 Job 权限表，并在 `test/tri-agent-auto.test.js` 补全 `dispatch.permissions` 回归断言。仅工作流权限与文档配置调整，无运行时或数据库迁移变更。 |
