@@ -240,8 +240,13 @@ jobs:
    - 在演练 1b 的 Issue 上补打 `tri-agent:start`，核验 `tri-agent-auto` 派发 `tri-agent-dev.yml` 的 `{ issue_number, action: 'implement_code', skip_design: 'true' }`，并写入 `<!-- tri-agent-auto:issue_to_design -->` 登记评论；记录 Run URL、派发 inputs 与评论链接。
 3. **演练 3 — 仅 `tri-agent:start` + 正文含旧提示 + 登记后补标不改道**：
    - 新建 Issue 正文手写 `### 建议起始阶段\n\n需求已明确，可直接开发`，仅打 `tri-agent:start`，核验派发 `{ issue_number, action: 'draft_design' }`（不含 `skip_design`）并写入登记评论；随后再给该 Issue 补打 `tri-agent:lite`，核验被跳过、不改道、不重派；记录 Run URL、派发 inputs 与登记评论。
-4. **演练 4 — `opened` 与多标签并发交错**：
-   - 新建不带 `tri-agent:start` 的 Issue 触发 `opened` 运行，在 `opened` 仍处于排队/运行期间连续触发 `labeled(tri-agent:start)` 与至少一个非启动标签（如 `tri-agent:lite` 或 `enhancement`），核验非启动标签在 `jobs.dispatch.if` 跳过、未挤掉排队的 `labeled(tri-agent:start)`，且该 `labeled(tri-agent:start)` 运行最终正常执行并按实时标签完成一次登记与派发；记录涉及的 Run 列表与先后状态。
+4. **演练 4 — `opened` 与多标签并发交错（复现漏派交错前置条件）**：
+   - **受控仓临时交错夹具**：仅在受控验证仓的 `main` 分支临时于 `.github/workflows/tri-agent-auto.yml` 的 `jobs.dispatch`「核对事件并接力」步骤之后，为 `opened` 事件增加一个有界等待步骤（例如 60–90 秒，受 `timeout-minutes: 5` 约束；演练结束后立即移除，不合入主仓），以便在 `opened` 完成标签核对后仍可控地持有并发槽；
+   - **前置步骤 1（确认 `opened` 已读到缺少启动标签且仍持有并发槽）**：新建不带 `tri-agent:start`（也不带 `tri-agent:lite`）的 Issue 触发 `opened` 运行，在 Actions 日志中确认「核对事件并接力」步骤已完成并输出缺少启动标签的跳过日志（0 登记、0 派发），且该 Job 正在执行后续有界等待步骤（尚未释放并发槽）；
+   - **前置步骤 2（确认启动 Job 进入 `pending`）**：在 `opened` 仍持有并发槽期间，给该 Issue 添加 `tri-agent:start`，并在 Actions 页面确认 `labeled(tri-agent:start)` 对应的 `jobs.dispatch` 已进入 `pending` 等待状态（尚未开始运行）；
+   - **交错注入与并发核验（确认普通标签跳过且启动 Job 维持 `pending`）**：在 `opened` 仍持有并发槽且启动 Job 仍处于 `pending` 期间，再给该 Issue 添加至少一个非启动标签（如 `enhancement` 或 `tri-agent:lite`）；核验该非启动标签对应 Run 的 `jobs.dispatch` 因 `if` 条件直接判定为 `skipped`（未进入并发组），同时确认 `labeled(tri-agent:start)` 的 Job 未被取消或替换、仍保持 `pending` 等待；
+   - **释放并发槽与结果核验**：等待 `opened` 的有界等待步骤正常结束并释放并发槽（确认 `opened` 全程 0 登记、0 派发），随后核验原本 `pending` 的 `labeled(tri-agent:start)` 启动 Job 接管并发槽并正常执行，**恰好写入 1 条** `<!-- tri-agent-auto:issue_to_design -->` 登记评论且**恰好派发 1 次** `tri-agent-dev.yml`（若注入的是 `tri-agent:lite`，启动 Job 读取实时双标签并派发 `implement_code` + `skip_design=true`；若注入的是 `enhancement` 等普通标签且无 `tri-agent:lite`，则派发 `draft_design`）；
+   - **留存记录与清理**：记录 3 个 Run 的 URL、关键阶段状态（`opened` 已读跳过并持有槽 → 启动 Job `pending` → 非启动标签 `skipped` 且启动 Job 维持 `pending` → 释放后启动 Job 唯一一次登记与派发）、最终派发 inputs 与登记评论链接，并清理受控仓临时有界等待步骤。
 
 **主仓收口核验（本仓库合并后必做）**：
 
