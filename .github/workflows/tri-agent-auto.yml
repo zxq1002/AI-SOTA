@@ -22,7 +22,8 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: read
+      # PR 合并接力会在源 PR 上写入 <!-- tri-agent-auto:... --> 登记评论，GitHub 对 PR 号写评论要求 pull-requests: write。
+      pull-requests: write
       actions: write
       statuses: read
     steps:
