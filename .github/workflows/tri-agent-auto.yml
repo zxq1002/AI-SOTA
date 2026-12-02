@@ -10,13 +10,13 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: tri-agent-auto-${{ github.event_name }}-${{ github.event.issue.number || github.event.pull_request.number }}
-  cancel-in-progress: false
-
 jobs:
   dispatch:
-    if: github.event.repository.default_branch == 'main' && (github.event_name == 'issues' || github.event.pull_request.merged == true)
+    if: >-
+      github.event.repository.default_branch == 'main' && (
+        (github.event_name == 'issues' && (github.event.action == 'opened' || github.event.label.name == 'tri-agent:start')) ||
+        (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true)
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -26,6 +26,10 @@ jobs:
       pull-requests: write
       actions: write
       statuses: read
+    concurrency:
+      # Issue 级并发控制放至 if 过滤之后，避免非启动标签事件挤掉排队中的 tri-agent:start 启动事件。
+      group: tri-agent-auto-${{ github.event_name }}-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

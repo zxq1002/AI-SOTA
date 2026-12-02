@@ -8,7 +8,7 @@ import { load as loadYaml } from 'js-yaml';
 
 import { evaluateGate, loadGateConfig } from '../scripts/ci/check-tri-agent-gate.mjs';
 import { checkDesignDoc } from '../scripts/ci/check-design-docs.mjs';
-import { archive, parseRawDiff, prepare, publish, readIndexChanges, renderPrompt, validateChangedPaths, validateChanges } from '../scripts/ci/tri-agent-control.mjs';
+import { archive, checkLitePaths, isValidRequireDesignPaths, parseRawDiff, prepare, publish, readIndexChanges, renderPrompt, validateChangedPaths, validateChanges } from '../scripts/ci/tri-agent-control.mjs';
 import {
   GATE_CONTEXT,
   GitHubApi,
@@ -4032,4 +4032,50 @@ test('门禁：已合并 Design PR 删改放行评论或队列竞态不得覆盖
   assert.equal(openPost.posted, true);
   assert.equal(openScenario.statusHistory.length, 2);
   assert.equal(openScenario.statusHistory[0].state, 'failure');
+});
+
+test('require_design_paths 字面契约与轻量发布拦截', (t) => {
+  const types = (map) => (path) => map[path] ?? null;
+  assert.equal(isValidRequireDesignPaths(
+    ['.github/', 'scripts/ci/', 'src/db.js'],
+    { getPathType: types({ '.github': 'dir', 'scripts/ci': 'dir', 'src/db.js': 'file' }) },
+  ), true);
+  for (const rules of [
+    [], undefined, ['src/db..js'], ['../discuss/'], ['src/db/**'], ['discuss/**'], ['deploy/*'],
+    ['discuss'], ['.github'], ['/discuss/'], ['discuss\\'], ['/'], ['a/./b'], ['a//b'],
+  ]) {
+    assert.equal(isValidRequireDesignPaths(rules, { getPathType: () => null }), false, JSON.stringify(rules));
+  }
+  assert.equal(isValidRequireDesignPaths(['discuss'], { getPathType: types({ discuss: 'dir' }) }), false);
+  assert.equal(isValidRequireDesignPaths(['src/db.js/'], { getPathType: types({ 'src/db.js': 'file' }) }), false);
+  assert.equal(isValidRequireDesignPaths(['foo'], { getPathType: () => null }), false);
+  assert.equal(isValidRequireDesignPaths(['foo.md'], { getPathType: () => null }), true);
+  assert.equal(isValidRequireDesignPaths(['foo/'], { getPathType: () => null }), true);
+
+  const dir = mkdtempSync(join(tmpdir(), 'tri-lite-paths-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const origin = join(dir, 'origin.git');
+  const work = join(dir, 'work');
+  const git = (...args) => execFileSync('git', args, { cwd: work, encoding: 'utf8', stdio: 'pipe' }).trim();
+  execFileSync('git', ['init', '--bare', '-q', origin]);
+  mkdirSync(work);
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'T');
+  git('config', 'user.email', 't@t');
+  mkdirSync(join(work, '.github'), { recursive: true });
+  writeFileSync(join(work, '.github/tri-agent.json'), JSON.stringify({ require_design_paths: ['.github/'] }));
+  writeFileSync(join(work, 'app.js'), '1\n');
+  git('add', '.');
+  git('commit', '-qm', 'init');
+  git('remote', 'add', 'origin', origin);
+  git('push', '-q', 'origin', 'main');
+  git('fetch', '-q', 'origin');
+  assert.throws(() => checkLitePaths(work, 'main', [{ path: '.github/workflows/x.yml' }]), /高风险路径/);
+
+  writeFileSync(join(work, '.github/tri-agent.json'), JSON.stringify({ require_design_paths: ['src/db/**'] }));
+  git('add', '.');
+  git('commit', '-qm', 'invalid config');
+  git('push', '-q', 'origin', 'main');
+  git('fetch', '-q', 'origin');
+  assert.throws(() => checkLitePaths(work, 'main', []), /require_design_paths/);
 });
