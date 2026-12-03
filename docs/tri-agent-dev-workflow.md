@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.53.0 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.54.0 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-03；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -78,7 +78,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 设计与低风险代码自动合并及免部署关单已启用，两类自动合并仍须按 Issue 授权。生产发布继续通过手动触发 `deploy.yml` 完成。仅版本号变化还可归为免部署，因此生产 `/api/v1/ping` 显示上次部署的版本，直到下一次部署。
 
-已启用设计自动合并时，`allowed_approvers` 中的维护者在关联 Issue 留言 `/tri-agent auto-merge-design` 授权，留言 `/tri-agent hold-design` 暂停。授权按 Issue 持续有效，包括同一 Issue 后续的设计 PR，每个 PR 仍重新核对范围、当前 SHA 与有效双审。设计阶段的 CI 和门禁分别写入成功状态后显式请求复核；开关关闭时仍可能看到一次短检查，它直接退出。若授权发生在双绿之后，或需要重试已合并后的接力，可在 Actions 手动运行 `tri-agent-auto.yml`，填写目标 PR 编号和当前完整 HEAD SHA。合并检查与门禁共用 PR 串行组，核对当前轮次的两份真实批准。维护者例外放行继续手动合并。授权仅用于合并已有方案，启动设计仍有独立入口。
+已启用设计自动合并时，`allowed_approvers` 中的维护者在关联 Issue 留言 `/tri-agent auto-merge-design` 授权，留言 `/tri-agent hold-design` 暂停。授权按 Issue 持续有效，包括同一 Issue 后续的设计 PR，每个 PR 仍重新核对范围、当前 SHA 与有效双审。设计阶段的 CI 和门禁分别写入成功状态后显式请求复核；开关关闭时仍可能看到一次短检查，它直接退出。新建授权留言时，会为同一阶段唯一打开的纳管非草稿 PR 派发合并检查，绑定留言编号以及当前 HEAD。即使双绿早于留言也会检查。还没有对应 PR、无法唯一定位或需要重试接力时，可从 Actions 手动运行 `tri-agent-auto.yml`，填写 PR 编号及当前完整 HEAD SHA。合并检查与门禁共用 PR 串行组，核对当前轮次的两份真实批准。维护者例外放行继续手动合并。授权仅用于合并已有方案，启动设计仍有独立入口。
 
 设计自动合并通过受信任的 Actions 令牌执行 squash，提交标题用 `[Design] #议题号` 标明阶段，核对实际合并提交后显式派发开发。GitHub 尚未算出可合并性时，每次检查最多等待 3 次、每次 2 秒，超时仍未确认时保持 PR 打开，可手动重跑检查。GitHub 明确拒绝派发时可重跑合并检查；请求结果不明时先查 Actions 是否已启动，确认后从手动入口恢复。两类重跑都会复用对同一来源 PR 的登记。自动化未接手的 PR 可沿用人工合并通道。
 
@@ -86,7 +86,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 ### 1.3 代码自动合并与人工开发
 
-启用 `code_auto_merge` 后，`allowed_approvers` 中的维护者可在 Issue 下用 `/tri-agent auto-merge-code` 授权，以 `/tri-agent hold-code` 暂停。显式接力复用设计合并的同 SHA 核验及有界等待。正常人工合并仍可用。授权晚于双绿或接力需要重跑时，从 `main` 手动派发 `tri-agent-auto.yml`，传入 PR 编号及当前 HEAD。
+启用 `code_auto_merge` 后，`allowed_approvers` 中的维护者可在 Issue 下用 `/tri-agent auto-merge-code` 授权，以 `/tri-agent hold-code` 暂停。显式接力复用设计合并的同 SHA 核验及有界等待。正常人工合并仍可用。新建代码授权留言会触发同样的检查。暂停留言无需另行派发，队列中的检查会在提交 squash 请求前回读最新授权。原授权被暂停或替换时，原留言派发的检查不再有效。GitHub 已受理的合并请求不能靠暂停留言撤回。
 
 自动合并先核对完整文件清单和改名前后两个路径。`require_design_paths` 与 `manual_paths` 均为硬红线，优先于 `allowed_paths`。包清单是唯一的内容特判，只允许正式三位版本递增，且 PR HEAD 必须包含实时 `main` 并高于该提交记录的版本。合并前再次读取 `main` 引用，发生变化或读取失败时跳过，重新核验后再合并。锁文件自身版本须与根包条目一致。依赖、脚本等其他字段变化、符号链接和原生 GitHub 自动关单关联均留给人工。代码自动合并开关开启后，代码 CI 在通过与失败时都请求复核，以便提示纳管 PR 的已知冲突，包括未授权自动合并的 PR。自动合并仍要求显式授权和双绿。冲突由维护者处理，新 SHA 重新走 CI 和双审，冲突不消耗自动修订次数。
 
@@ -160,6 +160,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 | `tri-agent-gate / evaluate-gate` | GitHub-hosted | `contents: read`、`statuses: write`、`pull-requests: write`、`issues: read`、`actions: write` |
 | `ci / report-status` | GitHub-hosted | `pull-requests: read`、`statuses: write`、`actions: write` |
 | `tri-agent-auto / dispatch` | GitHub-hosted | `contents: read`、`pull-requests: write`、`statuses: read`、`issues: write`、`actions: write` |
+| `tri-agent-auto / authorization` | GitHub-hosted | `contents: read`、`issues: read`、`pull-requests: read`、`actions: write` |
 | `tri-agent-auto / merge-approved` | GitHub-hosted | `contents: write`、`issues: write`、`pull-requests: write`、`statuses: read`、`actions: write` |
 | `tri-agent-dev / notify-stalled` | GitHub-hosted | `contents: read`、`issues: write`、`pull-requests: write` |
 | `tri-agent-runner-queue / check-queue` | GitHub-hosted | `contents: read`、`actions: read`、`issues: write`、`pull-requests: write` |

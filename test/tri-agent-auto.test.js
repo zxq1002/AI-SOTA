@@ -8,7 +8,7 @@ import test from 'node:test';
 import { load as loadYaml } from 'js-yaml';
 
 import { handleAutomation, mergeApprovedDesign, mergeApprovedPull, verifyDeployRange } from '../scripts/ci/tri-agent-auto.mjs';
-import { GitHubApiError, renderManagedMarker } from '../scripts/ci/tri-agent-lib.mjs';
+import { GitHubApi, GitHubApiError, renderManagedMarker } from '../scripts/ci/tri-agent-lib.mjs';
 
 import { checkRunnerQueue } from '../scripts/ci/tri-agent-runner-queue.mjs';
 import { notifyAutomation } from '../scripts/ci/tri-agent-notify.mjs';
@@ -815,6 +815,110 @@ function codeFixture() {
   return f;
 }
 
+function authorizationFixture(phase) {
+  const f = phase === 'design' ? designFixture() : codeFixture();
+  f.open = [f.pr];
+  const event = { repository, action: 'created', issue: { number }, comment: structuredClone(f.approvals[0]) };
+  f.authorize = (overrides = {}, options) => f.run({ ...event, ...overrides }, 'issue_comment', options);
+  return f;
+}
+
+test('双绿后的两类 Issue 授权均派发实际 PR 和当前 SHA，并复用合并门槛', async () => {
+  for (const phase of ['design', 'code']) {
+    const f = authorizationFixture(phase);
+    f.open.unshift(...Array.from({ length: 100 }, (_, i) => ({ number: 200 + i })));
+    const wake = await f.authorize();
+    const inputs = { pr_number: String(prNumber), head_sha: headSha, authorization_comment_id: '1' };
+    assert.equal(wake.outcome, 'dispatched');
+    assert.deepEqual(f.calls, [{ workflow: 'tri-agent-auto.yml', ref: 'main', inputs }]);
+    assert.equal(f.comments.has(prNumber), false);
+    f.statuses[1].state = 'pending';
+    assert.match((await f.merge({ authorizationCommentId: 1 })).message, /尚未取得双绿/);
+    f.statuses[1].state = 'success';
+    f.missing = 'codex';
+    assert.match((await f.merge({ authorizationCommentId: 1 })).message, /两份真实批准/);
+    f.missing = null;
+    const files = f.files;
+    f.files = [{ filename: 'src/db.js', status: 'modified' }];
+    assert.equal((await f.merge({ authorizationCommentId: 1 })).outcome, 'skipped');
+    f.files = files;
+    assert.deepEqual(f.merges, []);
+    await f.merge({ authorizationCommentId: 1 });
+    assert.deepEqual(f.merges, [{ pr: prNumber, sha: headSha, issue: number }]);
+  }
+});
+
+test('授权派发拒绝暂停、旧评论、非白名单、PR 评论、无唯一目标和非主仓 PR', async () => {
+  const denied = [
+    (f) => f.authorize({}, { paused: true }),
+    (f) => f.authorize({ action: 'edited' }),
+    (f) => f.authorize({ issue: { number, pull_request: {} } }),
+    (f) => f.authorize({ comment: { ...f.approvals[0], user: { type: 'User', login: 'outsider' } } }),
+    (f) => f.authorize({ comment: { ...f.approvals[0], user: { type: 'Bot', login: 'zxq1002' } } }),
+    (f) => f.authorize({ comment: { ...f.approvals[0], body: '/tri-agent hold-design' } }),
+    (f) => f.authorize({ comment: { ...f.approvals[0], body: '示例 /tri-agent auto-merge-design' } }),
+    (f) => { f.approvals.push({ ...f.approvals[0], id: 2, body: '/tri-agent hold-design' }); return f.authorize(); },
+    (f) => { f.comments.delete(number); return f.authorize(); },
+    (f) => { f.open.length = 0; return f.authorize(); },
+    (f) => { f.open[0].head.repo = { full_name: 'other/fork' }; return f.authorize(); },
+    (f) => { f.open[0].draft = true; return f.authorize(); },
+    (f) => { f.open[0].body = '仅有分支，没有可信纳管标记'; return f.authorize(); },
+    (f) => { f.pr = { ...f.pr, state: 'closed' }; return f.authorize(); },
+    (f) => { f.config.automation.design_merge_to_code.enabled = false; return f.authorize(); },
+    (f) => {
+      const other = 136;
+      f.open.push({ ...f.pr, number: other, body: f.pr.body.replace('"pr_number": 135', '"pr_number": 136') });
+      return f.authorize();
+    },
+  ];
+  for (const attempt of denied) {
+    const f = authorizationFixture('design');
+    assert.equal((await attempt(f)).outcome, 'skipped');
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.merges, []);
+  }
+});
+
+test('绑定授权编号阻止撤回后的旧检查和中途变动的 HEAD，重新授权只由新检查采纳', async () => {
+  for (const phase of ['design', 'code']) {
+    const f = authorizationFixture(phase);
+    const auth = f.approvals[0];
+    assert.equal((await f.authorize()).outcome, 'dispatched');
+    f.approvals.push({ ...auth, body: `/tri-agent hold-${phase}`, id: 2 });
+    assert.match((await f.merge({ authorizationCommentId: 1 })).message, /缺少当前有效/);
+    const next = { ...auth, id: 3 };
+    f.approvals.push(next);
+    assert.match((await f.merge({ authorizationCommentId: 1 })).message, /缺少当前有效/);
+    f.pr = { ...f.pr, head: { ...f.pr.head, sha: mergeSha } };
+    assert.match((await f.merge({ authorizationCommentId: 3 })).message, /当前 HEAD/);
+    f.pr.head.sha = headSha;
+    assert.deepEqual(f.merges, []);
+    assert.equal((await f.authorize({ comment: next })).outcome, 'dispatched');
+    await f.merge({ authorizationCommentId: 3 });
+    assert.equal(f.merges.length, 1);
+  }
+});
+
+test('最后一次主分支核验期间撤回授权，合并请求仍被拦截', async () => {
+  const f = authorizationFixture('design');
+  let checks = 0;
+  f.api.getBranchHead = async () => {
+    if (++checks === 2) f.approvals.push({ ...f.approvals[0], id: 2, body: '/tri-agent hold-design' });
+    return baseSha;
+  };
+  assert.match((await f.merge({ authorizationCommentId: 1 })).message, /授权已变化/);
+  assert.deepEqual(f.merges, []);
+});
+
+test('无法确认 Issue 留言已读完时拒绝依赖旧授权', async () => {
+  const api = new GitHubApi({ repo, token: 'fixture' });
+  let id = 0;
+  api.request = async () => Array.from({ length: 100 }, () => ({ id: ++id }));
+  await assert.rejects(() => api.listIssueComments(number, { requireComplete: true }), /分页上限/);
+  api.request = async () => Array.from({ length: 100 }, (_, index) => ({ id: index + 1 }));
+  await assert.rejects(() => api.listIssueComments(number, { requireComplete: true }), /重复记录/);
+});
+
 test('低风险代码复用双绿与回执，免部署关单与待部署提醒分别接力', async () => {
   const docs = codeFixture();
   docs.enable('code_merge_to_no_deploy_close');
@@ -1187,6 +1291,13 @@ test('Actions 使用主分支分发代码；生产发布入口要求人工触发
   const readWorkflow = (name) => loadYaml(readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8'));
   const auto = readWorkflow('tri-agent-auto');
   assert.deepEqual(auto.on.pull_request_target, { types: ['closed'], branches: ['main'] });
+  assert.deepEqual(auto.on.issue_comment, { types: ['created'] });
+  assert.equal(auto.on.workflow_dispatch.inputs.authorization_comment_id.required, false);
+  const authorization = auto.jobs.authorization;
+  assert.match(authorization.if, /!github\.event\.issue\.pull_request/);
+  assert.deepEqual(authorization.permissions, { contents: 'read', issues: 'read', 'pull-requests': 'read', actions: 'write' });
+  assert.equal(authorization.steps[0].with.ref, 'main');
+  assert.equal(authorization.steps[0].with['persist-credentials'], false);
   assert.equal(auto.concurrency, undefined);
   const dispatch = auto.jobs.dispatch;
   assert.equal(dispatch['runs-on'], 'ubuntu-latest');
@@ -1245,6 +1356,7 @@ test('Actions 使用主分支分发代码；生产发布入口要求人工触发
     ['tri-agent-gate / evaluate-gate', gate.jobs['evaluate-gate']],
     ['ci / report-status', ci.jobs['report-status']],
     ['tri-agent-auto / merge-approved', auto.jobs['merge-approved']],
+    ['tri-agent-auto / authorization', authorization],
     ['tri-agent-dev / notify-stalled', notification],
     ['tri-agent-runner-queue / check-queue', readWorkflow('tri-agent-runner-queue').jobs['check-queue']],
   ]) {
