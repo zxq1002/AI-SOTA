@@ -443,12 +443,9 @@ export async function handleAutomation({
     if (requiresDeploy) return remindManualDeploy(api, number, pr, `关联 Issue 带有 ${REQUIRE_DEPLOY_LABEL} 标签`);
     return closeWithoutDeploy(api, number, pr, rules);
   }
-  if (!permitted(deployRule)) return skipped('自动部署未启用或合并者不在白名单');
-  if (classification === 'manual') return remindManualDeploy(api, number, pr, '涉及高风险路径');
-  return dispatchOnce(api, pr.number, DEPLOY_STEP, 'deploy.yml', {
-    issue_numbers: String(number), auto_merge_sha: pr.merge_commit_sha,
-    skip_agents: String(deployRule.skip_agents !== false),
-  });
+  if (!permitted(deployRule)) return skipped('生产发布仅支持人工触发，等待维护者选定窗口发布');
+  const reason = classification === 'manual' ? '涉及高风险路径' : '已停用自动部署';
+  return remindManualDeploy(api, number, pr, reason);
 }
 
 export function verifyDeployRange(from, config, cwd = process.cwd()) {
