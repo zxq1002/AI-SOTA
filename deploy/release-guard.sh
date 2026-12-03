@@ -68,7 +68,7 @@ REMOTE
 
 begin_owned_release() {
   release_stage maintenance "原子检查在途议题并建立本次维护"
-  release_generation=$(release_db acquire) || die "无法建立发布维护，现有状态未由本运行接管"
+  release_generation=$(release_db acquire "${1:-}") || die "无法建立发布维护，现有状态未由本运行接管"
   [[ "$release_generation" =~ ^[1-9][0-9]*$ ]] || die "未获得本次维护代次，请核对归属 $RELEASE_OWNER"
   ok "维护归属：$RELEASE_OWNER，代次：$release_generation"
   release_stage backup "备份并核验数据库与部署组件"
@@ -116,7 +116,12 @@ verify_owned_release_health() {
 finish_owned_release() {
   release_stage release "按归属及代次解除本次维护"
   [ "$(release_db release)" = "$RELEASE_SHA" ] || die "未能确认本次维护已解除，保持其他维护及关联 Issue"
-  if [ -n "${GITHUB_OUTPUT:-}" ]; then printf 'accepted_sha=%s\n' "$RELEASE_SHA" >> "$GITHUB_OUTPUT"; fi
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    local baseline
+    baseline=$(release_db accepted-baseline) || warn "无法核对上次验收提交，跳过自动识别 Issue"
+    [[ "$baseline" =~ ^[0-9a-f]{40}$ ]] || baseline=""
+    printf 'accepted_sha=%s\nprevious_accepted_sha=%s\n' "$RELEASE_SHA" "$baseline" >> "$GITHUB_OUTPUT"
+  fi
 }
 
 verify_accepted_release() {
