@@ -9,7 +9,7 @@ import { notifyAutomation } from './tri-agent-notify.mjs';
 import { findPlanFile, isValidRequireDesignPaths } from './tri-agent-control.mjs';
 import { classifyManagement, GATE_CONTEXT, GitHubApi, GitHubApiError, parsePipelineBranch, REQUIRE_DEPLOY_LABEL, runGit } from './tri-agent-lib.mjs';
 import {
-  classifyPath, classifyPull, deployRules, isDesignDeliveryPr, isRelatedIssuePr, listDeliveryPages, requireDeployLabel,
+  classifyPath, classifyPull, codeAutoMergeScope, deployRules, isDesignDeliveryPr, isRelatedIssuePr, listDeliveryPages, requireDeployLabel,
 } from './tri-agent-delivery.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -19,8 +19,13 @@ const DESIGN_STEP = 'design_merge_to_code';
 const DEPLOY_STEP = 'code_merge_to_deploy';
 const CLOSE_STEP = 'code_merge_to_no_deploy_close';
 const DESIGN_MERGE_STEP = 'design_auto_merge';
-const APPROVE_MERGE = '/tri-agent auto-merge-design';
-const PAUSE_MERGE = '/tri-agent hold-design';
+const CODE_MERGE_STEP = 'code_auto_merge';
+const MERGE_COMMANDS = {
+  design: ['/tri-agent auto-merge-design', '/tri-agent hold-design'],
+  code: ['/tri-agent auto-merge-code', '/tri-agent hold-code'],
+};
+const MANUAL_CODE = '/tri-agent manual-code';
+const RESUME_AUTO_CODE = '/tri-agent resume-auto-code';
 const isActionsBot = (user) => user?.type === 'Bot' && user.login === 'github-actions[bot]';
 const START_LABEL = 'tri-agent:start';
 const LITE_LABEL = 'tri-agent:lite';
@@ -167,9 +172,14 @@ async function hasGreenChecks(api, sha) {
   return ['ci', GATE_CONTEXT].every((context) => statuses?.find((row) => row.context === context)?.state === 'success');
 }
 
-async function dispatchDesign(api, pr, number, alert) {
+async function dispatchDesign(api, pr, number, alert, handoffRule) {
   try {
     if (await hasOpenPipelinePr(api, number, ['code'])) return skipped('Issue 已有打开的代码 PR');
+    if (await latestMaintainerCommand(api, number, handoffRule.allowed_mergers, [MANUAL_CODE, RESUME_AUTO_CODE]) === MANUAL_CODE) {
+      await commentOnce(api, number, `<!-- tri-agent-auto:manual-code:${pr.number} -->`,
+        `设计 PR #${pr.number} 已合并。本 Issue 已选择人工开发；请创建标准 feat/issue-${number}-* 分支及代码 PR，并按手册完成纳管与双审。`);
+      return skipped('维护者已选择人工开发，跳过自动 Builder');
+    }
     return await dispatchOnce(api, pr.number, DESIGN_STEP, 'tri-agent-dev.yml', {
       action: 'implement_code', issue_number: String(number),
     });
@@ -179,18 +189,38 @@ async function dispatchDesign(api, pr, number, alert) {
   }
 }
 
-async function designAuthorization(api, issueNumber, rule) {
-  if (!await eligibleIssue(api, issueNumber)) return false;
-  const comments = await api.listIssueComments(issueNumber);
+async function latestMaintainerCommand(api, number, approvers, commands) {
+  const comments = await api.listIssueComments(number);
   const latest = comments.filter((comment) => comment?.user?.type === 'User'
-      && allowed(rule.allowed_approvers, comment.user.login)
-      && positiveNumber(comment.id) && [APPROVE_MERGE, PAUSE_MERGE].includes(comment.body?.trim()))
+      && allowed(approvers, comment.user.login)
+      && positiveNumber(comment.id) && commands.includes(comment.body?.trim()))
     .sort((a, b) => b.id - a.id)[0];
-  return latest?.body.trim() === APPROVE_MERGE;
+  return latest?.body.trim();
+}
+
+async function mergeAuthorized(api, number, rule, phase) {
+  const commands = MERGE_COMMANDS[phase];
+  return Boolean(await eligibleIssue(api, number))
+    && await latestMaintainerCommand(api, number, rule.allowed_approvers, commands) === commands[0];
+}
+
+async function finishCodeMerge(api, pr, number, config, alert) {
+  const issue = await eligibleIssue(api, number);
+  if (!issue || !await hasGreenChecks(api, pr.head.sha)) return skipped('关单前关联 Issue 或原合并 HEAD 的门禁已变化');
+  const rules = deployRules(config);
+  const classification = await classifyPull(api, pr, await api.getPullFiles(pr.number), rules);
+  if (classification === 'no-deploy' && !requireDeployLabel(issue)) {
+    if (config.automation?.[CLOSE_STEP]?.enabled !== true) return skipped('代码已合并，免部署关单未启用');
+    return closeWithoutDeploy(api, number, pr, rules);
+  }
+  await commentOnce(api, pr.number, `<!-- tri-agent-auto:code-awaits-deploy:${pr.merge_commit_sha} -->`,
+    `代码已合并，等待人工发布。Issue #${number} 保持打开，合并提交：${pr.merge_commit_sha}。`);
+  await alert('deployment_required', pr.number, pr.head.sha, number, { mergeSha: pr.merge_commit_sha });
+  return { outcome: 'awaits-deploy', message: '代码已合并，等待人工部署' };
 }
 
 // GitHub 计算合并性是异步的。只等待同一个仍可操作的 PR，不追随新 HEAD、base 或纳管元数据。
-function sameOpenDesign(current, original) {
+function sameOpenPull(current, original) {
   return current?.number === original.number && current.state === 'open' && current.draft === false && !current.merged
     && current.body === original.body && current.changed_files === original.changedFiles
     && current.base?.ref === BASE && current.base?.sha === original.baseSha
@@ -203,19 +233,23 @@ function mergeabilityUnknown(pr) {
   return pr.mergeable === null || pr.mergeable_state === 'unknown';
 }
 
-async function readDesignMergeability(api, original, current, waitForRetry) {
-  for (let attempt = 0; attempt < 3 && sameOpenDesign(current, original) && mergeabilityUnknown(current); attempt++) {
+async function readMergeability(api, original, current, waitForRetry) {
+  for (let attempt = 0; attempt < 3 && sameOpenPull(current, original) && mergeabilityUnknown(current); attempt++) {
     await waitForRetry(2000);
     current = await api.getPull(original.number);
   }
   return current;
 }
 
-async function designMergeBlock(pr, alert, issueNumber) {
+async function mergeBlock(api, pr, alert, issueNumber, phase) {
   if (mergeabilityUnknown(pr)) return skipped('GitHub 尚未算出可合并性，等待后可重跑合并检查');
   if (pr.mergeable === false || pr.mergeable_state === 'dirty') {
-    await alert('merge_conflict', pr.number, pr.head.sha, issueNumber);
-    return skipped('设计 PR 有冲突，等待人工解决');
+    if (phase === 'code') {
+      await commentOnce(api, pr.number, `<!-- tri-agent-auto:code-conflict:${pr.head.sha} -->`,
+        '当前提交与 main 存在合并冲突。请人工解决冲突并推送新提交，再核对 CI 和双审；此检查不计入自动修订次数。');
+    }
+    await alert(phase === 'code' ? 'code_merge_conflict' : 'merge_conflict', pr.number, pr.head.sha, issueNumber);
+    return skipped('PR 有冲突，等待人工解决');
   }
   if (pr.mergeable !== true || !['clean', 'unstable'].includes(pr.mergeable_state)) {
     return skipped('GitHub 尚未确认可合并，或有其他合并限制');
@@ -223,78 +257,102 @@ async function designMergeBlock(pr, alert, issueNumber) {
   return null;
 }
 
-export async function mergeApprovedDesign({
-  api, config, prNumber, sha, paused = false, alert = async () => {}, waitForRetry = wait,
+export function mergeApprovedDesign(options) {
+  return mergeApprovedPull({ ...options, expectedPhase: 'design' });
+}
+
+export async function mergeApprovedPull({
+  api, config, prNumber, sha, paused = false, alert = async () => {}, waitForRetry = wait, expectedPhase = null,
 }) {
-  const merge = config.automation?.[DESIGN_MERGE_STEP];
-  const handoff = config.automation?.[DESIGN_STEP];
-  if (paused || merge?.enabled !== true) return skipped('设计自动合并未启用或自动接力已暂停');
-  if (handoff?.enabled !== true) return skipped('设计自动合并要求同时启用 design_merge_to_code 开发接力');
+  if (paused || (config.automation?.[DESIGN_MERGE_STEP]?.enabled !== true && config.automation?.[CODE_MERGE_STEP]?.enabled !== true)) {
+    return skipped('设计和代码自动合并未启用或自动接力已暂停');
+  }
   if (!positiveNumber(prNumber) || !SHA.test(sha || '')) return skipped('缺少有效 PR 编号或 HEAD');
   const pr = await api.getPull(prNumber);
   const meta = classifyManagement(pr);
   if (pr.number !== prNumber || pr.base?.ref !== BASE || pr.base?.repo?.full_name !== api.repo
       || pr.head?.repo?.full_name !== api.repo || pr.head.sha !== sha || !meta.managed || meta.error
-      || meta.phase !== 'design' || !meta.branch_rule || !positiveNumber(meta.issue_number)) {
-    return skipped('PR 当前 HEAD 或纳管身份不符合设计自动合并条件');
+      || !Object.hasOwn(MERGE_COMMANDS, meta.phase) || (expectedPhase && meta.phase !== expectedPhase)
+      || !meta.branch_rule || !positiveNumber(meta.issue_number)) {
+    return skipped('PR 当前 HEAD 或纳管身份不符合自动合并条件');
   }
+  const phase = meta.phase;
+  const design = phase === 'design';
+  const step = design ? DESIGN_MERGE_STEP : CODE_MERGE_STEP;
+  const merge = config.automation?.[step];
+  const handoff = config.automation?.[DESIGN_STEP];
+  if (merge?.enabled !== true) return skipped(`${design ? '设计' : '代码'}自动合并未启用`);
+  if (design && handoff?.enabled !== true) return skipped('设计自动合并要求同时启用 design_merge_to_code 开发接力');
   const issueNumber = meta.issue_number;
   const plan = meta.plan_path;
-  if (typeof plan !== 'string' || !new RegExp(`^docs/plans/issue-${issueNumber}-[A-Za-z0-9_-]+[.]md$`).test(plan)) {
+  if (design && (typeof plan !== 'string' || !new RegExp(`^docs/plans/issue-${issueNumber}-[A-Za-z0-9_-]+[.]md$`).test(plan))) {
     return skipped('PR 未登记该议题对应的方案文件');
   }
-  const marker = `<!-- tri-agent-auto:${DESIGN_MERGE_STEP}:${sha} -->`;
+  const marker = `<!-- tri-agent-auto:${step}:${sha}${design ? '' : `:${issueNumber}`} -->`;
+  const finishMerge = async (mergedPr) => {
+    if (!design) return finishCodeMerge(api, mergedPr, issueNumber, config, alert);
+    if (!await api.hasNormalFile(plan, mergedPr.merge_commit_sha)) return skipped('实际合并提交缺少登记的方案文件');
+    return dispatchDesign(api, mergedPr, issueNumber, alert, handoff);
+  };
   if (pr.merged) {
     if (!isActionsBot(pr.merged_by) || !SHA.test(pr.merge_commit_sha || '')
         || !await findBotReceipt(api, prNumber, marker) || !await eligibleIssue(api, issueNumber)) {
       return skipped('已合并 PR 缺少本流程的可信合并登记');
     }
-    if (!await api.hasNormalFile(plan, pr.merge_commit_sha)) return skipped('实际合并提交缺少登记的方案文件');
-    return dispatchDesign(api, pr, issueNumber, alert);
+    return finishMerge(pr);
   }
-  if (pr.state !== 'open' || pr.draft !== false || !await designAuthorization(api, issueNumber, merge)) {
-    return skipped('设计 PR 为草稿、未打开或缺少维护者授权');
-  }
+  if (pr.state !== 'open' || pr.draft !== false) return skipped('PR 为草稿或未打开');
+  const authorized = await mergeAuthorized(api, issueNumber, merge, phase);
+  if (design && !authorized) return skipped('设计 PR 缺少维护者授权');
+  if (!design && !await eligibleIssue(api, issueNumber)) return skipped('关联 Issue 未打开');
+  const original = {
+    number: prNumber, repo: api.repo, body: pr.body, changedFiles: pr.changed_files,
+    baseSha: pr.base.sha, headSha: sha, headRef: pr.head.ref,
+  };
+  const ready = await readMergeability(api, original, pr, waitForRetry);
+  if (!sameOpenPull(ready, original)) return skipped('等待合并性期间 PR 已变化，跳过合并');
+  const initialBlock = await mergeBlock(api, ready, alert, issueNumber, phase);
+  if (initialBlock) return initialBlock;
+  if (!authorized) return skipped('代码 PR 缺少维护者授权');
   const files = await api.getPullFiles(prNumber);
-  if (pr.changed_files !== 1 || files.length !== 1 || files[0]?.filename !== plan || files[0].previous_filename
-      || !['added', 'modified'].includes(files[0].status) || !await api.hasNormalFile(plan, sha)) {
-    return skipped('设计 PR 必须仅新增或修改登记的普通 Markdown 方案文件');
+  if (design) {
+    if (pr.changed_files !== 1 || files.length !== 1 || files[0]?.filename !== plan || files[0].previous_filename
+        || !['added', 'modified'].includes(files[0].status) || !await api.hasNormalFile(plan, sha)) {
+      return skipped('设计 PR 必须仅新增或修改登记的普通 Markdown 方案文件');
+    }
+  } else {
+    const reason = await codeAutoMergeScope(api, pr, files, config);
+    if (reason) return skipped(reason);
+    if (await api.hasClosingIssueLinks(prNumber)) return skipped('请移除 GitHub 自动关单关联并使用 Relates to 引用');
   }
   if (!await hasGreenChecks(api, sha)) return skipped('当前 HEAD 尚未取得双绿');
   const gate = await evaluateGate({ api, prNumber, expectedSha: sha, config });
   if (gate.state !== 'success' || !gate.managed || gate.overridden || gate.approved?.length !== 2
       || gate.review_epoch !== meta.review_epoch) return skipped('当前有效轮次没有两份真实批准');
-  const original = {
-    number: prNumber, repo: api.repo, body: pr.body, changedFiles: pr.changed_files,
-    baseSha: pr.base.sha, headSha: sha, headRef: pr.head.ref,
-  };
-  const ready = await readDesignMergeability(api, original, pr, waitForRetry);
-  if (!sameOpenDesign(ready, original)) return skipped('等待合并性期间 PR 已变化，跳过合并');
-  const initialBlock = await designMergeBlock(ready, alert, issueNumber);
-  if (initialBlock) return initialBlock;
-  await commentOnce(api, prNumber, marker, `已核对设计自动合并资格：HEAD ${sha}，关联议题 #${issueNumber}。`);
-  const current = await readDesignMergeability(api, original, await api.getPull(prNumber), waitForRetry);
-  if (!sameOpenDesign(current, original)
-      || !await designAuthorization(api, issueNumber, merge) || !await hasGreenChecks(api, sha)) {
+  await commentOnce(api, prNumber, marker, `已核对自动合并资格：HEAD ${sha}，关联议题 #${issueNumber}。`);
+  const current = await readMergeability(api, original, await api.getPull(prNumber), waitForRetry);
+  if (!sameOpenPull(current, original)
+      || !await mergeAuthorized(api, issueNumber, merge, phase) || !await hasGreenChecks(api, sha)) {
     return skipped('设计 PR、授权或检查状态已变化，跳过合并');
   }
-  const finalBlock = await designMergeBlock(current, alert, issueNumber);
+  if (!design && await api.hasClosingIssueLinks(prNumber)) return skipped('PR 新增了 GitHub 自动关单关联');
+  const finalBlock = await mergeBlock(api, current, alert, issueNumber, phase);
   if (finalBlock) return finalBlock;
   let merged;
   try {
-    merged = await api.squashPull(prNumber, sha, issueNumber);
-    if (merged?.merged !== true || !SHA.test(merged.sha || '')) throw new Error('GitHub 未确认设计 PR 已合并');
+    merged = await api.squashPull(prNumber, sha, issueNumber, phase);
+    if (merged?.merged !== true || !SHA.test(merged.sha || '')) throw new Error(`GitHub 未确认${design ? '设计' : '代码'} PR 已合并`);
   } catch (error) {
-    await alert('merge_failed', prNumber, sha, issueNumber);
+    await alert(design ? 'merge_failed' : 'code_merge_failed', prNumber, sha, issueNumber);
     throw error;
   }
   const confirmed = await api.getPull(prNumber);
   if (confirmed.merged !== true || confirmed.merge_commit_sha !== merged.sha || confirmed.head?.sha !== sha
-      || !isActionsBot(confirmed.merged_by) || !await api.hasNormalFile(plan, merged.sha)) {
+      || !isActionsBot(confirmed.merged_by)) {
     await alert('handoff_failed', prNumber, sha, issueNumber);
-    throw new Error('设计已提交合并，尚无法确认实际合并记录；可重跑接力检查');
+    throw new Error('已提交合并，尚无法确认实际合并记录；可重跑接力检查');
   }
-  return dispatchDesign(api, confirmed, issueNumber, alert);
+  return finishMerge(confirmed);
 }
 
 export async function handleAutomation({
@@ -367,7 +425,7 @@ export async function handleAutomation({
   if (!await hasGreenChecks(api, pr.head.sha)) return skipped('PR 合并前的 head 缺少 CI 或双审门禁通过状态');
   if (design) {
     if (!findPlan(number)) return skipped('main 尚无对应方案文件');
-    return dispatchDesign(api, pr, number, alert);
+    return dispatchDesign(api, pr, number, alert, designRule);
   }
 
   const rules = deployRules(config);
@@ -414,13 +472,13 @@ async function main() {
   }
   const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
   const api = new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
-  const alert = (kind, pr, sha, issue) => notifyAutomation({ api, kind, pr, sha, issue });
+  const alert = (kind, pr, sha, issue, options) => notifyAutomation({ api, kind, pr, sha, issue, ...options });
   const config = readConfig();
-  if (process.argv[2] === 'merge-design' && !/^[1-9][0-9]*$/.test(event.inputs?.pr_number || '')) {
+  if (process.argv[2] === 'merge-approved' && !/^[1-9][0-9]*$/.test(event.inputs?.pr_number || '')) {
     throw new Error('PR 编号无效');
   }
-  const result = process.argv[2] === 'merge-design'
-    ? await mergeApprovedDesign({ api, config, prNumber: Number(event.inputs?.pr_number), sha: event.inputs?.head_sha, alert })
+  const result = process.argv[2] === 'merge-approved'
+    ? await mergeApprovedPull({ api, config, prNumber: Number(event.inputs?.pr_number), sha: event.inputs?.head_sha, alert })
     : await handleAutomation({ api, config, eventName: process.env.GITHUB_EVENT_NAME, event, alert });
   console.log(result.message);
 }

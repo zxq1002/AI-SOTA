@@ -193,7 +193,7 @@ jobs:
             --description "门禁评估异常，请查看运行日志"
 
 
-      - name: 显式请求设计合并检查
+      - name: 显式请求自动合并检查
         if: steps.gate.outputs.posted == 'true' && steps.gate.outputs.state == 'success' && steps.gate.outputs.genuine_approval == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -202,5 +202,5 @@ jobs:
         run: |
           set -euo pipefail
           case "$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.ref)" in
-            design/issue-*) gh workflow run tri-agent-auto.yml --repo "$GITHUB_REPOSITORY" --ref main -f pr_number="$PR" -f head_sha="$SHA" ;;
+            design/issue-*|feat/issue-*|fix/issue-*) gh workflow run tri-agent-auto.yml --repo "$GITHUB_REPOSITORY" --ref main -f pr_number="$PR" -f head_sha="$SHA" ;;
           esac

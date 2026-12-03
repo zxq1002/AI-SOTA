@@ -11,6 +11,7 @@
 # 模型执行 Job 仅在 [self-hosted, ai-sota-agent] 上运行，显式 contents:read + persist-credentials:false；
 # 可信发布 Job 在 GitHub-hosted Runner 上从 main 加载控制逻辑，负责推送分支、开 PR、写标记、发评论与显式接力。
 name: tri-agent-dev
+run-name: tri-agent:${{ inputs.action }}:issue=${{ inputs.issue_number || '0' }}:pr=${{ inputs.pr_number || '0' }}
 
 on:
   workflow_dispatch:

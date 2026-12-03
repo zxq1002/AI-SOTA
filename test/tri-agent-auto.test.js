@@ -7,9 +7,10 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { load as loadYaml } from 'js-yaml';
 
-import { handleAutomation, mergeApprovedDesign, verifyDeployRange } from '../scripts/ci/tri-agent-auto.mjs';
+import { handleAutomation, mergeApprovedDesign, mergeApprovedPull, verifyDeployRange } from '../scripts/ci/tri-agent-auto.mjs';
 import { GitHubApiError, renderManagedMarker } from '../scripts/ci/tri-agent-lib.mjs';
 
+import { checkRunnerQueue } from '../scripts/ci/tri-agent-runner-queue.mjs';
 import { notifyAutomation } from '../scripts/ci/tri-agent-notify.mjs';
 
 const repo = 'zxq1002/AI-SOTA';
@@ -699,7 +700,7 @@ test('设计自动合并保持开发接力开关依赖，任一关闭都不写�
   for (const setting of ['design_auto_merge', 'design_merge_to_code']) {
     const f = designFixture();
     f.config.automation[setting].enabled = false;
-    assert.match((await f.merge()).message, /设计自动合并/);
+    assert.match((await f.merge()).message, /自动合并/);
     assert.equal(f.merges.length, 0);
     assert.equal(f.calls.length, 0);
     assert.equal(f.comments.has(prNumber), false);
@@ -781,6 +782,173 @@ test('自动合并后的明确派发拒绝可重跑，未知响应和缺少可�
     body: `<!-- tri-agent-auto:design_auto_merge:${headSha} -->\n模拟不可信合并登记` }]);
   assert.match((await f.merge()).message, /缺少本流程的可信合并登记/);
   assert.deepEqual(f.calls, []);
+});
+
+function codeFixture() {
+  const f = designFixture();
+  const initial = JSON.parse(readFileSync(new URL('../.github/tri-agent.json', import.meta.url), 'utf8'));
+  f.config.automation.code_auto_merge = { ...initial.automation.code_auto_merge, enabled: true };
+  f.pr = pull('code', { state: 'open', draft: false, merged: false, mergeable: true, mergeable_state: 'clean' });
+  f.approvals[0].body = '/tri-agent auto-merge-code';
+  f.api.hasClosingIssueLinks = async () => Boolean(f.closingLink);
+  f.api.hasOnlyNormalFiles = async () => !f.invalidFile;
+  f.files = [{ filename: 'docs/example.md', status: 'added' }];
+  f.merge = (overrides = {}) => mergeApprovedPull({
+    api: f.api, config: f.config, prNumber, sha: headSha, alert: async (...args) => f.alerts.push(args), ...overrides,
+  });
+  return f;
+}
+
+test('低风险代码复用双绿与回执，免部署关单与待部署提醒分别接力', async () => {
+  const docs = codeFixture();
+  docs.enable('code_merge_to_no_deploy_close');
+  assert.equal((await docs.merge()).outcome, 'closed');
+  assert.deepEqual(docs.closed, [number]);
+  assert.equal(docs.merges.length, 1);
+  assert.deepEqual(docs.calls, []);
+
+  const code = codeFixture();
+  code.enable('code_merge_to_deploy');
+  code.files = [{ filename: 'src/lib/report-length.js', status: 'modified' }, { filename: 'package.json', status: 'modified' }];
+  code.pr.changed_files = code.files.length;
+  code.contents.set(`${baseSha}:package.json`, { version: '1.0.0', scripts: {} });
+  code.contents.set(`${headSha}:package.json`, { version: '1.0.1', scripts: {} });
+  assert.equal((await code.merge()).outcome, 'awaits-deploy');
+  assert.deepEqual(code.closed, []);
+  assert.deepEqual(code.calls, []);
+  assert.deepEqual(code.alerts, [['deployment_required', prNumber, headSha, number, { mergeSha }]]);
+  assert.match(code.comments.get(prNumber).at(-1).body, new RegExp(mergeSha));
+});
+
+test('自动关单覆盖标签和 GitHub 原生关单关联各自生效', async () => {
+  const f = codeFixture();
+  f.enable('code_merge_to_no_deploy_close');
+  f.closingLink = true;
+  assert.match((await f.merge()).message, /GitHub 自动关单/);
+  assert.equal(f.merges.length, 0);
+  f.closingLink = false;
+  f.issue.labels.push({ name: 'tri-agent:require-deploy' });
+  assert.equal((await f.merge()).outcome, 'awaits-deploy');
+  assert.deepEqual(f.closed, []);
+  assert.deepEqual(f.calls, []);
+});
+
+test('代码自动合并拒绝未知、红线和改名前的红线；不跟随新 HEAD 或旧门禁', async () => {
+  for (const change of [
+    (f) => { f.files[0].filename = '.github/workflows/ci.yml'; },
+    (f) => { f.files[0].filename = 'src/lib/auth.js'; },
+    (f) => { f.files[0].filename = 'src/internal-unknown.js'; },
+    (f) => { f.files[0].status = 'renamed'; f.files[0].previous_filename = 'src/db.js'; },
+    (f) => { f.files[0].status = 'renamed'; },
+    (f) => { f.invalidFile = true; },
+    (f) => { f.pr.draft = true; },
+    (f) => { f.statuses[1].state = 'pending'; },
+    (f) => { f.statuses[1].state = 'failure'; },
+    (f) => { f.comments.delete(number); },
+    (f) => { f.pr.head.sha = mergeSha; },
+    (f) => { f.missing = 'codex'; },
+    (f) => { f.onComment = () => { f.closingLink = true; }; },
+  ]) {
+    const f = codeFixture();
+    change(f);
+    await f.merge().catch((error) => assert.match(error.message, /完整代码 PR 文件清单/));
+    assert.equal(f.merges.length, 0);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('包清单只允许自身版本递增，检查主干版本和锁文件根条目', async () => {
+  const base = { version: '1.2.3', scripts: {}, dependencies: {} };
+  for (const head of [
+    { ...base }, { ...base, version: '1.2.2' }, { ...base, version: '2.0.0-rc' },
+    { ...base, version: '1.2.4', dependencies: { demo: '1' } },
+    { ...base, version: '1.2.4', scripts: { test: 'echo test' } },
+  ]) {
+    const f = codeFixture();
+    f.files = [{ filename: 'package.json', status: 'modified' }];
+    f.contents.set(`${baseSha}:package.json`, base);
+    f.contents.set(`${headSha}:package.json`, head);
+    assert.match((await f.merge()).message, /包清单/);
+    assert.equal(f.merges.length, 0);
+  }
+  const advanced = codeFixture();
+  advanced.mergeBase = 'd'.repeat(40);
+  advanced.files = [{ filename: 'package.json', status: 'modified' }];
+  advanced.contents.set(`${advanced.mergeBase}:package.json`, base);
+  advanced.contents.set(`${baseSha}:package.json`, { ...base, version: '1.2.5' });
+  advanced.contents.set(`${headSha}:package.json`, { ...base, version: '1.2.4' });
+  assert.match((await advanced.merge()).message, /包清单/);
+
+  for (const rootVersion of ['1.2.3', '1.2.4']) {
+    const f = codeFixture();
+    f.files = [{ filename: 'package-lock.json', status: 'modified' }];
+    const lock = { version: base.version, packages: { '': { version: base.version }, 'node_modules/demo': { version: '1' } } };
+    f.contents.set(`${baseSha}:package-lock.json`, lock);
+    f.contents.set(`${headSha}:package-lock.json`, { ...lock, version: '1.2.4', packages: { ...lock.packages, '': { version: rootVersion } } });
+    const result = await f.merge();
+    assert.equal(f.merges.length, Number(rootVersion === '1.2.4'), result.message);
+  }
+});
+
+test('人工开发选择跳过 Builder，保留纳管出口并允许维护者恢复接力', async () => {
+  const f = fixture();
+  f.pr = pull('design');
+  f.plan = `docs/plans/issue-${number}-demo.md`;
+  const user = { type: 'User', login: 'zxq1002' };
+  f.comments.set(number, [
+    { id: 1, user, body: '/tri-agent manual-code' },
+    { id: 2, user: { ...user, login: 'other' }, body: '/tri-agent resume-auto-code' },
+  ]);
+  assert.match((await f.run(close)).message, /人工开发/);
+  assert.match((await f.run(close)).message, /人工开发/);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.comments.get(number).filter((row) => row.user.type === 'Bot').length, 1);
+  f.comments.set(number, [...f.comments.get(number), { id: 2000, user, body: '/tri-agent resume-auto-code' }]);
+  assert.equal((await f.run(close)).outcome, 'dispatched');
+});
+
+test('版本冲突只提示人工处理，自动修订标记和派发次数保持不变', async () => {
+  const f = codeFixture();
+  const before = f.pr.body;
+  f.pr.mergeable_state = 'dirty';
+  f.statuses[0].state = 'failure';
+  assert.match((await f.merge()).message, /冲突/);
+  assert.match((await f.merge()).message, /冲突/);
+  assert.equal(f.pr.body, before);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.comments.get(prNumber).length, 1);
+  assert.equal(f.alerts[0][0], 'code_merge_conflict');
+});
+
+test('Runner 巡检只按 Job 排队时钟计时，重读仍排队才告警，同一运行去重', async () => {
+  const f = fixture();
+  const now = Date.parse('2026-12-03T00:30:00Z');
+  const run = { id: 1001, run_attempt: 1, path: '.github/workflows/tri-agent-dev.yml', head_branch: 'main',
+    event: 'workflow_dispatch', created_at: '2026-12-03T00:00:00Z', display_title: `tri-agent:implement_code:issue=${number}:pr=0` };
+  const queued = { id: 22, run_id: run.id, run_attempt: 1, status: 'queued',
+    labels: ['self-hosted', 'ai-sota-agent'], created_at: '2026-12-03T00:10:00Z' };
+  let current = { ...queued, status: 'in_progress' };
+  let feed = [{ ...queued, created_at: '2026-12-03T00:29:00Z' }, { ...queued, id: 23, labels: ['ubuntu-latest'] }];
+  let notifications = 0;
+  const api = { ...f.api, async request(_method, path) {
+    if (path.includes('/workflows/')) return { workflow_runs: [run] };
+    if (path.includes('/attempts/')) return { jobs: feed };
+    assert.match(path, /jobs\/22$/);
+    return current;
+  } };
+  const config = { automation: { runner_queue_alert: { enabled: true, threshold_minutes: 15 } } };
+  const opts = { api, config, now, notify: (params) => notifyAutomation({ ...params,
+    notifier: { async send({ content }) { assert.match(content, /actions\/runs\/1001$/); notifications++; } },
+  }) };
+  assert.equal(await checkRunnerQueue(opts), 0);
+  feed = [queued];
+  assert.equal(await checkRunnerQueue(opts), 0);
+  current = queued;
+  assert.equal(await checkRunnerQueue(opts), 1);
+  assert.equal(await checkRunnerQueue(opts), 0);
+  assert.equal(await checkRunnerQueue({ ...opts, paused: true }), 0);
+  assert.equal(notifications, 1);
+  assert.match(f.comments.get(number)[0].body, /runner_queue_timeout:run-1001/);
 });
 
 test('异常通知复用三次请求参数，送达未知后重跑去重并保持原状态', async () => {
@@ -954,10 +1122,12 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
   assert.ok(ci.jobs['report-status'].steps.every((step) => !step.uses));
   for (const job of ['test', 'cross-repo-test']) assert.deepEqual(ci.jobs[job].permissions, { contents: 'read' });
   assert.equal(gate.jobs['evaluate-gate'].concurrency.queue, 'max');
-  assert.match(auto.jobs['merge-design'].concurrency.group, /^tri-agent-gate-/);
-  assert.equal(auto.jobs['merge-design'].concurrency.queue, 'max');
-  assert.equal(auto.jobs['merge-design'].steps[0].with.ref, 'main');
+  assert.match(auto.jobs['merge-approved'].concurrency.group, /^tri-agent-gate-/);
+  assert.equal(auto.jobs['merge-approved'].concurrency.queue, 'max');
+  assert.equal(auto.jobs['merge-approved'].steps[0].with.ref, 'main');
   assert.equal(mainConfig.automation.design_auto_merge.enabled, false);
+  assert.equal(mainConfig.automation.code_auto_merge.enabled, false);
+  assert.equal(mainConfig.automation.runner_queue_alert.enabled, false);
   assert.equal(mainConfig.automation.code_merge_to_no_deploy_close.enabled, false);
   assert.equal(mainConfig.automation.code_merge_to_deploy.enabled, false);
   for (const job of ['build', 'review', 'revise']) {
@@ -972,7 +1142,7 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
   for (const [label, job] of [
     ['tri-agent-gate / evaluate-gate', gate.jobs['evaluate-gate']],
     ['ci / report-status', ci.jobs['report-status']],
-    ['tri-agent-auto / merge-design', auto.jobs['merge-design']],
+    ['tri-agent-auto / merge-approved', auto.jobs['merge-approved']],
     ['tri-agent-dev / notify-stalled', notification],
   ]) {
     const row = manual.split('\n').find((line) => line.startsWith(`| \`${label}\` |`));
