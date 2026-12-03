@@ -1,10 +1,13 @@
 // 三工具阶段自动接力。事件仅确定候选对象，写操作前再以 GitHub 当前记录核对。
 import { readFileSync, statSync } from 'node:fs';
-import { join, posix } from 'node:path';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { findPlanFile, isValidRequireDesignPaths } from './tri-agent-control.mjs';
-import { classifyManagement, GATE_CONTEXT, GitHubApi, parsePipelineBranch, runGit } from './tri-agent-lib.mjs';
+import { classifyManagement, GATE_CONTEXT, GitHubApi, parsePipelineBranch, REQUIRE_DEPLOY_LABEL, runGit } from './tri-agent-lib.mjs';
+import {
+  classifyPath, classifyPull, deployRules, isDesignDeliveryPr, isRelatedIssuePr, listDeliveryPages, requireDeployLabel,
+} from './tri-agent-delivery.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
 const BASE = 'main';
@@ -37,22 +40,6 @@ function liteAvailable(config, cwd = process.cwd()) {
   });
 }
 
-function deployPatterns(config) {
-  const added = config.automation?.[DEPLOY_STEP]?.skip_if_paths;
-  const core = config.require_design_paths;
-  if (![added, core].every(Array.isArray) || !core.length || [...added, ...core].some((pattern) =>
-    typeof pattern !== 'string' || !pattern || pattern !== pattern.trim() || pattern.startsWith('/')
-    || pattern.includes('\\') || pattern.split('/').includes('..'))) {
-    throw new Error('自动部署路径规则缺失或无效');
-  }
-  return [...new Set([...added, ...core.map((path) => path.endsWith('/') ? `${path}**` : path)])];
-}
-
-function protectionMatch(path, patterns) {
-  return patterns.some((pattern) => (pattern.endsWith('/**') && path === pattern.slice(0, -3))
-    || posix.matchesGlob(path, pattern));
-}
-
 async function hasOpenPipelinePr(api, issueNumber, phases) {
   for (let page = 1; ; page++) {
     const items = await api.request('GET', `/repos/${api.repo}/pulls?state=open&base=${BASE}&per_page=100&page=${page}`);
@@ -75,6 +62,10 @@ async function hasReceipt(api, number, marker) {
   }
 }
 
+async function commentOnce(api, number, marker, message) {
+  if (!await hasReceipt(api, number, marker)) await api.commentIssue(number, `${marker}\n${message}`);
+}
+
 // 源对象的工作流串行，先写入一次性登记再调用派发，避免请求响应丢失后重复启动。
 // 登记后的任何派发异常均由维护者查询 Actions 后从原手动入口恢复。
 async function dispatchOnce(api, source, step, workflow, inputs) {
@@ -88,6 +79,65 @@ async function dispatchOnce(api, source, step, workflow, inputs) {
 async function eligibleIssue(api, number) {
   const issue = await api.getIssue(number);
   return issue.number === number && issue.state === 'open' && !issue.pull_request ? issue : null;
+}
+
+async function scanBlockingPrs(api, issueNumber, currentPr, rules) {
+  const blocking = [];
+  const readPage = (page) => api.request('GET', `/repos/${api.repo}/pulls?state=all&base=${BASE}&per_page=100&page=${page}`);
+  for await (const rows of listDeliveryPages(readPage)) {
+    for (const other of rows) {
+      if (other.number === currentPr.number) continue;
+      if (other.state === 'open' && isRelatedIssuePr(other, issueNumber, api.repo, { requireSameHeadRepo: true })) {
+        blocking.push(other.number);
+      } else if (other.merged_at && !isDesignDeliveryPr(other) && isRelatedIssuePr(other, issueNumber, api.repo)) {
+        try {
+          const pr = await api.getPull(other.number);
+          if (pr.number === other.number && pr.merged === true && pr.base?.ref === BASE
+              && pr.base?.repo?.full_name === api.repo
+              && await classifyPull(api, pr, await api.getPullFiles(other.number), rules) === 'no-deploy') continue;
+        } catch {
+          // 无法证明该 PR 免部署时，保留其部署义务。
+        }
+        blocking.push(other.number);
+      }
+    }
+  }
+  return blocking;
+}
+
+async function remindManualDeploy(api, issueNumber, pr, reason) {
+  await commentOnce(api, issueNumber, `<!-- tri-agent-auto:manual-deploy:${pr.number} -->`,
+    `PR #${pr.number} ${reason}，已跳过自动部署。请核对在途议题、维护状态和备份后择机手动部署。`);
+  return skipped(`代码 PR ${reason}，等待人工部署`);
+}
+
+async function closeWithoutDeploy(api, issueNumber, pr, rules) {
+  const defer = async (blocking) => {
+    const numbers = blocking.map((number) => `#${number}`).join('、');
+    const reason = `无需生产部署，但仍有其他打开或尚未确认部署的关联 PR（${numbers}），保持 Issue 打开`;
+    await commentOnce(api, issueNumber, `<!-- tri-agent-auto:no-deploy-deferred:${pr.number} -->`, `PR #${pr.number} ${reason}。`);
+    return skipped(reason);
+  };
+  const blocked = await scanBlockingPrs(api, issueNumber, pr, rules);
+  if (blocked.length) return defer(blocked);
+
+  const marker = `<!-- tri-agent-auto:no-deploy-close:${pr.number} -->`;
+  if (!await hasReceipt(api, issueNumber, marker)) {
+    const issue = await eligibleIssue(api, issueNumber);
+    if (!issue) return skipped('关联 Issue 已关闭或不再符合关单条件');
+    if (requireDeployLabel(issue)) return remindManualDeploy(api, issueNumber, pr, `关联 Issue 带有 ${REQUIRE_DEPLOY_LABEL} 标签`);
+    await api.commentIssue(issueNumber,
+      `${marker}
+PR #${pr.number}（合并提交 ${pr.merge_commit_sha}）只修改非运行时文件或版本号；原提交的 CI 和 tri-agent-gate 均已通过，无需生产部署。`);
+  }
+
+  const finalBlocked = await scanBlockingPrs(api, issueNumber, pr, rules);
+  if (finalBlocked.length) return defer(finalBlocked);
+  const latest = await eligibleIssue(api, issueNumber);
+  if (!latest) return skipped('关联 Issue 已关闭或不再符合关单条件');
+  if (requireDeployLabel(latest)) return remindManualDeploy(api, issueNumber, pr, `关联 Issue 带有 ${REQUIRE_DEPLOY_LABEL} 标签`);
+  await api.closeIssue(issueNumber);
+  return { outcome: 'closed', message: `Issue #${issueNumber} 无需部署，已关闭` };
 }
 
 export async function handleAutomation({
@@ -153,7 +203,8 @@ export async function handleAutomation({
     return skipped('阶段接力未启用或合并者不在白名单');
   }
   const number = management.issue_number;
-  if (!await eligibleIssue(api, number)) return skipped('关联 Issue 不是打开状态的需求');
+  const issue = await eligibleIssue(api, number);
+  if (!issue) return skipped('关联 Issue 不是打开状态的需求');
   const statuses = (await api.getCombinedStatus(pr.head.sha)).statuses;
   if (!['ci', GATE_CONTEXT].every((context) => statuses?.find((row) => row.context === context)?.state === 'success')) {
     return skipped('PR 合并前的 head 缺少 CI 或双审门禁通过状态');
@@ -164,18 +215,13 @@ export async function handleAutomation({
     return dispatchOnce(api, pr.number, step, 'tri-agent-dev.yml', { action: 'implement_code', issue_number: String(number) });
   }
 
-  const patterns = deployPatterns(config);
-  const files = await api.getPullFiles(pr.number);
-  if (!Number.isInteger(pr.changed_files) || pr.changed_files < 1 || files.length !== pr.changed_files) {
-    throw new Error('无法取得完整 PR 文件清单，自动部署已停止');
-  }
-  if (files.some(({ filename, previous_filename }) =>
-    protectionMatch(filename, patterns) || (previous_filename && protectionMatch(previous_filename, patterns)))) {
-    const marker = `<!-- tri-agent-auto:manual-deploy:${pr.number} -->`;
-    if (!await hasReceipt(api, number, marker)) {
-      await api.commentIssue(number, `${marker}\nPR #${pr.number} 涉及高风险路径，已跳过自动部署。请核对在途议题、维护状态和备份后择机手动部署。`);
-    }
-    return skipped('代码 PR 命中自动部署高风险路径');
+  const rules = deployRules(config);
+  const requiresDeploy = requireDeployLabel(issue);
+  const classification = await classifyPull(api, pr, await api.getPullFiles(pr.number), rules);
+  if (classification === 'manual') return remindManualDeploy(api, number, pr, '涉及高风险路径');
+  if (classification === 'no-deploy') {
+    if (requiresDeploy) return remindManualDeploy(api, number, pr, `关联 Issue 带有 ${REQUIRE_DEPLOY_LABEL} 标签`);
+    return closeWithoutDeploy(api, number, pr, rules);
   }
   return dispatchOnce(api, pr.number, step, 'deploy.yml', {
     issue_numbers: String(number), auto_merge_sha: pr.merge_commit_sha,
@@ -185,15 +231,15 @@ export async function handleAutomation({
 
 export function verifyDeployRange(from, config, cwd = process.cwd()) {
   if (!/^[0-9a-f]{7,40}$/.test(from || '')) throw new Error('无法识别线上发布版本的 Git 提交');
+  const rules = deployRules(config);
   const base = runGit(['rev-parse', '--verify', `${from}^{commit}`], { cwd });
   const head = runGit(['rev-parse', 'HEAD'], { cwd });
   if (base === head) return 'already-deployed';
   if (runGit(['merge-base', base, head], { cwd }) !== base) {
     throw new Error('线上版本与目标版本没有可自动部署的前进关系，请手动核验');
   }
-  const patterns = deployPatterns(config);
   const paths = runGit(['diff', '--no-renames', '--name-only', '-z', base, head], { cwd }).split('\0').filter(Boolean);
-  if (paths.some((path) => protectionMatch(path, patterns))) {
+  if (paths.some((path) => classifyPath(path, rules) === 'manual')) {
     throw new Error('从线上版本到目标提交的完整差异包含高风险路径，需按手动部署流程核验');
   }
   return 'forward';

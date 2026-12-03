@@ -7,7 +7,7 @@
  * 2. DISCUSS_ENABLED=true 时再独立确认讨论执行器 systemd 服务处于 active。
  * 3. 任一健康项未确认，所有关联 Issue 保持打开并回写原因。
  * 4. 健康全部确认后，逐个 Issue 校验：存在已合并到 main 的关联 Code PR，
- *    且其 merge_commit_sha 是本次 deployed_sha 的祖先；不满足则保持打开并说明。
+ *    且至少一个合并提交包含于 deployed_sha，其余须已包含或可证明免部署。
  * 5. 任何 API/网络异常都按「未确认」处理（Fail-Safe），绝不静默关单。
  */
 import { execFileSync } from 'node:child_process';
@@ -15,7 +15,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseManagedMarker } from './tri-agent-lib.mjs';
+import { GitHubApi, REQUIRE_DEPLOY_LABEL } from './tri-agent-lib.mjs';
+import {
+  classifyPull, deployRules, isDesignDeliveryPr, isRelatedIssuePr, listDeliveryPages, requireDeployLabel,
+} from './tri-agent-delivery.mjs';
+
+export { referencesIssue } from './tri-agent-delivery.mjs';
 
 const ALLOWED_ENV_KEYS = new Set(['DEPLOY_HOST', 'DEPLOY_PORT', 'DOMAIN', 'CHECK_URL', 'PUBLIC_URL', 'DISCUSS_ENABLED']);
 
@@ -61,50 +66,40 @@ export function parseIssueNumbers(input) {
   )];
 }
 
-export function referencesIssue(body, issueNumber) {
-  return new RegExp(`\\bRelates to:?\\s+#${issueNumber}\\b`, 'i').test(String(body || ''));
-}
-
 export function timelineSourceMatchesRepo(sourceIssue, repo) {
   const url = sourceIssue?.repository_url;
   if (!url) return false;
   return String(url).replace(/\/+$/, '').endsWith(`/repos/${repo}`);
 }
 
-export function selectLinkedCodePrs({ issueNumber, pullRequests = [], baseRef = 'main' }) {
-  return (pullRequests || []).filter((pr) => {
-    if (!pr || pr.merged !== true) return false;
-    if (!/^[0-9a-f]{40}$/.test(String(pr.merge_commit_sha || ''))) return false;
-    if ((pr.base?.ref || pr.baseRefName) !== baseRef) return false;
-    if (!referencesIssue(pr.body, issueNumber)) return false;
-    // Design PR 也合入 main 且正文含 Relates to #N；不能作为 Code PR 触发关单。
-    const marker = parseManagedMarker(pr.body);
-    if (marker.present) {
-      if (marker.error || marker.marker?.phase !== 'code') return false;
-    }
-    if (/^design\/issue-\d+/.test(pr.head?.ref || '')) return false;
-    return true;
-  });
+function relatedCodePr(pr, issueNumber, repo) {
+  return pr?.merged === true && !isDesignDeliveryPr(pr)
+    && isRelatedIssuePr(pr, issueNumber, repo);
 }
 
-export function evaluateIssue({ issueNumber, pullRequests, deployedSha, isAncestor }) {
-  const linked = selectLinkedCodePrs({ issueNumber, pullRequests });
+export function selectLinkedCodePrs({ issueNumber, pullRequests = [], repo }) {
+  return pullRequests.filter((pr) => relatedCodePr(pr, issueNumber, repo)
+    && /^[0-9a-f]{40}$/.test(String(pr.merge_commit_sha || '')));
+}
+
+export function evaluateIssue({ issueNumber, pullRequests, deployedSha, isAncestor, repo, exempt = [] }) {
+  const linked = selectLinkedCodePrs({ issueNumber, pullRequests, repo });
   if (!linked.length) {
-    return {
-      close: false,
-      reason: '未找到已合并到 main 且正文包含「Relates to #N」的关联 Code PR',
-      linked: [],
-    };
+    return { close: false, reason: '未找到已合并到 main 的关联 Code PR', linked };
   }
   const included = linked.filter((pr) => isAncestor(pr.merge_commit_sha, deployedSha));
   if (!included.length) {
+    return { close: false, reason: `关联 Code PR ${linked.map((pr) => `#${pr.number}`).join('、')} 的合并提交均不在本次部署提交内`, linked };
+  }
+  const pending = linked.filter((pr) => !included.includes(pr) && !exempt.includes(pr.number));
+  if (pending.length) {
     return {
       close: false,
-      reason: `关联 Code PR ${linked.map((pr) => `#${pr.number}`).join('、')} 的合并提交均不在本次部署提交内`,
-      linked,
+      reason: `关联 Code PR ${pending.map((pr) => `#${pr.number}`).join('、')} 未包含在本次部署中且无法确认免部署`,
+      linked, pending,
     };
   }
-  return { close: true, reason: '', linked, pr: included[0] };
+  return { close: true, reason: '', linked, pr: included[0], exempt };
 }
 
 export async function checkHttpHealth({ url, fetchImpl = globalThis.fetch, timeoutMs = 10000 }) {
@@ -157,68 +152,85 @@ export function isAncestor(mergeSha, deployedSha) {
 
 async function fetchLinkedPullRequests(api, repo, issueNumber) {
   const numbers = new Set();
-  for (let page = 1; page <= 10; page++) {
-    const events = await api(`/repos/${repo}/issues/${issueNumber}/timeline?per_page=100&page=${page}`, {
-      accept: 'application/vnd.github+json',
-    });
-    for (const event of events || []) {
-      if (event?.event === 'cross-referenced' && event?.source?.issue?.pull_request) {
-        // 只接受当前仓库的跨引用，避免其他仓库同号 PR 被误当成本仓库关联 PR。
-        if (timelineSourceMatchesRepo(event.source.issue, repo)) numbers.add(event.source.issue.number);
-      }
-    }
-    if (!events || events.length < 100) break;
-  }
-  const pullRequests = [];
-  for (const number of numbers) {
-    try {
-      pullRequests.push(await api(`/repos/${repo}/pulls/${number}`));
-    } catch {
-      // 读取失败的 PR 不参与包含性判定（Fail-Safe）
-    }
-  }
-  return pullRequests;
-}
-
-export async function resolveLinkedIssue({ api, repo, issueNumber, deployedSha, isAncestor: checkAncestor = isAncestor }) {
-  const evaluate = (pullRequests) => evaluateIssue({ issueNumber, pullRequests, deployedSha, isAncestor: checkAncestor });
-  let result = evaluate(await fetchLinkedPullRequests(api, repo, issueNumber));
-  if (result.close) return result;
-
-  // 正文中的普通引用未必出现在时间线里。列表用 merged_at 区分已合并与仅关闭的 PR。
-  const candidates = new Map(result.linked.map((pr) => [pr.number, pr]));
+  const readPage = (page) => api(`/repos/${repo}/issues/${issueNumber}/timeline?per_page=100&page=${page}`);
+  // 时间线事件可能没有数字 id；以自身页长确认完整性，解析关联候选时再校验 PR 编号。
+  const pageDigests = new Set();
   for (let page = 1; ; page++) {
-    const rows = await api(`/repos/${repo}/pulls?state=closed&base=main&per_page=100&page=${page}`);
-    for (const pr of rows) {
-      if (pr.merged_at && referencesIssue(pr.body, issueNumber) && !candidates.has(pr.number)) {
-        candidates.set(pr.number, { ...pr, merged: true });
+    const events = await readPage(page);
+    if (!Array.isArray(events) || events.length > 100) throw new Error('Issue 时间线分页响应不完整');
+    const digest = JSON.stringify(events);
+    if (pageDigests.has(digest)) throw new Error('Issue 时间线出现重复页');
+    pageDigests.add(digest);
+    for (const event of events) {
+      const source = event?.source?.issue;
+      if (event?.event === 'cross-referenced' && source?.pull_request && timelineSourceMatchesRepo(source, repo)) {
+        if (!Number.isSafeInteger(source.number) || source.number < 1) throw new Error('Issue 时间线关联 PR 编号无效');
+        numbers.add(source.number);
       }
     }
-    result = evaluate([...candidates.values()]);
-    if (result.close || rows.length < 100) return result;
+    if (events.length < 100) break;
   }
+  const pulls = [];
+  for (const number of numbers) {
+    const pr = await api(`/repos/${repo}/pulls/${number}`);
+    if (pr?.number !== number) throw new Error('时间线关联 PR 身份无法确认');
+    pulls.push(pr);
+  }
+  return pulls;
 }
 
-function makeApi() {
-  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
-  if (!token) throw new Error('缺少 GH_TOKEN / GITHUB_TOKEN');
-  return async (path, { method = 'GET', body, accept } = {}) => {
-    const response = await fetch(`https://api.github.com${path}`, {
-      method,
-      headers: {
-        accept: accept || 'application/vnd.github+json',
-        authorization: `Bearer ${token}`,
-        'user-agent': 'ai-sota-deploy-verify',
-        'x-github-api-version': '2022-11-28',
-        ...(body ? { 'content-type': 'application/json' } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    const text = await response.text();
-    const data = text ? JSON.parse(text) : null;
-    if (!response.ok) throw new Error(`GitHub API ${method} ${path} 失败（HTTP ${response.status}）：${data?.message || ''}`);
-    return data;
-  };
+export async function resolveLinkedIssue({ api, repo, issueNumber, deployedSha, config, getPullFiles, isAncestor: checkAncestor = isAncestor }) {
+  // 普通正文引用未必出现在时间线。必须读完两个来源再核对包含性。
+  const candidates = new Map((await fetchLinkedPullRequests(api, repo, issueNumber)).map((pr) => [pr.number, pr]));
+  const readPage = (page) => api(`/repos/${repo}/pulls?state=closed&base=main&per_page=100&page=${page}`);
+  for await (const rows of listDeliveryPages(readPage)) {
+    for (const pr of rows) {
+      if (pr.merged_at) candidates.set(pr.number, { ...pr, merged: true });
+    }
+  }
+  const pullRequests = [...candidates.values()];
+  if (pullRequests.some((pr) => relatedCodePr(pr, issueNumber, repo)
+      && !/^[0-9a-f]{40}$/.test(String(pr.merge_commit_sha || '')))) {
+    return { close: false, reason: '关联 Code PR 合并提交无法确认' };
+  }
+  const input = { issueNumber, pullRequests, deployedSha, isAncestor: checkAncestor, repo };
+  const result = evaluateIssue(input);
+  if (!result.pending) return result;
+
+  const rules = deployRules(config);
+  const exempt = [];
+  for (const candidate of result.pending) {
+    try {
+      const pr = await api(`/repos/${repo}/pulls/${candidate.number}`);
+      if (pr?.number !== candidate.number || pr.merge_commit_sha !== candidate.merge_commit_sha || !relatedCodePr(pr, issueNumber, repo)) continue;
+      if (await classifyPull({ repo, request: (method, path, options) => api(path, { ...options, method }) },
+        pr, await getPullFiles(pr.number), rules) === 'no-deploy') exempt.push(pr.number);
+    } catch {
+      // 没有完整文件或无法证明免部署的 PR 仍保留为阻塞项。
+    }
+  }
+  return evaluateIssue({ ...input, exempt });
+}
+
+// 评论之后重新收集关联 PR，随后最后读取 Issue 状态和标签。
+export async function closeVerifiedIssue({ api, repo, issueNumber, resolve, automatic }) {
+  const result = await resolve();
+  if (!result.close) return result;
+  const path = `/repos/${repo}/issues/${issueNumber}`;
+  const issue = await api(path);
+  if (issue?.number !== issueNumber || issue.state !== 'open' || issue.pull_request) {
+    return { close: false, reason: '关联 Issue 已关闭或身份无法确认' };
+  }
+  if (requireDeployLabel(issue) && (automatic || result.exempt?.length)) {
+    return {
+      close: false,
+      reason: automatic
+        ? `检测到 ${REQUIRE_DEPLOY_LABEL}，等待人工部署`
+        : `检测到 ${REQUIRE_DEPLOY_LABEL}，手动部署须包含全部关联 Code PR（本次未包含 ${result.exempt.map((number) => `#${number}`).join('、')}）`,
+    };
+  }
+  await api(path, { method: 'PATCH', body: { state: 'closed', state_reason: 'completed' } });
+  return result;
 }
 
 function issueComment({ issueNumber, deployedSha, version, runUrl, health, result }) {
@@ -234,7 +246,7 @@ function issueComment({ issueNumber, deployedSha, version, runUrl, health, resul
   if (runUrl) lines.push(`- 运行记录：${runUrl}`);
   lines.push('');
   if (result?.close) {
-    lines.push(`关联 Code PR #${result.pr.number} 的合并提交 \`${result.pr.merge_commit_sha}\` 已包含在本次部署中，自动关闭本 Issue。`);
+    lines.push(`关联 Code PR #${result.pr.number} 的合并提交 \`${result.pr.merge_commit_sha}\` 已包含在本次部署中。关单前将复核关联 PR、Issue 状态和部署覆盖标签。`);
   } else {
     lines.push(`**保持打开**：${result?.reason || '生产健康待人工核验'}`);
   }
@@ -251,7 +263,10 @@ async function main() {
     console.log('未提供关联 Issue，跳过关单核验');
     return;
   }
-  const version = JSON.parse(readFileSync(join(process.env.GITHUB_WORKSPACE || process.cwd(), 'package.json'), 'utf8')).version;
+  const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
+  const version = JSON.parse(readFileSync(join(workspace, 'package.json'), 'utf8')).version;
+  const config = JSON.parse(readFileSync(join(workspace, '.github/tri-agent.json'), 'utf8'));
+  const automatic = Boolean(process.env.AUTO_MERGE_SHA);
   const deployEnv = parseDeployEnv(process.env.DEPLOY_ENV || '');
   const site = resolveSiteUrl({ deployEnv, override: process.env.SITE_URL || '' });
   const health = {
@@ -262,7 +277,8 @@ async function main() {
   };
   const healthy = health.http.ok && health.worker.ok;
   const runUrl = process.env.RUN_URL || '';
-  const api = dryRun ? null : makeApi();
+  const github = dryRun ? null : new GitHubApi({ repo, token: process.env.GH_TOKEN || process.env.GITHUB_TOKEN });
+  const api = github && ((path, { method = 'GET', ...options } = {}) => github.request(method, path, options));
 
   if (!healthy) {
     console.error('::warning::生产健康未确认，所有关联 Issue 保持打开');
@@ -291,12 +307,15 @@ async function main() {
   }
 
   for (const issueNumber of issueNumbers) {
-    let result;
-    try {
-      result = await resolveLinkedIssue({ api, repo, issueNumber, deployedSha });
-    } catch (error) {
-      result = { close: false, reason: `读取关联 PR 失败：${error.message}` };
-    }
+    const resolve = async () => {
+      try {
+        return await resolveLinkedIssue({ api, repo, issueNumber, deployedSha, config,
+          getPullFiles: (number) => github.getPullFiles(number) });
+      } catch (error) {
+        return { close: false, reason: `读取关联 PR 失败：${error.message}` };
+      }
+    };
+    const result = await resolve();
     const body = issueComment({ issueNumber, deployedSha, version, runUrl, health, result });
     if (dryRun) {
       console.log(`[dry-run] #${issueNumber} close=${result.close}：\n${body}`);
@@ -305,8 +324,14 @@ async function main() {
     try {
       await api(`/repos/${repo}/issues/${issueNumber}/comments`, { method: 'POST', body: { body } });
       if (result.close) {
-        await api(`/repos/${repo}/issues/${issueNumber}`, { method: 'PATCH', body: { state: 'closed', state_reason: 'completed' } });
-        console.log(`✅ 已关闭 Issue #${issueNumber}`);
+        const final = await closeVerifiedIssue({ api, repo, issueNumber, resolve, automatic });
+        if (final.close) console.log(`✅ 已关闭 Issue #${issueNumber}`);
+        else {
+          await api(`/repos/${repo}/issues/${issueNumber}/comments`, {
+            method: 'POST', body: { body: `**保持打开**：${final.reason}` },
+          });
+          console.log(`::warning::保持 Issue #${issueNumber} 打开：${final.reason}`);
+        }
       } else {
         console.log(`::warning::保持 Issue #${issueNumber} 打开：${result.reason}`);
       }

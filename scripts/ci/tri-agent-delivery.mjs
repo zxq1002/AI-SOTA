@@ -1,0 +1,169 @@
+// 合并接力与部署后关单共用部署分类和关联 PR 口径。
+import { isDeepStrictEqual } from 'node:util';
+
+import { isValidRequireDesignPaths } from './tri-agent-control.mjs';
+import { classifyManagement, parsePipelineBranch, REQUIRE_DEPLOY_LABEL, stripManagedMarker } from './tri-agent-lib.mjs';
+
+const SHA = /^[0-9a-f]{40}$/;
+const VERSION_FILES = ['package.json', 'package-lock.json'];
+const DEPLOY_PRIORITY = ['no-deploy', 'deploy', 'manual'];
+export const DEPLOY_GUARD_MANUAL_PATHS = new Set(['scripts/ci/check-deploy-maintenance.mjs']);
+const SAFE_DIRECTORIES = ['docs/', 'test/', '.github/', 'scripts/ci/', 'cli/', '.githooks/'];
+const SAFE_FILES = new Set([
+  'README.md', 'CHANGELOG.md', '.gitignore', '.sensitive-words',
+  'scripts/check-history.mjs', 'scripts/check-pre-merge.mjs', 'scripts/check-sensitive.mjs',
+]);
+const DEPLOY_PROBES = [
+  '__tri_agent_probe__', '__tri_agent_probe__/probe', 'src/app.js', 'src/db.js', 'src/db/migration.js',
+  'public/app.js', 'deploy/deploy.sh', 'discuss/worker.py', 'scripts/vendor.mjs',
+  'scripts/check-public-url.mjs', 'scripts/check-claude-hook.py', ...VERSION_FILES, 'Dockerfile',
+];
+
+function matchesNoDeploy(path, rule) {
+  return rule.endsWith('/**') ? path.startsWith(rule.slice(0, -2)) : path === rule;
+}
+
+function isRepoPath(path) {
+  return typeof path === 'string' && !/[\\\x00]/.test(path)
+    && path.split('/').every((part) => part && part !== '.' && part !== '..');
+}
+
+export function deployRules(config) {
+  const { no_deploy_paths: noDeploy, version_only_paths: versionOnly } = config?.automation?.code_merge_to_deploy || {};
+  const manual = config?.require_design_paths;
+  if (!isValidRequireDesignPaths(manual) || !Array.isArray(noDeploy) || !Array.isArray(versionOnly)
+      || !versionOnly.every((path) => VERSION_FILES.includes(path)) || noDeploy.some((rule) => {
+        if (typeof rule !== 'string' || rule !== rule.trim()) return true;
+        const directory = rule.endsWith('/**');
+        const path = directory ? rule.slice(0, -3) : rule;
+        const allowed = SAFE_DIRECTORIES.some((prefix) => (directory ? path + '/' : path).startsWith(prefix))
+          || (!directory && SAFE_FILES.has(path));
+        return !isRepoPath(path) || /[*?{}\[\]()!]/.test(path) || !allowed
+          || DEPLOY_GUARD_MANUAL_PATHS.has(path) || DEPLOY_PROBES.some((probe) => matchesNoDeploy(probe, rule));
+      })) {
+    throw new Error('自动部署路径规则缺失或无效');
+  }
+  return { noDeploy, manual, versionOnly };
+}
+
+export function classifyPath(path, { noDeploy, manual }) {
+  if (DEPLOY_GUARD_MANUAL_PATHS.has(path)) return 'manual';
+  if (noDeploy.some((rule) => matchesNoDeploy(path, rule))) return 'no-deploy';
+  if (manual.some((rule) => rule.endsWith('/') ? path === rule.slice(0, -1) || path.startsWith(rule) : path === rule)) return 'manual';
+  return 'deploy';
+}
+
+const higherPriority = (a, b) => DEPLOY_PRIORITY.indexOf(a) >= DEPLOY_PRIORITY.indexOf(b) ? a : b;
+const jsonObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function withoutVersion(data, path) {
+  if (!jsonObject(data) || typeof data.version !== 'string') return null;
+  const { version, ...rest } = data;
+  if (path !== 'package-lock.json' || !Object.hasOwn(data, 'packages')) return rest;
+  if (!jsonObject(data.packages)) return null;
+  if (!Object.hasOwn(data.packages, '')) return rest;
+  if (!jsonObject(data.packages['']) || typeof data.packages[''].version !== 'string') return null;
+  const { version: rootVersion, ...root } = data.packages[''];
+  return { ...rest, packages: { ...data.packages, '': root } };
+}
+
+export async function isVersionOnlyChange(api, path, baseSha, headSha) {
+  if (!VERSION_FILES.includes(path) || !SHA.test(baseSha || '') || !SHA.test(headSha || '') || baseSha === headSha) return false;
+  try {
+    const read = (sha) => api.request('GET', `/repos/${api.repo}/contents/${path}?ref=${sha}`, {
+      accept: 'application/vnd.github.raw+json',
+    });
+    const [base, head] = await Promise.all([read(baseSha), read(headSha)]);
+    const before = withoutVersion(base, path);
+    const after = withoutVersion(head, path);
+    return before !== null && after !== null && isDeepStrictEqual(before, after);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveMergeBase(api, baseSha, headSha) {
+  if (typeof baseSha !== 'string' || typeof headSha !== 'string'
+      || !SHA.test(baseSha) || !SHA.test(headSha) || baseSha === headSha) return null;
+  try {
+    const comparison = await api.request('GET', `/repos/${api.repo}/compare/${baseSha}...${headSha}?per_page=1`);
+    const sha = comparison?.merge_base_commit?.sha;
+    return typeof sha === 'string' && SHA.test(sha) && sha !== headSha ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+export function classifyFile(file, rules) {
+  const current = classifyPath(file.filename, rules);
+  return file.previous_filename ? higherPriority(current, classifyPath(file.previous_filename, rules)) : current;
+}
+
+export async function classifyPull(api, pr, files, rules) {
+  if (!Array.isArray(files) || !Number.isInteger(pr.changed_files) || pr.changed_files < 1
+      || files.length !== pr.changed_files || new Set(files.map((file) => file?.filename)).size !== files.length
+      || files.some((file) => !isRepoPath(file?.filename)
+        || ((file.previous_filename != null || file.status === 'renamed') && !isRepoPath(file.previous_filename)))) {
+    throw new Error('无法取得完整 PR 文件清单，自动部署已停止');
+  }
+  let classification = 'no-deploy';
+  const versionFiles = [];
+  for (const file of files) {
+    const next = classifyFile(file, rules);
+    if (next === 'deploy' && !file.previous_filename && (file.status === undefined || file.status === 'modified')
+        && rules.versionOnly.includes(file.filename)) {
+      versionFiles.push(file.filename);
+    } else {
+      classification = higherPriority(classification, next);
+    }
+  }
+  if (classification !== 'no-deploy') return classification;
+  if (!versionFiles.length) return classification;
+  // PR 文件清单是三点差异。主干分叉后不能用主干当前文件代替共同祖先的文件。
+  const mergeBase = await resolveMergeBase(api, pr.base?.sha, pr.head?.sha);
+  if (!mergeBase) return 'deploy';
+  for (const path of versionFiles) {
+    if (!await isVersionOnlyChange(api, path, mergeBase, pr.head.sha)) return 'deploy';
+  }
+  return classification;
+}
+
+export function referencesIssue(body, issueNumber) {
+  return new RegExp(`\\bRelates to:?\\s+#${issueNumber}(?!\\d)`, 'i').test(String(body || ''));
+}
+
+export function isRelatedIssuePr(pr, issueNumber, repo, { requireSameHeadRepo = false } = {}) {
+  if (pr?.base?.ref !== 'main' || (repo && pr.base?.repo?.full_name !== repo)
+      || (requireSameHeadRepo && pr.head?.repo?.full_name !== repo)) return false;
+  const management = classifyManagement(pr);
+  return (!management.error && management.marker?.issue_number === issueNumber)
+    || parsePipelineBranch(pr.head?.ref)?.issue_number === issueNumber
+    || referencesIssue(stripManagedMarker(pr.body), issueNumber);
+}
+
+export function isDesignDeliveryPr(pr) {
+  return classifyManagement(pr).marker?.phase === 'design' || parsePipelineBranch(pr.head?.ref)?.phase === 'design';
+}
+
+export function requireDeployLabel(issue) {
+  if (!Array.isArray(issue?.labels) || issue.labels.some((item) => typeof item?.name !== 'string')) {
+    throw new Error('Issue 标签列表无效，自动部署及关单已停止');
+  }
+  return issue.labels.some(({ name }) => name === REQUIRE_DEPLOY_LABEL);
+}
+
+// 只在看到最后一页后才确认候选已完整收集。重复页或异常响应均停止关单。
+export async function* listDeliveryPages(readPage) {
+  const seen = new Set();
+  for (let page = 1; ; page++) {
+    const rows = await readPage(page);
+    if (!Array.isArray(rows) || rows.length > 100) throw new Error('关联 PR 分页响应不完整');
+    for (const row of rows) {
+      const id = row?.id ?? row?.number;
+      if (!Number.isSafeInteger(id) || id < 1 || seen.has(id)) throw new Error('关联 PR 分页响应含无效或重复条目');
+      seen.add(id);
+    }
+    yield rows;
+    if (rows.length < 100) return;
+  }
+}

@@ -19,7 +19,12 @@
     "code_merge_to_deploy": {
       "enabled": false,
       "allowed_mergers": ["zxq1002"],
-      "skip_if_paths": ["discuss/**", "deploy/**", "src/db/**", "src/db.js"],
+      "no_deploy_paths": [
+        "docs/**", "test/**", ".github/**", "scripts/ci/**", "cli/**", ".githooks/**",
+        "scripts/check-sensitive.mjs", "scripts/check-pre-merge.mjs", "scripts/check-history.mjs",
+        ".gitignore", ".sensitive-words", "README.md", "CHANGELOG.md"
+      ],
+      "version_only_paths": ["package.json", "package-lock.json"],
       "skip_agents": true
     }
   },
