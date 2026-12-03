@@ -865,6 +865,15 @@ test('代码自动合并拒绝未知、红线和改名前的红线；不跟随�
   }
 });
 
+test('代码 PR 仅修改含令牌管理的简报路由也须人工合并', async () => {
+  const f = codeFixture();
+  f.files = [{ filename: 'src/routes/briefings.js', status: 'modified' }];
+  const result = await f.merge();
+  assert.equal(result.outcome, 'skipped');
+  assert.match(result.message, /人工合并红线/);
+  assert.equal(f.merges.length, 0);
+});
+
 test('包清单只允许自身版本递增，检查主干版本和锁文件根条目', async () => {
   const base = { version: '1.2.3', scripts: {}, dependencies: {} };
   for (const head of [

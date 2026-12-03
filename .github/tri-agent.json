@@ -26,13 +26,14 @@
       "allowed_paths": [
         "docs/", "test/", "public/css/site.css", "README.md", "CHANGELOG.md", "src/content/",
         "src/views/cat-icons.js", "src/views/mark.js", "src/views/report-length.js", "src/views/report-type.js",
-        "src/routes/briefings.js", "src/lib/categories.js", "src/lib/bilingual-fences.js",
+        "src/lib/categories.js", "src/lib/bilingual-fences.js",
         "src/lib/briefing-items.js", "src/lib/report-format-check.js", "src/lib/report-length.js"
       ],
       "manual_paths": [
         ".githooks/", "src/app.js", "src/config.js", "src/server.js", "src/tasks.js",
         "src/lib/auth.js", "src/lib/scanner.js", "src/lib/rules-builtin.js", "src/lib/mcp-admin.js",
-        "src/routes/briefing-oauth.js", "src/routes/briefing-ingest.js", "src/routes/report-mcp.js", "src/routes/mcp-admin.js",
+        "src/routes/briefings.js", "src/routes/briefing-oauth.js", "src/routes/briefing-ingest.js",
+        "src/routes/report-mcp.js", "src/routes/mcp-admin.js",
         "src/routes/subscriptions.js", "src/routes/topics.js", "src/services/oauth-core.js", "src/services/briefing-oauth.js",
         "src/services/briefing-oauth-access.js", "src/services/report-oauth.js", "src/services/store.js",
         "src/views/admin.js", "src/views/admin-topics.js", "src/views/briefing-oauth.js", "src/views/report-oauth.js",
