@@ -70,7 +70,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.13.1"
+VERSION = "1.13.2"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -5079,7 +5079,7 @@ class CouncilDispatch:
 
 class Worker:
     def __init__(self):
-        self.state = "idle"
+        self.state = "starting"
         self.message = "空闲，等待议题"
         self.topic = None
         self.stage, self.invalid, self.quorum = None, set(), {}
@@ -7854,7 +7854,7 @@ class Worker:
                 self.state, self.message = "blocked", not_ready
                 time.sleep(60)
                 continue
-            if self.state == "blocked":
+            if self.state in ("starting", "blocked"):
                 self.state, self.message = "idle", "空闲，等待议题"
             try:
                 r = api("POST", "/internal/worker/claim", {"modelConfigProtocol": 2})

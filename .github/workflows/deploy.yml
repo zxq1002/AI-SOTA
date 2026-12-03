@@ -7,14 +7,18 @@
 #   DISCUSS_REPO       启用执行器时必填，讨论组项目仓库（所有者/仓库名）
 #   DISCUSS_REPO_KEY   启用执行器时必填，讨论组项目仓库的只读部署私钥（Deploy keys）；与 DISCUSS_REPO 同时设置，
 #                      DEPLOY_ENV 中 DISCUSS_ENABLED=true 时缺少任一项即中止部署，不沿用未知旧副本
-# 讨论组项目默认检出 discuss/discussion-group.lock 中固定的已验证提交；discuss_ref 可指定其他版本（视为未验证，必须运行测试）
+# 讨论组项目检出 discuss/discussion-group.lock 中固定的已验证提交。
 name: deploy
 
 on:
   workflow_dispatch:
     inputs:
+      target_sha:
+        description: 要发布的 main 完整 SHA（留空使用触发时的 main）
+        type: string
+        default: ''
       auto_merge_sha:
-        description: 自动接力传入的完整合并 SHA（手工部署留空）
+        description: 保留给旧接力调用，生产发布拒绝此参数
         type: string
         default: ''
       skip_tests:
@@ -26,11 +30,11 @@ on:
         type: boolean
         default: false
       restart_worker:
-        description: 执行器正在讨论时也立即重启（当前阶段从头重做）
+        description: 保留给旧调用，受控发布拒绝强制重启
         type: boolean
         default: false
       discuss_ref:
-        description: 讨论组项目的提交或标签（留空使用已验证版本；其他版本视为未验证）
+        description: 讨论组锁定提交（留空按锁定文件）
         type: string
         default: ''
       issue_numbers:
@@ -42,10 +46,7 @@ on:
         type: string
         default: ''
 
-permissions:
-  contents: read
-  issues: write
-  pull-requests: read
+permissions: {}
 
 # 同一时间只允许一个部署；排队而不取消，避免中途打断切换
 concurrency:
@@ -54,9 +55,12 @@ concurrency:
 
 jobs:
   deploy:
+    outputs:
+      accepted_sha: ${{ steps.release.outputs.accepted_sha }}
+      stage: ${{ steps.release.outputs.stage }}
     runs-on: ubuntu-24.04-arm
     # 讨论组 CLI 的安装与升级需要额外时间
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     env:
@@ -68,7 +72,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ inputs.auto_merge_sha != '' && '0' || '1' }}
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -76,24 +80,24 @@ jobs:
           node-version: '26'
           cache: npm
 
-      - name: 核对自动接力的部署目标
-        if: inputs.auto_merge_sha != ''
+      - name: 核对人工发布目标
         env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.target_sha || github.sha }}
           AUTO_MERGE_SHA: ${{ inputs.auto_merge_sha }}
-          AUTO_PAUSED: ${{ vars.TRI_AGENT_AUTO_PAUSED }}
-          SKIP_TESTS: ${{ inputs.skip_tests }}
           RESTART_WORKER: ${{ inputs.restart_worker }}
           DISCUSS_REF_INPUT: ${{ inputs.discuss_ref }}
         run: |
-          paused=$(node -p '(process.env.AUTO_PAUSED || "").trim().toLowerCase()') || exit 1
-          if [ "$paused" = "true" ]; then
-            echo "TRI_AGENT_AUTO_PAUSED=true，自动部署已停止" >&2
-            exit 1
-          fi
-          [[ "$AUTO_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$AUTO_MERGE_SHA" = "$GITHUB_SHA" ] \
-            || { echo "main 已变化或合并 SHA 无效，请按手动流程核对并部署" >&2; exit 1; }
-          [ "$SKIP_TESTS" != "true" ] && [ "$RESTART_WORKER" != "true" ] && [ -z "$DISCUSS_REF_INPUT" ] \
-            || { echo "自动部署禁止跳过测试、强制重启或覆盖讨论组锁定版本" >&2; exit 1; }
+          set -euo pipefail
+          [ -z "$AUTO_MERGE_SHA" ] && [ "$RESTART_WORKER" != "true" ] \
+            || { echo "生产发布须人工触发，禁止自动接力或强制重启" >&2; exit 1; }
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$TARGET_SHA" = "$GITHUB_SHA" ] \
+            && [ "$TARGET_SHA" = "$(git rev-parse HEAD)" ] \
+            && [ "$TARGET_SHA" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" ] \
+            || { echo "发布目标与实时 main 或本次检出不一致，请重新选择窗口" >&2; exit 1; }
+          pinned=$(sed -n 's/^DISCUSSION_COMMIT=//p' discuss/discussion-group.lock)
+          [ -z "$DISCUSS_REF_INPUT" ] || [ "$DISCUSS_REF_INPUT" = "$pinned" ] \
+            || { echo "生产发布只允许讨论组锁定提交" >&2; exit 1; }
 
       - name: 确定讨论组项目版本
         id: discuss
@@ -137,31 +141,32 @@ jobs:
           printf 'Host *\n  StrictHostKeyChecking yes\n  IdentitiesOnly yes\n  IdentityFile ~/.ssh/id_ed25519\n' > ~/.ssh/config
           if [ -n "$SITE_LOCAL_JSON" ]; then printf '%s\n' "$SITE_LOCAL_JSON" > deploy/site.local.json; fi
 
-      - name: 部署
+      - name: 受控发布并验收
+        id: release
         env:
-          AUTO_MERGE_SHA: ${{ inputs.auto_merge_sha }}
+          TARGET_SHA: ${{ inputs.target_sha || github.sha }}
+          SITE_URL: ${{ inputs.site_url }}
           SKIP_TESTS: ${{ inputs.skip_tests }}
           SKIP_AGENTS: ${{ inputs.skip_agents }}
-          RESTART_WORKER: ${{ inputs.restart_worker }}
         run: |
-          args=(--yes)
-          [ -n "$AUTO_MERGE_SHA" ] && args+=(--auto-merge-sha "$AUTO_MERGE_SHA")
-          [ "$SKIP_TESTS" = "true" ] && args+=(--skip-tests)
-          [ "$SKIP_AGENTS" = "true" ] && args+=(--skip-agents)
-          [ "$RESTART_WORKER" = "true" ] && args+=(--restart-worker)
-          # 检出的就是要部署的讨论组版本；deploy.sh 据锁定文件判断是否为已验证版本
-          [ "$HAS_DISCUSS_KEY" = "true" ] && args+=(--discuss-repo "$GITHUB_WORKSPACE/_discuss/repo" --discuss-ref "$(git -C _discuss/repo rev-parse HEAD)")
+          set -euo pipefail
+          args=(--yes --release-sha "$TARGET_SHA" --release-owner "gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
+          [ -z "$SITE_URL" ] || args+=(--site-url "$SITE_URL")
+          [ "$SKIP_TESTS" != "true" ] || args+=(--skip-tests)
+          [ "$SKIP_AGENTS" != "true" ] || args+=(--skip-agents)
+          if [ "$HAS_DISCUSS_KEY" = "true" ]; then
+            args+=(--discuss-repo "$GITHUB_WORKSPACE/_discuss/repo" --discuss-ref "$(git -C _discuss/repo rev-parse HEAD)")
+          fi
           ./deploy/deploy.sh "${args[@]}"
 
       - name: 清理凭据
         if: always()
         run: rm -f ~/.ssh/id_ed25519 deploy/deploy.env deploy/site.local.json
 
-  # 独立于 deploy.sh 的生产健康核验与精准关单：
-  # deploy.sh 对外部 /healthz 失败只告警，不能以其退出码作为关单依据。
+  # 独立核对验收记录与实际线上提交后，按完整 Git 历史关单。
   verify-issues:
     needs: deploy
-    if: needs.deploy.result == 'success' && inputs.issue_numbers != ''
+    if: needs.deploy.result == 'success' && needs.deploy.outputs.accepted_sha == github.sha && inputs.issue_numbers != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -198,53 +203,39 @@ jobs:
           DEPLOY_ENV: ${{ secrets.DEPLOY_ENV }}
           ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
           SITE_URL: ${{ inputs.site_url }}
-          DEPLOYED_SHA: ${{ github.sha }}
-          AUTO_MERGE_SHA: ${{ inputs.auto_merge_sha }}
+          DEPLOYED_SHA: ${{ needs.deploy.outputs.accepted_sha }}
+          RELEASE_OWNER: gha-${{ github.run_id }}-${{ github.run_attempt }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: node scripts/ci/verify-deploy-issues.mjs
+        run: |
+          umask 077
+          printf '%s\n' "$DEPLOY_ENV" > deploy/deploy.env
+          node scripts/ci/verify-deploy-issues.mjs
 
       - name: 清理 SSH 凭据
         if: always()
-        run: rm -f ~/.ssh/id_ed25519 ~/.ssh/known_hosts ~/.ssh/config
+        run: rm -f ~/.ssh/id_ed25519 ~/.ssh/known_hosts ~/.ssh/config deploy/deploy.env
 
-  # 部署失败时也必须回写结果并保持 Issue 打开（沿用 deploy.sh 的自动回滚边界）。
   report-deploy-failure:
-    needs: deploy
-    if: failure() && inputs.issue_numbers != '' && github.ref == 'refs/heads/main'
+    needs: [deploy, verify-issues]
+    if: ${{ always() && !cancelled() && (needs.deploy.result == 'failure' || needs.verify-issues.result == 'failure') && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       issues: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
-      AUTO_MERGE_SHA: ${{ inputs.auto_merge_sha }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      DEPLOYED_SHA: ${{ github.sha }}
     steps:
-      - name: 回写部署失败并保持 Issue 打开
-        run: |
-          set -euo pipefail
-          title="部署失败"
-          summary="本次部署未成功，关联 Issue 保持打开。请先按 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/docs/deployment.md 核对站点是否已自动回滚、执行器是否需要人工恢复，再重新发起部署。"
-          if [ -n "$AUTO_MERGE_SHA" ]; then
-            title="自动部署未完成"
-            summary="关联 Issue 保持打开。请查看日志确认是护栏拦截还是切换失败，再按 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/docs/deployment.md 处理。"
-          fi
-          body=$(cat <<EOF
-          ### ${title}
-
-          - 部署提交：\`${DEPLOYED_SHA}\`
-          - 运行记录：${RUN_URL}
-
-          ${summary}
-          EOF
-          )
-          for raw in $(printf '%s' "$ISSUE_NUMBERS" | tr ',，' '  '); do
-            n="${raw#\#}"
-            case "$n" in ''|*[!0-9]*) continue ;; esac
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${n}/comments" -f body="$body" >/dev/null \
-              && echo "已回写 Issue #${n}" \
-              || echo "回写 Issue #${n} 失败（保持打开）" >&2
-          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+      - name: 回写失败位置并通知维护者
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
+          RELEASE_STAGE: ${{ needs.verify-issues.result == 'failure' && 'issues' || needs.deploy.outputs.stage || 'target' }}
+          TARGET_SHA: ${{ github.sha }}
+          TRI_AGENT_PUSHPLUS_TOKEN: ${{ secrets.TRI_AGENT_PUSHPLUS_TOKEN }}
+          TRI_AGENT_PUSHPLUS_CHANNEL: ${{ vars.TRI_AGENT_PUSHPLUS_CHANNEL }}
+        run: node scripts/ci/deploy-failure.mjs

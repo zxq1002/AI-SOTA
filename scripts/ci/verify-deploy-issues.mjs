@@ -4,7 +4,7 @@
  *
  * 设计要点（对应 docs/tri-agent-dev-workflow.md §7）：
  * 1. 不把 deploy/deploy.sh 退出 0 当作关单依据；独立实测生产 /healthz。
- * 2. DISCUSS_ENABLED=true 时再独立确认讨论执行器 systemd 服务处于 active。
+ * 2. 受控发布确认实际镜像提交、维护解除回执及服务健康后才进入关单。
  * 3. 任一健康项未确认，所有关联 Issue 保持打开并回写原因。
  * 4. 健康全部确认后，逐个 Issue 校验：存在已合并到 main 的关联 Code PR，
  *    且至少一个合并提交包含于 deployed_sha，其余须已包含或可证明免部署。
@@ -182,13 +182,17 @@ async function fetchLinkedPullRequests(api, repo, issueNumber) {
 export async function resolveLinkedIssue({ api, repo, issueNumber, deployedSha, config, getPullFiles, isAncestor: checkAncestor = isAncestor }) {
   // 普通正文引用未必出现在时间线。必须读完两个来源再核对包含性。
   const candidates = new Map((await fetchLinkedPullRequests(api, repo, issueNumber)).map((pr) => [pr.number, pr]));
-  const readPage = (page) => api(`/repos/${repo}/pulls?state=closed&base=main&per_page=100&page=${page}`);
+  const readPage = (page) => api(`/repos/${repo}/pulls?state=all&base=main&per_page=100&page=${page}`);
   for await (const rows of listDeliveryPages(readPage)) {
     for (const pr of rows) {
       if (pr.merged_at) candidates.set(pr.number, { ...pr, merged: true });
+      else if (pr.state === 'open') candidates.set(pr.number, pr);
     }
   }
   const pullRequests = [...candidates.values()];
+  if (pullRequests.some((pr) => pr.state === 'open' && !isDesignDeliveryPr(pr) && isRelatedIssuePr(pr, issueNumber, repo))) {
+    return { close: false, reason: '仍有打开的关联 Code PR，尚无完整交付' };
+  }
   if (pullRequests.some((pr) => relatedCodePr(pr, issueNumber, repo)
       && !/^[0-9a-f]{40}$/.test(String(pr.merge_commit_sha || '')))) {
     return { close: false, reason: '关联 Code PR 合并提交无法确认' };
@@ -213,9 +217,10 @@ export async function resolveLinkedIssue({ api, repo, issueNumber, deployedSha, 
 }
 
 // 评论之后重新收集关联 PR，随后最后读取 Issue 状态和标签。
-export async function closeVerifiedIssue({ api, repo, issueNumber, resolve, automatic }) {
+export async function closeVerifiedIssue({ api, repo, issueNumber, resolve, automatic, verifyRelease }) {
   const result = await resolve();
   if (!result.close) return result;
+  if (verifyRelease) await verifyRelease();
   const path = `/repos/${repo}/issues/${issueNumber}`;
   const issue = await api(path);
   if (issue?.number !== issueNumber || issue.state !== 'open' || issue.pull_request) {
@@ -269,6 +274,15 @@ async function main() {
   const automatic = Boolean(process.env.AUTO_MERGE_SHA);
   const deployEnv = parseDeployEnv(process.env.DEPLOY_ENV || '');
   const site = resolveSiteUrl({ deployEnv, override: process.env.SITE_URL || '' });
+  const owner = process.env.RELEASE_OWNER;
+  if (!dryRun && (!/^gha-[1-9][0-9]*-[1-9][0-9]*$/.test(owner || '') || !/^[0-9a-f]{40}$/.test(deployedSha))) {
+    throw new Error('缺少本次人工发布的有效验收身份或提交，拒绝关单');
+  }
+  const verifyRelease = owner && (() => {
+    execFileSync('bash', ['deploy/deploy.sh', 'verify-release', '--release-sha', deployedSha, '--release-owner', owner,
+      ...(site.url ? ['--site-url', site.url] : [])], { cwd: workspace, stdio: 'inherit', timeout: 45_000 });
+  });
+  if (verifyRelease) verifyRelease();
   const health = {
     http: site.url ? await checkHttpHealth({ url: site.url }) : { ok: false, error: site.error },
     worker: deployEnv.DISCUSS_ENABLED === 'true'
@@ -303,10 +317,15 @@ async function main() {
         console.error(`❌ 回写 Issue #${issueNumber} 的待核验原因失败，保持打开：${error.message}`);
       }
     }
+    if (!dryRun) throw new Error('部署健康核验失败，保持关联 Issue 打开');
     return;
   }
 
   for (const issueNumber of issueNumbers) {
+    if (!dryRun) {
+      const issue = await api(`/repos/${repo}/issues/${issueNumber}`);
+      if (issue?.number !== issueNumber || issue.state !== 'open' || issue.pull_request) continue;
+    }
     const resolve = async () => {
       try {
         return await resolveLinkedIssue({ api, repo, issueNumber, deployedSha, config,
@@ -324,7 +343,7 @@ async function main() {
     try {
       await api(`/repos/${repo}/issues/${issueNumber}/comments`, { method: 'POST', body: { body } });
       if (result.close) {
-        const final = await closeVerifiedIssue({ api, repo, issueNumber, resolve, automatic });
+        const final = await closeVerifiedIssue({ api, repo, issueNumber, resolve, automatic, verifyRelease });
         if (final.close) console.log(`✅ 已关闭 Issue #${issueNumber}`);
         else {
           await api(`/repos/${repo}/issues/${issueNumber}/comments`, {
@@ -337,6 +356,7 @@ async function main() {
       }
     } catch (error) {
       console.error(`❌ 回写 Issue #${issueNumber} 失败，保持打开：${error.message}`);
+      throw error;
     }
   }
 }

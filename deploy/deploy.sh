@@ -20,6 +20,7 @@
 #   --discuss-ref <提交>   同步讨论组项目的指定提交或标签，优先于 DISCUSS_REPO_REF；默认为 discuss/discussion-group.lock
 #                          中固定的已验证提交。指定其他版本时视为未验证，不能与 --skip-tests 同用
 #   --auto-merge-sha <SHA>  仅自动接力使用。绑定合并提交并执行上线范围和维护检查
+#   --release-sha <SHA> --release-owner <ID> --site-url <URL>  GitHub 人工发布及验收使用
 #   --yes                  不询问确认
 set -euo pipefail
 
@@ -31,6 +32,7 @@ ASSUME_YES=false
 SKIP_AGENTS=false
 RESTART_WORKER=false
 AUTO_MERGE_SHA=""
+RELEASE_SHA="" RELEASE_OWNER="" RELEASE_URL=""
 DISCUSS_REPO_ARG=""
 DISCUSS_REF_ARG=""
 IMAGE=ai-report-site
@@ -44,11 +46,14 @@ while [ $# -gt 0 ]; do
     --skip-agents) SKIP_AGENTS=true; shift ;;
     --restart-worker) RESTART_WORKER=true; shift ;;
     --auto-merge-sha) AUTO_MERGE_SHA="${2:?缺少自动部署的合并 SHA}"; shift 2 ;;
+    --release-sha) RELEASE_SHA="${2:?缺少发布目标 SHA}"; shift 2 ;;
+    --release-owner) RELEASE_OWNER="${2:?缺少发布归属}"; shift 2 ;;
+    --site-url) RELEASE_URL="${2:?缺少独立健康检查 URL}"; shift 2 ;;
     --discuss-repo) DISCUSS_REPO_ARG="$2"; shift 2 ;;
     --discuss-ref) DISCUSS_REF_ARG="$2"; shift 2 ;;
     --yes|-y) ASSUME_YES=true; shift ;;
     -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    deploy|rollback|backup|status|logs|reset-password|cert|worker) CMD="$1"; shift ;;
+    deploy|verify-release|rollback|backup|status|logs|reset-password|cert|worker) CMD="$1"; shift ;;
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
 done
@@ -634,6 +639,25 @@ check_auto_deploy() {
   esac
 }
 
+if [ -n "$RELEASE_OWNER$RELEASE_SHA$RELEASE_URL" ] || [ "$CMD" = verify-release ]; then
+  [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ && "$RELEASE_OWNER" =~ ^gha-[1-9][0-9]*-[1-9][0-9]*$ ]] \
+    && [ -z "$AUTO_MERGE_SHA" ] && [ "$RESTART_WORKER" = false ] \
+    || die "受控发布必须提供有效目标与归属，禁止自动接力或强制重启"
+  [[ "$DEPLOY_DIR" =~ ^/[A-Za-z0-9._/-]+$ && "$DEPLOY_DIR" != / ]] || die "受控发布的 DEPLOY_DIR 无效"
+  [[ "$DEPLOY_DIR/" != *'/../'* && "$DEPLOY_DIR/" != *'/./'* ]] || die "受控发布的 DEPLOY_DIR 必须为规范路径"
+  CONFIG=$(cd "$(dirname "$CONFIG")" && pwd -P)/$(basename "$CONFIG")
+  RELEASE_URL=$(cd "$ROOT" && node --input-type=module -e '
+    import { parseDeployEnv, resolveSiteUrl } from "./scripts/ci/verify-deploy-issues.mjs";
+    import { readFileSync } from "node:fs";
+    const result = resolveSiteUrl({ deployEnv: parseDeployEnv(readFileSync(process.argv[1], "utf8")), override: process.argv[2] });
+    if (result.error) throw new Error(result.error);
+    const url = new URL(result.url);
+    if (url.username || url.password || url.search || url.hash) throw new Error("站点核验 URL 不能包含凭据、查询或片段");
+    console.log(result.url);
+  ' "$CONFIG" "$RELEASE_URL") || die "无法确定外部站点健康核验地址"
+  source "$ROOT/deploy/release-guard.sh"
+fi
+
 cmd_deploy() {
   step "检查本机环境"
   command -v docker >/dev/null || die "本机未安装 Docker"
@@ -676,6 +700,29 @@ cmd_deploy() {
   rsh "test -f '$DEPLOY_DIR/.env'" || first=true
   $first && warn "首次部署：将初始化 $DEPLOY_DIR 并生成管理员密码"
 
+  local pre_backup="" pre_schema="" release_generation="" release_worker_after=0 release_review_required=false
+  if [ -n "${RELEASE_OWNER:-}" ]; then
+    local previous_revision review_diff
+    [ "$first" = false ] && [ "$(rsh "$DOCKER inspect --type container --format '{{.State.Health.Status}}' ai-report-site")" = healthy ] \
+      || die "受控升级必须从已有且健康的站点执行，首次安装请走独立初始化流程"
+    [ "$(clean_image_revision)" = "$RELEASE_SHA" ] || die "当前工作区与发布目标不一致"
+    if [ "$DISCUSS_ENABLED" = true ]; then
+      [ "$DISCUSS_COMMIT" = "$DISCUSS_PINNED" ] || die "受控发布必须部署讨论组锁定版本"
+      release_review_required=true
+    fi
+    previous_revision=$(running_image_revision) || die "无法识别当前运行的站点镜像"
+    if [[ "$previous_revision" =~ ^[0-9a-f]{40}$ ]]; then
+      git -C "$ROOT" merge-base --is-ancestor "$previous_revision" "$RELEASE_SHA" \
+        || die "当前线上提交不在发布目标历史中，请人工核对，禁止旧运行回退站点"
+      review_diff=$(git -C "$ROOT" diff --name-only "$previous_revision" "$RELEASE_SHA" -- discuss deploy scripts/check-claude-hook.py) \
+        || die "无法确定真实线上版本至发布目标的差异"
+      [ -n "$review_diff" ] || release_review_required=false
+    fi
+    begin_owned_release
+    pre_schema=$(get_db_schema_version "$IMAGE:latest" || true)
+    release_stage deploy "构建与部署目标提交"
+  fi
+
   if ! $SKIP_TESTS; then
     step "运行本地测试"
     # 同步讨论组项目时，兼容测试针对即将部署的讨论组版本运行（DISCUSSION_GROUP_DIR）
@@ -689,6 +736,9 @@ cmd_deploy() {
   revision=$(clean_image_revision || true)
   if [ -n "${AUTO_MERGE_SHA:-}" ] && [ "$revision" != "$AUTO_MERGE_SHA" ]; then
     die "构建前的工作区或提交发生变化，已停止自动部署"
+  fi
+  if [ -n "${RELEASE_OWNER:-}" ] && [ "$revision" != "$RELEASE_SHA" ]; then
+    die "构建前的工作区或提交发生变化，已停止本次发布"
   fi
   local build_args=(--platform linux/arm64 -t "$IMAGE:$tag" --load)
   if [ -n "$revision" ]; then
@@ -714,6 +764,9 @@ cmd_deploy() {
   # 本机只保留最近两个构建，避免镜像堆积
   docker images "$IMAGE" --format '{{.Tag}}' | grep -E '^[0-9]{8}-' | sort -r | tail -n +3 | while read -r t; do docker rmi "$IMAGE:$t" >/dev/null 2>&1 || true; done
 
+  if [ -n "${RELEASE_OWNER:-}" ]; then
+    release_db check >/dev/null || die "写入服务器配置前维护归属已变化，停止切换"
+  fi
   step "准备部署目录 $DEPLOY_DIR"
   # 数据目录只允许容器内的应用用户（uid 1000）访问
   rsh "$SUDO mkdir -p '$DEPLOY_DIR/data' && $SUDO chown -R 1000:1000 '$DEPLOY_DIR/data' && $SUDO chmod 700 '$DEPLOY_DIR/data'"
@@ -938,8 +991,9 @@ except Exception as e:
     set_env CLAUDE_ROUTES_HOST_FILE ./claude-routes.default.json
   fi
 
-  local pre_backup="" pre_schema=""
-  if rsh "$DOCKER ps --format '{{.Names}}' | grep -qx ai-report-site"; then
+  if [ -n "${RELEASE_OWNER:-}" ]; then
+    release_db check >/dev/null || die "切换版本前维护归属已变化，停止切换"
+  elif rsh "$DOCKER ps --format '{{.Names}}' | grep -qx ai-report-site"; then
     step "升级前备份数据库"
     if ! pre_backup=$(compose exec -T app node src/tasks.js backup 2>/dev/null | tail -1 | tr -d '\r') || [ -z "$pre_backup" ]; then
       die "升级前备份数据库失败，已中止部署"
@@ -958,12 +1012,16 @@ except Exception as e:
   if remote_discussion_installed; then
     rsh "$SUDO systemctl stop ai-sota-discuss.service" || die "无法停止旧执行器，已中止站点切换"
   fi
+  if [ -n "${RELEASE_OWNER:-}" ]; then
+    release_db check >/dev/null || die "切换前最终维护检查失败，停止切换"
+    release_worker_after=$(rsh 'date +%s%3N') || die "无法记录执行器心跳起点"
+    [[ "$release_worker_after" =~ ^[0-9]{13}$ ]] || die "执行器心跳起点格式无效"
+  fi
   step "启动服务"
   local prev
   prev=$(rsh "tail -1 '$DEPLOY_DIR/releases' 2>/dev/null" || true)
   rsh "$DOCKER tag $IMAGE:$tag $IMAGE:latest"
-  compose up -d --remove-orphans 2>&1 | tail -4
-  if wait_healthy; then
+  if compose up -d --remove-orphans 2>&1 | tail -4 && wait_healthy; then
     ok "服务健康"
     reload_caddy
   else
@@ -986,7 +1044,14 @@ except Exception as e:
       if $need_restore; then
         if [ -n "$pre_backup" ]; then
           step "自动恢复升级前数据库备份：${pre_backup##*/}"
-          compose stop app >/dev/null 2>&1 || true
+          if [ -n "${RELEASE_OWNER:-}" ]; then
+            compose stop app >/dev/null 2>&1 || die "不能停止站点，未覆盖数据库；请人工回滚"
+            rsh "$DOCKER run --rm -i -v '$DEPLOY_DIR/data:/data' '$IMAGE:$prev' node --input-type=module - check '$RELEASE_OWNER' '$RELEASE_SHA' '$release_generation'" \
+              < "$ROOT/scripts/ci/deployment-release.mjs" >/dev/null \
+              || die "维护归属已变化或无法核对，保留数据库和人工维护，请人工回滚"
+          else
+            compose stop app >/dev/null 2>&1 || true
+          fi
           if ! rsh "$SUDO cp -p '$DEPLOY_DIR/data/backups/${pre_backup##*/}' '$DEPLOY_DIR/data/site.db' && $SUDO chown 1000:1000 '$DEPLOY_DIR/data/site.db' && $SUDO chmod 600 '$DEPLOY_DIR/data/site.db' && $SUDO rm -f '$DEPLOY_DIR/data/site.db-wal' '$DEPLOY_DIR/data/site.db-shm'"; then
             warn "自动恢复数据库失败！应用当前已停止，镜像标签为 $tag"
             warn "请手动登录服务器恢复备份：$SUDO cp -p '$DEPLOY_DIR/data/backups/${pre_backup##*/}' '$DEPLOY_DIR/data/site.db'"
@@ -1002,6 +1067,16 @@ except Exception as e:
       wait_healthy && die "已回滚到 ${prev}，新版本 $tag 部署失败" || die "回滚后仍不健康，请登录服务器排查"
     fi
     die "部署失败"
+  fi
+
+  if [ -n "${RELEASE_OWNER:-}" ]; then
+    release_db check >/dev/null || die "执行器切换前维护归属已变化，保留当前维护"
+    finish_discussion_release "$tag"
+    verify_owned_release_health
+    rsh "echo '$tag' >> '$DEPLOY_DIR/releases'"
+    finish_owned_release
+    ok "发布已验收：$RELEASE_SHA"
+    return 0
   fi
 
   step "清理旧镜像（保留最近 $KEEP_IMAGES 个）"
@@ -1039,6 +1114,7 @@ except Exception as e:
 case "$CMD" in
   # 先在本机确定讨论组项目版本（失败时不触碰服务器），再部署
   deploy) check_auto_deploy_inputs; prepare_discuss_repo; cmd_deploy ;;
+  verify-release) verify_accepted_release ;;
   rollback) cmd_rollback ;;
   backup) cmd_backup ;;
   status) cmd_status ;;

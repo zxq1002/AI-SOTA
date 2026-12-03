@@ -586,7 +586,10 @@ export function createTopicStore(db, { audit, discussionModels }) {
       db.setMeta(MAINTENANCE_MODE_KEY, mode);
       db.setMeta('discussion_maintenance_generation', String(nextGen));
       db.setMeta(MAINTENANCE_GATE_KEY, JSON.stringify(next));
-      audit(actor, 'settings.maintenance', mode, { prevMode: prev.mode, nextMode: mode, generation: next.maintenanceGeneration });
+      audit(actor, 'settings.maintenance', mode, {
+        prevMode: prev.mode, nextMode: mode, generation: next.maintenanceGeneration,
+        ...(prev.deployment && { previousDeployment: prev.deployment, previousGeneration: prev.maintenanceGeneration }),
+      });
       return next;
     });
   }
