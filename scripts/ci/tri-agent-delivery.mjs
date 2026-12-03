@@ -7,7 +7,9 @@ import { classifyManagement, parsePipelineBranch, REQUIRE_DEPLOY_LABEL, stripMan
 const SHA = /^[0-9a-f]{40}$/;
 const VERSION_FILES = ['package.json', 'package-lock.json'];
 const DEPLOY_PRIORITY = ['no-deploy', 'deploy', 'manual'];
-export const DEPLOY_GUARD_MANUAL_PATHS = new Set(['scripts/ci/check-deploy-maintenance.mjs']);
+export const DEPLOY_GUARD_MANUAL_PATHS = new Set([
+  'scripts/ci/check-deploy-maintenance.mjs', 'scripts/ci/deployment-release.mjs',
+]);
 const SAFE_DIRECTORIES = ['docs/', 'test/', '.github/', 'scripts/ci/', 'cli/', '.githooks/'];
 const SAFE_FILES = new Set([
   'README.md', 'CHANGELOG.md', '.gitignore', '.sensitive-words',

@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.51.0 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.52.0 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-03；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -56,7 +56,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 ### 1.2 配置阶段自动接力
 
-`.github/tri-agent.json` 的 `automation` 控制各接力节点。配置从 `main` 读取，节点可以独立开关。仓库 Actions 变量 `TRI_AGENT_AUTO_PAUSED=true` 暂停全部自动接力，既有手动入口仍可用。已派发的模型任务继续由 Actions 管理，自动部署在进入部署 Job 时再次检查暂停状态。变量值忽略首尾空白和大小写。
+`.github/tri-agent.json` 的 `automation` 控制各接力节点。配置从 `main` 读取，节点可以独立开关。仓库 Actions 变量 `TRI_AGENT_AUTO_PAUSED=true` 暂停全部自动接力，既有手动入口仍可用。已派发的模型任务继续由 Actions 管理。变量值忽略首尾空白和大小写。
 
 | 节点 | 当前 | 触发条件 |
 |---|---|---|
@@ -66,7 +66,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 | `code_auto_merge` | 关闭 | 维护者按 Issue 授权。仅本仓纳管、目标 main、当前 HEAD 的两家真实批准及 CI 双绿，且完整改动符合低风险范围的代码 PR 自动 squash。 |
 | `runner_queue_alert` | 关闭 | 托管巡检按自托管 Job 实际创建时间检查排队，默认超过 15 分钟提醒一次。 |
 | `code_merge_to_no_deploy_close` | 关闭 | 本仓纳管 Code PR 合并到 `main`，合并者在本节点白名单、原 HEAD 双绿、关联 Issue 仍打开，且满足免部署条件时关单。 |
-| `code_merge_to_deploy` | 关闭 | 自动部署独立开关。启用后才核对部署型 Code PR 并派发部署，和免部署关单共用下列路径分类。 |
+| `code_merge_to_deploy` | 关闭 | 保留旧配置与路径分类。生产工作流仅接受人工发布，保持此开关关闭。 |
 
 | 分类 | 动作 |
 |---|---|
@@ -123,7 +123,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number="$
 
 分发器在 GitHub 托管 Runner 上运行，PR 合并使用可信的 `pull_request_target: closed` 定义，只检出 `main`。它从 GitHub 读取当前 Issue/PR 记录，并使用来源 Issue 或 PR 上的 Actions 机器人登记避免重复派发。若登记后派发失败或运行缺失，先核对 Actions 和目标 PR，再使用对应手动入口恢复。正常接力开始后直接跟进其 Actions 运行。
 
-启用自动部署后，现有部署队列接收关联 Issue 编号和触发 PR 的合并 SHA，默认 `skip_agents=true`。部署前管理员仍需开启维护并保持至健康核验通过，详见[部署文档](deployment.md#讨论组配套升级与回退)。线上发布版本不明、实际部署范围含高风险改动、`main` 已推进、生产有在途讨论或维护检查失败，均停止自动部署。此时先核对 Actions，再按手动流程择机部署。正常手动部署调用时省略 `auto_merge_sha`。
+生产发布时间由维护者选定。低风险代码 PR 即使通过按需自动合并，若需要部署仍保留 Issue，按通知从 GitHub 发起[人工发布](deployment.md#6-通过-github-actions-部署)。
 
 ### 1.3 提示词与执行耗时
 
@@ -272,20 +272,14 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 
 ## 7. 部署、健康核验与精准关单
 
-运行时变更由 `deploy.yml` 完成部署与健康核验。免部署的合并接力见 [§1.2](#12-配置阶段自动接力)。`deploy.yml` 的部署验收约定如下。
+运行时变更由维护者手动发起 `deploy.yml`。指定当前 `main` 的完整 `target_sha`、待核验的 `issue_numbers`（逗号分隔），必要时填写 `site_url`。合并到 `main` 不触发生产部署。
 
-- 仅允许从 `main` 部署；
-- 输入 `issue_numbers`（逗号分隔）与可选 `site_url`；
-- 独立 `verify-issues` Job（`needs: deploy`）：
-  1. 独立实测生产 `/healthz` 返回 200；
-  2. `DISCUSS_ENABLED=true` 时通过 SSH 确认 `systemctl is-active ai-sota-discuss` 为 `active`；
-  3. 任一健康项未确认 → 所有关联 Issue 保持打开并回写原因；
-  4. 健康全部确认后，逐个 Issue 完整读取时间线及所有已关闭 PR 列表页并去重。按目标仓库与 `main` 收集已合并关联 Code PR，包含从 fork 合入的改动。至少一个合并提交须包含在本次部署 SHA 中，其余未包含的 PR 只有能用同一分类器证明免部署时才豁免；
-  5. 发出核验评论后重新收集并核对全部关联 Code PR，再最后复读 Issue 状态和覆盖标签。自动部署遇到 `tri-agent:require-deploy` 保持打开；手动部署带标签时须包含全部关联 Code PR。标签或候选无法确认时保持打开。
+1. 工作流串行执行，核对实时 `main`。数据库用同一个写事务检查零在途并建立运行专属维护；忙碌或已有维护时保留状态，告警后等待人工重新发起。
+2. 核验数据库与组件备份后切换，校验实际镜像提交、站点健康、启用时的执行器新心跳与锁定版本，必要时执行终审自检。失败保留维护与恢复证据。仅归属和代次仍匹配时解除本次维护。
+3. 独立 `verify-issues` Job 使用验收的实际提交，通过 SSH 和外部访问再次核对当前版本、受控发布记录及健康。任何项无法确认或被后续发布取代，均保留 Issue。
+4. 完整读取 Issue 时间线及 PR 列表，涵盖关联 fork PR。仍有打开的关联代码 PR 时保持 Issue 打开。至少一个已合并关联代码 PR 必须包含在实际部署 SHA，其他未包含的 PR 须证实免部署才可豁免。带 `tri-agent:require-deploy` 的 Issue 须包含全部关联代码 PR。关单前再查关联及部署回执。
 
-`deploy.sh` 退出 0 不再被视为关单依据；外部健康未确认时 Job 不会关闭任何 Issue。
-
-部署核验继续检出本次部署的 SHA。开始依赖覆盖标签保护前，先确认使用旧关单脚本的部署运行均已结束；已派发运行固定在触发提交，无法通过合入新代码追溯修复。
+运行失败需先按[部署运维手册](deployment.md#6-通过-github-actions-部署)核验维护和回滚状态。使用不同尝试号的单独 Job 重跑无法借用旧发布回执。启用新流程前先确认旧关单运行已结束。
 
 ## 8. 安全边界与订阅计费
 

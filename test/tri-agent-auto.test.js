@@ -1173,7 +1173,7 @@ test('维护检查读取真实 SQLite：仅显式维护且无在途讨论时通�
   assert.equal(check().status, 0);
 });
 
-test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂移以及强制开关', () => {
+test('Actions 使用主分支分发代码；生产发布入口要求人工触发并拒绝目标漂移和强制选项', () => {
   const readWorkflow = (name) => loadYaml(readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8'));
   const auto = readWorkflow('tri-agent-auto');
   assert.deepEqual(auto.on.pull_request_target, { types: ['closed'], branches: ['main'] });
@@ -1249,22 +1249,26 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
   assert.equal(deploy.on.workflow_dispatch.inputs.auto_merge_sha.default, '');
   assert.equal(deploy.on.workflow_dispatch.inputs.restart_worker.default, false);
   assert.deepEqual(deploy.concurrency, { group: 'deploy-production', 'cancel-in-progress': false });
-  const step = deploy.jobs.deploy.steps.find((item) => item.name === '核对自动接力的部署目标');
-  assert.equal(step.if, "inputs.auto_merge_sha != ''");
-  const check = (overrides = {}) => spawnSync('bash', ['-e', '-c', step.run], {
+  assert.deepEqual(Object.keys(deploy.on), ['workflow_dispatch']);
+  const step = deploy.jobs.deploy.steps.find((item) => item.name === '核对人工发布目标');
+  assert.equal(deploy.jobs.deploy.outputs.accepted_sha, '${{ steps.release.outputs.accepted_sha }}');
+  const check = (overrides = {}) => spawnSync('bash', ['-e', '-c', `
+    git() { printf '%s\\n' "$GITHUB_SHA"; }
+    gh() { printf '%s\\n' "$LIVE_MAIN"; }
+    ${step.run}
+  `], {
     encoding: 'utf8',
     env: {
-      ...process.env, AUTO_MERGE_SHA: mergeSha, GITHUB_SHA: mergeSha,
-      AUTO_PAUSED: '', SKIP_TESTS: 'false', RESTART_WORKER: 'false', DISCUSS_REF_INPUT: '',
-      ...overrides,
+      ...process.env, GITHUB_REPOSITORY: repo, TARGET_SHA: mergeSha, GITHUB_SHA: mergeSha, LIVE_MAIN: mergeSha,
+      AUTO_MERGE_SHA: '', RESTART_WORKER: 'false', DISCUSS_REF_INPUT: '', ...overrides,
     },
   });
   assert.equal(check().status, 0);
-  assert.match(check({ AUTO_PAUSED: '\u00a0\tTrUe  \n' }).stderr, /自动部署已停止/);
-  assert.match(check({ GITHUB_SHA: headSha }).stderr, /main 已变化/);
-  for (const overrides of [{ SKIP_TESTS: 'true' }, { RESTART_WORKER: 'true' }, { DISCUSS_REF_INPUT: 'dev' }]) {
-    assert.match(check(overrides).stderr, /自动部署禁止/);
-  }
+  assert.match(check({ AUTO_MERGE_SHA: mergeSha }).stderr, /禁止自动接力/);
+  assert.match(check({ RESTART_WORKER: 'true' }).stderr, /禁止.*强制重启/);
+  assert.match(check({ LIVE_MAIN: headSha }).stderr, /实时 main/);
+  assert.match(check({ GITHUB_SHA: headSha }).stderr, /本次检出/);
+  assert.match(check({ DISCUSS_REF_INPUT: 'dev' }).stderr, /讨论组锁定提交/);
 });
 
 test('自动部署规则缺失或无效时拒绝派发', async () => {

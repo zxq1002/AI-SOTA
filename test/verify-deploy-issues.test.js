@@ -49,13 +49,27 @@ test('parseDeployEnv：只接受白名单键并去除引号', () => {
   assert.equal(env.SECRET_VALUE, undefined);
 });
 
-test('resolveSiteUrl：override > CHECK_URL > PUBLIC_URL > DOMAIN', () => {
+test('resolveSiteUrl：override > CHECK_URL > PUBLIC_URL > DOMAIN，且拒绝含注入符号/凭据/查询/片段的 URL', () => {
   assert.deepEqual(resolveSiteUrl({ override: 'https://a.example/', deployEnv: { CHECK_URL: 'https://b.example' } }).url, 'https://a.example');
   assert.equal(resolveSiteUrl({ deployEnv: { CHECK_URL: 'https://b.example' } }).url, 'https://b.example');
   assert.equal(resolveSiteUrl({ deployEnv: { PUBLIC_URL: 'https://c.example' } }).url, 'https://c.example');
   assert.equal(resolveSiteUrl({ deployEnv: { DOMAIN: 'd.example' } }).url, 'https://d.example');
   assert.equal(resolveSiteUrl({ deployEnv: { DOMAIN: ':80' } }).url, null);
   assert.equal(resolveSiteUrl({ deployEnv: {} }).url, null);
+  for (const unsafe of [
+    'https://a.example/$(id)',
+    'https://a.example/`id`',
+    'https://a.example/"x"',
+    'https://a.example/{1,2}',
+    'https://user:pass@a.example',
+    'https://a.example?x=1',
+    'https://a.example#frag',
+    'https://a.example/path with space',
+  ]) {
+    const res = resolveSiteUrl({ override: unsafe });
+    assert.equal(res.url, null, unsafe);
+    assert.ok(res.error, unsafe);
+  }
 });
 
 test('parseIssueNumbers：去重并忽略无效值', () => {
@@ -186,7 +200,7 @@ test('resolveLinkedIssue：时间线只有普通引用时，按页查找已合�
     if (path.includes('/timeline?')) return [{ event: 'referenced', commit_id: MERGED }];
     const url = new URL(path, 'https://api.github.com');
     assert.equal(url.pathname, '/repos/o/r/pulls');
-    assert.equal(url.searchParams.get('state'), 'closed');
+    assert.equal(url.searchParams.get('state'), 'all');
     assert.equal(url.searchParams.get('base'), 'main');
     const page = Number(url.searchParams.get('page'));
     pages.push(page);
@@ -254,7 +268,7 @@ test('部署评论写入期间新合并的运行时关联 PR 阻止自动或手�
         return;
       }
       if (path.includes('/timeline?')) return [];
-      if (path.includes('/pulls?state=closed')) {
+      if (path.includes('/pulls?state=all')) {
         scans++;
         return commentPosted ? [included, listedPr(127, late)] : [included];
       }
@@ -301,13 +315,14 @@ test('部署关单按模式与最后读取的标签决定是否写入关闭', as
   }
 });
 
-test('部署核验沿用部署提交检出，仅透传自动或手动模式', () => {
+test('部署核验只接受本次人工发布的实际验收提交和归属', () => {
   const workflow = loadYaml(readFileSync(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8'));
   const job = workflow.jobs['verify-issues'];
   assert.equal(job.steps[0].with.ref, '${{ github.sha }}');
   const step = job.steps.find((item) => item.name === '独立健康核验与精准关单');
-  assert.equal(step.env.DEPLOYED_SHA, '${{ github.sha }}');
-  assert.equal(step.env.AUTO_MERGE_SHA, '${{ inputs.auto_merge_sha }}');
+  assert.equal(step.env.DEPLOYED_SHA, '${{ needs.deploy.outputs.accepted_sha }}');
+  assert.equal(step.env.RELEASE_OWNER, 'gha-${{ github.run_id }}-${{ github.run_attempt }}');
+  assert.match(job.if, /accepted_sha == github.sha/);
 });
 
 test('checkHttpHealth：仅 200 视为健康', async () => {
@@ -337,4 +352,27 @@ test('checkWorkerHealth：仅 systemctl active 视为健康', () => {
   assert.equal(failed.ok, false);
   const noTarget = checkWorkerHealth({ target: '' });
   assert.equal(noTarget.ok, false);
+});
+
+test('仍有通过正文关联的打开代码 PR 时不能关单', async () => {
+  const api = async (path) => path.includes('/timeline?') ? [] : [
+    listedPr(125, { body: 'Relates to #123' }),
+    pr(126, { state: 'open', merged: false, merged_at: null, body: 'Relates to #123' }),
+  ];
+  const result = await resolveLinkedIssue({ ...discovery, api });
+  assert.equal(result.close, false);
+  assert.match(result.reason, /打开的关联 Code PR/);
+});
+
+test('确认关联完整后重新核验线上验收记录，旧运行不能写关单', async () => {
+  let updated = false;
+  await assert.rejects(() => closeVerifiedIssue({ ...discovery, automatic: false,
+    resolve: async () => ({ close: true, exempt: [] }),
+    verifyRelease: () => { throw new Error('本次验收记录失效'); },
+    api: async (_path, { method } = {}) => {
+      updated = method === 'PATCH';
+      return { number: 123, state: 'open', labels: [] };
+    },
+  }), /验收记录失效/);
+  assert.equal(updated, false);
 });
