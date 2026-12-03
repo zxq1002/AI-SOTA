@@ -609,6 +609,12 @@ export class GitHubApi {
     return this.request('GET', `/repos/${this.repo}/pulls/${number}`);
   }
 
+  async getBranchHead(branch) {
+    const ref = await this.request('GET', `/repos/${this.repo}/git/ref/heads/${encodeURIComponent(branch)}`);
+    return ref?.ref === `refs/heads/${branch}` && ref.object?.type === 'commit'
+      && /^[0-9a-f]{40}$/.test(ref.object.sha || '') ? ref.object.sha : null;
+  }
+
   async getWorkflowRun(id) {
     const key = String(id);
     if (this.workflowRunCache.has(key)) return this.workflowRunCache.get(key);

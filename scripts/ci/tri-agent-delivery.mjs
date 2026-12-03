@@ -79,7 +79,7 @@ function versionAdvances(before, after) {
   return changed >= 0 && right[changed] > left[changed];
 }
 
-export async function isVersionOnlyChange(api, path, baseSha, headSha, { increase = false, targetSha = baseSha } = {}) {
+export async function isVersionOnlyChange(api, path, baseSha, headSha, { increase = false } = {}) {
   if (!VERSION_FILES.includes(path) || !SHA.test(baseSha || '') || !SHA.test(headSha || '') || baseSha === headSha) return false;
   try {
     const read = (sha) => api.request('GET', `/repos/${api.repo}/contents/${path}?ref=${sha}`, {
@@ -90,9 +90,7 @@ export async function isVersionOnlyChange(api, path, baseSha, headSha, { increas
     const after = withoutVersion(head, path);
     if (before === null || after === null || !isDeepStrictEqual(before, after)) return false;
     if (!increase) return true;
-    const target = targetSha === baseSha ? base : await read(targetSha);
-    return [base, head, target].every((data) => validOwnVersion(data, path))
-      && versionAdvances(base.version, head.version) && versionAdvances(target.version, head.version);
+    return validOwnVersion(base, path) && validOwnVersion(head, path) && versionAdvances(base.version, head.version);
   } catch {
     return false;
   }
@@ -124,7 +122,7 @@ function completePullFiles(pr, files) {
 
 const matchesLiteral = (path, rule) => rule.endsWith('/') ? path === rule.slice(0, -1) || path.startsWith(rule) : path === rule;
 
-export async function codeAutoMergeScope(api, pr, files, config) {
+export async function codeAutoMergeScope(api, pr, files, config, mainSha) {
   const { allowed_paths: allow, manual_paths: deny } = config.automation?.code_auto_merge || {};
   const required = config.require_design_paths;
   if (![allow, deny, required].every((list) => isValidRequireDesignPaths(list))) {
@@ -148,10 +146,12 @@ export async function codeAutoMergeScope(api, pr, files, config) {
     }
   }
   if (versions.length) {
-    const base = await resolveMergeBase(api, pr.base?.sha, pr.head?.sha);
-    if (!base) return '无法核实包清单的共同祖先';
+    // PR 的 base.sha 可能是旧快照。版本调整须包含实际 main，再按其内容检查纯版本递增。
+    if (!SHA.test(mainSha || '') || await resolveMergeBase(api, mainSha, pr.head?.sha) !== mainSha) {
+      return '包含版本变更的 PR 未包含当前 main，请更新分支后重新核验';
+    }
     for (const path of versions) {
-      if (!await isVersionOnlyChange(api, path, base, pr.head.sha, { increase: true, targetSha: pr.base.sha })) {
+      if (!await isVersionOnlyChange(api, path, mainSha, pr.head.sha, { increase: true })) {
         return '包清单存在版本回退、非版本改动或证据缺失';
       }
     }

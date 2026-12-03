@@ -210,7 +210,11 @@ async function finishCodeMerge(api, pr, number, config, alert) {
   const rules = deployRules(config);
   const classification = await classifyPull(api, pr, await api.getPullFiles(pr.number), rules);
   if (classification === 'no-deploy' && !requireDeployLabel(issue)) {
-    if (config.automation?.[CLOSE_STEP]?.enabled !== true) return skipped('代码已合并，免部署关单未启用');
+    if (config.automation?.[CLOSE_STEP]?.enabled !== true) {
+      await commentOnce(api, pr.number, `<!-- tri-agent-auto:manual-close:${pr.merge_commit_sha} -->`,
+        `代码已合并，无需生产部署。免部署自动关单未启用，请核对全部关联变更后手动处理 Issue #${number}。`);
+      return skipped('代码已合并，免部署关单未启用');
+    }
     return closeWithoutDeploy(api, number, pr, rules);
   }
   await commentOnce(api, pr.number, `<!-- tri-agent-auto:code-awaits-deploy:${pr.merge_commit_sha} -->`,
@@ -314,6 +318,8 @@ export async function mergeApprovedPull({
   const initialBlock = await mergeBlock(api, ready, alert, issueNumber, phase);
   if (initialBlock) return initialBlock;
   if (!authorized) return skipped('代码 PR 缺少维护者授权');
+  const mainSha = await api.getBranchHead(BASE);
+  if (!SHA.test(mainSha || '')) return skipped('无法核实当前 main，跳过合并');
   const files = await api.getPullFiles(prNumber);
   if (design) {
     if (pr.changed_files !== 1 || files.length !== 1 || files[0]?.filename !== plan || files[0].previous_filename
@@ -321,7 +327,7 @@ export async function mergeApprovedPull({
       return skipped('设计 PR 必须仅新增或修改登记的普通 Markdown 方案文件');
     }
   } else {
-    const reason = await codeAutoMergeScope(api, pr, files, config);
+    const reason = await codeAutoMergeScope(api, pr, files, config, mainSha);
     if (reason) return skipped(reason);
     if (await api.hasClosingIssueLinks(prNumber)) return skipped('请移除 GitHub 自动关单关联并使用 Relates to 引用');
   }
@@ -333,11 +339,12 @@ export async function mergeApprovedPull({
   const current = await readMergeability(api, original, await api.getPull(prNumber), waitForRetry);
   if (!sameOpenPull(current, original)
       || !await mergeAuthorized(api, issueNumber, merge, phase) || !await hasGreenChecks(api, sha)) {
-    return skipped('设计 PR、授权或检查状态已变化，跳过合并');
+    return skipped(`${design ? '设计' : '代码'} PR、授权或检查状态已变化，跳过合并`);
   }
   if (!design && await api.hasClosingIssueLinks(prNumber)) return skipped('PR 新增了 GitHub 自动关单关联');
   const finalBlock = await mergeBlock(api, current, alert, issueNumber, phase);
   if (finalBlock) return finalBlock;
+  if (await api.getBranchHead(BASE) !== mainSha) return skipped('当前 main 已变化，重新核验后再合并');
   let merged;
   try {
     merged = await api.squashPull(prNumber, sha, issueNumber, phase);

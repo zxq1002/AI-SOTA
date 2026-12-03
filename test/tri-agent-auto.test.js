@@ -73,6 +73,7 @@ function fixture() {
     contents: new Map(),
     compareRequests: [],
     mergeBase: baseSha,
+    mainSha: baseSha,
     issue: { number, state: 'open', user: { login: 'zxq1002' }, labels: [label] },
     pr: pull('code'),
     open: [],
@@ -94,6 +95,11 @@ function fixture() {
     async getPull(id) {
       if (id === prNumber) return scenario.pr;
       return scenario.history.find((pr) => pr.number === id);
+    },
+    async getBranchHead(branch) {
+      assert.equal(branch, 'main');
+      if (scenario.mainReadFailed) throw new Error('模拟读取 main 失败');
+      return scenario.mainSha;
     },
     async getCombinedStatus(sha) {
       assert.equal(sha, headSha);
@@ -837,6 +843,8 @@ test('代码自动合并拒绝未知、红线和改名前的红线；不跟随�
   for (const change of [
     (f) => { f.files[0].filename = '.github/workflows/ci.yml'; },
     (f) => { f.files[0].filename = 'src/lib/auth.js'; },
+    (f) => { f.files[0].filename = 'src/views/layout.js'; },
+    (f) => { f.files[0].filename = 'public/js/site.js'; },
     (f) => { f.files[0].filename = 'src/internal-unknown.js'; },
     (f) => { f.files[0].status = 'renamed'; f.files[0].previous_filename = 'src/db.js'; },
     (f) => { f.files[0].status = 'renamed'; },
@@ -871,14 +879,6 @@ test('包清单只允许自身版本递增，检查主干版本和锁文件根�
     assert.match((await f.merge()).message, /包清单/);
     assert.equal(f.merges.length, 0);
   }
-  const advanced = codeFixture();
-  advanced.mergeBase = 'd'.repeat(40);
-  advanced.files = [{ filename: 'package.json', status: 'modified' }];
-  advanced.contents.set(`${advanced.mergeBase}:package.json`, base);
-  advanced.contents.set(`${baseSha}:package.json`, { ...base, version: '1.2.5' });
-  advanced.contents.set(`${headSha}:package.json`, { ...base, version: '1.2.4' });
-  assert.match((await advanced.merge()).message, /包清单/);
-
   for (const rootVersion of ['1.2.3', '1.2.4']) {
     const f = codeFixture();
     f.files = [{ filename: 'package-lock.json', status: 'modified' }];
@@ -888,6 +888,63 @@ test('包清单只允许自身版本递增，检查主干版本和锁文件根�
     const result = await f.merge();
     assert.equal(f.merges.length, Number(rootVersion === '1.2.4'), result.message);
   }
+});
+
+test('版本守卫使用实时 main，拒绝旧 base、降级和无法读取引用', async () => {
+  const realMain = 'd'.repeat(40);
+  const base = { version: '1.2.3', scripts: {}, dependencies: {} };
+  const manifest = (fixture) => {
+    fixture.files = [{ filename: 'package.json', status: 'modified' }];
+    fixture.contents.set(`${baseSha}:package.json`, base);
+    fixture.contents.set(`${realMain}:package.json`, { ...base, version: '1.2.5' });
+    fixture.contents.set(`${headSha}:package.json`, { ...base, version: '1.2.4' });
+  };
+  for (const ancestor of [false, true]) {
+    const f = codeFixture();
+    manifest(f);
+    f.mainSha = realMain;
+    f.mergeBase = ancestor ? realMain : baseSha;
+    assert.equal(f.pr.base.sha, baseSha);
+    assert.match((await f.merge()).message, ancestor ? /版本回退/ : /未包含当前 main/);
+    assert.deepEqual(f.compareRequests, [`/repos/${repo}/compare/${realMain}...${headSha}`]);
+    assert.equal(f.merges.length, 0);
+  }
+  const missing = codeFixture();
+  manifest(missing);
+  missing.mainSha = null;
+  assert.match((await missing.merge()).message, /无法核实当前 main/);
+  missing.mainReadFailed = true;
+  await assert.rejects(missing.merge(), /读取 main 失败/);
+  assert.equal(missing.merges.length, 0);
+
+  const valid = codeFixture();
+  manifest(valid);
+  valid.files.push({ filename: 'src/lib/report-length.js', status: 'modified' });
+  valid.pr.changed_files = 2;
+  valid.mainSha = realMain;
+  valid.mergeBase = realMain;
+  valid.contents.set(`${headSha}:package.json`, { ...base, version: '1.2.6' });
+  assert.equal((await valid.merge()).outcome, 'awaits-deploy');
+  assert.equal(valid.merges.length, 1);
+});
+
+test('PR base 字段不变时，真实 main 前进仍阻止设计和代码 squash', async () => {
+  for (const f of [designFixture(), codeFixture()]) {
+    const previousPrBase = f.pr.base.sha;
+    f.onComment = () => { f.mainSha = 'e'.repeat(40); };
+    assert.match((await f.merge()).message, /当前 main 已变化/);
+    assert.equal(f.pr.base.sha, previousPrBase);
+    assert.equal(f.merges.length, 0);
+  }
+});
+
+test('独立关单关闭时写一次人工处理提示，重跑保持 Issue 打开', async () => {
+  const f = codeFixture();
+  assert.match((await f.merge()).message, /免部署关单未启用/);
+  assert.match((await f.merge()).message, /免部署关单未启用/);
+  assert.equal(f.comments.get(prNumber).filter((row) => row.body.includes('manual-close')).length, 1);
+  assert.equal(f.issue.state, 'open');
+  assert.deepEqual(f.closed, []);
 });
 
 test('人工开发选择跳过 Builder，保留纳管出口并允许维护者恢复接力', async () => {
@@ -949,6 +1006,31 @@ test('Runner 巡检只按 Job 排队时钟计时，重读仍排队才告警，�
   assert.equal(await checkRunnerQueue({ ...opts, paused: true }), 0);
   assert.equal(notifications, 1);
   assert.match(f.comments.get(number)[0].body, /runner_queue_timeout:run-1001/);
+});
+
+test('Runner 双输入按实际阶段选定去重对象，默认阈值 15 分钟', async () => {
+  const f = fixture();
+  f.pr = pull('code', { state: 'open' });
+  const now = Date.parse('2026-12-03T00:30:00Z');
+  const run = { id: 1001, run_attempt: 1, path: '.github/workflows/tri-agent-dev.yml',
+    head_branch: 'main', event: 'workflow_dispatch', created_at: '2026-12-03T00:00:00Z' };
+  let createdAt = '2026-12-03T00:20:00Z';
+  const received = [];
+  const api = { ...f.api, async request(_method, path) {
+    if (path.includes('/workflows/')) return { workflow_runs: [run] };
+    const job = { id: 22, run_id: run.id, run_attempt: 1, status: 'queued',
+      labels: ['self-hosted', 'ai-sota-agent'], created_at: createdAt };
+    return path.includes('/attempts/') ? { jobs: [job] } : job;
+  } };
+  const opts = { api, config: { automation: { runner_queue_alert: { enabled: true } } }, now,
+    notify: async ({ pr, issue }) => { received.push({ pr, issue }); return true; } };
+  run.display_title = `tri-agent:implement_code:issue=${number}:pr=${prNumber}`;
+  assert.equal(await checkRunnerQueue(opts), 0);
+  createdAt = '2026-12-03T00:10:00Z';
+  assert.equal(await checkRunnerQueue(opts), 1);
+  run.display_title = `tri-agent:review_pr:issue=${number + 1}:pr=${prNumber}`;
+  assert.equal(await checkRunnerQueue(opts), 1);
+  assert.deepEqual(received, [{ pr: undefined, issue: number }, { pr: prNumber, issue: number }]);
 });
 
 test('异常通知复用三次请求参数，送达未知后重跑去重并保持原状态', async () => {
@@ -1144,6 +1226,7 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
     ['ci / report-status', ci.jobs['report-status']],
     ['tri-agent-auto / merge-approved', auto.jobs['merge-approved']],
     ['tri-agent-dev / notify-stalled', notification],
+    ['tri-agent-runner-queue / check-queue', readWorkflow('tri-agent-runner-queue').jobs['check-queue']],
   ]) {
     const row = manual.split('\n').find((line) => line.startsWith(`| \`${label}\` |`));
     assert.ok(row, label);
