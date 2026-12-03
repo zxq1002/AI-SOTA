@@ -671,6 +671,7 @@ test('archive：读取真实临时目录并归档有效回执', () => {
     delete process.env.GITHUB_OUTPUT;
     archive({
       action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+      'review-run-attempt': '1',
       'raw-dir': raw, 'existing-dir': existing, 'out-dir': out,
       'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
       'revision-out': join(dir, 'revision.json'), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
@@ -867,6 +868,7 @@ test('archive：两次自动修订用尽后停止，缺一家则暂停', () => {
     delete process.env.GITHUB_OUTPUT;
     const args = {
       action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+      'review-run-attempt': '1',
       'raw-dir': raw, 'existing-dir': existing, 'out-dir': join(dir, 'out'),
       'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
       'revision-out': join(dir, 'revision.json'), 'max-revisions': '2', 'run-url': 'https://x',
