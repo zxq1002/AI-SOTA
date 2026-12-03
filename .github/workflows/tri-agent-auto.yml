@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 复核设计自动合并资格的目标 PR
+        description: 复核设计或代码自动合并资格的目标 PR
         required: true
         type: string
       head_sha:
@@ -58,7 +58,7 @@ jobs:
         run: node scripts/ci/tri-agent-auto.mjs
 
 
-  merge-design:
+  merge-approved:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -69,7 +69,7 @@ jobs:
       queue: max
     permissions:
       contents: write
-      issues: read
+      issues: write
       pull-requests: write
       statuses: read
       actions: write
@@ -81,10 +81,10 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '26'
-      - name: 核验设计合并资格并接力
+      - name: 核验设计或代码合并资格并接力
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TRI_AGENT_AUTO_PAUSED: ${{ vars.TRI_AGENT_AUTO_PAUSED }}
           TRI_AGENT_PUSHPLUS_TOKEN: ${{ secrets.TRI_AGENT_PUSHPLUS_TOKEN }}
           TRI_AGENT_PUSHPLUS_CHANNEL: ${{ vars.TRI_AGENT_PUSHPLUS_CHANNEL }}
-        run: node scripts/ci/tri-agent-auto.mjs merge-design
+        run: node scripts/ci/tri-agent-auto.mjs merge-approved

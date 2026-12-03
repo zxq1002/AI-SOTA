@@ -67,7 +67,19 @@ function withoutVersion(data, path) {
   return { ...rest, packages: { ...data.packages, '': root } };
 }
 
-export async function isVersionOnlyChange(api, path, baseSha, headSha) {
+function validOwnVersion(data, path) {
+  return /^\d+\.\d+\.\d+$/.test(data?.version || '')
+    && (path !== 'package-lock.json' || data.packages?.['']?.version === data.version);
+}
+
+function versionAdvances(before, after) {
+  const left = before.split('.').map(BigInt);
+  const right = after.split('.').map(BigInt);
+  const changed = right.findIndex((part, i) => part !== left[i]);
+  return changed >= 0 && right[changed] > left[changed];
+}
+
+export async function isVersionOnlyChange(api, path, baseSha, headSha, { increase = false } = {}) {
   if (!VERSION_FILES.includes(path) || !SHA.test(baseSha || '') || !SHA.test(headSha || '') || baseSha === headSha) return false;
   try {
     const read = (sha) => api.request('GET', `/repos/${api.repo}/contents/${path}?ref=${sha}`, {
@@ -76,7 +88,9 @@ export async function isVersionOnlyChange(api, path, baseSha, headSha) {
     const [base, head] = await Promise.all([read(baseSha), read(headSha)]);
     const before = withoutVersion(base, path);
     const after = withoutVersion(head, path);
-    return before !== null && after !== null && isDeepStrictEqual(before, after);
+    if (before === null || after === null || !isDeepStrictEqual(before, after)) return false;
+    if (!increase) return true;
+    return validOwnVersion(base, path) && validOwnVersion(head, path) && versionAdvances(base.version, head.version);
   } catch {
     return false;
   }
@@ -99,13 +113,56 @@ export function classifyFile(file, rules) {
   return file.previous_filename ? higherPriority(current, classifyPath(file.previous_filename, rules)) : current;
 }
 
-export async function classifyPull(api, pr, files, rules) {
-  if (!Array.isArray(files) || !Number.isInteger(pr.changed_files) || pr.changed_files < 1
-      || files.length !== pr.changed_files || new Set(files.map((file) => file?.filename)).size !== files.length
-      || files.some((file) => !isRepoPath(file?.filename)
-        || ((file.previous_filename != null || file.status === 'renamed') && !isRepoPath(file.previous_filename)))) {
-    throw new Error('无法取得完整 PR 文件清单，自动部署已停止');
+function completePullFiles(pr, files) {
+  return Array.isArray(files) && Number.isSafeInteger(pr.changed_files) && pr.changed_files > 0
+    && files.length === pr.changed_files && new Set(files.map((file) => file?.filename)).size === files.length
+    && files.every((file) => isRepoPath(file?.filename)
+      && ((file.previous_filename == null && file.status !== 'renamed') || isRepoPath(file.previous_filename)));
+}
+
+const matchesLiteral = (path, rule) => rule.endsWith('/') ? path === rule.slice(0, -1) || path.startsWith(rule) : path === rule;
+
+export async function codeAutoMergeScope(api, pr, files, config, mainSha) {
+  const { allowed_paths: allow, manual_paths: deny } = config.automation?.code_auto_merge || {};
+  const required = config.require_design_paths;
+  if (![allow, deny, required].every((list) => isValidRequireDesignPaths(list))) {
+    throw new Error('自动合并路径配置缺失或无效');
   }
+  if (!completePullFiles(pr, files)) throw new Error('无法取得完整代码 PR 文件清单');
+  const mode = new Set(['added', 'modified', 'removed', 'renamed']);
+  const versions = [];
+  for (const { filename, previous_filename: previous, status } of files) {
+    if (!mode.has(status)) return '改动类型未纳入代码自动合并范围';
+    for (const path of [filename, previous].filter(Boolean)) {
+      if (DEPLOY_GUARD_MANUAL_PATHS.has(path) || [...required, ...deny].some((rule) => matchesLiteral(path, rule))) {
+        return '代码 PR 命中人工合并红线';
+      }
+      if (VERSION_FILES.includes(path)) {
+        if (status !== 'modified' || previous) return '包清单只允许就地递增版本';
+        versions.push(path);
+      } else if (!allow.some((rule) => matchesLiteral(path, rule))) {
+        return '代码 PR 改动未命中自动合并白名单';
+      }
+    }
+  }
+  if (versions.length) {
+    // PR 的 base.sha 可能是旧快照。版本调整须包含实际 main，再按其内容检查纯版本递增。
+    if (!SHA.test(mainSha || '') || await resolveMergeBase(api, mainSha, pr.head?.sha) !== mainSha) {
+      return '包含版本变更的 PR 未包含当前 main，请更新分支后重新核验';
+    }
+    for (const path of versions) {
+      if (!await isVersionOnlyChange(api, path, mainSha, pr.head.sha, { increase: true })) {
+        return '包清单存在版本回退、非版本改动或证据缺失';
+      }
+    }
+  }
+  const paths = files.filter((file) => file.status !== 'removed').map((file) => file.filename);
+  if (paths.length && !await api.hasOnlyNormalFiles(paths, pr.head.sha)) return '改动包含非普通文件或文件类型无法核实';
+  return null;
+}
+
+export async function classifyPull(api, pr, files, rules) {
+  if (!completePullFiles(pr, files)) throw new Error('无法取得完整 PR 文件清单，自动部署已停止');
   let classification = 'no-deploy';
   const versionFiles = [];
   for (const file of files) {

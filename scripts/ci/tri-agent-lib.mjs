@@ -609,6 +609,12 @@ export class GitHubApi {
     return this.request('GET', `/repos/${this.repo}/pulls/${number}`);
   }
 
+  async getBranchHead(branch) {
+    const ref = await this.request('GET', `/repos/${this.repo}/git/ref/heads/${encodeURIComponent(branch)}`);
+    return ref?.ref === `refs/heads/${branch}` && ref.object?.type === 'commit'
+      && /^[0-9a-f]{40}$/.test(ref.object.sha || '') ? ref.object.sha : null;
+  }
+
   async getWorkflowRun(id) {
     const key = String(id);
     if (this.workflowRunCache.has(key)) return this.workflowRunCache.get(key);
@@ -664,19 +670,35 @@ export class GitHubApi {
   }
 
   async hasNormalFile(path, commitSha) {
+    return this.hasOnlyNormalFiles([path], commitSha);
+  }
+
+  async hasOnlyNormalFiles(paths, commitSha) {
     const commit = await this.request('GET', `/repos/${this.repo}/git/commits/${commitSha}`);
     if (!/^[0-9a-f]{40}$/.test(commit?.tree?.sha || '')) return false;
     const tree = await this.request('GET', `/repos/${this.repo}/git/trees/${commit.tree.sha}?recursive=1`);
     return tree?.truncated === false && Array.isArray(tree.tree)
-      && tree.tree.some((entry) => entry.path === path && entry.type === 'blob' && entry.mode === '100644');
+      && paths.every((path) => tree.tree.some((entry) => entry.path === path && entry.type === 'blob' && entry.mode === '100644'));
   }
 
-  async squashPull(number, sha, issueNumber) {
+  async hasClosingIssueLinks(number) {
+    const [owner, name] = this.repo.split('/');
+    const data = await this.request('POST', '/graphql', {
+      body: {
+        query: 'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){closingIssuesReferences(first:1){totalCount}}}}',
+        variables: { owner, name, number },
+      },
+    });
+    if (data?.errors?.length) throw new Error('无法核实 PR 的 GitHub 自动关单关联');
+    return data?.data?.repository?.pullRequest?.closingIssuesReferences?.totalCount !== 0;
+  }
+
+  async squashPull(number, sha, issueNumber, phase = 'design') {
     return this.request('PUT', `/repos/${this.repo}/pulls/${number}/merge`, {
       body: {
         sha,
         merge_method: 'squash',
-        commit_title: `[Design] #${issueNumber} Add proposal (#${number})`,
+        commit_title: phase === 'design' ? `[Design] #${issueNumber} Add proposal (#${number})` : `[Code] #${issueNumber} Implement change (#${number})`,
         commit_message: `Relates to #${issueNumber}`,
       },
     });
