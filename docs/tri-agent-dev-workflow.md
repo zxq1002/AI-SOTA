@@ -66,7 +66,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 | `code_auto_merge` | 关闭 | 维护者按 Issue 授权。仅本仓纳管、目标 main、当前 HEAD 的两家真实批准及 CI 双绿，且完整改动符合低风险范围的代码 PR 自动 squash。 |
 | `runner_queue_alert` | 关闭 | 托管巡检按自托管 Job 实际创建时间检查排队，默认超过 15 分钟提醒一次。 |
 | `code_merge_to_no_deploy_close` | 关闭 | 本仓纳管 Code PR 合并到 `main`，合并者在本节点白名单、原 HEAD 双绿、关联 Issue 仍打开，且满足免部署条件时关单。 |
-| `code_merge_to_deploy` | 关闭 | 保留与免部署关单共用的 `no_deploy_paths`、`version_only_paths` 配置与路径分类；已移除向 `deploy.yml` 传入 `auto_merge_sha` 的自动派发分支，误启用时只跳过并提示人工发布。 |
+| `code_merge_to_deploy` | 关闭 | 保留与免部署关单共用的 `no_deploy_paths`、`version_only_paths` 配置与路径分类；已移除向 `deploy.yml` 传入 `auto_merge_sha` 的自动派发分支，默认与免部署关单同关时直接快速跳过，仅在免部署关单开启时对需部署 PR 提示人工触发（误启用时只跳过并写人工部署提示）。 |
 
 | 分类 | 动作 |
 |---|---|

@@ -4,7 +4,7 @@
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
-| v1.52.1 | 2026-12-03 | 清理 `scripts/ci/tri-agent-auto.mjs` 中向 `deploy.yml` 传入失效 `auto_merge_sha` 的自动部署派发分支：即使误开启 `code_merge_to_deploy` 也仅写入人工发布提示并跳过自动派发；完整保留被免部署分类与关单核验共用的 `no_deploy_paths`、`version_only_paths` 配置及校验逻辑，并同步更新 `docs/tri-agent-dev-workflow.md` 与 `test/tri-agent-auto.test.js`（Issue #163）。仅控制面与文档调整，无运行时或数据库迁移变更。 |
+| v1.52.1 | 2026-12-03 | 清理 `scripts/ci/tri-agent-auto.mjs` 中向 `deploy.yml` 传入失效 `auto_merge_sha` 的自动部署派发分支与 `.github/tri-agent.json` 中已无消费者的 `code_merge_to_deploy.skip_agents` 配置：仅在免部署关单开启、代码改动需生产部署时跳过并提示等待人工触发（误开启 `code_merge_to_deploy` 时仅写入一次人工发布提示并跳过派发）；完整保留共用的 `no_deploy_paths`、`version_only_paths` 配置及校验逻辑，并同步更新 `docs/tri-agent-dev-workflow.md` 与 `test/tri-agent-auto.test.js`（Issue #163）。仅控制面与文档调整，无运行时或数据库迁移变更。 |
 | v1.52.0 | 2026-12-03 | 人工 GitHub 发布在同一事务检查在途议题并建立带归属的维护，核验数据库和部署组件备份、实际镜像、健康、锁定心跳及终审，通过后只解除本次维护并按提交包含性关单。执行器 1.13.2（Issue #159）。 |
 | v1.51.0 | 2026-12-03 | 三工具支持按 Issue 授权的低风险 Code PR 自动合并，校验红线和纯版本递增，合并后分流免部署关单与人工发布提醒。标准设计可选择人工开发，增加版本冲突和 Runner 排队告警。新自动化开关保持关闭（Issue #158）。 |
 | v1.50.0 | 2026-12-03 | 三工具流水线支持按 Issue 授权自动 squash 纯方案 Design PR，按当前 SHA 的 CI 与两份有效批准核验，并显式接力开发。免部署关单与自动生产部署独立配置，新增自动合并及研发卡点 PushPlus 通知。新接力默认关闭，生产部署沿用人工发起，执行器及数据库无变动（Issue #157）。 |

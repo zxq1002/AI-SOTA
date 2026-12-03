@@ -598,6 +598,13 @@ test('免部署关单评论前复核覆盖标签，重复分页响应不会关�
 
 test('免部署和自动部署分别受各自开关控制，关单前再核对目标和门禁', async () => {
   const f = fixture();
+  // 默认双关闭时直接快速跳过，零写评论、零派发
+  const bothDisabled = await f.run(close);
+  assert.equal(bothDisabled.outcome, 'skipped');
+  assert.match(bothDisabled.message, /未启用/);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.comments.size, 0);
+
   f.enable('code_merge_to_deploy');
   f.files = [{ filename: 'docs/notes.md' }];
   assert.match((await f.run(close)).message, /免部署关单未启用/);
@@ -1224,6 +1231,7 @@ test('Actions 使用主分支分发代码；生产发布入口要求人工触发
   assert.equal(mainConfig.automation.runner_queue_alert.enabled, false);
   assert.equal(mainConfig.automation.code_merge_to_no_deploy_close.enabled, false);
   assert.equal(mainConfig.automation.code_merge_to_deploy.enabled, false);
+  assert.equal('skip_agents' in mainConfig.automation.code_merge_to_deploy, false);
   for (const job of ['build', 'review', 'revise']) {
     assert.ok(dev.jobs[job].outputs.login && dev.jobs[job].outputs.quota);
     assert.deepEqual(dev.jobs[job].permissions, { contents: 'read' });
