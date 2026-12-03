@@ -258,6 +258,7 @@ async function main() {
     ? `${process.env.GITHUB_SERVER_URL || 'https://github.com'}/${repo}/actions/runs/${runId}`
     : undefined;
 
+  let statusWritten = false;
   if (!args['no-post']) {
     try {
       const posted = await postStatusIfCurrent({
@@ -270,6 +271,7 @@ async function main() {
         targetUrl,
         expectedReviewEpoch: result.review_epoch,
       });
+      statusWritten = posted.posted === true;
       console.log(JSON.stringify(posted));
     } catch (error) {
       console.error(`❌ 写入 Commit Status 失败：${error.message}`);
@@ -283,6 +285,8 @@ async function main() {
     state: result.state,
     description: result.description,
     managed: String(result.managed),
+    posted: String(statusWritten),
+    genuine_approval: String(result.managed && !result.overridden && result.approved?.length === 2),
     review_epoch: result.review_epoch === undefined || result.review_epoch === null ? '' : String(result.review_epoch),
   });
 }

@@ -7,8 +7,10 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { load as loadYaml } from 'js-yaml';
 
-import { handleAutomation, verifyDeployRange } from '../scripts/ci/tri-agent-auto.mjs';
-import { renderManagedMarker } from '../scripts/ci/tri-agent-lib.mjs';
+import { handleAutomation, mergeApprovedDesign, verifyDeployRange } from '../scripts/ci/tri-agent-auto.mjs';
+import { GitHubApiError, renderManagedMarker } from '../scripts/ci/tri-agent-lib.mjs';
+
+import { notifyAutomation } from '../scripts/ci/tri-agent-notify.mjs';
 
 const repo = 'zxq1002/AI-SOTA';
 const repository = { full_name: repo };
@@ -28,6 +30,8 @@ function testConfig() {
     automation: {
       issue_to_design: { enabled: false, allowed_authors: ['zxq1002'], trigger_label: label.name },
       design_merge_to_code: { enabled: true, allowed_mergers: ['zxq1002'] },
+      design_auto_merge: { enabled: false, allowed_approvers: ['zxq1002'] },
+      code_merge_to_no_deploy_close: { enabled: false, allowed_mergers: ['zxq1002'] },
       code_merge_to_deploy: {
         enabled: false, allowed_mergers: ['zxq1002'],
         no_deploy_paths: ['docs/**', 'test/**', '.github/**', 'scripts/ci/**', 'README.md', 'CHANGELOG.md'],
@@ -59,6 +63,7 @@ function fixture() {
   const config = testConfig();
   const calls = [];
   const comments = new Map();
+  let commentId = 1000;
   const scenario = {
     config,
     calls,
@@ -78,6 +83,9 @@ function fixture() {
   };
   const api = {
     repo,
+    async listIssueComments(id) {
+      return comments.get(id) || [];
+    },
     async getIssue(id) {
       assert.equal(id, number);
       return scenario.issue;
@@ -95,6 +103,11 @@ function fixture() {
       return scenario.history.find((pr) => pr.number === id)?.files;
     },
     async request(method, path, options) {
+      if (method === 'DELETE') {
+        const id = Number(path.split('/').at(-1));
+        comments.set(prNumber, comments.get(prNumber).filter((row) => row.id !== id));
+        return;
+      }
       assert.equal(method, 'GET');
       const url = new URL(path, 'https://api.github.com');
       const page = Number(url.searchParams.get('page'));
@@ -125,8 +138,10 @@ function fixture() {
       return (comments.get(Number(match[1])) || []).slice((page - 1) * 100, page * 100);
     },
     async commentIssue(id, body) {
-      comments.set(id, [...(comments.get(id) || []), { body, user: { login: 'github-actions[bot]', type: 'Bot' } }]);
+      const row = { id: ++commentId, body, user: { login: 'github-actions[bot]', type: 'Bot' } };
+      comments.set(id, [...(comments.get(id) || []), row]);
       scenario.onComment?.(body);
+      return row;
     },
     async closeIssue(id) {
       assert.equal(id, number);
@@ -136,12 +151,13 @@ function fixture() {
     },
     async dispatchWorkflow(workflow, ref, inputs) {
       calls.push({ workflow, ref, inputs });
-      if (scenario.dispatchFailed) throw new Error('模拟派发响应丢失');
+      if (scenario.dispatchFailed) throw scenario.dispatchFailed instanceof Error ? scenario.dispatchFailed : new Error('模拟派发响应丢失');
     },
   };
   scenario.run = (event = start, eventName = event.issue ? 'issues' : 'pull_request_target', options = {}) => handleAutomation({
     api, config, eventName, event, findPlan: () => scenario.plan, ...options,
   });
+  scenario.api = api;
   scenario.enable = (step) => { config.automation[step].enabled = true; };
   return scenario;
 }
@@ -411,6 +427,7 @@ test('部署分类按新旧路径及 PR 全部文件取最高优先级', async (
   ]) {
     const f = fixture();
     f.enable('code_merge_to_deploy');
+    f.enable('code_merge_to_no_deploy_close');
     f.files = files;
     f.pr.changed_files = files.length;
     assert.equal((await f.run(close)).outcome, expected, JSON.stringify(files));
@@ -438,6 +455,7 @@ test('仅两个包清单的自身版本变化免部署，依赖、脚本、改�
   ]) {
     const f = fixture();
     f.enable('code_merge_to_deploy');
+    f.enable('code_merge_to_no_deploy_close');
     f.files = [{ filename: 'docs/x' }, { filename: path, status, ...(status === 'renamed' ? { previous_filename: 'docs/old' } : {}) }];
     f.pr.changed_files = f.files.length;
     f.contents.set(`${baseSha}:${path}`, before);
@@ -469,7 +487,7 @@ test('包清单以 PR 共同祖先为基准，分叉后两侧独立升级同一�
 
 test('免部署关单保留双绿与其他打开 PR 检查，失败重投不重复评论', async () => {
   const f = fixture();
-  f.enable('code_merge_to_deploy');
+  f.enable('code_merge_to_no_deploy_close');
   f.files = [{ filename: 'docs/x' }];
   f.statuses[1].state = 'failure';
   assert.match((await f.run(close)).message, /缺少 CI 或双审/);
@@ -496,6 +514,7 @@ test('免部署关单保留双绿与其他打开 PR 检查，失败重投不重�
 test('require-deploy 标签仅将免部署变更转为人工部署', async () => {
   const f = fixture();
   f.enable('code_merge_to_deploy');
+  f.enable('code_merge_to_no_deploy_close');
   f.issue.labels.push({ name: 'tri-agent:require-deploy' });
   f.files = [{ filename: 'scripts/ci/verify-deploy-issues.mjs' }];
   assert.match((await f.run(close)).message, /tri-agent:require-deploy/);
@@ -524,7 +543,7 @@ test('免部署关单复查已合并兄弟 PR，按正文关联保留 fork 的�
     [{ ...sibling(), changed_files: 2 }, 'skipped'],
   ]) {
     const f = fixture();
-    f.enable('code_merge_to_deploy');
+    f.enable('code_merge_to_no_deploy_close');
     f.files = [{ filename: 'docs/new.md' }];
     f.history = [prior];
     assert.equal((await f.run(close)).outcome, expected);
@@ -540,7 +559,7 @@ test('免部署关单的最终复核拦截运行中新增的标签、打开 PR �
     [(f) => f.history.push(sibling({ fork: true })), 'no-deploy-deferred'],
   ]) {
     const f = fixture();
-    f.enable('code_merge_to_deploy');
+    f.enable('code_merge_to_no_deploy_close');
     f.files = [{ filename: 'docs/new.md' }];
     f.onComment = (body) => { if (body.includes('no-deploy-close')) change(f); };
     assert.equal((await f.run(close)).outcome, 'skipped');
@@ -552,19 +571,268 @@ test('免部署关单的最终复核拦截运行中新增的标签、打开 PR �
 
 test('免部署关单评论前复核覆盖标签，重复分页响应不会关单', async () => {
   const f = fixture();
-  f.enable('code_merge_to_deploy');
+  f.enable('code_merge_to_no_deploy_close');
   f.files = [{ filename: 'docs/new.md' }];
   f.onHistoryScan = () => { f.issue.labels.push({ name: 'tri-agent:require-deploy' }); };
   assert.equal((await f.run(close)).outcome, 'skipped');
   assert.equal(f.closed.length, 0);
   assert.match(f.comments.get(number)[0].body, /manual-deploy/);
   const duplicate = fixture();
-  duplicate.enable('code_merge_to_deploy');
+  duplicate.enable('code_merge_to_no_deploy_close');
   duplicate.files = f.files;
   duplicate.history = [sibling(), sibling()];
   await assert.rejects(() => duplicate.run(close), /重复条目/);
   assert.equal(duplicate.closed.length, 0);
   assert.equal(duplicate.comments.size, 0);
+});
+
+test('免部署和自动部署分别受各自开关控制，关单前再核对目标和门禁', async () => {
+  const f = fixture();
+  f.enable('code_merge_to_deploy');
+  f.files = [{ filename: 'docs/notes.md' }];
+  assert.match((await f.run(close)).message, /免部署关单未启用/);
+  f.config.automation.code_merge_to_deploy.enabled = false;
+  f.enable('code_merge_to_no_deploy_close');
+  f.files = [{ filename: 'src/server.js' }];
+  assert.match((await f.run(close)).message, /自动部署未启用/);
+  assert.deepEqual(f.calls, []);
+  f.files = [{ filename: 'docs/notes.md' }];
+  f.onComment = () => { f.statuses[1].state = 'pending'; };
+  assert.match((await f.run(close)).message, /门禁已变化/);
+  assert.deepEqual(f.closed, []);
+  f.statuses[1].state = 'success';
+  assert.equal((await f.run(close)).outcome, 'closed');
+  assert.equal(f.comments.get(number).length, 1);
+});
+
+function designFixture() {
+  const f = fixture();
+  f.enable('design_auto_merge');
+  f.pr = pull('design', { state: 'open', draft: false, merged: false, mergeable: true, mergeable_state: 'clean' });
+  const plan = `docs/plans/issue-${number}-demo.md`;
+  f.files = [{ filename: plan, status: 'added' }];
+  f.approvals = [{ id: 1, body: '/tri-agent auto-merge-design', user: { type: 'User', login: 'ZXQ1002' } }];
+  f.comments.set(number, f.approvals);
+  f.merges = [];
+  f.alerts = [];
+  f.api.hasNormalFile = async (path, sha) => path === plan && [headSha, mergeSha].includes(sha) && !f.invalidFile;
+  f.api.findReceipt = async ({ reviewer, minRunId, minRunAttempt }) => {
+    f.onReceipt?.({ reviewer, minRunId, minRunAttempt });
+    if (f.missing === reviewer) return { ok: false, reason: '回执缺失' };
+    return { ok: true,
+      receipt: { verdict: f.blocked === reviewer ? 'REVISE' : 'APPROVE', blocking: f.blocked === reviewer ? [{}] : [] },
+      artifact: { created_at: '2026-12-03T00:00:00Z' } };
+  };
+  f.api.squashPull = async (pr, sha, issue) => {
+    f.merges.push({ pr, sha, issue });
+    f.pr = { ...f.pr, merged: true, state: 'closed', merged_by: { type: 'Bot', login: 'github-actions[bot]' } };
+    return { merged: true, sha: mergeSha };
+  };
+  f.merge = (overrides = {}) => mergeApprovedDesign({
+    api: f.api, config: f.config, prNumber, sha: headSha, alert: async (...args) => f.alerts.push(args), ...overrides,
+  });
+  return f;
+}
+
+test('设计合并接受任一双绿完成顺序，也支持晚授权，并按实际记录只接力一次', async () => {
+  for (const firstCheck of [0, 1, null]) {
+    const f = designFixture();
+    if (firstCheck === null) {
+      f.comments.set(number, []);
+      assert.match((await f.merge()).message, /缺少维护者授权/);
+      f.comments.set(number, f.approvals);
+    } else {
+      f.statuses[firstCheck].state = 'pending';
+      assert.match((await f.merge()).message, /尚未取得双绿/);
+      f.statuses[firstCheck].state = 'success';
+    }
+    assert.equal((await f.merge()).outcome, 'dispatched');
+    assert.deepEqual(f.merges, [{ pr: prNumber, sha: headSha, issue: number }]);
+    assert.match((await f.merge()).message, /已登记/);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.calls[0].inputs, { action: 'implement_code', issue_number: String(number) });
+  }
+});
+
+test('设计合并拒绝伪造授权、改名、草稿、丢失回执、例外放行和冲突', async () => {
+  for (const change of [
+    (f) => f.approvals[0].user.type = 'Bot',
+    (f) => f.approvals.push({ ...f.approvals[0], id: 2, body: '/tri-agent hold-design' }),
+    (f) => f.pr.draft = true,
+    (f) => f.pr.changed_files = 2,
+    (f) => f.files[0].previous_filename = 'src/server.js',
+    (f) => f.invalidFile = true,
+    (f) => f.missing = 'codex',
+    (f) => {
+      f.blocked = 'codex';
+      f.config.gate = { design_maintainer_override: { enabled: true, allowed_approvers: ['zxq1002'] } };
+      f.comments.set(prNumber, [{
+        id: 2, user: { login: 'zxq1002', type: 'User' },
+        body: `/tri-agent converge ${headSha} 有风险已记录`, created_at: '2026-12-03T00:00:02Z',
+      }]);
+    },
+    (f) => { f.pr.mergeable_state = 'dirty'; },
+  ]) {
+    const f = designFixture();
+    change(f);
+    assert.equal((await f.merge()).outcome, 'skipped');
+    assert.deepEqual(f.merges, []);
+    assert.deepEqual(f.calls, []);
+    if (f.pr.mergeable_state === 'dirty') assert.equal(f.alerts[0][0], 'merge_conflict');
+  }
+});
+
+test('设计合并在合并前再次核对 HEAD、重新 pending 的同一 SHA 和授权', async () => {
+  for (const change of [
+    (f) => f.pr.head = { ...f.pr.head, sha: mergeSha },
+    (f) => f.statuses[1].state = 'pending',
+    (f) => f.comments.set(number, []),
+  ]) {
+    const f = designFixture();
+    f.onComment = () => change(f);
+    assert.match((await f.merge()).message, /已变化/);
+    assert.deepEqual(f.merges, []);
+  }
+});
+
+test('设计自动合并保持开发接力开关依赖，任一关闭都不写入', async () => {
+  for (const setting of ['design_auto_merge', 'design_merge_to_code']) {
+    const f = designFixture();
+    f.config.automation[setting].enabled = false;
+    assert.match((await f.merge()).message, /设计自动合并/);
+    assert.equal(f.merges.length, 0);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.comments.has(prNumber), false);
+  }
+});
+
+test('两次合并性检查均有界等待，未知到可合并后按原 SHA 接力', async () => {
+  for (const when of ['initial', 'final']) {
+    const f = designFixture();
+    const unknown = () => {
+      f.pr = { ...f.pr, mergeable: null, mergeable_state: 'unknown' };
+    };
+    if (when === 'initial') unknown();
+    else f.onComment = unknown;
+
+    const waits = [];
+    const result = await f.merge({ waitForRetry: async (ms) => {
+      waits.push(ms);
+      if (waits.length === 2) f.pr = { ...f.pr, mergeable: true, mergeable_state: 'clean' };
+    } });
+    assert.deepEqual(waits, [2000, 2000]);
+    assert.equal(result.outcome, 'dispatched');
+    assert.deepEqual(f.merges, [{ pr: prNumber, sha: headSha, issue: number }]);
+  }
+});
+
+test('合并性超时保留 PR，等待中 HEAD、base 或门禁变化阻止合并', async () => {
+  for (const change of [
+    null,
+    (f) => { f.pr.head = { ...f.pr.head, sha: mergeSha }; },
+    (f) => { f.pr.base = { ...f.pr.base, sha: mergeSha }; },
+    (f) => { f.statuses[1].state = 'pending'; },
+  ]) {
+    const f = designFixture();
+    f.onComment = () => { f.pr = { ...f.pr, mergeable: null, mergeable_state: 'unknown' }; };
+    let waits = 0;
+    const result = await f.merge({ waitForRetry: async () => {
+      waits++;
+      if (change) {
+        f.pr = { ...f.pr, mergeable: true, mergeable_state: 'clean' };
+        change(f);
+      }
+    } });
+    assert.equal(result.outcome, 'skipped');
+    assert.match(result.message, change ? /已变化/ : /尚未算出/);
+    assert.equal(waits, change ? 1 : 3);
+    assert.deepEqual(f.merges, []);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('GitHub 未确认合并或合并提交缺失时告警并停止派发', async () => {
+  for (const response of [{ merged: false }, { merged: true }]) {
+    const f = designFixture();
+    f.api.squashPull = async () => response;
+    await assert.rejects(f.merge(), /GitHub 未确认设计 PR 已合并/);
+    assert.deepEqual(f.alerts, [['merge_failed', prNumber, headSha, number]]);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('自动合并后的明确派发拒绝可重跑，未知响应和缺少可信登记不重复派发', async () => {
+  for (const error of [new GitHubApiError(403, '模拟明确拒绝'), new Error('模拟响应中断')]) {
+    const f = designFixture();
+    f.dispatchFailed = error;
+    await assert.rejects(f.merge(), error);
+    assert.equal(f.merges.length, 1);
+    assert.equal(f.alerts[0][0], 'handoff_failed');
+    f.dispatchFailed = false;
+    const accepted = error instanceof GitHubApiError;
+    assert.equal((await f.merge()).outcome, accepted ? 'dispatched' : 'skipped');
+    assert.equal(f.calls.length, accepted ? 2 : 1);
+    assert.equal(f.merges.length, 1);
+  }
+  const f = designFixture();
+  f.pr.merged = true;
+  f.pr.merged_by = { type: 'Bot', login: 'github-actions[bot]' };
+  f.comments.set(prNumber, [{ user: { login: 'zxq1002', type: 'User' },
+    body: `<!-- tri-agent-auto:design_auto_merge:${headSha} -->\n模拟不可信合并登记` }]);
+  assert.match((await f.merge()).message, /缺少本流程的可信合并登记/);
+  assert.deepEqual(f.calls, []);
+});
+
+test('异常通知复用三次请求参数，送达未知后重跑去重并保持原状态', async () => {
+  const f = fixture();
+  const events = [];
+  const notifier = { async send(message, options) {
+    events.push({ message, options });
+    throw Object.assign(new Error('模拟发送超时'), { category: 'timeout' });
+  } };
+  const opts = { api: f.api, notifier, kind: 'quota_exhausted', pr: prNumber, sha: headSha, runId: '123' };
+  assert.equal(await notifyAutomation(opts), false);
+  assert.equal(await notifyAutomation(opts), false);
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].options.backoffMs, [3000, 9000]);
+  assert.equal(events[0].options.maxAttempts, 3);
+  assert.match(events[0].message.content, /额度恢复/);
+  assert.match(events[0].message.content, /actions\/runs\/123/);
+  assert.equal(f.issue.state, 'open');
+});
+
+test('未开 PR 的通知按设计和开发分开去重，未配置渠道凭据只写日志', async (t) => {
+  const f = fixture();
+  const transport = [];
+  t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    transport.push(JSON.parse(body).channel);
+    return new Response('{"code":200,"data":"example"}');
+  });
+  const token = process.env.TRI_AGENT_PUSHPLUS_TOKEN;
+  const channel = process.env.TRI_AGENT_PUSHPLUS_CHANNEL;
+  t.after(() => {
+    if (token === undefined) delete process.env.TRI_AGENT_PUSHPLUS_TOKEN;
+    else process.env.TRI_AGENT_PUSHPLUS_TOKEN = token;
+    if (channel === undefined) delete process.env.TRI_AGENT_PUSHPLUS_CHANNEL;
+    else process.env.TRI_AGENT_PUSHPLUS_CHANNEL = channel;
+  });
+  const opts = { api: f.api, kind: 'quota_exhausted', issue: number, stage: 'build' };
+  delete process.env.TRI_AGENT_PUSHPLUS_TOKEN;
+  assert.equal(await notifyAutomation({ ...opts, phase: 'design' }), false);
+  assert.equal(f.comments.has(number), false);
+
+  process.env.TRI_AGENT_PUSHPLUS_TOKEN = 'test-value';
+  delete process.env.TRI_AGENT_PUSHPLUS_CHANNEL;
+  assert.equal(await notifyAutomation({ ...opts, phase: 'design' }), true);
+  assert.equal(await notifyAutomation({ ...opts, phase: 'design', runId: '234' }), false);
+  process.env.TRI_AGENT_PUSHPLUS_CHANNEL = 'wechat';
+  assert.equal(await notifyAutomation({ ...opts, phase: 'code' }), true);
+  assert.equal(await notifyAutomation({ ...opts, phase: 'code', runId: '345' }), false);
+  assert.deepEqual(transport, ['cmcc', 'wechat']);
+  assert.deepEqual(f.comments.get(number).map((row) => row.body.split('\n')[0]), [
+    '<!-- tri-agent-alert:quota_exhausted:design:build -->',
+    '<!-- tri-agent-alert:quota_exhausted:code:build -->',
+  ]);
 });
 
 test('生产部署检查完整线上差异，后续低风险 PR 无法夹带先前合并的高风险改动', (t) => {
@@ -679,7 +947,40 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
   const template = readFileSync(new URL('../.github/ISSUE_TEMPLATE/feature-request.yml', import.meta.url), 'utf8');
   assert.doesNotMatch(template, /phase_hint/);
   assert.doesNotMatch(template, /需求已明确，可直接开发/);
-  const input = readWorkflow('tri-agent-dev').on.workflow_dispatch.inputs.skip_design;
+  const dev = readWorkflow('tri-agent-dev');
+  const ci = readWorkflow('ci');
+  const gate = readWorkflow('tri-agent-gate');
+  assert.equal(ci.jobs['report-status'].permissions.actions, 'write');
+  assert.ok(ci.jobs['report-status'].steps.every((step) => !step.uses));
+  for (const job of ['test', 'cross-repo-test']) assert.deepEqual(ci.jobs[job].permissions, { contents: 'read' });
+  assert.equal(gate.jobs['evaluate-gate'].concurrency.queue, 'max');
+  assert.match(auto.jobs['merge-design'].concurrency.group, /^tri-agent-gate-/);
+  assert.equal(auto.jobs['merge-design'].concurrency.queue, 'max');
+  assert.equal(auto.jobs['merge-design'].steps[0].with.ref, 'main');
+  assert.equal(mainConfig.automation.design_auto_merge.enabled, false);
+  assert.equal(mainConfig.automation.code_merge_to_no_deploy_close.enabled, false);
+  assert.equal(mainConfig.automation.code_merge_to_deploy.enabled, false);
+  for (const job of ['build', 'review', 'revise']) {
+    assert.ok(dev.jobs[job].outputs.login && dev.jobs[job].outputs.quota);
+    assert.deepEqual(dev.jobs[job].permissions, { contents: 'read' });
+    assert.doesNotMatch(JSON.stringify(dev.jobs[job]), /TRI_AGENT_PUSHPLUS_TOKEN/);
+  }
+  const notification = dev.jobs['notify-stalled'];
+  assert.equal(notification['runs-on'], 'ubuntu-latest');
+  assert.match(notification.steps.at(-1).run, /--phase "\$PHASE"/);
+  const manual = readFileSync(new URL('../docs/tri-agent-dev-workflow.md', import.meta.url), 'utf8');
+  for (const [label, job] of [
+    ['tri-agent-gate / evaluate-gate', gate.jobs['evaluate-gate']],
+    ['ci / report-status', ci.jobs['report-status']],
+    ['tri-agent-auto / merge-design', auto.jobs['merge-design']],
+    ['tri-agent-dev / notify-stalled', notification],
+  ]) {
+    const row = manual.split('\n').find((line) => line.startsWith(`| \`${label}\` |`));
+    assert.ok(row, label);
+    assert.deepEqual(Object.fromEntries([...row.matchAll(/`([a-z-]+): (read|write)`/g)]
+      .map(([, permission, level]) => [permission, level])), job.permissions);
+  }
+  const input = dev.on.workflow_dispatch.inputs.skip_design;
   assert.equal(input.type, 'boolean');
   assert.equal(input.default, false);
   const deploy = readWorkflow('deploy');
@@ -718,6 +1019,7 @@ test('自动部署规则缺失或无效时拒绝派发', async () => {
   }
   const f = fixture();
   f.enable('code_merge_to_deploy');
+  f.enable('code_merge_to_no_deploy_close');
   f.issue.labels = [null];
   await assert.rejects(() => f.run(close), /标签列表无效/);
   f.issue.labels = [];

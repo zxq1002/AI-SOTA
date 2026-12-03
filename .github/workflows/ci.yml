@@ -302,6 +302,7 @@ jobs:
     permissions:
       pull-requests: read
       statuses: write
+      actions: write
     steps:
       - name: 写入 ci Commit Status
         env:
@@ -340,3 +341,9 @@ jobs:
             -f context=ci \
             -f description="$desc" \
             -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+
+          # 仅可信收尾 Job 有派发权限。测试 Job 保持只读。
+          if [ "$PHASE" = "design" ] && [ "$state" = "success" ]; then
+            gh workflow run tri-agent-auto.yml --repo "$GITHUB_REPOSITORY" --ref main -f pr_number="$PR" -f head_sha="$SHA"
+          fi

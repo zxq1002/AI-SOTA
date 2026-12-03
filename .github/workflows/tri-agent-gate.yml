@@ -43,12 +43,7 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: read
-  statuses: write
-  pull-requests: write
-  issues: read
-  actions: read
+permissions: {}
 
 jobs:
   evaluate-gate:
@@ -67,6 +62,13 @@ jobs:
       # PR 级严格串行（放至通过 if 过滤后的裁决 Job，避免普通评论挤掉已排队的门禁刷新）。
       group: tri-agent-gate-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
       cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      statuses: write
+      pull-requests: write
+      issues: read
+      actions: write
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -84,7 +86,7 @@ jobs:
           set -euo pipefail
           pr="${INPUT_PR:-${EVENT_PR:-${EVENT_ISSUE_PR:-}}}"
           sha="${INPUT_SHA:-${EVENT_SHA:-}}"
-          if [ -z "$pr" ]; then echo "缺少 PR 编号" >&2; exit 1; fi
+          if [[ ! "$pr" =~ ^[1-9][0-9]*$ ]]; then echo "PR 编号无效" >&2; exit 1; fi
           IFS=$'\t' read -r current_state current < <(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '[.state, .head.sha] | @tsv')
           if [ "${EVENT_NAME:-}" = "issue_comment" ] && [ "$current_state" != "open" ]; then
             echo "PR 当前状态为 ${current_state}（非 open），跳过评论触发的门禁刷新"
@@ -174,6 +176,7 @@ jobs:
           fi
           node scripts/ci/check-tri-agent-gate.mjs "${args[@]}"
 
+      # 派发失败与门禁裁决失败分开。接力 API 暂时失败不撤销已经写入的门禁。
       - name: 门禁执行异常兜底
         if: failure() && steps.target.outputs.skip != 'true' && steps.bootstrap.outputs.ready == 'true' && inputs.mode != 'pending' && inputs.mode != 'sync-marker'
         env:
@@ -188,3 +191,16 @@ jobs:
             --context tri-agent-gate \
             --state failure \
             --description "门禁评估异常，请查看运行日志"
+
+
+      - name: 显式请求设计合并检查
+        if: steps.gate.outputs.posted == 'true' && steps.gate.outputs.state == 'success' && steps.gate.outputs.genuine_approval == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.target.outputs.pr }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          case "$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.ref)" in
+            design/issue-*) gh workflow run tri-agent-auto.yml --repo "$GITHUB_REPOSITORY" --ref main -f pr_number="$PR" -f head_sha="$SHA" ;;
+          esac

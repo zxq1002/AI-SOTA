@@ -663,6 +663,25 @@ export class GitHubApi {
     return out;
   }
 
+  async hasNormalFile(path, commitSha) {
+    const commit = await this.request('GET', `/repos/${this.repo}/git/commits/${commitSha}`);
+    if (!/^[0-9a-f]{40}$/.test(commit?.tree?.sha || '')) return false;
+    const tree = await this.request('GET', `/repos/${this.repo}/git/trees/${commit.tree.sha}?recursive=1`);
+    return tree?.truncated === false && Array.isArray(tree.tree)
+      && tree.tree.some((entry) => entry.path === path && entry.type === 'blob' && entry.mode === '100644');
+  }
+
+  async squashPull(number, sha, issueNumber) {
+    return this.request('PUT', `/repos/${this.repo}/pulls/${number}/merge`, {
+      body: {
+        sha,
+        merge_method: 'squash',
+        commit_title: `[Design] #${issueNumber} Add proposal (#${number})`,
+        commit_message: `Relates to #${issueNumber}`,
+      },
+    });
+  }
+
   async findOpenPullByHead(branch) {
     const owner = this.repo.split('/')[0];
     const rows = await this.request('GET', `/repos/${this.repo}/pulls?head=${owner}:${encodeURIComponent(branch)}&state=open&per_page=20`);

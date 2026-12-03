@@ -671,6 +671,7 @@ test('archive：读取真实临时目录并归档有效回执', () => {
     delete process.env.GITHUB_OUTPUT;
     archive({
       action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+      'review-run-attempt': '1',
       'raw-dir': raw, 'existing-dir': existing, 'out-dir': out,
       'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
       'revision-out': join(dir, 'revision.json'), 'max-revisions': '1', 'revisions-used': '0', 'run-url': 'https://x',
@@ -867,6 +868,7 @@ test('archive：两次自动修订用尽后停止，缺一家则暂停', () => {
     delete process.env.GITHUB_OUTPUT;
     const args = {
       action: 'implement_code', phase: 'code', builder: 'codex', pr: '114', sha: SHA, issue: '88', round: '1',
+      'review-run-attempt': '1',
       'raw-dir': raw, 'existing-dir': existing, 'out-dir': join(dir, 'out'),
       'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
       'revision-out': join(dir, 'revision.json'), 'max-revisions': '2', 'run-url': 'https://x',
@@ -3605,7 +3607,7 @@ exit 0
         ...process.env, RUNNER_TEMP: dir, GITHUB_WORKSPACE: work, BUILDER: 'opencode',
         BUILDER_CODE: String(builderCode), PHASE: 'design', REVIEWERS: '["codex","antigravity"]',
         ISSUE: '88', PR: '112', SHA: reviewSha, PLAN_PATH: 'docs/plans/issue-88-demo.md',
-        GITHUB_RUN_ID: '10', GITHUB_RUN_ATTEMPT: '1',
+        GITHUB_RUN_ID: '10', GITHUB_RUN_ATTEMPT: '1', GITHUB_OUTPUT: join(dir, 'output'),
       },
     });
   };
@@ -3626,6 +3628,7 @@ exit 0
   assert.ok(review.stdout.indexOf('Reviewer codex 耗时') < review.stdout.indexOf('Reviewer antigravity 耗时'));
   assert.match(review.stdout, /回执校验 antigravity/);
   assert.doesNotMatch(review.stdout, /回执校验 codex/);
+  assert.equal(readFileSync(join(dir, 'output'), 'utf8'), 'quota=true\nlogin=true\nquota=true\n');
 });
 
 test('解析：parseDesignConvergeCommand 与工作流 startsWith 忽略大小写前缀预筛对齐', () => {
@@ -3843,8 +3846,10 @@ test('门禁：Design PR 维护者收敛放行校验（仅限 Design、严格时
   const gateYml = loadYaml(gateYmlRaw);
   assert.equal(gateYml.concurrency, undefined, '工作流顶层不能挂 PR 并发锁，以免普通评论挤掉待运行的门禁刷新');
   assert.deepEqual(gateYml.on.issue_comment.types, ['created', 'edited', 'deleted']);
-  assert.equal(gateYml.permissions.issues, 'read');
+  assert.deepEqual(gateYml.permissions, {});
   const gateJob = gateYml.jobs['evaluate-gate'];
+  assert.equal(gateJob.permissions.issues, 'read');
+  assert.equal(gateJob.permissions.actions, 'write');
   assert.equal(gateJob.concurrency['cancel-in-progress'], false);
   assert.match(gateJob.concurrency.group, /github\.event\.issue\.number/);
   assert.match(gateJob.if, /github\.event\.issue\.state == 'open'/);
