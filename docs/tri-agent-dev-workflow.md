@@ -3,7 +3,7 @@
 > 版本 v1.50.0 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-03；上行为项目版本日期。
 
-面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
+面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的 Design PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
 > **启用状态**：隔离仓库验收已完成并归档，正式仓库三工具研发流水线已上线运行。因正式仓库为 GitHub 私有免费仓库，无法开启平台级 `main` 分支保护；合并 PR 前由维护者人工核对当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为绿灯，阶段自动接力仍会自动校验原 `head_sha` 的双绿灯。
 
@@ -12,7 +12,7 @@
 | 环节 | 自动执行 | 维护者操作 |
 |---|---|---|
 | 需求 | 提供统一 Issue 模板（背景、范围、验收条件） | 通过 `tri-agent:start` / `tri-agent:lite` 标签选择标准或轻量通道，或使用手动入口 |
-| 方案 | 默认 Antigravity 起草方案并开 Design PR，由 Codex 与 OpenCode 双审。最多自动修订 2 次 | 核对双审结果，人工合并 Design PR |
+| 方案 | 默认 Antigravity 起草方案并开 Design PR，由 Codex 与 OpenCode 双审。最多自动修订 2 次 | 核对双审结果。启用 `design_auto_merge` 并为 Issue 授权后，合规 Design PR 可自动合并 |
 | 开发 | 默认 OpenCode Go 依据已合并方案或轻量 Issue 写代码与测试并开 Code PR，由 Codex 与 Antigravity 双审。最多自动修订 2 次 | 标准通道默认在方案合并后接力，未派发时可手动启动，超限时介入 |
 | 验收 | GitHub-hosted CI 跑单测、敏感扫描、合并前自检、方案文档专项检查、跨仓兼容测试 | 在合并框确认当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为绿色后人工合并 |
 | 上线与关单 | 需部署的变更经现有 ARM64 部署、独立健康核验与提交包含性核对后关单。免部署变更可经合并接力直接关单 | 手动部署前确认无在途议题、开启维护并备份 |
@@ -62,7 +62,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 |---|---|---|
 | `issue_to_design` | 开启 | Issue 创建或添加 `tri-agent:start` 时，当前仍打开且有该标签，作者在 `allowed_authors`，且没有已合并方案或打开的设计、代码 PR。首次合格运行读取实时标签：仅 `tri-agent:start` 派发 `draft_design`；同时有 `tri-agent:lite` 且 `require_design_paths` 字面契约有效时派发 `implement_code` + `skip_design=true`；仅 `tri-agent:lite` 不启动；正文提示不生效。`trigger_label` 必须精确等于 `tri-agent:start`。 |
 | `design_merge_to_code` | 开启 | 本仓纳管 Design PR 合并到 `main`，合并者在 `allowed_mergers`，原 head 的 `ci` 和 `tri-agent-gate` 均绿，已存在方案，且没有打开的标准或轻量 Code PR。 |
-| `design_auto_merge` | 关闭 | 维护者在需求 Issue 授权；本仓纳管 Design PR 仅修改该 Issue 对应的普通 Markdown 方案文件，且同一 HEAD 的 CI 和当次两家真实批准均有效时，可自动 squash 并显式接力编码。 |
+| `design_auto_merge` | 关闭 | 须同时开启 `design_merge_to_code`，然后由维护者在需求 Issue 授权。纳管 Design PR 仅修改该 Issue 对应的普通 Markdown 方案文件，且同一 HEAD 的 CI 和当次两家真实批准均有效时，可自动 squash 并显式接力编码。 |
 | `code_merge_to_no_deploy_close` | 关闭 | 本仓纳管 Code PR 合并到 `main`，合并者在本节点白名单、原 HEAD 双绿、关联 Issue 仍打开，且满足免部署条件时关单。 |
 | `code_merge_to_deploy` | 关闭 | 自动部署独立开关。启用后才核对部署型 Code PR 并派发部署，和免部署关单共用下列路径分类。 |
 
@@ -76,11 +76,11 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 新节点保持关闭，分别通过免费私有隔离仓的真实 Actions 验收后再单独启用。启用免部署关单可以继续保持自动部署关闭，生产按现有手动入口发布。仅版本号变化还可归为免部署，因此生产 `/api/v1/ping` 显示上次部署的版本，直到下一次部署。
 
-已启用设计自动合并时，`allowed_approvers` 中的维护者在关联 Issue 留言 `/tri-agent auto-merge-design` 授权，留言 `/tri-agent hold-design` 撤回。CI 与门禁分别写入成功状态后显式请求复核；若授权发生在双绿之后，或需要重试已合并后的接力，可在 Actions 手动运行 `tri-agent-auto.yml`，填写设计 PR 编号和当前完整 HEAD SHA。合并检查与门禁共用 PR 串行组，核对当前轮次的两份真实批准。维护者例外放行继续手动合并。授权仅用于合并已有方案，启动设计仍有独立入口。
+已启用设计自动合并时，`allowed_approvers` 中的维护者在关联 Issue 留言 `/tri-agent auto-merge-design` 授权，留言 `/tri-agent hold-design` 暂停。授权按 Issue 持续有效，包括同一 Issue 后续的设计 PR，每个 PR 仍重新核对范围、当前 SHA 与有效双审。CI 与门禁分别写入成功状态后显式请求复核；开关关闭时仍可能看到一次短检查，它直接退出。若授权发生在双绿之后，或需要重试已合并后的接力，可在 Actions 手动运行 `tri-agent-auto.yml`，填写设计 PR 编号和当前完整 HEAD SHA。合并检查与门禁共用 PR 串行组，核对当前轮次的两份真实批准。维护者例外放行继续手动合并。授权仅用于合并已有方案，启动设计仍有独立入口。
 
-设计自动合并通过受信任的 Actions 令牌执行 squash，核对实际合并提交后显式派发开发。GitHub 明确拒绝派发时可重跑合并检查；请求结果不明时先查 Actions 是否已启动，确认后从手动入口恢复。两类重跑都会复用对同一来源 PR 的登记。自动化未接手的 PR 可沿用人工合并通道。
+设计自动合并通过受信任的 Actions 令牌执行 squash，提交标题用 `[Design] #议题号` 标明阶段，核对实际合并提交后显式派发开发。GitHub 尚未算出可合并性时，每次检查最多等待 3 次、每次 2 秒，超时仍未确认时保持 PR 打开，可手动重跑检查。GitHub 明确拒绝派发时可重跑合并检查；请求结果不明时先查 Actions 是否已启动，确认后从手动入口恢复。两类重跑都会复用对同一来源 PR 的登记。自动化未接手的 PR 可沿用人工合并通道。
 
-在仓库 Actions secrets 中配置 `TRI_AGENT_PUSHPLUS_TOKEN`，即可接收合并冲突、设计接力失败、修订用尽、订阅登录失效和额度不足通知。仅可信托管 Job 读取该凭据；配额和登录故障采用原 CLI 错误分类，区别提示恢复步骤。通知以 PR/HEAD 与故障类别去重，首次 Builder 尚无 PR 时用 Issue 及阶段去重。发送失败单独记录，原研发状态照常保留。
+在仓库 Actions secrets 中配置 `TRI_AGENT_PUSHPLUS_TOKEN`，即可接收合并冲突、设计接力失败、修订用尽、订阅登录失效和额度不足通知。仅可信托管 Job 读取该凭据。可通过 Actions 变量 `TRI_AGENT_PUSHPLUS_CHANNEL` 选择 `cmcc` 或 `wechat`，留空沿用 `cmcc`。配额和登录故障采用原 CLI 错误分类，区别提示恢复步骤。通知以 PR/HEAD 与故障类别去重，尚无 PR 或 HEAD 时按 Issue、设计/开发阶段和执行环节去重。未配置密钥时只记录 Actions 日志，不写通知登记评论。发送失败单独记录，原研发状态照常保留。
 
 **标签规范**（在 GitHub Settings → Labels 手工创建，代码不自动建删）：
 
@@ -130,8 +130,11 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 | `publish` / `publish-revision` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: read`、`actions: write` |
 | `archive` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: write`、`actions: write` |
 | `dispatch-review` | GitHub-hosted | `pull-requests: write`、`issues: write`、`actions: write` |
-| `tri-agent-gate / evaluate-gate` | GitHub-hosted | `contents: read`、`statuses: write`、`pull-requests: write`、`issues: read`、`actions: read` |
+| `tri-agent-gate / evaluate-gate` | GitHub-hosted | `contents: read`、`statuses: write`、`pull-requests: write`、`issues: read`、`actions: write` |
+| `ci / report-status` | GitHub-hosted | `pull-requests: read`、`statuses: write`、`actions: write` |
 | `tri-agent-auto / dispatch` | GitHub-hosted | `contents: read`、`pull-requests: write`、`statuses: read`、`issues: write`、`actions: write` |
+| `tri-agent-auto / merge-design` | GitHub-hosted | `contents: write`、`issues: read`、`pull-requests: write`、`statuses: read`、`actions: write` |
+| `tri-agent-dev / notify-stalled` | GitHub-hosted | `contents: read`、`issues: write`、`pull-requests: write` |
 
 可信发布 Job 只从 `main` 加载控制脚本，不执行 PR 代码、不 `npm install` 待审仓库。模型 Job 在 `review` / `revise` 阶段从 `main` 取提示词与校验脚本，避免被待审分支篡改。
 

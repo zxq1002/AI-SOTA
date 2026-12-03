@@ -676,7 +676,7 @@ export class GitHubApi {
       body: {
         sha,
         merge_method: 'squash',
-        commit_title: `Add design for issue #${issueNumber} (#${number})`,
+        commit_title: `[Design] #${issueNumber} Add proposal (#${number})`,
         commit_message: `Relates to #${issueNumber}`,
       },
     });

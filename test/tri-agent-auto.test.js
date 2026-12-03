@@ -695,6 +695,72 @@ test('设计合并在合并前再次核对 HEAD、重新 pending 的同一 SHA �
   }
 });
 
+test('设计自动合并保持开发接力开关依赖，任一关闭都不写入', async () => {
+  for (const setting of ['design_auto_merge', 'design_merge_to_code']) {
+    const f = designFixture();
+    f.config.automation[setting].enabled = false;
+    assert.match((await f.merge()).message, /设计自动合并/);
+    assert.equal(f.merges.length, 0);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.comments.has(prNumber), false);
+  }
+});
+
+test('两次合并性检查均有界等待，未知到可合并后按原 SHA 接力', async () => {
+  for (const when of ['initial', 'final']) {
+    const f = designFixture();
+    const unknown = () => {
+      f.pr = { ...f.pr, mergeable: null, mergeable_state: 'unknown' };
+    };
+    if (when === 'initial') unknown();
+    else f.onComment = unknown;
+
+    const waits = [];
+    const result = await f.merge({ waitForRetry: async (ms) => {
+      waits.push(ms);
+      if (waits.length === 2) f.pr = { ...f.pr, mergeable: true, mergeable_state: 'clean' };
+    } });
+    assert.deepEqual(waits, [2000, 2000]);
+    assert.equal(result.outcome, 'dispatched');
+    assert.deepEqual(f.merges, [{ pr: prNumber, sha: headSha, issue: number }]);
+  }
+});
+
+test('合并性超时保留 PR，等待中 HEAD、base 或门禁变化阻止合并', async () => {
+  for (const change of [
+    null,
+    (f) => { f.pr.head = { ...f.pr.head, sha: mergeSha }; },
+    (f) => { f.pr.base = { ...f.pr.base, sha: mergeSha }; },
+    (f) => { f.statuses[1].state = 'pending'; },
+  ]) {
+    const f = designFixture();
+    f.onComment = () => { f.pr = { ...f.pr, mergeable: null, mergeable_state: 'unknown' }; };
+    let waits = 0;
+    const result = await f.merge({ waitForRetry: async () => {
+      waits++;
+      if (change) {
+        f.pr = { ...f.pr, mergeable: true, mergeable_state: 'clean' };
+        change(f);
+      }
+    } });
+    assert.equal(result.outcome, 'skipped');
+    assert.match(result.message, change ? /已变化/ : /尚未算出/);
+    assert.equal(waits, change ? 1 : 3);
+    assert.deepEqual(f.merges, []);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('GitHub 未确认合并或合并提交缺失时告警并停止派发', async () => {
+  for (const response of [{ merged: false }, { merged: true }]) {
+    const f = designFixture();
+    f.api.squashPull = async () => response;
+    await assert.rejects(f.merge(), /GitHub 未确认设计 PR 已合并/);
+    assert.deepEqual(f.alerts, [['merge_failed', prNumber, headSha, number]]);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
 test('自动合并后的明确派发拒绝可重跑，未知响应和缺少可信登记不重复派发', async () => {
   for (const error of [new GitHubApiError(403, '模拟明确拒绝'), new Error('模拟响应中断')]) {
     const f = designFixture();
@@ -733,6 +799,40 @@ test('异常通知复用三次请求参数，送达未知后重跑去重并保�
   assert.match(events[0].message.content, /额度恢复/);
   assert.match(events[0].message.content, /actions\/runs\/123/);
   assert.equal(f.issue.state, 'open');
+});
+
+test('未开 PR 的通知按设计和开发分开去重，未配置渠道凭据只写日志', async (t) => {
+  const f = fixture();
+  const transport = [];
+  t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    transport.push(JSON.parse(body).channel);
+    return new Response('{"code":200,"data":"example"}');
+  });
+  const token = process.env.TRI_AGENT_PUSHPLUS_TOKEN;
+  const channel = process.env.TRI_AGENT_PUSHPLUS_CHANNEL;
+  t.after(() => {
+    if (token === undefined) delete process.env.TRI_AGENT_PUSHPLUS_TOKEN;
+    else process.env.TRI_AGENT_PUSHPLUS_TOKEN = token;
+    if (channel === undefined) delete process.env.TRI_AGENT_PUSHPLUS_CHANNEL;
+    else process.env.TRI_AGENT_PUSHPLUS_CHANNEL = channel;
+  });
+  const opts = { api: f.api, kind: 'quota_exhausted', issue: number, stage: 'build' };
+  delete process.env.TRI_AGENT_PUSHPLUS_TOKEN;
+  assert.equal(await notifyAutomation({ ...opts, phase: 'design' }), false);
+  assert.equal(f.comments.has(number), false);
+
+  process.env.TRI_AGENT_PUSHPLUS_TOKEN = 'test-value';
+  delete process.env.TRI_AGENT_PUSHPLUS_CHANNEL;
+  assert.equal(await notifyAutomation({ ...opts, phase: 'design' }), true);
+  assert.equal(await notifyAutomation({ ...opts, phase: 'design', runId: '234' }), false);
+  process.env.TRI_AGENT_PUSHPLUS_CHANNEL = 'wechat';
+  assert.equal(await notifyAutomation({ ...opts, phase: 'code' }), true);
+  assert.equal(await notifyAutomation({ ...opts, phase: 'code', runId: '345' }), false);
+  assert.deepEqual(transport, ['cmcc', 'wechat']);
+  assert.deepEqual(f.comments.get(number).map((row) => row.body.split('\n')[0]), [
+    '<!-- tri-agent-alert:quota_exhausted:design:build -->',
+    '<!-- tri-agent-alert:quota_exhausted:code:build -->',
+  ]);
 });
 
 test('生产部署检查完整线上差异，后续低风险 PR 无法夹带先前合并的高风险改动', (t) => {
@@ -865,7 +965,21 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
     assert.deepEqual(dev.jobs[job].permissions, { contents: 'read' });
     assert.doesNotMatch(JSON.stringify(dev.jobs[job]), /TRI_AGENT_PUSHPLUS_TOKEN/);
   }
-  assert.equal(dev.jobs['notify-stalled']['runs-on'], 'ubuntu-latest');
+  const notification = dev.jobs['notify-stalled'];
+  assert.equal(notification['runs-on'], 'ubuntu-latest');
+  assert.match(notification.steps.at(-1).run, /--phase "\$PHASE"/);
+  const manual = readFileSync(new URL('../docs/tri-agent-dev-workflow.md', import.meta.url), 'utf8');
+  for (const [label, job] of [
+    ['tri-agent-gate / evaluate-gate', gate.jobs['evaluate-gate']],
+    ['ci / report-status', ci.jobs['report-status']],
+    ['tri-agent-auto / merge-design', auto.jobs['merge-design']],
+    ['tri-agent-dev / notify-stalled', notification],
+  ]) {
+    const row = manual.split('\n').find((line) => line.startsWith(`| \`${label}\` |`));
+    assert.ok(row, label);
+    assert.deepEqual(Object.fromEntries([...row.matchAll(/`([a-z-]+): (read|write)`/g)]
+      .map(([, permission, level]) => [permission, level])), job.permissions);
+  }
   const input = dev.on.workflow_dispatch.inputs.skip_design;
   assert.equal(input.type, 'boolean');
   assert.equal(input.default, false);

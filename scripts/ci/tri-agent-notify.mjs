@@ -14,8 +14,10 @@ const messages = {
 };
 
 export async function notifyAutomation({
-  api, kind, pr, sha, issue, stage = '', runId = process.env.GITHUB_RUN_ID,
-  notifier = createPushNotifier({ pushplus: { token: process.env.TRI_AGENT_PUSHPLUS_TOKEN } }),
+  api, kind, pr, sha, issue, phase = '', stage = '', runId = process.env.GITHUB_RUN_ID,
+  notifier = createPushNotifier({ pushplus: {
+    token: process.env.TRI_AGENT_PUSHPLUS_TOKEN, channel: process.env.TRI_AGENT_PUSHPLUS_CHANNEL,
+  } }),
 }) {
   if (!Object.hasOwn(messages, kind)) return false;
   if (!notifier) {
@@ -25,8 +27,9 @@ export async function notifyAutomation({
   const id = Number(pr) || Number(issue);
   if (!Number.isSafeInteger(id) || id < 1) return false;
   const head = /^[0-9a-f]{40}$/.test(sha || '') ? sha : '';
-  const phase = ['build', 'review', 'revise'].includes(stage) ? stage : '';
-  const marker = `<!-- tri-agent-alert:${kind}:${head || phase || 'issue'} -->`;
+  const issueKey = [(['design', 'code'].includes(phase) ? phase : ''), (['build', 'review', 'revise'].includes(stage) ? stage : '')]
+    .filter(Boolean).join(':') || 'issue';
+  const marker = `<!-- tri-agent-alert:${kind}:${head || issueKey} -->`;
   const [title, advice] = messages[kind];
   const repo = `https://github.com/${api.repo}`;
   const link = `${repo}/${pr ? 'pull' : 'issues'}/${id}`;
@@ -51,6 +54,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const opts = parseArgs();
   await notifyAutomation({
     api: new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN }),
-    kind: opts.kind, pr: opts.pr, sha: opts.sha, issue: opts.issue, stage: opts.stage,
+    kind: opts.kind, pr: opts.pr, sha: opts.sha, issue: opts.issue, phase: opts.phase, stage: opts.stage,
   });
 }

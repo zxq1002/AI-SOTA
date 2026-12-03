@@ -3849,6 +3849,7 @@ test('门禁：Design PR 维护者收敛放行校验（仅限 Design、严格时
   assert.deepEqual(gateYml.permissions, {});
   const gateJob = gateYml.jobs['evaluate-gate'];
   assert.equal(gateJob.permissions.issues, 'read');
+  assert.equal(gateJob.permissions.actions, 'write');
   assert.equal(gateJob.concurrency['cancel-in-progress'], false);
   assert.match(gateJob.concurrency.group, /github\.event\.issue\.number/);
   assert.match(gateJob.if, /github\.event\.issue\.state == 'open'/);

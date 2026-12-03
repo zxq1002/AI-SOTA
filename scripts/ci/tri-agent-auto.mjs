@@ -1,6 +1,7 @@
 // 三工具阶段自动接力。事件仅确定候选对象，写操作前再以 GitHub 当前记录核对。
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 import { evaluateGate } from './check-tri-agent-gate.mjs';
@@ -188,12 +189,47 @@ async function designAuthorization(api, issueNumber, rule) {
   return latest?.body.trim() === APPROVE_MERGE;
 }
 
+// GitHub 计算合并性是异步的。只等待同一个仍可操作的 PR，不追随新 HEAD、base 或纳管元数据。
+function sameOpenDesign(current, original) {
+  return current?.number === original.number && current.state === 'open' && current.draft === false && !current.merged
+    && current.body === original.body && current.changed_files === original.changedFiles
+    && current.base?.ref === BASE && current.base?.sha === original.baseSha
+    && current.base?.repo?.full_name === original.repo
+    && current.head?.sha === original.headSha && current.head?.ref === original.headRef
+    && current.head?.repo?.full_name === original.repo;
+}
+
+function mergeabilityUnknown(pr) {
+  return pr.mergeable === null || pr.mergeable_state === 'unknown';
+}
+
+async function readDesignMergeability(api, original, current, waitForRetry) {
+  for (let attempt = 0; attempt < 3 && sameOpenDesign(current, original) && mergeabilityUnknown(current); attempt++) {
+    await waitForRetry(2000);
+    current = await api.getPull(original.number);
+  }
+  return current;
+}
+
+async function designMergeBlock(pr, alert, issueNumber) {
+  if (mergeabilityUnknown(pr)) return skipped('GitHub 尚未算出可合并性，等待后可重跑合并检查');
+  if (pr.mergeable === false || pr.mergeable_state === 'dirty') {
+    await alert('merge_conflict', pr.number, pr.head.sha, issueNumber);
+    return skipped('设计 PR 有冲突，等待人工解决');
+  }
+  if (pr.mergeable !== true || !['clean', 'unstable'].includes(pr.mergeable_state)) {
+    return skipped('GitHub 尚未确认可合并，或有其他合并限制');
+  }
+  return null;
+}
+
 export async function mergeApprovedDesign({
-  api, config, prNumber, sha, paused = false, alert = async () => {},
+  api, config, prNumber, sha, paused = false, alert = async () => {}, waitForRetry = wait,
 }) {
   const merge = config.automation?.[DESIGN_MERGE_STEP];
   const handoff = config.automation?.[DESIGN_STEP];
-  if (paused || merge?.enabled !== true || handoff?.enabled !== true) return skipped('设计自动合并或开发接力未启用');
+  if (paused || merge?.enabled !== true) return skipped('设计自动合并未启用或自动接力已暂停');
+  if (handoff?.enabled !== true) return skipped('设计自动合并要求同时启用 design_merge_to_code 开发接力');
   if (!positiveNumber(prNumber) || !SHA.test(sha || '')) return skipped('缺少有效 PR 编号或 HEAD');
   const pr = await api.getPull(prNumber);
   const meta = classifyManagement(pr);
@@ -228,30 +264,30 @@ export async function mergeApprovedDesign({
   const gate = await evaluateGate({ api, prNumber, expectedSha: sha, config });
   if (gate.state !== 'success' || !gate.managed || gate.overridden || gate.approved?.length !== 2
       || gate.review_epoch !== meta.review_epoch) return skipped('当前有效轮次没有两份真实批准');
-  if (pr.mergeable === false || pr.mergeable_state === 'dirty') {
-    await alert('merge_conflict', prNumber, sha, issueNumber);
-    return skipped('设计 PR 有冲突，等待人工解决');
-  }
-  if (pr.mergeable !== true || !['clean', 'unstable'].includes(pr.mergeable_state)) {
-    return skipped('GitHub 尚未确认可合并，或有其他合并限制');
-  }
+  const original = {
+    number: prNumber, repo: api.repo, body: pr.body, changedFiles: pr.changed_files,
+    baseSha: pr.base.sha, headSha: sha, headRef: pr.head.ref,
+  };
+  const ready = await readDesignMergeability(api, original, pr, waitForRetry);
+  if (!sameOpenDesign(ready, original)) return skipped('等待合并性期间 PR 已变化，跳过合并');
+  const initialBlock = await designMergeBlock(ready, alert, issueNumber);
+  if (initialBlock) return initialBlock;
   await commentOnce(api, prNumber, marker, `已核对设计自动合并资格：HEAD ${sha}，关联议题 #${issueNumber}。`);
-  const current = await api.getPull(prNumber);
-  if (current.head?.sha !== sha || current.state !== 'open' || current.draft !== false || current.merged
-      || current.body !== pr.body || current.base?.ref !== BASE || current.base?.sha !== pr.base.sha
-      || current.head?.ref !== pr.head.ref || current.changed_files !== pr.changed_files
-      || current.mergeable !== true || !['clean', 'unstable'].includes(current.mergeable_state)
+  const current = await readDesignMergeability(api, original, await api.getPull(prNumber), waitForRetry);
+  if (!sameOpenDesign(current, original)
       || !await designAuthorization(api, issueNumber, merge) || !await hasGreenChecks(api, sha)) {
     return skipped('设计 PR、授权或检查状态已变化，跳过合并');
   }
+  const finalBlock = await designMergeBlock(current, alert, issueNumber);
+  if (finalBlock) return finalBlock;
   let merged;
   try {
     merged = await api.squashPull(prNumber, sha, issueNumber);
+    if (merged?.merged !== true || !SHA.test(merged.sha || '')) throw new Error('GitHub 未确认设计 PR 已合并');
   } catch (error) {
     await alert('merge_failed', prNumber, sha, issueNumber);
     throw error;
   }
-  if (!merged?.merged || !SHA.test(merged.sha || '')) throw new Error('GitHub 未确认设计 PR 已合并');
   const confirmed = await api.getPull(prNumber);
   if (confirmed.merged !== true || confirmed.merge_commit_sha !== merged.sha || confirmed.head?.sha !== sha
       || !isActionsBot(confirmed.merged_by) || !await api.hasNormalFile(plan, merged.sha)) {

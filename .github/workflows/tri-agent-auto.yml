@@ -54,6 +54,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TRI_AGENT_AUTO_PAUSED: ${{ vars.TRI_AGENT_AUTO_PAUSED }}
           TRI_AGENT_PUSHPLUS_TOKEN: ${{ secrets.TRI_AGENT_PUSHPLUS_TOKEN }}
+          TRI_AGENT_PUSHPLUS_CHANNEL: ${{ vars.TRI_AGENT_PUSHPLUS_CHANNEL }}
         run: node scripts/ci/tri-agent-auto.mjs
 
 
@@ -85,4 +86,5 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TRI_AGENT_AUTO_PAUSED: ${{ vars.TRI_AGENT_AUTO_PAUSED }}
           TRI_AGENT_PUSHPLUS_TOKEN: ${{ secrets.TRI_AGENT_PUSHPLUS_TOKEN }}
+          TRI_AGENT_PUSHPLUS_CHANNEL: ${{ vars.TRI_AGENT_PUSHPLUS_CHANNEL }}
         run: node scripts/ci/tri-agent-auto.mjs merge-design

@@ -830,7 +830,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TRI_AGENT_PUSHPLUS_TOKEN: ${{ secrets.TRI_AGENT_PUSHPLUS_TOKEN }}
+          TRI_AGENT_PUSHPLUS_CHANNEL: ${{ vars.TRI_AGENT_PUSHPLUS_CHANNEL }}
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          PHASE: ${{ needs.prepare.outputs.phase }}
           PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
           SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
           ESCALATED: ${{ needs.archive.outputs.escalated }}
@@ -843,7 +845,7 @@ jobs:
         run: |
           set -euo pipefail
           notify() {
-            node scripts/ci/tri-agent-notify.mjs --kind "$1" --stage "$2" --issue "$ISSUE" --pr "$PR" --sha "$SHA"
+            node scripts/ci/tri-agent-notify.mjs --kind "$1" --phase "$PHASE" --stage "$2" --issue "$ISSUE" --pr "$PR" --sha "$SHA"
           }
           if [ "$ESCALATED" = "true" ]; then notify revisions_exhausted revise; fi
           if [ "$BUILD_LOGIN" = "true" ]; then notify login_required build; fi
