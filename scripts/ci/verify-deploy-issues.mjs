@@ -212,8 +212,9 @@ export async function resolveLinkedIssue({ api, repo, issueNumber, deployedSha, 
   return evaluateIssue({ ...input, exempt });
 }
 
-// 评论之后最后读取 Issue，避免在查询或评论期间新增的标签被旧状态覆盖。
-export async function closeVerifiedIssue({ api, repo, issueNumber, result, automatic }) {
+// 评论之后重新收集关联 PR，随后最后读取 Issue 状态和标签。
+export async function closeVerifiedIssue({ api, repo, issueNumber, resolve, automatic }) {
+  const result = await resolve();
   if (!result.close) return result;
   const path = `/repos/${repo}/issues/${issueNumber}`;
   const issue = await api(path);
@@ -245,7 +246,7 @@ function issueComment({ issueNumber, deployedSha, version, runUrl, health, resul
   if (runUrl) lines.push(`- 运行记录：${runUrl}`);
   lines.push('');
   if (result?.close) {
-    lines.push(`关联 Code PR #${result.pr.number} 的合并提交 \`${result.pr.merge_commit_sha}\` 已包含在本次部署中。关单前将复核 Issue 状态和部署覆盖标签。`);
+    lines.push(`关联 Code PR #${result.pr.number} 的合并提交 \`${result.pr.merge_commit_sha}\` 已包含在本次部署中。关单前将复核关联 PR、Issue 状态和部署覆盖标签。`);
   } else {
     lines.push(`**保持打开**：${result?.reason || '生产健康待人工核验'}`);
   }
@@ -306,13 +307,15 @@ async function main() {
   }
 
   for (const issueNumber of issueNumbers) {
-    let result;
-    try {
-      result = await resolveLinkedIssue({ api, repo, issueNumber, deployedSha, config,
-        getPullFiles: (number) => github.getPullFiles(number) });
-    } catch (error) {
-      result = { close: false, reason: `读取关联 PR 失败：${error.message}` };
-    }
+    const resolve = async () => {
+      try {
+        return await resolveLinkedIssue({ api, repo, issueNumber, deployedSha, config,
+          getPullFiles: (number) => github.getPullFiles(number) });
+      } catch (error) {
+        return { close: false, reason: `读取关联 PR 失败：${error.message}` };
+      }
+    };
+    const result = await resolve();
     const body = issueComment({ issueNumber, deployedSha, version, runUrl, health, result });
     if (dryRun) {
       console.log(`[dry-run] #${issueNumber} close=${result.close}：\n${body}`);
@@ -321,7 +324,7 @@ async function main() {
     try {
       await api(`/repos/${repo}/issues/${issueNumber}/comments`, { method: 'POST', body: { body } });
       if (result.close) {
-        const final = await closeVerifiedIssue({ api, repo, issueNumber, result, automatic });
+        const final = await closeVerifiedIssue({ api, repo, issueNumber, resolve, automatic });
         if (final.close) console.log(`✅ 已关闭 Issue #${issueNumber}`);
         else {
           await api(`/repos/${repo}/issues/${issueNumber}/comments`, {

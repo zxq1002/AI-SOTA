@@ -70,7 +70,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 | `no-deploy` | 全部改动属于 `no_deploy_paths`，或仅变更受支持包清单的自身版本字段。首次扫描无其他打开的关联 PR、无尚未确认部署的已合并关联 Code PR 时，先记一次核验评论；评论后复查同一范围并最后重新读取 Issue 状态和覆盖标签。失败重投复用核验评论并重新核验。 |
 | `deploy` | 包含其他运行时或未知路径，或者包清单内容无法核验。派发正常部署，健康与提交包含性核验通过后关单。 |
 
-改名需分别核对新旧路径，文件和 PR 都按 `manual` > `deploy` > `no-deploy` 取最高优先级。`no_deploy_paths` 仅接受精确文件和 `目录/**`，规则须落在明确的非运行时白名单内，其匹配优先于 `require_design_paths`。生产维护护栏 `scripts/ci/check-deploy-maintenance.mjs` 优先归为人工部署。生产使用的 `scripts/check-claude-hook.py` 和 `scripts/check-public-url.mjs` 仍需部署。版本特判只比较 `package.json` 和 `package-lock.json` 的项目自身版本字段，依赖或 scripts 变化仍需部署。分类配置异常或文件清单不完整时停止接力。关联检查接受纳管标记、流水线分支以及正文 `Relates to #N` 或 `Relates to: #N`。打开 PR 限同仓分支，已合并 PR 按目标仓库和主干核对，包含来自 fork 的改动。
+改名需分别核对新旧路径，文件和 PR 都按 `manual` > `deploy` > `no-deploy` 取最高优先级。`no_deploy_paths` 仅接受精确文件和 `目录/**`，规则须落在明确的非运行时白名单内，其匹配优先于 `require_design_paths`。生产维护护栏 `scripts/ci/check-deploy-maintenance.mjs` 优先归为人工部署。生产使用的 `scripts/check-claude-hook.py` 和 `scripts/check-public-url.mjs` 仍需部署。版本特判以 PR 文件差异使用的两侧共同祖先与 PR head 比较，只有 `package.json` 或 `package-lock.json` 的项目自身版本字段变化才可免部署。依赖、启动脚本变化或无法确认共同祖先时需要部署。分类配置异常或文件清单不完整时停止接力。关联检查接受纳管标记、流水线分支以及正文 `Relates to #N` 或 `Relates to: #N`。打开 PR 限同仓分支，已合并 PR 按目标仓库和主干核对，包含来自 fork 的改动。
 
 先合入实现并保持节点关闭，按三态在隔离仓库验收后，再通过独立配置 PR 启用。关闭时该节点既不派发部署，也不自动关单，手动入口沿用现有流程。仅版本号变化可以免部署，因此生产 `/api/v1/ping` 仍显示上次部署的版本，直到下一次部署。
 
@@ -242,7 +242,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
   2. `DISCUSS_ENABLED=true` 时通过 SSH 确认 `systemctl is-active ai-sota-discuss` 为 `active`；
   3. 任一健康项未确认 → 所有关联 Issue 保持打开并回写原因；
   4. 健康全部确认后，逐个 Issue 完整读取时间线及所有已关闭 PR 列表页并去重。按目标仓库与 `main` 收集已合并关联 Code PR，包含从 fork 合入的改动。至少一个合并提交须包含在本次部署 SHA 中，其余未包含的 PR 只有能用同一分类器证明免部署时才豁免；
-  5. 关单前最后复读 Issue 状态和覆盖标签。自动部署遇到 `tri-agent:require-deploy` 保持打开；手动部署带标签时须包含全部关联 Code PR。标签或候选无法确认时保持打开。
+  5. 发出核验评论后重新收集并核对全部关联 Code PR，再最后复读 Issue 状态和覆盖标签。自动部署遇到 `tri-agent:require-deploy` 保持打开；手动部署带标签时须包含全部关联 Code PR。标签或候选无法确认时保持打开。
 
 `deploy.sh` 退出 0 不再被视为关单依据；外部健康未确认时 Job 不会关闭任何 Issue。
 

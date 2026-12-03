@@ -82,6 +82,18 @@ export async function isVersionOnlyChange(api, path, baseSha, headSha) {
   }
 }
 
+async function resolveMergeBase(api, baseSha, headSha) {
+  if (typeof baseSha !== 'string' || typeof headSha !== 'string'
+      || !SHA.test(baseSha) || !SHA.test(headSha) || baseSha === headSha) return null;
+  try {
+    const comparison = await api.request('GET', `/repos/${api.repo}/compare/${baseSha}...${headSha}?per_page=1`);
+    const sha = comparison?.merge_base_commit?.sha;
+    return typeof sha === 'string' && SHA.test(sha) && sha !== headSha ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
 export function classifyFile(file, rules) {
   const current = classifyPath(file.filename, rules);
   return file.previous_filename ? higherPriority(current, classifyPath(file.previous_filename, rules)) : current;
@@ -106,8 +118,12 @@ export async function classifyPull(api, pr, files, rules) {
     }
   }
   if (classification !== 'no-deploy') return classification;
+  if (!versionFiles.length) return classification;
+  // PR 文件清单是三点差异。主干分叉后不能用主干当前文件代替共同祖先的文件。
+  const mergeBase = await resolveMergeBase(api, pr.base?.sha, pr.head?.sha);
+  if (!mergeBase) return 'deploy';
   for (const path of versionFiles) {
-    if (!await isVersionOnlyChange(api, path, pr.base?.sha, pr.head?.sha)) return 'deploy';
+    if (!await isVersionOnlyChange(api, path, mergeBase, pr.head.sha)) return 'deploy';
   }
   return classification;
 }

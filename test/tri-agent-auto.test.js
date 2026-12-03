@@ -65,6 +65,8 @@ function fixture() {
     comments,
     closed: [],
     contents: new Map(),
+    compareRequests: [],
+    mergeBase: baseSha,
     issue: { number, state: 'open', user: { login: 'zxq1002' }, labels: [label] },
     pr: pull('code'),
     open: [],
@@ -106,6 +108,11 @@ function fixture() {
           scenario.onHistoryScan?.();
         }
         return [...scenario.open.map((pr) => ({ ...pr, state: 'open' })), ...scenario.history].slice((page - 1) * 100, page * 100);
+      }
+      if (url.pathname.startsWith(`/repos/${repo}/compare/`)) {
+        scenario.compareRequests.push(url.pathname);
+        if (scenario.compareFailed) throw new Error('模拟无法查询共同祖先');
+        return { merge_base_commit: { sha: scenario.mergeBase } };
       }
       if (url.pathname.startsWith(`/repos/${repo}/contents/`)) {
         assert.equal(options.accept, 'application/vnd.github.raw+json');
@@ -437,6 +444,26 @@ test('仅两个包清单的自身版本变化免部署，依赖、脚本、改�
     f.contents.set(`${headSha}:${path}`, after);
     assert.equal((await f.run(close)).outcome, outcome, `${path} ${status} ${JSON.stringify(after)}`);
     assert.equal(f.closed.length, Number(outcome === 'closed'));
+  }
+});
+
+test('包清单以 PR 共同祖先为基准，分叉后两侧独立升级同一依赖仍须部署', async () => {
+  const commonSha = 'd'.repeat(40);
+  const original = { version: '1.49.1', dependencies: { fastify: '^5' } };
+  const upgraded = { version: '1.49.2', dependencies: { fastify: '^6' } };
+  for (const [mergeBase, failure] of [[commonSha, false], [undefined, false], [headSha, false], [commonSha, true]]) {
+    const f = fixture();
+    f.enable('code_merge_to_deploy');
+    f.files = [{ filename: 'docs/x.md' }, { filename: 'package.json', status: 'modified' }];
+    f.pr.changed_files = f.files.length;
+    f.mergeBase = mergeBase;
+    f.compareFailed = failure;
+    f.contents.set(`${commonSha}:package.json`, original);
+    f.contents.set(`${baseSha}:package.json`, upgraded);
+    f.contents.set(`${headSha}:package.json`, { ...upgraded, version: '1.49.3' });
+    assert.equal((await f.run(close)).outcome, 'dispatched');
+    assert.deepEqual(f.compareRequests, [`/repos/${repo}/compare/${baseSha}...${headSha}`]);
+    assert.deepEqual(f.closed, []);
   }
 });
 

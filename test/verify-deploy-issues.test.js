@@ -236,6 +236,44 @@ test('唯一关联 PR 未包含时不允许以免部署豁免关单', async () =
   assert.match(result.reason, /均不在本次部署提交内/);
 });
 
+test('部署评论写入期间新合并的运行时关联 PR 阻止自动或手动关单', async () => {
+  for (const automatic of [true, false]) {
+    const included = listedPr(125, { body: 'Relates to #123' });
+    const late = pr(127, { body: 'Relates to: #123', changed_files: 1, merge_commit_sha: 'c'.repeat(40) });
+    const writes = [];
+    let commentPosted = false;
+    let scans = 0;
+    const api = async (path, { method = 'GET' } = {}) => {
+      if (method === 'POST') {
+        writes.push(method);
+        commentPosted = true;
+        return;
+      }
+      if (method === 'PATCH') {
+        writes.push(method);
+        return;
+      }
+      if (path.includes('/timeline?')) return [];
+      if (path.includes('/pulls?state=closed')) {
+        scans++;
+        return commentPosted ? [included, listedPr(127, late)] : [included];
+      }
+      if (path.endsWith('/pulls/127')) return late;
+      if (path.endsWith('/issues/123')) return { number: 123, state: 'open', labels: [] };
+      assert.fail(path);
+    };
+    const resolve = () => resolveLinkedIssue({ ...discovery, api });
+    const initial = await resolve();
+    assert.equal(initial.close, true);
+    await api('/repos/o/r/issues/123/comments', { method: 'POST' });
+    const result = await closeVerifiedIssue({ ...discovery, api, automatic, resolve });
+    assert.equal(result.close, false);
+    assert.match(result.reason, /#127/);
+    assert.equal(scans, 2);
+    assert.deepEqual(writes, ['POST']);
+  }
+});
+
 test('部署关单按模式与最后读取的标签决定是否写入关闭', async () => {
   for (const [automatic, tagged, exempt, expected] of [
     [true, true, [], false], [true, true, [127], false], [true, false, [127], true],
@@ -246,17 +284,17 @@ test('部署关单按模式与最后读取的标签决定是否写入关闭', as
       calls.push(options?.method ?? 'GET');
       return { number: 123, state: 'open', labels: tagged ? [{ name: 'tri-agent:require-deploy' }] : [] };
     };
-    const result = await closeVerifiedIssue({ ...discovery, api, automatic, result: { close: true, exempt } });
+    const result = await closeVerifiedIssue({ ...discovery, api, automatic, resolve: async () => ({ close: true, exempt }) });
     assert.equal(result.close, expected);
     assert.deepEqual(calls, expected ? ['GET', 'PATCH'] : ['GET']);
   }
   for (const automatic of [true, false]) {
     const result = { close: true, exempt: [127] };
-    await assert.rejects(() => closeVerifiedIssue({ ...discovery, automatic, result, api: async (_path, options) => {
+    await assert.rejects(() => closeVerifiedIssue({ ...discovery, automatic, resolve: async () => result, api: async (_path, options) => {
       assert.equal(options, undefined);
       return { number: 123, state: 'open', labels: [null] };
     } }), /标签列表无效/);
-    await assert.rejects(() => closeVerifiedIssue({ ...discovery, automatic, result, api: async (_path, options) => {
+    await assert.rejects(() => closeVerifiedIssue({ ...discovery, automatic, resolve: async () => result, api: async (_path, options) => {
       assert.equal(options, undefined);
       throw new Error('标签读取失败');
     } }), /标签读取失败/);
