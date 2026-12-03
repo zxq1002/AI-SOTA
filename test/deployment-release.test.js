@@ -31,10 +31,31 @@ function fixture(t, { queued = false } = {}) {
   return { db, topics, dir };
 }
 
-function run(dir, action, run, generation) {
-  return spawnSync(process.execPath, ['--input-type=module', '-', action, run.owner, run.sha, String(generation ?? 0)],
+function run(dir, action, run, generation, previousRevision = '') {
+  return spawnSync(process.execPath, ['--input-type=module', '-', action, run.owner, run.sha, String(generation ?? 0), previousRevision],
     { input: source, env: { ...process.env, DATA_DIR: dir }, encoding: 'utf8' });
 }
+
+test('上一版基线只来自与切换前镜像一致的成功回执，并绑定本次运行', (t) => {
+  const { db, dir } = fixture(t);
+  const current = { ...second, sha: 'b'.repeat(40) };
+  const third = { owner: 'gha-102-1', sha: 'c'.repeat(40) };
+  assert.equal(run(dir, 'accepted-baseline', first).status, 1);
+  let generation = Number(run(dir, 'acquire', first, 0, 'd'.repeat(40)).stdout);
+  assert.equal(run(dir, 'release', first, generation).status, 0);
+  assert.equal(run(dir, 'accepted-baseline', first).stdout.trim(), '');
+  generation = Number(run(dir, 'acquire', current, 0, first.sha).stdout);
+  assert.equal(run(dir, 'release', current, generation).status, 0);
+  assert.equal(run(dir, 'accepted-baseline', current).stdout.trim(), first.sha);
+  assert.equal(run(dir, 'accepted-baseline', first).status, 1);
+
+  // 人工换过镜像或回滚后 SHA 与回执不一致，拒绝把更早记录解释为本次基线。
+  generation = Number(run(dir, 'acquire', third, 0, first.sha).stdout);
+  assert.equal(run(dir, 'release', third, generation).status, 0);
+  assert.equal(run(dir, 'accepted-baseline', third).stdout.trim(), '');
+  db.setMeta('deployment_release_receipt', '{');
+  assert.equal(run(dir, 'acquire', first, 0, third.sha).status, 0);
+});
 
 test('先领取则原子维护拒绝，且不改维护代次、归属或议题状态', (t) => {
   const { db, dir, topics } = fixture(t, { queued: true });

@@ -187,17 +187,26 @@ export async function classifyPull(api, pr, files, rules) {
   return classification;
 }
 
-export function referencesIssue(body, issueNumber) {
-  return new RegExp(`\\bRelates to:?\\s+#${issueNumber}(?!\\d)`, 'i').test(String(body || ''));
+function bodyIssueNumbers(body) {
+  return Array.from(String(body || '').matchAll(/\bRelates to:?\s+#([1-9]\d*)/gi), ([, number]) => Number(number))
+    .filter(Number.isSafeInteger);
 }
 
-export function isRelatedIssuePr(pr, issueNumber, repo, { requireSameHeadRepo = false } = {}) {
+export function referencesIssue(body, issueNumber) {
+  return bodyIssueNumbers(body).includes(issueNumber);
+}
+
+export function relatedIssueNumbers(pr, repo, { requireSameHeadRepo = false } = {}) {
   if (pr?.base?.ref !== 'main' || (repo && pr.base?.repo?.full_name !== repo)
-      || (requireSameHeadRepo && pr.head?.repo?.full_name !== repo)) return false;
+      || (requireSameHeadRepo && pr.head?.repo?.full_name !== repo)) return [];
   const management = classifyManagement(pr);
-  return (!management.error && management.marker?.issue_number === issueNumber)
-    || parsePipelineBranch(pr.head?.ref)?.issue_number === issueNumber
-    || referencesIssue(stripManagedMarker(pr.body), issueNumber);
+  const numbers = [!management.error && management.marker?.issue_number, management.branch_rule?.issue_number,
+    ...bodyIssueNumbers(stripManagedMarker(pr.body))];
+  return [...new Set(numbers.filter((number) => Number.isSafeInteger(number) && number > 0))];
+}
+
+export function isRelatedIssuePr(pr, issueNumber, repo, options) {
+  return relatedIssueNumbers(pr, repo, options).includes(issueNumber);
 }
 
 export function isDesignDeliveryPr(pr) {

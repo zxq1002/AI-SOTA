@@ -38,9 +38,13 @@ on:
         type: string
         default: ''
       issue_numbers:
-        description: 上线后需要核验并尝试关闭的关联 Issue 编号（逗号分隔；留空则跳过关单）
+        description: 手工指定要核验的 Issue 编号（逗号分隔；留空按两次成功部署之间的差异识别）
         type: string
         default: ''
+      skip_issue_close:
+        description: 本次只发布，跳过关单核验
+        type: boolean
+        default: false
       site_url:
         description: 独立健康核验使用的生产站点地址（留空从 DEPLOY_ENV 的 CHECK_URL / PUBLIC_URL / DOMAIN 推导）
         type: string
@@ -57,6 +61,7 @@ jobs:
   deploy:
     outputs:
       accepted_sha: ${{ steps.release.outputs.accepted_sha }}
+      previous_accepted_sha: ${{ steps.release.outputs.previous_accepted_sha }}
       stage: ${{ steps.release.outputs.stage }}
     runs-on: ubuntu-24.04-arm
     # 讨论组 CLI 的安装与升级需要额外时间
@@ -166,7 +171,7 @@ jobs:
   # 独立核对验收记录与实际线上提交后，按完整 Git 历史关单。
   verify-issues:
     needs: deploy
-    if: needs.deploy.result == 'success' && needs.deploy.outputs.accepted_sha == github.sha && inputs.issue_numbers != ''
+    if: needs.deploy.result == 'success' && needs.deploy.outputs.accepted_sha == github.sha && !inputs.skip_issue_close
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -202,8 +207,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           DEPLOY_ENV: ${{ secrets.DEPLOY_ENV }}
           ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
+          SKIP_ISSUE_CLOSE: ${{ inputs.skip_issue_close }}
           SITE_URL: ${{ inputs.site_url }}
           DEPLOYED_SHA: ${{ needs.deploy.outputs.accepted_sha }}
+          PREVIOUS_ACCEPTED_SHA: ${{ needs.deploy.outputs.previous_accepted_sha }}
           RELEASE_OWNER: gha-${{ github.run_id }}-${{ github.run_attempt }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |

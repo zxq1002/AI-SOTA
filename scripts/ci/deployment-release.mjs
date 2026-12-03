@@ -10,9 +10,10 @@ const gateKey = 'discussion_maintenance_gate';
 const generationKey = 'discussion_maintenance_generation';
 const receiptKey = 'deployment_release_receipt';
 const shaPattern = /^[0-9a-f]{40}$/;
+const ownerPattern = /^gha-[1-9][0-9]*-[1-9][0-9]*$/;
 
-export function deploymentRelease(db, action, { owner, sha, generation, since, workerVersion, pinned }) {
-  if (!/^gha-[1-9][0-9]*-[1-9][0-9]*$/.test(owner || '') || !shaPattern.test(sha || '')) {
+export function deploymentRelease(db, action, { owner, sha, generation, since, workerVersion, pinned, previousRevision }) {
+  if (!ownerPattern.test(owner || '') || !shaPattern.test(sha || '')) {
     throw new Error('部署归属或提交格式无效');
   }
   const meta = db.prepare('SELECT value FROM meta WHERE key = ?');
@@ -44,6 +45,13 @@ export function deploymentRelease(db, action, { owner, sha, generation, since, w
       throw new Error('维护归属或代次已变化，保留当前维护状态');
     }
   }
+  function previousAcceptedSha(gate) {
+    let receipt;
+    try { receipt = JSON.parse(get(receiptKey)); } catch { return ''; }
+    return shaPattern.test(previousRevision || '') && receipt?.sha === previousRevision
+      && ownerPattern.test(receipt.owner || '') && Number.isSafeInteger(receipt.generation)
+      && receipt.generation > 1 && receipt.generation <= gate.maintenanceGeneration ? previousRevision : '';
+  }
   function checkWorker(after, states) {
     const status = JSON.parse(get('worker_status'));
     const at = Date.parse(status?.at);
@@ -68,7 +76,7 @@ export function deploymentRelease(db, action, { owner, sha, generation, since, w
     return next;
   }
 
-  if (!['acquire', 'check', 'release', 'accepted', 'worker', 'worker-live'].includes(action)) throw new Error('未知部署维护操作');
+  if (!['acquire', 'check', 'release', 'accepted', 'accepted-baseline', 'worker', 'worker-live'].includes(action)) throw new Error('未知部署维护操作');
   const writing = action === 'acquire' || action === 'release';
   // 与议题领取使用同一 SQLite 写事务，读取与设置之间没有其他写入窗口。
   db.exec(writing ? 'BEGIN IMMEDIATE' : 'BEGIN');
@@ -78,19 +86,23 @@ export function deploymentRelease(db, action, { owner, sha, generation, since, w
     if (action === 'acquire') {
       if (gate.mode !== 'normal') throw new Error('已有维护或封闭验收，请由当前所有者处理');
       idle();
-      result = update(gate, 'maintenance', { owner, sha });
-    } else if (action === 'accepted' || action === 'worker-live') {
+      const baseline = previousAcceptedSha(gate);
+      result = update(gate, 'maintenance', { owner, sha, ...(baseline && { previousAcceptedSha: baseline }) });
+    } else if (action === 'accepted' || action === 'accepted-baseline' || action === 'worker-live') {
       const receipt = JSON.parse(get(receiptKey));
       if (receipt?.owner !== owner || receipt.sha !== sha || receipt.generation !== gate.maintenanceGeneration
           || gate.mode !== 'normal') throw new Error('本次部署的验收记录已失效或缺失');
       if (action === 'worker-live') checkWorker(0, ['idle', 'running', 'waiting', 'checking']);
-      result = sha;
+      result = action === 'accepted-baseline'
+        ? (shaPattern.test(receipt.previousAcceptedSha || '') ? receipt.previousAcceptedSha : '') : sha;
     } else {
       owns(gate);
       idle();
       if (action === 'release') {
         const next = update(gate, 'normal', null);
-        write.run(receiptKey, JSON.stringify({ owner, sha, generation: next }));
+        const baseline = gate.deployment.previousAcceptedSha;
+        write.run(receiptKey, JSON.stringify({ owner, sha, generation: next,
+          ...(shaPattern.test(baseline || '') && { previousAcceptedSha: baseline }) }));
         result = sha;
       } else if (action === 'worker') {
         checkWorker(since, ['idle']);
@@ -113,7 +125,8 @@ if (process.argv[1] === '-' || (process.argv[1] && import.meta.url === pathToFil
   try {
     db = new DatabaseSync(join(data, 'site.db'), { readOnly: !['acquire', 'release', 'backup'].includes(action) });
     db.exec('PRAGMA busy_timeout=3000');
-    const params = { owner, sha, generation: Number(rawGeneration), since: Number(rawSince), workerVersion, pinned };
+    const params = { owner, sha, generation: Number(rawGeneration), since: Number(rawSince), workerVersion, pinned,
+      previousRevision: action === 'acquire' ? rawSince : undefined };
     const result = deploymentRelease(db, backup ? 'check' : action, params);
     if (backup) {
       process.umask(0o077);

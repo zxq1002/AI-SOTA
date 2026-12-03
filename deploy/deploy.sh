@@ -718,7 +718,10 @@ cmd_deploy() {
         || die "无法确定真实线上版本至发布目标的差异"
       [ -n "$review_diff" ] || release_review_required=false
     fi
-    begin_owned_release
+    local previous_accepted_candidate=""
+    if [[ "$previous_revision" =~ ^[0-9a-f]{40}$ ]]; then previous_accepted_candidate=$previous_revision; fi
+    begin_owned_release "$previous_accepted_candidate"
+    [ "$(running_image_revision)" = "$previous_revision" ] || die "建立维护期间线上镜像发生变化，停止切换"
     pre_schema=$(get_db_schema_version "$IMAGE:latest" || true)
     release_stage deploy "构建与部署目标提交"
   fi

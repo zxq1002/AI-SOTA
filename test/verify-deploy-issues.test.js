@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { load as loadYaml } from 'js-yaml';
 
 import {
   checkHttpHealth,
   checkWorkerHealth,
   closeVerifiedIssue,
+  discoverReleaseIssues,
   evaluateIssue,
+  issueCloseMode,
   parseDeployEnv,
   parseIssueNumbers,
   referencesIssue,
+  releaseCommits,
   resolveLinkedIssue,
   resolveSiteUrl,
   selectLinkedCodePrs,
@@ -73,7 +79,7 @@ test('resolveSiteUrl：override > CHECK_URL > PUBLIC_URL > DOMAIN，且拒绝含
 });
 
 test('parseIssueNumbers：去重并忽略无效值', () => {
-  assert.deepEqual(parseIssueNumbers('#12, 13，14 14 abc 0 -1'), [12, 13, 14]);
+  assert.deepEqual(parseIssueNumbers('#12, 13，14 14 abc 0 -1 1e2 0xff 9007199254740999'), [12, 13, 14]);
 });
 
 test('referencesIssue：只认普通引用，不认自动关单关键字', () => {
@@ -161,6 +167,82 @@ const discovery = {
   getPullFiles: async () => [{ filename: 'src/app.js' }],
   isAncestor: (mergeSha, deployedSha) => mergeSha === MERGED && deployedSha === DEPLOYED,
 };
+
+test('关单入口优先级为跳过、手工清单、部署差异；无效手填不会回退到自动', () => {
+  assert.equal(issueCloseMode('1,2', true), 'skip');
+  assert.equal(issueCloseMode('2', false), 'manual');
+  assert.equal(issueCloseMode('  ', false), 'discover');
+  assert.equal(issueCloseMode('invalid', false), 'manual');
+  const run = (value, skip = 'false') => spawnSync(process.execPath, ['scripts/ci/verify-deploy-issues.mjs'], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, GITHUB_REPOSITORY: 'o/r', DEPLOYED_SHA: DEPLOYED,
+      ISSUE_NUMBERS: value, SKIP_ISSUE_CLOSE: skip },
+  });
+  assert.match(run('invalid').stderr, /手工指定的 Issue 编号无效/);
+  assert.match(run('2', 'true').stdout, /跳过关单/);
+  assert.match(run('').stdout, /缺少可信.*跳过自动识别/);
+});
+
+test('部署范围使用实际 Git 历史并拒绝相同、回退、分叉和基线缺失', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'deployment-issue-range-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const commit = (name) => {
+    writeFileSync(join(cwd, 'file'), name);
+    git('add', 'file');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', '-c', 'commit.gpgSign=false', 'commit', '-m', name);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-b', 'main');
+  const previous = commit('prior');
+  const first = commit('first');
+  const target = commit('target');
+  assert.deepEqual(releaseCommits(previous, target, cwd), new Set([target, first]));
+  assert.equal(releaseCommits(target, target, cwd).size, 0);
+  assert.throws(() => releaseCommits('', target, cwd), /缺少可信/);
+  assert.throws(() => releaseCommits(target, previous, cwd), /完整历史/);
+  git('switch', '-c', 'diverged', previous);
+  assert.throws(() => releaseCommits(target, commit('diverged'), cwd), /完整历史/);
+});
+
+test('部署差异只发现范围内的已合并代码 PR，完整分页后才返回候选', async () => {
+  const page = [
+    listedPr(110, { body: 'Relates to #123\nRelates to: #124\nCloses #125' }),
+    listedPr(111, { body: 'Relates to #123', head: { ref: 'feat/issue-126-extra' } }),
+    listedPr(112, { body: 'Relates to #127', head: { ref: 'design/issue-127-example' } }),
+    listedPr(113, { body: 'Relates to #128', merge_commit_sha: 'c'.repeat(40) }),
+    listedPr(114, { body: 'Relates to #129', merged: false }),
+  ];
+  const params = { repo: discovery.repo, commits: new Set([MERGED]) };
+  const result = await discoverReleaseIssues({ ...params, api: async () => page });
+  assert.deepEqual([...result].map(([number, pulls]) => [number, [...pulls.keys()]]), [[123, [110, 111]], [124, [110]], [126, [111]]]);
+  const fullPage = [...page, ...Array.from({ length: 95 }, (_, i) => listedPr(200 + i, { body: '' }))];
+  await assert.rejects(() => discoverReleaseIssues({ ...params, api: async (path) => {
+    if (path.endsWith('&page=1')) return fullPage;
+    throw new Error('第二页不完整');
+  } }), /第二页不完整/);
+});
+
+test('自动候选复核要求本轮来源仍关联，纯免部署变更须有明确上线标签', async () => {
+  const merged = pr(125, { body: 'Relates to #123', changed_files: 1 });
+  const api = async (path) => {
+    if (path.includes('/timeline?')) return [];
+    if (path === '/repos/o/r/pulls/125') return merged;
+    return [listedPr(125, merged)];
+  };
+  const valid = { ...discovery, api, releaseSources: new Map([[125, MERGED]]) };
+  assert.equal((await resolveLinkedIssue(valid)).close, true);
+  assert.match((await resolveLinkedIssue({ ...valid, releaseSources: new Map([[126, MERGED]]) })).reason, /已无可确认/);
+  const docs = await resolveLinkedIssue({ ...valid, getPullFiles: async () => [{ filename: 'docs/example.md' }] });
+  assert.equal(docs.needsDeploymentLabel, true);
+  let closed = false;
+  const write = async (_path, { method } = {}) => {
+    if (method === 'PATCH') { closed = true; return; }
+    return { number: 123, state: 'open', labels: [] };
+  };
+  const blocked = await closeVerifiedIssue({ ...discovery, api: write, resolve: async () => docs });
+  assert.match(blocked.reason, /独立免部署关单/);
+  assert.equal(closed, false);
+});
 
 function crossReference(number) {
   return { event: 'cross-referenced', source: { issue: {
@@ -321,8 +403,12 @@ test('部署核验只接受本次人工发布的实际验收提交和归属', ()
   assert.equal(job.steps[0].with.ref, '${{ github.sha }}');
   const step = job.steps.find((item) => item.name === '独立健康核验与精准关单');
   assert.equal(step.env.DEPLOYED_SHA, '${{ needs.deploy.outputs.accepted_sha }}');
+  assert.equal(step.env.PREVIOUS_ACCEPTED_SHA, '${{ needs.deploy.outputs.previous_accepted_sha }}');
   assert.equal(step.env.RELEASE_OWNER, 'gha-${{ github.run_id }}-${{ github.run_attempt }}');
   assert.match(job.if, /accepted_sha == github.sha/);
+  assert.match(job.if, /!inputs.skip_issue_close/);
+  assert.doesNotMatch(job.if, /inputs.issue_numbers/);
+  assert.equal(workflow.on.workflow_dispatch.inputs.skip_issue_close.default, false);
 });
 
 test('checkHttpHealth：仅 200 视为健康', async () => {

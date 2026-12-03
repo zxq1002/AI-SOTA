@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.52.0 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.53.0 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-03；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
@@ -90,7 +90,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 
 失败时检查 Actions 的阶段、归属、代次和对应备份，并保持关联 Issue 打开。备份存于 `data/backups/release-<归属>.db` 和 `release-backups/<归属>.tar.gz`，仅限运维账号访问；组件归档可能包含运行配置，勿上传到 Actions 或共享网盘。短期保留供回退，核对保留需求后由运维清理。切换前失败可核对原站点后由管理员解除残留维护；切换后失败先确认是否自动回滚，必要时恢复整包，人工核验后才解除维护或重开发布。取消、重跑或他人接管均不可自动解除前一次维护。配置 `TRI_AGENT_PUSHPLUS_TOKEN` 可接收失败状态，运行链接和阶段也会写入关联 Issue 评论。
 
-免部署关单是独立通道。需上线验收的 Issue 使用 `tri-agent:require-deploy`，手动发布显式传入 `issue_numbers`。独立核验使用实际部署 SHA，验证全部相关代码 PR 和当前发布回执。覆盖标签要求本次包含全部关联代码 PR。启用新流程前确认使用旧关单脚本的运行均已结束。[分类与启用顺序](tri-agent-dev-workflow.md#12-配置阶段自动接力)
+免部署关单是独立通道。`issue_numbers` 留空时，从上次成功验收且与切换前镜像一致的提交到本次验收提交识别新增代码 PR 及关联 Issue。显式填写编号时仅核验指定 Issue；勾选 `skip_issue_close` 时本次跳过关单。首次无可信基线、同一 SHA 或无法确认完整部署历史时，不自动关单，仍可在发布时手工指定。运行摘要列出范围、候选及核验结果。纯免部署变更沿用原合并后关单流程；带 `tri-agent:require-deploy` 的 Issue 须在实际部署通过且包含全部相关代码 PR 后关单。启用新流程前确认使用旧关单脚本的运行均已结束。[分类与启用顺序](tri-agent-dev-workflow.md#12-配置阶段自动接力)
 
 成功安装后，在部署目录 `discuss-releases/<站点版本>.sha256` 记录非敏感执行组件摘要，涵盖 worker、启动器、只读讨论脚本、默认配置、AppArmor 辅助脚本、sudoers、服务定义、路由登记和讨论组提交。长期凭据不写入记录，也不由回滚脚本恢复。`rollback` 在原数据库兼容检查之外，按远端是否安装执行器决定是否核对组件（与本地开关无关）；对照目标记录核对当前安装：记录缺失或不一致时拒绝仅回滚站点镜像。旧版本没有记录时同样需人工整包恢复。
 
@@ -252,7 +252,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `DISCUSS_REPO` | 可选，讨论组项目仓库（`所有者/仓库名`） |
 | `DISCUSS_REPO_KEY` | 可选，讨论组项目仓库的只读部署私钥（该仓库 Settings → Deploy keys 添加对应公钥）；与 `DISCUSS_REPO` 同时设置后，工作流按 `discuss/discussion-group.lock` 检出已验证的讨论组提交并同步规约到服务器，启用执行器时两项均须设置，缺少仓库则部署在站点切换前失败 |
 
-- **运行参数**：`target_sha` 用于确认本次发布的当前实时 `main` 完整 SHA（留空使用触发时的 `main`；不支持选择较早历史提交，目标漂移或与实时 `main` 不一致时拒绝执行）。`issue_numbers` 传待核验的 Issue，`site_url` 可覆盖对外健康地址。`skip_agents` 可跳过 CLI 更新，`skip_tests` 仅用于紧急处置。受控发布拒绝强制重启、旧自动接力参数和非锁定讨论组版本。
+- **运行参数**：`target_sha` 用于确认本次发布的当前实时 `main` 完整 SHA（留空使用触发时的 `main`；不支持选择较早历史提交，目标漂移或与实时 `main` 不一致时拒绝执行）。`issue_numbers` 可手工指定 Issue，留空按部署差异识别，`skip_issue_close` 可跳过关单。`site_url` 可覆盖对外健康地址。`skip_agents` 可跳过 CLI 更新，`skip_tests` 仅用于紧急处置。受控发布拒绝强制重启、旧自动接力参数和非锁定讨论组版本。
 - **配置变更**：修改本机 `deploy/deploy.env` 或 `site.local.json` 后，需同步更新对应 Secret，例如 `gh secret set DEPLOY_ENV < deploy/deploy.env`。
 - **撤销**：删除服务器 `~/.ssh/authorized_keys` 中注释为 `ai-sota-github-actions-deploy` 的一行，并删除仓库中的 `DEPLOY_SSH_KEY`，即可停用该通道，不影响本机部署。
 - **注意**：部署账号具备免密 sudo，持有部署私钥即可控制服务器；仓库写权限等同于部署权限，请只授予可信成员。运行器出口 IP 不固定，SSH 端口需对外开放。
@@ -276,6 +276,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 ## 本文更新历史
 
 - 2026-12-03 · v1.49.3：区分免部署关单与生产部署关单，明确启用顺序与版本显示口径。
+- 2026-12-03 · v1.53.0：补充按两次成功部署差异识别关联 Issue 和手动覆盖。
 - 2026-12-03 · v1.52.0：补充人工 GitHub 发布的维护归属、备份、验收和失败恢复。
 - 2026-12-01 · v1.47.0：补充阶段自动接力、维护与备份检查、镜像来源及重复部署处理。
 
