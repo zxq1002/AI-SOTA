@@ -129,6 +129,9 @@ jobs:
   build:
     name: build (${{ needs.prepare.outputs.builder }})
     needs: prepare
+    outputs:
+      login: ${{ steps.agent.outputs.login }}
+      quota: ${{ steps.agent.outputs.quota }}
     if: needs.prepare.result == 'success' && needs.prepare.outputs.action != 'review_pr'
     runs-on: [self-hosted, ai-sota-agent]
     timeout-minutes: 120
@@ -210,6 +213,7 @@ jobs:
             --out ".tri-agent/prompt.md"
 
       - name: 运行 Builder（${{ needs.prepare.outputs.builder }}，${{ needs.prepare.outputs.phase }}）
+        id: agent
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
         run: |
@@ -217,6 +221,8 @@ jobs:
           code=0
           bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/builder.out" || code=$?
           printf 'Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
+          if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
+          if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
           exit "$code"
 
       - name: 断言 Builder 未自行提交
@@ -312,6 +318,8 @@ jobs:
       review_run_id: ${{ steps.raw-meta.outputs.run_id }}
       review_run_attempt: ${{ steps.raw-meta.outputs.run_attempt }}
       review_sha: ${{ steps.raw-meta.outputs.sha }}
+      login: ${{ steps.agents.outputs.login }}
+      quota: ${{ steps.agents.outputs.quota }}
     if: >-
       always() && needs.prepare.result == 'success' && needs.prepare.outputs.reviewers != '' && needs.prepare.outputs.reviewers != '[]'
       && (needs.publish.result == 'success' || needs.prepare.outputs.action == 'review_pr')
@@ -358,6 +366,7 @@ jobs:
           path: .tri-agent
 
       - name: 顺序运行两家 Reviewer（单 Job，避免并发组替换待运行任务）
+        id: agents
         env:
           PHASE: ${{ needs.prepare.outputs.phase }}
           BUILDER: ${{ needs.prepare.outputs.builder }}
@@ -407,6 +416,8 @@ jobs:
                 [ "$rc" -eq 0 ] || echo "Reviewer ${REVIEWER} 回执校验失败"
               fi
             else
+              if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
+              if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
               echo "Reviewer ${REVIEWER} 执行失败（退出码 ${code}）"
             fi
             git reset --hard "$SHA" >/dev/null 2>&1 || true
@@ -582,6 +593,8 @@ jobs:
     permissions:
       contents: read
     outputs:
+      login: ${{ steps.agent.outputs.login }}
+      quota: ${{ steps.agent.outputs.quota }}
       base_sha: ${{ steps.start.outputs.base_sha }}
     concurrency:
       group: tri-agent-agent-${{ github.run_id }}
@@ -652,6 +665,7 @@ jobs:
             --out ".tri-agent/prompt.md"
 
       - name: 运行 Builder 原地修订
+        id: agent
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
         run: |
@@ -659,6 +673,8 @@ jobs:
           code=0
           bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/revise.out" || code=$?
           printf 'Revise Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
+          if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
+          if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
           exit "$code"
 
       - name: 断言 Builder 未自行提交
@@ -782,3 +798,57 @@ jobs:
             --sha "$SHA" \
             --issue "$ISSUE" \
             --revision-number "$REVISION_NUMBER"
+
+
+  notify-stalled:
+    name: notify stalled development
+    needs: [prepare, build, publish, review, archive, revise]
+    if: >-
+      ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && needs.prepare.result == 'success' &&
+          (needs.archive.outputs.escalated == 'true' ||
+           needs.build.outputs.login == 'true' || needs.build.outputs.quota == 'true' ||
+           needs.review.outputs.login == 'true' || needs.review.outputs.quota == 'true' ||
+           needs.revise.outputs.login == 'true' || needs.revise.outputs.quota == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    concurrency:
+      group: tri-agent-notify-${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number || needs.prepare.outputs.issue_number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+      - name: 发送已分类的卡点通知
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRI_AGENT_PUSHPLUS_TOKEN: ${{ secrets.TRI_AGENT_PUSHPLUS_TOKEN }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
+          SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          ESCALATED: ${{ needs.archive.outputs.escalated }}
+          BUILD_LOGIN: ${{ needs.build.outputs.login }}
+          BUILD_QUOTA: ${{ needs.build.outputs.quota }}
+          REVIEW_LOGIN: ${{ needs.review.outputs.login }}
+          REVIEW_QUOTA: ${{ needs.review.outputs.quota }}
+          REVISE_LOGIN: ${{ needs.revise.outputs.login }}
+          REVISE_QUOTA: ${{ needs.revise.outputs.quota }}
+        run: |
+          set -euo pipefail
+          notify() {
+            node scripts/ci/tri-agent-notify.mjs --kind "$1" --stage "$2" --issue "$ISSUE" --pr "$PR" --sha "$SHA"
+          }
+          if [ "$ESCALATED" = "true" ]; then notify revisions_exhausted revise; fi
+          if [ "$BUILD_LOGIN" = "true" ]; then notify login_required build; fi
+          if [ "$BUILD_QUOTA" = "true" ]; then notify quota_exhausted build; fi
+          if [ "$REVIEW_LOGIN" = "true" ]; then notify login_required review; fi
+          if [ "$REVIEW_QUOTA" = "true" ]; then notify quota_exhausted review; fi
+          if [ "$REVISE_LOGIN" = "true" ]; then notify login_required revise; fi
+          if [ "$REVISE_QUOTA" = "true" ]; then notify quota_exhausted revise; fi

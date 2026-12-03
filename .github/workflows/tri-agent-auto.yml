@@ -8,6 +8,17 @@ on:
     types: [closed]
     branches: [main]
 
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 复核设计自动合并资格的目标 PR
+        required: true
+        type: string
+      head_sha:
+        description: 必须仍为目标 PR 的当前 HEAD
+        required: true
+        type: string
+
 permissions: {}
 
 jobs:
@@ -42,4 +53,36 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TRI_AGENT_AUTO_PAUSED: ${{ vars.TRI_AGENT_AUTO_PAUSED }}
+          TRI_AGENT_PUSHPLUS_TOKEN: ${{ secrets.TRI_AGENT_PUSHPLUS_TOKEN }}
         run: node scripts/ci/tri-agent-auto.mjs
+
+
+  merge-design:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      # 与门禁的 pending、裁决及纳管元数据写入共享同一个 PR 队列。
+      group: tri-agent-gate-${{ inputs.pr_number }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: write
+      statuses: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+      - name: 核验设计合并资格并接力
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRI_AGENT_AUTO_PAUSED: ${{ vars.TRI_AGENT_AUTO_PAUSED }}
+          TRI_AGENT_PUSHPLUS_TOKEN: ${{ secrets.TRI_AGENT_PUSHPLUS_TOKEN }}
+        run: node scripts/ci/tri-agent-auto.mjs merge-design

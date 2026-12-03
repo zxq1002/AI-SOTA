@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.49.3 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.50.0 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-03；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后由维护者人工合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -56,13 +56,15 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 ### 1.2 配置阶段自动接力
 
-`.github/tri-agent.json` 的 `automation` 控制三个节点。配置从 `main` 读取，节点可以独立开关。仓库 Actions 变量 `TRI_AGENT_AUTO_PAUSED=true` 暂停全部自动接力，既有手动入口仍可用。已派发的模型任务继续由 Actions 管理，自动部署在进入部署 Job 时再次检查暂停状态。变量值忽略首尾空白和大小写。
+`.github/tri-agent.json` 的 `automation` 控制各接力节点。配置从 `main` 读取，节点可以独立开关。仓库 Actions 变量 `TRI_AGENT_AUTO_PAUSED=true` 暂停全部自动接力，既有手动入口仍可用。已派发的模型任务继续由 Actions 管理，自动部署在进入部署 Job 时再次检查暂停状态。变量值忽略首尾空白和大小写。
 
 | 节点 | 当前 | 触发条件 |
 |---|---|---|
 | `issue_to_design` | 开启 | Issue 创建或添加 `tri-agent:start` 时，当前仍打开且有该标签，作者在 `allowed_authors`，且没有已合并方案或打开的设计、代码 PR。首次合格运行读取实时标签：仅 `tri-agent:start` 派发 `draft_design`；同时有 `tri-agent:lite` 且 `require_design_paths` 字面契约有效时派发 `implement_code` + `skip_design=true`；仅 `tri-agent:lite` 不启动；正文提示不生效。`trigger_label` 必须精确等于 `tri-agent:start`。 |
 | `design_merge_to_code` | 开启 | 本仓纳管 Design PR 合并到 `main`，合并者在 `allowed_mergers`，原 head 的 `ci` 和 `tri-agent-gate` 均绿，已存在方案，且没有打开的标准或轻量 Code PR。 |
-| `code_merge_to_deploy` | 关闭 | 启用后，本仓纳管 Code PR 合并到 `main`、合并者在 `allowed_mergers`、原 head 双绿、关联 Issue 仍打开时，按下表决定部署与关单。 |
+| `design_auto_merge` | 关闭 | 维护者在需求 Issue 授权；本仓纳管 Design PR 仅修改该 Issue 对应的普通 Markdown 方案文件，且同一 HEAD 的 CI 和当次两家真实批准均有效时，可自动 squash 并显式接力编码。 |
+| `code_merge_to_no_deploy_close` | 关闭 | 本仓纳管 Code PR 合并到 `main`，合并者在本节点白名单、原 HEAD 双绿、关联 Issue 仍打开，且满足免部署条件时关单。 |
+| `code_merge_to_deploy` | 关闭 | 自动部署独立开关。启用后才核对部署型 Code PR 并派发部署，和免部署关单共用下列路径分类。 |
 
 | 分类 | 动作 |
 |---|---|
@@ -72,7 +74,13 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 改名需分别核对新旧路径，文件和 PR 都按 `manual` > `deploy` > `no-deploy` 取最高优先级。`no_deploy_paths` 仅接受精确文件和 `目录/**`，规则须落在明确的非运行时白名单内，其匹配优先于 `require_design_paths`。生产维护护栏 `scripts/ci/check-deploy-maintenance.mjs` 优先归为人工部署。生产使用的 `scripts/check-claude-hook.py` 和 `scripts/check-public-url.mjs` 仍需部署。版本特判以 PR 文件差异使用的两侧共同祖先与 PR head 比较，只有 `package.json` 或 `package-lock.json` 的项目自身版本字段变化才可免部署。依赖、启动脚本变化或无法确认共同祖先时需要部署。分类配置异常或文件清单不完整时停止接力。关联检查接受纳管标记、流水线分支以及正文 `Relates to #N` 或 `Relates to: #N`。打开 PR 限同仓分支，已合并 PR 按目标仓库和主干核对，包含来自 fork 的改动。
 
-先合入实现并保持节点关闭，按三态在隔离仓库验收后，再通过独立配置 PR 启用。关闭时该节点既不派发部署，也不自动关单，手动入口沿用现有流程。仅版本号变化可以免部署，因此生产 `/api/v1/ping` 仍显示上次部署的版本，直到下一次部署。
+新节点保持关闭，分别通过免费私有隔离仓的真实 Actions 验收后再单独启用。启用免部署关单可以继续保持自动部署关闭，生产按现有手动入口发布。仅版本号变化还可归为免部署，因此生产 `/api/v1/ping` 显示上次部署的版本，直到下一次部署。
+
+已启用设计自动合并时，`allowed_approvers` 中的维护者在关联 Issue 留言 `/tri-agent auto-merge-design` 授权，留言 `/tri-agent hold-design` 撤回。CI 与门禁分别写入成功状态后显式请求复核；若授权发生在双绿之后，或需要重试已合并后的接力，可在 Actions 手动运行 `tri-agent-auto.yml`，填写设计 PR 编号和当前完整 HEAD SHA。合并检查与门禁共用 PR 串行组，核对当前轮次的两份真实批准。维护者例外放行继续手动合并。授权仅用于合并已有方案，启动设计仍有独立入口。
+
+设计自动合并通过受信任的 Actions 令牌执行 squash，核对实际合并提交后显式派发开发。GitHub 明确拒绝派发时可重跑合并检查；请求结果不明时先查 Actions 是否已启动，确认后从手动入口恢复。两类重跑都会复用对同一来源 PR 的登记。自动化未接手的 PR 可沿用人工合并通道。
+
+在仓库 Actions secrets 中配置 `TRI_AGENT_PUSHPLUS_TOKEN`，即可接收合并冲突、设计接力失败、修订用尽、订阅登录失效和额度不足通知。仅可信托管 Job 读取该凭据；配额和登录故障采用原 CLI 错误分类，区别提示恢复步骤。通知以 PR/HEAD 与故障类别去重，首次 Builder 尚无 PR 时用 Issue 及阶段去重。发送失败单独记录，原研发状态照常保留。
 
 **标签规范**（在 GitHub Settings → Labels 手工创建，代码不自动建删）：
 
@@ -229,7 +237,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=45
 | 方案文档专项检查 | 改动含 `docs/plans/*.md` | 头部版本/日期与 `package.json`、`CHANGELOG.md` 一致；禁止占位符 |
 | 跨仓讨论组兼容测试 | 改动含 `discuss/` | 断言 `DISCUSS_REPO`/`DISCUSS_REPO_KEY` 非空、检出 `HEAD === DISCUSSION_COMMIT`，实跑跨仓兼容测试与 `npm test` |
 
-CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无跨仓私钥，运行 PR 代码）→ `cross-repo-checkout`（仅持只读跨仓私钥，检出并打包锁定版本，不执行 PR 代码）→ `cross-repo-test`（无跨仓私钥，运行兼容测试）→ `report-status`（干净 VM，仅持 `statuses: write` 写入 `ci`）。`report-status` 即使 `detect` 失败也会回退 event/input 中的 PR/SHA 写入 `failure`，避免合并框一直停在 `Expected`；写入前重读 PR 当前 `head.sha`，一致时才写入固定 Commit Status `ci`。
+CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无跨仓私钥，运行 PR 代码）→ `cross-repo-checkout`（仅持只读跨仓私钥，检出并打包锁定版本，不执行 PR 代码）→ `cross-repo-test`（无跨仓私钥，运行兼容测试）→ `report-status`（干净 VM，持 `statuses: write` 写入 `ci`，仅此 CI Job 持 `actions: write` 派发设计合并检查）。`report-status` 即使 `detect` 失败也会回退 event/input 中的 PR/SHA 写入 `failure`，避免合并框一直停在 `Expected`；写入前重读 PR 当前 `head.sha`，一致时才写入固定 Commit Status `ci`。
 
 ## 7. 部署、健康核验与精准关单
 

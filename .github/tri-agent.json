@@ -16,6 +16,14 @@
       "enabled": true,
       "allowed_mergers": ["zxq1002"]
     },
+    "design_auto_merge": {
+      "enabled": false,
+      "allowed_approvers": ["zxq1002"]
+    },
+    "code_merge_to_no_deploy_close": {
+      "enabled": false,
+      "allowed_mergers": ["zxq1002"]
+    },
     "code_merge_to_deploy": {
       "enabled": false,
       "allowed_mergers": ["zxq1002"],
