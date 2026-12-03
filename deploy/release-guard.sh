@@ -23,9 +23,17 @@ verify_running_image() {
 }
 
 release_http_health() {
-  local payload
-  payload=$(curl -fsS --max-time 10 -H 'Cache-Control: no-cache' "${RELEASE_URL%/}/healthz") \
-    && printf '%s' "$payload" | node -e 'let s=""; process.stdin.setEncoding("utf8"); process.stdin.on("data", x => s+=x); process.stdin.on("end", () => { try { if (JSON.parse(s).ok === true) return; } catch {} process.exitCode=1; });'
+  node --input-type=module -e '
+    const target = `${process.argv[1].replace(/\/+$/, "")}/healthz`;
+    const response = await fetch(target, {
+      signal: AbortSignal.timeout(10_000),
+      cache: "no-store",
+      headers: { "Cache-Control": "no-cache", "user-agent": "ai-sota-release-guard" },
+    });
+    if (response.status !== 200) process.exit(1);
+    const body = await response.json();
+    if (body?.ok !== true) process.exit(1);
+  ' "$RELEASE_URL" >/dev/null 2>&1
 }
 
 backup_release_components() {

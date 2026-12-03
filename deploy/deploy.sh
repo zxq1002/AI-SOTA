@@ -1071,6 +1071,7 @@ except Exception as e:
 
   if [ -n "${RELEASE_OWNER:-}" ]; then
     release_db check >/dev/null || die "执行器切换前维护归属已变化，保留当前维护"
+    [ "$DISCUSS_ENABLED" != "true" ] || release_stage worker "安装并启动讨论执行器"
     finish_discussion_release "$tag"
     verify_owned_release_health
     rsh "echo '$tag' >> '$DEPLOY_DIR/releases'"

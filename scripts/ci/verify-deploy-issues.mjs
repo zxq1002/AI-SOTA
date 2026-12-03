@@ -44,17 +44,29 @@ export function parseDeployEnv(text) {
 
 export function resolveSiteUrl({ deployEnv = {}, override = '' } = {}) {
   const clean = (value) => String(value || '').trim().replace(/\/+$/, '');
+  const validate = (raw) => {
+    if (!/^https?:\/\/[^/\s]+/i.test(raw) || /[\s"'`$\\{}[\]\x00-\x1f\x7f]/.test(raw)) {
+      return { url: null, error: `站点地址不是合法 HTTP(S) URL：${raw}` };
+    }
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return { url: null, error: `站点地址无法解析为 HTTP(S) URL：${raw}` };
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return { url: null, error: `站点核验 URL 不能包含凭据、查询或片段：${raw}` };
+    }
+    return { url: raw, error: null };
+  };
   const candidate = clean(override) || clean(deployEnv.CHECK_URL) || clean(deployEnv.PUBLIC_URL);
-  if (candidate) {
-    if (!/^https?:\/\/[^/\s]+/i.test(candidate)) return { url: null, error: `站点地址不是合法 HTTP(S) URL：${candidate}` };
-    return { url: candidate, error: null };
-  }
+  if (candidate) return validate(candidate);
   const domain = clean(deployEnv.DOMAIN);
   if (!domain) return { url: null, error: 'DEPLOY_ENV 未配置 DOMAIN / CHECK_URL，且未提供 site_url' };
   if (domain.startsWith(':')) return { url: null, error: 'DOMAIN 为纯端口占位（缺少主机名），且未提供 site_url' };
-  if (/^https?:\/\//i.test(domain)) return { url: domain, error: null };
+  if (/^https?:\/\//i.test(domain)) return validate(domain);
   if (domain.includes('/')) return { url: null, error: `DOMAIN 不允许包含路径：${domain}` };
-  return { url: `https://${domain}`, error: null };
+  return validate(`https://${domain}`);
 }
 
 export function parseIssueNumbers(input) {
@@ -280,7 +292,7 @@ async function main() {
   }
   const verifyRelease = owner && (() => {
     execFileSync('bash', ['deploy/deploy.sh', 'verify-release', '--release-sha', deployedSha, '--release-owner', owner,
-      ...(site.url ? ['--site-url', site.url] : [])], { cwd: workspace, stdio: 'inherit', timeout: 45_000 });
+      ...(site.url ? ['--site-url', site.url] : [])], { cwd: workspace, stdio: 'inherit', timeout: 90_000 });
   });
   if (verifyRelease) verifyRelease();
   const health = {

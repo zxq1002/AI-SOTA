@@ -49,13 +49,27 @@ test('parseDeployEnv：只接受白名单键并去除引号', () => {
   assert.equal(env.SECRET_VALUE, undefined);
 });
 
-test('resolveSiteUrl：override > CHECK_URL > PUBLIC_URL > DOMAIN', () => {
+test('resolveSiteUrl：override > CHECK_URL > PUBLIC_URL > DOMAIN，且拒绝含注入符号/凭据/查询/片段的 URL', () => {
   assert.deepEqual(resolveSiteUrl({ override: 'https://a.example/', deployEnv: { CHECK_URL: 'https://b.example' } }).url, 'https://a.example');
   assert.equal(resolveSiteUrl({ deployEnv: { CHECK_URL: 'https://b.example' } }).url, 'https://b.example');
   assert.equal(resolveSiteUrl({ deployEnv: { PUBLIC_URL: 'https://c.example' } }).url, 'https://c.example');
   assert.equal(resolveSiteUrl({ deployEnv: { DOMAIN: 'd.example' } }).url, 'https://d.example');
   assert.equal(resolveSiteUrl({ deployEnv: { DOMAIN: ':80' } }).url, null);
   assert.equal(resolveSiteUrl({ deployEnv: {} }).url, null);
+  for (const unsafe of [
+    'https://a.example/$(id)',
+    'https://a.example/`id`',
+    'https://a.example/"x"',
+    'https://a.example/{1,2}',
+    'https://user:pass@a.example',
+    'https://a.example?x=1',
+    'https://a.example#frag',
+    'https://a.example/path with space',
+  ]) {
+    const res = resolveSiteUrl({ override: unsafe });
+    assert.equal(res.url, null, unsafe);
+    assert.ok(res.error, unsafe);
+  }
 });
 
 test('parseIssueNumbers：去重并忽略无效值', () => {

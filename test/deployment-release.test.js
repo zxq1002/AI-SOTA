@@ -1,4 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +11,7 @@ import { openDb } from '../src/db.js';
 import { createStore } from '../src/services/store.js';
 import { createTopicStore } from '../src/services/topics.js';
 import { deploymentRelease } from '../scripts/ci/deployment-release.mjs';
+import { reportDeployFailure } from '../scripts/ci/deploy-failure.mjs';
 
 const first = { owner: 'gha-101-1', sha: 'a'.repeat(40) };
 const second = { owner: 'gha-101-2', sha: first.sha };
@@ -184,4 +186,90 @@ test('启用讨论执行器时先验收新心跳，终审自检失败不会进�
   const unchanged = invoke('false', 1);
   assert.equal(unchanged.status, 0, unchanged.stderr);
   assert.doesNotMatch(unchanged.stdout, /self-test:/);
+});
+
+test('release_http_health 使用 Node fetch 检查 /healthz 而不依赖 shell 展开 URL', async (t) => {
+  let mode = 'ok';
+  const server = createServer((req, res) => {
+    if (req.url !== '/healthz') {
+      res.writeHead(404).end();
+      return;
+    }
+    if (mode === 'bad_body') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false }));
+      return;
+    }
+    if (mode === 'unavailable') {
+      res.writeHead(503, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const port = server.address().port;
+  const runHealth = async (targetUrl) => {
+    try {
+      await exec('bash', ['-c', 'set -euo pipefail\nsource deploy/release-guard.sh\nRELEASE_URL="$1"\nrelease_http_health', 'fixture', targetUrl], { encoding: 'utf8' });
+      return 0;
+    } catch (error) {
+      return error.code ?? 1;
+    }
+  };
+
+  assert.equal(await runHealth(`http://127.0.0.1:${port}`), 0);
+  mode = 'bad_body';
+  assert.notEqual(await runHealth(`http://127.0.0.1:${port}`), 0);
+  mode = 'unavailable';
+  assert.notEqual(await runHealth(`http://127.0.0.1:${port}`), 0);
+});
+
+test('deploy.sh 在 finish_discussion_release 前记录 worker 阶段，deploy-failure 仅回写打开的非 PR Issue', async () => {
+  const deployScript = readFileSync('deploy/deploy.sh', 'utf8');
+  const finishBlock = deployScript.slice(deployScript.indexOf('if [ -n "${RELEASE_OWNER:-}" ]; then\n    release_db check'));
+  assert.match(finishBlock, /release_stage worker .*\n\s*finish_discussion_release/);
+
+  const alerts = [];
+  const comments = [];
+  const warnings = [];
+  const res = await reportDeployFailure({
+    env: {
+      GITHUB_REPOSITORY: 'zxq1002/AI-SOTA',
+      GITHUB_TOKEN: 'tok',
+      GITHUB_RUN_ID: '9001',
+      GITHUB_RUN_ATTEMPT: '2',
+      TARGET_SHA: first.sha,
+      RELEASE_STAGE: 'worker',
+      ISSUE_NUMBERS: '#159, 160, 161, 162',
+      TRI_AGENT_PUSHPLUS_TOKEN: 'push-tok',
+      TRI_AGENT_PUSHPLUS_CHANNEL: 'wechat',
+    },
+    createNotifier: () => ({
+      async send(payload) {
+        alerts.push(payload);
+      },
+    }),
+    createApi: () => ({
+      async getIssue(num) {
+        if (num === 159) return { number: 159, state: 'open' };
+        if (num === 160) return { number: 160, state: 'closed' };
+        if (num === 161) return { number: 161, state: 'open', pull_request: {} };
+        throw new Error('网络超时');
+      },
+      async commentIssue(num, body) {
+        comments.push({ num, body });
+      },
+    }),
+    log: () => {},
+    warn: (msg) => warnings.push(msg),
+    error: () => {},
+  });
+
+  assert.equal(res.title, '人工发布未完成：执行器验收');
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].content, /gha-9001-2/);
+  assert.deepEqual(res.commented, [159]);
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0].num, 159);
+  assert.equal(warnings.length, 1);
 });
