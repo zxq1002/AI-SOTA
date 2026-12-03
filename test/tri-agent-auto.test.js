@@ -380,21 +380,21 @@ test('只处理本仓合并到 main 的有效纳管 PR，不采信事件中的�
   assert.equal(f.comments.size, 0);
 });
 
-test('Code → Deploy 绑定合并 SHA 与 Issue，未传强制重启参数', async () => {
+test('即使误启用 code_merge_to_deploy 也不向 deploy.yml 派发 auto_merge_sha，仅写一次人工部署提示', async () => {
   const f = fixture();
   f.enable('code_merge_to_deploy');
-  assert.equal((await f.run(close)).outcome, 'dispatched');
-  assert.deepEqual(f.calls, [{ workflow: 'deploy.yml', ref: 'main', inputs: {
-    issue_numbers: '131', auto_merge_sha: mergeSha, skip_agents: 'true',
-  } }]);
-  assert.match((await f.run(close)).message, /已登记/);
-  assert.equal(f.calls.length, 1);
+  const first = await f.run(close);
+  assert.equal(first.outcome, 'skipped');
+  assert.match(first.message, /已停用自动部署.*人工部署/);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.comments.get(number).length, 1);
+  assert.match(f.comments.get(number)[0].body, /已跳过自动部署/);
+  assert.match(f.comments.get(number)[0].body, /择机手动部署/);
 
-  const custom = fixture();
-  custom.enable('code_merge_to_deploy');
-  custom.config.automation.code_merge_to_deploy.skip_agents = false;
-  await custom.run(close);
-  assert.equal(custom.calls[0].inputs.skip_agents, 'false');
+  const replay = await f.run(close);
+  assert.equal(replay.outcome, 'skipped');
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.comments.get(number).length, 1);
 });
 
 test('自动部署拦截高风险路径、改名与不完整的文件清单，人工提示只写一次', async () => {
@@ -417,19 +417,19 @@ test('自动部署拦截高风险路径、改名与不完整的文件清单，�
   assert.equal(f.comments.size, 0);
 });
 
-test('部署分类按新旧路径及 PR 全部文件取最高优先级', async () => {
+test('部署分类按新旧路径及 PR 全部文件取最高优先级（运行时变更保留人工部署不派发）', async () => {
   for (const [files, expected] of [
-    [[{ previous_filename: 'docs/x', filename: 'src/x' }], 'dispatched'],
+    [[{ previous_filename: 'docs/x', filename: 'src/x' }], 'skipped'],
     [[{ previous_filename: 'src/db/x', filename: 'docs/x' }], 'skipped'],
     [[{ previous_filename: 'src/db/x', filename: 'src/y' }], 'skipped'],
     [[{ previous_filename: 'docs/x', filename: 'docs/y' }], 'closed'],
     [[{ filename: '.github/workflows/x.yml' }, { filename: 'scripts/ci/x.mjs' }, { filename: 'test/x.js' }], 'closed'],
     [[{ filename: 'docs/x' }, { filename: 'public/x' }, { filename: 'discuss/x' }], 'skipped'],
-    [[{ filename: 'public/x' }, { filename: 'README.md' }], 'dispatched'],
-    [[{ filename: 'new/place.js' }], 'dispatched'],
-    [[{ filename: 'Dockerfile' }], 'dispatched'],
-    [[{ filename: 'scripts/check-claude-hook.py' }], 'dispatched'],
-    [[{ filename: 'scripts/check-public-url.mjs' }], 'dispatched'],
+    [[{ filename: 'public/x' }, { filename: 'README.md' }], 'skipped'],
+    [[{ filename: 'new/place.js' }], 'skipped'],
+    [[{ filename: 'Dockerfile' }], 'skipped'],
+    [[{ filename: 'scripts/check-claude-hook.py' }], 'skipped'],
+    [[{ filename: 'scripts/check-public-url.mjs' }], 'skipped'],
     [[{ filename: 'scripts/ci/x.mjs' }, { filename: 'scripts/ci/check-deploy-maintenance.mjs' }], 'skipped'],
   ]) {
     const f = fixture();
@@ -438,12 +438,12 @@ test('部署分类按新旧路径及 PR 全部文件取最高优先级', async (
     f.files = files;
     f.pr.changed_files = files.length;
     assert.equal((await f.run(close)).outcome, expected, JSON.stringify(files));
-    assert.equal(f.calls.length, Number(expected === 'dispatched'));
+    assert.deepEqual(f.calls, []);
     assert.equal(f.closed.length, Number(expected === 'closed'));
   }
 });
 
-test('仅两个包清单的自身版本变化免部署，依赖、脚本、改名和读取失败需要部署', async () => {
+test('仅两个包清单的自身版本变化免部署，依赖、脚本、改名和读取失败保留人工部署', async () => {
   const old = { version: '1.49.2', scripts: { start: 'node src/server.js' }, dependencies: { fastify: '^5' } };
   const next = { ...old, version: '1.49.3' };
   const lock = { version: old.version, packages: { '': { ...old }, 'node_modules/fastify': { version: '5.0.0' } } };
@@ -451,14 +451,14 @@ test('仅两个包清单的自身版本变化免部署，依赖、脚本、改�
   for (const [path, before, after, status, outcome] of [
     ['package.json', old, next, 'modified', 'closed'],
     ['package-lock.json', lock, newLock, 'modified', 'closed'],
-    ['package.json', old, { ...next, dependencies: { fastify: '^6' } }, 'modified', 'dispatched'],
-    ['package.json', old, { ...next, scripts: {} }, 'modified', 'dispatched'],
-    ['package.json', old, undefined, 'modified', 'dispatched'],
-    ['package.json', old, '{', 'modified', 'dispatched'],
-    ['package.json', old, { ...next, version: null }, 'modified', 'dispatched'],
-    ['package.json', old, next, 'removed', 'dispatched'],
-    ['package.json', old, next, 'renamed', 'dispatched'],
-    ['package-lock.json', lock, { ...newLock, packages: { ...newLock.packages, '': {} } }, 'modified', 'dispatched'],
+    ['package.json', old, { ...next, dependencies: { fastify: '^6' } }, 'modified', 'skipped'],
+    ['package.json', old, { ...next, scripts: {} }, 'modified', 'skipped'],
+    ['package.json', old, undefined, 'modified', 'skipped'],
+    ['package.json', old, '{', 'modified', 'skipped'],
+    ['package.json', old, { ...next, version: null }, 'modified', 'skipped'],
+    ['package.json', old, next, 'removed', 'skipped'],
+    ['package.json', old, next, 'renamed', 'skipped'],
+    ['package-lock.json', lock, { ...newLock, packages: { ...newLock.packages, '': {} } }, 'modified', 'skipped'],
   ]) {
     const f = fixture();
     f.enable('code_merge_to_deploy');
@@ -468,11 +468,12 @@ test('仅两个包清单的自身版本变化免部署，依赖、脚本、改�
     f.contents.set(`${baseSha}:${path}`, before);
     f.contents.set(`${headSha}:${path}`, after);
     assert.equal((await f.run(close)).outcome, outcome, `${path} ${status} ${JSON.stringify(after)}`);
+    assert.deepEqual(f.calls, []);
     assert.equal(f.closed.length, Number(outcome === 'closed'));
   }
 });
 
-test('包清单以 PR 共同祖先为基准，分叉后两侧独立升级同一依赖仍须部署', async () => {
+test('包清单以 PR 共同祖先为基准，分叉后两侧独立升级同一依赖仍保留人工部署', async () => {
   const commonSha = 'd'.repeat(40);
   const original = { version: '1.49.1', dependencies: { fastify: '^5' } };
   const upgraded = { version: '1.49.2', dependencies: { fastify: '^6' } };
@@ -486,7 +487,8 @@ test('包清单以 PR 共同祖先为基准，分叉后两侧独立升级同一�
     f.contents.set(`${commonSha}:package.json`, original);
     f.contents.set(`${baseSha}:package.json`, upgraded);
     f.contents.set(`${headSha}:package.json`, { ...upgraded, version: '1.49.3' });
-    assert.equal((await f.run(close)).outcome, 'dispatched');
+    assert.equal((await f.run(close)).outcome, 'skipped');
+    assert.deepEqual(f.calls, []);
     assert.deepEqual(f.compareRequests, [`/repos/${repo}/compare/${baseSha}...${headSha}`]);
     assert.deepEqual(f.closed, []);
   }
@@ -529,7 +531,8 @@ test('require-deploy 标签仅将免部署变更转为人工部署', async () =>
   assert.deepEqual(f.closed, []);
   assert.equal(f.comments.get(number).length, 1);
   f.files = [{ filename: 'src/views/example.js' }];
-  assert.equal((await f.run(close)).outcome, 'dispatched');
+  assert.equal((await f.run(close)).outcome, 'skipped');
+  assert.deepEqual(f.calls, []);
 });
 
 function sibling({ fork = false, files = ['src/app.js'], related = number } = {}) {
@@ -595,13 +598,20 @@ test('免部署关单评论前复核覆盖标签，重复分页响应不会关�
 
 test('免部署和自动部署分别受各自开关控制，关单前再核对目标和门禁', async () => {
   const f = fixture();
+  // 默认双关闭时直接快速跳过，零写评论、零派发
+  const bothDisabled = await f.run(close);
+  assert.equal(bothDisabled.outcome, 'skipped');
+  assert.match(bothDisabled.message, /未启用/);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.comments.size, 0);
+
   f.enable('code_merge_to_deploy');
   f.files = [{ filename: 'docs/notes.md' }];
   assert.match((await f.run(close)).message, /免部署关单未启用/);
   f.config.automation.code_merge_to_deploy.enabled = false;
   f.enable('code_merge_to_no_deploy_close');
   f.files = [{ filename: 'src/server.js' }];
-  assert.match((await f.run(close)).message, /自动部署未启用/);
+  assert.match((await f.run(close)).message, /仅支持人工触发/);
   assert.deepEqual(f.calls, []);
   f.files = [{ filename: 'docs/notes.md' }];
   f.onComment = () => { f.statuses[1].state = 'pending'; };
@@ -1221,6 +1231,7 @@ test('Actions 使用主分支分发代码；生产发布入口要求人工触发
   assert.equal(mainConfig.automation.runner_queue_alert.enabled, false);
   assert.equal(mainConfig.automation.code_merge_to_no_deploy_close.enabled, false);
   assert.equal(mainConfig.automation.code_merge_to_deploy.enabled, false);
+  assert.equal('skip_agents' in mainConfig.automation.code_merge_to_deploy, false);
   for (const job of ['build', 'review', 'revise']) {
     assert.ok(dev.jobs[job].outputs.login && dev.jobs[job].outputs.quota);
     assert.deepEqual(dev.jobs[job].permissions, { contents: 'read' });

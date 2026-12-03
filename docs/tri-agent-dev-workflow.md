@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.52.0 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.52.1 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-03；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -66,17 +66,17 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 | `code_auto_merge` | 关闭 | 维护者按 Issue 授权。仅本仓纳管、目标 main、当前 HEAD 的两家真实批准及 CI 双绿，且完整改动符合低风险范围的代码 PR 自动 squash。 |
 | `runner_queue_alert` | 关闭 | 托管巡检按自托管 Job 实际创建时间检查排队，默认超过 15 分钟提醒一次。 |
 | `code_merge_to_no_deploy_close` | 关闭 | 本仓纳管 Code PR 合并到 `main`，合并者在本节点白名单、原 HEAD 双绿、关联 Issue 仍打开，且满足免部署条件时关单。 |
-| `code_merge_to_deploy` | 关闭 | 保留旧配置与路径分类。生产工作流仅接受人工发布，保持此开关关闭。 |
+| `code_merge_to_deploy` | 关闭 | 保留与免部署关单共用的 `no_deploy_paths`、`version_only_paths` 配置与路径分类；已移除向 `deploy.yml` 传入 `auto_merge_sha` 的自动派发分支，默认与免部署关单同关时直接快速跳过，仅在免部署关单开启时对需部署 PR 提示人工触发（误启用时只跳过并写人工部署提示）。 |
 
 | 分类 | 动作 |
 |---|---|
 | `manual` | 命中 `require_design_paths` 且不属于免部署清单，或免部署 Issue 带 `tri-agent:require-deploy`。仅留言提示人工部署，保持 Issue 打开。 |
 | `no-deploy` | 全部改动属于 `no_deploy_paths`，或仅变更受支持包清单的自身版本字段。首次扫描无其他打开的关联 PR、无尚未确认部署的已合并关联 Code PR 时，先记一次核验评论；评论后复查同一范围并最后重新读取 Issue 状态和覆盖标签。失败重投复用核验评论并重新核验。 |
-| `deploy` | 包含其他运行时或未知路径，或者包清单内容无法核验。派发正常部署，健康与提交包含性核验通过后关单。 |
+| `deploy` | 包含其他运行时或未知路径，或者包清单内容无法核验。不触发自动部署，保留 Issue 并等待维护者手动触发 `deploy.yml`。 |
 
 改名需分别核对新旧路径，文件和 PR 都按 `manual` > `deploy` > `no-deploy` 取最高优先级。`no_deploy_paths` 仅接受精确文件和 `目录/**`，规则须落在明确的非运行时白名单内，其匹配优先于 `require_design_paths`。生产维护护栏 `scripts/ci/check-deploy-maintenance.mjs` 优先归为人工部署。生产使用的 `scripts/check-claude-hook.py` 和 `scripts/check-public-url.mjs` 仍需部署。版本特判以 PR 文件差异使用的两侧共同祖先与 PR head 比较，只有 `package.json` 或 `package-lock.json` 的项目自身版本字段变化才可免部署。依赖、启动脚本变化或无法确认共同祖先时需要部署。分类配置异常或文件清单不完整时停止接力。关联检查接受纳管标记、流水线分支以及正文 `Relates to #N` 或 `Relates to: #N`。打开 PR 限同仓分支，已合并 PR 按目标仓库和主干核对，包含来自 fork 的改动。
 
-新节点保持关闭，分别通过免费私有隔离仓的真实 Actions 验收后再单独启用。启用免部署关单可以继续保持自动部署关闭，生产按现有手动入口发布。仅版本号变化还可归为免部署，因此生产 `/api/v1/ping` 显示上次部署的版本，直到下一次部署。
+新节点保持关闭，分别通过免费私有隔离仓的真实 Actions 验收后再单独启用。启用免部署关单后，生产发布继续通过手动触发 `deploy.yml` 完成。仅版本号变化还可归为免部署，因此生产 `/api/v1/ping` 显示上次部署的版本，直到下一次部署。
 
 已启用设计自动合并时，`allowed_approvers` 中的维护者在关联 Issue 留言 `/tri-agent auto-merge-design` 授权，留言 `/tri-agent hold-design` 暂停。授权按 Issue 持续有效，包括同一 Issue 后续的设计 PR，每个 PR 仍重新核对范围、当前 SHA 与有效双审。设计阶段的 CI 和门禁分别写入成功状态后显式请求复核；开关关闭时仍可能看到一次短检查，它直接退出。若授权发生在双绿之后，或需要重试已合并后的接力，可在 Actions 手动运行 `tri-agent-auto.yml`，填写目标 PR 编号和当前完整 HEAD SHA。合并检查与门禁共用 PR 串行组，核对当前轮次的两份真实批准。维护者例外放行继续手动合并。授权仅用于合并已有方案，启动设计仍有独立入口。
 

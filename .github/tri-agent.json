@@ -57,8 +57,7 @@
         "scripts/check-sensitive.mjs", "scripts/check-pre-merge.mjs", "scripts/check-history.mjs",
         ".gitignore", ".sensitive-words", "README.md", "CHANGELOG.md"
       ],
-      "version_only_paths": ["package.json", "package-lock.json"],
-      "skip_agents": true
+      "version_only_paths": ["package.json", "package-lock.json"]
     }
   },
   "gate": {
