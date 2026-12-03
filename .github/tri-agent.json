@@ -17,11 +17,11 @@
       "allowed_mergers": ["zxq1002"]
     },
     "design_auto_merge": {
-      "enabled": false,
+      "enabled": true,
       "allowed_approvers": ["zxq1002"]
     },
     "code_auto_merge": {
-      "enabled": false,
+      "enabled": true,
       "allowed_approvers": ["zxq1002"],
       "allowed_paths": [
         "docs/", "test/", "public/css/site.css", "README.md", "CHANGELOG.md", "src/content/",
@@ -46,7 +46,7 @@
       "threshold_minutes": 15
     },
     "code_merge_to_no_deploy_close": {
-      "enabled": false,
+      "enabled": true,
       "allowed_mergers": ["zxq1002"]
     },
     "code_merge_to_deploy": {

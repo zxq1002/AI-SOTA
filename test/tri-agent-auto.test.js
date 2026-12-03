@@ -1226,10 +1226,10 @@ test('Actions 使用主分支分发代码；生产发布入口要求人工触发
   assert.match(auto.jobs['merge-approved'].concurrency.group, /^tri-agent-gate-/);
   assert.equal(auto.jobs['merge-approved'].concurrency.queue, 'max');
   assert.equal(auto.jobs['merge-approved'].steps[0].with.ref, 'main');
-  assert.equal(mainConfig.automation.design_auto_merge.enabled, false);
-  assert.equal(mainConfig.automation.code_auto_merge.enabled, false);
+  assert.equal(mainConfig.automation.design_auto_merge.enabled, true);
+  assert.equal(mainConfig.automation.code_auto_merge.enabled, true);
   assert.equal(mainConfig.automation.runner_queue_alert.enabled, false);
-  assert.equal(mainConfig.automation.code_merge_to_no_deploy_close.enabled, false);
+  assert.equal(mainConfig.automation.code_merge_to_no_deploy_close.enabled, true);
   assert.equal(mainConfig.automation.code_merge_to_deploy.enabled, false);
   assert.equal('skip_agents' in mainConfig.automation.code_merge_to_deploy, false);
   for (const job of ['build', 'review', 'revise']) {
