@@ -68,6 +68,8 @@ function fixture() {
     issue: { number, state: 'open', user: { login: 'zxq1002' }, labels: [label] },
     pr: pull('code'),
     open: [],
+    history: [],
+    historyScans: 0,
     files: [{ filename: 'src/views/example.js' }],
     plan: null,
     statuses: [{ context: 'ci', state: 'success' }, { context: 'tri-agent-gate', state: 'success' }],
@@ -79,16 +81,16 @@ function fixture() {
       return scenario.issue;
     },
     async getPull(id) {
-      assert.equal(id, prNumber);
-      return scenario.pr;
+      if (id === prNumber) return scenario.pr;
+      return scenario.history.find((pr) => pr.number === id);
     },
     async getCombinedStatus(sha) {
       assert.equal(sha, headSha);
       return { statuses: scenario.statuses };
     },
     async getPullFiles(id) {
-      assert.equal(id, prNumber);
-      return scenario.files;
+      if (id === prNumber) return scenario.files;
+      return scenario.history.find((pr) => pr.number === id)?.files;
     },
     async request(method, path, options) {
       assert.equal(method, 'GET');
@@ -96,8 +98,14 @@ function fixture() {
       const page = Number(url.searchParams.get('page'));
       if (url.pathname === `/repos/${repo}/pulls`) {
         assert.equal(url.searchParams.get('base'), 'main');
-        assert.equal(url.searchParams.get('state'), 'open');
-        return scenario.open.slice((page - 1) * 100, page * 100);
+        const state = url.searchParams.get('state');
+        if (state === 'open') return scenario.open.slice((page - 1) * 100, page * 100);
+        assert.equal(state, 'all');
+        if (page === 1) {
+          scenario.historyScans++;
+          scenario.onHistoryScan?.();
+        }
+        return [...scenario.open.map((pr) => ({ ...pr, state: 'open' })), ...scenario.history].slice((page - 1) * 100, page * 100);
       }
       if (url.pathname.startsWith(`/repos/${repo}/contents/`)) {
         assert.equal(options.accept, 'application/vnd.github.raw+json');
@@ -111,6 +119,7 @@ function fixture() {
     },
     async commentIssue(id, body) {
       comments.set(id, [...(comments.get(id) || []), { body, user: { login: 'github-actions[bot]', type: 'Bot' } }]);
+      scenario.onComment?.(body);
     },
     async closeIssue(id) {
       assert.equal(id, number);
@@ -359,7 +368,7 @@ test('Code → Deploy 绑定合并 SHA 与 Issue，未传强制重启参数', as
 });
 
 test('自动部署拦截高风险路径、改名与不完整的文件清单，人工提示只写一次', async () => {
-  for (const path of ['discuss/worker.py', 'deploy', 'deploy/deploy.sh', 'src/db/migration.js', 'src/db.js']) {
+  for (const path of ['discuss/worker.py', 'deploy', 'deploy/deploy.sh', 'src/db/migration.js', 'src/db.js', 'scripts/ci/check-deploy-maintenance.mjs']) {
     const f = fixture();
     f.enable('code_merge_to_deploy');
     f.files = [{ filename: path }];
@@ -390,6 +399,8 @@ test('部署分类按新旧路径及 PR 全部文件取最高优先级', async (
     [[{ filename: 'new/place.js' }], 'dispatched'],
     [[{ filename: 'Dockerfile' }], 'dispatched'],
     [[{ filename: 'scripts/check-claude-hook.py' }], 'dispatched'],
+    [[{ filename: 'scripts/check-public-url.mjs' }], 'dispatched'],
+    [[{ filename: 'scripts/ci/x.mjs' }, { filename: 'scripts/ci/check-deploy-maintenance.mjs' }], 'skipped'],
   ]) {
     const f = fixture();
     f.enable('code_merge_to_deploy');
@@ -439,7 +450,7 @@ test('免部署关单保留双绿与其他打开 PR 检查，失败重投不重�
   f.statuses[1].state = 'success';
   f.open = [f.pr, pull('design', { number: prNumber + 1 })];
   assert.match((await f.run(close)).message, /其他打开/);
-  f.open = [f.pr, pull('code', { number: prNumber + 2, body: `Relates to #${number}`, head: { ref: 'codex/manual', repo: repository } })];
+  f.open = [f.pr, pull('code', { number: prNumber + 2, body: `Relates to: #${number}`, head: { ref: 'codex/manual', repo: repository } })];
   assert.match((await f.run(close)).message, /其他打开/);
   assert.equal(f.comments.get(number).length, 1);
   assert.deepEqual(f.closed, []);
@@ -468,6 +479,67 @@ test('require-deploy 标签仅将免部署变更转为人工部署', async () =>
   assert.equal((await f.run(close)).outcome, 'dispatched');
 });
 
+function sibling({ fork = false, files = ['src/app.js'], related = number } = {}) {
+  return pull('code', {
+    number: prNumber + 1, state: 'closed', merged_at: '2026-12-03T00:00:00Z',
+    body: `Relates to: #${related}`,
+    head: { ref: 'codex/runtime', sha: headSha, repo: fork ? { full_name: 'other/fork' } : repository },
+    changed_files: files.length, files: files.map((filename) => ({ filename })),
+  });
+}
+
+test('免部署关单复查已合并兄弟 PR，按正文关联保留 fork 的运行时义务', async () => {
+  for (const [prior, expected] of [
+    [sibling(), 'skipped'], [sibling({ fork: true }), 'skipped'],
+    [sibling({ files: ['docs/notes.md'] }), 'closed'],
+    [sibling({ related: number * 10 }), 'closed'],
+    [{ ...sibling(), merged_at: null }, 'closed'],
+    [{ ...sibling(), changed_files: 2 }, 'skipped'],
+  ]) {
+    const f = fixture();
+    f.enable('code_merge_to_deploy');
+    f.files = [{ filename: 'docs/new.md' }];
+    f.history = [prior];
+    assert.equal((await f.run(close)).outcome, expected);
+    assert.equal(f.closed.length, Number(expected === 'closed'));
+    assert.equal(f.historyScans, expected === 'closed' ? 2 : 1);
+  }
+});
+
+test('免部署关单的最终复核拦截运行中新增的标签、打开 PR 与刚合并的 fork PR', async () => {
+  for (const [change, expectedMarker] of [
+    [(f) => f.issue.labels.push({ name: 'tri-agent:require-deploy' }), 'manual-deploy'],
+    [(f) => f.open.push(sibling()), 'no-deploy-deferred'],
+    [(f) => f.history.push(sibling({ fork: true })), 'no-deploy-deferred'],
+  ]) {
+    const f = fixture();
+    f.enable('code_merge_to_deploy');
+    f.files = [{ filename: 'docs/new.md' }];
+    f.onComment = (body) => { if (body.includes('no-deploy-close')) change(f); };
+    assert.equal((await f.run(close)).outcome, 'skipped');
+    assert.equal(f.historyScans, 2);
+    assert.equal(f.closed.length, 0);
+    assert.match(f.comments.get(number).at(-1).body, new RegExp(expectedMarker));
+  }
+});
+
+test('免部署关单评论前复核覆盖标签，重复分页响应不会关单', async () => {
+  const f = fixture();
+  f.enable('code_merge_to_deploy');
+  f.files = [{ filename: 'docs/new.md' }];
+  f.onHistoryScan = () => { f.issue.labels.push({ name: 'tri-agent:require-deploy' }); };
+  assert.equal((await f.run(close)).outcome, 'skipped');
+  assert.equal(f.closed.length, 0);
+  assert.match(f.comments.get(number)[0].body, /manual-deploy/);
+  const duplicate = fixture();
+  duplicate.enable('code_merge_to_deploy');
+  duplicate.files = f.files;
+  duplicate.history = [sibling(), sibling()];
+  await assert.rejects(() => duplicate.run(close), /重复条目/);
+  assert.equal(duplicate.closed.length, 0);
+  assert.equal(duplicate.comments.size, 0);
+});
+
 test('生产部署检查完整线上差异，后续低风险 PR 无法夹带先前合并的高风险改动', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-delivery-range-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -486,6 +558,10 @@ test('生产部署检查完整线上差异，后续低风险 PR 无法夹带先�
   writeFileSync(join(dir, 'docs/readme.md'), 'doc\n');
   const noDeploy = commit('non runtime');
   assert.equal(verifyDeployRange(base, testConfig(), dir), 'forward');
+  mkdirSync(join(dir, 'scripts', 'ci'), { recursive: true });
+  writeFileSync(join(dir, 'scripts/ci/check-deploy-maintenance.mjs'), 'maintenance guard\n');
+  const guard = commit('maintenance guard');
+  assert.throws(() => verifyDeployRange(noDeploy, testConfig(), dir), /完整差异包含高风险路径/);
   mkdirSync(join(dir, 'discuss'));
   writeFileSync(join(dir, 'discuss/worker.py'), 'content\n');
   const risky = commit('risky merged');
@@ -493,7 +569,7 @@ test('生产部署检查完整线上差异，后续低风险 PR 无法夹带先�
   const head = commit('ordinary merged');
   const config = testConfig();
   assert.equal(verifyDeployRange(risky.slice(0, 7), config, dir), 'forward');
-  assert.throws(() => verifyDeployRange(noDeploy, config, dir), /完整差异包含高风险路径/);
+  assert.throws(() => verifyDeployRange(guard, config, dir), /完整差异包含高风险路径/);
   assert.throws(() => verifyDeployRange(base, config, dir), /完整差异包含高风险路径/);
   assert.equal(verifyDeployRange(head, config, dir), 'already-deployed');
   delete config.automation.code_merge_to_deploy.no_deploy_paths;
@@ -602,7 +678,10 @@ test('Actions 使用主分支分发代码；部署入口拒绝暂停、目标漂
 });
 
 test('自动部署规则缺失或无效时拒绝派发', async () => {
-  for (const paths of [undefined, [42], ['/deploy/**'], ['../deploy/**'], ['**'], ['*'], ['**/x'], ['docs/*'], ['package.json']]) {
+  for (const paths of [undefined, [42], ['/deploy/**'], ['../deploy/**'], ['**'], ['*'], ['**/x'], ['docs/*'], ['package.json'],
+    ['src/**'], ['public/**'], ['deploy/**'], ['discuss/**'], ['scripts/*.mjs'], ['scripts/check-*'],
+    ['{docs,src}/**'], ['package*.json'], ['Dockerfile'], ['scripts/check-public-url.mjs'],
+    ['scripts/ci/check-deploy-maintenance.mjs']]) {
     const f = fixture();
     f.enable('code_merge_to_deploy');
     f.config.automation.code_merge_to_deploy.no_deploy_paths = paths;

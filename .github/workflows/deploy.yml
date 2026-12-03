@@ -199,6 +199,7 @@ jobs:
           ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
           SITE_URL: ${{ inputs.site_url }}
           DEPLOYED_SHA: ${{ github.sha }}
+          AUTO_MERGE_SHA: ${{ inputs.auto_merge_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: node scripts/ci/verify-deploy-issues.mjs
 

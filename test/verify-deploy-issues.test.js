@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { load as loadYaml } from 'js-yaml';
 
 import {
   checkHttpHealth,
   checkWorkerHealth,
+  closeVerifiedIssue,
   evaluateIssue,
   parseDeployEnv,
   parseIssueNumbers,
@@ -22,8 +25,8 @@ function pr(number, overrides = {}) {
     number,
     merged: true,
     merge_commit_sha: MERGED,
-    base: { ref: 'main' },
-    head: { ref: 'feat/issue-88-demo' },
+    base: { ref: 'main', repo: { full_name: 'o/r' } },
+    head: { ref: 'codex/ordinary', repo: { full_name: 'o/r' } },
     body: `实现改动。\n\nRelates to #88`,
     ...overrides,
   };
@@ -94,11 +97,11 @@ test('selectLinkedCodePrs：排除 Design PR 与设计分支', () => {
     pullRequests: [
       pr(1),
       pr(2, { head: { ref: 'design/issue-88-demo' } }),
-      pr(3, { body: designMarker }),
-      pr(4, { body: codeMarker, head: { ref: 'feat/issue-88-demo' } }),
+      pr(9, { body: designMarker, head: { ref: 'design/issue-88-demo' } }),
+      pr(10, { body: codeMarker, head: { ref: 'feat/issue-88-demo' } }),
     ],
   });
-  assert.deepEqual(selected.map((row) => row.number), [1, 4]);
+  assert.deepEqual(selected.map((row) => row.number), [1, 10]);
 });
 
 test('timelineSourceMatchesRepo：只接受当前仓库的来源 Issue', () => {
@@ -140,6 +143,8 @@ const discovery = {
   repo: 'o/r',
   issueNumber: 123,
   deployedSha: DEPLOYED,
+  config: JSON.parse(readFileSync(new URL('../.github/tri-agent.json', import.meta.url), 'utf8')),
+  getPullFiles: async () => [{ filename: 'src/app.js' }],
   isAncestor: (mergeSha, deployedSha) => mergeSha === MERGED && deployedSha === DEPLOYED,
 };
 
@@ -151,17 +156,28 @@ function crossReference(number) {
   } } };
 }
 
-test('resolveLinkedIssue：时间线已确认可关单时无需读取 PR 列表', async () => {
+test('时间线中的 A 已包含仍须查完后续页，未包含的 fork 运行时 PR 阻止关单', async () => {
   const paths = [];
+  const a = pr(125, { body: 'Relates to #123' });
+  const b = pr(127, { body: 'Relates to: #123', changed_files: 1, merge_commit_sha: 'c'.repeat(40),
+    head: { ref: 'fork/runtime', repo: { full_name: 'other/fork' } } });
   const api = async (path) => {
     paths.push(path);
     if (path.includes('/timeline?')) return [crossReference(125)];
-    if (path === '/repos/o/r/pulls/125') return pr(125, { body: 'Relates to #123' });
+    if (path === '/repos/o/r/pulls/125') return a;
+    if (path === '/repos/o/r/pulls/127') return b;
+    if (path.endsWith('&page=1')) return Array.from({ length: 100 }, (_, i) => listedPr(200 + i));
+    if (path.endsWith('&page=2')) return [listedPr(127, b)];
     assert.fail(path);
   };
   const result = await resolveLinkedIssue({ ...discovery, api });
-  assert.equal(result.pr.number, 125);
-  assert.deepEqual(paths, ['/repos/o/r/issues/123/timeline?per_page=100&page=1', '/repos/o/r/pulls/125']);
+  assert.equal(result.close, false);
+  assert.match(result.reason, /#127/);
+  assert.ok(paths.some((path) => path.endsWith('&page=2')));
+  const exempt = await resolveLinkedIssue({ ...discovery, api, getPullFiles: async () => [{ filename: 'docs/later.md' }] });
+  assert.equal(exempt.close, true);
+  assert.equal(exempt.pr.number, 125);
+  assert.deepEqual(exempt.exempt, [127]);
 });
 
 test('resolveLinkedIssue：时间线只有普通引用时，按页查找已合并代码 PR', async () => {
@@ -189,13 +205,13 @@ test('resolveLinkedIssue：时间线只有普通引用时，按页查找已合�
 });
 
 test('resolveLinkedIssue：时间线只找到未随本次部署的 PR 时，回退仍核验包含性', async () => {
-  const newer = pr(127, { body: 'Relates to #123', merge_commit_sha: 'c'.repeat(40) });
+  const newer = pr(127, { body: 'Relates to #123', changed_files: 1, merge_commit_sha: 'c'.repeat(40) });
   const api = async (path) => {
     if (path.includes('/timeline?')) return [crossReference(127)];
     if (path === '/repos/o/r/pulls/127') return newer;
     return [listedPr(127, newer), listedPr(125, { body: 'Relates to #123' })];
   };
-  const included = await resolveLinkedIssue({ ...discovery, api });
+  const included = await resolveLinkedIssue({ ...discovery, api, getPullFiles: async () => [{ filename: 'docs/new.md' }] });
   assert.equal(included.pr.number, 125);
   assert.deepEqual(included.linked.map((candidate) => candidate.number), [127, 125]);
   const excluded = await resolveLinkedIssue({ ...discovery, api, isAncestor: () => false });
@@ -209,6 +225,51 @@ test('resolveLinkedIssue：回退列表读取失败时不产生可关单结果',
     throw new Error('GitHub API unavailable');
   };
   await assert.rejects(resolveLinkedIssue({ ...discovery, api }), /GitHub API unavailable/);
+});
+
+test('唯一关联 PR 未包含时不允许以免部署豁免关单', async () => {
+  const api = async (path) => path.includes('/timeline?') ? [] : [
+    listedPr(127, { body: 'Relates to: #123', merge_commit_sha: 'c'.repeat(40), changed_files: 1 }),
+  ];
+  const result = await resolveLinkedIssue({ ...discovery, api, getPullFiles: async () => assert.fail('无已包含 PR 不应查询豁免') });
+  assert.equal(result.close, false);
+  assert.match(result.reason, /均不在本次部署提交内/);
+});
+
+test('部署关单按模式与最后读取的标签决定是否写入关闭', async () => {
+  for (const [automatic, tagged, exempt, expected] of [
+    [true, true, [], false], [true, true, [127], false], [true, false, [127], true],
+    [false, true, [127], false], [false, true, [], true], [false, false, [127], true],
+  ]) {
+    const calls = [];
+    const api = async (_path, options) => {
+      calls.push(options?.method ?? 'GET');
+      return { number: 123, state: 'open', labels: tagged ? [{ name: 'tri-agent:require-deploy' }] : [] };
+    };
+    const result = await closeVerifiedIssue({ ...discovery, api, automatic, result: { close: true, exempt } });
+    assert.equal(result.close, expected);
+    assert.deepEqual(calls, expected ? ['GET', 'PATCH'] : ['GET']);
+  }
+  for (const automatic of [true, false]) {
+    const result = { close: true, exempt: [127] };
+    await assert.rejects(() => closeVerifiedIssue({ ...discovery, automatic, result, api: async (_path, options) => {
+      assert.equal(options, undefined);
+      return { number: 123, state: 'open', labels: [null] };
+    } }), /标签列表无效/);
+    await assert.rejects(() => closeVerifiedIssue({ ...discovery, automatic, result, api: async (_path, options) => {
+      assert.equal(options, undefined);
+      throw new Error('标签读取失败');
+    } }), /标签读取失败/);
+  }
+});
+
+test('部署核验沿用部署提交检出，仅透传自动或手动模式', () => {
+  const workflow = loadYaml(readFileSync(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8'));
+  const job = workflow.jobs['verify-issues'];
+  assert.equal(job.steps[0].with.ref, '${{ github.sha }}');
+  const step = job.steps.find((item) => item.name === '独立健康核验与精准关单');
+  assert.equal(step.env.DEPLOYED_SHA, '${{ github.sha }}');
+  assert.equal(step.env.AUTO_MERGE_SHA, '${{ inputs.auto_merge_sha }}');
 });
 
 test('checkHttpHealth：仅 200 视为健康', async () => {

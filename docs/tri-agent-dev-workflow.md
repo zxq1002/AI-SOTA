@@ -67,10 +67,10 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 | 分类 | 动作 |
 |---|---|
 | `manual` | 命中 `require_design_paths` 且不属于免部署清单，或免部署 Issue 带 `tri-agent:require-deploy`。仅留言提示人工部署，保持 Issue 打开。 |
-| `no-deploy` | 全部改动属于 `no_deploy_paths`，或仅变更受支持包清单的自身版本字段。没有其他打开的关联设计或代码 PR 时，先记一次核验评论，再关单。关单失败可重跑原接力，已有评论只用于避免重复写入，仍会重新核验。 |
+| `no-deploy` | 全部改动属于 `no_deploy_paths`，或仅变更受支持包清单的自身版本字段。首次扫描无其他打开的关联 PR、无尚未确认部署的已合并关联 Code PR 时，先记一次核验评论；评论后复查同一范围并最后重新读取 Issue 状态和覆盖标签。失败重投复用核验评论并重新核验。 |
 | `deploy` | 包含其他运行时或未知路径，或者包清单内容无法核验。派发正常部署，健康与提交包含性核验通过后关单。 |
 
-改名需分别核对新旧路径，文件和 PR 都按 `manual` > `deploy` > `no-deploy` 取最高优先级。`no_deploy_paths` 仅接受精确文件和 `目录/**`，其匹配优先于 `require_design_paths`。生产使用的脚本保留在部署范围，例如 `scripts/check-claude-hook.py`。版本特判只比较 `package.json` 和 `package-lock.json` 的项目自身版本字段，依赖或 scripts 变化仍需部署。分类配置异常或文件清单不完整时停止接力。完成过需部署改动的多 PR 议题，在实际部署前可加 `tri-agent:require-deploy` 保持打开。
+改名需分别核对新旧路径，文件和 PR 都按 `manual` > `deploy` > `no-deploy` 取最高优先级。`no_deploy_paths` 仅接受精确文件和 `目录/**`，规则须落在明确的非运行时白名单内，其匹配优先于 `require_design_paths`。生产维护护栏 `scripts/ci/check-deploy-maintenance.mjs` 优先归为人工部署。生产使用的 `scripts/check-claude-hook.py` 和 `scripts/check-public-url.mjs` 仍需部署。版本特判只比较 `package.json` 和 `package-lock.json` 的项目自身版本字段，依赖或 scripts 变化仍需部署。分类配置异常或文件清单不完整时停止接力。关联检查接受纳管标记、流水线分支以及正文 `Relates to #N` 或 `Relates to: #N`。打开 PR 限同仓分支，已合并 PR 按目标仓库和主干核对，包含来自 fork 的改动。
 
 先合入实现并保持节点关闭，按三态在隔离仓库验收后，再通过独立配置 PR 启用。关闭时该节点既不派发部署，也不自动关单，手动入口沿用现有流程。仅版本号变化可以免部署，因此生产 `/api/v1/ping` 仍显示上次部署的版本，直到下一次部署。
 
@@ -80,7 +80,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 |---|---|---|
 | `tri-agent:start` | `#0E8A16` | 唯一启动闸门；Issue 当前仍带该标签且作者在白名单才会派发。 |
 | `tri-agent:lite` | `#1D76DB` | 与 `tri-agent:start` 并存时，在首次合格运行读取实时标签时走轻量通道；单独使用不启动。 |
-| `tri-agent:require-deploy` | `#B60205` | 将原本免部署的合并改为等待人工部署，保持关联 Issue 打开。用于需要经真实部署验收的改动。 |
+| `tri-agent:require-deploy` | `#D93F0B` | 将免部署改为等待人工部署，并阻止自动部署关单。手动部署包含全部关联 Code PR 后仍可关单。 |
 
 **打标顺序与实时裁决**：通道只由首次合格运行（尚未写入 `<!-- tri-agent-auto:issue_to_design -->` 登记）调用 `getIssue` 时读到的实时标签决定；写入登记后补打或摘除标签不会改道、不会重派。要稳定走轻量，先加 `tri-agent:lite` 再加 `tri-agent:start`，或建单时同时附加；要稳定走标准方案，请勿在启动运行期间提前补打 `tri-agent:lite`。仅 `labeled(tri-agent:lite)` 会在工作流 `if` 预筛跳过，不进入并发队列，不会挤掉排队中的 `tri-agent:start` 启动事件。
 
@@ -241,12 +241,12 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
   1. 独立实测生产 `/healthz` 返回 200；
   2. `DISCUSS_ENABLED=true` 时通过 SSH 确认 `systemctl is-active ai-sota-discuss` 为 `active`；
   3. 任一健康项未确认 → 所有关联 Issue 保持打开并回写原因；
-  4. 健康全部确认后，逐个 Issue 校验存在已合并到 `main`、正文含 `Relates to #N` 的 Code PR，且其 `merge_commit_sha` 是本次 `deployed_sha` 的祖先；
-  5. 全部满足才回写部署提交、站点版本与运行链接并关闭 Issue；无关或未包含的 Issue 保持打开并输出跳过说明。
+  4. 健康全部确认后，逐个 Issue 完整读取时间线及所有已关闭 PR 列表页并去重。按目标仓库与 `main` 收集已合并关联 Code PR，包含从 fork 合入的改动。至少一个合并提交须包含在本次部署 SHA 中，其余未包含的 PR 只有能用同一分类器证明免部署时才豁免；
+  5. 关单前最后复读 Issue 状态和覆盖标签。自动部署遇到 `tri-agent:require-deploy` 保持打开；手动部署带标签时须包含全部关联 Code PR。标签或候选无法确认时保持打开。
 
 `deploy.sh` 退出 0 不再被视为关单依据；外部健康未确认时 Job 不会关闭任何 Issue。
 
-时间线未找到符合本次部署的关联代码 PR 时，关单脚本会分页核对本仓库已关闭的 `main` PR，按合并时间和正文的 `Relates to #N` 找候选，再执行相同的代码 PR 与部署提交包含性核验。
+部署核验继续检出本次部署的 SHA。开始依赖覆盖标签保护前，先确认使用旧关单脚本的部署运行均已结束；已派发运行固定在触发提交，无法通过合入新代码追溯修复。
 
 ## 8. 安全边界与订阅计费
 

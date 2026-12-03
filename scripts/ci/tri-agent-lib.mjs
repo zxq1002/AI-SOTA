@@ -20,6 +20,7 @@ import { inflateRawSync } from 'node:zlib';
 
 export const AGENTS = ['codex', 'antigravity', 'opencode'];
 export const PHASES = ['design', 'code'];
+export const REQUIRE_DEPLOY_LABEL = 'tri-agent:require-deploy';
 export const GATE_CONTEXT = 'tri-agent-gate';
 export const CI_CONTEXT = 'ci';
 export const MANAGED_SCHEMA = 1;
