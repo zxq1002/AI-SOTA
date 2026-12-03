@@ -3,6 +3,8 @@ name: tri-agent-auto
 on:
   issues:
     types: [opened, labeled]
+  issue_comment:
+    types: [created]
   # closed 事件使用主分支上的工作流定义；本 Job 不检出 PR 代码。
   pull_request_target:
     types: [closed]
@@ -17,6 +19,10 @@ on:
       head_sha:
         description: 必须仍为目标 PR 的当前 HEAD
         required: true
+        type: string
+      authorization_comment_id:
+        description: 由 Issue 授权接力传入的留言编号，手工检查留空
+        required: false
         type: string
 
 permissions: {}
@@ -57,6 +63,33 @@ jobs:
           TRI_AGENT_PUSHPLUS_CHANNEL: ${{ vars.TRI_AGENT_PUSHPLUS_CHANNEL }}
         run: node scripts/ci/tri-agent-auto.mjs
 
+
+  authorization:
+    if: >-
+      github.event_name == 'issue_comment' && github.event.repository.default_branch == 'main' &&
+      !github.event.issue.pull_request && github.event.comment.user.type == 'User' &&
+      (contains(github.event.comment.body, '/tri-agent auto-merge-design') ||
+      contains(github.event.comment.body, '/tri-agent auto-merge-code'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+      - name: 核对 Issue 当前授权并派发合并检查
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRI_AGENT_AUTO_PAUSED: ${{ vars.TRI_AGENT_AUTO_PAUSED }}
+        run: node scripts/ci/tri-agent-auto.mjs
 
   merge-approved:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main'

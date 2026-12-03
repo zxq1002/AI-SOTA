@@ -718,13 +718,22 @@ export class GitHubApi {
     return this.request('PATCH', `/repos/${this.repo}/pulls/${number}`, { body: patch });
   }
 
-  async listIssueComments(number) {
+  async listIssueComments(number, { requireComplete = false } = {}) {
     const out = [];
+    const seen = new Set();
     for (let page = 1; page <= 30; page++) {
       const rows = await this.request('GET', `/repos/${this.repo}/issues/${number}/comments?per_page=100&page=${page}`);
+      if (!Array.isArray(rows) || rows.length > 100) throw new Error('Issue 留言分页响应无效');
+      if (requireComplete) {
+        for (const { id } of rows) {
+          if (!Number.isSafeInteger(id) || id < 1 || seen.has(id)) throw new Error('Issue 留言分页包含无效或重复记录');
+          seen.add(id);
+        }
+      }
       out.push(...rows);
-      if (rows.length < 100) break;
+      if (rows.length < 100) return out;
     }
+    if (requireComplete) throw new Error('无法在分页上限内确认当前授权');
     return out;
   }
 

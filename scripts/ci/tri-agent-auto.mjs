@@ -189,19 +189,62 @@ async function dispatchDesign(api, pr, number, alert, handoffRule) {
   }
 }
 
-async function latestMaintainerCommand(api, number, approvers, commands) {
-  const comments = await api.listIssueComments(number);
-  const latest = comments.filter((comment) => comment?.user?.type === 'User'
+async function latestMaintainerComment(api, number, approvers, commands, requireComplete = false) {
+  const comments = await api.listIssueComments(number, { requireComplete });
+  return comments.filter((comment) => comment?.user?.type === 'User'
       && allowed(approvers, comment.user.login)
       && positiveNumber(comment.id) && commands.includes(comment.body?.trim()))
     .sort((a, b) => b.id - a.id)[0];
-  return latest?.body.trim();
 }
 
-async function mergeAuthorized(api, number, rule, phase) {
+async function latestMaintainerCommand(api, number, approvers, commands) {
+  return (await latestMaintainerComment(api, number, approvers, commands))?.body.trim();
+}
+
+async function mergeAuthorized(api, number, rule, phase, commentId = null) {
   const commands = MERGE_COMMANDS[phase];
-  return Boolean(await eligibleIssue(api, number))
-    && await latestMaintainerCommand(api, number, rule.allowed_approvers, commands) === commands[0];
+  if (!await eligibleIssue(api, number)) return false;
+  const latest = await latestMaintainerComment(api, number, rule.allowed_approvers, commands, true);
+  return latest?.body.trim() === commands[0] && (commentId === null || latest.id === commentId);
+}
+
+function matchesAuthorizationPull(pr, repo, number, phase) {
+  if (pr?.state !== 'open' || pr.draft !== false || pr.base?.ref !== BASE
+      || pr.base?.repo?.full_name !== repo || pr.head?.repo?.full_name !== repo) return false;
+  const meta = classifyManagement(pr);
+  return meta.managed && !meta.error && meta.branch_rule && meta.issue_number === number && meta.phase === phase;
+}
+
+async function dispatchIssueAuthorization(api, config, event) {
+  const { issue, comment } = event;
+  const number = issue?.number;
+  if (event.action !== 'created' || issue?.pull_request || !positiveNumber(number)
+      || !positiveNumber(comment?.id) || comment.user?.type !== 'User' || typeof comment.body !== 'string') {
+    return skipped('事件不是 Issue 上的维护者授权留言');
+  }
+  const phase = Object.keys(MERGE_COMMANDS).find((key) => comment.body.trim() === MERGE_COMMANDS[key][0]);
+  if (!phase) return skipped('留言不是自动合并授权命令');
+  const merge = config.automation?.[phase === 'design' ? DESIGN_MERGE_STEP : CODE_MERGE_STEP];
+  if (merge?.enabled !== true || (phase === 'design' && config.automation?.[DESIGN_STEP]?.enabled !== true)
+      || !allowed(merge.allowed_approvers, comment.user.login)) {
+    return skipped('本阶段自动合并未启用或留言者不在授权白名单');
+  }
+  if (!await mergeAuthorized(api, number, merge, phase, comment.id)) return skipped('授权留言已撤回或不再是当前授权');
+  const candidates = [];
+  const readPage = (page) => api.request('GET', `/repos/${api.repo}/pulls?state=open&base=${BASE}&per_page=100&page=${page}`);
+  for await (const rows of listDeliveryPages(readPage)) {
+    for (const pr of rows) {
+      if (matchesAuthorizationPull(pr, api.repo, number, phase)) candidates.push(pr.number);
+    }
+  }
+  if (candidates.length !== 1 || !positiveNumber(candidates[0])) return skipped('未找到唯一对应的纳管 PR');
+  const pr = await api.getPull(candidates[0]);
+  if (pr?.number !== candidates[0] || !matchesAuthorizationPull(pr, api.repo, number, phase) || !SHA.test(pr.head?.sha || '')) {
+    return skipped('对应 PR 的当前状态或 HEAD 无法确认');
+  }
+  const inputs = { pr_number: String(pr.number), head_sha: pr.head.sha, authorization_comment_id: String(comment.id) };
+  await api.dispatchWorkflow('tri-agent-auto.yml', BASE, inputs);
+  return { outcome: 'dispatched', message: `已派发 PR #${pr.number} 的合并检查`, inputs };
 }
 
 async function finishCodeMerge(api, pr, number, config, alert) {
@@ -267,11 +310,14 @@ export function mergeApprovedDesign(options) {
 
 export async function mergeApprovedPull({
   api, config, prNumber, sha, paused = false, alert = async () => {}, waitForRetry = wait, expectedPhase = null,
+  authorizationCommentId = null,
 }) {
   if (paused || (config.automation?.[DESIGN_MERGE_STEP]?.enabled !== true && config.automation?.[CODE_MERGE_STEP]?.enabled !== true)) {
     return skipped('设计和代码自动合并未启用或自动接力已暂停');
   }
-  if (!positiveNumber(prNumber) || !SHA.test(sha || '')) return skipped('缺少有效 PR 编号或 HEAD');
+  if (!positiveNumber(prNumber) || !SHA.test(sha || '') || (authorizationCommentId !== null && !positiveNumber(authorizationCommentId))) {
+    return skipped('缺少有效 PR 编号、HEAD 或授权留言编号');
+  }
   const pr = await api.getPull(prNumber);
   const meta = classifyManagement(pr);
   if (pr.number !== prNumber || pr.base?.ref !== BASE || pr.base?.repo?.full_name !== api.repo
@@ -306,7 +352,8 @@ export async function mergeApprovedPull({
     return finishMerge(pr);
   }
   if (pr.state !== 'open' || pr.draft !== false) return skipped('PR 为草稿或未打开');
-  const authorized = await mergeAuthorized(api, issueNumber, merge, phase);
+  const authorized = await mergeAuthorized(api, issueNumber, merge, phase, authorizationCommentId);
+  if (authorizationCommentId !== null && !authorized) return skipped('PR 缺少当前有效的维护者授权');
   if (design && !authorized) return skipped('设计 PR 缺少维护者授权');
   if (!design && !await eligibleIssue(api, issueNumber)) return skipped('关联 Issue 未打开');
   const original = {
@@ -337,14 +384,15 @@ export async function mergeApprovedPull({
       || gate.review_epoch !== meta.review_epoch) return skipped('当前有效轮次没有两份真实批准');
   await commentOnce(api, prNumber, marker, `已核对自动合并资格：HEAD ${sha}，关联议题 #${issueNumber}。`);
   const current = await readMergeability(api, original, await api.getPull(prNumber), waitForRetry);
-  if (!sameOpenPull(current, original)
-      || !await mergeAuthorized(api, issueNumber, merge, phase) || !await hasGreenChecks(api, sha)) {
-    return skipped(`${design ? '设计' : '代码'} PR、授权或检查状态已变化，跳过合并`);
+  if (!sameOpenPull(current, original) || !await hasGreenChecks(api, sha)) {
+    return skipped(`${design ? '设计' : '代码'} PR 或检查状态已变化，跳过合并`);
   }
   if (!design && await api.hasClosingIssueLinks(prNumber)) return skipped('PR 新增了 GitHub 自动关单关联');
   const finalBlock = await mergeBlock(api, current, alert, issueNumber, phase);
   if (finalBlock) return finalBlock;
   if (await api.getBranchHead(BASE) !== mainSha) return skipped('当前 main 已变化，重新核验后再合并');
+  // 授权可独立撤回。完成其他远端检查后，在发出合并请求前最后回读。
+  if (!await mergeAuthorized(api, issueNumber, merge, phase, authorizationCommentId)) return skipped('当前授权已变化，跳过合并');
   let merged;
   try {
     merged = await api.squashPull(prNumber, sha, issueNumber, phase);
@@ -367,6 +415,7 @@ export async function handleAutomation({
 }) {
   if (paused) return skipped('TRI_AGENT_AUTO_PAUSED=true，自动接力已暂停');
   if (event.repository?.full_name !== api.repo) return skipped('事件仓库不匹配');
+  if (eventName === 'issue_comment') return dispatchIssueAuthorization(api, config, event);
   const automation = config.automation;
   if (eventName === 'issues' && ['opened', 'labeled'].includes(event.action)) {
     const rule = automation?.[ISSUE_STEP];
@@ -481,8 +530,13 @@ async function main() {
   if (process.argv[2] === 'merge-approved' && !/^[1-9][0-9]*$/.test(event.inputs?.pr_number || '')) {
     throw new Error('PR 编号无效');
   }
+  const commentId = event.inputs?.authorization_comment_id;
+  if (process.argv[2] === 'merge-approved' && commentId && !/^[1-9][0-9]*$/.test(commentId)) {
+    throw new Error('授权留言编号无效');
+  }
   const result = process.argv[2] === 'merge-approved'
-    ? await mergeApprovedPull({ api, config, prNumber: Number(event.inputs?.pr_number), sha: event.inputs?.head_sha, alert })
+    ? await mergeApprovedPull({ api, config, prNumber: Number(event.inputs?.pr_number), sha: event.inputs?.head_sha, alert,
+      authorizationCommentId: commentId ? Number(commentId) : null })
     : await handleAutomation({ api, config, eventName: process.env.GITHUB_EVENT_NAME, event, alert });
   console.log(result.message);
 }
