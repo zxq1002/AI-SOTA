@@ -554,6 +554,16 @@ test('validateChangedPaths：代码阶段拒绝控制面与敏感路径', () => 
   }
 });
 
+test('validateChanges：仅放行普通的部署环境配置模板，继续拦截实际配置及相似路径', () => {
+  const template = 'deploy/deploy.env.example';
+  assert.deepEqual(validateChangedPaths('code', [template]), []);
+  for (const file of ['deploy/deploy.env', 'deploy/deploy.env.local', `${template}.bak`, `${template}/local`]) {
+    assert.match(validateChangedPaths('code', [file]).join('\n'), /禁止自动修改控制面或敏感路径/);
+  }
+  const symlink = [{ path: template, oldMode: '100644', newMode: '120000', status: 'T' }];
+  assert.match(validateChanges('code', 153, symlink).errors.join('\n'), /符号链接/);
+});
+
 test('parseRawDiff/validateChanges：封堵非 ASCII、重命名、符号链接与子目录 .env 绕过', () => {
   const raw = [
     ':000000 100644 000 111 A\0.github/workflows/中文.yml\0',
