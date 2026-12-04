@@ -78,6 +78,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM|SUBSCRIPTION_DAILY_MAX) ;;
     PUSHPLUS_TOKEN|PUSHPLUS_CHANNEL) ;;
     DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_REPO_REF|DISCUSS_AGENTS_UPDATE|DISCUSS_PLUGIN_UPDATE|DISCUSS_HOST_MODEL|DISCUSS_BWRAP_APPARMOR|PUBLIC_URL) ;;
+    BACKUP_REMOTE_ENABLED|BACKUP_REMOTE_ENDPOINT|BACKUP_REMOTE_REGION|BACKUP_REMOTE_BUCKET|BACKUP_REMOTE_PREFIX|BACKUP_REMOTE_SCHEDULE) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -141,6 +142,13 @@ DISCUSS_PLUGIN_UPDATE="${DISCUSS_PLUGIN_UPDATE:-true}"
 DISCUSS_HOST_MODEL="${DISCUSS_HOST_MODEL:-}"
 # Codex 只读沙箱所需的 AppArmor 配置（Ubuntu 官方 bwrap-userns-restrict）；false 时按部署前基线撤销
 DISCUSS_BWRAP_APPARMOR="${DISCUSS_BWRAP_APPARMOR:-true}"
+# 数据库异地备份上传（OCI Object Storage）：默认关闭；实际密钥只在目标主机 /etc/ai-sota-backup.env
+BACKUP_REMOTE_ENABLED="${BACKUP_REMOTE_ENABLED:-false}"
+BACKUP_REMOTE_ENDPOINT="${BACKUP_REMOTE_ENDPOINT:-}"
+BACKUP_REMOTE_REGION="${BACKUP_REMOTE_REGION:-}"
+BACKUP_REMOTE_BUCKET="${BACKUP_REMOTE_BUCKET:-}"
+BACKUP_REMOTE_PREFIX="${BACKUP_REMOTE_PREFIX-db/}"
+BACKUP_REMOTE_SCHEDULE="${BACKUP_REMOTE_SCHEDULE:-*-*-* 03:30:00}"
 $SKIP_AGENTS && DISCUSS_AGENTS_UPDATE=false
 if [ "$DISCUSS_ENABLED" = "true" ]; then
   [[ "$DISCUSS_USER" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "DISCUSS_USER 须为合法的 Linux 用户名"
@@ -151,6 +159,35 @@ if [ "$DISCUSS_ENABLED" = "true" ]; then
   [ -z "$DISCUSS_HOST_MODEL" ] || [[ "$DISCUSS_HOST_MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(\[[a-z0-9]{1,8}\])?$ ]] \
     || die "DISCUSS_HOST_MODEL 须为模型名称（如 claude-opus-5-5），只能包含字母、数字和 . _ : -"
   case "$DISCUSS_BWRAP_APPARMOR" in true|false) ;; *) die "DISCUSS_BWRAP_APPARMOR 须为 true 或 false" ;; esac
+fi
+
+# 异地上传只在启用时校验必要配置；实际 OCI 密钥不经过本脚本。
+case "$BACKUP_REMOTE_ENABLED" in
+  true|false) ;;
+  *) die "BACKUP_REMOTE_ENABLED 须为 true 或 false" ;;
+esac
+if [ "$BACKUP_REMOTE_ENABLED" = "true" ]; then
+  [ -n "$BACKUP_REMOTE_ENDPOINT" ] || die "启用异地上传须设置 BACKUP_REMOTE_ENDPOINT"
+  case "$BACKUP_REMOTE_ENDPOINT" in
+    https://?*) ;;
+    *) die "BACKUP_REMOTE_ENDPOINT 必须是 HTTPS 地址（OCI S3 兼容端点）" ;;
+  esac
+  case "$BACKUP_REMOTE_ENDPOINT" in
+    *[[:space:]\'\"]*|*\\*) die "BACKUP_REMOTE_ENDPOINT 含非法字符" ;;
+  esac
+  [ -n "$BACKUP_REMOTE_REGION" ] || die "启用异地上传须设置 BACKUP_REMOTE_REGION"
+  case "$BACKUP_REMOTE_REGION" in
+    *[[:space:]/]*) die "BACKUP_REMOTE_REGION 含非法字符" ;;
+  esac
+  [ -n "$BACKUP_REMOTE_BUCKET" ] || die "启用异地上传须设置 BACKUP_REMOTE_BUCKET"
+  case "$BACKUP_REMOTE_BUCKET" in
+    *[[:space:]/]*) die "BACKUP_REMOTE_BUCKET 含非法字符" ;;
+  esac
+  case "$BACKUP_REMOTE_PREFIX" in
+    *$'\n'*|*$'\r'*) die "BACKUP_REMOTE_PREFIX 不能包含换行" ;;
+  esac
+  [[ "$BACKUP_REMOTE_SCHEDULE" =~ ^[A-Za-z0-9*:,./~ -]+$ ]] \
+    || die "BACKUP_REMOTE_SCHEDULE 须为 systemd OnCalendar 表达式（如 *-*-* 03:30:00）"
 fi
 
 if [ "$DOMAIN" = ":80" ] || [ "${DOMAIN#http://}" != "$DOMAIN" ]; then
@@ -389,6 +426,71 @@ cmd_backup() {
   local name="${file##*/}"
   rsh "$SUDO cat '$DEPLOY_DIR/data/backups/$name'" > "$ROOT/backups/$name"
   ok "已下载到 backups/${name}（$(du -h "$ROOT/backups/$name" | cut -f1)）"
+}
+
+# 启用异地上传前检查宿主机依赖与凭据文件；只在本地配置开启时连接服务器执行。
+check_backup_remote_prereqs() {
+  [ "$BACKUP_REMOTE_ENABLED" = "true" ] || return 0
+  local missing
+  missing=$(rsh "for c in rclone python3 gzip; do command -v \$c >/dev/null 2>&1 || printf '%s ' \$c; done") \
+    || die "无法检查服务器上的异地上传依赖"
+  [ -z "$missing" ] || die "启用异地上传前请在目标主机安装：${missing% }"
+  rsh "test -f /etc/ai-sota-backup.env" \
+    || die "启用异地上传前请先在目标主机创建 /etc/ai-sota-backup.env（root:root 0600），实际 OCI 密钥只放该文件"
+  local mode
+  mode=$(rsh "stat -c '%U:%G:%a' /etc/ai-sota-backup.env 2>/dev/null") \
+    || die "无法读取 /etc/ai-sota-backup.env 权限"
+  [ "$mode" = "root:root:600" ] \
+    || die "/etc/ai-sota-backup.env 必须为 root:root 0600（当前 ${mode:-未知}）"
+  rsh "grep -Eq '^(OCI_ACCESS_KEY_ID|RCLONE_CONFIG_OCIBACKUP_ACCESS_KEY_ID)=.' /etc/ai-sota-backup.env && grep -Eq '^(OCI_SECRET_ACCESS_KEY|RCLONE_CONFIG_OCIBACKUP_SECRET_ACCESS_KEY)=.' /etc/ai-sota-backup.env" \
+    || die "/etc/ai-sota-backup.env 缺少 OCI_ACCESS_KEY_ID 或 OCI_SECRET_ACCESS_KEY（也兼容 rclone 的 RCLONE_CONFIG_OCIBACKUP_* 命名）"
+}
+
+# 停用时只停止并禁用定时器；启用时安装上传脚本、非敏感配置与 systemd 单元。
+apply_backup_remote() {
+  if [ "$BACKUP_REMOTE_ENABLED" != "true" ]; then
+    rsh "$SUDO systemctl disable --now ai-sota-backup-remote.timer >/dev/null 2>&1" || true
+    return 0
+  fi
+  check_backup_remote_prereqs
+  local stage="$DEPLOY_DIR/.backup-remote-upload" cfg timer
+  cfg=$(mktemp) || die "无法创建异地上传配置文件"
+  timer=$(mktemp) || { rm -f "$cfg"; die "无法创建异地上传定时器文件"; }
+  {
+    printf '# 由 deploy.sh 写入的非敏感配置；实际 OCI 密钥只在 /etc/ai-sota-backup.env（root:root 0600）\n'
+    printf 'BACKUP_REMOTE_ENABLED=true\n'
+    printf 'BACKUP_REMOTE_BACKUP_DIR=%s/data/backups\n' "$DEPLOY_DIR"
+    printf 'BACKUP_REMOTE_SITE_ENV=%s/.env\n' "$DEPLOY_DIR"
+    printf 'BACKUP_REMOTE_ENDPOINT=%s\n' "$BACKUP_REMOTE_ENDPOINT"
+    printf 'BACKUP_REMOTE_REGION=%s\n' "$BACKUP_REMOTE_REGION"
+    printf 'BACKUP_REMOTE_BUCKET=%s\n' "$BACKUP_REMOTE_BUCKET"
+    printf 'BACKUP_REMOTE_PREFIX=%s\n' "$BACKUP_REMOTE_PREFIX"
+  } > "$cfg"
+  awk -v schedule="$BACKUP_REMOTE_SCHEDULE" '{ if ($0 ~ /^OnCalendar=/) print "OnCalendar=" schedule; else print }' \
+    "$ROOT/deploy/backup-remote.timer" > "$timer"
+  rsh "rm -rf '$stage' && mkdir -p '$stage' && chmod 700 '$stage'" \
+    || { rm -f "$cfg" "$timer"; die "无法准备异地上传安装目录"; }
+  if ! rcp "$ROOT/deploy/backup-remote.sh" "$stage/backup-remote.sh" \
+    || ! rcp "$ROOT/deploy/backup-remote.service" "$stage/backup-remote.service" \
+    || ! rcp "$timer" "$stage/backup-remote.timer" \
+    || ! rcp "$cfg" "$stage/backup-remote.env"; then
+    rm -f "$cfg" "$timer"
+    rsh "rm -rf '$stage'" || true
+    die "上传异地上传组件失败"
+  fi
+  rm -f "$cfg" "$timer"
+  rsh "$SUDO install -d -m 755 -o root -g root /usr/local/lib/ai-sota" \
+    && rsh "$SUDO install -m 755 -o root -g root '$stage/backup-remote.sh' /usr/local/lib/ai-sota/backup-remote.sh" \
+    && rsh "$SUDO install -m 644 -o root -g root '$stage/backup-remote.service' /etc/systemd/system/ai-sota-backup-remote.service" \
+    && rsh "$SUDO install -m 644 -o root -g root '$stage/backup-remote.timer' /etc/systemd/system/ai-sota-backup-remote.timer" \
+    && rsh "$SUDO install -m 640 -o root -g root '$stage/backup-remote.env' /etc/ai-sota-backup-remote.env" \
+    || { rsh "rm -rf '$stage'" || true; die "安装异地上传组件失败"; }
+  rsh "rm -rf '$stage'" || true
+  rsh "$SUDO systemctl daemon-reload" || die "无法重新加载 systemd 配置"
+  rsh "$SUDO systemctl enable --now ai-sota-backup-remote.timer >/dev/null 2>&1" \
+    && rsh "$SUDO systemctl restart ai-sota-backup-remote.timer" \
+    || die "无法启用异地上传定时器"
+  ok "数据库异地上传已启用（${BACKUP_REMOTE_SCHEDULE}）"
 }
 
 cmd_reset_password() {
@@ -670,6 +772,7 @@ cmd_deploy() {
   if remote_discussion_installed && [ "$DISCUSS_ENABLED" != "true" ]; then
     die "远端已安装执行器，但本地 DISCUSS_ENABLED 未开启，请先对齐部署配置，禁止仅切换站点"
   fi
+  check_backup_remote_prereqs
   local arch
   arch=$(rsh uname -m)
   case "$arch" in
@@ -1027,6 +1130,7 @@ except Exception as e:
   if compose up -d --remove-orphans 2>&1 | tail -4 && wait_healthy; then
     ok "服务健康"
     reload_caddy
+    apply_backup_remote
   else
     warn "新版本健康检查未通过，最近日志："
     compose logs --tail 40 app || true

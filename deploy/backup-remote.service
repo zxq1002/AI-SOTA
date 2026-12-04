@@ -1,0 +1,27 @@
+[Unit]
+Description=AI-SOTA 本地数据库快照上传至 OCI Object Storage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ai-sota/backup-remote.sh
+# 实际 OCI 密钥只放在 root:root 0600 的目标主机文件；上传脚本同样从该路径读取。
+EnvironmentFile=-/etc/ai-sota-backup.env
+User=root
+Group=root
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+NoNewPrivileges=true
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

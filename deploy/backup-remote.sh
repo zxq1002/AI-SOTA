@@ -1,0 +1,336 @@
+#!/usr/bin/env bash
+# 将站点已有的本地 SQLite 快照只读复制、校验、压缩后单向上传到 OCI Object Storage（S3 兼容接口）。
+#
+# 本脚本由 systemd 定时器以 root 运行，只读取部署目录 data/backups/ 中已有的
+# site-YYYYMMDD-HHMMSS.db，不调用应用备份命令，不生成或轮转本地快照。
+# 非敏感配置来自 /etc/ai-sota-backup-remote.env（由 deploy.sh 写入），
+# 实际 OCI 访问密钥只从 /etc/ai-sota-backup.env（root:root 0600）读取。
+#
+# 运维子命令（不访问网络、不读取凭据）：
+#   backup-remote.sh lifecycle-pattern [前缀]   输出 OCI 完整对象键过滤模式
+#   backup-remote.sh object-key <快照名> [前缀] 输出站点快照映射后的对象键
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+BACKUP_REMOTE_CONFIG="${BACKUP_REMOTE_CONFIG:-/etc/ai-sota-backup-remote.env}"
+BACKUP_REMOTE_CREDENTIALS="${BACKUP_REMOTE_CREDENTIALS:-/etc/ai-sota-backup.env}"
+BACKUP_REMOTE_ENABLED="${BACKUP_REMOTE_ENABLED:-false}"
+BACKUP_REMOTE_BACKUP_DIR="${BACKUP_REMOTE_BACKUP_DIR:-}"
+BACKUP_REMOTE_ENDPOINT="${BACKUP_REMOTE_ENDPOINT:-}"
+BACKUP_REMOTE_REGION="${BACKUP_REMOTE_REGION:-}"
+BACKUP_REMOTE_BUCKET="${BACKUP_REMOTE_BUCKET:-}"
+BACKUP_REMOTE_PREFIX="${BACKUP_REMOTE_PREFIX-db/}"
+BACKUP_REMOTE_SITE_ENV="${BACKUP_REMOTE_SITE_ENV:-}"
+BACKUP_REMOTE_SETTLE_SECONDS="${BACKUP_REMOTE_SETTLE_SECONDS:-2}"
+PUSHPLUS_TOKEN="${PUSHPLUS_TOKEN:-}"
+PUSHPLUS_CHANNEL="${PUSHPLUS_CHANNEL:-}"
+OCI_ACCESS_KEY_ID="${OCI_ACCESS_KEY_ID:-}"
+OCI_SECRET_ACCESS_KEY="${OCI_SECRET_ACCESS_KEY:-}"
+
+OBJECT_NAME_PATTERN='ai-sota-db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].sqlite.gz'
+TMP_DIR=""
+
+log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+err() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+
+usage() {
+  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# 安全读取 KEY=VALUE 文件：不 source、不执行内容，只接受本功能使用的变量前缀。
+load_env_file() {
+  local file="$1" line key val
+  [ -n "$file" ] && [ -r "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|\#*) continue ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    key="${line%%=*}"
+    key="${key//[[:space:]]/}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    case "$key" in
+      BACKUP_REMOTE_*|OCI_ACCESS_KEY_ID|OCI_SECRET_ACCESS_KEY|PUSHPLUS_*|RCLONE_CONFIG_OCIBACKUP_*) ;;
+      *) continue ;;
+    esac
+    val="${line#*=}"
+    val="${val%$'\r'}"
+    case "$val" in
+      \"*\") val="${val#\"}"; val="${val%\"}" ;;
+      \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    printf -v "$key" '%s' "$val"
+  done < "$file"
+}
+
+cleanup() {
+  if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then rm -rf -- "$TMP_DIR"; fi
+}
+trap cleanup EXIT
+
+# 按 OCI 对象名过滤规则转义前缀：在 * ? [ ] \ 前各加一个反斜杠。
+escape_prefix() {
+  local prefix="$1" out="" ch i
+  for ((i = 0; i < ${#prefix}; i++)); do
+    ch="${prefix:i:1}"
+    case "$ch" in
+      '*'|'?'|'['|']'|\\ ) out+="\\$ch" ;;
+      *) out+="$ch" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+normalize_prefix() {
+  local prefix="$1"
+  if [ -z "$prefix" ]; then
+    printf ''
+  elif [ "${prefix%/}" = "$prefix" ]; then
+    printf '%s/' "$prefix"
+  else
+    printf '%s' "$prefix"
+  fi
+}
+
+lifecycle_pattern() {
+  local prefix
+  prefix="$(normalize_prefix "${1:-$BACKUP_REMOTE_PREFIX}")"
+  printf '%s%s\n' "$(escape_prefix "$prefix")" "$OBJECT_NAME_PATTERN"
+}
+
+object_key() {
+  local name="$1" prefix stamp
+  prefix="$(normalize_prefix "${2:-$BACKUP_REMOTE_PREFIX}")"
+  [[ "$name" =~ ^site-([0-9]{8}-[0-9]{6})\.db$ ]] || return 1
+  stamp="${BASH_REMATCH[1]}"
+  printf '%sai-sota-db-%s.sqlite.gz\n' "$prefix" "$stamp"
+}
+
+read_env_value() {
+  local file="$1" key="$2" line
+  [ -n "$file" ] && [ -r "$file" ] || return 0
+  line="$(grep -m1 "^${key}=" "$file" 2>/dev/null || true)"
+  [ -n "$line" ] || return 0
+  line="${line#*=}"
+  line="${line%$'\r'}"
+  case "$line" in
+    \"*\") line="${line#\"}"; line="${line%\"}" ;;
+    \'*\') line="${line#\'}"; line="${line%\'}" ;;
+  esac
+  printf '%s' "$line"
+}
+
+# 告警只包含固定阶段和脱敏后的说明；令牌经标准输入发送，不进入命令行或日志。
+send_alert() {
+  local stage="$1" token channel title content
+  token="${PUSHPLUS_TOKEN:-}"
+  if [ -z "$token" ]; then token="$(read_env_value "$BACKUP_REMOTE_SITE_ENV" PUSHPLUS_TOKEN)"; fi
+  if [ -z "$token" ]; then
+    log "未配置 PUSHPLUS_TOKEN，跳过告警"
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    log "缺少 curl，跳过告警"
+    return 0
+  fi
+  channel="${PUSHPLUS_CHANNEL:-$(read_env_value "$BACKUP_REMOTE_SITE_ENV" PUSHPLUS_CHANNEL)}"
+  case "$channel" in cmcc|wechat) ;; *) channel=cmcc ;; esac
+  title="AI-SOTA 数据库异地上传失败"
+  content="阶段：${stage}。请登录目标主机执行 journalctl -u ai-sota-backup-remote.service 查看脱敏日志。"
+  if printf '{"token":"%s","title":"%s","content":"%s","template":"txt","channel":"%s"}' \
+      "$token" "$title" "$content" "$channel" \
+      | curl -fsS --max-time 15 -H 'Content-Type: application/json' --data-binary @- \
+        https://www.pushplus.plus/send >/dev/null 2>&1; then
+    log "PushPlus 告警已发送"
+  else
+    log "PushPlus 告警发送失败"
+  fi
+}
+
+fail() {
+  local stage="$1"
+  err "失败：${stage}"
+  send_alert "$stage"
+  exit 1
+}
+
+validate_config() {
+  local missing=()
+  [ -d "$BACKUP_REMOTE_BACKUP_DIR" ] || missing+=("BACKUP_REMOTE_BACKUP_DIR（目录不存在）")
+  [ -n "$BACKUP_REMOTE_ENDPOINT" ] || missing+=("BACKUP_REMOTE_ENDPOINT")
+  [ -n "$BACKUP_REMOTE_REGION" ] || missing+=("BACKUP_REMOTE_REGION")
+  [ -n "$BACKUP_REMOTE_BUCKET" ] || missing+=("BACKUP_REMOTE_BUCKET")
+  if [ "${#missing[@]}" -gt 0 ]; then
+    err "异地上传配置不完整：${missing[*]}"
+    exit 1
+  fi
+  case "$BACKUP_REMOTE_ENDPOINT" in
+    https://?*) ;;
+    *) err "BACKUP_REMOTE_ENDPOINT 必须是 HTTPS 地址"; exit 1 ;;
+  esac
+  case "$BACKUP_REMOTE_ENDPOINT" in
+    *[[:space:]\'\"]*|*\\*) err "BACKUP_REMOTE_ENDPOINT 含非法字符"; exit 1 ;;
+  esac
+  case "$BACKUP_REMOTE_REGION" in
+    *[[:space:]/]*) err "BACKUP_REMOTE_REGION 含非法字符"; exit 1 ;;
+  esac
+  case "$BACKUP_REMOTE_BUCKET" in
+    *[[:space:]/]*) err "BACKUP_REMOTE_BUCKET 含非法字符"; exit 1 ;;
+  esac
+  case "$BACKUP_REMOTE_PREFIX" in
+    *$'\n'*|*$'\r'*) err "BACKUP_REMOTE_PREFIX 不能包含换行"; exit 1 ;;
+  esac
+  [ -n "$OCI_ACCESS_KEY_ID" ] && [ -n "$OCI_SECRET_ACCESS_KEY" ] \
+    || { err "缺少 OCI_ACCESS_KEY_ID 或 OCI_SECRET_ACCESS_KEY（应仅配置在 $BACKUP_REMOTE_CREDENTIALS）"; exit 1; }
+}
+
+check_credentials_permissions() {
+  # 以 root 运行时凭据文件必须是 root:root 0600；非 root 的本地测试不强制属主。
+  [ "$(id -u)" = "0" ] || return 0
+  local mode
+  mode="$(stat -c '%U:%G:%a' "$BACKUP_REMOTE_CREDENTIALS" 2>/dev/null || true)"
+  [ "$mode" = "root:root:600" ] \
+    || { err "凭据文件 $BACKUP_REMOTE_CREDENTIALS 必须为 root:root 0600"; exit 1; }
+}
+
+pick_latest_backup() {
+  local dir="$1" f name best=""
+  for f in "$dir"/site-*.db; do
+    [ -e "$f" ] || continue
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    name="${f##*/}"
+    [[ "$name" =~ ^site-[0-9]{8}-[0-9]{6}\.db$ ]] || continue
+    if [ -z "$best" ] || [[ "$name" > "${best##*/}" ]]; then best="$f"; fi
+  done
+  [ -n "$best" ] || return 1
+  printf '%s\n' "$best"
+}
+
+validate_snapshot() {
+  local file="$1"
+  python3 - "$file" <<'PY'
+import sqlite3
+import sys
+
+path = sys.argv[1]
+try:
+    connection = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
+    try:
+        row = connection.execute("PRAGMA integrity_check").fetchone()
+        if not row or row[0] != "ok":
+            sys.exit(2)
+        meta = connection.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        if not meta or not str(meta[0]).strip():
+            sys.exit(3)
+    finally:
+        connection.close()
+except sqlite3.Error:
+    sys.exit(4)
+except Exception:
+    sys.exit(5)
+PY
+}
+
+run_upload() {
+  load_env_file "$BACKUP_REMOTE_CONFIG"
+  load_env_file "$BACKUP_REMOTE_CREDENTIALS"
+
+  # 兼容直接使用 rclone 环境变量命名的凭据文件。
+  [ -n "$OCI_ACCESS_KEY_ID" ] || OCI_ACCESS_KEY_ID="${RCLONE_CONFIG_OCIBACKUP_ACCESS_KEY_ID:-}"
+  [ -n "$OCI_SECRET_ACCESS_KEY" ] || OCI_SECRET_ACCESS_KEY="${RCLONE_CONFIG_OCIBACKUP_SECRET_ACCESS_KEY:-}"
+  [ -n "$BACKUP_REMOTE_ENDPOINT" ] || BACKUP_REMOTE_ENDPOINT="${RCLONE_CONFIG_OCIBACKUP_ENDPOINT:-}"
+  [ -n "$BACKUP_REMOTE_REGION" ] || BACKUP_REMOTE_REGION="${RCLONE_CONFIG_OCIBACKUP_REGION:-}"
+  # 凭据只保留在脚本内，按需传给 rclone；不要让 Python、gzip、curl 等子进程继承。
+  export -n OCI_ACCESS_KEY_ID OCI_SECRET_ACCESS_KEY \
+    RCLONE_CONFIG_OCIBACKUP_ACCESS_KEY_ID RCLONE_CONFIG_OCIBACKUP_SECRET_ACCESS_KEY 2>/dev/null || true
+
+  if [ "$BACKUP_REMOTE_ENABLED" != "true" ]; then
+    log "异地上传未启用，跳过"
+    return 0
+  fi
+
+  validate_config
+  check_credentials_permissions
+
+  command -v rclone >/dev/null 2>&1 || { err "缺少 rclone，无法上传"; exit 1; }
+  command -v python3 >/dev/null 2>&1 || { err "缺少 python3，无法校验 SQLite 快照"; exit 1; }
+  command -v gzip >/dev/null 2>&1 || { err "缺少 gzip，无法压缩快照"; exit 1; }
+
+  local snapshot name settle before after
+  snapshot="$(pick_latest_backup "$BACKUP_REMOTE_BACKUP_DIR")" \
+    || fail "没有可用的本地快照"
+  name="${snapshot##*/}"
+
+  settle="$BACKUP_REMOTE_SETTLE_SECONDS"
+  [[ "$settle" =~ ^[0-9]+$ ]] || settle=2
+  before="$(stat -c '%s:%Y' -- "$snapshot")" || fail "无法读取最新快照"
+  if [ "$settle" -gt 0 ]; then sleep "$settle"; fi
+  after="$(stat -c '%s:%Y' -- "$snapshot")" || fail "无法读取最新快照"
+  [ "$before" = "$after" ] || fail "最新快照仍在写入"
+
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ai-sota-backup-remote.XXXXXX")" \
+    || fail "无法创建临时目录"
+  chmod 700 "$TMP_DIR"
+
+  local bytes avail
+  bytes="$(stat -c '%s' -- "$snapshot")" || fail "无法读取最新快照大小"
+  avail="$(df -Pk "$TMP_DIR" 2>/dev/null | awk 'NR == 2 { print $4 * 1024 }' || true)"
+  if [ -n "$avail" ] && [ "$avail" -lt "$((bytes * 3))" ]; then
+    fail "临时磁盘余量不足"
+  fi
+
+  local copy="$TMP_DIR/$name" object object_path gz
+  object="$(object_key "$name")" || fail "快照文件名不符合命名规则"
+  cp -- "$snapshot" "$copy" || fail "复制快照失败"
+  chmod 600 "$copy"
+  after="$(stat -c '%s:%Y' -- "$snapshot")" || fail "无法读取最新快照"
+  [ "$before" = "$after" ] || fail "复制期间快照仍在写入"
+
+  validate_snapshot "$copy" 2>/dev/null || fail "快照 SQLite 完整性或站点 schema 校验失败"
+
+  gz="$TMP_DIR/$(basename "$object")"
+  gzip -n -c -- "$copy" > "$gz" || fail "压缩快照失败"
+  chmod 600 "$gz"
+
+  object_path="ocibackup:${BACKUP_REMOTE_BUCKET}/${object}"
+  local rclone_err="$TMP_DIR/rclone.err" status=0
+  (
+    export RCLONE_CONFIG=/dev/null
+    export RCLONE_CACHE_DIR="$TMP_DIR/rclone-cache"
+    export RCLONE_RETRIES=2
+    export RCLONE_S3_NO_CHECK_BUCKET=true
+    export RCLONE_CONFIG_OCIBACKUP_TYPE=s3
+    export RCLONE_CONFIG_OCIBACKUP_PROVIDER=Other
+    export RCLONE_CONFIG_OCIBACKUP_ACCESS_KEY_ID="$OCI_ACCESS_KEY_ID"
+    export RCLONE_CONFIG_OCIBACKUP_SECRET_ACCESS_KEY="$OCI_SECRET_ACCESS_KEY"
+    export RCLONE_CONFIG_OCIBACKUP_ENDPOINT="$BACKUP_REMOTE_ENDPOINT"
+    export RCLONE_CONFIG_OCIBACKUP_REGION="$BACKUP_REMOTE_REGION"
+    export RCLONE_CONFIG_OCIBACKUP_FORCE_PATH_STYLE=true
+    export RCLONE_CONFIG_OCIBACKUP_LEAVE_PARTS_ON_ERROR=true
+    rclone copyto "$gz" "$object_path"
+  ) 2>"$rclone_err" || status=$?
+  if [ "$status" -ne 0 ]; then
+    fail "上传失败（rclone 退出码 ${status}）"
+  fi
+
+  log "已上传 ${object}"
+}
+
+main() {
+  local command="${1:-run}"
+  case "$command" in
+    run|'') load_env_file "$BACKUP_REMOTE_CONFIG"; run_upload ;;
+    lifecycle-pattern|--lifecycle-pattern|lifecycle-filter|--lifecycle-filter|--print-lifecycle-pattern)
+      load_env_file "$BACKUP_REMOTE_CONFIG"
+      lifecycle_pattern "${2:-$BACKUP_REMOTE_PREFIX}" ;;
+    object-key|--object-key|--object-name)
+      load_env_file "$BACKUP_REMOTE_CONFIG"
+      [ $# -ge 2 ] || { usage >&2; exit 2; }
+      object_key "$2" "${3:-$BACKUP_REMOTE_PREFIX}" ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

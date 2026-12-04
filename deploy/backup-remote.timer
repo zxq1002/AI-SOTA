@@ -1,0 +1,12 @@
+[Unit]
+Description=每日上传 AI-SOTA 数据库快照至 OCI Object Storage
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=15m
+AccuracySec=1m
+Unit=ai-sota-backup-remote.service
+
+[Install]
+WantedBy=timers.target
