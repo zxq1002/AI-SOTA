@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.54.0 · 更新日期 2026-12-03 · 返回 [README](README.md)
+> 当前版本 v1.54.1 · 更新日期 2026-12-03 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.54.1 | 2026-12-03 | 强化三工具设计/代码防过度设计与范围边界约束：① `.github/prompts/design.md` 明确 Builder 在修订遇到越界或高对抗要求时禁止盲目扩 scope 迎合，须写入非目标与决策点交维护者裁决；② `.github/prompts/review-design.md` 与 `review-code.md` 明确存量历史问题（非本 PR 引入）及 Issue 已排除威胁模型只能归入 `suggestions`、严禁列为 `blocking`，并禁止借局部安全不变量连环审计未触及的存量流程；③ `.github/ISSUE_TEMPLATE/feature-request.yml` 新增默认预填的「范围红线与适度设计约束」（`non_goals`）字段，避免建单遗漏非目标与威胁模型边界。补齐 `test/tri-agent-gate.test.js` 与 `test/tri-agent-auto.test.js` 回归断言。仅控制面提示词、Issue 模板与测试调整，无运行时或数据库迁移变更。 |
 | v1.54.0 | 2026-12-03 | 维护者在 Issue 授权后自动唤起对应 PR 的同一 SHA 合并检查，合并请求前再次核对授权，暂停留言可拦截尚未受理的排队检查。保留原标签、双审与改动范围门槛。 |
 | v1.53.0 | 2026-12-03 | 人工生产发布可按上次成功部署到本次实际验收提交的范围识别关联 Issue，保留手工指定和跳过关单。沿用健康与提交包含性核验，免部署关单保持独立。 |
 | v1.52.1 | 2026-12-03 | 清理 `scripts/ci/tri-agent-auto.mjs` 中向 `deploy.yml` 传入失效 `auto_merge_sha` 的自动部署派发分支与 `.github/tri-agent.json` 中已无消费者的 `code_merge_to_deploy.skip_agents` 配置：仅在免部署关单开启、代码改动需生产部署时跳过并提示等待人工触发（误开启 `code_merge_to_deploy` 时仅写入一次人工发布提示并跳过派发）；完整保留共用的 `no_deploy_paths`、`version_only_paths` 配置及校验逻辑，并同步更新 `docs/tri-agent-dev-workflow.md` 与 `test/tri-agent-auto.test.js`（Issue #163）。仅控制面与文档调整，无运行时或数据库迁移变更。 |
