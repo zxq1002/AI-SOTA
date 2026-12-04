@@ -1,6 +1,6 @@
 # 安全与敏感信息
 
-> 版本 v1.55.0 · 更新日期 2026-12-04 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.55.1 · 更新日期 2026-12-04 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 面向互联网的安全设计、报告内容的敏感信息检测与脱敏，以及代码仓库的去敏约束。讨论执行器的隔离与边界见[议题申请与讨论执行器 §6](discussion-worker.md#6-安全边界)。
 
@@ -106,7 +106,7 @@ flowchart LR
 | 执行器内部接口令牌 `DISCUSS_WORKER_TOKEN` | 服务器 `.env` 与 `/etc/ai-sota-discuss.env`（部署时在服务器生成，不经过本机） | 否 |
 | 三家模型 CLI 的登录资料 | 服务器模型用户（默认 `aidg`）家目录 | 否 |
 | 议题讨论过程产物 | 服务器 `DISCUSS_DIR/debates/`；会话日志在调度器私有目录 | 否（部署只上传讨论组项目中已提交的规约与脚本，不含 `debates/`） |
-| OCI Object Storage 备份上传访问密钥 | 目标主机 `/etc/ai-sota-backup.env`（由运维创建，`root:root 0600`），只由宿主机上传任务读取 | 否（不进入 `deploy.env`、Actions `DEPLOY_ENV`、Runner 工作区、容器、发布归档、命令行或日志） |
+| OCI Object Storage 备份上传访问密钥 | 目标主机 `/etc/ai-sota-backup.env`（由运维创建，`root:root 0600`），只由宿主机上传任务读取；部署启用前仅在该主机按上传脚本规则校验非空并返回结果，不把值传回本机 | 否（不进入 `deploy.env`、Actions `DEPLOY_ENV`、Runner 工作区、容器、发布归档、命令行或日志） |
 | GitHub Actions 部署凭据 | 仓库 Secrets：`DEPLOY_ENV`、`DEPLOY_SSH_KEY`、`DEPLOY_KNOWN_HOSTS` 等，见[部署与运维 §6](deployment.md#6-通过-github-actions-部署) | 否 |
 
 **提交前检查**：`scripts/check-sensitive.mjs` 在每次 `git commit` 时自动运行（`npm install` 会通过 `prepare` 脚本设置 `core.hooksPath=.githooks`），推送前再对全部已跟踪文件检查一次。以下情况会拦截：

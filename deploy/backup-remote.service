@@ -6,13 +6,14 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/ai-sota/backup-remote.sh
-# 实际 OCI 密钥只放在 root:root 0600 的目标主机文件；上传脚本同样从该路径读取。
-EnvironmentFile=-/etc/ai-sota-backup.env
+# 实际 OCI 密钥只放在 root:root 0600 的目标主机文件；由上传脚本在权限检查后读取，
+# 不使用 systemd 环境文件预载，避免在脚本检查前把整份文件载入服务环境。
 User=root
 Group=root
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
+# 只读保留 /home、/root 等目录可见，支持 DEPLOY_DIR 使用自定义绝对路径。
+ProtectHome=read-only
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

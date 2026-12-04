@@ -48,7 +48,12 @@ function setup() {
   const rcloneCapture = join(root, 'upload.gz');
   writeFileSync(join(bin, 'rclone'), `#!/usr/bin/env bash
 set -euo pipefail
-printf '%s\\n' "$@" > "$FAKE_RCLONE_LOG"
+{
+  printf '%s\\n' "$@"
+  for name in RCLONE_CONFIG_OCIBACKUP_FORCE_PATH_STYLE RCLONE_CONFIG_OCIBACKUP_LEAVE_PARTS_ON_ERROR RCLONE_S3_NO_CHECK_BUCKET; do
+    printf 'ENV:%s=%s\\n' "$name" "\${!name:-}"
+  done
+} > "$FAKE_RCLONE_LOG"
 for arg in "$@"; do
   if [ -f "$arg" ]; then cp "$arg" "$FAKE_RCLONE_CAPTURE"; break; fi
 done
@@ -60,6 +65,7 @@ exit "\${FAKE_RCLONE_EXIT:-0}"
 set -euo pipefail
 printf '%s\\n' "$@" > "$FAKE_CURL_ARGS"
 cat > "$FAKE_CURL_BODY"
+printf '%s\\n200' "\${FAKE_CURL_RESPONSE:-}"
 exit "\${FAKE_CURL_EXIT:-0}"
 `, { mode: 0o755 });
 
@@ -78,6 +84,7 @@ exit "\${FAKE_CURL_EXIT:-0}"
     FAKE_RCLONE_CAPTURE: rcloneCapture,
     FAKE_CURL_ARGS: curlArgs,
     FAKE_CURL_BODY: curlBody,
+    FAKE_CURL_RESPONSE: '{"code":200,"msg":"ok"}',
   };
   return { root, bin, backupDir, runTmp, config, credentials, env, rcloneLog, rcloneCapture, curlArgs, curlBody };
 }
@@ -94,9 +101,16 @@ test('异地上传只读取最新快照并完成校验、压缩与对象键映�
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /已上传 db\/ai-sota-db-20261204-010000\.sqlite\.gz/);
 
-  const args = readFileSync(ctx.rcloneLog, 'utf8').trim().split('\n');
+  const lines = readFileSync(ctx.rcloneLog, 'utf8').trim().split('\n');
+  const args = lines.filter((line) => !line.startsWith('ENV:'));
+  const rcloneEnv = Object.fromEntries(lines.filter((line) => line.startsWith('ENV:'))
+    .map((line) => line.slice(4).split('=')));
   assert.equal(args[0], 'copyto');
   assert.equal(args[2], 'ocibackup:test-bucket/db/ai-sota-db-20261204-010000.sqlite.gz');
+  assert.ok(args.includes('--no-update-modtime'), '重复上传不得回写远端对象元数据');
+  assert.equal(rcloneEnv.RCLONE_CONFIG_OCIBACKUP_FORCE_PATH_STYLE, 'true');
+  assert.equal(rcloneEnv.RCLONE_CONFIG_OCIBACKUP_LEAVE_PARTS_ON_ERROR, 'true');
+  assert.equal(rcloneEnv.RCLONE_S3_NO_CHECK_BUCKET, 'true');
   assert.deepEqual(gunzipSync(readFileSync(ctx.rcloneCapture)), before, '上传内容必须是原快照的 gzip');
   assert.deepEqual(readdirSync(ctx.backupDir), beforeNames, '本地备份列表不得改变');
   assert.deepEqual(readFileSync(backup), before, '本地快照内容不得改变');
@@ -121,7 +135,67 @@ test('无可用快照或校验失败时不上传，失败会告警', (t) => {
   const body = readFileSync(ctx.curlBody, 'utf8');
   assert.match(body, /test-push-token/);
   assert.doesNotMatch(body, /test-access-key|test-secret-key/);
+  assert.match(invalid.stdout, /PushPlus 告警已受理/);
   assert.doesNotMatch(`${invalid.stdout}${invalid.stderr}`, /test-access-key|test-secret-key|test-push-token/);
+});
+
+test('备份目录尚不存在时进入无快照告警分支', (t) => {
+  const ctx = setup();
+  t.after(() => rmSync(ctx.root, { recursive: true, force: true }));
+  rmSync(ctx.backupDir, { recursive: true, force: true });
+
+  const result = run([], { ...ctx.env, PUSHPLUS_TOKEN: 'te"st-token' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /没有可用的本地快照/);
+  assert.ok(!existsSync(ctx.rcloneLog), '无快照时不得调用 rclone');
+  assert.ok(existsSync(ctx.curlBody), '目录缺失也应发送告警');
+  const body = JSON.parse(readFileSync(ctx.curlBody, 'utf8'));
+  assert.equal(body.token, 'te"st-token', '告警 JSON 必须转义令牌中的引号');
+});
+
+test('临时磁盘余量只接受 df -Pk 的整数块数', (t) => {
+  const ctx = setup();
+  t.after(() => rmSync(ctx.root, { recursive: true, force: true }));
+  createDb(join(ctx.backupDir, 'site-20261204-010000.db'));
+  const fakeBin = join(ctx.root, 'df-bin');
+  mkdirSync(fakeBin, { recursive: true });
+  writeFileSync(join(fakeBin, 'df'), `#!/usr/bin/env bash
+printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' '/dev/sda1 100 10 1.2e+09 1% /tmp'
+`, { mode: 0o755 });
+
+  const result = run([], {
+    ...ctx.env,
+    PATH: `${fakeBin}:${ctx.env.PATH}`,
+    PUSHPLUS_TOKEN: 'test-push-token',
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /临时磁盘余量格式无效/);
+  assert.ok(!existsSync(ctx.rcloneLog), '余量字段无效时不得继续复制或上传');
+});
+
+test('PushPlus 返回 HTTP 200 但业务拒绝时记录发送失败', (t) => {
+  const ctx = setup();
+  t.after(() => rmSync(ctx.root, { recursive: true, force: true }));
+  writeFileSync(join(ctx.backupDir, 'site-20261204-010000.db'), 'not a sqlite database\n');
+
+  const result = run([], {
+    ...ctx.env,
+    PUSHPLUS_TOKEN: 'test-push-token',
+    FAKE_CURL_RESPONSE: '{"code":903,"msg":"token invalid"}',
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /PushPlus 告警发送失败/);
+  assert.doesNotMatch(result.stdout, /PushPlus 告警已受理/);
+});
+
+test('未配置 PushPlus 令牌时只记日志，不调用告警接口', (t) => {
+  const ctx = setup();
+  t.after(() => rmSync(ctx.root, { recursive: true, force: true }));
+
+  const result = run([], ctx.env);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /未配置 PUSHPLUS_TOKEN，跳过告警/);
+  assert.ok(!existsSync(ctx.curlArgs), '无令牌时不得调用 curl');
 });
 
 test('上传失败返回非零并告警，凭据不进入命令行或日志', (t) => {
@@ -256,7 +330,16 @@ test('部署模板与安装接线保持默认关闭且不在仓库接收 OCI 密
   const service = readFileSync('deploy/backup-remote.service', 'utf8');
   const timer = readFileSync('deploy/backup-remote.timer', 'utf8');
   assert.match(service, /ExecStart=\/usr\/local\/lib\/ai-sota\/backup-remote\.sh/);
-  assert.match(service, /EnvironmentFile=-\/etc\/ai-sota-backup\.env/);
+  assert.doesNotMatch(service, /^EnvironmentFile=/m, '不得让 systemd 在脚本检查权限前读取凭据文件');
+  assert.match(service, /ProtectHome=read-only/, '自定义 DEPLOY_DIR 位于 /home 时仍须只读可见');
+  assert.doesNotMatch(service, /ProtectHome=true/);
   assert.match(timer, /OnCalendar=\*-\*-\* 03:30:00/);
   assert.match(timer, /Persistent=true/);
+
+  assert.match(deploy, /BACKUP_REMOTE_SCHEDULE_RE=/, '调度正则须存入变量，避免未引用空格拆词');
+  assert.match(deploy, /systemd-analyze calendar/, '切站前须由目标机校验日历表达式');
+  assert.match(deploy, /systemd-analyze verify/, '切站前须校验待安装的 systemd 单元');
+  assert.match(deploy, /systemctl show -p LoadState --value ai-sota-backup-remote\.timer/, '停用只忽略 not-found');
+  assert.match(deploy, /install -m 644 -o root -g root '\$stage\/backup-remote\.env'/, '非敏感配置须允许普通运维用户读取');
+  assert.match(deploy, /rsh "\$SUDO bash -s"/, '凭据检查须经已探测的提权路径');
 });
