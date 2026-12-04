@@ -1,7 +1,7 @@
 # 部署与运维
 
-> 版本 v1.55.1 · 更新日期 2026-12-04 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-04；上行为项目版本日期。
+> 版本 v1.55.0 · 更新日期 2026-12-05 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-05；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -174,7 +174,14 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 1. **准备目标和凭据**：
 
    - 创建仅能访问备份专用私有桶、且没有对象删除权限的 OCI S3 兼容访问密钥。桶保持私有。
-   - IAM 策略按桶限定，分别授予桶级读取与对象级上传所需权限：桶级至少需要 `BUCKET_INSPECT`、`BUCKET_READ`（策略动词可用 `read buckets`）；对象级需要 `OBJECT_INSPECT`、`OBJECT_READ`、`OBJECT_CREATE`、`OBJECT_OVERWRITE`（策略动词可用 `use objects`，以 OCI 权限表为准），不要授予 `manage objects` 或任何包含 `OBJECT_DELETE` 的策略。首次上传前的对象探测、重复上传的覆盖判断以及大文件分片提交都可能读取对象或分片状态，只给 `OBJECT_CREATE` 会在这些步骤被拒；启用后必须用一次实际删除尝试确认返回权限拒绝。
+   - IAM 策略按桶限定。桶级用 `read buckets` 并通过 `where` 限定目标桶；对象级**不要使用 `use objects`**：该动词只包含 `OBJECT_INSPECT`、`OBJECT_READ`、`OBJECT_OVERWRITE`，不包含首次写入新对象和分片上传（`CreateMultipartUpload`/`UploadPart`/`CommitMultipartUpload`）所需的 `OBJECT_CREATE`。须改用 `manage objects` 并以 `request.permission` 白名单收窄到 `OBJECT_INSPECT`、`OBJECT_READ`、`OBJECT_CREATE`、`OBJECT_OVERWRITE`，禁止授予无条件 `manage objects` 或任何 `OBJECT_DELETE`/`OBJECT_VERSION_DELETE`。最小策略示例（替换组、区间与桶名）：
+
+     ```text
+     Allow group <group> to read buckets in compartment <compartment> where target.bucket.name='<bucket>'
+     Allow group <group> to manage objects in compartment <compartment> where all {target.bucket.name='<bucket>', any {request.permission='OBJECT_INSPECT', request.permission='OBJECT_READ', request.permission='OBJECT_CREATE', request.permission='OBJECT_OVERWRITE'}}
+     ```
+
+     首次上传前的对象探测、重复上传的覆盖判断以及大文件分片提交都可能读取对象或分片状态，只给 `OBJECT_CREATE` 会在这些步骤被拒；启用后必须用一次实际删除尝试确认返回权限拒绝。
    - 在目标主机安装依赖：`sudo apt install rclone python3 gzip`。
    - 只在目标主机创建凭据文件（不要在 `deploy.env`、GitHub Actions 的 `DEPLOY_ENV`、Runner 工作区或仓库中填写密钥）：
 
@@ -196,9 +203,9 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
    BACKUP_REMOTE_SCHEDULE=*-*-* 03:30:00
    ```
 
-   重新执行 `./deploy/deploy.sh`。部署会在切换到新站点前用目标机的 `systemd-analyze` 校验调度日历，安装 `/usr/local/lib/ai-sota/backup-remote.sh`、非敏感配置 `/etc/ai-sota-backup-remote.env`（`root:root 0644`，供普通运维用户执行只读子命令）与 `/etc/systemd/system/ai-sota-backup-remote.{service,timer}`，并在启用定时器前校验单元，然后启用每日定时器。必要配置缺失、主机依赖、凭据文件或单元校验不合规时，部署在停止旧执行器和切换站点前明确报错，并保留上一份有效的定时器配置；停用时只有定时器确实不存在才视为成功。
+   重新执行 `./deploy/deploy.sh`。部署会在切换到新站点前用目标机的 `systemd-analyze` 校验调度日历，安装 `/usr/local/lib/ai-sota/backup-remote.sh`、非敏感配置 `/etc/ai-sota-backup-remote.env`（`root:root 0644`，供普通运维用户执行只读子命令）与 `/etc/systemd/system/ai-sota-backup-remote.{service,timer}`，并在启用定时器前校验单元，然后启用每日定时器。必要配置缺失、主机依赖、凭据文件或单元校验不合规时，部署在停止旧执行器和切换站点前明确报错；安装或启停失败时按同一份安装清单恢复原文件、原启用与运行状态，恢复失败会报告并保留回滚副本。停用时先确认定时器是否安装：从未安装则继续部署且不要求主机运行 systemd，已安装则分别执行并核对 `stop` 与 `disable`，无法查询或核对失败时中止部署。
 
-3. **对象名与生命周期规则**：最新本地快照 `site-YYYYMMDD-HHMMSS.db` 原样保留时间戳，上传为 `<前缀>ai-sota-db-YYYYMMDD-HHMMSS.sqlite.gz`。前缀默认 `db/`；留空表示桶根。上传脚本只执行 `rclone copyto`，不删除、不移动、不同步远端对象。
+3. **对象名与生命周期规则**：最新本地快照 `site-YYYYMMDD-HHMMSS.db` 原样保留时间戳，上传为 `<前缀>ai-sota-db-YYYYMMDD-HHMMSS.sqlite.gz`。前缀默认 `db/`；留空表示桶根。前缀不能以 `/` 开头、不能包含连续斜杠或 `.`/`..` 路径段，避免 rclone 的 `path.Join` 改写实际对象键而使过期规则失配；部署启用前与上传脚本使用同一约束，不合规时明确拒绝。上传脚本只执行 `rclone copyto`，不删除、不移动、不同步远端对象。
 
    OCI 的 60 天过期规则使用一条**完整对象键包含模式**，不要使用 `*` 或仅按前缀清理。默认规则为：
 
@@ -326,8 +333,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 ## 本文更新历史
 
-- 2026-12-04 · v1.55.1：补充 OCI 桶级/对象级最小权限与首次及强制分片上传验收，明确凭据检查经免密 sudo、切站前校验 systemd 单元、停用仅忽略确实不存在的定时器，并要求首次受控发布勾选 `skip_issue_close`。
-- 2026-12-04 · v1.55.0：补充数据库快照可选上传至 OCI Object Storage 的配置、凭据边界、对象名与生命周期过滤模式、运行停用及恢复步骤。
+- 2026-12-05 · v1.55.0：新增数据库快照可选上传至 OCI Object Storage 的配置、凭据边界、对象名与生命周期过滤模式、运行停用及恢复步骤；补充按桶和 `request.permission` 收窄的无删除权限 IAM 策略、首次与强制分片上传验收、部署启用前的前缀校验，以及停用与失败回滚的状态核对。
 - 2026-12-03 · v1.49.3：区分免部署关单与生产部署关单，明确启用顺序与版本显示口径。
 - 2026-12-03 · v1.53.0：补充按两次成功部署差异识别关联 Issue 和手动覆盖。
 - 2026-12-03 · v1.52.0：补充人工 GitHub 发布的维护归属、备份、验收和失败恢复。

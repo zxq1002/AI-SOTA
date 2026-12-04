@@ -86,6 +86,20 @@ escape_prefix() {
   printf '%s' "$out"
 }
 
+# 与 deploy.sh 共用同一前缀约束：拒绝 rclone S3 后端会经 path.Join 改写的路径形态。
+validate_prefix() {
+  local prefix="$1" rest
+  case "$prefix" in
+    *$'\n'*|*$'\r'*) err "BACKUP_REMOTE_PREFIX 不能包含换行"; return 1 ;;
+    /*) err "BACKUP_REMOTE_PREFIX 不能以 / 开头（rclone 会改写对象键）"; return 1 ;;
+    *//*) err "BACKUP_REMOTE_PREFIX 不能包含连续斜杠（rclone 会折叠为单个斜杠）"; return 1 ;;
+  esac
+  rest="${prefix%/}"
+  case "/$rest/" in
+    */./*|*/../*) err "BACKUP_REMOTE_PREFIX 不能包含 . 或 .. 路径段（rclone 会改写对象键）"; return 1 ;;
+  esac
+}
+
 normalize_prefix() {
   local prefix="$1"
   if [ -z "$prefix" ]; then
@@ -100,13 +114,17 @@ normalize_prefix() {
 lifecycle_pattern() {
   local prefix
   # 只有调用方完全省略参数时才回退配置值；显式传入空串表示桶根。
-  prefix="$(normalize_prefix "${1-$BACKUP_REMOTE_PREFIX}")"
+  prefix="${1-$BACKUP_REMOTE_PREFIX}"
+  validate_prefix "$prefix" || return 1
+  prefix="$(normalize_prefix "$prefix")"
   printf '%s%s\n' "$(escape_prefix "$prefix")" "$OBJECT_NAME_PATTERN"
 }
 
 object_key() {
   local name="$1" prefix stamp
-  prefix="$(normalize_prefix "${2-$BACKUP_REMOTE_PREFIX}")"
+  prefix="${2-$BACKUP_REMOTE_PREFIX}"
+  validate_prefix "$prefix" || return 1
+  prefix="$(normalize_prefix "$prefix")"
   [[ "$name" =~ ^site-([0-9]{8}-[0-9]{6})\.db$ ]] || return 1
   stamp="${BASH_REMATCH[1]}"
   printf '%sai-sota-db-%s.sqlite.gz\n' "$prefix" "$stamp"
@@ -214,9 +232,7 @@ validate_config() {
   case "$BACKUP_REMOTE_BUCKET" in
     *[[:space:]/]*) err "BACKUP_REMOTE_BUCKET 含非法字符"; return 1 ;;
   esac
-  case "$BACKUP_REMOTE_PREFIX" in
-    *$'\n'*|*$'\r'*) err "BACKUP_REMOTE_PREFIX 不能包含换行"; return 1 ;;
-  esac
+  validate_prefix "$BACKUP_REMOTE_PREFIX" || return 1
 }
 
 validate_credentials() {

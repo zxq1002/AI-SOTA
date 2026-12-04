@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -263,6 +263,31 @@ test('站点快照名映射为固定对象名，桶根不使用额外前缀', ()
   assert.equal(invalid.status, 1);
 });
 
+test('拒绝 rclone 会改写的对象前缀，保留空前缀与自定义字符前缀', (t) => {
+  for (const prefix of ['db//', '/db/', 'db/./', 'db/../archive/', './db/']) {
+    const result = run(['lifecycle-pattern', prefix], { BACKUP_REMOTE_CONFIG: '/dev/null' });
+    assert.equal(result.status, 1, `前缀 ${JSON.stringify(prefix)} 应被拒绝`);
+    assert.match(result.stderr, /BACKUP_REMOTE_PREFIX/);
+  }
+
+  const custom = run(['object-key', 'site-20261204-010000.db', 'db[1]/'], { BACKUP_REMOTE_CONFIG: '/dev/null' });
+  assert.equal(custom.status, 0, custom.stderr);
+  assert.equal(custom.stdout.trim(), 'db[1]/ai-sota-db-20261204-010000.sqlite.gz');
+
+  const root = run(['object-key', 'site-20261204-010000.db', ''], { BACKUP_REMOTE_CONFIG: '/dev/null' });
+  assert.equal(root.status, 0, root.stderr);
+  assert.equal(root.stdout.trim(), 'ai-sota-db-20261204-010000.sqlite.gz');
+
+  const ctx = setup();
+  t.after(() => rmSync(ctx.root, { recursive: true, force: true }));
+  writeConfig(ctx.config, ctx.backupDir, 'BACKUP_REMOTE_PREFIX=db//');
+  createDb(join(ctx.backupDir, 'site-20261204-010000.db'));
+  const upload = run([], ctx.env);
+  assert.equal(upload.status, 1);
+  assert.match(upload.stderr, /BACKUP_REMOTE_PREFIX/);
+  assert.ok(!existsSync(ctx.rcloneLog), '非法前缀不得开始上传');
+});
+
 test('默认关闭时跳过上传；启用但缺少必要配置时明确失败', (t) => {
   const ctx = setup();
   t.after(() => rmSync(ctx.root, { recursive: true, force: true }));
@@ -308,6 +333,11 @@ test('部署在连接服务器前拒绝不完整或非 HTTPS 的异地上传配�
   assert.equal(insecure.status, 1);
   assert.match(insecure.stderr, /BACKUP_REMOTE_ENDPOINT 必须是 HTTPS/);
   assert.ok(!`${insecure.stdout}${insecure.stderr}`.includes('TEST_SSH_REACHED'));
+
+  const badPrefix = check('BACKUP_REMOTE_ENABLED=true\nBACKUP_REMOTE_ENDPOINT=https://namespace.example.com\nBACKUP_REMOTE_REGION=r\nBACKUP_REMOTE_BUCKET=b\nBACKUP_REMOTE_PREFIX=db//');
+  assert.equal(badPrefix.status, 1);
+  assert.match(badPrefix.stderr, /BACKUP_REMOTE_PREFIX/);
+  assert.ok(!`${badPrefix.stdout}${badPrefix.stderr}`.includes('TEST_SSH_REACHED'));
 });
 
 test('部署模板与安装接线保持默认关闭且不在仓库接收 OCI 密钥', () => {
@@ -321,7 +351,12 @@ test('部署模板与安装接线保持默认关闭且不在仓库接收 OCI 密
   assert.match(deploy, /BACKUP_REMOTE_ENABLED/);
   assert.match(deploy, /ai-sota-backup-remote\.timer/);
   assert.match(deploy, /BACKUP_REMOTE_ENDPOINT 必须是 HTTPS/);
-  assert.match(deploy, /systemctl disable --now ai-sota-backup-remote\.timer/);
+  assert.match(deploy, /systemctl stop ai-sota-backup-remote\.timer/);
+  assert.match(deploy, /systemctl disable ai-sota-backup-remote\.timer/);
+  assert.doesNotMatch(deploy, /systemctl disable --now ai-sota-backup-remote\.timer/);
+  assert.match(deploy, /systemctl is-enabled ai-sota-backup-remote\.timer/);
+  assert.match(deploy, /systemctl is-active ai-sota-backup-remote\.timer/);
+  assert.match(deploy, /backup_remote_manifest/, '备份与恢复须共用真实路径清单');
 
   for (const file of ['deploy/backup-remote.sh', 'deploy/deploy.sh']) {
     const syntax = spawnSync('bash', ['-n', file], { encoding: 'utf8' });
@@ -343,3 +378,234 @@ test('部署模板与安装接线保持默认关闭且不在仓库接收 OCI 密
   assert.match(deploy, /install -m 644 -o root -g root '\$stage\/backup-remote\.env'/, '非敏感配置须允许普通运维用户读取');
   assert.match(deploy, /rsh "\$SUDO bash -s"/, '凭据检查须经已探测的提权路径');
 });
+
+const DEPLOY_ENABLED_CONFIG = [
+  'BACKUP_REMOTE_ENABLED=true',
+  'BACKUP_REMOTE_ENDPOINT=https://namespace.example.com',
+  'BACKUP_REMOTE_REGION=example-region-1',
+  'BACKUP_REMOTE_BUCKET=test-bucket',
+  'BACKUP_REMOTE_PREFIX=db/',
+  'BACKUP_REMOTE_SCHEDULE=*-*-* 03:30:00',
+].join('\n');
+
+const DEPLOY_HARNESS = [
+  '#!/usr/bin/env bash',
+  'set -uo pipefail',
+  'source "$DEPLOY_SH" --config "$CONFIG" --skip-tests --yes',
+  'SUDO="sudo -n"',
+  'DOCKER="docker"',
+  'rewrite() {',
+  '  sed -e "s|/etc/ai-sota-backup-remote\\.env|$FAKE_ROOT/etc/ai-sota-backup-remote.env|g" \\',
+  '      -e "s|/etc/ai-sota-backup\\.env|$FAKE_ROOT/etc/ai-sota-backup.env|g" \\',
+  '      -e "s|/etc/systemd/system/|$FAKE_ROOT/etc/systemd/system/|g" \\',
+  '      -e "s|/usr/local/lib/ai-sota/|$FAKE_ROOT/usr/local/lib/ai-sota/|g"',
+  '}',
+  'rsh() {',
+  '  local cmd="$*" script',
+  '  cmd="${cmd//sudo -n /}"',
+  '  cmd="${cmd//-o root -g root /}"',
+  '  cmd="${cmd//-o root /}"',
+  '  if [ "$cmd" = "id -u" ]; then printf "1000\\n"; return 0; fi',
+  '  if [ "$cmd" = "true" ]; then return 0; fi',
+  '  cmd="$(printf "%s" "$cmd" | rewrite)"',
+  '  if [ "$cmd" = "bash -s" ]; then',
+  '    script="$(cat)"',
+  '    script="$(printf "%s" "$script" | rewrite)"',
+  '    bash -c "$script"',
+  '  else',
+  '    bash -c "$cmd"',
+  '  fi',
+  '}',
+  'rcp() { cp "$1" "$2"; }',
+  'case "$ACTION" in',
+  '  check-prereqs) check_backup_remote_prereqs ;;',
+  '  disable) disable_backup_remote ;;',
+  '  apply) apply_backup_remote ;;',
+  '  *) echo "unknown action" >&2; exit 2 ;;',
+  'esac',
+].join('\n');
+
+const FAKE_SYSTEMCTL = [
+  '#!/usr/bin/env bash',
+  'set -u',
+  'root="${FAKE_ROOT:?}"',
+  'state="$root/systemd-state"',
+  'mkdir -p "$state"',
+  'log() { printf "%s\\n" "$*" >> "$state/calls.log"; }',
+  'unit_for() { [ -e "$root/etc/systemd/system/$1" ]; }',
+  'cmd="$1"; shift || true',
+  'case "$cmd" in',
+  '  daemon-reload) log "daemon-reload"; exit 0 ;;',
+  '  show) unit="${*: -1}"; if unit_for "$unit"; then echo loaded; else echo not-found; fi; exit 0 ;;',
+  '  cat) unit="${*: -1}"; if unit_for "$unit"; then echo "[Unit]"; exit 0; else exit 1; fi ;;',
+  '  is-enabled) unit="${*: -1}"; if [ "$(cat "$state/$unit.enabled" 2>/dev/null || true)" = enabled ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;',
+  '  is-active) unit="${*: -1}"; if [ "$(cat "$state/$unit.active" 2>/dev/null || true)" = active ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;',
+  '  stop) unit="${*: -1}"; log "stop $unit"; [ "${FAKE_SYSTEMCTL_FAIL_STOP:-}" != "1" ] || exit 1; echo inactive > "$state/$unit.active"; exit 0 ;;',
+  '  start) unit="${*: -1}"; log "start $unit"; echo active > "$state/$unit.active"; exit 0 ;;',
+  '  restart) unit="${*: -1}"; log "restart $unit"; [ "${FAKE_SYSTEMCTL_FAIL_RESTART:-}" != "1" ] || exit 1; echo active > "$state/$unit.active"; exit 0 ;;',
+  '  enable)',
+  '    now=0; for a in "$@"; do [ "$a" = --now ] && now=1; done',
+  '    unit="${*: -1}"; log "enable $unit now=$now"',
+  '    if [ "${FAKE_SYSTEMCTL_FAIL_ENABLE:-}" = "1" ]; then exit 1; fi',
+  '    if [ "$now" = 1 ] && [ "${FAKE_SYSTEMCTL_FAIL_ENABLE_NOW:-}" = "1" ]; then exit 1; fi',
+  '    echo enabled > "$state/$unit.enabled"',
+  '    if [ "$now" = 1 ]; then echo active > "$state/$unit.active"; fi',
+  '    exit 0 ;;',
+  '  disable) unit="${*: -1}"; log "disable $unit"; echo disabled > "$state/$unit.enabled"; echo inactive > "$state/$unit.active"; exit 0 ;;',
+  '  *) log "unknown $cmd $*"; exit 1 ;;',
+  'esac',
+].join('\n');
+
+const FAKE_STAT = [
+  '#!/usr/bin/env bash',
+  'last="${*: -1}"',
+  'if [ "$last" = "$FAKE_ROOT/etc/ai-sota-backup.env" ]; then echo "root:root:600"; exit 0; fi',
+  'for p in /usr/bin/stat /bin/stat; do if [ -x "$p" ]; then exec "$p" "$@"; fi; done',
+  'exit 1',
+].join('\n');
+
+function writeExecutable(file, content) {
+  writeFileSync(file, content, { mode: 0o755 });
+}
+
+function deployHarness(t, { action, configExtra = '', env = {}, files = {}, timerState = null }) {
+  const root = mkdtempSync(join(tmpdir(), 'backup-remote-deploy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin');
+  const fakeRoot = join(root, 'remote');
+  const deployDir = join(fakeRoot, 'deploy');
+  for (const dir of [
+    bin,
+    deployDir,
+    join(fakeRoot, 'etc/systemd/system'),
+    join(fakeRoot, 'usr/local/lib/ai-sota'),
+    join(fakeRoot, 'systemd-state'),
+  ]) mkdirSync(dir, { recursive: true });
+
+  writeExecutable(join(bin, 'systemctl'), FAKE_SYSTEMCTL);
+  writeExecutable(join(bin, 'systemd-analyze'), '#!/usr/bin/env bash\n[ "${FAKE_SYSTEMD_ANALYZE_FAIL:-}" != "1" ]\n');
+  writeExecutable(join(bin, 'rclone'), '#!/usr/bin/env bash\nexit 0\n');
+  writeExecutable(join(bin, 'python3'), '#!/usr/bin/env bash\nexit 0\n');
+  writeExecutable(join(bin, 'gzip'), '#!/usr/bin/env bash\nexit 0\n');
+  writeExecutable(join(bin, 'stat'), FAKE_STAT);
+
+  const config = join(root, 'deploy.env');
+  writeFileSync(config, `DEPLOY_HOST=test-server\nDOMAIN=:80\nDEPLOY_DIR=${deployDir}\n${configExtra}\n`);
+  writeFileSync(
+    join(fakeRoot, 'etc/ai-sota-backup.env'),
+    'OCI_ACCESS_KEY_ID=test-access-key\nOCI_SECRET_ACCESS_KEY=test-secret-key\n',
+    { mode: 0o600 }
+  );
+
+  for (const [rel, content] of Object.entries(files)) {
+    const target = join(fakeRoot, rel);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content);
+  }
+  if (timerState) {
+    writeFileSync(join(fakeRoot, 'systemd-state/ai-sota-backup-remote.timer.enabled'), `${timerState.enabled}\n`);
+    writeFileSync(join(fakeRoot, 'systemd-state/ai-sota-backup-remote.timer.active'), `${timerState.active}\n`);
+  }
+
+  const harness = join(root, 'harness.sh');
+  writeFileSync(harness, DEPLOY_HARNESS);
+  const result = spawnSync('bash', [harness], {
+    encoding: 'utf8',
+    timeout: 20000,
+    env: {
+      ...process.env,
+      ...env,
+      DEPLOY_SH: resolve('deploy/deploy.sh'),
+      CONFIG: config,
+      FAKE_ROOT: fakeRoot,
+      ACTION: action,
+      PATH: `${bin}:${process.env.PATH}`,
+    },
+  });
+  return { root, fakeRoot, deployDir, config, bin, result };
+}
+
+test('部署启用前的凭据检查支持非 root + 免密 sudo，且不回显密钥', (t) => {
+  const ctx = deployHarness(t, { action: 'check-prereqs', configExtra: DEPLOY_ENABLED_CONFIG });
+  assert.equal(ctx.result.status, 0, ctx.result.stderr);
+  assert.doesNotMatch(`${ctx.result.stdout}${ctx.result.stderr}`, /test-access-key|test-secret-key/);
+});
+
+test('停用任务在从未安装定时器时不依赖 systemd 查询', (t) => {
+  const ctx = deployHarness(t, { action: 'disable', configExtra: 'BACKUP_REMOTE_ENABLED=false' });
+  assert.equal(ctx.result.status, 0, ctx.result.stderr);
+  assert.ok(!existsSync(join(ctx.fakeRoot, 'systemd-state/calls.log')), '未安装时不应调用 systemctl');
+});
+
+test('停用任务在停止失败时不得报告成功', (t) => {
+  const ctx = deployHarness(t, {
+    action: 'disable',
+    configExtra: 'BACKUP_REMOTE_ENABLED=false',
+    files: { 'etc/systemd/system/ai-sota-backup-remote.timer': '[Timer]\nOnCalendar=*-*-* 03:30:00\n' },
+    timerState: { enabled: 'enabled', active: 'active' },
+    env: { FAKE_SYSTEMCTL_FAIL_STOP: '1' },
+  });
+  assert.equal(ctx.result.status, 1);
+  assert.match(ctx.result.stderr, /无法停止异地上传定时器/);
+  assert.doesNotMatch(ctx.result.stdout, /数据库异地上传已停用/);
+});
+
+test('apply_backup_remote 失败时完整还原原文件并恢复原启用与运行状态', (t) => {
+  const files = {
+    'usr/local/lib/ai-sota/backup-remote.sh': 'old-script\n',
+    'etc/systemd/system/ai-sota-backup-remote.service': 'old-service\n',
+    'etc/systemd/system/ai-sota-backup-remote.timer': 'old-timer\n',
+    'etc/ai-sota-backup-remote.env': 'old-env\n',
+  };
+  const ctx = deployHarness(t, {
+    action: 'apply',
+    configExtra: DEPLOY_ENABLED_CONFIG,
+    files,
+    timerState: { enabled: 'enabled', active: 'active' },
+    env: { FAKE_SYSTEMCTL_FAIL_ENABLE_NOW: '1' },
+  });
+  assert.equal(ctx.result.status, 1, ctx.result.stdout);
+  assert.match(ctx.result.stderr, /无法启用异地上传定时器/);
+  for (const [rel, content] of Object.entries(files)) {
+    assert.equal(readFileSync(join(ctx.fakeRoot, rel), 'utf8'), content, `${rel} 应还原为原文件`);
+  }
+  assert.equal(existsSync(join(ctx.deployDir, '.backup-remote-previous')), false, '回滚目录应清理');
+  assert.equal(readFileSync(join(ctx.fakeRoot, 'systemd-state/ai-sota-backup-remote.timer.enabled'), 'utf8').trim(), 'enabled');
+  assert.equal(readFileSync(join(ctx.fakeRoot, 'systemd-state/ai-sota-backup-remote.timer.active'), 'utf8').trim(), 'active');
+  assert.doesNotMatch(ctx.result.stdout, /数据库异地上传已启用/);
+});
+
+test('首次启用失败时清理刚安装的单元与配置，恢复失败会报告', (t) => {
+  const ctx = deployHarness(t, {
+    action: 'apply',
+    configExtra: DEPLOY_ENABLED_CONFIG,
+    env: { FAKE_SYSTEMCTL_FAIL_ENABLE_NOW: '1' },
+  });
+  assert.equal(ctx.result.status, 1);
+  for (const rel of [
+    'usr/local/lib/ai-sota/backup-remote.sh',
+    'etc/systemd/system/ai-sota-backup-remote.service',
+    'etc/systemd/system/ai-sota-backup-remote.timer',
+    'etc/ai-sota-backup-remote.env',
+  ]) {
+    assert.equal(existsSync(join(ctx.fakeRoot, rel)), false, `${rel} 不应残留`);
+  }
+  assert.equal(existsSync(join(ctx.deployDir, '.backup-remote-previous')), false);
+
+  const failing = deployHarness(t, {
+    action: 'apply',
+    configExtra: DEPLOY_ENABLED_CONFIG,
+    files: {
+      'usr/local/lib/ai-sota/backup-remote.sh': 'old-script\n',
+      'etc/systemd/system/ai-sota-backup-remote.service': 'old-service\n',
+      'etc/systemd/system/ai-sota-backup-remote.timer': 'old-timer\n',
+      'etc/ai-sota-backup-remote.env': 'old-env\n',
+    },
+    timerState: { enabled: 'enabled', active: 'active' },
+    env: { FAKE_SYSTEMCTL_FAIL_ENABLE: '1' },
+  });
+  assert.equal(failing.result.status, 1);
+  assert.match(`${failing.result.stdout}${failing.result.stderr}`, /恢复上一份异地上传配置失败/);
+  assert.equal(existsSync(join(failing.deployDir, '.backup-remote-previous')), true, '恢复失败时保留回滚副本');
+});
+

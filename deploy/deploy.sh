@@ -185,6 +185,11 @@ if [ "$BACKUP_REMOTE_ENABLED" = "true" ]; then
   esac
   case "$BACKUP_REMOTE_PREFIX" in
     *$'\n'*|*$'\r'*) die "BACKUP_REMOTE_PREFIX 不能包含换行" ;;
+    /*) die "BACKUP_REMOTE_PREFIX 不能以 / 开头（rclone 会改写对象键）" ;;
+    *//*) die "BACKUP_REMOTE_PREFIX 不能包含连续斜杠（rclone 会折叠为单个斜杠）" ;;
+  esac
+  case "/${BACKUP_REMOTE_PREFIX%/}/" in
+    */./*|*/../*) die "BACKUP_REMOTE_PREFIX 不能包含 . 或 .. 路径段（rclone 会改写对象键）" ;;
   esac
   # 正则存入变量再匹配：未引用的空格会让 Bash 在解析 if 块时把 =~ 右侧拆成多个词。
   BACKUP_REMOTE_SCHEDULE_RE='^[A-Za-z0-9*:,./~[:blank:]-]+$'
@@ -477,40 +482,84 @@ REMOTE
   fi
 }
 
-# 停用时只停止并禁用定时器；只有 systemd 明确报告 not-found 才视为可忽略。
+# 停用时只停止并禁用定时器。从未安装过时直接继续，不要求主机运行 systemd；
+# 已安装但无法查询则保留失败处理。systemd 255.4 的 disable --now 可能在 stop 失败时仍返回 0，
+# 因此分开执行 stop/disable 并核对定时器确已停止且已禁用。
 disable_backup_remote() {
-  local state status=0
+  local state status=0 enabled active
+  state=$(rsh "if [ -e /etc/systemd/system/ai-sota-backup-remote.timer ]; then echo installed; else echo absent; fi") \
+    || die "无法确认异地上传定时器是否已安装，已中止部署"
+  case "$state" in
+    absent) return 0 ;;
+    installed) ;;
+    *) die "无法确认异地上传定时器状态，已中止部署" ;;
+  esac
   state=$(rsh "$SUDO systemctl show -p LoadState --value ai-sota-backup-remote.timer" 2>/dev/null) \
     || status=$?
   [ "$status" -eq 0 ] || die "无法查询异地上传定时器状态，已中止部署"
   case "$state" in
     not-found) return 0 ;;
   esac
-  rsh "$SUDO systemctl disable --now ai-sota-backup-remote.timer" \
-    || die "无法停止并禁用异地上传定时器，已中止部署"
+  rsh "$SUDO systemctl stop ai-sota-backup-remote.timer" \
+    || die "无法停止异地上传定时器，已中止部署"
+  rsh "$SUDO systemctl disable ai-sota-backup-remote.timer" \
+    || die "无法禁用异地上传定时器，已中止部署"
+  enabled=$(rsh "$SUDO systemctl is-enabled ai-sota-backup-remote.timer 2>/dev/null" || true)
+  case "$enabled" in
+    enabled|enabled-runtime) die "异地上传定时器仍处于启用状态，已中止部署" ;;
+  esac
+  active=$(rsh "$SUDO systemctl is-active ai-sota-backup-remote.timer 2>/dev/null" || true)
+  case "$active" in
+    active|activating|deactivating|reloading) die "异地上传定时器仍在运行，已中止部署" ;;
+  esac
   ok "数据库异地上传已停用"
 }
 
-# 启停或校验失败时恢复上一份有效单元与配置，避免留下半完成状态。
+# 异地上传组件在目标主机上的唯一安装清单（源路径|回滚文件名），备份与恢复共用。
+backup_remote_manifest() {
+  printf '%s|%s\n' \
+    /usr/local/lib/ai-sota/backup-remote.sh backup-remote.sh \
+    /etc/systemd/system/ai-sota-backup-remote.service ai-sota-backup-remote.service \
+    /etc/systemd/system/ai-sota-backup-remote.timer ai-sota-backup-remote.timer \
+    /etc/ai-sota-backup-remote.env ai-sota-backup-remote.env
+}
+
+# 启停或校验失败时恢复上一份有效单元与配置、原有启用与运行状态，避免留下半完成状态。
 restore_backup_remote() {
-  local rollback="$1" had_timer="$2"
-  rsh "$SUDO bash -s" <<REMOTE || true
+  local rollback="$1" had_timer="$2" timer_enabled="${3:-false}" timer_active="${4:-false}" failed=0
+  rsh "$SUDO bash -s" <<REMOTE || failed=1
 set -e
-for name in backup-remote.sh backup-remote.service backup-remote.timer backup-remote.env; do
-  case "\$name" in
-    backup-remote.sh) dst=/usr/local/lib/ai-sota/\$name ;;
-    backup-remote.service|backup-remote.timer) dst=/etc/systemd/system/\$name ;;
-    backup-remote.env) dst=/etc/ai-sota-backup-remote.env ;;
-  esac
+while IFS='|' read -r dst name; do
   if [ -e '$rollback'/"\$name" ]; then cp -p '$rollback'/"\$name" "\$dst"; else rm -f "\$dst"; fi
-done
+done <<'FILES'
+$(backup_remote_manifest)
+FILES
 REMOTE
-  rsh "$SUDO systemctl daemon-reload" >/dev/null 2>&1 || true
+  rsh "$SUDO systemctl daemon-reload" >/dev/null 2>&1 || failed=1
   if [ "$had_timer" = "true" ]; then
-    rsh "$SUDO systemctl try-restart ai-sota-backup-remote.timer" >/dev/null 2>&1 || true
+    if [ "$timer_enabled" = "true" ]; then
+      rsh "$SUDO systemctl enable ai-sota-backup-remote.timer" >/dev/null 2>&1 || failed=1
+    else
+      rsh "$SUDO systemctl disable ai-sota-backup-remote.timer" >/dev/null 2>&1 || failed=1
+    fi
+    if [ "$timer_active" = "true" ]; then
+      rsh "$SUDO systemctl start ai-sota-backup-remote.timer" >/dev/null 2>&1 || failed=1
+    else
+      rsh "$SUDO systemctl stop ai-sota-backup-remote.timer" >/dev/null 2>&1 || true
+    fi
   else
-    rsh "$SUDO systemctl disable --now ai-sota-backup-remote.timer" >/dev/null 2>&1 || true
+    # 首次启用失败：清理刚安装的单元后，停止/禁用不存在的定时器可忽略。
+    rsh "$SUDO systemctl stop ai-sota-backup-remote.timer" >/dev/null 2>&1 || true
+    rsh "$SUDO systemctl disable ai-sota-backup-remote.timer" >/dev/null 2>&1 || true
   fi
+  if [ "$failed" -eq 0 ]; then
+    rsh "$SUDO rm -rf '$rollback'" >/dev/null 2>&1 || failed=1
+  fi
+  if [ "$failed" -ne 0 ]; then
+    warn "恢复上一份异地上传配置失败，请检查 systemd 单元与 /etc/ai-sota-backup-remote.env（回滚副本保留在 ${rollback}）"
+    return 1
+  fi
+  return 0
 }
 
 # 停用时只停止并禁用定时器；启用时安装上传脚本、非敏感配置与 systemd 单元。
@@ -525,7 +574,7 @@ apply_backup_remote() {
     || die "BACKUP_REMOTE_SCHEDULE 不是有效的 systemd OnCalendar 表达式（如 *-*-* 03:30:00）"
 
   local stage="$DEPLOY_DIR/.backup-remote-upload" rollback="$DEPLOY_DIR/.backup-remote-previous"
-  local cfg timer had_timer=false
+  local cfg timer had_timer=false timer_enabled=false timer_active=false
   cfg=$(mktemp) || die "无法创建异地上传配置文件"
   timer=$(mktemp) || { rm -f "$cfg"; die "无法创建异地上传定时器文件"; }
   {
@@ -541,6 +590,10 @@ apply_backup_remote() {
   awk -v schedule="$BACKUP_REMOTE_SCHEDULE" '{ if ($0 ~ /^OnCalendar=/) print "OnCalendar=" schedule; else print }' \
     "$ROOT/deploy/backup-remote.timer" > "$timer"
   if rsh "$SUDO systemctl cat ai-sota-backup-remote.timer >/dev/null 2>&1"; then had_timer=true; fi
+  if [ "$had_timer" = "true" ]; then
+    if rsh "$SUDO systemctl is-enabled --quiet ai-sota-backup-remote.timer" >/dev/null 2>&1; then timer_enabled=true; fi
+    if rsh "$SUDO systemctl is-active --quiet ai-sota-backup-remote.timer" >/dev/null 2>&1; then timer_active=true; fi
+  fi
   rsh "rm -rf '$stage' && mkdir -p '$stage' && chmod 700 '$stage'" \
     || { rm -f "$cfg" "$timer"; die "无法准备异地上传安装目录"; }
   if ! rcp "$ROOT/deploy/backup-remote.sh" "$stage/backup-remote.sh" \
@@ -556,28 +609,33 @@ apply_backup_remote() {
     || { rsh "rm -rf '$stage'" || true; die "无法准备异地上传回滚目录"; }
   rsh "$SUDO bash -s" <<REMOTE || { rsh "rm -rf '$stage'" || true; die "无法备份现有异地上传配置"; }
 set -e
-for f in /usr/local/lib/ai-sota/backup-remote.sh /etc/systemd/system/ai-sota-backup-remote.service /etc/systemd/system/ai-sota-backup-remote.timer /etc/ai-sota-backup-remote.env; do
-  if [ -e "\$f" ]; then cp -p "\$f" '$rollback'/; fi
-done
+while IFS='|' read -r src name; do
+  if [ -e "\$src" ]; then cp -p "\$src" '$rollback'/"\$name"; fi
+done <<'FILES'
+$(backup_remote_manifest)
+FILES
 REMOTE
   if ! rsh "$SUDO install -d -m 755 -o root -g root /usr/local/lib/ai-sota" \
     || ! rsh "$SUDO install -m 755 -o root -g root '$stage/backup-remote.sh' /usr/local/lib/ai-sota/backup-remote.sh" \
     || ! rsh "$SUDO install -m 644 -o root -g root '$stage/backup-remote.service' /etc/systemd/system/ai-sota-backup-remote.service" \
     || ! rsh "$SUDO install -m 644 -o root -g root '$stage/backup-remote.timer' /etc/systemd/system/ai-sota-backup-remote.timer" \
     || ! rsh "$SUDO install -m 644 -o root -g root '$stage/backup-remote.env' /etc/ai-sota-backup-remote.env"; then
-    restore_backup_remote "$rollback" "$had_timer"
+    restore_backup_remote "$rollback" "$had_timer" "$timer_enabled" "$timer_active" \
+      || warn "异地上传配置未完全恢复，需人工核对"
     rsh "rm -rf '$stage'" || true
     die "安装异地上传组件失败"
   fi
   rsh "rm -rf '$stage'" || true
   if ! rsh "$SUDO systemctl daemon-reload" \
     || ! rsh "$SUDO systemd-analyze verify /etc/systemd/system/ai-sota-backup-remote.service /etc/systemd/system/ai-sota-backup-remote.timer"; then
-    restore_backup_remote "$rollback" "$had_timer"
+    restore_backup_remote "$rollback" "$had_timer" "$timer_enabled" "$timer_active" \
+      || warn "异地上传配置未完全恢复，需人工核对"
     die "异地上传 systemd 单元校验失败"
   fi
   if ! rsh "$SUDO systemctl enable --now ai-sota-backup-remote.timer >/dev/null 2>&1" \
     || ! rsh "$SUDO systemctl restart ai-sota-backup-remote.timer"; then
-    restore_backup_remote "$rollback" "$had_timer"
+    restore_backup_remote "$rollback" "$had_timer" "$timer_enabled" "$timer_active" \
+      || warn "异地上传配置未完全恢复，需人工核对"
     die "无法启用异地上传定时器"
   fi
   rsh "$SUDO rm -rf '$rollback'" || true
@@ -1311,15 +1369,17 @@ except Exception as e:
   fi
 }
 
-case "$CMD" in
-  # 先在本机确定讨论组项目版本（失败时不触碰服务器），再部署
-  deploy) check_auto_deploy_inputs; prepare_discuss_repo; cmd_deploy ;;
-  verify-release) verify_accepted_release ;;
-  rollback) cmd_rollback ;;
-  backup) cmd_backup ;;
-  status) cmd_status ;;
-  logs) cmd_logs ;;
-  reset-password) cmd_reset_password ;;
-  cert) cmd_cert ;;
-  worker) cmd_worker ;;
-esac
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "$CMD" in
+    # 先在本机确定讨论组项目版本（失败时不触碰服务器），再部署
+    deploy) check_auto_deploy_inputs; prepare_discuss_repo; cmd_deploy ;;
+    verify-release) verify_accepted_release ;;
+    rollback) cmd_rollback ;;
+    backup) cmd_backup ;;
+    status) cmd_status ;;
+    logs) cmd_logs ;;
+    reset-password) cmd_reset_password ;;
+    cert) cmd_cert ;;
+    worker) cmd_worker ;;
+  esac
+fi
