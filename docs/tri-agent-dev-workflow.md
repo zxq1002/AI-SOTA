@@ -288,6 +288,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 - Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`，并通过 `--settings` 仅授予 `git diff/status/log/show/rev-parse` 与 `rg` 只读命令，避免无头模式因命令权限无法交互确认而缺失回执；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
 - Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
 - Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`.tri-agent/`、`.tri-agent-artifacts/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
+- Builder 可以提交带占位值的普通文件 `deploy/deploy.env.example`。实际配置 `deploy/deploy.env` 及其他同前缀路径继续受保护，模板仍须通过敏感信息扫描。
 - OpenCode 只允许 `opencode-go/` 前缀的 Go 订阅模型，防止按量回退；
 - `ci.yml` 按信任边界拆分 Job：`npm ci`/`npm test` 不暴露 GitHub Token；跨仓私钥只出现在不执行 PR 代码的 `cross-repo-checkout` Job；写 `ci` 状态的 `report-status` Job 不检出或执行 PR 代码；
 - Runner 用户不应持有生产 SSH 私钥或带写权限的长期 PAT。

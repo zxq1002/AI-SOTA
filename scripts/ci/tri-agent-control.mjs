@@ -386,6 +386,8 @@ export function validateChanges(phase, issueNumber, changes) {
       continue;
     }
     for (const forbidden of FORBIDDEN_CODE_PATHS) {
+      // 允许发布带占位值的部署模板，实际配置及相似路径继续受保护。
+      if (forbidden === 'deploy/deploy.env' && file === 'deploy/deploy.env.example') continue;
       // 目录规则同时拦截目录名本身（同名普通文件）及其子路径。
       const bare = forbidden.replace(/\/$/, '');
       if (file === forbidden || file === bare || file.startsWith(forbidden)) {
