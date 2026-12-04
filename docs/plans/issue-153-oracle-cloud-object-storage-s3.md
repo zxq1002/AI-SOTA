@@ -1,6 +1,6 @@
 # 支持站点数据库定时同步备份至 Oracle Cloud Object Storage（S3 兼容接口）
 
-> 版本 v1.54.0 · 更新日期 2026-12-03 · 方案修订 v0.7 · 状态：待实施
+> 版本 v1.54.0 · 更新日期 2026-12-03 · 方案修订 v0.8 · 状态：待实施
 
 Relates to #153
 
@@ -38,7 +38,7 @@ Relates to #153
 2. **宿主机定时备份脚本（`deploy/backup-remote.sh`）**：早期初始化受保护 `trap`（覆盖 `init`、`TERM`/`INT` 与分阶段软超时）、容器 `uid 1000` 边界内流式读取快照到宿主机 `0700` 私有暂存区、暂存 SQLite 只读 `PRAGMA integrity_check`（防同秒覆盖）、`gzip` 压缩与 `gzip -t` 校验、`rclone copyto` 单向上传、`flock` 防并发重入、失败时发送受控错误码 PushPlus 告警。
 3. **部署脚本集成（`deploy/deploy.sh` 与 `deploy/release-guard.sh`）**：白名单配置解析、本地 Fail-Closed 校验、切换前远端只读探测与权限/调度/依赖预检、切换前事务化安装/停用（含失败回滚原文件与 timer 状态）、手工部署升级前通过 `create_manual_pre_deploy_backup()` 固定非 `site-*.db` 命名的回退快照（防止定时备份同秒重建或保留数=`1` 轮转破坏跨 schema 自动回滚）、ARM64 `rclone`/`sqlite3` 等依赖检查与安装、凭据文件原子写入与权限校验、`systemd` service/timer 部署与 `NextElapseUSecRealtime` 核验、`BACKUP_REMOTE_ENABLED=false` 时自动停用已有 timer、受控发布仅归档非敏感备份组件（严禁归档 `/etc/ai-sota-backup.env`）及 `status` 子命令展示。
 4. **测试覆盖**：新增 `test/backup-remote.test.js`（用 `node:sqlite` 读写真实测试库，为 `sqlite3`、`flock`、`timeout` 提供测试命令桩，默认 `npm test` 可在 macOS 运行），扩展 `test/deploy.test.js`（含定时任务介入后新版本健康检查失败的回滚场景），覆盖所有核心路径、跨边界攻击面、同秒重建竞争、超时/初始化失败与切换前/安装中途失败边界。
-5. **运维与安全文档（`docs/deployment.md`、`docs/security.md`）**：补充 OCI 控制台一次性配置步骤（启用版本控制的私有 Standard 桶、区域生命周期服务 IAM 授权、60 天当前版本与历史版本清理、1 天未提交分片中止、含 `OBJECT_INSPECT` / `OBJECT_CREATE` / `OBJECT_OVERWRITE` 且禁 `OBJECT_DELETE`、`OBJECT_VERSION_DELETE` 的上传最小权限策略与 Customer Secret Key）、`deploy/deploy.env` 填写说明、独立运维身份下载与在应用 `uid 1000` 权限边界内同文件系统独占暂存校验与原子安全恢复步骤（`O_CREAT | O_EXCL | O_NOFOLLOW`，记录原运行镜像不可变 ID 并在 `briefings-recover` 失败时保持停机成对回退原库与原镜像引用），以及安全凭据存放清单更新。
+5. **运维与安全文档（`docs/deployment.md`、`docs/security.md`）**：补充 OCI 控制台一次性配置步骤（启用版本控制的私有 Standard 桶、区域生命周期服务 IAM 授权、当前版本 53 天、历史版本 7 天、未提交分片 1 天、含 `OBJECT_INSPECT` / `OBJECT_CREATE` / `OBJECT_OVERWRITE` 且禁 `OBJECT_DELETE`、`OBJECT_VERSION_DELETE` 的上传最小权限策略与 Customer Secret Key）、`deploy/deploy.env` 填写说明、独立运维身份下载与在应用 `uid 1000` 权限边界内同文件系统独占暂存校验与原子安全恢复步骤（`O_CREAT | O_EXCL | O_NOFOLLOW`，记录原运行镜像不可变 ID 并在 `briefings-recover` 失败时保持停机成对回退原库与原镜像引用），以及安全凭据存放清单更新。
 6. **版本与变更记录（代码实施阶段同步）**：本项目按向下兼容功能新增升 minor（`v1.54.0` → `v1.55.0`），代码 PR 合并前同步 `package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md` 及有内容修改的 `docs/*.md` 项目版本头。
 
 ### 2.2 非目标
@@ -212,7 +212,8 @@ Relates to #153
      - 执行无特权只读探测 `probe_remote_backup()`（区分 SSH/探测失败与明确 `present` / `absent`）：检查 `/etc/systemd/system/ai-sota-backup.timer`、`/etc/systemd/system/ai-sota-backup.service`、`/etc/ai-sota-backup.env` 是否存在，或 `ai-sota-backup.timer` 是否处于 `enabled` / `active`。
      - 若明确 `absent`：记录 `BACKUP_REMOTE_PRESENT=false`，该备份组件后续跳过宿主机操作且零 `sudo` 调用；
      - 若为 `present`：记录 `BACKUP_REMOTE_PRESENT=true`，并**在切换前立即校验 root 或免密 `SUDO`**（无权限即在此处 `die`，绝不进入停止讨论执行器或切换站点容器的流程）。
-4. **切换前宿主机同步/停用时机（位于 `$DEPLOY_DIR/.env` 同步完成之后、停止 `ai-sota-discuss.service` 与切换容器之前）**：
+4. **原配置保护及切换前宿主机同步/停用时机（位于 `$DEPLOY_DIR/.env` 同步完成之后、停止 `ai-sota-discuss.service` 与切换容器之前）**：
+   - 覆盖正式配置前先保护原配置。受控发布复用已有组件归档；手工发布在应用不可写的部署私有目录建立本次 `0700` 副本，记录 `.env`、Compose、Caddyfile、路由配置及原文件存在状态。可选 `site.local.json` 通过 UID 1000 读取与恢复。备份服务、timer 和备份专用凭据走 §4.4.2 的受保护配置回退路径，凭据不进入发布归档。核验副本和原镜像后才写入候选配置。
    - 由于宿主机备份配置与单位文件不依赖新应用容器，且需要引用已同步后的 `$DEPLOY_DIR/.env` 中的有效 `PUSHPLUS_TOKEN` / `PUSHPLUS_CHANNEL`：
      - 随 Compose 和 Caddyfile 上传 `deploy/restore-db.mjs` 到宿主机 `$DEPLOY_DIR/tools/restore-db.mjs`，无条件执行，包括异地备份关闭的首次升级。`tools/` 仅可信部署账号或 root 可写且在容器数据挂载外。用同目录私有临时文件、校验本地与远端内容摘要后原子替换，拒绝路径中的符号链接并检查普通文件和权限，将供容器只读挂载的文件设为 `0644`。有 root 写入流程时归 root，其他部署沿用受信部署账号，以保留现有授权条件。脚本缺失、权限或摘要不符均在切换前停止。
      - 初始化 `data/` 时只管理真实的顶层目录：先拒绝符号链接或非目录，新建或修正顶层的 `1000:1000 0700`，去掉现有递归 `chown -R`。已有子文件保留属主及权限；若应用无法打开既有库，切换前报错并由运维隔离修复。顶层属主修正使用不跟随链接的方式，禁止递归遍历。启用可选 `deploy/site.local.json` 时，移除现有宿主机将配置移动进应用数据目录后再执行特权 `chown/chmod` 的路径。通过 stdin 把配置交给 UID 1000 的一次性容器，在 `/data` 内独占建立 `0600` 文件并校验 JSON，以 `rename` 替换固定名称的目录项。拒绝目录目标及符号链接，失败不动原配置，不在命令行或日志记录配置内容。
@@ -222,7 +223,7 @@ Relates to #153
 5. **固定升级前快照并使用安全恢复分支**（手工和受控发布，备份开关关闭时同样执行）：
    - 手工部署保持原有 `src/tasks.js backup` 和 `site-*.db` 的后台列表、轮转及定时状态；同 schema 常规升级如需另留回退快照，在原 app 容器中以 UID 1000 用 `VACUUM INTO` 生成 `/data/backups/pre-deploy-<tag>-<rand>.db`，只读检查页数、完整性和 schema。该名称不匹配 `BACKUP_RE`，常规备份同秒重建或保留数为 1 均不影响回退点。受控发布保留 `begin_owned_release` 生成的早期 `release-<归属>.db` 及组件归档，供人工恢复。跨 schema 或无法预判迁移时，手工与受控发布均按下述写入冻结时点重新生成专用自动回退点。
    - 登记快照文件名、原容器不可变镜像 ID、原库 schema 和本次目标发布。新版本健康通过后保留与上一可回退版本对应的快照和镜像标签，以便上线后发现回归时恢复。现有镜像清理须跳过记录为可回退的原镜像。只有后续成功发布已登记新的可回退点、旧点退出回滚窗口且没有未完成的恢复时，才按记录清理旧快照。失败发布或状态不明时保留回退点。同步替换 `docs/deployment.md` 的「跨数据库迁移版本回滚与备份恢复」步骤，保留按发布记录选取和清理快照的说明，并移除宿主机特权覆盖命令。无论从 `deploy.sh rollback` 提示还是从 OCI 恢复进入，均使用 §4.5 同一工具和停机门槛。
-   - 预计会迁移 schema 或无法确认是否迁移时，先关闭 Caddy 公网入口，停止并确认 worker 和备份任务已退出，阻止运维写操作，再让旧 app 停止并等待在途写入收口。确认没有可继续写入的 app 实例后，才以原镜像的一次性 UID 1000 容器只读打开原库，用 `VACUUM INTO` 生成并校验本次冻结快照。受控发布在快照生成前后复用现有一次性容器的 `deployment-release.mjs check` 入口，按原不可变镜像及 UID 1000 离线只读校验维护归属、部署 SHA 和代次。停机后不调用依赖运行中 app 的 `release_db check`。只有此快照可作为跨 schema 自动回退源，更早的备份保留供人工恢复。冻结快照生成或核验失败时，若可确认候选镜像未启动、原库未被替换且维护归属仍有效，则以原镜像和原配置恢复 app，核验健康后重开入口与原先运行的组件。失败或归属不明时保留现有维护和证据，停止切换、告警并转人工。同 schema 常规部署沿用现有入口行为。候选版本与自动恢复后的旧版本均在公网入口关闭时验收。封闭验收只启动 app，使用临时 Compose 覆盖显式清空 `SMTP_HOST`、`PUSHPLUS_TOKEN`，核对实际容器的这两项为空，worker 保持停止。未配置 SMTP 会使订阅发送循环跳过，待发记录与额度不会因验收发信被消耗。先提交封闭验收结果，再移除覆盖并用原有正式配置重建已经验收的 app，核验后重开入口。提交后如重建或公网健康失败，保持或恢复维护，保留当前数据库排查，不退回可能丢失已发送状态的早期快照。受控发布原有外网健康、执行器检查、发布归属及关单门槛仍须通过，外网探测在封闭验收完成并恢复入口后执行；此时失败按维护故障收口，保留已开放后可能写入的数据库。
+   - 预计会迁移 schema 或无法确认是否迁移时，先关闭 Caddy 公网入口，停止并确认 worker 和备份任务已退出，阻止运维写操作，再让旧 app 停止并等待在途写入收口。确认没有可继续写入的 app 实例后，才以原镜像的一次性 UID 1000 容器只读打开原库，用 `VACUUM INTO` 生成并校验本次冻结快照。受控发布在快照生成前后复用现有一次性容器的 `deployment-release.mjs check` 入口，按原不可变镜像及 UID 1000 离线只读校验维护归属、部署 SHA 和代次。停机后不调用依赖运行中 app 的 `release_db check`。只有此快照可作为跨 schema 自动回退源，更早的备份保留供人工恢复。冻结快照生成或核验失败时，若可确认候选镜像未启动、原库未被替换且维护归属仍有效，则先按本次副本恢复原配置及文件存在状态，再以原镜像恢复 app。核验回环健康、Compose 与 Caddy 路由确属原域名后重开入口、恢复原先运行的组件并探测原公网域名。失败或归属不明时保留现有维护和证据，停止切换、告警并转人工。同 schema 常规部署沿用现有入口行为。候选版本与自动恢复后的旧版本均在公网入口关闭时验收。封闭验收只启动 app，使用临时 Compose 覆盖显式清空 `SMTP_HOST`、`PUSHPLUS_TOKEN`，核对实际容器的这两项为空，worker 保持停止。未配置 SMTP 会使订阅发送循环跳过，待发记录与额度不会因验收发信被消耗。先提交封闭验收结果，再移除覆盖并用原有正式配置重建已经验收的 app，核验后重开入口。提交后如重建或公网健康失败，保持或恢复维护，保留当前数据库排查，不退回可能丢失已发送状态的早期快照。受控发布原有外网健康、执行器检查、发布归属及关单门槛仍须通过，外网探测在封闭验收完成并恢复入口后执行；此时失败按维护故障收口，保留已开放后可能写入的数据库。
    - 替换 `deploy/deploy.sh` 健康检查失败后从宿主机直接覆盖数据库的分支。要求 `compose stop app` 成功，并独立核实容器已停止；若命令失败、容器仍运行或查询结果不明，在改动数据库及侧文件前停止。受控发布继续执行停服后的维护归属核验。以匹配原镜像 ID 的一次性 UID 1000 容器运行 §4.5 的工具，从容器内 `/data/backups/<已登记的快照>` 以只读 `O_NOFOLLOW` 打开、核对父目录和打开后的文件类型，然后暂存、校验并替换数据库。宿主机不以重定向或特权命令打开该快照。仅在恢复保护成功且原镜像兼容后才启动原版本并核验健康。缺快照、镜像无法确认或恢复出错时保持停机和维护，保留本次恢复目录及快照供人工处理。
 6. **手工下载复用快照读取边界**：将 `cmd_backup()` 的特权路径读取移至 §4.3 的容器内读取入口。沿用现有 `src/tasks.js backup`，严格核对输出为允许的备份文件名，由应用 UID 1000 安全打开并流到运维端私有暂存文件，通过完整性校验再原子移入本地 `backups/`。保持成功输出和下载位置。容器打开失败或流中断时保留已有下载、清理本次暂存。
 7. **状态查询扩展**：在 `cmd_status()` 中，仅当 `BACKUP_REMOTE_ENABLED=true` 时追加输出 `异地备份定时器：<systemctl is-active ai-sota-backup.timer>` 与 `NextElapseUSecRealtime`；`false` 时不增加多余输出。
@@ -281,8 +282,8 @@ Relates to #153
      1. 在对应 Region 创建私有 Standard 存储桶（Always Free 20 GB 额度，Visibility 选 Private，Storage Tier 选 Standard），记录桶名、Tenancy Namespace 与 Region Identifier，并为该专用桶启用对象版本控制。同名覆盖会生成新版本并保留旧对象，共同计入容量；验收时核对当前和历史版本占用。[OCI 对象版本控制](https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/usingversioning.htm)
      2. **配置区域生命周期服务 IAM 授权**：在租户 IAM 中为目标 Region 的 Object Storage 服务授予清理对象权限（如 `Allow service objectstorage-<region> to manage object-family in compartment <compartment>`），避免新租户因缺少服务主体授权导致生命周期规则无法代表租户删除对象与未提交分片。
      3. **为桶配置按备份前缀生效的 Lifecycle Policy**：
-        - **规则 1（过期对象清理）**：Target 选 `Objects`、Prefix 严格与 `BACKUP_OCI_PREFIX` 对齐（默认 `db/`；若将 `BACKUP_OCI_PREFIX` 设为空串表示桶根，则 Prefix 留空或覆盖全部备份前缀）、Action 选 `Delete`、保留天数 `60` 天，启用规则；
-        - **规则 2（历史版本清理）**：Target 选历史对象版本，按同一备份前缀过滤，转为历史版本 60 天后永久清理。核对桶容量同时包含当前和历史版本。
+        - **规则 1（过期对象清理）**：Target 选 `Objects`、Prefix 严格与 `BACKUP_OCI_PREFIX` 对齐（默认 `db/`；若将 `BACKUP_OCI_PREFIX` 设为空串表示桶根，则 Prefix 留空或覆盖全部备份前缀）、Action 选 `Delete`、当前版本保留 `53` 天。到期后对象转为历史版本并写入删除标记；
+        - **规则 2（历史版本清理）**：Target 选历史对象版本，按同一备份前缀过滤，转为历史版本 7 天后永久清理。未覆盖的每日备份因此约保留 60 天，最后 7 天须按版本 ID 读取。提前被覆盖的旧版本从转为历史版本起保留 7 天。容量预算计入当前版本、历史版本、同名重复上传、未提交分片和生命周期执行延迟。例如日均 200 MB 的 60 份普通备份约占 12 GB，启用前以实测压缩大小核对 20 GB 额度及余量。[OCI 对象生命周期](https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/usinglifecyclepolicies.htm)
         - **规则 3（未提交分片清理）**：Target 选 `Multipart Uploads`、Prefix 与备份前缀一致（或覆盖整桶）、Action 选 `Abort`、过期天数 `1` 天，启用规则（因定时上传身份禁止授予 `OBJECT_DELETE`，大文件分片上传中断后无法自行中止分片，必须依赖此规则避免持续占用免费额度）。
      4. **配置最小权限上传 IAM 策略与 Customer Secret Key**：
         - 为专用定时备份用户所属组授予限定到目标桶及前缀的最小上传权限：`OBJECT_INSPECT`、`OBJECT_CREATE`、`OBJECT_OVERWRITE`（`rclone 1.60.1` 在单文件 `copyto` 前会探测目标对象、S3 后端上传后默认会执行 `HeadObject`，即使配置 `NO_CHECK_BUCKET=true` 仍需 `OBJECT_INSPECT`。OCI 分片创建、上传和提交同时要求创建与覆盖权限）；**禁止授予 `OBJECT_DELETE`、`OBJECT_VERSION_DELETE` 与 `OBJECT_READ`**，确保主机凭据泄露或脚本异常时既无法删除历史备份也无法回读已有数据。[OCI API 权限表](https://docs.oracle.com/en-us/iaas/Content/Identity/policyreference/objectstoragepolicyreference.htm)
@@ -368,7 +369,7 @@ Relates to #153
      - 模拟停服失败、状态不明或容器仍运行，断言主库与 WAL/SHM 均未更改。用真实 SQLite 文件核对独立脚本入口和 stdin 数据流，对照停止容器的镜像 ID 与已改变的 `latest`，注入清理侧文件后中断、恢复保护失败及回退再中断，验证同一保护目录可续做、数据库与镜像成对恢复。
      - 默认关闭异地备份的首次部署也必须在切换前安装并核验恢复工具。模拟工具缺失或摘要不符、手工下载遇到无效路径/半截流、`data/` 子项为符号链接；断言无宿主机特权快照读取、已有下载不损坏、宿主机链接目标属主不变。
      - 在早期快照之后、关闭入口之前写入一条 SQLite 记录。执行冻结快照、候选迁移失败和自动回退，核对该记录仍在；快照刷新失败时不切换。启用可选配置并模拟目标为链接或目录，断言链接指向的内容、属主和权限均未修改。
-     - 验证停机归属与通知边界：原 app 停止后，核对归属走原镜像一次性容器；快照失败时验明原镜像、原库、维护归属并恢复原服务，否则保持维护；候选有待发送订阅且跨过发信周期后验收失败，确认没有 SMTP 或 PushPlus 外发，旧发件状态和额度仍可从冻结快照恢复。
+     - 验证停机归属与通知边界：原 app 停止后，核对归属走原镜像一次性容器；快照失败时验明原镜像、原库、维护归属并恢复原服务，否则保持维护。另测手工发布变更域名及 `PUBLIC_URL` 后冻结快照失败，核实原数据库、原镜像、原配置与原域名均恢复；候选有待发送订阅且跨过发信周期后验收失败，确认没有 SMTP 或 PushPlus 外发，旧发件状态和额度仍可从冻结快照恢复。
      - 模拟候选 app 可访问但封闭验收失败，确认公网业务写入始终不可达。恢复至旧镜像后验证 `releases` 尾项与实际运行镜像一致、下次 `deploy.sh rollback` 读取正确版本；失败时原记录不变。
      - 模拟 `setup_remote_backup()` 与 `disable_remote_backup()` 在切换前按顺序执行，并在受控发布提交宿主机配置前核验 `release_db check`；
      - 验证 `render_backup_env()` 对特殊字符的转义及 `0:0 600` 落盘，验证 `$DEPLOY_DIR/.env` 既有 `PUSHPLUS_TOKEN` 同步路径保留不变；
@@ -381,7 +382,7 @@ Relates to #153
 1. **基线回归**：保持 `BACKUP_REMOTE_ENABLED=false` 执行 `./deploy/deploy.sh`（若走受控发布工作流，必须设置 `skip_issue_close=true` 或通过 `issue_numbers` 排除 #153），确认站点健康且未安装 `rclone` / 未启用 `ai-sota-backup.timer`。
 2. **Fail-Closed 检查**：临时启用 `BACKUP_REMOTE_ENABLED=true` 但留空 `BACKUP_OCI_SECRET_KEY`，执行 `./deploy/deploy.sh`，确认本机报错退出且未连服务器。
 3. **OCI 策略准备、正式启用与隔离核验**：
-   - 按 `docs/deployment.md` 完成区域生命周期服务 IAM 授权、60 天当前及历史版本清理、1 天 Multipart Uploads 中止规则，以及仅授予 `OBJECT_INSPECT` / `OBJECT_CREATE` / `OBJECT_OVERWRITE`（禁 `OBJECT_DELETE`、`OBJECT_VERSION_DELETE` 与 `OBJECT_READ`）的上传专用身份。
+   - 按 `docs/deployment.md` 完成区域生命周期服务 IAM 授权、53 天当前、7 天历史及 1 天 Multipart Uploads 中止规则，以及仅授予 `OBJECT_INSPECT` / `OBJECT_CREATE` / `OBJECT_OVERWRITE`（禁 `OBJECT_DELETE`、`OBJECT_VERSION_DELETE` 与 `OBJECT_READ`）的上传专用身份。
    - 补齐真实 OCI 配置并以 `skip_issue_close=true`（或 `issue_numbers` 限定为其他 Issue）部署后登录服务器核查：
      - `sudo stat -c '%U:%G %a' /etc/ai-sota-backup.env` 输出 `root:root 600`；
      - `sudo -u aidg cat /etc/ai-sota-backup.env` 与 `sudo -u aidg-worker cat /etc/ai-sota-backup.env` 均返回 `Permission denied`；
@@ -408,7 +409,7 @@ Relates to #153
 | 应用 `backupIfDue` 或部署备份与远程备份同秒调用 `store.backup()` | `src/services/store.js:1478` 删除并重建同名文件可能导致读取到半截库文件 | 宿主机对暂存区待压缩文件执行 `sqlite3 -readonly`（`page_count > 0` + `PRAGMA integrity_check`），失败则告警中止、绝不上传 |
 | 部署端缺少 `sqlite3`、`flock` 或 GNU `timeout` 导致默认测试失败 | `cmd_deploy()` 在部署端运行 `npm test` 早于远端安装（关闭功能也会执行），缺 CLI 会中断部署 | `test/backup-remote.test.js` 沿用项目内置 `node:sqlite` 提供可实际读取 SQLite 文件的 `sqlite3` 命令桩；锁和超时使用测试命令桩；真实 Linux 工具核验保留在集成及 ARM64 实机验收 |
 | OCI S3 兼容端点路径风格或上传权限不兼容 | `rclone 1.60.1 copyto` 上传前后 `HeadObject` 报 403 / DNS / TLS 错误 | 强制设置 `FORCE_PATH_STYLE=true` 与 `NO_CHECK_BUCKET=true`，文档明确授予限定目标范围的 `OBJECT_INSPECT` + `OBJECT_CREATE` + `OBJECT_OVERWRITE` 并继续禁止 `OBJECT_DELETE`、`OBJECT_VERSION_DELETE` |
-| 新租户缺生命周期服务授权或分片上传中断残留 | 60 天对象规则无法生效或未提交分片持续占用 20 GB 免费额度 | 文档明确要求配置区域 `objectstorage-<region>` 生命周期服务授权，并为启用版本控制的桶配置 60 天当前与历史版本清理及 1 天 Multipart Uploads 中止规则，且与 `BACKUP_OCI_PREFIX` 对齐 |
+| 新租户缺生命周期服务授权或分片上传中断残留 | 60 天对象规则无法生效或未提交分片持续占用 20 GB 免费额度 | 文档明确要求配置区域 `objectstorage-<region>` 生命周期服务授权，并为启用版本控制的桶配置 53 天当前、7 天历史及 1 天 Multipart Uploads 中止规则，且与 `BACKUP_OCI_PREFIX` 对齐 |
 | 切换站点后因无 sudo、调度无效或安装失败中止部署 | 停止 worker、切换容器后中断导致 `releases` 未登记与执行器破损 | 远端探测、sudo 检查、调度未来触发时间预检均在切换前执行；宿主机安装/停用移至容器切换前并支持中途失败恢复原文件与 timer 状态 |
 | 任务早期初始化失败、`SIGTERM` 或阶段超时 | `trap EXIT` 缺失早期清理或被 systemd 硬杀导致无告警与临时文件残留 | `mktemp`/`chmod` 前即注册 `EXIT`/`TERM`/`INT` 清理与告警钩子，各阶段 `timeout` 合计小于 `TimeoutStartSec=900` 预留告警时间；日志与推送仅用受控错误码 |
 | 凭据或数据库内容通过错误日志/告警/归档泄露 | 安全边界受损 | OCI 凭据仅存 `0600` 文件 + env/stdin，不进容器、不入 `release-backups`；告警仅输出受控 `stage` 与 `error_code` |
@@ -446,6 +447,7 @@ Relates to #153
 
 | 方案修订 | 日期 | 概要 |
 |---|---|---|
+| v0.8 | 2026-12-04 | 明确切换失败时恢复旧配置，按 OCI 版本生命周期计算约 60 天留存与容量。 |
 | v0.7 | 2026-12-04 | 补齐停机归属核验、切换前失败恢复、封闭验收期间的通知开关及 OCI 版本保护。 |
 | v0.6 | 2026-12-04 | 将跨 schema 自动回退点冻结在最后一次写入之后，补齐可选站点配置的非特权落盘。 |
 | v0.5 | 2026-12-04 | 补充恢复验收期间的公网入口隔离、发布登记与旧恢复文档迁移，保留常规本地升级备份。落实首次部署时的恢复工具安装、手工备份流式读取与顶层目录初始化。 |
