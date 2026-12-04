@@ -1,6 +1,6 @@
 # 支持站点数据库定时同步备份至 Oracle Cloud Object Storage（S3 兼容接口）
 
-> 版本 v1.54.0 · 更新日期 2026-12-03 · 方案修订 v0.10 · 状态：待实施
+> 版本 v1.54.0 · 更新日期 2026-12-03 · 方案修订 v0.11 · 状态：待实施
 
 Relates to #153
 
@@ -16,7 +16,7 @@ Relates to #153
 
 1. **默认关闭、零侵入**：`BACKUP_REMOTE_ENABLED=false`（默认）时，沿用现有发布链路，不安装异地依赖、不启用定时任务；若宿主机此前启用过 `ai-sota-backup.timer`，重新部署时自动停用并清理 `/etc/ai-sota-backup.env`。
 2. **Fail-Closed 与凭据隔离**：`BACKUP_REMOTE_ENABLED=true` 缺必填项或格式非法时，连服务器前报错中止；切换前完成 `sudo` 与调度未来触发时间预检；`/etc/ai-sota-backup.env` 权限为 `root:root 0600`，不进容器、不入 `$DEPLOY_DIR/release-backups/` 归档。
-3. **一致性校验与只传不删**：沿用 `src/tasks.js backup` 的 SQLite 在线 `VACUUM INTO` 方法，生成专用临时快照并流式落入宿主机 `0700` 暂存区，上传前经 `sqlite3 -readonly` 校验 `page_count > 0` 与 `PRAGMA integrity_check` 返回 `ok`，`gzip` 压缩后经 `rclone copyto` 单向上传（只传不删），退出时由前置 `trap` 清理暂存目录。
+3. **一致性校验与只传不删**：沿用 `node src/tasks.js backup` 生成 SQLite 在线快照，单独落入宿主机 `0700` 暂存区，上传前校验实际 SQLite 页数、完整性和站点 schema 标记，`gzip` 压缩后经 `rclone copyto` 单向上传（只传不删），退出时由前置 `trap` 清理暂存目录。
 4. **静默成功与受控失败告警**：成功仅写日志不推送；任一阶段（含初始化、超时、`SIGTERM`）失败时复用 `PUSHPLUS_TOKEN` 发送仅含枚举 `stage` / `error_code` / `rc` 的受控告警，不泄露凭据或工具原始 stderr/响应体。
 5. **实机验收后关单**：首次包含 #153 代码的受控发布须使用 `skip_issue_close=true`（或限定 `issue_numbers`），待 ARM64 实机手工触发 `ai-sota-backup.service`、确认 OCI 桶收到 `.sqlite.gz` 并下载解压经真实 `sqlite3` 验证 `PRAGMA integrity_check` 返回 `ok` 后，再人工关闭 #153。
 
@@ -64,9 +64,9 @@ Relates to #153
 
 1. **初始化与前置 `trap`（`init`）**：设置 `set -euo pipefail` 与 `umask 077`；在 `mktemp`/`chmod` 之前即注册 `EXIT`/`TERM`/`INT` 钩子，对未初始化变量幂等安全清理并在非零退出或 `SIGTERM` 时触发受控告警；建立 `0700` 暂存目录 `TMP_DIR`。
 2. **配置与并发锁（`config` / `lock`）**：核验必填环境变量与依赖命令（`docker`、`sqlite3`、`gzip`、`rclone`、`timeout`、`flock`、`curl`）；经 `flock -n` 获取排他锁（默认 `/run/ai-sota-backup.lock`），冲突即告警退出。
-3. **快照生成与流式暂存（`snapshot`）**：阶段软超时内通过 `docker compose exec -T app node --input-type=module -` 输入一段固定 Node 脚本。以应用 UID 1000 从 `/data/site.db` 创建 SQLite 在线快照，复用现有 `VACUUM INTO`，目标是 `/data` 下独占创建的 `0700` 临时目录内的普通文件。直接将快照字节流送到宿主机 `0700` 暂存区的 `snapshot.db`，诊断走 stderr，正常及失败均清理本次临时文件。异地任务不调用会轮转常规本地备份的 `store.backup()`，不写入 `/data/backups/`，既有本地备份与部署回退点照常保留。原数据库和现有备份接口不变。
-4. **暂存库完整性校验（`verify`）**：对实际待压缩的 `$TMP_DIR/snapshot.db` 执行 `sqlite3 -readonly` 校验 `PRAGMA page_count;` > 0 且 `PRAGMA integrity_check;` 严格返回 `ok`（拦截截断、空库及损坏文件），失败告警中止。
-5. **压缩与单向上传（`compress` / `upload`）**：`gzip` 压缩为 `ai-sota-db-YYYYMMDD-HHMMSSZ.sqlite.gz` 并 `gzip -t` 校验；仅通过进程环境变量 `RCLONE_CONFIG_OCIBACKUP_*`（含 `FORCE_PATH_STYLE=true`、`NO_CHECK_BUCKET=true`）配合 `--config /dev/null` 执行 `rclone copyto` 单向上传，严禁出现 `sync`/`delete`/`purge`/`move`。各阶段软超时总计 `780s`（低于 `systemd` `TimeoutStartSec=900`，预留告警与清理时间）。
+3. **快照生成与独立暂存（`snapshot`）**：先确认线上 app 在运行，读取其确切镜像 ID。用同一镜像以应用 UID 1000、禁网启动一次性备份容器，复用现有 `node src/tasks.js backup`。沿用 `DATA_DIR=/data` 与站点数据挂载，但通过子挂载将 `/data/backups` 覆盖为本次宿主机私有暂存区内的独立目录（容器 UID 1000 可写，宿主机父目录仍为 `0700`）。运行现有命令前先以只读方式打开已存在的 `site.db`，查验 `meta.schema_version` 为有效值，拒绝缺失、空库或不属于本站的 SQLite。命令仍使用现有在线 `VACUUM INTO` 和相同输出格式，但其轮转只在本次独立目录执行，既有本地备份与部署回退点不受影响。阶段超时或中断时，在释放现有 `flock` 前停止、移除本次登记的一次性容器，再清理宿主机暂存区；不停止站点容器，不在持久 `/data` 留下临时副本。
+4. **暂存库完整性校验（`verify`）**：严格校验命令返回的是独立暂存区内符合既有命名规则的普通快照文件，对实际待压缩文件执行 `sqlite3 -readonly`，核对 `page_count > 0`、`PRAGMA integrity_check` 为 `ok` 及 `meta.schema_version` 存在且为有效值。缺少站点标记或任何校验失败时告警、不上传。
+5. **压缩与单向上传（`compress` / `upload`）**：`gzip` 压缩为 `ai-sota-db-YYYYMMDD-HHMMSSZ.sqlite.gz` 并 `gzip -t` 校验；仅通过进程环境变量 `RCLONE_CONFIG_OCIBACKUP_*`（含 `FORCE_PATH_STYLE=true`、`NO_CHECK_BUCKET=true`、`LEAVE_PARTS_ON_ERROR=true`）配合 `--config /dev/null` 执行 `rclone copyto` 单向上传，严禁出现 `sync`/`delete`/`purge`/`move`。上传失败不调用 `AbortMultipartUpload`，未提交分片由 OCI 生命周期中止，不向上传身份追加删除权限。各阶段软超时总计 `780s`（低于 `systemd` `TimeoutStartSec=900`，预留告警与清理时间）。
 6. **受控日志与 PushPlus 告警**：成功输出单行无密钥日志并退出 `0`；失败仅输出受控枚举 `stage`、`error_code`、`rc`（严禁将工具 stderr 或 HTTP 响应体拼入日志或告警），通过 `curl --data-binary @-` 经 stdin 发送 PushPlus JSON（不暴露 token 于命令行），告警自身失败不掩盖原非零退出码。
 
 ### 3.3 部署与发布集成（`deploy/deploy.sh` & `deploy/release-guard.sh`）
@@ -97,7 +97,7 @@ Relates to #153
 
 ## 4. 测试与验收
 
-1. **新增 `test/backup-remote.test.js`（离线跨平台，macOS 可直接跑 `npm test`）**：使用内置 `node:sqlite` 编写可真实执行 `PRAGMA page_count` / `PRAGMA integrity_check` 的 `sqlite3` 命令桩，配合 `docker`/`rclone`/`curl`/`flock`/`timeout` 桩，覆盖：正常流式备份与上传参数/env 断言、保留数为 1 时异地快照不会影响跨 schema 升级的既有回退点、`0700` 暂存目录零残留、截断/空库拦截、`init`/超时/`SIGTERM` 告警、外部 stderr/响应体绝不泄露、PushPlus stdin 传参与告警自身失败不掩盖退出码、并发锁与前缀规范化。
+1. **新增 `test/backup-remote.test.js`（离线跨平台，macOS 可直接跑 `npm test`）**：使用内置 `node:sqlite` 编写可真实执行 `PRAGMA page_count` / `PRAGMA integrity_check` 的 `sqlite3` 命令桩，配合 `docker`/`rclone`/`curl`/`flock`/`timeout` 桩，覆盖：正常独立暂存与上传参数/env 断言、保留数为 1 时异地快照不会影响跨 schema 升级的既有回退点、`0700` 暂存目录零残留、截断、空库、缺少源库及无站点 schema 标记的有效 SQLite 库拦截，分片上传失败不调用中止接口、`init`/超时/`SIGTERM` 告警、外部 stderr/响应体绝不泄露、PushPlus stdin 传参与告警自身失败不掩盖退出码、并发锁与前缀规范化。覆盖写出快照后一次性容器被终止、暂存清理及下次正常运行，并确认既有备份和站点容器未受影响。
 2. **扩展 `test/deploy.test.js`**：覆盖本地 Fail-Closed 校验、`true`/`false` 切换前预检（含无效或无未来触发时间调度、无 sudo）、安装中途失败自动恢复（含手工发布更换域名时，timer 安装失败不会写入新站点配置）、`0600` 凭据落盘与原 `PUSHPLUS_TOKEN` 路径保留、`disable_remote_backup`、以及 `release-guard.sh` 归档清单不含 `/etc/ai-sota-backup.env`。
 3. **离线恢复演练**：用真实 SQLite 测试库验证停服失败、暂存复制中断均不改变原库，恢复保护失败时可以从本次目录恢复主库及侧文件。
 4. **ARM64 实机验收与关单门禁**：首次包含 #153 代码的受控发布使用 `skip_issue_close=true`（或 `issue_numbers` 排除 #153）；依次核验默认 `false` 基线回归、缺必填项本地拦截、正式启用后 `root:root 0600` 与容器/归档隔离、手工触发 `sudo systemctl start ai-sota-backup.service` 成功、OCI 桶收到 `.sqlite.gz` 且独立运维身份下载解压后真实 `sqlite3 -readonly` 返回 `ok`，全部通过后再人工关闭 #153。
@@ -116,5 +116,6 @@ Relates to #153
 
 | 方案修订 | 日期 | 概要 |
 |---|---|---|
+| v0.11 | 2026-12-04 | 保留现有备份命令，隔离暂存及轮转，校验真实站点数据库；保持分片失败时不使用删除权限。 |
 | v0.10 | 2026-12-04 | 定时备份使用独立临时快照，失败不影响站点配置和部署回退点；明确停服核验、原子恢复及失败处置。 |
 | v0.9 | 2026-12-03 | 聚焦 #153 核心需求收敛范围：移除存量 `deploy.sh` 重构与独立恢复脚本，明晰非目标与威胁模型边界，保留 OCI 权限/生命周期、暂存库校验、凭据隔离与切换前预检等核心护栏。 |
