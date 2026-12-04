@@ -29,6 +29,17 @@ body:
     validations:
       required: true
   - type: textarea
+    id: non_goals
+    attributes:
+      label: 范围红线与适度设计约束（默认预填，按需删改）
+      description: 明确本次不改造的存量边界、默认威胁模型与复杂度上限，防止设计阶段因审查反复扩 scope。
+      value: |
+        - 非目标：不改造本需求未涉及的存量主链路、既有发布/回滚命令与历史代码；若审查发现存量风险，请记入 suggestion 建议另开独立 Issue，不在本需求混改。
+        - 威胁模型：个人单机自托管站点，按需做好凭据隔离与数据完整性校验；除非本 Issue 明确要求，不做超出站点运维成本的极端对抗级重构。
+        - 适度设计：优先复用现有机制与最小可行改动（YAGNI），避免为低概率边缘场景新增额外独立工具脚本或复杂状态机。
+    validations:
+      required: false
+  - type: textarea
     id: acceptance
     attributes:
       label: 验收条件

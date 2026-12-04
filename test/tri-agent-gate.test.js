@@ -3864,6 +3864,17 @@ test('门禁：Design PR 维护者收敛放行校验（仅限 Design、严格时
   assert.match(designPrompt, /无实质后果的人工运维或回滚操作手册/);
   assert.match(designPrompt, /无论出现在自动化流程还是人工步骤，一律优先适用前述 `blocking` 判准/);
   assert.match(designPrompt, /禁止围绕无实质后果的同一局部措辞/);
+  assert.match(designPrompt, /触发条件、影响范围和验收结果均未受本次变更影响的存量历史问题/);
+  assert.match(designPrompt, /本次变更新触发或放大了存量缺陷.*仍应列为 `blocking`/);
+  assert.match(designPrompt, /禁止借局部不变量连环扩范围/);
+
+  const designBuilderPrompt = readFileSync(new URL('../.github/prompts/design.md', import.meta.url), 'utf8');
+  assert.match(designBuilderPrompt, /禁止盲目扩 scope 迎合/);
+  assert.match(designBuilderPrompt, /不要修改方案原稿.*空补丁停止路径/);
+
+  const codePrompt = readFileSync(new URL('../.github/prompts/review-code.md', import.meta.url), 'utf8');
+  assert.match(codePrompt, /Issue 或已合并方案明确排除的威胁模型/);
+  assert.match(codePrompt, /本次变更新触发或放大了存量缺陷.*仍须列为 `blocking`/);
 });
 
 test('门禁：已合并 Design PR 删改放行评论或队列竞态不得覆盖原 SHA 绿灯，打开 PR 删除唯一放行仍写回 failure', async () => {
