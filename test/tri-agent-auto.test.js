@@ -1327,6 +1327,11 @@ test('Actions 使用主分支分发代码；生产发布入口要求人工触发
   const template = readFileSync(new URL('../.github/ISSUE_TEMPLATE/feature-request.yml', import.meta.url), 'utf8');
   assert.doesNotMatch(template, /phase_hint/);
   assert.doesNotMatch(template, /需求已明确，可直接开发/);
+  const parsedTemplate = loadYaml(template);
+  const nonGoals = parsedTemplate.body.find((item) => item.id === 'non_goals');
+  assert.ok(nonGoals, 'feature-request.yml 应包含 non_goals 范围红线字段');
+  assert.match(nonGoals.attributes.value, /非目标/);
+  assert.match(nonGoals.attributes.value, /威胁模型/);
   const dev = readWorkflow('tri-agent-dev');
   const ci = readWorkflow('ci');
   const gate = readWorkflow('tri-agent-gate');
