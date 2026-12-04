@@ -182,7 +182,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
      ```
 
      首次上传前的对象探测、重复上传的覆盖判断以及大文件分片提交都可能读取对象或分片状态，只给 `OBJECT_CREATE` 会在这些步骤被拒；启用后必须用一次实际删除尝试确认返回权限拒绝。
-   - 在目标主机安装依赖：`sudo apt install rclone python3 gzip`。
+   - 在目标主机安装依赖：`sudo apt install rclone python3 gzip`。本次部署设置了 PushPlus 令牌，或保留了目标主机 `.env` 中已有的令牌，还须安装 `curl`。未配置令牌时只记日志。
    - 只在目标主机创建凭据文件（不要在 `deploy.env`、GitHub Actions 的 `DEPLOY_ENV`、Runner 工作区或仓库中填写密钥）：
 
      ```bash

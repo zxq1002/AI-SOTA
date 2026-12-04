@@ -354,8 +354,6 @@ test('部署模板与安装接线保持默认关闭且不在仓库接收 OCI 密
   assert.match(deploy, /systemctl stop ai-sota-backup-remote\.timer/);
   assert.match(deploy, /systemctl disable ai-sota-backup-remote\.timer/);
   assert.doesNotMatch(deploy, /systemctl disable --now ai-sota-backup-remote\.timer/);
-  assert.match(deploy, /systemctl is-enabled ai-sota-backup-remote\.timer/);
-  assert.match(deploy, /systemctl is-active ai-sota-backup-remote\.timer/);
   assert.match(deploy, /backup_remote_manifest/, '备份与恢复须共用真实路径清单');
 
   for (const file of ['deploy/backup-remote.sh', 'deploy/deploy.sh']) {
@@ -374,7 +372,7 @@ test('部署模板与安装接线保持默认关闭且不在仓库接收 OCI 密
   assert.match(deploy, /BACKUP_REMOTE_SCHEDULE_RE=/, '调度正则须存入变量，避免未引用空格拆词');
   assert.match(deploy, /systemd-analyze calendar/, '切站前须由目标机校验日历表达式');
   assert.match(deploy, /systemd-analyze verify/, '切站前须校验待安装的 systemd 单元');
-  assert.match(deploy, /systemctl show -p LoadState --value ai-sota-backup-remote\.timer/, '停用只忽略 not-found');
+  assert.match(deploy, /systemctl show -p LoadState -p UnitFileState -p ActiveState ai-sota-backup-remote\.timer/);
   assert.match(deploy, /install -m 644 -o root -g root '\$stage\/backup-remote\.env'/, '非敏感配置须允许普通运维用户读取');
   assert.match(deploy, /rsh "\$SUDO bash -s"/, '凭据检查须经已探测的提权路径');
 });
@@ -398,7 +396,7 @@ const DEPLOY_HARNESS = [
   '  sed -e "s|/etc/ai-sota-backup-remote\\.env|$FAKE_ROOT/etc/ai-sota-backup-remote.env|g" \\',
   '      -e "s|/etc/ai-sota-backup\\.env|$FAKE_ROOT/etc/ai-sota-backup.env|g" \\',
   '      -e "s|/etc/systemd/system/|$FAKE_ROOT/etc/systemd/system/|g" \\',
-  '      -e "s|/usr/local/lib/ai-sota/|$FAKE_ROOT/usr/local/lib/ai-sota/|g"',
+  '      -e "s|/usr/local/lib/ai-sota|$FAKE_ROOT/usr/local/lib/ai-sota|g"',
   '}',
   'rsh() {',
   '  local cmd="$*" script',
@@ -408,10 +406,13 @@ const DEPLOY_HARNESS = [
   '  if [ "$cmd" = "id -u" ]; then printf "1000\\n"; return 0; fi',
   '  if [ "$cmd" = "true" ]; then return 0; fi',
   '  cmd="$(printf "%s" "$cmd" | rewrite)"',
-  '  if [ "$cmd" = "bash -s" ]; then',
+  '  if [[ "$cmd" == "bash -s"* ]]; then',
   '    script="$(cat)"',
   '    script="$(printf "%s" "$script" | rewrite)"',
-  '    bash -c "$script"',
+  '    if [ "${FAKE_CURL_MISSING:-}" = 1 ]; then',
+  '      script="$(printf \'%s\\n%s\\n\' \'command() { if [ "$*" = "-v curl" ]; then return 1; fi; builtin command "$@"; }\' "$script")"',
+  '    fi',
+  '    bash -c "$cmd" <<< "$script"',
   '  else',
   '    bash -c "$cmd"',
   '  fi',
@@ -436,10 +437,18 @@ const FAKE_SYSTEMCTL = [
   'cmd="$1"; shift || true',
   'case "$cmd" in',
   '  daemon-reload) log "daemon-reload"; exit 0 ;;',
-  '  show) unit="${*: -1}"; if unit_for "$unit"; then echo loaded; else echo not-found; fi; exit 0 ;;',
-  '  cat) unit="${*: -1}"; if unit_for "$unit"; then echo "[Unit]"; exit 0; else exit 1; fi ;;',
-  '  is-enabled) unit="${*: -1}"; if [ "$(cat "$state/$unit.enabled" 2>/dev/null || true)" = enabled ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;',
-  '  is-active) unit="${*: -1}"; if [ "$(cat "$state/$unit.active" 2>/dev/null || true)" = active ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;',
+  '  show)',
+  '    [ "${FAKE_SYSTEMCTL_FAIL_SHOW:-}" != 1 ] || exit 255',
+  '    if [ -n "${FAKE_SYSTEMCTL_FAIL_SHOW_AFTER:-}" ] && grep -qs "^$FAKE_SYSTEMCTL_FAIL_SHOW_AFTER " "$state/calls.log"; then exit 255; fi',
+  '    if [ "${FAKE_SYSTEMCTL_FAIL_SHOW_ONCE_AFTER_RESTART:-}" = 1 ] && grep -qs "^restart " "$state/calls.log" && [ ! -e "$state/show-failed" ]; then',
+  '      touch "$state/show-failed"; exit 255',
+  '    fi',
+  '    unit="${*: -1}"',
+  '    if ! unit_for "$unit"; then echo LoadState=not-found; exit 0; fi',
+  '    enabled=$(cat "$state/$unit.enabled" 2>/dev/null || echo disabled)',
+  '    active=$(cat "$state/$unit.active" 2>/dev/null || echo inactive)',
+  '    printf "LoadState=loaded\\nUnitFileState=%s\\nActiveState=%s\\n" "$enabled" "$active"',
+  '    exit 0 ;;',
   '  stop) unit="${*: -1}"; log "stop $unit"; [ "${FAKE_SYSTEMCTL_FAIL_STOP:-}" != "1" ] || exit 1; echo inactive > "$state/$unit.active"; exit 0 ;;',
   '  start) unit="${*: -1}"; log "start $unit"; echo active > "$state/$unit.active"; exit 0 ;;',
   '  restart) unit="${*: -1}"; log "restart $unit"; [ "${FAKE_SYSTEMCTL_FAIL_RESTART:-}" != "1" ] || exit 1; echo active > "$state/$unit.active"; exit 0 ;;',
@@ -451,7 +460,7 @@ const FAKE_SYSTEMCTL = [
   '    echo enabled > "$state/$unit.enabled"',
   '    if [ "$now" = 1 ]; then echo active > "$state/$unit.active"; fi',
   '    exit 0 ;;',
-  '  disable) unit="${*: -1}"; log "disable $unit"; echo disabled > "$state/$unit.enabled"; echo inactive > "$state/$unit.active"; exit 0 ;;',
+  '  disable) unit="${*: -1}"; log "disable $unit"; echo disabled > "$state/$unit.enabled"; exit 0 ;;',
   '  *) log "unknown $cmd $*"; exit 1 ;;',
   'esac',
 ].join('\n');
@@ -514,6 +523,8 @@ function deployHarness(t, { action, configExtra = '', env = {}, files = {}, time
     timeout: 20000,
     env: {
       ...process.env,
+      PUSHPLUS_TOKEN: '',
+      PUSHPLUS_TOKEN_CLEAR: '',
       ...env,
       DEPLOY_SH: resolve('deploy/deploy.sh'),
       CONFIG: config,
@@ -529,6 +540,27 @@ test('部署启用前的凭据检查支持非 root + 免密 sudo，且不回显�
   const ctx = deployHarness(t, { action: 'check-prereqs', configExtra: DEPLOY_ENABLED_CONFIG });
   assert.equal(ctx.result.status, 0, ctx.result.stderr);
   assert.doesNotMatch(`${ctx.result.stdout}${ctx.result.stderr}`, /test-access-key|test-secret-key/);
+});
+
+test('缺少 curl 时仅阻断使用新令牌或保留旧令牌的异地上传', (t) => {
+  const existingToken = { 'deploy/.env': "PUSHPLUS_TOKEN='existing-token'\n" };
+  for (const [scenario, localToken, files, expected] of [
+    ['新令牌', '\nPUSHPLUS_TOKEN=new-token', {}, 1],
+    ['保留旧令牌', '', existingToken, 1],
+    ['显式清空', '\nPUSHPLUS_TOKEN=', existingToken, 0],
+    ['已有空令牌', '', { 'deploy/.env': 'PUSHPLUS_TOKEN=""\n' }, 0],
+    ['从未配置', '', {}, 0],
+  ]) {
+    const { result } = deployHarness(t, {
+      action: 'check-prereqs',
+      configExtra: DEPLOY_ENABLED_CONFIG + localToken,
+      files,
+      env: { FAKE_CURL_MISSING: '1' },
+    });
+    assert.equal(result.status, expected, `${scenario} ${result.stderr}`);
+    if (expected) assert.match(result.stderr, /目标主机安装 curl/);
+    assert.doesNotMatch(`${result.stdout}${result.stderr}`, /new-token|existing-token/);
+  }
 });
 
 test('停用任务在从未安装定时器时不依赖 systemd 查询', (t) => {
@@ -548,6 +580,53 @@ test('停用任务在停止失败时不得报告成功', (t) => {
   assert.equal(ctx.result.status, 1);
   assert.match(ctx.result.stderr, /无法停止异地上传定时器/);
   assert.doesNotMatch(ctx.result.stdout, /数据库异地上传已停用/);
+});
+
+test('停用后的状态查询失败时不报告成功', (t) => {
+  const { result } = deployHarness(t, {
+    action: 'disable',
+    configExtra: 'BACKUP_REMOTE_ENABLED=false',
+    files: { 'etc/systemd/system/ai-sota-backup-remote.timer': '[Timer]\n' },
+    timerState: { enabled: 'enabled', active: 'active' },
+    env: { FAKE_SYSTEMCTL_FAIL_SHOW_AFTER: 'disable' },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /无法核验异地上传定时器停用状态/);
+  assert.doesNotMatch(result.stdout, /数据库异地上传已停用/);
+});
+
+test('启用前旧状态查询失败时不安装，并保留已有副本', (t) => {
+  const ctx = deployHarness(t, {
+    action: 'apply',
+    configExtra: DEPLOY_ENABLED_CONFIG,
+    files: {
+      'etc/systemd/system/ai-sota-backup-remote.timer': 'old-timer\n',
+      'deploy/.backup-remote-previous/ai-sota-backup-remote.timer': 'saved-timer\n',
+    },
+    timerState: { enabled: 'enabled', active: 'active' },
+    env: { FAKE_SYSTEMCTL_FAIL_SHOW: '1' },
+  });
+  assert.equal(ctx.result.status, 1);
+  assert.match(ctx.result.stderr, /无法确认安装前的异地上传定时器状态/);
+  assert.equal(readFileSync(join(ctx.fakeRoot, 'etc/systemd/system/ai-sota-backup-remote.timer'), 'utf8'), 'old-timer\n');
+  assert.equal(readFileSync(join(ctx.deployDir, '.backup-remote-previous/ai-sota-backup-remote.timer'), 'utf8'), 'saved-timer\n');
+  assert.ok(!existsSync(join(ctx.deployDir, '.backup-remote-upload')));
+});
+
+test('启用后查询失败时回滚，即使随后确认恢复也保留副本', (t) => {
+  const ctx = deployHarness(t, {
+    action: 'apply',
+    configExtra: DEPLOY_ENABLED_CONFIG,
+    files: { 'etc/systemd/system/ai-sota-backup-remote.timer': 'old-timer\n' },
+    timerState: { enabled: 'disabled', active: 'inactive' },
+    env: { FAKE_SYSTEMCTL_FAIL_SHOW_ONCE_AFTER_RESTART: '1' },
+  });
+  assert.equal(ctx.result.status, 1);
+  assert.match(ctx.result.stderr, /无法核验异地上传定时器启用状态，已保留回滚副本/);
+  assert.doesNotMatch(ctx.result.stderr, /异地上传配置未完全恢复/);
+  assert.doesNotMatch(ctx.result.stdout, /数据库异地上传已启用/);
+  assert.equal(readFileSync(join(ctx.fakeRoot, 'etc/systemd/system/ai-sota-backup-remote.timer'), 'utf8'), 'old-timer\n');
+  assert.equal(readFileSync(join(ctx.deployDir, '.backup-remote-previous/ai-sota-backup-remote.timer'), 'utf8'), 'old-timer\n');
 });
 
 test('apply_backup_remote 失败时完整还原原文件并恢复原启用与运行状态', (t) => {
@@ -582,6 +661,7 @@ test('首次启用失败时清理刚安装的单元与配置，恢复失败会�
     env: { FAKE_SYSTEMCTL_FAIL_ENABLE_NOW: '1' },
   });
   assert.equal(ctx.result.status, 1);
+  assert.match(ctx.result.stderr, /无法启用异地上传定时器/);
   for (const rel of [
     'usr/local/lib/ai-sota/backup-remote.sh',
     'etc/systemd/system/ai-sota-backup-remote.service',
@@ -607,5 +687,25 @@ test('首次启用失败时清理刚安装的单元与配置，恢复失败会�
   assert.equal(failing.result.status, 1);
   assert.match(`${failing.result.stdout}${failing.result.stderr}`, /恢复上一份异地上传配置失败/);
   assert.equal(existsSync(join(failing.deployDir, '.backup-remote-previous')), true, '恢复失败时保留回滚副本');
+});
+
+test('回滚时停止命令或状态确认失败均保留副本', (t) => {
+  const files = {
+    'usr/local/lib/ai-sota/backup-remote.sh': 'old-script\n',
+    'etc/systemd/system/ai-sota-backup-remote.service': 'old-service\n',
+    'etc/systemd/system/ai-sota-backup-remote.timer': 'old-timer\n',
+    'etc/ai-sota-backup-remote.env': 'old-env\n',
+  };
+  for (const [timerState, env] of [
+    [{ enabled: 'disabled', active: 'inactive' }, { FAKE_SYSTEMCTL_FAIL_RESTART: '1', FAKE_SYSTEMCTL_FAIL_STOP: '1' }],
+    [{ enabled: 'enabled', active: 'active' }, { FAKE_SYSTEMCTL_FAIL_ENABLE_NOW: '1', FAKE_SYSTEMCTL_FAIL_SHOW_AFTER: 'start' }],
+  ]) {
+    const ctx = deployHarness(t, { action: 'apply', configExtra: DEPLOY_ENABLED_CONFIG, files, timerState, env });
+    assert.equal(ctx.result.status, 1);
+    assert.match(ctx.result.stderr, /无法启用异地上传定时器/);
+    assert.match(`${ctx.result.stdout}${ctx.result.stderr}`, /恢复上一份异地上传配置失败/);
+    assert.equal(readFileSync(join(ctx.fakeRoot, 'etc/ai-sota-backup-remote.env'), 'utf8'), 'old-env\n');
+    assert.equal(readFileSync(join(ctx.deployDir, '.backup-remote-previous/ai-sota-backup-remote.env'), 'utf8'), 'old-env\n');
+  }
 });
 
