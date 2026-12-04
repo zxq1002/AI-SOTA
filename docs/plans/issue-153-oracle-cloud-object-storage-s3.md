@@ -1,6 +1,6 @@
 # 支持站点数据库定时同步备份至 Oracle Cloud Object Storage（S3 兼容接口）
 
-> 版本 v1.54.0 · 更新日期 2026-12-03 · 方案修订 v0.4 · 状态：待实施
+> 版本 v1.54.0 · 更新日期 2026-12-03 · 方案修订 v0.5 · 状态：待实施
 
 Relates to #153
 
@@ -13,7 +13,7 @@ Relates to #153
 当前站点数据库为 SQLite（WAL 模式，位于宿主机 `$DEPLOY_DIR/data/site.db`），已有备份机制均停留在单机或手工触发层面：
 
 - **应用内定时备份**：`src/server.js` 每 10 分钟调用 `store.backupIfDue(config.backupDir)`，通过 `VACUUM INTO` 生成一致性快照到 `$DEPLOY_DIR/data/backups/site-YYYYMMDD-HHMMSS.db` 并按后台策略轮转清理。
-- **手工拉取备份**：`./deploy/deploy.sh backup` 通过 `docker compose exec -T app node src/tasks.js backup` 生成快照并下载到本地 `backups/`，依赖人工执行。
+- **手工拉取备份**：`./deploy/deploy.sh backup` 通过 `docker compose exec -T app node src/tasks.js backup` 生成快照，现有 `cmd_backup()` 以宿主机特权按路径读取，实施时改为与定时上传共用容器内流式读取。
 - **核心风险**：当服务器磁盘故障、实例误删或整机不可恢复时，仅存放在本机 `$DEPLOY_DIR/data/backups/` 的备份会随之丢失，缺少自动化异地容灾副本。
 
 ### 1.2 目标与成功标准
@@ -22,7 +22,7 @@ Relates to #153
 
 可量化成功标准：
 
-1. **默认关闭异地备份**：`BACKUP_REMOTE_ENABLED=false`（默认或未配置）时，`deploy/deploy.sh` 沿用现有发布入口，不安装异地备份依赖、不启用定时任务。升级前回退点和安全恢复规则适用于所有升级；若服务器上曾启用 `ai-sota-backup.timer`，重新部署后自动停用并禁用，不影响本地备份。
+1. **默认关闭异地备份**：`BACKUP_REMOTE_ENABLED=false`（默认或未配置）时，`deploy/deploy.sh` 沿用现有发布入口，不安装异地备份依赖、不启用定时任务。升级前回退点和安全恢复规则适用于所有升级，既有手工和站点本地备份均保留；若服务器上曾启用 `ai-sota-backup.timer`，重新部署后自动停用并禁用，不影响本地备份。
 2. **Fail-Closed 与最小权限隔离**：`BACKUP_REMOTE_ENABLED=true` 且缺少任一必填项或格式非法时，部署在连接服务器前即中止报错；切换站点前完成宿主机权限、调度未来触发时间（`NextElapseUSecRealtime`）及依赖预检；部署成功后 `/etc/ai-sota-backup.env` 权限严格为 `root:root 0600`，不挂载进容器、不进入 `$DEPLOY_DIR/release-backups/`、对 `aidg` / `aidg-worker` / `ai-sota-seat` 均不可读，`ai-sota-backup.timer` 处于 `active` / `enabled` 状态且具备非空未来触发时间。
 3. **跨边界一致性与只传不删**：备份脚本复用 `docker compose exec -T app node src/tasks.js backup` 获取一致性快照，由容器内应用 `uid 1000` 权限边界直接读取快照字节流写入宿主机 `0700` 私有暂存区（宿主机 `root` 不直接打开 `$DEPLOY_DIR/data/backups/` 下路径），压缩前对暂存 SQLite 文件执行只读 `PRAGMA integrity_check`（含 `page_count > 0` 校验），通过后再 `gzip` 压缩为 `ai-sota-db-YYYYMMDD-HHMMSSZ.sqlite.gz` 并经 `rclone copyto` 单向上传（不执行任何远端删除或 `sync`），全生命周期由前置注册的 `trap` 无条件清理暂存区。
 4. **静默成功与受控失败告警**：上传成功仅写常规日志、不发推送；任一环节（含早期初始化、各阶段超时与 `SIGTERM` 中断）失败时，复用 `PUSHPLUS_TOKEN` / `PUSHPLUS_CHANNEL` 发送受控告警，仅输出枚举化的失败阶段 `stage`、受控错误码 `error_code` 与退出码，不将工具原始或仅经正则过滤的 stderr / HTTP 响应体带入日志或告警正文，凭据不出现在命令行参数、日志或告警中。
@@ -70,7 +70,7 @@ Relates to #153
 - **OCI 凭据与 PushPlus 令牌分层隔离**：
   - **OCI 异地备份凭据（`BACKUP_OCI_ACCESS_KEY` / `BACKUP_OCI_SECRET_KEY`）**：严禁写入 `$DEPLOY_DIR/.env`、严禁挂载进 Docker 容器、严禁进入 `$DEPLOY_DIR/release-backups/` 归档、严禁暴露于进程命令行（`/proc/<pid>/cmdline` / `ps`）或未受保护临时文件；仅允许写入宿主机 `/etc/ai-sota-backup.env`（`root:root 0600`），对 `aidg`、`aidg-worker`、`ai-sota-seat` 及容器内 `uid 1000` 均不可读。
   - **站点通知令牌（`PUSHPLUS_TOKEN` / `PUSHPLUS_CHANNEL`）**：继续沿用 `deploy/deploy.sh:857-868` 同步至 `$DEPLOY_DIR/.env`（`0600`）并通过 Compose 供站点容器发送站点级通知；宿主机备份告警复用同一有效令牌并写入 `/etc/ai-sota-backup.env`，两者互不污染，确保 OCI 密钥始终与容器完全隔离。
-- **容器与宿主机跨边界隔离（含备份与恢复双向）**：宿主机 `data/`（`1000:1000 0700`）与 `data/backups/` 由容器内非特权应用用户（`uid 1000`）完全可写。宿主机 `root` **严禁直接按路径打开、读取或 `gzip` `$DEPLOY_DIR/data/backups/` 下的文件**（即使先做 `[ -f ] && [ ! -L ]` 检查也存在父目录重定向与检查-打开 TOCTOU 替换风险，可能诱导 `root` 读取宿主机敏感文件）；恢复过程同样**严禁宿主机 `root` 向 `$DEPLOY_DIR/data/` 写入或执行 `cp`/`chown`/`chmod`/`sqlite3`/`rm`/`mv`**（因应用 `uid 1000` 可写 `data/`，停机后仍可能遗留指向宿主机普通文件的符号链接，`root` 写入/操作会跟随链接覆盖宿主机文件）。备份时快照字节流读取必须保持在容器应用 `uid 1000` 权限边界内完成（容器启用 `read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true` 且仅挂载 `./data:/data`），由容器进程在自身边界内打开校验后的快照并流式输出字节流到宿主机 `root` 的 `0700` 私有暂存区；恢复时 `data/` 内的暂存、校验、原库保留、原子替换与失败回退必须全部在应用 `uid 1000` 权限边界内完成，并使用同文件系统独占创建且拒绝跟随符号链接的暂存文件（`O_CREAT | O_EXCL | O_NOFOLLOW`），不修改 `$DEPLOY_DIR/data` 下任何文件属主或权限。
+- **容器与宿主机跨边界隔离（含备份与恢复双向）**：宿主机 `data/`（`1000:1000 0700`）与 `data/backups/` 由容器内非特权应用用户（`uid 1000`）完全可写。宿主机 `root` **严禁直接按路径打开、读取或 `gzip` `$DEPLOY_DIR/data/backups/` 下的文件**（即使先做 `[ -f ] && [ ! -L ]` 检查也存在父目录重定向与检查-打开 TOCTOU 替换风险，可能诱导 `root` 读取宿主机敏感文件）；恢复过程同样**严禁宿主机 `root` 向 `$DEPLOY_DIR/data/` 写入或执行 `cp`/`chown`/`chmod`/`sqlite3`/`rm`/`mv`**（因应用 `uid 1000` 可写 `data/`，停机后仍可能遗留指向宿主机普通文件的符号链接，`root` 写入/操作会跟随链接覆盖宿主机文件）。备份时快照字节流读取必须保持在容器应用 `uid 1000` 权限边界内完成（运行容器根文件系统只读、删除所有 Linux capabilities、禁止提权；数据库路径限定于 `./data:/data`，现有只读路由配置挂载不参与备份），由容器进程在自身边界内打开校验后的快照并流式输出字节流到宿主机 `root` 的 `0700` 私有暂存区；恢复时 `data/` 内的暂存、校验、原库保留、原子替换与失败回退必须全部在应用 `uid 1000` 权限边界内完成，并使用同文件系统独占创建且拒绝跟随符号链接的暂存文件（`O_CREAT | O_EXCL | O_NOFOLLOW`），不修改 `$DEPLOY_DIR/data` 下任何文件属主或权限。
 - **防凭据入库**：`scripts/check-sensitive.mjs` 拦截 `deploy/deploy.env`、真实云厂商 AccessKey 及 URL 内嵌密码；`deploy/deploy.env.example` 与文档示例仅使用非真实占位格式（如 `<namespace>`、`<region>`）。
 - **版本与文档门禁**：`scripts/check-pre-merge.mjs` 与 `test/version.test.js` 强校验 `package.json` / `package-lock.json` / `README.md` / `CHANGELOG.md` 版本一致，以及变更 `docs/*.md` 的项目版本头对齐。
 
@@ -152,7 +152,7 @@ Relates to #153
    - 在 `DEPLOY_DIR` 目录以 `timeout --signal=TERM --kill-after=10s "$BACKUP_SNAPSHOT_TIMEOUT"` 执行 `docker compose exec -T app node src/tasks.js backup`，获取容器输出路径。
    - 取 stdout 最后一行去除 `\r`，严格校验正则 `^/data/backups/site-[0-9]{8}-[0-9]{6}\.db$` 并提取文件名，杜绝异常输出拼接越界路径。
    - 在同一阶段超时预算内，**继续由容器内 `uid 1000` 进程在容器沙箱边界内安全打开该快照并输出字节流到宿主机私有暂存区 `$TMP_DIR/snapshot.db`**：执行 `docker compose exec -T app node -e ... <文件名> > "$TMP_DIR/snapshot.db"`（脚本在容器内解析 `/data/backups` 真实路径、使用 `fs.constants.O_NOFOLLOW` 只读打开目标文件、校验 `fstat().isFile()` 与父目录边界一致后流式 `pipe` 到 stdout）。
-   - **安全不变量**：宿主机 `root` **从不直接打开或读取 `$DEPLOY_DIR/data/backups/` 或 `$DEPLOY_DIR/data/site.db` / `-wal` / `-shm`**，彻底消除路径解析与打开之间的目录重定向 / 符号链接替换攻击面，也不修改 `data/` 下任何文件的属主与权限（容器内 `pruneBackups` 仍按既有策略轮转）。
+   - **安全不变量**：宿主机 **不直接打开或读取 `$DEPLOY_DIR/data/backups/` 或 `$DEPLOY_DIR/data/site.db` / `-wal` / `-shm`**。即便出现路径替换，读取始终留在应用容器的权限边界，且保存前核验实际副本，也不修改 `data/` 下任何文件的属主与权限（容器内 `pruneBackups` 仍按既有策略轮转）。
 5. **阶段 `verify`（私有暂存区 SQLite 完整性校验）**：
    - 校验对象严格为 `$TMP_DIR/snapshot.db`（即宿主机私有 `0700` 暂存区内**实际将被压缩上传的那一份副本**，已与容器写路径完全隔离）。
    - 先校验 `[ -s "$TMP_DIR/snapshot.db" ]` 非空，再在 `timeout --signal=TERM --kill-after=10s "$BACKUP_VERIFY_TIMEOUT"` 下执行 `sqlite3 -readonly "$TMP_DIR/snapshot.db"`：
@@ -214,14 +214,18 @@ Relates to #153
      - 若为 `present`：记录 `BACKUP_REMOTE_PRESENT=true`，并**在切换前立即校验 root 或免密 `SUDO`**（无权限即在此处 `die`，绝不进入停止讨论执行器或切换站点容器的流程）。
 4. **切换前宿主机同步/停用时机（位于 `$DEPLOY_DIR/.env` 同步完成之后、停止 `ai-sota-discuss.service` 与切换容器之前）**：
    - 由于宿主机备份配置与单位文件不依赖新应用容器，且需要引用已同步后的 `$DEPLOY_DIR/.env` 中的有效 `PUSHPLUS_TOKEN` / `PUSHPLUS_CHANNEL`：
+     - 随 Compose 和 Caddyfile 上传 `deploy/restore-db.mjs` 到宿主机 `$DEPLOY_DIR/tools/restore-db.mjs`，无条件执行，包括异地备份关闭的首次升级。`tools/` 仅可信部署账号或 root 可写且在容器数据挂载外。用同目录私有临时文件、校验本地与远端内容摘要后原子替换，拒绝路径中的符号链接并检查普通文件和权限，将供容器只读挂载的文件设为 `0644`。有 root 写入流程时归 root，其他部署沿用受信部署账号，以保留现有授权条件。脚本缺失、权限或摘要不符均在切换前停止。
+     - 初始化 `data/` 时只管理真实的顶层目录：先拒绝符号链接或非目录，新建或修正顶层的 `1000:1000 0700`，去掉现有递归 `chown -R`。已有子文件保留属主及权限；若应用无法打开既有库，切换前报错并由运维隔离修复。顶层属主修正使用不跟随链接的方式，禁止递归遍历。
      - 在 `$DEPLOY_DIR/.env` 同步完成、`remote_discussion_installed` 停服之前调用 `sync_remote_backup()`（内部按开关分派 `setup_remote_backup()` 或 `disable_remote_backup()`）。
      - 若为受控发布（`RELEASE_OWNER` 非空），在写入或停用宿主机异地备份配置前先执行 `release_db check >/dev/null || die "提交异地备份配置前维护归属已变化，停止切换"`。
      - 任一失败（依赖安装、文件写入、`daemon-reload`、timer 激活或停用失败）均在容器切换、worker 停服与 `releases` 登记之前回滚现场并中止，保证手工部署与 GitHub Actions 受控发布在失败时不会留下已切换站点但未完成收尾的破损状态。
 5. **固定升级前快照并使用安全恢复分支**（手工和受控发布，备份开关关闭时同样执行）：
-   - 手工部署在原 app 容器中，以 UID 1000 用 `VACUUM INTO` 生成 `/data/backups/pre-deploy-<tag>-<rand>.db`，只读检查页数、完整性和 schema。该名称不匹配 `BACKUP_RE`，常规备份同秒重建或保留数为 1 均不影响回退点。受控发布沿用 `release-<归属>.db` 和既有维护归属、代次核验。
-   - 登记快照文件名、原容器不可变镜像 ID、原库 schema 和本次目标发布。新版本健康通过后保留与上一可回退版本对应的快照和镜像标签，以便上线后发现回归时恢复。现有镜像清理须跳过记录为可回退的原镜像。只有后续成功发布已登记新的可回退点、旧点退出回滚窗口且没有未完成的恢复时，才按记录清理旧快照。失败发布或状态不明时保留回退点。同步更新 `docs/deployment.md` 的快照选取与清理步骤。
-   - 替换 `deploy/deploy.sh` 健康检查失败后从宿主机直接覆盖数据库的分支。要求 `compose stop app` 成功，并独立核实容器已停止；若命令失败、容器仍运行或查询结果不明，在改动数据库及侧文件前停止。受控发布继续执行停服后的维护归属核验。以匹配原镜像 ID 的一次性 UID 1000 容器运行 §4.5 的工具，从已登记的普通快照读取、暂存、校验并替换数据库。打开拒绝符号链接。仅在恢复保护成功且原镜像兼容后才启动原版本并核验健康。缺快照、镜像无法确认或恢复出错时保持停机和维护，保留本次恢复目录及快照供人工处理。
-6. **状态查询扩展**：在 `cmd_status()` 中，仅当 `BACKUP_REMOTE_ENABLED=true` 时追加输出 `异地备份定时器：<systemctl is-active ai-sota-backup.timer>` 与 `NextElapseUSecRealtime`；`false` 时不增加多余输出。
+   - 手工部署保持原有 `src/tasks.js backup` 和 `site-*.db` 的后台列表、轮转及定时状态；另外在原 app 容器中以 UID 1000 用 `VACUUM INTO` 生成 `/data/backups/pre-deploy-<tag>-<rand>.db`，只读检查页数、完整性和 schema。该名称不匹配 `BACKUP_RE`，常规备份同秒重建或保留数为 1 均不影响回退点。受控发布沿用 `release-<归属>.db` 和既有维护归属、代次核验。
+   - 登记快照文件名、原容器不可变镜像 ID、原库 schema 和本次目标发布。新版本健康通过后保留与上一可回退版本对应的快照和镜像标签，以便上线后发现回归时恢复。现有镜像清理须跳过记录为可回退的原镜像。只有后续成功发布已登记新的可回退点、旧点退出回滚窗口且没有未完成的恢复时，才按记录清理旧快照。失败发布或状态不明时保留回退点。同步替换 `docs/deployment.md` 的「跨数据库迁移版本回滚与备份恢复」步骤，保留按发布记录选取和清理快照的说明，并移除宿主机特权覆盖命令。无论从 `deploy.sh rollback` 提示还是从 OCI 恢复进入，均使用 §4.5 同一工具和停机门槛。
+   - 预计会迁移 schema 或无法确认是否迁移时，在启动候选版本之前关闭该站 Caddy 公网入口，使用 §4.5 的封闭验收规则；同 schema 的常规部署沿用现有入口行为。自动恢复旧库后也在入口关闭时核验。受控发布原有外网健康、执行器检查、发布归属及关单门槛仍须通过，外网探测在封闭验收完成并恢复入口后执行；此时失败按维护故障收口，保留已开放后可能写入的数据库。
+   - 替换 `deploy/deploy.sh` 健康检查失败后从宿主机直接覆盖数据库的分支。要求 `compose stop app` 成功，并独立核实容器已停止；若命令失败、容器仍运行或查询结果不明，在改动数据库及侧文件前停止。受控发布继续执行停服后的维护归属核验。以匹配原镜像 ID 的一次性 UID 1000 容器运行 §4.5 的工具，从容器内 `/data/backups/<已登记的快照>` 以只读 `O_NOFOLLOW` 打开、核对父目录和打开后的文件类型，然后暂存、校验并替换数据库。宿主机不以重定向或特权命令打开该快照。仅在恢复保护成功且原镜像兼容后才启动原版本并核验健康。缺快照、镜像无法确认或恢复出错时保持停机和维护，保留本次恢复目录及快照供人工处理。
+6. **手工下载复用快照读取边界**：将 `cmd_backup()` 的特权路径读取移至 §4.3 的容器内读取入口。沿用现有 `src/tasks.js backup`，严格核对输出为允许的备份文件名，由应用 UID 1000 安全打开并流到运维端私有暂存文件，通过完整性校验再原子移入本地 `backups/`。保持成功输出和下载位置。容器打开失败或流中断时保留已有下载、清理本次暂存。
+7. **状态查询扩展**：在 `cmd_status()` 中，仅当 `BACKUP_REMOTE_ENABLED=true` 时追加输出 `异地备份定时器：<systemctl is-active ai-sota-backup.timer>` 与 `NextElapseUSecRealtime`；`false` 时不增加多余输出。
 
 #### 2. `BACKUP_REMOTE_ENABLED=true` 时的部署与事务化回滚（`setup_remote_backup`）
 
@@ -284,9 +288,9 @@ Relates to #153
         - 在该用户详情 → Customer Secret Keys 生成一对 Access Key / Secret Key（Secret Key 仅展示一次）。
         - 提示维护者另行准备具备 `OBJECT_READ` 的**独立运维身份**（或 OCI 控制台管理员账号）用于灾难恢复时下载备份，避免日常上传密钥拥有读权限。
    - **`deploy/deploy.env` 填写与启用**：给出完整示例段与各字段说明；提示使用 GitHub Actions 部署时同步更新 `DEPLOY_ENV` Secret；列出手工验证与排障命令（`sudo systemctl start ai-sota-backup.service`、`sudo journalctl -u ai-sota-backup.service -n 50`、`systemctl list-timers ai-sota-backup.timer`）。
-   - **安全恢复步骤**：
+   - **安全恢复步骤**（整体替换现有跨迁移恢复步骤，使用本机回环验收）：
      1. 使用独立读取身份下载，在宿主机私有目录（位于 `data/` 外）解压。确认 SQLite 完整，并从库中只读查询 `schema_version`。在目标镜像的内存库中读取其支持的 schema 上限，拒绝不兼容或无法确认的组合。
-     2. 保持维护，停止 worker、异地备份 timer/service，确认没有其他发布或恢复操作。用 `docker inspect --type container --format '{{.Image}}' ai-report-site` 取得原容器的不可变镜像 ID，已停止的容器同样取 `.Image`。仅当原容器确实不存在时，从可信发布记录取得对应镜像 ID 并核验与原库兼容；不从当前 `latest` 推断。记录原镜像和目标镜像 ID，执行 `docker compose stop app` 并确认已停止。停服或状态查询失败即中止。保留原 `latest`，直到目标镜像和恢复库通过核验。
+     2. 保持维护，停止 worker、异地备份 timer/service，确认没有其他发布或恢复操作。以独立于数据库的方式封闭公网入口：本站由 Compose 的 `caddy` 提供公网访问，停止并确认该服务已停，确认公网请求无法到达 app。站点仅保留宿主机回环 `127.0.0.1:3080`；保持 Caddy 停止直到提交验收结果。用 `docker inspect --type container --format '{{.Image}}' ai-report-site` 取得原容器的不可变镜像 ID，已停止的容器同样取 `.Image`。仅当原容器确实不存在时，从可信发布记录取得对应镜像 ID 并核验与原库兼容；不从当前 `latest` 推断。记录原镜像和目标镜像 ID，执行 `docker compose stop app` 并确认已停止。停服或状态查询失败即中止。保留原 `latest`，直到目标镜像和恢复库通过核验。
      3. 将拟新增的 `deploy/restore-db.mjs` 安装在应用不可写、运维可核验的位置。一次性容器显式使用不可变镜像 ID、UID/GID 1000、禁网、只读根、无 Linux capabilities、禁止提权，仅挂载 `/data` 与只读脚本。记录唯一 `RECOVERY_NAME` 和本次确切保护目录 `/data/$RECOVERY_NAME`，例如 `pre-restore-<uuid>`。工具代码从只读文件加载，stdin 只传 SQLite 字节：
 
         ```bash
@@ -306,14 +310,14 @@ Relates to #153
         - `apply` 在 `/data` 用 `O_CREAT | O_EXCL | O_NOFOLLOW` 独占建立 `0600` 暂存文件，流式写入 stdin，落盘后检查页数、完整性及 schema。自动回滚从登记的固定快照读取，复用同一暂存校验。
         - 首次改动原文件前，独占建立本次 `0700` 保护目录，安全打开并完整复制原 `site.db` 和存在的 `site.db-wal`、`site.db-shm`，拒绝链接和非普通文件，清单记录原来不存在的侧文件。副本、清单与目录同步落盘后才标记准备就绪。准备失败时原库不变。之后才移除原侧文件并将已验证暂存库原子重命名为 `site.db`。
         - 从首次改动原文件起，任一操作出错或中断均保持停机，使用本次确切目录确认状态并回退。回退将原文件逐个暂存后原子替换，恢复原先不存在的侧文件状态。副本保留至核验结束，允许停机重试。禁止按通配符选取恢复目录，宿主机 root 不直接操作应用可写目录内的数据库文件。
-     4. 用目标镜像在停机态执行 `node src/tasks.js briefings-recover`。沿用上述禁网、UID 1000、只读根和不可变镜像运行方式，传入 DATA_DIR=/data 与当前站点 PUBLIC_URL，命令为镜像工作目录内的 node src/tasks.js briefings-recover。确认退出码为 0 且输出“恢复保护已完成”后，将 `latest` 指向目标镜像，再启动并核验本机及外部健康。失败时先确认应用已停止，再按本次确切目录恢复原库和原镜像：
+     4. 用目标镜像在停机态执行 `node src/tasks.js briefings-recover`。沿用上述禁网、UID 1000、只读根和不可变镜像运行方式，传入 DATA_DIR=/data 与当前站点 PUBLIC_URL，命令为镜像工作目录内的 node src/tasks.js briefings-recover。确认退出码为 0 且输出“恢复保护已完成”后，将 `latest` 指向目标镜像，只启动 app（`docker compose up -d --no-deps app`），公网入口继续关闭。通过本机回环检查健康、恢复结果和所需执行组件。验收或登记失败时，先确认应用已停止，再按本次确切目录恢复原库和原镜像：
 
         ```bash
         run_restore_tool "$ORIG_IMAGE_ID" rollback "$RECOVERY_NAME" </dev/null &&
           docker tag "$ORIG_IMAGE_ID" ai-report-site:latest
         ```
 
-        原库、原镜像和应用文件须来自同一可信发布，确认回退和标签核验成功后方可启动。灾难恢复到空主机时，先确认新数据目录原本无库和侧文件，并记录为空；失败后清除本次未验收的数据、保持停机。若本应存在原库但证据无法确认，先排查，不按空主机处理。任一步未通过即保持停机和维护。完成既有恢复验收后再恢复 worker、备份任务与站点服务的对外使用，并在 UID 1000 内清理本次保护目录。
+        原库、原镜像和应用文件须来自同一可信发布，确认回退和标签核验成功后方可启动。灾难恢复到空主机时，先确认新数据目录原本无库和侧文件，并记录为空；失败后清除本次未验收的数据、保持停机。若本应存在原库但证据无法确认，先排查，不按空主机处理。任一步未通过即保持停机和维护。封闭验收通过后，若恢复切换了版本，在现有 `$DEPLOY_DIR/releases` 追加实际运行镜像对应的有效发布标签，并核对标签解析到该镜像 ID。失败回退保留原发布记录。完成登记后恢复 Caddy，检查公网健康，再按既有流程恢复 worker、备份任务与解除维护。公网入口恢复后若异常，先重新封闭入口再排查，禁止直接用旧库覆盖已经接收写入的数据库。完成核验后在 UID 1000 内清理本次保护目录。
 2. **`docs/security.md` §3 补充**：在敏感信息与凭据存放表中新增 `OCI 异地备份凭据（BACKUP_OCI_ACCESS_KEY / BACKUP_OCI_SECRET_KEY）`，标明仅存于本机 `deploy/deploy.env`（不入库）及宿主机 `/etc/ai-sota-backup.env`（`root:root 0600`，不进容器、不进入 `$DEPLOY_DIR/release-backups/` 归档，对 `aidg`/`aidg-worker`/`ai-sota-seat` 不可读）；同时说明 `PUSHPLUS_TOKEN` 沿用既有 `$DEPLOY_DIR/.env` 站点路径，宿主机备份告警复用同一有效令牌。
 
 ---
@@ -324,7 +328,7 @@ Relates to #153
 
 | Issue 验收标准 | 自动化测试 / 门禁 | 实机手工核验 |
 |---|---|---|
-| `BACKUP_REMOTE_ENABLED=false` 时保留原发布入口，无异地备份依赖安装或定时任务启用 | `test/deploy.test.js`：默认/关闭配置无需 `BACKUP_OCI_*`；远端无 timer 时零 `sudo`/`apt`/`systemctl` 调用；远端已有 timer 时在切换前做 sudo 预检并在切换前 `disable --now` | 以 `BACKUP_REMOTE_ENABLED=false` 部署一次，确认未安装 `rclone`、未创建/启用 `ai-sota-backup.timer` |
+| `BACKUP_REMOTE_ENABLED=false` 时保留原发布入口，无异地备份依赖安装或定时任务启用 | `test/deploy.test.js`：默认/关闭配置无需 `BACKUP_OCI_*`；普通升级保留 `site-*.db` 和原有本地留存行为，固定回退点单独登记；未配置异地备份时，其组件不新增 `sudo`/`apt`/`systemctl` 调用；远端已有 timer 时在切换前做 sudo 预检并在切换前 `disable --now` | 以 `BACKUP_REMOTE_ENABLED=false` 部署一次，确认未安装 `rclone`、未创建/启用 `ai-sota-backup.timer` |
 | `BACKUP_REMOTE_ENABLED=true` 缺必填项部署 Fail-Closed；凭据文件权限 `0600`（`root:root`）；`systemd timer` active | `test/deploy.test.js`：逐项缺失 5 个必填键及非法格式均在连接 SSH 前退出 1；模拟预检校验无 sudo、无效/已耗尽日历表达式、非 apt 缺依赖均在切换前失败；模拟安装中途失败自动恢复原文件与 timer 状态；验证 env 经 stdin 写入 `0:0 600`、校验证 `NextElapseUSecRealtime`；验证 `release-guard.sh` 不归档 `/etc/ai-sota-backup.env` | 故意缺失任一必填项执行 `./deploy/deploy.sh` 确认连机前报错；完整配置部署后核查 `stat -c '%U:%G %a' /etc/ai-sota-backup.env`、`aidg`/`aidg-worker`/容器内/归档包均无凭据、`systemctl is-active ai-sota-backup.timer` 与 `NextElapseUSecRealtime` 有效 |
 | 备份脚本覆盖在线快照调用、`trap` 临时文件清理、只传不删、凭据不出现在命令行/告警中、失败触发 PushPlus 告警 | `test/backup-remote.test.js`（拟新增，使用临时 PATH 假 `docker`/`rclone`/`curl` 桩与基于内置 `node:sqlite` 的 `sqlite3` 命令桩，可实际读取并校验 SQLite 文件；`flock`、GNU `timeout` 同样使用测试命令桩）：覆盖容器边界内流式读取（防目录重定向/文件替换）、同秒覆盖损坏拦截、`init` 阶段与超时/`SIGTERM` 告警、受控错误码不泄露 stderr/响应体（详见 §5.2） | 模拟失败（如临时无效桶名或断网环境）确认 PushPlus 收到仅含阶段与受控错误码的告警，且 `journalctl` 无密钥与原始响应泄露 |
 | 实机触发 `systemctl start ai-sota-backup.service`，OCI 桶收到 `.sqlite.gz`，下载解压后 `PRAGMA integrity_check` 返回 `ok` | `test/backup-remote.test.js` 验证生成 `.sqlite.gz` 解压后与源 SQLite 字节完全一致且 `verify` 阶段拦截截断/空库 | 见 §5.3 实机验收步骤（门禁前移至首次包含 #153 代码的受控发布：实机验收证据齐备前须使用 `skip_issue_close=true` 或限定 `issue_numbers`，实机完成上传并用真实 `sqlite3` CLI 核验后方可人工关闭 #153） |
@@ -361,6 +365,8 @@ Relates to #153
      - 模拟 `daemon-reload`、`systemctl enable --now` 或 `NextElapseUSecRealtime` 缺失/为 `n/a` 失败，验证恢复原有脚本/unit/env 及原 timer 状态；
      - **定时任务介入后新版本健康检查失败回滚**：模拟手工部署调用 `create_manual_pre_deploy_backup()` 生成固定回退快照 `pre-deploy-*.db` 后，定时任务调用 `store.backup()`（同秒写入以及下一秒在本地保留数=`1` 下触发 `pruneBackups()`），随后新版本发生跨 schema 迁移且 `wait_healthy` 失败；断言 `pre-deploy-*.db` 未被覆盖或轮转、自动回滚成功恢复原库并切回 `$prev`，且本次健康成功后仍保留上一版本回退点，后续成功发布建立新回退点后才按记录清理退出回滚窗口的旧快照；
      - 模拟停服失败、状态不明或容器仍运行，断言主库与 WAL/SHM 均未更改。用真实 SQLite 文件核对独立脚本入口和 stdin 数据流，对照停止容器的镜像 ID 与已改变的 `latest`，注入清理侧文件后中断、恢复保护失败及回退再中断，验证同一保护目录可续做、数据库与镜像成对恢复。
+     - 默认关闭异地备份的首次部署也必须在切换前安装并核验恢复工具。模拟工具缺失或摘要不符、手工下载遇到无效路径/半截流、`data/` 子项为符号链接；断言无宿主机特权快照读取、已有下载不损坏、宿主机链接目标属主不变。
+     - 模拟候选 app 可访问但封闭验收失败，确认公网业务写入始终不可达。恢复至旧镜像后验证 `releases` 尾项与实际运行镜像一致、下次 `deploy.sh rollback` 读取正确版本；失败时原记录不变。
      - 模拟 `setup_remote_backup()` 与 `disable_remote_backup()` 在切换前按顺序执行，并在受控发布提交宿主机配置前核验 `release_db check`；
      - 验证 `render_backup_env()` 对特殊字符的转义及 `0:0 600` 落盘，验证 `$DEPLOY_DIR/.env` 既有 `PUSHPLUS_TOKEN` 同步路径保留不变；
      - 验证 `release-guard.sh` 的 `backup_release_components()` 归档非敏感备份脚本/unit，且**归档清单绝对不包含 `/etc/ai-sota-backup.env`**。
@@ -437,4 +443,5 @@ Relates to #153
 
 | 方案修订 | 日期 | 概要 |
 |---|---|---|
+| v0.5 | 2026-12-04 | 补充恢复验收期间的公网入口隔离、发布登记与旧恢复文档迁移，保留常规本地升级备份。落实首次部署时的恢复工具安装、手工备份流式读取与顶层目录初始化。 |
 | v0.4 | 2026-12-04 | 明确 SQLite 流式恢复入口、停机校验、原库与镜像成对回退、快照保留及跨平台测试依赖。 |
