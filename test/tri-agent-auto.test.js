@@ -1174,6 +1174,51 @@ test('异常通知复用三次请求参数，送达未知后重跑去重并保�
   assert.equal(f.issue.state, 'open');
 });
 
+test('空补丁在未配置 PushPlus 时仍交接 PR，理由脱敏且截断', async (t) => {
+  const f = fixture();
+  const dir = mkdtempSync(join(tmpdir(), 'tri-no-changes-notify-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const reasonFile = join(dir, 'reason.txt');
+  const secret = 'ghp_' + '0'.repeat(40);
+  writeFileSync(reasonFile, `NO_CHANGES_REASON: 范围已确认 ${secret} @owner https://example.invalid/private ${'长'.repeat(250)}\n`);
+  const params = { api: f.api, kind: 'no_changes', pr: prNumber, sha: headSha, runId: '123' };
+  assert.equal(await notifyAutomation({ ...params, notifier: null, reasonFile }), true);
+  assert.equal(await notifyAutomation({ ...params, notifier: null, reasonFile }), false);
+  const [comment] = f.comments.get(prNumber);
+  assert.match(comment.body, /待维护者裁定 · 无可发布变更/);
+  assert.match(comment.body, /Builder 理由 · 范围已确认/);
+  assert.match(comment.body, /已脱敏/);
+  assert.match(comment.body, /actions\/runs\/123/);
+  assert.doesNotMatch(comment.body, /ghp_0|@owner|example\.invalid|长{181}/);
+  assert.equal(f.issue.state, 'open');
+
+  const push = [];
+  const second = fixture();
+  const handoff = { ...params, api: second.api, reasonFile,
+    notifier: { async send(message) { push.push(message); } } };
+  assert.equal(await notifyAutomation(handoff), true);
+  assert.equal(await notifyAutomation(handoff), false);
+  writeFileSync(reasonFile, 'NO_CHANGES_REASON: 仍需维护者核对新范围\n');
+  const nextRun = { ...handoff, runId: '124' };
+  assert.equal(await notifyAutomation(nextRun), true);
+  assert.equal(await notifyAutomation(nextRun), false);
+  assert.deepEqual(second.comments.get(prNumber).map(({ body }) => body.split('\n')[0]), [
+    '<!-- tri-agent-alert:no_changes:run-123 -->',
+    '<!-- tri-agent-alert:no_changes:run-124 -->',
+  ]);
+  assert.match(second.comments.get(prNumber)[1].body, /仍需维护者核对新范围/);
+  assert.deepEqual(push.map(({ content }) => content.split('\n').at(-1)), [
+    'https://github.com/zxq1002/AI-SOTA/actions/runs/123',
+    'https://github.com/zxq1002/AI-SOTA/actions/runs/124',
+  ]);
+  assert.doesNotMatch(push[0].content, /范围已确认|已脱敏/);
+  assert.doesNotMatch(push[1].content, /仍需维护者核对新范围/);
+  const missing = fixture();
+  assert.equal(await notifyAutomation({ ...params, api: missing.api, notifier: null,
+    reasonFile: join(dir, 'missing') }), true);
+  assert.match(missing.comments.get(prNumber)[0].body, /未提供可显示的理由/);
+});
+
 test('未开 PR 的通知按设计和开发分开去重，未配置渠道凭据只写日志', async (t) => {
   const f = fixture();
   const transport = [];

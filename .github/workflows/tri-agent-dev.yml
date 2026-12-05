@@ -239,6 +239,10 @@ jobs:
           set -euo pipefail
           git add -A
           git diff --cached --binary > .tri-agent/change.patch
+          if [ ! -s .tri-agent/change.patch ]; then
+            awk '/^NO_CHANGES_REASON:[[:space:]]*/ { reason = length($0) <= 2048 ? $0 : "" } END { print reason }' \
+              .tri-agent/builder.out > .tri-agent/no-changes-reason.txt
+          fi
           git diff --cached --name-only > .tri-agent/change.files
           git status --short > .tri-agent/change.status
           printf '变更文件数：%s\n' "$(wc -l < .tri-agent/change.files)"
@@ -251,6 +255,7 @@ jobs:
             .tri-agent/change.files
             .tri-agent/change.status
             .tri-agent/builder.out.log
+            .tri-agent/no-changes-reason.txt
             .tri-agent/prompt.md
           if-no-files-found: error
           include-hidden-files: true
@@ -263,6 +268,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
+      publish_result: ${{ steps.publish.outputs.publish_result }}
       pr_number: ${{ steps.publish.outputs.pr_number }}
       head_sha: ${{ steps.publish.outputs.head_sha }}
       branch: ${{ steps.publish.outputs.branch }}
@@ -323,7 +329,7 @@ jobs:
       quota: ${{ steps.agents.outputs.quota }}
     if: >-
       always() && needs.prepare.result == 'success' && needs.prepare.outputs.reviewers != '' && needs.prepare.outputs.reviewers != '[]'
-      && (needs.publish.result == 'success' || needs.prepare.outputs.action == 'review_pr')
+      && ((needs.publish.result == 'success' && needs.publish.outputs.publish_result == 'published') || needs.prepare.outputs.action == 'review_pr')
     runs-on: [self-hosted, ai-sota-agent]
     timeout-minutes: 120
     permissions:
@@ -454,7 +460,7 @@ jobs:
     needs: [prepare, publish, review]
     if: >-
       always() && needs.prepare.result == 'success'
-      && (needs.publish.result == 'success' || needs.prepare.outputs.action == 'review_pr')
+      && ((needs.publish.result == 'success' && needs.publish.outputs.publish_result == 'published') || needs.prepare.outputs.action == 'review_pr')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -691,6 +697,10 @@ jobs:
           set -euo pipefail
           git add -A
           git diff --cached --binary > .tri-agent/change.patch
+          if [ ! -s .tri-agent/change.patch ]; then
+            awk '/^NO_CHANGES_REASON:[[:space:]]*/ { reason = length($0) <= 2048 ? $0 : "" } END { print reason }' \
+              .tri-agent/revise.out > .tri-agent/no-changes-reason.txt
+          fi
           git diff --cached --name-only > .tri-agent/change.files
           git status --short > .tri-agent/change.status
 
@@ -702,6 +712,7 @@ jobs:
             .tri-agent/change.files
             .tri-agent/change.status
             .tri-agent/revise.out.log
+            .tri-agent/no-changes-reason.txt
             .tri-agent/prompt.md
           if-no-files-found: error
           include-hidden-files: true
@@ -714,6 +725,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
+      publish_result: ${{ steps.publish_revision.outputs.publish_result }}
       pr_number: ${{ steps.publish_revision.outputs.pr_number }}
       head_sha: ${{ steps.publish_revision.outputs.head_sha }}
       revisions_used: ${{ steps.publish_revision.outputs.revisions_used }}
@@ -767,7 +779,7 @@ jobs:
     name: dispatch re-review
     needs: [prepare, publish-revision]
     # review_pr 会跳过首次 publish。接力只依赖本次准备和修订发布的结果。
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.publish-revision.result == 'success' }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.publish-revision.result == 'success' && needs.publish-revision.outputs.publish_result == 'published' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -803,10 +815,11 @@ jobs:
 
   notify-stalled:
     name: notify stalled development
-    needs: [prepare, build, publish, review, archive, revise]
+    needs: [prepare, build, publish, review, archive, revise, publish-revision]
     if: >-
       ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && needs.prepare.result == 'success' &&
-          (needs.archive.outputs.escalated == 'true' ||
+          (needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' ||
+           needs.archive.outputs.escalated == 'true' ||
            needs.build.outputs.login == 'true' || needs.build.outputs.quota == 'true' ||
            needs.review.outputs.login == 'true' || needs.review.outputs.quota == 'true' ||
            needs.revise.outputs.login == 'true' || needs.revise.outputs.quota == 'true') }}
@@ -827,6 +840,14 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '26'
+      - name: 下载空补丁理由
+        if: needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        continue-on-error: true
+        with:
+          name: ${{ needs.publish-revision.outputs.publish_result == 'no_changes' && 'tri-agent-revision' || 'tri-agent-builder' }}
+          path: .tri-agent/no-changes
+
       - name: 发送已分类的卡点通知
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -834,8 +855,9 @@ jobs:
           TRI_AGENT_PUSHPLUS_CHANNEL: ${{ vars.TRI_AGENT_PUSHPLUS_CHANNEL }}
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
           PHASE: ${{ needs.prepare.outputs.phase }}
-          PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
-          SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          PR: ${{ needs.publish-revision.outputs.pr_number || needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
+          SHA: ${{ needs.publish-revision.outputs.head_sha || needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          NO_CHANGES: ${{ needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' }}
           ESCALATED: ${{ needs.archive.outputs.escalated }}
           BUILD_LOGIN: ${{ needs.build.outputs.login }}
           BUILD_QUOTA: ${{ needs.build.outputs.quota }}
@@ -846,8 +868,11 @@ jobs:
         run: |
           set -euo pipefail
           notify() {
-            node scripts/ci/tri-agent-notify.mjs --kind "$1" --phase "$PHASE" --stage "$2" --issue "$ISSUE" --pr "$PR" --sha "$SHA"
+            node scripts/ci/tri-agent-notify.mjs --kind "$1" --phase "$PHASE" --stage "$2" --issue "$ISSUE" --pr "$PR" --sha "$SHA" "${@:3}"
           }
+          if [ "$NO_CHANGES" = "true" ]; then
+            notify no_changes revise --reason-file .tri-agent/no-changes/no-changes-reason.txt
+          fi
           if [ "$ESCALATED" = "true" ]; then notify revisions_exhausted revise; fi
           if [ "$BUILD_LOGIN" = "true" ]; then notify login_required build; fi
           if [ "$BUILD_QUOTA" = "true" ]; then notify quota_exhausted build; fi

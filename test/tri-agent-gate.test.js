@@ -476,8 +476,16 @@ test('tri-agent-dev.yml：从 review_pr 发布修订后跳过隐含成功条件�
   const workflow = readFileSync(new URL('../.github/workflows/tri-agent-dev.yml', import.meta.url), 'utf8');
   const dispatchJob = workflow.slice(workflow.indexOf('\n  dispatch-review:'));
   assert.match(dispatchJob, /^    needs: \[prepare, publish-revision\]$/m);
-  assert.match(dispatchJob, /^    if: \$\{\{ !cancelled\(\) && needs\.prepare\.result == 'success' && needs\.publish-revision\.result == 'success' \}\}$/m);
+  assert.match(dispatchJob, /^    if: \$\{\{ !cancelled\(\) && needs\.prepare\.result == 'success' && needs\.publish-revision\.result == 'success' && needs\.publish-revision\.outputs\.publish_result == 'published' \}\}$/m);
   assert.match(dispatchJob, /SHA: \$\{\{ needs\.publish-revision\.outputs\.head_sha \}\}/);
+  for (const job of ['review', 'archive']) {
+    const jobText = workflow.split(`\n  ${job}:\n`)[1].split(/\n  [\w-]+:\n/)[0];
+    assert.match(jobText, /needs\.publish\.result == 'success' && needs\.publish\.outputs\.publish_result == 'published'/);
+    assert.match(jobText, /needs\.prepare\.outputs\.action == 'review_pr'/);
+  }
+  const notifyJob = workflow.split('\n  notify-stalled:')[1];
+  assert.match(notifyJob, /needs\.publish\.outputs\.publish_result == 'no_changes' \|\| needs\.publish-revision\.outputs\.publish_result == 'no_changes'/);
+
 });
 
 test('归档覆盖上传期间取消后仍刷新门禁：缺失回执把旧绿灯收口为 failure', async () => {
@@ -1428,6 +1436,7 @@ test('prepare：新开发默认 OpenCode，断点续做保留原 Builder、复�
     writeFileSync(template, '第 {{ROUND}} 次修订\n{{REVISION_REQUEST}}\n');
     renderPrompt({ template, context: baseArgs['context-out'], revision: join(dir, '.tri-agent', 'revision-request.json'), out: prompt });
     assert.match(readFileSync(prompt, 'utf8'), /^第 2 次修订/);
+    assert.match(readFileSync(prompt, 'utf8'), /NO_CHANGES_REASON:/);
 
     const before = receiptCalls.length;
     await assert.rejects(
@@ -1752,26 +1761,46 @@ test('publish / prepare：同一 PR 重开保留次数，复用旧分支开新 P
     writeFileSync(context, JSON.stringify(input));
     const first = { context, patch, revision: true, 'base-sha': original };
     writeFileSync(patch, '');
-    await assert.rejects(() => publish(first, { api }), /没有产生实际变更/);
+    const prBodyBefore = currentPr.body;
+    await publish(first, { api });
+    const emptyResult = readFileSync(output, 'utf8');
+    assert.match(emptyResult, /publish_result<<[^\n]+\nno_changes\n/);
+    assert.match(emptyResult, /revisions_used<<[^\n]+\n0\n/);
+    assert.equal(head(), original);
+    assert.equal(git('rev-parse', 'HEAD').trim(), original);
+    assert.equal(currentPr.body, prBodyBefore);
+    assert.deepEqual(trailers(), []);
+    assert.deepEqual(dispatches, []);
+    writeFileSync(output, '');
 
     makePatch('first revision');
     const hook = join(origin, 'hooks/pre-receive');
     writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     await assert.rejects(() => publish(first, { api }), /git push/);
+    assert.equal(readFileSync(output, 'utf8'), '');
     assert.equal(head(), original);
     assert.deepEqual(trailers(), []);
     assert.equal(dispatches.length, 0);
     rmSync(hook);
 
     await publish(first, { api });
+    assert.match(readFileSync(output, 'utf8'), /publish_result<<[^\n]+\npublished\n/);
     const firstSha = head();
     assert.notEqual(firstSha, original);
     assert.deepEqual(trailers(), ['Tri-Agent-Revision: 1']);
     await assert.rejects(() => publish(first, { api }), /偏离评审基线/);
 
-    makePatch('second revision on resume');
     const resumed = { context, patch };
     writeFileSync(context, JSON.stringify({ ...input, retry_sha: firstSha, revisions_used: 1 }));
+    writeFileSync(patch, '');
+    writeFileSync(output, '');
+    await publish(resumed, { api });
+    const resumedEmpty = readFileSync(output, 'utf8');
+    assert.match(resumedEmpty, /publish_result<<[^\n]+\nno_changes\n/);
+    assert.match(resumedEmpty, /revisions_used<<[^\n]+\n1\n/);
+    assert.equal(head(), firstSha);
+    assert.deepEqual(dispatches.map(({ inputs }) => inputs.head_sha), [firstSha]);
+    makePatch('second revision on resume');
     await publish(resumed, { api });
     const secondSha = head();
     assert.notEqual(secondSha, firstSha);
