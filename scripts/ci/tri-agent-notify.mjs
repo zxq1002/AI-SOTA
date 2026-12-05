@@ -66,7 +66,8 @@ export async function notifyAutomation({
     .filter(Boolean).join(':') || 'issue';
   const runKey = /^[1-9][0-9]*$/.test(runId || '') ? String(runId) : '';
   if (kind === 'runner_queue_timeout' && !runKey) return false;
-  const fingerprint = kind === 'runner_queue_timeout' ? `run-${runKey}` : head || issueKey;
+  const perRun = kind === 'runner_queue_timeout' || kind === 'no_changes';
+  const fingerprint = perRun && runKey ? `run-${runKey}` : head || issueKey;
   const marker = `<!-- tri-agent-alert:${kind}:${fingerprint} -->`;
   const [title, advice] = messages[kind];
   const repo = `https://github.com/${api.repo}`;

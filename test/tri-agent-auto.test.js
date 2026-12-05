@@ -1194,10 +1194,25 @@ test('空补丁在未配置 PushPlus 时仍交接 PR，理由脱敏且截断', a
 
   const push = [];
   const second = fixture();
-  assert.equal(await notifyAutomation({ ...params, api: second.api, reasonFile,
-    notifier: { async send(message) { push.push(message); } } }), true);
-  assert.match(push[0].content, /actions\/runs\/123/);
+  const handoff = { ...params, api: second.api, reasonFile,
+    notifier: { async send(message) { push.push(message); } } };
+  assert.equal(await notifyAutomation(handoff), true);
+  assert.equal(await notifyAutomation(handoff), false);
+  writeFileSync(reasonFile, 'NO_CHANGES_REASON: 仍需维护者核对新范围\n');
+  const nextRun = { ...handoff, runId: '124' };
+  assert.equal(await notifyAutomation(nextRun), true);
+  assert.equal(await notifyAutomation(nextRun), false);
+  assert.deepEqual(second.comments.get(prNumber).map(({ body }) => body.split('\n')[0]), [
+    '<!-- tri-agent-alert:no_changes:run-123 -->',
+    '<!-- tri-agent-alert:no_changes:run-124 -->',
+  ]);
+  assert.match(second.comments.get(prNumber)[1].body, /仍需维护者核对新范围/);
+  assert.deepEqual(push.map(({ content }) => content.split('\n').at(-1)), [
+    'https://github.com/zxq1002/AI-SOTA/actions/runs/123',
+    'https://github.com/zxq1002/AI-SOTA/actions/runs/124',
+  ]);
   assert.doesNotMatch(push[0].content, /范围已确认|已脱敏/);
+  assert.doesNotMatch(push[1].content, /仍需维护者核对新范围/);
   const missing = fixture();
   assert.equal(await notifyAutomation({ ...params, api: missing.api, notifier: null,
     reasonFile: join(dir, 'missing') }), true);
