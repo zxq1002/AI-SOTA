@@ -456,36 +456,8 @@ check_backup_remote_prereqs() {
   elif [ -n "$PUSHPLUS_TOKEN" ]; then pushplus=on
   fi
   # 通过提权路径检查实际值，只返回结果，不回显内容。
-  rsh "$SUDO bash -s -- '$pushplus' '$DEPLOY_DIR/.env'" <<'REMOTE' || check_status=$?
-set -u
-read_value() {
-  local file="$1" key="$2" found="" line name value
-  while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in ''|\#*) continue ;; esac
-    case "$line" in *=*) ;; *) continue ;; esac
-    name="${line%%=*}"
-    name="${name//[[:space:]]/}"
-    [ "$name" = "$key" ] || continue
-    value="${line#*=}"
-    value="${value%$'\r'}"
-    case "$value" in
-      \"*\") value="${value#\"}"; value="${value%\"}" ;;
-      \'*\') value="${value#\'}"; value="${value%\'}" ;;
-    esac
-    found="$value"
-  done < "$file"
-  [ -n "$found" ]
-}
-file=/etc/ai-sota-backup.env
-read_value "$file" OCI_ACCESS_KEY_ID || read_value "$file" RCLONE_CONFIG_OCIBACKUP_ACCESS_KEY_ID || exit 1
-read_value "$file" OCI_SECRET_ACCESS_KEY || read_value "$file" RCLONE_CONFIG_OCIBACKUP_SECRET_ACCESS_KEY || exit 1
-pushplus="$1"
-if [ "$pushplus" = inherit ] && [ -e "$2" ]; then
-  [ -r "$2" ] || exit 3
-  if read_value "$2" PUSHPLUS_TOKEN; then pushplus=on; fi
-fi
-if [ "$pushplus" = on ]; then command -v curl >/dev/null 2>&1 || exit 2; fi
-REMOTE
+  rsh "$SUDO bash -s -- check-prereqs '$pushplus' '$DEPLOY_DIR/.env'" \
+    < "$ROOT/deploy/backup-remote.sh" || check_status=$?
   case "$check_status" in
     0) ;;
     1) die "/etc/ai-sota-backup.env 缺少 OCI_ACCESS_KEY_ID 或 OCI_SECRET_ACCESS_KEY（值不能为空；也兼容 rclone 的 RCLONE_CONFIG_OCIBACKUP_* 命名）" ;;
@@ -549,7 +521,7 @@ backup_remote_manifest() {
 
 # 启停或校验失败时恢复上一份有效单元与配置、原有启用与运行状态，避免留下半完成状态。
 restore_backup_remote() {
-  local rollback="$1" previous="$2" keep_copy="${3:-false}" timer_enabled timer_active state failed=0
+  local rollback="$1" previous="$2" timer_enabled timer_active state failed=0
   if [ "$previous" = absent ]; then
     state=$(backup_remote_timer_state) || failed=1
     if [ "$failed" -eq 0 ] && [ "$state" != absent ]; then
@@ -575,7 +547,7 @@ REMOTE
   fi
   state=$(backup_remote_timer_state) || failed=1
   [ "$state" = "$previous" ] || failed=1
-  if [ "$failed" -eq 0 ] && [ "$keep_copy" = false ]; then
+  if [ "$failed" -eq 0 ]; then
     rsh "$SUDO rm -rf '$rollback'" >/dev/null 2>&1 || failed=1
   fi
   if [ "$failed" -ne 0 ]; then
@@ -658,9 +630,10 @@ REMOTE
     die "无法启用异地上传定时器"
   fi
   if ! state=$(backup_remote_timer_state) || [ "$state" != 'enabled active' ]; then
-    restore_backup_remote "$rollback" "$previous" true \
-      || warn "异地上传配置未完全恢复，需人工核对"
-    die "无法核验异地上传定时器启用状态，已保留回滚副本 ${rollback}"
+    if restore_backup_remote "$rollback" "$previous"; then
+      die "无法核验异地上传定时器启用状态，已恢复原配置"
+    fi
+    die "无法核验异地上传定时器启用状态，需人工核对回滚结果"
   fi
   rsh "$SUDO rm -rf '$rollback'" || true
   ok "数据库异地上传已启用（${BACKUP_REMOTE_SCHEDULE}）"
@@ -1132,7 +1105,7 @@ EOF
   if [ -n "$SUBSCRIPTION_DAILY_MAX" ]; then set_env SUBSCRIPTION_DAILY_MAX "$SUBSCRIPTION_DAILY_MAX"; ok "SUBSCRIPTION_DAILY_MAX=$SUBSCRIPTION_DAILY_MAX"; fi
   # 管理员通知：设置了才同步；令牌按字面读取不回显；显式写 PUSHPLUS_TOKEN= 则清除服务器上的令牌
   if [ "$PUSHPLUS_TOKEN_CLEAR" = "true" ]; then
-    rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^PUSHPLUS_TOKEN=' .env || true; } > .env.new && mv .env.new .env && chmod 600 .env"
+    rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -Ev '^[[:space:]]*PUSHPLUS_TOKEN[[:space:]]*=' .env || true; } > .env.new && mv .env.new .env && chmod 600 .env"
     ok "已清除服务器上的 PUSHPLUS_TOKEN，PushPlus 通知关闭"
   fi
   for k in PUSHPLUS_TOKEN PUSHPLUS_CHANNEL; do

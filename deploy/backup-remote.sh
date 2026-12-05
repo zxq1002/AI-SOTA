@@ -130,18 +130,21 @@ object_key() {
   printf '%sai-sota-db-%s.sqlite.gz\n' "$prefix" "$stamp"
 }
 
+# 部署预检与失败告警共用此读取方式，只读取指定键，不执行 .env 内容。
 read_env_value() {
-  local file="$1" key="$2" line
-  [ -n "$file" ] && [ -r "$file" ] || return 0
-  line="$(grep -m1 "^${key}=" "$file" 2>/dev/null || true)"
-  [ -n "$line" ] || return 0
-  line="${line#*=}"
-  line="${line%$'\r'}"
-  case "$line" in
-    \"*\") line="${line#\"}"; line="${line%\"}" ;;
-    \'*\') line="${line#\'}"; line="${line%\'}" ;;
-  esac
-  printf '%s' "$line"
+  local file="$1" key="$2" line value=""
+  local assignment="^[[:space:]]*${key}[[:space:]]*=[[:space:]]*(.*)$"
+  [ -r "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ $assignment ]] || continue
+    value="${BASH_REMATCH[1]}"
+    value="${value%"${value##*[![:space:]]}"}"
+    case "$value" in
+      \"*\") value="${value#\"}"; value="${value%\"}" ;;
+      \'*\') value="${value#\'}"; value="${value%\'}" ;;
+    esac
+  done < "$file"
+  printf '%s' "$value"
 }
 
 # 构造 JSON 字符串值：转义反斜杠、双引号与控制字符，避免令牌/阶段文本破坏请求体。
@@ -240,6 +243,27 @@ validate_credentials() {
     || { err "缺少 OCI_ACCESS_KEY_ID 或 OCI_SECRET_ACCESS_KEY（应仅配置在 $BACKUP_REMOTE_CREDENTIALS）"; return 1; }
 }
 
+# 部署通过标准输入执行同一脚本，只返回检查结果，不输出令牌或访问网络。
+check_prereqs() {
+  local pushplus="$1" site_env="$2"
+  local OCI_ACCESS_KEY_ID="" OCI_SECRET_ACCESS_KEY=""
+  local RCLONE_CONFIG_OCIBACKUP_ACCESS_KEY_ID="" RCLONE_CONFIG_OCIBACKUP_SECRET_ACCESS_KEY=""
+  load_oci_credentials || return 1
+  validate_credentials >/dev/null 2>&1 || return 1
+  if [ "$pushplus" = inherit ] && [ -e "$site_env" ]; then
+    [ -r "$site_env" ] || return 3
+    if [ -n "$(read_env_value "$site_env" PUSHPLUS_TOKEN)" ]; then pushplus=on; fi
+  fi
+  if [ "$pushplus" = on ]; then command -v curl >/dev/null 2>&1 || return 2; fi
+}
+
+load_oci_credentials() {
+  load_env_file "$BACKUP_REMOTE_CREDENTIALS" || return 1
+  # 兼容直接使用 rclone 环境变量命名的凭据文件。
+  [ -n "$OCI_ACCESS_KEY_ID" ] || OCI_ACCESS_KEY_ID="${RCLONE_CONFIG_OCIBACKUP_ACCESS_KEY_ID:-}"
+  [ -n "$OCI_SECRET_ACCESS_KEY" ] || OCI_SECRET_ACCESS_KEY="${RCLONE_CONFIG_OCIBACKUP_SECRET_ACCESS_KEY:-}"
+}
+
 check_credentials_permissions() {
   local file="$BACKUP_REMOTE_CREDENTIALS" mode
   [ -n "$file" ] || { err "未配置凭据文件路径"; return 1; }
@@ -307,11 +331,7 @@ run_upload() {
 
   # 先确认凭据文件本身合规，再读取内容；避免把权限已放宽的文件内容提前载入进程环境。
   check_credentials_permissions || fail "凭据文件校验失败"
-  load_env_file "$BACKUP_REMOTE_CREDENTIALS" || fail "无法读取 OCI 凭据"
-
-  # 兼容直接使用 rclone 环境变量命名的凭据文件。
-  [ -n "$OCI_ACCESS_KEY_ID" ] || OCI_ACCESS_KEY_ID="${RCLONE_CONFIG_OCIBACKUP_ACCESS_KEY_ID:-}"
-  [ -n "$OCI_SECRET_ACCESS_KEY" ] || OCI_SECRET_ACCESS_KEY="${RCLONE_CONFIG_OCIBACKUP_SECRET_ACCESS_KEY:-}"
+  load_oci_credentials || fail "无法读取 OCI 凭据"
   [ -n "$BACKUP_REMOTE_ENDPOINT" ] || BACKUP_REMOTE_ENDPOINT="${RCLONE_CONFIG_OCIBACKUP_ENDPOINT:-}"
   [ -n "$BACKUP_REMOTE_REGION" ] || BACKUP_REMOTE_REGION="${RCLONE_CONFIG_OCIBACKUP_REGION:-}"
 
@@ -397,6 +417,7 @@ main() {
   local command="${1:-run}"
   case "$command" in
     run|'') run_upload ;;
+    check-prereqs) check_prereqs "$2" "$3" ;;
     lifecycle-pattern|--lifecycle-pattern|lifecycle-filter|--lifecycle-filter|--print-lifecycle-pattern)
       load_env_file "$BACKUP_REMOTE_CONFIG" || exit 1
       lifecycle_pattern "${2-$BACKUP_REMOTE_PREFIX}" ;;
@@ -409,6 +430,6 @@ main() {
   esac
 }
 
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
   main "$@"
 fi

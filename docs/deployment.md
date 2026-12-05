@@ -203,7 +203,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
    BACKUP_REMOTE_SCHEDULE=*-*-* 03:30:00
    ```
 
-   重新执行 `./deploy/deploy.sh`。部署会在切换到新站点前用目标机的 `systemd-analyze` 校验调度日历，安装 `/usr/local/lib/ai-sota/backup-remote.sh`、非敏感配置 `/etc/ai-sota-backup-remote.env`（`root:root 0644`，供普通运维用户执行只读子命令）与 `/etc/systemd/system/ai-sota-backup-remote.{service,timer}`，并在启用定时器前校验单元，然后启用每日定时器。必要配置缺失、主机依赖、凭据文件或单元校验不合规时，部署在停止旧执行器和切换站点前明确报错；安装或启停失败时按同一份安装清单恢复原文件、原启用与运行状态，恢复失败会报告并保留回滚副本。停用时先确认定时器是否安装：从未安装则继续部署且不要求主机运行 systemd，已安装则分别执行并核对 `stop` 与 `disable`，无法查询或核对失败时中止部署。
+   重新执行 `./deploy/deploy.sh`。部署会在切换到新站点前用目标机的 `systemd-analyze` 校验调度日历，安装 `/usr/local/lib/ai-sota/backup-remote.sh`、非敏感配置 `/etc/ai-sota-backup-remote.env`（`root:root 0644`，供普通运维用户执行只读子命令）与 `/etc/systemd/system/ai-sota-backup-remote.{service,timer}`，并在启用定时器前校验单元，然后启用每日定时器。必要配置缺失、主机依赖、凭据文件或单元校验不合规时，部署在停止旧执行器和切换站点前明确报错；安装或启停失败时按同一份安装清单恢复原文件、原启用与运行状态，确认恢复成功即可直接重试，恢复失败会报告并保留回滚副本。停用时先确认定时器是否安装：从未安装则继续部署且不要求主机运行 systemd，已安装则分别执行并核对 `stop` 与 `disable`，无法查询或核对失败时中止部署。
 
 3. **对象名与生命周期规则**：最新本地快照 `site-YYYYMMDD-HHMMSS.db` 原样保留时间戳，上传为 `<前缀>ai-sota-db-YYYYMMDD-HHMMSS.sqlite.gz`。前缀默认 `db/`；留空表示桶根。前缀不能以 `/` 开头、不能包含连续斜杠或 `.`/`..` 路径段，避免 rclone 的 `path.Join` 改写实际对象键而使过期规则失配；部署启用前与上传脚本使用同一约束，不合规时明确拒绝。上传脚本只执行 `rclone copyto`，不删除、不移动、不同步远端对象。
 

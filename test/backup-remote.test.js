@@ -518,7 +518,7 @@ function deployHarness(t, { action, configExtra = '', env = {}, files = {}, time
 
   const harness = join(root, 'harness.sh');
   writeFileSync(harness, DEPLOY_HARNESS);
-  const result = spawnSync('bash', [harness], {
+  const runDeploy = () => spawnSync('bash', [harness], {
     encoding: 'utf8',
     timeout: 20000,
     env: {
@@ -533,7 +533,7 @@ function deployHarness(t, { action, configExtra = '', env = {}, files = {}, time
       PATH: `${bin}:${process.env.PATH}`,
     },
   });
-  return { root, fakeRoot, deployDir, config, bin, result };
+  return { root, fakeRoot, deployDir, config, bin, result: runDeploy(), runDeploy };
 }
 
 test('部署启用前的凭据检查支持非 root + 免密 sudo，且不回显密钥', (t) => {
@@ -543,12 +543,12 @@ test('部署启用前的凭据检查支持非 root + 免密 sudo，且不回显�
 });
 
 test('缺少 curl 时仅阻断使用新令牌或保留旧令牌的异地上传', (t) => {
-  const existingToken = { 'deploy/.env': "PUSHPLUS_TOKEN='existing-token'\n" };
+  const existingToken = { 'deploy/.env': "PUSHPLUS_TOKEN = 'existing-token'  \n" };
   for (const [scenario, localToken, files, expected] of [
     ['新令牌', '\nPUSHPLUS_TOKEN=new-token', {}, 1],
     ['保留旧令牌', '', existingToken, 1],
     ['显式清空', '\nPUSHPLUS_TOKEN=', existingToken, 0],
-    ['已有空令牌', '', { 'deploy/.env': 'PUSHPLUS_TOKEN=""\n' }, 0],
+    ['已有空令牌', '', { 'deploy/.env': 'PUSHPLUS_TOKEN = ""  \n' }, 0],
     ['从未配置', '', {}, 0],
   ]) {
     const { result } = deployHarness(t, {
@@ -561,6 +561,19 @@ test('缺少 curl 时仅阻断使用新令牌或保留旧令牌的异地上传',
     if (expected) assert.match(result.stderr, /目标主机安装 curl/);
     assert.doesNotMatch(`${result.stdout}${result.stderr}`, /new-token|existing-token/);
   }
+});
+
+test('上传失败用部署预检识别的带空格令牌提交 PushPlus 告警', (t) => {
+  const ctx = setup();
+  t.after(() => rmSync(ctx.root, { recursive: true, force: true }));
+  createDb(join(ctx.backupDir, 'site-20261204-010000.db'));
+  writeFileSync(ctx.env.BACKUP_REMOTE_SITE_ENV, "PUSHPLUS_TOKEN = 'existing-token'  \n");
+
+  const result = run([], { ...ctx.env, PUSHPLUS_TOKEN: '', FAKE_RCLONE_EXIT: '1' });
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(JSON.parse(readFileSync(ctx.curlBody, 'utf8')).token, 'existing-token');
+  assert.match(result.stdout, /PushPlus 告警已受理/);
+  assert.doesNotMatch(`${result.stdout}${result.stderr}`, /existing-token/);
 });
 
 test('停用任务在从未安装定时器时不依赖 systemd 查询', (t) => {
@@ -613,7 +626,7 @@ test('启用前旧状态查询失败时不安装，并保留已有副本', (t) =
   assert.ok(!existsSync(join(ctx.deployDir, '.backup-remote-upload')));
 });
 
-test('启用后查询失败时回滚，即使随后确认恢复也保留副本', (t) => {
+test('启用后查询失败但回滚确认成功时，同一目录可直接重试', (t) => {
   const ctx = deployHarness(t, {
     action: 'apply',
     configExtra: DEPLOY_ENABLED_CONFIG,
@@ -622,11 +635,16 @@ test('启用后查询失败时回滚，即使随后确认恢复也保留副本',
     env: { FAKE_SYSTEMCTL_FAIL_SHOW_ONCE_AFTER_RESTART: '1' },
   });
   assert.equal(ctx.result.status, 1);
-  assert.match(ctx.result.stderr, /无法核验异地上传定时器启用状态，已保留回滚副本/);
+  assert.match(ctx.result.stderr, /无法核验异地上传定时器启用状态，已恢复原配置/);
   assert.doesNotMatch(ctx.result.stderr, /异地上传配置未完全恢复/);
   assert.doesNotMatch(ctx.result.stdout, /数据库异地上传已启用/);
   assert.equal(readFileSync(join(ctx.fakeRoot, 'etc/systemd/system/ai-sota-backup-remote.timer'), 'utf8'), 'old-timer\n');
-  assert.equal(readFileSync(join(ctx.deployDir, '.backup-remote-previous/ai-sota-backup-remote.timer'), 'utf8'), 'old-timer\n');
+  const rollback = join(ctx.deployDir, '.backup-remote-previous');
+  assert.ok(!existsSync(rollback), '确认回滚后无需人工清理');
+  const retry = ctx.runDeploy();
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.match(retry.stdout, /数据库异地上传已启用/);
+  assert.ok(!existsSync(rollback));
 });
 
 test('apply_backup_remote 失败时完整还原原文件并恢复原启用与运行状态', (t) => {
