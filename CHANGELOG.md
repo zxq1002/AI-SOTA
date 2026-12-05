@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.54.1 · 更新日期 2026-12-03 · 返回 [README](README.md)
+> 当前版本 v1.55.0 · 更新日期 2026-12-05 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.55.0 | 2026-12-05 | 站点数据库本地快照可选异地上传至 OCI Object Storage（S3 兼容接口，Issue #153，Relates to #153）：新增 `deploy/backup-remote.sh` 与 systemd 定时器，默认关闭；开启后只读取 `data/backups/` 中最新的 `site-YYYYMMDD-HHMMSS.db`，复制到 `0700` 临时目录并对副本执行 SQLite `integrity_check` 与 `meta.schema_version` 校验，压缩后以 `rclone copyto` 单向上传为 `ai-sota-db-YYYYMMDD-HHMMSS.sqlite.gz`。无快照、校验或上传失败时复用 PushPlus 告警；脚本只传不删，不调用应用备份、不读写运行库与 WAL、不轮转本地快照。实际 OCI 密钥只在目标主机 `/etc/ai-sota-backup.env`（root:root 0600）读取，仓库、`deploy.env`、Actions `DEPLOY_ENV`、Runner 工作区、容器、归档、命令行与日志不接收密钥。OCI IAM 策略按桶与 `request.permission` 白名单收窄，明确 `use objects` 不含 `OBJECT_CREATE` 且不授予删除权限。部署默认停用；启用时校验必要配置、主机依赖、凭据文件与对象前缀，拒绝会被 rclone `path.Join` 改写的路径形态。停用分别执行并核对 `stop`/`disable`，从未安装定时器时不依赖 systemd 查询；安装、单元校验或启停失败时按同一真实路径清单恢复原文件及原启用/运行状态，恢复失败会明确报告并保留回滚副本。OCI 生命周期过滤模式按完整对象键转义前缀（`db[1]/` → `db\[1\]/`），仅匹配本站备份文件名。补齐 `test/backup-remote.test.js` 回归测试与部署、安全文档。 |
 | v1.54.1 | 2026-12-03 | 强化三工具设计/代码防过度设计与范围边界约束：① `.github/prompts/design.md` 明确 Builder 在修订遇到越界或高对抗要求时禁止盲目扩 scope 迎合，若仅剩范围争议则保留方案原稿、在总结中说明理由并沿用空补丁停止路径，避免无效消耗自动修订次数；② `.github/prompts/review-design.md` 与 `review-code.md` 明确只有触发条件/影响范围/验收结果均未受本次变更影响的存量问题及 Issue 已排除威胁模型才降为 `suggestions`，由本次变更新触发或放大且破坏契约/数据完整性/回滚/核心验收的风险仍可列为 `blocking`（优先在新增路径内修正），同时禁止借局部不变量反向审计未受影响的存量流程；③ `.github/ISSUE_TEMPLATE/feature-request.yml` 新增默认预填的「范围红线与适度设计约束」（`non_goals`）字段，并在 `docs/tri-agent-dev-workflow.md` 注明旧 Issue 调整范围须直接更新正文再复审。补齐 `test/tri-agent-gate.test.js` 与 `test/tri-agent-auto.test.js` 回归断言。仅控制面提示词、Issue 模板、文档与测试调整，无运行时或数据库迁移变更。 |
 | v1.54.0 | 2026-12-03 | 维护者在 Issue 授权后自动唤起对应 PR 的同一 SHA 合并检查，合并请求前再次核对授权，暂停留言可拦截尚未受理的排队检查。保留原标签、双审与改动范围门槛。 |
 | v1.53.0 | 2026-12-03 | 人工生产发布可按上次成功部署到本次实际验收提交的范围识别关联 Issue，保留手工指定和跳过关单。沿用健康与提交包含性核验，免部署关单保持独立。 |

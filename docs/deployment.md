@@ -1,7 +1,7 @@
 # 部署与运维
 
-> 版本 v1.53.0 · 更新日期 2026-12-03 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-03；上行为项目版本日期。
+> 版本 v1.55.0 · 更新日期 2026-12-05 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-05；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -167,6 +167,64 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 启用讨论执行器后服务器上另有的文件见[议题申请与讨论执行器 §5](discussion-worker.md#5-部署与启用)。
 
+### 数据库异地备份上传（可选）
+
+站点仍按后台策略在服务器 `data/backups/` 生成本地 SQLite 快照。可再开启一个默认关闭的宿主机定时任务，把已有快照复制、校验、压缩后单向上传到 OCI Object Storage 私有桶；它不调用 `tasks.js backup`，不读取运行中的 `site.db`/WAL，也不参与本地快照生成与轮转。
+
+1. **准备目标和凭据**：
+
+   - 创建仅能访问备份专用私有桶、且没有对象删除权限的 OCI S3 兼容访问密钥。桶保持私有。
+   - IAM 策略按桶限定。桶级用 `read buckets` 并通过 `where` 限定目标桶；对象级**不要使用 `use objects`**：该动词只包含 `OBJECT_INSPECT`、`OBJECT_READ`、`OBJECT_OVERWRITE`，不包含首次写入新对象和分片上传（`CreateMultipartUpload`/`UploadPart`/`CommitMultipartUpload`）所需的 `OBJECT_CREATE`。须改用 `manage objects` 并以 `request.permission` 白名单收窄到 `OBJECT_INSPECT`、`OBJECT_READ`、`OBJECT_CREATE`、`OBJECT_OVERWRITE`，禁止授予无条件 `manage objects` 或任何 `OBJECT_DELETE`/`OBJECT_VERSION_DELETE`。最小策略示例（替换组、区间与桶名）：
+
+     ```text
+     Allow group <group> to read buckets in compartment <compartment> where target.bucket.name='<bucket>'
+     Allow group <group> to manage objects in compartment <compartment> where all {target.bucket.name='<bucket>', any {request.permission='OBJECT_INSPECT', request.permission='OBJECT_READ', request.permission='OBJECT_CREATE', request.permission='OBJECT_OVERWRITE'}}
+     ```
+
+     首次上传前的对象探测、重复上传的覆盖判断以及大文件分片提交都可能读取对象或分片状态，只给 `OBJECT_CREATE` 会在这些步骤被拒；启用后必须用一次实际删除尝试确认返回权限拒绝。
+   - 在目标主机安装依赖：`sudo apt install rclone python3 gzip`。本次部署设置了 PushPlus 令牌，或保留了目标主机 `.env` 中已有的令牌，还须安装 `curl`。未配置令牌时只记日志。
+   - 只在目标主机创建凭据文件（不要在 `deploy.env`、GitHub Actions 的 `DEPLOY_ENV`、Runner 工作区或仓库中填写密钥）：
+
+     ```bash
+     sudo install -m 600 -o root -g root /dev/null /etc/ai-sota-backup.env
+     sudoedit /etc/ai-sota-backup.env
+     ```
+
+     文件只写两行 `OCI_ACCESS_KEY_ID` 与 `OCI_SECRET_ACCESS_KEY`（值由运维填写；也兼容 rclone 的 `RCLONE_CONFIG_OCIBACKUP_ACCESS_KEY_ID` 与 `RCLONE_CONFIG_OCIBACKUP_SECRET_ACCESS_KEY` 命名）。非 root 的 SSH 用户只要具备免密 sudo，部署会通过已探测的提权路径检查该文件；只检查文件存在、属主为 `root:root`、权限为 `0600` 且按上传脚本相同规则解析后的实际值非空，仅返回检查结果，不回显密钥内容，也不会把密钥传回本机、写入仓库或覆盖该文件。上传脚本自身在启用后也会先确认该固定路径是 `root:root 0600` 的普通文件，再读取内容；systemd 单元不再通过 `EnvironmentFile=` 预先把整份文件载入服务环境。
+
+2. **在 `deploy/deploy.env` 启用**（以下为非敏感配置，模板见 `deploy/deploy.env.example`）：
+
+   ```bash
+   BACKUP_REMOTE_ENABLED=true
+   BACKUP_REMOTE_ENDPOINT=https://<namespace>.compat.objectstorage.<region>.oraclecloud.com
+   BACKUP_REMOTE_REGION=<region>
+   BACKUP_REMOTE_BUCKET=<备份专用私有桶>
+   BACKUP_REMOTE_PREFIX=db/
+   BACKUP_REMOTE_SCHEDULE=*-*-* 03:30:00
+   ```
+
+   重新执行 `./deploy/deploy.sh`。部署会在切换到新站点前用目标机的 `systemd-analyze` 校验调度日历，安装 `/usr/local/lib/ai-sota/backup-remote.sh`、非敏感配置 `/etc/ai-sota-backup-remote.env`（`root:root 0644`，供普通运维用户执行只读子命令）与 `/etc/systemd/system/ai-sota-backup-remote.{service,timer}`，并在启用定时器前校验单元，然后启用每日定时器。必要配置缺失、主机依赖、凭据文件或单元校验不合规时，部署在停止旧执行器和切换站点前明确报错；安装或启停失败时按同一份安装清单恢复原文件、原启用与运行状态，确认恢复成功即可直接重试，恢复失败会报告并保留回滚副本。停用时先确认定时器是否安装：从未安装则继续部署且不要求主机运行 systemd，已安装则分别执行并核对 `stop` 与 `disable`，无法查询或核对失败时中止部署。
+
+3. **对象名与生命周期规则**：最新本地快照 `site-YYYYMMDD-HHMMSS.db` 原样保留时间戳，上传为 `<前缀>ai-sota-db-YYYYMMDD-HHMMSS.sqlite.gz`。前缀默认 `db/`；留空表示桶根。前缀不能以 `/` 开头、不能包含连续斜杠或 `.`/`..` 路径段，避免 rclone 的 `path.Join` 改写实际对象键而使过期规则失配；部署启用前与上传脚本使用同一约束，不合规时明确拒绝。上传脚本只执行 `rclone copyto`，不删除、不移动、不同步远端对象。
+
+   OCI 的 60 天过期规则使用一条**完整对象键包含模式**，不要使用 `*` 或仅按前缀清理。默认规则为：
+
+   ```text
+   db/ai-sota-db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].sqlite.gz
+   ```
+
+   该模式只匹配本站完整备份文件名；同前缀下的其他文件、子目录归档以及 `db1/…` 等相似路径均不会匹配。自定义前缀中的 `*`、`?`、`[`、`]` 和 `\` 需按 OCI 对象名过滤规则各加一个反斜杠，再拼接上面的文件名模式。例如前缀 `db[1]/` 的完整过滤模式是 `db\[1\]/ai-sota-db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].sqlite.gz`，但上传对象键仍是 `db[1]/ai-sota-db-…sqlite.gz`。可在目标主机执行 `/usr/local/lib/ai-sota/backup-remote.sh lifecycle-pattern` 打印当前配置对应的完整模式。
+
+   首次启用还须在隔离 OCI 桶用真实 `rclone` 与限权身份完成一次验收，并保留脱敏记录（不保存密钥、对象内容或完整上游错误）：先上传一份已有快照；再用低阈值参数 `--s3-upload-cutoff 5M --s3-chunk-size 5M` 强制分片上传一个大于阈值的对象，确认首次探测、分片创建与提交均未被拒；随后下载、`gzip -t` 校验后解压，并核验 SQLite `PRAGMA integrity_check` 与 `meta.schema_version`；最后尝试删除同一对象，确认返回权限拒绝。真实上传与下载恢复完成前不要关闭 Issue #153。
+
+4. **运行与停用**：
+
+   - 手动触发一次：`sudo systemctl start ai-sota-backup-remote.service`；查看脱敏日志：`journalctl -u ai-sota-backup-remote.service -n 100 --no-pager`；查看下次执行：`systemctl list-timers ai-sota-backup-remote.timer`。
+   - 无可用快照、快照仍在写入、SQLite 完整性或站点 schema 校验失败、压缩或上传失败时，本次不上送并复用现有 PushPlus 告警（未配置令牌时只记日志）。
+   - 停用：把 `BACKUP_REMOTE_ENABLED` 设为 `false` 后重新部署，只停止并禁用异地上传定时器，不删除本地快照或云端对象。
+
+5. **恢复**：以运维身份从私有桶下载目标 `…sqlite.gz`，用 `gzip -dc` 解压后先确认 SQLite 完整性，再沿用[跨数据库迁移、版本回滚与备份恢复](#跨数据库迁移版本回滚与备份恢复)和[简报恢复核对](tech-briefings.md#5-待审历史与恢复)。在隔离环境核对恢复点后的下架、删除等记录，验证通过后再对外开放。首次包含本功能的受控发布须在 `deploy.yml` 勾选 `skip_issue_close` 并保留 Issue #153；发布不等待定时上传或恢复，须在实机完成一次上传、下载、解压和隔离恢复后再手工关单。
+
 修改站点名称等配置：编辑服务器上的 `.env`，然后在部署目录执行 `docker compose up -d`。
 
 ## 4. HTTPS 证书与自动续期
@@ -275,6 +333,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 ## 本文更新历史
 
+- 2026-12-05 · v1.55.0：新增数据库快照可选上传至 OCI Object Storage 的配置、凭据边界、对象名与生命周期过滤模式、运行停用及恢复步骤；补充按桶和 `request.permission` 收窄的无删除权限 IAM 策略、首次与强制分片上传验收、部署启用前的前缀校验，以及停用与失败回滚的状态核对。
 - 2026-12-03 · v1.49.3：区分免部署关单与生产部署关单，明确启用顺序与版本显示口径。
 - 2026-12-03 · v1.53.0：补充按两次成功部署差异识别关联 Issue 和手动覆盖。
 - 2026-12-03 · v1.52.0：补充人工 GitHub 发布的维护归属、备份、验收和失败恢复。

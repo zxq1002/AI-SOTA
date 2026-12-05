@@ -78,6 +78,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM|SUBSCRIPTION_DAILY_MAX) ;;
     PUSHPLUS_TOKEN|PUSHPLUS_CHANNEL) ;;
     DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_REPO_REF|DISCUSS_AGENTS_UPDATE|DISCUSS_PLUGIN_UPDATE|DISCUSS_HOST_MODEL|DISCUSS_BWRAP_APPARMOR|PUBLIC_URL) ;;
+    BACKUP_REMOTE_ENABLED|BACKUP_REMOTE_ENDPOINT|BACKUP_REMOTE_REGION|BACKUP_REMOTE_BUCKET|BACKUP_REMOTE_PREFIX|BACKUP_REMOTE_SCHEDULE) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
   esac
   val="${val%$'\r'}"
@@ -141,6 +142,13 @@ DISCUSS_PLUGIN_UPDATE="${DISCUSS_PLUGIN_UPDATE:-true}"
 DISCUSS_HOST_MODEL="${DISCUSS_HOST_MODEL:-}"
 # Codex 只读沙箱所需的 AppArmor 配置（Ubuntu 官方 bwrap-userns-restrict）；false 时按部署前基线撤销
 DISCUSS_BWRAP_APPARMOR="${DISCUSS_BWRAP_APPARMOR:-true}"
+# 数据库异地备份上传（OCI Object Storage）：默认关闭；实际密钥只在目标主机 /etc/ai-sota-backup.env
+BACKUP_REMOTE_ENABLED="${BACKUP_REMOTE_ENABLED:-false}"
+BACKUP_REMOTE_ENDPOINT="${BACKUP_REMOTE_ENDPOINT:-}"
+BACKUP_REMOTE_REGION="${BACKUP_REMOTE_REGION:-}"
+BACKUP_REMOTE_BUCKET="${BACKUP_REMOTE_BUCKET:-}"
+BACKUP_REMOTE_PREFIX="${BACKUP_REMOTE_PREFIX-db/}"
+BACKUP_REMOTE_SCHEDULE="${BACKUP_REMOTE_SCHEDULE:-*-*-* 03:30:00}"
 $SKIP_AGENTS && DISCUSS_AGENTS_UPDATE=false
 if [ "$DISCUSS_ENABLED" = "true" ]; then
   [[ "$DISCUSS_USER" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]] || die "DISCUSS_USER 须为合法的 Linux 用户名"
@@ -151,6 +159,42 @@ if [ "$DISCUSS_ENABLED" = "true" ]; then
   [ -z "$DISCUSS_HOST_MODEL" ] || [[ "$DISCUSS_HOST_MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(\[[a-z0-9]{1,8}\])?$ ]] \
     || die "DISCUSS_HOST_MODEL 须为模型名称（如 claude-opus-5-5），只能包含字母、数字和 . _ : -"
   case "$DISCUSS_BWRAP_APPARMOR" in true|false) ;; *) die "DISCUSS_BWRAP_APPARMOR 须为 true 或 false" ;; esac
+fi
+
+# 异地上传只在启用时校验必要配置；实际 OCI 密钥不经过本脚本。
+case "$BACKUP_REMOTE_ENABLED" in
+  true|false) ;;
+  *) die "BACKUP_REMOTE_ENABLED 须为 true 或 false" ;;
+esac
+if [ "$BACKUP_REMOTE_ENABLED" = "true" ]; then
+  [ -n "$BACKUP_REMOTE_ENDPOINT" ] || die "启用异地上传须设置 BACKUP_REMOTE_ENDPOINT"
+  case "$BACKUP_REMOTE_ENDPOINT" in
+    https://?*) ;;
+    *) die "BACKUP_REMOTE_ENDPOINT 必须是 HTTPS 地址（OCI S3 兼容端点）" ;;
+  esac
+  case "$BACKUP_REMOTE_ENDPOINT" in
+    *[[:space:]\'\"]*|*\\*) die "BACKUP_REMOTE_ENDPOINT 含非法字符" ;;
+  esac
+  [ -n "$BACKUP_REMOTE_REGION" ] || die "启用异地上传须设置 BACKUP_REMOTE_REGION"
+  case "$BACKUP_REMOTE_REGION" in
+    *[[:space:]/]*) die "BACKUP_REMOTE_REGION 含非法字符" ;;
+  esac
+  [ -n "$BACKUP_REMOTE_BUCKET" ] || die "启用异地上传须设置 BACKUP_REMOTE_BUCKET"
+  case "$BACKUP_REMOTE_BUCKET" in
+    *[[:space:]/]*) die "BACKUP_REMOTE_BUCKET 含非法字符" ;;
+  esac
+  case "$BACKUP_REMOTE_PREFIX" in
+    *$'\n'*|*$'\r'*) die "BACKUP_REMOTE_PREFIX 不能包含换行" ;;
+    /*) die "BACKUP_REMOTE_PREFIX 不能以 / 开头（rclone 会改写对象键）" ;;
+    *//*) die "BACKUP_REMOTE_PREFIX 不能包含连续斜杠（rclone 会折叠为单个斜杠）" ;;
+  esac
+  case "/${BACKUP_REMOTE_PREFIX%/}/" in
+    */./*|*/../*) die "BACKUP_REMOTE_PREFIX 不能包含 . 或 .. 路径段（rclone 会改写对象键）" ;;
+  esac
+  # 正则存入变量再匹配：未引用的空格会让 Bash 在解析 if 块时把 =~ 右侧拆成多个词。
+  BACKUP_REMOTE_SCHEDULE_RE='^[A-Za-z0-9*:,./~[:blank:]-]+$'
+  [[ "$BACKUP_REMOTE_SCHEDULE" =~ $BACKUP_REMOTE_SCHEDULE_RE ]] \
+    || die "BACKUP_REMOTE_SCHEDULE 须为 systemd OnCalendar 表达式（如 *-*-* 03:30:00）"
 fi
 
 if [ "$DOMAIN" = ":80" ] || [ "${DOMAIN#http://}" != "$DOMAIN" ]; then
@@ -389,6 +433,210 @@ cmd_backup() {
   local name="${file##*/}"
   rsh "$SUDO cat '$DEPLOY_DIR/data/backups/$name'" > "$ROOT/backups/$name"
   ok "已下载到 backups/${name}（$(du -h "$ROOT/backups/$name" | cut -f1)）"
+}
+
+# 启用异地上传前检查宿主机依赖与凭据文件；只在本地配置开启时连接服务器执行。
+check_backup_remote_prereqs() {
+  [ "$BACKUP_REMOTE_ENABLED" = "true" ] || return 0
+  local missing remote_uid mode pushplus=inherit check_status=0
+  remote_uid=$(rsh id -u) || die "无法检查目标主机用户权限"
+  [ "$remote_uid" = "0" ] || [ -n "$SUDO" ] \
+    || die "启用异地上传需要 root 或免密 sudo"
+  missing=$(rsh "for c in rclone python3 gzip; do command -v \$c >/dev/null 2>&1 || printf '%s ' \$c; done") \
+    || die "无法检查服务器上的异地上传依赖"
+  [ -z "$missing" ] || die "启用异地上传前请在目标主机安装：${missing% }"
+  rsh "$SUDO test -f /etc/ai-sota-backup.env && $SUDO test ! -L /etc/ai-sota-backup.env" \
+    || die "启用异地上传前请先在目标主机创建 /etc/ai-sota-backup.env（root:root 0600 普通文件），实际 OCI 密钥只放该文件"
+  mode=$(rsh "$SUDO stat -c '%U:%G:%a' /etc/ai-sota-backup.env 2>/dev/null") \
+    || die "无法读取 /etc/ai-sota-backup.env 权限"
+  [ "$mode" = "root:root:600" ] \
+    || die "/etc/ai-sota-backup.env 必须为 root:root 0600（当前 ${mode:-未知}）"
+  # 与站点 .env 同步规则一致：显式清空、使用新令牌、保留原令牌。
+  if [ "$PUSHPLUS_TOKEN_CLEAR" = "true" ]; then pushplus=off
+  elif [ -n "$PUSHPLUS_TOKEN" ]; then pushplus=on
+  fi
+  # 通过提权路径检查实际值，只返回结果，不回显内容。
+  rsh "$SUDO bash -s -- check-prereqs '$pushplus' '$DEPLOY_DIR/.env'" \
+    < "$ROOT/deploy/backup-remote.sh" || check_status=$?
+  case "$check_status" in
+    0) ;;
+    1) die "/etc/ai-sota-backup.env 缺少 OCI_ACCESS_KEY_ID 或 OCI_SECRET_ACCESS_KEY（值不能为空；也兼容 rclone 的 RCLONE_CONFIG_OCIBACKUP_* 命名）" ;;
+    2) die "已配置 PushPlus，启用异地上传前请在目标主机安装 curl" ;;
+    *) die "无法核对异地上传凭据或 PushPlus 配置" ;;
+  esac
+}
+
+# 使用 systemctl show 的具名字段，查询出错或状态未知时不得当作停用。
+backup_remote_timer_state() {
+  local output line load="" enabled="" active=""
+  output=$(rsh "$SUDO systemctl show -p LoadState -p UnitFileState -p ActiveState ai-sota-backup-remote.timer") || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      LoadState=*) load="${line#*=}" ;;
+      UnitFileState=*) enabled="${line#*=}" ;;
+      ActiveState=*) active="${line#*=}" ;;
+    esac
+  done <<< "$output"
+  if [ "$load" = not-found ]; then
+    printf 'absent\n'
+    return 0
+  fi
+  [ "$load" = loaded ] || return 1
+  case "$enabled" in enabled|disabled) ;; *) return 1 ;; esac
+  case "$active" in active|inactive) ;; *) return 1 ;; esac
+  printf '%s %s\n' "$enabled" "$active"
+}
+
+# 停用时只停止并禁用定时器。从未安装过时直接继续，不要求主机运行 systemd；
+# 已安装但无法查询则保留失败处理。systemd 255.4 的 disable --now 可能在 stop 失败时仍返回 0，
+# 因此分开执行 stop/disable 并核对定时器确已停止且已禁用。
+disable_backup_remote() {
+  local state
+  state=$(rsh "if [ -e /etc/systemd/system/ai-sota-backup-remote.timer ]; then echo installed; else echo absent; fi") \
+    || die "无法确认异地上传定时器是否已安装，已中止部署"
+  case "$state" in
+    absent) return 0 ;;
+    installed) ;;
+    *) die "无法确认异地上传定时器状态，已中止部署" ;;
+  esac
+  state=$(backup_remote_timer_state) || die "无法查询异地上传定时器状态，已中止部署"
+  [ "$state" != absent ] || return 0
+  rsh "$SUDO systemctl stop ai-sota-backup-remote.timer" \
+    || die "无法停止异地上传定时器，已中止部署"
+  rsh "$SUDO systemctl disable ai-sota-backup-remote.timer" \
+    || die "无法禁用异地上传定时器，已中止部署"
+  state=$(backup_remote_timer_state) || die "无法核验异地上传定时器停用状态，已中止部署"
+  [ "$state" = 'disabled inactive' ] || die "异地上传定时器未确认停止并禁用，已中止部署"
+  ok "数据库异地上传已停用"
+}
+
+# 异地上传组件在目标主机上的唯一安装清单（源路径|回滚文件名），备份与恢复共用。
+backup_remote_manifest() {
+  printf '%s|%s\n' \
+    /usr/local/lib/ai-sota/backup-remote.sh backup-remote.sh \
+    /etc/systemd/system/ai-sota-backup-remote.service ai-sota-backup-remote.service \
+    /etc/systemd/system/ai-sota-backup-remote.timer ai-sota-backup-remote.timer \
+    /etc/ai-sota-backup-remote.env ai-sota-backup-remote.env
+}
+
+# 启停或校验失败时恢复上一份有效单元与配置、原有启用与运行状态，避免留下半完成状态。
+restore_backup_remote() {
+  local rollback="$1" previous="$2" timer_enabled timer_active state failed=0
+  if [ "$previous" = absent ]; then
+    state=$(backup_remote_timer_state) || failed=1
+    if [ "$failed" -eq 0 ] && [ "$state" != absent ]; then
+      rsh "$SUDO systemctl stop ai-sota-backup-remote.timer" >/dev/null 2>&1 || failed=1
+      rsh "$SUDO systemctl disable ai-sota-backup-remote.timer" >/dev/null 2>&1 || failed=1
+    fi
+  fi
+  rsh "$SUDO bash -s" <<REMOTE || failed=1
+set -e
+while IFS='|' read -r dst name; do
+  if [ -e '$rollback'/"\$name" ]; then cp -p '$rollback'/"\$name" "\$dst"; else rm -f "\$dst"; fi
+done <<'FILES'
+$(backup_remote_manifest)
+FILES
+REMOTE
+  rsh "$SUDO systemctl daemon-reload" >/dev/null 2>&1 || failed=1
+  if [ "$previous" != absent ]; then
+    read -r timer_enabled timer_active <<< "$previous"
+    [ "$timer_enabled" = enabled ] && timer_enabled=enable || timer_enabled=disable
+    [ "$timer_active" = active ] && timer_active=start || timer_active=stop
+    rsh "$SUDO systemctl $timer_enabled ai-sota-backup-remote.timer" >/dev/null 2>&1 || failed=1
+    rsh "$SUDO systemctl $timer_active ai-sota-backup-remote.timer" >/dev/null 2>&1 || failed=1
+  fi
+  state=$(backup_remote_timer_state) || failed=1
+  [ "$state" = "$previous" ] || failed=1
+  if [ "$failed" -eq 0 ]; then
+    rsh "$SUDO rm -rf '$rollback'" >/dev/null 2>&1 || failed=1
+  fi
+  if [ "$failed" -ne 0 ]; then
+    warn "恢复上一份异地上传配置失败，请检查 systemd 单元与 /etc/ai-sota-backup-remote.env（回滚副本保留在 ${rollback}）"
+    return 1
+  fi
+  return 0
+}
+
+# 停用时只停止并禁用定时器；启用时安装上传脚本、非敏感配置与 systemd 单元。
+apply_backup_remote() {
+  if [ "$BACKUP_REMOTE_ENABLED" != "true" ]; then
+    disable_backup_remote
+    return 0
+  fi
+  check_backup_remote_prereqs
+  # 切站前先让目标机的 systemd 校验日历表达式，避免无效调度拖到新站点启动后才失败。
+  rsh "systemd-analyze calendar '$BACKUP_REMOTE_SCHEDULE' >/dev/null" \
+    || die "BACKUP_REMOTE_SCHEDULE 不是有效的 systemd OnCalendar 表达式（如 *-*-* 03:30:00）"
+
+  local stage="$DEPLOY_DIR/.backup-remote-upload" rollback="$DEPLOY_DIR/.backup-remote-previous"
+  local cfg timer previous state
+  previous=$(backup_remote_timer_state) || die "无法确认安装前的异地上传定时器状态，已中止部署"
+  cfg=$(mktemp) || die "无法创建异地上传配置文件"
+  timer=$(mktemp) || { rm -f "$cfg"; die "无法创建异地上传定时器文件"; }
+  {
+    printf '# 由 deploy.sh 写入的非敏感配置；实际 OCI 密钥只在 /etc/ai-sota-backup.env（root:root 0600）\n'
+    printf 'BACKUP_REMOTE_ENABLED=true\n'
+    printf 'BACKUP_REMOTE_BACKUP_DIR=%s/data/backups\n' "$DEPLOY_DIR"
+    printf 'BACKUP_REMOTE_SITE_ENV=%s/.env\n' "$DEPLOY_DIR"
+    printf 'BACKUP_REMOTE_ENDPOINT=%s\n' "$BACKUP_REMOTE_ENDPOINT"
+    printf 'BACKUP_REMOTE_REGION=%s\n' "$BACKUP_REMOTE_REGION"
+    printf 'BACKUP_REMOTE_BUCKET=%s\n' "$BACKUP_REMOTE_BUCKET"
+    printf 'BACKUP_REMOTE_PREFIX=%s\n' "$BACKUP_REMOTE_PREFIX"
+  } > "$cfg"
+  awk -v schedule="$BACKUP_REMOTE_SCHEDULE" '{ if ($0 ~ /^OnCalendar=/) print "OnCalendar=" schedule; else print }' \
+    "$ROOT/deploy/backup-remote.timer" > "$timer"
+  rsh "rm -rf '$stage' && mkdir -p '$stage' && chmod 700 '$stage'" \
+    || { rm -f "$cfg" "$timer"; die "无法准备异地上传安装目录"; }
+  if ! rcp "$ROOT/deploy/backup-remote.sh" "$stage/backup-remote.sh" \
+    || ! rcp "$ROOT/deploy/backup-remote.service" "$stage/backup-remote.service" \
+    || ! rcp "$timer" "$stage/backup-remote.timer" \
+    || ! rcp "$cfg" "$stage/backup-remote.env"; then
+    rm -f "$cfg" "$timer"
+    rsh "rm -rf '$stage'" || true
+    die "上传异地上传组件失败"
+  fi
+  rm -f "$cfg" "$timer"
+  rsh "$SUDO mkdir -m 700 '$rollback'" \
+    || { rsh "rm -rf '$stage'" || true; die "无法准备异地上传回滚目录，请先核对 ${rollback} 是否保留着上次副本"; }
+  rsh "$SUDO bash -s" <<REMOTE || { rsh "rm -rf '$stage'" || true; die "无法备份现有异地上传配置"; }
+set -e
+while IFS='|' read -r src name; do
+  if [ -e "\$src" ]; then cp -p "\$src" '$rollback'/"\$name"; fi
+done <<'FILES'
+$(backup_remote_manifest)
+FILES
+REMOTE
+  if ! rsh "$SUDO install -d -m 755 -o root -g root /usr/local/lib/ai-sota" \
+    || ! rsh "$SUDO install -m 755 -o root -g root '$stage/backup-remote.sh' /usr/local/lib/ai-sota/backup-remote.sh" \
+    || ! rsh "$SUDO install -m 644 -o root -g root '$stage/backup-remote.service' /etc/systemd/system/ai-sota-backup-remote.service" \
+    || ! rsh "$SUDO install -m 644 -o root -g root '$stage/backup-remote.timer' /etc/systemd/system/ai-sota-backup-remote.timer" \
+    || ! rsh "$SUDO install -m 644 -o root -g root '$stage/backup-remote.env' /etc/ai-sota-backup-remote.env"; then
+    restore_backup_remote "$rollback" "$previous" \
+      || warn "异地上传配置未完全恢复，需人工核对"
+    rsh "rm -rf '$stage'" || true
+    die "安装异地上传组件失败"
+  fi
+  rsh "rm -rf '$stage'" || true
+  if ! rsh "$SUDO systemctl daemon-reload" \
+    || ! rsh "$SUDO systemd-analyze verify /etc/systemd/system/ai-sota-backup-remote.service /etc/systemd/system/ai-sota-backup-remote.timer"; then
+    restore_backup_remote "$rollback" "$previous" \
+      || warn "异地上传配置未完全恢复，需人工核对"
+    die "异地上传 systemd 单元校验失败"
+  fi
+  if ! rsh "$SUDO systemctl enable --now ai-sota-backup-remote.timer >/dev/null 2>&1" \
+    || ! rsh "$SUDO systemctl restart ai-sota-backup-remote.timer"; then
+    restore_backup_remote "$rollback" "$previous" \
+      || warn "异地上传配置未完全恢复，需人工核对"
+    die "无法启用异地上传定时器"
+  fi
+  if ! state=$(backup_remote_timer_state) || [ "$state" != 'enabled active' ]; then
+    if restore_backup_remote "$rollback" "$previous"; then
+      die "无法核验异地上传定时器启用状态，已恢复原配置"
+    fi
+    die "无法核验异地上传定时器启用状态，需人工核对回滚结果"
+  fi
+  rsh "$SUDO rm -rf '$rollback'" || true
+  ok "数据库异地上传已启用（${BACKUP_REMOTE_SCHEDULE}）"
 }
 
 cmd_reset_password() {
@@ -670,6 +918,7 @@ cmd_deploy() {
   if remote_discussion_installed && [ "$DISCUSS_ENABLED" != "true" ]; then
     die "远端已安装执行器，但本地 DISCUSS_ENABLED 未开启，请先对齐部署配置，禁止仅切换站点"
   fi
+  check_backup_remote_prereqs
   local arch
   arch=$(rsh uname -m)
   case "$arch" in
@@ -856,7 +1105,7 @@ EOF
   if [ -n "$SUBSCRIPTION_DAILY_MAX" ]; then set_env SUBSCRIPTION_DAILY_MAX "$SUBSCRIPTION_DAILY_MAX"; ok "SUBSCRIPTION_DAILY_MAX=$SUBSCRIPTION_DAILY_MAX"; fi
   # 管理员通知：设置了才同步；令牌按字面读取不回显；显式写 PUSHPLUS_TOKEN= 则清除服务器上的令牌
   if [ "$PUSHPLUS_TOKEN_CLEAR" = "true" ]; then
-    rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^PUSHPLUS_TOKEN=' .env || true; } > .env.new && mv .env.new .env && chmod 600 .env"
+    rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -Ev '^[[:space:]]*PUSHPLUS_TOKEN[[:space:]]*=' .env || true; } > .env.new && mv .env.new .env && chmod 600 .env"
     ok "已清除服务器上的 PUSHPLUS_TOKEN，PushPlus 通知关闭"
   fi
   for k in PUSHPLUS_TOKEN PUSHPLUS_CHANNEL; do
@@ -1011,6 +1260,8 @@ except Exception as e:
     [ -n "$pre_backup" ] || die "自动部署未取得升级前备份"
     check_auto_maintenance
   fi
+  # 异地上传在停止旧执行器和切换站点前完成校验、安装与启停；失败时保留上一份有效配置并中止部署。
+  apply_backup_remote
   # 升级前须由运维确认无在途议题并开启维护；切换期间先停止旧 worker，避免版本混用。
   if remote_discussion_installed; then
     rsh "$SUDO systemctl stop ai-sota-discuss.service" || die "无法停止旧执行器，已中止站点切换"
@@ -1115,15 +1366,17 @@ except Exception as e:
   fi
 }
 
-case "$CMD" in
-  # 先在本机确定讨论组项目版本（失败时不触碰服务器），再部署
-  deploy) check_auto_deploy_inputs; prepare_discuss_repo; cmd_deploy ;;
-  verify-release) verify_accepted_release ;;
-  rollback) cmd_rollback ;;
-  backup) cmd_backup ;;
-  status) cmd_status ;;
-  logs) cmd_logs ;;
-  reset-password) cmd_reset_password ;;
-  cert) cmd_cert ;;
-  worker) cmd_worker ;;
-esac
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "$CMD" in
+    # 先在本机确定讨论组项目版本（失败时不触碰服务器），再部署
+    deploy) check_auto_deploy_inputs; prepare_discuss_repo; cmd_deploy ;;
+    verify-release) verify_accepted_release ;;
+    rollback) cmd_rollback ;;
+    backup) cmd_backup ;;
+    status) cmd_status ;;
+    logs) cmd_logs ;;
+    reset-password) cmd_reset_password ;;
+    cert) cmd_cert ;;
+    worker) cmd_worker ;;
+  esac
+fi
