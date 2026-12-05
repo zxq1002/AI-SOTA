@@ -1,8 +1,12 @@
-// 可信工作流中的研发卡点通知。只发送固定诊断和可定位的 GitHub 链接。
+// 可信工作流中的研发卡点通知。Builder 理由经脱敏后仅写入仓库评论。
+import { lstatSync, readFileSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { createPushNotifier } from '../../src/lib/pushplus.js';
-import { GitHubApi, parseArgs } from './tri-agent-lib.mjs';
+import { BUILTIN_RULES } from '../../src/lib/rules-builtin.js';
+import { applyDecisions, compileRules, scan } from '../../src/lib/scanner.js';
+import { GitHubApi, parseArgs, truncate } from './tri-agent-lib.mjs';
 
 const messages = {
   merge_conflict: ['设计 PR 合并冲突', '人工解决冲突后重新核对新提交的 CI 与双审。'],
@@ -12,19 +16,46 @@ const messages = {
   runner_queue_timeout: ['自托管 Runner 长时间排队', '查看运行和 Runner 状态，恢复连接或等待当前任务结束。'],
   merge_failed: ['设计 PR 合并请求失败', '核对 PR 是否已合并，再重跑合并检查。'],
   handoff_failed: ['设计合并后的开发接力未确认', '先查是否已有开发运行。若 GitHub 已明确拒绝派发，重跑合并检查；结果不明时核实后从手动入口恢复。'],
+  no_changes: ['待维护者裁定 · 无可发布变更', '请核对 Builder 理由和仍待处理的评审意见。'],
   revisions_exhausted: ['自动修订次数用尽', '人工修改当前分支，再执行 review_pr。'],
   login_required: ['模型订阅登录失效', '恢复对应 CLI 的订阅登录后重跑原阶段。'],
   quota_exhausted: ['模型订阅额度不足', '等待额度恢复后重跑原阶段，已成功的审核可继续沿用。'],
 };
 
+function builderReason(file) {
+  const fallback = '未提供可显示的理由，请查看运行记录。';
+  if (!file) return fallback;
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size > 8192) return fallback;
+    const line = readFileSync(file, 'utf8').trimEnd();
+    const raw = line.match(/^NO_CHANGES_REASON:[ \t]*(.+)$/u)?.[1];
+    if (!raw) return fallback;
+    const plain = stripVTControlCharacters(raw).replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+      .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, '[已脱敏]')
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s]+/gi, '[链接已隐藏]');
+    const rules = compileRules(BUILTIN_RULES.map(({ key }, id) => ({
+      id, builtin_key: key, kind: 'builtin', action: 'mask', enabled: true,
+    })));
+    const { hits, truncated } = scan(plain, rules);
+    if (truncated) return fallback;
+    const { content } = applyDecisions(plain, hits);
+    // 单行纯文本，避免外部链接、Markdown 结构和 GitHub 提及。
+    const safe = content.replace(/[<>&@`*_~#\[\]\\]/g, ' ').replace(/\s+/g, ' ').trim();
+    return safe ? truncate(safe, 180) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export async function notifyAutomation({
-  api, kind, pr, sha, issue, phase = '', stage = '', runId = process.env.GITHUB_RUN_ID, mergeSha = '',
+  api, kind, pr, sha, issue, phase = '', stage = '', runId = process.env.GITHUB_RUN_ID, mergeSha = '', reasonFile,
   notifier = createPushNotifier({ pushplus: {
     token: process.env.TRI_AGENT_PUSHPLUS_TOKEN, channel: process.env.TRI_AGENT_PUSHPLUS_CHANNEL,
   } }),
 }) {
   if (!Object.hasOwn(messages, kind)) return false;
-  if (!notifier) {
+  if (!notifier && kind !== 'no_changes') {
     console.log('研发通知未配置 PushPlus');
     return false;
   }
@@ -48,7 +79,9 @@ export async function notifyAutomation({
       && row.user.login === 'github-actions[bot]' && row.body?.startsWith(`${marker}\n`));
     if (seen) return false;
     // 一次诊断只登记一次。即使 PushPlus 超时且送达未知，重跑也不重复推送。
-    await api.commentIssue(id, `${marker}\n${title}。${advice}${runUrl ? ` [运行记录](${runUrl})` : ''}`);
+    const reason = kind === 'no_changes' ? `\n\nBuilder 理由 · ${builderReason(reasonFile)}` : '';
+    await api.commentIssue(id, `${marker}\n${title}。${advice}${reason}${runUrl ? ` [运行记录](${runUrl})` : ''}`);
+    if (!notifier) return true;
     await notifier.send({ title, content: [title, advice, link, issueLink, commitLink, runUrl].filter(Boolean).join('\n') },
       { maxAttempts: 3, backoffMs: [3000, 9000], waitImpl: wait });
     return true;
@@ -63,6 +96,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const opts = parseArgs();
   await notifyAutomation({
     api: new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN }),
-    kind: opts.kind, pr: opts.pr, sha: opts.sha, issue: opts.issue, phase: opts.phase, stage: opts.stage,
+    kind: opts.kind, pr: opts.pr, sha: opts.sha, issue: opts.issue, phase: opts.phase, stage: opts.stage, reasonFile: opts['reason-file'],
   });
 }

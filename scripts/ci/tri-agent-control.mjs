@@ -891,6 +891,9 @@ export function renderPrompt(args) {
     return whole;
   });
   if (missing.size) throw new Error(`提示词仍有未绑定占位符：${[...missing].join(', ')}`);
+  if (revision) {
+    text += '\n\n若本次修订没有改动文件，请在最终回复另起一行，以 NO_CHANGES_REASON: 开头，简述原因。不要包含凭据或其他敏感信息。\n';
+  }
   writeFileSync(outFile, text);
   console.log(`提示词已渲染：${outFile}（${text.length} 字符）`);
 }
@@ -977,7 +980,14 @@ export async function publish(args, options = {}) {
     changed = [...new Set(paths)];
   }
   if (revision && !changed.length) {
-    throw new Error('自动修订没有产生实际变更，已拒绝静默复用旧提交');
+    writeGitHubOutput({
+      publish_result: 'no_changes',
+      pr_number: String(pr.number),
+      head_sha: remoteHead,
+      revisions_used: String(revisionsUsed),
+    });
+    console.log('待维护者裁定 · 无可发布变更');
+    return;
   }
 
   const planPath = phase === 'design'
@@ -1111,6 +1121,7 @@ export async function publish(args, options = {}) {
   await api.dispatchWorkflow('ci.yml', 'main', { pr_number: String(pr.number), head_sha: headSha });
 
   writeGitHubOutput({
+    publish_result: 'published',
     pr_number: String(pr.number),
     head_sha: headSha,
     branch,
