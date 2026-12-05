@@ -543,12 +543,12 @@ test('部署启用前的凭据检查支持非 root + 免密 sudo，且不回显�
 });
 
 test('缺少 curl 时仅阻断使用新令牌或保留旧令牌的异地上传', (t) => {
-  const existingToken = { 'deploy/.env': "PUSHPLUS_TOKEN = 'existing-token'  \n" };
+  const existingToken = { 'deploy/.env': "PUSHPLUS_TOKEN = 'existing-token' # 运维备注\n" };
   for (const [scenario, localToken, files, expected] of [
     ['新令牌', '\nPUSHPLUS_TOKEN=new-token', {}, 1],
     ['保留旧令牌', '', existingToken, 1],
     ['显式清空', '\nPUSHPLUS_TOKEN=', existingToken, 0],
-    ['已有空令牌', '', { 'deploy/.env': 'PUSHPLUS_TOKEN = ""  \n' }, 0],
+    ['已有空令牌', '', { 'deploy/.env': 'PUSHPLUS_TOKEN = "" # 未配置\n' }, 0],
     ['从未配置', '', {}, 0],
   ]) {
     const { result } = deployHarness(t, {
@@ -563,17 +563,25 @@ test('缺少 curl 时仅阻断使用新令牌或保留旧令牌的异地上传',
   }
 });
 
-test('上传失败用部署预检识别的带空格令牌提交 PushPlus 告警', (t) => {
+test('上传失败时从旧配置读取令牌，保留令牌中的 # 并忽略行尾注释', (t) => {
   const ctx = setup();
   t.after(() => rmSync(ctx.root, { recursive: true, force: true }));
   createDb(join(ctx.backupDir, 'site-20261204-010000.db'));
-  writeFileSync(ctx.env.BACKUP_REMOTE_SITE_ENV, "PUSHPLUS_TOKEN = 'existing-token'  \n");
 
-  const result = run([], { ...ctx.env, PUSHPLUS_TOKEN: '', FAKE_RCLONE_EXIT: '1' });
-  assert.equal(result.status, 1, result.stderr);
-  assert.equal(JSON.parse(readFileSync(ctx.curlBody, 'utf8')).token, 'existing-token');
-  assert.match(result.stdout, /PushPlus 告警已受理/);
-  assert.doesNotMatch(`${result.stdout}${result.stderr}`, /existing-token/);
+  for (const [assignment, expected] of [
+    ["PUSHPLUS_TOKEN = 'existing-token' # 运维备注", 'existing-token'],
+    ['PUSHPLUS_TOKEN = "existing#token" # 运维备注', 'existing#token'],
+    ['PUSHPLUS_TOKEN=existing#token # 运维备注', 'existing#token'],
+    ["PUSHPLUS_TOKEN = 'existing-token'  ", 'existing-token'],
+  ]) {
+    writeFileSync(ctx.env.BACKUP_REMOTE_SITE_ENV, `${assignment}\n`);
+    const result = run([], { ...ctx.env, PUSHPLUS_TOKEN: '', FAKE_RCLONE_EXIT: '1' });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /上传失败（rclone 退出码 1）/);
+    assert.equal(JSON.parse(readFileSync(ctx.curlBody, 'utf8')).token, expected);
+    assert.match(result.stdout, /PushPlus 告警已受理/);
+    assert.ok(!`${result.stdout}${result.stderr}`.includes(expected));
+  }
 });
 
 test('停用任务在从未安装定时器时不依赖 systemd 查询', (t) => {

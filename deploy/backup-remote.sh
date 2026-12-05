@@ -133,16 +133,23 @@ object_key() {
 # 部署预检与失败告警共用此读取方式，只读取指定键，不执行 .env 内容。
 read_env_value() {
   local file="$1" key="$2" line value=""
-  local assignment="^[[:space:]]*${key}[[:space:]]*=[[:space:]]*(.*)$"
+  local assignment="^[[:space:]]*${key}[[:space:]]*=(.*)$"
+  local single_quoted="^[[:space:]]*'(([^'\\\\]|\\\\.)*)'[[:space:]]*(#.*)?$"
+  local double_quoted='^[[:space:]]*"(([^"\\]|\\.)*)"[[:space:]]*(#.*)?$'
   [ -r "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     [[ "$line" =~ $assignment ]] || continue
     value="${BASH_REMATCH[1]}"
-    value="${value%"${value##*[![:space:]]}"}"
-    case "$value" in
-      \"*\") value="${value#\"}"; value="${value%\"}" ;;
-      \'*\') value="${value#\'}"; value="${value%\'}" ;;
-    esac
+    if [[ "$value" =~ $single_quoted ]]; then
+      value="${BASH_REMATCH[1]//\\\'/\'}"
+    elif [[ "$value" =~ $double_quoted ]]; then
+      value="${BASH_REMATCH[1]//\\\"/\"}"
+    else
+      # 未加引号时只有空白后的 # 才开始注释。
+      value="${value%%[[:space:]]#*}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+    fi
   done < "$file"
   printf '%s' "$value"
 }
