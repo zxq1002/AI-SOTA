@@ -1089,23 +1089,26 @@ def _finite_number_string(value):
     return value.strip() if math.isfinite(number) else None
 
 
+_BALANCE_INVALID = object()
+
+
 def _sanitize_balance_leaf(key, value):
     """按字段名严格校验额度叶子值，拒绝任意字符串与上游回显凭据。"""
     if key in _BALANCE_NUMERIC_KEYS:
         if isinstance(value, bool):
-            return None
+            return _BALANCE_INVALID
         if isinstance(value, (int, float)):
-            return _finite_number(value)
-        return _finite_number_string(value)
+            return _finite_number(value) if _finite_number(value) is not None else _BALANCE_INVALID
+        return _finite_number_string(value) if _finite_number_string(value) is not None else _BALANCE_INVALID
     if key in _BALANCE_PERCENT_KEYS:
         if isinstance(value, bool):
-            return None
+            return _BALANCE_INVALID
         if isinstance(value, (int, float)):
-            return _finite_number(value)
+            return _finite_number(value) if _finite_number(value) is not None else _BALANCE_INVALID
         if isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?%?", value.strip()):
             text = value.strip().rstrip("%")
-            return text if _finite_number_string(text) is not None else None
-        return None
+            return text if _finite_number_string(text) is not None else _BALANCE_INVALID
+        return _BALANCE_INVALID
     if key in _BALANCE_BOOL_KEYS:
         if isinstance(value, bool):
             return value
@@ -1117,19 +1120,19 @@ def _sanitize_balance_leaf(key, value):
                 return True
             if text in _BALANCE_FALSE:
                 return False
-        return None
+        return _BALANCE_INVALID
     if key == "currency":
-        return value.strip() if isinstance(value, str) and _BALANCE_CURRENCY_RE.fullmatch(value.strip()) else None
+        return value.strip() if isinstance(value, str) and _BALANCE_CURRENCY_RE.fullmatch(value.strip()) else _BALANCE_INVALID
     if key == "status":
-        return value.strip() if isinstance(value, str) and value.strip().lower() in _BALANCE_STATUS_VALUES else None
+        return value.strip() if isinstance(value, str) and value.strip().lower() in _BALANCE_STATUS_VALUES else _BALANCE_INVALID
     if key in _BALANCE_TIME_KEYS:
-        return value.strip() if isinstance(value, str) and _BALANCE_TIME_RE.fullmatch(value.strip()) else None
+        return value.strip() if isinstance(value, str) and _BALANCE_TIME_RE.fullmatch(value.strip()) else _BALANCE_INVALID
     return None
 
 
 def _sanitize_balance_tree(value, depth=0):
     if depth > 6:
-        return None
+        return _BALANCE_INVALID
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
@@ -1139,6 +1142,8 @@ def _sanitize_balance_tree(value, depth=0):
                 clean = _sanitize_balance_tree(item, depth + 1)
             else:
                 clean = _sanitize_balance_leaf(key, item)
+            if clean is _BALANCE_INVALID:
+                return _BALANCE_INVALID
             if clean is not None:
                 out[key] = clean
         return out or None
@@ -1146,6 +1151,8 @@ def _sanitize_balance_tree(value, depth=0):
         items = []
         for item in value[:50]:
             clean = _sanitize_balance_tree(item, depth + 1)
+            if clean is _BALANCE_INVALID:
+                return _BALANCE_INVALID
             if clean is not None:
                 items.append(clean)
         return items or None
@@ -2371,11 +2378,19 @@ def _direct_fetch(source_url, cancelled=None):
         executor = ThreadPoolExecutor(max_workers=1)
         try:
             future = executor.submit(_resolve_public_ips, host)
-            try:
-                ips = future.result(timeout=max(0.1, remaining()))
-            except FutureTimeout:
-                future.cancel()
-                return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
+            while True:
+                if cancelled and cancelled():
+                    future.cancel()
+                    raise Cancelled()
+                left = remaining()
+                if left <= 0:
+                    future.cancel()
+                    return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
+                try:
+                    ips = future.result(timeout=min(0.2, left))
+                    break
+                except FutureTimeout:
+                    continue
         finally:
             executor.shutdown(wait=False)
         path = parts.path or "/"
@@ -2396,9 +2411,9 @@ def _direct_fetch(source_url, cancelled=None):
                     except (OSError, AttributeError):
                         pass
                     try:
-                        if response_holder["response"] is not None:
-                            response_holder["response"].close()
-                    except (OSError, RuntimeError, ValueError):
+                        if sock is not None:
+                            sock.close()
+                    except (OSError, AttributeError):
                         pass
                     try:
                         conn.close()
@@ -2649,23 +2664,37 @@ def fence_pair_stats(text):
 def _failure_diagnostics(proc):
     """只提取失败事件与 stderr 诊断用于额度分类，避免正常正文中的 'usage limit' 误判。"""
     parts = []
+
+    def consider(event):
+        if not isinstance(event, dict):
+            return
+        kind = str(event.get("type") or event.get("event") or "").lower()
+        status = str(event.get("status") or "").upper()
+        if kind in ("item.completed", "agent_message"):
+            return
+        if kind == "result" and event.get("is_error") is False:
+            return
+        if (kind in ("error", "turn.failed") or event.get("is_error") is True
+                or (status and status != "SUCCESS") or event.get("error")):
+            parts.append(json.dumps(event, ensure_ascii=False))
+
     stderr = getattr(proc, "stderr", "")
     if isinstance(stderr, str) and stderr.strip():
         parts.append(stderr)
     stdout = getattr(proc, "stdout", "")
-    if isinstance(stdout, str):
-        for line in stdout.splitlines():
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            kind = str(event.get("type") or event.get("event") or "").lower()
-            status = str(event.get("status") or "").upper()
-            if (kind in ("error", "turn.failed", "result") or event.get("is_error") is True
-                    or (status and status != "SUCCESS")):
-                parts.append(json.dumps(event, ensure_ascii=False))
+    if isinstance(stdout, str) and stdout.strip():
+        try:
+            consider(json.loads(stdout))
+        except ValueError:
+            for line in stdout.splitlines():
+                try:
+                    consider(json.loads(line))
+                except ValueError:
+                    continue
+        if not parts and not (isinstance(stderr, str) and stderr.strip()):
+            # 纯文本 stdout 只在没有结构化失败事件时作为诊断，避免正常 JSON 正文误判。
+            if not stdout.lstrip().startswith(("{", "[")):
+                parts.append(stdout)
     return "\n".join(parts)
 
 
@@ -5931,11 +5960,27 @@ def _balance_fingerprint(kind, payload):
                 elif isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?", value.strip()):
                     tokens.append(value.strip())
     else:
-        period_keys = ("rolling", "rolling_5h", "weekly", "weekly_5h", "monthly", "month", "week")
-
-        def add_percent(value):
-            if isinstance(value, bool):
-                return
+        root = balance
+        if isinstance(root.get("balance"), dict):
+            root = root["balance"]
+        periods = ("rolling", "rolling_5h", "weekly", "week", "monthly", "month")
+        if isinstance(root.get("usage"), dict):
+            usage = root["usage"]
+        elif root.get("success") is True and isinstance(root.get("data"), dict):
+            usage = root["data"]
+        elif isinstance(root.get("data"), dict) and any(k in root["data"] for k in periods):
+            usage = root["data"]
+        elif any(k in root for k in periods):
+            usage = root
+        else:
+            usage = {}
+        for aliases in (("rolling", "rolling_5h"), ("weekly", "week"), ("monthly", "month")):
+            bucket = next((usage[k] for k in aliases if isinstance(usage.get(k), dict)), None)
+            if not bucket:
+                continue
+            value = bucket.get("percent") if "percent" in bucket else bucket.get("used_percent")
+            if isinstance(value, bool) or value is None:
+                continue
             if isinstance(value, (int, float)):
                 tokens.append(f"{float(value):.1f}")
             elif isinstance(value, str):
@@ -5943,25 +5988,6 @@ def _balance_fingerprint(kind, payload):
                     tokens.append(f"{float(value.strip().rstrip('%')):.1f}")
                 except ValueError:
                     pass
-
-        def walk(value, depth=0):
-            if depth > 6:
-                return
-            if isinstance(value, dict):
-                for period in period_keys:
-                    bucket = value.get(period)
-                    if isinstance(bucket, dict):
-                        if "percent" in bucket:
-                            add_percent(bucket.get("percent"))
-                        elif "used_percent" in bucket:
-                            add_percent(bucket.get("used_percent"))
-                for key, item in value.items():
-                    if key not in period_keys:
-                        walk(item, depth + 1)
-            elif isinstance(value, list):
-                for item in value:
-                    walk(item, depth + 1)
-        walk(balance)
     return tokens[:16]
 
 
@@ -7003,6 +7029,8 @@ class Worker:
         if not isinstance(payload, dict) or payload.get("status") != "ok":
             return True, "冻结路由账户余额查询失败或结果不可用"
         bal = payload.get("balance") or {}
+        if not isinstance(bal, dict) or not bal:
+            return True, "冻结路由账户余额结构无效或缺失"
         if kind == "opencode":
             parsed = parse_opencode_balance(bal)
             if isinstance(parsed, dict):

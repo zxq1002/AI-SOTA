@@ -105,11 +105,12 @@ class BalanceSnapshotHardeningTest(unittest.TestCase):
 
     def test_sanitize_normalizes_string_booleans_and_rejects_non_finite(self):
         clean = worker.sanitize_balance_snapshot({"balance": {
-            "limit_reached": "true", "is_available": "false", "total_balance": float("inf"), "currency": "USD",
+            "limit_reached": "true", "is_available": "false", "currency": "USD",
         }})
         self.assertIs(clean["balance"]["limit_reached"], True)
         self.assertIs(clean["balance"]["is_available"], False)
-        self.assertNotIn("total_balance", clean["balance"])
+        invalid = worker.sanitize_balance_snapshot({"balance": {"total_balance": float("inf")}})
+        self.assertEqual(invalid, {})
 
 
 class StructuredQuotaErrorTest(unittest.TestCase):
@@ -133,10 +134,22 @@ class StructuredQuotaErrorTest(unittest.TestCase):
             worker.raise_runner_failure("Codex", proc)
         self.assertNotIsInstance(ctx.exception, worker.QuotaExhaustedError)
 
+    def test_success_result_mentioning_usage_limit_is_not_quota_error(self):
+        proc = mock.Mock(stdout='{"type":"result","is_error":false,"result":"the article mentions usage limit"}',
+                         stderr="ERROR: network unreachable")
+        with self.assertRaises(RuntimeError) as ctx:
+            worker.raise_runner_failure("Claude", proc)
+        self.assertNotIsInstance(ctx.exception, worker.QuotaExhaustedError)
+
     def test_structured_failure_event_marks_quota_error(self):
         proc = mock.Mock(stdout='{"type":"error","message":"QUOTA_EXHAUSTED: usage limit"}', stderr="")
         with self.assertRaises(worker.QuotaExhaustedError):
             worker.raise_runner_failure("Codex", proc)
+
+    def test_indented_json_error_field_marks_quota_error(self):
+        proc = mock.Mock(stdout='{\n  "error": "QUOTA_EXHAUSTED: usage limit"\n}', stderr="")
+        with self.assertRaises(worker.QuotaExhaustedError):
+            worker.raise_runner_failure("Antigravity", proc)
 
 
 class DirectFetchWatchdogTest(unittest.TestCase):
@@ -144,6 +157,8 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         def __init__(self, closed):
             self.closed = closed
         def shutdown(self, *_args):
+            self.closed.set()
+        def close(self):
             self.closed.set()
         def settimeout(self, *_args):
             pass
@@ -178,10 +193,31 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         finally:
             worker.INTERP_FETCH_TIMEOUT = old
 
+    def test_slow_dns_hits_total_deadline(self):
+        old = worker.INTERP_FETCH_TIMEOUT
+        worker.INTERP_FETCH_TIMEOUT = 0.2
+        try:
+            started = time.monotonic()
+            with mock.patch.object(worker, "_resolve_public_ips", side_effect=lambda _host: time.sleep(2) or []):
+                result = worker._direct_fetch("https://example.com/article")
+            self.assertFalse(result["ok"])
+            self.assertIn("超时", result["reason"])
+            self.assertLess(time.monotonic() - started, 2)
+        finally:
+            worker.INTERP_FETCH_TIMEOUT = old
+
     def test_cancel_interrupts_blocked_read(self):
         started = time.monotonic()
         with self.assertRaises(worker.Cancelled):
             self._fetch(cancelled=lambda: time.monotonic() - started > 0.1)
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_cancel_interrupts_slow_dns(self):
+        started = time.monotonic()
+        with mock.patch.object(worker, "_resolve_public_ips", side_effect=lambda _host: time.sleep(2) or []):
+            with self.assertRaises(worker.Cancelled):
+                worker._direct_fetch("https://example.com/article",
+                                     cancelled=lambda: time.monotonic() - started > 0.1)
         self.assertLess(time.monotonic() - started, 2)
 
 
