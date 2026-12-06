@@ -692,32 +692,38 @@ export function createTopicRoutes(d) {
         return back(reply, `/admin/topics/${t.id}`);
       }
       if (t.kind === 'interpretation') {
-        // 重新送入待审：先拦截同源其他任务/报告，再经共用发布服务强制生成待审草稿（不自动上架）
-        const existing = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id);
-        if (existing) return back(reply, `/admin/drafts/${existing.id}`);
-        const dup = topics.findInterpretationDuplicate({
-          sourceUrlNorm: t.source_url_norm, sourceItemKey: t.source_item_key,
-          excludeTopicId: t.id, excludeTopicPublicId: t.public_id,
-        });
-        if (dup) throw new UserError('该原文已有其他翻译解读任务或报告，不能重新生成待审草稿', 409);
-        const receipt = publishInterpretationReport(
-          {
-            store, config, onPendingReview: d.reportPendingNotifier,
-            fail: (status, code, message) => { const e = new UserError(message, status); e.code = code; throw e; },
-          },
-          {
-            content: t.result_md, filename: `${(t.result_title || t.title).replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80)}.md`,
-            title: t.result_title || t.title, summary: t.result_summary || undefined,
-            origin: 'topic', actor: actor(req), forceDraft: true,
-            topicMeta: {
-              topicId: t.id, topicPublicId: t.public_id, topicKind: 'interpretation',
-              interpretationSourceUrlNorm: t.source_url_norm,
+        // 重新送入待审：去重复核、建稿与审计必须原子完成，避免并发点击重复建稿或留下无草稿的完成态。
+        let draftId = null;
+        let existingDraftId = null;
+        store.db.tx(() => {
+          const existing = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id);
+          if (existing) { existingDraftId = existing.id; return; }
+          const dup = topics.findInterpretationDuplicate({
+            sourceUrlNorm: t.source_url_norm, sourceItemKey: t.source_item_key,
+            excludeTopicId: t.id, excludeTopicPublicId: t.public_id,
+          });
+          if (dup) throw new UserError('该原文已有其他翻译解读任务或报告，不能重新生成待审草稿', 409);
+          const receipt = publishInterpretationReport(
+            {
+              store, config, onPendingReview: d.reportPendingNotifier,
+              fail: (status, code, message) => { const e = new UserError(message, status); e.code = code; throw e; },
             },
-          },
-        );
-        store.audit(actor(req), 'topic.publish', t.public_id, { draft: receipt.draft_id, kind: 'interpretation' });
+            {
+              content: t.result_md, filename: `${(t.result_title || t.title).replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80)}.md`,
+              title: t.result_title || t.title, summary: t.result_summary || undefined,
+              origin: 'topic', actor: actor(req), forceDraft: true,
+              topicMeta: {
+                topicId: t.id, topicPublicId: t.public_id, topicKind: 'interpretation',
+                interpretationSourceUrlNorm: t.source_url_norm,
+              },
+            },
+          );
+          store.audit(actor(req), 'topic.publish', t.public_id, { draft: receipt.draft_id, kind: 'interpretation' });
+          draftId = receipt.draft_id;
+        });
+        if (existingDraftId) return back(reply, `/admin/drafts/${existingDraftId}`);
         setFlash(reply, 'ok', '翻译解读成稿已重新送入待审核，请确认脱敏处置后提交');
-        return back(reply, `/admin/drafts/${receipt.draft_id}`);
+        return back(reply, `/admin/drafts/${draftId}`);
       }
       if (isReview) {
         const source = store.getReport(t.source_report_id || 0);
@@ -824,15 +830,18 @@ export function createTopicRoutes(d) {
         const activeCfg = discussionModels.active();
         const activeProto = activeCfg.protocol || 1;
         const workerProto = req.body?.modelConfigProtocol || 0;
-        let councilBlocked = !!info.needsRevalidation || req.body?.readiness?.council?.ok === false;
+        // 需重新验证配置或协议不兼容必须 409 提示；仅「模型环境未就绪」应返回空任务让执行器继续轮询。
+        let councilBlocked = !!info.needsRevalidation;
         if (!(activeProto === 1 && activeCfg.id === 'default')) {
           if (activeProto === 2 && workerProto < 2) councilBlocked = true;
           if (activeProto === 1 && workerProto < 1) councilBlocked = true;
         }
+        const councilReady = req.body?.readiness?.council?.ok !== false;
         const res = topics.claim({
           interpretationProtocol: req.body?.interpretationProtocol || 0,
           readiness: req.body?.readiness && typeof req.body.readiness === 'object' ? req.body.readiness : null,
           councilBlocked,
+          councilReady,
         });
         if (!res) return { topic: null };
         if (res.fresh && !res.validation && !topics.isValidationTopic(res.topic.id, res.topic.public_id)) {
@@ -909,37 +918,57 @@ export function createTopicRoutes(d) {
         const b = req.body || {};
         const existing = topics.get(req.params.id);
         if (existing?.kind === 'interpretation') {
-          // 站点权威最终校验：英文严格配对 en/zh 围栏；中文拒绝双语围栏与无实质中文正文。
-          const check = validateInterpretationOutput(b.markdown, b.sourceLang);
-          if (!check.ok) {
-            return reply.code(422).send({
-              error: check.error, code: 'INTERPRETATION_FORMAT_INVALID',
-              diagnostics: check.diagnostics, formatCheck: check.formatCheck,
+          let receipt = null;
+          let completed = null;
+          try {
+            // 租约/维护门禁、任务转换、建稿与动态记录必须在同一事务内：
+            // 先校验载荷与格式，任一步失败都回滚，任务保持 discussing 且原租约可重交。
+            store.db.tx(() => {
+              completed = topics.complete(req.params.id, {
+                markdown: b.markdown, title: b.title, summary: b.summary,
+                generation: b.generation, leaseToken: b.leaseToken,
+                beforeCommit: () => {
+                  // 站点权威最终校验：英文严格配对 en/zh 围栏；中文拒绝双语围栏与无实质中文正文。
+                  const check = validateInterpretationOutput(b.markdown, b.sourceLang);
+                  if (!check.ok) {
+                    const e = new UserError(check.error || '翻译解读格式不符合规约', 422);
+                    e.code = 'INTERPRETATION_FORMAT_INVALID';
+                    e.diagnostics = check.diagnostics;
+                    e.formatCheck = check.formatCheck;
+                    throw e;
+                  }
+                },
+              });
+              receipt = publishInterpretationReport(
+                {
+                  store, config, onPendingReview: d.reportPendingNotifier,
+                  fail: (status, code, message) => { const e = new UserError(message, status); e.code = code; throw e; },
+                },
+                {
+                  content: b.markdown, title: b.title || completed.result_title || completed.title, summary: b.summary,
+                  filename: `${(b.title || completed.title || 'interpretation').replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80)}.md`,
+                  origin: 'topic', actor: 'worker:interpretation', forceDraft: true, deferNotify: true,
+                  topicMeta: {
+                    topicId: completed.id, topicPublicId: completed.public_id, topicKind: 'interpretation',
+                    interpretationSourceUrlNorm: completed.source_url_norm,
+                  },
+                },
+              );
+              topics.event(completed.id, {
+                kind: 'info', internal: true,
+                message: `翻译解读成稿已进入待审核（草稿 ${receipt.draft_id}，围栏配对：${receipt.format_check?.pairs || 0} 对，未配对 ${receipt.format_check?.unpaired || 0}）`,
+              });
             });
+          } catch (e) {
+            if (e && e.code === 'INTERPRETATION_FORMAT_INVALID') {
+              return reply.code(422).send({
+                error: e.message, code: 'INTERPRETATION_FORMAT_INVALID',
+                diagnostics: e.diagnostics, formatCheck: e.formatCheck,
+              });
+            }
+            throw e;
           }
-          const t = topics.complete(req.params.id, {
-            markdown: b.markdown, title: b.title, summary: b.summary,
-            generation: b.generation, leaseToken: b.leaseToken,
-          });
-          const receipt = publishInterpretationReport(
-            {
-              store, config, onPendingReview: d.reportPendingNotifier,
-              fail: (status, code, message) => { const e = new UserError(message, status); e.code = code; throw e; },
-            },
-            {
-              content: b.markdown, title: b.title || t.result_title || t.title, summary: b.summary,
-              filename: `${(b.title || t.title || 'interpretation').replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80)}.md`,
-              origin: 'topic', actor: 'worker:interpretation', forceDraft: true, deferNotify: true,
-              topicMeta: {
-                topicId: t.id, topicPublicId: t.public_id, topicKind: 'interpretation',
-                interpretationSourceUrlNorm: t.source_url_norm,
-              },
-            },
-          );
-          topics.event(t.id, {
-            kind: 'info', internal: true,
-            message: `翻译解读成稿已进入待审核（草稿 ${receipt.draft_id}，围栏配对：${receipt.format_check?.pairs || 0} 对，未配对 ${receipt.format_check?.unpaired || 0}）`,
-          });
+          const t = completed;
           if (!t.validation && !topics.isValidationTopic(t.id, t.public_id) && topics.getMaintenanceGate().mode !== 'validation') {
             Promise.resolve().then(() => receipt.emitNotice?.()).catch(() => {});
             notify(t, mail.completedMail({ topic: t, detailUrl: detailUrl(t) }));

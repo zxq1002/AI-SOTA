@@ -7,6 +7,7 @@ import {
 } from '../src/lib/source-url.js';
 import { validateInterpretationOutput, getInterpretationFormatSpec } from '../src/services/report-publish.js';
 import { resolveInterpretationRunners } from '../src/services/discussion-models.js';
+import { createTopicStore } from '../src/services/topics.js';
 
 test('原文 URL 规范化：只放行公开 HTTPS，移除 fragment 与追踪参数并稳定排序', () => {
   assert.equal(normalizeSourceUrl('https://Example.com/a/?utm_source=x&b=2&a=1#frag'), 'https://example.com/a?a=1&b=2');
@@ -79,4 +80,56 @@ test('审批 Runner 白名单：四家来自生效配置或已认证盘点，未
   assert.equal(opencode.binding.modelId, 'opencode-go/glm-5.3');
   const noCli = resolveInterpretationRunners({ discussionModels, worker: { agents: { ...worker.agents, codex: '未安装' } } });
   assert.equal(noCli.find((x) => x.runnerType === 'codex').enabled, false);
+});
+
+test('去重查询在空库首次提交时不会因 JOIN 同名列报错，并拦截同源活跃任务', () => {
+  const db = openDb(':memory:');
+  const topics = createTopicStore(db, { audit: () => {}, discussionModels: null });
+  assert.equal(topics.findInterpretationDuplicate({ sourceUrlNorm: 'https://example.com/a', sourceItemKey: 'brief#1' }), null);
+  const created = topics.createInterpretation({
+    title: '解读', email: 'a@example.com', sourceUrl: 'https://example.com/a',
+    sourceUrlNorm: 'https://example.com/a', sourceItemKey: 'brief#1',
+    sourceSnapshot: { briefingSlug: 'brief', itemId: '1' },
+  });
+  assert.ok(created.topic.id);
+  // 未校验申请不跨邮箱锁死文章
+  assert.equal(topics.findInterpretationDuplicate({ sourceUrlNorm: 'https://example.com/a', sourceItemKey: 'brief#1' }), null);
+  db.run("UPDATE topics SET status = 'pending' WHERE id = :id", { id: created.topic.id });
+  const dup = topics.findInterpretationDuplicate({ sourceUrlNorm: 'https://example.com/a', sourceItemKey: 'brief#1' });
+  assert.equal(dup.kind, 'active_hidden');
+  db.close();
+});
+
+test('验证码错误计次在事务内持久化，用尽后锁定', () => {
+  const db = openDb(':memory:');
+  const topics = createTopicStore(db, { audit: () => {}, discussionModels: null });
+  const created = topics.create({ title: '议题', body: '说明', email: 'b@example.com', publicBaseUrl: 'https://reports.test' });
+  const pid = created.topic.public_id;
+  const wrong = created.verifyCode === '000000' ? '111111' : '000000';
+  for (let i = 0; i < 5; i++) {
+    assert.throws(() => topics.verifyByCode(pid, wrong), (e) => e.status === 400);
+  }
+  assert.equal(db.get('SELECT verify_attempts FROM topics WHERE public_id = :pid', { pid }).verify_attempts, 5);
+  assert.throws(() => topics.verifyByCode(pid, created.verifyCode), (e) => e.status === 429);
+  db.close();
+});
+
+test('生效 v2 的 OpenCode 绑定返回带命名空间的派发模型', () => {
+  const discussionModels = {
+    info: () => ({
+      active: {
+        protocol: 2, id: 'cfg',
+        bindings: { b1: { runnerType: 'opencode', modelId: 'glm-5.3', effort: 'high', upstreamProviderId: 'opencode-go' } },
+        council: { seats: [{ id: 'primary-chair', bindingRef: 'b1' }] },
+        host: { bindingRef: 'b1' }, finalReview: { bindingRef: 'b1' }, routes: [],
+      },
+      inventory: { providers: { opencode: { status: 'ok', stale: false, models: [{ id: 'opencode-go/glm-5.3' }] } } },
+    }),
+  };
+  const worker = { agents: { claude: '1', codex: '1', agy: '1', opencode: '1' } };
+  const oc = resolveInterpretationRunners({ discussionModels, worker }).find((x) => x.runnerType === 'opencode');
+  assert.equal(oc.enabled, true);
+  assert.equal(oc.binding.modelId, 'opencode-go/glm-5.3');
+  assert.equal(oc.binding.modelFamily, 'glm');
+  assert.equal(oc.binding.originVendor, 'zhipu');
 });

@@ -245,6 +245,13 @@ function routeForBinding(config, routeId) {
 
 function publicRoute(route) {
   if (!route) return null;
+  const models = route.models && typeof route.models === 'object'
+    ? Object.fromEntries(Object.entries(route.models).map(([key, value]) => [key, {
+      upstreamModel: value?.upstreamModel || key,
+      originVendor: value?.originVendor || route.originVendor || null,
+      modelFamily: value?.modelFamily || route.modelFamily || null,
+    }]))
+    : undefined;
   return {
     id: route.id,
     version: route.version,
@@ -253,7 +260,7 @@ function publicRoute(route) {
     originVendor: route.originVendor || null,
     modelFamily: route.modelFamily || null,
     originAssurance: route.originAssurance || null,
-    models: route.models ? Object.keys(route.models) : undefined,
+    models,
   };
 }
 
@@ -275,9 +282,11 @@ function buildRunnerBinding(runnerType, raw, config) {
   const modelFamily = raw?.modelFamily || inferred.family;
   const originAssurance = raw?.originAssurance || inferred.assurance || 'unknown';
   if (originAssurance !== 'approved-route') return { error: '模型来源未经批准路由核验' };
+  // OpenCode 派发必须携带上游命名空间（如 opencode-go/glm-5.3）；模型家族来自 inferOrigin，绝不用含 `/` 的模型名回填。
+  const dispatchModelId = runnerType === 'opencode' ? effectiveDispatchModel : modelId;
   return {
     runnerType,
-    modelId,
+    modelId: dispatchModelId,
     effort: fields.effort,
     upstreamProviderId,
     routeId: routeId || 'native',

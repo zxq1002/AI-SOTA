@@ -66,6 +66,7 @@ export const WORKER_STAGE_NAMES = new Map([
   ['r3', '第 3 轮复审'], ['rev3', '按第 3 轮意见修订'],
   ['r4', '第 4 轮复审（按需）'], ['rev4', '按第 4 轮意见修订（按需）'],
   ['final', '定稿与 Codex 终审'],
+  ['fetch', '抓取原文'], ['interpret', '单 Runner 翻译解读'], ['publish', '提交待审草稿'],
 ]);
 
 // 阶段与工具占据主要阅读空间，分别显示用时、活动时间和工具列表。

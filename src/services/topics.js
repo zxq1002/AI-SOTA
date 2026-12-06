@@ -255,12 +255,19 @@ export function createTopicStore(db, { audit, discussionModels }) {
     if (!sourceUrlNorm && !sourceItemKey) return null;
     const norm = String(sourceUrlNorm || '').slice(0, 2048);
     const key = String(sourceItemKey || '').slice(0, 2048);
-    const conds = [];
-    const params = {};
-    if (norm) { conds.push('source_url_norm = :norm'); params.norm = norm; }
-    if (key) { conds.push('source_item_key = :key'); params.key = key; }
-    const match = conds.length ? `(${conds.join(' OR ')})` : '';
+    // topics 与 reports 在 v28 后都有 source_url_norm 列。JOIN 查询必须限定议题侧别名，
+    // 否则 SQLite 在准备语句时抛 ambiguous column name，导致首次提交/复核整体 500。
+    const matchFor = (prefix = '') => {
+      const conds = [];
+      const params = {};
+      if (norm) { conds.push(`${prefix}source_url_norm = :norm`); params.norm = norm; }
+      if (key) { conds.push(`${prefix}source_item_key = :key`); params.key = key; }
+      return { sql: conds.length ? `(${conds.join(' OR ')})` : '', params };
+    };
+    const plain = matchFor('');
+    const aliased = matchFor('t.');
     const exclude = Number(excludeTopicId) || 0;
+    const mail = normEmail(email);
 
     // 1. 已发布 / 待上架解读报告
     if (norm) {
@@ -276,10 +283,10 @@ export function createTopicStore(db, { audit, discussionModels }) {
         return { kind: 'draft_report' };
       }
     }
-    if (match) {
+    if (aliased.sql) {
       const linked = db.get(`SELECT r.id, r.slug, r.title, r.status, r.visibility FROM topics t JOIN reports r ON r.id = t.report_id
-        WHERE t.kind = 'interpretation' AND t.id <> :exclude AND ${match} AND t.report_id IS NOT NULL
-        ORDER BY t.id DESC LIMIT 1`, { ...params, exclude });
+        WHERE t.kind = 'interpretation' AND t.id <> :exclude AND ${aliased.sql} AND t.report_id IS NOT NULL
+        ORDER BY t.id DESC LIMIT 1`, { ...aliased.params, exclude });
       if (linked) {
         if (linked.status === 'published') {
           return linked.visibility === 'private'
@@ -291,10 +298,10 @@ export function createTopicStore(db, { audit, discussionModels }) {
     }
 
     // 2. 进行中 / 待审批任务
-    if (match) {
+    if (plain.sql) {
       const active = db.get(`SELECT public_id, status, public_visible FROM topics
-        WHERE kind = 'interpretation' AND id <> :exclude AND ${match}
-          AND status IN ('pending', 'queued', 'discussing') ORDER BY id DESC LIMIT 1`, { ...params, exclude });
+        WHERE kind = 'interpretation' AND id <> :exclude AND ${plain.sql}
+          AND status IN ('pending', 'queued', 'discussing') ORDER BY id DESC LIMIT 1`, { ...plain.params, exclude });
       if (active) {
         if (active.status === 'pending' || active.public_visible === 0) return { kind: 'active_hidden' };
         return { kind: 'active', publicId: active.public_id, phase: active.status };
@@ -306,45 +313,45 @@ export function createTopicStore(db, { audit, discussionModels }) {
     for (const row of db.all("SELECT id, meta FROM drafts")) {
       let meta;
       try { meta = JSON.parse(row.meta); } catch { continue; }
-      const sameNorm = norm && meta.interpretationSourceUrlNorm === norm;
-      const sameTopic = exclude && Number(meta.topicId) === exclude && meta.topicPublicId === excludeTopicPublicId;
-      if (sameTopic && ownKey) continue;
-      if (sameNorm) return { kind: 'draft_pending' };
-      if (match && exclude && Number(meta.topicId) === exclude && meta.topicPublicId === excludeTopicPublicId) continue;
+      // 排除自身必须同时核对 topicId 与 topicPublicId：整数 ID 可能被复用，单一 ID 相等不能证明是同一任务。
+      const sameTopic = ownKey && Number(meta.topicId) === exclude && meta.topicPublicId === excludeTopicPublicId;
+      if (sameTopic) continue;
+      if (norm && meta.interpretationSourceUrlNorm === norm) return { kind: 'draft_pending' };
     }
-    if (match) {
+    if (aliased.sql) {
       const completed = db.get(`SELECT t.id, t.public_id FROM topics t JOIN drafts d
         ON CAST(json_extract(d.meta, '$.topicId') AS INTEGER) = t.id
         AND json_extract(d.meta, '$.topicPublicId') = t.public_id
-        WHERE t.kind = 'interpretation' AND t.id <> :exclude AND ${match} AND t.status = 'completed'
-        ORDER BY t.id DESC LIMIT 1`, { ...params, exclude });
+        WHERE t.kind = 'interpretation' AND t.id <> :exclude AND ${aliased.sql} AND t.status = 'completed'
+        ORDER BY t.id DESC LIMIT 1`, { ...aliased.params, exclude });
       if (completed) return { kind: 'draft_pending' };
     }
 
     // 4. 同邮箱未校验防重（不跨邮箱锁死文章）
-    if (email) {
+    if (mail) {
       const sameMail = db.get(`SELECT 1 AS x FROM topics WHERE kind = 'interpretation' AND status = 'unverified'
-        AND email = :email AND id <> :exclude AND ${match || '1=1'} LIMIT 1`, { ...params, email, exclude });
+        AND email = :email AND id <> :exclude AND ${plain.sql || '1=1'} LIMIT 1`, { ...plain.params, email: mail, exclude });
       if (sameMail) return { kind: 'unverified_same_email' };
     }
     return null;
   }
 
+  /** 校验窗口内的重复复核：命中时删除冗余 unverified 记录并返回业务错误，由调用方在事务提交后再抛出。
+   * 不在事务内直接抛出，否则 DELETE 会随 ROLLBACK 一起撤销，长期占用同邮箱待处理额度。 */
   function verifyInterpretationGuard(t) {
-    if (!t || t.kind !== 'interpretation') return;
+    if (!t || t.kind !== 'interpretation') return null;
     const dup = findInterpretationDuplicate({
-      sourceUrlNorm: t.source_url_norm, sourceItemKey: t.source_item_key, email: t.email,
+      sourceUrlNorm: t.source_url_norm, sourceItemKey: t.source_item_key,
       excludeTopicId: t.id, excludeTopicPublicId: t.public_id,
     });
-    if (dup) {
-      db.run('DELETE FROM topics WHERE id = :id AND status = :status', { id: t.id, status: t.status });
-      const message = dup.kind === 'published'
-        ? `该原文的翻译解读报告已上架：${dup.slug}`
-        : dup.kind === 'published_private'
-          ? '该原文的翻译解读报告已上架（私密访问），不能重复提交'
-          : '该原文的翻译解读已有人抢先提交或正在处理，请稍后再试';
-      throw new UserError(message, 409);
-    }
+    if (!dup) return null;
+    db.run('DELETE FROM topics WHERE id = :id AND status = :status', { id: t.id, status: t.status });
+    const message = dup.kind === 'published'
+      ? `该原文的翻译解读报告已上架：${dup.slug}`
+      : dup.kind === 'published_private'
+        ? '该原文的翻译解读报告已上架（私密访问），不能重复提交'
+        : '该原文的翻译解读已有人抢先提交或正在处理，请稍后再试';
+    return new UserError(message, 409);
   }
 
   const openReview = (reportId, exceptId = 0) => db.get(`SELECT * FROM topics WHERE kind = 'report_review'
@@ -409,31 +416,43 @@ export function createTopicStore(db, { audit, discussionModels }) {
   }
 
   function verifyByCode(publicId, code) {
-    return db.tx(() => {
+    let failure = null;
+    let verified = null;
+    db.tx(() => {
       const t = getByPublicId(publicId);
       if (!t) throw new UserError('议题不存在', 404);
       if (t.status !== 'unverified') throw new UserError('邮箱已校验，请凭访问码查看详情', 409);
       if (!t.verify_expires_at || t.verify_expires_at < now()) throw new UserError('验证码已过期，请重新发送验证邮件', 410);
       if (t.verify_attempts >= VERIFY_MAX_ATTEMPTS) throw new UserError('验证码错误次数过多，请重新发送验证邮件', 429);
       if (codeHash(t.public_id, code) !== t.verify_code_hash) {
+        // 计数必须在事务内提交：在事务内抛出会触发 ROLLBACK，使每条议题的五次试错限制整体失效。
         db.run('UPDATE topics SET verify_attempts = verify_attempts + 1 WHERE id = :id', { id: t.id });
         const left = VERIFY_MAX_ATTEMPTS - t.verify_attempts - 1;
-        throw new UserError(left > 0 ? `验证码不正确，还可以再试 ${left} 次` : '验证码错误次数过多，请重新发送验证邮件', 400);
+        failure = new UserError(left > 0 ? `验证码不正确，还可以再试 ${left} 次` : '验证码错误次数过多，请重新发送验证邮件', 400);
+        return;
       }
-      verifyInterpretationGuard(t);
-      return { topic: markVerified(t, '验证码') };
+      const dupError = verifyInterpretationGuard(t);
+      if (dupError) { failure = dupError; return; }
+      verified = { topic: markVerified(t, '验证码') };
     });
+    if (failure) throw failure;
+    return verified;
   }
 
   function verifyByToken(token) {
-    return db.tx(() => {
+    let failure = null;
+    let verified = null;
+    db.tx(() => {
       const h = sha256(String(token || '').slice(0, 100));
       const t = db.get('SELECT * FROM topics WHERE verify_token_hash = :h', { h });
-      if (!t) return null;
+      if (!t) return;
       if (!t.verify_expires_at || t.verify_expires_at < now()) throw new UserError('验证链接已过期，请回到提交页面重新发送验证邮件', 410);
-      verifyInterpretationGuard(t);
-      return markVerified(t, '验证链接');
+      const dupError = verifyInterpretationGuard(t);
+      if (dupError) { failure = dupError; return; }
+      verified = markVerified(t, '验证链接');
     });
+    if (failure) throw failure;
+    return verified;
   }
 
   /** 准备重发：只记录发送尝试时间，原凭据与成功发送额度保留至 SMTP 成功 */
@@ -855,7 +874,19 @@ export function createTopicStore(db, { audit, discussionModels }) {
     try { return JSON.parse(t?.runner_snapshot || 'null'); } catch { return null; }
   }
 
-  function claim({ interpretationProtocol = 0, readiness = null, councilBlocked = false } = {}) {
+  // 解读任务不写 Council 模型快照，封闭验收以冻结 Runner 快照摘要作为配置指纹。
+  function interpretationConfigDigest(t) {
+    const snap = interpretationRunnerSnapshotOf(t);
+    return snap ? sha256(JSON.stringify(snap)) : null;
+  }
+
+  function interpretationValidationAllowed(t, allowlist) {
+    const digest = interpretationConfigDigest(t);
+    if (!digest) return false;
+    return Array.isArray(allowlist) && allowlist.some((item) => matchValidationItem(item, t, digest));
+  }
+
+  function claim({ interpretationProtocol = 0, readiness = null, councilBlocked = false, councilReady = true } = {}) {
     return db.tx(() => {
       const gate = getMaintenanceGate();
       if (gate.mode === 'maintenance') return null;
@@ -888,13 +919,15 @@ export function createTopicStore(db, { audit, discussionModels }) {
         if (active) {
           if (active.kind === 'interpretation') {
             if (!newInterpreter || !runnerReady(active)) return null;
-            if (!gate.allowlist.some((item) => Number(item.topicId) === active.id && item.publicId === active.public_id)) return null;
+            if (!interpretationValidationAllowed(active, gate.allowlist)) return null;
             chosen = active;
             isFresh = false;
             chosenConfig = null;
             chosenDigest = null;
             isValidation = true;
           } else {
+            // 与普通模式一致：封闭验收不得绕过 Council 的协议/再验证/就绪门禁。
+            if (councilBlocked || !councilReady) return null;
             const saved = db.get('SELECT * FROM topic_model_configs WHERE topic_id = :id', { id: active.id });
             let cfg = saved ? JSON.parse(saved.snapshot) : null;
             if (!cfg) cfg = discussionModels?.snapshot(active);
@@ -916,12 +949,13 @@ export function createTopicStore(db, { audit, discussionModels }) {
           const queuedList = db.all("SELECT * FROM topics WHERE status = 'queued' ORDER BY queued_at, id");
           const activeCfg = discussionModels?.active();
           const activeDigest = computeConfigDigest(activeCfg);
+          let blockedCouncil = false;
 
           for (const q of queuedList) {
             if (q.kind === 'interpretation') {
-              // 解读任务不套用 Council 配置摘要；验收模式下只按议题身份放行
+              // 解读任务不套用 Council 配置摘要，按冻结 Runner 快照摘要与有效期放行
               if (!newInterpreter || !runnerReady(q)) continue;
-              if (gate.allowlist.some((item) => Number(item.topicId) === q.id && item.publicId === q.public_id)) {
+              if (interpretationValidationAllowed(q, gate.allowlist)) {
                 isResumed = Boolean(q.started_at || q.workdir);
                 chosenConfig = null;
                 chosenDigest = null;
@@ -932,6 +966,8 @@ export function createTopicStore(db, { audit, discussionModels }) {
               }
               continue;
             }
+            if (councilBlocked) { blockedCouncil = true; continue; }
+            if (!councilReady) continue;
             const saved = db.get('SELECT * FROM topic_model_configs WHERE topic_id = :id', { id: q.id });
             const candidateDigest = saved
               ? computeConfigDigest(JSON.parse(saved.snapshot))
@@ -949,7 +985,10 @@ export function createTopicStore(db, { audit, discussionModels }) {
               break;
             }
           }
-          if (!chosen) return null;
+          if (!chosen) {
+            if (blockedCouncil) throw new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
+            return null;
+          }
         }
       } else {
         const active = db.get("SELECT * FROM topics WHERE status = 'discussing' ORDER BY started_at LIMIT 1");
@@ -964,6 +1003,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
             isValidation = isValidationTopic(active.id, active.public_id);
           } else {
             if (councilBlocked) throw new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
+            if (!councilReady) return null;
             chosen = active;
             isFresh = false;
             chosenConfig = discussionModels?.snapshot(active);
@@ -989,6 +1029,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
               break;
             }
             if (councilBlocked) { blockedCouncil = true; continue; }
+            if (!councilReady) continue;
             isResumed = resumed;
             chosenConfig = discussionModels?.snapshot(next, { fresh: !resumed });
             chosenDigest = computeConfigDigest(chosenConfig);
@@ -1072,7 +1113,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
       const targetDigest = cfg ? computeConfigDigest(JSON.parse(cfg.snapshot)) : lease.config_digest;
       // 翻译解读不写 Council 模型快照，验收模式按议题身份白名单核对
       const isAllowed = t.kind === 'interpretation'
-        ? gate.allowlist?.some((item) => Number(item.topicId) === t.id && item.publicId === t.public_id)
+        ? interpretationValidationAllowed(t, gate.allowlist)
         : gate.allowlist?.some((item) => matchValidationItem(item, t, targetDigest));
       if (!isAllowed) {
         return { active: false, status: t.status, validationBlocked: true };
@@ -1092,7 +1133,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     return { active: true, status: t.status };
   }
 
-  function complete(id, { markdown, title, summary, generation, leaseToken } = {}) {
+  function complete(id, { markdown, title, summary, generation, leaseToken, beforeCommit } = {}) {
     const gate = getMaintenanceGate();
     if (gate.mode === 'maintenance') {
       throw new UserError('系统维护中，禁止提交讨论结果', 503);
@@ -1122,7 +1163,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
       const targetDigest = cfg ? computeConfigDigest(JSON.parse(cfg.snapshot)) : lease.config_digest;
       // 翻译解读不写 Council 模型快照，验收模式按议题身份白名单核对
       const isAllowed = t.kind === 'interpretation'
-        ? gate.allowlist?.some((item) => Number(item.topicId) === t.id && item.publicId === t.public_id)
+        ? interpretationValidationAllowed(t, gate.allowlist)
         : gate.allowlist?.some((item) => matchValidationItem(item, t, targetDigest));
       if (!isAllowed) {
         throw new UserError('系统处于封闭验收状态，非白名单议题禁止提交讨论结果', 503);
@@ -1132,6 +1173,9 @@ export function createTopicStore(db, { audit, discussionModels }) {
     if (lease.generation !== gate.maintenanceGeneration || Number(generation) !== gate.maintenanceGeneration) {
       throw new UserError('任务所属维护代际已过期', 409);
     }
+    if (t.status !== 'discussing') {
+      throw new UserError(`议题当前状态为“${TOPIC_STATUS[t.status]}”，不能提交讨论结果`, 409);
+    }
     const md = String(markdown || '');
     if (!md.trim()) throw new UserError('缺少讨论终稿');
     if (md.length > 2 * 1024 * 1024) throw new UserError('讨论终稿过大');
@@ -1139,6 +1183,9 @@ export function createTopicStore(db, { audit, discussionModels }) {
       const words = countReportBodyWords(md);
       if (words > t.report_body_max_words) throw new UserError(`报告正文 ${words} 字，超过上限 ${t.report_body_max_words} 字（附录不计），请压缩正文后重新定稿并终审`);
     }
+    // 调用方在维护门禁、租约与状态校验之后、写入终稿之前插入站点权威格式校验；
+    // 抛出异常时整个事务回滚，任务保持 discussing 与原租约有效。
+    if (typeof beforeCommit === 'function') beforeCommit(t);
     const isValidation = isValidationTopic(t.id, t.public_id) || (lease && lease.is_validation === 1) || gate.mode === 'validation';
     const res = transition(id, ['discussing'], 'completed', {
       finished_at: now(), result_md: md, result_title: String(title || '').slice(0, 200) || null, result_summary: String(summary || '').slice(0, 1000) || null,
@@ -1178,7 +1225,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
       const targetDigest = cfg ? computeConfigDigest(JSON.parse(cfg.snapshot)) : lease.config_digest;
       // 翻译解读不写 Council 模型快照，验收模式按议题身份白名单核对
       const isAllowed = t.kind === 'interpretation'
-        ? gate.allowlist?.some((item) => Number(item.topicId) === t.id && item.publicId === t.public_id)
+        ? interpretationValidationAllowed(t, gate.allowlist)
         : gate.allowlist?.some((item) => matchValidationItem(item, t, targetDigest));
       if (!isAllowed) {
         throw new UserError('系统处于封闭验收状态，非白名单议题禁止提交任务状态', 503);
