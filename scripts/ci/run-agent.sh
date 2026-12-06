@@ -104,9 +104,9 @@ run_codex() {
 run_agy() {
   local mode="plan"
   [ "$ROLE" = "builder" ] && mode="accept-edits"
-  local prompt_text
-  prompt_text="$(cat "$PROMPT")"
-  local cmd=("$BIN" -p "$prompt_text" --mode "$mode" --output-format text --sandbox)
+  # agy 的 -p/--print 接收单个参数；大提示词会触发 Linux 单参数上限（MAX_ARG_STRLEN）。
+  # 使用 stream-json stdin 传提示词，并解析 result.response 作为最终输出。
+  local cmd=("$BIN" --print= --input-format stream-json --output-format stream-json --mode "$mode" --sandbox)
   if [ "$ROLE" = "reviewer" ]; then
     # 无头 Reviewer 无法交互确认命令；仅授予提示词约定的只读命令，写操作仍由 plan + sandbox 阻断。
     cmd+=(--settings '{"permissions":{"allow":["command(git diff)","command(git status)","command(git log)","command(git show)","command(git rev-parse)","command(rg)"]}}')
@@ -114,7 +114,53 @@ run_agy() {
   if [ -n "${TRI_AGENT_AGY_MODEL:-}" ]; then cmd+=(--model "$TRI_AGENT_AGY_MODEL"); fi
   if [ -n "${TRI_AGENT_AGY_EFFORT:-}" ]; then cmd+=(--effort "$TRI_AGENT_AGY_EFFORT"); fi
   # 不启用 --dangerously-skip-permissions：Builder 依赖 accept-edits，Reviewer 依赖 sandbox + plan + 只读命令白名单。
-  ( cd "$WORKDIR" && "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
+  ( cd "$WORKDIR" && python3 - "$PROMPT" "$OUT" "$LOG" "${cmd[@]}" <<'PY'
+import json
+import subprocess
+import sys
+
+prompt_path, out_path, log_path, *cmd = sys.argv[1:]
+with open(prompt_path, encoding='utf-8') as fh:
+    prompt = fh.read()
+proc = subprocess.Popen(
+    cmd,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    encoding='utf-8',
+    errors='replace',
+)
+try:
+    proc.stdin.write(json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n')
+    proc.stdin.close()
+except BrokenPipeError:
+    pass
+response = None
+status = None
+error = ''
+with open(log_path, 'w', encoding='utf-8') as log:
+    for line in proc.stdout:
+        log.write(line)
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get('event') == 'result':
+            result = event.get('result') or {}
+            status = result.get('status')
+            response = result.get('response')
+            error = result.get('error') or ''
+code = proc.wait()
+if code == 0 and status == 'SUCCESS' and response is not None:
+    with open(out_path, 'w', encoding='utf-8') as fh:
+        fh.write(response)
+    sys.exit(0)
+if error:
+    print(error, file=sys.stderr)
+sys.exit(code if code else 1)
+PY
+  )
 }
 
 run_opencode() {
