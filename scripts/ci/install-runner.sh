@@ -9,6 +9,7 @@ runner_home=/home/$account
 settings=/etc/ai-sota-runner
 models_file="$settings/models.env"
 default_opencode_model=opencode-go/deepseek-v4.1-flash
+# 与 run-agent.sh 和 runner-model-catalog.py 的 Codex 档位格式保持一致。
 codex_effort_pattern='^[a-z][a-z0-9_-]{0,31}$'
 opencode_model_pattern='^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]*([#][A-Za-z0-9][A-Za-z0-9_.-]*)?$'
 libexec=/usr/local/libexec/ai-sota-runner
@@ -244,10 +245,8 @@ read_models() {
     IFS= read -r codex_line && [[ "$codex_line" = TRI_AGENT_CODEX_MODEL=* ]] &&
       IFS= read -r agy_line && [[ "$agy_line" = TRI_AGENT_AGY_MODEL=* ]] &&
       IFS= read -r opencode_line && [[ "$opencode_line" = TRI_AGENT_OPENCODE_MODEL=* ]] &&
-      { if IFS= read -r effort_line; then
+      { if IFS= read -r effort_line || [[ -n "$effort_line" ]]; then
           [[ "$effort_line" = TRI_AGENT_CODEX_EFFORT=* ]]
-        else
-          [[ -z "$effort_line" ]]
         fi; } &&
       ! IFS= read -r extra && [[ -z "$extra" ]]
   } < "$models_file" || die "模型配置格式错误：$models_file"
@@ -323,7 +322,7 @@ current = {
     'opencode': sys.argv[3],
 }
 default_opencode = sys.argv[4]
-codex_effort = sys.argv[5] or 'CLI 默认'
+codex_effort = sys.argv[5]
 titles = {
     'codex': 'Codex',
     'antigravity': 'Antigravity',
@@ -348,7 +347,7 @@ for key in ('codex', 'antigravity', 'opencode'):
     cur = current[key]
     cur_label = cur or 'CLI 默认'
     if key == 'codex':
-        cur_label += f'，思考等级：{codex_effort}'
+        cur_label += f'，思考等级：{codex_effort or "CLI 默认"}'
     if key == 'opencode' and cur == default_opencode:
         cur_label = f'{cur}（安装默认）'
     print(f'=== {titles[key]}（当前配置：{cur_label}）===')
@@ -362,11 +361,13 @@ for key in ('codex', 'antigravity', 'opencode'):
         name = item.get('name', '') or mid
         mark = current_mark(mid, cur, exact_ids, key == 'opencode')
         if key == 'codex':
-            if item['is_default']:
+            if item.get('is_default'):
                 mark += ' [目录默认模型]'
-            default = item['default_effort'] or '未提供'
-            efforts = '/'.join(item['supported_efforts']) or '未提供'
-            mark += f' [默认档位：{default}；支持：{efforts}]'
+            default = item.get('default_effort') or '未提供'
+            efforts = item.get('supported_efforts', [])
+            mark += f' [默认档位：{default}；支持：{"/".join(efforts) or "未提供"}]'
+            if mid == cur and codex_effort and efforts and codex_effort not in efforts:
+                mark += f' [目录未列出已配置档位：{codex_effort}]'
         if name != mid:
             print(f'  {idx}. {mid}  ({name}){mark}')
         else:
@@ -489,18 +490,23 @@ try:
 
     codex_models = providers.get('codex', {}).get('models', [])
     codex_choice = next((item for item in codex_models
-                        if item['id'] == selected['codex'] or (not selected['codex'] and item['is_default'])), {})
+                        if item['id'] == selected['codex'] or (not selected['codex'] and item.get('is_default'))), {})
     default = codex_choice.get('default_effort') or '未提供'
-    efforts = '/'.join(codex_choice.get('supported_efforts', [])) or '未提供'
-    print(f'\nCodex 目录默认档位：{default}，支持：{efforts}')
+    efforts = codex_choice.get('supported_efforts', [])
+    print(f'\nCodex 目录默认档位：{default}，支持：{"/".join(efforts) or "未提供"}')
     while True:
         effort = input(f'Codex 思考等级（当前：{codex_effort or "CLI 默认"}，回车保留，输入 default 恢复默认）：').strip()
-        if not effort:
-            break
-        if codex_effort_re.fullmatch(effort):
-            codex_effort = '' if effort == 'default' else effort
-            break
-        print('输入无效：请输入模型支持的档位或 default。')
+        effort = effort or codex_effort
+        if effort == 'default':
+            effort = ''
+        if effort and not codex_effort_re.fullmatch(effort):
+            print('输入无效：请输入模型支持的档位或 default。')
+            continue
+        if effort and selected['codex'] and efforts and effort not in efforts:
+            print(f'当前模型的目录未列出档位 {effort}，请从支持档位中选择或输入 default。')
+            continue
+        codex_effort = effort
+        break
 
     print('\n即将保存以下模型配置：')
     for key in ('codex', 'antigravity', 'opencode'):
@@ -857,7 +863,7 @@ case "$command_name" in
         catalog_rc=0
         catalog_json="$(fetch_model_catalog "${1:-all}")" || catalog_rc=$?
         [[ -n "$catalog_json" ]] || die "无法查询可用模型目录"
-        print_model_catalog "$catalog_json"
+        print_model_catalog "$catalog_json" || die "无法显示可用模型目录"
         (( catalog_rc == 0 )) || exit "$catalog_rc" ;;
       --interactive|-i)
         shift

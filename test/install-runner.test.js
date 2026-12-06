@@ -145,11 +145,13 @@ test('首次安装与后续调整保留 OpenCode variant，预检和 Runner 服�
   const expected = modelFile('codex-test', 'agy-test', goHigh, 'high');
   assert.equal(readFileSync(models, 'utf8'), expected);
   assert.equal(statSync(models).mode & 0o777, 0o600);
+  writeFileSync(models, expected.trimEnd());
   const unitLines = readFileSync(unit, 'utf8').split('\n');
   assert.ok(unitLines.includes(`EnvironmentFile=${models}`));
   assert.ok(unitLines.includes('Environment=TRI_AGENT_MANAGED_CLI=1'));
   assert.ok(unitLines.includes(`ExecStartPre=${join(root, 'control')} _check-cli`));
   assert.equal(ok(['models']), `Codex: codex-test（思考等级：high）\nAntigravity: agy-test\nOpenCode: ${goHigh}\n`);
+  writeFileSync(models, expected);
 
   assert.notEqual(run(['start'], { PREFLIGHT_FAIL: '1' }).status, 0);
   assert.equal(readFileSync(log, 'utf8'), `preflight\n${expected}`);
@@ -530,11 +532,12 @@ test('models --interactive 支持 PTY 选择、手工输入校验、取消不落
   const save = runInPty(
     '/bin/bash',
     [command, 'models', '--interactive'],
-    ['1', 'm', 'auto', 'm', 'x'.repeat(129), 'm', 'gemini-3.1-pro', '2', 'bad value', 'high', 'y'],
+    ['1', 'm', 'auto', 'm', 'x'.repeat(129), 'm', 'gemini-3.1-pro', '2', 'bad value', 'xhigh', 'high', 'y'],
     baseEnv,
   );
   assert.equal(save.status, 0, save.stdout);
   assert.match(save.stdout, /输入无效/);
+  assert.match(save.stdout, /当前模型的目录未列出档位 xhigh/);
   assert.match(save.stdout, /Codex 目录默认档位：medium，支持：medium\/high/);
   assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', 'opencode-go/glm-5.3', 'high'));
 

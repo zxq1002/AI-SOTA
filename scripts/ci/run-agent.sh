@@ -89,6 +89,12 @@ run_codex() {
   local cmd=("$BIN" exec --sandbox "$sandbox" --skip-git-repo-check --color never -C "$WORKDIR")
   if [ -n "${TRI_AGENT_CODEX_MODEL:-}" ]; then cmd+=(-m "$TRI_AGENT_CODEX_MODEL"); fi
   if [ -n "${TRI_AGENT_CODEX_EFFORT:-}" ]; then
+    # 与 install-runner.sh 的 Codex 档位格式保持一致。
+    local effort_pattern='^[a-z][a-z0-9_-]{0,31}$'
+    if [[ "$TRI_AGENT_CODEX_EFFORT" == default || ! "$TRI_AGENT_CODEX_EFFORT" =~ $effort_pattern ]]; then
+      printf 'error: Codex 思考等级配置无效\n' > "$LOG"
+      return 2
+    fi
     cmd+=(-c "model_reasoning_effort=\"${TRI_AGENT_CODEX_EFFORT}\"")
   fi
   cmd+=(-o "$OUT" -)
