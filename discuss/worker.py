@@ -1094,6 +1094,8 @@ _BALANCE_INVALID = object()
 
 def _sanitize_balance_leaf(key, value):
     """按字段名严格校验额度叶子值，拒绝任意字符串与上游回显凭据。"""
+    if value is None:
+        return None
     if key in _BALANCE_NUMERIC_KEYS:
         if isinstance(value, bool):
             return _BALANCE_INVALID
@@ -2523,6 +2525,8 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
         direct = {"ok": False, "reason": str(exc), "method": "direct"}
     if direct.get("ok"):
         return direct
+    if cancelled and cancelled():
+        raise Cancelled()
     if exa_key:
         try:
             fallback = _exa_fetch(source_url, exa_key)
@@ -2684,17 +2688,23 @@ def _failure_diagnostics(proc):
     stdout = getattr(proc, "stdout", "")
     if isinstance(stdout, str) and stdout.strip():
         try:
-            consider(json.loads(stdout))
+            parsed_stdout = json.loads(stdout)
         except ValueError:
+            parsed_stdout = None
+        if isinstance(parsed_stdout, list):
+            for item in parsed_stdout:
+                consider(item)
+        elif isinstance(parsed_stdout, dict):
+            consider(parsed_stdout)
+        else:
             for line in stdout.splitlines():
                 try:
                     consider(json.loads(line))
                 except ValueError:
                     continue
-        if not parts and not (isinstance(stderr, str) and stderr.strip()):
-            # 纯文本 stdout 只在没有结构化失败事件时作为诊断，避免正常 JSON 正文误判。
             if not stdout.lstrip().startswith(("{", "[")):
-                parts.append(stdout)
+                if looks_like_quota_error(stdout) or not parts:
+                    parts.append(stdout)
     return "\n".join(parts)
 
 
@@ -5988,6 +5998,14 @@ def _balance_fingerprint(kind, payload):
                     tokens.append(f"{float(value.strip().rstrip('%')):.1f}")
                 except ValueError:
                     pass
+        if not tokens:
+            wallet = root.get("total_balance")
+            if isinstance(wallet, bool):
+                wallet = None
+            if isinstance(wallet, (int, float)):
+                tokens.append(str(wallet))
+            elif isinstance(wallet, str) and re.fullmatch(r"\d+(?:\.\d+)?", wallet.strip()):
+                tokens.append(wallet.strip())
     return tokens[:16]
 
 
@@ -7033,27 +7051,34 @@ class Worker:
             return True, "冻结路由账户余额结构无效或缺失"
         if kind == "opencode":
             parsed = parse_opencode_balance(bal)
-            if isinstance(parsed, dict):
-                if (parsed.get("is_available") is False or parsed.get("limit_reached") is True
-                        or parsed.get("status") == "blocked"):
+            if not isinstance(parsed, dict):
+                return True, "OpenCode 冻结路由账户余额结构无法解析"
+            if parsed.get("type") == "wallet_balance":
+                if parsed.get("is_available") is False:
                     return True, "OpenCode 冻结路由账户余额不可用"
-            status = str(bal.get("status") or "").lower()
-            if status in OPENCODE_BLOCKING_STATUSES or bal.get("limit_reached") is True or bal.get("is_available") is False:
+                return False, ""
+            status = str(parsed.get("status") or "").lower()
+            if status in OPENCODE_BLOCKING_STATUSES or parsed.get("limit_reached") is True or parsed.get("is_available") is False:
                 return True, "OpenCode 冻结路由账户余额不可用"
+            if status not in ("ok", "warning"):
+                return True, "OpenCode 冻结路由账户余额状态未知"
         else:
             if bal.get("is_available") is False:
                 return True, "DeepSeek 冻结路由账户余额不可用"
             infos = bal.get("balance_infos")
-            if isinstance(infos, list) and infos:
-                total, parsed = 0.0, False
-                for info in infos:
-                    try:
-                        total += float(info.get("total_balance", "0") or 0)
-                        parsed = True
-                    except (TypeError, ValueError):
-                        continue
-                if parsed and total <= 0:
-                    return True, "DeepSeek 冻结路由账户余额耗尽"
+            if not isinstance(infos, list) or not infos:
+                return True, "DeepSeek 冻结路由账户余额结构缺失"
+            total, parsed = 0.0, False
+            for info in infos:
+                try:
+                    total += float(info.get("total_balance", "0") or 0)
+                    parsed = True
+                except (TypeError, ValueError):
+                    continue
+            if not parsed:
+                return True, "DeepSeek 冻结路由账户余额结构无效"
+            if parsed and total <= 0:
+                return True, "DeepSeek 冻结路由账户余额耗尽"
         return False, ""
 
     def run_interpretation_preflight(self, wd, runner):
@@ -7216,8 +7241,10 @@ class Worker:
                         other = "opencode" if expected == "deepseek" else "deepseek" if expected == "opencode" else ""
                         if expected and expected not in joined:
                             raise RuntimeError("兼容 Claude 定向预检的明细未覆盖冻结路由账户，拒绝放行")
-                        if tokens and not any(token.lower() in joined for token in tokens):
-                            raise RuntimeError("兼容 Claude 定向预检的明细未包含冻结账户的余额指纹，拒绝放行")
+                        if expected and not tokens:
+                            raise RuntimeError("兼容 Claude 定向预检缺少冻结账户的余额指纹，拒绝放行")
+                        if tokens and not all(token.lower() in joined for token in tokens):
+                            raise RuntimeError("兼容 Claude 定向预检的明细未包含冻结账户的全部余额指纹，拒绝放行")
                         if other and other in joined:
                             raise RuntimeError("兼容 Claude 定向预检合并了无关账户的余额明细，拒绝放行")
                 raw_quota = raw_obj.get("quota_level")
