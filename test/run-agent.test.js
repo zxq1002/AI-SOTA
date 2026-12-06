@@ -30,8 +30,12 @@ function run(fixture, extraEnv = {}, { agent = 'antigravity', role = 'reviewer' 
   });
 }
 
+function agyResult(response = 'ready') {
+  return JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response } });
+}
+
 test('run-agent.sh：antigravity 映射到 agy，并补入 ~/.local/bin', () => {
-  const fixture = setupAgent("printf '{\"ok\":true}\\n'");
+  const fixture = setupAgent(`cat >/dev/null\nprintf '%s\\n' '${agyResult('{"ok":true}')}'`);
   try {
     const result = run(fixture);
     assert.equal(result.status, 0, result.stderr);
@@ -42,10 +46,34 @@ test('run-agent.sh：antigravity 映射到 agy，并补入 ~/.local/bin', () => 
 });
 
 test('run-agent.sh：macOS Bash 3.2 UTF-8 成功日志不因全角括号触发 unbound variable', () => {
-  const fixture = setupAgent("printf '{\"ok\":true}\\n'");
+  const fixture = setupAgent(`cat >/dev/null\nprintf '%s\\n' '${agyResult('{"ok":true}')}'`);
   try {
     const result = run(fixture, { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' });
     assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test('run-agent.sh：Antigravity 提示词经 stream-json stdin 传入，不受单参数长度上限', () => {
+  const fixture = setupAgent(`printf '%s\\n' "$@" > "$PWD/captured-args.txt"\ncat > "$PWD/captured-stdin.txt"\nprintf '%s\\n' '${agyResult('ok')}'`);
+  try {
+    const big = '翻译解读'.repeat(50000);
+    writeFileSync(fixture.prompt, big);
+    const result = run(fixture);
+    assert.equal(result.status, 0, result.stderr);
+    const args = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8');
+    assert.ok(Buffer.byteLength(args) < 8192, '提示词不应出现在命令行参数');
+    assert.ok(!args.includes(big.slice(0, 100)));
+    const argLines = args.split('\n');
+    assert.ok(argLines.includes('--print='));
+    const inputIndex = argLines.indexOf('--input-format');
+    assert.ok(inputIndex >= 0);
+    assert.equal(argLines[inputIndex + 1], 'stream-json');
+    const stdin = readFileSync(join(fixture.work, 'captured-stdin.txt'), 'utf8');
+    assert.match(stdin, /"event": "user"/);
+    assert.ok(stdin.includes(big));
+    assert.equal(readFileSync(fixture.out, 'utf8'), 'ok');
   } finally {
     rmSync(fixture.dir, { recursive: true, force: true });
   }
@@ -57,6 +85,9 @@ printf '%s\\n' "$@" > "$PWD/captured-args.txt"
 if [ "\${0##*/}" = codex ]; then
   while [ "$1" != -o ]; do shift; done
   printf 'ready\\n' > "$2"
+elif [ "\${0##*/}" = agy ]; then
+  cat >/dev/null
+  printf '%s\\n' '${agyResult()}'
 else
   printf 'ready\\n'
 fi`;
@@ -86,6 +117,17 @@ fi`;
       const args = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8').split('\n');
       assert.ok(args.includes(option), `${agent}/${role} 未收到模型参数`);
       assert.equal(args[args.indexOf(option) + 1], model, `${agent}/${role}`);
+      if (agent === 'codex') {
+        assert.ok(!args.includes('-c'));
+        const configured = run(fixture, { ...env, TRI_AGENT_CODEX_EFFORT: 'high' }, { agent, role });
+        assert.equal(configured.status, 0, configured.stderr);
+        const configuredArgs = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8').split('\n');
+        assert.ok(configuredArgs.includes('-c'));
+        assert.equal(configuredArgs[configuredArgs.indexOf('-c') + 1], 'model_reasoning_effort="high"');
+        const invalid = run(fixture, { ...env, TRI_AGENT_CODEX_EFFORT: 'high"' }, { agent, role });
+        assert.equal(invalid.status, 2, invalid.stderr);
+        assert.match(invalid.stderr, /Codex 思考等级配置无效/);
+      }
     }
     rmSync(installedBin);
     const missing = run(fixture, env, { agent });
@@ -207,7 +249,7 @@ test('run-agent.sh：opencode reviewer 禁止编辑与外部目录且仅保留�
 });
 
 test('run-agent.sh：antigravity reviewer 注入只读命令白名单，builder 不注入', () => {
-  const body = 'printf "%s\\n" "$@" > "${PWD}/captured-args.txt"\nprintf "ready\\n"';
+  const body = `printf '%s\\n' "$@" > "$PWD/captured-args.txt"\ncat >/dev/null\nprintf '%s\\n' '${agyResult()}'`;
   for (const role of ['reviewer', 'builder']) {
     const fixture = setupAgent(body);
     try {

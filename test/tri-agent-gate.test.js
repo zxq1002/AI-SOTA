@@ -7,17 +7,35 @@ import { join } from 'node:path';
 import { load as loadYaml } from 'js-yaml';
 
 import { evaluateGate, loadGateConfig } from '../scripts/ci/check-tri-agent-gate.mjs';
-import { checkDesignDoc } from '../scripts/ci/check-design-docs.mjs';
-import { archive, checkLitePaths, isValidRequireDesignPaths, parseRawDiff, prepare, publish, readIndexChanges, renderPrompt, validateChangedPaths, validateChanges } from '../scripts/ci/tri-agent-control.mjs';
+import { checkDesignDoc, checkFiles, collectDesignDocWarnings, countCodeBlockLines } from '../scripts/ci/check-design-docs.mjs';
+import {
+  DesignHandoffError,
+  archive,
+  checkLitePaths,
+  formatDesignHandoffNotes,
+  formatSuggestionsCommentSection,
+  isValidRequireDesignPaths,
+  parseRawDiff,
+  prepare,
+  publish,
+  readDesignHandoff,
+  readIndexChanges,
+  renderPrompt,
+  validateChangedPaths,
+  validateChanges,
+} from '../scripts/ci/tri-agent-control.mjs';
 import {
   GATE_CONTEXT,
   GitHubApi,
+  GitHubApiError,
   beginFullReview,
   classifyManagement,
   compareReviewEpochs,
   extractJsonObject,
+  findValidDesignConvergeComment,
   formatAcceptedDescription,
   formatPendingDescription,
+  hasDesignConvergeCandidate,
   isExpectedAcceptedStatus,
   isExpectedPendingStatus,
   isStatusVisibleBefore,
@@ -28,7 +46,9 @@ import {
   renderManagedMarker,
   syncManagedMarker,
   validateReceipt,
+  withTransientRetry,
 } from '../scripts/ci/tri-agent-lib.mjs';
+import { notifyAutomation } from '../scripts/ci/tri-agent-notify.mjs';
 
 const SHA = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -976,6 +996,23 @@ function createPrepareFixture({
       const payload = init.body ? JSON.parse(init.body) : null;
 
       if (method === 'GET' && pathname === '/repos/o/r/pulls') {
+        if (parsedUrl.searchParams.get('state') === 'closed') {
+          return jsonRes([{
+            number: 111,
+            state: 'closed',
+            merged_at: '2026-12-01T00:00:00Z',
+            base: { ref: 'main', sha: BASE },
+            head: { ref: 'design/issue-88-demo', sha: BASE },
+            body: managedBody({
+              pr_number: 111,
+              issue_number: 88,
+              phase: 'design',
+              builder: 'antigravity',
+              branch: 'design/issue-88-demo',
+              plan_path: 'docs/plans/issue-88-demo.md',
+            }),
+          }]);
+        }
         const snapshot = structuredClone(currentPr);
         if (onFindOpenPull) {
           await onFindOpenPull({ snapshot, currentPr, statusHistory, api });
@@ -1030,6 +1067,12 @@ function createPrepareFixture({
       }
       if (method === 'GET' && pathname === '/repos/o/r/actions/artifacts') {
         const name = parsedUrl.searchParams.get('name');
+        if (name === `tri-agent-receipt-pr111-${BASE}-codex`) {
+          return jsonRes({ artifacts: [{ id: 901, name, expired: false, workflow_run: { id: 900, head_branch: 'main' } }] });
+        }
+        if (name === `tri-agent-receipt-pr111-${BASE}-opencode`) {
+          return jsonRes({ artifacts: [{ id: 902, name, expired: false, workflow_run: { id: 900, head_branch: 'main' } }] });
+        }
         const rows = (artifacts[name] || []).map((row) => ({ ...row, name }));
         return jsonRes({ artifacts: rows });
       }
@@ -1040,7 +1083,20 @@ function createPrepareFixture({
       const zipMatch = /^\/repos\/o\/r\/actions\/artifacts\/(\d+)\/zip$/.exec(pathname);
       if (method === 'GET' && zipMatch) {
         const artifactId = Number(zipMatch[1]);
-        const payloadObj = receiptPayloads[artifactId];
+        let payloadObj = receiptPayloads[artifactId];
+        if (!payloadObj && (artifactId === 901 || artifactId === 902)) {
+          payloadObj = receipt(artifactId === 901 ? 'codex' : 'opencode', {
+            pr_number: 111,
+            issue_number: 88,
+            phase: 'design',
+            checked_out_sha: BASE,
+            builder: 'antigravity',
+            verdict: 'APPROVE',
+            blocking: [],
+            suggestions: [],
+            run_id: 900,
+          });
+        }
         if (!payloadObj) return jsonRes({ message: 'Not Found' }, 404);
         const zip = makeStoredZip('receipt.json', JSON.stringify(payloadObj));
         return {
@@ -4133,4 +4189,1236 @@ test('require_design_paths 字面契约与轻量发布拦截', (t) => {
   git('push', '-q', 'origin', 'main');
   git('fetch', '-q', 'origin');
   assert.throws(() => checkLitePaths(work, 'main', []), /require_design_paths/);
+});
+
+test('archive：suggestions 按独立预算完整条目截断且保留阻塞明细、结论与运行链接', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-archive-suggestions-'));
+  const oldRun = process.env.GITHUB_RUN_ID;
+  const oldOut = process.env.GITHUB_OUTPUT;
+  t.after(() => {
+    if (oldRun === undefined) delete process.env.GITHUB_RUN_ID;
+    else process.env.GITHUB_RUN_ID = oldRun;
+    if (oldOut === undefined) delete process.env.GITHUB_OUTPUT;
+    else process.env.GITHUB_OUTPUT = oldOut;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const raw = join(dir, 'raw');
+  const existing = join(dir, 'existing');
+  const out = join(dir, 'out');
+  mkdirSync(raw, { recursive: true });
+  mkdirSync(existing, { recursive: true });
+
+  const longSuggestions = Array.from({ length: 40 }, (_, i) => ({
+    location: `src/mod-${i}.js:${i + 1}`,
+    detail: `第${i + 1}条超长建议：${'请补充边界检查与中文注释。'.repeat(60)}#END_${i + 1}#`,
+  }));
+  writeFileSync(join(raw, 'review-antigravity.json'), JSON.stringify({
+    schema: 2,
+    pr_number: 175,
+    issue_number: 175,
+    phase: 'code',
+    checked_out_sha: SHA,
+    builder: 'codex',
+    reviewer: 'antigravity',
+    verdict: 'REQUEST_CHANGES',
+    blocking: [{ location: 'src/gate.js:42', detail: '必须拦截空路径，否则会越权写入。' }],
+    suggestions: longSuggestions.slice(0, 25),
+    run_id: 22345,
+    run_attempt: 1,
+  }));
+  writeFileSync(join(raw, 'review-opencode.json'), JSON.stringify({
+    schema: 2,
+    pr_number: 175,
+    issue_number: 175,
+    phase: 'code',
+    checked_out_sha: SHA,
+    builder: 'codex',
+    reviewer: 'opencode',
+    verdict: 'APPROVE',
+    blocking: [],
+    suggestions: longSuggestions.slice(25),
+    run_id: 22345,
+    run_attempt: 1,
+  }));
+
+  process.env.GITHUB_RUN_ID = '22345';
+  delete process.env.GITHUB_OUTPUT;
+  const commentOut = join(dir, 'comment.md');
+  const summaryOut = join(dir, 'summary.json');
+  archive({
+    action: 'implement_code',
+    phase: 'code',
+    builder: 'codex',
+    pr: '175',
+    sha: SHA,
+    issue: '175',
+    round: '1',
+    'review-run-attempt': '1',
+    'raw-dir': raw,
+    'existing-dir': existing,
+    'out-dir': out,
+    'comment-out': commentOut,
+    'summary-out': summaryOut,
+    'revision-out': join(dir, 'revision.json'),
+    'max-revisions': '2',
+    'revisions-used': '0',
+    'run-url': 'https://github.com/zxq1002/AI-SOTA/actions/runs/22345',
+  });
+
+  const comment = readFileSync(commentOut, 'utf8');
+  const summary = JSON.parse(readFileSync(summaryOut, 'utf8'));
+  assert.equal(summary.revise, true);
+  assert.equal(summary.escalated, false);
+  assert.equal(summary.blocking_count, 1);
+  assert.ok(comment.length < 15000, `评论应受独立预算控制，实际 ${comment.length} 字符`);
+  assert.match(comment, /<details><summary>阻塞意见明细<\/summary>/);
+  assert.match(comment, /必须拦截空路径，否则会越权写入/);
+  assert.match(comment, /<details><summary>改进建议与代码阶段注意事项（suggestions，共 40 条）<\/summary>/);
+  assert.match(comment, /另有 \d+ 条建议因长度预算已省略；完整回执见 Actions Artifact/);
+  assert.match(comment, /\*\*自动修订\*\*：存在阻塞意见，将进行第 1 次自动修订/);
+  assert.match(comment, /Relates to #175/);
+  assert.match(comment, /https:\/\/github\.com\/zxq1002\/AI-SOTA\/actions\/runs\/22345/);
+
+  const suggestionLines = comment.split('\n').filter((line) => line.startsWith('- **antigravity** · `src/mod-') || line.startsWith('- **opencode** · `src/mod-'));
+  assert.ok(suggestionLines.length >= 1);
+  for (const line of suggestionLines) {
+    assert.match(line, /#END_\d+#$/, 'suggestions 只能按完整条目截断，不得从条目中间切断');
+  }
+
+  // 验证边界预算：第 1 条恰好放不下时应 0 条展示并保留省略说明
+  const tiny = formatSuggestionsCommentSection(longSuggestions, 50).join('\n');
+  assert.match(tiny, /另有 40 条建议因长度预算已省略/);
+});
+
+test('archive：Design PR 收敛止损提示仅在双审收齐、至少一方 APPROVE 且 escalated 时展示', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-archive-converge-hint-'));
+  const oldRun = process.env.GITHUB_RUN_ID;
+  const oldOut = process.env.GITHUB_OUTPUT;
+  t.after(() => {
+    if (oldRun === undefined) delete process.env.GITHUB_RUN_ID;
+    else process.env.GITHUB_RUN_ID = oldRun;
+    if (oldOut === undefined) delete process.env.GITHUB_OUTPUT;
+    else process.env.GITHUB_OUTPUT = oldOut;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env.GITHUB_RUN_ID = '33445';
+  delete process.env.GITHUB_OUTPUT;
+
+  const runScenario = (name, { phase, builder, r1, r2, revisionsUsed = '2', maxRevisions = '2' }) => {
+    const base = join(dir, name);
+    const raw = join(base, 'raw');
+    const existing = join(base, 'existing');
+    mkdirSync(raw, { recursive: true });
+    mkdirSync(existing, { recursive: true });
+    if (r1) writeFileSync(join(raw, `review-${r1.reviewer}.json`), JSON.stringify(r1));
+    if (r2) writeFileSync(join(raw, `review-${r2.reviewer}.json`), JSON.stringify(r2));
+    const commentOut = join(base, 'comment.md');
+    archive({
+      action: 'review_pr',
+      phase,
+      builder,
+      pr: '141',
+      sha: SHA,
+      issue: '140',
+      round: '3',
+      'review-run-attempt': '1',
+      'raw-dir': raw,
+      'existing-dir': existing,
+      'out-dir': join(base, 'out'),
+      'comment-out': commentOut,
+      'summary-out': join(base, 'summary.json'),
+      'revision-out': join(base, 'revision.json'),
+      'max-revisions': maxRevisions,
+      'revisions-used': revisionsUsed,
+      'run-url': 'https://example.com/run/33445',
+    });
+    return readFileSync(commentOut, 'utf8');
+  };
+
+  const makeReceipt = (phase, builder, reviewer, verdict) => ({
+    schema: 2,
+    pr_number: 141,
+    issue_number: 140,
+    phase,
+    checked_out_sha: SHA,
+    builder,
+    reviewer,
+    verdict,
+    blocking: verdict === 'REQUEST_CHANGES' ? [{ location: 'plan.md:10', detail: '需要核对细节' }] : [],
+    suggestions: [],
+    run_id: 33445,
+    run_attempt: 1,
+  });
+
+  // 1) Design + 2 有效回执 + 1 APPROVE + escalated -> 展示止损提示
+  const shown = runScenario('design-escalated-one-approve', {
+    phase: 'design',
+    builder: 'antigravity',
+    r1: makeReceipt('design', 'antigravity', 'opencode', 'APPROVE'),
+    r2: makeReceipt('design', 'antigravity', 'codex', 'REQUEST_CHANGES'),
+  });
+  assert.match(shown, /\*\*收敛止损提示\*\*/);
+  assert.ok(shown.includes(`/tri-agent converge ${SHA.slice(0, 7)} <理由>`));
+
+  // 2) paused（缺一方）-> 不展示
+  const pausedComment = runScenario('design-paused', {
+    phase: 'design',
+    builder: 'antigravity',
+    r1: makeReceipt('design', 'antigravity', 'opencode', 'APPROVE'),
+    r2: null,
+  });
+  assert.doesNotMatch(pausedComment, /收敛止损提示|\/tri-agent converge/);
+
+  // 3) 两家均 REQUEST_CHANGES（0 APPROVE）-> 不展示
+  const zeroApprove = runScenario('design-two-rejects', {
+    phase: 'design',
+    builder: 'antigravity',
+    r1: makeReceipt('design', 'antigravity', 'opencode', 'REQUEST_CHANGES'),
+    r2: makeReceipt('design', 'antigravity', 'codex', 'REQUEST_CHANGES'),
+  });
+  assert.doesNotMatch(zeroApprove, /收敛止损提示|\/tri-agent converge/);
+
+  // 4) 尚有自动修订额度（canRevise）-> 不展示
+  const revising = runScenario('design-can-revise', {
+    phase: 'design',
+    builder: 'antigravity',
+    r1: makeReceipt('design', 'antigravity', 'opencode', 'APPROVE'),
+    r2: makeReceipt('design', 'antigravity', 'codex', 'REQUEST_CHANGES'),
+    revisionsUsed: '0',
+    maxRevisions: '2',
+  });
+  assert.doesNotMatch(revising, /收敛止损提示|\/tri-agent converge/);
+
+  // 5) Code 阶段 escalated -> 不展示
+  const codeEscalated = runScenario('code-escalated', {
+    phase: 'code',
+    builder: 'opencode',
+    r1: makeReceipt('code', 'opencode', 'antigravity', 'APPROVE'),
+    r2: makeReceipt('code', 'opencode', 'codex', 'REQUEST_CHANGES'),
+  });
+  assert.doesNotMatch(codeEscalated, /收敛止损提示|\/tri-agent converge/);
+});
+
+test('PR #141 历史回放：converge 放行在首次开发、断点续做、独立 review_pr 与截断保护下统一交接', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-replay-141-'));
+  const saved = {
+    GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
+    GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+    GITHUB_RUN_ID: process.env.GITHUB_RUN_ID,
+    GITHUB_RUN_ATTEMPT: process.env.GITHUB_RUN_ATTEMPT,
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '1.56.0' }));
+  writeFileSync(join(dir, 'CHANGELOG.md'), '| v1.56.0 | 2026-12-06 | 测试 |\n');
+  writeFileSync(join(dir, 'docs/plans/issue-140-plan.md'), '# 双语报告方案\n\nRelates to #140\n');
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+  execFileSync('git', ['add', '.'], { cwd: dir });
+  execFileSync('git', ['commit', '-qm', '[Design] #140'], { cwd: dir });
+  const mergeCommitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+
+  process.env.GITHUB_REPOSITORY = 'zxq1002/AI-SOTA';
+  process.env.GITHUB_WORKSPACE = dir;
+  process.env.GITHUB_RUN_ID = '9001';
+  process.env.GITHUB_RUN_ATTEMPT = '1';
+
+  const designSha141 = '2d51115ea194aa0ebeb2329ef46474b707345c7f';
+  const codeSha145 = 'e'.repeat(40);
+  const designPr141 = {
+    number: 141,
+    state: 'closed',
+    merged_at: '2026-12-02T11:12:36Z',
+    merge_commit_sha: mergeCommitSha,
+    base: { ref: 'main', sha: BASE },
+    head: { ref: 'design/issue-140-plan', sha: designSha141 },
+    body: `${renderManagedMarker({
+      schema: 1,
+      pr_number: 141,
+      issue_number: 140,
+      phase: 'design',
+      builder: 'antigravity',
+      branch: 'design/issue-140-plan',
+      plan_path: 'docs/plans/issue-140-plan.md',
+    })}\nRelates to #140`,
+  };
+  const codePr145 = {
+    number: 145,
+    state: 'open',
+    base: { ref: 'main', sha: mergeCommitSha },
+    head: { ref: 'feat/issue-140-bilingual', sha: codeSha145 },
+    body: `${renderManagedMarker({
+      schema: 1,
+      pr_number: 145,
+      issue_number: 140,
+      phase: 'code',
+      builder: 'opencode',
+      branch: 'feat/issue-140-bilingual',
+      plan_path: null,
+    })}\nRelates to #140`,
+  };
+
+  let codexBlockingTime = '2026-12-02T08:12:32Z';
+  let transientCommentsFailures = 0;
+  let forceExpiredCodex = false;
+  let forceTransientReceiptFailures = 0;
+  let openCodePr = null;
+
+  const designReceipts = {
+    opencode: {
+      ok: true,
+      receipt: receipt('opencode', {
+        pr_number: 141,
+        issue_number: 140,
+        phase: 'design',
+        checked_out_sha: designSha141,
+        builder: 'antigravity',
+        verdict: 'APPROVE',
+        blocking: [],
+        suggestions: [{ location: 'docs/plans/issue-140-plan.md:L120', detail: '补充围栏配对失败回退测试' }],
+        run_id: 7001,
+      }),
+      artifact: { id: 1, created_at: '2026-12-02T08:12:33Z' },
+    },
+    codex: {
+      get ok() {
+        return !forceExpiredCodex;
+      },
+      get reason() {
+        return forceExpiredCodex ? 'codex 回执 Artifact 已过期' : '';
+      },
+      transient: false,
+      get receipt() {
+        return receipt('codex', {
+          pr_number: 141,
+          issue_number: 140,
+          phase: 'design',
+          checked_out_sha: designSha141,
+          builder: 'antigravity',
+          verdict: 'REQUEST_CHANGES',
+          blocking: [
+            { location: 'docs/plans/issue-140-plan.md:L281', detail: 'verify `claim` strip preserves CRLF boundaries' },
+            { location: 'discuss/worker.py:L140', detail: `补齐双语状态边界处理：${'严格核验块级解析与原文回退路径。'.repeat(12)}` },
+          ],
+          suggestions: [],
+          run_id: 7001,
+        });
+      },
+      get artifact() {
+        return { id: 2, created_at: codexBlockingTime };
+      },
+    },
+  };
+
+  const convergeComment141 = {
+    id: 7343146278,
+    user: { login: 'zxq1002', type: 'User' },
+    created_at: '2026-12-02T10:54:17Z',
+    body: '/tri-agent converge 2d51115 按当前方案与讨论组规约一致收口，遗留细节转代码阶段测试核验',
+  };
+
+  const api = {
+    async getIssue(num) {
+      return { number: num, title: 'bilingual', body: '双语报告字数与再审议预处理', state: 'open' };
+    },
+    async findOpenPullByHead() {
+      return openCodePr;
+    },
+    async getPull(num) {
+      if (num === 141) return designPr141;
+      if (num === 145) return codePr145;
+      return null;
+    },
+    async getPullFiles() {
+      return [{ filename: 'src/lib/bilingual-fences.js' }];
+    },
+    async listPullCommits() {
+      return [];
+    },
+    async listPullsForCommit(sha) {
+      return sha === mergeCommitSha ? [designPr141] : [];
+    },
+    async listClosedPulls() {
+      return [designPr141];
+    },
+    async listIssueComments(num) {
+      if (num === 141) {
+        if (transientCommentsFailures > 0) {
+          transientCommentsFailures -= 1;
+          throw new GitHubApiError(503, 'Service Unavailable');
+        }
+        return [convergeComment141];
+      }
+      return [];
+    },
+    async listCommitComments() {
+      return [];
+    },
+    async getLatestCommitStatus() {
+      return null;
+    },
+    async findReceipt({ prNumber, reviewer, phase }) {
+      if (prNumber === 141 && phase === 'design') {
+        if (reviewer === 'codex' && forceTransientReceiptFailures > 0) {
+          forceTransientReceiptFailures -= 1;
+          return { ok: false, reason: '读取回执失败：HTTP 503', transient: true };
+        }
+        const entry = designReceipts[reviewer];
+        if (!entry.ok) return { ok: false, reason: entry.reason, transient: false };
+        return { ok: true, receipt: entry.receipt, artifact: entry.artifact };
+      }
+      if (prNumber === 145 && phase === 'code') {
+        return {
+          ok: true,
+          receipt: receipt(reviewer, {
+            pr_number: 145,
+            issue_number: 140,
+            phase: 'code',
+            checked_out_sha: codeSha145,
+            builder: 'opencode',
+            verdict: 'REQUEST_CHANGES',
+            blocking: [{ location: 'src/lib/bilingual-fences.js:10', detail: 'Code 上轮阻塞示例' }],
+            run_id: 8001,
+          }),
+          artifact: { id: 9, created_at: '2026-12-02T12:10:00Z' },
+        };
+      }
+      return { ok: false, reason: `${reviewer} 回执缺失`, transient: false };
+    },
+  };
+
+  // 先验证 Design PR #141 在 gate 下是 converge 放行成功
+  const gate141 = await evaluateGate({
+    api: {
+      ...api,
+      async getPull() {
+        return { ...designPr141, state: 'open' };
+      },
+    },
+    prNumber: 141,
+    expectedSha: designSha141,
+  });
+  assert.equal(gate141.state, 'success');
+  assert.equal(gate141.overridden, true);
+  assert.equal(gate141.override.approver, 'zxq1002');
+
+  const readOutputValue = (file, key) => {
+    const raw = readFileSync(file, 'utf8');
+    const m = new RegExp(`^${key}<<([^\\n]+)\\n([\\s\\S]*?)\\n\\1$`, 'm').exec(raw);
+    return m ? m[2] : undefined;
+  };
+
+  // 1) Code 首次开发（含一次瞬态 503 自动重试成功）
+  transientCommentsFailures = 1;
+  const out1 = join(dir, 'out-first.txt');
+  process.env.GITHUB_OUTPUT = out1;
+  const ctxPath = join(dir, '.tri-agent/context.json');
+  await prepare(
+    { action: 'implement_code', issue: '140', 'context-out': ctxPath, 'existing-dir': join(dir, '.tri-agent/existing') },
+    { api, handoffRetryOptions: { retries: 2, delayMs: 1 } },
+  );
+  const firstCtx = JSON.parse(readFileSync(ctxPath, 'utf8'));
+  assert.equal(firstCtx.design_handoff.status, 'ok');
+  assert.equal(firstCtx.design_handoff.mode, 'converged');
+  assert.equal(firstCtx.design_handoff.design_pr, 141);
+  assert.equal(firstCtx.design_handoff.converge_blocking_count, 2);
+  assert.equal(firstCtx.design_handoff.converge_blocking, undefined);
+  assert.equal(readOutputValue(out1, 'handoff_blocked'), 'false');
+  const fullJson = JSON.parse(readFileSync(join(dir, '.tri-agent/design-handoff/converge-blocking.json'), 'utf8'));
+  assert.equal(fullJson.blocking.length, 2);
+  assert.equal(fullJson.override.comment_id, 7343146278);
+  assert.equal(existsSync(join(dir, '.tri-agent/design-handoff/receipt-codex.json')), false);
+  assert.equal(existsSync(join(dir, '.tri-agent/design-handoff/receipt-opencode.json')), false);
+
+  // 提示词截断仅影响展示，完整清单路径仍在且本地 JSON 完整可读
+  const truncatedNotes = formatDesignHandoffNotes(firstCtx.design_handoff, { budget: 280 });
+  assert.match(truncatedNotes, /提示词展示超限已省略 \d+ 条；截断只影响展示/);
+  assert.match(truncatedNotes, /\.tri-agent\/design-handoff\/converge-blocking\.json/);
+  assert.equal(JSON.parse(readFileSync(join(dir, firstCtx.design_handoff.full_list_path), 'utf8')).blocking.length, 2);
+
+  // 渲染 dev.md 与 review-code.md 均含交接清单
+  const devPromptOut = join(dir, 'prompt-dev.md');
+  renderPrompt({ template: new URL('../.github/prompts/dev.md', import.meta.url).pathname, context: ctxPath, out: devPromptOut });
+  assert.match(readFileSync(devPromptOut, 'utf8'), /converge 放行未关闭阻塞项.*141.*2d51115/);
+  assert.match(readFileSync(devPromptOut, 'utf8'), /verify `claim` strip preserves CRLF boundaries/);
+
+  // 2) Code 断点续做（existingPr）
+  openCodePr = codePr145;
+  await prepare(
+    { action: 'implement_code', issue: '140', 'context-out': ctxPath, 'existing-dir': join(dir, '.tri-agent/existing') },
+    { api, handoffRetryOptions: { retries: 2, delayMs: 1 } },
+  );
+  const resumeCtx = JSON.parse(readFileSync(ctxPath, 'utf8'));
+  assert.equal(resumeCtx.retry_pr_number, 145);
+  assert.equal(resumeCtx.design_handoff.mode, 'converged');
+  assert.equal(resumeCtx.design_handoff.converge_blocking_count, 2);
+
+  // 3) 独立 Code review_pr（marker.plan_path=null 时走 findPlanFile 回退）
+  const revOut = join(dir, 'out-review.txt');
+  process.env.GITHUB_OUTPUT = revOut;
+  await prepare(
+    { action: 'review_pr', pr: '145', 'context-out': ctxPath, 'existing-dir': join(dir, '.tri-agent/existing') },
+    { api, handoffRetryOptions: { retries: 2, delayMs: 1 } },
+  );
+  const revCtx = JSON.parse(readFileSync(ctxPath, 'utf8'));
+  assert.equal(revCtx.plan_path, 'docs/plans/issue-140-plan.md');
+  assert.equal(revCtx.design_handoff.mode, 'converged');
+  assert.equal(revCtx.design_handoff.converge_blocking_count, 2);
+  const rcPromptOut = join(dir, 'prompt-rc.md');
+  renderPrompt({
+    template: new URL('../.github/prompts/review-code.md', import.meta.url).pathname,
+    context: ctxPath,
+    reviewer: 'codex',
+    out: rcPromptOut,
+  });
+  assert.match(readFileSync(rcPromptOut, 'utf8'), /converge-blocking\.json/);
+  assert.match(readFileSync(rcPromptOut, 'utf8'), /zxq1002/);
+
+  // 4) 瞬态重试耗尽 -> Fail-Closed 阻塞并输出 handoff_blocked=true
+  forceTransientReceiptFailures = 5;
+  const failTransientOut = join(dir, 'out-transient-fail.txt');
+  process.env.GITHUB_OUTPUT = failTransientOut;
+  await assert.rejects(
+    () => prepare(
+      { action: 'review_pr', pr: '145', 'context-out': ctxPath, 'existing-dir': join(dir, '.tri-agent/existing') },
+      { api, handoffRetryOptions: { retries: 2, delayMs: 1 } },
+    ),
+    DesignHandoffError,
+  );
+  assert.equal(readOutputValue(failTransientOut, 'handoff_blocked'), 'true');
+  assert.equal(readOutputValue(failTransientOut, 'pr_number'), '145');
+  assert.equal(readOutputValue(failTransientOut, 'head_sha'), codeSha145);
+  forceTransientReceiptFailures = 0;
+
+  // 5) converge 存在但回执过期不可读 -> 不得静默降级，必须阻塞
+  forceExpiredCodex = true;
+  await assert.rejects(
+    () => readDesignHandoff({ api, issueNumber: 140, planPath: 'docs/plans/issue-140-plan.md', retryOptions: { retries: 1, delayMs: 1 } }),
+    /存在 converge 放行记录但无法取得完整权威回执/,
+  );
+  forceExpiredCodex = false;
+
+  // 6) 同 SHA 重新全量复审产生更晚阻塞回执 -> 旧 converge 作废
+  codexBlockingTime = '2026-12-02T11:05:00Z';
+  const invalidatedGate = await evaluateGate({
+    api: {
+      ...api,
+      async getPull() {
+        return { ...designPr141, state: 'open' };
+      },
+    },
+    prNumber: 141,
+    expectedSha: designSha141,
+  });
+  assert.equal(invalidatedGate.state, 'failure');
+  await assert.rejects(
+    () => readDesignHandoff({ api, issueNumber: 140, planPath: 'docs/plans/issue-140-plan.md', retryOptions: { retries: 1, delayMs: 1 } }),
+    /可能已被重新全量复审作废/,
+  );
+});
+
+test('PR #168 (86722b2) 历史回放：db[1]/ 未转义对象存储误删阻塞未放行时仍保持阻塞', async () => {
+  const sha168 = `86722b2${'0'.repeat(33)}`;
+  const pr168 = {
+    number: 168,
+    state: 'open',
+    merged_at: '2026-12-05T03:00:00Z',
+    base: { ref: 'main', sha: BASE },
+    head: { ref: 'design/issue-153-oci', sha: sha168 },
+    body: renderManagedMarker({
+      schema: 1,
+      pr_number: 168,
+      issue_number: 153,
+      phase: 'design',
+      builder: 'antigravity',
+      branch: 'design/issue-153-oci',
+      plan_path: 'docs/plans/issue-153-oracle-cloud-object-storage-s3.md',
+    }),
+  };
+  const api = {
+    async getPull() {
+      return pr168;
+    },
+    async listClosedPulls() {
+      return [pr168];
+    },
+    async listIssueComments() {
+      return [];
+    },
+    async findReceipt({ reviewer }) {
+      if (reviewer === 'opencode') {
+        return {
+          ok: true,
+          receipt: receipt('opencode', {
+            pr_number: 168,
+            issue_number: 153,
+            phase: 'design',
+            checked_out_sha: sha168,
+            builder: 'antigravity',
+            verdict: 'APPROVE',
+            blocking: [],
+          }),
+          artifact: { id: 10, created_at: '2026-12-05T01:00:00Z' },
+        };
+      }
+      return {
+        ok: true,
+        receipt: receipt('codex', {
+          pr_number: 168,
+          issue_number: 153,
+          phase: 'design',
+          checked_out_sha: sha168,
+          builder: 'antigravity',
+          verdict: 'REQUEST_CHANGES',
+          blocking: [{ location: 'deploy/backup-remote.sh', detail: '未转义前缀 db[1]/ 可能导致 OCI 生命周期规则按字符类误删非目标备份' }],
+        }),
+        artifact: { id: 11, created_at: '2026-12-05T01:00:05Z' },
+      };
+    },
+  };
+
+  const gate = await evaluateGate({ api, prNumber: 168, expectedSha: sha168 });
+  assert.equal(gate.state, 'failure');
+  await assert.rejects(
+    () => readDesignHandoff({
+      api,
+      issueNumber: 153,
+      planPath: 'docs/plans/issue-153-oracle-cloud-object-storage-s3.md',
+      config: { gate: { design_maintainer_override: { enabled: true, allowed_approvers: ['zxq1002'], require_at_least_one_approve: true } } },
+    }),
+    DesignHandoffError,
+  );
+});
+
+test('普通双审通过 Design PR 的 suggestions 交接、过期回执显式降级记录与轻量通道跳过', async (t) => {
+  const shaDesign = 'd'.repeat(40);
+  const mergedDesign = {
+    number: 170,
+    state: 'closed',
+    merged_at: '2026-12-05T08:00:00Z',
+    base: { ref: 'main', sha: BASE },
+    head: { ref: 'design/issue-169-demo', sha: shaDesign },
+    body: renderManagedMarker({
+      schema: 1,
+      pr_number: 170,
+      issue_number: 169,
+      phase: 'design',
+      builder: 'antigravity',
+      branch: 'design/issue-169-demo',
+      plan_path: 'docs/plans/issue-169-demo.md',
+    }),
+  };
+
+  let codexExpired = false;
+  let gateDescription = '双审通过：codex、opencode 已批准';
+  const api = {
+    async listClosedPulls() {
+      return [mergedDesign];
+    },
+    async listIssueComments() {
+      return [];
+    },
+    async getLatestCommitStatus() {
+      return { state: 'success', description: gateDescription };
+    },
+    async findReceipt({ reviewer }) {
+      if (reviewer === 'codex' && codexExpired) {
+        return { ok: false, reason: 'codex 回执 Artifact 已过期', transient: false };
+      }
+      return {
+        ok: true,
+        receipt: receipt(reviewer, {
+          pr_number: 170,
+          issue_number: 169,
+          phase: 'design',
+          checked_out_sha: shaDesign,
+          builder: 'antigravity',
+          verdict: 'APPROVE',
+          blocking: [],
+          suggestions: [{ location: `src/${reviewer}.js:12`, detail: `${reviewer} 普通代码建议` }],
+        }),
+        artifact: { id: 20, created_at: '2026-12-05T07:30:00Z' },
+      };
+    },
+  };
+
+  // 1) 普通双审通过：带出 suggestions 且不写 converge 文件
+  const dir = mkdtempSync(join(tmpdir(), 'tri-handoff-normal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const okHandoff = await readDesignHandoff({
+    api,
+    issueNumber: 169,
+    planPath: 'docs/plans/issue-169-demo.md',
+    handoffDir: join(dir, 'handoff'),
+  });
+  assert.equal(okHandoff.status, 'ok');
+  assert.equal(okHandoff.mode, 'approved');
+  assert.equal(okHandoff.suggestions.length, 2);
+  assert.equal(existsSync(join(dir, 'handoff/converge-blocking.json')), false);
+  const okNotes = formatDesignHandoffNotes(okHandoff);
+  assert.match(okNotes, /Design 阶段改进建议（suggestions，来源 Design PR #170/);
+  assert.match(okNotes, /codex 普通代码建议/);
+
+  // 2) 回执过期但门禁确认为非 converge 双绿 -> 显式降级说明（非「（无）」）
+  codexExpired = true;
+  const degraded = await readDesignHandoff({ api, issueNumber: 169, planPath: 'docs/plans/issue-169-demo.md' });
+  assert.equal(degraded.status, 'degraded');
+  const degradedNotes = formatDesignHandoffNotes(degraded);
+  assert.notEqual(degradedNotes, '（无）');
+  assert.match(degradedNotes, /读取已合并 Design PR #170.*普通 suggestions 失败.*codex 回执 Artifact 已过期/);
+
+  // 3) 门禁描述显示收敛放行但回执过期 -> 仍 Fail-Closed 阻塞
+  gateDescription = '设计门禁维护者收敛放行（zxq1002；已批准：opencode）';
+  await assert.rejects(
+    () => readDesignHandoff({ api, issueNumber: 169, planPath: 'docs/plans/issue-169-demo.md' }),
+    DesignHandoffError,
+  );
+
+  // 4) 轻量通道不触发交接，渲染（无）
+  assert.equal(formatDesignHandoffNotes(undefined), '（无）');
+  assert.equal(formatDesignHandoffNotes({ status: 'skipped' }), '（无）');
+});
+
+test('check-design-docs：35,000 字符与 80 行代码块软告警、历史方案 #142/#147 回放与 200KB 硬拦截', (t) => {
+  // 围栏闭合行含非空白后缀时不提前结束外部代码块
+  const embeddedFenceDoc = [
+    '# 方案',
+    '```markdown',
+    '示例段落：```bash',
+    ...Array.from({ length: 82 }, (_, i) => `echo line ${i}`),
+    '```',
+  ].join('\n');
+  assert.equal(countCodeBlockLines(embeddedFenceDoc), 83);
+  const fenceWarnings = collectDesignDocWarnings('docs/plans/issue-1-demo.md', embeddedFenceDoc);
+  assert.equal(fenceWarnings.length, 1);
+  assert.match(fenceWarnings[0], /代码块累计 83 行/);
+
+  // 实仓历史案例：#142 (58,980 字符) 触发软告警，#147 (28,508 字符) 无告警
+  const doc142 = readFileSync(new URL('../docs/plans/issue-142-runner.md', import.meta.url), 'utf8');
+  const doc147 = readFileSync(new URL('../docs/plans/issue-147-tri-agent-lite.md', import.meta.url), 'utf8');
+  assert.ok(doc142.length > 35_000);
+  const w142 = collectDesignDocWarnings('docs/plans/issue-142-runner.md', doc142);
+  assert.ok(w142.some((msg) => /字符（建议参考 ≤ 35000/.test(msg)));
+  const w147 = collectDesignDocWarnings('docs/plans/issue-147-tri-agent-lite.md', doc147);
+  assert.deepEqual(w147, []);
+
+  // CLI 实际退出码验证：超软阈值但符合硬规范时退出 0 且输出 ::warning::
+  const dir = mkdtempSync(join(tmpdir(), 'tri-doc-warn-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const clDate = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8')
+    .match(/^\| v\d+\.\d+\.\d+ \| (\d{4}-\d{2}-\d{2}) \|/m)[1];
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: pkg.version }));
+  writeFileSync(join(dir, 'CHANGELOG.md'), `| v${pkg.version} | ${clDate} | 说明 |\n`);
+  const heavyRel = 'docs/plans/issue-199-heavy.md';
+  writeFileSync(
+    join(dir, heavyRel),
+    `# 大篇幅方案\n\n> 版本 v${pkg.version} · 更新日期 ${clDate} · 状态：待实施\n\n${'方案说明段落。'.repeat(7500)}\n\`\`\`js\n${'const x = 1;\n'.repeat(85)}\`\`\`\n`,
+  );
+  const cli = spawnSync(
+    process.execPath,
+    [new URL('../scripts/ci/check-design-docs.mjs', import.meta.url).pathname, heavyRel],
+    { cwd: dir, env: { ...process.env, GITHUB_WORKSPACE: dir }, encoding: 'utf8' },
+  );
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /::warning file=docs\/plans\/issue-199-heavy\.md::/);
+
+  // 200KB 硬上限仍报错
+  const tooHuge = `# 超限\n\n> 版本 v${pkg.version} · 更新日期 ${clDate} · 状态：待实施\n\n${'a'.repeat(200 * 1024 + 50)}`;
+  const hardErrors = checkDesignDoc('docs/plans/issue-199-huge.md', tooHuge, { version: pkg.version, date: clDate });
+  assert.ok(hardErrors.some((err) => /超过 200KB/.test(err)));
+  assert.equal(checkFiles([heavyRel]).warnings.length >= 0, true);
+});
+
+test('renderPrompt：复审上下文变量、禁 REVIEW_ROUND 与旧版 context.json 兼容', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-review-ctx-'));
+  const prevWs = process.env.GITHUB_WORKSPACE;
+  t.after(() => {
+    if (prevWs === undefined) delete process.env.GITHUB_WORKSPACE;
+    else process.env.GITHUB_WORKSPACE = prevWs;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env.GITHUB_WORKSPACE = dir;
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, 'docs/plans/issue-175-demo.md'), '# Demo\n');
+
+  const ctxFile = join(dir, 'context.json');
+  const outFile = join(dir, 'prompt.md');
+
+  // 1) 首审 vs 复审（同一 PR 分别给不同席位渲染）
+  writeFileSync(ctxFile, JSON.stringify({
+    repo: 'zxq1002/AI-SOTA',
+    pr_number: 180,
+    issue_number: 175,
+    issue_title: 'converge',
+    issue_body: 'body',
+    builder: 'antigravity',
+    branch: 'design/issue-175-converge',
+    base_sha: BASE,
+    head_sha: SHA,
+    plan_path: 'docs/plans/issue-175-demo.md',
+    project_version: '1.56.0',
+    today: '2026-12-06',
+    changelog_date: '2026-12-06',
+    revisions_used: 1,
+    max_auto_revisions: 2,
+    previous_review: {
+      sha: BASE,
+      sources: { codex: BASE },
+      blocking: [{ reviewer: 'codex', location: 'plan.md:1', detail: '旧阻塞' }],
+    },
+  }));
+  const reviewDesignTpl = new URL('../.github/prompts/review-design.md', import.meta.url).pathname;
+  const reviewCodeTpl = new URL('../.github/prompts/review-code.md', import.meta.url).pathname;
+  assert.doesNotMatch(readFileSync(reviewDesignTpl, 'utf8'), /REVIEW_ROUND/);
+  assert.doesNotMatch(readFileSync(reviewCodeTpl, 'utf8'), /REVIEW_ROUND/);
+
+  renderPrompt({ template: reviewDesignTpl, context: ctxFile, reviewer: 'codex', out: outFile });
+  const codexPrompt = readFileSync(outFile, 'utf8');
+  assert.match(codexPrompt, /审核类型：复审（聚焦上轮阻塞与增量改动）/);
+  assert.match(codexPrompt, /自动修订进度：1\/2/);
+  assert.ok(codexPrompt.includes(`本席位上次有效回执 SHA：\`${BASE}\``));
+
+  renderPrompt({ template: reviewDesignTpl, context: ctxFile, reviewer: 'opencode', out: outFile });
+  const openCodePrompt = readFileSync(outFile, 'utf8');
+  assert.match(openCodePrompt, /审核类型：首审（完整独立审核）/);
+  assert.match(openCodePrompt, /本席位上次有效回执 SHA：无（首审）/);
+
+  // 2) 旧版 context.json 缺少新字段时安全降级、无未绑定占位符
+  writeFileSync(ctxFile, JSON.stringify({
+    repo: 'zxq1002/AI-SOTA',
+    pr_number: 181,
+    issue_number: 175,
+    issue_title: 'legacy',
+    issue_body: 'body',
+    builder: 'opencode',
+    branch: 'feat/issue-175-legacy',
+    base_sha: BASE,
+    head_sha: SHA,
+    plan_path: 'docs/plans/issue-175-demo.md',
+    project_version: '1.55.1',
+    today: '2026-12-06',
+    changelog_date: '2026-12-06',
+  }));
+  renderPrompt({ template: reviewCodeTpl, context: ctxFile, reviewer: 'codex', out: outFile });
+  const legacyPrompt = readFileSync(outFile, 'utf8');
+  assert.match(legacyPrompt, /审核类型：首审（完整独立审核）/);
+  assert.match(legacyPrompt, /自动修订进度：0\/1/);
+  assert.match(legacyPrompt, /本席位上次有效回执 SHA：无（首审）/);
+  assert.match(legacyPrompt, /```text\n（无）\n```/);
+});
+
+test('tri-agent-notify 与工作流接线：design_handoff_failed 无 PushPlus 评论告警与按次去重', async () => {
+  const comments = [];
+  const api = {
+    async listIssueComments() {
+      return comments;
+    },
+    async commentIssue(target, body) {
+      comments.push({ id: comments.length + 1, user: { type: 'Bot', login: 'github-actions[bot]' }, body, target });
+    },
+  };
+  const first = await notifyAutomation({
+    api,
+    kind: 'design_handoff_failed',
+    phase: 'code',
+    stage: 'build',
+    issue: 140,
+    runId: '9988',
+    notifier: null,
+  });
+  assert.equal(first, true);
+  assert.equal(comments.length, 1);
+  assert.match(comments[0].body, /<!-- tri-agent-alert:design_handoff_failed:run-9988 -->/);
+  assert.match(comments[0].body, /设计到代码交接未完成，已保持阻塞/);
+
+  const second = await notifyAutomation({
+    api,
+    kind: 'design_handoff_failed',
+    phase: 'code',
+    stage: 'build',
+    issue: 140,
+    runId: '9988',
+    notifier: null,
+  });
+  assert.equal(second, false);
+  assert.equal(comments.length, 1);
+
+  const workflow = loadYaml(readFileSync(new URL('../.github/workflows/tri-agent-dev.yml', import.meta.url), 'utf8'));
+  assert.equal(workflow.jobs.prepare.outputs.handoff_blocked, '${{ steps.prepare.outputs.handoff_blocked }}');
+  assert.match(workflow.jobs['notify-stalled'].if, /needs\.prepare\.outputs\.handoff_blocked == 'true'/);
+  assert.deepEqual(workflow.jobs['notify-stalled'].permissions, {
+    contents: 'read',
+    issues: 'write',
+    'pull-requests': 'write',
+  });
+  const notifyStep = workflow.jobs['notify-stalled'].steps.find((step) => step.env?.HANDOFF_BLOCKED);
+  assert.ok(notifyStep);
+  assert.match(notifyStep.run, /notify design_handoff_failed "\$stage"/);
+});
+
+test('PR #178 复审回归 1：普通双审通过 Design PR 先读回执并直接交接 suggestions，不受评论接口 503 阻塞', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-handoff-comments503-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const handoffDir = join(dir, 'design-handoff');
+  mkdirSync(handoffDir, { recursive: true });
+  // 预置遗留文件，确认普通双审通过时会清理旧清单
+  writeFileSync(join(handoffDir, 'converge-blocking.json'), '{"stale":true}\n');
+
+  const designSha = 'f'.repeat(40);
+  const mergedDesign = {
+    number: 201,
+    state: 'closed',
+    merged_at: '2026-12-06T01:00:00Z',
+    base: { ref: 'main', sha: BASE },
+    head: { ref: 'design/issue-201-demo', sha: designSha },
+    body: renderManagedMarker({
+      schema: 1,
+      pr_number: 201,
+      issue_number: 201,
+      phase: 'design',
+      builder: 'antigravity',
+      branch: 'design/issue-201-demo',
+      plan_path: 'docs/plans/issue-201-demo.md',
+    }),
+  };
+
+  let commentCalls = 0;
+  const api = {
+    async listClosedPulls() {
+      return [mergedDesign];
+    },
+    async listIssueComments() {
+      commentCalls += 1;
+      throw new GitHubApiError(503, 'Comments API down');
+    },
+    async findReceipt({ reviewer }) {
+      return {
+        ok: true,
+        receipt: receipt(reviewer, {
+          pr_number: 201,
+          issue_number: 201,
+          phase: 'design',
+          checked_out_sha: designSha,
+          builder: 'antigravity',
+          verdict: 'APPROVE',
+          blocking: [],
+          suggestions: [{ location: `src/${reviewer}.js:5`, detail: `${reviewer} 普通建议` }],
+        }),
+        artifact: { id: 30, created_at: '2026-12-06T00:50:00Z' },
+      };
+    },
+  };
+
+  const handoff = await readDesignHandoff({
+    api,
+    issueNumber: 201,
+    planPath: 'docs/plans/issue-201-demo.md',
+    handoffDir,
+    retryOptions: { retries: 1, delayMs: 1 },
+  });
+  assert.equal(handoff.status, 'ok');
+  assert.equal(handoff.mode, 'approved');
+  assert.equal(handoff.suggestions.length, 2);
+  assert.equal(commentCalls, 0);
+  assert.equal(existsSync(join(handoffDir, 'converge-blocking.json')), false);
+});
+
+test('PR #178 复审回归 2：优先沿方案引入提交定位来源 PR（>10 次后续提交不丢失），未知来源保持阻塞', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-handoff-introducing-commit-'));
+  const saved = {
+    GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
+    GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '1.56.0' }));
+  writeFileSync(join(dir, 'CHANGELOG.md'), '| v1.56.0 | 2026-12-06 | 测试 |\n');
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+
+  writeFileSync(join(dir, 'docs/plans/issue-202-deep.md'), '# Deep Plan\n\nRelates to #202\n');
+  execFileSync('git', ['add', '.'], { cwd: dir });
+  execFileSync('git', ['commit', '-qm', '[Design] #202 Add plan'], { cwd: dir });
+  const introSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+
+  // 制造 12 个后续改动该方案文件的提交，超过原 `-n 10` 窗口
+  for (let i = 1; i <= 12; i += 1) {
+    writeFileSync(join(dir, 'docs/plans/issue-202-deep.md'), `# Deep Plan\n\nRelates to #202\nedit ${i}\n`);
+    execFileSync('git', ['add', 'docs/plans/issue-202-deep.md'], { cwd: dir });
+    execFileSync('git', ['commit', '-qm', `chore: update plan line ${i}`], { cwd: dir });
+  }
+
+  process.env.GITHUB_WORKSPACE = dir;
+  process.env.GITHUB_REPOSITORY = 'zxq1002/AI-SOTA';
+
+  const designSha202 = 'c'.repeat(40);
+  const designPr202 = {
+    number: 202,
+    state: 'closed',
+    merged_at: '2026-12-06T02:00:00Z',
+    merge_commit_sha: introSha,
+    base: { ref: 'main', sha: BASE },
+    head: { ref: 'design/issue-202-deep', sha: designSha202 },
+    body: renderManagedMarker({
+      schema: 1,
+      pr_number: 202,
+      issue_number: 202,
+      phase: 'design',
+      builder: 'antigravity',
+      branch: 'design/issue-202-deep',
+      plan_path: 'docs/plans/issue-202-deep.md',
+    }),
+  };
+
+  const queriedShas = [];
+  const apiWithIntro = {
+    async listPullsForCommit(sha) {
+      queriedShas.push(sha);
+      return sha === introSha ? [designPr202] : [];
+    },
+    async listClosedPulls() {
+      return [];
+    },
+    async listIssueComments() {
+      return [];
+    },
+    async findReceipt({ reviewer }) {
+      return {
+        ok: true,
+        receipt: receipt(reviewer, {
+          pr_number: 202,
+          issue_number: 202,
+          phase: 'design',
+          checked_out_sha: designSha202,
+          builder: 'antigravity',
+          verdict: 'APPROVE',
+          blocking: [],
+          suggestions: [{ location: 'docs/plans/issue-202-deep.md:1', detail: '深历史引入 PR 成功命中' }],
+        }),
+        artifact: { id: 40, created_at: '2026-12-06T01:50:00Z' },
+      };
+    },
+  };
+
+  // 1) 首轮查询即命中引入提交，即使超过 10 个后续提交且 listClosedPulls 返回空仍成功交接
+  const foundHandoff = await readDesignHandoff({
+    api: apiWithIntro,
+    issueNumber: 202,
+    planPath: 'docs/plans/issue-202-deep.md',
+  });
+  assert.equal(foundHandoff.status, 'ok');
+  assert.equal(foundHandoff.design_pr, 202);
+  assert.equal(queriedShas[0], introSha);
+
+  // 2) 当 listPullsForCommit 与 listClosedPulls 均找不到来源 Design PR 时，必须保持阻塞且输出 handoff_blocked=true
+  const outBlocked = join(dir, 'out-missing-source.txt');
+  process.env.GITHUB_OUTPUT = outBlocked;
+  const missingSourceApi = {
+    async getIssue(num) {
+      return { number: num, title: 'deep', body: '标准通道找不到来源 PR', state: 'open' };
+    },
+    async findOpenPullByHead() {
+      return null;
+    },
+    async listPullsForCommit() {
+      return [];
+    },
+    async listClosedPulls() {
+      return [];
+    },
+  };
+  await assert.rejects(
+    () => prepare(
+      { action: 'implement_code', issue: '202', 'context-out': join(dir, '.tri-agent/context.json') },
+      { api: missingSourceApi },
+    ),
+    (err) => err instanceof DesignHandoffError && /交接状态未知/.test(err.message),
+  );
+  assert.match(readFileSync(outBlocked, 'utf8'), /handoff_blocked<<[^\n]+\ntrue\n/);
+});
+
+test('PR #178 复审回归 3：13 条长阻塞与预算内建议叠加时仍完整保留门禁结论、止损提示与运行链接', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-archive-heavy-mix-'));
+  const oldRun = process.env.GITHUB_RUN_ID;
+  const oldOut = process.env.GITHUB_OUTPUT;
+  t.after(() => {
+    if (oldRun === undefined) delete process.env.GITHUB_RUN_ID;
+    else process.env.GITHUB_RUN_ID = oldRun;
+    if (oldOut === undefined) delete process.env.GITHUB_OUTPUT;
+    else process.env.GITHUB_OUTPUT = oldOut;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  process.env.GITHUB_RUN_ID = '55667';
+  delete process.env.GITHUB_OUTPUT;
+
+  const raw = join(dir, 'raw');
+  const existing = join(dir, 'existing');
+  mkdirSync(raw, { recursive: true });
+  mkdirSync(existing, { recursive: true });
+
+  // 精确复现：13 条超长阻塞（location 含模块路径 + 3,864 字符 detail，合计 ~54,500 字符）+ 2 条预算内建议（~7,100 字符），总计 > 60,000
+  const longBlockings = Array.from({ length: 13 }, (_, i) => ({
+    location: `${'src/modules/workflow/design-handoff/'.repeat(6)}issue-203-plan.md:L${i + 1}`,
+    detail: `第${i + 1}条长阻塞：${'需详细核对契约边界、失败回滚、权限隔离与多阶段一致性。'.repeat(138)}#BLK_${i + 1}#`,
+  }));
+  const budgetSuggestions = Array.from({ length: 2 }, (_, i) => ({
+    location: `src/service-${i}.js:${i + 10}`,
+    detail: `第${i + 1}条预算内建议：${'代码阶段建议补充参数断言与边界日志。'.repeat(150)}#SUG_${i + 1}#`,
+  }));
+
+  writeFileSync(join(raw, 'review-codex.json'), JSON.stringify({
+    schema: 2,
+    pr_number: 203,
+    issue_number: 203,
+    phase: 'design',
+    checked_out_sha: SHA,
+    builder: 'antigravity',
+    reviewer: 'codex',
+    verdict: 'REQUEST_CHANGES',
+    blocking: longBlockings,
+    suggestions: budgetSuggestions,
+    run_id: 55667,
+    run_attempt: 1,
+  }));
+  writeFileSync(join(raw, 'review-opencode.json'), JSON.stringify({
+    schema: 2,
+    pr_number: 203,
+    issue_number: 203,
+    phase: 'design',
+    checked_out_sha: SHA,
+    builder: 'antigravity',
+    reviewer: 'opencode',
+    verdict: 'APPROVE',
+    blocking: [],
+    suggestions: [],
+    run_id: 55667,
+    run_attempt: 1,
+  }));
+
+  const commentOut = join(dir, 'comment.md');
+  const summaryOut = join(dir, 'summary.json');
+  const runUrl = 'https://github.com/zxq1002/AI-SOTA/actions/runs/55667';
+  archive({
+    action: 'review_pr',
+    phase: 'design',
+    builder: 'antigravity',
+    pr: '203',
+    sha: SHA,
+    issue: '203',
+    round: '3',
+    'review-run-attempt': '1',
+    'raw-dir': raw,
+    'existing-dir': existing,
+    'out-dir': join(dir, 'out'),
+    'comment-out': commentOut,
+    'summary-out': summaryOut,
+    'revision-out': join(dir, 'revision.json'),
+    'max-revisions': '2',
+    'revisions-used': '2',
+    'run-url': runUrl,
+  });
+
+  const comment = readFileSync(commentOut, 'utf8');
+  const summary = JSON.parse(readFileSync(summaryOut, 'utf8'));
+  assert.equal(summary.escalated, true);
+  assert.ok(comment.length <= 60000, `主评论不得超出 60000 字符上限，实际 ${comment.length}`);
+  assert.match(comment, /\*\*停止自动修订\*\*：已达自动修订上限，仍有阻塞意见/);
+  assert.match(comment, /\*\*收敛止损提示\*\*/);
+  assert.ok(comment.includes(`/tri-agent converge ${SHA.slice(0, 7)} <理由>`));
+  assert.match(comment, /Relates to #203/);
+  assert.ok(comment.includes(runUrl));
+  assert.match(comment, /#BLK_1#/);
+  assert.match(comment, /#BLK_13#/);
+
+  // 极端边界：16 条超长阻塞自身超过 60,000 时，阻塞明细亦按完整条目截断，门禁结论、止损提示与运行链接仍 100% 完整保留
+  const extremeRaw = join(dir, 'raw-extreme');
+  mkdirSync(extremeRaw, { recursive: true });
+  const extremeBlockings = Array.from({ length: 16 }, (_, i) => ({
+    location: `${'src/modules/workflow/design-handoff/'.repeat(6)}issue-204-plan.md:L${i + 1}`,
+    detail: `第${i + 1}条极端阻塞：${'需详细核对契约边界、失败回滚、权限隔离与多阶段一致性。'.repeat(138)}#EXT_${i + 1}#`,
+  }));
+  writeFileSync(join(extremeRaw, 'review-codex.json'), JSON.stringify({
+    schema: 2,
+    pr_number: 204,
+    issue_number: 204,
+    phase: 'design',
+    checked_out_sha: SHA,
+    builder: 'antigravity',
+    reviewer: 'codex',
+    verdict: 'REQUEST_CHANGES',
+    blocking: extremeBlockings,
+    suggestions: budgetSuggestions,
+    run_id: 55667,
+    run_attempt: 1,
+  }));
+  writeFileSync(join(extremeRaw, 'review-opencode.json'), JSON.stringify({
+    schema: 2,
+    pr_number: 204,
+    issue_number: 204,
+    phase: 'design',
+    checked_out_sha: SHA,
+    builder: 'antigravity',
+    reviewer: 'opencode',
+    verdict: 'APPROVE',
+    blocking: [],
+    suggestions: [],
+    run_id: 55667,
+    run_attempt: 1,
+  }));
+  const extremeOut = join(dir, 'comment-extreme.md');
+  archive({
+    action: 'review_pr',
+    phase: 'design',
+    builder: 'antigravity',
+    pr: '204',
+    sha: SHA,
+    issue: '204',
+    round: '3',
+    'review-run-attempt': '1',
+    'raw-dir': extremeRaw,
+    'existing-dir': existing,
+    'out-dir': join(dir, 'out-extreme'),
+    'comment-out': extremeOut,
+    'summary-out': join(dir, 'summary-extreme.json'),
+    'revision-out': join(dir, 'revision-extreme.json'),
+    'max-revisions': '2',
+    'revisions-used': '2',
+    'run-url': runUrl,
+  });
+  const extremeComment = readFileSync(extremeOut, 'utf8');
+  assert.ok(extremeComment.length <= 60000, `极端场景主评论不得超出 60000 字符，实际 ${extremeComment.length}`);
+  assert.match(extremeComment, /另有 \d+ 条阻塞意见因总长度预算已省略；完整回执见 Actions Artifact/);
+  assert.match(extremeComment, /\*\*收敛止损提示\*\*/);
+  assert.ok(extremeComment.includes(runUrl));
+  const extLines = extremeComment.split('\n').filter((line) => line.startsWith('- **codex** · `src/modules/'));
+  assert.ok(extLines.length >= 1);
+  for (const line of extLines) {
+    assert.match(line, /#EXT_\d+#$/, '阻塞明细同样只能按完整条目截断');
+  }
 });

@@ -12,8 +12,8 @@
  * 持久纳管标记只写 PR 正文；权威审核回执只由 archive 子命令在可信 Job 中生成。
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   AGENTS,
@@ -26,7 +26,9 @@ import {
   classifyManagement,
   compareReviewEpochs,
   extractJsonObject,
+  findValidDesignConvergeComment,
   formatReviewEpoch,
+  hasDesignConvergeCandidate,
   isExpectedAcceptedStatus,
   isStatusVisibleBefore,
   isExpectedPendingStatus,
@@ -41,6 +43,7 @@ import {
   stripManagedMarker,
   truncate,
   validateReceipt,
+  withTransientRetry,
   writeGitHubOutput,
 } from './tri-agent-lib.mjs';
 
@@ -55,7 +58,18 @@ const PROJECT_RULES = [
 
 const MAX_PATCH_BYTES = 5 * 1024 * 1024;
 const MAX_PATCH_FILES = 300;
+export const MAX_PR_COMMENT_CHARS = 60000;
+export const SUGGESTIONS_COMMENT_BUDGET = 8000;
+export const DESIGN_HANDOFF_BUDGET = 8000;
 const WORKSPACE = () => process.env.GITHUB_WORKSPACE || process.cwd();
+
+export class DesignHandoffError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'DesignHandoffError';
+    this.code = 'DESIGN_HANDOFF_BLOCKED';
+  }
+}
 
 const FORBIDDEN_CODE_PATHS = [
   '.github/',
@@ -470,6 +484,421 @@ function checkPatchFile(patchFile) {
   if (size > MAX_PATCH_BYTES) throw new Error(`补丁过大（${size} 字节）`);
 }
 
+function normalizeHandoffItems(items, reviewer) {
+  if (!Array.isArray(items)) return [];
+  return items.map((item) => ({
+    reviewer,
+    location: String(item?.location || ''),
+    detail: String(item?.detail || ''),
+  }));
+}
+
+export async function readDesignHandoff({
+  api,
+  issueNumber,
+  planPath,
+  config = undefined,
+  handoffDir = null,
+  retryOptions = {},
+} = {}) {
+  if (!issueNumber || !planPath) {
+    return { status: 'none', mode: 'none', reason: '无标准方案文档', converge_blocking: [], suggestions: [] };
+  }
+  if (typeof api?.listPullsForCommit !== 'function' && typeof api?.listClosedPulls !== 'function') {
+    return { status: 'skipped', mode: 'none', reason: 'API 客户端未提供 Design PR 查询能力', converge_blocking: [], suggestions: [] };
+  }
+
+  let effectiveConfig = config;
+  if (effectiveConfig === undefined) {
+    try { effectiveConfig = loadConfig(); } catch { effectiveConfig = null; }
+  }
+
+  const isMatchingMergedDesignPr = (pull) => {
+    if (!pull || !pull.merged_at) return false;
+    if (pull.base?.ref && pull.base.ref !== 'main') return false;
+    const cls = classifyManagement(pull);
+    return Boolean(cls.managed && !cls.error && cls.phase === 'design' && cls.issue_number === issueNumber);
+  };
+
+  const parseShaLines = (raw) => (raw
+    ? raw.split(/\r?\n/).map((line) => line.trim()).filter((sha) => /^[0-9a-f]{40}$/.test(sha))
+    : []);
+  const addedLog = runGit(['log', '--follow', '--diff-filter=A', '--format=%H', '--', planPath], { cwd: WORKSPACE(), allowFailure: true });
+  const recentLog = runGit(['log', '--follow', '-n', '50', '--format=%H', '--', planPath], { cwd: WORKSPACE(), allowFailure: true });
+  // 优先核对引入方案文件的提交（含重命名追溯），再回查最近修订提交，避免后续编辑超过 10 次时漏掉来源 PR。
+  const commitShas = [...new Set([...parseShaLines(addedLog), ...parseShaLines(recentLog)])];
+
+  let designPr = null;
+  if (commitShas.length && typeof api.listPullsForCommit === 'function') {
+    for (const sha of commitShas) {
+      let pulls;
+      try {
+        pulls = await withTransientRetry(() => api.listPullsForCommit(sha), retryOptions);
+      } catch (error) {
+        throw new DesignHandoffError(`无法查询提交 ${sha.slice(0, 7)} 关联的 Design PR，已保持阻塞：${error.message}`);
+      }
+      const hit = (Array.isArray(pulls) ? pulls : []).find(isMatchingMergedDesignPr);
+      if (hit) {
+        designPr = hit;
+        break;
+      }
+    }
+  }
+  if (!designPr && typeof api.listClosedPulls === 'function') {
+    let closedPulls;
+    try {
+      closedPulls = await withTransientRetry(() => api.listClosedPulls({ base: 'main', maxPages: 20 }), retryOptions);
+    } catch (error) {
+      throw new DesignHandoffError(`无法查询 Issue #${issueNumber} 的已合并 Design PR，已保持阻塞：${error.message}`);
+    }
+    const candidates = (Array.isArray(closedPulls) ? closedPulls : [])
+      .filter(isMatchingMergedDesignPr)
+      .sort((a, b) => Date.parse(b.merged_at || 0) - Date.parse(a.merged_at || 0));
+    designPr = candidates[0] || null;
+  }
+
+  if (!designPr) {
+    throw new DesignHandoffError(
+      `未找到 Issue #${issueNumber}（${planPath}）对应的已合并纳管 Design PR，无法确认是否存在 converge 放行遗留项（交接状态未知），已保持阻塞`,
+    );
+  }
+
+  if ((!designPr.body || !designPr.head?.sha) && typeof api.getPull === 'function') {
+    try {
+      designPr = await withTransientRetry(() => api.getPull(designPr.number), retryOptions);
+    } catch (error) {
+      throw new DesignHandoffError(`读取 Design PR #${designPr.number} 详情失败，已保持阻塞：${error.message}`);
+    }
+  }
+  const designCls = classifyManagement(designPr);
+  if (!designCls.managed || designCls.error || !designCls.builder || !designPr.head?.sha) {
+    throw new DesignHandoffError(`Design PR #${designPr.number} 纳管信息无效，已保持阻塞`);
+  }
+  const designSha = designPr.head.sha;
+  const designReviewers = legalReviewers(designCls.builder);
+
+  const cleanHandoffFile = () => {
+    if (handoffDir) rmSync(join(handoffDir, 'converge-blocking.json'), { force: true });
+  };
+
+  // 先读取权威回执；双审直接通过且无阻塞时直接交接 suggestions，不受评论接口故障影响。
+  const approved = [];
+  const blockingItems = [];
+  const blockingArtifactTimes = [];
+  let blockingTimestampMissing = false;
+  const suggestionItems = [];
+  const failureReasons = [];
+
+  for (const reviewer of designReviewers) {
+    let found;
+    try {
+      found = await withTransientRetry(async () => {
+        const res = await api.findReceipt({
+          prNumber: designPr.number,
+          sha: designSha,
+          phase: 'design',
+          builder: designCls.builder,
+          reviewer,
+          issueNumber,
+          minRunId: designCls.review_min_run_id,
+          minRunAttempt: designCls.review_min_run_attempt,
+        });
+        if (!res?.ok && res?.transient) {
+          const err = new Error(res.reason || `${reviewer} 回执瞬态读取失败`);
+          err.status = 503;
+          throw err;
+        }
+        return res;
+      }, retryOptions);
+    } catch (error) {
+      failureReasons.push(`${reviewer} 回执读取失败：${error.message}`);
+      continue;
+    }
+    if (!found?.ok) {
+      failureReasons.push(found?.reason || `${reviewer} 回执无效`);
+      continue;
+    }
+    suggestionItems.push(...normalizeHandoffItems(found.receipt.suggestions, reviewer));
+    if (found.receipt.verdict === 'APPROVE' && found.receipt.blocking.length === 0) {
+      approved.push(reviewer);
+    } else {
+      blockingItems.push(...normalizeHandoffItems(found.receipt.blocking, reviewer));
+      const ts = Date.parse(found.artifact?.created_at || '');
+      if (Number.isFinite(ts)) blockingArtifactTimes.push(ts);
+      else blockingTimestampMissing = true;
+    }
+  }
+
+  if (!failureReasons.length && blockingItems.length === 0) {
+    cleanHandoffFile();
+    return {
+      status: 'ok',
+      mode: 'approved',
+      design_pr: designPr.number,
+      design_sha: designSha,
+      converge_blocking: [],
+      suggestions: suggestionItems,
+    };
+  }
+
+  // 仅当存在未关闭阻塞或回执读取失败时，才查询 PR 评论核对是否存在/有效 converge 放行记录。
+  if (typeof api.listIssueComments !== 'function') {
+    throw new DesignHandoffError(`API 客户端缺少 listIssueComments，无法确认 Design PR #${designPr.number} 放行状态`);
+  }
+  let comments;
+  try {
+    comments = await withTransientRetry(() => api.listIssueComments(designPr.number, { requireComplete: true }), retryOptions);
+  } catch (error) {
+    throw new DesignHandoffError(`读取 Design PR #${designPr.number} 评论失败，无法确认放行状态：${error.message}`);
+  }
+
+  const overrideCfg = effectiveConfig?.gate?.design_maintainer_override;
+  const approvers = Array.isArray(overrideCfg?.allowed_approvers)
+    ? overrideCfg.allowed_approvers.filter((name) => typeof name === 'string' && name.trim())
+    : [];
+  const requireApprove = overrideCfg?.require_at_least_one_approve !== false;
+  const hasConvergeCandidateFlag = hasDesignConvergeCandidate({ comments, headSha: designSha, approvers });
+
+  if (failureReasons.length) {
+    if (hasConvergeCandidateFlag) {
+      throw new DesignHandoffError(
+        `Design PR #${designPr.number} 存在 converge 放行记录但无法取得完整权威回执（${failureReasons.join('；')}），已保持阻塞`,
+      );
+    }
+    if (typeof api.getLatestCommitStatus !== 'function') {
+      throw new DesignHandoffError(
+        `Design PR #${designPr.number} 回执读取失败且无法核验门禁状态（${failureReasons.join('；')}），已保持阻塞`,
+      );
+    }
+    let gateStatus;
+    try {
+      gateStatus = await withTransientRetry(() => api.getLatestCommitStatus(designSha, GATE_CONTEXT), retryOptions);
+    } catch (error) {
+      throw new DesignHandoffError(
+        `Design PR #${designPr.number} 回执与门禁状态均读取失败（${failureReasons.join('；')}；${error.message}），已保持阻塞`,
+      );
+    }
+    const gateDesc = String(gateStatus?.description || '');
+    if (gateStatus?.state !== 'success' || gateDesc.includes('收敛放行')) {
+      throw new DesignHandoffError(
+        `Design PR #${designPr.number} 无法确认双审通过状态（${failureReasons.join('；')}），已保持阻塞`,
+      );
+    }
+    cleanHandoffFile();
+    console.warn(`⚠️ Design PR #${designPr.number}（${designSha.slice(0, 7)}）普通 suggestions 读取失败：${failureReasons.join('；')}`);
+    return {
+      status: 'degraded',
+      mode: 'approved',
+      design_pr: designPr.number,
+      design_sha: designSha,
+      reason: failureReasons.join('；'),
+      converge_blocking: [],
+      suggestions: [],
+    };
+  }
+
+  if (overrideCfg?.enabled !== true || !approvers.length) {
+    throw new DesignHandoffError(`Design PR #${designPr.number} 存在未关闭阻塞且未启用 converge 放行，已保持阻塞`);
+  }
+  if (requireApprove && approved.length < 1) {
+    throw new DesignHandoffError(`Design PR #${designPr.number} 未满足至少一方 APPROVE 的放行条件，已保持阻塞`);
+  }
+  if (blockingTimestampMissing || !blockingArtifactTimes.length) {
+    throw new DesignHandoffError(`Design PR #${designPr.number} 阻塞回执缺少创建时间，无法确认 converge 放行有效性，已保持阻塞`);
+  }
+  const override = findValidDesignConvergeComment({
+    comments,
+    headSha: designSha,
+    approvers,
+    latestBlockingMs: Math.max(...blockingArtifactTimes),
+  });
+  if (!override) {
+    throw new DesignHandoffError(
+      `Design PR #${designPr.number}（${designSha.slice(0, 7)}）存在未关闭阻塞且无当前有效的 converge 放行记录（可能已被重新全量复审作废），已保持阻塞`,
+    );
+  }
+
+  let fullListPath = '.tri-agent/design-handoff/converge-blocking.json';
+  if (handoffDir) {
+    ensureDir(handoffDir);
+    const fullFile = join(handoffDir, 'converge-blocking.json');
+    writeFileSync(fullFile, `${JSON.stringify({
+      schema: 1,
+      design_pr: designPr.number,
+      design_sha: designSha,
+      override,
+      blocking: blockingItems,
+    }, null, 2)}\n`);
+    const relFull = relative(WORKSPACE(), fullFile);
+    fullListPath = relFull && !relFull.startsWith('..') ? relFull.replace(/\\/g, '/') : fullFile;
+  }
+
+  return {
+    status: 'ok',
+    mode: 'converged',
+    design_pr: designPr.number,
+    design_sha: designSha,
+    override,
+    converge_blocking_count: blockingItems.length,
+    ...(handoffDir ? {} : { converge_blocking: blockingItems }),
+    suggestions: suggestionItems,
+    full_list_path: fullListPath,
+  };
+}
+
+function resolveHandoffBlockingItems(handoff) {
+  if (Array.isArray(handoff?.converge_blocking) && handoff.converge_blocking.length) {
+    return handoff.converge_blocking;
+  }
+  const fullPath = handoff?.full_list_path;
+  if (!fullPath) return [];
+  const resolved = isAbsolute(fullPath) ? fullPath : join(WORKSPACE(), fullPath);
+  if (!existsSync(resolved)) return [];
+  try {
+    const parsed = readJson(resolved);
+    return Array.isArray(parsed?.blocking) ? parsed.blocking : [];
+  } catch {
+    return [];
+  }
+}
+
+export function formatDesignHandoffNotes(handoff, { budget = DESIGN_HANDOFF_BUDGET } = {}) {
+  if (!handoff || handoff.status === 'none' || handoff.status === 'skipped') return '（无）';
+  if (handoff.status === 'degraded') {
+    const shortSha = String(handoff.design_sha || '').slice(0, 7) || '未知';
+    return `读取已合并 Design PR #${handoff.design_pr}（${shortSha}）的普通 suggestions 失败（${handoff.reason || '未知原因'}）；本次继续派发，请结合已合并方案与验收条件完整核验。`;
+  }
+  if (handoff.status !== 'ok') return '（无）';
+
+  const blocking = resolveHandoffBlockingItems(handoff);
+  const blockingTotal = Math.max(blocking.length, Number.isInteger(handoff.converge_blocking_count) ? handoff.converge_blocking_count : 0);
+  const suggestions = Array.isArray(handoff.suggestions) ? handoff.suggestions : [];
+  if (!blockingTotal && !suggestions.length) return '（无）';
+
+  const shortSha = String(handoff.design_sha || '').slice(0, 7) || '未知';
+  const blocks = [];
+  let used = 0;
+
+  if (blockingTotal > 0) {
+    const fullPath = handoff.full_list_path || '.tri-agent/design-handoff/converge-blocking.json';
+    const header = [
+      `### Design 阶段 /tri-agent converge 放行未关闭阻塞项（来源 Design PR #${handoff.design_pr} @ ${shortSha}，共 ${blockingTotal} 条，Code 阶段须逐项核验闭环）`,
+      `- 放行人：\`${handoff.override?.approver || '未知'}\` · 理由：${handoff.override?.reason || '无'}`,
+      `- 完整权威清单：\`${fullPath}\``,
+    ];
+    blocks.push(...header);
+    used += header.join('\n').length;
+
+    let shown = 0;
+    for (const item of blocking) {
+      const line = `- [${item.reviewer}] \`${item.location || '未标注位置'}\`：${item.detail}`;
+      if (used + 1 + line.length > budget) break;
+      blocks.push(line);
+      used += 1 + line.length;
+      shown += 1;
+    }
+    const omitted = blockingTotal - shown;
+    if (omitted > 0) {
+      blocks.push(
+        `…（提示词展示超限已省略 ${omitted} 条；截断只影响展示，请直接从随上下文下发的 \`${fullPath}\` 读取完整清单并逐项核验，无法取得完整清单时沿用阻塞处理）`,
+      );
+      used = budget + 1;
+    }
+  }
+
+  if (suggestions.length && used < budget) {
+    if (blocks.length) {
+      blocks.push('');
+      used += 1;
+    }
+    const sHeader = `### Design 阶段改进建议（suggestions，来源 Design PR #${handoff.design_pr} @ ${shortSha}，共 ${suggestions.length} 条）`;
+    blocks.push(sHeader);
+    used += sHeader.length;
+    let shown = 0;
+    for (const item of suggestions) {
+      const line = `- [${item.reviewer}] \`${item.location || '未标注位置'}\`：${item.detail}`;
+      if (used + 1 + line.length > budget) break;
+      blocks.push(line);
+      used += 1 + line.length;
+      shown += 1;
+    }
+    const omitted = suggestions.length - shown;
+    if (omitted > 0) {
+      blocks.push(`…（另有 ${omitted} 条建议因长度预算已省略）`);
+    }
+  }
+
+  return blocks.join('\n');
+}
+
+export function formatBlockingCommentSection(blockingItems, budget = MAX_PR_COMMENT_CHARS) {
+  if (!Array.isArray(blockingItems) || !blockingItems.length) return [];
+  const limit = Number.isFinite(budget) && budget >= 0 ? budget : MAX_PR_COMMENT_CHARS;
+  const header = ['', '<details><summary>阻塞意见明细</summary>', ''];
+  const footer = ['', '</details>'];
+  const wrapperLen = header.join('\n').length + 1 + footer.join('\n').length;
+  const maxOmissionNotice = `\n…（另有 ${blockingItems.length} 条阻塞意见因总长度预算已省略；完整回执见 Actions Artifact）`;
+  if (limit < wrapperLen + maxOmissionNotice.length) {
+    const shortNote = `> 阻塞意见共 ${blockingItems.length} 条（主评论长度受限，完整明细见 Actions Artifact）。`;
+    return shortNote.length + 1 <= limit ? ['', shortNote] : [];
+  }
+  const itemBudget = limit - wrapperLen - maxOmissionNotice.length;
+  const included = [];
+  let used = 0;
+  for (const item of blockingItems) {
+    const line = `- **${item.reviewer}** · \`${item.location || '未标注位置'}\`：${item.detail}`;
+    const nextUsed = used + (included.length ? 1 : 0) + line.length;
+    if (nextUsed > itemBudget) break;
+    included.push(line);
+    used = nextUsed;
+  }
+  const omitted = blockingItems.length - included.length;
+  const out = [...header, ...included];
+  if (omitted > 0) {
+    out.push(`…（另有 ${omitted} 条阻塞意见因总长度预算已省略；完整回执见 Actions Artifact）`);
+  }
+  out.push(...footer);
+  return out;
+}
+
+export function formatSuggestionsCommentSection(
+  suggestionItems,
+  budget = SUGGESTIONS_COMMENT_BUDGET,
+  { maxTotalChars = Infinity } = {},
+) {
+  if (!Array.isArray(suggestionItems) || !suggestionItems.length) return [];
+  const baseLimit = Number.isFinite(budget) && budget >= 0 ? budget : SUGGESTIONS_COMMENT_BUDGET;
+  const header = ['', `<details><summary>改进建议与代码阶段注意事项（suggestions，共 ${suggestionItems.length} 条）</summary>`, ''];
+  const footer = ['', '</details>'];
+  const wrapperLen = header.join('\n').length + 1 + footer.join('\n').length;
+  const maxOmissionNotice = `\n…（另有 ${suggestionItems.length} 条建议因长度预算已省略；完整回执见 Actions Artifact）`;
+  let limit = baseLimit;
+  if (Number.isFinite(maxTotalChars)) {
+    const minSectionLen = wrapperLen + maxOmissionNotice.length;
+    if (maxTotalChars < minSectionLen) {
+      const shortNote = `> 改进建议（suggestions，共 ${suggestionItems.length} 条）因主评论长度预算已省略；完整回执见 Actions Artifact。`;
+      return shortNote.length + 1 <= maxTotalChars ? ['', shortNote] : [];
+    }
+    limit = Math.min(baseLimit, maxTotalChars - minSectionLen);
+  }
+  const included = [];
+  let used = 0;
+  for (const item of suggestionItems) {
+    const line = `- **${item.reviewer}** · \`${item.location || '未标注位置'}\`：${item.detail}`;
+    const nextUsed = used + (included.length ? 1 : 0) + line.length;
+    if (nextUsed > limit) break;
+    included.push(line);
+    used = nextUsed;
+  }
+  const omitted = suggestionItems.length - included.length;
+  const out = [...header, ...included];
+  if (omitted > 0) {
+    out.push(`…（另有 ${omitted} 条建议因长度预算已省略；完整回执见 Actions Artifact）`);
+  }
+  out.push(...footer);
+  return out;
+}
+
 export async function prepare(args, options = {}) {
   const config = loadConfig();
   const action = args.action;
@@ -497,6 +926,33 @@ export async function prepare(args, options = {}) {
     today: businessDate(),
     max_auto_revisions: config.max_auto_revisions,
     config,
+  };
+  const contextOut = args['context-out'] || join(WORKSPACE(), '.tri-agent/context.json');
+  const handoffDir = join(dirname(contextOut), 'design-handoff');
+  const runHandoff = async ({ issueNumber, planPath, phase, prNumber = null, headSha = '', branch = '' }) => {
+    try {
+      return await readDesignHandoff({
+        api,
+        issueNumber,
+        planPath,
+        config,
+        handoffDir,
+        retryOptions: options.handoffRetryOptions,
+      });
+    } catch (error) {
+      if (error instanceof DesignHandoffError) {
+        writeGitHubOutput({
+          handoff_blocked: 'true',
+          action: context.action,
+          phase: phase || '',
+          issue_number: issueNumber ? String(issueNumber) : '',
+          pr_number: prNumber ? String(prNumber) : '',
+          head_sha: headSha || '',
+          branch: branch || '',
+        });
+      }
+      throw error;
+    }
   };
   const existingDir = ensureDir(args['existing-dir'] || join(WORKSPACE(), '.tri-agent/existing'));
 
@@ -689,6 +1145,9 @@ export async function prepare(args, options = {}) {
       const files = (await api.getPullFiles(pr.number)).map((row) => row.filename);
       planPath = findChangedPlanFile(files, classification.issue_number);
     }
+    if (!planPath && classification.phase === 'code' && classification.branch_rule?.mode !== 'lite' && classification.issue_number) {
+      planPath = findPlanFile(classification.issue_number);
+    }
     const issue = classification.issue_number ? await api.getIssue(classification.issue_number) : null;
     Object.assign(context, {
       phase: classification.phase,
@@ -716,6 +1175,16 @@ export async function prepare(args, options = {}) {
     } else {
       context.review_min_run_id = classification.review_min_run_id ?? undefined;
       context.review_min_run_attempt = classification.review_min_run_attempt ?? undefined;
+    }
+    if (classification.phase === 'code' && classification.branch_rule?.mode !== 'lite') {
+      context.design_handoff = await runHandoff({
+        issueNumber: classification.issue_number,
+        planPath,
+        phase: classification.phase,
+        prNumber: pr.number,
+        headSha: pr.head.sha,
+        branch: pr.head.ref,
+      });
     }
   } else {
     const issueNumber = Number(args.issue);
@@ -813,9 +1282,18 @@ export async function prepare(args, options = {}) {
         console.log(`ℹ️ 检测到 PR #${existingPr.number} 的 ${blocking.length} 条阻塞意见，准备续做第 ${revisionsUsed + 1} 次自动修订`);
       }
     }
+    if (phase === 'code' && !lite) {
+      context.design_handoff = await runHandoff({
+        issueNumber,
+        planPath,
+        phase,
+        prNumber: context.retry_pr_number || null,
+        headSha: context.retry_sha || '',
+        branch: context.branch,
+      });
+    }
   }
 
-  const contextOut = args['context-out'] || join(WORKSPACE(), '.tri-agent/context.json');
   ensureDir(dirname(contextOut));
   writeFileSync(contextOut, `${JSON.stringify(context, null, 2)}\n`);
   writeGitHubOutput({
@@ -833,6 +1311,7 @@ export async function prepare(args, options = {}) {
     full_review: String(Boolean(context.full_review)),
     review_min_run_id: Number.isInteger(context.review_min_run_id) ? String(context.review_min_run_id) : undefined,
     review_min_run_attempt: Number.isInteger(context.review_min_run_attempt) ? String(context.review_min_run_attempt) : undefined,
+    handoff_blocked: 'false',
   });
   console.log(JSON.stringify(context, null, 2));
 }
@@ -865,16 +1344,28 @@ export function renderPrompt(args) {
   vars.PROJECT_RULES = PROJECT_RULES;
   vars.PLAN_PATH = planPath || '（无）';
   vars.PLAN_CONTENT = planPath ? readText(join(WORKSPACE(), planPath)) : '（无）';
-  if (context.previous_review) {
-    const prev = context.previous_review;
-    const reviewer = args.reviewer ? String(args.reviewer) : '';
+  const reviewer = args.reviewer ? String(args.reviewer) : '';
+  const prev = context.previous_review && typeof context.previous_review === 'object' ? context.previous_review : null;
+  const rawSelfSha = reviewer && prev?.sources && typeof prev.sources === 'object'
+    ? prev.sources[reviewer]
+    : null;
+  const selfPrevSha = typeof rawSelfSha === 'string' && /^[0-9a-f]{40}$/i.test(rawSelfSha)
+    ? rawSelfSha
+    : null;
+  const revisionsUsedNum = Number.isInteger(context.revisions_used) ? context.revisions_used : 0;
+  const maxAutoRevisionsNum = Number.isInteger(context.max_auto_revisions)
+    ? context.max_auto_revisions
+    : (Number.isInteger(context.config?.max_auto_revisions) ? context.config.max_auto_revisions : 1);
+  vars.REVISIONS_USED = String(revisionsUsedNum);
+  vars.MAX_AUTO_REVISIONS = String(maxAutoRevisionsNum);
+  vars.SELF_PREVIOUS_SHA = selfPrevSha ? `\`${selfPrevSha}\`` : '无（首审）';
+  vars.REVIEW_TYPE = selfPrevSha ? '复审（聚焦上轮阻塞与增量改动）' : '首审（完整独立审核）';
+  vars.DESIGN_HANDOFF_NOTES = formatDesignHandoffNotes(context.design_handoff);
+  if (prev) {
     const renderedPrev = reviewer
       ? {
         ...prev,
-        self_previous_sha: prev.sources && typeof prev.sources === 'object'
-          && typeof prev.sources[reviewer] === 'string' && prev.sources[reviewer]
-          ? prev.sources[reviewer]
-          : null,
+        self_previous_sha: selfPrevSha,
       }
       : prev;
     vars.PREVIOUS_REVIEW = JSON.stringify(renderedPrev, null, 2);
@@ -1142,7 +1633,7 @@ function parseReceiptFile(file) {
   }
 }
 
-export function archive(args) {
+export function archive(args, options = {}) {
   const action = args.action;
   const phase = args.phase;
   const builder = args.builder;
@@ -1265,7 +1756,8 @@ export function archive(args) {
 
   const valid = reviewers.filter((reviewer) => records[reviewer]?.valid);
   const blockingTotal = valid.reduce((sum, reviewer) => sum + records[reviewer].receipt.blocking.length, 0);
-  const approved = valid.length === reviewers.length && valid.every((reviewer) => records[reviewer].receipt.verdict === 'APPROVE' && records[reviewer].receipt.blocking.length === 0);
+  const approvedCount = valid.filter((reviewer) => records[reviewer].receipt.verdict === 'APPROVE' && records[reviewer].receipt.blocking.length === 0).length;
+  const approved = valid.length === reviewers.length && approvedCount === reviewers.length;
   const paused = valid.length < reviewers.length;
   const maxRevisions = args['max-revisions'] === undefined ? 1 : Number(args['max-revisions']);
   const canRevise = !paused && !approved && revisionsUsed < maxRevisions;
@@ -1290,7 +1782,7 @@ export function archive(args) {
   };
   writeFileSync(args['summary-out'] || join(WORKSPACE(), '.tri-agent/summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
 
-  const lines = [
+  const headerLines = [
     `## 三工具双审汇总（第 ${round} 轮）`,
     '',
     `- 目标提交：\`${sha}\``,
@@ -1304,39 +1796,57 @@ export function archive(args) {
   for (const reviewer of reviewers) {
     const record = records[reviewer];
     if (!record?.valid) {
-      lines.push(`| ${reviewer} | 未取得有效回执 | — | — | — |`);
+      headerLines.push(`| ${reviewer} | 未取得有效回执 | — | — | — |`);
     } else {
       const receipt = record.receipt;
-      lines.push(`| ${reviewer} | ${receipt.verdict} | ${receipt.blocking.length} | ${receipt.suggestions.length} | ${record.source} |`);
+      headerLines.push(`| ${reviewer} | ${receipt.verdict} | ${receipt.blocking.length} | ${receipt.suggestions.length} | ${record.source} |`);
     }
   }
-  const blockingItems = valid.flatMap((reviewer) => records[reviewer].receipt.blocking.map((item) => ({ reviewer, ...item })));
-  if (blockingItems.length) {
-    lines.push('', '<details><summary>阻塞意见明细</summary>', '');
-    for (const item of blockingItems) {
-      lines.push(`- **${item.reviewer}** · \`${item.location || '未标注位置'}\`：${item.detail}`);
-    }
-    lines.push('', '</details>');
-  }
+  const footerLines = [];
   const invalidReasons = reviewers.flatMap((reviewer) => records[reviewer]?.errors || []);
   if (invalidReasons.length) {
-    lines.push('', '### 未收齐原因', '');
-    for (const reason of invalidReasons) lines.push(`- ${reason}`);
+    footerLines.push('', '### 未收齐原因', '');
+    for (const reason of invalidReasons) footerLines.push(`- ${reason}`);
   }
-  lines.push('');
+  footerLines.push('');
   if (approved) {
-    lines.push('**双审通过**：两家 Reviewer 均对当前 head_sha 给出 APPROVE 且无阻塞意见。请维护者核对后进行人工合并。');
+    footerLines.push('**双审通过**：两家 Reviewer 均对当前 head_sha 给出 APPROVE 且无阻塞意见。请维护者核对后进行人工合并。');
   } else if (paused) {
-    lines.push('**暂停**：尚未收齐两位法定 Reviewer 的有效回执，本次不消耗自动修订额度。恢复后执行 `review_pr` 仅补跑缺席或失败方。');
+    footerLines.push('**暂停**：尚未收齐两位法定 Reviewer 的有效回执，本次不消耗自动修订额度。恢复后执行 `review_pr` 仅补跑缺席或失败方。');
   } else if (canRevise) {
-    lines.push(`**自动修订**：存在阻塞意见，将进行第 ${round} 次自动修订。成功推送后计数，并触发新提交的 CI 和两家重新审核。`);
+    footerLines.push(`**自动修订**：存在阻塞意见，将进行第 ${round} 次自动修订。成功推送后计数，并触发新提交的 CI 和两家重新审核。`);
   } else {
-    lines.push('**停止自动修订**：已达自动修订上限，仍有阻塞意见。请维护者在当前 PR 分支修正后执行 `review_pr`，核对新提交的两项检查。');
+    footerLines.push('**停止自动修订**：已达自动修订上限，仍有阻塞意见。请维护者在当前 PR 分支修正后执行 `review_pr`，核对新提交的两项检查。');
+    if (phase === 'design' && !paused && approvedCount >= 1) {
+      footerLines.push(
+        `- **收敛止损提示**：当前方案提交已收齐双审有效回执且至少一方给出 \`APPROVE\`；若核实剩余阻塞属实现细节或范围分歧且当前方案方向已收敛，维护者可回复 \`/tri-agent converge ${sha.slice(0, 7)} <理由>\` 放行，并在后续 Code 阶段自动带入未关闭阻塞项逐项核验。`,
+      );
+    }
   }
-  lines.push('', `- 关联议题：Relates to #${issueNumber}`, `- 运行：${args['run-url'] || ''}`);
+  footerLines.push('', `- 关联议题：Relates to #${issueNumber}`, `- 运行：${args['run-url'] || ''}`);
+
+  const commentLimit = Number.isFinite(options.maxCommentChars) && options.maxCommentChars > 0
+    ? options.maxCommentChars
+    : MAX_PR_COMMENT_CHARS;
+  const fixedChars = headerLines.join('\n').length + footerLines.join('\n').length + 4;
+  const detailBudget = Math.max(0, commentLimit - fixedChars);
+
+  const blockingItems = valid.flatMap((reviewer) => records[reviewer].receipt.blocking.map((item) => ({ reviewer, ...item })));
+  const blockingSection = formatBlockingCommentSection(blockingItems, detailBudget);
+  const blockingLen = blockingSection.length ? blockingSection.join('\n').length + 1 : 0;
+  const remainingForSuggestions = Math.max(0, detailBudget - blockingLen);
+
+  const suggestionItems = valid.flatMap((reviewer) => (records[reviewer].receipt.suggestions || []).map((item) => ({ reviewer, ...item })));
+  const suggestionSection = formatSuggestionsCommentSection(
+    suggestionItems,
+    options.suggestionsCommentBudget ?? SUGGESTIONS_COMMENT_BUDGET,
+    { maxTotalChars: remainingForSuggestions },
+  );
+
+  const lines = [...headerLines, ...blockingSection, ...suggestionSection, ...footerLines];
   const comment = `${lines.join('\n')}\n`;
-  const safeComment = comment.length > 60000
-    ? `${comment.slice(0, 59000)}\n\n…（汇总过长已截断；完整回执见 Actions Artifact）\n`
+  const safeComment = comment.length > commentLimit
+    ? `${comment.slice(0, Math.max(0, commentLimit - 80))}\n\n…（汇总过长已截断；完整回执见 Actions Artifact）\n`
     : comment;
   writeFileSync(args['comment-out'] || join(WORKSPACE(), '.tri-agent/comment.md'), safeComment);
 

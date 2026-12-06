@@ -16,6 +16,7 @@ const messages = {
   runner_queue_timeout: ['自托管 Runner 长时间排队', '查看运行和 Runner 状态，恢复连接或等待当前任务结束。'],
   merge_failed: ['设计 PR 合并请求失败', '核对 PR 是否已合并，再重跑合并检查。'],
   handoff_failed: ['设计合并后的开发接力未确认', '先查是否已有开发运行。若 GitHub 已明确拒绝派发，重跑合并检查；结果不明时核实后从手动入口恢复。'],
+  design_handoff_failed: ['设计到代码交接未完成，已保持阻塞', '无法取得完整设计回执或确认 converge 放行状态，请核对设计 PR 回执与放行记录后重跑。'],
   no_changes: ['待维护者裁定 · 无可发布变更', '请核对 Builder 理由和仍待处理的评审意见。'],
   revisions_exhausted: ['自动修订次数用尽', '人工修改当前分支，再执行 review_pr。'],
   login_required: ['模型订阅登录失效', '恢复对应 CLI 的订阅登录后重跑原阶段。'],
@@ -55,7 +56,7 @@ export async function notifyAutomation({
   } }),
 }) {
   if (!Object.hasOwn(messages, kind)) return false;
-  if (!notifier && kind !== 'no_changes') {
+  if (!notifier && kind !== 'no_changes' && kind !== 'design_handoff_failed') {
     console.log('研发通知未配置 PushPlus');
     return false;
   }
@@ -66,7 +67,7 @@ export async function notifyAutomation({
     .filter(Boolean).join(':') || 'issue';
   const runKey = /^[1-9][0-9]*$/.test(runId || '') ? String(runId) : '';
   if (kind === 'runner_queue_timeout' && !runKey) return false;
-  const perRun = kind === 'runner_queue_timeout' || kind === 'no_changes';
+  const perRun = kind === 'runner_queue_timeout' || kind === 'no_changes' || kind === 'design_handoff_failed';
   const fingerprint = perRun && runKey ? `run-${runKey}` : head || issueKey;
   const marker = `<!-- tri-agent-alert:${kind}:${fingerprint} -->`;
   const [title, advice] = messages[kind];

@@ -11,6 +11,7 @@
 #
 # 可覆盖的模型环境变量（默认使用各 CLI 自身订阅默认模型）：
 #   TRI_AGENT_CODEX_MODEL
+#   TRI_AGENT_CODEX_EFFORT（未设置时沿用 Codex CLI 的配置和默认行为）
 #   TRI_AGENT_AGY_MODEL
 #   TRI_AGENT_AGY_EFFORT
 #   TRI_AGENT_OPENCODE_MODEL（必须是 opencode-go/ 前缀的 Go 订阅模型）
@@ -87,6 +88,15 @@ run_codex() {
   [ "$ROLE" = "builder" ] && sandbox="workspace-write"
   local cmd=("$BIN" exec --sandbox "$sandbox" --skip-git-repo-check --color never -C "$WORKDIR")
   if [ -n "${TRI_AGENT_CODEX_MODEL:-}" ]; then cmd+=(-m "$TRI_AGENT_CODEX_MODEL"); fi
+  if [ -n "${TRI_AGENT_CODEX_EFFORT:-}" ]; then
+    # 与 install-runner.sh 的 Codex 档位格式保持一致。
+    local effort_pattern='^[a-z][a-z0-9_-]{0,31}$'
+    if [[ "$TRI_AGENT_CODEX_EFFORT" == default || ! "$TRI_AGENT_CODEX_EFFORT" =~ $effort_pattern ]]; then
+      printf 'error: Codex 思考等级配置无效\n' > "$LOG"
+      return 2
+    fi
+    cmd+=(-c "model_reasoning_effort=\"${TRI_AGENT_CODEX_EFFORT}\"")
+  fi
   cmd+=(-o "$OUT" -)
   ( cd "$WORKDIR" && "${cmd[@]}" < "$PROMPT" > "$LOG" 2>&1 )
 }
@@ -94,9 +104,9 @@ run_codex() {
 run_agy() {
   local mode="plan"
   [ "$ROLE" = "builder" ] && mode="accept-edits"
-  local prompt_text
-  prompt_text="$(cat "$PROMPT")"
-  local cmd=("$BIN" -p "$prompt_text" --mode "$mode" --output-format text --sandbox)
+  # agy 的 -p/--print 接收单个参数；大提示词会触发 Linux 单参数上限（MAX_ARG_STRLEN）。
+  # 使用 stream-json stdin 传提示词，并解析 result.response 作为最终输出。
+  local cmd=("$BIN" --print= --input-format stream-json --output-format stream-json --mode "$mode" --sandbox)
   if [ "$ROLE" = "reviewer" ]; then
     # 无头 Reviewer 无法交互确认命令；仅授予提示词约定的只读命令，写操作仍由 plan + sandbox 阻断。
     cmd+=(--settings '{"permissions":{"allow":["command(git diff)","command(git status)","command(git log)","command(git show)","command(git rev-parse)","command(rg)"]}}')
@@ -104,7 +114,53 @@ run_agy() {
   if [ -n "${TRI_AGENT_AGY_MODEL:-}" ]; then cmd+=(--model "$TRI_AGENT_AGY_MODEL"); fi
   if [ -n "${TRI_AGENT_AGY_EFFORT:-}" ]; then cmd+=(--effort "$TRI_AGENT_AGY_EFFORT"); fi
   # 不启用 --dangerously-skip-permissions：Builder 依赖 accept-edits，Reviewer 依赖 sandbox + plan + 只读命令白名单。
-  ( cd "$WORKDIR" && "${cmd[@]}" </dev/null > "$OUT" 2> "$LOG" )
+  ( cd "$WORKDIR" && python3 - "$PROMPT" "$OUT" "$LOG" "${cmd[@]}" <<'PY'
+import json
+import subprocess
+import sys
+
+prompt_path, out_path, log_path, *cmd = sys.argv[1:]
+with open(prompt_path, encoding='utf-8') as fh:
+    prompt = fh.read()
+proc = subprocess.Popen(
+    cmd,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    encoding='utf-8',
+    errors='replace',
+)
+try:
+    proc.stdin.write(json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n')
+    proc.stdin.close()
+except BrokenPipeError:
+    pass
+response = None
+status = None
+error = ''
+with open(log_path, 'w', encoding='utf-8') as log:
+    for line in proc.stdout:
+        log.write(line)
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get('event') == 'result':
+            result = event.get('result') or {}
+            status = result.get('status')
+            response = result.get('response')
+            error = result.get('error') or ''
+code = proc.wait()
+if code == 0 and status == 'SUCCESS' and response is not None:
+    with open(out_path, 'w', encoding='utf-8') as fh:
+        fh.write(response)
+    sys.exit(0)
+if error:
+    print(error, file=sys.stderr)
+sys.exit(code if code else 1)
+PY
+  )
 }
 
 run_opencode() {

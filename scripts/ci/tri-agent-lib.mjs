@@ -28,6 +28,8 @@ export const RECEIPT_SCHEMA = 2;
 export const DEFAULT_PATCH_CONFIRM_GRACE_MS = 15000;
 export const DEFAULT_STATUS_CLOSE_RETRIES = 3;
 export const DEFAULT_STATUS_CLOSE_RETRY_DELAY_MS = 200;
+export const DEFAULT_TRANSIENT_RETRIES = 3;
+export const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 200;
 const MARKER_RE = /<!--\s*tri-agent-managed\s*\r?\n([\s\S]*?)-->/;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 
@@ -137,6 +139,48 @@ export function parseDesignConvergeCommand(body) {
   const reason = match[2].trim();
   if (!reason) return null;
   return { sha: match[1].toLowerCase(), reason };
+}
+
+/** 在评论列表中匹配当前 headSha 且时间严格晚于 latestBlockingMs 的合法维护者 converge 指令。 */
+export function findValidDesignConvergeComment({ comments, headSha, approvers, latestBlockingMs }) {
+  if (!headSha || !Array.isArray(approvers) || !approvers.length || !Number.isFinite(latestBlockingMs)) {
+    return null;
+  }
+  const headLower = String(headSha).toLowerCase();
+  const ordered = [...(Array.isArray(comments) ? comments : [])]
+    .sort((a, b) => Number(b?.id || 0) - Number(a?.id || 0));
+  for (const comment of ordered) {
+    if (comment?.user?.type !== 'User') continue;
+    const login = String(comment.user.login || '');
+    if (!approvers.some((name) => name.toLowerCase() === login.toLowerCase())) continue;
+    const parsed = parseDesignConvergeCommand(comment.body);
+    if (!parsed || !headLower.startsWith(parsed.sha)) continue;
+    const commentMs = Date.parse(comment.created_at || '');
+    if (!Number.isFinite(commentMs) || commentMs <= latestBlockingMs) continue;
+    return {
+      approver: login,
+      sha: parsed.sha,
+      comment_id: comment.id ?? null,
+      created_at: comment.created_at,
+      reason: parsed.reason,
+    };
+  }
+  return null;
+}
+
+/** 检测当前 headSha 是否存在白名单人类维护者发表的 converge 候选命令（不要求完整时间戳）。 */
+export function hasDesignConvergeCandidate({ comments, headSha, approvers }) {
+  if (!headSha || !Array.isArray(approvers) || !approvers.length || !Array.isArray(comments)) {
+    return false;
+  }
+  const headLower = String(headSha).toLowerCase();
+  return comments.some((comment) => {
+    if (comment?.user?.type !== 'User') return false;
+    const login = String(comment.user.login || '');
+    if (!approvers.some((name) => name.toLowerCase() === login.toLowerCase())) return false;
+    const parsed = parseDesignConvergeCommand(comment.body);
+    return Boolean(parsed && headLower.startsWith(parsed.sha));
+  });
 }
 
 export function renderManagedMarker(marker) {
@@ -559,6 +603,38 @@ export class GitHubApiError extends Error {
   }
 }
 
+export function isTransientError(error) {
+  return Boolean(
+    error
+    && error.name !== 'SyntaxError'
+    && error.code !== 'DESIGN_HANDOFF_BLOCKED'
+    && (!error.status || error.status >= 500 || error.status === 429),
+  );
+}
+
+export async function withTransientRetry(fn, {
+  maxAttempts = DEFAULT_TRANSIENT_RETRIES,
+  delayMs = DEFAULT_TRANSIENT_RETRY_DELAY_MS,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  shouldRetry = isTransientError,
+} = {}) {
+  const attempts = Number.isInteger(maxAttempts) && maxAttempts > 0 ? maxAttempts : 1;
+  const waitMs = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 0;
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (error) {
+      lastError = error;
+      if (attempt >= attempts || !shouldRetry(error)) {
+        throw error;
+      }
+      if (waitMs > 0) await sleep(waitMs);
+    }
+  }
+  throw lastError;
+}
+
 export class GitHubApi {
   constructor({ repo, token, fetchImpl = globalThis.fetch, apiBase = process.env.GITHUB_API_URL || 'https://api.github.com' } = {}) {
     if (!repo || !/^[^/]+\/[^/]+$/.test(repo)) throw new Error(`仓库名无效：${repo}`);
@@ -762,6 +838,25 @@ export class GitHubApi {
     return (data?.artifacts || []).filter((row) => row.name === name);
   }
 
+  async listPullsForCommit(sha) {
+    return this.request('GET', `/repos/${this.repo}/commits/${sha}/pulls?per_page=20`);
+  }
+
+  async listClosedPulls({ base = 'main', maxPages = 20 } = {}) {
+    const out = [];
+    const pages = Number.isInteger(maxPages) && maxPages > 0 ? maxPages : 20;
+    for (let page = 1; page <= pages; page++) {
+      const rows = await this.request(
+        'GET',
+        `/repos/${this.repo}/pulls?state=closed&base=${encodeURIComponent(base)}&sort=updated&direction=desc&per_page=100&page=${page}`,
+      );
+      if (!Array.isArray(rows)) break;
+      out.push(...rows);
+      if (rows.length < 100) break;
+    }
+    return out;
+  }
+
   async deleteArtifact(id) {
     await this.request('DELETE', `/repos/${this.repo}/actions/artifacts/${id}`);
   }
@@ -771,11 +866,11 @@ export class GitHubApi {
     let res = await this.fetchImpl(url, { headers: this.authHeaders(), redirect: 'manual' });
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get('location');
-      if (!location) throw new Error('回执下载重定向缺少 Location');
+      if (!location) throw new GitHubApiError(res.status, '回执下载重定向缺少 Location');
       // 不向对象存储转发 Authorization 头
       res = await this.fetchImpl(location, { redirect: 'follow' });
     }
-    if (!res.ok) throw new Error(`下载回执 Artifact 失败（HTTP ${res.status}）`);
+    if (!res.ok) throw new GitHubApiError(res.status, `下载回执 Artifact 失败（HTTP ${res.status}）`);
     return Buffer.from(await res.arrayBuffer());
   }
 
@@ -790,42 +885,47 @@ export class GitHubApi {
     try {
       artifacts = await this.listArtifacts(name);
     } catch (error) {
-      return { ok: false, reason: `读取回执失败：${error.message}` };
+      return { ok: false, reason: `读取回执失败：${error.message}`, transient: isTransientError(error) };
     }
-    if (!artifacts.length) return { ok: false, reason: `${reviewer} 回执缺失` };
+    if (!artifacts.length) return { ok: false, reason: `${reviewer} 回执缺失`, transient: false };
     const artifact = [...artifacts].sort((a, b) => Number(b.id) - Number(a.id))[0];
-    if (artifact.expired) return { ok: false, reason: `${reviewer} 回执 Artifact 已过期` };
+    if (artifact.expired) return { ok: false, reason: `${reviewer} 回执 Artifact 已过期`, transient: false };
     const run = artifact.workflow_run || {};
     if (!Number.isInteger(run.id) || run.id <= 0) {
-      return { ok: false, reason: `${reviewer} 回执缺少来源运行 id` };
+      return { ok: false, reason: `${reviewer} 回执缺少来源运行 id`, transient: false };
     }
     // 不能用归档运行编号提前判定下限：较早的普通补审运行可能刚刷新了合法审核的封装，
     // 真实下限在解析回执后按原审核身份 review_run_id/review_run_attempt 判定。
     if (run.head_branch !== 'main') {
-      return { ok: false, reason: `${reviewer} 回执来源分支非 main` };
+      return { ok: false, reason: `${reviewer} 回执来源分支非 main`, transient: false };
     }
     let workflowRun;
     try {
       workflowRun = await this.getWorkflowRun(run.id);
     } catch (error) {
-      return { ok: false, reason: `${reviewer} 回执来源运行读取失败：${error.message}` };
+      return { ok: false, reason: `${reviewer} 回执来源运行读取失败：${error.message}`, transient: isTransientError(error) };
     }
     if (workflowRun?.path !== '.github/workflows/tri-agent-dev.yml') {
-      return { ok: false, reason: `${reviewer} 回执来源工作流不符` };
+      return { ok: false, reason: `${reviewer} 回执来源工作流不符`, transient: false };
+    }
+    let zip;
+    try {
+      zip = await this.downloadArtifactZip(artifact.id);
+    } catch (error) {
+      return { ok: false, reason: `${reviewer} 回执读取失败：${error.message}`, transient: isTransientError(error) };
     }
     let parsed;
     try {
-      const zip = await this.downloadArtifactZip(artifact.id);
       const entry = readZipEntry(zip, 'receipt.json');
       if (!entry) throw new Error('Artifact 内缺少 receipt.json');
       parsed = JSON.parse(entry.data.toString('utf8'));
     } catch (error) {
-      return { ok: false, reason: `${reviewer} 回执读取失败：${error.message}` };
+      return { ok: false, reason: `${reviewer} 回执读取失败：${error.message}`, transient: false };
     }
     const validated = validateReceipt(parsed, { pr_number: prNumber, checked_out_sha: sha, phase, builder, reviewer, issue_number: issueNumber });
-    if (!validated.ok) return { ok: false, reason: `${reviewer} 回执无效：${validated.errors[0]}` };
+    if (!validated.ok) return { ok: false, reason: `${reviewer} 回执无效：${validated.errors[0]}`, transient: false };
     if (validated.receipt.run_id !== run.id) {
-      return { ok: false, reason: `${reviewer} 回执 run_id 与来源运行不一致` };
+      return { ok: false, reason: `${reviewer} 回执 run_id 与来源运行不一致`, transient: false };
     }
     // 轮次下限按原始审核身份判定：仅重跑归档时封装运行/尝试会更新，
     // 必须回看 review_run_id/review_run_attempt；旧格式缺失时回填原 run_id/run_attempt。
@@ -838,10 +938,10 @@ export class GitHubApi {
     if (minRunId !== null) {
       const minAttempt = Number.isInteger(minRunAttempt) && minRunAttempt > 0 ? minRunAttempt : 1;
       if (reviewIdentityId < minRunId) {
-        return { ok: false, reason: `${reviewer} 回执来源运行早于全量复审基线` };
+        return { ok: false, reason: `${reviewer} 回执来源运行早于全量复审基线`, transient: false };
       }
       if (reviewIdentityId === minRunId && reviewIdentityAttempt < minAttempt) {
-        return { ok: false, reason: `${reviewer} 回执来源尝试早于全量复审基线` };
+        return { ok: false, reason: `${reviewer} 回执来源尝试早于全量复审基线`, transient: false };
       }
     }
     return { ok: true, receipt: validated.receipt, artifact };
