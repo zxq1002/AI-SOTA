@@ -719,6 +719,35 @@ class LiveDiscussionGroup(unittest.TestCase):
     def tearDownClass(cls):
         cls.box.close()
 
+    def test_interpretation_runner_plans_pass_locked_verify(self):
+        defaults = json.loads(worker.MODEL_DEFAULTS.read_text(encoding="utf-8"))
+        bindings = [
+            {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high", "routeId": "native",
+             "routeRevision": "1", "originVendor": "anthropic", "modelFamily": "claude",
+             "canonicalOriginKey": "anthropic:claude", "originAssurance": "approved-route"},
+            {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high", "routeId": "native",
+             "routeRevision": "1", "originVendor": "openai", "modelFamily": "gpt",
+             "canonicalOriginKey": "openai:gpt", "originAssurance": "approved-route"},
+            {"runnerType": "agy", "modelId": "gemini-3.8-flash-high", "effort": "high", "routeId": "native",
+             "routeRevision": "1", "originVendor": "google", "modelFamily": "gemini",
+             "canonicalOriginKey": "google:gemini", "originAssurance": "approved-route"},
+            {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+             "upstreamProviderId": "opencode-go", "routeId": "native", "routeRevision": "1",
+             "originVendor": "zhipu", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm",
+             "originAssurance": "approved-route"},
+        ]
+        for binding in bindings:
+            seats_doc, plan = worker.build_interpretation_seats_config(binding, defaults)
+            cfg = self.box.base / "interp-seats.json"
+            plan_file = self.box.base / "interp-plan.json"
+            cfg.write_text(json.dumps(seats_doc), encoding="utf-8")
+            plan_file.write_text(json.dumps(plan), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(self.box.root / "scripts/lib/council-plugin.py"), "verify", str(cfg), str(plan_file)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, f"{binding['runnerType']}: {result.stderr}")
+
     def test_verifier_delivery_sample_extracts_objections(self):
         """提示词要求交付的无序列表格式必须能被锁定解析器逐条定位，不触发兜底。"""
         spec = importlib.util.spec_from_file_location(
