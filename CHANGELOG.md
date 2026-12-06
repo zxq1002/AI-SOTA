@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.56.1 · 更新日期 2026-12-06 · 返回 [README](README.md)
+> 当前版本 v1.56.2 · 更新日期 2026-12-06 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.56.2 | 2026-12-06 | 加固 Antigravity `stream-json` stdin 封装（PR #179 后续收口）：`scripts/ci/run-agent.sh` 改用匿名临时文件承载大提示词作为 `stdin` 消除双管道死锁，并经 `Popen(cwd=...)` 保留相对路径解析一致；解析事件时防御非 `dict` JSON 行与非字符串 `response`；失败分类对 `antigravity` 仅提取 `result`/`error` 事件与非 JSON 诊断行，避免工具流源码中的 `401`/`429` 误判为登录或额度故障。补齐 `test/run-agent.test.js` 回归测试。 |
 | v1.56.1 | 2026-12-06 | 修复 Antigravity Runner 将提示词作为单个命令行参数传递时触发 `Argument list too long` 的问题：`scripts/ci/run-agent.sh` 改用 `agy --input-format stream-json` 从 stdin 传入提示词，并解析 `result.response` 作为最终输出；保留 Builder/Reviewer 权限、模型、档位、超时与错误分类行为。新增超长提示词回归测试（Relates to #142）。 |
 | v1.56.0 | 2026-12-06 | 优化三工具设计阶段收敛、交接与篇幅告警（`Relates to #175`）：① `scripts/ci/tri-agent-control.mjs` 的 `archive()` 先为汇总头、门禁结论、收敛止损提示、Issue 引用与运行链接预留完整空间，再按完整条目填充阻塞明细与独立长度预算的 `suggestions` 折叠区；止损提示仅在 `phase === 'design'` 且当前 SHA 已收齐双审有效回执、至少一方 `APPROVE` 且进入 `escalated` 时展示；② Code 阶段首次开发、断点续做与独立 `review_pr` 统一通过 `readDesignHandoff` 优先沿方案引入提交定位已合并 Design PR 最终受审 `head.sha` 与权威回执（来源 PR 无法确认时按状态未知 Fail-Closed 阻塞）：先读回执、双审直接通过时直接交接 `suggestions`（不受评论接口故障阻断），普通 `suggestions` 读取失败仅在确认非放行双绿后显式记录原因降级派发，`/tri-agent converge` 放行自动固化全部未关闭 `blocking` 至单一本地清单 `.tri-agent/design-handoff/converge-blocking.json`（提示词截断仅影响展示，Code Builder/Reviewer 须取得完整清单逐项核验），同 SHA 全量复审作废旧放行，瞬态错误有界重试耗尽或无法确认状态保持阻塞并经 `tri-agent-notify.mjs`（`design_handoff_failed`）告警；③ `scripts/ci/check-design-docs.mjs` 新增非阻断篇幅软告警（超过 `35,000` 字符或代码块累计超过 `80` 行输出 `::warning::`），保留 `200KB` 硬上限与现有硬门禁；④ `.github/prompts/{design,dev,review-design,review-code}.md` 收敛方案抽象层级、新增 `Deferred to Code` 章节，并在复审提示注入 `REVIEW_TYPE`、`REVISIONS_USED`/`MAX_AUTO_REVISIONS`、`SELF_PREVIOUS_SHA` 区分首审与聚焦复审。补齐回归测试与 `#141`、`#168`、`#142`、`#147` 历史案例回放。仅控制面脚本、工作流、提示词、文档与测试调整，无运行时或数据库迁移变更。 |
 | v1.55.2 | 2026-12-06 | 修复自托管 Runner 的 Codex 思考等级配置与查询（PR #177）。安装与运维支持 `--codex-effort`，预检、Builder 和 Reviewer 共用档位。模型目录显示建议默认档位及支持档位，旧配置继续沿用 Codex CLI 默认行为。 |

@@ -114,45 +114,51 @@ run_agy() {
   if [ -n "${TRI_AGENT_AGY_MODEL:-}" ]; then cmd+=(--model "$TRI_AGENT_AGY_MODEL"); fi
   if [ -n "${TRI_AGENT_AGY_EFFORT:-}" ]; then cmd+=(--effort "$TRI_AGENT_AGY_EFFORT"); fi
   # 不启用 --dangerously-skip-permissions：Builder 依赖 accept-edits，Reviewer 依赖 sandbox + plan + 只读命令白名单。
-  ( cd "$WORKDIR" && python3 - "$PROMPT" "$OUT" "$LOG" "${cmd[@]}" <<'PY'
+  python3 - "$WORKDIR" "$PROMPT" "$OUT" "$LOG" "${cmd[@]}" <<'PY'
 import json
 import subprocess
 import sys
+import tempfile
 
-prompt_path, out_path, log_path, *cmd = sys.argv[1:]
+workdir, prompt_path, out_path, log_path, *cmd = sys.argv[1:]
 with open(prompt_path, encoding='utf-8') as fh:
     prompt = fh.read()
-proc = subprocess.Popen(
-    cmd,
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    text=True,
-    encoding='utf-8',
-    errors='replace',
-)
-try:
-    proc.stdin.write(json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n')
-    proc.stdin.close()
-except BrokenPipeError:
-    pass
 response = None
 status = None
 error = ''
-with open(log_path, 'w', encoding='utf-8') as log:
-    for line in proc.stdout:
-        log.write(line)
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if event.get('event') == 'result':
-            result = event.get('result') or {}
+# 匿名临时文件承载大提示词作为 stdin，避免同步写管道与 stdout/stderr 并发输出产生双管道死锁。
+with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as stdin_fh:
+    stdin_fh.write(json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n')
+    stdin_fh.flush()
+    stdin_fh.seek(0)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=workdir,
+        stdin=stdin_fh,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    with open(log_path, 'w', encoding='utf-8') as log:
+        for line in proc.stdout:
+            log.write(line)
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get('event') != 'result':
+                continue
+            result = event.get('result')
+            if not isinstance(result, dict):
+                continue
             status = result.get('status')
             response = result.get('response')
-            error = result.get('error') or ''
-code = proc.wait()
-if code == 0 and status == 'SUCCESS' and response is not None:
+            err = result.get('error')
+            error = err if isinstance(err, str) else (json.dumps(err, ensure_ascii=False) if err else '')
+    code = proc.wait()
+if code == 0 and status == 'SUCCESS' and isinstance(response, str):
     with open(out_path, 'w', encoding='utf-8') as fh:
         fh.write(response)
     sys.exit(0)
@@ -160,7 +166,6 @@ if error:
     print(error, file=sys.stderr)
 sys.exit(code if code else 1)
 PY
-  )
 }
 
 run_opencode() {
@@ -199,6 +204,41 @@ if [ "$code" -ne 0 ]; then
   if [ "$AGENT" = codex ]; then
     # Codex 的日志还包含工具输出和所读源码，只用末条 CLI 错误诊断分类。
     combined="$(grep -Ei '^(error:|not logged in([[:space:].]|$))' "$LOG" | tail -n 1 || true)"
+  elif [ "$AGENT" = antigravity ]; then
+    # Antigravity 的 stream-json 日志包含工具输出与所读源码，只提取 result/error 事件及非 JSON 诊断行。
+    combined="$(python3 - "$LOG" <<'PY'
+import json
+import sys
+
+diags = []
+try:
+    with open(sys.argv[1], encoding='utf-8', errors='replace') as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                diags.append(line)
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = event.get('event')
+            if kind == 'result':
+                result = event.get('result')
+                if isinstance(result, dict) and result.get('error'):
+                    err = result['error']
+                    diags.append(err if isinstance(err, str) else json.dumps(err, ensure_ascii=False))
+            elif kind == 'error':
+                err = event.get('error') or event.get('message')
+                if err:
+                    diags.append(err if isinstance(err, str) else json.dumps(err, ensure_ascii=False))
+except OSError:
+    pass
+print('\n'.join(diags))
+PY
+    )"
   else
     combined="$(printf '%s\n%s' "$(cat "$LOG" 2>/dev/null || true)" "$(cat "$OUT" 2>/dev/null || true)")"
   fi
