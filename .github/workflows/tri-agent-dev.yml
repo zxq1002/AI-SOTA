@@ -84,6 +84,7 @@ jobs:
       revisions_used: ${{ steps.prepare.outputs.revisions_used }}
       review_min_run_id: ${{ steps.prepare.outputs.review_min_run_id }}
       review_min_run_attempt: ${{ steps.prepare.outputs.review_min_run_attempt }}
+      handoff_blocked: ${{ steps.prepare.outputs.handoff_blocked }}
     steps:
       - name: 仅允许从 main 触发
         run: |
@@ -817,12 +818,14 @@ jobs:
     name: notify stalled development
     needs: [prepare, build, publish, review, archive, revise, publish-revision]
     if: >-
-      ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && needs.prepare.result == 'success' &&
-          (needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' ||
-           needs.archive.outputs.escalated == 'true' ||
-           needs.build.outputs.login == 'true' || needs.build.outputs.quota == 'true' ||
-           needs.review.outputs.login == 'true' || needs.review.outputs.quota == 'true' ||
-           needs.revise.outputs.login == 'true' || needs.revise.outputs.quota == 'true') }}
+      ${{ always() && !cancelled() && github.ref == 'refs/heads/main' &&
+          (needs.prepare.outputs.handoff_blocked == 'true' ||
+           (needs.prepare.result == 'success' &&
+            (needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' ||
+             needs.archive.outputs.escalated == 'true' ||
+             needs.build.outputs.login == 'true' || needs.build.outputs.quota == 'true' ||
+             needs.review.outputs.login == 'true' || needs.review.outputs.quota == 'true' ||
+             needs.revise.outputs.login == 'true' || needs.revise.outputs.quota == 'true'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
@@ -830,7 +833,7 @@ jobs:
       issues: write
       pull-requests: write
     concurrency:
-      group: tri-agent-notify-${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number || needs.prepare.outputs.issue_number }}
+      group: tri-agent-notify-${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number || needs.prepare.outputs.issue_number || inputs.pr_number || inputs.issue_number || github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -853,10 +856,12 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TRI_AGENT_PUSHPLUS_TOKEN: ${{ secrets.TRI_AGENT_PUSHPLUS_TOKEN }}
           TRI_AGENT_PUSHPLUS_CHANNEL: ${{ vars.TRI_AGENT_PUSHPLUS_CHANNEL }}
-          ISSUE: ${{ needs.prepare.outputs.issue_number }}
-          PHASE: ${{ needs.prepare.outputs.phase }}
-          PR: ${{ needs.publish-revision.outputs.pr_number || needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number || inputs.issue_number }}
+          PHASE: ${{ needs.prepare.outputs.phase || 'code' }}
+          PR: ${{ needs.publish-revision.outputs.pr_number || needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number || inputs.pr_number }}
           SHA: ${{ needs.publish-revision.outputs.head_sha || needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          ACTION: ${{ needs.prepare.outputs.action || inputs.action }}
+          HANDOFF_BLOCKED: ${{ needs.prepare.outputs.handoff_blocked }}
           NO_CHANGES: ${{ needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' }}
           ESCALATED: ${{ needs.archive.outputs.escalated }}
           BUILD_LOGIN: ${{ needs.build.outputs.login }}
@@ -870,6 +875,11 @@ jobs:
           notify() {
             node scripts/ci/tri-agent-notify.mjs --kind "$1" --phase "$PHASE" --stage "$2" --issue "$ISSUE" --pr "$PR" --sha "$SHA" "${@:3}"
           }
+          if [ "$HANDOFF_BLOCKED" = "true" ]; then
+            stage=build
+            [ "$ACTION" = "review_pr" ] && stage=review
+            notify design_handoff_failed "$stage"
+          fi
           if [ "$NO_CHANGES" = "true" ]; then
             notify no_changes revise --reason-file .tri-agent/no-changes/no-changes-reason.txt
           fi

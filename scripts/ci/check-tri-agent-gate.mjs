@@ -18,9 +18,9 @@ import {
   GATE_CONTEXT,
   GitHubApi,
   classifyManagement,
+  findValidDesignConvergeComment,
   legalReviewers,
   parseArgs,
-  parseDesignConvergeCommand,
   postStatusIfCurrent,
   truncate,
   writeGitHubOutput,
@@ -174,29 +174,24 @@ export async function evaluateGate({ api, prNumber, expectedSha, config = undefi
             review_epoch: classification.review_epoch,
           };
         }
-        const latestBlockingMs = Math.max(...blockingArtifactTimes);
-        const headLower = pr.head.sha.toLowerCase();
-        const ordered = [...(Array.isArray(comments) ? comments : [])]
-          .sort((a, b) => Number(b?.id || 0) - Number(a?.id || 0));
-        for (const comment of ordered) {
-          if (comment?.user?.type !== 'User') continue;
-          const login = String(comment.user.login || '');
-          if (!approvers.some((name) => name.toLowerCase() === login.toLowerCase())) continue;
-          const parsed = parseDesignConvergeCommand(comment.body);
-          if (!parsed || !headLower.startsWith(parsed.sha)) continue;
-          const commentMs = Date.parse(comment.created_at || '');
-          if (!Number.isFinite(commentMs) || commentMs <= latestBlockingMs) continue;
+        const matched = findValidDesignConvergeComment({
+          comments,
+          headSha: pr.head.sha,
+          approvers,
+          latestBlockingMs: Math.max(...blockingArtifactTimes),
+        });
+        if (matched) {
           return {
             state: 'success',
             managed: true,
             overridden: true,
             override: {
-              approver: login,
-              sha: parsed.sha,
-              comment_id: comment.id ?? null,
-              reason: parsed.reason,
+              approver: matched.approver,
+              sha: matched.sha,
+              comment_id: matched.comment_id,
+              reason: matched.reason,
             },
-            description: truncate(`设计门禁维护者收敛放行（${login}；已批准：${approved.join('、') || '无'}）`),
+            description: truncate(`设计门禁维护者收敛放行（${matched.approver}；已批准：${approved.join('、') || '无'}）`),
             details: blocking,
             approved,
             review_epoch: classification.review_epoch,
