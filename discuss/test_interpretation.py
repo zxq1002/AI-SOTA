@@ -298,7 +298,8 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             article.removesuffix("</article>") + "<dialog open>Subscribe to continue reading</dialog></article>",
             "<dialog open>Subscribe to continue reading</dialog>" + article,
             article + "<form><p>Subscribe to continue reading</p></form>",
-            article + "<aside><button>Subscribe to continue reading</button></aside>",
+            article + "<button>Subscribe to continue reading</button>",
+            article + "<form><span>Subscribe</span> <span>to continue reading</span></form>",
             article + "<div><p>Subscribe to continue reading</p></div>" + article,
         )
         for index, page in enumerate(pages):
@@ -350,6 +351,33 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             fail.assert_called_once()
             self.assertEqual(fail.call_args.args[1], "/internal/worker/topics/1/fail")
             self.assertIn("付费墙", fail.call_args.args[2]["message"])
+
+    def test_public_article_with_newsletter_footer_is_accepted_directly(self):
+        article = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview()) + "</article>"
+        html = (article + "<footer><form>Our weekly newsletter is for subscribers only.</form></footer>"
+                "<aside>Member-only story</aside>").encode()
+        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                    + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
+        connection, _ = self.start_server(response)
+        result = self.fetch(connection)
+        self.assertTrue(result["ok"], result["reason"])
+        self.assertNotIn("newsletter", result["body"])
+
+    def test_tutorial_quoting_sign_in_prompt_is_accepted_by_both_channels(self):
+        paragraphs = long_article_preview()
+        example = "Sign in to continue"
+        html = ("<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:3])
+                + f"<pre>{example}</pre>" + "".join(f"<p>{line}</p>" for line in paragraphs[3:])
+                + "</article>").encode()
+        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                    + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
+        connection, _ = self.start_server(response)
+        direct = self.fetch(connection)
+        self.assertTrue(direct["ok"], direct["reason"])
+        exa_text = "\n".join([*paragraphs[:3], example, *paragraphs[3:]])
+        with mock.patch.object(worker, "exa_request", return_value=[{"text": exa_text}]):
+            exa = worker._exa_fetch("https://example.com/article", "fixture")
+        self.assertTrue(exa["ok"], exa["reason"])
 
     def test_hidden_dialog_does_not_block_full_article(self):
         article = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview()) + "</article>"
