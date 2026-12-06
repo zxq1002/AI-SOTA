@@ -10,8 +10,8 @@ const goDefault = 'opencode-go/deepseek-v4.1-flash';
 const goHigh = `${goDefault}#high`;
 const repo = 'owner/private-repo';
 
-function modelFile(codex = '', agy = '', opencode = goDefault) {
-  return `TRI_AGENT_CODEX_MODEL=${codex}\nTRI_AGENT_AGY_MODEL=${agy}\nTRI_AGENT_OPENCODE_MODEL=${opencode}\n`;
+function modelFile(codex = '', agy = '', opencode = goDefault, effort = '') {
+  return `TRI_AGENT_CODEX_MODEL=${codex}\nTRI_AGENT_AGY_MODEL=${agy}\nTRI_AGENT_OPENCODE_MODEL=${opencode}\nTRI_AGENT_CODEX_EFFORT=${effort}\n`;
 }
 
 function fixture(t) {
@@ -141,15 +141,17 @@ const install = ['install', '--repo', repo, '--name', 'test-runner', '--swap-gib
 
 test('首次安装与后续调整保留 OpenCode variant，预检和 Runner 服务读取同一配置', (t) => {
   const { root, ok, run, models, log, unit } = fixture(t);
-  ok([...install, '--codex-model', 'codex-test', '--antigravity-model', 'agy-test', '--opencode-model', goHigh]);
-  const expected = modelFile('codex-test', 'agy-test', goHigh);
+  ok([...install, '--codex-model', 'codex-test', '--codex-effort', 'high', '--antigravity-model', 'agy-test', '--opencode-model', goHigh]);
+  const expected = modelFile('codex-test', 'agy-test', goHigh, 'high');
   assert.equal(readFileSync(models, 'utf8'), expected);
   assert.equal(statSync(models).mode & 0o777, 0o600);
+  writeFileSync(models, expected.trimEnd());
   const unitLines = readFileSync(unit, 'utf8').split('\n');
   assert.ok(unitLines.includes(`EnvironmentFile=${models}`));
   assert.ok(unitLines.includes('Environment=TRI_AGENT_MANAGED_CLI=1'));
   assert.ok(unitLines.includes(`ExecStartPre=${join(root, 'control')} _check-cli`));
-  assert.equal(ok(['models']), `Codex: codex-test\nAntigravity: agy-test\nOpenCode: ${goHigh}\n`);
+  assert.equal(ok(['models']), `Codex: codex-test（思考等级：high）\nAntigravity: agy-test\nOpenCode: ${goHigh}\n`);
+  writeFileSync(models, expected);
 
   assert.notEqual(run(['start'], { PREFLIGHT_FAIL: '1' }).status, 0);
   assert.equal(readFileSync(log, 'utf8'), `preflight\n${expected}`);
@@ -164,10 +166,11 @@ test('首次安装与后续调整保留 OpenCode variant，预检和 Runner 服�
   assert.equal(readFileSync(models, 'utf8'), expected);
   ok(['stop']);
   ok(['models', '--codex-model', 'new']);
-  assert.equal(readFileSync(models, 'utf8'), modelFile('new', 'agy-test', goHigh));
+  assert.equal(readFileSync(models, 'utf8'), modelFile('new', 'agy-test', goHigh, 'high'));
   const newOpenCode = 'opencode-go/test#high';
   ok(['models', '--opencode-model', newOpenCode]);
-  const updated = modelFile('new', 'agy-test', newOpenCode);
+  const updated = modelFile('new', 'agy-test', newOpenCode, 'high');
+  ok(install);
   assert.equal(readFileSync(models, 'utf8'), updated);
   ok(['verify']);
   ok(['start']);
@@ -178,9 +181,9 @@ test('已安装的 Runner 可部分调整模型、拒绝非法值并恢复默认
   const { ok, run, models } = fixture(t);
   ok(install);
   assert.equal(readFileSync(models, 'utf8'), modelFile());
-  ok(['models', '--codex-model', 'codex-test', '--antigravity-model', 'agy-test']);
+  ok(['models', '--codex-model', 'codex-test', '--codex-effort', 'high', '--antigravity-model', 'agy-test']);
   ok(['models', '--opencode-model', 'opencode-go/test']);
-  const expected = modelFile('codex-test', 'agy-test', 'opencode-go/test');
+  const expected = modelFile('codex-test', 'agy-test', 'opencode-go/test', 'high');
   assert.equal(readFileSync(models, 'utf8'), expected);
   for (const [option, value] of [
     ['--opencode-model', 'other/test'],
@@ -189,11 +192,14 @@ test('已安装的 Runner 可部分调整模型、拒绝非法值并恢复默认
     ['--opencode-model', 'opencode-go/test#high#low'],
     ['--opencode-model', 'opencode-go/test#high\nTRI_AGENT_AGY_MODEL=other'],
     ['--codex-model', 'test\nTRI_AGENT_AGY_MODEL=other'],
+    ['--codex-effort', 'high"'],
     ['--antigravity-model', ''],
   ]) {
     assert.notEqual(run(['models', option, value]).status, 0);
     assert.equal(readFileSync(models, 'utf8'), expected);
   }
+  assert.match(ok(['models', '--codex-effort', 'default']), /Codex: codex-test（思考等级：CLI 默认）/);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('codex-test', 'agy-test', 'opencode-go/test'));
   ok(['models', '--codex-model', 'default', '--antigravity-model', 'default', '--opencode-model', 'default']);
   assert.equal(readFileSync(models, 'utf8'), modelFile());
 });
@@ -209,6 +215,12 @@ test('重装迁移旧 Go 模型，后续重装以统一配置为准，缺失时�
   ok([...install, '--antigravity-model', 'agy-test']);
   assert.equal(readFileSync(models, 'utf8'), modelFile('', 'agy-test', 'opencode-go/legacy'));
   ok(['models', '--opencode-model', 'default']);
+  ok(install);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('', 'agy-test'));
+  const oldFormat = modelFile('', 'agy-test').replace('TRI_AGENT_CODEX_EFFORT=\n', '');
+  writeFileSync(models, oldFormat);
+  assert.match(ok(['models']), /思考等级：CLI 默认/);
+  assert.equal(readFileSync(models, 'utf8'), oldFormat);
   ok(install);
   assert.equal(readFileSync(models, 'utf8'), modelFile('', 'agy-test'));
 });
@@ -304,7 +316,10 @@ for line in sys.stdin:
         elif not params.get('cursor'):
             print(json.dumps({'id': msg['id'], 'result': {
                 'data': [
-                    {'id': 'gpt-5.4', 'model': 'gpt-5.4', 'displayName': 'GPT-5.4', 'hidden': False},
+                    {'id': 'gpt-5.4', 'model': 'gpt-5.4', 'displayName': 'GPT-5.4', 'hidden': False,
+                     'isDefault': True, 'defaultReasoningEffort': 'medium',
+                     'supportedReasoningEfforts': [{'reasoningEffort': 'medium'}, {'reasoningEffort': 'high'},
+                                                   {'reasoningEffort': 'bad effort!'}]},
                     {'id': 'codex-auto-review', 'model': 'codex-auto-review', 'displayName': 'Auto Review', 'hidden': True},
                     {'id': 'gpt-5.4-fallback', 'model': 'bad model id!', 'displayName': 'Fallback ID'},
                     {'id': 'bad id!', 'model': 'gpt-5.4-model-fallback', 'displayName': 'Model Field Fallback'},
@@ -399,6 +414,9 @@ test('models --list 等待密钥环就绪、隔离查询三家目录、过滤隐
     OPENAI_API_KEY: 'sk-should-be-stripped',
   });
   assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /当前配置：CLI 默认，思考等级：CLI 默认/);
+  assert.match(first.stdout, /\[目录默认模型\] \[默认档位：medium；支持：medium\/high\]/);
+  assert.doesNotMatch(first.stdout, /bad effort/);
   assert.match(first.stdout, /gpt-5\.4  \(GPT-5\.4\)/);
   assert.match(first.stdout, /gpt-5\.4-fallback  \(Fallback ID\)/);
   assert.match(first.stdout, /gpt-5\.4-model-fallback  \(Model Field Fallback\)/);
@@ -510,43 +528,45 @@ test('models --interactive 支持 PTY 选择、手工输入校验、取消不落
   assert.match(whileRunning.stdout, /Runner 服务仍在运行/);
   rmSync(join(root, 'active'));
 
-  // PTY 选择 Codex=1, Antigravity=m(先测 auto 与超长拒绝，再输合法值), OpenCode=2, 确认 y
+  // PTY 选择模型和 Codex 档位，拒绝非法输入后保存。
   const save = runInPty(
     '/bin/bash',
     [command, 'models', '--interactive'],
-    ['1', 'm', 'auto', 'm', 'x'.repeat(129), 'm', 'gemini-3.1-pro', '2', 'y'],
+    ['1', 'm', 'auto', 'm', 'x'.repeat(129), 'm', 'gemini-3.1-pro', '2', 'bad value', 'xhigh', 'high', 'y'],
     baseEnv,
   );
   assert.equal(save.status, 0, save.stdout);
   assert.match(save.stdout, /输入无效/);
-  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', 'opencode-go/glm-5.3'));
+  assert.match(save.stdout, /当前模型的目录未列出档位 xhigh/);
+  assert.match(save.stdout, /Codex 目录默认档位：medium，支持：medium\/high/);
+  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', 'opencode-go/glm-5.3', 'high'));
 
   const saveVariant = runInPty(
     '/bin/bash',
     [command, 'models', '--interactive'],
-    ['0', '0', 'm', `${goDefault}#`, 'm', goHigh, 'y'],
+    ['0', '0', 'm', `${goDefault}#`, 'm', goHigh, '', 'y'],
     baseEnv,
   );
   assert.equal(saveVariant.status, 0, saveVariant.stdout);
   assert.match(saveVariant.stdout, /输入无效/);
-  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', goHigh));
+  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', goHigh, 'high'));
 
   // 取消确认（n）不修改配置
   const cancel = runInPty(
     '/bin/bash',
     [command, 'models', '-i'],
-    ['d', 'd', 'd', 'n'],
+    ['d', 'd', 'd', 'default', 'n'],
     baseEnv,
   );
   assert.equal(cancel.status, 0, cancel.stdout);
   assert.match(cancel.stdout, /已取消，未修改配置/);
-  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', goHigh));
+  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', goHigh, 'high'));
 
-  // 确认恢复默认（d/d/d + y）
+  // 确认恢复模型和档位默认值。
   const reset = runInPty(
     '/bin/bash',
     [command, 'models', '-i'],
-    ['d', 'd', 'd', 'y'],
+    ['d', 'd', 'd', 'default', 'y'],
     baseEnv,
   );
   assert.equal(reset.status, 0, reset.stdout);
@@ -574,7 +594,7 @@ test('models --list 优先精确匹配档位条目，交互选择基础项时保
   const keep = runInPty(
     '/bin/bash',
     [command, 'models', '--interactive'],
-    ['0', '0', '1', 'y'],
+    ['0', '0', '1', '', 'y'],
     baseEnv,
   );
   assert.equal(keep.status, 0, keep.stdout);
@@ -603,7 +623,7 @@ test('models --list 在目录只有基础模型时用档位标注当前配置', 
   const keep = runInPty(
     '/bin/bash',
     [command, 'models', '--interactive'],
-    ['0', '0', '1', 'y'],
+    ['0', '0', '1', '', 'y'],
     baseEnv,
   );
   assert.equal(keep.status, 0, keep.stdout);
@@ -644,7 +664,7 @@ test('交互选择其他模型清除档位，选择目录档位项直接保存�
   const toBare = runInPty(
     '/bin/bash',
     [command, 'models', '--interactive'],
-    ['0', '0', '3', 'y'],
+    ['0', '0', '3', '', 'y'],
     baseEnv,
   );
   assert.equal(toBare.status, 0, toBare.stdout);
@@ -653,7 +673,7 @@ test('交互选择其他模型清除档位，选择目录档位项直接保存�
   const toVariant = runInPty(
     '/bin/bash',
     [command, 'models', '--interactive'],
-    ['0', '0', '2', 'y'],
+    ['0', '0', '2', '', 'y'],
     baseEnv,
   );
   assert.equal(toVariant.status, 0, toVariant.stdout);
@@ -681,7 +701,7 @@ test('models --list 与 --interactive 支持超过 128 KiB 的大目录 JSON 且
   const picked = runInPty(
     '/bin/bash',
     [command, 'models', '--interactive'],
-    ['1000', '0', '0', 'y'],
+    ['1000', '0', '0', '', 'y'],
     baseEnv,
   );
   assert.equal(picked.status, 0, picked.stdout);
@@ -703,12 +723,12 @@ test('models --interactive 在三家目录全部不可用时仍支持手工输�
   const manualAll = runInPty(
     '/bin/bash',
     [command, 'models', '--interactive'],
-    ['m', 'gpt-5.4', 'm', 'gemini-3.1-pro', 'm', 'opencode-go/glm-5.3', 'y'],
+    ['m', 'gpt-5.4', 'm', 'gemini-3.1-pro', 'm', 'opencode-go/glm-5.3', 'high', 'y'],
     baseEnv,
   );
   assert.equal(manualAll.status, 0, manualAll.stdout);
   assert.match(manualAll.stdout, /Codex[\s\S]*\[不可用\]/);
   assert.match(manualAll.stdout, /Antigravity[\s\S]*\[不可用\]/);
   assert.match(manualAll.stdout, /OpenCode[\s\S]*\[不可用\]/);
-  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', 'opencode-go/glm-5.3'));
+  assert.equal(readFileSync(models, 'utf8'), modelFile('gpt-5.4', 'gemini-3.1-pro', 'opencode-go/glm-5.3', 'high'));
 });
