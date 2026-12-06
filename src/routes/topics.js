@@ -845,6 +845,7 @@ export function createTopicRoutes(d) {
           protocolIncompatible,
           needsRevalidation,
           councilReady,
+          requiredProtocol: activeProto,
         });
         if (!res) return { topic: null };
         if (res.fresh && !res.validation && !topics.isValidationTopic(res.topic.id, res.topic.public_id)) {

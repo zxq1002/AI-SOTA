@@ -75,6 +75,49 @@ class InterpretationSourceTest(unittest.TestCase):
         self.assertIn("付费墙", reason)
 
 
+class BalanceSnapshotTest(unittest.TestCase):
+    def test_sanitize_keeps_wallet_and_reset_but_drops_credential_like_strings(self):
+        clean = worker.sanitize_balance_snapshot({
+            "balance": {
+                "total_balance": "0.00",
+                "currency": "USD",
+                "resetsAt": "2026-12-06T12:00:00Z",
+                "token": "sk-should-not-leak",
+                "status": "limit_reached",
+            }
+        })
+        self.assertEqual(clean["balance"]["total_balance"], "0.00")
+        self.assertEqual(clean["balance"]["resetsAt"], "2026-12-06T12:00:00Z")
+        self.assertEqual(clean["balance"]["status"], "limit_reached")
+        self.assertNotIn("token", clean["balance"])
+
+        leaked = worker.sanitize_balance_snapshot({"balance": {"total_balance": "Bearer sk-live-secret"}})
+        self.assertNotIn("total_balance", leaked.get("balance", {}))
+
+    def test_balance_exhausted_reads_nested_opencode_periods(self):
+        payload = {"status": "ok", "balance": {"data": {
+            "rolling_5h": {"used_percent": 100, "limit_reached": True, "status": "limit_reached"},
+        }}}
+        exhausted, reason = worker.Worker._balance_exhausted(None, "opencode", payload)
+        self.assertTrue(exhausted, reason)
+
+
+class StructuredQuotaErrorTest(unittest.TestCase):
+    def test_claude_error_field_is_preserved_when_result_is_plain(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            worker.parse_claude_interpretation_output(json.dumps({
+                "is_error": True, "result": "请求失败", "error": "QUOTA_EXHAUSTED: usage limit",
+            }))
+        self.assertIn("QUOTA_EXHAUSTED", str(ctx.exception))
+
+    def test_agy_error_field_is_preserved_when_response_is_plain(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            worker.parse_agy_output(json.dumps({
+                "status": "ERROR", "response": "请求失败", "error": "QUOTA_EXHAUSTED: usage limit",
+            }))
+        self.assertIn("QUOTA_EXHAUSTED", str(ctx.exception))
+
+
 class FenceTest(unittest.TestCase):
     def test_english_requires_strict_pairs(self):
         ok, reason, info, clean = worker.check_interpretation_fences("```en\nx\n```\n\n```zh\n中\n```\n", "en")
@@ -287,6 +330,16 @@ class CompatRouteGuardTest(unittest.TestCase):
     def test_accepts_matching_registration(self):
         with mock.patch.object(worker, "load_registered_routes", return_value=[self.route()]):
             self.assertEqual(worker.Worker()._interpretation_compat_route(self.runner())["id"], "route-opencode-compat")
+
+    def test_accepts_omitted_model_fields_filled_by_route_defaults(self):
+        route = self.route()
+        route["models"]["deepseek-v4-pro"] = {}
+        runner = self.runner()
+        runner["route"]["models"]["deepseek-v4-pro"] = {
+            "upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek", "modelFamily": "deepseek",
+        }
+        with mock.patch.object(worker, "load_registered_routes", return_value=[route]):
+            self.assertEqual(worker.Worker()._interpretation_compat_route(runner)["id"], "route-opencode-compat")
 
 
 class InterpretationPreflightTest(unittest.TestCase):

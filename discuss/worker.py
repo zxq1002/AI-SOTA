@@ -1044,11 +1044,11 @@ def quota_child_env(**extra):
 
 # 锁定脚本只依赖这些额度/用量字段；快照只保留白名单键，避免上游响应正文（可能回显凭据）跨 UID。
 _BALANCE_KEEP_KEYS = frozenset({
-    "is_available", "balance_infos", "currency", "total_balance", "topped_up_balance", "granted_balance",
+    "is_available", "balance", "balance_infos", "currency", "total_balance", "topped_up_balance", "granted_balance",
     "success", "data", "usage", "rolling", "rolling_5h", "weekly", "weekly_5h", "monthly", "month", "week",
     "limit_reached", "used_percent", "percent", "status", "remaining", "used", "total", "reset_at",
-    "resets_at", "reset", "period", "plan", "tier", "quota", "remaining_percent", "used_tokens", "limit",
-    "available",
+    "resets_at", "resetsAt", "resetAt", "reset", "period", "plan", "tier", "quota", "remaining_percent",
+    "used_tokens", "limit", "available",
 })
 
 
@@ -1060,7 +1060,14 @@ def _sanitize_balance_tree(value, depth=0):
     if isinstance(value, (int, float)):
         return value
     if isinstance(value, str):
-        return value[:120]
+        text = value.strip()
+        if not text or len(text) > 80:
+            return None
+        if re.search(r"(?i)(bearer|basic|token|secret|api[_-]?key|sk-|https?://)", text):
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9 _.:+%/@-]{1,80}", text):
+            return None
+        return text
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
@@ -2298,11 +2305,7 @@ def _direct_fetch(source_url, cancelled=None):
                 headers = response.headers
                 if status in (301, 302, 303, 307, 308):
                     location = headers.get("Location")
-                    try:
-                        conn.sock.settimeout(max(0.1, remaining()))
-                    except (OSError, AttributeError):
-                        pass
-                    response.read(65536)
+                    response.close()
                     if not location:
                         raise ResearchError(f"原文重定向缺少 Location（HTTP {status}）")
                     current = public_source_url(urllib.parse.urljoin(current, location))
@@ -2321,7 +2324,7 @@ def _direct_fetch(source_url, cancelled=None):
                         conn.sock.settimeout(max(0.1, left))
                     except (OSError, AttributeError):
                         pass
-                    chunk = response.read(min(65536, INTERP_MAX_BYTES + 1 - total))
+                    chunk = response.read1(min(65536, INTERP_MAX_BYTES + 1 - total))
                     if not chunk:
                         break
                     chunks.append(chunk)
@@ -2516,12 +2519,13 @@ def fence_pair_stats(text):
     }
 
 
-def runner_error_detail(proc, limit=1200):
+def runner_error_detail(proc, limit=4000):
     """同时保留 stdout 与 stderr 的结构化错误正文，避免普通 stderr 日志遮蔽 stdout 的额度事件。"""
     parts = []
     for label, text in (("stderr", getattr(proc, "stderr", "")), ("stdout", getattr(proc, "stdout", ""))):
         if isinstance(text, str) and text.strip():
-            parts.append(f"{label}: {text[-limit:]}")
+            snippet = text if len(text) <= 2 * limit else text[:limit] + "\n...\n" + text[-limit:]
+            parts.append(f"{label}: {snippet}")
     return " | ".join(parts) or "(无输出)"
 
 
@@ -2533,8 +2537,13 @@ def parse_claude_interpretation_output(stdout):
     if not isinstance(data, dict):
         raise RuntimeError(f"Claude 输出格式异常：{str(stdout or '')[-800:]}")
     if data.get("is_error") is True:
-        detail = data.get("result") or data.get("error") or json.dumps(data, ensure_ascii=False)[:800]
-        raise RuntimeError(f"Claude 返回错误：{detail}")
+        parts = []
+        for key in ("result", "error", "message"):
+            value = data.get(key)
+            if value:
+                parts.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+        detail = " | ".join(parts) or json.dumps(data, ensure_ascii=False)
+        raise RuntimeError(f"Claude 返回错误：{detail[:2000]}")
     result = data.get("result")
     if not isinstance(result, str) or not result.strip():
         raise RuntimeError("Claude 输出缺少 result")
@@ -2565,8 +2574,13 @@ def parse_agy_output(stdout):
     if not isinstance(data, dict):
         raise RuntimeError(f"Antigravity 输出格式异常：{str(stdout or '')[-800:]}")
     if data.get("status") != "SUCCESS":
-        detail = data.get("response") or data.get("error") or data.get("message") or json.dumps(data, ensure_ascii=False)[:800]
-        raise RuntimeError(f"Antigravity 返回非成功状态：{detail}")
+        parts = []
+        for key in ("response", "error", "message"):
+            value = data.get(key)
+            if value:
+                parts.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+        detail = " | ".join(parts) or json.dumps(data, ensure_ascii=False)
+        raise RuntimeError(f"Antigravity 返回非成功状态：{detail[:2000]}")
     response = data.get("response")
     if not isinstance(response, str) or not response.strip():
         raise RuntimeError("Antigravity 输出缺少 response")
@@ -6729,18 +6743,25 @@ class Worker:
                 raise RuntimeError(f"兼容路由 {route_id} 的{label}与冻结快照不一致，拒绝执行定向预检")
         model = runner.get("modelId")
         models = route.get("models") if isinstance(route.get("models"), dict) else {}
-        if model and not models.get(model) and not models.get("*"):
+        if model and model not in models and "*" not in models:
             raise RuntimeError(f"兼容路由 {route_id} 未覆盖冻结模型 {model}，拒绝执行定向预检")
         snap_models = snap.get("models") if isinstance(snap.get("models"), dict) else {}
         want_map = snap_models.get(model) or snap_models.get("*")
         if want_map is not None:
-            got_map = models.get(model) or models.get("*")
+            got_map = models.get(model) if model in models else models.get("*")
             if got_map is None:
                 raise RuntimeError(f"兼容路由 {route_id} 的模型映射与冻结快照不一致，拒绝执行定向预检")
             if isinstance(want_map, dict) and isinstance(got_map, dict):
+                got_norm = dict(got_map)
+                if not got_norm.get("upstreamModel"):
+                    got_norm["upstreamModel"] = model
+                if not got_norm.get("originVendor"):
+                    got_norm["originVendor"] = route.get("originVendor")
+                if not got_norm.get("modelFamily"):
+                    got_norm["modelFamily"] = route.get("modelFamily")
                 for field in ("upstreamModel", "originVendor", "modelFamily"):
                     want = want_map.get(field)
-                    if want and str(want) != str(got_map.get(field) or ""):
+                    if want and str(want) != str(got_norm.get(field) or ""):
                         raise RuntimeError(f"兼容路由 {route_id} 的模型映射与冻结快照不一致，拒绝执行定向预检")
             elif str(want_map) != str(got_map):
                 raise RuntimeError(f"兼容路由 {route_id} 的模型映射与冻结快照不一致，拒绝执行定向预检")
@@ -6778,6 +6799,11 @@ class Worker:
             return False, ""
         bal = payload.get("balance") or {}
         if kind == "opencode":
+            parsed = parse_opencode_balance(bal)
+            if isinstance(parsed, dict):
+                if (parsed.get("is_available") is False or parsed.get("limit_reached") is True
+                        or parsed.get("status") == "blocked"):
+                    return True, "OpenCode 冻结路由账户余额不可用"
             status = str(bal.get("status") or "").lower()
             if status in OPENCODE_BLOCKING_STATUSES or bal.get("limit_reached") is True or bal.get("is_available") is False:
                 return True, "OpenCode 冻结路由账户余额不可用"
@@ -6953,17 +6979,14 @@ class Worker:
                     # 正向核验：明细必须来自本轮冻结账户的无密钥快照，而不是被脚本合并的其他账户。
                     if isinstance(balance_payload, dict) and balance_payload.get("status") == "ok":
                         tokens = _balance_fingerprint(balance_kind, balance_payload)
-                        if tokens:
-                            expected = balance_kind or ""
-                            if not any(token.lower() in joined for token in tokens) and not (expected and expected in joined):
-                                raise RuntimeError("兼容 Claude 定向预检的明细未覆盖冻结路由账户，拒绝放行")
-                        else:
-                            expected = balance_kind or ""
-                            other = "opencode" if expected == "deepseek" else "deepseek" if expected == "opencode" else ""
-                            if expected and expected not in joined:
-                                raise RuntimeError("兼容 Claude 定向预检的明细未覆盖冻结路由账户，拒绝放行")
-                            if other and other in joined:
-                                raise RuntimeError("兼容 Claude 定向预检合并了无关账户的余额明细，拒绝放行")
+                        expected = balance_kind or ""
+                        other = "opencode" if expected == "deepseek" else "deepseek" if expected == "opencode" else ""
+                        if expected and expected not in joined:
+                            raise RuntimeError("兼容 Claude 定向预检的明细未覆盖冻结路由账户，拒绝放行")
+                        if tokens and not any(token.lower() in joined for token in tokens):
+                            raise RuntimeError("兼容 Claude 定向预检的明细未包含冻结账户的余额指纹，拒绝放行")
+                        if other and other in joined:
+                            raise RuntimeError("兼容 Claude 定向预检合并了无关账户的余额明细，拒绝放行")
                 raw_quota = raw_obj.get("quota_level")
                 effective_level = max(level, raw_quota) if isinstance(raw_quota, int) else level
                 if effective_level >= 2:
