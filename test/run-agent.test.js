@@ -79,6 +79,70 @@ test('run-agent.sh：Antigravity 提示词经 stream-json stdin 传入，不受�
   }
 });
 
+test('run-agent.sh：Antigravity 大提示词与大量前置输出不死锁，且忽略非对象 JSON 行', () => {
+  // 先输出 > 128 KiB 噪声与非对象 JSON（0/true/null/[]）再读 stdin，验证无双管道死锁且不崩溃
+  const body = `python3 -c '
+import json, sys
+for _ in range(2000):
+    print(json.dumps({"event": "log", "text": "x" * 80}), flush=True)
+for raw in ("0", "true", "null", "[1, 2]", "{\\"event\\":\\"result\\",\\"result\\":\\"bad\\"}"):
+    print(raw, flush=True)
+data = sys.stdin.read()
+assert len(data.encode("utf-8")) > 500000
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "done"}}), flush=True)
+'`;
+  const fixture = setupAgent(body);
+  try {
+    writeFileSync(fixture.prompt, '翻译解读'.repeat(50000));
+    const result = run(fixture);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(fixture.out, 'utf8'), 'done');
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test('run-agent.sh：Antigravity 失败分类忽略 stream-json 工具输出中的 401/429，仅看错误事件与非 JSON 诊断', async (t) => {
+  const cases = [
+    {
+      name: '工具流含 401/429 但 result.error 为普通错误，保留原退出码',
+      lines: [
+        JSON.stringify({ event: 'tool', output: 'src/app.js: return reply.code(401); 429 quota' }),
+        JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'sandbox crashed' } }),
+      ],
+      status: 7,
+      diagnostic: /退出码 7/,
+    },
+    {
+      name: '工具流含 401，但真正 result.error 为额度耗尽，返回 11',
+      lines: [
+        JSON.stringify({ event: 'tool', output: 'return reply.code(401); unauthorized' }),
+        JSON.stringify({ event: 'result', result: { status: 'ERROR', error: '429 rate limit exceeded' } }),
+      ],
+      status: 11,
+      diagnostic: /QUOTA_EXHAUSTED/,
+    },
+    {
+      name: '工具流含 429，但真正 error 事件为登录失效，返回 10',
+      lines: [
+        JSON.stringify({ event: 'tool', output: '429 too many requests' }),
+        JSON.stringify({ event: 'error', message: '401 Unauthorized' }),
+      ],
+      status: 10,
+      diagnostic: /AUTH_EXPIRED/,
+    },
+  ];
+  for (const { name, lines, status, diagnostic } of cases) {
+    await t.test(name, (subtest) => {
+      const fixture = setupAgent(`cat >/dev/null\ncat <<'LOG'\n${lines.join('\n')}\nLOG\nexit 7`);
+      subtest.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+      const result = run(fixture);
+      assert.equal(result.status, status, result.stderr);
+      assert.match(result.stderr, diagnostic);
+    });
+  }
+});
+
 test('run-agent.sh：Builder 和 Reviewer 传递三家模型并使用专用 CLI', (t) => {
   const body = `
 printf '%s\\n' "$@" > "$PWD/captured-args.txt"
