@@ -1,6 +1,6 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.56.0 · 更新日期 2026-12-06 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.57.0 · 更新日期 2026-12-06 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-06；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
@@ -94,6 +94,8 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 在标准 Design PR 合并前，`design_merge_to_code.allowed_mergers` 中的维护者可在 Issue 留言 `/tri-agent manual-code`，设计合并后跳过 Builder 并留下操作指引。若尚无代码 PR，也可用 `/tri-agent resume-auto-code` 恢复选择，再从既有手动开发入口续做。已经派发的运行由 Actions 管理。
 
+维护者还可在自动接力派发前通过 Issue 评论显式指定当前阶段 Builder：`/tri-agent design-builder <codex|antigravity|opencode|default>`（`issue_to_design.allowed_authors` 白名单，作用于 `draft_design`）与 `/tri-agent code-builder <codex|antigravity|opencode|default>`（标准通道由 `design_merge_to_code.allowed_mergers` 校验，轻量通道由 `issue_to_design.allowed_authors` 校验，作用于 `implement_code`）。仅在 `dispatch` 派发时读取实时评论，后发合法指令覆盖先发，`default` 回退至 `.github/tri-agent.json` 默认值，`/tri-agent manual-code` 优先级高于 `code-builder`；实际生效值会在原派发登记评论中回显 `builder=<实际生效值>`，且指定 Builder 不可用时不静默回退默认工具。
+
 人工开发时，从 `main` 创建 `feat/issue-N-<slug>`，推送后提交以 `Relates to #N` 关联 Issue 的代码 PR。设定 `PR`（编号）、`ISSUE`（编号）、`SHA`（完整 HEAD）、`BRANCH`（标准分支）、`PLAN`（已合入的方案路径）、`BUILDER`（纳管身份，决定另外两位 Reviewer），按顺序执行：
 
 ```bash
@@ -127,7 +129,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number="$
 
 ### 1.3 提示词与执行耗时
 
-四份提示词内联合并前校验和安全规则摘要。方案在「方案设计」开头列出改动路径、关键函数或路由、对应测试文件，正文聚焦职责与契约并新增「留待代码阶段验证的实现决策（Deferred to Code）」章节，避免堆砌逐行分支与大段伪代码；自动修订从第 1 次开始，优先处理阻塞项关联的文件和章节。双审提示词直接展示 `REVIEW_TYPE`（首审 / 复审）、`REVISIONS_USED`/`MAX_AUTO_REVISIONS` 与 `SELF_PREVIOUS_SHA`（本席位上次有效回执 SHA 或 `无（首审）`），明确按本席位历史回执区分完整独立首审与聚焦复审（不使用 `revisionsUsed + 1` 代替累计轮次）。标准 Code 通道的首次开发、断点续做与独立 `review_pr` 共用 `DESIGN_HANDOFF_NOTES` 与 `.tri-agent/design-handoff/converge-blocking.json` 接收设计阶段交接上下文。规则变更时同步 `scripts/ci/tri-agent-control.mjs` 的 `PROJECT_RULES`，CI 仍执行完整的合并前自检。
+四份提示词内联合并前校验和安全规则摘要。方案在「方案设计」开头列出改动路径、关键函数或路由、对应测试文件，正文聚焦职责与契约并新增「留待代码阶段验证的实现决策（Deferred to Code）」章节，避免堆砌逐行分支与大段伪代码；自动修订从第 1 次开始，优先处理阻塞项关联的文件和章节。双审提示词直接展示 `REVIEW_TYPE`（首审 / 复审）、`REVISIONS_USED`/`MAX_AUTO_REVISIONS`、`SELF_PREVIOUS_SHA`（本席位上次有效回执 SHA 或 `无（首审）`）与 `SELF_PREVIOUS_VERDICT`（本席位上次裁决或 `无（首审）`）；`full_review=false` 且存在 `SELF_PREVIOUS_SHA` 时同步注入最小增量摘要 `INCREMENTAL_DIFF_SUMMARY`（`git log --oneline` 与 `git diff --stat`，异常静默降级为`（无）`不阻断复审），`full_review=true` 保持冷启动。Code 阶段双审另注入精确 `head_sha` 的外部 `CI_STATUS` 摘要（含 `ci.yml` 运行链接）。标准 Code 通道的首次开发、断点续做与独立 `review_pr` 共用 `DESIGN_HANDOFF_NOTES` 与 `.tri-agent/design-handoff/converge-blocking.json` 接收设计阶段交接上下文。规则变更时同步 `scripts/ci/tri-agent-control.mjs` 的 `PROJECT_RULES`，CI 仍执行完整的合并前自检。
 
 Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印工具名、耗时秒数和退出码。两家 Reviewer 各有一条计时，便于区分模型耗时与工作排队。流程仍按现有次序运行。
 
@@ -153,10 +155,11 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 | Job | 运行位置 | 权限 |
 |---|---|---|
 | `prepare` | GitHub-hosted | `contents: read`、`pull-requests: read`、`issues: read`、`actions: write`、`statuses: read` |
-| `build` / `review` / `revise` | 自托管 | `contents: read`，`persist-credentials: false` |
-| `publish` / `publish-revision` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: read`、`actions: write` |
+| `build` / `review` / `revise` / `ci-fix` | 自托管 | `contents: read`，`persist-credentials: false` |
+| `wait-ci` | GitHub-hosted | `contents: read`、`pull-requests: read`、`issues: write`、`statuses: read`、`actions: read` |
+| `publish` / `publish-revision` / `publish-ci-fix` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: read`、`actions: write` |
 | `archive` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: write`、`actions: write` |
-| `dispatch-review` | GitHub-hosted | `pull-requests: write`、`issues: write`、`actions: write` |
+| `dispatch-review` / `dispatch-ci-recheck` | GitHub-hosted | `pull-requests: write`、`issues: write`、`actions: write` |
 | `tri-agent-gate / evaluate-gate` | GitHub-hosted | `contents: read`、`statuses: write`、`pull-requests: write`、`issues: read`、`actions: write` |
 | `ci / report-status` | GitHub-hosted | `pull-requests: read`、`statuses: write`、`actions: write` |
 | `tri-agent-auto / dispatch` | GitHub-hosted | `contents: read`、`pull-requests: write`、`statuses: read`、`issues: write`、`actions: write` |
@@ -222,7 +225,8 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 ## 5. 自动修订、重审与断点续做
 
 - 每次都以当前 SHA 的两家有效回执判定。任一家缺席或失败就暂停，现有有效批准可由 `review_pr` 补审复用。
-- 收齐后仍有阻塞且额度未用尽，原 Builder 定向修订。设计 PR 与代码 PR 各有 **2 次**，从创建 PR 时的初始 SHA 之后开始统计成功推送的修订提交。复用旧分支新开 PR 从 0 开始。同一 PR 关闭后重开沿用原次数。空补丁、推送失败、仅补审和归档重跑均不计数。
+- **Code 阶段外部 CI 先行与有界自修**：Code 阶段自动发布链（`publish`、`publish-revision`、`publish-ci-fix` 经 `ci_recheck=true`）在启动双审前必须经 `wait-ci` 等待当前精确 `head_sha` 的 `ci.yml` 通过，并将精确 `head_sha` 与运行链接经 `CI_STATUS` 传入 `review-code.md`。等待仅保留两类终态：① 等待期间 PR `head_sha` 前进 → 静默非失败态中止（exit 0，不告警、不评论、不双审）；② CI 被取消 / 瞬态接口重试耗尽 / 超时 → Fail-Closed 阻塞并发送 `ci_wait_failed` 告警。跳过双审时不产出双审汇总评论、不刷新 `tri-agent-gate`。仅自动发布链且当前提交严格为机器人身份（`author` 与 `committer` 均为 `tri-agent[bot] <tri-agent[bot]@users.noreply.github.com>`，仅 `Tri-Agent-*` trailer 不算数）、且失败属于可自修代码/测试/自检类时，允许本轮最多连续 **2 次** CI 自动修复（自上次非 `ci-fix` 提交起计数，独立于 `max_auto_revisions: 2`）；维护者手动 `review_pr`（含 `full_review`）、人工提交、`check:sensitive` 敏感扫描失败（`ci_sensitive_failed`）、基础设施/依赖/未知失败（`ci_non_fixable_failed`）及本轮连续自修耗尽（`ci_fix_exhausted`）一律硬停不自修。CI 自修补丁执行反作弊硬校验，禁止删除已有测试文件或在测试中新增 `.skip(` / `skip: true` / `test.todo(` / `@unittest.skip` / `@pytest.mark.skip` / `skipTest(`。
+- 收齐后仍有阻塞且额度未用尽，原 Builder 定向修订。设计 PR 与代码 PR 各有 **2 次**，从创建 PR 时的初始 SHA 之后开始统计成功推送的修订提交。复用旧分支新开 PR 从 0 开始。同一 PR 关闭后重开沿用原次数。空补丁、推送失败、CI 自动修复、仅补审和归档重跑均不计数。
 - 方案和代码的自动修订复审读取上轮有效回执中的阻塞意见作为核对线索，仍独立审核新 SHA。每条阻塞意见需说明触发路径、实际后果和最小修正方式。
 - **Design → Code 统一交接（`readDesignHandoff`）**：标准 Code 通道的首次开发（`implement_code`）、断点续做（复用 `existingPr`）与独立代码复审（`review_pr`）统一回查已合并 Design PR 最终受审 `head.sha` 与权威回执（优先沿方案文件引入提交定位，无法确认来源 PR 即按交接状态未知保持阻塞）：先读取权威回执，若双审直接通过且无阻塞则直接交接 `suggestions`（不受评论接口瞬态故障阻断），读取失败时仅在非 `converge` 放行且 `tri-agent-gate` 确认为双绿后降级并显式记录原因；若回执仍有未关闭 `blocking` 且为 `/tri-agent converge` 放行（无后续同 SHA 全量复审作废），自动固化全部未关闭项至 `.tri-agent/design-handoff/converge-blocking.json`（提示词长度截断仅影响展示，Code Builder/Reviewer 须直接读取该本地完整清单逐项核验）；瞬态 API/网络失败执行有界重试，仍无法取得完整权威回执或确认放行状态时按 Fail-Closed 阻塞 `prepare`（输出 `handoff_blocked=true` 并由 `notify-stalled` 发送 `design_handoff_failed` 告警）。
 - 可信发布 Job 对新 SHA 触发 CI 和双审。两家给出有效批准无阻塞且该 SHA 的 `ci`、`tri-agent-gate` 均通过后，由维护者人工合并。
@@ -266,6 +270,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=45
 | 检查项 | 触发范围 | 内容 |
 |---|---|---|
 | 单元测试与回归 | Code PR / 普通 PR | `npm test`（Node 26） |
+| Code PR 体量软告警 | Code PR | 非锁文件改动超过 1,500 行或 25 个文件时在 `detect` 输出非阻断 `::warning::`（不拦截合并） |
 | 敏感信息扫描 | 全部 PR | `npm run check:sensitive` |
 | 合并前三大自检 | Code PR / 普通 PR | `npm run check:pre-merge` |
 | Design PR 路径范围 | 纳管阶段为 `design` | 只允许改动 `docs/plans/*.md`；发现代码、文档或其他路径直接失败，防止以设计分支绕过测试 |
@@ -314,14 +319,17 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
   workflows/deploy.yml           现有 ARM64 部署 + 独立健康核验与关单
 scripts/ci/
   tri-agent-lib.mjs              标记/回执/API/ZIP 共享库
+  tri-agent-ci-gate.mjs          Code 阶段外部 CI 等待、失败分类、自修计数与反作弊校验
   tri-agent-control.mjs          prepare / render-prompt / publish / archive / dispatch-review
   check-tri-agent-gate.mjs       门禁裁决
   check-design-docs.mjs          方案文档专项检查
-  tri-agent-notify.mjs           研发卡点与交接阻塞通知
+  tri-agent-notify.mjs           研发卡点、CI 自修硬停与交接阻塞通知
   verify-deploy-issues.mjs       部署后健康核验与精准关单
   run-agent.sh                   三家订阅 CLI 无头适配（退出码 0/10/11）
 test/
   tri-agent-gate.test.js
+  tri-agent-auto.test.js
+  tri-agent-convergence.test.js
   verify-deploy-issues.test.js
   run-agent.test.js
 ```
@@ -329,7 +337,7 @@ test/
 常用本地校验：
 
 ```bash
-node --test test/tri-agent-gate.test.js test/verify-deploy-issues.test.js test/run-agent.test.js
+node --test test/tri-agent-gate.test.js test/tri-agent-auto.test.js test/tri-agent-convergence.test.js test/verify-deploy-issues.test.js test/run-agent.test.js
 node scripts/ci/check-tri-agent-gate.mjs --pr 456 --sha <40位SHA> --no-post
 node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 ```

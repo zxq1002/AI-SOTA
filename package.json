@@ -1,6 +1,6 @@
 {
   "name": "ai-sota",
-  "version": "1.56.2",
+  "version": "1.57.0",
   "private": true,
   "description": "AI 讨论组共识报告发布站点",
   "type": "module",
