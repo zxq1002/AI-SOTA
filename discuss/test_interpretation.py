@@ -289,16 +289,36 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             unblock.set()
 
     def test_long_http_200_preview_is_rejected_at_article_boundary(self):
-        html = ("<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview())
-                + "</article><section><p>Subscribe to continue reading</p></section>").encode()
-        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
-                    + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
-        connection, received = self.start_server(response)
-        result = self.fetch(connection)
-        self.assertTrue(received.is_set())
-        self.assertIn("付费墙", result["reason"])
-        self.assertNotIn("Subscribe to continue reading", result["body"])
-        self.assertFalse(result["ok"])
+        article = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview()) + "</article>"
+        pages = (
+            article + "<section><p>Subscribe to continue reading</p></section>",
+            article + "<dialog open><form><p>Subscribe to <strong>continue</strong> reading</p></form></dialog>",
+            article + '<div role="dialog"><button>Subscribe to continue reading</button></div>'
+            "<article><p>推荐阅读</p></article>",
+            article.removesuffix("</article>") + "<dialog open>Subscribe to continue reading</dialog></article>",
+        )
+        for index, page in enumerate(pages):
+            with self.subTest(page=index):
+                html = page.encode()
+                response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                            + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
+                connection, received = self.start_server(response)
+                result = self.fetch(connection)
+                self.assertTrue(received.is_set())
+                self.assertIn("付费墙", result["reason"])
+                self.assertNotIn("Subscribe to continue reading", result["body"])
+                self.assertFalse(result["ok"])
+
+    def test_hidden_dialog_does_not_block_full_article(self):
+        article = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview()) + "</article>"
+        for dialog in ("<dialog>Subscribe to continue reading</dialog>",
+                       '<div role="dialog" hidden>Subscribe to continue reading</div>',
+                       '<div role="dialog" aria-hidden="true">Subscribe to continue reading</div>'):
+            with self.subTest(dialog=dialog):
+                extracted = worker.extract_article_content(article + dialog)
+                ok, reason = worker.validate_extracted_source(extracted["body"], visible_text=extracted["visible_text"],
+                                                               adjacent_text=extracted["adjacent_text"])
+                self.assertTrue(ok, reason)
 
     def test_cancelled_direct_fetch_does_not_start_exa(self):
         cancelled = threading.Event()
@@ -790,7 +810,7 @@ class InterpretationPreflightTest(unittest.TestCase):
 
     def test_paywall_preview_and_empty_exa_never_start_runner(self):
         preview = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview())
-        direct = worker.extract_article_content(preview + "</article><p>Subscribe to continue reading</p>")
+        direct = worker.extract_article_content(preview + "</article><dialog open>Subscribe to continue reading</dialog>")
         ok, reason = worker.validate_extracted_source(direct["body"], visible_text=direct["visible_text"],
                                                       adjacent_text=direct["adjacent_text"])
         self.assertFalse(ok)

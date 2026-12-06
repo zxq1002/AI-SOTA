@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.3"
+VERSION = "1.14.4"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2168,13 +2168,22 @@ class _ArticleParser(html.parser.HTMLParser):
         super().__init__(convert_charrefs=True)
         self.stack = []
         self.skip = 0
-        self.article_depth = None
         self.text_parts = []
         self.article_parts = []
         self.title = ""
-        self.article_end = None
+        self.adjacent_text = ""
         self._in_title = False
         self._in_article = 0
+        self._article_chars = 0
+        self._after_article = False
+        self._in_dialog = 0
+        self._invisible = 0
+
+    def _append_adjacent(self, text):
+        visible_dialog = self._in_dialog and not self._invisible
+        near_article = self._after_article or (visible_dialog and self._in_article and self._article_chars >= 400)
+        if near_article and len(self.adjacent_text) < 250 and (not self.skip or visible_dialog):
+            self.adjacent_text += text[:250 - len(self.adjacent_text)]
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -2182,59 +2191,65 @@ class _ArticleParser(html.parser.HTMLParser):
             self._in_title = True
             return
         role = (attrs.get("role") or "").lower()
-        skipped = tag in _SKIP_TAGS or role in _SKIP_ROLES or attrs.get("aria-hidden") == "true"
-        is_article = (tag in ("article", "main") or role == "main") and not skipped
+        dialog = tag == "dialog" or role in ("dialog", "alertdialog")
+        invisible = ("hidden" in attrs or attrs.get("aria-hidden") == "true" or "inert" in attrs
+                     or (tag == "dialog" and "open" not in attrs)
+                     or tag in ("script", "style", "template", "noscript", "svg", "iframe")
+                     or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b",
+                                  attrs.get("style") or "", re.I) is not None)
+        skipped = tag in _SKIP_TAGS or role in _SKIP_ROLES or invisible or dialog
+        is_article = (tag in ("article", "main") or role == "main") and not (skipped or self.skip)
         if tag in ("br", "img", "meta", "link", "hr", "input"):
             if tag == "br":
-                self.text_parts.append("\n")
-                if self._in_article:
-                    self.article_parts.append("\n")
+                self._separate_text()
             return
-        self.stack.append((tag, skipped, is_article))
-        if skipped:
-            self.skip += 1
-        if is_article:
-            self._in_article += 1
-            if self.article_depth is None:
-                self.article_depth = len(self.stack)
-        if tag in ("p", "div", "section", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"):
-            self.text_parts.append("\n")
-            if self._in_article:
-                self.article_parts.append("\n")
+        self.stack.append((tag, skipped, self._article_chars if is_article else None, dialog, invisible))
+        self.skip += int(skipped)
+        self._in_dialog += int(dialog)
+        self._invisible += int(invisible)
+        self._in_article += int(is_article)
+        if dialog or tag in ("p", "div", "section", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"):
+            self._separate_text()
 
     def handle_endtag(self, tag):
         if tag == "title":
             self._in_title = False
             return
-        # 只在栈中找到真正匹配的开始标签才回退；未闭合标签不弹栈，避免破坏 skip/_in_article 计数。
+        # 只回退匹配的开始标签，保留剩余祖先的可见性和正文语义。
         idx = next((i for i in range(len(self.stack) - 1, -1, -1) if self.stack[i][0] == tag), None)
         if idx is None:
             return
         while len(self.stack) - 1 >= idx:
-            t, skipped, is_article = self.stack.pop()
-            if skipped:
-                self.skip = max(0, self.skip - 1)
-            if is_article:
-                self._in_article = max(0, self._in_article - 1)
-                if t == "article" or (self.article_end is None and self._in_article == 0):
-                    self.article_end = len(self.text_parts)
-                if t in ("article", "main") or (is_article and self._in_article == 0):
-                    self.article_depth = None if self._in_article == 0 else self.article_depth
-            if t in ("p", "div", "section", "li", "tr"):
-                self.text_parts.append("\n")
-                if self._in_article:
-                    self.article_parts.append("\n")
+            node, skipped, article_start, dialog, invisible = self.stack.pop()
+            if article_start is not None:
+                self._in_article -= 1
+                if (node == "article" or not self._in_article) and self._article_chars - article_start >= 400:
+                    self._after_article = True
+            if dialog or node in ("p", "div", "section", "li", "tr"):
+                self._separate_text()
+            self.skip -= int(skipped)
+            self._in_dialog -= int(dialog)
+            self._invisible -= int(invisible)
+
+    def _separate_text(self):
+        if not self.skip:
+            self.text_parts.append("\n")
+            if self._in_article:
+                self.article_parts.append("\n")
+        if self.adjacent_text and not self.adjacent_text.endswith("\n"):
+            self._append_adjacent("\n")
 
     def handle_data(self, data):
         if self._in_title:
             self.title += data
             return
-        if self.skip:
-            return
         if data.strip():
-            self.text_parts.append(data)
-            if self._in_article:
-                self.article_parts.append(data)
+            self._append_adjacent(data)
+            if not self.skip:
+                self.text_parts.append(data)
+                if self._in_article:
+                    self.article_parts.append(data)
+                    self._article_chars += len(data.strip())
 
 
 def _clean_text_lines(text):
@@ -2260,9 +2275,7 @@ def extract_article_content(html_text):
     if len(body) > INTERP_TEXT_LIMIT:
         body = body[:INTERP_TEXT_LIMIT] + "\n\n[正文已截断]"
     # 某些站点把继续阅读的提示放在 article 外，不能依赖正文尾部检查发现。
-    adjacent = ""
-    if parser.article_end is not None and len(article) >= 200:
-        adjacent = "\n".join(_clean_text_lines("".join(parser.text_parts[parser.article_end:])))[:250]
+    adjacent = " ".join(_clean_text_lines(parser.adjacent_text))
     return {"body": body, "visible_text": visible, "adjacent_text": adjacent, "title": parser.title.strip()[:300]}
 
 
@@ -2334,7 +2347,7 @@ def validate_extracted_source(body_text, *, title="", visible_text="", adjacent_
     # 截断提示后常接按钮/页脚，单纯 endswith 会漏拦：扫描正文尾部窗口。
     # 尾部明确提示“订阅/登录后继续”时，无论正文多长都判该通道失败（长付费墙预览也属于截断稿）。
     tail = body[-400:].lower()
-    adjacent = adjacent_text.lower()
+    adjacent = str(adjacent_text or "").lower()
     tail_wall = next((p for p in _LOGINWALL if p in tail or p in adjacent), None)
     if tail_wall:
         return False, f"正文末尾出现登录墙或付费墙截断（{tail_wall}）"
