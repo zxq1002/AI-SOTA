@@ -86,6 +86,17 @@ fi`;
       const args = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8').split('\n');
       assert.ok(args.includes(option), `${agent}/${role} 未收到模型参数`);
       assert.equal(args[args.indexOf(option) + 1], model, `${agent}/${role}`);
+      if (agent === 'codex') {
+        assert.ok(!args.includes('-c'));
+        const configured = run(fixture, { ...env, TRI_AGENT_CODEX_EFFORT: 'high' }, { agent, role });
+        assert.equal(configured.status, 0, configured.stderr);
+        const configuredArgs = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8').split('\n');
+        assert.ok(configuredArgs.includes('-c'));
+        assert.equal(configuredArgs[configuredArgs.indexOf('-c') + 1], 'model_reasoning_effort="high"');
+        const invalid = run(fixture, { ...env, TRI_AGENT_CODEX_EFFORT: 'high"' }, { agent, role });
+        assert.equal(invalid.status, 2, invalid.stderr);
+        assert.match(invalid.stderr, /Codex 思考等级配置无效/);
+      }
     }
     rmSync(installedBin);
     const missing = run(fixture, env, { agent });

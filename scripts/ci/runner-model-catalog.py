@@ -29,6 +29,7 @@ import time
 
 PROVIDERS = ('codex', 'antigravity', 'opencode')
 GENERIC_MODEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
+CODEX_EFFORT_RE = re.compile(r'^[a-z][a-z0-9_-]{0,31}$')
 OPENCODE_GO_RE = re.compile(r'^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]*(#[A-Za-z0-9][A-Za-z0-9_.-]*)?$')
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
@@ -185,6 +186,12 @@ def pick_codex_model_id(item):
     return None
 
 
+def codex_effort(value):
+    if isinstance(value, str) and CODEX_EFFORT_RE.fullmatch(value) and value != 'default':
+        return value
+    return ''
+
+
 def query_codex(cwd, timeout, env):
     binary = resolve_bin('RUNNER_CODEX_BIN', '.local/tri-agent/agents/node_modules/.bin/codex')
     if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
@@ -217,7 +224,18 @@ def query_codex(cwd, timeout, env):
                     continue
                 seen.add(mid)
                 name = clean_text(item.get('displayName')) or mid
-                models.append({'id': mid, 'name': name})
+                options = item.get('supportedReasoningEfforts')
+                efforts = (
+                    [codex_effort(option.get('reasoningEffort')) for option in options if isinstance(option, dict)]
+                    if isinstance(options, list) else []
+                )
+                models.append({
+                    'id': mid,
+                    'name': name,
+                    'is_default': item.get('isDefault') is True,
+                    'default_effort': codex_effort(item.get('defaultReasoningEffort')),
+                    'supported_efforts': list(dict.fromkeys(filter(None, efforts))),
+                })
             cursor = result.get('nextCursor')
             if not cursor:
                 break
