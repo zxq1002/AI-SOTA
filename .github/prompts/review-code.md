@@ -12,6 +12,9 @@
 - 基线提交：`{{BASE_SHA}}`
 - 开发通道：{{WORKFLOW_MODE}}
 - 已合并方案：`{{PLAN_PATH}}`
+- 审核类型：{{REVIEW_TYPE}}
+- 自动修订进度：{{REVISIONS_USED}}/{{MAX_AUTO_REVISIONS}}
+- 本席位上次有效回执 SHA：{{SELF_PREVIOUS_SHA}}
 
 Issue 正文：
 
@@ -23,6 +26,12 @@ Issue 正文：
 
 ```markdown
 {{PLAN_CONTENT}}
+```
+
+设计阶段交接与代码阶段注意事项（如有，含 `converge` 放行未关闭阻塞项或 `suggestions`）：
+
+```text
+{{DESIGN_HANDOFF_NOTES}}
 ```
 
 上轮有效回执中的阻塞意见（如有，仅作本次复审线索）：
@@ -57,6 +66,7 @@ Issue 正文：
 ## 额外检查
 
 - 标准通道核对已合并方案及其偏差说明。标准通道下，已合并方案在符合 Issue 已确认范围的前提下，其明确的架构路线、范围与非目标视为既定基线——除非代码实现暴露出方案未预见的实质正确性、安全、数据损坏或契约破坏缺陷，不得在代码阶段推翻既定架构或对符合 Issue 范围的非目标开 `blocking`；但若已合并方案与 Issue 明确的核心验收要求存在直接冲突（如方案将 Issue 必验场景误列为非目标），不得以非目标为由放行，须开 `blocking` 要求维护者明确验收范围后再放行。轻量通道无方案文档，以 Issue 正文为唯一验收基线，并核对是否触及 `.github/tri-agent.json` 的 `require_design_paths`。
+- 若上方交接信息包含 Design 阶段 `/tri-agent converge` 放行时未关闭的 `blocking` 项，必须取得完整清单（若提示词中展示被截断，使用只读工具直接读取随上下文下发的本地权威清单 `.tri-agent/design-handoff/converge-blocking.json` 与同目录原始回执）并逐项核验实现和对应测试证据；未闭环或无法取得完整清单时，继续在 `blocking` 中阻塞。
 - 正常、边界、失败路径是否有回归测试；测试是否可能因日期、时区、网络或环境而假绿/假红。
 - 核对上述项目规则及相关敏感信息、生产数据与不应入库的文件。
 - 是否修改了控制面：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、部署凭据。

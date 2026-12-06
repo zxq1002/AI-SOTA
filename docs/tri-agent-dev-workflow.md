@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.55.1 · 更新日期 2026-12-05 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-05；上行为项目版本日期。
+> 版本 v1.56.0 · 更新日期 2026-12-06 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-06；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -82,7 +82,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 设计自动合并通过受信任的 Actions 令牌执行 squash，提交标题用 `[Design] #议题号` 标明阶段，核对实际合并提交后显式派发开发。GitHub 尚未算出可合并性时，每次检查最多等待 3 次、每次 2 秒，超时仍未确认时保持 PR 打开，可手动重跑检查。GitHub 明确拒绝派发时可重跑合并检查；请求结果不明时先查 Actions 是否已启动，确认后从手动入口恢复。两类重跑都会复用对同一来源 PR 的登记。自动化未接手的 PR 可沿用人工合并通道。
 
-在仓库 Actions secrets 中配置 `TRI_AGENT_PUSHPLUS_TOKEN`，即可接收合并冲突、设计接力失败、修订用尽、订阅登录失效和额度不足通知。仅可信托管 Job 读取该凭据。可通过 Actions 变量 `TRI_AGENT_PUSHPLUS_CHANNEL` 选择 `cmcc` 或 `wechat`，留空沿用 `cmcc`。配额和登录故障采用原 CLI 错误分类，区别提示恢复步骤。通知以 PR/HEAD 与故障类别去重，尚无 PR 或 HEAD 时按 Issue、设计/开发阶段和执行环节去重。未配置密钥时只记录 Actions 日志，不写通知登记评论。发送失败单独记录，原研发状态照常保留。
+在仓库 Actions secrets 中配置 `TRI_AGENT_PUSHPLUS_TOKEN`，即可接收合并冲突、设计接力失败、设计到代码交接阻塞、修订用尽、订阅登录失效和额度不足通知。仅可信托管 Job 读取该凭据。可通过 Actions 变量 `TRI_AGENT_PUSHPLUS_CHANNEL` 选择 `cmcc` 或 `wechat`，留空沿用 `cmcc`。配额和登录故障采用原 CLI 错误分类，区别提示恢复步骤。通知以 PR/HEAD 与故障类别去重（`runner_queue_timeout`、`no_changes` 与 `design_handoff_failed` 按每次运行去重），尚无 PR 或 HEAD 时按 Issue、设计/开发阶段和执行环节去重。未配置密钥时仅记录 Actions 日志，除 `no_changes` 与 `design_handoff_failed` 外不写通知登记评论。发送失败单独记录，原研发状态照常保留。
 
 ### 1.3 代码自动合并与人工开发
 
@@ -127,7 +127,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number="$
 
 ### 1.3 提示词与执行耗时
 
-四份提示词内联合并前校验和安全规则摘要。方案在「方案设计」开头列出改动路径、关键函数或路由、对应测试文件，供后续审核和实现按需查阅。自动修订从第 1 次开始，优先处理阻塞项关联的文件和章节。规则变更时同步 `scripts/ci/tri-agent-control.mjs` 的 `PROJECT_RULES`，CI 仍执行完整的合并前自检。
+四份提示词内联合并前校验和安全规则摘要。方案在「方案设计」开头列出改动路径、关键函数或路由、对应测试文件，正文聚焦职责与契约并新增「留待代码阶段验证的实现决策（Deferred to Code）」章节，避免堆砌逐行分支与大段伪代码；自动修订从第 1 次开始，优先处理阻塞项关联的文件和章节。双审提示词直接展示 `REVIEW_TYPE`（首审 / 复审）、`REVISIONS_USED`/`MAX_AUTO_REVISIONS` 与 `SELF_PREVIOUS_SHA`（本席位上次有效回执 SHA 或 `无（首审）`），明确按本席位历史回执区分完整独立首审与聚焦复审（不使用 `revisionsUsed + 1` 代替累计轮次）。标准 Code 通道的首次开发、断点续做与独立 `review_pr` 共用 `DESIGN_HANDOFF_NOTES` 与 `.tri-agent/design-handoff/converge-blocking.json` 接收设计阶段交接上下文。规则变更时同步 `scripts/ci/tri-agent-control.mjs` 的 `PROJECT_RULES`，CI 仍执行完整的合并前自检。
 
 Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印工具名、耗时秒数和退出码。两家 Reviewer 各有一条计时，便于区分模型耗时与工作排队。流程仍按现有次序运行。
 
@@ -209,7 +209,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 
 1. 纳管 PR 必须收齐两位法定 Reviewer（`AGENTS \ {builder}`）针对**当前 head_sha**、**当前 phase** 的有效回执；
 2. 两位均 `APPROVE` 且 `blocking.length === 0` 才写入 `tri-agent-gate = success`；
-3. **Design PR 维护者收敛放行（`gate.design_maintainer_override`）**：仅限 `phase === 'design'` 且两家均已产出当前 `head_sha` 有效回执、默认至少一家已 `APPROVE`（`require_at_least_one_approve: true`）但仍被局部问题阻塞时，允许配置白名单中的人类维护者（`user.type === 'User'` 且在 `.github/tri-agent.json` `gate.design_maintainer_override.allowed_approvers` 中）发表**从评论开头直接以 `/tri-agent converge <7-40位head_sha前缀> <放行理由>` 起首（指令前缀按忽略大小写匹配、单空格分隔、无前导空行/空格；工作流 `startsWith` 条件作打开 PR 的忽略大小写前缀预筛，`parseDesignConvergeCommand` 负责完整格式校验）**的评论。门禁要求每份阻塞回执均具备有效时间且评论 `created_at` **严格晚于（`>`）**最新阻塞回执时间（同秒、缺失或不可解析时间一律 Fail-Closed 阻塞；同 SHA 重跑 `review_pr`/`full_review` 产生新阻塞回执即作废旧指令）；命中后写入 `tri-agent-gate = success`，合并后仍可自动触发 `design_merge_to_code` 进入有单测与代码双审护航的 Code 阶段。**仅对 `open` 状态 PR 的有效放行评论编辑或删除**触发同一串行 `evaluate-gate` Job 重算，唯一放行撤回后门禁自动恢复 `failure`；已关闭或已合并 PR 在评论入口即跳过且写回前仍会再次核对 `pr.state === 'open'`，防止队列竞态或合并后删改评论覆盖原绿灯；PR 级并发锁置于通过命令过滤条件后的 `evaluate-gate` Job 上，普通 PR 评论不会挤掉已排队的门禁刷新；Code PR 永不适用该放行；
+3. **Design PR 维护者收敛放行（`gate.design_maintainer_override`）**：仅限 `phase === 'design'` 且两家均已产出当前 `head_sha` 有效回执、默认至少一家已 `APPROVE`（`require_at_least_one_approve: true`）但仍被局部问题阻塞时，允许配置白名单中的人类维护者（`user.type === 'User'` 且在 `.github/tri-agent.json` `gate.design_maintainer_override.allowed_approvers` 中）发表**从评论开头直接以 `/tri-agent converge <7-40位head_sha前缀> <放行理由>` 起首（指令前缀按忽略大小写匹配、单空格分隔、无前导空行/空格；工作流 `startsWith` 条件作打开 PR 的忽略大小写前缀预筛，`parseDesignConvergeCommand` 负责完整格式校验）**的评论。门禁要求每份阻塞回执均具备有效时间且评论 `created_at` **严格晚于（`>`）**最新阻塞回执时间（同秒、缺失或不可解析时间一律 Fail-Closed 阻塞；同 SHA 重跑 `review_pr`/`full_review` 产生新阻塞回执即作废旧指令）；命中后写入 `tri-agent-gate = success`，合并后仍可自动触发 `design_merge_to_code` 进入有单测与代码双审护航的 Code 阶段，并自动把放行时全部未关闭的 `blocking` 带入首次开发、断点续做与独立 Code `review_pr` 逐项核验（未闭环或无法取得完整清单时继续阻塞）。**仅对 `open` 状态 PR 的有效放行评论编辑或删除**触发同一串行 `evaluate-gate` Job 重算，唯一放行撤回后门禁自动恢复 `failure`；已关闭或已合并 PR 在评论入口即跳过且写回前仍会再次核对 `pr.state === 'open'`，防止队列竞态或合并后删改评论覆盖原绿灯；PR 级并发锁置于通过命令过滤条件后的 `evaluate-gate` Job 上，普通 PR 评论不会挤掉已排队的门禁刷新；Code PR 永不适用该放行；
 4. 新提交立即作废旧批准与旧放行指令，两家必须对新 SHA 重新审核；
 5. 同一 SHA 重跑 `review_pr` 时只补缺席或失败方，已有有效 `APPROVE` 自动跳过；
 6. 写 Commit Status 前重新读取 PR 当前 `state` 与 `head.sha`，非 `open` 或 SHA 不一致则跳过，避免竞态覆盖已关闭/合并 PR 或新提交；
@@ -217,13 +217,14 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 
 固定上下文名为 **`ci`** 与 **`tri-agent-gate`**；`ci` 工作流 Job 名为 `detect`/`test`/`cross-repo-checkout`/`cross-repo-test`/`report-status`，`tri-agent-gate` 工作流 Job 名为 `evaluate-gate`，均与 Commit Status 上下文不重名。
 
-接力时机：`ci` 在发布或修订推送后立即显式触发；`tri-agent-gate` 由可信 `archive` Job 在权威回执归档完成后再触发，避免「尚未收到回执的早期运行」与「回执齐全后的最终状态」互相覆盖。归档 Job 的固定命名产物声明 `overwrite: true`；归档失败或运行被取消时，门禁刷新步骤以 `always()` 和 2 分钟超时仍发起一次重判，防止覆盖上传中途取消后残留旧绿灯。人工直接向纳管分支推送时，`pull_request` 事件仍会触发门禁并按 Fail-Closed 阻塞，直到运行 `review_pr` 补齐回执。
+接力时机：`ci` 在发布或修订推送后立即显式触发；`tri-agent-gate` 由可信 `archive` Job 在权威回执归档完成后再触发，避免「尚未收到回执的早期运行」与「回执齐全后的最终状态」互相覆盖。`archive` 输出的 PR 双审汇总评论会优先保留阻塞明细、门禁结论、操作提示与运行链接，并将非阻塞 `suggestions` 按独立长度预算（`SUGGESTIONS_COMMENT_BUDGET`）以完整条目折叠展示；仅当 `phase === 'design'` 且当前 SHA 已收齐双审有效回执、至少一家给出 `APPROVE` 且进入 `escalated` 时追加 `/tri-agent converge` 止损提示。归档 Job 的固定命名产物声明 `overwrite: true`；归档失败或运行被取消时，门禁刷新步骤以 `always()` 和 2 分钟超时仍发起一次重判，防止覆盖上传中途取消后残留旧绿灯。人工直接向纳管分支推送时，`pull_request` 事件仍会触发门禁并按 Fail-Closed 阻塞，直到运行 `review_pr` 补齐回执。
 
 ## 5. 自动修订、重审与断点续做
 
 - 每次都以当前 SHA 的两家有效回执判定。任一家缺席或失败就暂停，现有有效批准可由 `review_pr` 补审复用。
 - 收齐后仍有阻塞且额度未用尽，原 Builder 定向修订。设计 PR 与代码 PR 各有 **2 次**，从创建 PR 时的初始 SHA 之后开始统计成功推送的修订提交。复用旧分支新开 PR 从 0 开始。同一 PR 关闭后重开沿用原次数。空补丁、推送失败、仅补审和归档重跑均不计数。
 - 方案和代码的自动修订复审读取上轮有效回执中的阻塞意见作为核对线索，仍独立审核新 SHA。每条阻塞意见需说明触发路径、实际后果和最小修正方式。
+- **Design → Code 统一交接（`readDesignHandoff`）**：标准 Code 通道的首次开发（`implement_code`）、断点续做（复用 `existingPr`）与独立代码复审（`review_pr`）统一回查已合并 Design PR 最终受审 `head.sha` 与权威回执：若原 Design PR 为双审直接通过但普通 `suggestions` 读取失败，经 `tri-agent-gate` 状态确认为非收敛放行双绿后降级放行，并在日志与 `DESIGN_HANDOFF_NOTES` 显式记录失败原因；若为 `/tri-agent converge` 放行（无后续同 SHA 全量复审作废），自动固化全部未关闭 `blocking` 至 `.tri-agent/design-handoff/converge-blocking.json` 与同目录权威回执并写入 `DESIGN_HANDOFF_NOTES`（提示词长度截断仅影响展示，Code Builder/Reviewer 须直接读取本地完整清单逐项核验）；瞬态 API/网络失败执行有界重试，仍无法取得完整权威回执或确认放行状态时按 Fail-Closed 阻塞 `prepare`（输出 `handoff_blocked=true` 并由 `notify-stalled` 发送 `design_handoff_failed` 告警）。
 - 可信发布 Job 对新 SHA 触发 CI 和双审。两家给出有效批准无阻塞且该 SHA 的 `ci`、`tri-agent-gate` 均通过后，由维护者人工合并。
 - `review_pr` 带 `full_review=true` 时，`prepare` 仅按 `(run_id, run_attempt)` 预校验轮次单调递增，并携带受理截止时间戳（`deadline_ms`）与确认截止时间戳（`confirm_deadline_ms`）派发 `tri-agent-gate.yml`（`mode=pending`）；全量复审轮次推进、`pending` 两段式占位/确认、纳管元数据同步（`mode=sync-marker`）与最终裁决全部收敛于 `tri-agent-gate.yml` 的 PR 级严格串行入口（`cancel-in-progress: false`）；`begin-full-review` 拒绝超时后的迟到占位并按数值比较 `(run_id, run_attempt)` 拒绝旧轮次重跑回退，先写临时占位 `全量复审占位 #<run_id>.<run_attempt>` 并确认其成为目标 SHA 最新生效状态后，再次复核截止时间（若跨过截止时间则保持原轮次、以有界重试补记 `failure` 并如实反馈是否关闭后返回未受理）才推进 PR 纳管标记（写失败则保持本次申请未受理）；`PATCH` 返回后重新核验 PR/SHA/轮次仍一致并发布显式受理确认状态 `全量复审已受理 #<run_id>.<run_attempt>`；随后以该状态在 GitHub 的 `created_at` 可见时间（对齐整秒、严格早于截止）判断是否生效；确认优先使用 POST 201 返回记录，回读 503 时不以 failure 撤销已成功写入的确认；`prepare` 查询 503 时在确认窗口内有界重试，主窗口末次查询失败（即使此前未读到占位）也会在剩余确认窗口内继续有界重试。若确认在截止后才可见（即使 HTTP 响应在截止前发起），则保留已单调递增的新轮次（绝不回退），在串行入口内以有界重试补写可重试 `failure` 并如实返回收口结果（持续失败时明确提示占位可能残留及重试指引）；`publish` 发现已有纳管标记元数据无变化时跳过正文更新，确需更新时也通过 `mode=sync-marker` 读取最新正文并保留现有复审轮次；`prepare` 仅在确认状态 `created_at < confirm_deadline_ms`（以可见时间为准，而非查询/HTTP 响应时间）且 PR 纳管标记轮次、`tri-agent-gate` 最新生效状态为 `全量复审已受理 #<run_id>.<run_attempt>` 后，才删除历史权威回执并启动两家重审；任一家缺失/失败都保持阻塞，旧批准不会被复用。
 
@@ -240,7 +241,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 
 1. 打开当前 PR 的双审汇总，逐条确认当前 SHA 的剩余阻塞。若涉及旧 Issue 的需求范围或非目标边界调整，请**直接更新 Issue 正文**（准备阶段仅读取 Issue 正文，单独的补充留言不会自动下发给 Builder 或 Reviewer），再触发复审。
 2. 在原 PR 分支人工修正并推送新提交，保留纳管标记与既有修订记录。若只是审核执行失败或回执缺失，直接运行 `review_pr` 补审即可。
-3. **Design PR 收敛止损（可选）**：`.github/prompts/review-design.md` 已明确仅无实质后果的人工运维/回滚手册措辞及次级提醒归入 `suggestions`（人工步骤中涉及数据丢失、权限、回滚不可行或核心验收缺口的问题仍按 `blocking` 优先拦截）。若方案阶段已收齐两家有效回执、核心设计已获至少一方 `APPROVE`、仅余无实质数据/安全风险的措辞或局部细节拉锯，白名单维护者可在确认范围后于该 Design PR 下发表**直接以 `/tri-agent converge <当前SHA前7位或完整SHA> <收敛理由>` 开头**（单空格分隔、无前导空行或空格）的评论触发 `tri-agent-gate` 放行，合并后直接转入 Code 阶段以真实实现与单测收口；若之后编辑改走或删除该放行评论，门禁会自动重算回退为阻塞。
+3. **Design PR 收敛止损（可选）**：`.github/prompts/review-design.md` 已明确仅无实质后果的人工运维/回滚手册措辞及次级提醒归入 `suggestions`（人工步骤中涉及数据丢失、权限、回滚不可行或核心验收缺口的问题仍按 `blocking` 优先拦截）。若方案阶段已收齐两家有效回执、核心设计已获至少一方 `APPROVE`、仅余无实质数据/安全风险的措辞或局部细节拉锯，白名单维护者可在确认范围后于该 Design PR 下发表**直接以 `/tri-agent converge <当前SHA前7位或完整SHA> <收敛理由>` 开头**（单空格分隔、无前导空行或空格）的评论触发 `tri-agent-gate` 放行，合并后直接转入 Code 阶段自动带入未关闭阻塞项并以真实实现与单测逐项收口；若之后编辑改走或删除该放行评论，门禁会自动重算回退为阻塞。
 4. 对原 PR 运行 `review_pr`。在合并前核对当前 SHA 的两家有效批准（或合法 Design 收敛放行）、`ci` 和 `tri-agent-gate`。两次额度用尽后，重跑和全量复审均不会再触发自动修订。
 5. 若修订已推送但 CI 接力中断，对当前 SHA 重新触发 CI，再运行 `review_pr`。
 
@@ -268,7 +269,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=45
 | 敏感信息扫描 | 全部 PR | `npm run check:sensitive` |
 | 合并前三大自检 | Code PR / 普通 PR | `npm run check:pre-merge` |
 | Design PR 路径范围 | 纳管阶段为 `design` | 只允许改动 `docs/plans/*.md`；发现代码、文档或其他路径直接失败，防止以设计分支绕过测试 |
-| 方案文档专项检查 | 改动含 `docs/plans/*.md` | 头部版本/日期与 `package.json`、`CHANGELOG.md` 一致；禁止占位符 |
+| 方案文档专项检查 | 改动含 `docs/plans/*.md` | 头部版本/日期与 `package.json`、`CHANGELOG.md` 一致、禁止占位符、200KB 硬上限；超过 35,000 字符或代码块累计超过 80 行时输出非阻断 `::warning::` 篇幅告警 |
 | 跨仓讨论组兼容测试 | 改动含 `discuss/` | 断言 `DISCUSS_REPO`/`DISCUSS_REPO_KEY` 非空、检出 `HEAD === DISCUSSION_COMMIT`，实跑跨仓兼容测试与 `npm test` |
 
 CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无跨仓私钥，运行 PR 代码）→ `cross-repo-checkout`（仅持只读跨仓私钥，检出并打包锁定版本，不执行 PR 代码）→ `cross-repo-test`（无跨仓私钥，运行兼容测试）→ `report-status`（干净 VM，持 `statuses: write` 写入 `ci`，仅此 CI Job 持 `actions: write` 派发设计与代码的合并检查）。`report-status` 即使 `detect` 失败也会回退 event/input 中的 PR/SHA 写入 `failure`，避免合并框一直停在 `Expected`；写入前重读 PR 当前 `head.sha`，一致时才写入固定 Commit Status `ci`。
@@ -316,6 +317,7 @@ scripts/ci/
   tri-agent-control.mjs          prepare / render-prompt / publish / archive / dispatch-review
   check-tri-agent-gate.mjs       门禁裁决
   check-design-docs.mjs          方案文档专项检查
+  tri-agent-notify.mjs           研发卡点与交接阻塞通知
   verify-deploy-issues.mjs       部署后健康核验与精准关单
   run-agent.sh                   三家订阅 CLI 无头适配（退出码 0/10/11）
 test/

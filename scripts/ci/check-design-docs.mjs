@@ -20,6 +20,51 @@ const PLACEHOLDERS = [
   { re: /\{\{[A-Z0-9_]+\}\}/, name: '未替换的模板占位符' },
 ];
 
+export const SOFT_MAX_CHARS = 35_000;
+export const SOFT_MAX_CODE_LINES = 80;
+
+export function countCodeBlockLines(text) {
+  let codeLines = 0;
+  let fenceChar = null;
+  let fenceLen = 0;
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (m) {
+      const marker = m[1];
+      const rest = line.slice(m[0].length);
+      if (!fenceChar) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        continue;
+      }
+      if (marker[0] === fenceChar && marker.length >= fenceLen && rest.trim() === '') {
+        fenceChar = null;
+        fenceLen = 0;
+        continue;
+      }
+    }
+    if (fenceChar) codeLines += 1;
+  }
+  return codeLines;
+}
+
+export function collectDesignDocWarnings(file, text) {
+  const warnings = [];
+  const raw = String(text || '');
+  if (raw.length > SOFT_MAX_CHARS) {
+    warnings.push(
+      `${file}：方案文档达 ${raw.length} 字符（建议参考 ≤ ${SOFT_MAX_CHARS} 字符），请核对是否写入过多实现级细节或需拆分需求`,
+    );
+  }
+  const codeLines = countCodeBlockLines(raw);
+  if (codeLines > SOFT_MAX_CODE_LINES) {
+    warnings.push(
+      `${file}：方案文档代码块累计 ${codeLines} 行（建议参考 ≤ ${SOFT_MAX_CODE_LINES} 行），请避免堆砌逐行伪代码，将局部实现细节移入「留待代码阶段验证的实现决策」`,
+    );
+  }
+  return warnings;
+}
+
 export function projectVersion() {
   return JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version;
 }
@@ -59,19 +104,24 @@ export function checkDesignDoc(file, text, { version, date } = {}) {
 
 export function checkFiles(files) {
   const plans = files.filter((file) => /^docs\/plans\/.*\.md$/.test(file));
-  if (!plans.length) return { checked: 0, errors: [] };
+  if (!plans.length) return { checked: 0, errors: [], warnings: [] };
   const version = projectVersion();
   const date = changelogDate();
   const errors = [];
+  const warnings = [];
   for (const file of plans) {
     const full = join(ROOT, file);
     if (!existsSync(full)) {
       errors.push(`${file}：文件不存在`);
       continue;
     }
-    errors.push(...checkDesignDoc(file, readFileSync(full, 'utf8'), { version, date }));
+    const text = readFileSync(full, 'utf8');
+    errors.push(...checkDesignDoc(file, text, { version, date }));
+    for (const message of collectDesignDocWarnings(file, text)) {
+      warnings.push({ file, message });
+    }
   }
-  return { checked: plans.length, errors };
+  return { checked: plans.length, errors, warnings };
 }
 
 function main() {
@@ -93,14 +143,17 @@ function main() {
     console.log('未指定方案文档，跳过');
     return;
   }
-  const { checked, errors } = checkFiles(files);
+  const { checked, errors, warnings } = checkFiles(files);
+  for (const warning of warnings) {
+    console.log(`::warning file=${warning.file}::${warning.message}`);
+  }
   if (errors.length) {
     console.error('Design PR 方案文档检查未通过：');
     for (const error of errors) console.error(`  ✗ ${error}`);
     process.exitCode = 1;
     return;
   }
-  console.log(`Design PR 方案文档检查通过（${checked} 篇）`);
+  console.log(`Design PR 方案文档检查通过（${checked} 篇${warnings.length ? `，含 ${warnings.length} 条篇幅告警` : ''}）`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) main();
