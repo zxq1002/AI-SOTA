@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.8"
+VERSION = "1.14.9"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2208,7 +2208,8 @@ class _ArticleParser(html.parser.HTMLParser):
         access_ui = dialog or (
             self._visible_chars >= 400 and not (chrome or self._in_chrome)
             and (not (aside or self._in_aside) or len(self.adjacent_text) < 250)
-            and (tag in ("form", "button") or role in ("form", "button", "alert")))
+            and (aside or tag in ("form", "button") or role in ("form", "button", "alert")
+                 or (self._after_article and len(self.adjacent_text) < 250 and (tag == "a" or role == "link"))))
         invisible = ("hidden" in attrs or attrs.get("aria-hidden") == "true" or "inert" in attrs
                      or (tag == "dialog" and "open" not in attrs)
                      or tag in ("script", "style", "template", "noscript", "svg", "iframe")
@@ -2337,10 +2338,11 @@ def _substantive_paragraphs(text, title=""):
     """剔除重复标题、纯链接行与常见模板/页脚，返回实质正文段落列表。"""
     lines = _clean_text_lines(text)
     title_key = re.sub(r"\s+", " ", str(title or "")).strip().lower()
+    title_heading = re.split(r"\s+[|–—]\s+", title_key, maxsplit=1)[0]
     out, seen = [], set()
     for line in lines:
         low = line.lower()
-        if title_key and low == title_key:
+        if low in (title_key, title_heading):
             continue
         if _LINK_ONLY_RE.match(line):
             continue
@@ -2371,11 +2373,16 @@ def validate_extracted_source(body_text, *, title="", visible_text="", access_te
     challenge = next((p for p in _ANTIBOT if p in visible_lower), None)
     if challenge and not (chars >= 1500 and len(paragraphs) >= 5):
         return False, f"命中反爬挑战（{challenge}）"
-    # 开头的独立访问指令、访问控件和正文尾部的截断提示可独立拒绝；正文中段可以引用这些文字。
-    leading = substantive[0].lower().rstrip(" .!…")
+    # 实质段落前允许标题、署名与日期；中段引用不参与开头的访问提示判定。
+    opening = set()
+    for line in substantive:
+        low = line.lower()
+        if len(line) >= 60 and not low.startswith(("#", "by ", "written by ", "published ", "updated ")):
+            break
+        opening.add(low.rstrip(" .!…"))
     tail = body[-400:].lower()
     access_prompt = str(access_text or "").lower()
-    wall = next((p for p in _LOGINWALL if p == leading or p in tail or p in access_prompt), None)
+    wall = next((p for p in _LOGINWALL if p in opening or p in tail or p in access_prompt), None)
     if wall:
         return False, f"页面显示登录墙或付费墙截断（{wall}）"
     return True, ""

@@ -306,6 +306,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             article + "<form><p>Subscribe to continue reading</p></form>",
             article + "<button>Subscribe to continue reading</button>",
             article + "<aside><button>Subscribe to continue reading</button></aside>",
+            article + '<aside><a href="/subscribe">Subscribe to continue reading</a></aside>',
             article + "<form><span>Subscribe</span> <span>to continue reading</span></form>",
             article + "<div><p>Subscribe to continue reading</p></div>" + article,
         )
@@ -326,6 +327,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         controls = ("<dialog open>Subscribe to continue reading</dialog>",
                     "<form><button>Subscribe to continue reading</button></form>",
                     "<aside><button>Subscribe to continue reading</button></aside>",
+                    '<aside><a href="/subscribe">Subscribe to continue reading</a></aside>',
                     '<div role="alert">Subscribe to continue reading</div><div>推荐文章</div>')
         for control in controls:
             with self.subTest(control=control):
@@ -370,6 +372,23 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         result = self.fetch(connection)
         self.assertTrue(result["ok"], result["reason"])
         self.assertNotIn("newsletter", result["body"])
+
+    def test_access_prompt_after_title_and_byline_blocks_both_channels(self):
+        title = "A detailed technical assessment of browser identity and session recovery in production systems"
+        byline = "By Example Staff, with contributions from the browser security and site reliability teams"
+        text = [title, byline, "2026-12-06", "Subscribe to continue reading", *long_article_preview()[:5]]
+        html = (f"<title>{title} | Example</title><article><h1>{title}</h1>"
+                + "".join(f"<p>{line}</p>" for line in text[1:]) + "</article>").encode()
+        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                    + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
+        connection, _ = self.start_server(response)
+        direct = self.fetch(connection)
+        self.assertFalse(direct["ok"])
+        self.assertIn("付费墙", direct["reason"])
+        with mock.patch.object(worker, "exa_request", return_value=[{"text": "\n".join(text), "title": title}]):
+            exa = worker._exa_fetch("https://example.com/article", "fixture")
+        self.assertFalse(exa["ok"])
+        self.assertIn("付费墙", exa["reason"])
 
     def test_tutorial_quoting_sign_in_prompt_is_accepted_by_both_channels(self):
         paragraphs = long_article_preview()[:5]
