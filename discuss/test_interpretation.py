@@ -362,7 +362,8 @@ class RunnerCommandTest(unittest.TestCase):
             "opencode": {"type": "text", "part": {"text": "正文"}},
         }
         polluted = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-                    "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY")
+                    "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY",
+                    "ROUTE_SECRET_FIXTURE", "OPENCODE_STATUS_FILE", "OPENCODE_USAGE_FILE")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for runner, event in fixtures.items():
@@ -443,6 +444,39 @@ print(json.dumps({"type": "result", "is_error": False, "result": "正文"}))
                     w.proxy.stop()
             self.assertEqual(list((root / "host-keys").glob("*.key")), [])
         self.assertEqual(seen, [("fixture-upstream", "upstream-model")])
+
+    def test_all_generation_timeouts_reap_model_process_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            code = """#!/usr/bin/env python3
+import pathlib, subprocess, sys, time
+if "--version" in sys.argv:
+    print("2.0.1")
+    sys.exit(0)
+child = "import pathlib,time; pathlib.Path('ready').touch(); time.sleep(2); pathlib.Path('escaped').touch()"
+subprocess.Popen([sys.executable, "-c", child])
+while not pathlib.Path("ready").exists():
+    time.sleep(0.01)
+time.sleep(20)
+"""
+            for runner in ("claude", "codex", "agy", "opencode"):
+                cli = root / runner
+                cli.write_text(code, encoding="utf-8")
+                cli.chmod(0o755)
+            with mock.patch.dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}"), \
+                 mock.patch.object(worker, "CLAUDE_BIN", "claude"), \
+                 mock.patch.object(worker, "AGENT_USER", ""), \
+                 mock.patch.object(worker, "INTERP_STAGE_TIMEOUT", 1.3):
+                for runner in ("claude", "codex", "agy", "opencode"):
+                    with self.subTest(runner=runner):
+                        wd = root / f"work-{runner}"
+                        wd.mkdir()
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            worker.Worker().run_single_runner(
+                                {"runnerType": runner, "modelId": "model"}, "测试", wd)
+                        self.assertTrue((wd / "ready").exists())
+                time.sleep(2)
+                self.assertEqual(list(root.glob("work-*/escaped")), [])
 
     def test_opencode_v2_adds_standalone_and_keeps_v1_compatible(self):
         w = worker.Worker()
@@ -640,7 +674,7 @@ class InterpretationPreflightTest(unittest.TestCase):
         captured = {}
 
         def fake_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None):
-            if cmd and cmd[0] == "sh":
+            if cmd and cmd[-1].startswith("command -v "):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             captured["cmd"] = list(cmd)
             captured["env"] = dict(env or {})
@@ -667,7 +701,8 @@ class InterpretationPreflightTest(unittest.TestCase):
         joined_cmd = " ".join(captured["cmd"])
         self.assertIn("OPENCODE_BALANCE_FILE=", joined_cmd)
         self.assertNotIn("DEEPSEEK_BALANCE_FILE=", joined_cmd)
-        self.assertIn("-u QUOTA_DEEPSEEK_API_KEY", joined_cmd)
+        self.assertNotIn("QUOTA_DEEPSEEK_API_KEY=", joined_cmd)
+        self.assertNotIn("QUOTA_DEEPSEEK_API_KEY", worker._INTERPRETATION_ENV_KEYS)
         for key in ("DEEPSEEK_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "QUOTA_DEEPSEEK_BALANCE_FILE"):
             self.assertNotIn(key, captured["env"])
         # 本轮临时余额快照用完即删，不留在模型用户可读目录。
@@ -759,7 +794,7 @@ class InterpretationPreflightTest(unittest.TestCase):
         runner = {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "routeId": "native",
                   "originVendor": "anthropic", "modelFamily": "claude"}
         def fake_agent(cmd, timeout, **kwargs):
-            if cmd[0] == "sh":
+            if cmd[-1].startswith("command -v "):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             w.cancel.set()
             self.assertTrue(kwargs["cancelled"]())

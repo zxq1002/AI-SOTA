@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.1"
+VERSION = "1.14.2"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -1032,39 +1032,54 @@ def child_env(**extra):
     return env
 
 
-# 预检与单 Runner 生成子进程不得继承长期路由密钥、厂商密钥或无关账户的余额来源。
-_SENSITIVE_ENV_SUFFIXES = ("_API_KEY", "_AUTH_TOKEN", "_OAUTH_TOKEN", "_SECRET")
+# 仅承接模型用户登录所需的环境。站点凭据、路由密钥与历史额度文件不会跨此边界。
 _INTERPRETATION_ENV_KEYS = (
-    "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_BASE_URL",
-    "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
-    "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-    "OPENROUTER_API_KEY", "AZURE_OPENAI_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
-    "DEEPSEEK_API_KEY", "DEEPSEEK_ENDPOINT", "OPENCODE_API_KEY", "OPENCODE_ENDPOINT",
-    "DEEPSEEK_BALANCE_FILE", "OPENCODE_BALANCE_FILE", "QUOTA_DEEPSEEK_BALANCE_FILE", "QUOTA_OPENCODE_BALANCE_FILE",
-    "QUOTA_DEEPSEEK_API_KEY", "QUOTA_OPENCODE_API_KEY", "QUOTA_ANTHROPIC_API_KEY",
-    "QUOTA_OPENAI_API_KEY", "QUOTA_CLAUDE_API_KEY", "QUOTA_CODEX_API_KEY", "QUOTA_AGY_API_KEY",
-    "QUOTA_CLAUDE_ALL_COMPAT", "QUOTA_CLAUDE_COMPAT_HOST", "QUOTA_STAGE_ONLY_COMPAT_CLAUDE",
-    "QUOTA_STAGE_ONLY_NATIVE_CLAUDE", "QUOTA_EXTRA_CLAUDE_MODELS", "COUNCIL_SEATS_CONFIG",
-    "CLAUDE_ROUTES_SECRETS_FILE", "WORKER_ROUTE_CREDENTIALS_FILE", "CREDENTIALS_DIRECTORY",
+    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
+    "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
 )
+_INTERPRETATION_EXEC = r"""
+import os, re, shlex, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+allow, standalone, count = sys.argv[1:4]
+passed = int(count)
+env = {name: os.environ[name] for name in allow.split(",") if name in os.environ}
+env.update(pair.split("=", 1) for pair in sys.argv[4:4 + passed])
+cmd = sys.argv[4 + passed:]
+if standalone != "1":
+    os.execvpe(cmd[0], cmd, env)
+
+# 锁定脚本按 PATH 派发探测。v2 探测必须留在本次 cgroup，不能附着常驻服务。
+cli = shutil.which("opencode", path=env.get("PATH"))
+if not cli:
+    sys.exit("缺少 OpenCode 命令")
+version = subprocess.run([cli, "--version"], env=env, capture_output=True, text=True, timeout=20)
+major = re.search(r"\b(\d+)\.\d+", version.stdout)
+if version.returncode or not major:
+    sys.exit("无法核验 OpenCode 版本，拒绝启动定向探测")
+if int(major.group(1)) < 2:
+    os.execvpe(cmd[0], cmd, env)
+with tempfile.TemporaryDirectory(prefix="opencode-preflight-", dir=env.get("TMPDIR")) as temp:
+    wrapper = Path(temp) / "opencode"
+    wrapper.write_text(
+        '#!/bin/sh\nif [ "${1:-}" = run ]; then shift; set -- run --standalone "$@"; fi\n'
+        'exec ' + shlex.quote(cli) + ' "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o700)
+    env["PATH"] = temp + os.pathsep + env["PATH"]
+    sys.exit(subprocess.call(cmd, env=env))
+"""
 
 
-def interpretation_agent_command(cmd, assignments=()):
-    # 此包装在模型用户启动器读入 agent.env 之后执行，只重新注入本轮所需的值。
-    unset = [arg for key in _INTERPRETATION_ENV_KEYS for arg in ("-u", key)]
-    return ["/usr/bin/env", *unset, *assignments, *cmd]
+def interpretation_agent_command(cmd, assignments=(), *, standalone_opencode=False):
+    # -I 在读取 agent.env 的启动器之后生效，防止 Python 启动配置改变白名单过滤过程。
+    return [sys.executable, "-I", "-c", _INTERPRETATION_EXEC, ",".join(_INTERPRETATION_ENV_KEYS),
+            str(int(standalone_opencode)), str(len(assignments)), *assignments, *cmd]
 
 
-def quota_child_env(**extra):
-    env = child_env(**extra)
-    blocked_exact = {"CLAUDE_ROUTES_SECRETS_FILE", "WORKER_ROUTE_CREDENTIALS_FILE", "CREDENTIALS_DIRECTORY"}
-    for key in list(env):
-        if (key.startswith(("QUOTA_", "ROUTE_SECRET_")) or key.endswith(_SENSITIVE_ENV_SUFFIXES)
-                or key.endswith("_BALANCE_FILE") or key in blocked_exact or key in _INTERPRETATION_ENV_KEYS):
-            env.pop(key, None)
-    return env
+def quota_child_env():
+    return {key: os.environ[key] for key in _INTERPRETATION_ENV_KEYS if key in os.environ}
 
 
 # 锁定脚本只依赖这些额度/用量字段；快照只保留白名单键，避免上游响应正文（可能回显凭据）跨 UID。
@@ -7161,8 +7176,8 @@ class Worker:
         binary = CLAUDE_BIN if runner_type == "claude" else ("codex" if runner_type == "codex" else ("agy" if runner_type == "agy" else "opencode"))
         # 生产部署把 CLI 安装在 AGENT_USER 家目录，只有模型启动器会补齐 PATH：必须在模型用户边界核查。
         try:
-            probe = run_agent(["sh", "-c", f"command -v {shlex.quote(binary)} >/dev/null"], timeout=30,
-                              env=quota_child_env(), cancelled=self.cancel.is_set)
+            probe = run_agent(interpretation_agent_command(["sh", "-c", f"command -v {shlex.quote(binary)} >/dev/null"]),
+                              timeout=30, env=quota_child_env(), cancelled=self.cancel.is_set)
         except (OSError, subprocess.SubprocessError) as exc:
             if self.cancel.is_set():
                 raise Cancelled() from exc
@@ -7196,6 +7211,8 @@ class Worker:
                                        data=json.dumps(balance_payload, ensure_ascii=False, indent=2))
                         except OSError:
                             round_balance_file = None
+                        if balance_payload.get("http_code") in (401, 403) or balance_payload.get("code") == "missing_credential":
+                            raise RuntimeError("冻结的兼容路由凭据缺失或失效，请管理员重新配置")
                         balance_exhausted, balance_reason = self._balance_exhausted(balance_kind, balance_payload)
                         if round_balance_file:
                             env_name = "DEEPSEEK_BALANCE_FILE" if balance_kind == "deepseek" else "OPENCODE_BALANCE_FILE"
@@ -7232,7 +7249,7 @@ class Worker:
                                *balance_args, *extra_env]
                 args = interpretation_agent_command(
                     ["bash", str(script), "--seats-config", str(wd / "sota" / "interp-seats.json"),
-                     "--providers", runner_type, *extra_args], assignments)
+                     "--providers", runner_type, *extra_args], assignments, standalone_opencode=runner_type == "opencode")
                 try:
                     proc = run_agent(args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME),
                                      env=quota_child_env(), cancelled=self.cancel.is_set)
@@ -7313,6 +7330,12 @@ class Worker:
                             raise RuntimeError("兼容 Claude 定向预检的周期用量或钱包余额与冻结账户不一致，拒绝放行")
                 effective_level = max(level, parsed["levels"]["quota_level"])
                 if effective_level >= 2:
+                    if runner_type == "opencode":
+                        fatal = next((line for line in lines if any(text in line for text in (
+                            "上游认证失败或未登录", "探测执行失败", "探测返回错误", "未找到 opencode"
+                        ))), None)
+                        if fatal:
+                            raise RuntimeError(f"OpenCode 定向预检失败：{fatal}")
                     resume = preflight_resume_at({"providers": {target_detail: {"level": effective_level, "label": "⛔ 不可用", "lines": lines}}})
                     until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
                     self.state, self.message = "waiting", "等待额度（翻译解读）"
@@ -7402,14 +7425,19 @@ class Worker:
                 raise_runner_failure("Antigravity", proc)
             return parse_agy_output(proc.stdout)
         if runner_type == "opencode":
-            major = 1
             try:
                 ver = run_agent(interpretation_agent_command(["opencode", "--version"]),
                                 timeout=30, env=quota_child_env(), cancelled=self.cancel.is_set)
-                m = re.search(r"(\d+)", ver.stdout or "")
-                major = int(m.group(1)) if m else 1
-            except (OSError, subprocess.SubprocessError):
-                major = 1
+                m = re.search(r"\b(\d+)\.\d+", ver.stdout or "")
+                if ver.returncode or not m:
+                    raise RuntimeError("无法核验 OpenCode 版本，拒绝启动执行器")
+                major = int(m.group(1))
+            except (OSError, subprocess.SubprocessError) as exc:
+                if self.cancel.is_set():
+                    raise Cancelled() from exc
+                raise RuntimeError(f"无法检查 OpenCode 版本：{exc}") from None
+            if self.cancel.is_set():
+                raise Cancelled()
             if effort and major >= 2:
                 model_flag = [f"--model", f"{model}#{effort}"]
             elif effort and major == 1:

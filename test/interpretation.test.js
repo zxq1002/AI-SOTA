@@ -6,7 +6,7 @@ import {
   normalizeSourceUrl, isPublicHttpsUrl, extractReportSourceUrl,
 } from '../src/lib/source-url.js';
 import { validateInterpretationOutput, getInterpretationFormatSpec } from '../src/services/report-publish.js';
-import { resolveInterpretationRunners } from '../src/services/discussion-models.js';
+import { checkModelConfig, defaultsV2, resolveInterpretationRunners } from '../src/services/discussion-models.js';
 import { createTopicStore } from '../src/services/topics.js';
 import { buildApp } from '../src/app.js';
 import { execFile } from 'node:child_process';
@@ -298,12 +298,13 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
       inventory: { providers: {
         claude: { status: 'ok', stale: false, models: [{ id: 'claude-sonnet-5-5', efforts: ['high'] }] },
         codex: { status: 'ok', stale: false, models: [{ id: 'gpt-6.1-sol', efforts: ['high'] }] },
+        opencode: { status: 'ok', stale: false, models: [{ id: 'opencode-go/glm-5.3' }] },
       } },
       needsRevalidation: false,
     };
     const saveSettings = () => db.setMeta('discussion_execution_settings_v2', JSON.stringify(settings));
     saveSettings();
-    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), agents: { claude: '2.1', codex: '1.0' } }));
+    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), agents: { claude: '2.1', codex: '1.0', opencode: '2.0' } }));
 
     const feed = app.briefings.createFeed({ channel_key: 'chatgpt', name: '测试资讯' }, 'admin');
     const markdown = '### 1. 示例条目（示例 · 2026-12-06 · 官方发布）（P1 值得阅读）\n\n'
@@ -357,7 +358,7 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
       assert.equal(result.headers.location, '/admin');
       assert.equal(db.get('SELECT status FROM topics WHERE id = :id', { id: topic.id }).status, 'pending');
     };
-    await assertApprovalRejected('opencode');
+    await assertApprovalRejected('agy');
     const claudeInventory = settings.inventory.providers.claude;
     settings.inventory.providers.claude = { ...claudeInventory, stale: true };
     saveSettings();
@@ -367,15 +368,11 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
     await assertApprovalRejected('claude');
     settings.inventory.providers.claude = claudeInventory;
     saveSettings();
-    res = await adminAction('approve', { runner: 'claude' });
-    assert.equal(res.statusCode, 303, res.body);
-    assert.equal(db.get('SELECT runner_type FROM topics WHERE id = :id', { id: topic.id }).runner_type, 'claude');
-    res = await adminAction('cancel');
-    assert.equal(res.statusCode, 303, res.body);
-    res = await adminAction('requeue', { runner: 'codex' });
+    res = await adminAction('approve', { runner: 'codex' });
     assert.equal(res.statusCode, 303, res.body);
     assert.equal(db.get('SELECT runner_type FROM topics WHERE id = :id', { id: topic.id }).runner_type, 'codex');
-
+    res = await adminAction('cancel');
+    assert.equal(res.statusCode, 303, res.body);
     await mkdir(join(home, 'bin'));
     const discussionGroup = process.env.DISCUSSION_GROUP_DIR;
     if (discussionGroup) {
@@ -387,47 +384,90 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
       // 普通 CI 使用确定性回执。跨仓 CI 对同一条真实领取路径执行锁定脚本。
       await writeFile(join(home, 'scripts', 'quota-preflight.sh'), `#!/bin/bash
 set -eu
-[[ "$3" == "--providers" && "$4" == "codex" ]]
+[[ "$3" == "--providers" && "$4" == "opencode" ]]
 cat > "$QUOTA_RESULT_FILE" <<'JSON'
-{"providers":["codex"],"seat_level":0,"quota_level":0,"config_level":0,"overall":0,
- "details":{"Codex":{"level":0,"lines":["5 小时用量：10%"]}}}
+{"providers":["opencode"],"seat_level":0,"quota_level":0,"config_level":0,"overall":0,
+ "opencode_specs":["opencode-go/glm-5.3"],"details":{"OpenCode":{"level":0,"lines":["短请求探测成功"]}}}
 JSON
 `);
     }
-    await writeFile(join(home, 'bin', 'codex'), `#!/usr/bin/env python3
-import json, sys
-if sys.argv[1] == "app-server":
-    for line in sys.stdin:
-        req = json.loads(line)
-        if "id" not in req:
-            continue
-        if req["method"] == "initialize":
-            result = {}
-        else:
-            assert req["method"] == "account/rateLimits/read", req
-            result = {"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":300}},"ordinaryUsageAllowed":True}
-        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}), flush=True)
+    await writeFile(join(home, 'bin', 'opencode'), `#!/usr/bin/env python3
+import json, pathlib, sys
+if "--version" in sys.argv:
+    print("2.0.1")
     sys.exit(0)
-assert sys.argv[1] == "exec" and sys.argv[-1] == "-"
-prompt = sys.stdin.read()
-assert "来自抓源替身的资讯正文" in prompt
-article = "# 中文解读\\n\\n" + "这是中文解读正文。 " * 30
-print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": article}}))
+assert sys.argv[1] == "run" and "--standalone" in sys.argv, sys.argv
+assert "opencode-go/glm-5.3" in sys.argv, sys.argv
+if "--file" in sys.argv:
+    source = pathlib.Path(sys.argv[sys.argv.index("--file") + 1]).read_text()
+    assert "来自抓源替身的资讯正文" in source
+    article = "# 中文解读\\n\\n" + "这是中文解读正文。 " * 30
+else:
+    article = "MODEL_OK"
+print(json.dumps({"type": "text", "part": {"text": article}}))
 `, { mode: 0o755 });
-    const processResult = await promisify(execFile)('python3', ['-c', `
-import sys
+    const runWorker = (script, fixtureEnv = {}) => promisify(execFile)('python3', ['-c', `
+import json, os, sys
 sys.path.insert(0, "discuss")
 import worker
+${script}
+`], { timeout: 30_000, env: {
+      ...process.env, PATH: `${join(home, 'bin')}:${process.env.PATH}`, DISCUSS_HOME: home,
+      SOTA_API: site, DISCUSS_WORKER_TOKEN: 'worker-token', DISCUSS_AGENT_USER: '', WORKER_STATE_DIR: join(home, 'state'),
+      ...fixtureEnv,
+    } });
+    if (discussionGroup) {
+      const compat = defaultsV2();
+      const route = compat.routes.find(({ id }) => id === 'route-opencode-compat');
+      const chair = compat.council.seats.find(({ id }) => id === 'primary-chair');
+      for (const [ref, binding] of Object.entries(compat.bindings)) {
+        if (binding.runnerType !== 'claude') continue;
+        binding.routeId = route.id;
+        binding.routeRevision = route.version;
+        binding.modelId = ref === chair.bindingRef ? 'deepseek-v4-pro' : 'claude-haiku-5-5';
+        Object.assign(binding, {
+          modelFamily: route.models[binding.modelId].modelFamily,
+          originVendor: route.models[binding.modelId].originVendor,
+        });
+      }
+      checkModelConfig(compat);
+      settings.active = compat;
+      saveSettings();
+      res = await adminAction('requeue', { runner: 'claude' });
+      assert.equal(res.statusCode, 303, res.body);
+      await writeFile(join(home, 'bin', 'claude'), '#!/bin/sh\nexit 98\n', { mode: 0o755 });
+      await runWorker(`
+route = json.loads(os.environ["ROUTE_FIXTURE"])
+worker.load_registered_routes = lambda: [route]
+worker.load_route_secret = lambda *a: "fixture"
+worker.fetch_opencode_balance = lambda *a, **kw: ({"usage": {"rolling": {"percent": 10, "status": "ok"}}}, None)
+claim = worker.api("POST", "/internal/worker/claim", {
+    "modelConfigProtocol": 2, "interpretationProtocol": 1, "readiness": {"runners": {"claude": True}}})
+topic = claim["topic"]
+binding = topic["interpretation"]["runner"]
+assert binding["routeId"] == route["id"], binding
+work = worker.ensure_workdir(topic)
+worker.Worker().run_interpretation_preflight(work, binding)
+raw = json.loads((work / "sota/interp-preflight.json").read_text())
+assert raw["seat_level"] == 0 and raw["quota_level"] == 0, raw
+`, { ROUTE_FIXTURE: JSON.stringify(route) });
+      res = await adminAction('cancel');
+      assert.equal(res.statusCode, 303, res.body);
+      settings.active = active;
+      saveSettings();
+    }
+    res = await adminAction('requeue', { runner: 'opencode' });
+    assert.equal(res.statusCode, 303, res.body);
+    assert.equal(db.get('SELECT runner_type FROM topics WHERE id = :id', { id: topic.id }).runner_type, 'opencode');
+    const processResult = await runWorker(`
 worker.fetch_interpretation_source = lambda *a, **kw: {
     "ok": True, "body": "来自抓源替身的资讯正文。" * 30, "method": "direct"}
 claim = worker.api("POST", "/internal/worker/claim", {
-    "modelConfigProtocol": 1, "interpretationProtocol": 1, "readiness": {"runners": {"codex": True}}})
-assert claim["topic"]["interpretation"]["runner"]["runnerType"] == "codex", claim
+    "modelConfigProtocol": 2, "interpretationProtocol": 1, "readiness": {"runners": {"opencode": True}}})
+binding = claim["topic"]["interpretation"]["runner"]
+assert binding["modelId"] == "opencode-go/glm-5.3" and binding["modelFamily"] == "glm", binding
 worker.Worker().run_topic(claim["topic"], generation=claim["maintenanceGeneration"], lease_token=claim["leaseToken"])
-`], { timeout: 30_000, env: {
-      ...process.env, PATH: `${join(home, 'bin')}:${process.env.PATH}`, DISCUSS_HOME: home,
-      HOME: home, CODEX_HOME: join(home, 'codex-home'), SOTA_API: site, DISCUSS_WORKER_TOKEN: 'worker-token', DISCUSS_AGENT_USER: '', WORKER_STATE_DIR: join(home, 'state'),
-    } });
+`);
     const outcome = db.get('SELECT status FROM topics WHERE id = :id', { id: topic.id });
     assert.equal(outcome.status, 'completed', processResult.stdout + processResult.stderr);
     const draftId = db.get('SELECT id FROM drafts').id;

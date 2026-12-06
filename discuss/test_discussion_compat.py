@@ -744,8 +744,10 @@ class LiveDiscussionGroup(unittest.TestCase):
                 cli = bin_dir / runner
                 script = FAKE_CLI if runner != "opencode" else (
                     '#!/usr/bin/env python3\n'
-                    'import json, sys\n'
-                    'assert "--model" in sys.argv and "opencode-go/glm-5.3" in sys.argv\n'
+                    'import json, os, sys\n'
+                    'if "--version" in sys.argv: print("2.0.1"); sys.exit(0)\n'
+                    'assert "--standalone" in sys.argv and "opencode-go/glm-5.3" in sys.argv\n'
+                    'assert not any(k in os.environ for k in ("ROUTE_SECRET_FIXTURE","OPENCODE_STATUS_FILE","OPENCODE_USAGE_FILE"))\n'
                     'print(json.dumps({"type":"text","part":{"text":"MODEL_OK"}}))\n')
                 cli.write_text(script, encoding="utf-8")
                 cli.chmod(0o755)
@@ -761,6 +763,35 @@ class LiveDiscussionGroup(unittest.TestCase):
                 self.assertEqual(raw["providers"], [runner])
                 self.assertEqual(raw["seat_level"], 0)
                 self.assertLess(raw["quota_level"], 2)
+
+    def test_locked_opencode_preflight_separates_authentication_from_quota(self):
+        binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "originVendor": "zhipu",
+                   "upstreamProviderId": "opencode-go", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm"}
+        cases = (("unauthorized", RuntimeError, "上游认证失败"), ("unexpected failure", RuntimeError, "探测执行失败"),
+                 ("usage limit reached", worker.Cancelled, ""))
+        for diagnostic, outcome, reason in cases:
+            with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nimport os, sys\n"
+                    "if '--version' in sys.argv: print('2.0.1'); sys.exit(0)\n"
+                    "assert '--standalone' in sys.argv\n"
+                    "assert 'ROUTE_SECRET_FIXTURE' not in os.environ and 'OPENCODE_STATUS_FILE' not in os.environ\n"
+                    f"print({diagnostic!r}, file=sys.stderr); sys.exit(1)\n", encoding="utf-8")
+                cli.chmod(0o755)
+                original_launcher = worker.agent_command
+                def launch_with_agent_env(cmd, *args):
+                    return original_launcher(["/usr/bin/env", "ROUTE_SECRET_FIXTURE=fixture-secret",
+                                              "OPENCODE_STATUS_FILE=/unrelated-status.json", *cmd], *args)
+                env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}"}
+                w = worker.Worker()
+                with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                     patch.object(worker, "AGENT_USER", ""), patch.object(worker, "agent_command", side_effect=launch_with_agent_env), \
+                     patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
+                    with self.assertRaisesRegex(outcome, reason):
+                        w.run_interpretation_preflight(wd, binding)
+                    self.assertEqual(wait.call_count, int(outcome is worker.Cancelled))
 
     def test_locked_interpretation_preflight_rejects_plan_drift(self):
         binding = {"runnerType": "codex", "modelId": "gpt-6.1-sol", "originVendor": "openai",
