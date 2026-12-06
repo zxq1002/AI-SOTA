@@ -340,9 +340,13 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         recommendations = "<section>" + "".join(f"<p>{line}</p>" for line in paragraphs[5:]) + "</section>"
         controls = ("<aside><button>Subscribe to continue reading</button></aside>",
                     '<aside><h3>Subscribe</h3><p>to continue reading</p><a href="/subscribe">Subscribe now</a></aside>')
-        for control in controls:
-            with self.subTest(control=control):
-                self._assert_preview_rejected("<main>" + article + control + "</article>" + recommendations + "</main>")
+        for container in ("main", 'div role="main"'):
+            end_container = f"</{container.split()[0]}>"
+            for control in controls:
+                for inside in (True, False):
+                    with self.subTest(container=container, control=control, inside=inside):
+                        ending = control + "</article>" if inside else "</article>" + control
+                        self._assert_preview_rejected(f"<{container}>" + article + ending + recommendations + end_container)
 
     def _assert_preview_rejected(self, page):
         html = page.encode()

@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.12"
+VERSION = "1.14.13"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2241,8 +2241,9 @@ class _ArticleParser(html.parser.HTMLParser):
                 if item["tag"] == "article":
                     owner = item
                     break
+            inside_article = owner is not None and owner["tag"] == "article"
             self._aside_group = {"offset": self._visible_chars, "owner": owner, "text": [], "controls": [],
-                                 "adjacent": not owner and self._after_article and len(self.adjacent_text) < 250}
+                                 "adjacent": not inside_article and self._after_article and len(self.adjacent_text) < 250}
             self.aside_groups.append(self._aside_group)
         if self._aside_group is not None and access_ui and not self._invisible:
             target = attrs.get("href") or attrs.get("action")
