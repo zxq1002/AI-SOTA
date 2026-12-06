@@ -861,6 +861,42 @@ export class GitHubApi {
     await this.request('DELETE', `/repos/${this.repo}/actions/artifacts/${id}`);
   }
 
+  async getCommit(sha) {
+    return this.request('GET', `/repos/${this.repo}/commits/${sha}`);
+  }
+
+  async listWorkflowRunsForSha(workflow, sha, { perPage = 20 } = {}) {
+    const data = await this.request(
+      'GET',
+      `/repos/${this.repo}/actions/workflows/${encodeURIComponent(workflow)}/runs?head_sha=${encodeURIComponent(sha)}&per_page=${perPage}`,
+    );
+    return Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
+  }
+
+  async listWorkflowRunJobs(runId) {
+    const out = [];
+    for (let page = 1; page <= 5; page++) {
+      const data = await this.request('GET', `/repos/${this.repo}/actions/runs/${runId}/jobs?per_page=100&page=${page}`);
+      const rows = Array.isArray(data?.jobs) ? data.jobs : [];
+      out.push(...rows);
+      if (rows.length < 100) break;
+    }
+    return out;
+  }
+
+  async downloadJobLogs(jobId) {
+    const url = `${this.apiBase}/repos/${this.repo}/actions/jobs/${jobId}/logs`;
+    let res = await this.fetchImpl(url, { headers: this.authHeaders(), redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) throw new GitHubApiError(res.status, '日志下载重定向缺少 Location');
+      // 不向对象存储转发 Authorization 头
+      res = await this.fetchImpl(location, { redirect: 'follow' });
+    }
+    if (!res.ok) throw new GitHubApiError(res.status, `下载 Job 日志失败（HTTP ${res.status}）`);
+    return res.text();
+  }
+
   async downloadArtifactZip(id) {
     const url = `${this.apiBase}/repos/${this.repo}/actions/artifacts/${id}/zip`;
     let res = await this.fetchImpl(url, { headers: this.authHeaders(), redirect: 'manual' });

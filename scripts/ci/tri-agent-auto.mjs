@@ -26,6 +26,35 @@ const MERGE_COMMANDS = {
 };
 const MANUAL_CODE = '/tri-agent manual-code';
 const RESUME_AUTO_CODE = '/tri-agent resume-auto-code';
+const BUILDER_COMMAND_RE = {
+  code: /^\/tri-agent code-builder (codex|antigravity|opencode|default)$/i,
+  design: /^\/tri-agent design-builder (codex|antigravity|opencode|default)$/i,
+};
+
+export function parseBuilderCommand(body, phase) {
+  if (typeof body !== 'string' || !Object.hasOwn(BUILDER_COMMAND_RE, phase)) return null;
+  const match = BUILDER_COMMAND_RE[phase].exec(body.trim());
+  return match ? match[1].toLowerCase() : null;
+}
+
+export async function resolveIssueBuilder(api, number, approvers, phase) {
+  if (!Array.isArray(approvers) || !approvers.length || !Object.hasOwn(BUILDER_COMMAND_RE, phase)) return null;
+  let comments;
+  try {
+    comments = await api.listIssueComments(number);
+  } catch {
+    return null;
+  }
+  const matched = (Array.isArray(comments) ? comments : [])
+    .filter((comment) => comment?.user?.type === 'User'
+      && allowed(approvers, comment.user.login)
+      && positiveNumber(comment.id)
+      && parseBuilderCommand(comment.body, phase) !== null)
+    .sort((a, b) => b.id - a.id);
+  if (!matched.length) return null;
+  const latest = parseBuilderCommand(matched[0].body, phase);
+  return latest === 'default' ? null : latest;
+}
 const isActionsBot = (user) => user?.type === 'Bot' && user.login === 'github-actions[bot]';
 const START_LABEL = 'tri-agent:start';
 const LITE_LABEL = 'tri-agent:lite';
@@ -82,10 +111,11 @@ async function commentOnce(api, number, marker, message) {
 
 // 源对象的工作流串行，先写入一次性登记再调用派发，避免请求响应丢失后重复启动。
 // 响应未知时由维护者查询 Actions 后从手动入口恢复。
-async function dispatchOnce(api, source, step, workflow, inputs) {
+async function dispatchOnce(api, source, step, workflow, inputs, { effectiveBuilder = '' } = {}) {
   const marker = `<!-- tri-agent-auto:${step} -->`;
   if (await findBotReceipt(api, source, marker)) return skipped('该来源已登记过自动接力');
-  const receipt = await api.commentIssue(source, `${marker}\n已登记一次自动接力（${workflow}）。若 Actions 中查不到对应运行，请核实后使用手动入口续做。`);
+  const builderNote = effectiveBuilder ? `，builder=${effectiveBuilder}` : '';
+  const receipt = await api.commentIssue(source, `${marker}\n已登记一次自动接力（${workflow}${builderNote}）。若 Actions 中查不到对应运行，请核实后使用手动入口续做。`);
   try {
     await api.dispatchWorkflow(workflow, BASE, inputs);
   } catch (error) {
@@ -172,7 +202,7 @@ async function hasGreenChecks(api, sha) {
   return ['ci', GATE_CONTEXT].every((context) => statuses?.find((row) => row.context === context)?.state === 'success');
 }
 
-async function dispatchDesign(api, pr, number, alert, handoffRule) {
+async function dispatchDesign(api, pr, number, alert, handoffRule, config = null) {
   try {
     if (await hasOpenPipelinePr(api, number, ['code'])) return skipped('Issue 已有打开的代码 PR');
     if (await latestMaintainerCommand(api, number, handoffRule.allowed_mergers, [MANUAL_CODE, RESUME_AUTO_CODE]) === MANUAL_CODE) {
@@ -180,9 +210,12 @@ async function dispatchDesign(api, pr, number, alert, handoffRule) {
         `设计 PR #${pr.number} 已合并。本 Issue 已选择人工开发；请创建标准 feat/issue-${number}-* 分支及代码 PR，并按手册完成纳管与双审。`);
       return skipped('维护者已选择人工开发，跳过自动 Builder');
     }
+    const overrideBuilder = await resolveIssueBuilder(api, number, handoffRule.allowed_mergers, 'code');
+    const effectiveBuilder = overrideBuilder || config?.defaults?.code_builder || '';
     return await dispatchOnce(api, pr.number, DESIGN_STEP, 'tri-agent-dev.yml', {
       action: 'implement_code', issue_number: String(number),
-    });
+      ...(overrideBuilder ? { builder: overrideBuilder } : {}),
+    }, { effectiveBuilder });
   } catch (error) {
     await alert('handoff_failed', pr.number, pr.head.sha, number);
     throw error;
@@ -342,7 +375,7 @@ export async function mergeApprovedPull({
   const finishMerge = async (mergedPr) => {
     if (!design) return finishCodeMerge(api, mergedPr, issueNumber, config, alert);
     if (!await api.hasNormalFile(plan, mergedPr.merge_commit_sha)) return skipped('实际合并提交缺少登记的方案文件');
-    return dispatchDesign(api, mergedPr, issueNumber, alert, handoff);
+    return dispatchDesign(api, mergedPr, issueNumber, alert, handoff, config);
   };
   if (pr.merged) {
     if (!isActionsBot(pr.merged_by) || !SHA.test(pr.merge_commit_sha || '')
@@ -448,10 +481,14 @@ export async function handleAutomation({
     if (hasLite && !liteAvailable(config, cwd)) {
       return skipped('require_design_paths 配置缺失或无效，已跳过轻量通道派发');
     }
+    const targetPhase = hasLite ? 'code' : 'design';
+    const overrideBuilder = await resolveIssueBuilder(api, number, rule.allowed_authors, targetPhase);
+    const effectiveBuilder = overrideBuilder || config?.defaults?.[hasLite ? 'code_builder' : 'design_builder'] || '';
     return dispatchOnce(api, number, ISSUE_STEP, 'tri-agent-dev.yml', {
       issue_number: String(number), action: hasLite ? 'implement_code' : 'draft_design',
       ...(hasLite ? { skip_design: 'true' } : {}),
-    });
+      ...(overrideBuilder ? { builder: overrideBuilder } : {}),
+    }, { effectiveBuilder });
   }
 
   if (eventName !== 'pull_request_target' || event.action !== 'closed'
@@ -481,7 +518,7 @@ export async function handleAutomation({
   if (!await hasGreenChecks(api, pr.head.sha)) return skipped('PR 合并前的 head 缺少 CI 或双审门禁通过状态');
   if (design) {
     if (!findPlan(number)) return skipped('main 尚无对应方案文件');
-    return dispatchDesign(api, pr, number, alert, designRule);
+    return dispatchDesign(api, pr, number, alert, designRule, config);
   }
 
   const rules = deployRules(config);

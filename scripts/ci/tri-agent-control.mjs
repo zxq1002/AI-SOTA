@@ -46,6 +46,11 @@ import {
   withTransientRetry,
   writeGitHubOutput,
 } from './tri-agent-lib.mjs';
+import {
+  formatCiStatusSummary,
+  sanitizeUntrustedText,
+  validateCiFixAntiCheat,
+} from './tri-agent-ci-gate.mjs';
 
 // 四份提示词共用。规则变更时对照 scripts/check-pre-merge.mjs 与 docs/security.md。
 const PROJECT_RULES = [
@@ -254,6 +259,7 @@ async function readPreviousBlocking(api, pr, classification, reviewers, commitCa
   const pending = new Set(reviewers);
   let latestSha = null;
   const sources = {};
+  const verdicts = {};
   const blocking = [];
   for (const sha of candidates) {
     if (pending.size === 0) break;
@@ -273,6 +279,7 @@ async function readPreviousBlocking(api, pr, classification, reviewers, commitCa
           pending.delete(reviewer);
           if (!latestSha) latestSha = sha;
           sources[reviewer] = sha;
+          verdicts[reviewer] = found.receipt.verdict;
           for (const item of found.receipt.blocking) {
             blocking.push({ reviewer, ...item, ...(sha !== latestSha ? { sha } : {}) });
           }
@@ -284,7 +291,7 @@ async function readPreviousBlocking(api, pr, classification, reviewers, commitCa
     }
   }
   if (!latestSha) return null;
-  return { sha: latestSha, sources, blocking };
+  return { sha: latestSha, sources, blocking, _verdicts: verdicts };
 }
 
 function projectVersion() {
@@ -1166,7 +1173,14 @@ export async function prepare(args, options = {}) {
       full_review: fullReview,
     });
     if (!fullReview && toRun.length) {
-      context.previous_review = await readPreviousBlocking(api, pr, classification, reviewers, commitCache);
+      const prevReview = await readPreviousBlocking(api, pr, classification, reviewers, commitCache);
+      if (prevReview) {
+        const { _verdicts, ...publicPrev } = prevReview;
+        context.previous_review = publicPrev;
+        context.previous_review_verdicts = _verdicts;
+      } else {
+        context.previous_review = null;
+      }
     }
     if (fullReview) {
       // 全量复审在门禁受理后才推进轮次，以本次运行/尝试作为归档读取原始回执的轮次下限。
@@ -1316,6 +1330,28 @@ export async function prepare(args, options = {}) {
   console.log(JSON.stringify(context, null, 2));
 }
 
+export const INCREMENTAL_SUMMARY_BUDGET = 2500;
+
+export function buildIncrementalDiffSummary(selfPrevSha, headSha, cwd = WORKSPACE(), maxChars = INCREMENTAL_SUMMARY_BUDGET) {
+  if (!selfPrevSha || !headSha || selfPrevSha === headSha) return '（无）';
+  try {
+    const log = runGit(['log', '--oneline', '-n', '20', `${selfPrevSha}..${headSha}`], { cwd, allowFailure: true });
+    const stat = runGit(['diff', '--stat', `${selfPrevSha}..${headSha}`], { cwd, allowFailure: true });
+    if (!log && !stat) {
+      console.warn(`未能生成 ${selfPrevSha.slice(0, 7)}..${headSha.slice(0, 7)} 的增量摘要，已降级为（无）`);
+      return '（无）';
+    }
+    const blocks = ['（不可信增量摘要，仅供复审定位改动范围）'];
+    if (log) blocks.push('### 增量提交（git log --oneline）', log);
+    if (stat) blocks.push('### 变更文件统计（git diff --stat）', stat);
+    const sanitized = sanitizeUntrustedText(blocks.join('\n'), maxChars);
+    return sanitized || '（无）';
+  } catch (error) {
+    console.warn(`生成增量摘要异常，已降级为（无）：${error.message}`);
+    return '（无）';
+  }
+}
+
 export function renderPrompt(args) {
   const templateFile = args.template;
   const contextFile = args.context;
@@ -1328,7 +1364,9 @@ export function renderPrompt(args) {
     vars[String(key).toUpperCase()] = typeof value === 'string' ? value : JSON.stringify(value);
   }
   const revision = args.revision && existsSync(args.revision);
+  const ciFix = args['ci-fix'] && existsSync(args['ci-fix']);
   vars.REVISION_REQUEST = revision ? readText(args.revision) : '（无）';
+  vars.CI_FIX_REQUEST = ciFix ? readText(args['ci-fix']) : '（无）';
   vars.ROUND = String(revision ? (readJson(args.revision).revision_number ?? 1) : (args.round ?? 0));
   if (args.reviewer) vars.REVIEWER = String(args.reviewer);
   // 先合入 --extra，再按最终 PLAN_PATH 读取正文，避免 publish 采纳自定义文件名后仍读旧路径。
@@ -1345,13 +1383,18 @@ export function renderPrompt(args) {
   vars.PLAN_PATH = planPath || '（无）';
   vars.PLAN_CONTENT = planPath ? readText(join(WORKSPACE(), planPath)) : '（无）';
   const reviewer = args.reviewer ? String(args.reviewer) : '';
-  const prev = context.previous_review && typeof context.previous_review === 'object' ? context.previous_review : null;
+  const isFullReview = Boolean(context.full_review);
+  const prev = !isFullReview && context.previous_review && typeof context.previous_review === 'object' ? context.previous_review : null;
   const rawSelfSha = reviewer && prev?.sources && typeof prev.sources === 'object'
     ? prev.sources[reviewer]
     : null;
   const selfPrevSha = typeof rawSelfSha === 'string' && /^[0-9a-f]{40}$/i.test(rawSelfSha)
     ? rawSelfSha
     : null;
+  const rawSelfVerdict = selfPrevSha
+    ? (prev?.verdicts?.[reviewer] ?? context.previous_review_verdicts?.[reviewer] ?? null)
+    : null;
+  const selfPrevVerdict = ['APPROVE', 'REQUEST_CHANGES'].includes(rawSelfVerdict) ? rawSelfVerdict : '无（首审）';
   const revisionsUsedNum = Number.isInteger(context.revisions_used) ? context.revisions_used : 0;
   const maxAutoRevisionsNum = Number.isInteger(context.max_auto_revisions)
     ? context.max_auto_revisions
@@ -1359,13 +1402,23 @@ export function renderPrompt(args) {
   vars.REVISIONS_USED = String(revisionsUsedNum);
   vars.MAX_AUTO_REVISIONS = String(maxAutoRevisionsNum);
   vars.SELF_PREVIOUS_SHA = selfPrevSha ? `\`${selfPrevSha}\`` : '无（首审）';
+  vars.SELF_PREVIOUS_VERDICT = selfPrevVerdict;
   vars.REVIEW_TYPE = selfPrevSha ? '复审（聚焦上轮阻塞与增量改动）' : '首审（完整独立审核）';
   vars.DESIGN_HANDOFF_NOTES = formatDesignHandoffNotes(context.design_handoff);
+  const headShaForDiff = vars.HEAD_SHA || context.head_sha || '';
+  vars.INCREMENTAL_DIFF_SUMMARY = !isFullReview && selfPrevSha
+    ? buildIncrementalDiffSummary(selfPrevSha, headShaForDiff, args.cwd || WORKSPACE())
+    : '（无）';
+  const ciStatusObj = args['ci-status'] && existsSync(args['ci-status'])
+    ? readJson(args['ci-status'])
+    : (context.ci_status || null);
+  vars.CI_STATUS = formatCiStatusSummary(ciStatusObj);
   if (prev) {
     const renderedPrev = reviewer
       ? {
         ...prev,
         self_previous_sha: selfPrevSha,
+        self_previous_verdict: selfPrevVerdict,
       }
       : prev;
     vars.PREVIOUS_REVIEW = JSON.stringify(renderedPrev, null, 2);
@@ -1382,7 +1435,7 @@ export function renderPrompt(args) {
     return whole;
   });
   if (missing.size) throw new Error(`提示词仍有未绑定占位符：${[...missing].join(', ')}`);
-  if (revision) {
+  if (revision || ciFix) {
     text += '\n\n若本次修订没有改动文件，请在最终回复另起一行，以 NO_CHANGES_REASON: 开头，简述原因。不要包含凭据或其他敏感信息。\n';
   }
   writeFileSync(outFile, text);
@@ -1430,9 +1483,21 @@ export async function publish(args, options = {}) {
   if (!remoteHead && patchBytes === 0) throw new Error('补丁为空，且目标分支不存在，无法继续');
   const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
   let pr = await api.findOpenPullByHead(branch);
-  const revision = Boolean(args.revision || context.retry_sha);
+  const ciFix = Boolean(args['ci-fix']);
+  const revision = !ciFix && Boolean(args.revision || context.retry_sha);
   let revisionsUsed = 0;
-  if (revision) {
+  if (ciFix) {
+    const baseSha = args['base-sha'];
+    if (!baseSha || !pr || remoteHead !== baseSha || pr.head.sha !== baseSha) {
+      throw new Error(`分支 ${branch} 或 PR 已偏离 CI 自修基线，已停止发布`);
+    }
+    const classification = classifyManagement(pr);
+    if (!classification.managed || classification.error || classification.phase !== 'code'
+        || classification.issue_number !== issueNumber || classification.builder !== builder) {
+      throw new Error(`PR #${pr.number} 的纳管身份与 CI 自修请求不一致，已停止发布`);
+    }
+    revisionsUsed = await countPullRevisions(api, pr, classification.marker);
+  } else if (revision) {
     const baseSha = args['base-sha'] || context.retry_sha;
     if (!baseSha || !pr || remoteHead !== baseSha || pr.head.sha !== baseSha) {
       throw new Error(`分支 ${branch} 或 PR 已偏离评审基线，请核对当前提交的 CI，并重新触发 review_pr`);
@@ -1467,10 +1532,14 @@ export async function publish(args, options = {}) {
   let changed = [];
   if (patchBytes > 0) {
     const { errors, paths } = validateChanges(phase, issueNumber, stagedChanges);
+    if (ciFix) {
+      const cachedDiff = runGit(['diff', '--cached', '-U0'], { cwd: WORKSPACE(), allowFailure: true }) || '';
+      errors.push(...validateCiFixAntiCheat(stagedChanges, cachedDiff));
+    }
     if (errors.length) throw new Error(`补丁路径校验失败：\n- ${errors.join('\n- ')}`);
     changed = [...new Set(paths)];
   }
-  if (revision && !changed.length) {
+  if ((revision || ciFix) && !changed.length) {
     writeGitHubOutput({
       publish_result: 'no_changes',
       pr_number: String(pr.number),
@@ -1488,13 +1557,16 @@ export async function publish(args, options = {}) {
 
   let headSha;
   if (changed.length) {
-    const subject = `${phase === 'design' ? 'docs' : 'feat'}(#${issueNumber}): ${context.issue_title || `议题 ${issueNumber}`}`;
+    const subject = ciFix
+      ? `fix(#${issueNumber}): CI 自动修复 - ${context.issue_title || `议题 ${issueNumber}`}`
+      : `${phase === 'design' ? 'docs' : 'feat'}(#${issueNumber}): ${context.issue_title || `议题 ${issueNumber}`}`;
     const trailers = [
       `Relates to #${issueNumber}`,
       '',
       `Tri-Agent-Phase: ${phase}`,
       `Tri-Agent-Builder: ${builder}`,
       `Tri-Agent-Issue: ${issueNumber}`,
+      ...(ciFix ? ['Tri-Agent-Action: ci-fix'] : []),
       ...(revision ? [`Tri-Agent-Revision: ${revisionsUsed + 1}`] : []),
     ].join('\n');
     const commitArgs = [
@@ -1878,19 +1950,28 @@ async function dispatchReview(args) {
   const prNumber = Number(args.pr);
   const sha = args.sha;
   if (!Number.isInteger(prNumber) || !sha) throw new Error('dispatch-review 缺少 --pr / --sha');
+  const ciRecheck = Boolean(args['ci-recheck']);
+  const isCiFix = Boolean(args['ci-fix']);
   const api = new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
+  const intro = isCiFix
+    ? `已推送 CI 自动修复提交（\`${sha}\`），正在重新等待精确 head_sha 的外部 CI 结论。`
+    : `已推送第 ${args['revision-number'] || 1} 次自动修订（\`${sha}\`）。`;
+  const detail = isCiFix
+    ? 'CI 转绿后将自动进入两家独立双审；若仍红且仍有本轮额度将继续自修，用尽后硬停交人工。'
+    : '正在显式触发两家 Reviewer 对新的 head_sha 重新审核；旧提交上的批准已自动失效。';
   await api.commentIssue(prNumber, [
-    `已推送第 ${args['revision-number'] || 1} 次自动修订（\`${sha}\`）。`,
+    intro,
     '',
-    '正在显式触发两家 Reviewer 对新的 head_sha 重新审核；旧提交上的批准已自动失效。',
+    detail,
     '',
     `Relates to #${args.issue || ''}`.trim(),
   ].join('\n'));
   await api.dispatchWorkflow('tri-agent-dev.yml', 'main', {
     action: 'review_pr',
     pr_number: String(prNumber),
+    ...(ciRecheck ? { ci_recheck: 'true' } : {}),
   });
-  console.log(`已触发 tri-agent-dev review_pr（PR #${prNumber} @ ${sha}）`);
+  console.log(`已触发 tri-agent-dev review_pr（PR #${prNumber} @ ${sha}${ciRecheck ? '，ci_recheck=true' : ''}）`);
 }
 
 async function main() {
