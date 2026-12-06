@@ -114,11 +114,10 @@ class BalanceSnapshotHardeningTest(unittest.TestCase):
 
 class StructuredQuotaErrorTest(unittest.TestCase):
     def test_claude_error_field_is_preserved_when_result_is_plain(self):
-        with self.assertRaises(RuntimeError) as ctx:
+        with self.assertRaises(worker.QuotaExhaustedError):
             worker.parse_claude_interpretation_output(json.dumps({
                 "is_error": True, "result": "x" * 3000, "error": "QUOTA_EXHAUSTED: usage limit",
             }))
-        self.assertIn("QUOTA_EXHAUSTED", str(ctx.exception))
 
     def test_agy_error_field_is_preserved_when_response_is_plain(self):
         with self.assertRaises(RuntimeError) as ctx:
@@ -130,12 +129,14 @@ class StructuredQuotaErrorTest(unittest.TestCase):
     def test_normal_output_mentioning_usage_limit_is_not_quota_error(self):
         proc = mock.Mock(stdout='{"type":"item.completed","item":{"text":"the article mentions usage limit"}}',
                          stderr="ERROR: network unreachable")
-        detail = worker.runner_error_detail(proc)
-        self.assertFalse(detail.startswith("QUOTA_EXHAUSTED"))
+        with self.assertRaises(RuntimeError) as ctx:
+            worker.raise_runner_failure("Codex", proc)
+        self.assertNotIsInstance(ctx.exception, worker.QuotaExhaustedError)
 
     def test_structured_failure_event_marks_quota_error(self):
         proc = mock.Mock(stdout='{"type":"error","message":"QUOTA_EXHAUSTED: usage limit"}', stderr="")
-        self.assertTrue(worker.runner_error_detail(proc).startswith("QUOTA_EXHAUSTED"))
+        with self.assertRaises(worker.QuotaExhaustedError):
+            worker.raise_runner_failure("Codex", proc)
 
 
 class DirectFetchWatchdogTest(unittest.TestCase):

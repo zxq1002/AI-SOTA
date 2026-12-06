@@ -40,6 +40,7 @@
 与讨论组项目（AI-Discussion-Group）的接口约定见 discuss/discussion-group.lock 与 discuss/test_discussion_compat.py。
 """
 import difflib
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import fcntl
 import gzip
 import hashlib
@@ -1108,6 +1109,8 @@ def _sanitize_balance_leaf(key, value):
     if key in _BALANCE_BOOL_KEYS:
         if isinstance(value, bool):
             return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
         if isinstance(value, str):
             text = value.strip().lower()
             if text in _BALANCE_TRUE:
@@ -2310,15 +2313,23 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self._pinned_ip = ip
 
     def connect(self):
-        raw = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        family = socket.AF_INET6 if ":" in self._pinned_ip else socket.AF_INET
+        raw = socket.socket(family, socket.SOCK_STREAM)
+        raw.settimeout(self.timeout)
         self._watch_sock = raw
         try:
-            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+            raw.connect((self._pinned_ip, self.port))
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host, do_handshake_on_connect=False)
+            self._watch_sock = self.sock
+            self.sock.do_handshake()
         except Exception:
-            raw.close()
+            try:
+                raw.close()
+            except OSError:
+                pass
             self.sock = None
+            self._watch_sock = None
             raise
-        self._watch_sock = self.sock
 
 
 def _gunzip_limited(raw, limit):
@@ -2357,7 +2368,16 @@ def _direct_fetch(source_url, cancelled=None):
             return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
         parts = urllib.parse.urlsplit(current)
         host = (parts.hostname or "").encode("idna").decode("ascii")
-        ips = _resolve_public_ips(host)
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = executor.submit(_resolve_public_ips, host)
+            try:
+                ips = future.result(timeout=max(0.1, remaining()))
+            except FutureTimeout:
+                future.cancel()
+                return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
+        finally:
+            executor.shutdown(wait=False)
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
@@ -2368,6 +2388,8 @@ def _direct_fetch(source_url, cancelled=None):
             while not stop_watch.wait(0.2):
                 if remaining() <= 0 or (cancelled and cancelled()):
                     sock = getattr(conn, "_watch_sock", None) or getattr(conn, "sock", None)
+                    if sock is None and response_holder["response"] is None:
+                        continue
                     try:
                         if sock is not None:
                             sock.shutdown(socket.SHUT_RDWR)
@@ -2376,7 +2398,7 @@ def _direct_fetch(source_url, cancelled=None):
                     try:
                         if response_holder["response"] is not None:
                             response_holder["response"].close()
-                    except OSError:
+                    except (OSError, RuntimeError, ValueError):
                         pass
                     try:
                         conn.close()
@@ -2414,7 +2436,9 @@ def _direct_fetch(source_url, cancelled=None):
                     if left <= 0:
                         return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
                     try:
-                        conn.sock.settimeout(max(0.1, left))
+                        sock = getattr(conn, "_watch_sock", None) or getattr(conn, "sock", None)
+                        if sock is not None:
+                            sock.settimeout(max(0.1, left))
                     except (OSError, AttributeError):
                         pass
                     chunk = response.read1(min(65536, INTERP_MAX_BYTES + 1 - total))
@@ -2652,10 +2676,14 @@ def runner_error_detail(proc, limit=4000):
         if isinstance(text, str) and text.strip():
             snippet = text if len(text) <= 2 * limit else text[:limit] + "\n...\n" + text[-limit:]
             parts.append(f"{label}: {snippet}")
-    detail = " | ".join(parts) or "(无输出)"
+    return " | ".join(parts) or "(无输出)"
+
+
+def raise_runner_failure(label, proc):
+    detail = runner_error_detail(proc)
     if looks_like_quota_error(_failure_diagnostics(proc)):
-        detail = "QUOTA_EXHAUSTED | " + detail
-    return detail
+        raise QuotaExhaustedError(f"{label} 额度不足：{detail}")
+    raise RuntimeError(f"{label} 退出码 {proc.returncode}：{detail}")
 
 
 def parse_claude_interpretation_output(stdout):
@@ -2673,7 +2701,7 @@ def parse_claude_interpretation_output(stdout):
                 parts.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
         detail = " | ".join(parts) or json.dumps(data, ensure_ascii=False)
         if looks_like_quota_error(detail):
-            detail = "QUOTA_EXHAUSTED | " + detail
+            raise QuotaExhaustedError(f"Claude 返回额度错误：{detail[:2000]}")
         raise RuntimeError(f"Claude 返回错误：{detail[:2000]}")
     result = data.get("result")
     if not isinstance(result, str) or not result.strip():
@@ -2712,7 +2740,7 @@ def parse_agy_output(stdout):
                 parts.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
         detail = " | ".join(parts) or json.dumps(data, ensure_ascii=False)
         if looks_like_quota_error(detail):
-            detail = "QUOTA_EXHAUSTED | " + detail
+            raise QuotaExhaustedError(f"Antigravity 返回额度错误：{detail[:2000]}")
         raise RuntimeError(f"Antigravity 返回非成功状态：{detail[:2000]}")
     response = data.get("response")
     if not isinstance(response, str) or not response.strip():
@@ -5443,6 +5471,10 @@ class Cancelled(Exception):
     pass
 
 
+class QuotaExhaustedError(RuntimeError):
+    """执行期明确额度耗尽；任务层据此进入有界等待，而不是普通失败预算。"""
+
+
 class FinalCouncilRequired(RuntimeError):
     def __init__(self, seq):
         self.seq = seq
@@ -5892,27 +5924,45 @@ def _balance_fingerprint(kind, payload):
                 continue
             for key in ("total_balance", "topped_up_balance", "granted_balance"):
                 value = info.get(key)
-                if isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?", value.strip()):
+                if isinstance(value, bool):
+                    continue
+                if isinstance(value, (int, float)):
+                    tokens.append(str(value))
+                elif isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?", value.strip()):
                     tokens.append(value.strip())
     else:
-        def walk(value):
+        period_keys = ("rolling", "rolling_5h", "weekly", "weekly_5h", "monthly", "month", "week")
+
+        def add_percent(value):
+            if isinstance(value, bool):
+                return
+            if isinstance(value, (int, float)):
+                tokens.append(f"{float(value):.1f}")
+            elif isinstance(value, str):
+                try:
+                    tokens.append(f"{float(value.strip().rstrip('%')):.1f}")
+                except ValueError:
+                    pass
+
+        def walk(value, depth=0):
+            if depth > 6:
+                return
             if isinstance(value, dict):
+                for period in period_keys:
+                    bucket = value.get(period)
+                    if isinstance(bucket, dict):
+                        if "percent" in bucket:
+                            add_percent(bucket.get("percent"))
+                        elif "used_percent" in bucket:
+                            add_percent(bucket.get("used_percent"))
                 for key, item in value.items():
-                    if key in ("used_percent", "percent") and not isinstance(item, bool):
-                        if isinstance(item, (int, float)):
-                            tokens.append(f"{float(item):.1f}")
-                        elif isinstance(item, str):
-                            try:
-                                tokens.append(f"{float(item.strip().rstrip('%')):.1f}")
-                            except ValueError:
-                                pass
-                    else:
-                        walk(item)
+                    if key not in period_keys:
+                        walk(item, depth + 1)
             elif isinstance(value, list):
                 for item in value:
-                    walk(item)
+                    walk(item, depth + 1)
         walk(balance)
-    return tokens[:8]
+    return tokens[:16]
 
 
 class Worker:
@@ -7203,7 +7253,7 @@ class Worker:
                 proc = run_agent(cmd, timeout=timeout, cwd=str(wd), input_text=prompt,
                                  env=quota_child_env(), cancelled=self.cancel.is_set)
                 if proc.returncode:
-                    raise RuntimeError(f"Claude 退出码 {proc.returncode}：{runner_error_detail(proc)}")
+                    raise_runner_failure("Claude", proc)
                 return parse_claude_interpretation_output(proc.stdout)
             finally:
                 if token:
@@ -7221,7 +7271,7 @@ class Worker:
             proc = run_agent(cmd, timeout=timeout, cwd=str(wd), input_text=prompt,
                              env=quota_child_env(), cancelled=self.cancel.is_set)
             if proc.returncode:
-                raise RuntimeError(f"Codex 退出码 {proc.returncode}：{runner_error_detail(proc)}")
+                raise_runner_failure("Codex", proc)
             return parse_codex_output(proc.stdout)
         if runner_type == "agy":
             cmd = ["agy", "--sandbox", "--mode", "plan", "--disable-slash-commands", "--print-timeout", f"{int(timeout)}s",
@@ -7229,7 +7279,7 @@ class Worker:
             proc = run_agent(cmd, timeout=timeout, cwd=str(wd),
                              env=quota_child_env(), cancelled=self.cancel.is_set)
             if proc.returncode:
-                raise RuntimeError(f"Antigravity 退出码 {proc.returncode}：{runner_error_detail(proc)}")
+                raise_runner_failure("Antigravity", proc)
             return parse_agy_output(proc.stdout)
         if runner_type == "opencode":
             major = 1
@@ -7252,7 +7302,7 @@ class Worker:
             proc = run_agent(cmd, timeout=timeout, cwd=str(wd),
                              env=quota_child_env(), cancelled=self.cancel.is_set)
             if proc.returncode:
-                raise RuntimeError(f"OpenCode 退出码 {proc.returncode}：{runner_error_detail(proc)}")
+                raise_runner_failure("OpenCode", proc)
             return parse_opencode_output(proc.stdout)
         raise RuntimeError("未知执行器")
 
@@ -7332,17 +7382,21 @@ class Worker:
                 full_prompt = self.build_interpretation_prompt(data, source_lang, body, feedback)
                 short_prompt = self.build_interpretation_short_prompt(data, source_lang, feedback)
                 failure = None
+                quota_failure = False
                 try:
                     text = self.run_single_runner(runner, full_prompt, wd, short_prompt=short_prompt)
                 except subprocess.TimeoutExpired as exc:
                     if self.cancel.is_set():
                         raise Cancelled() from exc
                     failure = f"执行器超时（{INTERP_STAGE_TIMEOUT // 60} 分钟）"
+                except QuotaExhaustedError as exc:
+                    failure = str(exc)
+                    quota_failure = True
                 except RuntimeError as exc:
                     failure = str(exc)
                 if failure is not None:
-                    # 仅明确命中额度特征才进入有界等待并重新定向预检，不消耗格式重试预算。
-                    if looks_like_quota_error(failure):
+                    # 仅明确的额度异常进入有界等待并重新定向预检，不消耗格式重试预算。
+                    if quota_failure:
                         quota_retries += 1
                         if quota_retries > INTERP_MAX_EXEC_QUOTA_RETRIES:
                             raise RuntimeError(
