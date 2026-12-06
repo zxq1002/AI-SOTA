@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.11"
+VERSION = "1.14.12"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2176,7 +2176,7 @@ class _ArticleParser(html.parser.HTMLParser):
         self.aside_groups = []
         self._aside_group = None
         self._in_title = False
-        self._in_article = 0
+        self._article_frames = []
         self._article_chars = 0
         self._visible_chars = 0
         self._after_article = False
@@ -2226,16 +2226,23 @@ class _ArticleParser(html.parser.HTMLParser):
             if tag == "br":
                 self._separate_text()
             return
-        self.stack.append((tag, skipped, self._article_chars if is_article else None, invisible, chrome, aside, access_ui))
+        frame = {"tag": tag, "start": self._article_chars, "end": None} if is_article else None
+        self.stack.append((tag, skipped, frame, invisible, chrome, aside, access_ui))
         self.skip += int(skipped)
         self._invisible += int(invisible)
         self._in_chrome += int(chrome)
         self._in_aside += int(aside)
         self._in_access_ui += int(access_ui)
-        self._in_article += int(is_article)
+        if frame is not None:
+            self._article_frames.append(frame)
         if aside and self._in_aside == 1 and self._visible_chars >= 400 and not (self._in_chrome or self._invisible):
-            self._aside_group = {"offset": self._visible_chars, "text": [], "controls": [],
-                                 "adjacent": self._after_article and len(self.adjacent_text) < 250}
+            owner = self._article_frames[-1] if self._article_frames else None
+            for item in reversed(self._article_frames):
+                if item["tag"] == "article":
+                    owner = item
+                    break
+            self._aside_group = {"offset": self._visible_chars, "owner": owner, "text": [], "controls": [],
+                                 "adjacent": not owner and self._after_article and len(self.adjacent_text) < 250}
             self.aside_groups.append(self._aside_group)
         if self._aside_group is not None and access_ui and not self._invisible:
             target = attrs.get("href") or attrs.get("action")
@@ -2253,10 +2260,11 @@ class _ArticleParser(html.parser.HTMLParser):
         if idx is None:
             return
         while len(self.stack) - 1 >= idx:
-            node, skipped, article_start, invisible, chrome, aside, access_ui = self.stack.pop()
-            if article_start is not None:
-                self._in_article -= 1
-                if (node == "article" or not self._in_article) and self._article_chars - article_start >= 400:
+            node, skipped, frame, invisible, chrome, aside, access_ui = self.stack.pop()
+            if frame is not None:
+                self._article_frames.pop()
+                frame["end"] = self._visible_chars
+                if (node == "article" or not self._article_frames) and self._article_chars - frame["start"] >= 400:
                     self._after_article = True
             if skipped or node in ("p", "div", "section", "li", "tr"):
                 self._separate_text()
@@ -2271,9 +2279,9 @@ class _ArticleParser(html.parser.HTMLParser):
     def _separate_text(self):
         if not self.skip:
             self.text_parts.append("\n")
-            if self._in_article:
+            if self._article_frames:
                 self.article_parts.append("\n")
-        if self._in_access_ui or not self.adjacent_text.endswith("\n"):
+        if self._aside_group is not None or self._in_access_ui or not self.adjacent_text.endswith("\n"):
             self._append_access_text("\n")
 
     def handle_data(self, data):
@@ -2288,7 +2296,7 @@ class _ArticleParser(html.parser.HTMLParser):
             self.text_parts.append(data)
             chars = len(re.sub(r"\s+", "", data))
             self._visible_chars += chars
-            if self._in_article:
+            if self._article_frames:
                 self.article_parts.append(data)
                 self._article_chars += chars
 
@@ -2319,7 +2327,9 @@ def extract_article_content(html_text):
     access_text = " ".join(_clean_text_lines(parser.adjacent_text + "\n" + "".join(parser.access_ui_parts)))
     # 只有正文边界附近的侧栏才参与判定，且同一容器必须同时提供继续阅读提示和访问操作。
     for group in parser.aside_groups:
-        if not group["adjacent"] and parser._visible_chars - group["offset"] > 250:
+        owner = group["owner"]
+        article_end = owner["end"] if owner and owner["end"] is not None else parser._visible_chars
+        if not group["adjacent"] and article_end - group["offset"] > 250:
             continue
         controls = "".join(group["controls"])
         if not _ACCESS_ACTION_RE.search(controls):

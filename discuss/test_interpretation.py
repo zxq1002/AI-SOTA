@@ -334,6 +334,16 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             with self.subTest(control=control):
                 self._assert_preview_rejected(preview + "</div>" + control)
 
+    def test_paywall_at_end_of_article_survives_recommendations_after_it(self):
+        paragraphs = long_article_preview()
+        article = "<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:5])
+        recommendations = "<section>" + "".join(f"<p>{line}</p>" for line in paragraphs[5:]) + "</section>"
+        controls = ("<aside><button>Subscribe to continue reading</button></aside>",
+                    '<aside><h3>Subscribe</h3><p>to continue reading</p><a href="/subscribe">Subscribe now</a></aside>')
+        for control in controls:
+            with self.subTest(control=control):
+                self._assert_preview_rejected("<main>" + article + control + "</article>" + recommendations + "</main>")
+
     def _assert_preview_rejected(self, page):
         html = page.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
@@ -400,8 +410,8 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         for sample in (f"<pre>{example}</pre>", "<aside><p>Subscribe to continue reading</p></aside>",
                        '<aside><p>Subscribe to continue reading</p><a href="/subscribe">Subscribe now</a></aside>'):
             with self.subTest(sample=sample):
-                html = ("<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:2])
-                        + sample + "".join(f"<p>{line}</p>" for line in paragraphs[2:]) + "</article>").encode()
+                html = ("<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:3])
+                        + sample + "".join(f"<p>{line}</p>" for line in paragraphs[3:]) + "</article>").encode()
                 response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                             + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
                 connection, _ = self.start_server(response)
