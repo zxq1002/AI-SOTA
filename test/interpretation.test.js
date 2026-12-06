@@ -9,6 +9,7 @@ import { validateInterpretationOutput, getInterpretationFormatSpec } from '../sr
 import { resolveInterpretationRunners } from '../src/services/discussion-models.js';
 import { createTopicStore } from '../src/services/topics.js';
 import { buildApp } from '../src/app.js';
+import { readItems } from '../src/lib/briefing-items.js';
 
 test('原文 URL 规范化：只放行公开 HTTPS，移除 fragment 与追踪参数并稳定排序', () => {
   assert.equal(normalizeSourceUrl('https://Example.com/a/?utm_source=x&b=2&a=1#frag'), 'https://example.com/a?a=1&b=2');
@@ -268,4 +269,115 @@ test('生效 v2 的 OpenCode 绑定返回带命名空间的派发模型', () => 
   assert.equal(oc.binding.modelId, 'opencode-go/glm-5.3');
   assert.equal(oc.binding.modelFamily, 'glm');
   assert.equal(oc.binding.originVendor, 'zhipu');
+});
+
+test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成稿 → 上架 → 同源拦截', async () => {
+  const db = openDb(':memory:');
+  const sent = [];
+  const app = buildApp({ db, mailer: { send: async (message) => sent.push(message) }, config: {
+    adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret', secureCookies: false,
+    dbPath: ':memory:', workerToken: 'worker-token', publicUrl: 'https://reports.test',
+  } });
+  await app.ready();
+  try {
+    const active = { protocol: 1, id: 'cfg', rows: [
+      { id: 'primary-chair', provider: 'claude', model: 'claude-sonnet-5-5', effort: 'high' },
+      { id: 'skeptic', provider: 'codex', model: 'gpt-6.1-sol', effort: 'high' },
+      { id: 'advisor', provider: 'agy', model: 'gemini-3.8-flash-high', effort: 'high' },
+      { id: 'verifier', provider: 'claude', model: 'claude-opus-5-5', effort: 'high' },
+      { id: 'secondary-chair', provider: 'codex', model: 'gpt-6-sol', effort: 'medium' },
+    ] };
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify({
+      active, changeId: 'cfg', activeContext: [], pending: null,
+      inventory: { providers: { claude: { status: 'ok', stale: false, models: [{ id: 'claude-sonnet-5-5', efforts: ['high'] }] } } },
+      needsRevalidation: false,
+    }));
+    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), agents: { claude: '2.1' } }));
+
+    const feed = app.briefings.createFeed({ channel_key: 'chatgpt', name: '测试资讯' }, 'admin');
+    const markdown = '### 1. 示例条目（示例 · 2026-12-06 · 官方发布）（P1 值得阅读）\n\n'
+      + '- **原文链接**：https://example.com/article\n\n这是一段资讯正文。\n';
+    const submitted = app.briefings.submitAdmin({
+      feed_id: feed.id, brief_date: '2026-12-06', title: '测试简报',
+      generated_at: '2026-12-06T08:00:00+08:00', markdown, tags: ['科技'],
+    }, 'admin');
+    app.briefings.adoptCandidate(submitted.briefing_id, {
+      ...app.briefings.previewCandidate(submitted.briefing_id), publish: true,
+    }, 'admin');
+    const briefing = app.briefings.get(submitted.briefing_id);
+    const item = readItems(briefing.current_version, briefing.feed.item_format).items[0];
+    const form = { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://reports.test' };
+    const query = new URLSearchParams({ kind: 'interpretation', briefing: briefing.slug, item: item.id });
+
+    let res = await app.inject({ url: `/topics/new?${query}` });
+    assert.equal(res.statusCode, 200, res.body);
+    assert.match(res.body, /发起翻译解读/);
+
+    res = await app.inject({ method: 'POST', url: '/topics', headers: form,
+      payload: new URLSearchParams({ ...Object.fromEntries(query), email: 'reader@example.com', website: '' }).toString() });
+    assert.equal(res.statusCode, 303, res.body);
+    const pid = res.headers.location.split('/')[2];
+    const code = (sent.at(-1).text.match(/验证码：(\d{6})/) || [])[1];
+    const verify = await app.inject({ method: 'POST', url: `/topics/${pid}/verify`, headers: form,
+      payload: new URLSearchParams({ code }).toString() });
+    assert.equal(verify.statusCode, 303, verify.body);
+    const grant = verify.cookies.find((c) => c.name.startsWith('rs_t') && c.name !== 'rs_tnew');
+    const topic = db.get('SELECT id FROM topics WHERE public_id = :pid', { pid });
+    assert.equal(db.get('SELECT status FROM topics WHERE id = :id', { id: topic.id }).status, 'pending');
+
+    const login = await app.inject({ method: 'POST', url: '/admin/login',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: 'username=admin&password=password-for-test' });
+    const admin = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
+    let page = await app.inject({ url: `/admin/topics/${topic.id}`, cookies: admin });
+    const csrf = page.body.match(/name="_csrf" value="([^"]+)"/)?.[1];
+    res = await app.inject({ method: 'POST', url: `/admin/topics/${topic.id}/approve`,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' }, cookies: admin,
+      payload: new URLSearchParams({ _csrf: csrf, runner: 'claude' }).toString() });
+    assert.equal(res.statusCode, 303, res.body);
+    assert.equal(db.get('SELECT runner_type FROM topics WHERE id = :id', { id: topic.id }).runner_type, 'claude');
+
+    const worker = { authorization: 'Bearer worker-token' };
+    res = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker, payload: {
+      modelConfigProtocol: 1, interpretationProtocol: 1,
+      readiness: { runners: { claude: true }, claudeNativeLoggedIn: true },
+    } });
+    assert.equal(res.statusCode, 200, res.body);
+    const claim = res.json();
+    assert.equal(claim.topic.kind, 'interpretation');
+    const markdownOut = '# 中文解读\n\n' + '这是中文解读正文。'.repeat(30);
+    res = await app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker, payload: {
+      markdown: markdownOut, sourceLang: 'zh', generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken,
+    } });
+    assert.equal(res.statusCode, 200, res.body);
+    const draftId = res.json().draftId;
+    assert.ok(draftId);
+
+    page = await app.inject({ url: `/admin/drafts/${draftId}`, cookies: admin });
+    const commitCsrf = page.body.match(/name="_csrf" value="([^"]+)"/)?.[1];
+    res = await app.inject({ method: 'POST', url: `/admin/drafts/${draftId}/commit`,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' }, cookies: admin,
+      payload: new URLSearchParams({
+        _csrf: commitCsrf, target: 'new', title: '示例条目翻译解读', summary: '摘要',
+        category: 'interpretation', tags: '科技', publish: '1', slug: 'demo-interpretation',
+      }).toString() });
+    assert.equal(res.statusCode, 303, res.body);
+    const report = db.get("SELECT slug,status,category FROM reports WHERE slug = 'demo-interpretation'");
+    assert.equal(report.status, 'published');
+    assert.equal(report.category, 'interpretation');
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0);
+
+    const detail = await app.inject({ url: `/topics/${pid}`, cookies: { [grant.name]: grant.value } });
+    assert.equal(detail.statusCode, 200);
+    assert.match(detail.body, /\/r\/demo-interpretation/);
+    assert.doesNotMatch(detail.body, /这是中文解读正文/);
+
+    res = await app.inject({ method: 'POST', url: '/topics', headers: form,
+      payload: new URLSearchParams({ ...Object.fromEntries(query), email: 'reader@example.com', website: '' }).toString() });
+    assert.equal(res.statusCode, 409, res.body);
+    assert.equal(app.topics.findInterpretationDuplicate({ sourceUrlNorm: 'https://example.com/article' }).kind, 'published');
+  } finally {
+    await app.close();
+    db.close();
+  }
 });
