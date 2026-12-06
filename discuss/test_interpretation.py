@@ -103,6 +103,14 @@ class BalanceSnapshotHardeningTest(unittest.TestCase):
         exhausted, reason = worker.Worker._balance_exhausted(None, "opencode", payload)
         self.assertTrue(exhausted, reason)
 
+    def test_sanitize_normalizes_string_booleans_and_rejects_non_finite(self):
+        clean = worker.sanitize_balance_snapshot({"balance": {
+            "limit_reached": "true", "is_available": "false", "total_balance": float("inf"), "currency": "USD",
+        }})
+        self.assertIs(clean["balance"]["limit_reached"], True)
+        self.assertIs(clean["balance"]["is_available"], False)
+        self.assertNotIn("total_balance", clean["balance"])
+
 
 class StructuredQuotaErrorTest(unittest.TestCase):
     def test_claude_error_field_is_preserved_when_result_is_plain(self):
@@ -118,6 +126,16 @@ class StructuredQuotaErrorTest(unittest.TestCase):
                 "status": "ERROR", "response": "请求失败", "error": "QUOTA_EXHAUSTED: usage limit",
             }))
         self.assertIn("QUOTA_EXHAUSTED", str(ctx.exception))
+
+    def test_normal_output_mentioning_usage_limit_is_not_quota_error(self):
+        proc = mock.Mock(stdout='{"type":"item.completed","item":{"text":"the article mentions usage limit"}}',
+                         stderr="ERROR: network unreachable")
+        detail = worker.runner_error_detail(proc)
+        self.assertFalse(detail.startswith("QUOTA_EXHAUSTED"))
+
+    def test_structured_failure_event_marks_quota_error(self):
+        proc = mock.Mock(stdout='{"type":"error","message":"QUOTA_EXHAUSTED: usage limit"}', stderr="")
+        self.assertTrue(worker.runner_error_detail(proc).startswith("QUOTA_EXHAUSTED"))
 
 
 class DirectFetchWatchdogTest(unittest.TestCase):
@@ -398,7 +416,9 @@ class CompatRouteGuardTest(unittest.TestCase):
         runner["route"]["models"] = {"*": {"upstreamModel": "*", "originVendor": "deepseek", "modelFamily": "deepseek"}}
         with mock.patch.object(worker, "load_registered_routes", return_value=[route]):
             normalized = worker.Worker()._interpretation_compat_route(runner)
-        self.assertIn("deepseek-v4-pro", normalized["models"])
+        self.assertIn("*", normalized["models"])
+        self.assertEqual(normalized["models"]["*"]["upstreamModel"], "*")
+        self.assertNotIn("deepseek-v4-pro", normalized["models"])
 
 
 class InterpretationPreflightTest(unittest.TestCase):

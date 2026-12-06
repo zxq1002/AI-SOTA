@@ -1065,9 +1065,27 @@ _BALANCE_STATUS_VALUES = frozenset({
     "available", "unavailable", "active", "inactive", "disabled", "suspended", "denied", "error", "failed",
     "expired", "free", "paid",
 })
-_BALANCE_CURRENCY_RE = re.compile(r"^[A-Z]{3,6}$")
+_BALANCE_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _BALANCE_TIME_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+\-Z]+)?|\d+[smhd])$")
 _BALANCE_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_BALANCE_TRUE = frozenset({"true", "1", "yes"})
+_BALANCE_FALSE = frozenset({"false", "0", "no"})
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _finite_number_string(value):
+    if not isinstance(value, str) or not _BALANCE_NUM_RE.fullmatch(value.strip()):
+        return None
+    try:
+        number = float(value.strip())
+    except ValueError:
+        return None
+    return value.strip() if math.isfinite(number) else None
 
 
 def _sanitize_balance_leaf(key, value):
@@ -1076,20 +1094,27 @@ def _sanitize_balance_leaf(key, value):
         if isinstance(value, bool):
             return None
         if isinstance(value, (int, float)):
-            return value
-        if isinstance(value, str) and _BALANCE_NUM_RE.fullmatch(value.strip()):
-            return value.strip()
-        return None
+            return _finite_number(value)
+        return _finite_number_string(value)
     if key in _BALANCE_PERCENT_KEYS:
         if isinstance(value, bool):
             return None
         if isinstance(value, (int, float)):
-            return value
+            return _finite_number(value)
         if isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?%?", value.strip()):
-            return value.strip()
+            text = value.strip().rstrip("%")
+            return text if _finite_number_string(text) is not None else None
         return None
     if key in _BALANCE_BOOL_KEYS:
-        return value if isinstance(value, bool) else None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in _BALANCE_TRUE:
+                return True
+            if text in _BALANCE_FALSE:
+                return False
+        return None
     if key == "currency":
         return value.strip() if isinstance(value, str) and _BALANCE_CURRENCY_RE.fullmatch(value.strip()) else None
     if key == "status":
@@ -2285,8 +2310,15 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self._pinned_ip = ip
 
     def connect(self):
-        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        raw = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        self._watch_sock = raw
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            raw.close()
+            self.sock = None
+            raise
+        self._watch_sock = self.sock
 
 
 def _gunzip_limited(raw, limit):
@@ -2331,12 +2363,20 @@ def _direct_fetch(source_url, cancelled=None):
             path += "?" + parts.query
         conn = _PinnedHTTPSConnection(host, ips[0], timeout=max(0.1, remaining()))
         stop_watch = threading.Event()
+        response_holder = {"response": None}
         def watch_budget():
             while not stop_watch.wait(0.2):
                 if remaining() <= 0 or (cancelled and cancelled()):
+                    sock = getattr(conn, "_watch_sock", None) or getattr(conn, "sock", None)
                     try:
-                        conn.sock.shutdown(socket.SHUT_RDWR)
+                        if sock is not None:
+                            sock.shutdown(socket.SHUT_RDWR)
                     except (OSError, AttributeError):
+                        pass
+                    try:
+                        if response_holder["response"] is not None:
+                            response_holder["response"].close()
+                    except OSError:
                         pass
                     try:
                         conn.close()
@@ -2353,6 +2393,7 @@ def _direct_fetch(source_url, cancelled=None):
                     "Accept-Encoding": "gzip",
                 })
                 response = conn.getresponse()
+                response_holder["response"] = response
                 status = response.status
                 headers = response.headers
                 if status in (301, 302, 303, 307, 308):
@@ -2378,6 +2419,10 @@ def _direct_fetch(source_url, cancelled=None):
                         pass
                     chunk = response.read1(min(65536, INTERP_MAX_BYTES + 1 - total))
                     if not chunk:
+                        if cancelled and cancelled():
+                            raise Cancelled()
+                        if remaining() <= 0:
+                            return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
                         break
                     chunks.append(chunk)
                     total += len(chunk)
@@ -2577,17 +2622,38 @@ def fence_pair_stats(text):
     }
 
 
+def _failure_diagnostics(proc):
+    """只提取失败事件与 stderr 诊断用于额度分类，避免正常正文中的 'usage limit' 误判。"""
+    parts = []
+    stderr = getattr(proc, "stderr", "")
+    if isinstance(stderr, str) and stderr.strip():
+        parts.append(stderr)
+    stdout = getattr(proc, "stdout", "")
+    if isinstance(stdout, str):
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = str(event.get("type") or event.get("event") or "").lower()
+            status = str(event.get("status") or "").upper()
+            if (kind in ("error", "turn.failed", "result") or event.get("is_error") is True
+                    or (status and status != "SUCCESS")):
+                parts.append(json.dumps(event, ensure_ascii=False))
+    return "\n".join(parts)
+
+
 def runner_error_detail(proc, limit=4000):
     """同时保留 stdout 与 stderr 的结构化错误正文，避免普通 stderr 日志遮蔽 stdout 的额度事件。"""
     parts = []
-    combined = []
     for label, text in (("stderr", getattr(proc, "stderr", "")), ("stdout", getattr(proc, "stdout", ""))):
         if isinstance(text, str) and text.strip():
-            combined.append(text)
             snippet = text if len(text) <= 2 * limit else text[:limit] + "\n...\n" + text[-limit:]
             parts.append(f"{label}: {snippet}")
     detail = " | ".join(parts) or "(无输出)"
-    if looks_like_quota_error("\n".join(combined)):
+    if looks_like_quota_error(_failure_diagnostics(proc)):
         detail = "QUOTA_EXHAUSTED | " + detail
     return detail
 
@@ -5832,8 +5898,14 @@ def _balance_fingerprint(kind, payload):
         def walk(value):
             if isinstance(value, dict):
                 for key, item in value.items():
-                    if key in ("used_percent", "percent") and isinstance(item, (int, float)) and not isinstance(item, bool):
-                        tokens.append(f"{float(item):.1f}")
+                    if key in ("used_percent", "percent") and not isinstance(item, bool):
+                        if isinstance(item, (int, float)):
+                            tokens.append(f"{float(item):.1f}")
+                        elif isinstance(item, str):
+                            try:
+                                tokens.append(f"{float(item.strip().rstrip('%')):.1f}")
+                            except ValueError:
+                                pass
                     else:
                         walk(item)
             elif isinstance(value, list):
@@ -6840,7 +6912,13 @@ class Worker:
         normalized["credentialRef"] = route.get("credentialRef") or f"cred-{route_id}"
         if got_norm is not None:
             normalized_models = dict(models)
-            normalized_models[model or map_key] = got_norm
+            if model in models:
+                exact = dict(got_norm)
+                if exact.get("upstreamModel") == "*":
+                    exact["upstreamModel"] = model
+                normalized_models[model] = exact
+            else:
+                normalized_models["*"] = got_norm
             normalized["models"] = normalized_models
         return normalized
 
