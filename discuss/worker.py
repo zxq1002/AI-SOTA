@@ -1052,28 +1052,65 @@ _BALANCE_KEEP_KEYS = frozenset({
 })
 
 
+_BALANCE_NUMERIC_KEYS = frozenset({
+    "total_balance", "topped_up_balance", "granted_balance", "remaining", "used", "total", "limit",
+    "used_tokens",
+})
+_BALANCE_PERCENT_KEYS = frozenset({"used_percent", "percent", "remaining_percent"})
+_BALANCE_BOOL_KEYS = frozenset({"is_available", "limit_reached", "success", "available"})
+_BALANCE_TIME_KEYS = frozenset({"reset_at", "resets_at", "resetsAt", "resetAt", "reset"})
+_BALANCE_STATUS_VALUES = frozenset({
+    "ok", "warning", "unknown", "blocked", "limit_reached", "limit-reached", "limited", "rate_limited",
+    "rate-limited", "over_limit", "over-limit", "quota_exceeded", "quota-exceeded", "exceeded", "exhausted",
+    "available", "unavailable", "active", "inactive", "disabled", "suspended", "denied", "error", "failed",
+    "expired", "free", "paid",
+})
+_BALANCE_CURRENCY_RE = re.compile(r"^[A-Z]{3,6}$")
+_BALANCE_TIME_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+\-Z]+)?|\d+[smhd])$")
+_BALANCE_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _sanitize_balance_leaf(key, value):
+    """按字段名严格校验额度叶子值，拒绝任意字符串与上游回显凭据。"""
+    if key in _BALANCE_NUMERIC_KEYS:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return value
+        if isinstance(value, str) and _BALANCE_NUM_RE.fullmatch(value.strip()):
+            return value.strip()
+        return None
+    if key in _BALANCE_PERCENT_KEYS:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return value
+        if isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?%?", value.strip()):
+            return value.strip()
+        return None
+    if key in _BALANCE_BOOL_KEYS:
+        return value if isinstance(value, bool) else None
+    if key == "currency":
+        return value.strip() if isinstance(value, str) and _BALANCE_CURRENCY_RE.fullmatch(value.strip()) else None
+    if key == "status":
+        return value.strip() if isinstance(value, str) and value.strip().lower() in _BALANCE_STATUS_VALUES else None
+    if key in _BALANCE_TIME_KEYS:
+        return value.strip() if isinstance(value, str) and _BALANCE_TIME_RE.fullmatch(value.strip()) else None
+    return None
+
+
 def _sanitize_balance_tree(value, depth=0):
     if depth > 6:
         return None
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value
-    if isinstance(value, str):
-        text = value.strip()
-        if not text or len(text) > 80:
-            return None
-        if re.search(r"(?i)(bearer|basic|token|secret|api[_-]?key|sk-|https?://)", text):
-            return None
-        if not re.fullmatch(r"[A-Za-z0-9 _.:+%/@-]{1,80}", text):
-            return None
-        return text
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
             if key not in _BALANCE_KEEP_KEYS:
                 continue
-            clean = _sanitize_balance_tree(item, depth + 1)
+            if isinstance(item, (dict, list)):
+                clean = _sanitize_balance_tree(item, depth + 1)
+            else:
+                clean = _sanitize_balance_leaf(key, item)
             if clean is not None:
                 out[key] = clean
         return out or None
@@ -2293,6 +2330,21 @@ def _direct_fetch(source_url, cancelled=None):
         if parts.query:
             path += "?" + parts.query
         conn = _PinnedHTTPSConnection(host, ips[0], timeout=max(0.1, remaining()))
+        stop_watch = threading.Event()
+        def watch_budget():
+            while not stop_watch.wait(0.2):
+                if remaining() <= 0 or (cancelled and cancelled()):
+                    try:
+                        conn.sock.shutdown(socket.SHUT_RDWR)
+                    except (OSError, AttributeError):
+                        pass
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    return
+        watcher = threading.Thread(target=watch_budget, daemon=True)
+        watcher.start()
         try:
             try:
                 conn.request("GET", path, headers={
@@ -2331,8 +2383,14 @@ def _direct_fetch(source_url, cancelled=None):
                     total += len(chunk)
                 raw = b"".join(chunks)
             except (OSError, ValueError, http.client.HTTPException) as exc:
+                if cancelled and cancelled():
+                    raise Cancelled()
+                if remaining() <= 0:
+                    return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
                 return {"ok": False, "reason": f"直连抓取失败：{exc}", "method": "direct"}
         finally:
+            stop_watch.set()
+            watcher.join(timeout=1)
             conn.close()
         if ctype and not any(ctype.startswith(t) for t in ALLOWED_CONTENT_TYPES):
             return {"ok": False, "reason": f"不支持的原文内容类型：{ctype}", "method": "direct"}
@@ -2522,11 +2580,16 @@ def fence_pair_stats(text):
 def runner_error_detail(proc, limit=4000):
     """同时保留 stdout 与 stderr 的结构化错误正文，避免普通 stderr 日志遮蔽 stdout 的额度事件。"""
     parts = []
+    combined = []
     for label, text in (("stderr", getattr(proc, "stderr", "")), ("stdout", getattr(proc, "stdout", ""))):
         if isinstance(text, str) and text.strip():
+            combined.append(text)
             snippet = text if len(text) <= 2 * limit else text[:limit] + "\n...\n" + text[-limit:]
             parts.append(f"{label}: {snippet}")
-    return " | ".join(parts) or "(无输出)"
+    detail = " | ".join(parts) or "(无输出)"
+    if looks_like_quota_error("\n".join(combined)):
+        detail = "QUOTA_EXHAUSTED | " + detail
+    return detail
 
 
 def parse_claude_interpretation_output(stdout):
@@ -2543,6 +2606,8 @@ def parse_claude_interpretation_output(stdout):
             if value:
                 parts.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
         detail = " | ".join(parts) or json.dumps(data, ensure_ascii=False)
+        if looks_like_quota_error(detail):
+            detail = "QUOTA_EXHAUSTED | " + detail
         raise RuntimeError(f"Claude 返回错误：{detail[:2000]}")
     result = data.get("result")
     if not isinstance(result, str) or not result.strip():
@@ -2580,6 +2645,8 @@ def parse_agy_output(stdout):
             if value:
                 parts.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
         detail = " | ".join(parts) or json.dumps(data, ensure_ascii=False)
+        if looks_like_quota_error(detail):
+            detail = "QUOTA_EXHAUSTED | " + detail
         raise RuntimeError(f"Antigravity 返回非成功状态：{detail[:2000]}")
     response = data.get("response")
     if not isinstance(response, str) or not response.strip():
@@ -5766,7 +5833,7 @@ def _balance_fingerprint(kind, payload):
             if isinstance(value, dict):
                 for key, item in value.items():
                     if key in ("used_percent", "percent") and isinstance(item, (int, float)) and not isinstance(item, bool):
-                        tokens.append(str(item))
+                        tokens.append(f"{float(item):.1f}")
                     else:
                         walk(item)
             elif isinstance(value, list):
@@ -6739,33 +6806,43 @@ class Worker:
             raise RuntimeError(f"兼容路由 {route_id} 的版本与冻结快照不一致，拒绝执行定向预检")
         for field, label in (("endpoint", "端点"), ("credentialRef", "凭据引用")):
             want = snap.get(field)
-            if want and str(want) != str(route.get(field) or ""):
+            got = route.get(field) or (f"cred-{route_id}" if field == "credentialRef" else "")
+            if want and str(want) != str(got):
                 raise RuntimeError(f"兼容路由 {route_id} 的{label}与冻结快照不一致，拒绝执行定向预检")
         model = runner.get("modelId")
         models = route.get("models") if isinstance(route.get("models"), dict) else {}
         if model and model not in models and "*" not in models:
             raise RuntimeError(f"兼容路由 {route_id} 未覆盖冻结模型 {model}，拒绝执行定向预检")
+        map_key = model if model in models else "*"
+        got_raw = models.get(map_key)
         snap_models = snap.get("models") if isinstance(snap.get("models"), dict) else {}
         want_map = snap_models.get(model) or snap_models.get("*")
+        got_norm = None
+        if isinstance(got_raw, dict):
+            got_norm = dict(got_raw)
+            if not got_norm.get("upstreamModel"):
+                got_norm["upstreamModel"] = map_key
+            if not got_norm.get("originVendor"):
+                got_norm["originVendor"] = route.get("originVendor")
+            if not got_norm.get("modelFamily"):
+                got_norm["modelFamily"] = route.get("modelFamily")
         if want_map is not None:
-            got_map = models.get(model) if model in models else models.get("*")
-            if got_map is None:
+            if got_raw is None:
                 raise RuntimeError(f"兼容路由 {route_id} 的模型映射与冻结快照不一致，拒绝执行定向预检")
-            if isinstance(want_map, dict) and isinstance(got_map, dict):
-                got_norm = dict(got_map)
-                if not got_norm.get("upstreamModel"):
-                    got_norm["upstreamModel"] = model
-                if not got_norm.get("originVendor"):
-                    got_norm["originVendor"] = route.get("originVendor")
-                if not got_norm.get("modelFamily"):
-                    got_norm["modelFamily"] = route.get("modelFamily")
+            if isinstance(want_map, dict) and isinstance(got_norm, dict):
                 for field in ("upstreamModel", "originVendor", "modelFamily"):
                     want = want_map.get(field)
                     if want and str(want) != str(got_norm.get(field) or ""):
                         raise RuntimeError(f"兼容路由 {route_id} 的模型映射与冻结快照不一致，拒绝执行定向预检")
-            elif str(want_map) != str(got_map):
+            elif str(want_map) != str(got_raw):
                 raise RuntimeError(f"兼容路由 {route_id} 的模型映射与冻结快照不一致，拒绝执行定向预检")
-        return route
+        normalized = dict(route)
+        normalized["credentialRef"] = route.get("credentialRef") or f"cred-{route_id}"
+        if got_norm is not None:
+            normalized_models = dict(models)
+            normalized_models[model or map_key] = got_norm
+            normalized["models"] = normalized_models
+        return normalized
 
     def _interpretation_balance_payload(self, route):
         """只查询冻结路由所属账户的余额，返回不含密钥的临时快照数据。"""
@@ -6796,7 +6873,7 @@ class Worker:
 
     def _balance_exhausted(self, kind, payload):
         if not isinstance(payload, dict) or payload.get("status") != "ok":
-            return False, ""
+            return True, "冻结路由账户余额查询失败或结果不可用"
         bal = payload.get("balance") or {}
         if kind == "opencode":
             parsed = parse_opencode_balance(bal)

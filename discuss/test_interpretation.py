@@ -4,6 +4,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -75,7 +77,7 @@ class InterpretationSourceTest(unittest.TestCase):
         self.assertIn("付费墙", reason)
 
 
-class BalanceSnapshotTest(unittest.TestCase):
+class BalanceSnapshotHardeningTest(unittest.TestCase):
     def test_sanitize_keeps_wallet_and_reset_but_drops_credential_like_strings(self):
         clean = worker.sanitize_balance_snapshot({
             "balance": {
@@ -106,7 +108,7 @@ class StructuredQuotaErrorTest(unittest.TestCase):
     def test_claude_error_field_is_preserved_when_result_is_plain(self):
         with self.assertRaises(RuntimeError) as ctx:
             worker.parse_claude_interpretation_output(json.dumps({
-                "is_error": True, "result": "请求失败", "error": "QUOTA_EXHAUSTED: usage limit",
+                "is_error": True, "result": "x" * 3000, "error": "QUOTA_EXHAUSTED: usage limit",
             }))
         self.assertIn("QUOTA_EXHAUSTED", str(ctx.exception))
 
@@ -116,6 +118,52 @@ class StructuredQuotaErrorTest(unittest.TestCase):
                 "status": "ERROR", "response": "请求失败", "error": "QUOTA_EXHAUSTED: usage limit",
             }))
         self.assertIn("QUOTA_EXHAUSTED", str(ctx.exception))
+
+
+class DirectFetchWatchdogTest(unittest.TestCase):
+    class _Sock:
+        def __init__(self, closed):
+            self.closed = closed
+        def shutdown(self, *_args):
+            self.closed.set()
+        def settimeout(self, *_args):
+            pass
+
+    class _SlowConn:
+        def __init__(self, _host, _ip, *, timeout):
+            self.closed = threading.Event()
+            self.sock = DirectFetchWatchdogTest._Sock(self.closed)
+        def request(self, *_args, **_kwargs):
+            pass
+        def getresponse(self):
+            while not self.closed.wait(0.02):
+                pass
+            raise OSError("socket closed")
+        def close(self):
+            self.closed.set()
+
+    def _fetch(self, cancelled=None):
+        with mock.patch.object(worker, "_resolve_public_ips", return_value=["93.184.216.34"]), \
+             mock.patch.object(worker, "_PinnedHTTPSConnection", DirectFetchWatchdogTest._SlowConn):
+            return worker._direct_fetch("https://example.com/article", cancelled=cancelled)
+
+    def test_slow_headers_hit_total_deadline(self):
+        old = worker.INTERP_FETCH_TIMEOUT
+        worker.INTERP_FETCH_TIMEOUT = 0.2
+        try:
+            started = time.monotonic()
+            result = self._fetch()
+            self.assertFalse(result["ok"])
+            self.assertIn("超时", result["reason"])
+            self.assertLess(time.monotonic() - started, 2)
+        finally:
+            worker.INTERP_FETCH_TIMEOUT = old
+
+    def test_cancel_interrupts_blocked_read(self):
+        started = time.monotonic()
+        with self.assertRaises(worker.Cancelled):
+            self._fetch(cancelled=lambda: time.monotonic() - started > 0.1)
+        self.assertLess(time.monotonic() - started, 2)
 
 
 class FenceTest(unittest.TestCase):
@@ -296,6 +344,8 @@ class BalanceSnapshotTest(unittest.TestCase):
         self.assertIn("100.00", worker._balance_fingerprint("deepseek", payload))
         payload = {"status": "ok", "balance": {"data": {"rolling_5h": {"used_percent": 10.0}}}}
         self.assertIn("10.0", worker._balance_fingerprint("opencode", payload))
+        payload = {"status": "ok", "balance": {"data": {"rolling_5h": {"used_percent": 12.34}}}}
+        self.assertIn("12.3", worker._balance_fingerprint("opencode", payload))
 
 
 class CompatRouteGuardTest(unittest.TestCase):
@@ -340,6 +390,15 @@ class CompatRouteGuardTest(unittest.TestCase):
         }
         with mock.patch.object(worker, "load_registered_routes", return_value=[route]):
             self.assertEqual(worker.Worker()._interpretation_compat_route(runner)["id"], "route-opencode-compat")
+
+    def test_accepts_wildcard_mapping_with_site_defaults(self):
+        route = self.route()
+        route["models"] = {"*": {}}
+        runner = self.runner()
+        runner["route"]["models"] = {"*": {"upstreamModel": "*", "originVendor": "deepseek", "modelFamily": "deepseek"}}
+        with mock.patch.object(worker, "load_registered_routes", return_value=[route]):
+            normalized = worker.Worker()._interpretation_compat_route(runner)
+        self.assertIn("deepseek-v4-pro", normalized["models"])
 
 
 class InterpretationPreflightTest(unittest.TestCase):
