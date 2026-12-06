@@ -9,10 +9,15 @@ import { validateInterpretationOutput, getInterpretationFormatSpec } from '../sr
 import { resolveInterpretationRunners } from '../src/services/discussion-models.js';
 import { createTopicStore } from '../src/services/topics.js';
 import { buildApp } from '../src/app.js';
-import { readItems } from '../src/lib/briefing-items.js';
+import { execFile } from 'node:child_process';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 
 test('原文 URL 规范化：只放行公开 HTTPS，移除 fragment 与追踪参数并稳定排序', () => {
   assert.equal(normalizeSourceUrl('https://Example.com/a/?utm_source=x&b=2&a=1#frag'), 'https://example.com/a?a=1&b=2');
+  assert.equal(normalizeSourceUrl('https://example.com/a?part=z&mode=1&part=a'), 'https://example.com/a?mode=1&part=z&part=a');
   assert.equal(normalizeSourceUrl('http://example.com/a'), '');
   assert.equal(normalizeSourceUrl('https://127.0.0.1/a'), '');
   assert.equal(normalizeSourceUrl('https://localhost/a'), '');
@@ -278,8 +283,9 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
     adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret', secureCookies: false,
     dbPath: ':memory:', workerToken: 'worker-token', publicUrl: 'https://reports.test',
   } });
-  await app.ready();
+  const home = await mkdtemp(join(tmpdir(), 'interpretation-e2e-'));
   try {
+    const site = await app.listen({ host: '127.0.0.1', port: 0 });
     const active = { protocol: 1, id: 'cfg', rows: [
       { id: 'primary-chair', provider: 'claude', model: 'claude-sonnet-5-5', effort: 'high' },
       { id: 'skeptic', provider: 'codex', model: 'gpt-6.1-sol', effort: 'high' },
@@ -289,10 +295,13 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
     ] };
     db.setMeta('discussion_execution_settings_v2', JSON.stringify({
       active, changeId: 'cfg', activeContext: [], pending: null,
-      inventory: { providers: { claude: { status: 'ok', stale: false, models: [{ id: 'claude-sonnet-5-5', efforts: ['high'] }] } } },
+      inventory: { providers: {
+        claude: { status: 'ok', stale: false, models: [{ id: 'claude-sonnet-5-5', efforts: ['high'] }] },
+        codex: { status: 'ok', stale: false, models: [{ id: 'gpt-6.1-sol', efforts: ['high'] }] },
+      } },
       needsRevalidation: false,
     }));
-    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), agents: { claude: '2.1' } }));
+    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), agents: { claude: '2.1', codex: '1.0' } }));
 
     const feed = app.briefings.createFeed({ channel_key: 'chatgpt', name: '测试资讯' }, 'admin');
     const markdown = '### 1. 示例条目（示例 · 2026-12-06 · 官方发布）（P1 值得阅读）\n\n'
@@ -305,11 +314,15 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
       ...app.briefings.previewCandidate(submitted.briefing_id), publish: true,
     }, 'admin');
     const briefing = app.briefings.get(submitted.briefing_id);
-    const item = readItems(briefing.current_version, briefing.feed.item_format).items[0];
     const form = { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://reports.test' };
-    const query = new URLSearchParams({ kind: 'interpretation', briefing: briefing.slug, item: item.id });
+    const briefingPage = await app.inject({ url: `/briefings/${briefing.slug}` });
+    assert.equal(briefingPage.statusCode, 200);
+    const entry = briefingPage.body.match(/<a[^>]+href="https:\/\/example\.com\/article"[^>]*>[^<]*<\/a><a class="briefing-item-interpret" href="([^"]+)">点此发起翻译解读/);
+    assert.ok(entry, '翻译解读入口应紧跟原文链接');
+    const entryUrl = entry[1].replaceAll('&amp;', '&');
+    const query = new URL(entryUrl, 'https://reports.test').searchParams;
 
-    let res = await app.inject({ url: `/topics/new?${query}` });
+    let res = await app.inject({ url: entryUrl });
     assert.equal(res.statusCode, 200, res.body);
     assert.match(res.body, /发起翻译解读/);
 
@@ -331,27 +344,64 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
     const admin = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
     let page = await app.inject({ url: `/admin/topics/${topic.id}`, cookies: admin });
     const csrf = page.body.match(/name="_csrf" value="([^"]+)"/)?.[1];
-    res = await app.inject({ method: 'POST', url: `/admin/topics/${topic.id}/approve`,
+    const adminAction = (action, fields = {}) => app.inject({
+      method: 'POST', url: `/admin/topics/${topic.id}/${action}`,
       headers: { 'content-type': 'application/x-www-form-urlencoded' }, cookies: admin,
-      payload: new URLSearchParams({ _csrf: csrf, runner: 'claude' }).toString() });
+      payload: new URLSearchParams({ _csrf: csrf, ...fields }).toString(),
+    });
+    res = await adminAction('approve', { runner: 'opencode' });
+    assert.equal(res.statusCode, 303, res.body);
+    assert.equal(res.headers.location, '/admin');
+    assert.equal(db.get('SELECT status FROM topics WHERE id = :id', { id: topic.id }).status, 'pending');
+    res = await adminAction('approve', { runner: 'claude' });
     assert.equal(res.statusCode, 303, res.body);
     assert.equal(db.get('SELECT runner_type FROM topics WHERE id = :id', { id: topic.id }).runner_type, 'claude');
+    res = await adminAction('cancel');
+    assert.equal(res.statusCode, 303, res.body);
+    res = await adminAction('requeue', { runner: 'codex' });
+    assert.equal(res.statusCode, 303, res.body);
+    assert.equal(db.get('SELECT runner_type FROM topics WHERE id = :id', { id: topic.id }).runner_type, 'codex');
 
-    const worker = { authorization: 'Bearer worker-token' };
-    res = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker, payload: {
-      modelConfigProtocol: 1, interpretationProtocol: 1,
-      readiness: { runners: { claude: true }, claudeNativeLoggedIn: true },
+    await mkdir(join(home, 'bin'));
+    await mkdir(join(home, 'scripts'));
+    // 此场景核对真实 HTTP 与 Worker 执行。锁定供方脚本由跨仓兼容测试独立执行。
+    await writeFile(join(home, 'scripts', 'quota-preflight.sh'), `#!/bin/bash
+set -eu
+[[ "$3" == "--providers" && "$4" == "codex" ]]
+cat > "$QUOTA_RESULT_FILE" <<'JSON'
+{"providers":["codex"],"seat_level":0,"quota_level":0,"config_level":0,"overall":0,
+ "details":{"Codex":{"level":0,"lines":["5 小时用量：10%"]}}}
+JSON
+`);
+    await writeFile(join(home, 'bin', 'codex'), `#!/usr/bin/env python3
+import json, sys
+assert sys.argv[1] == "exec" and sys.argv[-1] == "-"
+prompt = sys.stdin.read()
+assert "来自抓源替身的资讯正文" in prompt
+article = "# 中文解读\\n\\n" + "这是中文解读正文。 " * 30
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": article}}))
+`, { mode: 0o755 });
+    const processResult = await promisify(execFile)('python3', ['-c', `
+import sys
+sys.path.insert(0, "discuss")
+import worker
+worker.fetch_interpretation_source = lambda *a, **kw: {
+    "ok": True, "body": "来自抓源替身的资讯正文。" * 30, "method": "direct"}
+claim = worker.api("POST", "/internal/worker/claim", {
+    "modelConfigProtocol": 1, "interpretationProtocol": 1, "readiness": {"runners": {"codex": True}}})
+assert claim["topic"]["interpretation"]["runner"]["runnerType"] == "codex", claim
+worker.Worker().run_topic(claim["topic"], generation=claim["maintenanceGeneration"], lease_token=claim["leaseToken"])
+`], { timeout: 30_000, env: {
+      ...process.env, PATH: `${join(home, 'bin')}:${process.env.PATH}`, DISCUSS_HOME: home,
+      SOTA_API: site, DISCUSS_WORKER_TOKEN: 'worker-token', DISCUSS_AGENT_USER: '', WORKER_STATE_DIR: join(home, 'state'),
     } });
-    assert.equal(res.statusCode, 200, res.body);
-    const claim = res.json();
-    assert.equal(claim.topic.kind, 'interpretation');
-    const markdownOut = '# 中文解读\n\n' + '这是中文解读正文。'.repeat(30);
-    res = await app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker, payload: {
-      markdown: markdownOut, sourceLang: 'zh', generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken,
-    } });
-    assert.equal(res.statusCode, 200, res.body);
-    const draftId = res.json().draftId;
+    const outcome = db.get('SELECT status FROM topics WHERE id = :id', { id: topic.id });
+    assert.equal(outcome.status, 'completed', processResult.stdout + processResult.stderr);
+    const draftId = db.get('SELECT id FROM drafts').id;
     assert.ok(draftId);
+    const pendingDetail = await app.inject({ url: `/topics/${pid}`, cookies: { [grant.name]: grant.value } });
+    assert.equal(pendingDetail.statusCode, 200);
+    assert.doesNotMatch(pendingDetail.body, /这是中文解读正文/);
 
     page = await app.inject({ url: `/admin/drafts/${draftId}`, cookies: admin });
     const commitCsrf = page.body.match(/name="_csrf" value="([^"]+)"/)?.[1];
@@ -379,5 +429,6 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
   } finally {
     await app.close();
     db.close();
+    await rm(home, { recursive: true, force: true });
   }
 });

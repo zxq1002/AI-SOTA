@@ -1,6 +1,9 @@
 import gzip
 import json
 import os
+import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -103,6 +106,18 @@ class BalanceSnapshotHardeningTest(unittest.TestCase):
         exhausted, reason = worker.Worker._balance_exhausted(None, "opencode", payload)
         self.assertTrue(exhausted, reason)
 
+    def test_sanitize_keeps_primary_objects_and_recognized_status(self):
+        raw = {"usage": {"rolling": {}, "rolling_5h": {"percent": 10},
+                         "weekly": {"percent": "8.75%", "status": "near_limit", "reset_at": 1796572800}},
+               "data": {"rolling": {"percent": 1, "status": "healthy"}}}
+        clean = worker.sanitize_balance_snapshot(raw)
+        self.assertEqual(clean["usage"]["rolling"], {})
+        self.assertEqual(clean["usage"]["weekly"]["reset_at"], 1796572800)
+        payload = {"status": "ok", "balance": clean}
+        self.assertEqual(worker._balance_fingerprint("opencode", payload),
+                         ["每周用量：接近上限（已用 8.8%）（重置于 1796572800）"])
+        self.assertEqual(worker.sanitize_balance_snapshot({"usage": {}, "data": raw["data"]})["usage"], {})
+
     def test_sanitize_normalizes_string_booleans_and_rejects_non_finite(self):
         clean = worker.sanitize_balance_snapshot({"balance": {
             "limit_reached": "true", "is_available": "false", "currency": "USD",
@@ -141,6 +156,13 @@ class StructuredQuotaErrorTest(unittest.TestCase):
             worker.raise_runner_failure("Claude", proc)
         self.assertNotIsInstance(ctx.exception, worker.QuotaExhaustedError)
 
+    def test_success_event_after_plain_log_stays_out_of_diagnostics(self):
+        proc = subprocess.CompletedProcess([], 1, 'wrapper started\n'
+            '{"type":"result","is_error":false,"result":"article mentions usage limit"}', "")
+        with self.assertRaises(RuntimeError) as ctx:
+            worker.raise_runner_failure("Claude", proc)
+        self.assertNotIsInstance(ctx.exception, worker.QuotaExhaustedError)
+
     def test_structured_failure_event_marks_quota_error(self):
         proc = mock.Mock(stdout='{"type":"error","message":"QUOTA_EXHAUSTED: usage limit"}', stderr="")
         with self.assertRaises(worker.QuotaExhaustedError):
@@ -153,72 +175,122 @@ class StructuredQuotaErrorTest(unittest.TestCase):
 
 
 class DirectFetchWatchdogTest(unittest.TestCase):
-    class _Sock:
-        def __init__(self, closed):
-            self.closed = closed
-        def shutdown(self, *_args):
-            self.closed.set()
-        def close(self):
-            self.closed.set()
-        def settimeout(self, *_args):
-            pass
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("openssl"):
+            raise unittest.SkipTest("本地 TLS 测试需要 openssl")
+        certs = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(certs.cleanup)
+        cert = Path(certs.name) / "cert.pem"
+        key = Path(certs.name) / "key.pem"
+        config = Path(certs.name) / "openssl.cnf"
+        config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=extensions\n"
+                          "[dn]\n[extensions]\nsubjectAltName=DNS:example.com\n"
+                          "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\n"
+                          "subjectKeyIdentifier=hash\n")
+        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
+                        "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=example.com",
+                        "-config", str(config)],
+                       check=True, capture_output=True)
+        cls.server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        cls.server_tls.load_cert_chain(cert, key)
+        cls.client_tls = ssl.create_default_context(cafile=str(cert))
 
-    class _SlowConn:
-        def __init__(self, _host, _ip, *, timeout):
-            self.closed = threading.Event()
-            self.sock = DirectFetchWatchdogTest._Sock(self.closed)
-        def request(self, *_args, **_kwargs):
-            pass
-        def getresponse(self):
-            while not self.closed.wait(0.02):
-                pass
-            raise OSError("socket closed")
-        def close(self):
-            self.closed.set()
+    def start_server(self, initial_data=None, *, use_tls=True):
+        listener = socket.create_server(("127.0.0.1", 0))
+        received = threading.Event()
+        stop = threading.Event()
 
-    def _fetch(self, cancelled=None):
-        with mock.patch.object(worker, "_resolve_public_ips", return_value=["93.184.216.34"]), \
-             mock.patch.object(worker, "_PinnedHTTPSConnection", DirectFetchWatchdogTest._SlowConn):
+        def serve():
+            try:
+                with listener.accept()[0] as raw:
+                    raw.settimeout(2)
+                    if not use_tls:
+                        received.set()
+                        stop.wait(2)
+                        return
+                    with self.server_tls.wrap_socket(raw, server_side=True) as conn:
+                        request = b""
+                        while b"\r\n\r\n" not in request:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                return
+                            request += chunk
+                        if initial_data:
+                            conn.sendall(initial_data)
+                        received.set()
+                        stop.wait(2)
+            except OSError:
+                return
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(listener.close)
+        self.addCleanup(stop.set)
+        port = listener.getsockname()[1]
+        cls = self
+
+        class LocalConnection(worker._PinnedHTTPSConnection):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.port = port
+                self._context = cls.client_tls
+
+        return LocalConnection, received
+
+    def fetch(self, connection, *, cancelled=None, timeout=1):
+        with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
+             mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
+             mock.patch.object(worker, "INTERP_FETCH_TIMEOUT", timeout):
             return worker._direct_fetch("https://example.com/article", cancelled=cancelled)
 
     def test_slow_headers_hit_total_deadline(self):
-        old = worker.INTERP_FETCH_TIMEOUT
-        worker.INTERP_FETCH_TIMEOUT = 0.2
-        try:
+        connection, received = self.start_server()
+        result = self.fetch(connection, timeout=0.5)
+        self.assertTrue(received.is_set(), result)
+        self.assertIn("超时", result["reason"])
+
+    def test_cancel_interrupts_tls_handshake_and_connection_close_body(self):
+        response = (b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                    b"Transfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n4\r\nbody\r\n")
+        for initial_data, use_tls in ((None, False), (response, True)):
+            with self.subTest(use_tls=use_tls):
+                connection, received = self.start_server(initial_data, use_tls=use_tls)
+                started = time.monotonic()
+                with self.assertRaises(worker.Cancelled):
+                    self.fetch(connection, cancelled=lambda: received.is_set() and time.monotonic() - started > 0.2,
+                               timeout=2)
+                self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_stuck_dns_is_bounded_across_cancellation_and_timeout(self):
+        unblock = threading.Event()
+        self.addCleanup(unblock.set)
+        with mock.patch.object(worker, "_INTERP_DNS_SLOTS", threading.BoundedSemaphore(2)), \
+             mock.patch.object(worker, "INTERP_FETCH_TIMEOUT", 0.15), \
+             mock.patch.object(worker, "_resolve_public_ips", side_effect=lambda host: unblock.wait(3)) as resolve:
             started = time.monotonic()
-            result = self._fetch()
-            self.assertFalse(result["ok"])
-            self.assertIn("超时", result["reason"])
-            self.assertLess(time.monotonic() - started, 2)
-        finally:
-            worker.INTERP_FETCH_TIMEOUT = old
-
-    def test_slow_dns_hits_total_deadline(self):
-        old = worker.INTERP_FETCH_TIMEOUT
-        worker.INTERP_FETCH_TIMEOUT = 0.2
-        try:
-            started = time.monotonic()
-            with mock.patch.object(worker, "_resolve_public_ips", side_effect=lambda _host: time.sleep(2) or []):
-                result = worker._direct_fetch("https://example.com/article")
-            self.assertFalse(result["ok"])
-            self.assertIn("超时", result["reason"])
-            self.assertLess(time.monotonic() - started, 2)
-        finally:
-            worker.INTERP_FETCH_TIMEOUT = old
-
-    def test_cancel_interrupts_blocked_read(self):
-        started = time.monotonic()
-        with self.assertRaises(worker.Cancelled):
-            self._fetch(cancelled=lambda: time.monotonic() - started > 0.1)
-        self.assertLess(time.monotonic() - started, 2)
-
-    def test_cancel_interrupts_slow_dns(self):
-        started = time.monotonic()
-        with mock.patch.object(worker, "_resolve_public_ips", side_effect=lambda _host: time.sleep(2) or []):
             with self.assertRaises(worker.Cancelled):
                 worker._direct_fetch("https://example.com/article",
-                                     cancelled=lambda: time.monotonic() - started > 0.1)
-        self.assertLess(time.monotonic() - started, 2)
+                                     cancelled=lambda: time.monotonic() - started > 0.05)
+            timed_out = worker._direct_fetch("https://example.com/article")
+            saturated = worker._direct_fetch("https://example.com/article")
+            self.assertIn("超时", timed_out["reason"])
+            self.assertIn("仍在处理", saturated["reason"])
+            self.assertEqual(resolve.call_count, 2)
+            unblock.set()
+
+    def test_cancelled_direct_fetch_does_not_start_exa(self):
+        cancelled = threading.Event()
+        def direct(*args, **kwargs):
+            cancelled.set()
+            return {"ok": False, "reason": "直连失败"}
+        with mock.patch.object(worker, "_direct_fetch", side_effect=direct), \
+             mock.patch.object(worker, "_exa_fetch") as exa:
+            with self.assertRaises(worker.Cancelled):
+                worker.fetch_interpretation_source("https://example.com/article", exa_key="fixture",
+                                                   cancelled=cancelled.is_set)
+        exa.assert_not_called()
 
 
 class FenceTest(unittest.TestCase):
@@ -281,6 +353,36 @@ class OutputParserTest(unittest.TestCase):
 
 
 class RunnerCommandTest(unittest.TestCase):
+    def test_runner_environment_is_scrubbed_after_launcher(self):
+        fixtures = {
+            "claude": {"type": "result", "is_error": False, "result": "正文"},
+            "codex": {"type": "item.completed", "item": {"type": "agent_message", "text": "正文"}},
+            "agy": {"status": "SUCCESS", "response": "正文"},
+            "opencode": {"type": "text", "part": {"text": "正文"}},
+        }
+        polluted = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                    "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for runner, event in fixtures.items():
+                path = root / runner
+                path.write_text("#!/usr/bin/env python3\nimport os, sys\n"
+                                f"assert not any(key in os.environ for key in {polluted!r})\n"
+                                "if '--version' in sys.argv: print('2.0.1')\n"
+                                f"else: print({json.dumps(event, ensure_ascii=False)!r})\n")
+                path.chmod(0o755)
+            def launcher(cmd, *_args):
+                return ["/usr/bin/env", *[f"{key}=fixture-secret" for key in polluted], *cmd]
+
+            with mock.patch.dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}"), \
+                 mock.patch.object(worker, "agent_command", side_effect=launcher), \
+                 mock.patch.object(worker, "CLAUDE_BIN", "claude"):
+                for runner in fixtures:
+                    with self.subTest(runner=runner):
+                        result = worker.Worker().run_single_runner(
+                            {"runnerType": runner, "modelId": "fixture-model"}, "测试", root)
+                        self.assertEqual(result, "正文")
+
     def test_opencode_v2_adds_standalone_and_keeps_v1_compatible(self):
         w = worker.Worker()
         wd = Path(tempfile.mkdtemp())
@@ -288,7 +390,7 @@ class RunnerCommandTest(unittest.TestCase):
 
         def fake_agent(cmd, timeout, **kwargs):
             calls.append(list(cmd))
-            if cmd[:2] == ["opencode", "--version"]:
+            if cmd[-2:] == ["opencode", "--version"]:
                 return subprocess.CompletedProcess(cmd, 0, "2.0.1\n", "")
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "text", "part": {"text": "正文"}}) + "\n", "")
 
@@ -299,7 +401,7 @@ class RunnerCommandTest(unittest.TestCase):
 
         def fake_v1(cmd, timeout, **kwargs):
             calls.append(list(cmd))
-            if cmd[:2] == ["opencode", "--version"]:
+            if cmd[-2:] == ["opencode", "--version"]:
                 return subprocess.CompletedProcess(cmd, 0, "1.9.0\n", "")
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "text", "part": {"text": "正文"}}) + "\n", "")
 
@@ -396,11 +498,11 @@ class BalanceSnapshotTest(unittest.TestCase):
 
     def test_balance_fingerprint_uses_frozen_account_values(self):
         payload = {"status": "ok", "balance": {"balance_infos": [{"total_balance": "100.00"}]}}
-        self.assertIn("100.00", worker._balance_fingerprint("deepseek", payload))
+        self.assertEqual(worker._balance_fingerprint("deepseek", payload), ["账户余额（CNY）：总额 ¥100.00（充值 ¥0.00，赠送 ¥0.00）"])
         payload = {"status": "ok", "balance": {"data": {"rolling_5h": {"used_percent": 10.0}}}}
-        self.assertIn("10.0", worker._balance_fingerprint("opencode", payload))
+        self.assertEqual(worker._balance_fingerprint("opencode", payload), ["5 小时滚动用量：已用 10.0%"])
         payload = {"status": "ok", "balance": {"data": {"rolling_5h": {"used_percent": 12.34}}}}
-        self.assertIn("12.3", worker._balance_fingerprint("opencode", payload))
+        self.assertEqual(worker._balance_fingerprint("opencode", payload), ["5 小时滚动用量：已用 12.3%"])
 
 
 class CompatRouteGuardTest(unittest.TestCase):
@@ -484,7 +586,7 @@ class InterpretationPreflightTest(unittest.TestCase):
             path = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("QUOTA_RESULT_FILE="))
             Path(path).write_text(json.dumps({
                 "providers": ["claude"], "seat_level": 0, "quota_level": 0, "config_level": 0, "overall": 0,
-                "details": {"Claude": {"level": 0, "lines": ["OpenCode 冻结账户余额 10.0% 可用"]}},
+                "details": {"Claude": {"level": 0, "lines": ["数据来源：OpenCode 官方 API（实时，不消耗额度）", "5 小时滚动用量：已用 10.0%"]}},
             }), encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, "Claude：✅ 可用\n", "")
 
@@ -558,6 +660,54 @@ class InterpretationPreflightTest(unittest.TestCase):
         runner.assert_not_called()
         fail_api.assert_called_once()
         self.assertIn("/fail", fail_api.call_args[0][1])
+
+    def test_execution_quota_uses_only_its_own_retry_budget(self):
+        output = "# 中文解读\n\n" + "这是完整中文正文。" * 30
+        quota = worker.QuotaExhaustedError("额度不足")
+        ordinary = RuntimeError("普通执行失败")
+        cases = [
+            ("ordinary", [ordinary] * worker.INTERP_MAX_ATTEMPTS, 0, "/fail"),
+            ("recovers", [quota, output], 1, "/complete"),
+            ("exhausted", [quota] * (worker.INTERP_MAX_EXEC_QUOTA_RETRIES + 1), worker.INTERP_MAX_EXEC_QUOTA_RETRIES, "/fail"),
+        ]
+        for name, results, waits, endpoint in cases:
+            with self.subTest(name=name), mock.patch.object(worker, "HOME", self.home), \
+                 mock.patch.object(worker, "ensure_workdir", return_value=self.wd), \
+                 mock.patch.object(worker, "assert_contained"), \
+                 mock.patch.object(worker, "fetch_interpretation_source", return_value={
+                     "ok": True, "body": "已抓取的中文原文。" * 30, "method": "direct"}), \
+                 mock.patch.object(worker, "api") as api, mock.patch.object(worker, "api_retry") as fail:
+                w = worker.Worker()
+                w.proxy = mock.MagicMock()
+                w.generation, w.lease_token = 1, "lease"
+                w.report = mock.Mock()
+                w.sleep_until = mock.Mock()
+                w.run_interpretation_preflight = mock.Mock()
+                w.run_single_runner = mock.Mock(side_effect=results)
+                w.run_interpretation_topic(self.topic())
+                self.assertEqual(w.sleep_until.call_count, waits)
+                self.assertEqual(w.run_interpretation_preflight.call_count, waits + 1)
+                self.assertEqual(w.run_single_runner.call_count, len(results))
+                target = api if endpoint == "/complete" else fail
+                target.assert_called_once()
+                self.assertTrue(target.call_args.args[1].endswith(endpoint))
+
+    def test_preflight_cancel_does_not_enter_quota_wait(self):
+        w = worker.Worker()
+        w.sleep_until = mock.Mock()
+        runner = {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "routeId": "native",
+                  "originVendor": "anthropic", "modelFamily": "claude"}
+        def fake_agent(cmd, timeout, **kwargs):
+            if cmd[0] == "sh":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            w.cancel.set()
+            self.assertTrue(kwargs["cancelled"]())
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        with mock.patch.object(worker, "HOME", self.home), mock.patch.object(worker, "run_agent", side_effect=fake_agent):
+            with self.assertRaises(worker.Cancelled):
+                w.run_interpretation_preflight(self.wd, runner)
+        w.sleep_until.assert_not_called()
 
     def test_complete_returns_fenced_output_with_source_language(self):
         w = worker.Worker()

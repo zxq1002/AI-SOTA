@@ -42,7 +42,7 @@ export function normalizeSourceUrl(raw) {
   for (const [key, value] of url.searchParams.entries()) {
     if (!TRACKING_KEYS.test(key)) params.push([key, value]);
   }
-  params.sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1));
+  params.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   let path = url.pathname || '/';
   if (path.length > 1) path = path.replace(/\/+$/, '') || '/';
   const query = new URLSearchParams(params).toString();

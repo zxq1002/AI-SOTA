@@ -40,7 +40,8 @@
 与讨论组项目（AI-Discussion-Group）的接口约定见 discuss/discussion-group.lock 与 discuss/test_discussion_compat.py。
 """
 import difflib
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+import errno
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 import fcntl
 import gzip
 import hashlib
@@ -76,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.0"
+VERSION = "1.14.1"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -1033,12 +1034,35 @@ def child_env(**extra):
 
 # 预检与单 Runner 生成子进程不得继承长期路由密钥、厂商密钥或无关账户的余额来源。
 _SENSITIVE_ENV_SUFFIXES = ("_API_KEY", "_AUTH_TOKEN", "_OAUTH_TOKEN", "_SECRET")
+_INTERPRETATION_ENV_KEYS = (
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_BASE_URL",
+    "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "OPENROUTER_API_KEY", "AZURE_OPENAI_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "DEEPSEEK_API_KEY", "DEEPSEEK_ENDPOINT", "OPENCODE_API_KEY", "OPENCODE_ENDPOINT",
+    "DEEPSEEK_BALANCE_FILE", "OPENCODE_BALANCE_FILE", "QUOTA_DEEPSEEK_BALANCE_FILE", "QUOTA_OPENCODE_BALANCE_FILE",
+    "QUOTA_DEEPSEEK_API_KEY", "QUOTA_OPENCODE_API_KEY", "QUOTA_ANTHROPIC_API_KEY",
+    "QUOTA_OPENAI_API_KEY", "QUOTA_CLAUDE_API_KEY", "QUOTA_CODEX_API_KEY", "QUOTA_AGY_API_KEY",
+    "QUOTA_CLAUDE_ALL_COMPAT", "QUOTA_CLAUDE_COMPAT_HOST", "QUOTA_STAGE_ONLY_COMPAT_CLAUDE",
+    "QUOTA_STAGE_ONLY_NATIVE_CLAUDE", "QUOTA_EXTRA_CLAUDE_MODELS", "COUNCIL_SEATS_CONFIG",
+    "CLAUDE_ROUTES_SECRETS_FILE", "WORKER_ROUTE_CREDENTIALS_FILE", "CREDENTIALS_DIRECTORY",
+)
+
+
+def interpretation_agent_command(cmd, assignments=()):
+    # 此包装在模型用户启动器读入 agent.env 之后执行，只重新注入本轮所需的值。
+    unset = [arg for key in _INTERPRETATION_ENV_KEYS for arg in ("-u", key)]
+    return ["/usr/bin/env", *unset, *assignments, *cmd]
+
+
 def quota_child_env(**extra):
     env = child_env(**extra)
     blocked_exact = {"CLAUDE_ROUTES_SECRETS_FILE", "WORKER_ROUTE_CREDENTIALS_FILE", "CREDENTIALS_DIRECTORY"}
     for key in list(env):
         if (key.startswith(("QUOTA_", "ROUTE_SECRET_")) or key.endswith(_SENSITIVE_ENV_SUFFIXES)
-                or key.endswith("_BALANCE_FILE") or key in blocked_exact):
+                or key.endswith("_BALANCE_FILE") or key in blocked_exact or key in _INTERPRETATION_ENV_KEYS):
             env.pop(key, None)
     return env
 
@@ -1060,12 +1084,6 @@ _BALANCE_NUMERIC_KEYS = frozenset({
 _BALANCE_PERCENT_KEYS = frozenset({"used_percent", "percent", "remaining_percent"})
 _BALANCE_BOOL_KEYS = frozenset({"is_available", "limit_reached", "success", "available"})
 _BALANCE_TIME_KEYS = frozenset({"reset_at", "resets_at", "resetsAt", "resetAt", "reset"})
-_BALANCE_STATUS_VALUES = frozenset({
-    "ok", "warning", "unknown", "blocked", "limit_reached", "limit-reached", "limited", "rate_limited",
-    "rate-limited", "over_limit", "over-limit", "quota_exceeded", "quota-exceeded", "exceeded", "exhausted",
-    "available", "unavailable", "active", "inactive", "disabled", "suspended", "denied", "error", "failed",
-    "expired", "free", "paid",
-})
 _BALANCE_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _BALANCE_TIME_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+\-Z]+)?|\d+[smhd])$")
 _BALANCE_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
@@ -1126,8 +1144,11 @@ def _sanitize_balance_leaf(key, value):
     if key == "currency":
         return value.strip() if isinstance(value, str) and _BALANCE_CURRENCY_RE.fullmatch(value.strip()) else _BALANCE_INVALID
     if key == "status":
-        return value.strip() if isinstance(value, str) and value.strip().lower() in _BALANCE_STATUS_VALUES else _BALANCE_INVALID
+        states = OPENCODE_HEALTHY_STATUSES | OPENCODE_WARNING_STATUSES | OPENCODE_BLOCKING_STATUSES
+        return value.strip() if isinstance(value, str) and value.strip().lower() in states else _BALANCE_INVALID
     if key in _BALANCE_TIME_KEYS:
+        if _finite_number(value) is not None:
+            return value
         return value.strip() if isinstance(value, str) and _BALANCE_TIME_RE.fullmatch(value.strip()) else _BALANCE_INVALID
     return None
 
@@ -1148,7 +1169,7 @@ def _sanitize_balance_tree(value, depth=0):
                 return _BALANCE_INVALID
             if clean is not None:
                 out[key] = clean
-        return out or None
+        return out
     if isinstance(value, list):
         items = []
         for item in value[:50]:
@@ -1157,7 +1178,7 @@ def _sanitize_balance_tree(value, depth=0):
                 return _BALANCE_INVALID
             if clean is not None:
                 items.append(clean)
-        return items or None
+        return items
     return None
 
 
@@ -2314,28 +2335,76 @@ def _resolve_public_ips(host):
     return ips
 
 
+# 系统 DNS 查询启动后无法由 Python 取消。限制仍在执行的查询数，超限后走原有回退。
+_INTERP_DNS_SLOTS = threading.BoundedSemaphore(2)
+
+
+def _start_interpretation_dns(host):
+    slots = _INTERP_DNS_SLOTS
+    if not slots.acquire(blocking=False):
+        return None
+    future = Future()
+
+    def resolve():
+        try:
+            future.set_result(_resolve_public_ips(host))
+        except Exception as exc:
+            future.set_exception(exc)
+        finally:
+            slots.release()
+
+    try:
+        threading.Thread(target=resolve, daemon=True).start()
+    except RuntimeError:
+        slots.release()
+        raise
+    return future
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """把 TLS 连接钉在本轮已校验的公网 IP 上，同时保留原域名的 SNI/证书校验与 Host 头，防 DNS 重绑定。"""
 
-    def __init__(self, host, ip, *, timeout):
+    def __init__(self, host, ip, *, timeout, remaining, check_cancel):
         super().__init__(host, 443, timeout=timeout)
         self._pinned_ip = ip
+        self._remaining = remaining
+        self._check_cancel = check_cancel
+
+    def _check_budget(self, sock):
+        self._check_cancel()
+        left = self._remaining()
+        if left <= 0:
+            raise TimeoutError("直连抓取超时")
+        sock.settimeout(left)
 
     def connect(self):
         family = socket.AF_INET6 if ":" in self._pinned_ip else socket.AF_INET
         raw = socket.socket(family, socket.SOCK_STREAM)
-        raw.settimeout(self.timeout)
         self._watch_sock = raw
         try:
-            raw.connect((self._pinned_ip, self.port))
+            self._check_budget(raw)
+            raw.setblocking(False)
+            status = raw.connect_ex((self._pinned_ip, self.port))
+            if status in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EINTR):
+                with selectors.DefaultSelector() as selector:
+                    selector.register(raw, selectors.EVENT_WRITE)
+                    while True:
+                        self._check_cancel()
+                        left = self._remaining()
+                        if left <= 0:
+                            raise TimeoutError("直连抓取超时")
+                        if selector.select(min(left, 0.05)):
+                            status = raw.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                            break
+            if status:
+                raise OSError(status, os.strerror(status))
+            self._check_budget(raw)
             self.sock = self._context.wrap_socket(raw, server_hostname=self.host, do_handshake_on_connect=False)
             self._watch_sock = self.sock
+            self._check_budget(self.sock)
             self.sock.do_handshake()
         except Exception:
-            try:
-                raw.close()
-            except OSError:
-                pass
+            (self.sock or raw).close()
             self.sock = None
             self._watch_sock = None
             raise
@@ -2377,51 +2446,40 @@ def _direct_fetch(source_url, cancelled=None):
             return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
         parts = urllib.parse.urlsplit(current)
         host = (parts.hostname or "").encode("idna").decode("ascii")
-        executor = ThreadPoolExecutor(max_workers=1)
-        try:
-            future = executor.submit(_resolve_public_ips, host)
-            while True:
-                if cancelled and cancelled():
-                    future.cancel()
-                    raise Cancelled()
-                left = remaining()
-                if left <= 0:
-                    future.cancel()
-                    return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
-                try:
-                    ips = future.result(timeout=min(0.2, left))
-                    break
-                except FutureTimeout:
-                    continue
-        finally:
-            executor.shutdown(wait=False)
+        future = _start_interpretation_dns(host)
+        if future is None:
+            return {"ok": False, "reason": "直连 DNS 查询仍在处理，暂不可用", "method": "direct"}
+        while True:
+            check_cancel()
+            left = remaining()
+            if left <= 0:
+                return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
+            try:
+                ips = future.result(timeout=min(0.1, left))
+                break
+            except FutureTimeout:
+                if future.done():
+                    raise
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
-        conn = _PinnedHTTPSConnection(host, ips[0], timeout=max(0.1, remaining()))
+        conn = _PinnedHTTPSConnection(host, ips[0], timeout=max(0.001, remaining()),
+                                       remaining=remaining, check_cancel=check_cancel)
         stop_watch = threading.Event()
-        response_holder = {"response": None}
+        response = None
+
         def watch_budget():
-            while not stop_watch.wait(0.2):
+            # Connection: close 时 http.client 会移交读取端，仍用独立的 socket 引用中断阻塞读取。
+            # 每次重新取引用，覆盖 TCP 到 TLS 的切换窗口；由请求线程负责关闭。
+            while not stop_watch.wait(0.05):
                 if remaining() <= 0 or (cancelled and cancelled()):
-                    sock = getattr(conn, "_watch_sock", None) or getattr(conn, "sock", None)
-                    if sock is None and response_holder["response"] is None:
-                        continue
-                    try:
-                        if sock is not None:
+                    sock = getattr(conn, "_watch_sock", None)
+                    if sock is not None:
+                        try:
                             sock.shutdown(socket.SHUT_RDWR)
-                    except (OSError, AttributeError):
-                        pass
-                    try:
-                        if sock is not None:
-                            sock.close()
-                    except (OSError, AttributeError):
-                        pass
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
-                    return
+                        except OSError:
+                            pass
+
         watcher = threading.Thread(target=watch_budget, daemon=True)
         watcher.start()
         try:
@@ -2432,7 +2490,9 @@ def _direct_fetch(source_url, cancelled=None):
                     "Accept-Encoding": "gzip",
                 })
                 response = conn.getresponse()
-                response_holder["response"] = response
+                check_cancel()
+                if remaining() <= 0:
+                    return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
                 status = response.status
                 headers = response.headers
                 if status in (301, 302, 303, 307, 308):
@@ -2455,7 +2515,7 @@ def _direct_fetch(source_url, cancelled=None):
                     try:
                         sock = getattr(conn, "_watch_sock", None) or getattr(conn, "sock", None)
                         if sock is not None:
-                            sock.settimeout(max(0.1, left))
+                            sock.settimeout(left)
                     except (OSError, AttributeError):
                         pass
                     chunk = response.read1(min(65536, INTERP_MAX_BYTES + 1 - total))
@@ -2476,7 +2536,9 @@ def _direct_fetch(source_url, cancelled=None):
                 return {"ok": False, "reason": f"直连抓取失败：{exc}", "method": "direct"}
         finally:
             stop_watch.set()
-            watcher.join(timeout=1)
+            watcher.join()
+            if response is not None:
+                response.close()
             conn.close()
         if ctype and not any(ctype.startswith(t) for t in ALLOWED_CONTENT_TYPES):
             return {"ok": False, "reason": f"不支持的原文内容类型：{ctype}", "method": "direct"}
@@ -2701,10 +2763,8 @@ def _failure_diagnostics(proc):
                 try:
                     consider(json.loads(line))
                 except ValueError:
-                    continue
-            if not stdout.lstrip().startswith(("{", "[")):
-                if looks_like_quota_error(stdout) or not parts:
-                    parts.append(stdout)
+                    if not line.lstrip().startswith(("{", "[")):
+                        parts.append(line)
     return "\n".join(parts)
 
 
@@ -4156,9 +4216,9 @@ def parse_opencode_balance(raw):
         usage_data = data["usage"]
     elif data.get("success") is True and isinstance(data.get("data"), dict):
         usage_data = data["data"]
-    elif isinstance(data.get("data"), dict) and any(k in data["data"] for k in ("rolling", "rolling_5h", "weekly", "monthly")):
+    elif isinstance(data.get("data"), dict) and any(k in data["data"] for k in ("rolling", "rolling_5h", "weekly", "week", "monthly", "month")):
         usage_data = data["data"]
-    elif any(k in data for k in ("rolling", "rolling_5h", "weekly", "monthly")):
+    elif any(k in data for k in ("rolling", "rolling_5h", "weekly", "week", "monthly", "month")):
         usage_data = data
 
     # 严格布尔检查 is_available：明确为 False 时判定不可用
@@ -5952,61 +6012,70 @@ class CouncilDispatch:
 
 
 def _balance_fingerprint(kind, payload):
-    """从本轮无密钥余额快照中提取可正向核对明细来源的数值指纹。"""
+    """提取锁定脚本逐项输出的额度字段，使用对应周期、币种与显示精度。"""
     balance = payload.get("balance") if isinstance(payload, dict) else None
     if not isinstance(balance, dict):
         return []
-    tokens = []
+
+    def account_line(info, default_currency, *, rounded):
+        currency = info.get("currency") or default_currency
+        symbol = {"CNY": "¥", "USD": "$"}.get(currency, f"{currency} ")
+        total = info.get("total_balance", "0.00")
+        line = f"账户余额（{currency}）：总额 {symbol}"
+        if rounded:
+            return f"{line}{float(total):.2f}"
+        top = info.get("topped_up_balance", "0.00")
+        grant = info.get("granted_balance", "0.00")
+        return f"{line}{total}（充值 {symbol}{top}，赠送 {symbol}{grant}）"
+
     if kind == "deepseek":
-        for info in (balance.get("balance_infos") or [])[:20]:
-            if not isinstance(info, dict):
-                continue
-            for key in ("total_balance", "topped_up_balance", "granted_balance"):
-                value = info.get(key)
-                if isinstance(value, bool):
-                    continue
-                if isinstance(value, (int, float)):
-                    tokens.append(str(value))
-                elif isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?", value.strip()):
-                    tokens.append(value.strip())
-    else:
-        root = balance
-        if isinstance(root.get("balance"), dict):
-            root = root["balance"]
-        periods = ("rolling", "rolling_5h", "weekly", "week", "monthly", "month")
-        if isinstance(root.get("usage"), dict):
-            usage = root["usage"]
-        elif root.get("success") is True and isinstance(root.get("data"), dict):
-            usage = root["data"]
-        elif isinstance(root.get("data"), dict) and any(k in root["data"] for k in periods):
-            usage = root["data"]
-        elif any(k in root for k in periods):
-            usage = root
+        return [account_line(info, "CNY", rounded=False)
+                for info in balance.get("balance_infos", []) if isinstance(info, dict)]
+
+    periods = (
+        (("rolling", "rolling_5h"), "5 小时滚动"),
+        (("weekly", "week"), "每周"),
+        (("monthly", "month"), "每月"),
+    )
+    period_keys = {key for aliases, _ in periods for key in aliases}
+    data = balance.get("data")
+    usage = balance.get("usage")
+    if not isinstance(usage, dict):
+        if isinstance(data, dict) and (balance.get("success") is True or period_keys.intersection(data)):
+            usage = data
         else:
-            usage = {}
-        for aliases in (("rolling", "rolling_5h"), ("weekly", "week"), ("monthly", "month")):
-            bucket = next((usage[k] for k in aliases if isinstance(usage.get(k), dict)), None)
-            if not bucket:
-                continue
-            value = bucket.get("percent") if "percent" in bucket else bucket.get("used_percent")
-            if isinstance(value, bool) or value is None:
-                continue
-            if isinstance(value, (int, float)):
-                tokens.append(f"{float(value):.1f}")
-            elif isinstance(value, str):
-                try:
-                    tokens.append(f"{float(value.strip().rstrip('%')):.1f}")
-                except ValueError:
-                    pass
-        if not tokens:
-            wallet = root.get("total_balance")
-            if isinstance(wallet, bool):
-                wallet = None
-            if isinstance(wallet, (int, float)):
-                tokens.append(str(wallet))
-            elif isinstance(wallet, str) and re.fullmatch(r"\d+(?:\.\d+)?", wallet.strip()):
-                tokens.append(wallet.strip())
-    return tokens[:16]
+            usage = balance
+    fields = []
+    for aliases, label in periods:
+        bucket = next((usage[key] for key in aliases if isinstance(usage.get(key), dict)), {})
+        if not {"limit_reached", "used_percent", "percent", "status"}.intersection(bucket):
+            continue
+        value = bucket.get("percent")
+        if value is None:
+            value = bucket.get("used_percent")
+        try:
+            percent = float(str(value).rstrip("%").strip())
+        except ValueError:
+            return []
+        if not math.isfinite(percent) or percent < 0:
+            return []
+        status = str(bucket.get("status") or "").strip().lower()
+        if bucket.get("limit_reached") is True or status in OPENCODE_BLOCKING_STATUSES:
+            detail = f"已达上限（已用 {percent:.1f}%）"
+        elif status in OPENCODE_WARNING_STATUSES:
+            detail = f"接近上限（已用 {percent:.1f}%）"
+        else:
+            detail = f"已用 {percent:.1f}%"
+        reset = bucket.get("resetsAt") or bucket.get("reset_at")
+        fields.append(f"{label}用量：{detail}" + (f"（重置于 {reset}）" if reset else ""))
+    if fields:
+        return fields
+    wallet = balance.get("balance")
+    if not isinstance(wallet, dict):
+        wallet = balance
+    if "total_balance" not in wallet:
+        return []
+    return [account_line(wallet, "USD", rounded=True)]
 
 
 class Worker:
@@ -7093,8 +7162,10 @@ class Worker:
         # 生产部署把 CLI 安装在 AGENT_USER 家目录，只有模型启动器会补齐 PATH：必须在模型用户边界核查。
         try:
             probe = run_agent(["sh", "-c", f"command -v {shlex.quote(binary)} >/dev/null"], timeout=30,
-                              env=quota_child_env())
+                              env=quota_child_env(), cancelled=self.cancel.is_set)
         except (OSError, subprocess.SubprocessError) as exc:
+            if self.cancel.is_set():
+                raise Cancelled() from exc
             raise RuntimeError(f"无法在模型用户环境检查 {binary}：{exc}") from None
         if probe.returncode:
             raise RuntimeError(f"缺少命令：{binary}（模型用户环境未找到），请重新部署以安装")
@@ -7107,18 +7178,6 @@ class Worker:
         safe_write(wd, "sota", "interp-plan.json", data=json.dumps(plan, ensure_ascii=False))
         result_file = wd / "sota" / "interp-preflight.json"
         target_detail = PREFLIGHT_PROVIDERS[runner_type]
-        # 清除所有厂商密钥与余额来源别名；只允许本轮冻结账户的无密钥快照进入预检子进程。
-        unset_env = [
-            "DEEPSEEK_BALANCE_FILE", "OPENCODE_BALANCE_FILE", "CLAUDE_BALANCE_FILE", "CODEX_BALANCE_FILE", "AGY_BALANCE_FILE",
-            "QUOTA_DEEPSEEK_BALANCE_FILE", "QUOTA_OPENCODE_BALANCE_FILE", "QUOTA_CLAUDE_BALANCE_FILE",
-            "QUOTA_CODEX_BALANCE_FILE", "QUOTA_AGY_BALANCE_FILE", "QUOTA_ANTHROPIC_BALANCE_FILE",
-            "QUOTA_OPENAI_BALANCE_FILE", "QUOTA_GOOGLE_BALANCE_FILE", "QUOTA_GEMINI_BALANCE_FILE",
-            "OPENAI_BALANCE_FILE", "GOOGLE_BALANCE_FILE", "GEMINI_BALANCE_FILE",
-            "DEEPSEEK_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-            "QUOTA_DEEPSEEK_API_KEY", "QUOTA_OPENCODE_API_KEY", "QUOTA_ANTHROPIC_API_KEY",
-            "QUOTA_OPENAI_API_KEY", "QUOTA_CLAUDE_API_KEY", "QUOTA_CODEX_API_KEY", "QUOTA_AGY_API_KEY",
-            "OPENAI_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
-        ]
         while True:
             balance_args = []
             round_balance_file = None
@@ -7126,6 +7185,8 @@ class Worker:
             balance_payload = None
             balance_exhausted, balance_reason = False, ""
             try:
+                if self.cancel.is_set():
+                    raise Cancelled()
                 if compat:
                     balance_kind, balance_payload = self._interpretation_balance_payload(route)
                     if balance_kind:
@@ -7167,17 +7228,20 @@ class Worker:
                         extra_args += ["--extra-claude-models", model]
                 if runner_type == "opencode":
                     extra_env.append(f"OPENCODE_SPECS={runner.get('modelId') or ''}")
-                env_prefix = [part for name in unset_env for part in ("-u", name)]
-                env_prefix += [f"QUOTA_RESULT_FILE={result_file}", f"QUOTA_SEATS_FILE={wd / 'sota' / 'interp-plan.json'}",
+                assignments = [f"QUOTA_RESULT_FILE={result_file}", f"QUOTA_SEATS_FILE={wd / 'sota' / 'interp-plan.json'}",
                                *balance_args, *extra_env]
-                args = ["/usr/bin/env", *env_prefix, "bash", str(script),
-                        "--seats-config", str(wd / "sota" / "interp-seats.json"), "--providers", runner_type,
-                        *extra_args]
+                args = interpretation_agent_command(
+                    ["bash", str(script), "--seats-config", str(wd / "sota" / "interp-seats.json"),
+                     "--providers", runner_type, *extra_args], assignments)
                 try:
                     proc = run_agent(args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME),
-                                     env=quota_child_env(COUNCIL_SEATS_CONFIG=""))
+                                     env=quota_child_env(), cancelled=self.cancel.is_set)
+                    if self.cancel.is_set():
+                        raise Cancelled()
                     out, code = proc.stdout + proc.stderr, proc.returncode
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as exc:
+                    if self.cancel.is_set():
+                        raise Cancelled() from exc
                     out, code = "额度检查超时\n", 5
                 try:
                     raw_text = safe_read(wd, "sota", "interp-preflight.json")
@@ -7208,7 +7272,7 @@ class Worker:
                 # 范围、席位计划与目标机型一律核对原始判定（解析器只保留等级与明细）
                 if raw_obj.get("providers") != [runner_type]:
                     raise RuntimeError("定向额度预检的范围与指定执行器不一致，拒绝放行")
-                if "seat_level" not in raw_obj or int(raw_obj.get("seat_level") or 0) != 0:
+                if type(raw_obj.get("seat_level")) is not int or raw_obj["seat_level"] != 0:
                     raise RuntimeError("定向额度预检的席位计划未通过锁定校验，拒绝放行")
                 if runner_type == "claude":
                     if not compat:
@@ -7221,34 +7285,33 @@ class Worker:
                         raise RuntimeError("定向额度预检未覆盖冻结的 Antigravity 模型，拒绝放行")
                 elif runner_type == "opencode":
                     specs = raw_obj.get("opencode_specs") or []
-                    if runner.get("modelId") and runner.get("modelId") not in specs:
+                    if specs != [runner["modelId"]]:
                         raise RuntimeError("定向额度预检未覆盖冻结的 OpenCode 模型，拒绝放行")
                 if parsed is None or parsed.get("scope_error"):
                     raise RuntimeError(f"定向额度预检未返回有效判定（退出码 {code}）：{parsed.get('scope_error') if parsed else '判定文件缺失或格式异常'}")
                 detail = (parsed.get("details") or {}).get(target_detail) or {}
                 level = detail.get("level")
                 lines = detail.get("lines")
-                if not isinstance(level, int) or not isinstance(lines, list) or not lines:
+                if not isinstance(level, int) or not lines:
                     raise RuntimeError("定向额度预检缺少目标执行器的有效明细，拒绝放行")
+                if all("未检查" in line or "跳过检查" in line for line in lines):
+                    raise RuntimeError("定向额度预检只返回跳过检查的占位明细，拒绝放行")
                 if compat:
                     joined = " ".join(str(x) for x in lines).lower()
                     if any(bad in joined for bad in ("额度未知", "未检查", "跳过", "/usage")):
                         raise RuntimeError("兼容 Claude 定向预检未覆盖冻结路由，拒绝放行")
                     # 正向核验：明细必须来自本轮冻结账户的无密钥快照，而不是被脚本合并的其他账户。
                     if isinstance(balance_payload, dict) and balance_payload.get("status") == "ok":
-                        tokens = _balance_fingerprint(balance_kind, balance_payload)
-                        expected = balance_kind or ""
-                        other = "opencode" if expected == "deepseek" else "deepseek" if expected == "opencode" else ""
-                        if expected and expected not in joined:
-                            raise RuntimeError("兼容 Claude 定向预检的明细未覆盖冻结路由账户，拒绝放行")
-                        if expected and not tokens:
-                            raise RuntimeError("兼容 Claude 定向预检缺少冻结账户的余额指纹，拒绝放行")
-                        if tokens and not all(token.lower() in joined for token in tokens):
-                            raise RuntimeError("兼容 Claude 定向预检的明细未包含冻结账户的全部余额指纹，拒绝放行")
-                        if other and other in joined:
-                            raise RuntimeError("兼容 Claude 定向预检合并了无关账户的余额明细，拒绝放行")
-                raw_quota = raw_obj.get("quota_level")
-                effective_level = max(level, raw_quota) if isinstance(raw_quota, int) else level
+                        origin = ("DeepSeek 官方余额 API" if balance_kind == "deepseek" else "OpenCode 官方 API")
+                        sources = [line for line in lines if line.lstrip().startswith(("数据来源：", "兼容路由（"))]
+                        if sources != [f"数据来源：{origin}（实时，不消耗额度）"]:
+                            raise RuntimeError("兼容 Claude 定向预检的余额来源与冻结账户不一致，拒绝放行")
+                        fields = _balance_fingerprint(balance_kind, balance_payload)
+                        reported = [line for line in lines if line.startswith(("账户余额（", "5 小时滚动用量：",
+                                                                              "每周用量：", "每月用量："))]
+                        if not fields or fields != reported:
+                            raise RuntimeError("兼容 Claude 定向预检的周期用量或钱包余额与冻结账户不一致，拒绝放行")
+                effective_level = max(level, parsed["levels"]["quota_level"])
                 if effective_level >= 2:
                     resume = preflight_resume_at({"providers": {target_detail: {"level": effective_level, "label": "⛔ 不可用", "lines": lines}}})
                     until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
@@ -7294,6 +7357,8 @@ class Worker:
                     key_file.chmod(0o640)
                 except OSError:
                     self.proxy.revoke_token(token)
+                    if key_file:
+                        key_file.unlink(missing_ok=True)
                     raise
                 # 与 Council 兼容路由一致：经 --settings 注入回环地址、短效 apiKeyHelper 与模型运行预算，命令行不出现令牌。
                 settings = json.dumps({
@@ -7305,7 +7370,7 @@ class Worker:
                        "--setting-sources", "", "--tools", "", "--model", cli_model, *effort_args]
                 if settings:
                     cmd += ["--settings", settings]
-                proc = run_agent(cmd, timeout=timeout, cwd=str(wd), input_text=prompt,
+                proc = run_agent(interpretation_agent_command(cmd), timeout=timeout, cwd=str(wd), input_text=prompt,
                                  env=quota_child_env(), cancelled=self.cancel.is_set)
                 if proc.returncode:
                     raise_runner_failure("Claude", proc)
@@ -7323,7 +7388,7 @@ class Worker:
                    "--model", model, "-c", 'web_search="disabled"', "-"]
             if effort:
                 cmd[cmd.index("-c"):cmd.index("-c")] = ["-c", f'model_reasoning_effort="{effort}"']
-            proc = run_agent(cmd, timeout=timeout, cwd=str(wd), input_text=prompt,
+            proc = run_agent(interpretation_agent_command(cmd), timeout=timeout, cwd=str(wd), input_text=prompt,
                              env=quota_child_env(), cancelled=self.cancel.is_set)
             if proc.returncode:
                 raise_runner_failure("Codex", proc)
@@ -7331,7 +7396,7 @@ class Worker:
         if runner_type == "agy":
             cmd = ["agy", "--sandbox", "--mode", "plan", "--disable-slash-commands", "--print-timeout", f"{int(timeout)}s",
                    "--model", model, *effort_args, "--output-format", "json", "--print", short]
-            proc = run_agent(cmd, timeout=timeout, cwd=str(wd),
+            proc = run_agent(interpretation_agent_command(cmd), timeout=timeout, cwd=str(wd),
                              env=quota_child_env(), cancelled=self.cancel.is_set)
             if proc.returncode:
                 raise_runner_failure("Antigravity", proc)
@@ -7339,7 +7404,8 @@ class Worker:
         if runner_type == "opencode":
             major = 1
             try:
-                ver = run_agent(["opencode", "--version"], timeout=30, env=quota_child_env())
+                ver = run_agent(interpretation_agent_command(["opencode", "--version"]),
+                                timeout=30, env=quota_child_env(), cancelled=self.cancel.is_set)
                 m = re.search(r"(\d+)", ver.stdout or "")
                 major = int(m.group(1)) if m else 1
             except (OSError, subprocess.SubprocessError):
@@ -7354,7 +7420,7 @@ class Worker:
             mode_flag = ["--standalone"] if major >= 2 else []
             cmd = ["opencode", "run", *mode_flag, "--format", "json", *model_flag,
                    "--file", str(wd / "input" / "source.md"), "--file", str(wd / "input" / "format-spec.md"), short]
-            proc = run_agent(cmd, timeout=timeout, cwd=str(wd),
+            proc = run_agent(interpretation_agent_command(cmd), timeout=timeout, cwd=str(wd),
                              env=quota_child_env(), cancelled=self.cancel.is_set)
             if proc.returncode:
                 raise_runner_failure("OpenCode", proc)

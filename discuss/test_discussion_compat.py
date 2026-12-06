@@ -719,8 +719,7 @@ class LiveDiscussionGroup(unittest.TestCase):
     def tearDownClass(cls):
         cls.box.close()
 
-    def test_interpretation_runner_plans_pass_locked_verify(self):
-        defaults = json.loads(worker.MODEL_DEFAULTS.read_text(encoding="utf-8"))
+    def test_interpretation_preflight_runs_locked_script_for_each_runner(self):
         bindings = [
             {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high", "routeId": "native",
              "routeRevision": "1", "originVendor": "anthropic", "modelFamily": "claude",
@@ -737,16 +736,90 @@ class LiveDiscussionGroup(unittest.TestCase):
              "originAssurance": "approved-route"},
         ]
         for binding in bindings:
-            seats_doc, plan = worker.build_interpretation_seats_config(binding, defaults)
-            cfg = self.box.base / "interp-seats.json"
-            plan_file = self.box.base / "interp-plan.json"
-            cfg.write_text(json.dumps(seats_doc), encoding="utf-8")
-            plan_file.write_text(json.dumps(plan), encoding="utf-8")
-            result = subprocess.run(
-                [sys.executable, str(self.box.root / "scripts/lib/council-plugin.py"), "verify", str(cfg), str(plan_file)],
-                capture_output=True, text=True, timeout=60,
-            )
-            self.assertEqual(result.returncode, 0, f"{binding['runnerType']}: {result.stderr}")
+            runner = binding["runnerType"]
+            with self.subTest(runner=runner), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                bin_dir = wd / "bin"
+                bin_dir.mkdir()
+                cli = bin_dir / runner
+                script = FAKE_CLI if runner != "opencode" else (
+                    '#!/usr/bin/env python3\n'
+                    'import json, sys\n'
+                    'assert "--model" in sys.argv and "opencode-go/glm-5.3" in sys.argv\n'
+                    'print(json.dumps({"type":"text","part":{"text":"MODEL_OK"}}))\n')
+                cli.write_text(script, encoding="utf-8")
+                cli.chmod(0o755)
+                w = worker.Worker()
+                search_path = os.pathsep.join([str(bin_dir), str(Path(sys.executable).parent), "/usr/bin", "/bin"])
+                if shutil.which("jq"):
+                    (bin_dir / "jq").symlink_to(shutil.which("jq"))
+                env = {**self.box.env, "PATH": search_path, "HOME": str(wd), "CLAUDE_CONFIG_DIR": str(wd)}
+                with patch.dict(os.environ, env, clear=True), \
+                     patch.object(worker, "HOME", self.box.root), patch.object(worker, "AGENT_USER", ""):
+                    w.run_interpretation_preflight(wd, binding)
+                raw = json.loads((wd / "sota" / "interp-preflight.json").read_text(encoding="utf-8"))
+                self.assertEqual(raw["providers"], [runner])
+                self.assertEqual(raw["seat_level"], 0)
+                self.assertLess(raw["quota_level"], 2)
+
+    def test_locked_interpretation_preflight_rejects_plan_drift(self):
+        binding = {"runnerType": "codex", "modelId": "gpt-6.1-sol", "originVendor": "openai",
+                   "modelFamily": "gpt", "canonicalOriginKey": "openai:gpt"}
+        build = worker.build_interpretation_seats_config
+
+        def mutate_plan(*args, **kwargs):
+            config, plan = build(*args, **kwargs)
+            return config, [dict(plan[0], model="incorrect-model"), *plan[1:]]
+
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp, \
+             patch.dict(os.environ, self.box.env, clear=True), patch.object(worker, "HOME", self.box.root), \
+             patch.object(worker, "AGENT_USER", ""), patch.object(worker, "build_interpretation_seats_config", side_effect=mutate_plan):
+            w = worker.Worker()
+            with self.assertRaisesRegex(RuntimeError, "席位计划未通过锁定校验"):
+                w.run_interpretation_preflight(Path(tmp), binding)
+
+    def test_interpretation_compat_uses_only_frozen_account(self):
+        runner = {"runnerType": "claude", "modelId": "deepseek-v4-pro", "routeRevision": "1",
+                  "originVendor": "deepseek", "modelFamily": "deepseek", "originAssurance": "approved-route",
+                  "canonicalOriginKey": "deepseek:deepseek"}
+        cases = [
+            ("opencode", {"usage": {"rolling": {"percent": "10%", "status": "normal", "reset_at": 1796572800},
+                                     "weekly": {"percent": 20}}}, False),
+            ("opencode", {"balance": {"currency": "USD", "total_balance": "1.234"}}, False),
+            ("opencode", {"usage": {"rolling": {"percent": 100, "status": "limit_reached"}}}, True),
+            ("opencode", {"usage": {}, "data": {"rolling": {"percent": 10}}}, True),
+            ("deepseek", {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "10.00"}]}, False),
+            ("deepseek", {"is_available": False, "balance_infos": [{"currency": "CNY", "total_balance": "0.00"}]}, True),
+        ]
+        for kind, raw_balance, blocked in cases:
+            with self.subTest(kind=kind, balance=raw_balance), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                route_id = f"route-{kind}-compat"
+                route = {"id": route_id, "version": "1", "credentialRef": "fixture",
+                         "modelFamily": "deepseek", "originVendor": "deepseek",
+                         "endpoint": f"https://{kind}.example.org",
+                         "models": {"deepseek-v4-pro": {"upstreamModel": "deepseek-v4-pro",
+                                                       "modelFamily": "deepseek", "originVendor": "deepseek"}}}
+                binding = {**runner, "routeId": route_id,
+                           "route": {"id": route_id, "version": "1", "endpoint": route["endpoint"]}}
+                other = "DEEPSEEK" if kind == "opencode" else "OPENCODE"
+                other_file = wd / "unrelated.json"
+                unrelated = ({"is_available": blocked, "balance_infos": [{"total_balance": "10.00" if blocked else "0"}]}
+                             if kind == "opencode" else {"usage": {"rolling": {"percent": 10 if blocked else 100}}})
+                other_file.write_text(json.dumps({"status": "ok", "balance": unrelated}), encoding="utf-8")
+                env = {**self.box.env, f"{other}_BALANCE_FILE": str(other_file)}
+                w = worker.Worker()
+                with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                     patch.object(worker, "AGENT_USER", ""), patch.object(worker, "load_route_secret", return_value="fixture"), \
+                     patch.object(worker, "load_registered_routes", return_value=[route]), \
+                     patch.object(worker, f"fetch_{kind}_balance", return_value=(raw_balance, None)), \
+                     patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled):
+                    if blocked:
+                        with self.assertRaises(worker.Cancelled):
+                            w.run_interpretation_preflight(wd, binding)
+                    else:
+                        w.run_interpretation_preflight(wd, binding)
+                self.assertEqual(w.preflight["providers"]["Claude"]["level"] == 2, blocked)
 
     def test_verifier_delivery_sample_extracts_objections(self):
         """提示词要求交付的无序列表格式必须能被锁定解析器逐条定位，不触发兜底。"""

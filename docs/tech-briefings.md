@@ -131,7 +131,7 @@ v12 数据迁移增加客户端认证方式、密钥摘要及令牌 scope。既�
 
 每条可识别条目的原文链接之后提供“点此发起翻译解读”入口，复用 `/topics/new`、`POST /topics`、邮箱验证码/链接、重发冷却、访问码查询与同邮箱待处理上限。原文 URL 由服务端按已上架简报条目权威解析，不接受自由输入；规范化后的公开 HTTPS URL 与简报条目键用于去重。已有待审、排队、执行中、已完成待审草稿或已发布解读报告时拦截重复提交：公开已发布报告跳转 `/r/:slug`，私密报告只返回通用提示，不泄露标题与链接。翻译解读作为 `kind = 'interpretation'` 与既有议题共队列串行执行，原始成稿仅留在后台审核，前台任务详情不渲染 `result_md`。
 
-## 6. 协议依据
+## 7. 协议依据
 
 - [MCP 2026-07-28 Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)：发现、资源指示、客户端认证与令牌使用。
 - [OAuth 2.1 §4.1.2.1](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-13#section-4.1.2.1)：合法回调的授权错误返回；[RFC 6749 §6](https://www.rfc-editor.org/rfc/rfc6749.html#section-6)：刷新 scope 的子集和省略语义。
