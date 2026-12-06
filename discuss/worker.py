@@ -5733,6 +5733,35 @@ class CouncilDispatch:
         return json.dumps(verdict, ensure_ascii=False).encode("utf-8")
 
 
+def _balance_fingerprint(kind, payload):
+    """从本轮无密钥余额快照中提取可正向核对明细来源的数值指纹。"""
+    balance = payload.get("balance") if isinstance(payload, dict) else None
+    if not isinstance(balance, dict):
+        return []
+    tokens = []
+    if kind == "deepseek":
+        for info in (balance.get("balance_infos") or [])[:20]:
+            if not isinstance(info, dict):
+                continue
+            for key in ("total_balance", "topped_up_balance", "granted_balance"):
+                value = info.get(key)
+                if isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?", value.strip()):
+                    tokens.append(value.strip())
+    else:
+        def walk(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key in ("used_percent", "percent") and isinstance(item, (int, float)) and not isinstance(item, bool):
+                        tokens.append(str(item))
+                    else:
+                        walk(item)
+            elif isinstance(value, list):
+                for item in value:
+                    walk(item)
+        walk(balance)
+    return tokens[:8]
+
+
 class Worker:
     def __init__(self):
         self.state = "starting"
@@ -6743,34 +6772,6 @@ class Worker:
             return kind, payload
         return kind, {"status": "ok", "balance": sanitize_balance_snapshot(data)}
 
-
-def _balance_fingerprint(kind, payload):
-    """从本轮无密钥余额快照中提取可正向核对明细来源的数值指纹。"""
-    balance = payload.get("balance") if isinstance(payload, dict) else None
-    if not isinstance(balance, dict):
-        return []
-    tokens = []
-    if kind == "deepseek":
-        for info in (balance.get("balance_infos") or [])[:20]:
-            if not isinstance(info, dict):
-                continue
-            for key in ("total_balance", "topped_up_balance", "granted_balance"):
-                value = info.get(key)
-                if isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?", value.strip()):
-                    tokens.append(value.strip())
-    else:
-        def walk(value):
-            if isinstance(value, dict):
-                for key, item in value.items():
-                    if key in ("used_percent", "percent") and isinstance(item, (int, float)) and not isinstance(item, bool):
-                        tokens.append(str(item))
-                    else:
-                        walk(item)
-            elif isinstance(value, list):
-                for item in value:
-                    walk(item)
-        walk(balance)
-    return tokens[:8]
 
     def _balance_exhausted(self, kind, payload):
         if not isinstance(payload, dict) or payload.get("status") != "ok":

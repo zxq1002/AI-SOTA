@@ -42,7 +42,7 @@ class InterpretationSourceTest(unittest.TestCase):
     def test_validate_extracted_source_accepts_real_article(self):
         # 实质正文按去重后段落计：每段内容必须不同，不能用重复段落堆长度。
         body = "\n".join(
-            f"第{i}段技术分析讨论模型推理、上下文窗口、缓存命中与工具调用的具体取舍，并给出可复核的观测数据。"
+            (f"第{i}段技术分析讨论模型推理、上下文窗口、缓存命中与工具调用的具体取舍，并给出可复核的观测数据。") * 2
             for i in range(8)
         )
         ok, reason = worker.validate_extracted_source(body)
@@ -66,7 +66,7 @@ class InterpretationSourceTest(unittest.TestCase):
         paragraphs = [
             f"Paragraph {i} explains a distinct technical observation with enough unique wording about distributed systems, "
             f"storage engines, consistency trade-offs and benchmark methodology for verification."
-            for i in range(12)
+            for i in range(24)
         ]
         body = "\n".join(paragraphs + ["Subscribe to continue reading"])
         self.assertGreater(len(body.replace(" ", "")), 3000)

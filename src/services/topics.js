@@ -893,7 +893,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
       const gate = getMaintenanceGate();
       if (gate.mode === 'maintenance') return null;
       const newInterpreter = Number(interpretationProtocol) >= 1;
-      const protocolError = () => new UserError('执行器模型配置协议版本不兼容，请升级执行器后重试', 409);
+      const protocolError = () => new UserError('执行器模型配置协议版本不兼容（需要 protocol 2），请升级执行器后重试', 409);
       const revalidationError = () => new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
       // 未领取到任何就绪任务时，按各自原因返回 409；执行器未就绪（councilReady=false）保持空任务轮询。
       const blockedCouncilError = () => {
