@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.5"
+VERSION = "1.14.6"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2172,19 +2172,20 @@ class _ArticleParser(html.parser.HTMLParser):
         self.article_parts = []
         self.title = ""
         self.adjacent_text = ""
-        self.dialog_parts = []
+        self.access_ui_parts = []
         self._in_title = False
         self._in_article = 0
         self._article_chars = 0
         self._after_article = False
-        self._in_dialog = 0
         self._invisible = 0
 
     def _append_access_text(self, text):
-        # 可见对话框在 DOM 中可能位于正文之前，浏览器仍会把它显示为正文上方的浮层。
-        if self._in_dialog and not self._invisible:
-            self.dialog_parts.append(text)
-        elif self._after_article and not self.skip and len(self.adjacent_text) < 250:
+        # 正文过滤器排除页面控件。可见的控件文本仍可提供访问限制证据，包括位于正文前的浮层。
+        if self._invisible:
+            return
+        if self.skip:
+            self.access_ui_parts.append(text)
+        elif self._after_article and len(self.adjacent_text) < 250:
             self.adjacent_text += re.sub(r"[ \t\r\u00a0]+", " ", text)[:250 - len(self.adjacent_text)]
 
     def handle_starttag(self, tag, attrs):
@@ -2205,12 +2206,11 @@ class _ArticleParser(html.parser.HTMLParser):
             if tag == "br":
                 self._separate_text()
             return
-        self.stack.append((tag, skipped, self._article_chars if is_article else None, dialog, invisible))
+        self.stack.append((tag, skipped, self._article_chars if is_article else None, invisible))
         self.skip += int(skipped)
-        self._in_dialog += int(dialog)
         self._invisible += int(invisible)
         self._in_article += int(is_article)
-        if dialog or tag in ("p", "div", "section", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"):
+        if skipped or tag in ("p", "div", "section", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"):
             self._separate_text()
 
     def handle_endtag(self, tag):
@@ -2222,15 +2222,14 @@ class _ArticleParser(html.parser.HTMLParser):
         if idx is None:
             return
         while len(self.stack) - 1 >= idx:
-            node, skipped, article_start, dialog, invisible = self.stack.pop()
+            node, skipped, article_start, invisible = self.stack.pop()
             if article_start is not None:
                 self._in_article -= 1
                 if (node == "article" or not self._in_article) and self._article_chars - article_start >= 400:
                     self._after_article = True
-            if dialog or node in ("p", "div", "section", "li", "tr"):
+            if skipped or node in ("p", "div", "section", "li", "tr"):
                 self._separate_text()
             self.skip -= int(skipped)
-            self._in_dialog -= int(dialog)
             self._invisible -= int(invisible)
 
     def _separate_text(self):
@@ -2238,7 +2237,7 @@ class _ArticleParser(html.parser.HTMLParser):
             self.text_parts.append("\n")
             if self._in_article:
                 self.article_parts.append("\n")
-        if self._in_dialog or not self.adjacent_text.endswith("\n"):
+        if self.skip or not self.adjacent_text.endswith("\n"):
             self._append_access_text("\n")
 
     def handle_data(self, data):
@@ -2277,7 +2276,7 @@ def extract_article_content(html_text):
     if len(body) > INTERP_TEXT_LIMIT:
         body = body[:INTERP_TEXT_LIMIT] + "\n\n[正文已截断]"
     # 某些站点把继续阅读的提示放在 article 外，不能依赖正文尾部检查发现。
-    access_text = " ".join(_clean_text_lines(parser.adjacent_text + "\n" + "".join(parser.dialog_parts)))
+    access_text = " ".join(_clean_text_lines(parser.adjacent_text + "\n" + "".join(parser.access_ui_parts)))
     return {"body": body, "visible_text": visible, "access_text": access_text, "title": parser.title.strip()[:300]}
 
 
@@ -2350,7 +2349,8 @@ def validate_extracted_source(body_text, *, title="", visible_text="", access_te
     # 尾部明确提示“订阅/登录后继续”时，无论正文多长都判该通道失败（长付费墙预览也属于截断稿）。
     tail = body[-400:].lower()
     access_prompt = str(access_text or "").lower()
-    tail_wall = next((p for p in _LOGINWALL if p in tail or p in access_prompt), None)
+    standalone = {line.lower().rstrip(" .!…") for line in _clean_text_lines(visible)}
+    tail_wall = next((p for p in _LOGINWALL if p in tail or p in access_prompt or p in standalone), None)
     if tail_wall:
         return False, f"页面显示登录墙或付费墙截断（{tail_wall}）"
     return True, ""

@@ -297,6 +297,9 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             "<article><p>推荐阅读</p></article>",
             article.removesuffix("</article>") + "<dialog open>Subscribe to continue reading</dialog></article>",
             "<dialog open>Subscribe to continue reading</dialog>" + article,
+            article + "<form><p>Subscribe to continue reading</p></form>",
+            article + "<aside><button>Subscribe to continue reading</button></aside>",
+            article + "<div><p>Subscribe to continue reading</p></div>" + article,
         )
         for index, page in enumerate(pages):
             with self.subTest(page=index):
@@ -310,9 +313,17 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                 self.assertNotIn("Subscribe to continue reading", result["body"])
                 self.assertFalse(result["ok"])
 
-    def test_fallback_preview_with_visible_dialog_fails_before_runner(self):
+    def test_fallback_preview_with_visible_access_controls_fails_before_runner(self):
         preview = "<div>" + "".join(f"<p>{line}</p>" for line in long_article_preview())
-        html = (preview + "</div><dialog open>Subscribe to continue reading</dialog>").encode()
+        controls = ("<dialog open>Subscribe to continue reading</dialog>",
+                    "<form><button>Subscribe to continue reading</button></form>",
+                    '<div role="alert">Subscribe to continue reading</div><div>推荐文章</div>')
+        for control in controls:
+            with self.subTest(control=control):
+                self._assert_preview_rejected(preview + "</div>" + control)
+
+    def _assert_preview_rejected(self, page):
+        html = page.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
         connection, received = self.start_server(response)
@@ -344,7 +355,8 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         article = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview()) + "</article>"
         for dialog in ("<dialog>Subscribe to continue reading</dialog>",
                        '<div role="dialog" hidden>Subscribe to continue reading</div>',
-                       '<div role="dialog" aria-hidden="true">Subscribe to continue reading</div>'):
+                       '<div role="dialog" aria-hidden="true">Subscribe to continue reading</div>',
+                       '<form hidden><button>Subscribe to continue reading</button></form>'):
             with self.subTest(dialog=dialog):
                 extracted = worker.extract_article_content(article + dialog)
                 ok, reason = worker.validate_extracted_source(extracted["body"], visible_text=extracted["visible_text"],
