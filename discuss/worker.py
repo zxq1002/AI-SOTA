@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.13"
+VERSION = "1.14.14"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2356,10 +2356,14 @@ def detect_source_language(text):
 
 _ANTIBOT = ("just a moment", "enable javascript and cookies", "access denied", "403 forbidden",
             "cloudflare", "captcha", "checking your browser")
-_CONTINUE_READING_PROMPTS = ("sign in to continue", "log in to read", "subscribe to continue reading",
-                             "create an account to continue")
-_LOGINWALL = (*_CONTINUE_READING_PROMPTS, "member-only story", "for subscribers only", "free article limit")
-_ACCESS_ACTION_RE = re.compile(r"\b(?:subscrib\w*|log[ _-]*in|sign[ _-]*in|register|unlock|continue)\b|订阅|登录", re.I)
+_CONTINUE_READING_PROMPTS = (
+    "sign in to continue", "log in to read", "subscribe to continue reading", "create an account to continue",
+    "登录后继续阅读", "订阅后继续阅读", "注册后继续阅读", "付费后继续阅读", "开通会员后继续阅读",
+    "登录后阅读全文", "订阅后阅读全文", "请登录后阅读", "请订阅后阅读", "订阅以继续阅读",
+)
+_LOGINWALL = (*_CONTINUE_READING_PROMPTS, "member-only story", "for subscribers only", "free article limit",
+              "仅订阅用户可读", "仅会员可阅读全文", "免费阅读次数已用完")
+_ACCESS_ACTION_RE = re.compile(r"\b(?:subscrib\w*|log[ _-]*in|sign[ _-]*in|register|unlock|continue)\b|订阅|登录|注册|付费|开通会员|继续阅读", re.I)
 
 
 _TEMPLATE_MARKERS = ("subscribe to our newsletter", "sign up for our newsletter", "advertisement",
@@ -2421,7 +2425,7 @@ def validate_extracted_source(body_text, *, title="", visible_text="", access_te
         low = line.lower()
         if len(line) >= 60 and not (low.startswith("#") or _OPENING_METADATA_RE.match(low.lstrip("*_"))):
             break
-        opening.add(low.rstrip(" .!…"))
+        opening.add(low.rstrip(" .!…。！"))
     tail = body[-400:].lower()
     access_prompt = str(access_text or "").lower()
     wall = next((p for p in _LOGINWALL if p in opening or p in tail or p in access_prompt), None)

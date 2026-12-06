@@ -348,7 +348,19 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                         ending = control + "</article>" if inside else "</article>" + control
                         self._assert_preview_rejected(f"<{container}>" + article + ending + recommendations + end_container)
 
-    def _assert_preview_rejected(self, page):
+    def test_chinese_previews_with_access_prompts_fail_before_runner(self):
+        paragraphs = long_article_preview()[:5]
+        article = "<article>" + "".join(f"<p>{line}</p>" for line in paragraphs)
+        cases = (
+            ("登录后继续阅读", "<p>登录后继续阅读。</p></article>"),
+            ("订阅后继续阅读", '</article><aside><p>订阅后继续阅读</p><a href="/subscribe">立即订阅</a></aside>'),
+        )
+        for message, ending in cases:
+            with self.subTest(message=message):
+                exa_preview = "\n".join([*paragraphs, f"{message}。"])
+                self._assert_preview_rejected(article + ending, exa_rows=[{"text": exa_preview}])
+
+    def _assert_preview_rejected(self, page, *, exa_rows=()):
         html = page.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
@@ -367,7 +379,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                  mock.patch.dict(os.environ, {"EXA_API_KEY": "fixture"}), \
                  mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
                  mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
-                 mock.patch.object(worker, "exa_request", return_value=[]) as exa, \
+                 mock.patch.object(worker, "exa_request", return_value=exa_rows) as exa, \
                  mock.patch.object(worker, "api_retry") as fail:
                 w.run_topic(topic, generation=1, lease_token="lease")
             self.assertTrue(received.is_set())
@@ -375,7 +387,10 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             w.run_single_runner.assert_not_called()
             fail.assert_called_once()
             self.assertEqual(fail.call_args.args[1], "/internal/worker/topics/1/fail")
-            self.assertIn("付费墙", fail.call_args.args[2]["message"])
+            reason = fail.call_args.args[2]["message"]
+            self.assertIn("付费墙", reason)
+            if exa_rows:
+                self.assertEqual(reason.count("页面显示登录墙或付费墙截断"), 2)
 
     def test_public_article_with_newsletter_footer_is_accepted_directly(self):
         article = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview()) + "</article>"
