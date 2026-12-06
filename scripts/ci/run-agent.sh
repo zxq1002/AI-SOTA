@@ -11,6 +11,7 @@
 #
 # 可覆盖的模型环境变量（默认使用各 CLI 自身订阅默认模型）：
 #   TRI_AGENT_CODEX_MODEL
+#   TRI_AGENT_CODEX_EFFORT（未设置时沿用 Codex CLI 的配置和默认行为）
 #   TRI_AGENT_AGY_MODEL
 #   TRI_AGENT_AGY_EFFORT
 #   TRI_AGENT_OPENCODE_MODEL（必须是 opencode-go/ 前缀的 Go 订阅模型）
@@ -87,6 +88,9 @@ run_codex() {
   [ "$ROLE" = "builder" ] && sandbox="workspace-write"
   local cmd=("$BIN" exec --sandbox "$sandbox" --skip-git-repo-check --color never -C "$WORKDIR")
   if [ -n "${TRI_AGENT_CODEX_MODEL:-}" ]; then cmd+=(-m "$TRI_AGENT_CODEX_MODEL"); fi
+  if [ -n "${TRI_AGENT_CODEX_EFFORT:-}" ]; then
+    cmd+=(-c "model_reasoning_effort=\"${TRI_AGENT_CODEX_EFFORT}\"")
+  fi
   cmd+=(-o "$OUT" -)
   ( cd "$WORKDIR" && "${cmd[@]}" < "$PROMPT" > "$LOG" 2>&1 )
 }

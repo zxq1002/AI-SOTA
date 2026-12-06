@@ -9,6 +9,7 @@ runner_home=/home/$account
 settings=/etc/ai-sota-runner
 models_file="$settings/models.env"
 default_opencode_model=opencode-go/deepseek-v4.1-flash
+codex_effort_pattern='^[a-z][a-z0-9_-]{0,31}$'
 opencode_model_pattern='^opencode-go/[A-Za-z0-9][A-Za-z0-9_.-]*([#][A-Za-z0-9][A-Za-z0-9_.-]*)?$'
 libexec=/usr/local/libexec/ai-sota-runner
 control=/usr/local/sbin/ai-sota-runner
@@ -39,14 +40,15 @@ usage() {
 
 模型选项（default 恢复安装默认值）
   --codex-model MODEL|default
+  --codex-effort LEVEL|default
   --antigravity-model MODEL|default
   --opencode-model opencode-go/MODEL[#VARIANT]|default
 
 install 安装工具、服务并注册 Runner。首次注册默认从终端读取短效令牌。
 start 在冷安装和三家短调用均通过后，启动 Runner 并设为开机启动。
 stop 停止 Runner 并撤销开机启动，请在无任务时执行。
-models 无参数时显示当前模型；--list 查询三家可用模型目录（不修改配置）；
-       --interactive/-i 交互选择并保存模型；带模型选项时只修改指定模型。
+models 无参数时显示当前模型和 Codex 思考等级；--list 查询可用模型目录与 Codex 档位；
+       --interactive/-i 交互选择并保存；带选项时只修改指定配置。
        修改或交互保存前须先停止 Runner。
 资源默认按本机配置生成，--swap-gib 0 禁用 Runner Swap，保留系统现有 Swap。
 HELP
@@ -229,21 +231,28 @@ idle_service() {
 validate_models() {
   local id_pattern='^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
   [[ -z "$codex_model" || ( "$codex_model" != default && "$codex_model" != auto && "$codex_model" =~ $id_pattern ) ]] || die "Codex 模型 ID 无效"
+  [[ -z "$codex_effort" || ( "$codex_effort" != default && "$codex_effort" =~ $codex_effort_pattern ) ]] || die "Codex 思考等级无效，请使用模型支持的档位或 default"
   [[ -z "$antigravity_model" || ( "$antigravity_model" != default && "$antigravity_model" != auto && "$antigravity_model" =~ $id_pattern ) ]] || die "Antigravity 模型 ID 无效"
   [[ ${#opencode_model} -le 128 && "$opencode_model" =~ $opencode_model_pattern ]] ||
     die "OpenCode 仅支持 opencode-go/MODEL 及可选的 #VARIANT，总长度不能超过 128 字符"
 }
 
 read_models() {
-  local codex_line agy_line opencode_line extra
+  local codex_line agy_line opencode_line effort_line extra
   [[ -f "$models_file" ]] || die "缺少模型配置，请用原仓库重新运行 install"
   {
     IFS= read -r codex_line && [[ "$codex_line" = TRI_AGENT_CODEX_MODEL=* ]] &&
       IFS= read -r agy_line && [[ "$agy_line" = TRI_AGENT_AGY_MODEL=* ]] &&
       IFS= read -r opencode_line && [[ "$opencode_line" = TRI_AGENT_OPENCODE_MODEL=* ]] &&
+      { if IFS= read -r effort_line; then
+          [[ "$effort_line" = TRI_AGENT_CODEX_EFFORT=* ]]
+        else
+          [[ -z "$effort_line" ]]
+        fi; } &&
       ! IFS= read -r extra && [[ -z "$extra" ]]
   } < "$models_file" || die "模型配置格式错误：$models_file"
   codex_model="${codex_line#*=}"
+  codex_effort="${effort_line#*=}"
   antigravity_model="${agy_line#*=}"
   opencode_model="${opencode_line#*=}"
   validate_models
@@ -254,12 +263,13 @@ apply_model_options() {
   while (($#)); do
     option="$1"
     shift
-    [[ -n "${1:-}" ]] || die "$option 缺少模型 ID，请用 default 恢复默认值"
+    [[ -n "${1:-}" ]] || die "$option 缺少值，请用 default 恢复默认值"
     value="$1"
     shift
     [[ "$value" != default ]] || value=
     case "$option" in
       --codex-model) codex_model="$value" ;;
+      --codex-effort) codex_effort="$value" ;;
       --antigravity-model) antigravity_model="$value" ;;
       --opencode-model) opencode_model="${value:-$default_opencode_model}" ;;
       *) die "未知模型选项 $option" ;;
@@ -271,12 +281,17 @@ apply_model_options() {
 write_models() {
   local temp
   temp="$(mktemp "$settings/.models.XXXXXX")"
-  if ! printf 'TRI_AGENT_CODEX_MODEL=%s\nTRI_AGENT_AGY_MODEL=%s\nTRI_AGENT_OPENCODE_MODEL=%s\n' \
-    "$codex_model" "$antigravity_model" "$opencode_model" > "$temp" ||
+  if ! printf 'TRI_AGENT_CODEX_MODEL=%s\nTRI_AGENT_AGY_MODEL=%s\nTRI_AGENT_OPENCODE_MODEL=%s\nTRI_AGENT_CODEX_EFFORT=%s\n' \
+    "$codex_model" "$antigravity_model" "$opencode_model" "$codex_effort" > "$temp" ||
     ! mv -f -- "$temp" "$models_file"; then
     rm -f -- "$temp"
     die "无法保存模型配置"
   fi
+}
+
+print_model_settings() {
+  printf 'Codex: %s（思考等级：%s）\nAntigravity: %s\nOpenCode: %s\n' \
+    "${codex_model:-CLI 默认}" "${codex_effort:-CLI 默认}" "${antigravity_model:-CLI 默认}" "$opencode_model"
 }
 
 fetch_model_catalog() {
@@ -308,6 +323,7 @@ current = {
     'opencode': sys.argv[3],
 }
 default_opencode = sys.argv[4]
+codex_effort = sys.argv[5] or 'CLI 默认'
 titles = {
     'codex': 'Codex',
     'antigravity': 'Antigravity',
@@ -331,6 +347,8 @@ for key in ('codex', 'antigravity', 'opencode'):
     info = providers[key]
     cur = current[key]
     cur_label = cur or 'CLI 默认'
+    if key == 'codex':
+        cur_label += f'，思考等级：{codex_effort}'
     if key == 'opencode' and cur == default_opencode:
         cur_label = f'{cur}（安装默认）'
     print(f'=== {titles[key]}（当前配置：{cur_label}）===')
@@ -343,12 +361,18 @@ for key in ('codex', 'antigravity', 'opencode'):
         mid = item.get('id', '')
         name = item.get('name', '') or mid
         mark = current_mark(mid, cur, exact_ids, key == 'opencode')
+        if key == 'codex':
+            if item['is_default']:
+                mark += ' [目录默认模型]'
+            default = item['default_effort'] or '未提供'
+            efforts = '/'.join(item['supported_efforts']) or '未提供'
+            mark += f' [默认档位：{default}；支持：{efforts}]'
         if name != mid:
             print(f'  {idx}. {mid}  ({name}){mark}')
         else:
             print(f'  {idx}. {mid}{mark}')
 PY
-  python3 -c "$py_script" "$codex_model" "$antigravity_model" "$opencode_model" "$default_opencode_model" <<<"$catalog_json"
+  python3 -c "$py_script" "$codex_model" "$antigravity_model" "$opencode_model" "$default_opencode_model" "$codex_effort" <<<"$catalog_json"
 }
 
 cleanup_interactive_files() {
@@ -378,6 +402,8 @@ result_file = sys.argv[6]
 providers = data.get('providers', {})
 generic_re = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
 opencode_re = re.compile(sys.argv[7])
+codex_effort = sys.argv[8]
+codex_effort_re = re.compile(sys.argv[9])
 titles = {
     'codex': 'Codex',
     'antigravity': 'Antigravity',
@@ -461,15 +487,32 @@ try:
                     break
             print('无效选择，请重新输入。')
 
+    codex_models = providers.get('codex', {}).get('models', [])
+    codex_choice = next((item for item in codex_models
+                        if item['id'] == selected['codex'] or (not selected['codex'] and item['is_default'])), {})
+    default = codex_choice.get('default_effort') or '未提供'
+    efforts = '/'.join(codex_choice.get('supported_efforts', [])) or '未提供'
+    print(f'\nCodex 目录默认档位：{default}，支持：{efforts}')
+    while True:
+        effort = input(f'Codex 思考等级（当前：{codex_effort or "CLI 默认"}，回车保留，输入 default 恢复默认）：').strip()
+        if not effort:
+            break
+        if codex_effort_re.fullmatch(effort):
+            codex_effort = '' if effort == 'default' else effort
+            break
+        print('输入无效：请输入模型支持的档位或 default。')
+
     print('\n即将保存以下模型配置：')
     for key in ('codex', 'antigravity', 'opencode'):
         print(f'  {titles[key]}: {fmt_val(key, selected[key])}')
+    print(f'  Codex 思考等级：{codex_effort or "CLI 默认"}')
     confirm = input('确认保存？[y/N]：').strip().lower()
     if confirm not in ('y', 'yes'):
         print('已取消，未修改配置。')
         sys.exit(10)
     with open(result_file, 'w', encoding='utf-8') as fh:
         fh.write(f"codex={selected['codex']}\n")
+        fh.write(f"codex_effort={codex_effort}\n")
         fh.write(f"antigravity={selected['antigravity']}\n")
         fh.write(f"opencode={selected['opencode']}\n")
 except (EOFError, KeyboardInterrupt):
@@ -478,7 +521,7 @@ except (EOFError, KeyboardInterrupt):
 PY
   rc=0
   python3 -c "$py_script" "$interactive_catalog_file" "$codex_model" "$antigravity_model" "$opencode_model" \
-    "$default_opencode_model" "$interactive_result_file" "$opencode_model_pattern" || rc=$?
+    "$default_opencode_model" "$interactive_result_file" "$opencode_model_pattern" "$codex_effort" "$codex_effort_pattern" || rc=$?
   if (( rc != 0 )); then
     (( rc == 10 )) && return 10
     die "交互式模型配置失败"
@@ -486,6 +529,7 @@ PY
   while IFS= read -r line; do
     case "$line" in
       codex=*) codex_model="${line#codex=}" ;;
+      codex_effort=*) codex_effort="${line#codex_effort=}" ;;
       antigravity=*) antigravity_model="${line#antigravity=}" ;;
       opencode=*) opencode_model="${line#opencode=}" ;;
     esac
@@ -623,7 +667,7 @@ UNIT
 
 install_runner() {
   local repo= name= cpu= memory_high= memory_max= swap_gib= token_stdin=false
-  local codex_model= antigravity_model= opencode_model="$default_opencode_model"
+  local codex_model= codex_effort= antigravity_model= opencode_model="$default_opencode_model"
   local model_options=()
   local option ram_mib cpus arch token config_url source_dir icu value previous_keyring=
   while (($#)); do
@@ -631,7 +675,7 @@ install_runner() {
     shift
     case "$option" in
       --token-stdin) token_stdin=true ;;
-      --repo|--name|--cpu-percent|--memory-high-mib|--memory-max-mib|--swap-gib|--codex-model|--antigravity-model|--opencode-model)
+      --repo|--name|--cpu-percent|--memory-high-mib|--memory-max-mib|--swap-gib|--codex-model|--codex-effort|--antigravity-model|--opencode-model)
         (($#)) || die "$option 缺少值"
         case "$option" in
           --repo) repo="$1" ;;
@@ -640,7 +684,7 @@ install_runner() {
           --memory-high-mib) memory_high="$1" ;;
           --memory-max-mib) memory_max="$1" ;;
           --swap-gib) swap_gib="$1" ;;
-          --codex-model|--antigravity-model|--opencode-model) model_options+=("$option" "$1") ;;
+          --codex-model|--codex-effort|--antigravity-model|--opencode-model) model_options+=("$option" "$1") ;;
         esac
         shift ;;
       *) die "未知选项 $option" ;;
@@ -828,8 +872,8 @@ case "$command_name" in
         interactive_models "$catalog_json" || interactive_rc=$?
         if (( interactive_rc == 0 )); then
           write_models
-          printf '已保存模型配置：\nCodex: %s\nAntigravity: %s\nOpenCode: %s\n' \
-            "${codex_model:-CLI 默认}" "${antigravity_model:-CLI 默认}" "$opencode_model"
+          printf '已保存模型配置：\n'
+          print_model_settings
         fi ;;
       *)
         if (($#)); then
@@ -840,8 +884,7 @@ case "$command_name" in
         else
           read_models
         fi
-        printf 'Codex: %s\nAntigravity: %s\nOpenCode: %s\n' \
-          "${codex_model:-CLI 默认}" "${antigravity_model:-CLI 默认}" "$opencode_model" ;;
+        print_model_settings ;;
     esac ;;
   verify|start)
     [[ $# == 0 ]] || die "$command_name 不接受参数"
