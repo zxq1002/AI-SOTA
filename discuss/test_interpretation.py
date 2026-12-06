@@ -296,6 +296,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             article + '<div role="dialog"><button>Subscribe to continue reading</button></div>'
             "<article><p>推荐阅读</p></article>",
             article.removesuffix("</article>") + "<dialog open>Subscribe to continue reading</dialog></article>",
+            "<dialog open>Subscribe to continue reading</dialog>" + article,
         )
         for index, page in enumerate(pages):
             with self.subTest(page=index):
@@ -309,6 +310,36 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                 self.assertNotIn("Subscribe to continue reading", result["body"])
                 self.assertFalse(result["ok"])
 
+    def test_fallback_preview_with_visible_dialog_fails_before_runner(self):
+        preview = "<div>" + "".join(f"<p>{line}</p>" for line in long_article_preview())
+        html = (preview + "</div><dialog open>Subscribe to continue reading</dialog>").encode()
+        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                    + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
+        connection, received = self.start_server(response)
+        with tempfile.TemporaryDirectory() as tmp:
+            w = worker.Worker()
+            w.proxy = mock.Mock()
+            w.generation, w.lease_token = 1, "lease"
+            w.report = mock.Mock()
+            w.run_interpretation_preflight = mock.Mock()
+            w.run_single_runner = mock.Mock()
+            topic = {"id": 1, "publicId": "preview", "title": "解读", "body": "", "kind": "interpretation",
+                     "interpretation": {"sourceUrl": "https://example.com/article",
+                                        "runner": {"runnerType": "claude", "modelId": "model"}}}
+            with mock.patch.object(worker, "HOME", Path(tmp)), \
+                 mock.patch.dict(os.environ, {"EXA_API_KEY": "fixture"}), \
+                 mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
+                 mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
+                 mock.patch.object(worker, "exa_request", return_value=[]) as exa, \
+                 mock.patch.object(worker, "api_retry") as fail:
+                w.run_topic(topic, generation=1, lease_token="lease")
+            self.assertTrue(received.is_set())
+            exa.assert_called_once()
+            w.run_single_runner.assert_not_called()
+            fail.assert_called_once()
+            self.assertEqual(fail.call_args.args[1], "/internal/worker/topics/1/fail")
+            self.assertIn("付费墙", fail.call_args.args[2]["message"])
+
     def test_hidden_dialog_does_not_block_full_article(self):
         article = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview()) + "</article>"
         for dialog in ("<dialog>Subscribe to continue reading</dialog>",
@@ -317,7 +348,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             with self.subTest(dialog=dialog):
                 extracted = worker.extract_article_content(article + dialog)
                 ok, reason = worker.validate_extracted_source(extracted["body"], visible_text=extracted["visible_text"],
-                                                               adjacent_text=extracted["adjacent_text"])
+                                                               access_text=extracted["access_text"])
                 self.assertTrue(ok, reason)
 
     def test_cancelled_direct_fetch_does_not_start_exa(self):
@@ -812,7 +843,7 @@ class InterpretationPreflightTest(unittest.TestCase):
         preview = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview())
         direct = worker.extract_article_content(preview + "</article><dialog open>Subscribe to continue reading</dialog>")
         ok, reason = worker.validate_extracted_source(direct["body"], visible_text=direct["visible_text"],
-                                                      adjacent_text=direct["adjacent_text"])
+                                                      access_text=direct["access_text"])
         self.assertFalse(ok)
         w = worker.Worker()
         w.proxy = mock.MagicMock()
