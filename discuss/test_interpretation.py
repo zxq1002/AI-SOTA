@@ -375,9 +375,10 @@ class DirectFetchWatchdogTest(unittest.TestCase):
 
     def test_access_prompt_after_title_and_byline_blocks_both_channels(self):
         title = "A detailed technical assessment of browser identity and session recovery in production systems"
-        byline = "By Example Staff, with contributions from the browser security and site reliability teams"
-        text = [title, byline, "2026-12-06", "Subscribe to continue reading", *long_article_preview()[:5]]
-        html = (f"<title>{title} | Example</title><article><h1>{title}</h1>"
+        byline = "Author: Example Staff, with contributions from the browser security and site reliability teams"
+        date = "December 6, 2026 at 08:15 CST (updated to include the final evaluation results)"
+        text = [title, byline, date, "Subscribe to continue reading", *long_article_preview()[:5]]
+        html = (f"<title>{title} - Example</title><article><h1>{title}</h1>"
                 + "".join(f"<p>{line}</p>" for line in text[1:]) + "</article>").encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
@@ -394,14 +395,15 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         paragraphs = long_article_preview()[:5]
         self.assertLess(sum(map(len, paragraphs)), 1500)
         example = "Sign in to continue"
-        html = ("<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:2])
-                + f"<pre>{example}</pre>" + "".join(f"<p>{line}</p>" for line in paragraphs[2:])
-                + "</article>").encode()
-        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
-                    + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
-        connection, _ = self.start_server(response)
-        direct = self.fetch(connection)
-        self.assertTrue(direct["ok"], direct["reason"])
+        for sample in (f"<pre>{example}</pre>", "<aside><p>Subscribe to continue reading</p></aside>"):
+            with self.subTest(sample=sample):
+                html = ("<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:2])
+                        + sample + "".join(f"<p>{line}</p>" for line in paragraphs[2:]) + "</article>").encode()
+                response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                            + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
+                connection, _ = self.start_server(response)
+                direct = self.fetch(connection)
+                self.assertTrue(direct["ok"], direct["reason"])
         exa_text = "\n".join([*paragraphs[:2], example, *paragraphs[2:]])
         with mock.patch.object(worker, "exa_request", return_value=[{"text": exa_text}]):
             exa = worker._exa_fetch("https://example.com/article", "fixture")

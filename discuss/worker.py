@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.9"
+VERSION = "1.14.10"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2208,8 +2208,9 @@ class _ArticleParser(html.parser.HTMLParser):
         access_ui = dialog or (
             self._visible_chars >= 400 and not (chrome or self._in_chrome)
             and (not (aside or self._in_aside) or len(self.adjacent_text) < 250)
-            and (aside or tag in ("form", "button") or role in ("form", "button", "alert")
-                 or (self._after_article and len(self.adjacent_text) < 250 and (tag == "a" or role == "link"))))
+            and (tag in ("form", "button") or role in ("form", "button", "alert")
+                 or ((self._in_aside or (self._after_article and len(self.adjacent_text) < 250))
+                     and (tag == "a" or role == "link"))))
         invisible = ("hidden" in attrs or attrs.get("aria-hidden") == "true" or "inert" in attrs
                      or (tag == "dialog" and "open" not in attrs)
                      or tag in ("script", "style", "template", "noscript", "svg", "iframe")
@@ -2332,13 +2333,21 @@ _TEMPLATE_MARKERS = ("subscribe to our newsletter", "sign up for our newsletter"
                      "share this article", "all rights reserved", "privacy policy", "terms of service",
                      "cookie policy", "follow us on", "download our app")
 _LINK_ONLY_RE = re.compile(r"^(?:\[[^\]]*\]\([^)]*\)|\S+://\S+|<https?://[^>]+>)$")
+_ENGLISH_MONTH = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+_OPENING_METADATA_RE = re.compile(
+    r"^(?:by\s+|(?:authors?|byline|date|作者|日期|撰文|发布日期|更新日期)\s*[:：]|"
+    r"(?:written by|posted by|published(?: on)?|updated(?: on)?)\s*[:： ]|"
+    r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:\b|日)|"
+    rf"{_ENGLISH_MONTH}\s+\d{{1,2}},?\s+\d{{4}}\b|"
+    rf"\d{{1,2}}\s+{_ENGLISH_MONTH}\s+\d{{4}}\b)", re.I)
 
 
 def _substantive_paragraphs(text, title=""):
     """剔除重复标题、纯链接行与常见模板/页脚，返回实质正文段落列表。"""
     lines = _clean_text_lines(text)
     title_key = re.sub(r"\s+", " ", str(title or "")).strip().lower()
-    title_heading = re.split(r"\s+[|–—]\s+", title_key, maxsplit=1)[0]
+    separators = list(re.finditer(r"\s+[|–—-]\s+", title_key))
+    title_heading = title_key[:separators[-1].start()] if separators else title_key
     out, seen = [], set()
     for line in lines:
         low = line.lower()
@@ -2377,7 +2386,7 @@ def validate_extracted_source(body_text, *, title="", visible_text="", access_te
     opening = set()
     for line in substantive:
         low = line.lower()
-        if len(line) >= 60 and not low.startswith(("#", "by ", "written by ", "published ", "updated ")):
+        if len(line) >= 60 and not (low.startswith("#") or _OPENING_METADATA_RE.match(low.lstrip("*_"))):
             break
         opening.add(low.rstrip(" .!…"))
     tail = body[-400:].lower()
