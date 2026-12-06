@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.10"
+VERSION = "1.14.11"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2173,7 +2173,8 @@ class _ArticleParser(html.parser.HTMLParser):
         self.title = ""
         self.adjacent_text = ""
         self.access_ui_parts = []
-        self.aside_ui_parts = []
+        self.aside_groups = []
+        self._aside_group = None
         self._in_title = False
         self._in_article = 0
         self._article_chars = 0
@@ -2188,9 +2189,12 @@ class _ArticleParser(html.parser.HTMLParser):
         # 只收集可见浮层、正文后的访问控件及紧邻正文的普通文本。
         if self._invisible:
             return
-        if self._in_access_ui:
-            parts = self.aside_ui_parts if self._in_aside else self.access_ui_parts
-            parts.append(text)
+        if self._aside_group is not None:
+            self._aside_group["text"].append(text)
+            if self._in_access_ui:
+                self._aside_group["controls"].append(text)
+        elif self._in_access_ui:
+            self.access_ui_parts.append(text)
         elif self._after_article and not self.skip and len(self.adjacent_text) < 250:
             self.adjacent_text += re.sub(r"[ \t\r\u00a0]+", " ", text)[:250 - len(self.adjacent_text)]
 
@@ -2229,6 +2233,14 @@ class _ArticleParser(html.parser.HTMLParser):
         self._in_aside += int(aside)
         self._in_access_ui += int(access_ui)
         self._in_article += int(is_article)
+        if aside and self._in_aside == 1 and self._visible_chars >= 400 and not (self._in_chrome or self._invisible):
+            self._aside_group = {"offset": self._visible_chars, "text": [], "controls": [],
+                                 "adjacent": self._after_article and len(self.adjacent_text) < 250}
+            self.aside_groups.append(self._aside_group)
+        if self._aside_group is not None and access_ui and not self._invisible:
+            target = attrs.get("href") or attrs.get("action")
+            if target:
+                self._aside_group["controls"].append(f" {target} ")
         if skipped or tag in ("p", "div", "section", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"):
             self._separate_text()
 
@@ -2253,6 +2265,8 @@ class _ArticleParser(html.parser.HTMLParser):
             self._in_chrome -= int(chrome)
             self._in_aside -= int(aside)
             self._in_access_ui -= int(access_ui)
+            if aside and not self._in_aside:
+                self._aside_group = None
 
     def _separate_text(self):
         if not self.skip:
@@ -2303,11 +2317,18 @@ def extract_article_content(html_text):
         body = body[:INTERP_TEXT_LIMIT] + "\n\n[正文已截断]"
     # 某些站点把继续阅读的提示放在 article 外，不能依赖正文尾部检查发现。
     access_text = " ".join(_clean_text_lines(parser.adjacent_text + "\n" + "".join(parser.access_ui_parts)))
-    # 侧栏仅采用明确要求登录或订阅后继续阅读的交互提示，忽略会员推荐徽标。
-    aside_controls = " ".join(_clean_text_lines("".join(parser.aside_ui_parts))).lower()
-    aside_wall = next((phrase for phrase in _CONTINUE_READING_PROMPTS if phrase in aside_controls), "")
-    if aside_wall:
-        access_text += "\n" + aside_wall
+    # 只有正文边界附近的侧栏才参与判定，且同一容器必须同时提供继续阅读提示和访问操作。
+    for group in parser.aside_groups:
+        if not group["adjacent"] and parser._visible_chars - group["offset"] > 250:
+            continue
+        controls = "".join(group["controls"])
+        if not _ACCESS_ACTION_RE.search(controls):
+            continue
+        prompt = " ".join(_clean_text_lines("".join(group["text"]))).lower()
+        aside_wall = next((phrase for phrase in _CONTINUE_READING_PROMPTS if phrase in prompt), "")
+        if aside_wall:
+            access_text += "\n" + aside_wall
+            break
     return {"body": body, "visible_text": visible, "access_text": access_text, "title": parser.title.strip()[:300]}
 
 
@@ -2327,6 +2348,7 @@ _ANTIBOT = ("just a moment", "enable javascript and cookies", "access denied", "
 _CONTINUE_READING_PROMPTS = ("sign in to continue", "log in to read", "subscribe to continue reading",
                              "create an account to continue")
 _LOGINWALL = (*_CONTINUE_READING_PROMPTS, "member-only story", "for subscribers only", "free article limit")
+_ACCESS_ACTION_RE = re.compile(r"\b(?:subscrib\w*|log[ _-]*in|sign[ _-]*in|register|unlock|continue)\b|订阅|登录", re.I)
 
 
 _TEMPLATE_MARKERS = ("subscribe to our newsletter", "sign up for our newsletter", "advertisement",
@@ -2346,12 +2368,12 @@ def _substantive_paragraphs(text, title=""):
     """剔除重复标题、纯链接行与常见模板/页脚，返回实质正文段落列表。"""
     lines = _clean_text_lines(text)
     title_key = re.sub(r"\s+", " ", str(title or "")).strip().lower()
-    separators = list(re.finditer(r"\s+[|–—-]\s+", title_key))
-    title_heading = title_key[:separators[-1].start()] if separators else title_key
+    title_headings = {title_key}
+    title_headings.update(title_key[:sep.start()] for sep in re.finditer(r"\s+[|–—-]\s+", title_key))
     out, seen = [], set()
     for line in lines:
         low = line.lower()
-        if low in (title_key, title_heading):
+        if low in title_headings:
             continue
         if _LINK_ONLY_RE.match(line):
             continue

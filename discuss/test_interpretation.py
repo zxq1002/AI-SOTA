@@ -328,6 +328,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                     "<form><button>Subscribe to continue reading</button></form>",
                     "<aside><button>Subscribe to continue reading</button></aside>",
                     '<aside><a href="/subscribe">Subscribe to continue reading</a></aside>',
+                    '<aside><p>Subscribe to continue reading</p><a href="/subscribe">Subscribe now</a></aside>',
                     '<div role="alert">Subscribe to continue reading</div><div>推荐文章</div>')
         for control in controls:
             with self.subTest(control=control):
@@ -378,7 +379,8 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         byline = "Author: Example Staff, with contributions from the browser security and site reliability teams"
         date = "December 6, 2026 at 08:15 CST (updated to include the final evaluation results)"
         text = [title, byline, date, "Subscribe to continue reading", *long_article_preview()[:5]]
-        html = (f"<title>{title} - Example</title><article><h1>{title}</h1>"
+        page_title = f"{title} | 技术栏目 | 站点"
+        html = (f"<title>{page_title}</title><article><h1>{title}</h1>"
                 + "".join(f"<p>{line}</p>" for line in text[1:]) + "</article>").encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
@@ -386,7 +388,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         direct = self.fetch(connection)
         self.assertFalse(direct["ok"])
         self.assertIn("付费墙", direct["reason"])
-        with mock.patch.object(worker, "exa_request", return_value=[{"text": "\n".join(text), "title": title}]):
+        with mock.patch.object(worker, "exa_request", return_value=[{"text": "\n".join(text), "title": page_title}]):
             exa = worker._exa_fetch("https://example.com/article", "fixture")
         self.assertFalse(exa["ok"])
         self.assertIn("付费墙", exa["reason"])
@@ -395,7 +397,8 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         paragraphs = long_article_preview()[:5]
         self.assertLess(sum(map(len, paragraphs)), 1500)
         example = "Sign in to continue"
-        for sample in (f"<pre>{example}</pre>", "<aside><p>Subscribe to continue reading</p></aside>"):
+        for sample in (f"<pre>{example}</pre>", "<aside><p>Subscribe to continue reading</p></aside>",
+                       '<aside><p>Subscribe to continue reading</p><a href="/subscribe">Subscribe now</a></aside>'):
             with self.subTest(sample=sample):
                 html = ("<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:2])
                         + sample + "".join(f"<p>{line}</p>" for line in paragraphs[2:]) + "</article>").encode()
