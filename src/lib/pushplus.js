@@ -173,19 +173,22 @@ const RETRYABLE = new Set(['timeout', 'network', 'http_retryable', 'server_busy'
 
 export function pendingApprovalPush({ topic, adminUrl }) {
   const body = String(topic.body || '').replace(/\s+/g, ' ').trim();
+  const interpretation = topic.kind === 'interpretation';
   return {
-    title: `待审批议题：${topic.title}`,
-    content: `有新议题等待管理员审批\n标题：${topic.title}\n摘要：${body.length > 120 ? `${body.slice(0, 120)}…` : body}${adminUrl ? `\n审批：${adminUrl}` : ''}`,
+    title: `${interpretation ? '待审批翻译解读' : '待审批议题'}：${topic.title}`,
+    content: `有${interpretation ? '新翻译解读' : '新议题'}等待管理员审批\n标题：${topic.title}\n摘要：${body.length > 120 ? `${body.slice(0, 120)}…` : body}${adminUrl ? `\n审批：${adminUrl}` : ''}`,
   };
 }
 
 // 完成与中断只提示后台处理，不把尚未审核的终稿、审议要求或错误详情发往通知渠道。
 export function topicResultNotice({ topic, adminUrl }) {
   const review = topic.kind === 'report_review';
+  const interpretation = topic.kind === 'interpretation';
   const failed = topic.status === 'failed';
-  const result = `${review ? '报告再次审议' : '议题讨论'}${failed ? '中断' : '完成'}`;
+  const result = `${review ? '报告再次审议' : interpretation ? '翻译解读' : '议题讨论'}${failed ? '中断' : '完成'}`;
   const action = failed ? '请在后台查看原因并处理。'
-    : review ? '请审核终稿并更新原报告，原报告尚未更新。' : '请审核终稿并上架报告，报告尚未发布。';
+    : review ? '请审核终稿并更新原报告，原报告尚未更新。'
+      : interpretation ? '请审核翻译解读成稿并上架报告，报告尚未发布。' : '请审核终稿并上架报告，报告尚未发布。';
   return {
     title: `${result}：${topic.title}`,
     content: `${result}\n标题：${topic.title}\n${action}${adminUrl ? `\n处理：${adminUrl}` : ''}`,

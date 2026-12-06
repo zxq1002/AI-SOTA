@@ -2,6 +2,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { extractReportSourceUrl } from './lib/source-url.js';
 
 // 迁移按顺序追加，已执行的版本号记录在 meta.schema_version
 export const MIGRATIONS = [
@@ -449,14 +450,68 @@ export const MIGRATIONS = [
   CREATE TABLE report_mcp_draft_outcomes (draft_id TEXT PRIMARY KEY,state TEXT NOT NULL CHECK(state IN ('published','unpublished','discarded')),report_id INTEGER,slug TEXT,at TEXT NOT NULL,client TEXT);
   CREATE INDEX idx_report_mcp_draft_outcomes_report ON report_mcp_draft_outcomes(report_id);
   `,
+  // v28：科技资讯翻译解读任务（复用 topics 队列，单 Runner 快照冻结，原文 URL 规范化去重）。
+  // 全部为可空列与局部索引，零表重建，不影响存量 topics/reports 行。
+  `
+  ALTER TABLE topics ADD COLUMN source_url_norm TEXT;
+  ALTER TABLE topics ADD COLUMN source_item_key TEXT;
+  ALTER TABLE topics ADD COLUMN runner_type TEXT;
+  ALTER TABLE topics ADD COLUMN runner_snapshot TEXT;
+
+  CREATE INDEX idx_topics_source_url_norm ON topics(source_url_norm, id);
+  CREATE INDEX idx_topics_source_item_key ON topics(source_item_key, id);
+  CREATE UNIQUE INDEX idx_topics_active_interpretation_url ON topics(source_url_norm)
+    WHERE kind = 'interpretation' AND source_url_norm IS NOT NULL
+      AND status IN ('pending', 'queued', 'discussing');
+  CREATE UNIQUE INDEX idx_topics_active_interpretation_item ON topics(source_item_key)
+    WHERE kind = 'interpretation' AND source_item_key IS NOT NULL
+      AND status IN ('pending', 'queued', 'discussing');
+
+  ALTER TABLE reports ADD COLUMN source_url_norm TEXT;
+  CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
+    WHERE source_url_norm IS NOT NULL;
+  `,
 ];
+
+const SOURCE_BACKFILL_META = 'interpretation_source_backfill';
+
+/**
+ * v28 迁移后一次性回填存量解读报告的原文来源键（幂等、可中断）。
+ * 只扫描 category = 'interpretation' 且 source_url_norm 为空、存在当前版本的报告；
+ * 取 reports.current_version_id 指向的当前版本正文，绝不读取 staged 暂存版本。
+ * 仅当文首可唯一识别一个公开 HTTPS URL 时写入，多候选或无法识别保持 NULL 并记录数量。
+ * 整轮扫描成功后才写入完成标记；异常时保留标记缺失，下次启动继续。
+ */
+export function backfillInterpretationSourceNorm(db) {
+  if (db.getMeta(SOURCE_BACKFILL_META) === 'done') return { done: true, updated: 0, skipped: 0 };
+  let updated = 0, skipped = 0;
+  try {
+    const rows = db.all(`SELECT r.id, r.current_version_id FROM reports r
+      WHERE r.category = 'interpretation' AND r.source_url_norm IS NULL AND r.current_version_id IS NOT NULL`);
+    for (const row of rows) {
+      const version = db.get('SELECT content FROM versions WHERE id = :id', { id: row.current_version_id });
+      if (!version) { skipped++; continue; }
+      const url = extractReportSourceUrl(version.content);
+      if (!url) { skipped++; continue; }
+      const res = db.run('UPDATE reports SET source_url_norm = :url WHERE id = :id AND source_url_norm IS NULL', { url, id: row.id });
+      updated += Number(res.changes) || 0;
+    }
+    db.setMeta(SOURCE_BACKFILL_META, 'done');
+    return { done: true, updated, skipped };
+  } catch (error) {
+    return { done: false, updated, skipped, error: error.message };
+  }
+}
 
 export function openDb(path) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
   migrate(db);
-  return wrap(db);
+  const wrapped = wrap(db);
+  // v28 存量解读报告来源回填：幂等、只扫描可唯一识别原文出处的当前版本
+  try { backfillInterpretationSourceNorm(wrapped); } catch { /* 回填失败不阻断启动，下次继续 */ }
+  return wrapped;
 }
 
 function migrate(db) {

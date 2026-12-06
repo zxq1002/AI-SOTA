@@ -1,5 +1,20 @@
-// 迁移测试用：撤销 v27（报告 MCP 待审草稿终态表）。
+// 迁移测试用：撤销 v28（科技资讯翻译解读来源列与局部索引）。
+export function undoV28(db) {
+  db.exec(`DROP INDEX IF EXISTS idx_reports_source_url_norm;
+    DROP INDEX IF EXISTS idx_topics_active_interpretation_item;
+    DROP INDEX IF EXISTS idx_topics_active_interpretation_url;
+    DROP INDEX IF EXISTS idx_topics_source_item_key;
+    DROP INDEX IF EXISTS idx_topics_source_url_norm;
+    ALTER TABLE topics DROP COLUMN runner_snapshot;
+    ALTER TABLE topics DROP COLUMN runner_type;
+    ALTER TABLE topics DROP COLUMN source_item_key;
+    ALTER TABLE topics DROP COLUMN source_url_norm;
+    ALTER TABLE reports DROP COLUMN source_url_norm;`);
+}
+
+// 迁移测试用：撤销 v27（报告 MCP 待审草稿终态表）及之后的迁移。
 export function undoV27(db) {
+  undoV28(db);
   db.exec('DROP TABLE report_mcp_draft_outcomes;');
 }
 

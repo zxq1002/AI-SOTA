@@ -7,6 +7,24 @@ export const sign = () => `\n\n——\n${config.siteTitle}\n此邮件由系统�
 const quoteTitle = (t) => `《${t.title}》`;
 
 export function verifyMail({ topic, verifyUrl, verifyCode, detailUrl, accessCode }) {
+  if (topic.kind === 'interpretation') return {
+    subject: `【${config.brandName}】请校验邮箱以提交翻译解读：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你在 ${config.siteTitle} 提交了科技资讯翻译解读${quoteTitle(topic)}。请任选一种方式完成邮箱校验（30 分钟内有效）：
+
+1. 打开验证链接：
+${verifyUrl}
+
+2. 在提交页面输入验证码：${verifyCode}
+
+校验后翻译解读进入管理员审批。之后可凭以下信息随时查看审批与执行进度：
+
+访问链接：${detailUrl}
+访问码：${accessCode}
+
+如果不是你本人提交，请忽略本邮件，未校验的申请会在 24 小时后自动删除。${sign()}`,
+  };
   return {
     subject: `【${config.brandName}】请校验邮箱以提交议题：${topic.title}`.slice(0, 160),
     text: `你好，
@@ -28,6 +46,15 @@ ${verifyUrl}
 }
 
 export function approvedMail({ topic, detailUrl, position }) {
+  if (topic.kind === 'interpretation') return {
+    subject: `【${config.brandName}】翻译解读已通过审批：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的翻译解读${quoteTitle(topic)}已通过管理员审批，进入待执行队列${position ? `（当前排第 ${position} 位）` : ''}。系统会抓取原文并由指定执行器完成翻译与解读，开始执行、中断与恢复、完成时会再发邮件通知你。
+
+查看进度：${detailUrl}
+访问码见提交时的验证邮件；遗忘时可在该页面申请发送新访问码。${sign()}`,
+  };
   return {
     subject: `【${config.brandName}】议题已通过审批：${topic.title}`.slice(0, 160),
     text: `你好，
@@ -62,6 +89,14 @@ ${next}${detailUrl ? `
 
 // detailUrl 为空的兜底文案属防御性保留：当前路由在未配置有效 PUBLIC_URL 时不会发送这四类通知
 export function startedMail({ topic, detailUrl }) {
+  if (topic.kind === 'interpretation') return {
+    subject: `【${config.brandName}】翻译解读开始执行：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的翻译解读${quoteTitle(topic)}已开始执行。系统会抓取原文并由指定执行器完成翻译与解读，额度不足时会暂停，额度恢复后自动继续。
+
+${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定链接查看进度。'}${sign()}`,
+  };
   return {
     subject: `【${config.brandName}】议题开始讨论：${topic.title}`.slice(0, 160),
     text: `你好，
@@ -74,6 +109,14 @@ ${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定
 
 /** 讨论中断：通用文案，不携带面向管理员的内部中断详情（原因在议题详情页查看） */
 export function interruptedMail({ topic, detailUrl }) {
+  if (topic.kind === 'interpretation') return {
+    subject: `【${config.brandName}】翻译解读中断：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的翻译解读${quoteTitle(topic)}暂时中断。管理员处理后重新排队，已完成的阶段不会重做；恢复执行时会再发邮件通知你。
+
+${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定链接查看进度。'}${sign()}`,
+  };
   return {
     subject: `【${config.brandName}】议题讨论中断：${topic.title}`.slice(0, 160),
     text: `你好，
@@ -86,6 +129,14 @@ ${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定
 
 /** 重新排队后恢复讨论（断点续做）：与中断通知配对，区别于首次开始的措辞 */
 export function resumedMail({ topic, detailUrl }) {
+  if (topic.kind === 'interpretation') return {
+    subject: `【${config.brandName}】翻译解读已恢复执行：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的翻译解读${quoteTitle(topic)}已恢复执行，已完成的阶段不会重做，无需重新提交。
+
+${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定链接查看进度。'}${sign()}`,
+  };
   return {
     subject: `【${config.brandName}】议题已恢复讨论：${topic.title}`.slice(0, 160),
     text: `你好，
@@ -97,6 +148,14 @@ ${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定
 }
 
 export function completedMail({ topic, detailUrl }) {
+  if (topic.kind === 'interpretation') return {
+    subject: `【${config.brandName}】翻译解读完成：${topic.title}`.slice(0, 160),
+    text: `你好，
+
+你提交的翻译解读${quoteTitle(topic)}已完成，等待管理员审核上架；上架后会再通知你。
+
+${detailUrl ? `查看进度：${detailUrl}` : '请使用提交时保存的固定链接查看进度。'}${sign()}`,
+  };
   return {
     subject: `【${config.brandName}】议题讨论完成：${topic.title}`.slice(0, 160),
     text: `你好，

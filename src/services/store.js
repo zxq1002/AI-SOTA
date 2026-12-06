@@ -13,6 +13,7 @@ import { setCategories, categories, getCategory, normCategory, fallbackCategory,
 import { isIconKey, DEFAULT_ICON } from '../views/cat-icons.js';
 import { newShortCode, isShortCode } from '../lib/short-code.js';
 import { readVersionState, sameVersionState, reviewInputValid, headOf } from '../lib/version-state.js';
+import { extractReportSourceUrl } from '../lib/source-url.js';
 
 export class UserError extends Error {
   constructor(message, status = 400) {
@@ -962,6 +963,11 @@ export function createStore(db, { localConfig = {} } = {}) {
         hidden: JSON.stringify(r.hiddenSections), rev: RENDER_REV, content, sha: sha256(content), masked, id: v.id,
       });
       db.run('UPDATE reports SET current_version_id = :vid, updated_at = :t WHERE id = :id', { vid: v.id, t, id: report.id });
+      // 暂存版本上线切换当前版本的同一事务内，按实际生效正文首次补写来源键（仅解读报告，且不覆盖已有非空值）
+      const promotedSourceNorm = updated.category === 'interpretation' ? extractReportSourceUrl(content) : '';
+      if (promotedSourceNorm) {
+        db.run('UPDATE reports SET source_url_norm = COALESCE(source_url_norm, :src) WHERE id = :id', { src: promotedSourceNorm, id: report.id });
+      }
       const published = !!publish && updated.status !== 'published';
       if (published) db.run("UPDATE reports SET status = 'published', published_at = COALESCE(published_at, :t) WHERE id = :id", { t, id: report.id });
       audit(actor, 'version.promote', updated.slug, { seq: seq === v.seq ? `r${seq}` : `r${v.seq} → r${seq}`, publish: published, masked: masked || undefined });
@@ -1131,6 +1137,10 @@ export function createStore(db, { localConfig = {} } = {}) {
       topicId: overrides.topicId ? Number(overrides.topicId) : undefined,
       reportReview: overrides.reportReview ? true : undefined,
       topicPublicId: overrides.topicPublicId || undefined,
+      topicKind: overrides.topicKind ? String(overrides.topicKind).slice(0, 40) : undefined,
+      interpretationSourceUrlNorm: overrides.interpretationSourceUrlNorm
+        ? String(overrides.interpretationSourceUrlNorm).slice(0, 2048) : undefined,
+      formatCheck: overrides.formatCheck && typeof overrides.formatCheck === 'object' ? overrides.formatCheck : undefined,
       // 命令行 --no-notify：转入审核时作为审核页“通知订阅者”勾选框的默认值
       notify: overrides.notify === false ? false : undefined,
       // 审核页“提交方式”默认选暂存；stageOf 为修改来源的暂存版本，提交时核对它仍是最新版本
@@ -1212,15 +1222,28 @@ export function createStore(db, { localConfig = {} } = {}) {
       const meta = { ...savedMeta, ...(input.meta || {}) };
       // 关联身份只取创建待审稿时保存的值，不能按可重用的整数编号猜测来源。
       const topic = savedMeta.topicId ? db.get('SELECT * FROM topics WHERE id = :id', { id: Number(savedMeta.topicId) }) : null;
+      const expectedKind = savedMeta.topicKind || (savedMeta.reportReview ? 'report_review' : 'discussion');
       if (savedMeta.topicId) {
         if (!savedMeta.topicPublicId) throw new UserError('待审终稿缺少议题身份信息，请回原议题详情重新生成待审稿', 409);
-        if (!topic || topic.public_id !== savedMeta.topicPublicId || topic.kind !== (savedMeta.reportReview ? 'report_review' : 'discussion')) {
+        if (!topic || topic.public_id !== savedMeta.topicPublicId || topic.kind !== expectedKind) {
           throw new UserError(savedMeta.reportReview ? '原审议已删除，不能提交该终稿' : '原议题已删除或身份已变更，不能提交该终稿', 409);
         }
         if (topic.status !== 'completed') throw new UserError('议题尚未完成，不能提交该终稿', 409);
       }
       meta.topicId = savedMeta.topicId;
       meta.topicPublicId = savedMeta.topicPublicId;
+      // 科技资讯翻译解读草稿只能作为新报告提交；目标在创建草稿时即确定，审核页不提供改选入口。
+      const interpretationTopic = savedMeta.topicKind === 'interpretation' && savedMeta.topicId ? topic : null;
+      if (interpretationTopic) {
+        if (input.meta?.target !== undefined && input.meta.target !== null && input.meta.target !== ''
+          && input.meta.target !== 'new') {
+          throw new UserError('科技资讯翻译解读草稿只能作为新报告提交，不能归入或覆盖已有报告', 409);
+        }
+        if (row.target_report_id) throw new UserError('科技资讯翻译解读草稿只能作为新报告提交，不能归入或覆盖已有报告', 409);
+        if (topic.report_id) throw new UserError('该翻译解读任务已提交过报告，不能重复提交', 409);
+        if (input.stage) throw new UserError('科技资讯翻译解读草稿只能作为新报告提交，不能进入暂存', 409);
+        meta.target = 'new';
+      }
       // 再审议终稿只能写回原报告，且不得覆盖审议期间产生的新版本（含暂存版本）。
       const review = savedMeta.reportReview ? topic : null;
       if (savedMeta.reportReview && !review) throw new UserError('待审终稿缺少审议身份信息，不能提交该终稿', 409);
@@ -1265,6 +1288,15 @@ export function createStore(db, { localConfig = {} } = {}) {
       }
       const { content, masked } = applyDecisions(row.raw, result.hits, decisions);
       const contentSha = sha256(content);
+      // 来源键：站内翻译解读使用任务冻结值（权威）；MCP 仅在版本正式生效时从实际正文提取。
+      // 暂存版本不写来源键，避免暂存后丢弃占用去重键。
+      const isInterpretationReport = savedMeta.topicKind === 'interpretation'
+        || normCategory(meta.category) === 'interpretation';
+      const frozenSourceNorm = savedMeta.topicKind === 'interpretation'
+        ? String(savedMeta.interpretationSourceUrlNorm || '').slice(0, 2048) : '';
+      // 只有解读报告维护来源键；Council/普通报告不写入，避免误占前台去重键
+      const effectiveSourceNorm = isInterpretationReport
+        ? (frozenSourceNorm || (!stage ? extractReportSourceUrl(content) : '')) : '';
 
       let targetId = row.target_report_id;
       if (meta.target === 'new') targetId = null;
@@ -1278,14 +1310,19 @@ export function createStore(db, { localConfig = {} } = {}) {
       if (!report) {
         const slug = uniqueSlug(meta.slug || meta.sourceKey || meta.title);
         const rid = Number(db.run(`INSERT INTO reports(slug, short_code, source_key, title, summary, category, tags, status, visibility,
-            password_hash, created_at, updated_at) VALUES(:slug, :code, :key, :title, :summary, :category, :tags, 'draft', :vis, :pw, :t, :t)`, {
+            password_hash, source_url_norm, created_at, updated_at) VALUES(:slug, :code, :key, :title, :summary, :category, :tags, 'draft', :vis, :pw, :src, :t, :t)`, {
           slug, code: uniqueShortCode(), key: meta.sourceKey || slug, title: String(meta.title || '未命名报告').slice(0, 200), summary: String(meta.summary || '').slice(0, 400),
           category: normCategory(meta.category) || fallbackCategory(), tags: normTags(meta.tags),
-          vis: meta.visibility === 'private' ? 'private' : 'public', pw: input.password ? hashPassword(checkReportPassword(input.password)) : null, t,
+          vis: meta.visibility === 'private' ? 'private' : 'public', pw: input.password ? hashPassword(checkReportPassword(input.password)) : null,
+          src: effectiveSourceNorm || null, t,
         }).lastInsertRowid);
         report = getReport(rid);
         created = true;
       } else if (!stage) {
+        // 版本立即生效：仅在来源键空缺时按本次实际正文补写，绝不覆盖已有非空值
+        if (effectiveSourceNorm) {
+          db.run('UPDATE reports SET source_url_norm = COALESCE(source_url_norm, :src) WHERE id = :id', { src: effectiveSourceNorm, id: report.id });
+        }
         db.run(`UPDATE reports SET title = :title, summary = :summary, category = :category, tags = :tags, updated_at = :t WHERE id = :id`, {
           title: String(meta.title || report.title).slice(0, 200), summary: String(meta.summary ?? report.summary).slice(0, 400),
           category: normCategory(meta.category) || report.category,

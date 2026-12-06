@@ -37,7 +37,7 @@ import { createBriefingStore } from './services/briefings.js';
 import { createBriefingOAuth } from './services/briefing-oauth.js';
 import { createReportOAuth } from './services/report-oauth.js';
 import { createBriefingRoutes } from './routes/briefings.js';
-import { topicDraft } from './lib/briefing-items.js';
+import { topicDraft, interpretationDraft } from './lib/briefing-items.js';
 import { registerBriefingIngest } from './routes/briefing-ingest.js';
 import { registerReportMcp } from './routes/report-mcp.js';
 import { registerBriefingOAuth, registerBriefingOAuthAdmin } from './routes/briefing-oauth.js';
@@ -506,15 +506,23 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return sendHtml(reply, pub.aboutPage({ counts: store.publicCounts(), isAdmin: !!req.admin, assetVer, modelConfig: active, modelNames }));
   });
 
+  // 报告解读待审通知：MCP 与站内翻译解读共用同一通道
+  const reportPendingNotifier = createReportMcpPendingNotifier({ db, config, pusher, mailer, log: app.log });
   // 议题：前台申请与查看、后台审批与上架、执行器内部接口
   const topicRoutes = createTopicRoutes({
     config, store, topics, discussionModels, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
     assetVer: () => assetVer, notFound: (reply, req) => notFound(reply, req), messagePage: pub.messagePage, log: app.log,
     onReportChanged: (id) => reportChanged(id),
+    reportPendingNotifier,
     // 从科技资讯条目发起议题：只解析已上架简报的当前公开版本
     briefingTopicDraft: (slug, item, opts) => {
       const b = briefings.getBySlug(slug, { publicOnly: true });
       return b && b.status === 'published' && b.current_version ? topicDraft(b, item, opts) : null;
+    },
+    // 翻译解读：服务端只从已上架简报条目的原文链接权威解析，不开放自由输入 URL
+    briefingInterpretationDraft: (slug, item, opts) => {
+      const b = briefings.getBySlug(slug, { publicOnly: true });
+      return b && b.status === 'published' && b.current_version ? interpretationDraft(b, item, opts) : null;
     },
   });
   topicRoutes.registerPublic(app);
@@ -538,7 +546,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   registerBriefingOAuth(app, { oauth: briefingOAuth, reportOauth: reportOAuth, briefings, config, sendHtml });
   // 报告发布 MCP（/mcp/reports）：通用服务 + 分类工具注册表（本期仅报告解读）
   registerReportMcp(app, { oauth: reportOAuth, store, config, log: app.log,
-    onPendingReview: createReportMcpPendingNotifier({ db, config, pusher, mailer, log: app.log }),
+    onPendingReview: reportPendingNotifier,
     onPublished: reportChanged });
 
   // 访问控制：未上架仅管理员可见；私密需口令

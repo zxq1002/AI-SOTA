@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.55.1 · 更新日期 2026-12-05 · 返回 [README](README.md)
+> 当前版本 v1.56.0 · 更新日期 2026-12-06 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.56.0 | 2026-12-06 | 科技资讯支持前台发起翻译解读（Issue #142，Relates to #142）：在每条资讯原文链接后新增“点此发起翻译解读”入口，复用议题邮箱校验、防刷与访问码链路；按规范化原文 URL 与简报条目拦截重复提交（`reports.source_url_norm` 为已发布/待上架独立真源，v28 迁移后幂等回填存量可唯一识别的解读报告）。后台审批复用额度检查快照并必选 `claude` / `codex` / `agy` / `opencode` 单一 Runner，失败/取消重排可改选并重新冻结模型/路由快照。`/internal/worker/*` 站内通道下发报告解读格式规约，执行器定向预检单一 Runner、受控抓取公开 HTTPS 原文（失败回退 Exa，均失败时明确中断不脑补），单次执行产出严格配对的双语或纯中文解读，经站点权威围栏校验后由共用发布服务生成 `interpretation` 待审草稿，不自动上架；MCP `/mcp/reports` 与站内路径共用草稿创建/扫描/校验/通知逻辑。执行器 1.14.0。 |
 | v1.55.1 | 2026-12-05 | 三工具自动修订无有效补丁时在原 PR 提示待维护者裁定，附脱敏截断的理由与运行链接。SHA、修订次数和门禁保持原状，正常推送仍接力复审（Relates to #172）。 |
 | v1.55.0 | 2026-12-05 | 站点数据库本地快照可选异地上传至 OCI Object Storage（S3 兼容接口，Issue #153，Relates to #153）：新增 `deploy/backup-remote.sh` 与 systemd 定时器，默认关闭；开启后只读取 `data/backups/` 中最新的 `site-YYYYMMDD-HHMMSS.db`，复制到 `0700` 临时目录并对副本执行 SQLite `integrity_check` 与 `meta.schema_version` 校验，压缩后以 `rclone copyto` 单向上传为 `ai-sota-db-YYYYMMDD-HHMMSS.sqlite.gz`。无快照、校验或上传失败时复用 PushPlus 告警；脚本只传不删，不调用应用备份、不读写运行库与 WAL、不轮转本地快照。实际 OCI 密钥只在目标主机 `/etc/ai-sota-backup.env`（root:root 0600）读取，仓库、`deploy.env`、Actions `DEPLOY_ENV`、Runner 工作区、容器、归档、命令行与日志不接收密钥。OCI IAM 策略按桶与 `request.permission` 白名单收窄，明确 `use objects` 不含 `OBJECT_CREATE` 且不授予删除权限。部署默认停用；启用时校验必要配置、主机依赖、凭据文件与对象前缀，拒绝会被 rclone `path.Join` 改写的路径形态。停用分别执行并核对 `stop`/`disable`，从未安装定时器时不依赖 systemd 查询；安装、单元校验或启停失败时按同一真实路径清单恢复原文件及原启用/运行状态，恢复失败会明确报告并保留回滚副本。OCI 生命周期过滤模式按完整对象键转义前缀（`db[1]/` → `db\[1\]/`），仅匹配本站备份文件名。补齐 `test/backup-remote.test.js` 回归测试与部署、安全文档。 |
 | v1.54.1 | 2026-12-03 | 强化三工具设计/代码防过度设计与范围边界约束：① `.github/prompts/design.md` 明确 Builder 在修订遇到越界或高对抗要求时禁止盲目扩 scope 迎合，若仅剩范围争议则保留方案原稿、在总结中说明理由并沿用空补丁停止路径，避免无效消耗自动修订次数；② `.github/prompts/review-design.md` 与 `review-code.md` 明确只有触发条件/影响范围/验收结果均未受本次变更影响的存量问题及 Issue 已排除威胁模型才降为 `suggestions`，由本次变更新触发或放大且破坏契约/数据完整性/回滚/核心验收的风险仍可列为 `blocking`（优先在新增路径内修正），同时禁止借局部不变量反向审计未受影响的存量流程；③ `.github/ISSUE_TEMPLATE/feature-request.yml` 新增默认预填的「范围红线与适度设计约束」（`non_goals`）字段，并在 `docs/tri-agent-dev-workflow.md` 注明旧 Issue 调整范围须直接更新正文再复审。补齐 `test/tri-agent-gate.test.js` 与 `test/tri-agent-auto.test.js` 回归断言。仅控制面提示词、Issue 模板、文档与测试调整，无运行时或数据库迁移变更。 |
