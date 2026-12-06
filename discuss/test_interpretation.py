@@ -40,6 +40,12 @@ class InterpretationSourceTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("登录墙", reason)
 
+    def test_rejects_an_access_prompt_before_a_long_preview(self):
+        preview = "\n".join(["Sign in to continue", *long_article_preview()[:5]])
+        ok, reason = worker.validate_extracted_source(preview)
+        self.assertFalse(ok)
+        self.assertIn("登录墙", reason)
+
     def test_validate_extracted_source_rejects_long_template_shell(self):
         # 长模板 + 只有标题/导语/页脚，实质正文不足时不得放行。
         body = "\n".join([
@@ -299,6 +305,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             "<dialog open>Subscribe to continue reading</dialog>" + article,
             article + "<form><p>Subscribe to continue reading</p></form>",
             article + "<button>Subscribe to continue reading</button>",
+            article + "<aside><button>Subscribe to continue reading</button></aside>",
             article + "<form><span>Subscribe</span> <span>to continue reading</span></form>",
             article + "<div><p>Subscribe to continue reading</p></div>" + article,
         )
@@ -318,6 +325,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         preview = "<div>" + "".join(f"<p>{line}</p>" for line in long_article_preview())
         controls = ("<dialog open>Subscribe to continue reading</dialog>",
                     "<form><button>Subscribe to continue reading</button></form>",
+                    "<aside><button>Subscribe to continue reading</button></aside>",
                     '<div role="alert">Subscribe to continue reading</div><div>推荐文章</div>')
         for control in controls:
             with self.subTest(control=control):
@@ -355,7 +363,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
     def test_public_article_with_newsletter_footer_is_accepted_directly(self):
         article = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview()) + "</article>"
         html = (article + "<footer><form>Our weekly newsletter is for subscribers only.</form></footer>"
-                "<aside>Member-only story</aside>").encode()
+                "<aside><button>Member-only story</button></aside>").encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
         connection, _ = self.start_server(response)
@@ -364,17 +372,18 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         self.assertNotIn("newsletter", result["body"])
 
     def test_tutorial_quoting_sign_in_prompt_is_accepted_by_both_channels(self):
-        paragraphs = long_article_preview()
+        paragraphs = long_article_preview()[:5]
+        self.assertLess(sum(map(len, paragraphs)), 1500)
         example = "Sign in to continue"
-        html = ("<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:3])
-                + f"<pre>{example}</pre>" + "".join(f"<p>{line}</p>" for line in paragraphs[3:])
+        html = ("<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:2])
+                + f"<pre>{example}</pre>" + "".join(f"<p>{line}</p>" for line in paragraphs[2:])
                 + "</article>").encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
         connection, _ = self.start_server(response)
         direct = self.fetch(connection)
         self.assertTrue(direct["ok"], direct["reason"])
-        exa_text = "\n".join([*paragraphs[:3], example, *paragraphs[3:]])
+        exa_text = "\n".join([*paragraphs[:2], example, *paragraphs[2:]])
         with mock.patch.object(worker, "exa_request", return_value=[{"text": exa_text}]):
             exa = worker._exa_fetch("https://example.com/article", "fixture")
         self.assertTrue(exa["ok"], exa["reason"])

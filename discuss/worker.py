@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.7"
+VERSION = "1.14.8"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2173,6 +2173,7 @@ class _ArticleParser(html.parser.HTMLParser):
         self.title = ""
         self.adjacent_text = ""
         self.access_ui_parts = []
+        self.aside_ui_parts = []
         self._in_title = False
         self._in_article = 0
         self._article_chars = 0
@@ -2180,6 +2181,7 @@ class _ArticleParser(html.parser.HTMLParser):
         self._after_article = False
         self._invisible = 0
         self._in_chrome = 0
+        self._in_aside = 0
         self._in_access_ui = 0
 
     def _append_access_text(self, text):
@@ -2187,7 +2189,8 @@ class _ArticleParser(html.parser.HTMLParser):
         if self._invisible:
             return
         if self._in_access_ui:
-            self.access_ui_parts.append(text)
+            parts = self.aside_ui_parts if self._in_aside else self.access_ui_parts
+            parts.append(text)
         elif self._after_article and not self.skip and len(self.adjacent_text) < 250:
             self.adjacent_text += re.sub(r"[ \t\r\u00a0]+", " ", text)[:250 - len(self.adjacent_text)]
 
@@ -2198,11 +2201,13 @@ class _ArticleParser(html.parser.HTMLParser):
             return
         role = (attrs.get("role") or "").lower()
         dialog = tag == "dialog" or role in ("dialog", "alertdialog")
-        chrome = (tag in ("header", "footer", "nav", "aside", "menu")
-                  or role in ("navigation", "banner", "contentinfo", "complementary"))
+        chrome = (tag in ("header", "footer", "nav", "menu")
+                  or role in ("navigation", "banner", "contentinfo"))
+        aside = tag == "aside" or role == "complementary"
         # 浮层可以出现在正文前；普通表单、按钮和警告须位于文章内容之后，排除全站导航与页脚。
         access_ui = dialog or (
             self._visible_chars >= 400 and not (chrome or self._in_chrome)
+            and (not (aside or self._in_aside) or len(self.adjacent_text) < 250)
             and (tag in ("form", "button") or role in ("form", "button", "alert")))
         invisible = ("hidden" in attrs or attrs.get("aria-hidden") == "true" or "inert" in attrs
                      or (tag == "dialog" and "open" not in attrs)
@@ -2215,10 +2220,11 @@ class _ArticleParser(html.parser.HTMLParser):
             if tag == "br":
                 self._separate_text()
             return
-        self.stack.append((tag, skipped, self._article_chars if is_article else None, invisible, chrome, access_ui))
+        self.stack.append((tag, skipped, self._article_chars if is_article else None, invisible, chrome, aside, access_ui))
         self.skip += int(skipped)
         self._invisible += int(invisible)
         self._in_chrome += int(chrome)
+        self._in_aside += int(aside)
         self._in_access_ui += int(access_ui)
         self._in_article += int(is_article)
         if skipped or tag in ("p", "div", "section", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"):
@@ -2233,7 +2239,7 @@ class _ArticleParser(html.parser.HTMLParser):
         if idx is None:
             return
         while len(self.stack) - 1 >= idx:
-            node, skipped, article_start, invisible, chrome, access_ui = self.stack.pop()
+            node, skipped, article_start, invisible, chrome, aside, access_ui = self.stack.pop()
             if article_start is not None:
                 self._in_article -= 1
                 if (node == "article" or not self._in_article) and self._article_chars - article_start >= 400:
@@ -2243,6 +2249,7 @@ class _ArticleParser(html.parser.HTMLParser):
             self.skip -= int(skipped)
             self._invisible -= int(invisible)
             self._in_chrome -= int(chrome)
+            self._in_aside -= int(aside)
             self._in_access_ui -= int(access_ui)
 
     def _separate_text(self):
@@ -2294,6 +2301,11 @@ def extract_article_content(html_text):
         body = body[:INTERP_TEXT_LIMIT] + "\n\n[正文已截断]"
     # 某些站点把继续阅读的提示放在 article 外，不能依赖正文尾部检查发现。
     access_text = " ".join(_clean_text_lines(parser.adjacent_text + "\n" + "".join(parser.access_ui_parts)))
+    # 侧栏仅采用明确要求登录或订阅后继续阅读的交互提示，忽略会员推荐徽标。
+    aside_controls = " ".join(_clean_text_lines("".join(parser.aside_ui_parts))).lower()
+    aside_wall = next((phrase for phrase in _CONTINUE_READING_PROMPTS if phrase in aside_controls), "")
+    if aside_wall:
+        access_text += "\n" + aside_wall
     return {"body": body, "visible_text": visible, "access_text": access_text, "title": parser.title.strip()[:300]}
 
 
@@ -2310,8 +2322,9 @@ def detect_source_language(text):
 
 _ANTIBOT = ("just a moment", "enable javascript and cookies", "access denied", "403 forbidden",
             "cloudflare", "captcha", "checking your browser")
-_LOGINWALL = ("sign in to continue", "log in to read", "subscribe to continue reading", "member-only story",
-              "for subscribers only", "free article limit", "create an account to continue")
+_CONTINUE_READING_PROMPTS = ("sign in to continue", "log in to read", "subscribe to continue reading",
+                             "create an account to continue")
+_LOGINWALL = (*_CONTINUE_READING_PROMPTS, "member-only story", "for subscribers only", "free article limit")
 
 
 _TEMPLATE_MARKERS = ("subscribe to our newsletter", "sign up for our newsletter", "advertisement",
@@ -2354,21 +2367,17 @@ def validate_extracted_source(body_text, *, title="", visible_text="", access_te
     chars = len(re.sub(r"\s", "", body))
     if chars < 400 or len(paragraphs) < 2:
         return False, "正文过短或缺少实质段落（可能是登录墙或模板壳）"
-    lowered = body.lower()
     visible_lower = visible.lower()
     challenge = next((p for p in _ANTIBOT if p in visible_lower), None)
     if challenge and not (chars >= 1500 and len(paragraphs) >= 5):
         return False, f"命中反爬挑战（{challenge}）"
-    wall = next((p for p in _LOGINWALL if p in visible_lower or p in lowered), None)
-    if wall and (chars < 1500 or len(paragraphs) < 4):
-        return False, f"命中登录墙或付费墙（{wall}）"
-    # 截断提示后常接按钮/页脚，单纯 endswith 会漏拦：扫描正文尾部窗口。
-    # 尾部明确提示“订阅/登录后继续”时，无论正文多长都判该通道失败（长付费墙预览也属于截断稿）。
+    # 开头的独立访问指令、访问控件和正文尾部的截断提示可独立拒绝；正文中段可以引用这些文字。
+    leading = substantive[0].lower().rstrip(" .!…")
     tail = body[-400:].lower()
     access_prompt = str(access_text or "").lower()
-    tail_wall = next((p for p in _LOGINWALL if p in tail or p in access_prompt), None)
-    if tail_wall:
-        return False, f"页面显示登录墙或付费墙截断（{tail_wall}）"
+    wall = next((p for p in _LOGINWALL if p == leading or p in tail or p in access_prompt), None)
+    if wall:
+        return False, f"页面显示登录墙或付费墙截断（{wall}）"
     return True, ""
 
 
