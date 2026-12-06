@@ -842,9 +842,9 @@ export class GitHubApi {
     return this.request('GET', `/repos/${this.repo}/commits/${sha}/pulls?per_page=20`);
   }
 
-  async listClosedPulls({ base = 'main', maxPages = 5 } = {}) {
+  async listClosedPulls({ base = 'main', maxPages = 20 } = {}) {
     const out = [];
-    const pages = Number.isInteger(maxPages) && maxPages > 0 ? maxPages : 5;
+    const pages = Number.isInteger(maxPages) && maxPages > 0 ? maxPages : 20;
     for (let page = 1; page <= pages; page++) {
       const rows = await this.request(
         'GET',
