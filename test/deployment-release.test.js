@@ -197,7 +197,7 @@ test('启用讨论执行器时先验收新心跳，终审自检失败不会进�
   };
   const success = invoke('true', 0);
   assert.equal(success.status, 0, success.stderr);
-  assert.match(success.stderr, /db:worker 1234567890123 1\.13\.2/);
+  assert.match(success.stderr, /db:worker 1234567890123 1\.14\.0/);
   assert.match(success.stdout, /self-test:.*--self-test-review --expect valid/);
   assert.match(success.stderr, /db:release/);
   const fail = invoke('true', 1);

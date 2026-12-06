@@ -1030,6 +1030,62 @@ def child_env(**extra):
     return env
 
 
+# 预检与单 Runner 生成子进程不得继承长期路由密钥、厂商密钥或无关账户的余额来源。
+_SENSITIVE_ENV_SUFFIXES = ("_API_KEY", "_AUTH_TOKEN", "_OAUTH_TOKEN", "_SECRET")
+def quota_child_env(**extra):
+    env = child_env(**extra)
+    blocked_exact = {"CLAUDE_ROUTES_SECRETS_FILE", "WORKER_ROUTE_CREDENTIALS_FILE", "CREDENTIALS_DIRECTORY"}
+    for key in list(env):
+        if (key.startswith(("QUOTA_", "ROUTE_SECRET_")) or key.endswith(_SENSITIVE_ENV_SUFFIXES)
+                or key.endswith("_BALANCE_FILE") or key in blocked_exact):
+            env.pop(key, None)
+    return env
+
+
+# 锁定脚本只依赖这些额度/用量字段；快照只保留白名单键，避免上游响应正文（可能回显凭据）跨 UID。
+_BALANCE_KEEP_KEYS = frozenset({
+    "is_available", "balance_infos", "currency", "total_balance", "topped_up_balance", "granted_balance",
+    "success", "data", "usage", "rolling", "rolling_5h", "weekly", "weekly_5h", "monthly", "month", "week",
+    "limit_reached", "used_percent", "percent", "status", "remaining", "used", "total", "reset_at",
+    "resets_at", "reset", "period", "plan", "tier", "quota", "remaining_percent", "used_tokens", "limit",
+    "available",
+})
+
+
+def _sanitize_balance_tree(value, depth=0):
+    if depth > 6:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:120]
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if key not in _BALANCE_KEEP_KEYS:
+                continue
+            clean = _sanitize_balance_tree(item, depth + 1)
+            if clean is not None:
+                out[key] = clean
+        return out or None
+    if isinstance(value, list):
+        items = []
+        for item in value[:50]:
+            clean = _sanitize_balance_tree(item, depth + 1)
+            if clean is not None:
+                items.append(clean)
+        return items or None
+    return None
+
+
+def sanitize_balance_snapshot(data):
+    """只序列化锁定脚本需要的额度字段，绝不保留上游错误正文或额外凭据。"""
+    clean = _sanitize_balance_tree(data)
+    return clean if isinstance(clean, dict) else {}
+
+
 def agent_command(cmd, scope=None, user=None):
     """生产环境统一切换模型用户；本地测试可直接运行假 CLI。sudo 默认重置环境。
     带 scope 时启动器先核对自身确实位于调度器分配的 cgroup，不在则拒绝运行（例如 PAM 把进程移入了会话 scope）。"""
@@ -2149,9 +2205,10 @@ def validate_extracted_source(body_text, *, title="", visible_text=""):
     if wall and (chars < 1500 or len(paragraphs) < 4):
         return False, f"命中登录墙或付费墙（{wall}）"
     # 截断提示后常接按钮/页脚，单纯 endswith 会漏拦：扫描正文尾部窗口。
+    # 尾部明确提示“订阅/登录后继续”时，无论正文多长都判该通道失败（长付费墙预览也属于截断稿）。
     tail = body[-400:].lower()
     tail_wall = next((p for p in _LOGINWALL if p in tail), None)
-    if tail_wall and not (chars >= 3000 and len(paragraphs) >= 8):
+    if tail_wall:
         return False, f"正文末尾出现登录墙或付费墙截断（{tail_wall}）"
     return True, ""
 
@@ -2205,17 +2262,30 @@ def _gunzip_limited(raw, limit):
     return out
 
 
-def _direct_fetch(source_url):
+def _direct_fetch(source_url, cancelled=None):
     url = public_source_url(source_url)
     current = url
+    # 整次直连共享一个单调时钟预算：连接、重定向与分块读取都用剩余时间，避免慢速响应长期占用执行位。
+    deadline = time.monotonic() + INTERP_FETCH_TIMEOUT
+
+    def remaining():
+        return deadline - time.monotonic()
+
+    def check_cancel():
+        if cancelled and cancelled():
+            raise Cancelled()
+
     for _ in range(INTERP_MAX_REDIRECTS + 1):
+        check_cancel()
+        if remaining() <= 0:
+            return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
         parts = urllib.parse.urlsplit(current)
         host = (parts.hostname or "").encode("idna").decode("ascii")
         ips = _resolve_public_ips(host)
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
-        conn = _PinnedHTTPSConnection(host, ips[0], timeout=INTERP_FETCH_TIMEOUT)
+        conn = _PinnedHTTPSConnection(host, ips[0], timeout=max(0.1, remaining()))
         try:
             try:
                 conn.request("GET", path, headers={
@@ -2228,6 +2298,10 @@ def _direct_fetch(source_url):
                 headers = response.headers
                 if status in (301, 302, 303, 307, 308):
                     location = headers.get("Location")
+                    try:
+                        conn.sock.settimeout(max(0.1, remaining()))
+                    except (OSError, AttributeError):
+                        pass
                     response.read(65536)
                     if not location:
                         raise ResearchError(f"原文重定向缺少 Location（HTTP {status}）")
@@ -2237,7 +2311,22 @@ def _direct_fetch(source_url):
                     return {"ok": False, "reason": f"直连返回 HTTP {status}", "method": "direct"}
                 ctype = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
                 encoding = (headers.get("Content-Encoding") or "").strip().lower()
-                raw = response.read(INTERP_MAX_BYTES + 1)
+                chunks, total = [], 0
+                while total <= INTERP_MAX_BYTES:
+                    check_cancel()
+                    left = remaining()
+                    if left <= 0:
+                        return {"ok": False, "reason": "直连抓取超时", "method": "direct"}
+                    try:
+                        conn.sock.settimeout(max(0.1, left))
+                    except (OSError, AttributeError):
+                        pass
+                    chunk = response.read(min(65536, INTERP_MAX_BYTES + 1 - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                raw = b"".join(chunks)
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 return {"ok": False, "reason": f"直连抓取失败：{exc}", "method": "direct"}
         finally:
@@ -2281,10 +2370,10 @@ def _exa_fetch(source_url, exa_key):
             "title": str(row.get("title") or "")[:300], "method": "exa", "url": returned or url}
 
 
-def fetch_interpretation_source(source_url, *, exa_key=""):
+def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
     """按“受控直连公开 HTTPS → 失败回退 Exa”获取原文；两者均无效时返回 ok=False 与原因。"""
     try:
-        direct = _direct_fetch(source_url)
+        direct = _direct_fetch(source_url, cancelled=cancelled)
     except ResearchError as exc:
         direct = {"ok": False, "reason": str(exc), "method": "direct"}
     if direct.get("ok"):
@@ -2302,8 +2391,9 @@ def fetch_interpretation_source(source_url, *, exa_key=""):
             "reason": f"直连未取得有效正文（{direct.get('reason')}）；未配置 EXA_API_KEY，无法回退。拒绝仅凭简报摘要编造全文。"}
 
 
-def build_interpretation_seats_config(runner, defaults):
-    """由冻结 Runner 绑定生成符合锁定 v2 治理契约的五席配置与仅用于额度查询的计划。"""
+def build_interpretation_seats_config(runner, defaults, registered_route=None):
+    """由冻结 Runner 绑定生成符合锁定 v2 治理契约的五席配置与仅用于额度查询的计划。
+    兼容路由必须来自本地权威登记；冻结快照只用于一致性核对，不能在登记移除后回退。"""
     binding = dict(runner or {})
     runner_type = binding.get("runnerType")
     model = binding.get("modelId")
@@ -2337,18 +2427,32 @@ def build_interpretation_seats_config(runner, defaults):
     }
     route = binding.get("route")
     if route and isinstance(route, dict) and route.get("id"):
-        # 优先使用本地权威登记的完整路由（含 models 映射）；冻结快照只提供脱敏元数据
-        registered = next((r for r in load_registered_routes()
-                           if isinstance(r, dict) and r.get("id") == route.get("id")), None)
-        if registered:
-            route = registered
-        cfg["routes"] = [route]
+        # 必须使用本地权威登记；冻结快照只用于核对，不能在登记移除后回退。
+        registered = registered_route or next((r for r in load_registered_routes()
+                                                 if isinstance(r, dict) and r.get("id") == route.get("id")), None)
+        if not registered or registered.get("id") != route.get("id"):
+            raise RuntimeError(f"兼容路由 {route.get('id')} 未登记，拒绝生成预检席位配置")
+        cfg["routes"] = [registered]
     seats = configured_seats(cfg, defaults)["seats"]
     # 锁定 quota-preflight.sh 用 --seats-config 读取 {version: 1, seats} 清单，
     # 用 QUOTA_SEATS_FILE 读取六席顶层数组（五席 + chair-synthesis）作为计划。
     seats_doc = {"version": 1, "seats": seats}
     plan = list(seats) + [dict(seats[0], seat="chair-synthesis")]
     return seats_doc, plan
+
+
+def strip_markdown_for_language(text):
+    """与站点 src/services/report-publish.js 的 stripForLanguage 同口径：剥离 front matter、代码块、
+    行内代码、URL、HTML 与 Markdown 标记后再统计中文正文。"""
+    value = str(text or "")
+    value = re.sub(r"^---\n[\s\S]*?\n---\n?", " ", value)
+    value = re.sub(r"```[\s\S]*?```", " ", value)
+    value = re.sub(r"~~~[\s\S]*?~~~", " ", value)
+    value = re.sub(r"`[^`]*`", " ", value)
+    value = re.sub(r"https?://\S+", " ", value, flags=re.I)
+    value = re.sub(r"<[^>]+>", " ", value)
+    value = re.sub(r"[#>*_~\-\[\]()!|]", " ", value)
+    return value
 
 
 def check_interpretation_fences(markdown, source_lang):
@@ -2369,8 +2473,9 @@ def check_interpretation_fences(markdown, source_lang):
     if source_lang == "zh":
         if info["en_fences"] or info["zh_fences"]:
             return False, "中文原文不得包含 en/zh 双语围栏", info, text
-        han = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", text))
-        latin = len(re.findall(r"[A-Za-z]", text))
+        stripped = strip_markdown_for_language(text)
+        han = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", stripped))
+        latin = len(re.findall(r"[A-Za-z]", stripped))
         if han < 80 or han / max(1, han + latin) < 0.15:
             return False, "中文原文缺少实质中文正文", info, text
         return True, "", info, text
@@ -2411,10 +2516,25 @@ def fence_pair_stats(text):
     }
 
 
+def runner_error_detail(proc, limit=1200):
+    """同时保留 stdout 与 stderr 的结构化错误正文，避免普通 stderr 日志遮蔽 stdout 的额度事件。"""
+    parts = []
+    for label, text in (("stderr", getattr(proc, "stderr", "")), ("stdout", getattr(proc, "stdout", ""))):
+        if isinstance(text, str) and text.strip():
+            parts.append(f"{label}: {text[-limit:]}")
+    return " | ".join(parts) or "(无输出)"
+
+
 def parse_claude_interpretation_output(stdout):
-    data = json.loads(stdout or "{}")
-    if not isinstance(data, dict) or data.get("is_error") is True:
-        raise RuntimeError("Claude 返回错误")
+    try:
+        data = json.loads(stdout or "{}")
+    except ValueError:
+        raise RuntimeError(f"Claude 输出不是有效 JSON：{str(stdout or '')[-800:]}") from None
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Claude 输出格式异常：{str(stdout or '')[-800:]}")
+    if data.get("is_error") is True:
+        detail = data.get("result") or data.get("error") or json.dumps(data, ensure_ascii=False)[:800]
+        raise RuntimeError(f"Claude 返回错误：{detail}")
     result = data.get("result")
     if not isinstance(result, str) or not result.strip():
         raise RuntimeError("Claude 输出缺少 result")
@@ -2438,9 +2558,15 @@ def parse_codex_output(stdout):
 
 
 def parse_agy_output(stdout):
-    data = json.loads(stdout or "{}")
-    if not isinstance(data, dict) or data.get("status") != "SUCCESS":
-        raise RuntimeError("Antigravity 返回非成功状态")
+    try:
+        data = json.loads(stdout or "{}")
+    except ValueError:
+        raise RuntimeError(f"Antigravity 输出不是有效 JSON：{str(stdout or '')[-800:]}") from None
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Antigravity 输出格式异常：{str(stdout or '')[-800:]}")
+    if data.get("status") != "SUCCESS":
+        detail = data.get("response") or data.get("error") or data.get("message") or json.dumps(data, ensure_ascii=False)[:800]
+        raise RuntimeError(f"Antigravity 返回非成功状态：{detail}")
     response = data.get("response")
     if not isinstance(response, str) or not response.strip():
         raise RuntimeError("Antigravity 输出缺少 response")
@@ -6557,22 +6683,38 @@ class Worker:
         return data.get("runner") if isinstance(data.get("runner"), dict) else None
 
     def _interpretation_compat_route(self, runner):
-        """校验并返回冻结的 Claude 兼容路由：必须已登记、版本一致且覆盖冻结模型。"""
+        """校验并返回冻结的 Claude 兼容路由：本地登记必须存在且版本、端点、凭据与模型映射一致。
+        禁止在本地登记被移除后回退到任务快照，否则已排队的任务仍会用旧路由凭据继续调用。"""
         route_id = runner.get("routeId")
         snap = runner.get("route") if isinstance(runner.get("route"), dict) else {}
         route = next((r for r in load_registered_routes() if isinstance(r, dict) and r.get("id") == route_id), None)
-        if not route and snap.get("id") == route_id and snap.get("endpoint"):
-            route = snap
         if not route:
             raise RuntimeError(f"兼容路由 {route_id} 未登记，拒绝执行定向预检")
         want_rev = runner.get("routeRevision")
         got_rev = route.get("version") or route.get("revision") or "1"
         if want_rev and str(want_rev) != str(got_rev):
             raise RuntimeError(f"兼容路由 {route_id} 的版本与冻结快照不一致，拒绝执行定向预检")
+        for field, label in (("endpoint", "端点"), ("credentialRef", "凭据引用")):
+            want = snap.get(field)
+            if want and str(want) != str(route.get(field) or ""):
+                raise RuntimeError(f"兼容路由 {route_id} 的{label}与冻结快照不一致，拒绝执行定向预检")
         model = runner.get("modelId")
         models = route.get("models") if isinstance(route.get("models"), dict) else {}
         if model and not models.get(model) and not models.get("*"):
             raise RuntimeError(f"兼容路由 {route_id} 未覆盖冻结模型 {model}，拒绝执行定向预检")
+        snap_models = snap.get("models") if isinstance(snap.get("models"), dict) else {}
+        want_map = snap_models.get(model) or snap_models.get("*")
+        if want_map is not None:
+            got_map = models.get(model) or models.get("*")
+            if got_map is None:
+                raise RuntimeError(f"兼容路由 {route_id} 的模型映射与冻结快照不一致，拒绝执行定向预检")
+            if isinstance(want_map, dict) and isinstance(got_map, dict):
+                for field in ("upstreamModel", "originVendor", "modelFamily"):
+                    want = want_map.get(field)
+                    if want and str(want) != str(got_map.get(field) or ""):
+                        raise RuntimeError(f"兼容路由 {route_id} 的模型映射与冻结快照不一致，拒绝执行定向预检")
+            elif str(want_map) != str(got_map):
+                raise RuntimeError(f"兼容路由 {route_id} 的模型映射与冻结快照不一致，拒绝执行定向预检")
         return route
 
     def _interpretation_balance_payload(self, route):
@@ -6587,12 +6729,48 @@ class Worker:
             return None, None
         secret = load_route_secret(route.get("credentialRef", ""), rid)
         if not secret:
-            return kind, {"status": "failed", "error": f"未找到凭据：{route.get('credentialRef') or rid}"}
+            return kind, {"status": "failed", "code": "missing_credential", "error": "冻结路由凭据缺失"}
         if kind == "deepseek":
             data, err = fetch_deepseek_balance(secret, endpoint=route.get("endpoint", "https://api.deepseek.com"))
         else:
             data, err = fetch_opencode_balance(secret, endpoint=route.get("endpoint", "https://opencode.ai"))
-        return kind, ({"status": "ok", "balance": data} if data else {"status": "failed", "error": err or "余额查询失败"})
+        if not data:
+            # 上游错误正文可能回显请求凭据，只保留固定状态与 HTTP 数字码。
+            payload = {"status": "failed", "code": "balance_query_failed", "error": "冻结路由余额查询失败"}
+            match = re.search(r"HTTP\s+(\d+)", str(err or ""))
+            if match:
+                payload["http_code"] = int(match.group(1))
+            return kind, payload
+        return kind, {"status": "ok", "balance": sanitize_balance_snapshot(data)}
+
+
+def _balance_fingerprint(kind, payload):
+    """从本轮无密钥余额快照中提取可正向核对明细来源的数值指纹。"""
+    balance = payload.get("balance") if isinstance(payload, dict) else None
+    if not isinstance(balance, dict):
+        return []
+    tokens = []
+    if kind == "deepseek":
+        for info in (balance.get("balance_infos") or [])[:20]:
+            if not isinstance(info, dict):
+                continue
+            for key in ("total_balance", "topped_up_balance", "granted_balance"):
+                value = info.get(key)
+                if isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?", value.strip()):
+                    tokens.append(value.strip())
+    else:
+        def walk(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key in ("used_percent", "percent") and isinstance(item, (int, float)) and not isinstance(item, bool):
+                        tokens.append(str(item))
+                    else:
+                        walk(item)
+            elif isinstance(value, list):
+                for item in value:
+                    walk(item)
+        walk(balance)
+    return tokens[:8]
 
     def _balance_exhausted(self, kind, payload):
         if not isinstance(payload, dict) or payload.get("status") != "ok":
@@ -6629,7 +6807,8 @@ class Worker:
         binary = CLAUDE_BIN if runner_type == "claude" else ("codex" if runner_type == "codex" else ("agy" if runner_type == "agy" else "opencode"))
         # 生产部署把 CLI 安装在 AGENT_USER 家目录，只有模型启动器会补齐 PATH：必须在模型用户边界核查。
         try:
-            probe = run_agent(["sh", "-c", f"command -v {shlex.quote(binary)} >/dev/null"], timeout=30)
+            probe = run_agent(["sh", "-c", f"command -v {shlex.quote(binary)} >/dev/null"], timeout=30,
+                              env=quota_child_env())
         except (OSError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"无法在模型用户环境检查 {binary}：{exc}") from None
         if probe.returncode:
@@ -6637,132 +6816,170 @@ class Worker:
         compat = runner_type == "claude" and runner.get("routeId") not in (None, "native", "route-anthropic-native")
         route = self._interpretation_compat_route(runner) if compat else None
         defaults = json.loads(MODEL_DEFAULTS.read_text())
-        seats_doc, plan = build_interpretation_seats_config(runner, defaults)
+        seats_doc, plan = build_interpretation_seats_config(runner, defaults, registered_route=route)
         safe_mkdirs(wd, "sota")
         safe_write(wd, "sota", "interp-seats.json", data=json.dumps(seats_doc, ensure_ascii=False))
         safe_write(wd, "sota", "interp-plan.json", data=json.dumps(plan, ensure_ascii=False))
         result_file = wd / "sota" / "interp-preflight.json"
         target_detail = PREFLIGHT_PROVIDERS[runner_type]
+        # 清除所有厂商密钥与余额来源别名；只允许本轮冻结账户的无密钥快照进入预检子进程。
+        unset_env = [
+            "DEEPSEEK_BALANCE_FILE", "OPENCODE_BALANCE_FILE", "CLAUDE_BALANCE_FILE", "CODEX_BALANCE_FILE", "AGY_BALANCE_FILE",
+            "QUOTA_DEEPSEEK_BALANCE_FILE", "QUOTA_OPENCODE_BALANCE_FILE", "QUOTA_CLAUDE_BALANCE_FILE",
+            "QUOTA_CODEX_BALANCE_FILE", "QUOTA_AGY_BALANCE_FILE", "QUOTA_ANTHROPIC_BALANCE_FILE",
+            "QUOTA_OPENAI_BALANCE_FILE", "QUOTA_GOOGLE_BALANCE_FILE", "QUOTA_GEMINI_BALANCE_FILE",
+            "OPENAI_BALANCE_FILE", "GOOGLE_BALANCE_FILE", "GEMINI_BALANCE_FILE",
+            "DEEPSEEK_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+            "QUOTA_DEEPSEEK_API_KEY", "QUOTA_OPENCODE_API_KEY", "QUOTA_ANTHROPIC_API_KEY",
+            "QUOTA_OPENAI_API_KEY", "QUOTA_CLAUDE_API_KEY", "QUOTA_CODEX_API_KEY", "QUOTA_AGY_API_KEY",
+            "OPENAI_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+        ]
         while True:
             balance_args = []
             round_balance_file = None
+            balance_kind = None
+            balance_payload = None
             balance_exhausted, balance_reason = False, ""
-            if compat:
-                kind, payload = self._interpretation_balance_payload(route)
-                if kind:
-                    payload = dict(payload or {}, routeId=route.get("id"))
-                    round_balance_file = wd / "sota" / f"interp-{kind}-balance-{secrets.token_hex(8)}.json"
-                    try:
-                        safe_write(wd, "sota", round_balance_file.name, data=json.dumps(payload, ensure_ascii=False, indent=2))
-                    except OSError:
-                        round_balance_file = None
-                    balance_exhausted, balance_reason = self._balance_exhausted(kind, payload)
-                    if round_balance_file:
-                        env_name = "DEEPSEEK_BALANCE_FILE" if kind == "deepseek" else "OPENCODE_BALANCE_FILE"
-                        balance_args = [f"{env_name}={round_balance_file}"]
             try:
-                safe_unlink(wd, "sota", "interp-preflight.json")
-            except OSError:
-                pass
-            if balance_exhausted:
-                # 脚本即使返回 level <= 1，只要冻结路由账户余额耗尽也必须等待，绝不启动 Runner。
-                until = time.time() + RECHECK_SEC
-                self.state, self.message = "waiting", "等待额度（翻译解读）"
-                self.report("wait", f"{balance_reason}，额度恢复后自动继续。", stage="interpret",
-                            progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": balance_reason}))
-                self.sleep_until(until)
-                continue
-            extra_env = []
-            extra_args = []
-            if runner_type == "claude":
-                model = runner.get("modelId")
                 if compat:
-                    extra_env += ["QUOTA_CLAUDE_COMPAT_HOST=1", "QUOTA_STAGE_ONLY_COMPAT_CLAUDE=1"]
-                elif model:
-                    extra_env += ["QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1", f"QUOTA_EXTRA_CLAUDE_MODELS={model}"]
-                    extra_args += ["--extra-claude-models", model]
-            if runner_type == "opencode":
-                extra_env.append(f"OPENCODE_SPECS={runner.get('modelId') or ''}")
-            env_prefix = ["-u", "DEEPSEEK_BALANCE_FILE", "-u", "OPENCODE_BALANCE_FILE",
-                          "-u", "CLAUDE_BALANCE_FILE", "-u", "CODEX_BALANCE_FILE", "-u", "AGY_BALANCE_FILE",
-                          "-u", "ANTHROPIC_API_KEY", "-u", "ANTHROPIC_AUTH_TOKEN",
-                          f"QUOTA_RESULT_FILE={result_file}", f"QUOTA_SEATS_FILE={wd / 'sota' / 'interp-plan.json'}",
-                          *balance_args, *extra_env]
-            args = ["/usr/bin/env", *env_prefix, "bash", str(script),
-                    "--seats-config", str(wd / "sota" / "interp-seats.json"), "--providers", runner_type,
-                    *extra_args]
-            try:
-                proc = run_agent(args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME),
-                                 env={**child_env(), "COUNCIL_SEATS_CONFIG": ""})
-                out, code = proc.stdout + proc.stderr, proc.returncode
-            except subprocess.TimeoutExpired:
-                out, code = "额度检查超时\n", 5
-            try:
-                raw_text = safe_read(wd, "sota", "interp-preflight.json")
-            except OSError:
-                raw_text = ""
-            raw_obj = None
-            if raw_text:
+                    balance_kind, balance_payload = self._interpretation_balance_payload(route)
+                    if balance_kind:
+                        round_balance_file = wd / "sota" / f"interp-{balance_kind}-balance-{secrets.token_hex(8)}.json"
+                        try:
+                            safe_write(wd, "sota", round_balance_file.name,
+                                       data=json.dumps(balance_payload, ensure_ascii=False, indent=2))
+                        except OSError:
+                            round_balance_file = None
+                        balance_exhausted, balance_reason = self._balance_exhausted(balance_kind, balance_payload)
+                        if round_balance_file:
+                            env_name = "DEEPSEEK_BALANCE_FILE" if balance_kind == "deepseek" else "OPENCODE_BALANCE_FILE"
+                            balance_args = [f"{env_name}={round_balance_file}"]
                 try:
-                    raw_obj = json.loads(raw_text)
-                except ValueError:
-                    raw_obj = None
-            parsed = parse_preflight_verdict(raw_text, [runner_type]) if raw_text else None
-            attrs = parsed or {}
-            snapshot_parsed = parse_preflight(out, attrs if isinstance(attrs, dict) and not attrs.get("scope_error") else None)
-            self.preflight = merge_preflight_snapshot(self.preflight, snapshot_parsed,
-                                                      checked_providers=[target_detail],
-                                                      at=now_iso(), stage="interpret", code=code)
-            # 脚本超时/中断（退出码 5）时不保证写出 seat_level：先按“未完成”等待，不能当失败直接终止。
-            if code == 5 or (isinstance(raw_obj, dict) and raw_obj.get("incomplete")) or (parsed and parsed.get("incomplete")):
-                until = time.time() + RECHECK_SEC
-                self.state, self.message = "waiting", "额度检查未完成（翻译解读）"
-                self.report("wait", "额度检查未完成，稍后重新检查。", stage="interpret",
-                            progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": "额度检查未完成，稍后重试"}))
-                self.sleep_until(until)
-                continue
-            if not isinstance(raw_obj, dict):
-                raise RuntimeError(f"定向额度预检未写出有效的机器可读判定（退出码 {code}）")
-            # 范围、席位计划与目标机型一律核对原始判定（解析器只保留等级与明细）
-            if raw_obj.get("providers") != [runner_type]:
-                raise RuntimeError("定向额度预检的范围与指定执行器不一致，拒绝放行")
-            if "seat_level" not in raw_obj or int(raw_obj.get("seat_level") or 0) != 0:
-                raise RuntimeError("定向额度预检的席位计划未通过锁定校验，拒绝放行")
-            if runner_type == "claude":
-                if not compat:
-                    models = raw_obj.get("claude_models") or []
+                    safe_unlink(wd, "sota", "interp-preflight.json")
+                except OSError:
+                    pass
+                if balance_exhausted:
+                    # 进入等待前先把本轮账户判定与检查时间写入 Claude 快照，避免后台继续显示旧的可用记录。
+                    self.preflight = merge_preflight_snapshot(
+                        self.preflight,
+                        {"providers": {target_detail: {"level": 2, "label": LABEL[2], "lines": [balance_reason]}},
+                         "conclusion": balance_reason},
+                        checked_providers=[target_detail], at=now_iso(), stage="interpret", code=1)
+                    until = time.time() + RECHECK_SEC
+                    self.state, self.message = "waiting", "等待额度（翻译解读）"
+                    self.report("wait", f"{balance_reason}，额度恢复后自动继续。", stage="interpret",
+                                progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": balance_reason}))
+                    self.sleep_until(until)
+                    continue
+                extra_env = []
+                extra_args = []
+                if runner_type == "claude":
+                    model = runner.get("modelId")
+                    if compat:
+                        extra_env += ["QUOTA_CLAUDE_COMPAT_HOST=1", "QUOTA_STAGE_ONLY_COMPAT_CLAUDE=1"]
+                    elif model:
+                        extra_env += ["QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1", f"QUOTA_EXTRA_CLAUDE_MODELS={model}"]
+                        extra_args += ["--extra-claude-models", model]
+                if runner_type == "opencode":
+                    extra_env.append(f"OPENCODE_SPECS={runner.get('modelId') or ''}")
+                env_prefix = [part for name in unset_env for part in ("-u", name)]
+                env_prefix += [f"QUOTA_RESULT_FILE={result_file}", f"QUOTA_SEATS_FILE={wd / 'sota' / 'interp-plan.json'}",
+                               *balance_args, *extra_env]
+                args = ["/usr/bin/env", *env_prefix, "bash", str(script),
+                        "--seats-config", str(wd / "sota" / "interp-seats.json"), "--providers", runner_type,
+                        *extra_args]
+                try:
+                    proc = run_agent(args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME),
+                                     env=quota_child_env(COUNCIL_SEATS_CONFIG=""))
+                    out, code = proc.stdout + proc.stderr, proc.returncode
+                except subprocess.TimeoutExpired:
+                    out, code = "额度检查超时\n", 5
+                try:
+                    raw_text = safe_read(wd, "sota", "interp-preflight.json")
+                except OSError:
+                    raw_text = ""
+                raw_obj = None
+                if raw_text:
+                    try:
+                        raw_obj = json.loads(raw_text)
+                    except ValueError:
+                        raw_obj = None
+                parsed = parse_preflight_verdict(raw_text, [runner_type]) if raw_text else None
+                attrs = parsed or {}
+                snapshot_parsed = parse_preflight(out, attrs if isinstance(attrs, dict) and not attrs.get("scope_error") else None)
+                self.preflight = merge_preflight_snapshot(self.preflight, snapshot_parsed,
+                                                          checked_providers=[target_detail],
+                                                          at=now_iso(), stage="interpret", code=code)
+                # 脚本超时/中断（退出码 5）时不保证写出 seat_level：先按“未完成”等待，不能当失败直接终止。
+                if code == 5 or (isinstance(raw_obj, dict) and raw_obj.get("incomplete")) or (parsed and parsed.get("incomplete")):
+                    until = time.time() + RECHECK_SEC
+                    self.state, self.message = "waiting", "额度检查未完成（翻译解读）"
+                    self.report("wait", "额度检查未完成，稍后重新检查。", stage="interpret",
+                                progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": "额度检查未完成，稍后重试"}))
+                    self.sleep_until(until)
+                    continue
+                if not isinstance(raw_obj, dict):
+                    raise RuntimeError(f"定向额度预检未写出有效的机器可读判定（退出码 {code}）")
+                # 范围、席位计划与目标机型一律核对原始判定（解析器只保留等级与明细）
+                if raw_obj.get("providers") != [runner_type]:
+                    raise RuntimeError("定向额度预检的范围与指定执行器不一致，拒绝放行")
+                if "seat_level" not in raw_obj or int(raw_obj.get("seat_level") or 0) != 0:
+                    raise RuntimeError("定向额度预检的席位计划未通过锁定校验，拒绝放行")
+                if runner_type == "claude":
+                    if not compat:
+                        models = raw_obj.get("claude_models") or []
+                        if runner.get("modelId") and runner.get("modelId") not in models:
+                            raise RuntimeError("定向额度预检未覆盖冻结的 Claude 模型，拒绝放行")
+                elif runner_type == "agy":
+                    models = raw_obj.get("agy_models") or [raw_obj.get("agy_model")]
                     if runner.get("modelId") and runner.get("modelId") not in models:
-                        raise RuntimeError("定向额度预检未覆盖冻结的 Claude 模型，拒绝放行")
-            elif runner_type == "agy":
-                models = raw_obj.get("agy_models") or [raw_obj.get("agy_model")]
-                if runner.get("modelId") and runner.get("modelId") not in models:
-                    raise RuntimeError("定向额度预检未覆盖冻结的 Antigravity 模型，拒绝放行")
-            elif runner_type == "opencode":
-                specs = raw_obj.get("opencode_specs") or []
-                if runner.get("modelId") and runner.get("modelId") not in specs:
-                    raise RuntimeError("定向额度预检未覆盖冻结的 OpenCode 模型，拒绝放行")
-            if parsed is None or parsed.get("scope_error"):
-                raise RuntimeError(f"定向额度预检未返回有效判定（退出码 {code}）：{parsed.get('scope_error') if parsed else '判定文件缺失或格式异常'}")
-            detail = (parsed.get("details") or {}).get(target_detail) or {}
-            level = detail.get("level")
-            lines = detail.get("lines")
-            if not isinstance(level, int) or not isinstance(lines, list) or not lines:
-                raise RuntimeError("定向额度预检缺少目标执行器的有效明细，拒绝放行")
-            if compat:
-                joined = " ".join(str(x) for x in lines).lower()
-                if any(bad in joined for bad in ("额度未知", "未检查", "跳过", "/usage")):
-                    raise RuntimeError("兼容 Claude 定向预检未覆盖冻结路由，拒绝放行")
-            raw_quota = raw_obj.get("quota_level")
-            effective_level = max(level, raw_quota) if isinstance(raw_quota, int) else level
-            if effective_level >= 2:
-                resume = preflight_resume_at({"providers": {target_detail: {"level": effective_level, "label": "⛔ 不可用", "lines": lines}}})
-                until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
-                self.state, self.message = "waiting", "等待额度（翻译解读）"
-                self.report("wait", "所选执行器额度不足，额度恢复后自动继续。", stage="interpret",
-                            progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": "所选执行器额度不足"}))
-                self.sleep_until(until)
-                continue
-            return
+                        raise RuntimeError("定向额度预检未覆盖冻结的 Antigravity 模型，拒绝放行")
+                elif runner_type == "opencode":
+                    specs = raw_obj.get("opencode_specs") or []
+                    if runner.get("modelId") and runner.get("modelId") not in specs:
+                        raise RuntimeError("定向额度预检未覆盖冻结的 OpenCode 模型，拒绝放行")
+                if parsed is None or parsed.get("scope_error"):
+                    raise RuntimeError(f"定向额度预检未返回有效判定（退出码 {code}）：{parsed.get('scope_error') if parsed else '判定文件缺失或格式异常'}")
+                detail = (parsed.get("details") or {}).get(target_detail) or {}
+                level = detail.get("level")
+                lines = detail.get("lines")
+                if not isinstance(level, int) or not isinstance(lines, list) or not lines:
+                    raise RuntimeError("定向额度预检缺少目标执行器的有效明细，拒绝放行")
+                if compat:
+                    joined = " ".join(str(x) for x in lines).lower()
+                    if any(bad in joined for bad in ("额度未知", "未检查", "跳过", "/usage")):
+                        raise RuntimeError("兼容 Claude 定向预检未覆盖冻结路由，拒绝放行")
+                    # 正向核验：明细必须来自本轮冻结账户的无密钥快照，而不是被脚本合并的其他账户。
+                    if isinstance(balance_payload, dict) and balance_payload.get("status") == "ok":
+                        tokens = _balance_fingerprint(balance_kind, balance_payload)
+                        if tokens:
+                            expected = balance_kind or ""
+                            if not any(token.lower() in joined for token in tokens) and not (expected and expected in joined):
+                                raise RuntimeError("兼容 Claude 定向预检的明细未覆盖冻结路由账户，拒绝放行")
+                        else:
+                            expected = balance_kind or ""
+                            other = "opencode" if expected == "deepseek" else "deepseek" if expected == "opencode" else ""
+                            if expected and expected not in joined:
+                                raise RuntimeError("兼容 Claude 定向预检的明细未覆盖冻结路由账户，拒绝放行")
+                            if other and other in joined:
+                                raise RuntimeError("兼容 Claude 定向预检合并了无关账户的余额明细，拒绝放行")
+                raw_quota = raw_obj.get("quota_level")
+                effective_level = max(level, raw_quota) if isinstance(raw_quota, int) else level
+                if effective_level >= 2:
+                    resume = preflight_resume_at({"providers": {target_detail: {"level": effective_level, "label": "⛔ 不可用", "lines": lines}}})
+                    until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
+                    self.state, self.message = "waiting", "等待额度（翻译解读）"
+                    self.report("wait", "所选执行器额度不足，额度恢复后自动继续。", stage="interpret",
+                                progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": "所选执行器额度不足"}))
+                    self.sleep_until(until)
+                    continue
+                return
+            finally:
+                if round_balance_file:
+                    try:
+                        safe_unlink(wd, "sota", round_balance_file.name)
+                    except OSError:
+                        pass
 
     def run_single_runner(self, runner, prompt, wd, short_prompt=None):
         """四家 Runner 的统一单次非交互执行与输出提取。"""
@@ -6776,8 +6993,10 @@ class Worker:
             compat = runner.get("routeId") not in (None, "native", "route-anthropic-native")
             token = key_file = None
             settings = None
+            cli_model, runtime_env = model, {}
             if compat:
                 route = self._interpretation_compat_route(runner)
+                cli_model, runtime_env = claude_route_runtime(route, model)
                 token = self.proxy.issue_token(
                     (self.topic or {}).get("publicId", ""), getattr(self, "generation", 0),
                     getattr(self, "lease_token", ""), "interpret", 1, 0, "primary-chair",
@@ -6792,20 +7011,20 @@ class Worker:
                 except OSError:
                     self.proxy.revoke_token(token)
                     raise
-                # 与 Council 兼容路由一致：经 --settings 注入回环地址与短效 apiKeyHelper，命令行不出现令牌。
+                # 与 Council 兼容路由一致：经 --settings 注入回环地址、短效 apiKeyHelper 与模型运行预算，命令行不出现令牌。
                 settings = json.dumps({
-                    "env": {"ANTHROPIC_BASE_URL": self.proxy.base_url},
+                    "env": {"ANTHROPIC_BASE_URL": self.proxy.base_url, **runtime_env},
                     "apiKeyHelper": shlex.join(["/bin/cat", str(key_file)]),
                 })
             try:
                 cmd = [CLAUDE_BIN, "--safe-mode", "--print", "--output-format", "json", "--no-session-persistence",
-                       "--setting-sources", "", "--tools", "", "--model", model, *effort_args]
+                       "--setting-sources", "", "--tools", "", "--model", cli_model, *effort_args]
                 if settings:
                     cmd += ["--settings", settings]
                 proc = run_agent(cmd, timeout=timeout, cwd=str(wd), input_text=prompt,
-                                 env=child_env(), cancelled=self.cancel.is_set)
+                                 env=quota_child_env(), cancelled=self.cancel.is_set)
                 if proc.returncode:
-                    raise RuntimeError(f"Claude 退出码 {proc.returncode}：{(proc.stderr or proc.stdout)[-800:]}")
+                    raise RuntimeError(f"Claude 退出码 {proc.returncode}：{runner_error_detail(proc)}")
                 return parse_claude_interpretation_output(proc.stdout)
             finally:
                 if token:
@@ -6820,22 +7039,24 @@ class Worker:
                    "--model", model, "-c", 'web_search="disabled"', "-"]
             if effort:
                 cmd[cmd.index("-c"):cmd.index("-c")] = ["-c", f'model_reasoning_effort="{effort}"']
-            proc = run_agent(cmd, timeout=timeout, cwd=str(wd), input_text=prompt, cancelled=self.cancel.is_set)
+            proc = run_agent(cmd, timeout=timeout, cwd=str(wd), input_text=prompt,
+                             env=quota_child_env(), cancelled=self.cancel.is_set)
             if proc.returncode:
-                raise RuntimeError(f"Codex 退出码 {proc.returncode}：{(proc.stderr or proc.stdout)[-800:]}")
+                raise RuntimeError(f"Codex 退出码 {proc.returncode}：{runner_error_detail(proc)}")
             return parse_codex_output(proc.stdout)
         if runner_type == "agy":
             cmd = ["agy", "--sandbox", "--mode", "plan", "--disable-slash-commands", "--print-timeout", f"{int(timeout)}s",
                    "--model", model, *effort_args, "--output-format", "json", "--print", short]
-            proc = run_agent(cmd, timeout=timeout, cwd=str(wd), cancelled=self.cancel.is_set)
+            proc = run_agent(cmd, timeout=timeout, cwd=str(wd),
+                             env=quota_child_env(), cancelled=self.cancel.is_set)
             if proc.returncode:
-                raise RuntimeError(f"Antigravity 退出码 {proc.returncode}：{(proc.stderr or proc.stdout)[-800:]}")
+                raise RuntimeError(f"Antigravity 退出码 {proc.returncode}：{runner_error_detail(proc)}")
             return parse_agy_output(proc.stdout)
         if runner_type == "opencode":
             major = 1
             try:
-                ver = run_agent(["opencode", "--version"], timeout=30)
-                m = re.search(r"(\d+)\.", ver.stdout or "")
+                ver = run_agent(["opencode", "--version"], timeout=30, env=quota_child_env())
+                m = re.search(r"(\d+)", ver.stdout or "")
                 major = int(m.group(1)) if m else 1
             except (OSError, subprocess.SubprocessError):
                 major = 1
@@ -6845,11 +7066,14 @@ class Worker:
                 model_flag = ["--variant", effort, "--model", model]
             else:
                 model_flag = ["--model", model]
-            cmd = ["opencode", "run", "--format", "json", *model_flag,
+            # v2 若存在共享服务，run 会附着到本任务 cgroup 之外的常驻进程；--standalone 强制本次会话独立运行。
+            mode_flag = ["--standalone"] if major >= 2 else []
+            cmd = ["opencode", "run", *mode_flag, "--format", "json", *model_flag,
                    "--file", str(wd / "input" / "source.md"), "--file", str(wd / "input" / "format-spec.md"), short]
-            proc = run_agent(cmd, timeout=timeout, cwd=str(wd), cancelled=self.cancel.is_set)
+            proc = run_agent(cmd, timeout=timeout, cwd=str(wd),
+                             env=quota_child_env(), cancelled=self.cancel.is_set)
             if proc.returncode:
-                raise RuntimeError(f"OpenCode 退出码 {proc.returncode}：{(proc.stderr or proc.stdout)[-800:]}")
+                raise RuntimeError(f"OpenCode 退出码 {proc.returncode}：{runner_error_detail(proc)}")
             return parse_opencode_output(proc.stdout)
         raise RuntimeError("未知执行器")
 
@@ -6906,7 +7130,9 @@ class Worker:
             self.report("info", f"翻译解读开始，执行器 {runner.get('runnerType')}", stage="interpret", internal=True, workdir=str(wd.relative_to(HOME)))
             self.run_interpretation_preflight(wd, runner)
             self.report("stage", "正在抓取原文", stage="fetch", progress=self.progress(wd, current="fetch"))
-            fetched = fetch_interpretation_source(data.get("sourceUrl") or data.get("sourceUrlNorm"), exa_key=os.environ.get("EXA_API_KEY", "").strip())
+            fetched = fetch_interpretation_source(data.get("sourceUrl") or data.get("sourceUrlNorm"),
+                                                  exa_key=os.environ.get("EXA_API_KEY", "").strip(),
+                                                  cancelled=self.cancel.is_set)
             if not fetched.get("ok"):
                 raise RuntimeError(fetched.get("reason") or "原文抓取失败")
             body = fetched.get("body") or ""
@@ -6926,20 +7152,23 @@ class Worker:
                 attempt += 1
                 full_prompt = self.build_interpretation_prompt(data, source_lang, body, feedback)
                 short_prompt = self.build_interpretation_short_prompt(data, source_lang, feedback)
+                failure = None
                 try:
                     text = self.run_single_runner(runner, full_prompt, wd, short_prompt=short_prompt)
                 except subprocess.TimeoutExpired as exc:
                     if self.cancel.is_set():
                         raise Cancelled() from exc
-                    raise RuntimeError(f"执行器超时（{INTERP_STAGE_TIMEOUT // 60} 分钟）") from exc
+                    failure = f"执行器超时（{INTERP_STAGE_TIMEOUT // 60} 分钟）"
                 except RuntimeError as exc:
+                    failure = str(exc)
+                if failure is not None:
                     # 仅明确命中额度特征才进入有界等待并重新定向预检，不消耗格式重试预算。
-                    if looks_like_quota_error(str(exc)):
+                    if looks_like_quota_error(failure):
                         quota_retries += 1
                         if quota_retries > INTERP_MAX_EXEC_QUOTA_RETRIES:
                             raise RuntimeError(
-                                f"定向预检反复放行但执行期连续 {quota_retries} 次报告额度不足，停止任务：{exc}"
-                            ) from exc
+                                f"定向预检反复放行但执行期连续 {quota_retries} 次报告额度不足，停止任务：{failure}"
+                            )
                         until = time.time() + RECHECK_SEC
                         self.report("wait", "执行器报告额度不足，稍后重新预检并继续。", stage="interpret",
                                     progress=self.progress(wd, current="interpret",
@@ -6948,10 +7177,10 @@ class Worker:
                         self.run_interpretation_preflight(wd, runner)
                         attempt -= 1
                         continue
-                    feedback = f"上次执行失败：{exc}"
-                    log(f"翻译解读执行失败（第 {attempt} 次）：{exc}")
+                    feedback = f"上次执行失败：{failure}"
+                    log(f"翻译解读执行失败（第 {attempt} 次）：{failure}")
                     if attempt >= INTERP_MAX_ATTEMPTS:
-                        raise
+                        raise RuntimeError(failure)
                     continue
                 try:
                     assert_contained()

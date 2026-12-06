@@ -8,6 +8,7 @@ import {
 import { validateInterpretationOutput, getInterpretationFormatSpec } from '../src/services/report-publish.js';
 import { resolveInterpretationRunners } from '../src/services/discussion-models.js';
 import { createTopicStore } from '../src/services/topics.js';
+import { buildApp } from '../src/app.js';
 
 test('原文 URL 规范化：只放行公开 HTTPS，移除 fragment 与追踪参数并稳定排序', () => {
   assert.equal(normalizeSourceUrl('https://Example.com/a/?utm_source=x&b=2&a=1#frag'), 'https://example.com/a?a=1&b=2');
@@ -112,6 +113,141 @@ test('验证码错误计次在事务内持久化，用尽后锁定', () => {
   assert.equal(db.get('SELECT verify_attempts FROM topics WHERE public_id = :pid', { pid }).verify_attempts, 5);
   assert.throws(() => topics.verifyByCode(pid, created.verifyCode), (e) => e.status === 429);
   db.close();
+});
+
+test('首次模型盘点前，缺少执行器心跳版本的原生 Runner 不得进入审批', () => {
+  const active = { protocol: 2, id: 'cfg', bindings: {
+    b1: { runnerType: 'claude', modelId: 'claude-sonnet-5-5', effort: 'high', routeId: 'native', routeRevision: '1' },
+  }, council: { seats: [{ id: 'primary-chair', bindingRef: 'b1' }] }, host: { bindingRef: 'b1' }, finalReview: { bindingRef: 'b1' }, routes: [] };
+  const discussionModels = { info: () => ({ active, inventory: null }) };
+  const none = resolveInterpretationRunners({ discussionModels, worker: null });
+  assert.equal(none.find((x) => x.runnerType === 'claude').enabled, false);
+  assert.match(none.find((x) => x.runnerType === 'claude').reason, /尚未上报该 CLI 的有效版本/);
+  const reported = resolveInterpretationRunners({ discussionModels, worker: { agents: { claude: '2.1' } } });
+  assert.equal(reported.find((x) => x.runnerType === 'claude').enabled, true);
+  // 审批与重排都经过同一份 runnerOptions：缺心跳版本时不得放行从未上报可用的 Runner。
+  const db = openDb(':memory:');
+  const audit = [];
+  const topics = createTopicStore(db, { audit: (...args) => audit.push(args), discussionModels });
+  const created = topics.createInterpretation({
+    title: '解读', email: 'gate@example.com', sourceUrl: 'https://example.com/gate',
+    sourceUrlNorm: 'https://example.com/gate', sourceItemKey: 'brief#gate', sourceSnapshot: { briefingSlug: 'brief', itemId: 'gate' },
+  });
+  db.run("UPDATE topics SET status = 'pending' WHERE id = :id", { id: created.topic.id });
+  assert.throws(() => topics.approve(created.topic.id, 'admin', { runner: 'claude', runnerOptions: none }), /尚未上报/);
+  db.run("UPDATE topics SET status = 'failed' WHERE id = :id", { id: created.topic.id });
+  assert.throws(() => topics.requeue(created.topic.id, 'admin', '', { runner: 'claude', runnerOptions: none }), /尚未上报/);
+  const codexOption = { runnerType: 'codex', enabled: true, reason: '', binding: {
+    runnerType: 'codex', modelId: 'gpt-6.1-sol', effort: 'high', routeId: 'native', routeRevision: '1',
+    originVendor: 'openai', modelFamily: 'gpt', canonicalOriginKey: 'openai:gpt', originAssurance: 'approved-route', route: null,
+  } };
+  const retried = topics.requeue(created.topic.id, 'admin', '', { runner: 'codex', runnerOptions: [codexOption] });
+  assert.equal(retried.runner_type, 'codex', '失败/取消后重新排队可改选 Runner');
+  assert.equal(JSON.parse(retried.runner_snapshot).modelId, 'gpt-6.1-sol');
+  db.close();
+});
+
+test('领取协议分流：协议不兼容空队列 409，执行器未就绪保持空任务，新执行器仍可领取解读', () => {
+  const db = openDb(':memory:');
+  const discussionModels = {
+    active: () => ({ protocol: 2, id: 'cfg', bindings: {}, council: { seats: [] }, host: {}, finalReview: {} }),
+    snapshot: () => ({}), info: () => ({}),
+  };
+  const topics = createTopicStore(db, { audit: () => {}, discussionModels });
+  assert.throws(() => topics.claim({ protocolIncompatible: true }), (e) => e.status === 409 && /协议/.test(e.message));
+  assert.equal(topics.claim({ protocolIncompatible: true, councilReady: false }), null, '执行器未就绪优先返回空任务');
+  assert.throws(() => topics.claim({ needsRevalidation: true }), (e) => e.status === 409 && /账号或认证环境已变化/.test(e.message));
+  const created = topics.createInterpretation({
+    title: '解读', email: 'a@example.com', sourceUrl: 'https://example.com/a',
+    sourceUrlNorm: 'https://example.com/a', sourceItemKey: 'brief#1', sourceSnapshot: { briefingSlug: 'brief', itemId: '1' },
+  });
+  db.run("UPDATE topics SET status = 'queued', queued_at = datetime('now'), runner_type = 'claude', runner_snapshot = :snap WHERE id = :id",
+    { id: created.topic.id, snap: JSON.stringify({ runnerType: 'claude', modelId: 'claude-sonnet-5-5', routeId: 'native' }) });
+  const claimed = topics.claim({ interpretationProtocol: 1, protocolIncompatible: true,
+    readiness: { runners: { claude: true }, claudeNativeLoggedIn: true } });
+  assert.equal(claimed.topic.id, created.topic.id, '新执行器不受 Council 协议不兼容阻断，应领取就绪的解读任务');
+  db.close();
+});
+
+test('来源键去重不依赖报告当前分类：改分类后仍凭已落库来源键拦截', () => {
+  const db = openDb(':memory:');
+  const topics = createTopicStore(db, { audit: () => {}, discussionModels: null });
+  db.run(`INSERT INTO reports(slug, short_code, source_key, title, category, tags, status, visibility, source_url_norm, created_at, updated_at)
+    VALUES('changed', 'sc', 'changed', '改分类报告', 'discussion', '[]', 'published', 'public', 'https://example.com/a', '2026-12-06', '2026-12-06')`);
+  const dup = topics.findInterpretationDuplicate({ sourceUrlNorm: 'https://example.com/a' });
+  assert.equal(dup.kind, 'published');
+  assert.equal(dup.slug, 'changed');
+  db.close();
+});
+
+test('解读任务仍有关联待审草稿时拒绝删除，丢弃草稿后放行', () => {
+  const db = openDb(':memory:');
+  const topics = createTopicStore(db, { audit: () => {}, discussionModels: null });
+  const created = topics.createInterpretation({
+    title: '解读', email: 'remove@example.com', sourceUrl: 'https://example.com/remove',
+    sourceUrlNorm: 'https://example.com/remove', sourceItemKey: 'brief#remove', sourceSnapshot: { briefingSlug: 'brief', itemId: 'remove' },
+  });
+  db.run("UPDATE topics SET status = 'completed' WHERE id = :id", { id: created.topic.id });
+  db.run(`INSERT INTO drafts(id, source_name, raw, meta, target_report_id, origin, created_at, updated_at, created_by)
+    VALUES('draft-x', 'x.md', '# x', :meta, NULL, 'topic', '2026-12-06', '2026-12-06', 'worker:interpretation')`,
+  { meta: JSON.stringify({ topicId: created.topic.id, topicPublicId: created.topic.public_id, topicKind: 'interpretation' }) });
+  assert.throws(() => topics.remove(created.topic.id, 'admin'), /关联待审草稿/);
+  db.run("DELETE FROM drafts WHERE id = 'draft-x'");
+  topics.remove(created.topic.id, 'admin');
+  assert.equal(topics.get(created.topic.id), null);
+  db.close();
+});
+
+test('站内解读 complete：格式不通过 422 不建稿，通过后完成并生成待审草稿', async () => {
+  const db = openDb(':memory:');
+  const app = buildApp({ db, config: {
+    adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret', secureCookies: false,
+    dbPath: ':memory:', workerToken: 'worker-token', publicUrl: 'https://reports.test',
+  } });
+  await app.ready();
+  const worker = { authorization: 'Bearer worker-token' };
+  try {
+    const created = app.topics.createInterpretation({
+      title: '资讯解读', email: 'interp@example.com', sourceUrl: 'https://example.com/article',
+      sourceUrlNorm: 'https://example.com/article', sourceItemKey: 'brief#item-1',
+      sourceSnapshot: { briefingSlug: 'brief', itemId: 'item-1', briefingTitle: '简报' },
+    });
+    const id = created.topic.id;
+    db.run("UPDATE topics SET status = 'queued', queued_at = datetime('now'), runner_type = 'claude', runner_snapshot = :snap WHERE id = :id",
+      { id, snap: JSON.stringify({ runnerType: 'claude', modelId: 'claude-sonnet-5-5', routeId: 'native' }) });
+    const claimRes = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker, payload: {
+      modelConfigProtocol: 2, interpretationProtocol: 1,
+      readiness: { runners: { claude: true }, claudeNativeLoggedIn: true },
+    } });
+    assert.equal(claimRes.statusCode, 200, claimRes.body);
+    const claim = claimRes.json();
+    assert.equal(claim.topic.kind, 'interpretation');
+    assert.equal(claim.topic.interpretation.sourceUrlNorm, 'https://example.com/article');
+    const invalid = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker, payload: {
+      markdown: '```en\nEnglish only\n```\n\n中文', sourceLang: 'en',
+      generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken,
+    } });
+    assert.equal(invalid.statusCode, 422);
+    assert.equal(invalid.json().code, 'INTERPRETATION_FORMAT_INVALID');
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0, '权威校验失败不得建稿');
+    assert.equal(app.topics.get(id).status, 'discussing', '失败后任务保持 discussing 可重交');
+    const valid = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker, payload: {
+      markdown: '# 中文解读\n\n' + '这是中文解读正文。'.repeat(30), sourceLang: 'zh',
+      generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken,
+    } });
+    assert.equal(valid.statusCode, 200, valid.body);
+    assert.equal(valid.json().status, 'completed');
+    assert.ok(valid.json().draftId);
+    const draft = db.get('SELECT * FROM drafts WHERE id = :id', { id: valid.json().draftId });
+    const meta = JSON.parse(draft.meta);
+    assert.equal(meta.topicKind, 'interpretation');
+    assert.equal(meta.interpretationSourceUrlNorm, 'https://example.com/article');
+    assert.equal(draft.target_report_id, null, '解读任务来源草稿固定新建报告');
+    assert.equal(app.topics.findInterpretationDuplicate({ sourceUrlNorm: 'https://example.com/article' }).kind, 'draft_pending');
+  } finally {
+    await app.close();
+    db.close();
+  }
 });
 
 test('生效 v2 的 OpenCode 绑定返回带命名空间的派发模型', () => {

@@ -1,9 +1,12 @@
 import gzip
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import worker  # noqa: E402
@@ -37,7 +40,11 @@ class InterpretationSourceTest(unittest.TestCase):
         self.assertFalse(ok)
 
     def test_validate_extracted_source_accepts_real_article(self):
-        body = "\n".join("这是一个足够长的技术段落，用于验证正文有效性。" * 3 for _ in range(8))
+        # 实质正文按去重后段落计：每段内容必须不同，不能用重复段落堆长度。
+        body = "\n".join(
+            f"第{i}段技术分析讨论模型推理、上下文窗口、缓存命中与工具调用的具体取舍，并给出可复核的观测数据。"
+            for i in range(8)
+        )
         ok, reason = worker.validate_extracted_source(body)
         self.assertTrue(ok, reason)
 
@@ -54,6 +61,18 @@ class InterpretationSourceTest(unittest.TestCase):
     def test_gunzip_limited_rejects_bomb(self):
         raw = gzip.compress(b"a" * (worker.INTERP_MAX_BYTES + 1024))
         self.assertIsNone(worker._gunzip_limited(raw, worker.INTERP_MAX_BYTES))
+
+    def test_rejects_long_paywall_tail_even_with_many_paragraphs(self):
+        paragraphs = [
+            f"Paragraph {i} explains a distinct technical observation with enough unique wording about distributed systems, "
+            f"storage engines, consistency trade-offs and benchmark methodology for verification."
+            for i in range(12)
+        ]
+        body = "\n".join(paragraphs + ["Subscribe to continue reading"])
+        self.assertGreater(len(body.replace(" ", "")), 3000)
+        ok, reason = worker.validate_extracted_source(body, visible_text=body)
+        self.assertFalse(ok)
+        self.assertIn("付费墙", reason)
 
 
 class FenceTest(unittest.TestCase):
@@ -77,6 +96,17 @@ class FenceTest(unittest.TestCase):
         self.assertTrue(ok, reason)
         self.assertFalse(clean.startswith("```markdown"))
         self.assertEqual(worker.Worker.extract_report_h1(clean, "回退"), "标题")
+
+    def test_chinese_ignores_code_urls_like_site_language_profile(self):
+        body = ("这是中文技术解读正文，讨论缓存、并发和索引。\n\n" * 30
+                + "```python\nprint('only code not counted')\n```\n\n"
+                + "`inline_code_only`\n\nhttps://example.com/very/long/url\n")
+        ok, reason, _, _ = worker.check_interpretation_fences(body, "zh")
+        self.assertTrue(ok, reason)
+        code_only = "```python\n" + "print('code')\n" * 100 + "```\n\nhttps://example.com/x"
+        bad, bad_reason, _, _ = worker.check_interpretation_fences(code_only, "zh")
+        self.assertFalse(bad)
+        self.assertIn("中文", bad_reason)
 
 
 class OutputParserTest(unittest.TestCase):
@@ -104,25 +134,61 @@ class OutputParserTest(unittest.TestCase):
         self.assertEqual(worker.parse_opencode_output(raw), "甲乙")
 
 
+class RunnerCommandTest(unittest.TestCase):
+    def test_opencode_v2_adds_standalone_and_keeps_v1_compatible(self):
+        w = worker.Worker()
+        wd = Path(tempfile.mkdtemp())
+        calls = []
+
+        def fake_agent(cmd, timeout, **kwargs):
+            calls.append(list(cmd))
+            if cmd[:2] == ["opencode", "--version"]:
+                return subprocess.CompletedProcess(cmd, 0, "2.0.1\n", "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "text", "part": {"text": "正文"}}) + "\n", "")
+
+        with mock.patch.object(worker, "run_agent", side_effect=fake_agent):
+            self.assertEqual(w.run_single_runner({"runnerType": "opencode", "modelId": "m", "effort": "high"}, "p", wd, short_prompt="s"), "正文")
+        self.assertIn("--standalone", calls[-1])
+        calls.clear()
+
+        def fake_v1(cmd, timeout, **kwargs):
+            calls.append(list(cmd))
+            if cmd[:2] == ["opencode", "--version"]:
+                return subprocess.CompletedProcess(cmd, 0, "1.9.0\n", "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "text", "part": {"text": "正文"}}) + "\n", "")
+
+        with mock.patch.object(worker, "run_agent", side_effect=fake_v1):
+            self.assertEqual(w.run_single_runner({"runnerType": "opencode", "modelId": "m", "effort": "high"}, "p", wd, short_prompt="s"), "正文")
+        self.assertNotIn("--standalone", calls[-1])
+        self.assertIn("--variant", calls[-1])
+
+
 class SeatsConfigTest(unittest.TestCase):
-    def test_locked_v2_structure_and_roles(self):
+    def test_locked_v2_structure_and_roles_for_all_four_runners(self):
         defaults = json.loads(worker.MODEL_DEFAULTS.read_text())
-        runner = {
-            "runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
-            "upstreamProviderId": "opencode-go", "routeId": "native",
-            "originVendor": "zhipu", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm",
-            "originAssurance": "approved-route",
-        }
-        seats_doc, plan = worker.build_interpretation_seats_config(runner, defaults)
-        self.assertEqual(seats_doc["version"], 1)
-        self.assertEqual(len(seats_doc["seats"]), 5)
-        self.assertIsInstance(plan, list)
-        self.assertEqual(len(plan), 6)
-        self.assertEqual(plan[-1]["seat"], "chair-synthesis")
-        for seat in seats_doc["seats"]:
-            self.assertIn("votingPolicy", seat)
-            self.assertEqual(seat["model"], "opencode-go/glm-5.3")
-            self.assertEqual(seat["modelFamily"], "glm")
+        runners = [
+            {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high", "routeId": "native", "routeRevision": "1",
+             "originVendor": "anthropic", "modelFamily": "claude", "canonicalOriginKey": "anthropic:claude", "originAssurance": "approved-route"},
+            {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high", "routeId": "native", "routeRevision": "1",
+             "originVendor": "openai", "modelFamily": "gpt", "canonicalOriginKey": "openai:gpt", "originAssurance": "approved-route"},
+            {"runnerType": "agy", "modelId": "gemini-3.8-flash-high", "effort": "high", "routeId": "native", "routeRevision": "1",
+             "originVendor": "google", "modelFamily": "gemini", "canonicalOriginKey": "google:gemini", "originAssurance": "approved-route"},
+            {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+             "upstreamProviderId": "opencode-go", "routeId": "native", "routeRevision": "1",
+             "originVendor": "zhipu", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm", "originAssurance": "approved-route"},
+        ]
+        for runner in runners:
+            with self.subTest(runner=runner["runnerType"]):
+                seats_doc, plan = worker.build_interpretation_seats_config(runner, defaults)
+                self.assertEqual(seats_doc["version"], 1)
+                self.assertEqual(len(seats_doc["seats"]), 5)
+                self.assertIsInstance(plan, list)
+                self.assertEqual(len(plan), 6)
+                self.assertEqual(plan[-1]["seat"], "chair-synthesis")
+                for seat in seats_doc["seats"]:
+                    self.assertIn("votingPolicy", seat)
+                    self.assertEqual(seat["model"], runner["modelId"])
+                    self.assertEqual(seat["modelFamily"], runner["modelFamily"])
 
 
 class PreflightSnapshotTest(unittest.TestCase):
@@ -135,6 +201,217 @@ class PreflightSnapshotTest(unittest.TestCase):
         self.assertEqual(merged["providers"]["Claude"]["level"], 0)
         self.assertEqual(merged["providers"]["Claude"]["checkedAt"], "2026-01-02T00:00:00Z")
         self.assertEqual(merged["providers"]["OpenCode"]["checkedAt"], "2026-01-01T00:00:00Z")
+
+    def test_merge_backfills_legacy_checked_at(self):
+        prev = {"at": "2026-01-01T00:00:00Z", "providers": {"Claude": {"level": 1, "label": "有风险", "lines": ["a"]},
+                                                           "OpenCode": {"level": 0, "label": "可用", "lines": ["b"]}}}
+        parsed = {"providers": {"Claude": {"level": 0, "label": "可用", "lines": ["c"]}}}
+        merged = worker.merge_preflight_snapshot(prev, parsed, checked_providers=["Claude"],
+                                                 at="2026-01-02T00:00:00Z", stage="interpret", code=0)
+        self.assertEqual(merged["providers"]["OpenCode"]["checkedAt"], "2026-01-01T00:00:00Z")
+
+
+class StructuredErrorTest(unittest.TestCase):
+    def test_claude_is_error_keeps_structured_text(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            worker.parse_claude_interpretation_output(json.dumps({"is_error": True, "result": "You've hit your usage limit"}))
+        self.assertIn("usage limit", str(ctx.exception))
+
+    def test_agy_failure_keeps_structured_text(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            worker.parse_agy_output(json.dumps({"status": "FAILED", "error": "QUOTA_EXHAUSTED"}))
+        self.assertIn("QUOTA_EXHAUSTED", str(ctx.exception))
+
+    def test_invalid_json_is_runtime_error(self):
+        for parser in (worker.parse_claude_interpretation_output, worker.parse_agy_output):
+            with self.assertRaises(RuntimeError):
+                parser("not-json")
+
+    def test_runner_error_detail_keeps_both_streams(self):
+        proc = subprocess.CompletedProcess([], 1, '{"error":"QUOTA_EXHAUSTED"}', "ordinary log line")
+        detail = worker.runner_error_detail(proc)
+        self.assertIn("QUOTA_EXHAUSTED", detail)
+        self.assertIn("ordinary log line", detail)
+
+
+class BalanceSnapshotTest(unittest.TestCase):
+    def test_sanitize_drops_upstream_error_and_credentials(self):
+        raw = {
+            "is_available": True,
+            "api_key": "SENTINEL_CREDENTIAL_VALUE",
+            "error": "upstream echoed SENTINEL_CREDENTIAL_VALUE",
+            "balance_infos": [{"currency": "CNY", "total_balance": "100.00", "prompt": "SENTINEL_CREDENTIAL_VALUE"}],
+        }
+        clean = worker.sanitize_balance_snapshot(raw)
+        text = json.dumps(clean)
+        self.assertNotIn("SENTINEL_CREDENTIAL_VALUE", text)
+        self.assertNotIn("error", clean)
+        self.assertEqual(clean["balance_infos"][0]["total_balance"], "100.00")
+
+    def test_balance_fingerprint_uses_frozen_account_values(self):
+        payload = {"status": "ok", "balance": {"balance_infos": [{"total_balance": "100.00"}]}}
+        self.assertIn("100.00", worker._balance_fingerprint("deepseek", payload))
+        payload = {"status": "ok", "balance": {"data": {"rolling_5h": {"used_percent": 10.0}}}}
+        self.assertIn("10.0", worker._balance_fingerprint("opencode", payload))
+
+
+class CompatRouteGuardTest(unittest.TestCase):
+    def route(self):
+        return {"id": "route-opencode-compat", "version": "3", "endpoint": "https://opencode.example",
+                "credentialRef": "cred-oc", "originVendor": "deepseek", "modelFamily": "deepseek",
+                "models": {"deepseek-v4-pro": {"upstreamModel": "deepseek-v4-pro", "originVendor": "deepseek", "modelFamily": "deepseek"}}}
+
+    def runner(self):
+        route = self.route()
+        return {"runnerType": "claude", "modelId": "deepseek-v4-pro", "routeId": route["id"], "routeRevision": "3",
+                "route": {"id": route["id"], "version": "3", "endpoint": route["endpoint"], "credentialRef": route["credentialRef"],
+                          "models": route["models"]}}
+
+    def test_requires_local_registration(self):
+        with mock.patch.object(worker, "load_registered_routes", return_value=[]):
+            with self.assertRaises(RuntimeError):
+                worker.Worker()._interpretation_compat_route(self.runner())
+
+    def test_rejects_endpoint_or_model_mapping_drift(self):
+        changed = self.route()
+        changed["endpoint"] = "https://other.example"
+        with mock.patch.object(worker, "load_registered_routes", return_value=[changed]):
+            with self.assertRaises(RuntimeError):
+                worker.Worker()._interpretation_compat_route(self.runner())
+        changed = self.route()
+        changed["models"]["deepseek-v4-pro"]["upstreamModel"] = "different-model"
+        with mock.patch.object(worker, "load_registered_routes", return_value=[changed]):
+            with self.assertRaises(RuntimeError):
+                worker.Worker()._interpretation_compat_route(self.runner())
+
+    def test_accepts_matching_registration(self):
+        with mock.patch.object(worker, "load_registered_routes", return_value=[self.route()]):
+            self.assertEqual(worker.Worker()._interpretation_compat_route(self.runner())["id"], "route-opencode-compat")
+
+
+class InterpretationPreflightTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        (self.home / "scripts").mkdir(parents=True)
+        (self.home / "scripts" / "quota-preflight.sh").write_text("#!/bin/bash\nexit 0\n")
+        self.wd = self.home / "debates" / "001-sota-interp"
+        self.wd.mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_isolates_balance_sources_and_clears_temp_snapshot(self):
+        route = CompatRouteGuardTest().route()
+        runner = {"runnerType": "claude", "modelId": "deepseek-v4-pro", "routeId": route["id"], "routeRevision": "3",
+                  "route": {"id": route["id"], "version": "3", "endpoint": route["endpoint"], "credentialRef": route["credentialRef"]}}
+        captured = {}
+
+        def fake_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None):
+            if cmd and cmd[0] == "sh":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            captured["cmd"] = list(cmd)
+            captured["env"] = dict(env or {})
+            path = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("QUOTA_RESULT_FILE="))
+            Path(path).write_text(json.dumps({
+                "providers": ["claude"], "seat_level": 0, "quota_level": 0, "config_level": 0, "overall": 0,
+                "details": {"Claude": {"level": 0, "lines": ["OpenCode 冻结账户余额 10.0% 可用"]}},
+            }), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "Claude：✅ 可用\n", "")
+
+        w = worker.Worker()
+        w.proxy = mock.MagicMock()
+        base_env = {"OPENCODE_BALANCE_FILE": "/unrelated", "DEEPSEEK_BALANCE_FILE": "/unrelated",
+                    "QUOTA_DEEPSEEK_BALANCE_FILE": "/unrelated", "QUOTA_DEEPSEEK_API_KEY": "secret",
+                    "DEEPSEEK_API_KEY": "secret", "OPENCODE_API_KEY": "secret", "ANTHROPIC_API_KEY": "secret"}
+        with mock.patch.object(worker, "HOME", self.home), \
+             mock.patch.object(w, "_interpretation_compat_route", return_value=route), \
+             mock.patch.object(w, "_interpretation_balance_payload", return_value=(
+                 "opencode", {"status": "ok", "balance": {"data": {"rolling_5h": {"used_percent": 10.0}}}})), \
+             mock.patch.object(worker, "build_interpretation_seats_config", return_value=({"version": 1, "seats": []}, [])), \
+             mock.patch.object(worker, "run_agent", side_effect=fake_agent), \
+             mock.patch.dict(os.environ, base_env, clear=False):
+            w.run_interpretation_preflight(self.wd, runner)
+        joined_cmd = " ".join(captured["cmd"])
+        self.assertIn("OPENCODE_BALANCE_FILE=", joined_cmd)
+        self.assertNotIn("DEEPSEEK_BALANCE_FILE=", joined_cmd)
+        self.assertIn("-u QUOTA_DEEPSEEK_API_KEY", joined_cmd)
+        for key in ("DEEPSEEK_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "QUOTA_DEEPSEEK_BALANCE_FILE"):
+            self.assertNotIn(key, captured["env"])
+        # 本轮临时余额快照用完即删，不留在模型用户可读目录。
+        self.assertEqual(list((self.wd / "sota").glob("interp-*-balance-*.json")), [])
+
+    def test_exhausted_balance_merges_snapshot_before_waiting(self):
+        route = CompatRouteGuardTest().route()
+        runner = {"runnerType": "claude", "modelId": "deepseek-v4-pro", "routeId": route["id"], "routeRevision": "3",
+                  "route": {"id": route["id"], "version": "3", "endpoint": route["endpoint"], "credentialRef": route["credentialRef"]}}
+        w = worker.Worker()
+        w.proxy = mock.MagicMock()
+        w.preflight = {"at": "2026-01-01T00:00:00Z", "providers": {"OpenCode": {"level": 0, "label": "可用", "lines": ["b"]}}}
+
+        def stop_wait(_until):
+            raise RuntimeError("stop-after-wait")
+
+        with mock.patch.object(worker, "HOME", self.home), \
+             mock.patch.object(w, "_interpretation_compat_route", return_value=route), \
+             mock.patch.object(w, "_interpretation_balance_payload", return_value=(
+                 "deepseek", {"status": "ok", "balance": {"is_available": False, "balance_infos": []}})), \
+             mock.patch.object(worker, "build_interpretation_seats_config", return_value=({"version": 1, "seats": []}, [])), \
+             mock.patch.object(worker, "run_agent", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             mock.patch.object(w, "sleep_until", side_effect=stop_wait), \
+             mock.patch.object(w, "report"):
+            with self.assertRaises(RuntimeError):
+                w.run_interpretation_preflight(self.wd, runner)
+        self.assertEqual(w.preflight["providers"]["Claude"]["level"], 2)
+        self.assertTrue(w.preflight["providers"]["Claude"].get("checkedAt"))
+        self.assertNotEqual(w.preflight["providers"]["Claude"]["checkedAt"], "2026-01-01T00:00:00Z")
+        self.assertEqual(w.preflight["providers"]["OpenCode"]["checkedAt"], "2026-01-01T00:00:00Z")
+
+    def topic(self):
+        return {"id": 1, "publicId": "interp-1", "title": "解读", "kind": "interpretation",
+                "interpretation": {"sourceUrl": "https://example.com/a", "sourceUrlNorm": "https://example.com/a",
+                                   "runner": {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "routeId": "native"},
+                                   "formatSpec": {"spec_markdown": "# 规约"}}}
+
+    def test_source_fetch_failure_never_starts_runner(self):
+        w = worker.Worker()
+        w.proxy = mock.MagicMock()
+        w.generation, w.lease_token = 1, "lease"
+        w.report = mock.MagicMock()
+        w.run_interpretation_preflight = mock.MagicMock()
+        runner = mock.MagicMock()
+        with mock.patch.object(worker, "HOME", self.home), \
+             mock.patch.object(worker, "ensure_workdir", return_value=self.wd), \
+             mock.patch.object(worker, "fetch_interpretation_source", return_value={"ok": False, "reason": "登录墙"}), \
+             mock.patch.object(w, "run_single_runner", runner), \
+             mock.patch.object(worker, "api_retry") as fail_api:
+            w.run_interpretation_topic(self.topic())
+        runner.assert_not_called()
+        fail_api.assert_called_once()
+        self.assertIn("/fail", fail_api.call_args[0][1])
+
+    def test_complete_returns_fenced_output_with_source_language(self):
+        w = worker.Worker()
+        w.proxy = mock.MagicMock()
+        w.generation, w.lease_token = 1, "lease"
+        w.report = mock.MagicMock()
+        w.run_interpretation_preflight = mock.MagicMock()
+        text = "# 双语解读\n\n```en\nEnglish body\n```\n\n```zh\n中文正文\n```\n"
+        completed = {}
+        def fake_api(method, path, payload=None, timeout=30):
+            if path.endswith("/complete"):
+                completed.update(payload or {})
+                return {"ok": True}
+            return {}
+        with mock.patch.object(worker, "HOME", self.home), \
+             mock.patch.object(worker, "ensure_workdir", return_value=self.wd), \
+             mock.patch.object(worker, "assert_contained"), \
+             mock.patch.object(worker, "fetch_interpretation_source", return_value={"ok": True, "body": "English article body " * 30, "method": "direct"}), \
+             mock.patch.object(w, "run_single_runner", return_value=text), \
+             mock.patch.object(worker, "api", side_effect=fake_api):
+            w.run_interpretation_topic(self.topic())
+        self.assertEqual(completed.get("sourceLang"), "en")
+        self.assertIn("```en", completed.get("markdown", ""))
 
 
 if __name__ == "__main__":

@@ -271,8 +271,10 @@ export function createTopicStore(db, { audit, discussionModels }) {
 
     // 1. 已发布 / 待上架解读报告
     if (norm) {
+      // 已落库的来源键与报告状态独立去重：即使审核时改过分类或原 topics 行已删除，
+      // 只要报告仍持有该来源键（含待上架），就不能再次提交同一原文。
       const report = db.get(`SELECT id, slug, title, status, visibility FROM reports
-        WHERE source_url_norm = :norm AND category = 'interpretation'
+        WHERE source_url_norm = :norm
           AND status IN ('published', 'draft') ORDER BY id DESC LIMIT 1`, { norm });
       if (report) {
         if (report.status === 'published') {
@@ -886,11 +888,20 @@ export function createTopicStore(db, { audit, discussionModels }) {
     return Array.isArray(allowlist) && allowlist.some((item) => matchValidationItem(item, t, digest));
   }
 
-  function claim({ interpretationProtocol = 0, readiness = null, councilBlocked = false, councilReady = true } = {}) {
+  function claim({ interpretationProtocol = 0, readiness = null, protocolIncompatible = false, needsRevalidation = false, councilReady = true } = {}) {
     return db.tx(() => {
       const gate = getMaintenanceGate();
       if (gate.mode === 'maintenance') return null;
       const newInterpreter = Number(interpretationProtocol) >= 1;
+      const protocolError = () => new UserError('执行器模型配置协议版本不兼容，请升级执行器后重试', 409);
+      const revalidationError = () => new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
+      // 未领取到任何就绪任务时，按各自原因返回 409；执行器未就绪（councilReady=false）保持空任务轮询。
+      const blockedCouncilError = () => {
+        if (!councilReady) return null;
+        if (protocolIncompatible) return protocolError();
+        if (needsRevalidation) return revalidationError();
+        return null;
+      };
 
       // 所选 Runner 就绪检查：未选中的 Runner、Council 全局状态均不阻断解读任务
       const runnerReady = (t) => {
@@ -927,7 +938,9 @@ export function createTopicStore(db, { audit, discussionModels }) {
             isValidation = true;
           } else {
             // 与普通模式一致：封闭验收不得绕过 Council 的协议/再验证/就绪门禁。
-            if (councilBlocked || !councilReady) return null;
+            if (!councilReady) return null;
+            if (protocolIncompatible) throw protocolError();
+            if (needsRevalidation) throw revalidationError();
             const saved = db.get('SELECT * FROM topic_model_configs WHERE topic_id = :id', { id: active.id });
             let cfg = saved ? JSON.parse(saved.snapshot) : null;
             if (!cfg) cfg = discussionModels?.snapshot(active);
@@ -949,7 +962,6 @@ export function createTopicStore(db, { audit, discussionModels }) {
           const queuedList = db.all("SELECT * FROM topics WHERE status = 'queued' ORDER BY queued_at, id");
           const activeCfg = discussionModels?.active();
           const activeDigest = computeConfigDigest(activeCfg);
-          let blockedCouncil = false;
 
           for (const q of queuedList) {
             if (q.kind === 'interpretation') {
@@ -966,8 +978,8 @@ export function createTopicStore(db, { audit, discussionModels }) {
               }
               continue;
             }
-            if (councilBlocked) { blockedCouncil = true; continue; }
             if (!councilReady) continue;
+            if (protocolIncompatible || needsRevalidation) continue;
             const saved = db.get('SELECT * FROM topic_model_configs WHERE topic_id = :id', { id: q.id });
             const candidateDigest = saved
               ? computeConfigDigest(JSON.parse(saved.snapshot))
@@ -986,7 +998,8 @@ export function createTopicStore(db, { audit, discussionModels }) {
             }
           }
           if (!chosen) {
-            if (blockedCouncil) throw new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
+            const err = blockedCouncilError();
+            if (err) throw err;
             return null;
           }
         }
@@ -1002,8 +1015,9 @@ export function createTopicStore(db, { audit, discussionModels }) {
             chosenDigest = null;
             isValidation = isValidationTopic(active.id, active.public_id);
           } else {
-            if (councilBlocked) throw new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
             if (!councilReady) return null;
+            if (protocolIncompatible) throw protocolError();
+            if (needsRevalidation) throw revalidationError();
             chosen = active;
             isFresh = false;
             chosenConfig = discussionModels?.snapshot(active);
@@ -1013,7 +1027,6 @@ export function createTopicStore(db, { audit, discussionModels }) {
           }
         } else {
           const queuedList = db.all("SELECT * FROM topics WHERE status = 'queued' ORDER BY queued_at, id");
-          let blockedCouncil = false;
           for (const next of queuedList) {
             // 与模型快照同口径：已有 started_at/workdir 的是重新排队续做，不是首次开始
             const resumed = Boolean(next.started_at || next.workdir);
@@ -1028,8 +1041,8 @@ export function createTopicStore(db, { audit, discussionModels }) {
               isValidation = isValidationTopic(chosen.id, chosen.public_id);
               break;
             }
-            if (councilBlocked) { blockedCouncil = true; continue; }
             if (!councilReady) continue;
+            if (protocolIncompatible || needsRevalidation) continue;
             isResumed = resumed;
             chosenConfig = discussionModels?.snapshot(next, { fresh: !resumed });
             chosenDigest = computeConfigDigest(chosenConfig);
@@ -1040,7 +1053,8 @@ export function createTopicStore(db, { audit, discussionModels }) {
             break;
           }
           if (!chosen) {
-            if (blockedCouncil) throw new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
+            const err = blockedCouncilError();
+            if (err) throw err;
             return null;
           }
         }

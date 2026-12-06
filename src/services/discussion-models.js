@@ -362,7 +362,11 @@ export function resolveInterpretationRunners({ discussionModels, worker } = {}) 
     if (!compatClaude) {
       if (inv && inv.status === 'unauthenticated') return disabled('执行器当前未认证该 CLI');
       if (inventory === null) {
-        // 尚未首次盘点：仅放行已报出有效版本号的 CLI（上方 agents 门禁已覆盖缺失）
+        // 首次盘点前：即便存在生效绑定，也必须由执行器心跳报出有效 CLI 版本，禁止把从未上报可用的原生 Runner 放进审批。
+        const version = agents?.[runnerType];
+        if (!agents || !version || version === '未知' || version === '未安装') {
+          return disabled('执行器尚未上报该 CLI 的有效版本，请等待执行器上线');
+        }
       } else if (!inv || inv.stale === true || inv.status !== 'ok') {
         return disabled('模型目录已过期或失败，请先刷新模型目录');
       }

@@ -830,17 +830,20 @@ export function createTopicRoutes(d) {
         const activeCfg = discussionModels.active();
         const activeProto = activeCfg.protocol || 1;
         const workerProto = req.body?.modelConfigProtocol || 0;
-        // 需重新验证配置或协议不兼容必须 409 提示；仅「模型环境未就绪」应返回空任务让执行器继续轮询。
-        let councilBlocked = !!info.needsRevalidation;
+        // 协议不兼容与账号环境需重验是两种不同原因，分别返回各自的 409 文案；
+        // 仅「模型环境未就绪」返回空任务，让执行器继续轮询。
+        const needsRevalidation = !!info.needsRevalidation;
+        let protocolIncompatible = false;
         if (!(activeProto === 1 && activeCfg.id === 'default')) {
-          if (activeProto === 2 && workerProto < 2) councilBlocked = true;
-          if (activeProto === 1 && workerProto < 1) councilBlocked = true;
+          if (activeProto === 2 && workerProto < 2) protocolIncompatible = true;
+          if (activeProto === 1 && workerProto < 1) protocolIncompatible = true;
         }
         const councilReady = req.body?.readiness?.council?.ok !== false;
         const res = topics.claim({
           interpretationProtocol: req.body?.interpretationProtocol || 0,
           readiness: req.body?.readiness && typeof req.body.readiness === 'object' ? req.body.readiness : null,
-          councilBlocked,
+          protocolIncompatible,
+          needsRevalidation,
           councilReady,
         });
         if (!res) return { topic: null };

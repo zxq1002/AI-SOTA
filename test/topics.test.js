@@ -830,6 +830,11 @@ function dropReviewSchema(db) {
   for (const name of ['rules_scan_insert','rules_scan_update','rules_scan_delete','whitelist_scan_insert','whitelist_scan_update','whitelist_scan_delete']) db.exec(`DROP TRIGGER IF EXISTS ${name}`);
   for (const name of ['briefing_oauth_codes','briefing_oauth_tokens','briefing_oauth_grants','briefing_oauth_clients','briefing_versions','briefings','briefing_tokens','briefing_feeds','briefing_channels']) db.exec(`DROP TABLE IF EXISTS ${name}`);
   db.exec("DELETE FROM meta WHERE key IN ('scan_config_revision','briefing_auto_publish_paused','briefing_auto_publish_revision','briefing_channels')");
+  // v28 局部索引引用 kind/source_url_norm/source_item_key，必须先删索引再撤 kind 列；
+  // v28 的列本身留给随后的 undoV17 → undoV28 统一撤销，避免重复 DROP COLUMN。
+  db.exec('DROP INDEX IF EXISTS idx_topics_active_interpretation_url; DROP INDEX IF EXISTS idx_topics_active_interpretation_item;');
+  db.exec('DROP INDEX IF EXISTS idx_topics_source_url_norm; DROP INDEX IF EXISTS idx_topics_source_item_key;');
+  db.exec('DROP INDEX IF EXISTS idx_reports_source_url_norm');
   db.exec('DROP INDEX idx_topics_active_review; DROP INDEX idx_topics_source_report');
   for (const name of ['kind', 'source_report_id', 'source_version_id', 'source_snapshot']) db.exec(`ALTER TABLE topics DROP COLUMN ${name}`);
 }
