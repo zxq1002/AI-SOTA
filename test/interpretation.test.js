@@ -10,7 +10,7 @@ import { resolveInterpretationRunners } from '../src/services/discussion-models.
 import { createTopicStore } from '../src/services/topics.js';
 import { buildApp } from '../src/app.js';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -293,14 +293,16 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
       { id: 'verifier', provider: 'claude', model: 'claude-opus-5-5', effort: 'high' },
       { id: 'secondary-chair', provider: 'codex', model: 'gpt-6-sol', effort: 'medium' },
     ] };
-    db.setMeta('discussion_execution_settings_v2', JSON.stringify({
+    const settings = {
       active, changeId: 'cfg', activeContext: [], pending: null,
       inventory: { providers: {
         claude: { status: 'ok', stale: false, models: [{ id: 'claude-sonnet-5-5', efforts: ['high'] }] },
         codex: { status: 'ok', stale: false, models: [{ id: 'gpt-6.1-sol', efforts: ['high'] }] },
       } },
       needsRevalidation: false,
-    }));
+    };
+    const saveSettings = () => db.setMeta('discussion_execution_settings_v2', JSON.stringify(settings));
+    saveSettings();
     db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), agents: { claude: '2.1', codex: '1.0' } }));
 
     const feed = app.briefings.createFeed({ channel_key: 'chatgpt', name: '测试资讯' }, 'admin');
@@ -349,10 +351,22 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
       headers: { 'content-type': 'application/x-www-form-urlencoded' }, cookies: admin,
       payload: new URLSearchParams({ _csrf: csrf, ...fields }).toString(),
     });
-    res = await adminAction('approve', { runner: 'opencode' });
-    assert.equal(res.statusCode, 303, res.body);
-    assert.equal(res.headers.location, '/admin');
-    assert.equal(db.get('SELECT status FROM topics WHERE id = :id', { id: topic.id }).status, 'pending');
+    const assertApprovalRejected = async (runner) => {
+      const result = await adminAction('approve', { runner });
+      assert.equal(result.statusCode, 303, result.body);
+      assert.equal(result.headers.location, '/admin');
+      assert.equal(db.get('SELECT status FROM topics WHERE id = :id', { id: topic.id }).status, 'pending');
+    };
+    await assertApprovalRejected('opencode');
+    const claudeInventory = settings.inventory.providers.claude;
+    settings.inventory.providers.claude = { ...claudeInventory, stale: true };
+    saveSettings();
+    await assertApprovalRejected('claude');
+    settings.inventory.providers.claude = { ...claudeInventory, status: 'unauthenticated' };
+    saveSettings();
+    await assertApprovalRejected('claude');
+    settings.inventory.providers.claude = claudeInventory;
+    saveSettings();
     res = await adminAction('approve', { runner: 'claude' });
     assert.equal(res.statusCode, 303, res.body);
     assert.equal(db.get('SELECT runner_type FROM topics WHERE id = :id', { id: topic.id }).runner_type, 'claude');
@@ -363,9 +377,15 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
     assert.equal(db.get('SELECT runner_type FROM topics WHERE id = :id', { id: topic.id }).runner_type, 'codex');
 
     await mkdir(join(home, 'bin'));
-    await mkdir(join(home, 'scripts'));
-    // 此场景核对真实 HTTP 与 Worker 执行。锁定供方脚本由跨仓兼容测试独立执行。
-    await writeFile(join(home, 'scripts', 'quota-preflight.sh'), `#!/bin/bash
+    const discussionGroup = process.env.DISCUSSION_GROUP_DIR;
+    if (discussionGroup) {
+      for (const name of ['scripts', '.claude', 'CLAUDE.md']) {
+        await cp(join(discussionGroup, name), join(home, name), { recursive: true });
+      }
+    } else {
+      await mkdir(join(home, 'scripts'));
+      // 普通 CI 使用确定性回执。跨仓 CI 对同一条真实领取路径执行锁定脚本。
+      await writeFile(join(home, 'scripts', 'quota-preflight.sh'), `#!/bin/bash
 set -eu
 [[ "$3" == "--providers" && "$4" == "codex" ]]
 cat > "$QUOTA_RESULT_FILE" <<'JSON'
@@ -373,8 +393,21 @@ cat > "$QUOTA_RESULT_FILE" <<'JSON'
  "details":{"Codex":{"level":0,"lines":["5 小时用量：10%"]}}}
 JSON
 `);
+    }
     await writeFile(join(home, 'bin', 'codex'), `#!/usr/bin/env python3
 import json, sys
+if sys.argv[1] == "app-server":
+    for line in sys.stdin:
+        req = json.loads(line)
+        if "id" not in req:
+            continue
+        if req["method"] == "initialize":
+            result = {}
+        else:
+            assert req["method"] == "account/rateLimits/read", req
+            result = {"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":300}},"ordinaryUsageAllowed":True}
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}), flush=True)
+    sys.exit(0)
 assert sys.argv[1] == "exec" and sys.argv[-1] == "-"
 prompt = sys.stdin.read()
 assert "来自抓源替身的资讯正文" in prompt
@@ -393,7 +426,7 @@ assert claim["topic"]["interpretation"]["runner"]["runnerType"] == "codex", clai
 worker.Worker().run_topic(claim["topic"], generation=claim["maintenanceGeneration"], lease_token=claim["leaseToken"])
 `], { timeout: 30_000, env: {
       ...process.env, PATH: `${join(home, 'bin')}:${process.env.PATH}`, DISCUSS_HOME: home,
-      SOTA_API: site, DISCUSS_WORKER_TOKEN: 'worker-token', DISCUSS_AGENT_USER: '', WORKER_STATE_DIR: join(home, 'state'),
+      HOME: home, CODEX_HOME: join(home, 'codex-home'), SOTA_API: site, DISCUSS_WORKER_TOKEN: 'worker-token', DISCUSS_AGENT_USER: '', WORKER_STATE_DIR: join(home, 'state'),
     } });
     const outcome = db.get('SELECT status FROM topics WHERE id = :id', { id: topic.id });
     assert.equal(outcome.status, 'completed', processResult.stdout + processResult.stderr);

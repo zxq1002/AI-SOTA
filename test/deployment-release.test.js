@@ -197,7 +197,9 @@ test('启用讨论执行器时先验收新心跳，终审自检失败不会进�
   };
   const success = invoke('true', 0);
   assert.equal(success.status, 0, success.stderr);
-  assert.match(success.stderr, /db:worker 1234567890123 1\.14\.0/);
+  const workerVersion = readFileSync('discuss/worker.py', 'utf8').match(/^VERSION = "(\d+\.\d+\.\d+)"$/m)?.[1];
+  assert.ok(workerVersion, '执行器源码应声明版本');
+  assert.ok(success.stderr.split('\n').includes(`db:worker 1234567890123 ${workerVersion} ${'b'.repeat(40)}`));
   assert.match(success.stdout, /self-test:.*--self-test-review --expect valid/);
   assert.match(success.stderr, /db:release/);
   const fail = invoke('true', 1);

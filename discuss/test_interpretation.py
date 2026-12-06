@@ -1,4 +1,5 @@
 import gzip
+import http.server
 import json
 import os
 import shutil
@@ -382,6 +383,66 @@ class RunnerCommandTest(unittest.TestCase):
                         result = worker.Worker().run_single_runner(
                             {"runnerType": runner, "modelId": "fixture-model"}, "测试", root)
                         self.assertEqual(result, "正文")
+
+    def test_compat_claude_uses_short_lived_loopback_credentials(self):
+        seen = []
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append((self.headers.get("x-api-key"), payload["model"]))
+                body = json.dumps({"model": payload["model"]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root / "claude"
+            cli.write_text("""#!/usr/bin/env python3
+import json, os, shlex, subprocess, sys, urllib.request
+settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+assert "ANTHROPIC_API_KEY" not in os.environ and "ANTHROPIC_AUTH_TOKEN" not in os.environ
+token = subprocess.check_output(shlex.split(settings["apiKeyHelper"]), text=True).strip()
+assert token != "fixture-upstream" and token not in sys.argv
+model = sys.argv[sys.argv.index("--model") + 1]
+base = settings["env"]["ANTHROPIC_BASE_URL"]
+req = urllib.request.Request(base + "/v1/messages", data=json.dumps({"model": model}).encode(),
+                             headers={"x-api-key": token, "Content-Type": "application/json"})
+with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as response:
+    assert json.load(response)["model"] == "upstream-model"
+print(json.dumps({"type": "result", "is_error": False, "result": "正文"}))
+""", encoding="utf-8")
+            cli.chmod(0o755)
+            route = {"id": "route-test", "version": "1", "credentialRef": "fixture",
+                     "endpoint": f"http://127.0.0.1:{upstream.server_port}", "originVendor": "deepseek",
+                     "modelFamily": "deepseek", "models": {"seat-model": {"upstreamModel": "upstream-model"}}}
+            runner = {"runnerType": "claude", "modelId": "seat-model", "routeId": route["id"],
+                      "routeRevision": "1", "route": {"id": route["id"]}}
+            with mock.patch.dict(os.environ, {"ALLOW_HTTP_TEST": "1"}), \
+                 mock.patch.object(worker, "AGENT_USER", ""), mock.patch.object(worker, "STATE_DIR", root), \
+                 mock.patch.object(worker, "CLAUDE_BIN", str(cli)), \
+                 mock.patch.object(worker, "load_registered_routes", return_value=[route]), \
+                 mock.patch.object(worker, "load_route_secret", return_value="fixture-upstream"):
+                w = worker.Worker()
+                w.topic, w.lease_token, w.generation = {"publicId": "topic"}, "lease", 1
+                w.proxy.start()
+                try:
+                    self.assertEqual(w.run_single_runner(runner, "提示词", root), "正文")
+                finally:
+                    w.proxy.stop()
+            self.assertEqual(list((root / "host-keys").glob("*.key")), [])
+        self.assertEqual(seen, [("fixture-upstream", "upstream-model")])
 
     def test_opencode_v2_adds_standalone_and_keeps_v1_compatible(self):
         w = worker.Worker()
