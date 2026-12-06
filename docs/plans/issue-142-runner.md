@@ -129,7 +129,7 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
 - `topics.runner_type` / `topics.runner_snapshot`：待审批前为 `NULL`；管理员审批时必填并冻结 `{ runnerType, modelId, effort, upstreamProviderId, routeId, routeRevision, originVendor, modelFamily, canonicalOriginKey, originAssurance, route, frozenAt, source }`（`originVendor`/`modelFamily`/`canonicalOriginKey`/`originAssurance` 由站点 `inferOrigin(...)` 核验后写入，`modelFamily` 绝不复用含 `/` 的派发模型名；`route` 仅含脱敏元数据，绝不含密钥）；失败/取消后重新排队允许改选并重新冻结。
 - `topics.report_type` 与 `topics.report_body_max_words`：对 `kind = 'interpretation'` 保持 `NULL`，不套用 Council 报告类型或正文字数上限。
 - `reports.source_url_norm`：由统一的草稿元数据字段 `interpretationSourceUrlNorm` 在 `commitDraft` 转为新报告时写入；对更新已有报告的 MCP 路径，仅当原值为 `NULL` 且本次内容可唯一识别原文出处时补写，绝不覆盖已有非空值。去重查询直接以 `reports.source_url_norm` 为独立真源，确保即使原 `topics` 行日后被删除，已发布或待上架解读报告仍可阻断重复提交与同源任务重排并支持跳转。
-- **存量解读报告来源回填**：v28 迁移完成后由 `backfillInterpretationSourceNorm(db)` 一次性回填（`meta` 键标记完成、幂等、只扫描 `category = 'interpretation' AND source_url_norm IS NULL`）：取该报告最新 `versions.content`，仅当文首引用块或前 20 个非空行中**唯一**出现一个通过 `normalizeSourceUrl` 校验的公开 HTTPS URL 时写入；多个候选、私密/内部地址或无法识别时保持 `NULL` 并记录数量，绝不猜测。**仅当整轮回填扫描成功后才写入完成标记，中断或异常时保留标记缺失以便下次启动继续**。回填与后续 MCP 新建/更新解读报告共用 `extractReportSourceUrl(markdown)`，对外 MCP 协议不新增必填字段。
+- **存量解读报告来源回填**：v28 迁移完成后由 `backfillInterpretationSourceNorm(db)` 一次性回填（`meta` 键标记完成、幂等、只扫描 `category = 'interpretation' AND source_url_norm IS NULL`）：取该报告 **`reports.current_version_id` 指向的当前版本正文**；无当前版本或该版本缺失时跳过，**绝不读取 `staged` 暂存版本或 seq 最大的未上线版本**。仅当文首引用块或前 20 个非空行中**唯一**出现一个通过 `normalizeSourceUrl` 校验的公开 HTTPS URL 时写入；多个候选、私密/内部地址或无法识别时保持 `NULL` 并记录数量，绝不猜测。**仅当整轮回填扫描成功后才写入完成标记，中断或异常时保留标记缺失以便下次启动继续**。回填与后续 MCP 新建/更新解读报告共用 `extractReportSourceUrl(markdown)`，对外 MCP 协议不新增必填字段。
 
 ---
 
@@ -145,7 +145,7 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
    - 当 `sourceLang === 'zh'`：强制要求 `formatCheck.en_fences === 0 && formatCheck.zh_fences === 0`（禁止出现双语围栏），且剥离 front matter、围栏代码块、行内代码、URL 与 Markdown 标记后校验存在实质中文正文（汉字数 ≥ 80 且 `汉字数 / (汉字数 + 拉丁字母数) ≥ 0.15`），拒绝纯英文或几乎无中文的 Markdown。
 3. **`publishInterpretationReport({ store, config, onPendingReview, onPublished }, input)`**：
    - **字段口径统一**：所有站内解读路径（`/internal/worker/topics/:id/complete`、`POST /admin/topics/:id/publish`、`publishInterpretationReport`、`store.createDraft` 白名单与 `store.commitDraft`）统一使用 `interpretationSourceUrlNorm` 传递与持久化规范化原文 URL，消除字段名漂移。
-   - **来源键识别**：`publishInterpretationReport` 对 `content` 调用 `extractReportSourceUrl(content)`，仅在唯一识别到公开 HTTPS 原文 URL 时经 `normalizeSourceUrl` 写入 `interpretationSourceUrlNorm`；无法唯一识别时省略该字段（MCP 仍按原协议发布，不新增必填项）。
+   - **来源键识别与权威性**：仅在 `topicMeta.interpretationSourceUrlNorm` 缺失（MCP 路径）时才从 `content` 调用 `extractReportSourceUrl(content)` 推断，无法唯一识别时省略该字段；站内 `complete` 与重新送审传入的任务冻结键是**权威值**，绝不因成稿漏写或写错出处而覆盖或省略。
    - **入参校验**：`content` 必填、UTF-8 字节数 ≤ 1 MiB、不含 `\u0000`；可选校验 `filename`/`slug`/`title`/`summary`/`tags`/`note`/`notify`/`draft`。
    - **目标校验**：有 `slug` 时（仅 MCP 场景）先校验目标报告存在则须 `category === 'interpretation' && visibility !== 'private'`；站内执行器固定 `target: 'new'`。
    - **统一扫描与草稿判定**：调用 `store.scanText(content)` 计算 `blocked = (byAction.block > 0 || truncated)`；当 `forceDraft === true`（站内执行器固定开启）时强制 `pending = true`，待审原因记为 `blocked ? 'interpretation-needs-review' : 'interpretation-draft'`（MCP 通道保持原有 `'manual-only'` / `'needs-review'` 不变）。
@@ -153,7 +153,7 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
    - **待审通知**：拼装统一回执 `receipt`（含 `draft_id`、`mcp_reason`、`title`、`review_url`、`scan_summary`、`format_check`、`scan_note`）；支持 `deferNotify: true` 返回 `emitNotice()` 函数，便于执行器 `complete` 路由在数据库事务提交成功后再异步触发 `onPendingReview({ receipt })`，避免事务回滚误发通知。
 4. **`src/services/store.js` 最小适配**：
    - `createDraft` 的 `meta` 白名单统一透传可选字段 `topicKind`、`interpretationSourceUrlNorm`、`formatCheck`（未传时省略，保持既有草稿结构不变）。
-   - `commitDraft` 核对关联议题身份时改为：`const expectedKind = savedMeta.topicKind || (savedMeta.reportReview ? 'report_review' : 'discussion');`，核验 `topic.kind === expectedKind` 与 `topic.public_id === savedMeta.topicPublicId`；对解读任务来源草稿（`savedMeta.topicKind === 'interpretation' && savedMeta.topicId`，仅以不可篡改的 `savedMeta` 判定，不影响 MCP 通道草稿），**服务端强制固定新建目标**：若 `input.meta?.target` 显式传入非 `'new'` 值（如改选已有报告 ID）或 `row.target_report_id` 非空，直接抛出 409（“科技资讯翻译解读草稿只能作为新报告提交，不能归入或覆盖已有报告”）；若 `topic.report_id` 已存在，抛出 409 防止重复提交；强制 `meta.target = 'new'`（同步阻止暂存模式），且在 `INSERT INTO reports` 新建报告时将 `savedMeta.interpretationSourceUrlNorm` 写入 `reports.source_url_norm`；更新已有报告时仅当 `reports.source_url_norm IS NULL` 且 `savedMeta.interpretationSourceUrlNorm` 非空才补写，已有非空值不覆盖。
+   - `commitDraft` 核对关联议题身份时改为：`const expectedKind = savedMeta.topicKind || (savedMeta.reportReview ? 'report_review' : 'discussion');`，核验 `topic.kind === expectedKind` 与 `topic.public_id === savedMeta.topicPublicId`；对解读任务来源草稿（`savedMeta.topicKind === 'interpretation' && savedMeta.topicId`，仅以不可篡改的 `savedMeta` 判定，不影响 MCP 通道草稿），**服务端强制固定新建目标**：若 `input.meta?.target` 显式传入非 `'new'` 值（如改选已有报告 ID）或 `row.target_report_id` 非空，直接抛出 409（“科技资讯翻译解读草稿只能作为新报告提交，不能归入或覆盖已有报告”）；若 `topic.report_id` 已存在，抛出 409 防止重复提交；强制 `meta.target = 'new'`（同步阻止暂存模式），且在 `INSERT INTO reports` 新建报告时将 `savedMeta.interpretationSourceUrlNorm` 写入 `reports.source_url_norm`；更新已有报告时仅当 `reports.source_url_norm IS NULL` 且 `savedMeta.interpretationSourceUrlNorm` 非空才补写，已有非空值不覆盖；站内解读草稿始终使用 `savedMeta.interpretationSourceUrlNorm`，MCP 解读草稿在审核提交时以**实际提交正文**重新提取（仅在报告原值为空时写入），避免建稿后修改正文导致键陈旧。
 5. **`src/lib/report-mcp-notify.js` 最小适配**：兼容 `mcp_reason` 为 `'interpretation-draft'`（“科技资讯翻译解读成稿待审”）与 `'interpretation-needs-review'`（“科技资讯翻译解读成稿待审，且敏感扫描需要人工确认”），原有 `'manual-only'` / `'needs-review'` 文案保持不变。
 
 ---
@@ -179,7 +179,7 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
 3. **前台路由与表单（`src/routes/topics.js`、`src/views/topics.js`）**：
    - `GET /topics/new?kind=interpretation&briefing=...&item=...`：服务端调用 `d.briefingInterpretationDraft(briefing, item)`；若条目不存在或无有效公开 HTTPS 原文返回友好提示（404/400）；若命中重复提交，页面直接展示状态提示与跳转按钮（公开已发布报告 → `/r/:slug`，公开排队/执行中任务 → `/topics/:pid`），隐藏提交表单；否则展示预填表单（只读展示简报来源与原文 URL，可编辑标题、可选关注点 `body` 非必填、必填 `email`、蜜罐 `website`，隐藏 Council 的报告类型与字数上限控件）。
    - `POST /topics` 当 `kind === 'interpretation'`：沿用 `submitUnavailable()`、`sameOrigin`、蜜罐、`submitLimiter`（每 IP 每小时 5 次）、`PENDING_PER_EMAIL = 3`（与普通议题共享上限）；服务端重新按 `(briefing, item)` 解析权威原文 URL，忽略任何表单篡改；调用 `topics.createInterpretation(...)` 写入 `unverified` 并沿用原验证邮件、重发冷却、访问码与 `/topics/:pid` 查询链路。
-   - `topics.byReport` 扩展为 `kind IN ('discussion', 'interpretation')`，使管理员审核上架后自动向提交读者发送报告上架通知邮件；`listPublic`、`canWithdraw`、`purgeRejected`、`setPublicVisible` 同步纳入 `'interpretation'`；`canResubmit` 保持仅限 `'discussion'`（拒绝解读任务不开启多次修改重提，保持状态流简洁）。
+   - `topics.byReport` 扩展为 `kind IN ('discussion', 'interpretation')`，使管理员审核上架后自动向提交读者发送报告上架通知邮件；`listPublic`、`canWithdraw`、`purgeRejected`、`setPublicVisible` 同步纳入 `'interpretation'`；`canResubmit` 保持仅限 `'discussion'`（拒绝解读任务不开启多次修改重提，保持状态流简洁）；`topicsPage`/`listPublic` 对解读任务只展示进度与状态，**不渲染关联报告 slug 或 `/r/:slug` 链接**（尤其私密报告），私密报告入口仅出现在已授权的任务详情与通知中。
 
 4. **前台任务详情权限与原稿隔离（`src/routes/topics.js`、`src/views/topics.js`）**：
    - 翻译解读的原始成稿（`topics.result_md`）属于**未脱敏/未审核后台材料**（可能包含敏感扫描拦截命中，或在后台审核时被脱敏、丢弃或设为私密上架）。因此 `detailPage()` 对 `t.kind === 'interpretation'` **始终将 `resultHtml` 置空**（无论访客是否持有访问码或管理员登录前台），原始 `result_md` 仅留在后台 `/admin/topics/:id` 与 `/admin/drafts/:id`。
@@ -222,7 +222,7 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
        - 若传入 `runner`，按上述相同白名单与启用校验更新 `runner_type` 与 `runner_snapshot`，并在动态与审计中记录“改选 Runner：旧 → 新”；若未传 `runner`，要求原 `current.runner_type` 仍处于启用状态，否则报错提示管理员改选。
        - 禁用 Council 专属的 `resumeReportType` 参数。
    - **`POST /admin/topics/:id/publish`（解读任务“重新送入待审”）**：
-     - 若 `t.kind === 'interpretation'` 且无关联报告、且当前不存在本任务待审草稿（如管理员曾丢弃旧稿），必须在 `db.tx()` 内先复核 **`findInterpretationDuplicate({ sourceUrlNorm: t.source_url_norm, sourceItemKey: t.source_item_key, excludeTopicId: t.id, excludeTopicPublicId: t.public_id })`**（命中已发布报告、其他待审草稿或同源活跃任务时返回 409 拒绝建稿），再委托 `publishInterpretationReport(..., { topicMeta: { topicId: t.id, topicPublicId: t.public_id, topicKind: 'interpretation', interpretationSourceUrlNorm: t.source_url_norm } })` 重新生成待审草稿。
+     - 若 `t.kind === 'interpretation'` 且无关联报告、且当前不存在本任务待审草稿（如管理员曾丢弃旧稿），必须在 `db.tx()` 内先复核 **`findInterpretationDuplicate({ sourceUrlNorm: t.source_url_norm, sourceItemKey: t.source_item_key, excludeTopicId: t.id, excludeTopicPublicId: t.public_id })`**（命中已发布报告、其他待审草稿或同源活跃任务时返回 409 拒绝建稿），再委托 `publishInterpretationReport(..., { forceDraft: true, topicMeta: { topicId: t.id, topicPublicId: t.public_id, topicKind: 'interpretation', interpretationSourceUrlNorm: t.source_url_norm } })` 重新生成待审草稿；`forceDraft: true` 与 `complete` 路径一致，确保即使站点开启 MCP `reportMcpAutoPublish`、成稿未命中敏感拦截，也只生成待审草稿而不会直接上架。
    - **`topics.remove(id, actor)` 关联草稿删除守卫**：
      - 在 `db.tx()` 删除事务内，若 `t.kind === 'interpretation'`，先查询 `drafts` 是否存在同时匹配 `CAST(json_extract(meta, '$.topicId') AS INTEGER) = t.id` 且 `json_extract(meta, '$.topicPublicId') = t.public_id` 的待审草稿；若存在，直接抛出 409（`UserError('该翻译解读任务仍有关联待审草稿，请先在待审核页提交上架或丢弃草稿后再删除任务', 409)`），杜绝“删任务留孤儿草稿 → 后台 `commitDraft` 拒收、前台又持续被草稿直查拦住”的死锁状态。管理员在待审核页将草稿提交上架（自动清理草稿并写入 `reports.source_url_norm`）或丢弃草稿后，再删除任务正常放行。
 
@@ -278,6 +278,10 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
              "upstreamProviderId": null,
              "routeId": "native",
              "routeRevision": "1",
+             "originVendor": "zhipu",
+             "modelFamily": "glm",
+             "canonicalOriginKey": "zhipu:glm",
+             "originAssurance": "approved-route",
              "route": null
            },
            "formatSpec": {
@@ -290,6 +294,7 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
          }
        }
        ```
+       执行器必须直接使用领取响应中的冻结来源字段构造预检 `synth_v2_cfg`，不得自行按模型名重新推断 `modelFamily`；跨仓兼容测试须从真实 `claim` 响应构造席位计划并跑通锁定 v2 校验。
    - `GET /internal/worker/topics/:id`（心跳取消检查用）不重复返回大体积 `formatSpec`。
 
 2. **`POST /internal/worker/topics/:id/complete`**：
@@ -323,22 +328,23 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
 - 校验 `interpretation.runner.runnerType` 属于 `('claude', 'codex', 'agy', 'opencode')`；检查对应 CLI 可执行文件存在（缺失时明确失败）。
 - **锁定契约行为说明**：锁定提交 `5b228194e990cb848513e4eb55d771062977d825` 的 `scripts/lib/council-plugin.py:39` 一旦检测到任一席位含 `routeId` / `routeRevision` 等 v2 字段，就会对**整份五席配置**启用 Protocol v2 治理校验（要求全部 5 席均含 `votingPolicy`、`originVendor`、`modelFamily`、`canonicalOriginKey`、`routeId`、`routeRevision` 等完整字段）；`scripts/lib/council-fixed.sh:10` 的 `council_build_roster` 又会在生成席位计划时逐席要求对应 CLI 可用。因此若沿用 `council-run.sh --plan-only` 的默认计划生成路径，**只安装了所选 Runner 的执行器会因未选 CLI 缺失而使 `seat_level >= 2`**，`--providers <runner>` 只限制额度查询范围，并不能绕过 roster 的 CLI 可用性检查。方案改为：预生成符合锁定 v2 契约的配置与计划，用 `QUOTA_SEATS_FILE` 让锁定 `quota-preflight.sh` 跳过 roster 生成，再由锁定 `council_verify_plan` 做结构校验。
   - **构造临时五席配置与计划（`build_interpretation_seats_config`）**：
-    - 严禁直接修改原始 `MODEL_DEFAULTS` 写入局部 v2 字段；改为基于 `MODEL_DEFAULTS` 构造完整的 Protocol v2 配置对象 `synth_v2_cfg`（`protocol: 2`、`configId: "interp-preflight"`、兼容路由时附带 `routes: [frozen_route]`），为全部 5 席设置相同的 `bindingRef` 指向同一冻结绑定（并同步 `host` / `finalReview`），使本次预检只依赖所选 Runner；调用已通过跨仓兼容测试的 `worker.configured_seats(synth_v2_cfg, defaults)` 得到五席数组 `seats`，写入 `wd/sota/interp-seats.json`（`{ version: 1, seats }`）。`configured_seats` 会按席位角色补齐 `votingPolicy`，并使用绑定中由 `inferOrigin` 核验过的 `originVendor` / `modelFamily` / `canonicalOriginKey`，不会用含 `/` 的模型名回填。
+    - 严禁直接修改原始 `MODEL_DEFAULTS` 写入局部 v2 字段；改为基于 `MODEL_DEFAULTS` 构造完整的 Protocol v2 配置对象 `synth_v2_cfg`（`protocol: 2`、`configId: "interp-preflight"`、兼容路由时附带 `routes: [frozen_route]`），为全部 5 席设置相同的 `bindingRef` 指向同一冻结绑定（并同步 `host` / `finalReview`），使本次预检只依赖所选 Runner；调用已通过跨仓兼容测试的 `worker.configured_seats(synth_v2_cfg, defaults)` 得到五席数组 `seats`，写入 `wd/sota/interp-seats.json`（`{ version: 1, seats }`）。`configured_seats` 会按席位角色补齐 `votingPolicy`，并使用领取响应中由站点 `inferOrigin` 核验并冻结的 `originVendor` / `modelFamily` / `canonicalOriginKey`，执行器不得自行按模型名重新推断，也不会用含 `/` 的模型名回填。
     - 由同一 `seats` 追加锁定 `verify` 期望的 `{ ...seats[0], seat: "chair-synthesis" }`，写入 `wd/sota/interp-plan.json` 作为 `QUOTA_SEATS_FILE`。
     - 该临时计划仅用于额度查询，**绝不派发到任何席位执行**；实际执行仍只启动所选单 Runner。
-  - **按所选 Runner 注入的定向参数**：`claude` 原生传 `--extra-claude-models <modelId>`、`QUOTA_EXTRA_CLAUDE_MODELS=<modelId>`、`QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1`；`claude` 兼容路由传 `QUOTA_CLAUDE_COMPAT_HOST=1`、`QUOTA_STAGE_ONLY_COMPAT_CLAUDE=1` 及按既有 `run_preflight` 同源流程实时拉取并写入本轮临时文件的 `DEEPSEEK_BALANCE_FILE` 或 `OPENCODE_BALANCE_FILE`；`opencode` 传 `OPENCODE_SPECS=<effectiveDispatchModel>`。这些参数与五席配置由同一冻结绑定派生，避免口径漂移。
+  - **按所选 Runner 注入的定向参数与余额账户隔离**：`claude` 原生传 `--extra-claude-models <modelId>`、`QUOTA_EXTRA_CLAUDE_MODELS=<modelId>`、`QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1`；`claude` 兼容路由传 `QUOTA_CLAUDE_COMPAT_HOST=1`、`QUOTA_STAGE_ONLY_COMPAT_CLAUDE=1` 及按既有 `run_preflight` 同源流程实时拉取并写入本轮临时文件的余额输入；`opencode` 传 `OPENCODE_SPECS=<effectiveDispatchModel>`。**余额输入按冻结路由所属账户隔离**：仅注入该路由 `credentialRef` / 账户对应的余额文件或密钥（例如 `route-opencode-compat` 派发 DeepSeek 模型时只提供 OpenCode 账户余额，`originVendor` 仍保留 `deepseek` 作为模型来源），并在预检子进程显式清空其他厂商的 `*_BALANCE_FILE` / `*_API_KEY` / `QUOTA_*` 余额来源，防止锁定脚本按 `originVendor` 合并无关账户；若锁定接口仍无法隔离，按 §6.3 第 6 条在实施前交维护者裁决。补测 OpenCode Go 派发 DeepSeek 模型且两家余额结论相反：只有冻结路由所属账户决定放行/阻断。这些参数与五席配置由同一冻结绑定派生，避免口径漂移。
   - **强制定向调用**：无论 `PREFLIGHT_SCOPED` 是否开启，均以 `--seats-config wd/sota/interp-seats.json --providers <runnerType>` 调用锁定 `scripts/quota-preflight.sh`，并在子进程环境设置 `QUOTA_SEATS_FILE=wd/sota/interp-plan.json`、清空 `COUNCIL_SEATS_CONFIG`（避免继承旧快照）。设置 `QUOTA_SEATS_FILE` 后脚本会跳过 `council-run.sh --plan-only` 与 roster CLI 可用性检查，但仍会调用锁定 `council_verify_plan` 校验计划与配置完全一致；校验失败一律按预检契约阻断，绝不回退到“未检查”放行。
-  - **Fail-Closed 覆盖与路由判定核验**：读取 `QUOTA_RESULT_FILE` 后逐项校验：
-    1. `verdict.providers == [runnerType]`；
-    2. **席位计划必须通过锁定校验**：预生成计划须先经锁定 `council_verify_plan`（与 `--seats-config` 完全一致）通过，且 `verdict.levels["seat_level"] == 0`（任何 `seat_level >= 1`，含计划/配置不一致或 v2 治理校验报错，一律按预检契约/环境阻断处理，**严禁放行**）；
-    3. `details[PREFLIGHT_PROVIDERS[runnerType]]` 存在、含合法 `level ∈ {0, 1, 2}` 且 `lines` 非空（非“未检查/跳过”占位）；
-    4. **目标机型与冻结路由覆盖校验**：
-       - `claude`（原生）：须 `modelId in verdict.claude_models`；
-       - `claude`（兼容路由）：须确认判定确实覆盖冻结兼容路由而非因席位计划/解析跳过退化为 1 级「额度未知」或误查原生 Anthropic——对 DeepSeek / OpenCode 等支持余额查询的兼容路由，要求 `details["Claude"].lines` 明确包含对应兼容路由的余额/用量来源明细，且不含「额度未知」「未检查」「跳过」与原生 `claude -p "/usage"` 来源；同时复核调度器本轮实测拉取的余额文件（若余额耗尽或触发 `OPENCODE_BLOCKING_STATUSES` / `limit_reached` / `is_available: false`，即使脚本返回 `level <= 1` 也一律按额度不可用拦截等待，绝不启动 Runner）；对无余额接口的第三方兼容路由，亦严禁将 `seat_level != 0` 或原生回退当作有效覆盖；若实施阶段经真实锁定 `quota-preflight.sh` 验证发现现有接口输出无法可靠证明判定覆盖冻结兼容路由，按 §6.3 第 6 条在实施前暂停交维护者裁决；
-       - `agy`：须 `modelId in verdict.agy_models`（或等于 `verdict.agy_model`）；
-       - `opencode`：须 `effectiveDispatchModel in verdict.opencode_specs`；
+  - **Fail-Closed 覆盖与路由判定核验**：先读取 `QUOTA_RESULT_FILE` 原始 JSON `raw`，再调用现有 `parse_preflight_verdict(raw, providers=[runnerType])` 得到 `parsed`。**范围、seat_level 与目标机型一律核对 `raw` 顶层字段；等级与明细使用 `parsed.levels` / `parsed.details`**——现有解析器只保留 `levels`/`details`，不保留 `providers`/`claude_models` 等字段，不能拿解析结果核对这些字段：
+    1. `raw.providers == [runnerType]`；
+    2. **席位计划必须通过锁定校验**：预生成计划须先经锁定 `council_verify_plan`（与 `--seats-config` 完全一致）通过，且 `raw.seat_level == 0`（任何 `seat_level >= 1`，含计划/配置不一致或 v2 治理校验报错，一律按预检契约/环境阻断处理，**严禁放行**）；
+    3. `parsed.details[PREFLIGHT_PROVIDERS[runnerType]]` 存在、含合法 `level ∈ {0, 1, 2}` 且 `lines` 非空（非“未检查/跳过”占位）；
+    4. **目标机型与冻结路由覆盖校验**（均核对 `raw`）：
+       - `claude`（原生）：须 `modelId in raw.claude_models`；
+       - `claude`（兼容路由）：须确认判定确实覆盖冻结兼容路由而非因席位计划/解析跳过退化为 1 级「额度未知」或误查原生 Anthropic——对 DeepSeek / OpenCode 等支持余额查询的兼容路由，要求 `parsed.details["Claude"].lines` 明确包含对应兼容路由的余额/用量来源明细，且不含「额度未知」「未检查」「跳过」与原生 `claude -p "/usage"` 来源；同时复核调度器本轮实测拉取的余额文件（若余额耗尽或触发 `OPENCODE_BLOCKING_STATUSES` / `limit_reached` / `is_available: false`，即使脚本返回 `level <= 1` 也一律按额度不可用拦截等待，绝不启动 Runner）；对无余额接口的第三方兼容路由，亦严禁将 `raw.seat_level != 0` 或原生回退当作有效覆盖；若实施阶段经真实锁定 `quota-preflight.sh` 验证发现现有接口输出无法可靠证明判定覆盖冻结兼容路由，按 §6.3 第 6 条在实施前暂停交维护者裁决；
+       - `agy`：须 `modelId in raw.agy_models`（或等于 `raw.agy_model`）；
+       - `opencode`：须 `effectiveDispatchModel in raw.opencode_specs`；
     - 上述任一校验失败一律按预检契约/环境阻断处理，**绝不将“未检查退出 0”或“席位计划失败后回退的 1 级额度未知”当作额度可用**。
-    - 覆盖校验全部通过后，单 Runner 放行判定以 `details[PREFLIGHT_PROVIDERS[runnerType]].level`（及 `quota_level`）为准，不被无关的 Council 插件配置（`config_level`）误阻断（仅记内部诊断动态）。
+    - 覆盖校验全部通过后，单 Runner 放行判定以 `parsed.details[PREFLIGHT_PROVIDERS[runnerType]].level`（及 `raw.quota_level`）为准，不被无关的 Council 插件配置（`config_level`）误阻断（仅记内部诊断动态）。
+    - **补测**：用锁定脚本真实输出同时核对 `raw` 与 `parsed`；`raw` 字段缺失、范围不一致或 `parsed` 缺明细时 fail-closed；`raw` 判定 0/1 时能实际启动 Runner。
 - 额度不足（目标提供方 `level >= 2` 且非环境阻断）或预检未完成（退出码 5）：完全沿用既有 `waiting` 状态、`preflight_resume_at` 计算、`report("wait", ...)` 与 `sleep_until` 定时复查机制。
 - **双路径共维护分家独立检查时间（`merge_preflight_snapshot`）**：
   - 将 `self.preflight` 的写入统一收口到 `merge_preflight_snapshot(prev_preflight, new_parsed, *, checked_providers, at, stage, code)`，**同时供现有 Council 的 `Worker.run_preflight`（替换 `discuss/worker.py:6171` 的整对象覆盖）与新增 `Worker.run_interpretation_preflight` 共用**；
@@ -403,11 +409,11 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
 | 验收条目 | 新增 / 更新测试文件 | 核心断言与覆盖场景 |
 |---|---|---|
 | 前台科技资讯入口与预填 | `test/briefing-items.test.js`、`test/interpretation.test.js` | 原文链接后正确渲染“点此发起翻译解读”链接；无原文链接或关闭议题入口时隐藏；`GET /topics/new?kind=interpretation&...` 正确预填标题/来源/URL 且支持空关注点；非法/篡改 `briefing`/`item` 被拒 |
-| 防刷、邮箱校验与重复提交保护 | `test/interpretation.test.js` | 走通提交 → `unverified` → 验证码/链接校验 → `pending`；复核同邮箱 3 项上限、IP 限流、蜜罐、访问码查看；规范化 URL 与同简报条目在 `pending`/`queued`/`discussing`/`completed(待审)`/已发布（公开引导 `/r/:slug`，私密不泄露元数据）时均被拦截；**任务 A 失败后同源任务 B 处于待审或已发布时重排 A 被 409 拦截**；**丢弃旧稿后重新送审复用同一去重拦截**；**解读任务仍有关联待审草稿时 `topics.remove` / `POST /admin/topics/:id/delete` 被 409 拒绝并提示先提交或丢弃草稿**；**丢弃草稿后删除任务并重新提交同源 URL 成功**；**审核上架后删除原任务 B，新提交与重排 A 均仍凭 `reports.source_url_norm` 被拦截**；**草稿关联与排除自身同时核对 `topicId` 与 `topicPublicId`（防整数 ID 重用误判）**；他人 `unverified` 不锁死文章；**v28 回填后，迁移前经 MCP 发布的公开同源解读报告被拦截并跳转，私密报告只返回 `published_private` 不泄露标题/slug；无法唯一识别原文出处的存量报告保持 `source_url_norm IS NULL` 并记录数量** |
-| 前台详情权限与原稿隔离 | `test/interpretation.test.js` | 持访问码读者访问解读任务 `/topics/:pid` 在**待审、敏感扫描拦截、草稿已丢弃、私密上架** 4 种场景下均不暴露 `result_md` 原稿及敏感命中内容；仅在正式发布后展示符合报告可见权限的 `/r/:slug` 阅读入口 |
-| 后台审批必选合法 Runner 与快照展示 | `test/interpretation.test.js`、`test/discussion-models.test.js` | 覆盖 4 家白名单及启用项校验（未选/非法/未启用 Runner 返回 400/409）；**拒绝 `stale: true` 旧盘点与明确 `unauthenticated` Runner**；**所选 Runner 可用而未选 Runner 不可用（如未选中 Claude 未登录/其他 CLI 缺失）且 `needsRevalidation=true` 时，仍可正常领取并完成解读任务**；审批入队冻结快照；**`merge_preflight_snapshot` 与 `preflightBlock` 覆盖两种执行顺序——Council 先查三家（含无 `checkedAt` 旧快照回填原 `pf.at`）后解读单查一家、以及解读先查 OpenCode 后 Council 阶段预检（保留 OpenCode 快照及原 `checkedAt` 不被清除），缺历史 Runner 显式显示“未检查”**；失败/取消后重排可改选 Runner；完成后直链 `/admin/drafts/:id`；**无席位 `opencode` 使用 `opencode-go/glm-5.3` 时冻结绑定含 `originVendor=zhipu` / `modelFamily=glm` / `canonicalOriginKey=zhipu:glm` / `upstreamProviderId=opencode-go`，派发模型保留命名空间，预检席位计划通过锁定 v2 校验且不以含 `/` 的模型名回填 `modelFamily`** |
-| 站内通道共用发布服务与权威校验 | `test/interpretation.test.js`、`test/report-mcp.test.js`、`test/report-publish-guards.test.js` | 站内 `complete` 与 `/mcp/reports` 共用 `publishInterpretationReport`（字段统一为 `interpretationSourceUrlNorm`）；**解读任务来源草稿在审核页只读固定新建目标（无已有报告下拉）、服务端 `commitDraft` 拒绝改选已有报告（409）且原报告不被覆盖**；**`complete` 事务按 `sourceLang` 执行权威最终校验（英文用 `analyzeFencePairs`，中文拒绝纯英文正文或双语围栏），不认可稿件返回 422 且不建稿**；MCP 原有非阻断 `format_check` 提示行为保持不变；**旧执行器面对解读在前、Council/再审议在后的队列时跳过解读并继续领取兼容任务，解读任务保持 `queued`**；既有 MCP 与 Council 回归通过；**MCP 新建/更新解读报告与站内路径共用 `extractReportSourceUrl`，文首唯一公开 HTTPS 原文 URL 写入 `reports.source_url_norm`，无法唯一识别时保持 `NULL`、不改变 MCP 回执与必填字段** |
-| 执行器定向预检、安全抓源与四家 Runner | `discuss/test_interpretation.py`（注册进 `test/worker.test.js`）、`discuss/test_discussion_compat.py` | **`LiveDiscussionGroup` 用真实锁定 `quota-preflight.sh` 验证四家单 Runner：每家在 PATH 中只保留自身替身 CLI、其余 CLI 不可用时，仍凭 `QUOTA_SEATS_FILE` 预生成计划跳过 roster 并完成预检、启动解读；计划与配置不一致时由锁定 `council_verify_plan` fail-closed 拒绝**；**无席位 `opencode`（`OPENCODE_SPECS`）、非默认机型 `agy`、兼容 Claude（DeepSeek/OpenCode）经 `configured_seats` 生成符合锁定 v2 治理契约配置的额度充足放行与额度不足阻断，且 1 级「额度未知」不得放行**；**Council 与解读双路径合并分家时间戳的两种执行顺序（含旧快照 `pf.at` 回填与互不覆盖）**；直连防 SSRF；**双通道统一有效性判定拦截长登录墙（> 2000 字）与只有标题/导语/模板的 HTTP 200 响应，且双通道均无有效正文时断言 Runner 调用次数为 0**；4 家 Runner 命令拼装/输出提取/超时回收；**普通非零退出与超时走有界失败收敛，确认额度错误进等待，预检反复通过而执行持续报额度错误在 `INTERP_MAX_EXEC_QUOTA_RETRIES` 后收敛为 `/fail`**；站点返回 422 时在有界重试内重做 |
+| 防刷、邮箱校验与重复提交保护 | `test/interpretation.test.js` | 走通提交 → `unverified` → 验证码/链接校验 → `pending`；复核同邮箱 3 项上限、IP 限流、蜜罐、访问码查看；规范化 URL 与同简报条目在 `pending`/`queued`/`discussing`/`completed(待审)`/已发布（公开引导 `/r/:slug`，私密不泄露元数据）时均被拦截；**任务 A 失败后同源任务 B 处于待审或已发布时重排 A 被 409 拦截**；**丢弃旧稿后重新送审复用同一去重拦截**；**解读任务仍有关联待审草稿时 `topics.remove` / `POST /admin/topics/:id/delete` 被 409 拒绝并提示先提交或丢弃草稿**；**丢弃草稿后删除任务并重新提交同源 URL 成功**；**审核上架后删除原任务 B，新提交与重排 A 均仍凭 `reports.source_url_norm` 被拦截**；**草稿关联与排除自身同时核对 `topicId` 与 `topicPublicId`（防整数 ID 重用误判）**；他人 `unverified` 不锁死文章；**v28 回填后，迁移前经 MCP 发布的公开同源解读报告被拦截并跳转，私密报告只返回 `published_private` 不泄露标题/slug；无法唯一识别原文出处的存量报告保持 `source_url_norm IS NULL` 并记录数量**；**成稿漏写或错写原文出处时，站内 `complete` / 重新送审仍以任务冻结的 `source_url_norm` 去重，不会被成稿内容覆盖或丢失** |
+| 前台详情权限与原稿隔离 | `test/interpretation.test.js` | 持访问码读者访问解读任务 `/topics/:pid` 在**待审、敏感扫描拦截、草稿已丢弃、私密上架** 4 种场景下均不暴露 `result_md` 原稿及敏感命中内容；仅在正式发布后展示符合报告可见权限的 `/r/:slug` 阅读入口；**匿名访问 `/topics` 公共队列不包含私密报告 slug 或 `/r/:slug` 链接，私密入口仅在已授权任务详情/通知中出现** |
+| 后台审批必选合法 Runner 与快照展示 | `test/interpretation.test.js`、`test/discussion-models.test.js` | 覆盖 4 家白名单及启用项校验（未选/非法/未启用 Runner 返回 400/409）；**拒绝 `stale: true` 旧盘点与明确 `unauthenticated` Runner**；**所选 Runner 可用而未选 Runner 不可用（如未选中 Claude 未登录/其他 CLI 缺失）且 `needsRevalidation=true` 时，仍可正常领取并完成解读任务**；审批入队冻结快照；**`merge_preflight_snapshot` 与 `preflightBlock` 覆盖两种执行顺序——Council 先查三家（含无 `checkedAt` 旧快照回填原 `pf.at`）后解读单查一家、以及解读先查 OpenCode 后 Council 阶段预检（保留 OpenCode 快照及原 `checkedAt` 不被清除），缺历史 Runner 显式显示“未检查”**；失败/取消后重排可改选 Runner；完成后直链 `/admin/drafts/:id`；**无席位 `opencode` 使用 `opencode-go/glm-5.3` 时冻结绑定含 `originVendor=zhipu` / `modelFamily=glm` / `canonicalOriginKey=zhipu:glm` / `upstreamProviderId=opencode-go`，派发模型保留命名空间，预检席位计划通过锁定 v2 校验且不以含 `/` 的模型名回填 `modelFamily`**；**真实 `/internal/worker/claim` 响应显式携带冻结的 `originVendor` / `modelFamily` / `canonicalOriginKey` / `originAssurance`，执行器据此构造预检席位计划并通过锁定 v2 校验** |
+| 站内通道共用发布服务与权威校验 | `test/interpretation.test.js`、`test/report-mcp.test.js`、`test/report-publish-guards.test.js` | 站内 `complete` 与 `/mcp/reports` 共用 `publishInterpretationReport`（字段统一为 `interpretationSourceUrlNorm`）；**解读任务来源草稿在审核页只读固定新建目标（无已有报告下拉）、服务端 `commitDraft` 拒绝改选已有报告（409）且原报告不被覆盖**；**`complete` 事务按 `sourceLang` 执行权威最终校验（英文用 `analyzeFencePairs`，中文拒绝纯英文正文或双语围栏），不认可稿件返回 422 且不建稿**；MCP 原有非阻断 `format_check` 提示行为保持不变；**旧执行器面对解读在前、Council/再审议在后的队列时跳过解读并继续领取兼容任务，解读任务保持 `queued`**；既有 MCP 与 Council 回归通过；**MCP 新建/更新解读报告从正文提取 `extractReportSourceUrl`，站内路径使用任务冻结键；文首唯一公开 HTTPS 原文 URL 写入 `reports.source_url_norm`，无法唯一识别时保持 `NULL`、不改变 MCP 回执与必填字段**；**站点开启 MCP `reportMcpAutoPublish` 时，解读任务「重新送入待审」仍只生成待审草稿；回填读取 `current_version_id` 而非 `staged` 暂存版本，审核时修改出处按实际提交正文写入** |
+| 执行器定向预检、安全抓源与四家 Runner | `discuss/test_interpretation.py`（注册进 `test/worker.test.js`）、`discuss/test_discussion_compat.py` | **`LiveDiscussionGroup` 用真实锁定 `quota-preflight.sh` 验证四家单 Runner：每家在 PATH 中只保留自身替身 CLI、其余 CLI 不可用时，仍凭 `QUOTA_SEATS_FILE` 预生成计划跳过 roster 并完成预检、启动解读；计划与配置不一致时由锁定 `council_verify_plan` fail-closed 拒绝**；**无席位 `opencode`（`OPENCODE_SPECS`）、非默认机型 `agy`、兼容 Claude（DeepSeek/OpenCode）经 `configured_seats` 生成符合锁定 v2 治理契约配置的额度充足放行与额度不足阻断，且 1 级「额度未知」不得放行**；**Council 与解读双路径合并分家时间戳的两种执行顺序（含旧快照 `pf.at` 回填与互不覆盖）**；直连防 SSRF；**双通道统一有效性判定拦截长登录墙（> 2000 字）与只有标题/导语/模板的 HTTP 200 响应，且双通道均无有效正文时断言 Runner 调用次数为 0**；4 家 Runner 命令拼装/输出提取/超时回收；**普通非零退出与超时走有界失败收敛，确认额度错误进等待，预检反复通过而执行持续报额度错误在 `INTERP_MAX_EXEC_QUOTA_RETRIES` 后收敛为 `/fail`**；站点返回 422 时在有界重试内重做；**用真实锁定脚本输出同时核对 `raw` 顶层 `providers` / `seat_level` / 机型列表与 `parse_preflight_verdict` 的 `levels` / `details`；`raw` 字段缺失或范围不一致时 fail-closed；OpenCode Go 派发 DeepSeek 模型且两家余额结论相反时，仅冻结路由所属账户决定放行/阻断** |
 | 端到端与跨仓兼容 | `test/worker.test.js`、`discuss/test_discussion_compat.py` | 真实 Fastify 站点 + 替身 Runner CLI 走通“前台提交 → 邮箱验证 → 后台指定 Runner 审批 → 执行器领取/预检/抓源/解读/complete → 后台审核上架”完整闭环；跨仓契约测试零回归 |
 
 ### 5.2 验证命令与预期输出
@@ -457,7 +463,7 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
 3. **被拒后重提策略**：翻译解读任务因原文 URL 与简报条目固定，被拒后不提供多次修改重提（`canResubmit` 保持仅限 `discussion`），但保留提交人在待审批/被拒状态下的自行删除（`canWithdraw`）及 3 天自动清理。
 4. **单 Runner 默认超时与正文截取上限**：拟默认单 Runner 超时 `INTERP_STAGE_TIMEOUT_MIN = 30` 分钟、直连抓源正文上限 `48_000` 字符（Exa 沿用 `30_000` 字符），可在实施阶段按需要调整环境变量默认值。
 5. **待审通知去重**：翻译解读完成时通过共用 `onPendingReview`（含 `/admin/drafts/:id` 链接）通知管理员，不再额外重复发一条 `topicResultNotice` 推送；任务中断失败时仍发 `topicResultNotice`。
-6. **锁定 `quota-preflight.sh` 单 Runner 预检契约兜底**：本方案在锁定提交 `5b228194e990cb848513e4eb55d771062977d825` 契约下，由 `configured_seats` 预生成符合锁定 v2 治理校验的五席配置与 `chair-synthesis` 计划，以 `--seats-config` + `QUOTA_SEATS_FILE` 调用锁定 `quota-preflight.sh`：跳过依赖五席 CLI 全部可用的 `council-run.sh --plan-only` roster 生成，再由锁定 `council_verify_plan` 校验计划与配置一致。该路径不修改外部讨论组，仅使用其公开预检接口；`LiveDiscussionGroup` 用真实锁定脚本 + 4 家替身 CLI 验证“仅安装所选 CLI”仍可预检与启动解读。若实施阶段实测发现锁定 `verify` 或额度输出仍无法可靠证明覆盖冻结兼容 Claude 路由（导致 fail-closed 报错），须在实施前暂停并交维护者裁决：是在外部 `AI-Discussion-Group` 另开 PR 扩展单 Runner 预检接口并升级 `discussion-group.lock`，还是允许执行器对单 Runner 解读改走内置定向额度探测。
+6. **锁定 `quota-preflight.sh` 单 Runner 预检契约兜底**：本方案在锁定提交 `5b228194e990cb848513e4eb55d771062977d825` 契约下，由 `configured_seats` 预生成符合锁定 v2 治理校验的五席配置与 `chair-synthesis` 计划，以 `--seats-config` + `QUOTA_SEATS_FILE` 调用锁定 `quota-preflight.sh`：跳过依赖五席 CLI 全部可用的 `council-run.sh --plan-only` roster 生成，再由锁定 `council_verify_plan` 校验计划与配置一致。该路径不修改外部讨论组，仅使用其公开预检接口；`LiveDiscussionGroup` 用真实锁定脚本 + 4 家替身 CLI 验证“仅安装所选 CLI”仍可预检与启动解读。若实施阶段实测发现锁定 `verify`、额度输出或余额账户隔离仍无法可靠覆盖冻结兼容 Claude 路由（导致 fail-closed 报错或跨账户误阻断），须在实施前暂停并交维护者裁决：是在外部 `AI-Discussion-Group` 另开 PR 扩展单 Runner 预检接口并升级 `discussion-group.lock`，还是允许执行器对单 Runner 解读改走内置定向额度探测。
 
 ---
 
@@ -491,4 +497,12 @@ CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
 - **2026-12-06（第 3 轮双审后）**：
   - **单 Runner 预检不再依赖五席 CLI 全部安装**：承认锁定 `council_build_roster` 会逐席检查 CLI；改为由冻结绑定经 `configured_seats` 预生成五席配置与 `chair-synthesis` 计划，以 `QUOTA_SEATS_FILE` 跳过 roster 生成，再由锁定 `council_verify_plan` 校验一致性，并补“仅安装所选 CLI”实测。
   - **OpenCode 命名空间模型来源字段**：冻结绑定显式携带 `inferOrigin` 核验的 `originVendor` / `modelFamily` / `canonicalOriginKey` / `originAssurance`，派发保留 `opencode-go/glm-5.3` 等完整模型名，禁止用含 `/` 的模型名回填 `modelFamily`。
-  - **存量 MCP 解读报告来源回填**：v28 迁移后对可唯一识别原文出处的存量 `interpretation` 报告回填 `reports.source_url_norm`；MCP 新建/更新与站内路径共用 `extractReportSourceUrl`，无法唯一识别时保持 `NULL` 并记录数量。
+  - **存量 MCP 解读报告来源回填**：v28 迁移后对可唯一识别原文出处的存量 `interpretation` 报告回填 `reports.source_url_norm`；MCP 新建/更新从正文提取，站内路径使用任务冻结键，无法唯一识别时保持 `NULL` 并记录数量。
+- **2026-12-06（第 4 轮双审后，第二轮维护者修订）**：
+  - **预检判定读取口径**：范围、`seat_level` 与机型覆盖核对 `QUOTA_RESULT_FILE` 原始 JSON；等级与明细使用 `parse_preflight_verdict` 的 `levels` / `details`，避免解析器丢弃字段导致无法放行。
+  - **领取协议来源字段**：`/internal/worker/claim` 的 `runner` 响应显式携带 `originVendor` / `modelFamily` / `canonicalOriginKey` / `originAssurance`，执行器据此构造席位计划。
+  - **兼容路由余额隔离**：仅注入冻结路由所属账户的余额输入，清空其他厂商来源；补 OpenCode Go 派发 DeepSeek 模型且两家余额结论相反的测试，无法隔离时按 §6.3 裁决。
+  - **来源键权威性**：站内 `complete` / 重新送审始终使用任务冻结的 `source_url_norm`；仅 MCP 路径从正文提取，成稿漏写或写错出处不影响去重。
+  - **回填与审核版本口径**：回填读取 `reports.current_version_id`，不取 `staged` 暂存版本；MCP 审核提交按实际提交正文首次写入来源键。
+  - **重新送审强制待审**：`POST /admin/topics/:id/publish` 与 `complete` 一致传 `forceDraft: true`，MCP 自动上架开启时也不会直接上架。
+  - **公共队列隐私**：`topicsPage` / `listPublic` 对解读任务只展示进度，不渲染私密报告 slug 或 `/r/:slug` 链接。
