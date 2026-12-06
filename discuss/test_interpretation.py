@@ -11,11 +11,18 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import worker  # noqa: E402
+
+
+def long_article_preview():
+    return [f"第{i}段：技术评估说明了吞吐量、测试环境与硬件资源对基准数据的具体影响，同时记录请求负载与延迟分布。" * 4
+            for i in range(10)]
 
 
 class InterpretationSourceTest(unittest.TestCase):
@@ -281,6 +288,18 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             self.assertEqual(resolve.call_count, 2)
             unblock.set()
 
+    def test_long_http_200_preview_is_rejected_at_article_boundary(self):
+        html = ("<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview())
+                + "</article><section><p>Subscribe to continue reading</p></section>").encode()
+        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                    + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
+        connection, received = self.start_server(response)
+        result = self.fetch(connection)
+        self.assertTrue(received.is_set())
+        self.assertIn("付费墙", result["reason"])
+        self.assertNotIn("Subscribe to continue reading", result["body"])
+        self.assertFalse(result["ok"])
+
     def test_cancelled_direct_fetch_does_not_start_exa(self):
         cancelled = threading.Event()
         def direct(*args, **kwargs):
@@ -364,17 +383,21 @@ class RunnerCommandTest(unittest.TestCase):
         polluted = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
                     "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY",
                     "ROUTE_SECRET_FIXTURE", "OPENCODE_STATUS_FILE", "OPENCODE_USAGE_FILE")
+        directories = {"CODEX_HOME": "/fixture/codex", "XDG_DATA_HOME": "/fixture/xdg"}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for runner, event in fixtures.items():
                 path = root / runner
                 path.write_text("#!/usr/bin/env python3\nimport os, sys\n"
                                 f"assert not any(key in os.environ for key in {polluted!r})\n"
+                                f"assert all(os.environ.get(k) == v for k, v in {directories!r}.items())\n"
                                 "if '--version' in sys.argv: print('2.0.1')\n"
                                 f"else: print({json.dumps(event, ensure_ascii=False)!r})\n")
                 path.chmod(0o755)
             def launcher(cmd, *_args):
-                return ["/usr/bin/env", *[f"{key}=fixture-secret" for key in polluted], *cmd]
+                pollution = [f"{key}=fixture-secret" for key in polluted]
+                login_paths = [f"{key}={value}" for key, value in directories.items()]
+                return ["/usr/bin/env", *pollution, *login_paths, *cmd]
 
             with mock.patch.dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}"), \
                  mock.patch.object(worker, "agent_command", side_effect=launcher), \
@@ -416,6 +439,8 @@ settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
 assert "ANTHROPIC_API_KEY" not in os.environ and "ANTHROPIC_AUTH_TOKEN" not in os.environ
 token = subprocess.check_output(shlex.split(settings["apiKeyHelper"]), text=True).strip()
 assert token != "fixture-upstream" and token not in sys.argv
+with open("used-token", "w") as captured:
+    captured.write(token)
 model = sys.argv[sys.argv.index("--model") + 1]
 base = settings["env"]["ANTHROPIC_BASE_URL"]
 req = urllib.request.Request(base + "/v1/messages", data=json.dumps({"model": model}).encode(),
@@ -440,6 +465,12 @@ print(json.dumps({"type": "result", "is_error": False, "result": "正文"}))
                 w.proxy.start()
                 try:
                     self.assertEqual(w.run_single_runner(runner, "提示词", root), "正文")
+                    replay = urllib.request.Request(w.proxy.base_url + "/v1/messages", data=b"{}",
+                                                    headers={"x-api-key": (root / "used-token").read_text()})
+                    with self.assertRaises(urllib.error.HTTPError) as rejected:
+                        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(replay, timeout=5)
+                    self.assertEqual(rejected.exception.code, 401)
+                    rejected.exception.close()
                 finally:
                     w.proxy.stop()
             self.assertEqual(list((root / "host-keys").glob("*.key")), [])
@@ -486,7 +517,7 @@ time.sleep(20)
         def fake_agent(cmd, timeout, **kwargs):
             calls.append(list(cmd))
             if cmd[-2:] == ["opencode", "--version"]:
-                return subprocess.CompletedProcess(cmd, 0, "2.0.1\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "opencode v2.0.31\n")
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "text", "part": {"text": "正文"}}) + "\n", "")
 
         with mock.patch.object(worker, "run_agent", side_effect=fake_agent):
@@ -497,7 +528,7 @@ time.sleep(20)
         def fake_v1(cmd, timeout, **kwargs):
             calls.append(list(cmd))
             if cmd[-2:] == ["opencode", "--version"]:
-                return subprocess.CompletedProcess(cmd, 0, "1.9.0\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "opencode v1.2.0\n", "")
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "text", "part": {"text": "正文"}}) + "\n", "")
 
         with mock.patch.object(worker, "run_agent", side_effect=fake_v1):
@@ -756,6 +787,28 @@ class InterpretationPreflightTest(unittest.TestCase):
         runner.assert_not_called()
         fail_api.assert_called_once()
         self.assertIn("/fail", fail_api.call_args[0][1])
+
+    def test_paywall_preview_and_empty_exa_never_start_runner(self):
+        preview = "<article>" + "".join(f"<p>{line}</p>" for line in long_article_preview())
+        direct = worker.extract_article_content(preview + "</article><p>Subscribe to continue reading</p>")
+        ok, reason = worker.validate_extracted_source(direct["body"], visible_text=direct["visible_text"],
+                                                      adjacent_text=direct["adjacent_text"])
+        self.assertFalse(ok)
+        w = worker.Worker()
+        w.proxy = mock.MagicMock()
+        w.generation, w.lease_token = 1, "lease"
+        w.report = mock.Mock()
+        w.run_interpretation_preflight = mock.Mock()
+        w.run_single_runner = mock.Mock()
+        with mock.patch.dict(os.environ, {"EXA_API_KEY": "fixture"}), \
+             mock.patch.object(worker, "HOME", self.home), mock.patch.object(worker, "ensure_workdir", return_value=self.wd), \
+             mock.patch.object(worker, "_direct_fetch", return_value={"ok": ok, "reason": reason}), \
+             mock.patch.object(worker, "exa_request", return_value=[]) as exa, \
+             mock.patch.object(worker, "api_retry") as fail:
+            w.run_interpretation_topic(self.topic())
+        exa.assert_called_once()
+        w.run_single_runner.assert_not_called()
+        self.assertIn("付费墙", fail.call_args.args[2]["message"])
 
     def test_execution_quota_uses_only_its_own_retry_budget(self):
         output = "# 中文解读\n\n" + "这是完整中文正文。" * 30

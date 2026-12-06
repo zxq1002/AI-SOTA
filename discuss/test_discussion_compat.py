@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -735,9 +736,10 @@ class LiveDiscussionGroup(unittest.TestCase):
              "originVendor": "zhipu", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm",
              "originAssurance": "approved-route"},
         ]
-        for binding in bindings:
+        choices = [(binding, "v2.0.31") for binding in bindings] + [(bindings[-1], "v1.2.0")]
+        for binding, version in choices:
             runner = binding["runnerType"]
-            with self.subTest(runner=runner), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+            with self.subTest(runner=runner, version=version), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
                 wd = Path(tmp)
                 bin_dir = wd / "bin"
                 bin_dir.mkdir()
@@ -745,8 +747,9 @@ class LiveDiscussionGroup(unittest.TestCase):
                 script = FAKE_CLI if runner != "opencode" else (
                     '#!/usr/bin/env python3\n'
                     'import json, os, sys\n'
-                    'if "--version" in sys.argv: print("2.0.1"); sys.exit(0)\n'
-                    'assert "--standalone" in sys.argv and "opencode-go/glm-5.3" in sys.argv\n'
+                    f'if "--version" in sys.argv: print("opencode {version}", file=sys.stderr); sys.exit(0)\n'
+                    f'assert ("--standalone" in sys.argv) == {version.startswith("v2")!r}\n'
+                    'assert "opencode-go/glm-5.3" in sys.argv\n'
                     'assert not any(k in os.environ for k in ("ROUTE_SECRET_FIXTURE","OPENCODE_STATUS_FILE","OPENCODE_USAGE_FILE"))\n'
                     'print(json.dumps({"type":"text","part":{"text":"MODEL_OK"}}))\n')
                 cli.write_text(script, encoding="utf-8")
@@ -778,12 +781,14 @@ class LiveDiscussionGroup(unittest.TestCase):
                     "if '--version' in sys.argv: print('2.0.1'); sys.exit(0)\n"
                     "assert '--standalone' in sys.argv\n"
                     "assert 'ROUTE_SECRET_FIXTURE' not in os.environ and 'OPENCODE_STATUS_FILE' not in os.environ\n"
+                    "assert os.environ['CODEX_HOME'] == '/fixture/codex' and os.environ['XDG_DATA_HOME'] == '/fixture/xdg'\n"
                     f"print({diagnostic!r}, file=sys.stderr); sys.exit(1)\n", encoding="utf-8")
                 cli.chmod(0o755)
                 original_launcher = worker.agent_command
                 def launch_with_agent_env(cmd, *args):
                     return original_launcher(["/usr/bin/env", "ROUTE_SECRET_FIXTURE=fixture-secret",
-                                              "OPENCODE_STATUS_FILE=/unrelated-status.json", *cmd], *args)
+                                              "OPENCODE_STATUS_FILE=/unrelated-status.json",
+                                              "CODEX_HOME=/fixture/codex", "XDG_DATA_HOME=/fixture/xdg", *cmd], *args)
                 env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}"}
                 w = worker.Worker()
                 with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
@@ -792,6 +797,48 @@ class LiveDiscussionGroup(unittest.TestCase):
                     with self.assertRaisesRegex(outcome, reason):
                         w.run_interpretation_preflight(wd, binding)
                     self.assertEqual(wait.call_count, int(outcome is worker.Cancelled))
+
+    def test_locked_opencode_preflight_cleans_descendants_on_cancel_and_timeout(self):
+        binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "originVendor": "zhipu",
+                   "upstreamProviderId": "opencode-go", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm"}
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                child = wd / "child.py"
+                child.write_text(
+                    "from pathlib import Path\nimport signal, sys, time\n"
+                    "root = Path(sys.argv[0]).parent\n"
+                    "def stop(*args):\n    (root / 'child-stopped').touch()\n    sys.exit(0)\n"
+                    "signal.signal(signal.SIGTERM, stop)\n(root / 'child-ready').touch()\n"
+                    "time.sleep(25)\n", encoding="utf-8")
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nfrom pathlib import Path\nimport subprocess, sys, time\n"
+                    "if '--version' in sys.argv: print('opencode v2.0.31'); sys.exit(0)\n"
+                    "assert '--standalone' in sys.argv\n"
+                    "subprocess.Popen([sys.executable, str(Path(sys.argv[0]).with_name('child.py'))])\n"
+                    "time.sleep(25)\n", encoding="utf-8")
+                cli.chmod(0o755)
+                env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}"}
+                w = worker.Worker()
+
+                def cancelled():
+                    return cancel and (wd / "child-ready").exists()
+
+                with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                     patch.object(worker, "AGENT_USER", ""), patch.object(worker, "PREFLIGHT_TIMEOUT_SEC", 4), \
+                     patch.object(w.cancel, "is_set", side_effect=cancelled), patch.object(w, "report") as report, \
+                     patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
+                    with self.assertRaises(worker.Cancelled):
+                        w.run_interpretation_preflight(wd, binding)
+                self.assertTrue((wd / "child-ready").exists())
+                deadline = time.monotonic() + 5
+                while not (wd / "child-stopped").exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue((wd / "child-stopped").exists(), "锁定监护器应回收探测的后代")
+                self.assertEqual(wait.call_count, int(not cancel))
+                if not cancel:
+                    self.assertIn("额度检查未完成", report.call_args.args[1])
 
     def test_locked_interpretation_preflight_rejects_plan_drift(self):
         binding = {"runnerType": "codex", "modelId": "gpt-6.1-sol", "originVendor": "openai",

@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.2"
+VERSION = "1.14.3"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -1036,18 +1036,21 @@ def child_env(**extra):
 _INTERPRETATION_ENV_KEYS = (
     "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
     "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",
 )
+_OPENCODE_VERSION_PATTERN = r"(?<![0-9.])v?(\d+)\.\d+"
 _INTERPRETATION_EXEC = r"""
 import os, re, shlex, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
-allow, standalone, count = sys.argv[1:4]
+allow, standalone, pattern, count = sys.argv[1:5]
 passed = int(count)
 env = {name: os.environ[name] for name in allow.split(",") if name in os.environ}
-env.update(pair.split("=", 1) for pair in sys.argv[4:4 + passed])
-cmd = sys.argv[4 + passed:]
+env.update(pair.split("=", 1) for pair in sys.argv[5:5 + passed])
+cmd = sys.argv[5 + passed:]
 if standalone != "1":
     os.execvpe(cmd[0], cmd, env)
 
@@ -1056,12 +1059,12 @@ cli = shutil.which("opencode", path=env.get("PATH"))
 if not cli:
     sys.exit("缺少 OpenCode 命令")
 version = subprocess.run([cli, "--version"], env=env, capture_output=True, text=True, timeout=20)
-major = re.search(r"\b(\d+)\.\d+", version.stdout)
+major = re.search(pattern, version.stdout + "\n" + version.stderr, re.I)
 if version.returncode or not major:
     sys.exit("无法核验 OpenCode 版本，拒绝启动定向探测")
 if int(major.group(1)) < 2:
     os.execvpe(cmd[0], cmd, env)
-with tempfile.TemporaryDirectory(prefix="opencode-preflight-", dir=env.get("TMPDIR")) as temp:
+with tempfile.TemporaryDirectory(prefix="opencode-preflight-", dir=env.get("TMPDIR") or None) as temp:
     wrapper = Path(temp) / "opencode"
     wrapper.write_text(
         '#!/bin/sh\nif [ "${1:-}" = run ]; then shift; set -- run --standalone "$@"; fi\n'
@@ -1075,7 +1078,7 @@ with tempfile.TemporaryDirectory(prefix="opencode-preflight-", dir=env.get("TMPD
 def interpretation_agent_command(cmd, assignments=(), *, standalone_opencode=False):
     # -I 在读取 agent.env 的启动器之后生效，防止 Python 启动配置改变白名单过滤过程。
     return [sys.executable, "-I", "-c", _INTERPRETATION_EXEC, ",".join(_INTERPRETATION_ENV_KEYS),
-            str(int(standalone_opencode)), str(len(assignments)), *assignments, *cmd]
+            str(int(standalone_opencode)), _OPENCODE_VERSION_PATTERN, str(len(assignments)), *assignments, *cmd]
 
 
 def quota_child_env():
@@ -2169,6 +2172,7 @@ class _ArticleParser(html.parser.HTMLParser):
         self.text_parts = []
         self.article_parts = []
         self.title = ""
+        self.article_end = None
         self._in_title = False
         self._in_article = 0
 
@@ -2212,6 +2216,8 @@ class _ArticleParser(html.parser.HTMLParser):
                 self.skip = max(0, self.skip - 1)
             if is_article:
                 self._in_article = max(0, self._in_article - 1)
+                if t == "article" or (self.article_end is None and self._in_article == 0):
+                    self.article_end = len(self.text_parts)
                 if t in ("article", "main") or (is_article and self._in_article == 0):
                     self.article_depth = None if self._in_article == 0 else self.article_depth
             if t in ("p", "div", "section", "li", "tr"):
@@ -2253,7 +2259,11 @@ def extract_article_content(html_text):
     body = article if len(article) >= 200 else visible
     if len(body) > INTERP_TEXT_LIMIT:
         body = body[:INTERP_TEXT_LIMIT] + "\n\n[正文已截断]"
-    return {"body": body, "visible_text": visible, "title": parser.title.strip()[:300]}
+    # 某些站点把继续阅读的提示放在 article 外，不能依赖正文尾部检查发现。
+    adjacent = ""
+    if parser.article_end is not None and len(article) >= 200:
+        adjacent = "\n".join(_clean_text_lines("".join(parser.text_parts[parser.article_end:])))[:250]
+    return {"body": body, "visible_text": visible, "adjacent_text": adjacent, "title": parser.title.strip()[:300]}
 
 
 def _interp_paragraphs(text):
@@ -2304,7 +2314,7 @@ def _substantive_paragraphs(text, title=""):
     return out
 
 
-def validate_extracted_source(body_text, *, title="", visible_text=""):
+def validate_extracted_source(body_text, *, title="", visible_text="", adjacent_text=""):
     """双通道统一正文有效性判定：先剔除模板/重复标题/纯链接，再按实质正文计数。返回 (ok, reason)。"""
     visible = str(visible_text or body_text or "")
     substantive = _substantive_paragraphs(str(body_text or ""), title=title)
@@ -2324,7 +2334,8 @@ def validate_extracted_source(body_text, *, title="", visible_text=""):
     # 截断提示后常接按钮/页脚，单纯 endswith 会漏拦：扫描正文尾部窗口。
     # 尾部明确提示“订阅/登录后继续”时，无论正文多长都判该通道失败（长付费墙预览也属于截断稿）。
     tail = body[-400:].lower()
-    tail_wall = next((p for p in _LOGINWALL if p in tail), None)
+    adjacent = adjacent_text.lower()
+    tail_wall = next((p for p in _LOGINWALL if p in tail or p in adjacent), None)
     if tail_wall:
         return False, f"正文末尾出现登录墙或付费墙截断（{tail_wall}）"
     return True, ""
@@ -2568,7 +2579,9 @@ def _direct_fetch(source_url, cancelled=None):
             extracted = {"body": text[:INTERP_TEXT_LIMIT], "visible_text": text[:INTERP_TEXT_LIMIT], "title": ""}
         else:
             extracted = extract_article_content(text)
-        ok, reason = validate_extracted_source(extracted["body"], title=extracted["title"], visible_text=extracted["visible_text"])
+        ok, reason = validate_extracted_source(extracted["body"], title=extracted["title"],
+                                               visible_text=extracted["visible_text"],
+                                               adjacent_text=extracted.get("adjacent_text", ""))
         return {**extracted, "ok": ok, "reason": reason, "method": "direct", "url": current, "content_type": ctype}
     return {"ok": False, "reason": "原文重定向次数过多", "method": "direct"}
 
@@ -7428,7 +7441,7 @@ class Worker:
             try:
                 ver = run_agent(interpretation_agent_command(["opencode", "--version"]),
                                 timeout=30, env=quota_child_env(), cancelled=self.cancel.is_set)
-                m = re.search(r"\b(\d+)\.\d+", ver.stdout or "")
+                m = re.search(_OPENCODE_VERSION_PATTERN, (ver.stdout or "") + "\n" + (ver.stderr or ""), re.I)
                 if ver.returncode or not m:
                     raise RuntimeError("无法核验 OpenCode 版本，拒绝启动执行器")
                 major = int(m.group(1))
