@@ -192,7 +192,7 @@ test('未配置 PushPlus 令牌时只记日志，不调用告警接口', (t) => 
   const ctx = setup();
   t.after(() => rmSync(ctx.root, { recursive: true, force: true }));
 
-  const result = run([], ctx.env);
+  const result = run([], { ...ctx.env, PUSHPLUS_TOKEN: '' });
   assert.equal(result.status, 1);
   assert.match(result.stdout, /未配置 PUSHPLUS_TOKEN，跳过告警/);
   assert.ok(!existsSync(ctx.curlArgs), '无令牌时不得调用 curl');
