@@ -5,16 +5,12 @@
 import { Server, createMcpHandler, WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { slugify } from '../lib/meta.js';
-import { analyzeFencePairs } from '../lib/report-format-check.js';
 import { createThrottle } from '../lib/auth.js';
-import { UserError } from '../services/store.js';
+import { getInterpretationFormatSpec, publishInterpretationReport } from '../services/report-publish.js';
 import {
   BRIEFING_BODY_LIMIT, BRIEFING_PROTOCOL_VERSIONS, checkProtocol, fail, fixedWindow, hostConfig,
   normalizeHost, object, own, publicFailure, quietMcpHandler, rpcError, secureOrigin, TransportError,
 } from './briefing-ingest.js';
-import {
-  REPORT_FORMAT_SPEC_DIGEST, REPORT_FORMAT_SPEC_MARKDOWN, REPORT_FORMAT_MACHINE_RULES,
-} from '../content/report-format-spec.js';
 import {
   REPORT_MCP_TOOL_REGISTRY, REPORT_MCP_TOOL_SCOPES, REPORT_MCP_TOOLS,
 } from '../content/report-mcp-tools.js';
@@ -117,114 +113,27 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
   }
 
   // ------------- 工具执行层 -------------
-  function specResult() {
-    return {
-      category: 'interpretation',
-      spec_version: packageInfo.version,
-      digest: REPORT_FORMAT_SPEC_DIGEST,
-      spec_markdown: REPORT_FORMAT_SPEC_MARKDOWN,
-      machine_rules: REPORT_FORMAT_MACHINE_RULES,
-    };
-  }
-  const SCAN_NOTE = '只返回计数与命中行号，不含命中原文与内部规则名（原文留在后台审核页）';
-  function scanSummary(scan) {
-    const summary = scan.summary || {};
-    return {
-      total: summary.total || 0,
-      block: summary.byAction?.block || 0,
-      warn: summary.byAction?.warn || 0,
-      mask: summary.byAction?.mask || 0,
-      truncated: Boolean(scan.truncated),
-      hit_lines: (scan.hits || []).map((hit) => hit.line).slice(0, 50),
-    };
-  }
-  function optionalString(value, name, max) {
-    if (value === undefined) return undefined;
-    if (typeof value !== 'string' || !value.trim() || value.length > max) fail(400, 'invalid_arguments', `Invalid ${name}`);
-    return value;
-  }
+  const specResult = () => getInterpretationFormatSpec(packageInfo.version);
   function publishTool(args, identity) {
-    const content = typeof args.content === 'string' ? args.content : '';
-    if (!content.trim()) fail(400, 'invalid_arguments', 'content is required');
-    if (Buffer.byteLength(content, 'utf8') > 1024 * 1024) fail(413, 'payload_too_large', 'content exceeds 1 MiB of UTF-8');
-    if (content.includes('\u0000')) fail(400, 'invalid_arguments', 'content is not text');
-    const filename = optionalString(args.filename, 'filename', 200);
-    const slug = optionalString(args.slug, 'slug', 200);
-    const title = optionalString(args.title, 'title', 200);
-    const note = optionalString(args.note, 'note', 200);
-    if (args.notify !== undefined && typeof args.notify !== 'boolean') fail(400, 'invalid_arguments', 'Invalid notify');
-    if (args.draft !== undefined && typeof args.draft !== 'boolean') fail(400, 'invalid_arguments', 'Invalid draft');
-    if (args.tags !== undefined) {
-      if (!Array.isArray(args.tags) || args.tags.length > 10 || args.tags.some((tag) => typeof tag !== 'string' || !tag.trim() || tag.length > 24))
-        fail(400, 'invalid_arguments', 'Invalid tags');
-    }
-    // 目标校验先于一切写操作（仅可追加到报告解读且非私密的报告；错误回显零目标元数据）
-    let target = null;
-    if (slug) {
-      target = store.getReportBySlug(slugify(slug));
-      if (target && (target.category !== 'interpretation' || target.visibility === 'private'))
-        fail(409, 'target_not_allowed', 'The target report cannot be updated through this tool');
-    }
-    const switchOn = store.reportMcpAutoPublish();
-    const explicitDraft = args.draft === true;
-    // 预扫描决定待审原因（createDraft 内部用同一扫描函数，结果一致）
-    const preScan = store.scanText(content);
-    const blocked = (preScan.summary.byAction?.block || 0) > 0 || preScan.truncated;
-    const pending = explicitDraft || !switchOn || blocked;
-    const reason = pending ? (explicitDraft || !switchOn ? 'manual-only' : 'needs-review') : undefined;
-    let draft;
-    try {
-      draft = store.createDraft({
-        sourceName: filename || 'report.md', raw: content, origin: 'mcp', actor: identity.clientId,
-        overrides: {
-          category: 'interpretation',
-          title, tags: args.tags, note, notify: args.notify === false ? false : undefined,
-          // 未指定 slug 时强制新报告：禁用 sourceKey 归并（两份不同报告共用默认文件名时不会变成版本关系）
-          target: target ? String(target.id) : 'new',
-          ...(slug ? { slug } : {}),
+    return publishInterpretationReport(
+      { store, config, onPendingReview, onPublished, fail },
+      {
+        content: args.content,
+        filename: args.filename, slug: args.slug, title: args.title, note: args.note,
+        tags: args.tags, notify: args.notify, draft: args.draft,
+        origin: 'mcp', actor: identity.clientId,
+        mcp: {
+          clientId: identity.clientId,
+          reason: (() => {
+            const explicitDraft = args.draft === true;
+            const switchOn = store.reportMcpAutoPublish();
+            const preScan = store.scanText(typeof args.content === 'string' ? args.content : '');
+            const blocked = (preScan.summary.byAction?.block || 0) > 0 || preScan.truncated;
+            return explicitDraft || !switchOn ? 'manual-only' : blocked ? 'needs-review' : undefined;
+          })(),
         },
-        mcp: { clientId: identity.clientId, reason },
-      });
-    } catch (error) {
-      if (error instanceof UserError) fail(400, 'invalid_request', error.message);
-      throw error;
-    }
-    const formatCheck = analyzeFencePairs(content);
-    if (draft.duplicate) {
-      return {
-        status: 'duplicate_pending', duplicate: true,
-        draft_id: draft.id, mcp_reason: draft.mcp_reason || null,
-        title: draft.meta?.title || null, review_url: reviewUrlFor(draft.id),
-      };
-    }
-    if (pending) {
-      const receipt = {
-        status: 'pending_review', published: false,
-        draft_id: draft.id, mcp_reason: reason,
-        title: draft.meta?.title || null, review_url: reviewUrlFor(draft.id),
-        scan_summary: scanSummary(draft.scan), format_check: formatCheck,
-        scan_note: SCAN_NOTE,
-      };
-      Promise.resolve().then(() => onPendingReview?.({ receipt })).catch(() => {});
-      return receipt;
-    }
-    let result;
-    try {
-      result = store.commitDraft(draft.id, { publish: true, note: note || null, notify: args.notify !== false }, identity.clientId);
-    } catch (error) {
-      if (error instanceof UserError) fail(400, 'invalid_request', error.message);
-      throw error;
-    }
-    if (result.report.status === 'published') Promise.resolve().then(() => onPublished?.(result.report.id)).catch(() => {});
-    return {
-      status: result.unchanged ? 'unchanged' : result.created ? 'created' : 'updated',
-      report_id: result.report.id, slug: result.report.slug, title: result.report.title,
-      published: result.report.status === 'published',
-      version: { seq: result.version.seq, label: result.version.label || result.report.cur_label || null },
-      url: publicUrlFor(result.report.slug),
-      scan_summary: scanSummary(draft.scan), format_check: formatCheck,
-      scan_note: SCAN_NOTE,
-    };
+      },
+    );
   }
   function statusTool(args, identity) {
     if (args.report !== undefined && args.draft_id !== undefined) fail(400, 'invalid_arguments', 'Provide report or draft_id, not both');

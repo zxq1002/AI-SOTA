@@ -212,6 +212,170 @@ export function inferOrigin(runnerType, modelId = '', upstreamProviderId = null,
   return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
 }
 
+const RUNNER_LABELS = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', opencode: 'OpenCode' };
+const ROLE_PRIORITY = {
+  claude: ['primary-chair', 'host', 'verifier', 'skeptic', 'advisor', 'secondary-chair', 'final-review'],
+  codex: ['skeptic', 'final-review', 'secondary-chair', 'primary-chair', 'host', 'verifier', 'advisor'],
+  agy: ['advisor', 'primary-chair', 'host', 'verifier', 'skeptic', 'secondary-chair', 'final-review'],
+  opencode: ['primary-chair', 'verifier', 'skeptic', 'advisor', 'secondary-chair', 'host', 'final-review'],
+};
+
+function activeBindings(config) {
+  const out = [];
+  if (!config || typeof config !== 'object') return out;
+  const bindings = config.bindings && typeof config.bindings === 'object' ? config.bindings : {};
+  const push = (role, bindingRef, inline) => {
+    if (bindingRef && bindings[bindingRef]) out.push({ role, binding: bindings[bindingRef] });
+    else if (inline && typeof inline === 'object') out.push({ role, binding: inline });
+  };
+  if (config.protocol === 2) {
+    push('host', config.host?.bindingRef, config.host);
+    push('final-review', config.finalReview?.bindingRef, config.finalReview);
+    for (const seat of config.council?.seats || []) push(seat?.id, seat?.bindingRef, seat);
+  }
+  return out;
+}
+
+function routeForBinding(config, routeId) {
+  if (!routeId || routeId === 'native' || routeId === 'route-anthropic-native') return null;
+  const routes = Array.isArray(config?.routes) ? config.routes : loadRegisteredRoutes();
+  const route = routes.find((item) => item && item.id === routeId);
+  return route || null;
+}
+
+function publicRoute(route) {
+  if (!route) return null;
+  const models = route.models && typeof route.models === 'object'
+    ? Object.fromEntries(Object.entries(route.models).map(([key, value]) => [key, {
+      upstreamModel: value?.upstreamModel || key,
+      originVendor: value?.originVendor || route.originVendor || null,
+      modelFamily: value?.modelFamily || route.modelFamily || null,
+    }]))
+    : undefined;
+  return {
+    id: route.id,
+    version: route.version,
+    endpoint: route.endpoint,
+    credentialRef: route.credentialRef || null,
+    originVendor: route.originVendor || null,
+    modelFamily: route.modelFamily || null,
+    originAssurance: route.originAssurance || null,
+    models,
+  };
+}
+
+function buildRunnerBinding(runnerType, raw, config) {
+  const fields = extractBindingFields(raw || {}, { strict: false });
+  const modelId = fields.modelId;
+  const effectiveDispatchModel = fields.effectiveDispatchModel || modelId;
+  const upstreamProviderId = fields.upstreamProviderId
+    || (runnerType === 'opencode' && modelId.includes('/') ? modelId.slice(0, modelId.indexOf('/')) : null);
+  const routeId = raw?.routeId || (runnerType === 'claude' ? 'native' : 'native');
+  const routeRevision = raw?.routeRevision || raw?.routeRevision === 0 ? raw?.routeRevision : '1';
+  const route = runnerType === 'claude' ? routeForBinding(config, routeId) : null;
+  if (runnerType === 'claude' && routeId && routeId !== 'native' && routeId !== 'route-anthropic-native') {
+    if (!route) return { error: `兼容路由 ${routeId} 未登记` };
+    if (!route.models?.[modelId] && !route.models?.['*']) return { error: `兼容路由 ${routeId} 未覆盖模型 ${modelId}` };
+  }
+  const inferred = inferOrigin(runnerType, effectiveDispatchModel, upstreamProviderId, routeId);
+  const originVendor = raw?.originVendor || inferred.vendor;
+  const modelFamily = raw?.modelFamily || inferred.family;
+  const originAssurance = raw?.originAssurance || inferred.assurance || 'unknown';
+  if (originAssurance !== 'approved-route') return { error: '模型来源未经批准路由核验' };
+  // OpenCode 派发必须携带上游命名空间（如 opencode-go/glm-5.3）；模型家族来自 inferOrigin，绝不用含 `/` 的模型名回填。
+  const dispatchModelId = runnerType === 'opencode' ? effectiveDispatchModel : modelId;
+  return {
+    runnerType,
+    modelId: dispatchModelId,
+    effort: fields.effort,
+    upstreamProviderId,
+    routeId: routeId || 'native',
+    routeRevision: String(routeRevision || '1'),
+    originVendor,
+    modelFamily,
+    canonicalOriginKey: raw?.canonicalOriginKey || `${originVendor}:${modelFamily}`,
+    originAssurance,
+    route: publicRoute(route),
+  };
+}
+
+function inventoryBinding(runnerType, provider) {
+  const models = Array.isArray(provider?.models) ? provider.models : [];
+  for (const model of models) {
+    const modelId = String(model?.id || '');
+    if (!modelId) continue;
+    const binding = buildRunnerBinding(runnerType, {
+      runnerType, modelId, effort: (model.efforts || [])[0] || null,
+      upstreamProviderId: runnerType === 'opencode' && modelId.includes('/') ? modelId.slice(0, modelId.indexOf('/')) : null,
+    }, { routes: [] });
+    if (!binding.error) return binding;
+  }
+  return null;
+}
+
+/**
+ * 解析审批页可选的 4 家单 Runner 与冻结绑定。
+ * 优先当前生效讨论组配置（protocol 2 席位/host/finalReview，protocol 1 rows），
+ * 次选执行器盘点目录；明确未认证、过期盘点与陈旧快照一律禁用。
+ */
+export function resolveInterpretationRunners({ discussionModels, worker } = {}) {
+  const info = (() => { try { return discussionModels?.info?.() || {}; } catch { return {}; } })();
+  const active = info.active || null;
+  const inventory = info.inventory || null;
+  const agents = worker && typeof worker.agents === 'object' ? worker.agents : null;
+  const candidates = activeBindings(active);
+  if (active?.protocol === 1 && Array.isArray(active.rows)) {
+    for (const row of active.rows) candidates.push({ role: row.id, binding: { runnerType: row.provider, modelId: row.model, effort: row.effort } });
+  }
+  return RUNNER_TYPES.map((runnerType) => {
+    const label = RUNNER_LABELS[runnerType] || runnerType;
+    const disabled = (reason) => ({ runnerType, label, enabled: false, reason, source: 'none', binding: null });
+    // 执行器 CLI 安装状态门禁
+    if (agents && (!agents[runnerType] || agents[runnerType] === '未知' || agents[runnerType] === '未安装')) {
+      return disabled('执行器未安装该 CLI 或版本未知');
+    }
+    const inv = inventory?.providers?.[runnerType] || null;
+    // 从当前生效配置按确定性角色优先级取绑定
+    let found = null;
+    for (const role of ROLE_PRIORITY[runnerType] || []) {
+      const hit = candidates.find((item) => item.role === role && extractBindingFields(item.binding || {}).runnerType === runnerType);
+      if (hit) { found = hit; break; }
+    }
+    if (!found) {
+      found = candidates.find((item) => extractBindingFields(item.binding || {}).runnerType === runnerType) || null;
+    }
+    let binding = null;
+    let source = 'active';
+    if (found) {
+      const built = buildRunnerBinding(runnerType, found.binding, active);
+      if (built.error) return disabled(built.error);
+      binding = built;
+    } else {
+      // 未分配在 Council 席位时，严格使用已认证且未过期的盘点目录
+      if (!inv || inv.stale === true || inv.status !== 'ok') return disabled('当前讨论组配置未启用且无已认证可用模型');
+      binding = inventoryBinding(runnerType, inv);
+      if (!binding) return disabled('当前讨论组配置未启用且无已认证可用模型');
+      source = 'inventory';
+    }
+    // 原生 CLI 状态门禁（Claude 兼容路由不受原生 Claude 未认证约束）
+    const compatClaude = runnerType === 'claude' && binding.routeId && !['native', 'route-anthropic-native'].includes(binding.routeId);
+    if (!compatClaude) {
+      if (inv && inv.status === 'unauthenticated') return disabled('执行器当前未认证该 CLI');
+      if (inventory === null) {
+        // 首次盘点前：即便存在生效绑定，也必须由执行器心跳报出有效 CLI 版本，禁止把从未上报可用的原生 Runner 放进审批。
+        const version = agents?.[runnerType];
+        if (!agents || !version || version === '未知' || version === '未安装') {
+          return disabled('执行器尚未上报该 CLI 的有效版本，请等待执行器上线');
+        }
+      } else if (!inv || inv.stale === true || inv.status !== 'ok') {
+        return disabled('模型目录已过期或失败，请先刷新模型目录');
+      }
+    }
+    if (binding.originAssurance !== 'approved-route') return disabled('模型来源未经批准路由核验');
+    return { runnerType, label, enabled: true, reason: '', source, binding };
+  });
+}
+
 export function defaultsV2() {
   const bindings = {};
   const now = stamp();

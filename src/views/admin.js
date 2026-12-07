@@ -13,6 +13,7 @@ import { PUSH_CHANNELS } from '../lib/pushplus.js';
 import { TOPIC_STATUS } from '../services/topics.js';
 import { discussionModelsBlock } from './discussion-models.js';
 import { BUILTIN_PREFIX_TERMS, BUILTIN_EXACT_TERMS, FRONT_TABLE } from '../lib/doc-history.js';
+import { analyzeFencePairs } from '../lib/report-format-check.js';
 
 // 短链接完整地址：只用显式配置的 PUBLIC_URL，未配置时给出站内路径
 const shortUrl = (code) => `${siteRefs()?.origin || ''}${shortPath(code)}`;
@@ -431,6 +432,8 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, draftCo
   const s = scan.summary;
   const rulesInHits = [...new Set(hits.map((h) => h.ruleName))];
   const isNew = !target;
+  const isInterpretation = meta.topicKind === 'interpretation' && meta.topicId;
+  const fenceCheck = isInterpretation ? analyzeFencePairs(draft.raw) : null;
   // 提交方式默认值：再审议终稿与暂存版本的修改默认暂存，其他默认立即生效
   const stageDefault = !!(meta.reportReview || meta.stage);
   const body = html`
@@ -439,7 +442,9 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, draftCo
     <div><h1>审核：${meta.title}</h1>
       <p>${draft.source_name || '粘贴内容'}${meta.label ? `，文档版本 ${meta.label}` : ''}${meta.docDate ? `，文档日期 ${meta.docDate}` : ''}。
       ${target ? html`将作为 <a href="/admin/reports/${target.id}">${target.title}</a> 的新版本（当前 ${target.cur_label || ''} r${target.cur_seq || 0}）。` : meta.reportReview ? '原报告已删除，不能更新版本。' : '将创建新报告。'}
-      ${meta.topicId ? html`这是<a href="/admin/topics/${meta.topicId}">议题讨论</a>的终稿，${meta.reportReview ? '审议已通过，提交后更新原报告；原报告版本变更后须重新审议。' : '提交后与议题关联。'}` : ''}
+      ${meta.topicId ? (isInterpretation
+        ? html`这是<a href="/admin/topics/${meta.topicId}">科技资讯翻译解读</a>的成稿，提交后创建新报告并关联任务；转载来源与原文链接已随任务冻结。`
+        : html`这是<a href="/admin/topics/${meta.topicId}">议题讨论</a>的终稿，${meta.reportReview ? '审议已通过，提交后更新原报告；原报告版本变更后须重新审议。' : '提交后与议题关联。'}`) : ''}
       ${meta.stageOf ? '这是暂存版本的修改稿，可在下方编辑原文后重新检查，再次暂存或直接上线。' : ''}
       ${target && target.staged_seq ? html`该报告已有暂存版本 r${target.staged_seq}，再次暂存会取代它（原暂存版本转为归档）。` : ''}</p></div>
     <div class="actions">
@@ -447,6 +452,13 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, draftCo
       ${postForm(`/admin/drafts/${draft.id}/discard`, csrf, confirmBtn('丢弃', '确认丢弃', 'btn danger'))}
     </div>
   </div>
+
+  ${isInterpretation ? html`<section class="panel">
+    <h2>围栏配对检查</h2>
+    <p class="desc">en/zh 围栏：${fenceCheck.en_fences} / ${fenceCheck.zh_fences}，配对 ${fenceCheck.pairs} 对，未配对 ${fenceCheck.unpaired} 对${fenceCheck.strictly_alternating ? '，严格交替' : '，未严格交替'}。</p>
+    ${fenceCheck.unpaired > 0 || !fenceCheck.strictly_alternating ? html`<div class="flash warn">存在未配对或未严格交替的双语围栏，请核对后决定是否上架。</div>` : ''}
+    ${meta.interpretationSourceUrlNorm ? html`<p class="desc">原文来源键：<code class="inline">${meta.interpretationSourceUrlNorm}</code></p>` : ''}
+  </section>` : ''}
 
   <form method="post" action="/admin/drafts/${draft.id}/commit" data-review-form>
     ${csrfField(csrf)}
@@ -495,7 +507,9 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, draftCo
       <div class="grid-2">
         <div class="field"><label for="title">标题</label><input id="title" name="title" value="${meta.title}" required maxlength="200"></div>
         <div class="field"><label for="target">归入报告</label>
-          ${meta.reportReview || meta.stageOf ? html`<input type="hidden" name="target" value="${draft.target_report_id}" data-published="${target?.status === 'published' ? '1' : '0'}"><input id="target" value="更新：${target?.title || '原报告已删除'}" readonly>` : html`
+          ${meta.reportReview || meta.stageOf ? html`<input type="hidden" name="target" value="${draft.target_report_id}" data-published="${target?.status === 'published' ? '1' : '0'}"><input id="target" value="更新：${target?.title || '原报告已删除'}" readonly>`
+            : isInterpretation ? html`<input type="hidden" name="target" value="new"><input id="target" value="作为新报告（科技资讯翻译解读固定新建）" readonly>`
+            : html`
           <select id="target" name="target">
             <option value="new" ${isNew ? raw('selected') : ''}>作为新报告</option>
             ${reports.map((r) => html`<option value="${r.id}" data-published="${r.status === 'published' ? '1' : '0'}" ${target && target.id === r.id ? raw('selected') : ''}>更新：${r.title}</option>`)}

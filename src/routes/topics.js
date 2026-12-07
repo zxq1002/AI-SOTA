@@ -13,6 +13,9 @@ import { TOPIC_ITEM_ID_MAX } from '../lib/briefing-items.js';
 import { reviewInputValid } from '../lib/version-state.js';
 import { countReportBodyWords } from '../lib/report-length.js';
 import { preprocessBilingualForReview } from '../lib/bilingual-fences.js';
+import { isPublicHttpsUrl } from '../lib/source-url.js';
+import { getInterpretationFormatSpec, publishInterpretationReport, validateInterpretationOutput } from '../services/report-publish.js';
+import { resolveInterpretationRunners } from '../services/discussion-models.js';
 
 const NEW_COOKIE = 'rs_tnew';
 const NEW_TTL = 30 * 60;
@@ -51,6 +54,19 @@ export function createTopicRoutes(d) {
   const mailUrl = (path) => siteOrigin ? `${siteOrigin}${path}` : '';
   const detailUrl = (t) => mailUrl(`/topics/${encodeURIComponent(t.public_id)}`);
   const pidPath = (t) => `/topics/${encodeURIComponent(t.public_id)}`;
+
+  // 重复提交的统一提示；公开已发布报告给跳转，私密/待审只给通用说明，不泄露标题或 slug。
+  function duplicateNotice(dup) {
+    if (!dup) return '';
+    if (dup.kind === 'published') return { message: `该原文已有翻译解读报告：${dup.title || ''}`, href: `/r/${encodeURIComponent(dup.slug)}`, label: '阅读已发布解读' };
+    if (dup.kind === 'published_private') return { message: '该原文已有翻译解读报告（私密访问），不能重复提交。' };
+    if (dup.kind === 'draft_report') return { message: '该原文的翻译解读报告已生成，等待管理员审核上架。' };
+    if (dup.kind === 'draft_pending') return { message: '该原文的翻译解读已完成，等待管理员审核上架。' };
+    if (dup.kind === 'active') return { message: '该原文已有翻译解读任务正在处理。', href: pidPath({ public_id: dup.publicId }), label: '查看任务进度' };
+    if (dup.kind === 'active_hidden') return { message: '该原文已有翻译解读任务正在处理，暂不公开。' };
+    if (dup.kind === 'unverified_same_email') return { message: '该邮箱已提交过同一原文的翻译解读，请查收验证邮件完成校验。' };
+    return { message: '该原文已有翻译解读任务或报告，不能重复提交。' };
+  }
 
   // 授权 Cookie 绑定访问码哈希：访问码更换后旧授权自动失效
   const grantValue = (t) => sha256(`${t.id}:${t.access_hash}`).slice(0, 24);
@@ -198,8 +214,19 @@ export function createTopicRoutes(d) {
 
     // 授权后的详情页；提交人（凭访问码授权）可修改重提或删除，管理员只读
     function detailPage(req, reply, t, extra = {}, status = 200) {
-      // 前台与报告页一致，不展示版本与更新历史；后台议题页显示全文
-      const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title, hideHistory: true, history: store.historyOptions(null) }).html : '';
+      // 翻译解读详情统一授权守卫：未授权（非管理员且无有效访问授权）只返回通用提示，
+      // 不渲染任务来源、进度或私密报告 slug；同时覆盖 resubmit 等错误分支。
+      if (t.kind === 'interpretation' && !req.admin && !hasGrant(req, t)) {
+        return sendHtml(reply, d.messagePage({
+          title: '翻译解读详情仅对提交人开放',
+          message: '请使用提交后邮件中的访问链接与访问码查看进度。',
+          ...page(req),
+        }), status);
+      }
+      // 前台与报告页一致，不展示版本与更新历史；后台议题页显示全文。
+      // 翻译解读原始成稿属于未脱敏后台材料，前台始终置空，只保留后台审核页。
+      const resultHtml = t.kind === 'interpretation' ? ''
+        : t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title, hideHistory: true, history: store.historyOptions(null) }).html : '';
       const owner = hasGrant(req, t);
       return sendHtml(reply, tv.topicDetailPage({
         topic: t, events: topics.events(t.id), position: topics.queuePosition(t), resultHtml,
@@ -227,7 +254,17 @@ export function createTopicRoutes(d) {
       noStore(reply);
       // 从科技资讯条目发起：服务端按简报与锚点重新解析条目，只预填已公开的标题、简报链接与原文链接
       const { briefing, item } = req.query || {};
-      const draft = typeof briefing === 'string' && typeof item === 'string' && briefing.length <= 128 && item.length <= TOPIC_ITEM_ID_MAX
+      const valid = typeof briefing === 'string' && typeof item === 'string' && briefing.length <= 128 && item.length <= TOPIC_ITEM_ID_MAX;
+      if (req.query?.kind === 'interpretation') {
+        const draft = valid ? d.briefingInterpretationDraft?.(briefing, item, { origin: siteOrigin, titleMax: TOPIC_TITLE_MAX }) : null;
+        if (!draft) return sendHtml(reply, d.messagePage({ title: '无法发起翻译解读', message: '该资讯条目不存在，或没有可用的公开 HTTPS 原文链接。', ...page(req) }), 404);
+        const duplicate = topics.findInterpretationDuplicate({ sourceUrlNorm: draft.sourceUrlNorm, sourceItemKey: draft.sourceItemKey });
+        return sendHtml(reply, tv.topicNewPage({
+          interpretation: true, values: draft, fromBriefing: true,
+          duplicate: duplicateNotice(duplicate) || null, ...page(req),
+        }));
+      }
+      const draft = valid
         ? d.briefingTopicDraft?.(briefing, item, { origin: siteOrigin, titleMax: TOPIC_TITLE_MAX, bodyMax: TOPIC_BODY_MAX }) : null;
       return sendHtml(reply, tv.topicNewPage({ ...(draft ? { values: draft, fromBriefing: true } : {}), ...page(req) }));
     });
@@ -237,16 +274,39 @@ export function createTopicRoutes(d) {
       if (unavail) return sendHtml(reply, d.messagePage({ title: '议题申请暂未开放', message: unavail, ...page(req) }), 503);
       noStore(reply);
       const b = req.body || {};
-      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), email: String(b.email || '').slice(0, 254), reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType };
-      const fail = (error, status = 400) => sendHtml(reply, tv.topicNewPage({ values, error, ...page(req) }), status);
+      const kind = b.kind === 'interpretation' ? 'interpretation' : 'discussion';
+      const values = { title: String(b.title || '').slice(0, 200), body: String(b.body || '').slice(0, 4000), email: String(b.email || '').slice(0, 254), reportBodyMaxWords: b.reportBodyMaxWords, reportType: b.reportType, kind, briefing: b.briefing, item: b.item };
+      const fail = (error, status = 400, extra = {}) => sendHtml(reply, tv.topicNewPage({ values, interpretation: kind === 'interpretation', error, ...extra, ...page(req) }), status);
       if (!sameOrigin(req)) return fail('来源校验失败，请刷新页面后重试。', 403);
       // 蜜罐字段：正常用户看不到，机器人填写后静默丢弃
       if (b.website) return reply.redirect('/topics', 303);
       const key = clientKey(req.ip);
       if (submitLimiter.blocked(key)) return fail('提交过于频繁，请一小时后再试。', 429);
+      // 翻译解读：服务端按简报与锚点权威解析原文，忽略任何表单篡改；重复提交在写入前拦截
+      let sourceDraft = null;
+      if (kind === 'interpretation') {
+        sourceDraft = typeof b.briefing === 'string' && typeof b.item === 'string'
+          && b.briefing.length <= 128 && b.item.length <= TOPIC_ITEM_ID_MAX
+          ? d.briefingInterpretationDraft?.(b.briefing, b.item, { origin: siteOrigin, titleMax: TOPIC_TITLE_MAX }) : null;
+        if (!sourceDraft || !isPublicHttpsUrl(sourceDraft.sourceUrl)) return fail('该资讯条目不存在，或没有可用的公开 HTTPS 原文链接。', 400);
+        const duplicate = topics.findInterpretationDuplicate({
+          sourceUrlNorm: sourceDraft.sourceUrlNorm, sourceItemKey: sourceDraft.sourceItemKey, email: values.email,
+        });
+        if (duplicate) {
+          const notice = duplicateNotice(duplicate);
+          return fail(notice.message, 409, { duplicate: notice });
+        }
+        values.title = values.title || sourceDraft.title;
+      }
       let created;
       try {
-        created = topics.create({ ...values, ip: req.ip, publicBaseUrl: siteOrigin });
+        created = kind === 'interpretation'
+          ? topics.createInterpretation({
+            title: values.title || sourceDraft.title, body: values.body, email: values.email, ip: req.ip, publicBaseUrl: siteOrigin,
+            sourceUrl: sourceDraft.sourceUrl, sourceUrlNorm: sourceDraft.sourceUrlNorm,
+            sourceItemKey: sourceDraft.sourceItemKey, sourceSnapshot: sourceDraft,
+          })
+          : topics.create({ ...values, ip: req.ip, publicBaseUrl: siteOrigin });
       } catch (e) {
         if (e instanceof UserError) return fail(e.message, e.status);
         throw e;
@@ -376,7 +436,15 @@ export function createTopicRoutes(d) {
       noStore(reply);
       const hidden = t.public_visible === 0;
       const position = hidden ? 0 : topics.queuePosition(t);
-      if (!req.admin && !hasGrant(req, t)) return sendHtml(reply, tv.topicAccessPage({ topic: t, position, hidden, ...page(req) }));
+      if (!req.admin && !hasGrant(req, t)) {
+        // 翻译解读未授权时只显示不含标题/来源/报告信息的访问码入口，保障邮件中的访问码仍可使用
+        if (t.kind === 'interpretation') {
+          return sendHtml(reply, tv.topicAccessPage({
+            topic: { ...t, title: '', email: '' }, position: 0, hidden: true, ...page(req),
+          }));
+        }
+        return sendHtml(reply, tv.topicAccessPage({ topic: t, position, hidden, ...page(req) }));
+      }
       return detailPage(req, reply, t, { notice: OK_NOTICE[req.query.ok] || null });
     });
 
@@ -485,6 +553,7 @@ export function createTopicRoutes(d) {
     const workerStatus = () => {
       try { return JSON.parse(store.db.getMeta('worker_status') || 'null'); } catch { return null; }
     };
+    const runnerOptions = () => resolveInterpretationRunners({ discussionModels, worker: workerStatus() });
 
     admin.get('/admin/reports/:id/review', async (req, reply) => {
       const report = store.getReport(req.params.id);
@@ -550,14 +619,17 @@ export function createTopicRoutes(d) {
       const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title }).html : '';
       return sendHtml(reply, atv.topicAdminPage({
         topic: t, events: topics.events(t.id, { includeInternal: true }), revisions: topics.revisions(t.id), deadline: rejectDeadline(t), position: topics.queuePosition(t), draft, resultHtml,
-        worker: workerStatus(), ...ctx(req, reply),
+        worker: workerStatus(), runnerOptions: t.kind === 'interpretation' ? runnerOptions() : null, ...ctx(req, reply),
       }));
     });
 
     admin.post('/admin/topics/:id/approve', async (req, reply) => {
       const mErr = topics.isMaintenanceBlocked('approve', { topicId: Number(req.params.id) });
       if (mErr) throw new UserError(mErr, 503);
-      const t = topics.approve(req.params.id, actor(req), { reportBodyMaxWords: req.body?.reportBodyMaxWords, reportType: req.body?.reportType });
+      const t = topics.approve(req.params.id, actor(req), {
+        reportBodyMaxWords: req.body?.reportBodyMaxWords, reportType: req.body?.reportType,
+        runner: req.body?.runner, runnerOptions: runnerOptions(),
+      });
       notify(t, mail.approvedMail({ topic: t, detailUrl: detailUrl(t), position: topics.queuePosition(t) }));
       setFlash(reply, 'ok', `已通过：${t.title}${mailUnavailable ? `；通知未发送：${mailUnavailable}` : ''}`);
       return back(reply, `/admin/topics/${t.id}`);
@@ -587,7 +659,9 @@ export function createTopicRoutes(d) {
     admin.post('/admin/topics/:id/requeue', async (req, reply) => {
       const mErr = topics.isMaintenanceBlocked('requeue', { topicId: Number(req.params.id) });
       if (mErr) throw new UserError(mErr, 503);
-      const t = topics.requeue(req.params.id, actor(req), req.body?.resumeNote, { reportType: req.body?.resumeReportType });
+      const t = topics.requeue(req.params.id, actor(req), req.body?.resumeNote, {
+        reportType: req.body?.resumeReportType, runner: req.body?.runner, runnerOptions: runnerOptions(),
+      });
       setFlash(reply, 'ok', '已重新排队，执行器会从中断的阶段继续');
       return back(reply, `/admin/topics/${t.id}`);
     });
@@ -616,6 +690,40 @@ export function createTopicRoutes(d) {
         d.onReportChanged?.(r.id);
         setFlash(reply, 'ok', `已上架：${r.title}`);
         return back(reply, `/admin/topics/${t.id}`);
+      }
+      if (t.kind === 'interpretation') {
+        // 重新送入待审：去重复核、建稿与审计必须原子完成，避免并发点击重复建稿或留下无草稿的完成态。
+        let draftId = null;
+        let existingDraftId = null;
+        store.db.tx(() => {
+          const existing = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id);
+          if (existing) { existingDraftId = existing.id; return; }
+          const dup = topics.findInterpretationDuplicate({
+            sourceUrlNorm: t.source_url_norm, sourceItemKey: t.source_item_key,
+            excludeTopicId: t.id, excludeTopicPublicId: t.public_id,
+          });
+          if (dup) throw new UserError('该原文已有其他翻译解读任务或报告，不能重新生成待审草稿', 409);
+          const receipt = publishInterpretationReport(
+            {
+              store, config, onPendingReview: d.reportPendingNotifier,
+              fail: (status, code, message) => { const e = new UserError(message, status); e.code = code; throw e; },
+            },
+            {
+              content: t.result_md, filename: `${(t.result_title || t.title).replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80)}.md`,
+              title: t.result_title || t.title, summary: t.result_summary || undefined,
+              origin: 'topic', actor: actor(req), forceDraft: true,
+              topicMeta: {
+                topicId: t.id, topicPublicId: t.public_id, topicKind: 'interpretation',
+                interpretationSourceUrlNorm: t.source_url_norm,
+              },
+            },
+          );
+          store.audit(actor(req), 'topic.publish', t.public_id, { draft: receipt.draft_id, kind: 'interpretation' });
+          draftId = receipt.draft_id;
+        });
+        if (existingDraftId) return back(reply, `/admin/drafts/${existingDraftId}`);
+        setFlash(reply, 'ok', '翻译解读成稿已重新送入待审核，请确认脱敏处置后提交');
+        return back(reply, `/admin/drafts/${draftId}`);
       }
       if (isReview) {
         const source = store.getReport(t.source_report_id || 0);
@@ -660,7 +768,8 @@ export function createTopicRoutes(d) {
 
       const brief = (t) => t && ({ id: t.id, publicId: t.public_id, title: t.title, body: t.body, status: t.status, workdir: t.workdir, createdAt: t.created_at, queuedAt: t.queued_at,
         reportBodyMaxWords: t.report_body_max_words, reportType: t.report_type,
-        ...(t.kind === 'report_review' ? { kind: t.kind, review: JSON.parse(t.source_snapshot) } : {}),
+        ...(t.kind && t.kind !== 'discussion' ? { kind: t.kind } : {}),
+        ...(t.kind === 'report_review' ? { review: JSON.parse(t.source_snapshot) } : {}),
       });
 
       w.post('/internal/worker/heartbeat', async (req) => {
@@ -717,19 +826,27 @@ export function createTopicRoutes(d) {
         return { config: discussionModels.recover(t, req.body?.config) };
       });
       w.post('/internal/worker/claim', async (req) => {
-        if (discussionModels.info().needsRevalidation) throw new UserError('账号或认证环境已变化，请在后台重新保存并校验模型配置', 409);
+        const info = discussionModels.info();
         const activeCfg = discussionModels.active();
         const activeProto = activeCfg.protocol || 1;
         const workerProto = req.body?.modelConfigProtocol || 0;
+        // 协议不兼容与账号环境需重验是两种不同原因，分别返回各自的 409 文案；
+        // 仅「模型环境未就绪」返回空任务，让执行器继续轮询。
+        const needsRevalidation = !!info.needsRevalidation;
+        let protocolIncompatible = false;
         if (!(activeProto === 1 && activeCfg.id === 'default')) {
-          if (activeProto === 2 && workerProto < 2) {
-            throw new UserError('当前模型配置需要支持 protocol 2 的新版执行器', 409);
-          }
-          if (activeProto === 1 && workerProto < 1) {
-            throw new UserError('当前模型配置需要新版执行器', 409);
-          }
+          if (activeProto === 2 && workerProto < 2) protocolIncompatible = true;
+          if (activeProto === 1 && workerProto < 1) protocolIncompatible = true;
         }
-        const res = topics.claim();
+        const councilReady = req.body?.readiness?.council?.ok !== false;
+        const res = topics.claim({
+          interpretationProtocol: req.body?.interpretationProtocol || 0,
+          readiness: req.body?.readiness && typeof req.body.readiness === 'object' ? req.body.readiness : null,
+          protocolIncompatible,
+          needsRevalidation,
+          councilReady,
+          requiredProtocol: activeProto,
+        });
         if (!res) return { topic: null };
         if (res.fresh && !res.validation && !topics.isValidationTopic(res.topic.id, res.topic.public_id)) {
           // 首次开始发开始通知；重新排队续做发恢复通知，避免把断点续做误报为“已开始讨论”
@@ -746,6 +863,26 @@ export function createTopicRoutes(d) {
             bilingual = { markdown: claimed.review.markdown, detected: false, stripped: false, pairs: 0, strippedPairs: 0, preservedPairs: 0 };
           }
           claimed.review = { ...claimed.review, bilingual };
+        }
+        if (claimed.kind === 'interpretation') {
+          let source = {};
+          try { source = JSON.parse(res.topic.source_snapshot || '{}') || {}; } catch { source = {}; }
+          let runner = null;
+          try { runner = JSON.parse(res.topic.runner_snapshot || 'null'); } catch { runner = null; }
+          claimed.interpretation = {
+            briefingSlug: source.briefingSlug || '',
+            briefingTitle: source.briefingTitle || '',
+            briefingSeries: source.briefingSeries || '',
+            briefingUrl: source.briefingUrl || '',
+            itemId: source.itemId || '',
+            itemTitle: source.itemTitle || '',
+            itemMeta: source.itemMeta || '',
+            sourceUrl: source.sourceUrl || '',
+            sourceUrlNorm: res.topic.source_url_norm || source.sourceUrlNorm || '',
+            focusNote: res.topic.body || '',
+            runner,
+            formatSpec: getInterpretationFormatSpec(),
+          };
         }
         return {
           topic: { ...claimed, modelConfig: res.modelConfig || null, resumeGuidance: topics.resumeGuidance(res.topic) },
@@ -781,8 +918,70 @@ export function createTopicRoutes(d) {
         });
       });
 
-      w.post('/internal/worker/topics/:id/complete', async (req) => {
+      w.post('/internal/worker/topics/:id/complete', async (req, reply) => {
         const b = req.body || {};
+        const existing = topics.get(req.params.id);
+        if (existing?.kind === 'interpretation') {
+          let receipt = null;
+          let completed = null;
+          try {
+            // 租约/维护门禁、任务转换、建稿与动态记录必须在同一事务内：
+            // 先校验载荷与格式，任一步失败都回滚，任务保持 discussing 且原租约可重交。
+            store.db.tx(() => {
+              completed = topics.complete(req.params.id, {
+                markdown: b.markdown, title: b.title, summary: b.summary,
+                generation: b.generation, leaseToken: b.leaseToken,
+                beforeCommit: () => {
+                  // 站点权威最终校验：英文严格配对 en/zh 围栏；中文拒绝双语围栏与无实质中文正文。
+                  const check = validateInterpretationOutput(b.markdown, b.sourceLang);
+                  if (!check.ok) {
+                    const e = new UserError(check.error || '翻译解读格式不符合规约', 422);
+                    e.code = 'INTERPRETATION_FORMAT_INVALID';
+                    e.diagnostics = check.diagnostics;
+                    e.formatCheck = check.formatCheck;
+                    throw e;
+                  }
+                },
+              });
+              receipt = publishInterpretationReport(
+                {
+                  store, config, onPendingReview: d.reportPendingNotifier,
+                  fail: (status, code, message) => { const e = new UserError(message, status); e.code = code; throw e; },
+                },
+                {
+                  content: b.markdown, title: b.title || completed.result_title || completed.title, summary: b.summary,
+                  filename: `${(b.title || completed.title || 'interpretation').replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80)}.md`,
+                  origin: 'topic', actor: 'worker:interpretation', forceDraft: true, deferNotify: true,
+                  topicMeta: {
+                    topicId: completed.id, topicPublicId: completed.public_id, topicKind: 'interpretation',
+                    interpretationSourceUrlNorm: completed.source_url_norm,
+                  },
+                },
+              );
+              topics.event(completed.id, {
+                kind: 'info', internal: true,
+                message: `翻译解读成稿已进入待审核（草稿 ${receipt.draft_id}，围栏配对：${receipt.format_check?.pairs || 0} 对，未配对 ${receipt.format_check?.unpaired || 0}）`,
+              });
+            });
+          } catch (e) {
+            if (e && e.code === 'INTERPRETATION_FORMAT_INVALID') {
+              return reply.code(422).send({
+                error: e.message, code: 'INTERPRETATION_FORMAT_INVALID',
+                diagnostics: e.diagnostics, formatCheck: e.formatCheck,
+              });
+            }
+            throw e;
+          }
+          const t = completed;
+          if (!t.validation && !topics.isValidationTopic(t.id, t.public_id) && topics.getMaintenanceGate().mode !== 'validation') {
+            Promise.resolve().then(() => receipt.emitNotice?.()).catch(() => {});
+            notify(t, mail.completedMail({ topic: t, detailUrl: detailUrl(t) }));
+          }
+          return {
+            ok: true, status: 'completed', draftId: receipt.draft_id,
+            formatCheck: receipt.format_check, scanSummary: receipt.scan_summary,
+          };
+        }
         const t = topics.complete(req.params.id, {
           markdown: b.markdown, title: b.title, summary: b.summary,
           generation: b.generation, leaseToken: b.leaseToken,

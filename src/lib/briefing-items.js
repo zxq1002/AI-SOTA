@@ -1,5 +1,6 @@
 // 简报条目只读派生：从当前公开版本的目录（toc）与已清洗 HTML 抽取新闻条目。
 // 条目不是推送、审核或版本单位；识别不确定时整篇回退（返回 null），由调用方展示原卡片。
+import { isPublicHttpsUrl, normalizeSourceUrl } from './source-url.js';
 
 // 条目格式规范：新闻标题所在的正文标题级别、补充条目前缀、原文链接标签清单（完整匹配）。
 // 每个来源在后台选择启用标准格式或不识别（briefing_channels.item_format），新增来源默认用标准格式。
@@ -254,13 +255,16 @@ export function itemCheckSummary(version, format) {
   return { format: r.format, recognized: r.items?.length || 0, ...(r.reason ? { reason: r.reason } : {}), issues: r.issues.slice(0, 20) };
 }
 
-/** 某条目的原文链接：范围止于下一个同级或更高级标题，只认来源标签后的第一个链接 */
-export function itemSource(version, format, itemId) {
+/**
+ * 某条目的原文链接匹配：范围止于下一个同级或更高级标题，只认来源标签后的第一个链接。
+ * 返回 { href, end }（end 为该链接 `</a>` 结束后的位置，供在原文链接后插入入口），未找到返回 null。
+ */
+export function itemSourceMatch(version, format, itemId) {
   const rule = ruleFor(format);
   const html = String(version?.html || '');
-  if (!rule) return '';
+  if (!rule) return null;
   const open = new RegExp(`<h(${rule.level})\\s[^>]*?\\bid="${escapeRe(itemId.replace(/&/g, '&amp;').replace(/"/g, '&quot;'))}"[^>]*>`).exec(html);
-  if (!open) return '';
+  if (!open) return null;
   const after = html.slice(open.index + open[0].length);
   const next = after.search(new RegExp(`<h[1-${rule.level}][\\s>]`));
   const section = next < 0 ? after : after.slice(0, next);
@@ -268,11 +272,23 @@ export function itemSource(version, format, itemId) {
   // 标签须完整匹配并跟冒号：“原文”不会匹配“原文链接”或“一手原文”
   const re = new RegExp(`(?:^|>|\\s)(?:${labels})\\s*(?:[：:]\\s*</(?:strong|b)>|</(?:strong|b)>\\s*[：:]|[：:])\\s*<a\\s[^>]*?href="([^"]*)"`);
   const m = re.exec(section);
-  if (!m) return '';
+  if (!m) return null;
+  let href;
   try {
     const url = new URL(decode(m[1]));
-    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
-  } catch { return ''; }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    href = url.href;
+  } catch { return null; }
+  // 在匹配的 <a> 后找闭合标签，作为插入位置
+  const anchorClose = section.indexOf('</a>', m.index + m[0].length);
+  const end = anchorClose < 0 ? open.index + open[0].length + m.index + m[0].length
+    : open.index + open[0].length + anchorClose + 4;
+  return { href, end };
+}
+
+/** 某条目的原文链接；范围止于下一个同级或更高级标题，只认来源标签后的第一个链接 */
+export function itemSource(version, format, itemId) {
+  return itemSourceMatch(version, format, itemId)?.href || '';
 }
 
 /** 列表卡片与议题入口共用的条目链接：带 i= 参数（供访问统计识别条目）并以锚点定位 */
@@ -332,4 +348,39 @@ export function topicDraft(briefing, itemId, { origin = '', titleMax = 80, bodyM
   const links = [`简报链接：${origin}/briefings/${encodeURIComponent(briefing.slug)}#${it.id}`, source ? `原文链接：${source}` : ''];
   // 被去掉的来源括号原文写入“来源信息”，日期、类型、作者与附注均不丢失
   return { title: clip(it.title, titleMax), body: draftBody(series, item, it.meta, links, bodyMax) };
+}
+
+/**
+ * 由简报条目派生翻译解读任务（前台只读预填 + 服务端权威来源冻结）。
+ * 条目不存在、无原文链接或原文不是公开 HTTPS 时返回 null（不开放自由输入 URL）。
+ */
+export function interpretationDraft(briefing, itemId, { origin = '', titleMax = 80 } = {}) {
+  const v = briefing?.current_version;
+  const read = v ? readItems(v, briefingFormat(briefing)) : null;
+  const it = read?.items?.find((x) => x.id === itemId);
+  if (!it) return null;
+  const match = itemSourceMatch(v, read.format, it.id);
+  if (!match || !isPublicHttpsUrl(match.href)) return null;
+  const sourceUrlNorm = normalizeSourceUrl(match.href);
+  if (!sourceUrlNorm) return null;
+  const channel = briefing?.feed?.channel_key || briefing?.channel_key;
+  const series = [briefing.feed?.channel_name || channel, briefing.feed?.name, briefing.brief_date].filter(Boolean).join(' · ');
+  const itemMeta = `${it.title}${it.qualifiers.length ? `（${it.qualifiers.join('，')}）` : ''}`;
+  return {
+    title: clip(it.title, titleMax),
+    sourceUrl: match.href,
+    sourceUrlNorm,
+    sourceItemKey: `${briefing.slug}#${it.id}`,
+    briefingSlug: briefing.slug,
+    briefingTitle: titleOfBriefing(briefing),
+    briefingSeries: series,
+    briefingUrl: origin ? `${origin}/briefings/${encodeURIComponent(briefing.slug)}#${it.id}` : '',
+    itemId: it.id,
+    itemTitle: it.title,
+    itemMeta,
+  };
+}
+
+function titleOfBriefing(briefing) {
+  return briefing?.title || briefing?.current_version?.title || [briefing?.feed?.name, briefing?.brief_date].filter(Boolean).join(' · ');
 }

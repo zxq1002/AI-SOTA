@@ -26,7 +26,13 @@ assert stages and all(isinstance(stage, tuple) and len(stage) == 3
 assert len({stage[0] for stage in stages}) == len(stages), "STAGES 阶段编号重复"
 print(json.dumps([[stage[0], stage[1]] for stage in stages], ensure_ascii=False))
 `, fileURLToPath(new URL('../discuss/worker.py', import.meta.url))], { encoding: 'utf8' }));
-  assert.deepEqual([...WORKER_STAGE_NAMES], stages, '执行器阶段有增删、改名或调序时，须同步后台名称表');
+  // Council 阶段与翻译解读阶段共用一张展示表：这里只核对 Council 阶段与 STAGES 完全一致，
+  // 另单独断言新增的解读阶段存在，避免两组阶段混比。
+  const councilKeys = new Set(stages.map(([key]) => key));
+  assert.deepEqual([...WORKER_STAGE_NAMES].filter(([key]) => councilKeys.has(key)), stages, '执行器阶段有增删、改名或调序时，须同步后台名称表');
+  for (const [key, name] of [['fetch', '抓取原文'], ['interpret', '单 Runner 翻译解读'], ['publish', '提交待审草稿']]) {
+    assert.equal(WORKER_STAGE_NAMES.get(key), name);
+  }
 });
 
 test('执行器状态保留阶段、工具、额度与部署信息，离线时明确显示快照并转义上报文本', () => {

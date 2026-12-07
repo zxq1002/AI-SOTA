@@ -70,6 +70,7 @@ export function topicsPage({ topics, pending, queueBusy = false, canSubmit, isAd
       <h3>${t.title}</h3>
       <div class="ti-meta">
         ${statusTag(t)}
+        ${t.kind === 'interpretation' ? html`<span class="badge">翻译解读</span>` : ''}
         ${t.status === 'queued' && t.position ? html`<span>排队第 ${t.position} 位</span>` : ''}
         <span>提交人 ${maskEmail(t.email)}</span>
         <span>提交于 ${dateTime(t.created_at)}</span>
@@ -77,7 +78,8 @@ export function topicsPage({ topics, pending, queueBusy = false, canSubmit, isAd
       </div>
     </div>
     <div class="ti-actions">
-      ${t.report_status === 'published' && t.report_slug ? html`<a class="btn" href="/r/${encodeURIComponent(t.report_slug)}">${t.report_visibility === 'private' ? '阅读报告（需口令）' : '阅读报告'}</a>` : ''}
+      ${t.report_status === 'published' && t.report_slug && (t.report_visibility === 'public' || t.kind !== 'interpretation')
+        ? html`<a class="btn" href="/r/${encodeURIComponent(t.report_slug)}">${t.report_visibility === 'private' ? '阅读报告（需口令）' : '阅读报告'}</a>` : ''}
       <a class="btn" href="${pidUrl(t)}">详情</a>
     </div>
   </li>`)}</ol>` : html`<div class="empty"><strong>暂无公开的议题</strong>通过审批的议题会出现在这里。</div>`}
@@ -87,8 +89,40 @@ export function topicsPage({ topics, pending, queueBusy = false, canSubmit, isAd
   return layout({ title: '讨论议题', description: '向 AI 讨论组提交技术议题，查看讨论队列与进度。', path: '/topics', body, isAdmin, assetVer, nav: 'topics' });
 }
 
-export function topicNewPage({ values = {}, error, fromBriefing = false, assetVer, isAdmin }) {
-  const body = html`<div class="narrow topic-form">
+export function topicNewPage({ values = {}, error, fromBriefing = false, interpretation = false, duplicate = null, assetVer, isAdmin }) {
+  const duplicateBlock = duplicate ? html`<div class="notice info" role="status">
+    <p>${duplicate.message}</p>
+    ${duplicate.href ? html`<p><a class="btn" href="${duplicate.href}">${duplicate.label || '查看已有结果'}</a></p>` : ''}
+  </div>` : '';
+  const body = interpretation ? html`<div class="narrow topic-form">
+    ${logoMark({ size: 44 })}
+    <h1>发起翻译解读</h1>
+    <p>系统将抓取原文并指派一个执行器完成翻译与深度解读，成稿经管理员审核后上架。提交后我们会向你的邮箱发送验证邮件，完成校验后进入审批。</p>
+    ${duplicateBlock}
+    ${duplicate ? '' : html`<form class="card-form" method="post" action="/topics" data-topic-form>
+      ${error ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
+      <input type="hidden" name="kind" value="interpretation">
+      <input type="hidden" name="briefing" value="${values.briefingSlug || values.briefing || ''}">
+      <input type="hidden" name="item" value="${values.itemId || values.item || ''}">
+      <p class="notice info" role="status">来源：${values.briefingSeries || values.briefingTitle || '科技资讯'}<br>原文：<a href="${values.sourceUrl || '#'}" target="_blank" rel="noopener noreferrer nofollow ugc">${values.sourceUrl || '—'}</a></p>
+      <div class="field">
+        <label for="t-title">解读标题</label>
+        <input id="t-title" name="title" required maxlength="${TOPIC_TITLE_MAX}" value="${values.title || ''}">
+      </div>
+      <div class="field">
+        <label for="t-body">希望重点关注的问题（可选）</label>
+        <textarea id="t-body" name="body" maxlength="${TOPIC_BODY_MAX}" rows="5" data-counter="t-body-n" placeholder="例如：重点解释架构取舍、性能数据与适用边界">${values.body || ''}</textarea>
+        <span class="hint"><span id="t-body-n">${[...(values.body || '')].length}</span> / ${TOPIC_BODY_MAX} 字符；留空时按站点报告解读格式规约完成完整翻译与解读。</span>
+      </div>
+      <div class="field">
+        <label for="t-email">电子邮箱</label>
+        <input id="t-email" name="email" type="email" required maxlength="254" autocomplete="email" value="${values.email || ''}">
+        <span class="hint">用于校验与接收审批、上架通知；前台只显示脱敏后的邮箱。</span>
+      </div>
+      <div class="hp-field" aria-hidden="true"><label for="t-site">网站</label><input id="t-site" name="website" tabindex="-1" autocomplete="off"></div>
+      <button class="btn primary" type="submit">提交并发送验证邮件</button>
+    </form>`}
+  </div>` : html`<div class="narrow topic-form">
     ${logoMark({ size: 44 })}
     <h1>提交讨论议题</h1>
     <p>说明希望讨论组研讨的问题、背景与期望得到的结论。提交后我们会向你的邮箱发送验证邮件，完成校验后议题进入审批。</p>
@@ -115,7 +149,7 @@ export function topicNewPage({ values = {}, error, fromBriefing = false, assetVe
       <button class="btn primary" type="submit">提交并发送验证邮件</button>
     </form>
   </div>`;
-  return layout({ title: '提交讨论议题', body, noindex: true, assetVer, isAdmin, nav: 'topics' });
+  return layout({ title: interpretation ? '发起翻译解读' : '提交讨论议题', body, noindex: true, assetVer, isAdmin, nav: 'topics' });
 }
 
 // 访问码展示块：只在提交（或重新发送验证邮件）后的页面出现
@@ -233,7 +267,7 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, e
     <h1>${topic.title}</h1>
     <div class="ti-meta topic-summary">
       ${statusTag(topic)}
-      <span>报告类型 ${reportTypeLabel(topic)}</span>
+      ${topic.kind === 'interpretation' ? html`<span>翻译解读</span>` : html`<span>报告类型 ${reportTypeLabel(topic)}</span>`}
       ${position ? html`<span>排队第 ${position} 位</span>` : ''}
       <span>提交人 ${maskEmail(topic.email)}</span>
       <span>提交于 ${dateTime(topic.created_at)}</span>
@@ -249,7 +283,8 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, e
     <section class="topic-card">
       <h2>议题说明</h2>
       <div class="topic-body">${topic.body}</div>
-      ${topic.report_body_max_words != null ? html`<p class="desc">报告正文最多 ${topic.report_body_max_words} 字（附录不计）。</p>` : ''}
+      ${topic.kind !== 'interpretation' && topic.report_body_max_words != null ? html`<p class="desc">报告正文最多 ${topic.report_body_max_words} 字（附录不计）。</p>` : ''}
+      ${topic.kind === 'interpretation' ? html`<p class="desc">成稿提交后由管理员审核上架；审核通过后此处提供正式阅读入口。</p>` : ''}
     </section>
     ${rejectBlock(topic, deadline, canResubmit)}
     ${error && !canResubmit ? html`<div class="error-msg" role="alert">${error}</div>` : ''}

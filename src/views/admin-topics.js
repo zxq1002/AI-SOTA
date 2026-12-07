@@ -24,13 +24,24 @@ const EVENT_LABEL = { status: '状态', stage: '阶段', wait: '等待', mail: '
 
 const LEVEL_BADGE = ['ok', 'warn', 'danger'];
 
-// 最近一次讨论组额度检查（scripts/quota-preflight.sh）的结论：各家额度与环境检查（席位、插件配置）的状态与明细
+// 单 Runner 白名单与后台固定展示顺序（与 scripts/quota-preflight.sh 的提供方名称一致）
+export const PREFLIGHT_RUNNERS = ['Claude', 'Codex', 'Antigravity', 'OpenCode'];
+
+// 最近一次讨论组额度检查（scripts/quota-preflight.sh）的结论：各家额度与环境检查（席位、插件配置）的状态与明细。
+// Council 与单 Runner 解读两条预检路径共用条目级 checkedAt；未检查过的 Runner 显式标注，不套用整块 pf.at。
 function preflightBlock(pf) {
   if (!pf || !pf.providers) return html`<div><dt>最近一次额度检查</dt><dd>暂无（每个讨论阶段开始前运行）</dd></div>`;
+  const providers = pf.providers || {};
+  const names = [...PREFLIGHT_RUNNERS, ...Object.keys(providers).filter((name) => !PREFLIGHT_RUNNERS.includes(name))];
   return html`<div><dt>最近一次额度检查 <span class="worker-check-time">${dateTime(pf.at)}</span></dt>
     <dd class="worker-check-result">${pf.conclusion || `退出码 ${pf.code}`}</dd>
-    <dd class="pf-list">${Object.entries(pf.providers).map(([name, p]) => html`<details><summary><span class="badge ${LEVEL_BADGE[p.level] || ''}">${name} ${p.label}</span></summary>
-      <ul>${(p.lines || []).map((l) => html`<li>${l}</li>`)}</ul></details>`)}</dd></div>`;
+    <dd class="pf-list">${names.map((name) => {
+      const p = providers[name];
+      if (!p) return html`<details><summary><span class="badge off">未检查</span> ${name}</summary><ul><li>暂无该 Runner 的额度检查记录</li></ul></details>`;
+      const checkedAt = p.checkedAt || pf.at;
+      return html`<details><summary><span class="badge ${LEVEL_BADGE[p.level] || ''}">${name} ${p.label}</span> <span class="worker-check-time">${dateTime(checkedAt)}</span></summary>
+        <ul>${(p.lines || []).map((l) => html`<li>${l}</li>`)}</ul></details>`;
+    })}</dd></div>`;
 }
 
 // 讨论组项目版本：部署时记录的提交；与 AI-SOTA 固定的已验证版本不一致时提示
@@ -55,6 +66,7 @@ export const WORKER_STAGE_NAMES = new Map([
   ['r3', '第 3 轮复审'], ['rev3', '按第 3 轮意见修订'],
   ['r4', '第 4 轮复审（按需）'], ['rev4', '按第 4 轮意见修订（按需）'],
   ['final', '定稿与 Codex 终审'],
+  ['fetch', '抓取原文'], ['interpret', '单 Runner 翻译解读'], ['publish', '提交待审草稿'],
 ]);
 
 // 阶段与工具占据主要阅读空间，分别显示用时、活动时间和工具列表。
@@ -143,12 +155,14 @@ export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError,
   ${rows.length ? html`<div class="tbl-wrap"><table class="tbl">
     <thead><tr><th>议题</th><th>状态</th><th>提交人</th><th>提交时间</th><th>操作</th></tr></thead>
     <tbody>${rows.map((t) => html`<tr>
-      <td class="title-cell"><a href="/admin/topics/${t.id}">${t.title}</a>${t.kind !== 'report_review' && t.public_visible === 0 ? html` <span class="badge off">已隐藏</span>` : ''}<span class="sub">${t.body.slice(0, 80)}${t.body.length > 80 ? '…' : ''}</span></td>
+      <td class="title-cell"><a href="/admin/topics/${t.id}">${t.title}</a>${t.kind === 'interpretation' ? html` <span class="badge">翻译解读</span>` : ''}${t.kind !== 'report_review' && t.public_visible === 0 ? html` <span class="badge off">已隐藏</span>` : ''}<span class="sub">${t.body.slice(0, 80)}${t.body.length > 80 ? '…' : ''}</span></td>
       <td class="nowrap">${badge(t)}</td>
       <td class="nowrap">${t.kind === 'report_review' ? '后台报告再审议' : t.email}</td>
       <td class="nowrap">${dateTime(t.created_at)}</td>
       <td><div class="row-actions">
-        ${t.status === 'pending' ? postForm(`/admin/topics/${t.id}/approve`, csrf, html`<button class="btn sm primary" type="submit">通过</button>`) : ''}
+        ${t.status === 'pending' ? (t.kind === 'interpretation'
+          ? html`<a class="btn sm primary" href="/admin/topics/${t.id}">审批并选 Runner</a>`
+          : postForm(`/admin/topics/${t.id}/approve`, csrf, html`<button class="btn sm primary" type="submit">通过</button>`)) : ''}
         <a class="btn sm" href="/admin/topics/${t.id}">详情</a>
       </div></td>
     </tr>`)}</tbody></table></div>`
@@ -175,17 +189,32 @@ function rejectedNote(t, deadline) {
   return html`<p class="desc">${resub ? `提交人可修改后重新提交（还可 ${RESUBMIT_MAX - t.resubmits} 次）。` : '不允许修改后重新提交。'}未重新提交的将于 ${dateTime(deadline)} 自动删除。</p>`;
 }
 
-export function topicAdminPage({ topic: t, events, revisions = [], deadline = '', position, draft, resultHtml, worker, csrf, ...rest }) {
+// 审批/重排时的必选 Runner 选择器：未启用项禁用并标注原因；默认不预选（重排时预选原 Runner）
+function runnerSelect(options, selected = '') {
+  const list = Array.isArray(options) ? options : [];
+  return html`<div class="field">
+    <label for="runner-select">执行器（必选）</label>
+    <select id="runner-select" name="runner" required>
+      <option value="" ${selected ? '' : raw('selected')}>请选择执行器…</option>
+      ${list.map((o) => html`<option value="${o.runnerType}" ${o.runnerType === selected ? raw('selected') : ''} ${o.enabled ? '' : raw('disabled')}>${o.label}${o.binding?.modelId ? ` · ${o.binding.modelId}` : ''}${o.enabled ? '' : `（${o.reason || '不可用'}）`}</option>`)}
+    </select>
+    ${list.some((o) => o.enabled) ? '' : html`<p class="hint">当前没有可用的执行器：请等待额度快照刷新或检查执行器认证状态。</p>`}
+  </div>`;
+}
+
+export function topicAdminPage({ topic: t, events, revisions = [], deadline = '', position, draft, resultHtml, worker, runnerOptions = null, csrf, ...rest }) {
   const interruption = lastInterruption(t, events);
   const isReview = t.kind === 'report_review';
+  const isInterpretation = t.kind === 'interpretation';
   const source = isReview ? JSON.parse(t.source_snapshot || '{}') : null;
+  const interpSource = isInterpretation ? (() => { try { return JSON.parse(t.source_snapshot || '{}') || {}; } catch { return {}; } })() : null;
   const progress = parseProgress(t);
   const stages = Array.isArray(progress.stages) ? progress.stages : [];
   const STAGE_LABEL = { done: '已完成', running: '进行中', waiting: '等待额度', paused: '暂停', pending: '未开始', skipped: '跳过', failed: '失败' };
   const body = html`
   <div class="page-head">
     <div><h1>${t.title}</h1>
-      <p>${badge(t)}${!isReview && t.public_visible === 0 ? html` <span class="badge off">前台已隐藏</span>` : ''} ${position ? `排队第 ${position} 位，` : ''}${isReview ? '后台报告再审议（仅后台可见）' : `提交人 ${t.email}`}，报告类型 ${reportTypeLabel(t)}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}${t.resubmits ? `，已修改重新提交 ${t.resubmits} 次` : ''}。
+      <p>${badge(t)}${!isReview && t.public_visible === 0 ? html` <span class="badge off">前台已隐藏</span>` : ''} ${position ? `排队第 ${position} 位，` : ''}${isReview ? '后台报告再审议（仅后台可见）' : `提交人 ${t.email}`}，${isInterpretation ? '科技资讯翻译解读' : `报告类型 ${reportTypeLabel(t)}`}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}${t.resubmits ? `，已修改重新提交 ${t.resubmits} 次` : ''}。
       ${isReview ? '' : html`<a href="/topics/${encodeURIComponent(t.public_id)}" target="_blank" rel="noopener">前台详情页</a>`}</p></div>
     <div class="actions">
       ${t.status === 'completed' ? (isReview && t.report_id ? html`<a class="btn" href="/admin/reports/${t.report_id}">查看更新版本</a>` : postForm(`/admin/topics/${t.id}/publish`, csrf, html`<button class="btn primary" type="submit">${isReview ? (draft ? '继续审核终稿' : '更新版本（进入审核）') : t.report_id ? (t.report_status === 'published' ? '已上架' : '上架报告') : draft ? '继续审核终稿' : '上架（进入审核）'}</button>`)) : ''}
@@ -195,6 +224,9 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
   </div>
 
   ${isReview ? html`<div class="flash">审议输入：${t.source_report_id ? html`<a href="/admin/reports/${t.source_report_id}">${source.title}</a>` : `${source.title || '原报告'}（已删除）`}，${source.label || '未标注文档版本'} · r${source.seq || 0}。通过后更新原报告，旧版本自动归档。</div>` : ''}
+  ${isInterpretation ? html`<div class="flash">来源：${interpSource.briefingSlug ? html`<a href="/briefings/${encodeURIComponent(interpSource.briefingSlug)}#${interpSource.itemId || ''}" target="_blank" rel="noopener">${interpSource.briefingSeries || interpSource.briefingTitle || '科技资讯'}</a>` : '科技资讯'} · 原文：<a href="${interpSource.sourceUrl || t.source_url_norm || '#'}" target="_blank" rel="noopener noreferrer nofollow ugc">${interpSource.sourceUrl || t.source_url_norm || '—'}</a>
+    ${t.body ? html`<div class="desc">读者关注点：${t.body}</div>` : ''}
+    ${t.runner_type ? html`<div class="desc">已冻结执行器：<strong>${t.runner_type}</strong>${(() => { try { const snap = JSON.parse(t.runner_snapshot || 'null'); return snap?.modelId ? ` · ${snap.modelId}${snap.routeId && snap.routeId !== 'native' ? `（路由 ${snap.routeId}）` : ''}` : ''; } catch { return ''; } })()}</div>` : ''}</div>` : ''}
 
   ${!isReview ? html`<section class="panel">
     <h2>前台显示</h2>
@@ -211,18 +243,21 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
 
   ${['failed', 'cancelled'].includes(t.status) ? html`<section class="panel">
     <h2>重新排队</h2>
-    ${interruption?.reason ? html`<p class="desc">上次中断原因</p><p>${interruption.reason}</p>` : ''}
-    ${interruption ? html`<p>上次有效赞成 ${interruption.review?.approvingOrigins ?? '未记录'}${interruption.review?.approvingOrigins != null ? ' 家' : ''}。强席异议 ${interruption.review
-      ? interruption.review.strongObjections.map((o) => `${o.seat === 'skeptic' ? '质疑席' : '核验席'} ${o.verdict}`).join('、') || '无'
-      : '未记录'}。</p>` : ''}
-    ${interruption?.review?.issues?.length ? html`<ul>${interruption.review.issues.map((issue) => html`<li>${issue}</li>`)}</ul>` : ''}
-    ${interruption?.review?.source === 'final-review' ? html`<p>终审要求全员复审。重新排队后将先按终审反馈修订，再从第 4 轮复核。</p>`
-      : interruption?.review?.substantive && interruption.review.stage === 'r4' ? html`<p>执行器将先修订稿件和证据，再发起第 4 轮复核。</p>` : ''}
+    ${isInterpretation ? html`<p class="desc">翻译解读失败或取消后，可改选其他已启用的执行器重新排队；原执行器仍启用时默认沿用。</p>
+      <dl class="worker-check">${preflightBlock(worker?.preflight)}</dl>`
+      : html`${interruption?.reason ? html`<p class="desc">上次中断原因</p><p>${interruption.reason}</p>` : ''}
+        ${interruption ? html`<p>上次有效赞成 ${interruption.review?.approvingOrigins ?? '未记录'}${interruption.review?.approvingOrigins != null ? ' 家' : ''}。强席异议 ${interruption.review
+          ? interruption.review.strongObjections.map((o) => `${o.seat === 'skeptic' ? '质疑席' : '核验席'} ${o.verdict}`).join('、') || '无'
+          : '未记录'}。</p>` : ''}
+        ${interruption?.review?.issues?.length ? html`<ul>${interruption.review.issues.map((issue) => html`<li>${issue}</li>`)}</ul>` : ''}
+        ${interruption?.review?.source === 'final-review' ? html`<p>终审要求全员复审。重新排队后将先按终审反馈修订，再从第 4 轮复核。</p>`
+          : interruption?.review?.substantive && interruption.review.stage === 'r4' ? html`<p>执行器将先修订稿件和证据，再发起第 4 轮复核。</p>` : ''}`}
     <form method="post" action="/admin/topics/${t.id}/requeue">
       ${csrfField(csrf)}
+      ${isInterpretation ? runnerSelect(runnerOptions, t.runner_type || '') : ''}
       <div class="field"><label for="resume-note">续做说明（可选）</label><textarea id="resume-note" name="resumeNote" maxlength="${RESUME_NOTE_MAX}" rows="3" placeholder="指出要修订的章节、待补证据或需要复核的问题"></textarea>
         <span class="hint">仅用于本次重新排队。</span></div>
-      ${t.report_type == null ? html`<label><input type="checkbox" name="resumeReportType" value="strategy"> 将未设置的报告类型设为务虚研讨</label>` : ''}
+      ${!isInterpretation && t.report_type == null ? html`<label><input type="checkbox" name="resumeReportType" value="strategy"> 将未设置的报告类型设为务虚研讨</label>` : ''}
       <button class="btn primary" type="submit">重新排队</button>
     </form>
   </section>` : ''}
@@ -231,20 +266,26 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
     <section class="panel">
       <h2>议题说明</h2>
       <div class="topic-body">${t.body}</div>
-      <p class="desc">${t.report_body_max_words != null ? html`报告正文最多 ${t.report_body_max_words} 字（附录不计）。` : '旧任务未设置篇幅限制，不追溯套用新上限。'}${t.result_md ? html`终稿正文实际 ${countReportBodyWords(t.result_md)} 字。` : ''}</p>
-      ${t.status === 'pending' ? html`<form method="post" action="/admin/topics/${t.id}/approve">
+      <p class="desc">${isInterpretation ? '翻译解读不套用 Council 报告正文上限，成稿以报告解读格式规约为准。'
+        : html`${t.report_body_max_words != null ? `报告正文最多 ${t.report_body_max_words} 字（附录不计）。` : '旧任务未设置篇幅限制，不追溯套用新上限。'}${t.result_md ? `终稿正文实际 ${countReportBodyWords(t.result_md)} 字。` : ''}`}</p>
+      ${t.status === 'pending' ? (isInterpretation ? html`<form method="post" action="/admin/topics/${t.id}/approve">
+        ${csrfField(csrf)}
+        <dl class="worker-check">${preflightBlock(worker?.preflight)}</dl>
+        ${runnerSelect(runnerOptions)}
+        <button class="btn primary" type="submit">通过审批并排队</button>
+      </form>` : html`<form method="post" action="/admin/topics/${t.id}/approve">
         ${csrfField(csrf)}
         ${reportTypeField({ value: t.report_type, legacy: t.report_type == null })}
         ${reportLengthField({ value: t.report_body_max_words, max: REPORT_BODY_ADMIN_MAX, required: t.report_body_max_words != null })}
         ${t.report_body_max_words == null ? html`<p class="hint">留空时沿用旧任务要求，不增加限制。</p>` : ''}
         <button class="btn primary" type="submit">通过审批</button>
-      </form>` : ''}
+      </form>`) : ''}
       ${!isReview && (t.status === 'pending' || t.status === 'queued') ? html`<form method="post" action="/admin/topics/${t.id}/reject" class="reject-form">
         ${csrfField(csrf)}
         <div class="field"><label for="reason">拒绝原因（会通过邮件告知提交人）</label><textarea id="reason" name="reason" maxlength="500" required></textarea></div>
         <div class="field">
-          ${t.resubmits < RESUBMIT_MAX ? html`<label class="check"><input type="checkbox" name="allow_resubmit" value="1" checked> 允许提交人修改后重新提交（还可 ${RESUBMIT_MAX - t.resubmits} 次）</label>`
-            : html`<span class="hint">已达到重新提交上限（${RESUBMIT_MAX} 次），拒绝后不能再修改重提。</span>`}
+          ${!isInterpretation && t.resubmits < RESUBMIT_MAX ? html`<label class="check"><input type="checkbox" name="allow_resubmit" value="1" checked> 允许提交人修改后重新提交（还可 ${RESUBMIT_MAX - t.resubmits} 次）</label>`
+            : html`<span class="hint">${isInterpretation ? '翻译解读任务被拒后不支持修改重提。' : `已达到重新提交上限（${RESUBMIT_MAX} 次），拒绝后不能再修改重提。`}</span>`}
           <span class="hint">拒绝后 ${REJECTED_TTL_DAYS} 天内未重新提交的议题将自动删除（物理删除，提交人与后台均不可见）。</span>
         </div>
         ${confirmBtn('拒绝并通知', '确认拒绝', 'btn danger')}

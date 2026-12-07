@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -718,6 +719,185 @@ class LiveDiscussionGroup(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.box.close()
+
+    def test_interpretation_preflight_runs_locked_script_for_each_runner(self):
+        bindings = [
+            {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high", "routeId": "native",
+             "routeRevision": "1", "originVendor": "anthropic", "modelFamily": "claude",
+             "canonicalOriginKey": "anthropic:claude", "originAssurance": "approved-route"},
+            {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high", "routeId": "native",
+             "routeRevision": "1", "originVendor": "openai", "modelFamily": "gpt",
+             "canonicalOriginKey": "openai:gpt", "originAssurance": "approved-route"},
+            {"runnerType": "agy", "modelId": "gemini-3.8-flash-high", "effort": "high", "routeId": "native",
+             "routeRevision": "1", "originVendor": "google", "modelFamily": "gemini",
+             "canonicalOriginKey": "google:gemini", "originAssurance": "approved-route"},
+            {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+             "upstreamProviderId": "opencode-go", "routeId": "native", "routeRevision": "1",
+             "originVendor": "zhipu", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm",
+             "originAssurance": "approved-route"},
+        ]
+        choices = [(binding, "v2.0.31") for binding in bindings] + [(bindings[-1], "v1.2.0")]
+        for binding, version in choices:
+            runner = binding["runnerType"]
+            with self.subTest(runner=runner, version=version), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                bin_dir = wd / "bin"
+                bin_dir.mkdir()
+                cli = bin_dir / runner
+                script = FAKE_CLI if runner != "opencode" else (
+                    '#!/usr/bin/env python3\n'
+                    'import json, os, sys\n'
+                    f'if "--version" in sys.argv: print("opencode {version}", file=sys.stderr); sys.exit(0)\n'
+                    f'assert ("--standalone" in sys.argv) == {version.startswith("v2")!r}\n'
+                    'assert "opencode-go/glm-5.3" in sys.argv\n'
+                    'assert not any(k in os.environ for k in ("ROUTE_SECRET_FIXTURE","OPENCODE_STATUS_FILE","OPENCODE_USAGE_FILE"))\n'
+                    'print(json.dumps({"type":"text","part":{"text":"MODEL_OK"}}))\n')
+                cli.write_text(script, encoding="utf-8")
+                cli.chmod(0o755)
+                w = worker.Worker()
+                search_path = os.pathsep.join([str(bin_dir), str(Path(sys.executable).parent), "/usr/bin", "/bin"])
+                if shutil.which("jq"):
+                    (bin_dir / "jq").symlink_to(shutil.which("jq"))
+                env = {**self.box.env, "PATH": search_path, "HOME": str(wd), "CLAUDE_CONFIG_DIR": str(wd)}
+                with patch.dict(os.environ, env, clear=True), \
+                     patch.object(worker, "HOME", self.box.root), patch.object(worker, "AGENT_USER", ""):
+                    w.run_interpretation_preflight(wd, binding)
+                raw = json.loads((wd / "sota" / "interp-preflight.json").read_text(encoding="utf-8"))
+                self.assertEqual(raw["providers"], [runner])
+                self.assertEqual(raw["seat_level"], 0)
+                self.assertLess(raw["quota_level"], 2)
+
+    def test_locked_opencode_preflight_separates_authentication_from_quota(self):
+        binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "originVendor": "zhipu",
+                   "upstreamProviderId": "opencode-go", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm"}
+        cases = (("unauthorized", RuntimeError, "上游认证失败"), ("unexpected failure", RuntimeError, "探测执行失败"),
+                 ("usage limit reached", worker.Cancelled, ""))
+        for diagnostic, outcome, reason in cases:
+            with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nimport os, sys\n"
+                    "if '--version' in sys.argv: print('2.0.1'); sys.exit(0)\n"
+                    "assert '--standalone' in sys.argv\n"
+                    "assert 'ROUTE_SECRET_FIXTURE' not in os.environ and 'OPENCODE_STATUS_FILE' not in os.environ\n"
+                    "assert os.environ['CODEX_HOME'] == '/fixture/codex' and os.environ['XDG_DATA_HOME'] == '/fixture/xdg'\n"
+                    f"print({diagnostic!r}, file=sys.stderr); sys.exit(1)\n", encoding="utf-8")
+                cli.chmod(0o755)
+                original_launcher = worker.agent_command
+                def launch_with_agent_env(cmd, *args):
+                    return original_launcher(["/usr/bin/env", "ROUTE_SECRET_FIXTURE=fixture-secret",
+                                              "OPENCODE_STATUS_FILE=/unrelated-status.json",
+                                              "CODEX_HOME=/fixture/codex", "XDG_DATA_HOME=/fixture/xdg", *cmd], *args)
+                env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}"}
+                w = worker.Worker()
+                with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                     patch.object(worker, "AGENT_USER", ""), patch.object(worker, "agent_command", side_effect=launch_with_agent_env), \
+                     patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
+                    with self.assertRaisesRegex(outcome, reason):
+                        w.run_interpretation_preflight(wd, binding)
+                    self.assertEqual(wait.call_count, int(outcome is worker.Cancelled))
+
+    def test_locked_opencode_preflight_cleans_descendants_on_cancel_and_timeout(self):
+        binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "originVendor": "zhipu",
+                   "upstreamProviderId": "opencode-go", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm"}
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                child = wd / "child.py"
+                child.write_text(
+                    "from pathlib import Path\nimport signal, sys, time\n"
+                    "root = Path(sys.argv[0]).parent\n"
+                    "def stop(*args):\n    (root / 'child-stopped').touch()\n    sys.exit(0)\n"
+                    "signal.signal(signal.SIGTERM, stop)\n(root / 'child-ready').touch()\n"
+                    "time.sleep(25)\n", encoding="utf-8")
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nfrom pathlib import Path\nimport subprocess, sys, time\n"
+                    "if '--version' in sys.argv: print('opencode v2.0.31'); sys.exit(0)\n"
+                    "assert '--standalone' in sys.argv\n"
+                    "subprocess.Popen([sys.executable, str(Path(sys.argv[0]).with_name('child.py'))])\n"
+                    "time.sleep(25)\n", encoding="utf-8")
+                cli.chmod(0o755)
+                env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}"}
+                w = worker.Worker()
+
+                def cancelled():
+                    return cancel and (wd / "child-ready").exists()
+
+                with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                     patch.object(worker, "AGENT_USER", ""), patch.object(worker, "PREFLIGHT_TIMEOUT_SEC", 4), \
+                     patch.object(w.cancel, "is_set", side_effect=cancelled), patch.object(w, "report") as report, \
+                     patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
+                    with self.assertRaises(worker.Cancelled):
+                        w.run_interpretation_preflight(wd, binding)
+                self.assertTrue((wd / "child-ready").exists())
+                deadline = time.monotonic() + 5
+                while not (wd / "child-stopped").exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue((wd / "child-stopped").exists(), "锁定监护器应回收探测的后代")
+                self.assertEqual(wait.call_count, int(not cancel))
+                if not cancel:
+                    self.assertIn("额度检查未完成", report.call_args.args[1])
+
+    def test_locked_interpretation_preflight_rejects_plan_drift(self):
+        binding = {"runnerType": "codex", "modelId": "gpt-6.1-sol", "originVendor": "openai",
+                   "modelFamily": "gpt", "canonicalOriginKey": "openai:gpt"}
+        build = worker.build_interpretation_seats_config
+
+        def mutate_plan(*args, **kwargs):
+            config, plan = build(*args, **kwargs)
+            return config, [dict(plan[0], model="incorrect-model"), *plan[1:]]
+
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp, \
+             patch.dict(os.environ, self.box.env, clear=True), patch.object(worker, "HOME", self.box.root), \
+             patch.object(worker, "AGENT_USER", ""), patch.object(worker, "build_interpretation_seats_config", side_effect=mutate_plan):
+            w = worker.Worker()
+            with self.assertRaisesRegex(RuntimeError, "席位计划未通过锁定校验"):
+                w.run_interpretation_preflight(Path(tmp), binding)
+
+    def test_interpretation_compat_uses_only_frozen_account(self):
+        runner = {"runnerType": "claude", "modelId": "deepseek-v4-pro", "routeRevision": "1",
+                  "originVendor": "deepseek", "modelFamily": "deepseek", "originAssurance": "approved-route",
+                  "canonicalOriginKey": "deepseek:deepseek"}
+        cases = [
+            ("opencode", {"usage": {"rolling": {"percent": "10%", "status": "normal", "reset_at": 1796572800},
+                                     "weekly": {"percent": 20}}}, False),
+            ("opencode", {"balance": {"currency": "USD", "total_balance": "1.234"}}, False),
+            ("opencode", {"usage": {"rolling": {"percent": 100, "status": "limit_reached"}}}, True),
+            ("opencode", {"usage": {}, "data": {"rolling": {"percent": 10}}}, True),
+            ("deepseek", {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "10.00"}]}, False),
+            ("deepseek", {"is_available": False, "balance_infos": [{"currency": "CNY", "total_balance": "0.00"}]}, True),
+        ]
+        for kind, raw_balance, blocked in cases:
+            with self.subTest(kind=kind, balance=raw_balance), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                route_id = f"route-{kind}-compat"
+                route = {"id": route_id, "version": "1", "credentialRef": "fixture",
+                         "modelFamily": "deepseek", "originVendor": "deepseek",
+                         "endpoint": f"https://{kind}.example.org",
+                         "models": {"deepseek-v4-pro": {"upstreamModel": "deepseek-v4-pro",
+                                                       "modelFamily": "deepseek", "originVendor": "deepseek"}}}
+                binding = {**runner, "routeId": route_id,
+                           "route": {"id": route_id, "version": "1", "endpoint": route["endpoint"]}}
+                other = "DEEPSEEK" if kind == "opencode" else "OPENCODE"
+                other_file = wd / "unrelated.json"
+                unrelated = ({"is_available": blocked, "balance_infos": [{"total_balance": "10.00" if blocked else "0"}]}
+                             if kind == "opencode" else {"usage": {"rolling": {"percent": 10 if blocked else 100}}})
+                other_file.write_text(json.dumps({"status": "ok", "balance": unrelated}), encoding="utf-8")
+                env = {**self.box.env, f"{other}_BALANCE_FILE": str(other_file)}
+                w = worker.Worker()
+                with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                     patch.object(worker, "AGENT_USER", ""), patch.object(worker, "load_route_secret", return_value="fixture"), \
+                     patch.object(worker, "load_registered_routes", return_value=[route]), \
+                     patch.object(worker, f"fetch_{kind}_balance", return_value=(raw_balance, None)), \
+                     patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled):
+                    if blocked:
+                        with self.assertRaises(worker.Cancelled):
+                            w.run_interpretation_preflight(wd, binding)
+                    else:
+                        w.run_interpretation_preflight(wd, binding)
+                self.assertEqual(w.preflight["providers"]["Claude"]["level"] == 2, blocked)
 
     def test_verifier_delivery_sample_extracts_objections(self):
         """提示词要求交付的无序列表格式必须能被锁定解析器逐条定位，不触发兜底。"""

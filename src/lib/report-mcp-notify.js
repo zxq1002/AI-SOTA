@@ -9,8 +9,15 @@ export function createReportMcpPendingNotifier({ db, config, pusher, mailer, log
       const settings = readNotifySettings(db, config);
       const origin = trustedSiteOrigin(config.publicUrl);
       const reviewUrl = receipt.review_url || (origin ? `${origin}/admin/drafts/${encodeURIComponent(receipt.draft_id)}` : '');
-      const reason = receipt.mcp_reason === 'manual-only' ? '站点已关闭自动上架或客户端显式要求待审' : '敏感扫描需要人工确认';
-      const title = '报告解读待审';
+      const reason = receipt.mcp_reason === 'manual-only'
+        ? '站点已关闭自动上架或客户端显式要求待审'
+        : receipt.mcp_reason === 'interpretation-draft'
+          ? '科技资讯翻译解读成稿待审'
+          : receipt.mcp_reason === 'interpretation-needs-review'
+            ? '科技资讯翻译解读成稿待审，且敏感扫描需要人工确认'
+            : '敏感扫描需要人工确认';
+      const title = receipt.mcp_reason === 'interpretation-draft' || receipt.mcp_reason === 'interpretation-needs-review'
+        ? '科技资讯翻译解读待审' : '报告解读待审';
       const content = `《${String(receipt.title || '未命名报告').slice(0, 100)}》已转入人工审核（${reason}）。${reviewUrl ? `\n${reviewUrl}` : ''}`;
       const jobs = [];
       if (pusher && settings.push.enabled) jobs.push(['PushPlus', () => pusher.send({ title, content, channel: settings.push.channel })]);
