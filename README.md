@@ -176,6 +176,7 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 | [日常使用](docs/usage.md) | 发布命令与选项、后台各页面 | 管理员、作者 |
 | [安全与敏感信息](docs/security.md) | 安全设计、敏感信息检测规则、代码仓库去敏与提交前检查 | 所有人 |
 | [本地开发](docs/development.md) | 运行与测试、目录结构、已知限制 | 开发者 |
+| [贡献指南](CONTRIBUTING.md) / [安全策略](SECURITY.md) | 提交与 PR 规则、Fork PR 的检查范围、漏洞私密报告渠道 | 贡献者 |
 | [更新历史](CHANGELOG.md) | 各版本变更、安全审查与开发中的修正记录 | 所有人 |
 
 ## 6. 版本说明
@@ -190,3 +191,7 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.13.1`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），核验本仓讨论组锁定与契约样本一致（外部讨论组有新提交时仅提示、不阻断）、三位版本合规及代码文档协同。
 
 后台模型与终审配置：见 [讨论组模型设置](docs/discussion-model-settings.md)。
+
+## 7. 许可
+
+本项目以 [MIT 许可证](LICENSE) 开源。

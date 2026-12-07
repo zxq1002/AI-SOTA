@@ -2,6 +2,7 @@
   "name": "ai-sota",
   "version": "1.57.1",
   "private": true,
+  "license": "MIT",
   "description": "AI 讨论组共识报告发布站点",
   "type": "module",
   "engines": {
