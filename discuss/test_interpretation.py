@@ -364,10 +364,13 @@ class DirectFetchWatchdogTest(unittest.TestCase):
     def test_exa_without_access_notice_must_supply_new_prose(self):
         paragraphs = long_article_preview()
         preview = paragraphs[:5]
-        html = ("<article>" + "".join(f"<p>{line}</p>" for line in preview) + "</article>"
+        heading = "测试方法"
+        html = (f'<article><h2><a href="https://example.com/method">{heading}</a></h2>'
+                + "".join(f"<p>{line}</p>" for line in preview) + "</article>"
                 '<aside><p>仅订阅用户可读</p><button>开通会员</button></aside>')
-        # Exa 的分段、空格和全角标点与直连不同，且未保留付费提示。
-        exa_preview = "\n\n".join(line.replace("，", ", ") for line in preview)
+        # Exa 将短节标题与第一段合并到同一行，保留 Markdown 链接，但省略付费提示。
+        exa_preview = f"[{heading}](https://example.com/method) " + "\n\n".join(
+            line.replace("，", ", ") for line in preview)
         for text in (exa_preview, "## 继续阅读原文摘要\n\n" + exa_preview):
             self._assert_preview_rejected(html, exa_rows=[{"text": text}],
                                           fallback_reason="Exa 仅返回直连已确认受限的预览")

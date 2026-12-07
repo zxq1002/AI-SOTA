@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.16"
+VERSION = "1.14.17"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2708,14 +2708,15 @@ def _exa_fetch(source_url, exa_key):
             "title": str(row.get("title") or "")[:300], "method": "exa", "url": returned or url}
 
 
-def _normalized_source_paragraphs(result):
+def _normalized_source_lines(result):
     lines = _substantive_paragraphs(result.get("body"), title=result.get("title"))
     normalized_lines = []
-    for paragraph in _interp_paragraphs("\n".join(lines)):
-        if paragraph.startswith("#") or _OPENING_METADATA_RE.match(paragraph.lstrip("*_")):
-            continue
-        normalized = unicodedata.normalize("NFKC", paragraph).casefold()
-        normalized_lines.append("".join(char for char in normalized if char.isalnum()))
+    for line in lines:
+        # 保留链接锚文本，忽略仅在 Markdown 中可见的目标及格式标点。
+        visible = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", line)
+        visible = re.sub(r"https?://[^\s<>()]+", "", visible)
+        normalized = unicodedata.normalize("NFKC", visible).casefold()
+        normalized_lines.append((line, "".join(char for char in normalized if char.isalnum())))
     return normalized_lines
 
 
@@ -2737,9 +2738,14 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
         if fallback.get("ok"):
             if not direct.get("access_limited"):
                 return fallback
-            preview = "".join(_normalized_source_paragraphs(direct))
-            recovered = _normalized_source_paragraphs(fallback)
-            if not preview or any(paragraph not in preview for paragraph in recovered):
+            preview = "".join(normalized for _, normalized in _normalized_source_lines(direct))
+            recovered = _normalized_source_lines(fallback)
+            recovered_text = "".join(normalized for _, normalized in recovered)
+            # 先比较整段可见文字，再判断差异是否来自实质段落。换行和短小节标题不会产生新增正文。
+            if not preview or (recovered_text not in preview and any(
+                len(line) >= 60 and not line.startswith("#") and not _OPENING_METADATA_RE.match(line.lstrip("*_"))
+                and normalized not in preview for line, normalized in recovered
+            )):
                 return fallback
             fallback = {"ok": False, "reason": "Exa 仅返回直连已确认受限的预览，未取得新增正文"}
         return {"ok": False, "method": "none",
