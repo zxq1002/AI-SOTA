@@ -314,6 +314,7 @@ async function collectFailureDetails(api, sha, targetUrl) {
 async function readHeadAndConsecutiveCiFixes(api, prNumber, sha) {
   let headCommit = null;
   let consecutiveCiFixes = 0;
+  let chainKnown = false;
   if (typeof api?.listPullCommits === 'function') {
     const rows = await api.listPullCommits(prNumber).catch(() => null);
     if (Array.isArray(rows) && rows.length) {
@@ -330,14 +331,14 @@ async function readHeadAndConsecutiveCiFixes(api, prNumber, sha) {
         }
         headCommit = chain[0] || null;
         consecutiveCiFixes = countConsecutiveCiFixes(chain);
+        chainKnown = true;
       }
     }
   }
   if (!headCommit && typeof api?.getCommit === 'function') {
     headCommit = await api.getCommit(sha).catch(() => null);
-    if (headCommit && isCiFixCommit(headCommit)) consecutiveCiFixes = 1;
   }
-  return { headCommit, consecutiveCiFixes };
+  return { headCommit, consecutiveCiFixes, chainKnown };
 }
 
 /**
@@ -433,7 +434,7 @@ export async function waitForCodeCi({
     if (ciStatus?.state === 'failure' || (latestRun?.status === 'completed' && latestRun?.conclusion === 'failure')) {
       const targetUrl = ciStatus?.target_url || latestRun?.html_url || '';
       const details = await collectFailureDetails(api, sha, targetUrl);
-      const { headCommit, consecutiveCiFixes } = await readHeadAndConsecutiveCiFixes(api, prNumber, sha);
+      const { headCommit, consecutiveCiFixes, chainKnown } = await readHeadAndConsecutiveCiFixes(api, prNumber, sha);
       const botCommit = isBotCommit(headCommit);
 
       // 维护者手动触发的 review_pr（含 full_review）一律直接拦截提示，不反向触发自动自修。
@@ -446,6 +447,20 @@ export async function waitForCodeCi({
           reason: `手动 review_pr 遇红 CI，已拦截双审（${details.classification.reason}）`,
           category: details.classification.category,
           is_bot_commit: botCommit,
+          consecutive_ci_fixes: consecutiveCiFixes,
+          run_url: details.runUrl,
+          sha,
+        };
+      }
+
+      // 自动发布链：提交身份无法读取时按 Fail-Closed 阻塞并告警，不误判为人工提交。
+      if (!headCommit) {
+        return {
+          decision: 'blocked',
+          alert_kind: 'ci_wait_failed',
+          reason: `无法读取当前提交 \`${sha.slice(0, 7)}\` 的提交身份，已按 Fail-Closed 阻塞并跳过双审`,
+          category: details.classification.category,
+          is_bot_commit: null,
           consecutive_ci_fixes: consecutiveCiFixes,
           run_url: details.runUrl,
           sha,
@@ -475,6 +490,20 @@ export async function waitForCodeCi({
           decision: 'blocked',
           alert_kind: alertKind,
           reason: details.classification.reason,
+          category: details.classification.category,
+          is_bot_commit: true,
+          consecutive_ci_fixes: consecutiveCiFixes,
+          run_url: details.runUrl,
+          sha,
+        };
+      }
+
+      // 当前提交为 CI 自修但提交链不可读，无法核实连续自修次数 → Fail-Closed 按上限硬停。
+      if (isCiFixCommit(headCommit) && !chainKnown) {
+        return {
+          decision: 'blocked',
+          alert_kind: 'ci_fix_exhausted',
+          reason: '当前提交为 CI 自修提交但无法读取提交链核实连续自修次数，已按 Fail-Closed 停止自修并交由维护者处理',
           category: details.classification.category,
           is_bot_commit: true,
           consecutive_ci_fixes: consecutiveCiFixes,

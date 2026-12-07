@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { validateReceipt } from '../scripts/ci/tri-agent-lib.mjs';
+import { renderManagedMarker, validateReceipt } from '../scripts/ci/tri-agent-lib.mjs';
 import {
   BOT_COMMIT_EMAIL,
   BOT_COMMIT_NAME,
@@ -24,6 +25,7 @@ import {
 } from '../scripts/ci/tri-agent-auto.mjs';
 import {
   buildIncrementalDiffSummary,
+  publish,
   renderPrompt,
 } from '../scripts/ci/tri-agent-control.mjs';
 
@@ -487,5 +489,190 @@ test('P1b 复审最小增量上下文：SELF_PREVIOUS_VERDICT、降级、full_re
     assert.equal(receiptCheck.ok, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('B2 身份或提交链不可读时 Fail-Closed：不放行第3次自修，不误判为人工提交', async () => {
+  const fixableJobs = [{
+    id: 201,
+    name: 'test',
+    conclusion: 'failure',
+    steps: [{ name: '单元测试与回归', conclusion: 'failure' }],
+  }];
+  const baseApi = {
+    getPull: async () => ({ head: { sha: SHA2 } }),
+    getLatestCommitStatus: async () => ({
+      state: 'failure',
+      target_url: 'https://example.invalid/actions/runs/9201',
+    }),
+    listWorkflowRunJobs: async () => fixableJobs,
+    downloadJobLogs: async () => 'AssertionError: boom',
+  };
+
+  // 1. listPullCommits 抛错 + getCommit 返回 bot ci-fix → 按上限硬停（ci_fix_exhausted）
+  const unknownChainRes = await waitForCodeCi({
+    prNumber: 182,
+    sha: SHA2,
+    entry: 'auto_publish',
+    api: {
+      ...baseApi,
+      listPullCommits: async () => { throw new Error('500 internal error'); },
+      getCommit: async () => makeBotCommit(SHA2, 'fix(#181): ci fix 2\n\nTri-Agent-Action: ci-fix', [SHA1]),
+    },
+  });
+  assert.equal(unknownChainRes.decision, 'blocked');
+  assert.equal(unknownChainRes.alert_kind, 'ci_fix_exhausted');
+
+  // 2. listPullCommits 与 getCommit 均抛错 → Fail-Closed 告警（ci_wait_failed），不得误报人工提交
+  const unknownIdentityRes = await waitForCodeCi({
+    prNumber: 182,
+    sha: SHA2,
+    entry: 'auto_publish',
+    api: {
+      ...baseApi,
+      listPullCommits: async () => { throw new Error('502 bad gateway'); },
+      getCommit: async () => { throw new Error('502 bad gateway'); },
+    },
+  });
+  assert.equal(unknownIdentityRes.decision, 'blocked');
+  assert.equal(unknownIdentityRes.alert_kind, 'ci_wait_failed');
+  assert.ok(!unknownIdentityRes.post_hint);
+});
+
+test('B4 增量摘要成功路径：真实 git 仓库输出 log/stat、遵守长度预算并脱敏邮箱与敏感字段', () => {
+  const repoDir = mkdtempSync(join(tmpdir(), 'tri-agent-inc-'));
+  const git = (args) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8' }).trim();
+  try {
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'tester']);
+    git(['config', 'user.email', 'tester@example.com']);
+    writeFileSync(join(repoDir, 'demo.js'), 'export const a = 1;\n');
+    git(['add', 'demo.js']);
+    git(['commit', '-m', 'init commit']);
+    const sha1 = git(['rev-parse', 'HEAD']);
+
+    writeFileSync(join(repoDir, 'demo.js'), 'export const a = 2;\nexport const b = 3;\n');
+    git(['add', 'demo.js']);
+    git(['commit', '-m', 'fix: handle edge case contact owner@example.com']);
+    const sha2 = git(['rev-parse', 'HEAD']);
+
+    const summary = buildIncrementalDiffSummary(sha1, sha2, repoDir, 240);
+    assert.ok(summary.length <= 240);
+    assert.match(summary, /fix: handle edge case/);
+    assert.match(summary, /demo\.js/);
+    assert.ok(!summary.includes('owner@example.com'));
+    assert.match(summary, /\[邮箱已脱敏\]/);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('B1 publish --ci-fix 真实仓库端到端：推送 CI 自修提交、不扣减修订次数并派发新 SHA 的 ci.yml', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tri-agent-cifix-pub-'));
+  const bareDir = join(root, 'origin.git');
+  const workDir = join(root, 'work');
+  const outFile = join(root, 'gh-output.txt');
+  const prevWorkspace = process.env.GITHUB_WORKSPACE;
+  const prevOutput = process.env.GITHUB_OUTPUT;
+  const git = (args, cwd = workDir) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+
+  try {
+    execFileSync('git', ['init', '--bare', bareDir], { encoding: 'utf8' });
+    execFileSync('git', ['clone', bareDir, workDir], { encoding: 'utf8' });
+    git(['checkout', '-b', 'main']);
+    git(['config', 'user.name', 'tester']);
+    git(['config', 'user.email', 'tester@example.com']);
+    writeFileSync(join(workDir, 'app.js'), 'export const val = 1;\n');
+    git(['add', 'app.js']);
+    git(['commit', '-m', 'init main']);
+    git(['push', '-u', 'origin', 'main']);
+
+    const branch = 'feat/issue-181-code-convergence';
+    git(['checkout', '-b', branch]);
+    writeFileSync(join(workDir, 'app.js'), 'export const val = 2;\n');
+    git(['add', 'app.js']);
+    git(['commit', '-m', 'feat(#181): init code\n\nRelates to #181\n\nTri-Agent-Phase: code']);
+    git(['push', '-u', 'origin', branch]);
+    const baseSha = git(['rev-parse', 'HEAD']);
+
+    // 生成合法 CI 自修补丁（不删除测试、不加 skip）
+    writeFileSync(join(workDir, 'app.js'), 'export const val = 3;\n');
+    const patchContent = execFileSync('git', ['diff', '--binary'], { cwd: workDir, encoding: 'utf8' });
+    git(['checkout', '--', 'app.js']);
+    const patchFile = join(root, 'ci-fix.patch');
+    writeFileSync(patchFile, patchContent);
+
+    const ctxFile = join(root, 'context.json');
+    writeFileSync(ctxFile, JSON.stringify({
+      phase: 'code',
+      issue_number: 181,
+      issue_title: '优化代码阶段收敛',
+      builder: 'opencode',
+      branch,
+      plan_path: null,
+      max_auto_revisions: 2,
+    }));
+    writeFileSync(outFile, '');
+
+    const markerBody = `${renderManagedMarker({
+      schema: 1,
+      pr_number: 182,
+      issue_number: 181,
+      phase: 'code',
+      builder: 'opencode',
+      branch,
+      plan_path: null,
+      revision_base_sha: baseSha,
+    })}\n\nRelates to #181\n`;
+
+    const dispatched = [];
+    const api = {
+      findOpenPullByHead: async () => ({
+        number: 182,
+        state: 'open',
+        body: markerBody,
+        head: { sha: baseSha, ref: branch },
+        base: { ref: 'main' },
+      }),
+      dispatchWorkflow: async (wf, ref, inputs) => {
+        dispatched.push({ wf, ref, inputs });
+      },
+    };
+
+    process.env.GITHUB_WORKSPACE = workDir;
+    process.env.GITHUB_OUTPUT = outFile;
+
+    await publish({
+      context: ctxFile,
+      phase: 'code',
+      issue: '181',
+      builder: 'opencode',
+      branch,
+      'base-sha': baseSha,
+      'ci-fix': true,
+      patch: patchFile,
+    }, { api });
+
+    const newHeadSha = git(['rev-parse', 'HEAD']);
+    assert.notEqual(newHeadSha, baseSha);
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].wf, 'ci.yml');
+    assert.equal(dispatched[0].ref, 'main');
+    assert.deepEqual(dispatched[0].inputs, { pr_number: '182', head_sha: newHeadSha });
+
+    const ghOut = readFileSync(outFile, 'utf8');
+    assert.match(ghOut, /publish_result<<[^\n]+\npublished\n/);
+    assert.match(ghOut, new RegExp(`head_sha<<[^\\n]+\\n${newHeadSha}\\n`));
+    assert.match(ghOut, /revisions_used<<[^\n]+\n0\n/);
+
+    const commitMsg = git(['log', '-1', '--format=%B', newHeadSha]);
+    assert.match(commitMsg, /Tri-Agent-Action: ci-fix/);
+    assert.equal(git(['log', '-1', '--format=%an <%ae>', newHeadSha]), `${BOT_COMMIT_NAME} <${BOT_COMMIT_EMAIL}>`);
+  } finally {
+    if (prevWorkspace === undefined) delete process.env.GITHUB_WORKSPACE;
+    else process.env.GITHUB_WORKSPACE = prevWorkspace;
+    if (prevOutput === undefined) delete process.env.GITHUB_OUTPUT;
+    else process.env.GITHUB_OUTPUT = prevOutput;
+    rmSync(root, { recursive: true, force: true });
   }
 });

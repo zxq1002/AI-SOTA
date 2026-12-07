@@ -1131,6 +1131,7 @@ jobs:
           (needs.prepare.outputs.handoff_blocked == 'true' ||
            (needs.prepare.result == 'success' &&
             (needs.wait-ci.outputs.alert_kind != '' ||
+             needs.publish-ci-fix.result == 'failure' ||
              needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' || needs.publish-ci-fix.outputs.publish_result == 'no_changes' ||
              needs.archive.outputs.escalated == 'true' ||
              needs.build.outputs.login == 'true' || needs.build.outputs.quota == 'true' ||
@@ -1174,6 +1175,7 @@ jobs:
           ACTION: ${{ needs.prepare.outputs.action || inputs.action }}
           HANDOFF_BLOCKED: ${{ needs.prepare.outputs.handoff_blocked }}
           CI_ALERT_KIND: ${{ needs.wait-ci.outputs.alert_kind }}
+          PUBLISH_CI_FIX_FAILED: ${{ needs.publish-ci-fix.result == 'failure' }}
           NO_CHANGES: ${{ needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' || needs.publish-ci-fix.outputs.publish_result == 'no_changes' }}
           ESCALATED: ${{ needs.archive.outputs.escalated }}
           BUILD_LOGIN: ${{ needs.build.outputs.login }}
@@ -1196,6 +1198,8 @@ jobs:
           fi
           if [ -n "$CI_ALERT_KIND" ]; then
             notify "$CI_ALERT_KIND" build
+          elif [ "$PUBLISH_CI_FIX_FAILED" = "true" ]; then
+            notify ci_wait_failed build
           fi
           if [ "$NO_CHANGES" = "true" ]; then
             notify no_changes revise --reason-file .tri-agent/no-changes/no-changes-reason.txt

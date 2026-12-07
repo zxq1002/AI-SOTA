@@ -1642,7 +1642,7 @@ export async function publish(args, options = {}) {
         throw new Error(`PR #${pr.number} 纳管标记未在门禁串行入口同步完成`);
       }
     }
-    if (!revision) {
+    if (!revision && !ciFix) {
       if (pr.head.sha !== headSha) {
         throw new Error(`PR #${pr.number} head 已变化，请对当前提交重新触发 review_pr`);
       }
