@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.19"
+VERSION = "1.14.20"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2380,12 +2380,15 @@ _OPENING_METADATA_RE = re.compile(
     rf"\d{{1,2}}\s+{_ENGLISH_MONTH}\s+\d{{4}}\b)", re.I)
 
 
+def _source_title_headings(title):
+    title_key = re.sub(r"\s+", " ", str(title or "")).strip().lower()
+    return {title_key, *(title_key[:sep.start()] for sep in re.finditer(r"\s+[|–—-]\s+", title_key))}
+
+
 def _substantive_paragraphs(text, title=""):
     """剔除重复标题、纯链接行与常见模板/页脚，返回实质正文段落列表。"""
     lines = _clean_text_lines(text)
-    title_key = re.sub(r"\s+", " ", str(title or "")).strip().lower()
-    title_headings = {title_key}
-    title_headings.update(title_key[:sep.start()] for sep in re.finditer(r"\s+[|–—-]\s+", title_key))
+    title_headings = _source_title_headings(title)
     out, seen = [], set()
     for line in lines:
         low = line.lower()
@@ -2741,13 +2744,23 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
                 return fallback
             preview = _normalized_source_body(direct.get("body"))
             recovered_text = _normalized_source_body(fallback.get("body"))
-            # 正文新颖性判断仍排除独立标题、署名和模板；对齐时保留的文字只用于识别已知预览。
+            # 页眉可能被正文抽取器跳过，保留直连标题及去掉站点后缀的版本用于对齐。
+            titles = {_normalize_source_line(title)[1] for title in _source_title_headings(direct.get("title"))}
+            longest_first = sorted(titles - {""}, key=len, reverse=True)
+            prefix = next((title for title in longest_first if preview.startswith(title)), "")
+            preview_body = preview.removeprefix(prefix)
+            known_previews = {preview_body, *(title + preview_body for title in longest_first)}
+            # 独立标题、署名和模板不算新增正文；已知标题与首段合并后仍可匹配预览。
             candidate_lines = _substantive_paragraphs(fallback.get("body"), title=fallback.get("title"))
-            if not preview or (recovered_text not in preview and any(
-                len(visible) >= 60 and not visible.startswith("#") and not _OPENING_METADATA_RE.match(visible.lstrip("*_"))
-                and normalized not in preview
-                for visible, normalized in map(_normalize_source_line, candidate_lines)
-            )):
+            if not preview or (
+                all(recovered_text not in known for known in known_previews)
+                and any(
+                    len(visible) >= 60 and not visible.startswith("#")
+                    and not _OPENING_METADATA_RE.match(visible.lstrip("*_"))
+                    and all(normalized not in known for known in known_previews)
+                    for visible, normalized in map(_normalize_source_line, candidate_lines)
+                )
+            ):
                 return fallback
             fallback = {"ok": False, "reason": "Exa 仅返回直连已确认受限的预览，未取得新增正文"}
         return {"ok": False, "method": "none",

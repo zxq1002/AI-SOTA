@@ -379,11 +379,20 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                                           fallback_reason="Exa 仅返回直连已确认受限的预览")
 
         title = "模型推理技术评估"
-        html = f"<title>{title}</title>" + html.replace("<article>", f"<article><h1>{title}</h1>")
-        # 标题在 HTML 中独占一行，在 Exa 中可能与小节标题和首段排在同一行。
+        # 标题既可能保留在正文，也可能位于会被抽取器跳过的文章页眉。
         titled_preview = f"{title} {exa_preview}"
-        self._assert_preview_rejected(html, exa_rows=[{"title": title, "text": titled_preview}],
-                                      fallback_reason="Exa 仅返回直连已确认受限的预览")
+        for page_title, heading_tag in (
+            (title, f"<h1>{title}</h1>"),
+            (title, f"<header><h1>{title}</h1></header>"),
+            (f"{title} | 技术研究网", f"<header><h1>{title}</h1></header>"),
+        ):
+            with self.subTest(page_title=page_title, heading_tag=heading_tag):
+                titled_html = f"<title>{page_title}</title>" + html.replace("<article>", f"<article>{heading_tag}")
+                self._assert_preview_rejected(titled_html, exa_rows=[{"title": title, "text": titled_preview}],
+                                              fallback_reason="Exa 仅返回直连已确认受限的预览")
+
+        html = f"<title>{title} | 技术研究网</title>" + html.replace(
+            "<article>", f"<article><header><h1>{title}</h1></header>")
 
         payload = html.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
