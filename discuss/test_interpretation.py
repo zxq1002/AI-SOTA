@@ -378,14 +378,21 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             self._assert_preview_rejected(html, exa_rows=[{"text": text}],
                                           fallback_reason="Exa 仅返回直连已确认受限的预览")
 
+        title = "模型推理技术评估"
+        html = f"<title>{title}</title>" + html.replace("<article>", f"<article><h1>{title}</h1>")
+        # 标题在 HTML 中独占一行，在 Exa 中可能与小节标题和首段排在同一行。
+        titled_preview = f"{title} {exa_preview}"
+        self._assert_preview_rejected(html, exa_rows=[{"title": title, "text": titled_preview}],
+                                      fallback_reason="Exa 仅返回直连已确认受限的预览")
+
         payload = html.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
         connection, received = self.start_server(response)
-        complete_text = "\n".join(paragraphs)
+        complete_text = f"{titled_preview}\n\n{paragraphs[-1]}"
         with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
              mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
-             mock.patch.object(worker, "exa_request", return_value=[{"text": complete_text}]) as exa:
+             mock.patch.object(worker, "exa_request", return_value=[{"title": title, "text": complete_text}]) as exa:
             result = worker.fetch_interpretation_source("https://example.com/article", exa_key="fixture")
         self.assertTrue(received.is_set())
         exa.assert_called_once()
