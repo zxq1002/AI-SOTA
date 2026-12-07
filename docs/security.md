@@ -119,6 +119,10 @@ flowchart LR
 
 手动检查全部已跟踪文件：`npm run check:sensitive`。
 
+### 3.1 公开仓库约束
+
+仓库公开后：漏洞通过 GitHub 私密漏洞报告提交（见 [SECURITY](../SECURITY.md)）；贡献规则见 [CONTRIBUTING](../CONTRIBUTING.md)。`SECURITY.md`、`CONTRIBUTING.md` 属项目文档，已纳入 `.gitignore` 与 `check-sensitive.mjs` 的放行范围。三工具流水线仅响应 `.github/tri-agent.json` 白名单账号，模型执行 Job 只能由 `workflow_dispatch` 从 `main` 触发；Fork PR 只运行无密钥的测试，不会执行自托管 Runner 作业。
+
 异地备份脚本 `deploy/backup-remote.sh` 读取快照元数据时兼容 GNU/BSD `stat`，便于在 macOS 本地运行测试与自检。
 
 ## 简报 OAuth 接入边界

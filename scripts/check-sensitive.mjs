@@ -29,7 +29,7 @@ export const FORBIDDEN = [
 // 项目文档：根目录 README、CHANGELOG，docs/ 下一层的文档，设计方案与流水线提示词，字体许可说明；
 // 其他 Markdown 视为报告文件。例外：src/content/report-format-spec.md 为随镜像部署的格式规约副本
 // （与 .gitignore 的放行规则保持一致）。
-const MD_ALLOWED = new Set(['README.md', 'CHANGELOG.md', 'public/fonts/README.md', 'src/content/report-format-spec.md']);
+const MD_ALLOWED = new Set(['README.md', 'CHANGELOG.md', 'SECURITY.md', 'CONTRIBUTING.md', 'public/fonts/README.md', 'src/content/report-format-spec.md']);
 export const isProjectDoc = (f) => MD_ALLOWED.has(f)
   || /^docs\/[^/]+\.md$/.test(f)
   || /^docs\/plans\/[^/]+\.md$/.test(f)
