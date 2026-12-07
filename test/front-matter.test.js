@@ -12,9 +12,11 @@ test('YAML 与 JSON front matter', () => {
   assert.equal(parseFrontMatter('---yaml\r\ntitle: A\r\n---\r\n正文').data.title, 'A');
   assert.equal(parseFrontMatter('﻿---\ntitle: B\n---\n正文').data.title, 'B');
   assert.deepEqual(parseFrontMatter('---json\n{"title": "C"}\n---\n正文').data, { title: 'C' });
-  // 只有注释、非对象内容都视为空数据
+  // 只有注释、空白、非对象内容都视为空数据；多文档 YAML 块按解析失败处理
   assert.deepEqual(parseFrontMatter('---\n# 注释\n---\n正文'), { data: {}, content: '正文' });
+  assert.deepEqual(parseFrontMatter('---\n\n---\n正文'), { data: {}, content: '正文' });
   assert.deepEqual(parseFrontMatter('---\n- a\n- b\n---\n正文').data, {});
+  assert.throws(() => parseFrontMatter('---\na: 1\n...\nb: 2\n---\n正文'), /single document/);
 });
 
 test('不是 front matter 的写法保持原文', () => {
