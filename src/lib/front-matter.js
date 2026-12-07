@@ -1,6 +1,6 @@
-// front matter 解析：只接受 YAML（js-yaml 4 默认 schema，不执行代码）与 JSON。
+// front matter 解析：只接受 YAML（js-yaml 5 CORE_SCHEMA，不执行代码）与 JSON。
 // 取代 gray-matter：其内置的 javascript 引擎会对 `---js` 块执行 eval，报告正文（含议题终稿）不可信。
-import yaml from 'js-yaml';
+import { loadAll, CORE_SCHEMA, YAMLException } from 'js-yaml';
 
 const OPEN = '---';
 // 结束分隔行：独占一行的 ---（允许行尾空白）
@@ -31,8 +31,15 @@ export function parseFrontMatter(input) {
 
   const block = rest.slice(eol, eol + close.index);
   const content = rest.slice(eol + close.index + close[0].length);
-  // YAML 中只有注释或空白时解析结果为空；JSON 严格按 JSON 语法解析，空块或注释同样报错
-  // Allow data types only, using the safe schema names from js-yaml 3/4.
-  const data = isJson ? JSON.parse(block) : yaml.load(block, { schema: yaml.DEFAULT_SAFE_SCHEMA || yaml.DEFAULT_SCHEMA });
+  // YAML 中只有注释或空白时解析结果为空（js-yaml v5 的 load 会对空流抛错，改用 loadAll 保持单文档与空块兼容）；
+  // JSON 严格按 JSON 语法解析，空块或注释同样报错
+  let data;
+  if (isJson) {
+    data = JSON.parse(block);
+  } else {
+    const docs = loadAll(block, { schema: CORE_SCHEMA });
+    if (docs.length > 1) throw new YAMLException('expected a single document in the stream, but found more');
+    data = docs[0];
+  }
   return { data: data && typeof data === 'object' && !Array.isArray(data) ? data : {}, content };
 }

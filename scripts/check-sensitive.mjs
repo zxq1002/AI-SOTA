@@ -91,9 +91,10 @@ function main() {
         }
       }
     }
-    const lower = text.toLowerCase();
+    // 排除 40 位十六进制 Git 提交哈希（如工作流 pinned SHA），避免短 ASCII 敏感词在哈希中偶发误报；SECRET_RULES 仍检查原文
+    const wordText = text.toLowerCase().replace(/\b[0-9a-f]{40}\b/g, ' '.repeat(40));
     for (const w of words) {
-      const i = lower.indexOf(w.toLowerCase());
+      const i = wordText.indexOf(w.toLowerCase());
       if (i >= 0) problems.push(`${f}:${lineOf(text, i)}：含本地敏感词“${mask(w)}”`);
     }
   }
