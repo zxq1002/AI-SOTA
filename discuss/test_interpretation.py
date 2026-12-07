@@ -394,8 +394,15 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                 self._assert_preview_rejected(titled_html, exa_rows=[{"title": title, "text": titled_preview}],
                                               fallback_reason="Exa 仅返回直连已确认受限的预览")
 
-        html = "<title>技术研究网</title>" + html.replace(
-            "<article>", f"<article><header><h1>{title}</h1></header>")
+        sibling_heading = f"<title>技术研究网</title><header><h1>{title}</h1></header>" + html
+        for exa_title in (title, ""):
+            with self.subTest(layout="sibling heading", exa_title=exa_title):
+                self._assert_preview_rejected(sibling_heading, exa_rows=[{"title": exa_title, "text": titled_preview}],
+                                              fallback_reason="Exa 仅返回直连已确认受限的预览")
+
+        html = f'<title>技术研究网</title><header><div role="heading" aria-level="1">{title}</div></header>' + html
+        self._assert_preview_rejected(html, exa_rows=[{"title": title, "text": titled_preview}],
+                                      fallback_reason="Exa 仅返回直连已确认受限的预览")
 
         payload = html.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "

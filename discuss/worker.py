@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.21"
+VERSION = "1.14.22"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2238,8 +2238,8 @@ class _ArticleParser(html.parser.HTMLParser):
         self._in_access_ui += int(access_ui)
         if frame is not None:
             self._article_frames.append(frame)
-        # 文章页眉整体仍从正文移除，只保留其可见标题作预览对齐。
-        if (tag == "h1" and self._article_frames and not self._invisible
+        # 文章页眉可能包在正文内或紧邻正文之前，只收集可见标题作预览对齐。
+        if (tag == "h1" and (self._article_frames or self._article_chars == 0) and not self._invisible
                 and all(not item[1] or item[0] == "header" for item in self.stack)):
             self._article_heading = []
             self.article_headings.append(self._article_heading)
@@ -2757,14 +2757,14 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
                 return fallback
             preview = _normalized_source_body(direct.get("body"))
             recovered_text = _normalized_source_body(fallback.get("body"))
-            # 页眉可能被正文抽取器跳过，保留直连标题及去掉站点后缀的版本用于对齐。
+            # 两路标题都可用于识别标题与首段合并后的预览；标题本身不算正文。
             title_headings = _source_title_headings(direct.get("title"))
             title_headings.update(direct.get("article_headings", ()))
-            titles = {_normalize_source_line(title)[1] for title in title_headings}
-            longest_first = sorted(titles - {""}, key=len, reverse=True)
-            prefix = next((title for title in longest_first if preview.startswith(title)), "")
+            titles = {_normalize_source_line(title)[1] for title in title_headings} - {""}
+            prefix = max((title for title in titles if preview.startswith(title)), key=len, default="")
             preview_body = preview[len(prefix):]
-            known_previews = {preview_body, *(title + preview_body for title in longest_first)}
+            exa_titles = {_normalize_source_line(title)[1] for title in _source_title_headings(fallback.get("title"))}
+            known_previews = {preview, preview_body, *(title + preview_body for title in titles | exa_titles)}
             # 独立标题、署名和模板不算新增正文；已知标题与首段合并后仍可匹配预览。
             candidate_lines = _substantive_paragraphs(fallback.get("body"), title=fallback.get("title"))
             if not preview or (
