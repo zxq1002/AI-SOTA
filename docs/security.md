@@ -1,6 +1,6 @@
 # 安全与敏感信息
 
-> 版本 v1.55.0 · 更新日期 2026-12-05 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.56.2 · 更新日期 2026-12-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 面向互联网的安全设计、报告内容的敏感信息检测与脱敏，以及代码仓库的去敏约束。讨论执行器的隔离与边界见[议题申请与讨论执行器 §6](discussion-worker.md#6-安全边界)。
 
@@ -118,6 +118,10 @@ flowchart LR
 项目文档指根目录的 `README.md`、`CHANGELOG.md`，`docs/` 下一层的 `.md`，以及 `public/fonts/README.md`；`.gitignore` 的放行规则与之一致，由 `test/check-sensitive.test.js` 校验。新增文档请放在 `docs/` 下，不要在其中存放报告。
 
 手动检查全部已跟踪文件：`npm run check:sensitive`。
+
+### 3.1 公开仓库约束
+
+仓库公开后：漏洞通过 GitHub 私密漏洞报告提交（见 [SECURITY](../SECURITY.md)）；贡献规则见 [CONTRIBUTING](../CONTRIBUTING.md)。`SECURITY.md`、`CONTRIBUTING.md` 属项目文档，已纳入 `.gitignore` 与 `check-sensitive.mjs` 的放行范围。三工具流水线仅响应 `.github/tri-agent.json` 白名单账号，模型执行 Job 只能由 `workflow_dispatch` 从 `main` 触发；Fork PR 只运行无密钥的测试，不会执行自托管 Runner 作业。
 
 ## 简报 OAuth 接入边界
 
