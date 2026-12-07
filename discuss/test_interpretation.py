@@ -409,10 +409,12 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                 self._assert_preview_rejected(html, exa_rows=[{"title": title, "text": condensed_preview}],
                                               fallback_reason="Exa 仅返回直连已确认受限的预览")
 
-        long_title = "模型推理技术评估与测量结果分析" * 5
-        long_title_preview = f"{long_title} 作者：编辑部\n\n{exa_preview}"
-        self._assert_preview_rejected(html, exa_rows=[{"title": long_title, "text": long_title_preview}],
-                                      fallback_reason="Exa 仅返回直连已确认受限的预览")
+        long_title = "模型推理技术评估与测量结果分析" * 20
+        for byline in ("作者：编辑部", "By Sarah Mitchell and Daniel Chen | Published December 6, 2026"):
+            with self.subTest(byline=byline):
+                long_title_preview = f"{long_title} {byline}\n\n{exa_preview}"
+                self._assert_preview_rejected(html, exa_rows=[{"title": long_title, "text": long_title_preview}],
+                                              fallback_reason="Exa 仅返回直连已确认受限的预览")
 
         payload = html.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "

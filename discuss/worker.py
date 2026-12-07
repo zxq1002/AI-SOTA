@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.24"
+VERSION = "1.14.25"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2738,15 +2738,16 @@ def _normalized_source_body(body):
     return "".join(_normalize_source_line(line)[1] for line in _clean_text_lines(body))
 
 
-def _matches_known_preview_line(visible, normalized, known_previews, titles, openings):
+def _matches_known_preview_line(visible, normalized, known_previews, titles, openings, *, preview_follows):
     if any(normalized in known for known in known_previews):
         return True
-    # 标题不能把独立的短署名或日期抬过正文门槛。
-    for marker in _INLINE_METADATA_RE.finditer(visible[:300]):
+    # 标题可长达 300 字符，须留出其后署名或日期的识别空间。
+    for marker in _INLINE_METADATA_RE.finditer(visible[:480]):
         heading = _normalize_source_line(visible[:marker.start()])[1]
         if heading and heading not in titles:
             continue
-        if heading and len(visible[marker.start():].strip()) < 60:
+        # 已知标题与署名可以独立成行，后续能对齐已知正文时不计作新增段落。
+        if heading and (preview_follows or len(visible[marker.start():].strip()) < 60):
             return True
         # 元数据与首段合并时，从已知正文开头重新对齐。
         start = len(heading) + 1
@@ -2755,6 +2756,45 @@ def _matches_known_preview_line(visible, normalized, known_previews, titles, ope
             if index >= 0 and any(normalized[index:] in known for known in known_previews):
                 return True
     return False
+
+
+def _exa_adds_source_prose(direct, fallback):
+    preview = _normalized_source_body(direct.get("body"))
+    if not preview:
+        return True
+    recovered_text = _normalized_source_body(fallback.get("body"))
+    # 两路标题都可用于识别标题与首段合并后的预览；标题本身不算正文。
+    title_headings = _source_title_headings(direct.get("title"))
+    title_headings.update(direct.get("article_headings", ()))
+    titles = {_normalize_source_line(title)[1] for title in title_headings} - {""}
+    prefix = max((title for title in titles if preview.startswith(title)), key=len, default="")
+    preview_body = preview[len(prefix):]
+    exa_titles = {_normalize_source_line(title)[1] for title in _source_title_headings(fallback.get("title"))}
+    titles.update(exa_titles - {""})
+    known_previews = {preview, preview_body, *(title + preview_body for title in titles)}
+    openings = {preview_body[:60]} if len(preview_body) >= 60 else set()
+    for visible, normalized in map(_normalize_source_line, _substantive_paragraphs(
+            direct.get("body"), title=direct.get("title"))):
+        if len(normalized) >= 60 and not _OPENING_METADATA_RE.match(visible.lstrip("*_")):
+            openings.add(normalized[:60])
+            break
+    # 独立标题、署名和模板不算新增正文；与首段合并后仍可匹配已知预览。
+    candidate_lines = _substantive_paragraphs(fallback.get("body"), title=fallback.get("title"))
+    candidates = list(map(_normalize_source_line, candidate_lines))
+    remaining = "".join(normalized for _, normalized in candidates[1:])
+    preview_after_first_line = any(remaining.startswith(opening) for opening in openings)
+    return (
+        all(recovered_text not in known for known in known_previews)
+        and any(
+            len(visible) >= 60 and not visible.startswith("#")
+            and not _OPENING_METADATA_RE.match(visible.lstrip("*_"))
+            and not _matches_known_preview_line(
+                visible, normalized, known_previews, titles, openings,
+                preview_follows=index == 0 and preview_after_first_line,
+            )
+            for index, (visible, normalized) in enumerate(candidates)
+        )
+    )
 
 
 def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
@@ -2775,34 +2815,7 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
         if fallback.get("ok"):
             if not direct.get("access_limited"):
                 return fallback
-            preview = _normalized_source_body(direct.get("body"))
-            recovered_text = _normalized_source_body(fallback.get("body"))
-            # 两路标题都可用于识别标题与首段合并后的预览；标题本身不算正文。
-            title_headings = _source_title_headings(direct.get("title"))
-            title_headings.update(direct.get("article_headings", ()))
-            titles = {_normalize_source_line(title)[1] for title in title_headings} - {""}
-            prefix = max((title for title in titles if preview.startswith(title)), key=len, default="")
-            preview_body = preview[len(prefix):]
-            exa_titles = {_normalize_source_line(title)[1] for title in _source_title_headings(fallback.get("title"))}
-            titles.update(exa_titles - {""})
-            known_previews = {preview, preview_body, *(title + preview_body for title in titles)}
-            openings = {preview_body[:60]} if len(preview_body) >= 60 else set()
-            for visible, normalized in map(_normalize_source_line, _substantive_paragraphs(
-                    direct.get("body"), title=direct.get("title"))):
-                if len(normalized) >= 60 and not _OPENING_METADATA_RE.match(visible.lstrip("*_")):
-                    openings.add(normalized[:60])
-                    break
-            # 独立标题、署名和模板不算新增正文；与首段合并后仍可匹配已知预览。
-            candidate_lines = _substantive_paragraphs(fallback.get("body"), title=fallback.get("title"))
-            if not preview or (
-                all(recovered_text not in known for known in known_previews)
-                and any(
-                    len(visible) >= 60 and not visible.startswith("#")
-                    and not _OPENING_METADATA_RE.match(visible.lstrip("*_"))
-                    and not _matches_known_preview_line(visible, normalized, known_previews, titles, openings)
-                    for visible, normalized in map(_normalize_source_line, candidate_lines)
-                )
-            ):
+            if _exa_adds_source_prose(direct, fallback):
                 return fallback
             fallback = {"ok": False, "reason": "Exa 仅返回直连已确认受限的预览，未取得新增正文"}
         return {"ok": False, "method": "none",
