@@ -46,6 +46,11 @@ on:
         required: false
         type: boolean
         default: false
+      ci_recheck:
+        description: 内部自动接力专用，禁止手工勾选（publish-revision / publish-ci-fix 重入 CI 等待时自动置 true）
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -184,7 +189,7 @@ jobs:
             ref=FETCH_HEAD
           fi
           mkdir -p "$RUNNER_TEMP/control"
-          for file in scripts/ci/tri-agent-control.mjs scripts/ci/tri-agent-lib.mjs .github/prompts/design.md .github/prompts/dev.md; do
+          for file in scripts/ci/tri-agent-control.mjs scripts/ci/tri-agent-lib.mjs scripts/ci/tri-agent-ci-gate.mjs .github/prompts/design.md .github/prompts/dev.md; do
             mkdir -p "$RUNNER_TEMP/control/$(dirname "$file")"
             git show "$ref:$file" > "$RUNNER_TEMP/control/$file"
           done
@@ -318,9 +323,273 @@ jobs:
             --patch ".tri-agent/builder/change.patch" \
             --context ".tri-agent/context.json"
 
+  wait-ci:
+    name: wait for external CI (code)
+    needs: [prepare, publish]
+    if: >-
+      always() && needs.prepare.result == 'success' && needs.prepare.outputs.phase == 'code'
+      && ((needs.publish.result == 'success' && needs.publish.outputs.publish_result == 'published') || needs.prepare.outputs.action == 'review_pr')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: read
+      actions: read
+    outputs:
+      decision: ${{ steps.wait.outputs.decision }}
+      alert_kind: ${{ steps.wait.outputs.alert_kind }}
+      ci_fix_number: ${{ steps.wait.outputs.ci_fix_number }}
+      reason: ${{ steps.wait.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - name: 等待精确 head_sha 的外部 CI 结论并裁决
+        id: wait
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}
+          SHA: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          ENTRY: ${{ (needs.publish.outputs.publish_result == 'published' || inputs.ci_recheck == true) && 'auto_publish' || 'manual_review' }}
+          FULL_REVIEW: ${{ inputs.full_review }}
+        run: |
+          node scripts/ci/tri-agent-ci-gate.mjs wait-ci \
+            --pr "$PR" \
+            --sha "$SHA" \
+            --entry "$ENTRY" \
+            --full-review "$FULL_REVIEW" \
+            --ci-status-out ".tri-agent/ci-status.json" \
+            --ci-fix-out ".tri-agent/ci-fix-request.json"
+
+      - name: 上传 CI 通过摘要
+        if: steps.wait.outputs.decision == 'proceed_review' && hashFiles('.tri-agent/ci-status.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-ci-status
+          path: .tri-agent/ci-status.json
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 30
+
+      - name: 上传 CI 自修请求
+        if: steps.wait.outputs.decision == 'ci_fix' && hashFiles('.tri-agent/ci-fix-request.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-ci-fix-request
+          path: .tri-agent/ci-fix-request.json
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 30
+
+  ci-fix:
+    name: ci-fix (${{ needs.prepare.outputs.builder }})
+    needs: [prepare, publish, wait-ci]
+    if: always() && needs.wait-ci.result == 'success' && needs.wait-ci.outputs.decision == 'ci_fix'
+    runs-on: [self-hosted, ai-sota-agent]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      login: ${{ steps.agent.outputs.login }}
+      quota: ${{ steps.agent.outputs.quota }}
+      base_sha: ${{ steps.start.outputs.base_sha }}
+    concurrency:
+      group: tri-agent-agent-${{ github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 记录 CI 自修起始提交
+        id: start
+        run: |
+          sha=$(git rev-parse HEAD)
+          printf '%s' "$sha" > "$RUNNER_TEMP/tri-agent-start-sha"
+          echo "base_sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - name: 安装依赖（跳过生命周期脚本）
+        run: npm ci --ignore-scripts
+
+      - name: 获取 main 上的可信控制脚本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            ref=origin/main
+          else
+            git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main >/dev/null
+            ref=FETCH_HEAD
+          fi
+          mkdir -p "$RUNNER_TEMP/control"
+          git show "$ref:scripts/ci/tri-agent-control.mjs" > "$RUNNER_TEMP/control/tri-agent-control.mjs"
+          git show "$ref:scripts/ci/tri-agent-lib.mjs" > "$RUNNER_TEMP/control/tri-agent-lib.mjs"
+          git show "$ref:scripts/ci/tri-agent-ci-gate.mjs" > "$RUNNER_TEMP/control/tri-agent-ci-gate.mjs"
+          git show "$ref:scripts/ci/run-agent.sh" > "$RUNNER_TEMP/control/run-agent.sh"
+          chmod +x "$RUNNER_TEMP/control/run-agent.sh"
+          git show "$ref:.github/prompts/dev.md" > "$RUNNER_TEMP/control/dev.md"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-context
+          path: .tri-agent
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-ci-fix-request
+          path: .tri-agent
+
+      - name: 渲染 CI 自修提示词
+        env:
+          PLAN_PATH: ${{ needs.publish.outputs.plan_path || needs.prepare.outputs.plan_path }}
+        run: |
+          node "$RUNNER_TEMP/control/tri-agent-control.mjs" render-prompt \
+            --template "$RUNNER_TEMP/control/dev.md" \
+            --context ".tri-agent/context.json" \
+            --ci-fix ".tri-agent/ci-fix-request.json" \
+            --extra "PLAN_PATH=${PLAN_PATH}" \
+            --out ".tri-agent/prompt.md"
+
+      - name: 运行 Builder 执行 CI 自修
+        id: agent
+        env:
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+        run: |
+          started=$SECONDS
+          code=0
+          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/cifix.out" || code=$?
+          printf 'CI-Fix Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
+          if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
+          if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
+          exit "$code"
+
+      - name: 断言 Builder 未自行提交
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(cat "$RUNNER_TEMP/tri-agent-start-sha")" || {
+            echo "Builder 不得执行 git commit/git push；请把改动留在工作区" >&2
+            exit 1
+          }
+
+      - name: 导出 CI 自修补丁
+        run: |
+          set -euo pipefail
+          git add -A
+          git diff --cached --binary > .tri-agent/change.patch
+          if [ ! -s .tri-agent/change.patch ]; then
+            awk '/^NO_CHANGES_REASON:[[:space:]]*/ { reason = length($0) <= 2048 ? $0 : "" } END { print reason }' \
+              .tri-agent/cifix.out > .tri-agent/no-changes-reason.txt
+          fi
+          git diff --cached --name-only > .tri-agent/change.files
+          git status --short > .tri-agent/change.status
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tri-agent-ci-fix-patch
+          path: |
+            .tri-agent/change.patch
+            .tri-agent/change.files
+            .tri-agent/change.status
+            .tri-agent/cifix.out.log
+            .tri-agent/no-changes-reason.txt
+            .tri-agent/prompt.md
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 30
+
+  publish-ci-fix:
+    name: publish CI fix
+    needs: [prepare, publish, ci-fix]
+    if: always() && needs.ci-fix.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      publish_result: ${{ steps.publish_ci_fix.outputs.publish_result }}
+      pr_number: ${{ steps.publish_ci_fix.outputs.pr_number }}
+      head_sha: ${{ steps.publish_ci_fix.outputs.head_sha }}
+      revisions_used: ${{ steps.publish_ci_fix.outputs.revisions_used }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-context
+          path: .tri-agent
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        with:
+          name: tri-agent-ci-fix-patch
+          path: .tri-agent/ci-fix
+
+      - name: 校验反作弊红线、推送 CI 自修并刷新 CI
+        id: publish_ci_fix
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PHASE: ${{ needs.prepare.outputs.phase }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
+          BRANCH: ${{ needs.publish.outputs.branch || needs.prepare.outputs.branch }}
+          BASE_SHA: ${{ needs.ci-fix.outputs.base_sha }}
+        run: |
+          node scripts/ci/tri-agent-control.mjs publish \
+            --phase "$PHASE" \
+            --issue "$ISSUE" \
+            --builder "$BUILDER" \
+            --branch "$BRANCH" \
+            --base-sha "$BASE_SHA" \
+            --ci-fix \
+            --patch ".tri-agent/ci-fix/change.patch" \
+            --context ".tri-agent/context.json"
+
+      - name: 重入精确 head_sha 的 CI 等待
+        if: steps.publish_ci_fix.outputs.publish_result == 'published'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ steps.publish_ci_fix.outputs.pr_number }}
+          SHA: ${{ steps.publish_ci_fix.outputs.head_sha }}
+          ISSUE: ${{ needs.prepare.outputs.issue_number }}
+        run: |
+          node scripts/ci/tri-agent-control.mjs dispatch-review \
+            --pr "$PR" \
+            --sha "$SHA" \
+            --issue "$ISSUE" \
+            --ci-fix \
+            --ci-recheck
+
   review:
     name: review
-    needs: [prepare, publish]
+    needs: [prepare, publish, wait-ci]
     outputs:
       raw_artifact: ${{ steps.raw-meta.outputs.name }}
       review_run_id: ${{ steps.raw-meta.outputs.run_id }}
@@ -330,7 +599,8 @@ jobs:
       quota: ${{ steps.agents.outputs.quota }}
     if: >-
       always() && needs.prepare.result == 'success' && needs.prepare.outputs.reviewers != '' && needs.prepare.outputs.reviewers != '[]'
-      && ((needs.publish.result == 'success' && needs.publish.outputs.publish_result == 'published') || needs.prepare.outputs.action == 'review_pr')
+      && ((needs.prepare.outputs.phase == 'design' && ((needs.publish.result == 'success' && needs.publish.outputs.publish_result == 'published') || needs.prepare.outputs.action == 'review_pr'))
+          || (needs.prepare.outputs.phase == 'code' && needs.wait-ci.result == 'success' && needs.wait-ci.outputs.decision == 'proceed_review'))
     runs-on: [self-hosted, ai-sota-agent]
     timeout-minutes: 120
     permissions:
@@ -363,6 +633,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/control"
           git show "$ref:scripts/ci/tri-agent-control.mjs" > "$RUNNER_TEMP/control/tri-agent-control.mjs"
           git show "$ref:scripts/ci/tri-agent-lib.mjs" > "$RUNNER_TEMP/control/tri-agent-lib.mjs"
+          git show "$ref:scripts/ci/tri-agent-ci-gate.mjs" > "$RUNNER_TEMP/control/tri-agent-ci-gate.mjs"
           git show "$ref:scripts/ci/run-agent.sh" > "$RUNNER_TEMP/control/run-agent.sh"
           chmod +x "$RUNNER_TEMP/control/run-agent.sh"
           git show "$ref:.github/prompts/review-design.md" > "$RUNNER_TEMP/control/review-design.md"
@@ -371,6 +642,14 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
         with:
           name: tri-agent-context
+          path: .tri-agent
+
+      - name: 下载精确 head_sha 的 CI 通过摘要
+        if: needs.prepare.outputs.phase == 'code'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        continue-on-error: true
+        with:
+          name: tri-agent-ci-status
           path: .tri-agent
 
       - name: 顺序运行两家 Reviewer（单 Job，避免并发组替换待运行任务）
@@ -388,12 +667,15 @@ jobs:
           set -euo pipefail
           template="$RUNNER_TEMP/control/review-design.md"
           [ "$PHASE" = "code" ] && template="$RUNNER_TEMP/control/review-code.md"
+          ci_args=()
+          [ -f ".tri-agent/ci-status.json" ] && ci_args+=(--ci-status ".tri-agent/ci-status.json")
           for REVIEWER in $(node -e 'const a = JSON.parse(process.argv[1]); for (const x of a) console.log(x)' "$REVIEWERS"); do
             echo "::group::Reviewer ${REVIEWER}"
             node "$RUNNER_TEMP/control/tri-agent-control.mjs" render-prompt \
               --template "$template" \
               --context ".tri-agent/context.json" \
               --reviewer "$REVIEWER" \
+              ${ci_args[@]+"${ci_args[@]}"} \
               --extra "PR_NUMBER=${PR},HEAD_SHA=${SHA},PLAN_PATH=${PLAN_PATH}" \
               --out ".tri-agent/prompt-${REVIEWER}.md"
             started=$SECONDS
@@ -458,10 +740,11 @@ jobs:
 
   archive:
     name: archive reviews
-    needs: [prepare, publish, review]
+    needs: [prepare, publish, wait-ci, review]
     if: >-
       always() && needs.prepare.result == 'success'
-      && ((needs.publish.result == 'success' && needs.publish.outputs.publish_result == 'published') || needs.prepare.outputs.action == 'review_pr')
+      && ((needs.prepare.outputs.phase == 'design' && ((needs.publish.result == 'success' && needs.publish.outputs.publish_result == 'published') || needs.prepare.outputs.action == 'review_pr'))
+          || (needs.prepare.outputs.phase == 'code' && needs.wait-ci.result == 'success' && needs.wait-ci.outputs.decision == 'proceed_review'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -642,6 +925,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/control"
           git show "$ref:scripts/ci/tri-agent-control.mjs" > "$RUNNER_TEMP/control/tri-agent-control.mjs"
           git show "$ref:scripts/ci/tri-agent-lib.mjs" > "$RUNNER_TEMP/control/tri-agent-lib.mjs"
+          git show "$ref:scripts/ci/tri-agent-ci-gate.mjs" > "$RUNNER_TEMP/control/tri-agent-ci-gate.mjs"
           git show "$ref:scripts/ci/run-agent.sh" > "$RUNNER_TEMP/control/run-agent.sh"
           chmod +x "$RUNNER_TEMP/control/run-agent.sh"
           git show "$ref:.github/prompts/design.md" > "$RUNNER_TEMP/control/design.md"
@@ -802,28 +1086,35 @@ jobs:
       - name: 显式触发两家重审
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PHASE: ${{ needs.prepare.outputs.phase }}
           PR: ${{ needs.publish-revision.outputs.pr_number }}
           SHA: ${{ needs.publish-revision.outputs.head_sha }}
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
           REVISION_NUMBER: ${{ needs.publish-revision.outputs.revisions_used }}
         run: |
+          extra=()
+          [ "$PHASE" = "code" ] && extra+=(--ci-recheck)
           node scripts/ci/tri-agent-control.mjs dispatch-review \
             --pr "$PR" \
             --sha "$SHA" \
             --issue "$ISSUE" \
-            --revision-number "$REVISION_NUMBER"
+            --revision-number "$REVISION_NUMBER" \
+            ${extra[@]+"${extra[@]}"}
 
 
   notify-stalled:
     name: notify stalled development
-    needs: [prepare, build, publish, review, archive, revise, publish-revision]
+    needs: [prepare, build, publish, wait-ci, ci-fix, publish-ci-fix, review, archive, revise, publish-revision]
     if: >-
       ${{ always() && !cancelled() && github.ref == 'refs/heads/main' &&
           (needs.prepare.outputs.handoff_blocked == 'true' ||
            (needs.prepare.result == 'success' &&
-            (needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' ||
+            (needs.wait-ci.outputs.alert_kind != '' ||
+             needs.publish-ci-fix.result == 'failure' ||
+             needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' || needs.publish-ci-fix.outputs.publish_result == 'no_changes' ||
              needs.archive.outputs.escalated == 'true' ||
              needs.build.outputs.login == 'true' || needs.build.outputs.quota == 'true' ||
+             needs.ci-fix.outputs.login == 'true' || needs.ci-fix.outputs.quota == 'true' ||
              needs.review.outputs.login == 'true' || needs.review.outputs.quota == 'true' ||
              needs.revise.outputs.login == 'true' || needs.revise.outputs.quota == 'true'))) }}
     runs-on: ubuntu-latest
@@ -844,11 +1135,11 @@ jobs:
         with:
           node-version: '26'
       - name: 下载空补丁理由
-        if: needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes'
+        if: needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' || needs.publish-ci-fix.outputs.publish_result == 'no_changes'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
         continue-on-error: true
         with:
-          name: ${{ needs.publish-revision.outputs.publish_result == 'no_changes' && 'tri-agent-revision' || 'tri-agent-builder' }}
+          name: ${{ needs.publish-ci-fix.outputs.publish_result == 'no_changes' && 'tri-agent-ci-fix-patch' || (needs.publish-revision.outputs.publish_result == 'no_changes' && 'tri-agent-revision' || 'tri-agent-builder') }}
           path: .tri-agent/no-changes
 
       - name: 发送已分类的卡点通知
@@ -858,14 +1149,18 @@ jobs:
           TRI_AGENT_PUSHPLUS_CHANNEL: ${{ vars.TRI_AGENT_PUSHPLUS_CHANNEL }}
           ISSUE: ${{ needs.prepare.outputs.issue_number || inputs.issue_number }}
           PHASE: ${{ needs.prepare.outputs.phase || 'code' }}
-          PR: ${{ needs.publish-revision.outputs.pr_number || needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number || inputs.pr_number }}
-          SHA: ${{ needs.publish-revision.outputs.head_sha || needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          PR: ${{ needs.publish-revision.outputs.pr_number || needs.publish-ci-fix.outputs.pr_number || needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number || inputs.pr_number }}
+          SHA: ${{ needs.publish-revision.outputs.head_sha || needs.publish-ci-fix.outputs.head_sha || needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}
           ACTION: ${{ needs.prepare.outputs.action || inputs.action }}
           HANDOFF_BLOCKED: ${{ needs.prepare.outputs.handoff_blocked }}
-          NO_CHANGES: ${{ needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' }}
+          CI_ALERT_KIND: ${{ needs.wait-ci.outputs.alert_kind }}
+          PUBLISH_CI_FIX_FAILED: ${{ needs.publish-ci-fix.result == 'failure' }}
+          NO_CHANGES: ${{ needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' || needs.publish-ci-fix.outputs.publish_result == 'no_changes' }}
           ESCALATED: ${{ needs.archive.outputs.escalated }}
           BUILD_LOGIN: ${{ needs.build.outputs.login }}
           BUILD_QUOTA: ${{ needs.build.outputs.quota }}
+          CIFIX_LOGIN: ${{ needs.ci-fix.outputs.login }}
+          CIFIX_QUOTA: ${{ needs.ci-fix.outputs.quota }}
           REVIEW_LOGIN: ${{ needs.review.outputs.login }}
           REVIEW_QUOTA: ${{ needs.review.outputs.quota }}
           REVISE_LOGIN: ${{ needs.revise.outputs.login }}
@@ -880,12 +1175,19 @@ jobs:
             [ "$ACTION" = "review_pr" ] && stage=review
             notify design_handoff_failed "$stage"
           fi
+          if [ -n "$CI_ALERT_KIND" ]; then
+            notify "$CI_ALERT_KIND" build
+          elif [ "$PUBLISH_CI_FIX_FAILED" = "true" ]; then
+            notify ci_wait_failed build
+          fi
           if [ "$NO_CHANGES" = "true" ]; then
             notify no_changes revise --reason-file .tri-agent/no-changes/no-changes-reason.txt
           fi
           if [ "$ESCALATED" = "true" ]; then notify revisions_exhausted revise; fi
           if [ "$BUILD_LOGIN" = "true" ]; then notify login_required build; fi
           if [ "$BUILD_QUOTA" = "true" ]; then notify quota_exhausted build; fi
+          if [ "$CIFIX_LOGIN" = "true" ]; then notify login_required revise; fi
+          if [ "$CIFIX_QUOTA" = "true" ]; then notify quota_exhausted revise; fi
           if [ "$REVIEW_LOGIN" = "true" ]; then notify login_required review; fi
           if [ "$REVIEW_QUOTA" = "true" ]; then notify quota_exhausted review; fi
           if [ "$REVISE_LOGIN" = "true" ]; then notify login_required revise; fi
