@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.27"
+VERSION = "1.14.28"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2709,16 +2709,16 @@ def _exa_fetch(source_url, exa_key):
 
 
 def _normalized_prose_lines(source):
-    lines = _clean_text_lines(source.get("body"))
-    # 下划线式 Markdown 标题须在正文筛选前移除，避免分隔线去重后无法识别。
+    lines = str(source.get("body") or "").splitlines()
+    # 空行区分紧贴标题的下划线与独立分隔线，须在正文筛选前保留。
+    underline_lines = {index for index, line in enumerate(lines) if re.fullmatch(r"=+|-+", line.strip())}
     prose = [
         line for index, line in enumerate(lines)
-        if not re.fullmatch(r"=+|-+", line)
-        and not (index + 1 < len(lines) and re.fullmatch(r"=+|-+", lines[index + 1]))
+        if index not in underline_lines and index + 1 not in underline_lines
     ]
     for line in _substantive_paragraphs("\n".join(prose), title=source.get("title")):
         if (line.startswith("#") or _OPENING_METADATA_RE.match(line.lstrip("*_"))
-                or line.lower().rstrip(" .!…。！") in _LOGINWALL):
+                or any(phrase in line.lower() for phrase in _LOGINWALL)):
             continue
         # 保留链接锚文本，忽略链接地址、排版和标点差异。
         visible = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", line)

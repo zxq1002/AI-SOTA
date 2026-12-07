@@ -451,10 +451,44 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                 self.assertEqual(result["method"], "exa")
                 self.assertIn(paragraphs[-1], result["body"])
 
-    def _assert_preview_rejected(self, page, *, exa_rows=(), fallback_reason=""):
-        html = page.encode()
-        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
-                    + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
+    def test_horizontal_rules_and_long_access_prompts_preserve_preview_boundary(self):
+        paragraphs = long_article_preview()
+        preview = "\n\n".join(paragraphs[:5])
+        prompt = ("Subscribe to continue reading this exclusive analysis and unlock full access "
+                  "to all member-only technical reports.")
+        article = "<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:5])
+        for direct, content_type in (
+            (f"{article}<hr><p>{prompt}</p></article>", "text/html"),
+            (f"{preview}\r\n\r\n---\r\n\r\n{prompt}", "text/markdown"),
+            (f"{preview}\n\n---\n\nSubscribe to continue reading", "text/markdown"),
+        ):
+            with self.subTest(content_type=content_type, continuation=False):
+                self._assert_preview_rejected(
+                    direct, content_type=content_type, exa_rows=[{"text": preview}],
+                    fallback_reason="Exa 未能确认取得直连受限预览之后的实质正文",
+                )
+
+            for recovered in (f"{preview}\n\n---\n\n{paragraphs[-1]}",
+                              f"{preview}\n\n{paragraphs[-1]}\n\n---"):
+                with self.subTest(content_type=content_type, continuation=True):
+                    payload = direct.encode()
+                    response = (f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n"
+                                f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
+                    connection, received = self.start_server(response)
+                    with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
+                         mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
+                         mock.patch.object(worker, "exa_request", return_value=[{"text": recovered}]) as exa:
+                        result = worker.fetch_interpretation_source("https://example.com/article", exa_key="fixture")
+                    self.assertTrue(received.is_set())
+                    exa.assert_called_once()
+                    self.assertTrue(result["ok"], result["reason"])
+                    self.assertEqual(result["method"], "exa")
+                    self.assertIn(paragraphs[-1], result["body"])
+
+    def _assert_preview_rejected(self, page, *, exa_rows=(), fallback_reason="", content_type="text/html"):
+        payload = page.encode()
+        response = (f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n"
+                    f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
         connection, received = self.start_server(response)
         with tempfile.TemporaryDirectory() as tmp:
             w = worker.Worker()
