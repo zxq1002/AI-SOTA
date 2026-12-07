@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.26"
+VERSION = "1.14.27"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2172,8 +2172,6 @@ class _ArticleParser(html.parser.HTMLParser):
         self.text_parts = []
         self.article_parts = []
         self.title = ""
-        self.article_headings = []
-        self._article_heading = None
         self.adjacent_text = ""
         self.access_ui_parts = []
         self.aside_groups = []
@@ -2238,11 +2236,6 @@ class _ArticleParser(html.parser.HTMLParser):
         self._in_access_ui += int(access_ui)
         if frame is not None:
             self._article_frames.append(frame)
-        # 文章页眉可能包在正文内或紧邻正文之前，只收集可见标题作预览对齐。
-        if (tag == "h1" and (self._article_frames or self._article_chars == 0) and not self._invisible
-                and all(not item[1] or item[0] == "header" for item in self.stack)):
-            self._article_heading = []
-            self.article_headings.append(self._article_heading)
         if aside and self._in_aside == 1 and self._visible_chars >= 400 and not (self._in_chrome or self._invisible):
             owner = self._article_frames[-1] if self._article_frames else None
             for item in reversed(self._article_frames):
@@ -2270,8 +2263,6 @@ class _ArticleParser(html.parser.HTMLParser):
             return
         while len(self.stack) - 1 >= idx:
             node, skipped, frame, invisible, chrome, aside, access_ui = self.stack.pop()
-            if node == "h1":
-                self._article_heading = None
             if frame is not None:
                 self._article_frames.pop()
                 frame["end"] = self._visible_chars
@@ -2303,8 +2294,6 @@ class _ArticleParser(html.parser.HTMLParser):
             self._append_access_text(" ")
             return
         self._append_access_text(data)
-        if self._article_heading is not None and not self._invisible:
-            self._article_heading.append(data)
         if not self.skip:
             self.text_parts.append(data)
             chars = len(re.sub(r"\s+", "", data))
@@ -2352,9 +2341,7 @@ def extract_article_content(html_text):
         if aside_wall:
             access_text += "\n" + aside_wall
             break
-    headings = [" ".join(_clean_text_lines("".join(parts)))[:300] for parts in parser.article_headings]
-    return {"body": body, "visible_text": visible, "access_text": access_text, "title": parser.title.strip()[:300],
-            "article_headings": headings}
+    return {"body": body, "visible_text": visible, "access_text": access_text, "title": parser.title.strip()[:300]}
 
 
 def _interp_paragraphs(text):
@@ -2391,18 +2378,14 @@ _OPENING_METADATA_RE = re.compile(
     r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:\b|日)|"
     rf"{_ENGLISH_MONTH}\s+\d{{1,2}},?\s+\d{{4}}\b|"
     rf"\d{{1,2}}\s+{_ENGLISH_MONTH}\s+\d{{4}}\b)", re.I)
-_INLINE_METADATA_RE = re.compile(_OPENING_METADATA_RE.pattern[1:], _OPENING_METADATA_RE.flags)
-
-
-def _source_title_headings(title):
-    title_key = re.sub(r"\s+", " ", str(title or "")).strip().lower()
-    return {title_key, *(title_key[:sep.start()] for sep in re.finditer(r"\s+[|–—-]\s+", title_key))}
 
 
 def _substantive_paragraphs(text, title=""):
     """剔除重复标题、纯链接行与常见模板/页脚，返回实质正文段落列表。"""
     lines = _clean_text_lines(text)
-    title_headings = _source_title_headings(title)
+    title_key = re.sub(r"\s+", " ", str(title or "")).strip().lower()
+    title_headings = {title_key}
+    title_headings.update(title_key[:sep.start()] for sep in re.finditer(r"\s+[|–—-]\s+", title_key))
     out, seen = [], set()
     for line in lines:
         low = line.lower()
@@ -2725,78 +2708,46 @@ def _exa_fetch(source_url, exa_key):
             "title": str(row.get("title") or "")[:300], "method": "exa", "url": returned or url}
 
 
-def _normalize_source_line(line):
-    # 保留链接锚文本，忽略仅在 Markdown 中可见的目标及格式标点。
-    visible = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", line)
-    visible = re.sub(r"https?://[^\s<>()]+", "", visible).strip()
-    normalized = unicodedata.normalize("NFKC", visible).casefold()
-    return visible, "".join(char for char in normalized if char.isalnum())
-
-
-def _normalized_source_body(body):
-    # 对齐前保留标题和其他可见行，避免只在独立成行时被过滤。
-    return "".join(_normalize_source_line(line)[1] for line in _clean_text_lines(body))
-
-
-def _matches_known_preview_line(visible, normalized, known_previews, titles, openings, *, preview_follows):
-    if any(normalized in known for known in known_previews):
-        return True
-    # 标题可长达 300 字符，须留出其后署名或日期的识别空间。
-    for marker in _INLINE_METADATA_RE.finditer(visible[:480]):
-        heading = _normalize_source_line(visible[:marker.start()])[1]
-        if heading and heading not in titles:
+def _normalized_prose_lines(source):
+    lines = _clean_text_lines(source.get("body"))
+    # 下划线式 Markdown 标题须在正文筛选前移除，避免分隔线去重后无法识别。
+    prose = [
+        line for index, line in enumerate(lines)
+        if not re.fullmatch(r"=+|-+", line)
+        and not (index + 1 < len(lines) and re.fullmatch(r"=+|-+", lines[index + 1]))
+    ]
+    for line in _substantive_paragraphs("\n".join(prose), title=source.get("title")):
+        if (line.startswith("#") or _OPENING_METADATA_RE.match(line.lstrip("*_"))
+                or line.lower().rstrip(" .!…。！") in _LOGINWALL):
             continue
-        # 已知标题与署名可以独立成行，后续能对齐已知正文时不计作新增段落。
-        if heading and (preview_follows or len(visible[marker.start():].strip()) < 60):
-            return True
-        # 元数据与首段合并时，从已知正文开头重新对齐。
-        start = len(heading) + 1
-        for opening in openings:
-            index = normalized.find(opening, start, start + 160 + len(opening))
-            if index >= 0 and any(normalized[index:] in known for known in known_previews):
-                return True
-    return False
+        # 保留链接锚文本，忽略链接地址、排版和标点差异。
+        visible = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", line)
+        visible = re.sub(r"https?://[^\s<>()]+", "", visible)
+        normalized = unicodedata.normalize("NFKC", visible).casefold()
+        yield "".join(char for char in normalized if char.isalnum())
 
 
 def _exa_adds_source_prose(direct, fallback):
-    preview = _normalized_source_body(direct.get("body"))
-    if not preview:
+    preview = list(_normalized_prose_lines(direct))
+    last_paragraph = next((line for line in reversed(preview) if len(line) >= 60), "")
+    if not last_paragraph:
+        # 直连只有访问提示或短页面，没有可用的正文预览用于对齐。
         return True
-    recovered_text = _normalized_source_body(fallback.get("body"))
-    # 两路标题都可用于识别标题与首段合并后的预览；标题本身不算正文。
-    title_headings = _source_title_headings(direct.get("title"))
-    title_headings.update(direct.get("article_headings", ()))
-    titles = {_normalize_source_line(title)[1] for title in title_headings} - {""}
-    prefix = max((title for title in titles if preview.startswith(title)), key=len, default="")
-    preview_body = preview[len(prefix):]
-    exa_titles = {_normalize_source_line(title)[1] for title in _source_title_headings(fallback.get("title"))}
-    titles.update(exa_titles - {""})
-    known_previews = {preview, preview_body, *(title + preview_body for title in titles)}
-    openings = {preview_body[:60]} if len(preview_body) >= 60 else set()
-    for visible, normalized in map(_normalize_source_line, _substantive_paragraphs(
-            direct.get("body"), title=direct.get("title"))):
-        if len(normalized) >= 60 and not _OPENING_METADATA_RE.match(visible.lstrip("*_")):
-            openings.add(normalized[:60])
-            break
-    # 独立标题、署名和模板不算新增正文；与首段合并后仍可匹配已知预览。
-    candidate_lines = _substantive_paragraphs(fallback.get("body"), title=fallback.get("title"))
-    candidates = [
-        (visible, normalized)
-        for visible, normalized in map(_normalize_source_line, candidate_lines)
-        if not visible.startswith("#") and not _OPENING_METADATA_RE.match(visible.lstrip("*_"))
-    ]
-    remaining = "".join(normalized for _, normalized in candidates[1:])
-    preview_after_first_line = any(remaining.startswith(opening) for opening in openings)
-    return (
-        all(recovered_text not in known for known in known_previews)
-        and any(
-            len(visible) >= 60 and not _matches_known_preview_line(
-                visible, normalized, known_previews, titles, openings,
-                preview_follows=index == 0 and preview_after_first_line,
-            )
-            for index, (visible, normalized) in enumerate(candidates)
-        )
-    )
+
+    recovered = list(_normalized_prose_lines(fallback))
+    match = "".join(recovered).rfind(last_paragraph)
+    if match < 0:
+        return False
+    # 只验证已知末段之后的实质新文字，页眉、标题及其排版不会产生续文证据。
+    cutoff = match + len(last_paragraph)
+    preview_text = "".join(preview)
+    offset = 0
+    for line in recovered:
+        continuation = line[max(0, cutoff - offset):]
+        if len(continuation) >= 60 and continuation not in preview_text:
+            return True
+        offset += len(line)
+    return False
 
 
 def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
@@ -2819,7 +2770,7 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
                 return fallback
             if _exa_adds_source_prose(direct, fallback):
                 return fallback
-            fallback = {"ok": False, "reason": "Exa 仅返回直连已确认受限的预览，未取得新增正文"}
+            fallback = {"ok": False, "reason": "Exa 未能确认取得直连受限预览之后的实质正文"}
         return {"ok": False, "method": "none",
                 "reason": f"直连未取得有效正文（{direct.get('reason')}）；Exa 回退未取得有效正文（{fallback.get('reason')}）。拒绝仅凭简报摘要编造全文。"}
     return {"ok": False, "method": "none",

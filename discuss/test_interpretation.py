@@ -376,7 +376,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         for text in (exa_preview, "## 继续阅读原文摘要\n\n" + exa_preview,
                      f"{exa_preview}\n\n{footer}", f"{exa_preview}\n\n文章目录 {long_url}"):
             self._assert_preview_rejected(html, exa_rows=[{"text": text}],
-                                          fallback_reason="Exa 仅返回直连已确认受限的预览")
+                                          fallback_reason="Exa 未能确认取得直连受限预览之后的实质正文")
 
         title = "模型推理技术评估"
         # 标题既可能保留在正文，也可能位于会被抽取器跳过的文章页眉。
@@ -392,13 +392,13 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             with self.subTest(page_title=page_title, heading_tag=heading_tag):
                 titled_html = f"<title>{page_title}</title>" + html.replace("<article>", f"<article>{heading_tag}")
                 self._assert_preview_rejected(titled_html, exa_rows=[{"title": title, "text": titled_preview}],
-                                              fallback_reason="Exa 仅返回直连已确认受限的预览")
+                                              fallback_reason="Exa 未能确认取得直连受限预览之后的实质正文")
 
         sibling_heading = f"<title>技术研究网</title><header><h1>{title}</h1></header>" + html
         for exa_title in (title, ""):
             with self.subTest(layout="sibling heading", exa_title=exa_title):
                 self._assert_preview_rejected(sibling_heading, exa_rows=[{"title": exa_title, "text": titled_preview}],
-                                              fallback_reason="Exa 仅返回直连已确认受限的预览")
+                                              fallback_reason="Exa 未能确认取得直连受限预览之后的实质正文")
 
         html = (f'<title>技术研究网</title><header><div role="heading" aria-level="1">{title}</div>'
                 '<p>作者：编辑部</p><p>发布日期：2026年12月6日</p></header>' + html)
@@ -407,7 +407,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             with self.subTest(metadata=metadata):
                 condensed_preview = " ".join(part for part in (title, metadata, exa_preview) if part)
                 self._assert_preview_rejected(html, exa_rows=[{"title": title, "text": condensed_preview}],
-                                              fallback_reason="Exa 仅返回直连已确认受限的预览")
+                                              fallback_reason="Exa 未能确认取得直连受限预览之后的实质正文")
 
         long_title = "模型推理技术评估与测量结果分析" * 20
         bylines = ("作者：编辑部", "By Sarah Mitchell and Daniel Chen | Published December 6, 2026")
@@ -415,28 +415,41 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             ("", bylines[0], ""),
             ("", bylines[1], ""),
             ("", bylines[1], "## 继续阅读原文摘要\n\n"),
+            ("", bylines[1], "继续阅读原文摘要\n---\n\n"),
+            ("", bylines[1], "继续阅读原文摘要\n===\n\n"),
             ("## 技术研究网\n\n", bylines[1], ""),
             ("## 技术研究网\n\n", bylines[1], "## 继续阅读原文摘要\n\n日期：2026年12月6日\n\n"),
         ):
             with self.subTest(leading_lines=leading_lines, byline=byline, trailing_lines=trailing_lines):
                 long_title_preview = f"{leading_lines}{long_title} {byline}\n\n{trailing_lines}{exa_preview}"
                 self._assert_preview_rejected(html, exa_rows=[{"title": long_title, "text": long_title_preview}],
-                                              fallback_reason="Exa 仅返回直连已确认受限的预览")
+                                              fallback_reason="Exa 未能确认取得直连受限预览之后的实质正文")
 
         payload = html.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
-        connection, received = self.start_server(response)
-        complete_text = f"{long_title_preview}\n\n{paragraphs[-1]}"
-        with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
-             mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
-             mock.patch.object(worker, "exa_request", return_value=[{"title": long_title, "text": complete_text}]) as exa:
-            result = worker.fetch_interpretation_source("https://example.com/article", exa_key="fixture")
-        self.assertTrue(received.is_set())
-        exa.assert_called_once()
-        self.assertTrue(result["ok"], result["reason"])
-        self.assertEqual(result["method"], "exa")
-        self.assertIn(paragraphs[-1], result["body"])
+        # 已知预览之前的任意长说明，或无法与原文预览对齐的文本，都不能证明正文已恢复。
+        for text in (
+            f"{paragraphs[-1]}\n\n{long_title_preview}",
+            "\n\n".join(paragraphs[5:]),
+            f"{long_title_preview}\n\n{long_title}\n---",
+        ):
+            self._assert_preview_rejected(html, exa_rows=[{"text": text}],
+                                          fallback_reason="Exa 未能确认取得直连受限预览之后的实质正文")
+
+        for separator in ("\n\n", " "):
+            with self.subTest(continuation_separator=separator):
+                connection, received = self.start_server(response)
+                complete_text = f"{long_title_preview}{separator}{paragraphs[-1]}"
+                with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
+                     mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
+                     mock.patch.object(worker, "exa_request", return_value=[{"title": long_title, "text": complete_text}]) as exa:
+                    result = worker.fetch_interpretation_source("https://example.com/article", exa_key="fixture")
+                self.assertTrue(received.is_set())
+                exa.assert_called_once()
+                self.assertTrue(result["ok"], result["reason"])
+                self.assertEqual(result["method"], "exa")
+                self.assertIn(paragraphs[-1], result["body"])
 
     def _assert_preview_rejected(self, page, *, exa_rows=(), fallback_reason=""):
         html = page.encode()
