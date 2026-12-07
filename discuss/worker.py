@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.20"
+VERSION = "1.14.21"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -306,7 +306,7 @@ def claude_route_runtime(route, model):
         # DeepSeek 官方 Claude Code 接入：1M 标记与 786432 自动压缩窗口。
         # 输出预算与上下文是两回事；128000 是 CLI 对未知模型支持的上限。
         # https://api-docs.deepseek.com/zh-cn/quick_start/agent_integrations/claude_code/
-        return model.removesuffix("[1m]") + "[1m]", {
+        return (model if model.endswith("[1m]") else model + "[1m]"), {
             "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "786432",
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000",
         }
@@ -2172,6 +2172,8 @@ class _ArticleParser(html.parser.HTMLParser):
         self.text_parts = []
         self.article_parts = []
         self.title = ""
+        self.article_headings = []
+        self._article_heading = None
         self.adjacent_text = ""
         self.access_ui_parts = []
         self.aside_groups = []
@@ -2236,6 +2238,11 @@ class _ArticleParser(html.parser.HTMLParser):
         self._in_access_ui += int(access_ui)
         if frame is not None:
             self._article_frames.append(frame)
+        # 文章页眉整体仍从正文移除，只保留其可见标题作预览对齐。
+        if (tag == "h1" and self._article_frames and not self._invisible
+                and all(not item[1] or item[0] == "header" for item in self.stack)):
+            self._article_heading = []
+            self.article_headings.append(self._article_heading)
         if aside and self._in_aside == 1 and self._visible_chars >= 400 and not (self._in_chrome or self._invisible):
             owner = self._article_frames[-1] if self._article_frames else None
             for item in reversed(self._article_frames):
@@ -2263,6 +2270,8 @@ class _ArticleParser(html.parser.HTMLParser):
             return
         while len(self.stack) - 1 >= idx:
             node, skipped, frame, invisible, chrome, aside, access_ui = self.stack.pop()
+            if node == "h1":
+                self._article_heading = None
             if frame is not None:
                 self._article_frames.pop()
                 frame["end"] = self._visible_chars
@@ -2294,6 +2303,8 @@ class _ArticleParser(html.parser.HTMLParser):
             self._append_access_text(" ")
             return
         self._append_access_text(data)
+        if self._article_heading is not None and not self._invisible:
+            self._article_heading.append(data)
         if not self.skip:
             self.text_parts.append(data)
             chars = len(re.sub(r"\s+", "", data))
@@ -2341,7 +2352,9 @@ def extract_article_content(html_text):
         if aside_wall:
             access_text += "\n" + aside_wall
             break
-    return {"body": body, "visible_text": visible, "access_text": access_text, "title": parser.title.strip()[:300]}
+    headings = [" ".join(_clean_text_lines("".join(parts)))[:300] for parts in parser.article_headings]
+    return {"body": body, "visible_text": visible, "access_text": access_text, "title": parser.title.strip()[:300],
+            "article_headings": headings}
 
 
 def _interp_paragraphs(text):
@@ -2745,10 +2758,12 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
             preview = _normalized_source_body(direct.get("body"))
             recovered_text = _normalized_source_body(fallback.get("body"))
             # 页眉可能被正文抽取器跳过，保留直连标题及去掉站点后缀的版本用于对齐。
-            titles = {_normalize_source_line(title)[1] for title in _source_title_headings(direct.get("title"))}
+            title_headings = _source_title_headings(direct.get("title"))
+            title_headings.update(direct.get("article_headings", ()))
+            titles = {_normalize_source_line(title)[1] for title in title_headings}
             longest_first = sorted(titles - {""}, key=len, reverse=True)
             prefix = next((title for title in longest_first if preview.startswith(title)), "")
-            preview_body = preview.removeprefix(prefix)
+            preview_body = preview[len(prefix):]
             known_previews = {preview_body, *(title + preview_body for title in longest_first)}
             # 独立标题、署名和模板不算新增正文；已知标题与首段合并后仍可匹配预览。
             candidate_lines = _substantive_paragraphs(fallback.get("body"), title=fallback.get("title"))

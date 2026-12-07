@@ -301,7 +301,7 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             article + "<dialog open><form><p>Subscribe to <strong>continue</strong> reading</p></form></dialog>",
             article + '<div role="dialog"><button>Subscribe to continue reading</button></div>'
             "<article><p>推荐阅读</p></article>",
-            article.removesuffix("</article>") + "<dialog open>Subscribe to continue reading</dialog></article>",
+            article[:-len("</article>")] + "<dialog open>Subscribe to continue reading</dialog></article>",
             "<dialog open>Subscribe to continue reading</dialog>" + article,
             article + "<form><p>Subscribe to continue reading</p></form>",
             article + "<button>Subscribe to continue reading</button>",
@@ -385,13 +385,16 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             (title, f"<h1>{title}</h1>"),
             (title, f"<header><h1>{title}</h1></header>"),
             (f"{title} | 技术研究网", f"<header><h1>{title}</h1></header>"),
+            (f"技术研究网 | {title}", f"<header><h1>{title}</h1></header>"),
+            ("技术研究网", "<header><h1>模型推理<strong>技术评估</strong></h1></header>"),
+            ("", f"<header><h1>{title}</h1></header>"),
         ):
             with self.subTest(page_title=page_title, heading_tag=heading_tag):
                 titled_html = f"<title>{page_title}</title>" + html.replace("<article>", f"<article>{heading_tag}")
                 self._assert_preview_rejected(titled_html, exa_rows=[{"title": title, "text": titled_preview}],
                                               fallback_reason="Exa 仅返回直连已确认受限的预览")
 
-        html = f"<title>{title} | 技术研究网</title>" + html.replace(
+        html = "<title>技术研究网</title>" + html.replace(
             "<article>", f"<article><header><h1>{title}</h1></header>")
 
         payload = html.encode()
