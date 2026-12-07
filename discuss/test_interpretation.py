@@ -371,7 +371,10 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         # Exa 将短节标题与第一段合并到同一行，保留 Markdown 链接，但省略付费提示。
         exa_preview = f"[{heading}](https://example.com/method) " + "\n\n".join(
             line.replace("，", ", ") for line in preview)
-        for text in (exa_preview, "## 继续阅读原文摘要\n\n" + exa_preview):
+        long_url = "https://example.com/" + "a" * 100
+        footer = f"[文章目录]({long_url})"
+        for text in (exa_preview, "## 继续阅读原文摘要\n\n" + exa_preview,
+                     f"{exa_preview}\n\n{footer}", f"{exa_preview}\n\n文章目录 {long_url}"):
             self._assert_preview_rejected(html, exa_rows=[{"text": text}],
                                           fallback_reason="Exa 仅返回直连已确认受限的预览")
 

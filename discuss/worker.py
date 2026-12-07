@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.17"
+VERSION = "1.14.18"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2716,7 +2716,7 @@ def _normalized_source_lines(result):
         visible = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", line)
         visible = re.sub(r"https?://[^\s<>()]+", "", visible)
         normalized = unicodedata.normalize("NFKC", visible).casefold()
-        normalized_lines.append((line, "".join(char for char in normalized if char.isalnum())))
+        normalized_lines.append((visible.strip(), "".join(char for char in normalized if char.isalnum())))
     return normalized_lines
 
 
@@ -2743,8 +2743,8 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
             recovered_text = "".join(normalized for _, normalized in recovered)
             # 先比较整段可见文字，再判断差异是否来自实质段落。换行和短小节标题不会产生新增正文。
             if not preview or (recovered_text not in preview and any(
-                len(line) >= 60 and not line.startswith("#") and not _OPENING_METADATA_RE.match(line.lstrip("*_"))
-                and normalized not in preview for line, normalized in recovered
+                len(visible) >= 60 and not visible.startswith("#") and not _OPENING_METADATA_RE.match(visible.lstrip("*_"))
+                and normalized not in preview for visible, normalized in recovered
             )):
                 return fallback
             fallback = {"ok": False, "reason": "Exa 仅返回直连已确认受限的预览，未取得新增正文"}
