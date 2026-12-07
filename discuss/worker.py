@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.28"
+VERSION = "1.14.29"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2717,8 +2717,10 @@ def _normalized_prose_lines(source):
         if index not in underline_lines and index + 1 not in underline_lines
     ]
     for line in _substantive_paragraphs("\n".join(prose), title=source.get("title")):
+        lower = line.lower()
+        # 明确访问提示可带续句，正文中引用同一短语时须保留整段用于对齐。
         if (line.startswith("#") or _OPENING_METADATA_RE.match(line.lstrip("*_"))
-                or any(phrase in line.lower() for phrase in _LOGINWALL)):
+                or lower.startswith(_ARTICLE_ACCESS_PROMPTS) or lower.rstrip(" .!…。！") in _LOGINWALL):
             continue
         # 保留链接锚文本，忽略链接地址、排版和标点差异。
         visible = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", line)

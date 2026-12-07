@@ -485,6 +485,33 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                     self.assertEqual(result["method"], "exa")
                     self.assertIn(paragraphs[-1], result["body"])
 
+    def test_reflowed_quotation_does_not_move_the_preview_boundary(self):
+        paragraphs = long_article_preview()
+        quotation = 'The banner says “for subscribers only” when an account lacks the required permission.'
+        discussion = "The access-control comparison measures separate authentication and authorization stages. " * 7
+        last_paragraph = f"{quotation} {discussion}"
+        article = "<article>" + "".join(f"<p>{line}</p>" for line in [*paragraphs[:4], last_paragraph])
+        html = article + "<p>Subscribe to continue reading.</p></article>"
+        reflowed_preview = "\n\n".join([*paragraphs[:4], quotation, discussion])
+        self._assert_preview_rejected(
+            html, exa_rows=[{"text": reflowed_preview}],
+            fallback_reason="Exa 未能确认取得直连受限预览之后的实质正文",
+        )
+
+        payload = html.encode()
+        response = (f"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+                    f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
+        connection, received = self.start_server(response)
+        with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
+             mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
+             mock.patch.object(worker, "exa_request",
+                               return_value=[{"text": f"{reflowed_preview}\n\n{paragraphs[-1]}"}]) as exa:
+            result = worker.fetch_interpretation_source("https://example.com/article", exa_key="fixture")
+        self.assertTrue(received.is_set())
+        exa.assert_called_once()
+        self.assertTrue(result["ok"], result["reason"])
+        self.assertIn(paragraphs[-1], result["body"])
+
     def _assert_preview_rejected(self, page, *, exa_rows=(), fallback_reason="", content_type="text/html"):
         payload = page.encode()
         response = (f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n"
