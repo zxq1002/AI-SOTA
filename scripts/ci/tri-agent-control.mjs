@@ -212,16 +212,18 @@ async function countPullRevisions(api, pr, marker, commitCache) {
   return countRevisions([...messages.values()]);
 }
 
+export const PREVIOUS_COMMIT_LOOKUP_LIMIT = 50;
+
 async function collectPreviousCommits(api, pr, marker, commitCache) {
   const headSha = pr.head.sha;
   const baseSha = pr.base?.sha;
   const revisionBaseSha = marker?.revision_base_sha;
   if (!headSha || headSha === baseSha || headSha === revisionBaseSha) return [];
   const cwd = WORKSPACE();
-  const limit = 10;
+  const limit = PREVIOUS_COMMIT_LOOKUP_LIMIT;
   ensureCommitsLocal(pr, [headSha], cwd);
   if (hasLocalCommit(headSha, cwd)) {
-    const localRaw = runGit(['rev-list', '--first-parent', '-n', '20', `${headSha}^`], { cwd, allowFailure: true });
+    const localRaw = runGit(['rev-list', '--first-parent', '-n', String(limit * 2), `${headSha}^`], { cwd, allowFailure: true });
     if (localRaw) {
       const out = [];
       for (const sha of localRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
@@ -1892,6 +1894,10 @@ export function archive(args, options = {}) {
     if (phase === 'design' && !paused && approvedCount >= 1) {
       footerLines.push(
         `- **收敛止损提示**：当前方案提交已收齐双审有效回执且至少一方给出 \`APPROVE\`；若核实剩余阻塞属实现细节或范围分歧且当前方案方向已收敛，维护者可回复 \`/tri-agent converge ${sha.slice(0, 7)} <理由>\` 放行，并在后续 Code 阶段自动带入未关闭阻塞项逐项核验。`,
+      );
+    } else if (phase === 'code' && !paused && approvedCount >= 1) {
+      footerLines.push(
+        `- **收敛止损提示**：当前代码提交已收齐双审有效回执且至少一方给出 \`APPROVE\`；若确认当前 SHA 的 \`ci\` 为绿灯且剩余阻塞属非安全启发式变体或局部争议，维护者可回复 \`/tri-agent converge ${sha.slice(0, 7)} <理由>\` 放行门禁（不触发自动合并，仍由维护者人工合并）。`,
       );
     }
   }

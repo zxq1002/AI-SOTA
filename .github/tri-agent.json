@@ -65,6 +65,12 @@
       "enabled": true,
       "allowed_approvers": ["zxq1002"],
       "require_at_least_one_approve": true
+    },
+    "code_maintainer_override": {
+      "enabled": true,
+      "allowed_approvers": ["zxq1002"],
+      "require_at_least_one_approve": true,
+      "require_ci_success": true
     }
   }
 }
