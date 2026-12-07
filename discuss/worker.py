@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.25"
+VERSION = "1.14.26"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2780,15 +2780,17 @@ def _exa_adds_source_prose(direct, fallback):
             break
     # 独立标题、署名和模板不算新增正文；与首段合并后仍可匹配已知预览。
     candidate_lines = _substantive_paragraphs(fallback.get("body"), title=fallback.get("title"))
-    candidates = list(map(_normalize_source_line, candidate_lines))
+    candidates = [
+        (visible, normalized)
+        for visible, normalized in map(_normalize_source_line, candidate_lines)
+        if not visible.startswith("#") and not _OPENING_METADATA_RE.match(visible.lstrip("*_"))
+    ]
     remaining = "".join(normalized for _, normalized in candidates[1:])
     preview_after_first_line = any(remaining.startswith(opening) for opening in openings)
     return (
         all(recovered_text not in known for known in known_previews)
         and any(
-            len(visible) >= 60 and not visible.startswith("#")
-            and not _OPENING_METADATA_RE.match(visible.lstrip("*_"))
-            and not _matches_known_preview_line(
+            len(visible) >= 60 and not _matches_known_preview_line(
                 visible, normalized, known_previews, titles, openings,
                 preview_follows=index == 0 and preview_after_first_line,
             )

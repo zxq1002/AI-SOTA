@@ -410,9 +410,16 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                                               fallback_reason="Exa 仅返回直连已确认受限的预览")
 
         long_title = "模型推理技术评估与测量结果分析" * 20
-        for byline in ("作者：编辑部", "By Sarah Mitchell and Daniel Chen | Published December 6, 2026"):
-            with self.subTest(byline=byline):
-                long_title_preview = f"{long_title} {byline}\n\n{exa_preview}"
+        bylines = ("作者：编辑部", "By Sarah Mitchell and Daniel Chen | Published December 6, 2026")
+        for leading_lines, byline, trailing_lines in (
+            ("", bylines[0], ""),
+            ("", bylines[1], ""),
+            ("", bylines[1], "## 继续阅读原文摘要\n\n"),
+            ("## 技术研究网\n\n", bylines[1], ""),
+            ("## 技术研究网\n\n", bylines[1], "## 继续阅读原文摘要\n\n日期：2026年12月6日\n\n"),
+        ):
+            with self.subTest(leading_lines=leading_lines, byline=byline, trailing_lines=trailing_lines):
+                long_title_preview = f"{leading_lines}{long_title} {byline}\n\n{trailing_lines}{exa_preview}"
                 self._assert_preview_rejected(html, exa_rows=[{"title": long_title, "text": long_title_preview}],
                                               fallback_reason="Exa 仅返回直连已确认受限的预览")
 
