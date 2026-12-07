@@ -33,7 +33,7 @@
     "markdown-it-footnote": "^4.0.0",
     "nodemailer": "^10.0.13",
     "qrcode-generator": "^2.0.4",
-    "sanitize-html": "^2.17.7"
+    "sanitize-html": "^2.18.1"
   },
   "devDependencies": {
     "mermaid": "^12.0.0"
