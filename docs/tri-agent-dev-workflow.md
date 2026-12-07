@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.57.0 · 更新日期 2026-12-06 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-06；上行为项目版本日期。
+> 版本 v1.57.1 · 更新日期 2026-12-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-07；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -129,7 +129,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number="$
 
 ### 1.3 提示词与执行耗时
 
-四份提示词内联合并前校验和安全规则摘要。方案在「方案设计」开头列出改动路径、关键函数或路由、对应测试文件，正文聚焦职责与契约并新增「留待代码阶段验证的实现决策（Deferred to Code）」章节，避免堆砌逐行分支与大段伪代码；自动修订从第 1 次开始，优先处理阻塞项关联的文件和章节。双审提示词直接展示 `REVIEW_TYPE`（首审 / 复审）、`REVISIONS_USED`/`MAX_AUTO_REVISIONS`、`SELF_PREVIOUS_SHA`（本席位上次有效回执 SHA 或 `无（首审）`）与 `SELF_PREVIOUS_VERDICT`（本席位上次裁决或 `无（首审）`）；`full_review=false` 且存在 `SELF_PREVIOUS_SHA` 时同步注入最小增量摘要 `INCREMENTAL_DIFF_SUMMARY`（`git log --oneline` 与 `git diff --stat`，异常静默降级为`（无）`不阻断复审），`full_review=true` 保持冷启动。Code 阶段双审另注入精确 `head_sha` 的外部 `CI_STATUS` 摘要（含 `ci.yml` 运行链接）。标准 Code 通道的首次开发、断点续做与独立 `review_pr` 共用 `DESIGN_HANDOFF_NOTES` 与 `.tri-agent/design-handoff/converge-blocking.json` 接收设计阶段交接上下文。规则变更时同步 `scripts/ci/tri-agent-control.mjs` 的 `PROJECT_RULES`，CI 仍执行完整的合并前自检。
+四份提示词内联合并前校验和安全规则摘要。方案在「方案设计」开头列出改动路径、关键函数或路由、对应测试文件，正文聚焦职责与契约并新增「留待代码阶段验证的实现决策（Deferred to Code）」章节，避免堆砌逐行分支与大段伪代码；自动修订从第 1 次开始，优先处理阻塞项关联的文件和章节。双审提示词直接展示 `REVIEW_TYPE`（首审 / 复审）、`REVISIONS_USED`/`MAX_AUTO_REVISIONS`、`SELF_PREVIOUS_SHA`（本席位上次有效回执 SHA 或 `无（首审）`，沿第一父链最多回溯 50 个祖先提交）与 `SELF_PREVIOUS_VERDICT`（本席位上次裁决或 `无（首审）`）；`full_review=false` 且存在 `SELF_PREVIOUS_SHA` 时同步注入最小增量摘要 `INCREMENTAL_DIFF_SUMMARY`（`git log --oneline` 与 `git diff --stat`，异常静默降级为`（无）`不阻断复审），`full_review=true` 保持冷启动。Code 阶段双审另注入精确 `head_sha` 的外部 `CI_STATUS` 摘要（含 `ci.yml` 运行链接）。标准 Code 通道的首次开发、断点续做与独立 `review_pr` 共用 `DESIGN_HANDOFF_NOTES` 与 `.tri-agent/design-handoff/converge-blocking.json` 接收设计阶段交接上下文。规则变更时同步 `scripts/ci/tri-agent-control.mjs` 的 `PROJECT_RULES`，CI 仍执行完整的合并前自检。
 
 Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印工具名、耗时秒数和退出码。两家 Reviewer 各有一条计时，便于区分模型耗时与工作排队。流程仍按现有次序运行。
 
