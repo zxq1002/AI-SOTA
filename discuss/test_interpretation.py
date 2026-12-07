@@ -400,15 +400,20 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                 self._assert_preview_rejected(sibling_heading, exa_rows=[{"title": exa_title, "text": titled_preview}],
                                               fallback_reason="Exa 仅返回直连已确认受限的预览")
 
-        html = f'<title>技术研究网</title><header><div role="heading" aria-level="1">{title}</div></header>' + html
-        self._assert_preview_rejected(html, exa_rows=[{"title": title, "text": titled_preview}],
-                                      fallback_reason="Exa 仅返回直连已确认受限的预览")
+        html = (f'<title>技术研究网</title><header><div role="heading" aria-level="1">{title}</div>'
+                '<p>作者：编辑部</p><p>发布日期：2026年12月6日</p></header>' + html)
+        for metadata in ("", "作者：编辑部", "作者：编辑部 发布日期：2026年12月6日",
+                         "By Editorial Team, December 6, 2026"):
+            with self.subTest(metadata=metadata):
+                condensed_preview = " ".join(part for part in (title, metadata, exa_preview) if part)
+                self._assert_preview_rejected(html, exa_rows=[{"title": title, "text": condensed_preview}],
+                                              fallback_reason="Exa 仅返回直连已确认受限的预览")
 
         payload = html.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
         connection, received = self.start_server(response)
-        complete_text = f"{titled_preview}\n\n{paragraphs[-1]}"
+        complete_text = f"{title} 作者：编辑部 {exa_preview}\n\n{paragraphs[-1]}"
         with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
              mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
              mock.patch.object(worker, "exa_request", return_value=[{"title": title, "text": complete_text}]) as exa:

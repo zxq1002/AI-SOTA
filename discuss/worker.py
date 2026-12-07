@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.22"
+VERSION = "1.14.23"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2391,6 +2391,7 @@ _OPENING_METADATA_RE = re.compile(
     r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:\b|日)|"
     rf"{_ENGLISH_MONTH}\s+\d{{1,2}},?\s+\d{{4}}\b|"
     rf"\d{{1,2}}\s+{_ENGLISH_MONTH}\s+\d{{4}}\b)", re.I)
+_INLINE_METADATA_RE = re.compile(_OPENING_METADATA_RE.pattern[1:], _OPENING_METADATA_RE.flags)
 
 
 def _source_title_headings(title):
@@ -2737,6 +2738,22 @@ def _normalized_source_body(body):
     return "".join(_normalize_source_line(line)[1] for line in _clean_text_lines(body))
 
 
+def _matches_known_preview_line(visible, normalized, known_previews, titles, openings):
+    if any(normalized in known for known in known_previews):
+        return True
+    # 只有标题之后、已知预览起点之前的短署名或日期可作对齐处理。
+    for marker in _INLINE_METADATA_RE.finditer(visible[:300]):
+        heading = _normalize_source_line(visible[:marker.start()])[1]
+        if heading and heading not in titles:
+            continue
+        start = len(heading) + 1
+        for opening in openings:
+            index = normalized.find(opening, start, start + 160 + len(opening))
+            if index >= 0 and any(normalized[index:] in known for known in known_previews):
+                return True
+    return False
+
+
 def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
     """按“受控直连公开 HTTPS → 失败回退 Exa”获取原文；两者均无效时返回 ok=False 与原因。"""
     try:
@@ -2764,15 +2781,22 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
             prefix = max((title for title in titles if preview.startswith(title)), key=len, default="")
             preview_body = preview[len(prefix):]
             exa_titles = {_normalize_source_line(title)[1] for title in _source_title_headings(fallback.get("title"))}
-            known_previews = {preview, preview_body, *(title + preview_body for title in titles | exa_titles)}
-            # 独立标题、署名和模板不算新增正文；已知标题与首段合并后仍可匹配预览。
+            titles.update(exa_titles)
+            known_previews = {preview, preview_body, *(title + preview_body for title in titles)}
+            openings = {preview_body[:60]} if len(preview_body) >= 60 else set()
+            for visible, normalized in map(_normalize_source_line, _substantive_paragraphs(
+                    direct.get("body"), title=direct.get("title"))):
+                if len(normalized) >= 60 and not _OPENING_METADATA_RE.match(visible.lstrip("*_")):
+                    openings.add(normalized[:60])
+                    break
+            # 独立标题、署名和模板不算新增正文；与首段合并后仍可匹配已知预览。
             candidate_lines = _substantive_paragraphs(fallback.get("body"), title=fallback.get("title"))
             if not preview or (
                 all(recovered_text not in known for known in known_previews)
                 and any(
                     len(visible) >= 60 and not visible.startswith("#")
                     and not _OPENING_METADATA_RE.match(visible.lstrip("*_"))
-                    and all(normalized not in known for known in known_previews)
+                    and not _matches_known_preview_line(visible, normalized, known_previews, titles, openings)
                     for visible, normalized in map(_normalize_source_line, candidate_lines)
                 )
             ):
