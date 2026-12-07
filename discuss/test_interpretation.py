@@ -456,9 +456,11 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         preview = "\n\n".join(paragraphs[:5])
         prompt = ("Subscribe to continue reading this exclusive analysis and unlock full access "
                   "to all member-only technical reports.")
+        sign_in = "Sign in to continue with your account and view all subscriber articles in the publication archive."
         article = "<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:5])
         for direct, content_type in (
             (f"{article}<hr><p>{prompt}</p></article>", "text/html"),
+            (f"{article}<hr><p>{sign_in}</p><p>{prompt}</p></article>", "text/html"),
             (f"{preview}\r\n\r\n---\r\n\r\n{prompt}", "text/markdown"),
             (f"{preview}\n\n---\n\nSubscribe to continue reading", "text/markdown"),
         ):
@@ -498,8 +500,12 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             article = "<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:4])
             article += f"<p>{html_quote} {discussion}</p>"
             reflowed_preview = "\n\n".join([*paragraphs[:4], text_quote, discussion])
-            for html in (article + "<p>Subscribe to continue reading.</p></article>",
-                         article + "</article><dialog open>Subscribe to continue reading</dialog>"):
+            for html in (
+                article + "<p>Subscribe to continue reading.</p></article>",
+                article + ("<p>Sign in to continue to the technical report using your registered account.</p>"
+                           "<p>Subscribe to continue reading and gain access to the complete technical report.</p></article>"),
+                article + "</article><dialog open>Subscribe to continue reading</dialog>",
+            ):
                 with self.subTest(quotation=text_quote, in_article=html.endswith("</article>")):
                     self._assert_preview_rejected(
                         html, exa_rows=[{"text": reflowed_preview}],

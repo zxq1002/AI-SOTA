@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.30"
+VERSION = "1.14.31"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2730,18 +2730,20 @@ def _exa_adds_source_prose(direct, fallback):
     preview = list(_normalized_prose_lines(direct))
     recovered = [normalized for _, normalized in _normalized_prose_lines(fallback)]
     recovered_text = "".join(recovered)
-    preview_paragraphs = [(line, normalized) for line, normalized in preview if len(normalized) >= 60]
-    if preview_paragraphs:
-        line, normalized = preview_paragraphs[-1]
-        # 只排除直连尾部且 Exa 未返回的独立访问提示。两路共有的引文须参与对齐。
+    last_paragraph = ""
+    for line, normalized in reversed(preview):
+        if len(normalized) < 60:
+            continue
+        # 连续跳过仅在直连尾部出现的独立访问提示，遇到共用引文即停止。
         if (len(line) <= 400 and line.lower().lstrip("*_").startswith(_ARTICLE_ACCESS_PROMPTS)
                 and normalized not in recovered_text):
-            preview_paragraphs.pop()
-    if not preview_paragraphs:
+            continue
+        last_paragraph = normalized
+        break
+    if not last_paragraph:
         # 直连只有访问提示或短页面，没有可用的正文预览用于对齐。
         return True
 
-    last_paragraph = preview_paragraphs[-1][1]
     match = recovered_text.rfind(last_paragraph)
     if match < 0:
         return False
