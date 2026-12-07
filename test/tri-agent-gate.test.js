@@ -10,6 +10,7 @@ import { evaluateGate, loadGateConfig } from '../scripts/ci/check-tri-agent-gate
 import { checkDesignDoc, checkFiles, collectDesignDocWarnings, countCodeBlockLines } from '../scripts/ci/check-design-docs.mjs';
 import {
   DesignHandoffError,
+  PREVIOUS_COMMIT_LOOKUP_LIMIT,
   archive,
   checkLitePaths,
   formatDesignHandoffNotes,
@@ -5421,4 +5422,109 @@ test('PR #178 复审回归 3：13 条长阻塞与预算内建议叠加时仍完�
   for (const line of extLines) {
     assert.match(line, /#EXT_\d+#$/, '阻塞明细同样只能按完整条目截断');
   }
+});
+
+test('复审历史回溯窗口：超过 10 个中间提交（本地与远端回退）仍可恢复首轮 self_previous_sha，不退化为首审', async (t) => {
+  assert.ok(PREVIOUS_COMMIT_LOOKUP_LIMIT >= 50);
+  const dir = mkdtempSync(join(tmpdir(), 'tri-deep-history-'));
+  const prevEnv = {
+    GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
+    GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+    GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const planPath = 'docs/plans/issue-88-demo.md';
+  const branch = 'design/issue-88-demo';
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(dir, planPath), 'v0\n');
+
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const commit = (msg) => git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-am', msg);
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  commit('initial commit 0');
+  const sha0 = git('rev-parse', 'HEAD');
+
+  // 连续制造 15 个无回执中间提交，超过旧 limit = 10 窗口
+  let headSha = sha0;
+  for (let i = 1; i <= 15; i += 1) {
+    writeFileSync(join(dir, planPath), `v${i}\n`);
+    commit(`intermediate commit ${i}`);
+    headSha = git('rev-parse', 'HEAD');
+  }
+
+  process.env.GITHUB_WORKSPACE = dir;
+  delete process.env.GITHUB_OUTPUT;
+  process.env.GITHUB_REPOSITORY = 'demo/repo';
+  const ctxPath = join(dir, 'context.json');
+  const outPrompt = join(dir, 'prompt.md');
+
+  // 1) 本地 git 历史回溯
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': ctxPath }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: planPath, revision_base_sha: sha0 }),
+          head: { ref: branch, sha: headSha },
+        });
+      },
+      async getIssue() { return { title: '长历史复审', body: '验证不退化为首审' }; },
+      async findReceipt({ sha, reviewer }) {
+        if (sha === sha0 && reviewer === 'codex') {
+          return { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ location: `${planPath}:1`, detail: '15 次提交前的阻塞' }] } };
+        }
+        return { ok: false };
+      },
+    },
+  });
+  const localCtx = JSON.parse(readFileSync(ctxPath, 'utf8'));
+  assert.equal(localCtx.previous_review?.sources?.codex, sha0);
+  renderPrompt({ template: new URL('../.github/prompts/review-design.md', import.meta.url), context: ctxPath, out: outPrompt, reviewer: 'codex' });
+  assert.match(readFileSync(outPrompt, 'utf8'), new RegExp(`"self_previous_sha": "${sha0}"`));
+
+  // 2) 无本地 git 历史时走远端 listPullCommits 第一父链回退（同样 15 个中间提交）
+  const offlineDir = mkdtempSync(join(tmpdir(), 'tri-deep-history-remote-'));
+  t.after(() => rmSync(offlineDir, { recursive: true, force: true }));
+  mkdirSync(join(offlineDir, '.github'), { recursive: true });
+  mkdirSync(join(offlineDir, 'docs/plans'), { recursive: true });
+  writeFileSync(join(offlineDir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(offlineDir, planPath), 'remote\n');
+  process.env.GITHUB_WORKSPACE = offlineDir;
+
+  const remoteShas = Array.from({ length: 16 }, (_, i) => i.toString(16).padStart(40, '0'));
+  const remoteCommits = remoteShas.map((sha, i) => ({
+    sha,
+    commit: { message: `commit ${i}` },
+    parents: i === 0 ? [] : [{ sha: remoteShas[i - 1] }],
+  }));
+  const remoteCtxPath = join(offlineDir, 'context.json');
+  await prepare({ action: 'review_pr', pr: 112, 'context-out': remoteCtxPath }, {
+    api: {
+      async getPull() {
+        return pr({
+          body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: planPath, revision_base_sha: remoteShas[0] }),
+          head: { ref: branch, sha: remoteShas[15] },
+        });
+      },
+      async getIssue() { return { title: '远端长历史复审', body: '验证远端回退' }; },
+      async listPullCommits() { return remoteCommits; },
+      async findReceipt({ sha, reviewer }) {
+        if (sha === remoteShas[0] && reviewer === 'codex') {
+          return { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ location: `${planPath}:1`, detail: '远端 15 次提交前的阻塞' }] } };
+        }
+        return { ok: false };
+      },
+    },
+  });
+  const remoteCtx = JSON.parse(readFileSync(remoteCtxPath, 'utf8'));
+  assert.equal(remoteCtx.previous_review?.sources?.codex, remoteShas[0]);
 });

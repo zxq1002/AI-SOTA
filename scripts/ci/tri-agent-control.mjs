@@ -212,16 +212,18 @@ async function countPullRevisions(api, pr, marker, commitCache) {
   return countRevisions([...messages.values()]);
 }
 
+export const PREVIOUS_COMMIT_LOOKUP_LIMIT = 50;
+
 async function collectPreviousCommits(api, pr, marker, commitCache) {
   const headSha = pr.head.sha;
   const baseSha = pr.base?.sha;
   const revisionBaseSha = marker?.revision_base_sha;
   if (!headSha || headSha === baseSha || headSha === revisionBaseSha) return [];
   const cwd = WORKSPACE();
-  const limit = 10;
+  const limit = PREVIOUS_COMMIT_LOOKUP_LIMIT;
   ensureCommitsLocal(pr, [headSha], cwd);
   if (hasLocalCommit(headSha, cwd)) {
-    const localRaw = runGit(['rev-list', '--first-parent', '-n', '20', `${headSha}^`], { cwd, allowFailure: true });
+    const localRaw = runGit(['rev-list', '--first-parent', '-n', String(limit * 2), `${headSha}^`], { cwd, allowFailure: true });
     if (localRaw) {
       const out = [];
       for (const sha of localRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
