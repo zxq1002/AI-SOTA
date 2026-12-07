@@ -361,7 +361,33 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                 exa_preview = "\n".join([*paragraphs, f"{message}。"])
                 self._assert_preview_rejected(article + ending, exa_rows=[{"text": exa_preview}])
 
-    def _assert_preview_rejected(self, page, *, exa_rows=()):
+    def test_exa_without_access_notice_must_supply_new_prose(self):
+        paragraphs = long_article_preview()
+        preview = paragraphs[:5]
+        html = ("<article>" + "".join(f"<p>{line}</p>" for line in preview) + "</article>"
+                '<aside><p>仅订阅用户可读</p><button>开通会员</button></aside>')
+        # Exa 的分段、空格和全角标点与直连不同，且未保留付费提示。
+        exa_preview = "\n\n".join(line.replace("，", ", ") for line in preview)
+        for text in (exa_preview, "## 继续阅读原文摘要\n\n" + exa_preview):
+            self._assert_preview_rejected(html, exa_rows=[{"text": text}],
+                                          fallback_reason="Exa 仅返回直连已确认受限的预览")
+
+        payload = html.encode()
+        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                    + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
+        connection, received = self.start_server(response)
+        complete_text = "\n".join(paragraphs)
+        with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
+             mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
+             mock.patch.object(worker, "exa_request", return_value=[{"text": complete_text}]) as exa:
+            result = worker.fetch_interpretation_source("https://example.com/article", exa_key="fixture")
+        self.assertTrue(received.is_set())
+        exa.assert_called_once()
+        self.assertTrue(result["ok"], result["reason"])
+        self.assertEqual(result["method"], "exa")
+        self.assertIn(paragraphs[-1], result["body"])
+
+    def _assert_preview_rejected(self, page, *, exa_rows=(), fallback_reason=""):
         html = page.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(html)).encode() + b"\r\nConnection: close\r\n\r\n" + html)
@@ -390,7 +416,9 @@ class DirectFetchWatchdogTest(unittest.TestCase):
             self.assertEqual(fail.call_args.args[1], "/internal/worker/topics/1/fail")
             reason = fail.call_args.args[2]["message"]
             self.assertIn("付费墙", reason)
-            if exa_rows:
+            if fallback_reason:
+                self.assertIn(fallback_reason, reason)
+            elif exa_rows:
                 self.assertEqual(reason.count("页面显示登录墙或付费墙截断"), 2)
 
     def test_public_article_with_newsletter_footer_is_accepted_directly(self):

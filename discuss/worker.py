@@ -69,6 +69,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -77,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.15"
+VERSION = "1.14.16"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2406,19 +2407,17 @@ def _substantive_paragraphs(text, title=""):
     return out
 
 
-def validate_extracted_source(body_text, *, title="", visible_text="", access_text=""):
-    """双通道统一正文有效性判定：先剔除模板/重复标题/纯链接，再按实质正文计数。返回 (ok, reason)。"""
+def _assess_extracted_source(body_text, *, title="", visible_text="", access_text=""):
+    """返回正文有效性状态与原因，保留已确认的访问限制供抓源回退用。"""
     visible = str(visible_text or body_text or "")
     substantive = _substantive_paragraphs(str(body_text or ""), title=title)
     body = "\n".join(substantive)
     paragraphs = _interp_paragraphs(body)
     chars = len(re.sub(r"\s", "", body))
-    if chars < 400 or len(paragraphs) < 2:
-        return False, "正文过短或缺少实质段落（可能是登录墙或模板壳）"
     visible_lower = visible.lower()
     challenge = next((p for p in _ANTIBOT if p in visible_lower), None)
     if challenge and not (chars >= 1500 and len(paragraphs) >= 5):
-        return False, f"命中反爬挑战（{challenge}）"
+        return "challenge", f"命中反爬挑战（{challenge}）"
     # 实质段落前允许标题、署名与日期；中段引用不参与开头的访问提示判定。
     opening = set()
     for line in substantive:
@@ -2430,8 +2429,16 @@ def validate_extracted_source(body_text, *, title="", visible_text="", access_te
     access_prompt = str(access_text or "").lower()
     wall = next((p for p in _LOGINWALL if p in opening or p in tail or p in access_prompt), None)
     if wall:
-        return False, f"页面显示登录墙或付费墙截断（{wall}）"
-    return True, ""
+        return "restricted", f"页面显示登录墙或付费墙截断（{wall}）"
+    if chars < 400 or len(paragraphs) < 2:
+        return "insufficient", "正文过短或缺少实质段落（可能是登录墙或模板壳）"
+    return "ok", ""
+
+
+def validate_extracted_source(body_text, *, title="", visible_text="", access_text=""):
+    status, reason = _assess_extracted_source(body_text, title=title, visible_text=visible_text,
+                                              access_text=access_text)
+    return status == "ok", reason
 
 
 def _resolve_public_ips(host):
@@ -2672,10 +2679,11 @@ def _direct_fetch(source_url, cancelled=None):
             extracted = {"body": text[:INTERP_TEXT_LIMIT], "visible_text": text[:INTERP_TEXT_LIMIT], "title": ""}
         else:
             extracted = extract_article_content(text)
-        ok, reason = validate_extracted_source(extracted["body"], title=extracted["title"],
-                                               visible_text=extracted["visible_text"],
-                                               access_text=extracted.get("access_text", ""))
-        return {**extracted, "ok": ok, "reason": reason, "method": "direct", "url": current, "content_type": ctype}
+        status, reason = _assess_extracted_source(extracted["body"], title=extracted["title"],
+                                                  visible_text=extracted["visible_text"],
+                                                  access_text=extracted.get("access_text", ""))
+        return {**extracted, "ok": status == "ok", "access_limited": status == "restricted",
+                "reason": reason, "method": "direct", "url": current, "content_type": ctype}
     return {"ok": False, "reason": "原文重定向次数过多", "method": "direct"}
 
 
@@ -2700,6 +2708,17 @@ def _exa_fetch(source_url, exa_key):
             "title": str(row.get("title") or "")[:300], "method": "exa", "url": returned or url}
 
 
+def _normalized_source_paragraphs(result):
+    lines = _substantive_paragraphs(result.get("body"), title=result.get("title"))
+    normalized_lines = []
+    for paragraph in _interp_paragraphs("\n".join(lines)):
+        if paragraph.startswith("#") or _OPENING_METADATA_RE.match(paragraph.lstrip("*_")):
+            continue
+        normalized = unicodedata.normalize("NFKC", paragraph).casefold()
+        normalized_lines.append("".join(char for char in normalized if char.isalnum()))
+    return normalized_lines
+
+
 def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
     """按“受控直连公开 HTTPS → 失败回退 Exa”获取原文；两者均无效时返回 ok=False 与原因。"""
     try:
@@ -2716,7 +2735,13 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
         except ResearchError as exc:
             fallback = {"ok": False, "reason": str(exc), "method": "exa"}
         if fallback.get("ok"):
-            return fallback
+            if not direct.get("access_limited"):
+                return fallback
+            preview = "".join(_normalized_source_paragraphs(direct))
+            recovered = _normalized_source_paragraphs(fallback)
+            if not preview or any(paragraph not in preview for paragraph in recovered):
+                return fallback
+            fallback = {"ok": False, "reason": "Exa 仅返回直连已确认受限的预览，未取得新增正文"}
         return {"ok": False, "method": "none",
                 "reason": f"直连未取得有效正文（{direct.get('reason')}）；Exa 回退未取得有效正文（{fallback.get('reason')}）。拒绝仅凭简报摘要编造全文。"}
     return {"ok": False, "method": "none",
