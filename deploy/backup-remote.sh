@@ -31,6 +31,29 @@ OCI_SECRET_ACCESS_KEY="${OCI_SECRET_ACCESS_KEY:-}"
 OBJECT_NAME_PATTERN='ai-sota-db-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].sqlite.gz'
 TMP_DIR=""
 
+# 跨平台 stat 封装：GNU stat（Linux）使用 -c，BSD stat（macOS）使用 -f。
+stat_size_mtime() {
+  if stat -c '%s:%Y' -- "$1" >/dev/null 2>&1; then
+    stat -c '%s:%Y' -- "$1"
+  else
+    stat -f '%z:%m' -- "$1"
+  fi
+}
+stat_size() {
+  if stat -c '%s' -- "$1" >/dev/null 2>&1; then
+    stat -c '%s' -- "$1"
+  else
+    stat -f '%z' -- "$1"
+  fi
+}
+stat_owner_group_mode() {
+  if stat -c '%U:%G:%a' -- "$1" >/dev/null 2>&1; then
+    stat -c '%U:%G:%a' -- "$1"
+  else
+    stat -f '%Su:%Sg:%Lp' -- "$1"
+  fi
+}
+
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 err() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 
@@ -278,7 +301,7 @@ check_credentials_permissions() {
     || { err "凭据文件 $file 必须是普通文件（不得为符号链接）"; return 1; }
   # 以 root 运行时凭据文件必须是 root:root 0600；非 root 的本地测试只要求可读。
   if [ "$(id -u)" = "0" ]; then
-    mode="$(stat -c '%U:%G:%a' "$file" 2>/dev/null || true)"
+    mode="$(stat_owner_group_mode "$file" 2>/dev/null || true)"
     [ "$mode" = "root:root:600" ] \
       || { err "凭据文件 $file 必须为 root:root 0600"; return 1; }
   elif [ ! -r "$file" ]; then
@@ -357,9 +380,9 @@ run_upload() {
 
   settle="$BACKUP_REMOTE_SETTLE_SECONDS"
   [[ "$settle" =~ ^[0-9]+$ ]] || settle=2
-  before="$(stat -c '%s:%Y' -- "$snapshot")" || fail "无法读取最新快照"
+  before="$(stat_size_mtime "$snapshot")" || fail "无法读取最新快照"
   if [ "$settle" -gt 0 ]; then sleep "$settle"; fi
-  after="$(stat -c '%s:%Y' -- "$snapshot")" || fail "无法读取最新快照"
+  after="$(stat_size_mtime "$snapshot")" || fail "无法读取最新快照"
   [ "$before" = "$after" ] || fail "最新快照仍在写入"
 
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ai-sota-backup-remote.XXXXXX")" \
@@ -369,7 +392,7 @@ run_upload() {
   # 只读取 df -Pk 输出的整数块数，避免 mawk 把大数值打印成科学计数法后无法比较。
   local bytes df_line avail_kb
   local -a df_fields
-  bytes="$(stat -c '%s' -- "$snapshot")" || fail "无法读取最新快照大小"
+  bytes="$(stat_size "$snapshot")" || fail "无法读取最新快照大小"
   df_line="$(df -Pk "$TMP_DIR" 2>/dev/null | sed -n '2p')" \
     || fail "无法读取临时磁盘余量"
   [ -n "$df_line" ] || fail "无法读取临时磁盘余量"
@@ -385,7 +408,7 @@ run_upload() {
   object="$(object_key "$name")" || fail "快照文件名不符合命名规则"
   cp -- "$snapshot" "$copy" || fail "复制快照失败"
   chmod 600 "$copy"
-  after="$(stat -c '%s:%Y' -- "$snapshot")" || fail "无法读取最新快照"
+  after="$(stat_size_mtime "$snapshot")" || fail "无法读取最新快照"
   [ "$before" = "$after" ] || fail "复制期间快照仍在写入"
 
   validate_snapshot "$copy" 2>/dev/null || fail "快照 SQLite 完整性或站点 schema 校验失败"

@@ -29,7 +29,7 @@ export const FORBIDDEN = [
 // 项目文档：根目录 README、CHANGELOG，docs/ 下一层的文档，设计方案与流水线提示词，字体许可说明；
 // 其他 Markdown 视为报告文件。例外：src/content/report-format-spec.md 为随镜像部署的格式规约副本
 // （与 .gitignore 的放行规则保持一致）。
-const MD_ALLOWED = new Set(['README.md', 'CHANGELOG.md', 'public/fonts/README.md', 'src/content/report-format-spec.md']);
+const MD_ALLOWED = new Set(['README.md', 'CHANGELOG.md', 'SECURITY.md', 'CONTRIBUTING.md', 'public/fonts/README.md', 'src/content/report-format-spec.md']);
 export const isProjectDoc = (f) => MD_ALLOWED.has(f)
   || /^docs\/[^/]+\.md$/.test(f)
   || /^docs\/plans\/[^/]+\.md$/.test(f)
@@ -91,9 +91,10 @@ function main() {
         }
       }
     }
-    const lower = text.toLowerCase();
+    // 排除 40 位十六进制 Git 提交哈希（如工作流 pinned SHA），避免短 ASCII 敏感词在哈希中偶发误报；SECRET_RULES 仍检查原文
+    const wordText = text.toLowerCase().replace(/\b[0-9a-f]{40}\b/g, ' '.repeat(40));
     for (const w of words) {
-      const i = lower.indexOf(w.toLowerCase());
+      const i = wordText.indexOf(w.toLowerCase());
       if (i >= 0) problems.push(`${f}:${lineOf(text, i)}：含本地敏感词“${mask(w)}”`);
     }
   }

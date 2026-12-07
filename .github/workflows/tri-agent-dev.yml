@@ -101,7 +101,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -125,7 +125,7 @@ jobs:
           [ "$ACTION" = "implement_code" ] && [ "$SKIP_DESIGN" = "true" ] && args+=(--skip-design)
           node scripts/ci/tri-agent-control.mjs "${args[@]}"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tri-agent-context
           path: .tri-agent/
@@ -173,7 +173,7 @@ jobs:
       - name: 记录 Builder 起始提交
         run: git rev-parse HEAD > "$RUNNER_TEMP/tri-agent-start-sha"
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -199,7 +199,7 @@ jobs:
       - name: 安装依赖（跳过生命周期脚本，避免在自托管机上执行仓库脚本）
         run: npm ci --ignore-scripts
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-context
           path: .tri-agent
@@ -253,7 +253,7 @@ jobs:
           git status --short > .tri-agent/change.status
           printf '变更文件数：%s\n' "$(wc -l < .tri-agent/change.files)"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tri-agent-builder
           path: |
@@ -292,16 +292,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-context
           path: .tri-agent
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-builder
           path: .tri-agent/builder
@@ -349,7 +349,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -372,7 +372,7 @@ jobs:
 
       - name: 上传 CI 通过摘要
         if: steps.wait.outputs.decision == 'proceed_review' && hashFiles('.tri-agent/ci-status.json') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tri-agent-ci-status
           path: .tri-agent/ci-status.json
@@ -383,7 +383,7 @@ jobs:
 
       - name: 上传 CI 自修请求
         if: steps.wait.outputs.decision == 'ci_fix' && hashFiles('.tri-agent/ci-fix-request.json') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tri-agent-ci-fix-request
           path: .tri-agent/ci-fix-request.json
@@ -421,7 +421,7 @@ jobs:
           printf '%s' "$sha" > "$RUNNER_TEMP/tri-agent-start-sha"
           echo "base_sha=${sha}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -447,12 +447,12 @@ jobs:
           chmod +x "$RUNNER_TEMP/control/run-agent.sh"
           git show "$ref:.github/prompts/dev.md" > "$RUNNER_TEMP/control/dev.md"
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-context
           path: .tri-agent
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-ci-fix-request
           path: .tri-agent
@@ -501,7 +501,7 @@ jobs:
           git diff --cached --name-only > .tri-agent/change.files
           git status --short > .tri-agent/change.status
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tri-agent-ci-fix-patch
           path: |
@@ -538,16 +538,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-context
           path: .tri-agent
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-ci-fix-patch
           path: .tri-agent/ci-fix
@@ -615,7 +615,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -639,14 +639,14 @@ jobs:
           git show "$ref:.github/prompts/review-design.md" > "$RUNNER_TEMP/control/review-design.md"
           git show "$ref:.github/prompts/review-code.md" > "$RUNNER_TEMP/control/review-code.md"
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-context
           path: .tri-agent
 
       - name: 下载精确 head_sha 的 CI 通过摘要
         if: needs.prepare.outputs.phase == 'code'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         continue-on-error: true
         with:
           name: tri-agent-ci-status
@@ -727,7 +727,7 @@ jobs:
           echo "run_attempt=${attempt}" >> "$GITHUB_OUTPUT"
           echo "name=tri-agent-raw-${GITHUB_RUN_ID}-${attempt}-${sha}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ${{ steps.raw-meta.outputs.name }}
@@ -767,18 +767,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-context
           path: .tri-agent
 
       - name: 下载 review 声明的原始回执（仅重跑归档时沿用原尝试产物）
         if: needs.review.outputs.raw_artifact != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         continue-on-error: true
         with:
           name: ${{ needs.review.outputs.raw_artifact }}
@@ -820,7 +820,7 @@ jobs:
 
       - name: 归档 codex 权威回执
         if: hashFiles('.tri-agent/receipts/codex/receipt.json') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tri-agent-receipt-pr${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}-codex
           path: .tri-agent/receipts/codex/receipt.json
@@ -831,7 +831,7 @@ jobs:
 
       - name: 归档 antigravity 权威回执
         if: hashFiles('.tri-agent/receipts/antigravity/receipt.json') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tri-agent-receipt-pr${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}-antigravity
           path: .tri-agent/receipts/antigravity/receipt.json
@@ -842,7 +842,7 @@ jobs:
 
       - name: 归档 opencode 权威回执
         if: hashFiles('.tri-agent/receipts/opencode/receipt.json') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tri-agent-receipt-pr${{ needs.publish.outputs.pr_number || needs.prepare.outputs.pr_number }}-${{ needs.publish.outputs.head_sha || needs.prepare.outputs.head_sha }}-opencode
           path: .tri-agent/receipts/opencode/receipt.json
@@ -853,7 +853,7 @@ jobs:
 
       - name: 归档自动修订请求
         if: steps.archive.outputs.revise == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tri-agent-revision-request
           path: .tri-agent/revision-request.json
@@ -904,7 +904,7 @@ jobs:
           printf '%s' "$sha" > "$RUNNER_TEMP/tri-agent-start-sha"
           echo "base_sha=${sha}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -931,12 +931,12 @@ jobs:
           git show "$ref:.github/prompts/design.md" > "$RUNNER_TEMP/control/design.md"
           git show "$ref:.github/prompts/dev.md" > "$RUNNER_TEMP/control/dev.md"
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-context
           path: .tri-agent
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-revision-request
           path: .tri-agent
@@ -989,7 +989,7 @@ jobs:
           git diff --cached --name-only > .tri-agent/change.files
           git status --short > .tri-agent/change.status
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tri-agent-revision
           path: |
@@ -1026,16 +1026,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-context
           path: .tri-agent
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:
           name: tri-agent-revision
           path: .tri-agent/revision
@@ -1079,7 +1079,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -1131,12 +1131,12 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
       - name: 下载空补丁理由
         if: needs.publish.outputs.publish_result == 'no_changes' || needs.publish-revision.outputs.publish_result == 'no_changes' || needs.publish-ci-fix.outputs.publish_result == 'no_changes'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.1.8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         continue-on-error: true
         with:
           name: ${{ needs.publish-ci-fix.outputs.publish_result == 'no_changes' && 'tri-agent-ci-fix-patch' || (needs.publish-revision.outputs.publish_result == 'no_changes' && 'tri-agent-revision' || 'tri-agent-builder') }}
