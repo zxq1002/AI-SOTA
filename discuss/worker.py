@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.29"
+VERSION = "1.14.30"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2717,32 +2717,37 @@ def _normalized_prose_lines(source):
         if index not in underline_lines and index + 1 not in underline_lines
     ]
     for line in _substantive_paragraphs("\n".join(prose), title=source.get("title")):
-        lower = line.lower()
-        # 明确访问提示可带续句，正文中引用同一短语时须保留整段用于对齐。
-        if (line.startswith("#") or _OPENING_METADATA_RE.match(line.lstrip("*_"))
-                or lower.startswith(_ARTICLE_ACCESS_PROMPTS) or lower.rstrip(" .!…。！") in _LOGINWALL):
+        if line.startswith("#") or _OPENING_METADATA_RE.match(line.lstrip("*_")):
             continue
         # 保留链接锚文本，忽略链接地址、排版和标点差异。
         visible = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", line)
         visible = re.sub(r"https?://[^\s<>()]+", "", visible)
         normalized = unicodedata.normalize("NFKC", visible).casefold()
-        yield "".join(char for char in normalized if char.isalnum())
+        yield line, "".join(char for char in normalized if char.isalnum())
 
 
 def _exa_adds_source_prose(direct, fallback):
     preview = list(_normalized_prose_lines(direct))
-    last_paragraph = next((line for line in reversed(preview) if len(line) >= 60), "")
-    if not last_paragraph:
+    recovered = [normalized for _, normalized in _normalized_prose_lines(fallback)]
+    recovered_text = "".join(recovered)
+    preview_paragraphs = [(line, normalized) for line, normalized in preview if len(normalized) >= 60]
+    if preview_paragraphs:
+        line, normalized = preview_paragraphs[-1]
+        # 只排除直连尾部且 Exa 未返回的独立访问提示。两路共有的引文须参与对齐。
+        if (len(line) <= 400 and line.lower().lstrip("*_").startswith(_ARTICLE_ACCESS_PROMPTS)
+                and normalized not in recovered_text):
+            preview_paragraphs.pop()
+    if not preview_paragraphs:
         # 直连只有访问提示或短页面，没有可用的正文预览用于对齐。
         return True
 
-    recovered = list(_normalized_prose_lines(fallback))
-    match = "".join(recovered).rfind(last_paragraph)
+    last_paragraph = preview_paragraphs[-1][1]
+    match = recovered_text.rfind(last_paragraph)
     if match < 0:
         return False
     # 只验证已知末段之后的实质新文字，页眉、标题及其排版不会产生续文证据。
     cutoff = match + len(last_paragraph)
-    preview_text = "".join(preview)
+    preview_text = "".join(normalized for _, normalized in preview)
     offset = 0
     for line in recovered:
         continuation = line[max(0, cutoff - offset):]

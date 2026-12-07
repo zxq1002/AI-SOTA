@@ -487,30 +487,38 @@ class DirectFetchWatchdogTest(unittest.TestCase):
 
     def test_reflowed_quotation_does_not_move_the_preview_boundary(self):
         paragraphs = long_article_preview()
-        quotation = 'The banner says “for subscribers only” when an account lacks the required permission.'
         discussion = "The access-control comparison measures separate authentication and authorization stages. " * 7
-        last_paragraph = f"{quotation} {discussion}"
-        article = "<article>" + "".join(f"<p>{line}</p>" for line in [*paragraphs[:4], last_paragraph])
-        html = article + "<p>Subscribe to continue reading.</p></article>"
-        reflowed_preview = "\n\n".join([*paragraphs[:4], quotation, discussion])
-        self._assert_preview_rejected(
-            html, exa_rows=[{"text": reflowed_preview}],
-            fallback_reason="Exa 未能确认取得直连受限预览之后的实质正文",
+        quotations = (
+            ('The banner says “for subscribers only” when an account lacks the required permission.',
+             'The banner says “for subscribers only” when an account lacks the required permission.'),
+            ("<strong>Subscribe to continue reading</strong> is the example shown in the interface.",
+             "Subscribe to continue reading is the example shown in the interface."),
         )
+        for html_quote, text_quote in quotations:
+            article = "<article>" + "".join(f"<p>{line}</p>" for line in paragraphs[:4])
+            article += f"<p>{html_quote} {discussion}</p>"
+            reflowed_preview = "\n\n".join([*paragraphs[:4], text_quote, discussion])
+            for html in (article + "<p>Subscribe to continue reading.</p></article>",
+                         article + "</article><dialog open>Subscribe to continue reading</dialog>"):
+                with self.subTest(quotation=text_quote, in_article=html.endswith("</article>")):
+                    self._assert_preview_rejected(
+                        html, exa_rows=[{"text": reflowed_preview}],
+                        fallback_reason="Exa 未能确认取得直连受限预览之后的实质正文",
+                    )
 
-        payload = html.encode()
-        response = (f"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
-                    f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
-        connection, received = self.start_server(response)
-        with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
-             mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
-             mock.patch.object(worker, "exa_request",
-                               return_value=[{"text": f"{reflowed_preview}\n\n{paragraphs[-1]}"}]) as exa:
-            result = worker.fetch_interpretation_source("https://example.com/article", exa_key="fixture")
-        self.assertTrue(received.is_set())
-        exa.assert_called_once()
-        self.assertTrue(result["ok"], result["reason"])
-        self.assertIn(paragraphs[-1], result["body"])
+                    payload = html.encode()
+                    response = (f"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+                                f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
+                    connection, received = self.start_server(response)
+                    recovered = f"{reflowed_preview}\n\n{paragraphs[-1]}"
+                    with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
+                         mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
+                         mock.patch.object(worker, "exa_request", return_value=[{"text": recovered}]) as exa:
+                        result = worker.fetch_interpretation_source("https://example.com/article", exa_key="fixture")
+                    self.assertTrue(received.is_set())
+                    exa.assert_called_once()
+                    self.assertTrue(result["ok"], result["reason"])
+                    self.assertIn(paragraphs[-1], result["body"])
 
     def _assert_preview_rejected(self, page, *, exa_rows=(), fallback_reason="", content_type="text/html"):
         payload = page.encode()
