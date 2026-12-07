@@ -353,7 +353,8 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         article = "<article>" + "".join(f"<p>{line}</p>" for line in paragraphs)
         cases = (
             ("登录后继续阅读", "<p>登录后继续阅读。</p></article>"),
-            ("订阅后继续阅读", '</article><aside><p>订阅后继续阅读</p><a href="/subscribe">立即订阅</a></aside>'),
+            ("订阅后继续阅读", '</article><aside><p>订阅后继续阅读</p><a href="/vip">立即订阅</a></aside>'),
+            ("仅订阅用户可读", '</article><aside><p>仅订阅用户可读</p><button>开通会员</button></aside>'),
         )
         for message, ending in cases:
             with self.subTest(message=message):

@@ -77,7 +77,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.14"
+VERSION = "1.14.15"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2326,7 +2326,7 @@ def extract_article_content(html_text):
         body = body[:INTERP_TEXT_LIMIT] + "\n\n[正文已截断]"
     # 某些站点把继续阅读的提示放在 article 外，不能依赖正文尾部检查发现。
     access_text = " ".join(_clean_text_lines(parser.adjacent_text + "\n" + "".join(parser.access_ui_parts)))
-    # 只有正文边界附近的侧栏才参与判定，且同一容器必须同时提供继续阅读提示和访问操作。
+    # 正文边界附近的侧栏须同时包含明确的文章访问限制和同容器的登录或订阅操作。
     for group in parser.aside_groups:
         owner = group["owner"]
         article_end = owner["end"] if owner and owner["end"] is not None else parser._visible_chars
@@ -2336,7 +2336,7 @@ def extract_article_content(html_text):
         if not _ACCESS_ACTION_RE.search(controls):
             continue
         prompt = " ".join(_clean_text_lines("".join(group["text"]))).lower()
-        aside_wall = next((phrase for phrase in _CONTINUE_READING_PROMPTS if phrase in prompt), "")
+        aside_wall = next((phrase for phrase in _ARTICLE_ACCESS_PROMPTS if phrase in prompt), "")
         if aside_wall:
             access_text += "\n" + aside_wall
             break
@@ -2356,13 +2356,13 @@ def detect_source_language(text):
 
 _ANTIBOT = ("just a moment", "enable javascript and cookies", "access denied", "403 forbidden",
             "cloudflare", "captcha", "checking your browser")
-_CONTINUE_READING_PROMPTS = (
+_ARTICLE_ACCESS_PROMPTS = (
     "sign in to continue", "log in to read", "subscribe to continue reading", "create an account to continue",
     "登录后继续阅读", "订阅后继续阅读", "注册后继续阅读", "付费后继续阅读", "开通会员后继续阅读",
     "登录后阅读全文", "订阅后阅读全文", "请登录后阅读", "请订阅后阅读", "订阅以继续阅读",
+    "仅订阅用户可读", "仅会员可阅读全文", "免费阅读次数已用完",
 )
-_LOGINWALL = (*_CONTINUE_READING_PROMPTS, "member-only story", "for subscribers only", "free article limit",
-              "仅订阅用户可读", "仅会员可阅读全文", "免费阅读次数已用完")
+_LOGINWALL = (*_ARTICLE_ACCESS_PROMPTS, "member-only story", "for subscribers only", "free article limit")
 _ACCESS_ACTION_RE = re.compile(r"\b(?:subscrib\w*|log[ _-]*in|sign[ _-]*in|register|unlock|continue)\b|订阅|登录|注册|付费|开通会员|继续阅读", re.I)
 
 
