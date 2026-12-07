@@ -1,6 +1,6 @@
 # 安全与敏感信息
 
-> 版本 v1.55.0 · 更新日期 2026-12-05 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.57.1 · 更新日期 2026-12-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 面向互联网的安全设计、报告内容的敏感信息检测与脱敏，以及代码仓库的去敏约束。讨论执行器的隔离与边界见[议题申请与讨论执行器 §6](discussion-worker.md#6-安全边界)。
 
@@ -118,6 +118,8 @@ flowchart LR
 项目文档指根目录的 `README.md`、`CHANGELOG.md`，`docs/` 下一层的 `.md`，以及 `public/fonts/README.md`；`.gitignore` 的放行规则与之一致，由 `test/check-sensitive.test.js` 校验。新增文档请放在 `docs/` 下，不要在其中存放报告。
 
 手动检查全部已跟踪文件：`npm run check:sensitive`。
+
+异地备份脚本 `deploy/backup-remote.sh` 读取快照元数据时兼容 GNU/BSD `stat`，便于在 macOS 本地运行测试与自检。
 
 ## 简报 OAuth 接入边界
 
