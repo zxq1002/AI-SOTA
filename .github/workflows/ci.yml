@@ -115,12 +115,17 @@ jobs:
             ' "$RUNNER_TEMP/pr.json")
           fi
           gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
-            --jq '.[] | [.filename, .status, (.previous_filename // "")] | @tsv' > "$RUNNER_TEMP/files.tsv"
+            --jq '.[] | [.filename, .status, (.previous_filename // ""), (.additions // 0), (.deletions // 0)] | @tsv' > "$RUNNER_TEMP/files.tsv"
           if [ "$phase" = "design" ]; then
             bad=$(awk -F '\t' '$1 !~ /^docs\/plans\/[^/]+\.md$/ || $2 == "removed" || ($2 == "renamed" && $3 !~ /^docs\/plans\/[^/]+\.md$/) { print $1; exit }' "$RUNNER_TEMP/files.tsv")
             if [ -n "$bad" ]; then
               echo "Design PR 只允许修改 docs/plans/*.md；发现：$bad" >&2
               exit 1
+            fi
+          elif [ "$phase" = "code" ]; then
+            read -r non_lock_files non_lock_lines < <(awk -F '\t' '$1 != "package-lock.json" { f++; l += $4 + $5 } END { printf "%d %d\n", f+0, l+0 }' "$RUNNER_TEMP/files.tsv")
+            if [ "$non_lock_lines" -gt 1500 ] || [ "$non_lock_files" -gt 25 ]; then
+              echo "::warning::Code PR #${PR} 非锁文件改动较大（${non_lock_files} 个文件、${non_lock_lines} 行，参考阈值 ≤25 文件且 ≤1500 行），建议评估是否拆分为更小的可独立合入 PR。"
             fi
           fi
           discuss=false

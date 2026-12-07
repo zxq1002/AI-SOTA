@@ -21,6 +21,10 @@ const messages = {
   revisions_exhausted: ['自动修订次数用尽', '人工修改当前分支，再执行 review_pr。'],
   login_required: ['模型订阅登录失效', '恢复对应 CLI 的订阅登录后重跑原阶段。'],
   quota_exhausted: ['模型订阅额度不足', '等待额度恢复后重跑原阶段，已成功的审核可继续沿用。'],
+  ci_wait_failed: ['CI 等待未取得通过结论（Fail-Closed）', 'CI 被取消、超时或查询持续失败，已跳过双审；请核对 CI 运行记录后重跑。'],
+  ci_sensitive_failed: ['CI 敏感信息扫描失败（硬停）', 'check:sensitive 失败禁止自动自修，已跳过双审；请维护者人工排查并清理敏感内容。'],
+  ci_non_fixable_failed: ['CI 基础设施或未知失败（硬停）', '非代码/测试类失败禁止自动自修，已跳过双审；请查看 CI 运行日志排查。'],
+  ci_fix_exhausted: ['本轮连续 CI 自动修复已达上限（2/2）', '连续 2 次 CI 自修后仍未转绿，已停止自修并跳过双审；请维护者人工修复 CI 后执行 review_pr。'],
 };
 
 function builderReason(file) {
