@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.23"
+VERSION = "1.14.24"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -2741,11 +2741,14 @@ def _normalized_source_body(body):
 def _matches_known_preview_line(visible, normalized, known_previews, titles, openings):
     if any(normalized in known for known in known_previews):
         return True
-    # 只有标题之后、已知预览起点之前的短署名或日期可作对齐处理。
+    # 标题不能把独立的短署名或日期抬过正文门槛。
     for marker in _INLINE_METADATA_RE.finditer(visible[:300]):
         heading = _normalize_source_line(visible[:marker.start()])[1]
         if heading and heading not in titles:
             continue
+        if heading and len(visible[marker.start():].strip()) < 60:
+            return True
+        # 元数据与首段合并时，从已知正文开头重新对齐。
         start = len(heading) + 1
         for opening in openings:
             index = normalized.find(opening, start, start + 160 + len(opening))
@@ -2781,7 +2784,7 @@ def fetch_interpretation_source(source_url, *, exa_key="", cancelled=None):
             prefix = max((title for title in titles if preview.startswith(title)), key=len, default="")
             preview_body = preview[len(prefix):]
             exa_titles = {_normalize_source_line(title)[1] for title in _source_title_headings(fallback.get("title"))}
-            titles.update(exa_titles)
+            titles.update(exa_titles - {""})
             known_previews = {preview, preview_body, *(title + preview_body for title in titles)}
             openings = {preview_body[:60]} if len(preview_body) >= 60 else set()
             for visible, normalized in map(_normalize_source_line, _substantive_paragraphs(

@@ -409,14 +409,19 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                 self._assert_preview_rejected(html, exa_rows=[{"title": title, "text": condensed_preview}],
                                               fallback_reason="Exa 仅返回直连已确认受限的预览")
 
+        long_title = "模型推理技术评估与测量结果分析" * 5
+        long_title_preview = f"{long_title} 作者：编辑部\n\n{exa_preview}"
+        self._assert_preview_rejected(html, exa_rows=[{"title": long_title, "text": long_title_preview}],
+                                      fallback_reason="Exa 仅返回直连已确认受限的预览")
+
         payload = html.encode()
         response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
                     + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
         connection, received = self.start_server(response)
-        complete_text = f"{title} 作者：编辑部 {exa_preview}\n\n{paragraphs[-1]}"
+        complete_text = f"{long_title_preview}\n\n{paragraphs[-1]}"
         with mock.patch.object(worker, "_resolve_public_ips", return_value=["127.0.0.1"]), \
              mock.patch.object(worker, "_PinnedHTTPSConnection", connection), \
-             mock.patch.object(worker, "exa_request", return_value=[{"title": title, "text": complete_text}]) as exa:
+             mock.patch.object(worker, "exa_request", return_value=[{"title": long_title, "text": complete_text}]) as exa:
             result = worker.fetch_interpretation_source("https://example.com/article", exa_key="fixture")
         self.assertTrue(received.is_set())
         exa.assert_called_once()
