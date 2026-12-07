@@ -15,7 +15,6 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  CI_CONTEXT,
   GATE_CONTEXT,
   GitHubApi,
   classifyManagement,
@@ -146,26 +145,21 @@ export async function evaluateGate({ api, prNumber, expectedSha, config = undefi
     };
   }
   if (blocking.length) {
-    // Design / Code PR 收齐全部有效回执但仍被局部阻塞时，允许白名单人类维护者按当前 SHA 显式收敛放行；
-    // Code PR 额外强制当前 SHA 的 ci 状态为 success，且 overridden=true 天然禁止进入自动合并（须人工合并）。
-    if (classification.phase === 'design' || classification.phase === 'code') {
-      const isDesign = classification.phase === 'design';
+    // 仅限 Design PR：收齐全部有效回执但仍被局部阻塞时，允许白名单人类维护者按当前 SHA 显式收敛放行，
+    // 交由有完整单测与代码双审护航的 Code 阶段继续收口；Code PR 永不适用此豁免。
+    if (classification.phase === 'design') {
       const gateConfig = config === undefined ? loadGateConfig() : config;
-      const overrideCfg = isDesign
-        ? gateConfig?.gate?.design_maintainer_override
-        : gateConfig?.gate?.code_maintainer_override;
+      const overrideCfg = gateConfig?.gate?.design_maintainer_override;
       const approvers = Array.isArray(overrideCfg?.allowed_approvers)
         ? overrideCfg.allowed_approvers.filter((name) => typeof name === 'string' && name.trim())
         : [];
       const requireApprove = overrideCfg?.require_at_least_one_approve !== false;
-      const requireCiSuccess = !isDesign && overrideCfg?.require_ci_success !== false;
       const hasValidBlockingTimestamps = !blockingTimestampMissing && blockingArtifactTimes.length === blocking.length;
       const eligible = overrideCfg?.enabled === true
         && approvers.length > 0
         && (!requireApprove || approved.length >= 1)
         && hasValidBlockingTimestamps
-        && typeof api.listIssueComments === 'function'
-        && (!requireCiSuccess || typeof api.getLatestCommitStatus === 'function');
+        && typeof api.listIssueComments === 'function';
       if (eligible) {
         let comments;
         try {
@@ -187,31 +181,6 @@ export async function evaluateGate({ api, prNumber, expectedSha, config = undefi
           latestBlockingMs: Math.max(...blockingArtifactTimes),
         });
         if (matched) {
-          if (requireCiSuccess) {
-            let ciStatus;
-            try {
-              ciStatus = await api.getLatestCommitStatus(pr.head.sha, CI_CONTEXT);
-            } catch (error) {
-              return {
-                state: 'failure',
-                managed: true,
-                description: truncate(`双审阻塞：${blocking.join('；')}`),
-                details: [...blocking, `读取当前 SHA 的 ci 状态失败：${error.message}`],
-                approved,
-                review_epoch: classification.review_epoch,
-              };
-            }
-            if (ciStatus?.state !== 'success') {
-              return {
-                state: 'failure',
-                managed: true,
-                description: truncate(`双审阻塞：${blocking.join('；')}`),
-                details: [...blocking, `代码收敛放行要求当前 SHA 的 ci 状态为 success（当前：${ciStatus?.state || '无'}）`],
-                approved,
-                review_epoch: classification.review_epoch,
-              };
-            }
-          }
           return {
             state: 'success',
             managed: true,
@@ -222,7 +191,7 @@ export async function evaluateGate({ api, prNumber, expectedSha, config = undefi
               comment_id: matched.comment_id,
               reason: matched.reason,
             },
-            description: truncate(`${isDesign ? '设计' : '代码'}门禁维护者收敛放行（${matched.approver}；已批准：${approved.join('、') || '无'}）`),
+            description: truncate(`设计门禁维护者收敛放行（${matched.approver}；已批准：${approved.join('、') || '无'}）`),
             details: blocking,
             approved,
             review_epoch: classification.review_epoch,

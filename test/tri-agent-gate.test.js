@@ -4391,26 +4391,14 @@ test('archive：Design PR 收敛止损提示仅在双审收齐、至少一方 AP
   });
   assert.doesNotMatch(revising, /收敛止损提示|\/tri-agent converge/);
 
-  // 5) Code 阶段 escalated + 至少一方 APPROVE -> 展示代码阶段止损提示（含 ci 与人工合并约束）
+  // 5) Code 阶段 escalated -> 不展示
   const codeEscalated = runScenario('code-escalated', {
     phase: 'code',
     builder: 'opencode',
     r1: makeReceipt('code', 'opencode', 'antigravity', 'APPROVE'),
     r2: makeReceipt('code', 'opencode', 'codex', 'REQUEST_CHANGES'),
   });
-  assert.match(codeEscalated, /\*\*收敛止损提示\*\*/);
-  assert.ok(codeEscalated.includes(`/tri-agent converge ${SHA.slice(0, 7)} <理由>`));
-  assert.match(codeEscalated, /`ci`/);
-  assert.match(codeEscalated, /人工合并/);
-
-  // 6) Code 阶段 escalated 但 0 APPROVE -> 不展示
-  const codeZeroApprove = runScenario('code-two-rejects', {
-    phase: 'code',
-    builder: 'opencode',
-    r1: makeReceipt('code', 'opencode', 'antigravity', 'REQUEST_CHANGES'),
-    r2: makeReceipt('code', 'opencode', 'codex', 'REQUEST_CHANGES'),
-  });
-  assert.doesNotMatch(codeZeroApprove, /收敛止损提示|\/tri-agent converge/);
+  assert.doesNotMatch(codeEscalated, /收敛止损提示|\/tri-agent converge/);
 });
 
 test('PR #141 历史回放：converge 放行在首次开发、断点续做、独立 review_pr 与截断保护下统一交接', async (t) => {
@@ -5434,126 +5422,6 @@ test('PR #178 复审回归 3：13 条长阻塞与预算内建议叠加时仍完�
   for (const line of extLines) {
     assert.match(line, /#EXT_\d+#$/, '阻塞明细同样只能按完整条目截断');
   }
-});
-
-test('门禁：Code PR 维护者收敛放行需同 SHA ci 绿灯、至少一方 APPROVE 且标记 overridden 阻止自动合并', async () => {
-  const codePull = pr({ body: managedBody() });
-  const gateConfig = {
-    gate: {
-      code_maintainer_override: {
-        enabled: true,
-        allowed_approvers: ['zxq1002'],
-        require_at_least_one_approve: true,
-        require_ci_success: true,
-      },
-    },
-  };
-
-  const makeCodeReceipts = ({ antigravityApprove = true, blockingAt = '2026-12-07T08:00:00Z' } = {}) => ({
-    antigravity: {
-      receipt: receipt('antigravity', {
-        verdict: antigravityApprove ? 'APPROVE' : 'REQUEST_CHANGES',
-        blocking: antigravityApprove ? [] : [{ location: 'src/a.js:1', detail: '未批准' }],
-      }),
-      artifact: { created_at: blockingAt },
-    },
-    opencode: {
-      receipt: receipt('opencode', {
-        verdict: 'REQUEST_CHANGES',
-        blocking: [{ location: 'discuss/worker.py:120', detail: '非安全启发式争议' }],
-      }),
-      artifact: { created_at: blockingAt },
-    },
-  });
-
-  const validComment = {
-    id: 501,
-    user: { login: 'zxq1002', type: 'User' },
-    created_at: '2026-12-07T08:00:05Z',
-    body: `/tri-agent converge ${SHA.slice(0, 7)} 同 SHA CI 绿灯且非安全启发式争议，人工审核后合并`,
-  };
-
-  const makeApi = ({
-    recs = makeCodeReceipts(),
-    comments = [validComment],
-    ciStatus = { context: 'ci', state: 'success' },
-    ciError = null,
-    omitCiMethod = false,
-  } = {}) => {
-    const api = {
-      async getPull() { return codePull; },
-      async findReceipt({ reviewer }) {
-        const entry = recs[reviewer];
-        if (!entry) return { ok: false, reason: `${reviewer} 回执缺失` };
-        return { ok: true, receipt: entry.receipt, artifact: entry.artifact };
-      },
-      async listIssueComments() { return comments; },
-    };
-    if (!omitCiMethod) {
-      api.getLatestCommitStatus = async (sha, context) => {
-        assert.equal(sha, SHA);
-        assert.equal(context, 'ci');
-        if (ciError) throw new Error(ciError);
-        return ciStatus;
-      };
-    }
-    return api;
-  };
-
-  // 1) 合法维护者 + 同 SHA ci=success + ≥1 APPROVE → success 且 overridden=true
-  const allowed = await evaluateGate({
-    api: makeApi(),
-    prNumber: 112,
-    expectedSha: SHA,
-    config: gateConfig,
-  });
-  assert.equal(allowed.state, 'success');
-  assert.equal(allowed.overridden, true);
-  assert.equal(allowed.override.approver, 'zxq1002');
-  assert.match(allowed.description, /代码门禁维护者收敛放行.*zxq1002/);
-
-  // 2) 同 SHA ci 非 success / 缺失 / 接口异常 / 缺少查询方法 → 全部 Fail-Closed
-  for (const scenario of [
-    { ciStatus: { context: 'ci', state: 'failure' } },
-    { ciStatus: { context: 'ci', state: 'pending' } },
-    { ciStatus: null },
-    { ciError: 'GitHub status 502' },
-    { omitCiMethod: true },
-    { recs: makeCodeReceipts({ antigravityApprove: false }) },
-  ]) {
-    const res = await evaluateGate({
-      api: makeApi(scenario),
-      prNumber: 112,
-      expectedSha: SHA,
-      config: gateConfig,
-    });
-    assert.equal(res.state, 'failure');
-    assert.equal(res.overridden, undefined);
-  }
-
-  // 3) 删除/改写评论或禁用配置 → 回退 failure
-  const liveComments = [{ ...validComment }];
-  const dynamicApi = makeApi({ comments: liveComments });
-  assert.equal((await evaluateGate({ api: dynamicApi, prNumber: 112, expectedSha: SHA, config: gateConfig })).state, 'success');
-  liveComments.length = 0;
-  const afterDelete = await evaluateGate({ api: dynamicApi, prNumber: 112, expectedSha: SHA, config: gateConfig });
-  assert.equal(afterDelete.state, 'failure');
-  assert.equal(afterDelete.overridden, undefined);
-
-  const disabledRes = await evaluateGate({
-    api: makeApi(),
-    prNumber: 112,
-    expectedSha: SHA,
-    config: { gate: { code_maintainer_override: { enabled: false, allowed_approvers: ['zxq1002'], require_ci_success: true } } },
-  });
-  assert.equal(disabledRes.state, 'failure');
-
-  // 4) 校验仓库真实 .github/tri-agent.json 配置
-  const loadedCfg = loadGateConfig(new URL('..', import.meta.url).pathname);
-  assert.equal(loadedCfg.gate.code_maintainer_override.enabled, true);
-  assert.equal(loadedCfg.gate.code_maintainer_override.require_at_least_one_approve, true);
-  assert.equal(loadedCfg.gate.code_maintainer_override.require_ci_success, true);
-  assert.deepEqual(loadedCfg.gate.code_maintainer_override.allowed_approvers, ['zxq1002']);
 });
 
 test('复审历史回溯窗口：超过 10 个中间提交（本地与远端回退）仍可恢复首轮 self_previous_sha，不退化为首审', async (t) => {

@@ -1895,10 +1895,6 @@ export function archive(args, options = {}) {
       footerLines.push(
         `- **收敛止损提示**：当前方案提交已收齐双审有效回执且至少一方给出 \`APPROVE\`；若核实剩余阻塞属实现细节或范围分歧且当前方案方向已收敛，维护者可回复 \`/tri-agent converge ${sha.slice(0, 7)} <理由>\` 放行，并在后续 Code 阶段自动带入未关闭阻塞项逐项核验。`,
       );
-    } else if (phase === 'code' && !paused && approvedCount >= 1) {
-      footerLines.push(
-        `- **收敛止损提示**：当前代码提交已收齐双审有效回执且至少一方给出 \`APPROVE\`；若确认当前 SHA 的 \`ci\` 为绿灯且剩余阻塞属非安全启发式变体或局部争议，维护者可回复 \`/tri-agent converge ${sha.slice(0, 7)} <理由>\` 放行门禁（不触发自动合并，仍由维护者人工合并）。`,
-      );
     }
   }
   footerLines.push('', `- 关联议题：Relates to #${issueNumber}`, `- 运行：${args['run-url'] || ''}`);
