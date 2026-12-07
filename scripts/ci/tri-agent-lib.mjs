@@ -861,10 +861,6 @@ export class GitHubApi {
     await this.request('DELETE', `/repos/${this.repo}/actions/artifacts/${id}`);
   }
 
-  async getCommit(sha) {
-    return this.request('GET', `/repos/${this.repo}/commits/${sha}`);
-  }
-
   async listWorkflowRunsForSha(workflow, sha, { perPage = 20 } = {}) {
     const data = await this.request(
       'GET',

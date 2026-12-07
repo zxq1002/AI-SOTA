@@ -9,6 +9,7 @@ import {
   BOT_COMMIT_EMAIL,
   BOT_COMMIT_NAME,
   classifyCiFailure,
+  commentOnce,
   countConsecutiveCiFixes,
   extractCiFailureSummary,
   formatCiStatusSummary,
@@ -492,7 +493,7 @@ test('P1b 复审最小增量上下文：SELF_PREVIOUS_VERDICT、降级、full_re
   }
 });
 
-test('B2 身份或提交链不可读时 Fail-Closed：不放行第3次自修，不误判为人工提交', async () => {
+test('B2 身份或提交链不可读时统一 Fail-Closed，阻塞提示评论同 SHA 去重', async () => {
   const fixableJobs = [{
     id: 201,
     name: 'test',
@@ -505,38 +506,34 @@ test('B2 身份或提交链不可读时 Fail-Closed：不放行第3次自修，�
       state: 'failure',
       target_url: 'https://example.invalid/actions/runs/9201',
     }),
+    listWorkflowRunsForSha: async () => [],
     listWorkflowRunJobs: async () => fixableJobs,
     downloadJobLogs: async () => 'AssertionError: boom',
   };
 
-  // 1. listPullCommits 抛错 + getCommit 返回 bot ci-fix → 按上限硬停（ci_fix_exhausted）
+  // listPullCommits 抛错或缺失目标 SHA → 统一 Fail-Closed 告警（ci_wait_failed），不误报人工提交、不突破连续上限
   const unknownChainRes = await waitForCodeCi({
     prNumber: 182,
     sha: SHA2,
     entry: 'auto_publish',
     api: {
       ...baseApi,
-      listPullCommits: async () => { throw new Error('500 internal error'); },
-      getCommit: async () => makeBotCommit(SHA2, 'fix(#181): ci fix 2\n\nTri-Agent-Action: ci-fix', [SHA1]),
+      listPullCommits: async () => { throw new Error('502 bad gateway'); },
     },
   });
   assert.equal(unknownChainRes.decision, 'blocked');
-  assert.equal(unknownChainRes.alert_kind, 'ci_fix_exhausted');
+  assert.equal(unknownChainRes.alert_kind, 'ci_wait_failed');
+  assert.ok(!unknownChainRes.post_hint);
 
-  // 2. listPullCommits 与 getCommit 均抛错 → Fail-Closed 告警（ci_wait_failed），不得误报人工提交
-  const unknownIdentityRes = await waitForCodeCi({
-    prNumber: 182,
-    sha: SHA2,
-    entry: 'auto_publish',
-    api: {
-      ...baseApi,
-      listPullCommits: async () => { throw new Error('502 bad gateway'); },
-      getCommit: async () => { throw new Error('502 bad gateway'); },
-    },
-  });
-  assert.equal(unknownIdentityRes.decision, 'blocked');
-  assert.equal(unknownIdentityRes.alert_kind, 'ci_wait_failed');
-  assert.ok(!unknownIdentityRes.post_hint);
+  // commentOnce 同一 marker 只发送一次，避免同一红灯 SHA 重复刷屏
+  const posted = [];
+  const commentApi = {
+    listIssueComments: async () => posted.map((body, idx) => ({ id: idx + 1, body })),
+    commentIssue: async (_num, body) => { posted.push(body); },
+  };
+  assert.equal(await commentOnce(commentApi, 182, `<!-- tri-agent-ci-blocked:${SHA2} -->`, 'CI 未通过'), true);
+  assert.equal(await commentOnce(commentApi, 182, `<!-- tri-agent-ci-blocked:${SHA2} -->`, 'CI 未通过'), false);
+  assert.equal(posted.length, 1);
 });
 
 test('B4 增量摘要成功路径：真实 git 仓库输出 log/stat、遵守长度预算并脱敏邮箱与敏感字段', () => {

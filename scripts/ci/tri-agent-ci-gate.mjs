@@ -149,7 +149,6 @@ export function classifyCiFailure({ jobs = [], logsByJob = {} } = {}) {
   for (const job of failedJobs) {
     const steps = Array.isArray(job.steps) ? job.steps : [];
     const failedSteps = steps.filter((s) => s && ['failure', 'timed_out', 'cancelled'].includes(s.conclusion));
-    const logText = String(logsByJob[job.id] ?? logsByJob[job.name] ?? '');
 
     for (const step of failedSteps) {
       const name = String(step.name || '');
@@ -166,24 +165,6 @@ export function classifyCiFailure({ jobs = [], logsByJob = {} } = {}) {
       } else if (FIXABLE_STEP_RE.test(name)) {
         hasFixable = true;
         fixableNames.push(`${job.name}/${name}`);
-      }
-    }
-
-    if (!failedSteps.length) {
-      if (job.name === 'cross-repo-checkout' || job.name === 'detect') {
-        hasInfra = true;
-        infraNames.push(job.name);
-      } else if (SENSITIVE_STEP_RE.test(logText) && /敏感|命中|check:sensitive/i.test(logText)) {
-        return {
-          category: 'sensitive_failed',
-          reason: `敏感信息扫描失败（${job.name}），禁止自动自修`,
-          failedJobs,
-        };
-      } else if (job.name === 'test' || job.name === 'cross-repo-test') {
-        if (KEY_ERROR_LINE_RE.test(logText)) {
-          hasFixable = true;
-          fixableNames.push(job.name);
-        }
       }
     }
   }
@@ -275,7 +256,6 @@ export function formatCiStatusSummary(ciStatus) {
 }
 
 async function fetchLatestCiRunForSha(api, sha) {
-  if (typeof api?.listWorkflowRunsForSha !== 'function') return null;
   const runs = await api.listWorkflowRunsForSha('ci.yml', sha);
   if (!runs.length) return null;
   return [...runs].sort((a, b) => Number(b.id || 0) - Number(a.id || 0))[0];
@@ -293,16 +273,14 @@ async function collectFailureDetails(api, sha, targetUrl) {
   }
   let jobs = [];
   const logsByJob = {};
-  if (runId && typeof api?.listWorkflowRunJobs === 'function') {
+  if (runId) {
     jobs = await api.listWorkflowRunJobs(runId).catch(() => []);
-    if (typeof api?.downloadJobLogs === 'function') {
-      const failedJobs = jobs.filter((j) => j && ['failure', 'timed_out', 'cancelled'].includes(j.conclusion) && j.name !== 'report-status');
-      for (const job of failedJobs.slice(0, 3)) {
-        try {
-          logsByJob[job.id] = await api.downloadJobLogs(job.id);
-        } catch {
-          // 日志拉取失败时退回仅按步骤名分类
-        }
+    const failedJobs = jobs.filter((j) => j && ['failure', 'timed_out', 'cancelled'].includes(j.conclusion) && j.name !== 'report-status');
+    for (const job of failedJobs.slice(0, 3)) {
+      try {
+        logsByJob[job.id] = await api.downloadJobLogs(job.id);
+      } catch {
+        // 日志拉取失败时退回仅按步骤名分类
       }
     }
   }
@@ -312,33 +290,37 @@ async function collectFailureDetails(api, sha, targetUrl) {
 }
 
 async function readHeadAndConsecutiveCiFixes(api, prNumber, sha) {
-  let headCommit = null;
-  let consecutiveCiFixes = 0;
-  let chainKnown = false;
-  if (typeof api?.listPullCommits === 'function') {
-    const rows = await api.listPullCommits(prNumber).catch(() => null);
-    if (Array.isArray(rows) && rows.length) {
-      const bySha = new Map(rows.filter((r) => r?.sha).map((r) => [r.sha, r]));
-      if (bySha.has(sha)) {
-        const chain = [];
-        const visited = new Set();
-        let cur = sha;
-        while (cur && bySha.has(cur) && !visited.has(cur)) {
-          visited.add(cur);
-          const row = bySha.get(cur);
-          chain.push(row);
-          cur = Array.isArray(row.parents) && row.parents[0]?.sha ? row.parents[0].sha : '';
-        }
-        headCommit = chain[0] || null;
-        consecutiveCiFixes = countConsecutiveCiFixes(chain);
-        chainKnown = true;
-      }
-    }
+  const rows = await api.listPullCommits(prNumber).catch(() => null);
+  if (!Array.isArray(rows) || !rows.length) {
+    return { headCommit: null, consecutiveCiFixes: 0 };
   }
-  if (!headCommit && typeof api?.getCommit === 'function') {
-    headCommit = await api.getCommit(sha).catch(() => null);
+  const bySha = new Map(rows.filter((r) => r?.sha).map((r) => [r.sha, r]));
+  if (!bySha.has(sha)) {
+    return { headCommit: null, consecutiveCiFixes: 0 };
   }
-  return { headCommit, consecutiveCiFixes, chainKnown };
+  const chain = [];
+  const visited = new Set();
+  let cur = sha;
+  while (cur && bySha.has(cur) && !visited.has(cur)) {
+    visited.add(cur);
+    const row = bySha.get(cur);
+    chain.push(row);
+    cur = Array.isArray(row.parents) && row.parents[0]?.sha ? row.parents[0].sha : '';
+  }
+  return {
+    headCommit: chain[0] || null,
+    consecutiveCiFixes: countConsecutiveCiFixes(chain),
+  };
+}
+
+/** 先查已有 PR 评论中是否已存在指定 marker，避免同一红灯 SHA 重复刷屏。 */
+export async function commentOnce(api, prNumber, marker, body) {
+  const comments = await api.listIssueComments(prNumber).catch(() => null);
+  if (Array.isArray(comments) && comments.some((c) => String(c?.body || '').startsWith(`${marker}\n`))) {
+    return false;
+  }
+  await api.commentIssue(prNumber, `${marker}\n${body}`);
+  return true;
 }
 
 /**
@@ -434,7 +416,7 @@ export async function waitForCodeCi({
     if (ciStatus?.state === 'failure' || (latestRun?.status === 'completed' && latestRun?.conclusion === 'failure')) {
       const targetUrl = ciStatus?.target_url || latestRun?.html_url || '';
       const details = await collectFailureDetails(api, sha, targetUrl);
-      const { headCommit, consecutiveCiFixes, chainKnown } = await readHeadAndConsecutiveCiFixes(api, prNumber, sha);
+      const { headCommit, consecutiveCiFixes } = await readHeadAndConsecutiveCiFixes(api, prNumber, sha);
       const botCommit = isBotCommit(headCommit);
 
       // 维护者手动触发的 review_pr（含 full_review）一律直接拦截提示，不反向触发自动自修。
@@ -453,12 +435,12 @@ export async function waitForCodeCi({
         };
       }
 
-      // 自动发布链：提交身份无法读取时按 Fail-Closed 阻塞并告警，不误判为人工提交。
+      // 自动发布链：提交身份或提交链无法核实时统一 Fail-Closed 阻塞并告警，不误判为人工提交、不突破连续上限。
       if (!headCommit) {
         return {
           decision: 'blocked',
           alert_kind: 'ci_wait_failed',
-          reason: `无法读取当前提交 \`${sha.slice(0, 7)}\` 的提交身份，已按 Fail-Closed 阻塞并跳过双审`,
+          reason: `无法核实当前提交 \`${sha.slice(0, 7)}\` 的提交身份或提交链，已按 Fail-Closed 阻塞并跳过双审`,
           category: details.classification.category,
           is_bot_commit: null,
           consecutive_ci_fixes: consecutiveCiFixes,
@@ -490,20 +472,6 @@ export async function waitForCodeCi({
           decision: 'blocked',
           alert_kind: alertKind,
           reason: details.classification.reason,
-          category: details.classification.category,
-          is_bot_commit: true,
-          consecutive_ci_fixes: consecutiveCiFixes,
-          run_url: details.runUrl,
-          sha,
-        };
-      }
-
-      // 当前提交为 CI 自修但提交链不可读，无法核实连续自修次数 → Fail-Closed 按上限硬停。
-      if (isCiFixCommit(headCommit) && !chainKnown) {
-        return {
-          decision: 'blocked',
-          alert_kind: 'ci_fix_exhausted',
-          reason: '当前提交为 CI 自修提交但无法读取提交链核实连续自修次数，已按 Fail-Closed 停止自修并交由维护者处理',
           category: details.classification.category,
           is_bot_commit: true,
           consecutive_ci_fixes: consecutiveCiFixes,
@@ -589,13 +557,15 @@ async function main() {
       run_url: result.run_url,
       summary: result.summary,
     }, null, 2)}\n`);
-    await api.commentIssue(prNumber, [
+    await commentOnce(
+      api,
+      prNumber,
       `<!-- tri-agent-ci-fix:${sha}:${result.ci_fix_number} -->`,
       `当前提交 \`${sha.slice(0, 7)}\` CI 未通过（${result.reason}），已跳过双审并启动本轮第 ${result.ci_fix_number}/${result.max_ci_fixes} 次 CI 自动修复（不消耗评审修订额度）。${result.run_url ? ` [CI 运行记录](${result.run_url})` : ''}`,
-    ].join('\n'));
+    );
   }
   if (result.decision === 'blocked' && result.post_hint && result.hint_message) {
-    await api.commentIssue(prNumber, `<!-- tri-agent-ci-blocked:${sha} -->\n${result.hint_message}`);
+    await commentOnce(api, prNumber, `<!-- tri-agent-ci-blocked:${sha} -->`, result.hint_message);
   }
 
   writeGitHubOutput({

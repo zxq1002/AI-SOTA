@@ -291,7 +291,7 @@ async function readPreviousBlocking(api, pr, classification, reviewers, commitCa
     }
   }
   if (!latestSha) return null;
-  return { sha: latestSha, sources, blocking, _verdicts: verdicts };
+  return { sha: latestSha, sources, blocking, verdicts };
 }
 
 function projectVersion() {
@@ -1175,9 +1175,9 @@ export async function prepare(args, options = {}) {
     if (!fullReview && toRun.length) {
       const prevReview = await readPreviousBlocking(api, pr, classification, reviewers, commitCache);
       if (prevReview) {
-        const { _verdicts, ...publicPrev } = prevReview;
+        const { verdicts, ...publicPrev } = prevReview;
         context.previous_review = publicPrev;
-        context.previous_review_verdicts = _verdicts;
+        context.previous_review_verdicts = verdicts;
       } else {
         context.previous_review = null;
       }

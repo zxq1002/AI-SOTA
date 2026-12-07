@@ -156,10 +156,11 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 |---|---|---|
 | `prepare` | GitHub-hosted | `contents: read`、`pull-requests: read`、`issues: read`、`actions: write`、`statuses: read` |
 | `build` / `review` / `revise` / `ci-fix` | 自托管 | `contents: read`，`persist-credentials: false` |
-| `wait-ci` | GitHub-hosted | `contents: read`、`pull-requests: read`、`issues: write`、`statuses: read`、`actions: read` |
-| `publish` / `publish-revision` / `publish-ci-fix` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: read`、`actions: write` |
+| `wait-ci` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: write`、`statuses: read`、`actions: read` |
+| `publish` / `publish-revision` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: read`、`actions: write` |
+| `publish-ci-fix` | GitHub-hosted | `contents: write`、`pull-requests: write`、`issues: write`、`actions: write` |
 | `archive` | GitHub-hosted | `contents: read`、`pull-requests: write`、`issues: write`、`actions: write` |
-| `dispatch-review` / `dispatch-ci-recheck` | GitHub-hosted | `pull-requests: write`、`issues: write`、`actions: write` |
+| `dispatch-review` | GitHub-hosted | `pull-requests: write`、`issues: write`、`actions: write` |
 | `tri-agent-gate / evaluate-gate` | GitHub-hosted | `contents: read`、`statuses: write`、`pull-requests: write`、`issues: read`、`actions: write` |
 | `ci / report-status` | GitHub-hosted | `pull-requests: read`、`statuses: write`、`actions: write` |
 | `tri-agent-auto / dispatch` | GitHub-hosted | `contents: read`、`pull-requests: write`、`statuses: read`、`issues: write`、`actions: write` |
@@ -225,7 +226,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 ## 5. 自动修订、重审与断点续做
 
 - 每次都以当前 SHA 的两家有效回执判定。任一家缺席或失败就暂停，现有有效批准可由 `review_pr` 补审复用。
-- **Code 阶段外部 CI 先行与有界自修**：Code 阶段自动发布链（`publish`、`publish-revision`、`publish-ci-fix` 经 `ci_recheck=true`）在启动双审前必须经 `wait-ci` 等待当前精确 `head_sha` 的 `ci.yml` 通过，并将精确 `head_sha` 与运行链接经 `CI_STATUS` 传入 `review-code.md`。等待仅保留两类终态：① 等待期间 PR `head_sha` 前进 → 静默非失败态中止（exit 0，不告警、不评论、不双审）；② CI 被取消 / 瞬态接口重试耗尽 / 超时 → Fail-Closed 阻塞并发送 `ci_wait_failed` 告警。跳过双审时不产出双审汇总评论、不刷新 `tri-agent-gate`。仅自动发布链且当前提交严格为机器人身份（`author` 与 `committer` 均为 `tri-agent[bot] <tri-agent[bot]@users.noreply.github.com>`，仅 `Tri-Agent-*` trailer 不算数）、且失败属于可自修代码/测试/自检类时，允许本轮最多连续 **2 次** CI 自动修复（自上次非 `ci-fix` 提交起计数，独立于 `max_auto_revisions: 2`）；维护者手动 `review_pr`（含 `full_review`）、人工提交、`check:sensitive` 敏感扫描失败（`ci_sensitive_failed`）、基础设施/依赖/未知失败（`ci_non_fixable_failed`）及本轮连续自修耗尽（`ci_fix_exhausted`）一律硬停不自修。CI 自修补丁执行反作弊硬校验，禁止删除已有测试文件或在测试中新增 `.skip(` / `skip: true` / `test.todo(` / `@unittest.skip` / `@pytest.mark.skip` / `skipTest(`。
+- **Code 阶段外部 CI 先行与有界自修**：Code 阶段自动发布链（`publish`、`publish-revision`、`publish-ci-fix` 经 `ci_recheck=true`）在启动双审前必须经 `wait-ci` 等待当前精确 `head_sha` 的 `ci.yml` 通过，并将精确 `head_sha` 与运行链接经 `CI_STATUS` 传入 `review-code.md`。`wait-ci` 最长占用 PR 级并发组（`cancel-in-progress: false`）25 分钟，期间同 PR 仅保留 1 个 pending 槽位，连续重复触发可能互相顶掉排队项。等待仅保留两类终态：① 等待期间 PR `head_sha` 前进 → 静默非失败态中止（exit 0，不告警、不评论、不双审）；② CI 被取消 / 瞬态接口重试耗尽 / 超时 → Fail-Closed 阻塞并发送 `ci_wait_failed` 告警。跳过双审时不产出双审汇总评论、不刷新 `tri-agent-gate`。仅自动发布链且当前提交严格为机器人身份（`author` 与 `committer` 均为 `tri-agent[bot] <tri-agent[bot]@users.noreply.github.com>`，仅 `Tri-Agent-*` trailer 不算数）、且失败属于可自修代码/测试/自检类时，允许本轮最多连续 **2 次** CI 自动修复（自上次非 `ci-fix` 提交起计数，独立于 `max_auto_revisions: 2`）；维护者手动 `review_pr`（含 `full_review`）、人工提交、`check:sensitive` 敏感扫描失败（`ci_sensitive_failed`）、基础设施/依赖/未知失败（`ci_non_fixable_failed`）及本轮连续自修耗尽（`ci_fix_exhausted`）一律硬停不自修。CI 自修补丁执行反作弊硬校验，禁止删除已有测试文件或在测试中新增 `.skip(` / `skip: true` / `test.todo(` / `@unittest.skip` / `@pytest.mark.skip` / `skipTest(`。
 - 收齐后仍有阻塞且额度未用尽，原 Builder 定向修订。设计 PR 与代码 PR 各有 **2 次**，从创建 PR 时的初始 SHA 之后开始统计成功推送的修订提交。复用旧分支新开 PR 从 0 开始。同一 PR 关闭后重开沿用原次数。空补丁、推送失败、CI 自动修复、仅补审和归档重跑均不计数。
 - 方案和代码的自动修订复审读取上轮有效回执中的阻塞意见作为核对线索，仍独立审核新 SHA。每条阻塞意见需说明触发路径、实际后果和最小修正方式。
 - **Design → Code 统一交接（`readDesignHandoff`）**：标准 Code 通道的首次开发（`implement_code`）、断点续做（复用 `existingPr`）与独立代码复审（`review_pr`）统一回查已合并 Design PR 最终受审 `head.sha` 与权威回执（优先沿方案文件引入提交定位，无法确认来源 PR 即按交接状态未知保持阻塞）：先读取权威回执，若双审直接通过且无阻塞则直接交接 `suggestions`（不受评论接口瞬态故障阻断），读取失败时仅在非 `converge` 放行且 `tri-agent-gate` 确认为双绿后降级并显式记录原因；若回执仍有未关闭 `blocking` 且为 `/tri-agent converge` 放行（无后续同 SHA 全量复审作废），自动固化全部未关闭项至 `.tri-agent/design-handoff/converge-blocking.json`（提示词长度截断仅影响展示，Code Builder/Reviewer 须直接读取该本地完整清单逐项核验）；瞬态 API/网络失败执行有界重试，仍无法取得完整权威回执或确认放行状态时按 Fail-Closed 阻塞 `prepare`（输出 `handoff_blocked=true` 并由 `notify-stalled` 发送 `design_handoff_failed` 告警）。

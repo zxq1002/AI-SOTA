@@ -47,7 +47,7 @@ on:
         type: boolean
         default: false
       ci_recheck:
-        description: 内部自动接力标记（publish-revision / publish-ci-fix 重入 CI 等待时置 true；手工触发保持 false）
+        description: 内部自动接力专用，禁止手工勾选（publish-revision / publish-ci-fix 重入 CI 等待时自动置 true）
         required: false
         type: boolean
         default: false
@@ -529,7 +529,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      issues: read
+      issues: write
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -572,33 +572,12 @@ jobs:
             --patch ".tri-agent/ci-fix/change.patch" \
             --context ".tri-agent/context.json"
 
-  dispatch-ci-recheck:
-    name: dispatch CI recheck
-    needs: [prepare, publish-ci-fix]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.publish-ci-fix.result == 'success' && needs.publish-ci-fix.outputs.publish_result == 'published' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: write
-      issues: write
-      actions: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          fetch-depth: 1
-          persist-credentials: false
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '26'
-
       - name: 重入精确 head_sha 的 CI 等待
+        if: steps.publish_ci_fix.outputs.publish_result == 'published'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PR: ${{ needs.publish-ci-fix.outputs.pr_number }}
-          SHA: ${{ needs.publish-ci-fix.outputs.head_sha }}
+          PR: ${{ steps.publish_ci_fix.outputs.pr_number }}
+          SHA: ${{ steps.publish_ci_fix.outputs.head_sha }}
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
         run: |
           node scripts/ci/tri-agent-control.mjs dispatch-review \
