@@ -8,7 +8,8 @@ import { html } from '../src/lib/html.js';
 import { config } from '../src/config.js';
 import { headlineHtml, homePage, reportPage, aboutPage } from '../src/views/public.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
-import { topicsAdminPage, WORKER_STAGE_NAMES } from '../src/views/admin-topics.js';
+import { topicsAdminPage, topicAdminPage, WORKER_STAGE_NAMES } from '../src/views/admin-topics.js';
+import { topicDetailPage } from '../src/views/topics.js';
 
 const render = (v) => String(html`${v}`);
 
@@ -62,6 +63,66 @@ test('执行器状态保留阶段、工具、额度与部署信息，离线时�
   assert.match(idle, /未记录（部署时未同步讨论组项目）/);
   assert.ok(!idle.includes('当前阶段与工具'));
   assert.match(renderWorker(null), /尚未收到讨论执行器的心跳/);
+});
+
+test('翻译解读任务不展示讨论进度，讨论目录统一移至状态区域', () => {
+  const stages = JSON.stringify({ stages: [{ key: 'fetch', name: '抓取原文', status: 'done', summary: '已抓取' }] });
+  const base = {
+    id: 1, public_id: 'p-204', title: '翻译解读测试', body: '正文', email: 'read@example.com',
+    created_at: '2026-12-01T00:00:00Z', status: 'discussing', progress: stages, workdir: 'debates/204-interpretation',
+  };
+  const interp = { ...base, kind: 'interpretation', source_snapshot: '{}' };
+  const council = { ...base, id: 2, public_id: 'p-205', kind: 'discussion' };
+
+  const interpDetail = String(topicDetailPage({ topic: interp, events: [] }));
+  assert.doesNotMatch(interpDetail, /讨论进度/);
+  assert.doesNotMatch(interpDetail, /class="topic-stages"/);
+  // 仅管理员在状态区域看到执行器目录，持访问码的普通提交人不可见
+  assert.doesNotMatch(interpDetail, /讨论目录/);
+
+  const interpAdminDetail = String(topicDetailPage({ topic: interp, events: [], isAdmin: true }));
+  assert.doesNotMatch(interpAdminDetail, /讨论进度/);
+  assert.doesNotMatch(interpAdminDetail, /class="topic-stages"/);
+  assert.match(interpAdminDetail, /讨论目录 <code>debates\/204-interpretation<\/code>/);
+
+  const councilDetail = String(topicDetailPage({ topic: council, events: [] }));
+  assert.match(councilDetail, /<h2>讨论进度<\/h2>/);
+  assert.match(councilDetail, /class="topic-stages"/);
+  assert.doesNotMatch(councilDetail, /讨论目录/);
+
+  const councilAdminDetail = String(topicDetailPage({ topic: council, events: [], isAdmin: true }));
+  assert.match(councilAdminDetail, /<h2>讨论进度<\/h2>/);
+  assert.match(councilAdminDetail, /class="topic-stages"/);
+  assert.match(councilAdminDetail, /讨论目录 <code>debates\/204-interpretation<\/code>/);
+
+  const interpAdmin = String(topicAdminPage({ topic: interp, events: [], csrf: 'c', worker: null }));
+  assert.doesNotMatch(interpAdmin, /<h2>讨论进度<\/h2>/);
+  assert.doesNotMatch(interpAdmin, /class="topic-stages"/);
+  assert.match(interpAdmin, /讨论目录：<code class="inline">debates\/204-interpretation<\/code>/);
+
+  const councilAdmin = String(topicAdminPage({ topic: council, events: [], csrf: 'c', worker: null }));
+  assert.match(councilAdmin, /<h2>讨论进度<\/h2>/);
+  assert.match(councilAdmin, /class="topic-stages"/);
+  assert.match(councilAdmin, /讨论目录：<code class="inline">debates\/204-interpretation<\/code>/);
+
+  // 翻译解读隐藏阶段列表后，等待额度/环境的提示仍保留在后台状态区域
+  const waitingProgress = JSON.stringify({
+    stages: [{ key: 'fetch', name: '抓取原文', status: 'waiting', summary: '等待额度' }],
+    waiting: { kind: 'quota', reason: 'OpenCode 额度不足', until: '2026-12-08T12:00:00Z' },
+  });
+  const interpWaitingAdmin = String(topicAdminPage({
+    topic: { ...interp, progress: waitingProgress }, events: [], csrf: 'c', worker: null,
+  }));
+  assert.doesNotMatch(interpWaitingAdmin, /<h2>讨论进度<\/h2>/);
+  assert.doesNotMatch(interpWaitingAdmin, /class="topic-stages"/);
+  assert.match(interpWaitingAdmin, /OpenCode 额度不足/);
+  assert.match(interpWaitingAdmin, /预计 .* 继续/);
+
+  // 无 workdir 时状态区域隐藏讨论目录，不输出空占位
+  const noWorkdirDetail = String(topicDetailPage({ topic: { ...interp, workdir: null }, events: [], isAdmin: true }));
+  assert.doesNotMatch(noWorkdirDetail, /讨论目录/);
+  const noWorkdirAdmin = String(topicAdminPage({ topic: { ...council, workdir: null }, events: [], csrf: 'c', worker: null }));
+  assert.doesNotMatch(noWorkdirAdmin, /讨论目录/);
 });
 
 test('关于页按锁定规约展示固定五席、强度与有效复审门槛，去除旧试点说明', () => {

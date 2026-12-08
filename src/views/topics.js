@@ -273,6 +273,7 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, e
       <span>提交于 ${dateTime(topic.created_at)}</span>
       ${topic.started_at ? html`<span>开始于 ${dateTime(topic.started_at)}</span>` : ''}
       ${topic.finished_at ? html`<span>结束于 ${dateTime(topic.finished_at)}</span>` : ''}
+      ${isAdmin && topic.workdir ? html`<span>讨论目录 <code>${topic.workdir}</code></span>` : ''}
     </div>
     ${position ? queueScope() : ''}
   </div>
@@ -301,7 +302,7 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, e
   </div>
   <aside class="topic-side">
     ${waiting ? html`<div class="notice-msg is-wait">${waiting.kind === 'env' ? `${waiting.reason || '讨论环境需要维护，暂停中'}，修复后自动继续。` : `${waiting.reason || '等待额度重置'}，预计 ${dateTime(waiting.until)} 继续。`}</div>` : ''}
-    ${stageList(progress) ? html`<section class="topic-card"><h2>讨论进度</h2>${topic.status === 'discussing' ? activityBlock(progress.activity) : ''}${stageList(progress)}</section>` : ''}
+    ${topic.kind !== 'interpretation' && stageList(progress) ? html`<section class="topic-card"><h2>讨论进度</h2>${topic.status === 'discussing' ? activityBlock(progress.activity) : ''}${stageList(progress)}</section>` : ''}
     <section class="topic-card">
       <h2>动态</h2>
       <ol class="topic-events">${[...events].reverse().map((e) => html`<li class="te-${e.kind}"><time>${dateTime(e.at)}</time><div class="evt-body">${eventMessage(e.message)}</div></li>`)}</ol>

@@ -1015,6 +1015,7 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .topic-item h3 { margin: 0 0 6px; font-family: var(--font-serif); font-weight: 700; font-size: var(--fs-lg); line-height: 1.45; overflow-wrap: anywhere; }
 .ti-main { min-width: 0; }
 .ti-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: var(--fs-sm); color: var(--muted); }
+.ti-meta code { font-family: var(--font-mono); overflow-wrap: anywhere; }
 .ti-actions { display: flex; gap: 8px; flex: none; }
 .topic-pending { margin-top: 16px; }
 .topic-status { display: inline-flex; align-items: center; height: 24px; padding: 0 10px; border-radius: 999px; font-size: var(--fs-xs); font-weight: 600; background: var(--surface-2); color: var(--ink-2); }
