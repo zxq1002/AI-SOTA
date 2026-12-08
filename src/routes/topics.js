@@ -3,6 +3,7 @@ import { UserError } from '../services/store.js';
 import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX, rejectDeadline, canResubmit, canWithdraw } from '../services/topics.js';
 import { createRateLimiter, clientKey, safeEqual, sha256 } from '../lib/auth.js';
 import { renderMarkdown } from '../lib/markdown.js';
+import { dateTime } from '../lib/html.js';
 import * as tv from '../views/topics.js';
 import * as atv from '../views/admin-topics.js';
 import * as mail from '../lib/topic-mail.js';
@@ -554,6 +555,67 @@ export function createTopicRoutes(d) {
       try { return JSON.parse(store.db.getMeta('worker_status') || 'null'); } catch { return null; }
     };
     const runnerOptions = () => resolveInterpretationRunners({ discussionModels, worker: workerStatus() });
+
+    // 只读读取执行器最近一次心跳中的 preflight 快照，白名单字段与长度上限避免回显未清洗的上报内容。
+    const workerPreflight = () => {
+      const status = workerStatus();
+      const pf = status && typeof status.preflight === 'object' ? status.preflight : null;
+      return pf && typeof pf === 'object' && !Array.isArray(pf) ? pf : null;
+    };
+    const preflightText = (value, max) => typeof value === 'string' ? value.slice(0, max) : '';
+    const runnerPreflightSnapshot = (runnerType) => {
+      const name = Object.hasOwn(atv.RUNNER_PREFLIGHT_NAMES, runnerType) ? atv.RUNNER_PREFLIGHT_NAMES[runnerType] : '';
+      if (!name) throw new UserError('未知的执行器', 400);
+      const pf = workerPreflight();
+      const providers = pf?.providers && typeof pf.providers === 'object' && !Array.isArray(pf.providers) ? pf.providers : {};
+      const provider = providers[name];
+      const found = !!provider && typeof provider === 'object' && !Array.isArray(provider);
+      const at = preflightText(pf?.at, 40);
+      const level = found && Number.isInteger(provider.level) ? provider.level : null;
+      return {
+        runner: runnerType, provider: name, found, level,
+        label: found ? preflightText(provider.label, 80) : '',
+        checkedAt: found ? preflightText(provider.checkedAt, 40) || at : '',
+        checkedAtText: found ? dateTime(preflightText(provider.checkedAt, 40) || at) : '',
+        lines: found && Array.isArray(provider.lines)
+          ? provider.lines.slice(0, 12).map((line) => String(line ?? '').slice(0, 500))
+          : [],
+        at,
+        atText: dateTime(at),
+        conclusion: preflightText(pf?.conclusion, 500),
+        code: pf && Number.isFinite(pf.code) ? pf.code : null,
+        mode: topics.getMaintenanceGate().mode,
+        updatedAt: new Date().toISOString(),
+      };
+    };
+    const adminBack = (req) => {
+      const referer = req.headers.referer;
+      if (referer) {
+        try {
+          const u = new URL(referer, 'http://admin.invalid');
+          if (u.pathname.startsWith('/admin')) return u.pathname + u.search;
+        } catch { /* 忽略非法来源，回到议题列表 */ }
+      }
+      return '/admin/topics';
+    };
+
+    admin.get('/admin/topics/worker/preflight', async (req) => runnerPreflightSnapshot(String(req.query.runner || '')));
+
+    // 手工刷新额度快照：只重新读取最近心跳，不写库、不触发模型调用；维护/验收模式仍允许只读刷新。
+    // 定向预检仍由执行器在阶段开始前运行，Web 进程不直接启动额度脚本或模型。
+    admin.post('/admin/topics/worker/preflight/refresh', async (req, reply) => {
+      const runner = String(req.body?.runner || '');
+      const snapshot = runner ? runnerPreflightSnapshot(runner) : null;
+      const gate = topics.getMaintenanceGate();
+      const hasSnapshot = snapshot ? snapshot.found : !!workerPreflight();
+      const detail = snapshot?.found
+        ? (snapshot.checkedAt ? `，检查于 ${snapshot.checkedAt}` : '')
+        : runner ? '，暂无该 Runner 的检查记录' : '';
+      const maintenance = gate.mode === 'maintenance' ? '（系统维护中，仅刷新只读快照）' : '';
+      setFlash(reply, hasSnapshot ? 'ok' : 'warn',
+        hasSnapshot ? `已刷新额度快照${detail}${maintenance}` : '尚未收到执行器心跳或额度快照，暂无可刷新的内容');
+      return back(reply, adminBack(req));
+    });
 
     admin.get('/admin/reports/:id/review', async (req, reply) => {
       const report = store.getReport(req.params.id);

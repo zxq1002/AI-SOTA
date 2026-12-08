@@ -60,6 +60,70 @@ after(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
+test('Runner 额度快照查询与刷新：管理员按 Runner 读取心跳 preflight，CSRF/同源/维护门禁不绕过', async () => {
+  const { app, db } = await makeApp();
+  const { cookie, csrf } = await adminCookie(app);
+  const checkedAt = '2026-12-08T03:04:00Z';
+  await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers: worker, payload: {
+    version: '1.0', state: 'idle', message: '空闲',
+    preflight: { at: '2026-12-08T03:00:00Z', code: 0, conclusion: '可以开始', providers: {
+      Claude: { level: 0, label: '✅ 可用', checkedAt, lines: ['5 小时窗口：已用 20% ✅'] },
+      Codex: { level: 2, label: '⛔ 不可用', checkedAt, lines: ['<b>7 天窗口</b>：已用 97% ⛔'] },
+    } },
+  } });
+
+  // 未登录不得读取额度快照。
+  assert.equal((await app.inject({ url: '/admin/topics/worker/preflight?runner=codex' })).statusCode, 302);
+  const read = await app.inject({ url: '/admin/topics/worker/preflight?runner=codex', cookies: { rs_sess: cookie } });
+  assert.equal(read.statusCode, 200);
+  const snapshot = read.json();
+  assert.equal(snapshot.runner, 'codex');
+  assert.equal(snapshot.provider, 'Codex');
+  assert.equal(snapshot.found, true);
+  assert.equal(snapshot.level, 2);
+  assert.equal(snapshot.checkedAt, checkedAt);
+  assert.deepEqual(snapshot.lines, ['<b>7 天窗口</b>：已用 97% ⛔']);
+  assert.equal(snapshot.at, '2026-12-08T03:00:00Z');
+  assert.equal(snapshot.mode, 'normal');
+  assert.ok(!('providers' in snapshot), '只回显所选 Runner，不整包回传心跳');
+
+  const unknown = await app.inject({ url: '/admin/topics/worker/preflight?runner=evil', cookies: { rs_sess: cookie } });
+  assert.equal(unknown.statusCode, 400);
+
+  // 刷新入口要求 CSRF 与会话绑定，并校验 Origin。
+  const noCsrf = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: form, cookies: { rs_sess: cookie }, payload: 'runner=codex' });
+  assert.equal(noCsrf.statusCode, 403);
+  const crossOrigin = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, origin: 'https://evil.test' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf, runner: 'codex' }).toString() });
+  assert.equal(crossOrigin.statusCode, 403);
+
+  // 正常刷新仅重新读取当前心跳快照，回到来源页并显示检查时间。
+  const before = db.getMeta('worker_status');
+  const refresh = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, referer: 'https://reports.test/admin/topics' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf, runner: 'codex' }).toString() });
+  assert.equal(refresh.statusCode, 303);
+  assert.equal(refresh.headers.location, '/admin/topics');
+  assert.equal(db.getMeta('worker_status'), before, '只读刷新不改变心跳快照');
+  const flash = refresh.cookies.find((c) => c.name === 'rs_flash').value;
+  const flashed = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie, rs_flash: flash } });
+  assert.match(flashed.body, /已刷新额度快照.*检查于 2026-12-08T03:04:00Z/);
+
+  // 执行器面板的刷新按钮不指定 Runner，同样回到来源页。
+  const generic = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, referer: 'https://reports.test/admin/topics' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf }).toString() });
+  assert.equal(generic.statusCode, 303);
+  assert.equal(generic.headers.location, '/admin/topics');
+
+  // 维护模式下仍允许只读刷新，但明确提示不触发执行器动作；实际审批仍受既有门禁阻断。
+  await post(app, '/admin/settings/maintenance', { _csrf: csrf, mode: 'maintenance' }, { rs_sess: cookie });
+  const maintenance = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, referer: 'https://reports.test/admin/topics' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf, runner: 'codex' }).toString() });
+  assert.equal(maintenance.statusCode, 303);
+  const maintenanceFlash = maintenance.cookies.find((c) => c.name === 'rs_flash').value;
+  const maintenancePage = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie, rs_flash: maintenanceFlash } });
+  assert.match(maintenancePage.body, /系统维护中，仅刷新只读快照/);
+  const maintenanceRead = await app.inject({ url: '/admin/topics/worker/preflight?runner=codex', cookies: { rs_sess: cookie } });
+  assert.equal(maintenanceRead.json().mode, 'maintenance');
+  const blockedApprove = await post(app, '/admin/topics/1/approve', { _csrf: csrf }, { rs_sess: cookie });
+  assert.equal(blockedApprove.statusCode, 503);
+});
+
 test('邮箱脱敏与校验、访问码格式', () => {
   assert.equal(maskEmail('zxq1002@gmail.com'), 'zx***@g***.com');
   assert.equal(maskEmail('a@b.cn'), 'a***@b***.cn');

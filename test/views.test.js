@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import { html } from '../src/lib/html.js';
+import { html, dateTime } from '../src/lib/html.js';
 import { config } from '../src/config.js';
 import { headlineHtml, homePage, reportPage, aboutPage } from '../src/views/public.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
@@ -147,6 +147,62 @@ test('后台议题列表按类型显示研讨议题、翻译解读标签，报�
   assert.doesNotMatch(rowOf('报告再审议'), /研讨议题|翻译解读/);
   // 类型标签与既有“已隐藏”标签并存，沿用同一 badge 样式
   assert.match(rowOf('隐藏议题'), /<span class="badge">研讨议题<\/span> <span class="badge off">已隐藏<\/span>/);
+});
+
+test('审批 Runner 下拉展示额度摘要，选择后展示该 Runner 的检查时间与明细', () => {
+  const checkedAt = '2026-12-08T02:30:00Z';
+  const pf = {
+    at: '2026-12-08T02:00:00Z', conclusion: '可以开始', providers: {
+      Claude: { level: 0, label: '✅ 可用', checkedAt, lines: ['5 小时窗口：已用 12% ✅'] },
+      Codex: { level: 2, label: '⛔ 不可用', checkedAt: '2026-12-08T02:31:00Z', lines: ['7 天窗口：已用 97% ⛔'] },
+    },
+  };
+  const worker = { at: new Date().toISOString(), preflight: pf };
+  const options = [
+    { runnerType: 'claude', label: 'Claude', enabled: true, binding: { modelId: 'claude-sonnet-5-5' } },
+    { runnerType: 'codex', label: 'Codex', enabled: true, binding: { modelId: 'gpt-6.1-sol' } },
+    { runnerType: 'agy', label: 'Antigravity', enabled: false, reason: '未登录' },
+    { runnerType: 'opencode', label: 'OpenCode', enabled: true, binding: { modelId: 'opencode-go/glm-5.3' } },
+  ];
+  const base = {
+    id: 1, public_id: 'p-206', title: '翻译解读', body: '正文', email: 'read@example.com',
+    created_at: '2026-12-08T00:00:00Z', kind: 'interpretation', source_snapshot: '{}',
+  };
+  const pending = String(topicAdminPage({
+    topic: { ...base, status: 'pending' }, events: [], csrf: 'c', worker, runnerOptions: options,
+  }));
+  // 下拉选项在选择前即显示每家最近一次额度结论；未检查的 Runner 明确标注。
+  const optionText = (runner) => (pending.match(new RegExp(`<option value="${runner}"[^>]*>([^<]*)</option>`)) || [])[1] || '';
+  assert.match(optionText('claude'), /✅ 可用/);
+  assert.match(optionText('codex'), /⛔ 不可用/);
+  assert.match(optionText('agy'), /额度未检查/);
+  assert.match(optionText('opencode'), /额度未检查/);
+  assert.match(pending, /data-runner-select/);
+  assert.match(pending, /data-runner-preflight/);
+  assert.match(pending, /data-preflight-runner-block="codex"/);
+  assert.ok(pending.includes(dateTime(checkedAt)), '展示条目级检查时间');
+  assert.match(pending, /7 天窗口：已用 97% ⛔/);
+  const list = String(topicsAdminPage({ rows: [], counts: {}, smtp: true, csrf: 'c', worker }));
+  assert.match(list, /手工刷新额度/);
+  assert.match(list, /action="\/admin\/topics\/worker\/preflight\/refresh"/);
+
+  // 默认未选 Runner 时四个条目均隐藏；重排预选 Codex 时只展开 Codex。
+  for (const type of ['claude', 'codex', 'agy', 'opencode']) {
+    assert.match(pending, new RegExp(`data-preflight-runner-block="${type}" hidden`), `${type} 默认隐藏`);
+  }
+  const requeue = String(topicAdminPage({
+    topic: { ...base, status: 'failed', runner_type: 'codex' }, events: [], csrf: 'c', worker, runnerOptions: options,
+  }));
+  assert.match(requeue, /<div data-preflight-runner-block="codex">/);
+  assert.match(requeue, /<div data-preflight-runner-block="claude" hidden>/);
+  assert.match(requeue, /7 天窗口：已用 97% ⛔/);
+
+  // 没有心跳或该 Runner 未检查时仍能明确展示，不套用其他 Runner 的时间。
+  const missing = String(topicAdminPage({
+    topic: { ...base, status: 'pending' }, events: [], csrf: 'c', worker: null, runnerOptions: options,
+  }));
+  assert.match(missing, /额度未检查/);
+  assert.match(missing, /暂无该 Runner 的额度检查记录/);
 });
 
 test('关于页按锁定规约展示固定五席、强度与有效复审门槛，去除旧试点说明', () => {

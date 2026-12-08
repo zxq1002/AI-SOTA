@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.58.4 · 更新日期 2026-12-08 · 返回 [README](README.md)
+> 当前版本 v1.58.5 · 更新日期 2026-12-08 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.58.5 | 2026-12-08 | 后台审批 Runner 选择展示额度并支持手工刷新额度快照（Issue #206，Relates to #206）：翻译解读审批/重排的 Runner 下拉选项附带各 Runner 最近一次额度结论，选择后展示该 Runner 的检查时间与明细，缺历史时明确“未检查”；“讨论执行器”面板新增“手工刷新额度”按钮，重新读取执行器最近一次心跳中的 `preflight` 快照后回到原页面。新增只读查询 `GET /admin/topics/worker/preflight?runner=<claude|codex|agy|opencode>` 与刷新入口 `POST /admin/topics/worker/preflight/refresh`，沿用后台会话、同源与 CSRF 校验，维护/验收模式下仍允许只读刷新并提示不触发执行器动作；真正的定向预检仍由执行器在讨论阶段或翻译解读开始前按既有节奏运行，未改动 `discuss/worker.py`、额度阈值或脚本契约。补充 `test/views.test.js` 与 `test/topics.test.js` 的展示、路由、权限、跨源与维护门禁回归。 |
 | v1.58.4 | 2026-12-08 | 后台议题列表为研讨议题补充类型标签（Issue #205，Relates to #205）：`topicsAdminPage` 对 `kind` 非 `interpretation`、非 `report_review` 的议题显示“研讨议题”标签，翻译解读继续显示“翻译解读”，报告再审议保持无类型标签的现有展示；复用现有 badge 样式，隐藏标记逻辑不变。仅展示层改动，不改数据、筛选与分页。在 `test/views.test.js` 新增列表标签回归用例，覆盖三种议题类型与“已隐藏”标签并存场景。 |
 | v1.58.3 | 2026-12-08 | 清理翻译解读任务冗余的“讨论进度”展示（Issue #204，Relates to #204）：前台 `topicDetailPage` 与后台 `topicAdminPage` 对 `kind === 'interpretation'` 不再渲染讨论进度区块，避免单 Runner 任务显示无意义的“未开始”阶段；将“讨论目录”（`workdir`）从讨论进度面板移至前台/后台状态元信息区域，有值时显示、无值时隐藏。前台目录仅对管理员可见，持访问码的普通提交人不可见；后台隐藏阶段列表时仍保留等待额度/环境的提醒与预计重试时间。研讨议题的讨论进度展示保持不变。在 `test/views.test.js` 新增回归用例，覆盖两种任务类型、前台管理员/非管理员、有无 workdir 以及后台 waiting 提示的差异。仅展示层改动，无数据库迁移与接口契约变化。 |
 | v1.58.2 | 2026-12-08 | 修复科技资讯详情页“点此发起翻译解读”与原文链接缺少视觉分隔（Issue #201，Relates to #201）：`withTopicLinks()` 在入口链接前插入站点生成的“ · ”文本分隔，分隔符位于两个链接之外，入口仍跳转 `/topics/new?kind=interpretation&briefing=...&item=...`；无原文链接、非公开 HTTPS、关闭议题入口等既有隐藏逻辑保持不变。同步更新 `test/interpretation.test.js` 与 `test/briefing-items.test.js` 回归断言。仅展示层改动，无数据库迁移与接口契约变化。 |

@@ -196,6 +196,76 @@
     confirm.addEventListener('input', check);
     source.addEventListener('input', check);
   });
+
+  // 议题审批：选择 Runner 后查询并展示该 Runner 最近一次额度快照。
+  var runnerSelect = document.querySelector('[data-runner-select]');
+  var runnerBox = document.querySelector('[data-runner-preflight]');
+  if (runnerSelect && runnerBox) {
+    var runnerBlocks = Array.prototype.slice.call(runnerBox.querySelectorAll('[data-preflight-runner-block]'));
+    var runnerEndpoint = runnerBox.getAttribute('data-endpoint') || '/admin/topics/worker/preflight';
+    var levelBadges = ['ok', 'warn', 'danger'];
+
+    var blockFor = function (runner) {
+      var block = runnerBlocks.filter(function (item) {
+        return item.getAttribute('data-preflight-runner-block') === runner;
+      })[0];
+      if (!block) {
+        block = document.createElement('div');
+        block.setAttribute('data-preflight-runner-block', runner);
+        runnerBox.appendChild(block);
+        runnerBlocks.push(block);
+      }
+      return block;
+    };
+
+    var renderRunnerPreflight = function (data) {
+      var block = blockFor(data.runner || runnerSelect.value);
+      block.hidden = false;
+      block.textContent = '';
+      var head = document.createElement('p');
+      var badge = document.createElement('span');
+      badge.className = 'badge ' + (data.found ? (levelBadges[data.level] || '') : 'off');
+      badge.textContent = data.found ? (data.provider + ' ' + data.label) : '未检查';
+      head.appendChild(badge);
+      var time = document.createElement('span');
+      time.className = 'worker-check-time';
+      time.textContent = data.found ? (data.checkedAtText || data.checkedAt || data.atText || '') : '';
+      head.appendChild(document.createTextNode(' '));
+      head.appendChild(time);
+      block.appendChild(head);
+      if (data.found && data.lines && data.lines.length) {
+        var list = document.createElement('ul');
+        data.lines.forEach(function (line) {
+          var item = document.createElement('li');
+          item.textContent = line;
+          list.appendChild(item);
+        });
+        block.appendChild(list);
+      } else {
+        var hint = document.createElement('p');
+        hint.className = 'hint';
+        hint.textContent = data.found ? '本次检查没有可显示的明细。' : '暂无该 Runner 的额度检查记录。';
+        block.appendChild(hint);
+      }
+    };
+
+    var showRunner = function (runner, query) {
+      runnerBlocks.forEach(function (block) {
+        block.hidden = block.getAttribute('data-preflight-runner-block') !== runner;
+      });
+      if (!query || !runner) return;
+      fetch(runnerEndpoint + '?runner=' + encodeURIComponent(runner), {
+        credentials: 'same-origin', headers: { accept: 'application/json' }
+      }).then(function (response) {
+        return response.ok ? response.json() : null;
+      }).then(function (data) {
+        if (data) renderRunnerPreflight(data);
+      }).catch(function () { /* 保留服务端渲染的快照 */ });
+    };
+
+    runnerSelect.addEventListener('change', function () { showRunner(runnerSelect.value, true); });
+    showRunner(runnerSelect.value, false);
+  }
 })();
 
 // 模型目录有强度信息时约束可选项；目录不完整仍交给执行器校验。
