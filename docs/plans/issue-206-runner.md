@@ -17,7 +17,7 @@
    - 管理员在下拉框选中一个可用 Runner 后，页面在无内联脚本与无页面跳转的前提下自动触发一次单 Runner 定向预检（维护/验收模式下降级为只读查询），并在下拉下方原位展示该 Runner 的最新检查时间、绑定核验归属、状态标签与明细，同步更新页内缓存快照。
 2. **「讨论执行器」面板手工刷新额度**：
    - `workerPanel` 在「最近一次额度检查」区域提供「手工刷新额度」操作（支持按讨论阶段范围刷新：默认 `研讨全席`，可选 `执笔与修订`、`定稿与终审`）；
-   - 执行器空闲或处于等待额度/环境恢复的 `waiting` 暂停态时，**领取延迟目标 ≤ 5 秒**（轻量 3 秒轮询，不影响普通排队议题优先领取）；手工预检**最坏总预算 `MANUAL_PREFLIGHT_TIMEOUT_SEC = 120` 秒**（由单一单调绝对截止时间统一约束准备、探测、回收与结果上报，并在 `waiting` 态同时服从自动复查时间 `until`），通过唯一结果事务提交后再同步更新执行器本地快照；页面按 `pending.expiresAt + 10s`（上限 70s）及 `running.leaseUntil + 15s`（硬总上限 **210 秒** = 60s 待办 + 135s 租约 + 15s 网络余量）阶段推进轮询截止并自动收口（无 JS 环境退化为表单提交 + 303 重定向与 flash 提示）。
+   - 空闲或 `waiting` 时可领取手工刷新，普通议题和自动复查优先。领取与首次租约确认使用有界站内请求。首次确认后才启动就绪检查和单次预检。120 秒是从发起领取起算的准备和探测预算，服从实际剩余租期与自动复查期限。到期取消探测，结果只在有效租约内提交。隔离未确认时停止模型调度。页面分阶段按服务端到期时间轮询（总上限 210 秒），无 JS 时以 303 和提示确认受理。
 3. **安全、门禁与兼容性不变量**：
    - 全链路受后台会话鉴权、Origin/CSRF 校验、`Content-Type` 白名单（拦截 `multipart/*`）、维护/封闭验收门禁、`/internal/worker/*` Bearer 令牌及维护代际租约保护，不绕过任何既有闸门；
    - 不新增 SQLite 表迁移，不修改 `scripts/quota-preflight.sh` 阈值与契约，不改变现有自动预检触发点与 660 秒自动预算。
@@ -35,10 +35,10 @@
   - `public/js/admin.js`、`public/css/admin.css`：在严格 CSP 约束下实现下拉变更触发定向预检、面板表单异步刷新、阶段相容轮询收口（硬总上限 210 秒）、超时恢复提示与响应式布局。
 - **站点后端服务与路由**：
   - `src/services/discussion-models.js`：随 `resolveInterpretationRunners` 产出确定性、无密钥的 `bindingKey` 与可读摘要 `bindingSummary`。
-  - `src/services/worker-preflight.js`（拟新增）：基于 `meta` 键值的轻量刷新请求状态机（入队/按绑定合并、有界终态历史 `history`、租约签发/复核、代际失效清理、核心结果校验与压缩、防旧心跳覆盖）。
+  - `src/services/worker-preflight.js`（拟新增）：基于 `meta` 键值的轻量刷新请求状态机（入队/按冻结目标合并、有界终态历史 `history`、租约签发/复核、代际失效清理、核心结果校验与压缩、防旧心跳覆盖）。
   - `src/routes/topics.js`、`src/app.js`：新增后台只读查询与触发端点（含 `Content-Type` 白名单），新增执行器领取、租约复核与结果原子回写内部端点，并在心跳写入中升级为按 `seq` 与 `checkedAt` 保核心合并。
 - **讨论执行器**：
-  - `discuss/worker.py`：心跳能力通告（`preflightProtocol: 1`）、空闲与 `waiting` 等待循环中的轻量轮询、普通议题优先调度、启动前与执行中租约复核/取消、复用现有定向/阶段预检核心执行单次无重试检查、120 秒总预算收口及「先结果提交、后更新本地快照」回写顺序。
+  - `discuss/worker.py`：心跳能力通告（`preflightProtocol: 1`）、空闲与 `waiting` 等待循环中的轻量轮询、普通议题优先调度、启动前与执行中租约复核/取消、复用现有定向/阶段预检核心执行单次无重试检查、探测预算和租约内提交及「先结果提交、后更新本地快照」回写顺序。
 - **测试与实施期文档/版本同步（仅列入实施计划，本方案 PR 不改代码与版本文件）**：
   - `test/worker-preflight.test.js`（拟新增）、`test/topics.test.js`、`test/views.test.js`、`test/worker.test.js`、`test/interpretation.test.js`、`discuss/test_worker.py`、`discuss/test_preflight_scope.py`、`discuss/test_interpretation.py`。
 
@@ -108,17 +108,17 @@ sequenceDiagram
   Site-->>Admin: 202 { requestId, status: "pending" } (或 303 重定向)
   loop idle/waiting 3s 轻量轮询 (普通议题优先)
     Worker->>Site: POST /internal/worker/preflight/claim (Bearer + bootId + workerState)
-    Site-->>Worker: 200 { job: { id, token, generation, mode, targetProviders, bindingKey, ... } }
+    Site-->>Worker: 200 { job: { id, token, generation, mode, targetProviders, bindingKey, discussionConfigKey, leaseUntil, ... } }
   end
-  Worker->>Site: POST /internal/worker/preflight/lease (零副作用准备前首次复核租约与维护代际)
+  Worker->>Site: POST /internal/worker/preflight/lease (准备前复核租约、维护代际与目标身份)
   Site-->>Worker: 200 { active: true }
-  par 单一绝对截止时间内执行准备+单次预检 (<=120s 且 <=until)
+  par 在剩余探测预算内执行就绪检查、准备和单次预检
     Worker->>Script: HOME/.sota-preflight/<run_id> (单次无重试)
   and 周期巡检租约 (失联超限 Fail-Closed 回收)
     Worker->>Site: POST /internal/worker/preflight/lease
   end
   Script-->>Worker: QUOTA_RESULT_FILE + 退出码 (0/1/2/5)
-  Worker->>Site: POST /internal/worker/preflight/result (唯一提交入口: status + 本轮 targetProviders 条目)
+  Worker->>Site: POST /internal/worker/preflight/result (有效租约内提交本轮条目与冻结目标标识)
   Site-->>Worker: 200 { ok: true, preflight, preflightSeq } (仅此时更新 Worker 本地 self.preflight/seq)
   Admin->>Site: GET /admin/worker/preflight?requestId=...
   Site-->>Admin: 200 { preflight, requestFound: true, request: { status: "completed", result, supersededInLatest } }
@@ -127,18 +127,21 @@ sequenceDiagram
 #### 状态存储契约（无迁移，复用 `meta` 表）
 1. **`meta['worker_preflight_refresh']`**（JSON 对象，缺失按空状态处理）：
    - `preflightSeq`（单调递增整数）：每次通过 `/internal/worker/preflight/result` 成功提交新快照时加 1，用于心跳合并时在同刻/缺失时间戳下拦截晚到的旧手工版本。
-   - `active`（最多 1 条正在被执行器处理的任务）：`{ id, mode, runner, stage, bindingKey, bindingSummary, targetProviders, workerState, requestedBy, requestedAt, startedAt, status: 'running', lease: { token, generation, maintenanceGeneration, until, workerBootId } }`。
-   - `pending`（最多 1 条待领取任务槽）：`{ id, mode, runner, stage, bindingKey, bindingSummary, targetProviders, maintenanceGeneration, requestedBy, requestedAt, expiresAt, status: 'pending' }`。当管理员在待领取期间切换下拉或再次发起不同目标时，新请求直接替换旧 `pending`，并将旧任务独立记入 `history`（`status: 'superseded'`）；若同 `(mode, runner, stage, bindingKey)` 已在 `pending` 或 `active` 中且未更换绑定，则幂等复用既有 `id`。
-   - `history`（按 `finishedAt` 倒序的有界终态记录数组，最多保留 **32 条**、保留窗口 **30 分钟**，覆盖前端 210 秒轮询窗口）：每条 `{ id, mode, runner, stage, bindingKey, bindingSummary, targetProviders, status: 'completed'|'failed'|'expired'|'superseded', requestedAt, finishedAt, error, result }`。当 `status === 'completed'` 时，同步保存该次请求自身的**有界目标摘要 `result`**（仅含本轮 `targetProviders` 条目、检查时间、`preflightSeq`、状态与受控明细，单条上限 `<= 1500` 字节），确保页面按 `requestId` 查询时不受后续自动检查或并发刷新覆盖影响。每次状态进入终态均追加进 `history` 并按条数与保留时间裁剪，互不覆盖。
-   - **TTL、代际与孤儿清理（相容时间契约）**：`pending.expiresAt` 设为 `requestedAt + 60s`，读取或领取时自动将超时 `pending` 转为 `expired` 落入 `history`；`active.lease.until` 设为 `startedAt + 135s`（覆盖 `MANUAL_PREFLIGHT_TIMEOUT_SEC = 120s` 硬上限总预算 + `15s` 时钟漂移/网络余量）；若执行器崩溃重启并携带新的 `workerBootId` 调用 `claim`，或门禁 `maintenanceGeneration` 发生变化，站点自动将过期的 `pending`/`active` 标记为 `failed` 落入 `history` 并释放槽位。
+   - `active`（最多 1 条正在被执行器处理的任务）：`{ id, mode, runner, stage, bindingKey, bindingSummary, discussionConfigKey, targetProviders, workerState, requestedBy, requestedAt, startedAt, status: 'running', lease: { token, generation, maintenanceGeneration, until, workerBootId } }`。
+   - `pending`（最多 1 条待领取任务槽）：`{ id, mode, runner, stage, bindingKey, bindingSummary, discussionConfigKey, targetProviders, maintenanceGeneration, requestedBy, requestedAt, expiresAt, status: 'pending' }`。当管理员在待领取期间切换下拉或再次发起不同目标时，新请求直接替换旧 `pending`，并将旧任务独立记入 `history`（`status: 'superseded'`）；按 `(runner, runnerType, bindingKey)` 或 `(discussion, stage, discussionConfigKey)` 幂等合并，仅复用身份仍生效的请求。
+   - `history`（按 `finishedAt` 倒序的有界终态记录数组，最多保留 **32 条**、保留窗口 **30 分钟**，覆盖前端 210 秒轮询窗口）：每条 `{ id, mode, runner, stage, bindingKey, bindingSummary, discussionConfigKey, targetProviders, status: 'completed'|'failed'|'expired'|'superseded', requestedAt, finishedAt, error, result }`。当 `status === 'completed'` 时，同步保存该次请求自身的**有界目标摘要 `result`**（仅含本轮 `targetProviders` 条目、检查时间、`preflightSeq`、状态与受控明细，单条上限 `<= 1500` 字节），确保页面按 `requestId` 查询时不受后续自动检查或并发刷新覆盖影响。每次状态进入终态均追加进 `history` 并按条数与保留时间裁剪，互不覆盖。
+   - **TTL、代际与孤儿清理（相容时间契约）**：`pending.expiresAt` 设为 `requestedAt + 60s`，读取或领取时自动将超时 `pending` 转为 `expired` 落入 `history`；`active.lease.until` 设为 `startedAt + 135s`（站点接受结果的最迟时刻，执行器按实际剩余租期为取消、回收和回报预留余量）；若执行器崩溃重启并携带新的 `workerBootId` 调用 `claim`，或门禁 `maintenanceGeneration` 发生变化，站点自动将过期的 `pending`/`active` 标记为 `failed` 落入 `history` 并释放槽位。
 2. **无密钥绑定标识 `bindingKey` 契约**：
    - 在 `resolveInterpretationRunners` 中为每个启用的 Runner 绑定生成确定性、无密钥的 `bindingKey`：对完整无密钥冻结绑定与路由身份计算 SHA-256 前 16 位十六进制，涵盖：
      - 顶层绑定字段：`{ runnerType, modelId, upstreamProviderId, routeId, routeRevision, originVendor, modelFamily, bindingCredentialRef }`（其中 `bindingCredentialRef` 为绑定自身无密钥引用）；
      - 兼容路由字段（当 `binding.route` 非空时，严格对齐 `publicRoute`、`checkModelConfigV2` 与 `_interpretation_compat_route` 核验维度）：`{ routeId, routeVersion: String(route.version || '1'), endpoint, credentialRef: route.credentialRef || 'cred-' + route.id, originVendor, modelFamily, originAssurance, matchedModelMapping, modelsCanonical: canonicalizeRouteModels(route.models) }`（`matchedModelMapping` 为当前 `modelId` 命中的 `models[modelId]` 或 `models['*']` 之 `{ mapKey, upstreamModel, originVendor, modelFamily }`）；
      - **严禁包含任何 `secret`、`apiKey` 或凭据文件内容**。
    - 同步生成可读 `bindingSummary`（兼容路由同时展示无密钥 `routeId` 与 `credentialRef`，如 `claude · claude-sonnet-5-5 · 路由 route-deepseek-compat (cred-deepseek-alt)`），便于管理员辨别同路由不同账户。
-   - 定向 `runner` 预检提交的 `providers[name]` 附带 `{ bindingKey, bindingSummary, scopeKind: 'runner' }`；讨论阶段预检与自动 Council 预检为 `{ bindingKey: null, scopeKind: 'discussion' }`。
-3. **`meta['worker_status']` 扩展与总预算保核心压缩（向后兼容）**：
+   - 定向 `runner` 预检提交的 `providers[name]` 附带 `{ bindingKey, bindingSummary, scopeKind: 'runner' }`；讨论阶段预检与自动 Council 预检为 `{ bindingKey: null, scopeKind: 'discussion' }`，手工讨论结果另保留 `discussionConfigKey`。
+3. **讨论刷新配置身份 `discussionConfigKey`**：
+   - 入队在同一事务中读取生效配置，解析阶段提供方与配置身份。复用 `computeConfigDigest(config)` 的规范化计算，覆盖生效席位、Runner/模型、兼容路由、无密钥账户引用及实际映射。摘要使用该次实际下发的生效配置，以经当前权威登记核验的公开路由记录计算，包含路由 ID、版本、端点、账户引用及上游映射。签名输入、持久化记录及回执均不得包含密钥或凭据文件内容。
+   - 去重、领取、租约复核与结果事务均核对同一配置身份。领取从核验通过的同一份配置生成下发快照。待领或运行期间配置变化时，旧请求记为 `failed`，原因记为 `config_changed`，释放槽位，不更新额度快照。即使提供方集合相同，新配置也产生新请求 ID。已完成记录保留原配置归属，后续换配置时标为历史结果。
+4. **`meta['worker_status']` 扩展与总预算保核心压缩（向后兼容）**：
    - 心跳载荷新增可选字段 `preflightProtocol`（新版执行器上报 `1`，旧版执行器缺省视为 `0`）与可选整数 `preflightSeq`（新版执行器上报已从 `/result` 确认的最新序号，旧版或刚重启的执行器缺省视为 `0`）。
    - `compactWorkerPreflight(preflight, { targetProviders, maxBytes })`：在 `worker_status` 8000 字节上限内，为 `preflight` 预留受控字节预算（如 `<= 4800` 字节）。超预算时按顺序压缩：先裁剪非 `targetProviders` 条目的额外明细行（保留 1 行）与单行长度（120 字符），再裁剪 `targetProviders` 的额外明细行（保留第 1 条关键非空非占位明细与完整 `checkedAt`/`level`/`label`/`bindingKey`），最后才在极端情况下裁剪其他诊断字段（`agents`/`activity.tools`），**确保已提交的目标结果绝不被整块清空为 `null`**。
 
@@ -156,7 +159,7 @@ sequenceDiagram
   - `workerState`: 字符串（心跳上报状态）
   - `preflight`: 最新 `worker_status.preflight` 快照（附带服务端按 `Asia/Shanghai` 预格式化的 `atText` 与各 provider 的 `checkedAtText`、`bindingKey`、`bindingSummary`、`scopeKind`）
   - `requestFound`: 布尔值（仅当传入 `requestId` 时表示是否命中 `active` / `pending` / `history`；未命中时**禁止**回退返回其他任务）
-  - `request`: 传入 `requestId` 且命中时返回其脱敏摘要（不含 `lease.token`，含 `expiresAt` 或 `leaseUntil`）；当命中已完成（`completed`）记录时，同时返回其有界目标摘要 `result`（经 `Asia/Shanghai` 预格式化）与布尔标记 `supersededInLatest`（若全局 `worker_status.preflight` 中任一目标提供方已有更晚的 `checkedAt` 或不同的 `bindingKey` 则为 `true`）。传入 `requestId` 未命中时返回 `{ id: requestId, status: 'unknown', error: '未找到该刷新请求（可能已过期清理或不存在）' }`；未传 `requestId` 时返回 `active || pending || history[0] || null`。
+  - `request`: 传入 `requestId` 且命中时返回其脱敏摘要（不含 `lease.token`，含 `expiresAt` 或 `leaseUntil`）；当命中已完成（`completed`）记录时，同时返回其有界目标摘要 `result`（经 `Asia/Shanghai` 预格式化）与布尔标记 `supersededInLatest`（若全局 `worker_status.preflight` 中任一目标提供方已有更晚的 `checkedAt` 或不同的 `bindingKey`，或讨论结果的 `discussionConfigKey` 与当前生效配置不同，则为 `true`）。传入 `requestId` 未命中时返回 `{ id: requestId, status: 'unknown', error: '未找到该刷新请求（可能已过期清理或不存在）' }`；未传 `requestId` 时返回 `active || pending || history[0] || null`。
 
 #### 2. 后台触发刷新：`POST /admin/worker/preflight/refresh`
 - **权限与内容类型前置校验**：
@@ -169,10 +172,10 @@ sequenceDiagram
   - **入参白名单校验**：
     - `mode` 仅接受 `'runner'` 或 `'discussion'`（默认 `'discussion'`）；
     - `mode === 'runner'`：`runner` 必须在 `RUNNER_TYPES` 内，且实时通过 `resolveInterpretationRunners({ discussionModels, worker })` 核验为 `enabled === true`，取其冻结 `binding`、`bindingKey`、`bindingSummary` 与 `targetProviders`；若前端传了可选 `bindingKey` 且与实时选项不一致则返回 `409`（提示刷新页面获取最新 Runner 绑定）；
-    - `mode === 'discussion'`：`stage` 仅接受 `'council'`、`'write'`、`'final'`（缺省为 `'council'`），并从当前 `discussionModels.active()` 解析对应阶段 `targetProviders`（无法识别阶段或模型配置异常返回 `400`/`409`）；
+    - `mode === 'discussion'`：`stage` 仅接受 `'council'`、`'write'`、`'final'`（缺省为 `'council'`），并在入队事务中从同一份 `discussionModels.active()` 解析对应阶段的 `targetProviders` 和 `discussionConfigKey`（无法识别阶段或模型配置异常返回 `400`/`409`）；
     - 非法类型或越界参数返回 `400`。
 - **响应协商与审计**：
-  - 成功入队或同目标同 `bindingKey` 幂等合并后写入审计日志 `store.audit(actor, 'worker.preflight.refresh', target, { mode, runner, stage, bindingKey, requestId })`；
+  - 成功入队或按冻结目标幂等合并后写入审计日志 `store.audit(actor, 'worker.preflight.refresh', target, { mode, runner, stage, bindingKey, discussionConfigKey, requestId })`；
   - 若请求头 `Accept` 显式偏好 `application/json`：直接返回 JSON（`202` `{ ok: true, request, preflight }`，或上述 `400/409/415/429/503` `{ ok: false, error, preflight }`），不在路由层向外抛 `UserError` 以免被 `setErrorHandler` 转为 303；
   - 若为普通浏览器表单提交（无 JS 降级路径）：设置 flash 提示并 `303` 重定向回校验白名单后的站内后台路径（`returnTo`，仅允许 `/admin/...` 路径前缀，默认 `/admin/topics`）。
 
@@ -185,18 +188,18 @@ sequenceDiagram
      - 若 `workerState !== 'waiting'` 且存在 `status = 'discussing'` 议题，直接返回 `{ job: null }`；
      - 若 `workerState === 'idle'`、未传 `skipTopicPriority` 且存在 `status = 'queued'` 的待执行议题，返回 `{ job: null, queuedTopicHint: true }`，提示执行器优先尝试领取普通议题，不让手工探测推迟普通任务；
   4. 若仍有有效未过期 `active`，或无 `pending`，返回 `{ job: null }`；
-  5. 若 `pending.mode === 'runner'`，领取时再次调用 `resolveInterpretationRunners` 核验目标 Runner 仍启用且 `bindingKey === pending.bindingKey`；若已失效或换绑，将 `pending` 转为 `failed` 写入 `history` 并返回 `{ job: null }`；
-  6. 原子将 `pending` 提升为 `active`（租约 `until = now + 135s`），生成随机 `token`、`generation` 并绑定当前 `gate.maintenanceGeneration`，下发 `{ id, token, generation, leaseUntil, leaseTtlSec: 135, mode, targetProviders, bindingKey, bindingSummary, runner/stage/modelConfig }`。
+  5. 按模式复核目标。Runner 模式核验仍启用且 `bindingKey` 匹配。讨论模式从同一份当前生效配置核对 `discussionConfigKey` 与阶段提供方集合，匹配后从此份配置生成下发快照。目标已变更的请求写入 `history` 为 `failed` 并返回 `{ job: null }`。
+  6. 原子将 `pending` 提升为 `active`，绑定当前维护代际并发放租约，下发 `{ id, token, generation, leaseUntil, leaseRemainingSec, mode, targetProviders, bindingKey, bindingSummary, discussionConfigKey, runner/stage/modelConfig }`。`leaseRemainingSec` 是站点生成响应时的实际剩余租期。
 
 #### 4. 执行器租约复核：`POST /internal/worker/preflight/lease`
-- 沿用 Bearer 令牌认证；只读检查（不修改任务状态，仅自动清理已过期状态）。
+- 沿用 Bearer 令牌认证并在事务内核验，不续租。允许清理已过期或因配置变化失效的任务。
 - 入参：`{ id, token, generation }`。
-- 仅当 `gate.mode === 'normal'`、`active` 存在、`active.id === id`、恒定时间比对 `active.lease.token === token`、`generation === active.lease.generation`、`active.lease.maintenanceGeneration === gate.maintenanceGeneration` 且未过 `active.lease.until` 时返回 `{ active: true }`；否则返回 `{ active: false, reason }`。
+- 核对正常门禁、`active`、请求 ID、租约令牌（恒定时间比较）、租约代际、维护代际及实际到期时刻。讨论模式还须核对当前配置身份与 `active.discussionConfigKey`。全部有效时返回 `{ active: true, leaseRemainingSec }`，否则返回 `{ active: false, reason }`。
 
 #### 5. 执行器上报结果（唯一快照提交入口）：`POST /internal/worker/preflight/result`
 - 沿用 Bearer 令牌认证；在 `db.tx` 事务内原子执行：
   1. 校验 `gate.mode === 'normal'`（否则返回 `503`，不改状态）；
-  2. 校验 `active` 存在、`active.id === body.id`、恒定时间比对 `active.lease.token === body.token`、`body.generation === active.lease.generation`、`active.lease.maintenanceGeneration === gate.maintenanceGeneration` 且租约未过期（任一不符返回 `409`）；
+  2. 校验 `active` 存在、`active.id === body.id`、恒定时间比对 `active.lease.token === body.token`、`body.generation === active.lease.generation`、`active.lease.maintenanceGeneration === gate.maintenanceGeneration` 且租约未过期（任一不符返回 `409`）。讨论模式在同一事务内校验当前配置身份及提交携带的 `discussionConfigKey` 均等于 `active.discussionConfigKey`。发现生效配置变化时记录 `config_changed` 并拒绝写入额度快照；
   3. 仅允许 `status` 为 `'completed'` 或 `'failed'`；`'failed'` 时只接收经安全映射后的无密钥错误类别（截断且不含上游响应正文）；
   4. 当 `status === 'completed'` 时执行**本轮目标条目增量提交与严格结构校验**（不接收整包旧缓存回传，由服务端完成合并）：
      - `body.providers` 必须为有效对象且**仅包含本轮目标条目**——`Object.keys(body.providers)` 与 `active.targetProviders` 精确相等（无缺项、无多余旧条目）；
@@ -223,18 +226,18 @@ sequenceDiagram
    - **唯一提交入口与增量防泄漏原则**：手工预检期间**严禁**修改 `self.preflight`，避免普通心跳提前把未核验结果或跨代际快照送到站点；执行器**禁止**读取 `self.preflight` 旧缓存来填充结果，只从本轮已核验判定提取 `targetProviders` 目标条目提交 `POST /internal/worker/preflight/result`；**仅当返回 `200` 后**才在 `self.lock` 下用站点返回的 `preflight` 与 `preflightSeq` 更新 `self.preflight` 和 `self.preflight_seq`；若站点返回 `409` / `503` 或超时，立即丢弃本轮结果并记日志，绝不污染 `self.preflight`。
 2. **空闲与 `waiting` 暂停态轻量轮询、普通议题优先与自动复查服从**：
    - 将主循环空闲 `time.sleep(POLL_SEC)` 与 `sleep_until(until)` 均拆分为按 `PREFLIGHT_POLL_SEC`（默认 3 秒，支持环境变量 `WORKER_PREFLIGHT_POLL_SEC` 便于测试驱动）分片休眠：
-     - **空闲态（`self.topic is None`）**：每个分片优先检查 `restart_reason()` 与 `check_shared_ready()`；调用 `process_preflight_job(worker_state="idle")`；若站点返回 `queuedTopicHint: true`，立即提前跳出休眠分片，优先执行 `/internal/worker/claim` 领取普通议题（若因就绪/验收门禁未领到议题，则在下一循环以 `skipTopicPriority=True` 放行手工预检）；手工预检完成后亦立即触发一次普通议题领取，不等待剩余 30 秒。
-     - **等待态（`sleep_until(until)`）**：仅在无模型子进程运行且 `self.state == "waiting"` 时，按 `PREFLIGHT_POLL_SEC` 分片先检 `self.cancel`（若议题被取消或删除立即抛出 `Cancelled`）、`check_shared_ready()` 与距 `until` 的剩余时间；定义最小可领取余量 `MIN_MANUAL_PREFLIGHT_WINDOW_SEC`（默认 20 秒，测试下不超过有效预算），当 `until - time.time() < min_window` 时**跳过领取**以确保 `sleep_until(until)` 准时唤醒执行自动复查；剩余时间充足时，将 `hard_deadline = time.monotonic() + (until - time.time())` 传入 `process_preflight_job(worker_state="waiting", hard_deadline=...)`。执行期间暂存并恢复原 `self.state` / `self.message`，**严禁**修改 `self.topic`、`self.model_config`、`self.seats_file`、`self.active_balance_file`、`self.active_opencode_balance_file`、`busy.json` 与自动复查时间 `until`；同时在 `run_interpretation_topic` 进入执行期额度等待前显式设置 `self.state = "waiting"`。
+     - **空闲态（`self.topic is None`）**：保持现有普通议题领取和就绪检查节奏。新增手工轮询只检查本地重启、取消、既有隔离阻断标记并进行有界站内领取。若收到 `queuedTopicHint: true`，先按原路径尝试领取普通议题。只有本轮常规议题领取明确返回无可领议题，才可用 `skipTopicPriority` 重试手工领取。站内请求失败时继续保留普通议题优先级。
+     - **等待态（`sleep_until(until)`）**：新增轮询只读取本地取消、状态、既有隔离阻断标记及距 `until` 的余量，随后进行有界站内领取。无待办、门禁拒领或即将自动复查时沿用原等待流程。`check_shared_ready()` 会启动模型用户探测，只有领取且首次确认租约后才执行。手工任务期间暂存并恢复原 `self.state` / `self.message`，保持议题、模型配置、席位及余额文件、`busy.json` 与 `until` 不变。翻译解读执行期等待额度时显式设置 `waiting`。
    - 若旧版站点对 `/internal/worker/preflight/claim` 返回 `404`，记录一次日志后回退到常规轮询，保证升级窗口向后兼容。
-3. **零副作用启动前复核、有界失联巡检与单一绝对截止时间（≤ 120 秒）**：
-   - **零副作用启动前首次复核**：`claim` 成功后，在**任何准备副作用发生之前**（早于模型 UID 下 `command -v` CLI 检查、早于兼容路由上游余额 HTTP 请求、早于创建 `HOME/.sota-preflight/<run_id>` 目录及启动 `quota-preflight.sh`），必须先调用 `POST /internal/worker/preflight/lease` 复核租约仍有效；若返回 `active: false` 或请求失败/超时（Fail-Closed，无法证实租约），立即中止，不启动任何子进程、不发上游请求、不创建临时目录且不上报 `/result`。
-   - **单一单调绝对截止时间约束全链路（准备 + 探测 + 回收 + 上报）**：定义 `MANUAL_PREFLIGHT_TIMEOUT_SEC`（默认 120 秒，支持环境变量 `WORKER_MANUAL_PREFLIGHT_TIMEOUT_SEC`，**钳制在 `[5, 120]` 秒**）。首次复核通过后立即锁定 `effective_budget = min(MANUAL_PREFLIGHT_TIMEOUT_SEC, max(5, leaseTtlSec - 15))`，令 `total_deadline = min(monotonic_now + effective_budget, hard_deadline)`，预留 `report_reserve = min(10, effective_budget * 0.2)` 秒用于进程回收、目录清理与 `/result` 上报，`probe_deadline = total_deadline - report_reserve`。CLI 检查（`min(30, remaining(probe_deadline))`）、兼容路由余额 HTTP 查询（`min(15, remaining(probe_deadline))`）与 `quota-preflight.sh` 子进程（`remaining(probe_deadline)`）**全部共享同一 `probe_deadline` 剩余时间**；若准备阶段耗尽 `probe_deadline` 则跳过脚本直接进入超时收口，清理与 `/result` 上报受 `remaining(total_deadline)` 约束，保证整次手工执行不突破 `total_deadline` 与 `until`。
-   - **全程租约巡检与失联有界收口（Fail-Closed）**：首次复核后即启动周期巡检（默认每 5 秒，支持 `WORKER_PREFLIGHT_LEASE_POLL_SEC`），并向 CLI 检查、余额查询与 `quota-preflight.sh` 统一传递取消信号 `self.manual_preflight_cancel.is_set`。巡检维护最近一次租约确认单调时刻 `last_confirmed_at` 与不可确认上限 `PREFLIGHT_LEASE_UNCONFIRMED_MAX_SEC`（默认 15 秒，支持 `WORKER_PREFLIGHT_LEASE_UNCONFIRMED_MAX_SEC`，硬上限 30 秒）：收到 `active: false`、确定性拒绝（`401/403/404/409/503`），或因站点重启/超时/连接拒绝/`5xx` 连续超过不可确认上限仍无法证实租约时，按 Fail-Closed 立即置位 `self.manual_preflight_cancel`、终止并回收探测进程组与 cgroup、清理临时目录、丢弃结果且不上报 `/result`。
+3. **领取起算的探测预算、自动复查优先与隔离回收**：
+   - **领取前定截止，准备前验租约**：发起 `/claim` 前记录单调起点。在 `waiting` 下把 `until` 换算为同一单调时钟的复查期限，给回收预留时间。领取和首次 `/lease` 共用剩余预算，临近复查、余量不足或无法确认租约时停止手工路径。站内请求与取消均受阶段剩余期限约束，迟到响应不能重新启动探测。首次确认前不调用 `check_shared_ready()`、不启动子进程、不查上游余额、不建临时目录，也不上报结果。
+   - **120 秒用于准备和探测**：预算从发起领取起算。首次复核后按探测预算剩余量、实际租约剩余量（扣除站内请求往返耗时及回收回报余量）及扣除回收预留的自动复查期限取最早截止，记为 `probe_deadline`。后续续检只能收紧截止。就绪与 CLI 检查、余额读取和脚本共享该截止。持续慢响应须可中断，单次 I/O 超时无法替代总截止。探测在截止前完成才可提交成功。回收和有界回报可使用探测预算之外的预留时间，服务端仅在租约和目标身份仍有效时接收结果。无余量回报时由站点按租约到期收口。
+   - **续检与退出**：定期在剩余预算内复核。收到明确拒绝（含 `503`）、租约过期、配置或维护代际变化，或自上次确认后失联超过确认上限（默认 15 秒，且不得超过剩余截止），立即取消探测并丢弃结果。复查到期时优先执行自动复查，回报不得阻塞它。若进程组或 cgroup 回收未确认，则进入既有隔离阻断，暂停模型调度直到隔离恢复。各步骤的具体超时分配由代码阶段验证。
 4. **并发与目录隔离不变量**：
    - 每个手工任务分配独立随机目录 `HOME/.sota-preflight/<run_id>`，全部读写删通过 `safe_mkdirs`/`safe_write`/`safe_read`/`safe_unlink` 锚定 `HOME_FD`（`O_NOFOLLOW`），在 `finally` 中清理临时余额文件与整个子目录，不触碰 `debates/` 与 `/tmp`。
 5. **单次定向预检复用（`runner` 模式）与阶段范围预检（`discussion` 模式）**：
    - **`runner` 模式**：从现有 `run_interpretation_preflight` 抽取单次预检核心辅助（自动路径循环调用该核心，语义零变动）；手工模式复用全部 CLI 检查、兼容路由权威核验、无密钥余额消毒（`sanitize_balance_snapshot` + 固定安全错误映射）与 `_balance_fingerprint` 正向核验，但**禁用 `sleep_until`**，使用上述共享 `probe_deadline` 剩余预算执行一次：退出码 `0/1/2`（或兼容路由判定余额耗尽）均先确认本轮已核验判定**包含目标提供方且无缺失**，再仅提取该目标条目（附 `bindingKey`、`bindingSummary`、`scopeKind='runner'` 与至少 1 条有效明细）提交 `/result`；若本轮输出缺失目标条目、退出码 `5` 或发生环境/校验错误，执行器**禁止**借 `self.preflight` 旧缓存补齐，必须将异常映射为固定无密钥安全错误类别上报 `status='failed'`，绝不污染 `self.preflight`。
-   - **`discussion` 模式**：按站点下发 `stage`（`council` / `write` / `final`）与 `modelConfig` 显式映射目标提供方并传参 `--providers`（`council` 为全席），在隔离目录生成 `seats.json`。当阶段涉及 DeepSeek / OpenCode 兼容路由时，**严禁**沿用自动 `run_preflight` 写入原始成功对象或带上游正文的错误文本，必须复用 `sanitize_balance_snapshot` 白名单消毒与固定安全错误映射生成兼容路由临时余额文件（失败时仅保留固定错误类别与可选数字 `http_code`）；单次执行后同样仅从本轮已核验判定提取全部 `targetProviders` 条目（缺任一项即失败，附 `scopeKind='discussion'`、`bindingKey=None`）提交 `/result`，退出码 `5` 或异常以安全错误类别上报 `failed`。
+   - **`discussion` 模式**：按站点下发 `stage`（`council` / `write` / `final`）与 `modelConfig` 显式映射目标提供方并传参 `--providers`（`council` 为全席），在隔离目录生成 `seats.json`。当阶段涉及 DeepSeek / OpenCode 兼容路由时，**严禁**沿用自动 `run_preflight` 写入原始成功对象或带上游正文的错误文本，必须复用 `sanitize_balance_snapshot` 白名单消毒与固定安全错误映射生成兼容路由临时余额文件（失败时仅保留固定错误类别与可选数字 `http_code`）；单次执行后同样按领取时下发的冻结配置执行，结果携带该请求的 `discussionConfigKey`，仅从本轮已核验判定提取全部 `targetProviders` 条目（缺任一项即失败，附 `scopeKind='discussion'`、`bindingKey=None`）提交 `/result`，退出码 `5` 或异常以安全错误类别上报 `failed`。
 
 ### 4.5 后台视图与前端交互设计
 
@@ -266,7 +269,7 @@ sequenceDiagram
   - 维护/验收模式下仅调用只读 `GET /admin/worker/preflight` 展示缓存快照与只读提示；正常模式下发送 `POST /admin/worker/preflight/refresh`（`Accept: application/json`、`Content-Type: application/json`、`x-csrf-token` 头、体 `{ mode: 'runner', runner, bindingKey }`）；
   - 收到 `completed` 后优先读取 `request.result`（避免首次轮询前全局快照已被后续自动检查或并发刷新覆盖而丢失本次结果），仅在返回值中目标 provider 的 `bindingKey === selectedBindingKey` 时更新为精确绑定结果（否则降级标注为通用快照提示），若 `request.supersededInLatest` 为 `true` 则附注「全局快照已有更新检查」；同步更新 `<option>` 标签文本（仅当全局最新快照仍属当前 `bindingKey` 或直接来自本次未过时结果）与同页 `[data-preflight-block]`；收到 `409` / `503` / `failed` / `superseded` / `expired` 时保留展示缓存快照并在状态区清晰提示；收到 `401` 时立即停止轮询并提示重新登录；全程不禁用审批/重排表单提交按钮。
 - **「讨论执行器」面板刷新交互**：
-  - 监听 `[data-worker-preflight-form]` 的 `submit` 事件并拦截默认提交，发送 JSON `POST /admin/worker/preflight/refresh`（`mode: 'discussion'`、`stage`），禁用按钮防止连点，进入阶段相容轮询窗口直至终态后以最新全局 `preflight` 原位重建 `[data-preflight-block]` 内容；若 `request.supersededInLatest` 为 `true`，状态区明确提示「本次刷新已完成，期间已有更新的额度检查，下方展示最新快照」；无 JS 时保留标准表单提交与 303 重定向降级。
+  - 监听 `[data-worker-preflight-form]` 的 `submit` 事件并拦截默认提交，发送 JSON `POST /admin/worker/preflight/refresh`（`mode: 'discussion'`、`stage`），禁用按钮防止连点，进入阶段相容轮询窗口直至终态后以最新全局 `preflight` 原位重建 `[data-preflight-block]` 内容。收到 `config_changed` 时提示需按当前配置重新刷新；若 `request.supersededInLatest` 为 `true`，状态区明确提示「本次刷新已完成，当前配置或额度快照已有变化，下方展示现有快照」；无 JS 时保留标准表单提交与 303 重定向降级。
 - **样式适配（`public/css/admin.css`）**：
   - `.worker-preflight-form` 使用 `flex-wrap: wrap` 与 `gap`，适配 375px 窄屏折行不溢出；`.runner-quota-result` 沿用后台现有卡片边框、badge 与字体变量。
 
@@ -280,11 +283,12 @@ sequenceDiagram
 | 维护模式（`maintenance`）或封闭验收（`validation`） | GET `200`；POST `503`；`claim`/`lease` 拦截 | 只读查询放行；写请求不写入短寿命待办；若切入维护时已有任务在途，下代际使租约失效，执行器取消探测且结果接口返回 `409`/`503` | 下拉只读展示缓存；面板按钮禁用并提示维护/验收中；在途旧请求提示已因门禁变更中止 |
 | 执行器离线（心跳 > 5 分钟或缺失） | `409` | 拒绝入队，返回最新缓存 `preflight` | 提示执行器离线并保留展示最近缓存快照 |
 | 执行器正运行阶段模型（`running`/`checking`/`starting`/`blocked`） | `409` | 拒绝入队且 `claim` 返回 `{ job: null }` | 提示当前正忙于执行模型，待空闲或等待态再刷新 |
-| 执行器处于等待恢复态（`waiting`） | `202`（允许刷新） | 剩余时间充足时 `claim` 放行并受 `until` 与 120 秒双重截止约束；临近自动复查（不足最小窗口）时跳过领取，不改 `until` 与 `self.topic` | 面板可点击手工刷新复核是否已恢复，完成后恢复 `waiting` 提示 |
+| 执行器处于等待恢复态（`waiting`） | `202`（允许刷新） | 余量充足才发起有界领取，首次确认租约后再做就绪检查。临近复查时跳过或取消探测 | 自动复查优先，手工任务结束后恢复等待提示 |
 | 空闲态普通议题同时入队 | `claim` 返回 `queuedTopicHint: true` | 执行器优先尝试 `/internal/worker/claim`，确认无可领议题后再领手工任务 | 正常议题不被手工探测延迟，手工任务在议题后立即处理 |
 | 下拉快速切换 / 多页面并发刷新 / 完成后即被替代 | `202`（各自独立 `requestId` 进入 `history`） | 后发替换 `pending` 并将旧任务独立落入 `history`（`superseded`）；`completed` 保留有界 `result` 并计算 `supersededInLatest` | 各轮询端互不覆盖；首次轮询前快照被替换仍能读取本次有界结果并获更替提示 |
 | 运行中切换 Runner 绑定 / 同路由换账户 / 滚动升级错配 | `409` / 降级标注 | `bindingKey` 覆盖 `credentialRef` 与路由模型映射，换账户立即失配；`claim` 核对 `bindingKey` 不一致则标记 `failed`；旧版（`preflightProtocol < 1`）拒领 | 前端按 `bindingKey` 区分精确绑定与通用快照；旧版执行器给出明确提示 |
-| 慢准备/慢探测超绝对截止、租约巡检失联或前端超时 | 执行器按单一截止收口上报 `failed`（失联超限 Fail-Closed 回收） | 准备与脚本共享 `probe_deadline`，到时回收进程并清理；`/lease` 失联超 15 秒无条件回收丢弃；前端按 `expiresAt`/`leaseUntil` 截止 | 前端解除锁定、保留缓存并提示超时可重试或重新查询 |
+| 慢准备、慢探测或租约失联 | 到期取消，过期结果拒收 | 准备与探测共享截止。隔离未确认时暂停调度，回报不得阻塞自动复查 | 按服务端截止转为只读查询，保留缓存 |
+| 讨论刷新期间切换阶段配置或兼容账户 | 原请求 `failed/config_changed` | 去重、领取、续检与结果事务均核对 `discussionConfigKey` | 提示按当前配置重新刷新，历史结果保留原归属 |
 | 结果缺目标条目/夹带旧缓存、四家超 8000 字节或心跳乱序 | 缺项/旧时间戳 `/result` 拒收 `400`；超预算保核心压缩 | `/result` 仅收本轮目标条目且要求 `checkedAt >= startedAt - 5s`；心跳以 `checkedAt` 为主序允许更晚自动结果更新同一 provider，`preflightSeq` 仅拦截同刻旧版本 | 确保本次探测结果真实可靠、已恢复的 Runner 及时刷新且不被旧心跳覆盖 |
 | 兼容路由手工刷新余额消毒与失败回执 | 无密钥白名单消毒与安全错误映射 | `runner`/`discussion` 手工路径共享临时余额文件经 `sanitize_balance_snapshot` 脱敏；失败回执只传安全错误分类 | 防止上游响应回显凭据跨 UID 或经 `history[].error` 泄漏至站点 |
 
@@ -304,7 +308,8 @@ sequenceDiagram
 
 ### 5.2 CI 自动测试项（不依赖真实云凭据或外部网络）
 1. **`test/worker-preflight.test.js`（拟新增）**：
-   - 状态机与并发历史单测：同 `(mode, runner, stage, bindingKey)` 合并、不同绑定不合并；**同路由换账户**（同 `routeId`/`endpoint`/`version`，仅改 `credentialRef` 或 `models` 上游映射）产出不同 `bindingKey`，旧缓存降级、在途请求不被复用且 `claim` 拒绝过期绑定；交错完成与替换各自保留在 `history` 独立收口；**完成后首次轮询前快照被自动检查或另一手工任务覆盖**，`GET ?requestId=<id>` 仍返回该次请求的有界 `request.result` 并标记 `supersededInLatest: true`；`requestId` 未命中返回 `requestFound: false` + `status: 'unknown'`；60s/135s TTL 与**接近 60s 晚领取**配合 210s 相容窗口正常完成、`bootId` 变更清理孤儿 `active`。
+   - 状态机与并发历史单测：同冻结目标合并、不同绑定或配置身份不合并；**同路由换账户**（同 `routeId`/`endpoint`/`version`，仅改 `credentialRef` 或 `models` 上游映射）产出不同 `bindingKey`，旧缓存降级、在途请求不被复用且 `claim` 拒绝过期绑定；交错完成与替换各自保留在 `history` 独立收口；**完成后首次轮询前快照被自动检查或另一手工任务覆盖**，`GET ?requestId=<id>` 仍返回该次请求的有界 `request.result` 并标记 `supersededInLatest: true`；`requestId` 未命中返回 `requestFound: false` + `status: 'unknown'`；60s/135s TTL 与**接近 60s 晚领取**配合 210s 相容窗口正常完成、`bootId` 变更清理孤儿 `active`。
+   - 讨论配置身份：待领时分别切换阶段提供方和同提供方的兼容账户，断言旧 ID 不复用且旧请求不启动探测。已领取后换配置使 `/lease` 失效，迟到的 `/result` 不写快照。已完成结果仍可按 ID 读取并标记为历史结果。
    - 维护代际四时机校验：`pending` 在代际切换后 `claim` 被拒并转 `failed`；`active` 领取后切维护/验收 `/lease` 返回 `active: false`；刚完成提交 `/result` 返回 `409`/`503` 且 `worker_status.preflight` 未被提前泄露。
    - 安全与内容类型测试：未登录 `401`、无 CSRF/错误 Origin `403`、`multipart/form-data` 与非法 `Content-Type` 返回 `415` 并断言未入队、未写 `meta`、未记刷新审计；非法参数 `400`、禁用 Runner 或换绑 `409`、离线/正在运行（非 `waiting`）/旧版执行器 `409`、`waiting` 态允许入队与领取、限流 `429`、`maintenance`/`validation` 下 POST 返回 `503` 而 GET 返回 `200`、普通表单 `303` 及开放重定向拦截。
    - 原子提交、保核心压缩与心跳合并测试：`completed` 缺目标条目、夹带非目标旧条目、`checkedAt < startedAt - 5s` 或仅占位明细被 `/result` 拒收 `400`；4 家各 8×300 字符明细超 8000 字节时 `compactWorkerPreflight` 优先保目标 `checkedAt` 与核心明细而不置空；心跳合并验证**同一 `preflightSeq` 下更晚的自动条目更新同一 provider**（如从不可用恢复为可用）、**无序号（滚动升级重启）执行器的空心跳保留已存快照且更晚自动结果可覆盖旧手工条目**、早于已存时间戳或同刻无序号心跳正确退让。
@@ -315,7 +320,7 @@ sequenceDiagram
 3. **执行器 Python 单测（`discuss/test_worker.py`、`discuss/test_preflight_scope.py`、`discuss/test_interpretation.py`）**：
    - 单 Runner 单次预检覆盖 `claude`（原生与兼容路由）、`codex`、`agy`、`opencode`：验证退出码 `0/1/2` 仅提取本轮目标条目提交 `/result` 并在返回 `200` 后再更新 `self.preflight` 与 `self.preflight_seq`，不调用 `sleep_until`；**本轮输出缺失目标条目但 `self.preflight` 已有合法旧缓存时上报 `failed`**（绝不借旧缓存混过）；`/result` 返回 `409`/`503` 时丢弃结果不更新 `self.preflight`；退出码 `5` 与认证/路由错误上报脱敏后的安全 `failed`；兼容路由无密钥余额消毒与 `_balance_fingerprint` 核验照常生效。
    - 零副作用启动前复核与失联有界回收：模拟**领取后立即切维护**（首次启动前 `/lease` 返回 `active: false`），断言零 `run_agent` 调用、零余额上游请求、零临时目录创建且零 `/result` 上报；模拟运行中 `/lease` 返回 `active: false` 或**连续超时/连接拒绝/5xx 超过 `WORKER_PREFLIGHT_LEASE_UNCONFIRMED_MAX_SEC`** 时按 Fail-Closed 立即终止回收子进程、清理目录且丢弃结果。
-   - 单一绝对截止时间与 `waiting` 临近自动复查测试：模拟**慢准备**（慢 `command -v` 与慢余额请求）消耗部分预算后，验证 `quota-preflight.sh` 仅获剩余预算且整体在 `total_deadline` 内完成回收与上报；模拟 `waiting` 态**临近自动复查 `until`**（不足最小窗口拒领；余量充足时总截止服从 `until`，绝不推迟自动复查）。
+   - 等待态无待办、门禁拒领、临近复查、首次确认迟到或失败时，断言零模型用户就绪探测、上游请求和临时目录写入。模拟慢领取、慢首次复核、持续慢余额响应及迟到回报，验证从发起领取起算、实际租约余量收紧截止、到期不启动新探测或提交迟到结果。验证自动复查不等待回报，回收超出预留时间且隔离未确认时暂停模型调度。
    - 讨论阶段范围手工预检与余额消毒边界：覆盖 `council` / `write` / `final` 三档映射与 `--providers` 传参，验证 `HOME/.sota-preflight/<run_id>` 隔离写入与清理，不修改 `self.topic`、`self.model_config`、`busy.json` 与 `debates/`；模拟兼容路由**上游 200 成功 JSON 夹带敏感字段/密钥回显**与**失败响应正文夹带密钥回显**，断言共享临时余额文件与 `/result` 错误回执均不含敏感值；旧站点 404 优雅跳过。
    - 心跳序号与优先调度测试：执行器携带 `preflightSeq` 上报心跳且在同序列自动预检后仍允许更晚自动结果生效；空闲态同时存在 `queued` 议题与 `pending` 手工刷新（`queuedTopicHint: true`）时优先领取议题。
 4. **端到端与现有回归（`test/worker.test.js`、`test/interpretation.test.js`、`test/topics.test.js`）**：
@@ -334,9 +339,9 @@ sequenceDiagram
 ## 6. 风险与回滚
 
 ### 6.1 风险与缓解
-- **高频点击或慢探测消耗资源**：通过后台 `createThrottle` 限流、同目标同 `bindingKey` 幂等合并、单待办槽位、120 秒手工探测总预算及普通议题优先调度，避免上游探测放大与阻塞正常议题。
+- **高频点击或慢探测消耗资源**：通过后台 `createThrottle` 限流、按冻结目标幂等合并、单待办槽位、120 秒准备和探测预算及普通议题优先调度，避免上游探测放大与阻塞正常议题。
 - **跨 UID 共享目录或符号链接风险**：复用经过验证的 `HOME_FD` + `O_NOFOLLOW` + `st_nlink == 1` 安全原语，禁止落地 `debates/` 或 `/tmp`。
-- **多页面并发切换、维护切换与心跳乱序**：通过有界 `history` 按 `requestId` 独立追踪、`/result` 单一事务提交与 `/lease` 租约巡检、无密钥 `bindingKey` 隔离与 `preflightSeq`/`checkedAt` 新鲜度守卫消除竞态与错配展示。
+- **多页面并发切换、维护切换与心跳乱序**：通过有界 `history` 按 `requestId` 独立追踪、`/result` 单一事务提交与 `/lease` 租约巡检、无密钥 `bindingKey` / `discussionConfigKey` 隔离与 `preflightSeq`/`checkedAt` 新鲜度守卫消除竞态与错配展示。
 - **站点与执行器不同步部署**：通过心跳 `preflightProtocol` 能力协商与执行器侧 404 静默降级实现双向向后兼容。
 
 ### 6.2 回滚边界
@@ -348,7 +353,7 @@ sequenceDiagram
 1. **等待暂停态（`waiting`）支持手工刷新**：当执行器因额度耗尽或环境未过暂停在 `sleep_until` 时，无模型子进程运行且无 `busy.json`，本方案放行单次手工刷新以支撑“额度耗尽暂停后手工复核是否恢复”的核心场景；仅在模型实际运行的 `running`/`checking`/`starting`/`blocked` 态返回 `409`。
 2. **维护/验收模式采用显式只读降级（与 `discussion-models.js` 的差异说明）**：既有 `discussion-models.js` 的模型刷新在 `maintenance` 下允许写入长期 `state.refresh`、仅在 `claim` 阻断；而本方案对齐 `topics.isMaintenanceBlocked` 的语义，在 `maintenance` 与 `validation` 下对 `POST /admin/worker/preflight/refresh` 直接返回 `503`（不写入将在维护期间或代际切换后失效的 60 秒短寿命待办），同时放行 `GET /admin/worker/preflight` 只读展示缓存。如维护者更希望维持 `POST` 入队但 `claim` 阻塞，只需放开 `POST` 的 503 检查并沿用已设计的代际失效清理即可。
 3. **「讨论执行器」面板的阶段范围交互形态**：在刷新按钮旁提供紧凑的阶段范围选择（默认 `研讨全席`，可选 `执笔与修订`、`定稿与终审`），完整覆盖 Issue「讨论为阶段范围」需求；如希望界面更极简，可只保留默认 `研讨全席` 单按钮，后端契约无需变更。
-4. **轮询与预算参数（相容时间契约）**：执行器空闲/等待态按 3 秒间隔轻量轮询 `/internal/worker/preflight/claim`（议题领取与模型配置校验维持 30 秒），待办窗口 60 秒，执行器手工预检硬上限总预算 120 秒（受单一绝对截止时间与 `waiting` 态自动复查 `until` 双重约束），服务端租约 135 秒，前端两处页面按阶段推进至 `leaseUntil + 15s`（硬总上限 210 秒）后转手动恢复查询。
+4. **轮询与预算参数**：手工领取默认 3 秒轮询，待办窗口 60 秒，服务端租约 135 秒，页面自动轮询最多 210 秒。120 秒是从发起领取起算的准备和探测预算，服从实际租期与自动复查期限。预算到期取消、过期结果拒收、回收未确认即停止调度。
 
 ---
 
@@ -358,7 +363,7 @@ sequenceDiagram
 
 1. **Code PR 1（目标 ≤ 600 行）：后端刷新状态机 + 执行器按需定向预检（独立可合入）**
    - 更新 `src/services/discussion-models.js`（导出无密钥 `bindingKey` / `bindingSummary`），新增 `src/services/worker-preflight.js`（含 `history`、`compactWorkerPreflight` 与防旧心跳合并），并在 `src/app.js` 与 `src/routes/topics.js` 接入 5 个端点与 `Content-Type` 白名单；
-   - 更新 `discuss/worker.py`：抽取单次预检核心，实现 `waiting`/空闲轻量轮询、普通议题优先、零副作用准备前与失联有界 `/lease` 巡检、单一绝对截止时间（≤ 120 秒且服从 `until`）、讨论手工兼容路由余额白名单消毒与仅提交本轮目标条目后更新本地快照/序号，并将 `worker.py` `VERSION` 升至 `1.15.0`；
+   - 更新 `discuss/worker.py`：抽取单次预检核心，实现 `waiting`/空闲轻量轮询、普通议题优先、零副作用准备前与失联有界 `/lease` 巡检、从领取起算的准备与探测预算、自动复查优先与隔离回收阻断、讨论手工兼容路由余额白名单消毒与仅提交本轮目标条目后更新本地快照/序号，并将 `worker.py` `VERSION` 升至 `1.15.0`；
    - 核对 `discuss/discussion-group.lock` 锁定提交（保持 `5b228194e990cb848513e4eb55d771062977d825`）与 `discuss/test_discussion_compat.py` 契约样本，补齐 `test/worker-preflight.test.js`、`discuss/test_worker.py`、`discuss/test_preflight_scope.py`、`discuss/test_interpretation.py`、`test/worker.test.js` 回归与端到端测试；
    - **独立合入前同步版本与文档**：同步更新 `docs/discussion-worker.md`，按合入时 `main` 基线执行项目版本升位（向下兼容功能新增升 minor：`v1.58.4 → v1.59.0`），同步 `package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md` 并通过 `npm run check:pre-merge` 与 `npm run check:sensitive`。
 2. **Code PR 2（目标 ≤ 500 行）：后台视图交互 + 文档与版本同步（独立可合入）**
@@ -376,3 +381,11 @@ sequenceDiagram
 - `POST /admin/worker/preflight/refresh` 限流具体配额与窗口（如每 5 分钟 10 次）以及前端轮询间隔（如 2 秒）的微调；
 - `public/css/admin.css` 中刷新区、阶段选择框与 `.runner-quota-result` 卡片的具体间距、圆角与折行样式细节；
 - 非核心状态提示语措辞（如正在查询中、超时恢复按钮文案、通用快照提示语）。
+
+---
+
+## 更新历史
+
+| 方案修订 | 日期 | 概要 |
+| --- | --- | --- |
+| v1.58.4，方案第 3 次修订 | 2026-12-08 | 等待态轮询延后就绪探测，讨论刷新冻结配置身份，明确探测预算和隔离回收边界。 |
