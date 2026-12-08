@@ -183,8 +183,9 @@ test('审批 Runner 下拉展示额度摘要，选择后展示该 Runner 的检�
   assert.ok(pending.includes(dateTime(checkedAt)), '展示条目级检查时间');
   assert.match(pending, /7 天窗口：已用 97% ⛔/);
   const list = String(topicsAdminPage({ rows: [], counts: {}, smtp: true, csrf: 'c', worker }));
-  assert.match(list, /手工刷新额度/);
+  assert.match(list, /手工刷新额度快照/);
   assert.match(list, /action="\/admin\/topics\/worker\/preflight\/refresh"/);
+  assert.match(list, /不触发新的模型调用或执行器预检/);
 
   // 默认未选 Runner 时四个条目均隐藏；重排预选 Codex 时只展开 Codex。
   for (const type of ['claude', 'codex', 'agy', 'opencode']) {
@@ -203,6 +204,72 @@ test('审批 Runner 下拉展示额度摘要，选择后展示该 Runner 的检�
   }));
   assert.match(missing, /额度未检查/);
   assert.match(missing, /暂无该 Runner 的额度检查记录/);
+});
+
+test('审批 Runner 快速切换：仅渲染当前选择的最新响应，丢弃晚到的旧响应', async () => {
+  const script = readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8');
+  const listeners = {};
+  const makeBlock = (runner) => ({
+    hidden: true,
+    textContent: '',
+    children: [],
+    getAttribute(name) { return name === 'data-preflight-runner-block' ? runner : null; },
+    appendChild(child) { this.children.push(child); },
+  });
+  const blocks = ['claude', 'codex', 'agy', 'opencode'].map(makeBlock);
+  const runnerBox = {
+    getAttribute(name) { return name === 'data-endpoint' ? '/admin/topics/worker/preflight' : null; },
+    querySelectorAll() { return blocks; },
+    appendChild(block) { blocks.push(block); },
+  };
+  const runnerSelect = { value: '', addEventListener(type, fn) { listeners[type] = fn; } };
+  const pending = [];
+  const fetch = (url) => {
+    let resolveJson;
+    const json = new Promise((resolve) => { resolveJson = resolve; });
+    pending.push({ url, resolve: (data) => resolveJson(data) });
+    return Promise.resolve({ ok: true, json: () => json });
+  };
+  const document = {
+    querySelectorAll: () => [],
+    querySelector: (selector) => selector === '[data-runner-select]' ? runnerSelect
+      : selector === '[data-runner-preflight]' ? runnerBox : null,
+    addEventListener: () => {},
+    createElement: () => ({ className: '', textContent: '', appendChild() {}, setAttribute() {} }),
+    createTextNode: () => ({}),
+  };
+  runInNewContext(script, { document, fetch, setTimeout: () => 0, console });
+
+  const blockOf = (runner) => blocks.find((block) => block.getAttribute('data-preflight-runner-block') === runner);
+  const change = (runner) => { runnerSelect.value = runner; listeners.change(); };
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const snapshot = (runner, provider) => ({ runner, provider, found: true, level: 0, label: '✅ 可用', lines: [provider] });
+
+  change('claude');
+  assert.equal(pending.length, 1);
+  change('codex');
+  assert.equal(pending.length, 2);
+
+  // 后发先至：Codex 先返回时只展示 Codex。
+  pending[1].resolve(snapshot('codex', 'Codex'));
+  await flush();
+  assert.equal(blockOf('codex').hidden, false);
+  assert.equal(blockOf('claude').hidden, true);
+
+  // Claude 的旧响应晚到也不能覆盖当前选择。
+  pending[0].resolve(snapshot('claude', 'Claude'));
+  await flush();
+  assert.equal(blockOf('codex').hidden, false);
+  assert.equal(blockOf('claude').hidden, true);
+
+  // 切回空选项后全部隐藏；仍在途的旧请求返回时不能重新显示额度块。
+  change('claude');
+  assert.equal(pending.length, 3);
+  change('');
+  assert.equal(blockOf('claude').hidden, true);
+  pending[2].resolve(snapshot('claude', 'Claude'));
+  await flush();
+  assert.equal(blockOf('claude').hidden, true);
 });
 
 test('关于页按锁定规约展示固定五席、强度与有效复审门槛，去除旧试点说明', () => {

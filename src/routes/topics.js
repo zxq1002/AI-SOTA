@@ -601,19 +601,30 @@ export function createTopicRoutes(d) {
 
     admin.get('/admin/topics/worker/preflight', async (req) => runnerPreflightSnapshot(String(req.query.runner || '')));
 
-    // 手工刷新额度快照：只重新读取最近心跳，不写库、不触发模型调用；维护/验收模式仍允许只读刷新。
+    // 手工刷新额度快照：只重新读取最近心跳，不写库、不触发模型调用或执行器预检。
+    // 该表单只使用普通表单提交；multipart 由全局后台钩子豁免 CSRF，这里显式拒绝以免绕过令牌校验。
     // 定向预检仍由执行器在阶段开始前运行，Web 进程不直接启动额度脚本或模型。
     admin.post('/admin/topics/worker/preflight/refresh', async (req, reply) => {
+      if (req.isMultipart()) throw new UserError('该刷新入口仅支持普通表单提交', 415);
       const runner = String(req.body?.runner || '');
       const snapshot = runner ? runnerPreflightSnapshot(runner) : null;
       const gate = topics.getMaintenanceGate();
-      const hasSnapshot = snapshot ? snapshot.found : !!workerPreflight();
-      const detail = snapshot?.found
-        ? (snapshot.checkedAt ? `，检查于 ${snapshot.checkedAt}` : '')
-        : runner ? '，暂无该 Runner 的检查记录' : '';
-      const maintenance = gate.mode === 'maintenance' ? '（系统维护中，仅刷新只读快照）' : '';
-      setFlash(reply, hasSnapshot ? 'ok' : 'warn',
-        hasSnapshot ? `已刷新额度快照${detail}${maintenance}` : '尚未收到执行器心跳或额度快照，暂无可刷新的内容');
+      const restricted = gate.mode !== 'normal'
+        ? (gate.mode === 'validation' ? '（封闭验收中，仅允许重新读取只读快照）' : '（系统维护中，仅允许重新读取只读快照）')
+        : '';
+      const status = workerStatus();
+      const pf = workerPreflight();
+      const readOnly = '（数据来自最近心跳，不触发执行器预检）';
+      if (!status) {
+        setFlash(reply, 'warn', '尚未收到执行器心跳，暂无可读取的额度快照');
+      } else if (!pf) {
+        setFlash(reply, 'warn', `已收到执行器心跳，但尚未上报额度快照${readOnly}${restricted}`);
+      } else if (snapshot && !snapshot.found) {
+        setFlash(reply, 'warn', `已收到执行器心跳，但该 Runner 尚无额度检查记录${readOnly}${restricted}`);
+      } else {
+        const checkedAt = snapshot?.checkedAt || preflightText(pf.at, 40);
+        setFlash(reply, 'ok', `已重新读取额度快照${readOnly}${checkedAt ? `，检查于 ${checkedAt}` : ''}${restricted}`);
+      }
       return back(reply, adminBack(req));
     });
 

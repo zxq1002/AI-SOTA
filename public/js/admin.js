@@ -218,8 +218,17 @@
       return block;
     };
 
+    var reqSeq = 0;
+
+    var showOnlyRunnerBlock = function (runner) {
+      runnerBlocks.forEach(function (block) {
+        block.hidden = block.getAttribute('data-preflight-runner-block') !== runner;
+      });
+    };
+
     var renderRunnerPreflight = function (data) {
       var block = blockFor(data.runner || runnerSelect.value);
+      showOnlyRunnerBlock(data.runner || runnerSelect.value);
       block.hidden = false;
       block.textContent = '';
       var head = document.createElement('p');
@@ -250,16 +259,17 @@
     };
 
     var showRunner = function (runner, query) {
-      runnerBlocks.forEach(function (block) {
-        block.hidden = block.getAttribute('data-preflight-runner-block') !== runner;
-      });
+      var seq = ++reqSeq;
+      showOnlyRunnerBlock(runner);
       if (!query || !runner) return;
       fetch(runnerEndpoint + '?runner=' + encodeURIComponent(runner), {
         credentials: 'same-origin', headers: { accept: 'application/json' }
       }).then(function (response) {
         return response.ok ? response.json() : null;
       }).then(function (data) {
-        if (data) renderRunnerPreflight(data);
+        // 快速切换或清空选择时丢弃过期响应，避免晚到的旧 Runner 结果覆盖当前选择。
+        if (!data || seq !== reqSeq || runnerSelect.value !== runner || data.runner !== runner) return;
+        renderRunnerPreflight(data);
       }).catch(function () { /* 保留服务端渲染的快照 */ });
     };
 

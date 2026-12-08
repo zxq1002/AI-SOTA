@@ -60,7 +60,7 @@ after(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-test('Runner 额度快照查询与刷新：管理员按 Runner 读取心跳 preflight，CSRF/同源/维护门禁不绕过', async () => {
+test('Runner 额度快照查询与刷新：管理员按 Runner 读取心跳 preflight，CSRF/同源/维护与验收门禁不绕过', async () => {
   const { app, db } = await makeApp();
   const { cookie, csrf } = await adminCookie(app);
   const checkedAt = '2026-12-08T03:04:00Z';
@@ -96,6 +96,15 @@ test('Runner 额度快照查询与刷新：管理员按 Runner 读取心跳 pref
   const crossOrigin = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, origin: 'https://evil.test' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf, runner: 'codex' }).toString() });
   assert.equal(crossOrigin.statusCode, 403);
 
+  // multipart 被全局钩子豁免 CSRF；该刷新路由显式拒绝，缺令牌也不能进入刷新处理。
+  const multipart = await app.inject({
+    method: 'POST', url: '/admin/topics/worker/preflight/refresh',
+    headers: { 'content-type': 'multipart/form-data; boundary=----test', host: 'reports.test' },
+    cookies: { rs_sess: cookie },
+    payload: '------test\r\nContent-Disposition: form-data; name="runner"\r\n\r\ncodex\r\n------test--\r\n',
+  });
+  assert.equal(multipart.statusCode, 415);
+
   // 正常刷新仅重新读取当前心跳快照，回到来源页并显示检查时间。
   const before = db.getMeta('worker_status');
   const refresh = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, referer: 'https://reports.test/admin/topics' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf, runner: 'codex' }).toString() });
@@ -104,24 +113,47 @@ test('Runner 额度快照查询与刷新：管理员按 Runner 读取心跳 pref
   assert.equal(db.getMeta('worker_status'), before, '只读刷新不改变心跳快照');
   const flash = refresh.cookies.find((c) => c.name === 'rs_flash').value;
   const flashed = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie, rs_flash: flash } });
-  assert.match(flashed.body, /已刷新额度快照.*检查于 2026-12-08T03:04:00Z/);
+  assert.match(flashed.body, /已重新读取额度快照（数据来自最近心跳，不触发执行器预检）.*检查于 2026-12-08T03:04:00Z/);
+
+  // 已有心跳但该 Runner 尚无检查记录时，与“无心跳”区分提示，不误报“无可刷新”。
+  const unchecked = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, referer: 'https://reports.test/admin/topics' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf, runner: 'opencode' }).toString() });
+  assert.equal(unchecked.statusCode, 303);
+  const uncheckedFlash = unchecked.cookies.find((c) => c.name === 'rs_flash').value;
+  const uncheckedPage = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie, rs_flash: uncheckedFlash } });
+  assert.match(uncheckedPage.body, /已收到执行器心跳，但该 Runner 尚无额度检查记录/);
+  assert.doesNotMatch(uncheckedPage.body, /尚未收到执行器心跳/);
 
   // 执行器面板的刷新按钮不指定 Runner，同样回到来源页。
   const generic = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, referer: 'https://reports.test/admin/topics' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf }).toString() });
   assert.equal(generic.statusCode, 303);
   assert.equal(generic.headers.location, '/admin/topics');
 
-  // 维护模式下仍允许只读刷新，但明确提示不触发执行器动作；实际审批仍受既有门禁阻断。
-  await post(app, '/admin/settings/maintenance', { _csrf: csrf, mode: 'maintenance' }, { rs_sess: cookie });
-  const maintenance = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, referer: 'https://reports.test/admin/topics' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf, runner: 'codex' }).toString() });
-  assert.equal(maintenance.statusCode, 303);
-  const maintenanceFlash = maintenance.cookies.find((c) => c.name === 'rs_flash').value;
-  const maintenancePage = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie, rs_flash: maintenanceFlash } });
-  assert.match(maintenancePage.body, /系统维护中，仅刷新只读快照/);
-  const maintenanceRead = await app.inject({ url: '/admin/topics/worker/preflight?runner=codex', cookies: { rs_sess: cookie } });
-  assert.equal(maintenanceRead.json().mode, 'maintenance');
+  // 维护模式与封闭验收模式都只允许只读读取，并给出对应提示；实际审批仍受既有门禁阻断。
+  const validationAllowlist = JSON.stringify([{ configDigest: 'a'.repeat(64), expiresAt: new Date(Date.now() + 3600 * 1000).toISOString() }]);
+  for (const [mode, expected] of [['maintenance', /系统维护中，仅允许重新读取只读快照/], ['validation', /封闭验收中，仅允许重新读取只读快照/]]) {
+    const gatePayload = { _csrf: csrf, mode, ...(mode === 'validation' ? { validationRunId: 'run-206', allowlist: validationAllowlist } : {}) };
+    const setGate = await post(app, '/admin/settings/maintenance', gatePayload, { rs_sess: cookie });
+    assert.equal(setGate.statusCode, 303, `${mode} 门禁设置成功`);
+    const restricted = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, referer: 'https://reports.test/admin/topics' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf, runner: 'codex' }).toString() });
+    assert.equal(restricted.statusCode, 303);
+    const restrictedFlash = restricted.cookies.find((c) => c.name === 'rs_flash').value;
+    const restrictedPage = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie, rs_flash: restrictedFlash } });
+    assert.match(restrictedPage.body, expected);
+    const restrictedRead = await app.inject({ url: '/admin/topics/worker/preflight?runner=codex', cookies: { rs_sess: cookie } });
+    assert.equal(restrictedRead.json().mode, mode);
+  }
   const blockedApprove = await post(app, '/admin/topics/1/approve', { _csrf: csrf }, { rs_sess: cookie });
   assert.equal(blockedApprove.statusCode, 503);
+});
+
+test('手工刷新额度：尚无执行器心跳时提示暂无可读取快照', async () => {
+  const { app } = await makeApp();
+  const { cookie, csrf } = await adminCookie(app);
+  const res = await app.inject({ method: 'POST', url: '/admin/topics/worker/preflight/refresh', headers: { ...form, referer: 'https://reports.test/admin/topics' }, cookies: { rs_sess: cookie }, payload: new URLSearchParams({ _csrf: csrf, runner: 'codex' }).toString() });
+  assert.equal(res.statusCode, 303);
+  const flash = res.cookies.find((c) => c.name === 'rs_flash').value;
+  const page = await app.inject({ url: '/admin/topics', cookies: { rs_sess: cookie, rs_flash: flash } });
+  assert.match(page.body, /尚未收到执行器心跳，暂无可读取的额度快照/);
 });
 
 test('邮箱脱敏与校验、访问码格式', () => {

@@ -139,7 +139,7 @@ function workerPanel(w, csrf = '') {
       </dl>
       ${csrf ? html`<form method="post" action="/admin/topics/worker/preflight/refresh" class="inline" data-worker-preflight-refresh>
         ${csrfField(csrf)}
-        <button class="btn sm" type="submit" title="重新读取执行器最近心跳中的额度快照，不触发新的模型调用">手工刷新额度</button>
+        <button class="btn sm" type="submit" title="重新读取执行器最近心跳中的额度快照，不触发新的模型调用或执行器预检">手工刷新额度快照</button>
       </form>` : ''}
     </div>
     ${online ? '' : html`<p class="worker-stale-note">执行器当前离线，以下为最近一次上报的状态快照。</p>`}
