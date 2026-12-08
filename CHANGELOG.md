@@ -1,10 +1,11 @@
 # 更新历史
 
-> 当前版本 v1.58.1 · 更新日期 2026-12-08 · 返回 [README](README.md)
+> 当前版本 v1.58.2 · 更新日期 2026-12-08 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
-| v1.58.1 | 2026-12-08 | 修复科技资讯详情页“点此发起翻译解读”与原文链接缺少视觉分隔（Issue #201，Relates to #201）：`withTopicLinks()` 在入口链接前插入站点生成的“ · ”文本分隔，分隔符位于两个链接之外，入口仍跳转 `/topics/new?kind=interpretation&briefing=...&item=...`；无原文链接、非公开 HTTPS、关闭议题入口等既有隐藏逻辑保持不变。同步更新 `test/interpretation.test.js` 与 `test/briefing-items.test.js` 回归断言。仅展示层改动，无数据库迁移与接口契约变化。 |
+| v1.58.2 | 2026-12-08 | 修复科技资讯详情页“点此发起翻译解读”与原文链接缺少视觉分隔（Issue #201，Relates to #201）：`withTopicLinks()` 在入口链接前插入站点生成的“ · ”文本分隔，分隔符位于两个链接之外，入口仍跳转 `/topics/new?kind=interpretation&briefing=...&item=...`；无原文链接、非公开 HTTPS、关闭议题入口等既有隐藏逻辑保持不变。同步更新 `test/interpretation.test.js` 与 `test/briefing-items.test.js` 回归断言。仅展示层改动，无数据库迁移与接口契约变化。 |
+| v1.58.1 | 2026-12-08 | 按精确低风险路径扩展代码自动合并白名单：新增 `src/content/`、静态资源目录、`CONTRIBUTING.md` 与显式列出的纯展示/纯逻辑模块；未登记路径仍默认人工合并。将 `src/views/briefings.js`、`src/lib/{site-url,short-code,briefing-citations,version-state,robots,negotiate}.js` 及认证、消毒、邮件、抓源、通知等安全边界固定在 `manual_paths`；移除不存在的 `public/app.js` 与重叠的 `require_design_paths` 条目。同步 `CONTRIBUTING.md` 的免部署路径与安全文件清单，补充自动合并路径回归测试。仅控制面路径名单、测试与文档调整，无运行时、数据库或部署行为变更。 |
 | v1.58.0 | 2026-12-07 | 科技资讯支持前台发起翻译解读（Issue #142，Relates to #142）：在每条资讯原文链接后新增“点此发起翻译解读”入口，复用议题邮箱校验、防刷与访问码链路；按规范化原文 URL 与简报条目拦截重复提交（`reports.source_url_norm` 为已发布/待上架独立真源，v28 迁移后幂等回填存量可唯一识别的解读报告）。后台审批复用额度检查快照并必选 `claude` / `codex` / `agy` / `opencode` 单一 Runner，失败/取消重排可改选并重新冻结模型/路由快照。`/internal/worker/*` 站内通道下发报告解读格式规约，执行器定向预检单一 Runner、受控抓取公开 HTTPS 原文（失败回退 Exa，均失败时明确中断不脑补），单次执行产出严格配对的双语或纯中文解读，经站点权威围栏校验后由共用发布服务生成 `interpretation` 待审草稿，不自动上架；MCP `/mcp/reports` 与站内路径共用草稿创建/扫描/校验/通知逻辑。执行器 1.14.31，收紧单 Runner 的启动环境、冻结账户额度证明及抓源取消回收；OpenCode v2 的预检和执行都使用独立会话，认证与执行错误直接中断；保留模型用户登录目录，并在正文边界识别可见的付费墙提示，区分正文访问限制、全站订阅文案和正文引用；直连明确受限且已有正文预览时，Exa 回退须能对齐预览末段并补回续文。 |
 | v1.57.2 | 2026-12-07 | 升级 `@fastify/static` 至 v11（`^11.0.0`，默认忽略 dotfile 静态文件，同步 `package.json` 与 `package-lock.json`）与 `js-yaml` 至 v5（`^5.5.1`）：`src/lib/front-matter.js` 适配 `js-yaml` v5 纯命名导出与 `CORE_SCHEMA`，改用 `loadAll` 兼容空/纯注释 front matter 块并拒绝多文档流（对应 PR #197、#198）；同时修复 `scripts/check-sensitive.mjs` 本地敏感词在 40 位十六进制 Git 提交哈希中的误报。补齐 `test/front-matter.test.js` 回归用例。 |
 | v1.57.1 | 2026-12-07 | 放宽三工具复审历史回执回溯上限：将 `scripts/ci/tri-agent-control.mjs` 的 `collectPreviousCommits()` 候选窗口由 `10` 提升至 `PREVIOUS_COMMIT_LOOKUP_LIMIT = 50`（本地 `rev-list` 同步放宽至 `limit * 2`），避免长周期 PR 经多轮人工修补或 CI 自修超过 10 个 commit 后丢失 `self_previous_sha` 退化回全量首审；保持 Code 阶段双审门禁严格零豁免（对齐 #181）。补齐 `test/tri-agent-gate.test.js` 本地与远端回退单测并同步 `docs/tri-agent-dev-workflow.md`。仅控制面脚本、文档与测试调整，无运行时或数据库迁移变更。 |
