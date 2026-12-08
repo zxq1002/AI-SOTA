@@ -1,6 +1,6 @@
 # Issue #206 方案设计：后台审批 Runner 选择展示额度与执行器面板手工刷新额度
 
-> 版本 v1.58.4 · 更新日期 2026-12-08 · 状态：待实施
+> 版本 v1.58.4 · 更新日期 2026-12-08 · 状态：待实施 · 方案修订日期 2026-12-09
 > 关联 Issue：Relates to #206（前置已完成：#204、#205）
 
 ---
@@ -128,7 +128,7 @@ sequenceDiagram
 1. **`meta['worker_preflight_refresh']`**（JSON 对象，缺失按空状态处理）：
    - `preflightSeq`（单调递增整数）：每次通过 `/internal/worker/preflight/result` 成功提交新快照时加 1，用于心跳合并时在同刻/缺失时间戳下拦截晚到的旧手工版本。
    - `active`（最多 1 条正在被执行器处理的任务）：`{ id, mode, runner, stage, bindingKey, bindingSummary, discussionConfigKey, targetProviders, workerState, requestedBy, requestedAt, startedAt, status: 'running', lease: { token, generation, maintenanceGeneration, until, workerBootId } }`。
-   - `pending`（最多 1 条待领取任务槽）：`{ id, mode, runner, stage, bindingKey, bindingSummary, discussionConfigKey, targetProviders, maintenanceGeneration, requestedBy, requestedAt, expiresAt, status: 'pending' }`。当管理员在待领取期间切换下拉或再次发起不同目标时，新请求直接替换旧 `pending`，并将旧任务独立记入 `history`（`status: 'superseded'`）；按 `(runner, runnerType, bindingKey)` 或 `(discussion, stage, discussionConfigKey)` 幂等合并，仅复用身份仍生效的请求。
+   - `pending`（最多 1 条待领取任务槽）：`{ id, mode, runner, stage, bindingKey, bindingSummary, discussionConfigKey, targetProviders, maintenanceGeneration, requestedBy, requestedAt, expiresAt, status: 'pending' }`。当管理员在待领取期间切换下拉或再次发起不同目标时，新请求直接替换旧 `pending`，并将旧任务独立记入 `history`（`status: 'superseded'`）；按 `(mode=runner, runner, bindingKey)` 或 `(mode=discussion, stage, discussionConfigKey)` 幂等合并，仅复用身份仍生效的请求。
    - `history`（按 `finishedAt` 倒序的有界终态记录数组，最多保留 **32 条**、保留窗口 **30 分钟**，覆盖前端 210 秒轮询窗口）：每条 `{ id, mode, runner, stage, bindingKey, bindingSummary, discussionConfigKey, targetProviders, status: 'completed'|'failed'|'expired'|'superseded', requestedAt, finishedAt, error, result }`。当 `status === 'completed'` 时，同步保存该次请求自身的**有界目标摘要 `result`**（仅含本轮 `targetProviders` 条目、检查时间、`preflightSeq`、状态与受控明细，单条上限 `<= 1500` 字节），确保页面按 `requestId` 查询时不受后续自动检查或并发刷新覆盖影响。每次状态进入终态均追加进 `history` 并按条数与保留时间裁剪，互不覆盖。
    - **TTL、代际与孤儿清理（相容时间契约）**：`pending.expiresAt` 设为 `requestedAt + 60s`，读取或领取时自动将超时 `pending` 转为 `expired` 落入 `history`；`active.lease.until` 设为 `startedAt + 135s`（站点接受结果的最迟时刻，执行器按实际剩余租期为取消、回收和回报预留余量）；若执行器崩溃重启并携带新的 `workerBootId` 调用 `claim`，或门禁 `maintenanceGeneration` 发生变化，站点自动将过期的 `pending`/`active` 标记为 `failed` 落入 `history` 并释放槽位。
 2. **无密钥绑定标识 `bindingKey` 契约**：
@@ -236,6 +236,8 @@ sequenceDiagram
 4. **并发与目录隔离不变量**：
    - 每个手工任务分配独立随机目录 `HOME/.sota-preflight/<run_id>`，全部读写删通过 `safe_mkdirs`/`safe_write`/`safe_read`/`safe_unlink` 锚定 `HOME_FD`（`O_NOFOLLOW`），在 `finally` 中清理临时余额文件与整个子目录，不触碰 `debates/` 与 `/tmp`。
 5. **单次定向预检复用（`runner` 模式）与阶段范围预检（`discussion` 模式）**：
+   - **两条手工路径的 OpenCode 隔离启动**：目标包含 OpenCode 时，按现有定向预检的方式核验模型用户实际使用的 CLI 版本。v2 通过任务专用 `PATH` 包装器给锁定版脚本发出的 `opencode run` 加 `--standalone`，确保探测会话在本轮 cgroup 内启动和结束。v1 沿用对应版本调用。版本或包装器无法核验时失败收口，禁止降级到可能附着常驻服务的 v2 调用。版本检查也须在首次租约确认之后并受剩余探测预算约束。
+   - **包装器归属及取消**：以手工任务专用目录设定包装器的临时根目录（`TMPDIR=HOME/.sota-preflight/<run_id>`），确认该目录可用后才启动。包装器、预检脚本及其探测进程受同一租约和 cgroup 管理。取消、超时和正常结束后均由执行器确认回收并清理任务目录，隔离未确认时沿用 §4.4 的调度阻断。
    - **`runner` 模式**：从现有 `run_interpretation_preflight` 抽取单次预检核心辅助（自动路径循环调用该核心，语义零变动）；手工模式复用全部 CLI 检查、兼容路由权威核验、无密钥余额消毒（`sanitize_balance_snapshot` + 固定安全错误映射）与 `_balance_fingerprint` 正向核验，但**禁用 `sleep_until`**，使用上述共享 `probe_deadline` 剩余预算执行一次：退出码 `0/1/2`（或兼容路由判定余额耗尽）均先确认本轮已核验判定**包含目标提供方且无缺失**，再仅提取该目标条目（附 `bindingKey`、`bindingSummary`、`scopeKind='runner'` 与至少 1 条有效明细）提交 `/result`；若本轮输出缺失目标条目、退出码 `5` 或发生环境/校验错误，执行器**禁止**借 `self.preflight` 旧缓存补齐，必须将异常映射为固定无密钥安全错误类别上报 `status='failed'`，绝不污染 `self.preflight`。
    - **`discussion` 模式**：按站点下发 `stage`（`council` / `write` / `final`）与 `modelConfig` 显式映射目标提供方并传参 `--providers`（`council` 为全席），在隔离目录生成 `seats.json`。当阶段涉及 DeepSeek / OpenCode 兼容路由时，**严禁**沿用自动 `run_preflight` 写入原始成功对象或带上游正文的错误文本，必须复用 `sanitize_balance_snapshot` 白名单消毒与固定安全错误映射生成兼容路由临时余额文件（失败时仅保留固定错误类别与可选数字 `http_code`）；单次执行后同样按领取时下发的冻结配置执行，结果携带该请求的 `discussionConfigKey`，仅从本轮已核验判定提取全部 `targetProviders` 条目（缺任一项即失败，附 `scopeKind='discussion'`、`bindingKey=None`）提交 `/result`，退出码 `5` 或异常以安全错误类别上报 `failed`。
 
@@ -319,9 +321,10 @@ sequenceDiagram
    - 通过 `node:vm` 沙箱执行 `public/js/admin.js`，验证下拉切换发送 `POST` + `Content-Type: application/json` + `x-csrf-token`、连续切换取消旧轮询、`completed` 优先读取 `request.result` 并在 `supersededInLatest` 为真时正确提示、按 `expiresAt`/`leaseUntil` 阶段推进截止（上限 210 秒）/收到 `unknown` 停止轮询并展示恢复按钮、维护模式降级只读 GET、会话失效停止轮询、CSP 合规。
 3. **执行器 Python 单测（`discuss/test_worker.py`、`discuss/test_preflight_scope.py`、`discuss/test_interpretation.py`）**：
    - 单 Runner 单次预检覆盖 `claude`（原生与兼容路由）、`codex`、`agy`、`opencode`：验证退出码 `0/1/2` 仅提取本轮目标条目提交 `/result` 并在返回 `200` 后再更新 `self.preflight` 与 `self.preflight_seq`，不调用 `sleep_until`；**本轮输出缺失目标条目但 `self.preflight` 已有合法旧缓存时上报 `failed`**（绝不借旧缓存混过）；`/result` 返回 `409`/`503` 时丢弃结果不更新 `self.preflight`；退出码 `5` 与认证/路由错误上报脱敏后的安全 `failed`；兼容路由无密钥余额消毒与 `_balance_fingerprint` 核验照常生效。
-   - 零副作用启动前复核与失联有界回收：模拟**领取后立即切维护**（首次启动前 `/lease` 返回 `active: false`），断言零 `run_agent` 调用、零余额上游请求、零临时目录创建且零 `/result` 上报；模拟运行中 `/lease` 返回 `active: false` 或**连续超时/连接拒绝/5xx 超过 `WORKER_PREFLIGHT_LEASE_UNCONFIRMED_MAX_SEC`** 时按 Fail-Closed 立即终止回收子进程、清理目录且丢弃结果。
+   - 零副作用启动前复核与失联有界回收：模拟**领取后立即切维护**（首次启动前 `/lease` 返回 `active: false`），断言零 `run_agent` 调用、零余额上游请求、零临时目录创建且零 `/result` 上报；模拟运行中 `/lease` 返回 `active: false` 或**连续超时/连接拒绝/5xx 超过 §4.4 所述的租约确认上限** 时按 Fail-Closed 立即终止回收子进程、清理目录且丢弃结果。
    - 等待态无待办、门禁拒领、临近复查、首次确认迟到或失败时，断言零模型用户就绪探测、上游请求和临时目录写入。模拟慢领取、慢首次复核、持续慢余额响应及迟到回报，验证从发起领取起算、实际租约余量收紧截止、到期不启动新探测或提交迟到结果。验证自动复查不等待回报，回收超出预留时间且隔离未确认时暂停模型调度。
    - 讨论阶段范围手工预检与余额消毒边界：覆盖 `council` / `write` / `final` 三档映射与 `--providers` 传参，验证 `HOME/.sota-preflight/<run_id>` 隔离写入与清理，不修改 `self.topic`、`self.model_config`、`busy.json` 与 `debates/`；模拟兼容路由**上游 200 成功 JSON 夹带敏感字段/密钥回显**与**失败响应正文夹带密钥回显**，断言共享临时余额文件与 `/result` 错误回执均不含敏感值；旧站点 404 优雅跳过。
+   - OpenCode v2 回归：以锁定版讨论组脚本驱动两条手工路径，记录实际 CLI 参数（包括讨论阶段的 `opencode run --standalone`）。模拟租约失效后取消，断言无探测进程或包装器残留，包装器自启动起就位于本轮隔离目录。覆盖 v1 兼容及版本或包装器准备失败时拒绝启动。
    - 心跳序号与优先调度测试：执行器携带 `preflightSeq` 上报心跳且在同序列自动预检后仍允许更晚自动结果生效；空闲态同时存在 `queued` 议题与 `pending` 手工刷新（`queuedTopicHint: true`）时优先领取议题。
 4. **端到端与现有回归（`test/worker.test.js`、`test/interpretation.test.js`、`test/topics.test.js`）**：
    - 保留现有翻译解读与讨论两条自动预检全流程回归测试全绿；
@@ -389,3 +392,4 @@ sequenceDiagram
 | 方案修订 | 日期 | 概要 |
 | --- | --- | --- |
 | v1.58.4，方案第 3 次修订 | 2026-12-08 | 等待态轮询延后就绪探测，讨论刷新冻结配置身份，明确探测预算和隔离回收边界。 |
+| v1.58.4，方案第 4 次修订 | 2026-12-09 | 补齐两条手工路径的 OpenCode v2 进程隔离与取消验收。 |
