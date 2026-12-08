@@ -8,7 +8,8 @@ import { html } from '../src/lib/html.js';
 import { config } from '../src/config.js';
 import { headlineHtml, homePage, reportPage, aboutPage } from '../src/views/public.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
-import { topicsAdminPage, WORKER_STAGE_NAMES } from '../src/views/admin-topics.js';
+import { topicsAdminPage, topicAdminPage, WORKER_STAGE_NAMES } from '../src/views/admin-topics.js';
+import { topicDetailPage } from '../src/views/topics.js';
 
 const render = (v) => String(html`${v}`);
 
@@ -62,6 +63,42 @@ test('执行器状态保留阶段、工具、额度与部署信息，离线时�
   assert.match(idle, /未记录（部署时未同步讨论组项目）/);
   assert.ok(!idle.includes('当前阶段与工具'));
   assert.match(renderWorker(null), /尚未收到讨论执行器的心跳/);
+});
+
+test('翻译解读任务不展示讨论进度，讨论目录统一移至状态区域', () => {
+  const stages = JSON.stringify({ stages: [{ key: 'fetch', name: '抓取原文', status: 'done', summary: '已抓取' }] });
+  const base = {
+    id: 1, public_id: 'p-204', title: '翻译解读测试', body: '正文', email: 'read@example.com',
+    created_at: '2026-12-01T00:00:00Z', status: 'discussing', progress: stages, workdir: 'debates/204-interpretation',
+  };
+  const interp = { ...base, kind: 'interpretation', source_snapshot: '{}' };
+  const council = { ...base, id: 2, public_id: 'p-205', kind: 'discussion' };
+
+  const interpDetail = String(topicDetailPage({ topic: interp, events: [] }));
+  assert.doesNotMatch(interpDetail, /讨论进度/);
+  assert.doesNotMatch(interpDetail, /class="topic-stages"/);
+  assert.match(interpDetail, /讨论目录 <code>debates\/204-interpretation<\/code>/);
+
+  const councilDetail = String(topicDetailPage({ topic: council, events: [] }));
+  assert.match(councilDetail, /<h2>讨论进度<\/h2>/);
+  assert.match(councilDetail, /class="topic-stages"/);
+  assert.match(councilDetail, /讨论目录 <code>debates\/204-interpretation<\/code>/);
+
+  const interpAdmin = String(topicAdminPage({ topic: interp, events: [], csrf: 'c', worker: null }));
+  assert.doesNotMatch(interpAdmin, /<h2>讨论进度<\/h2>/);
+  assert.doesNotMatch(interpAdmin, /class="topic-stages"/);
+  assert.match(interpAdmin, /讨论目录：<code class="inline">debates\/204-interpretation<\/code>/);
+
+  const councilAdmin = String(topicAdminPage({ topic: council, events: [], csrf: 'c', worker: null }));
+  assert.match(councilAdmin, /<h2>讨论进度<\/h2>/);
+  assert.match(councilAdmin, /class="topic-stages"/);
+  assert.match(councilAdmin, /讨论目录：<code class="inline">debates\/204-interpretation<\/code>/);
+
+  // 无 workdir 时状态区域隐藏讨论目录，不输出空占位
+  const noWorkdirDetail = String(topicDetailPage({ topic: { ...interp, workdir: null }, events: [] }));
+  assert.doesNotMatch(noWorkdirDetail, /讨论目录/);
+  const noWorkdirAdmin = String(topicAdminPage({ topic: { ...council, workdir: null }, events: [], csrf: 'c', worker: null }));
+  assert.doesNotMatch(noWorkdirAdmin, /讨论目录/);
 });
 
 test('关于页按锁定规约展示固定五席、强度与有效复审门槛，去除旧试点说明', () => {

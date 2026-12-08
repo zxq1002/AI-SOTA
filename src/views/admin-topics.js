@@ -222,6 +222,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
       ${t.status !== 'discussing' ? postForm(`/admin/topics/${t.id}/delete`, csrf, confirmBtn('删除', '确认删除', 'btn danger')) : ''}
     </div>
   </div>
+  ${t.workdir ? html`<p class="desc">讨论目录：<code class="inline">${t.workdir}</code></p>` : ''}
 
   ${isReview ? html`<div class="flash">审议输入：${t.source_report_id ? html`<a href="/admin/reports/${t.source_report_id}">${source.title}</a>` : `${source.title || '原报告'}（已删除）`}，${source.label || '未标注文档版本'} · r${source.seq || 0}。通过后更新原报告，旧版本自动归档。</div>` : ''}
   ${isInterpretation ? html`<div class="flash">来源：${interpSource.briefingSlug ? html`<a href="/briefings/${encodeURIComponent(interpSource.briefingSlug)}#${interpSource.itemId || ''}" target="_blank" rel="noopener">${interpSource.briefingSeries || interpSource.briefingTitle || '科技资讯'}</a>` : '科技资讯'} · 原文：<a href="${interpSource.sourceUrl || t.source_url_norm || '#'}" target="_blank" rel="noopener noreferrer nofollow ugc">${interpSource.sourceUrl || t.source_url_norm || '—'}</a>
@@ -293,15 +294,14 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
       ${t.reject_reason ? html`<p class="desc"><strong>拒绝原因：</strong>${t.reject_reason}</p>` : ''}
       ${rejectedNote(t, deadline)}
     </section>
-    <section class="panel">
+    ${isInterpretation ? '' : html`<section class="panel">
       <h2>讨论进度</h2>
       ${t.status === 'discussing' ? activityBlock(progress.activity) : ''}
-      ${t.workdir ? html`<p class="desc">讨论目录：<code class="inline">${t.workdir}</code></p>` : ''}
       ${progress.waiting && progress.waiting.until && t.status === 'discussing' ? html`<div class="flash warn">${progress.waiting.kind === 'env' ? `讨论环境检查未通过，已暂停（明细见下方动态），修复后 ${dateTime(progress.waiting.until)} 复查。` : `${progress.waiting.reason || '等待额度重置'}，预计 ${dateTime(progress.waiting.until)} 继续。`}</div>` : ''}
       ${stages.length ? html`<ol class="topic-stages">${stages.map((s) => html`<li class="ts-${s.status || 'pending'}"><span class="ts-dot" aria-hidden="true"></span>
         <div><strong>${s.name || s.key}</strong><span class="ts-state">${STAGE_LABEL[s.status] || ''}</span>${s.summary ? html`<p>${s.summary}</p>` : ''}</div></li>`)}</ol>`
         : html`<p class="desc">尚未开始。</p>`}
-    </section>
+    </section>`}
   </div>
 
   ${revisionsBlock(revisions)}
