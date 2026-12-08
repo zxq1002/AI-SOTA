@@ -24,21 +24,27 @@
       "enabled": true,
       "allowed_approvers": ["zxq1002"],
       "allowed_paths": [
-        "docs/", "test/", "public/css/site.css", "README.md", "CHANGELOG.md", "src/content/",
-        "src/views/cat-icons.js", "src/views/mark.js", "src/views/report-length.js", "src/views/report-type.js",
-        "src/lib/categories.js", "src/lib/bilingual-fences.js",
-        "src/lib/briefing-items.js", "src/lib/report-format-check.js", "src/lib/report-length.js"
+        "docs/", "test/", "src/", "public/", "cli/",
+        "README.md", "CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md"
       ],
       "manual_paths": [
-        ".githooks/", "src/app.js", "src/config.js", "src/server.js", "src/tasks.js",
-        "src/lib/auth.js", "src/lib/scanner.js", "src/lib/rules-builtin.js", "src/lib/mcp-admin.js",
-        "src/routes/briefings.js", "src/routes/briefing-oauth.js", "src/routes/briefing-ingest.js",
-        "src/routes/report-mcp.js", "src/routes/mcp-admin.js",
-        "src/routes/subscriptions.js", "src/routes/topics.js", "src/services/oauth-core.js", "src/services/briefing-oauth.js",
-        "src/services/briefing-oauth-access.js", "src/services/report-oauth.js", "src/services/store.js",
-        "src/views/admin.js", "src/views/admin-topics.js", "src/views/briefing-oauth.js", "src/views/report-oauth.js",
-        "src/views/mcp.js", "src/views/discussion-models.js", "src/content/report-mcp-tools.js", "public/js/admin.js",
-        "src/views/layout.js", "src/views/public.js", "src/views/topics.js", "src/views/subscriptions.js", "public/js/site.js"
+        ".github/", "scripts/ci/", "discuss/", "deploy/", ".githooks/",
+        "src/app.js", "src/config.js", "src/server.js", "src/tasks.js",
+        "src/db/", "src/db.js",
+        "src/routes/", "src/services/",
+        "src/lib/admin-notify.js", "src/lib/auth.js", "src/lib/briefing-notify.js",
+        "src/lib/discussion-maintenance.js", "src/lib/front-matter.js",
+        "src/lib/history-audit.js", "src/lib/html.js", "src/lib/mailer.js",
+        "src/lib/markdown.js", "src/lib/mcp-admin.js", "src/lib/pushplus.js",
+        "src/lib/report-mcp-notify.js", "src/lib/rules-builtin.js",
+        "src/lib/scanner.js", "src/lib/source-url.js",
+        "src/lib/subscription-mail.js", "src/lib/topic-mail.js",
+        "src/views/admin.js", "src/views/admin-topics.js", "src/views/briefing-oauth.js",
+        "src/views/discussion-models.js", "src/views/layout.js", "src/views/mcp.js",
+        "src/views/public.js", "src/views/report-oauth.js", "src/views/subscriptions.js",
+        "src/views/topics.js",
+        "src/content/report-mcp-tools.js",
+        "public/app.js", "public/js/"
       ]
     },
     "runner_queue_alert": {
