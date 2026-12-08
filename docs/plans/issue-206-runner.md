@@ -236,8 +236,8 @@ sequenceDiagram
 4. **并发与目录隔离不变量**：
    - 每个手工任务分配独立随机目录 `HOME/.sota-preflight/<run_id>`，全部读写删通过 `safe_mkdirs`/`safe_write`/`safe_read`/`safe_unlink` 锚定 `HOME_FD`（`O_NOFOLLOW`），在 `finally` 中清理临时余额文件与整个子目录，不触碰 `debates/` 与 `/tmp`。
 5. **单次定向预检复用（`runner` 模式）与阶段范围预检（`discussion` 模式）**：
-   - **两条手工路径的 OpenCode 隔离启动**：目标包含 OpenCode 时，按现有定向预检的方式核验模型用户实际使用的 CLI 版本。v2 通过任务专用 `PATH` 包装器给锁定版脚本发出的 `opencode run` 加 `--standalone`，确保探测会话在本轮 cgroup 内启动和结束。v1 沿用对应版本调用。版本或包装器无法核验时失败收口，禁止降级到可能附着常驻服务的 v2 调用。版本检查也须在首次租约确认之后并受剩余探测预算约束。
-   - **包装器归属及取消**：以手工任务专用目录设定包装器的临时根目录（`TMPDIR=HOME/.sota-preflight/<run_id>`），确认该目录可用后才启动。包装器、预检脚本及其探测进程受同一租约和 cgroup 管理。取消、超时和正常结束后均由执行器确认回收并清理任务目录，隔离未确认时沿用 §4.4 的调度阻断。
+   - **两条手工路径的 OpenCode 隔离启动**：目标包含 OpenCode 时，按现有定向预检的方式核验模型用户实际使用的 CLI 版本。v2 复用 `interpretation_agent_command` 的版本核验与定向派发逻辑，通过调度器提供的任务专用 `PATH` 包装器给锁定版脚本发出的 `opencode run` 加 `--standalone`，确保探测会话在本轮 cgroup 内启动和结束。v1 沿用对应版本调用。版本或包装器无法核验时失败收口，禁止降级到可能附着常驻服务的 v2 调用。版本检查也须在首次租约确认之后并受剩余探测预算约束。
+   - **包装器归属及取消**：首次租约确认后，由调度器 UID 在 `HOME/.sota-preflight/<run_id>/bin` 创建并持有包装器目录和文件。该路径的父目录也由调度器持有，模型组只有目录遍历及包装器读取、执行权限（如目录 `2750`、文件 `0750`）。执行器显式传入该任务专用 `PATH`，手工路径跳过现有模型 UID 通过 `TemporaryDirectory` 创建包装器的分支。预检可写产物和包装器分区，预检进程均属于本轮 cgroup。正常退出、取消或强杀后，先确认 cgroup 清空，再由调度器以固定目录描述符回收包装器和任务目录，清理不依赖模型进程执行退出逻辑。隔离未确认时沿用 §4.4 的调度阻断。
    - **`runner` 模式**：从现有 `run_interpretation_preflight` 抽取单次预检核心辅助（自动路径循环调用该核心，语义零变动）；手工模式复用全部 CLI 检查、兼容路由权威核验、无密钥余额消毒（`sanitize_balance_snapshot` + 固定安全错误映射）与 `_balance_fingerprint` 正向核验，但**禁用 `sleep_until`**，使用上述共享 `probe_deadline` 剩余预算执行一次：退出码 `0/1/2`（或兼容路由判定余额耗尽）均先确认本轮已核验判定**包含目标提供方且无缺失**，再仅提取该目标条目（附 `bindingKey`、`bindingSummary`、`scopeKind='runner'` 与至少 1 条有效明细）提交 `/result`；若本轮输出缺失目标条目、退出码 `5` 或发生环境/校验错误，执行器**禁止**借 `self.preflight` 旧缓存补齐，必须将异常映射为固定无密钥安全错误类别上报 `status='failed'`，绝不污染 `self.preflight`。
    - **`discussion` 模式**：按站点下发 `stage`（`council` / `write` / `final`）与 `modelConfig` 显式映射目标提供方并传参 `--providers`（`council` 为全席），在隔离目录生成 `seats.json`。当阶段涉及 DeepSeek / OpenCode 兼容路由时，**严禁**沿用自动 `run_preflight` 写入原始成功对象或带上游正文的错误文本，必须复用 `sanitize_balance_snapshot` 白名单消毒与固定安全错误映射生成兼容路由临时余额文件（失败时仅保留固定错误类别与可选数字 `http_code`）；单次执行后同样按领取时下发的冻结配置执行，结果携带该请求的 `discussionConfigKey`，仅从本轮已核验判定提取全部 `targetProviders` 条目（缺任一项即失败，附 `scopeKind='discussion'`、`bindingKey=None`）提交 `/result`，退出码 `5` 或异常以安全错误类别上报 `failed`。
 
@@ -324,7 +324,7 @@ sequenceDiagram
    - 零副作用启动前复核与失联有界回收：模拟**领取后立即切维护**（首次启动前 `/lease` 返回 `active: false`），断言零 `run_agent` 调用、零余额上游请求、零临时目录创建且零 `/result` 上报；模拟运行中 `/lease` 返回 `active: false` 或**连续超时/连接拒绝/5xx 超过 §4.4 所述的租约确认上限** 时按 Fail-Closed 立即终止回收子进程、清理目录且丢弃结果。
    - 等待态无待办、门禁拒领、临近复查、首次确认迟到或失败时，断言零模型用户就绪探测、上游请求和临时目录写入。模拟慢领取、慢首次复核、持续慢余额响应及迟到回报，验证从发起领取起算、实际租约余量收紧截止、到期不启动新探测或提交迟到结果。验证自动复查不等待回报，回收超出预留时间且隔离未确认时暂停模型调度。
    - 讨论阶段范围手工预检与余额消毒边界：覆盖 `council` / `write` / `final` 三档映射与 `--providers` 传参，验证 `HOME/.sota-preflight/<run_id>` 隔离写入与清理，不修改 `self.topic`、`self.model_config`、`busy.json` 与 `debates/`；模拟兼容路由**上游 200 成功 JSON 夹带敏感字段/密钥回显**与**失败响应正文夹带密钥回显**，断言共享临时余额文件与 `/result` 错误回执均不含敏感值；旧站点 404 优雅跳过。
-   - OpenCode v2 回归：以锁定版讨论组脚本驱动两条手工路径，记录实际 CLI 参数（包括讨论阶段的 `opencode run --standalone`）。模拟租约失效后取消，断言无探测进程或包装器残留，包装器自启动起就位于本轮隔离目录。覆盖 v1 兼容及版本或包装器准备失败时拒绝启动。
+   - OpenCode v2 回归：以锁定版讨论组脚本驱动两条手工路径，记录实际 CLI 参数（包括讨论阶段的 `opencode run --standalone`）。在异 UID 环境中，确认包装器已创建且模型可执行、不可改写后，使租约失效并强杀 cgroup。断言无探测进程残留，调度器可清理包装器与任务目录。覆盖 v1 兼容及版本或包装器准备失败时拒绝启动。
    - 心跳序号与优先调度测试：执行器携带 `preflightSeq` 上报心跳且在同序列自动预检后仍允许更晚自动结果生效；空闲态同时存在 `queued` 议题与 `pending` 手工刷新（`queuedTopicHint: true`）时优先领取议题。
 4. **端到端与现有回归（`test/worker.test.js`、`test/interpretation.test.js`、`test/topics.test.js`）**：
    - 保留现有翻译解读与讨论两条自动预检全流程回归测试全绿；
@@ -332,7 +332,7 @@ sequenceDiagram
 5. **全量 CI 门禁命令**：`npm test`、`npm run check:sensitive`、`npm run check:pre-merge`（若配置 `DISCUSSION_GROUP_DIR` 则同步运行跨仓兼容测试）。
 
 ### 5.3 合并前人工实机核验项
-1. **UID 隔离实机环境核验**：在带真实 `aidg-worker` / `aidg` 异 UID、cgroup v2 与 `HOME`（`2770`）的隔离环境中运行手工刷新，确认 `HOME/.sota-preflight/<run_id>` 跨 UID 读写成功且执行后无目录/余额文件与 cgroup 残留，`debates/` 编号不受影响。
+1. **UID 隔离实机环境核验**：在带真实 `aidg-worker` / `aidg` 异 UID、cgroup v2 与 `HOME`（`2770`）的隔离环境中运行手工刷新，确认 `HOME/.sota-preflight/<run_id>` 内授权产物可跨 UID 读写，正常退出或包装器已创建后触发强杀时均无任务目录、余额文件或 cgroup 残留，`debates/` 编号不受影响。
 2. **真实四家 CLI 实机探测核验**：依次在后台审批下拉选中 Claude（含原生与兼容路由）、Codex、Antigravity、OpenCode v2 并在「讨论执行器」面板触发 `council` / `write` / `final` 刷新，核对页面展示的检查时间、绑定归属、百分比/余额与明细和宿主机真实输出一致。
 3. **Headless Chrome / 浏览器多视口核验**：在 1440px、1024px、720px、375px 四个视口检查 `/admin/topics`、`/admin/topics/:id`、`/admin/reports/:id/review`，确认无水平溢出、无控制台错误、无 CSP 违规告警。
 4. **维护门禁与滚动升级核验**：实机切换 `maintenance` / `validation` 模式验证只读可读、写接口被拒且无探测进程启动（含执行途中切换维护立即取消探测）；验证站点先升级、执行器后升级时的提示降级与自动预检正常。
@@ -393,3 +393,4 @@ sequenceDiagram
 | --- | --- | --- |
 | v1.58.4，方案第 3 次修订 | 2026-12-08 | 等待态轮询延后就绪探测，讨论刷新冻结配置身份，明确探测预算和隔离回收边界。 |
 | v1.58.4，方案第 4 次修订 | 2026-12-09 | 补齐两条手工路径的 OpenCode v2 进程隔离与取消验收。 |
+| v1.58.4，方案第 5 次修订 | 2026-12-09 | 明确包装器由调度器持有和回收，补异 UID 强杀验收。 |
