@@ -102,12 +102,13 @@ export function withTopicLinks(bodyHtml, items, slug, { format = '', interpretat
   for (const it of items || []) {
     // 与新建议题路由接受的锚点长度一致，超出时不生成入口，避免点开后无法预填
     if (it.id.length > TOPIC_ITEM_ID_MAX) continue;
-    // 翻译解读入口紧跟在原文链接之后；无合法公开 HTTPS 原文时不展示
+    // 翻译解读入口紧跟原文链接并以文本分隔；无合法公开 HTTPS 原文时不展示
     if (interpretation && format) {
       const match = itemSourceMatch({ html: out }, format, it.id);
       if (match && isPublicHttpsUrl(match.href)) {
         const href = `/topics/new?${new URLSearchParams({ kind: 'interpretation', briefing: slug, item: it.id })}`;
-        out = `${out.slice(0, match.end)}${html`<a class="briefing-item-interpret" href="${href}">点此发起翻译解读</a>`}${out.slice(match.end)}`;
+        // 原文链接与入口之间插入站点生成的文本分隔，避免两段可点击文字连写
+        out = `${out.slice(0, match.end)}${html` · <a class="briefing-item-interpret" href="${href}">点此发起翻译解读</a>`}${out.slice(match.end)}`;
       }
     }
     const open = out.indexOf(`id="${esc(it.id)}"`);

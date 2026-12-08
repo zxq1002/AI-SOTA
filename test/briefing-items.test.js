@@ -201,6 +201,28 @@ test('详情页：议题开放时在每个条目标题后插入“就此条发�
   assert.equal(withTopicLinks('<p>x</p>', [{ id: 'none' }], 's'), '<p>x</p>', '找不到标题时原样返回');
 });
 
+test('翻译解读入口：与原文链接之间有文本分隔，参数正确且既有隐藏逻辑不变', () => {
+  const b = card(LEVEL3);
+  const [item] = extractItems(b.current_version, 'standard_v1');
+  const opened = { format: 'standard_v1', interpretation: true };
+  const rendered = String(withTopicLinks(b.current_version.html, [item], b.slug, opened));
+  const match = rendered.match(/<a[^>]+href="https:\/\/example\.com\/release"[^>]*>[^<]*<\/a> · <a class="briefing-item-interpret" href="([^"]+)">点此发起翻译解读<\/a>/);
+  assert.ok(match, '两个链接之间应有“ · ”文本分隔，且分隔符不属于任一链接文本');
+  const href = new URL(match[1].replace(/&amp;/g, '&'), 'https://site.test');
+  assert.equal(href.pathname, '/topics/new');
+  assert.equal(href.searchParams.get('kind'), 'interpretation');
+  assert.equal(href.searchParams.get('briefing'), b.slug);
+  assert.equal(href.searchParams.get('item'), item.id);
+
+  const noSource = card('### 1. 无来源条目（Example · 2026-01-02）\n\n正文。\n');
+  const [noSourceItem] = extractItems(noSource.current_version, 'standard_v1');
+  assert.ok(!String(withTopicLinks(noSource.current_version.html, [noSourceItem], noSource.slug, opened)).includes('briefing-item-interpret'), '无原文链接时不显示入口');
+  const insecure = card('### 1. 非 HTTPS 条目（Example · 2026-01-02）\n\n- **原文链接**：[a](http://example.com/a)\n');
+  const [insecureItem] = extractItems(insecure.current_version, 'standard_v1');
+  assert.ok(!String(withTopicLinks(insecure.current_version.html, [insecureItem], insecure.slug, opened)).includes('briefing-item-interpret'), '非公开 HTTPS 时不显示入口');
+  assert.ok(!String(withTopicLinks(b.current_version.html, [item], b.slug, { format: 'standard_v1' })).includes('briefing-item-interpret'), '关闭议题入口时不显示入口');
+});
+
 test('议题草稿：标题取条目标题并截断，说明附系列、简报链接与原文链接；找不到条目返回空', () => {
   const b = card(LEVEL3);
   const [first, second] = extractItems(b.current_version, 'standard_v1');

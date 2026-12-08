@@ -320,10 +320,13 @@ test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成�
     const form = { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://reports.test' };
     const briefingPage = await app.inject({ url: `/briefings/${briefing.slug}` });
     assert.equal(briefingPage.statusCode, 200);
-    const entry = briefingPage.body.match(/<a[^>]+href="https:\/\/example\.com\/article"[^>]*>[^<]*<\/a><a class="briefing-item-interpret" href="([^"]+)">点此发起翻译解读/);
-    assert.ok(entry, '翻译解读入口应紧跟原文链接');
+    const entry = briefingPage.body.match(/<a[^>]+href="https:\/\/example\.com\/article"[^>]*>[^<]*<\/a> · <a class="briefing-item-interpret" href="([^"]+)">点此发起翻译解读/);
+    assert.ok(entry, '原文链接与翻译解读入口之间应有文本分隔');
     const entryUrl = entry[1].replaceAll('&amp;', '&');
     const query = new URL(entryUrl, 'https://reports.test').searchParams;
+    assert.equal(query.get('kind'), 'interpretation');
+    assert.equal(query.get('briefing'), briefing.slug);
+    assert.ok(query.get('item'), '入口保留条目锚点');
 
     let res = await app.inject({ url: entryUrl });
     assert.equal(res.statusCode, 200, res.body);
