@@ -960,6 +960,7 @@ test('代码自动合并拒绝未知、红线和改名前的红线；不跟随�
     (f) => { f.files[0].filename = 'src/views/layout.js'; },
     (f) => { f.files[0].filename = 'public/js/site.js'; },
     (f) => { f.files[0].filename = 'scripts/unknown.js'; },
+    (f) => { f.files[0].filename = 'src/internal-unknown.js'; },
     (f) => { f.files[0].filename = 'src/lib/mailer.js'; },
     (f) => { f.files[0].filename = 'src/routes/unknown.js'; },
     (f) => { f.files[0].filename = 'src/services/unknown.js'; },
@@ -991,10 +992,11 @@ test('代码 PR 仅修改含令牌管理的简报路由也须人工合并', asyn
   assert.equal(f.merges.length, 0);
 });
 
-test('非核心路径默认可自动合并，核心逻辑仍走人工红线', async () => {
+test('精确白名单内可自动合并，核心与新增未知路径仍走人工红线', async () => {
   for (const filename of [
-    'src/views/briefings.js', 'src/lib/report-length.js',
-    'src/content/briefing-format.js', 'public/css/site.css',
+    'src/views/report-type.js', 'src/lib/report-length.js',
+    'src/lib/briefing-filters.js', 'src/content/briefing-format.js',
+    'public/css/site.css', 'public/favicon.svg', 'CONTRIBUTING.md',
   ]) {
     const f = codeFixture();
     f.files = [{ filename, status: 'modified' }];
@@ -1003,8 +1005,11 @@ test('非核心路径默认可自动合并，核心逻辑仍走人工红线', as
   }
 
   for (const filename of [
-    'src/lib/markdown.js', 'src/lib/mailer.js', 'src/routes/topics.js',
-    'src/services/store.js', 'src/views/admin.js', 'public/js/site.js',
+    'src/views/briefings.js', 'src/lib/markdown.js', 'src/lib/mailer.js',
+    'src/lib/site-url.js', 'src/lib/short-code.js', 'src/lib/briefing-citations.js',
+    'src/lib/version-state.js', 'src/lib/robots.js', 'src/lib/negotiate.js',
+    'src/routes/topics.js', 'src/services/store.js', 'src/views/admin.js',
+    'public/js/site.js',
   ]) {
     const f = codeFixture();
     f.files = [{ filename, status: 'modified' }];

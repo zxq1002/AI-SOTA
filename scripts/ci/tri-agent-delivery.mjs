@@ -12,7 +12,7 @@ export const DEPLOY_GUARD_MANUAL_PATHS = new Set([
 ]);
 const SAFE_DIRECTORIES = ['docs/', 'test/', '.github/', 'scripts/ci/', 'cli/', '.githooks/'];
 const SAFE_FILES = new Set([
-  'README.md', 'CHANGELOG.md', '.gitignore', '.sensitive-words',
+  'README.md', 'CHANGELOG.md', 'CONTRIBUTING.md', '.gitignore', '.sensitive-words',
   'scripts/check-history.mjs', 'scripts/check-pre-merge.mjs', 'scripts/check-sensitive.mjs',
 ]);
 const DEPLOY_PROBES = [
