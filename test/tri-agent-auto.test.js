@@ -959,7 +959,11 @@ test('代码自动合并拒绝未知、红线和改名前的红线；不跟随�
     (f) => { f.files[0].filename = 'src/lib/auth.js'; },
     (f) => { f.files[0].filename = 'src/views/layout.js'; },
     (f) => { f.files[0].filename = 'public/js/site.js'; },
+    (f) => { f.files[0].filename = 'scripts/unknown.js'; },
     (f) => { f.files[0].filename = 'src/internal-unknown.js'; },
+    (f) => { f.files[0].filename = 'src/lib/mailer.js'; },
+    (f) => { f.files[0].filename = 'src/routes/unknown.js'; },
+    (f) => { f.files[0].filename = 'src/services/unknown.js'; },
     (f) => { f.files[0].status = 'renamed'; f.files[0].previous_filename = 'src/db.js'; },
     (f) => { f.files[0].status = 'renamed'; },
     (f) => { f.invalidFile = true; },
@@ -986,6 +990,34 @@ test('代码 PR 仅修改含令牌管理的简报路由也须人工合并', asyn
   assert.equal(result.outcome, 'skipped');
   assert.match(result.message, /人工合并红线/);
   assert.equal(f.merges.length, 0);
+});
+
+test('精确白名单内可自动合并，核心与新增未知路径仍走人工红线', async () => {
+  for (const filename of [
+    'src/views/report-type.js', 'src/lib/report-length.js',
+    'src/lib/briefing-filters.js', 'src/content/briefing-format.js',
+    'public/css/site.css', 'public/favicon.svg', 'CONTRIBUTING.md',
+  ]) {
+    const f = codeFixture();
+    f.files = [{ filename, status: 'modified' }];
+    await f.merge();
+    assert.deepEqual(f.merges, [{ pr: prNumber, sha: headSha, issue: number }], filename);
+  }
+
+  for (const filename of [
+    'src/views/briefings.js', 'src/lib/markdown.js', 'src/lib/mailer.js',
+    'src/lib/site-url.js', 'src/lib/short-code.js', 'src/lib/briefing-citations.js',
+    'src/lib/version-state.js', 'src/lib/robots.js', 'src/lib/negotiate.js',
+    'src/routes/topics.js', 'src/services/store.js', 'src/views/admin.js',
+    'public/js/site.js',
+  ]) {
+    const f = codeFixture();
+    f.files = [{ filename, status: 'modified' }];
+    const result = await f.merge();
+    assert.equal(result.outcome, 'skipped', filename);
+    assert.match(result.message, /人工合并红线/, filename);
+    assert.equal(f.merges.length, 0, filename);
+  }
 });
 
 test('包清单只允许自身版本递增，检查主干版本和锁文件根条目', async () => {
