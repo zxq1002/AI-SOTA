@@ -16,6 +16,13 @@ function badge(t) {
   return html`<span class="badge ${BADGE[s.key] || ''}">${s.label}</span>`;
 }
 
+// 议题类型标签：翻译解读与研讨议题各显其名，报告再审议保持无类型标签。
+function kindBadge(t) {
+  if (t.kind === 'interpretation') return html` <span class="badge">翻译解读</span>`;
+  if (t.kind === 'report_review') return '';
+  return html` <span class="badge">研讨议题</span>`;
+}
+
 function parseProgress(t) {
   try { return JSON.parse(t.progress || '{}') || {}; } catch { return {}; }
 }
@@ -155,7 +162,7 @@ export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError,
   ${rows.length ? html`<div class="tbl-wrap"><table class="tbl">
     <thead><tr><th>议题</th><th>状态</th><th>提交人</th><th>提交时间</th><th>操作</th></tr></thead>
     <tbody>${rows.map((t) => html`<tr>
-      <td class="title-cell"><a href="/admin/topics/${t.id}">${t.title}</a>${t.kind === 'interpretation' ? html` <span class="badge">翻译解读</span>` : ''}${t.kind !== 'report_review' && t.public_visible === 0 ? html` <span class="badge off">已隐藏</span>` : ''}<span class="sub">${t.body.slice(0, 80)}${t.body.length > 80 ? '…' : ''}</span></td>
+      <td class="title-cell"><a href="/admin/topics/${t.id}">${t.title}</a>${kindBadge(t)}${t.kind !== 'report_review' && t.public_visible === 0 ? html` <span class="badge off">已隐藏</span>` : ''}<span class="sub">${t.body.slice(0, 80)}${t.body.length > 80 ? '…' : ''}</span></td>
       <td class="nowrap">${badge(t)}</td>
       <td class="nowrap">${t.kind === 'report_review' ? '后台报告再审议' : t.email}</td>
       <td class="nowrap">${dateTime(t.created_at)}</td>
