@@ -605,7 +605,8 @@ export function createTopicRoutes(d) {
     // 该表单只使用普通表单提交；multipart 由全局后台钩子豁免 CSRF，这里显式拒绝以免绕过令牌校验。
     // 定向预检仍由执行器在阶段开始前运行，Web 进程不直接启动额度脚本或模型。
     admin.post('/admin/topics/worker/preflight/refresh', async (req, reply) => {
-      if (req.isMultipart()) throw new UserError('该刷新入口仅支持普通表单提交', 415);
+      // 直接返回 415，不经全局后台错误处理（后者会把 <500 的 POST 错误转成 flash + 303）。
+      if (req.isMultipart()) return reply.code(415).type('text/plain; charset=utf-8').send('该刷新入口仅支持普通表单提交');
       const runner = String(req.body?.runner || '');
       const snapshot = runner ? runnerPreflightSnapshot(runner) : null;
       const gate = topics.getMaintenanceGate();
