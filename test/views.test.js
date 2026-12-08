@@ -957,3 +957,40 @@ test('操作记录表样式限定作用域并保留手机卡片布局', () => {
   assert.match(css, /\.tbl \{ width: 100%; border-collapse: collapse;/);
   assert.match(css, /\.evt-fold > summary \{ cursor: pointer; color: var\(--accent\); white-space: nowrap;/);
 });
+
+test('审批 Runner 下拉展示绑定匹配额度并区分通用快照，执行器面板按状态提供刷新', () => {
+  const options = [
+    { runnerType: 'claude', label: 'Claude', enabled: true, reason: '', bindingKey: 'aaaaaaaaaaaaaaaa', binding: { modelId: 'claude-sonnet-5-5' } },
+    { runnerType: 'codex', label: 'Codex', enabled: true, reason: '', bindingKey: 'bbbbbbbbbbbbbbbb', binding: { modelId: 'gpt-6.1-sol' } },
+    { runnerType: 'agy', label: 'Antigravity', enabled: false, reason: '未认证', bindingKey: 'cccccccccccccccc', binding: { modelId: 'gemini-3.8' } },
+  ];
+  const worker = {
+    at: new Date().toISOString(), state: 'waiting', preflightProtocol: 1,
+    preflight: { at: '2026-12-09T00:00:00Z', conclusion: '可以开始', providers: {
+      Claude: { level: 0, label: '✅ 可用', lines: ['5 小时窗口正常'], checkedAt: '2026-12-09T01:00:00Z', bindingKey: 'aaaaaaaaaaaaaaaa', bindingSummary: 'claude · claude-sonnet-5-5', scopeKind: 'runner' },
+      Codex: { level: 1, label: '⚠️ 有风险', lines: ['7 天窗口已用 80%'], checkedAt: '2026-12-09T01:00:00Z', bindingKey: 'ffffffffffffffff', scopeKind: 'discussion' },
+    } },
+  };
+  const topic = {
+    id: 7, public_id: 'p-206', kind: 'interpretation', status: 'pending', title: '解读', body: '', email: 'a@example.com',
+    created_at: '2026-12-09T00:00:00Z', source_snapshot: '{}', progress: '{}', public_visible: 1,
+  };
+  const page = String(topicAdminPage({ topic, events: [], csrf: 'c', worker, runnerOptions: options, maintenanceMode: 'normal' }));
+  assert.match(page, /Claude · claude-sonnet-5-5 · ✅ 可用/);
+  assert.match(page, /Codex · gpt-6\.1-sol · 通用快照/);
+  assert.match(page, /Antigravity · gemini-3\.8 · 未检查/);
+  assert.match(page, /data-runner-quota-select/);
+  assert.match(page, /data-runner-quota-result/);
+
+  const waitingPanel = String(topicsAdminPage({ rows: [], counts: {}, smtp: true, worker, csrf: 'c', maintenanceMode: 'normal' }));
+  assert.match(waitingPanel, /data-worker-preflight-form/);
+  assert.match(waitingPanel, /手工刷新额度/);
+  assert.match(waitingPanel, /name="stage"/);
+  assert.doesNotMatch(waitingPanel, /data-worker-disabled="1"/);
+
+  const busy = String(topicsAdminPage({ rows: [], counts: {}, smtp: true, worker: { ...worker, state: 'running' }, csrf: 'c', maintenanceMode: 'normal' }));
+  assert.match(busy, /data-worker-disabled="1"/);
+  assert.match(busy, /正在运行模型/);
+  const maintenance = String(topicsAdminPage({ rows: [], counts: {}, smtp: true, worker, csrf: 'c', maintenanceMode: 'maintenance' }));
+  assert.match(maintenance, /系统维护中，仅展示缓存额度快照/);
+});

@@ -264,6 +264,54 @@ function publicRoute(route) {
   };
 }
 
+// 无密钥绑定身份：只覆盖冻结绑定与兼容路由身份，永不包含密钥或凭据文件内容。
+export function bindingIdentity(runnerType, binding) {
+  const route = binding?.route || null;
+  const matched = route && binding?.modelId
+    ? (route.models?.[binding.modelId] || route.models?.['*'] || null)
+    : null;
+  const identity = {
+    runnerType,
+    modelId: binding?.modelId || null,
+    upstreamProviderId: binding?.upstreamProviderId || null,
+    routeId: binding?.routeId || 'native',
+    routeRevision: String(binding?.routeRevision || '1'),
+    originVendor: binding?.originVendor || null,
+    modelFamily: binding?.modelFamily || null,
+    bindingCredentialRef: binding?.bindingCredentialRef || route?.credentialRef || null,
+  };
+  if (route) {
+    identity.route = {
+      routeId: route.id,
+      routeVersion: String(route.version || '1'),
+      endpoint: route.endpoint || null,
+      credentialRef: route.credentialRef || `cred-${route.id}`,
+      originVendor: route.originVendor || null,
+      modelFamily: route.modelFamily || null,
+      originAssurance: route.originAssurance || null,
+      matchedModelMapping: matched ? {
+        mapKey: route.models?.[binding.modelId] ? binding.modelId : '*',
+        upstreamModel: matched.upstreamModel || null,
+        originVendor: matched.originVendor || null,
+        modelFamily: matched.modelFamily || null,
+      } : null,
+      modelsCanonical: canonicalizeRouteModels(route.models),
+    };
+  }
+  return identity;
+}
+
+export function bindingKeyFor(runnerType, binding) {
+  return createHash('sha256').update(JSON.stringify(bindingIdentity(runnerType, binding))).digest('hex').slice(0, 16);
+}
+
+function bindingSummaryFor(runnerType, binding) {
+  const base = `${runnerType} · ${binding.modelId || '未指定模型'}`;
+  const route = binding.route;
+  if (!route || !binding.routeId || ['native', 'route-anthropic-native'].includes(binding.routeId)) return base;
+  return `${base} · 路由 ${route.id} (${route.credentialRef || `cred-${route.id}`})`;
+}
+
 function buildRunnerBinding(runnerType, raw, config) {
   const fields = extractBindingFields(raw || {}, { strict: false });
   const modelId = fields.modelId;
@@ -284,7 +332,7 @@ function buildRunnerBinding(runnerType, raw, config) {
   if (originAssurance !== 'approved-route') return { error: '模型来源未经批准路由核验' };
   // OpenCode 派发必须携带上游命名空间（如 opencode-go/glm-5.3）；模型家族来自 inferOrigin，绝不用含 `/` 的模型名回填。
   const dispatchModelId = runnerType === 'opencode' ? effectiveDispatchModel : modelId;
-  return {
+  const binding = {
     runnerType,
     modelId: dispatchModelId,
     effort: fields.effort,
@@ -295,8 +343,12 @@ function buildRunnerBinding(runnerType, raw, config) {
     modelFamily,
     canonicalOriginKey: raw?.canonicalOriginKey || `${originVendor}:${modelFamily}`,
     originAssurance,
+    bindingCredentialRef: raw?.credentialRef || route?.credentialRef || null,
     route: publicRoute(route),
   };
+  binding.bindingKey = bindingKeyFor(runnerType, binding);
+  binding.bindingSummary = bindingSummaryFor(runnerType, binding);
+  return binding;
 }
 
 function inventoryBinding(runnerType, provider) {

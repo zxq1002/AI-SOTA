@@ -6,6 +6,9 @@ import { topicStatus, activityBlock } from './topics.js';
 import { REPORT_BODY_ADMIN_MAX, validReportBodyMaxWords, countReportBodyWords } from '../lib/report-length.js';
 import { reportLengthField } from './report-length.js';
 import { reportTypeField } from './report-type.js';
+import { RUNNER_PREFLIGHT_NAME, PREFLIGHT_STAGES } from '../services/worker-preflight.js';
+
+export { RUNNER_PREFLIGHT_NAME };
 
 const BADGE = {
   pending: 'warn', queued: 'ok', discussing: 'ok', completed: 'ok', published: 'ok', failed: 'danger', rejected: 'off', cancelled: 'off', unverified: 'off',
@@ -37,16 +40,19 @@ export const PREFLIGHT_RUNNERS = ['Claude', 'Codex', 'Antigravity', 'OpenCode'];
 // 最近一次讨论组额度检查（scripts/quota-preflight.sh）的结论：各家额度与环境检查（席位、插件配置）的状态与明细。
 // Council 与单 Runner 解读两条预检路径共用条目级 checkedAt；未检查过的 Runner 显式标注，不套用整块 pf.at。
 function preflightBlock(pf) {
-  if (!pf || !pf.providers) return html`<div><dt>最近一次额度检查</dt><dd>暂无（每个讨论阶段开始前运行）</dd></div>`;
+  if (!pf || !pf.providers) return html`<div data-preflight-block><dt>最近一次额度检查</dt><dd>暂无（每个讨论阶段开始前运行）</dd></div>`;
   const providers = pf.providers || {};
   const names = [...PREFLIGHT_RUNNERS, ...Object.keys(providers).filter((name) => !PREFLIGHT_RUNNERS.includes(name))];
-  return html`<div><dt>最近一次额度检查 <span class="worker-check-time">${dateTime(pf.at)}</span></dt>
+  return html`<div data-preflight-block><dt>最近一次额度检查 <span class="worker-check-time">${dateTime(pf.at)}</span></dt>
     <dd class="worker-check-result">${pf.conclusion || `退出码 ${pf.code}`}</dd>
     <dd class="pf-list">${names.map((name) => {
       const p = providers[name];
       if (!p) return html`<details><summary><span class="badge off">未检查</span> ${name}</summary><ul><li>暂无该 Runner 的额度检查记录</li></ul></details>`;
       const checkedAt = p.checkedAt || pf.at;
-      return html`<details><summary><span class="badge ${LEVEL_BADGE[p.level] || ''}">${name} ${p.label}</span> <span class="worker-check-time">${dateTime(checkedAt)}</span></summary>
+      const scope = p.scopeKind === 'discussion' || !p.bindingKey
+        ? (p.scopeKind ? html` <span class="hint">共享快照</span>` : '')
+        : html` <span class="hint">${p.bindingSummary ? `绑定 ${p.bindingSummary}` : '绑定已核验'}</span>`;
+      return html`<details><summary><span class="badge ${LEVEL_BADGE[p.level] || ''}">${name} ${p.label}</span> <span class="worker-check-time">${dateTime(checkedAt)}</span>${scope}</summary>
         <ul>${(p.lines || []).map((l) => html`<li>${l}</li>`)}</ul></details>`;
     })}</dd></div>`;
 }
@@ -94,14 +100,40 @@ function workerActivity(a) {
   </section>`;
 }
 
-// 执行器状态：最近一次心跳超过 5 分钟视为离线
-function workerPanel(w) {
+// 「讨论执行器」面板：复用 preflightBlock 快照，并提供按阶段范围的手工额度刷新入口。
+function workerPanel(w, opts = {}) {
+  const { csrf, maintenanceMode = 'normal', returnTo = '/admin/topics' } = opts;
   if (!w) {
     return html`<div class="flash warn">尚未收到讨论执行器的心跳：执行器未部署或未启动。部署时在 deploy.env 中设置 DISCUSS_ENABLED=true，详见 docs/discussion-worker.md。</div>`;
   }
   const ageMin = (Date.now() - Date.parse(w.at)) / 60000;
   const online = ageMin < 5;
   const agents = w.agents || {};
+  const capable = Number(w.preflightProtocol || 0) >= 1;
+  const busy = ['running', 'checking', 'starting', 'blocked'].includes(String(w.state || ''));
+  const maintenance = maintenanceMode !== 'normal';
+  const disabledReason = !online ? '执行器离线，暂不能刷新额度。'
+    : !capable ? '执行器版本较旧，升级并重新上报心跳后可手工刷新额度。'
+      : busy ? '执行器正在运行模型，请空闲或等待恢复后再刷新。'
+        : maintenance ? (maintenanceMode === 'validation' ? '封闭验收模式中，仅展示缓存额度快照。' : '系统维护中，仅展示缓存额度快照。') : '';
+  const disabled = Boolean(disabledReason);
+  const actions = csrf ? html`<div class="worker-preflight-actions">
+    <form method="post" action="/admin/worker/preflight/refresh" class="worker-preflight-form" data-worker-preflight-form
+      data-status-url="/admin/worker/preflight" data-refresh-url="/admin/worker/preflight/refresh" data-maintenance-mode="${maintenanceMode}"
+      data-worker-disabled="${disabled ? '1' : ''}">
+      ${csrfField(csrf)}
+      <input type="hidden" name="mode" value="discussion">
+      <input type="hidden" name="returnTo" value="${returnTo}">
+      <label>检查范围
+        <select name="stage" ${disabled ? raw('disabled') : ''}>
+          ${Object.entries(PREFLIGHT_STAGES).map(([key, info]) => html`<option value="${key}">${info.label}</option>`)}
+        </select>
+      </label>
+      <button class="btn sm" type="submit" ${disabled ? raw('disabled') : ''}>手工刷新额度</button>
+      <span class="worker-preflight-status" data-preflight-status aria-live="polite"></span>
+    </form>
+    ${disabledReason ? html`<p class="hint">${disabledReason}</p>` : html`<p class="hint">执行器空闲或等待恢复时可刷新；普通议题与自动复查优先。</p>`}
+  </div>` : '';
   return html`<section class="panel worker-panel">
     <div class="worker-head">
       <h2>讨论执行器 <span class="badge ${online ? 'ok' : 'danger'}">${online ? '在线' : '离线'}</span></h2>
@@ -117,6 +149,7 @@ function workerPanel(w) {
       ${w.activity ? workerActivity(w.activity) : ''}
     </div>
     <dl class="worker-check">${preflightBlock(w.preflight)}</dl>
+    ${actions}
     <dl class="worker-stats">
       ${discussionBlock(w.discussion)}
       ${Object.keys(agents).length ? html`<div><dt>CLI 版本</dt><dd class="agents">${Object.entries(agents).map(([k, v]) => html`<span>${k} <code>${v}</code></span>`)}</dd></div>` : ''}
@@ -126,7 +159,7 @@ function workerPanel(w) {
 
 const FILTERS = ['', 'pending', 'queued', 'discussing', 'completed', 'failed', 'rejected', 'cancelled'];
 
-export function reportReviewPage({ report: r, review, worker, csrf, originalBodyWords, reportType, draftCount = 0, ...rest }) {
+export function reportReviewPage({ report: r, review, worker, csrf, maintenanceMode = 'normal', originalBodyWords, reportType, draftCount = 0, ...rest }) {
   const waiting = review && (['queued', 'discussing'].includes(review.status) || (review.status === 'completed' && !review.report_id));
   // 有暂存版本时以暂存版本为输入（上线前再审议），否则为当前版本
   const staged = r.staged_version_id ? { id: r.staged_version_id, seq: r.staged_seq } : null;
@@ -144,18 +177,18 @@ export function reportReviewPage({ report: r, review, worker, csrf, originalBody
         ${reportLengthField({ value: validReportBodyMaxWords(originalBodyWords) ? originalBodyWords : '', max: REPORT_BODY_ADMIN_MAX, originalWords: originalBodyWords })}
         <div class="form-actions"><button class="btn primary" type="submit">提交讨论组审议</button></div>
       </form>`}
-    </section>${workerPanel(worker)}`;
+    </section>${workerPanel(worker, { csrf, maintenanceMode, returnTo: `/admin/reports/${r.id}/review` })}`;
   return adminLayout({ title: '再次提交审议', body, nav: 'reports', csrf, draftCount, ...rest });
 }
 
-export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError, topicsOpen = true, csrf, ...rest }) {
+export function topicsAdminPage({ rows, counts, filter, worker, smtp, mailError, topicsOpen = true, csrf, maintenanceMode = 'normal', ...rest }) {
   const total = Object.entries(counts).filter(([k]) => k !== 'unverified').reduce((a, [, n]) => a + n, 0);
   const body = html`
   <div class="page-head"><div><h1>议题</h1><p>读者议题与后台报告再审议共用讨论队列，由执行器逐个讨论；通过后在详情页上架新报告或更新原报告版本。</p></div>
     <div class="actions"><a class="btn" href="/topics" target="_blank" rel="noopener">前台议题页</a></div></div>
   ${!smtp ? html`<div class="flash warn">${mailError || '议题发信配置未完成。'} 前台议题申请入口已关闭。请在 deploy.env 中配置 SMTP_HOST 和有效的 PUBLIC_URL 后重新部署。</div>`
     : !topicsOpen ? html`<div class="flash warn">前台议题申请入口当前已在后台关闭（<a href="/admin/settings#topics">前往设置开启</a>）。已有议题处理不受影响。</div>` : ''}
-  ${workerPanel(worker)}
+  ${workerPanel(worker, { csrf, maintenanceMode, returnTo: '/admin/topics' })}
   <nav class="seg admin-seg" aria-label="按状态筛选">
     ${FILTERS.map((k) => html`<a href="/admin/topics${k ? `?status=${k}` : ''}" aria-current="${filter === k ? 'true' : 'false'}">${k ? TOPIC_STATUS[k] : '全部'}<small>${k ? counts[k] || 0 : total}</small></a>`)}
   </nav>
@@ -196,20 +229,66 @@ function rejectedNote(t, deadline) {
   return html`<p class="desc">${resub ? `提交人可修改后重新提交（还可 ${RESUBMIT_MAX - t.resubmits} 次）。` : '不允许修改后重新提交。'}未重新提交的将于 ${dateTime(deadline)} 自动删除。</p>`;
 }
 
+// 下拉额度标签：仅 bindingKey 精确匹配才视为当前绑定结果，其余明确标为通用快照。
+function runnerQuotaEntry(option, preflight) {
+  const name = RUNNER_PREFLIGHT_NAME[option?.runnerType];
+  if (!name || !preflight?.providers) return null;
+  return preflight.providers[name] || null;
+}
+
+function runnerQuotaMatches(option, entry) {
+  return Boolean(entry && option?.bindingKey && entry.bindingKey === option.bindingKey);
+}
+
+function runnerQuotaLabel(option, entry) {
+  if (!entry) return '未检查';
+  return runnerQuotaMatches(option, entry) ? (entry.label || '已检查') : '通用快照';
+}
+
+function runnerQuotaDetail(option, extra) {
+  if (!option) return '';
+  const entry = runnerQuotaEntry(option, extra?.preflight);
+  if (!entry) return html`<p class="hint">该执行器尚无缓存额度记录；选中可用执行器后将自动查询。</p>`;
+  const exact = runnerQuotaMatches(option, entry);
+  const checkedAt = entry.checkedAt || extra?.preflight?.at;
+  return html`<div class="runner-quota-card">
+    <p><span class="badge ${LEVEL_BADGE[entry.level] || ''}">${entry.label || runnerQuotaLabel(option, entry)}</span>
+      <span class="worker-check-time">${dateTime(checkedAt)}</span></p>
+    <p class="hint">${exact
+      ? `绑定已核验：${entry.bindingSummary || option.bindingKey || '当前执行器绑定'}`
+      : '通用快照：缓存记录来自其他绑定或共享检查，不能代表当前选项的精确额度。'}</p>
+    ${entry.lines?.length ? html`<ul>${entry.lines.map((line) => html`<li>${line}</li>`)}</ul>` : ''}
+  </div>`;
+}
+
 // 审批/重排时的必选 Runner 选择器：未启用项禁用并标注原因；默认不预选（重排时预选原 Runner）
-function runnerSelect(options, selected = '') {
+function runnerSelect(options, selected = '', extra = {}) {
   const list = Array.isArray(options) ? options : [];
+  const selectedOption = list.find((o) => o.runnerType === selected) || null;
+  const maintenanceMode = extra.maintenanceMode || 'normal';
+  const preflight = extra.preflight || null;
+  const worker = extra.worker || null;
   return html`<div class="field">
     <label for="runner-select">执行器（必选）</label>
-    <select id="runner-select" name="runner" required>
+    <select id="runner-select" name="runner" required
+      data-runner-quota-select data-refresh-url="/admin/worker/preflight/refresh" data-status-url="/admin/worker/preflight"
+      data-maintenance-mode="${maintenanceMode}" data-worker-online="${worker && (Date.now() - Date.parse(worker.at)) < 5 * 60_000 ? '1' : '0'}"
+      data-worker-capable="${Number(worker?.preflightProtocol || 0) >= 1 ? '1' : '0'}">
       <option value="" ${selected ? '' : raw('selected')}>请选择执行器…</option>
-      ${list.map((o) => html`<option value="${o.runnerType}" ${o.runnerType === selected ? raw('selected') : ''} ${o.enabled ? '' : raw('disabled')}>${o.label}${o.binding?.modelId ? ` · ${o.binding.modelId}` : ''}${o.enabled ? '' : `（${o.reason || '不可用'}）`}</option>`)}
+      ${list.map((o) => {
+        const entry = runnerQuotaEntry(o, preflight);
+        const label = runnerQuotaLabel(o, entry);
+        const summary = `${o.label}${o.binding?.modelId ? ` · ${o.binding.modelId}` : ''} · ${label}${o.enabled ? '' : `（${o.reason || '不可用'}）`}`;
+        return html`<option value="${o.runnerType}" ${o.runnerType === selected ? raw('selected') : ''} ${o.enabled ? '' : raw('disabled')}
+          data-binding-key="${o.bindingKey || ''}" data-runner-label="${summary}">${summary}</option>`;
+      })}
     </select>
+    <div class="runner-quota-result" data-runner-quota-result aria-live="polite">${runnerQuotaDetail(selectedOption, extra)}</div>
     ${list.some((o) => o.enabled) ? '' : html`<p class="hint">当前没有可用的执行器：请等待额度快照刷新或检查执行器认证状态。</p>`}
   </div>`;
 }
 
-export function topicAdminPage({ topic: t, events, revisions = [], deadline = '', position, draft, resultHtml, worker, runnerOptions = null, csrf, ...rest }) {
+export function topicAdminPage({ topic: t, events, revisions = [], deadline = '', position, draft, resultHtml, worker, runnerOptions = null, csrf, maintenanceMode = 'normal', ...rest }) {
   const interruption = lastInterruption(t, events);
   const isReview = t.kind === 'report_review';
   const isInterpretation = t.kind === 'interpretation';
@@ -264,7 +343,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
           : interruption?.review?.substantive && interruption.review.stage === 'r4' ? html`<p>执行器将先修订稿件和证据，再发起第 4 轮复核。</p>` : ''}`}
     <form method="post" action="/admin/topics/${t.id}/requeue">
       ${csrfField(csrf)}
-      ${isInterpretation ? runnerSelect(runnerOptions, t.runner_type || '') : ''}
+      ${isInterpretation ? runnerSelect(runnerOptions, t.runner_type || '', { preflight: worker?.preflight, worker, maintenanceMode }) : ''}
       <div class="field"><label for="resume-note">续做说明（可选）</label><textarea id="resume-note" name="resumeNote" maxlength="${RESUME_NOTE_MAX}" rows="3" placeholder="指出要修订的章节、待补证据或需要复核的问题"></textarea>
         <span class="hint">仅用于本次重新排队。</span></div>
       ${!isInterpretation && t.report_type == null ? html`<label><input type="checkbox" name="resumeReportType" value="strategy"> 将未设置的报告类型设为务虚研讨</label>` : ''}
@@ -281,7 +360,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
       ${t.status === 'pending' ? (isInterpretation ? html`<form method="post" action="/admin/topics/${t.id}/approve">
         ${csrfField(csrf)}
         <dl class="worker-check">${preflightBlock(worker?.preflight)}</dl>
-        ${runnerSelect(runnerOptions)}
+        ${runnerSelect(runnerOptions, '', { preflight: worker?.preflight, worker, maintenanceMode })}
         <button class="btn primary" type="submit">通过审批并排队</button>
       </form>` : html`<form method="post" action="/admin/topics/${t.id}/approve">
         ${csrfField(csrf)}

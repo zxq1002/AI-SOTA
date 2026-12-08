@@ -1,7 +1,7 @@
 // 议题路由：前台申请与查看、后台审批与上架、讨论执行器内部接口
 import { UserError } from '../services/store.js';
 import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX, rejectDeadline, canResubmit, canWithdraw } from '../services/topics.js';
-import { createRateLimiter, clientKey, safeEqual, sha256 } from '../lib/auth.js';
+import { createRateLimiter, createThrottle, clientKey, safeEqual, sha256 } from '../lib/auth.js';
 import { renderMarkdown } from '../lib/markdown.js';
 import * as tv from '../views/topics.js';
 import * as atv from '../views/admin-topics.js';
@@ -27,9 +27,10 @@ const PRIVATE_MSG = '报告已上架，私密访问';
  * @param {object} d 依赖：app.js 中的工具函数与状态
  */
 export function createTopicRoutes(d) {
-  const { config, store, topics, discussionModels, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, assetVer, ctx, notFound, log } = d;
+  const { config, store, topics, discussionModels, workerPreflight, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, assetVer, ctx, notFound, log } = d;
 
   const submitLimiter = createRateLimiter({ max: 5, windowMs: 60 * 60 * 1000 });
+  const preflightRefreshThrottle = createThrottle({ max: 10, windowMs: 5 * 60 * 1000 });
   const verifyLimiter = createRateLimiter({ max: 20 });
   const accessLimiter = createRateLimiter({ max: 10 });
   // 单个议题跨所有来源的访问码失败上限：防止分布式猜测
@@ -554,13 +555,67 @@ export function createTopicRoutes(d) {
       try { return JSON.parse(store.db.getMeta('worker_status') || 'null'); } catch { return null; }
     };
     const runnerOptions = () => resolveInterpretationRunners({ discussionModels, worker: workerStatus() });
+    const safeReturnTo = (value, fallback) => {
+      const path = typeof value === 'string' ? value : '';
+      if (!path.startsWith('/admin/') || path.startsWith('//') || path.includes('\\') || path.includes('\n') || path.includes('\r')) return fallback;
+      return path;
+    };
+
+    // 手工额度刷新：只读查询在维护/验收模式下仍可用；写入口在限流、门禁与入队前先校验内容类型。
+    admin.get('/admin/worker/preflight', async (req) => workerPreflight.getState({ requestId: req.query?.requestId }));
+
+    admin.post('/admin/worker/preflight/refresh', async (req, reply) => {
+      const wantsJson = String(req.headers.accept || '').includes('application/json');
+      const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      const returnTo = safeReturnTo(req.body?.returnTo, '/admin/topics');
+      const fail = (status, message) => {
+        if (wantsJson) {
+          const state = workerPreflight.getState();
+          return reply.code(status).send({ ok: false, error: message, preflight: state.preflight });
+        }
+        setFlash(reply, 'error', message);
+        return reply.redirect(returnTo, 303);
+      };
+      if (req.isMultipart() || !['application/json', 'application/x-www-form-urlencoded'].includes(contentType)) {
+        // 无论响应协商如何，内容类型不受支持都必须返回 415，且不入队、不写审计。
+        if (wantsJson) return reply.code(415).send({ ok: false, error: '不支持的请求格式，请使用 JSON 或普通表单提交' });
+        return reply.code(415).type('text/plain; charset=utf-8').send('不支持的请求格式，请使用 JSON 或普通表单提交');
+      }
+      if (!preflightRefreshThrottle(clientKey(req.ip))) return fail(429, '刷新过于频繁，请稍后再试');
+      try {
+        const body = req.body || {};
+        const result = workerPreflight.requestRefresh({
+          mode: body.mode || 'discussion',
+          runner: body.runner,
+          stage: body.stage || 'council',
+          bindingKey: body.bindingKey,
+          requestedBy: actor(req),
+          worker: workerStatus(),
+        });
+        store.audit(actor(req), 'worker.preflight.refresh', result.request.id, {
+          mode: result.request.mode,
+          runner: result.request.runner || null,
+          stage: result.request.stage || null,
+          bindingKey: result.request.bindingKey || null,
+          discussionConfigKey: result.request.discussionConfigKey || null,
+          requestId: result.request.id,
+        });
+        if (wantsJson) return reply.code(202).send({ ok: true, request: result.request, preflight: result.preflight });
+        setFlash(reply, 'ok', '已受理额度刷新，执行器空闲时将尽快检查。');
+        return reply.redirect(returnTo, 303);
+      } catch (error) {
+        if (error instanceof UserError) return fail(error.status || 400, error.message);
+        throw error;
+      }
+    });
 
     admin.get('/admin/reports/:id/review', async (req, reply) => {
       const report = store.getReport(req.params.id);
       if (!report) return notFound(reply, req);
       const version = store.getVersionById(report.staged_version_id || report.current_version_id);
       return sendHtml(reply, atv.reportReviewPage({ report, review: topics.latestReviews([report.id]).get(report.id),
-        originalBodyWords: countReportBodyWords(version?.content), reportType: topics.inheritedReportType(report.id), worker: workerStatus(), ...ctx(req, reply) }));
+        originalBodyWords: countReportBodyWords(version?.content), reportType: topics.inheritedReportType(report.id), worker: workerStatus(),
+        maintenanceMode: topics.getMaintenanceGate().mode, ...ctx(req, reply) }));
     });
 
     admin.post('/admin/reports/:id/review', async (req, reply) => {
@@ -577,7 +632,7 @@ export function createTopicRoutes(d) {
       const status = Object.keys(TOPIC_STATUS).includes(req.query.status) ? req.query.status : '';
       return sendHtml(reply, atv.topicsAdminPage({
         rows: topics.listAdmin({ status }), counts: topics.counts(), filter: status, worker: workerStatus(), smtp: !mailUnavailable,
-        mailError: mailUnavailable, topicsOpen: topics.isOpen(), ...ctx(req, reply),
+        mailError: mailUnavailable, topicsOpen: topics.isOpen(), maintenanceMode: topics.getMaintenanceGate().mode, ...ctx(req, reply),
       }));
     });
 
@@ -619,7 +674,8 @@ export function createTopicRoutes(d) {
       const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title }).html : '';
       return sendHtml(reply, atv.topicAdminPage({
         topic: t, events: topics.events(t.id, { includeInternal: true }), revisions: topics.revisions(t.id), deadline: rejectDeadline(t), position: topics.queuePosition(t), draft, resultHtml,
-        worker: workerStatus(), runnerOptions: t.kind === 'interpretation' ? runnerOptions() : null, ...ctx(req, reply),
+        worker: workerStatus(), runnerOptions: t.kind === 'interpretation' ? runnerOptions() : null,
+        maintenanceMode: topics.getMaintenanceGate().mode, ...ctx(req, reply),
       }));
     });
 
@@ -784,7 +840,10 @@ export function createTopicRoutes(d) {
             actualHostModel: String(b.modelConfig.actualHostModel || '').slice(0, 80),
             active: String(b.modelConfig.active || '').slice(0, 80),
           } : null,
-          preflight: b.preflight && typeof b.preflight === 'object' ? b.preflight : null, agents: b.agents && typeof b.agents === 'object' ? b.agents : null,
+          preflight: b.preflight && typeof b.preflight === 'object' ? b.preflight : null,
+          preflightProtocol: Number.isInteger(b.preflightProtocol) && b.preflightProtocol >= 0 ? b.preflightProtocol : 0,
+          preflightSeq: Number.isInteger(b.preflightSeq) && b.preflightSeq >= 0 ? b.preflightSeq : 0,
+          agents: b.agents && typeof b.agents === 'object' ? b.agents : null,
           activity: b.activity && typeof b.activity === 'object' ? {
             topic: String(b.activity.topic || '').slice(0, 40), stage: String(b.activity.stage || '').slice(0, 40),
             started_at: String(b.activity.started_at || '').slice(0, 40), last_activity_at: String(b.activity.last_activity_at || '').slice(0, 40),
@@ -801,14 +860,42 @@ export function createTopicRoutes(d) {
             ref: String(b.discussion.ref || '').slice(0, 80), deployed_at: String(b.discussion.deployed_at || '').slice(0, 40),
           } : null,
         };
-        // 先丢弃次要诊断字段，保留核心状态与活动；不能截断 JSON 字符串。
-        for (const field of ['preflight', 'agents']) {
-          if (JSON.stringify(status).length <= 8000) break;
-          status[field] = null;
-        }
+        // 手工预检结果以 checkedAt 为主序合并，空/旧心跳不得抹掉已提交快照；preflightSeq 只拦截同刻旧版本。
+        Object.assign(status, workerPreflight.mergeHeartbeatStatus(status, { incomingSeq: status.preflightSeq }));
+        // 仅在总预算仍超限时丢弃次要诊断字段；已提交的目标额度结果不再整块置空。
+        if (JSON.stringify(status).length > 8000) status.agents = null;
         while (JSON.stringify(status).length > 8000 && status.activity?.tools.length) status.activity.tools.pop();
         store.db.setMeta('worker_status', JSON.stringify(status));
         return { ok: true };
+      });
+
+      w.post('/internal/worker/preflight/claim', async (req, reply) => {
+        const b = req.body || {};
+        if (!Number.isInteger(b.protocol) || b.protocol < 1) {
+          return reply.code(409).send({ error: '执行器预检协议版本过旧，请升级后重试' });
+        }
+        try {
+          return workerPreflight.claim({ bootId: b.bootId, workerState: b.workerState, skipTopicPriority: b.skipTopicPriority === true });
+        } catch (error) {
+          if (error instanceof UserError) return reply.code(error.status || 400).send({ error: error.message });
+          throw error;
+        }
+      });
+      w.post('/internal/worker/preflight/lease', async (req, reply) => {
+        try {
+          return workerPreflight.checkLease(req.body || {});
+        } catch (error) {
+          if (error instanceof UserError) return reply.code(error.status || 400).send({ error: error.message });
+          throw error;
+        }
+      });
+      w.post('/internal/worker/preflight/result', async (req, reply) => {
+        try {
+          return workerPreflight.finish(req.body || {});
+        } catch (error) {
+          if (error instanceof UserError) return reply.code(error.status || 400).send({ error: error.message });
+          throw error;
+        }
       });
 
       w.post('/internal/worker/model-config/claim', async (req) => ({ job: discussionModels.claim(req.body || {}) }));

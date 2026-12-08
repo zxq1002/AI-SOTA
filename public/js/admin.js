@@ -256,3 +256,371 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
   updateCatalogList();
   update();
 }
+
+// 后台手工额度刷新：下拉选择后定向查询、「讨论执行器」面板按阶段异步刷新。
+// 全部文案与明细经 textContent 写入，不拼接 HTML 字符串，符合 CSP 与不可信数据边界。
+(function () {
+  'use strict';
+
+  var LEVEL_NAME = { 0: '✅ 可用', 1: '⚠️ 有风险', 2: '⛔ 不可用' };
+  var RUNNER_NAMES = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', opencode: 'OpenCode' };
+  var PROVIDER_ORDER = ['Claude', 'Codex', 'Antigravity', 'OpenCode'];
+  var TERMINAL = { completed: true, failed: true, expired: true, superseded: true, unknown: true };
+
+  function node(tag, cls, text) {
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+
+  function clear(el) {
+    if (el) el.replaceChildren();
+  }
+
+  function timeText(value) {
+    if (!value) return '';
+    var ms = Date.parse(value);
+    if (!isFinite(ms)) return String(value);
+    try {
+      return new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+    } catch (e) {
+      return String(value);
+    }
+  }
+
+  function fetchJson(url, options) {
+    var opts = options || {};
+    opts.credentials = 'same-origin';
+    opts.headers = opts.headers || {};
+    return fetch(url, opts).then(function (res) {
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        return { status: res.status, ok: res.ok, data: data };
+      });
+    });
+  }
+
+  function postRefresh(url, payload, csrf) {
+    return fetchJson(url, {
+      method: 'POST',
+      headers: {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        'x-csrf-token': csrf || '',
+      },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  function statusNodeFor(container) {
+    if (!container) return null;
+    return container.querySelector('[data-preflight-status]');
+  }
+
+  function setStatus(container, message, isError) {
+    var status = statusNodeFor(container);
+    if (!status) return;
+    status.textContent = message || '';
+    status.className = 'worker-preflight-status' + (isError ? ' danger' : '');
+  }
+
+  function recoveryButton(container, statusUrl, render) {
+    var status = statusNodeFor(container);
+    if (!status) return;
+    clear(status);
+    status.appendChild(node('span', '', '暂未收到终态（可能执行较慢或已超时）。'));
+    var btn = node('button', 'btn sm', '点击重新查询最新状态');
+    btn.type = 'button';
+    btn.addEventListener('click', function () {
+      btn.disabled = true;
+      fetchJson(statusUrl).then(function (res) {
+        if (res.ok && res.data) {
+          renderPreflight(res.data.preflight);
+          if (render) render(res.data);
+          status.textContent = '已查询最新额度快照。';
+        } else {
+          status.textContent = '查询失败，请稍后重试。';
+        }
+      }).catch(function () { status.textContent = '查询失败，请稍后重试。'; });
+    });
+    status.appendChild(btn);
+  }
+
+  function providerEntry(preflight, runner) {
+    var name = RUNNER_NAMES[runner];
+    return preflight && preflight.providers ? (preflight.providers[name] || null) : null;
+  }
+
+  function renderPreflight(preflight) {
+    if (!preflight || !preflight.providers) return;
+    var blocks = document.querySelectorAll('[data-preflight-block]');
+    Array.prototype.forEach.call(blocks, function (block) {
+      var providers = preflight.providers || {};
+      var names = PROVIDER_ORDER.concat(Object.keys(providers).filter(function (name) {
+        return PROVIDER_ORDER.indexOf(name) === -1;
+      }));
+      clear(block);
+      var dt = node('dt', '', '最近一次额度检查 ');
+      dt.appendChild(node('span', 'worker-check-time', timeText(preflight.atText || preflight.at)));
+      block.appendChild(dt);
+      block.appendChild(node('dd', 'worker-check-result', preflight.conclusion || ('退出码 ' + (preflight.code === undefined ? '—' : preflight.code))));
+      var list = node('dd', 'pf-list');
+      names.forEach(function (name) {
+        var entry = providers[name];
+        var details = node('details');
+        var summary = node('summary');
+        if (!entry) {
+          summary.appendChild(node('span', 'badge off', '未检查'));
+          summary.appendChild(document.createTextNode(' ' + name));
+          details.appendChild(summary);
+          var empty = node('ul');
+          empty.appendChild(node('li', '', '暂无该 Runner 的额度检查记录'));
+          details.appendChild(empty);
+        } else {
+          summary.appendChild(node('span', 'badge ' + (['ok', 'warn', 'danger'][entry.level] || ''), name + ' ' + (entry.label || '')));
+          summary.appendChild(document.createTextNode(' '));
+          summary.appendChild(node('span', 'worker-check-time', timeText(entry.checkedAtText || entry.checkedAt || preflight.at)));
+          if (entry.scopeKind === 'discussion') summary.appendChild(node('span', 'hint', ' 共享快照'));
+          else if (entry.bindingKey) summary.appendChild(node('span', 'hint', ' 绑定 ' + (entry.bindingSummary || '已核验')));
+          details.appendChild(summary);
+          var ul = node('ul');
+          (entry.lines || []).forEach(function (line) { ul.appendChild(node('li', '', line)); });
+          details.appendChild(ul);
+        }
+        list.appendChild(details);
+      });
+      block.appendChild(list);
+    });
+  }
+
+  function renderRunnerResult(container, option, entry, opts) {
+    if (!container) return;
+    clear(container);
+    if (!entry) {
+      container.appendChild(node('p', 'hint', '该执行器尚无缓存额度记录。'));
+      return;
+    }
+    var card = node('div', 'runner-quota-card');
+    var head = node('p');
+    head.appendChild(node('span', 'badge ' + (['ok', 'warn', 'danger'][entry.level] || ''), entry.label || LEVEL_NAME[entry.level] || '已检查'));
+    head.appendChild(document.createTextNode(' '));
+    head.appendChild(node('span', 'worker-check-time', timeText(entry.checkedAtText || entry.checkedAt)));
+    card.appendChild(head);
+    var key = option ? option.getAttribute('data-binding-key') : '';
+    var exact = key && entry.bindingKey === key;
+    card.appendChild(node('p', 'hint', exact
+      ? ('绑定已核验：' + (entry.bindingSummary || key))
+      : '通用快照：该记录未与当前选项绑定匹配，不能代表精确额度。'));
+    if (opts && opts.superseded) card.appendChild(node('p', 'hint', '本次刷新已完成，但全局快照已有更新检查。'));
+    if (entry.lines && entry.lines.length) {
+      var ul = node('ul');
+      entry.lines.forEach(function (line) { ul.appendChild(node('li', '', line)); });
+      card.appendChild(ul);
+    }
+    container.appendChild(card);
+  }
+
+  function updateOptionLabel(select, option, entry, exact) {
+    if (!select || !option || !entry) return;
+    var base = option.getAttribute('data-runner-label') || option.textContent;
+    var original = base.replace(/ · (未检查|通用快照|✅ 可用|⚠️ 有风险|⛔ 不可用)$/, '');
+    var label = exact ? (entry.label || LEVEL_NAME[entry.level] || '已检查') : '通用快照';
+    option.textContent = original + ' · ' + label;
+    option.setAttribute('data-runner-label', original);
+  }
+
+  function deadlineFor(request, overallStart) {
+    var now = Date.now();
+    var overall = overallStart + 210000;
+    if (request && request.status === 'running') {
+      var lease = Date.parse(request.leaseUntil);
+      var cap = isFinite(lease) ? lease + 15000 : now + 15000;
+      return Math.min(overall, cap);
+    }
+    var expires = Date.parse(request && request.expiresAt);
+    var pendingCap = isFinite(expires) ? expires + 10000 : now + 60000;
+    return Math.min(overall, overallStart + 70000, pendingCap);
+  }
+
+  function pollRequest(options) {
+    var statusUrl = options.statusUrl;
+    var overallStart = Date.now();
+    var deadline = overallStart + 70000;
+    var timer = null;
+    var cancelled = false;
+
+    function stop() {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    }
+
+    function tick() {
+      if (cancelled) return;
+      if (Date.now() > deadline) {
+        options.onTimeout();
+        return;
+      }
+      fetchJson(statusUrl + '?requestId=' + encodeURIComponent(options.id)).then(function (res) {
+        if (cancelled) return;
+        if (res.status === 401) { options.onAuthExpired(); return; }
+        if (!res.ok || !res.data) { options.onError('查询刷新状态失败'); return; }
+        var data = res.data;
+        var request = data.request;
+        if (!request || request.status === 'unknown') { options.onTimeout(); return; }
+        if (request.status === 'completed') { options.onCompleted(request, data); return; }
+        if (TERMINAL[request.status]) { options.onTerminal(request); return; }
+        deadline = deadlineFor(request, overallStart);
+        timer = setTimeout(tick, 2000);
+      }).catch(function () {
+        if (!cancelled) options.onError('网络错误，未能查询刷新状态');
+      });
+    }
+
+    tick();
+    return { cancel: stop, id: options.id };
+  }
+
+  // ----- 审批/重排页 Runner 下拉 -----
+  Array.prototype.forEach.call(document.querySelectorAll('[data-runner-quota-select]'), function (select) {
+    var field = select.closest('.field');
+    var result = field ? field.querySelector('[data-runner-quota-result]') : null;
+    var form = select.form;
+    var seq = 0;
+    var activePoll = null;
+    var statusUrl = select.getAttribute('data-status-url') || '/admin/worker/preflight';
+    var refreshUrl = select.getAttribute('data-refresh-url') || '/admin/worker/preflight/refresh';
+    var maintenance = select.getAttribute('data-maintenance-mode') || 'normal';
+
+    function message(text, isError) { renderRunnerResult(result, null, null, null); if (result) { clear(result); result.appendChild(node('p', isError ? 'hint danger' : 'hint', text)); } }
+
+    function apply(request, data, option, key) {
+      var entry = request.result && request.result.providers ? providerEntry(request.result, option.value) : null;
+      var globalEntry = providerEntry(data.preflight, option.value);
+      var exact = Boolean(entry && key && entry.bindingKey === key);
+      renderRunnerResult(result, option, entry || globalEntry, { superseded: request.supersededInLatest === true });
+      if (entry) updateOptionLabel(select, option, entry, exact);
+      renderPreflight(data.preflight);
+    }
+
+    select.addEventListener('change', function () {
+      seq += 1;
+      var mySeq = seq;
+      if (activePoll) { activePoll.cancel(); activePoll = null; }
+      if (!select.value) { renderRunnerResult(result, null, null, null); clear(result); return; }
+      var option = select.options[select.selectedIndex];
+      if (!option || option.disabled) return;
+      if (select.getAttribute('data-worker-online') !== '1') { message('执行器离线，无法查询该 Runner 的实时额度。', true); return; }
+      if (select.getAttribute('data-worker-capable') !== '1') { message('执行器版本较旧，升级后才能手工刷新额度。', true); return; }
+      var key = option.getAttribute('data-binding-key') || '';
+      if (maintenance !== 'normal') {
+        fetchJson(statusUrl).then(function (res) {
+          if (mySeq !== seq || !res.ok || !res.data) return;
+          var entry = providerEntry(res.data.preflight, option.value);
+          renderRunnerResult(result, option, entry, null);
+        }).catch(function () { if (mySeq === seq) message('只读查询失败，请稍后重试。', true); });
+        return;
+      }
+      var csrf = form ? (form.querySelector('[name="_csrf"]') || {}).value : '';
+      postRefresh(refreshUrl, { mode: 'runner', runner: option.value, bindingKey: key }, csrf).then(function (res) {
+        if (mySeq !== seq) return;
+        if (res.status === 401) { message('登录已过期，请刷新页面重新登录。', true); return; }
+        if (!res.ok || !res.data || !res.data.request) {
+          message((res.data && res.data.error) || '额度刷新未能受理。', true);
+          if (res.data && res.data.preflight) renderPreflight(res.data.preflight);
+          return;
+        }
+        message('已受理，正在检查额度…');
+        activePoll = pollRequest({
+          statusUrl: statusUrl,
+          id: res.data.request.id,
+          onCompleted: function (request, data) { if (mySeq === seq) apply(request, data, option, key); },
+          onTerminal: function (request) {
+            if (mySeq !== seq) return;
+            var tip = request.status === 'expired' ? '请求已超时，请重新选择或刷新页面。'
+              : request.status === 'superseded' ? '该请求已被更新的刷新替代。'
+                : request.status === 'failed' ? (request.error || '额度检查失败。') : '未获得有效额度结果。';
+            message(tip, true);
+          },
+          onTimeout: function () {
+            if (mySeq !== seq) return;
+            clear(result);
+            result.appendChild(node('p', 'hint', '暂未收到终态（可能执行较慢或已超时）。'));
+            var btn = node('button', 'btn sm', '重新查询最新状态');
+            btn.type = 'button';
+            btn.addEventListener('click', function () { select.dispatchEvent(new Event('change')); });
+            result.appendChild(btn);
+          },
+          onError: function (text) { if (mySeq === seq) message(text, true); },
+          onAuthExpired: function () { if (mySeq === seq) message('登录已过期，请刷新页面重新登录。', true); },
+        });
+      }).catch(function () { if (mySeq === seq) message('网络错误，额度刷新未能受理。', true); });
+    });
+  });
+
+  // ----- 「讨论执行器」面板按阶段刷新 -----
+  Array.prototype.forEach.call(document.querySelectorAll('[data-worker-preflight-form]'), function (form) {
+    var box = form.closest('.worker-preflight-actions') || form.parentNode;
+    var button = form.querySelector('button[type=submit]');
+    var select = form.querySelector('select[name=stage]');
+    var statusUrl = form.getAttribute('data-status-url') || '/admin/worker/preflight';
+    var refreshUrl = form.getAttribute('data-refresh-url') || '/admin/worker/preflight/refresh';
+    var maintenance = form.getAttribute('data-maintenance-mode') || 'normal';
+    var activePoll = null;
+    var seq = 0;
+    if (form.getAttribute('data-worker-disabled') === '1' && button) button.disabled = true;
+
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      if (button && button.disabled) return;
+      if (maintenance !== 'normal') { setStatus(box, '维护或封闭验收中，仅展示缓存额度快照。', true); return; }
+      seq += 1;
+      var mySeq = seq;
+      if (activePoll) { activePoll.cancel(); activePoll = null; }
+      var csrf = (form.querySelector('[name="_csrf"]') || {}).value || '';
+      var stage = (select || {}).value || 'council';
+      if (button) button.disabled = true;
+      setStatus(box, '正在提交刷新请求…', false);
+      postRefresh(refreshUrl, { mode: 'discussion', stage: stage }, csrf).then(function (res) {
+        if (mySeq !== seq) return;
+        if (res.status === 401) { if (button) button.disabled = false; setStatus(box, '登录已过期，请刷新页面重新登录。', true); return; }
+        if (!res.ok || !res.data || !res.data.request) {
+          if (button) button.disabled = false;
+          setStatus(box, (res.data && res.data.error) || '刷新请求未能受理。', true);
+          if (res.data && res.data.preflight) renderPreflight(res.data.preflight);
+          return;
+        }
+        setStatus(box, '已受理，正在检查额度…', false);
+        activePoll = pollRequest({
+          statusUrl: statusUrl,
+          id: res.data.request.id,
+          onCompleted: function (request, data) {
+            if (mySeq !== seq) return;
+            if (button) button.disabled = false;
+            renderPreflight(data.preflight);
+            setStatus(box, request.supersededInLatest
+              ? '本次刷新已完成，当前配置或额度快照已有变化，下方展示现有快照。'
+              : '额度刷新完成。', false);
+          },
+          onTerminal: function (request) {
+            if (mySeq !== seq) return;
+            if (button) button.disabled = false;
+            var tip = request.status === 'expired' ? '刷新请求已超时，请重试。'
+              : request.status === 'superseded' ? '该刷新请求已被更新的请求替代。'
+                : request.status === 'failed' ? (request.error === 'config_changed' ? '讨论配置已变化，请按当前配置重新刷新。' : (request.error || '额度检查失败。'))
+                  : '未获得有效额度结果。';
+            setStatus(box, tip, true);
+          },
+          onTimeout: function () { if (mySeq === seq) { if (button) button.disabled = false; recoveryButton(box, statusUrl); } },
+          onError: function (text) { if (mySeq === seq) { if (button) button.disabled = false; setStatus(box, text, true); } },
+          onAuthExpired: function () { if (mySeq === seq) { if (button) button.disabled = false; setStatus(box, '登录已过期，请刷新页面重新登录。', true); } },
+        });
+      }).catch(function () {
+        if (mySeq !== seq) return;
+        if (button) button.disabled = false;
+        setStatus(box, '网络错误，刷新请求未能受理。', true);
+      });
+    });
+  });
+})();
