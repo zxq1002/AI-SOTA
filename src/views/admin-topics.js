@@ -210,6 +210,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
   const interpSource = isInterpretation ? (() => { try { return JSON.parse(t.source_snapshot || '{}') || {}; } catch { return {}; } })() : null;
   const progress = parseProgress(t);
   const stages = Array.isArray(progress.stages) ? progress.stages : [];
+  const waiting = t.status === 'discussing' && progress.waiting && progress.waiting.until ? progress.waiting : null;
   const STAGE_LABEL = { done: '已完成', running: '进行中', waiting: '等待额度', paused: '暂停', pending: '未开始', skipped: '跳过', failed: '失败' };
   const body = html`
   <div class="page-head">
@@ -223,6 +224,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
     </div>
   </div>
   ${t.workdir ? html`<p class="desc">讨论目录：<code class="inline">${t.workdir}</code></p>` : ''}
+  ${isInterpretation && waiting ? html`<div class="flash warn">${waiting.kind === 'env' ? `讨论环境检查未通过，已暂停（明细见下方动态），修复后 ${dateTime(waiting.until)} 复查。` : `${waiting.reason || '等待额度重置'}，预计 ${dateTime(waiting.until)} 继续。`}</div>` : ''}
 
   ${isReview ? html`<div class="flash">审议输入：${t.source_report_id ? html`<a href="/admin/reports/${t.source_report_id}">${source.title}</a>` : `${source.title || '原报告'}（已删除）`}，${source.label || '未标注文档版本'} · r${source.seq || 0}。通过后更新原报告，旧版本自动归档。</div>` : ''}
   ${isInterpretation ? html`<div class="flash">来源：${interpSource.briefingSlug ? html`<a href="/briefings/${encodeURIComponent(interpSource.briefingSlug)}#${interpSource.itemId || ''}" target="_blank" rel="noopener">${interpSource.briefingSeries || interpSource.briefingTitle || '科技资讯'}</a>` : '科技资讯'} · 原文：<a href="${interpSource.sourceUrl || t.source_url_norm || '#'}" target="_blank" rel="noopener noreferrer nofollow ugc">${interpSource.sourceUrl || t.source_url_norm || '—'}</a>
@@ -297,7 +299,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
     ${isInterpretation ? '' : html`<section class="panel">
       <h2>讨论进度</h2>
       ${t.status === 'discussing' ? activityBlock(progress.activity) : ''}
-      ${progress.waiting && progress.waiting.until && t.status === 'discussing' ? html`<div class="flash warn">${progress.waiting.kind === 'env' ? `讨论环境检查未通过，已暂停（明细见下方动态），修复后 ${dateTime(progress.waiting.until)} 复查。` : `${progress.waiting.reason || '等待额度重置'}，预计 ${dateTime(progress.waiting.until)} 继续。`}</div>` : ''}
+      ${waiting ? html`<div class="flash warn">${waiting.kind === 'env' ? `讨论环境检查未通过，已暂停（明细见下方动态），修复后 ${dateTime(waiting.until)} 复查。` : `${waiting.reason || '等待额度重置'}，预计 ${dateTime(waiting.until)} 继续。`}</div>` : ''}
       ${stages.length ? html`<ol class="topic-stages">${stages.map((s) => html`<li class="ts-${s.status || 'pending'}"><span class="ts-dot" aria-hidden="true"></span>
         <div><strong>${s.name || s.key}</strong><span class="ts-state">${STAGE_LABEL[s.status] || ''}</span>${s.summary ? html`<p>${s.summary}</p>` : ''}</div></li>`)}</ol>`
         : html`<p class="desc">尚未开始。</p>`}

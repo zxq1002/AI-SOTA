@@ -273,7 +273,7 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, e
       <span>提交于 ${dateTime(topic.created_at)}</span>
       ${topic.started_at ? html`<span>开始于 ${dateTime(topic.started_at)}</span>` : ''}
       ${topic.finished_at ? html`<span>结束于 ${dateTime(topic.finished_at)}</span>` : ''}
-      ${topic.workdir ? html`<span>讨论目录 <code>${topic.workdir}</code></span>` : ''}
+      ${isAdmin && topic.workdir ? html`<span>讨论目录 <code>${topic.workdir}</code></span>` : ''}
     </div>
     ${position ? queueScope() : ''}
   </div>

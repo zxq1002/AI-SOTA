@@ -77,12 +77,23 @@ test('翻译解读任务不展示讨论进度，讨论目录统一移至状态�
   const interpDetail = String(topicDetailPage({ topic: interp, events: [] }));
   assert.doesNotMatch(interpDetail, /讨论进度/);
   assert.doesNotMatch(interpDetail, /class="topic-stages"/);
-  assert.match(interpDetail, /讨论目录 <code>debates\/204-interpretation<\/code>/);
+  // 仅管理员在状态区域看到执行器目录，持访问码的普通提交人不可见
+  assert.doesNotMatch(interpDetail, /讨论目录/);
+
+  const interpAdminDetail = String(topicDetailPage({ topic: interp, events: [], isAdmin: true }));
+  assert.doesNotMatch(interpAdminDetail, /讨论进度/);
+  assert.doesNotMatch(interpAdminDetail, /class="topic-stages"/);
+  assert.match(interpAdminDetail, /讨论目录 <code>debates\/204-interpretation<\/code>/);
 
   const councilDetail = String(topicDetailPage({ topic: council, events: [] }));
   assert.match(councilDetail, /<h2>讨论进度<\/h2>/);
   assert.match(councilDetail, /class="topic-stages"/);
-  assert.match(councilDetail, /讨论目录 <code>debates\/204-interpretation<\/code>/);
+  assert.doesNotMatch(councilDetail, /讨论目录/);
+
+  const councilAdminDetail = String(topicDetailPage({ topic: council, events: [], isAdmin: true }));
+  assert.match(councilAdminDetail, /<h2>讨论进度<\/h2>/);
+  assert.match(councilAdminDetail, /class="topic-stages"/);
+  assert.match(councilAdminDetail, /讨论目录 <code>debates\/204-interpretation<\/code>/);
 
   const interpAdmin = String(topicAdminPage({ topic: interp, events: [], csrf: 'c', worker: null }));
   assert.doesNotMatch(interpAdmin, /<h2>讨论进度<\/h2>/);
@@ -94,8 +105,21 @@ test('翻译解读任务不展示讨论进度，讨论目录统一移至状态�
   assert.match(councilAdmin, /class="topic-stages"/);
   assert.match(councilAdmin, /讨论目录：<code class="inline">debates\/204-interpretation<\/code>/);
 
+  // 翻译解读隐藏阶段列表后，等待额度/环境的提示仍保留在后台状态区域
+  const waitingProgress = JSON.stringify({
+    stages: [{ key: 'fetch', name: '抓取原文', status: 'waiting', summary: '等待额度' }],
+    waiting: { kind: 'quota', reason: 'OpenCode 额度不足', until: '2026-12-08T12:00:00Z' },
+  });
+  const interpWaitingAdmin = String(topicAdminPage({
+    topic: { ...interp, progress: waitingProgress }, events: [], csrf: 'c', worker: null,
+  }));
+  assert.doesNotMatch(interpWaitingAdmin, /<h2>讨论进度<\/h2>/);
+  assert.doesNotMatch(interpWaitingAdmin, /class="topic-stages"/);
+  assert.match(interpWaitingAdmin, /OpenCode 额度不足/);
+  assert.match(interpWaitingAdmin, /预计 .* 继续/);
+
   // 无 workdir 时状态区域隐藏讨论目录，不输出空占位
-  const noWorkdirDetail = String(topicDetailPage({ topic: { ...interp, workdir: null }, events: [] }));
+  const noWorkdirDetail = String(topicDetailPage({ topic: { ...interp, workdir: null }, events: [], isAdmin: true }));
   assert.doesNotMatch(noWorkdirDetail, /讨论目录/);
   const noWorkdirAdmin = String(topicAdminPage({ topic: { ...council, workdir: null }, events: [], csrf: 'c', worker: null }));
   assert.doesNotMatch(noWorkdirAdmin, /讨论目录/);
