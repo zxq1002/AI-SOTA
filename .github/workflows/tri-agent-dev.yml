@@ -24,12 +24,21 @@ on:
           - draft_design
           - implement_code
           - review_pr
+          - supplement_design
       issue_number:
         description: 需求 Issue 编号（draft_design / implement_code 必填）
         required: false
         type: string
       pr_number:
-        description: PR 编号（review_pr 必填）
+        description: PR 编号（review_pr / supplement_design 必填）
+        required: false
+        type: string
+      supplement_head_sha:
+        description: 维护者补修所确认的完整 PR head SHA（仅 supplement_design）
+        required: false
+        type: string
+      supplement_contract:
+        description: 维护者确认所有剩余阻塞所属的同一条契约（仅 supplement_design）
         required: false
         type: string
       builder:
@@ -115,6 +124,8 @@ jobs:
           BUILDER: ${{ inputs.builder }}
           FULL_REVIEW: ${{ inputs.full_review }}
           SKIP_DESIGN: ${{ inputs.skip_design }}
+          SUPPLEMENT_HEAD_SHA: ${{ inputs.supplement_head_sha }}
+          SUPPLEMENT_CONTRACT: ${{ inputs.supplement_contract }}
         run: |
           set -euo pipefail
           args=(prepare --action "$ACTION" --context-out ".tri-agent/context.json" --existing-dir ".tri-agent/existing")
@@ -123,6 +134,9 @@ jobs:
           [ -n "$BUILDER" ] && args+=(--builder "$BUILDER")
           [ "$FULL_REVIEW" = "true" ] && args+=(--full-review)
           [ "$ACTION" = "implement_code" ] && [ "$SKIP_DESIGN" = "true" ] && args+=(--skip-design)
+          if [ "$ACTION" = "supplement_design" ]; then
+            args+=("--head-sha=$SUPPLEMENT_HEAD_SHA" "--contract=$SUPPLEMENT_CONTRACT")
+          fi
           node scripts/ci/tri-agent-control.mjs "${args[@]}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -171,7 +185,17 @@ jobs:
           fi
 
       - name: 记录 Builder 起始提交
-        run: git rev-parse HEAD > "$RUNNER_TEMP/tri-agent-start-sha"
+        env:
+          ACTION: ${{ needs.prepare.outputs.action }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          start_sha=$(git rev-parse HEAD)
+          if [ "$ACTION" = "supplement_design" ] && [ "$start_sha" != "$HEAD_SHA" ]; then
+            echo "设计补修基线已变化，请核对当前提交后重新发起" >&2
+            exit 1
+          fi
+          printf '%s\n' "$start_sha" > "$RUNNER_TEMP/tri-agent-start-sha"
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.62.1 · 更新日期 2026-12-11 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-11；上行为项目版本日期。
+> 版本 v1.63.0 · 更新日期 2026-12-12 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-12；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -243,6 +243,18 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 自动修订无有效补丁时，原 PR 会收到「待维护者裁定 · 无可发布变更」及运行链接，Builder 理由按需脱敏并截断。先核对历史阻塞和 Builder 处置，再决定定向修改、裁定范围或补证据。此次交接保留原 SHA、已用次数和门禁状态，复审由新修订成功推送后接力。
 
 ### 用完两次自动修订后的处理
+
+**设计 PR 的维护者补修**：本仓开放的纳管设计 PR 用完两次自动修订后，若当前 SHA 的两份有效回执齐全、至少一家批准且仍有阻塞，可由 `gate.design_maintainer_override.allowed_approvers` 白名单维护者确认所有剩余阻塞同属一条设计契约，并从 `main` 手动派发：
+
+```bash
+gh workflow run tri-agent-dev.yml --ref main \
+  -f action=supplement_design -f pr_number=456 \
+  -f supplement_head_sha=当前PR的完整40位SHA \
+  -f supplement_contract='一行说明所有剩余阻塞共同涉及的契约'
+```
+
+维护者负责核实契约归属。补修沿用原 Builder，只修改现有方案文档。发布时重新核对当前提交和回执。成功推送的提交通过 `Tri-Agent-Design-Supplement: 1` 记录已用机会，空补丁或发布失败可核对状态后重试。新提交重新走双审、CI 和合并门禁。仍有阻塞时转入下方人工修订流程。
+
 
 1. 打开当前 PR 的双审汇总，逐条确认当前 SHA 的剩余阻塞。若涉及旧 Issue 的需求范围或非目标边界调整，请**直接更新 Issue 正文**（准备阶段仅读取 Issue 正文，单独的补充留言不会自动下发给 Builder 或 Reviewer），再触发复审。
 2. 在原 PR 分支人工修正并推送新提交，保留纳管标记与既有修订记录。若只是审核执行失败或回执缺失，直接运行 `review_pr` 补审即可。

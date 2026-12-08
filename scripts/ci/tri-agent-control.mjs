@@ -61,6 +61,7 @@ const PROJECT_RULES = [
   '- 后台写操作校验与会话绑定的 CSRF 令牌及 Origin。议题与报告订阅邮件链接只使用有效的 `PUBLIC_URL`。敏感凭据禁止入库。',
 ].join('\n');
 
+const DESIGN_SUPPLEMENT = 'supplement_design';
 const MAX_PATCH_BYTES = 5 * 1024 * 1024;
 const MAX_PATCH_FILES = 300;
 export const MAX_PR_COMMENT_CHARS = 60000;
@@ -128,12 +129,12 @@ function loadConfig() {
   return config;
 }
 
-function isAutoRevision(message) {
-  return /\n\n(?:[^\n]+\n)*Tri-Agent-Revision:[ \t]+[12]$/.test(message.trimEnd());
+function isRecordedRevision(message) {
+  return /\n\n(?:[^\n]+\n)*(?:Tri-Agent-Revision:[ \t]+[12]|Tri-Agent-Design-Supplement:[ \t]+1)$/.test(message.trimEnd());
 }
 
 function countRevisions(messages) {
-  return messages.filter(isAutoRevision).length;
+  return messages.filter(isRecordedRevision).length;
 }
 
 function hasLocalCommit(sha, cwd) {
@@ -908,10 +909,61 @@ export function formatSuggestionsCommentSection(
   return out;
 }
 
+function authorizeDesignSupplement(config) {
+  const allowlist = config.gate?.design_maintainer_override?.allowed_approvers ?? [];
+  const allowed = new Set(allowlist.map((login) => String(login).toLowerCase()));
+  if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch'
+      || !allowed.has(String(process.env.GITHUB_ACTOR || '').toLowerCase())
+      || !allowed.has(String(process.env.GITHUB_TRIGGERING_ACTOR || '').toLowerCase())) {
+    throw new Error('设计补修只能由白名单维护者手动触发');
+  }
+}
+
+async function designSupplementRequest({ api, config, pr, headSha, contract }) {
+  authorizeDesignSupplement(config);
+  if (typeof headSha !== 'string' || !/^[0-9a-f]{40}$/.test(headSha) || pr?.head?.sha !== headSha) {
+    throw new Error('设计补修须指定当前 PR 的完整 head SHA');
+  }
+  if (typeof contract !== 'string' || !contract.trim() || contract.length > 500 || /[\r\n]/.test(contract)) {
+    throw new Error('设计补修须用一行说明所有剩余阻塞所属的同一条契约（最多 500 字符）');
+  }
+  const management = classifyManagement(pr);
+  if (pr.state !== 'open' || !management.managed || management.error || management.phase !== 'design'
+      || !management.builder || !management.plan_path || pr.base?.ref !== 'main'
+      || pr.head?.repo?.full_name !== process.env.GITHUB_REPOSITORY) {
+    throw new Error('设计补修只支持本仓以 main 为基线的开放纳管设计 PR');
+  }
+  const revisionsUsed = await countPullRevisions(api, pr, management.marker);
+  if (config.max_auto_revisions !== 2 || revisionsUsed !== 2) {
+    throw new Error('设计补修须已用完默认两次自动修订，且尚未发布补修');
+  }
+  const reviewers = legalReviewers(management.builder);
+  const blocking = [];
+  let approved = false;
+  for (const reviewer of reviewers) {
+    const found = await api.findReceipt({
+      prNumber: pr.number,
+      sha: headSha,
+      phase: 'design',
+      builder: management.builder,
+      reviewer,
+      issueNumber: management.issue_number,
+      minRunId: management.review_min_run_id,
+      minRunAttempt: management.review_min_run_attempt,
+    });
+    if (!found.ok) throw new Error(`设计补修尚缺 ${reviewer} 对当前提交的有效回执`);
+    const receipt = found.receipt;
+    if (receipt.verdict === 'APPROVE' && receipt.blocking.length === 0) approved = true;
+    blocking.push(...receipt.blocking.map((item) => ({ reviewer, ...item })));
+  }
+  if (!approved || !blocking.length) throw new Error('设计补修须至少一方批准且仍有阻塞');
+  return { management, reviewers, revisionsUsed, blocking };
+}
+
 export async function prepare(args, options = {}) {
   const config = loadConfig();
   const action = args.action;
-  if (!['draft_design', 'implement_code', 'review_pr'].includes(action)) {
+  if (!['draft_design', 'implement_code', 'review_pr', DESIGN_SUPPLEMENT].includes(action)) {
     throw new Error(`action 无效：${action}`);
   }
   const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
@@ -965,7 +1017,45 @@ export async function prepare(args, options = {}) {
   };
   const existingDir = ensureDir(args['existing-dir'] || join(WORKSPACE(), '.tri-agent/existing'));
 
-  if (action === 'review_pr') {
+  if (action === DESIGN_SUPPLEMENT) {
+    authorizeDesignSupplement(config);
+    const prNumber = Number(args.pr);
+    if (!Number.isInteger(prNumber) || prNumber <= 0) throw new Error('设计补修缺少有效 PR 编号');
+    if (args.builder || args['full-review']) throw new Error('设计补修沿用原 Builder 与当前回执');
+    const pr = await api.getPull(prNumber);
+    const contract = String(args.contract || '').trim();
+    const { management, reviewers, revisionsUsed, blocking } = await designSupplementRequest({
+      api, config, pr, headSha: args['head-sha'], contract,
+    });
+    const issue = await api.getIssue(management.issue_number);
+    Object.assign(context, {
+      phase: 'design',
+      builder: management.builder,
+      issue_number: management.issue_number,
+      issue_title: issue.title || '',
+      issue_body: String(issue.body || ''),
+      pr_number: pr.number,
+      head_sha: pr.head.sha,
+      retry_sha: pr.head.sha,
+      base_sha: pr.base.sha,
+      branch: pr.head.ref,
+      plan_path: management.plan_path,
+      reviewers,
+      existing_reviewers: [],
+      revisions_used: revisionsUsed,
+      design_supplement: { contract, blocking },
+    });
+    writeFileSync(join(ensureDir(dirname(contextOut)), 'revision-request.json'), `${JSON.stringify({
+      pr_number: pr.number,
+      issue_number: context.issue_number,
+      checked_out_sha: pr.head.sha,
+      phase: 'design',
+      builder: context.builder,
+      revision_number: revisionsUsed + 1,
+      maintainer_contract: contract,
+      blocking,
+    }, null, 2)}\n`);
+  } else if (action === 'review_pr') {
     const prNumber = Number(args.pr);
     if (!Number.isInteger(prNumber) || prNumber <= 0) throw new Error('review_pr 缺少 --pr');
     const pr = await api.getPull(prNumber);
@@ -1486,7 +1576,11 @@ export async function publish(args, options = {}) {
   const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
   let pr = await api.findOpenPullByHead(branch);
   const ciFix = Boolean(args['ci-fix']);
+  const supplement = context.action === DESIGN_SUPPLEMENT;
   const revision = !ciFix && Boolean(args.revision || context.retry_sha);
+  if (supplement && (!revision || phase !== 'design' || !context.retry_sha)) {
+    throw new Error('设计补修发布须匹配原设计 PR 与评审基线');
+  }
   let revisionsUsed = 0;
   if (ciFix) {
     const baseSha = args['base-sha'];
@@ -1509,10 +1603,23 @@ export async function publish(args, options = {}) {
         || classification.issue_number !== issueNumber || classification.builder !== builder) {
       throw new Error(`PR #${pr.number} 的纳管身份与修订请求不一致，已停止发布`);
     }
-    revisionsUsed = await countPullRevisions(api, pr, classification.marker);
-    const maxRevisions = context.max_auto_revisions ?? 1;
-    if (revisionsUsed >= maxRevisions) {
-      throw new Error(`PR #${pr.number} 已无自动修订额度（${revisionsUsed}/${maxRevisions}），请维护者处理阻塞意见并运行 review_pr`);
+    if (supplement) {
+      if (pr.number !== context.pr_number || baseSha !== context.retry_sha || classification.plan_path !== context.plan_path) {
+        throw new Error('设计补修发布目标与原请求不一致');
+      }
+      const { revisionsUsed: used, blocking } = await designSupplementRequest({
+        api, config: loadConfig(), pr, headSha: baseSha, contract: context.design_supplement?.contract,
+      });
+      if (JSON.stringify(blocking) !== JSON.stringify(context.design_supplement.blocking)) {
+        throw new Error('当前提交的阻塞回执已变化，请维护者重新确认补修范围');
+      }
+      revisionsUsed = used;
+    } else {
+      revisionsUsed = await countPullRevisions(api, pr, classification.marker);
+      const maxRevisions = context.max_auto_revisions ?? 1;
+      if (revisionsUsed >= maxRevisions) {
+        throw new Error(`PR #${pr.number} 已无自动修订额度（${revisionsUsed}/${maxRevisions}），请维护者处理阻塞意见并运行 review_pr`);
+      }
     }
   } else if (pr && patchBytes > 0) {
     throw new Error(`分支已有 PR #${pr.number}，旧构建不能覆盖其提交，请对当前提交运行 review_pr`);
@@ -1540,6 +1647,9 @@ export async function publish(args, options = {}) {
     }
     if (errors.length) throw new Error(`补丁路径校验失败：\n- ${errors.join('\n- ')}`);
     changed = [...new Set(paths)];
+  }
+  if (supplement && stagedChanges.some(({ status, path }) => status !== 'M' || path !== context.plan_path)) {
+    throw new Error('设计补修只允许修改原方案文档');
   }
   if ((revision || ciFix) && !changed.length) {
     writeGitHubOutput({
@@ -1569,7 +1679,8 @@ export async function publish(args, options = {}) {
       `Tri-Agent-Builder: ${builder}`,
       `Tri-Agent-Issue: ${issueNumber}`,
       ...(ciFix ? ['Tri-Agent-Action: ci-fix'] : []),
-      ...(revision ? [`Tri-Agent-Revision: ${revisionsUsed + 1}`] : []),
+      ...(supplement ? ['Tri-Agent-Design-Supplement: 1']
+        : revision ? [`Tri-Agent-Revision: ${revisionsUsed + 1}`] : []),
     ].join('\n');
     const commitArgs = [
       '-c', 'user.name=tri-agent[bot]',
@@ -1862,7 +1973,8 @@ export function archive(args, options = {}) {
     `- 目标提交：\`${sha}\``,
     `- 阶段：${phase === 'design' ? '方案设计' : '代码开发'}`,
     `- Builder：\`${builder}\``,
-    `- 自动修订已用：${revisionsUsed}/${maxRevisions}`,
+    `- 自动修订已用：${phase === 'design' ? Math.min(revisionsUsed, maxRevisions) : revisionsUsed}/${maxRevisions}`,
+    ...(phase === 'design' && maxRevisions === 2 && revisionsUsed === 3 ? ['- 维护者补修已发布：1/1'] : []),
     '',
     '| Reviewer | 结论 | 阻塞 | 建议 | 来源 |',
     '|---|---|---|---|---|',
@@ -1891,6 +2003,9 @@ export function archive(args, options = {}) {
     footerLines.push(`**自动修订**：存在阻塞意见，将进行第 ${round} 次自动修订。成功推送后计数，并触发新提交的 CI 和两家重新审核。`);
   } else {
     footerLines.push('**停止自动修订**：已达自动修订上限，仍有阻塞意见。请维护者在当前 PR 分支修正后执行 `review_pr`，核对新提交的两项检查。');
+    if (phase === 'design' && maxRevisions === 2 && revisionsUsed === 2 && approvedCount > 0) {
+      footerLines.push('- **一次设计补修**：若维护者确认所有剩余阻塞属于同一条设计契约，可用当前完整 SHA 和契约说明手动派发 `supplement_design`。新提交仍须通过双审、CI 和合并门禁。');
+    }
     if (phase === 'design' && !paused && approvedCount >= 1) {
       footerLines.push(
         `- **收敛止损提示**：当前方案提交已收齐双审有效回执且至少一方给出 \`APPROVE\`；若核实剩余阻塞属实现细节或范围分歧且当前方案方向已收敛，维护者可回复 \`/tri-agent converge ${sha.slice(0, 7)} <理由>\` 放行，并在后续 Code 阶段自动带入未关闭阻塞项逐项核验。`,
