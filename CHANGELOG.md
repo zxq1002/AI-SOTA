@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.58.3 · 更新日期 2026-12-08 · 返回 [README](README.md)
+> 当前版本 v1.58.4 · 更新日期 2026-12-08 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.58.4 | 2026-12-08 | 后台议题列表为研讨议题补充类型标签（Issue #205，Relates to #205）：`topicsAdminPage` 对 `kind` 非 `interpretation`、非 `report_review` 的议题显示“研讨议题”标签，翻译解读继续显示“翻译解读”，报告再审议保持无类型标签的现有展示；复用现有 badge 样式，隐藏标记逻辑不变。仅展示层改动，不改数据、筛选与分页。在 `test/views.test.js` 新增列表标签回归用例，覆盖三种议题类型与“已隐藏”标签并存场景。 |
 | v1.58.3 | 2026-12-08 | 清理翻译解读任务冗余的“讨论进度”展示（Issue #204，Relates to #204）：前台 `topicDetailPage` 与后台 `topicAdminPage` 对 `kind === 'interpretation'` 不再渲染讨论进度区块，避免单 Runner 任务显示无意义的“未开始”阶段；将“讨论目录”（`workdir`）从讨论进度面板移至前台/后台状态元信息区域，有值时显示、无值时隐藏。前台目录仅对管理员可见，持访问码的普通提交人不可见；后台隐藏阶段列表时仍保留等待额度/环境的提醒与预计重试时间。研讨议题的讨论进度展示保持不变。在 `test/views.test.js` 新增回归用例，覆盖两种任务类型、前台管理员/非管理员、有无 workdir 以及后台 waiting 提示的差异。仅展示层改动，无数据库迁移与接口契约变化。 |
 | v1.58.2 | 2026-12-08 | 修复科技资讯详情页“点此发起翻译解读”与原文链接缺少视觉分隔（Issue #201，Relates to #201）：`withTopicLinks()` 在入口链接前插入站点生成的“ · ”文本分隔，分隔符位于两个链接之外，入口仍跳转 `/topics/new?kind=interpretation&briefing=...&item=...`；无原文链接、非公开 HTTPS、关闭议题入口等既有隐藏逻辑保持不变。同步更新 `test/interpretation.test.js` 与 `test/briefing-items.test.js` 回归断言。仅展示层改动，无数据库迁移与接口契约变化。 |
 | v1.58.1 | 2026-12-08 | 按精确低风险路径扩展代码自动合并白名单：新增 `src/content/`、静态资源目录、`CONTRIBUTING.md` 与显式列出的纯展示/纯逻辑模块；未登记路径仍默认人工合并。将 `src/views/briefings.js`、`src/lib/{site-url,short-code,briefing-citations,version-state,robots,negotiate}.js` 及认证、消毒、邮件、抓源、通知等安全边界固定在 `manual_paths`；移除不存在的 `public/app.js` 与重叠的 `require_design_paths` 条目。同步 `CONTRIBUTING.md` 的免部署路径与安全文件清单，补充自动合并路径回归测试。仅控制面路径名单、测试与文档调整，无运行时、数据库或部署行为变更。 |

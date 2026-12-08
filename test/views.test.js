@@ -125,6 +125,30 @@ test('翻译解读任务不展示讨论进度，讨论目录统一移至状态�
   assert.doesNotMatch(noWorkdirAdmin, /讨论目录/);
 });
 
+test('后台议题列表按类型显示研讨议题、翻译解读标签，报告再审议保持原样', () => {
+  const row = (over) => ({
+    id: 1, public_id: 'p-205', title: '示例议题', body: '正文', email: 'read@example.com',
+    status: 'pending', public_visible: 1, created_at: '2026-12-08T00:00:00Z', ...over,
+  });
+  const page = String(topicsAdminPage({
+    rows: [
+      row({ id: 1, title: '研讨议题', kind: 'discussion' }),
+      row({ id: 2, title: '翻译解读', kind: 'interpretation' }),
+      row({ id: 3, title: '报告再审议', kind: 'report_review', email: 'admin' }),
+      row({ id: 4, title: '隐藏议题', kind: 'discussion', public_visible: 0 }),
+    ],
+    counts: {}, smtp: true, csrf: 'c',
+  }));
+  const rows = (page.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] || '').split('</tr>').filter((r) => r.includes('<tr'));
+  const rowOf = (title) => rows.find((r) => r.includes(`>${title}</a>`)) || '';
+  assert.match(rowOf('研讨议题'), /<span class="badge">研讨议题<\/span>/);
+  assert.match(rowOf('翻译解读'), /<span class="badge">翻译解读<\/span>/);
+  assert.doesNotMatch(rowOf('翻译解读'), /研讨议题/);
+  assert.doesNotMatch(rowOf('报告再审议'), /研讨议题|翻译解读/);
+  // 类型标签与既有“已隐藏”标签并存，沿用同一 badge 样式
+  assert.match(rowOf('隐藏议题'), /<span class="badge">研讨议题<\/span> <span class="badge off">已隐藏<\/span>/);
+});
+
 test('关于页按锁定规约展示固定五席、强度与有效复审门槛，去除旧试点说明', () => {
   const page = String(aboutPage({ counts: { byCat: { discussion: 1 } } }));
   // 清单顺序来自讨论组锁定提交的 .claude/council-seats.json。
