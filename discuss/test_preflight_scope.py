@@ -56,7 +56,7 @@ class RunPreflight(unittest.TestCase):
             (Path(tmp) / "scripts/quota-preflight.sh").write_text("exit 0\n")
             wd = worker.ensure_workdir({"id": 4, "publicId": "scope", "title": "t", "body": "b"})
             calls, reports = [], []
-            def run_agent(cmd, timeout, cwd=None):
+            def run_agent(cmd, timeout, cwd=None, cancelled=None):
                 code, content = outcomes[len(calls)]
                 calls.append(cmd)
                 if content is not None:
