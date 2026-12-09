@@ -220,7 +220,18 @@ function createMd({ anchors = true } = {}) {
     }
     return defaultLinkOpen(tokens, idx, options, env, self);
   };
-  const defaultImage = md.renderer.rules.image;
+  // markdown-it 15 起图片可能不再注册默认 rules.image；缺失时按内置规则语义兜底，
+  // 用替代文本补齐 alt 后走通用 token 渲染，避免直接调用 undefined。
+  const defaultImage = md.renderer.rules.image || ((tokens, idx, options, env, self) => {
+    const token = tokens[idx];
+    // 仅在有内联子 token 时按内置规则重算 alt；若新版本已在 token 上写好 alt，则保持原值。
+    if (Array.isArray(token.children) && token.children.length && typeof self.renderInlineAsText === 'function') {
+      token.attrSet('alt', self.renderInlineAsText(token.children, options, env));
+    } else if (token.attrIndex('alt') < 0) {
+      token.attrSet('alt', token.content || '');
+    }
+    return self.renderToken(tokens, idx, options);
+  });
   md.renderer.rules.image = (tokens, idx, options, env, self) => {
     if (env.removeImages) return '';
     const token = tokens[idx];

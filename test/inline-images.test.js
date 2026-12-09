@@ -122,7 +122,9 @@ test('stripInlineImages：保留替代文字、普通链接与代码，移除图
   const { content, stripped } = stripInlineImages(doc);
   assert.ok(stripped >= 3);
   assert.ok(content.includes('图一') && content.includes('图二'));
-  assert.ok(!content.includes(';base64,'));
+  // 代码块与行内代码里的示例保留原样，因此只核对代码之外的正文不再含图片载荷。
+  const outsideCode = content.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]*`/g, '');
+  assert.ok(!outsideCode.includes(';base64,'));
   assert.ok(content.includes('[link]: https://example.com'));
   assert.ok(content.includes(`![code](${png})`), '无法可靠识别为真实图片的代码示例保留');
   assert.ok(content.includes(`\`<img src="${png}">\``), '行内代码示例保留');

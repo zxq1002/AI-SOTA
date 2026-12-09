@@ -281,7 +281,7 @@ test('内联图片：后台上传/预览/上架展示，API 入口拒绝，设�
 
   const preview = await adminGet(`/admin/drafts/${draftId}/preview`);
   assert.equal(preview.statusCode, 200);
-  assert.match(preview.body, /<img src="data:image\/png;base64,[^"]+"[^>]*loading="lazy">/);
+  assert.match(preview.body, /<img src="data:image\/png;base64,[^"]+"[^>]*loading="lazy"\s*\/?>/);
 
   const committed = await adminPost(`/admin/drafts/${draftId}/commit`, {
     title: '内联图片报告', target: 'new', category: 'external', tags: '', slug: 'inline-image-report', visibility: 'public', summary: '含内联图片', publish: '1',
@@ -289,7 +289,7 @@ test('内联图片：后台上传/预览/上架展示，API 入口拒绝，设�
   assert.equal(committed.statusCode, 303);
   const page = await app.inject('/r/inline-image-report');
   assert.equal(page.statusCode, 200);
-  assert.match(page.body, /<img src="data:image\/png;base64,[^"]+"[^>]*loading="lazy">/);
+  assert.match(page.body, /<img src="data:image\/png;base64,[^"]+"[^>]*loading="lazy"\s*\/?>/);
 
   // 命令行入口拒绝内联图片并返回结构化错误码
   const rejected = await api('POST', '/api/v1/publish', { filename: '命令行含图-v1.0.md', content: md });
@@ -308,7 +308,7 @@ test('内联图片：后台上传/预览/上架展示，API 入口拒绝，设�
 
   // 调低单张上限后，新的上传被拒绝且不建草稿
   await adminPost('/admin/settings/inline-images', { maxImageKB: '64', maxDocKB: '5120' });
-  const big = Buffer.concat([pngBytes, Buffer.alloc(200)]);
+  const big = Buffer.concat([pngBytes, Buffer.alloc(70 * 1024)]);
   const bigMd = `# 超限图\n\n![大图](data:image/png;base64,${big.toString('base64')})\n`;
   const bigPayload = part('_csrf', csrf) + part('paste_name', '超限图-v1.0.md') + part('paste', bigMd) + `--${boundary}--\r\n`;
   const after = db.get('SELECT COUNT(*) AS n FROM drafts').n;

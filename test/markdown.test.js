@@ -333,7 +333,7 @@ test('内联 data 图片：默认剥离，显式允许时保留并延迟加载�
   assert.ok(!/href="data:image/i.test(off.html), 'a[href] 不因图片策略放行 data:');
 
   const on = renderMarkdown(md, { allowDataImages: true, imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes: 1024 * 1024 } });
-  assert.match(on.html, /<img src="data:image\/png;base64,[^"]+" alt="a" loading="lazy">/);
+  assert.match(on.html, /<img src="data:image\/png;base64,[^"]+" alt="a" loading="lazy"\s*\/?>/);
   assert.ok(!/href="data:image/i.test(on.html), '链接协议白名单保持不变');
   assert.equal(on.strippedImages, 0);
 });
@@ -381,11 +381,29 @@ test('内联 data 图片：原始 HTML（含实体混淆）按同一预算计费
 });
 
 test('内联 data 图片：双语对照块同样受预算约束', () => {
-  const md = `\`\`\`en\n![a](${PNG_URI})\n\`\`\`\n\n\`\`\`zh\n![b](${PNG_URI})\n\`\`\`\n`;
+  // 两个对照块各含一个引用定义、各重复引用两次：原文只含两份 URI，但展开后共 4 次，
+  // 令 maxDocBytes 恰好只容得下 3 次展开，验证 en/zh 内部渲染共享同一预算。
+  const md = [
+    '```en',
+    '![a][r] ![b][r]',
+    '',
+    `[r]: ${PNG_URI}`,
+    '```',
+    '',
+    '```zh',
+    '![c][r] ![d][r]',
+    '',
+    `[r]: ${PNG_URI}`,
+    '```',
+    '',
+  ].join('\n');
+  const uriBytes = Buffer.byteLength(PNG_URI, 'utf8');
+  const maxDocBytes = Buffer.byteLength(md);
+  assert.ok(maxDocBytes > uriBytes * 3 && maxDocBytes < uriBytes * 4, '构造的文档仅容得下 3 次展开');
   const r = renderMarkdown(md, {
     allowDataImages: true,
-    imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes: Buffer.byteLength(md) },
+    imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes },
   });
-  assert.equal((r.html.match(/<img src="data:image\/png/g) || []).length, 1);
+  assert.equal((r.html.match(/<img src="data:image\/png/g) || []).length, 3);
   assert.equal(r.strippedImages, 1);
 });
