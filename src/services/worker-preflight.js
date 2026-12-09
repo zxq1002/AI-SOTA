@@ -395,6 +395,10 @@ function targetForRequest({ discussionModels, worker }, pending) {
 export function createWorkerPreflight({ db, topics, discussionModels, now = Date.now }) {
   const ctx = () => ({ db, topics, discussionModels });
 
+  function getPreflightSnapshot(worker = workerFromMeta(db)) {
+    return decoratePreflight(normalizeStoredPreflight(worker));
+  }
+
   function getState({ requestId } = {}) {
     const current = now();
     const gate = topics.getMaintenanceGate();
@@ -443,7 +447,7 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
       workerCapable: capable,
       workerBusy: busy,
       workerState: String(worker?.state || ''),
-      preflight: decoratePreflight(normalizeStoredPreflight(worker)),
+      preflight: getPreflightSnapshot(worker),
       requestFound: wantsRequest ? Boolean(found) : undefined,
       request: found ? request : (wantsRequest ? {
         id: safeId || '',
@@ -532,11 +536,11 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
         : `discussion|${item.stage}|${item.discussionConfigKey}`) === identity;
       if (state.active && same(state.active)) {
         writeState(db, state);
-        return { request: requestSummary(state.active), preflight: decoratePreflight(normalizeStoredPreflight(worker)) };
+        return { request: requestSummary(state.active), preflight: getPreflightSnapshot(worker) };
       }
       if (state.pending && same(state.pending) && (parseDate(state.pending.expiresAt) ?? 0) > current) {
         writeState(db, state);
-        return { request: requestSummary(state.pending), preflight: decoratePreflight(normalizeStoredPreflight(worker)) };
+        return { request: requestSummary(state.pending), preflight: getPreflightSnapshot(worker) };
       }
       if (state.pending) {
         // 待领讨论请求遇到同提供方的新配置时以 config_changed 收口，不能误记为普通 superseded。
@@ -561,7 +565,7 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
       };
       state.pending = record;
       writeState(db, state);
-      return { request: requestSummary(record), preflight: decoratePreflight(normalizeStoredPreflight(worker)) };
+      return { request: requestSummary(record), preflight: getPreflightSnapshot(worker) };
     });
   }
 
@@ -864,5 +868,5 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
     return out;
   }
 
-  return { getState, requestRefresh, claim, checkLease, finish, mergeHeartbeatStatus };
+  return { getState, getPreflightSnapshot, requestRefresh, claim, checkLease, finish, mergeHeartbeatStatus };
 }

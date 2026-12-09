@@ -522,6 +522,9 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
     var statusUrl = select.getAttribute('data-status-url') || '/admin/worker/preflight';
     var refreshUrl = select.getAttribute('data-refresh-url') || '/admin/worker/preflight/refresh';
     var maintenance = select.getAttribute('data-maintenance-mode') || 'normal';
+    var initialPreflight = null;
+    try { initialPreflight = JSON.parse(select.getAttribute('data-quota-snapshot') || 'null'); }
+    catch (e) { /* 无有效 SSR 快照时照常查询 */ }
 
     // 错误/终态提示只追加在结果卡片之后，不抹掉已有缓存额度。
     function message(text, isError) {
@@ -577,7 +580,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
     // 按当前选项渲染最近一次全局缓存，切换后不残留上一 Runner 的「绑定已核验」结果。
     function renderCurrentCache(option, preflight) {
       if (!option || !result) return;
-      var source = preflight || lastPreflight;
+      var source = preflight || lastPreflight || initialPreflight;
       var entry = source ? providerEntry(source, option.value) : null;
       renderRunnerResult(result, option, entry, null);
     }
@@ -593,7 +596,6 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       var option = select.options[select.selectedIndex];
       if (!option || option.disabled) return;
       var key = option.getAttribute('data-binding-key') || '';
-      // 每次切换都按当前选项渲染缓存（lastPreflight 为空时渲染空卡片），避免残留上一 Runner 的 SSR「绑定已核验」。
       renderCurrentCache(option);
       // 维护/验收模式优先走只读查询，即使执行器离线或版本较旧也展示缓存快照。
       if (maintenance !== 'normal') {
@@ -634,6 +636,10 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
           else { renderCurrentCache(option); }
           message((res.data && res.data.error) || '额度刷新未能受理。', true);
           return;
+        }
+        if (res.data.preflight) {
+          renderPreflight(res.data.preflight);
+          renderCurrentCache(option, res.data.preflight);
         }
         message('已受理，正在检查额度…');
         activePoll = pollRequest({

@@ -570,8 +570,7 @@ export function createTopicRoutes(d) {
       const returnTo = safeReturnTo(req.body?.returnTo, '/admin/topics');
       const fail = (status, message) => {
         if (wantsJson) {
-          const state = workerPreflight.getState();
-          return reply.code(status).send({ ok: false, error: message, preflight: state.preflight });
+          return reply.code(status).send({ ok: false, error: message, preflight: workerPreflight.getPreflightSnapshot() });
         }
         setFlash(reply, 'error', message);
         return reply.redirect(returnTo, 303);

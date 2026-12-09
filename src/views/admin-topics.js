@@ -279,6 +279,7 @@ function runnerSelect(options, selected = '', extra = {}) {
     <label for="runner-select">执行器（必选）</label>
     <select id="runner-select" name="runner" required
       data-runner-quota-select data-refresh-url="/admin/worker/preflight/refresh" data-status-url="/admin/worker/preflight"
+      data-quota-snapshot="${preflight ? JSON.stringify(preflight) : ''}"
       data-maintenance-mode="${maintenanceMode}" data-worker-online="${worker && (Date.now() - Date.parse(worker.at)) < 5 * 60_000 ? '1' : '0'}"
       data-worker-capable="${Number(worker?.preflightProtocol || 0) >= 1 ? '1' : '0'}">
       <option value="" ${selected ? '' : raw('selected')}>请选择执行器…</option>

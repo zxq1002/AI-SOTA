@@ -587,10 +587,15 @@ test('端到端：waiting 暂停态手工刷新回写快照且不修改自动复
   const s = await setup('manual-waiting');
   const counter = join(s.home, 'manual-wait.count');
   const running = join(s.home, 'manual-wait.running');
+  const cancelled = join(s.home, 'manual-wait.cancelled');
   manualPreflightScript(s, `#!/usr/bin/env bash
 n=$(cat "${counter}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "${counter}"
 if [ "$n" -eq 3 ]; then
-  touch "${running}"
+  mktemp -d "$TMPDIR/lease-test.XXXXXXXX" > "${running}"
+  sleep 30
+fi
+if [ "$n" -eq 5 ]; then
+  touch "${cancelled}"
   sleep 30
 fi
 if [ "$n" -eq 1 ]; then
@@ -615,11 +620,12 @@ ${SUCCESS_VERDICT}`);
   });
   assert.ok(hb, w.output());
   const { cookies, csrf } = await adminLogin(s);
-  const res = await s.app.inject({
+  const refresh = () => s.app.inject({
     method: 'POST', url: '/admin/worker/preflight/refresh', cookies,
     headers: { 'content-type': 'application/json', accept: 'application/json', 'x-csrf-token': csrf },
     payload: JSON.stringify({ mode: 'discussion', stage: 'council' }),
   });
+  const res = await refresh();
   assert.equal(res.statusCode, 202, res.body);
   const refreshed = await waitFor(() => {
     const h = JSON.parse(s.db.getMeta('worker_status') || '{}');
@@ -631,19 +637,36 @@ ${SUCCESS_VERDICT}`);
   assert.equal(after.status, 'discussing');
   assert.equal(JSON.parse(after.progress).waiting.until, until, '手工刷新不得修改自动复查截止');
   assert.equal(after.runner_type, null, '手工刷新不得改动冻结议题的执行器');
-  const second = await s.app.inject({
-    method: 'POST', url: '/admin/worker/preflight/refresh', cookies,
-    headers: { 'content-type': 'application/json', accept: 'application/json', 'x-csrf-token': csrf },
-    payload: JSON.stringify({ mode: 'discussion', stage: 'council' }),
-  });
+  const second = await refresh();
   assert.equal(second.statusCode, 202, second.body);
-  assert.ok(await waitFor(() => existsSync(running)), w.output());
+  const privateDir = await waitFor(() => existsSync(running) && readFileSync(running, 'utf8').trim());
+  assert.ok(privateDir && existsSync(privateDir), w.output());
+  const leaseMeta = JSON.parse(s.db.getMeta('worker_preflight_refresh'));
+  assert.equal(leaseMeta.active.id, JSON.parse(second.body).request.id);
+  leaseMeta.active.lease.until = new Date(Date.now() - 1).toISOString();
+  s.db.setMeta('worker_preflight_refresh', JSON.stringify(leaseMeta));
+  assert.ok(await waitFor(() => !existsSync(privateDir)
+    && JSON.parse(s.db.getMeta('worker_status')).state === 'waiting'), w.output());
+
+  const third = await refresh();
+  assert.equal(third.statusCode, 202, third.body);
+  const again = await waitFor(() => {
+    const hb = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    return hb.state === 'waiting' && hb.preflightSeq > refreshed.preflightSeq && hb;
+  });
+  assert.ok(again, w.output());
+  const stillWaiting = s.db.get('SELECT progress FROM topics WHERE id = :id', { id: s.topicId });
+  assert.equal(JSON.parse(stillWaiting.progress).waiting.until, until);
+
+  const fourth = await refresh();
+  assert.equal(fourth.statusCode, 202, fourth.body);
+  assert.ok(await waitFor(() => existsSync(cancelled)), w.output());
   s.app.topics.cancel(s.topicId, 'test');
   const closed = await waitFor(() => {
     const pf = JSON.parse(s.db.getMeta('worker_status') || '{}');
     return pf.state === 'idle' && pf;
   });
   assert.ok(closed, w.output());
-  assert.equal(closed.preflightSeq, refreshed.preflightSeq, '取消在途探测后不得发布新快照');
+  assert.equal(closed.preflightSeq, again.preflightSeq, '取消在途探测后不得发布新快照');
 
 });

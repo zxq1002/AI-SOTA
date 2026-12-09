@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.15.2"
+VERSION = "1.15.3"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -7650,16 +7650,19 @@ class Worker:
         else:
             if bal.get("is_available") is False:
                 return True, "DeepSeek 冻结路由账户余额不可用"
+            if strict and bal.get("is_available") is not True:
+                return unknown("DeepSeek 冻结路由账户可用状态无效")
             infos = bal.get("balance_infos")
             if not isinstance(infos, list) or not infos:
                 return unknown("DeepSeek 冻结路由账户余额结构缺失")
-            total, parsed = 0.0, False
+            total, parsed = (-math.inf if strict else 0.0), False
             for info in infos:
                 try:
                     value = float(info["total_balance"]) if strict else float(info.get("total_balance", "0") or 0)
                     if strict and not math.isfinite(value):
                         return unknown("DeepSeek 冻结路由账户余额结构无效")
-                    total += value
+                    # 锁定预检脚本按余额最高的币种判断，手工检查保持同口径。
+                    total = max(total, value) if strict else total + value
                     parsed = True
                 except (KeyError, TypeError, ValueError):
                     if strict:
@@ -7728,7 +7731,9 @@ class Worker:
                         try:
                             safe_write(wd, "sota", round_balance_file.name,
                                        data=json.dumps(balance_payload, ensure_ascii=False, indent=2))
-                        except OSError:
+                        except OSError as exc:
+                            if manual:
+                                raise RuntimeError("写入 Runner 冻结余额文件失败") from exc
                             round_balance_file = None
                         if balance_payload.get("http_code") in (401, 403) or balance_payload.get("code") == "missing_credential":
                             raise RuntimeError("冻结的兼容路由凭据缺失或失效，请管理员重新配置")
@@ -8309,8 +8314,8 @@ class Worker:
         st = os.fstat(root_fd)
         return ManualRoot(parent / ".sota-preflight" / run_id, base_fd, root_fd, (st.st_dev, st.st_ino))
 
-    def _manual_cleanup_root(self, root, *, model_cleanup=False):
-        """调度器直接删净即返回。模型私有临时目录仅在非等待窗口尝试回收。"""
+    def _manual_cleanup_root(self, root, *, wait_until=None):
+        """确认隔离后清理，等待态为自动复查留出进程回收时间。"""
         assert_contained()
         try:
             st = os.stat(root.name, dir_fd=root.base_fd, follow_symlinks=False)
@@ -8321,27 +8326,33 @@ class Worker:
         except FileNotFoundError:
             return True
         except PermissionError:
-            if not model_cleanup:
+            pass
+        timeout = 15.0
+        if wait_until is not None:
+            timeout = min(timeout, float(wait_until) - time.time() - MANUAL_PREFLIGHT_WAIT_RESERVE_SEC)
+            if timeout < 1.0:
                 return False
+        deadline = time.monotonic() + timeout
         # 锁定脚本的 mktemp 子目录属于模型 UID。只让该 UID 清理本任务的可写产物区。
         artifacts = root / "artifacts"
         r = run_agent(interpretation_agent_command(
             ["find", "-P", str(artifacts), "-mindepth", "1", "-delete"]),
-            timeout=15.0, env=quota_child_env())
+            timeout=timeout, env=quota_child_env(),
+            cancelled=lambda: time.monotonic() >= deadline)
         if r.returncode:
             return False
         _remove_tree_at(root.base_fd, root.name)
         return True
 
-    def _retry_manual_cleanup(self, *, model_cleanup=False):
+    def _retry_manual_cleanup(self, *, wait_until=None):
         root = self.manual_preflight_cleanup
         if root is None:
             return
         try:
-            if self._manual_cleanup_root(root, model_cleanup=model_cleanup):
+            if self._manual_cleanup_root(root, wait_until=wait_until):
                 root.close()
                 self.manual_preflight_cleanup = None
-        except (OSError, subprocess.SubprocessError, UnsafePath) as exc:
+        except (OSError, subprocess.SubprocessError, Cancelled) as exc:
             log(f"清理手工额度检查目录失败：{exc}")
 
     def _manual_prepare_opencode(self, root, deadline, providers):
@@ -8388,7 +8399,7 @@ class Worker:
         if now < self.manual_preflight_next_at:
             return None
         self.manual_preflight_next_at = now + PREFLIGHT_POLL_SEC
-        self._retry_manual_cleanup(model_cleanup=wait_until is None)
+        self._retry_manual_cleanup(wait_until=wait_until)
         if self.manual_preflight_cleanup is not None:
             return None
         start_mono = time.monotonic()
@@ -8525,7 +8536,7 @@ class Worker:
             # 准备和版本探测可能耗时：启动模型子进程前再复核一次租约与配置身份。
             if self._manual_remaining(state["deadline"]) <= 0 or self._manual_cancelled(state["deadline"]):
                 raise Cancelled()
-            active, remaining = self._lease_result(self._manual_lease_active(job, state["deadline"]))
+            active, remaining = self._lease_result(self._manual_lease_active(job, deadline))
             if not active:
                 raise Cancelled()
             state["last_confirmed"] = time.monotonic()
@@ -8616,7 +8627,7 @@ class Worker:
             if root is not None:
                 self.manual_preflight_cleanup = root
                 try:
-                    self._retry_manual_cleanup(model_cleanup=wait_until is None)
+                    self._retry_manual_cleanup(wait_until=wait_until)
                 except IsolationBroken:
                     broken = True
             try:
@@ -8764,6 +8775,8 @@ class Worker:
                     round_ds_written = True
                     verified_payload = payload_json
                 except OSError as exc:
+                    if manual:
+                        raise RuntimeError("写入 DeepSeek 冻结余额文件失败") from exc
                     log(f"写入 DeepSeek 临时余额文件失败：{exc}")
                     round_ds_written = False
 
@@ -8799,6 +8812,8 @@ class Worker:
                     round_oc_written = True
                     verified_oc_payload = payload_json
                 except OSError as exc:
+                    if manual:
+                        raise RuntimeError("写入 OpenCode 冻结余额文件失败") from exc
                     log(f"写入 OpenCode 临时余额文件失败：{exc}")
                     round_oc_written = False
 
@@ -8844,7 +8859,9 @@ class Worker:
                     if manual and manual.get("cancelled") and manual["cancelled"]():
                         raise Cancelled()
                     out, code = r.stdout + r.stderr, r.returncode
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as exc:
+                    if manual and manual.get("cancelled") and manual["cancelled"]():
+                        raise Cancelled() from exc
                     # 执行器的硬上限先于脚本自身的预算到达：额度未判定，按预检未完成（退出码 5）等待重查
                     failure = f"额度检查超过 {timeout_sec} 秒未结束，已被执行器终止"
                     out, code = failure + "\n", 5

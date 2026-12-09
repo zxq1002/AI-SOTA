@@ -428,6 +428,108 @@ class ManualPreflight(unittest.TestCase):
             "is_available": True, "balance_infos": [{"total_balance": "0"}],
         }}, strict=True)[0])
 
+    def test_manual_runner_passes_mixed_currency_balance_to_quota_script(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "HOME_FD", None):
+            w = self.make_worker()
+            root = Path(tmp)
+            script = root / "scripts" / "quota-preflight.sh"
+            script.parent.mkdir()
+            script.touch()
+            balance = {"status": "ok", "balance": {"is_available": True, "balance_infos": [
+                {"currency": "CNY", "total_balance": "20"},
+                {"currency": "USD", "total_balance": "-30"},
+            ]}}
+            self.assertFalse(w._balance_exhausted("deepseek", balance, strict=True)[0])
+            old = w.preflight = {"providers": {"Claude": {"label": "旧缓存"}}}
+            probe = subprocess.CompletedProcess([], 0, "", "")
+            runner = {"runnerType": "claude", "routeId": "fixture", "modelId": "deepseek-chat"}
+            with patch.object(w, "_interpretation_compat_route", return_value={}), \
+                    patch.object(w, "_interpretation_balance_payload", return_value=("deepseek", balance)), \
+                    patch.object(worker, "build_interpretation_seats_config", return_value=({}, {})), \
+                    patch.object(worker, "run_agent", side_effect=[probe, RuntimeError("锁定脚本已启动")]) as run:
+                with self.assertRaisesRegex(RuntimeError, "锁定脚本已启动"):
+                    w.run_interpretation_preflight(root, runner, manual={"deadline": time.monotonic() + 20})
+            self.assertIn(str(script), run.call_args.args[0])
+            self.assertTrue(any("DEEPSEEK_BALANCE_FILE=" in arg for arg in run.call_args.args[0]))
+            self.assertIs(w.preflight, old)
+
+    def test_manual_discussion_fails_when_frozen_balance_cannot_be_written(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "HOME_FD", None):
+            w = self.make_worker()
+            script = Path(tmp) / "scripts" / "quota-preflight.sh"
+            script.parent.mkdir()
+            script.touch()
+            job = {"id": "balance-write", "token": "t", "generation": "g", "mode": "discussion",
+                   "stage": "write", "targetProviders": ["claude"], "modelConfig": {"protocol": 1},
+                   "leaseRemainingSec": 100}
+            old = w.preflight = {"providers": {"Claude": {"label": "旧缓存"}}}
+            real_write = worker.safe_write
+            for kind, balance in (("deepseek", {"is_available": True, "balance_infos": [{"total_balance": "20"}]}),
+                                  ("opencode", {"is_available": True, "total_balance": "20"})):
+                def write(wd, *parts, data):
+                    if parts[-1].startswith(f"{kind}-balance-"):
+                        raise PermissionError("写入失败")
+                    return real_write(wd, *parts, data=data)
+
+                with self.subTest(kind=kind), patch.object(w, "_manual_lease_active", return_value=True), \
+                        patch.object(w, "check_shared_ready", return_value=None), \
+                        patch.object(worker, "configured_seats", return_value={"seats": []}), \
+                        patch.object(worker, "load_route_secret", return_value="fixture"), \
+                        patch.object(w, "get_active_deepseek_route", return_value={"id": "fixture"} if kind == "deepseek" else None), \
+                        patch.object(w, "get_active_opencode_route", return_value={"id": "fixture"} if kind == "opencode" else None), \
+                        patch.object(worker, f"fetch_{kind}_balance", return_value=(balance, None)), \
+                        patch.object(worker, "safe_write", side_effect=write) as write_call, \
+                        patch.object(worker, "run_agent") as run, \
+                        patch.object(w, "_submit_manual_preflight") as submit:
+                    w.process_preflight_job(job)
+                    self.assertTrue(any(call.args[-1].startswith(f"{kind}-balance-") for call in write_call.call_args_list))
+                    run.assert_not_called()
+                    self.assertIsNone(submit.call_args.args[1])
+                    self.assertEqual(submit.call_args.kwargs["error"], "手工额度检查失败")
+                    self.assertIs(w.preflight, old)
+
+    def test_waiting_can_reclaim_after_model_private_directory_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "HOME_FD", None):
+            w = self.make_worker()
+            root = w._manual_prepare_root("killed")
+            try:
+                private = root / "artifacts" / "model-private"
+                private.mkdir(mode=0o700)
+                w.manual_preflight_cleanup = root
+                remove_tree = worker._remove_tree_at
+
+                def scheduler_remove(fd, name):
+                    if private.exists() and name == root.name:
+                        raise PermissionError("模拟强杀后异 UID 的私有产物目录")
+                    return remove_tree(fd, name)
+
+                def model_remove(*args, timeout, env, cancelled):
+                    self.assertFalse(cancelled())
+                    self.assertLessEqual(timeout, 15.0)
+                    self.assertIn(str(private.parent), args[0])
+                    private.rmdir()
+                    return subprocess.CompletedProcess([], 0, "", "")
+
+                with patch.object(worker, "_remove_tree_at", side_effect=scheduler_remove), \
+                        patch.object(worker, "run_agent", side_effect=model_remove) as run, \
+                        patch.object(worker, "api", return_value={"job": {"id": "next"}}) as api, \
+                        patch.object(w, "process_preflight_job") as refresh:
+                    w.poll_manual_preflight("waiting", wait_until=time.time() + 1)
+                    run.assert_not_called()
+                    api.assert_not_called()
+                    self.assertIs(w.manual_preflight_cleanup, root)
+                    w.manual_preflight_next_at = 0
+                    self.assertEqual(w.poll_manual_preflight("waiting", wait_until=time.time() + 60), "job")
+                    run.assert_called_once()
+                    refresh.assert_called_once()
+                    self.assertIsNone(w.manual_preflight_cleanup)
+                    self.assertFalse(root.path.exists())
+            finally:
+                root.close()
+
     def test_waiting_cleanup_retries_same_task_after_containment_returns(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
                 patch.object(worker, "HOME_FD", None):

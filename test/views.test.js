@@ -1052,7 +1052,7 @@ test('admin.js 手工额度交互在维护/超时/替代场景下遵守只读与
     };
   }
 
-  async function runScenario({ maintenance, postBody, statusBodies }) {
+  async function runScenario({ maintenance, online = true, snapshot, postBody, statusBodies = [] }) {
     const key = 'aaaaaaaaaaaaaaaa';
     const result = fakeNode('div');
     const option = fakeNode('option');
@@ -1071,7 +1071,8 @@ test('admin.js 手工额度交互在维护/超时/替代场景下遵守只读与
         if (name === 'data-status-url') return '/admin/worker/preflight';
         if (name === 'data-refresh-url') return '/admin/worker/preflight/refresh';
         if (name === 'data-maintenance-mode') return maintenance ? 'maintenance' : 'normal';
-        if (name === 'data-worker-online') return '1';
+        if (name === 'data-worker-online') return online ? '1' : '0';
+        if (name === 'data-quota-snapshot') return snapshot ? JSON.stringify(snapshot) : null;
         if (name === 'data-worker-capable') return '1';
         return null;
       },
@@ -1091,6 +1092,7 @@ test('admin.js 手工额度交互在维护/超时/替代场景下遵守只读与
       getElementById() { return null; },
       addEventListener() {},
       createElement: (tag) => fakeNode(tag),
+      createTextNode: (text) => Object.assign(fakeNode('text'), { textContent: text }),
     };
     const responses = statusBodies.slice();
     const fetch = (url, options) => {
@@ -1121,6 +1123,27 @@ test('admin.js 手工额度交互在维护/超时/替代场景下遵守只读与
   assert.equal(readOnly.calls.length, 1);
   assert.equal(readOnly.calls[0].options.method, undefined);
   assert.match(readOnly.calls[0].url, /\/admin\/worker\/preflight$/);
+
+  const cached = {
+    Claude: { level: 0, label: '缓存可用', lines: ['服务端额度'], bindingKey: 'aaaaaaaaaaaaaaaa' },
+    Codex: { level: 2, label: '其他执行器缓存', lines: ['不应显示的额度'] },
+  };
+  const offline = await runScenario({ online: false, snapshot: { providers: cached } });
+  assert.equal(offline.calls.length, 0);
+  assert.match(JSON.stringify(offline.result.children, (key, value) => key === 'parentNode' ? undefined : value), /服务端额度/);
+  assert.doesNotMatch(JSON.stringify(offline.result.children, (key, value) => key === 'parentNode' ? undefined : value), /不应显示的额度/);
+  const failed = await runScenario({
+    snapshot: { providers: cached },
+    postBody: {
+      request: { id: 'req-failed', status: 'pending', expiresAt: new Date(Date.now() + 60000).toISOString() },
+      preflight: { providers: { Claude: { ...cached.Claude, lines: ['受理时取得的最新缓存'] }, Codex: cached.Codex } },
+    },
+    statusBodies: [{ request: { status: 'failed', error: '本轮探测失败' } }],
+  });
+  const details = JSON.stringify(failed.result.children, (key, value) => key === 'parentNode' ? undefined : value);
+  assert.match(details, /受理时取得的最新缓存/);
+  assert.match(details, /本轮探测失败/);
+  assert.doesNotMatch(details, /服务端额度|不应显示的额度/);
 
   // 超时恢复按钮只发一次只读 GET，不再 dispatchEvent 触发 POST。
   const timeout = await runScenario({

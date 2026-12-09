@@ -91,11 +91,18 @@ test('未登录、错误内容类型与维护门禁不会入队或写审计', as
   assert.equal(db.getMeta('worker_preflight_refresh'), null);
   assert.equal(db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'worker.preflight.refresh'").n, beforeAudit);
 
-  // 维护模式下 POST 被拒，GET 只读查询仍放行
+  // 即使有旧代际待办，维护期 POST 的错误快照也不触发状态清理。
+  const queued = await postJson(app, '/admin/worker/preflight/refresh', { mode: 'discussion' }, cookie, csrf);
+  assert.equal(queued.statusCode, 202);
+  const pendingMeta = db.getMeta('worker_preflight_refresh');
+  const workerMeta = db.getMeta('worker_status');
   db.setMeta('discussion_maintenance_mode', 'maintenance');
   db.setMeta('discussion_maintenance_generation', '2');
   const blocked = await postJson(app, '/admin/worker/preflight/refresh', { mode: 'discussion', stage: 'council' }, cookie, csrf);
   assert.equal(blocked.statusCode, 503);
+  assert.equal(db.getMeta('worker_preflight_refresh'), pendingMeta);
+  assert.equal(db.getMeta('worker_status'), workerMeta);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'worker.preflight.refresh'").n, beforeAudit + 1);
   const read = await app.inject({ url: '/admin/worker/preflight', headers: { accept: 'application/json', host: 'reports.test' }, cookies: { rs_sess: cookie } });
   assert.equal(read.statusCode, 200);
   assert.equal(JSON.parse(read.body).maintenanceMode, 'maintenance');
