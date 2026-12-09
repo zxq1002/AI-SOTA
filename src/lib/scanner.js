@@ -1,7 +1,7 @@
 // 敏感信息检测与脱敏
 import { createHash } from 'node:crypto';
 import { BUILTIN_BY_KEY } from './rules-builtin.js';
-import { inlineImageProtectedRanges, intersectsRanges } from './inline-images.js';
+import { inlineImageProtectedRanges, inlineImageDataUriRanges, intersectsRanges } from './inline-images.js';
 
 const MAX_HITS = 5000;
 export const ACTIONS = ['mask', 'block', 'warn'];
@@ -201,9 +201,10 @@ export function defaultDecision(hit) {
  */
 export function applyDecisions(text, hits, decisions = {}) {
   const src = String(text || '');
-  const protectedRanges = inlineImageProtectedRanges(src);
+  // 替换只要触碰完整 data URI（含 data: 前缀）就会破坏图片，而不只是载荷区间。
+  const protectedRanges = inlineImageDataUriRanges(src);
   const toMask = hits.filter((h) => (decisions[h.fp] || defaultDecision(h)) === 'mask')
-    // 任何与内联图片载荷相交的替换都不得应用，保证图片字节逐字节不变。
+    // 任何与内联图片 URI 相交的替换都不得应用，保证图片字节逐字节不变。
     .filter((h) => !intersectsRanges(h.start, h.end, protectedRanges));
   let out = '';
   let cursor = 0;

@@ -131,26 +131,73 @@ function extractHtmlImageSrcs(text) {
   return srcs;
 }
 
+// 与消毒器无关的手工兜底：按 HTML 属性规则遍历真实标签，兼容跨行标签、
+// 引号内的 >、data-src 等属性顺序，以及实体编码。仅在消毒器没有识别出图片时使用，
+// 因此不会改变既有对注释/脚本等上下文的判定。
+function manualHtmlImageSrcs(text) {
+  const src = String(text ?? '');
+  const out = [];
+  let i = 0;
+  while (i < src.length) {
+    const lt = src.indexOf('<', i);
+    if (lt < 0) break;
+    if (src.startsWith('<!--', lt)) {
+      const end = src.indexOf('-->', lt + 4);
+      i = end < 0 ? src.length : end + 3;
+      continue;
+    }
+    const match = /^<([A-Za-z][A-Za-z0-9-]*)/.exec(src.slice(lt));
+    if (!match) { i = lt + 1; continue; }
+    const name = match[1].toLowerCase();
+    const end = findTagEnd(src, lt + 1);
+    if (end < 0) { i = lt + 1; continue; }
+    if (name === 'img') {
+      const attrs = parseTagAttrs(src.slice(lt, end));
+      if (attrs.src !== undefined) out.push(attrs.src);
+      i = end;
+      continue;
+    }
+    // script/style/textarea/title 是原始文本或 RCDATA，内部 <img 不会成为图片。
+    if (name === 'script' || name === 'style' || name === 'textarea' || name === 'title') {
+      const close = src.toLowerCase().indexOf(`</${name}`, end);
+      i = close < 0 ? src.length : close;
+      continue;
+    }
+    i = end;
+  }
+  return out;
+}
+
 function htmlImageSrcs(fragment) {
   const text = String(fragment ?? '');
   if (!/<img[\s/>]/i.test(text)) return [];
+  const hasData = (list) => list.some((src) => /^data:/i.test(normalizeImageSrc(src)));
+  // 同一片段内的重复图片是多次真实出现，必须保留重复项用于按次数计费；
+  // 仅在消毒器没有识别出任何 data 图片时才回退到手工解析（跨行标签等）。
+  const pick = (value) => {
+    let found = [];
+    try { found = extractHtmlImageSrcs(value); } catch { found = []; }
+    if (hasData(found)) return found;
+    const manual = manualHtmlImageSrcs(value);
+    return hasData(manual) ? manual : found;
+  };
   try {
-    const srcs = extractHtmlImageSrcs(text);
+    const srcs = pick(text);
     const decoded = decodeHtmlEntities(text);
     // 部分无分号数字字符引用（如 &#100ata:）由 HTML 解析器按浏览器规则解码；
     // 若消毒器未识别，再用同一实体规则复核一次。仅在解码没有引入新的 <img> 时使用，
-    // 避免把正文里转义展示的 &lt;img&gt; 示例误判为真实图片。
+    // 避免把正文里转义展示的 &lt;img&gt; 示例误判为真实图片；只补充此前未出现的 URI。
     if (decoded !== text) {
       const count = (s) => (s.match(/<img[\s/>]/gi) || []).length;
       if (count(decoded) === count(text)) {
-        for (const src of extractHtmlImageSrcs(decoded)) {
+        for (const src of pick(decoded)) {
           if (!srcs.includes(src)) srcs.push(src);
         }
       }
     }
     return srcs;
   } catch {
-    return [];
+    try { return manualHtmlImageSrcs(text); } catch { return []; }
   }
 }
 
@@ -461,7 +508,12 @@ function collectImageTokens(tokens, out, md, depth = 0) {
 
 function imageMatchesToken(img, token) {
   const src = normalizeImageSrc(token.attrGet('src'));
-  if (img.target) return img.target === src;
+  if (img.target) {
+    if (img.target === src) return true;
+    // 同一 data 目标可能因解析器归一化（如百分号编码）出现差异，按 data 前缀兜底，
+    // 避免合法内联图片在剥离时漏网；非 data 目标仍要求逐字一致。
+    return /^data:/i.test(img.target) && /^data:/i.test(src);
+  }
   const label = token.meta && token.meta.label;
   return Boolean(label && img.ref === label);
 }
@@ -604,14 +656,21 @@ export function stripInlineImages(markdown) {
   const dataRefs = new Set();
 
   // 引用式定义：直接使用解析器登记的 token.map，覆盖引用块内的 `> [ref]: ...`。
+  const defRanges = [];
   for (const t of tokens) {
     if (t.type !== 'reference_definition' || !t.map) continue;
     const label = t.meta && t.meta.label;
     const ref = label && env.references && env.references[label];
     if (!ref || !/^data:/i.test(ref.href)) continue;
     dataRefs.add(label);
-    edits.push([starts[t.map[0]] ?? 0, starts[t.map[1]] ?? body.length, '']);
+    const range = [starts[t.map[0]] ?? 0, starts[t.map[1]] ?? body.length];
+    defRanges.push(range);
+    edits.push([range[0], range[1], '']);
   }
+  // 定义行内的 `[r]` 会被下面的快捷引用逻辑误认为一次链接用法；跳过整段定义，
+  // 否则较小的替换会先于整行删除生效，遗留 `: data:...` 载荷。
+  const sortedDefRanges = mergeRanges(defRanges);
+  const defChecker = { i: 0 };
 
   // 原始 HTML 图片：由 html_block/html_inline token 定位，保留 alt。
   const htmlState = { cursor: 0, stripped: 0 };
@@ -625,6 +684,8 @@ export function stripInlineImages(markdown) {
   let imgIndex = 0;
   let stripped = dataRefs.size + htmlState.stripped;
   for (let i = 0; i < body.length;) {
+    const defEnd = rangeEndAt(sortedDefRanges, defChecker, i);
+    if (defEnd >= 0) { i = defEnd; continue; }
     const protectedEnd = rangeEndAt(skip, checker, i);
     if (protectedEnd >= 0) { i = protectedEnd; continue; }
     if (body[i] === '!' && body[i + 1] === '[' && !isEscaped(body, i)) {
@@ -847,6 +908,26 @@ export function inlineImageProtectedRanges(text) {
   }
 
   return mergeRanges(ranges.map(([a, b]) => [a + prefix, b + prefix]));
+}
+
+// 把载荷区间向前扩展到完整 data URI（含 `data:` 前缀，实体编码时含实体起点）。
+// 脱敏替换若触碰 URI 前缀同样会破坏图片，因此写回时按完整 URI 判定。
+function expandDataUriStart(text, payloadStart) {
+  const lower = text.toLowerCase();
+  const sep = lower.lastIndexOf(';base64,', Math.max(0, payloadStart));
+  if (sep < 0 || payloadStart - sep > 16) return payloadStart;
+  const data = lower.lastIndexOf('data:', sep);
+  if (data >= 0 && sep - data <= 128) return data;
+  // 实体编码（如 &#100;ata:）在原文里没有字面 data:，回退到属性值/目标起点。
+  let j = sep;
+  while (j > 0 && !/[\s"'<(]/.test(text[j - 1]) && sep - j < 256) j--;
+  return j;
+}
+
+/** 真实内联图片的完整 data URI 区间（用于阻止脱敏替换破坏图片前缀）。 */
+export function inlineImageDataUriRanges(text) {
+  const src = String(text ?? '');
+  return inlineImageProtectedRanges(src).map(([start, end]) => [expandDataUriStart(src, start), end]);
 }
 
 /** 判断区间是否与任一保护区间相交。 */
