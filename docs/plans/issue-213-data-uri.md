@@ -161,15 +161,17 @@ flowchart TB
 | 后台提交待审稿 `POST /admin/drafts/:id/commit` | `store.commitDraft`（事务内、落库前） | 按默认禁用的 `draftAllowsDataImages(row, savedMeta)` 与**当前最新配置**复核脱敏后正文（含展开体积），无资格草稿含图直接 `400` 拒绝、绝不生成 `allow_data_images = 1` 版本；仅当资格为真时写入 `allow_data_images = 1`（若内容与旧版一致但旧版 `allow_data_images === 0` 且本次 `allow === true` 且含图，不跳过建版）；若带 `publish: true` 使未上架/下架报告首次或重新上架，一并复核该报告下所有 `public_visible = 1` 且 `allow_data_images = 1` 的历史版本 | `400/409` `UserError`，事务回滚、草稿保留不删，管理员可编辑后重交或处理历史版本 |
 | 后台暂存修改 `POST /admin/versions/:id/edit` | `store.draftFromStaged` → `createDraft({ origin: 'web' })` | 仍先核对暂存状态与复用稿的版本状态。查询复用稿时带出 `origin`，再核对其持久资格与源版本一致；不一致则新建。仅由服务端内部 `draftFromStaged` 路径复制源版本已有原文并显式继承 `Boolean(v.allow_data_images)`，通过服务端私有入口延后含图校验至保存和提交，含资格为 `0` 且无旧稿可复用的版本 | 首次也可打开修复草稿。资格为 `0` 时预览剥离内联图、保存含图正文与提交均拒绝；移除图片后可保存并提交资格为 `0` 的新版本。有资格的编辑和提交仍须通过当前策略 |
 | 暂存版本上线 `POST /admin/versions/:id/promote` | `store.promoteVersion`（事务内、切换当前版本前） | 沿用源版本资格，针对**最新规则补充脱敏后的最终正文**按当前策略复核，合规后才重渲染和切换；当 `publish: true` 使报告从非 `'published'` 转为 `'published'` 时，一并复核所有 `public_visible = 1` 且 `allow_data_images = 1` 的历史版本 | 复核失败抛 `409` `UserError`（提示点「修改」调整图片或先隐藏超限历史版本），事务回滚 |
-| 全量复查的单篇脱敏 `POST /admin/rescan/:id/apply` | `store.applyRescan`（事务内、`insertVersion` 前） | 正文有替换、准备建版时，沿用源版本资格，按当前策略校验**脱敏后的最终正文**；仅修改元数据时沿用原路径 | 校验失败返回明确的 `409` 与上限或资格原因；整笔回滚，原当前版本、元数据和版本数不变 |
+| 全量复查的单篇脱敏 `POST /admin/rescan/:id/apply` | `store.applyRescan`（事务内、`insertVersion` 前） | 正文有替换、准备建版时，沿用源资格；资格为 0 的存量派生稿按 §4.3.4 剥离遗留内联图，再校验最终正文。仅修改元数据时沿用原路径 | 校验失败抛 `UserError(409)` 并提示原因；原当前版本、元数据和版本数不变 |
 | 历史版本设为读者公开 `POST /admin/versions/:id/visibility` | `store.setVersionVisible`（事务内、更新 `public_visible` 前） | 当从 `0` 切换为 `1` 且 `v.allow_data_images === 1` 时，按**当前最新配置**复核 `v.content`（MIME/魔数/单张/原文/展开体积） | 复核失败抛 `409` `UserError`（提示该版本超限无法公开），事务回滚、保留 `public_visible = 0`（`/r/:slug/v/:seq` 仍返回 404） |
-| 历史版本恢复 `POST /admin/versions/:id/restore` | `store.restoreVersion`（事务内、插入新版本前） | 继承被恢复版本的 `v.allow_data_images`；当其为 `1` 时，按**当前最新配置**复核 `v.content` | 复核失败抛 `409` `UserError`，事务回滚、保留原当前版本（封堵恢复被替换暂存版本绕过降限） |
+| 历史版本恢复 `POST /admin/versions/:id/restore` | `store.restoreVersion`（事务内、插入新版本前） | 继承被恢复版本的资格；资格为 0 的存量正文按 §4.3.4 剥离遗留内联图，再按当前策略复核最终正文 | 复核失败抛 `UserError(409)` 并提示原因，保留原当前版本 |
 | 报告上架切换状态 `POST /admin/reports/:id/status`（含 `POST /api/v1/reports/:slug/status`、`POST /admin/topics/:id/publish`） | `store.setStatus`（事务内、更新状态前） | 当目标为 `'published'` 且原状态非 `'published'`（含**首次上架 `draft → published`** 与**下架后重新上架 `unpublished → published`**）时，复核当前版本（`allow_data_images === 1`）并**一并复核该报告下所有 `staged = 0 AND public_visible = 1 AND allow_data_images = 1` 的历史版本** | 任一版本不合规抛 `409` `UserError`（指明违规版本号 `rN` 并指引隐藏历史版本、上传合规新版本或调整设置），事务回滚、保留原状态与 `published_at` |
 | CLI 发布 `POST /api/v1/publish` | `store.createDraft({ origin: 'api' })` | 禁止含内联 `data:` 图片 | HTTP `400` `{ error: '...', code: 'INLINE_IMAGE_NOT_ALLOWED' }`，不建草稿、不发布 |
 | 报告发布 MCP `POST /mcp/reports` | `publishInterpretationReport` + `store.createDraft({ origin: 'mcp' })` | 禁止含内联 `data:` 图片 | MCP 工具错误 `isError: true`，`error.code = 'inline_image_not_allowed'`，不建草稿、不发待审通知 |
 | Worker 回传 `POST /internal/worker/topics/:id/complete` | `topics.complete`（`beforeCommit` 之前、写 `result_md` 之前） | 禁止含内联 `data:` 图片 | HTTP **`400`** `{ error: '...', code: 'INLINE_IMAGE_NOT_ALLOWED' }`，事务回滚不写 `result_md`、不建草稿、不发通知；不触发 `422` 格式返工重试 |
 | 议题终稿送审 `POST /admin/topics/:id/publish` | `store.createDraft({ origin: 'topic' })` | 兜底禁止含内联 `data:` 图片（防历史遗留 `result_md`） | `400` `UserError`，闪现错误，不建草稿 |
 | 简报 HTTP/MCP | `src/services/briefings.js`（既有） | `removeImages: true` + 二次过滤剔除 `img` | 保持既有剥离行为，零变更 |
+
+后台普通表单 POST 沿用现有错误处理。本节矩阵与验收中后台 `UserError(409)` 指服务层错误，路由响应为 `303` 重定向并展示原错误提示。
 
 > **关键不变量 1（暂存修复草稿）**：内部拉稿仅复制已有暂存原文与资格，延后校验的范围到拉稿为止。此例外无公开请求参数，不能用于上传、普通编辑、提交或上线。无资格草稿始终禁图，有资格草稿始终服从当前上限和全局禁图状态。
 >
@@ -188,6 +190,7 @@ flowchart TB
      - `commitDraft`：按当前策略校验待提交正文后，将有效资格传给 `insertVersion`；`insertVersion` 将资格与该版本一起落库，并将同一资格传给 `renderForReader`。其他复用它的版本创建路径遵循下列继承规则。
      - `draftFromStaged`：复用已有修改稿前核对 `draftAllowsDataImages(reusable) === Boolean(v.allow_data_images)`（不一致则不复用而新建）；新建修改稿显式写入 `meta.allowDataImages: Boolean(v.allow_data_images)`。
      - `promoteVersion`、`restoreVersion` 与 `applyRescan` 继承源版本资格，与 `commitDraft` 复用同一写入校验。凡写入或替换版本正文，事务内以**实际落库的最终 Markdown**检查资格、全局禁图、MIME/魔数、单张、原文与展开预算；存在补充脱敏时以替换后的结果为准。校验失败不得生成版本、推进当前版本或改变报告元数据。
+     - **资格为 0 的旧正文派生**：仅在 `restoreVersion` 和 `applyRescan` 确需新建版本时，按共享 Markdown/HTML 语法把遗留的实际内联图从最终副本中剥离，保留替代文字及无关正文和代码。再执行同一写入校验，源版本的原文与资格保持不变；新版本仍为 0，并提示管理员本次派生已剥离遗留内联图片。此处理不授予上传、草稿和其他入口的含图权限。
 
 2. **渲染层双保险与构造 HTML 前有界剥离（`src/lib/markdown.js`）**：
    - `renderMarkdown(source, opts = {})` 新增参数 `allowDataImages`（布尔，缺省 `false`，仅显式传入 `true` 且 `!opts.removeImages` 时才允许合规 `data:` 图片）与 `imageLimits`（`{ maxImageBytes, maxDocBytes }`，缺省默认 1 MB / 5 MB）。
@@ -240,7 +243,8 @@ flowchart TB
    - **升级前暂存修复**：资格为 0 的含图暂存没有可复用草稿时，首次调用 `/admin/versions/:id/edit` 可拉稿并打开审核页；预览无内联图，原样保存和提交拒绝且原草稿保留，移除图片后保存并提交成功且新版本资格仍为 0。含无标记旧草稿的复用分支同样不得提权；旧版 CLI/议题版本重建缓存后仍禁图，`restoreVersion`/`applyRescan` 继承资格。
    - **有界启动与禁图续跑**：构造连续无日期版本（首条不能推断日期、后续可推断），以真实启动调用顺序核对逐条读取、可推断版本回填、已填日期和正文不变。紧急禁图任务中断后再次执行同一命令，断言已完成版本不重复渲染；恢复服务后，用禁图前取得资格的草稿提交、后台再次上传含图正文及编辑提交均失败，修改图片上限不会顺带复开。HTML 对当前与历史版本均无内联图，原文附件与内容协商也不返回含图字节，纯文本报告仍可读。
    - **日常批量读取**：走后台首页、一键补标签、全量复查入口，断言大正文按单篇获取且不会进入累积结果，标签建议和实际命中计数保持正确；核对 `history-check` 同样逐篇处理。
-   - **脱敏后再验最终正文**：用接近文档总上限的含图正文触发较长替换，分别从全量复查写回与暂存上线入口验证 `409`；原当前版本、暂存状态、版本数及元数据不变。另覆盖保存后调低单张上限，复查写回同样拒绝。
+   - **脱敏后再验最终正文**：用接近文档总上限的含图正文触发较长替换，服务层断言 `UserError(409)`，路由覆盖全量复查写回与暂存上线的 `303` 和错误提示；原当前版本、暂存状态、版本数及元数据不变。另覆盖保存后调低单张上限，复查写回同样拒绝。
+   - **旧 CLI 版本兼容**：以升级前经 CLI 保存的资格 0 含图正文覆盖历史版本恢复与当前报告补充脱敏；两条路径均能生成资格 0 且无遗留内联图的新版本，保留旧版原始字节与资格，并提示已剥离。
    - **降限后历史版本公开/恢复与含可见历史版本上架拦截**：验证已上架报告暂存 `r2`（2 MB 图）后被新暂存 `r3` 替换为 `public_visible = 0` 历史版本，调低上限至 1 MB 后调用 `/admin/versions/:id/visibility` 设为公开被 `409` 拒绝、`r2.public_visible` 保持 `0` 且 `/r/:slug/v/2` 对读者仍返回 `404`；调用 `/admin/versions/:id/restore` 恢复 `r2` 同样被 `409` 拒绝；未上架/已下架报告当前版本合规但存在 `public_visible = 1` 的超限历史版本时，`POST /admin/reports/:id/status`（首次与重新上架，及 `promoteVersion`/`commitDraft` 带 `publish: true`）均被 `409` 拒绝并保留原状态与 `published_at`，隐藏该历史版本后方可上架；同时覆盖调低上限后暂存死锁解锁路径；
    - `/api/v1/publish` 拒绝含图并返回 HTTP `400` + `code: 'INLINE_IMAGE_NOT_ALLOWED'`、CSP 响应头回归。
 5. **更新 `test/report-mcp.test.js`、`test/topics.test.js`、`test/worker.test.js`、`test/briefings.test.js`**：
