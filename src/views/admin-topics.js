@@ -112,10 +112,11 @@ function workerPanel(w, opts = {}) {
   const capable = Number(w.preflightProtocol || 0) >= 1;
   const busy = ['running', 'checking', 'starting', 'blocked'].includes(String(w.state || ''));
   const maintenance = maintenanceMode !== 'normal';
-  const disabledReason = !online ? '执行器离线，暂不能刷新额度。'
-    : !capable ? '执行器版本较旧，升级并重新上报心跳后可手工刷新额度。'
-      : busy ? '执行器正在运行模型，请空闲或等待恢复后再刷新。'
-        : maintenance ? (maintenanceMode === 'validation' ? '封闭验收模式中，仅展示缓存额度快照。' : '系统维护中，仅展示缓存额度快照。') : '';
+  // 维护/验收优先：即使执行器离线或版本较旧，也只做只读缓存展示，不提示升级或刷新。
+  const disabledReason = maintenance ? (maintenanceMode === 'validation' ? '封闭验收模式中，仅展示缓存额度快照。' : '系统维护中，仅展示缓存额度快照。')
+    : !online ? '执行器离线，暂不能刷新额度。'
+      : !capable ? '执行器版本较旧，升级并重新上报心跳后可手工刷新额度。'
+        : busy ? '执行器正在运行模型，请空闲或等待恢复后再刷新。' : '';
   const disabled = Boolean(disabledReason);
   const actions = csrf ? html`<div class="worker-preflight-actions">
     <form method="post" action="/admin/worker/preflight/refresh" class="worker-preflight-form" data-worker-preflight-form
@@ -230,6 +231,11 @@ function rejectedNote(t, deadline) {
 }
 
 // 下拉额度标签：仅 bindingKey 精确匹配才视为当前绑定结果，其余明确标为通用快照。
+// resolveInterpretationRunners 把无密钥标识挂在 binding 下，同时兼容顶层的旧/新调用形态。
+function runnerBindingKey(option) {
+  return option?.bindingKey || option?.binding?.bindingKey || '';
+}
+
 function runnerQuotaEntry(option, preflight) {
   const name = RUNNER_PREFLIGHT_NAME[option?.runnerType];
   if (!name || !preflight?.providers) return null;
@@ -237,7 +243,8 @@ function runnerQuotaEntry(option, preflight) {
 }
 
 function runnerQuotaMatches(option, entry) {
-  return Boolean(entry && option?.bindingKey && entry.bindingKey === option.bindingKey);
+  const key = runnerBindingKey(option);
+  return Boolean(entry && key && entry.bindingKey === key);
 }
 
 function runnerQuotaLabel(option, entry) {
@@ -255,7 +262,7 @@ function runnerQuotaDetail(option, extra) {
     <p><span class="badge ${LEVEL_BADGE[entry.level] || ''}">${entry.label || runnerQuotaLabel(option, entry)}</span>
       <span class="worker-check-time">${dateTime(checkedAt)}</span></p>
     <p class="hint">${exact
-      ? `绑定已核验：${entry.bindingSummary || option.bindingKey || '当前执行器绑定'}`
+      ? `绑定已核验：${entry.bindingSummary || runnerBindingKey(option) || '当前执行器绑定'}`
       : '通用快照：缓存记录来自其他绑定或共享检查，不能代表当前选项的精确额度。'}</p>
     ${entry.lines?.length ? html`<ul>${entry.lines.map((line) => html`<li>${line}</li>`)}</ul>` : ''}
   </div>`;
@@ -280,7 +287,7 @@ function runnerSelect(options, selected = '', extra = {}) {
         const label = runnerQuotaLabel(o, entry);
         const summary = `${o.label}${o.binding?.modelId ? ` · ${o.binding.modelId}` : ''} · ${label}${o.enabled ? '' : `（${o.reason || '不可用'}）`}`;
         return html`<option value="${o.runnerType}" ${o.runnerType === selected ? raw('selected') : ''} ${o.enabled ? '' : raw('disabled')}
-          data-binding-key="${o.bindingKey || ''}" data-runner-label="${summary}">${summary}</option>`;
+          data-binding-key="${runnerBindingKey(o)}" data-runner-label="${summary}">${summary}</option>`;
       })}
     </select>
     <div class="runner-quota-result" data-runner-quota-result aria-live="polite">${runnerQuotaDetail(selectedOption, extra)}</div>

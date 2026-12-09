@@ -424,7 +424,12 @@ export function resolveInterpretationRunners({ discussionModels, worker } = {}) 
       }
     }
     if (binding.originAssurance !== 'approved-route') return disabled('模型来源未经批准路由核验');
-    return { runnerType, label, enabled: true, reason: '', source, binding };
+    // 同时导出顶层无密钥绑定标识，审批视图与刷新请求统一读取同一字段。
+    return {
+      runnerType, label, enabled: true, reason: '', source, binding,
+      bindingKey: binding.bindingKey || null,
+      bindingSummary: binding.bindingSummary || null,
+    };
   });
 }
 

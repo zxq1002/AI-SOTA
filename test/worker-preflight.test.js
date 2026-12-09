@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
-import { bindingKeyFor, resolveInterpretationRunners } from '../src/services/discussion-models.js';
+import { bindingKeyFor, resolveInterpretationRunners, defaultsV1, KEY_V1 } from '../src/services/discussion-models.js';
 import { compactWorkerPreflight, mergeWorkerPreflight } from '../src/services/worker-preflight.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'worker-preflight-'));
@@ -207,6 +207,14 @@ test('快照压缩优先保留目标条目，心跳合并以 checkedAt 为主并
   const packed = compactWorkerPreflight({ at: '2026-12-09T01:00:00Z', providers }, { targetProviders: ['claude'] });
   assert.ok(packed.providers.Claude, '目标条目不得被整块清空');
   assert.equal(packed.providers.Claude.checkedAt, '2026-12-09T01:00:00Z');
+  for (const name of ['Claude', 'Codex', 'Antigravity', 'OpenCode']) {
+    assert.ok(packed.providers[name], `已有非目标条目 ${name} 不得被删除`);
+    assert.equal(packed.providers[name].checkedAt, '2026-12-09T01:00:00Z');
+    assert.ok(packed.providers[name].lines.length, `已有非目标条目 ${name} 保留一条有效明细`);
+  }
+  // 心跳合并没有目标集合时也不能把全部条目清空。
+  const noTargets = compactWorkerPreflight({ at: '2026-12-09T01:00:00Z', providers }, { targetProviders: [] });
+  assert.equal(Object.keys(noTargets.providers).length, 4);
 
   const stored = { at: '2026-12-09T02:00:00Z', providers: {
     Claude: { level: 0, label: '✅ 可用', lines: ['new'], checkedAt: '2026-12-09T02:00:00Z', bindingKey: 'a' },
@@ -224,6 +232,254 @@ test('快照压缩优先保留目标条目，心跳合并以 checkedAt 为主并
     Claude: { level: 0, label: '✅ 可用', lines: ['recovered'], checkedAt: '2026-12-09T03:00:00Z' },
   } };
   assert.equal(mergeWorkerPreflight(stored, later, { incomingSeq: 0, currentSeq: 5 }).providers.Claude.lines[0], 'recovered');
+});
+
+function expectedRunnerOptions(worker) {
+  return resolveInterpretationRunners({
+    discussionModels: { info: () => ({ active: defaultsV1(), inventory: null }) },
+    worker,
+  });
+}
+
+async function queueAndClaim(app, db, body = { mode: 'discussion', stage: 'council' }, claimOver = {}) {
+  const { cookie, csrf } = await adminCookie(app);
+  const queued = await postJson(app, '/admin/worker/preflight/refresh', body, cookie, csrf);
+  assert.equal(queued.statusCode, 202, queued.body);
+  const pending = JSON.parse(queued.body).request;
+  const claim = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-1', workerState: 'idle', skipTopicPriority: true, ...claimOver }),
+  });
+  return { cookie, csrf, pending, claim, job: JSON.parse(claim.body).job };
+}
+
+test('单 Runner 刷新闭环使用真实绑定标识，换绑提交返回 409', async () => {
+  const { app, db } = await makeApp();
+  const agents = { claude: '2.1', codex: '0.99', agy: '1.2', opencode: '2.5' };
+  const worker = onlineWorker(db, { agents });
+  const { cookie, csrf } = await adminCookie(app);
+  const claude = expectedRunnerOptions(worker).find((option) => option.runnerType === 'claude');
+  assert.equal(claude.enabled, true, claude.reason);
+
+  const mismatch = await postJson(app, '/admin/worker/preflight/refresh', {
+    mode: 'runner', runner: 'claude', bindingKey: 'ffffffffffffffff',
+  }, cookie, csrf);
+  assert.equal(mismatch.statusCode, 409);
+
+  const queued = await postJson(app, '/admin/worker/preflight/refresh', {
+    mode: 'runner', runner: 'claude', bindingKey: claude.bindingKey,
+  }, cookie, csrf);
+  assert.equal(queued.statusCode, 202, queued.body);
+  const pending = JSON.parse(queued.body).request;
+  assert.equal(pending.bindingKey, claude.binding.bindingKey);
+
+  const claim = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-runner', workerState: 'idle', skipTopicPriority: true }),
+  });
+  const job = JSON.parse(claim.body).job;
+  assert.equal(job.mode, 'runner');
+  assert.deepEqual(job.targetProviders, ['claude']);
+  assert.equal(job.bindingKey, claude.binding.bindingKey);
+
+  const checkedAt = new Date().toISOString();
+  const submitted = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/result', headers: workerHeaders,
+    payload: JSON.stringify({
+      id: job.id, token: job.token, generation: job.generation, status: 'completed',
+      providers: { Claude: { level: 0, label: '✅ 可用', lines: ['5 小时窗口正常'], checkedAt,
+        bindingKey: job.bindingKey, scopeKind: 'runner' } },
+    }),
+  });
+  assert.equal(submitted.statusCode, 200, submitted.body);
+  const read = await app.inject({
+    url: `/admin/worker/preflight?requestId=${pending.id}`, headers: { accept: 'application/json', host: 'reports.test' },
+    cookies: { rs_sess: cookie },
+  });
+  const data = JSON.parse(read.body);
+  assert.equal(data.request.status, 'completed');
+  assert.equal(data.request.result.providers.Claude.bindingKey, claude.bindingKey);
+  assert.equal(data.request.result.providers.Claude.bindingSummary, claude.bindingSummary);
+  assert.equal(data.preflight.providers.Claude.bindingKey, claude.bindingKey);
+});
+
+test('维护代际在待领、已领取与结果提交时均阻断且不泄露快照', async () => {
+  const { app, db } = await makeApp();
+  onlineWorker(db);
+  // 待领时切换代际：claim 拒领并写入 failed。
+  let queued = await queueAndClaim(app, db, { mode: 'discussion', stage: 'council' });
+  db.setMeta('discussion_maintenance_generation', '2');
+  let claim = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-1', workerState: 'idle', skipTopicPriority: true }),
+  });
+  assert.equal(JSON.parse(claim.body).job, null);
+  let state = JSON.parse(db.getMeta('worker_preflight_refresh'));
+  assert.equal(state.pending, null);
+  assert.ok(state.history.some((item) => item.status === 'failed'));
+
+  // 已领取后切换代际：lease 返回 active:false。
+  db.setMeta('discussion_maintenance_generation', '3');
+  queued = await queueAndClaim(app, db, { mode: 'discussion', stage: 'council' });
+  assert.ok(queued.job);
+  db.setMeta('discussion_maintenance_generation', '4');
+  const lease = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/lease', headers: workerHeaders,
+    payload: JSON.stringify({ id: queued.job.id, token: queued.job.token, generation: queued.job.generation }),
+  });
+  assert.equal(JSON.parse(lease.body).active, false);
+
+  // 维护模式下结果提交被拒，不写入 worker_status.preflight。
+  db.setMeta('discussion_maintenance_generation', '5');
+  const active = await queueAndClaim(app, db, { mode: 'discussion', stage: 'write' });
+  assert.ok(active.job);
+  db.setMeta('discussion_maintenance_mode', 'maintenance');
+  db.setMeta('discussion_maintenance_generation', '6');
+  const checkedAt = new Date().toISOString();
+  const submitted = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/result', headers: workerHeaders,
+    payload: JSON.stringify({ id: active.job.id, token: active.job.token, generation: active.job.generation,
+      status: 'completed', discussionConfigKey: active.job.discussionConfigKey,
+      providers: { Claude: { level: 0, label: '✅ 可用', lines: ['ok'], checkedAt, bindingKey: null, scopeKind: 'discussion' } } }),
+  });
+  assert.equal(submitted.statusCode, 503);
+  const stored = JSON.parse(db.getMeta('worker_status') || 'null');
+  assert.equal(stored?.preflight ?? null, null);
+});
+
+test('讨论配置在领取前变化时旧请求以 config_changed 收口，提交前换绑则先提交终态再返回 409', async () => {
+  const { app, db } = await makeApp();
+  onlineWorker(db);
+  const base = defaultsV1();
+
+  // 待领前切换同提供方的新配置：旧请求不启动探测。
+  const { cookie, csrf } = await adminCookie(app);
+  const queuedOnly = await postJson(app, '/admin/worker/preflight/refresh', { mode: 'discussion', stage: 'council' }, cookie, csrf);
+  assert.equal(queuedOnly.statusCode, 202, queuedOnly.body);
+  const pendingRes = JSON.parse(queuedOnly.body).request;
+  const changed = { ...base, id: 'cfg-changed', rows: base.rows.map((row) => row.id === 'primary-chair' ? { ...row, model: 'claude-opus-9-9' } : row) };
+  db.setMeta(KEY_V1, JSON.stringify({ active: changed }));
+  const claim = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-1', workerState: 'idle', skipTopicPriority: true }),
+  });
+  assert.equal(JSON.parse(claim.body).job, null);
+  const state = JSON.parse(db.getMeta('worker_preflight_refresh'));
+  assert.ok(state.history.some((item) => item.error === 'config_changed' && item.id === pendingRes.id));
+
+  // 领取后提交前换绑：终态先提交，随后路由返回 409。
+  db.setMeta(KEY_V1, JSON.stringify({ active: base }));
+  const active = await queueAndClaim(app, db, { mode: 'discussion', stage: 'write' });
+  assert.ok(active.job);
+  const changedAgain = { ...base, id: 'cfg-again', rows: base.rows.map((row) => row.id === 'primary-chair' ? { ...row, model: 'claude-opus-9-8' } : row) };
+  db.setMeta(KEY_V1, JSON.stringify({ active: changedAgain }));
+  const checkedAt = new Date().toISOString();
+  const submitted = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/result', headers: workerHeaders,
+    payload: JSON.stringify({ id: active.job.id, token: active.job.token, generation: active.job.generation,
+      status: 'completed', discussionConfigKey: active.job.discussionConfigKey,
+      providers: { Claude: { level: 0, label: '✅ 可用', lines: ['ok'], checkedAt, bindingKey: null, scopeKind: 'discussion' } } }),
+  });
+  assert.equal(submitted.statusCode, 409);
+  const after = JSON.parse(db.getMeta('worker_preflight_refresh'));
+  assert.equal(after.active, null);
+  assert.ok(after.history.some((item) => item.id === active.job.id && item.status === 'failed' && item.error === 'config_changed'));
+  const stored = JSON.parse(db.getMeta('worker_status') || 'null');
+  assert.equal(stored?.preflight ?? null, null);
+});
+
+test('后台刷新拒绝错误 Origin/CSRF，普通表单 303 且拦截开放重定向，超限返回 429', async () => {
+  const { app, db } = await makeApp();
+  onlineWorker(db);
+  const { cookie, csrf } = await adminCookie(app);
+
+  const badOrigin = await app.inject({
+    method: 'POST', url: '/admin/worker/preflight/refresh',
+    headers: { 'content-type': 'application/json', accept: 'application/json', host: 'reports.test',
+      origin: 'https://evil.test', 'x-csrf-token': csrf },
+    cookies: { rs_sess: cookie }, payload: JSON.stringify({ mode: 'discussion' }),
+  });
+  assert.equal(badOrigin.statusCode, 403);
+  const noCsrf = await postJson(app, '/admin/worker/preflight/refresh', { mode: 'discussion' }, cookie, null);
+  assert.equal(noCsrf.statusCode, 403);
+
+  const formPost = await app.inject({
+    method: 'POST', url: '/admin/worker/preflight/refresh',
+    headers: { ...form, accept: 'text/html' }, cookies: { rs_sess: cookie },
+    payload: `mode=discussion&stage=council&returnTo=${encodeURIComponent('https://evil.test/phish')}&_csrf=${encodeURIComponent(csrf)}`,
+  });
+  assert.equal(formPost.statusCode, 303);
+  assert.equal(formPost.headers.location, '/admin/topics');
+
+  let last;
+  for (let i = 0; i < 12; i += 1) {
+    last = await app.inject({
+      method: 'POST', url: '/admin/worker/preflight/refresh',
+      headers: { 'content-type': 'application/json', accept: 'application/json', host: 'reports.test', 'x-csrf-token': csrf },
+      cookies: { rs_sess: cookie }, payload: JSON.stringify({ mode: 'discussion', stage: 'council' }),
+    });
+    if (last.statusCode === 429) break;
+  }
+  assert.equal(last.statusCode, 429);
+});
+
+test('普通议题入队提示、bootId 变更清理与 supersededInLatest 标记', async () => {
+  const { app, db } = await makeApp();
+  onlineWorker(db);
+  const { cookie, csrf } = await adminCookie(app);
+  const nowIso = new Date().toISOString();
+  db.run("INSERT INTO topics(public_id,title,body,email,status,access_hash,created_at,updated_at) VALUES(:p,:t,:b,:e,'queued',:a,:c,:u)",
+    { p: 'topic-queued', t: '排队议题', b: '', e: 'a@example.com', a: 'hash', c: nowIso, u: nowIso });
+  const queued = await postJson(app, '/admin/worker/preflight/refresh', { mode: 'discussion', stage: 'council' }, cookie, csrf);
+  assert.equal(queued.statusCode, 202);
+  const noSkip = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-a', workerState: 'idle', skipTopicPriority: false }),
+  });
+  assert.equal(JSON.parse(noSkip.body).queuedTopicHint, true);
+  db.run("UPDATE topics SET status = 'completed' WHERE public_id = 'topic-queued'");
+
+  const first = JSON.parse(queued.body).request;
+  const claim = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-a', workerState: 'idle', skipTopicPriority: true }),
+  });
+  const job = JSON.parse(claim.body).job;
+  assert.ok(job);
+  // 新 bootId 在领取时回收旧 active，但不影响已提交历史。
+  const secondQueue = await postJson(app, '/admin/worker/preflight/refresh', { mode: 'discussion', stage: 'write' }, cookie, csrf);
+  assert.equal(secondQueue.statusCode, 202);
+  const reboot = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-b', workerState: 'idle', skipTopicPriority: true }),
+  });
+  const next = JSON.parse(reboot.body).job;
+  assert.ok(next, '新 bootId 应清理旧 active 后领取新的待办');
+  assert.equal(next.id, JSON.parse(secondQueue.body).request.id);
+  const state = JSON.parse(db.getMeta('worker_preflight_refresh'));
+  assert.ok(state.history.some((item) => item.id === job.id && item.status === 'failed'));
+
+  // 完成一次结果后，用更晚的全局快照验证 supersededInLatest。
+  const checkedAt = new Date().toISOString();
+  const submitted = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/result', headers: workerHeaders,
+    payload: JSON.stringify({ id: next.id, token: next.token, generation: next.generation, status: 'completed',
+      discussionConfigKey: next.discussionConfigKey,
+      providers: { Claude: { level: 0, label: '✅ 可用', lines: ['ok'], checkedAt, bindingKey: null, scopeKind: 'discussion' } } }),
+  });
+  assert.equal(submitted.statusCode, 200, submitted.body);
+  const worker = JSON.parse(db.getMeta('worker_status'));
+  worker.preflight = { ...worker.preflight, providers: { ...worker.preflight.providers,
+    Claude: { level: 2, label: '⛔ 不可用', lines: ['newer'], checkedAt: new Date(Date.parse(checkedAt) + 60000).toISOString(), bindingKey: null, scopeKind: 'discussion' } } };
+  db.setMeta('worker_status', JSON.stringify(worker));
+  const read = await app.inject({
+    url: `/admin/worker/preflight?requestId=${next.id}`, headers: { accept: 'application/json', host: 'reports.test' },
+    cookies: { rs_sess: cookie },
+  });
+  const data = JSON.parse(read.body);
+  assert.equal(data.request.supersededInLatest, true);
+  assert.equal(data.request.result.providers.Claude.checkedAt, checkedAt);
+  void first;
 });
 
 test('resolveInterpretationRunners 保持既有契约并附带无密钥绑定身份', () => {

@@ -297,7 +297,11 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       return res.text().then(function (text) {
         var data = null;
         try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
-        return { status: res.status, ok: res.ok, data: data };
+        return {
+          status: res.status, ok: res.ok, data: data,
+          redirected: res.redirected === true,
+          contentType: res.headers && res.headers.get ? (res.headers.get('content-type') || '') : '',
+        };
       });
     });
   }
@@ -336,14 +340,17 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
     btn.addEventListener('click', function () {
       btn.disabled = true;
       fetchJson(statusUrl).then(function (res) {
-        if (res.ok && res.data) {
+        if (res.status === 401 || res.redirected) {
+          status.textContent = '登录已过期，请刷新页面重新登录。';
+        } else if (res.ok && res.data) {
           renderPreflight(res.data.preflight);
           if (render) render(res.data);
           status.textContent = '已查询最新额度快照。';
         } else {
           status.textContent = '查询失败，请稍后重试。';
         }
-      }).catch(function () { status.textContent = '查询失败，请稍后重试。'; });
+        btn.disabled = false;
+      }).catch(function () { status.textContent = '查询失败，请稍后重试。'; btn.disabled = false; });
     });
     status.appendChild(btn);
   }
@@ -449,35 +456,51 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
     var overallStart = Date.now();
     var deadline = overallStart + 70000;
     var timer = null;
+    var deadlineTimer = null;
+    var controller = null;
     var cancelled = false;
 
     function stop() {
       cancelled = true;
       if (timer) clearTimeout(timer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (controller) { try { controller.abort(); } catch (e) { /* ignore */ } }
+    }
+
+    function armDeadline() {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      var wait = Math.max(0, deadline - Date.now());
+      deadlineTimer = setTimeout(function () {
+        if (cancelled) return;
+        stop();
+        options.onTimeout();
+      }, wait);
     }
 
     function tick() {
       if (cancelled) return;
-      if (Date.now() > deadline) {
-        options.onTimeout();
-        return;
-      }
-      fetchJson(statusUrl + '?requestId=' + encodeURIComponent(options.id)).then(function (res) {
+      if (Date.now() > deadline) { stop(); options.onTimeout(); return; }
+      controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      fetchJson(statusUrl + '?requestId=' + encodeURIComponent(options.id),
+        { signal: controller ? controller.signal : undefined }).then(function (res) {
         if (cancelled) return;
-        if (res.status === 401) { options.onAuthExpired(); return; }
-        if (!res.ok || !res.data) { options.onError('查询刷新状态失败'); return; }
+        controller = null;
+        if (res.status === 401 || res.redirected) { stop(); options.onAuthExpired(); return; }
+        if (!res.ok || !res.data) { stop(); options.onError('查询刷新状态失败'); return; }
         var data = res.data;
         var request = data.request;
-        if (!request || request.status === 'unknown') { options.onTimeout(); return; }
-        if (request.status === 'completed') { options.onCompleted(request, data); return; }
-        if (TERMINAL[request.status]) { options.onTerminal(request); return; }
-        deadline = deadlineFor(request, overallStart);
+        if (!request || request.status === 'unknown') { stop(); options.onTimeout(); return; }
+        if (request.status === 'completed') { stop(); options.onCompleted(request, data); return; }
+        if (TERMINAL[request.status]) { stop(); options.onTerminal(request); return; }
+        deadline = Math.min(overallStart + 210000, deadlineFor(request, overallStart));
+        armDeadline();
         timer = setTimeout(tick, 2000);
       }).catch(function () {
-        if (!cancelled) options.onError('网络错误，未能查询刷新状态');
+        if (!cancelled) { stop(); options.onError('网络错误，未能查询刷新状态'); }
       });
     }
 
+    armDeadline();
     tick();
     return { cancel: stop, id: options.id };
   }
@@ -493,14 +516,47 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
     var refreshUrl = select.getAttribute('data-refresh-url') || '/admin/worker/preflight/refresh';
     var maintenance = select.getAttribute('data-maintenance-mode') || 'normal';
 
-    function message(text, isError) { renderRunnerResult(result, null, null, null); if (result) { clear(result); result.appendChild(node('p', isError ? 'hint danger' : 'hint', text)); } }
+    // 错误/终态提示只追加在结果卡片之后，不抹掉已有缓存额度。
+    function message(text, isError) {
+      if (!result) return;
+      Array.prototype.forEach.call(result.querySelectorAll('[data-runner-message]'), function (n) { n.remove(); });
+      var p = node('p', isError ? 'hint danger' : 'hint', text);
+      p.setAttribute('data-runner-message', '1');
+      result.appendChild(p);
+    }
+
+    function readOnlyRecovery(option, key) {
+      clear(result);
+      var card = node('div', 'runner-quota-card');
+      card.appendChild(node('p', 'hint', '暂未收到终态（可能执行较慢或已超时）。'));
+      var btn = node('button', 'btn sm', '重新查询最新状态');
+      btn.type = 'button';
+      btn.addEventListener('click', function () {
+        btn.disabled = true;
+        fetchJson(statusUrl).then(function (res) {
+          if (res.status === 401 || res.redirected) { message('登录已过期，请刷新页面重新登录。', true); return; }
+          if (!res.ok || !res.data) { message('查询失败，请稍后重试。', true); btn.disabled = false; return; }
+          var entry = providerEntry(res.data.preflight, option.value);
+          renderRunnerResult(result, option, entry, null);
+          renderPreflight(res.data.preflight);
+          void key;
+        }).catch(function () { message('查询失败，请稍后重试。', true); btn.disabled = false; });
+      });
+      card.appendChild(btn);
+      result.appendChild(card);
+    }
 
     function apply(request, data, option, key) {
       var entry = request.result && request.result.providers ? providerEntry(request.result, option.value) : null;
       var globalEntry = providerEntry(data.preflight, option.value);
       var exact = Boolean(entry && key && entry.bindingKey === key);
       renderRunnerResult(result, option, entry || globalEntry, { superseded: request.supersededInLatest === true });
-      if (entry) updateOptionLabel(select, option, entry, exact);
+      // 仅在本次结果未被替代，或全局最新快照确实属于当前绑定时才更新下拉标签。
+      if (entry && request.supersededInLatest !== true) {
+        updateOptionLabel(select, option, entry, exact);
+      } else if (globalEntry && key && globalEntry.bindingKey === key) {
+        updateOptionLabel(select, option, globalEntry, true);
+      }
       renderPreflight(data.preflight);
     }
 
@@ -511,21 +567,25 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       if (!select.value) { renderRunnerResult(result, null, null, null); clear(result); return; }
       var option = select.options[select.selectedIndex];
       if (!option || option.disabled) return;
-      if (select.getAttribute('data-worker-online') !== '1') { message('执行器离线，无法查询该 Runner 的实时额度。', true); return; }
-      if (select.getAttribute('data-worker-capable') !== '1') { message('执行器版本较旧，升级后才能手工刷新额度。', true); return; }
       var key = option.getAttribute('data-binding-key') || '';
+      // 维护/验收模式优先走只读查询，即使执行器离线或版本较旧也展示缓存快照。
       if (maintenance !== 'normal') {
         fetchJson(statusUrl).then(function (res) {
-          if (mySeq !== seq || !res.ok || !res.data) return;
+          if (mySeq !== seq) return;
+          if (res.status === 401 || res.redirected) { message('登录已过期，请刷新页面重新登录。', true); return; }
+          if (!res.ok || !res.data) { message('只读查询失败，请稍后重试。', true); return; }
           var entry = providerEntry(res.data.preflight, option.value);
           renderRunnerResult(result, option, entry, null);
+          renderPreflight(res.data.preflight);
         }).catch(function () { if (mySeq === seq) message('只读查询失败，请稍后重试。', true); });
         return;
       }
+      if (select.getAttribute('data-worker-online') !== '1') { message('执行器离线，无法查询该 Runner 的实时额度。', true); return; }
+      if (select.getAttribute('data-worker-capable') !== '1') { message('执行器版本较旧，升级后才能手工刷新额度。', true); return; }
       var csrf = form ? (form.querySelector('[name="_csrf"]') || {}).value : '';
       postRefresh(refreshUrl, { mode: 'runner', runner: option.value, bindingKey: key }, csrf).then(function (res) {
         if (mySeq !== seq) return;
-        if (res.status === 401) { message('登录已过期，请刷新页面重新登录。', true); return; }
+        if (res.status === 401 || res.redirected) { message('登录已过期，请刷新页面重新登录。', true); return; }
         if (!res.ok || !res.data || !res.data.request) {
           message((res.data && res.data.error) || '额度刷新未能受理。', true);
           if (res.data && res.data.preflight) renderPreflight(res.data.preflight);
@@ -545,12 +605,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
           },
           onTimeout: function () {
             if (mySeq !== seq) return;
-            clear(result);
-            result.appendChild(node('p', 'hint', '暂未收到终态（可能执行较慢或已超时）。'));
-            var btn = node('button', 'btn sm', '重新查询最新状态');
-            btn.type = 'button';
-            btn.addEventListener('click', function () { select.dispatchEvent(new Event('change')); });
-            result.appendChild(btn);
+            readOnlyRecovery(option, key);
           },
           onError: function (text) { if (mySeq === seq) message(text, true); },
           onAuthExpired: function () { if (mySeq === seq) message('登录已过期，请刷新页面重新登录。', true); },
@@ -584,7 +639,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       setStatus(box, '正在提交刷新请求…', false);
       postRefresh(refreshUrl, { mode: 'discussion', stage: stage }, csrf).then(function (res) {
         if (mySeq !== seq) return;
-        if (res.status === 401) { if (button) button.disabled = false; setStatus(box, '登录已过期，请刷新页面重新登录。', true); return; }
+        if (res.status === 401 || res.redirected) { if (button) button.disabled = false; setStatus(box, '登录已过期，请刷新页面重新登录。', true); return; }
         if (!res.ok || !res.data || !res.data.request) {
           if (button) button.disabled = false;
           setStatus(box, (res.data && res.data.error) || '刷新请求未能受理。', true);

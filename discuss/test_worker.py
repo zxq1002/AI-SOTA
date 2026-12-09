@@ -140,6 +140,170 @@ class PreflightLaunchFailures(unittest.TestCase):
         self.assertFalse(any("继续讨论" in (m or "") for _, m, _ in reports))
 
 
+class ManualPreflight(unittest.TestCase):
+    """后台手工额度刷新：预算、优先调度、目录权限、包装器与结果提交边界。"""
+
+    def make_worker(self):
+        w = worker.Worker()
+        w.topic = None
+        w.preflight = None
+        w.preflight_seq = 7
+        return w
+
+    def test_deadline_starts_before_claim_and_tightens_by_lease_and_wait(self):
+        w = self.make_worker()
+        start = time.monotonic() - 30  # 模拟领取请求已消耗 30 秒
+        job = {"leaseRemainingSec": 20}
+        deadline = w._manual_probe_deadline(job, start)
+        self.assertLessEqual(deadline, time.monotonic() + 20 - worker.MANUAL_PREFLIGHT_RETURN_RESERVE_SEC + 0.2)
+        self.assertLessEqual(deadline, start + worker.MANUAL_PREFLIGHT_BUDGET_SEC + 0.01)
+        # 自动复查仅剩 7 秒时必须收紧到复查之前，而不是固定 +1 秒兜底。
+        near = w._manual_probe_deadline({"leaseRemainingSec": 200}, time.monotonic(), wait_until=time.time() + 7)
+        self.assertLessEqual(near, time.monotonic() + 2.5)
+        self.assertLessEqual(w._manual_remaining(near), 2.1)
+
+    def test_queued_topic_hint_returns_without_processing(self):
+        w = self.make_worker()
+        w.manual_preflight_next_at = 0
+        with patch.object(worker, "api", return_value={"queuedTopicHint": True}) as api, \
+                patch.object(w, "process_preflight_job") as process:
+            self.assertEqual(w.poll_manual_preflight("idle", skip_topic_priority=False), "queued")
+            process.assert_not_called()
+            self.assertFalse(api.call_args.args[2]["skipTopicPriority"])
+
+    def test_manual_root_permissions_and_opencode_wrapper_are_scheduler_held(self):
+        with tempfile.TemporaryDirectory(prefix="manual-root-") as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "HOME_FD", None):
+            w = self.make_worker()
+            root = w._manual_prepare_root("run-abc")
+            self.assertEqual(stat_mode(root), 0o750)
+            self.assertEqual(stat_mode(root / "artifacts"), 0o770)
+            self.assertEqual(stat_mode(root / "bin"), 0o750)
+            probe = subprocess.CompletedProcess([], 0, "/usr/local/bin/opencode\nopencode 2.6.1\n", "")
+            with patch.object(worker, "AGENT_USER", "aidg"), patch.object(w, "_manual_model_probe", return_value=probe):
+                wrapper = w._manual_prepare_opencode(root, time.monotonic() + 30, ["opencode"])
+            self.assertIsNotNone(wrapper)
+            self.assertEqual(stat_mode(wrapper), 0o750)
+            body = wrapper.read_text()
+            self.assertIn("--standalone", body)
+            self.assertIn("/usr/local/bin/opencode", body)
+
+    def test_runner_result_submits_only_target_and_never_uses_old_cache(self):
+        with tempfile.TemporaryDirectory(prefix="manual-run-") as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "HOME_FD", None):
+            w = self.make_worker()
+            w.preflight = {"providers": {"Claude": {"level": 0, "label": "旧缓存", "lines": ["old"]}}}
+            job = {"id": "j1", "token": "t", "generation": "g", "mode": "runner", "runner": "claude",
+                   "bindingKey": "abc", "bindingSummary": "claude · m", "targetProviders": ["claude"],
+                   "binding": {"modelId": "claude-sonnet-5-5"}, "leaseRemainingSec": 100}
+            old = {"providers": {"Claude": {"level": 0, "label": "旧缓存", "lines": ["old"]}}}
+            w.preflight = old
+            with patch.object(w, "_manual_lease_active", return_value=True), \
+                    patch.object(w, "check_shared_ready", return_value=None), \
+                    patch.object(w, "_manual_prepare_opencode", return_value=None), \
+                    patch.object(w, "run_interpretation_preflight",
+                                 return_value={"code": 0, "target": "Claude", "snapshot": {"providers": {
+                                     "Claude": {"level": 0, "label": "✅ 可用", "lines": ["fresh"], "checkedAt": "2026-12-09T02:00:00Z"}}}}), \
+                    patch.object(w, "_submit_manual_preflight", return_value=True) as submit:
+                w.process_preflight_job(job)
+            entries = submit.call_args.args[1]
+            self.assertEqual(list(entries), ["Claude"])
+            self.assertEqual(entries["Claude"]["bindingKey"], "abc")
+            self.assertEqual(entries["Claude"]["scopeKind"], "runner")
+            self.assertEqual(entries["Claude"]["lines"], ["fresh"])
+            self.assertEqual(w.preflight, old, "站点确认前不得改写本地快照")
+
+            # 本轮缺少目标条目时失败上报，禁止用旧缓存补齐。
+            with patch.object(w, "_manual_lease_active", return_value=True), \
+                    patch.object(w, "check_shared_ready", return_value=None), \
+                    patch.object(w, "_manual_prepare_opencode", return_value=None), \
+                    patch.object(w, "run_interpretation_preflight", return_value={"code": 0, "snapshot": {"providers": {}}}), \
+                    patch.object(w, "_submit_manual_preflight", return_value=True) as failed:
+                w.process_preflight_job(job)
+            self.assertIsNone(failed.call_args.args[1])
+            self.assertIn("手工额度检查失败", failed.call_args.kwargs["error"])
+
+    def test_discussion_stage_mapping_and_environment_failure_preserve_snapshot(self):
+        with tempfile.TemporaryDirectory(prefix="manual-discussion-") as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "HOME_FD", None):
+            w = self.make_worker()
+            job = {"id": "j2", "token": "t", "generation": "g", "mode": "discussion", "stage": "write",
+                   "discussionConfigKey": "cfg", "targetProviders": ["claude"],
+                   "modelConfig": {"protocol": 1, "rows": [{"id": "primary-chair", "provider": "claude", "model": "claude-sonnet-5-5"}]},
+                   "leaseRemainingSec": 100}
+            calls = []
+
+            def run_preflight(wd, stage, manual=None):
+                calls.append(stage)
+                return {"code": 2, "parsed": {"providers": {"Claude": {"level": 0, "label": "✅ 可用", "lines": ["ok"]}},
+                                              "conclusion": "可以开始", "levels": {"overall": 0}},
+                        "environment_failure": "讨论组环境检查未通过"}
+            with patch.object(w, "_manual_lease_active", return_value=True), \
+                    patch.object(w, "check_shared_ready", return_value=None), \
+                    patch.object(w, "_manual_prepare_opencode", return_value=None), \
+                    patch.object(worker, "configured_seats", return_value={"seats": []}), \
+                    patch.object(w, "run_preflight", side_effect=run_preflight), \
+                    patch.object(w, "_submit_manual_preflight", return_value=True) as submit:
+                w.process_preflight_job(job)
+            self.assertEqual(calls, ["draft"])
+            self.assertIsNone(submit.call_args.args[1])
+            self.assertIn("手工额度检查失败", submit.call_args.kwargs["error"])
+
+    def test_result_submission_failure_does_not_update_local_snapshot(self):
+        w = self.make_worker()
+        w.preflight = {"providers": {"Claude": {"level": 0, "label": "旧缓存", "lines": ["old"]}}}
+        old = w.preflight
+        with patch.object(worker, "api", side_effect=worker.ApiError("租约失效", 409)):
+            ok = w._submit_manual_preflight({"id": "j", "token": "t", "generation": "g"}, {"Claude": {}})
+        self.assertFalse(ok)
+        self.assertEqual(w.preflight, old)
+        self.assertEqual(w.preflight_seq, 7)
+        # 只有站点返回 200 后才同步本地快照与序号。
+        fresh = {"providers": {"Claude": {"level": 0, "label": "✅ 可用", "lines": ["fresh"]}}}
+        with patch.object(worker, "api", return_value={"preflight": fresh, "preflightSeq": 9}):
+            ok = w._submit_manual_preflight({"id": "j", "token": "t", "generation": "g"}, {"Claude": {}})
+        self.assertTrue(ok)
+        self.assertEqual(w.preflight, fresh)
+        self.assertEqual(w.preflight_seq, 9)
+
+    def test_sleep_until_uses_short_slices_for_waiting_refresh(self):
+        w = self.make_worker()
+        sleeps = []
+        clock = {"t": 0.0}
+        def fake_time():
+            return clock["t"]
+        def fake_sleep(value):
+            sleeps.append(value)
+            clock["t"] += value
+        with patch.object(worker.time, "time", side_effect=fake_time), \
+                patch.object(worker.time, "sleep", side_effect=fake_sleep):
+            w.sleep_until(20)
+        self.assertTrue(sleeps)
+        self.assertTrue(all(value <= worker.PREFLIGHT_POLL_SEC for value in sleeps), sleeps)
+
+    def test_interpretation_quota_wait_sets_waiting_state_before_sleep(self):
+        with tempfile.TemporaryDirectory(prefix="interp-wait-") as tmp, patch.object(worker, "HOME", Path(tmp)):
+            w = self.make_worker()
+            observed = []
+            w.safe_mkdirs = lambda *a, **k: None
+            with patch.object(w, "run_interpretation_preflight"), \
+                    patch.object(worker, "ensure_workdir", return_value=Path(tmp)), \
+                    patch.object(w, "report"), \
+                    patch.object(worker, "fetch_interpretation_source", return_value={"ok": True, "body": "English text", "method": "test"}), \
+                    patch.object(worker, "detect_source_language", return_value="en"), \
+                    patch.object(w, "run_single_runner", side_effect=worker.QuotaExhaustedError("quota")), \
+                    patch.object(w, "sleep_until", side_effect=lambda until: observed.append(w.state)), \
+                    patch.object(worker, "api_retry"), \
+                    patch.object(worker, "INTERP_MAX_EXEC_QUOTA_RETRIES", 1):
+                w.run_interpretation_topic({"id": 1, "publicId": "p1", "title": "t",
+                    "interpretation": {"runner": {"runnerType": "claude", "modelId": "claude-sonnet-5-5"}}})
+            self.assertIn("waiting", observed)
+
+
+def stat_mode(path):
+    return os.stat(path).st_mode & 0o777
+
+
 class Stages(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="debate-"))

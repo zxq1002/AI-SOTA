@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { UserError } from './store.js';
 import { safeEqual } from '../lib/auth.js';
-import { resolveInterpretationRunners, computeConfigDigest, RUNNER_TYPES } from './discussion-models.js';
+import { resolveInterpretationRunners, computeConfigDigest, loadRegisteredRoutes, RUNNER_TYPES } from './discussion-models.js';
 
 const META_KEY = 'worker_preflight_refresh';
 const WORKER_ONLINE_MS = 5 * 60_000;
@@ -69,7 +69,7 @@ function normalizeProvider(name, entry, fallbackAt) {
 
 export function compactWorkerPreflight(preflight, { targetProviders = null, maxBytes = PREFLIGHT_BUDGET_BYTES } = {}) {
   if (!object(preflight) || !object(preflight.providers)) return preflight;
-  const targets = new Set((targetProviders || []).map((name) => RUNNER_PREFLIGHT_NAME[name] || name));
+  void targetProviders;
   const out = {
     at: safeText(preflight.at || '', 40),
     stage: safeText(preflight.stage || '', 40),
@@ -83,33 +83,30 @@ export function compactWorkerPreflight(preflight, { targetProviders = null, maxB
   }
   const measure = () => Buffer.byteLength(JSON.stringify(out), 'utf8');
   if (measure() <= maxBytes) return out;
-  // 先压缩非目标条目的明细，再压缩目标条目；目标条目保留 checkedAt/level/label/bindingKey。
-  for (const name of Object.keys(out.providers)) {
-    if (targets.has(name)) continue;
-    const p = out.providers[name];
-    p.lines = p.lines.slice(0, 1).map((line) => safeText(line, 80));
-    if (measure() <= maxBytes) return out;
-  }
-  for (const name of Object.keys(out.providers)) {
-    if (!targets.has(name)) delete out.providers[name];
-    if (measure() <= maxBytes) return out;
-  }
-  for (const name of Object.keys(out.providers)) {
-    const p = out.providers[name];
-    p.lines = p.lines.slice(0, 1).map((line) => safeText(line, 120));
-    p.bindingSummary = safeText(p.bindingSummary || '', 120);
-    if (measure() <= maxBytes) return out;
-  }
+  // 先压缩各方的额外明细，再保留每家的状态、绑定、检查时间与一条有效明细。
+  // 绝不在裁剪目标明细之前删除非目标条目，否则页面会把其他 Runner 误报为“未检查”。
+  const trimAll = (keep, width) => {
+    for (const name of Object.keys(out.providers)) {
+      const p = out.providers[name];
+      p.lines = p.lines.slice(0, keep).map((line) => safeText(line, width));
+    }
+  };
+  trimAll(2, 160);
+  if (measure() <= maxBytes) return out;
+  trimAll(1, 160);
+  if (measure() <= maxBytes) return out;
   out.conclusion = safeText(out.conclusion, 120);
-  for (const name of Object.keys(out.providers)) {
-    const p = out.providers[name];
-    p.lines = p.lines.slice(0, 1).map((line) => safeText(line, 60));
-    if (measure() <= maxBytes) return out;
-  }
-  // 极端情况仍优先保留目标条目与检查时间；最多再截断其他文本。
+  trimAll(1, 120);
+  if (measure() <= maxBytes) return out;
+  trimAll(1, 80);
+  if (measure() <= maxBytes) return out;
+  // 极端情况仍保留全部提供方的核心字段，只截断可读文本；targets 为空（心跳合并且无目标）时也不清空。
   out.providers = Object.fromEntries(Object.entries(out.providers).map(([name, p]) => [name, {
-    level: p.level, label: p.label, lines: p.lines.slice(0, 1), checkedAt: p.checkedAt,
-    ...(p.bindingKey ? { bindingKey: p.bindingKey } : {}), ...(p.scopeKind ? { scopeKind: p.scopeKind } : {}),
+    level: p.level, label: safeText(p.label, 24), lines: p.lines.slice(0, 1).map((line) => safeText(line, 60)),
+    checkedAt: p.checkedAt,
+    ...(p.bindingKey ? { bindingKey: p.bindingKey } : {}),
+    ...(p.bindingSummary ? { bindingSummary: safeText(p.bindingSummary, 80) } : {}),
+    ...(p.scopeKind ? { scopeKind: p.scopeKind } : {}),
   }]));
   return out;
 }
@@ -146,7 +143,12 @@ export function mergeWorkerPreflight(stored, incoming, { incomingSeq = 0, curren
   if (incoming.conclusion && (!result.conclusion || (nextAt !== null && (prevAt === null || nextAt >= prevAt)))) {
     result.conclusion = incoming.conclusion;
   }
-  result.code = Number.isFinite(Number(incoming.code)) ? Number(incoming.code) : result.code;
+  const incomingCode = incoming.code === null || incoming.code === undefined || incoming.code === ''
+    ? null : Number(incoming.code);
+  if (incomingCode !== null && Number.isInteger(incomingCode) && incomingCode >= 0 && incomingCode <= 127
+    && (prevAt === null || nextAt === null || nextAt >= prevAt)) {
+    result.code = incomingCode;
+  }
   return result;
 }
 
@@ -321,27 +323,54 @@ function cleanState(state, { now, gate, workerBootId }) {
   return changed;
 }
 
+// 讨论配置身份必须按当前权威登记融合路由：仅修改登记中的凭据引用或上游映射也要使旧请求失效。
 function currentDiscussion(config) {
   if (!config || typeof config !== 'object') return null;
-  return { config, key: computeConfigDigest(config) };
+  let effective = config;
+  try {
+    const authoritative = loadRegisteredRoutes();
+    if (Array.isArray(authoritative)) {
+      effective = {
+        ...config,
+        routes: authoritative.filter((route) => route && typeof route === 'object').map((route) => ({
+          id: route.id,
+          version: String(route.version || '1'),
+          endpoint: route.endpoint || null,
+          credentialRef: route.credentialRef || null,
+          originVendor: route.originVendor || null,
+          modelFamily: route.modelFamily || null,
+          originAssurance: route.originAssurance || null,
+          models: route.models && typeof route.models === 'object' ? route.models : {},
+        })),
+      };
+    }
+  } catch {
+    // 路由登记不可读时不能确认配置身份，按不可用处理（Fail-Closed）。
+    return null;
+  }
+  return { config: effective, key: computeConfigDigest(effective) };
 }
 
-function targetForRequest(state, pending) {
-  const worker = workerFromMeta(state.db);
+function targetForRequest({ discussionModels, worker }, pending) {
   if (pending.mode === 'runner') {
     if (!RUNNER_TYPES.includes(pending.runner)) return null;
-    const options = resolveInterpretationRunners({ discussionModels: state.discussionModels, worker });
+    let options;
+    try {
+      options = resolveInterpretationRunners({ discussionModels, worker });
+    } catch {
+      return null;
+    }
     const option = options.find((item) => item.runnerType === pending.runner);
     if (!option || option.enabled !== true || !option.binding) return null;
     if (pending.bindingKey && option.binding.bindingKey !== pending.bindingKey) return null;
     return { targetProviders: [pending.runner], binding: option.binding };
   }
-  const active = currentDiscussion(state.discussionModels.active());
+  const active = currentDiscussion(discussionModels.active());
   if (!active) return null;
   if (active.key !== pending.discussionConfigKey) return null;
   const providers = stageTargetProviders(active.config, pending.stage);
   if (!providers.length || JSON.stringify(providers) !== JSON.stringify(pending.targetProviders)) return null;
-  return { targetProviders: providers };
+  return { targetProviders: providers, discussionConfig: active.config, discussionConfigKey: active.key };
 }
 
 export function createWorkerPreflight({ db, topics, discussionModels, now = Date.now }) {
@@ -430,48 +459,50 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
   }
 
   function requestRefresh({ mode = 'discussion', runner, stage = 'council', bindingKey, requestedBy = '', worker } = {}) {
-    const current = now();
-    const gate = topics.getMaintenanceGate();
-    if (gate.mode !== 'normal') throw new UserError('系统维护或封闭验收中，暂不能触发额度刷新', 503);
-    if (!isWorkerOnline(worker, current)) throw new UserError('讨论执行器离线，无法触发额度刷新', 409);
-    if (Number(worker?.preflightProtocol || 0) < 1) throw new UserError('执行器版本过旧，请升级后重试', 409);
-    if (isWorkerBusy(worker, db, current)) throw new UserError('执行器正忙于运行模型，请空闲或等待恢复后再刷新', 409);
-
-    let target;
-    if (mode === 'runner') {
-      if (!RUNNER_TYPES.includes(runner)) throw new UserError('执行器类型无效', 400);
-      const options = resolveInterpretationRunners({ discussionModels, worker });
-      const option = options.find((item) => item.runnerType === runner);
-      if (!option || option.enabled !== true || !option.binding) {
-        throw new UserError(option?.reason || '所选执行器当前不可用', 409);
-      }
-      if (bindingKey && option.binding.bindingKey !== bindingKey) {
-        throw new UserError('执行器绑定已变化，请刷新页面后重试', 409);
-      }
-      target = {
-        mode, runner, stage: null,
-        bindingKey: option.binding.bindingKey || null,
-        bindingSummary: option.binding.bindingSummary || null,
-        discussionConfigKey: null,
-        targetProviders: [runner],
-      };
-    } else if (mode === 'discussion') {
-      if (!PREFLIGHT_STAGES[stage]) throw new UserError('讨论阶段无效，仅支持 council / write / final', 400);
-      const active = currentDiscussion(discussionModels.active());
-      if (!active) throw new UserError('当前讨论配置不可用，无法刷新额度', 409);
-      const providers = stageTargetProviders(active.config, stage);
-      if (!providers.length) throw new UserError('当前讨论阶段没有可检查的执行器', 409);
-      target = {
-        mode, runner: null, stage,
-        bindingKey: null, bindingSummary: null,
-        discussionConfigKey: active.key,
-        targetProviders: providers,
-      };
-    } else {
-      throw new UserError('mode 仅支持 runner 或 discussion', 400);
+    if (!['runner', 'discussion'].includes(mode)) throw new UserError('mode 仅支持 runner 或 discussion', 400);
+    if (mode === 'runner' && !RUNNER_TYPES.includes(runner)) throw new UserError('执行器类型无效', 400);
+    if (mode === 'discussion' && !PREFLIGHT_STAGES[stage]) {
+      throw new UserError('讨论阶段无效，仅支持 council / write / final', 400);
     }
-
     return db.tx(() => {
+      // 取得 SQLite 写锁后再读取维护门禁、当前时间与冻结配置，避免与部署脚本的维护切换竞态。
+      const current = now();
+      const gate = topics.getMaintenanceGate();
+      if (gate.mode !== 'normal') throw new UserError('系统维护或封闭验收中，暂不能触发额度刷新', 503);
+      if (!isWorkerOnline(worker, current)) throw new UserError('讨论执行器离线，无法触发额度刷新', 409);
+      if (Number(worker?.preflightProtocol || 0) < 1) throw new UserError('执行器版本过旧，请升级后重试', 409);
+      if (isWorkerBusy(worker, db, current)) throw new UserError('执行器正忙于运行模型，请空闲或等待恢复后再刷新', 409);
+
+      let target;
+      if (mode === 'runner') {
+        const options = resolveInterpretationRunners({ discussionModels, worker });
+        const option = options.find((item) => item.runnerType === runner);
+        if (!option || option.enabled !== true || !option.binding) {
+          throw new UserError(option?.reason || '所选执行器当前不可用', 409);
+        }
+        if (bindingKey && option.binding.bindingKey !== bindingKey) {
+          throw new UserError('执行器绑定已变化，请刷新页面后重试', 409);
+        }
+        target = {
+          mode, runner, stage: null,
+          bindingKey: option.binding.bindingKey || null,
+          bindingSummary: option.binding.bindingSummary || null,
+          discussionConfigKey: null,
+          targetProviders: [runner],
+        };
+      } else {
+        const active = currentDiscussion(discussionModels.active());
+        if (!active) throw new UserError('当前讨论配置不可用，无法刷新额度', 409);
+        const providers = stageTargetProviders(active.config, stage);
+        if (!providers.length) throw new UserError('当前讨论阶段没有可检查的执行器', 409);
+        target = {
+          mode, runner: null, stage,
+          bindingKey: null, bindingSummary: null,
+          discussionConfigKey: active.key,
+          targetProviders: providers,
+        };
+      }
+
       const state = loadState(db);
       cleanState(state, { now: current, gate });
       const identity = target.mode === 'runner'
@@ -489,11 +520,14 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
         return { request: requestSummary(state.pending), preflight: decoratePreflight(normalizeStoredPreflight(worker)) };
       }
       if (state.pending) {
+        // 待领讨论请求遇到同提供方的新配置时以 config_changed 收口，不能误记为普通 superseded。
+        const configChanged = state.pending.mode === 'discussion' && target.mode === 'discussion'
+          && state.pending.discussionConfigKey !== target.discussionConfigKey;
         pushHistory(state, {
           ...state.pending,
-          status: 'superseded',
+          status: configChanged ? 'failed' : 'superseded',
           finishedAt: iso(current),
-          error: '已被更新的刷新请求替代',
+          error: configChanged ? 'config_changed' : '已被更新的刷新请求替代',
         }, current);
         state.pending = null;
       }
@@ -514,9 +548,9 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
 
   function claim({ bootId, workerState, skipTopicPriority = false } = {}) {
     if (!['idle', 'waiting'].includes(workerState)) throw new UserError('workerState 仅支持 idle 或 waiting', 400);
-    const current = now();
-    const gate = topics.getMaintenanceGate();
     return db.tx(() => {
+      const current = now();
+      const gate = topics.getMaintenanceGate();
       const state = loadState(db);
       cleanState(state, { now: current, gate, workerBootId: bootId });
       if (gate.mode !== 'normal') {
@@ -537,12 +571,12 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
       }
       if (!state.pending) { writeState(db, state); return { job: null }; }
       const pending = state.pending;
-      const resolved = targetForRequest({ ...ctx(), discussionModels }, pending);
+      const resolved = targetForRequest({ discussionModels, worker: workerFromMeta(db) }, pending);
       if (!resolved) {
         pushHistory(state, {
           ...pending,
           status: 'failed',
-          error: '冻结目标已失效（执行器绑定或讨论配置已变化）',
+          error: pending.mode === 'discussion' ? 'config_changed' : '冻结目标已失效（执行器绑定已变化）',
           finishedAt: iso(current),
         }, current);
         state.pending = null;
@@ -566,7 +600,8 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
       state.pending = null;
       state.active = active;
       writeState(db, state);
-      const modelConfig = pending.mode === 'discussion' ? discussionModels.active() : null;
+      // 使用本轮核验通过的同一份冻结配置，不能在领取后再次读取可能已变化的生效配置。
+      const modelConfig = pending.mode === 'discussion' ? (resolved.discussionConfig || null) : null;
       return {
         job: {
           id: active.id,
@@ -590,9 +625,9 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
   }
 
   function checkLease({ id, token, generation } = {}) {
-    const current = now();
-    const gate = topics.getMaintenanceGate();
     return db.tx(() => {
+      const current = now();
+      const gate = topics.getMaintenanceGate();
       const state = loadState(db);
       if (gate.mode !== 'normal') {
         const changed = cleanState(state, { now: current, gate });
@@ -665,21 +700,22 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
     };
   }
 
-  function boundResult(providers, targetProviders) {
+  function boundResult(entries, targetProviders) {
     const copy = { providers: {} };
     for (const name of targetProviders) {
       const key = RUNNER_PREFLIGHT_NAME[name] || name;
-      const entry = providers[key];
+      const entry = entries[key];
       copy.providers[key] = {
         level: entry.level,
         label: entry.label,
         lines: entry.lines.slice(0, 4),
         checkedAt: entry.checkedAt,
         ...(entry.bindingKey ? { bindingKey: entry.bindingKey } : {}),
+        ...(entry.bindingSummary ? { bindingSummary: entry.bindingSummary } : {}),
         ...(entry.scopeKind ? { scopeKind: entry.scopeKind } : {}),
       };
     }
-    copy.at = providers[RUNNER_PREFLIGHT_NAME[targetProviders[0]] || targetProviders[0]]?.checkedAt || iso(now());
+    copy.at = entries[RUNNER_PREFLIGHT_NAME[targetProviders[0]] || targetProviders[0]]?.checkedAt || iso(now());
     copy.conclusion = Object.values(copy.providers).every((entry) => entry.level === 0)
       ? '可以开始'
       : Object.values(copy.providers).some((entry) => entry.level === 2) ? '不建议开始' : '有风险';
@@ -699,25 +735,30 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
 
   function finish(body = {}) {
     const { id, token, generation, status, providers, error, discussionConfigKey } = body;
-    const current = now();
-    const gate = topics.getMaintenanceGate();
-    if (gate.mode !== 'normal') throw new UserError('系统维护或封闭验收中，拒绝写入额度快照', 503);
     if (status !== 'completed' && status !== 'failed') throw new UserError('status 仅支持 completed 或 failed', 400);
-    return db.tx(() => {
+    const outcome = db.tx(() => {
+      // 取得写锁后读取门禁、代际与当前时间，和部署脚本的维护切换串行化。
+      const current = now();
+      const gate = topics.getMaintenanceGate();
+      if (gate.mode !== 'normal') throw new UserError('系统维护或封闭验收中，拒绝写入额度快照', 503);
       const state = loadState(db);
       const active = state.active;
       if (!active || active.id !== id) throw new UserError('刷新租约不存在或已失效', 409);
       if (!safeEqual(String(active.lease?.token || ''), String(token || ''))) throw new UserError('刷新租约令牌无效', 409);
       if (active.lease?.generation !== generation) throw new UserError('刷新租约代际无效', 409);
       if (Number(active.lease?.maintenanceGeneration) !== Number(gate.maintenanceGeneration)) {
-        throw new UserError('维护门禁已变更，拒绝写入额度快照', 409);
+        const { lease, ...rest } = active;
+        pushHistory(state, { ...rest, status: 'failed', error: '维护门禁已变更', finishedAt: iso(current) }, current);
+        state.active = null;
+        writeState(db, state);
+        return { reject: 'maintenance_generation' };
       }
       if ((parseDate(active.lease?.until) ?? 0) <= current) {
         const { lease, ...rest } = active;
         pushHistory(state, { ...rest, status: 'expired', error: '租约已过期', finishedAt: iso(current) }, current);
         state.active = null;
         writeState(db, state);
-        throw new UserError('刷新租约已过期', 409);
+        return { reject: 'expired' };
       }
       if (active.mode === 'discussion') {
         const discussion = currentDiscussion(discussionModels.active());
@@ -726,7 +767,7 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
           pushHistory(state, { ...rest, status: 'failed', error: 'config_changed', finishedAt: iso(current) }, current);
           state.active = null;
           writeState(db, state);
-          throw new UserError('讨论配置已变化，本次结果已丢弃', 409);
+          return { reject: 'config_changed' };
         }
       }
 
@@ -746,7 +787,7 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
           if (normalized.error) throw new UserError(normalized.error, 400);
           entries[key] = normalized.entry;
         }
-        result = boundResult(providers, active.targetProviders);
+        result = boundResult(entries, active.targetProviders);
       }
 
       const { lease, ...rest } = active;
@@ -781,6 +822,11 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
       writeState(db, state);
       return { ok: true, preflightSeq: state.preflightSeq };
     });
+    // 终态已提交后再由路由返回错误；事务内抛错会回滚刚写入的 failed/expired 记录。
+    if (outcome?.reject === 'config_changed') throw new UserError('讨论配置已变化，本次结果已丢弃', 409);
+    if (outcome?.reject === 'expired') throw new UserError('刷新租约已过期', 409);
+    if (outcome?.reject === 'maintenance_generation') throw new UserError('维护门禁已变更，拒绝写入额度快照', 409);
+    return outcome;
   }
 
   function mergeHeartbeatStatus(status, { incomingSeq = 0 } = {}) {
