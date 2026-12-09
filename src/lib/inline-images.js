@@ -5,12 +5,11 @@
 // - 解码文件头魔数必须与声明 MIME 一致，拒绝 MIME 伪造；
 // - 单张按解码后字节数、文档按完整 Markdown（含 front matter）UTF-8 字节数、
 //   按实际出现次数累计的展开图片 URI 总体积三重约束；
-// - 只识别 Markdown 解析器产出的图片 token 与 HTML 解析器确认的 <img>，代码围栏/
-//   行内代码/缩进代码保持原样；
+// - 只识别 Markdown 解析器产出的图片 token 与原文中真实书写的 <img>（含跨行标签），
+//   代码围栏/行内代码/缩进代码保持原样；
 // - 检查实例允许 data: 候选进入 token，便于把非法或超限图片也识别出来。
 import MarkdownIt from 'markdown-it';
 import footnote from 'markdown-it-footnote';
-import sanitizeHtml from 'sanitize-html';
 import { parseFrontMatterSafe } from './front-matter.js';
 
 export const ALLOWED_IMAGE_MIMES = Object.freeze(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -118,26 +117,33 @@ function imageFromSrc(src, cache) {
   };
 }
 
-// 用 sanitize-html 的真实 HTML 解析器提取 <img> 的最终 src：能正确处理引号内的 >、
-// data-src 之类的相似属性名、HTML 实体与大小写，避免与渲染层消毒器使用不同属性。
-const HTML_SRC_COLLECT = {
-  allowedTags: ['img'],
-  allowedAttributes: { img: ['src'] },
-  allowedSchemes: ['http', 'https', 'data'],
-  parser: { decodeEntities: true },
-};
-function htmlImageSrcs(html) {
+// 直接扫描原文中的 <img ...>，而不是只依赖 html_block/html_inline token：
+// markdown-it 不会把跨行书写的 <img\n ...\n> 识别为 HTML token，但渲染时仍可能作为
+// 原始 HTML 出现在输出中。扫描时跳过围栏/缩进/行内代码，并正确处理引号内的 >、
+// data-src 之类相似属性名、HTML 实体与大小写。
+function rawHtmlImageSrcs(body) {
+  const code = codeRanges(body);
   const out = [];
-  sanitizeHtml(String(html || ''), {
-    ...HTML_SRC_COLLECT,
-    transformTags: {
-      img: (tagName, attribs) => {
-        const src = normalizeImageSrc(attribs.src);
-        if (/^data:/i.test(src)) out.push(src);
-        return { tagName, attribs: {} };
-      },
-    },
-  });
+  let ci = 0;
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] !== '<') continue;
+    while (ci < code.length && code[ci][1] <= i) ci++;
+    if (code[ci] && i >= code[ci][0]) { i = code[ci][1] - 1; continue; }
+    if (body.slice(i, i + 4).toLowerCase() !== '<img') continue;
+    if (/[A-Za-z0-9_-]/.test(body[i + 4] || '')) continue;
+    // 反斜杠转义的 \<img 只是字面文本，不构成真实图片。
+    let backslashes = 0;
+    for (let k = i - 1; k >= 0 && body[k] === '\\'; k--) backslashes++;
+    if (backslashes % 2 === 1) continue;
+    const tag = findHtmlImgTag(body, i);
+    if (!tag) continue;
+    const src = htmlAttr(tag.tag, 'src');
+    if (src !== null) {
+      const normalized = normalizeImageSrc(src);
+      if (/^data:/i.test(normalized)) out.push(normalized);
+    }
+    i = tag.end - 1;
+  }
   return out;
 }
 
@@ -162,10 +168,6 @@ function walkTokenImages(tokens, add, md, depth = 0) {
     if (token.type === 'image') {
       const src = token.attrGet('src');
       if (/^data:/i.test(normalizeImageSrc(src)) && add(src, { kind: 'markdown' })) return true;
-    } else if (token.type === 'html_block' || token.type === 'html_inline') {
-      for (const src of htmlImageSrcs(token.content)) {
-        if (add(src, { kind: 'html' })) return true;
-      }
     } else if (token.type === 'fence' && paired.has(i) && depth < 8) {
       // en/zh 围栏内按普通 Markdown 渲染，图片同样真实可见，需要展开检查。
       for (const inner of [token.content, tokens[i + 1].content]) {
@@ -208,6 +210,10 @@ export function inspectMarkdownInlineImages(markdown, { md = null, firstOnly = f
     srcs.push(src);
     return firstOnly;
   }, parser);
+  // 原始 HTML 单独按原文扫描，覆盖 markdown-it 未识别为 token 的跨行 <img>。
+  if (!(firstOnly && srcs.length)) {
+    for (const src of rawHtmlImageSrcs(body)) srcs.push(src);
+  }
   if (firstOnly && srcs.length) {
     return {
       hasImages: true, hasInlineImages: true, total: 1, images: [], references: [],

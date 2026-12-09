@@ -172,7 +172,9 @@ test('stripInlineImages：多行 HTML、尖括号目标、非 image data 与缩�
   ].join('\n');
   const { content, stripped } = stripInlineImages(doc);
   assert.ok(stripped >= 3);
-  assert.ok(!content.includes(png));
+  // 缩进代码块本身保留，因此只核对代码之外的正文不再含图片载荷。
+  const withoutIndentedCode = content.split('\n').filter((line) => !line.startsWith('    ')).join('\n');
+  assert.ok(!withoutIndentedCode.includes(png));
   assert.ok(content.includes('multi'), 'HTML 图片替代文字保留');
   assert.ok(content.includes(`    ![code](${png})`), '缩进代码示例保留');
 });
