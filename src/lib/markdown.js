@@ -104,18 +104,28 @@ function imageStateFor(opts = {}) {
   };
 }
 
-// 校验一张 data 图片是否可在当前预算内渲染；同一 URI 复用解析结果，但仍按出现次数计费。
+// 校验一张 data 图片是否可在当前预算内渲染；同一原始 URI 复用规范化与解析结果，
+// 但仍按出现次数计费。预算耗尽后不再对后续完整 URI 做规范化/解码。
 function budgetVerdict(uri, state) {
-  if (!state || !state.allowDataImages) return { ok: false };
-  const src = normalizeImageSrc(uri);
-  let parsed = state.uriCache.get(src);
-  if (!parsed) {
-    parsed = parseDataImageUri(src);
-    state.uriCache.set(src, parsed);
+  const raw = String(uri ?? '');
+  const looksData = /^[\s\u0000-\u001f]*data:/i.test(raw);
+  if (!state || !state.allowDataImages) return looksData ? { ok: false, data: true } : { ok: true, data: false, src: normalizeImageSrc(raw) };
+  let cached = state.uriCache.get(raw);
+  if (!cached) {
+    // 预算已耗尽时只做廉价的 data: 前缀判断，避免为大量重复引用继续扫描完整 URI。
+    if (state.usedBytes >= state.maxDocBytes) {
+      if (looksData) return { ok: false, data: true };
+      return { ok: true, data: false, src: normalizeImageSrc(raw) };
+    }
+    const src = normalizeImageSrc(raw);
+    cached = { src, parsed: parseDataImageUri(src) };
+    state.uriCache.set(raw, cached);
   }
-  if (!parsed.ok || parsed.bytes > state.maxImageBytes) return { ok: false };
-  if (state.usedBytes + parsed.uriBytes > state.maxDocBytes) return { ok: false };
-  return { ok: true, uriBytes: parsed.uriBytes };
+  const { src, parsed } = cached;
+  if (!/^data:/i.test(src)) return { ok: true, data: false, src };
+  if (!parsed.ok || parsed.bytes > state.maxImageBytes) return { ok: false, data: true };
+  if (state.usedBytes + parsed.uriBytes > state.maxDocBytes) return { ok: false, data: true };
+  return { ok: true, data: true, src, uriBytes: parsed.uriBytes };
 }
 
 function createMd({ anchors = true } = {}) {
@@ -198,10 +208,16 @@ function createMd({ anchors = true } = {}) {
   // 外链新窗口打开
   const defaultLinkOpen = md.renderer.rules.link_open || ((t, i, o, e, self) => self.renderToken(t, i, o));
   md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
-    const href = tokens[idx].attrGet('href') || '';
-    if (/^https?:\/\//i.test(href)) {
-      tokens[idx].attrSet('target', '_blank');
-      tokens[idx].attrSet('rel', 'noopener noreferrer');
+    const token = tokens[idx];
+    const href = token.attrGet('href') || '';
+    // 普通链接永不放行 data: 目标：在拼接 HTML 前删除 href，保留链接文字，
+    // 避免同一引用定义被大量链接复用时在消毒前复制完整 base64。
+    if (/^[\s\u0000-\u001f]*data:/i.test(href)) {
+      const at = token.attrIndex('href');
+      if (at >= 0) token.attrs.splice(at, 1);
+    } else if (/^https?:\/\//i.test(href)) {
+      token.attrSet('target', '_blank');
+      token.attrSet('rel', 'noopener noreferrer');
     }
     return defaultLinkOpen(tokens, idx, options, env, self);
   };
@@ -220,15 +236,15 @@ function createMd({ anchors = true } = {}) {
   md.renderer.rules.image = (tokens, idx, options, env, self) => {
     if (env.removeImages) return '';
     const token = tokens[idx];
-    const src = normalizeImageSrc(token.attrGet('src'));
-    if (/^data:/i.test(src)) {
-      const state = env.imageState;
-      const verdict = budgetVerdict(src, state);
+    const raw = token.attrGet('src');
+    const state = env.imageState;
+    const verdict = budgetVerdict(raw, state);
+    if (verdict.data) {
       if (!verdict.ok) {
         if (state) state.strippedImages++;
         return '';
       }
-      token.attrSet('src', src);
+      token.attrSet('src', verdict.src);
       state.usedBytes += verdict.uriBytes;
       token.attrSet('data-inline-nonce', state.nonce);
     }
@@ -405,16 +421,17 @@ export function renderMarkdown(source, opts = {}) {
             return { tagName, attribs: out };
           }
         }
-        const src = normalizeImageSrc(out.src);
-        if (/^data:/i.test(src)) {
-          const verdict = budgetVerdict(src, state);
+        const verdict = budgetVerdict(out.src, state);
+        if (verdict.data) {
           if (!verdict.ok) {
             state.strippedImages++;
             // 不带 src 输出，避免把超限/非法 data URI 拼进中间字符串。
             return { tagName, attribs: { 'data-inline-drop': '1' } };
           }
           state.usedBytes += verdict.uriBytes;
-          out.src = src;
+          out.src = verdict.src;
+        } else if (verdict.src !== undefined && out.src !== undefined) {
+          out.src = verdict.src;
         }
         out.loading = 'lazy';
         return { tagName, attribs: out };

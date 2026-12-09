@@ -21,7 +21,7 @@ process.umask(0o077);
 
 const [cmd, arg] = process.argv.slice(2);
 const db = openDb(config.dbPath);
-const store = createStore(db);
+const store = createStore(db, { maxUploadMB: config.maxUploadMB });
 
 try {
   if (cmd === 'backup') {

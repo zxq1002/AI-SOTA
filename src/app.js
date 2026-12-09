@@ -1051,7 +1051,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
           fields[part.fieldname] = part.value;
         }
       }
-      if (!safeEqual(String(fields._csrf || ''), req.admin.csrf)) throw new UserError('表单已过期，请刷新页面后重试', 403);
+      const csrfToken = fields._csrf || req.headers['x-csrf-token'];
+      if (!safeEqual(String(csrfToken || ''), req.admin.csrf)) throw new UserError('表单已过期，请刷新页面后重试', 403);
       if (fields.paste && String(fields.paste).trim()) {
         const text = normalizeUploadText(fields.paste);
         assertUploadText(text, '粘贴内容');
@@ -1110,7 +1111,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     admin.post('/admin/drafts/:id/content', async (req, reply) => {
       let raw;
       if (req.isMultipart()) {
-        let token = '';
+        let token = String(req.headers['x-csrf-token'] || '');
         for await (const part of req.parts()) {
           if (part.type === 'file') { await part.toBuffer(); continue; }
           if (part.valueTruncated) throw new UserError(`字段 ${part.fieldname} 超过允许的传输上限`, 413);

@@ -338,6 +338,16 @@ test('内联 data 图片：默认剥离，显式允许时保留并延迟加载�
   assert.equal(on.strippedImages, 0);
 });
 
+test('内联 data 图片：普通链接复用 data 引用定义时不复制完整载荷', () => {
+  const links = Array.from({ length: 40 }, (_, i) => `[链接${i}][r]`).join(' ');
+  const md = `${links}\n\n[r]: ${PNG_URI}\n`;
+  const r = renderMarkdown(md, { allowDataImages: true });
+  assert.ok(!/href="data:image/i.test(r.html));
+  assert.ok(!r.html.includes(PNG_BYTES.toString('base64')));
+  assert.ok(r.html.includes('链接0') && r.html.includes('链接39'));
+  assert.ok(r.html.length < Buffer.byteLength(md) * 3, '中间 HTML 不按引用次数放大');
+});
+
 test('内联 data 图片：SVG、伪造魔数、超单张与超文档预算均在构造 HTML 前剥离', () => {
   const svg = renderMarkdown(`![s](${SVG_URI})`, { allowDataImages: true });
   assert.ok(!/<img[^>]+svg/i.test(svg.html));

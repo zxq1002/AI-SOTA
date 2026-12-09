@@ -1320,6 +1320,32 @@ test('执行器回传与议题终稿送审拒绝内联图片且不落库', async
   assert.ok(!/<img[^>]+data:image/i.test(detail.body));
 });
 
+test('翻译解读回传：含图 400 禁图，格式错误仍返回 422 供执行器返工', async () => {
+  const { app, db } = await makeApp();
+  const { topic } = app.topics.createInterpretation({
+    title: '解读议题', body: '', email: 'interp@example.com', publicBaseUrl: 'https://reports.test',
+    sourceUrl: 'https://example.com/article', sourceUrlNorm: 'https://example.com/article',
+    sourceItemKey: 'item-1', sourceSnapshot: { sourceUrl: 'https://example.com/article' },
+  });
+  db.run("UPDATE topics SET status = 'pending' WHERE id = :id", { id: topic.id });
+  app.topics.approve(topic.id, 'test', { runner: 'claude' });
+  const claim = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker, payload: { interpretationProtocol: 1 } })).json();
+  assert.equal(claim.topic.id, topic.id);
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  const rejected = await app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker,
+    payload: { markdown: `# 解读\n\n![图](${png})`, title: '解读', summary: '', sourceLang: 'en',
+      generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken } });
+  assert.equal(rejected.statusCode, 400);
+  assert.equal(rejected.json().code, 'INLINE_IMAGE_NOT_ALLOWED');
+  const format = await app.inject({ method: 'POST', url: `/internal/worker/topics/${topic.id}/complete`, headers: worker,
+    payload: { markdown: '# 解读\n\n缺少成对围栏的正文。', title: '解读', summary: '', sourceLang: 'en',
+      generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken } });
+  assert.equal(format.statusCode, 422);
+  assert.equal(format.json().code, 'INTERPRETATION_FORMAT_INVALID');
+  assert.equal(db.get('SELECT status FROM topics WHERE id = :id', { id: topic.id }).status, 'discussing');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0);
+});
+
 test('动态长消息折叠展示并保留换行，短消息原样', async () => {
   const { app, sent } = await makeApp();
   const { pid, grant } = await submitVerified(app, sent);

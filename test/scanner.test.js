@@ -95,6 +95,22 @@ test('非图片 data 文本仍正常扫描；跨载荷自定义正则不能生�
   assert.ok(!phoneHit.before.includes('iVBOR'), '审核上下文不带 base64 载荷');
 });
 
+test('只有真实图片载荷进入保护区：代码示例与载荷后紧邻的敏感信息仍被扫描', () => {
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  const awsKey = 'AKIA' + 'IOSFODNN7EXAMPLE';
+  // 代码示例中的 data URI 不是真实图片，其后的 AWS Key 必须被检出。
+  const code = `\`\`\`\nconst sample = "${png}";\n${awsKey}\n\`\`\``;
+  assert.ok(scan(code, builtin).hits.some((h) => h.ruleKey === 'cloud_access_key'));
+  // 真实图片载荷之后换行的敏感文本不能被吞进保护区。
+  const doc = `![图](${png})\n${awsKey}`;
+  const hit = scan(doc, builtin).hits.find((h) => h.ruleKey === 'cloud_access_key');
+  assert.ok(hit);
+  assert.equal(hit.line, 2);
+  // 载荷与敏感词紧邻（仅空格分隔）时也只保护载荷本身。
+  const adjacent = `![图](${png} ${awsKey})`;
+  assert.ok(scan(adjacent, builtin).hits.some((h) => h.ruleKey === 'cloud_access_key'));
+});
+
 test('正则校验', () => {
   assert.match(validatePattern('regex', '('), /正则语法错误/);
   assert.match(validatePattern('regex', 'a*'), /空字符串/);

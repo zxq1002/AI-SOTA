@@ -33,6 +33,14 @@ test('执行器纯逻辑（Python unittest）', { skip: !hasPython && '未安装
   assert.equal(r.status, 0, r.stderr);
 });
 
+// 翻译解读回传：400 禁图必须直接失败，422 格式错误才允许返工并消耗模型调用次数。
+test('执行器翻译解读回传：400 禁图直接失败，422 格式错误可返工', { skip: !hasPython && '未安装 python3' }, () => {
+  const r = spawnSync(pythonBin, ['-m', 'unittest', 'discuss.test_interpretation.InterpretationCompletionErrorTest'], {
+    cwd: ROOT, encoding: 'utf8', env: { ...process.env, WORKER_STATE_DIR: join(tmp, 'interp-completion-state') },
+  });
+  assert.equal(r.status, 0, r.stderr || r.stdout);
+});
+
 // 执行器按站点附加规约核对终稿时移植了站点 isHistoryTitle 的内置词表部分：两边判定必须一致，否则核对通过的过程记录仍会向读者显示
 test('执行器的更新历史标题识别与站点内置规则一致', { skip: !hasPython && '未安装 python3' }, async () => {
   const { isHistoryTitle } = await import('../src/lib/doc-history.js');

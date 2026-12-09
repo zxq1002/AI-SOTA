@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ALLOWED_IMAGE_MIMES, INLINE_IMAGE_DEFAULTS, parseDataImageUri,
-  inspectMarkdownInlineImages, validateInlineImagePolicy, stripInlineImages,
+  inspectMarkdownInlineImages, validateInlineImagePolicy, stripInlineImages, inlineImageProtectedRanges,
 } from '../src/lib/inline-images.js';
 
 const PREFIX = {
@@ -199,6 +199,61 @@ test('stripInlineImages：引用式图片保留替代文字，普通链接与代
   assert.ok(content.includes('[link]: https://example.com'));
   assert.ok(!content.split('```')[0].includes(';base64,'));
   assert.ok(content.includes(`![code][r]`), '代码块中的用法保留');
+});
+
+test('inspect：HTML 注释、无引号属性中的引号、反引号与反斜杠不能造成漏检或误检', () => {
+  const png = dataUri('image/png');
+  // 注释中的图片示例不是真实图片，不能误拒 CLI/MCP/Worker。
+  assert.equal(inspectMarkdownInlineImages(`<!-- <img src="${png}"> -->`).hasImages, false);
+  // HTML 解析器会忽略无分号数字字符引用后的分隔，但会解码 &#100 为 d。
+  const entityNoSemicolon = `<img src="&#100ata:image/png;base64,${Buffer.from(PREFIX['image/png']).toString('base64')}">`;
+  assert.equal(inspectMarkdownInlineImages(entityNoSemicolon).hasImages, true);
+  // 含单引号的合法引号属性仍能被识别；Markdown 解析器不会把无引号属性中的单引号
+  // 当成引号起点，因此该写法与渲染层一致地按普通文本处理。
+  assert.equal(inspectMarkdownInlineImages(`<img alt="a'b" src="${png}">`).hasImages, true);
+  assert.equal(inspectMarkdownInlineImages(`<img alt=a'b src="${png}">`).hasImages, false);
+  // HTML 块中的反引号不影响真实标签识别。
+  const backtick = `<div>\`<img src="${png}">\`</div>`;
+  assert.equal(inspectMarkdownInlineImages(backtick).hasImages, true);
+  // CommonMark 在 HTML 块内不处理反斜杠转义。
+  const backslash = `<div>\n\\<img src="${png}">\n</div>`;
+  assert.equal(inspectMarkdownInlineImages(backslash).hasImages, true);
+});
+
+test('stripInlineImages：引用块内的引用定义与引用式图片可被完整剥离', () => {
+  const png = dataUri('image/png');
+  const doc = [
+    '> 引用块正文',
+    '>',
+    `> ![图][r] 与 [普通链接][link]`,
+    '>',
+    `> [r]: ${png}`,
+    '> [link]: https://example.com',
+  ].join('\n');
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 2, '引用定义与图片用法各计一次');
+  assert.ok(content.includes('图'));
+  assert.ok(!content.includes(';base64,'));
+  assert.ok(content.includes('[普通链接][link]'));
+});
+
+test('inlineImageProtectedRanges：只保护共享语法识别出的真实图片载荷', () => {
+  const png = dataUri('image/png');
+  const awsKey = 'AKIA' + 'IOSFODNN7EXAMPLE';
+  // 普通正文/代码示例中的 data URI 不是真实图片，敏感信息必须照常扫描。
+  const code = '```\nconst x = "' + png + '";\n' + awsKey + '\n```';
+  assert.deepEqual(inlineImageProtectedRanges(code), []);
+  // 真实图片后的下一行敏感文本不能被吞进保护区。
+  const doc = `![图](${png})\n${awsKey}`;
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 1);
+  assert.ok(!doc.slice(ranges[0][0], ranges[0][1]).includes('AKIA'));
+  // 合法折行 HTML 图片完整保护。
+  const wrapped = png.replace(',', ',\n');
+  const html = `<img src="${wrapped}">`;
+  const htmlRanges = inlineImageProtectedRanges(html);
+  assert.equal(htmlRanges.length, 1);
+  assert.equal(html.slice(htmlRanges[0][0], htmlRanges[0][1]).replace(/\s+/g, ''), png.split(',')[1]);
 });
 
 test('默认设置常量与单张/总上限默认值', () => {
