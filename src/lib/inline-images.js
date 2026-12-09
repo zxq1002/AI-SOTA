@@ -53,7 +53,7 @@ export function normalizeImageSrc(value) {
 
 // 廉价前缀判断：避免对每个图片 token 的完整 data URI 重复执行正则与内存分配。
 function isDataImageSrc(value) {
-  return /^[ \t\r\n\u0000-\u001f\u007f]*data:/i.test(String(value ?? ''));
+  return /^\s*data:/i.test(String(value ?? ''));
 }
 
 function magicMatches(mime, head) {
@@ -243,6 +243,8 @@ function collectRawHtmlImageTags(body, skipRanges, coveredRanges) {
       const tag = body.slice(lt, end);
       // 反斜杠转义的标签在 Markdown 中渲染为文本，不应计为图片。
       if (isEscaped(body, lt)) { i = lt + 1; continue; }
+      // CommonMark 在空行处拆段，含空行的片段不会渲染为真实 <img>。
+      if (/\n[ \t]*\n/.test(tag)) { i = lt + 1; continue; }
       if (tag.includes('\n') && HTML_OPEN_TAG_RE.test(tag)) {
         const attrs = parseTagAttrs(tag);
         out.push({ start: lt, end, src: attrs.src ?? '', alt: attrs.alt || '' });
@@ -773,17 +775,24 @@ function collectHtmlStripEdits(tokens, body, starts, edits, state, range = null,
         }
       }
     } else if (t.type === 'fence' && paired.has(i) && depth < 8) {
-      for (const inner of [t.content, tokens[i + 1].content]) {
-        const innerTokens = parser.parse(String(inner || ''), {});
-        const contentStart = body.indexOf(String(inner || ''), starts[t.map[0]] ?? 0);
+      const fenceEnd = starts[tokens[i + 1].map[1]] ?? body.length;
+      for (const innerToken of [tokens[i], tokens[i + 1]]) {
+        const inner = String(innerToken.content || '');
+        const searchFrom = starts[innerToken.map[0]] ?? 0;
+        const contentStart = body.indexOf(inner, searchFrom);
+        if (contentStart < 0) continue;
+        const innerTokens = parser.parse(inner, {});
+        const innerStarts = lineStarts(inner);
+        const innerState = { cursor: 0, stripped: 0 };
         const before = edits.length;
-        const innerStarts = lineStarts(String(inner || ''));
-        collectHtmlStripEdits(innerTokens, String(inner || ''), innerStarts, edits, state, null, depth + 1);
+        collectHtmlStripEdits(innerTokens, inner, innerStarts, edits, innerState, null, depth + 1);
         for (let j = before; j < edits.length; j++) {
-          edits[j][0] += contentStart >= 0 ? contentStart : 0;
-          edits[j][1] += contentStart >= 0 ? contentStart : 0;
+          edits[j][0] += contentStart;
+          edits[j][1] += contentStart;
         }
+        state.stripped += innerState.stripped;
       }
+      state.cursor = Math.max(state.cursor, fenceEnd);
       if ((t.info || '').trim().split(/\s+/)[0].toLowerCase() === 'en') i++;
     } else if (t.type !== 'image' && t.children && t.children.length) {
       const childRange = t.map ? [starts[t.map[0]] ?? 0, starts[t.map[1]] ?? body.length] : range;
@@ -982,10 +991,14 @@ function htmlPayloadRanges(text, base) {
       const decoded = decodeHtmlEntities(raw);
       const parsed = parseDataImageUri(normalizeImageSrc(decoded));
       if (parsed.ok) {
-        const sep = /;base64,/i.exec(raw);
+        // 兼容把分隔符中的逗号写成字符实体（如 &#44;）的合法图片：按解码后的分隔符定位原始起始偏移。
+        const sep = /;base64\s*(?:,|&#0*44;?|&#x0*2c;?|&comma;?)/i.exec(raw);
         if (sep) {
           const start = sep.index + sep[0].length;
           ranges.push([base + i + attr[0] + start, base + i + attr[0] + raw.length]);
+        } else {
+          // 兜底：保护整个属性值，避免载荷进入扫描。
+          ranges.push([base + i + attr[0], base + i + attr[1]]);
         }
       }
     }
@@ -1013,17 +1026,23 @@ function collectHtmlTokenRanges(tokens, body, starts, out, state, range = null, 
         }
       }
     } else if (t.type === 'fence' && paired.has(i) && depth < 8) {
-      for (const inner of [t.content, tokens[i + 1].content]) {
-        const innerTokens = parser.parse(String(inner || ''), {});
-        const contentStart = body.indexOf(String(inner || ''), starts[t.map[0]] ?? 0);
+      const fenceEnd = starts[tokens[i + 1].map[1]] ?? body.length;
+      for (const innerToken of [tokens[i], tokens[i + 1]]) {
+        const inner = String(innerToken.content || '');
+        const searchFrom = starts[innerToken.map[0]] ?? 0;
+        const contentStart = body.indexOf(inner, searchFrom);
+        if (contentStart < 0) continue;
+        const innerTokens = parser.parse(inner, {});
+        const innerStarts = lineStarts(inner);
+        const innerState = { cursor: 0 };
         const before = out.length;
-        const innerStarts = lineStarts(String(inner || ''));
-        collectHtmlTokenRanges(innerTokens, String(inner || ''), innerStarts, out, state, null, depth + 1);
+        collectHtmlTokenRanges(innerTokens, inner, innerStarts, out, innerState, null, depth + 1);
         for (let j = before; j < out.length; j++) {
-          out[j][0] += contentStart >= 0 ? contentStart : 0;
-          out[j][1] += contentStart >= 0 ? contentStart : 0;
+          out[j][0] += contentStart;
+          out[j][1] += contentStart;
         }
       }
+      state.cursor = Math.max(state.cursor, fenceEnd);
       if ((t.info || '').trim().split(/\s+/)[0].toLowerCase() === 'en') i++;
     } else if (t.type !== 'image' && t.children && t.children.length) {
       const childRange = t.map ? [starts[t.map[0]] ?? 0, starts[t.map[1]] ?? body.length] : range;
