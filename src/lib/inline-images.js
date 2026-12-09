@@ -51,6 +51,11 @@ export function normalizeImageSrc(value) {
   return String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
 }
 
+// 廉价前缀判断：避免对每个图片 token 的完整 data URI 重复执行正则与内存分配。
+function isDataImageSrc(value) {
+  return /^[ \t\r\n\u0000-\u001f\u007f]*data:/i.test(String(value ?? ''));
+}
+
 function magicMatches(mime, head) {
   if (mime === 'image/png') {
     return head.length >= 8 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47
@@ -236,6 +241,8 @@ function collectRawHtmlImageTags(body, skipRanges, coveredRanges) {
     }
     if (name === 'img') {
       const tag = body.slice(lt, end);
+      // 反斜杠转义的标签在 Markdown 中渲染为文本，不应计为图片。
+      if (isEscaped(body, lt)) { i = lt + 1; continue; }
       if (tag.includes('\n') && HTML_OPEN_TAG_RE.test(tag)) {
         const attrs = parseTagAttrs(tag);
         out.push({ start: lt, end, src: attrs.src ?? '', alt: attrs.alt || '' });
@@ -314,10 +321,10 @@ function walkTokenImages(tokens, add, md, depth = 0) {
     const token = tokens[i];
     if (token.type === 'image') {
       const src = token.attrGet('src');
-      if (/^data:/i.test(normalizeImageSrc(src)) && add(src, { kind: 'markdown' })) return true;
+      if (isDataImageSrc(src) && add(src, { kind: 'markdown' })) return true;
     } else if (token.type === 'html_block' || token.type === 'html_inline') {
       for (const src of htmlImageSrcs(token.content)) {
-        if (/^data:/i.test(normalizeImageSrc(src)) && add(src, { kind: 'html' })) return true;
+        if (isDataImageSrc(src) && add(src, { kind: 'html' })) return true;
       }
     } else if (token.type === 'fence' && paired.has(i) && depth < 8) {
       // en/zh 围栏内按普通 Markdown 渲染，图片同样真实可见，需要展开检查。
@@ -342,7 +349,7 @@ function fmtBytes(n) {
   return `${Math.max(0, Math.round(n / 1024))} KB`;
 }
 
-function collectImageSources(markdown, { md = null, firstOnly = false } = {}) {
+function collectImageSources(markdown, { md = null, firstOnly = false, maxExpandedBytes = Infinity } = {}) {
   const source = String(markdown || '');
   // 与 renderMarkdown 共用 front matter 提取与解析失败回退；docBytes 仍按完整原文计算。
   const { content: body } = parseFrontMatterSafe(source);
@@ -351,28 +358,39 @@ function collectImageSources(markdown, { md = null, firstOnly = false } = {}) {
   const tokens = parser.parse(body, env);
   const starts = lineStarts(body);
   const srcs = [];
+  const cache = new Map();
   let stopped = false;
-  walkTokenImages(tokens, (src) => {
+  let expandedImageBytes = 0;
+  const addSrc = (src) => {
+    if (stopped) return true;
+    let parsed = cache.get(src);
+    if (!parsed) {
+      parsed = parseDataImageUri(normalizeImageSrc(src));
+      cache.set(src, parsed);
+    }
+    const uriBytes = parsed.ok ? (parsed.uriBytes || 0) : Buffer.byteLength(String(src), 'utf8');
     srcs.push(src);
+    expandedImageBytes += uriBytes;
     if (firstOnly) { stopped = true; return true; }
+    if (Number.isFinite(maxExpandedBytes) && expandedImageBytes > maxExpandedBytes) { stopped = true; return true; }
     return false;
-  }, parser);
+  };
+  walkTokenImages(tokens, addSrc, parser);
   // 多行 <img> 可能未被解析器产成 html token：在代码区间之外、且未被 html token 覆盖处兜底补扫。
-  if (!(firstOnly && stopped)) {
+  if (!stopped) {
     const covered = [];
     collectHtmlTokenRanges(tokens, body, starts, covered, { cursor: 0 });
     const codeRanges = blockSkipRanges(tokens, body, starts, { includeHtml: false });
     for (const img of collectRawHtmlImageTags(body, codeRanges, covered)) {
-      if (!/^data:/i.test(normalizeImageSrc(img.src))) continue;
-      srcs.push(img.src);
-      if (firstOnly) { stopped = true; break; }
+      if (!isDataImageSrc(img.src)) continue;
+      if (addSrc(img.src)) break;
     }
   }
   // 用解析器实际登记的引用定义，代码围栏或行内代码里的相似文本不会被误当作定义。
   const defs = Object.entries(env.references || {})
     .map(([label, ref]) => ({ label, uri: ref && ref.href }))
-    .filter((def) => def.uri && /^data:/i.test(def.uri));
-  return { source, body, tokens, env, srcs, defs, stopped };
+    .filter((def) => def.uri && isDataImageSrc(def.uri));
+  return { source, body, tokens, env, srcs, defs, stopped, cache, expandedImageBytes };
 }
 
 /**
@@ -383,7 +401,7 @@ function collectImageSources(markdown, { md = null, firstOnly = false } = {}) {
  * firstOnly 为真时找到第一张实际图片就返回，供入口隔离快速拒绝。
  */
 export function inspectMarkdownInlineImages(markdown, { md = null, firstOnly = false, maxExpandedBytes = Infinity } = {}) {
-  const { source, srcs, defs, stopped } = collectImageSources(markdown, { md, firstOnly });
+  const { source, srcs, defs, stopped, cache: sourceCache } = collectImageSources(markdown, { md, firstOnly, maxExpandedBytes });
   if (firstOnly && stopped) {
     return {
       hasImages: true, hasInlineImages: true, total: 1, images: [], references: defs,
@@ -392,7 +410,7 @@ export function inspectMarkdownInlineImages(markdown, { md = null, firstOnly = f
   }
   const usedUris = new Set(srcs);
   const unusedDefs = defs.filter((def) => !usedUris.has(def.uri));
-  const cache = new Map();
+  const cache = sourceCache || new Map();
   const images = [];
   let expandedImageBytes = 0;
   let overflow = false;
@@ -712,8 +730,21 @@ function stripHtmlDataImages(text) {
   return { content: out, stripped };
 }
 
-function collectHtmlStripEdits(tokens, body, starts, edits, state, range = null) {
-  for (const t of tokens) {
+function indexOfOutsideCodeRanges(text, needle, from, to, codeRanges) {
+  let idx = text.indexOf(needle, from);
+  while (idx >= 0 && (to === undefined || idx < to)) {
+    if (!(codeRanges || []).some(([a, b]) => idx >= a && idx < b)) return idx;
+    idx = text.indexOf(needle, idx + 1);
+  }
+  return -1;
+}
+
+function collectHtmlStripEdits(tokens, body, starts, edits, state, range = null, depth = 0) {
+  const paired = fencePairInfo(tokens);
+  const parser = createInspector();
+  const codeRanges = blockSkipRanges(tokens, body, starts, { includeHtml: false });
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
     if (t.type === 'html_block' || t.type === 'html_inline') {
       const content = String(t.content || '');
       if (htmlImageSrcs(content).some((src) => /^data:/i.test(normalizeImageSrc(src)))) {
@@ -730,7 +761,7 @@ function collectHtmlStripEdits(tokens, body, starts, edits, state, range = null)
           // html_inline 没有自身行号，只在所属 inline token 的源码范围内查找，避免命中代码示例。
           const from = range ? Math.max(range[0], state.cursor) : state.cursor;
           const to = range ? range[1] : body.length;
-          const idx = body.indexOf(content, from);
+          const idx = indexOfOutsideCodeRanges(body, content, from, to, codeRanges);
           if (idx >= 0 && idx < to) {
             state.cursor = idx + content.length;
             const stripped = stripHtmlDataImages(content);
@@ -741,9 +772,22 @@ function collectHtmlStripEdits(tokens, body, starts, edits, state, range = null)
           }
         }
       }
+    } else if (t.type === 'fence' && paired.has(i) && depth < 8) {
+      for (const inner of [t.content, tokens[i + 1].content]) {
+        const innerTokens = parser.parse(String(inner || ''), {});
+        const contentStart = body.indexOf(String(inner || ''), starts[t.map[0]] ?? 0);
+        const before = edits.length;
+        const innerStarts = lineStarts(String(inner || ''));
+        collectHtmlStripEdits(innerTokens, String(inner || ''), innerStarts, edits, state, null, depth + 1);
+        for (let j = before; j < edits.length; j++) {
+          edits[j][0] += contentStart >= 0 ? contentStart : 0;
+          edits[j][1] += contentStart >= 0 ? contentStart : 0;
+        }
+      }
+      if ((t.info || '').trim().split(/\s+/)[0].toLowerCase() === 'en') i++;
     } else if (t.type !== 'image' && t.children && t.children.length) {
       const childRange = t.map ? [starts[t.map[0]] ?? 0, starts[t.map[1]] ?? body.length] : range;
-      collectHtmlStripEdits(t.children, body, starts, edits, state, childRange);
+      collectHtmlStripEdits(t.children, body, starts, edits, state, childRange, depth);
     }
   }
 }
@@ -938,9 +982,11 @@ function htmlPayloadRanges(text, base) {
       const decoded = decodeHtmlEntities(raw);
       const parsed = parseDataImageUri(normalizeImageSrc(decoded));
       if (parsed.ok) {
-        const payload = base64Payload(decoded);
-        const loc = locatePayloadInSegment(raw, payload);
-        if (loc) ranges.push([base + i + attr[0] + loc[0], base + i + attr[0] + loc[1]]);
+        const sep = /;base64,/i.exec(raw);
+        if (sep) {
+          const start = sep.index + sep[0].length;
+          ranges.push([base + i + attr[0] + start, base + i + attr[0] + raw.length]);
+        }
       }
     }
     i = end;
@@ -948,8 +994,11 @@ function htmlPayloadRanges(text, base) {
   return ranges;
 }
 
-function collectHtmlTokenRanges(tokens, body, starts, out, state, range = null) {
-  for (const t of tokens) {
+function collectHtmlTokenRanges(tokens, body, starts, out, state, range = null, depth = 0) {
+  const paired = fencePairInfo(tokens);
+  const parser = createInspector();
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
     if (t.type === 'html_block' || t.type === 'html_inline') {
       if (t.map) {
         out.push([starts[t.map[0]] ?? 0, starts[t.map[1]] ?? body.length]);
@@ -963,9 +1012,22 @@ function collectHtmlTokenRanges(tokens, body, starts, out, state, range = null) 
           out.push([idx, idx + content.length]);
         }
       }
+    } else if (t.type === 'fence' && paired.has(i) && depth < 8) {
+      for (const inner of [t.content, tokens[i + 1].content]) {
+        const innerTokens = parser.parse(String(inner || ''), {});
+        const contentStart = body.indexOf(String(inner || ''), starts[t.map[0]] ?? 0);
+        const before = out.length;
+        const innerStarts = lineStarts(String(inner || ''));
+        collectHtmlTokenRanges(innerTokens, String(inner || ''), innerStarts, out, state, null, depth + 1);
+        for (let j = before; j < out.length; j++) {
+          out[j][0] += contentStart >= 0 ? contentStart : 0;
+          out[j][1] += contentStart >= 0 ? contentStart : 0;
+        }
+      }
+      if ((t.info || '').trim().split(/\s+/)[0].toLowerCase() === 'en') i++;
     } else if (t.type !== 'image' && t.children && t.children.length) {
       const childRange = t.map ? [starts[t.map[0]] ?? 0, starts[t.map[1]] ?? body.length] : range;
-      collectHtmlTokenRanges(t.children, body, starts, out, state, childRange);
+      collectHtmlTokenRanges(t.children, body, starts, out, state, childRange, depth);
     }
   }
 }
@@ -1005,7 +1067,7 @@ export function inlineImageProtectedRanges(text) {
         const expected = imageTokens[imgIndex];
         if (expected && imageMatchesToken(img, expected, dataLabels)) {
           imgIndex++;
-          if (img.target) {
+          if (img.target && parseDataImageUri(normalizeImageSrc(img.target)).ok) {
             const payload = base64Payload(img.target);
             const loc = locatePayloadInSegment(body.slice(i, img.end), payload);
             if (loc) ranges.push([i + loc[0], i + loc[1]]);
@@ -1020,7 +1082,9 @@ export function inlineImageProtectedRanges(text) {
 
   // 引用定义：覆盖引用块内的定义，无论是否被引用都保护其真实 data 图片载荷。
   for (const def of collectDataDefinitionRanges(tokens, body, starts, dataRefs, skip)) {
-    const payload = base64Payload(dataRefs.get(def.label));
+    const href = dataRefs.get(def.label);
+    if (!parseDataImageUri(normalizeImageSrc(href)).ok) continue;
+    const payload = base64Payload(href);
     const loc = locatePayloadInSegment(body.slice(def.start, def.end), payload);
     if (loc) ranges.push([def.start + loc[0], def.start + loc[1]]);
   }
