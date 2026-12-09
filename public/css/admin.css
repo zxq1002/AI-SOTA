@@ -254,6 +254,17 @@ code.inline { font-family: var(--font-mono); font-size: .85em; background: var(-
 }
 
 /* 议题：执行器状态与详情 */
+.worker-preflight-actions { margin: 12px 0 0; padding-top: 12px; border-top: 1px dashed var(--line); }
+.worker-preflight-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.worker-preflight-form label { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); }
+.worker-preflight-form select { max-width: 100%; }
+.worker-preflight-status { font-size: var(--fs-sm); color: var(--muted); overflow-wrap: anywhere; }
+.worker-preflight-status.danger { color: var(--danger); }
+.runner-quota-result { margin-top: 8px; overflow-wrap: anywhere; }
+.runner-quota-result:empty { display: none; }
+.runner-quota-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--surface-2); }
+.runner-quota-card p { margin: 0 0 6px; }
+.runner-quota-card ul { margin: 6px 0 0; padding-left: 20px; }
 .worker-panel .worker-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; }
 .worker-panel h2 { margin: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .worker-panel dt { font-size: var(--fs-xs); color: var(--muted); font-weight: 400; }

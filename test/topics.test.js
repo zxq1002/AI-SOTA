@@ -624,7 +624,9 @@ test('执行器接口：令牌校验、同一时间只讨论一个议题、进�
   const snapshot = JSON.parse(saved);
   assert.equal(snapshot.state, 'running');
   assert.equal(snapshot.activity.tools[0].name, 'Bash');
-  assert.equal(snapshot.preflight, null);
+  // 超大心跳只丢弃次要诊断字段；已提交的额度快照保核心保留，不被整块置空。
+  assert.equal(snapshot.preflight.providers.Codex.level, 2);
+  assert.ok(!saved.includes('x'.repeat(9000)), '未受控的超大明细不落库');
   assert.equal(snapshot.agents, null);
   await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers: worker, payload: {
     message: '\u0001'.repeat(500), version: '\u0001'.repeat(40), host: '\u0001'.repeat(80), state: '\u0001'.repeat(40),

@@ -957,3 +957,385 @@ test('操作记录表样式限定作用域并保留手机卡片布局', () => {
   assert.match(css, /\.tbl \{ width: 100%; border-collapse: collapse;/);
   assert.match(css, /\.evt-fold > summary \{ cursor: pointer; color: var\(--accent\); white-space: nowrap;/);
 });
+
+test('审批 Runner 下拉展示绑定匹配额度并区分通用快照，执行器面板按状态提供刷新', async () => {
+  const { resolveInterpretationRunners } = await import('../src/services/discussion-models.js');
+  const active = {
+    protocol: 2, id: 'cfg-206',
+    bindings: {
+      'b-claude': { runnerType: 'claude', modelId: 'claude-sonnet-5-5', effort: 'high', routeId: 'native', routeRevision: '1' },
+      'b-codex': { runnerType: 'codex', modelId: 'gpt-6.1-sol', effort: 'high', routeId: 'native' },
+      'b-agy': { runnerType: 'agy', modelId: 'gemini-3.8', effort: 'high', routeId: 'native' },
+      'b-opencode': { runnerType: 'opencode', modelId: 'opencode-go/glm-5.3', effort: 'high', routeId: 'native' },
+    },
+    council: { seats: [
+      { id: 'primary-chair', bindingRef: 'b-claude' },
+      { id: 'skeptic', bindingRef: 'b-codex' },
+      { id: 'advisor', bindingRef: 'b-agy' },
+      { id: 'secondary-chair', bindingRef: 'b-opencode' },
+    ] },
+    host: { bindingRef: 'b-claude' }, finalReview: { bindingRef: 'b-codex' }, routes: [],
+  };
+  const providers = {
+    claude: { status: 'ok', stale: false, models: [{ id: 'claude-sonnet-5-5', efforts: ['high'] }] },
+    codex: { status: 'ok', stale: false, models: [{ id: 'gpt-6.1-sol', efforts: ['high'] }] },
+    agy: { status: 'ok', stale: false, models: [{ id: 'gemini-3.8', efforts: ['high'] }] },
+    opencode: { status: 'ok', stale: false, models: [{ id: 'opencode-go/glm-5.3', efforts: ['high'] }] },
+  };
+  const discussionModels = { info: () => ({ active, inventory: { providers } }) };
+  const agents = { claude: '2.1', codex: '0.99', agy: '1.2', opencode: '2.5' };
+  const options = resolveInterpretationRunners({ discussionModels, worker: { agents } });
+  const byRunner = Object.fromEntries(options.map((o) => [o.runnerType, o]));
+  assert.equal(byRunner.claude.enabled, true);
+  assert.match(byRunner.claude.bindingKey, /^[0-9a-f]{16}$/);
+  assert.equal(byRunner.claude.bindingKey, byRunner.claude.binding.bindingKey);
+  const worker = {
+    at: new Date().toISOString(), state: 'waiting', preflightProtocol: 1, agents,
+    preflight: { at: '2026-12-09T00:00:00Z', conclusion: '可以开始', providers: {
+      Claude: { level: 0, label: '✅ 可用', lines: ['5 小时窗口正常'], checkedAt: '2026-12-09T01:00:00Z', bindingKey: byRunner.claude.bindingKey, bindingSummary: byRunner.claude.bindingSummary, scopeKind: 'runner' },
+      Codex: { level: 1, label: '⚠️ 有风险', lines: ['7 天窗口已用 80%'], checkedAt: '2026-12-09T01:00:00Z', bindingKey: 'ffffffffffffffff', scopeKind: 'discussion' },
+    } },
+  };
+  const topic = {
+    id: 7, public_id: 'p-206', kind: 'interpretation', status: 'pending', title: '解读', body: '', email: 'a@example.com',
+    created_at: '2026-12-09T00:00:00Z', source_snapshot: '{}', progress: '{}', public_visible: 1,
+  };
+  const page = String(topicAdminPage({ topic, events: [], csrf: 'c', worker, runnerOptions: options, maintenanceMode: 'normal' }));
+  assert.match(page, /Claude · claude-sonnet-5-5 · ✅ 可用/);
+  assert.match(page, /Codex · gpt-6\.1-sol · 通用快照/);
+  assert.match(page, /OpenCode · opencode-go\/glm-5\.3 · 未检查/);
+  assert.match(page, new RegExp(`data-binding-key="${byRunner.claude.bindingKey}"`));
+  assert.match(page, new RegExp(`data-binding-key="${byRunner.opencode.bindingKey}"`));
+  assert.match(page, /data-runner-quota-select/);
+  assert.match(page, /data-runner-quota-result/);
+
+  const waitingPanel = String(topicsAdminPage({ rows: [], counts: {}, smtp: true, worker, csrf: 'c', maintenanceMode: 'normal' }));
+  assert.match(waitingPanel, /data-worker-preflight-form/);
+  assert.match(waitingPanel, /手工刷新额度/);
+  assert.match(waitingPanel, /name="stage"/);
+  assert.doesNotMatch(waitingPanel, /data-worker-disabled="1"/);
+
+  const busy = String(topicsAdminPage({ rows: [], counts: {}, smtp: true, worker: { ...worker, state: 'running' }, csrf: 'c', maintenanceMode: 'normal' }));
+  assert.match(busy, /data-worker-disabled="1"/);
+  assert.match(busy, /正在运行模型/);
+  const maintenance = String(topicsAdminPage({ rows: [], counts: {}, smtp: true, worker, csrf: 'c', maintenanceMode: 'maintenance' }));
+  assert.match(maintenance, /系统维护中，仅展示缓存额度快照/);
+});
+
+// 真实执行 public/js/admin.js：维护模式只读、超时恢复只发一次 GET、替代结果不改下拉标签。
+test('admin.js 手工额度交互在维护/超时/替代场景下遵守只读与不重复触发契约', async () => {
+  const script = readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8');
+
+  function fakeNode(tag) {
+    return {
+      tagName: String(tag || 'div').toUpperCase(),
+      children: [], attrs: {}, dataset: {}, className: '', textContent: '',
+      disabled: false, type: '', value: '', parentNode: null,
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+      replaceChildren() { this.children.forEach((c) => { c.parentNode = null; }); this.children = []; },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); },
+      remove() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter((c) => c !== this); } },
+      addEventListener(type, fn) { (this.listeners ||= {})[type] = fn; },
+      querySelector() { return null; },
+      querySelectorAll(selector) {
+        const out = [];
+        const visit = (n) => {
+          if (selector === '[data-runner-message]' && n.attrs && n.attrs['data-runner-message']) out.push(n);
+          (n.children || []).forEach(visit);
+        };
+        this.children.forEach(visit);
+        return out;
+      },
+      closest() { return null; },
+    };
+  }
+
+  async function runScenario({ maintenance, online = true, snapshot, postBody, statusBodies = [] }) {
+    const key = 'aaaaaaaaaaaaaaaa';
+    const result = fakeNode('div');
+    const option = fakeNode('option');
+    Object.assign(option, { value: 'claude', disabled: false, textContent: 'Claude · m · 未检查' });
+    option.setAttribute('data-binding-key', key);
+    option.setAttribute('data-runner-label', 'Claude · m');
+    const field = fakeNode('div');
+    field.querySelector = (selector) => (selector === '[data-runner-quota-result]' ? result : null);
+    const csrf = { value: 'csrf-token' };
+    const form = fakeNode('form');
+    form.querySelector = (selector) => (selector === '[name="_csrf"]' ? csrf : null);
+    const select = fakeNode('select');
+    Object.assign(select, {
+      value: 'claude', selectedIndex: 0, options: [option], form,
+      getAttribute(name) {
+        if (name === 'data-status-url') return '/admin/worker/preflight';
+        if (name === 'data-refresh-url') return '/admin/worker/preflight/refresh';
+        if (name === 'data-maintenance-mode') return maintenance ? 'maintenance' : 'normal';
+        if (name === 'data-worker-online') return online ? '1' : '0';
+        if (name === 'data-quota-snapshot') return snapshot ? JSON.stringify(snapshot) : null;
+        if (name === 'data-worker-capable') return '1';
+        return null;
+      },
+      dispatchEvent() { this.dispatched = (this.dispatched || 0) + 1; return true; },
+    });
+    select.closest = (selector) => (selector === '.field' ? field : null);
+
+    const calls = [];
+    const timers = [];
+    const document = {
+      querySelectorAll(selector) {
+        if (selector === '[data-runner-quota-select]') return [select];
+        if (selector === '[data-preflight-block]') return [];
+        return [];
+      },
+      querySelector() { return null; },
+      getElementById() { return null; },
+      addEventListener() {},
+      createElement: (tag) => fakeNode(tag),
+      createTextNode: (text) => Object.assign(fakeNode('text'), { textContent: text }),
+    };
+    const responses = statusBodies.slice();
+    const fetch = (url, options) => {
+      calls.push({ url, options: options || {} });
+      const isPost = (options || {}).method === 'POST';
+      const body = isPost ? (postBody || {}) : (responses.shift() || { request: { status: 'pending', expiresAt: new Date(Date.now() + 60000).toISOString() } });
+      return Promise.resolve({
+        status: isPost ? 202 : 200, ok: true, redirected: false,
+        headers: { get: () => 'application/json' },
+        text: () => Promise.resolve(JSON.stringify(body)),
+      });
+    };
+    runInNewContext(script, {
+      document, fetch, console,
+      Date, AbortController,
+      setTimeout: (fn) => { timers.push(fn); return timers.length; },
+      clearTimeout: () => {},
+      Event: function Event(type) { this.type = type; },
+    });
+    select.listeners.change();
+    // 等待异步 fetch 链完成。
+    for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    return { select, option, result, calls, timers };
+  }
+
+  // 维护模式即使执行器离线也走只读 GET，不发送 POST。
+  const readOnly = await runScenario({ maintenance: true, postBody: null, statusBodies: [{ preflight: { at: '2026-12-09T00:00:00Z', providers: {} } }] });
+  assert.equal(readOnly.calls.length, 1);
+  assert.equal(readOnly.calls[0].options.method, undefined);
+  assert.match(readOnly.calls[0].url, /\/admin\/worker\/preflight$/);
+
+  const cached = {
+    Claude: { level: 0, label: '缓存可用', lines: ['服务端额度'], bindingKey: 'aaaaaaaaaaaaaaaa' },
+    Codex: { level: 2, label: '其他执行器缓存', lines: ['不应显示的额度'] },
+  };
+  const offline = await runScenario({ online: false, snapshot: { at: '2026-12-09T01:00:00Z', providers: cached } });
+  assert.equal(offline.calls.length, 0);
+  const checkedTime = offline.result.children[0].children[0].children.find((item) => item.className === 'worker-check-time');
+  assert.match(checkedTime.textContent, /09:00/);
+  assert.match(JSON.stringify(offline.result.children, (key, value) => key === 'parentNode' ? undefined : value), /服务端额度/);
+  assert.doesNotMatch(JSON.stringify(offline.result.children, (key, value) => key === 'parentNode' ? undefined : value), /不应显示的额度/);
+  const failed = await runScenario({
+    snapshot: { providers: cached },
+    postBody: {
+      request: { id: 'req-failed', status: 'pending', expiresAt: new Date(Date.now() + 60000).toISOString() },
+      preflight: { providers: { Claude: { ...cached.Claude, lines: ['受理时取得的最新缓存'] }, Codex: cached.Codex } },
+    },
+    statusBodies: [{ request: { status: 'failed', error: '本轮探测失败' } }],
+  });
+  const details = JSON.stringify(failed.result.children, (key, value) => key === 'parentNode' ? undefined : value);
+  assert.match(details, /受理时取得的最新缓存/);
+  assert.match(details, /本轮探测失败/);
+  assert.doesNotMatch(details, /服务端额度|不应显示的额度/);
+
+  // 超时恢复按钮只发一次只读 GET，不再 dispatchEvent 触发 POST。
+  const timeout = await runScenario({
+    maintenance: false,
+    postBody: { request: { id: 'req-1', status: 'pending', expiresAt: new Date(Date.now() + 60000).toISOString() } },
+    statusBodies: [{ request: { status: 'pending', expiresAt: new Date(Date.now() + 60000).toISOString() }, preflight: { providers: {} } }],
+  });
+  timeout.timers[0]();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  const recover = timeout.result.children.find((c) => (c.children || []).some((n) => n.textContent === '重新查询最新状态'));
+  const button = recover && recover.children.find((n) => n.textContent === '重新查询最新状态');
+  assert.ok(button, '超时后展示恢复按钮');
+  const before = timeout.calls.length;
+  button.listeners.click();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  assert.equal(timeout.calls.length, before + 1);
+  assert.equal(timeout.calls[timeout.calls.length - 1].options.method, undefined, '恢复按钮只读查询');
+  assert.equal(timeout.select.dispatched || 0, 0, '恢复按钮不重新触发 change/POST');
+
+  // supersededInLatest 为真时不用过期结果改写下拉标签。
+  const superseded = await runScenario({
+    maintenance: false,
+    postBody: { request: { id: 'req-2', status: 'pending', expiresAt: new Date(Date.now() + 60000).toISOString() } },
+    statusBodies: [{
+      request: {
+        id: 'req-2', status: 'completed', supersededInLatest: true,
+        result: { providers: { Claude: { level: 0, label: '✅ 可用', lines: ['x'], checkedAt: '2026-12-09T02:00:00Z', checkedAtText: '2026/12/09 10:00:00', bindingKey: 'aaaaaaaaaaaaaaaa', scopeKind: 'runner' } } },
+      },
+      preflight: { providers: { Claude: { level: 2, label: '⛔ 不可用', lines: ['y'], checkedAt: '2026-12-09T03:00:00Z', bindingKey: 'bbbbbbbbbbbbbbbb', scopeKind: 'discussion' } } },
+    }],
+  });
+  // 第一次轮询仍是 pending，需要推进到完成状态。
+  superseded.timers[superseded.timers.length - 1]();
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+  assert.equal(superseded.option.textContent.endsWith('通用快照'), false, '过期结果不得把标签改成通用快照');
+  const resultTime = superseded.result.children[0].children[0].children.find((item) => item.className === 'worker-check-time');
+  assert.equal(resultTime.textContent, '2026/12/09 10:00:00', '完成态直接展示 API 已格式化的上海时间');
+});
+
+test('admin.js 受理 POST 挂起时总截止自动中止并保留缓存', async () => {
+  const script = readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8');
+  function fakeNode(tag) {
+    return {
+      tagName: String(tag || 'div').toUpperCase(), children: [], attrs: {}, dataset: {}, className: '', textContent: '',
+      disabled: false, type: '', value: '', parentNode: null,
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+      replaceChildren() { this.children.forEach((c) => { c.parentNode = null; }); this.children = []; },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); },
+      remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this); },
+      addEventListener(type, fn) { (this.listeners ||= {})[type] = fn; },
+      querySelector() { return null; },
+      querySelectorAll(selector) {
+        const out = [];
+        const visit = (n) => {
+          if (selector === '[data-runner-message]' && n.attrs && n.attrs['data-runner-message']) out.push(n);
+          if (selector === '[data-runner-recovery]' && n.attrs && n.attrs['data-runner-recovery']) out.push(n);
+          (n.children || []).forEach(visit);
+        };
+        this.children.forEach(visit);
+        return out;
+      },
+      closest() { return null; },
+    };
+  }
+  const key = 'aaaaaaaaaaaaaaaa';
+  const result = fakeNode('div');
+  const cached = fakeNode('div');
+  cached.setAttribute('data-runner-recovery', '');
+  result.appendChild(fakeNode('p')); // 已有缓存卡片
+  const option = fakeNode('option');
+  Object.assign(option, { value: 'claude', disabled: false, textContent: 'Claude · m · 未检查' });
+  option.setAttribute('data-binding-key', key);
+  const field = fakeNode('div');
+  field.querySelector = (selector) => (selector === '[data-runner-quota-result]' ? result : null);
+  const csrf = { value: 'csrf-token' };
+  const form = fakeNode('form');
+  form.querySelector = (selector) => (selector === '[name="_csrf"]' ? csrf : null);
+  const select = fakeNode('select');
+  Object.assign(select, {
+    value: 'claude', selectedIndex: 0, options: [option], form,
+    getAttribute(name) {
+      if (name === 'data-status-url') return '/admin/worker/preflight';
+      if (name === 'data-refresh-url') return '/admin/worker/preflight/refresh';
+      if (name === 'data-maintenance-mode') return 'normal';
+      if (name === 'data-worker-online') return '1';
+      if (name === 'data-worker-capable') return '1';
+      return null;
+    },
+  });
+  select.closest = (selector) => (selector === '.field' ? field : null);
+  const timers = [];
+  let aborted = false;
+  const document = {
+    querySelectorAll(selector) {
+      if (selector === '[data-runner-quota-select]') return [select];
+      if (selector === '[data-preflight-block]') return [];
+      return [];
+    },
+    querySelector() { return null; }, getElementById() { return null; }, addEventListener() {},
+    createElement: (tag) => fakeNode(tag),
+  };
+  const fetch = (url, options) => new Promise((resolve, reject) => {
+    if (options && options.signal) {
+      options.signal.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); });
+    }
+  });
+  runInNewContext(script, {
+    document, fetch, console, Date, AbortController,
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: (id) => { const t = timers[id - 1]; if (t) t.cleared = true; },
+    Event: function Event(type) { this.type = type; },
+  });
+  select.listeners.change();
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  const total = timers.find((t) => t.ms === 210000);
+  assert.ok(total, '受理 POST 必须受 210 秒总截止约束');
+  total.fn();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  assert.equal(aborted, true, '挂起的 POST 在总截止时被中止');
+  assert.ok(result.children.some((c) => c.getAttribute('data-runner-recovery')), '超时后展示恢复入口且不整体清空结果区');
+
+  const panel = fakeNode('div');
+  const status = fakeNode('p');
+  const submit = fakeNode('button');
+  const block = fakeNode('dl');
+  const panelForm = fakeNode('form');
+  const panelRequests = [];
+  let outcome = 'completed';
+  panelForm.closest = () => panel;
+  panel.querySelector = () => status;
+  panelForm.querySelector = (selector) => (selector === 'button[type=submit]' ? submit : null);
+  const panelDocument = {
+    ...document,
+    querySelectorAll(selector) {
+      if (selector === '[data-worker-preflight-form]') return [panelForm];
+      if (selector === '[data-preflight-block]') return [block];
+      return [];
+    },
+    createTextNode: (text) => Object.assign(fakeNode('text'), { textContent: text }),
+  };
+  const response = (data) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(data)) });
+  runInNewContext(script, {
+    document: panelDocument, console, Date, AbortController,
+    fetch(url, options) {
+      panelRequests.push([url, options?.method ?? 'GET']);
+      if (options?.method === 'POST') {
+        if (outcome === 'network-error') return Promise.reject(new Error('offline'));
+        if (outcome === 'pending') return new Promise(() => {});
+        return response({ request: { id: 'fresh' } });
+      }
+      return response({
+        request: { status: 'completed' },
+        preflight: {
+          conclusion: '新快照', at: '2026-12-09T01:00:00Z', atText: '2026/12/09 09:00:00',
+          providers: { Claude: { checkedAt: '2026-12-09T00:59:00Z', checkedAtText: '2026/12/09 08:59:00' } },
+        },
+      });
+    },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: (id) => { const timer = timers[id - 1]; if (timer) timer.cleared = true; },
+    Event: function Event(type) { this.type = type; },
+  });
+  const submitPanel = () => panelForm.listeners.submit({ preventDefault() {} });
+  submitPanel();
+  assert.equal(submit.disabled, true);
+  for (let i = 0; i < 16; i += 1) await Promise.resolve();
+  assert.deepEqual(panelRequests, [
+    ['/admin/worker/preflight/refresh', 'POST'], ['/admin/worker/preflight?requestId=fresh', 'GET'],
+  ]);
+  assert.equal(submit.disabled, false);
+  assert.ok(block.children.some((n) => n.textContent === '新快照'));
+  const findTimes = (element) => element.children.flatMap((item) => (
+    item.className === 'worker-check-time' ? [item.textContent] : findTimes(item)
+  ));
+  assert.deepEqual(findTimes(block), ['2026/12/09 09:00:00', '2026/12/09 08:59:00']);
+
+  outcome = 'network-error';
+  submitPanel();
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+  assert.equal(submit.disabled, false);
+  assert.ok(status.children.some((n) => n.type === 'button'), '面板断线后提供只读恢复');
+
+  outcome = 'pending';
+  submitPanel();
+  assert.equal(submit.disabled, true);
+  const panelDeadline = timers.at(-1);
+  assert.equal(panelDeadline.ms, 210000);
+  panelDeadline.fn();
+  assert.equal(submit.disabled, false);
+  assert.ok(status.children.some((n) => n.type === 'button'));
+});

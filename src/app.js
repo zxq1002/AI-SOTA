@@ -25,6 +25,7 @@ import * as pub from './views/public.js';
 import * as adm from './views/admin.js';
 import { createTopicStore } from './services/topics.js';
 import { createDiscussionModels } from './services/discussion-models.js';
+import { createWorkerPreflight } from './services/worker-preflight.js';
 import { createMailer } from './lib/mailer.js';
 import { createPushNotifier } from './lib/pushplus.js';
 import { createTopicRoutes } from './routes/topics.js';
@@ -202,6 +203,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   reportOAuthRef = reportOAuth;
   const discussionModels = createDiscussionModels(db, { audit: store.audit });
   const topics = createTopicStore(db, { audit: store.audit, discussionModels });
+  const workerPreflight = createWorkerPreflight({ db, topics, discussionModels });
   const subscriptions = createSubscriptionStore(db, { audit: store.audit });
   const signer = createSigner(config.sessionSecret);
   const SESSION_COOKIE = config.secureCookies ? '__Host-rs_sess' : 'rs_sess';
@@ -510,7 +512,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   const reportPendingNotifier = createReportMcpPendingNotifier({ db, config, pusher, mailer, log: app.log });
   // 议题：前台申请与查看、后台审批与上架、执行器内部接口
   const topicRoutes = createTopicRoutes({
-    config, store, topics, discussionModels, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
+    config, store, topics, discussionModels, workerPreflight, signer, mailer, pusher, sendHtml, sameOrigin, setFlash, baseUrl, cookieOpts, ctx,
     assetVer: () => assetVer, notFound: (reply, req) => notFound(reply, req), messagePage: pub.messagePage, log: app.log,
     onReportChanged: (id) => reportChanged(id),
     reportPendingNotifier,

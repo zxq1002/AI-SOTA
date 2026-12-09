@@ -767,6 +767,62 @@ class LiveDiscussionGroup(unittest.TestCase):
                 self.assertEqual(raw["seat_level"], 0)
                 self.assertLess(raw["quota_level"], 2)
 
+    def test_manual_discussion_rejects_opencode_balance_shared_by_distinct_accounts(self):
+        self.box.prepare(None)
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+            wd = Path(tmp)
+            script = self.box.root / "scripts/quota-preflight.sh"
+            cli = wd / "opencode"
+            cli.write_text("#!/bin/sh\nprintf 'usage limit reached\\n' >&2\nexit 1\n")
+            cli.chmod(0o755)
+            result = wd / "result.json"
+            account = wd / "compat-balance.json"
+            env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}",
+                   "QUOTA_RESULT_FILE": str(result), "QUOTA_CLAUDE_COMPAT_HOST": "1",
+                   "QUOTA_STAGE_ONLY_COMPAT_CLAUDE": "1", "OPENCODE_SPECS": "opencode-go/glm-5.3"}
+            for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_BALANCE_FILE", "OPENCODE_API_KEY",
+                         "OPENCODE_BALANCE_FILE", "OPENCODE_STATUS_FILE", "OPENCODE_USAGE_FILE"):
+                env.pop(name, None)
+
+            account.write_text(json.dumps({"balance": {"total_balance": "20", "currency": "USD"}}))
+            cmd = ["bash", str(script), "--providers", "claude,opencode"]
+            shared = subprocess.run(cmd, env={**env, "OPENCODE_BALANCE_FILE": str(account)},
+                                    capture_output=True, text=True, timeout=30)
+            self.assertTrue(result.exists(), shared.stderr)
+            details = json.loads(result.read_text())["details"]
+            self.assertLess(details["Claude"]["level"], 2, shared.stdout)
+            self.assertLess(details["OpenCode"]["level"], 2, shared.stdout)
+
+            result.unlink()
+            separate = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+            self.assertTrue(result.exists(), separate.stderr)
+            self.assertEqual(json.loads(result.read_text())["details"]["OpenCode"]["level"], 2, separate.stdout)
+
+            route_id = "route-opencode-compat"
+            route = {"id": route_id, "originVendor": "opencode", "endpoint": "https://opencode.example"}
+            config = {"protocol": 2, "configId": "separate-accounts", "routes": [route],
+                      "host": {"bindingRef": "host"}, "council": {"seats": [{"id": "verifier", "bindingRef": "seat"}]},
+                      "bindings": {"host": {"runnerType": "claude", "routeId": route_id},
+                                   "seat": {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "routeId": "native"}}}
+            job = {"id": "account-scope", "mode": "discussion", "stage": "council",
+                   "targetProviders": ["claude", "opencode"], "modelConfig": config, "leaseRemainingSec": 100}
+            w = worker.Worker()
+            old = w.preflight = {"providers": {"OpenCode": {"level": 2}}}
+            with patch.object(worker, "HOME", self.box.root), patch.object(worker, "HOME_FD", None), \
+                 patch.object(worker, "AGENT_USER", ""), patch.object(worker, "load_registered_routes", return_value=[route]), \
+                 patch.object(worker, "configured_seats", return_value={"seats": []}), \
+                 patch.object(w, "_manual_lease_active", return_value=True), \
+                 patch.object(w, "check_shared_ready", return_value=None), \
+                 patch.object(w, "_manual_prepare_opencode", return_value=None), \
+                 patch.object(worker, "fetch_opencode_balance") as fetch, \
+                 patch.object(worker, "run_agent") as run, patch.object(w, "_submit_manual_preflight") as submit:
+                w.process_preflight_job(job)
+            fetch.assert_not_called()
+            run.assert_not_called()
+            self.assertIsNone(submit.call_args.args[1])
+            self.assertEqual(submit.call_args.kwargs["error"], "手工额度检查失败")
+            self.assertIs(w.preflight, old)
+
     def test_locked_opencode_preflight_separates_authentication_from_quota(self):
         binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "originVendor": "zhipu",
                    "upstreamProviderId": "opencode-go", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm"}

@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.14.31"
+VERSION = "1.15.4"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -793,6 +793,16 @@ HEARTBEAT_SEC = int(os.environ.get("WORKER_HEARTBEAT_SEC", "60"))
 RECHECK_SEC = int(float(os.environ.get("PREFLIGHT_RECHECK_MIN", "30")) * 60)
 # 额度检查的硬上限：讨论组预检的总预算默认 600 秒，多留余量
 PREFLIGHT_TIMEOUT_SEC = 660
+# 手工额度刷新：空闲/waiting 轻量轮询间隔与从发起领取起算的准备+探测预算
+PREFLIGHT_POLL_SEC = max(1.0, float(os.environ.get("WORKER_PREFLIGHT_POLL_SEC", "3")))
+MANUAL_PREFLIGHT_BUDGET_SEC = min(120.0, max(10.0, float(os.environ.get("WORKER_MANUAL_PREFLIGHT_BUDGET_SEC", "120"))))
+MANUAL_PREFLIGHT_POLL_SEC = 15
+MANUAL_PREFLIGHT_PROTOCOL = 1
+# 为回收子进程与向站点回报预留的租期余量；最后一次有效确认后失联超过该上限即 Fail-Closed。
+MANUAL_PREFLIGHT_RETURN_RESERVE_SEC = 8.0
+# 等待态沿用现有强杀与 cgroup 回收，再为自动复查预留其最坏正常回收时间。
+MANUAL_PREFLIGHT_WAIT_RESERVE_SEC = 35.0
+MANUAL_PREFLIGHT_CONFIRM_MAX_SEC = 15.0
 
 # 阶段：key, 名称, 类型（council 与 final 会调用 Codex、Antigravity，额度检查时探测 Antigravity）
 STAGES = [
@@ -1051,6 +1061,7 @@ allow, standalone, pattern, count = sys.argv[1:5]
 passed = int(count)
 env = {name: os.environ[name] for name in allow.split(",") if name in os.environ}
 env.update(pair.split("=", 1) for pair in sys.argv[5:5 + passed])
+manual = env.pop("SOTA_PREFLIGHT_MANUAL", "") == "1"
 cmd = sys.argv[5 + passed:]
 if standalone != "1":
     os.execvpe(cmd[0], cmd, env)
@@ -1065,6 +1076,16 @@ if version.returncode or not major:
     sys.exit("无法核验 OpenCode 版本，拒绝启动定向探测")
 if int(major.group(1)) < 2:
     os.execvpe(cmd[0], cmd, env)
+task_wrapper = env.get("SOTA_OPENCODE_WRAPPER")
+if task_wrapper:
+    # 手工预检：包装器由调度器在受保护任务目录中创建并持有，模型组只读可执行。
+    if not os.path.isfile(task_wrapper) or os.path.islink(task_wrapper):
+        sys.exit("手工预检 OpenCode 包装器不可用")
+    env["PATH"] = os.path.dirname(task_wrapper) + os.pathsep + env["PATH"]
+    sys.exit(subprocess.call(cmd, env=env))
+if manual:
+    # 手工路径缺少调度器包装器时禁止回退到模型 UID 可写的 TemporaryDirectory，避免附着常驻服务或失去回收锚点。
+    sys.exit("手工预检 OpenCode v2 缺少受保护包装器，拒绝启动")
 with tempfile.TemporaryDirectory(prefix="opencode-preflight-", dir=env.get("TMPDIR") or None) as temp:
     wrapper = Path(temp) / "opencode"
     wrapper.write_text(
@@ -1457,9 +1478,14 @@ def _signal_pgroup(p, sig):
 
 
 def run_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None):
-    """以模型身份运行短命令并收集输出；无论成败，结束后回收其 cgroup 中的全部进程"""
+    """以模型身份运行短命令并收集输出；无论成败，结束后回收其 cgroup 中的全部进程。
+    恢复路径（空闲领取前与等待结束）在调用本函数前已复核隔离状态。"""
+    if cancelled and cancelled():
+        raise subprocess.TimeoutExpired(cmd, timeout)
     scope = AgentScope.create()
     try:
+        if cancelled and cancelled():
+            raise subprocess.TimeoutExpired(cmd, timeout)
         p = subprocess.Popen(agent_command(cmd, scope, user) if user else agent_command(cmd, scope), cwd=cwd, env=env if env is not None else child_env(), stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
                              preexec_fn=scope.enter if scope else None)
@@ -1704,6 +1730,67 @@ def safe_write(wd, *parts, data):
         f.write(data.encode("utf-8"))
 
 
+def safe_private_dir(parent_fd, name, mode):
+    """在已固定的父目录下创建/打开调度器持有的私有目录；拒绝符号链接并收紧过宽权限。"""
+    name = _check_names([name])[0]
+    created = False
+    try:
+        os.mkdir(name, mode, dir_fd=parent_fd)
+        created = True
+    except FileExistsError:
+        pass
+    fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        os.close(fd)
+        raise UnsafePath(f"手工预检目录不是调度器持有的目录：{name}")
+    if created or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            os.close(fd)
+            raise
+    return fd
+
+
+def safe_rmtree(wd, *parts):
+    """从固定起点逐级 O_NOFOLLOW 递归删除目录；不按路径复用，避免可写祖先被替换后误删别处。"""
+    *dirs, name = parts
+    try:
+        parent = _open_dirs(wd, dirs)
+    except FileNotFoundError:
+        return
+    try:
+        _remove_tree_at(parent, _check_names([name])[0])
+    finally:
+        os.close(parent)
+
+
+def _remove_tree_at(parent_fd, name):
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        return
+    child = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    try:
+        with os.scandir(child) as entries:
+            names = [entry.name for entry in entries]
+        for entry in names:
+            _remove_tree_at(child, entry)
+    finally:
+        os.close(child)
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+
+
 def log(msg):
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
 
@@ -1922,7 +2009,135 @@ class ApiError(Exception):
         self.status = status
 
 
-def api(method, path, body=None, timeout=30):
+def _deadline_remaining(deadline):
+    """把可调用/数值截止统一换算为剩余单调秒数；无截止时返回 None。"""
+    if deadline is None:
+        return None
+    if callable(deadline):
+        deadline = deadline()
+    try:
+        return max(0.0, float(deadline) - time.monotonic())
+    except (TypeError, ValueError):
+        return None
+
+
+_MANUAL_HTTP_SLOTS = threading.BoundedSemaphore(4)
+
+
+def _manual_http(req, timeout, deadline, cancelled, handlers=(), limit=READ_LIMIT):
+    """手工预检的 HTTP 预算覆盖连接、响应头和正文。普通预检沿用原有 HTTP 路径。"""
+    limit_at = time.monotonic() + timeout
+    stopped = threading.Event()
+    result = Future()
+    current_socket = None
+
+    def remaining():
+        left = _deadline_remaining(deadline)
+        return min(limit_at - time.monotonic(), left) if left is not None else limit_at - time.monotonic()
+
+    def check():
+        if stopped.is_set() or (cancelled is not None and cancelled()):
+            raise TimeoutError("请求已取消")
+        if remaining() <= 0:
+            raise TimeoutError("请求超过截止时间")
+
+    def track(sock):
+        nonlocal current_socket
+        current_socket = sock
+        try:
+            check()
+        except TimeoutError:
+            sock.close()
+            raise
+        return sock
+
+    def connection(cls, host, **kwargs):
+        conn = cls(host, **kwargs)
+        original_connect = conn.connect
+
+        def create(address, timeout=None, source_address=None):
+            failure = OSError("找不到 HTTP 目标地址")
+            for family, kind, protocol, _, target in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
+                check()
+                sock = track(socket.socket(family, kind, protocol))
+                try:
+                    sock.settimeout(max(0.001, remaining()))
+                    if source_address:
+                        sock.bind(source_address)
+                    sock.connect(target)
+                    return sock
+                except OSError as exc:
+                    sock.close()
+                    failure = exc
+            raise failure
+
+        def connect():
+            original_connect()
+            track(conn.sock)
+
+        conn._create_connection = create
+        conn.connect = connect
+        return conn
+
+    class HTTP(urllib.request.HTTPHandler):
+        def http_open(self, request):
+            return self.do_open(lambda host, **kw: connection(http.client.HTTPConnection, host, **kw), request)
+
+    class HTTPS(urllib.request.HTTPSHandler):
+        def https_open(self, request):
+            return self.do_open(lambda host, **kw: connection(http.client.HTTPSConnection, host, **kw),
+                                request, context=self._context)
+
+    def perform():
+        try:
+            check()
+            opener = urllib.request.build_opener(*handlers, HTTP(), HTTPS())
+            try:
+                with opener.open(req, timeout=remaining()) as response:
+                    data = response.read(limit + 1)
+                    if len(data) > limit:
+                        raise OSError("响应超过大小上限")
+            except urllib.error.HTTPError as exc:
+                # 手工回执只使用状态码，不读取可能无限滴流或含密钥的错误正文。
+                exc.close()
+                raise
+            check()
+            result.set_result(data)
+        except Exception as exc:
+            result.set_exception(exc)
+        finally:
+            _MANUAL_HTTP_SLOTS.release()
+
+    check()
+    if not _MANUAL_HTTP_SLOTS.acquire(blocking=False):
+        raise OSError("手工 HTTP 查询暂不可用")
+    try:
+        threading.Thread(target=perform, daemon=True).start()
+    except RuntimeError:
+        _MANUAL_HTTP_SLOTS.release()
+        raise
+    try:
+        while True:
+            check()
+            try:
+                data = result.result(timeout=min(0.05, max(0.0, remaining())))
+            except FutureTimeout:
+                if result.done():
+                    raise
+                continue
+            check()
+            return data
+    finally:
+        stopped.set()
+        sock = current_socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def api(method, path, body=None, timeout=30, deadline=None, cancelled=None):
     data = json.dumps(body or {}).encode() if method != "GET" else None
     req = urllib.request.Request(f"{API}{path}", data=data, method=method, headers={
         "Authorization": f"Bearer {TOKEN}",
@@ -1930,12 +2145,19 @@ def api(method, path, body=None, timeout=30):
         "User-Agent": f"ai-sota-worker/{VERSION}",
     })
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as res:
-            return json.loads(res.read() or b"{}")
+        if deadline is not None:
+            raw = _manual_http(req, timeout, deadline, cancelled)
+        else:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                raw = res.read()
+        return json.loads(raw or b"{}")
     except urllib.error.HTTPError as e:
-        detail = e.read()[:300].decode(errors="replace")
+        detail = ""
+        if deadline is None:
+            with e:
+                detail = e.read(300).decode(errors="replace")
         raise ApiError(f"{method} {path} → HTTP {e.code} {detail}", status=e.code) from e
-    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         raise ApiError(f"{method} {path} → {e}") from e
 
 
@@ -4233,13 +4455,18 @@ def parse_claude_usage(raw):
     return out
 
 
-def fetch_deepseek_balance(api_key, endpoint="https://api.deepseek.com", timeout=10):
+def fetch_deepseek_balance(api_key, endpoint="https://api.deepseek.com", timeout=10, deadline=None, cancelled=None):
     """调用 DeepSeek 官方 /user/balance API 查询余额。
     返回 (data_dict, error_str)。
     官方文档：https://api-docs.deepseek.com/zh-cn/api/get-user-balance
     """
     if not api_key:
         return None, "未提供 API Key"
+    remaining = _deadline_remaining(deadline)
+    if remaining is not None:
+        if remaining <= 0 or (cancelled is not None and cancelled()):
+            return None, "余额查询超过截止时间或已取消"
+        timeout = min(timeout, remaining)
     try:
         parsed = urllib.parse.urlparse(endpoint or "")
         base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://api.deepseek.com"
@@ -4259,17 +4486,23 @@ def fetch_deepseek_balance(api_key, endpoint="https://api.deepseek.com", timeout
         handlers = [_NoRedirectHandler]
         if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
             handlers.append(urllib.request.ProxyHandler({}))
-        opener = urllib.request.build_opener(*handlers)
-        with opener.open(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(body)
-            if isinstance(data, dict) and "is_available" in data:
-                return data, None
-            return None, f"响应缺少 is_available 字段：{body[:120]}"
+        if deadline is not None:
+            raw = _manual_http(req, timeout, deadline, cancelled, handlers, limit=1_048_576)
+        else:
+            opener = urllib.request.build_opener(*handlers)
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+        body = raw.decode("utf-8", errors="replace")
+        data = json.loads(body)
+        if isinstance(data, dict) and "is_available" in data:
+            return data, None
+        return None, f"响应缺少 is_available 字段：{body[:120]}"
     except urllib.error.HTTPError as exc:
         err_msg = ""
         try:
-            err_msg = exc.read().decode("utf-8", errors="ignore")
+            if deadline is None:
+                with exc:
+                    err_msg = exc.read(120).decode("utf-8", errors="ignore")
         except Exception:
             pass
         return None, f"HTTP {exc.code}: {err_msg[:120] if err_msg else exc.reason}"
@@ -4319,12 +4552,17 @@ def parse_deepseek_balance(raw):
     }
 
 
-def fetch_opencode_balance(api_key, endpoint="https://opencode.ai", timeout=10):
+def fetch_opencode_balance(api_key, endpoint="https://opencode.ai", timeout=10, deadline=None, cancelled=None):
     """调用 OpenCode 官方 API（/zen/go/v1/usage 或通用余额）查询额度与用量。
     返回 (data_dict, error_str)。
     """
     if not api_key:
         return None, "未提供 API Key"
+    remaining = _deadline_remaining(deadline)
+    if remaining is not None:
+        if remaining <= 0 or (cancelled is not None and cancelled()):
+            return None, "余额查询超过截止时间或已取消"
+        timeout = min(timeout, remaining)
     try:
         parsed = urllib.parse.urlparse(endpoint or "")
         base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://opencode.ai"
@@ -4346,17 +4584,23 @@ def fetch_opencode_balance(api_key, endpoint="https://opencode.ai", timeout=10):
         handlers = [_NoRedirectHandler]
         if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
             handlers.append(urllib.request.ProxyHandler({}))
-        opener = urllib.request.build_opener(*handlers)
-        with opener.open(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(body)
-            if isinstance(data, dict):
-                return data, None
-            return None, f"响应不是有效的 JSON 字典：{body[:120]}"
+        if deadline is not None:
+            raw = _manual_http(req, timeout, deadline, cancelled, handlers, limit=1_048_576)
+        else:
+            opener = urllib.request.build_opener(*handlers)
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+        body = raw.decode("utf-8", errors="replace")
+        data = json.loads(body)
+        if isinstance(data, dict):
+            return data, None
+        return None, f"响应不是有效的 JSON 字典：{body[:120]}"
     except urllib.error.HTTPError as exc:
         err_msg = ""
         try:
-            err_msg = exc.read().decode("utf-8", errors="ignore")
+            if deadline is None:
+                with exc:
+                    err_msg = exc.read(120).decode("utf-8", errors="ignore")
         except Exception:
             pass
         return None, f"HTTP {exc.code}: {err_msg[:120] if err_msg else exc.reason}"
@@ -6262,6 +6506,38 @@ def _balance_fingerprint(kind, payload):
     return [account_line(wallet, "USD", rounded=True)]
 
 
+class ManualRoot(os.PathLike):
+    """手工预检任务目录：调度器持有创建时的目录描述符与目录身份，
+    全程以该描述符操作包装器与清理，避免模型用户替换 DISCUSS_DIR 下的目录项后重新按路径解析到别处。"""
+
+    def __init__(self, path, base_fd, root_fd, identity):
+        self.path = Path(path)
+        self.name = self.path.name
+        self.base_fd = base_fd
+        self.root_fd = root_fd
+        self.identity = identity
+        self.closed = False
+
+    def __fspath__(self):
+        return str(self.path)
+
+    def __str__(self):
+        return str(self.path)
+
+    def __truediv__(self, other):
+        return self.path / other
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        for fd in (self.root_fd, self.base_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 class Worker:
     def __init__(self):
         self.state = "starting"
@@ -6273,6 +6549,13 @@ class Worker:
         self.agents = {}
         self.agents_at = 0
         self.cancel = threading.Event()
+        self.manual_preflight_cancel = threading.Event()
+        self.boot_id = secrets.token_hex(8)
+        self.preflight_seq = 0
+        self.preflight_protocol = MANUAL_PREFLIGHT_PROTOCOL
+        self.manual_preflight_supported = True
+        self.manual_preflight_cleanup = None
+        self.manual_preflight_next_at = 0.0
         self.proc = None
         self.lock = threading.Lock()
         self.ready_at = 0
@@ -6292,6 +6575,8 @@ class Worker:
         self.active_balance_file = None
         self.active_opencode_balance_file = None
         self.interpretation = None
+        self.generation = None
+        self.lease_token = None
         self.ready_probe = None
         self.ready_probe_at = 0
         # 部署更新执行器文件后，空闲时自行退出，由 systemd 重启加载新版本（不打断进行中的讨论）
@@ -7102,7 +7387,8 @@ class Worker:
         try:
             api("POST", "/internal/worker/heartbeat", {
                 "version": VERSION, "host": socket.gethostname(), "state": self.state, "message": self.message,
-                "preflight": self.preflight, "agents": self.agent_versions(), "activity": self.activity_snapshot(),
+                "preflight": self.preflight, "preflightProtocol": self.preflight_protocol, "preflightSeq": self.preflight_seq,
+                "agents": self.agent_versions(), "activity": self.activity_snapshot(),
                 "discussion": self.discussion_version(),
                 "modelConfig": {"protocol": 2, "hostModel": CLAUDE_MODEL, "hostEffort": "",
                                 "actualHostModel": self.init_model, "active": (self.model_config or {}).get("id", "")},
@@ -7132,6 +7418,7 @@ class Worker:
 
     def stop_current(self):
         self.cancel.set()
+        self.manual_preflight_cancel.set()
         with self.lock:
             p = self.proc
         if p:
@@ -7162,17 +7449,45 @@ class Worker:
         while time.time() < until:
             if self.cancel.is_set():
                 raise Cancelled()
-            time.sleep(min(60, max(1, until - time.time())))
+            remaining = until - time.time()
+            if remaining <= 0:
+                break
+            # 等待恢复期间按轻量间隔尝试领取手工额度刷新；自动复查仍优先，探测受 until 截止约束。
+            if self.topic and remaining > PREFLIGHT_POLL_SEC * 2 and self.manual_preflight_supported:
+                try:
+                    self.poll_manual_preflight(worker_state="waiting", wait_until=until)
+                except Cancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — 手工刷新失败不能影响原有等待与自动复查
+                    log(f"手工额度刷新失败：{exc}")
+            if self.cancel.is_set():
+                raise Cancelled()
+            assert_contained()
+            # 分片等待：待办窗口仅 60 秒，整段睡到 until 会让刷新在下次领取前过期。
+            time.sleep(max(0, min(PREFLIGHT_POLL_SEC, until - time.time())))
+        # 等待结束（含手工任务隔离破坏）后，调用方即将启动自动预检或重试模型：隔离未确认时必须停调度。
+        blocked = isolation_blocked()
+        if blocked:
+            self.state, self.message = "blocked", blocked
+            raise IsolationBroken(blocked)
 
     # ----- 翻译解读：共享隔离门禁、按能力就绪探测与单 Runner 执行 -----
-    def check_shared_ready(self):
-        """每次轮询前必检、不缓存：cgroup 回收隔离与模型用户启动器可用性。"""
+    def check_shared_ready(self, deadline=None):
+        """每次轮询前必检、不缓存：cgroup 回收隔离与模型用户启动器可用性。
+        deadline 为单调时钟截止（手工预检传入），探测超时受剩余预算约束。"""
         blocked = isolation_blocked()
         if blocked:
             return blocked
         if AGENT_USER:
+            timeout = 30.0
+            cancelled = None
+            if deadline is not None:
+                timeout = min(30.0, self._manual_remaining(deadline))
+                if timeout <= 0.5:
+                    return "手工额度检查剩余时间不足"
+                cancelled = lambda: self._manual_cancelled(deadline)
             try:
-                check = run_agent(["sh", "-c", "command -v sh >/dev/null"], timeout=30)
+                check = run_agent(["sh", "-c", "command -v sh >/dev/null"], timeout=timeout, cancelled=cancelled)
                 if check.returncode:
                     return "模型用户启动器不可用，请检查 sudo 授权与部署配置"
             except IsolationBroken as exc:
@@ -7269,8 +7584,9 @@ class Worker:
             normalized["models"] = normalized_models
         return normalized
 
-    def _interpretation_balance_payload(self, route):
-        """只查询冻结路由所属账户的余额，返回不含密钥的临时快照数据。"""
+    def _interpretation_balance_payload(self, route, deadline=None, cancelled=None):
+        """只查询冻结路由所属账户的余额，返回不含密钥的临时快照数据。
+        手工预检传入绝对截止与取消回调，慢响应不得越过总预算。"""
         rid = str(route.get("id") or "")
         endpoint = str(route.get("endpoint") or "")
         if "opencode" in rid or "opencode" in endpoint:
@@ -7279,13 +7595,24 @@ class Worker:
             kind = "deepseek"
         else:
             return None, None
+        remaining = _deadline_remaining(deadline)
+        if remaining is not None and remaining <= 0:
+            raise Cancelled()
         secret = load_route_secret(route.get("credentialRef", ""), rid)
         if not secret:
             return kind, {"status": "failed", "code": "missing_credential", "error": "冻结路由凭据缺失"}
         if kind == "deepseek":
-            data, err = fetch_deepseek_balance(secret, endpoint=route.get("endpoint", "https://api.deepseek.com"))
+            data, err = fetch_deepseek_balance(secret, endpoint=route.get("endpoint", "https://api.deepseek.com"),
+                                               timeout=min(10.0, remaining) if remaining is not None else 10,
+                                               deadline=deadline, cancelled=cancelled)
         else:
-            data, err = fetch_opencode_balance(secret, endpoint=route.get("endpoint", "https://opencode.ai"))
+            data, err = fetch_opencode_balance(secret, endpoint=route.get("endpoint", "https://opencode.ai"),
+                                               timeout=min(10.0, remaining) if remaining is not None else 10,
+                                               deadline=deadline, cancelled=cancelled)
+        if cancelled is not None and cancelled():
+            raise Cancelled()
+        if _deadline_remaining(deadline) is not None and _deadline_remaining(deadline) <= 0:
+            raise Cancelled()
         if not data:
             # 上游错误正文可能回显请求凭据，只保留固定状态与 HTTP 数字码。
             payload = {"status": "failed", "code": "balance_query_failed", "error": "冻结路由余额查询失败"}
@@ -7296,16 +7623,21 @@ class Worker:
         return kind, {"status": "ok", "balance": sanitize_balance_snapshot(data)}
 
 
-    def _balance_exhausted(self, kind, payload):
+    def _balance_exhausted(self, kind, payload, *, strict=False):
+        def unknown(reason):
+            if strict:
+                raise RuntimeError("冻结路由余额查询失败或结果无法核验")
+            return True, reason
+
         if not isinstance(payload, dict) or payload.get("status") != "ok":
-            return True, "冻结路由账户余额查询失败或结果不可用"
+            return unknown("冻结路由账户余额查询失败或结果不可用")
         bal = payload.get("balance") or {}
         if not isinstance(bal, dict) or not bal:
-            return True, "冻结路由账户余额结构无效或缺失"
+            return unknown("冻结路由账户余额结构无效或缺失")
         if kind == "opencode":
             parsed = parse_opencode_balance(bal)
             if not isinstance(parsed, dict):
-                return True, "OpenCode 冻结路由账户余额结构无法解析"
+                return unknown("OpenCode 冻结路由账户余额结构无法解析")
             if parsed.get("type") == "wallet_balance":
                 if parsed.get("is_available") is False:
                     return True, "OpenCode 冻结路由账户余额不可用"
@@ -7314,41 +7646,61 @@ class Worker:
             if status in OPENCODE_BLOCKING_STATUSES or parsed.get("limit_reached") is True or parsed.get("is_available") is False:
                 return True, "OpenCode 冻结路由账户余额不可用"
             if status not in ("ok", "warning"):
-                return True, "OpenCode 冻结路由账户余额状态未知"
+                return unknown("OpenCode 冻结路由账户余额状态未知")
         else:
             if bal.get("is_available") is False:
                 return True, "DeepSeek 冻结路由账户余额不可用"
+            if strict and bal.get("is_available") is not True:
+                return unknown("DeepSeek 冻结路由账户可用状态无效")
             infos = bal.get("balance_infos")
             if not isinstance(infos, list) or not infos:
-                return True, "DeepSeek 冻结路由账户余额结构缺失"
-            total, parsed = 0.0, False
+                return unknown("DeepSeek 冻结路由账户余额结构缺失")
+            total, parsed = (-math.inf if strict else 0.0), False
             for info in infos:
                 try:
-                    total += float(info.get("total_balance", "0") or 0)
+                    value = float(info["total_balance"]) if strict else float(info.get("total_balance", "0") or 0)
+                    if strict and not math.isfinite(value):
+                        return unknown("DeepSeek 冻结路由账户余额结构无效")
+                    # 锁定预检脚本按余额最高的币种判断，手工检查保持同口径。
+                    total = max(total, value) if strict else total + value
                     parsed = True
-                except (TypeError, ValueError):
+                except (KeyError, TypeError, ValueError):
+                    if strict:
+                        return unknown("DeepSeek 冻结路由账户余额结构无效")
                     continue
             if not parsed:
-                return True, "DeepSeek 冻结路由账户余额结构无效"
+                return unknown("DeepSeek 冻结路由账户余额结构无效")
             if parsed and total <= 0:
                 return True, "DeepSeek 冻结路由账户余额耗尽"
         return False, ""
 
-    def run_interpretation_preflight(self, wd, runner):
-        """仅对管理员指定的单一 Runner 运行锁定 quota-preflight.sh；额度不足时等待复查。"""
+    def run_interpretation_preflight(self, wd, runner, manual=None):
+        """仅对管理员指定的单一 Runner 运行锁定 quota-preflight.sh；额度不足时等待复查。
+        manual 非空时只执行一次探测并按本轮结果返回，不修改 self.preflight、不进入等待。"""
         runner_type = runner.get("runnerType")
         if runner_type not in ("claude", "codex", "agy", "opencode"):
             raise RuntimeError("翻译解读执行器无效")
+        # 手工任务只观察本轮关联的议题取消信号（由调用方打包进 cancelled），不得沿用上一议题残留的 self.cancel。
+        cancel_check = (manual.get("cancelled") or (lambda: False)) if manual else self.cancel.is_set
         script = HOME / "scripts" / "quota-preflight.sh"
         if not script.is_file():
             raise RuntimeError("讨论组项目缺少 scripts/quota-preflight.sh，无法执行定向额度预检")
         binary = CLAUDE_BIN if runner_type == "claude" else ("codex" if runner_type == "codex" else ("agy" if runner_type == "agy" else "opencode"))
+        child = quota_child_env()
+        if manual and manual.get("tmpdir"):
+            child["TMPDIR"] = manual["tmpdir"]
         # 生产部署把 CLI 安装在 AGENT_USER 家目录，只有模型启动器会补齐 PATH：必须在模型用户边界核查。
+        probe_timeout = 30.0
+        if manual and manual.get("deadline"):
+            remaining = self._manual_remaining(manual.get("deadline"))
+            if remaining <= 0.5:
+                raise Cancelled()
+            probe_timeout = min(30.0, remaining)
         try:
             probe = run_agent(interpretation_agent_command(["sh", "-c", f"command -v {shlex.quote(binary)} >/dev/null"]),
-                              timeout=30, env=quota_child_env(), cancelled=self.cancel.is_set)
+                              timeout=probe_timeout, env=child, cancelled=cancel_check)
         except (OSError, subprocess.SubprocessError) as exc:
-            if self.cancel.is_set():
+            if cancel_check():
                 raise Cancelled() from exc
             raise RuntimeError(f"无法在模型用户环境检查 {binary}：{exc}") from None
         if probe.returncode:
@@ -7369,20 +7721,23 @@ class Worker:
             balance_payload = None
             balance_exhausted, balance_reason = False, ""
             try:
-                if self.cancel.is_set():
+                if cancel_check():
                     raise Cancelled()
                 if compat:
-                    balance_kind, balance_payload = self._interpretation_balance_payload(route)
+                    balance_kind, balance_payload = self._interpretation_balance_payload(
+                        route, deadline=(manual or {}).get("deadline"), cancelled=cancel_check)
                     if balance_kind:
                         round_balance_file = wd / "sota" / f"interp-{balance_kind}-balance-{secrets.token_hex(8)}.json"
                         try:
                             safe_write(wd, "sota", round_balance_file.name,
                                        data=json.dumps(balance_payload, ensure_ascii=False, indent=2))
-                        except OSError:
+                        except OSError as exc:
+                            if manual:
+                                raise RuntimeError("写入 Runner 冻结余额文件失败") from exc
                             round_balance_file = None
                         if balance_payload.get("http_code") in (401, 403) or balance_payload.get("code") == "missing_credential":
                             raise RuntimeError("冻结的兼容路由凭据缺失或失效，请管理员重新配置")
-                        balance_exhausted, balance_reason = self._balance_exhausted(balance_kind, balance_payload)
+                        balance_exhausted, balance_reason = self._balance_exhausted(balance_kind, balance_payload, strict=bool(manual))
                         if round_balance_file:
                             env_name = "DEEPSEEK_BALANCE_FILE" if balance_kind == "deepseek" else "OPENCODE_BALANCE_FILE"
                             balance_args = [f"{env_name}={round_balance_file}"]
@@ -7392,11 +7747,16 @@ class Worker:
                     pass
                 if balance_exhausted:
                     # 进入等待前先把本轮账户判定与检查时间写入 Claude 快照，避免后台继续显示旧的可用记录。
-                    self.preflight = merge_preflight_snapshot(
-                        self.preflight,
+                    exhausted_snapshot = merge_preflight_snapshot(
+                        None,
                         {"providers": {target_detail: {"level": 2, "label": LABEL[2], "lines": [balance_reason]}},
                          "conclusion": balance_reason},
                         checked_providers=[target_detail], at=now_iso(), stage="interpret", code=1)
+                    if manual:
+                        return {"code": 1, "snapshot": exhausted_snapshot, "target": target_detail}
+                    self.preflight = merge_preflight_snapshot(
+                        self.preflight, exhausted_snapshot, checked_providers=[target_detail],
+                        at=now_iso(), stage="interpret", code=1)
                     until = time.time() + RECHECK_SEC
                     self.state, self.message = "waiting", "等待额度（翻译解读）"
                     self.report("wait", f"{balance_reason}，额度恢复后自动继续。", stage="interpret",
@@ -7416,17 +7776,31 @@ class Worker:
                     extra_env.append(f"OPENCODE_SPECS={runner.get('modelId') or ''}")
                 assignments = [f"QUOTA_RESULT_FILE={result_file}", f"QUOTA_SEATS_FILE={wd / 'sota' / 'interp-plan.json'}",
                                *balance_args, *extra_env]
+                if manual and manual.get("tmpdir"):
+                    # sudo/启动器会重置环境：必须在切换 UID 后、经解释器白名单显式写入任务产物区。
+                    assignments.append(f"TMPDIR={manual['tmpdir']}")
+                    assignments.append("SOTA_PREFLIGHT_MANUAL=1")
+                if manual and manual.get("opencode_wrapper"):
+                    # 调度器持有的包装器：经启动器重设 PATH 后，在模型侧把任务 bin 前置。
+                    assignments.append(f"SOTA_OPENCODE_WRAPPER={manual['opencode_wrapper']}")
                 args = interpretation_agent_command(
                     ["bash", str(script), "--seats-config", str(wd / "sota" / "interp-seats.json"),
                      "--providers", runner_type, *extra_args], assignments, standalone_opencode=runner_type == "opencode")
+                if cancel_check():
+                    raise Cancelled()
                 try:
-                    proc = run_agent(args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME),
-                                     env=quota_child_env(), cancelled=self.cancel.is_set)
-                    if self.cancel.is_set():
+                    run_timeout = PREFLIGHT_TIMEOUT_SEC
+                    if manual:
+                        remaining = self._manual_remaining(manual.get("deadline"))
+                        if remaining <= 0.5:
+                            raise Cancelled()
+                        run_timeout = min(PREFLIGHT_TIMEOUT_SEC, remaining)
+                    proc = run_agent(args, timeout=run_timeout, cwd=str(HOME), env=child, cancelled=cancel_check)
+                    if cancel_check():
                         raise Cancelled()
                     out, code = proc.stdout + proc.stderr, proc.returncode
                 except subprocess.TimeoutExpired as exc:
-                    if self.cancel.is_set():
+                    if cancel_check():
                         raise Cancelled() from exc
                     out, code = "额度检查超时\n", 5
                 try:
@@ -7442,9 +7816,17 @@ class Worker:
                 parsed = parse_preflight_verdict(raw_text, [runner_type]) if raw_text else None
                 attrs = parsed or {}
                 snapshot_parsed = parse_preflight(out, attrs if isinstance(attrs, dict) and not attrs.get("scope_error") else None)
-                self.preflight = merge_preflight_snapshot(self.preflight, snapshot_parsed,
+                round_snapshot = merge_preflight_snapshot(None, snapshot_parsed,
                                                           checked_providers=[target_detail],
                                                           at=now_iso(), stage="interpret", code=code)
+                if not manual:
+                    self.preflight = merge_preflight_snapshot(self.preflight, snapshot_parsed,
+                                                              checked_providers=[target_detail],
+                                                              at=now_iso(), stage="interpret", code=code)
+                else:
+                    # 手工路径不得在站点确认前改写本地快照；未完成或异常由调用方映射为 failed。
+                    if code == 5 or (isinstance(raw_obj, dict) and raw_obj.get("incomplete")) or (parsed and parsed.get("incomplete")):
+                        return {"code": 5, "snapshot": round_snapshot, "target": target_detail, "parsed": parsed, "incomplete": True}
                 # 脚本超时/中断（退出码 5）时不保证写出 seat_level：先按“未完成”等待，不能当失败直接终止。
                 if code == 5 or (isinstance(raw_obj, dict) and raw_obj.get("incomplete")) or (parsed and parsed.get("incomplete")):
                     until = time.time() + RECHECK_SEC
@@ -7497,6 +7879,14 @@ class Worker:
                                                                               "每周用量：", "每月用量："))]
                         if not fields or fields != reported:
                             raise RuntimeError("兼容 Claude 定向预检的周期用量或钱包余额与冻结账户不一致，拒绝放行")
+                if manual:
+                    if level >= 2 and runner_type == "opencode":
+                        fatal = next((line for line in lines if any(text in line for text in (
+                            "上游认证失败或未登录", "探测执行失败", "探测返回错误", "未找到 opencode"
+                        ))), None)
+                        if fatal:
+                            raise RuntimeError(f"OpenCode 定向预检失败：{fatal}")
+                    return {"code": code, "snapshot": round_snapshot, "target": target_detail, "parsed": parsed}
                 effective_level = max(level, parsed["levels"]["quota_level"])
                 if effective_level >= 2:
                     if runner_type == "opencode":
@@ -7721,10 +8111,16 @@ class Worker:
                                 f"定向预检反复放行但执行期连续 {quota_retries} 次报告额度不足，停止任务：{failure}"
                             )
                         until = time.time() + RECHECK_SEC
-                        self.report("wait", "执行器报告额度不足，稍后重新预检并继续。", stage="interpret",
-                                    progress=self.progress(wd, current="interpret",
-                                                           waiting={"until": iso(until), "reason": "执行期额度不足"}))
-                        self.sleep_until(until)
+                        # 执行期额度等待没有模型子进程，心跳必须与暂停状态一致，后台才允许手工复核恢复。
+                        saved_state, saved_message = self.state, self.message
+                        self.state, self.message = "waiting", "等待额度（翻译解读）"
+                        try:
+                            self.report("wait", "执行器报告额度不足，稍后重新预检并继续。", stage="interpret",
+                                        progress=self.progress(wd, current="interpret",
+                                                               waiting={"until": iso(until), "reason": "执行期额度不足"}))
+                            self.sleep_until(until)
+                        finally:
+                            self.state, self.message = saved_state, saved_message
                         self.run_interpretation_preflight(wd, runner)
                         attempt -= 1
                         continue
@@ -7784,14 +8180,475 @@ class Worker:
             self.state, self.message = "idle", "空闲，等待议题"
 
     # ----- 额度检查：沿用讨论组的脚本与阈值，执行器只负责按结论等待并展示状态 -----
-    def run_preflight(self, wd, stage):
-        if self.active_balance_file:
+    # ----- 后台手工额度刷新：轻量领取、租约复核、隔离目录单次预检与结果提交 -----
+    def _manual_remaining(self, deadline):
+        if callable(deadline):
+            deadline = deadline()
+        return max(0.0, float(deadline) - time.monotonic())
+
+    def _manual_probe_deadline(self, job, start_mono, wait_until=None):
+        """从发起领取前的单调时钟起算准备与探测预算，再按站点实际租期与自动复查期限收紧。"""
+        limit = float(start_mono) + MANUAL_PREFLIGHT_BUDGET_SEC
+        try:
+            lease_sec = float(job.get("leaseRemainingSec"))
+        except (TypeError, ValueError):
+            lease_sec = None
+        if lease_sec is not None:
+            # 以发起领取前的单调时钟起算：站点生成租期后到本地收到响应之间的往返时间同样消耗预算。
+            limit = min(limit, float(start_mono) + max(0.0, lease_sec - MANUAL_PREFLIGHT_RETURN_RESERVE_SEC))
+        else:
+            lease_until = str(job.get("leaseUntil") or "")
+            if lease_until:
+                try:
+                    remaining = datetime.fromisoformat(lease_until.replace("Z", "+00:00")).timestamp() - time.time()
+                    limit = min(limit, time.monotonic() + max(0.0, remaining - MANUAL_PREFLIGHT_RETURN_RESERVE_SEC))
+                except ValueError:
+                    pass
+        if wait_until:
+            limit = min(limit, time.monotonic() + max(0.0, float(wait_until) - time.time() - MANUAL_PREFLIGHT_WAIT_RESERVE_SEC))
+        return limit
+
+    def _manual_cancelled(self, deadline):
+        if self.manual_preflight_cancel.is_set() or self._manual_remaining(deadline) <= 0:
+            return True
+        try:
+            assert_contained()
+        except IsolationBroken:
+            return True
+        event = getattr(self, "_manual_cancel_event", None)
+        if event is not None and event.is_set():
+            return True
+        # 只观察本轮任务开始时所关联议题的取消信号；空闲时不得沿用上一议题残留的 self.cancel。
+        topic_event = getattr(self, "_manual_topic_cancel", None)
+        topic_id = getattr(self, "_manual_topic_id", None)
+        if topic_event is not None and topic_event.is_set() and self.topic and self.topic.get("id") == topic_id:
+            return True
+        return False
+
+    @staticmethod
+    def _lease_result(value):
+        if isinstance(value, tuple) and len(value) == 2:
+            return (value[0] is True, value[1])
+        return (bool(value), None)
+
+    @staticmethod
+    def _tighten_deadline(deadline, lease_remaining):
+        try:
+            remaining = float(lease_remaining)
+        except (TypeError, ValueError):
+            return deadline
+        return min(deadline, time.monotonic() + max(0.0, remaining - MANUAL_PREFLIGHT_RETURN_RESERVE_SEC))
+
+    def _manual_lease_active(self, job, deadline):
+        timeout = self._manual_remaining(deadline)
+        if timeout <= 0:
+            return (False, None)
+        try:
+            reply = api("POST", "/internal/worker/preflight/lease", {
+                "id": job.get("id"), "token": job.get("token"), "generation": job.get("generation"),
+            }, timeout=min(10.0, timeout), deadline=deadline,
+                cancelled=lambda: self._manual_cancelled(deadline))
+            return (reply.get("active") is True, reply.get("leaseRemainingSec"))
+        except ApiError as exc:
+            log(f"手工额度刷新租约复核失败：{exc}")
+            return (False, None)
+
+    def _watch_manual_lease(self, job, state, stop, cancel_event):
+        """短步长巡检：以最后一次成功确认 + 15 秒为 Fail-Closed 上限，并只收紧截止时间。"""
+        step = max(0.5, min(MANUAL_PREFLIGHT_POLL_SEC, MANUAL_PREFLIGHT_CONFIRM_MAX_SEC / 3))
+        while not stop.wait(step):
+            now = time.monotonic()
+            last = state.get("last_confirmed", now)
+            hard = min(last + MANUAL_PREFLIGHT_CONFIRM_MAX_SEC, state["return_deadline"])
+            if now >= hard or self._manual_remaining(state["deadline"]) <= 0:
+                cancel_event.set()
+                return
+            lease_deadline = lambda: min(state["deadline"], hard) if not stop.is_set() else 0
+            active, remaining = self._lease_result(self._manual_lease_active(job, lease_deadline))
+            if not active:
+                cancel_event.set()
+                return
+            confirmed = time.monotonic()
+            state["last_confirmed"] = confirmed
+            state["deadline"] = self._tighten_deadline(state["deadline"], remaining)
+            try:
+                state["return_deadline"] = min(state["return_deadline"],
+                                               confirmed + max(0.0, float(remaining)))
+            except (TypeError, ValueError):
+                pass
+
+    def _manual_model_probe(self, args, deadline):
+        timeout = self._manual_remaining(deadline)
+        if self._manual_cancelled(deadline):
+            raise Cancelled()
+        return run_agent(interpretation_agent_command(args), timeout=min(30.0, timeout),
+                         env=quota_child_env(), cancelled=lambda: self._manual_cancelled(deadline))
+
+    def _manual_prepare_root(self, run_id):
+        """生产任务根放在模型用户不能替换的既有快照目录下。"""
+        parent = MODEL_CONFIG_DIR if AGENT_USER else Path(os.path.realpath(HOME))
+        if AGENT_USER:
+            agent = pwd.getpwnam(AGENT_USER)
+            problem = root_replaceable_by(parent, agent.pw_uid, set(os.getgrouplist(AGENT_USER, agent.pw_gid)))
+            if problem:
+                raise UnsafePath(problem)
+        parent_fd = _walk_nofollow(parent)
+        try:
+            metadata = os.fstat(parent_fd)
+            if AGENT_USER and (metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022):
+                raise UnsafePath("手工预检父目录必须由调度器持有并禁止模型用户写入")
+            base_fd = safe_private_dir(parent_fd, ".sota-preflight", 0o2750)
+        finally:
+            os.close(parent_fd)
+        root_fd = None
+        try:
+            root_fd = safe_private_dir(base_fd, run_id, 0o2750)
+            os.close(safe_private_dir(root_fd, "artifacts", 0o2770))
+            os.close(safe_private_dir(root_fd, "bin", 0o2750))
+        except Exception:
+            if root_fd is not None:
+                os.close(root_fd)
+                _remove_tree_at(base_fd, run_id)
+            os.close(base_fd)
+            raise
+        st = os.fstat(root_fd)
+        return ManualRoot(parent / ".sota-preflight" / run_id, base_fd, root_fd, (st.st_dev, st.st_ino))
+
+    def _manual_cleanup_root(self, root, *, wait_until=None):
+        """确认隔离后清理，等待态为自动复查留出进程回收时间。"""
+        assert_contained()
+        try:
+            st = os.stat(root.name, dir_fd=root.base_fd, follow_symlinks=False)
+            if (st.st_dev, st.st_ino) != root.identity:
+                raise UnsafePath("手工预检任务目录身份已变化")
+            _remove_tree_at(root.base_fd, root.name)
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            pass
+        timeout = 15.0
+        if wait_until is not None:
+            timeout = min(timeout, float(wait_until) - time.time() - MANUAL_PREFLIGHT_WAIT_RESERVE_SEC)
+            if timeout < 1.0:
+                return False
+        deadline = time.monotonic() + timeout
+        # 锁定脚本的 mktemp 子目录属于模型 UID。只让该 UID 清理本任务的可写产物区。
+        artifacts = root / "artifacts"
+        r = run_agent(interpretation_agent_command(
+            ["find", "-P", str(artifacts), "-mindepth", "1", "-delete"]),
+            timeout=timeout, env=quota_child_env(),
+            cancelled=lambda: time.monotonic() >= deadline or (wait_until is not None and self.cancel.is_set()))
+        if r.returncode:
+            return False
+        _remove_tree_at(root.base_fd, root.name)
+        return True
+
+    def _retry_manual_cleanup(self, *, wait_until=None):
+        root = self.manual_preflight_cleanup
+        if root is None:
+            return
+        try:
+            if self._manual_cleanup_root(root, wait_until=wait_until):
+                root.close()
+                self.manual_preflight_cleanup = None
+        except (OSError, subprocess.SubprocessError, Cancelled) as exc:
+            log(f"清理手工额度检查目录失败：{exc}")
+
+    def _manual_prepare_opencode(self, root, deadline, providers):
+        """首次租约确认后，以模型侧只读命令解析真实 CLI，再由调度器写受保护包装器。"""
+        if "opencode" not in (providers or []):
+            return None
+        if self._manual_cancelled(deadline):
+            raise Cancelled()
+        probe = self._manual_model_probe(["sh", "-c", "command -v opencode; opencode --version"], deadline)
+        lines = [line.strip() for line in (probe.stdout or "").splitlines() if line.strip()]
+        version = "\n".join(lines[1:]) + "\n" + (probe.stderr or "")
+        match = re.search(_OPENCODE_VERSION_PATTERN, version, re.I)
+        if self._manual_cancelled(deadline):
+            raise Cancelled()
+        if probe.returncode or not match:
+            raise RuntimeError("无法在模型用户环境核验 OpenCode 版本，拒绝启动手工探测")
+        if int(match.group(1)) < 2:
+            return None
+        cli_path = lines[0] if lines else ""
+        if not cli_path.startswith("/"):
+            raise RuntimeError("无法核验 OpenCode 绝对路径，拒绝启动手工探测")
+        resolved_cli = os.path.realpath(cli_path)
+        root_path = os.path.realpath(str(root.path))
+        if resolved_cli == root_path or resolved_cli.startswith(root_path + os.sep):
+            raise RuntimeError("OpenCode 命令位于任务目录内，拒绝递归调用自身")
+        bin_fd = os.open("bin", _DIR_FLAGS, dir_fd=root.root_fd)
+        try:
+            wfd = os.open("opencode", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          0o750, dir_fd=bin_fd)
+            with os.fdopen(wfd, "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\nif [ "${1:-}" = run ]; then shift; set -- run --standalone "$@"; fi\n'
+                        'exec ' + shlex.quote(resolved_cli) + ' "$@"\n')
+                f.flush()
+                os.fchmod(f.fileno(), 0o750)
+        finally:
+            os.close(bin_fd)
+        return root / "bin" / "opencode"
+
+    def poll_manual_preflight(self, worker_state, skip_topic_priority=False, wait_until=None):
+        """空闲或 waiting 时轻量领取一次手工刷新；普通议题与自动复查仍优先。"""
+        if isolation_blocked() is not None:
+            return None
+        now = time.time()
+        if now < self.manual_preflight_next_at:
+            return None
+        self.manual_preflight_next_at = now + PREFLIGHT_POLL_SEC
+        self._retry_manual_cleanup(wait_until=wait_until)
+        if self.manual_preflight_cleanup is not None:
+            return None
+        start_mono = time.monotonic()
+        claim_timeout = min(10.0, MANUAL_PREFLIGHT_BUDGET_SEC)
+        if wait_until:
+            # waiting 态先留足 cgroup 回收时间，余额不足时不发起手工领取。
+            claim_timeout = min(claim_timeout, max(0.0, float(wait_until) - time.time() - MANUAL_PREFLIGHT_WAIT_RESERVE_SEC))
+            if claim_timeout < 1.0:
+                return None
+        claim_deadline = start_mono + claim_timeout
+        if skip_topic_priority:
+            self._manual_skip_once_next = False
+        try:
+            reply = api("POST", "/internal/worker/preflight/claim", {
+                "protocol": MANUAL_PREFLIGHT_PROTOCOL, "bootId": self.boot_id,
+                "workerState": worker_state, "skipTopicPriority": bool(skip_topic_priority),
+            }, timeout=claim_timeout, deadline=claim_deadline)
+        except ApiError as exc:
+            if exc.status == 404:
+                self.manual_preflight_supported = False
+                log("站点尚未提供手工额度刷新接口，已跳过（升级站点后自动恢复）")
+            else:
+                log(f"领取手工额度刷新失败：{exc}")
+            return None
+        if reply.get("queuedTopicHint"):
+            return "queued"
+        job = reply.get("job")
+        if not job:
+            return None
+        self.process_preflight_job(job, start_mono=start_mono, wait_until=wait_until)
+        return "job"
+
+    def _submit_manual_preflight(self, job, entries, error=None, deadline=None):
+        timeout = 20.0
+        if deadline is not None:
+            timeout = min(timeout, self._manual_remaining(deadline))
+            if timeout <= 0.5:
+                # 临近自动复查或租期到期：不再阻塞回报，由站点按租约到期收口。
+                return False
+        body = {
+            "id": job.get("id"), "token": job.get("token"), "generation": job.get("generation"),
+            "status": "failed" if error else "completed",
+            "error": (str(error)[:300] if error else None),
+            "providers": entries if not error else None,
+        }
+        if job.get("mode") == "discussion":
+            body["discussionConfigKey"] = job.get("discussionConfigKey")
+        try:
+            reply = api("POST", "/internal/worker/preflight/result", body, timeout=timeout,
+                        deadline=deadline)
+        except ApiError as exc:
+            log(f"提交手工额度刷新结果失败：{exc}")
+            return False
+        if reply.get("preflight"):
+            self.preflight = reply["preflight"]
+        if isinstance(reply.get("preflightSeq"), int):
+            self.preflight_seq = reply["preflightSeq"]
+        return True
+
+    def _manual_return_deadline(self, job, wait_until=None, start_mono=None):
+        """回报截止不得晚于实际租期与自动复查期限；探测结束后的回收与回报可使用预留时间。"""
+        now = time.monotonic()
+        origin = float(start_mono) if start_mono is not None else now
+        limit = origin + MANUAL_PREFLIGHT_BUDGET_SEC + MANUAL_PREFLIGHT_RETURN_RESERVE_SEC
+        try:
+            # 租期从站点事务生成，按发起领取前的单调时钟起算可避免把请求往返时间算进可用租期。
+            limit = min(limit, origin + max(0.0, float(job.get("leaseRemainingSec"))))
+        except (TypeError, ValueError):
+            lease_until = str(job.get("leaseUntil") or "")
+            if lease_until:
+                try:
+                    remaining = datetime.fromisoformat(lease_until.replace("Z", "+00:00")).timestamp() - time.time()
+                    limit = min(limit, origin + max(0.0, remaining))
+                except ValueError:
+                    pass
+        if wait_until:
+            limit = min(limit, now + max(0.0, float(wait_until) - time.time()))
+        return limit
+
+    def _manual_restore_context(self, topic_cancel, topic_id):
+        self._manual_topic_cancel = topic_cancel
+        self._manual_topic_id = topic_id
+        self._manual_cancel_event = None
+
+    def process_preflight_job(self, job, start_mono=None, wait_until=None):
+        if start_mono is None:
+            start_mono = time.monotonic()
+        probe_deadline = self._manual_probe_deadline(job, start_mono, wait_until)
+        return_deadline = self._manual_return_deadline(job, wait_until, start_mono=start_mono)
+        if self._manual_remaining(probe_deadline) <= 0 or self._manual_remaining(return_deadline) <= 0:
+            return
+        saved_state, saved_message = self.state, self.message
+        saved_config, saved_seats = self.model_config, self.seats_file
+        saved_topic_cancel = getattr(self, "_manual_topic_cancel", None)
+        saved_topic_id = getattr(self, "_manual_topic_id", None)
+        cancel_event = threading.Event()
+        self._manual_cancel_event = cancel_event
+        self._manual_topic_cancel = self.cancel if self.topic else None
+        self._manual_topic_id = (self.topic or {}).get("id")
+        self.manual_preflight_cancel.clear()
+        state = {"deadline": probe_deadline, "return_deadline": return_deadline,
+                 "last_confirmed": time.monotonic()}
+        active, remaining = self._lease_result(self._manual_lease_active(job, state["deadline"]))
+        if not active:
+            self._manual_restore_context(saved_topic_cancel, saved_topic_id)
+            return
+        if isinstance(remaining, (int, float)):
+            state["return_deadline"] = min(state["return_deadline"], start_mono + max(0.0, remaining))
+        # 首次确认可能因站内慢响应迟到：返回后必须再次核对截止与取消状态，迟到许可不得进入准备流程。
+        state["last_confirmed"] = time.monotonic()
+        state["deadline"] = self._tighten_deadline(state["deadline"], remaining)
+        if self._manual_remaining(state["deadline"]) <= 0 or self._manual_cancelled(state["deadline"]):
+            self._manual_restore_context(saved_topic_cancel, saved_topic_id)
+            return
+        run_id = secrets.token_hex(8)
+        root = None
+        broken = False
+        stop_watch = threading.Event()
+        # 巡检在首次确认后立即启动，覆盖就绪检查、版本探测与正式探测；后续确认只能收紧截止。
+        watcher = threading.Thread(target=self._watch_manual_lease,
+                                   args=(job, state, stop_watch, cancel_event), daemon=True)
+        watcher.start()
+        try:
+            # 首次确认租约后才做就绪检查、版本探测与目录准备；任何一步超期都不再启动子进程。
+            deadline = lambda: state["deadline"]
+            blocked = self.check_shared_ready(deadline=deadline)
+            if blocked:
+                raise RuntimeError(blocked)
+            if self._manual_remaining(state["deadline"]) <= 0 or self._manual_cancelled(state["deadline"]):
+                raise Cancelled()
+            root = self._manual_prepare_root(run_id)
+            wd = root / "artifacts"
+            wrapper = self._manual_prepare_opencode(root, deadline, job.get("targetProviders") or [])
+            # 准备和版本探测可能耗时：启动模型子进程前再复核一次租约与配置身份。
+            if self._manual_remaining(state["deadline"]) <= 0 or self._manual_cancelled(state["deadline"]):
+                raise Cancelled()
+            active, remaining = self._lease_result(self._manual_lease_active(job, deadline))
+            if not active:
+                raise Cancelled()
+            state["last_confirmed"] = time.monotonic()
+            state["deadline"] = self._tighten_deadline(state["deadline"], remaining)
+            try:
+                state["return_deadline"] = min(state["return_deadline"],
+                                               time.monotonic() + max(0.0, float(remaining)))
+            except (TypeError, ValueError):
+                pass
+            if self._manual_cancelled(deadline):
+                raise Cancelled()
+            self.state = "checking"
+            self.message = "手工额度检查中"
+            # 手工任务以 callable 暴露动态截止：巡检收紧后，后续步骤读取的是最新值。
+            manual = {"cancelled": lambda: self._manual_cancelled(state["deadline"]),
+                      "deadline": lambda: state["deadline"],
+                      "tmpdir": str(wd), "opencode_wrapper": wrapper}
+            if job.get("mode") == "runner":
+                binding = job.get("binding") or {}
+                runner = dict(binding)
+                runner["runnerType"] = job.get("runner")
+                result = self.run_interpretation_preflight(wd, runner, manual=manual)
+                if not result or result.get("incomplete") or result.get("code") == 5:
+                    raise RuntimeError("单 Runner 额度检查未完成")
+                target = result.get("target") or PREFLIGHT_PROVIDERS.get(job.get("runner"))
+                entry = (result.get("snapshot") or {}).get("providers", {}).get(target)
+                if not isinstance(entry, dict):
+                    raise RuntimeError("单 Runner 额度检查缺少目标结果")
+                entry = dict(entry)
+                entry["bindingKey"] = job.get("bindingKey")
+                entry["bindingSummary"] = job.get("bindingSummary")
+                entry["scopeKind"] = "runner"
+                entry.setdefault("checkedAt", now_iso())
+                entries = {target: entry}
+            else:
+                config = job.get("modelConfig")
+                if not isinstance(config, dict):
+                    raise RuntimeError("讨论配置缺失")
+                defaults = json.loads(MODEL_DEFAULTS.read_text())
+                seats = configured_seats(config, defaults)
+                safe_mkdirs(wd, "sota")
+                safe_write(wd, "sota", "manual-seats.json", data=json.dumps(seats, ensure_ascii=False))
+                self.model_config, self.seats_file = config, wd / "sota" / "manual-seats.json"
+                manual["providers"] = list(job.get("targetProviders") or [])
+                # 站点使用阶段类型名（council/write/final），执行器脚本需要真实阶段键（r1/draft/final）。
+                stage_key = {"council": "r1", "write": "draft", "final": "final"}.get(job.get("stage"))
+                if not stage_key:
+                    raise RuntimeError("手工额度检查的讨论阶段无效")
+                result = self.run_preflight(wd, stage_key, manual=manual)
+                if not result or result.get("incomplete") or result.get("code") == 5:
+                    raise RuntimeError("讨论阶段额度检查未完成")
+                if result.get("environment_failure"):
+                    raise RuntimeError(result.get("environment_failure") or "讨论阶段额度检查环境异常")
+                providers = (result.get("parsed") or {}).get("providers") or {}
+                entries = {}
+                for name in job.get("targetProviders") or []:
+                    target = PREFLIGHT_PROVIDERS.get(name)
+                    if not target or not isinstance(providers.get(target), dict):
+                        raise RuntimeError("讨论阶段额度检查缺少目标结果")
+                    entry = dict(providers[target])
+                    entry["bindingKey"] = None
+                    entry["scopeKind"] = "discussion"
+                    entry.setdefault("checkedAt", now_iso())
+                    entries[target] = entry
+            if self._manual_cancelled(state["deadline"]):
+                raise Cancelled()
+            # 回报使用独立于探测预算的 return_deadline，探测在末段完成的有效结果不会被丢弃。
+            self._submit_manual_preflight(job, entries, deadline=state["return_deadline"])
+        except IsolationBroken as exc:
+            broken = True
+            log(f"手工额度检查隔离未确认：{exc}")
+            self.state, self.message = "blocked", f"模型进程未回收，已暂停额度检查：{exc}"
+        except Cancelled:
+            log("手工额度检查已取消，丢弃本轮结果")
+        except Exception as exc:  # noqa: BLE001 — 固定安全错误类别，不回显上游响应正文
+            log(f"手工额度检查失败：{exc}")
+            if not self._manual_cancelled(state["return_deadline"]):
+                self._submit_manual_preflight(job, None, error="手工额度检查失败",
+                                              deadline=state["return_deadline"])
+        finally:
+            stop_watch.set()
+            cancel_event.set()
+            if watcher.is_alive():
+                # stop 会使在途巡检立即失效，等待至多一个 HTTP 检查步长。
+                watcher.join(timeout=min(0.1, self._manual_remaining(state["return_deadline"])))
+            self.model_config, self.seats_file = saved_config, saved_seats
+            # 先回收任务目录，再复核隔离状态；清理超时按实际复查余量裁剪。
+            if root is not None:
+                self.manual_preflight_cleanup = root
+                try:
+                    self._retry_manual_cleanup(wait_until=wait_until)
+                except IsolationBroken:
+                    broken = True
+            try:
+                assert_contained()
+            except IsolationBroken as exc:
+                self.state, self.message = "blocked", f"模型进程未回收，已暂停额度检查：{exc}"
+            else:
+                if not broken:
+                    self.state, self.message = saved_state, saved_message
+            self._manual_restore_context(saved_topic_cancel, saved_topic_id)
+
+    def run_preflight(self, wd, stage, manual=None):
+        if manual and manual.get("cancelled") and manual["cancelled"]():
+            raise Cancelled()
+        if manual is None and self.active_balance_file:
             try:
                 Path(self.active_balance_file).unlink(missing_ok=True)
             except OSError:
                 pass
             self.active_balance_file = None
-        if self.active_opencode_balance_file:
+        if manual is None and self.active_opencode_balance_file:
             try:
                 Path(self.active_opencode_balance_file).unlink(missing_ok=True)
             except OSError:
@@ -7799,12 +8656,15 @@ class Worker:
             self.active_opencode_balance_file = None
         script = HOME / "scripts" / "quota-preflight.sh"
         if not script.is_file():
+            if manual:
+                raise RuntimeError("讨论组项目缺少 scripts/quota-preflight.sh，无法执行手工额度检查")
             self.report("info", "讨论组项目中没有 scripts/quota-preflight.sh，跳过额度检查", stage=stage, internal=True)
             return
         # 不加 --no-probe：该参数会同时跳过会消耗额度的兜底探测，首选查询失败时就无从判断。
         # 机器可读判定写入讨论目录（模型用户可写），读回时按不可信数据校验
         result_file = wd / "sota" / "preflight.json"
-        scope = preflight_scope(stage, self.model_config)
+        # 手工刷新按站点冻结的目标范围执行，不依赖 PREFLIGHT_SCOPED 的自动阶段语义。
+        scope = tuple(manual.get("providers") or []) if manual else preflight_scope(stage, self.model_config)
         extra_claude_models = set()
         if self.model_config:
             proto = self.model_config.get("protocol")
@@ -7842,6 +8702,9 @@ class Worker:
                 args.append("QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1")
         ds_route = self.get_active_deepseek_route(stage=stage)
         oc_route = self.get_active_opencode_route(stage=stage)
+        if manual and oc_route and "opencode" in scope:
+            # 锁定脚本在 Claude 兼容路由和原生 OpenCode 席位共用余额入口，无法证明账户归属。
+            raise RuntimeError("锁定脚本无法区分 Claude 兼容路由与 OpenCode 席位的额度账户")
         if extra_claude_models:
             args.append(f"QUOTA_EXTRA_CLAUDE_MODELS={','.join(sorted(extra_claude_models))}")
         args += ["bash", str(script)]
@@ -7862,13 +8725,13 @@ class Worker:
                 safe_unlink(wd, "sota", "opencode-balance.json")
             except OSError:
                 pass
-            if self.active_balance_file:
+            if manual is None and self.active_balance_file:
                 try:
                     Path(self.active_balance_file).unlink(missing_ok=True)
                 except OSError:
                     pass
                 self.active_balance_file = None
-            if self.active_opencode_balance_file:
+            if manual is None and self.active_opencode_balance_file:
                 try:
                     Path(self.active_opencode_balance_file).unlink(missing_ok=True)
                 except OSError:
@@ -7887,11 +8750,18 @@ class Worker:
             if ds_route:
                 secret = load_route_secret(ds_route.get("credentialRef", ""), ds_route.get("id", ""))
                 if secret:
-                    bal_data, bal_err = fetch_deepseek_balance(secret, endpoint=ds_route.get("endpoint", "https://api.deepseek.com"))
+                    remaining = self._manual_remaining(manual.get("deadline")) if manual and manual.get("deadline") else None
+                    if remaining is not None and remaining <= 0.5:
+                        raise Cancelled()
+                    bal_timeout = min(10.0, remaining) if remaining is not None else 10.0
+                    bal_data, bal_err = fetch_deepseek_balance(secret, endpoint=ds_route.get("endpoint", "https://api.deepseek.com"),
+                                                               timeout=bal_timeout,
+                                                               deadline=(manual or {}).get("deadline"),
+                                                               cancelled=(manual or {}).get("cancelled"))
                     if bal_data:
-                        payload = {"status": "ok", "balance": bal_data}
+                        payload = {"status": "ok", "balance": sanitize_balance_snapshot(bal_data) if manual else bal_data}
                     else:
-                        payload = {"status": "failed", "error": bal_err or "余额查询失败"}
+                        payload = {"status": "failed", "error": "冻结路由余额查询失败" if manual else (bal_err or "余额查询失败")}
                         m = re.search(r"HTTP\s+(\d+)", bal_err or "")
                         if m:
                             try:
@@ -7899,13 +8769,17 @@ class Worker:
                             except Exception:
                                 pass
                 else:
-                    payload = {"status": "failed", "error": f"未找到凭据：{ds_route.get('credentialRef') or ds_route.get('id')}"}
+                    payload = {"status": "failed", "error": "冻结路由凭据缺失" if manual else f"未找到凭据：{ds_route.get('credentialRef') or ds_route.get('id')}"}
+                if manual:
+                    self._balance_exhausted("deepseek", payload, strict=True)
                 try:
                     payload_json = json.dumps(payload, ensure_ascii=False, indent=2)
                     safe_write(wd, "sota", round_ds_file.name, data=payload_json)
                     round_ds_written = True
                     verified_payload = payload_json
                 except OSError as exc:
+                    if manual:
+                        raise RuntimeError("写入 DeepSeek 冻结余额文件失败") from exc
                     log(f"写入 DeepSeek 临时余额文件失败：{exc}")
                     round_ds_written = False
 
@@ -7913,11 +8787,18 @@ class Worker:
             if oc_route:
                 secret = load_route_secret(oc_route.get("credentialRef", ""), oc_route.get("id", ""))
                 if secret:
-                    bal_data, bal_err = fetch_opencode_balance(secret, endpoint=oc_route.get("endpoint", "https://opencode.ai"))
+                    remaining = self._manual_remaining(manual.get("deadline")) if manual and manual.get("deadline") else None
+                    if remaining is not None and remaining <= 0.5:
+                        raise Cancelled()
+                    bal_timeout = min(10.0, remaining) if remaining is not None else 10.0
+                    bal_data, bal_err = fetch_opencode_balance(secret, endpoint=oc_route.get("endpoint", "https://opencode.ai"),
+                                                               timeout=bal_timeout,
+                                                               deadline=(manual or {}).get("deadline"),
+                                                               cancelled=(manual or {}).get("cancelled"))
                     if bal_data:
-                        payload = {"status": "ok", "balance": bal_data}
+                        payload = {"status": "ok", "balance": sanitize_balance_snapshot(bal_data) if manual else bal_data}
                     else:
-                        payload = {"status": "failed", "error": bal_err or "余额查询失败"}
+                        payload = {"status": "failed", "error": "冻结路由余额查询失败" if manual else (bal_err or "余额查询失败")}
                         m = re.search(r"HTTP\s+(\d+)", bal_err or "")
                         if m:
                             try:
@@ -7925,13 +8806,17 @@ class Worker:
                             except Exception:
                                 pass
                 else:
-                    payload = {"status": "failed", "error": f"未找到凭据：{oc_route.get('credentialRef') or oc_route.get('id')}"}
+                    payload = {"status": "failed", "error": "冻结路由凭据缺失" if manual else f"未找到凭据：{oc_route.get('credentialRef') or oc_route.get('id')}"}
+                if manual:
+                    self._balance_exhausted("opencode", payload, strict=True)
                 try:
                     payload_json = json.dumps(payload, ensure_ascii=False, indent=2)
                     safe_write(wd, "sota", round_oc_file.name, data=payload_json)
                     round_oc_written = True
                     verified_oc_payload = payload_json
                 except OSError as exc:
+                    if manual:
+                        raise RuntimeError("写入 OpenCode 冻结余额文件失败") from exc
                     log(f"写入 OpenCode 临时余额文件失败：{exc}")
                     round_oc_written = False
 
@@ -7951,11 +8836,37 @@ class Worker:
             try:
                 failure = ""
                 try:
-                    r = run_agent(round_args, timeout=PREFLIGHT_TIMEOUT_SEC, cwd=str(HOME))
+                    if manual and manual.get("cancelled") and manual["cancelled"]():
+                        raise Cancelled()
+                    timeout_sec = PREFLIGHT_TIMEOUT_SEC
+                    if manual and manual.get("deadline"):
+                        remaining = self._manual_remaining(manual.get("deadline"))
+                        if remaining <= 0.5:
+                            raise Cancelled()
+                        timeout_sec = min(timeout_sec, remaining)
+                    child = quota_child_env() if manual else child_env()
+                    # 启动器经 sudo/setpriv 重置环境：TMPDIR 必须作为命令参数或解释器白名单赋值穿透 UID 边界，
+                    # 让脚本的 mktemp -d 落在本轮任务产物区，强杀后可由调度器定点回收。
+                    launch = list(round_args)
+                    if manual and manual.get("tmpdir"):
+                        launch.insert(1, f"TMPDIR={manual['tmpdir']}")
+                    if manual and "opencode" in manual.get("providers", ()):
+                        assignments = ["SOTA_PREFLIGHT_MANUAL=1"]
+                        if manual.get("opencode_wrapper"):
+                            assignments.append(f"SOTA_OPENCODE_WRAPPER={manual['opencode_wrapper']}")
+                        if manual.get("tmpdir"):
+                            assignments.append(f"TMPDIR={manual['tmpdir']}")
+                        launch = interpretation_agent_command(launch, assignments, standalone_opencode=True)
+                    r = run_agent(launch, timeout=timeout_sec, cwd=str(HOME), env=child,
+                                  cancelled=(manual.get("cancelled") if manual else None))
+                    if manual and manual.get("cancelled") and manual["cancelled"]():
+                        raise Cancelled()
                     out, code = r.stdout + r.stderr, r.returncode
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as exc:
+                    if manual and manual.get("cancelled") and manual["cancelled"]():
+                        raise Cancelled() from exc
                     # 执行器的硬上限先于脚本自身的预算到达：额度未判定，按预检未完成（退出码 5）等待重查
-                    failure = f"额度检查超过 {PREFLIGHT_TIMEOUT_SEC} 秒未结束，已被执行器终止"
+                    failure = f"额度检查超过 {timeout_sec} 秒未结束，已被执行器终止"
                     out, code = failure + "\n", 5
                 except (OSError, subprocess.SubprocessError) as e:
                     # 无法启动（权限、启动器或解释器缺失等）：环境问题，暂停维护，修复后自动继续
@@ -7965,7 +8876,9 @@ class Worker:
                 try:
                     safe_write(wd, "sota", "preflight.txt", data=out)
                 except OSError as e:
-                    self.report("info", f"额度检查结果写入讨论目录失败：{e}", stage=stage, internal=True)
+                    # 手工刷新可能发生在 waiting 暂停态，不能向暂停中的议题写入无关事件。
+                    if not manual:
+                        self.report("info", f"额度检查结果写入讨论目录失败：{e}", stage=stage, internal=True)
                 try:
                     verdict = parse_preflight_verdict(safe_read(wd, "sota", "preflight.json"), scope)
                 except OSError:
@@ -7976,13 +8889,15 @@ class Worker:
                     code, verdict = 3, None
                 parsed = parse_preflight(out, verdict)
                 checked = [PREFLIGHT_PROVIDERS[k] for k in (scope or [])] or list(parsed.get("providers", {}).keys())
-                self.preflight = merge_preflight_snapshot(self.preflight, parsed, checked_providers=checked,
-                                                         at=now_iso(), stage=stage, code=code)
-                self.preflight_out = out
+                if not manual:
+                    self.preflight = merge_preflight_snapshot(self.preflight, parsed, checked_providers=checked,
+                                                             at=now_iso(), stage=stage, code=code)
+                    self.preflight_out = out
                 if code == 0:
                     round_passed = True
-                    self.active_balance_file = round_ds_file if round_ds_written else None
-                    self.active_opencode_balance_file = round_oc_file if round_oc_written else None
+                    if not manual:
+                        self.active_balance_file = round_ds_file if round_ds_written else None
+                        self.active_opencode_balance_file = round_oc_file if round_oc_written else None
                     if verified_payload:
                         try:
                             safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
@@ -7993,8 +8908,10 @@ class Worker:
                             safe_write(wd, "sota", "opencode-balance.json", data=verified_oc_payload)
                         except OSError:
                             pass
-                    return
+                    return {"code": 0, "parsed": parsed, "checked": checked} if manual else None
                 if code == 5 or (verdict and verdict.get("incomplete")):
+                    if manual:
+                        return {"code": 5, "parsed": parsed, "checked": checked, "incomplete": True}
                     # 预检超时或被中断，额度未判定；讨论组入口同样会拒绝启动，稍后重新检查
                     until = time.time() + RECHECK_SEC
                     why = (verdict or {}).get("reason") or failure or f"退出码 {code}"
@@ -8011,10 +8928,13 @@ class Worker:
                     parsed["levels"] = {"quota_level": 0, "config_level": 2, "seat_level": 0, "overall": 2}
                     detail = failure or f"异常退出（退出码 {code}）：{out.strip()[-300:]}"
                     parsed["providers"] = {**parsed["providers"], "额度检查脚本": {"level": 2, "label": LABEL[2], "lines": [detail]}}
+                    if manual:
+                        raise RuntimeError(f"讨论组额度检查异常退出（退出码 {code}）")
                 elif code == 1:
                     round_passed = True
-                    self.active_balance_file = round_ds_file if round_ds_written else None
-                    self.active_opencode_balance_file = round_oc_file if round_oc_written else None
+                    if not manual:
+                        self.active_balance_file = round_ds_file if round_ds_written else None
+                        self.active_opencode_balance_file = round_oc_file if round_oc_written else None
                     if verified_payload:
                         try:
                             safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
@@ -8026,6 +8946,8 @@ class Worker:
                         except OSError:
                             pass
                     risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
+                    if manual:
+                        return {"code": 1, "parsed": parsed, "checked": checked}
                     self.report("info", f"额度检查结论“{parsed['conclusion'] or f'退出码 {code}'}”，无人值守模式下继续讨论。{risky}"[:1500],
                                 stage=stage, internal=True)
                     return
@@ -8033,6 +8955,12 @@ class Worker:
                 until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
                 until = max(until, time.time() + min(60, RECHECK_SEC))
                 reason = blocked_reason(parsed)
+                if manual:
+                    # 退出码 2 可能来自插件/席位环境失败，即使目标额度均为 0 也不能据此重算为“可以开始”。
+                    if env_blocked(parsed):
+                        return {"code": 2, "parsed": parsed, "checked": checked,
+                                "environment_failure": "讨论组环境检查未通过，保留既有额度快照"}
+                    return {"code": 2, "parsed": parsed, "checked": checked}
                 log(f"{reason}，{datetime.fromtimestamp(until).strftime('%m-%d %H:%M')} 复查")
                 if env_blocked(parsed):
                     # 环境问题与额度无关：明细（含服务器路径）只写入后台动态，前台只说明暂停
@@ -8056,13 +8984,15 @@ class Worker:
                         safe_unlink(wd, "sota", round_ds_file.name)
                     except OSError:
                         pass
-                    self.active_balance_file = None
+                    if manual is None:
+                        self.active_balance_file = None
                 if not round_passed and round_oc_written:
                     try:
                         safe_unlink(wd, "sota", round_oc_file.name)
                     except OSError:
                         pass
-                    self.active_opencode_balance_file = None
+                    if manual is None:
+                        self.active_opencode_balance_file = None
 
     # ----- 阶段执行 -----
     def activity_snapshot(self):
@@ -9649,11 +10579,20 @@ class Worker:
         threading.Thread(target=self.heartbeat_loop, daemon=True).start()
         log(f"讨论执行器 {VERSION} 启动，项目目录 {HOME}，站点 {API}")
         log(f"宿主会话模型：{CLAUDE_MODEL}" if CLAUDE_MODEL else "宿主会话模型未固定（CLAUDE_HOST_MODEL 为空），沿用 Claude Code 默认模型")
+        self._manual_skip_once_next = False
         while True:
             reason = self.restart_reason()
             if reason:
                 log(reason)
                 sys.exit(0)
+            # 隔离未确认时不得启动任何模型侧命令（包括模型校验与自动预检）。
+            blocked = isolation_blocked()
+            if blocked:
+                if self.message != blocked:
+                    log(blocked)
+                self.state, self.message = "blocked", blocked
+                time.sleep(60)
+                continue
             # 候选校验先于就绪检查：冷启动时即使没有官方 Claude 登录，也应允许兼容路由候选
             # 进入独立环境检查并完成代理探测；检查通过后再按生效配置判断能否领取议题。
             try:
@@ -9674,15 +10613,44 @@ class Worker:
                 readiness = None
             if self.state in ("starting", "blocked"):
                 self.state, self.message = "idle", "空闲，等待议题"
+            # 手工领取默认让站点检查普通队列；只有收到 queuedTopicHint 并完成一次明确空领取后才置为 True。
             try:
                 r = api("POST", "/internal/worker/claim", {"modelConfigProtocol": 2, "interpretationProtocol": 1, "readiness": readiness})
                 t = r.get("topic")
                 if t:
+                    # 领到普通议题后清除跳过标记，避免把手工优先带到下一次空闲轮询。
+                    self._manual_skip_once_next = False
                     self.run_topic(t, generation=r.get("maintenanceGeneration"), lease_token=r.get("leaseToken"))
                     continue
             except ApiError as e:
+                # 未完成一次明确的空队列确认，下一次手工领取必须继续让站点检查普通队列。
+                self._manual_skip_once_next = False
                 log(f"领取议题失败：{e}")
-            time.sleep(POLL_SEC)
+            # 空闲时按更短间隔尝试手工额度刷新。默认让站点检查普通队列：只有在收到 queuedTopicHint
+            # 且随后一次常规领取明确返回空后，才允许该次重试跳过队列检查。
+            idle_until = time.time() + POLL_SEC
+            retry_topic = False
+            while time.time() < idle_until:
+                if self.manual_preflight_supported and self.state == "idle":
+                    try:
+                        skip = self._manual_skip_once_next
+                        outcome = self.poll_manual_preflight(worker_state="idle", skip_topic_priority=skip)
+                        if outcome == "queued":
+                            # 站点提示有普通议题：回主循环领取；仅在明确空队列后，下一次重试才使用跳过标记。
+                            self._manual_skip_once_next = True
+                            retry_topic = True
+                            break
+                        if self.state == "blocked" and isolation_blocked() is not None:
+                            break
+                    except Cancelled:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"手工额度刷新失败：{exc}")
+                if time.time() >= idle_until:
+                    break
+                time.sleep(min(PREFLIGHT_POLL_SEC, max(1, idle_until - time.time())))
+            if retry_topic:
+                continue
 
 
 def prepare_runtime():
