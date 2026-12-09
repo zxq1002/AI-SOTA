@@ -220,7 +220,7 @@ const ROLE_PRIORITY = {
   opencode: ['primary-chair', 'verifier', 'skeptic', 'advisor', 'secondary-chair', 'host', 'final-review'],
 };
 
-function activeBindings(config) {
+export function activeBindings(config) {
   const out = [];
   if (!config || typeof config !== 'object') return out;
   const bindings = config.bindings && typeof config.bindings === 'object' ? config.bindings : {};

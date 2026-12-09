@@ -266,6 +266,133 @@ class ManualPreflight(unittest.TestCase):
         self.assertEqual(w.preflight, fresh)
         self.assertEqual(w.preflight_seq, 9)
 
+    def test_manual_cancelled_ignores_stale_topic_cancel_when_idle(self):
+        w = self.make_worker()
+        deadline = time.monotonic() + 30
+        w.cancel.set()  # 上一议题取消后残留的取消信号
+        w._manual_topic_cancel = None
+        w._manual_topic_id = None
+        self.assertFalse(w._manual_cancelled(deadline), "空闲手工刷新不得沿用上一议题的取消状态")
+        # 本轮关联议题被取消时才生效
+        w.topic = {"id": 11}
+        w._manual_topic_cancel = w.cancel
+        w._manual_topic_id = 11
+        self.assertTrue(w._manual_cancelled(deadline))
+
+    def test_first_lease_confirmation_late_does_not_prepare_or_report(self):
+        with tempfile.TemporaryDirectory(prefix="manual-late-") as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "HOME_FD", None):
+            w = self.make_worker()
+            job = {"id": "late", "token": "t", "generation": "g", "mode": "runner", "runner": "claude",
+                   "targetProviders": ["claude"], "leaseRemainingSec": 100}
+            prepared, submitted = [], []
+            with patch.object(w, "_manual_lease_active", return_value=(True, 0)), \
+                    patch.object(w, "_manual_prepare_root", side_effect=lambda run: prepared.append(run)), \
+                    patch.object(w, "check_shared_ready", side_effect=lambda **k: prepared.append("ready")), \
+                    patch.object(w, "_submit_manual_preflight", side_effect=lambda *a, **k: submitted.append(1)):
+                w.process_preflight_job(job)
+            self.assertEqual(prepared, [], "首次确认剩余租期为 0 时不得进入准备流程")
+            self.assertEqual(submitted, [])
+
+    def test_lease_revoked_during_prepare_skips_probe(self):
+        with tempfile.TemporaryDirectory(prefix="manual-revoke-") as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "HOME_FD", None):
+            w = self.make_worker()
+            job = {"id": "revoke", "token": "t", "generation": "g", "mode": "runner", "runner": "claude",
+                   "targetProviders": ["claude"], "leaseRemainingSec": 100}
+            calls = {"lease": 0}
+            states = [(True, 100), (False, None)]
+
+            def lease(job, deadline):
+                calls["lease"] += 1
+                return states[min(len(states) - 1, calls["lease"] - 1)]
+
+            probed = []
+            with patch.object(w, "_manual_lease_active", side_effect=lease), \
+                    patch.object(w, "check_shared_ready", return_value=None), \
+                    patch.object(w, "_manual_prepare_opencode", return_value=None), \
+                    patch.object(w, "run_interpretation_preflight", side_effect=lambda *a, **k: probed.append(1)), \
+                    patch.object(w, "_submit_manual_preflight", return_value=True):
+                w.process_preflight_job(job)
+            self.assertEqual(probed, [], "准备阶段租约被撤销后不得启动探测")
+            self.assertGreaterEqual(calls["lease"], 2)
+
+    def test_balance_read_honors_absolute_deadline(self):
+        # 截止已到：不发起上游请求，直接返回固定错误，自动复查不被慢余额拖住。
+        data, err = worker.fetch_deepseek_balance("k", endpoint="http://127.0.0.1:1",
+                                                  deadline=time.monotonic() - 1)
+        self.assertIsNone(data)
+        self.assertIn("截止", err)
+        data, err = worker.fetch_opencode_balance("k", endpoint="http://127.0.0.1:1",
+                                                  deadline=time.monotonic() - 1)
+        self.assertIsNone(data)
+        self.assertIn("截止", err)
+
+    def test_return_deadline_can_exceed_probe_reserve(self):
+        w = self.make_worker()
+        job = {"leaseRemainingSec": 10}
+        probe = w._manual_probe_deadline(job, time.monotonic())
+        ret = w._manual_return_deadline(job)
+        self.assertLessEqual(w._manual_remaining(probe), 2.5, "探测截止扣除回收预留")
+        self.assertGreater(w._manual_remaining(ret), w._manual_remaining(probe), "回报可使用探测后的预留时间")
+
+    def test_manual_prepare_opencode_rejects_cli_inside_task_root(self):
+        with tempfile.TemporaryDirectory(prefix="manual-self-") as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "HOME_FD", None):
+            w = self.make_worker()
+            root = w._manual_prepare_root("run-self")
+            try:
+                inside = root / "bin" / "opencode-real"
+                probe = subprocess.CompletedProcess([], 0, f"{inside}\nopencode 2.6.1\n", "")
+                with patch.object(w, "_manual_model_probe", return_value=probe):
+                    with self.assertRaises(RuntimeError):
+                        w._manual_prepare_opencode(root, time.monotonic() + 30, ["opencode"])
+            finally:
+                root.close()
+
+    def test_manual_opencode_v2_without_scheduler_wrapper_fails_closed(self):
+        with tempfile.TemporaryDirectory(prefix="manual-exec-") as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            fake = bin_dir / "opencode"
+            fake.write_text("#!/bin/sh\necho 'opencode 2.6.1'\n")
+            fake.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:/usr/bin:/bin"}
+            cmd = worker.interpretation_agent_command(
+                ["opencode", "run", "--format", "json"], ["SOTA_PREFLIGHT_MANUAL=1"], standalone_opencode=True)
+            run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("受保护包装器", run.stderr + run.stdout)
+
+    def test_manual_opencode_v2_uses_scheduler_wrapper_not_model_tempdir(self):
+        with tempfile.TemporaryDirectory(prefix="manual-wrap-") as tmp:
+            bin_dir = Path(tmp) / "bin"
+            wrap_dir = Path(tmp) / "wrap"
+            bin_dir.mkdir(); wrap_dir.mkdir()
+            fake = bin_dir / "opencode"
+            fake.write_text("#!/bin/sh\necho 'opencode 2.6.1'\n")
+            fake.chmod(0o755)
+            out = Path(tmp) / "args.txt"
+            wrapper = wrap_dir / "opencode"
+            wrapper.write_text(f"#!/bin/sh\nif [ \"${{1:-}}\" = run ]; then shift; set -- run --standalone \"$@\"; fi\necho \"$*\" > {out}\n")
+            wrapper.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:/usr/bin:/bin", "TMPDIR": str(Path(tmp) / "artifacts")}
+            (Path(tmp) / "artifacts").mkdir()
+            cmd = worker.interpretation_agent_command(
+                ["opencode", "run", "--format", "json"],
+                [f"SOTA_OPENCODE_WRAPPER={wrapper}", "SOTA_PREFLIGHT_MANUAL=1"],
+                standalone_opencode=True)
+            run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(out.read_text().strip(), "run --standalone --format json")
+
+    def test_interpretation_balance_payload_cancels_after_deadline(self):
+        w = self.make_worker()
+        with patch.object(worker, "load_route_secret", return_value="secret"):
+            with self.assertRaises(worker.Cancelled):
+                w._interpretation_balance_payload({"id": "route-deepseek", "endpoint": "https://api.deepseek.com"},
+                                                  deadline=time.monotonic() - 1)
+
     def test_sleep_until_uses_short_slices_for_waiting_refresh(self):
         w = self.make_worker()
         sleeps = []

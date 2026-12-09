@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 import { bindingKeyFor, resolveInterpretationRunners, defaultsV1, KEY_V1 } from '../src/services/discussion-models.js';
-import { compactWorkerPreflight, mergeWorkerPreflight } from '../src/services/worker-preflight.js';
+import { createWorkerPreflight, compactWorkerPreflight, mergeWorkerPreflight } from '../src/services/worker-preflight.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'worker-preflight-'));
 const base = {
@@ -480,6 +480,44 @@ test('普通议题入队提示、bootId 变更清理与 supersededInLatest 标�
   assert.equal(data.request.supersededInLatest, true);
   assert.equal(data.request.result.providers.Claude.checkedAt, checkedAt);
   void first;
+});
+
+test('讨论配置引用的兼容路由从权威登记移除后拒领并标记 config_changed', () => {
+  const db = openDb(':memory:');
+  const route = {
+    id: 'route-x', version: '1', endpoint: 'https://api.example', credentialRef: 'cred-x',
+    originVendor: 'deepseek', modelFamily: 'deepseek', originAssurance: 'approved-route',
+    models: { 'claude-sonnet-5-5': { upstreamModel: 'deepseek-chat', originVendor: 'deepseek', modelFamily: 'deepseek' } },
+  };
+  const config = {
+    protocol: 2, id: 'cfg-route', bindings: {
+      host: { runnerType: 'claude', modelId: 'claude-sonnet-5-5', routeId: 'native' },
+      b1: { runnerType: 'claude', modelId: 'claude-sonnet-5-5', routeId: 'route-x' },
+    },
+    host: { bindingRef: 'host' }, council: { seats: [{ id: 'primary-chair', bindingRef: 'b1' }] },
+    finalReview: { bindingRef: 'host' }, routes: [route],
+  };
+  const discussionModels = { active: () => config, info: () => ({ active: config, inventory: null }) };
+  const topics = { getMaintenanceGate: () => ({ mode: 'normal', maintenanceGeneration: 1 }) };
+  const svc = createWorkerPreflight({ db, topics, discussionModels });
+  const worker = { at: new Date().toISOString(), state: 'idle', preflightProtocol: 1 };
+  const previous = process.env.CLAUDE_ROUTES_JSON;
+  try {
+    process.env.CLAUDE_ROUTES_JSON = JSON.stringify({ routes: [route] });
+    const queued = svc.requestRefresh({ mode: 'discussion', stage: 'council', requestedBy: 'test', worker });
+    assert.equal(queued.request.status, 'pending');
+    assert.deepEqual(queued.request.targetProviders, ['claude']);
+    // 权威登记移除仍被非宿主 Claude 席位使用的路由：不能改用其他账户继续探测。
+    process.env.CLAUDE_ROUTES_JSON = JSON.stringify({ routes: [] });
+    const claim = svc.claim({ bootId: 'boot-route', workerState: 'idle', skipTopicPriority: true });
+    assert.equal(claim.job, null);
+    const state = JSON.parse(db.getMeta('worker_preflight_refresh'));
+    assert.ok(state.history.some((item) => item.status === 'failed' && item.error === 'config_changed'));
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_ROUTES_JSON;
+    else process.env.CLAUDE_ROUTES_JSON = previous;
+    db.close();
+  }
 });
 
 test('resolveInterpretationRunners 保持既有契约并附带无密钥绑定身份', () => {

@@ -1157,3 +1157,88 @@ test('admin.js 手工额度交互在维护/超时/替代场景下遵守只读与
   for (let i = 0; i < 12; i += 1) await Promise.resolve();
   assert.equal(superseded.option.textContent.endsWith('通用快照'), false, '过期结果不得把标签改成通用快照');
 });
+
+test('admin.js 受理 POST 挂起时总截止自动中止并保留缓存', async () => {
+  const script = readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8');
+  function fakeNode(tag) {
+    return {
+      tagName: String(tag || 'div').toUpperCase(), children: [], attrs: {}, dataset: {}, className: '', textContent: '',
+      disabled: false, type: '', value: '', parentNode: null,
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+      replaceChildren() { this.children.forEach((c) => { c.parentNode = null; }); this.children = []; },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); },
+      remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this); },
+      addEventListener(type, fn) { (this.listeners ||= {})[type] = fn; },
+      querySelector() { return null; },
+      querySelectorAll(selector) {
+        const out = [];
+        const visit = (n) => {
+          if (selector === '[data-runner-message]' && n.attrs && n.attrs['data-runner-message']) out.push(n);
+          if (selector === '[data-runner-recovery]' && n.attrs && n.attrs['data-runner-recovery']) out.push(n);
+          (n.children || []).forEach(visit);
+        };
+        this.children.forEach(visit);
+        return out;
+      },
+      closest() { return null; },
+    };
+  }
+  const key = 'aaaaaaaaaaaaaaaa';
+  const result = fakeNode('div');
+  const cached = fakeNode('div');
+  cached.setAttribute('data-runner-recovery', '');
+  result.appendChild(fakeNode('p')); // 已有缓存卡片
+  const option = fakeNode('option');
+  Object.assign(option, { value: 'claude', disabled: false, textContent: 'Claude · m · 未检查' });
+  option.setAttribute('data-binding-key', key);
+  const field = fakeNode('div');
+  field.querySelector = (selector) => (selector === '[data-runner-quota-result]' ? result : null);
+  const csrf = { value: 'csrf-token' };
+  const form = fakeNode('form');
+  form.querySelector = (selector) => (selector === '[name="_csrf"]' ? csrf : null);
+  const select = fakeNode('select');
+  Object.assign(select, {
+    value: 'claude', selectedIndex: 0, options: [option], form,
+    getAttribute(name) {
+      if (name === 'data-status-url') return '/admin/worker/preflight';
+      if (name === 'data-refresh-url') return '/admin/worker/preflight/refresh';
+      if (name === 'data-maintenance-mode') return 'normal';
+      if (name === 'data-worker-online') return '1';
+      if (name === 'data-worker-capable') return '1';
+      return null;
+    },
+  });
+  select.closest = (selector) => (selector === '.field' ? field : null);
+  const timers = [];
+  let aborted = false;
+  const document = {
+    querySelectorAll(selector) {
+      if (selector === '[data-runner-quota-select]') return [select];
+      if (selector === '[data-preflight-block]') return [];
+      return [];
+    },
+    querySelector() { return null; }, getElementById() { return null; }, addEventListener() {},
+    createElement: (tag) => fakeNode(tag),
+  };
+  const fetch = (url, options) => new Promise((resolve, reject) => {
+    if (options && options.signal) {
+      options.signal.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); });
+    }
+  });
+  runInNewContext(script, {
+    document, fetch, console, Date, AbortController,
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: (id) => { const t = timers[id - 1]; if (t) t.cleared = true; },
+    Event: function Event(type) { this.type = type; },
+  });
+  select.listeners.change();
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  const total = timers.find((t) => t.ms === 210000);
+  assert.ok(total, '受理 POST 必须受 210 秒总截止约束');
+  total.fn();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  assert.equal(aborted, true, '挂起的 POST 在总截止时被中止');
+  assert.ok(result.children.some((c) => c.getAttribute('data-runner-recovery')), '超时后展示恢复入口且不整体清空结果区');
+});

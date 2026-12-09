@@ -266,6 +266,8 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
   var RUNNER_NAMES = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', opencode: 'OpenCode' };
   var PROVIDER_ORDER = ['Claude', 'Codex', 'Antigravity', 'OpenCode'];
   var TERMINAL = { completed: true, failed: true, expired: true, superseded: true, unknown: true };
+  // 最近一次从服务端读取的全局额度快照：切换 Runner 或请求失败时按当前选项重新渲染缓存，避免残留上一项的「绑定已核验」。
+  var lastPreflight = null;
 
   function node(tag, cls, text) {
     var el = document.createElement(tag);
@@ -306,7 +308,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
     });
   }
 
-  function postRefresh(url, payload, csrf) {
+  function postRefresh(url, payload, csrf, signal) {
     return fetchJson(url, {
       method: 'POST',
       headers: {
@@ -315,6 +317,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
         'x-csrf-token': csrf || '',
       },
       body: JSON.stringify(payload),
+      signal: signal,
     });
   }
 
@@ -362,6 +365,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
 
   function renderPreflight(preflight) {
     if (!preflight || !preflight.providers) return;
+    lastPreflight = preflight;
     var blocks = document.querySelectorAll('[data-preflight-block]');
     Array.prototype.forEach.call(blocks, function (block) {
       var providers = preflight.providers || {};
@@ -453,8 +457,9 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
 
   function pollRequest(options) {
     var statusUrl = options.statusUrl;
-    var overallStart = Date.now();
-    var deadline = overallStart + 70000;
+    // 总截止从发起 POST 前开始计算，覆盖挂起的受理请求与轮询，避免只在 POST 返回后才启动 210 秒窗口。
+    var overallStart = options.overallStart || Date.now();
+    var deadline = Math.min(overallStart + 210000, overallStart + 70000);
     var timer = null;
     var deadlineTimer = null;
     var controller = null;
@@ -525,22 +530,29 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       result.appendChild(p);
     }
 
-    function readOnlyRecovery(option, key) {
-      clear(result);
+    function readOnlyRecovery(option, key, mySeq) {
+      if (!result) return;
+      // 保留已有缓存卡片，只追加恢复提示与按钮，避免超时后丢失当前 Runner 的快照。
+      Array.prototype.forEach.call(result.querySelectorAll('[data-runner-recovery]'), function (n) { n.remove(); });
       var card = node('div', 'runner-quota-card');
+      card.setAttribute('data-runner-recovery', '1');
       card.appendChild(node('p', 'hint', '暂未收到终态（可能执行较慢或已超时）。'));
       var btn = node('button', 'btn sm', '重新查询最新状态');
       btn.type = 'button';
       btn.addEventListener('click', function () {
         btn.disabled = true;
         fetchJson(statusUrl).then(function (res) {
+          // 恢复响应必须对应当前选择；切换 Runner 后迟到的响应不得覆盖当前选项。
+          if (mySeq !== seq) return;
           if (res.status === 401 || res.redirected) { message('登录已过期，请刷新页面重新登录。', true); return; }
           if (!res.ok || !res.data) { message('查询失败，请稍后重试。', true); btn.disabled = false; return; }
-          var entry = providerEntry(res.data.preflight, option.value);
-          renderRunnerResult(result, option, entry, null);
+          var current = select.options[select.selectedIndex];
+          if (!current || current.value !== option.value) return;
+          var entry = providerEntry(res.data.preflight, current.value);
+          renderRunnerResult(result, current, entry, null);
           renderPreflight(res.data.preflight);
           void key;
-        }).catch(function () { message('查询失败，请稍后重试。', true); btn.disabled = false; });
+        }).catch(function () { if (mySeq === seq) { message('查询失败，请稍后重试。', true); btn.disabled = false; } });
       });
       card.appendChild(btn);
       result.appendChild(card);
@@ -560,22 +572,32 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       renderPreflight(data.preflight);
     }
 
+    // 按当前选项渲染最近一次全局缓存，切换后不残留上一 Runner 的「绑定已核验」结果。
+    function renderCurrentCache(option, preflight) {
+      if (!option || !result) return;
+      var source = preflight || lastPreflight;
+      var entry = source ? providerEntry(source, option.value) : null;
+      renderRunnerResult(result, option, entry, null);
+    }
+
     select.addEventListener('change', function () {
       seq += 1;
       var mySeq = seq;
       if (activePoll) { activePoll.cancel(); activePoll = null; }
+      Array.prototype.forEach.call(result ? result.querySelectorAll('[data-runner-recovery]') : [], function (n) { n.remove(); });
       if (!select.value) { renderRunnerResult(result, null, null, null); clear(result); return; }
       var option = select.options[select.selectedIndex];
       if (!option || option.disabled) return;
       var key = option.getAttribute('data-binding-key') || '';
+      // 已有最新全局快照时先按当前选项渲染缓存，避免请求失败时仍显示上一 Runner 的结果。
+      if (lastPreflight) renderCurrentCache(option);
       // 维护/验收模式优先走只读查询，即使执行器离线或版本较旧也展示缓存快照。
       if (maintenance !== 'normal') {
         fetchJson(statusUrl).then(function (res) {
           if (mySeq !== seq) return;
           if (res.status === 401 || res.redirected) { message('登录已过期，请刷新页面重新登录。', true); return; }
           if (!res.ok || !res.data) { message('只读查询失败，请稍后重试。', true); return; }
-          var entry = providerEntry(res.data.preflight, option.value);
-          renderRunnerResult(result, option, entry, null);
+          renderCurrentCache(option, res.data.preflight);
           renderPreflight(res.data.preflight);
         }).catch(function () { if (mySeq === seq) message('只读查询失败，请稍后重试。', true); });
         return;
@@ -583,18 +605,33 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       if (select.getAttribute('data-worker-online') !== '1') { message('执行器离线，无法查询该 Runner 的实时额度。', true); return; }
       if (select.getAttribute('data-worker-capable') !== '1') { message('执行器版本较旧，升级后才能手工刷新额度。', true); return; }
       var csrf = form ? (form.querySelector('[name="_csrf"]') || {}).value : '';
-      postRefresh(refreshUrl, { mode: 'runner', runner: option.value, bindingKey: key }, csrf).then(function (res) {
+      // 总截止覆盖受理 POST 与后续轮询：挂起的 POST 也会在 210 秒后中止并保留缓存。
+      var startedAt = Date.now();
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var aborted = false;
+      var postTimer = setTimeout(function () {
+        aborted = true;
+        if (controller) { try { controller.abort(); } catch (e) { /* ignore */ } }
         if (mySeq !== seq) return;
+        message('刷新请求超时，未收到受理结果。', true);
+        readOnlyRecovery(option, key, mySeq);
+      }, 210000);
+      postRefresh(refreshUrl, { mode: 'runner', runner: option.value, bindingKey: key }, csrf,
+        controller ? controller.signal : undefined).then(function (res) {
+        clearTimeout(postTimer);
+        if (mySeq !== seq || aborted) return;
         if (res.status === 401 || res.redirected) { message('登录已过期，请刷新页面重新登录。', true); return; }
         if (!res.ok || !res.data || !res.data.request) {
+          if (res.data && res.data.preflight) { renderPreflight(res.data.preflight); renderCurrentCache(option, res.data.preflight); }
+          else { renderCurrentCache(option); }
           message((res.data && res.data.error) || '额度刷新未能受理。', true);
-          if (res.data && res.data.preflight) renderPreflight(res.data.preflight);
           return;
         }
         message('已受理，正在检查额度…');
         activePoll = pollRequest({
           statusUrl: statusUrl,
           id: res.data.request.id,
+          overallStart: startedAt,
           onCompleted: function (request, data) { if (mySeq === seq) apply(request, data, option, key); },
           onTerminal: function (request) {
             if (mySeq !== seq) return;
@@ -605,12 +642,17 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
           },
           onTimeout: function () {
             if (mySeq !== seq) return;
-            readOnlyRecovery(option, key);
+            readOnlyRecovery(option, key, mySeq);
           },
           onError: function (text) { if (mySeq === seq) message(text, true); },
           onAuthExpired: function () { if (mySeq === seq) message('登录已过期，请刷新页面重新登录。', true); },
         });
-      }).catch(function () { if (mySeq === seq) message('网络错误，额度刷新未能受理。', true); });
+      }, function () {
+        clearTimeout(postTimer);
+        if (mySeq !== seq) return;
+        if (aborted) return;
+        message('网络错误，额度刷新未能受理。', true);
+      });
     });
   });
 
@@ -637,8 +679,21 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       var stage = (select || {}).value || 'council';
       if (button) button.disabled = true;
       setStatus(box, '正在提交刷新请求…', false);
-      postRefresh(refreshUrl, { mode: 'discussion', stage: stage }, csrf).then(function (res) {
+      // 总截止从提交前起算并覆盖受理 POST：挂起的请求也会自动解锁并给出恢复入口。
+      var startedAt = Date.now();
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var aborted = false;
+      var postTimer = setTimeout(function () {
+        aborted = true;
+        if (controller) { try { controller.abort(); } catch (e) { /* ignore */ } }
         if (mySeq !== seq) return;
+        if (button) button.disabled = false;
+        recoveryButton(box, statusUrl);
+      }, 210000);
+      postRefresh(refreshUrl, { mode: 'discussion', stage: stage }, csrf,
+        controller ? controller.signal : undefined).then(function (res) {
+        clearTimeout(postTimer);
+        if (mySeq !== seq || aborted) return;
         if (res.status === 401 || res.redirected) { if (button) button.disabled = false; setStatus(box, '登录已过期，请刷新页面重新登录。', true); return; }
         if (!res.ok || !res.data || !res.data.request) {
           if (button) button.disabled = false;
@@ -650,6 +705,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
         activePoll = pollRequest({
           statusUrl: statusUrl,
           id: res.data.request.id,
+          overallStart: startedAt,
           onCompleted: function (request, data) {
             if (mySeq !== seq) return;
             if (button) button.disabled = false;
@@ -671,8 +727,10 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
           onError: function (text) { if (mySeq === seq) { if (button) button.disabled = false; setStatus(box, text, true); } },
           onAuthExpired: function () { if (mySeq === seq) { if (button) button.disabled = false; setStatus(box, '登录已过期，请刷新页面重新登录。', true); } },
         });
-      }).catch(function () {
+      }, function () {
+        clearTimeout(postTimer);
         if (mySeq !== seq) return;
+        if (aborted) return;
         if (button) button.disabled = false;
         setStatus(box, '网络错误，刷新请求未能受理。', true);
       });

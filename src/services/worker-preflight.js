@@ -3,7 +3,10 @@
 import { randomUUID } from 'node:crypto';
 import { UserError } from './store.js';
 import { safeEqual } from '../lib/auth.js';
-import { resolveInterpretationRunners, computeConfigDigest, loadRegisteredRoutes, RUNNER_TYPES } from './discussion-models.js';
+import {
+  resolveInterpretationRunners, computeConfigDigest, loadRegisteredRoutes, validateCompatibleRoutes,
+  activeBindings, RUNNER_TYPES,
+} from './discussion-models.js';
 
 const META_KEY = 'worker_preflight_refresh';
 const WORKER_ONLINE_MS = 5 * 60_000;
@@ -324,30 +327,46 @@ function cleanState(state, { now, gate, workerBootId }) {
 }
 
 // 讨论配置身份必须按当前权威登记融合路由：仅修改登记中的凭据引用或上游映射也要使旧请求失效。
+// 复用 discussion-models 的路由规范化/字段白名单，并按生效席位逐一核对所引用的兼容路由与模型映射：
+// 登记移除仍被席位引用的路由时直接 Fail-Closed，避免 get_route_by_id() 返回空后改用其他账户却按原阶段写回。
 function currentDiscussion(config) {
   if (!config || typeof config !== 'object') return null;
-  let effective = config;
+  let authoritative;
   try {
-    const authoritative = loadRegisteredRoutes();
-    if (Array.isArray(authoritative)) {
-      effective = {
-        ...config,
-        routes: authoritative.filter((route) => route && typeof route === 'object').map((route) => ({
-          id: route.id,
-          version: String(route.version || '1'),
-          endpoint: route.endpoint || null,
-          credentialRef: route.credentialRef || null,
-          originVendor: route.originVendor || null,
-          modelFamily: route.modelFamily || null,
-          originAssurance: route.originAssurance || null,
-          models: route.models && typeof route.models === 'object' ? route.models : {},
-        })),
-      };
-    }
+    authoritative = loadRegisteredRoutes();
   } catch {
     // 路由登记不可读时不能确认配置身份，按不可用处理（Fail-Closed）。
     return null;
   }
+  if (!Array.isArray(authoritative)) return null;
+  let routes;
+  try {
+    routes = validateCompatibleRoutes(authoritative, config);
+  } catch {
+    return null;
+  }
+  // 兼容路由绑定（含 v2 内联 host/finalReview/席位绑定）必须仍能解析到已登记路由并覆盖模型。
+  for (const item of activeBindings(config)) {
+    const binding = item.binding || {};
+    const runnerType = binding.runnerType || binding.provider;
+    if (runnerType !== 'claude') continue;
+    const routeId = binding.routeId || 'native';
+    if (!routeId || routeId === 'native' || routeId === 'route-anthropic-native') continue;
+    const route = routes.find((r) => r && r.id === routeId);
+    if (!route) return null;
+    const modelId = binding.modelId || binding.model;
+    if (modelId && !(route.models?.[modelId] || route.models?.['*'])) return null;
+  }
+  // 席位自身也可能覆盖 routeId；同样必须仍被权威登记覆盖。
+  for (const seat of config.protocol === 2 ? config.council?.seats || [] : []) {
+    const routeId = seat?.routeId;
+    if (!routeId || routeId === 'native' || routeId === 'route-anthropic-native') continue;
+    const route = routes.find((r) => r && r.id === routeId);
+    if (!route) return null;
+    const modelId = seat?.bindingRef ? config.bindings?.[seat.bindingRef]?.modelId : null;
+    if (modelId && !(route.models?.[modelId] || route.models?.['*'])) return null;
+  }
+  const effective = { ...config, routes };
   return { config: effective, key: computeConfigDigest(effective) };
 }
 

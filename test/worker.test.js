@@ -525,3 +525,106 @@ else:print('1.0.0')
   const review = JSON.parse(readFileSync(join(s.discussHome, done.workdir, 'sota/final-review/1/review.json'), 'utf8'));
   assert.equal(review.entry.model, 'gpt-6-sol'); assert.equal(review.entry.effort, 'medium'); assert.equal(review.entry.sandbox, 'read-only');
 });
+
+async function adminLogin(s) {
+  const login = await s.app.inject({ method: 'POST', url: '/admin/login', headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'username=admin&password=pass-for-test-1' });
+  const cookies = { rs_sess: login.cookies.find((c) => c.name === 'rs_sess').value };
+  const page = await s.app.inject({ url: '/admin', cookies });
+  const csrf = page.body.match(/name="_csrf" value="([^"]+)"/)[1];
+  return { cookies, csrf };
+}
+
+function manualPreflightScript(s, body) {
+  mkdirSync(join(s.discussHome, 'scripts'), { recursive: true });
+  writeFileSync(join(s.discussHome, 'scripts', 'quota-preflight.sh'), body);
+}
+
+const SUCCESS_VERDICT = `cat > "$QUOTA_RESULT_FILE" <<'JSON'
+{"quota_level":0,"config_level":0,"seat_level":0,"overall":0,"providers":["claude","codex","agy"],"details":{"Claude":{"level":0,"lines":["余额正常"]},"Codex":{"level":0,"lines":["余额正常"]},"Antigravity":{"level":0,"lines":["余额正常"]}}}
+JSON
+printf 'Claude：✅ 可用\\n  - 余额正常\\nCodex：✅ 可用\\n  - 余额正常\\nAntigravity：✅ 可用\\n  - 余额正常\\n\\n结论：可以开始\\n'
+exit 0
+`;
+
+test('端到端：空闲态手工刷新讨论阶段额度并原子写回心跳快照', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+  const s = await setup('manual-idle');
+  // 取消已排队议题，让执行器回到空闲；随后通过真实后台路由触发手工刷新。
+  s.app.topics.cancel(s.topicId, 'test');
+  const argsFile = join(s.home, 'manual-idle.args');
+  manualPreflightScript(s, `#!/usr/bin/env bash\necho "$*" >> "${argsFile}"\n${SUCCESS_VERDICT}`);
+  const w = startWorker(s, { WORKER_PREFLIGHT_POLL_SEC: '1', WORKER_HEARTBEAT_SEC: '1' });
+  const online = await waitFor(() => {
+    const h = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    return h.state === 'idle' && h.preflightProtocol >= 1 && h;
+  });
+  assert.ok(online, w.output());
+  const { cookies, csrf } = await adminLogin(s);
+  const res = await s.app.inject({
+    method: 'POST', url: '/admin/worker/preflight/refresh', cookies,
+    headers: { 'content-type': 'application/json', accept: 'application/json', 'x-csrf-token': csrf },
+    payload: JSON.stringify({ mode: 'discussion', stage: 'council' }),
+  });
+  assert.equal(res.statusCode, 202, res.body);
+  const requestId = JSON.parse(res.body).request.id;
+  const completed = await waitFor(() => {
+    const h = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    const pf = h.preflight;
+    return pf && pf.providers && pf.providers.Claude && pf.providers.Codex && pf.providers.Antigravity && h;
+  });
+  assert.ok(completed, w.output());
+  assert.equal(completed.preflight.providers.Claude.bindingKey, undefined);
+  assert.equal(completed.preflight.providers.Claude.scopeKind, 'discussion');
+  const args = readFileSync(argsFile, 'utf8');
+  assert.match(args, /--providers claude,codex,agy/);
+  const status = await s.app.inject({ url: `/admin/worker/preflight?requestId=${encodeURIComponent(requestId)}`, cookies });
+  const body = JSON.parse(status.body);
+  assert.equal(body.requestFound, true);
+  assert.equal(body.request.status, 'completed');
+  assert.ok(body.request.result.providers.Claude);
+});
+
+test('端到端：waiting 暂停态手工刷新回写快照且不修改自动复查与冻结议题', { skip: !hasPython && '未安装 python3', timeout: 40000 }, async () => {
+  const s = await setup('manual-waiting');
+  const counter = join(s.home, 'manual-wait.count');
+  manualPreflightScript(s, `#!/usr/bin/env bash
+n=$(cat "${counter}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "${counter}"
+if [ "$n" -eq 1 ]; then
+  cat > "$QUOTA_RESULT_FILE" <<'JSON'
+{"quota_level":0,"config_level":0,"seat_level":0,"overall":0,"providers":["claude","codex","agy"],"details":{"Claude":{"level":0,"lines":["余额正常"]},"Codex":{"level":2,"lines":["7 天窗口：已用 97% ⛔，12-31 10:00 重置"]},"Antigravity":{"level":0,"lines":["余额正常"]}}}
+JSON
+  printf 'Claude：✅ 可用\\nCodex：⛔ 不可用\\n  - 7 天窗口：已用 97%% ⛔，12-31 10:00 重置\\nAntigravity：✅ 可用\\n\\n结论：不建议开始\\n'
+  exit 2
+fi
+${SUCCESS_VERDICT}`);
+  const w = startWorker(s, { WORKER_PREFLIGHT_POLL_SEC: '1', WORKER_HEARTBEAT_SEC: '1' });
+  const waiting = await waitFor(() => {
+    const t = s.db.get('SELECT status, progress FROM topics WHERE id = :id', { id: s.topicId });
+    const p = JSON.parse(t.progress || '{}');
+    return t.status === 'discussing' && p.waiting?.until && p;
+  });
+  assert.ok(waiting, w.output());
+  const until = waiting.waiting.until;
+  const hb = await waitFor(() => {
+    const h = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    return h.state === 'waiting' && h.preflightProtocol >= 1 && h;
+  });
+  assert.ok(hb, w.output());
+  const { cookies, csrf } = await adminLogin(s);
+  const res = await s.app.inject({
+    method: 'POST', url: '/admin/worker/preflight/refresh', cookies,
+    headers: { 'content-type': 'application/json', accept: 'application/json', 'x-csrf-token': csrf },
+    payload: JSON.stringify({ mode: 'discussion', stage: 'council' }),
+  });
+  assert.equal(res.statusCode, 202, res.body);
+  const refreshed = await waitFor(() => {
+    const h = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    const pf = h.preflight;
+    return pf && pf.providers && pf.providers.Codex && pf.providers.Codex.level === 0 && h;
+  });
+  assert.ok(refreshed, w.output());
+  const after = s.db.get('SELECT status, progress, runner_type FROM topics WHERE id = :id', { id: s.topicId });
+  assert.equal(after.status, 'discussing');
+  assert.equal(JSON.parse(after.progress).waiting.until, until, '手工刷新不得修改自动复查截止');
+  assert.equal(after.runner_type, null, '手工刷新不得改动冻结议题的执行器');
+  s.app.topics.cancel(s.topicId, 'test');
+});
