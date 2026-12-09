@@ -1784,7 +1784,7 @@ def _remove_tree_at(parent_fd, name):
         os.close(child)
     try:
         os.rmdir(name, dir_fd=parent_fd)
-    except (FileNotFoundError, OSError):
+    except FileNotFoundError:
         pass
 
 
@@ -2018,6 +2018,18 @@ def _deadline_remaining(deadline):
         return None
 
 
+def _tighten_socket_timeout(res, remaining):
+    """把底层 socket 超时收紧到 min(0.5, remaining)，避免单次 read 长时间阻塞。"""
+    try:
+        raw = getattr(getattr(res, "fp", None), "raw", None)
+        if raw is not None and hasattr(raw, "_sock"):
+            raw._sock.settimeout(min(0.5, remaining) if (remaining is not None and remaining > 0) else 0.5)
+        elif hasattr(res, "fp") and hasattr(res.fp, "settimeout"):
+            res.fp.settimeout(min(0.5, remaining) if (remaining is not None and remaining > 0) else 0.5)
+    except Exception:
+        pass
+
+
 def _read_limited(res, deadline=None, cancelled=None, limit=READ_LIMIT):
     """分块读取响应并在每块前核对绝对截止与取消信号，避免慢响应越过手工探测预算。"""
     chunks, total = [], 0
@@ -2027,9 +2039,18 @@ def _read_limited(res, deadline=None, cancelled=None, limit=READ_LIMIT):
         remaining = _deadline_remaining(deadline)
         if remaining is not None and remaining <= 0:
             raise ApiError("请求超过截止时间")
+        _tighten_socket_timeout(res, remaining if remaining is not None else 0.5)
         try:
-            chunk = res.read(8192)
+            if hasattr(res, "read1"):
+                chunk = res.read1(8192)
+            else:
+                chunk = res.read(8192)
         except (TimeoutError, socket.timeout) as exc:
+            if cancelled is not None and cancelled():
+                raise ApiError("请求已取消") from exc
+            remaining = _deadline_remaining(deadline)
+            if remaining is not None and remaining <= 0:
+                raise ApiError("请求超过截止时间") from exc
             raise ApiError(f"请求读取超时：{exc}") from exc
         if not chunk:
             break
@@ -2057,7 +2078,10 @@ def api(method, path, body=None, timeout=30, deadline=None, cancelled=None):
         with urllib.request.urlopen(req, timeout=effective) as res:
             return json.loads(_read_limited(res, deadline=deadline, cancelled=cancelled) or b"{}")
     except urllib.error.HTTPError as e:
-        detail = e.read()[:300].decode(errors="replace")
+        try:
+            detail = _read_limited(e, deadline=deadline, cancelled=cancelled, limit=300).decode(errors="replace")
+        except Exception:
+            detail = ""
         raise ApiError(f"{method} {path} → HTTP {e.code} {detail}", status=e.code) from e
     except (urllib.error.URLError, TimeoutError, ConnectionError, socket.timeout) as e:
         raise ApiError(f"{method} {path} → {e}") from e
@@ -4366,9 +4390,18 @@ def _balance_read(resp, deadline=None, cancelled=None, limit=1_048_576):
         remaining = _deadline_remaining(deadline)
         if remaining is not None and remaining <= 0:
             raise TimeoutError("余额查询超过截止时间")
+        _tighten_socket_timeout(resp, remaining if remaining is not None else 0.5)
         try:
-            chunk = resp.read(8192)
+            if hasattr(resp, "read1"):
+                chunk = resp.read1(8192)
+            else:
+                chunk = resp.read(8192)
         except (TimeoutError, socket.timeout) as exc:
+            if cancelled is not None and cancelled():
+                raise TimeoutError("余额查询已取消") from exc
+            remaining = _deadline_remaining(deadline)
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("余额查询超过截止时间") from exc
             raise TimeoutError(str(exc)) from exc
         if not chunk:
             break
@@ -4420,7 +4453,7 @@ def fetch_deepseek_balance(api_key, endpoint="https://api.deepseek.com", timeout
     except urllib.error.HTTPError as exc:
         err_msg = ""
         try:
-            err_msg = exc.read().decode("utf-8", errors="ignore")
+            err_msg = _balance_read(exc, deadline=deadline, cancelled=cancelled, limit=1_048_576).decode("utf-8", errors="ignore")
         except Exception:
             pass
         return None, f"HTTP {exc.code}: {err_msg[:120] if err_msg else exc.reason}"
@@ -4512,7 +4545,7 @@ def fetch_opencode_balance(api_key, endpoint="https://opencode.ai", timeout=10, 
     except urllib.error.HTTPError as exc:
         err_msg = ""
         try:
-            err_msg = exc.read().decode("utf-8", errors="ignore")
+            err_msg = _balance_read(exc, deadline=deadline, cancelled=cancelled, limit=1_048_576).decode("utf-8", errors="ignore")
         except Exception:
             pass
         return None, f"HTTP {exc.code}: {err_msg[:120] if err_msg else exc.reason}"
@@ -7644,6 +7677,9 @@ class Worker:
                     safe_unlink(wd, "sota", "interp-preflight.json")
                 except OSError:
                     pass
+                # 手工刷新时，余额查询失败（非确认耗尽）不得合成 level 2 有效条目覆盖既有快照，仅以固定失败类别收口。
+                if manual and isinstance(balance_payload, dict) and balance_payload.get("status") != "ok":
+                    raise RuntimeError("冻结路由余额查询失败")
                 if balance_exhausted:
                     # 进入等待前先把本轮账户判定与检查时间写入 Claude 快照，避免后台继续显示旧的可用记录。
                     exhausted_snapshot = merge_preflight_snapshot(
@@ -8225,9 +8261,14 @@ class Worker:
         # mktemp -d 生成的模型 UID 私有子目录对调度器不可读：cgroup 清空后由模型用户删除产物内容，再由调度器回收根目录。
         try:
             artifacts = root.path / "artifacts"
+            cleanup_timeout = 15.0
+            if deadline is not None:
+                cleanup_timeout = min(cleanup_timeout, max(0.5, self._manual_remaining(deadline)))
+            if cleanup_timeout <= 0:
+                return
             run_agent(interpretation_agent_command(
                 ["sh", "-c", f"find {shlex.quote(str(artifacts))} -mindepth 1 -delete 2>/dev/null || true"]),
-                timeout=15, env=quota_child_env())
+                timeout=cleanup_timeout, env=quota_child_env())
         except Exception as exc:  # noqa: BLE001 — 清理失败保留现场，交由后续人工/下次巡检
             log(f"模型用户清理手工预检临时目录失败：{exc}")
             return
@@ -8242,6 +8283,8 @@ class Worker:
         """首次租约确认后，以模型侧只读命令解析真实 CLI，再由调度器写受保护包装器。"""
         if "opencode" not in (providers or []):
             return None
+        if self._manual_cancelled(deadline):
+            raise Cancelled()
         probe = self._manual_model_probe(["sh", "-c", "command -v opencode; opencode --version"], deadline)
         text = (probe.stdout or "") + "\n" + (probe.stderr or "")
         lines = [line.strip() for line in (probe.stdout or "").splitlines() if line.strip()]
@@ -8285,7 +8328,9 @@ class Worker:
             claim_timeout = min(claim_timeout, max(0.0, float(wait_until) - time.time() - 5))
             if claim_timeout < 1.0:
                 return None
-        claim_deadline = start_mono + MANUAL_PREFLIGHT_BUDGET_SEC
+        claim_deadline = start_mono + claim_timeout
+        if skip_topic_priority:
+            self._manual_skip_once_next = False
         try:
             reply = api("POST", "/internal/worker/preflight/claim", {
                 "protocol": MANUAL_PREFLIGHT_PROTOCOL, "bootId": self.boot_id,
@@ -8399,6 +8444,8 @@ class Worker:
             blocked = self.check_shared_ready(deadline=state["deadline"])
             if blocked:
                 raise RuntimeError(blocked)
+            if self._manual_remaining(state["deadline"]) <= 0 or self._manual_cancelled(state["deadline"]):
+                raise Cancelled()
             root = self._manual_prepare_root(run_id)
             wd = root / "artifacts"
             wrapper = self._manual_prepare_opencode(root, state["deadline"], job.get("targetProviders") or [])
@@ -8494,16 +8541,16 @@ class Worker:
                                              state["return_deadline"] - time.monotonic()))
                 watcher.join(timeout=join_timeout)
             self.model_config, self.seats_file = saved_config, saved_seats
+            # 先回收任务目录，再复核隔离状态；清理超时按实际复查余量裁剪。
+            if root is not None:
+                self._manual_cleanup_root(root, state["return_deadline"])
+                root.close()
             still_blocked = isolation_blocked()
             if still_blocked is not None:
                 broken = True
                 self.state, self.message = "blocked", f"模型进程未回收，已暂停额度检查：{still_blocked}"
             elif not broken:
                 self.state, self.message = saved_state, saved_message
-            # 只在 cgroup 已确认清空后用创建时的固定描述符逐级回收；隔离未确认时保留现场交由后续回收。
-            if root is not None:
-                self._manual_cleanup_root(root, state["return_deadline"])
-                root.close()
             self._manual_restore_context(saved_topic_cancel, saved_topic_id)
 
     def run_preflight(self, wd, stage, manual=None):
@@ -10433,7 +10480,7 @@ class Worker:
         threading.Thread(target=self.heartbeat_loop, daemon=True).start()
         log(f"讨论执行器 {VERSION} 启动，项目目录 {HOME}，站点 {API}")
         log(f"宿主会话模型：{CLAUDE_MODEL}" if CLAUDE_MODEL else "宿主会话模型未固定（CLAUDE_HOST_MODEL 为空），沿用 Claude Code 默认模型")
-        skip_once_next_manual = False
+        self._manual_skip_once_next = False
         while True:
             reason = self.restart_reason()
             if reason:
@@ -10473,12 +10520,12 @@ class Worker:
                 t = r.get("topic")
                 if t:
                     # 领到普通议题后清除跳过标记，避免把手工优先带到下一次空闲轮询。
-                    skip_once_next_manual = False
+                    self._manual_skip_once_next = False
                     self.run_topic(t, generation=r.get("maintenanceGeneration"), lease_token=r.get("leaseToken"))
                     continue
             except ApiError as e:
                 # 未完成一次明确的空队列确认，下一次手工领取必须继续让站点检查普通队列。
-                skip_once_next_manual = False
+                self._manual_skip_once_next = False
                 log(f"领取议题失败：{e}")
             # 空闲时按更短间隔尝试手工额度刷新。默认让站点检查普通队列：只有在收到 queuedTopicHint
             # 且随后一次常规领取明确返回空后，才允许该次重试跳过队列检查。
@@ -10487,12 +10534,11 @@ class Worker:
             while time.time() < idle_until:
                 if self.manual_preflight_supported and self.state == "idle":
                     try:
-                        skip = skip_once_next_manual
-                        skip_once_next_manual = False
+                        skip = self._manual_skip_once_next
                         outcome = self.poll_manual_preflight(worker_state="idle", skip_topic_priority=skip)
                         if outcome == "queued":
                             # 站点提示有普通议题：回主循环领取；仅在明确空队列后，下一次重试才使用跳过标记。
-                            skip_once_next_manual = True
+                            self._manual_skip_once_next = True
                             retry_topic = True
                             break
                         if self.state == "blocked" and isolation_blocked() is not None:

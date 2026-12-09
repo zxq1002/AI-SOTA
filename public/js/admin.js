@@ -517,6 +517,8 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
     var form = select.form;
     var seq = 0;
     var activePoll = null;
+    var activePostController = null;
+    var activePostTimer = null;
     var statusUrl = select.getAttribute('data-status-url') || '/admin/worker/preflight';
     var refreshUrl = select.getAttribute('data-refresh-url') || '/admin/worker/preflight/refresh';
     var maintenance = select.getAttribute('data-maintenance-mode') || 'normal';
@@ -584,13 +586,15 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       seq += 1;
       var mySeq = seq;
       if (activePoll) { activePoll.cancel(); activePoll = null; }
+      if (activePostController) { try { activePostController.abort(); } catch (e) { /* ignore */ } activePostController = null; }
+      if (activePostTimer) { clearTimeout(activePostTimer); activePostTimer = null; }
       Array.prototype.forEach.call(result ? result.querySelectorAll('[data-runner-recovery]') : [], function (n) { n.remove(); });
       if (!select.value) { renderRunnerResult(result, null, null, null); clear(result); return; }
       var option = select.options[select.selectedIndex];
       if (!option || option.disabled) return;
       var key = option.getAttribute('data-binding-key') || '';
-      // 已有最新全局快照时先按当前选项渲染缓存，避免请求失败时仍显示上一 Runner 的结果。
-      if (lastPreflight) renderCurrentCache(option);
+      // 每次切换都按当前选项渲染缓存（lastPreflight 为空时渲染空卡片），避免残留上一 Runner 的 SSR「绑定已核验」。
+      renderCurrentCache(option);
       // 维护/验收模式优先走只读查询，即使执行器离线或版本较旧也展示缓存快照。
       if (maintenance !== 'normal') {
         fetchJson(statusUrl).then(function (res) {
@@ -609,6 +613,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       var startedAt = Date.now();
       var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       var aborted = false;
+      activePostController = controller;
       var postTimer = setTimeout(function () {
         aborted = true;
         if (controller) { try { controller.abort(); } catch (e) { /* ignore */ } }
@@ -616,9 +621,12 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
         message('刷新请求超时，未收到受理结果。', true);
         readOnlyRecovery(option, key, mySeq);
       }, 210000);
+      activePostTimer = postTimer;
       postRefresh(refreshUrl, { mode: 'runner', runner: option.value, bindingKey: key }, csrf,
         controller ? controller.signal : undefined).then(function (res) {
         clearTimeout(postTimer);
+        activePostController = null;
+        activePostTimer = null;
         if (mySeq !== seq || aborted) return;
         if (res.status === 401 || res.redirected) { message('登录已过期，请刷新页面重新登录。', true); return; }
         if (!res.ok || !res.data || !res.data.request) {
@@ -649,9 +657,12 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
         });
       }, function () {
         clearTimeout(postTimer);
+        activePostController = null;
+        activePostTimer = null;
         if (mySeq !== seq) return;
         if (aborted) return;
         message('网络错误，额度刷新未能受理。', true);
+        readOnlyRecovery(option, key, mySeq);
       });
     });
   });
@@ -683,6 +694,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       var startedAt = Date.now();
       var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       var aborted = false;
+      activePostController = controller;
       var postTimer = setTimeout(function () {
         aborted = true;
         if (controller) { try { controller.abort(); } catch (e) { /* ignore */ } }
