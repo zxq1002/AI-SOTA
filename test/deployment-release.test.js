@@ -165,7 +165,7 @@ test('两个独立进程并发领取和上锁，SQLite 只接受一方', async (
   assert.equal(db.getMeta('discussion_maintenance_mode'), held ? 'maintenance' : 'normal');
 });
 
-test('启用讨论执行器时先验收新心跳，终审自检失败不会进入解锁', () => {
+test('启用讨论执行器时验收新心跳，部署不再运行终审自检', () => {
   const shell = `set -euo pipefail
     source deploy/release-guard.sh
     ROOT=$PWD
@@ -176,13 +176,12 @@ test('启用讨论执行器时先验收新心跳，终审自检失败不会进�
     SUDO=sudo
     RELEASE_SHA=${first.sha}
     release_worker_after=1234567890123
-    release_review_required=$1
     release_stage() { echo "stage:$1"; }
     verify_running_image() { :; }
     release_http_health() { :; }
     rsh() {
       case "$1" in
-        *systemd-run*) echo "self-test:$1"; return "\${SELF_TEST_STATUS:-0}" ;;
+        *systemd-run*) echo "self-test:$1"; return 1 ;;
         *is-active*) return 0 ;;
       esac
     }
@@ -190,25 +189,15 @@ test('启用讨论执行器时先验收新心跳，终审自检失败不会进�
     die() { echo "$*" >&2; exit 1; }
     verify_owned_release_health
     finish_owned_release`;
-  const invoke = (required, status) => {
-    const env = { ...process.env, SELF_TEST_STATUS: String(status) };
-    delete env.GITHUB_OUTPUT;
-    return spawnSync('bash', ['-c', shell, 'fixture', required], { encoding: 'utf8', env });
-  };
-  const success = invoke('true', 0);
-  assert.equal(success.status, 0, success.stderr);
+  const env = { ...process.env };
+  delete env.GITHUB_OUTPUT;
+  const result = spawnSync('bash', ['-c', shell], { encoding: 'utf8', env });
+  assert.equal(result.status, 0, result.stderr);
   const workerVersion = readFileSync('discuss/worker.py', 'utf8').match(/^VERSION = "(\d+\.\d+\.\d+)"$/m)?.[1];
   assert.ok(workerVersion, '执行器源码应声明版本');
-  assert.ok(success.stderr.split('\n').includes(`db:worker 1234567890123 ${workerVersion} ${'b'.repeat(40)}`));
-  assert.match(success.stdout, /self-test:.*--self-test-review --expect valid/);
-  assert.match(success.stderr, /db:release/);
-  const fail = invoke('true', 1);
-  assert.equal(fail.status, 1);
-  assert.match(fail.stderr, /终审自检未通过/);
-  assert.doesNotMatch(fail.stderr, /db:release/);
-  const unchanged = invoke('false', 1);
-  assert.equal(unchanged.status, 0, unchanged.stderr);
-  assert.doesNotMatch(unchanged.stdout, /self-test:/);
+  assert.ok(result.stderr.split('\n').includes(`db:worker 1234567890123 ${workerVersion} ${'b'.repeat(40)}`));
+  assert.doesNotMatch(result.stdout, /self-test:/, '部署链路不应调用 Codex 终审自检');
+  assert.match(result.stderr, /db:release/);
 });
 
 test('release_http_health 使用 Node fetch 检查 /healthz 而不依赖 shell 展开 URL', async (t) => {

@@ -100,15 +100,6 @@ verify_owned_release_health() {
       [ "$i" != 18 ] || die "执行器心跳未通过验收，保持维护"
       sleep 5
     done
-    if [ "$release_review_required" = true ]; then
-      release_stage review "运行终审自检"
-      release_db check >/dev/null || die "终审自检前维护归属已变化"
-      rsh "$SUDO systemd-run --quiet --wait --pipe --collect --uid='$DISCUSS_WORKER_USER' -p Delegate=yes -p RuntimeMaxSec=12min -p EnvironmentFile=/etc/ai-sota-discuss.env -p WorkingDirectory='$DISCUSS_DIR' /usr/bin/python3 /opt/ai-sota-discuss/worker.py --self-test-review --expect valid" \
-        || die "终审自检未通过，保持维护"
-      rsh 'systemctl is-active --quiet ai-sota-discuss.service' \
-        && release_db worker "$release_worker_after" "$version" "$DISCUSS_PINNED" >/dev/null \
-        || die "终审后执行器健康未确认，保持维护"
-    fi
   fi
   verify_running_image && release_http_health || die "最终健康核验失败，保持维护"
 }

@@ -949,23 +949,19 @@ cmd_deploy() {
   rsh "test -f '$DEPLOY_DIR/.env'" || first=true
   $first && warn "首次部署：将初始化 $DEPLOY_DIR 并生成管理员密码"
 
-  local pre_backup="" pre_schema="" release_generation="" release_worker_after=0 release_review_required=false
+  local pre_backup="" pre_schema="" release_generation="" release_worker_after=0
   if [ -n "${RELEASE_OWNER:-}" ]; then
-    local previous_revision review_diff
+    local previous_revision
     [ "$first" = false ] && [ "$(rsh "$DOCKER inspect --type container --format '{{.State.Health.Status}}' ai-report-site")" = healthy ] \
       || die "受控升级必须从已有且健康的站点执行，首次安装请走独立初始化流程"
     [ "$(clean_image_revision)" = "$RELEASE_SHA" ] || die "当前工作区与发布目标不一致"
     if [ "$DISCUSS_ENABLED" = true ]; then
       [ "$DISCUSS_COMMIT" = "$DISCUSS_PINNED" ] || die "受控发布必须部署讨论组锁定版本"
-      release_review_required=true
     fi
     previous_revision=$(running_image_revision) || die "无法识别当前运行的站点镜像"
     if [[ "$previous_revision" =~ ^[0-9a-f]{40}$ ]]; then
       git -C "$ROOT" merge-base --is-ancestor "$previous_revision" "$RELEASE_SHA" \
         || die "当前线上提交不在发布目标历史中，请人工核对，禁止旧运行回退站点"
-      review_diff=$(git -C "$ROOT" diff --name-only "$previous_revision" "$RELEASE_SHA" -- discuss deploy scripts/check-claude-hook.py) \
-        || die "无法确定真实线上版本至发布目标的差异"
-      [ -n "$review_diff" ] || release_review_required=false
     fi
     local previous_accepted_candidate=""
     if [[ "$previous_revision" =~ ^[0-9a-f]{40}$ ]]; then previous_accepted_candidate=$previous_revision; fi
