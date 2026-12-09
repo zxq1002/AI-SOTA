@@ -14,7 +14,7 @@ import { hashPassword } from './lib/auth.js';
 import { createBriefingStore } from './services/briefings.js';
 import { createBriefingOAuth } from './services/briefing-oauth.js';
 import { createReportOAuth } from './services/report-oauth.js';
-import { formatAudit } from './lib/history-audit.js';
+import { auditEntry, auditFooter } from './lib/history-audit.js';
 
 // 生成的备份等文件仅属主可读写
 process.umask(0o077);
@@ -46,16 +46,26 @@ try {
     // 与前台一致：使用后台维护的词表与各报告的单篇设置；逐篇读取正文，避免一次性载入全部报告。
     const ids = db.all('SELECT r.id FROM reports r JOIN versions v ON v.id = r.current_version_id ORDER BY r.id');
     const STATUS = { published: '已上架', unpublished: '已下架', draft: '未上架' };
-    const rows = [];
+    // 逐篇读取、审计并立即释放正文；跨篇只保留格式化后的文本行与计数，避免多 MiB 正文同时驻留。
+    const lines = [];
+    let total = 0;
+    let hiddenDocs = 0;
+    let suspectDocs = 0;
     for (const { id } of ids) {
       const r = db.get(`SELECT r.title, r.status, r.visibility, r.history_mode, r.history_hide, v.content
         FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id`, { id });
-      if (r) rows.push(r);
+      if (!r) continue;
+      total++;
+      const entry = auditEntry({
+        title: r.title, content: r.content, history: store.historyOptions(r),
+        note: [STATUS[r.status] || r.status, r.visibility === 'private' ? '私密' : '', r.history_mode === 'keep' ? '本篇整篇保留' : ''].filter(Boolean).join('·'),
+      });
+      if (entry.hidden) hiddenDocs++;
+      if (entry.suspect) suspectDocs++;
+      lines.push(...entry.lines);
+      r.content = null;
     }
-    console.log(formatAudit(rows.map((r) => ({
-      title: r.title, content: r.content, history: store.historyOptions(r),
-      note: [STATUS[r.status] || r.status, r.visibility === 'private' ? '私密' : '', r.history_mode === 'keep' ? '本篇整篇保留' : ''].filter(Boolean).join('·'),
-    }))));
+    console.log([...lines, '', auditFooter(total, hiddenDocs, suspectDocs)].join('\n'));
   } else if (cmd === 'rerender') {
     if (arg === '--disable-inline-images') {
       const res = store.disableInlineImages('cli');

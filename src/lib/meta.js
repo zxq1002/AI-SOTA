@@ -247,7 +247,8 @@ export const TAG_DICT = [
 // extra：本地配置中的补充词表 [{ tag, pattern }]（内部项目名等不入库的词条）
 export function suggestTags(title, body, { max = 4, extra = [] } = {}) {
   const t = String(title || '');
-  const b = String(body || '');
+  // 图片 base64 载荷不是正文语义：先剥离，避免数 MB 随机字符触发错误标签。
+  const b = String(body || '').replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/gi, ' ');
   const scored = [];
   const dict = [...TAG_DICT];
   for (const e of extra) {

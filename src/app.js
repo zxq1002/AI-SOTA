@@ -677,7 +677,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   function sendMarkdown(reply, report, version, { inline = false } = {}) {
     // 紧急禁图期间，包含内联图的历史/当前原文也不得经下载或内容协商绕过缓存禁图。
     const policy = store.inlineImagePolicy();
-    if (!policy.enabled && inspectMarkdownInlineImages(version.content).hasImages) {
+    if (!policy.enabled && inspectMarkdownInlineImages(version.content, { firstOnly: true }).hasImages) {
       reply.header('Cache-Control', 'no-store');
       return reply.code(503).type('text/plain; charset=utf-8').send('内联图片功能已停用，含内联图片的原文暂不可下载');
     }

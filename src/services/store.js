@@ -152,19 +152,21 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
 
   // 写入口统一校验：非后台/无资格入口拒绝，有资格的入口再校验 MIME、魔数与大小。
   function checkInlineImages(content, allowDataImages, { status = 400, label = '正文' } = {}) {
-    const inspection = inspectMarkdownInlineImages(content);
-    if (!inspection.hasImages) return { ...inspection, allowDataImages: false };
-    if (!allowDataImages) {
-      const error = new UserError(`${label}包含内联 data 图片，当前入口不支持；请改用后台上传或移除图片`, status);
-      error.code = 'INLINE_IMAGE_NOT_ALLOWED';
-      throw error;
-    }
     const policy = inlineImagePolicy();
-    if (!policy.enabled) {
+    // 非后台入口/全局禁图只需判断“是否含图”：找到第一张即可拒绝，避免对整篇 base64 做无谓解码。
+    if (!allowDataImages || !policy.enabled) {
+      const inspection = inspectMarkdownInlineImages(content, { firstOnly: true });
+      if (!inspection.hasImages) return { ...inspection, allowDataImages: false };
+      if (!allowDataImages) {
+        const error = new UserError(`${label}包含内联 data 图片，当前入口不支持；请改用后台上传或移除图片`, status);
+        error.code = 'INLINE_IMAGE_NOT_ALLOWED';
+        throw error;
+      }
       const error = new UserError('内联图片功能已停用，请移除图片后重试', status);
       error.code = 'INLINE_IMAGE_DISABLED';
       throw error;
     }
+    // 有资格入口只做一次完整检查，结果复用于建稿/提交/上线。
     const result = validateInlineImagePolicy(content, inlineImageLimits(policy));
     if (!result.ok) {
       const tooLarge = ['inline_image_too_large', 'document_too_large', 'expanded_images_too_large'].includes(result.code);
@@ -1611,16 +1613,20 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
       const v = getVersionById(r.current_version_id);
       const res = scanText(v.content);
       const allowDataImages = Boolean(v.allow_data_images);
-      let { content, masked } = applyDecisions(v.content, res.hits, {});
-      let strippedImages = 0;
-      if (!allowDataImages) ({ content, stripped: strippedImages } = stripInlineImages(content));
+      const applied = applyDecisions(v.content, res.hits, {});
+      const masked = applied.masked;
       const title = maskText(r.title), summary = maskText(r.summary), tags = normTags(maskText(r.tags));
       const metaChanged = title !== r.title || summary !== r.summary || tags !== r.tags;
       if (metaChanged) {
         db.run('UPDATE reports SET title = :title, summary = :summary, tags = :tags, updated_at = :t WHERE id = :id', { title, summary, tags, t: now(), id: r.id });
         audit(actor, 'report.update', r.slug, { fields: ['title', 'summary', 'tags'], reason: 'rescan' });
       }
-      if (!masked && !strippedImages) return { masked: 0, metaChanged };
+      // 仅在正文确有脱敏替换、需要生成新版本时，才处理旧版本遗留的内联图片；
+      // 只改元数据的复查不得仅因剥图而生成新版本。
+      if (!masked) return { masked: 0, metaChanged };
+      let content = applied.content;
+      let strippedImages = 0;
+      if (!allowDataImages) ({ content, stripped: strippedImages } = stripInlineImages(content));
       // 写入新版本前按当前策略复核最终正文（资格为 0 时已剥离遗留内联图）。
       checkInlineImages(content, allowDataImages, { status: 409, label: '补充脱敏后的正文' });
       const nv = insertVersion(r, {

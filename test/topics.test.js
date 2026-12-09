@@ -1292,6 +1292,34 @@ test('后台设置独立开关：开启/关闭议题申请，前台与接口响�
   assert.equal(allowedPost.statusCode, 303);
 });
 
+test('执行器回传与议题终稿送审拒绝内联图片且不落库', async () => {
+  const { app, db, sent } = await makeApp();
+  const { pid } = await submitVerified(app, sent, { title: '图片议题' });
+  const id = db.get('SELECT id FROM topics').id;
+  const { cookie, csrf } = await adminCookie(app);
+  await post(app, `/admin/topics/${id}/approve`, { _csrf: csrf }, { rs_sess: cookie });
+  const claim = (await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker })).json();
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  const rejected = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker,
+    payload: { markdown: `# 图片结论\n\n![图](${png})`, title: '图片结论', summary: '摘要',
+      generation: claim.maintenanceGeneration, leaseToken: claim.leaseToken } });
+  assert.equal(rejected.statusCode, 400);
+  assert.equal(rejected.json().code, 'INLINE_IMAGE_NOT_ALLOWED');
+  const stored = db.get('SELECT status, result_md FROM topics WHERE id = :id', { id });
+  assert.equal(stored.status, 'discussing');
+  assert.equal(stored.result_md, null);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0);
+
+  // 历史遗留 result_md：后台送审兜底拒绝，不建草稿
+  db.run("UPDATE topics SET status = 'completed', result_md = :md WHERE id = :id", { md: `# 遗留\n\n![图](${png})`, id });
+  const publish = await post(app, `/admin/topics/${id}/publish`, { _csrf: csrf }, { rs_sess: cookie });
+  assert.equal(publish.statusCode, 303);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0);
+  // 详情页渲染始终禁图
+  const detail = await app.inject({ url: `/topics/${pid}`, cookies: { rs_sess: cookie } });
+  assert.ok(!/<img[^>]+data:image/i.test(detail.body));
+});
+
 test('动态长消息折叠展示并保留换行，短消息原样', async () => {
   const { app, sent } = await makeApp();
   const { pid, grant } = await submitVerified(app, sent);

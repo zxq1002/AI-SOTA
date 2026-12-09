@@ -111,29 +111,45 @@ export function scan(text, rules, whitelist = []) {
   const src = String(text || '');
   const wl = whitelistSpans(src, whitelist);
   // 内联图片 base64 载荷不作为敏感信息扫描目标：随机字符容易误报，脱敏替换会破坏图片。
+  // 逐段扫描保护区之外的连续正文，载荷再大也不会消耗规则命中额度、阻塞后续真实命中。
   const protectedRanges = inlineImageProtectedRanges(src);
+  const segments = [];
+  let cursor = 0;
+  for (const [a, b] of protectedRanges) {
+    if (a > cursor) segments.push([cursor, a]);
+    cursor = Math.max(cursor, b);
+  }
+  if (cursor < src.length) segments.push([cursor, src.length]);
   const inWhitelist = (s, e) => wl.some(([a, b]) => s >= a && e <= b);
   const candidates = [];
   let truncated = false;
 
   for (const rule of rules) {
-    const re = new RegExp(rule.re.source, rule.re.flags.includes('g') ? rule.re.flags : rule.re.flags + 'g');
-    let m;
+    const flags = rule.re.flags.includes('g') ? rule.re.flags : rule.re.flags + 'g';
     let guard = 0;
-    while ((m = re.exec(src)) !== null) {
-      if (m[0] === '') { re.lastIndex++; continue; }
-      if (++guard > MAX_HITS) { truncated = true; break; }
-      const groups = [...m];
-      // 校验失败时从下一个字符重试，避免较长的误匹配吞掉紧随其后的真实命中
-      if (rule.validate && !rule.validate(m[0], groups)) { re.lastIndex = m.index + 1; continue; }
-      const [start, end] = rule.span ? rule.span(m[0], groups, m.index) : [m.index, m.index + m[0].length];
-      const matched = src.slice(start, end);
-      if (inWhitelist(start, end)) continue;
-      if (intersectsRanges(start, end, protectedRanges)) continue;
-      candidates.push({
-        ruleId: rule.id, ruleKey: rule.key, ruleName: rule.name, action: rule.action,
-        start, end, text: matched, replacement: rule.replace(m[0], groups),
-      });
+    let budgetExceeded = false;
+    for (const [segStart, segEnd] of segments) {
+      const segment = src.slice(segStart, segEnd);
+      const re = new RegExp(rule.re.source, flags);
+      let m;
+      while ((m = re.exec(segment)) !== null) {
+        if (m[0] === '') { re.lastIndex++; continue; }
+        if (++guard > MAX_HITS) { truncated = true; budgetExceeded = true; break; }
+        const groups = [...m];
+        // 校验失败时从下一个字符重试，避免较长的误匹配吞掉紧随其后的真实命中
+        if (rule.validate && !rule.validate(m[0], groups)) { re.lastIndex = m.index + 1; continue; }
+        const full = m.index + segStart;
+        const [start, end] = rule.span ? rule.span(m[0], groups, full) : [full, full + m[0].length];
+        const matched = src.slice(start, end);
+        if (inWhitelist(start, end)) continue;
+        candidates.push({
+          ruleId: rule.id, ruleKey: rule.key, ruleName: rule.name, action: rule.action,
+          start, end, text: matched, replacement: rule.replace(m[0], groups),
+          // 命中上下文限制在所属非保护分段内，避免把 base64 载荷带进审核页。
+          ctxStart: segStart, ctxEnd: segEnd,
+        });
+      }
+      if (budgetExceeded) break;
     }
   }
 
@@ -160,14 +176,15 @@ export function scan(text, rules, whitelist = []) {
     truncated,
     hits: kept.map((h, i) => {
       const { line, col } = pos(h.start);
+      const { ctxStart, ctxEnd, ...rest } = h;
       return {
-        ...h,
+        ...rest,
         idx: i,
         fp: fingerprint(h.ruleKey, h.start, h.text),
         line,
         col,
-        before: oneLine(src.slice(Math.max(0, h.start - 36), h.start)),
-        after: oneLine(src.slice(h.end, h.end + 36)),
+        before: oneLine(src.slice(Math.max(ctxStart, h.start - 36), h.start)),
+        after: oneLine(src.slice(h.end, Math.min(ctxEnd, h.end + 36))),
       };
     }),
   };

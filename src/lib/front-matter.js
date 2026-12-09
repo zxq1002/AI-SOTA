@@ -43,3 +43,12 @@ export function parseFrontMatter(input) {
   }
   return { data: data && typeof data === 'object' && !Array.isArray(data) ? data : {}, content };
 }
+
+/** 与渲染器共用的安全包裹：front matter 解析失败时按普通正文处理，保留原文。 */
+export function parseFrontMatterSafe(input) {
+  try {
+    return parseFrontMatter(input);
+  } catch {
+    return { data: {}, content: String(input ?? '') };
+  }
+}

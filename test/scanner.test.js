@@ -67,6 +67,34 @@ test('重叠命中只保留一个，替换不重复', () => {
   assert.equal(applyDecisions(t, r.hits).content, 'mysql://admin:****@db');
 });
 
+test('大图载荷不消耗命中额度，图片后的真实敏感信息仍被检出', () => {
+  const png = 'data:image/png;base64,' + Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(40 * 1024, 0x41),
+  ]).toString('base64');
+  const rules = compileRules([
+    ...BUILTIN_RULES.map((r, i) => ({ id: i + 1, builtin_key: r.key, kind: 'builtin', name: r.name, action: r.action, enabled: 1 })),
+    { id: 900, kind: 'regex', name: '载荷噪声', pattern: 'QUFB', ignore_case: 0, action: 'warn', replacement: '', enabled: 1 },
+  ]);
+  const text = `![图](${png})\n电话 13812345678`;
+  const r = scan(text, rules);
+  assert.equal(r.truncated, false, '载荷不触发 MAX_HITS');
+  assert.ok(r.hits.some((h) => h.ruleKey === 'cn_mobile' && h.text === '13812345678'));
+  assert.ok(!r.hits.some((h) => h.ruleKey === 'custom:900'), '载荷内部不产生命中');
+});
+
+test('非图片 data 文本仍正常扫描；跨载荷自定义正则不能生成替换', () => {
+  const text = '示例 data:text/plain;base64,QUJD 电话 13812345678';
+  assert.ok(scan(text, builtin).hits.some((h) => h.ruleKey === 'cn_mobile'));
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  const cross = compileRules([{ id: 901, kind: 'regex', name: '跨载荷', pattern: 'QUFB[\\s\\S]*?13812345678', ignore_case: 0, action: 'mask', replacement: 'X', enabled: 1 }]);
+  const doc = `![图](${png})\n电话 13812345678`;
+  assert.deepEqual(scan(doc, cross).hits, [], '命中不得跨越受保护载荷');
+  const phoneHit = scan(doc, builtin).hits.find((h) => h.ruleKey === 'cn_mobile');
+  assert.ok(phoneHit);
+  assert.ok(!phoneHit.before.includes('iVBOR'), '审核上下文不带 base64 载荷');
+});
+
 test('正则校验', () => {
   assert.match(validatePattern('regex', '('), /正则语法错误/);
   assert.match(validatePattern('regex', 'a*'), /空字符串/);

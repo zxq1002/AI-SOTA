@@ -1195,7 +1195,7 @@ export function createTopicStore(db, { audit, discussionModels }) {
     if (!md.trim()) throw new UserError('缺少讨论终稿');
     if (md.length > 2 * 1024 * 1024) throw new UserError('讨论终稿过大');
     // 执行器回传入口一律不接受内联 data 图片（后台人工审核载入亦然）。
-    if (inspectMarkdownInlineImages(md).hasImages) {
+    if (inspectMarkdownInlineImages(md, { firstOnly: true }).hasImages) {
       const error = new UserError('讨论终稿包含内联 data 图片，当前入口不支持；请移除图片后重新提交', 400);
       error.code = 'INLINE_IMAGE_NOT_ALLOWED';
       throw error;

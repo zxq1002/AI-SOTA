@@ -51,9 +51,9 @@ flowchart LR
 报告正文中的图片统一使用内联 `data:` URI，CSP 仍为 `img-src 'self' data:`，不放宽到外部域名。服务端在写入口与渲染层双重校验：
 
 - MIME 仅允许 `image/png`、`image/jpeg`、`image/webp`、`image/gif`，且必须是 `;base64,` 编码并匹配文件魔数；`image/svg+xml`、`image/bmp`、`text/html` 与 MIME 伪造一律拒绝或剥离。
-- 单张按 base64 解码后的实际字节数计，默认 1 MB；含图文档按 Markdown UTF-8 字节数默认 5 MB，并按图片实际出现次数约束引用展开后的累计 URI 体积。三项上限均可在后台「设置 → 报告内联图片」调整并即时生效。
+- 单张按 base64 解码后的实际字节数计，默认 1 MB；含图文档按完整 Markdown（含 front matter）UTF-8 字节数默认 5 MB，并按图片实际出现次数约束引用展开后的累计 URI 体积。三项上限均可在后台「设置 → 报告内联图片」调整并即时生效。
 - 只有后台上传/粘贴入口（`origin = web`）可携带图片；命令行 `/api/v1/publish`、报告发布 MCP、执行器回传与议题终稿送审拒绝含图正文。`versions.allow_data_images`（v29）默认 0，历史与非后台来源版本不会因升级重渲染而解锁图片。
-- 渲染在构造 HTML 前按预算有界剥离超限/非法图片，`sanitize-html` 仅对 `img[src]` 放行 `data:` 作为兜底；`a[href]` 永不接受 `data:`。敏感扫描与字数/摘要/检索片段跳过图片 base64 载荷，避免误报与乱码。
+- 渲染在构造 HTML 前按预算有界剥离超限/非法图片；原始 HTML 的 `<img>` 由最终 `sanitize-html` 解析后的实际 `src` 统一复核 MIME、魔数与预算（Markdown 自产图片用每次渲染随机 nonce 区分，静态属性不可伪造），`a[href]` 永不接受 `data:`。敏感扫描按合法图片载荷区间分段进行，不消耗规则命中额度，字数/摘要/检索片段跳过 base64 载荷，避免误报与乱码。
 - 紧急情况下可用 `node src/tasks.js rerender --disable-inline-images` 持久停用内联图并重渲染；停用期间含图原文的下载与内容协商返回 503，且设置页无法重新启用。
 
 ## 2. 敏感信息检测

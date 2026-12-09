@@ -130,6 +130,75 @@ test('stripInlineImages：保留替代文字、普通链接与代码，移除图
   assert.ok(content.includes(`\`<img src="${png}">\``), '行内代码示例保留');
 });
 
+test('inspect：原始 HTML 引号内 >、data-src 与多行标签不能绕过', () => {
+  const svg = 'data:image/svg+xml;base64,' + Buffer.from('<svg/>').toString('base64');
+  const docs = [
+    `<img data-src="https://example.com/a.png" src="${svg}">`,
+    `<img alt="a>b" src="${svg}">`,
+    `<img\n alt="multi"\n src="${svg}"\n>`,
+  ];
+  for (const doc of docs) {
+    const info = inspectMarkdownInlineImages(doc);
+    assert.equal(info.hasImages, true, doc);
+    assert.equal(info.images[0].parsed.ok, false);
+    assert.equal(info.images[0].parsed.code, 'unsupported_mime');
+  }
+});
+
+test('inspect：front matter 不参与图片识别，docBytes 按完整原文计算', () => {
+  const png = dataUri('image/png');
+  const svg = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=';
+  const hidden = `---\ntitle: t\nnote: |\n  ![x](${svg})\n---\n\n正文\n`;
+  assert.equal(inspectMarkdownInlineImages(hidden).hasImages, false, 'front matter 里的图片示例不算正文图片');
+  const doc = `---\ntitle: t\n---\n\n![a](${png})\n`;
+  assert.equal(inspectMarkdownInlineImages(doc).docBytes, Buffer.byteLength(doc), 'docBytes 含 front matter');
+});
+
+test('stripInlineImages：多行 HTML、尖括号目标、非 image data 与缩进代码', () => {
+  const png = dataUri('image/png');
+  const doc = [
+    '# T',
+    '',
+    `![a](<${png}>)`,
+    '',
+    '![b](data:text/html;base64,PGI+)',
+    '',
+    '<img',
+    ' alt="multi"',
+    ` src="${png}"`,
+    '>',
+    '',
+    `    ![code](${png})`,
+  ].join('\n');
+  const { content, stripped } = stripInlineImages(doc);
+  assert.ok(stripped >= 3);
+  assert.ok(!content.includes(png));
+  assert.ok(content.includes('multi'), 'HTML 图片替代文字保留');
+  assert.ok(content.includes(`    ![code](${png})`), '缩进代码示例保留');
+});
+
+test('stripInlineImages：引用式图片保留替代文字，普通链接与代码不受影响', () => {
+  const png = dataUri('image/png');
+  const doc = [
+    `![图][r] [同引用][r] [普通链接][link]`,
+    '',
+    `[r]: ${png}`,
+    '[link]: https://example.com',
+    '',
+    '```md',
+    `![code][r]`,
+    '```',
+  ].join('\n');
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 2, '引用定义与图片用法各计一次，普通链接只改写文字');
+  assert.ok(content.includes('图') && content.includes('同引用'));
+  assert.ok(!content.split('```')[0].includes('][r]'), 'data 引用用法已移除');
+  assert.ok(content.includes('[普通链接][link]'));
+  assert.ok(content.includes('[link]: https://example.com'));
+  assert.ok(!content.split('```')[0].includes(';base64,'));
+  assert.ok(content.includes(`![code][r]`), '代码块中的用法保留');
+});
+
 test('默认设置常量与单张/总上限默认值', () => {
   assert.deepEqual(ALLOWED_IMAGE_MIMES, ['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
   assert.equal(INLINE_IMAGE_DEFAULTS.maxImageKB, 1024);

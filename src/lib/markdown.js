@@ -1,14 +1,15 @@
 // Markdown → 安全 HTML：服务端渲染 + 白名单过滤；Mermaid 交由浏览器按主题渲染
+import { randomBytes } from 'node:crypto';
 import MarkdownIt from 'markdown-it';
 import anchor from 'markdown-it-anchor';
 import footnote from 'markdown-it-footnote';
 import hljs from 'highlight.js';
 import sanitizeHtml from 'sanitize-html';
-import { parseFrontMatter } from './front-matter.js';
+import { parseFrontMatterSafe } from './front-matter.js';
 import { esc } from './html.js';
 import { plainText, countWords, normTitle } from './meta.js';
 import { applyHistory, removeLines, frontMatterKeepsHistory, dropTitleHeading } from './doc-history.js';
-import { parseDataImageUri, decodeHtmlEntities, INLINE_IMAGE_DEFAULTS } from './inline-images.js';
+import { parseDataImageUri, normalizeImageSrc, INLINE_IMAGE_DEFAULTS } from './inline-images.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
 // 9：en/zh 成对围栏渲染为中英对照双栏（bi-pair）
@@ -81,8 +82,9 @@ function scanDelimsCjk(state, start, canSplitWord, utils) {
 }
 
 // ---------- 内联 data 图片预算 ----------
-// 每个渲染调用共享同一个可变预算对象；Markdown 图片与原始 HTML <img> 都从这里计费，
-// 超限/非法图片在拼接 HTML 之前就返回空串，避免引用式展开放大内存。
+// 每个渲染调用共享同一个可变预算对象。Markdown 图片在拼接 HTML 前计费并剥离；
+// 原始 HTML <img> 由最终 sanitize-html 的真实解析结果统一复核并整枚丢弃，
+// 引用式图片因此不会在输出字符串中放大。
 function imageStateFor(opts = {}) {
   const limits = opts.imageLimits || {};
   const maxImageBytes = Number.isFinite(limits.maxImageBytes)
@@ -96,41 +98,24 @@ function imageStateFor(opts = {}) {
     usedBytes: 0,
     strippedImages: 0,
     uriCache: new Map(),
+    // 每次渲染随机生成，Markdown 自己产出的图片带此标记；原始 HTML 无法预测，
+    // 因此不能靠静态属性名伪造“已计费”状态。
+    nonce: randomBytes(16).toString('hex'),
   };
 }
 
-function htmlAttrValue(tag, name) {
-  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
-  const m = re.exec(tag);
-  return m ? decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? '').trim() : null;
-}
-
 // 校验一张 data 图片是否可在当前预算内渲染；同一 URI 复用解析结果，但仍按出现次数计费。
-function budgetVerdict(uri, state, { charge = true } = {}) {
+function budgetVerdict(uri, state) {
   if (!state || !state.allowDataImages) return { ok: false };
-  let parsed = state.uriCache.get(uri);
+  const src = normalizeImageSrc(uri);
+  let parsed = state.uriCache.get(src);
   if (!parsed) {
-    parsed = parseDataImageUri(uri);
-    state.uriCache.set(uri, parsed);
+    parsed = parseDataImageUri(src);
+    state.uriCache.set(src, parsed);
   }
   if (!parsed.ok || parsed.bytes > state.maxImageBytes) return { ok: false };
-  if (charge && state.usedBytes + parsed.uriBytes > state.maxDocBytes) return { ok: false };
+  if (state.usedBytes + parsed.uriBytes > state.maxDocBytes) return { ok: false };
   return { ok: true, uriBytes: parsed.uriBytes };
-}
-
-// 原始 HTML <img> 与 Markdown 图片共用预算。Markdown 渲染出的图片带临时标记，
-// 在这里跳过二次计费并移除标记；sanitize-html 仍会做最终白名单复核。
-function applyRawHtmlImageBudget(html, state) {
-  return String(html || '').replace(/<img\b[^>]*>/gi, (tag) => {
-    const marked = /\bdata-inline-counted\s*=\s*(?:"1"|'1'|1)/i.test(tag);
-    if (marked) return tag.replace(/\s+data-inline-counted\s*=\s*(?:"1"|'1'|1)/i, '');
-    const src = htmlAttrValue(tag, 'src');
-    if (!src || !/^data:/i.test(src)) return tag;
-    const verdict = budgetVerdict(src, state);
-    if (!verdict.ok) { state.strippedImages++; return ''; }
-    state.usedBytes += verdict.uriBytes;
-    return tag;
-  });
 }
 
 function createMd({ anchors = true } = {}) {
@@ -235,16 +220,17 @@ function createMd({ anchors = true } = {}) {
   md.renderer.rules.image = (tokens, idx, options, env, self) => {
     if (env.removeImages) return '';
     const token = tokens[idx];
-    const src = token.attrGet('src') || '';
-    if (/^data:/i.test(src.trim())) {
+    const src = normalizeImageSrc(token.attrGet('src'));
+    if (/^data:/i.test(src)) {
       const state = env.imageState;
       const verdict = budgetVerdict(src, state);
       if (!verdict.ok) {
         if (state) state.strippedImages++;
         return '';
       }
+      token.attrSet('src', src);
       state.usedBytes += verdict.uriBytes;
-      token.attrSet('data-inline-counted', '1');
+      token.attrSet('data-inline-nonce', state.nonce);
     }
     return defaultImage(tokens, idx, options, env, self);
   };
@@ -334,7 +320,6 @@ const SANITIZE = {
     },
     li: (tagName, attribs) => ({ tagName, attribs: keepId(attribs, /^fn\d+$/) }),
     sup: (tagName, attribs) => ({ tagName, attribs: keepId(attribs, /^fnref\d+(?::\d+)?$/) }),
-    img: (tagName, attribs) => ({ tagName, attribs: { ...attribs, loading: 'lazy' } }),
     input: (tagName, attribs) => ({ tagName, attribs: { type: 'checkbox', disabled: 'disabled', ...(attribs.checked !== undefined ? { checked: 'checked' } : {}) } }),
   },
   exclusiveFilter: (frame) => frame.tag === 'input' && frame.attribs.type && frame.attribs.type !== 'checkbox',
@@ -352,16 +337,12 @@ const SANITIZE = {
  * @returns {{ html: string, toc: Array<{level:number,id:string,text:string}>, words: number, diagrams: number, bilingual: number, hiddenSections: string[], strippedImages: number, ... }}
  */
 export function renderMarkdown(source, opts = {}) {
-  let body = String(source || '');
-  let front = {};
-  try {
-    ({ data: front, content: body } = parseFrontMatter(body));
-  } catch {
-    // 保留原文
-  }
-  const state = imageStateFor(opts);
-  // 文档原文超限时，即使版本有资格也一律剥离内联图，避免渲染放大。
-  if (Buffer.byteLength(body, 'utf8') > state.maxDocBytes) state.allowDataImages = false;
+  const original = String(source || '');
+  // 与检查器共用 front matter 提取与解析失败回退；解析失败时按普通正文保留。
+  const { data: front, content: body } = parseFrontMatterSafe(original);
+  const state = imageStateFor({ ...opts, allowDataImages: !!opts.allowDataImages && !opts.removeImages });
+  // 文档预算按完整原文（含 front matter）计算，与写入口口径一致；超限时即使版本有资格也剥离内联图。
+  if (Buffer.byteLength(original, 'utf8') > state.maxDocBytes) state.allowDataImages = false;
   const env = { removeImages: !!opts.removeImages, imageState: state };
   const tokens = md.parse(body, env);
 
@@ -396,17 +377,59 @@ export function renderMarkdown(source, opts = {}) {
     .filter((h) => h.level >= top && h.level <= top + 1 && h.id && h.text)
     .map((h) => ({ level: h.level - top + 1, id: h.id, text: h.text }));
 
-  const rendered = applyRawHtmlImageBudget(md.renderer.render(tokens, md.options, env), state);
+  const rendered = md.renderer.render(tokens, md.options, env);
   const baseSanitize = opts.removeImages ? {
     ...SANITIZE,
     allowedTags: SANITIZE.allowedTags.filter((tag) => !['img', 'picture', 'source'].includes(tag)),
     disallowedTagsMode: 'discard',
   } : SANITIZE;
+  // 最终消毒阶段使用真实 HTML 解析后的属性复核所有实际保留的 <img src>：
+  // - Markdown 图片带本次渲染随机 nonce，已在前一步计费；
+  // - 原始 HTML（含实体混淆、引号内 >、data-src 等）一律在这里按 MIME/魔数/单张/预算复核；
+  // - 非法或超限图片加临时标记，由 exclusiveFilter 整枚丢弃，绝不只依赖协议白名单。
+  const sanitize = {
+    ...baseSanitize,
+    allowedAttributes: {
+      ...baseSanitize.allowedAttributes,
+      img: [...(baseSanitize.allowedAttributes.img || []), 'data-inline-drop'],
+    },
+    transformTags: {
+      ...baseSanitize.transformTags,
+      img: (tagName, attribs) => {
+        const out = { ...attribs };
+        const nonce = out['data-inline-nonce'];
+        if (nonce !== undefined) {
+          delete out['data-inline-nonce'];
+          if (nonce === state.nonce) {
+            out.loading = 'lazy';
+            return { tagName, attribs: out };
+          }
+        }
+        const src = normalizeImageSrc(out.src);
+        if (/^data:/i.test(src)) {
+          const verdict = budgetVerdict(src, state);
+          if (!verdict.ok) {
+            state.strippedImages++;
+            // 不带 src 输出，避免把超限/非法 data URI 拼进中间字符串。
+            return { tagName, attribs: { 'data-inline-drop': '1' } };
+          }
+          state.usedBytes += verdict.uriBytes;
+          out.src = src;
+        }
+        out.loading = 'lazy';
+        return { tagName, attribs: out };
+      },
+    },
+    exclusiveFilter: (frame) => {
+      if (frame.tag === 'img' && String(frame.attribs['data-inline-drop'] || '') === '1') return true;
+      return baseSanitize.exclusiveFilter ? baseSanitize.exclusiveFilter(frame) : false;
+    },
+  };
   // 仅在允许内联图（且原文未超预算）时对 img 放行 data 协议；
   // a[href] 等始终沿用原白名单，data: 链接永远不会被放行。
-  const sanitize = state.allowDataImages
-    ? { ...baseSanitize, allowedSchemesByTag: { ...(baseSanitize.allowedSchemesByTag || {}), img: ['http', 'https', 'data'] } }
-    : baseSanitize;
+  if (state.allowDataImages) {
+    sanitize.allowedSchemesByTag = { ...(baseSanitize.allowedSchemesByTag || {}), img: ['http', 'https', 'data'] };
+  }
   const html = sanitizeHtml(rendered, sanitize);
   const diagrams = (html.match(/class="mermaid-src"/g) || []).length;
   const bilingual = (html.match(/class="bi-pair"/g) || []).length;

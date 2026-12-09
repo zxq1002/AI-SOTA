@@ -380,6 +380,40 @@ test('内联 data 图片：原始 HTML（含实体混淆）按同一预算计费
   assert.equal(r.strippedImages, 0);
 });
 
+test('内联 data 图片：原始 HTML 由最终消毒器统一校验，静态标记不可伪造', () => {
+  const svg = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=';
+  const cases = [
+    `<img data-src="https://example.com/a.png" src="${svg}">`,
+    `<img alt="a>b" src="${svg}">`,
+    `<img src="${svg}" data-inline-counted="1">`,
+    `<img src="${svg}" data-inline-nonce="1">`,
+    `<img src="${svg}" data-inline-drop="0">`,
+  ];
+  for (const md of cases) {
+    const r = renderMarkdown(md, { allowDataImages: true });
+    assert.ok(!/<img[^>]+data:image/i.test(r.html), md);
+    assert.equal(r.strippedImages, 1, md);
+  }
+  // 合法 PNG 经原始 HTML 进入时同样受预算计费并保留延迟加载
+  const html = renderMarkdown(`<img src="${PNG_URI}" alt="h">`, { allowDataImages: true });
+  assert.match(html.html, /<img src="data:image\/png;base64,[^"]+" alt="h" loading="lazy"\s*\/?>/);
+  assert.equal(html.strippedImages, 0);
+});
+
+test('内联 data 图片：文档预算按完整原文（含 front matter）计算', () => {
+  const padding = 'x'.repeat(80);
+  const front = `---\ntitle: t\nnote: "${padding}"\n---\n\n`;
+  const md = `${front}![a](${PNG_URI})`;
+  const limit = Buffer.byteLength(md) - 10;
+  assert.ok(Buffer.byteLength(md.replace(front, '')) < limit, '正文本身低于预算');
+  const r = renderMarkdown(md, {
+    allowDataImages: true,
+    imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes: limit },
+  });
+  assert.ok(!/src="data:image/i.test(r.html), '完整原文超限时剥离内联图');
+  assert.equal(r.strippedImages, 1);
+});
+
 test('内联 data 图片：双语对照块同样受预算约束', () => {
   // 两个对照块各含一个引用定义、各重复引用两次：原文只含两份 URI，但展开后共 4 次，
   // 令 maxDocBytes 恰好只容得下 3 次展开，验证 en/zh 内部渲染共享同一预算。

@@ -51,20 +51,32 @@ export function auditHistory(doc) {
   return { hidden, suspects: [...visibleHeads.filter((t) => !hiddenSet.has(t)), ...leading], words: [full.words, r.words] };
 }
 
+/** 单篇文本报告：返回该篇输出行与计数，供逐篇处理时只保留轻量结果。 */
+export function auditEntry(item) {
+  const a = auditHistory(item);
+  const lines = [`■ ${item.title}${item.note ? `（${item.note}）` : ''}  字数 ${a.words[0]} → ${a.words[1]}`];
+  if (!a.hidden.length) lines.push('  隐藏：无');
+  for (const h of a.hidden) lines.push(`  隐藏：[${h.where} 第 ${h.from}–${h.to} 行] ${h.title}｜${h.preview}`);
+  for (const s of a.suspects) lines.push(`  待复核（未隐藏）：${s}`);
+  return { lines, hidden: a.hidden.length > 0, suspect: a.suspects.length > 0 };
+}
+
+/** 汇总行。 */
+export function auditFooter(total, hiddenDocs, suspectDocs) {
+  return `共 ${total} 篇；有隐藏章节 ${hiddenDocs} 篇；含待复核项 ${suspectDocs} 篇。待复核项只是标题或文首短行含“更新/版本/修订/变更/历史”等词，多数是正文，需人工确认。`;
+}
+
 /** 文本报告：每篇一段，末尾汇总 */
 export function formatAudit(items) {
   const out = [];
   let hiddenDocs = 0;
   let suspectDocs = 0;
   for (const it of items) {
-    const a = auditHistory(it);
-    if (a.hidden.length) hiddenDocs++;
-    if (a.suspects.length) suspectDocs++;
-    out.push(`■ ${it.title}${it.note ? `（${it.note}）` : ''}  字数 ${a.words[0]} → ${a.words[1]}`);
-    if (!a.hidden.length) out.push('  隐藏：无');
-    for (const h of a.hidden) out.push(`  隐藏：[${h.where} 第 ${h.from}–${h.to} 行] ${h.title}｜${h.preview}`);
-    for (const s of a.suspects) out.push(`  待复核（未隐藏）：${s}`);
+    const entry = auditEntry(it);
+    if (entry.hidden) hiddenDocs++;
+    if (entry.suspect) suspectDocs++;
+    out.push(...entry.lines);
   }
-  out.push('', `共 ${items.length} 篇；有隐藏章节 ${hiddenDocs} 篇；含待复核项 ${suspectDocs} 篇。待复核项只是标题或文首短行含“更新/版本/修订/变更/历史”等词，多数是正文，需人工确认。`);
+  out.push('', auditFooter(items.length, hiddenDocs, suspectDocs));
   return out.join('\n');
 }
