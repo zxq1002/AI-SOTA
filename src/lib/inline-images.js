@@ -244,7 +244,7 @@ function collectRawHtmlImageTags(body, skipRanges, coveredRanges) {
       // 反斜杠转义的标签在 Markdown 中渲染为文本，不应计为图片。
       if (isEscaped(body, lt)) { i = lt + 1; continue; }
       // CommonMark 在空行或 ATX 标题处拆段，这些片段不会渲染为真实 <img>。
-      if (/\n[ \t]*(?:\n|#)/.test(tag)) { i = lt + 1; continue; }
+      if (/\n[ \t\r]*(?:\n|#)/.test(tag)) { i = lt + 1; continue; }
       if (tag.includes('\n') && HTML_OPEN_TAG_RE.test(tag)) {
         const attrs = parseTagAttrs(tag);
         out.push({ start: lt, end, src: attrs.src ?? '', alt: attrs.alt || '' });
@@ -1184,26 +1184,9 @@ export function inlineImageProtectedRanges(text) {
 // 把载荷区间向前扩展到完整 data URI（含 `data:` 前缀，实体编码时含实体起点）。
 // 脱敏替换若触碰 URI 前缀同样会破坏图片，因此写回时按完整 URI 判定。
 function expandDataUriStart(text, payloadStart) {
-  const lower = text.toLowerCase();
-  // 兼容把分隔符写成字符实体（如 &#44; / &#x2c; / &comma;）的合法图片。
-  const sepRe = /;base64\s*(?:,|&#0*44;?|&#x0*2c;?|&comma;?)/gi;
-  let sep = -1;
-  let m;
-  while ((m = sepRe.exec(lower)) !== null) {
-    if (m.index <= payloadStart && payloadStart - m.index <= 32) { sep = m.index; break; }
-    if (m.index > payloadStart) break;
-  }
-  if (sep < 0) {
-    // 回退到字面量查找
-    const idx = lower.lastIndexOf(';base64,', Math.max(0, payloadStart));
-    if (idx >= 0 && payloadStart - idx <= 16) sep = idx;
-  }
-  if (sep < 0 || payloadStart - sep > 32) return payloadStart;
-  const data = lower.lastIndexOf('data:', sep);
-  if (data >= 0 && sep - data <= 128) return data;
-  // 实体编码（如 &#100;ata:）在原文里没有字面 data:，回退到属性值/目标起点。
-  let j = sep;
-  while (j > 0 && !/[\s"'<(]/.test(text[j - 1]) && sep - j < 256) j--;
+  // 直接回退到当前属性值/目标的起始位置，覆盖字面或实体编码的完整 data URI。
+  let j = payloadStart;
+  while (j > 0 && !/[\s"'<(]/.test(text[j - 1])) j--;
   return j;
 }
 
