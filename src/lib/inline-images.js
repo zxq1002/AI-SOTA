@@ -53,7 +53,7 @@ export function normalizeImageSrc(value) {
 
 // 廉价前缀判断：避免对每个图片 token 的完整 data URI 重复执行正则与内存分配。
 function isDataImageSrc(value) {
-  return /^\s*data:/i.test(String(value ?? ''));
+  return /^[\s\u0000-\u001f\u007f]*data:/i.test(String(value ?? ''));
 }
 
 function magicMatches(mime, head) {
@@ -270,7 +270,7 @@ function definitionLineHasData(line, href) {
   return /^data:/i.test(href) && /\]:\s*(?:<)?data:/i.test(line);
 }
 
-function collectDataDefinitionRanges(tokens, body, starts, dataRefs, skipRanges) {
+function collectDataDefinitionRanges(tokens, body, starts, dataRefs, skipRanges, depth = 0) {
   const found = [];
   const covered = new Set();
   for (const token of tokens) {
@@ -299,6 +299,35 @@ function collectDataDefinitionRanges(tokens, body, starts, dataRefs, skipRanges)
     if (!href || covered.has(label) || !definitionLineHasData(line, href)) continue;
     covered.add(label);
     found.push({ start, end, label });
+  }
+  // 成对 en/zh 围栏内的局部引用定义与用法同样需要剥离/保护。
+  if (depth < 8) {
+    const paired = fencePairInfo(tokens);
+    const parser = createInspector();
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t.type !== 'fence' || !paired.has(i)) continue;
+      for (const innerToken of [tokens[i], tokens[i + 1]]) {
+        const inner = String(innerToken.content || '');
+        const searchFrom = starts[innerToken.map[0]] ?? 0;
+        const contentStart = body.indexOf(inner, searchFrom);
+        if (contentStart < 0) continue;
+        const innerTokens = parser.parse(inner, {});
+        const innerStarts = lineStarts(inner);
+        const innerSkip = blockSkipRanges(innerTokens, inner, innerStarts, { includeHtml: false });
+        const innerEnv = {};
+        parser.parse(inner, innerEnv);
+        const innerMap = new Map(dataRefs);
+        for (const [label, ref] of Object.entries(innerEnv.references || {})) {
+          if (ref && /^data:/i.test(ref.href)) innerMap.set(normRef(label), ref.href);
+        }
+        const innerDefs = collectDataDefinitionRanges(innerTokens, inner, innerStarts, innerMap, innerSkip, depth + 1);
+        for (const def of innerDefs) {
+          found.push({ start: def.start + contentStart, end: def.end + contentStart, label: def.label });
+        }
+      }
+      if ((t.info || '').trim().split(/\s+/)[0].toLowerCase() === 'en') i++;
+    }
   }
   return found;
 }
@@ -819,6 +848,20 @@ export function stripInlineImages(markdown) {
   for (const [label, ref] of Object.entries(env.references || {})) {
     if (ref && /^data:/i.test(ref.href)) dataRefs.set(normRef(label), ref.href);
   }
+  const pairedForRefs = fencePairInfo(tokens);
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type !== 'fence' || !pairedForRefs.has(i)) continue;
+    for (const innerToken of [tokens[i], tokens[i + 1]]) {
+      const inner = String(innerToken.content || '');
+      const innerEnv = {};
+      parser.parse(inner, innerEnv);
+      for (const [label, ref] of Object.entries(innerEnv.references || {})) {
+        if (ref && /^data:/i.test(ref.href)) dataRefs.set(normRef(label), ref.href);
+      }
+    }
+    if ((t.info || '').trim().split(/\s+/)[0].toLowerCase() === 'en') i++;
+  }
 
   // 引用式定义：直接使用解析器登记的 token.map，覆盖引用块内的 `> [ref]: ...`；
   // 解析器未保留 reference_definition token 时按行补充，且不依赖 token.meta 的形状。
@@ -1069,6 +1112,20 @@ export function inlineImageProtectedRanges(text) {
   for (const [label, ref] of Object.entries(env.references || {})) {
     if (ref && /^data:/i.test(ref.href)) dataRefs.set(normRef(label), ref.href);
   }
+  const pairedForRefs = fencePairInfo(tokens);
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type !== 'fence' || !pairedForRefs.has(i)) continue;
+    for (const innerToken of [tokens[i], tokens[i + 1]]) {
+      const inner = String(innerToken.content || '');
+      const innerEnv = {};
+      parser.parse(inner, innerEnv);
+      for (const [label, ref] of Object.entries(innerEnv.references || {})) {
+        if (ref && /^data:/i.test(ref.href)) dataRefs.set(normRef(label), ref.href);
+      }
+    }
+    if ((t.info || '').trim().split(/\s+/)[0].toLowerCase() === 'en') i++;
+  }
 
   // Markdown 图片：只按实际 image token 定位，代码块与 HTML 块不参与。
   const imageTokens = [];
@@ -1122,8 +1179,20 @@ export function inlineImageProtectedRanges(text) {
 // 脱敏替换若触碰 URI 前缀同样会破坏图片，因此写回时按完整 URI 判定。
 function expandDataUriStart(text, payloadStart) {
   const lower = text.toLowerCase();
-  const sep = lower.lastIndexOf(';base64,', Math.max(0, payloadStart));
-  if (sep < 0 || payloadStart - sep > 16) return payloadStart;
+  // 兼容把分隔符写成字符实体（如 &#44; / &#x2c; / &comma;）的合法图片。
+  const sepRe = /;base64\s*(?:,|&#0*44;?|&#x0*2c;?|&comma;?)/gi;
+  let sep = -1;
+  let m;
+  while ((m = sepRe.exec(lower)) !== null) {
+    if (m.index <= payloadStart && payloadStart - m.index <= 32) { sep = m.index; break; }
+    if (m.index > payloadStart) break;
+  }
+  if (sep < 0) {
+    // 回退到字面量查找
+    const idx = lower.lastIndexOf(';base64,', Math.max(0, payloadStart));
+    if (idx >= 0 && payloadStart - idx <= 16) sep = idx;
+  }
+  if (sep < 0 || payloadStart - sep > 32) return payloadStart;
   const data = lower.lastIndexOf('data:', sep);
   if (data >= 0 && sep - data <= 128) return data;
   // 实体编码（如 &#100;ata:）在原文里没有字面 data:，回退到属性值/目标起点。
