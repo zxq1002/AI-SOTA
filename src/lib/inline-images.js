@@ -243,8 +243,8 @@ function collectRawHtmlImageTags(body, skipRanges, coveredRanges) {
       const tag = body.slice(lt, end);
       // 反斜杠转义的标签在 Markdown 中渲染为文本，不应计为图片。
       if (isEscaped(body, lt)) { i = lt + 1; continue; }
-      // CommonMark 在空行处拆段，含空行的片段不会渲染为真实 <img>。
-      if (/\n[ \t]*\n/.test(tag)) { i = lt + 1; continue; }
+      // CommonMark 在空行或 ATX 标题处拆段，这些片段不会渲染为真实 <img>。
+      if (/\n[ \t]*(?:\n|#)/.test(tag)) { i = lt + 1; continue; }
       if (tag.includes('\n') && HTML_OPEN_TAG_RE.test(tag)) {
         const attrs = parseTagAttrs(tag);
         out.push({ start: lt, end, src: attrs.src ?? '', alt: attrs.alt || '' });
@@ -352,10 +352,10 @@ function walkTokenImages(tokens, add, md, depth = 0) {
     const token = tokens[i];
     if (token.type === 'image') {
       const src = token.attrGet('src');
-      if (isDataImageSrc(src) && add(src, { kind: 'markdown' })) return true;
+      if (add(src, { kind: 'markdown' })) return true;
     } else if (token.type === 'html_block' || token.type === 'html_inline') {
       for (const src of htmlImageSrcs(token.content)) {
-        if (isDataImageSrc(src) && add(src, { kind: 'html' })) return true;
+        if (add(src, { kind: 'html' })) return true;
       }
     } else if (token.type === 'fence' && paired.has(i) && depth < 8) {
       // en/zh 围栏内按普通 Markdown 渲染，图片同样真实可见，需要展开检查。
@@ -390,10 +390,17 @@ function collectImageSources(markdown, { md = null, firstOnly = false, maxExpand
   const starts = lineStarts(body);
   const srcs = [];
   const cache = new Map();
+  const dataCache = new Map();
   let stopped = false;
   let expandedImageBytes = 0;
   const addSrc = (src) => {
     if (stopped) return true;
+    let isData = dataCache.get(src);
+    if (isData === undefined) {
+      isData = /^data:/i.test(normalizeImageSrc(src));
+      dataCache.set(src, isData);
+    }
+    if (!isData) return false;
     let parsed = cache.get(src);
     if (!parsed) {
       parsed = parseDataImageUri(normalizeImageSrc(src));
@@ -413,7 +420,6 @@ function collectImageSources(markdown, { md = null, firstOnly = false, maxExpand
     collectHtmlTokenRanges(tokens, body, starts, covered, { cursor: 0 });
     const codeRanges = blockSkipRanges(tokens, body, starts, { includeHtml: false });
     for (const img of collectRawHtmlImageTags(body, codeRanges, covered)) {
-      if (!isDataImageSrc(img.src)) continue;
       if (addSrc(img.src)) break;
     }
   }
