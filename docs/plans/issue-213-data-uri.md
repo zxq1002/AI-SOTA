@@ -160,7 +160,8 @@ flowchart TB
 | 后台编辑待审稿 `POST /admin/drafts/:id/content` | 路由 multipart/表单解析 + `store.updateDraftContent` | 表单改用 `multipart/form-data`（兼容原有 URL 编码小体量请求），复用 `sameOrigin` 并校验会话 `_csrf`、`part.valueTruncated`（`fieldSize = 2 × maxUploadMB` 覆盖任意换行密度的 CRLF 原样保存）与规范化 `maxUploadMB` 字节上限；按默认禁用的 `draftAllowsDataImages(d)` 校验（仅 `origin === 'web' && meta.allowDataImages === true` 按最新配置含展开体积放行，升级前无标记草稿按无资格拒绝含图） | `400/413/403` `UserError`，重定向回审核页并闪现错误，不覆盖原草稿 |
 | 后台提交待审稿 `POST /admin/drafts/:id/commit` | `store.commitDraft`（事务内、落库前） | 按默认禁用的 `draftAllowsDataImages(row, savedMeta)` 与**当前最新配置**复核脱敏后正文（含展开体积），无资格草稿含图直接 `400` 拒绝、绝不生成 `allow_data_images = 1` 版本；仅当资格为真时写入 `allow_data_images = 1`（若内容与旧版一致但旧版 `allow_data_images === 0` 且本次 `allow === true` 且含图，不跳过建版）；若带 `publish: true` 使未上架/下架报告首次或重新上架，一并复核该报告下所有 `public_visible = 1` 且 `allow_data_images = 1` 的历史版本 | `400/409` `UserError`，事务回滚、草稿保留不删，管理员可编辑后重交或处理历史版本 |
 | 后台暂存修改 `POST /admin/versions/:id/edit` | `store.draftFromStaged` → `createDraft({ origin: 'web' })` | 仍先核对暂存状态与复用稿的版本状态。查询复用稿时带出 `origin`，再核对其持久资格与源版本一致；不一致则新建。仅由服务端内部 `draftFromStaged` 路径复制源版本已有原文并显式继承 `Boolean(v.allow_data_images)`，通过服务端私有入口延后含图校验至保存和提交，含资格为 `0` 且无旧稿可复用的版本 | 首次也可打开修复草稿。资格为 `0` 时预览剥离内联图、保存含图正文与提交均拒绝；移除图片后可保存并提交资格为 `0` 的新版本。有资格的编辑和提交仍须通过当前策略 |
-| 暂存版本上线 `POST /admin/versions/:id/promote` | `store.promoteVersion`（事务内、切换当前版本前） | 保留 `v.allow_data_images`：仅当其为 `1` 时按最新配置复核（含展开体积）并以 `allowDataImages: true` 重渲染；当 `publish: true` 使报告从非 `'published'` 转为 `'published'` 时，一并复核所有 `public_visible = 1` 且 `allow_data_images = 1` 的历史版本 | 复核失败抛 `409` `UserError`（提示点「修改」调整图片或先隐藏超限历史版本），事务回滚 |
+| 暂存版本上线 `POST /admin/versions/:id/promote` | `store.promoteVersion`（事务内、切换当前版本前） | 沿用源版本资格，针对**最新规则补充脱敏后的最终正文**按当前策略复核，合规后才重渲染和切换；当 `publish: true` 使报告从非 `'published'` 转为 `'published'` 时，一并复核所有 `public_visible = 1` 且 `allow_data_images = 1` 的历史版本 | 复核失败抛 `409` `UserError`（提示点「修改」调整图片或先隐藏超限历史版本），事务回滚 |
+| 全量复查的单篇脱敏 `POST /admin/rescan/:id/apply` | `store.applyRescan`（事务内、`insertVersion` 前） | 正文有替换、准备建版时，沿用源版本资格，按当前策略校验**脱敏后的最终正文**；仅修改元数据时沿用原路径 | 校验失败返回明确的 `409` 与上限或资格原因；整笔回滚，原当前版本、元数据和版本数不变 |
 | 历史版本设为读者公开 `POST /admin/versions/:id/visibility` | `store.setVersionVisible`（事务内、更新 `public_visible` 前） | 当从 `0` 切换为 `1` 且 `v.allow_data_images === 1` 时，按**当前最新配置**复核 `v.content`（MIME/魔数/单张/原文/展开体积） | 复核失败抛 `409` `UserError`（提示该版本超限无法公开），事务回滚、保留 `public_visible = 0`（`/r/:slug/v/:seq` 仍返回 404） |
 | 历史版本恢复 `POST /admin/versions/:id/restore` | `store.restoreVersion`（事务内、插入新版本前） | 继承被恢复版本的 `v.allow_data_images`；当其为 `1` 时，按**当前最新配置**复核 `v.content` | 复核失败抛 `409` `UserError`，事务回滚、保留原当前版本（封堵恢复被替换暂存版本绕过降限） |
 | 报告上架切换状态 `POST /admin/reports/:id/status`（含 `POST /api/v1/reports/:slug/status`、`POST /admin/topics/:id/publish`） | `store.setStatus`（事务内、更新状态前） | 当目标为 `'published'` 且原状态非 `'published'`（含**首次上架 `draft → published`** 与**下架后重新上架 `unpublished → published`**）时，复核当前版本（`allow_data_images === 1`）并**一并复核该报告下所有 `staged = 0 AND public_visible = 1 AND allow_data_images = 1` 的历史版本** | 任一版本不合规抛 `409` `UserError`（指明违规版本号 `rN` 并指引隐藏历史版本、上传合规新版本或调整设置），事务回滚、保留原状态与 `published_at` |
@@ -181,12 +182,12 @@ flowchart TB
    - **草稿资格默认禁用（Fail-Closed）**：`draftAllowsDataImages(row, savedMeta)` 仅当 `row.origin === 'web' && savedMeta?.allowDataImages === true` 时返回 `true`，其余（含缺少 `meta.allowDataImages` 的升级前存量草稿，以及 `api`/`mcp`/`topic` 来源草稿）一律返回 `false`。
    - `store.renderForReader(content, report, { allowDataImages = false } = {})` 默认 `false`（Fail-Closed）。
    - **启动时两条正文遍历均有界**：`src/server.js` 监听前依次执行 `rerenderStale()` 和 `fillMissingDocDates()`。两者均按稳定主键升序逐条读取需要处理的正文，一次只持有单篇原文及处理结果。重渲染每条成功后提交 HTML 与 `render_rev`，重跑只查询仍陈旧的版本。日期回填只更新空日期，每次读到记录均推进本次游标，无法推断日期的行保持 NULL，不能阻塞后续版本，也无需持久化额外游标。
-   - **后台与维护批量入口沿用同一正文读取约束**：后台首页的 `untaggedRows`（同时覆盖一键补标签）、`rescanAll` 与 `history-check` 逐篇读取、处理和释放原文及缓存 HTML。跨篇只保留轻量标识、计数、标签建议或有长度上限的复查展示项；保留既有顺序与完整计数。涉及一次公开多个历史版本时，同样逐篇核验原文，首个失败即退出。
+   - **后台与维护批量入口沿用同一正文读取约束**：后台首页的 `untaggedRows`（同时覆盖一键补标签）、`rescanAll` 与 `history-check` 逐篇读取、处理和释放原文及缓存 HTML。先剥离载荷再做标签建议；跨篇只保留轻量标识、计数、标签建议或有长度上限的复查展示项，保留既有顺序与完整计数。涉及一次公开多个历史版本时，同样逐篇核验原文，首个失败即退出。
    - **全路径资格授予与继承口径**：
      - `createDraft`：仅新建 `origin === 'web'` 手工上传/粘贴在校验通过后显式写入 `meta.allowDataImages: true`（`draftFromStaged` 传入 `overrides.allowDataImages: Boolean(v.allow_data_images)`）；非 `'web'` 来源强制持久化 `meta.allowDataImages: false`。
      - `commitDraft`：按当前策略校验待提交正文后，将有效资格传给 `insertVersion`；`insertVersion` 将资格与该版本一起落库，并将同一资格传给 `renderForReader`。其他复用它的版本创建路径遵循下列继承规则。
      - `draftFromStaged`：复用已有修改稿前核对 `draftAllowsDataImages(reusable) === Boolean(v.allow_data_images)`（不一致则不复用而新建）；新建修改稿显式写入 `meta.allowDataImages: Boolean(v.allow_data_images)`。
-     - `promoteVersion` / `restoreVersion` / `applyRescan`：保持或继承源版本的 `Boolean(v.allow_data_images)`，其中 `promoteVersion` 与 `restoreVersion` 在 `allow_data_images === 1` 时须先通过当前策略复核。
+     - `promoteVersion`、`restoreVersion` 与 `applyRescan` 继承源版本资格，与 `commitDraft` 复用同一写入校验。凡写入或替换版本正文，事务内以**实际落库的最终 Markdown**检查资格、全局禁图、MIME/魔数、单张、原文与展开预算；存在补充脱敏时以替换后的结果为准。校验失败不得生成版本、推进当前版本或改变报告元数据。
 
 2. **渲染层双保险与构造 HTML 前有界剥离（`src/lib/markdown.js`）**：
    - `renderMarkdown(source, opts = {})` 新增参数 `allowDataImages`（布尔，缺省 `false`，仅显式传入 `true` 且 `!opts.removeImages` 时才允许合规 `data:` 图片）与 `imageLimits`（`{ maxImageBytes, maxDocBytes }`，缺省默认 1 MB / 5 MB）。
@@ -206,7 +207,7 @@ flowchart TB
   - `src/views/admin.js` 的 `draftReviewPage` 编辑原文表单（`/admin/drafts/:id/content`）加上 `enctype="multipart/form-data"`，以 UTF-8 原始字节 1:1 传输，消除中文百分号编码 3 倍膨胀。
   - `POST /admin/upload` 与 `POST /admin/drafts/:id/content` 统一在 multipart 读取后先校验会话 `_csrf`（表单字段或 `x-csrf-token` 头，复用 `admin` 插件 `sameOrigin` 钩子），再显式拒绝 `part.valueTruncated` 与 `part.file.truncated`，并在去除首部 BOM 与 `\r\n`→`\n` 规范化后复核 `Buffer.byteLength(text, 'utf8') <= config.maxUploadMB * 1024 * 1024`，任一超限或截断一律抛出 `413 UserError`（绝不建稿、绝不覆盖原草稿）。`/admin/drafts/:id/content` 同时保留对既有 URL 编码表单的兼容分支。
 - **保留业务错误码（`src/app.js`）**：`app.setErrorHandler` 对 `/api/` 与 `/internal/` 在 `err instanceof UserError && status < 500 && err.code` 时在 JSON 响应中保留 `code: err.code` 字段（仅透出显式设置的业务错误码，不改变 `status >= 500` 的通用脱敏错误响应）。
-- **`src/lib/scanner.js`**：先按共用语法定位并校验真实图片的 base64 载荷，得到原文中的保护区间。逐段扫描区间之外的连续文本，图片前后各自正常匹配；保留标题、替代文本和代码示例的既有扫描语义。命中偏移、指纹和行列号以完整原文计算；展示上下文不带载荷。写回时共用同一保护规则，任何替换区间与载荷有交集均不得应用，覆盖草稿提交与 `applyRescan` 的版本写回。
+- **`src/lib/scanner.js`**：先按共用语法定位并校验真实图片的 base64 载荷，得到原文中的保护区间。逐段扫描区间之外的连续文本，图片前后各自正常匹配；保留标题、替代文本和代码示例的既有扫描语义。命中偏移、指纹和行列号以完整原文计算，每条规则仍按整篇共用原有命中上限与 `truncated` 语义；展示上下文不带载荷。写回时共用同一保护规则，任何替换区间与载荷有交集均不得应用，覆盖草稿提交、暂存上线和 `applyRescan` 的版本写回。
 - **`src/lib/meta.js` 与 `store.snippet`**：`countWords` 与 `plainText` 剔除 `data:` URI；`store.snippet` 在检索前剔除 `data:image/...;base64,...` 载荷，防止字数虚高与搜索片段乱码。
 - **前端展示样式（`public/css/site.css`）**：在 `.prose` 排版规则补充 `.prose img { max-width: 100%; height: auto; border-radius: var(--radius); }`，避免设置 `width` 属性或大图在窄屏下变形溢出。
 
@@ -239,6 +240,7 @@ flowchart TB
    - **升级前暂存修复**：资格为 0 的含图暂存没有可复用草稿时，首次调用 `/admin/versions/:id/edit` 可拉稿并打开审核页；预览无内联图，原样保存和提交拒绝且原草稿保留，移除图片后保存并提交成功且新版本资格仍为 0。含无标记旧草稿的复用分支同样不得提权；旧版 CLI/议题版本重建缓存后仍禁图，`restoreVersion`/`applyRescan` 继承资格。
    - **有界启动与禁图续跑**：构造连续无日期版本（首条不能推断日期、后续可推断），以真实启动调用顺序核对逐条读取、可推断版本回填、已填日期和正文不变。紧急禁图任务中断后再次执行同一命令，断言已完成版本不重复渲染；恢复服务后，用禁图前取得资格的草稿提交、后台再次上传含图正文及编辑提交均失败，修改图片上限不会顺带复开。HTML 对当前与历史版本均无内联图，原文附件与内容协商也不返回含图字节，纯文本报告仍可读。
    - **日常批量读取**：走后台首页、一键补标签、全量复查入口，断言大正文按单篇获取且不会进入累积结果，标签建议和实际命中计数保持正确；核对 `history-check` 同样逐篇处理。
+   - **脱敏后再验最终正文**：用接近文档总上限的含图正文触发较长替换，分别从全量复查写回与暂存上线入口验证 `409`；原当前版本、暂存状态、版本数及元数据不变。另覆盖保存后调低单张上限，复查写回同样拒绝。
    - **降限后历史版本公开/恢复与含可见历史版本上架拦截**：验证已上架报告暂存 `r2`（2 MB 图）后被新暂存 `r3` 替换为 `public_visible = 0` 历史版本，调低上限至 1 MB 后调用 `/admin/versions/:id/visibility` 设为公开被 `409` 拒绝、`r2.public_visible` 保持 `0` 且 `/r/:slug/v/2` 对读者仍返回 `404`；调用 `/admin/versions/:id/restore` 恢复 `r2` 同样被 `409` 拒绝；未上架/已下架报告当前版本合规但存在 `public_visible = 1` 的超限历史版本时，`POST /admin/reports/:id/status`（首次与重新上架，及 `promoteVersion`/`commitDraft` 带 `publish: true`）均被 `409` 拒绝并保留原状态与 `published_at`，隐藏该历史版本后方可上架；同时覆盖调低上限后暂存死锁解锁路径；
    - `/api/v1/publish` 拒绝含图并返回 HTTP `400` + `code: 'INLINE_IMAGE_NOT_ALLOWED'`、CSP 响应头回归。
 5. **更新 `test/report-mcp.test.js`、`test/topics.test.js`、`test/worker.test.js`、`test/briefings.test.js`**：
@@ -316,4 +318,4 @@ flowchart TB
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
-| v1.59.1 | 2026-12-09 | 定稿暂存修复草稿、同源解析、批量正文有界读取、图片载荷脱敏隔离及紧急禁图续跑契约。 |
+| v1.59.1 | 2026-12-09 | 定稿暂存修复草稿、共享解析、批量正文有界读取、脱敏前后图片校验及紧急禁图续跑契约。 |
