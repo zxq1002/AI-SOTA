@@ -792,6 +792,7 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
    正文排版
    ============================================================ */
 .prose { font-size: 1.0625rem; line-height: 1.9; color: var(--ink); overflow-wrap: break-word; padding-bottom: 40px; }
+.prose img { max-width: 100%; height: auto; border-radius: var(--radius); }
 
 /* 中英对照块：en/zh 成对围栏渲染为左右双栏；报告页提供对照/仅中文/仅英文切换（默认对照），窄屏上下堆叠 */
 .bi-bar { display: flex; justify-content: flex-end; margin: 0 0 16px; }

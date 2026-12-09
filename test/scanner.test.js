@@ -72,3 +72,18 @@ test('正则校验', () => {
   assert.match(validatePattern('regex', 'a*'), /空字符串/);
   assert.equal(validatePattern('keyword', 'abc'), null);
 });
+
+test('内联 data 图片载荷不参与扫描与替换，图片两侧命中保持正确行列', () => {
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  const text = `电话 13812345678\n![图](${png})\n邮箱 zhangsan@corp.cn`;
+  const r = scan(text, builtin);
+  assert.deepEqual(r.hits.map((h) => h.text), ['13812345678', 'zhangsan@corp.cn']);
+  assert.equal(r.hits[0].line, 1);
+  assert.equal(r.hits[1].line, 3);
+  const { content } = applyDecisions(text, r.hits);
+  assert.ok(content.includes(png), '图片字节逐字节保持');
+  assert.ok(content.includes('138****5678') && content.includes('z***@corp.cn'));
+  // 若某条规则跨越载荷，替换不得与载荷相交
+  const cross = text.indexOf(png);
+  assert.equal(applyDecisions(text, [{ start: cross - 2, end: cross + 4, fp: 'x', replacement: 'X', action: 'mask' }], {}).content, text);
+});

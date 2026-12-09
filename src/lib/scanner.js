@@ -1,6 +1,7 @@
 // 敏感信息检测与脱敏
 import { createHash } from 'node:crypto';
 import { BUILTIN_BY_KEY } from './rules-builtin.js';
+import { inlineImageProtectedRanges, intersectsRanges } from './inline-images.js';
 
 const MAX_HITS = 5000;
 export const ACTIONS = ['mask', 'block', 'warn'];
@@ -109,6 +110,8 @@ function oneLine(s) {
 export function scan(text, rules, whitelist = []) {
   const src = String(text || '');
   const wl = whitelistSpans(src, whitelist);
+  // 内联图片 base64 载荷不作为敏感信息扫描目标：随机字符容易误报，脱敏替换会破坏图片。
+  const protectedRanges = inlineImageProtectedRanges(src);
   const inWhitelist = (s, e) => wl.some(([a, b]) => s >= a && e <= b);
   const candidates = [];
   let truncated = false;
@@ -126,6 +129,7 @@ export function scan(text, rules, whitelist = []) {
       const [start, end] = rule.span ? rule.span(m[0], groups, m.index) : [m.index, m.index + m[0].length];
       const matched = src.slice(start, end);
       if (inWhitelist(start, end)) continue;
+      if (intersectsRanges(start, end, protectedRanges)) continue;
       candidates.push({
         ruleId: rule.id, ruleKey: rule.key, ruleName: rule.name, action: rule.action,
         start, end, text: matched, replacement: rule.replace(m[0], groups),
@@ -180,7 +184,10 @@ export function defaultDecision(hit) {
  */
 export function applyDecisions(text, hits, decisions = {}) {
   const src = String(text || '');
-  const toMask = hits.filter((h) => (decisions[h.fp] || defaultDecision(h)) === 'mask');
+  const protectedRanges = inlineImageProtectedRanges(src);
+  const toMask = hits.filter((h) => (decisions[h.fp] || defaultDecision(h)) === 'mask')
+    // 任何与内联图片载荷相交的替换都不得应用，保证图片字节逐字节不变。
+    .filter((h) => !intersectsRanges(h.start, h.end, protectedRanges));
   let out = '';
   let cursor = 0;
   for (const h of [...toMask].sort((a, b) => a.start - b.start)) {

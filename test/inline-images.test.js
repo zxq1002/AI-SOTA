@@ -1,0 +1,136 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  ALLOWED_IMAGE_MIMES, INLINE_IMAGE_DEFAULTS, parseDataImageUri,
+  inspectMarkdownInlineImages, validateInlineImagePolicy, stripInlineImages,
+} from '../src/lib/inline-images.js';
+
+const PREFIX = {
+  'image/png': Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]),
+  'image/jpeg': Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]),
+  'image/gif': Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00', 'latin1'),
+  'image/webp': Buffer.concat([Buffer.from('RIFF', 'latin1'), Buffer.from([0x1a, 0x00, 0x00, 0x00]), Buffer.from('WEBPVP8 ', 'latin1')]),
+};
+
+function dataUri(mime, bytes = PREFIX[mime]) {
+  return `data:${mime};base64,${Buffer.from(bytes).toString('base64')}`;
+}
+
+test('parseDataImageUri：4 种白名单 MIME、大小写与魔数', () => {
+  for (const mime of ALLOWED_IMAGE_MIMES) {
+    const parsed = parseDataImageUri(dataUri(mime));
+    assert.equal(parsed.ok, true, mime);
+    assert.equal(parsed.mime, mime);
+    assert.equal(parsed.bytes, PREFIX[mime].length);
+  }
+  const upper = parseDataImageUri(dataUri('image/png').replace('data:', 'DATA:').replace('image/png', 'IMAGE/PNG'));
+  assert.equal(upper.ok, true, '协议与 MIME 大小写不敏感');
+});
+
+test('parseDataImageUri：拒绝 SVG、非 base64、非法字符、空载荷与伪造魔数', () => {
+  assert.equal(parseDataImageUri('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=').code, 'unsupported_mime');
+  assert.equal(parseDataImageUri('data:image/png;charset=utf-8;base64,' + Buffer.from(PREFIX['image/png']).toString('base64')).ok, false);
+  assert.equal(parseDataImageUri('data:image/png,' + encodeURIComponent('<svg/>')).code, 'invalid_data_uri');
+  assert.equal(parseDataImageUri('data:image/png;base64,').code, 'invalid_data_uri');
+  assert.equal(parseDataImageUri('data:image/png;base64,@@@@').code, 'invalid_data_uri');
+  const fake = parseDataImageUri('data:image/png;base64,' + Buffer.from('<svg/>').toString('base64'));
+  assert.equal(fake.code, 'invalid_magic');
+  assert.equal(parseDataImageUri('data:image/bmp;base64,' + Buffer.from(PREFIX['image/png']).toString('base64')).code, 'unsupported_mime');
+  assert.equal(parseDataImageUri('https://example.com/a.png').code, 'not_data_uri');
+});
+
+test('inspectMarkdownInlineImages：Markdown、引用式、原始 HTML、实体混淆与 en/zh 围栏', () => {
+  const png = dataUri('image/png');
+  const doc = [
+    `普通图片 ![a](${png})`,
+    '',
+    `引用式 ![b][ref] ![c][ref]`,
+    '',
+    `<img src="${png}" alt="html">`,
+    '<img src="&#100;ata:image/png;base64,' + Buffer.from(PREFIX['image/png']).toString('base64') + '">',
+    '',
+    '```en',
+    `![en](${png})`,
+    '```',
+    '',
+    '```zh',
+    `![zh](${png})`,
+    '```',
+    '',
+    '[ref]: ' + png,
+    '',
+    '```js',
+    'const sample = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";',
+    '```',
+    '',
+    '行内 `data:image/png;base64,AAAA` 示例不算图片。',
+  ].join('\n');
+  const info = inspectMarkdownInlineImages(doc);
+  assert.equal(info.hasImages, true);
+  // 1 普通 + 2 引用 + 2 HTML + 2 双语围栏 = 7 次出现；引用定义不重复计费
+  assert.equal(info.images.length, 7);
+  assert.ok(info.expandedImageBytes > 0);
+  assert.ok(info.docBytes > 0);
+});
+
+test('inspectMarkdownInlineImages：代码块与行内代码中的 data 示例不误报', () => {
+  const png = dataUri('image/png');
+  const doc = `\`\`\`\n![x](${png})\n\`\`\`\n\n行内 \`<img src="${png}">\` 只是示例。\n`;
+  assert.equal(inspectMarkdownInlineImages(doc).hasImages, false);
+});
+
+test('validateInlineImagePolicy：单张、原文与引用展开三重上限', () => {
+  const png = dataUri('image/png');
+  const one = `# T\n\n![a](${png})\n`;
+  const info = inspectMarkdownInlineImages(one);
+  // 单张上限恰好等于解码字节数时通过
+  assert.equal(validateInlineImagePolicy(one, { maxImageBytes: info.images[0].parsed.bytes, maxDocBytes: 1024 * 1024 }).ok, true);
+  assert.equal(validateInlineImagePolicy(one, { maxImageBytes: info.images[0].parsed.bytes - 1, maxDocBytes: 1024 * 1024 }).code, 'inline_image_too_large');
+  // 原文总上限只约束含图文档
+  assert.equal(validateInlineImagePolicy(one, { maxImageBytes: 1024, maxDocBytes: 10 }).code, 'document_too_large');
+  const plain = '# T\n\n无图正文可以很长。'.repeat(20);
+  assert.equal(validateInlineImagePolicy(plain, { maxImageBytes: 1024, maxDocBytes: 10 }).ok, true);
+  // 引用式重复引用：原文合规，但展开体积超限
+  const repeated = `# T\n\n![a][r] ![b][r] ![c][r]\n\n[r]: ${png}\n`;
+  const expanded = inspectMarkdownInlineImages(repeated);
+  assert.ok(expanded.expandedImageBytes > expanded.docBytes, '展开体积大于原文');
+  assert.equal(validateInlineImagePolicy(repeated, {
+    maxImageBytes: 1024, maxDocBytes: expanded.docBytes + 1,
+  }).code, 'expanded_images_too_large');
+});
+
+test('stripInlineImages：保留替代文字、普通链接与代码，移除图片与 data 引用定义', () => {
+  const png = dataUri('image/png');
+  const doc = [
+    '# T',
+    '',
+    `前 ![图一](${png}) 后`,
+    '',
+    '<img src="' + png + '" alt="html">',
+    '',
+    `![图二][r] [普通链接][link]`,
+    '',
+    '[r]: ' + png,
+    '[link]: https://example.com',
+    '',
+    '```md',
+    `![code](${png})`,
+    '```',
+    '',
+    `行内 \`<img src="${png}">\` 示例保留。`,
+  ].join('\n');
+  const { content, stripped } = stripInlineImages(doc);
+  assert.ok(stripped >= 3);
+  assert.ok(content.includes('图一') && content.includes('图二'));
+  assert.ok(!content.includes(';base64,'));
+  assert.ok(content.includes('[link]: https://example.com'));
+  assert.ok(content.includes(`![code](${png})`), '无法可靠识别为真实图片的代码示例保留');
+  assert.ok(content.includes(`\`<img src="${png}">\``), '行内代码示例保留');
+});
+
+test('默认设置常量与单张/总上限默认值', () => {
+  assert.deepEqual(ALLOWED_IMAGE_MIMES, ['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+  assert.equal(INLINE_IMAGE_DEFAULTS.maxImageKB, 1024);
+  assert.equal(INLINE_IMAGE_DEFAULTS.maxDocKB, 5120);
+  assert.equal(INLINE_IMAGE_DEFAULTS.enabled, true);
+});

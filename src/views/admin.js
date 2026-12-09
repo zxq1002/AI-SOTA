@@ -369,7 +369,7 @@ export function dashboardPage({ list, stats, filter, q, csrf, draftCount = 0, ..
 }
 
 // ---------- 上传 ----------
-export function uploadPage({ csrf, reports, target, maxMB, draftCount = 0, ...rest }) {
+export function uploadPage({ csrf, reports, target, maxMB, inlineImages = null, draftCount = 0, ...rest }) {
   const body = html`
   ${reportTabs('upload', draftCount)}
   <div class="page-head"><div><h1>上传报告</h1><p>支持 Markdown（.md）。上传后先进入敏感信息审核，确认后才会生成版本。</p></div></div>
@@ -380,6 +380,7 @@ export function uploadPage({ csrf, reports, target, maxMB, draftCount = 0, ...re
       <span>可一次选择多个文件，单个不超过 ${maxMB} MB。同名报告（忽略文件名中的版本号）会自动识别为新版本。</span>
       <input type="file" name="files" accept=".md,.markdown,text/markdown,text/plain" multiple class="visually-hidden" data-file-input>
     </label>
+    ${inlineImages ? html`<p class="hint" style="margin:10px 0 0">支持内联 <code class="inline">data:</code> 图片（PNG/JPEG/WebP/GIF）：单张最多 ${inlineImages.maxImageKB} KB，含图文档最多 ${inlineImages.maxDocKB} KB${inlineImages.enabled ? '' : '；当前内联图片功能已停用'}。仅后台上传/粘贴入口接受内联图片。</p>` : ''}
     <ul class="file-list" data-file-list></ul>
     <div class="grid-2" style="margin-top:16px">
       <div class="field"><label for="category">分类</label>
@@ -548,7 +549,7 @@ export function draftReviewPage({ draft, reports, subscribers = 0, csrf, draftCo
 
   ${meta.reportReview ? '' : html`<section class="panel" id="edit">
     <details class="fold" ${meta.stageOf ? raw('open') : ''}><summary>编辑原文后重新检查</summary>
-      <form method="post" action="/admin/drafts/${draft.id}/content">
+      <form method="post" action="/admin/drafts/${draft.id}/content" enctype="multipart/form-data">
         ${csrfField(csrf)}
         <textarea name="raw" class="editor" spellcheck="false" aria-label="Markdown 原文">${draft.raw}</textarea>
         <div class="form-actions"><button class="btn" type="submit">保存并重新检查</button></div>
@@ -961,6 +962,7 @@ const AUDIT_LABEL = {
   'category.create': '新增报告类型', 'category.update': '修改报告类型', 'category.delete': '删除报告类型',
   'group.primary': '设置主报告', 'group.create': '新建分组', 'group.update': '修改分组', 'group.delete': '删除分组', 'group.assign': '加入分组', 'group.remove': '移出分组', 'group.reorder': '调整组内顺序',
   'backup.policy': '修改备份策略', 'backup.delete': '删除备份',
+  'settings.inline-images': '修改内联图片限制', 'settings.inline-images.disable': '紧急停用内联图片',
   'settings.discussion-models': '提交模型配置校验', 'settings.discussion-models.activate': '激活模型配置',
   'settings.discussion-models.refresh': '刷新模型与账号信息', 'topic.models.recover': '恢复议题模型快照',
   'subscription.create': '新增订阅', 'subscription.delete': '读者退订', 'subscription.remove': '移除订阅者', 'settings.subscriptions': '修改订阅开关',
@@ -1052,7 +1054,7 @@ const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
 const BACKUP_PAGE_SIZE = 10;
 
-export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, topics = null, info, security, adminUser = '', backupPage = 1, ...rest }) {
+export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, topics = null, info, security, adminUser = '', inlineImages = null, maxUploadMB = 0, backupPage = 1, ...rest }) {
   // 备份按时间倒序，每页 10 份；页码越界时取最后一页。
   const backupPages = Math.max(1, Math.ceil(backup.files.length / BACKUP_PAGE_SIZE));
   const backupCurrent = Math.min(Math.max(1, Math.trunc(Number(backupPage)) || 1), backupPages);
@@ -1062,7 +1064,7 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
   ${settingsTabs('general')}
   <div class="page-head"><div><h1>设置</h1></div></div>
   <nav class="settings-toc" aria-label="设置分区">
-    <a href="#account">账号与登录安全</a><a href="#notify">通知</a>${topics ? html`<a href="#topics">议题申请</a>` : ''}${subscriptions ? html`<a href="#subscriptions">报告订阅</a>` : ''}${discussionModels ? html`<a href="#discussion-models">讨论组模型</a>` : ''}<a href="#backup">数据备份</a><a href="#runtime">运行信息</a>
+    <a href="#account">账号与登录安全</a><a href="#notify">通知</a>${topics ? html`<a href="#topics">议题申请</a>` : ''}${subscriptions ? html`<a href="#subscriptions">报告订阅</a>` : ''}${discussionModels ? html`<a href="#discussion-models">讨论组模型</a>` : ''}${inlineImages ? html`<a href="#inline-images">报告内联图片</a>` : ''}<a href="#backup">数据备份</a><a href="#runtime">运行信息</a>
   </nav>
   <form class="panel" id="account" method="post" action="/admin/settings/password">
     ${csrfField(csrf)}
@@ -1152,6 +1154,23 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
   </form>` : ''}
 
   ${discussionModelsBlock(discussionModels, csrf)}
+
+  ${inlineImages ? html`<form class="panel" id="inline-images" method="post" action="/admin/settings/inline-images">
+    ${csrfField(csrf)}
+    <h2>报告内联图片</h2>
+    <p class="desc">仅后台上传/粘贴的报告支持内联 <code class="inline">data:</code> 图片（PNG/JPEG/WebP/GIF），命令行、MCP、执行器回传与议题送审暂不接受含图正文。单张按解码后的图片字节数计算；文档上限同时约束 Markdown UTF-8 字节数与引用展开后的图片总体积。</p>
+    ${inlineImages.enabled ? '' : html`<div class="flash warn">内联图片已紧急停用：现有与新草稿均不能发布图片，读者原文附件也暂停返回含图内容。请通过维护命令重新启用。</div>`}
+    <div class="grid-2">
+      <div class="field"><label for="inline-image-kb">单张图片上限（KB）</label>
+        <input id="inline-image-kb" name="maxImageKB" type="number" min="64" max="10240" value="${inlineImages.maxImageKB}" required>
+        <span class="hint">默认 1024 KB；允许 64–10240 KB。</span></div>
+      <div class="field"><label for="inline-doc-kb">文档总上限（KB）</label>
+        <input id="inline-doc-kb" name="maxDocKB" type="number" min="256" max="15360" value="${inlineImages.maxDocKB}" required>
+        <span class="hint">默认 5120 KB；不得超过上传限制${maxUploadMB ? `（${maxUploadMB} MB）` : ''}，且不小于单张上限。</span></div>
+    </div>
+    <div class="form-actions"><button class="btn primary" type="submit">保存限制</button>
+      <span class="muted" style="font-size:var(--fs-sm)">保存后立即影响下一次上传、编辑、提交、上架与渲染，不会自动改写已有版本或重新启用已停用的图片。</span></div>
+  </form>` : ''}
 
   <section class="panel" id="backup">
     <h2>数据备份</h2>

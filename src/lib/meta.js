@@ -35,6 +35,8 @@ export function slugify(s) {
 // 去掉行内 Markdown 标记得到纯文本
 export function plainText(md) {
   return String(md || '')
+    // 内联 data 图片载荷不是可读正文：避免污染摘要、标题与检索片段
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
@@ -213,9 +215,11 @@ export function extractMeta(rawMd, fileName = '', { history } = {}) {
   };
 }
 
-// 字数：中日韩字符逐字计，拉丁文按词计，跳过代码块
+// 字数：中日韩字符逐字计，拉丁文按词计，跳过代码块与内联图片载荷
 export function countWords(md) {
-  const text = String(md || '').replace(/```[\s\S]*?```/g, ' ');
+  const text = String(md || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
   const cjk = (text.match(/[㐀-鿿豈-﫿]/g) || []).length;
   const latin = (text.replace(/[㐀-鿿豈-﫿]/g, ' ').match(/[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*/g) || []).length;
   return cjk + latin;

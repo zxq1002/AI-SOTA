@@ -262,6 +262,63 @@ test('后台上传：multipart 需要 CSRF，上传后进入审核', async () =>
   assert.ok(d.target_report_id, '自动识别为已有报告的新版本');
 });
 
+test('内联图片：后台上传/预览/上架展示，API 入口拒绝，设置页即时生效', async () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const png = `data:image/png;base64,${pngBytes.toString('base64')}`;
+  const md = `# 内联图片报告\n\n这是含内联图片的正文，用于验证后台入口、渲染与上架流程。\n\n![示例图](${png})\n`;
+  const boundary = '----inline';
+  const part = (name, value) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+  const payload = part('_csrf', csrf) + part('pause_placeholder', '') + part('paste_name', '内联图片报告-v1.0.md') + part('paste', md) + `--${boundary}--\r\n`;
+  const headers = { 'content-type': `multipart/form-data; boundary=${boundary}` };
+  const before = db.get('SELECT COUNT(*) AS n FROM drafts').n;
+  const up = await app.inject({ method: 'POST', url: '/admin/upload', cookies: { rs_sess: adminCookie }, headers, payload });
+  assert.equal(up.statusCode, 303);
+  assert.match(up.headers.location, /^\/admin\/drafts\//);
+  const draftId = up.headers.location.split('/').pop();
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, before + 1);
+  const draft = db.get('SELECT meta, origin FROM drafts WHERE id = :id', { id: draftId });
+  assert.equal(JSON.parse(draft.meta).allowDataImages, true);
+
+  const preview = await adminGet(`/admin/drafts/${draftId}/preview`);
+  assert.equal(preview.statusCode, 200);
+  assert.match(preview.body, /<img src="data:image\/png;base64,[^"]+"[^>]*loading="lazy">/);
+
+  const committed = await adminPost(`/admin/drafts/${draftId}/commit`, {
+    title: '内联图片报告', target: 'new', category: 'external', tags: '', slug: 'inline-image-report', visibility: 'public', summary: '含内联图片', publish: '1',
+  });
+  assert.equal(committed.statusCode, 303);
+  const page = await app.inject('/r/inline-image-report');
+  assert.equal(page.statusCode, 200);
+  assert.match(page.body, /<img src="data:image\/png;base64,[^"]+"[^>]*loading="lazy">/);
+
+  // 命令行入口拒绝内联图片并返回结构化错误码
+  const rejected = await api('POST', '/api/v1/publish', { filename: '命令行含图-v1.0.md', content: md });
+  assert.equal(rejected.statusCode, 400);
+  assert.equal(rejected.json().code, 'INLINE_IMAGE_NOT_ALLOWED');
+
+  // 设置页读取当前值并即时更新
+  const settings = await adminGet('/admin/settings');
+  assert.match(settings.body, /id="inline-images"/);
+  assert.match(settings.body, /name="maxImageKB"[^>]+value="1024"/);
+  assert.equal((await adminPost('/admin/settings/inline-images', { maxImageKB: '1024', maxDocKB: '5120' })).statusCode, 303);
+  assert.match((await adminGet('/admin/settings')).body, /name="maxDocKB"[^>]+value="5120"/);
+  // 单张大于总上限与越界值被拒绝，配置不变
+  assert.equal((await adminPost('/admin/settings/inline-images', { maxImageKB: '2048', maxDocKB: '1024' })).statusCode, 303);
+  assert.match((await adminGet('/admin/settings')).body, /name="maxImageKB"[^>]+value="1024"/);
+
+  // 调低单张上限后，新的上传被拒绝且不建草稿
+  await adminPost('/admin/settings/inline-images', { maxImageKB: '64', maxDocKB: '5120' });
+  const big = Buffer.concat([pngBytes, Buffer.alloc(200)]);
+  const bigMd = `# 超限图\n\n![大图](data:image/png;base64,${big.toString('base64')})\n`;
+  const bigPayload = part('_csrf', csrf) + part('paste_name', '超限图-v1.0.md') + part('paste', bigMd) + `--${boundary}--\r\n`;
+  const after = db.get('SELECT COUNT(*) AS n FROM drafts').n;
+  const rejectedUp = await app.inject({ method: 'POST', url: '/admin/upload', cookies: { rs_sess: adminCookie }, headers, payload: bigPayload });
+  assert.equal(rejectedUp.statusCode, 303);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, after, '超限上传不建草稿');
+  // 恢复默认，避免影响后续共享用例
+  await adminPost('/admin/settings/inline-images', { maxImageKB: '1024', maxDocKB: '5120' });
+});
+
 test('备份与安全响应头', async () => {
   assert.equal((await adminPost('/admin/settings/backup', {})).statusCode, 303);
   const settings = await adminGet('/admin/settings');

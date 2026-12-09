@@ -2,6 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { renderMarkdown } from '../src/lib/markdown.js';
 
+const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+const PNG_URI = `data:image/png;base64,${PNG_BYTES.toString('base64')}`;
+const SVG_URI = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=';
+
 test('过滤脚本与危险属性，未知标签转义为文本', () => {
   const { html } = renderMarkdown('段落 <name> <script>alert(1)</script> <img src=x onerror=alert(1)> <a href="javascript:alert(1)">x</a> <div onclick="y()">d</div> <b>粗</b><br/>');
   assert.ok(!/<script/i.test(html));
@@ -320,4 +324,68 @@ test('CJK 加粗：全角标点收尾后紧跟汉字正常闭合；启型标点�
   // 收尾标点后是拉丁字母（非 CJK 语境）时，对照块内同样不放宽
   const biStrict = renderMarkdown('```en\nA **x（Y）**z\n```\n\n```zh\n中文\n```');
   assert.ok(biStrict.html.includes('**x（Y）**z'));
+});
+
+test('内联 data 图片：默认剥离，显式允许时保留并延迟加载，a[href] 永不放行 data:', () => {
+  const md = `图片 ![a](${PNG_URI}) 与 [链接](${PNG_URI})`;
+  const off = renderMarkdown(md);
+  assert.ok(!/src="data:image\/png/i.test(off.html), '默认不渲染 data 图片');
+  assert.ok(!/href="data:image/i.test(off.html), 'a[href] 不因图片策略放行 data:');
+
+  const on = renderMarkdown(md, { allowDataImages: true, imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes: 1024 * 1024 } });
+  assert.match(on.html, /<img src="data:image\/png;base64,[^"]+" alt="a" loading="lazy">/);
+  assert.ok(!/href="data:image/i.test(on.html), '链接协议白名单保持不变');
+  assert.equal(on.strippedImages, 0);
+});
+
+test('内联 data 图片：SVG、伪造魔数、超单张与超文档预算均在构造 HTML 前剥离', () => {
+  const svg = renderMarkdown(`![s](${SVG_URI})`, { allowDataImages: true });
+  assert.ok(!/<img[^>]+svg/i.test(svg.html));
+  const fake = renderMarkdown('![s](data:image/png;base64,' + Buffer.from('<svg/>').toString('base64') + ')', { allowDataImages: true });
+  assert.ok(!/<img[^>]+data:image/i.test(fake.html));
+  assert.equal(fake.strippedImages, 1);
+
+  const tooBig = renderMarkdown(`![a](${PNG_URI})`, {
+    allowDataImages: true, imageLimits: { maxImageBytes: PNG_BYTES.length - 1, maxDocBytes: 1024 * 1024 },
+  });
+  assert.ok(!/<img[^>]+data:image/i.test(tooBig.html));
+  assert.equal(tooBig.strippedImages, 1);
+
+  const docTooBig = renderMarkdown(`![a](${PNG_URI})`, {
+    allowDataImages: true, imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes: 8 },
+  });
+  assert.ok(!/<img[^>]+data:image/i.test(docTooBig.html));
+  assert.equal(docTooBig.strippedImages, 1);
+});
+
+test('内联 data 图片：引用式重复引用按预算有界剥离，预算内保留前 N 张', () => {
+  const uriBytes = Buffer.byteLength(PNG_URI, 'utf8');
+  const md = `![a][r] ![b][r] ![c][r]\n\n[r]: ${PNG_URI}\n`;
+  const r = renderMarkdown(md, {
+    allowDataImages: true,
+    imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes: Math.max(Buffer.byteLength(md), uriBytes * 2) + 4 },
+  });
+  assert.equal((r.html.match(/<img src="data:image\/png/g) || []).length, 2);
+  assert.equal(r.strippedImages, 1);
+});
+
+test('内联 data 图片：原始 HTML（含实体混淆）按同一预算计费并与 Markdown 图片分开计次', () => {
+  const md = `![a](${PNG_URI})\n\n<img src="${PNG_URI.replace('data:', '&#100;ata:')}" alt="h">`;
+  const r = renderMarkdown(md, {
+    allowDataImages: true,
+    imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes: Math.max(Buffer.byteLength(md), Buffer.byteLength(PNG_URI) * 2) + 4 },
+  });
+  const imgs = r.html.match(/<img[^>]+data:image\/png/g) || [];
+  assert.equal(imgs.length, 2, 'Markdown 与原始 HTML 各出现一次，按两次计费');
+  assert.equal(r.strippedImages, 0);
+});
+
+test('内联 data 图片：双语对照块同样受预算约束', () => {
+  const md = `\`\`\`en\n![a](${PNG_URI})\n\`\`\`\n\n\`\`\`zh\n![b](${PNG_URI})\n\`\`\`\n`;
+  const r = renderMarkdown(md, {
+    allowDataImages: true,
+    imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes: Buffer.byteLength(md) },
+  });
+  assert.equal((r.html.match(/<img src="data:image\/png/g) || []).length, 1);
+  assert.equal(r.strippedImages, 1);
 });

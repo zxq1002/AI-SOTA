@@ -18,6 +18,7 @@ import {
 import { applyDecisions } from './lib/scanner.js';
 import { DEFAULT_TRUSTED_PROXIES } from './config.js';
 import { renderMarkdown } from './lib/markdown.js';
+import { inspectMarkdownInlineImages } from './lib/inline-images.js';
 import { auditHistory } from './lib/history-audit.js';
 import { extractMeta } from './lib/meta.js';
 import { lineDiff } from './lib/diff.js';
@@ -164,7 +165,7 @@ const SECURITY_DEFAULTS = {
 export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride }) {
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
-  const store = createStore(db, { localConfig: readLocalConfig(config.localConfigPath) });
+  const store = createStore(db, { localConfig: readLocalConfig(config.localConfigPath), maxUploadMB: config.maxUploadMB });
   const mailer = mailerOverride !== undefined ? mailerOverride : createMailer(config);
   const pusher = pusherOverride !== undefined ? pusherOverride : createPushNotifier(config);
   const briefings = createBriefingStore(db, { store, publicUrl: config.publicUrl, draftTtlDays: config.draftTtlDays });
@@ -254,7 +255,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
   app.register(cookie);
   app.register(formbody, { bodyLimit: config.maxUploadMB * 1024 * 1024 * 1.4 });
-  app.register(multipart, { limits: { fileSize: config.maxUploadMB * 1024 * 1024, files: 30, fields: 20 } });
+  app.register(multipart, { limits: {
+    // 浏览器/编辑器保存的 Markdown 可能使用 CRLF；按 2 倍展开预留，规范化后再严守 maxUploadMB。
+    fileSize: config.maxUploadMB * 1024 * 1024 * 2,
+    fieldSize: config.maxUploadMB * 1024 * 1024 * 2,
+    files: 30, fields: 20,
+  } });
   app.register(fastifyStatic, {
     root: PUBLIC_DIR,
     prefix: '/static/',
@@ -334,6 +340,14 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       topicCount: topics.pendingCount(),
       briefingCount: briefings.pendingCount(),
     };
+  }
+
+  // 上传/编辑统一规范化与字节上限（去除 BOM、CRLF→LF 后再按 UTF-8 计）。
+  const normalizeUploadText = (text) => String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  function assertUploadText(text, name = '内容') {
+    if (Buffer.byteLength(text, 'utf8') > config.maxUploadMB * 1024 * 1024) {
+      throw new UserError(`${name}超过 ${config.maxUploadMB} MB 上传限制`, 413);
+    }
   }
 
   function unlockValue(report) {
@@ -440,7 +454,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       } else req.log.error(err);
     }
     const message = status >= 500 ? '服务器内部错误，请查看日志' : (err.code === 'FST_REQ_FILE_TOO_LARGE' ? `文件超过 ${config.maxUploadMB} MB 限制` : err.message);
-    if (req.url.startsWith('/api/') || req.url.startsWith('/internal/') || isBriefingMachinePath(req.url)) return reply.code(status).send({ error: message });
+    if (req.url.startsWith('/api/') || req.url.startsWith('/internal/') || isBriefingMachinePath(req.url)) {
+      const body = { error: message };
+      // 保留显式业务错误码（如 INLINE_IMAGE_NOT_ALLOWED），供 CLI / 执行器区分失败原因并停止返工。
+      if (err instanceof UserError && status < 500 && err.code) body.code = err.code;
+      return reply.code(status).send(body);
+    }
     if (req.admin && isBriefingAdminPath(req.url) && status < 500) {
       return sendHtml(reply, pub.messagePage({ title: '简报操作未完成', message, assetVer, isAdmin: true }), status);
     }
@@ -656,6 +675,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
   // 报告原文：下载接口作为附件，内容协商时内联返回。私密或未上架报告已由 resolveReport 设为 private, no-store，不得被覆盖
   function sendMarkdown(reply, report, version, { inline = false } = {}) {
+    // 紧急禁图期间，包含内联图的历史/当前原文也不得经下载或内容协商绕过缓存禁图。
+    const policy = store.inlineImagePolicy();
+    if (!policy.enabled && inspectMarkdownInlineImages(version.content).hasImages) {
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(503).type('text/plain; charset=utf-8').send('内联图片功能已停用，含内联图片的原文暂不可下载');
+    }
     const name = `${report.slug}${version.label ? '-' + version.label : ''}.md`;
     reply.type('text/markdown; charset=utf-8');
     if (!inline) reply.header('Content-Disposition', `attachment; filename="report.md"; filename*=UTF-8''${encodeURIComponent(name)}`);
@@ -971,7 +996,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     admin.post('/admin/versions/:id/restore', async (req, reply) => {
       const v = store.getVersionById(req.params.id);
       const nv = store.restoreVersion(req.params.id, actor(req));
-      setFlash(reply, 'ok', `已将 r${v.seq} 的内容恢复为新版本 r${nv.seq}`);
+      setFlash(reply, 'ok', `已将 r${v.seq} 的内容恢复为新版本 r${nv.seq}${nv.strippedImages ? `；已剥离 ${nv.strippedImages} 处遗留内联图片` : ''}`);
       return redirectBack(reply, `/admin/reports/${v.report_id}`);
     });
 
@@ -1009,7 +1034,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const reportOptions = () => store.listReports({ pageSize: 200 }).rows;
 
     admin.get('/admin/upload', async (req, reply) => sendHtml(reply, adm.uploadPage({
-      reports: reportOptions(), target: req.query.target, maxMB: config.maxUploadMB, ...ctx(req, reply),
+      reports: reportOptions(), target: req.query.target, maxMB: config.maxUploadMB,
+      inlineImages: store.inlineImagePolicy(), ...ctx(req, reply),
     })));
 
     admin.post('/admin/upload', async (req, reply) => {
@@ -1018,14 +1044,18 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       for await (const part of req.parts()) {
         if (part.type === 'file') {
           const buf = await part.toBuffer();
+          if (part.file?.truncated) throw new UserError(`${part.filename || '文件'}超过 ${config.maxUploadMB} MB 上传限制`, 413);
           if (part.filename) files.push({ name: part.filename, buf });
         } else {
+          if (part.valueTruncated) throw new UserError(`字段 ${part.fieldname} 超过允许的传输上限`, 413);
           fields[part.fieldname] = part.value;
         }
       }
       if (!safeEqual(String(fields._csrf || ''), req.admin.csrf)) throw new UserError('表单已过期，请刷新页面后重试', 403);
       if (fields.paste && String(fields.paste).trim()) {
-        files.push({ name: String(fields.paste_name || '').trim() || '粘贴内容.md', buf: Buffer.from(String(fields.paste)) });
+        const text = normalizeUploadText(fields.paste);
+        assertUploadText(text, '粘贴内容');
+        files.push({ name: String(fields.paste_name || '').trim() || '粘贴内容.md', buf: Buffer.from(text) });
       }
       if (!files.length) throw new UserError('请选择文件或粘贴内容');
       const created = [];
@@ -1033,8 +1063,10 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       files.forEach((f, i) => {
         if (!/\.(md|markdown|txt)$/i.test(f.name)) { errors.push(`${f.name}：只支持 Markdown 文件`); return; }
         try {
+          const text = normalizeUploadText(f.buf.toString('utf8'));
+          assertUploadText(text, f.name);
           created.push(store.createDraft({
-            sourceName: f.name, raw: f.buf.toString('utf8'), origin: 'web', actor: actor(req),
+            sourceName: f.name, raw: text, origin: 'web', actor: actor(req),
             overrides: {
               category: fields.category || undefined,
               tags: fields.tags && fields.tags.trim() ? fields.tags : undefined,
@@ -1064,14 +1096,34 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       const draft = store.getDraft(req.params.id);
       if (!draft) return notFound(reply, req);
       const { content } = applyDecisions(draft.raw, draft.scan.hits, {});
-      const r = renderMarkdown(content, { title: draft.meta.title, hideHistory: true, history: store.historyOptions(draft.target) });
+      const policy = store.inlineImagePolicy();
+      const allowDataImages = policy.enabled && store.draftAllowsDataImages(draft, draft.meta);
+      const r = renderMarkdown(content, {
+        title: draft.meta.title, hideHistory: true, history: store.historyOptions(draft.target),
+        allowDataImages, imageLimits: store.inlineImageLimits(policy),
+      });
       const report = { id: 0, slug: 'preview', title: draft.meta.title, category: draft.meta.category, tags: draft.meta.tags, status: 'draft', visibility: 'public', summary: draft.meta.summary };
       const version = { seq: 0, label: draft.meta.label, doc_date: draft.meta.docDate, created_at: new Date().toISOString(), words: r.words, html: r.html, toc: JSON.stringify(r.toc), content };
       return sendHtml(reply, pub.reportPage({ report, version, versions: [], isAdmin: false, isHistory: false, canDownload: false, assetVer, hiddenSections: r.hiddenSections }));
     });
 
     admin.post('/admin/drafts/:id/content', async (req, reply) => {
-      store.updateDraftContent(req.params.id, req.body.raw, actor(req));
+      let raw;
+      if (req.isMultipart()) {
+        let token = '';
+        for await (const part of req.parts()) {
+          if (part.type === 'file') { await part.toBuffer(); continue; }
+          if (part.valueTruncated) throw new UserError(`字段 ${part.fieldname} 超过允许的传输上限`, 413);
+          if (part.fieldname === '_csrf') token = part.value;
+          if (part.fieldname === 'raw') raw = part.value;
+        }
+        if (!safeEqual(String(token || ''), req.admin.csrf)) throw new UserError('表单已过期，请刷新页面后重试', 403);
+      } else {
+        raw = req.body?.raw;
+      }
+      const text = normalizeUploadText(raw);
+      assertUploadText(text, '正文');
+      store.updateDraftContent(req.params.id, text, actor(req));
       setFlash(reply, 'ok', '已保存并重新检查');
       return redirectBack(reply, `/admin/drafts/${req.params.id}`);
     });
@@ -1194,6 +1246,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       const res = store.applyRescan(Number(req.params.id), actor(req));
       const msg = [];
       if (res.masked) msg.push(`正文脱敏 ${res.masked} 处，生成新版本 r${res.seq}`);
+      if (res.strippedImages) msg.push(`已剥离 ${res.strippedImages} 处遗留内联图片`);
       if (res.metaChanged) msg.push('标题、摘要或标签已脱敏');
       setFlash(reply, 'ok', msg.length ? msg.join('；') : '没有需要脱敏的内容');
       return redirectBack(reply, '/admin/rescan');
@@ -1237,6 +1290,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
           allowList: config.adminAllowedIps, idleHours: config.sessionIdleHours, maxDays: config.sessionMaxDays,
         },
         info: { version: PKG.version, node: process.version, dbPath: config.dbPath, dbSize, publicUrl: config.publicUrl, startedAt, backupDir: config.backupDir },
+        inlineImages: store.inlineImagePolicy(),
+        maxUploadMB: config.maxUploadMB,
         backupPage: req.query?.backupPage,
         ...ctx(req, reply),
       }));
@@ -1272,6 +1327,13 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       const removed = store.pruneBackups(config.backupDir);
       setFlash(reply, 'ok', `备份策略已保存${removed.length ? `，按新策略清理了 ${removed.length} 份旧备份` : ''}`);
       return redirectBack(reply, '/admin/settings#backup');
+    });
+
+    admin.post('/admin/settings/inline-images', async (req, reply) => {
+      const b = req.body || {};
+      store.saveInlineImagePolicy({ maxImageKB: b.maxImageKB, maxDocKB: b.maxDocKB }, actor(req));
+      setFlash(reply, 'ok', '内联图片限制已保存，立即生效');
+      return redirectBack(reply, '/admin/settings#inline-images');
     });
 
     admin.post('/admin/backups/:name/delete', async (req, reply) => {

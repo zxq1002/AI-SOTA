@@ -197,7 +197,7 @@ test('旧数据库迁移保持 NULL；旧任务审批、重新排队及完成均
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '28');
+    assert.equal(db.getMeta('schema_version'), '29');
     assert.ok(db.all('SELECT report_body_max_words FROM topics').every((r) => r.report_body_max_words === null));
   } finally { db.close(); }
   const s = await setup(t);
