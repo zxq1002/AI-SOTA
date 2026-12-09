@@ -201,6 +201,99 @@ function htmlImageSrcs(fragment) {
   }
 }
 
+// markdown-it 的 HTML open tag 语法：用于兜底识别渲染器视为 HTML、但未产出 html token 的多行标签。
+// 无引号属性值不允许单引号，因此 `<img alt=a'b src=...>` 这类正文（渲染器按文本处理）不会被误判为图片。
+const HTML_OPEN_TAG_RE = (() => {
+  const attrValue = `(?:[^"'=<>\`\\x00-\\x20]+|'[^']*'|"[^"]*")`;
+  const attribute = `(?:\\s+[a-zA-Z_:][a-zA-Z0-9:._-]*(?:\\s*=\\s*${attrValue})?)`;
+  return new RegExp(`^<[A-Za-z][A-Za-z0-9-]*${attribute}*\\s*/?>$`);
+})();
+
+// 兜底扫描多行 <img>：只处理代码区间之外、且未被 html token 覆盖（避免重复计次）的真实标签。
+function collectRawHtmlImageTags(body, skipRanges, coveredRanges) {
+  const out = [];
+  const inside = (ranges, pos) => ranges.some(([a, b]) => pos >= a && pos < b);
+  let i = 0;
+  while (i < body.length) {
+    const lt = body.indexOf('<', i);
+    if (lt < 0) break;
+    if (inside(skipRanges, lt) || inside(coveredRanges, lt)) { i = lt + 1; continue; }
+    if (body.startsWith('<!--', lt)) {
+      const end = body.indexOf('-->', lt + 4);
+      i = end < 0 ? body.length : end + 3;
+      continue;
+    }
+    const match = /^<([A-Za-z][A-Za-z0-9-]*)/.exec(body.slice(lt));
+    if (!match) { i = lt + 1; continue; }
+    const name = match[1].toLowerCase();
+    const end = findTagEnd(body, lt + 1);
+    if (end < 0) { i = lt + 1; continue; }
+    // script/style/textarea/title 是原始文本或 RCDATA，内部 <img 不会成为图片。
+    if (name === 'script' || name === 'style' || name === 'textarea' || name === 'title') {
+      const close = body.toLowerCase().indexOf(`</${name}`, end);
+      i = close < 0 ? body.length : close;
+      continue;
+    }
+    if (name === 'img') {
+      const tag = body.slice(lt, end);
+      if (tag.includes('\n') && HTML_OPEN_TAG_RE.test(tag)) {
+        const attrs = parseTagAttrs(tag);
+        out.push({ start: lt, end, src: attrs.src ?? '', alt: attrs.alt || '' });
+      }
+    }
+    i = end;
+  }
+  return out;
+}
+
+// 从解析器登记的真实引用定义中取出 data 引用：不依赖 reference_definition token 的 meta 形状，
+// 同时兼容解析器未保留该 token 的版本（按行补充），并覆盖引用块内的 `> [ref]: ...`。
+function referenceTokenLabel(token) {
+  const metaLabel = token.meta && token.meta.label;
+  if (metaLabel) return normRef(metaLabel);
+  const match = /^\s{0,3}(?:>\s*)*\[([^\]]+)\]:/.exec(String(token.content || ''));
+  return match ? normRef(match[1]) : '';
+}
+
+// 解析器可能对引用目标做归一化（如百分号编码）；行内仍以原始 data: 标记为准。
+function definitionLineHasData(line, href) {
+  if (line.includes(href)) return true;
+  return /^data:/i.test(href) && /\]:\s*(?:<)?data:/i.test(line);
+}
+
+function collectDataDefinitionRanges(tokens, body, starts, dataRefs, skipRanges) {
+  const found = [];
+  const covered = new Set();
+  for (const token of tokens) {
+    if (token.type !== 'reference_definition' || !token.map) continue;
+    const start = starts[token.map[0]] ?? 0;
+    const end = starts[token.map[1]] ?? body.length;
+    const line = body.slice(start, end);
+    const match = /^\s{0,3}(?:>\s*)*\[([^\]]+)\]:/.exec(line);
+    const label = match ? normRef(match[1]) : referenceTokenLabel(token);
+    const href = dataRefs.get(label);
+    if (!href || covered.has(label) || !definitionLineHasData(line, href)) continue;
+    covered.add(label);
+    found.push({ start, end, label });
+  }
+  // 解析器未产出 reference_definition token 时，按行定位真实定义。
+  const inside = (pos) => skipRanges.some(([a, b]) => pos >= a && pos < b);
+  for (let li = 0; li < starts.length; li++) {
+    if (inside(starts[li])) continue;
+    const start = starts[li];
+    const end = li + 1 < starts.length ? starts[li + 1] : body.length;
+    const line = body.slice(start, end);
+    const match = /^\s{0,3}(?:>\s*)*\[([^\]]+)\]:/.exec(line);
+    if (!match) continue;
+    const label = normRef(match[1]);
+    const href = dataRefs.get(label);
+    if (!href || covered.has(label) || !definitionLineHasData(line, href)) continue;
+    covered.add(label);
+    found.push({ start, end, label });
+  }
+  return found;
+}
+
 function fencePairInfo(tokens) {
   const pairs = new Set();
   for (let i = 0; i < tokens.length; i++) {
@@ -256,6 +349,7 @@ function collectImageSources(markdown, { md = null, firstOnly = false } = {}) {
   const parser = md || createInspector();
   const env = {};
   const tokens = parser.parse(body, env);
+  const starts = lineStarts(body);
   const srcs = [];
   let stopped = false;
   walkTokenImages(tokens, (src) => {
@@ -263,6 +357,17 @@ function collectImageSources(markdown, { md = null, firstOnly = false } = {}) {
     if (firstOnly) { stopped = true; return true; }
     return false;
   }, parser);
+  // 多行 <img> 可能未被解析器产成 html token：在代码区间之外、且未被 html token 覆盖处兜底补扫。
+  if (!(firstOnly && stopped)) {
+    const covered = [];
+    collectHtmlTokenRanges(tokens, body, starts, covered, { cursor: 0 });
+    const codeRanges = blockSkipRanges(tokens, body, starts, { includeHtml: false });
+    for (const img of collectRawHtmlImageTags(body, codeRanges, covered)) {
+      if (!/^data:/i.test(normalizeImageSrc(img.src))) continue;
+      srcs.push(img.src);
+      if (firstOnly) { stopped = true; break; }
+    }
+  }
   // 用解析器实际登记的引用定义，代码围栏或行内代码里的相似文本不会被误当作定义。
   const defs = Object.entries(env.references || {})
     .map(([label, ref]) => ({ label, uri: ref && ref.href }))
@@ -407,13 +512,13 @@ function collectInlineCodeRanges(tokens, body, starts, out, state, range = null)
 }
 
 // 代码块、行内代码与原始 HTML 块不参与 Markdown 图片扫描：前者是示例，后者不解析 Markdown。
-function blockSkipRanges(tokens, body, starts) {
+function blockSkipRanges(tokens, body, starts, { includeHtml = true } = {}) {
   const paired = fencePairInfo(tokens);
   const ranges = [];
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (!t.map) continue;
-    if (t.type === 'code_block' || (t.type === 'fence' && !paired.has(i)) || t.type === 'html_block') {
+    if (t.type === 'code_block' || (t.type === 'fence' && !paired.has(i)) || (includeHtml && t.type === 'html_block')) {
       ranges.push([starts[t.map[0]] ?? 0, starts[t.map[1]] ?? body.length]);
     }
   }
@@ -506,7 +611,7 @@ function collectImageTokens(tokens, out, md, depth = 0) {
   }
 }
 
-function imageMatchesToken(img, token) {
+function imageMatchesToken(img, token, dataRefs = null) {
   const src = normalizeImageSrc(token.attrGet('src'));
   if (img.target) {
     if (img.target === src) return true;
@@ -514,8 +619,12 @@ function imageMatchesToken(img, token) {
     // 避免合法内联图片在剥离时漏网；非 data 目标仍要求逐字一致。
     return /^data:/i.test(img.target) && /^data:/i.test(src);
   }
-  const label = token.meta && token.meta.label;
-  return Boolean(label && img.ref === label);
+  const label = normRef(img.ref);
+  // 引用式图片的 label 由解析器解析后不保证保留在 token.meta；直接按已登记的 data 引用判断，
+  // 同时确认该 token 的 src 确实解析为 data URI，避免把普通链接误当图片剥离。
+  if (dataRefs && label && dataRefs.has(label) && /^data:/i.test(src)) return true;
+  const tokenLabel = token.meta && normRef(token.meta.label);
+  return Boolean(tokenLabel && label === tokenLabel);
 }
 
 function findTagEnd(text, pos) {
@@ -653,36 +762,53 @@ export function stripInlineImages(markdown) {
   const tokens = parser.parse(body, env);
   const starts = lineStarts(body);
   const edits = [];
-  const dataRefs = new Set();
+  const dataRefs = new Map();
+  for (const [label, ref] of Object.entries(env.references || {})) {
+    if (ref && /^data:/i.test(ref.href)) dataRefs.set(normRef(label), ref.href);
+  }
 
-  // 引用式定义：直接使用解析器登记的 token.map，覆盖引用块内的 `> [ref]: ...`。
+  // 引用式定义：直接使用解析器登记的 token.map，覆盖引用块内的 `> [ref]: ...`；
+  // 解析器未保留 reference_definition token 时按行补充，且不依赖 token.meta 的形状。
+  const skipWithHtml = blockSkipRanges(tokens, body, starts);
+  const defs = collectDataDefinitionRanges(tokens, body, starts, dataRefs, skipWithHtml);
   const defRanges = [];
-  for (const t of tokens) {
-    if (t.type !== 'reference_definition' || !t.map) continue;
-    const label = t.meta && t.meta.label;
-    const ref = label && env.references && env.references[label];
-    if (!ref || !/^data:/i.test(ref.href)) continue;
-    dataRefs.add(label);
-    const range = [starts[t.map[0]] ?? 0, starts[t.map[1]] ?? body.length];
-    defRanges.push(range);
-    edits.push([range[0], range[1], '']);
+  for (const def of defs) {
+    defRanges.push([def.start, def.end]);
+    edits.push([def.start, def.end, '']);
   }
   // 定义行内的 `[r]` 会被下面的快捷引用逻辑误认为一次链接用法；跳过整段定义，
   // 否则较小的替换会先于整行删除生效，遗留 `: data:...` 载荷。
-  const sortedDefRanges = mergeRanges(defRanges);
+  const sortedDefRanges = mergeRanges(defRanges.map(([a, b]) => [a, b]));
   const defChecker = { i: 0 };
 
   // 原始 HTML 图片：由 html_block/html_inline token 定位，保留 alt。
   const htmlState = { cursor: 0, stripped: 0 };
   collectHtmlStripEdits(tokens, body, starts, edits, htmlState);
 
+  // 多行 <img> 未被解析器产成 html token 时兜底剥离（代码与引用定义区间除外）。
+  const coveredHtml = [];
+  collectHtmlTokenRanges(tokens, body, starts, coveredHtml, { cursor: 0 });
+  const codeOnly = blockSkipRanges(tokens, body, starts, { includeHtml: false });
+  const blockedForRaw = mergeRanges([
+    ...codeOnly.map(([a, b]) => [a, b]),
+    ...defRanges.map(([a, b]) => [a, b]),
+  ]);
+  let stripped = defs.length + htmlState.stripped;
+  for (const img of collectRawHtmlImageTags(body, blockedForRaw, coveredHtml)) {
+    if (!/^data:/i.test(normalizeImageSrc(img.src))) continue;
+    // 已被 token 编辑覆盖则跳过，避免同一张图片重复计次。
+    if (edits.some(([start, end]) => img.start < end && img.end > start)) continue;
+    edits.push([img.start, img.end, img.alt]);
+    stripped++;
+  }
+
   // Markdown 图片与指向 data 定义的普通引用链接。
   const imageTokens = [];
   collectImageTokens(tokens, imageTokens, parser);
-  const skip = blockSkipRanges(tokens, body, starts);
+  const skip = skipWithHtml;
   const checker = { i: 0 };
   let imgIndex = 0;
-  let stripped = dataRefs.size + htmlState.stripped;
+  const dataLabels = new Set(dataRefs.keys());
   for (let i = 0; i < body.length;) {
     const defEnd = rangeEndAt(sortedDefRanges, defChecker, i);
     if (defEnd >= 0) { i = defEnd; continue; }
@@ -692,7 +818,7 @@ export function stripInlineImages(markdown) {
       const img = parseMarkdownImageAt(body, i);
       if (img) {
         const expected = imageTokens[imgIndex];
-        if (expected && imageMatchesToken(img, expected)) {
+        if (expected && imageMatchesToken(img, expected, dataLabels)) {
           edits.push([i, img.end, img.alt]);
           stripped++;
           imgIndex++;
@@ -858,6 +984,10 @@ export function inlineImageProtectedRanges(text) {
   const tokens = parser.parse(body, env);
   const starts = lineStarts(body);
   const ranges = [];
+  const dataRefs = new Map();
+  for (const [label, ref] of Object.entries(env.references || {})) {
+    if (ref && /^data:/i.test(ref.href)) dataRefs.set(normRef(label), ref.href);
+  }
 
   // Markdown 图片：只按实际 image token 定位，代码块与 HTML 块不参与。
   const imageTokens = [];
@@ -865,6 +995,7 @@ export function inlineImageProtectedRanges(text) {
   const skip = blockSkipRanges(tokens, body, starts);
   const checker = { i: 0 };
   let imgIndex = 0;
+  const dataLabels = new Set(dataRefs.keys());
   for (let i = 0; i < body.length;) {
     const protectedEnd = rangeEndAt(skip, checker, i);
     if (protectedEnd >= 0) { i = protectedEnd; continue; }
@@ -872,7 +1003,7 @@ export function inlineImageProtectedRanges(text) {
       const img = parseMarkdownImageAt(body, i);
       if (img) {
         const expected = imageTokens[imgIndex];
-        if (expected && imageMatchesToken(img, expected)) {
+        if (expected && imageMatchesToken(img, expected, dataLabels)) {
           imgIndex++;
           if (img.target) {
             const payload = base64Payload(img.target);
@@ -888,16 +1019,10 @@ export function inlineImageProtectedRanges(text) {
   }
 
   // 引用定义：覆盖引用块内的定义，无论是否被引用都保护其真实 data 图片载荷。
-  for (const t of tokens) {
-    if (t.type !== 'reference_definition' || !t.map) continue;
-    const label = t.meta && t.meta.label;
-    const ref = label && env.references && env.references[label];
-    if (!ref || !/^data:/i.test(ref.href)) continue;
-    const start = starts[t.map[0]] ?? 0;
-    const end = starts[t.map[1]] ?? body.length;
-    const payload = base64Payload(ref.href);
-    const loc = locatePayloadInSegment(body.slice(start, end), payload);
-    if (loc) ranges.push([start + loc[0], start + loc[1]]);
+  for (const def of collectDataDefinitionRanges(tokens, body, starts, dataRefs, skip)) {
+    const payload = base64Payload(dataRefs.get(def.label));
+    const loc = locatePayloadInSegment(body.slice(def.start, def.end), payload);
+    if (loc) ranges.push([def.start + loc[0], def.start + loc[1]]);
   }
 
   // 原始 HTML：只在 html_block/html_inline token 的真实范围内定位 <img src>。
