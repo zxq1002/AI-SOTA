@@ -1241,4 +1241,64 @@ test('admin.js 受理 POST 挂起时总截止自动中止并保留缓存', async
   for (let i = 0; i < 8; i += 1) await Promise.resolve();
   assert.equal(aborted, true, '挂起的 POST 在总截止时被中止');
   assert.ok(result.children.some((c) => c.getAttribute('data-runner-recovery')), '超时后展示恢复入口且不整体清空结果区');
+
+  const panel = fakeNode('div');
+  const status = fakeNode('p');
+  const submit = fakeNode('button');
+  const block = fakeNode('dl');
+  const panelForm = fakeNode('form');
+  const panelRequests = [];
+  let outcome = 'completed';
+  panelForm.closest = () => panel;
+  panel.querySelector = () => status;
+  panelForm.querySelector = (selector) => (selector === 'button[type=submit]' ? submit : null);
+  const panelDocument = {
+    ...document,
+    querySelectorAll(selector) {
+      if (selector === '[data-worker-preflight-form]') return [panelForm];
+      if (selector === '[data-preflight-block]') return [block];
+      return [];
+    },
+    createTextNode: (text) => Object.assign(fakeNode('text'), { textContent: text }),
+  };
+  const response = (data) => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify(data)) });
+  runInNewContext(script, {
+    document: panelDocument, console, Date, AbortController,
+    fetch(url, options) {
+      panelRequests.push([url, options?.method ?? 'GET']);
+      if (options?.method === 'POST') {
+        if (outcome === 'network-error') return Promise.reject(new Error('offline'));
+        if (outcome === 'pending') return new Promise(() => {});
+        return response({ request: { id: 'fresh' } });
+      }
+      return response({ request: { status: 'completed' }, preflight: { conclusion: '新快照', providers: {} } });
+    },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: (id) => { const timer = timers[id - 1]; if (timer) timer.cleared = true; },
+    Event: function Event(type) { this.type = type; },
+  });
+  const submitPanel = () => panelForm.listeners.submit({ preventDefault() {} });
+  submitPanel();
+  assert.equal(submit.disabled, true);
+  for (let i = 0; i < 16; i += 1) await Promise.resolve();
+  assert.deepEqual(panelRequests, [
+    ['/admin/worker/preflight/refresh', 'POST'], ['/admin/worker/preflight?requestId=fresh', 'GET'],
+  ]);
+  assert.equal(submit.disabled, false);
+  assert.ok(block.children.some((n) => n.textContent === '新快照'));
+
+  outcome = 'network-error';
+  submitPanel();
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+  assert.equal(submit.disabled, false);
+  assert.ok(status.children.some((n) => n.type === 'button'), '面板断线后提供只读恢复');
+
+  outcome = 'pending';
+  submitPanel();
+  assert.equal(submit.disabled, true);
+  const panelDeadline = timers.at(-1);
+  assert.equal(panelDeadline.ms, 210000);
+  panelDeadline.fn();
+  assert.equal(submit.disabled, false);
+  assert.ok(status.children.some((n) => n.type === 'button'));
 });

@@ -430,6 +430,11 @@ test('普通议题入队提示、bootId 变更清理与 supersededInLatest 标�
   const nowIso = new Date().toISOString();
   db.run("INSERT INTO topics(public_id,title,body,email,status,access_hash,created_at,updated_at) VALUES(:p,:t,:b,:e,'queued',:a,:c,:u)",
     { p: 'topic-queued', t: '排队议题', b: '', e: 'a@example.com', a: 'hash', c: nowIso, u: nowIso });
+  const idle = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-a', workerState: 'idle' }),
+  });
+  assert.deepEqual(JSON.parse(idle.body), { job: null });
   const queued = await postJson(app, '/admin/worker/preflight/refresh', { mode: 'discussion', stage: 'council' }, cookie, csrf);
   assert.equal(queued.statusCode, 202);
   const noSkip = await app.inject({

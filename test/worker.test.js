@@ -586,8 +586,13 @@ test('端到端：空闲态手工刷新讨论阶段额度并原子写回心跳�
 test('端到端：waiting 暂停态手工刷新回写快照且不修改自动复查与冻结议题', { skip: !hasPython && '未安装 python3', timeout: 40000 }, async () => {
   const s = await setup('manual-waiting');
   const counter = join(s.home, 'manual-wait.count');
+  const running = join(s.home, 'manual-wait.running');
   manualPreflightScript(s, `#!/usr/bin/env bash
 n=$(cat "${counter}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "${counter}"
+if [ "$n" -eq 3 ]; then
+  touch "${running}"
+  sleep 30
+fi
 if [ "$n" -eq 1 ]; then
   cat > "$QUOTA_RESULT_FILE" <<'JSON'
 {"quota_level":0,"config_level":0,"seat_level":0,"overall":0,"providers":["claude","codex","agy"],"details":{"Claude":{"level":0,"lines":["余额正常"]},"Codex":{"level":2,"lines":["7 天窗口：已用 97% ⛔，12-31 10:00 重置"]},"Antigravity":{"level":0,"lines":["余额正常"]}}}
@@ -626,5 +631,19 @@ ${SUCCESS_VERDICT}`);
   assert.equal(after.status, 'discussing');
   assert.equal(JSON.parse(after.progress).waiting.until, until, '手工刷新不得修改自动复查截止');
   assert.equal(after.runner_type, null, '手工刷新不得改动冻结议题的执行器');
+  const second = await s.app.inject({
+    method: 'POST', url: '/admin/worker/preflight/refresh', cookies,
+    headers: { 'content-type': 'application/json', accept: 'application/json', 'x-csrf-token': csrf },
+    payload: JSON.stringify({ mode: 'discussion', stage: 'council' }),
+  });
+  assert.equal(second.statusCode, 202, second.body);
+  assert.ok(await waitFor(() => existsSync(running)), w.output());
   s.app.topics.cancel(s.topicId, 'test');
+  const closed = await waitFor(() => {
+    const pf = JSON.parse(s.db.getMeta('worker_status') || '{}');
+    return pf.state === 'idle' && pf;
+  });
+  assert.ok(closed, w.output());
+  assert.equal(closed.preflightSeq, refreshed.preflightSeq, '取消在途探测后不得发布新快照');
+
 });

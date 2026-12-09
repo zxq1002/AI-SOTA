@@ -10,6 +10,8 @@ import unittest
 import signal
 import shlex
 import socket
+import socketserver
+import threading
 import subprocess
 from unittest.mock import patch
 from pathlib import Path
@@ -328,6 +330,123 @@ class ManualPreflight(unittest.TestCase):
         self.assertIsNone(data)
         self.assertIn("截止", err)
 
+    def test_manual_http_budget_covers_headers_and_body_without_changing_normal_reads(self):
+        requested = threading.Event()
+        class SlowHTTP(socketserver.BaseRequestHandler):
+            def handle(self):
+                raw = self.request.recv(4096)
+                path = raw.split(b" ")[1]
+                requested.set()
+                payload = b'{"is_available":true}'
+                try:
+                    if path == b"/headers":
+                        self.request.sendall(b"HTTP/1.1 200 OK\r\n")
+                        for byte in b"X-Slow: 12345678901234567890":
+                            self.request.sendall(bytes([byte]))
+                            time.sleep(0.04)
+                    if path == b"/error":
+                        self.request.sendall(b"HTTP/1.1 503 Busy\r\nContent-Length: 100\r\n\r\n")
+                        time.sleep(0.8)
+                        return
+                    self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: "
+                                         + str(len(payload)).encode() + b"\r\n\r\n")
+                    if path == b"/body":
+                        for byte in payload:
+                            self.request.sendall(bytes([byte]))
+                            time.sleep(0.04)
+                    else:
+                        time.sleep(0.6)
+                        self.request.sendall(payload)
+                except OSError:
+                    pass
+
+        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), SlowHTTP) as server:
+            server.daemon_threads = True
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                with patch.object(worker, "API", endpoint):
+                    for path in ("/headers", "/body", "/error"):
+                        with self.subTest(path=path):
+                            start = time.monotonic()
+                            with self.assertRaises(worker.ApiError) as exc:
+                                worker.api("GET", path, timeout=2, deadline=start + 0.2)
+                            self.assertLess(time.monotonic() - start, 0.55)
+                            self.assertEqual(exc.exception.status, 503 if path == "/error" else None)
+                    requested.clear()
+                    cancel = threading.Event()
+                    def revoke():
+                        if requested.wait(1):
+                            cancel.set()
+                    revoker = threading.Thread(target=revoke, daemon=True)
+                    revoker.start()
+                    start = time.monotonic()
+                    with self.assertRaisesRegex(worker.ApiError, "取消"):
+                        worker.api("GET", "/headers", timeout=2, deadline=start + 2, cancelled=cancel.is_set)
+                    self.assertLess(time.monotonic() - start, 0.55)
+                    revoker.join(timeout=1)
+                    self.assertEqual(worker.api("GET", "/normal", timeout=2), {"is_available": True})
+                    balance, error = worker.fetch_deepseek_balance("fixture", endpoint=endpoint, timeout=2)
+                    self.assertIsNone(error)
+                    self.assertEqual(balance, {"is_available": True})
+                    balance, error = worker.fetch_deepseek_balance(
+                        "fixture", endpoint=endpoint, timeout=2, deadline=time.monotonic() + 0.2)
+                    self.assertIsNone(balance)
+                    self.assertIsNotNone(error)
+            finally:
+                server.shutdown()
+                thread.join(timeout=1)
+
+    def test_revocation_during_readiness_does_not_create_task_directory(self):
+        w = self.make_worker()
+        job = {"id": "revoke", "mode": "runner", "runner": "claude", "leaseRemainingSec": 100}
+        def ready(deadline):
+            self.assertTrue(callable(deadline))
+            w._manual_cancel_event.set()
+        with patch.object(w, "_manual_lease_active", return_value=True), \
+                patch.object(w, "check_shared_ready", side_effect=ready), \
+                patch.object(w, "_manual_prepare_root") as root, \
+                patch.object(w, "_manual_prepare_opencode") as cli, \
+                patch.object(w, "_submit_manual_preflight") as submit:
+            w.process_preflight_job(job)
+        root.assert_not_called()
+        cli.assert_not_called()
+        submit.assert_not_called()
+
+    def test_manual_balance_only_reports_verified_exhaustion(self):
+        w = self.make_worker()
+        for payload in ({"status": "failed"},
+                        {"status": "ok", "balance": {"is_available": True}},
+                        {"status": "ok", "balance": {"is_available": True, "balance_infos": [{}]}}):
+            with self.subTest(payload=payload), self.assertRaisesRegex(RuntimeError, "无法核验"):
+                w._balance_exhausted("deepseek", payload, strict=True)
+        self.assertTrue(w._balance_exhausted("deepseek", {"status": "ok", "balance": {
+            "is_available": False,
+        }}, strict=True)[0])
+        self.assertTrue(w._balance_exhausted("deepseek", {"status": "ok", "balance": {
+            "is_available": True, "balance_infos": [{"total_balance": "0"}],
+        }}, strict=True)[0])
+
+    def test_waiting_cleanup_retries_same_task_after_containment_returns(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "HOME", Path(tmp)), \
+                patch.object(worker, "HOME_FD", None):
+            w = self.make_worker()
+            root = w._manual_prepare_root("deferred-cleanup")
+            try:
+                (root / "artifacts" / "marker").write_text("fixture")
+                w.manual_preflight_cleanup = root
+                with patch.object(worker, "assert_contained", side_effect=worker.IsolationBroken("pending")):
+                    with self.assertRaises(worker.IsolationBroken):
+                        w._retry_manual_cleanup()
+                self.assertIs(w.manual_preflight_cleanup, root)
+                self.assertTrue((root / "artifacts" / "marker").is_file())
+                w._retry_manual_cleanup()
+                self.assertIsNone(w.manual_preflight_cleanup)
+                self.assertFalse(root.path.exists())
+            finally:
+                root.close()
+
     def test_return_deadline_can_exceed_probe_reserve(self):
         w = self.make_worker()
         job = {"leaseRemainingSec": 10}
@@ -386,6 +505,30 @@ class ManualPreflight(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(out.read_text().strip(), "run --standalone --format json")
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and Path("/usr/bin/setpriv").is_file(), "Linux 启动器")
+    def test_manual_opencode_wrapper_survives_launcher_path_reset(self):
+        launcher = Path(__file__).resolve().parents[1] / "deploy" / "agent-launch.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            model_home = Path(tmp)
+            cli = model_home / ".opencode" / "bin" / "opencode"
+            cli.parent.mkdir(parents=True)
+            wrapper = model_home / "scheduler-bin" / "opencode"
+            wrapper.parent.mkdir()
+            wrapper.write_text('#!/bin/sh\nshift\nexec ' + shlex.quote(str(cli)) + ' run --standalone "$@"\n')
+            wrapper.chmod(0o750)
+            env = {**os.environ, "HOME": str(model_home), "PATH": "/usr/bin:/bin"}
+            for major in (1, 2):
+                cli.write_text(f'#!/bin/sh\nif [ "$1" = --version ]; then echo {major}.0.0; else echo "$*"; fi\n')
+                cli.chmod(0o755)
+                assignments = ["SOTA_PREFLIGHT_MANUAL=1", f"TMPDIR={model_home}"]
+                if major == 2:
+                    assignments.append(f"SOTA_OPENCODE_WRAPPER={wrapper}")
+                cmd = worker.interpretation_agent_command(
+                    ["opencode", "run", "--format", "json"], assignments, standalone_opencode=True)
+                result = subprocess.run(["bash", str(launcher), *cmd], env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "run --standalone --format json" if major == 2 else "run --format json")
+
     def test_interpretation_balance_payload_cancels_after_deadline(self):
         w = self.make_worker()
         with patch.object(worker, "load_route_secret", return_value="secret"):
@@ -402,9 +545,14 @@ class ManualPreflight(unittest.TestCase):
         def fake_sleep(value):
             sleeps.append(value)
             clock["t"] += value
+        w.topic = {"id": 1}
+        w.state = "waiting"
         with patch.object(worker.time, "time", side_effect=fake_time), \
-                patch.object(worker.time, "sleep", side_effect=fake_sleep):
+                patch.object(worker.time, "sleep", side_effect=fake_sleep), \
+                patch.object(w, "poll_manual_preflight") as poll:
             w.sleep_until(20)
+        poll.assert_called_with(worker_state="waiting", wait_until=20)
+        self.assertEqual(clock["t"], 20)
         self.assertTrue(sleeps)
         self.assertTrue(all(value <= worker.PREFLIGHT_POLL_SEC for value in sleeps), sleeps)
 

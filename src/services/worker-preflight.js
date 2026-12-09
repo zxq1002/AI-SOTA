@@ -584,11 +584,11 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
         const discussing = db.get("SELECT 1 AS n FROM topics WHERE status = 'discussing' LIMIT 1");
         if (discussing) { writeState(db, state); return { job: null }; }
       }
+      if (!state.pending) { writeState(db, state); return { job: null }; }
       if (workerState === 'idle' && !skipTopicPriority) {
         const queued = db.get("SELECT 1 AS n FROM topics WHERE status = 'queued' LIMIT 1");
         if (queued) { writeState(db, state); return { job: null, queuedTopicHint: true }; }
       }
-      if (!state.pending) { writeState(db, state); return { job: null }; }
       const pending = state.pending;
       const resolved = targetForRequest({ discussionModels, worker: workerFromMeta(db) }, pending);
       if (!resolved) {
