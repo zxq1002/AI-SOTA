@@ -108,18 +108,17 @@ function imageStateFor(opts = {}) {
 // 但仍按出现次数计费。预算耗尽后不再对后续完整 URI 做规范化/解码。
 function budgetVerdict(uri, state) {
   const raw = String(uri ?? '');
-  const src = normalizeImageSrc(raw);
-  const looksData = /^data:/i.test(src);
-  if (!state || !state.allowDataImages) return looksData ? { ok: false, data: true } : { ok: true, data: false, src };
+  const normalized = normalizeImageSrc(raw);
+  const looksData = /^data:/i.test(normalized);
+  if (!state || !state.allowDataImages) return looksData ? { ok: false, data: true } : { ok: true, data: false, src: normalized };
   let cached = state.uriCache.get(raw);
   if (!cached) {
     // 预算已耗尽时仍按归一化后的协议判定，避免控制字符绕过。
     if (state.usedBytes >= state.maxDocBytes) {
       if (looksData) return { ok: false, data: true };
-      return { ok: true, data: false, src };
+      return { ok: true, data: false, src: normalized };
     }
-    const src = normalizeImageSrc(raw);
-    cached = { src, parsed: parseDataImageUri(src) };
+    cached = { src: normalized, parsed: parseDataImageUri(normalized) };
     state.uriCache.set(raw, cached);
   }
   const { src, parsed } = cached;
