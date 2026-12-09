@@ -1128,8 +1128,10 @@ test('admin.js 手工额度交互在维护/超时/替代场景下遵守只读与
     Claude: { level: 0, label: '缓存可用', lines: ['服务端额度'], bindingKey: 'aaaaaaaaaaaaaaaa' },
     Codex: { level: 2, label: '其他执行器缓存', lines: ['不应显示的额度'] },
   };
-  const offline = await runScenario({ online: false, snapshot: { providers: cached } });
+  const offline = await runScenario({ online: false, snapshot: { at: '2026-12-09T01:00:00Z', providers: cached } });
   assert.equal(offline.calls.length, 0);
+  const checkedTime = offline.result.children[0].children[0].children.find((item) => item.className === 'worker-check-time');
+  assert.match(checkedTime.textContent, /09:00/);
   assert.match(JSON.stringify(offline.result.children, (key, value) => key === 'parentNode' ? undefined : value), /服务端额度/);
   assert.doesNotMatch(JSON.stringify(offline.result.children, (key, value) => key === 'parentNode' ? undefined : value), /不应显示的额度/);
   const failed = await runScenario({

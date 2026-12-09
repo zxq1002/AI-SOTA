@@ -78,7 +78,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.15.3"
+VERSION = "1.15.4"
 
 API = os.environ.get("SOTA_API", "http://127.0.0.1:3080").rstrip("/")
 TOKEN = os.environ.get("DISCUSS_WORKER_TOKEN", "")
@@ -8338,7 +8338,7 @@ class Worker:
         r = run_agent(interpretation_agent_command(
             ["find", "-P", str(artifacts), "-mindepth", "1", "-delete"]),
             timeout=timeout, env=quota_child_env(),
-            cancelled=lambda: time.monotonic() >= deadline)
+            cancelled=lambda: time.monotonic() >= deadline or (wait_until is not None and self.cancel.is_set()))
         if r.returncode:
             return False
         _remove_tree_at(root.base_fd, root.name)
@@ -8702,6 +8702,9 @@ class Worker:
                 args.append("QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1")
         ds_route = self.get_active_deepseek_route(stage=stage)
         oc_route = self.get_active_opencode_route(stage=stage)
+        if manual and oc_route and "opencode" in scope:
+            # 锁定脚本在 Claude 兼容路由和原生 OpenCode 席位共用余额入口，无法证明账户归属。
+            raise RuntimeError("锁定脚本无法区分 Claude 兼容路由与 OpenCode 席位的额度账户")
         if extra_claude_models:
             args.append(f"QUOTA_EXTRA_CLAUDE_MODELS={','.join(sorted(extra_claude_models))}")
         args += ["bash", str(script)]

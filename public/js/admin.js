@@ -360,7 +360,9 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
 
   function providerEntry(preflight, runner) {
     var name = RUNNER_NAMES[runner];
-    return preflight && preflight.providers ? (preflight.providers[name] || null) : null;
+    var entry = preflight && preflight.providers && preflight.providers[name];
+    if (!entry || entry.checkedAt || entry.checkedAtText) return entry || null;
+    return Object.assign({}, entry, { checkedAt: preflight.at, checkedAtText: preflight.atText });
   }
 
   function renderPreflight(preflight) {
