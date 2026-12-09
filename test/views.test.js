@@ -1172,7 +1172,7 @@ test('admin.js 手工额度交互在维护/超时/替代场景下遵守只读与
     statusBodies: [{
       request: {
         id: 'req-2', status: 'completed', supersededInLatest: true,
-        result: { providers: { Claude: { level: 0, label: '✅ 可用', lines: ['x'], checkedAt: '2026-12-09T02:00:00Z', bindingKey: 'aaaaaaaaaaaaaaaa', scopeKind: 'runner' } } },
+        result: { providers: { Claude: { level: 0, label: '✅ 可用', lines: ['x'], checkedAt: '2026-12-09T02:00:00Z', checkedAtText: '2026/12/09 10:00:00', bindingKey: 'aaaaaaaaaaaaaaaa', scopeKind: 'runner' } } },
       },
       preflight: { providers: { Claude: { level: 2, label: '⛔ 不可用', lines: ['y'], checkedAt: '2026-12-09T03:00:00Z', bindingKey: 'bbbbbbbbbbbbbbbb', scopeKind: 'discussion' } } },
     }],
@@ -1181,6 +1181,8 @@ test('admin.js 手工额度交互在维护/超时/替代场景下遵守只读与
   superseded.timers[superseded.timers.length - 1]();
   for (let i = 0; i < 12; i += 1) await Promise.resolve();
   assert.equal(superseded.option.textContent.endsWith('通用快照'), false, '过期结果不得把标签改成通用快照');
+  const resultTime = superseded.result.children[0].children[0].children.find((item) => item.className === 'worker-check-time');
+  assert.equal(resultTime.textContent, '2026/12/09 10:00:00', '完成态直接展示 API 已格式化的上海时间');
 });
 
 test('admin.js 受理 POST 挂起时总截止自动中止并保留缓存', async () => {
@@ -1296,7 +1298,13 @@ test('admin.js 受理 POST 挂起时总截止自动中止并保留缓存', async
         if (outcome === 'pending') return new Promise(() => {});
         return response({ request: { id: 'fresh' } });
       }
-      return response({ request: { status: 'completed' }, preflight: { conclusion: '新快照', providers: {} } });
+      return response({
+        request: { status: 'completed' },
+        preflight: {
+          conclusion: '新快照', at: '2026-12-09T01:00:00Z', atText: '2026/12/09 09:00:00',
+          providers: { Claude: { checkedAt: '2026-12-09T00:59:00Z', checkedAtText: '2026/12/09 08:59:00' } },
+        },
+      });
     },
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     clearTimeout: (id) => { const timer = timers[id - 1]; if (timer) timer.cleared = true; },
@@ -1311,6 +1319,10 @@ test('admin.js 受理 POST 挂起时总截止自动中止并保留缓存', async
   ]);
   assert.equal(submit.disabled, false);
   assert.ok(block.children.some((n) => n.textContent === '新快照'));
+  const findTimes = (element) => element.children.flatMap((item) => (
+    item.className === 'worker-check-time' ? [item.textContent] : findTimes(item)
+  ));
+  assert.deepEqual(findTimes(block), ['2026/12/09 09:00:00', '2026/12/09 08:59:00']);
 
   outcome = 'network-error';
   submitPanel();

@@ -376,7 +376,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
       }));
       clear(block);
       var dt = node('dt', '', '最近一次额度检查 ');
-      dt.appendChild(node('span', 'worker-check-time', timeText(preflight.atText || preflight.at)));
+      dt.appendChild(node('span', 'worker-check-time', preflight.atText || timeText(preflight.at)));
       block.appendChild(dt);
       block.appendChild(node('dd', 'worker-check-result', preflight.conclusion || ('退出码 ' + (preflight.code === undefined ? '—' : preflight.code))));
       var list = node('dd', 'pf-list');
@@ -394,7 +394,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
         } else {
           summary.appendChild(node('span', 'badge ' + (['ok', 'warn', 'danger'][entry.level] || ''), name + ' ' + (entry.label || '')));
           summary.appendChild(document.createTextNode(' '));
-          summary.appendChild(node('span', 'worker-check-time', timeText(entry.checkedAtText || entry.checkedAt || preflight.at)));
+          summary.appendChild(node('span', 'worker-check-time', entry.checkedAtText || timeText(entry.checkedAt) || preflight.atText || timeText(preflight.at)));
           if (entry.scopeKind === 'discussion') summary.appendChild(node('span', 'hint', ' 共享快照'));
           else if (entry.bindingKey) summary.appendChild(node('span', 'hint', ' 绑定 ' + (entry.bindingSummary || '已核验')));
           details.appendChild(summary);
@@ -419,7 +419,7 @@ for (const input of document.querySelectorAll('#discussion-models input[list]'))
     var head = node('p');
     head.appendChild(node('span', 'badge ' + (['ok', 'warn', 'danger'][entry.level] || ''), entry.label || LEVEL_NAME[entry.level] || '已检查'));
     head.appendChild(document.createTextNode(' '));
-    head.appendChild(node('span', 'worker-check-time', timeText(entry.checkedAtText || entry.checkedAt)));
+    head.appendChild(node('span', 'worker-check-time', entry.checkedAtText || timeText(entry.checkedAt)));
     card.appendChild(head);
     var key = option ? option.getAttribute('data-binding-key') : '';
     var exact = key && entry.bindingKey === key;
