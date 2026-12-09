@@ -84,13 +84,13 @@ AI-SOTA 的报告以 Markdown 存储在 SQLite（`versions.content`）并在服�
 
 | 状态 | 仓库相对路径 | 关键函数 / 路由 / 配置项 | 对应测试文件 |
 |---|---|---|---|
-| **拟新增** | `src/lib/inline-images.js` | `ALLOWED_IMAGE_MIMES`、`INLINE_IMAGE_DEFAULTS`、`parseDataImageUri`、`inspectMarkdownInlineImages`、`validateInlineImagePolicy`、`maskSafeImageBase64` | `test/inline-images.test.js`（拟新增） |
+| **拟新增** | `src/lib/inline-images.js` | `ALLOWED_IMAGE_MIMES`、`INLINE_IMAGE_DEFAULTS`、`parseDataImageUri`、`inspectMarkdownInlineImages`、`validateInlineImagePolicy`、合法图片载荷区间 | `test/inline-images.test.js`（拟新增） |
 | 已有 | `src/db.js` | `MIGRATIONS` 新增 v29（`versions.allow_data_images` 默认 `0`） | `test/app.test.js`、`test/inline-images.test.js` |
 | 已有 | `src/lib/markdown.js` | `RENDER_REV`（10→11）、`createMd`（读写共用 Markdown 语法）、`renderMarkdown`、`md.renderer.rules.image` / `biInner`（构造 HTML 前有界剥离）、`SANITIZE`（`img[src]` 协同复核与兜底） | `test/markdown.test.js` |
-| 已有 | `src/tasks.js`、`src/server.js` | `rerender --disable-inline-images` 维护模式；服务监听前完成有界缓存重建与日期回填 | `test/app.test.js`、维护命令核验 |
-| 已有 | `src/lib/scanner.js` | `scan`（扫描时屏蔽合法图片 base64 载荷区间，保持偏移与行列号精确） | `test/scanner.test.js` |
+| 已有 | `src/tasks.js`、`src/server.js` | `rerender --disable-inline-images`、`history-check` 有界读取；启动时缓存重建与日期回填 | `test/app.test.js`、维护命令核验 |
+| 已有 | `src/lib/scanner.js` | `scan`、`applyDecisions`（扫描和替换均受保护区间约束） | `test/scanner.test.js` |
 | 已有 | `src/lib/meta.js` | `countWords`、`plainText`（排除 `data:` URI 污染字数与摘要） | `test/meta.test.js` |
-| 已有 | `src/services/store.js` | `inlineImagePolicy`、`saveInlineImagePolicy`、`draftAllowsDataImages`、`createDraft`、`updateDraftContent`、`commitDraft`、`insertVersion`、`draftFromStaged`、`promoteVersion`、`setVersionVisible`、`setStatus`、`restoreVersion`、`applyRescan`、`renderForReader`、`rerenderStale`、`fillMissingDocDates`（均按版本主键逐条读取）、`snippet` | `test/app.test.js`、`test/inline-images.test.js` |
+| 已有 | `src/services/store.js` | `inlineImagePolicy`、`saveInlineImagePolicy`、`draftAllowsDataImages`、`createDraft`、`updateDraftContent`、`commitDraft`、`insertVersion`、`draftFromStaged`、`promoteVersion`、`setVersionVisible`、`setStatus`、`restoreVersion`、`applyRescan`、`renderForReader`、`rerenderStale`、`fillMissingDocDates`、`untaggedRows`、`rescanAll`（有界正文读取）、`snippet` | `test/app.test.js`、`test/inline-images.test.js` |
 | 已有 | `src/services/report-publish.js` | `publishInterpretationReport`（MCP 与翻译解读共用的建稿前禁图校验） | `test/report-mcp.test.js` |
 | 已有 | `src/services/topics.js` | `complete`（执行器回传终稿入库前禁图校验，抛 400 `INLINE_IMAGE_NOT_ALLOWED`） | `test/topics.test.js` |
 | 已有 | `src/routes/topics.js` | `detailPage`、`/admin/topics/:id`（渲染 `result_md` 时显式 `allowDataImages: false`）、`/internal/worker/topics/:id/complete`（禁图走 400、保留原有 422 格式返工） | `test/topics.test.js`、`test/worker.test.js` |
@@ -159,7 +159,7 @@ flowchart TB
 | 后台上传/粘贴 `POST /admin/upload` | 路由 multipart 解析 + `store.createDraft({ origin: 'web' })` | 先校验会话 `_csrf`（`403`），检查字段 `part.valueTruncated` 与规范化（`\r\n`→`\n`）后 UTF-8 字节数不超过 `maxUploadMB`（基于 `fieldSize = 2 × maxUploadMB`，绝不接收截断前缀）；合法后再校验 MIME/魔数/单张/原文总上限/展开累计上限，仅通过校验的新建上传显式写入 `meta.allowDataImages: true` | 单文件或粘贴失败重定向 `/admin/upload` 并闪现红条错误，不建草稿；多文件时合法文件正常建稿，非法文件汇总至警告提示 |
 | 后台编辑待审稿 `POST /admin/drafts/:id/content` | 路由 multipart/表单解析 + `store.updateDraftContent` | 表单改用 `multipart/form-data`（兼容原有 URL 编码小体量请求），复用 `sameOrigin` 并校验会话 `_csrf`、`part.valueTruncated`（`fieldSize = 2 × maxUploadMB` 覆盖任意换行密度的 CRLF 原样保存）与规范化 `maxUploadMB` 字节上限；按默认禁用的 `draftAllowsDataImages(d)` 校验（仅 `origin === 'web' && meta.allowDataImages === true` 按最新配置含展开体积放行，升级前无标记草稿按无资格拒绝含图） | `400/413/403` `UserError`，重定向回审核页并闪现错误，不覆盖原草稿 |
 | 后台提交待审稿 `POST /admin/drafts/:id/commit` | `store.commitDraft`（事务内、落库前） | 按默认禁用的 `draftAllowsDataImages(row, savedMeta)` 与**当前最新配置**复核脱敏后正文（含展开体积），无资格草稿含图直接 `400` 拒绝、绝不生成 `allow_data_images = 1` 版本；仅当资格为真时写入 `allow_data_images = 1`（若内容与旧版一致但旧版 `allow_data_images === 0` 且本次 `allow === true` 且含图，不跳过建版）；若带 `publish: true` 使未上架/下架报告首次或重新上架，一并复核该报告下所有 `public_visible = 1` 且 `allow_data_images = 1` 的历史版本 | `400/409` `UserError`，事务回滚、草稿保留不删，管理员可编辑后重交或处理历史版本 |
-| 后台暂存修改 `POST /admin/versions/:id/edit` | `store.draftFromStaged` → `createDraft({ origin: 'web' })` | 仍先核对暂存状态与复用稿的版本状态。查询复用稿时带出 `origin`，再核对其持久资格与源版本一致；不一致则新建。仅由服务端内部 `draftFromStaged` 路径复制源版本已有原文并显式继承 `Boolean(v.allow_data_images)`，可以延后含图校验至保存和提交，含资格为 `0` 且无旧稿可复用的版本 | 首次也可打开修复草稿。资格为 `0` 时预览剥离内联图、保存含图正文与提交均拒绝；移除图片后可保存并提交资格为 `0` 的新版本。有资格的编辑和提交仍须通过当前策略 |
+| 后台暂存修改 `POST /admin/versions/:id/edit` | `store.draftFromStaged` → `createDraft({ origin: 'web' })` | 仍先核对暂存状态与复用稿的版本状态。查询复用稿时带出 `origin`，再核对其持久资格与源版本一致；不一致则新建。仅由服务端内部 `draftFromStaged` 路径复制源版本已有原文并显式继承 `Boolean(v.allow_data_images)`，通过服务端私有入口延后含图校验至保存和提交，含资格为 `0` 且无旧稿可复用的版本 | 首次也可打开修复草稿。资格为 `0` 时预览剥离内联图、保存含图正文与提交均拒绝；移除图片后可保存并提交资格为 `0` 的新版本。有资格的编辑和提交仍须通过当前策略 |
 | 暂存版本上线 `POST /admin/versions/:id/promote` | `store.promoteVersion`（事务内、切换当前版本前） | 保留 `v.allow_data_images`：仅当其为 `1` 时按最新配置复核（含展开体积）并以 `allowDataImages: true` 重渲染；当 `publish: true` 使报告从非 `'published'` 转为 `'published'` 时，一并复核所有 `public_visible = 1` 且 `allow_data_images = 1` 的历史版本 | 复核失败抛 `409` `UserError`（提示点「修改」调整图片或先隐藏超限历史版本），事务回滚 |
 | 历史版本设为读者公开 `POST /admin/versions/:id/visibility` | `store.setVersionVisible`（事务内、更新 `public_visible` 前） | 当从 `0` 切换为 `1` 且 `v.allow_data_images === 1` 时，按**当前最新配置**复核 `v.content`（MIME/魔数/单张/原文/展开体积） | 复核失败抛 `409` `UserError`（提示该版本超限无法公开），事务回滚、保留 `public_visible = 0`（`/r/:slug/v/:seq` 仍返回 404） |
 | 历史版本恢复 `POST /admin/versions/:id/restore` | `store.restoreVersion`（事务内、插入新版本前） | 继承被恢复版本的 `v.allow_data_images`；当其为 `1` 时，按**当前最新配置**复核 `v.content` | 复核失败抛 `409` `UserError`，事务回滚、保留原当前版本（封堵恢复被替换暂存版本绕过降限） |
@@ -181,6 +181,7 @@ flowchart TB
    - **草稿资格默认禁用（Fail-Closed）**：`draftAllowsDataImages(row, savedMeta)` 仅当 `row.origin === 'web' && savedMeta?.allowDataImages === true` 时返回 `true`，其余（含缺少 `meta.allowDataImages` 的升级前存量草稿，以及 `api`/`mcp`/`topic` 来源草稿）一律返回 `false`。
    - `store.renderForReader(content, report, { allowDataImages = false } = {})` 默认 `false`（Fail-Closed）。
    - **启动时两条正文遍历均有界**：`src/server.js` 监听前依次执行 `rerenderStale()` 和 `fillMissingDocDates()`。两者均按稳定主键升序逐条读取需要处理的正文，一次只持有单篇原文及处理结果。重渲染每条成功后提交 HTML 与 `render_rev`，重跑只查询仍陈旧的版本。日期回填只更新空日期，每次读到记录均推进本次游标，无法推断日期的行保持 NULL，不能阻塞后续版本，也无需持久化额外游标。
+   - **后台与维护批量入口沿用同一正文读取约束**：后台首页的 `untaggedRows`（同时覆盖一键补标签）、`rescanAll` 与 `history-check` 逐篇读取、处理和释放原文及缓存 HTML。跨篇只保留轻量标识、计数、标签建议或有长度上限的复查展示项；保留既有顺序与完整计数。涉及一次公开多个历史版本时，同样逐篇核验原文，首个失败即退出。
    - **全路径资格授予与继承口径**：
      - `createDraft`：仅新建 `origin === 'web'` 手工上传/粘贴在校验通过后显式写入 `meta.allowDataImages: true`（`draftFromStaged` 传入 `overrides.allowDataImages: Boolean(v.allow_data_images)`）；非 `'web'` 来源强制持久化 `meta.allowDataImages: false`。
      - `commitDraft`：按当前策略校验待提交正文后，将有效资格传给 `insertVersion`；`insertVersion` 将资格与该版本一起落库，并将同一资格传给 `renderForReader`。其他复用它的版本创建路径遵循下列继承规则。
@@ -190,7 +191,7 @@ flowchart TB
 2. **渲染层双保险与构造 HTML 前有界剥离（`src/lib/markdown.js`）**：
    - `renderMarkdown(source, opts = {})` 新增参数 `allowDataImages`（布尔，缺省 `false`，仅显式传入 `true` 且 `!opts.removeImages` 时才允许合规 `data:` 图片）与 `imageLimits`（`{ maxImageBytes, maxDocBytes }`，缺省默认 1 MB / 5 MB）。
    - **构造 HTML 前拦截与有界剥离**：`md.parse` 后在 `md.renderer.rules.image` 及双语围栏 `biInner` 间共享同一可变预算状态 `{ allowDataImages, docTooLarge, maxImageBytes, maxDocBytes, usedBytes, strippedImages, uriCache }`。渲染每个 `image` token 前先对 `data:` URI 做校验（同一 URI 命中 `uriCache` 时 O(1) 复用校验结果）：若禁图、原文 `docTooLarge`、非法 MIME/魔数、单张超限、或 `usedBytes + uriBytes > maxDocBytes`，**直接返回 `''` 并递增 `strippedImages`**，绝不拼接超限 URI 字符串，将内存与输出 HTML 体积严格约束在 O(`maxDocBytes`)；合法且在预算内则先累加 `usedBytes` 再调用 `defaultImage`。
-   - **`sanitize-html` 纵深防御协同**：`allowedSchemes` 严格保持 `['http', 'https', 'mailto']`（确保 `a[href]` 永不接受 `data:`）；仅当 `allowDataImages` 为真时启用 `allowedSchemesByTag: { img: ['http', 'https', 'data'] }`。对直接嵌入正文的原始 HTML `<img>`（含 `&#100;ata:` 实体混淆）共用同一预算对象执行相同的 MIME/魔数/单张/累计展开预算校验与剥离，同时通过内部一次性标记（或预算去重）避免对已经 `md.renderer.rules.image` 计费的 Markdown 图片重复计费；对任何异常情况一律剥离并累加 `strippedImages`，绝不抛出未捕获异常导致启动重渲染崩溃。
+   - **`sanitize-html` 纵深防御协同**：`allowedSchemes` 严格保持 `['http', 'https', 'mailto']`（确保 `a[href]` 永不接受 `data:`）；仅当 `allowDataImages` 为真时启用 `allowedSchemesByTag: { img: ['http', 'https', 'data'] }`。对直接嵌入正文的原始 HTML `<img>`（含 `&#100;ata:` 实体混淆）共用同一预算对象执行相同的 MIME/魔数/单张/累计展开预算校验与剥离，每个图片出现各计一次。校验缓存仅复用格式与字节数，不抵扣同 URI 的另一次出现；Markdown 图片从预渲染到消毒只跳过同一个已计费元素的重复计费；对任何异常情况一律剥离并累加 `strippedImages`，绝不抛出未捕获异常导致启动重渲染崩溃。
    - **各渲染调用点显式配置**：
      - `store.renderForReader`：用版本资格与 `inlineImagePolicy().enabled` 共同决定 `allowDataImages`，上限沿用同一份策略。
      - `GET /admin/drafts/:id/preview`：用草稿资格与当前 `enabled` 共同决定 `allowDataImages`；禁图时仍可预览其余正文。
@@ -205,7 +206,7 @@ flowchart TB
   - `src/views/admin.js` 的 `draftReviewPage` 编辑原文表单（`/admin/drafts/:id/content`）加上 `enctype="multipart/form-data"`，以 UTF-8 原始字节 1:1 传输，消除中文百分号编码 3 倍膨胀。
   - `POST /admin/upload` 与 `POST /admin/drafts/:id/content` 统一在 multipart 读取后先校验会话 `_csrf`（表单字段或 `x-csrf-token` 头，复用 `admin` 插件 `sameOrigin` 钩子），再显式拒绝 `part.valueTruncated` 与 `part.file.truncated`，并在去除首部 BOM 与 `\r\n`→`\n` 规范化后复核 `Buffer.byteLength(text, 'utf8') <= config.maxUploadMB * 1024 * 1024`，任一超限或截断一律抛出 `413 UserError`（绝不建稿、绝不覆盖原草稿）。`/admin/drafts/:id/content` 同时保留对既有 URL 编码表单的兼容分支。
 - **保留业务错误码（`src/app.js`）**：`app.setErrorHandler` 对 `/api/` 与 `/internal/` 在 `err instanceof UserError && status < 500 && err.code` 时在 JSON 响应中保留 `code: err.code` 字段（仅透出显式设置的业务错误码，不改变 `status >= 500` 的通用脱敏错误响应）。
-- **`src/lib/scanner.js`**：在 `scan()` 开始处调用 `maskSafeImageBase64(src)` 生成等长空格替换后的扫描副本（仅屏蔽符合白名单 MIME 的 `;base64,` 载荷区，不屏蔽 `alt`/标题/正文及非白名单 `data:` URI），regex 在副本上运行、命中文本与上下文仍从原文切片，保持偏移 `start/end` 与行号列号 100% 精确，彻底避免 base64 误报、损坏图片及性能退化。
+- **`src/lib/scanner.js`**：先按共用语法定位并校验真实图片的 base64 载荷，得到原文中的保护区间。逐段扫描区间之外的连续文本，图片前后各自正常匹配；保留标题、替代文本和代码示例的既有扫描语义。命中偏移、指纹和行列号以完整原文计算；展示上下文不带载荷。写回时共用同一保护规则，任何替换区间与载荷有交集均不得应用，覆盖草稿提交与 `applyRescan` 的版本写回。
 - **`src/lib/meta.js` 与 `store.snippet`**：`countWords` 与 `plainText` 剔除 `data:` URI；`store.snippet` 在检索前剔除 `data:image/...;base64,...` 载荷，防止字数虚高与搜索片段乱码。
 - **前端展示样式（`public/css/site.css`）**：在 `.prose` 排版规则补充 `.prose img { max-width: 100%; height: auto; border-radius: var(--radius); }`，避免设置 `width` 属性或大图在窄屏下变形溢出。
 
@@ -228,15 +229,16 @@ flowchart TB
 
 #### CI 自动测试项（`npm test` 与 `npm run check:pre-merge`）
 
-1. **新增 `test/inline-images.test.js`**：单元测试 `parseDataImageUri`（4 种合法魔数、大小写、padding、非法 base64、伪造魔数、`svg+xml`、非 base64）、`inspectMarkdownInlineImages`（标准 Markdown、引用式、**引用式重复引用原文合规但展开超限**、原始 HTML、实体编码、`en`/`zh` 双语围栏内图片、脚注续段的内联图片及超限拒绝、相同缩进的普通代码块和行内代码免误报、单张与文档总上限精确边界）、`validateInlineImagePolicy` 与 `maskSafeImageBase64`。
-2. **更新 `test/markdown.test.js`**：合法 4 种 MIME `data:` 图片（仅在 `allowDataImages: true` 时）保留且带 `loading="lazy"`；默认 `allowDataImages` 缺省或 `false` 时剥离；`svg+xml` / 伪造魔数 / 超单张 / 超文档总上限 / **引用式重复引用在构造 HTML 前按预算有界剥离（保留预算内前 N 张、剥离溢出项且 `strippedImages` 准确）** 均通过；`a[href="data:..."]` 仍被剥离；双语对照块内图片同样受预算约束。
-3. **更新 `test/scanner.test.js` 与 `test/meta.test.js`**：验证含内联图片的 Markdown 脱敏扫描不误报/不损坏图片，且图片外的真实敏感信息仍正常命中且行列号精确；`countWords` 与 `extractMeta` 不受 base64 膨胀影响。
+1. **新增 `test/inline-images.test.js`**：单元测试 `parseDataImageUri`（4 种合法魔数、大小写、padding、非法 base64、伪造魔数、`svg+xml`、非 base64）、`inspectMarkdownInlineImages`（标准 Markdown、引用式、**引用式重复引用原文合规但展开超限**、原始 HTML、实体编码、`en`/`zh` 双语围栏内图片、脚注续段的内联图片及超限拒绝、相同缩进的普通代码块和行内代码免误报、单张与文档总上限精确边界）、`validateInlineImagePolicy` 与合法载荷区间定位。
+2. **更新 `test/markdown.test.js`**：合法 4 种 MIME `data:` 图片（仅在 `allowDataImages: true` 时）保留且带 `loading="lazy"`；默认 `allowDataImages` 缺省或 `false` 时剥离；`svg+xml` / 伪造魔数 / 超单张 / 超文档总上限 / **引用式重复引用在构造 HTML 前按预算有界剥离（保留预算内前 N 张、剥离溢出项且 `strippedImages` 准确）** 均通过；`a[href="data:..."]` 仍被剥离；双语对照块同样受预算约束；同一 URI 在 Markdown 和原始 HTML 各出现一次，按两次计费。
+3. **更新 `test/scanner.test.js` 与 `test/meta.test.js`**：验证可跨空白匹配的自定义规则无法跨图片载荷生成可替换命中，图片两侧的独立命中及原文行列号正确；实际提交草稿或执行全量复查的单篇脱敏写回后，图片字节逐字节不变；`countWords` 与 `extractMeta` 不受 base64 膨胀影响。
 4. **更新 `test/app.test.js`**：端到端覆盖：
    - `/admin/settings/inline-images` 配置读写与即时生效；
    - `/admin/upload` 文件与粘贴上传（含 >1 MB 粘贴）、**高换行密度实际 CRLF 边界测试（`maxUploadMB = 5` 时规范化 4.95 MiB 含 ~0.65 MiB LF、CRLF 实际传输 ~5.60 MiB 的报告经文件上传、CRLF 粘贴与审核页原样保存均成功；规范化超 5 MiB 与触发 `valueTruncated` 被 `413` 拒绝且断言零新建草稿、原草稿零覆盖）**；
    - **接近 `maxUploadMB`（如 `5`）且含大量多字节中文与合法小图的报告经 `multipart/form-data` 完成 `/admin/drafts/:id/content` 编辑保存（含合法/非法 CSRF 与跨源校验）并提交上线**；
    - **升级前暂存修复**：资格为 0 的含图暂存没有可复用草稿时，首次调用 `/admin/versions/:id/edit` 可拉稿并打开审核页；预览无内联图，原样保存和提交拒绝且原草稿保留，移除图片后保存并提交成功且新版本资格仍为 0。含无标记旧草稿的复用分支同样不得提权；旧版 CLI/议题版本重建缓存后仍禁图，`restoreVersion`/`applyRescan` 继承资格。
    - **有界启动与禁图续跑**：构造连续无日期版本（首条不能推断日期、后续可推断），以真实启动调用顺序核对逐条读取、可推断版本回填、已填日期和正文不变。紧急禁图任务中断后再次执行同一命令，断言已完成版本不重复渲染；恢复服务后，用禁图前取得资格的草稿提交、后台再次上传含图正文及编辑提交均失败，修改图片上限不会顺带复开。HTML 对当前与历史版本均无内联图，原文附件与内容协商也不返回含图字节，纯文本报告仍可读。
+   - **日常批量读取**：走后台首页、一键补标签、全量复查入口，断言大正文按单篇获取且不会进入累积结果，标签建议和实际命中计数保持正确；核对 `history-check` 同样逐篇处理。
    - **降限后历史版本公开/恢复与含可见历史版本上架拦截**：验证已上架报告暂存 `r2`（2 MB 图）后被新暂存 `r3` 替换为 `public_visible = 0` 历史版本，调低上限至 1 MB 后调用 `/admin/versions/:id/visibility` 设为公开被 `409` 拒绝、`r2.public_visible` 保持 `0` 且 `/r/:slug/v/2` 对读者仍返回 `404`；调用 `/admin/versions/:id/restore` 恢复 `r2` 同样被 `409` 拒绝；未上架/已下架报告当前版本合规但存在 `public_visible = 1` 的超限历史版本时，`POST /admin/reports/:id/status`（首次与重新上架，及 `promoteVersion`/`commitDraft` 带 `publish: true`）均被 `409` 拒绝并保留原状态与 `published_at`，隐藏该历史版本后方可上架；同时覆盖调低上限后暂存死锁解锁路径；
    - `/api/v1/publish` 拒绝含图并返回 HTTP `400` + `code: 'INLINE_IMAGE_NOT_ALLOWED'`、CSP 响应头回归。
 5. **更新 `test/report-mcp.test.js`、`test/topics.test.js`、`test/worker.test.js`、`test/briefings.test.js`**：
@@ -264,7 +266,7 @@ flowchart TB
 | 被替换暂存版本在降限后通过历史版本公开、恢复或报告上架暴露给读者 | 已超限图片绕过策略首次公开 | `setVersionVisible`、`restoreVersion`、`setStatus`（含 `promoteVersion`/`commitDraft` 上架）统一按最新配置复核目标版本及随报告可访问的 `public_visible = 1` 历史版本，失败 `409` 回滚 |
 | 全量重渲染一次性载入多 MiB 正文导致 768 MiB 容器 OOM | 升级启动、规则更新或紧急禁图任务被杀 | `rerenderStale()` 与 `fillMissingDocDates()` 均按版本主键逐条处理正文；重渲染单条持久化 `render_rev`，中断后跳过已完成版本 |
 | 高换行密度报告经 `<textarea>` CRLF 展开或多字节中文编码被误截断 | 合法接近 `maxUploadMB` 文档无法粘贴或保存 | 编辑表单改用 `multipart/form-data`（消除 3 倍 URL 编码膨胀）；`fieldSize` 设为 `2 × maxUploadMB` 并对齐 Caddy `request_body.max_size 35MB`，规范化后严守 `maxUploadMB` 并显式拒绝 `part.valueTruncated` |
-| 敏感扫描在数 MB base64 中误命中并替换字符 | 图片 base64 被破坏导致破图，或扫描卡顿 | `scanner.js` 屏蔽合法图片 base64 载荷区（等长空格副本），既防损坏又避免 O(rules × 5 MB) 回溯 |
+| 敏感扫描在数 MB base64 中误命中并替换字符 | 图片 base64 被破坏导致破图，或扫描卡顿 | 仅扫描图片保护区间之外的原文片段，禁止任何跨区间的替换 |
 | 管理员调低配置后，已有含图暂存版本既无法上线又无法修改 | 暂存版本卡死，只能丢弃重传 | 已有暂存版本可由内部 `draftFromStaged` 拉出修复草稿，保留原资格；`updateDraftContent`/`commitDraft` 仍按当前策略校验 |
 | 含内联图片的报告被提交「再次审议」 | 执行器回传若保留内联图片会被 Worker 入口以 `400` 拒绝 | 在文档中明确告知：含图报告暂不适配执行器自动再审议，建议手工维护或剥离图片后再审议 |
 
@@ -314,4 +316,4 @@ flowchart TB
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
-| v1.59.1 | 2026-12-09 | 定稿暂存修复草稿、同源解析、启动正文有界读取与紧急禁图续跑契约。 |
+| v1.59.1 | 2026-12-09 | 定稿暂存修复草稿、同源解析、批量正文有界读取、图片载荷脱敏隔离及紧急禁图续跑契约。 |
