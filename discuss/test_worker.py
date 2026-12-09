@@ -110,7 +110,7 @@ class PreflightLaunchFailures(unittest.TestCase):
             wd = worker.ensure_workdir({"id": 3, "publicId": "pf", "title": "预检", "body": "正文"})
             ok = subprocess.CompletedProcess([], 0, "Claude：✅ 可用\n\n结论：可以开始\n", "")
             calls = []
-            def run_agent(cmd, timeout, cwd=None, cancelled=None):
+            def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None):
                 calls.append(cmd)
                 if len(calls) == 1:
                     raise first_failure

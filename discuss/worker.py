@@ -6377,6 +6377,8 @@ class Worker:
         self.active_balance_file = None
         self.active_opencode_balance_file = None
         self.interpretation = None
+        self.generation = None
+        self.lease_token = None
         self.ready_probe = None
         self.ready_probe_at = 0
         # 部署更新执行器文件后，空闲时自行退出，由 systemd 重启加载新版本（不打断进行中的讨论）

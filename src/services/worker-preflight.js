@@ -311,7 +311,7 @@ function cleanState(state, { now, gate, workerBootId }) {
       const { lease, ...rest } = state.active;
       pushHistory(state, {
         ...rest,
-        status: gateMismatch ? 'failed' : 'expired',
+        status: (gateMismatch || bootMismatch) ? 'failed' : 'expired',
         error: gateMismatch ? '维护门禁已变更' : (bootMismatch ? '执行器已重启' : '租约已过期'),
         finishedAt: iso(now),
       }, now);
