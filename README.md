@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.61.0 |
-| 更新日期 | 2026-12-10 |
+| 版本 | v1.61.1 |
+| 更新日期 | 2026-12-11 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
 
@@ -181,14 +181,14 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目版本当前为 v1.61.0（2026-12-10）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 [CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。`docs/` 下文档头部记录其最近一次内容修改时的**项目版本基线**：未修改文档保留原值，不要求跟随每次站点版本升级；文档内容修改时，将该文档头部的项目版本更新为当前 `package.json` 版本。文档自身的「文档版本/手册版本」可独立维护，由合并前自检校验项目版本头格式与变更文档的项目版本。
+项目版本当前为 v1.61.1（2026-12-11）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 [CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。`docs/` 下文档头部记录其最近一次内容修改时的**项目版本基线**：未修改文档保留原值，不要求跟随每次站点版本升级；文档内容修改时，将该文档头部的项目版本更新为当前 `package.json` 版本。文档自身的「文档版本/手册版本」可独立维护，由合并前自检校验项目版本头格式与变更文档的项目版本。
 
 版本号严格遵循 `x.y.z` 三位版本规范：
 - `x`（Major）：重大架构变动（底层协议重构或破坏性升级）；
 - `y`（Minor）：功能性升级（向下兼容的功能新增）；
 - `z`（Patch）：缺陷修复或文档/界面等微小改动。
 
-讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.16.0`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），核验本仓讨论组锁定与契约样本一致（外部讨论组有新提交时仅提示、不阻断）、三位版本合规及代码文档协同。
+讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.16.1`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），核验本仓讨论组锁定与契约样本一致（外部讨论组有新提交时仅提示、不阻断）、三位版本合规及代码文档协同。
 
 后台模型与终审配置：见 [讨论组模型设置](docs/discussion-model-settings.md)。
 
