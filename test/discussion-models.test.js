@@ -58,6 +58,10 @@ test('模型默认值与只读角色；旧执行器或过期心跳不能提交�
     assert.throws(() => models.save(input(models, { skeptic_model: 'gpt;false' }), 'a'), /模型/);
     assert.throws(() => models.save(input(models, { skeptic_model: 'auto' }), 'a'), /模型/);
     assert.throws(() => models.save(input(models, { skeptic_effort: 'ultra' }), 'a'), /强度/);
+    assert.throws(() => models.save(input(models, { 'final-review_model': 'glm-5.4' }), 'a'), /独立终审仅支持来源为 openai:gpt/);
+    assert.throws(() => models.save(input(models, { 'final-review_model': 'deepseek-chat' }), 'a'), /独立终审仅支持来源为 openai:gpt/);
+    assert.throws(() => models.save(input(models, { skeptic_model: 'glm-5.4' }), 'a'), /未经审核的未知来源/);
+    assert.throws(() => models.save(input(models, { advisor_model: 'glm-5.4' }), 'a'), /未经审核的未知来源/);
     db.setMeta('worker_status', JSON.stringify({ at: '2026-01-01', modelConfig: { protocol: 1 } }));
     assert.throws(() => models.save(input(models), 'a'), /新版执行器/);
   } finally { db.close(); }
@@ -814,6 +818,15 @@ test('v2 模型 ID 支持命名空间斜杠与大小写，并严格限制 host/f
     // 反例：finalReview 经 Codex 执行器换成非 OpenAI 机型，来源推断为 unknown，禁止准入
     assert.throws(() => models.save({ ...form, 'final-review_model': 'glm-5.4', revision: models.info().changeId }, 'admin'), /独立终审仅支持来源为 openai:gpt/);
     assert.throws(() => models.save({ ...form, 'final-review_model': 'deepseek-chat', revision: models.info().changeId }, 'admin'), /独立终审仅支持来源为 openai:gpt/);
+
+    // 反例：非投票主持同样实际调用模型，未知来源不能绕过准入
+    assert.throws(() => models.save({
+      ...form,
+      'secondary-chair_runner': 'codex',
+      'secondary-chair_model': 'glm-5.4',
+      'secondary-chair_effort': 'high',
+      revision: models.info().changeId,
+    }, 'admin'), /未经审核的未知来源/);
 
     // 反例：finalReview 思考强度设为空或 null
     assert.throws(() => models.save({ ...form, 'final-review_effort': '', revision: models.info().changeId }, 'admin'), /独立终审必须配置有效的思考强度/);

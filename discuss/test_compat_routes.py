@@ -1495,8 +1495,10 @@ class DeepSeekBalanceTests(unittest.TestCase):
                "originVendor": "zhipu", "modelFamily": "glm"}
         go = {**glm, "modelId": "opencode-go/glm-5.3", "upstreamProviderId": "opencode-go"}
         levels = {"quota_level": 0, "config_level": 0, "seat_level": 0, "overall": 0}
+        levels_risk = {"quota_level": 1, "config_level": 0, "seat_level": 0, "overall": 1}
         go_balance = {"level": 0, "lines": ["数据来源：OpenCode 官方 API（实时，不消耗额度)", "可用状态：✅ 可用"]}
         claude_ok = {"level": 0, "lines": ["兼容路由（OpenCode）：✅ 可用"]}
+        claude_risky = {"level": 1, "lines": ["5 小时窗口：已用 82% ⚠️"]}
         probed = ["本轮 OpenCode 席位机型：zhipuai-coding-plan/glm-5.4"]
         # 锁定脚本在直接给定席位计划时不生成配置快照，“插件配置”一项恒为不可用、退出码为 2；
         # 真实配置已由主预检核对，补测只看 OpenCode 额度项。
@@ -1515,8 +1517,11 @@ class DeepSeekBalanceTests(unittest.TestCase):
         fake_script.parent.mkdir(parents=True, exist_ok=True)
         fake_script.write_text("#!/bin/bash\nexit 0\n")
 
-        def run(seat, routes, host_binding, shots, stage="r1", scoped=True, providers=("claude", "opencode")):
-            details = {"Claude": claude_ok, **({"OpenCode": go_balance} if "opencode" in providers else {})}
+        def run(seat, routes, host_binding, shots, stage="r1", scoped=True, providers=("claude", "opencode"),
+                main_code=0, main_levels=None, main_details=None):
+            details = main_details or {"Claude": claude_ok, **({"OpenCode": go_balance} if "opencode" in providers else {})}
+            verdict_levels = main_levels or levels
+            conclusion = "可以开始" if main_code == 0 else "有风险，建议确认后再开始"
             seen, main_calls = {}, []
             with tempfile.TemporaryDirectory(dir=self.state_dir) as tmp:
                 wd = Path(tmp)
@@ -1533,8 +1538,8 @@ class DeepSeekBalanceTests(unittest.TestCase):
                 def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None):
                     main_calls.append(cmd)
                     (wd / "sota" / "preflight.json").write_text(json.dumps(
-                        {**levels, "providers": list(providers), "details": details}))
-                    return subprocess.CompletedProcess(cmd, 0, "结论：可以开始\n", "")
+                        {**verdict_levels, "providers": list(providers), "details": details}))
+                    return subprocess.CompletedProcess(cmd, main_code, f"结论：{conclusion}\n", "")
 
                 def snooze(until):
                     seen.update(w.preflight["providers"]["OpenCode"])
@@ -1596,6 +1601,25 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertEqual(r.w.preflight["conclusion"], "有风险，建议确认后再开始")
         infos = [call.args[1] for call in r.report.call_args_list if call.args[0] == "info"]
         self.assertTrue(any("有风险" in msg for msg in infos), infos)
+
+        # 2d. 主预检本身为风险等级时，补测通过也不能丢掉风险提示
+        risk_details = {"Claude": claude_risky, "OpenCode": go_balance}
+        r = run(glm, [route], compat, [passed], main_code=1, main_levels=levels_risk, main_details=risk_details)
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (1, 0))
+        self.assertEqual(r.w.preflight["code"], 1)
+        self.assertEqual(r.w.preflight["conclusion"], "有风险，建议确认后再开始")
+        infos = [call.args[1] for call in r.report.call_args_list if call.args[0] == "info"]
+        self.assertTrue(any("有风险" in msg and "Claude" in msg for msg in infos), infos)
+
+        # 2e/2f. 主预检风险叠加补测额度不足或环境错误时，分别进入额度等待与环境维护
+        for name, first, seen_code, wait_kind in (("quota", quota, 2, None), ("env", expired, 3, "env")):
+            with self.subTest(name=name):
+                r = run(glm, [route], compat, [first, passed], main_code=1,
+                        main_levels=levels_risk, main_details=risk_details)
+                self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+                self.assertEqual(r.seen["code"], seen_code)
+                wait = next(call.kwargs["progress"]["waiting"] for call in r.report.call_args_list if call.args[0] == "wait")
+                self.assertEqual(wait.get("kind"), wait_kind)
 
         # 3. opencode-go Provider 不能证明与兼容路由同账户：同样补测，额度不足时不得放行
         r = run(go, [route], compat, [passed])

@@ -2344,7 +2344,7 @@ def blocked_reason(parsed):
         if p["level"] >= 2:
             detail = "；".join(l for l in p["lines"] if BLOCK_LINE_RE.search(l)) \
                 or "；".join(l for l in p["lines"] if not l.startswith("数据来源"))[:300]
-            quota_hint = any(looks_like_quota_error(line) or re.search(r"⛔|耗尽|限流", line) for line in p["lines"])
+            quota_hint = any(looks_like_quota_error(line) or re.search(r"⛔|耗尽|限流|余额|额度|配额|限额", line) for line in p["lines"])
             what = "额度不可用" if name in QUOTA_ITEMS and quota_hint else "检查未通过"
             parts.append(f"{name} {what}（{detail}）" if detail else f"{name} {what}")
     return "；".join(parts) or "讨论组额度检查不建议开始"
@@ -2354,18 +2354,22 @@ PREFLIGHT_CONCLUSION = {0: "可以开始", 1: "有风险，建议确认后再开
 
 
 def recompute_preflight_levels(parsed):
-    """按合并后的检查项重算总体等级与结论，避免补测只改明细、总体仍显示“可以开始”。"""
+    """按合并后的检查项重算总体等级与结论，避免补测只改明细、总体仍显示“可以开始”。
+    只升不降：主预检已有的总体等级不能被补测静默下调。"""
     providers = parsed.get("providers") or {}
     levels = parsed.get("levels")
     if not isinstance(levels, dict):
         levels = {"quota_level": 0, "config_level": 0, "seat_level": 0, "overall": 0}
+    existing_quota = levels.get("quota_level") if type(levels.get("quota_level")) is int else 0
+    existing_overall = levels.get("overall") if type(levels.get("overall")) is int else 0
     quota_levels = [p.get("level") for name, p in providers.items()
                     if name in QUOTA_ITEMS and type(p.get("level")) is int]
-    levels["quota_level"] = max(quota_levels or [0])
+    levels["quota_level"] = max([max(0, min(2, existing_quota))] + quota_levels)
     for key in ("config_level", "seat_level"):
         if type(levels.get(key)) is not int or not 0 <= levels[key] <= 2:
             levels[key] = 0
-    levels["overall"] = max(levels["quota_level"], levels["config_level"], levels["seat_level"])
+    levels["overall"] = max(max(0, min(2, existing_overall)),
+                            levels["quota_level"], levels["config_level"], levels["seat_level"])
     parsed["levels"] = levels
     parsed["conclusion"] = PREFLIGHT_CONCLUSION[levels["overall"]]
     return levels
@@ -6035,9 +6039,8 @@ def opencode_preflight_fatal(lines):
 # 这些明细交由讨论预检的“环境维护暂停”路径提示管理员处理，不能混入额度等待。
 OPENCODE_PREFLIGHT_ENVIRONMENT = (
     "上游认证失败或未登录", "未登录", "认证失败", "invalid api key", "api key",
-    "未找到 opencode", "缺少命令", "缺少 scripts/quota-preflight.sh",
-    "套餐已到期", "套餐到期", "暂未开放", "无权限", "不包含该模型", "未包含该模型",
-    "席位计划", "范围", "未覆盖", "未写出", "未返回", "缺少目标", "只返回跳过",
+    "未找到 opencode", "套餐已到期", "套餐到期", "暂未开放", "无权限",
+    "不包含该模型", "未包含该模型", "配置错误",
 )
 
 

@@ -1088,11 +1088,12 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
     else if (role.id === 'final-review') bindingRef = config.finalReview?.bindingRef;
     else bindingRef = seats.find((s) => s.id === role.id)?.bindingRef;
     const b = config.bindings[bindingRef];
-    if (b?.runnerType === 'opencode') {
-      const orig = inferOrigin(b.runnerType, b.modelId, b.upstreamProviderId);
-      if (orig.assurance !== 'approved-route') {
-        throw new UserError(`席位 ${role.label} 包含未经审核的未知来源（originAssurance: unknown），禁止准入`);
-      }
+    if (!b) return;
+    // 所有实际参与调用的角色（含非投票主持、宿主与终审）都必须来源经过审核；
+    // 不能只拦截投票席位与 OpenCode 席位，否则非投票主持可经 Codex/agy 换成未知端点。
+    const origin = inferOrigin(b.runnerType, b.modelId, b.upstreamProviderId, b.routeId);
+    if (origin.assurance !== 'approved-route' || b.originAssurance !== 'approved-route') {
+      throw new UserError(`席位 ${role.label} 包含未经审核的未知来源（originAssurance: unknown），禁止准入`);
     }
   });
   attachRowsProjection(config);
@@ -1108,6 +1109,21 @@ export function checkModelConfigV1(config, { saving = false } = {}) {
         || !MODEL_EFFORTS.includes(row.effort)) throw new UserError('模型、强度或固定席位无效');
     if (saving && expected.readonly && (row.model !== expected.model || row.effort !== expected.effort)) throw new UserError('主主持配置只读');
   });
+  // v1 为兼容通道，但来源准入与 v2 一致：任何实际参与调用的席位都不能使用未经审核的未知来源。
+  const finalRow = config.rows.find((r) => r.id === 'final-review');
+  if (finalRow) {
+    const origin = inferOrigin(finalRow.provider, finalRow.model);
+    if (origin.vendor !== 'openai' || origin.family !== 'gpt' || origin.assurance !== 'approved-route') {
+      throw new UserError('独立终审仅支持来源为 openai:gpt 且经过审核的 OpenAI 机型，禁止未知来源准入');
+    }
+  }
+  for (const row of config.rows) {
+    if (row.id === 'final-review') continue;
+    const origin = inferOrigin(row.provider, row.model);
+    if (origin.assurance !== 'approved-route') {
+      throw new UserError(`席位 ${row.id} 包含未经审核的未知来源（originAssurance: unknown），禁止准入`);
+    }
+  }
   return config;
 }
 

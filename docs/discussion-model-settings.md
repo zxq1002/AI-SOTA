@@ -30,7 +30,7 @@ Council 席位使用原生 OpenCode Go 时，选择 `opencode` 执行器，模�
 
 GLM Coding Plan（智谱官方订阅）同样经 `opencode` 执行器接入：OpenCode 内置提供方 `zhipuai-coding-plan`，在服务器上以模型用户运行 `opencode auth login` 并选择 Zhipu AI Coding Plan 后，目录会列出 `zhipuai-coding-plan/glm-5.4`、`zhipuai-coding-plan/glm-5.3` 与 `zhipuai-coding-plan/glm-5.3-flash`。绑定到哪个席位由本页维护，代码不固定席位；模型可填完整 ID，或分栏填写短模型 ID 与上游 `zhipuai-coding-plan`，保存时统一为完整 ID。来源记为 `zhipu:glm`，核验席使用该来源时投票策略为 `ordinary_required`。目录没有为这些模型登记思考档位，思考强度建议留空（不传档位参数）；按量计费的 `zhipuai` 提供方不在准入名单内。它与 OpenCode Go 席位一样由插件原生派发，没有运行时票源证据；额度检查是每个阶段前的一次真实短请求，只判断可用或不可用，不显示剩余额度。翻译解读审批页的 OpenCode Runner 沿用生效配置中 OpenCode 席位的绑定，席位绑定 GLM 后即可选为单 Runner。
 
-OpenCode 可以同时登录多个提供方，例如 OpenCode Go 订阅与 GLM Coding Plan 订阅并存：同一配置里可以混用两家的模型，席位按完整模型 ID 的命名空间各走各的提供方，账号面板同时列出两个订阅。Claude 执行器的兼容路由（`route-deepseek-compat`、`route-opencode-compat`）不受以上接入影响，仍按路由登记表解析来源，别名机型记作登记的真实来源；来源收紧只针对不带路由的 Claude 原生直连绑定与 Codex 执行器。独立终审沿用 Codex 执行器，来源必须是 `openai:gpt` 且经过审核；经 Codex 配置换成其他厂商端点的模型判为未知来源，禁止保存、校验和激活。按范围检查时，Claude 席位走 OpenCode Go 兼容路由而同配置另有 OpenCode 席位，讨论预检会对每个席位单独做一次短请求探测，见[讨论执行器](discussion-worker.md)。
+OpenCode 可以同时登录多个提供方，例如 OpenCode Go 订阅与 GLM Coding Plan 订阅并存：同一配置里可以混用两家的模型，席位按完整模型 ID 的命名空间各走各的提供方，账号面板同时列出两个订阅。Claude 执行器的兼容路由（`route-deepseek-compat`、`route-opencode-compat`）不受以上接入影响，仍按路由登记表解析来源，别名机型记作登记的真实来源；来源收紧只针对不带路由的 Claude 原生直连绑定与 Codex 执行器。所有实际参与调用的角色（宿主、五个 Council 席位与独立终审，含非投票主持）都必须来源经过审核；独立终审还必须是 `openai:gpt`，经 Codex 配置换成其他厂商端点的模型判为未知来源，禁止保存、校验和激活；v1 兼容配置同样执行来源准入。按范围检查时，Claude 席位走 OpenCode Go 兼容路由而同配置另有 OpenCode 席位，讨论预检会对每个席位单独做一次短请求探测，见[讨论执行器](discussion-worker.md)。
 
 ## 保存与校验
 
@@ -74,7 +74,7 @@ GCP 赠金仅提供 [结算控制台入口](https://console.cloud.google.com/bil
 
 ## 更新历史
 
-- 2026-12-10（v1.61.0）：GLM Coding Plan 经 OpenCode 内置提供方 `zhipuai-coding-plan` 接入，席位绑定由后台维护；分栏填写保存为完整模型 ID，来源记为 `zhipu:glm`。Claude 官方直连与 Codex 执行器只认自家机型前缀，经 CLI 配置换成其他厂商端点的模型判为未知来源，独立终审必须为 `openai:gpt` 且经过审核，禁止保存、校验和激活。账号面板显示 GLM Coding Plan 订阅，OpenCode Go 与 GLM Coding Plan 同时登录时两个订阅都显示；补充多提供方并存与 Claude 兼容路由不受影响的说明。
+- 2026-12-10（v1.61.0）：GLM Coding Plan 经 OpenCode 内置提供方 `zhipuai-coding-plan` 接入，席位绑定由后台维护；分栏填写保存为完整模型 ID，来源记为 `zhipu:glm`。Claude 官方直连与 Codex 执行器只认自家机型前缀，经 CLI 配置换成其他厂商端点的模型判为未知来源；全部实际参与角色（含非投票主持与 v1 兼容配置）都执行来源准入，独立终审必须为 `openai:gpt` 且经过审核，禁止保存、校验和激活。账号面板显示 GLM Coding Plan 订阅，OpenCode Go 与 GLM Coding Plan 同时登录时两个订阅都显示；补充多提供方并存与 Claude 兼容路由不受影响的说明。
 - 2026-11-15：补充票源证据与执行器差异：Claude 兼容路由与 codex/agy/opencode 席位的运行时证据链、`seat_origin_proofs` 覆盖范围及切换影响。
 
 - 2026-10-30（v1.33.1）：按钮并入同一行，去掉“更新显示”改为排队提示与重新载入链接；未采集时不逐家显示“未获取”；Antigravity 账号与套餐标为“CLI 不提供”。
