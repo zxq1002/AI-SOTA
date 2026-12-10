@@ -460,7 +460,7 @@ function backtickRun(text, start, max = text.length) {
   return run;
 }
 
-function codeSpanEndAt(text, start, limit = Infinity, { checkBlank = true } = {}) {
+function codeSpanEndAt(text, start, limit = Infinity, { checkBlank = true, bounded = false } = {}) {
   const hardMax = Math.min(text.length, start + limit);
   const run = backtickRun(text, start, hardMax);
   if (!run) return -1;
@@ -472,10 +472,18 @@ function codeSpanEndAt(text, start, limit = Infinity, { checkBlank = true } = {}
   }
   let i = start + run;
   while (i < max) {
-    // 只在当前窗口内查找，避免无闭合反引号时 indexOf 扫过窗口外的正文。
-    const idx = text.slice(i, max).indexOf('`');
-    if (idx < 0) return -1;
-    const at = i + idx;
+    let at;
+    if (bounded) {
+      // 有界窗口：只在当前窗口内查找，避免无闭合反引号时扫过窗口外的正文。
+      const idx = text.slice(i, max).indexOf('`');
+      if (idx < 0) return -1;
+      at = i + idx;
+    } else {
+      // 无界 alt 文本按实际反引号位置顺序推进，整体仍为线性。
+      const idx = text.indexOf('`', i);
+      if (idx < 0 || idx >= max) return -1;
+      at = idx;
+    }
     const closeRun = backtickRun(text, at, max);
     if (closeRun === run) return at + run;
     i = at + closeRun;
@@ -492,7 +500,7 @@ function findClosingBracket(text, open, limit = 2000) {
   const max = blank >= 0 ? open + 1 + blank : hardMax;
   for (let i = open + 1; i < max; i++) {
     if (text[i] === '`') {
-      const end = codeSpanEndAt(text, i, max - i, { checkBlank: false });
+      const end = codeSpanEndAt(text, i, max - i, { checkBlank: false, bounded: true });
       if (end > 0) { i = end - 1; continue; }
       i += backtickRun(text, i, max) - 1;
       continue;

@@ -441,7 +441,8 @@ test('strip：大量转义方括号且无 data 引用时不触发二次方扫描
 
 test('strip：图片替代文字中大量短代码段不重复扫描长正文', { timeout: 15000 }, () => {
   const png = dataUri('image/png');
-  const codeSpans = '`x`'.repeat(3000);
+  // 用空格隔开，避免相邻反引号拼成双反引号而只形成一个代码段。
+  const codeSpans = '`x` '.repeat(3000);
   const body = 'y'.repeat(500_000);
   const doc = `![${codeSpans}${body}](${png})`;
   const { content, stripped } = stripInlineImages(doc);
