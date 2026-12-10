@@ -360,6 +360,17 @@ test('strip / protect：双语围栏局部引用不污染正文外部链接，�
   assert.ok(content.includes('[普通外链][link]'));
 });
 
+test('inspect / strip / protect：未被引用的实体编码 data 引用定义也被检出和清理', () => {
+  const png = dataUri('image/png');
+  const doc = `正文\n\n[r]: &#100;ata:image/png;base64,${png.split(',')[1]}\n`;
+  assert.equal(inspectMarkdownInlineImages(doc).hasImages, true);
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 1);
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 1);
+  assert.ok(!content.includes(';base64,'));
+});
+
 test('inspect / strip / protect：同段前置字面 ![ 与链接标题不抢占真实图片', () => {
   const png = dataUri('image/png');
   const docs = [
@@ -381,6 +392,41 @@ test('inspect / strip / protect：同段前置字面 ![ 与链接标题不抢占
   const titleDoc = docs[2];
   const kept = stripInlineImages(titleDoc).content;
   assert.ok(kept.includes(`'<img src="${png}">'`), '链接标题逐字节保留');
+});
+
+test('inspect / strip / protect：自动链接、快捷链接、嵌套图片链接与前置转义不抢占图片', () => {
+  const png = dataUri('image/png');
+  const docs = [
+    `[参考] ![图](${png})\n\n[参考]: https://example.com`,
+    `参考 <https://example.com> 与 ![图](${png})`,
+    `[![内图](https://a.com/x.png)](https://example.com '<img src="${png}">') <img src="${png}">`,
+    `\\! ![图](${png}) ! 后续`,
+    `&amp; ![图](${png}) & 后续`,
+  ];
+  for (const doc of docs) {
+    assert.equal(inspectMarkdownInlineImages(doc).hasImages, true, doc);
+    const ranges = inlineImageProtectedRanges(doc);
+    assert.equal(ranges.length, 1, doc);
+    assert.equal(doc.slice(...ranges[0]).replace(/\s+/g, ''), png.split(',')[1], doc);
+    const { content, stripped } = stripInlineImages(doc);
+    assert.equal(stripped, 1, doc);
+    if (!doc.includes("'<img")) assert.ok(!content.includes(';base64,'), doc);
+  }
+  const kept = stripInlineImages(docs[2]).content;
+  assert.ok(kept.includes("'<img src=\"" + png + "\">'"), '外层链接标题逐字节保留');
+  assert.ok(kept.includes('[![内图](https://a.com/x.png)](https://example.com'), '外层链接与内层图片保留');
+});
+
+test('strip / protect：引用块跨行引用定义的目标仍被保护与剥离', () => {
+  const png = dataUri('image/png');
+  const doc = `![图][r]\n\n> [r]:\n>   ${png}\n`;
+  assert.equal(inspectMarkdownInlineImages(doc).hasImages, true);
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 1);
+  assert.equal(doc.slice(...ranges[0]).replace(/\s+/g, ''), png.split(',')[1]);
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 2);
+  assert.ok(!content.includes(';base64,'));
 });
 
 test('strip / protect：列表项与实体编码的引用定义仍被识别和剥离', () => {
@@ -461,6 +507,14 @@ test('inlineImageDataUriRanges：完整 URI 覆盖协议前缀空格与实体分
     assert.equal(payload.length, 1, comma);
     assert.equal(entityDoc.slice(...payload[0]).replace(/&#?[a-z0-9]+;?/gi, (m) => (m === comma ? ',' : m)).includes('iVBOR'), true);
   }
+});
+
+test('保护区间：多行重复引用不因行表全量扫描退化为平方开销', { timeout: 15000 }, () => {
+  const png = dataUri('image/png');
+  const doc = `${Array.from({ length: 5000 }, () => '![a][r]').join('\n')}\n\n[r]: ${png}\n`;
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 1);
+  assert.equal(doc.slice(...ranges[0]).replace(/\s+/g, ''), png.split(',')[1]);
 });
 
 test('inspect：重复引用超限时在首个超限 token 后停止访问', () => {

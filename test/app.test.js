@@ -526,7 +526,7 @@ test('内联图片：补充脱敏的长替换使文档超限时，暂存上线�
   const createStaged = (report) => {
     const draft = app.store.createDraft({
       sourceName: '长替换回滚-v1.1.md', raw: `${body}\n\n暂存差异\n`, origin: 'web',
-      overrides: { target: report.id, title: '长替换回滚', stage: true }, actor: 'test',
+      overrides: { target: report.id, title: 'zzqq', stage: true }, actor: 'test',
     });
     return app.store.commitDraft(draft.id, { stage: true }, 'test').version;
   };
@@ -536,6 +536,9 @@ test('内联图片：补充脱敏的长替换使文档超限时，暂存上线�
   const promoteReport = createReport('long-expand-promote');
   const staged = createStaged(promoteReport);
   const rescanReport = createReport('long-expand-rescan');
+  db.run('UPDATE reports SET title = :t, summary = :s WHERE id = :id', {
+    t: 'zzqq', s: 'zzqq', id: rescanReport.id,
+  });
   const ruleId = app.store.saveRule({
     kind: 'keyword', name: '长替换回滚测试', pattern: 'zzqq', replacement: 'Q'.repeat(60), action: 'mask', enabled: 1,
   }, 'test');
@@ -557,6 +560,7 @@ test('内联图片：补充脱敏的长替换使文档超限时，暂存上线�
 
     await restoreLimit();
     const versionBefore = db.get('SELECT content, redactions FROM versions WHERE id = :id', { id: rescanReport.current_version_id });
+    const rescanReportBefore = db.get('SELECT title, summary, current_version_id FROM reports WHERE id = :id', { id: rescanReport.id });
     const rescanCountBefore = db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: rescanReport.id }).n;
     await adminPost('/admin/settings/inline-images', { maxImageKB: '256', maxDocKB: String(maxDocKB) });
     await assert.rejects(
@@ -567,6 +571,7 @@ test('内联图片：补充脱敏的长替换使文档超限时，暂存上线�
     assert.equal(rescan.statusCode, 303);
     assert.match(flashOf(rescan)?.text || '', /文档总上限|超过/);
     assert.deepEqual(db.get('SELECT content, redactions FROM versions WHERE id = :id', { id: rescanReport.current_version_id }), versionBefore);
+    assert.deepEqual(db.get('SELECT title, summary, current_version_id FROM reports WHERE id = :id', { id: rescanReport.id }), rescanReportBefore);
     assert.equal(db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: rescanReport.id }).n, rescanCountBefore);
   } finally {
     app.store.deleteRule(ruleId, 'test');

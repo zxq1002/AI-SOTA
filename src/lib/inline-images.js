@@ -307,8 +307,15 @@ function contentLineMap(text, starts, token, fromLine = null) {
   }
   const mapPos = (pos) => {
     if (!segments.length) return 0;
-    let seg = segments[0];
-    for (const item of segments) if (pos >= item.innerStart) seg = item;
+    let lo = 0;
+    let hi = segments.length - 1;
+    let idx = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (segments[mid].innerStart <= pos) { idx = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    const seg = segments[idx];
     const delta = Math.max(0, Math.min(pos - seg.innerStart, seg.innerEnd - seg.innerStart));
     return seg.bodyStart + delta;
   };
@@ -358,10 +365,22 @@ function findCodeSpan(text, from, markup) {
   return null;
 }
 
+function insideSortedRanges(ranges, pos) {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (ranges[mid][0] <= pos) { idx = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return idx >= 0 && pos < ranges[idx][1];
+}
+
 function indexOfOutsideRanges(text, needle, from, to, ranges) {
   let idx = text.indexOf(needle, from);
   while (idx >= 0 && idx < to) {
-    if (!isEscaped(text, idx) && !ranges.some(([a, b]) => idx >= a && idx < b)) return idx;
+    if (!isEscaped(text, idx) && !insideSortedRanges(ranges, idx)) return idx;
     idx = text.indexOf(needle, idx + 1);
   }
   return -1;
@@ -424,31 +443,58 @@ function parseMarkdownImageAt(text, pos) {
   return { end: i, alt, altStart, altEnd, target: null, ref: normRef(alt) };
 }
 
+// 从链接起始的 `[` 找到与自身配对的 `]`，跳过行内代码、转义与嵌套图片/链接方括号。
+function findLinkTextClose(text, start, codeRanges) {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    const hit = codeRanges.find(([a, b]) => i >= a && i < b);
+    if (hit) { i = hit[1] - 1; continue; }
+    if (text[i] === '\\') { i++; continue; }
+    if (text[i] === '[') depth++;
+    else if (text[i] === ']') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 function analyzeInlineToken(token, scopeText, starts, images, usedLabels, allCodeRanges, dataRefs) {
   const mapInfo = contentLineMap(scopeText, starts, token, token.map?.[0] ?? 0);
   const inner = String(token.content || '');
   const codeRanges = [];
   let cursor = 0;
-  let linkStack = 0;
-  let linkStart = 0;
+  const linkStack = [];
   for (const child of token.children || []) {
     if (child.type === 'link_open') {
-      if (linkStack === 0) linkStart = cursor;
-      linkStack++;
+      linkStack.push({
+        start: cursor,
+        auto: child.markup === 'autolink' || child.info === 'auto',
+      });
       continue;
     }
     if (child.type === 'link_close') {
-      linkStack = Math.max(0, linkStack - 1);
-      if (linkStack === 0) {
-        // 跳过链接目标与标题，避免标题里形似 <img> 的字符串抢占后续真实标签。
-        const paren = inner.indexOf('](', linkStart);
-        const ref = inner.indexOf('][', linkStart);
-        if (paren >= 0 && (ref < 0 || paren < ref)) {
-          const end = findClosingParen(inner, paren + 1);
-          if (end >= 0) cursor = end + 1;
-        } else if (ref >= 0) {
-          const end = inner.indexOf(']', ref + 2);
-          if (end >= 0) cursor = end + 1;
+      const link = linkStack.pop();
+      if (link && linkStack.length === 0) {
+        if (link.auto) {
+          // 自动链接源码为 <...>；不能把后面的图片 `](` 当作链接目标。
+          const gt = inner.indexOf('>', link.start);
+          if (gt >= 0) cursor = gt + 1;
+        } else {
+          const close = findLinkTextClose(inner, link.start, codeRanges);
+          if (close >= 0) {
+            let next = close + 1;
+            if (inner[next] === '(') {
+              const end = findClosingParen(inner, next);
+              next = end >= 0 ? end + 1 : close + 1;
+            } else if (inner[next] === '[') {
+              const end = inner.indexOf(']', next + 1);
+              next = end >= 0 ? end + 1 : close + 1;
+            } else {
+              next = close + 1;
+            }
+            cursor = next;
+          }
         }
       }
       continue;
@@ -457,7 +503,8 @@ function analyzeInlineToken(token, scopeText, starts, images, usedLabels, allCod
       const content = String(child.content || '');
       if (content) {
         const at = indexOfOutsideRanges(inner, content, cursor, inner.length, codeRanges);
-        if (at >= 0) cursor = at + content.length;
+        // 解码后的文本可能跳过转义/实体命中图片后的同名字符；跨越图片语法时不推进。
+        if (at >= 0 && !/!\[|<img[\s/>]/i.test(inner.slice(cursor, at))) cursor = at + content.length;
       }
     } else if (child.type === 'code_inline') {
       const span = findCodeSpan(inner, cursor, child.markup);
@@ -542,7 +589,8 @@ function parseDefinitionLine(line, dataRefs, tokenLabel = '') {
   const close = line.indexOf(']:');
   if (close < 0) return null;
   let i = close + 2;
-  while (i < line.length && /\s/.test(line[i])) i++;
+  // 引用块定义允许目标写在下一行，每行带 `> ` 前缀；跳过空白与续行引用标记。
+  while (i < line.length && (/\s/.test(line[i]) || line[i] === '>')) i++;
   let hrefStart = i;
   let rawHref = '';
   if (line[i] === '<') {
