@@ -398,7 +398,7 @@ function parseMarkdownImageAt(text, pos) {
   for (; i < text.length; i++) {
     const c = text[i];
     if (c === '`') {
-      const end = codeSpanEndAt(text, i);
+      const end = codeSpanEndAt(text, i, text.length - i);
       if (end > 0) { i = end - 1; continue; }
       i += backtickRun(text, i) - 1;
       continue;
@@ -453,24 +453,27 @@ function parseMarkdownImageAt(text, pos) {
   return { end: i, alt, altStart, altEnd, target: null, ref: normRef(alt) };
 }
 
-function backtickRun(text, start) {
+function backtickRun(text, start, max = text.length) {
   let run = 0;
-  while (text[start + run] === '`') run++;
+  while (start + run < max && text[start + run] === '`') run++;
   return run;
 }
 
-function codeSpanEndAt(text, start, limit = 2000) {
+function codeSpanEndAt(text, start, limit = Infinity) {
   const run = backtickRun(text, start);
   if (!run) return -1;
-  const max = Math.min(text.length, start + limit);
+  const hardMax = Math.min(text.length, start + limit);
+  const blank = text.indexOf('\n\n', start + run);
+  const max = blank >= 0 && blank < hardMax ? blank : hardMax;
   let i = start + run;
   while (i < max) {
-    if (text[i] === '\n' && text[i + 1] === '\n') return -1;
-    const idx = text.indexOf('`', i);
-    if (idx < 0 || idx >= max) return -1;
-    const closeRun = backtickRun(text, idx);
-    if (closeRun === run) return idx + run;
-    i = idx + closeRun;
+    // 只在当前窗口内查找，避免无闭合反引号时 indexOf 扫过窗口外的正文。
+    const idx = text.slice(i, max).indexOf('`');
+    if (idx < 0) return -1;
+    const at = i + idx;
+    const closeRun = backtickRun(text, at, max);
+    if (closeRun === run) return at + run;
+    i = at + closeRun;
   }
   return -1;
 }
@@ -478,17 +481,17 @@ function codeSpanEndAt(text, start, limit = 2000) {
 // 引用标签允许反斜杠转义 `]` 和行内代码；限制单次扫描长度，避免缺失闭合符时扫到文末。
 function findClosingBracket(text, open, limit = 2000) {
   if (text[open] !== '[') return -1;
-  const max = Math.min(text.length, open + limit);
+  const blank = text.indexOf('\n\n', open + 1);
+  const max = Math.min(text.length, open + limit, blank >= 0 ? blank : text.length);
   for (let i = open + 1; i < max; i++) {
     if (text[i] === '`') {
       const end = codeSpanEndAt(text, i, max - i);
       if (end > 0) { i = end - 1; continue; }
-      i += backtickRun(text, i) - 1;
+      i += backtickRun(text, i, max) - 1;
       continue;
     }
     if (text[i] === '\\') { i++; continue; }
     if (text[i] === ']') return i;
-    if (text[i] === '\n' && text[i + 1] === '\n') return -1;
   }
   return -1;
 }

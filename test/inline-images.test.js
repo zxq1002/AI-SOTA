@@ -456,11 +456,21 @@ test('inspect / strip：未配对的反引号段不吞掉图片标签与后续�
   }
   const kept = stripInlineImages(`![a \`\` b](${png}) \`code\``).content;
   assert.ok(kept.includes('`code`'), '图片后的行内代码保留');
+
+  const longCode = `${'x'.repeat(2100)}]${'y'.repeat(10)}`;
+  const longDoc = `![前 \`${longCode}\` 后](${png})`;
+  assert.equal(inspectMarkdownInlineImages(longDoc).hasImages, true);
+  const longRanges = inlineImageProtectedRanges(longDoc);
+  assert.equal(longRanges.length, 1);
+  assert.equal(longDoc.slice(...longRanges[0]).replace(/\s+/g, ''), png.split(',')[1]);
+  const longStripped = stripInlineImages(longDoc);
+  assert.equal(longStripped.stripped, 1);
+  assert.equal(longStripped.content, `前 \`${longCode}\` 后`);
 });
 
 test('strip：有 data 引用时大量打开方括号仍按有界窗口扫描', { timeout: 15000 }, () => {
   const png = dataUri('image/png');
-  const doc = `${Array.from({ length: 2000 }, () => '[' + '\\]'.repeat(80)).join('\n\n')}\n\n[r]: ${png}\n`;
+  const doc = `${Array.from({ length: 1000 }, () => '[' + '`'.repeat(300) + '\\]'.repeat(80)).join('\n\n')}\n\n[r]: ${png}\n`;
   const { content } = stripInlineImages(doc);
   assert.ok(content.includes(doc.split('\n\n')[0]));
   assert.ok(!content.includes(';base64,'), '孤立 data 定义仍被清理');
