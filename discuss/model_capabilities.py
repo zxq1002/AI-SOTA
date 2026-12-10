@@ -233,7 +233,7 @@ def opencode_account(cwd, major=2):
             items = [{'id': k, **v} for k, v in data.items() if isinstance(v, dict)]
 
     names, methods, plans = [], [], []
-    has_go = has_console = False
+    has_go = has_console = has_zhipu = False
 
     for item in items:
         if not isinstance(item, dict):
@@ -255,6 +255,9 @@ def opencode_account(cwd, major=2):
                 has_go = True
             elif iid_low in ('opencode', 'opencode-console'):
                 has_console = True
+            elif iid_low == 'zhipuai-coding-plan':
+                # OpenCode 内置的 Zhipu AI Coding Plan 集成；按量计费的 zhipuai 不算订阅。
+                has_zhipu = True
 
             # 显式账号字段优先；仅在其为空时才对通用 label 做集成名回退
             explicit = clean(conn.get('account') or conn.get('email') or conn.get('username'))
@@ -286,6 +289,8 @@ def opencode_account(cwd, major=2):
         plans.append('OpenCode Go 订阅（等级未提供）')
     if has_console:
         plans.append('OpenCode Console 按量计费')
+    if has_zhipu:
+        plans.append('GLM Coding Plan 订阅（等级未提供）')
     return (clean('、'.join(dict.fromkeys(names))), clean('、'.join(dict.fromkeys(methods))),
             clean('、'.join(plans)))
 

@@ -1482,6 +1482,254 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertEqual(host_data["claude_usage"]["balance_diff"], 0.20)
         self.assertTrue(any("同期 DeepSeek 余额 ¥100.00→¥99.80（减少 ¥0.20）" in r for r in reports))
 
+    def test_scoped_preflight_probes_opencode_seats_outside_the_compat_route(self):
+        """Claude 席位走 OpenCode Go 兼容路由时，锁定脚本拿 Go 的余额判定同范围的 OpenCode 席位：
+        另一份账户的席位（GLM Coding Plan）由执行器补一次不带余额文件的定向预检，未通过时等待复查。"""
+        route = {"id": "route-opencode-compat", "version": "2", "originVendor": "opencode", "modelFamily": "opencode",
+                 "endpoint": "https://opencode.example", "credentialRef": "cred-opencode-compat",
+                 "models": {"glm-5.3": {"upstreamModel": "glm-5.3", "originVendor": "zhipu", "modelFamily": "glm"}}}
+        compat = {"runnerType": "claude", "modelId": "glm-5.3", "effort": None, "routeId": "route-opencode-compat",
+                  "routeRevision": "2", "originVendor": "zhipu", "modelFamily": "glm"}
+        glm = {"runnerType": "opencode", "modelId": "zhipuai-coding-plan/glm-5.4", "effort": None,
+               "upstreamProviderId": "zhipuai-coding-plan", "routeId": "native", "routeRevision": "1",
+               "originVendor": "zhipu", "modelFamily": "glm"}
+        go = {**glm, "modelId": "opencode-go/glm-5.3", "upstreamProviderId": "opencode-go"}
+        levels = {"quota_level": 0, "config_level": 0, "seat_level": 0, "overall": 0}
+        levels_risk = {"quota_level": 1, "config_level": 0, "seat_level": 0, "overall": 1}
+        go_balance = {"level": 0, "lines": ["数据来源：OpenCode 官方 API（实时，不消耗额度)", "可用状态：✅ 可用"]}
+        claude_ok = {"level": 0, "lines": ["兼容路由（OpenCode）：✅ 可用"]}
+        claude_risky = {"level": 1, "lines": ["5 小时窗口：已用 82% ⚠️"]}
+        probed = ["本轮 OpenCode 席位机型：zhipuai-coding-plan/glm-5.4"]
+        # 锁定脚本在直接给定席位计划时不生成配置快照，“插件配置”一项恒为不可用、退出码为 2；
+        # 真实配置已由主预检核对，补测只看 OpenCode 额度项。
+        config_blocked = {"席位配置": {"level": 0, "lines": ["席位计划：本次运行的固定清单快照"]},
+                         "插件配置": {"level": 2, "lines": ["未取得项目专用配置：席位计划未生成配置快照"]}}
+        passed = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 0, "lines": probed + [
+            "机型 zhipuai-coding-plan/glm-5.4：短请求探测成功（仅验证可用性，无法得知剩余量）"]}}}}
+        quota = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
+            "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]}}}}
+        risky = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 1, "lines": probed + [
+            "机型 zhipuai-coding-plan/glm-5.4：短请求探测成功，但速率接近上限"]}}}}
+        expired = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
+            "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：您的 GLM Coding Plan 套餐已到期，暂无法使用"]}}}}
+        unsupported = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
+            "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1311] 当前套餐不支持该模型"]}}}}
+        overload = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
+            "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1305] 该模型当前访问量过大，请您稍后再试"]}}}}
+        expired_main = {"level": 2, "lines": ["机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1309] 您的 GLM Coding Plan 套餐已到期"]}
+        auth_main = {"level": 2, "lines": ["机型 zhipuai-coding-plan/glm-5.4：上游认证失败或未登录：invalid api key"]}
+        mixed_auth = "机型 zhipuai-coding-plan/glm-5.4：上游认证失败或未登录：invalid api key"
+        mixed_quota = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
+            mixed_auth, "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]}}}}
+        mixed_overload = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
+            mixed_auth, "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1305] 该模型当前访问量过大，请您稍后再试"]}}}}
+        balance = {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "20.00"}]}
+        fake_script = self.state_dir / "scripts" / "quota-preflight.sh"
+        fake_script.parent.mkdir(parents=True, exist_ok=True)
+        fake_script.write_text("#!/bin/bash\nexit 0\n")
+
+        def run(seat, routes, host_binding, shots, stage="r1", scoped=True, providers=("claude", "opencode"),
+                main_code=0, main_levels=None, main_details=None, stop_on_wait=False, seed_merged=False):
+            details = main_details or {"Claude": claude_ok, **({"OpenCode": go_balance} if "opencode" in providers else {})}
+            verdict_levels = main_levels or levels
+            conclusion = "可以开始" if main_code == 0 else "有风险，建议确认后再开始"
+            seen, main_calls = {}, []
+            with tempfile.TemporaryDirectory(dir=self.state_dir) as tmp:
+                wd = Path(tmp)
+                (wd / "sota").mkdir()
+                if seed_merged:
+                    (wd / "sota" / "preflight-merged.json").write_text('{"stage":"stale"}', encoding="utf-8")
+                w = worker.Worker()
+                w.model_config = {
+                    "protocol": 2, "configId": "mixed", "routes": routes,
+                    "bindings": {"host": host_binding, "seat": seat},
+                    "host": {"bindingRef": "host"}, "finalReview": {},
+                    "council": {"seats": [{"id": i, "role": r, "bindingRef": "host"} for i, r in (
+                        ("primary-chair", "chair"), ("skeptic", "skeptic"), ("verifier", "verifier"), ("secondary-chair", "chair"))
+                        ] + [{"id": "advisor", "role": "advisor", "bindingRef": "seat"}]}}
+
+                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None):
+                    main_calls.append(cmd)
+                    (wd / "sota" / "preflight.json").write_text(json.dumps(
+                        {**verdict_levels, "providers": list(providers), "details": details}))
+                    return subprocess.CompletedProcess(cmd, main_code, f"结论：{conclusion}\n", "")
+
+                def snooze(until):
+                    seen.update(w.preflight["providers"]["OpenCode"])
+                    seen["code"] = w.preflight.get("code")
+                    seen["conclusion"] = w.preflight.get("conclusion")
+                    if stop_on_wait:
+                        raise worker.Cancelled()
+
+                with patch.object(worker, "PREFLIGHT_SCOPED", scoped), patch.object(worker, "HOME", self.state_dir), \
+                        patch.object(worker, "load_route_secret", return_value="fixture"), \
+                        patch.object(worker, "fetch_opencode_balance", return_value=(balance, None)), \
+                        patch.object(worker, "load_registered_routes", return_value=routes), \
+                        patch.object(worker, "run_agent", side_effect=run_agent), \
+                        patch.object(w, "run_interpretation_preflight", side_effect=shots) as probe, \
+                        patch.object(w, "sleep_until", side_effect=snooze) as sleep, patch.object(w, "report") as report:
+                    try:
+                        w.run_preflight(wd, stage)
+                    except worker.Cancelled:
+                        if not stop_on_wait:
+                            raise
+                files = {}
+                for name in ("preflight.txt", "preflight.json", "preflight-merged.json"):
+                    path = wd / "sota" / name
+                    files[name] = path.read_text(encoding="utf-8") if path.exists() else None
+            return SimpleNamespace(w=w, probe=probe, sleep=sleep, report=report, seen=seen, main=main_calls, files=files)
+
+        # 1. 智谱席位：补测通过后放行，探测明细并入 OpenCode 额度项；兼容路由仍按自己的余额检查
+        r = run(glm, [route], compat, [passed])
+        self.assertEqual(r.probe.call_count, 1)
+        self.assertEqual(r.probe.call_args.args[1]["modelId"], "zhipuai-coding-plan/glm-5.4")
+        self.assertTrue(callable(r.probe.call_args.kwargs["manual"]["cancelled"]))
+        r.sleep.assert_not_called()
+        self.assertTrue(any(a.startswith("OPENCODE_BALANCE_FILE=") for a in r.main[0]), "兼容路由的余额检查保持不变")
+        entry = r.w.preflight["providers"]["OpenCode"]
+        self.assertEqual((r.w.preflight["code"], r.w.preflight["stage"], entry["level"]), (0, "r1", 0))
+        self.assertEqual(entry["lines"], passed["parsed"]["details"]["OpenCode"]["lines"] + go_balance["lines"])
+
+        # 2. 额度不足与预检未完成等待复查，等待原因只含探测明细
+        for name, first, expected, reason_hint in (("quota", quota, "使用上限", "额度不可用"),
+                                                   ("timeout", {"code": 5, "incomplete": True, "parsed": None}, "未完成", "未完成")):
+            with self.subTest(name=name):
+                r = run(glm, [route], compat, [first, passed])
+                self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+                self.assertEqual(r.seen["level"], 2)
+                self.assertTrue(any(expected in line for line in r.seen["lines"]))
+                self.assertFalse(any("官方 API" in line for line in r.seen["lines"]), "不把兼容路由账户的余额混进等待原因")
+                reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
+                self.assertIn(reason_hint, reason)
+
+        # 2b. 认证失效、套餐到期、1311 套餐不含该模型与结构性错误属于环境维护，不能伪装成额度等待
+        for name, first, expected in (("auth", RuntimeError("OpenCode 定向预检失败：上游认证失败或未登录：invalid api key"), "上游认证失败"),
+                                      ("expired", expired, "套餐已到期"),
+                                      ("unsupported", unsupported, "不支持该模型"),
+                                      ("mixed-quota", mixed_quota, "上游认证失败"),
+                                      ("mixed-overload", mixed_overload, "上游认证失败")):
+            with self.subTest(name=name):
+                r = run(glm, [route], compat, [first, passed])
+                self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+                self.assertEqual(r.seen["level"], 2)
+                self.assertEqual(r.seen["code"], 3, "环境错误快照不能记成额度等待")
+                self.assertNotEqual(r.seen["conclusion"], "可以开始")
+                self.assertTrue(any(expected in line for line in r.seen["lines"]))
+                errors = [call.args[1] for call in r.report.call_args_list if call.args[0] == "error"]
+                self.assertTrue(any("环境检查未通过" in msg and expected in msg for msg in errors), errors)
+                wait = next(call.kwargs["progress"]["waiting"] for call in r.report.call_args_list if call.args[0] == "wait")
+                self.assertEqual(wait.get("kind"), "env")
+
+        # 2g. 1305 平台过载与未匹配的探针失败按暂态复查，不谎报额度耗尽
+        r = run(glm, [route], compat, [overload, passed])
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+        self.assertEqual(r.seen["code"], 2)
+        wait = next(call.kwargs["progress"]["waiting"] for call in r.report.call_args_list if call.args[0] == "wait")
+        self.assertEqual(wait.get("kind"), "transient")
+        self.assertIn("访问量过大", wait["reason"])
+        wait_messages = [call.args[1] for call in r.report.call_args_list if call.args[0] == "wait"]
+        self.assertTrue(any("暂未通过" in msg for msg in wait_messages), wait_messages)
+        self.assertFalse(any("额度恢复" in msg for msg in wait_messages), wait_messages)
+
+        # 2h. 无 Go 兼容路由时，主预检直接返回套餐到期/认证失败也按环境维护，而不是等待额度
+        native_host = {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high",
+                       "routeId": "native", "routeRevision": "1", "originVendor": "anthropic", "modelFamily": "claude"}
+        blocked_levels = {"quota_level": 2, "config_level": 0, "seat_level": 0, "overall": 2}
+        for name, detail, expected in (("expired-main", expired_main, "套餐已到期"),
+                                       ("auth-main", auth_main, "上游认证失败"),
+                                       ("mixed-main", {"level": 2, "lines": [
+                                           mixed_auth,
+                                           "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]},
+                                        "上游认证失败")):
+            with self.subTest(name=name):
+                r = run(glm, [], native_host, [passed], main_code=2, main_levels=blocked_levels,
+                        main_details={"Claude": claude_ok, "OpenCode": detail}, stop_on_wait=True)
+                self.assertEqual((r.probe.call_count, r.sleep.call_count), (0, 1))
+                wait = next(call.kwargs["progress"]["waiting"] for call in r.report.call_args_list if call.args[0] == "wait")
+                self.assertEqual(wait.get("kind"), "env")
+                errors = [call.args[1] for call in r.report.call_args_list if call.args[0] == "error"]
+                self.assertTrue(any("环境检查未通过" in msg and expected in msg for msg in errors), errors)
+
+        # 2i. 补测明细与最终合并判定写入阶段归档，原始脚本判定保持不变
+        r = run(glm, [route], compat, [passed])
+        merged = json.loads(r.files["preflight-merged.json"])
+        self.assertEqual((merged["original_code"], merged["final_code"], merged["final_conclusion"]),
+                         (0, 0, "可以开始"))
+        self.assertEqual(merged["supplemental"][0]["model"], "zhipuai-coding-plan/glm-5.4")
+        self.assertIn("结论：可以开始", r.files["preflight.txt"])
+        self.assertIn("补充预检", r.files["preflight.txt"])
+        self.assertIn("最终判定：code=0", r.files["preflight.txt"])
+        self.assertNotIn("补充预检", r.files["preflight.json"], "原始脚本判定不得被改写")
+        r = run(glm, [route], compat, [risky])
+        merged = json.loads(r.files["preflight-merged.json"])
+        self.assertEqual((merged["original_code"], merged["final_code"], merged["final_conclusion"]),
+                         (0, 1, "有风险，建议确认后再开始"))
+        self.assertIn("最终判定：code=1", r.files["preflight.txt"])
+
+        # 2j. 新阶段没有补测时清理旧合并审计，避免与新的原始判定并存
+        r = run(glm, [], native_host, [passed], scoped=False, seed_merged=True)
+        self.assertIsNone(r.files["preflight-merged.json"])
+        self.assertIsNotNone(r.files["preflight.txt"])
+
+        # 2c. 补测为有风险时总体等级与结论同步降级，走风险提示而非静默放行
+        r = run(glm, [route], compat, [risky])
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (1, 0))
+        self.assertEqual((r.w.preflight["code"], r.w.preflight["providers"]["OpenCode"]["level"]), (1, 1))
+        self.assertEqual(r.w.preflight["conclusion"], "有风险，建议确认后再开始")
+        infos = [call.args[1] for call in r.report.call_args_list if call.args[0] == "info"]
+        self.assertTrue(any("有风险" in msg for msg in infos), infos)
+
+        # 2d. 主预检本身为风险等级时，补测通过也不能丢掉风险提示
+        risk_details = {"Claude": claude_risky, "OpenCode": go_balance}
+        r = run(glm, [route], compat, [passed], main_code=1, main_levels=levels_risk, main_details=risk_details)
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (1, 0))
+        self.assertEqual(r.w.preflight["code"], 1)
+        self.assertEqual(r.w.preflight["conclusion"], "有风险，建议确认后再开始")
+        infos = [call.args[1] for call in r.report.call_args_list if call.args[0] == "info"]
+        self.assertTrue(any("有风险" in msg and "Claude" in msg for msg in infos), infos)
+
+        # 2e/2f. 主预检风险叠加补测额度不足或环境错误时，分别进入额度等待与环境维护
+        for name, first, seen_code, wait_kind in (("quota", quota, 2, None), ("env", expired, 3, "env")):
+            with self.subTest(name=name):
+                r = run(glm, [route], compat, [first, passed], main_code=1,
+                        main_levels=levels_risk, main_details=risk_details)
+                self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+                self.assertEqual(r.seen["code"], seen_code)
+                wait = next(call.kwargs["progress"]["waiting"] for call in r.report.call_args_list if call.args[0] == "wait")
+                self.assertEqual(wait.get("kind"), wait_kind)
+
+        # 3. opencode-go Provider 不能证明与兼容路由同账户：同样补测，额度不足时不得放行
+        r = run(go, [route], compat, [passed])
+        self.assertEqual(r.probe.call_count, 1)
+        self.assertEqual(r.probe.call_args.args[1]["modelId"], "opencode-go/glm-5.3")
+        r.sleep.assert_not_called()
+        self.assertEqual(r.w.preflight["providers"]["OpenCode"]["lines"],
+                         passed["parsed"]["details"]["OpenCode"]["lines"] + go_balance["lines"])
+        r = run(go, [route], compat, [quota, passed])
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+        self.assertEqual(r.seen["level"], 2)
+        reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
+        self.assertIn("OpenCode 额度不可用", reason)
+
+        # 4. Claude 席位走 DeepSeek 兼容路由：OpenCode 席位由锁定脚本自行探测
+        ds_route = copy.deepcopy(next(x for x in worker.load_registered_routes() if x.get("id") == "route-deepseek-compat"))
+        ds_host = {"runnerType": "claude", "modelId": "deepseek-flash", "effort": "high", "routeId": "route-deepseek-compat",
+                   "routeRevision": str(ds_route.get("version", "1")), "originVendor": "deepseek", "modelFamily": "deepseek"}
+        r = run(glm, [ds_route], ds_host, [passed])
+        r.probe.assert_not_called()
+        r.sleep.assert_not_called()
+
+        # 5. 未按范围检查，或本阶段不调用 OpenCode 席位：维持原状
+        for scoped, stage, providers in ((False, "r1", ("claude", "opencode")), (True, "draft", ("claude",))):
+            with self.subTest(scoped=scoped, stage=stage):
+                r = run(glm, [route], compat, [passed], stage=stage, scoped=scoped, providers=providers)
+                r.probe.assert_not_called()
+                r.sleep.assert_not_called()
+
+        # 6. 旧快照的分栏写法：补测时补齐命名空间
+        r = run({**glm, "modelId": "glm-5.4"}, [route], compat, [passed])
+        self.assertEqual(r.probe.call_args.args[1]["modelId"], "zhipuai-coding-plan/glm-5.4")
+
     def test_run_claude_injects_deepseek_balance_file(self):
         ds_route = copy.deepcopy(next(r for r in worker.load_registered_routes() if r.get("id") == "route-deepseek-compat"))
         w = worker.Worker()

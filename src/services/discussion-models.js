@@ -108,18 +108,20 @@ export function inferOrigin(runnerType, modelId = '', upstreamProviderId = null,
       }
       return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
     }
-    if ((up && up !== 'anthropic') || mid.startsWith('gpt') || mid.startsWith('gemini') || mid.startsWith('deepseek')) {
-      return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
+    // 官方直连只认 Claude 自家机型：CLI 配置换成其他厂商端点时，其余机型一律 unknown，不得记作 anthropic:claude。
+    if ((!up || up === 'anthropic') && (mid.startsWith('claude') || mid.startsWith('anthropic'))) {
+      return { vendor: 'anthropic', family: 'claude', assurance: 'approved-route' };
     }
-    return { vendor: 'anthropic', family: 'claude', assurance: 'approved-route' };
+    return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
   }
 
   // 2. Codex 执行器：官方通道，面向 OpenAI / GPT
   if (runnerType === 'codex') {
-    if ((up && up !== 'openai') || mid.startsWith('claude') || mid.startsWith('gemini') || mid.startsWith('deepseek')) {
-      return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
+    // 同理只认 OpenAI 自家机型：经 config.toml 换成其他厂商端点的模型不得记作 openai:gpt。
+    if ((!up || up === 'openai') && /^(?:gpt|o\d|codex|chatgpt)/.test(mid)) {
+      return { vendor: 'openai', family: 'gpt', assurance: 'approved-route' };
     }
-    return { vendor: 'openai', family: 'gpt', assurance: 'approved-route' };
+    return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
   }
 
   // 3. AGY 执行器：Google 通道，但通过命名空间/模型名准确识别实际模型归属
@@ -169,7 +171,8 @@ export function inferOrigin(runnerType, modelId = '', upstreamProviderId = null,
     if (effectiveUp === 'deepseek' || effectiveUp === 'opencode') {
       if (mid.startsWith('deepseek')) return { vendor: 'deepseek', family: 'deepseek', assurance: 'approved-route' };
     }
-    if (effectiveUp === 'zhipu' || effectiveUp === 'opencode') {
+    // OpenCode 内置的 GLM Coding Plan 提供方 ID 为 zhipuai-coding-plan，与 OpenCode Go 目录一样按真实厂商归属。
+    if (effectiveUp === 'zhipu' || effectiveUp === 'zhipuai-coding-plan' || effectiveUp === 'opencode') {
       if (mid.startsWith('glm')) return { vendor: 'zhipu', family: 'glm', assurance: 'approved-route' };
     }
     if (effectiveUp === 'moonshot' || effectiveUp === 'opencode') {
@@ -910,8 +913,9 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
   for (const [bKey, bObj] of Object.entries(config.bindings)) {
     const ext = extractBindingFields(bObj, { strict: true, label: bKey });
     bObj.runnerType = ext.runnerType;
-    // 新保存的 Go 配置用目录中的完整 ID，供校验、冻结和派发共用。
-    bObj.modelId = saving && ext.runnerType === 'opencode' && ext.upstreamProviderId === 'opencode-go'
+    // 新保存的 Go 与 GLM Coding Plan 配置用目录中的完整 ID，供校验、冻结和派发共用。
+    bObj.modelId = saving && ext.runnerType === 'opencode'
+      && ['opencode-go', 'zhipuai-coding-plan'].includes(ext.upstreamProviderId)
       ? ext.effectiveDispatchModel
       : ext.modelId;
     bObj.effort = ext.effort;
@@ -944,6 +948,10 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
   if (reviewBinding) {
     if (reviewBinding.runnerType !== 'codex') {
       throw new UserError('当前版本独立终审仅支持 Codex 执行器');
+    }
+    const reviewOrigin = inferOrigin(reviewBinding.runnerType, reviewBinding.modelId, reviewBinding.upstreamProviderId);
+    if (reviewOrigin.vendor !== 'openai' || reviewOrigin.family !== 'gpt' || reviewOrigin.assurance !== 'approved-route') {
+      throw new UserError('独立终审仅支持来源为 openai:gpt 且经过审核的 OpenAI 机型，禁止未知来源准入');
     }
     if (!/^[a-z0-9][a-z0-9._-]{0,79}$/.test(reviewBinding.modelId)) {
       throw new UserError(`独立终审的 Codex 模型 ID 格式无效（不支持斜杠或大写）：${reviewBinding.modelId}`);
@@ -1080,11 +1088,12 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
     else if (role.id === 'final-review') bindingRef = config.finalReview?.bindingRef;
     else bindingRef = seats.find((s) => s.id === role.id)?.bindingRef;
     const b = config.bindings[bindingRef];
-    if (b?.runnerType === 'opencode') {
-      const orig = inferOrigin(b.runnerType, b.modelId, b.upstreamProviderId);
-      if (orig.assurance !== 'approved-route') {
-        throw new UserError(`席位 ${role.label} 包含未经审核的未知来源（originAssurance: unknown），禁止准入`);
-      }
+    if (!b) return;
+    // 所有实际参与调用的角色（含非投票主持、宿主与终审）都必须来源经过审核；
+    // 不能只拦截投票席位与 OpenCode 席位，否则非投票主持可经 Codex/agy 换成未知端点。
+    const origin = inferOrigin(b.runnerType, b.modelId, b.upstreamProviderId, b.routeId);
+    if (origin.assurance !== 'approved-route' || b.originAssurance !== 'approved-route') {
+      throw new UserError(`席位 ${role.label} 包含未经审核的未知来源（originAssurance: unknown），禁止准入`);
     }
   });
   attachRowsProjection(config);
@@ -1100,6 +1109,21 @@ export function checkModelConfigV1(config, { saving = false } = {}) {
         || !MODEL_EFFORTS.includes(row.effort)) throw new UserError('模型、强度或固定席位无效');
     if (saving && expected.readonly && (row.model !== expected.model || row.effort !== expected.effort)) throw new UserError('主主持配置只读');
   });
+  // v1 为兼容通道，但来源准入与 v2 一致：任何实际参与调用的席位都不能使用未经审核的未知来源。
+  const finalRow = config.rows.find((r) => r.id === 'final-review');
+  if (finalRow) {
+    const origin = inferOrigin(finalRow.provider, finalRow.model);
+    if (origin.vendor !== 'openai' || origin.family !== 'gpt' || origin.assurance !== 'approved-route') {
+      throw new UserError('独立终审仅支持来源为 openai:gpt 且经过审核的 OpenAI 机型，禁止未知来源准入');
+    }
+  }
+  for (const row of config.rows) {
+    if (row.id === 'final-review') continue;
+    const origin = inferOrigin(row.provider, row.model);
+    if (origin.assurance !== 'approved-route') {
+      throw new UserError(`席位 ${row.id} 包含未经审核的未知来源（originAssurance: unknown），禁止准入`);
+    }
+  }
   return config;
 }
 

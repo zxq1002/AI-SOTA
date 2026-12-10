@@ -930,6 +930,27 @@ time.sleep(20)
         self.assertNotIn("--standalone", calls[-1])
         self.assertIn("--variant", calls[-1])
 
+    def test_glm_coding_plan_dispatches_namespaced_model_without_effort_suffix(self):
+        # GLM Coding Plan 目录没有命名档位：effort 为 null 时不拼接 #variant，模型 ID 保留提供方命名空间
+        w = worker.Worker()
+        wd = Path(tempfile.mkdtemp())
+        calls = []
+
+        def fake_agent(cmd, timeout, **kwargs):
+            calls.append(list(cmd))
+            if cmd[-2:] == ["opencode", "--version"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "opencode v2.0.31\n")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "text", "part": {"text": "正文"}}) + "\n", "")
+
+        binding = {"runnerType": "opencode", "modelId": "zhipuai-coding-plan/glm-5.4", "effort": None,
+                   "upstreamProviderId": "zhipuai-coding-plan", "originVendor": "zhipu", "modelFamily": "glm",
+                   "canonicalOriginKey": "zhipu:glm"}
+        with mock.patch.object(worker, "run_agent", side_effect=fake_agent):
+            self.assertEqual(w.run_single_runner(binding, "p", wd, short_prompt="s"), "正文")
+        self.assertIn("--standalone", calls[-1])
+        self.assertEqual(calls[-1][calls[-1].index("--model") + 1], "zhipuai-coding-plan/glm-5.4")
+        self.assertNotIn("--variant", calls[-1])
+
 
 class SeatsConfigTest(unittest.TestCase):
     def test_locked_v2_structure_and_roles_for_all_four_runners(self):

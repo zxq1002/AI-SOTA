@@ -276,6 +276,55 @@ test('生效 v2 的 OpenCode 绑定返回带命名空间的派发模型', () => 
   assert.equal(oc.binding.originVendor, 'zhipu');
 });
 
+test('Council 席位绑定 GLM Coding Plan 时，翻译解读的 OpenCode Runner 沿用该席位绑定', () => {
+  const discussionModels = {
+    info: () => ({
+      active: {
+        protocol: 2, id: 'cfg',
+        bindings: { b1: { runnerType: 'opencode', modelId: 'zhipuai-coding-plan/glm-5.4', effort: null, upstreamProviderId: 'zhipuai-coding-plan' } },
+        council: { seats: [{ id: 'advisor', bindingRef: 'b1' }] },
+        host: { bindingRef: 'host-binding' }, finalReview: { bindingRef: 'review-binding' }, routes: [],
+      },
+      // 目录首条是 OpenCode Go 机型：生效配置里已有 OpenCode 席位时不得回落到目录顺序
+      inventory: { providers: { opencode: { status: 'ok', stale: false, models: [{ id: 'opencode-go/kimi-k3' }, { id: 'zhipuai-coding-plan/glm-5.4' }] } } },
+    }),
+  };
+  const worker = { agents: { claude: '1', codex: '1', agy: '1', opencode: '1' } };
+  const oc = resolveInterpretationRunners({ discussionModels, worker }).find((x) => x.runnerType === 'opencode');
+  assert.equal(oc.enabled, true);
+  assert.equal(oc.source, 'active');
+  assert.equal(oc.binding.modelId, 'zhipuai-coding-plan/glm-5.4');
+  assert.equal(oc.binding.effort, null);
+  assert.equal(oc.binding.originVendor, 'zhipu');
+  assert.equal(oc.binding.modelFamily, 'glm');
+  assert.equal(oc.binding.canonicalOriginKey, 'zhipu:glm');
+});
+
+test('OpenCode 登录多个提供方时，翻译解读 Runner 按席位优先级取绑定，并沿用该席位自己的提供方', () => {
+  const discussionModels = {
+    info: () => ({
+      active: {
+        protocol: 2, id: 'cfg',
+        bindings: {
+          go: { runnerType: 'opencode', modelId: 'opencode-go/kimi-k3.1-pro', effort: 'high', upstreamProviderId: 'opencode-go' },
+          glm: { runnerType: 'opencode', modelId: 'zhipuai-coding-plan/glm-5.4', effort: null, upstreamProviderId: 'zhipuai-coding-plan' },
+        },
+        // 两个 OpenCode 席位分属不同提供方：核验席优先于顾问席，取到的是核验席的 Go 绑定
+        council: { seats: [{ id: 'advisor', bindingRef: 'glm' }, { id: 'verifier', bindingRef: 'go' }] },
+        host: { bindingRef: 'host-binding' }, finalReview: { bindingRef: 'review-binding' }, routes: [],
+      },
+      inventory: { providers: { opencode: { status: 'ok', stale: false, models: [{ id: 'opencode-go/kimi-k3.1-pro' }, { id: 'zhipuai-coding-plan/glm-5.4' }] } } },
+    }),
+  };
+  const worker = { agents: { claude: '1', codex: '1', agy: '1', opencode: '1' } };
+  const oc = resolveInterpretationRunners({ discussionModels, worker }).find((x) => x.runnerType === 'opencode');
+  assert.equal(oc.enabled, true);
+  assert.equal(oc.source, 'active');
+  assert.equal(oc.binding.modelId, 'opencode-go/kimi-k3.1-pro');
+  assert.equal(oc.binding.effort, 'high');
+  assert.equal(oc.binding.canonicalOriginKey, 'moonshot:kimi');
+});
+
 test('真实 Fastify 闭环：简报发起 → 邮箱校验 → 审批 → 成稿 → 上架 → 同源拦截', async () => {
   const db = openDb(':memory:');
   const sent = [];

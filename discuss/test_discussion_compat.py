@@ -854,6 +854,136 @@ class LiveDiscussionGroup(unittest.TestCase):
                         w.run_interpretation_preflight(wd, binding)
                     self.assertEqual(wait.call_count, int(outcome is worker.Cancelled))
 
+    def test_locked_opencode_preflight_accepts_glm_coding_plan_binding(self):
+        # 智谱官方订阅经 OpenCode 内置提供方派发：锁定脚本无需改动即可校验席位计划并完成定向预检
+        binding = {"runnerType": "opencode", "modelId": "zhipuai-coding-plan/glm-5.4", "effort": None,
+                   "upstreamProviderId": "zhipuai-coding-plan", "routeId": "native", "routeRevision": "1",
+                   "originVendor": "zhipu", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm",
+                   "originAssurance": "approved-route"}
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+            wd = Path(tmp)
+            bin_dir = wd / "bin"
+            bin_dir.mkdir()
+            cli = bin_dir / "opencode"
+            cli.write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, os, sys\n'
+                'if "--version" in sys.argv: print("opencode v2.0.31", file=sys.stderr); sys.exit(0)\n'
+                'assert "--standalone" in sys.argv and "--model" in sys.argv\n'
+                'assert sys.argv[sys.argv.index("--model") + 1] == "zhipuai-coding-plan/glm-5.4", sys.argv\n'
+                'print(json.dumps({"type":"text","part":{"text":"MODEL_OK"}}))\n', encoding="utf-8")
+            cli.chmod(0o755)
+            w = worker.Worker()
+            search_path = os.pathsep.join([str(bin_dir), str(Path(sys.executable).parent), "/usr/bin", "/bin"])
+            if shutil.which("jq"):
+                (bin_dir / "jq").symlink_to(shutil.which("jq"))
+            env = {**self.box.env, "PATH": search_path, "HOME": str(wd), "CLAUDE_CONFIG_DIR": str(wd)}
+            with patch.dict(os.environ, env, clear=True), \
+                 patch.object(worker, "HOME", self.box.root), patch.object(worker, "AGENT_USER", ""):
+                w.run_interpretation_preflight(wd, binding)
+            raw = json.loads((wd / "sota" / "interp-preflight.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw["providers"], ["opencode"])
+            self.assertEqual(raw["seat_level"], 0)
+            self.assertEqual(raw["opencode_specs"], ["zhipuai-coding-plan/glm-5.4"])
+            self.assertLess(raw["quota_level"], 2)
+
+    def test_locked_opencode_preflight_waits_for_glm_coding_plan_quota(self):
+        binding = {"runnerType": "opencode", "modelId": "zhipuai-coding-plan/glm-5.4", "effort": None,
+                   "upstreamProviderId": "zhipuai-coding-plan", "originVendor": "zhipu", "modelFamily": "glm",
+                   "canonicalOriginKey": "zhipu:glm"}
+        # 锁定脚本只按英文文案识别额度耗尽：中文额度文案落入“探测执行失败”明细，仍按额度不足等待复查；
+        # 套餐到期不会随等待恢复，仍判失败并保留原文。
+        cases = (("[1308][已达到5小时的使用上限。您的限额将在 2026-12-10 18:00 重置]", worker.Cancelled),
+                 ("您的 GLM Coding Plan 套餐已到期，暂无法使用", RuntimeError))
+        for diagnostic, outcome in cases:
+            with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nimport os, sys\n"
+                    "if '--version' in sys.argv: print('2.0.1'); sys.exit(0)\n"
+                    "assert '--standalone' in sys.argv\n"
+                    f"print({diagnostic!r}, file=sys.stderr); sys.exit(1)\n", encoding="utf-8")
+                cli.chmod(0o755)
+                env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}"}
+                w = worker.Worker()
+                with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                     patch.object(worker, "AGENT_USER", ""), patch.object(w, "report"), \
+                     patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
+                    with self.assertRaises(outcome):
+                        w.run_interpretation_preflight(wd, binding)
+                    self.assertEqual(wait.call_count, int(outcome is worker.Cancelled))
+
+    def test_discussion_preflight_probes_glm_coding_plan_seat_under_opencode_compat_route(self):
+        # Claude 席位走 OpenCode Go 兼容路由时，锁定脚本拿 Go 的余额判定同范围的 OpenCode 席位，智谱席位得不到探测；
+        # 主预检通过后，执行器经真实锁定脚本补一次不带余额文件的定向预检。
+        route = {"id": "route-opencode-compat", "version": "2", "originVendor": "opencode", "modelFamily": "opencode",
+                 "endpoint": "https://opencode.example",
+                 "models": {"glm-5.3": {"upstreamModel": "glm-5.3", "originVendor": "zhipu", "modelFamily": "glm"}}}
+        compat = {"runnerType": "claude", "modelId": "glm-5.3", "effort": None, "routeId": route["id"],
+                  "routeRevision": "2", "originVendor": "zhipu", "modelFamily": "glm"}
+        glm = {"runnerType": "opencode", "modelId": "zhipuai-coding-plan/glm-5.4", "effort": None,
+               "upstreamProviderId": "zhipuai-coding-plan", "routeId": "native", "routeRevision": "1",
+               "originVendor": "zhipu", "modelFamily": "glm"}
+        go = {**glm, "modelId": "opencode-go/glm-5.3", "upstreamProviderId": "opencode-go"}
+        balance = {"currency": "USD", "total_balance": "20.00"}
+        exhausted = "[1308][已达到5小时的使用上限。]"
+        # (OpenCode 席位, 替身 CLI 的回复, 追加探测是否应拦下讨论)；None 表示该席位不应追加探测
+        # opencode-go 仅表示 Provider 命名空间，不能证明与兼容路由同账户，因此同样必须补测
+        cases = ((glm, "OK", False), (glm, exhausted, True), (go, exhausted, True))
+        for seat, reply, held in cases:
+            with self.subTest(model=seat["modelId"], reply=reply), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nimport json, sys\n"
+                    "if '--version' in sys.argv: print('opencode v2.0.31', file=sys.stderr); sys.exit(0)\n"
+                    "assert '--standalone' in sys.argv and 'OPENCODE_BALANCE_FILE' not in __import__('os').environ\n"
+                    "open(__import__('os').path.dirname(sys.argv[0]) + '/probe.json', 'w').write(json.dumps(sys.argv))\n"
+                    + ("print(json.dumps({'type': 'text', 'part': {'text': 'MODEL_OK'}}))\n" if reply == "OK"
+                       else f"print({reply!r}, file=sys.stderr); sys.exit(1)\n"), encoding="utf-8")
+                cli.chmod(0o755)
+                self.box.prepare("seeded-global")
+                w = worker.Worker()
+                w.model_config = {
+                    "protocol": 2, "configId": "mixed-accounts", "routes": [route],
+                    "bindings": {"compat": compat, "seat": seat},
+                    "host": {"bindingRef": "compat"}, "finalReview": {"bindingRef": "compat"},
+                    "council": {"seats": [{"id": i, "role": r, "bindingRef": "compat"} for i, r in (
+                        ("primary-chair", "chair"), ("skeptic", "skeptic"), ("verifier", "verifier"), ("secondary-chair", "chair"))
+                    ] + [{"id": "advisor", "role": "advisor", "bindingRef": "seat"}]}}
+                # 主预检不带席位清单时按讨论组默认清单生成计划，这里用环境变量把 OpenCode 席位机型带入主预检
+                env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}", "OPENCODE_SPECS": seat["modelId"]}
+                with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                        patch.object(worker, "AGENT_USER", ""), patch.object(worker, "PREFLIGHT_SCOPED", True), \
+                        patch.object(worker, "load_route_secret", return_value="fixture"), \
+                        patch.object(worker, "load_registered_routes", return_value=[route]), \
+                        patch.object(worker, "fetch_opencode_balance", return_value=(balance, None)), \
+                        patch.object(w, "report") as report, \
+                        patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
+                    if held:
+                        with self.assertRaises(worker.Cancelled):
+                            w.run_preflight(wd, "r1")
+                    else:
+                        w.run_preflight(wd, "r1")
+                probed = (wd / "probe.json").exists()
+                self.assertEqual(probed, held is not None, "只有兼容路由之外账户的席位才追加探测")
+                self.assertEqual(wait.call_count, int(bool(held)))
+                if probed:
+                    argv = json.loads((wd / "probe.json").read_text(encoding="utf-8"))
+                    self.assertEqual(argv[argv.index("--model") + 1], seat["modelId"])
+                    self.assertFalse((wd / "sota" / "interp-preflight.json").exists(), "定向预检的临时文件用后即清")
+                entry = w.preflight["providers"]["OpenCode"]
+                if held:
+                    self.assertEqual(entry["level"], 2)
+                    self.assertTrue(any(exhausted in line for line in entry["lines"]), entry["lines"])
+                    reason = next(c.kwargs["progress"]["waiting"]["reason"] for c in report.call_args_list if c.args[0] == "wait")
+                    self.assertIn("OpenCode 额度不可用", reason)
+                    self.assertNotIn("官方 API", reason)
+                elif probed:
+                    self.assertLess(entry["level"], 2)
+                    self.assertTrue(any("短请求探测成功" in line for line in entry["lines"]), entry["lines"])
+
     def test_locked_opencode_preflight_cleans_descendants_on_cancel_and_timeout(self):
         binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "originVendor": "zhipu",
                    "upstreamProviderId": "opencode-go", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm"}
