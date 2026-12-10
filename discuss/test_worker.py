@@ -1228,6 +1228,29 @@ class PromptsAndParsing(unittest.TestCase):
                   "403 Forbidden", "404 model not found", "422 Invalid Parameters"):
             self.assertFalse(worker.looks_like_quota_error(s), s)
 
+    def test_zhipu_quota_error_detection(self):
+        # 智谱 GLM Coding Plan 的窗口额度、速率、公平使用与欠费文案进入等待
+        for s in ("[1308][已达到5小时的使用上限。您的限额将在 2026-12-10 18:00 重置]",
+                  '{"error":{"code":"1310","message":"您已达到每周/每月使用上限，您的限额将在 2026-12-14 10:00 重置"}}',
+                  "您的账户已达到速率限制，请您控制请求频率",
+                  "您的账户当前使用模式不符合公平使用策略，请求频率已受到限制",
+                  "您的账户已欠费，请充值后重试"):
+            self.assertTrue(worker.looks_like_quota_error(s), s)
+        # 套餐到期、套餐不含该模型、平台过载与模型不存在不会因等待额度而恢复
+        for s in ("您的 GLM Coding Plan 套餐已到期，暂无法使用，前往官方续订后即可恢复",
+                  "当前订阅套餐暂未开放glm-5.4权限", "该模型当前访问量过大，请您稍后再试",
+                  "模型不存在，请检查模型代码"):
+            self.assertFalse(worker.looks_like_quota_error(s), s)
+
+    def test_opencode_preflight_fatal_leaves_quota_lines_to_wait(self):
+        quota = "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。您的限额将在 18:00 重置]"
+        self.assertIsNone(worker.opencode_preflight_fatal(["本轮 OpenCode 席位机型：zhipuai-coding-plan/glm-5.4", quota]))
+        for fatal in ("机型 m：上游认证失败或未登录：401", "未找到 opencode 命令，该成员无法参与",
+                      "机型 m：探测执行失败：unexpected failure", "机型 m：探测返回错误：model not found"):
+            self.assertEqual(worker.opencode_preflight_fatal([quota, fatal]), fatal)
+        # 认证失效不会因同一行带有额度文案而转为等待
+        self.assertIsNotNone(worker.opencode_preflight_fatal(["上游认证失败或未登录：usage limit reached"]))
+
 
 class CouncilContextDelivery(unittest.TestCase):
     def test_oversize_live_shape_is_rejected_before_launch_and_compact_sources_survive(self):

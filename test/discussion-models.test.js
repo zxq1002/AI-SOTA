@@ -515,6 +515,96 @@ test('OpenCode Go 保存、校验领取和议题冻结使用完整模型 ID 及�
   } finally { db.close(); }
 });
 
+test('GLM Coding Plan 提供方保存为完整模型 ID，来源记为 zhipu:glm，核验席降为 ordinary_required', () => {
+  const { db, models, online } = fixture();
+  try {
+    online(2);
+    const form = input(models, {
+      verifier_runner: 'opencode',
+      verifier_model: 'glm-5.4',
+      verifier_upstream: 'zhipuai-coding-plan',
+      verifier_effort: 'null',
+      'secondary-chair_runner': 'opencode',
+      'secondary-chair_model': 'zhipuai-coding-plan/glm-5.3-flash',
+      'secondary-chair_upstream': 'zhipuai-coding-plan',
+      'secondary-chair_effort': 'high',
+    });
+    // 提供方未登记、机型不属于该厂商或命名空间冲突：一律拒绝，不得凭模型名称收编
+    assert.throws(() => models.save({ ...form, verifier_upstream: 'zhipuai' }, 'admin'), /未知来源/);
+    assert.throws(() => models.save({ ...form, verifier_model: 'kimi-k3.1-pro' }, 'admin'), /未知来源/);
+    assert.throws(() => models.save({ ...form, verifier_model: 'zhipuai/glm-5.4' }, 'admin'), /命名空间.*冲突/);
+
+    // 分栏填写的短模型 ID 与上游同样保存为目录中的完整 ID，供校验、冻结和派发共用
+    const saved = models.save(form, 'admin');
+    const job = models.claim({ protocol: 2 });
+    models.finish({ ...job, inventory: {}, results: ROLES_V2.map((r) => (
+      { id: r.id, status: 'passed', method: 'probe', reason: 'ok' }
+    )) });
+    const t = topic(db);
+    const frozen = models.snapshot(t, { fresh: true });
+    for (const config of [saved, job.config, models.active(), frozen, models.snapshot(t)]) {
+      for (const [role, modelId, effort, policy] of [
+        ['verifier', 'zhipuai-coding-plan/glm-5.4', null, 'ordinary_required'],
+        ['secondary-chair', 'zhipuai-coding-plan/glm-5.3-flash', 'high', 'non_voting'],
+      ]) {
+        const seat = config.council.seats.find((s) => s.id === role);
+        const binding = config.bindings[seat.bindingRef];
+        assert.equal(binding.runnerType, 'opencode');
+        assert.equal(binding.modelId, modelId);
+        assert.equal(binding.upstreamProviderId, 'zhipuai-coding-plan');
+        assert.equal(binding.effort, effort);
+        assert.equal(binding.canonicalOriginKey, 'zhipu:glm');
+        assert.equal(seat.canonicalOriginKey, 'zhipu:glm');
+        assert.equal(seat.votingPolicy, policy);
+      }
+    }
+  } finally { db.close(); }
+});
+
+test('OpenCode 同时登录多个提供方：同一配置混用 OpenCode Go 与 GLM Coding Plan 席位，各自保留完整模型 ID 与真实来源', () => {
+  const { db, models, online } = fixture();
+  try {
+    online(2);
+    const form = input(models, {
+      verifier_runner: 'opencode',
+      verifier_model: 'kimi-k3.1-pro',
+      verifier_upstream: 'opencode-go',
+      verifier_effort: 'high',
+      advisor_runner: 'opencode',
+      advisor_model: 'glm-5.4',
+      advisor_upstream: 'zhipuai-coding-plan',
+      advisor_effort: 'null',
+      'secondary-chair_runner': 'opencode',
+      'secondary-chair_model': 'opencode-go/glm-5.3-flash',
+      'secondary-chair_effort': 'high',
+    });
+    const saved = models.save(form, 'admin');
+    const job = models.claim({ protocol: 2 });
+    models.finish({ ...job, inventory: {}, results: ROLES_V2.map((r) => (
+      { id: r.id, status: 'passed', method: 'probe', reason: 'ok' }
+    )) });
+    const t = topic(db);
+    const frozen = models.snapshot(t, { fresh: true });
+    for (const config of [saved, job.config, models.active(), frozen, models.snapshot(t)]) {
+      // 分栏填写短模型 ID 与上游的席位保存上游字段；只填完整 ID 的席位上游留在命名空间里
+      for (const [role, modelId, upstream, origin, policy] of [
+        ['verifier', 'opencode-go/kimi-k3.1-pro', 'opencode-go', 'moonshot:kimi', 'ordinary_required'],
+        ['advisor', 'zhipuai-coding-plan/glm-5.4', 'zhipuai-coding-plan', 'zhipu:glm', 'ordinary_optional'],
+        ['secondary-chair', 'opencode-go/glm-5.3-flash', null, 'zhipu:glm', 'non_voting'],
+      ]) {
+        const seat = config.council.seats.find((s) => s.id === role);
+        const binding = config.bindings[seat.bindingRef];
+        assert.equal(binding.runnerType, 'opencode');
+        assert.equal(binding.modelId, modelId);
+        assert.equal(binding.upstreamProviderId, upstream);
+        assert.equal(binding.canonicalOriginKey, origin);
+        assert.equal(seat.canonicalOriginKey, origin);
+        assert.equal(seat.votingPolicy, policy);
+      }
+    }
+  } finally { db.close(); }
+});
+
 test('v2 双重异构守卫：强行拦截同厂商/同家族/未知来源反例', () => {
   // 正例
   const validCfg = defaultsV2();
@@ -761,6 +851,37 @@ test('来源守卫：拆解命名空间防绕过，未知 gateway 拒绝投票�
     assert.equal(bareGpt.vendor, 'unknown', '缺少 upstream 且无命名空间的 OpenCode 模型必须判为 unknown');
     assert.equal(bareGpt.assurance, 'unknown');
 
+    // GLM Coding Plan：OpenCode 内置提供方 zhipuai-coding-plan 按真实厂商归属；按量计费的 zhipuai 未登记为准入来源
+    assert.deepEqual(inferOrigin('opencode', 'zhipuai-coding-plan/glm-5.4', 'zhipuai-coding-plan', null),
+      { vendor: 'zhipu', family: 'glm', assurance: 'approved-route' });
+    assert.deepEqual(inferOrigin('opencode', 'glm-5.4', 'zhipuai-coding-plan', null),
+      { vendor: 'zhipu', family: 'glm', assurance: 'approved-route' });
+    assert.equal(inferOrigin('opencode', 'zhipuai-coding-plan/kimi-k3.1-pro', 'zhipuai-coding-plan', null).assurance, 'unknown');
+    assert.equal(inferOrigin('opencode', 'glm-5.4', 'zhipuai', null).assurance, 'unknown');
+
+    // Claude 兼容路由（DeepSeek、OpenCode Go）先按路由登记表解析，不受官方直连收紧影响：
+    // 经路由转发的机型（含 claude-* 别名与通配符）记作登记的真实来源，收紧只管不带路由的绑定
+    const approved = { assurance: 'approved-route' };
+    assert.deepEqual(inferOrigin('claude', 'deepseek-v4-pro', null, 'route-deepseek-compat'), { vendor: 'deepseek', family: 'deepseek', ...approved });
+    assert.deepEqual(inferOrigin('claude', 'claude-sonnet-5-5', null, 'route-deepseek-compat'), { vendor: 'deepseek', family: 'deepseek', ...approved });
+    assert.deepEqual(inferOrigin('claude', 'deepseek-v5-preview', null, 'route-deepseek-compat'), { vendor: 'deepseek', family: 'deepseek', ...approved });
+    assert.deepEqual(inferOrigin('claude', 'glm-5.3', null, 'route-opencode-compat'), { vendor: 'zhipu', family: 'glm', ...approved });
+    assert.deepEqual(inferOrigin('claude', 'kimi-k3.1-pro', null, 'route-opencode-compat'), { vendor: 'moonshot', family: 'kimi', ...approved });
+    assert.deepEqual(inferOrigin('claude', 'claude-haiku-5-5', null, 'route-opencode-compat'), { vendor: 'anthropic', family: 'claude', ...approved });
+
+    // 官方直连执行器只认自家机型：经 CLI 配置换成其他厂商端点的模型不得记作 anthropic:claude / openai:gpt
+    for (const model of ['glm-5.4', 'kimi-k3.1-pro', 'deepseek-v4-pro', 'new-model-2027']) {
+      for (const routeId of [null, 'native']) {
+        assert.deepEqual(inferOrigin('claude', model, null, routeId), { vendor: 'unknown', family: 'unknown', assurance: 'unknown' });
+      }
+      assert.deepEqual(inferOrigin('codex', model, null), { vendor: 'unknown', family: 'unknown', assurance: 'unknown' });
+    }
+    assert.deepEqual(inferOrigin('claude', 'claude-sonnet-5-5[1m]', null, 'native'),
+      { vendor: 'anthropic', family: 'claude', assurance: 'approved-route' });
+    for (const model of ['gpt-6.1-sol', 'o3', 'codex-mini-latest']) {
+      assert.deepEqual(inferOrigin('codex', model, null), { vendor: 'openai', family: 'gpt', assurance: 'approved-route' });
+    }
+
     // 2. 真实 save() 防同厂商绕过复现：质疑席 codex/gpt-6.1-sol，核验席 opencode、modelId=openai/gpt-6.1-sol、未填 upstream
     const bypassForm = {
       protocol: 2,
@@ -917,6 +1038,28 @@ test('兼容路由准入与核验席策略：跨席位路由一致性、显式�
     const verifierSeat = validated.council.seats.find((s) => s.id === 'verifier');
     assert.equal(verifierSeat.votingPolicy, 'ordinary_required');
     assert.equal(verifierSeat.canonicalOriginKey, 'deepseek:deepseek');
+
+    // 4b. OpenCode Go 兼容路由：各席位按登记映射记真实来源；同一配置里的 GLM Coding Plan 席位走 OpenCode 执行器，互不影响
+    const goCfg = defaultsV2();
+    goCfg.id = 'compat-opencode-cfg';
+    goCfg.configId = 'compat-opencode-cfg';
+    for (const bKey of ['binding-host', 'binding-primary-chair', 'binding-verifier']) goCfg.bindings[bKey].routeId = 'route-opencode-compat';
+    goCfg.bindings['binding-host'].modelId = 'claude-haiku-5-5';
+    goCfg.bindings['binding-primary-chair'].modelId = 'kimi-k3.1-pro';
+    goCfg.bindings['binding-verifier'].modelId = 'glm-5.3';
+    goCfg.bindings['binding-advisor'] = {
+      runnerType: 'opencode', modelId: 'zhipuai-coding-plan/glm-5.4', upstreamProviderId: 'zhipuai-coding-plan',
+      effort: null, routeId: 'native', routeRevision: '1',
+    };
+    const checkedGo = checkModelConfig(goCfg);
+    for (const [bKey, origin] of [['binding-host', 'anthropic:claude'], ['binding-primary-chair', 'moonshot:kimi'],
+      ['binding-verifier', 'zhipu:glm'], ['binding-advisor', 'zhipu:glm']]) {
+      assert.equal(checkedGo.bindings[bKey].canonicalOriginKey, origin);
+      assert.equal(checkedGo.bindings[bKey].originAssurance, 'approved-route');
+    }
+    assert.equal(checkedGo.bindings['binding-verifier'].votingPolicy, 'ordinary_required');
+    assert.equal(checkedGo.bindings['binding-verifier'].routeId, 'route-opencode-compat');
+    assert.equal(checkedGo.bindings['binding-advisor'].routeId, null, 'OpenCode 席位不携带 Claude 路由');
 
     // 5. 原生模式下核验席为 strong 策略
     const nativeCfg = defaultsV2();

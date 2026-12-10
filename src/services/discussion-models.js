@@ -108,18 +108,20 @@ export function inferOrigin(runnerType, modelId = '', upstreamProviderId = null,
       }
       return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
     }
-    if ((up && up !== 'anthropic') || mid.startsWith('gpt') || mid.startsWith('gemini') || mid.startsWith('deepseek')) {
-      return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
+    // 官方直连只认 Claude 自家机型：CLI 配置换成其他厂商端点时，其余机型一律 unknown，不得记作 anthropic:claude。
+    if ((!up || up === 'anthropic') && (mid.startsWith('claude') || mid.startsWith('anthropic'))) {
+      return { vendor: 'anthropic', family: 'claude', assurance: 'approved-route' };
     }
-    return { vendor: 'anthropic', family: 'claude', assurance: 'approved-route' };
+    return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
   }
 
   // 2. Codex 执行器：官方通道，面向 OpenAI / GPT
   if (runnerType === 'codex') {
-    if ((up && up !== 'openai') || mid.startsWith('claude') || mid.startsWith('gemini') || mid.startsWith('deepseek')) {
-      return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
+    // 同理只认 OpenAI 自家机型：经 config.toml 换成其他厂商端点的模型不得记作 openai:gpt。
+    if ((!up || up === 'openai') && /^(?:gpt|o\d|codex|chatgpt)/.test(mid)) {
+      return { vendor: 'openai', family: 'gpt', assurance: 'approved-route' };
     }
-    return { vendor: 'openai', family: 'gpt', assurance: 'approved-route' };
+    return { vendor: 'unknown', family: 'unknown', assurance: 'unknown' };
   }
 
   // 3. AGY 执行器：Google 通道，但通过命名空间/模型名准确识别实际模型归属
@@ -169,7 +171,8 @@ export function inferOrigin(runnerType, modelId = '', upstreamProviderId = null,
     if (effectiveUp === 'deepseek' || effectiveUp === 'opencode') {
       if (mid.startsWith('deepseek')) return { vendor: 'deepseek', family: 'deepseek', assurance: 'approved-route' };
     }
-    if (effectiveUp === 'zhipu' || effectiveUp === 'opencode') {
+    // OpenCode 内置的 GLM Coding Plan 提供方 ID 为 zhipuai-coding-plan，与 OpenCode Go 目录一样按真实厂商归属。
+    if (effectiveUp === 'zhipu' || effectiveUp === 'zhipuai-coding-plan' || effectiveUp === 'opencode') {
       if (mid.startsWith('glm')) return { vendor: 'zhipu', family: 'glm', assurance: 'approved-route' };
     }
     if (effectiveUp === 'moonshot' || effectiveUp === 'opencode') {
@@ -910,8 +913,9 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
   for (const [bKey, bObj] of Object.entries(config.bindings)) {
     const ext = extractBindingFields(bObj, { strict: true, label: bKey });
     bObj.runnerType = ext.runnerType;
-    // 新保存的 Go 配置用目录中的完整 ID，供校验、冻结和派发共用。
-    bObj.modelId = saving && ext.runnerType === 'opencode' && ext.upstreamProviderId === 'opencode-go'
+    // 新保存的 Go 与 GLM Coding Plan 配置用目录中的完整 ID，供校验、冻结和派发共用。
+    bObj.modelId = saving && ext.runnerType === 'opencode'
+      && ['opencode-go', 'zhipuai-coding-plan'].includes(ext.upstreamProviderId)
       ? ext.effectiveDispatchModel
       : ext.modelId;
     bObj.effort = ext.effort;

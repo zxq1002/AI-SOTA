@@ -406,6 +406,39 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(account, 'Custom')
         self.assertEqual(plan, '', 'opencode-compat 不得推断 Console 按量计费')
 
+        # OpenCode 内置的 Zhipu AI Coding Plan 集成显示 GLM Coding Plan 订阅；按量计费的 zhipuai 不算订阅
+        zhipu_json = json.dumps([
+            {'id': 'zhipuai-coding-plan', 'name': 'Zhipu AI Coding Plan',
+             'connections': [{'type': 'credential', 'label': 'default', 'method': 'key'}]},
+            {'id': 'zhipuai', 'name': 'Zhipu AI',
+             'connections': [{'type': 'credential', 'label': 'default', 'method': 'key'}]},
+        ])
+        with patch.object(cap, 'command', return_value=(0, zhipu_json)):
+            account, auth, plan = cap.opencode_account('/')
+        self.assertEqual(account, 'Zhipu AI Coding Plan、Zhipu AI')
+        self.assertEqual(auth, 'API Key（已保存）')
+        self.assertEqual(plan, 'GLM Coding Plan 订阅（等级未提供）')
+
+        # auth.json 原生字典映射同样识别；空 connections 不推断订阅
+        with patch.object(cap, 'command', return_value=(0, json.dumps({'zhipuai-coding-plan': {'type': 'api'}}))):
+            self.assertEqual(cap.opencode_account('/')[2], 'GLM Coding Plan 订阅（等级未提供）')
+        zhipu_empty = json.dumps([{'id': 'zhipuai-coding-plan', 'connections': []}])
+        with patch.object(cap, 'command', return_value=(0, zhipu_empty)):
+            self.assertEqual(cap.opencode_account('/'), ('未登录或未配置（opencode auth list 无连接）', '', ''))
+
+        # OpenCode 可同时登录多个提供方：OpenCode Go 订阅与智谱订阅并存时两个订阅都显示，互不覆盖
+        both_json = json.dumps([
+            {'id': 'opencode-go', 'name': 'OpenCode Go',
+             'connections': [{'type': 'credential', 'label': 'API Key', 'method': 'key'}]},
+            {'id': 'zhipuai-coding-plan', 'name': 'Zhipu AI Coding Plan',
+             'connections': [{'type': 'credential', 'label': 'API Key', 'method': 'key'}]},
+        ])
+        with patch.object(cap, 'command', return_value=(0, both_json)):
+            account, auth, plan = cap.opencode_account('/')
+        self.assertEqual(account, 'OpenCode Go、Zhipu AI Coding Plan')
+        self.assertEqual(auth, 'API Key（已保存）')
+        self.assertEqual(plan, 'OpenCode Go 订阅（等级未提供）、GLM Coding Plan 订阅（等级未提供）')
+
         # 显式账号字段优先于通用 label（default/api key 等）
         explicit_json = json.dumps([
             {'id': 'opencode-go', 'name': 'OpenCode Go',

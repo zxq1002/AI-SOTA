@@ -1,6 +1,6 @@
 # 讨论组模型设置
 
-> 版本 v1.45.1 · 更新日期 2026-11-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.60.0 · 更新日期 2026-12-10 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本功能按模型配置方案 v1.2 及七角色解耦方案（Protocol v2）实施。入口：后台「设置 → 讨论组模型」。支持阶段宿主（`host`）、五个 Council 席位（主主持、质疑、顾问、核验、第二主持）与独立 Codex 终审（`final-review`）独立配置执行器（`claude`、`codex`、`agy`、`opencode`）、模型 ID 与思考强度，并支持已登记的 Claude 兼容路由（默认路由定义见 `discuss/claude-routes.default.json`，服务器权威路由表 `/etc/ai-sota-routes.json` 权限 `0644`、长期密钥 `/etc/ai-sota-routes.secrets.json` 权限 `0600`）。persona、职责和通过门槛固定。
 
@@ -28,6 +28,10 @@ Claude 兼容席位（`runnerType=claude` + 已登记兼容路由）由 worker �
 
 Council 席位使用原生 OpenCode Go 时，选择 `opencode` 执行器，模型填目录里的完整 ID，例如 `opencode-go/glm-5.3` 或 `opencode-go/deepseek-v4.1-flash`，上游 Provider 留空或填 `opencode-go`。分栏填写短模型 ID 和 `opencode-go` 也会保存为同一个完整模型 ID，供目录核对、短请求校验和正式派发使用。来源仍按真实厂商和模型家族判定，例如 `zhipu:glm`、`deepseek:deepseek`。目录列出模型后仍须通过现有账号和强度校验。
 
+GLM Coding Plan（智谱官方订阅）同样经 `opencode` 执行器接入：OpenCode 内置提供方 `zhipuai-coding-plan`，在服务器上以模型用户运行 `opencode auth login` 并选择 Zhipu AI Coding Plan 后，目录会列出 `zhipuai-coding-plan/glm-5.4`、`zhipuai-coding-plan/glm-5.3` 与 `zhipuai-coding-plan/glm-5.3-flash`。绑定到哪个席位由本页维护，代码不固定席位；模型可填完整 ID，或分栏填写短模型 ID 与上游 `zhipuai-coding-plan`，保存时统一为完整 ID。来源记为 `zhipu:glm`，核验席使用该来源时投票策略为 `ordinary_required`。目录没有为这些模型登记思考档位，思考强度建议留空（不传档位参数）；按量计费的 `zhipuai` 提供方不在准入名单内。它与 OpenCode Go 席位一样由插件原生派发，没有运行时票源证据；额度检查是每个阶段前的一次真实短请求，只判断可用或不可用，不显示剩余额度。翻译解读审批页的 OpenCode Runner 沿用生效配置中 OpenCode 席位的绑定，席位绑定 GLM 后即可选为单 Runner。
+
+OpenCode 可以同时登录多个提供方，例如 OpenCode Go 订阅与 GLM Coding Plan 订阅并存：同一配置里可以混用两家的模型，席位按完整模型 ID 的命名空间各走各的提供方，账号面板同时列出两个订阅。Claude 执行器的兼容路由（`route-deepseek-compat`、`route-opencode-compat`）不受以上接入影响，仍按路由登记表解析来源，别名机型记作登记的真实来源；来源收紧只针对不带路由的 Claude 原生直连绑定。按范围检查时，Claude 席位走 OpenCode Go 兼容路由而同配置另有 GLM Coding Plan 席位，讨论预检会对后者单独做一次短请求探测，见[讨论执行器](discussion-worker.md)。
+
 ## 保存与校验
 
 保存产生随机版本并进入待校验，不覆盖当前有效配置。执行器空闲时领取校验任务：先读取实际运行账号的模型目录与支持强度，目录接口缺失、字段不足或只能证明客户端支持时才发送短请求。模型列表明确未包含目标（账号范围）或明确不支持所选强度时直接拒绝。Claude 的客户端目录即使在未登录时也可能返回，不能单独证明账号权限。Antigravity 目录暂按客户端能力信息处理：无论是否列出目标模型，都不能单凭目录确认套餐授权，须经短请求验证；明确不支持的强度仍直接拒绝。
@@ -52,7 +56,7 @@ Council 席位使用原生 OpenCode Go 时，选择 `opencode` 执行器，模�
 
 ## 账号、认证及 GCP
 
-账号信息通过隔离启动器以模型用户读取，站点只保存白名单字段，凭据不进入心跳、校验结果或审计。Codex 使用 account/read 与 model/list；Claude 使用初始化元数据与 auth status（使用兼容路由时官方登录状态不适用，执行器按冻结配置校验路由凭据）；Antigravity 使用 `agy models`，实机 `agy 1.5.9` 没有账号、认证或计费查询子命令，后台把账号与套餐显示为“CLI 不提供”，只有服务器以 Google Cloud ADC 认证时才显示认证方式、计费方式、Cloud 项目与区域。兼容路由生效时，提供方账号区块显示生效路由；存在尚未生效的待校验配置时标注“待校验配置路由（尚未生效）”，不冒充当前实际生效版本，已通过并激活的配置仍显示生效路由；不采集路由账号与计费，逐角色路由与上游模型见上方配置。同一配置的 Claude 执行器席位必须使用同一路由，不能混用官方直连与兼容路由。OpenCode 使用 `opencode auth list --format json` 读取已配置集成与凭据方式（不读取凭据内容）：账号显示集成名称，认证显示 API Key/OAuth/环境变量；存在 OpenCode Go 集成时套餐显示订阅（等级 Go/Plus/Teams 由 CLI 未提供），存在 OpenCode Console 集成时显示按量计费；无连接时显示“未登录或未配置”。宿主未固定模型或未报告强度时同样显示未知，不根据模型名称推断套餐。
+账号信息通过隔离启动器以模型用户读取，站点只保存白名单字段，凭据不进入心跳、校验结果或审计。Codex 使用 account/read 与 model/list；Claude 使用初始化元数据与 auth status（使用兼容路由时官方登录状态不适用，执行器按冻结配置校验路由凭据）；Antigravity 使用 `agy models`，实机 `agy 1.5.9` 没有账号、认证或计费查询子命令，后台把账号与套餐显示为“CLI 不提供”，只有服务器以 Google Cloud ADC 认证时才显示认证方式、计费方式、Cloud 项目与区域。兼容路由生效时，提供方账号区块显示生效路由；存在尚未生效的待校验配置时标注“待校验配置路由（尚未生效）”，不冒充当前实际生效版本，已通过并激活的配置仍显示生效路由；不采集路由账号与计费，逐角色路由与上游模型见上方配置。同一配置的 Claude 执行器席位必须使用同一路由，不能混用官方直连与兼容路由。OpenCode 使用 `opencode auth list --format json` 读取已配置集成与凭据方式（不读取凭据内容）：账号显示集成名称，认证显示 API Key/OAuth/环境变量；存在 OpenCode Go 集成时套餐显示订阅（等级 Go/Plus/Teams 由 CLI 未提供），存在 OpenCode Console 集成时显示按量计费，存在 Zhipu AI Coding Plan 集成时显示 GLM Coding Plan 订阅（等级未提供）；无连接时显示“未登录或未配置”。宿主未固定模型或未报告强度时同样显示未知，不根据模型名称推断套餐。
 
 「刷新目录与账号信息」在执行器空闲时采集（议题讨论中会等到讨论结束），时间戳标明数据新旧；页面不会自动更新，需重新载入查看结果。已知账号、套餐、项目或认证方式明确变化时，暂停领取议题并要求重新保存校验；仅查询失败或字段未返回不冒称账号已变化。查询超时、异常或某家返回未知时，保留上次成功采集的账号与目录，标记过期并显示最近成功时间；旧目录仅供参考，不能参与本次可用性或身份变化判断。其他提供方成功采集的数据独立更新，校验任务整体失败时不会激活候选配置。不能识别的身份变化需管理员主动重新校验；不要在议题执行途中切换服务器登录。
 
@@ -70,6 +74,7 @@ GCP 赠金仅提供 [结算控制台入口](https://console.cloud.google.com/bil
 
 ## 更新历史
 
+- 2026-12-10（v1.60.0）：GLM Coding Plan 经 OpenCode 内置提供方 `zhipuai-coding-plan` 接入，席位绑定由后台维护；分栏填写保存为完整模型 ID，来源记为 `zhipu:glm`。Claude 官方直连与 Codex 执行器只认自家机型前缀，经 CLI 配置换成其他厂商端点的模型判为未知来源。账号面板显示 GLM Coding Plan 订阅，OpenCode Go 与 GLM Coding Plan 同时登录时两个订阅都显示；补充多提供方并存与 Claude 兼容路由不受影响的说明。
 - 2026-11-15：补充票源证据与执行器差异：Claude 兼容路由与 codex/agy/opencode 席位的运行时证据链、`seat_origin_proofs` 覆盖范围及切换影响。
 
 - 2026-10-30（v1.33.1）：按钮并入同一行，去掉“更新显示”改为排队提示与重新载入链接；未采集时不逐家显示“未获取”；Antigravity 账号与套餐标为“CLI 不提供”。
