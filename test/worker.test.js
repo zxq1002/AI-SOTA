@@ -41,6 +41,33 @@ test('执行器翻译解读回传：400 禁图直接失败，422 格式错误可
   assert.equal(r.status, 0, r.stderr || r.stdout);
 });
 
+test('端到端：翻译解读禁图 400 只调用一次模型并落库失败，格式 422 返工后成功入库', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async () => {
+  const runCase = async (name, mode, expectedStatus, expectedCalls) => {
+    const s = await setup(`interp-${name}`);
+    s.app.topics.cancel(s.topicId, 'test');
+    const topicId = createInterpTopic(s);
+    writeInterpClaude(join(s.bin, 'claude'), mode, s.log);
+    const w = startInterpHelper(s, mode);
+    const row = await waitFor(() => s.db.get('SELECT * FROM topics WHERE id = :id AND status = :status', {
+      id: topicId, status: expectedStatus,
+    }), 45000);
+    assert.ok(row, `${name} 未进入 ${expectedStatus}：\n${w.output()}`);
+    const calls = existsSync(s.log) ? readFileSync(s.log, 'utf8').split('\n').filter(Boolean).length : 0;
+    assert.equal(calls, expectedCalls, `${name} 模型调用次数`);
+    if (expectedStatus === 'failed') {
+      assert.equal(row.result_md, null);
+      const event = s.db.get("SELECT message FROM topic_events WHERE topic_id = :id AND kind = 'error' ORDER BY id DESC LIMIT 1", { id: topicId });
+      assert.match(event?.message || '', /内联.*图片|INLINE_IMAGE_NOT_ALLOWED|站点拒绝|停用/);
+    } else {
+      assert.match(row.result_md || '', /```en/);
+      const drafts = s.db.all("SELECT id FROM drafts WHERE json_extract(meta, '$.topicKind') = 'interpretation'");
+      assert.equal(drafts.length, 1, '成功后应生成一条待审核草稿');
+    }
+  };
+  await runCase('400', '400', 'failed', 1);
+  await runCase('422', '422', 'completed', 2);
+});
+
 // 执行器按站点附加规约核对终稿时移植了站点 isHistoryTitle 的内置词表部分：两边判定必须一致，否则核对通过的过程记录仍会向读者显示
 test('执行器的更新历史标题识别与站点内置规则一致', { skip: !hasPython && '未安装 python3' }, async () => {
   const { isHistoryTitle } = await import('../src/lib/doc-history.js');
@@ -239,6 +266,109 @@ async function waitFor(fn, ms = 20000) {
     await new Promise((ok) => setTimeout(ok, 100));
   }
   return null;
+}
+
+function createInterpTopic(s) {
+  const created = s.app.topics.createInterpretation({
+    title: '翻译解读端到端', body: '', email: 'interp@example.com',
+    sourceUrl: 'https://example.com/article', sourceUrlNorm: 'https://example.com/article',
+    sourceItemKey: 'item-1', sourceSnapshot: {
+      sourceUrl: 'https://example.com/article', itemTitle: 'Example', briefingSlug: 'b', briefingTitle: 'B',
+    },
+  });
+  s.db.run("UPDATE topics SET status = 'pending' WHERE id = :id", { id: created.topic.id });
+  s.app.topics.approve(created.topic.id, 'test', {
+    runner: 'claude',
+    runnerOptions: [{
+      runnerType: 'claude', enabled: true,
+      binding: { modelId: 'claude-test', effort: null, routeId: 'native', originVendor: 'anthropic', modelFamily: 'claude' },
+    }],
+  });
+  return created.topic.id;
+}
+
+function startInterpHelper(s, mode) {
+  const helper = `
+import json, os, sys
+sys.path.insert(0, os.environ['WORKER_ROOT'])
+sys.path.insert(0, os.path.join(os.environ['WORKER_ROOT'], 'discuss'))
+import worker
+worker.CLAUDE_BIN = os.environ['FAKE_CLAUDE']
+worker.fetch_interpretation_source = lambda *a, **k: {
+    'ok': True, 'method': 'test',
+    'body': 'Example title\\n\\n' + 'This is a long English article body for interpretation. ' * 40,
+}
+worker.Worker.run_interpretation_preflight = lambda self, *a, **k: None
+if os.environ.get('FAKE_INTERP_MODE') == '422':
+    real_check = worker.check_interpretation_fences
+    state = {'n': 0}
+    def fake_check(text, lang):
+        state['n'] += 1
+        if state['n'] == 1:
+            return True, '', {}, text
+        return real_check(text, lang)
+    worker.check_interpretation_fences = fake_check
+res = worker.api('POST', '/internal/worker/claim', {
+    'modelConfigProtocol': 2, 'interpretationProtocol': 1,
+    'readiness': {'runners': {'claude': True}, 'claudeNativeLoggedIn': True},
+})
+topic = res.get('topic')
+if not topic:
+    print('NO_TOPIC ' + json.dumps(res, ensure_ascii=False))
+    sys.exit(2)
+w = worker.Worker()
+w.run_topic(topic, generation=res.get('maintenanceGeneration'), lease_token=res.get('leaseToken'))
+`;
+  const proc = spawn(pythonBin, ['-c', helper], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PATH: `${s.bin}:${dirname(pythonBin)}:/usr/bin:/bin`,
+      HOME: s.home, DISCUSS_HOME: s.discussHome,
+      SOTA_API: `http://127.0.0.1:${s.app.server.address().port}`,
+      DISCUSS_WORKER_TOKEN: 'wt-e2e',
+      WORKER_ROOT: ROOT, FAKE_CLAUDE: join(s.bin, 'claude'),
+      FAKE_INTERP_MODE: mode, FAKE_INTERP_LOG: s.log,
+      CLAUDE_BIN: join(s.bin, 'claude'),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  proc.stdout.on('data', (b) => { out += b; });
+  proc.stderr.on('data', (b) => { out += b; });
+  cleanups.push(() => { if (proc.exitCode === null) proc.kill('SIGTERM'); });
+  return { proc, output: () => out };
+}
+
+function writeInterpClaude(bin, mode, logPath) {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  const valid = '# 解读\n\n```en\nEnglish interpretation body.\n```\n\n```zh\n中文对照正文。\n```\n';
+  const image = '# 解读\n\n```en\nEnglish interpretation body.\n\n![图](data:image/png;base64,' + png + ')\n```\n\n```zh\n中文对照正文。\n```\n';
+  const script = `#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if args and args[0] == '--version':
+    print('9.9.9'); sys.exit(0)
+if args[:2] == ['auth', 'status']:
+    print(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'email': 'interp@example.com', 'subscriptionType': 'max'})); sys.exit(0)
+log = ${JSON.stringify(logPath)}
+calls = 0
+try:
+    calls = len([x for x in open(log).read().splitlines() if x])
+except OSError:
+    calls = 0
+open(log, 'a').write('report\\n')
+mode = ${JSON.stringify(mode)}
+if mode == '400':
+    text = ${JSON.stringify(image)}
+elif mode == '422' and calls == 0:
+    text = '# 短稿\\n\\n这是中文短稿。\\n'
+else:
+    text = ${JSON.stringify(valid)}
+print(json.dumps({'is_error': False, 'result': text}, ensure_ascii=False))
+`;
+  writeFileSync(bin, script);
+  chmodSync(bin, 0o755);
 }
 
 test('端到端：报告再次审议把完整快照交给各阶段，通过后更新原报告', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {

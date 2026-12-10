@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ALLOWED_IMAGE_MIMES, INLINE_IMAGE_DEFAULTS, parseDataImageUri,
   inspectMarkdownInlineImages, validateInlineImagePolicy, stripInlineImages, inlineImageProtectedRanges,
+  inlineImageDataUriRanges,
 } from '../src/lib/inline-images.js';
 
 const PREFIX = {
@@ -14,6 +15,10 @@ const PREFIX = {
 
 function dataUri(mime, bytes = PREFIX[mime]) {
   return `data:${mime};base64,${Buffer.from(bytes).toString('base64')}`;
+}
+
+function pngOfSize(extra) {
+  return dataUri('image/png', Buffer.concat([PREFIX['image/png'], Buffer.alloc(extra, 0x41)]));
 }
 
 test('parseDataImageUri：4 种白名单 MIME、大小写与魔数', () => {
@@ -130,12 +135,13 @@ test('stripInlineImages：保留替代文字、普通链接与代码，移除图
   assert.ok(content.includes(`\`<img src="${png}">\``), '行内代码示例保留');
 });
 
-test('inspect：原始 HTML 引号内 >、data-src 与多行标签不能绕过', () => {
+test('inspect：原始 HTML 引号内 >、data-src 与解析器实际产出的多行标签不能绕过', () => {
   const svg = 'data:image/svg+xml;base64,' + Buffer.from('<svg/>').toString('base64');
   const docs = [
     `<img data-src="https://example.com/a.png" src="${svg}">`,
     `<img alt="a>b" src="${svg}">`,
-    `<img\n alt="multi"\n src="${svg}"\n>`,
+    // 解析器把整个 div 作为 html_block，内部跨行 img 是真实 HTML。
+    `<div>\n<img\n alt="multi"\n src="${svg}"\n>\n</div>`,
   ];
   for (const doc of docs) {
     const info = inspectMarkdownInlineImages(doc);
@@ -143,6 +149,10 @@ test('inspect：原始 HTML 引号内 >、data-src 与多行标签不能绕过',
     assert.equal(info.images[0].parsed.ok, false);
     assert.equal(info.images[0].parsed.code, 'unsupported_mime');
   }
+  // 解析器不产出 HTML token 的跨行写法只是正文文本，渲染器不会生成 <img>，不得误报。
+  const png = dataUri('image/png');
+  assert.equal(inspectMarkdownInlineImages(`<img\n alt="multi"\n src="${png}"\n>`).hasImages, false);
+  assert.equal(inspectMarkdownInlineImages(`正文 <img alt="示例\n> 引用\n" src="${png}">`).hasImages, false);
 });
 
 test('inspect：front matter 不参与图片识别，docBytes 按完整原文计算', () => {
@@ -163,10 +173,12 @@ test('stripInlineImages：多行 HTML、尖括号目标、非 image data 与缩�
     '',
     '![b](data:text/html;base64,PGI+)',
     '',
+    '<div>',
     '<img',
     ' alt="multi"',
     ` src="${png}"`,
     '>',
+    '</div>',
     '',
     `    ![code](${png})`,
   ].join('\n');
@@ -254,6 +266,153 @@ test('inlineImageProtectedRanges：只保护共享语法识别出的真实图片
   const htmlRanges = inlineImageProtectedRanges(html);
   assert.equal(htmlRanges.length, 1);
   assert.equal(html.slice(htmlRanges[0][0], htmlRanges[0][1]).replace(/\s+/g, ''), png.split(',')[1]);
+});
+
+test('inspect：跨块、引用块、列表、分隔线与代码围栏中的伪多行标签不误报', () => {
+  const png = dataUri('image/png');
+  const docs = [
+    `正文 <img alt="示例\n> 引用\n" src="${png}">`,
+    `正文 <img alt="示例\n- 列表\n" src="${png}">`,
+    `正文 <img alt="示例\n---\n" src="${png}">`,
+    `正文 <img alt="示例\r\n\r\n" src="${png}">`,
+    `正文 <img alt="示例\n\`\`\`\n" src="${png}">\n\`\`\``,
+    `正文 \\<img src="${png}">`,
+    `<img\n alt="multi"\n src="${png}"\n>`,
+  ];
+  for (const doc of docs) {
+    assert.equal(inspectMarkdownInlineImages(doc).hasImages, false, doc);
+  }
+  // 解析器实际产出 html_block 的跨行标签仍是真实图片。
+  assert.equal(inspectMarkdownInlineImages(`<div>\n<img\n alt="x"\n src="${png}"\n>\n</div>`).hasImages, true);
+});
+
+test('inspect：原始 HTML 图片属性协议名内的控制字符仍按 data 图片识别', () => {
+  const png = dataUri('image/png');
+  const doc = `<img src="d\u0001ata:image/png;base64,${png.split(',')[1]}">`;
+  const info = inspectMarkdownInlineImages(doc);
+  assert.equal(info.hasImages, true);
+  assert.equal(info.images[0].parsed.ok, true);
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 1);
+});
+
+test('inspect：紧贴段落的伪引用定义不被当作真实定义', () => {
+  const png = dataUri('image/png');
+  assert.equal(inspectMarkdownInlineImages(`正文\n[r]: ${png}\n`).hasImages, false);
+  assert.equal(stripInlineImages(`正文\n[r]: ${png}\n`).stripped, 0);
+});
+
+test('inspect：脚注续段、缩进代码与分隔线打断段落时不误报', () => {
+  const png = dataUri('image/png');
+  const docs = [
+    `正文 <img alt="x\n\n[^1]: 脚注\n" src="${png}">`,
+    `    <img alt="x\n    src="${png}">`,
+    `正文 <img alt="x\n\n---\n" src="${png}">`,
+    `正文 \\<img alt="x\n\n> 引用\n" src="${png}">`,
+  ];
+  for (const doc of docs) assert.equal(inspectMarkdownInlineImages(doc).hasImages, false, doc);
+});
+
+test('inlineImageProtectedRanges / strip：同段行内代码示例不覆盖真实图片', () => {
+  const png = dataUri('image/png');
+  const doc = `\`<img src="${png}">\` <img src="${png}">`;
+  const codeEnd = doc.indexOf('`', 1) + 1;
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 1);
+  assert.ok(ranges[0][0] >= codeEnd, '保护区间必须落在真实图片上');
+  assert.equal(doc.slice(...ranges[0]).replace(/\s+/g, ''), png.split(',')[1]);
+  const stripped = stripInlineImages(doc);
+  assert.ok(stripped.content.includes(`\`<img src="${png}">\``), '行内代码示例逐字节保留');
+  assert.ok(!stripped.content.split('`')[2].includes(';base64,'), '真实图片已剥离');
+  assert.equal(stripped.stripped, 1);
+});
+
+test('strip / protect：双语围栏局部引用不污染正文外部链接，同名引用互不覆盖', () => {
+  const pngA = pngOfSize(5);
+  const pngB = pngOfSize(9);
+  const doc = [
+    '[外链][r] 与 [普通外链][link]',
+    '',
+    '```en',
+    `![en][r]`,
+    '',
+    `[r]: ${pngA}`,
+    '```',
+    '',
+    '```zh',
+    `![zh][r]`,
+    '',
+    `[r]: ${pngB}`,
+    '```',
+    '',
+    '[r]: https://example.com',
+    '[link]: https://example.org',
+  ].join('\n');
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 2, '两侧同名 data 引用各自保护自己的载荷');
+  assert.ok(doc.slice(...ranges[0]).startsWith('iVBOR'));
+  assert.ok(doc.slice(...ranges[1]).startsWith('iVBOR'));
+  assert.notEqual(doc.slice(...ranges[0]), doc.slice(...ranges[1]));
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 4, '两侧各一张图片 + 各一条引用定义');
+  assert.ok(content.includes('[外链][r]'), '正文外部链接不得被围栏局部 data 引用降级');
+  assert.ok(content.includes('[r]: https://example.com'));
+  assert.ok(content.includes('[普通外链][link]'));
+});
+
+test('strip / protect：引用块内的双语围栏按行映射定位', () => {
+  const png = dataUri('image/png');
+  const doc = [
+    '> ```en',
+    '> ![x][r]',
+    '>',
+    `> [r]: ${png}`,
+    '> ```',
+    '> ```zh',
+    '> ![y][r]',
+    '>',
+    `> [r]: ${png}`,
+    '> ```',
+  ].join('\n');
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 2);
+  for (const range of ranges) assert.equal(doc.slice(...range).replace(/\s+/g, ''), png.split(',')[1]);
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 4);
+  assert.ok(!content.includes(';base64,'));
+  assert.ok(content.includes('> x') && content.includes('> y'));
+});
+
+test('inlineImageDataUriRanges：完整 URI 覆盖协议前缀空格与实体分隔符', () => {
+  const png = dataUri('image/png');
+  const spaced = png.replace('data:', 'data: ');
+  const spacedDoc = `<img src="${spaced}"> 邻接敏感词`;
+  const spacedRanges = inlineImageDataUriRanges(spacedDoc);
+  assert.equal(spacedRanges.length, 1);
+  assert.equal(spacedDoc.slice(...spacedRanges[0]), spaced);
+  for (const comma of ['&#44;', '&#000044;', '&#x2c;', '&comma;']) {
+    const entity = png.replace(',', comma);
+    const entityDoc = `<img src="${entity}">`;
+    const ranges = inlineImageDataUriRanges(entityDoc);
+    assert.equal(ranges.length, 1, comma);
+    assert.equal(entityDoc.slice(...ranges[0]), entity, comma);
+    const payload = inlineImageProtectedRanges(entityDoc);
+    assert.equal(payload.length, 1, comma);
+    assert.equal(entityDoc.slice(...payload[0]).replace(/&#?[a-z0-9]+;?/gi, (m) => (m === comma ? ',' : m)).includes('iVBOR'), true);
+  }
+});
+
+test('inspect：重复引用超限时在首个超限 token 后停止访问', () => {
+  const png = pngOfSize(40);
+  const doc = `![a][r] ![b][r] ![c][r]\n\n[r]: ${png}\n`;
+  const visitLog = [];
+  const info = inspectMarkdownInlineImages(doc, {
+    maxExpandedBytes: Buffer.byteLength(png, 'utf8') + 10,
+    visitLog,
+  });
+  assert.equal(info.overflow, true);
+  assert.equal(visitLog.length, 2, '第一个在预算内、第二个超限后不再访问第三个');
+  assert.deepEqual(visitLog, [png, png]);
 });
 
 test('默认设置常量与单张/总上限默认值', () => {

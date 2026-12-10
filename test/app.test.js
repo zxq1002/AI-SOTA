@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
+import { RENDER_REV } from '../src/lib/markdown.js';
 import { GROUP } from '../src/content/group.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'report-site-'));
@@ -41,6 +42,10 @@ const adminPost = (url, form, extra = {}) => app.inject({
   method: 'POST', url, cookies: { rs_sess: adminCookie }, headers: { 'content-type': 'application/x-www-form-urlencoded', ...extra },
   payload: new URLSearchParams({ _csrf: csrf, ...form }).toString(),
 });
+const flashOf = (res) => {
+  const c = (res.cookies || []).find((cookie) => cookie.name === 'rs_flash');
+  return c ? JSON.parse(Buffer.from(c.value, 'base64url').toString()) : null;
+};
 
 // 报告域页面统一断言：分别提取桌面顶栏、窄屏折叠菜单与报告二级标签，避免跨 </nav> 假绿
 function assertReportNavShell(body, label, { activeHref, draftTotal = 0 } = {}) {
@@ -429,7 +434,91 @@ test('内联图片：调低上限后历史版本公开/恢复与重新上架被�
   await adminPost('/admin/settings/inline-images', { maxImageKB: '1024', maxDocKB: '5120' });
 });
 
-test('紧急禁图：页面与原文不可绕过，设置页不能顺带复开，重复执行续跑', async () => {
+test('内联图片：暂存上线与补充脱敏超限时事务回滚，旧暂存版本可经审核页修复', async () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const small = `data:image/png;base64,${pngBytes.toString('base64')}`;
+  const big = `data:image/png;base64,${Buffer.concat([pngBytes, Buffer.alloc(80 * 1024, 0x41)]).toString('base64')}`;
+  const createReport = (title, body, slug, extra = {}) => {
+    const draft = app.store.createDraft({
+      sourceName: `${title}-v1.0.md`, raw: `# ${title}\n\n${body}\n`, origin: 'web',
+      overrides: { target: 'new', title, slug, category: 'external', visibility: 'public', ...extra }, actor: 'test',
+    });
+    return app.store.commitDraft(draft.id, { publish: true }, 'test').report;
+  };
+  const createStaged = (report, body, title) => {
+    const draft = app.store.createDraft({
+      sourceName: `${title}-v1.1.md`, raw: `# ${title}\n\n${body}\n`, origin: 'web',
+      overrides: { target: report.id, title, stage: true }, actor: 'test',
+    });
+    return app.store.commitDraft(draft.id, { stage: true }, 'test').version;
+  };
+
+  // 1) 暂存版本在降限后上线：409 回滚，当前版本、暂存状态、版本数与报告元数据均不变。
+  const promoteReport = createReport('暂存上线回滚', `当前版本\n\n![小图](${small})`, 'promote-rollback');
+  const staged = createStaged(promoteReport, `暂存大图\n\n![大图](${big})`, '暂存上线回滚');
+  const stagedBefore = db.get('SELECT seq, staged, staged_meta, content FROM versions WHERE id = :id', { id: staged.id });
+  const reportBefore = db.get('SELECT title, current_version_id FROM reports WHERE id = :id', { id: promoteReport.id });
+  const versionCountBefore = db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: promoteReport.id }).n;
+  await adminPost('/admin/settings/inline-images', { maxImageKB: '64', maxDocKB: '5120' });
+  const promote = await adminPost(`/admin/versions/${staged.id}/promote`, {});
+  assert.equal(promote.statusCode, 303);
+  assert.match(flashOf(promote)?.text || '', /内联图片|超过|上限/);
+  assert.deepEqual(db.get('SELECT title, current_version_id FROM reports WHERE id = :id', { id: promoteReport.id }), reportBefore);
+  assert.deepEqual(db.get('SELECT seq, staged, staged_meta, content FROM versions WHERE id = :id', { id: staged.id }), stagedBefore);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: promoteReport.id }).n, versionCountBefore);
+  await adminPost('/admin/settings/inline-images', { maxImageKB: '1024', maxDocKB: '5120' });
+
+  // 2) 补充脱敏后正文仍超限：409 回滚正文脱敏、元数据修改与新版本。
+  const rescanReport = createReport('补充脱敏回滚', `![大图](${big})`, 'rescan-rollback');
+  // 建稿时会先脱敏；这里直接写回含手机号的当前版本，模拟补充脱敏确实产生正文替换。
+  db.run('UPDATE versions SET content = :content WHERE id = :id', {
+    content: `# 补充脱敏回滚\n\n电话 13812345678\n\n![大图](${big})\n`, id: rescanReport.current_version_id,
+  });
+  db.run('UPDATE reports SET title = :t, summary = :s WHERE id = :id', {
+    t: '电话 13812345678', s: '电话 13812345678', id: rescanReport.id,
+  });
+  const rescanReportBefore = db.get('SELECT title, summary, current_version_id FROM reports WHERE id = :id', { id: rescanReport.id });
+  const rescanVersionBefore = db.get('SELECT content, redactions FROM versions WHERE id = :id', { id: rescanReport.current_version_id });
+  const rescanCountBefore = db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: rescanReport.id }).n;
+  await adminPost('/admin/settings/inline-images', { maxImageKB: '64', maxDocKB: '5120' });
+  const rescan = await adminPost(`/admin/rescan/${rescanReport.id}/apply`, {});
+  assert.equal(rescan.statusCode, 303);
+  assert.match(flashOf(rescan)?.text || '', /内联图片|超过|上限/);
+  assert.deepEqual(db.get('SELECT title, summary, current_version_id FROM reports WHERE id = :id', { id: rescanReport.id }), rescanReportBefore);
+  assert.deepEqual(db.get('SELECT content, redactions FROM versions WHERE id = :id', { id: rescanReport.current_version_id }), rescanVersionBefore);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: rescanReport.id }).n, rescanCountBefore);
+
+  // 3) 资格 0 的旧暂存版本首次拉稿不能被含图正文卡死；移除图片后可重新提交。
+  const legacyReport = createReport('旧暂存修复', '当前正文', 'legacy-staged-fix');
+  const legacyStaged = createStaged(legacyReport, '旧暂存正文', '旧暂存修复');
+  db.run('UPDATE versions SET content = :content, allow_data_images = 0, render_rev = 0 WHERE id = :id', {
+    content: `# 旧暂存修复\n\n旧暂存正文\n\n![旧图](${small})\n`, id: legacyStaged.id,
+  });
+  const fixedDraft = app.store.draftFromStaged(legacyStaged.id, 'test');
+  assert.ok(fixedDraft?.id, '旧暂存版本必须能生成审核草稿');
+  assert.equal(fixedDraft.meta.allowDataImages, false);
+  app.store.updateDraftContent(fixedDraft.id, '# 旧暂存修复\n\n移除旧图后的正文\n', 'test');
+  const fixed = app.store.commitDraft(fixedDraft.id, { stage: true }, 'test');
+  assert.equal(fixed.version.seq >= legacyStaged.seq, true);
+  const fixedRow = db.get('SELECT content, allow_data_images, staged FROM versions WHERE id = :id', { id: fixed.version.id });
+  assert.equal(fixedRow.allow_data_images, 0);
+  assert.equal(fixedRow.staged, 1);
+  assert.ok(!fixedRow.content.includes(';base64,'));
+
+  await adminPost('/admin/settings/inline-images', { maxImageKB: '1024', maxDocKB: '5120' });
+});
+
+test('紧急禁图：页面/历史原文/草稿与新上传均被阻断，重复执行只续跑剩余版本', async () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const png = `data:image/png;base64,${pngBytes.toString('base64')}`;
+  const pending = app.store.createDraft({
+    sourceName: '禁图前已合格草稿.md',
+    raw: `# 禁图前草稿\n\n![图](${png})\n`,
+    origin: 'web',
+    overrides: { target: 'new', slug: 'disabled-pending-draft' },
+    actor: 'test',
+  });
+  const versionsBefore = db.get('SELECT COUNT(*) AS n FROM versions').n;
   const first = app.store.disableInlineImages('test');
   assert.equal(first.policy.enabled, false);
   const raw = await app.inject('/r/inline-image-report/raw.md');
@@ -438,12 +527,61 @@ test('紧急禁图：页面与原文不可绕过，设置页不能顺带复开�
   const page = await app.inject('/r/inline-image-report');
   assert.equal(page.statusCode, 200);
   assert.ok(!/<img[^>]+data:image/i.test(page.body), '渲染缓存中的内联图已剥离');
-  // 已禁用时再次执行只续跑未完成的重渲染，不会重置全部版本
+
+  // 已公开的含图历史版本：下载与内容协商都必须返回 503 + no-store。
+  const report = db.get("SELECT id, current_version_id FROM reports WHERE slug = 'inline-image-report'");
+  const history = db.get(`SELECT id, seq FROM versions WHERE report_id = :rid AND id != :cur AND content LIKE '%data:image%' ORDER BY seq DESC LIMIT 1`,
+    { rid: report.id, cur: report.current_version_id });
+  assert.ok(history, '需要一条含图历史版本');
+  db.run('UPDATE versions SET public_visible = 1 WHERE id = :id', { id: history.id });
+  const histRaw = await app.inject(`/r/inline-image-report/v/${history.seq}/raw.md`);
+  assert.equal(histRaw.statusCode, 503);
+  assert.match(histRaw.headers['cache-control'], /no-store/);
+  const histMd = await app.inject({ url: `/r/inline-image-report/v/${history.seq}`, headers: { accept: 'text/markdown' } });
+  assert.equal(histMd.statusCode, 503);
+  assert.match(histMd.headers['cache-control'], /no-store/);
+
+  // 真实的已上架无图报告仍可下载，不能再用不存在的 slug 以 404 假绿。
+  const plain = await app.inject({ url: `/r/${encodeURIComponent('测试报告')}`, headers: { accept: 'text/markdown' } });
+  assert.equal(plain.statusCode, 200);
+  assert.match(plain.headers['content-type'], /text\/markdown/);
+  assert.ok(!plain.body.includes('data:image'));
+
+  // 禁图期间，禁图前已合格的草稿也不能提交含图正文。
+  await assert.rejects(
+    async () => app.store.commitDraft(pending.id, { publish: true }, 'test'),
+    (error) => error.status === 400 && error.code === 'INLINE_IMAGE_DISABLED',
+  );
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM versions').n, versionsBefore);
+
+  // 新上传含图正文同样被拒绝且不建草稿。
+  const boundary = '----disabled';
+  const part = (name, value) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+  const upload = await app.inject({
+    method: 'POST', url: '/admin/upload', cookies: { rs_sess: adminCookie },
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    payload: part('_csrf', csrf) + part('paste_name', '禁图上传.md') + part('paste', `# 禁图上传\n\n![图](${png})\n`) + `--${boundary}--\r\n`,
+  });
+  assert.equal(upload.statusCode, 303);
+  assert.match(flashOf(upload)?.text || '', /停用|移除图片/);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM drafts WHERE source_name = '禁图上传.md'").n, 0);
+
+  // 已禁用时再次执行只续跑 render_rev 落后的版本，不重置全部版本。
+  const versions = db.all('SELECT id FROM versions ORDER BY id LIMIT 2');
+  db.run('UPDATE versions SET render_rev = 0, html = :html WHERE id = :id', { html: 'SENTINEL', id: versions[0].id });
+  db.run('UPDATE versions SET render_rev = :rev, html = :html WHERE id = :id', { rev: RENDER_REV, html: 'KEEP', id: versions[1].id });
   const again = app.store.disableInlineImages('test');
   assert.equal(again.disabled, false);
+  assert.ok(again.rerendered >= 1);
+  assert.notEqual(db.get('SELECT html FROM versions WHERE id = :id', { id: versions[0].id }).html, 'SENTINEL');
+  assert.equal(db.get('SELECT html FROM versions WHERE id = :id', { id: versions[1].id }).html, 'KEEP', '已完成版本不重复重建');
+
+  // 设置页只调整上限，不能顺带复开。
   await adminPost('/admin/settings/inline-images', { maxImageKB: '1024', maxDocKB: '5120' });
   assert.equal(app.store.inlineImagePolicy().enabled, false, '设置页不会顺带重新启用');
+
   // 恢复启用并重建缓存，避免影响后续共享用例
+  app.store.deleteDraft(pending.id, 'test');
   const policy = JSON.parse(db.getMeta('inline_image_policy'));
   db.setMeta('inline_image_policy', JSON.stringify({ ...policy, enabled: true }));
   db.run('UPDATE versions SET render_rev = 0');

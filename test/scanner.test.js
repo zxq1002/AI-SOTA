@@ -111,6 +111,25 @@ test('只有真实图片载荷进入保护区：代码示例与载荷后紧邻�
   assert.ok(scan(adjacent, builtin).hits.some((h) => h.ruleKey === 'cloud_access_key'));
 });
 
+test('内联图片前缀空格/实体分隔符不破坏脱敏，邻近敏感词仍命中', () => {
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  const awsKey = 'AKIA' + 'IOSFODNN7EXAMPLE';
+  const variants = [
+    png.replace('data:', 'data: '),
+    png.replace(',', '&#44;'),
+    png.replace(',', '&#0000044;'),
+    png.replace(',', '&#x2c;'),
+  ];
+  for (const uri of variants) {
+    const text = `<img src="${uri}"> ${awsKey}`;
+    const r = scan(text, builtin);
+    assert.ok(r.hits.some((h) => h.ruleKey === 'cloud_access_key'), uri);
+    const { content } = applyDecisions(text, r.hits);
+    assert.ok(content.includes(uri), `图片原文逐字节保持：${uri}`);
+    assert.ok(content.includes('AKIA[已脱敏]'), uri);
+  }
+});
+
 test('正则校验', () => {
   assert.match(validatePattern('regex', '('), /正则语法错误/);
   assert.match(validatePattern('regex', 'a*'), /空字符串/);

@@ -424,6 +424,32 @@ test('内联 data 图片：文档预算按完整原文（含 front matter）计�
   assert.equal(r.strippedImages, 1);
 });
 
+test('内联 data 图片：重复引用只规范化一次，预算耗尽后的控制字符/NBSP 仍被剥离', () => {
+  const md = `![a][r] ![b][r] ![c][r]\n\n[r]: ${PNG_URI}\n`;
+  const r = renderMarkdown(md, {
+    allowDataImages: true,
+    audit: true,
+    imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes: Buffer.byteLength(md) + Buffer.byteLength(PNG_URI) * 3 },
+  });
+  assert.equal(r.imageNormalizations, 1, '同一原始 URI 只规范化一次');
+  assert.equal((r.html.match(/<img src="data:image\/png/g) || []).length, 3);
+
+  const control = PNG_URI.replace('data:', 'd\u0001ata:');
+  const nbsp = `\u00a0${PNG_URI}`;
+  for (const uri of [control, nbsp]) {
+    const allowed = renderMarkdown(`<img src="${uri}" alt="h">`, { allowDataImages: true });
+    assert.match(allowed.html, /<img src="data:image\/png;base64,[^"]+" alt="h" loading="lazy"\s*\/?>/, JSON.stringify(uri));
+    const refs = Array.from({ length: 6 }, (_, i) => `![r${i}][r]`).join(' ');
+    const exhaustedDoc = `${refs} <img src="${uri}" alt="h">\n\n[r]: ${PNG_URI}\n`;
+    const stripped = renderMarkdown(exhaustedDoc, {
+      allowDataImages: true,
+      imageLimits: { maxImageBytes: 1024 * 1024, maxDocBytes: Buffer.byteLength(exhaustedDoc) },
+    });
+    assert.ok(!stripped.html.includes('d\u0001ata:') && !stripped.html.includes(`\u00a0${PNG_URI}`), JSON.stringify(uri));
+    assert.ok(stripped.strippedImages >= 1, JSON.stringify(uri));
+  }
+});
+
 test('内联 data 图片：双语对照块同样受预算约束', () => {
   // 两个对照块各含一个引用定义、各重复引用两次：原文只含两份 URI，但展开后共 4 次，
   // 令 maxDocBytes 恰好只容得下 3 次展开，验证 en/zh 内部渲染共享同一预算。

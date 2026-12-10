@@ -9,7 +9,7 @@ import { parseFrontMatterSafe } from './front-matter.js';
 import { esc } from './html.js';
 import { plainText, countWords, normTitle } from './meta.js';
 import { applyHistory, removeLines, frontMatterKeepsHistory, dropTitleHeading } from './doc-history.js';
-import { parseDataImageUri, normalizeImageSrc, INLINE_IMAGE_DEFAULTS } from './inline-images.js';
+import { parseDataImageUri, normalizeImageSrc, isDataImageSrc, INLINE_IMAGE_DEFAULTS } from './inline-images.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
 // 9：en/zh 成对围栏渲染为中英对照双栏（bi-pair）
@@ -97,6 +97,7 @@ function imageStateFor(opts = {}) {
     maxDocBytes,
     usedBytes: 0,
     strippedImages: 0,
+    normalizations: 0,
     uriCache: new Map(),
     // 每次渲染随机生成，Markdown 自己产出的图片带此标记；原始 HTML 无法预测，
     // 因此不能靠静态属性名伪造“已计费”状态。
@@ -108,21 +109,30 @@ function imageStateFor(opts = {}) {
 // 但仍按出现次数计费。预算耗尽后不再对后续完整 URI 做规范化/解码。
 function budgetVerdict(uri, state) {
   const raw = String(uri ?? '');
-  const normalized = normalizeImageSrc(raw);
-  const looksData = /^data:/i.test(normalized);
-  if (!state || !state.allowDataImages) return looksData ? { ok: false, data: true } : { ok: true, data: false, src: normalized };
-  let cached = state.uriCache.get(raw);
-  if (!cached) {
-    // 预算已耗尽时仍按归一化后的协议判定，避免控制字符绕过。
-    if (state.usedBytes >= state.maxDocBytes) {
-      if (looksData) return { ok: false, data: true };
-      return { ok: true, data: false, src: normalized };
-    }
-    cached = { src: normalized, parsed: parseDataImageUri(normalized) };
-    state.uriCache.set(raw, cached);
+  // 先按原始 URI 查缓存：引用式图片重复出现时不再次规范化/扫描整段 base64。
+  const cached = state ? state.uriCache.get(raw) : null;
+  if (cached) {
+    const { src, parsed } = cached;
+    if (!isDataImageSrc(src)) return { ok: true, data: false, src };
+    if (!state.allowDataImages) return { ok: false, data: true };
+    if (!parsed.ok || parsed.bytes > state.maxImageBytes) return { ok: false, data: true };
+    if (state.usedBytes + parsed.uriBytes > state.maxDocBytes) return { ok: false, data: true };
+    return { ok: true, data: true, src, uriBytes: parsed.uriBytes };
   }
-  const { src, parsed } = cached;
-  if (!/^data:/i.test(src)) return { ok: true, data: false, src };
+  const looksData = isDataImageSrc(raw);
+  if (!state || !state.allowDataImages) {
+    return looksData ? { ok: false, data: true } : { ok: true, data: false, src: normalizeImageSrc(raw) };
+  }
+  // 预算已耗尽时不再规范化完整 URI；廉价协议判断已足以拒绝 data 候选。
+  if (state.usedBytes >= state.maxDocBytes && looksData) return { ok: false, data: true };
+  state.normalizations += 1;
+  const src = normalizeImageSrc(raw);
+  if (!isDataImageSrc(src)) {
+    state.uriCache.set(raw, { src, parsed: null });
+    return { ok: true, data: false, src };
+  }
+  const parsed = parseDataImageUri(src);
+  state.uriCache.set(raw, { src, parsed });
   if (!parsed.ok || parsed.bytes > state.maxImageBytes) return { ok: false, data: true };
   if (state.usedBytes + parsed.uriBytes > state.maxDocBytes) return { ok: false, data: true };
   return { ok: true, data: true, src, uriBytes: parsed.uriBytes };
@@ -450,5 +460,9 @@ export function renderMarkdown(source, opts = {}) {
   const html = sanitizeHtml(rendered, sanitize);
   const diagrams = (html.match(/class="mermaid-src"/g) || []).length;
   const bilingual = (html.match(/class="bi-pair"/g) || []).length;
-  return { html, toc, words: countWords(visible), diagrams, bilingual, hiddenSections, strippedImages: state.strippedImages, ...(opts.audit ? { body, hiddenLines } : {}) };
+  return {
+    html, toc, words: countWords(visible), diagrams, bilingual, hiddenSections,
+    strippedImages: state.strippedImages,
+    ...(opts.audit ? { body, hiddenLines, imageNormalizations: state.normalizations } : {}),
+  };
 }
