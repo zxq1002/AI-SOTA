@@ -767,12 +767,16 @@ class LiveDiscussionGroup(unittest.TestCase):
                 self.assertEqual(raw["seat_level"], 0)
                 self.assertLess(raw["quota_level"], 2)
 
-    def test_manual_discussion_rejects_opencode_balance_shared_by_distinct_accounts(self):
+    def test_manual_discussion_separates_opencode_seats_from_the_compat_route_balance(self):
+        # 锁定脚本在 Claude 兼容路由和原生 OpenCode 席位共用余额入口：带上兼容路由的余额时，
+        # OpenCode 席位耗尽会被余额掩盖。手工额度检查因此分两段：兼容路由按自己的余额，
+        # OpenCode 席位逐个做不带余额文件的定向预检。
         self.box.prepare(None)
         with tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
             wd = Path(tmp)
             script = self.box.root / "scripts/quota-preflight.sh"
             cli = wd / "opencode"
+            # 替身须用两端都有的解释器：/usr/bin/sh 在 macOS 上不存在，PATH 会继续落到本机真实的 opencode
             cli.write_text("#!/bin/sh\nprintf 'usage limit reached\\n' >&2\nexit 1\n")
             cli.chmod(0o755)
             result = wd / "result.json"
@@ -798,30 +802,113 @@ class LiveDiscussionGroup(unittest.TestCase):
             self.assertTrue(result.exists(), separate.stderr)
             self.assertEqual(json.loads(result.read_text())["details"]["OpenCode"]["level"], 2, separate.stdout)
 
+            # 执行器的手工额度检查：主预检只查 Claude 并带兼容路由的余额，GLM Coding Plan 席位单独探测
             route_id = "route-opencode-compat"
-            route = {"id": route_id, "originVendor": "opencode", "endpoint": "https://opencode.example"}
+            route = {"id": route_id, "version": "2", "originVendor": "opencode", "modelFamily": "opencode",
+                     "endpoint": "https://opencode.example",
+                     "models": {"glm-5.3": {"upstreamModel": "glm-5.3", "originVendor": "zhipu", "modelFamily": "glm"}}}
             config = {"protocol": 2, "configId": "separate-accounts", "routes": [route],
-                      "host": {"bindingRef": "host"}, "council": {"seats": [{"id": "verifier", "bindingRef": "seat"}]},
-                      "bindings": {"host": {"runnerType": "claude", "routeId": route_id},
-                                   "seat": {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "routeId": "native"}}}
+                      "host": {"bindingRef": "host"}, "finalReview": {"bindingRef": "host"},
+                      "council": {"seats": [{"id": "advisor", "role": "advisor", "bindingRef": "seat"}]},
+                      "bindings": {"host": {"runnerType": "claude", "modelId": "glm-5.3", "routeId": route_id,
+                                            "routeRevision": "2", "originVendor": "zhipu", "modelFamily": "glm"},
+                                   "seat": {"runnerType": "opencode", "modelId": "zhipuai-coding-plan/glm-5.4",
+                                            "effort": None, "upstreamProviderId": "zhipuai-coding-plan",
+                                            "routeId": "native", "routeRevision": "1",
+                                            "originVendor": "zhipu", "modelFamily": "glm"}}}
             job = {"id": "account-scope", "mode": "discussion", "stage": "council",
                    "targetProviders": ["claude", "opencode"], "modelConfig": config, "leaseRemainingSec": 100}
+            probed = ["本轮 OpenCode 席位机型：zhipuai-coding-plan/glm-5.4",
+                      "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]
+
+            def main_pass(cmd, timeout, cwd=None, cancelled=None, env=None):
+                target = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE=")))
+                target.write_text(json.dumps({"quota_level": 0, "config_level": 0, "seat_level": 0, "overall": 0,
+                                              "providers": ["claude"], "details": {
+                                                  "Claude": {"level": 0, "lines": ["兼容路由（OpenCode）：可用"]}}}))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
             w = worker.Worker()
             old = w.preflight = {"providers": {"OpenCode": {"level": 2}}}
             with patch.object(worker, "HOME", self.box.root), patch.object(worker, "HOME_FD", None), \
-                 patch.object(worker, "AGENT_USER", ""), patch.object(worker, "load_registered_routes", return_value=[route]), \
+                 patch.object(worker, "AGENT_USER", ""), patch.object(worker, "load_route_secret", return_value="fixture"), \
+                 patch.object(worker, "load_registered_routes", return_value=[route]), \
                  patch.object(worker, "configured_seats", return_value={"seats": []}), \
+                 patch.object(worker, "fetch_opencode_balance", return_value=({"currency": "USD", "total_balance": "20.00"}, None)) as fetch, \
                  patch.object(w, "_manual_lease_active", return_value=True), \
                  patch.object(w, "check_shared_ready", return_value=None), \
                  patch.object(w, "_manual_prepare_opencode", return_value=None), \
-                 patch.object(worker, "fetch_opencode_balance") as fetch, \
-                 patch.object(worker, "run_agent") as run, patch.object(w, "_submit_manual_preflight") as submit:
+                 patch.object(worker, "run_agent", side_effect=main_pass) as run, \
+                 patch.object(w, "run_interpretation_preflight", return_value={"code": 2, "parsed": {"details": {
+                     "OpenCode": {"level": 2, "lines": probed}}}}) as probe, \
+                 patch.object(w, "_submit_manual_preflight") as submit:
                 w.process_preflight_job(job)
-            fetch.assert_not_called()
-            run.assert_not_called()
-            self.assertIsNone(submit.call_args.args[1])
-            self.assertEqual(submit.call_args.kwargs["error"], "手工额度检查失败")
-            self.assertIs(w.preflight, old)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--providers") + 1], "claude", "主预检不查 OpenCode")
+            self.assertTrue(any(a.startswith("OPENCODE_BALANCE_FILE=") for a in cmd), "兼容路由仍按自己的余额检查")
+            fetch.assert_called_once()
+            self.assertEqual(probe.call_args.args[1]["modelId"], "zhipuai-coding-plan/glm-5.4")
+            entries = submit.call_args.args[1]
+            self.assertEqual({name: entry["level"] for name, entry in entries.items()}, {"Claude": 0, "OpenCode": 2},
+                             "OpenCode 席位耗尽不被 Go 的余额掩盖")
+            self.assertEqual(entries["OpenCode"]["scopeKind"], "discussion")
+            self.assertNotIn("error", submit.call_args.kwargs)
+            self.assertIs(w.preflight, old, "手工路径不在站点确认前改写本地快照")
+
+    def test_manual_discussion_preflight_runs_opencode_seat_probe_without_the_compat_balance(self):
+        # 真实锁定脚本下的两段手工预检：主预检只查 Claude（按兼容路由的 Go 余额），
+        # OpenCode 席位的定向预检不带余额文件，席位耗尽时如实报告。
+        route = {"id": "route-opencode-compat", "version": "2", "originVendor": "opencode", "modelFamily": "opencode",
+                 "endpoint": "https://opencode.example",
+                 "models": {"glm-5.3": {"upstreamModel": "glm-5.3", "originVendor": "zhipu", "modelFamily": "glm"}}}
+        compat = {"runnerType": "claude", "modelId": "glm-5.3", "effort": None, "routeId": route["id"],
+                  "routeRevision": "2", "originVendor": "zhipu", "modelFamily": "glm"}
+        glm = {"runnerType": "opencode", "modelId": "zhipuai-coding-plan/glm-5.4", "effort": None,
+               "upstreamProviderId": "zhipuai-coding-plan", "routeId": "native", "routeRevision": "1",
+               "originVendor": "zhipu", "modelFamily": "glm"}
+        balance = {"currency": "USD", "total_balance": "20.00"}
+        exhausted = "[1308][已达到5小时的使用上限。]"
+        for reply, level in (("OK", 0), (exhausted, 2)):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nimport json, os, sys\n"
+                    "if '--version' in sys.argv: print('opencode v2.0.31', file=sys.stderr); sys.exit(0)\n"
+                    "assert 'OPENCODE_BALANCE_FILE' not in os.environ\n"
+                    "open(os.path.dirname(sys.argv[0]) + '/probe.json', 'w').write(json.dumps(sys.argv))\n"
+                    + ("print(json.dumps({'type': 'text', 'part': {'text': 'MODEL_OK'}}))\n" if reply == "OK"
+                       else f"print({reply!r}, file=sys.stderr); sys.exit(1)\n"), encoding="utf-8")
+                cli.chmod(0o755)
+                self.box.prepare("seeded-global")
+                w = worker.Worker()
+                w.model_config = {
+                    "protocol": 2, "configId": "mixed-accounts", "routes": [route],
+                    "bindings": {"compat": compat, "seat": glm},
+                    "host": {"bindingRef": "compat"}, "finalReview": {"bindingRef": "compat"},
+                    "council": {"seats": [{"id": i, "role": r, "bindingRef": "compat"} for i, r in (
+                        ("primary-chair", "chair"), ("skeptic", "skeptic"), ("verifier", "verifier"), ("secondary-chair", "chair"))
+                    ] + [{"id": "advisor", "role": "advisor", "bindingRef": "seat"}]}}
+                # 手工预检只向脚本放行登录相关的环境；沙箱的替身编排器须经同一个入口带入
+                child = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}"}
+                manual = {"providers": ["claude", "opencode"], "cancelled": lambda: False,
+                          "deadline": time.monotonic() + 120}
+                with patch.dict(os.environ, child, clear=True), patch.object(worker, "HOME", self.box.root), \
+                        patch.object(worker, "AGENT_USER", ""), patch.object(worker, "quota_child_env", return_value=child), \
+                        patch.object(worker, "load_route_secret", return_value="fixture"), \
+                        patch.object(worker, "load_registered_routes", return_value=[route]), \
+                        patch.object(worker, "fetch_opencode_balance", return_value=(balance, None)):
+                    result = w.run_preflight(wd, "r1", manual=manual)
+                self.assertEqual(result["checked"], ["Claude", "OpenCode"])
+                self.assertEqual(result["code"], level)
+                self.assertEqual(result["parsed"]["providers"]["Claude"]["level"], 0, "兼容路由按自己的余额判定")
+                entry = result["parsed"]["providers"]["OpenCode"]
+                self.assertEqual(entry["level"], level, entry["lines"])
+                if level:
+                    self.assertTrue(any(exhausted in line for line in entry["lines"]), entry["lines"])
+                argv = json.loads((wd / "probe.json").read_text(encoding="utf-8"))
+                self.assertEqual(argv[argv.index("--model") + 1], "zhipuai-coding-plan/glm-5.4")
+                self.assertFalse((wd / "sota" / "interp-preflight.json").exists(), "定向预检的临时文件用后即清")
 
     def test_locked_opencode_preflight_separates_authentication_from_quota(self):
         binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "originVendor": "zhipu",
