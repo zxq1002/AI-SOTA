@@ -365,7 +365,7 @@ function findCodeSpan(text, from, markup) {
   return null;
 }
 
-function insideSortedRanges(ranges, pos) {
+function sortedRangeAt(ranges, pos) {
   let lo = 0;
   let hi = ranges.length - 1;
   let idx = -1;
@@ -374,7 +374,11 @@ function insideSortedRanges(ranges, pos) {
     if (ranges[mid][0] <= pos) { idx = mid; lo = mid + 1; }
     else hi = mid - 1;
   }
-  return idx >= 0 && pos < ranges[idx][1];
+  return idx >= 0 && pos < ranges[idx][1] ? ranges[idx] : null;
+}
+
+function insideSortedRanges(ranges, pos) {
+  return Boolean(sortedRangeAt(ranges, pos));
 }
 
 function indexOfOutsideRanges(text, needle, from, to, ranges) {
@@ -447,11 +451,12 @@ function parseMarkdownImageAt(text, pos) {
 function findLinkTextClose(text, start, codeRanges) {
   let depth = 0;
   for (let i = start; i < text.length; i++) {
-    const hit = codeRanges.find(([a, b]) => i >= a && i < b);
+    const hit = sortedRangeAt(codeRanges, i);
     if (hit) { i = hit[1] - 1; continue; }
     if (text[i] === '\\') { i++; continue; }
     if (text[i] === '[') depth++;
     else if (text[i] === ']') {
+      if (depth === 0) continue;
       depth--;
       if (depth === 0) return i;
     }
@@ -470,6 +475,7 @@ function analyzeInlineToken(token, scopeText, starts, images, usedLabels, allCod
       linkStack.push({
         start: cursor,
         auto: child.markup === 'autolink' || child.info === 'auto',
+        reference: Boolean(child.meta && child.meta.label),
       });
       continue;
     }
@@ -484,16 +490,16 @@ function analyzeInlineToken(token, scopeText, starts, images, usedLabels, allCod
           const close = findLinkTextClose(inner, link.start, codeRanges);
           if (close >= 0) {
             let next = close + 1;
-            if (inner[next] === '(') {
+            if (link.reference) {
+              if (inner[next] === '[') {
+                const end = inner.indexOf(']', next + 1);
+                next = end >= 0 ? end + 1 : close + 1;
+              }
+            } else if (inner[next] === '(') {
               const end = findClosingParen(inner, next);
               next = end >= 0 ? end + 1 : close + 1;
-            } else if (inner[next] === '[') {
-              const end = inner.indexOf(']', next + 1);
-              next = end >= 0 ? end + 1 : close + 1;
-            } else {
-              next = close + 1;
             }
-            cursor = next;
+            cursor = Math.max(cursor, next);
           }
         }
       }
@@ -586,8 +592,15 @@ function referenceTokenLabel(token) {
 }
 
 function parseDefinitionLine(line, dataRefs, tokenLabel = '') {
-  const close = line.indexOf(']:');
-  if (close < 0) return null;
+  // 引用标签允许转义 `]`；必须找到标签自身的闭合方括号，而不是标签内部的 `]:`。
+  const open = line.indexOf('[');
+  if (open < 0) return null;
+  let close = -1;
+  for (let j = open + 1; j < line.length; j++) {
+    if (line[j] === '\\') { j++; continue; }
+    if (line[j] === ']') { close = j; break; }
+  }
+  if (close < 0 || line[close + 1] !== ':') return null;
   let i = close + 2;
   // 引用块定义允许目标写在下一行，每行带 `> ` 前缀；跳过空白与续行引用标记。
   while (i < line.length && (/\s/.test(line[i]) || line[i] === '>')) i++;
@@ -751,9 +764,9 @@ function translateInnerRanges(mapInfo, ranges) {
 
 function collectDataLinkEdits(text, dataRefs, blocked) {
   const edits = [];
-  const isBlocked = (pos) => blocked.some(([a, b]) => pos >= a && pos < b);
+  const isBlocked = (pos) => insideSortedRanges(blocked, pos);
   for (let i = 0; i < text.length;) {
-    const hit = blocked.find(([a, b]) => i >= a && i < b);
+    const hit = sortedRangeAt(blocked, i);
     if (hit) { i = hit[1]; continue; }
     if (text[i] === '[' && text[i - 1] !== '!' && !isEscaped(text, i)) {
       const close = text.indexOf(']', i + 1);

@@ -398,6 +398,8 @@ test('inspect / strip / protect：自动链接、快捷链接、嵌套图片链�
   const png = dataUri('image/png');
   const docs = [
     `[参考] ![图](${png})\n\n[参考]: https://example.com`,
+    `[参考](见 ![图](${png}))\n\n[参考]: https://example.com`,
+    `[参考] (见 ![图](${png}))\n\n[参考]: https://example.com`,
     `参考 <https://example.com> 与 ![图](${png})`,
     `[![内图](https://a.com/x.png)](https://example.com '<img src="${png}">') <img src="${png}">`,
     `\\! ![图](${png}) ! 后续`,
@@ -412,9 +414,21 @@ test('inspect / strip / protect：自动链接、快捷链接、嵌套图片链�
     assert.equal(stripped, 1, doc);
     if (!doc.includes("'<img")) assert.ok(!content.includes(';base64,'), doc);
   }
-  const kept = stripInlineImages(docs[2]).content;
+  const kept = stripInlineImages(docs[4]).content;
   assert.ok(kept.includes("'<img src=\"" + png + "\">'"), '外层链接标题逐字节保留');
   assert.ok(kept.includes('[![内图](https://a.com/x.png)](https://example.com'), '外层链接与内层图片保留');
+});
+
+test('strip / protect：引用标签内转义 ] 的跨行定义仍被正确定位', () => {
+  const png = dataUri('image/png');
+  const doc = `![图][r\\]:附图]\n\n> [r\\]:附图]:\n>   ${png}\n`;
+  assert.equal(inspectMarkdownInlineImages(doc).hasImages, true);
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 1);
+  assert.equal(doc.slice(...ranges[0]).replace(/\s+/g, ''), png.split(',')[1]);
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 2);
+  assert.ok(!content.includes(';base64,'));
 });
 
 test('strip / protect：引用块跨行引用定义的目标仍被保护与剥离', () => {
@@ -507,6 +521,16 @@ test('inlineImageDataUriRanges：完整 URI 覆盖协议前缀空格与实体分
     assert.equal(payload.length, 1, comma);
     assert.equal(entityDoc.slice(...payload[0]).replace(/&#?[a-z0-9]+;?/gi, (m) => (m === comma ? ',' : m)).includes('iVBOR'), true);
   }
+});
+
+test('保护区间：混合行内代码与链接不因链接定位退化为平方开销', { timeout: 15000 }, () => {
+  const png = dataUri('image/png');
+  const lines = Array.from({ length: 3000 }, () => '`x` [参考](https://example.com)');
+  lines.push(`![图](${png})`);
+  const doc = lines.join('\n');
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 1);
+  assert.equal(doc.slice(...ranges[0]).replace(/\s+/g, ''), png.split(',')[1]);
 });
 
 test('保护区间：多行重复引用不因行表全量扫描退化为平方开销', { timeout: 15000 }, () => {
