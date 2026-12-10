@@ -397,6 +397,10 @@ function parseMarkdownImageAt(text, pos) {
   let depth = 0;
   for (; i < text.length; i++) {
     const c = text[i];
+    if (c === '`') {
+      const end = codeSpanEndAt(text, i);
+      if (end > 0) { i = end - 1; continue; }
+    }
     if (c === '\\') { i++; continue; }
     if (c === '[') depth++;
     else if (c === ']') {
@@ -447,17 +451,38 @@ function parseMarkdownImageAt(text, pos) {
   return { end: i, alt, altStart, altEnd, target: null, ref: normRef(alt) };
 }
 
-// 从链接起始的 `[` 找到与自身配对的 `]`，跳过行内代码、转义与嵌套图片/链接方括号。
-// 引用标签允许反斜杠转义 `]`；返回第一个未转义的闭合方括号。
-function findClosingBracket(text, open) {
-  if (text[open] !== '[') return -1;
-  for (let i = open + 1; i < text.length; i++) {
-    if (text[i] === '\\') { i++; continue; }
-    if (text[i] === ']') return i;
+function codeSpanEndAt(text, start) {
+  let run = 0;
+  while (text[start + run] === '`') run++;
+  let i = start + run;
+  while (i < text.length) {
+    const idx = text.indexOf('`', i);
+    if (idx < 0) return -1;
+    let closeRun = 0;
+    while (text[idx + closeRun] === '`') closeRun++;
+    if (closeRun === run) return idx + run;
+    i = idx + closeRun;
   }
   return -1;
 }
 
+// 引用标签允许反斜杠转义 `]` 和行内代码；限制单次扫描长度，避免缺失闭合符时扫到文末。
+function findClosingBracket(text, open, limit = 2000) {
+  if (text[open] !== '[') return -1;
+  const max = Math.min(text.length, open + limit);
+  for (let i = open + 1; i < max; i++) {
+    if (text[i] === '`') {
+      const end = codeSpanEndAt(text, i);
+      if (end > 0) { i = end - 1; continue; }
+    }
+    if (text[i] === '\\') { i++; continue; }
+    if (text[i] === ']') return i;
+    if (text[i] === '\n' && text[i + 1] === '\n') return -1;
+  }
+  return -1;
+}
+
+// 从链接起始的 `[` 找到与自身配对的 `]`，跳过行内代码、转义与嵌套图片/链接方括号。
 function findLinkTextClose(text, start, codeRanges) {
   let depth = 0;
   for (let i = start; i < text.length; i++) {
@@ -778,6 +803,7 @@ function translateInnerRanges(mapInfo, ranges) {
 }
 
 function collectDataLinkEdits(text, dataRefs, blocked) {
+  if (!dataRefs || dataRefs.size === 0) return [];
   const edits = [];
   const isBlocked = (pos) => insideSortedRanges(blocked, pos);
   for (let i = 0; i < text.length;) {

@@ -132,10 +132,17 @@ test('内联图片前缀空格/实体分隔符不破坏脱敏，邻近敏感词�
 
 test('转义引用标签的跨行定义：扫描与脱敏不破坏图片字节', () => {
   const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
-  const doc = `![图][r\\]:附图]\n\n> [r\\]:附图]:\n>   ${png}\n`;
+  const awsKey = 'AKIA' + 'IOSFODNN7EXAMPLE';
+  const doc = `![图][r\\]:附图]\n\n> [r\\]:附图]:\n>   ${png}\n\n${awsKey}\n`;
   const r = scan(doc, builtin);
+  assert.ok(r.hits.some((h) => h.ruleKey === 'cloud_access_key'), '相邻敏感词正常命中');
   const { content } = applyDecisions(doc, r.hits);
   assert.ok(content.includes(png), '图片 URI 逐字节保持');
+  assert.ok(content.includes('AKIA[已脱敏]'), '相邻敏感词正常脱敏');
+  const payloadRule = compileRules([{
+    id: 991, kind: 'keyword', pattern: png.split(',')[1].slice(0, 8), action: 'mask', replacement: 'X', enabled: 1,
+  }]);
+  assert.equal(scan(doc, payloadRule).hits.length, 0, '载荷保护区不产生命中');
 });
 
 test('正则校验', () => {

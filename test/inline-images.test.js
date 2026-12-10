@@ -420,6 +420,25 @@ test('inspect / strip / protect：自动链接、快捷链接、嵌套图片链�
   assert.ok(kept.includes('[![内图](https://a.com/x.png)](https://example.com'), '外层链接与内层图片保留');
 });
 
+test('inspect / strip：图片替代文字中的行内代码 ] 不被当作标签结束', () => {
+  const png = dataUri('image/png');
+  const doc = `![替代 \`]\` 文本](${png})`;
+  assert.equal(inspectMarkdownInlineImages(doc).hasImages, true);
+  const ranges = inlineImageProtectedRanges(doc);
+  assert.equal(ranges.length, 1);
+  assert.equal(doc.slice(...ranges[0]).replace(/\s+/g, ''), png.split(',')[1]);
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 1);
+  assert.equal(content, '替代 `]` 文本');
+});
+
+test('strip：大量转义方括号且无 data 引用时不触发二次方扫描', { timeout: 15000 }, () => {
+  const doc = Array.from({ length: 4000 }, () => '\\]'.repeat(80)).join('\n\n');
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 0);
+  assert.equal(content, doc);
+});
+
 test('strip / protect：引用标签内转义 ] 的跨行定义仍被正确定位', () => {
   const png = dataUri('image/png');
   const doc = `![图][r\\]:附图]\n\n> [r\\]:附图]:\n>   ${png}\n`;
