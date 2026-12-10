@@ -400,6 +400,8 @@ function parseMarkdownImageAt(text, pos) {
     if (c === '`') {
       const end = codeSpanEndAt(text, i);
       if (end > 0) { i = end - 1; continue; }
+      i += backtickRun(text, i) - 1;
+      continue;
     }
     if (c === '\\') { i++; continue; }
     if (c === '[') depth++;
@@ -451,15 +453,22 @@ function parseMarkdownImageAt(text, pos) {
   return { end: i, alt, altStart, altEnd, target: null, ref: normRef(alt) };
 }
 
-function codeSpanEndAt(text, start) {
+function backtickRun(text, start) {
   let run = 0;
   while (text[start + run] === '`') run++;
+  return run;
+}
+
+function codeSpanEndAt(text, start, limit = 2000) {
+  const run = backtickRun(text, start);
+  if (!run) return -1;
+  const max = Math.min(text.length, start + limit);
   let i = start + run;
-  while (i < text.length) {
+  while (i < max) {
+    if (text[i] === '\n' && text[i + 1] === '\n') return -1;
     const idx = text.indexOf('`', i);
-    if (idx < 0) return -1;
-    let closeRun = 0;
-    while (text[idx + closeRun] === '`') closeRun++;
+    if (idx < 0 || idx >= max) return -1;
+    const closeRun = backtickRun(text, idx);
     if (closeRun === run) return idx + run;
     i = idx + closeRun;
   }
@@ -472,8 +481,10 @@ function findClosingBracket(text, open, limit = 2000) {
   const max = Math.min(text.length, open + limit);
   for (let i = open + 1; i < max; i++) {
     if (text[i] === '`') {
-      const end = codeSpanEndAt(text, i);
+      const end = codeSpanEndAt(text, i, max - i);
       if (end > 0) { i = end - 1; continue; }
+      i += backtickRun(text, i) - 1;
+      continue;
     }
     if (text[i] === '\\') { i++; continue; }
     if (text[i] === ']') return i;

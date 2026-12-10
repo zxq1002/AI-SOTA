@@ -439,6 +439,33 @@ test('strip：大量转义方括号且无 data 引用时不触发二次方扫描
   assert.equal(content, doc);
 });
 
+test('inspect / strip：未配对的反引号段不吞掉图片标签与后续代码', () => {
+  const png = dataUri('image/png');
+  for (const doc of [
+    `![a \`\` b](${png})`,
+    `![a \`\` b](${png}) \`code\``,
+    `![a ${'`'.repeat(3000)}](${png})`,
+  ]) {
+    assert.equal(inspectMarkdownInlineImages(doc).hasImages, true, doc.slice(0, 20));
+    const ranges = inlineImageProtectedRanges(doc);
+    assert.equal(ranges.length, 1, doc.slice(0, 20));
+    assert.equal(doc.slice(...ranges[0]).replace(/\s+/g, ''), png.split(',')[1]);
+    const { content, stripped } = stripInlineImages(doc);
+    assert.equal(stripped, 1, doc.slice(0, 20));
+    assert.ok(content.includes('a'), '替代文字保留');
+  }
+  const kept = stripInlineImages(`![a \`\` b](${png}) \`code\``).content;
+  assert.ok(kept.includes('`code`'), '图片后的行内代码保留');
+});
+
+test('strip：有 data 引用时大量打开方括号仍按有界窗口扫描', { timeout: 15000 }, () => {
+  const png = dataUri('image/png');
+  const doc = `${Array.from({ length: 2000 }, () => '[' + '\\]'.repeat(80)).join('\n\n')}\n\n[r]: ${png}\n`;
+  const { content } = stripInlineImages(doc);
+  assert.ok(content.includes(doc.split('\n\n')[0]));
+  assert.ok(!content.includes(';base64,'), '孤立 data 定义仍被清理');
+});
+
 test('strip / protect：引用标签内转义 ] 的跨行定义仍被正确定位', () => {
   const png = dataUri('image/png');
   const doc = `![图][r\\]:附图]\n\n> [r\\]:附图]:\n>   ${png}\n`;
