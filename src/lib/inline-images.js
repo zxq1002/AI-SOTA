@@ -437,7 +437,7 @@ function parseMarkdownImageAt(text, pos) {
     };
   }
   if (text[i] === '[') {
-    const close = text.indexOf(']', i + 1);
+    const close = findClosingBracket(text, i);
     if (close < 0) return null;
     const refStart = i + 1;
     const refEnd = close;
@@ -448,6 +448,16 @@ function parseMarkdownImageAt(text, pos) {
 }
 
 // 从链接起始的 `[` 找到与自身配对的 `]`，跳过行内代码、转义与嵌套图片/链接方括号。
+// 引用标签允许反斜杠转义 `]`；返回第一个未转义的闭合方括号。
+function findClosingBracket(text, open) {
+  if (text[open] !== '[') return -1;
+  for (let i = open + 1; i < text.length; i++) {
+    if (text[i] === '\\') { i++; continue; }
+    if (text[i] === ']') return i;
+  }
+  return -1;
+}
+
 function findLinkTextClose(text, start, codeRanges) {
   let depth = 0;
   for (let i = start; i < text.length; i++) {
@@ -476,6 +486,7 @@ function analyzeInlineToken(token, scopeText, starts, images, usedLabels, allCod
         start: cursor,
         auto: child.markup === 'autolink' || child.info === 'auto',
         reference: Boolean(child.meta && child.meta.label),
+        label: child.meta && child.meta.label ? normRef(child.meta.label) : '',
       });
       continue;
     }
@@ -492,8 +503,12 @@ function analyzeInlineToken(token, scopeText, starts, images, usedLabels, allCod
             let next = close + 1;
             if (link.reference) {
               if (inner[next] === '[') {
-                const end = inner.indexOf(']', next + 1);
-                next = end >= 0 ? end + 1 : close + 1;
+                const end = findClosingBracket(inner, next);
+                const linkText = normRef(inner.slice(link.start + 1, close));
+                const label = end >= 0 ? normRef(inner.slice(next + 1, end) || linkText) : '';
+                // 只有标签与解析器给出的引用标签一致时才跳过第二个 [...]；
+                // 未闭合或跨图片的方括号必须留给后续 image token 定位。
+                next = end >= 0 && label === link.label ? end + 1 : close + 1;
               }
             } else if (inner[next] === '(') {
               const end = findClosingParen(inner, next);
@@ -769,11 +784,11 @@ function collectDataLinkEdits(text, dataRefs, blocked) {
     const hit = sortedRangeAt(blocked, i);
     if (hit) { i = hit[1]; continue; }
     if (text[i] === '[' && text[i - 1] !== '!' && !isEscaped(text, i)) {
-      const close = text.indexOf(']', i + 1);
+      const close = findClosingBracket(text, i);
       if (close > i) {
         const labelText = text.slice(i + 1, close);
         if (text[close + 1] === '[') {
-          const labelClose = text.indexOf(']', close + 2);
+          const labelClose = findClosingBracket(text, close + 1);
           if (labelClose > close) {
             const rawLabel = text.slice(close + 2, labelClose).trim();
             const label = normRef(rawLabel || labelText);

@@ -400,6 +400,7 @@ test('inspect / strip / protect：自动链接、快捷链接、嵌套图片链�
     `[参考] ![图](${png})\n\n[参考]: https://example.com`,
     `[参考](见 ![图](${png}))\n\n[参考]: https://example.com`,
     `[参考] (见 ![图](${png}))\n\n[参考]: https://example.com`,
+    `[参考][未闭合 ![图](${png})\n\n[参考]: https://example.com`,
     `参考 <https://example.com> 与 ![图](${png})`,
     `[![内图](https://a.com/x.png)](https://example.com '<img src="${png}">') <img src="${png}">`,
     `\\! ![图](${png}) ! 后续`,
@@ -414,7 +415,7 @@ test('inspect / strip / protect：自动链接、快捷链接、嵌套图片链�
     assert.equal(stripped, 1, doc);
     if (!doc.includes("'<img")) assert.ok(!content.includes(';base64,'), doc);
   }
-  const kept = stripInlineImages(docs[4]).content;
+  const kept = stripInlineImages(docs.find((doc) => doc.includes('[![内图]'))).content;
   assert.ok(kept.includes("'<img src=\"" + png + "\">'"), '外层链接标题逐字节保留');
   assert.ok(kept.includes('[![内图](https://a.com/x.png)](https://example.com'), '外层链接与内层图片保留');
 });
@@ -429,6 +430,8 @@ test('strip / protect：引用标签内转义 ] 的跨行定义仍被正确定�
   const { content, stripped } = stripInlineImages(doc);
   assert.equal(stripped, 2);
   assert.ok(!content.includes(';base64,'));
+  assert.ok(!content.includes('![图]'), '图片用法完整剥离');
+  assert.ok(content.includes('图'), '保留替代文字');
 });
 
 test('strip / protect：引用块跨行引用定义的目标仍被保护与剥离', () => {
