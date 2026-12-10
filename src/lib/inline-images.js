@@ -424,13 +424,42 @@ function parseMarkdownImageAt(text, pos) {
   return { end: i, alt, altStart, altEnd, target: null, ref: normRef(alt) };
 }
 
-function analyzeInlineToken(token, scopeText, starts, images, usedLabels, allCodeRanges) {
+function analyzeInlineToken(token, scopeText, starts, images, usedLabels, allCodeRanges, dataRefs) {
   const mapInfo = contentLineMap(scopeText, starts, token, token.map?.[0] ?? 0);
   const inner = String(token.content || '');
   const codeRanges = [];
   let cursor = 0;
+  let linkStack = 0;
+  let linkStart = 0;
   for (const child of token.children || []) {
-    if (child.type === 'code_inline') {
+    if (child.type === 'link_open') {
+      if (linkStack === 0) linkStart = cursor;
+      linkStack++;
+      continue;
+    }
+    if (child.type === 'link_close') {
+      linkStack = Math.max(0, linkStack - 1);
+      if (linkStack === 0) {
+        // 跳过链接目标与标题，避免标题里形似 <img> 的字符串抢占后续真实标签。
+        const paren = inner.indexOf('](', linkStart);
+        const ref = inner.indexOf('][', linkStart);
+        if (paren >= 0 && (ref < 0 || paren < ref)) {
+          const end = findClosingParen(inner, paren + 1);
+          if (end >= 0) cursor = end + 1;
+        } else if (ref >= 0) {
+          const end = inner.indexOf(']', ref + 2);
+          if (end >= 0) cursor = end + 1;
+        }
+      }
+      continue;
+    }
+    if (child.type === 'text') {
+      const content = String(child.content || '');
+      if (content) {
+        const at = indexOfOutsideRanges(inner, content, cursor, inner.length, codeRanges);
+        if (at >= 0) cursor = at + content.length;
+      }
+    } else if (child.type === 'code_inline') {
       const span = findCodeSpan(inner, cursor, child.markup);
       if (span) {
         codeRanges.push([span.start, span.end]);
@@ -447,48 +476,97 @@ function analyzeInlineToken(token, scopeText, starts, images, usedLabels, allCod
         cursor = idx + content.length;
       }
     } else if (child.type === 'image') {
-      const idx = indexOfOutsideRanges(inner, '![', cursor, inner.length, codeRanges);
-      if (idx >= 0) {
+      const src = child.attrGet('src');
+      const wanted = normalizeImageSrc(src);
+      const metaLabel = child.meta && child.meta.label ? normRef(child.meta.label) : '';
+      let found = null;
+      let search = cursor;
+      while (search < inner.length) {
+        const idx = indexOfOutsideRanges(inner, '![', search, inner.length, codeRanges);
+        if (idx < 0) break;
         const img = parseMarkdownImageAt(inner, idx);
         if (img) {
-          const label = child.meta && child.meta.label ? normRef(child.meta.label) : img.ref;
-          if (label) usedLabels.add(label);
-          if (!isDataImageSrc(child.attrGet('src'))) {
-            cursor = img.end;
-            continue;
+          let matches = false;
+          if (img.target !== null) {
+            matches = normalizeImageSrc(img.target) === wanted;
+          } else {
+            const ref = img.ref || '';
+            const refUri = ref ? dataRefs.get(ref) : '';
+            matches = metaLabel
+              ? ref === metaLabel
+              : Boolean(refUri && normalizeImageSrc(refUri) === wanted);
           }
-          images.push({
-            kind: 'markdown',
-            start: mapInfo.mapPos(idx),
-            end: mapInfo.mapPos(img.end),
-            rawStart: idx,
-            rawEnd: img.end,
-            src: child.attrGet('src'),
-            alt: img.alt,
-            target: img.target,
-            targetStart: img.targetStart === undefined ? null : mapInfo.mapPos(img.targetStart),
-            targetEnd: img.targetEnd === undefined ? null : mapInfo.mapPos(img.targetEnd),
-            ref: img.ref,
-            label,
-          });
-          cursor = img.end;
+          if (matches) { found = { idx, img }; break; }
         }
+        search = idx + 2;
+      }
+      const label = metaLabel || (found && found.img.ref) || '';
+      if (label) usedLabels.add(label);
+      if (found) {
+        const { idx, img } = found;
+        cursor = img.end;
+        if (!isDataImageSrc(src)) continue;
+        images.push({
+          kind: 'markdown',
+          start: mapInfo.mapPos(idx),
+          end: mapInfo.mapPos(img.end),
+          rawStart: idx,
+          rawEnd: img.end,
+          src,
+          alt: img.alt,
+          target: img.target,
+          targetStart: img.targetStart === undefined ? null : mapInfo.mapPos(img.targetStart),
+          targetEnd: img.targetEnd === undefined ? null : mapInfo.mapPos(img.targetEnd),
+          ref: img.ref,
+          label,
+        });
+      } else if (isDataImageSrc(src)) {
+        // 解析器已确认这是图片 token；源码定位失败也不能在检测/策略阶段丢弃。
+        images.push({
+          kind: 'markdown', start: null, end: null, src, alt: child.content || '',
+          target: null, targetStart: null, targetEnd: null, ref: null, label,
+        });
       }
     }
   }
 }
 
-function parseDefinitionLine(line, dataRefs) {
-  const match = /^\s{0,3}(?:>\s*)*\[([^\]]+)\]:\s*(?:<([^>]*)>|(\S+))/.exec(line);
-  if (!match) return null;
-  const label = normRef(match[1]);
-  const rawHref = match[2] !== undefined ? match[2] : match[3];
-  if (!rawHref || !isDataImageSrc(rawHref)) return null;
-  const hrefStart = match.index + match[0].indexOf(rawHref);
+function referenceTokenLabel(token) {
+  const meta = token?.meta && token.meta.label;
+  if (meta) return normRef(meta);
+  const match = /\[([^\]]+)\]:/.exec(String(token?.content || ''));
+  return match ? normRef(match[1]) : '';
+}
+
+function parseDefinitionLine(line, dataRefs, tokenLabel = '') {
+  const close = line.indexOf(']:');
+  if (close < 0) return null;
+  let i = close + 2;
+  while (i < line.length && /\s/.test(line[i])) i++;
+  let hrefStart = i;
+  let rawHref = '';
+  if (line[i] === '<') {
+    const end = line.indexOf('>', i + 1);
+    if (end < 0) return null;
+    hrefStart = i + 1;
+    rawHref = line.slice(hrefStart, end);
+  } else {
+    while (i < line.length && !/\s/.test(line[i])) i++;
+    rawHref = line.slice(hrefStart, i);
+  }
+  if (!rawHref) return null;
+  const decodedHref = decodeHtmlEntities(rawHref);
+  const label = normRef(tokenLabel) || (() => {
+    const match = /\[([^\]]+)\]:/.exec(line.slice(0, close + 2));
+    return match ? normRef(match[1]) : '';
+  })();
+  const known = label ? dataRefs.get(label) : null;
+  if (!known && !isDataImageSrc(decodedHref)) return null;
   return {
     label,
-    href: dataRefs.get(label) || rawHref,
+    href: known || decodedHref,
     rawHref,
+    decodedHref,
     hrefStart,
     hrefEnd: hrefStart + rawHref.length,
   };
@@ -519,27 +597,30 @@ function analyzeScope(text, parser = createInspector()) {
   const fences = [];
   const usedLabels = new Set();
   const codeRanges = [];
+  const pairedZh = new Set();
 
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     if (token.type === 'inline') {
-      analyzeInlineToken(token, text, starts, images, usedLabels, codeRanges);
+      analyzeInlineToken(token, text, starts, images, usedLabels, codeRanges, dataRefs);
     } else if (token.type === 'html_block') {
       const mapInfo = contentLineMap(text, starts, token, token.map?.[0] ?? 0);
       analyzeHtmlFragment(String(token.content || ''), 0, mapInfo, images);
     } else if (token.type === 'reference_definition') {
       const start = starts[token.map?.[0] ?? 0] ?? 0;
       const end = starts[token.map?.[1] ?? 0] ?? text.length;
-      const def = parseDefinitionLine(text.slice(start, end), dataRefs);
+      const def = parseDefinitionLine(text.slice(start, end), dataRefs, referenceTokenLabel(token));
       if (def) defs.push({ start, end, ...def, hrefStart: start + def.hrefStart, hrefEnd: start + def.hrefEnd });
-    } else if (token.type === 'fence') {
-      const info = (token.info || '').trim().split(/\s+/)[0].toLowerCase();
-      const next = tokens[i + 1];
-      const nextInfo = next && next.type === 'fence' ? (next.info || '').trim().split(/\s+/)[0].toLowerCase() : '';
-      if (info === 'en' && nextInfo === 'zh') {
-        fences.push({ token, info: 'en' });
-        fences.push({ token: next, info: 'zh' });
-        i++;
+    } else if (token.type === 'fence' && !pairedZh.has(i)) {
+      if (fenceKind(token) === 'en') {
+        // 与 renderMarkdown 的默认 strip_references 行为对齐：引用定义不打断 en/zh 配对。
+        let j = i + 1;
+        while (j < tokens.length && tokens[j].type === 'reference_definition') j++;
+        if (j < tokens.length && tokens[j].type === 'fence' && fenceKind(tokens[j]) === 'zh') {
+          pairedZh.add(j);
+          fences.push({ token, info: 'en' });
+          fences.push({ token: tokens[j], info: 'zh' });
+        }
       }
     }
   }
@@ -734,8 +815,10 @@ function locateDecodedPayload(text, start, end, payload) {
 
 function imagePayloadRange(text, start, end, uri) {
   const parsed = parseDataImageUri(normalizeImageSrc(uri));
+  // 非法/不可渲染的 data URI 不属于图片字节，不进入扫描保护区；
+  // 合法但无法精确映射时回退保护完整属性/目标区间。
   if (!parsed.ok) return null;
-  return locateDecodedPayload(text, start, end, base64Payload(normalizeImageSrc(uri)));
+  return locateDecodedPayload(text, start, end, base64Payload(normalizeImageSrc(uri))) || [start, end];
 }
 
 function collectProtectedRanges(text, parser, depth = 0) {
@@ -745,15 +828,15 @@ function collectProtectedRanges(text, parser, depth = 0) {
     if (image.kind === 'markdown') {
       if (!image.target || image.targetStart === null || image.targetEnd === null) continue;
       const found = imagePayloadRange(text, image.targetStart, image.targetEnd, image.target);
-      ranges.push(found || [image.targetStart, image.targetEnd]);
+      if (found) ranges.push(found);
     } else if (image.srcStart !== null && image.srcEnd !== null) {
       const found = imagePayloadRange(text, image.srcStart, image.srcEnd, image.src);
-      ranges.push(found || [image.srcStart, image.srcEnd]);
+      if (found) ranges.push(found);
     }
   }
   for (const def of analysis.defs) {
-    const found = imagePayloadRange(text, def.hrefStart, def.hrefEnd, def.rawHref);
-    ranges.push(found || [def.hrefStart, def.hrefEnd]);
+    const found = imagePayloadRange(text, def.hrefStart, def.hrefEnd, def.decodedHref || def.href);
+    if (found) ranges.push(found);
   }
   if (depth < 8) {
     for (const fence of analysis.fences) {
@@ -829,6 +912,62 @@ function fmtBytes(n) {
   return `${Math.max(0, Math.round(n / 1024))} KB`;
 }
 
+function fenceKind(token) {
+  return (token?.info || '').trim().split(/\s+/)[0].toLowerCase();
+}
+
+// 仅用于入口检测/预算：直接遍历解析器 token，不做源码位置映射，可在首个超限 token 处停止。
+function inspectScope(text, parser, addSrc, depth, allDefs) {
+  const env = {};
+  const tokens = parser.parse(text, env);
+  const dataRefs = new Map();
+  for (const [label, ref] of Object.entries(env.references || {})) {
+    if (ref && isDataImageSrc(ref.href)) dataRefs.set(normRef(label), String(ref.href));
+  }
+  const usedLabels = new Set();
+  const localDefs = [];
+  const pairedZh = new Set();
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type === 'inline') {
+      for (const child of token.children || []) {
+        if (child.type === 'image') {
+          const label = child.meta && child.meta.label ? normRef(child.meta.label) : '';
+          if (label) usedLabels.add(label);
+          if (addSrc(child.attrGet('src'))) return true;
+        } else if (child.type === 'html_inline') {
+          for (const tag of findHtmlImageTags(child.content)) {
+            if (isDataImageSrc(tag.src) && addSrc(tag.src)) return true;
+          }
+        }
+      }
+    } else if (token.type === 'html_block') {
+      for (const tag of findHtmlImageTags(token.content)) {
+        if (isDataImageSrc(tag.src) && addSrc(tag.src)) return true;
+      }
+    } else if (token.type === 'reference_definition') {
+      const label = referenceTokenLabel(token);
+      const href = label ? dataRefs.get(label) : '';
+      if (href) localDefs.push({ label, href });
+    } else if (token.type === 'fence' && fenceKind(token) === 'en' && !pairedZh.has(i)) {
+      let j = i + 1;
+      while (j < tokens.length && tokens[j].type === 'reference_definition') j++;
+      if (j < tokens.length && tokens[j].type === 'fence' && fenceKind(tokens[j]) === 'zh') {
+        pairedZh.add(j);
+        if (depth < 8) {
+          if (inspectScope(String(token.content || ''), parser, addSrc, depth + 1, allDefs)) return true;
+          if (inspectScope(String(tokens[j].content || ''), parser, addSrc, depth + 1, allDefs)) return true;
+        }
+      }
+    }
+  }
+  for (const def of localDefs) {
+    allDefs.push(def);
+    if (!usedLabels.has(def.label) && addSrc(def.href)) return true;
+  }
+  return false;
+}
+
 function collectImageSources(markdown, { md = null, firstOnly = false, maxExpandedBytes = Infinity, visitLog = null } = {}) {
   const source = String(markdown || '');
   // 与 renderMarkdown 共用 front matter 提取与解析失败回退；docBytes 仍按完整原文计算。
@@ -862,25 +1001,7 @@ function collectImageSources(markdown, { md = null, firstOnly = false, maxExpand
     return false;
   };
 
-  const walk = (text, depth) => {
-    const analysis = analyzeScope(text, parser);
-    for (const image of analysis.images) {
-      if (addSrc(image.src)) return true;
-    }
-    for (const def of analysis.defs) {
-      if (depth === 0) defs.push(def);
-      if (!analysis.usedLabels.has(def.label)) {
-        if (addSrc(def.href)) return true;
-      }
-    }
-    if (depth < 8) {
-      for (const fence of analysis.fences) {
-        if (walk(String(fence.token.content || ''), depth + 1)) return true;
-      }
-    }
-    return false;
-  };
-  walk(body, 0);
+  inspectScope(body, parser, addSrc, 0, defs);
   return { source, body, srcs, defs, stopped, cache, expandedImageBytes };
 }
 

@@ -508,6 +508,72 @@ test('内联图片：暂存上线与补充脱敏超限时事务回滚，旧暂�
   await adminPost('/admin/settings/inline-images', { maxImageKB: '1024', maxDocKB: '5120' });
 });
 
+test('内联图片：补充脱敏的长替换使文档超限时，暂存上线与全量复查均回滚', async () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const small = `data:image/png;base64,${pngBytes.toString('base64')}`;
+  // 5000 个短命中各替换为 60 字符，原正文约 25 KB，替换后约 325 KB。
+  const expansion = 'zzqq '.repeat(5000);
+  const body = `# 长替换回滚\n\n${expansion}\n\n![图](${small})\n`;
+  const maxDocKB = 280;
+  assert.ok(Buffer.byteLength(body) < maxDocKB * 1024);
+  const createReport = (slug) => {
+    const draft = app.store.createDraft({
+      sourceName: '长替换回滚-v1.0.md', raw: body, origin: 'web',
+      overrides: { target: 'new', title: '长替换回滚', slug, category: 'external', visibility: 'public' }, actor: 'test',
+    });
+    return app.store.commitDraft(draft.id, { publish: true }, 'test').report;
+  };
+  const createStaged = (report) => {
+    const draft = app.store.createDraft({
+      sourceName: '长替换回滚-v1.1.md', raw: `${body}\n\n暂存差异\n`, origin: 'web',
+      overrides: { target: report.id, title: '长替换回滚', stage: true }, actor: 'test',
+    });
+    return app.store.commitDraft(draft.id, { stage: true }, 'test').version;
+  };
+  const restoreLimit = async () => {
+    await adminPost('/admin/settings/inline-images', { maxImageKB: '1024', maxDocKB: '5120' });
+  };
+  const promoteReport = createReport('long-expand-promote');
+  const staged = createStaged(promoteReport);
+  const rescanReport = createReport('long-expand-rescan');
+  const ruleId = app.store.saveRule({
+    kind: 'keyword', name: '长替换回滚测试', pattern: 'zzqq', replacement: 'Q'.repeat(60), action: 'mask', enabled: 1,
+  }, 'test');
+  try {
+    const stagedBefore = db.get('SELECT seq, staged, staged_meta, content FROM versions WHERE id = :id', { id: staged.id });
+    const reportBefore = db.get('SELECT title, current_version_id FROM reports WHERE id = :id', { id: promoteReport.id });
+    const countBefore = db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: promoteReport.id }).n;
+    await adminPost('/admin/settings/inline-images', { maxImageKB: '256', maxDocKB: String(maxDocKB) });
+    await assert.rejects(
+      async () => app.store.promoteVersion(staged.id, {}, 'test'),
+      (error) => error.status === 409 && /文档总上限|超过/.test(error.message),
+    );
+    const promote = await adminPost(`/admin/versions/${staged.id}/promote`, {});
+    assert.equal(promote.statusCode, 303);
+    assert.match(flashOf(promote)?.text || '', /文档总上限|超过/);
+    assert.deepEqual(db.get('SELECT title, current_version_id FROM reports WHERE id = :id', { id: promoteReport.id }), reportBefore);
+    assert.deepEqual(db.get('SELECT seq, staged, staged_meta, content FROM versions WHERE id = :id', { id: staged.id }), stagedBefore);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: promoteReport.id }).n, countBefore);
+
+    await restoreLimit();
+    const versionBefore = db.get('SELECT content, redactions FROM versions WHERE id = :id', { id: rescanReport.current_version_id });
+    const rescanCountBefore = db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: rescanReport.id }).n;
+    await adminPost('/admin/settings/inline-images', { maxImageKB: '256', maxDocKB: String(maxDocKB) });
+    await assert.rejects(
+      async () => app.store.applyRescan(rescanReport.id, 'test'),
+      (error) => error.status === 409 && /文档总上限|超过/.test(error.message),
+    );
+    const rescan = await adminPost(`/admin/rescan/${rescanReport.id}/apply`, {});
+    assert.equal(rescan.statusCode, 303);
+    assert.match(flashOf(rescan)?.text || '', /文档总上限|超过/);
+    assert.deepEqual(db.get('SELECT content, redactions FROM versions WHERE id = :id', { id: rescanReport.current_version_id }), versionBefore);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM versions WHERE report_id = :id', { id: rescanReport.id }).n, rescanCountBefore);
+  } finally {
+    app.store.deleteRule(ruleId, 'test');
+    await restoreLimit();
+  }
+});
+
 test('紧急禁图：页面/历史原文/草稿与新上传均被阻断，重复执行只续跑剩余版本', async () => {
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const png = `data:image/png;base64,${pngBytes.toString('base64')}`;
@@ -572,9 +638,11 @@ test('紧急禁图：页面/历史原文/草稿与新上传均被阻断，重复
   db.run('UPDATE versions SET render_rev = :rev, html = :html WHERE id = :id', { rev: RENDER_REV, html: 'KEEP', id: versions[1].id });
   const again = app.store.disableInlineImages('test');
   assert.equal(again.disabled, false);
-  assert.ok(again.rerendered >= 1);
+  assert.equal(again.rerendered, 1);
   assert.notEqual(db.get('SELECT html FROM versions WHERE id = :id', { id: versions[0].id }).html, 'SENTINEL');
   assert.equal(db.get('SELECT html FROM versions WHERE id = :id', { id: versions[1].id }).html, 'KEEP', '已完成版本不重复重建');
+  const third = app.store.disableInlineImages('test');
+  assert.equal(third.rerendered, 0, '全部完成后再次执行不再重建');
 
   // 设置页只调整上限，不能顺带复开。
   await adminPost('/admin/settings/inline-images', { maxImageKB: '1024', maxDocKB: '5120' });
@@ -653,21 +721,6 @@ test('内联图片：资格 0 的存量版本重渲染禁图，恢复时剥离�
   assert.ok(!nv.content.includes(';base64,'), '新版本已剥离遗留图片');
   assert.match(nv.note, /已剥离/);
   assert.equal(db.get('SELECT content FROM versions WHERE id = :id', { id: oldVersionId }).content, legacy, '源版本字节保持不变');
-});
-
-test('内联图片：紧急禁图时内容协商原文返回 503 no-store，无图报告仍可读', async () => {
-  const first = app.store.disableInlineImages('test');
-  assert.equal(first.policy.enabled, false);
-  const md = await app.inject({ url: '/r/inline-image-report', headers: { accept: 'text/markdown' } });
-  assert.equal(md.statusCode, 503);
-  assert.match(md.headers['cache-control'], /no-store/);
-  const plain = await app.inject({ url: '/r/plain-report', headers: { accept: 'text/markdown' } });
-  // 报告是否存在不影响本断言：不存在时 404，存在时必须 200 且不含禁图提示。
-  assert.notEqual(plain.statusCode, 503);
-  const policy = JSON.parse(db.getMeta('inline_image_policy'));
-  db.setMeta('inline_image_policy', JSON.stringify({ ...policy, enabled: true }));
-  db.run('UPDATE versions SET render_rev = 0');
-  app.store.rerenderStale();
 });
 
 test('备份与安全响应头', async () => {

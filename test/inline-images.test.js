@@ -360,6 +360,67 @@ test('strip / protect：双语围栏局部引用不污染正文外部链接，�
   assert.ok(content.includes('[普通外链][link]'));
 });
 
+test('inspect / strip / protect：同段前置字面 ![ 与链接标题不抢占真实图片', () => {
+  const png = dataUri('image/png');
+  const docs = [
+    `示例 ![ ![图](${png})`,
+    `![未定义] ![图](${png})`,
+    `[参考](https://example.com '<img src="${png}">') <img src="${png}">`,
+  ];
+  for (const doc of docs) {
+    const info = inspectMarkdownInlineImages(doc);
+    assert.equal(info.hasImages, true, doc);
+    const ranges = inlineImageProtectedRanges(doc);
+    assert.equal(ranges.length, 1, doc);
+    assert.equal(doc.slice(...ranges[0]).replace(/\s+/g, ''), png.split(',')[1], doc);
+    const { content, stripped } = stripInlineImages(doc);
+    assert.equal(stripped, 1, doc);
+    if (!doc.includes('example.com')) assert.ok(!content.includes(';base64,'), doc);
+  }
+  // 链接标题里的形似标签必须原样保留，只剥离其后的真实图片。
+  const titleDoc = docs[2];
+  const kept = stripInlineImages(titleDoc).content;
+  assert.ok(kept.includes(`'<img src="${png}">'`), '链接标题逐字节保留');
+});
+
+test('strip / protect：列表项与实体编码的引用定义仍被识别和剥离', () => {
+  const png = dataUri('image/png');
+  for (const prefix of ['- ', '1. ', '> ']) {
+    const doc = `![图][r]\n\n${prefix}[r]: ${png}\n`;
+    const info = inspectMarkdownInlineImages(doc);
+    assert.equal(info.hasImages, true, prefix);
+    const ranges = inlineImageProtectedRanges(doc);
+    assert.equal(ranges.length, 1, prefix);
+    const { content, stripped } = stripInlineImages(doc);
+    assert.equal(stripped, 2, prefix);
+    assert.ok(!content.includes(';base64,'), prefix);
+  }
+  const entity = `![图][r]\n\n[r]: &#100;ata:image/png;base64,${png.split(',')[1]}\n`;
+  assert.equal(inspectMarkdownInlineImages(entity).hasImages, true);
+  assert.equal(inlineImageProtectedRanges(entity).length, 1);
+  assert.ok(!stripInlineImages(entity).content.includes(';base64,'));
+});
+
+test('inspect / strip：引用定义夹在 en/zh 围栏之间不破坏配对', () => {
+  const png = dataUri('image/png');
+  const doc = [
+    '```en',
+    `![x](${png})`,
+    '```',
+    '',
+    '[r]: https://example.com',
+    '',
+    '```zh',
+    '中文',
+    '```',
+  ].join('\n');
+  assert.equal(inspectMarkdownInlineImages(doc).hasImages, true);
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 1);
+  assert.ok(!content.includes(';base64,'));
+  assert.ok(content.includes('[r]: https://example.com'), '普通外部引用定义保留');
+});
+
 test('strip / protect：引用块内的双语围栏按行映射定位', () => {
   const png = dataUri('image/png');
   const doc = [
