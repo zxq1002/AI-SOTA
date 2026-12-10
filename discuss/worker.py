@@ -2401,6 +2401,58 @@ def preflight_failure_category(name, lines):
     return "transient"
 
 
+OPENCODE_SEAT_HEADER = "本轮 OpenCode 席位机型："
+PREFLIGHT_KIND_ORDER = {"env": 0, "quota": 1, "transient": 2}
+
+
+def opencode_probe_lines(results):
+    """把逐席探测结果按不可用、有风险、可用排序，让失败原因优先进入站点有限的明细预算。
+
+    锁定脚本在每个席位的明细前插入“本轮 OpenCode 席位机型”，逐席探测时它与“机型 …：”重复；
+    这里去掉总览标题、按模型去重，并在存在失败时把可用席位合并为一行，避免成功明细挤掉失败原因。"""
+    ordered = sorted(
+        enumerate(results or []),
+        key=lambda item: (
+            -(item[1].get("level") if isinstance(item[1].get("level"), int) else 2),
+            PREFLIGHT_KIND_ORDER.get(item[1].get("kind"), 3),
+            item[0]))
+    lines, ok_models = [], []
+
+    def details_of(result, fallback):
+        model = str(result.get("model") or "OpenCode 席位")
+        details = [str(line) for line in (result.get("lines") or [])
+                   if not str(line).startswith(OPENCODE_SEAT_HEADER)]
+        if not details:
+            details = [f"机型 {model}：{fallback}"]
+        elif not any(model in line for line in details):
+            details[0] = f"机型 {model}：{details[0]}"
+        return model, details
+
+    for _, result in ordered:
+        level = result.get("level") if isinstance(result.get("level"), int) else 2
+        model, details = details_of(result, "可用" if level < 2 else "检查未通过")
+        if level == 0:
+            if model not in ok_models:
+                ok_models.append(model)
+            continue
+        for line in details:
+            if line not in lines:
+                lines.append(line)
+    if lines:
+        if ok_models:
+            lines.append("可用席位：" + "、".join(ok_models))
+        return lines
+    # 全部可用：保留每个席位的探测明细（已去掉重复的机型总览标题）。
+    for _, result in ordered:
+        _, details = details_of(result, "可用")
+        for line in details:
+            if line not in lines:
+                lines.append(line)
+    if not lines and ok_models:
+        lines.append("可用席位：" + "、".join(ok_models))
+    return lines or ["OpenCode 席位：检查未完成"]
+
+
 def preflight_overall_category(parsed):
     levels = parsed.get("levels") or {}
     if levels.get("config_level") == 2 or levels.get("seat_level") == 2:
@@ -8868,7 +8920,7 @@ class Worker:
         quota_failed = [r for r in failed if r["kind"] == "quota"]
         if env_failed:
             # 环境错误优先于额度：永久性问题不能陷入周期复查而掩盖认证或套餐故障。
-            entry = {"level": 2, "label": LABEL[2], "lines": [line for r in env_failed for line in r["lines"]]}
+            entry = {"level": 2, "label": LABEL[2], "lines": opencode_probe_lines(env_failed)}
             parsed.setdefault("providers", {})["OpenCode"] = entry
             levels = recompute_preflight_levels(parsed)
             levels["config_level"] = 2
@@ -8881,7 +8933,7 @@ class Worker:
             return {"status": "env", "code": 2}
         if failed:
             # 未通过时只保留探测明细，等待原因里不混入兼容路由账户的余额。
-            entry = {"level": 2, "label": LABEL[2], "lines": [line for r in failed for line in r["lines"]]}
+            entry = {"level": 2, "label": LABEL[2], "lines": opencode_probe_lines(failed)}
             parsed.setdefault("providers", {})["OpenCode"] = entry
             recompute_preflight_levels(parsed)
             final_code = 2
@@ -8892,8 +8944,9 @@ class Worker:
             return {"status": "quota" if quota_failed else "transient", "code": final_code}
         level = max([base.get("level") if isinstance(base.get("level"), int) else 0]
                     + [r["level"] for r in results])
+        base_lines = [str(x) for x in base.get("lines") or [] if not str(x).startswith(OPENCODE_SEAT_HEADER)]
         entry = {"level": level, "label": LABEL[level],
-                 "lines": [line for r in results for line in r["lines"]] + [str(x) for x in base.get("lines") or []]}
+                 "lines": opencode_probe_lines(results) + base_lines}
         parsed.setdefault("providers", {})["OpenCode"] = entry
         recompute_preflight_levels(parsed)
         risk = level >= 1 or code >= 1
@@ -8916,11 +8969,13 @@ class Worker:
             result = {"code": 0, "parsed": {"providers": {}, "conclusion": "", "levels": None}, "checked": []}
         if not result or result.get("incomplete") or result.get("code") == 5:
             return result
+        if result.get("environment_failure"):
+            # 主预检已判定环境维护，最终结果会整体失败并保留旧快照：不再为被丢弃的判定消耗席位探测。
+            return result
         # 手工检查只报告本轮结果、不进入等待：席位未通过（额度、环境或未完成）都记为不可用并保留原因。
         results = [self.probe_opencode_seat(wd, binding, manual) for binding in seats]
         level = max(r["level"] for r in results)
-        entry = {"level": level, "label": LABEL[level],
-                 "lines": [line for r in results for line in r["lines"]]}
+        entry = {"level": level, "label": LABEL[level], "lines": opencode_probe_lines(results)}
         parsed = result.setdefault("parsed", {"providers": {}})
         parsed.setdefault("providers", {})["OpenCode"] = entry
         result["checked"] = list(result.get("checked") or []) + ["OpenCode"]

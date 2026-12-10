@@ -1506,6 +1506,10 @@ class DeepSeekBalanceTests(unittest.TestCase):
                          "插件配置": {"level": 2, "lines": ["未取得项目专用配置：席位计划未生成配置快照"]}}
         passed = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 0, "lines": probed + [
             "机型 zhipuai-coding-plan/glm-5.4：短请求探测成功（仅验证可用性，无法得知剩余量）"]}}}}
+        passed_line = "机型 zhipuai-coding-plan/glm-5.4：短请求探测成功（仅验证可用性，无法得知剩余量）"
+        passed_go = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 0, "lines": [
+            "本轮 OpenCode 席位机型：opencode-go/glm-5.3",
+            "机型 opencode-go/glm-5.3：短请求探测成功（仅验证可用性，无法得知剩余量）"]}}}}
         quota = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
             "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]}}}}
         risky = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 1, "lines": probed + [
@@ -1588,7 +1592,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertTrue(any(a.startswith("OPENCODE_BALANCE_FILE=") for a in r.main[0]), "兼容路由的余额检查保持不变")
         entry = r.w.preflight["providers"]["OpenCode"]
         self.assertEqual((r.w.preflight["code"], r.w.preflight["stage"], entry["level"]), (0, "r1", 0))
-        self.assertEqual(entry["lines"], passed["parsed"]["details"]["OpenCode"]["lines"] + go_balance["lines"])
+        self.assertEqual(entry["lines"], [passed_line] + go_balance["lines"])
 
         # 2. 额度不足与预检未完成等待复查，等待原因只含探测明细
         for name, first, expected, reason_hint in (("quota", quota, "使用上限", "额度不可用"),
@@ -1699,12 +1703,12 @@ class DeepSeekBalanceTests(unittest.TestCase):
                 self.assertEqual(wait.get("kind"), wait_kind)
 
         # 3. opencode-go Provider 不能证明与兼容路由同账户：同样补测，额度不足时不得放行
-        r = run(go, [route], compat, [passed])
+        r = run(go, [route], compat, [passed_go])
         self.assertEqual(r.probe.call_count, 1)
         self.assertEqual(r.probe.call_args.args[1]["modelId"], "opencode-go/glm-5.3")
         r.sleep.assert_not_called()
         self.assertEqual(r.w.preflight["providers"]["OpenCode"]["lines"],
-                         passed["parsed"]["details"]["OpenCode"]["lines"] + go_balance["lines"])
+                         ["机型 opencode-go/glm-5.3：短请求探测成功（仅验证可用性，无法得知剩余量）"] + go_balance["lines"])
         r = run(go, [route], compat, [quota, passed])
         self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
         self.assertEqual(r.seen["level"], 2)
@@ -1763,7 +1767,8 @@ class DeepSeekBalanceTests(unittest.TestCase):
         ok = lambda spec: shot(spec, "短请求探测成功", 0)  # noqa: E731
         exhausted = lambda spec: shot(spec, "探测执行失败：[1308][已达到5小时的使用上限。]", 2)  # noqa: E731
 
-        def run(seats, probes, providers=("claude", "opencode"), main_code=0, via="opencode"):
+        def run(seats, probes, providers=("claude", "opencode"), main_code=0, via="opencode",
+                main_levels=None, main_details=None):
             routes, host = {"opencode": ([route], compat), "deepseek": ([ds_route], ds_host)}[via]
             with tempfile.TemporaryDirectory(dir=self.state_dir) as tmp:
                 wd = Path(tmp)
@@ -1781,8 +1786,9 @@ class DeepSeekBalanceTests(unittest.TestCase):
                     requested = cmd[cmd.index("--providers") + 1].split(",") if "--providers" in cmd else []
                     if main_code != 5:
                         target = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE=")))
-                        target.write_text(json.dumps({**levels, "providers": requested, "details": {
-                            worker.PREFLIGHT_PROVIDERS[k]: details[worker.PREFLIGHT_PROVIDERS[k]] for k in requested}}))
+                        target.write_text(json.dumps({**(main_levels or levels), "providers": requested, "details": {
+                            worker.PREFLIGHT_PROVIDERS[k]: (main_details or details)[worker.PREFLIGHT_PROVIDERS[k]]
+                            for k in requested}}))
                     return subprocess.CompletedProcess(cmd, main_code, "", "")
 
                 manual = {"providers": list(providers), "cancelled": lambda: False,
@@ -1824,7 +1830,8 @@ class DeepSeekBalanceTests(unittest.TestCase):
                          ["opencode-go/glm-5.3", "zhipuai-coding-plan/glm-5.4"])
         entry = r.result["parsed"]["providers"]["OpenCode"]
         self.assertEqual(entry["level"], 2)
-        self.assertTrue(any("zhipuai-coding-plan/glm-5.4" in line and "短请求探测成功" in line for line in entry["lines"]))
+        self.assertIn("使用上限", entry["lines"][0])
+        self.assertTrue(any("可用席位" in line and "zhipuai-coding-plan/glm-5.4" in line for line in entry["lines"]))
 
         # 席位定向预检取原始结果：认证失效这类错误由执行器分类，不让定向预检自己抛出
         self.assertTrue(r.probe.call_args.kwargs["manual"]["return_raw"])
@@ -1855,6 +1862,27 @@ class DeepSeekBalanceTests(unittest.TestCase):
         r = run({"advisor": glm}, [], main_code=5)
         r.probe.assert_not_called()
         self.assertTrue(r.result["incomplete"])
+
+        # 6b. 主预检已判定环境维护：最终结果整体失败，不再为会被丢弃的判定消耗席位探测
+        r = run({"advisor": glm}, [], main_code=2,
+                main_levels={"quota_level": 0, "config_level": 2, "seat_level": 0, "overall": 2},
+                main_details={"Claude": {"level": 2, "lines": ["插件配置错误"]}})
+        r.probe.assert_not_called()
+        self.assertEqual(r.result.get("environment_failure"), "讨论组环境检查未通过，保留既有额度快照")
+
+        # 6c. 多席位末尾失败：失败明细排在成功明细前，站点只保留前 4 行时仍能看到真实原因
+        five = {"primary-chair": glm, "skeptic": go, "advisor": glm, "verifier": go,
+                "secondary-chair": {**glm, "modelId": "zhipuai-coding-plan/glm-5.3"}}
+        r = run(five, [ok("zhipuai-coding-plan/glm-5.4"), ok("opencode-go/glm-5.3"),
+                       ok("zhipuai-coding-plan/glm-5.4"), ok("opencode-go/glm-5.3"),
+                       exhausted("zhipuai-coding-plan/glm-5.3")])
+        entry = r.result["parsed"]["providers"]["OpenCode"]
+        self.assertEqual(entry["level"], 2)
+        self.assertIn("机型 zhipuai-coding-plan/glm-5.3", entry["lines"][0])
+        self.assertIn("使用上限", "\n".join(entry["lines"][:4]), "站点裁剪到 4 行后仍须保留失败原因")
+        self.assertFalse(any(line.startswith("本轮 OpenCode 席位机型：") for line in entry["lines"]),
+                         "重复的机型总览标题不占用明细预算")
+        self.assertEqual(sum(line.startswith("可用席位：") for line in entry["lines"]), 1)
 
         # 7. 不拆分的情形：本阶段没有 OpenCode 席位，或 Claude 席位走的是 DeepSeek 兼容路由
         for seats, via in (({}, "opencode"), ({"advisor": glm}, "deepseek")):
