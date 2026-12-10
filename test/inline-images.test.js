@@ -468,6 +468,15 @@ test('inspect / strip：未配对的反引号段不吞掉图片标签与后续�
   assert.equal(longStripped.content, `前 \`${longCode}\` 后`);
 });
 
+test('strip：同段大量打开方括号与反引号不扫描后续大正文', { timeout: 15000 }, () => {
+  const png = dataUri('image/png');
+  const candidates = '[`a'.repeat(2000);
+  const doc = `${candidates}${'x'.repeat(1_000_000)}\n\n[r]: ${png}\n`;
+  const { content } = stripInlineImages(doc);
+  assert.ok(content.includes(candidates));
+  assert.ok(!content.includes(';base64,'), '孤立 data 定义仍被清理');
+});
+
 test('strip：有 data 引用时大量打开方括号仍按有界窗口扫描', { timeout: 15000 }, () => {
   const png = dataUri('image/png');
   const doc = `${Array.from({ length: 1000 }, () => '[' + '`'.repeat(300) + '\\]'.repeat(80)).join('\n\n')}\n\n[r]: ${png}\n`;
