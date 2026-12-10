@@ -1,18 +1,21 @@
 // Markdown → 安全 HTML：服务端渲染 + 白名单过滤；Mermaid 交由浏览器按主题渲染
+import { randomBytes } from 'node:crypto';
 import MarkdownIt from 'markdown-it';
 import anchor from 'markdown-it-anchor';
 import footnote from 'markdown-it-footnote';
 import hljs from 'highlight.js';
 import sanitizeHtml from 'sanitize-html';
-import { parseFrontMatter } from './front-matter.js';
+import { parseFrontMatterSafe } from './front-matter.js';
 import { esc } from './html.js';
 import { plainText, countWords, normTitle } from './meta.js';
 import { applyHistory, removeLines, frontMatterKeepsHistory, dropTitleHeading } from './doc-history.js';
+import { parseDataImageUri, normalizeImageSrc, isDataImageSrc, INLINE_IMAGE_DEFAULTS } from './inline-images.js';
 
 // 渲染逻辑变更时递增，服务启动时会自动重渲染旧版本
 // 9：en/zh 成对围栏渲染为中英对照双栏（bi-pair）
 // 10：CJK 宽容强调——收尾全角标点后紧跟汉字的加粗可正常闭合
-export const RENDER_REV = 10;
+// 11：报告内联 data 图片按版本资格与大小预算渲染，构造 HTML 前有界剥离
+export const RENDER_REV = 11;
 
 // 页面自身使用的元素 ID，正文标题不得占用（否则会干扰页面脚本）
 const RESERVED_IDS = new Set(['main', 'toc-panel', 'ver-select', 'q', 'reports', 'hero-dial', 'band-dial', 'about-dial', 'pw', 'mermaid']);
@@ -78,6 +81,63 @@ function scanDelimsCjk(state, start, canSplitWord, utils) {
   };
 }
 
+// ---------- 内联 data 图片预算 ----------
+// 每个渲染调用共享同一个可变预算对象。Markdown 图片在拼接 HTML 前计费并剥离；
+// 原始 HTML <img> 由最终 sanitize-html 的真实解析结果统一复核并整枚丢弃，
+// 引用式图片因此不会在输出字符串中放大。
+function imageStateFor(opts = {}) {
+  const limits = opts.imageLimits || {};
+  const maxImageBytes = Number.isFinite(limits.maxImageBytes)
+    ? limits.maxImageBytes : (Number.isFinite(limits.maxImageKB) ? limits.maxImageKB : INLINE_IMAGE_DEFAULTS.maxImageKB) * 1024;
+  const maxDocBytes = Number.isFinite(limits.maxDocBytes)
+    ? limits.maxDocBytes : (Number.isFinite(limits.maxDocKB) ? limits.maxDocKB : INLINE_IMAGE_DEFAULTS.maxDocKB) * 1024;
+  return {
+    allowDataImages: !!opts.allowDataImages,
+    maxImageBytes,
+    maxDocBytes,
+    usedBytes: 0,
+    strippedImages: 0,
+    normalizations: 0,
+    uriCache: new Map(),
+    // 每次渲染随机生成，Markdown 自己产出的图片带此标记；原始 HTML 无法预测，
+    // 因此不能靠静态属性名伪造“已计费”状态。
+    nonce: randomBytes(16).toString('hex'),
+  };
+}
+
+// 校验一张 data 图片是否可在当前预算内渲染；同一原始 URI 复用规范化与解析结果，
+// 但仍按出现次数计费。预算耗尽后不再对后续完整 URI 做规范化/解码。
+function budgetVerdict(uri, state) {
+  const raw = String(uri ?? '');
+  // 先按原始 URI 查缓存：引用式图片重复出现时不再次规范化/扫描整段 base64。
+  const cached = state ? state.uriCache.get(raw) : null;
+  if (cached) {
+    const { src, parsed } = cached;
+    if (!isDataImageSrc(src)) return { ok: true, data: false, src };
+    if (!state.allowDataImages) return { ok: false, data: true };
+    if (!parsed.ok || parsed.bytes > state.maxImageBytes) return { ok: false, data: true };
+    if (state.usedBytes + parsed.uriBytes > state.maxDocBytes) return { ok: false, data: true };
+    return { ok: true, data: true, src, uriBytes: parsed.uriBytes };
+  }
+  const looksData = isDataImageSrc(raw);
+  if (!state || !state.allowDataImages) {
+    return looksData ? { ok: false, data: true } : { ok: true, data: false, src: normalizeImageSrc(raw) };
+  }
+  // 预算已耗尽时不再规范化完整 URI；廉价协议判断已足以拒绝 data 候选。
+  if (state.usedBytes >= state.maxDocBytes && looksData) return { ok: false, data: true };
+  state.normalizations += 1;
+  const src = normalizeImageSrc(raw);
+  if (!isDataImageSrc(src)) {
+    state.uriCache.set(raw, { src, parsed: null });
+    return { ok: true, data: false, src };
+  }
+  const parsed = parseDataImageUri(src);
+  state.uriCache.set(raw, { src, parsed });
+  if (!parsed.ok || parsed.bytes > state.maxImageBytes) return { ok: false, data: true };
+  if (state.usedBytes + parsed.uriBytes > state.maxDocBytes) return { ok: false, data: true };
+  return { ok: true, data: true, src, uriBytes: parsed.uriBytes };
+}
+
 function createMd({ anchors = true } = {}) {
   const md = new MarkdownIt({
     html: true,
@@ -86,6 +146,10 @@ function createMd({ anchors = true } = {}) {
     breaks: false,
   });
   md.use(footnote);
+  // 与检查器一致：先让 data: 候选进入 token，再由图片规则按白名单校验并剥离；
+  // 链接的 data: 仍会在 sanitize-html 阶段被协议白名单移除。
+  const validateLink = md.validateLink.bind(md);
+  md.validateLink = (url) => (/^data:/i.test(String(url || '')) ? true : validateLink(url));
   if (anchors) md.use(anchor, {
     level: [1, 2, 3, 4],
     slugify: headingSlug,
@@ -124,7 +188,7 @@ function createMd({ anchors = true } = {}) {
     const code = token.content;
     const neighborInfo = (t) => (t && t.type === 'fence' ? ((t.info || '').trim().split(/\s+/)[0] || '').toLowerCase() : '');
     if (info === 'en' && neighborInfo(tokens[idx + 1]) === 'zh') {
-      const innerEnv = { removeImages: !!env.removeImages };
+      const innerEnv = { removeImages: !!env.removeImages, imageState: env.imageState };
       return `<div class="bi-pair"><div class="bi-en">${biInner.render(code, innerEnv)}</div><div class="bi-zh">${biInner.render(tokens[idx + 1].content, innerEnv)}</div></div>\n`;
     }
     if (info === 'zh' && neighborInfo(tokens[idx - 1]) === 'en') return ''; // 已并入前一个对照块
@@ -154,16 +218,48 @@ function createMd({ anchors = true } = {}) {
   // 外链新窗口打开
   const defaultLinkOpen = md.renderer.rules.link_open || ((t, i, o, e, self) => self.renderToken(t, i, o));
   md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
-    const href = tokens[idx].attrGet('href') || '';
-    if (/^https?:\/\//i.test(href)) {
-      tokens[idx].attrSet('target', '_blank');
-      tokens[idx].attrSet('rel', 'noopener noreferrer');
+    const token = tokens[idx];
+    const href = token.attrGet('href') || '';
+    // 普通链接永不放行 data: 目标：在拼接 HTML 前删除 href，保留链接文字，
+    // 避免同一引用定义被大量链接复用时在消毒前复制完整 base64。
+    if (/^[\s\u0000-\u001f]*data:/i.test(href)) {
+      const at = token.attrIndex('href');
+      if (at >= 0) token.attrs.splice(at, 1);
+    } else if (/^https?:\/\//i.test(href)) {
+      token.attrSet('target', '_blank');
+      token.attrSet('rel', 'noopener noreferrer');
     }
     return defaultLinkOpen(tokens, idx, options, env, self);
   };
-  const defaultImage = md.renderer.rules.image;
-  md.renderer.rules.image = (tokens, idx, options, env, self) => env.removeImages
-    ? '' : defaultImage(tokens, idx, options, env, self);
+  // markdown-it 15 起图片可能不再注册默认 rules.image；缺失时按内置规则语义兜底，
+  // 用替代文本补齐 alt 后走通用 token 渲染，避免直接调用 undefined。
+  const defaultImage = md.renderer.rules.image || ((tokens, idx, options, env, self) => {
+    const token = tokens[idx];
+    // 仅在有内联子 token 时按内置规则重算 alt；若新版本已在 token 上写好 alt，则保持原值。
+    if (Array.isArray(token.children) && token.children.length && typeof self.renderInlineAsText === 'function') {
+      token.attrSet('alt', self.renderInlineAsText(token.children, options, env));
+    } else if (token.attrIndex('alt') < 0) {
+      token.attrSet('alt', token.content || '');
+    }
+    return self.renderToken(tokens, idx, options);
+  });
+  md.renderer.rules.image = (tokens, idx, options, env, self) => {
+    if (env.removeImages) return '';
+    const token = tokens[idx];
+    const raw = token.attrGet('src');
+    const state = env.imageState;
+    const verdict = budgetVerdict(raw, state);
+    if (verdict.data) {
+      if (!verdict.ok) {
+        if (state) state.strippedImages++;
+        return '';
+      }
+      token.attrSet('src', verdict.src);
+      state.usedBytes += verdict.uriBytes;
+      token.attrSet('data-inline-nonce', state.nonce);
+    }
+    return defaultImage(tokens, idx, options, env, self);
+  };
   return md;
 }
 
@@ -250,7 +346,6 @@ const SANITIZE = {
     },
     li: (tagName, attribs) => ({ tagName, attribs: keepId(attribs, /^fn\d+$/) }),
     sup: (tagName, attribs) => ({ tagName, attribs: keepId(attribs, /^fnref\d+(?::\d+)?$/) }),
-    img: (tagName, attribs) => ({ tagName, attribs: { ...attribs, loading: 'lazy' } }),
     input: (tagName, attribs) => ({ tagName, attribs: { type: 'checkbox', disabled: 'disabled', ...(attribs.checked !== undefined ? { checked: 'checked' } : {}) } }),
   },
   exclusiveFilter: (frame) => frame.tag === 'input' && frame.attribs.type && frame.attribs.type !== 'checkbox',
@@ -260,20 +355,21 @@ const SANITIZE = {
 /**
  * 渲染 Markdown
  * @param {string} source 脱敏后的 Markdown
- * @param {object} opts { title, removeImages, hideHistory, history } 简报模式移除所有图像，报告默认行为保持；
+ * @param {object} opts { title, removeImages, hideHistory, history, allowDataImages, imageLimits, audit }
+ *   removeImages 简报模式移除所有图像；allowDataImages 仅显式 true 时允许合规 data 图片；
+ *   imageLimits 为 { maxImageBytes, maxDocBytes }（缺省 1 MB / 5 MB）；
  *   hideHistory 去掉“版本与更新历史”章节（前台阅读用），目录与字数随之排除；
  *   history 为识别规则 { hide, keep, mode }（后台补充词、例外词与单篇设置），front matter 的 history: keep 同样整篇保留
- * @returns {{ html: string, toc: Array<{level:number,id:string,text:string}>, words: number, diagrams: number, bilingual: number, hiddenSections: string[] }}
+ * @returns {{ html: string, toc: Array<{level:number,id:string,text:string}>, words: number, diagrams: number, bilingual: number, hiddenSections: string[], strippedImages: number, ... }}
  */
 export function renderMarkdown(source, opts = {}) {
-  let body = String(source || '');
-  let front = {};
-  try {
-    ({ data: front, content: body } = parseFrontMatter(body));
-  } catch {
-    // 保留原文
-  }
-  const env = { removeImages: !!opts.removeImages };
+  const original = String(source || '');
+  // 与检查器共用 front matter 提取与解析失败回退；解析失败时按普通正文保留。
+  const { data: front, content: body } = parseFrontMatterSafe(original);
+  const state = imageStateFor({ ...opts, allowDataImages: !!opts.allowDataImages && !opts.removeImages });
+  // 文档预算按完整原文（含 front matter）计算，与写入口口径一致；超限时即使版本有资格也剥离内联图。
+  if (Buffer.byteLength(original, 'utf8') > state.maxDocBytes) state.allowDataImages = false;
+  const env = { removeImages: !!opts.removeImages, imageState: state };
   const tokens = md.parse(body, env);
 
   // 去掉与报告标题重复的首个 h1（与元数据提取共用）
@@ -308,13 +404,65 @@ export function renderMarkdown(source, opts = {}) {
     .map((h) => ({ level: h.level - top + 1, id: h.id, text: h.text }));
 
   const rendered = md.renderer.render(tokens, md.options, env);
-  const sanitize = opts.removeImages ? {
+  const baseSanitize = opts.removeImages ? {
     ...SANITIZE,
     allowedTags: SANITIZE.allowedTags.filter((tag) => !['img', 'picture', 'source'].includes(tag)),
     disallowedTagsMode: 'discard',
   } : SANITIZE;
+  // 最终消毒阶段使用真实 HTML 解析后的属性复核所有实际保留的 <img src>：
+  // - Markdown 图片带本次渲染随机 nonce，已在前一步计费；
+  // - 原始 HTML（含实体混淆、引号内 >、data-src 等）一律在这里按 MIME/魔数/单张/预算复核；
+  // - 非法或超限图片加临时标记，由 exclusiveFilter 整枚丢弃，绝不只依赖协议白名单。
+  const sanitize = {
+    ...baseSanitize,
+    allowedAttributes: {
+      ...baseSanitize.allowedAttributes,
+      img: [...(baseSanitize.allowedAttributes.img || []), 'data-inline-drop'],
+    },
+    transformTags: {
+      ...baseSanitize.transformTags,
+      img: (tagName, attribs) => {
+        const out = { ...attribs };
+        const nonce = out['data-inline-nonce'];
+        if (nonce !== undefined) {
+          delete out['data-inline-nonce'];
+          if (nonce === state.nonce) {
+            out.loading = 'lazy';
+            return { tagName, attribs: out };
+          }
+        }
+        const verdict = budgetVerdict(out.src, state);
+        if (verdict.data) {
+          if (!verdict.ok) {
+            state.strippedImages++;
+            // 不带 src 输出，避免把超限/非法 data URI 拼进中间字符串。
+            return { tagName, attribs: { 'data-inline-drop': '1' } };
+          }
+          state.usedBytes += verdict.uriBytes;
+          out.src = verdict.src;
+        } else if (verdict.src !== undefined && out.src !== undefined) {
+          out.src = verdict.src;
+        }
+        out.loading = 'lazy';
+        return { tagName, attribs: out };
+      },
+    },
+    exclusiveFilter: (frame) => {
+      if (frame.tag === 'img' && String(frame.attribs['data-inline-drop'] || '') === '1') return true;
+      return baseSanitize.exclusiveFilter ? baseSanitize.exclusiveFilter(frame) : false;
+    },
+  };
+  // 仅在允许内联图（且原文未超预算）时对 img 放行 data 协议；
+  // a[href] 等始终沿用原白名单，data: 链接永远不会被放行。
+  if (state.allowDataImages) {
+    sanitize.allowedSchemesByTag = { ...(baseSanitize.allowedSchemesByTag || {}), img: ['http', 'https', 'data'] };
+  }
   const html = sanitizeHtml(rendered, sanitize);
   const diagrams = (html.match(/class="mermaid-src"/g) || []).length;
   const bilingual = (html.match(/class="bi-pair"/g) || []).length;
-  return { html, toc, words: countWords(visible), diagrams, bilingual, hiddenSections, ...(opts.audit ? { body, hiddenLines } : {}) };
+  return {
+    html, toc, words: countWords(visible), diagrams, bilingual, hiddenSections,
+    strippedImages: state.strippedImages,
+    ...(opts.audit ? { body, hiddenLines, imageNormalizations: state.normalizations } : {}),
+  };
 }

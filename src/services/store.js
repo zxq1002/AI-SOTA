@@ -14,6 +14,10 @@ import { isIconKey, DEFAULT_ICON } from '../views/cat-icons.js';
 import { newShortCode, isShortCode } from '../lib/short-code.js';
 import { readVersionState, sameVersionState, reviewInputValid, headOf } from '../lib/version-state.js';
 import { extractReportSourceUrl } from '../lib/source-url.js';
+import {
+  INLINE_IMAGE_DEFAULTS, INLINE_IMAGE_LIMITS, inspectMarkdownInlineImages,
+  validateInlineImagePolicy, stripInlineImages,
+} from '../lib/inline-images.js';
 
 export class UserError extends Error {
   constructor(message, status = 400) {
@@ -73,10 +77,125 @@ function pageInteger(value, fallback) {
  * @param {object} [opts]
  * @param {object} [opts.localConfig] 本地配置（不入库）：{ keywordRules: [{name, pattern, replacement, action}], tags: [{tag, pattern}] }
  */
-export function createStore(db, { localConfig = {} } = {}) {
+export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
   const extraTags = Array.isArray(localConfig.tags) ? localConfig.tags : [];
   let compiledCache = null;
   const invalidateRules = () => { compiledCache = null; };
+
+  // ---------- 内联图片策略 ----------
+  const INLINE_IMAGE_POLICY_KEY = 'inline_image_policy';
+  function inlineImageBounds() {
+    const uploadKB = Math.floor(Number(maxUploadMB) * 1024);
+    return {
+      imageMin: INLINE_IMAGE_LIMITS.imageMinKB,
+      imageMax: INLINE_IMAGE_LIMITS.imageMaxKB,
+      docMin: INLINE_IMAGE_LIMITS.docMinKB,
+      docMax: Math.max(INLINE_IMAGE_LIMITS.docMinKB, Math.min(INLINE_IMAGE_LIMITS.docMaxKB, uploadKB)),
+    };
+  }
+  function inlineImagePolicyRaw() {
+    try { return JSON.parse(db.getMeta(INLINE_IMAGE_POLICY_KEY) || '{}') || {}; } catch { return {}; }
+  }
+  // 实时读取设置：建稿、编辑、提交、上架与渲染均调用，无需重启。
+  function inlineImagePolicy() {
+    const raw = inlineImagePolicyRaw();
+    const bounds = inlineImageBounds();
+    const clamp = (v, min, max, fallback) => Math.min(max, Math.max(min, Number.isInteger(v) ? v : fallback));
+    let maxImageKB = clamp(raw.maxImageKB, bounds.imageMin, bounds.imageMax, INLINE_IMAGE_DEFAULTS.maxImageKB);
+    let maxDocKB = clamp(raw.maxDocKB, bounds.docMin, bounds.docMax, INLINE_IMAGE_DEFAULTS.maxDocKB);
+    if (maxImageKB > maxDocKB) maxImageKB = maxDocKB;
+    return { maxImageKB, maxDocKB, enabled: raw.enabled !== false };
+  }
+  function inlineImageLimits(policy = inlineImagePolicy()) {
+    return { maxImageBytes: policy.maxImageKB * 1024, maxDocBytes: policy.maxDocKB * 1024 };
+  }
+  function saveInlineImagePolicy(input = {}, actor) {
+    const bounds = inlineImageBounds();
+    const parse = (value, name, min, max) => {
+      const text = String(value ?? '').trim();
+      const n = /^\d+$/.test(text) ? Number(text) : NaN;
+      if (!Number.isInteger(n) || n < min || n > max) throw new UserError(`${name}须为 ${min}–${max} 之间的整数`);
+      return n;
+    };
+    const maxImageKB = parse(input.maxImageKB, '单张图片上限（KB）', bounds.imageMin, bounds.imageMax);
+    const maxDocKB = parse(input.maxDocKB, '文档总上限（KB）', bounds.docMin, bounds.docMax);
+    if (maxImageKB > maxDocKB) throw new UserError('单张图片上限不能大于文档总上限');
+    const previous = inlineImagePolicyRaw();
+    // 紧急停用状态优先：设置页只调整上限，永远不会顺带重新启用图片。
+    const enabled = previous.enabled === false ? false : (input.enabled === undefined ? true : !!input.enabled);
+    const policy = { maxImageKB, maxDocKB, enabled };
+    db.setMeta(INLINE_IMAGE_POLICY_KEY, JSON.stringify(policy));
+    audit(actor, 'settings.inline-images', '', policy);
+    return policy;
+  }
+  // 紧急禁图：首次由启用转禁用时持久化状态并把所有版本标记为待重渲染；
+  // 已禁用时重复执行只续跑未完成的重渲染，避免全量重置语义。
+  function disableInlineImages(actor) {
+    const before = inlineImagePolicy();
+    if (before.enabled) {
+      db.tx(() => {
+        db.setMeta(INLINE_IMAGE_POLICY_KEY, JSON.stringify({ ...before, enabled: false }));
+        db.run('UPDATE versions SET render_rev = 0');
+        audit(actor, 'settings.inline-images.disable', '', { maxImageKB: before.maxImageKB, maxDocKB: before.maxDocKB });
+      });
+    }
+    const rerendered = rerenderStale();
+    return { disabled: before.enabled, rerendered, policy: inlineImagePolicy() };
+  }
+
+  // 草稿资格 Fail-Closed：仅后台上传且显式标记的草稿允许内联图。
+  function draftAllowsDataImages(row, savedMeta) {
+    let meta = savedMeta;
+    if (!meta) { try { meta = JSON.parse(row?.meta || '{}'); } catch { meta = {}; } }
+    return row?.origin === 'web' && meta?.allowDataImages === true;
+  }
+
+  // 写入口统一校验：非后台/无资格入口拒绝，有资格的入口再校验 MIME、魔数与大小。
+  function checkInlineImages(content, allowDataImages, { status = 400, label = '正文' } = {}) {
+    const policy = inlineImagePolicy();
+    // 非后台入口/全局禁图只需判断“是否含图”：找到第一张即可拒绝，避免对整篇 base64 做无谓解码。
+    if (!allowDataImages || !policy.enabled) {
+      const inspection = inspectMarkdownInlineImages(content, { firstOnly: true });
+      if (!inspection.hasImages) return { ...inspection, allowDataImages: false };
+      if (!allowDataImages) {
+        const error = new UserError(`${label}包含内联 data 图片，当前入口不支持；请改用后台上传或移除图片`, status);
+        error.code = 'INLINE_IMAGE_NOT_ALLOWED';
+        throw error;
+      }
+      const error = new UserError('内联图片功能已停用，请移除图片后重试', status);
+      error.code = 'INLINE_IMAGE_DISABLED';
+      throw error;
+    }
+    // 有资格入口只做一次完整检查，结果复用于建稿/提交/上线。
+    const result = validateInlineImagePolicy(content, inlineImageLimits(policy));
+    if (!result.ok) {
+      const tooLarge = ['inline_image_too_large', 'document_too_large', 'expanded_images_too_large'].includes(result.code);
+      const error = new UserError(`${label}：${result.message}`, tooLarge && status === 400 ? 413 : status);
+      error.code = result.code.toUpperCase();
+      throw error;
+    }
+    return { ...result, allowDataImages: true };
+  }
+
+  // 报告首次/重新上架前复核随报告一起对读者可见的历史版本（按主键逐篇读取，首个失败即退出）。
+  function assertVisibleHistory(reportId, { excludeVersionId = null, status = 409 } = {}) {
+    const ids = db.all(`SELECT id FROM versions WHERE report_id = :rid AND staged = 0 AND public_visible = 1 AND allow_data_images = 1
+      ${excludeVersionId ? 'AND id != :ex' : ''} ORDER BY seq`, { rid: Number(reportId), ...(excludeVersionId ? { ex: Number(excludeVersionId) } : {}) });
+    for (const { id } of ids) {
+      const v = db.get('SELECT id, seq, content FROM versions WHERE id = :id', { id });
+      if (!v) continue;
+      try {
+        checkInlineImages(v.content, true, { status, label: `历史版本 r${v.seq}` });
+      } catch (error) {
+        if (error.code === 'INLINE_IMAGE_DISABLED') {
+          const disabled = new UserError(`内联图片功能已停用，历史版本 r${v.seq} 暂不能随报告公开`, status);
+          disabled.code = 'INLINE_IMAGE_DISABLED';
+          throw disabled;
+        }
+        throw error;
+      }
+    }
+  }
 
   // ---------- 报告类型 ----------
   function loadCategories() {
@@ -648,7 +767,9 @@ export function createStore(db, { localConfig = {} } = {}) {
     if (!terms.length) return '';
     const row = db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id: reportId });
     if (!row) return '';
-    const content = row.content.toLowerCase();
+    // 内联图片载荷不参与检索与片段展示，避免 base64 乱码污染搜索结果。
+    const text = String(row.content).replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ');
+    const content = text.toLowerCase();
     let best = null;
     for (const term of terms) {
       let from = 0;
@@ -664,7 +785,7 @@ export function createStore(db, { localConfig = {} } = {}) {
       }
     }
     if (!best) return '';
-    const s = row.content.slice(best.start, best.end).replace(/[#>*`|_\-\n\r]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const s = text.slice(best.start, best.end).replace(/[#>*`|_\-\n\r]+/g, ' ').replace(/\s+/g, ' ').trim();
     return (best.start ? '…' : '') + s + (best.end < content.length ? '…' : '');
   }
 
@@ -769,17 +890,21 @@ export function createStore(db, { localConfig = {} } = {}) {
     return { items, total, reports: counts.reports, page, pages, pageSize };
   }
 
-  // 无标签报告的当前版本：仪表盘计数与一键补充共用同一口径（没有当前版本的报告无法按正文建议）
+  // 无标签报告的当前版本：仪表盘计数与一键补充共用同一口径（没有当前版本的报告无法按正文建议）。
+  // 只返回轻量标识，正文按篇读取，避免首页一次性载入所有报告正文。
   function untaggedRows() {
-    return db.all(`SELECT r.id, r.slug, r.title, v.content FROM reports r
+    return db.all(`SELECT r.id, r.slug, r.title FROM reports r
       JOIN versions v ON v.id = r.current_version_id WHERE r.tags = '' ORDER BY r.updated_at DESC`);
   }
+  function untaggedContent(id) {
+    return db.get('SELECT v.content FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id', { id })?.content || '';
+  }
   function tagSuggestion(row) {
-    return normTags(suggestTags(row.title, row.content, { extra: extraTags }));
+    return normTags(suggestTags(row.title, row.content ?? untaggedContent(row.id), { extra: extraTags }));
   }
   // 统计里区分“无标签”与“可按词表补充”：避免出现“显示 N 篇、点击补充 0 篇”的矛盾
   function untaggedSummary() {
-    const items = untaggedRows().map((row) => ({ id: row.id, title: row.title, tags: tagSuggestion(row) }));
+    const items = untaggedRows().map((row) => ({ id: row.id, title: row.title, tags: tagSuggestion({ ...row, content: untaggedContent(row.id) }) }));
     return {
       total: items.length,
       taggable: items.filter((item) => item.tags).length,
@@ -843,9 +968,15 @@ export function createStore(db, { localConfig = {} } = {}) {
     const g = historyRules();
     return { hide: [...g.hide, ...reportHistoryHide(report)], keep: g.keep, mode: report?.history_mode || 'auto' };
   }
-  // 存储的 HTML 供前台阅读：按识别规则隐藏版本与更新历史章节，原文 content 保持不变
-  function renderForReader(content, report) {
-    return renderMarkdown(content, { title: report.title, hideHistory: true, history: historyOptions(report) });
+  // 存储的 HTML 供前台阅读：按识别规则隐藏版本与更新历史章节，原文 content 保持不变。
+  // 版本资格默认禁用（Fail-Closed），并受全局紧急禁图状态与当前大小上限约束。
+  function renderForReader(content, report, { allowDataImages = false } = {}) {
+    const policy = inlineImagePolicy();
+    return renderMarkdown(content, {
+      title: report.title, hideHistory: true, history: historyOptions(report),
+      allowDataImages: !!allowDataImages && policy.enabled,
+      imageLimits: inlineImageLimits(policy),
+    });
   }
   // 标记需重渲染的版本并立即重渲染；reportId 为空时为全部报告
   function rerenderReports(reportId = null) {
@@ -888,22 +1019,22 @@ export function createStore(db, { localConfig = {} } = {}) {
   // notify：该版本是否通知订阅者（恢复旧版本、补充脱敏等对读者无实质变化的版本传 false）
   // stage 为真时生成暂存版本：不替换当前版本，取代该报告原有的暂存版本（原暂存版本转为普通归档版本）；
   // stageMeta 为随该版本提交的报告信息，上线时应用
-  function insertVersion(report, { content, label, docDate, sourceName, sourceSha, redactions, scanSummary, note, actor, notify = true, stage = false, stageMeta = null }) {
-    const r = renderForReader(content, report);
+  function insertVersion(report, { content, label, docDate, sourceName, sourceSha, redactions, scanSummary, note, actor, notify = true, stage = false, stageMeta = null, allowDataImages = false }) {
+    const r = renderForReader(content, report, { allowDataImages });
     const seq = (db.get('SELECT MAX(seq) AS m FROM versions WHERE report_id = :id', { id: report.id }).m || 0) + 1;
     const t = now();
     if (stage) db.run('UPDATE versions SET staged = 0, staged_meta = NULL, stage_token = NULL WHERE report_id = :rid AND staged = 1', { rid: report.id });
     const vid = Number(db.run(`INSERT INTO versions(report_id, seq, label, doc_date, content, html, toc, render_rev, words,
         source_name, source_sha256, content_sha256, redactions, scan_summary, note, public_visible, created_at, created_by, hidden_sections, notify,
-        staged, staged_meta, stage_token)
+        staged, staged_meta, stage_token, allow_data_images)
       VALUES(:rid, :seq, :label, :docDate, :content, :html, :toc, :rev, :words, :sourceName, :sourceSha, :contentSha,
-        :redactions, :scanSummary, :note, 0, :t, :actor, :hidden, :notify, :staged, :stagedMeta, :token)`, {
+        :redactions, :scanSummary, :note, 0, :t, :actor, :hidden, :notify, :staged, :stagedMeta, :token, :allowDataImages)`, {
       rid: report.id, seq, label: label || null, docDate: docDate || null, content, html: r.html, toc: JSON.stringify(r.toc),
       hidden: JSON.stringify(r.hiddenSections),
       rev: RENDER_REV, words: r.words, sourceName: sourceName || null, sourceSha: sourceSha || null, contentSha: sha256(content),
       redactions: redactions || 0, scanSummary: JSON.stringify(scanSummary || {}), note: note || null, t, actor: actor || null,
       notify: notify ? 1 : 0, staged: stage ? 1 : 0, stagedMeta: stage && stageMeta ? JSON.stringify(stageMeta) : null,
-      token: stage ? randomBytes(12).toString('base64url') : null,
+      token: stage ? randomBytes(12).toString('base64url') : null, allowDataImages: allowDataImages ? 1 : 0,
     }).lastInsertRowid);
     if (stage) db.run('UPDATE reports SET updated_at = :t WHERE id = :rid', { t, rid: report.id });
     else db.run('UPDATE reports SET current_version_id = :vid, updated_at = :t WHERE id = :rid', { vid, t, rid: report.id });
@@ -914,6 +1045,9 @@ export function createStore(db, { localConfig = {} } = {}) {
     const v = getVersionById(versionId);
     if (!v) throw new UserError('版本不存在', 404);
     if (v.staged && visible) throw new UserError('暂存版本上线前不能对读者公开');
+    if (visible && v.allow_data_images === 1) {
+      checkInlineImages(v.content, true, { status: 409, label: `r${v.seq}` });
+    }
     db.run('UPDATE versions SET public_visible = :vis WHERE id = :id', { vis: visible ? 1 : 0, id: v.id });
     audit(actor, visible ? 'version.show' : 'version.hide', `report#${v.report_id} r${v.seq}`);
   }
@@ -946,6 +1080,8 @@ export function createStore(db, { localConfig = {} } = {}) {
       if (blocked) throw new UserError(`按最新脱敏规则，暂存版本有 ${blocked} 处须人工确认的敏感信息，请点“修改”在审核页处置后再上线`, 409);
       const keep = Object.fromEntries(scanned.hits.filter((h) => !fresh.includes(h)).map((h) => [h.fp, 'keep']));
       const { content, masked } = fresh.length ? applyDecisions(v.content, scanned.hits, keep) : { content: v.content, masked: 0 };
+      // 暂存版本上线前按当前最新策略复核最终正文（含补充脱敏后的结果）。
+      checkInlineImages(content, Boolean(v.allow_data_images), { status: 409, label: '暂存版本正文' });
       const t = now();
       db.run(`UPDATE reports SET title = :title, summary = :summary, category = :category, tags = :tags, updated_at = :t WHERE id = :id`, {
         title: maskText(String(meta.title || report.title).slice(0, 200)), summary: maskText(String(meta.summary ?? report.summary).slice(0, 400)),
@@ -955,7 +1091,7 @@ export function createStore(db, { localConfig = {} } = {}) {
       const max = db.get('SELECT MAX(seq) AS m FROM versions WHERE report_id = :id', { id: report.id }).m;
       const seq = v.seq === max ? v.seq : max + 1;
       // 上线时按报告当前的标题与前台隐藏设置重新渲染，与普通新版本一致
-      const r = renderForReader(content, updated);
+      const r = renderForReader(content, updated, { allowDataImages: Boolean(v.allow_data_images) });
       db.run(`UPDATE versions SET seq = :seq, staged = 0, staged_meta = NULL, stage_token = NULL, notify = :notify, created_at = :t, html = :html, toc = :toc,
         words = :words, hidden_sections = :hidden, render_rev = :rev, content = :content, content_sha256 = :sha,
         redactions = redactions + :masked WHERE id = :id`, {
@@ -969,7 +1105,11 @@ export function createStore(db, { localConfig = {} } = {}) {
         db.run('UPDATE reports SET source_url_norm = COALESCE(source_url_norm, :src) WHERE id = :id', { src: promotedSourceNorm, id: report.id });
       }
       const published = !!publish && updated.status !== 'published';
-      if (published) db.run("UPDATE reports SET status = 'published', published_at = COALESCE(published_at, :t) WHERE id = :id", { t, id: report.id });
+      if (published) {
+        // 首次/重新上架：所有随报告对读者可见的历史版本都必须符合当前限制。
+        assertVisibleHistory(report.id, { excludeVersionId: v.id, status: 409 });
+        db.run("UPDATE reports SET status = 'published', published_at = COALESCE(published_at, :t) WHERE id = :id", { t, id: report.id });
+      }
       audit(actor, 'version.promote', updated.slug, { seq: seq === v.seq ? `r${seq}` : `r${v.seq} → r${seq}`, publish: published, masked: masked || undefined });
       return { report: getReport(report.id), version: { id: v.id, seq }, published, masked };
     });
@@ -988,16 +1128,21 @@ export function createStore(db, { localConfig = {} } = {}) {
     if (!v) throw new UserError('版本不存在', 404);
     if (!v.staged) throw new UserError('只有暂存版本可以这样修改', 409);
     const state = readVersionState(db, v.report_id);
-    const reusable = db.all(`SELECT id, meta FROM drafts WHERE target_report_id = :rid AND json_extract(meta, '$.stageOf') = :vid
+    const reusable = db.all(`SELECT id, meta, origin FROM drafts WHERE target_report_id = :rid AND json_extract(meta, '$.stageOf') = :vid
       ORDER BY created_at DESC`, { rid: v.report_id, vid: v.id })
-      .find((d) => sameVersionState(JSON.parse(d.meta).stageState, state));
+      .find((d) => {
+        if (!sameVersionState(JSON.parse(d.meta).stageState, state)) return false;
+        // 复用前核对草稿资格与源版本一致；升级前无标记草稿不可借复用提权。
+        return draftAllowsDataImages(d) === Boolean(v.allow_data_images);
+      });
     if (reusable) return getDraft(reusable.id);
     const report = getReport(v.report_id);
     const meta = stagedMeta(v);
     return createDraft({
       sourceName: v.source_name || `${report.slug}.md`, raw: v.content, origin: 'web', actor,
       overrides: { target: report.id, title: meta.title, summary: meta.summary, category: meta.category, tags: meta.tags,
-        stage: true, stageOf: v.id, stageState: state, notify: v.notify ? undefined : false },
+        stage: true, stageOf: v.id, stageState: state, notify: v.notify ? undefined : false,
+        allowDataImages: Boolean(v.allow_data_images), deferInlineImageCheck: true },
     });
   }
 
@@ -1009,12 +1154,21 @@ export function createStore(db, { localConfig = {} } = {}) {
       if (v.staged) throw new UserError('暂存版本请使用“上线”', 409);
       const r = getReport(v.report_id);
       if (r.current_version_id === v.id) throw new UserError('该版本已是当前版本');
+      // 资格为 0 的存量正文（旧 CLI/历史版本）派生时剥离遗留内联图，保留替代文字与代码；
+      // 资格为 1 的版本按当前策略复核。源版本原文与资格保持不变。
+      const allowDataImages = Boolean(v.allow_data_images);
+      let content = v.content;
+      let strippedImages = 0;
+      if (!allowDataImages) ({ content, stripped: strippedImages } = stripInlineImages(content));
+      checkInlineImages(content, allowDataImages, { status: 409, label: '恢复的版本正文' });
       const nv = insertVersion(r, {
-        content: v.content, label: v.label, docDate: v.doc_date, sourceName: v.source_name, sourceSha: v.source_sha256,
-        redactions: v.redactions, scanSummary: JSON.parse(v.scan_summary || '{}'), note: `恢复自 r${v.seq}`, actor, notify: false,
+        content, label: v.label, docDate: v.doc_date, sourceName: v.source_name, sourceSha: v.source_sha256,
+        redactions: v.redactions, scanSummary: JSON.parse(v.scan_summary || '{}'),
+        note: `恢复自 r${v.seq}${strippedImages ? `，已剥离 ${strippedImages} 处内联图片` : ''}`,
+        actor, notify: false, allowDataImages,
       });
-      audit(actor, 'version.restore', r.slug, `r${v.seq} → r${nv.seq}`);
-      return nv;
+      audit(actor, 'version.restore', r.slug, `r${v.seq} → r${nv.seq}${strippedImages ? `，剥离 ${strippedImages} 处内联图片` : ''}`);
+      return { ...nv, strippedImages };
     });
   }
 
@@ -1066,6 +1220,14 @@ export function createStore(db, { localConfig = {} } = {}) {
     if (!r) throw new UserError('报告不存在', 404);
     if (!['published', 'unpublished'].includes(status)) throw new UserError('无效状态');
     if (!r.current_version_id) throw new UserError('报告没有可发布的版本');
+    // 首次上架或下架后重新上架：当前版本与所有可见历史版本都必须符合当前内联图片限制。
+    if (status === 'published' && r.status !== 'published') {
+      const current = getVersionById(r.current_version_id);
+      if (current?.allow_data_images === 1) {
+        checkInlineImages(current.content, true, { status: 409, label: `当前版本 r${current.seq}` });
+      }
+      assertVisibleHistory(r.id, { status: 409 });
+    }
     const t = now();
     db.run('UPDATE reports SET status = :status, published_at = COALESCE(published_at, :pub), updated_at = :t WHERE id = :id', {
       status, pub: status === 'published' ? t : null, t, id: r.id,
@@ -1105,6 +1267,13 @@ export function createStore(db, { localConfig = {} } = {}) {
     if (!text.trim()) throw new UserError(`${sourceName || '内容'} 为空`);
     if (text.includes('\u0000')) throw new UserError(`${sourceName || '内容'} 不是文本文件`);
     if (mcp !== undefined && origin !== 'mcp') throw new UserError('mcp 元数据仅随 MCP 通道草稿保存');
+    // 内联图片入口隔离：只有后台上传/粘贴（origin=web）可通过校验后携带图片；
+    // 内部 draftFromStaged 拉取既有暂存正文时延后到保存/提交，避免升级前暂存无法修改。
+    const deferInlineCheck = overrides.deferInlineImageCheck === true;
+    const allowInlineImages = origin === 'web';
+    if (!deferInlineCheck) {
+      checkInlineImages(text, allowInlineImages, { label: sourceName || '内容' });
+    }
     let m = extractMeta(text, sourceName || '', { history: historyOptions(null) });
     let target = null;
     if (overrides.target && overrides.target !== 'new') target = getReport(overrides.target);
@@ -1147,6 +1316,10 @@ export function createStore(db, { localConfig = {} } = {}) {
       stage: overrides.stage ? true : undefined,
       stageOf: overrides.stageOf ? Number(overrides.stageOf) : undefined,
       stageState: overrides.stageState || undefined,
+      // 内联图渲染资格：默认禁用；仅后台上传/粘贴经校验后显式授予，派生草稿按源版本继承。
+      allowDataImages: origin === 'web'
+        ? (deferInlineCheck ? overrides.allowDataImages === true : true)
+        : false,
       // MCP 通道草稿：待审查重去重键与待审原因（PR3 的发布工具写入，终态记录于 report_mcp_draft_outcomes）
       mcpClientId: mcp?.clientId ? String(mcp.clientId).slice(0, 256) : undefined,
       mcpSourceSha: mcp ? sha256(text) : undefined,
@@ -1188,9 +1361,12 @@ export function createStore(db, { localConfig = {} } = {}) {
   function updateDraftContent(id, raw, actor) {
     const d = db.get('SELECT * FROM drafts WHERE id = :id', { id });
     if (!d) throw new UserError('待审稿不存在或已处理', 404);
-    if (JSON.parse(d.meta).reportReview) throw new UserError('审议终稿不能直接改写，请从原报告重新提交审议', 409);
+    const savedMeta = JSON.parse(d.meta);
+    if (savedMeta.reportReview) throw new UserError('审议终稿不能直接改写，请从原报告重新提交审议', 409);
     const text = String(raw || '').replace(/\r\n/g, '\n');
     if (!text.trim()) throw new UserError('内容不能为空');
+    // 编辑同样复核草稿资格与当前策略：无资格草稿不能通过编辑保存含图正文。
+    checkInlineImages(text, draftAllowsDataImages(d, savedMeta), { label: d.source_name || '待审稿' });
     db.run('UPDATE drafts SET raw = :raw, updated_at = :t WHERE id = :id', { raw: text, t: now(), id });
     audit(actor, 'draft.edit', d.source_name || id);
   }
@@ -1287,6 +1463,7 @@ export function createStore(db, { localConfig = {} } = {}) {
         if (pending.length) throw new UserError(`还有 ${pending.length} 处须人工确认的敏感信息未处理`, 409);
       }
       const { content, masked } = applyDecisions(row.raw, result.hits, decisions);
+      const inlineCheck = checkInlineImages(content, draftAllowsDataImages(row, savedMeta), { label: '待审稿' });
       const contentSha = sha256(content);
       // 来源键：站内翻译解读使用任务冻结值（权威）；MCP 仅在版本正式生效时从实际正文提取。
       // 暂存版本不写来源键，避免暂存后丢弃占用去重键。
@@ -1347,7 +1524,10 @@ export function createStore(db, { localConfig = {} } = {}) {
         && ['title', 'summary', 'category', 'tags'].some((k) => String(stageMeta[k] ?? '') !== String(report[k] ?? ''));
       let version;
       let unchanged = false;
-      if (current && current.content_sha256 === contentSha && !metaChanged) {
+      const allowDataImages = draftAllowsDataImages(row, savedMeta);
+      // 正文相同但旧版本资格为 0、本次为有资格且含图时不能跳过建版，否则资格无法随内容升级。
+      const allowUpgrade = !!current && !!allowDataImages && current.allow_data_images !== 1 && inlineCheck.hasImages;
+      if (current && current.content_sha256 === contentSha && !metaChanged && !allowUpgrade) {
         unchanged = true;
         version = { id: current.id, seq: current.seq };
         // 正文相同、只更新随暂存版本上线的报告信息：信息有变化时换新随机标识，使基于旧信息的审议与修改稿失效
@@ -1360,11 +1540,12 @@ export function createStore(db, { localConfig = {} } = {}) {
           content, label: meta.label, docDate: meta.docDate, sourceName: row.source_name, sourceSha: meta.sourceSha,
           // 提交时未明确选择则沿用上传时的选择（命令行 --draft --no-notify 记在待审稿元数据中）
           redactions: masked, scanSummary: result.summary, note: input.note, actor, notify: (input.notify ?? savedMeta.notify) !== false,
-          stage, stageMeta,
+          stage, stageMeta, allowDataImages,
         });
       }
       if (!stage && derivedFrom) db.run('UPDATE versions SET staged = 0, staged_meta = NULL, stage_token = NULL WHERE id = :id AND staged = 1', { id: derivedFrom });
       if (input.publish && !stage) {
+        if (report.status !== 'published') assertVisibleHistory(report.id, { excludeVersionId: version?.id, status: 409 });
         db.run("UPDATE reports SET status = 'published', published_at = COALESCE(published_at, :t), updated_at = :t WHERE id = :id", { t, id: report.id });
       }
       if (meta.group) {
@@ -1398,7 +1579,7 @@ export function createStore(db, { localConfig = {} } = {}) {
     const rows = untaggedRows();
     let n = 0;
     for (const r of rows) {
-      const tags = tagSuggestion(r);
+      const tags = tagSuggestion({ ...r, content: untaggedContent(r.id) });
       if (!tags) continue;
       db.run('UPDATE reports SET tags = :tags, updated_at = :t WHERE id = :id', { tags, t: now(), id: r.id });
       audit(actor, 'report.update', r.slug, { fields: ['tags'], tags, reason: 'auto-tag' });
@@ -1409,12 +1590,19 @@ export function createStore(db, { localConfig = {} } = {}) {
 
   // ---------- 全量脱敏复查：用当前规则扫描所有报告的当前版本 ----------
   function rescanAll() {
-    const rows = db.all(`SELECT r.id, r.slug, r.title, r.summary AS abstract, r.tags, r.status, v.content FROM reports r JOIN versions v ON v.id = r.current_version_id ORDER BY r.updated_at DESC`);
-    return rows.map((r) => {
+    const ids = db.all('SELECT id FROM reports WHERE current_version_id IS NOT NULL ORDER BY updated_at DESC, id DESC');
+    const out = [];
+    for (const { id } of ids) {
+      const r = db.get(`SELECT r.id, r.slug, r.title, r.summary AS abstract, r.tags, r.status, v.content
+        FROM reports r JOIN versions v ON v.id = r.current_version_id WHERE r.id = :id`, { id });
+      if (!r) continue;
       const res = scanText(r.content);
       const metaHits = scanText(`${r.title}\n${r.abstract}\n${r.tags}`).hits.filter((h) => h.action !== 'warn');
-      return { id: r.id, slug: r.slug, title: r.title, status: r.status, hits: res.hits, metaHits: metaHits.length, summary: res.summary };
-    }).filter((r) => r.hits.length || r.metaHits);
+      if (res.hits.length || metaHits.length) {
+        out.push({ id: r.id, slug: r.slug, title: r.title, status: r.status, hits: res.hits, metaHits: metaHits.length, summary: res.summary });
+      }
+    }
+    return out;
   }
 
   // 对某报告当前版本按默认处置脱敏，生成新版本
@@ -1424,20 +1612,31 @@ export function createStore(db, { localConfig = {} } = {}) {
       if (!r || !r.current_version_id) throw new UserError('报告不存在', 404);
       const v = getVersionById(r.current_version_id);
       const res = scanText(v.content);
-      const { content, masked } = applyDecisions(v.content, res.hits, {});
+      const allowDataImages = Boolean(v.allow_data_images);
+      const applied = applyDecisions(v.content, res.hits, {});
+      const masked = applied.masked;
       const title = maskText(r.title), summary = maskText(r.summary), tags = normTags(maskText(r.tags));
       const metaChanged = title !== r.title || summary !== r.summary || tags !== r.tags;
       if (metaChanged) {
         db.run('UPDATE reports SET title = :title, summary = :summary, tags = :tags, updated_at = :t WHERE id = :id', { title, summary, tags, t: now(), id: r.id });
         audit(actor, 'report.update', r.slug, { fields: ['title', 'summary', 'tags'], reason: 'rescan' });
       }
+      // 仅在正文确有脱敏替换、需要生成新版本时，才处理旧版本遗留的内联图片；
+      // 只改元数据的复查不得仅因剥图而生成新版本。
       if (!masked) return { masked: 0, metaChanged };
+      let content = applied.content;
+      let strippedImages = 0;
+      if (!allowDataImages) ({ content, stripped: strippedImages } = stripInlineImages(content));
+      // 写入新版本前按当前策略复核最终正文（资格为 0 时已剥离遗留内联图）。
+      checkInlineImages(content, allowDataImages, { status: 409, label: '补充脱敏后的正文' });
       const nv = insertVersion(r, {
         content, label: v.label, docDate: v.doc_date, sourceName: v.source_name, sourceSha: v.source_sha256,
-        redactions: v.redactions + masked, scanSummary: res.summary, note: `按新规则补充脱敏 ${masked} 处`, actor, notify: false,
+        redactions: v.redactions + masked, scanSummary: res.summary,
+        note: `按新规则补充脱敏 ${masked} 处${strippedImages ? `，已剥离 ${strippedImages} 处内联图片` : ''}`,
+        actor, notify: false, allowDataImages,
       });
-      audit(actor, 'version.redact', r.slug, { seq: nv.seq, masked });
-      return { masked, seq: nv.seq, metaChanged };
+      audit(actor, 'version.redact', r.slug, { seq: nv.seq, masked, strippedImages: strippedImages || undefined });
+      return { masked, seq: nv.seq, metaChanged, strippedImages };
     });
   }
 
@@ -1485,21 +1684,29 @@ export function createStore(db, { localConfig = {} } = {}) {
 
   // ---------- 维护 ----------
   function rerenderStale() {
-    const rows = db.all(`SELECT v.id, v.content, r.title, r.history_mode, r.history_hide FROM versions v JOIN reports r ON r.id = v.report_id
-      WHERE v.render_rev < :rev`, { rev: RENDER_REV });
-    for (const row of rows) {
-      const r = renderForReader(row.content, row);
+    // 先取轻量主键列表，再逐条读取正文并立即释放：避免启动/紧急禁图时把多 MiB 正文一次性载入内存。
+    const ids = db.all('SELECT id FROM versions WHERE render_rev < :rev ORDER BY id', { rev: RENDER_REV });
+    let rerendered = 0;
+    for (const { id } of ids) {
+      const row = db.get(`SELECT v.id, v.content, v.render_rev, v.allow_data_images, r.title, r.history_mode, r.history_hide
+        FROM versions v JOIN reports r ON r.id = v.report_id WHERE v.id = :id`, { id });
+      if (!row || row.render_rev >= RENDER_REV) continue;
+      const r = renderForReader(row.content, row, { allowDataImages: !!row.allow_data_images });
       db.run('UPDATE versions SET html = :html, toc = :toc, words = :words, hidden_sections = :hidden, render_rev = :rev WHERE id = :id', {
         html: r.html, toc: JSON.stringify(r.toc), words: r.words, hidden: JSON.stringify(r.hiddenSections), rev: RENDER_REV, id: row.id,
       });
+      rerendered++;
     }
-    return rows.length;
+    return rerendered;
   }
 
   // 只补空的文档日期：日期解析规则放宽后（如带空格的中文日期），已存版本按原文重新识别一次；已有日期与正文不变
   function fillMissingDocDates() {
     let filled = 0;
-    for (const row of db.all('SELECT id, content FROM versions WHERE doc_date IS NULL')) {
+    const ids = db.all('SELECT id FROM versions WHERE doc_date IS NULL ORDER BY id');
+    for (const { id } of ids) {
+      const row = db.get('SELECT id, content FROM versions WHERE id = :id AND doc_date IS NULL', { id });
+      if (!row) continue;
       const date = extractMeta(row.content).docDate;
       if (date) filled += Number(db.run('UPDATE versions SET doc_date = :date WHERE id = :id AND doc_date IS NULL', { date, id: row.id }).changes);
     }
@@ -1540,6 +1747,7 @@ export function createStore(db, { localConfig = {} } = {}) {
 
   return {
     db, audit, listAudit, purgeAudit,
+    inlineImagePolicy, inlineImageLimits, saveInlineImagePolicy, disableInlineImages, draftAllowsDataImages,
     createSession, getSession, deleteSession, deleteAllSessions, listSessions, purgeSessions,
     listRules, saveRule, deleteRule, listWhitelist, addWhitelist, removeWhitelist, scanText,
     getReport, getReportBySlug, getReportByShortCode, assignShortCodes, listReports, listFolded, snippet, publicTags, publicCounts, sitemapEntries, stats,

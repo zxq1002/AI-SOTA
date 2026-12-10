@@ -9,6 +9,7 @@ import { readVersionState, headOf, reviewInputValid } from '../lib/version-state
 import { computeConfigDigest, RUNNER_TYPES } from './discussion-models.js';
 import { readDiscussionMaintenanceGate } from '../lib/discussion-maintenance.js';
 import { countReportBodyWords, validReportBodyMaxWords, REPORT_BODY_DEFAULT, REPORT_BODY_USER_MAX, REPORT_BODY_ADMIN_MAX } from '../lib/report-length.js';
+import { inspectMarkdownInlineImages } from '../lib/inline-images.js';
 
 function reportBodyLimit(value, max = REPORT_BODY_ADMIN_MAX) {
   if (!validReportBodyMaxWords(value, max)) throw new UserError(`报告正文上限须为 1000～${max} 字的整数（附录不计）`);
@@ -1193,6 +1194,12 @@ export function createTopicStore(db, { audit, discussionModels }) {
     const md = String(markdown || '');
     if (!md.trim()) throw new UserError('缺少讨论终稿');
     if (md.length > 2 * 1024 * 1024) throw new UserError('讨论终稿过大');
+    // 执行器回传入口一律不接受内联 data 图片（后台人工审核载入亦然）。
+    if (inspectMarkdownInlineImages(md, { firstOnly: true }).hasImages) {
+      const error = new UserError('讨论终稿包含内联 data 图片，当前入口不支持；请移除图片后重新提交', 400);
+      error.code = 'INLINE_IMAGE_NOT_ALLOWED';
+      throw error;
+    }
     if (t.report_body_max_words !== null) {
       const words = countReportBodyWords(md);
       if (words > t.report_body_max_words) throw new UserError(`报告正文 ${words} 字，超过上限 ${t.report_body_max_words} 字（附录不计），请压缩正文后重新定稿并终审`);

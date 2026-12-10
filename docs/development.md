@@ -1,6 +1,6 @@
 # 本地开发
 
-> 版本 v1.45.1 · 更新日期 2026-11-29 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.60.0 · 更新日期 2026-12-09 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本地运行、测试与代码结构。提交前的敏感信息检查见[安全与敏感信息 §3](security.md#3-代码仓库与敏感信息)。
 
@@ -20,6 +20,8 @@ DISCUSSION_GROUP_DIR=../AI-Discussion-Group npm test   # 另对讨论组真实�
 # docker run --rm --privileged --cgroupns=private -v "$PWD:/repo:ro" ubuntu:24.04 bash -c \
 #   'apt-get update -qq && apt-get install -y -qq python3 sudo git curl jq util-linux && bash /repo/test/discuss-isolation.sh'
 ```
+
+内联图片相关回归集中在 `test/inline-images.test.js`，并由 `test/markdown.test.js`、`test/app.test.js`、`test/scanner.test.js` 与 `test/meta.test.js` 覆盖渲染预算、上传/上架、脱敏保护区与字数统计。数据库迁移 v29 新增 `versions.allow_data_images`，升级前请按[部署与运维](deployment.md#跨数据库迁移版本回滚与备份恢复)留存 v28 快照。
 
 ## 2. 目录结构
 

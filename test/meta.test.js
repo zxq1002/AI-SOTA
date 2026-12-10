@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { extractMeta, sourceKeyFromName, versionFromName, slugify, countWords, suggestTags } from '../src/lib/meta.js';
+import { extractMeta, sourceKeyFromName, versionFromName, slugify, countWords, plainText, suggestTags } from '../src/lib/meta.js';
 
 test('归并键去掉文件名末尾的版本号', () => {
   const cases = {
@@ -91,4 +91,23 @@ test('中文日期带空格时也能识别文档日期', () => {
   assert.equal(m.label, 'v1.9');
   assert.equal(m.docDate, '2026-10-29');
   assert.equal(extractMeta('# 报告\n\n| 更新日期 | 2026 年 1 月 5 日 |\n|---|---|\n\n正文。').docDate, '2026-01-05');
+});
+
+test('内联图片 base64 不触发标签建议', () => {
+  const png = 'data:image/png;base64,' + Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(600, 0x41),
+  ]).toString('base64');
+  const extra = [{ tag: '载荷噪声', pattern: 'QUFB' }];
+  assert.deepEqual(suggestTags('普通报告', `正文\n\n![图](${png})`, { extra }), []);
+  assert.deepEqual(suggestTags('普通报告', 'QUFB '.repeat(12), { extra }), ['载荷噪声']);
+  assert.deepEqual(suggestTags('AI 平台', '正文'), ['人工智能']);
+});
+
+test('内联图片 base64 不污染字数与纯文本摘要', () => {
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  const md = `# 报告\n\n这是正文。\n\n![图](${png})\n`;
+  assert.ok(!plainText(md).includes('base64'));
+  assert.ok(!plainText(md).includes('iVBOR'));
+  assert.equal(countWords(md), countWords('# 报告\n\n这是正文。\n\n![图]()\n'));
 });

@@ -227,7 +227,7 @@ export function createTopicRoutes(d) {
       // 前台与报告页一致，不展示版本与更新历史；后台议题页显示全文。
       // 翻译解读原始成稿属于未脱敏后台材料，前台始终置空，只保留后台审核页。
       const resultHtml = t.kind === 'interpretation' ? ''
-        : t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title, hideHistory: true, history: store.historyOptions(null) }).html : '';
+        : t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title, hideHistory: true, history: store.historyOptions(null), allowDataImages: false }).html : '';
       const owner = hasGrant(req, t);
       return sendHtml(reply, tv.topicDetailPage({
         topic: t, events: topics.events(t.id), position: topics.queuePosition(t), resultHtml,
@@ -670,7 +670,7 @@ export function createTopicRoutes(d) {
       const t = withReport(topics.get(req.params.id));
       if (!t) return notFound(reply, req);
       const draft = store.listDrafts().find((x) => Number(x.meta.topicId) === t.id && x.meta.topicPublicId === t.public_id) || null;
-      const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title }).html : '';
+      const resultHtml = t.result_md ? renderMarkdown(t.result_md, { title: t.result_title || t.title, allowDataImages: false }).html : '';
       return sendHtml(reply, atv.topicAdminPage({
         topic: t, events: topics.events(t.id, { includeInternal: true }), revisions: topics.revisions(t.id), deadline: rejectDeadline(t), position: topics.queuePosition(t), draft, resultHtml,
         worker: workerStatus(), runnerOptions: t.kind === 'interpretation' ? runnerOptions() : null,

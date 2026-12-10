@@ -334,7 +334,7 @@ render_caddyfile() {
     printf '\t}\n}\n\n'
     echo "$SITE_ADDRESS {"
     printf '\tencode zstd gzip\n'
-    printf '\trequest_body {\n\t\tmax_size 25MB\n\t}\n'
+    printf '\trequest_body {\n\t\tmax_size 35MB\n\t}\n'
     printf '\theader {\n'
     $HTTPS && printf '\t\tStrict-Transport-Security "max-age=31536000"\n'
     printf '\t\t-Server\n\t\tX-Content-Type-Options nosniff\n\t}\n'

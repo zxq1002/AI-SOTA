@@ -6,6 +6,7 @@ import { slugify } from '../lib/meta.js';
 import { analyzeFencePairs } from '../lib/report-format-check.js';
 import { UserError } from './store.js';
 import { extractReportSourceUrl } from '../lib/source-url.js';
+import { inspectMarkdownInlineImages } from '../lib/inline-images.js';
 import {
   REPORT_FORMAT_SPEC_DIGEST, REPORT_FORMAT_SPEC_MARKDOWN, REPORT_FORMAT_MACHINE_RULES,
 } from '../content/report-format-spec.js';
@@ -112,6 +113,10 @@ export function publishInterpretationReport(deps, input = {}) {
   if (!content.trim()) fail(400, 'invalid_arguments', 'content is required');
   if (Buffer.byteLength(content, 'utf8') > MAX_CONTENT_BYTES) fail(413, 'payload_too_large', 'content exceeds 1 MiB of UTF-8');
   if (content.includes('\u0000')) fail(400, 'invalid_arguments', 'content is not text');
+  // MCP 与执行器回传入口不接受内联 data 图片：只允许后台上传/粘贴链路。
+  if (inspectMarkdownInlineImages(content, { firstOnly: true }).hasImages) {
+    fail(400, 'inline_image_not_allowed', 'Inline data images are not accepted on this channel; upload the report through the admin console instead');
+  }
   const filename = optionalString(input.filename, 'filename', 200, fail);
   const slug = optionalString(input.slug, 'slug', 200, fail);
   const title = optionalString(input.title, 'title', 200, fail);

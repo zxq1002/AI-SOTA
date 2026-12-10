@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.59.1 · 更新日期 2026-12-09 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.60.0 · 更新日期 2026-12-09 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-09；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
@@ -66,6 +66,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 | `docker compose run --rm --no-deps app node src/tasks.js briefings-recover` | 停止应用、恢复备份并切换镜像标签到旧版本后执行：停用所有简报固定凭据与 OAuth 授权、撤销后台会话并暂停自动上架；保留客户端 ID。重新签发／授权后再启动应用，见[简报恢复步骤](tech-briefings.md#5-待审历史与恢复) |
 | `docker compose exec app node src/tasks.js history-check` | 在服务器部署目录执行（只读）：按后台词表与单篇设置，列出每篇报告当前版本在前台隐藏的版本与更新历史章节（位置、行号、内容预览），以及标题或文首短行含相关词但未隐藏的待复核项；覆盖私密与未上架报告。部署前可在本地仓库执行 `node scripts/check-history.mjs https://站点地址` 核对全部公开报告（只用内置规则）；后台“报告 → 更新历史识别”页可直接查看各报告结果 |
 | `docker compose exec app node src/tasks.js revoke-sessions` / `rerender` | 在服务器部署目录执行：让所有后台会话失效；按当前渲染规则重渲染全部版本 |
+| `docker compose run --rm --no-deps app node src/tasks.js rerender --disable-inline-images` | 维护窗口内停服执行：持久停用报告内联图片、剥离所有渲染缓存中的图片并续跑重渲染；重复执行跳过已完成的版本。停用期间含图原文下载与内容协商返回 503，设置页无法重新启用；恢复开放需维护者在后续窗口中明确重新启用 |
 
 ### 报告订阅上线验收
 
@@ -100,7 +101,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 
 ### 跨数据库迁移版本回滚与备份恢复
 
-当新版本包含数据库迁移（例如 v1.19.0 的 v11/v12 迁移）时，新代码启动后数据库 `schema_version` 已被推进。此时若直接将镜像回滚至旧版本，旧代码将直接运行在新 schema 上（v1.18.x 不感知新表列与 scope，缩小范围的令牌会恢复原授权的全部权限，且后台报渠道无效；v1.19+ 的 `openDb` 也会主动拒绝启动）。`deploy.sh rollback` 会自动检测目标版本支持的迁移版本与当前数据库版本，跨迁移回滚或版本未确认时主动拦截。
+当新版本包含数据库迁移（例如 v1.19.0 的 v11/v12 迁移，或 v1.60.0 的 v29 `versions.allow_data_images`）时，新代码启动后数据库 `schema_version` 已被推进。此时若直接将镜像回滚至旧版本，旧代码将直接运行在新 schema 上（v1.18.x 不感知新表列与 scope，缩小范围的令牌会恢复原授权的全部权限，且后台报渠道无效；v1.19+ 的 `openDb` 也会主动拒绝启动）。`deploy.sh rollback` 会自动检测目标版本支持的迁移版本与当前数据库版本，跨迁移回滚或版本未确认时主动拦截。v29 只追加单列且不改写存量行，但仍须使用升级前由 v28 容器生成的快照；严禁用 v29 代码或镜像先迁移再备份。
 
 > [!NOTE]
 > 部署升级前请确保应用服务处于运行状态（脚本依赖正在运行的应用容器执行 `compose exec app node src/tasks.js backup` 生成升级前备份）。若应用已被手动停止，部署脚本将跳过升级前自动备份；此时若新版本启动触发了数据库迁移而健康检查失败，为避免旧版本直接运行在升级后的数据库上，自动回滚将被拦截，须人工排查并手动恢复备份。若需停机维护后再部署，建议在停机前先执行 `./deploy/deploy.sh backup` 手动备份。
@@ -273,7 +274,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `SESSION_SECRET` | 启动时随机 | 会话签名密钥；未设置则重启后需重新登录 |
 | `PUBLISH_TOKEN` | 空 | 引导发布令牌；后台“设置 → 发布令牌”页可另建、吊销 |
 | `SECURE_COOKIES` | 生产环境为 true | HTTPS 部署时 Cookie 带 Secure 标记 |
-| `MAX_UPLOAD_MB` | 15 | 单文件上传上限 |
+| `MAX_UPLOAD_MB` | 15 | 单文件上传上限；同时也是内联图片文档总上限的封顶值。调高到 15 MB 以上时须同步调大反向代理的 `request_body.max_size`（`deploy.sh` 默认 35 MB，按 2 倍最坏 CRLF 传输与表单封装预留） |
 | `DRAFT_TTL_DAYS` | 14 | 待审稿自动清理期限 |
 | `ADMIN_ALLOWED_IPS` | 空（不限制） | 后台与发布接口的来源白名单，IP 或网段，逗号分隔；也可在 `deploy/deploy.env` 中设置，部署时同步 |
 | `SESSION_IDLE_HOURS` / `SESSION_MAX_DAYS` | 12 / 7 | 后台会话空闲超时与最长有效期 |

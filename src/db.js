@@ -471,6 +471,13 @@ export const MIGRATIONS = [
   CREATE INDEX idx_reports_source_url_norm ON reports(source_url_norm)
     WHERE source_url_norm IS NOT NULL;
   `,
+  // v29：报告内联 data 图片的版本渲染资格。默认 0（Fail-Closed）：仅升级后经后台上传
+  // 校验的新版本显式置 1；存量历史版本、CLI/MCP/Worker 等来源保持 0，重渲染不会放行旧图片。
+  // 回滚 = ALTER TABLE versions DROP COLUMN allow_data_images（SQLite ≥3.35），须连同迁移前备份回退。
+  `
+  ALTER TABLE versions ADD COLUMN allow_data_images INTEGER NOT NULL DEFAULT 0
+    CHECK(allow_data_images IN (0, 1));
+  `,
 ];
 
 const SOURCE_BACKFILL_META = 'interpretation_source_backfill';
