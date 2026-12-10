@@ -2346,29 +2346,58 @@ PREFLIGHT_TRANSIENT_MARKERS = (
     "已中断", "过载", "繁忙", "timeout", "temporarily", "unavailable", "try again later",
 )
 PREFLIGHT_QUOTA_MARKERS = ("⛔", "耗尽", "限流", "余额不足", "额度不足", "配额", "限额", "已欠费")
+PREFLIGHT_FAILURE_HINTS = ("探测执行失败", "探测返回错误", "不可用", "❌", "失败")
 
 
-def preflight_failure_category(name, lines):
-    """把预检失败明细归为 env（环境维护）、quota（额度等待）或 transient（稍后复查）。
-    明确业务错误码优先于文案；永久性错误优先于额度与暂态。"""
-    if name not in QUOTA_ITEMS:
-        return "env"  # 席位配置、插件配置等环境检查
-    text = "\n".join(str(line) for line in (lines or []))
-    codes = {int(code) for code in PREFLIGHT_CODE_RE.findall(text)}
+def preflight_line_codes(line):
+    """只从 GLM 业务错误诊断（方括号/JSON 错误码或 zhipu/glm 机型行）提取业务码，避免任意数字被误判。"""
+    text = str(line)
+    lowered = text.lower()
+    if not (re.search(r"\[\s*\d{4}\s*\]", text) or '"code"' in lowered
+            or "zhipu" in lowered or "glm" in lowered or "智谱" in text):
+        return set()
+    return {int(code) for code in PREFLIGHT_CODE_RE.findall(text)}
+
+
+def preflight_line_category(line, allow_codes=True):
+    """单条明细内先看明确业务码，再按 env > quota > transient 文案；信息行返回 None。"""
+    text = str(line)
+    lowered = text.lower()
+    codes = preflight_line_codes(text) if allow_codes else set()
     if codes & PREFLIGHT_ENV_CODES:
         return "env"
     if codes & PREFLIGHT_TRANSIENT_CODES:
         return "transient"
     if codes & PREFLIGHT_QUOTA_CODES:
         return "quota"
-    lowered = text.lower()
     if any(marker in lowered for marker in PREFLIGHT_ENVIRONMENT_MARKERS):
         return "env"
-    if any(marker in lowered for marker in PREFLIGHT_TRANSIENT_MARKERS):
-        return "transient"
     if looks_like_quota_error(text) or any(marker in text for marker in PREFLIGHT_QUOTA_MARKERS):
         return "quota"
-    # 未匹配到明确码或文案：不谎报额度耗尽，交给有界复查。
+    if any(marker in lowered for marker in PREFLIGHT_TRANSIENT_MARKERS):
+        return "transient"
+    if any(hint in text for hint in PREFLIGHT_FAILURE_HINTS):
+        return "transient"
+    return None
+
+
+def preflight_failure_category(name, lines):
+    """把预检失败明细归为 env（环境维护）、quota（额度等待）或 transient（稍后复查）。
+    逐条分类后按 env > quota > transient 汇总，避免多席位时额度错误码掩盖认证失败等永久问题。
+    GLM 业务码只在 OpenCode 诊断中生效。"""
+    if name not in QUOTA_ITEMS:
+        return "env"  # 席位配置、插件配置等环境检查
+    allow_codes = name == "OpenCode"
+    categories = []
+    for line in lines or []:
+        category = preflight_line_category(line, allow_codes=allow_codes)
+        if category:
+            categories.append(category)
+    if "env" in categories:
+        return "env"
+    if "quota" in categories:
+        return "quota"
+    # 未匹配到明确码或文案（含仅有失败提示的行）：不谎报额度耗尽，交给有界复查。
     return "transient"
 
 
@@ -9062,6 +9091,7 @@ class Worker:
 
             try:
                 safe_unlink(wd, "sota", "preflight.json")
+                safe_unlink(wd, "sota", "preflight-merged.json")
             except OSError:
                 pass
 

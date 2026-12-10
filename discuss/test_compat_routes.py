@@ -1518,13 +1518,18 @@ class DeepSeekBalanceTests(unittest.TestCase):
             "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1305] 该模型当前访问量过大，请您稍后再试"]}}}}
         expired_main = {"level": 2, "lines": ["机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1309] 您的 GLM Coding Plan 套餐已到期"]}
         auth_main = {"level": 2, "lines": ["机型 zhipuai-coding-plan/glm-5.4：上游认证失败或未登录：invalid api key"]}
+        mixed_auth = "机型 zhipuai-coding-plan/glm-5.4：上游认证失败或未登录：invalid api key"
+        mixed_quota = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
+            mixed_auth, "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]}}}}
+        mixed_overload = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
+            mixed_auth, "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1305] 该模型当前访问量过大，请您稍后再试"]}}}}
         balance = {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "20.00"}]}
         fake_script = self.state_dir / "scripts" / "quota-preflight.sh"
         fake_script.parent.mkdir(parents=True, exist_ok=True)
         fake_script.write_text("#!/bin/bash\nexit 0\n")
 
         def run(seat, routes, host_binding, shots, stage="r1", scoped=True, providers=("claude", "opencode"),
-                main_code=0, main_levels=None, main_details=None, stop_on_wait=False):
+                main_code=0, main_levels=None, main_details=None, stop_on_wait=False, seed_merged=False):
             details = main_details or {"Claude": claude_ok, **({"OpenCode": go_balance} if "opencode" in providers else {})}
             verdict_levels = main_levels or levels
             conclusion = "可以开始" if main_code == 0 else "有风险，建议确认后再开始"
@@ -1532,6 +1537,8 @@ class DeepSeekBalanceTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(dir=self.state_dir) as tmp:
                 wd = Path(tmp)
                 (wd / "sota").mkdir()
+                if seed_merged:
+                    (wd / "sota" / "preflight-merged.json").write_text('{"stage":"stale"}', encoding="utf-8")
                 w = worker.Worker()
                 w.model_config = {
                     "protocol": 2, "configId": "mixed", "routes": routes,
@@ -1598,7 +1605,9 @@ class DeepSeekBalanceTests(unittest.TestCase):
         # 2b. 认证失效、套餐到期、1311 套餐不含该模型与结构性错误属于环境维护，不能伪装成额度等待
         for name, first, expected in (("auth", RuntimeError("OpenCode 定向预检失败：上游认证失败或未登录：invalid api key"), "上游认证失败"),
                                       ("expired", expired, "套餐已到期"),
-                                      ("unsupported", unsupported, "不支持该模型")):
+                                      ("unsupported", unsupported, "不支持该模型"),
+                                      ("mixed-quota", mixed_quota, "上游认证失败"),
+                                      ("mixed-overload", mixed_overload, "上游认证失败")):
             with self.subTest(name=name):
                 r = run(glm, [route], compat, [first, passed])
                 self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
@@ -1627,7 +1636,11 @@ class DeepSeekBalanceTests(unittest.TestCase):
                        "routeId": "native", "routeRevision": "1", "originVendor": "anthropic", "modelFamily": "claude"}
         blocked_levels = {"quota_level": 2, "config_level": 0, "seat_level": 0, "overall": 2}
         for name, detail, expected in (("expired-main", expired_main, "套餐已到期"),
-                                       ("auth-main", auth_main, "上游认证失败")):
+                                       ("auth-main", auth_main, "上游认证失败"),
+                                       ("mixed-main", {"level": 2, "lines": [
+                                           mixed_auth,
+                                           "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]},
+                                        "上游认证失败")):
             with self.subTest(name=name):
                 r = run(glm, [], native_host, [passed], main_code=2, main_levels=blocked_levels,
                         main_details={"Claude": claude_ok, "OpenCode": detail}, stop_on_wait=True)
@@ -1652,6 +1665,11 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertEqual((merged["original_code"], merged["final_code"], merged["final_conclusion"]),
                          (0, 1, "有风险，建议确认后再开始"))
         self.assertIn("最终判定：code=1", r.files["preflight.txt"])
+
+        # 2j. 新阶段没有补测时清理旧合并审计，避免与新的原始判定并存
+        r = run(glm, [], native_host, [passed], scoped=False, seed_merged=True)
+        self.assertIsNone(r.files["preflight-merged.json"])
+        self.assertIsNotNone(r.files["preflight.txt"])
 
         # 2c. 补测为有风险时总体等级与结论同步降级，走风险提示而非静默放行
         r = run(glm, [route], compat, [risky])
