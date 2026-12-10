@@ -439,6 +439,16 @@ test('strip：大量转义方括号且无 data 引用时不触发二次方扫描
   assert.equal(content, doc);
 });
 
+test('strip：图片替代文字中大量短代码段不重复扫描长正文', { timeout: 15000 }, () => {
+  const png = dataUri('image/png');
+  const codeSpans = '`x`'.repeat(3000);
+  const body = 'y'.repeat(500_000);
+  const doc = `![${codeSpans}${body}](${png})`;
+  const { content, stripped } = stripInlineImages(doc);
+  assert.equal(stripped, 1);
+  assert.equal(content, `${codeSpans}${body}`);
+});
+
 test('inspect / strip：未配对的反引号段不吞掉图片标签与后续代码', () => {
   const png = dataUri('image/png');
   for (const doc of [

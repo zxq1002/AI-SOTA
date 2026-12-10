@@ -398,7 +398,8 @@ function parseMarkdownImageAt(text, pos) {
   for (; i < text.length; i++) {
     const c = text[i];
     if (c === '`') {
-      const end = codeSpanEndAt(text, i, text.length - i);
+      // inline token 已按段落切分，这里无需再为每个代码段搜索空行。
+      const end = codeSpanEndAt(text, i, text.length - i, { checkBlank: false });
       if (end > 0) { i = end - 1; continue; }
       i += backtickRun(text, i) - 1;
       continue;
@@ -459,13 +460,16 @@ function backtickRun(text, start, max = text.length) {
   return run;
 }
 
-function codeSpanEndAt(text, start, limit = Infinity) {
+function codeSpanEndAt(text, start, limit = Infinity, { checkBlank = true } = {}) {
   const hardMax = Math.min(text.length, start + limit);
   const run = backtickRun(text, start, hardMax);
   if (!run) return -1;
-  const window = text.slice(start + run, hardMax);
-  const blank = window.indexOf('\n\n');
-  const max = blank >= 0 ? start + run + blank : hardMax;
+  let max = hardMax;
+  if (checkBlank) {
+    const window = text.slice(start + run, hardMax);
+    const blank = window.indexOf('\n\n');
+    if (blank >= 0) max = start + run + blank;
+  }
   let i = start + run;
   while (i < max) {
     // 只在当前窗口内查找，避免无闭合反引号时 indexOf 扫过窗口外的正文。
@@ -488,7 +492,7 @@ function findClosingBracket(text, open, limit = 2000) {
   const max = blank >= 0 ? open + 1 + blank : hardMax;
   for (let i = open + 1; i < max; i++) {
     if (text[i] === '`') {
-      const end = codeSpanEndAt(text, i, max - i);
+      const end = codeSpanEndAt(text, i, max - i, { checkBlank: false });
       if (end > 0) { i = end - 1; continue; }
       i += backtickRun(text, i, max) - 1;
       continue;
