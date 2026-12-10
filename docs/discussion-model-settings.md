@@ -1,6 +1,6 @@
 # 讨论组模型设置
 
-> 版本 v1.60.0 · 更新日期 2026-12-10 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.61.0 · 更新日期 2026-12-10 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 本功能按模型配置方案 v1.2 及七角色解耦方案（Protocol v2）实施。入口：后台「设置 → 讨论组模型」。支持阶段宿主（`host`）、五个 Council 席位（主主持、质疑、顾问、核验、第二主持）与独立 Codex 终审（`final-review`）独立配置执行器（`claude`、`codex`、`agy`、`opencode`）、模型 ID 与思考强度，并支持已登记的 Claude 兼容路由（默认路由定义见 `discuss/claude-routes.default.json`，服务器权威路由表 `/etc/ai-sota-routes.json` 权限 `0644`、长期密钥 `/etc/ai-sota-routes.secrets.json` 权限 `0600`）。persona、职责和通过门槛固定。
 
@@ -74,7 +74,7 @@ GCP 赠金仅提供 [结算控制台入口](https://console.cloud.google.com/bil
 
 ## 更新历史
 
-- 2026-12-10（v1.60.0）：GLM Coding Plan 经 OpenCode 内置提供方 `zhipuai-coding-plan` 接入，席位绑定由后台维护；分栏填写保存为完整模型 ID，来源记为 `zhipu:glm`。Claude 官方直连与 Codex 执行器只认自家机型前缀，经 CLI 配置换成其他厂商端点的模型判为未知来源。账号面板显示 GLM Coding Plan 订阅，OpenCode Go 与 GLM Coding Plan 同时登录时两个订阅都显示；补充多提供方并存与 Claude 兼容路由不受影响的说明。
+- 2026-12-10（v1.61.0）：GLM Coding Plan 经 OpenCode 内置提供方 `zhipuai-coding-plan` 接入，席位绑定由后台维护；分栏填写保存为完整模型 ID，来源记为 `zhipu:glm`。Claude 官方直连与 Codex 执行器只认自家机型前缀，经 CLI 配置换成其他厂商端点的模型判为未知来源。账号面板显示 GLM Coding Plan 订阅，OpenCode Go 与 GLM Coding Plan 同时登录时两个订阅都显示；补充多提供方并存与 Claude 兼容路由不受影响的说明。
 - 2026-11-15：补充票源证据与执行器差异：Claude 兼容路由与 codex/agy/opencode 席位的运行时证据链、`seat_origin_proofs` 覆盖范围及切换影响。
 
 - 2026-10-30（v1.33.1）：按钮并入同一行，去掉“更新显示”改为排队提示与重新载入链接；未采集时不逐家显示“未获取”；Antigravity 账号与套餐标为“CLI 不提供”。

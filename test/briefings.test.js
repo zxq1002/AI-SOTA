@@ -58,6 +58,16 @@ test('二次属性白名单保留脚注、代码高亮与表格对齐，剥离�
   assert.doesNotMatch(html,/onclick|position:fixed|data-secret/);assert.match(html,/nofollow ugc/);
 });
 
+test('简报正文继续完整剥离内联 data 图片',t=>{
+  const {input,submit,briefings}=fixture(t);
+  const png='data:image/png;base64,'+Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]).toString('base64');
+  const {briefing_id:id}=submit(input({markdown:`## 今日科技\n\n正文内容。\n\n![图](${png})\n`}));
+  const html=briefings.get(id).current_version.html;
+  assert.ok(!html.includes('data:image'));
+  assert.ok(!html.includes('<img'));
+  assert.match(html,/正文内容/);
+});
+
 test('同归属日按实际生成时间排序，正确处理不同的时区偏移',t=>{
   const {briefings,feed,input,submit}=fixture(t);
   const earlier=submit(input({generated_at:'2026-10-13T12:00:00+08:00'}));
@@ -70,7 +80,7 @@ test('同归属日按实际生成时间排序，正确处理不同的时区偏�
 
 test('独立迁移与合格机器首稿自动采用，不持久化原稿；重复仅返回原处置',t=>{
   const {db,briefings,input,submit,cas}=fixture(t);
-  assert.equal(db.getMeta('schema_version'), '28');
+  assert.equal(db.getMeta('schema_version'), '29');
   const result=submit(input({run_id:'first-run'}));assert.equal(result.submission_status,'adopted');assert.equal(result.briefing_status,'published');assert.equal(result.pending_revision,null);assert.equal(result.version_seq,1);
   const row=db.get('SELECT * FROM briefings WHERE id=:id',{id:result.briefing_id});assert.equal(row.pending_raw,null);assert.equal(row.pending_meta,null);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM reports').n,0);assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n,0);

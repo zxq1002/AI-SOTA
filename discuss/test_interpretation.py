@@ -634,6 +634,79 @@ class DirectFetchWatchdogTest(unittest.TestCase):
         exa.assert_not_called()
 
 
+class InterpretationCompletionErrorTest(unittest.TestCase):
+    """站点 /complete 的 400 禁图应直接失败，422 格式错误才允许返工。"""
+
+    def _run(self, statuses):
+        w = worker.Worker()
+        w.proxy = mock.Mock()
+        w.report = mock.Mock()
+        w.progress = mock.Mock(return_value={})
+        w.interpretation_runner = mock.Mock(return_value={"runnerType": "claude", "modelId": "model"})
+        w.run_interpretation_preflight = mock.Mock()
+        w.build_interpretation_prompt = mock.Mock(return_value="prompt")
+        w.build_interpretation_short_prompt = mock.Mock(return_value="short")
+        w.run_single_runner = mock.Mock(return_value="# 解读\n\n正文")
+        completes = []
+        fail_calls = []
+        state = {"i": 0}
+
+        def fake_api(method, path, payload=None):
+            if path.endswith("/complete"):
+                completes.append(path)
+                code = statuses[min(state["i"], len(statuses) - 1)]
+                state["i"] += 1
+                if code:
+                    raise worker.ApiError("站点拒绝", code)
+                return {}
+            return {}
+
+        def fake_retry(method, path, payload=None):
+            if path.endswith("/fail"):
+                fail_calls.append(payload)
+            return {}
+
+        topic = {
+            "id": 1, "publicId": "interp", "title": "解读", "kind": "interpretation",
+            "interpretation": {"sourceUrl": "https://example.com/a", "runner": {"runnerType": "claude", "modelId": "model"}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            wd = home / "work"
+            wd.mkdir()
+            with mock.patch.object(worker, "HOME", home), \
+                 mock.patch.object(worker, "ensure_workdir", return_value=wd), \
+                 mock.patch.object(worker, "fetch_interpretation_source",
+                                   return_value={"ok": True, "body": "body", "method": "direct"}), \
+                 mock.patch.object(worker, "safe_mkdirs"), mock.patch.object(worker, "safe_write"), \
+                 mock.patch.object(worker, "detect_source_language", return_value="en"), \
+                 mock.patch.object(worker, "check_interpretation_fences", return_value=(True, "", {}, "clean")), \
+                 mock.patch.object(worker, "assert_contained"), \
+                 mock.patch.object(worker, "api", side_effect=fake_api), \
+                 mock.patch.object(worker, "api_retry", side_effect=fake_retry):
+                w.run_topic(topic, generation=1, lease_token="lease")
+        return w, completes, fail_calls
+
+    def test_400_inline_image_stops_without_retry(self):
+        w, completes, fail_calls = self._run([400])
+        self.assertEqual(len(completes), 1)
+        self.assertEqual(w.run_single_runner.call_count, 1)
+        self.assertEqual(len(fail_calls), 1)
+        self.assertIn("站点拒绝", str(fail_calls[0].get("message", "")))
+
+    def test_422_format_error_retries_then_succeeds(self):
+        w, completes, fail_calls = self._run([422, None])
+        self.assertEqual(len(completes), 2)
+        self.assertEqual(w.run_single_runner.call_count, 2)
+        self.assertEqual(fail_calls, [])
+
+    def test_422_exhausted_reports_failure(self):
+        w, completes, fail_calls = self._run([422, 422])
+        self.assertEqual(len(completes), worker.INTERP_MAX_ATTEMPTS)
+        self.assertEqual(w.run_single_runner.call_count, worker.INTERP_MAX_ATTEMPTS)
+        self.assertEqual(len(fail_calls), 1)
+
+
 class FenceTest(unittest.TestCase):
     def test_english_requires_strict_pairs(self):
         ok, reason, info, clean = worker.check_interpretation_fences("```en\nx\n```\n\n```zh\n中\n```\n", "en")

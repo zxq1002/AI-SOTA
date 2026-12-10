@@ -115,6 +115,19 @@ test('发布：干净内容直发并触发订阅通知与 format_check；只读�
   assert.match(String(denied.headers['www-authenticate']), /scope="reports:publish"/);
 });
 
+test('发布：内联 data 图片被拒绝，返回 inline_image_not_allowed 且零草稿零通知', async (t) => {
+  const f = await fixture(t);
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  const before = f.db.get('SELECT COUNT(*) AS n FROM drafts').n;
+  const r = await f.call('publish_interpretation_report', { content: `${f.content('含图稿')}\n\n![图](${png})` });
+  assert.equal(r.isError, true);
+  assert.equal(r.value.ok, false);
+  assert.equal(r.value.error.code, 'inline_image_not_allowed');
+  assert.equal(f.db.get('SELECT COUNT(*) AS n FROM drafts').n, before);
+  assert.equal(f.pending.length, 0);
+  assert.equal(f.published.length, 0);
+});
+
 test('发布四分支：关自动上架→manual-only、显式 draft→manual-only、命中阻断→needs-review；待审通知不含正文', async (t) => {
   const f = await fixture(t);
   // 关闭自动上架 → 全部待审

@@ -1,6 +1,6 @@
 # 安全与敏感信息
 
-> 版本 v1.58.0 · 更新日期 2026-12-07 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.60.0 · 更新日期 2026-12-09 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 面向互联网的安全设计、报告内容的敏感信息检测与脱敏，以及代码仓库的去敏约束。讨论执行器的隔离与边界见[议题申请与讨论执行器 §6](discussion-worker.md#6-安全边界)。
 
@@ -23,7 +23,7 @@ flowchart LR
 
 | 方面 | 措施 |
 |---|---|
-| 内容安全 | Markdown 服务端渲染后按标签、属性白名单过滤；`class` 只允许渲染器自身产生的取值，`id` 只允许脚注格式、标题锚点，以及 `<a>` 上含连字符的作者锚点（含连字符的名称无法作为 JS 标识符访问，不会覆盖页面脚本的全局对象；页面保留 ID 一律去掉），正文无法借用站点样式伪造页面元素；链接只允许 http、https、mailto，新窗口链接强制 `noopener`；Mermaid 以 `securityLevel: strict` 渲染 ；报告开头的 front matter 只按 YAML（js-yaml 默认 schema，不构造函数等自定义类型）或 JSON 解析，其他语言（如 `---js`）一律不解析、按正文处理，任何写法都不会执行代码 |
+| 内容安全 | Markdown 服务端渲染后按标签、属性白名单过滤；`class` 只允许渲染器自身产生的取值，`id` 只允许脚注格式、标题锚点，以及 `<a>` 上含连字符的作者锚点（含连字符的名称无法作为 JS 标识符访问，不会覆盖页面脚本的全局对象；页面保留 ID 一律去掉），正文无法借用站点样式伪造页面元素；链接只允许 http、https、mailto，新窗口链接强制 `noopener`；仅 `versions.allow_data_images = 1` 且当前策略允许时对 `img[src]` 放行 `data:`，且只接受 PNG/JPEG/WebP/GIF、校验 base64 与文件魔数并受单张/文档预算约束，`a[href]` 永不放行 `data:`；Mermaid 以 `securityLevel: strict` 渲染 ；报告开头的 front matter 只按 YAML（js-yaml 默认 schema，不构造函数等自定义类型）或 JSON 解析，其他语言（如 `---js`）一律不解析、按正文处理，任何写法都不会执行代码 |
 | 响应头 | CSP 禁止内联与第三方脚本（唯一可选例外：`CF_WEB_ANALYTICS=true` 时放行 Cloudflare Web Analytics 统计脚本）、禁止加载外部图片（避免读者 IP 泄露给第三方）；`X-Frame-Options`、`frame-ancestors` 防嵌入；COOP、CORP、`Permissions-Policy`、`nosniff`；后台、接口与私密报告页 `Cache-Control: no-store` |
 | 后台会话 | 服务端会话：Cookie 中只有签名的随机会话 ID，数据库只存其摘要；空闲 12 小时失效、最长 7 天；退出登录、修改密码、启用两步验证、退出所有设备即作废对应会话；设置页可查看并单独退出各会话；HTTPS 下 Cookie 名带 `__Host-` 前缀（HttpOnly、SameSite=Lax、Secure） |
 | 登录 | 用户名与密码恒定时间比较；scrypt（N=2¹⁵）存储，旧参数哈希登录后自动升级；按来源限流（IPv6 按 /64 归并，15 分钟 10 次）；登录表单校验同源；登录后跳转只允许站内后台路径 |
@@ -45,6 +45,16 @@ flowchart LR
 | 运维留痕 | 登录、改密、两步验证、会话吊销、规则与报告变更均写入操作记录，默认保留 365 天 |
 
 已知边界：浏览器加载的是 Mermaid 预编译包（`public/vendor/mermaid.min.js`，构建时由 `scripts/vendor.mjs` 从开发依赖 `mermaid` 拷贝），其中内嵌的第三方库版本由上游打包时决定，`package.json` 的 `overrides` 只影响 `node_modules`。截至 2026-10-06（Mermaid 12.0.0）：预编译包内嵌 KaTeX 0.16.47，属于 `npm audit` 报告的低危公告 GHSA-238p-pmpm-9mq7（KaTeX 0.11.0–0.18.1，“Existing prototype pollution can bypass trust restrictions”）的影响范围；Mermaid 最新版 12.1.0 仍依赖 `katex ^0.16.47`，`npm audit` 给出的修复是降级到 Mermaid 10.8.0（破坏性变更），因此暂不处理，待上游升级 KaTeX 后更新。此前记录的 `lodash-es` 公告（`_.template`、`_.unset`）不再适用：当前预编译包中不含这两个函数的实现。图表以 `securityLevel: strict` 渲染，源码来自已脱敏、经管理员发布的报告。生产依赖以 `npm audit --omit=dev` 为准，当前无已知漏洞。
+
+### 1.1 报告内联图片
+
+报告正文中的图片统一使用内联 `data:` URI，CSP 仍为 `img-src 'self' data:`，不放宽到外部域名。服务端在写入口与渲染层双重校验：
+
+- MIME 仅允许 `image/png`、`image/jpeg`、`image/webp`、`image/gif`，且必须是 `;base64,` 编码并匹配文件魔数；`image/svg+xml`、`image/bmp`、`text/html` 与 MIME 伪造一律拒绝或剥离。
+- 单张按 base64 解码后的实际字节数计，默认 1 MB；含图文档按完整 Markdown（含 front matter）UTF-8 字节数默认 5 MB，并按图片实际出现次数约束引用展开后的累计 URI 体积。三项上限均可在后台「设置 → 报告内联图片」调整并即时生效。
+- 只有后台上传/粘贴入口（`origin = web`）可携带图片；命令行 `/api/v1/publish`、报告发布 MCP、执行器回传与议题终稿送审拒绝含图正文。`versions.allow_data_images`（v29）默认 0，历史与非后台来源版本不会因升级重渲染而解锁图片。
+- 渲染在构造 HTML 前按预算有界剥离超限/非法图片；原始 HTML 的 `<img>` 由最终 `sanitize-html` 解析后的实际 `src` 统一复核 MIME、魔数与预算（Markdown 自产图片用每次渲染随机 nonce 区分，静态属性不可伪造），`a[href]` 永不接受 `data:`。敏感扫描按合法图片载荷区间分段进行，不消耗规则命中额度，字数/摘要/检索片段跳过 base64 载荷，避免误报与乱码。
+- 紧急情况下可用 `node src/tasks.js rerender --disable-inline-images` 持久停用内联图并重渲染；停用期间含图原文的下载与内容协商返回 503，且设置页无法重新启用。
 
 ## 2. 敏感信息检测
 

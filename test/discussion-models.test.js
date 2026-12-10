@@ -311,7 +311,7 @@ test('v19 升级到 v20 保留旧议题并要求从归档恢复其模型快照',
     db.run("UPDATE topics SET status='discussing',started_at='2026-10-29',workdir='debates/old' WHERE id=:id", {id:t.id});
     undoV20(db); db.setMeta('schema_version', '19'); db.close();
     db = openDb(join(dir, 'site.sqlite'));
-    assert.equal(db.getMeta('schema_version'), '28');
+    assert.equal(db.getMeta('schema_version'), '29');
     const old = db.get('SELECT * FROM topics WHERE id=:id', { id:t.id });
     assert.equal(old.public_id, t.public_id); assert.equal(old.status, 'discussing');
     const models = createDiscussionModels(db, { audit: () => {} });

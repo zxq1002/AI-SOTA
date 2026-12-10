@@ -1,5 +1,11 @@
+// 迁移测试用：撤销 v29（报告内联图片版本资格列）。
+export function undoV29(db) {
+  db.exec('ALTER TABLE versions DROP COLUMN allow_data_images;');
+}
+
 // 迁移测试用：撤销 v28（科技资讯翻译解读来源列与局部索引）。
 export function undoV28(db) {
+  undoV29(db);
   db.exec(`DROP INDEX IF EXISTS idx_reports_source_url_norm;
     DROP INDEX IF EXISTS idx_topics_active_interpretation_item;
     DROP INDEX IF EXISTS idx_topics_active_interpretation_url;
