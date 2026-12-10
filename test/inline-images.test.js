@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ALLOWED_IMAGE_MIMES, INLINE_IMAGE_DEFAULTS, parseDataImageUri,
   inspectMarkdownInlineImages, validateInlineImagePolicy, stripInlineImages, inlineImageProtectedRanges,
-  inlineImageDataUriRanges,
+  inlineImageDataUriRanges, resetInlineImageScanStats, getInlineImageScanStats,
 } from '../src/lib/inline-images.js';
 
 const PREFIX = {
@@ -445,9 +445,12 @@ test('strip：图片替代文字中大量短代码段不重复扫描长正文', 
   const codeSpans = '`x` '.repeat(3000);
   const body = 'y'.repeat(500_000);
   const doc = `![${codeSpans}${body}](${png})`;
+  resetInlineImageScanStats();
   const { content, stripped } = stripInlineImages(doc);
   assert.equal(stripped, 1);
   assert.equal(content, `${codeSpans}${body}`);
+  // 旧实现会为每个代码段搜索一次空行；当前路径必须一次都不搜索长后缀。
+  assert.equal(getInlineImageScanStats().blankLineSearches, 0);
 });
 
 test('inspect / strip：未配对的反引号段不吞掉图片标签与后续代码', () => {

@@ -460,12 +460,25 @@ function backtickRun(text, start, max = text.length) {
   return run;
 }
 
+const scanStats = { blankLineSearches: 0 };
+
+/** 测试用：重置内联图片扫描计数，验证性能回归不会重新引入长后缀扫描。 */
+export function resetInlineImageScanStats() {
+  scanStats.blankLineSearches = 0;
+}
+
+/** 测试用：读取内联图片扫描计数。 */
+export function getInlineImageScanStats() {
+  return { ...scanStats };
+}
+
 function codeSpanEndAt(text, start, limit = Infinity, { checkBlank = true, bounded = false } = {}) {
   const hardMax = Math.min(text.length, start + limit);
   const run = backtickRun(text, start, hardMax);
   if (!run) return -1;
   let max = hardMax;
   if (checkBlank) {
+    scanStats.blankLineSearches += 1;
     const window = text.slice(start + run, hardMax);
     const blank = window.indexOf('\n\n');
     if (blank >= 0) max = start + run + blank;
