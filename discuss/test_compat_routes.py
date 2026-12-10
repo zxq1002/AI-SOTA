@@ -1506,6 +1506,10 @@ class DeepSeekBalanceTests(unittest.TestCase):
             "机型 zhipuai-coding-plan/glm-5.4：短请求探测成功（仅验证可用性，无法得知剩余量）"]}}}}
         quota = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
             "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]}}}}
+        risky = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 1, "lines": probed + [
+            "机型 zhipuai-coding-plan/glm-5.4：短请求探测成功，但速率接近上限"]}}}}
+        expired = {"code": 2, "parsed": {"details": {**config_blocked, "OpenCode": {"level": 2, "lines": probed + [
+            "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：您的 GLM Coding Plan 套餐已到期，暂无法使用"]}}}}
         balance = {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "20.00"}]}
         fake_script = self.state_dir / "scripts" / "quota-preflight.sh"
         fake_script.parent.mkdir(parents=True, exist_ok=True)
@@ -1534,6 +1538,8 @@ class DeepSeekBalanceTests(unittest.TestCase):
 
                 def snooze(until):
                     seen.update(w.preflight["providers"]["OpenCode"])
+                    seen["code"] = w.preflight.get("code")
+                    seen["conclusion"] = w.preflight.get("conclusion")
 
                 with patch.object(worker, "PREFLIGHT_SCOPED", scoped), patch.object(worker, "HOME", self.state_dir), \
                         patch.object(worker, "load_route_secret", return_value="fixture"), \
@@ -1556,10 +1562,9 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertEqual((r.w.preflight["code"], r.w.preflight["stage"], entry["level"]), (0, "r1", 0))
         self.assertEqual(entry["lines"], passed["parsed"]["details"]["OpenCode"]["lines"] + go_balance["lines"])
 
-        # 2. 额度不足、认证失败与预检未完成都等待复查，等待原因只含探测明细
-        for name, first, expected in (("quota", quota, "使用上限"),
-                                      ("auth", RuntimeError("OpenCode 定向预检失败：上游认证失败或未登录：invalid api key"), "上游认证失败"),
-                                      ("timeout", {"code": 5, "incomplete": True, "parsed": None}, "未完成")):
+        # 2. 额度不足与预检未完成等待复查，等待原因只含探测明细
+        for name, first, expected, reason_hint in (("quota", quota, "使用上限", "额度不可用"),
+                                                   ("timeout", {"code": 5, "incomplete": True, "parsed": None}, "未完成", "未完成")):
             with self.subTest(name=name):
                 r = run(glm, [route], compat, [first, passed])
                 self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
@@ -1567,13 +1572,43 @@ class DeepSeekBalanceTests(unittest.TestCase):
                 self.assertTrue(any(expected in line for line in r.seen["lines"]))
                 self.assertFalse(any("官方 API" in line for line in r.seen["lines"]), "不把兼容路由账户的余额混进等待原因")
                 reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
-                self.assertIn("OpenCode 额度不可用", reason)
+                self.assertIn(reason_hint, reason)
 
-        # 3. opencode-go 席位与兼容路由同账户：余额可以代表，不追加探测
+        # 2b. 认证失效、套餐到期与结构性错误属于环境维护，不能伪装成额度等待
+        for name, first, expected in (("auth", RuntimeError("OpenCode 定向预检失败：上游认证失败或未登录：invalid api key"), "上游认证失败"),
+                                      ("expired", expired, "套餐已到期")):
+            with self.subTest(name=name):
+                r = run(glm, [route], compat, [first, passed])
+                self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+                self.assertEqual(r.seen["level"], 2)
+                self.assertEqual(r.seen["code"], 3, "环境错误快照不能记成额度等待")
+                self.assertNotEqual(r.seen["conclusion"], "可以开始")
+                self.assertTrue(any(expected in line for line in r.seen["lines"]))
+                errors = [call.args[1] for call in r.report.call_args_list if call.args[0] == "error"]
+                self.assertTrue(any("环境检查未通过" in msg and expected in msg for msg in errors), errors)
+                wait = next(call.kwargs["progress"]["waiting"] for call in r.report.call_args_list if call.args[0] == "wait")
+                self.assertEqual(wait.get("kind"), "env")
+
+        # 2c. 补测为有风险时总体等级与结论同步降级，走风险提示而非静默放行
+        r = run(glm, [route], compat, [risky])
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (1, 0))
+        self.assertEqual((r.w.preflight["code"], r.w.preflight["providers"]["OpenCode"]["level"]), (1, 1))
+        self.assertEqual(r.w.preflight["conclusion"], "有风险，建议确认后再开始")
+        infos = [call.args[1] for call in r.report.call_args_list if call.args[0] == "info"]
+        self.assertTrue(any("有风险" in msg for msg in infos), infos)
+
+        # 3. opencode-go Provider 不能证明与兼容路由同账户：同样补测，额度不足时不得放行
         r = run(go, [route], compat, [passed])
-        r.probe.assert_not_called()
+        self.assertEqual(r.probe.call_count, 1)
+        self.assertEqual(r.probe.call_args.args[1]["modelId"], "opencode-go/glm-5.3")
         r.sleep.assert_not_called()
-        self.assertEqual(r.w.preflight["providers"]["OpenCode"]["lines"], go_balance["lines"])
+        self.assertEqual(r.w.preflight["providers"]["OpenCode"]["lines"],
+                         passed["parsed"]["details"]["OpenCode"]["lines"] + go_balance["lines"])
+        r = run(go, [route], compat, [quota, passed])
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+        self.assertEqual(r.seen["level"], 2)
+        reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
+        self.assertIn("OpenCode 额度不可用", reason)
 
         # 4. Claude 席位走 DeepSeek 兼容路由：OpenCode 席位由锁定脚本自行探测
         ds_route = copy.deepcopy(next(x for x in worker.load_registered_routes() if x.get("id") == "route-deepseek-compat"))

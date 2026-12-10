@@ -949,6 +949,10 @@ export function checkModelConfigV2(config, { saving = false } = {}) {
     if (reviewBinding.runnerType !== 'codex') {
       throw new UserError('当前版本独立终审仅支持 Codex 执行器');
     }
+    const reviewOrigin = inferOrigin(reviewBinding.runnerType, reviewBinding.modelId, reviewBinding.upstreamProviderId);
+    if (reviewOrigin.vendor !== 'openai' || reviewOrigin.family !== 'gpt' || reviewOrigin.assurance !== 'approved-route') {
+      throw new UserError('独立终审仅支持来源为 openai:gpt 且经过审核的 OpenAI 机型，禁止未知来源准入');
+    }
     if (!/^[a-z0-9][a-z0-9._-]{0,79}$/.test(reviewBinding.modelId)) {
       throw new UserError(`独立终审的 Codex 模型 ID 格式无效（不支持斜杠或大写）：${reviewBinding.modelId}`);
     }

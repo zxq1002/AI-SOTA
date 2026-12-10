@@ -2344,9 +2344,31 @@ def blocked_reason(parsed):
         if p["level"] >= 2:
             detail = "；".join(l for l in p["lines"] if BLOCK_LINE_RE.search(l)) \
                 or "；".join(l for l in p["lines"] if not l.startswith("数据来源"))[:300]
-            what = "额度不可用" if name in QUOTA_ITEMS else "检查未通过"
+            quota_hint = any(looks_like_quota_error(line) or re.search(r"⛔|耗尽|限流", line) for line in p["lines"])
+            what = "额度不可用" if name in QUOTA_ITEMS and quota_hint else "检查未通过"
             parts.append(f"{name} {what}（{detail}）" if detail else f"{name} {what}")
     return "；".join(parts) or "讨论组额度检查不建议开始"
+
+
+PREFLIGHT_CONCLUSION = {0: "可以开始", 1: "有风险，建议确认后再开始", 2: "不建议开始"}
+
+
+def recompute_preflight_levels(parsed):
+    """按合并后的检查项重算总体等级与结论，避免补测只改明细、总体仍显示“可以开始”。"""
+    providers = parsed.get("providers") or {}
+    levels = parsed.get("levels")
+    if not isinstance(levels, dict):
+        levels = {"quota_level": 0, "config_level": 0, "seat_level": 0, "overall": 0}
+    quota_levels = [p.get("level") for name, p in providers.items()
+                    if name in QUOTA_ITEMS and type(p.get("level")) is int]
+    levels["quota_level"] = max(quota_levels or [0])
+    for key in ("config_level", "seat_level"):
+        if type(levels.get(key)) is not int or not 0 <= levels[key] <= 2:
+            levels[key] = 0
+    levels["overall"] = max(levels["quota_level"], levels["config_level"], levels["seat_level"])
+    parsed["levels"] = levels
+    parsed["conclusion"] = PREFLIGHT_CONCLUSION[levels["overall"]]
+    return levels
 
 
 def merge_preflight_snapshot(prev, new_parsed, *, checked_providers, at, stage, code):
@@ -6009,6 +6031,24 @@ def opencode_preflight_fatal(lines):
     return None
 
 
+# 补充预检中无法靠额度重置恢复的环境类错误：认证失效、套餐到期、套餐不含该模型、席位/配置错误等。
+# 这些明细交由讨论预检的“环境维护暂停”路径提示管理员处理，不能混入额度等待。
+OPENCODE_PREFLIGHT_ENVIRONMENT = (
+    "上游认证失败或未登录", "未登录", "认证失败", "invalid api key", "api key",
+    "未找到 opencode", "缺少命令", "缺少 scripts/quota-preflight.sh",
+    "套餐已到期", "套餐到期", "暂未开放", "无权限", "不包含该模型", "未包含该模型",
+    "席位计划", "范围", "未覆盖", "未写出", "未返回", "缺少目标", "只返回跳过",
+)
+
+
+def opencode_preflight_environment_error(lines):
+    for line in lines:
+        lowered = str(line).lower()
+        if any(text in lowered for text in OPENCODE_PREFLIGHT_ENVIRONMENT):
+            return line
+    return None
+
+
 # ---------------------------------------------------------------------------
 # 执行器
 # ---------------------------------------------------------------------------
@@ -7898,7 +7938,7 @@ class Worker:
                         if not fields or fields != reported:
                             raise RuntimeError("兼容 Claude 定向预检的周期用量或钱包余额与冻结账户不一致，拒绝放行")
                 if manual:
-                    if level >= 2 and runner_type == "opencode":
+                    if level >= 2 and runner_type == "opencode" and not manual.get("return_raw"):
                         fatal = opencode_preflight_fatal(lines)
                         if fatal:
                             raise RuntimeError(f"OpenCode 定向预检失败：{fatal}")
@@ -8654,11 +8694,11 @@ class Worker:
             self._manual_restore_context(saved_topic_cancel, saved_topic_id)
 
     def get_opencode_seats_outside_route(self, stage=None):
-        """获取本阶段实际调用、且与 OpenCode 兼容路由不是同一账户的 OpenCode 席位绑定；未使用该路由时为空。
+        """获取本阶段实际调用、需要补测的 OpenCode 席位绑定；未使用 OpenCode 兼容路由时为空。
 
         锁定脚本把 Claude 兼容路由与 OpenCode 席位并入同一个余额入口：路由走 OpenCode Go 时，Go 的余额
-        会同时用于判定同阶段的 OpenCode 席位。opencode-go 席位与路由同账户，余额可以代表；其他提供方
-        （如 GLM Coding Plan）是另一份账户，余额说明不了它们的状态，须单独探测。"""
+        会同时用于判定同阶段的 OpenCode 席位。兼容路由使用独立 API Key，原生 OpenCode 使用 CLI 登录凭据，
+        两者没有可信的账户一致性证明；`opencode-go` 也不代表同账户，因此不能仅凭 Provider 跳过探测。"""
         if not self.get_active_opencode_route(stage=stage) or STAGE_KIND.get(stage) not in (None, "council"):
             return []
         res = []
@@ -8669,59 +8709,92 @@ class Worker:
             if binding.get("runnerType") != "opencode":
                 continue
             model, upstream = binding.get("modelId") or "", binding.get("upstreamProviderId")
-            if str(upstream or (model.split("/", 1)[0] if "/" in model else "")).lower() == "opencode-go":
-                continue
             # 派发模型须带命名空间；旧快照的分栏写法在这里补齐
             binding["modelId"] = model if not upstream or model.startswith(f"{upstream}/") else f"{upstream}/{model}"
             res.append(binding)
         return res
 
     def check_opencode_seats_outside_route(self, wd, stage, parsed, code):
-        """对与 OpenCode 兼容路由不同账户的 OpenCode 席位补一次不带余额文件的定向预检，明细并入 OpenCode 额度项。
-        有席位未通过时返回 True，由调用方按“不建议开始”的既有路径等待复查。"""
+        """对与 OpenCode 兼容路由不共享可信账户证据的 OpenCode 席位补一次不带余额文件的定向预检。
+        返回 {"status": ok|risk|quota|env, "code": 后续流程退出码}：
+        额度不足按“不建议开始”等待复查；认证/套餐/配置错误按环境维护暂停；超时/暂态稍后复查。"""
         seats = self.get_opencode_seats_outside_route(stage)
         if not seats:
-            return False
+            return {"status": "ok", "code": code}
         base = dict((parsed.get("providers") or {}).get("OpenCode") or {})
         results = []
         for binding in seats:
             try:
-                # 只借用定向预检的单次探测：不进入等待、不改写快照，等待与展示仍由讨论预检统一处理
+                # 只借用定向预检的单次探测：不进入等待、不改写快照；由本方法统一分类后再写回。
                 shot = self.run_interpretation_preflight(wd, binding, manual={
-                    "cancelled": self.cancel.is_set, "deadline": time.monotonic() + PREFLIGHT_TIMEOUT_SEC})
+                    "cancelled": self.cancel.is_set,
+                    "deadline": time.monotonic() + PREFLIGHT_TIMEOUT_SEC,
+                    "return_raw": True})
                 detail = ((shot.get("parsed") or {}).get("details") or {}).get("OpenCode") or {}
                 lines = [str(x) for x in (detail.get("lines") or [])]
                 level = detail.get("level") if isinstance(detail.get("level"), int) else 2
                 # 与翻译解读的定向预检同口径，只看目标执行器的额度项：给定席位计划时脚本不生成配置快照，
                 # “插件配置”一项恒为不可用，真实配置已由主预检核对。
-                passed = not shot.get("incomplete") and level < 2
                 if shot.get("incomplete"):
                     lines = lines or ["定向预检未完成（超时或被中断），稍后复查"]
-                elif not lines:
-                    lines = ["定向预检未返回 OpenCode 明细"]
+                    results.append({"kind": "transient", "level": 2, "lines": lines})
+                    continue
+                if not lines:
+                    results.append({"kind": "env", "level": 2, "lines": ["定向预检未返回 OpenCode 明细"]})
+                    continue
+                if level >= 2:
+                    if opencode_preflight_environment_error(lines):
+                        kind = "env"
+                    elif looks_like_quota_error(" ".join(lines)):
+                        kind = "quota"
+                    else:
+                        kind = "transient"
+                    results.append({"kind": kind, "level": 2, "lines": lines})
+                else:
+                    results.append({"kind": "ok", "level": level, "lines": lines})
+            except Cancelled:
+                raise
             except RuntimeError as exc:
-                level, lines, passed = 2, [str(exc)], False
+                # 无有效判定、席位计划/范围不一致、CLI 缺失等结构性错误：不能当作额度等待。
+                results.append({"kind": "env", "level": 2, "lines": [str(exc)]})
             finally:
                 for name in ("interp-seats.json", "interp-plan.json", "interp-preflight.json"):
                     safe_unlink(wd, "sota", name)
-            results.append((passed, level, lines))
-        failed = [lines for passed, _, lines in results if not passed]
+        failed = [r for r in results if r["kind"] != "ok"]
+        env_failed = [r for r in failed if r["kind"] == "env"]
+        if env_failed:
+            # 环境错误优先于额度：永久性问题不能陷入周期复查而掩盖认证或套餐故障。
+            entry = {"level": 2, "label": LABEL[2], "lines": [line for r in env_failed for line in r["lines"]]}
+            parsed.setdefault("providers", {})["OpenCode"] = entry
+            levels = recompute_preflight_levels(parsed)
+            levels["config_level"] = 2
+            levels["overall"] = max(levels["quota_level"], 2, levels["seat_level"])
+            parsed["conclusion"] = PREFLIGHT_CONCLUSION[levels["overall"]]
+            self.preflight = merge_preflight_snapshot(
+                self.preflight, {"providers": {"OpenCode": entry}, "conclusion": parsed["conclusion"]},
+                checked_providers=["OpenCode"], at=now_iso(), stage=stage, code=3)
+            return {"status": "env", "code": 2}
         if failed:
-            # 未通过时只保留探测明细，等待原因里不混入兼容路由账户的余额
-            entry = {"level": 2, "label": LABEL[2], "lines": [line for lines in failed for line in lines]}
-        else:
-            level = max([base.get("level") or 0] + [lvl for _, lvl, _ in results])
-            entry = {"level": level, "label": LABEL[level],
-                     "lines": [line for _, _, lines in results for line in lines] + [str(x) for x in base.get("lines") or []]}
+            # 未通过时只保留探测明细，等待原因里不混入兼容路由账户的余额。
+            entry = {"level": 2, "label": LABEL[2], "lines": [line for r in failed for line in r["lines"]]}
+            parsed.setdefault("providers", {})["OpenCode"] = entry
+            recompute_preflight_levels(parsed)
+            self.preflight = merge_preflight_snapshot(
+                self.preflight, {"providers": {"OpenCode": entry}, "conclusion": parsed["conclusion"]},
+                checked_providers=["OpenCode"], at=now_iso(), stage=stage, code=2)
+            return {"status": "quota", "code": 2}
+        level = max([base.get("level") if isinstance(base.get("level"), int) else 0]
+                    + [r["level"] for r in results])
+        entry = {"level": level, "label": LABEL[level],
+                 "lines": [line for r in results for line in r["lines"]] + [str(x) for x in base.get("lines") or []]}
         parsed.setdefault("providers", {})["OpenCode"] = entry
-        levels = parsed.get("levels")
-        if failed and isinstance(levels, dict):
-            levels["quota_level"] = max(levels.get("quota_level") or 0, 2)
-            levels["overall"] = max(levels.get("overall") or 0, 2)
+        recompute_preflight_levels(parsed)
+        risk = level >= 1 or code >= 1
+        snapshot_code = 1 if risk else 0
         self.preflight = merge_preflight_snapshot(
             self.preflight, {"providers": {"OpenCode": entry}, "conclusion": parsed.get("conclusion", "")},
-            checked_providers=["OpenCode"], at=now_iso(), stage=stage, code=2 if failed else code)
-        return bool(failed)
+            checked_providers=["OpenCode"], at=now_iso(), stage=stage, code=snapshot_code)
+        return {"status": "risk" if risk else "ok", "code": snapshot_code}
 
     def run_preflight(self, wd, stage, manual=None):
         if manual and manual.get("cancelled") and manual["cancelled"]():
@@ -8996,10 +9069,18 @@ class Worker:
                             pass
                     if manual:
                         return {"code": 0, "parsed": parsed, "checked": checked}
-                    if not probe_outside_route or not self.check_opencode_seats_outside_route(wd, stage, parsed, code):
+                    if not probe_outside_route:
                         return
-                    # 兼容路由账户的余额放行不了另一份账户的 OpenCode 席位：改按“不建议开始”等待复查
-                    code = 2
+                    outcome = self.check_opencode_seats_outside_route(wd, stage, parsed, code)
+                    if outcome["status"] == "ok":
+                        return
+                    if outcome["status"] == "risk":
+                        risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
+                        self.report("info", f"额度检查结论“{parsed['conclusion'] or '有风险'}”，无人值守模式下继续讨论。{risky}"[:1500],
+                                    stage=stage, internal=True)
+                        return
+                    # 补测未通过（额度或环境）：进入下方统一等待；环境错误由 config_level=2 走维护暂停
+                    code = outcome["code"]
                 if code == 5 or (verdict and verdict.get("incomplete")):
                     if manual:
                         return {"code": 5, "parsed": parsed, "checked": checked, "incomplete": True}
@@ -9036,13 +9117,15 @@ class Worker:
                             safe_write(wd, "sota", "opencode-balance.json", data=verified_oc_payload)
                         except OSError:
                             pass
-                    risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
                     if manual:
                         return {"code": 1, "parsed": parsed, "checked": checked}
-                    if probe_outside_route and self.check_opencode_seats_outside_route(wd, stage, parsed, code):
-                        code = 2
-                    else:
-                        self.report("info", f"额度检查结论“{parsed['conclusion'] or f'退出码 {code}'}”，无人值守模式下继续讨论。{risky}"[:1500],
+                    if probe_outside_route:
+                        outcome = self.check_opencode_seats_outside_route(wd, stage, parsed, code)
+                        if outcome["status"] in ("env", "quota"):
+                            code = outcome["code"]
+                    if code == 1:
+                        risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
+                        self.report("info", f"额度检查结论“{parsed['conclusion'] or '有风险'}”，无人值守模式下继续讨论。{risky}"[:1500],
                                     stage=stage, internal=True)
                         return
                 resume = preflight_resume_at(parsed)

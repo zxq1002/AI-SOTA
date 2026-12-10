@@ -929,7 +929,8 @@ class LiveDiscussionGroup(unittest.TestCase):
         balance = {"currency": "USD", "total_balance": "20.00"}
         exhausted = "[1308][已达到5小时的使用上限。]"
         # (OpenCode 席位, 替身 CLI 的回复, 追加探测是否应拦下讨论)；None 表示该席位不应追加探测
-        cases = ((glm, "OK", False), (glm, exhausted, True), (go, exhausted, None))
+        # opencode-go 仅表示 Provider 命名空间，不能证明与兼容路由同账户，因此同样必须补测
+        cases = ((glm, "OK", False), (glm, exhausted, True), (go, exhausted, True))
         for seat, reply, held in cases:
             with self.subTest(model=seat["modelId"], reply=reply), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
                 wd = Path(tmp)

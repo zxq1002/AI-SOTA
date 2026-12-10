@@ -811,9 +811,42 @@ test('v2 模型 ID 支持命名空间斜杠与大小写，并严格限制 host/f
     // 反例：finalReview 设为带斜杠的模型 ID
     assert.throws(() => models.save({ ...form, 'final-review_model': 'openai/gpt-6.1-sol', revision: models.info().changeId }, 'admin'), /独立终审的 Codex 模型 ID 格式无效/);
 
+    // 反例：finalReview 经 Codex 执行器换成非 OpenAI 机型，来源推断为 unknown，禁止准入
+    assert.throws(() => models.save({ ...form, 'final-review_model': 'glm-5.4', revision: models.info().changeId }, 'admin'), /独立终审仅支持来源为 openai:gpt/);
+    assert.throws(() => models.save({ ...form, 'final-review_model': 'deepseek-chat', revision: models.info().changeId }, 'admin'), /独立终审仅支持来源为 openai:gpt/);
+
     // 反例：finalReview 思考强度设为空或 null
     assert.throws(() => models.save({ ...form, 'final-review_effort': '', revision: models.info().changeId }, 'admin'), /独立终审必须配置有效的思考强度/);
     assert.throws(() => models.save({ ...form, 'final-review_effort': 'null', revision: models.info().changeId }, 'admin'), /独立终审必须配置有效的思考强度/);
+  } finally { db.close(); }
+});
+
+test('独立终审未知来源不能进入校验与激活路径', () => {
+  const { db, models, online } = fixture();
+  try {
+    online(2);
+    const bad = defaultsV2();
+    bad.id = bad.configId = 'bad-final-review';
+    const finalBinding = bad.bindings[bad.finalReview.bindingRef];
+    finalBinding.modelId = 'glm-5.4';
+    // 即使表单或旧快照伪造了自报来源，也必须按执行器与机型重新推断并拒绝
+    finalBinding.originVendor = 'zhipu';
+    finalBinding.modelFamily = 'glm';
+    finalBinding.originAssurance = 'approved-route';
+    assert.throws(() => checkModelConfig(bad), /独立终审仅支持来源为 openai:gpt/);
+
+    // 模拟升级前已保存的待校验候选：读取时即被隔离为 failed，不能领取或激活
+    const active = defaultsV2();
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify({
+      changeId: bad.id,
+      active,
+      pending: { config: bad, status: 'pending', results: [], lease: null, attempts: 0 },
+    }));
+    assert.equal(models.claim({ protocol: 2 }), null);
+    const state = models.info();
+    assert.equal(state.pending.status, 'failed');
+    assert.match(state.pending.incompatibleReason, /独立终审仅支持来源为 openai:gpt/);
+    assert.equal(state.active.configId, active.configId);
   } finally { db.close(); }
 });
 
