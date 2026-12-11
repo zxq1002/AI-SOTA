@@ -196,6 +196,8 @@ test('账号明确变化后须重验；查询缺失不冒称账号变化', () =>
     models.refresh('a');
     models.finish({ ...models.claim({ protocol: 1 }), inventory: { providers: { codex: { ...inventory.providers.codex, account: 'two@example.com' } } } });
     assert.equal(models.info().needsRevalidation, true);
+    models.refresh('a'); models.finish({ ...models.claim({ protocol: 1 }), failed: true, inventory: {} });
+    assert.equal(models.info().needsRevalidation, true, 'v1 失败刷新同样必须保留已捕获的账号变化');
     models.save(input(models), 'admin');
     models.finish({ ...models.claim({ protocol: 1 }), results: passed(), inventory });
     assert.equal(models.info().needsRevalidation, false);
@@ -529,6 +531,15 @@ test('账号变化只比较当前配置实际使用的提供方', () => {
       claude: { ...baseInventory.providers.claude, account: 'other@example.com' },
     } } });
     assert.equal(models.info().needsRevalidation, true);
+
+    // 已捕获的真实账号变化不能被失败或局部异常的刷新清除
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 2 }), failed: true, inventory: {} });
+    assert.equal(models.info().needsRevalidation, true, '整体失败的刷新必须保留已捕获的账号变化');
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 2 }), inventory: { providers: { claude: { status: 'error' } } } });
+    assert.equal(models.info().needsRevalidation, true, '提供方异常且无账号数据时必须保留已捕获的变化');
+
     activate(form());
     assert.equal(models.info().needsRevalidation, false);
 

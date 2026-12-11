@@ -1646,7 +1646,8 @@ export function createDiscussionModels(db, { audit }) {
         const activeId = state.active?.configId || state.active?.id;
         const ctxFn = state.active?.protocol === 2 ? authContextV2 : authContextV1;
         if (activeId !== 'baseline-default' && activeId !== 'default' && state.activeContext) {
-          state.needsRevalidation = changedContext(state.activeContext, ctxFn(currentInventory, state.active));
+          // 使用合并保留后的 state.inventory：单次刷新失败或局部提供方异常时，不得丢掉已捕获的账号变化。
+          state.needsRevalidation = changedContext(state.activeContext, ctxFn(state.inventory, state.active));
         }
       }
 
