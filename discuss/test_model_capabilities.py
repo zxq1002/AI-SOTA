@@ -338,22 +338,43 @@ class SnapshotTests(unittest.TestCase):
 
     def test_opencode_defaults_reads_model_state_without_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp) / 'opencode'
-            state.mkdir()
+            root = Path(tmp)
+            state = root / 'state' / 'opencode'
+            state.mkdir(parents=True)
+            config = root / 'config' / 'opencode'
+            config.mkdir(parents=True)
+            cwd = root / 'proj'
+            cwd.mkdir()
             (state / 'model.json').write_text(json.dumps({
                 'recent': [{'providerID': 'opencode-go', 'modelID': 'deepseek-v4.1-flash'}],
                 'variant': {'opencode-go/deepseek-v4.1-flash': 'max'},
             }), encoding='utf-8')
-            self.assertEqual(cap.opencode_defaults(tmp), ('opencode-go/deepseek-v4.1-flash', 'max'))
+            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'),
+                             ('opencode-go/deepseek-v4.1-flash', 'max'))
+
+            # 显式配置的默认模型优先于最近选择；支持 JSONC 注释
+            (config / 'opencode.jsonc').write_text(
+                '{\n  // 站点默认\n  "model": "zhipuai-coding-plan/glm-5.4"\n}\n', encoding='utf-8')
+            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'),
+                             ('zhipuai-coding-plan/glm-5.4', None))
+
+            # 项目配置覆盖全局配置
+            (cwd / 'opencode.json').write_text(json.dumps({'model': {'providerID': 'opencode-go', 'model': 'deepseek-v4.1-flash'}}), encoding='utf-8')
+            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'),
+                             ('opencode-go/deepseek-v4.1-flash', 'max'))
+
             (state / 'model.json').write_text(json.dumps({
                 'recent': [{'providerID': 'opencode-go', 'modelID': 'deepseek-v4.1-flash'}],
                 'variant': {'opencode-go/deepseek-v4.1-flash': 'ultra'},
             }), encoding='utf-8')
-            self.assertEqual(cap.opencode_defaults(tmp), ('opencode-go/deepseek-v4.1-flash', None))
+            (cwd / 'opencode.json').unlink()
+            (config / 'opencode.jsonc').unlink()
+            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'),
+                             ('opencode-go/deepseek-v4.1-flash', None))
             (state / 'model.json').write_text(json.dumps({'recent': []}), encoding='utf-8')
-            self.assertEqual(cap.opencode_defaults(tmp), ('', None))
+            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'), ('', None))
             (state / 'model.json').write_text('not-json', encoding='utf-8')
-            self.assertEqual(cap.opencode_defaults(tmp), ('', None))
+            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'), ('', None))
 
         # opencode_info 把默认模型/档位带入盘点白名单
         auth_json = json.dumps([{'id': 'opencode-go', 'name': 'OpenCode Go',

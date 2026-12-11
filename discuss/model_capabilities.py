@@ -295,27 +295,106 @@ def opencode_account(cwd, major=2):
             clean('、'.join(plans)))
 
 
-def opencode_defaults(state_home=None):
-    """读取 OpenCode 最近选择的模型与档位；只读状态文件中的模型标识，不读取凭据。"""
+def _load_jsonc(path):
+    """读取 OpenCode JSON/JSONC 配置；仅用于提取模型，忽略注释与尾逗号。"""
+    try:
+        text = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return None
+    out, i, quoted, escaped = [], 0, False, False
+    while i < len(text):
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < len(text) else ''
+        if quoted:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                quoted = False
+            i += 1
+            continue
+        if ch == '"':
+            quoted = True
+            out.append(ch)
+            i += 1
+        elif ch == '/' and nxt == '/':
+            while i < len(text) and text[i] != '\n':
+                i += 1
+        elif ch == '/' and nxt == '*':
+            i += 2
+            while i + 1 < len(text) and text[i:i + 2] != '*/':
+                i += 1
+            i = min(i + 2, len(text))
+        else:
+            out.append(ch)
+            i += 1
+    try:
+        return json.loads(re.sub(r',\s*([}\]])', r'\1', ''.join(out)))
+    except ValueError:
+        return None
+
+
+def _config_model(path):
+    data = _load_jsonc(path)
+    model = data.get('model') if isinstance(data, dict) else None
+    if isinstance(model, str):
+        spec = clean(model, 160)
+        return spec if model_id(spec) else ''
+    if isinstance(model, dict):
+        provider = clean(model.get('providerID'), 80)
+        mid = clean(model.get('model'), 80)
+        if provider and model_id(mid):
+            spec = mid if mid.startswith(provider + '/') else f'{provider}/{mid}'
+            return spec if model_id(spec) else ''
+    return ''
+
+
+def opencode_config_model(cwd='', config_home=None):
+    """显式配置的默认模型优先于状态文件最近选择；项目配置覆盖全局配置。"""
+    base = Path(config_home) if config_home else (
+        Path(os.environ['XDG_CONFIG_HOME']) if os.environ.get('XDG_CONFIG_HOME')
+        else Path.home() / '.config')
+    spec = ''
+    for directory in (base / 'opencode', Path(cwd or '.') if cwd else None):
+        if directory is None:
+            continue
+        for name in ('opencode.json', 'opencode.jsonc'):
+            found = _config_model(directory / name)
+            if found:
+                spec = found
+    env_path = os.environ.get('OPENCODE_CONFIG')
+    if env_path:
+        found = _config_model(Path(env_path))
+        if found:
+            spec = found
+    return spec
+
+
+def opencode_defaults(cwd='', major=2, state_home=None, config_home=None):
+    """优先读取 OpenCode 显式默认模型，其次状态文件最近选择；只读模型标识，不读取凭据。"""
+    spec = opencode_config_model(cwd, config_home) if major >= 2 else ''
     base = Path(state_home) if state_home else (
         Path(os.environ['XDG_STATE_HOME']) if os.environ.get('XDG_STATE_HOME')
         else Path.home() / '.local' / 'state')
     try:
         data = json.loads((base / 'opencode' / 'model.json').read_text(encoding='utf-8'))
     except (OSError, ValueError, UnicodeError):
+        data = {}
+    if not spec:
+        recent = data.get('recent') if isinstance(data, dict) else None
+        item = recent[0] if isinstance(recent, list) and recent else None
+        if isinstance(item, dict):
+            provider = clean(item.get('providerID'), 80)
+            model = clean(item.get('modelID'), 80)
+            if provider and model_id(model):
+                spec = model if model.startswith(provider + '/') else f'{provider}/{model}'
+                if not model_id(spec):
+                    spec = ''
+    if not spec:
         return '', None
-    recent = data.get('recent') if isinstance(data, dict) else None
-    item = recent[0] if isinstance(recent, list) and recent else None
-    if not isinstance(item, dict):
-        return '', None
-    provider = clean(item.get('providerID'), 80)
-    model = clean(item.get('modelID'), 80)
-    if not provider or not model_id(model):
-        return '', None
-    spec = model if model.startswith(provider + '/') else f'{provider}/{model}'
-    if not model_id(spec):
-        return '', None
-    variants = data.get('variant')
+    variants = data.get('variant') if isinstance(data, dict) else None
     effort = variants.get(spec) if isinstance(variants, dict) else None
     return spec, effort if effort in EFFORTS else None
 
@@ -373,7 +452,7 @@ def opencode_info(cwd):
         status = 'unauthenticated'
     else:
         status = 'ok'
-    default_model, default_effort = opencode_defaults()
+    default_model, default_effort = opencode_defaults(cwd, major=major)
     return {'status': status, 'account': account, 'auth': auth, 'plan': plan,
             'catalogScope': 'client', 'models': models,
             'defaultModel': default_model, 'defaultEffort': default_effort}

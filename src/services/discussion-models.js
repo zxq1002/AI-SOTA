@@ -365,8 +365,7 @@ function inventoryBinding(runnerType, provider) {
     const modelId = String(model?.id || '');
     if (!modelId) continue;
     const declared = Array.isArray(model.efforts) ? model.efforts : [];
-    const effort = model === preferredModel && preferredEffort
-      && (!declared.length || declared.includes(preferredEffort))
+    const effort = model === preferredModel && preferredEffort && declared.includes(preferredEffort)
       ? preferredEffort : (declared[0] || null);
     const binding = buildRunnerBinding(runnerType, {
       runnerType, modelId, effort,
