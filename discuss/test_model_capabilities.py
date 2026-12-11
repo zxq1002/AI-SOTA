@@ -292,7 +292,13 @@ class SnapshotTests(unittest.TestCase):
                 cap, 'command', side_effect=[(0, f'opencode v{version}'), (0, result_event)],
             ) as cmd:
                 self.assertEqual(cap.probe('opencode', model, 'high', '/', upstream_provider=upstream)['status'], 'passed')
-                self.assertEqual(cmd.call_args_list[1].args[0][4:-1], args)
+                actual = cmd.call_args_list[1].args[0]
+                if version.startswith('2.'):
+                    self.assertIn('--standalone', actual)
+                    self.assertEqual(actual[5:-1], args)
+                else:
+                    self.assertNotIn('--standalone', actual)
+                    self.assertEqual(actual[4:-1], args)
 
     def test_opencode_probe_and_info(self):
         # 1. opencode_info 解析真实 CLI 逐行纯文本与版本核验 (Comment 12)
@@ -324,6 +330,7 @@ class SnapshotTests(unittest.TestCase):
             res = cap.probe('opencode', 'claude-3-5-sonnet', 'high', '/', upstream_provider='anthropic')
             self.assertEqual(res['status'], 'passed', '真实 text/part.text 事件流解析成功')
             args = cmd_v2.call_args_list[1].args[0]
+            self.assertIn('--standalone', args)
             self.assertIn('anthropic/claude-3-5-sonnet#high', args)
 
         # v1 分支测试
@@ -331,6 +338,7 @@ class SnapshotTests(unittest.TestCase):
             res = cap.probe('opencode', 'claude-3-5-sonnet', 'high', '/', upstream_provider='anthropic')
             self.assertEqual(res['status'], 'passed', 'v1 真实事件流解析成功')
             args = cmd_v1.call_args_list[1].args[0]
+            self.assertNotIn('--standalone', args)
             self.assertIn('--variant', args)
             self.assertIn('high', args)
             self.assertIn('anthropic/claude-3-5-sonnet', args)
@@ -569,7 +577,8 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(info['models'][1]['id'], 'google/gemini-2.5-pro')
 
     def test_opencode_v2_uses_standalone_private_server(self):
-        # 账号与模型目录使用 --standalone 私有服务，避免共享后台服务在不可访问的 cwd 下返回 500
+        # 账号、模型目录与短请求探测使用 --standalone 私有服务，避免共享后台服务在不可访问的 cwd 下返回 500/404。
+        # 执行器以 PrivateTmp 运行，常驻服务看不到校验临时目录，v2 探测缺 --standalone 会稳定 Location not found。
         with patch.object(cap, 'command', return_value=(0, '[]')) as cmd:
             cap.opencode_account('/')
         self.assertIn('--standalone', cmd.call_args.args[0])
@@ -581,6 +590,14 @@ class SnapshotTests(unittest.TestCase):
         ]) as cmd2:
             cap.opencode_info('/')
         self.assertIn('--standalone', cmd2.call_args_list[1].args[0])
+
+        with patch.object(cap, 'command', side_effect=[
+            (0, 'opencode v2.3.0\n'),
+            (0, '{"type":"text","part":{"type":"text","text":"MODEL_OK"}}\n'),
+        ]) as cmd_probe:
+            result = cap.probe('opencode', 'zhipuai-coding-plan/glm-5.4', 'max', '/')
+        self.assertEqual(result['status'], 'passed')
+        self.assertIn('--standalone', cmd_probe.call_args_list[1].args[0])
 
         # v1 的 models 命令不使用 --standalone（旧 CLI 不支持该 flag）
         with patch.object(cap, 'command', side_effect=[
