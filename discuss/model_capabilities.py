@@ -595,7 +595,7 @@ def probe(provider, model, effort, cwd, upstream_provider=None, route_id=None, p
 
         # 检查 OpenCode 主版本（支持 v1 与 v2 分支）：
         # v1 语法：opencode run --format json --variant <effort> --model <spec> <prompt>
-        # v2 语法：opencode run --format json --model <spec>#<effort> <prompt>
+        # v2 语法：opencode run --standalone --format json --model <spec>#<effort> <prompt>
         major = 2
         try:
             vcode, vraw = command(['opencode', '--version'], cwd, timeout=5)
@@ -612,6 +612,9 @@ def probe(provider, model, effort, cwd, upstream_provider=None, route_id=None, p
                 args.extend(['--variant', effort])
             args.extend(['--model', model_spec, prompt])
         else:
+            # v2 必须使用独立服务：执行器运行在 PrivateTmp 命名空间，常驻
+            # opencode serve --service 看不到本次临时 cwd，会返回 Location not found。
+            args.insert(2, '--standalone')
             if effort:
                 model_spec = f"{model_spec}#{effort}"
             args.extend(['--model', model_spec, prompt])
