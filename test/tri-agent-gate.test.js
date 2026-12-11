@@ -1844,6 +1844,10 @@ test('设计补修只对维护者确认的当前双审提交开放，成功发�
   assert.equal(prepared.max_auto_revisions, 2);
   assert.deepEqual(prepared.reviewers, ['codex', 'opencode']);
   assert.equal(prepared.retry_sha, head);
+  assert.equal(prepared.previous_review.sha, head);
+  assert.deepEqual(prepared.previous_review.sources, { codex: head, opencode: head });
+  assert.equal(prepared.previous_review_verdicts.codex, 'REQUEST_CHANGES');
+  assert.equal(prepared.previous_review_verdicts.opencode, 'APPROVE');
   const revision = JSON.parse(readFileSync(join(work, '.tri-agent/revision-request.json'), 'utf8'));
   assert.equal(revision.maintainer_contract, request.contract);
   assert.equal(revision.revision_number, 3);
@@ -1867,6 +1871,78 @@ test('设计补修只对维护者确认的当前双审提交开放，成功发�
   assert.deepEqual(dispatches, [{ workflow: 'ci.yml', ref: 'main', inputs: { pr_number: '112', head_sha: revisedHead } }]);
   await assert.rejects(() => prepareSupplement({ 'head-sha': revisedHead }), /尚未发布补修/);
   await assert.rejects(submit, /偏离评审基线/);
+});
+
+test('设计补修按自动修订与补修分开计数，混合历史不放行', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'tri-design-supplement-mixed-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: work, encoding: 'utf8', stdio: 'pipe' }).trimEnd();
+  const branch = 'design/issue-89-demo';
+  const plan = 'docs/plans/issue-89-demo.md';
+  const repo = 'o/r';
+  const env = { GITHUB_WORKSPACE: work, GITHUB_REPOSITORY: repo, GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITHUB_ACTOR: 'maintainer', GITHUB_TRIGGERING_ACTOR: 'maintainer', GITHUB_OUTPUT: undefined };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+
+  git('init', '-qb', 'main');
+  git('config', 'user.name', 'Tester');
+  git('config', 'user.email', 't@example.com');
+  const origin = join(work, '.git/origin.git');
+  git('init', '--bare', '-q', origin);
+  git('remote', 'add', 'origin', origin);
+  mkdirSync(join(work, '.github'));
+  const config = JSON.parse(readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  config.gate.design_maintainer_override.allowed_approvers = ['maintainer'];
+  writeFileSync(join(work, '.github/tri-agent.json'), JSON.stringify(config));
+  writeFileSync(join(work, 'package.json'), '{"version":"1.63.0"}');
+  writeFileSync(join(work, 'CHANGELOG.md'), '| v1.63.0 | 2026-12-12 | 初始 |\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  git('push', '-q', 'origin', 'main');
+  const baseSha = git('rev-parse', 'HEAD');
+  git('checkout', '-qb', branch);
+  mkdirSync(join(work, 'docs/plans'), { recursive: true });
+  writeFileSync(join(work, plan), 'Initial plan\n');
+  git('add', plan);
+  git('commit', '-qm', 'Initial plan');
+  const revisionBaseSha = git('rev-parse', 'HEAD');
+  writeFileSync(join(work, plan), 'Plan after revision 1\n');
+  git('commit', '-qam', 'Revision 1', '-m', 'Tri-Agent-Revision: 1');
+  writeFileSync(join(work, plan), 'Plan after supplement\n');
+  git('commit', '-qam', 'Supplement', '-m', 'Tri-Agent-Design-Supplement: 1');
+  git('push', '-q', 'origin', branch);
+  const head = git('--git-dir', origin, 'rev-parse', branch);
+  const body = renderManagedMarker({
+    schema: 1, pr_number: 113, issue_number: 89, phase: 'design', builder: 'antigravity',
+    branch, plan_path: plan, revision_base_sha: revisionBaseSha,
+  });
+  const getPr = () => pr({
+    number: 113,
+    body,
+    head: { ref: branch, sha: head, repo: { full_name: repo } },
+    base: { ref: 'main', sha: baseSha },
+  });
+  const api = {
+    async getPull() { return getPr(); },
+    async findReceipt({ reviewer }) {
+      return reviewer === 'opencode'
+        ? { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ file: plan, message: '仍需修订' }] } }
+        : { ok: true, receipt: { verdict: 'APPROVE', blocking: [] } };
+    },
+  };
+  await assert.rejects(
+    () => prepare({ action: 'supplement_design', pr: 113, 'head-sha': head, contract: '回收契约',
+      'context-out': join(work, '.tri-agent/context.json') }, { api }),
+    /已用完两次自动修订且尚未发布补修.*自动 1\/2.*补修 1\/1/,
+  );
 });
 
 test('publish / prepare：同一 PR 重开保留次数，复用旧分支开新 PR 从 0 开始', async (t) => {

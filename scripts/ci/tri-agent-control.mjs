@@ -129,12 +129,26 @@ function loadConfig() {
   return config;
 }
 
-function isRecordedRevision(message) {
-  return /\n\n(?:[^\n]+\n)*(?:Tri-Agent-Revision:[ \t]+[12]|Tri-Agent-Design-Supplement:[ \t]+1)$/.test(message.trimEnd());
+function recordedRevisionKind(message) {
+  const text = String(message || '').trimEnd();
+  if (/\n\n(?:[^\n]+\n)*Tri-Agent-Design-Supplement:[ \t]+1$/.test(text)) return 'supplement';
+  if (/\n\n(?:[^\n]+\n)*Tri-Agent-Revision:[ \t]+[12]$/.test(text)) return 'auto';
+  return '';
+}
+
+function countRevisionKinds(messages) {
+  const kinds = { auto: 0, supplement: 0, total: 0 };
+  for (const message of messages) {
+    const kind = recordedRevisionKind(message);
+    if (!kind) continue;
+    kinds[kind] += 1;
+    kinds.total += 1;
+  }
+  return kinds;
 }
 
 function countRevisions(messages) {
-  return messages.filter(isRecordedRevision).length;
+  return countRevisionKinds(messages).total;
 }
 
 function hasLocalCommit(sha, cwd) {
@@ -171,12 +185,12 @@ async function fetchPullCommitsOnce(api, pr, cache) {
   return normalized;
 }
 
-async function countPullRevisions(api, pr, marker, commitCache) {
+async function countPullRevisions(api, pr, marker, commitCache, count = countRevisions) {
   const base = marker.revision_base_sha;
   if (base) {
     const head = pr.head.sha;
     const cwd = WORKSPACE();
-    if (base === head) return 0;
+    if (base === head) return count([]);
     ensureCommitsLocal(pr, [head, base], cwd);
     if (hasLocalCommit(head, cwd)) {
       if (!hasLocalCommit(base, cwd)) {
@@ -187,7 +201,7 @@ async function countPullRevisions(api, pr, marker, commitCache) {
         throw new Error(`PR #${pr.number} 的当前提交无法追溯到初始 SHA ${base}，请检查分支历史后重试`);
       }
       const commits = runGit(['log', '--first-parent', '--ancestry-path', '--format=%B%x00', `${base}..${head}`], { cwd });
-      return countRevisions(commits.split('\0'));
+      return count(commits.split('\0'));
     }
     const rows = await fetchPullCommitsOnce(api, pr, commitCache);
     if (rows) {
@@ -202,7 +216,7 @@ async function countPullRevisions(api, pr, marker, commitCache) {
           messages.push(row.commit?.message || '');
           cur = firstParentSha(row);
         }
-        if (cur === base) return countRevisions(messages);
+        if (cur === base) return count(messages);
       }
     }
     throw new Error(`PR #${pr.number} 的当前提交无法追溯到初始 SHA ${base}，请检查分支历史后重试`);
@@ -210,7 +224,11 @@ async function countPullRevisions(api, pr, marker, commitCache) {
   // 已有 PR 没有创建时的 SHA，沿用原提交记录，避免升级时重置额度。
   const commits = (await fetchPullCommitsOnce(api, pr, commitCache)) || [];
   const messages = new Map(commits.map(({ sha, commit }) => [sha, commit?.message || '']));
-  return countRevisions([...messages.values()]);
+  return count([...messages.values()]);
+}
+
+async function countPullRevisionKinds(api, pr, marker, commitCache) {
+  return countPullRevisions(api, pr, marker, commitCache, countRevisionKinds);
 }
 
 export const PREVIOUS_COMMIT_LOOKUP_LIMIT = 50;
@@ -933,12 +951,14 @@ async function designSupplementRequest({ api, config, pr, headSha, contract }) {
       || pr.head?.repo?.full_name !== process.env.GITHUB_REPOSITORY) {
     throw new Error('设计补修只支持本仓以 main 为基线的开放纳管设计 PR');
   }
-  const revisionsUsed = await countPullRevisions(api, pr, management.marker);
-  if (config.max_auto_revisions !== 2 || revisionsUsed !== 2) {
-    throw new Error('设计补修须已用完默认两次自动修订，且尚未发布补修');
+  const revisionKinds = await countPullRevisionKinds(api, pr, management.marker);
+  if (config.max_auto_revisions !== 2 || revisionKinds.auto !== 2 || revisionKinds.supplement !== 0) {
+    throw new Error(`设计补修须已用完两次自动修订且尚未发布补修（自动 ${revisionKinds.auto}/2，补修 ${revisionKinds.supplement}/1）`);
   }
   const reviewers = legalReviewers(management.builder);
   const blocking = [];
+  const sources = {};
+  const verdicts = {};
   let approved = false;
   for (const reviewer of reviewers) {
     const found = await api.findReceipt({
@@ -953,11 +973,19 @@ async function designSupplementRequest({ api, config, pr, headSha, contract }) {
     });
     if (!found.ok) throw new Error(`设计补修尚缺 ${reviewer} 对当前提交的有效回执`);
     const receipt = found.receipt;
+    sources[reviewer] = headSha;
+    verdicts[reviewer] = receipt.verdict;
     if (receipt.verdict === 'APPROVE' && receipt.blocking.length === 0) approved = true;
     blocking.push(...receipt.blocking.map((item) => ({ reviewer, ...item })));
   }
   if (!approved || !blocking.length) throw new Error('设计补修须至少一方批准且仍有阻塞');
-  return { management, reviewers, revisionsUsed, blocking };
+  return {
+    management,
+    reviewers,
+    revisionsUsed: revisionKinds.total,
+    blocking,
+    previousReview: { sha: headSha, sources, blocking, verdicts },
+  };
 }
 
 export async function prepare(args, options = {}) {
@@ -1024,10 +1052,11 @@ export async function prepare(args, options = {}) {
     if (args.builder || args['full-review']) throw new Error('设计补修沿用原 Builder 与当前回执');
     const pr = await api.getPull(prNumber);
     const contract = String(args.contract || '').trim();
-    const { management, reviewers, revisionsUsed, blocking } = await designSupplementRequest({
+    const { management, reviewers, revisionsUsed, blocking, previousReview } = await designSupplementRequest({
       api, config, pr, headSha: args['head-sha'], contract,
     });
     const issue = await api.getIssue(management.issue_number);
+    const { verdicts: previousReviewVerdicts, ...publicPreviousReview } = previousReview;
     Object.assign(context, {
       phase: 'design',
       builder: management.builder,
@@ -1043,6 +1072,8 @@ export async function prepare(args, options = {}) {
       reviewers,
       existing_reviewers: [],
       revisions_used: revisionsUsed,
+      previous_review: publicPreviousReview,
+      previous_review_verdicts: previousReviewVerdicts,
       design_supplement: { contract, blocking },
     });
     writeFileSync(join(ensureDir(dirname(contextOut)), 'revision-request.json'), `${JSON.stringify({
