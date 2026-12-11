@@ -1173,23 +1173,54 @@ function retainModelInventory(previous, current) {
   return { at: current.at, providers };
 }
 
-const authContextV2 = (inventory) => JSON.stringify(['claude', 'codex', 'agy', 'opencode'].map((id) => {
+const AUTH_CONTEXT_PROVIDERS = ['claude', 'codex', 'agy', 'opencode'];
+
+// 只比较当前配置实际使用的提供方：新增未使用的订阅/账号不应暂停既有配置。
+const usedRunnerTypes = (config) => {
+  const used = new Set();
+  if (config?.protocol === 2) {
+    const refs = [config.host?.bindingRef, config.finalReview?.bindingRef,
+      ...(Array.isArray(config.council?.seats) ? config.council.seats.map((s) => s?.bindingRef) : [])];
+    for (const ref of refs) {
+      if (!ref) continue;
+      const binding = config.bindings?.[ref];
+      if (binding && typeof binding === 'object') used.add(binding.runnerType || 'claude');
+    }
+  } else if (Array.isArray(config?.rows)) {
+    for (const row of config.rows) if (typeof row?.provider === 'string') used.add(row.provider);
+  }
+  const valid = AUTH_CONTEXT_PROVIDERS.filter((id) => used.has(id));
+  return valid.length ? valid : null;
+};
+
+const authContextV2 = (inventory, config) => JSON.stringify((usedRunnerTypes(config) || AUTH_CONTEXT_PROVIDERS).map((id) => {
   const p = inventory?.providers?.[id] || {};
   return [id, ...['account', 'auth', 'plan', 'project', 'location'].map((key) => p[key] || '')];
 }));
 
-const authContextV1 = (inventory) => JSON.stringify(['claude', 'codex', 'agy'].map((id) => {
+const authContextV1 = (inventory, config) => JSON.stringify((usedRunnerTypes(config) || ['claude', 'codex', 'agy']).map((id) => {
   const p = inventory?.providers?.[id] || {};
   return [id, ...['account', 'auth', 'plan', 'project', 'location'].map((key) => p[key] || '')];
 }));
 
 const changedContext = (before, after) => {
   try {
-    const previous = JSON.parse(before), current = JSON.parse(after);
-    return current.some((fields, i) => fields.some((value, j) => j > 0 && value && previous[i]?.[j] && value !== previous[i][j]));
+    const previous = new Map(JSON.parse(before).map((fields) => [fields[0], fields]));
+    return JSON.parse(after).some((fields) => {
+      const old = previous.get(fields[0]);
+      return fields.some((value, i) => i > 0 && value && old?.[i] && value !== old[i]);
+    });
   } catch {
     return false;
   }
+};
+
+// 读取时按当前配置实际使用的提供方重算，避免历史遗留的误置位继续阻断领取。
+const needsRevalidationNow = (state) => {
+  if (!state.needsRevalidation) return false;
+  if (!state.activeContext || !state.inventory) return true;
+  const ctxFn = state.active?.protocol === 2 ? authContextV2 : authContextV1;
+  return changedContext(state.activeContext, ctxFn(state.inventory, state.active));
 };
 
 export function createDiscussionModels(db, { audit }) {
@@ -1315,7 +1346,7 @@ export function createDiscussionModels(db, { audit }) {
       primaryDefaultChanged = primary && (primary.model !== deployed.model || primary.effort !== deployed.effort);
     }
     const maintenanceMode = getMaintenanceGate().mode;
-    return { ...state, capable: capable(), host, primaryDefaultChanged, maintenanceMode,
+    return { ...state, needsRevalidation: needsRevalidationNow(state), capable: capable(), host, primaryDefaultChanged, maintenanceMode,
       registeredRoutes: validateCompatibleRoutes(loadRegisteredRoutes()).map((r) => ({ id: r.id, name: r.name || r.id, version: r.version, models: r.models })) };
   };
 
@@ -1606,7 +1637,7 @@ export function createDiscussionModels(db, { audit }) {
           }
           state.active = structuredClone(candidate.config);
           state.active.configDigest = candDigest;
-          state.activeContext = isV2 ? authContextV2(currentInventory) : authContextV1(currentInventory);
+          state.activeContext = isV2 ? authContextV2(currentInventory, candidate.config) : authContextV1(currentInventory, candidate.config);
           state.needsRevalidation = false;
           audit('worker', 'settings.discussion-models.activate', state.active.id || state.active.configId, {});
         }
@@ -1614,9 +1645,8 @@ export function createDiscussionModels(db, { audit }) {
         state.refresh = null;
         const activeId = state.active?.configId || state.active?.id;
         const ctxFn = state.active?.protocol === 2 ? authContextV2 : authContextV1;
-        if (activeId !== 'baseline-default' && activeId !== 'default' && state.activeContext
-            && changedContext(state.activeContext, ctxFn(currentInventory))) {
-          state.needsRevalidation = true;
+        if (activeId !== 'baseline-default' && activeId !== 'default' && state.activeContext) {
+          state.needsRevalidation = changedContext(state.activeContext, ctxFn(currentInventory, state.active));
         }
       }
 

@@ -478,6 +478,76 @@ test('v2 协议支持 7 角色独立配置与 OpenCode runner 支持', () => {
   } finally { db.close(); }
 });
 
+test('账号变化只比较当前配置实际使用的提供方', () => {
+  const { db, models } = fixture();
+  try {
+    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol: 2 } }));
+    const form = (over = {}) => ({
+      protocol: 2, revision: models.info().changeId,
+      host_runner: 'claude', host_model: 'claude-sonnet-5-5', host_effort: 'high',
+      'primary-chair_runner': 'claude', 'primary-chair_model': 'claude-sonnet-5-5', 'primary-chair_effort': 'high',
+      skeptic_runner: 'codex', skeptic_model: 'gpt-6.1-sol', skeptic_effort: 'high',
+      advisor_runner: 'agy', advisor_model: 'gemini-4-neon-medium', advisor_effort: 'medium',
+      verifier_runner: 'claude', verifier_model: 'claude-opus-5-5', verifier_effort: 'high',
+      'secondary-chair_runner': 'codex', 'secondary-chair_model': 'gpt-6-sol', 'secondary-chair_effort': 'medium',
+      'final-review_runner': 'codex', 'final-review_model': 'gpt-6.1-sol', 'final-review_effort': 'high',
+      ...over,
+    });
+    const v2Passed = ROLES_V2.map((r) => ({ id: r.id, status: 'passed', method: 'list', reason: 'ok' }));
+    const baseInventory = { providers: {
+      claude: { status: 'ok', account: 'claude@example.com', auth: 'oauth', plan: 'max' },
+      codex: { status: 'ok', account: 'codex@example.com', auth: 'chatgpt', plan: 'plus' },
+      agy: { status: 'ok', account: '', auth: '', plan: '' },
+    } };
+    const opencode = (account) => ({ status: 'ok', account, auth: 'API Key（已保存）', plan: 'OpenCode Go 订阅（等级未提供）' });
+    const activate = (cfg, inventory = baseInventory) => {
+      models.save(cfg, 'admin');
+      models.finish({ ...models.claim({ protocol: 2 }), inventory, results: v2Passed });
+    };
+
+    // 当前配置不使用 OpenCode：新增 GLM 订阅只改变未使用提供方的账号上下文，不应阻断领取
+    activate(form());
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 2 }), inventory: { providers: {
+      ...baseInventory.providers, opencode: opencode('OpenCode Go、Zhipu AI Coding Plan'),
+    } } });
+    assert.equal(models.info().needsRevalidation, false, '未使用提供方的账号变化不应触发重验');
+
+    // 历史遗留的误置位：实际使用的提供方未变化时，刷新应自动清除
+    const raw = JSON.parse(db.getMeta('discussion_execution_settings_v2'));
+    raw.needsRevalidation = true;
+    db.setMeta('discussion_execution_settings_v2', JSON.stringify(raw));
+    assert.equal(models.info().needsRevalidation, false, '读取时按当前使用方重算，历史遗留标记不应继续阻断');
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 2 }), inventory: baseInventory });
+    assert.equal(models.info().needsRevalidation, false, '当前使用方未变化时应清除遗留的重验标记');
+
+    // 实际使用的提供方变化仍须重验
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 2 }), inventory: { providers: {
+      ...baseInventory.providers, opencode: opencode('OpenCode Go、Zhipu AI Coding Plan'),
+      claude: { ...baseInventory.providers.claude, account: 'other@example.com' },
+    } } });
+    assert.equal(models.info().needsRevalidation, true);
+    activate(form());
+    assert.equal(models.info().needsRevalidation, false);
+
+    // 配置实际使用 OpenCode 后，GLM 账号变化必须重验
+    activate(form({ verifier_runner: 'opencode', verifier_model: 'zhipuai-coding-plan/glm-5.4', verifier_effort: '' }),
+      { providers: { ...baseInventory.providers, opencode: opencode('OpenCode Go') } });
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 2 }), inventory: { providers: {
+      ...baseInventory.providers, opencode: opencode('OpenCode Go'),
+    } } });
+    assert.equal(models.info().needsRevalidation, false);
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 2 }), inventory: { providers: {
+      ...baseInventory.providers, opencode: opencode('OpenCode Go、Zhipu AI Coding Plan'),
+    } } });
+    assert.equal(models.info().needsRevalidation, true);
+  } finally { db.close(); }
+});
+
 test('OpenCode Go 保存、校验领取和议题冻结使用完整模型 ID 及真实来源', () => {
   const { db, models, online } = fixture();
   try {
