@@ -5,7 +5,6 @@ import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { createPushNotifier } from '../../src/lib/pushplus.js';
 import { BUILTIN_RULES } from '../../src/lib/rules-builtin.js';
-import { applyDecisions, compileRules, scan } from '../../src/lib/scanner.js';
 import { GitHubApi, parseArgs, truncate } from './tri-agent-lib.mjs';
 
 const messages = {
@@ -27,7 +26,10 @@ const messages = {
   ci_fix_exhausted: ['本轮连续 CI 自动修复已达上限（2/2）', '连续 2 次 CI 自修后仍未转绿，已停止自修并跳过双审；请维护者人工修复 CI 后执行 review_pr。'],
 };
 
-function builderReason(file) {
+// 本模块被 tri-agent-auto、runner-queue、gate 等不执行 npm ci 的工作流直接以 node 加载，
+// 静态 import 链不得触及任何 npm 包。scanner.js 经 inline-images 依赖 markdown-it，
+// 只能在使用处动态加载；加载失败时退回兜底文案，绝不发布未经完整脱敏扫描的理由。
+async function builderReason(file) {
   const fallback = '未提供可显示的理由，请查看运行记录。';
   if (!file) return fallback;
   try {
@@ -39,6 +41,7 @@ function builderReason(file) {
     const plain = stripVTControlCharacters(raw).replace(/[\p{Cc}\p{Cf}]/gu, ' ')
       .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, '[已脱敏]')
       .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s]+/gi, '[链接已隐藏]');
+    const { applyDecisions, compileRules, scan } = await import('../../src/lib/scanner.js');
     const rules = compileRules(BUILTIN_RULES.map(({ key }, id) => ({
       id, builtin_key: key, kind: 'builtin', action: 'mask', enabled: true,
     })));
@@ -85,7 +88,7 @@ export async function notifyAutomation({
       && row.user.login === 'github-actions[bot]' && row.body?.startsWith(`${marker}\n`));
     if (seen) return false;
     // 一次诊断只登记一次。即使 PushPlus 超时且送达未知，重跑也不重复推送。
-    const reason = kind === 'no_changes' ? `\n\nBuilder 理由 · ${builderReason(reasonFile)}` : '';
+    const reason = kind === 'no_changes' ? `\n\nBuilder 理由 · ${await builderReason(reasonFile)}` : '';
     await api.commentIssue(id, `${marker}\n${title}。${advice}${reason}${runUrl ? ` [运行记录](${runUrl})` : ''}`);
     if (!notifier) return true;
     await notifier.send({ title, content: [title, advice, link, issueLink, commitLink, runUrl].filter(Boolean).join('\n') },
