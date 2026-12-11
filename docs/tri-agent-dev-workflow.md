@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.59.1 · 更新日期 2026-12-09 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-09；上行为项目版本日期。
+> 版本 v1.62.1 · 更新日期 2026-12-11 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-11；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -324,13 +324,14 @@ scripts/ci/
   tri-agent-control.mjs          prepare / render-prompt / publish / archive / dispatch-review
   check-tri-agent-gate.mjs       门禁裁决
   check-design-docs.mjs          方案文档专项检查
-  tri-agent-notify.mjs           研发卡点、CI 自修硬停与交接阻塞通知
+  tri-agent-notify.mjs           研发卡点、CI 自修硬停与交接阻塞通知；静态 import 零 npm 依赖——tri-agent-auto/runner-queue/gate 全部 Job 与 dev 的 prepare、publish、publish-ci-fix、archive、publish-revision、dispatch-review、wait-ci、卡点通知 Job 都不执行 `npm ci` 直接运行 scripts/ci 入口（涉及 tri-agent-control.mjs 与 tri-agent-ci-gate.mjs），站点侧 npm 依赖（如 scanner.js 的 markdown-it）只能在使用处动态加载并提供失败降级，`test/tri-agent-ci-deps.test.js` 守护该约束。长期取舍：通知 Job 无依赖运行，`no_changes` 的 Builder 理由在无依赖环境显示「理由未完成脱敏扫描」降级文案（恢复理由需将 scanner 对 inline-images 的依赖惰性化）
   verify-deploy-issues.mjs       部署后健康核验与精准关单
   run-agent.sh                   三家订阅 CLI 无头适配（退出码 0/10/11）
 test/
   tri-agent-gate.test.js
   tri-agent-auto.test.js
   tri-agent-convergence.test.js
+  tri-agent-ci-deps.test.js
   verify-deploy-issues.test.js
   run-agent.test.js
 ```
@@ -338,7 +339,7 @@ test/
 常用本地校验：
 
 ```bash
-node --test test/tri-agent-gate.test.js test/tri-agent-auto.test.js test/tri-agent-convergence.test.js test/verify-deploy-issues.test.js test/run-agent.test.js
+node --test test/tri-agent-gate.test.js test/tri-agent-auto.test.js test/tri-agent-convergence.test.js test/tri-agent-ci-deps.test.js test/verify-deploy-issues.test.js test/run-agent.test.js
 node scripts/ci/check-tri-agent-gate.mjs --pr 456 --sha <40位SHA> --no-post
 node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 ```

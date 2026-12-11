@@ -5,7 +5,6 @@ import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { createPushNotifier } from '../../src/lib/pushplus.js';
 import { BUILTIN_RULES } from '../../src/lib/rules-builtin.js';
-import { applyDecisions, compileRules, scan } from '../../src/lib/scanner.js';
 import { GitHubApi, parseArgs, truncate } from './tri-agent-lib.mjs';
 
 const messages = {
@@ -27,18 +26,29 @@ const messages = {
   ci_fix_exhausted: ['本轮连续 CI 自动修复已达上限（2/2）', '连续 2 次 CI 自修后仍未转绿，已停止自修并跳过双审；请维护者人工修复 CI 后执行 review_pr。'],
 };
 
-function builderReason(file) {
+// 本模块被 tri-agent-auto、runner-queue、gate 等不执行 npm ci 的工作流直接以 node 加载，
+// 静态 import 链不得触及任何 npm 包。scanner.js 经 inline-images 依赖 markdown-it 等
+// npm 包，只能在使用处动态加载；加载失败时不得发布未经完整脱敏扫描的理由。
+async function builderReason(file) {
+  // 两类兜底分开表达：「文件缺失或无内容」与「内容存在但本环境无法安全脱敏」。
   const fallback = '未提供可显示的理由，请查看运行记录。';
+  const unscannable = '理由未完成脱敏扫描，请查看运行记录。';
   if (!file) return fallback;
+  let plain;
   try {
     const stat = lstatSync(file);
     if (!stat.isFile() || stat.size > 8192) return fallback;
     const line = readFileSync(file, 'utf8').trimEnd();
     const raw = line.match(/^NO_CHANGES_REASON:[ \t]*(.+)$/u)?.[1];
     if (!raw) return fallback;
-    const plain = stripVTControlCharacters(raw).replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+    plain = stripVTControlCharacters(raw).replace(/[\p{Cc}\p{Cf}]/gu, ' ')
       .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, '[已脱敏]')
       .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s]+/gi, '[链接已隐藏]');
+  } catch {
+    return fallback;
+  }
+  try {
+    const { applyDecisions, compileRules, scan } = await import('../../src/lib/scanner.js');
     const rules = compileRules(BUILTIN_RULES.map(({ key }, id) => ({
       id, builtin_key: key, kind: 'builtin', action: 'mask', enabled: true,
     })));
@@ -49,7 +59,8 @@ function builderReason(file) {
     const safe = content.replace(/[<>&@`*_~#\[\]\\]/g, ' ').replace(/\s+/g, ' ').trim();
     return safe ? truncate(safe, 180) : fallback;
   } catch {
-    return fallback;
+    // 无 node_modules 等环境加载失败：原文不发布，理由整体降级并说明原因。
+    return unscannable;
   }
 }
 
@@ -85,7 +96,7 @@ export async function notifyAutomation({
       && row.user.login === 'github-actions[bot]' && row.body?.startsWith(`${marker}\n`));
     if (seen) return false;
     // 一次诊断只登记一次。即使 PushPlus 超时且送达未知，重跑也不重复推送。
-    const reason = kind === 'no_changes' ? `\n\nBuilder 理由 · ${builderReason(reasonFile)}` : '';
+    const reason = kind === 'no_changes' ? `\n\nBuilder 理由 · ${await builderReason(reasonFile)}` : '';
     await api.commentIssue(id, `${marker}\n${title}。${advice}${reason}${runUrl ? ` [运行记录](${runUrl})` : ''}`);
     if (!notifier) return true;
     await notifier.send({ title, content: [title, advice, link, issueLink, commitLink, runUrl].filter(Boolean).join('\n') },
