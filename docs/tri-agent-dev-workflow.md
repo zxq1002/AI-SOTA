@@ -324,7 +324,7 @@ scripts/ci/
   tri-agent-control.mjs          prepare / render-prompt / publish / archive / dispatch-review
   check-tri-agent-gate.mjs       门禁裁决
   check-design-docs.mjs          方案文档专项检查
-  tri-agent-notify.mjs           研发卡点、CI 自修硬停与交接阻塞通知；静态 import 零 npm 依赖——多个工作流（tri-agent-auto、runner-queue、通知 Job、gate）不执行 `npm ci` 直接运行 scripts/ci 入口，站点侧 npm 依赖（如 scanner.js 的 markdown-it）只能在使用处动态加载并提供失败降级，`test/tri-agent-ci-deps.test.js` 守护该约束
+  tri-agent-notify.mjs           研发卡点、CI 自修硬停与交接阻塞通知；静态 import 零 npm 依赖——tri-agent-auto/runner-queue/gate 全部 Job 与 dev 的 prepare、publish、publish-ci-fix、archive、publish-revision、dispatch-review、wait-ci、卡点通知 Job 都不执行 `npm ci` 直接运行 scripts/ci 入口（涉及 tri-agent-control.mjs 与 tri-agent-ci-gate.mjs），站点侧 npm 依赖（如 scanner.js 的 markdown-it）只能在使用处动态加载并提供失败降级，`test/tri-agent-ci-deps.test.js` 守护该约束。长期取舍：通知 Job 无依赖运行，`no_changes` 的 Builder 理由在无依赖环境显示「理由未完成脱敏扫描」降级文案（恢复理由需将 scanner 对 inline-images 的依赖惰性化）
   verify-deploy-issues.mjs       部署后健康核验与精准关单
   run-agent.sh                   三家订阅 CLI 无头适配（退出码 0/10/11）
 test/

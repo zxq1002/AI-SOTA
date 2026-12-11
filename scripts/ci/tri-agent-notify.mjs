@@ -27,20 +27,27 @@ const messages = {
 };
 
 // 本模块被 tri-agent-auto、runner-queue、gate 等不执行 npm ci 的工作流直接以 node 加载，
-// 静态 import 链不得触及任何 npm 包。scanner.js 经 inline-images 依赖 markdown-it，
-// 只能在使用处动态加载；加载失败时退回兜底文案，绝不发布未经完整脱敏扫描的理由。
+// 静态 import 链不得触及任何 npm 包。scanner.js 经 inline-images 依赖 markdown-it 等
+// npm 包，只能在使用处动态加载；加载失败时不得发布未经完整脱敏扫描的理由。
 async function builderReason(file) {
+  // 两类兜底分开表达：「文件缺失或无内容」与「内容存在但本环境无法安全脱敏」。
   const fallback = '未提供可显示的理由，请查看运行记录。';
+  const unscannable = '理由未完成脱敏扫描，请查看运行记录。';
   if (!file) return fallback;
+  let plain;
   try {
     const stat = lstatSync(file);
     if (!stat.isFile() || stat.size > 8192) return fallback;
     const line = readFileSync(file, 'utf8').trimEnd();
     const raw = line.match(/^NO_CHANGES_REASON:[ \t]*(.+)$/u)?.[1];
     if (!raw) return fallback;
-    const plain = stripVTControlCharacters(raw).replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+    plain = stripVTControlCharacters(raw).replace(/[\p{Cc}\p{Cf}]/gu, ' ')
       .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, '[已脱敏]')
       .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s]+/gi, '[链接已隐藏]');
+  } catch {
+    return fallback;
+  }
+  try {
     const { applyDecisions, compileRules, scan } = await import('../../src/lib/scanner.js');
     const rules = compileRules(BUILTIN_RULES.map(({ key }, id) => ({
       id, builtin_key: key, kind: 'builtin', action: 'mask', enabled: true,
@@ -52,7 +59,8 @@ async function builderReason(file) {
     const safe = content.replace(/[<>&@`*_~#\[\]\\]/g, ' ').replace(/\s+/g, ' ').trim();
     return safe ? truncate(safe, 180) : fallback;
   } catch {
-    return fallback;
+    // 无 node_modules 等环境加载失败：原文不发布，理由整体降级并说明原因。
+    return unscannable;
   }
 }
 
