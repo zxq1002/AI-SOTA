@@ -300,6 +300,55 @@ test('Council 席位绑定 GLM Coding Plan 时，翻译解读的 OpenCode Runner
   assert.equal(oc.binding.canonicalOriginKey, 'zhipu:glm');
 });
 
+test('未分配 OpenCode 席位时，审批 Runner 优先使用 CLI 默认模型而不是目录首条', () => {
+  const worker = { agents: { claude: '1', codex: '1', agy: '1', opencode: '1' } };
+  const info = (opencode) => ({
+    active: null,
+    inventory: { providers: { opencode: { status: 'ok', stale: false, ...opencode } } },
+  });
+  const models = [{ id: 'opencode-go/beam-contributor', efforts: [] }, { id: 'opencode-go/deepseek-v4.1-flash', efforts: [] }];
+
+  // 目录首条是 Beam Contributor，但 OpenCode 默认模型为 DeepSeek；目录未声明档位时不传历史 max
+  let oc = resolveInterpretationRunners({
+    discussionModels: { info: () => info({ defaultModel: 'opencode-go/deepseek-v4.1-flash', defaultEffort: 'max', models }) },
+    worker,
+  }).find((x) => x.runnerType === 'opencode');
+  assert.equal(oc.enabled, true);
+  assert.equal(oc.source, 'inventory');
+  assert.equal(oc.binding.modelId, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(oc.binding.effort, null);
+  assert.equal(oc.binding.originVendor, 'deepseek');
+  assert.equal(oc.binding.modelFamily, 'deepseek');
+
+  // 目录明确声明支持档位时才采用默认档位
+  oc = resolveInterpretationRunners({
+    discussionModels: { info: () => info({ defaultModel: 'opencode-go/deepseek-v4.1-flash', defaultEffort: 'max',
+      models: [{ id: 'opencode-go/beam-contributor', efforts: [] }, { id: 'opencode-go/deepseek-v4.1-flash', efforts: ['max'] }] }) },
+    worker,
+  }).find((x) => x.runnerType === 'opencode');
+  assert.equal(oc.binding.modelId, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(oc.binding.effort, 'max');
+
+  // 默认模型不在当前目录时回退目录首条，避免冻结一个已不可用的模型
+  oc = resolveInterpretationRunners({
+    discussionModels: { info: () => info({ defaultModel: 'opencode-go/not-listed', defaultEffort: 'max', models }) },
+    worker,
+  }).find((x) => x.runnerType === 'opencode');
+  assert.equal(oc.enabled, true);
+  assert.equal(oc.binding.modelId, 'opencode-go/beam-contributor');
+  assert.equal(oc.binding.effort, null);
+
+  // 默认模型在目录中但来源未获批准时，回退到目录首条且不继承原档位
+  oc = resolveInterpretationRunners({
+    discussionModels: { info: () => info({ defaultModel: 'unregistered-gateway/glm-5.4', defaultEffort: 'max',
+      models: [{ id: 'unregistered-gateway/glm-5.4', efforts: ['max'] }, { id: 'opencode-go/beam-contributor', efforts: [] }] }) },
+    worker,
+  }).find((x) => x.runnerType === 'opencode');
+  assert.equal(oc.enabled, true);
+  assert.equal(oc.binding.modelId, 'opencode-go/beam-contributor');
+  assert.equal(oc.binding.effort, null);
+});
+
 test('OpenCode 登录多个提供方时，翻译解读 Runner 按席位优先级取绑定，并沿用该席位自己的提供方', () => {
   const discussionModels = {
     info: () => ({

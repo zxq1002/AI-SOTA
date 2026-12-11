@@ -134,11 +134,20 @@ test('旧议题缺少快照时要求恢复；恢复后不能再替换', () => {
 test('元数据只保存白名单字段，目录限制大小，刷新不改变有效配置', () => {
   const { db, models } = fixture();
   try {
-    const cleaned = cleanModelInventory({ secret: 'TOKEN', providers: { codex: { account: '<script>x</script>', token: 'TOKEN', status: 'ok',
-      models: [{ id: 'gpt-6-sol', name: 'name', apiKey: 'TOKEN', efforts: ['high', 'ultra'] }, { id: 'bad;cmd' }] } } });
+    const cleaned = cleanModelInventory({ secret: 'TOKEN', providers: {
+      codex: { account: '<script>x</script>', token: 'TOKEN', status: 'ok',
+        models: [{ id: 'gpt-6-sol', name: 'name', apiKey: 'TOKEN', efforts: ['high', 'ultra'] }, { id: 'bad;cmd' }] },
+      opencode: { status: 'ok', defaultModel: 'opencode-go/deepseek-v4.1-flash', defaultEffort: 'max',
+        models: [{ id: 'opencode-go/beam-contributor' }, { id: 'opencode-go/deepseek-v4.1-flash' }] },
+    } });
     assert.ok(!JSON.stringify(cleaned).includes('TOKEN'));
     assert.deepEqual(cleaned.providers.codex.models[0].efforts, ['high']);
     assert.equal(cleaned.providers.codex.models.length, 1);
+    assert.equal(cleaned.providers.opencode.defaultModel, 'opencode-go/deepseek-v4.1-flash');
+    assert.equal(cleaned.providers.opencode.defaultEffort, 'max');
+    assert.equal(cleanModelInventory({ providers: { opencode: { status: 'ok', defaultModel: 'bad;cmd', defaultEffort: 'ultra' } } })
+      .providers.opencode.defaultModel, '');
+    assert.equal(cleanModelInventory({ providers: { opencode: { status: 'ok', defaultEffort: 'ultra' } } }).providers.opencode.defaultEffort, null);
     models.refresh('a'); const job = models.claim({ protocol: 1 });
     models.finish({ ...job, inventory: { providers: { codex: { account: 'admin@example.com', plan: 'plus', status: 'ok' } } } });
     assert.equal(models.info().inventory.providers.codex.plan, 'plus');
