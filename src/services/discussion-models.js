@@ -1203,15 +1203,27 @@ const authContextV1 = (inventory, config) => JSON.stringify((usedRunnerTypes(con
   return [id, ...['account', 'auth', 'plan', 'project', 'location'].map((key) => p[key] || '')];
 }));
 
-const changedContext = (before, after) => {
+const compareAuthContext = (before, after) => {
+  // 三态比较：changed / same / unknown。空值不能证明账号已恢复，按 unknown 保留已有拦截。
   try {
     const previous = new Map(JSON.parse(before).map((fields) => [fields[0], fields]));
-    return JSON.parse(after).some((fields) => {
+    let unknown = false;
+    for (const fields of JSON.parse(after)) {
       const old = previous.get(fields[0]);
-      return fields.some((value, i) => i > 0 && value && old?.[i] && value !== old[i]);
-    });
+      if (!Array.isArray(old)) return 'unknown';
+      for (let i = 1; i < fields.length; i += 1) {
+        const current = fields[i];
+        const prior = old[i];
+        if (current && prior) {
+          if (current !== prior) return 'changed';
+        } else if (current || prior) {
+          unknown = true;
+        }
+      }
+    }
+    return unknown ? 'unknown' : 'same';
   } catch {
-    return false;
+    return 'unknown';
   }
 };
 
@@ -1220,7 +1232,7 @@ const needsRevalidationNow = (state) => {
   if (!state.needsRevalidation) return false;
   if (!state.activeContext || !state.inventory) return true;
   const ctxFn = state.active?.protocol === 2 ? authContextV2 : authContextV1;
-  return changedContext(state.activeContext, ctxFn(state.inventory, state.active));
+  return compareAuthContext(state.activeContext, ctxFn(state.inventory, state.active)) !== 'same';
 };
 
 export function createDiscussionModels(db, { audit }) {
@@ -1647,7 +1659,10 @@ export function createDiscussionModels(db, { audit }) {
         const ctxFn = state.active?.protocol === 2 ? authContextV2 : authContextV1;
         if (activeId !== 'baseline-default' && activeId !== 'default' && state.activeContext) {
           // 使用合并保留后的 state.inventory：单次刷新失败或局部提供方异常时，不得丢掉已捕获的账号变化。
-          state.needsRevalidation = changedContext(state.activeContext, ctxFn(state.inventory, state.active));
+          const verdict = compareAuthContext(state.activeContext, ctxFn(state.inventory, state.active));
+          if (verdict === 'changed') state.needsRevalidation = true;
+          else if (verdict === 'same') state.needsRevalidation = false;
+          // unknown：新盘点缺少账号信息，保留已有标志，不能据此解除拦截。
         }
       }
 

@@ -198,6 +198,10 @@ test('账号明确变化后须重验；查询缺失不冒称账号变化', () =>
     assert.equal(models.info().needsRevalidation, true);
     models.refresh('a'); models.finish({ ...models.claim({ protocol: 1 }), failed: true, inventory: {} });
     assert.equal(models.info().needsRevalidation, true, 'v1 失败刷新同样必须保留已捕获的账号变化');
+    models.refresh('a'); models.finish({ ...models.claim({ protocol: 1 }), inventory: { providers: { codex: { status: 'ok' } } } });
+    assert.equal(models.info().needsRevalidation, true, 'v1 状态正常但缺少账号字段时必须保留已捕获的变化');
+    models.refresh('a'); models.finish({ ...models.claim({ protocol: 1 }), inventory: { providers: { codex: { status: 'unauthenticated', auth: 'none' } } } });
+    assert.equal(models.info().needsRevalidation, true, 'v1 未认证且账号字段为空时必须保留已捕获的变化');
     models.save(input(models), 'admin');
     models.finish({ ...models.claim({ protocol: 1 }), results: passed(), inventory });
     assert.equal(models.info().needsRevalidation, false);
@@ -539,6 +543,12 @@ test('账号变化只比较当前配置实际使用的提供方', () => {
     models.refresh('a');
     models.finish({ ...models.claim({ protocol: 2 }), inventory: { providers: { claude: { status: 'error' } } } });
     assert.equal(models.info().needsRevalidation, true, '提供方异常且无账号数据时必须保留已捕获的变化');
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 2 }), inventory: { providers: { claude: { status: 'ok' } } } });
+    assert.equal(models.info().needsRevalidation, true, '状态正常但缺少账号字段时必须保留已捕获的变化');
+    models.refresh('a');
+    models.finish({ ...models.claim({ protocol: 2 }), inventory: { providers: { claude: { status: 'unauthenticated', auth: 'none' } } } });
+    assert.equal(models.info().needsRevalidation, true, '未认证且账号字段为空时必须保留已捕获的变化');
 
     activate(form());
     assert.equal(models.info().needsRevalidation, false);
