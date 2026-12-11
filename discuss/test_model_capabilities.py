@@ -339,42 +339,46 @@ class SnapshotTests(unittest.TestCase):
     def test_opencode_defaults_reads_model_state_without_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state = root / 'state' / 'opencode'
-            state.mkdir(parents=True)
-            config = root / 'config' / 'opencode'
-            config.mkdir(parents=True)
-            cwd = root / 'proj'
-            cwd.mkdir()
+            state = root / 'opencode'
+            state.mkdir()
             (state / 'model.json').write_text(json.dumps({
                 'recent': [{'providerID': 'opencode-go', 'modelID': 'deepseek-v4.1-flash'}],
-                'variant': {'opencode-go/deepseek-v4.1-flash': 'max'},
+                'variant': {'opencode-go/deepseek-v4.1-flash': 'max', 'zhipuai-coding-plan/glm-5.4': 'high'},
             }), encoding='utf-8')
-            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'),
-                             ('opencode-go/deepseek-v4.1-flash', 'max'))
+            empty_config = (0, '[]')
 
-            # 显式配置的默认模型优先于最近选择；支持 JSONC 注释
-            (config / 'opencode.jsonc').write_text(
-                '{\n  // 站点默认\n  "model": "zhipuai-coding-plan/glm-5.4"\n}\n', encoding='utf-8')
-            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'),
-                             ('zhipuai-coding-plan/glm-5.4', None))
+            # 无显式配置：回退状态文件最近选择
+            with patch.object(cap, 'command', return_value=empty_config):
+                self.assertEqual(cap.opencode_defaults('/', major=2, state_home=root),
+                                 ('opencode-go/deepseek-v4.1-flash', 'max'))
 
-            # 项目配置覆盖全局配置
-            (cwd / 'opencode.json').write_text(json.dumps({'model': {'providerID': 'opencode-go', 'model': 'deepseek-v4.1-flash'}}), encoding='utf-8')
-            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'),
-                             ('opencode-go/deepseek-v4.1-flash', 'max'))
+            # 显式配置优先于最近选择；CLI 自身处理 JSONC/父目录/.opencode 与管理配置
+            explicit = json.dumps([
+                {'type': 'document', 'info': {'model': {'providerID': 'global', 'model': 'a'}}},
+                {'type': 'document', 'info': {'model': {'providerID': 'zhipuai-coding-plan', 'model': 'glm-5.4'}}},
+            ])
+            with patch.object(cap, 'command', return_value=(0, explicit)) as cmd:
+                self.assertEqual(cap.opencode_defaults('/', major=2, state_home=root),
+                                 ('zhipuai-coding-plan/glm-5.4', 'high'))
+                self.assertIn('--standalone', cmd.call_args.args[0])
+                self.assertIn('debug', cmd.call_args.args[0])
 
-            (state / 'model.json').write_text(json.dumps({
-                'recent': [{'providerID': 'opencode-go', 'modelID': 'deepseek-v4.1-flash'}],
-                'variant': {'opencode-go/deepseek-v4.1-flash': 'ultra'},
-            }), encoding='utf-8')
-            (cwd / 'opencode.json').unlink()
-            (config / 'opencode.jsonc').unlink()
-            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'),
-                             ('opencode-go/deepseek-v4.1-flash', None))
-            (state / 'model.json').write_text(json.dumps({'recent': []}), encoding='utf-8')
-            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'), ('', None))
+            # 非零退出/坏 JSON/字符串形式配置
+            for bad in ((1, ''), (0, 'not-json'), (0, json.dumps([{'info': {'model': 'opencode-go/deepseek-v4.1-flash'}}]))):
+                with patch.object(cap, 'command', return_value=bad):
+                    self.assertEqual(cap.opencode_defaults('/', major=2, state_home=root),
+                                     ('opencode-go/deepseek-v4.1-flash', 'max'))
+
+            # v1 不读取显式配置，仍用状态文件
+            with patch.object(cap, 'command') as cmd:
+                self.assertEqual(cap.opencode_defaults('/', major=1, state_home=root),
+                                 ('opencode-go/deepseek-v4.1-flash', 'max'))
+                cmd.assert_not_called()
+
+            # 状态文件缺失或非法时不返回默认模型
             (state / 'model.json').write_text('not-json', encoding='utf-8')
-            self.assertEqual(cap.opencode_defaults(cwd, major=2, state_home=root / 'state', config_home=root / 'config'), ('', None))
+            with patch.object(cap, 'command', return_value=empty_config):
+                self.assertEqual(cap.opencode_defaults('/', major=2, state_home=root), ('', None))
 
         # opencode_info 把默认模型/档位带入盘点白名单
         auth_json = json.dumps([{'id': 'opencode-go', 'name': 'OpenCode Go',

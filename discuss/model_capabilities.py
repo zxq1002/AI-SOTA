@@ -295,86 +295,43 @@ def opencode_account(cwd, major=2):
             clean('、'.join(plans)))
 
 
-def _load_jsonc(path):
-    """读取 OpenCode JSON/JSONC 配置；仅用于提取模型，忽略注释与尾逗号。"""
+def opencode_config_model(cwd='', major=2):
+    """调用 OpenCode 自身的配置解析，取生效默认模型；v1 或无有效结果时返回空。"""
+    if major < 2:
+        return ''
     try:
-        text = path.read_text(encoding='utf-8')
-    except (OSError, UnicodeError):
-        return None
-    out, i, quoted, escaped = [], 0, False, False
-    while i < len(text):
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < len(text) else ''
-        if quoted:
-            out.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == '\\':
-                escaped = True
-            elif ch == '"':
-                quoted = False
-            i += 1
-            continue
-        if ch == '"':
-            quoted = True
-            out.append(ch)
-            i += 1
-        elif ch == '/' and nxt == '/':
-            while i < len(text) and text[i] != '\n':
-                i += 1
-        elif ch == '/' and nxt == '*':
-            i += 2
-            while i + 1 < len(text) and text[i:i + 2] != '*/':
-                i += 1
-            i = min(i + 2, len(text))
-        else:
-            out.append(ch)
-            i += 1
+        code, raw = command(['opencode', '--standalone', 'debug', 'config'], cwd, timeout=30)
+    except Exception:
+        return ''
+    if code != 0:
+        return ''
     try:
-        return json.loads(re.sub(r',\s*([}\]])', r'\1', ''.join(out)))
+        documents = json.loads(raw)
     except ValueError:
-        return None
-
-
-def _config_model(path):
-    data = _load_jsonc(path)
-    model = data.get('model') if isinstance(data, dict) else None
-    if isinstance(model, str):
-        spec = clean(model, 160)
-        return spec if model_id(spec) else ''
-    if isinstance(model, dict):
-        provider = clean(model.get('providerID'), 80)
-        mid = clean(model.get('model'), 80)
-        if provider and model_id(mid):
-            spec = mid if mid.startswith(provider + '/') else f'{provider}/{mid}'
-            return spec if model_id(spec) else ''
-    return ''
-
-
-def opencode_config_model(cwd='', config_home=None):
-    """显式配置的默认模型优先于状态文件最近选择；项目配置覆盖全局配置。"""
-    base = Path(config_home) if config_home else (
-        Path(os.environ['XDG_CONFIG_HOME']) if os.environ.get('XDG_CONFIG_HOME')
-        else Path.home() / '.config')
+        return ''
+    if not isinstance(documents, list):
+        return ''
     spec = ''
-    for directory in (base / 'opencode', Path(cwd or '.') if cwd else None):
-        if directory is None:
-            continue
-        for name in ('opencode.json', 'opencode.jsonc'):
-            found = _config_model(directory / name)
-            if found:
-                spec = found
-    env_path = os.environ.get('OPENCODE_CONFIG')
-    if env_path:
-        found = _config_model(Path(env_path))
-        if found:
+    # debug config 按配置源顺序返回；后者覆盖前者，取最后一个有效 model。
+    for document in documents:
+        info = document.get('info') if isinstance(document, dict) else None
+        model = info.get('model') if isinstance(info, dict) else None
+        found = ''
+        if isinstance(model, str):
+            found = clean(model, 160)
+        elif isinstance(model, dict):
+            provider = clean(model.get('providerID'), 80)
+            mid = clean(model.get('model'), 80)
+            if provider and model_id(mid):
+                found = mid if mid.startswith(provider + '/') else f'{provider}/{mid}'
+        if model_id(found):
             spec = found
     return spec
 
 
-def opencode_defaults(cwd='', major=2, state_home=None, config_home=None):
-    """优先读取 OpenCode 显式默认模型，其次状态文件最近选择；只读模型标识，不读取凭据。"""
-    spec = opencode_config_model(cwd, config_home) if major >= 2 else ''
+def opencode_defaults(cwd='', major=2, state_home=None):
+    """优先读取 OpenCode 生效配置的默认模型，其次状态文件最近选择；只读模型标识。"""
+    spec = opencode_config_model(cwd, major)
     base = Path(state_home) if state_home else (
         Path(os.environ['XDG_STATE_HOME']) if os.environ.get('XDG_STATE_HOME')
         else Path.home() / '.local' / 'state')
