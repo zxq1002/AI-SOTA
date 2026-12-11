@@ -356,11 +356,20 @@ function buildRunnerBinding(runnerType, raw, config) {
 
 function inventoryBinding(runnerType, provider) {
   const models = Array.isArray(provider?.models) ? provider.models : [];
-  for (const model of models) {
+  // OpenCode 未分配席位时优先使用 CLI 最近选择/默认模型，目录未列出时回退目录顺序。
+  const preferred = runnerType === 'opencode' && identifier(provider?.defaultModel) ? provider.defaultModel : '';
+  const preferredEffort = runnerType === 'opencode' && MODEL_EFFORTS.includes(provider?.defaultEffort) ? provider.defaultEffort : null;
+  const preferredModel = preferred ? models.find((m) => String(m?.id || '') === preferred) : null;
+  const ordered = preferredModel ? [preferredModel, ...models.filter((m) => m !== preferredModel)] : models;
+  for (const model of ordered) {
     const modelId = String(model?.id || '');
     if (!modelId) continue;
+    const declared = Array.isArray(model.efforts) ? model.efforts : [];
+    const effort = model === preferredModel && preferredEffort
+      && (!declared.length || declared.includes(preferredEffort))
+      ? preferredEffort : (declared[0] || null);
     const binding = buildRunnerBinding(runnerType, {
-      runnerType, modelId, effort: (model.efforts || [])[0] || null,
+      runnerType, modelId, effort,
       upstreamProviderId: runnerType === 'opencode' && modelId.includes('/') ? modelId.slice(0, modelId.indexOf('/')) : null,
     }, { routes: [] });
     if (!binding.error) return binding;
@@ -1147,6 +1156,8 @@ export function cleanModelInventory(raw) {
       location: text(p.location, 40),
       status: ['ok', 'unknown', 'unauthenticated', 'error'].includes(p.status) ? p.status : 'unknown',
       catalogScope: ['account', 'client', 'unknown'].includes(p.catalogScope) ? p.catalogScope : 'unknown',
+      defaultModel: identifier(p.defaultModel) ? p.defaultModel : '',
+      defaultEffort: MODEL_EFFORTS.includes(p.defaultEffort) ? p.defaultEffort : null,
       models: Array.isArray(p.models) ? p.models.slice(0, 300).filter((m) => identifier(m?.id)).map((m) => ({
         id: m.id,
         name: text(m.name, 100),

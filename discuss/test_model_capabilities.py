@@ -336,6 +336,35 @@ class SnapshotTests(unittest.TestCase):
             self.assertIn('anthropic/claude-3-5-sonnet', args)
             self.assertNotIn('anthropic/claude-3-5-sonnet#high', args, 'v1 分支严禁拼接 #variant 语法')
 
+    def test_opencode_defaults_reads_model_state_without_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'opencode'
+            state.mkdir()
+            (state / 'model.json').write_text(json.dumps({
+                'recent': [{'providerID': 'opencode-go', 'modelID': 'deepseek-v4.1-flash'}],
+                'variant': {'opencode-go/deepseek-v4.1-flash': 'max'},
+            }), encoding='utf-8')
+            self.assertEqual(cap.opencode_defaults(tmp), ('opencode-go/deepseek-v4.1-flash', 'max'))
+            (state / 'model.json').write_text(json.dumps({
+                'recent': [{'providerID': 'opencode-go', 'modelID': 'deepseek-v4.1-flash'}],
+                'variant': {'opencode-go/deepseek-v4.1-flash': 'ultra'},
+            }), encoding='utf-8')
+            self.assertEqual(cap.opencode_defaults(tmp), ('opencode-go/deepseek-v4.1-flash', None))
+            (state / 'model.json').write_text(json.dumps({'recent': []}), encoding='utf-8')
+            self.assertEqual(cap.opencode_defaults(tmp), ('', None))
+            (state / 'model.json').write_text('not-json', encoding='utf-8')
+            self.assertEqual(cap.opencode_defaults(tmp), ('', None))
+
+        # opencode_info 把默认模型/档位带入盘点白名单
+        auth_json = json.dumps([{'id': 'opencode-go', 'name': 'OpenCode Go',
+                                 'connections': [{'type': 'credential', 'label': 'GoUser', 'method': 'key'}]}])
+        with patch.object(cap, 'opencode_defaults', return_value=('opencode-go/deepseek-v4.1-flash', 'max')), \
+             patch.object(cap, 'command', side_effect=[
+                 (0, 'opencode v2.3.0\n'), (0, 'opencode-go/beam-contributor\n'), (0, auth_json)]):
+            info = cap.opencode_info('/')
+        self.assertEqual(info['defaultModel'], 'opencode-go/deepseek-v4.1-flash')
+        self.assertEqual(info['defaultEffort'], 'max')
+
     def test_opencode_account_reads_auth_list_without_secrets(self):
         # 有连接：账号取连接标签，认证取凭据方式，OpenCode Go 推断订阅
         auth_json = json.dumps([

@@ -295,6 +295,31 @@ def opencode_account(cwd, major=2):
             clean('、'.join(plans)))
 
 
+def opencode_defaults(state_home=None):
+    """读取 OpenCode 最近选择的模型与档位；只读状态文件中的模型标识，不读取凭据。"""
+    base = Path(state_home) if state_home else (
+        Path(os.environ['XDG_STATE_HOME']) if os.environ.get('XDG_STATE_HOME')
+        else Path.home() / '.local' / 'state')
+    try:
+        data = json.loads((base / 'opencode' / 'model.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeError):
+        return '', None
+    recent = data.get('recent') if isinstance(data, dict) else None
+    item = recent[0] if isinstance(recent, list) and recent else None
+    if not isinstance(item, dict):
+        return '', None
+    provider = clean(item.get('providerID'), 80)
+    model = clean(item.get('modelID'), 80)
+    if not provider or not model_id(model):
+        return '', None
+    spec = model if model.startswith(provider + '/') else f'{provider}/{model}'
+    if not model_id(spec):
+        return '', None
+    variants = data.get('variant')
+    effort = variants.get(spec) if isinstance(variants, dict) else None
+    return spec, effort if effort in EFFORTS else None
+
+
 def opencode_info(cwd):
     try:
         vcode, vraw = command(['opencode', '--version'], cwd, timeout=10)
@@ -348,8 +373,10 @@ def opencode_info(cwd):
         status = 'unauthenticated'
     else:
         status = 'ok'
+    default_model, default_effort = opencode_defaults()
     return {'status': status, 'account': account, 'auth': auth, 'plan': plan,
-            'catalogScope': 'client', 'models': models}
+            'catalogScope': 'client', 'models': models,
+            'defaultModel': default_model, 'defaultEffort': default_effort}
 
 
 def inventory(cwd):
