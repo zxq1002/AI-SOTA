@@ -1,9 +1,10 @@
 # 更新历史
 
-> 当前版本 v1.62.2 · 更新日期 2026-12-12 · 返回 [README](README.md)
+> 当前版本 v1.62.3 · 更新日期 2026-12-12 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.62.3 | 2026-12-12 | 全站页脚新增项目源码入口与联系邮箱（Issue #223，Relates to #223）：在使用 `layout()` 的前台页面「了解」列新增「GitHub 项目」和新窗口外链属性（`target="_blank"`、`rel="noopener noreferrer"`），以及直接显示完整地址的 `mailto:win@aisota.win` 联系邮箱；原有浏览/了解入口、版权行与脱敏说明保持不变。页脚链接增加 `overflow-wrap: anywhere`，避免 720px 及以下窄屏下邮箱地址横向溢出。补充首页、关于页与报告页的页脚回归测试；无数据库迁移、接口契约、环境变量或依赖变更。 |
 | v1.62.2 | 2026-12-12 | 修复 OpenCode 模型配置校验的短请求探测：执行器 v1.16.3 在 v2 `opencode run` 增加 `--standalone`，由探测自己在执行器 `PrivateTmp` 命名空间内启动服务。此前探测使用临时 cwd，却附着到宿主命名空间的常驻 `opencode serve --service`，该服务无法解析该目录，稳定返回 `/api/location` 404 与 `Location not found`，导致核验席被误判为不可用；重试不能恢复，但模型、账号与 `max` 档位本身可用。补充 v1/v2 参数与短请求回归。 |
 | v1.62.1 | 2026-12-11 | 修复 PR #218 之后 tri-agent 全部自动接力在模块加载期崩溃：`src/lib/scanner.js` 经 `inline-images.js` 引入 `markdown-it`、`markdown-it-footnote`（并经 `front-matter.js` 间接引入 `js-yaml`）等 npm 依赖，`tri-agent-notify.mjs` 的静态 import 链把依赖带入未执行 `npm ci` 的工作流（tri-agent-auto 的 dispatch/authorization/merge-approved、tri-agent-dev 的 prepare/publish/publish-ci-fix/archive/publish-revision/dispatch-review/wait-ci/卡点通知 Job、tri-agent-runner-queue），`node scripts/ci/*.mjs` 在发起任何 API 调用前即 `ERR_MODULE_NOT_FOUND` 以退出码 1 失败，Issue 启动、授权派发与合并检查接力全部瘫痪（2026-12-11 运行 #338/#340/#341）。`tri-agent-notify.mjs` 改为在使用处动态加载 `scanner.js`（pushplus 与 rules-builtin 本为零依赖）：加载失败时 Builder 理由降级为「理由未完成脱敏扫描」并区分「文件缺失/无内容」的「未提供可显示的理由」两种兜底，绝不发布未经完整脱敏扫描的原文；这是长期取舍——通知 Job 无依赖运行，`no_changes` 理由将稳定显示降级文案，后续可考虑将 scanner 对 inline-images 的依赖惰性化以恢复理由文本。其余卡点通知不再受站点依赖影响。新增 `test/tri-agent-ci-deps.test.js`：对全部未安装依赖直接运行的工作流入口（tri-agent-auto、tri-agent-runner-queue、tri-agent-notify、tri-agent-control、tri-agent-ci-gate、check-tri-agent-gate、tri-agent-lib）做静态 import 闭包零依赖守卫（仅识别静态 import/export，顶层无条件动态 import 与 createRequire 需人工评审），并回归 builderReason 脱敏有效性（手机号/密钥/链接必须被拦）与无 `node_modules` 子进程降级路径（原文不泄漏）；已验证重新引入静态依赖时受影响入口同时报红。同步 `docs/tri-agent-dev-workflow.md` 零依赖约束与本地校验清单。仅控制面脚本、测试与文档调整，无运行时或数据库迁移变更。 |
 | v1.62.0 | 2026-12-11 | 翻译解读审批的 OpenCode Runner 在未分配席位时优先使用 CLI 默认模型：执行器 v1.16.2 调用 OpenCode `debug config` 取生效的显式 `model`（覆盖 JSONC、父目录/.opencode 等 CLI 配置规则；v1 不解析），未配置时读取状态文件最近选择，并将模型与档位放入盘点白名单；站点在该模型仍存在于目录时优先冻结使用，目录未列出时回退目录首条。思考档位只在目录明确声明支持时采用，避免历史档位失效导致预检通过但正式执行失败。补充执行器与站点回归测试、设置文档。 |
