@@ -1165,7 +1165,7 @@ test('Runner 巡检只按 Job 排队时钟计时，重读仍排队才告警，�
 
 test('Runner 双输入按实际阶段选定去重对象，默认阈值 15 分钟', async () => {
   const f = fixture();
-  f.pr = pull('code', { state: 'open' });
+  f.pr = pull('design', { state: 'open' });
   const now = Date.parse('2026-12-03T00:30:00Z');
   const run = { id: 1001, run_attempt: 1, path: '.github/workflows/tri-agent-dev.yml',
     head_branch: 'main', event: 'workflow_dispatch', created_at: '2026-12-03T00:00:00Z' };
@@ -1185,7 +1185,13 @@ test('Runner 双输入按实际阶段选定去重对象，默认阈值 15 分钟
   assert.equal(await checkRunnerQueue(opts), 1);
   run.display_title = `tri-agent:review_pr:issue=${number + 1}:pr=${prNumber}`;
   assert.equal(await checkRunnerQueue(opts), 1);
-  assert.deepEqual(received, [{ pr: undefined, issue: number }, { pr: prNumber, issue: number }]);
+  run.display_title = `tri-agent:supplement_design:issue=0:pr=${prNumber}`;
+  assert.equal(await checkRunnerQueue(opts), 1);
+  assert.deepEqual(received, [
+    { pr: undefined, issue: number },
+    { pr: prNumber, issue: number },
+    { pr: prNumber, issue: number },
+  ]);
 });
 
 test('异常通知复用三次请求参数，送达未知后重跑去重并保持原状态', async () => {

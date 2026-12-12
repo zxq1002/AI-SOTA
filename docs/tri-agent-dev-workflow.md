@@ -109,7 +109,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number="$
 
 ### 1.4 自托管 Runner 排队提醒
 
-`tri-agent-runner-queue.yml` 每 15 分钟运行，也可从 `main` 手动检查。启用 `runner_queue_alert` 并配置 PushPlus 后，巡检只读取本仓主分支派发的研发运行，核对仍排队的自托管模型 Job 及其创建时间。默认阈值为 15 分钟；同一运行只登记并推送一次。设计和开发按实际 Issue，复审按实际 PR 定位告警；同时填写两个输入不改变去重位置。排队可能来自 Runner 离线、忙碌或调度延迟，可沿通知链接区分。巡检由 GitHub 托管 Runner 执行。
+`tri-agent-runner-queue.yml` 每 15 分钟运行，也可从 `main` 手动检查。启用 `runner_queue_alert` 并配置 PushPlus 后，巡检只读取本仓主分支派发的研发运行，核对仍排队的自托管模型 Job 及其创建时间。默认阈值为 15 分钟；同一运行只登记并推送一次。设计和开发按实际 Issue，复审与维护者补修按实际 PR 定位告警；同时填写两个输入不改变去重位置。排队可能来自 Runner 离线、忙碌或调度延迟，可沿通知链接区分。巡检由 GitHub 托管 Runner 执行。
 
 **标签规范**（在 GitHub Settings → Labels 手工创建，代码不自动建删）：
 

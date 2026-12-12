@@ -16,12 +16,12 @@ function queuedModelJob(job, run, cutoff) {
 }
 
 async function notificationTarget(api, run) {
-  const title = /^tri-agent:(draft_design|implement_code|review_pr):issue=(\d+):pr=(\d+)$/.exec(run.display_title || '');
+  const title = /^tri-agent:(draft_design|implement_code|review_pr|supplement_design):issue=(\d+):pr=(\d+)$/.exec(run.display_title || '');
   if (!title) return null;
   const [, action] = title;
   const issueNumber = Number(title[2]);
   const prNumber = Number(title[3]);
-  if (action === 'review_pr') {
+  if (action === 'review_pr' || action === 'supplement_design') {
     if (!isId(prNumber)) return null;
     const pr = await api.getPull(prNumber).catch((error) => {
       if (error instanceof GitHubApiError && error.status === 404) return null;
