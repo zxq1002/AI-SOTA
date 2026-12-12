@@ -1745,6 +1745,206 @@ test('full_review 单调轮次：当前 550.1 时重跑更早 500.2 被拒绝，
   assert.deepEqual(rerunFixture.deletedArtifacts, [101, 102]);
 });
 
+test('设计补修只对维护者确认的当前双审提交开放，成功发布后不能重用', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'tri-design-supplement-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: work, encoding: 'utf8', stdio: 'pipe' }).trimEnd();
+  const branch = 'design/issue-88-demo';
+  const plan = 'docs/plans/issue-88-demo.md';
+  const context = join(work, '.tri-agent/context.json');
+  const patch = join(work, '.tri-agent/change.patch');
+  const repo = 'o/r';
+  const env = { GITHUB_WORKSPACE: work, GITHUB_REPOSITORY: repo, GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITHUB_ACTOR: 'maintainer', GITHUB_TRIGGERING_ACTOR: 'maintainer', GITHUB_OUTPUT: undefined };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+
+  git('init', '-qb', 'main');
+  git('config', 'user.name', 'Tester');
+  git('config', 'user.email', 't@example.com');
+  const origin = join(work, '.git/origin.git');
+  git('init', '--bare', '-q', origin);
+  git('remote', 'add', 'origin', origin);
+  mkdirSync(join(work, '.github'));
+  const config = JSON.parse(readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  config.gate.design_maintainer_override.allowed_approvers = ['maintainer'];
+  writeFileSync(join(work, '.github/tri-agent.json'), JSON.stringify(config));
+  writeFileSync(join(work, 'package.json'), '{"version":"1.59.0"}');
+  writeFileSync(join(work, 'CHANGELOG.md'), '| v1.59.0 | 2026-12-09 | 初始 |\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  git('push', '-q', 'origin', 'main');
+  const baseSha = git('rev-parse', 'HEAD');
+  git('checkout', '-qb', branch);
+  mkdirSync(join(work, 'docs/plans'), { recursive: true });
+  writeFileSync(join(work, plan), 'Initial plan\n');
+  git('add', plan);
+  git('commit', '-qm', 'Initial plan');
+  const revisionBaseSha = git('rev-parse', 'HEAD');
+  for (const n of [1, 2]) {
+    writeFileSync(join(work, plan), `Plan after revision ${n}\n`);
+    git('commit', '-qam', `Revision ${n}`, '-m', `Tri-Agent-Revision: ${n}`);
+  }
+  git('push', '-q', 'origin', branch);
+  const remoteHead = () => git('--git-dir', origin, 'rev-parse', branch);
+  const head = remoteHead();
+  let phase = 'design';
+  const getPr = () => pr({
+    body: renderManagedMarker({
+      schema: 1, pr_number: 112, issue_number: 88, phase, builder: 'antigravity',
+      branch: phase === 'design' ? branch : 'feat/issue-88-demo', plan_path: plan, revision_base_sha: revisionBaseSha,
+    }),
+    head: { ref: phase === 'design' ? branch : 'feat/issue-88-demo', sha: remoteHead(), repo: { full_name: repo } },
+    base: { ref: 'main', sha: baseSha },
+  });
+  let missingReceipt = false;
+  let approvals = 1;
+  let message = '回收后的包装器仍残留';
+  const dispatches = [];
+  const api = {
+    async getPull() { return getPr(); },
+    async findOpenPullByHead() { return getPr(); },
+    async getIssue() { return { title: 'Demo', body: '', state: 'open' }; },
+    async findReceipt({ sha, reviewer }) {
+      assert.equal(sha, head);
+      if (reviewer === 'codex' && missingReceipt) return { ok: false };
+      const approved = approvals === 2 || (approvals === 1 && reviewer === 'opencode');
+      return { ok: true, receipt: { verdict: approved ? 'APPROVE' : 'REQUEST_CHANGES',
+        blocking: approved ? [] : [{ file: plan, message }] } };
+    },
+    async dispatchWorkflow(workflow, ref, inputs) { dispatches.push({ workflow, ref, inputs }); },
+  };
+  const request = { action: 'supplement_design', pr: 112, 'head-sha': head, contract: '回收契约', 'context-out': context };
+  const prepareSupplement = (overrides = {}) => prepare({ ...request, ...overrides }, { api });
+  await assert.rejects(() => prepareSupplement({ 'head-sha': BASE }), /当前 PR 的完整 head SHA/);
+  await assert.rejects(() => prepareSupplement({ contract: '' }), /同一条契约/);
+  process.env.GITHUB_TRIGGERING_ACTOR = 'outsider';
+  await assert.rejects(prepareSupplement, /白名单维护者/);
+  process.env.GITHUB_TRIGGERING_ACTOR = 'maintainer';
+  phase = 'code';
+  await assert.rejects(prepareSupplement, /开放纳管设计 PR/);
+  phase = 'design';
+  missingReceipt = true;
+  await assert.rejects(prepareSupplement, /尚缺.*有效回执/);
+  missingReceipt = false;
+  for (const count of [0, 2]) {
+    approvals = count;
+    await assert.rejects(prepareSupplement, /至少一方批准且仍有阻塞/);
+  }
+  approvals = 1;
+  await prepareSupplement();
+  const prepared = JSON.parse(readFileSync(context, 'utf8'));
+  assert.equal(prepared.max_auto_revisions, 2);
+  assert.deepEqual(prepared.reviewers, ['codex', 'opencode']);
+  assert.equal(prepared.retry_sha, head);
+  assert.equal(prepared.previous_review.sha, head);
+  assert.deepEqual(prepared.previous_review.sources, { codex: head, opencode: head });
+  assert.equal(prepared.previous_review_verdicts.codex, 'REQUEST_CHANGES');
+  assert.equal(prepared.previous_review_verdicts.opencode, 'APPROVE');
+  const revision = JSON.parse(readFileSync(join(work, '.tri-agent/revision-request.json'), 'utf8'));
+  assert.equal(revision.maintainer_contract, request.contract);
+  assert.equal(revision.revision_number, 3);
+  const submit = () => publish({ context, patch }, { api });
+  writeFileSync(patch, '');
+  await submit();
+  assert.equal(remoteHead(), head);
+  assert.deepEqual(dispatches, []);
+
+  writeFileSync(join(work, plan), 'Plan with verified cleanup\n');
+  writeFileSync(patch, `${git('diff', '--binary', '--', plan)}\n`);
+  git('restore', plan);
+  message = '不同的阻塞意见';
+  await assert.rejects(submit, /阻塞回执已变化/);
+  assert.equal(remoteHead(), head);
+  message = '回收后的包装器仍残留';
+  await submit();
+  const revisedHead = remoteHead();
+  assert.notEqual(revisedHead, head);
+  assert.match(git('--git-dir', origin, 'log', '-1', '--format=%B', branch), /Tri-Agent-Design-Supplement: 1$/);
+  assert.deepEqual(dispatches, [{ workflow: 'ci.yml', ref: 'main', inputs: { pr_number: '112', head_sha: revisedHead } }]);
+  await assert.rejects(() => prepareSupplement({ 'head-sha': revisedHead }), /尚未发布补修/);
+  await assert.rejects(submit, /偏离评审基线/);
+});
+
+test('设计补修按自动修订与补修分开计数，混合历史不放行', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'tri-design-supplement-mixed-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: work, encoding: 'utf8', stdio: 'pipe' }).trimEnd();
+  const branch = 'design/issue-89-demo';
+  const plan = 'docs/plans/issue-89-demo.md';
+  const repo = 'o/r';
+  const env = { GITHUB_WORKSPACE: work, GITHUB_REPOSITORY: repo, GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITHUB_ACTOR: 'maintainer', GITHUB_TRIGGERING_ACTOR: 'maintainer', GITHUB_OUTPUT: undefined };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+
+  git('init', '-qb', 'main');
+  git('config', 'user.name', 'Tester');
+  git('config', 'user.email', 't@example.com');
+  const origin = join(work, '.git/origin.git');
+  git('init', '--bare', '-q', origin);
+  git('remote', 'add', 'origin', origin);
+  mkdirSync(join(work, '.github'));
+  const config = JSON.parse(readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  config.gate.design_maintainer_override.allowed_approvers = ['maintainer'];
+  writeFileSync(join(work, '.github/tri-agent.json'), JSON.stringify(config));
+  writeFileSync(join(work, 'package.json'), '{"version":"1.63.0"}');
+  writeFileSync(join(work, 'CHANGELOG.md'), '| v1.63.0 | 2026-12-12 | 初始 |\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  git('push', '-q', 'origin', 'main');
+  const baseSha = git('rev-parse', 'HEAD');
+  git('checkout', '-qb', branch);
+  mkdirSync(join(work, 'docs/plans'), { recursive: true });
+  writeFileSync(join(work, plan), 'Initial plan\n');
+  git('add', plan);
+  git('commit', '-qm', 'Initial plan');
+  const revisionBaseSha = git('rev-parse', 'HEAD');
+  writeFileSync(join(work, plan), 'Plan after revision 1\n');
+  git('commit', '-qam', 'Revision 1', '-m', 'Tri-Agent-Revision: 1');
+  writeFileSync(join(work, plan), 'Plan after supplement\n');
+  git('commit', '-qam', 'Supplement', '-m', 'Tri-Agent-Design-Supplement: 1');
+  git('push', '-q', 'origin', branch);
+  const head = git('--git-dir', origin, 'rev-parse', branch);
+  const body = renderManagedMarker({
+    schema: 1, pr_number: 113, issue_number: 89, phase: 'design', builder: 'antigravity',
+    branch, plan_path: plan, revision_base_sha: revisionBaseSha,
+  });
+  const getPr = () => pr({
+    number: 113,
+    body,
+    head: { ref: branch, sha: head, repo: { full_name: repo } },
+    base: { ref: 'main', sha: baseSha },
+  });
+  const api = {
+    async getPull() { return getPr(); },
+    async findReceipt({ reviewer }) {
+      return reviewer === 'opencode'
+        ? { ok: true, receipt: { verdict: 'REQUEST_CHANGES', blocking: [{ file: plan, message: '仍需修订' }] } }
+        : { ok: true, receipt: { verdict: 'APPROVE', blocking: [] } };
+    },
+  };
+  await assert.rejects(
+    () => prepare({ action: 'supplement_design', pr: 113, 'head-sha': head, contract: '回收契约',
+      'context-out': join(work, '.tri-agent/context.json') }, { api }),
+    /已用完两次自动修订且尚未发布补修.*自动 1\/2.*补修 1\/1/,
+  );
+});
+
 test('publish / prepare：同一 PR 重开保留次数，复用旧分支开新 PR 从 0 开始', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-publish-revisions-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
