@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.62.2 |
+| 版本 | v1.62.3 |
 | 更新日期 | 2026-12-12 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -38,6 +38,7 @@
 | 一键部署 | `deploy/deploy.sh`：本机构建 arm64 镜像，经 SSH 传到服务器，首次部署自动初始化；升级前自动备份，健康检查失败时自动回滚；启用讨论执行器时同步安装执行器与三家 CLI。也可在 GitHub Actions 手动触发同样的部署，见[部署与运维 §6](docs/deployment.md#6-通过-github-actions-部署) |
 | 三工具自动化研发 | 面向维护者的五环节流水线：需求 Issue → 方案 Design PR（默认 Antigravity）→ 代码 Code PR（默认 OpenCode Go）→ CI 与双审门禁 → 按变更分类关单。需部署的改动独立核验 `/healthz`、执行器健康与合并提交包含性。阶段可配置自动接力，默认在方案合并后启动编码，生产自动部署默认关闭。设计和开发各最多自动修订 2 次。提示词内联规则并按需查阅文档，Actions 逐家记录耗时和退出码。PR 正文持久纳管标记与 Actions Artifact 审核回执解耦，`ci`、`tri-agent-gate` 固定 Commit Status，仅使用三家官方订阅凭据。见[三工具自动化研发工作流](docs/tri-agent-dev-workflow.md) |
 | 分享卡片 | 每个公开页面输出 Open Graph 与 Twitter 卡片元信息（标题、摘要、链接、分享图），供微信、Telegram、X 等平台生成带标题、摘要与缩略图的链接卡片（各平台的读取规则以实际为准）；分享图为品牌刻度盘（1200×630，不含文字），绝对地址取自 `PUBLIC_URL`，见[架构与流程 §4](docs/architecture.md#4-品牌与视觉) |
+| 项目入口与联系 | 全站页脚（`src/views/layout.js`）的「了解」列提供 GitHub 项目入口（新窗口打开并带 `noopener noreferrer`）与 `mailto:` 联系邮箱，页面直接显示完整邮箱地址；窄屏自动换行，不横向溢出 |
 | 报告更新订阅 | 读者在公开报告页凭邮件验证码订阅单篇报告，报告发布新的公开版本时收到纯文本邮件；发布时可选择本次不通知（审核页勾选框、`--no-notify`）；退订链接打开后点一次确认即可，另支持邮箱客户端的一键退订（RFC 8058）。订阅邮件统一受每日上限约束，公开入口默认关闭、验收后在后台开放。见[架构与流程 §2.4](docs/architecture.md#24-报告更新订阅) |
 | 私密报告 | 单篇报告可设为私密：凭口令访问，不出现在列表、搜索、RSS 与 sitemap 中 |
 | 搜索引擎优化 | 可索引的公开页面输出规范地址（canonical），公开报告当前版的 Markdown 下载用 HTTP Link 指向对应 HTML；公开报告标签页及资讯搜索、筛选页保留 noindex、允许跟踪链接。报告页输出 `TechArticle` 与面包屑结构化数据，首页输出 `WebSite` 与 `Organization`；首页标题可用 `SITE_HOME_TITLE` 配置领域词；多带尾斜杠的页面地址 301 跳转到规范地址。见[架构与流程 §4](docs/architecture.md#4-品牌与视觉) |
@@ -181,7 +182,7 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目版本当前为 v1.62.2（2026-12-12）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 [CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。`docs/` 下文档头部记录其最近一次内容修改时的**项目版本基线**：未修改文档保留原值，不要求跟随每次站点版本升级；文档内容修改时，将该文档头部的项目版本更新为当前 `package.json` 版本。文档自身的「文档版本/手册版本」可独立维护，由合并前自检校验项目版本头格式与变更文档的项目版本。
+项目版本当前为 v1.62.3（2026-12-12）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 [CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。`docs/` 下文档头部记录其最近一次内容修改时的**项目版本基线**：未修改文档保留原值，不要求跟随每次站点版本升级；文档内容修改时，将该文档头部的项目版本更新为当前 `package.json` 版本。文档自身的「文档版本/手册版本」可独立维护，由合并前自检校验项目版本头格式与变更文档的项目版本。
 
 版本号严格遵循 `x.y.z` 三位版本规范：
 - `x`（Major）：重大架构变动（底层协议重构或破坏性升级）；

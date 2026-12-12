@@ -228,6 +228,32 @@ function withPublicUrl(url, fn) {
   try { return fn(); } finally { config.publicUrl = saved; }
 }
 
+test('全站页脚展示 GitHub 项目与联系邮箱，保留原有入口和脱敏说明', () => {
+  const list = { items: [], page: 1, pages: 1, total: 0 };
+  const pages = {
+    首页: String(homePage({
+      list, tags: [], q: '', cat: '', tag: '', snippets: {}, counts: { total: 0, byCat: {} }, feature: null,
+    })),
+    关于页: String(aboutPage({ counts: { byCat: {} } })),
+    报告页: readingPage('正文'),
+  };
+  for (const [name, page] of Object.entries(pages)) {
+    assert.equal((page.match(/<footer class="site-foot">/g) || []).length, 1, `${name}只有一个页脚`);
+    const foot = page.match(/<footer class="site-foot">[\s\S]*?<\/footer>/)?.[0] || '';
+    assert.ok(foot, `${name}页脚存在`);
+    // 外链新窗口打开并阻断 opener；邮箱直接显示完整地址
+    assert.match(foot, /<li><a href="https:\/\/github\.com\/zxq1002\/AI-SOTA" target="_blank" rel="noopener noreferrer">GitHub 项目<\/a><\/li>/, name);
+    assert.match(foot, /<li><a href="mailto:win@aisota\.win">联系邮箱：win@aisota\.win<\/a><\/li>/, name);
+    for (const text of ['<h2>浏览</h2>', '<h2>了解</h2>', '>全部报告</a>', '>科技资讯</a>',
+      '>关于 AI 讨论组</a>', '>讨论议题</a>', '>RSS 订阅</a>', '报告内容已按规则脱敏后发布']) {
+      assert.ok(foot.includes(text), `${name}保留${text}`);
+    }
+  }
+  // 窄屏两列布局下邮箱等长文本可在链接内换行，避免页脚横向溢出
+  const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
+  assert.match(css, /\.site-foot a \{[^}]*overflow-wrap: anywhere;/);
+});
+
 const metaOf = (page, prop) => (page.match(new RegExp(`<meta (?:property|name)="${prop}" content="([^"]*)">`)) || [])[1];
 
 test('分享卡片：报告页输出 og 元信息，图片与链接用 PUBLIC_URL 拼成绝对地址', () => {

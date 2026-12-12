@@ -164,6 +164,8 @@ ${p.head || ''}
         <li><a href="/about">关于 AI 讨论组</a></li>
         <li><a href="/topics">讨论议题</a></li>
         <li><a href="/feed.xml">RSS 订阅</a></li>
+        <li><a href="https://github.com/zxq1002/AI-SOTA" target="_blank" rel="noopener noreferrer">GitHub 项目</a></li>
+        <li><a href="mailto:win@aisota.win">联系邮箱：win@aisota.win</a></li>
       </ul>
     </div>
     <div class="base"><span>© ${year} ${config.siteTitle}</span><span>报告内容已按规则脱敏后发布</span></div>
