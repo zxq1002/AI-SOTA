@@ -21,6 +21,7 @@ import {
   buildCheckSummary,
   checkDiscussionLockSync,
   checkSemverAndExecutors,
+  docSyncBlocked,
   checkDocsFreshnessAndPlaceholders,
   runAllChecks,
 } from '../scripts/check-pre-merge.mjs';
@@ -232,6 +233,15 @@ test('自检 3：代码改动与文档同步防陈旧检查（含占位符与死
   // 运行文档防陈旧与占位符扫描（在测试套件中允许通过当前非严格 diff 验证静态文档规范）
   const results = checkDocsFreshnessAndPlaceholders({ strictDiff: false });
   assert.ok(results.length >= 1, '文档防陈旧自检必须成功扫描');
+});
+
+test('严格模式忽略 SKIP_DOC_CHECK=1，非严格模式保留显式放行', () => {
+  // 非严格模式：显式 SKIP_DOC_CHECK=1 可放行；未设置时仍然失败
+  assert.equal(docSyncBlocked({ strictDiff: false, skipDoc: true }), false);
+  assert.equal(docSyncBlocked({ strictDiff: false, skipDoc: false }), true);
+  // 严格模式：无论是否设置 SKIP_DOC_CHECK，文档未同步都必须失败
+  assert.equal(docSyncBlocked({ strictDiff: true, skipDoc: true }), true);
+  assert.equal(docSyncBlocked({ strictDiff: true, skipDoc: false }), true);
 });
 
 test('合并前全量自检汇总运行（check-pre-merge 集成）', () => {

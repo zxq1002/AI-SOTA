@@ -12,8 +12,8 @@
  * 更新面向开发或审核的校验规则时，同步 scripts/ci/tri-agent-control.mjs 中供四份提示词共用的 PROJECT_RULES。
  *
  * 用法：
- *   node scripts/check-pre-merge.mjs
- *   node scripts/check-pre-merge.mjs --strict
+ *   node scripts/check-pre-merge.mjs           # 允许 SKIP_DOC_CHECK=1 显式放行文档同步检查
+ *   node scripts/check-pre-merge.mjs --strict  # 忽略 SKIP_DOC_CHECK=1，文档未同步即失败（pre-push 使用）
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
@@ -387,6 +387,15 @@ export function checkSemverAndExecutors() {
 }
 
 /**
+ * 判断核心代码改动未同步文档时是否必须失败。
+ * strictDiff=true（--strict，pre-push 使用）忽略 SKIP_DOC_CHECK=1 逃生口；
+ * 非严格模式允许显式设置 SKIP_DOC_CHECK=1 放行。
+ */
+export function docSyncBlocked({ strictDiff = false, skipDoc = false } = {}) {
+  return Boolean(strictDiff || !skipDoc);
+}
+
+/**
  * 检查点 3：代码改动需要检查文档是否需要同步更新，避免文档内容陈旧
  */
 export function checkDocsFreshnessAndPlaceholders({ strictDiff = false } = {}) {
@@ -464,7 +473,7 @@ export function checkDocsFreshnessAndPlaceholders({ strictDiff = false } = {}) {
   if (codeChanges.length > 0) {
     if (docChanges.length === 0) {
       const skipDoc = process.env.SKIP_DOC_CHECK === '1';
-      if (!skipDoc) {
+      if (docSyncBlocked({ strictDiff, skipDoc })) {
         const msg =
           `检测到核心代码发生改动（共 ${codeChanges.length} 个文件），但文档未同步更新！\n` +
           `修改的代码文件包括：\n  - ${codeChanges.slice(0, 5).join('\n  - ')}${codeChanges.length > 5 ? '\n  - ...' : ''}\n` +
