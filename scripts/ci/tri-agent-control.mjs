@@ -988,7 +988,7 @@ async function designSupplementRequest({ api, config, pr, headSha, contract }) {
     reviewers,
     revisionsUsed: revisionKinds.total,
     blocking: revisableBlocking,
-    previousReview: { sha: headSha, sources, blocking: revisableBlocking, verdicts },
+    previousReview: { sha: headSha, sources, blocking, verdicts },
   };
 }
 

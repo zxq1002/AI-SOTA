@@ -1486,7 +1486,7 @@ test('prepare：新开发默认 OpenCode，断点续做保留原 Builder、复�
         return { ok: true, receipt: { blocking: [{ detail: '【人工核验】在 320px/720px 视口核对页脚' }] } };
       }
       if (receiptMode === 'mixed') {
-        return { ok: true, receipt: { blocking: args.reviewer === 'codex'
+        return { ok: true, receipt: { blocking: args.reviewer === 'antigravity'
           ? [{ detail: '【人工核验】在 320px/720px 视口核对页脚' }, { detail: '需要修复' }]
           : [{ detail: '需要修复' }] } };
       }
@@ -1881,6 +1881,7 @@ test('设计补修只对维护者确认的当前双审提交开放，成功发�
   let missingReceipt = false;
   let approvals = 1;
   let message = '回收后的包装器仍残留';
+  let includeManual = false;
   const dispatches = [];
   const api = {
     async getPull() { return getPr(); },
@@ -1890,8 +1891,11 @@ test('设计补修只对维护者确认的当前双审提交开放，成功发�
       assert.equal(sha, head);
       if (reviewer === 'codex' && missingReceipt) return { ok: false };
       const approved = approvals === 2 || (approvals === 1 && reviewer === 'opencode');
-      return { ok: true, receipt: { verdict: approved ? 'APPROVE' : 'REQUEST_CHANGES',
-        blocking: approved ? [] : [{ location: plan, detail: message }] } };
+      const blocking = approved ? [] : [
+        { location: plan, detail: message },
+        ...(includeManual ? [{ location: 'Issue 验收', detail: '【人工核验】在 320px/720px 视口核对方案页' }] : []),
+      ];
+      return { ok: true, receipt: { verdict: approved ? 'APPROVE' : 'REQUEST_CHANGES', blocking } };
     },
     async dispatchWorkflow(workflow, ref, inputs) { dispatches.push({ workflow, ref, inputs }); },
   };
@@ -1917,6 +1921,7 @@ test('设计补修只对维护者确认的当前双审提交开放，成功发�
   await assert.rejects(prepareSupplement, /仅剩人工核验阻塞.*review_pr/);
   assert.equal(existsSync(join(work, '.tri-agent', 'revision-request.json')), false);
   message = '回收后的包装器仍残留';
+  includeManual = true;
   await prepareSupplement();
   const prepared = JSON.parse(readFileSync(context, 'utf8'));
   assert.equal(prepared.max_auto_revisions, 2);
@@ -1929,6 +1934,11 @@ test('设计补修只对维护者确认的当前双审提交开放，成功发�
   const revision = JSON.parse(readFileSync(join(work, '.tri-agent/revision-request.json'), 'utf8'));
   assert.equal(revision.maintainer_contract, request.contract);
   assert.equal(revision.revision_number, 3);
+  assert.equal(revision.blocking.length, 1);
+  assert.equal(revision.blocking[0].detail, '回收后的包装器仍残留');
+  assert.equal(prepared.previous_review.blocking.length, 2);
+  assert.ok(prepared.previous_review.blocking.some((item) => item.detail.startsWith('【人工核验】')));
+  includeManual = false;
   const submit = () => publish({ context, patch }, { api });
   writeFileSync(patch, '');
   await submit();
