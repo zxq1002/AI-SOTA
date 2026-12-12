@@ -1849,6 +1849,12 @@ function parseReceiptFile(file) {
   }
 }
 
+export const MANUAL_VERIFICATION_PREFIX = '【人工核验】';
+
+export function isManualVerificationBlocking(item) {
+  return typeof item?.detail === 'string' && item.detail.trim().startsWith(MANUAL_VERIFICATION_PREFIX);
+}
+
 export function archive(args, options = {}) {
   const action = args.action;
   const phase = args.phase;
@@ -1972,11 +1978,14 @@ export function archive(args, options = {}) {
 
   const valid = reviewers.filter((reviewer) => records[reviewer]?.valid);
   const blockingTotal = valid.reduce((sum, reviewer) => sum + records[reviewer].receipt.blocking.length, 0);
+  const manualBlockingTotal = valid.reduce((sum, reviewer) => sum + records[reviewer].receipt.blocking.filter(isManualVerificationBlocking).length, 0);
+  const codeBlockingTotal = blockingTotal - manualBlockingTotal;
   const approvedCount = valid.filter((reviewer) => records[reviewer].receipt.verdict === 'APPROVE' && records[reviewer].receipt.blocking.length === 0).length;
   const approved = valid.length === reviewers.length && approvedCount === reviewers.length;
   const paused = valid.length < reviewers.length;
   const maxRevisions = args['max-revisions'] === undefined ? 1 : Number(args['max-revisions']);
-  const canRevise = !paused && !approved && revisionsUsed < maxRevisions;
+  const manualOnly = !paused && !approved && manualBlockingTotal > 0 && codeBlockingTotal === 0;
+  const canRevise = !paused && !approved && revisionsUsed < maxRevisions && codeBlockingTotal > 0;
   const escalated = !paused && !approved && !canRevise;
   const summary = {
     schema: 1,
@@ -1991,6 +2000,9 @@ export function archive(args, options = {}) {
     reviewers: records,
     valid_count: valid.length,
     blocking_count: blockingTotal,
+    manual_blocking_count: manualBlockingTotal,
+    code_blocking_count: codeBlockingTotal,
+    manual_only: manualOnly,
     approved,
     paused,
     revise: canRevise,
@@ -2030,6 +2042,8 @@ export function archive(args, options = {}) {
     footerLines.push('**双审通过**：两家 Reviewer 均对当前 head_sha 给出 APPROVE 且无阻塞意见。请维护者核对后进行人工合并。');
   } else if (paused) {
     footerLines.push('**暂停**：尚未收齐两位法定 Reviewer 的有效回执，本次不消耗自动修订额度。恢复后执行 `review_pr` 仅补跑缺席或失败方。');
+  } else if (manualOnly) {
+    footerLines.push('**待维护者核验**：剩余阻塞均为人工核验项，已停止自动修订。请完成核验并把命令、环境与结果补充到 Issue 正文的「维护者预核验」段，再执行 `review_pr`。门禁保持阻塞，不会因停止自动修订而放宽。');
   } else if (canRevise) {
     footerLines.push(`**自动修订**：存在阻塞意见，将进行第 ${round} 次自动修订。成功推送后计数，并触发新提交的 CI 和两家重新审核。`);
   } else {
@@ -2078,7 +2092,7 @@ export function archive(args, options = {}) {
       phase,
       builder,
       revision_number: round,
-      blocking: blockingItems,
+      blocking: blockingItems.filter((item) => !isManualVerificationBlocking(item)),
     };
     writeFileSync(args['revision-out'] || join(WORKSPACE(), '.tri-agent/revision-request.json'), `${JSON.stringify(request, null, 2)}\n`);
   }
@@ -2088,6 +2102,7 @@ export function archive(args, options = {}) {
     paused: String(paused),
     revise: String(canRevise),
     escalated: String(escalated),
+    manual_only: String(manualOnly),
     valid_count: String(valid.length),
     blocking_count: String(blockingTotal),
   });

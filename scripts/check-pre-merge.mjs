@@ -478,7 +478,9 @@ export function checkDocsFreshnessAndPlaceholders({ strictDiff = false } = {}) {
           `检测到核心代码发生改动（共 ${codeChanges.length} 个文件），但文档未同步更新！\n` +
           `修改的代码文件包括：\n  - ${codeChanges.slice(0, 5).join('\n  - ')}${codeChanges.length > 5 ? '\n  - ...' : ''}\n` +
           `规则要求：代码改动需要检查文档是否需要同步更新，避免文档内容陈旧（须同步更新 CHANGELOG.md、README.md 或 docs/*.md）。\n` +
-          `若此改动确实无需更新任何文档，请显式设置 SKIP_DOC_CHECK=1。`;
+          (strictDiff
+            ? '严格模式（--strict）不接受 SKIP_DOC_CHECK=1 放行；请同步更新文档，或由维护者明确裁决后调整验收范围。'
+            : '若此改动确实无需更新任何文档，请显式设置 SKIP_DOC_CHECK=1。');
         throw new Error(msg);
       } else {
         results.push(`[提示] 核心代码有改动但已通过 SKIP_DOC_CHECK=1 放行文档检查`);
