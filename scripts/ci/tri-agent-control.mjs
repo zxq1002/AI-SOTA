@@ -979,12 +979,16 @@ async function designSupplementRequest({ api, config, pr, headSha, contract }) {
     blocking.push(...receipt.blocking.map((item) => ({ reviewer, ...item })));
   }
   if (!approved || !blocking.length) throw new Error('设计补修须至少一方批准且仍有阻塞');
+  const revisableBlocking = blocking.filter((item) => !isManualVerificationBlocking(item));
+  if (!revisableBlocking.length) {
+    throw new Error('设计补修仅剩人工核验阻塞，已停止补修；请把证据补充到 Issue 正文的「维护者预核验」段后运行 review_pr');
+  }
   return {
     management,
     reviewers,
     revisionsUsed: revisionKinds.total,
-    blocking,
-    previousReview: { sha: headSha, sources, blocking, verdicts },
+    blocking: revisableBlocking,
+    previousReview: { sha: headSha, sources, blocking: revisableBlocking, verdicts },
   };
 }
 
@@ -1399,6 +1403,11 @@ export async function prepare(args, options = {}) {
         if (!blocking.length) {
           throw new Error(`PR #${existingPr.number} 没有待自动修订的阻塞意见，如需复审请运行 review_pr`);
         }
+        const revisableBlocking = blocking.filter((item) => !isManualVerificationBlocking(item));
+        if (!revisableBlocking.length) {
+          throw new Error(`PR #${existingPr.number} 仅剩人工核验阻塞，已停止自动修订；请把证据补充到 Issue 正文的「维护者预核验」段后运行 review_pr`);
+        }
+        const manualCount = blocking.length - revisableBlocking.length;
         Object.assign(context, {
           builder, reviewers, revisions_used: revisionsUsed,
           retry_pr_number: existingPr.number, retry_sha: existingPr.head.sha,
@@ -1413,10 +1422,10 @@ export async function prepare(args, options = {}) {
             phase,
             builder,
             revision_number: revisionsUsed + 1,
-            blocking,
+            blocking: revisableBlocking,
           }, null, 2)}\n`,
         );
-        console.log(`ℹ️ 检测到 PR #${existingPr.number} 的 ${blocking.length} 条阻塞意见，准备续做第 ${revisionsUsed + 1} 次自动修订`);
+        console.log(`ℹ️ 检测到 PR #${existingPr.number} 的 ${revisableBlocking.length} 条可修订阻塞${manualCount > 0 ? `（${manualCount} 条人工核验项不交给 Builder）` : ''}，准备续做第 ${revisionsUsed + 1} 次自动修订`);
       }
     }
     if (phase === 'code' && !lite) {
