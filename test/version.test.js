@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +21,7 @@ import {
   buildCheckSummary,
   checkDiscussionLockSync,
   checkSemverAndExecutors,
+  docSyncBlocked,
   checkDocsFreshnessAndPlaceholders,
   runAllChecks,
 } from '../scripts/check-pre-merge.mjs';
@@ -232,6 +233,85 @@ test('自检 3：代码改动与文档同步防陈旧检查（含占位符与死
   // 运行文档防陈旧与占位符扫描（在测试套件中允许通过当前非严格 diff 验证静态文档规范）
   const results = checkDocsFreshnessAndPlaceholders({ strictDiff: false });
   assert.ok(results.length >= 1, '文档防陈旧自检必须成功扫描');
+});
+
+test('严格模式忽略 SKIP_DOC_CHECK=1，非严格模式保留显式放行', () => {
+  // 非严格模式：显式 SKIP_DOC_CHECK=1 可放行；未设置时仍然失败
+  assert.equal(docSyncBlocked({ strictDiff: false, skipDoc: true }), false);
+  assert.equal(docSyncBlocked({ strictDiff: false, skipDoc: false }), true);
+  // 严格模式：无论是否设置 SKIP_DOC_CHECK，文档未同步都必须失败
+  assert.equal(docSyncBlocked({ strictDiff: true, skipDoc: true }), true);
+  assert.equal(docSyncBlocked({ strictDiff: true, skipDoc: false }), true);
+});
+
+test('CLI：--strict 失败提示不再建议 SKIP_DOC_CHECK=1，且实际行为与提示一致', (t) => {
+  let baseRef;
+  try {
+    baseRef = execFileSync('git', ['rev-parse', '--verify', 'origin/main'], {
+      cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    t.skip('缺少 origin/main，跳过 CLI 集成测试');
+    return;
+  }
+  const worktree = mkdtempSync(join(tmpdir(), 'ai-sota-premerge-cli-'));
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.GIT_DIR;
+  delete cleanEnv.GIT_WORK_TREE;
+  delete cleanEnv.GIT_INDEX_FILE;
+  delete cleanEnv.GIT_COMMON_DIR;
+  delete cleanEnv.SKIP_DOC_CHECK;
+  try {
+    execFileSync('git', ['worktree', 'add', '--detach', worktree, baseRef], { cwd: ROOT, env: cleanEnv, stdio: 'ignore' });
+    // macOS 的 tmpdir 可能是符号链接；CLI 入口用真实路径比较 import.meta.url，必须解析后再执行。
+    const worktreeReal = realpathSync(worktree);
+    // 基线 main 的文档完好；复制当前分支的新脚本，仅制造一个未同步文档的核心代码改动。
+    writeFileSync(join(worktreeReal, 'scripts', 'check-pre-merge.mjs'), readFileSync(join(ROOT, 'scripts', 'check-pre-merge.mjs')));
+    writeFileSync(join(worktreeReal, 'src', '__premerge_cli_test__.js'), 'export const premergeCliTest = true;\n');
+    const cli = join(worktreeReal, 'scripts', 'check-pre-merge.mjs');
+    const envBase = { ...cleanEnv, DISCUSSION_GROUP_DIR: join(worktreeReal, 'missing-discussion-group') };
+    const run = (args, env) => {
+      try {
+        return {
+          code: 0,
+          output: execFileSync(process.execPath, [cli, ...args], {
+            cwd: worktree, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+          }),
+        };
+      } catch (error) {
+        return { code: error.status, output: `${error.stdout || ''}${error.stderr || ''}` };
+      }
+    };
+
+    const nonStrictSkip = run([], { ...envBase, SKIP_DOC_CHECK: '1' });
+    assert.equal(nonStrictSkip.code, 0);
+    assert.match(nonStrictSkip.output, /已通过 SKIP_DOC_CHECK=1 放行文档检查/);
+
+    const strictSkip = run(['--strict'], { ...envBase, SKIP_DOC_CHECK: '1' });
+    assert.equal(strictSkip.code, 1);
+    assert.match(strictSkip.output, /严格模式（--strict）不接受 SKIP_DOC_CHECK=1/);
+    assert.ok(
+      !strictSkip.output.includes('若此改动确实无需更新任何文档，请显式设置 SKIP_DOC_CHECK=1'),
+      '严格模式不应再提示设置 SKIP_DOC_CHECK=1',
+    );
+
+    const nonStrictNoSkip = run([], envBase);
+    assert.equal(nonStrictNoSkip.code, 1);
+    assert.match(nonStrictNoSkip.output, /若此改动确实无需更新任何文档，请显式设置 SKIP_DOC_CHECK=1/);
+
+    const strictNoSkip = run(['--strict'], envBase);
+    assert.equal(strictNoSkip.code, 1);
+    assert.match(strictNoSkip.output, /严格模式（--strict）不接受 SKIP_DOC_CHECK=1/);
+  } finally {
+    try {
+      execFileSync('git', ['worktree', 'remove', '--force', worktree], { cwd: ROOT, env: cleanEnv, stdio: 'ignore' });
+    } catch {
+      rmSync(worktree, { recursive: true, force: true });
+    }
+    try {
+      execFileSync('git', ['worktree', 'prune'], { cwd: ROOT, env: cleanEnv, stdio: 'ignore' });
+    } catch {}
+  }
 });
 
 test('合并前全量自检汇总运行（check-pre-merge 集成）', () => {

@@ -18,6 +18,7 @@ const messages = {
   design_handoff_failed: ['设计到代码交接未完成，已保持阻塞', '无法取得完整设计回执或确认 converge 放行状态，请核对设计 PR 回执与放行记录后重跑。'],
   no_changes: ['待维护者裁定 · 无可发布变更', '请核对 Builder 理由和仍待处理的评审意见。'],
   revisions_exhausted: ['自动修订次数用尽', '人工修改当前分支，再执行 review_pr。'],
+  manual_verification_pending: ['待维护者核验', '剩余阻塞仅为人工核验项，已停止自动修订。请完成核验并把命令、环境与结果补充到 Issue 正文的「维护者预核验」段，再执行 review_pr。'],
   login_required: ['模型订阅登录失效', '恢复对应 CLI 的订阅登录后重跑原阶段。'],
   quota_exhausted: ['模型订阅额度不足', '等待额度恢复后重跑原阶段，已成功的审核可继续沿用。'],
   ci_wait_failed: ['CI 等待未取得通过结论（Fail-Closed）', 'CI 被取消、超时或查询持续失败，已跳过双审；请核对 CI 运行记录后重跑。'],

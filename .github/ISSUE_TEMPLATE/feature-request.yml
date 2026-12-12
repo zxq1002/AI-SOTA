@@ -12,6 +12,7 @@ body:
         默认走「先方案后开发」标准通道。是否跳过方案进入轻量通道，仅由维护者通过仓库标签或手动触发 `tri-agent-dev.yml`（`skip_design=true`）决定，Issue 正文不触发轻量通道。
         自动接力会在首次合格启动运行读取实时标签时确定通道（写入登记后补打标签不再改道、不重派）。要稳定走轻量，请先加 `tri-agent:lite` 再加 `tri-agent:start`，或建单时同时附加；要稳定走标准方案，请勿在启动运行期间提前补打 `tri-agent:lite`。
         涉及 `require_design_paths` 高风险路径（控制面、执行器、部署、数据库等）的需求必须先走标准方案 PR。
+        流水线自检（`npm test`、`npm run check:sensitive`、`npm run check:pre-merge`）由 CI 与 pre-push 固定执行，验收条件不要重复列出；这里只写产品行为、边界/失败路径、回归测试和无法自动化的手工核验项。
   - type: textarea
     id: background
     attributes:
@@ -43,13 +44,24 @@ body:
     id: acceptance
     attributes:
       label: 验收条件
-      description: 写成可核验的条目，最好包含正常路径、边界与失败路径。
+      description: 写成可核验的产品行为条目（正常路径、边界/失败路径、回归测试、用户可见结果或契约/数据约束）。不要重复 CI 已执行的 npm test、check:sensitive、check:pre-merge。
       placeholder: |
         - [ ] 正常路径……
         - [ ] 边界/失败路径……
         - [ ] 新增或更新回归测试……
+        - [ ] 用户可见结果、契约或数据约束……
     validations:
       required: true
+  - type: textarea
+    id: manual_verification
+    attributes:
+      label: 维护者预核验（仅无法由 CI 完成的项目）
+      description: 真实云凭据、多视口、生产环境等无法在 CI 完成的核验，请写明命令/环境/预期结果；评审前由维护者执行并把结果补充到本段。准备阶段只读取 Issue 正文，评论不会自动下发给 Reviewer。不要重复 CI 已执行的 npm test、check:sensitive、check:pre-merge。
+      placeholder: |
+        例如：在 320px/720px 视口核对页脚两列可点击、邮箱完整可读、无横向溢出。
+        若本 Issue 本身修改自检脚本，写清 `npm run check:pre-merge -- --strict` 的预期结果与执行环境。
+    validations:
+      required: false
   - type: textarea
     id: constraints
     attributes:
