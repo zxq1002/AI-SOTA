@@ -834,6 +834,8 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
           result,
         }, current);
         writeState(db, state);
+        // 回执返回已持久化的完整快照；4 行/1,500 字节预算只作用于本次 request.result，
+        // 避免心跳按同 checkedAt 把截断版本写回 worker_status.preflight。
         return { ok: true, preflight: decoratePreflight(storedStatus.preflight), preflightSeq: state.preflightSeq };
       }
       pushHistory(state, {

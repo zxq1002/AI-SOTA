@@ -977,6 +977,7 @@ class SeatsConfigTest(unittest.TestCase):
                 for seat in seats_doc["seats"]:
                     self.assertIn("votingPolicy", seat)
                     self.assertEqual(seat["model"], runner["modelId"])
+                    self.assertEqual(seat["effort"], runner["effort"])
                     self.assertEqual(seat["modelFamily"], runner["modelFamily"])
 
 
@@ -1119,7 +1120,8 @@ class InterpretationPreflightTest(unittest.TestCase):
                   "route": {"id": route["id"], "version": "3", "endpoint": route["endpoint"], "credentialRef": route["credentialRef"]}}
         captured = {}
 
-        def fake_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None):
+        def fake_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None,
+                       cleanup_timeout=None, deadline=None):
             if cmd and cmd[-1].startswith("command -v "):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             captured["cmd"] = list(cmd)
@@ -1153,6 +1155,130 @@ class InterpretationPreflightTest(unittest.TestCase):
             self.assertNotIn(key, captured["env"])
         # 本轮临时余额快照用完即删，不留在模型用户可读目录。
         self.assertEqual(list((self.wd / "sota").glob("interp-*-balance-*.json")), [])
+
+    def native_runner(self):
+        return {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+                "upstreamProviderId": "opencode-go", "routeId": "native"}
+
+    def run_native_usage_case(self, usage, wait=False, runner=None, snapshot_code=0,
+                              config_level=0, stdout="结论：可以开始\n", short_line=None, manual=None):
+        calls = []
+        runner = runner or self.native_runner()
+        normalized = worker.opencode_model_provider(runner)[1] or runner.get("modelId")
+
+        def fake_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None,
+                       cleanup_timeout=None, deadline=None):
+            if cmd and cmd[-1].startswith("command -v "):
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            calls.append(cmd)
+            target = next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE="))
+            Path(target).write_text(json.dumps({
+                "providers": ["opencode"], "seat_level": 0, "quota_level": 0,
+                "config_level": config_level, "overall": max(config_level, 0),
+                "opencode_specs": [normalized],
+                "details": {"OpenCode": {"level": 2 if short_line else 0, "lines": [
+                    f"本轮 OpenCode 席位机型：{normalized}",
+                    f"机型 {normalized}：" + (short_line or "短请求探测成功（仅验证可用性，无法得知剩余量）")]}},
+            }), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, snapshot_code, stdout, "")
+
+        w = worker.Worker()
+        w.proxy = mock.MagicMock()
+        with mock.patch.object(worker, "HOME", self.home), \
+             mock.patch.object(worker, "query_native_usage", return_value=usage) as query, \
+             mock.patch.object(worker, "build_interpretation_seats_config", return_value=({"version": 1, "seats": []}, [])) as seats_builder, \
+             mock.patch.object(worker, "run_agent", side_effect=fake_agent), \
+             mock.patch.object(w, "sleep_until", side_effect=worker.Cancelled) as sleep, \
+             mock.patch.object(w, "report"):
+            if wait:
+                with self.assertRaises(worker.Cancelled):
+                    w.run_interpretation_preflight(self.wd, runner)
+            else:
+                result = w.run_interpretation_preflight(self.wd, runner, manual=manual)
+                if manual:
+                    return result["snapshot"]
+        return w, calls, sleep, query, seats_builder
+
+    def test_native_usage_high_percent_still_runs_short_request_and_stays_risk(self):
+        usage = {"provider": "opencode-go", "status": "ok", "windows": [
+            {"id": "monthly", "usedPercent": 100, "resetsAt": 1767225600, "limited": False}]}
+        w, calls, sleep, query, _ = self.run_native_usage_case(usage)
+        self.assertEqual(len(calls), 1, "纯高百分比不得跳过短请求")
+        sleep.assert_not_called()
+        query.assert_called_once()
+        entry = w.preflight["providers"]["OpenCode"]
+        self.assertEqual(entry["level"], 1)
+        self.assertIn("Extra Usage", "\n".join(entry["lines"]))
+        self.assertIn("短请求探测成功", "\n".join(entry["lines"]))
+        self.assertNotIn("⛔", "\n".join(entry["lines"]))
+
+    def test_native_usage_explicit_limit_blocks_and_keeps_reset(self):
+        usage = {"provider": "opencode-go", "status": "rate_limited", "reason": "http_429", "windows": [
+            {"id": "weekly", "usedPercent": 100, "resetsAt": 1767225600, "limited": True}]}
+        w, calls, sleep, _, _ = self.run_native_usage_case(usage, wait=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(w.preflight["providers"]["OpenCode"]["level"], 2)
+        lines = w.preflight["providers"]["OpenCode"]["lines"]
+        self.assertTrue(lines[0].startswith("⛔"))
+        self.assertIn("额度耗尽", lines[0])
+        self.assertIn("重置", lines[0])
+        self.assertNotIn("⛔", lines[1], "Provider 摘要不得携带阻塞标记")
+
+    def test_native_single_runner_snapshot_preserves_complete_quota_evidence(self):
+        now = int(time.time() // 60 * 60)
+        early, late = now + 3600, now + 7200
+        short_line = "探测执行失败：[1308] 已达到使用上限，" + worker.format_usage_reset(late)
+        for go_reset, expected in ((None, None), (early, late)):
+            usage = {"status": "rate_limited", "reason": "http_429", "limitResets": [go_reset], "windows": []}
+            for manual in (None, {"deadline": time.monotonic() + 120}):
+                with self.subTest(go_reset=go_reset, manual=bool(manual)):
+                    result = self.run_native_usage_case(usage, wait=not manual, snapshot_code=2,
+                                                        short_line=short_line, manual=manual)
+                    snapshot = result if manual else result[0].preflight
+                    entry = snapshot["providers"]["OpenCode"]
+                    self.assertNotIn("_blocking_reset", entry)
+                    self.assertEqual(worker.preflight_resume_at(snapshot, now=now), expected)
+                    self.assertIn(worker.format_usage_reset(late) if expected else "恢复时间未知", entry["lines"][0])
+                    self.assertNotIn(worker.format_usage_reset(early), entry["lines"][0])
+
+    def test_native_usage_recomputes_snapshot_conclusion_despite_synthetic_script_output(self):
+        # 合成席位计划的插件配置项会让锁定脚本退出 2 并输出「不建议开始/有风险」；
+        # 范围、席位和机型校验通过后，快照必须按目标最终等级重算，不能被脚本原文覆盖。
+        usage = {"provider": "opencode-go", "status": "ok", "windows": [
+            {"id": "monthly", "usedPercent": 100, "resetsAt": 1767225600, "limited": False}]}
+        w, calls, sleep, _, _ = self.run_native_usage_case(
+            usage, snapshot_code=2, config_level=2, stdout="结论：可以开始\n")
+        entry = w.preflight["providers"]["OpenCode"]
+        self.assertEqual((entry["level"], w.preflight["code"], w.preflight["conclusion"]),
+                         (1, 1, "有风险，建议确认后再开始"), w.preflight)
+        self.assertLessEqual(entry["level"], 1, "合成插件配置不得把目标快照升成不可用")
+
+    def test_native_usage_auth_failure_does_not_skip_short_request(self):
+        usage = {"provider": "opencode-go", "status": "auth", "reason": "http_403", "windows": []}
+        w, calls, sleep, _, _ = self.run_native_usage_case(usage)
+        self.assertEqual(len(calls), 1)
+        sleep.assert_not_called()
+        entry = w.preflight["providers"]["OpenCode"]
+        self.assertEqual(entry["level"], 1)
+        self.assertIn("认证失败", "\n".join(entry["lines"]))
+        self.assertIn("短请求探测成功", "\n".join(entry["lines"]))
+
+    def test_native_usage_normalizes_legacy_split_binding_and_syncs_conclusion(self):
+        legacy = {"runnerType": "opencode", "modelId": "glm-5.3", "effort": "high",
+                  "upstreamProviderId": "opencode-go", "routeId": "native"}
+        usage = {"provider": "opencode-go", "status": "rate_limited", "windows": [
+            {"id": "weekly", "usedPercent": 100, "resetsAt": 1767225600, "limited": True}]}
+        w, calls, sleep, _, seats_builder = self.run_native_usage_case(usage, wait=True, runner=legacy)
+        self.assertIn("OPENCODE_SPECS=opencode-go/glm-5.3", " ".join(calls[0]))
+        self.assertIn("SOTA_OPENCODE_EFFORT=high", " ".join(calls[0]),
+                      "冻结档位必须传给模型侧包装器，实际短请求才能校验同一档位")
+        self.assertNotIn("#high", " ".join(calls[0]),
+                         "OPENCODE_SPECS 按锁定脚本契约只传模型 ID；档位由模型侧包装器注入")
+        self.assertEqual(seats_builder.call_args.args[0]["modelId"], "opencode-go/glm-5.3")
+        entry = w.preflight["providers"]["OpenCode"]
+        self.assertEqual(entry["level"], 2)
+        self.assertEqual(w.preflight["conclusion"], "不建议开始")
+        self.assertEqual(w.preflight["code"], 2)
 
     def test_exhausted_balance_merges_snapshot_before_waiting(self):
         route = CompatRouteGuardTest().route()

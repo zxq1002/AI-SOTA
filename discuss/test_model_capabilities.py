@@ -1,10 +1,15 @@
 """模型设置协议、目录优先与短请求兜底；执行端全部替身，不消耗模型用量。"""
+import contextlib
+import http.server
 import importlib.util
+import io
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -748,6 +753,254 @@ class SnapshotTests(unittest.TestCase):
         with patch.dict('os.environ', {'CLAUDE_ROUTES_JSON': json.dumps([{'id': 'not-dict'}])}, clear=False):
             res_err2 = cap.probe('claude', 'deepseek-flash', 'high', '/', route_id='route-deepseek-compat')
             self.assertEqual(res_err2, {'status': 'failed', 'method': 'probe', 'reason': 'unauthenticated'})
+
+
+class ProviderUsageTest(unittest.TestCase):
+    def test_active_credential_selection_uses_key_or_oauth_access_only(self):
+        data = {'connections': [
+            {'id': 'env', 'type': 'env', 'active': False, 'name': 'OPENCODE_API_KEY'},
+            {'id': 'old', 'type': 'credential', 'active': False, 'value': {'key': 'OLD_SENTINEL'}},
+            {'id': 'go', 'type': 'credential', 'active': True, 'value': {'key': 'GO_SENTINEL'}},
+        ]}
+        self.assertEqual(cap._usage_active_token(data), 'GO_SENTINEL')
+        self.assertEqual(cap._usage_active_token({'active': 'oauth', 'connections': [
+            {'id': 'oauth', 'value': {'access': 'OAUTH_SENTINEL'}}]}), 'OAUTH_SENTINEL')
+        self.assertEqual(cap._usage_active_token({'active': 'go', 'go': {'value': {'key': 'MAP_SENTINEL'}}}),
+                         'MAP_SENTINEL')
+        self.assertEqual(cap._usage_active_token({'connections': []}), '')
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'a', 'active': True, 'value': {'key': 'A'}},
+            {'id': 'b', 'active': True, 'value': {'key': 'B'}}]}), '')
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'a', 'active': True, 'value': {'key': 'BAD KEY'}}]}), '')
+
+    def test_active_credential_rejects_ambiguous_env_and_oversized_exports(self):
+        # 顶层 active=true 与唯一连接的显式 active=false 冲突：不得把该连接当作活动凭据。
+        self.assertEqual(cap._usage_active_token({'active': True, 'connections': [
+            {'id': 'only', 'type': 'credential', 'active': False, 'value': {'key': 'SENTINEL'}}]}), '')
+        # 活动 env 连接（dict 或字符串 value）不得发用量请求。
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'env', 'type': 'env', 'active': True, 'value': {'key': 'SENTINEL'}}]}), '')
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'env', 'type': 'env', 'active': True, 'value': 'OPENCODE_API_KEY'}]}), '')
+        self.assertEqual(cap._usage_active_token({'active': 'env', 'connections': [
+            {'id': 'env', 'type': 'env', 'value': 'OPENCODE_API_KEY'}]}), '')
+        # 超过上限的连接列表和第二个活动候选都在发请求前拒绝。
+        too_many = [{'id': f'c{i}', 'value': {'key': f'K{i}'}} for i in range(51)]
+        self.assertEqual(cap._usage_active_token({'connections': too_many}), '')
+        hidden_second = [{'id': f'c{i}', 'type': 'credential', 'value': {'key': f'K{i}'}} for i in range(51)]
+        hidden_second[-1]['active'] = True
+        self.assertEqual(cap._usage_active_token({'connections': hidden_second}), '')
+        # 多个无标记连接、未知类型和字符串 value 同样视为格式不明。
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'a', 'value': {'key': 'A'}}, {'id': 'b', 'value': {'key': 'B'}}]}), '')
+        # 单个存储连接但连接与信封都没有 active 证据：无法证明活动账户，不得查询。
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'only', 'type': 'credential', 'value': {'key': 'SENTINEL'}}]}), '')
+        self.assertEqual(cap._usage_active_token({'active': True, 'connections': [
+            {'id': 'only', 'type': 'credential', 'value': {'key': 'SENTINEL'}}]}), '')
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'a', 'type': 'mystery', 'active': True, 'value': {'key': 'A'}}]}), '')
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'a', 'type': 'credential', 'active': True, 'value': 'A'}]}), '')
+
+    def test_export_command_uses_standalone_only_for_v2_and_never_reads_env(self):
+        export = json.dumps({'connections': [{'id': 'go', 'active': True, 'value': {'key': 'K'}}]})
+        with patch.object(cap, 'command', side_effect=[(0, 'opencode v2.0.31'), (0, export)]) as command, \
+             patch.dict(os.environ, {'OPENCODE_API_KEY': 'ENV_SENTINEL', 'ZHIPU_API_KEY': 'ENV_SENTINEL'}, clear=False):
+            self.assertEqual(cap.opencode_usage_token('opencode-go', '/', time.monotonic() + 5), 'K')
+        auth_args = command.call_args_list[1].args[0]
+        self.assertEqual(auth_args[:2], ['opencode', '--standalone'])
+        self.assertEqual(auth_args[-3:], ['auth', 'export', 'opencode-go'])
+        with patch.object(cap, 'command', side_effect=[(0, 'opencode v1.2.0'), (0, export)]) as old_command:
+            self.assertEqual(cap.opencode_usage_token('opencode-go', '/', time.monotonic() + 5), 'K')
+        self.assertNotIn('--standalone', old_command.call_args_list[1].args[0])
+        for bad in ((1, ''), (0, 'not-json')):
+            with patch.object(cap, 'command', side_effect=[(0, 'opencode v2.0.31'), bad]):
+                self.assertEqual(cap.opencode_usage_token('opencode-go', '/', time.monotonic() + 5), '')
+
+    def test_go_usage_parses_three_windows_and_ignores_invalid_percentages(self):
+        payload = {'usage': {
+            'rolling': {'percent': 12.5, 'resetsAt': '2026-12-13T10:00:00Z'},
+            'weekly': {'percent': '99', 'resetsAt': '2026-12-14T00:00:00Z'},
+            'monthly': {'percent': True, 'resetsAt': 1767225600000},
+        }}
+        with patch.object(cap, 'opencode_usage_token', return_value='K'), \
+             patch.object(cap, '_usage_http_json', return_value={'status': 'ok', 'data': payload}) as http:
+            result = cap.provider_usage({'provider': 'opencode-go'}, '/')
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual([w['id'] for w in result['windows']], ['rolling'])
+        self.assertEqual(result['windows'][0]['usedPercent'], 12.5)
+        self.assertTrue(result['windows'][0]['resetsAt'] > 1765000000)
+        self.assertEqual(http.call_args.args[0], 'https://opencode.ai/zen/go/v1/usage')
+        self.assertEqual(http.call_args.args[1], 'K')
+        # 缺少有效窗口时判未知，不把空结构当可用。
+        with patch.object(cap, 'opencode_usage_token', return_value='K'), \
+             patch.object(cap, '_usage_http_json', return_value={'status': 'ok', 'data': {'usage': {}}}):
+            self.assertEqual(cap.provider_usage({'provider': 'opencode-go'}, '/')['status'], 'unknown')
+
+    def test_go_usage_explicit_limit_and_http_status_mapping(self):
+        payload = {'usage': {'rolling': {'percent': 100, 'limit_reached': True,
+                                         'resetsAt': '2026-12-13T12:00:00Z'}}}
+        with patch.object(cap, 'opencode_usage_token', return_value='K'), \
+             patch.object(cap, '_usage_http_json', return_value={'status': 'ok', 'data': payload}):
+            result = cap.provider_usage({'provider': 'opencode-go'}, '/')
+        self.assertEqual(result['status'], 'rate_limited')
+        self.assertTrue(result['windows'][0]['limited'])
+        for http_status, expected in ((401, 'auth'), (403, 'auth'), (402, 'rate_limited'), (429, 'rate_limited'), (500, 'unknown')):
+            with self.subTest(status=http_status), patch.object(cap, 'opencode_usage_token', return_value='K'), \
+                 patch.object(cap, '_usage_http_json', return_value={'status': expected, 'reason': f'http_{http_status}'}):
+                self.assertEqual(cap.provider_usage({'provider': 'opencode-go'}, '/')['status'], expected)
+
+    def test_go_top_level_limit_keeps_same_object_reset(self):
+        result = cap._go_usage({'limit_reached': True, 'resetsAt': '2026-12-13T12:00:00Z',
+                                'usage': {'rolling': {'percent': 20}}})
+        self.assertEqual(result['status'], 'rate_limited')
+        self.assertTrue(result['limitResets'][0] > 1765000000)
+        missing = cap._go_usage({'usage': {'limit_reached': True, 'rolling': {'percent': 20}}})
+        self.assertEqual(missing['limitResets'], [None])
+
+    def test_go_usage_reads_top_level_limit_and_keeps_limited_reset_without_percent(self):
+        # 明确限流信号在 data 顶层，窗口在 data.usage；限流窗口缺百分比但保留重置时间。
+        payload = {'status': 'rate-limited', 'usage': {
+            'rolling': {'resetsAt': '2026-12-13T12:00:00Z', 'limit_reached': True},
+            'monthly': {'percent': 100, 'resetsAt': '2026-12-20T12:00:00Z'}}}
+        result = cap._go_usage(payload)
+        self.assertEqual(result['status'], 'rate_limited')
+        limited = [w for w in result['windows'] if w['limited']]
+        self.assertEqual([w['id'] for w in limited], ['rolling'])
+        self.assertIsNone(limited[0]['usedPercent'])
+        self.assertTrue(limited[0]['resetsAt'] > 1765000000)
+        # 仅顶层 limit_reached=true 也必须判为明确限流。
+        self.assertEqual(cap._go_usage({'limit_reached': True, 'usage': {'rolling': {'percent': 20}}})['status'],
+                         'rate_limited')
+        # 顶部 status 为 rate-limited 而窗口全部正常时仍以明确限流为准。
+        self.assertEqual(cap._go_usage({'status': 'rate-limited', 'usage': {
+            'rolling': {'percent': 20}}})['status'], 'rate_limited')
+
+    def test_unsupported_provider_and_no_active_credential_make_no_http_call(self):
+        with patch.object(cap, '_usage_http_json') as http:
+            result = cap.provider_usage({'provider': 'zhipuai-coding-plan'}, '/')
+        self.assertEqual(result['status'], 'unsupported')
+        http.assert_not_called()
+        with patch.object(cap, 'opencode_usage_token', return_value=''), \
+             patch.object(cap, '_usage_http_json') as http:
+            result = cap.provider_usage({'provider': 'opencode-go'}, '/')
+        self.assertEqual(result['status'], 'unknown')
+        self.assertEqual(result['reason'], 'no_active_credential')
+        http.assert_not_called()
+        exports = (
+            {'active': True, 'connections': [
+                {'id': 'only', 'type': 'credential', 'active': False, 'value': {'key': 'SENTINEL'}}]},
+            {'connections': [{'id': 'env', 'type': 'env', 'active': True, 'value': {'key': 'SENTINEL'}}]},
+            {'connections': [{'id': 'env', 'type': 'env', 'active': True, 'value': 'OPENCODE_API_KEY'}]},
+            # 只有单连接但没有任何 active 标记；以及顶层 active=true 配唯一无标记连接。
+            {'connections': [{'id': 'only', 'type': 'credential', 'value': {'key': 'SENTINEL'}}]},
+            {'active': True, 'connections': [{'id': 'only', 'type': 'credential', 'value': {'key': 'SENTINEL'}}]},
+        )
+        for export in exports:
+            with self.subTest(export=export), patch.object(
+                    cap, 'command', side_effect=[(0, 'opencode v2.0.31'), (0, json.dumps(export))]), \
+                    patch.object(cap, '_usage_http_json') as http:
+                result = cap.provider_usage({'provider': 'opencode-go'}, '/')
+                self.assertEqual(result['reason'], 'no_active_credential')
+                http.assert_not_called()
+
+    def test_usage_http_errors_do_not_echo_response_bodies(self):
+        sentinel = 'HTTP-LEAK-SENTINEL-0123456789'
+
+        class Unauthorized(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(401)
+                self.send_header('Content-Type', 'text/plain')
+                self.end_headers()
+                self.wfile.write(sentinel.encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Unauthorized)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}/usage'
+            result = cap._usage_http_json(url, 'K', time.monotonic() + 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(result, {'status': 'auth', 'reason': 'http_401'})
+        self.assertNotIn(sentinel, json.dumps(result))
+        with patch.object(cap, 'opencode_usage_token', return_value='K'), \
+             patch.object(cap, '_usage_http_json', side_effect=RuntimeError(sentinel)):
+            result = cap.provider_usage({'provider': 'opencode-go'}, '/')
+        self.assertEqual(result['status'], 'unknown')
+        self.assertEqual(result['reason'], 'exception')
+        self.assertNotIn(sentinel, json.dumps(result, ensure_ascii=False))
+
+    def test_usage_dispatch_runs_before_inventory(self):
+        request = json.dumps({'usage': {'provider': 'opencode-go'}})
+        fake = type('FakeStdin', (), {'buffer': io.BytesIO(request.encode())})()
+        out = io.StringIO()
+        with patch.object(cap.sys, 'stdin', fake), patch.object(cap, 'inventory') as inventory, \
+             patch.object(cap, 'provider_usage', return_value={'provider': 'opencode-go', 'status': 'ok', 'windows': []}), \
+             contextlib.redirect_stdout(out):
+            cap.main()
+        inventory.assert_not_called()
+        self.assertEqual(json.loads(out.getvalue())['usage']['provider'], 'opencode-go')
+
+    def test_usage_http_rejects_redirects_and_slow_bodies(self):
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header('Location', 'http://127.0.0.1/elsewhere')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Redirect)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}/usage'
+            result = cap._usage_http_json(url, 'K', time.monotonic() + 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(result['status'], 'unknown')
+        self.assertEqual(result['reason'], 'http_302')
+
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                for _ in range(20):
+                    try:
+                        self.wfile.write(b'{')
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    time.sleep(0.1)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Slow)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}/usage'
+            started = time.monotonic()
+            try:
+                result = cap._usage_http_json(url, 'K', started + 0.3)
+            except cap.QueryFailed:
+                result = {'status': 'unknown'}
+            self.assertEqual(result['status'], 'unknown')
+            self.assertLess(time.monotonic() - started, 2.0, "慢响应体不得突破绝对截止")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == '__main__':

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -749,8 +750,10 @@ class LiveDiscussionGroup(unittest.TestCase):
                     'import json, os, sys\n'
                     f'if "--version" in sys.argv: print("opencode {version}", file=sys.stderr); sys.exit(0)\n'
                     f'assert ("--standalone" in sys.argv) == {version.startswith("v2")!r}\n'
-                    'assert "opencode-go/glm-5.3" in sys.argv\n'
-                    'assert not any(k in os.environ for k in ("ROUTE_SECRET_FIXTURE","OPENCODE_STATUS_FILE","OPENCODE_USAGE_FILE"))\n'
+                    + ('assert "opencode-go/glm-5.3#high" in sys.argv\n' if version.startswith("v2")
+                       else 'assert "--variant" in sys.argv and sys.argv[sys.argv.index("--variant") + 1] == "high"\n'
+                            'assert "opencode-go/glm-5.3" in sys.argv and not any("#high" in a for a in sys.argv)\n')
+                    + 'assert not any(k in os.environ for k in ("ROUTE_SECRET_FIXTURE","OPENCODE_STATUS_FILE","OPENCODE_USAGE_FILE"))\n'
                     'print(json.dumps({"type":"text","part":{"text":"MODEL_OK"}}))\n')
                 cli.write_text(script, encoding="utf-8")
                 cli.chmod(0o755)
@@ -766,6 +769,172 @@ class LiveDiscussionGroup(unittest.TestCase):
                 self.assertEqual(raw["providers"], [runner])
                 self.assertEqual(raw["seat_level"], 0)
                 self.assertLess(raw["quota_level"], 2)
+
+    def test_native_only_scoped_preflight_filters_agent_env_and_uses_one_usage_source(self):
+        # 仅 OpenCode 自动阶段：主脚本只做 --no-probe 结构检查，且必须经切换模型 UID 后的
+        # 环境白名单启动；agent.env 的 OPENCODE_API_KEY/QUOTA_OPENCODE_API_KEY、状态/用量文件
+        # 与余额文件不得让锁定脚本触发额外用量查询，仅 CLI active 导出路径发出一次只读 GET。
+        self.box.prepare(None)
+        v2_cfg = {
+            "protocol": 2, "configId": "native-only", "routes": [],
+            "bindings": {
+                "b-host": {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+                           "upstreamProviderId": "opencode-go", "originVendor": "zhipu", "modelFamily": "glm"},
+                "b-primary": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high",
+                              "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "non_voting"},
+                "b-skeptic": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high",
+                              "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "strong"},
+                "b-advisor": {"runnerType": "agy", "modelId": "gemini-3.8-flash-high", "effort": "high",
+                              "originVendor": "google", "modelFamily": "gemini", "votingPolicy": "ordinary_optional"},
+                "b-verifier": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high",
+                               "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "ordinary_required"},
+                "b-secondary": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high",
+                                "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "non_voting"},
+                "b-review": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high",
+                             "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "non_voting"},
+            },
+            "host": {"bindingRef": "b-host"},
+            "council": {"seats": [
+                {"id": "primary-chair", "bindingRef": "b-primary", "votingPolicy": "non_voting"},
+                {"id": "skeptic", "bindingRef": "b-skeptic", "votingPolicy": "strong"},
+                {"id": "advisor", "bindingRef": "b-advisor", "votingPolicy": "ordinary_optional"},
+                {"id": "verifier", "bindingRef": "b-verifier", "votingPolicy": "ordinary_required"},
+                {"id": "secondary-chair", "bindingRef": "b-secondary", "votingPolicy": "non_voting"},
+            ]},
+            "finalReview": {"bindingRef": "b-review"},
+        }
+        defaults = json.loads(worker.MODEL_DEFAULTS.read_text(encoding="utf-8"))
+        seats_doc, _ = worker.build_interpretation_seats_config(v2_cfg["bindings"]["b-host"], defaults)
+        seats_file = self.box.base / "native-only-seats.json"
+        seats_file.write_text(json.dumps(seats_doc, ensure_ascii=False), encoding="utf-8")
+        http_reqs = []
+
+        class UsageHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                http_reqs.append((self.path, self.headers.get("Authorization")))
+                body = json.dumps({"usage": {
+                    "rolling": {"percent": 10}, "weekly": {"percent": 20}, "monthly": {"percent": 30}}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                return
+
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp, \
+                socketserver.ThreadingTCPServer(("127.0.0.1", 0), UsageHandler) as srv:
+            srv.daemon_threads = True
+            srv_thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            srv_thread.start()
+            try:
+                wd = Path(tmp)
+                (wd / "sota").mkdir()
+                log = wd / "opencode-calls.json"
+                export_log = wd / "opencode-exports.json"
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nimport json, os, sys\n"
+                    "if '--version' in sys.argv: print('opencode v2.0.31'); sys.exit(0)\n"
+                    "for bad in ('OPENCODE_API_KEY', 'QUOTA_OPENCODE_API_KEY', 'OPENCODE_BALANCE_FILE', "
+                    "'OPENCODE_STATUS_FILE', 'OPENCODE_USAGE_FILE'):\n"
+                    "    assert bad not in os.environ, bad\n"
+                    "if 'auth' in sys.argv and 'export' in sys.argv:\n"
+                    f"    open({str(export_log)!r}, 'a').write(json.dumps(sys.argv) + '\\n')\n"
+                    "    print(json.dumps({'connections': [{'type': 'stored', 'active': True, "
+                    "'value': {'key': 'ACTIVE_CLI_KEY_ONLY'}}]}))\n"
+                    "    sys.exit(0)\n"
+                    f"open({str(log)!r}, 'a').write(json.dumps(sys.argv) + '\\n')\n"
+                    "print(json.dumps({'type': 'text', 'part': {'text': 'MODEL_OK'}}))\n", encoding="utf-8")
+                cli.chmod(0o755)
+                wrapper_mq = wd / "model_query.py"
+                usage_url = f"http://127.0.0.1:{srv.server_address[1]}/zen/go/v1/usage"
+                wrapper_mq.write_text(
+                    f"import sys\nsys.path.insert(0, {str(Path(worker.MODEL_QUERY).parent)!r})\n"
+                    "import model_capabilities as mc\n"
+                    f"mc.USAGE_PROVIDERS['opencode-go']['url'] = {usage_url!r}\n"
+                    "sys.exit(mc.main())\n", encoding="utf-8")
+                balance_file = wd / "balance.json"
+                balance_file.write_text('{"status":"ok","usage":{"rolling":{"percent":99}}}', encoding="utf-8")
+                status_file = wd / "status.json"
+                status_file.write_text('{"status":"ok","provider":"opencode"}', encoding="utf-8")
+                usage_file = wd / "usage.json"
+                usage_file.write_text('{"status":"ok","provider":"opencode"}', encoding="utf-8")
+                env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}", "HOME": str(wd),
+                       "OPENCODE_API_KEY": "synthetic", "QUOTA_OPENCODE_API_KEY": "synthetic",
+                       "OPENCODE_BALANCE_FILE": str(balance_file),
+                       "OPENCODE_STATUS_FILE": str(status_file), "OPENCODE_USAGE_FILE": str(usage_file)}
+                w = worker.Worker()
+                w.model_config = v2_cfg
+                w.seats_file = seats_file
+                with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                        patch.object(worker, "HOME_FD", None), patch.object(worker, "AGENT_USER", ""), \
+                        patch.object(worker, "MODEL_QUERY", wrapper_mq), \
+                        patch.object(worker, "PREFLIGHT_SCOPED", True), \
+                        patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled):
+                    w.run_preflight(wd, "draft")
+            finally:
+                srv.shutdown()
+                srv_thread.join(timeout=1)
+            self.assertEqual(http_reqs, [("/zen/go/v1/usage", "Bearer ACTIVE_CLI_KEY_ONLY")],
+                             "只应经 CLI active 导出路径发起一次只读用量 GET")
+            exports = [json.loads(line) for line in export_log.read_text(encoding="utf-8").splitlines() if line]
+            self.assertEqual(len(exports), 1)
+            calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
+            self.assertEqual(len(calls), 1, "仅主脚本结构门槛后的一次原生短请求")
+            argv = calls[0]
+            self.assertIn("opencode-go/glm-5.3#high", argv)
+            self.assertEqual(w.preflight["code"], 0, w.preflight)
+            self.assertEqual(w.preflight["providers"]["OpenCode"]["level"], 0)
+            self.assertTrue(any("OpenCode Go｜5 小时剩 90%；周剩 80%；月剩 70%" in line
+                                for line in w.preflight["providers"]["OpenCode"]["lines"]), w.preflight)
+
+    def test_native_sanitizer_real_locked_script_diagnostics(self):
+        # 真实锁定脚本的失败尾行经模型侧清洗器投影：未确认回复与自由文本不得伪造 [1308]，
+        # 认可四位业务码才保留数字码，且敏感哨兵文本不得泄漏到共用判定或快照。
+        self.box.prepare(None)
+        binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+                   "upstreamProviderId": "opencode-go", "routeId": "native", "routeRevision": "1",
+                   "originVendor": "zhipu", "modelFamily": "glm"}
+        cases = (
+            ("unconfirmed-reply", 0, json.dumps({"type": "status", "text": "quota [1308] SECRET_SENTINEL"}), "",
+             2, "transient", "探测失败或额度未知（未确认回复）", False),
+            ("generic-crash", 1, "", "quota-preflight crashed SECRET_SENTINEL",
+             2, "transient", "探测执行失败（未匹配业务分类）", False),
+            ("english-rate-limit", 1, "", "usage limit reached SECRET_SENTINEL",
+             2, "quota", "探测执行失败：额度不足或限流", False),
+            ("explicit-1308", 1, "", "[1308] 已达到5小时的使用上限。SECRET_SENTINEL",
+             2, "quota", "[1308][已达到5小时的使用上限。]", True),
+        )
+        for name, rc, stdout_line, stderr_line, exp_level, exp_cat, exp_substr, expect_1308 in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nimport sys\n"
+                    "if '--version' in sys.argv: print('opencode v2.0.31', file=sys.stderr); sys.exit(0)\n"
+                    f"if {stdout_line!r}: print({stdout_line!r})\n"
+                    f"if {stderr_line!r}: print({stderr_line!r}, file=sys.stderr)\n"
+                    f"sys.exit({rc})\n", encoding="utf-8")
+                cli.chmod(0o755)
+                child = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}", "HOME": str(wd)}
+                w = worker.Worker()
+                manual = {"deadline": time.monotonic() + 30, "cancelled": lambda: False, "return_raw": True}
+                with patch.dict(os.environ, child, clear=True), patch.object(worker, "HOME", self.box.root), \
+                        patch.object(worker, "AGENT_USER", ""), patch.object(worker, "quota_child_env", return_value=child), \
+                        patch.object(w, "_native_usage", return_value={"provider": "opencode-go", "status": "unsupported", "windows": []}):
+                    shot = w.run_interpretation_preflight(wd, binding, manual=manual)
+                detail = shot["parsed"]["details"]["OpenCode"]
+                joined = "\n".join(detail["lines"])
+                self.assertNotIn("SECRET_SENTINEL", joined)
+                self.assertEqual(detail["level"], exp_level, detail)
+                self.assertEqual(detail.get("_category"), exp_cat, detail)
+                self.assertIn(exp_substr, joined)
+                if expect_1308:
+                    self.assertIn("[1308]", joined)
+                else:
+                    self.assertNotIn("[1308]", joined)
 
     def test_manual_discussion_separates_opencode_seats_from_the_compat_route_balance(self):
         # 锁定脚本在 Claude 兼容路由和原生 OpenCode 席位共用余额入口：带上兼容路由的余额时，
@@ -821,7 +990,7 @@ class LiveDiscussionGroup(unittest.TestCase):
             probed = ["本轮 OpenCode 席位机型：zhipuai-coding-plan/glm-5.4",
                       "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]
 
-            def main_pass(cmd, timeout, cwd=None, cancelled=None, env=None):
+            def main_pass(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None, deadline=None):
                 target = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE=")))
                 target.write_text(json.dumps({"quota_level": 0, "config_level": 0, "seat_level": 0, "overall": 0,
                                               "providers": ["claude"], "details": {
@@ -868,7 +1037,8 @@ class LiveDiscussionGroup(unittest.TestCase):
                "originVendor": "zhipu", "modelFamily": "glm"}
         balance = {"currency": "USD", "total_balance": "20.00"}
         exhausted = "[1308][已达到5小时的使用上限。]"
-        for reply, level in (("OK", 0), (exhausted, 2)):
+        # 智谱用量接口本期未适配：短请求通过时仍按“余量未知”记风险，耗尽时按额度不可用。
+        for reply, level, risk_only in (("OK", 1, True), (exhausted, 2, False)):
             with self.subTest(reply=reply), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
                 wd = Path(tmp)
                 cli = wd / "opencode"
@@ -904,7 +1074,10 @@ class LiveDiscussionGroup(unittest.TestCase):
                 self.assertEqual(result["parsed"]["providers"]["Claude"]["level"], 0, "兼容路由按自己的余额判定")
                 entry = result["parsed"]["providers"]["OpenCode"]
                 self.assertEqual(entry["level"], level, entry["lines"])
-                if level:
+                if risk_only:
+                    self.assertTrue(any("余量未知" in line for line in entry["lines"]), entry["lines"])
+                    self.assertFalse(any(exhausted in line for line in entry["lines"]), entry["lines"])
+                else:
                     self.assertTrue(any(exhausted in line for line in entry["lines"]), entry["lines"])
                 argv = json.loads((wd / "probe.json").read_text(encoding="utf-8"))
                 self.assertEqual(argv[argv.index("--model") + 1], "zhipuai-coding-plan/glm-5.4")
@@ -913,9 +1086,11 @@ class LiveDiscussionGroup(unittest.TestCase):
     def test_locked_opencode_preflight_separates_authentication_from_quota(self):
         binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "originVendor": "zhipu",
                    "upstreamProviderId": "opencode-go", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm"}
-        cases = (("unauthorized", RuntimeError, "上游认证失败"), ("unexpected failure", RuntimeError, "探测执行失败"),
-                 ("usage limit reached", worker.Cancelled, ""))
-        for diagnostic, outcome, reason in cases:
+        # 认证失败按环境暂停；未匹配的探测失败按暂态复查；额度文案进入等待。
+        cases = (("unauthorized", worker.Cancelled, "", "env"),
+                 ("unexpected failure", worker.Cancelled, "", "transient"),
+                 ("usage limit reached", worker.Cancelled, "", None))
+        for diagnostic, outcome, reason, kind in cases:
             with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
                 wd = Path(tmp)
                 cli = wd / "opencode"
@@ -936,10 +1111,17 @@ class LiveDiscussionGroup(unittest.TestCase):
                 w = worker.Worker()
                 with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
                      patch.object(worker, "AGENT_USER", ""), patch.object(worker, "agent_command", side_effect=launch_with_agent_env), \
-                     patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
+                     patch.object(w, "report") as report, patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
                     with self.assertRaisesRegex(outcome, reason):
                         w.run_interpretation_preflight(wd, binding)
                     self.assertEqual(wait.call_count, int(outcome is worker.Cancelled))
+                    waiting = next(c.kwargs["progress"]["waiting"] for c in report.call_args_list
+                                   if c.args[0] == "wait")
+                    self.assertEqual(waiting.get("kind"), kind, diagnostic)
+                    if kind == "env":
+                        self.assertIn("认证", waiting["reason"])
+                    elif kind == "transient":
+                        self.assertIn("暂未通过", waiting["reason"])
 
     def test_locked_opencode_preflight_accepts_glm_coding_plan_binding(self):
         # 智谱官方订阅经 OpenCode 内置提供方派发：锁定脚本无需改动即可校验席位计划并完成定向预检
@@ -979,10 +1161,10 @@ class LiveDiscussionGroup(unittest.TestCase):
                    "upstreamProviderId": "zhipuai-coding-plan", "originVendor": "zhipu", "modelFamily": "glm",
                    "canonicalOriginKey": "zhipu:glm"}
         # 锁定脚本只按英文文案识别额度耗尽：中文额度文案落入“探测执行失败”明细，仍按额度不足等待复查；
-        # 套餐到期不会随等待恢复，仍判失败并保留原文。
-        cases = (("[1308][已达到5小时的使用上限。您的限额将在 2026-12-10 18:00 重置]", worker.Cancelled),
-                 ("您的 GLM Coding Plan 套餐已到期，暂无法使用", RuntimeError))
-        for diagnostic, outcome in cases:
+        # 套餐到期不会随等待恢复，仍判环境暂停并保留原因。
+        cases = (("[1308][已达到5小时的使用上限。您的限额将在 2026-12-10 18:00 重置]", worker.Cancelled, None),
+                 ("您的 GLM Coding Plan 套餐已到期，暂无法使用", worker.Cancelled, "env"))
+        for diagnostic, outcome, kind in cases:
             with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
                 wd = Path(tmp)
                 cli = wd / "opencode"
@@ -995,11 +1177,94 @@ class LiveDiscussionGroup(unittest.TestCase):
                 env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}"}
                 w = worker.Worker()
                 with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
-                     patch.object(worker, "AGENT_USER", ""), patch.object(w, "report"), \
+                     patch.object(worker, "AGENT_USER", ""), patch.object(w, "report") as report, \
                      patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
                     with self.assertRaises(outcome):
                         w.run_interpretation_preflight(wd, binding)
                     self.assertEqual(wait.call_count, int(outcome is worker.Cancelled))
+                    waiting = next(c.kwargs["progress"]["waiting"] for c in report.call_args_list
+                                   if c.args[0] == "wait")
+                    self.assertEqual(waiting.get("kind"), kind, diagnostic)
+                    if kind == "env":
+                        self.assertIn("套餐", waiting["reason"])
+
+    def test_native_opencode_diagnostics_never_write_key_sentinel_to_shared_files(self):
+        binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+                   "upstreamProviderId": "opencode-go", "routeId": "native", "routeRevision": "1"}
+        sentinel = "NATIVE-LEAK-SENTINEL-0123456789"
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+            wd = Path(tmp)
+            bin_dir = wd / "bin"
+            bin_dir.mkdir()
+            cli = bin_dir / "opencode"
+            cli.write_text(
+                "#!/usr/bin/env python3\nimport os, sys\n"
+                "if '--version' in sys.argv: print('opencode v2.0.31', file=sys.stderr); sys.exit(0)\n"
+                "assert '--standalone' in sys.argv\n"
+                f"print({sentinel!r}, file=sys.stderr); sys.exit(1)\n", encoding="utf-8")
+            cli.chmod(0o755)
+            w = worker.Worker()
+            w.preflight = {"providers": {"OpenCode": {"level": 0, "label": "✅ 可用", "lines": ["old"]}}}
+            search_path = os.pathsep.join([str(bin_dir), str(Path(sys.executable).parent), "/usr/bin", "/bin"])
+            if shutil.which("jq"):
+                (bin_dir / "jq").symlink_to(shutil.which("jq"))
+            env = {**self.box.env, "PATH": search_path, "HOME": str(wd), "CLAUDE_CONFIG_DIR": str(wd)}
+            with patch.dict(os.environ, env, clear=True), \
+                 patch.object(worker, "HOME", self.box.root), patch.object(worker, "AGENT_USER", ""), \
+                 patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled):
+                with self.assertRaises(worker.Cancelled):
+                    w.run_interpretation_preflight(wd, binding)
+            # 替身 CLI 源码本身含有哨兵（用于模拟上游回显），不属于待检查的共享产物。
+            files = [p for p in wd.rglob("*") if p.is_file() and p != cli]
+            self.assertTrue(files, "预检应留下快照或审计文件")
+            for path in files:
+                self.assertNotIn(sentinel, path.read_text(encoding="utf-8", errors="replace"), path)
+            self.assertNotIn(sentinel, json.dumps(w.preflight, ensure_ascii=False))
+            raw = json.loads((wd / "sota" / "interp-preflight.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw["providers"], ["opencode"])
+
+    def test_scoped_native_opencode_sentinel_never_reaches_shared_audit(self):
+        route = {"id": "route-opencode-compat", "version": "2", "originVendor": "opencode", "modelFamily": "opencode",
+                 "endpoint": "https://opencode.example",
+                 "models": {"glm-5.3": {"upstreamModel": "glm-5.3", "originVendor": "zhipu", "modelFamily": "glm"}}}
+        compat = {"runnerType": "claude", "modelId": "glm-5.3", "effort": None, "routeId": route["id"],
+                  "routeRevision": "2", "originVendor": "zhipu", "modelFamily": "glm"}
+        go = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+              "upstreamProviderId": "opencode-go", "routeId": "native", "routeRevision": "1"}
+        sentinel = "AUDIT-LEAK-SENTINEL-0123456789"
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+            wd = Path(tmp)
+            cli = wd / "opencode"
+            cli.write_text(
+                "#!/usr/bin/env python3\nimport os, sys\n"
+                "if '--version' in sys.argv: print('opencode v2.0.31', file=sys.stderr); sys.exit(0)\n"
+                "assert '--standalone' in sys.argv\n"
+                f"print({sentinel!r}, file=sys.stderr); sys.exit(1)\n", encoding="utf-8")
+            cli.chmod(0o755)
+            self.box.prepare("seeded-global")
+            w = worker.Worker()
+            w.model_config = {
+                "protocol": 2, "configId": "sentinel", "routes": [route],
+                "bindings": {"compat": compat, "seat": go},
+                "host": {"bindingRef": "compat"}, "finalReview": {"bindingRef": "compat"},
+                "council": {"seats": [{"id": i, "role": r, "bindingRef": "compat"} for i, r in (
+                    ("primary-chair", "chair"), ("skeptic", "skeptic"), ("verifier", "verifier"),
+                    ("secondary-chair", "chair"))] + [{"id": "advisor", "role": "advisor", "bindingRef": "seat"}]}}
+            env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}"}
+            with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                 patch.object(worker, "AGENT_USER", ""), patch.object(worker, "PREFLIGHT_SCOPED", True), \
+                 patch.object(worker, "load_route_secret", return_value="fixture"), \
+                 patch.object(worker, "load_registered_routes", return_value=[route]), \
+                 patch.object(worker, "fetch_opencode_balance", return_value=({
+                     "currency": "USD", "total_balance": "20.00"}, None)), \
+                 patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled):
+                with self.assertRaises(worker.Cancelled):
+                    w.run_preflight(wd, "r1")
+            for name in ("preflight.txt", "preflight.json", "preflight-merged.json"):
+                path = wd / "sota" / name
+                if path.exists():
+                    self.assertNotIn(sentinel, path.read_text(encoding="utf-8", errors="replace"), name)
+            self.assertNotIn(sentinel, json.dumps(w.preflight, ensure_ascii=False))
 
     def test_discussion_preflight_probes_glm_coding_plan_seat_under_opencode_compat_route(self):
         # Claude 席位走 OpenCode Go 兼容路由时，锁定脚本拿 Go 的余额判定同范围的 OpenCode 席位，智谱席位得不到探测；
@@ -1088,6 +1353,7 @@ class LiveDiscussionGroup(unittest.TestCase):
                 cli.write_text(
                     "#!/usr/bin/env python3\nfrom pathlib import Path\nimport subprocess, sys, time\n"
                     "if '--version' in sys.argv: print('opencode v2.0.31'); sys.exit(0)\n"
+                    "if 'auth' in sys.argv: sys.exit(1)\n"
                     "assert '--standalone' in sys.argv\n"
                     "subprocess.Popen([sys.executable, str(Path(sys.argv[0]).with_name('child.py'))])\n"
                     "time.sleep(25)\n", encoding="utf-8")
@@ -1100,6 +1366,7 @@ class LiveDiscussionGroup(unittest.TestCase):
 
                 with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
                      patch.object(worker, "AGENT_USER", ""), patch.object(worker, "PREFLIGHT_TIMEOUT_SEC", 4), \
+                     patch.object(worker, "PROVIDER_USAGE_TIMEOUT_SEC", 1), \
                      patch.object(w.cancel, "is_set", side_effect=cancelled), patch.object(w, "report") as report, \
                      patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
                     with self.assertRaises(worker.Cancelled):

@@ -1552,16 +1552,25 @@ class DeepSeekBalanceTests(unittest.TestCase):
                         ("primary-chair", "chair"), ("skeptic", "skeptic"), ("verifier", "verifier"), ("secondary-chair", "chair"))
                         ] + [{"id": "advisor", "role": "advisor", "bindingRef": "seat"}]}}
 
-                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None):
+                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None, deadline=None):
                     main_calls.append(cmd)
+                    # 主脚本按实际 --providers 请求范围写判定；scoped 原生补测时主检查只请求 Claude，
+                    # 不能沿用测试声明的完整 providers 列表，否则会被范围校验判为未完成。
+                    requested = ([item.strip() for item in cmd[cmd.index("--providers") + 1].split(",")
+                                  if item.strip()] if "--providers" in cmd else list(providers))
+                    selected = {worker.PREFLIGHT_PROVIDERS[name]: details[worker.PREFLIGHT_PROVIDERS[name]]
+                                for name in requested
+                                if worker.PREFLIGHT_PROVIDERS.get(name) in details}
                     (wd / "sota" / "preflight.json").write_text(json.dumps(
-                        {**verdict_levels, "providers": list(providers), "details": details}))
+                        {**verdict_levels, "providers": requested, "details": selected or details}))
                     return subprocess.CompletedProcess(cmd, main_code, f"结论：{conclusion}\n", "")
 
                 def snooze(until):
-                    seen.update(w.preflight["providers"]["OpenCode"])
-                    seen["code"] = w.preflight.get("code")
-                    seen["conclusion"] = w.preflight.get("conclusion")
+                    # 主预检结构性失败或末席未完成时可能尚未更新 OpenCode 项，保留旧快照语义。
+                    if w.preflight:
+                        seen.update(w.preflight.get("providers", {}).get("OpenCode") or {})
+                        seen["code"] = w.preflight.get("code")
+                        seen["conclusion"] = w.preflight.get("conclusion")
                     if stop_on_wait:
                         raise worker.Cancelled()
 
@@ -1592,19 +1601,23 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertTrue(any(a.startswith("OPENCODE_BALANCE_FILE=") for a in r.main[0]), "兼容路由的余额检查保持不变")
         entry = r.w.preflight["providers"]["OpenCode"]
         self.assertEqual((r.w.preflight["code"], r.w.preflight["stage"], entry["level"]), (0, "r1", 0))
-        self.assertEqual(entry["lines"], [passed_line] + go_balance["lines"])
+        self.assertEqual(entry["lines"], [passed_line], "兼容路由的余额明细不得混入原生账户摘要")
 
-        # 2. 额度不足与预检未完成等待复查，等待原因只含探测明细
-        for name, first, expected, reason_hint in (("quota", quota, "使用上限", "额度不可用"),
-                                                   ("timeout", {"code": 5, "incomplete": True, "parsed": None}, "未完成", "未完成")):
-            with self.subTest(name=name):
-                r = run(glm, [route], compat, [first, passed])
-                self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
-                self.assertEqual(r.seen["level"], 2)
-                self.assertTrue(any(expected in line for line in r.seen["lines"]))
-                self.assertFalse(any("官方 API" in line for line in r.seen["lines"]), "不把兼容路由账户的余额混进等待原因")
-                reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
-                self.assertIn(reason_hint, reason)
+        # 2. 额度不足等待复查，等待原因只含探测明细
+        r = run(glm, [route], compat, [quota, passed])
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+        self.assertEqual(r.seen["level"], 2)
+        self.assertTrue(any("使用上限" in line for line in r.seen["lines"]))
+        self.assertFalse(any("官方 API" in line for line in r.seen["lines"]), "不把兼容路由账户的余额混进等待原因")
+        reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
+        self.assertIn("额度不可用", reason)
+
+        # 2a. 预检未完成（code 5）：等待复查且不覆盖上次有效快照
+        r = run(glm, [route], compat, [{"code": 5, "incomplete": True, "parsed": None}, passed])
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+        self.assertEqual(r.seen, {})
+        reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
+        self.assertIn("未完成", reason)
 
         # 2b. 认证失效、套餐到期、1311 套餐不含该模型与结构性错误属于环境维护，不能伪装成额度等待
         for name, first, expected in (("auth", RuntimeError("OpenCode 定向预检失败：上游认证失败或未登录：invalid api key"), "上游认证失败"),
@@ -1635,24 +1648,34 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertTrue(any("暂未通过" in msg for msg in wait_messages), wait_messages)
         self.assertFalse(any("额度恢复" in msg for msg in wait_messages), wait_messages)
 
-        # 2h. 无 Go 兼容路由时，主预检直接返回套餐到期/认证失败也按环境维护，而不是等待额度
+        # 2h. 主预检自身是配置/席位结构故障时保持原样阻断，不用原生查询冒充可用
         native_host = {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high",
                        "routeId": "native", "routeRevision": "1", "originVendor": "anthropic", "modelFamily": "claude"}
-        blocked_levels = {"quota_level": 2, "config_level": 0, "seat_level": 0, "overall": 2}
-        for name, detail, expected in (("expired-main", expired_main, "套餐已到期"),
-                                       ("auth-main", auth_main, "上游认证失败"),
-                                       ("mixed-main", {"level": 2, "lines": [
-                                           mixed_auth,
-                                           "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]},
-                                        "上游认证失败")):
+        structural_levels = {"quota_level": 0, "config_level": 2, "seat_level": 0, "overall": 2}
+        for name, detail in (("expired-main", expired_main), ("auth-main", auth_main),
+                             ("mixed-main", {"level": 2, "lines": [
+                                 mixed_auth,
+                                 "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]})):
             with self.subTest(name=name):
-                r = run(glm, [], native_host, [passed], main_code=2, main_levels=blocked_levels,
+                r = run(glm, [], native_host, [passed], main_code=2, main_levels=structural_levels,
                         main_details={"Claude": claude_ok, "OpenCode": detail}, stop_on_wait=True)
                 self.assertEqual((r.probe.call_count, r.sleep.call_count), (0, 1))
                 wait = next(call.kwargs["progress"]["waiting"] for call in r.report.call_args_list if call.args[0] == "wait")
                 self.assertEqual(wait.get("kind"), "env")
                 errors = [call.args[1] for call in r.report.call_args_list if call.args[0] == "error"]
-                self.assertTrue(any("环境检查未通过" in msg and expected in msg for msg in errors), errors)
+                self.assertTrue(any("环境检查未通过" in msg for msg in errors), errors)
+
+        # 2h2. 兼容/其他 Runner 阻塞但原生 OpenCode 正常：仍查询一次原生账户并显示结果，整体按既有阻塞等待
+        other_blocked = {"level": 2, "lines": ["⛔ 5 小时窗口已用 100%，12-13 18:00 重置"]}
+        r = run(glm, [route], compat, [passed], main_code=2, main_levels={
+            "quota_level": 2, "config_level": 0, "seat_level": 0, "overall": 2},
+            main_details={"Claude": other_blocked, "OpenCode": go_balance}, stop_on_wait=True)
+        self.assertEqual(r.probe.call_count, 1)
+        self.assertEqual(r.w.preflight["providers"]["OpenCode"]["level"], 0)
+        self.assertEqual(r.seen.get("code"), 2)
+        wait = next(call.kwargs["progress"]["waiting"] for call in r.report.call_args_list if call.args[0] == "wait")
+        self.assertNotEqual(wait.get("kind"), "env")
+        self.assertIn("Claude", wait["reason"])
 
         # 2i. 补测明细与最终合并判定写入阶段归档，原始脚本判定保持不变
         r = run(glm, [route], compat, [passed])
@@ -1708,19 +1731,20 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertEqual(r.probe.call_args.args[1]["modelId"], "opencode-go/glm-5.3")
         r.sleep.assert_not_called()
         self.assertEqual(r.w.preflight["providers"]["OpenCode"]["lines"],
-                         ["机型 opencode-go/glm-5.3：短请求探测成功（仅验证可用性，无法得知剩余量）"] + go_balance["lines"])
+                         ["机型 opencode-go/glm-5.3：短请求探测成功（仅验证可用性，无法得知剩余量）"])
         r = run(go, [route], compat, [quota, passed])
         self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
         self.assertEqual(r.seen["level"], 2)
         reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
         self.assertIn("OpenCode 额度不可用", reason)
 
-        # 4. Claude 席位走 DeepSeek 兼容路由：OpenCode 席位由锁定脚本自行探测
+        # 4. Claude 席位走 DeepSeek 兼容路由：原生 OpenCode 仍按自己的账户查询并短请求
         ds_route = copy.deepcopy(next(x for x in worker.load_registered_routes() if x.get("id") == "route-deepseek-compat"))
         ds_host = {"runnerType": "claude", "modelId": "deepseek-flash", "effort": "high", "routeId": "route-deepseek-compat",
                    "routeRevision": str(ds_route.get("version", "1")), "originVendor": "deepseek", "modelFamily": "deepseek"}
         r = run(glm, [ds_route], ds_host, [passed])
-        r.probe.assert_not_called()
+        self.assertEqual(r.probe.call_count, 1)
+        self.assertEqual(r.probe.call_args.args[1]["modelId"], "zhipuai-coding-plan/glm-5.4")
         r.sleep.assert_not_called()
 
         # 5. 未按范围检查，或本阶段不调用 OpenCode 席位：维持原状
@@ -1782,7 +1806,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
                     "council": {"seats": [{"id": role, "role": kind, "bindingRef": refs.get(role, "host")}
                                           for role, kind in roles.items()]}}
 
-                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None):
+                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None, deadline=None):
                     requested = cmd[cmd.index("--providers") + 1].split(",") if "--providers" in cmd else []
                     if main_code != 5:
                         target = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE=")))
@@ -1839,17 +1863,20 @@ class DeepSeekBalanceTests(unittest.TestCase):
         r = run({"advisor": glm}, [shot("zhipuai-coding-plan/glm-5.4", "限流，稍后可能不可用", 1)])
         self.assertEqual((r.result["code"], r.result["parsed"]["providers"]["OpenCode"]["level"]), (1, 1))
 
-        # 4. 认证失败、套餐到期与预检未完成记为不可用并保留原因，不让整次手工检查失败
+        # 4. 已完成的认证失败和套餐到期保留原因；任一席未完成则放弃整轮结果。
         for name, first, expected in (
                 ("auth-raw", shot("zhipuai-coding-plan/glm-5.4", "探测执行失败：上游认证失败或未登录：invalid api key", 2), "上游认证失败"),
                 ("auth-raised", RuntimeError("OpenCode 定向预检失败：上游认证失败或未登录：invalid api key"), "上游认证失败"),
-                ("expired", shot("zhipuai-coding-plan/glm-5.4", "探测返回错误：[1309][套餐已到期。]", 2), "套餐已到期"),
-                ("timeout", {"code": 5, "incomplete": True, "parsed": None}, "未完成")):
+                ("expired", shot("zhipuai-coding-plan/glm-5.4", "探测返回错误：[1309][套餐已到期。]", 2), "套餐已到期")):
             with self.subTest(name=name):
                 r = run({"advisor": glm}, [first])
                 entry = r.result["parsed"]["providers"]["OpenCode"]
                 self.assertEqual(entry["level"], 2)
                 self.assertTrue(any(expected in line for line in entry["lines"]))
+
+        r = run({"advisor": glm}, [{"code": 5, "incomplete": True, "parsed": None}])
+        r.main.assert_called_once()
+        self.assertEqual(r.result, {"code": 5, "incomplete": True})
 
         # 5. 只查 OpenCode：不跑主预检，也不取兼容路由的余额
         r = run({"advisor": glm}, [ok("zhipuai-coding-plan/glm-5.4")], providers=("opencode",))
@@ -1874,7 +1901,6 @@ class DeepSeekBalanceTests(unittest.TestCase):
         five = {"primary-chair": glm, "skeptic": go, "advisor": glm, "verifier": go,
                 "secondary-chair": {**glm, "modelId": "zhipuai-coding-plan/glm-5.3"}}
         r = run(five, [ok("zhipuai-coding-plan/glm-5.4"), ok("opencode-go/glm-5.3"),
-                       ok("zhipuai-coding-plan/glm-5.4"), ok("opencode-go/glm-5.3"),
                        exhausted("zhipuai-coding-plan/glm-5.3")])
         entry = r.result["parsed"]["providers"]["OpenCode"]
         self.assertEqual(entry["level"], 2)
@@ -1884,15 +1910,21 @@ class DeepSeekBalanceTests(unittest.TestCase):
                          "重复的机型总览标题不占用明细预算")
         self.assertEqual(sum(line.startswith("可用席位：") for line in entry["lines"]), 1)
 
-        # 7. 不拆分的情形：本阶段没有 OpenCode 席位，或 Claude 席位走的是 DeepSeek 兼容路由
-        for seats, via in (({}, "opencode"), ({"advisor": glm}, "deepseek")):
-            with self.subTest(via=via, seats=list(seats)):
-                r = run(seats, [], via=via)
-                cmd = r.main.call_args.args[0]
-                self.assertEqual(cmd[cmd.index("--providers") + 1], "claude,opencode")
-                r.probe.assert_not_called()
-                entry = r.result["parsed"]["providers"]["OpenCode"]
-                self.assertEqual((entry["level"], entry["lines"]), (0, go_balance["lines"]))
+        # 7. 本阶段没有 OpenCode 席位时不拆分；有原生席位时即使 Claude 走 DeepSeek 兼容路由也拆分
+        r = run({}, [], via="opencode")
+        cmd = r.main.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--providers") + 1], "claude,opencode")
+        r.probe.assert_not_called()
+        entry = r.result["parsed"]["providers"]["OpenCode"]
+        self.assertEqual((entry["level"], entry["lines"]), (0, go_balance["lines"]))
+        r = run({"advisor": glm}, [ok("zhipuai-coding-plan/glm-5.4")], via="deepseek")
+        cmd = r.main.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--providers") + 1], "claude")
+        self.assertEqual(r.probe.call_count, 1)
+        self.assertEqual(r.probe.call_args.args[1]["modelId"], "zhipuai-coding-plan/glm-5.4")
+        entry = r.result["parsed"]["providers"]["OpenCode"]
+        self.assertLess(entry["level"], 2)
+        self.assertIn("短请求探测成功", "\n".join(entry["lines"]))
 
         # 8. 探测途中取消：原样抛出
         with self.assertRaises(worker.Cancelled):
