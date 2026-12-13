@@ -1591,7 +1591,7 @@ class AgentScope:
             except (ProcessLookupError, PermissionError):
                 pass
 
-    def kill(self, timeout=10):
+    def kill(self, timeout=10, *, deadline=None):
         """SIGKILL 整个 cgroup（不受进程 UID 限制），并等待其清空；返回是否已确认清空"""
         try:
             (self.path / "cgroup.kill").write_text("1")
@@ -1600,35 +1600,41 @@ class AgentScope:
         except OSError as e:
             log(f"模型进程 cgroup {self.name} 强杀失败：{e}")
             return False
-        deadline = time.monotonic() + max(0.1, float(timeout))
+        end = time.monotonic() + max(0.0, float(timeout))
         while self.populated():
-            if time.monotonic() > deadline:
+            left = _cleanup_remaining(end, deadline)
+            if left <= 0:
                 return False
-            time.sleep(0.05)
+            time.sleep(min(0.05, left))
         return True
 
-    def close(self, timeout=10):
-        """回收并删除 cgroup。未能确认清空时登记为未回收并抛出 IsolationBroken：
-        调用方不得读取本次运行的产物，执行器在全部回收前暂停领取议题。"""
+    def close(self, timeout=10, *, deadline=None):
+        """确认模型进程清空并回收目录。短命令在总截止内无法确认回收时，登记并拒绝采用产物。"""
         try:
-            cleared = self.kill(timeout)
+            cleared = self.kill(timeout) if deadline is None else self.kill(timeout, deadline=deadline)
         except Exception as e:  # 防御：清理过程中的任何异常都按未清空处理
             log(f"模型进程 cgroup {self.name} 清理异常：{e}")
             cleared = False
-        if not cleared:
-            with _STUCK_LOCK:
-                if self not in _STUCK_SCOPES:
-                    _STUCK_SCOPES.append(self)
-            raise IsolationBroken(f"模型进程未能全部回收（cgroup {self.name}）")
-        for _ in range(50):
-            try:
-                self.path.rmdir()
-                return
-            except FileNotFoundError:
-                return
-            except OSError:
-                time.sleep(0.05)
-        log(f"模型进程 cgroup {self.name} 已清空但删除失败")
+        if cleared:
+            end = time.monotonic() + 2.5
+            while True:
+                try:
+                    self.path.rmdir()
+                    return
+                except FileNotFoundError:
+                    return
+                except OSError:
+                    left = _cleanup_remaining(end, deadline)
+                    if left <= 0:
+                        if deadline is None:
+                            log(f"模型进程 cgroup {self.name} 已清空但删除失败")
+                            return
+                        break
+                    time.sleep(min(0.05, left))
+        with _STUCK_LOCK:
+            if self not in _STUCK_SCOPES:
+                _STUCK_SCOPES.append(self)
+        raise IsolationBroken(f"模型进程未能全部回收（cgroup {self.name}）")
 
 
 class IsolationBroken(Exception):
@@ -1750,6 +1756,12 @@ def run_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, canc
         if init_left is not None and init_left <= cleanup:
             raise subprocess.TimeoutExpired(cmd, timeout)
     cleanup_end = None
+
+    def cleanup_deadline():
+        end = deadline() if callable(deadline) else deadline
+        return cleanup_end if end is None else min(cleanup_end, end)
+
+    cleanup_started = False
     scope = AgentScope.create()
     try:
         if cancelled and cancelled():
@@ -1774,40 +1786,45 @@ def run_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, canc
 
                 while not (cancelled and cancelled()) and run_left() > 0:
                     try:
-                        out, err = p.communicate(input=pending_input, timeout=min(0.5, max(0.01, run_left())))
+                        out, err = p.communicate(input=pending_input, timeout=min(0.1, max(0, run_left())))
                         break
                     except subprocess.TimeoutExpired:
                         pending_input = None
                 else:
                     raise subprocess.TimeoutExpired(cmd, timeout)
-        except subprocess.TimeoutExpired:
-            # 强杀、管道回收与 cgroup 清空共用同一个回收截止，并受动态收紧的总截止约束。
-            total_left = _deadline_remaining(deadline)
-            eff_cleanup = cleanup if total_left is None else min(cleanup, max(0.1, total_left))
-            cleanup_end = time.monotonic() + eff_cleanup
-
-            def cleanup_left():
-                return max(0.05, cleanup_end - time.monotonic())
-
-            force_kill(p, cleanup_left())
+        except subprocess.TimeoutExpired as exc:
+            cleanup_end = time.monotonic() + cleanup
+            cleanup_started = True
+            out, err = "", ""
             try:
-                out, err = p.communicate(timeout=min(5.0, cleanup_left()))
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait(min(5.0, cleanup_left()))
-                out, err = "", ""
-            raise subprocess.TimeoutExpired(cmd, timeout, out, err)
-        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+                if scope:
+                    scope.close(cleanup, deadline=cleanup_deadline)
+                else:
+                    force_kill(p)
+            finally:
+                # 在短步长间重新读取截止，避免管道回收等待已被巡检缩短的旧租约。
+                try:
+                    while (left := _deadline_remaining(cleanup_deadline)) > 0:
+                        try:
+                            out, err = p.communicate(timeout=min(0.05, left))
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                    else:
+                        p.poll()
+                        for pipe in (p.stdin, p.stdout, p.stderr):
+                            if pipe is not None:
+                                pipe.close()
+                except OSError:
+                    pass
+            raise subprocess.TimeoutExpired(cmd, timeout, out, err) from exc
     finally:
-        if scope:
-            if cleanup_end is not None:
-                scope_timeout = max(0.05, cleanup_end - time.monotonic())
-            elif deadline is not None:
-                total_left = _deadline_remaining(deadline)
-                scope_timeout = cleanup if total_left is None else min(cleanup, max(0.1, total_left))
-            else:
-                scope_timeout = cleanup
-            scope.close(scope_timeout)
+        if scope and not cleanup_started:
+            cleanup_end = time.monotonic() + cleanup
+            scope.close(cleanup, deadline=cleanup_deadline)
+    if (_deadline_remaining(deadline) == 0) or (cancelled and cancelled()):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 
 # ---------------------------------------------------------------------------
@@ -2312,6 +2329,13 @@ def _deadline_remaining(deadline):
         return None
 
 
+def _cleanup_remaining(end, deadline):
+    """本地回收上限与调用方实时截止共同约束每次等待。"""
+    left = max(0.0, end - time.monotonic())
+    total = _deadline_remaining(deadline)
+    return min(left, total) if total is not None else left
+
+
 def _probe_budget(remaining):
     """把剩余预算拆成模型子进程运行时间与回收时间；回收上限不超过总剩余的四分之一。"""
     remaining = max(0.1, float(remaining))
@@ -2614,6 +2638,8 @@ def preflight_resume_at(parsed, now=None):
         for line in p["lines"]:
             if not BLOCK_LINE_RE.search(line):
                 continue
+            if name == "OpenCode" and "恢复时间未知" in line:
+                return None
             m = re.search(r"(\d{2})-(\d{2}) (\d{2}):(\d{2}) 重置", line)
             if m:
                 y = datetime.now().year
@@ -2894,18 +2920,13 @@ def provider_usage_view(provider, usage, short_passed, now=None):
         reason = "额度耗尽" if exhausted else "额度限流"
         block = f"⛔ {label} {reason}"
         # 只有明确限流的记录才是阻塞记录；普通高百分比窗口重置时间不得用于恢复。
-        # 顶层限流记录自带的时间与窗口级限流一并归并：有窗口明细时，顶层记录缺时间视为
-        # 同一阻塞的汇总标记（忽略）；没有窗口明细时缺时间即未知。
+        # 同层时间缺失时保留未知；窗口时间不能替代另一条限流记录。
         def valid_reset(value):
             return (isinstance(value, (int, float)) and not isinstance(value, bool)
                     and math.isfinite(float(value)) and value > 0)
         blocking = [w for w in windows if w.get("limited") is True]
-        records = [int(w["resetsAt"]) if valid_reset(w.get("resetsAt")) else None for w in blocking]
-        source = list(usage.get("limitResets") or [])
-        if blocking:
-            records += [int(r) for r in source if valid_reset(r)]
-        else:
-            records += [int(r) if valid_reset(r) else None for r in source]
+        source = [w.get("resetsAt") for w in blocking] + list(usage.get("limitResets") or [])
+        records = [int(r) if valid_reset(r) else None for r in source]
         valid = [r for r in records if r is not None]
         if records and len(valid) == len(records):
             reset = max(valid)
@@ -3146,12 +3167,12 @@ def opencode_probe_lines(results, base_lines=()):
             block = result.get("_block") if isinstance(result.get("_block"), str) else ""
             # 用量明确限流与短请求失败可同时存在（如 429 + 1305）：限流阻塞原因单独成行，
             # 旧文案分类才不会只看到暂态诊断。
-            if kind == "quota" and block and block not in seen_failure:
+            if kind == "quota" and block:
                 seen_failure.add(block)
                 failures.append(block[:300])
                 failure_meta.append((provider, "quota", idx))
             primary = _opencode_failure_text(result)
-            if primary and primary not in seen_failure:
+            if primary:
                 primary_kind = preflight_line_category(primary, allow_codes=True) or kind
                 seen_failure.add(primary)
                 failures.append(primary)
@@ -3184,21 +3205,30 @@ def opencode_probe_lines(results, base_lines=()):
             seen_failure.add(line)
             failures.append(line)
             failure_meta.append(("", "base", -1 - b_idx))
-    # 失败原因优先保留：先整体按 (Provider, 类别) 归并，首组独立成行，其余按余量等宽压缩到第 2 行，
-    # 避免同 Provider 多席位或末尾账户的阻塞事实被硬截断丢掉，并为两条摘要预留 4 行预算空间。
+    # 按 Provider 和失败类别归并；额度组以全部席位的结构化阻塞时间生成展示文案。
+    groups = {}
+    for text, (provider, category, seat_idx) in zip(failures, failure_meta):
+        group = groups.setdefault((provider, category), {})
+        group.setdefault(seat_idx, []).append(text)
     grouped = []
-    group_index = {}
-    for text, (prov, cat, seat_idx) in zip(failures, failure_meta):
-        key = (prov, cat)
-        if key in group_index:
-            item = grouped[group_index[key]]
-            item[1].add(seat_idx)
-            if cat == "quota" and not any(tok in item[0] for tok in ("重置", "Resets in")) \
-                    and any(tok in text for tok in ("重置", "Resets in")):
-                item[0] = text
-        else:
-            group_index[key] = len(grouped)
-            grouped.append([text, {seat_idx}])
+    for (provider, category), seats in groups.items():
+        texts = [text for lines in seats.values() for text in lines]
+        text = texts[0]
+        if category == "quota" and any("_blocking_reset" in results[i] for i in seats):
+            evidence = [{**results[i], "kind": "quota"} for i in seats]
+            reset, unknown = opencode_blocked_reset(evidence)
+            if len(evidence) == 1 and not evidence[0].get("_block"):
+                if unknown:
+                    text += "，恢复时间未知"
+            else:
+                label = PROVIDER_USAGE_LABELS.get(provider, "OpenCode 提供方")
+                reason = "额度耗尽" if any("额度耗尽" in line for line in texts) else "额度限流"
+                codes = sorted(set().union(*(preflight_line_codes(line) for line in texts)) & PREFLIGHT_QUOTA_CODES)
+                status = format_usage_reset(reset) or "恢复时间未知"
+                text = f"⛔ {label} {reason}，{status}"
+                if codes:
+                    text += " " + "".join(f"[{code}]" for code in codes)
+        grouped.append((text, seats))
     compact_failures = []
     if len(grouped) == 1:
         text, seat_ids = grouped[0]
@@ -9979,9 +10009,14 @@ class Worker:
         if result.get("environment_failure"):
             # 主预检已判定环境维护，最终结果会整体失败并保留旧快照：不再为被丢弃的判定消耗席位探测。
             return result
-        # 手工检查只报告本轮结果、不进入等待：席位未通过（额度、环境或未完成）都记为不可用并保留原因。
+        # 手工刷新同样要求完整的一轮，末席超时不能用前几席的结果覆盖旧快照。
         usage_cache = {}
-        results = [self.probe_opencode_seat(wd, binding, manual, usage_cache=usage_cache) for binding in seats]
+        results = []
+        for binding in seats:
+            seat = self.probe_opencode_seat(wd, binding, manual, usage_cache=usage_cache)
+            if seat.get("incomplete"):
+                return {"code": 5, "incomplete": True}
+            results.append(seat)
         level = max(r["level"] for r in results)
         entry = {"level": level, "label": LABEL[level], "lines": opencode_probe_lines(results)}
         failed = [r for r in results if r["kind"] != "ok"]

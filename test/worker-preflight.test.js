@@ -1,5 +1,6 @@
 // 后台手工额度刷新：权限/门禁/内容类型、状态机、租约与原子结果提交
 import { test, after } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -477,14 +478,23 @@ test('多目标讨论阶段混合失败回执在 4 行预算与 1500 字节内�
       lines: [`${provider} 检查通过`],
     };
   }
+  const lines = JSON.parse(execFileSync('python3', ['-B', '-c', `
+import json
+from datetime import datetime
+from worker import opencode_probe_lines, opencode_seat_result
+
+early = int(datetime(datetime.now().year, 12, 13, 18).timestamp())
+go = {"status": "rate_limited", "limitResets": [early], "windows": []}
+short_quota = opencode_seat_result("opencode-go/glm-5.3", "opencode-go", go, 2,
+    ["探测执行失败：[1308] 已达到使用上限，12-13 19:00 重置"])
+transient = opencode_seat_result("opencode-go/deepseek-v4.1-flash", "opencode-go", go, 2,
+    ["探测执行失败：[1305] 访问量过大"])
+zhipu = opencode_seat_result("zhipuai-coding-plan/glm-5.4", "zhipuai-coding-plan",
+    {"status": "unsupported"}, 2, ["探测返回错误：[1309] 套餐已到期"])
+print(json.dumps(opencode_probe_lines([short_quota, transient, zhipu])))
+`], { cwd: new URL('../discuss/', import.meta.url), encoding: 'utf8' }));
   entries.OpenCode = {
-    level: 2, label: '⛔ 不可用', checkedAt, bindingKey: null, scopeKind: 'discussion',
-    lines: [
-      '⛔ OpenCode Go 额度限流，12-13 18:00 重置',
-      '其他失败：机型 zhipuai-coding-plan/glm-5.4：探测返回错误：[1309][套餐已到期。]；机型 opencode-go/glm-5.3：探测执行失败：[1305][访问量过大]',
-      'OpenCode Go｜5 小时剩 0% 12-13 18:00 重置；周剩 20%；月剩 10%',
-      '智谱 GLM Coding Plan｜余量未知（本期未适配）',
-    ],
+    level: 2, label: '⛔ 不可用', checkedAt, bindingKey: null, scopeKind: 'discussion', lines,
   };
   const submitted = await app.inject({
     method: 'POST', url: '/internal/worker/preflight/result', headers: workerHeaders,
@@ -502,7 +512,8 @@ test('多目标讨论阶段混合失败回执在 4 行预算与 1500 字节内�
   const data = JSON.parse(read.body);
   for (const view of [data.preflight.providers.OpenCode, data.request.result.providers.OpenCode]) {
     assert.equal(view.lines.length, 4);
-    assert.match(view.lines[0], /⛔.*12-13 18:00 重置/);
+    assert.match(view.lines[0], /⛔.*12-13 19:00 重置/);
+    assert.doesNotMatch(view.lines[0], /18:00/);
     assert.match(view.lines[1], /\[1309\]/);
     assert.match(view.lines[1], /\[1305\]/);
     assert.match(view.lines[2], /OpenCode Go｜/);

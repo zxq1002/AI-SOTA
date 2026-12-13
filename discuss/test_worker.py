@@ -491,31 +491,49 @@ class NativeProviderUsage(unittest.TestCase):
         # 租约收紧到距总截止 1.5 秒：运行阶段提前终止，不必等到 25 秒。
         self.assertLess(time.monotonic() - t0, 2.8)
 
-        # cgroup 回收延迟清空：force_kill/communicate/wait/scope.close 共用同一 cleanup_timeout，不得叠成 2*cleanup+10s。
-        close_calls = []
+    def test_run_agent_reads_shorter_lease_during_cgroup_cleanup(self):
+        for populated in (True, False):
+            with self.subTest(stage="清空" if populated else "删除"), tempfile.TemporaryDirectory() as tmp:
+                scope = worker.AgentScope(tmp)
+                (scope.path / "cgroup.events").write_text(f"populated {int(populated)}")
+                state = {"now": 10.0, "deadline": 30.0}
+                retries = []
+                removals = []
 
-        class SlowScope:
-            name = "slow-scope"
+                def sleep(seconds):
+                    retries.append(seconds)
+                    if len(retries) == 1:
+                        state["deadline"] = state["now"] + 0.08
+                    state["now"] += seconds
 
-            def enter(self):
-                return None
+                def rmdir(path):
+                    removals.append(path)
+                    raise OSError("暂未删除")
 
-            def kill(self, timeout=10):
-                time.sleep(min(float(timeout), 0.2))
-                return False
+                def communicate(*, timeout, **kwargs):
+                    state["now"] += timeout
+                    raise subprocess.TimeoutExpired(["true"], timeout)
 
-            def close(self, timeout=10):
-                close_calls.append(float(timeout))
-                raise worker.IsolationBroken(f"模型进程未能全部回收（cgroup {self.name}）")
-
-        t1 = time.monotonic()
-        with patch.object(worker, "agent_command", lambda cmd, scope, user=None: cmd), \
-                patch.object(worker.AgentScope, "create", classmethod(lambda cls: SlowScope())):
-            with self.assertRaises(worker.IsolationBroken):
-                worker.run_agent(["sh", "-c", "sleep 30 & wait"], timeout=0.15, cleanup_timeout=0.5)
-        self.assertLess(time.monotonic() - t1, 1.3)
-        self.assertEqual(len(close_calls), 1)
-        self.assertLessEqual(close_calls[0], 0.5)
+                try:
+                    with patch.object(worker.AgentScope, "create", return_value=scope), \
+                            patch.object(worker, "agent_command", return_value=["true"]), \
+                            patch.object(worker.subprocess, "Popen") as popen, \
+                            patch.object(worker.time, "monotonic", side_effect=lambda: state["now"]), \
+                            patch.object(worker.time, "sleep", side_effect=sleep), \
+                            patch.object(Path, "rmdir", rmdir):
+                        popen.return_value.communicate.side_effect = communicate
+                        with self.assertRaises(worker.IsolationBroken):
+                            worker.run_agent(["true"], timeout=0.1, cleanup_timeout=1.0,
+                                             deadline=lambda: state["deadline"])
+                        with self.assertRaises(worker.IsolationBroken):
+                            worker.assert_contained()
+                    self.assertEqual((scope.path / "cgroup.kill").read_text(), "1")
+                    self.assertEqual(len(retries), 2)
+                    self.assertEqual(bool(removals), not populated)
+                    self.assertAlmostEqual(state["now"], state["deadline"])
+                finally:
+                    if scope in worker._STUCK_SCOPES:
+                        worker._STUCK_SCOPES.remove(scope)
 
     def test_probe_budget_keeps_runtime_when_remaining_is_between_5_and_10_seconds(self):
         run, cleanup = worker._probe_budget(8.0)
@@ -607,6 +625,7 @@ class NativeProviderUsage(unittest.TestCase):
                 sleep_calls = []
 
                 def fake_sleep(until):
+                    self.assertFalse((wd / "sota" / "preflight-merged.json").exists())
                     sleep_calls.append(dict(w.preflight))
 
                 with patch.object(worker, "HOME", base), patch.object(worker, "HOME_FD", None), \
@@ -618,7 +637,6 @@ class NativeProviderUsage(unittest.TestCase):
                     w.run_preflight(wd, "r1")
                 self.assertEqual(len(sleep_calls), 1)
                 self.assertEqual(sleep_calls[0], prev_snapshot, "末席预算耗尽不能覆盖上次有效快照")
-                self.assertFalse((wd / "sota" / "preflight-merged.json").exists() and label == "unused")
                 wait = next(c.kwargs["progress"]["waiting"] for c in report.call_args_list if c.args[0] == "wait")
                 self.assertIn("未完成", wait["reason"])
                 self.assertEqual(w.preflight["code"], 0)
@@ -675,6 +693,33 @@ class NativeProviderUsage(unittest.TestCase):
         # 同层缺重置时间而月窗非阻塞有重置时间，仍为 None（周期复查）。
         seat_missing = worker.opencode_seat_result("opencode-go/glm-5.3", "opencode-go", missing, 0, ["短请求探测成功"])
         self.assertIsNone(seat_missing["_blocking_reset"])
+
+    def test_go_top_level_and_window_limits_each_require_a_reset_time(self):
+        usage = {"provider": "opencode-go", "status": "rate_limited", "windows": [
+            {"id": "rolling", "usedPercent": 100, "resetsAt": 1800000000, "limited": True}]}
+        for top_reset, expected in ((None, None), (1790000000, 1800000000), (1810000000, 1810000000)):
+            with self.subTest(top_reset=top_reset):
+                source = worker.sanitize_native_usage({**usage, "limitResets": [top_reset]}, "opencode-go")
+                view = worker.provider_usage_view("opencode-go", source, True)
+                self.assertEqual(view["reset"], expected)
+                self.assertEqual("重置" in view["block"], expected is not None)
+
+    def test_quota_group_keeps_latest_reset_or_explicit_unknown_in_snapshot_lines(self):
+        now = int(time.time() // 60 * 60)
+        earlier, later = now + 3600, now + 7200
+        known = {"status": "rate_limited", "limitResets": [earlier], "windows": []}
+        for short_reset in (later, None):
+            diagnostic = "探测执行失败：[1308] 已达到使用上限"
+            if short_reset is not None:
+                diagnostic += "，" + worker.format_usage_reset(short_reset)
+            seat = worker.opencode_seat_result("opencode-go/glm-5.3", "opencode-go", known, 2, [diagnostic])
+            self.assertEqual(seat["_blocking_reset"], short_reset)
+            peer = worker.opencode_seat_result("opencode-go/deepseek-v4.1-flash", "opencode-go", known, 0, [])
+            lines = worker.opencode_probe_lines([seat, peer])
+            self.assertNotIn(worker.format_usage_reset(earlier), lines[0])
+            self.assertIn(worker.format_usage_reset(later) if short_reset else "恢复时间未知", lines[0])
+            self.assertEqual(worker.preflight_resume_at({"providers": {"OpenCode": {
+                "level": 2, "lines": lines}}}, now=now), short_reset)
 
     def test_quota_block_and_transient_short_failure_both_stay_visible(self):
         usage = {"provider": "opencode-go", "label": "OpenCode Go", "status": "rate_limited",
@@ -1025,6 +1070,39 @@ class ManualPreflight(unittest.TestCase):
             self.assertEqual(calls, ["draft"])
             self.assertIsNone(submit.call_args.args[1])
             self.assertIn("手工额度检查失败", submit.call_args.kwargs["error"])
+
+    def test_discussion_incomplete_last_seat_reports_failed_without_partial_snapshot(self):
+        with tempfile.TemporaryDirectory(prefix="manual-opencode-") as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "HOME_FD", None):
+            script = Path(tmp) / "scripts" / "quota-preflight.sh"
+            script.parent.mkdir()
+            script.touch()
+            job = {"id": "oc", "token": "t", "generation": "g", "mode": "discussion", "stage": "council",
+                   "discussionConfigKey": "cfg", "targetProviders": ["opencode"],
+                   "modelConfig": {"protocol": 2}, "leaseRemainingSec": 100}
+            for kind, level in (("ok", 0), ("quota", 2)):
+                w = self.make_worker()
+                old = w.preflight = {"providers": {"OpenCode": {"level": 0, "lines": ["上次有效"]}}}
+                original_seq = w.preflight_seq
+                with self.subTest(first=kind), patch.object(w, "_manual_lease_active", return_value=True), \
+                        patch.object(w, "check_shared_ready", return_value=None), \
+                        patch.object(w, "_manual_prepare_opencode", return_value=None), \
+                        patch.object(worker, "configured_seats", return_value={}), \
+                        patch.object(w, "get_opencode_seats_outside_route", return_value=[{}, {}]), \
+                        patch.object(w, "run_interpretation_preflight", side_effect=[
+                            {"code": level, "parsed": {"details": {"OpenCode": {
+                                "level": level, "_category": kind, "lines": ["第一席"]}}}},
+                            {"code": 5, "incomplete": True}]) as probe, \
+                        patch.object(worker, "api", return_value={}) as api:
+                    w.process_preflight_job(job)
+                self.assertEqual(probe.call_count, 2)
+                api.assert_called_once()
+                self.assertEqual(api.call_args.args[1], "/internal/worker/preflight/result")
+                payload = api.call_args.args[2]
+                self.assertEqual(payload["status"], "failed")
+                self.assertIsNone(payload["providers"])
+                self.assertIs(w.preflight, old)
+                self.assertEqual(w.preflight_seq, original_seq)
 
     def test_result_submission_failure_does_not_update_local_snapshot(self):
         w = self.make_worker()
