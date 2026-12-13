@@ -1207,6 +1207,8 @@ def line_text(line):
     m = re.match(r"^机型 ([A-Za-z0-9][A-Za-z0-9._/#-]{0,79})：(.*)$", text)
     if m:
         return f"机型 {m.group(1)}：{detail_text(m.group(2))}"
+    if "短请求探测成功" in text:
+        return "短请求探测成功（仅验证可用性，无法得知剩余量）"
     found = balance_text(text)
     if found:
         return found
@@ -8469,7 +8471,7 @@ class Worker:
             probe_timeout = min(30.0, max(0.1, remaining - 1.0))
         probe_cmd = f"command -v {shlex.quote(binary)} >/dev/null"
         if runner_type == "opencode":
-            # 同时探测版本：v2 的模型档位随 #effort 进入短请求，v1 保持模型 ID。
+            # 同时探测版本：锁定脚本按 v1/v2 选择独立运行与档位参数；版本不可用时提前失败。
             probe_cmd += " && opencode --version"
         try:
             probe = run_agent(interpretation_agent_command(["sh", "-c", probe_cmd]),
@@ -8480,11 +8482,6 @@ class Worker:
             raise RuntimeError(f"无法在模型用户环境检查 {binary}：{exc}") from None
         if probe.returncode:
             raise RuntimeError(f"缺少命令：{binary}（模型用户环境未找到），请重新部署以安装")
-        opencode_major = 2
-        if runner_type == "opencode":
-            match = re.search(_OPENCODE_VERSION_PATTERN, (probe.stdout or "") + "\n" + (probe.stderr or ""), re.I)
-            if match:
-                opencode_major = int(match.group(1))
         compat = runner_type == "claude" and runner.get("routeId") not in (None, "native", "route-anthropic-native")
         route = self._interpretation_compat_route(runner) if compat else None
         defaults = json.loads(MODEL_DEFAULTS.read_text())
@@ -8561,11 +8558,9 @@ class Worker:
                         extra_env += ["QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1", f"QUOTA_EXTRA_CLAUDE_MODELS={model}"]
                         extra_args += ["--extra-claude-models", model]
                 if runner_type == "opencode":
+                    # OPENCODE_SPECS 沿用锁定脚本契约，只传规范化后的完整派发模型；
+                    # 冻结档位已在临时席位计划中，由锁定脚本按 CLI 版本选择 --variant 或 model#effort。
                     spec = runner.get("modelId") or ""
-                    effort = runner.get("effort")
-                    if effort and opencode_major >= 2:
-                        # v2 短请求用 model#effort 固化冻结档位；v1 由锁定脚本按其契约处理。
-                        spec = f"{spec}#{effort}"
                     extra_env.append(f"OPENCODE_SPECS={spec}")
                 assignments = [f"QUOTA_RESULT_FILE={result_file}", f"QUOTA_SEATS_FILE={wd / 'sota' / 'interp-plan.json'}",
                                *balance_args, *extra_env]
@@ -8674,7 +8669,7 @@ class Worker:
                     if runner.get("modelId") and runner.get("modelId") not in models:
                         raise RuntimeError("定向额度预检未覆盖冻结的 Antigravity 模型，拒绝放行")
                 elif runner_type == "opencode":
-                    # v2 短请求把冻结档位编码为 model#effort；结构校验仍按模型 ID 核对。
+                    # 锁定脚本可能把档位编码为 model#effort；结构校验统一按模型 ID 核对。
                     specs = [str(item).split("#", 1)[0] for item in (raw_obj.get("opencode_specs") or [])]
                     if specs != [runner["modelId"]]:
                         raise RuntimeError("定向额度预检未覆盖冻结的 OpenCode 模型，拒绝放行")

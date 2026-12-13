@@ -977,6 +977,7 @@ class SeatsConfigTest(unittest.TestCase):
                 for seat in seats_doc["seats"]:
                     self.assertIn("votingPolicy", seat)
                     self.assertEqual(seat["model"], runner["modelId"])
+                    self.assertEqual(seat["effort"], runner["effort"])
                     self.assertEqual(seat["modelFamily"], runner["modelFamily"])
 
 
@@ -1233,9 +1234,9 @@ class InterpretationPreflightTest(unittest.TestCase):
         usage = {"provider": "opencode-go", "status": "rate_limited", "windows": [
             {"id": "weekly", "usedPercent": 100, "resetsAt": 1767225600, "limited": True}]}
         w, calls, sleep, _, seats_builder = self.run_native_usage_case(usage, wait=True, runner=legacy)
-        self.assertIn("opencode-go/glm-5.3", " ".join(calls[0]))
-        self.assertIn("opencode-go/glm-5.3#high", " ".join(calls[0]),
-                      "规范化模型与冻结档位必须进入锁定脚本的实际短请求")
+        self.assertIn("OPENCODE_SPECS=opencode-go/glm-5.3", " ".join(calls[0]))
+        self.assertNotIn("#high", " ".join(calls[0]),
+                         "OPENCODE_SPECS 按锁定脚本契约只传模型 ID；档位由临时席位计划携带")
         self.assertEqual(seats_builder.call_args.args[0]["modelId"], "opencode-go/glm-5.3")
         entry = w.preflight["providers"]["OpenCode"]
         self.assertEqual(entry["level"], 2)

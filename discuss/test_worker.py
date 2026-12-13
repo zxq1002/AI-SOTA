@@ -101,6 +101,26 @@ class Preflight(unittest.TestCase):
         out = "Codex：⛔ 不可用\n  - 会话日志中没有 rate_limits 记录\n结论：不建议开始\n"
         self.assertIsNone(worker.preflight_resume_at(worker.parse_preflight(out)))
 
+    def test_sanitizer_keeps_plain_short_request_success_projection(self):
+        # 旧版锁定脚本/站点测试替身可能只写“短请求探测成功”而不带“机型”前缀；
+        # 安全投影仍须保留这条已知成功明细，否则定向预检会被误判为缺少有效判定。
+        with tempfile.TemporaryDirectory(prefix="sanitize-preflight-") as tmp:
+            out = Path(tmp) / "result.json"
+            script = Path(tmp) / "fake.sh"
+            script.write_text(
+                "#!/bin/bash\ncat > \"$QUOTA_RESULT_FILE\" <<'JSON'\n"
+                '{"providers":["opencode"],"seat_level":0,"quota_level":0,"config_level":0,"overall":0,'
+                '"opencode_specs":["opencode-go/glm-5.3"],"details":{"OpenCode":{"level":0,'
+                '"lines":["短请求探测成功"]}}}\nJSON\n', encoding="utf-8")
+            script.chmod(0o755)
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", worker._PREFLIGHT_SANITIZE_EXEC, str(out), "bash", str(script)],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            value = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(value["details"]["OpenCode"]["lines"],
+                             ["短请求探测成功（仅验证可用性，无法得知剩余量）"])
+
 
 class NativeProviderUsage(unittest.TestCase):
     def test_provider_routing_and_one_query_per_provider(self):
