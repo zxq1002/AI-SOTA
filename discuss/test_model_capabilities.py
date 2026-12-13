@@ -794,6 +794,11 @@ class ProviderUsageTest(unittest.TestCase):
         # 多个无标记连接、未知类型和字符串 value 同样视为格式不明。
         self.assertEqual(cap._usage_active_token({'connections': [
             {'id': 'a', 'value': {'key': 'A'}}, {'id': 'b', 'value': {'key': 'B'}}]}), '')
+        # 单个存储连接但连接与信封都没有 active 证据：无法证明活动账户，不得查询。
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'only', 'type': 'credential', 'value': {'key': 'SENTINEL'}}]}), '')
+        self.assertEqual(cap._usage_active_token({'active': True, 'connections': [
+            {'id': 'only', 'type': 'credential', 'value': {'key': 'SENTINEL'}}]}), '')
         self.assertEqual(cap._usage_active_token({'connections': [
             {'id': 'a', 'type': 'mystery', 'active': True, 'value': {'key': 'A'}}]}), '')
         self.assertEqual(cap._usage_active_token({'connections': [
@@ -881,6 +886,9 @@ class ProviderUsageTest(unittest.TestCase):
                 {'id': 'only', 'type': 'credential', 'active': False, 'value': {'key': 'SENTINEL'}}]},
             {'connections': [{'id': 'env', 'type': 'env', 'active': True, 'value': {'key': 'SENTINEL'}}]},
             {'connections': [{'id': 'env', 'type': 'env', 'active': True, 'value': 'OPENCODE_API_KEY'}]},
+            # 只有单连接但没有任何 active 标记；以及顶层 active=true 配唯一无标记连接。
+            {'connections': [{'id': 'only', 'type': 'credential', 'value': {'key': 'SENTINEL'}}]},
+            {'active': True, 'connections': [{'id': 'only', 'type': 'credential', 'value': {'key': 'SENTINEL'}}]},
         )
         for export in exports:
             with self.subTest(export=export), patch.object(

@@ -121,6 +121,50 @@ class Preflight(unittest.TestCase):
             self.assertEqual(value["details"]["OpenCode"]["lines"],
                              ["短请求探测成功（仅验证可用性，无法得知剩余量）"])
 
+    def run_sanitizer(self, body, exit_code):
+        with tempfile.TemporaryDirectory(prefix="sanitize-preflight-") as tmp:
+            out = Path(tmp) / "result.json"
+            script = Path(tmp) / "fake.sh"
+            script.write_text(f"#!/bin/bash\n{body}\nexit {exit_code}\n", encoding="utf-8")
+            script.chmod(0o755)
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", worker._PREFLIGHT_SANITIZE_EXEC, str(out), "bash", str(script)],
+                capture_output=True, text=True, timeout=30)
+            return proc, out
+
+    def test_sanitizer_missing_raw_result_on_timeout_stays_incomplete(self):
+        # 锁定脚本超时退出 5 且未写 result.json：不能因 FileNotFoundError 改写成 3（环境故障）。
+        proc, out = self.run_sanitizer("true", 5)
+        self.assertEqual(proc.returncode, 5, proc.stderr)
+        value = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual((value.get("exit_code"), value.get("status"), value.get("incomplete")),
+                         (5, "interrupted", True))
+        self.assertIsNotNone(worker.parse_preflight_verdict(json.dumps(value)))
+
+    def test_sanitizer_preserves_timeout_status_and_does_not_trust_failure_tail(self):
+        payload = json.dumps({
+            "providers": ["opencode"], "exit_code": 5, "status": "timeout", "stage": "opencode-probe",
+            "reason": "预算耗尽", "incomplete": True,
+            "details": {"OpenCode": {"level": 1, "lines": [
+                "本轮 OpenCode 席位机型：opencode-go/glm-5.3",
+                "机型 opencode-go/glm-5.3：探测失败或额度未知：上游返回 短请求探测成功",
+                "机型 opencode-go/glm-5.3：探测失败或额度未知：额度",
+            ]}},
+        })
+        proc, out = self.run_sanitizer(
+            "cat > \"$QUOTA_RESULT_FILE\" <<'JSON'\n" + payload + "\nJSON", 5)
+        self.assertEqual(proc.returncode, 5, proc.stderr)
+        value = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(value["exit_code"], 5)
+        self.assertEqual(value["status"], "timeout")
+        self.assertIs(value["incomplete"], True)
+        lines = value["details"]["OpenCode"]["lines"]
+        failures = [line for line in lines if not line.startswith("本轮 OpenCode 席位机型：")]
+        self.assertEqual(len(failures), 2, lines)
+        self.assertFalse(any("短请求探测成功" in line for line in failures), lines)
+        self.assertFalse(any("[1308]" in line for line in failures), "固定前缀里的“额度”不是业务码证据")
+        self.assertTrue(all("探测执行失败（未匹配业务分类）" in line for line in failures), lines)
+
 
 class NativeProviderUsage(unittest.TestCase):
     def test_provider_routing_and_one_query_per_provider(self):
@@ -140,6 +184,67 @@ class NativeProviderUsage(unittest.TestCase):
             self.assertEqual(query.call_count, 1)
             w._native_usage("zhipuai-coding-plan", None, cache)
             self.assertEqual(query.call_count, 2)
+
+    def test_auto_native_only_structure_check_is_wrapped_by_post_uid_whitelist(self):
+        with tempfile.TemporaryDirectory(prefix="native-only-") as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "PREFLIGHT_SCOPED", True):
+            (Path(tmp) / "scripts").mkdir()
+            (Path(tmp) / "scripts" / "quota-preflight.sh").write_text("#!/bin/bash\nexit 0\n")
+            wd = worker.ensure_workdir({"id": 9, "publicId": "native", "title": "t", "body": "b"})
+            w = worker.Worker()
+            go = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+                  "upstreamProviderId": "opencode-go"}
+            w.model_config = {"protocol": 2, "bindings": {"host": go}, "host": {"bindingRef": "host"},
+                              "council": {"seats": []}, "finalReview": {}}
+            calls = []
+
+            def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None):
+                calls.append(cmd)
+                target = next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE="))
+                Path(target).write_text(json.dumps({
+                    "providers": ["opencode"], "seat_level": 0, "quota_level": 0,
+                    "config_level": 0, "overall": 0,
+                    "details": {"OpenCode": {"level": 0, "lines": ["本轮 OpenCode 席位机型：opencode-go/glm-5.3"]}}}))
+                return subprocess.CompletedProcess(cmd, 0, "结论：可以开始\n", "")
+
+            with patch.object(worker, "run_agent", side_effect=run_agent), \
+                 patch.object(w, "probe_opencode_seat",
+                              return_value={"model": "opencode-go/glm-5.3", "kind": "ok", "level": 0,
+                                            "lines": ["短请求探测成功"]}), \
+                 patch.object(w, "report"):
+                w.run_preflight(wd, "draft")
+            self.assertTrue(any("--no-probe" == arg for arg in calls[0]))
+            self.assertIn(worker._INTERPRETATION_EXEC, calls[0],
+                          "自动仅 OpenCode 结构检查必须经切换 UID 后的环境白名单包装器")
+
+    def test_auto_native_only_structural_failure_skips_native_probe_and_pauses_env(self):
+        with tempfile.TemporaryDirectory(prefix="native-only-bad-") as tmp, \
+                patch.object(worker, "HOME", Path(tmp)), patch.object(worker, "PREFLIGHT_SCOPED", True):
+            (Path(tmp) / "scripts").mkdir()
+            (Path(tmp) / "scripts" / "quota-preflight.sh").write_text("#!/bin/bash\nexit 0\n")
+            wd = worker.ensure_workdir({"id": 10, "publicId": "native-bad", "title": "t", "body": "b"})
+            w = worker.Worker()
+            go = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+                  "upstreamProviderId": "opencode-go"}
+            w.model_config = {"protocol": 2, "bindings": {"host": go}, "host": {"bindingRef": "host"},
+                              "council": {"seats": []}, "finalReview": {}}
+
+            def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None):
+                target = next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE="))
+                Path(target).write_text(json.dumps({
+                    "providers": ["opencode"], "seat_level": 2, "quota_level": 0,
+                    "config_level": 2, "overall": 2, "details": {}}))
+                return subprocess.CompletedProcess(cmd, 2, "结论：不建议开始\n", "")
+
+            with patch.object(worker, "run_agent", side_effect=run_agent), \
+                 patch.object(w, "probe_opencode_seat") as probe, \
+                 patch.object(w, "sleep_until", side_effect=worker.Cancelled), \
+                 patch.object(w, "report"):
+                with self.assertRaises(worker.Cancelled):
+                    w.run_preflight(wd, "draft")
+            probe.assert_not_called()
+            self.assertEqual(w.preflight["code"], 2)
+            self.assertEqual(w.preflight["conclusion"], "不建议开始")
 
     def test_stage_bindings_cover_host_and_final_review_without_duplicates(self):
         w = worker.Worker()
@@ -288,6 +393,41 @@ class NativeProviderUsage(unittest.TestCase):
         no_time = {"kind": "quota", "level": 2, "lines": ["机型 opencode-go/glm-5.3：探测执行失败：[1308] 额度耗尽"]}
         self.assertEqual(worker.opencode_blocked_reset([no_time]), (None, True))
 
+    def test_usage_and_short_request_quota_resets_are_merged_only_when_all_known(self):
+        usage_reset = 1765000000
+        short_reset = int(time.time()) + 7200
+        stamp = worker.format_usage_reset(short_reset)
+        usage = {"provider": "opencode-go", "status": "rate_limited", "windows": [
+            {"id": "rolling", "usedPercent": 100, "resetsAt": usage_reset, "limited": True}]}
+        result = worker.opencode_seat_result(
+            "opencode-go/glm-5.3", "opencode-go", usage, 2,
+            [f"机型 opencode-go/glm-5.3：探测执行失败：[1308] 已达到使用上限，{stamp}"])
+        self.assertEqual(result["_category"], "quota")
+        self.assertAlmostEqual(result["_blocking_reset"], short_reset, delta=61,
+                               msg="同一席位两份阻塞证据应取最晚的真实恢复时间")
+        # 短请求没有可信重置时间时，不能拿用量窗口的时间代替，走周期复查。
+        unknown = worker.opencode_seat_result(
+            "opencode-go/glm-5.3", "opencode-go", usage, 2,
+            ["机型 opencode-go/glm-5.3：探测执行失败：[1308] 已达到使用上限"])
+        self.assertIn("_blocking_reset", unknown)
+        self.assertIsNone(unknown["_blocking_reset"])
+
+    def test_mixed_failure_lines_keep_late_seat_reason_before_summaries(self):
+        usage = {"provider": "opencode-go", "status": "ok", "windows": [
+            {"id": "rolling", "usedPercent": 10, "resetsAt": None, "limited": False},
+            {"id": "weekly", "usedPercent": 30, "resetsAt": None, "limited": False},
+            {"id": "monthly", "usedPercent": 50, "resetsAt": None, "limited": False}]}
+        passed = worker.opencode_seat_result(
+            "opencode-go/glm-5.3", "opencode-go", usage, 0,
+            ["机型 opencode-go/glm-5.3：短请求探测成功"])
+        # 超时/范围错误分支只有 lines，没有 _failure_line；原因不能从明细里消失。
+        late = {"model": "zhipuai-coding-plan/glm-5.3", "kind": "transient", "level": 2,
+                "lines": ["定向预检未完成（超时或被中断），稍后复查"]}
+        lines = worker.opencode_probe_lines([passed, late])
+        self.assertTrue(any("zhipuai-coding-plan/glm-5.3" in line and "超时" in line for line in lines), lines)
+        self.assertEqual(sum(line.startswith("OpenCode Go｜") for line in lines), 1)
+        self.assertLessEqual(len(lines), 8)
+
     def test_probe_opencode_seat_does_not_invent_missing_blocking_reset(self):
         w = worker.Worker()
         shot = {"code": 2, "parsed": {"details": {"OpenCode": {
@@ -313,6 +453,34 @@ class NativeProviderUsage(unittest.TestCase):
         with patch.object(worker, "run_agent") as run:
             self.assertEqual(worker.query_native_usage("zhipuai-coding-plan")["status"], "unsupported")
             run.assert_not_called()
+
+    def test_query_native_usage_auto_budget_returns_unknown_instead_of_cancel(self):
+        with patch.object(worker, "run_agent") as run, \
+             patch.object(worker.time, "monotonic", return_value=100.0):
+            result = worker.query_native_usage("opencode-go", deadline=lambda: 100.0, auto=True)
+        self.assertEqual((result["status"], result["reason"]), ("unknown", "timeout"))
+        run.assert_not_called()
+        with patch.object(worker, "run_agent") as run, \
+             patch.object(worker.time, "monotonic", return_value=100.0):
+            with self.assertRaises(worker.Cancelled):
+                worker.query_native_usage("opencode-go", deadline=lambda: 100.0, auto=False)
+            run.assert_not_called()
+
+    def test_auto_budget_exhaustion_returns_incomplete_instead_of_cancelled(self):
+        with tempfile.TemporaryDirectory(prefix="auto-budget-") as tmp, \
+                patch.object(worker, "HOME", Path(tmp)):
+            (Path(tmp) / "scripts").mkdir()
+            (Path(tmp) / "scripts" / "quota-preflight.sh").write_text("exit 0\n")
+            w = worker.Worker()
+            result = w.run_interpretation_preflight(
+                Path(tmp), {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high"},
+                manual={"auto": True, "deadline": lambda: time.monotonic(), "cancelled": lambda: False})
+            self.assertTrue(result.get("incomplete"))
+            self.assertEqual(result.get("code"), 5)
+            with self.assertRaises(worker.Cancelled):
+                w.run_interpretation_preflight(
+                    Path(tmp), {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high"},
+                    manual={"auto": False, "deadline": lambda: time.monotonic(), "cancelled": lambda: False})
 
     def test_query_native_usage_cancel_deadline_and_timeout(self):
         sentinel = "QUERY-LEAK-SENTINEL-0123456789"
@@ -439,7 +607,7 @@ class PreflightLaunchFailures(unittest.TestCase):
             wd = worker.ensure_workdir({"id": 3, "publicId": "pf", "title": "预检", "body": "正文"})
             ok = subprocess.CompletedProcess([], 0, "Claude：✅ 可用\n\n结论：可以开始\n", "")
             calls = []
-            def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None):
+            def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None):
                 calls.append(cmd)
                 if len(calls) == 1:
                     raise first_failure

@@ -749,8 +749,10 @@ class LiveDiscussionGroup(unittest.TestCase):
                     'import json, os, sys\n'
                     f'if "--version" in sys.argv: print("opencode {version}", file=sys.stderr); sys.exit(0)\n'
                     f'assert ("--standalone" in sys.argv) == {version.startswith("v2")!r}\n'
-                    'assert any(a.startswith("opencode-go/glm-5.3") for a in sys.argv)\n'
-                    'assert not any(k in os.environ for k in ("ROUTE_SECRET_FIXTURE","OPENCODE_STATUS_FILE","OPENCODE_USAGE_FILE"))\n'
+                    + ('assert "opencode-go/glm-5.3#high" in sys.argv\n' if version.startswith("v2")
+                       else 'assert "--variant" in sys.argv and sys.argv[sys.argv.index("--variant") + 1] == "high"\n'
+                            'assert "opencode-go/glm-5.3" in sys.argv and not any("#high" in a for a in sys.argv)\n')
+                    + 'assert not any(k in os.environ for k in ("ROUTE_SECRET_FIXTURE","OPENCODE_STATUS_FILE","OPENCODE_USAGE_FILE"))\n'
                     'print(json.dumps({"type":"text","part":{"text":"MODEL_OK"}}))\n')
                 cli.write_text(script, encoding="utf-8")
                 cli.chmod(0o755)
@@ -766,6 +768,79 @@ class LiveDiscussionGroup(unittest.TestCase):
                 self.assertEqual(raw["providers"], [runner])
                 self.assertEqual(raw["seat_level"], 0)
                 self.assertLess(raw["quota_level"], 2)
+
+    def test_native_only_scoped_preflight_filters_agent_env_and_uses_one_usage_source(self):
+        # 仅 OpenCode 自动阶段：主脚本只做 --no-probe 结构检查，且必须经切换模型 UID 后的
+        # 环境白名单启动；agent.env 的 OPENCODE_API_KEY/QUOTA_OPENCODE_API_KEY 与余额文件
+        # 不得让锁定脚本触发额外用量查询。原生定向短请求仍校验冻结档位。
+        self.box.prepare(None)
+        v2_cfg = {
+            "protocol": 2, "configId": "native-only", "routes": [],
+            "bindings": {
+                "b-host": {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+                           "upstreamProviderId": "opencode-go", "originVendor": "zhipu", "modelFamily": "glm"},
+                "b-primary": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high",
+                              "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "non_voting"},
+                "b-skeptic": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high",
+                              "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "strong"},
+                "b-advisor": {"runnerType": "agy", "modelId": "gemini-3.8-flash-high", "effort": "high",
+                              "originVendor": "google", "modelFamily": "gemini", "votingPolicy": "ordinary_optional"},
+                "b-verifier": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high",
+                               "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "ordinary_required"},
+                "b-secondary": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high",
+                                "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "non_voting"},
+                "b-review": {"runnerType": "codex", "modelId": "gpt-6.1-sol", "effort": "high",
+                             "originVendor": "openai", "modelFamily": "gpt", "votingPolicy": "non_voting"},
+            },
+            "host": {"bindingRef": "b-host"},
+            "council": {"seats": [
+                {"id": "primary-chair", "bindingRef": "b-primary", "votingPolicy": "non_voting"},
+                {"id": "skeptic", "bindingRef": "b-skeptic", "votingPolicy": "strong"},
+                {"id": "advisor", "bindingRef": "b-advisor", "votingPolicy": "ordinary_optional"},
+                {"id": "verifier", "bindingRef": "b-verifier", "votingPolicy": "ordinary_required"},
+                {"id": "secondary-chair", "bindingRef": "b-secondary", "votingPolicy": "non_voting"},
+            ]},
+            "finalReview": {"bindingRef": "b-review"},
+        }
+        defaults = json.loads(worker.MODEL_DEFAULTS.read_text(encoding="utf-8"))
+        seats_doc, _ = worker.build_interpretation_seats_config(v2_cfg["bindings"]["b-host"], defaults)
+        seats_file = self.box.base / "native-only-seats.json"
+        seats_file.write_text(json.dumps(seats_doc, ensure_ascii=False), encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+            wd = Path(tmp)
+            log = wd / "opencode-calls.json"
+            cli = wd / "opencode"
+            cli.write_text(
+                "#!/usr/bin/env python3\nimport json, os, sys\n"
+                "if '--version' in sys.argv: print('opencode v2.0.31', file=sys.stderr); sys.exit(0)\n"
+                "assert 'OPENCODE_API_KEY' not in os.environ and 'QUOTA_OPENCODE_API_KEY' not in os.environ\n"
+                "assert 'OPENCODE_BALANCE_FILE' not in os.environ\n"
+                f"open({str(log)!r}, 'a').write(json.dumps(sys.argv) + '\\n')\n"
+                "print(json.dumps({'type': 'text', 'part': {'text': 'MODEL_OK'}}))\n", encoding="utf-8")
+            cli.chmod(0o755)
+            balance_file = wd / "balance.json"
+            balance_file.write_text('{"status":"ok","usage":{"rolling":{"percent":0}}}', encoding="utf-8")
+            env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}", "HOME": str(wd),
+                   "OPENCODE_API_KEY": "synthetic", "QUOTA_OPENCODE_API_KEY": "synthetic",
+                   "OPENCODE_BALANCE_FILE": str(balance_file)}
+            w = worker.Worker()
+            w.model_config = v2_cfg
+            w.seats_file = seats_file
+            usage = {"provider": "opencode-go", "status": "ok", "reason": "", "windows": [
+                {"id": "rolling", "usedPercent": 10, "resetsAt": None, "limited": False},
+                {"id": "weekly", "usedPercent": 20, "resetsAt": None, "limited": False},
+                {"id": "monthly", "usedPercent": 30, "resetsAt": None, "limited": False}]}
+            with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                 patch.object(worker, "HOME_FD", None), patch.object(worker, "AGENT_USER", ""), \
+                 patch.object(worker, "PREFLIGHT_SCOPED", True), patch.object(w, "_native_usage", return_value=usage), \
+                 patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled):
+                w.run_preflight(wd, "draft")
+            calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
+            self.assertEqual(len(calls), 1, "仅主脚本结构门槛后的一次原生短请求")
+            argv = calls[0]
+            self.assertIn("opencode-go/glm-5.3#high", argv)
+            self.assertEqual(w.preflight["code"], 0, w.preflight)
+            self.assertEqual(w.preflight["providers"]["OpenCode"]["level"], 0)
 
     def test_manual_discussion_separates_opencode_seats_from_the_compat_route_balance(self):
         # 锁定脚本在 Claude 兼容路由和原生 OpenCode 席位共用余额入口：带上兼容路由的余额时，
@@ -821,7 +896,7 @@ class LiveDiscussionGroup(unittest.TestCase):
             probed = ["本轮 OpenCode 席位机型：zhipuai-coding-plan/glm-5.4",
                       "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]
 
-            def main_pass(cmd, timeout, cwd=None, cancelled=None, env=None):
+            def main_pass(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None):
                 target = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE=")))
                 target.write_text(json.dumps({"quota_level": 0, "config_level": 0, "seat_level": 0, "overall": 0,
                                               "providers": ["claude"], "details": {

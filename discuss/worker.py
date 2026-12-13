@@ -803,6 +803,8 @@ MANUAL_PREFLIGHT_RETURN_RESERVE_SEC = 8.0
 # 等待态沿用现有强杀与 cgroup 回收，再为自动复查预留其最坏正常回收时间。
 MANUAL_PREFLIGHT_WAIT_RESERVE_SEC = 35.0
 MANUAL_PREFLIGHT_CONFIRM_MAX_SEC = 15.0
+# 子进程强杀、cgroup 清空与管道回收的上界；探测超时必须在此之前为回收留出余量。
+PREFLIGHT_CHILD_CLEANUP_SEC = 10.0
 
 # 阶段：key, 名称, 类型（council 与 final 会调用 Codex、Antigravity，额度检查时探测 Antigravity）
 STAGES = [
@@ -1078,8 +1080,24 @@ version = subprocess.run([cli, "--version"], env=env, capture_output=True, text=
 major = re.search(pattern, version.stdout + "\n" + version.stderr, re.I)
 if version.returncode or not major:
     sys.exit("无法核验 OpenCode 版本，拒绝启动定向探测")
+effort = env.get("SOTA_OPENCODE_EFFORT", "")
 if int(major.group(1)) < 2:
-    os.execvpe(cmd[0], cmd, env)
+    if not effort:
+        os.execvpe(cmd[0], cmd, env)
+    # v1 不支持 model#effort：在模型侧包装器里补 --variant，档位不会进入父进程参数。
+    with tempfile.TemporaryDirectory(prefix="opencode-preflight-", dir=env.get("TMPDIR") or None) as temp:
+        wrapper = Path(temp) / "opencode"
+        wrapper.write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            f"cli = {cli!r}\n"
+            "effort = os.environ.get('SOTA_OPENCODE_EFFORT', '')\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['run'] and effort and '--variant' not in args[1:]:\n"
+            "    args = ['run', '--variant', effort, *args[1:]]\n"
+            "os.execv(cli, [cli, *args])\n", encoding="utf-8")
+        wrapper.chmod(0o700)
+        env["PATH"] = temp + os.pathsep + env["PATH"]
+        sys.exit(subprocess.call(cmd, env=env))
 task_wrapper = env.get("SOTA_OPENCODE_WRAPPER")
 if task_wrapper:
     # 手工预检：包装器由调度器在受保护任务目录中创建并持有，模型组只读可执行。
@@ -1093,8 +1111,20 @@ if manual:
 with tempfile.TemporaryDirectory(prefix="opencode-preflight-", dir=env.get("TMPDIR") or None) as temp:
     wrapper = Path(temp) / "opencode"
     wrapper.write_text(
-        '#!/bin/sh\nif [ "${1:-}" = run ]; then shift; set -- run --standalone "$@"; fi\n'
-        'exec ' + shlex.quote(cli) + ' "$@"\n', encoding="utf-8")
+        "#!/usr/bin/env python3\nimport os, sys\n"
+        f"cli = {cli!r}\n"
+        "effort = os.environ.get('SOTA_OPENCODE_EFFORT', '')\n"
+        "args = sys.argv[1:]\n"
+        "if args[:1] == ['run']:\n"
+        "    rest = args[1:]\n"
+        "    if effort:\n"
+        "        for i, arg in enumerate(rest[:-1]):\n"
+        "            if arg == '--model':\n"
+        "                if '#' not in rest[i + 1]:\n"
+        "                    rest[i + 1] = rest[i + 1] + '#' + effort\n"
+        "                break\n"
+        "    args = ['run', '--standalone', *rest]\n"
+        "os.execv(cli, [cli, *args])\n", encoding="utf-8")
     wrapper.chmod(0o700)
     env["PATH"] = temp + os.pathsep + env["PATH"]
     sys.exit(subprocess.call(cmd, env=env))
@@ -1149,9 +1179,12 @@ CODE_TEXT = {
 
 
 def detail_text(rest):
+    rest = rest.strip()
     reset = reset_text(rest)
     suffix = f" {reset}" if reset else ""
-    if "短请求探测成功" in rest:
+    # 只把锁定脚本的明确成功结果投影成成功；任意尾行里出现该子串不能翻转失败结论。
+    if re.match(r"^(?:✅\s*)?短请求探测成功", rest) and not re.search(
+            r"探测(?:执行)?失败|探测返回错误|额度未知", rest):
         return "短请求探测成功（仅验证可用性，无法得知剩余量）"
     if "未检查" in rest or "跳过检查" in rest:
         return "未检查"
@@ -1168,7 +1201,7 @@ def detail_text(rest):
         return "探测返回错误：[1311][当前套餐不支持该模型]" + suffix
     if any(token in rest for token in ("访问量过大", "稍后再试", "过载", "繁忙")) or "overloaded" in low:
         return "探测执行失败：[1305][该模型当前访问量过大，请您稍后再试]" + suffix
-    if any(token in rest for token in ("使用上限", "额度", "限流", "耗尽", "余额不足")) or \
+    if any(token in rest for token in ("使用上限", "额度不足", "限流", "耗尽", "余额不足")) or \
             any(token in low for token in ("usage limit", "rate limit", "quota", "exhaust")):
         return "探测执行失败：[1308][已达到5小时的使用上限。]" + suffix
     if "未找到 opencode" in rest or "缺少命令" in rest:
@@ -1207,7 +1240,8 @@ def line_text(line):
     m = re.match(r"^机型 ([A-Za-z0-9][A-Za-z0-9._/#-]{0,79})：(.*)$", text)
     if m:
         return f"机型 {m.group(1)}：{detail_text(m.group(2))}"
-    if "短请求探测成功" in text:
+    if re.match(r"^(?:✅\s*)?短请求探测成功", text) and not re.search(
+            r"探测(?:执行)?失败|探测返回错误|额度未知", text):
         return "短请求探测成功（仅验证可用性，无法得知剩余量）"
     found = balance_text(text)
     if found:
@@ -1221,10 +1255,15 @@ def clean_verdict(value):
     if not isinstance(value, dict):
         return None
     out = {}
-    for key in ("quota_level", "config_level", "seat_level", "overall", "exit_code"):
+    for key in ("quota_level", "config_level", "seat_level", "overall"):
         item = value.get(key)
         if type(item) is int and 0 <= item <= 2:
             out[key] = item
+    # 退出码 5 是锁定脚本约定的“超时/被中断、额度未判定”，必须保留给
+    # parse_preflight_verdict() 识别 incomplete；不能按普通等级裁剪成 0–2。
+    exit_code = value.get("exit_code")
+    if type(exit_code) is int and 0 <= exit_code <= 5:
+        out["exit_code"] = exit_code
     for key in ("status", "stage"):
         item = value.get(key)
         if isinstance(item, str) and len(item) <= 40:
@@ -1274,11 +1313,16 @@ def render(value, exit_code):
 
 try:
     raw = b""
-    if os.path.getsize(raw_path) <= 2 * 1024 * 1024:
-        with open(raw_path, "rb") as handle:
-            raw = handle.read(2 * 1024 * 1024)
+    if os.path.isfile(raw_path):
+        if os.path.getsize(raw_path) <= 2 * 1024 * 1024:
+            with open(raw_path, "rb") as handle:
+                raw = handle.read(2 * 1024 * 1024)
     value = clean_verdict(json.loads(raw.decode("utf-8"))) if raw else None
-    if value is None and code == 0:
+    if value is None and code == 5:
+        # 超时/中断可能尚未写出原始判定。保留 incomplete 语义，交给执行器等待复查，
+        # 不能改写成 3（环境故障）而永久暂停。
+        value = {"exit_code": 5, "status": "interrupted", "incomplete": True, "details": {}}
+    elif value is None and code == 0:
         code = 3
     with open(safe_path, "w", encoding="utf-8") as handle:
         json.dump(value or {"incomplete": True, "status": "invalid", "details": {}}, handle, ensure_ascii=False)
@@ -1538,18 +1582,18 @@ class AgentScope:
         except OSError as e:
             log(f"模型进程 cgroup {self.name} 强杀失败：{e}")
             return False
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + max(0.1, float(timeout))
         while self.populated():
             if time.monotonic() > deadline:
                 return False
             time.sleep(0.05)
         return True
 
-    def close(self):
+    def close(self, timeout=10):
         """回收并删除 cgroup。未能确认清空时登记为未回收并抛出 IsolationBroken：
         调用方不得读取本次运行的产物，执行器在全部回收前暂停领取议题。"""
         try:
-            cleared = self.kill()
+            cleared = self.kill(timeout)
         except Exception as e:  # 防御：清理过程中的任何异常都按未清空处理
             log(f"模型进程 cgroup {self.name} 清理异常：{e}")
             cleared = False
@@ -1645,10 +1689,10 @@ def _wait_unreaped(p, timeout):
     return True
 
 
-def force_kill(p):
+def force_kill(p, timeout=10):
     scope = getattr(p, "agent_scope", None)
     if scope:
-        scope.kill()
+        scope.kill(timeout)
     else:
         _signal_pgroup(p, signal.SIGKILL)
 
@@ -1672,11 +1716,15 @@ def _signal_pgroup(p, sig):
             raise
 
 
-def run_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None):
+def run_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None,
+              cleanup_timeout=None):
     """以模型身份运行短命令并收集输出；无论成败，结束后回收其 cgroup 中的全部进程。
+    cleanup_timeout 把强杀、cgroup 清空与管道回收限制在调用方剩余预算内，默认沿用原上界。
     恢复路径（空闲领取前与等待结束）在调用本函数前已复核隔离状态。"""
     if cancelled and cancelled():
         raise subprocess.TimeoutExpired(cmd, timeout)
+    cleanup = (PREFLIGHT_CHILD_CLEANUP_SEC if cleanup_timeout is None
+               else max(0.1, min(float(cleanup_timeout), PREFLIGHT_CHILD_CLEANUP_SEC)))
     scope = AgentScope.create()
     try:
         if cancelled and cancelled():
@@ -1700,18 +1748,18 @@ def run_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, canc
                 else:
                     raise subprocess.TimeoutExpired(cmd, timeout)
         except subprocess.TimeoutExpired:
-            force_kill(p)
+            force_kill(p, cleanup)
             try:
-                out, err = p.communicate(timeout=5)
+                out, err = p.communicate(timeout=min(5.0, cleanup))
             except subprocess.TimeoutExpired:
                 p.kill()
-                p.wait(5)
+                p.wait(min(5.0, cleanup))
                 out, err = "", ""
             raise subprocess.TimeoutExpired(cmd, timeout, out, err)
         return subprocess.CompletedProcess(cmd, p.returncode, out, err)
     finally:
         if scope:
-            scope.close()
+            scope.close(cleanup)
 
 
 # ---------------------------------------------------------------------------
@@ -2216,6 +2264,13 @@ def _deadline_remaining(deadline):
         return None
 
 
+def _probe_budget(remaining):
+    """把剩余预算拆成模型子进程运行时间与回收时间；回收上限不超过总剩余的四分之一。"""
+    remaining = max(0.1, float(remaining))
+    cleanup = min(PREFLIGHT_CHILD_CLEANUP_SEC, max(0.1, remaining / 4), max(0.1, remaining - 0.1))
+    return max(0.1, remaining - cleanup), cleanup
+
+
 _MANUAL_HTTP_SLOTS = threading.BoundedSemaphore(4)
 
 
@@ -2606,6 +2661,7 @@ def preflight_failure_category(name, lines, category=None):
 
 
 OPENCODE_SEAT_HEADER = "本轮 OpenCode 席位机型："
+OPENCODE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 PREFLIGHT_KIND_ORDER = {"env": 0, "quota": 1, "transient": 2}
 PROVIDER_USAGE_TIMEOUT_SEC = 9.0
 PROVIDER_USAGE_LABELS = {
@@ -2684,26 +2740,33 @@ def sanitize_native_usage(value, provider):
     return _native_usage_result(provider, status, value.get("reason"), windows)
 
 
-def query_native_usage(provider, deadline=None, cancelled=None):
-    """在模型 UID 内查询单个 Provider 的只读余量；失败收敛为固定状态，不抛上游正文。"""
+def query_native_usage(provider, deadline=None, cancelled=None, auto=False):
+    """在模型 UID 内查询单个 Provider 的只读余量；失败收敛为固定状态，不抛上游正文。
+    auto=True 时预算耗尽按“余量未知/超时”返回，交给外层 RECHECK_SEC 复查；
+    只有真实取消（cancelled 为真）才抛 Cancelled。"""
     if provider not in PROVIDER_USAGE_ENABLED:
         return _native_usage_result(provider, "unsupported", "unsupported")
     if cancelled is not None and cancelled():
         raise Cancelled()
     timeout = PROVIDER_USAGE_TIMEOUT_SEC
+    cleanup_timeout = None
     remaining = _deadline_remaining(deadline)
     if remaining is not None:
         if remaining <= 0:
+            if auto and not (cancelled is not None and cancelled()):
+                return _native_usage_result(provider, "unknown", "timeout")
             raise Cancelled()
         # 子进程收到 SIGTERM 后仍需时间回收；不要把总预算的最后一段全部交给它。
-        timeout = min(timeout, max(0.1, remaining - 1.0))
+        allowed, cleanup_timeout = _probe_budget(remaining)
+        timeout = min(timeout, allowed)
     if cancelled is not None and cancelled():
         raise Cancelled()
     try:
         proc = run_agent(
             interpretation_agent_command(["python3", str(MODEL_QUERY)]),
             timeout=timeout, cwd="/", env=quota_child_env(),
-            input_text=json.dumps({"usage": {"provider": provider}}), cancelled=cancelled)
+            input_text=json.dumps({"usage": {"provider": provider}}), cancelled=cancelled,
+            cleanup_timeout=cleanup_timeout)
     except subprocess.TimeoutExpired:
         if cancelled is not None and cancelled():
             raise Cancelled()
@@ -2862,8 +2925,26 @@ def opencode_seat_result(model, provider, usage, script_level, script_lines, now
               "_provider": provider, "_summary": view["summary"], "_block": "" if short_env else view["block"],
               "_failure_line": primary, "_short_passed": short_passed,
               "_risk_lines": risk_lines, "_category": category, "_usage": usage}
-    if level == 2 and category == "quota" and view["level"] == 2:
-        result["_blocking_reset"] = view["reset"]
+    if level == 2 and category == "quota":
+        # 用量限流与短请求额度失败可能是不同窗口。两者都可确认时间时取最晚值；
+        # 任一证据没有可信重置时间时走现有周期复查，不能用另一窗口的时间代替。
+        resets, unknown, evidence = [], False, False
+        if view["level"] == 2:
+            evidence = True
+            if view["reset"] is None:
+                unknown = True
+            else:
+                resets.append(int(view["reset"]))
+        if effective_level == 2 and script_category == "quota":
+            evidence = True
+            short_reset = preflight_resume_at({"providers": {"OpenCode": {
+                "level": 2, "label": LABEL[2], "lines": failure_lines}}})
+            if short_reset is None:
+                unknown = True
+            else:
+                resets.append(int(short_reset))
+        if evidence:
+            result["_blocking_reset"] = None if unknown else (max(resets) if resets else None)
     return result
 
 
@@ -2889,6 +2970,24 @@ def opencode_blocked_reset(results):
     if unknown:
         return None, True
     return (max(known) if known else None), False
+
+
+def _opencode_failure_text(result):
+    """从任意失败分支提取一条带模型名的简洁原因；缺失结构化原因时也不能让明细消失。"""
+    primary = result.get("_failure_line") or result.get("_block")
+    if primary:
+        return str(primary)[:300]
+    model = str(result.get("model") or "OpenCode 席位")
+    lines = [str(line) for line in (result.get("lines") or [])
+             if str(line).strip() and not str(line).startswith(OPENCODE_SEAT_HEADER)]
+    for line in lines:
+        if preflight_line_category(line, allow_codes=True) in ("env", "quota", "transient") \
+                or BLOCK_LINE_RE.search(line) or "失败" in line or "未完成" in line or "超时" in line:
+            return line if model in line else f"机型 {model}：{line}"[:300]
+    if lines:
+        line = lines[0]
+        return line if model in line else f"机型 {model}：{line}"[:300]
+    return f"机型 {model}：检查未通过"
 
 
 def opencode_probe_lines(results, base_lines=()):
@@ -2966,10 +3065,10 @@ def opencode_probe_lines(results, base_lines=()):
         provider = str(result.get("_provider") or result.get("model") or "")
         summary = result.get("_summary") if isinstance(result.get("_summary"), str) else ""
         if level == 2:
-            for primary in (result.get("_failure_line"), result.get("_block")):
-                if primary and primary not in seen_failure:
-                    seen_failure.add(primary)
-                    failures.append(primary)
+            primary = _opencode_failure_text(result)
+            if primary and primary not in seen_failure:
+                seen_failure.add(primary)
+                failures.append(primary)
         if summary:
             slot = summary_slots.get(provider)
             if slot is None:
@@ -2997,11 +3096,12 @@ def opencode_probe_lines(results, base_lines=()):
         if line not in seen_failure:
             seen_failure.add(line)
             failures.append(line)
-    # 失败原因优先保留；超过两条时把其余账户/类别合并成一条，避免兼容账户原因被静默裁掉。
-    compact_failures = list(failures[:2])
-    if len(failures) > 2:
-        rest = "；".join(failures[1:])
-        compact_failures = [failures[0], ("其他失败：" + rest)[:300]]
+    # 失败原因优先保留；超过两条时把其余账户/类别等宽合并，避免末尾账户的阻塞事实被
+    # 单条 300 字符截断静默丢掉。每条保留模型名和核心原因。
+    compact_failures = [failures[0][:300]] if failures else []
+    if len(failures) > 1:
+        rest = "；".join(item[:96] for item in failures[1:])
+        compact_failures.append(("其他失败：" + rest)[:300])
     lines = []
     for line in compact_failures + summaries[:2] + extra[:2] + base_rest:
         if line not in lines:
@@ -6728,7 +6828,7 @@ def looks_like_quota_error(text):
 
 # OpenCode 定向预检中确定失败、等待也无法恢复的明细。锁定脚本只按英文文案识别额度耗尽，其他厂商的
 # 额度文案会落进“探测执行失败 / 探测返回错误”；这类明细按额度不足交给等待与复查，不在此列。
-OPENCODE_PREFLIGHT_FATAL = ("上游认证失败或未登录", "未找到 opencode")
+OPENCODE_PREFLIGHT_FATAL = ("上游认证失败或未登录", "认证失败", "API Key", "api key", "未找到 opencode")
 
 
 def opencode_preflight_fatal(lines, category=None):
@@ -8443,8 +8543,9 @@ class Worker:
             return usage_cache[provider]
         deadline = (manual or {}).get("deadline") if manual else None
         cancelled = (manual or {}).get("cancelled") if manual else self.cancel.is_set
+        auto = bool((manual or {}).get("auto"))
         try:
-            usage = query_native_usage(provider, deadline=deadline, cancelled=cancelled)
+            usage = query_native_usage(provider, deadline=deadline, cancelled=cancelled, auto=auto)
         except (Cancelled, IsolationBroken):
             raise
         except Exception:  # noqa: BLE001 — 查询失败固定为未知风险，不阻断其他 Provider
@@ -8468,6 +8569,9 @@ class Worker:
             provider = ""
         # 手工任务只观察本轮关联的议题取消信号（由调用方打包进 cancelled），不得沿用上一议题残留的 self.cancel。
         cancel_check = (manual.get("cancelled") or (lambda: False)) if manual else self.cancel.is_set
+        # 自动 scoped 阶段的 attempt_deadline 也会以 manual 形式传入；预算耗尽不是管理员取消，
+        # 必须返回未完成让外层按 RECHECK_SEC 复查，不能冒泡 Cancelled 结束议题。
+        auto_budget = bool(manual and manual.get("auto"))
         script = HOME / "scripts" / "quota-preflight.sh"
         if not script.is_file():
             raise RuntimeError("讨论组项目缺少 scripts/quota-preflight.sh，无法执行定向额度预检")
@@ -8480,15 +8584,27 @@ class Worker:
         if manual and manual.get("deadline"):
             remaining = self._manual_remaining(manual.get("deadline"))
             if remaining <= 0.5:
+                if auto_budget and not cancel_check():
+                    return {"code": 5, "target": PREFLIGHT_PROVIDERS[runner_type],
+                            "incomplete": True, "parsed": None}
                 raise Cancelled()
-            probe_timeout = min(30.0, max(0.1, remaining - 1.0))
+            probe_timeout = min(30.0, max(0.1, remaining - PREFLIGHT_CHILD_CLEANUP_SEC))
         probe_cmd = f"command -v {shlex.quote(binary)} >/dev/null"
         if runner_type == "opencode":
             # 同时探测版本：锁定脚本按 v1/v2 选择独立运行与档位参数；版本不可用时提前失败。
             probe_cmd += " && opencode --version"
         try:
             probe = run_agent(interpretation_agent_command(["sh", "-c", probe_cmd]),
-                              timeout=probe_timeout, env=child, cancelled=cancel_check)
+                              timeout=probe_timeout, env=child, cancelled=cancel_check,
+                              cleanup_timeout=min(PREFLIGHT_CHILD_CLEANUP_SEC,
+                                                  max(0.1, probe_timeout)))
+        except subprocess.TimeoutExpired as exc:
+            if cancel_check():
+                raise Cancelled() from exc
+            if auto_budget:
+                return {"code": 5, "target": PREFLIGHT_PROVIDERS[runner_type],
+                        "incomplete": True, "parsed": None}
+            raise RuntimeError(f"无法在模型用户环境检查 {binary}：超时") from None
         except (OSError, subprocess.SubprocessError) as exc:
             if cancel_check():
                 raise Cancelled() from exc
@@ -8504,6 +8620,16 @@ class Worker:
         safe_write(wd, "sota", "interp-plan.json", data=json.dumps(plan, ensure_ascii=False))
         result_file = wd / "sota" / "interp-preflight.json"
         target_detail = PREFLIGHT_PROVIDERS[runner_type]
+
+        def publish_snapshot():
+            """范围、席位与机型校验通过后，再按目标最终等级发布一次自动快照。"""
+            if manual:
+                return
+            assert_contained()
+            self.preflight = merge_preflight_snapshot(self.preflight, snapshot_parsed,
+                                                      checked_providers=[target_detail],
+                                                      at=now_iso(), stage="interpret", code=snapshot_code)
+
         while True:
             # 每次自动尝试共享一个绝对截止：用量查询与随后的短请求都受同一预算约束。
             round_deadline = manual.get("deadline") if manual else time.monotonic() + PREFLIGHT_TIMEOUT_SEC
@@ -8519,7 +8645,8 @@ class Worker:
                 if cancel_check():
                     raise Cancelled()
                 if runner_type == "opencode":
-                    usage_context = manual or {"deadline": round_deadline, "cancelled": self.cancel.is_set}
+                    usage_context = manual or {"deadline": round_deadline, "cancelled": self.cancel.is_set,
+                                               "auto": True}
                     usage = self._native_usage(provider, usage_context, round_cache)
                 if compat:
                     balance_kind, balance_payload = self._interpretation_balance_payload(
@@ -8570,13 +8697,20 @@ class Worker:
                     elif model:
                         extra_env += ["QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1", f"QUOTA_EXTRA_CLAUDE_MODELS={model}"]
                         extra_args += ["--extra-claude-models", model]
+                opencode_effort = ""
                 if runner_type == "opencode":
                     # OPENCODE_SPECS 沿用锁定脚本契约，只传规范化后的完整派发模型；
-                    # 冻结档位已在临时席位计划中，由锁定脚本按 CLI 版本选择 --variant 或 model#effort。
+                    # 冻结档位由模型侧包装器按 CLI 版本注入 --variant 或 model#effort，
+                    # 既不改写 OPENCODE_SPECS，也不让档位进入父进程 argv。
                     spec = runner.get("modelId") or ""
                     extra_env.append(f"OPENCODE_SPECS={spec}")
+                    effort = runner.get("effort")
+                    if effort in OPENCODE_EFFORTS:
+                        opencode_effort = effort
                 assignments = [f"QUOTA_RESULT_FILE={result_file}", f"QUOTA_SEATS_FILE={wd / 'sota' / 'interp-plan.json'}",
                                *balance_args, *extra_env]
+                if opencode_effort:
+                    assignments.append(f"SOTA_OPENCODE_EFFORT={opencode_effort}")
                 if manual and manual.get("tmpdir"):
                     # sudo/启动器会重置环境：必须在切换 UID 后、经解释器白名单显式写入任务产物区。
                     assignments.append(f"TMPDIR={manual['tmpdir']}")
@@ -8596,16 +8730,25 @@ class Worker:
                     raise Cancelled()
                 try:
                     run_timeout = PREFLIGHT_TIMEOUT_SEC
+                    cleanup_timeout = None
                     if manual:
                         remaining = self._manual_remaining(manual.get("deadline"))
                         if remaining <= 0.5:
+                            if auto_budget and not cancel_check():
+                                return {"code": 5, "target": target_detail,
+                                        "incomplete": True, "parsed": None}
                             raise Cancelled()
-                        # 为终止和回收子进程留出余量，慢响应不得吃掉总截止的最后一段。
-                        run_timeout = min(PREFLIGHT_TIMEOUT_SEC, max(0.1, remaining - 1.0))
-                    else:
+                        # 为终止、cgroup 清空与管道回收留出余量，慢响应不得吃掉总截止的最后一段。
                         run_timeout = min(PREFLIGHT_TIMEOUT_SEC,
-                                          max(0.1, round_deadline - time.monotonic()))
-                    proc = run_agent(args, timeout=run_timeout, cwd=str(HOME), env=child, cancelled=cancel_check)
+                                          max(0.1, remaining - PREFLIGHT_CHILD_CLEANUP_SEC))
+                        cleanup_timeout = min(PREFLIGHT_CHILD_CLEANUP_SEC,
+                                              max(0.1, remaining - run_timeout))
+                    else:
+                        remaining = max(0.1, round_deadline - time.monotonic())
+                        run_timeout, cleanup_timeout = _probe_budget(remaining)
+                        run_timeout = min(PREFLIGHT_TIMEOUT_SEC, run_timeout)
+                    proc = run_agent(args, timeout=run_timeout, cwd=str(HOME), env=child,
+                                     cancelled=cancel_check, cleanup_timeout=cleanup_timeout)
                     if cancel_check():
                         raise Cancelled()
                     out, code = proc.stdout + proc.stderr, proc.returncode
@@ -8637,30 +8780,28 @@ class Worker:
                             runner.get("modelId") or "OpenCode 席位", provider, usage,
                             probe_detail["level"], probe_detail.get("lines") or [])
                         attrs["details"][target_detail] = merged_detail
-                        # 合并后的额度项可能高于脚本原始等级：同步机器等级与结论，避免快照仍显示“可以开始”。
-                        levels = attrs.get("levels") if isinstance(attrs.get("levels"), dict) else {}
-                        for key in ("quota_level", "config_level", "seat_level", "overall"):
-                            if type(levels.get(key)) is not int or not 0 <= levels[key] <= 2:
-                                levels[key] = 0
-                        levels["quota_level"] = max(levels["quota_level"], merged_detail["level"])
-                        levels["overall"] = max(levels["overall"], levels["quota_level"],
-                                                levels["config_level"], levels["seat_level"])
+                        # 定向预检只使用冻结单席：合成席位计划造成的插件配置项不代表真实阶段配置，
+                        # 快照等级与结论必须由目标最终等级统一生成，不能沿用脚本原始退出码/结论。
+                        levels = {"quota_level": merged_detail["level"], "config_level": 0,
+                                  "seat_level": 0, "overall": merged_detail["level"]}
                         attrs["levels"] = levels
-                        snapshot_code = max(code, merged_detail["level"])
+                        snapshot_code = merged_detail["level"]
                 snapshot_parsed = parse_preflight(out, attrs if isinstance(attrs, dict) and not attrs.get("scope_error") else None)
+                if (runner_type == "opencode" and usage and isinstance(attrs, dict)
+                        and isinstance(snapshot_code, int) and 0 <= snapshot_code <= 2
+                        and not attrs.get("incomplete")):
+                    # stdout 可能含锁定脚本对合成计划的「不建议开始」；结论以目标最终等级为准。
+                    snapshot_parsed["conclusion"] = PREFLIGHT_CONCLUSION[snapshot_code]
                 round_snapshot = merge_preflight_snapshot(None, snapshot_parsed,
                                                           checked_providers=[target_detail],
                                                           at=now_iso(), stage="interpret", code=snapshot_code)
-                if not manual:
-                    self.preflight = merge_preflight_snapshot(self.preflight, snapshot_parsed,
-                                                              checked_providers=[target_detail],
-                                                              at=now_iso(), stage="interpret", code=snapshot_code)
-                else:
+                if manual:
                     # 手工路径不得在站点确认前改写本地快照；未完成或异常由调用方映射为 failed。
                     if code == 5 or (isinstance(raw_obj, dict) and raw_obj.get("incomplete")) or (parsed and parsed.get("incomplete")):
                         return {"code": 5, "snapshot": round_snapshot, "target": target_detail, "parsed": parsed, "incomplete": True}
                 # 脚本超时/中断（退出码 5）时不保证写出 seat_level：先按“未完成”等待，不能当失败直接终止。
                 if code == 5 or (isinstance(raw_obj, dict) and raw_obj.get("incomplete")) or (parsed and parsed.get("incomplete")):
+                    publish_snapshot()
                     until = time.time() + RECHECK_SEC
                     self.state, self.message = "waiting", "额度检查未完成（翻译解读）"
                     self.report("wait", "额度检查未完成，稍后重新检查。", stage="interpret",
@@ -8721,6 +8862,7 @@ class Worker:
                     category = (preflight_failure_category(
                         "OpenCode", lines, detail.get("_category")) if runner_type == "opencode" else "")
                     if category == "env":
+                        publish_snapshot()
                         fatal = opencode_preflight_fatal(lines, category="env")
                         until = time.time() + RECHECK_SEC
                         reason = fatal or "所选执行器认证或环境检查未通过"
@@ -8735,6 +8877,7 @@ class Worker:
                         resume_entry["_blocking_reset"] = detail.get("_blocking_reset")
                     resume = preflight_resume_at({"providers": {target_detail: resume_entry}})
                     until = min(resume, time.time() + RECHECK_SEC) if resume else time.time() + RECHECK_SEC
+                    publish_snapshot()
                     if category == "transient":
                         self.state, self.message = "waiting", "预检暂未通过（翻译解读）"
                         self.report("wait", "所选执行器额度检查暂未通过，稍后自动复查。", stage="interpret",
@@ -8746,6 +8889,7 @@ class Worker:
                                     progress=self.progress(wd, current="interpret", waiting={"until": iso(until), "reason": "所选执行器额度不足"}))
                     self.sleep_until(until)
                     continue
+                publish_snapshot()
                 return
             finally:
                 if round_balance_file:
@@ -9129,8 +9273,11 @@ class Worker:
         timeout = self._manual_remaining(deadline)
         if self._manual_cancelled(deadline):
             raise Cancelled()
-        return run_agent(interpretation_agent_command(args), timeout=min(30.0, max(0.1, timeout - 1.0)),
-                         env=quota_child_env(), cancelled=lambda: self._manual_cancelled(deadline))
+        run_timeout = min(30.0, max(0.1, timeout - PREFLIGHT_CHILD_CLEANUP_SEC))
+        return run_agent(interpretation_agent_command(args), timeout=run_timeout,
+                         env=quota_child_env(), cancelled=lambda: self._manual_cancelled(deadline),
+                         cleanup_timeout=min(PREFLIGHT_CHILD_CLEANUP_SEC,
+                                             max(0.1, timeout - run_timeout)))
 
     def _manual_prepare_root(self, run_id):
         """生产任务根放在模型用户不能替换的既有快照目录下。"""
@@ -9231,8 +9378,22 @@ class Worker:
             wfd = os.open("opencode", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                           0o750, dir_fd=bin_fd)
             with os.fdopen(wfd, "w", encoding="utf-8") as f:
-                f.write('#!/bin/sh\nif [ "${1:-}" = run ]; then shift; set -- run --standalone "$@"; fi\n'
-                        'exec ' + shlex.quote(resolved_cli) + ' "$@"\n')
+                # 档位在每次模型侧调用时经 SOTA_OPENCODE_EFFORT 传入；v2 只改 --model 的值，
+                # 保持 OPENCODE_SPECS 仍是纯模型 ID，锁定脚本的席位校验不被改写。
+                f.write("#!/usr/bin/env python3\nimport os, sys\n"
+                        f"cli = {resolved_cli!r}\n"
+                        "effort = os.environ.get('SOTA_OPENCODE_EFFORT', '')\n"
+                        "args = sys.argv[1:]\n"
+                        "if args[:1] == ['run']:\n"
+                        "    rest = args[1:]\n"
+                        "    if effort:\n"
+                        "        for i, arg in enumerate(rest[:-1]):\n"
+                        "            if arg == '--model':\n"
+                        "                if '#' not in rest[i + 1]:\n"
+                        "                    rest[i + 1] = rest[i + 1] + '#' + effort\n"
+                        "                break\n"
+                        "    args = ['run', '--standalone', *rest]\n"
+                        "os.execv(cli, [cli, *args])\n")
                 f.flush()
                 os.fchmod(f.fileno(), 0o750)
         finally:
@@ -9528,9 +9689,11 @@ class Worker:
         return res
 
     def _record_preflight_supplement(self, wd, stage, original_code, parsed, results, final_code):
-        """保留主预检原始输出，追加补测明细与最终合并判定，并写机器可读审计文件。"""
+        """保留主预检原始输出，追加补测明细与最终合并判定，并写机器可读审计文件。
+        只在确认原生子进程全部回收后写入共享产物。"""
         if not results:
             return
+        assert_contained()
         status_label = {"ok": "通过", "quota": "额度不足", "env": "环境错误", "transient": "暂态或未完成"}
         lines = ["", "----- 补充预检（执行器，独立额度账户）-----"]
         for r in results:
@@ -9610,14 +9773,16 @@ class Worker:
     def check_opencode_seats_outside_route(self, wd, stage, parsed, code, deadline=None):
         """对每个原生 OpenCode 席位查询一次 Provider 余量并做定向短请求。
         每个 Provider 每轮最多查询一次；某一 Provider 失败只影响自己的席位。
-        主预检的 OpenCode 占位或兼容路由余额不参与原生账户判定。"""
+        主预检的 OpenCode 占位或兼容路由余额不参与原生账户判定。
+        本函数只把结果写入 parsed；快照由调用方在全部原生结果收齐并确认隔离后一次发布。"""
         seats = self.get_opencode_seats_outside_route(stage)
         if not seats:
             return {"status": "ok", "code": code}
         usage_cache = {}
         results = [self.probe_opencode_seat(wd, binding, {
             "cancelled": self.cancel.is_set,
-            "deadline": deadline or (time.monotonic() + PREFLIGHT_TIMEOUT_SEC)},
+            "deadline": deadline or (time.monotonic() + PREFLIGHT_TIMEOUT_SEC),
+            "auto": True},
             usage_cache=usage_cache) for binding in seats]
 
         failed = [r for r in results if r["kind"] != "ok"]
@@ -9650,20 +9815,14 @@ class Worker:
             levels["overall"] = max(levels["quota_level"], 2, levels["seat_level"])
             parsed["conclusion"] = PREFLIGHT_CONCLUSION[levels["overall"]]
             snapshot_code = 3
-            self.preflight = merge_preflight_snapshot(
-                self.preflight, {"providers": {"OpenCode": entry}, "conclusion": parsed["conclusion"]},
-                checked_providers=["OpenCode"], at=now_iso(), stage=stage, code=snapshot_code)
             self._record_preflight_supplement(wd, stage, code, parsed, results, snapshot_code)
-            return {"status": "env", "code": 2}
+            return {"status": "env", "code": 2, "snapshot_code": 3, "entry": entry}
         risk = level >= 1 or code >= 1
         snapshot_code = 2 if failed else max(1 if risk else 0, min(2, code if isinstance(code, int) else 0))
-        self.preflight = merge_preflight_snapshot(
-            self.preflight, {"providers": {"OpenCode": entry}, "conclusion": parsed.get("conclusion", "")},
-            checked_providers=["OpenCode"], at=now_iso(), stage=stage, code=snapshot_code)
         self._record_preflight_supplement(wd, stage, code, parsed, results, snapshot_code)
         if failed:
-            return {"status": "quota" if quota_failed else "transient", "code": 2}
-        return {"status": "risk" if risk else "ok", "code": snapshot_code}
+            return {"status": "quota" if quota_failed else "transient", "code": 2, "entry": entry}
+        return {"status": "risk" if risk else "ok", "code": snapshot_code, "entry": entry}
 
     def manual_preflight_with_opencode_seats(self, wd, stage, manual, scope, seats):
         """手工额度检查：Claude 席位走 OpenCode 兼容路由且本阶段有 OpenCode 席位时分两段执行。
@@ -9792,6 +9951,18 @@ class Worker:
             # 其占位额度在原生定向结果中显式排除。
             args.append("--no-probe")
         env_reported = None  # 同一环境问题只在后台动态记录一次，复查时不重复刷屏
+
+        snapshot_code_override = None
+
+        def publish_snapshot():
+            """原生结果收齐并确认隔离后发布一次快照；取消或回收失败时保留旧快照。"""
+            if manual:
+                return
+            assert_contained()
+            snapshot_code = snapshot_code_override if snapshot_code_override is not None else code
+            self.preflight = merge_preflight_snapshot(self.preflight, parsed, checked_providers=checked,
+                                                      at=now_iso(), stage=stage, code=snapshot_code)
+
         while True:
             # 每次自动尝试共享一个绝对截止：主脚本、用量查询与所有逐席短请求都受同一预算约束。
             attempt_deadline = time.monotonic() + PREFLIGHT_TIMEOUT_SEC
@@ -9833,7 +10004,10 @@ class Worker:
                     remaining = (_deadline_remaining(deadline) if manual
                                  else max(0.0, attempt_deadline - time.monotonic()))
                     if remaining is not None and remaining <= 0.5:
-                        raise Cancelled()
+                        if manual:
+                            raise Cancelled()
+                        # 自动预算耗尽返回未完成并由外层复查，不能伪装成议题取消。
+                        remaining = 0.5
                     bal_timeout = min(10.0, remaining) if remaining is not None else 10.0
                     bal_data, bal_err = fetch_deepseek_balance(secret, endpoint=ds_route.get("endpoint", "https://api.deepseek.com"),
                                                                timeout=bal_timeout,
@@ -9872,7 +10046,10 @@ class Worker:
                     remaining = (_deadline_remaining(deadline) if manual
                                  else max(0.0, attempt_deadline - time.monotonic()))
                     if remaining is not None and remaining <= 0.5:
-                        raise Cancelled()
+                        if manual:
+                            raise Cancelled()
+                        # 自动预算耗尽返回未完成并由外层复查，不能伪装成议题取消。
+                        remaining = 0.5
                     bal_timeout = min(10.0, remaining) if remaining is not None else 10.0
                     bal_data, bal_err = fetch_opencode_balance(secret, endpoint=oc_route.get("endpoint", "https://opencode.ai"),
                                                                timeout=bal_timeout,
@@ -9917,6 +10094,7 @@ class Worker:
                 round_args.insert(1, f"OPENCODE_BALANCE_FILE={round_oc_file}")
 
             round_passed = False
+            snapshot_code_override = None
 
             def commit_round():
                 """只有最终放行/有风险继续时才保留本轮临时余额文件与快照。"""
@@ -9943,11 +10121,19 @@ class Worker:
                         raise Cancelled()
                     timeout_sec = min(PREFLIGHT_TIMEOUT_SEC,
                                       max(0.1, attempt_deadline - time.monotonic()))
+                    cleanup_timeout = None
                     if manual and manual.get("deadline"):
                         remaining = self._manual_remaining(manual.get("deadline"))
                         if remaining <= 0.5:
                             raise Cancelled()
-                        timeout_sec = min(timeout_sec, max(0.1, remaining - 1.0))
+                        timeout_sec = min(timeout_sec,
+                                          max(0.1, remaining - PREFLIGHT_CHILD_CLEANUP_SEC))
+                        cleanup_timeout = min(PREFLIGHT_CHILD_CLEANUP_SEC,
+                                              max(0.1, remaining - timeout_sec))
+                    if cleanup_timeout is None:
+                        remaining = max(0.1, attempt_deadline - time.monotonic())
+                        allowed, cleanup_timeout = _probe_budget(remaining)
+                        timeout_sec = min(timeout_sec, allowed)
                     child = quota_child_env() if manual else child_env()
                     # 启动器经 sudo/setpriv 重置环境：TMPDIR 必须作为命令参数或解释器白名单赋值穿透 UID 边界，
                     # 让脚本的 mktemp -d 落在本轮任务产物区，强杀后可由调度器定点回收。
@@ -9965,8 +10151,13 @@ class Worker:
                     elif "opencode" in (script_scope or ()):
                         # 原生 OpenCode 诊断只在模型 UID 内生成/清洗；共享判定文件只写安全投影。
                         launch = self._native_preflight_launch(launch, result_file)
+                        # 自动 scoped 的仅 OpenCode 结构检查同样必须经切换 UID 后的环境白名单：
+                        # agent.env 的 OPENCODE_API_KEY、QUOTA_OPENCODE_API_KEY 或余额文件不能触发
+                        # 锁定脚本自己的用量 GET，也不能把其他账户快照带进本轮。
+                        launch = interpretation_agent_command(launch, [], standalone_opencode=True)
                     r = run_agent(launch, timeout=timeout_sec, cwd=str(HOME), env=child,
-                                  cancelled=(manual.get("cancelled") if manual else None))
+                                  cancelled=(manual.get("cancelled") if manual else None),
+                                  cleanup_timeout=cleanup_timeout)
                     if manual and manual.get("cancelled") and manual["cancelled"]():
                         raise Cancelled()
                     out, code = r.stdout + r.stderr, r.returncode
@@ -9997,6 +10188,9 @@ class Worker:
                     code, verdict = 3, None
                 parsed = parse_preflight(out, verdict)
                 checked = [PREFLIGHT_PROVIDERS[k] for k in (scope or [])] or list(parsed.get("providers", {}).keys())
+                if not manual:
+                    # 原始输出只作审计文本；快照发布仍延后到原生结果收齐与隔离确认之后。
+                    self.preflight_out = out
                 if native_only_opencode and code in (0, 1, 2):
                     # --no-probe 的占位额度不进入最终等级；只保留配置/席位结构结论，原生结果稍后合并。
                     parsed.setdefault("providers", {}).pop("OpenCode", None)
@@ -10009,10 +10203,6 @@ class Worker:
                     parsed["levels"] = levels
                     parsed["conclusion"] = PREFLIGHT_CONCLUSION[levels["overall"]]
                     code = levels["overall"]
-                if not manual:
-                    self.preflight = merge_preflight_snapshot(self.preflight, parsed, checked_providers=checked,
-                                                             at=now_iso(), stage=stage, code=code)
-                    self.preflight_out = out
                 # 主脚本因其他 Provider 阻塞退出 2 时，仍要给原生 OpenCode 一个独立查询机会；
                 # 只有真实的配置/席位结构故障才保持原样阻断。
                 if native_opencode and code == 2 and not (verdict and verdict.get("incomplete")):
@@ -10020,21 +10210,27 @@ class Worker:
                     if levels.get("config_level") != 2 and levels.get("seat_level") != 2:
                         outcome = self.check_opencode_seats_outside_route(
                             wd, stage, parsed, code, deadline=attempt_deadline)
+                        snapshot_code_override = outcome.get("snapshot_code")
                         if outcome["status"] in ("env", "quota", "transient"):
-                            code = 2
+                            code = outcome["code"]
                 if code == 0:
                     if manual:
                         commit_round()
                         return {"code": 0, "parsed": parsed, "checked": checked}
                     if not native_opencode:
+                        publish_snapshot()
                         commit_round()
                         return
                     outcome = self.check_opencode_seats_outside_route(
                         wd, stage, parsed, code, deadline=attempt_deadline)
+                    snapshot_code_override = outcome.get("snapshot_code")
                     if outcome["status"] == "ok":
+                        publish_snapshot()
                         commit_round()
                         return
                     if outcome["status"] == "risk":
+                        code = outcome["code"]
+                        publish_snapshot()
                         commit_round()
                         risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
                         self.report("info", f"额度检查结论“{parsed['conclusion'] or '有风险'}”，无人值守模式下继续讨论。{risky}"[:1500],
@@ -10045,6 +10241,7 @@ class Worker:
                 if code == 5 or (verdict and verdict.get("incomplete")):
                     if manual:
                         return {"code": 5, "parsed": parsed, "checked": checked, "incomplete": True}
+                    publish_snapshot()
                     # 预检超时或被中断，额度未判定；讨论组入口同样会拒绝启动，稍后重新检查
                     until = time.time() + RECHECK_SEC
                     why = (verdict or {}).get("reason") or failure or f"退出码 {code}"
@@ -10070,16 +10267,19 @@ class Worker:
                     if native_opencode:
                         outcome = self.check_opencode_seats_outside_route(
                             wd, stage, parsed, code, deadline=attempt_deadline)
+                        snapshot_code_override = outcome.get("snapshot_code")
                         if outcome["status"] in ("env", "quota", "transient"):
                             code = outcome["code"]
                         elif outcome["status"] == "risk":
                             code = 1
                     if code == 1:
+                        publish_snapshot()
                         commit_round()
                         risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
                         self.report("info", f"额度检查结论“{parsed['conclusion'] or '有风险'}”，无人值守模式下继续讨论。{risky}"[:1500],
                                     stage=stage, internal=True)
                         return
+                publish_snapshot()
                 category = preflight_overall_category(parsed)
                 if code == 2 and category in ("ok", "risk"):
                     # 脚本已判定阻塞但解析结果没有可归类的失败项：按暂态复查，Fail-Safe 不放行。

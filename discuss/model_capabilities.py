@@ -435,16 +435,15 @@ def _usage_active_token(data):
         if len(active) != 1:
             return ''
         return choose(active[0]) or ''
-    # 没有可用提示：仅接受唯一显式 active 连接；无 active 标记时只允许单连接结构。
+    # 没有可用提示：只接受唯一显式 active 连接。连接和信封都没有 active 证据时，
+    # 即使只有一个存储连接也无法确认活动账户，必须回退短请求而不是发出额度 GET。
     flagged = [c for c in items if 'active' in c]
     if flagged:
         candidates = [c for c in items if c.get('active') is True]
         if len(candidates) != 1:
             return ''
         return choose(candidates[0]) or ''
-    if len(items) != 1:
-        return ''
-    return choose(items[0]) or ''
+    return ''
 
 
 def _opencode_major(cwd, deadline):

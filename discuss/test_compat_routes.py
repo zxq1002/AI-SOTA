@@ -1552,7 +1552,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
                         ("primary-chair", "chair"), ("skeptic", "skeptic"), ("verifier", "verifier"), ("secondary-chair", "chair"))
                         ] + [{"id": "advisor", "role": "advisor", "bindingRef": "seat"}]}}
 
-                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None):
+                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None):
                     main_calls.append(cmd)
                     # 主脚本按实际 --providers 请求范围写判定；scoped 原生补测时主检查只请求 Claude，
                     # 不能沿用测试声明的完整 providers 列表，否则会被范围校验判为未完成。
@@ -1801,7 +1801,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
                     "council": {"seats": [{"id": role, "role": kind, "bindingRef": refs.get(role, "host")}
                                           for role, kind in roles.items()]}}
 
-                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None):
+                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None):
                     requested = cmd[cmd.index("--providers") + 1].split(",") if "--providers" in cmd else []
                     if main_code != 5:
                         target = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE=")))

@@ -834,11 +834,9 @@ export function createWorkerPreflight({ db, topics, discussionModels, now = Date
           result,
         }, current);
         writeState(db, state);
-        // 回执与历史结果共用同一份 4 行预算：目标条目使用 boundResult 已排序的明细，
-        // 其他提供方保留完整快照，避免摘要或失败原因被后续显示路径截断。
-        const replyPreflight = { ...storedStatus.preflight, providers: { ...(storedStatus.preflight.providers || {}) } };
-        for (const [key, entry] of Object.entries(result.providers)) replyPreflight.providers[key] = entry;
-        return { ok: true, preflight: decoratePreflight(replyPreflight), preflightSeq: state.preflightSeq };
+        // 回执返回已持久化的完整快照；4 行/1,500 字节预算只作用于本次 request.result，
+        // 避免心跳按同 checkedAt 把截断版本写回 worker_status.preflight。
+        return { ok: true, preflight: decoratePreflight(storedStatus.preflight), preflightSeq: state.preflightSeq };
       }
       pushHistory(state, {
         ...rest,

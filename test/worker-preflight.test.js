@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 import { bindingKeyFor, createDiscussionModels, resolveInterpretationRunners, defaultsV1, defaultsV2, KEY_V1, KEY_V2 } from '../src/services/discussion-models.js';
-import { createWorkerPreflight, compactWorkerPreflight, mergeWorkerPreflight } from '../src/services/worker-preflight.js';
+import { createWorkerPreflight, compactWorkerPreflight, mergeWorkerPreflight, RUNNER_PREFLIGHT_NAME } from '../src/services/worker-preflight.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'worker-preflight-'));
 const base = {
@@ -353,6 +353,7 @@ test('OpenCode 混合失败回执在 4 行预算内保留失败原因与两条 P
     mode: 'runner', runner: 'opencode', bindingKey: opencode.bindingKey,
   }, cookie, csrf);
   assert.equal(queued.statusCode, 202, queued.body);
+  const pending = JSON.parse(queued.body).request;
   const claim = await app.inject({
     method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
     payload: JSON.stringify({ protocol: 1, bootId: 'boot-oc-runner', workerState: 'idle', skipTopicPriority: true }),
@@ -375,13 +376,81 @@ test('OpenCode 混合失败回执在 4 行预算内保留失败原因与两条 P
     }),
   });
   assert.equal(submitted.statusCode, 200, submitted.body);
-  const result = JSON.parse(submitted.body).preflight.providers.OpenCode;
+  // 回执返回已持久化的完整快照（最长 8 行），4 行/1,500 字节预算只作用于 request.result。
+  const reply = JSON.parse(submitted.body).preflight.providers.OpenCode;
+  assert.equal(reply.lines.length, 5);
+  assert.match(reply.lines[0], /⛔/);
+  assert.match(reply.lines[1], /OpenCode Go｜/);
+  assert.match(reply.lines[2], /智谱 GLM Coding Plan｜/);
+  const read = await app.inject({
+    url: `/admin/worker/preflight?requestId=${pending.id}`, headers: { accept: 'application/json', host: 'reports.test' },
+    cookies: { rs_sess: cookie },
+  });
+  const result = JSON.parse(read.body).request.result.providers.OpenCode;
   assert.equal(result.lines.length, 4);
   assert.match(result.lines[0], /⛔/);
   assert.match(result.lines[1], /OpenCode Go｜/);
   assert.match(result.lines[2], /智谱 GLM Coding Plan｜/);
   assert.match(result.lines[3], /短请求可用/);
   assert.ok(Buffer.byteLength(JSON.stringify(result), 'utf8') <= 1500);
+});
+
+test('多提供方讨论阶段的完整快照保留兼容路由与原生 Provider 摘要', async () => {
+  const { app, db } = await makeApp();
+  installOpencodeRunner(db);
+  onlineWorker(db, { agents: { claude: '2.1', codex: '0.99', agy: '1.2', opencode: '2.5' } });
+  const { cookie, csrf } = await adminCookie(app);
+  const queued = await postJson(app, '/admin/worker/preflight/refresh', {
+    mode: 'discussion', stage: 'council',
+  }, cookie, csrf);
+  assert.equal(queued.statusCode, 202, queued.body);
+  const pending = JSON.parse(queued.body).request;
+  const claim = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-oc-discussion', workerState: 'idle', skipTopicPriority: true }),
+  });
+  const job = JSON.parse(claim.body).job;
+  assert.ok(job.targetProviders.includes('opencode'), job.targetProviders);
+  assert.ok(job.targetProviders.includes('claude'), job.targetProviders);
+  const checkedAt = new Date().toISOString();
+  const entries = {};
+  for (const provider of job.targetProviders) {
+    entries[RUNNER_PREFLIGHT_NAME[provider] || provider] = {
+      level: 0, label: '✅ 可用', checkedAt, bindingKey: null, scopeKind: 'discussion',
+      lines: [`${provider} 检查通过`],
+    };
+  }
+  entries.OpenCode = {
+    level: 1, label: '⚠️ 有风险', checkedAt, bindingKey: null, scopeKind: 'discussion',
+    lines: [
+      '兼容路由（OpenCode）：✅ 可用',
+      'OpenCode Go｜5 小时剩 75% 12-13 18:00 重置；周剩 60% 12-14 08:00 重置；月剩 20% 01-01 08:00 重置',
+      '智谱 GLM Coding Plan｜5 小时剩 30%；周余量未知',
+      '短请求可用：opencode-go/glm-5.3（短请求探测成功）',
+    ],
+  };
+  entries.Claude = {
+    level: 0, label: '✅ 可用', checkedAt, bindingKey: null, scopeKind: 'discussion',
+    lines: ['数据来源：OpenCode 官方 API（实时，不消耗额度）', '可用状态：✅ 可用'],
+  };
+  const submitted = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/result', headers: workerHeaders,
+    payload: JSON.stringify({ id: job.id, token: job.token, generation: job.generation, status: 'completed',
+      discussionConfigKey: job.discussionConfigKey, providers: entries }),
+  });
+  assert.equal(submitted.statusCode, 200, submitted.body);
+  const stored = JSON.parse(db.getMeta('worker_status')).preflight;
+  const opencode = stored.providers.OpenCode;
+  assert.equal(opencode.lines.length, 4);
+  assert.match(opencode.lines[0], /兼容路由（OpenCode）/);
+  assert.match(opencode.lines[1], /OpenCode Go｜/);
+  assert.match(opencode.lines[2], /智谱 GLM Coding Plan｜/);
+  assert.ok(Buffer.byteLength(JSON.stringify(stored), 'utf8') <= 4800);
+  const read = await app.inject({
+    url: `/admin/worker/preflight?requestId=${pending.id}`, headers: { accept: 'application/json', host: 'reports.test' },
+    cookies: { rs_sess: cookie },
+  });
+  assert.equal(JSON.parse(read.body).preflight.providers.OpenCode.level, 1);
 });
 
 test('维护代际在待领、已领取与结果提交时均阻断且不泄露快照', async () => {
