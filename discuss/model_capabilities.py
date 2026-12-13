@@ -574,17 +574,25 @@ def _go_usage(data):
             continue
         windows.append({'id': name, 'usedPercent': used, 'resetsAt': reset, 'limited': limited})
         rate_limited = rate_limited or limited
-    # 明确限流信号可能位于信封顶层（data）或 usage 对象内，两处都要检查。
-    for source in (usage, data):
+    # 明确限流信号可能位于信封顶层（data）或 usage 对象内，两处都要检查；
+    # 同一对象内的重置时间属于该限流记录，单独回传（缺失记 None，由调用方判断是否可用）。
+    limit_resets = []
+    sources = [usage] if usage is data else [usage, data]
+    for source in sources:
         if not isinstance(source, dict):
             continue
-        if source.get('limit_reached') is True:
-            rate_limited = True
+        source_limited = source.get('limit_reached') is True
         top_status = source.get('status')
         if isinstance(top_status, str) and top_status.strip().lower() in USAGE_RATE_LIMIT_STATUSES:
+            source_limited = True
+        if source_limited:
             rate_limited = True
+            limit_resets.append(_usage_epoch(
+                source.get('resetsAt') or source.get('resets_at') or
+                source.get('resetAt') or source.get('reset_at')))
     if rate_limited:
-        return {'status': 'rate_limited', 'reason': 'limit', 'windows': windows}
+        return {'status': 'rate_limited', 'reason': 'limit', 'windows': windows,
+                'limitResets': limit_resets[:2]}
     if not windows:
         return {'status': 'unknown', 'reason': 'empty', 'windows': []}
     return {'status': 'ok', 'reason': '', 'windows': windows}

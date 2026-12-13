@@ -248,14 +248,14 @@ function expectedRunnerOptions(worker) {
   });
 }
 
-// 让 v2 执行图真实包含一个原生 OpenCode 顾问席，供手工刷新端点生成可认领任务。
-function installOpencodeRunner(db) {
+// 让 v2 执行图真实包含一个原生 OpenCode 席位，供手工刷新端点生成可认领任务。
+function installOpencodeRunner(db, bindingKey = 'binding-advisor') {
   const cfg = defaultsV2();
   cfg.id = 'worker-preflight-opencode';
   cfg.configId = cfg.id;
   cfg.createdAt = new Date().toISOString();
-  cfg.bindings['binding-advisor'] = {
-    ...cfg.bindings['binding-advisor'],
+  cfg.bindings[bindingKey] = {
+    ...cfg.bindings[bindingKey],
     runnerType: 'opencode',
     connectionId: 'conn-opencode',
     connectionRevision: '1',
@@ -451,6 +451,64 @@ test('多提供方讨论阶段的完整快照保留兼容路由与原生 Provide
     cookies: { rs_sess: cookie },
   });
   assert.equal(JSON.parse(read.body).preflight.providers.OpenCode.level, 1);
+});
+
+test('多目标讨论阶段混合失败回执在 4 行预算与 1500 字节内保留各类别及两条摘要', async () => {
+  const { app, db } = await makeApp();
+  installOpencodeRunner(db, 'binding-verifier');
+  onlineWorker(db, { agents: { claude: '2.1', codex: '0.99', agy: '1.2', opencode: '2.5' } });
+  const { cookie, csrf } = await adminCookie(app);
+  const queued = await postJson(app, '/admin/worker/preflight/refresh', {
+    mode: 'discussion', stage: 'council',
+  }, cookie, csrf);
+  assert.equal(queued.statusCode, 202, queued.body);
+  const pending = JSON.parse(queued.body).request;
+  const claim = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-oc-mixed-multi', workerState: 'idle', skipTopicPriority: true }),
+  });
+  const job = JSON.parse(claim.body).job;
+  assert.deepEqual(job.targetProviders, ['claude', 'codex', 'agy', 'opencode']);
+  const checkedAt = new Date().toISOString();
+  const entries = {};
+  for (const provider of ['claude', 'codex', 'agy']) {
+    entries[RUNNER_PREFLIGHT_NAME[provider]] = {
+      level: 0, label: '✅ 可用', checkedAt, bindingKey: null, scopeKind: 'discussion',
+      lines: [`${provider} 检查通过`],
+    };
+  }
+  entries.OpenCode = {
+    level: 2, label: '⛔ 不可用', checkedAt, bindingKey: null, scopeKind: 'discussion',
+    lines: [
+      '⛔ OpenCode Go 额度限流，12-13 18:00 重置',
+      '其他失败：机型 zhipuai-coding-plan/glm-5.4：探测返回错误：[1309][套餐已到期。]；机型 opencode-go/glm-5.3：探测执行失败：[1305][访问量过大]',
+      'OpenCode Go｜5 小时剩 0% 12-13 18:00 重置；周剩 20%；月剩 10%',
+      '智谱 GLM Coding Plan｜余量未知（本期未适配）',
+    ],
+  };
+  const submitted = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/result', headers: workerHeaders,
+    payload: JSON.stringify({
+      id: job.id, token: job.token, generation: job.generation, status: 'completed',
+      discussionConfigKey: job.discussionConfigKey, providers: entries,
+    }),
+  });
+  assert.equal(submitted.statusCode, 200, submitted.body);
+  const read = await app.inject({
+    url: `/admin/worker/preflight?requestId=${pending.id}`, headers: { accept: 'application/json', host: 'reports.test' },
+    cookies: { rs_sess: cookie },
+  });
+  assert.equal(read.statusCode, 200);
+  const data = JSON.parse(read.body);
+  for (const view of [data.preflight.providers.OpenCode, data.request.result.providers.OpenCode]) {
+    assert.equal(view.lines.length, 4);
+    assert.match(view.lines[0], /⛔.*12-13 18:00 重置/);
+    assert.match(view.lines[1], /\[1309\]/);
+    assert.match(view.lines[1], /\[1305\]/);
+    assert.match(view.lines[2], /OpenCode Go｜/);
+    assert.match(view.lines[3], /智谱 GLM Coding Plan｜/);
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(data.request.result), 'utf8') <= 1500);
 });
 
 test('维护代际在待领、已领取与结果提交时均阻断且不泄露快照', async () => {

@@ -852,6 +852,14 @@ class ProviderUsageTest(unittest.TestCase):
                  patch.object(cap, '_usage_http_json', return_value={'status': expected, 'reason': f'http_{http_status}'}):
                 self.assertEqual(cap.provider_usage({'provider': 'opencode-go'}, '/')['status'], expected)
 
+    def test_go_top_level_limit_keeps_same_object_reset(self):
+        result = cap._go_usage({'limit_reached': True, 'resetsAt': '2026-12-13T12:00:00Z',
+                                'usage': {'rolling': {'percent': 20}}})
+        self.assertEqual(result['status'], 'rate_limited')
+        self.assertTrue(result['limitResets'][0] > 1765000000)
+        missing = cap._go_usage({'usage': {'limit_reached': True, 'rolling': {'percent': 20}}})
+        self.assertEqual(missing['limitResets'], [None])
+
     def test_go_usage_reads_top_level_limit_and_keeps_limited_reset_without_percent(self):
         # 明确限流信号在 data 顶层，窗口在 data.usage；限流窗口缺百分比但保留重置时间。
         payload = {'status': 'rate-limited', 'usage': {

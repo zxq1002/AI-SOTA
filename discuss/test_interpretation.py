@@ -1121,7 +1121,7 @@ class InterpretationPreflightTest(unittest.TestCase):
         captured = {}
 
         def fake_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None,
-                       cleanup_timeout=None):
+                       cleanup_timeout=None, deadline=None):
             if cmd and cmd[-1].startswith("command -v "):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             captured["cmd"] = list(cmd)
@@ -1167,7 +1167,7 @@ class InterpretationPreflightTest(unittest.TestCase):
         normalized = worker.opencode_model_provider(runner)[1] or runner.get("modelId")
 
         def fake_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None,
-                       cleanup_timeout=None):
+                       cleanup_timeout=None, deadline=None):
             if cmd and cmd[-1].startswith("command -v "):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             calls.append(cmd)

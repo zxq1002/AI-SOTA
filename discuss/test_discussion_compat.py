@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -771,8 +772,8 @@ class LiveDiscussionGroup(unittest.TestCase):
 
     def test_native_only_scoped_preflight_filters_agent_env_and_uses_one_usage_source(self):
         # 仅 OpenCode 自动阶段：主脚本只做 --no-probe 结构检查，且必须经切换模型 UID 后的
-        # 环境白名单启动；agent.env 的 OPENCODE_API_KEY/QUOTA_OPENCODE_API_KEY 与余额文件
-        # 不得让锁定脚本触发额外用量查询。原生定向短请求仍校验冻结档位。
+        # 环境白名单启动；agent.env 的 OPENCODE_API_KEY/QUOTA_OPENCODE_API_KEY、状态/用量文件
+        # 与余额文件不得让锁定脚本触发额外用量查询，仅 CLI active 导出路径发出一次只读 GET。
         self.box.prepare(None)
         v2_cfg = {
             "protocol": 2, "configId": "native-only", "routes": [],
@@ -806,42 +807,134 @@ class LiveDiscussionGroup(unittest.TestCase):
         seats_doc, _ = worker.build_interpretation_seats_config(v2_cfg["bindings"]["b-host"], defaults)
         seats_file = self.box.base / "native-only-seats.json"
         seats_file.write_text(json.dumps(seats_doc, ensure_ascii=False), encoding="utf-8")
-        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
-            wd = Path(tmp)
-            (wd / "sota").mkdir()
-            log = wd / "opencode-calls.json"
-            cli = wd / "opencode"
-            cli.write_text(
-                "#!/usr/bin/env python3\nimport json, os, sys\n"
-                "if '--version' in sys.argv: print('opencode v2.0.31', file=sys.stderr); sys.exit(0)\n"
-                "assert 'OPENCODE_API_KEY' not in os.environ and 'QUOTA_OPENCODE_API_KEY' not in os.environ\n"
-                "assert 'OPENCODE_BALANCE_FILE' not in os.environ\n"
-                f"open({str(log)!r}, 'a').write(json.dumps(sys.argv) + '\\n')\n"
-                "print(json.dumps({'type': 'text', 'part': {'text': 'MODEL_OK'}}))\n", encoding="utf-8")
-            cli.chmod(0o755)
-            balance_file = wd / "balance.json"
-            balance_file.write_text('{"status":"ok","usage":{"rolling":{"percent":0}}}', encoding="utf-8")
-            env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}", "HOME": str(wd),
-                   "OPENCODE_API_KEY": "synthetic", "QUOTA_OPENCODE_API_KEY": "synthetic",
-                   "OPENCODE_BALANCE_FILE": str(balance_file)}
-            w = worker.Worker()
-            w.model_config = v2_cfg
-            w.seats_file = seats_file
-            usage = {"provider": "opencode-go", "status": "ok", "reason": "", "windows": [
-                {"id": "rolling", "usedPercent": 10, "resetsAt": None, "limited": False},
-                {"id": "weekly", "usedPercent": 20, "resetsAt": None, "limited": False},
-                {"id": "monthly", "usedPercent": 30, "resetsAt": None, "limited": False}]}
-            with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
-                 patch.object(worker, "HOME_FD", None), patch.object(worker, "AGENT_USER", ""), \
-                 patch.object(worker, "PREFLIGHT_SCOPED", True), patch.object(w, "_native_usage", return_value=usage), \
-                 patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled):
-                w.run_preflight(wd, "draft")
+        http_reqs = []
+
+        class UsageHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                http_reqs.append((self.path, self.headers.get("Authorization")))
+                body = json.dumps({"usage": {
+                    "rolling": {"percent": 10}, "weekly": {"percent": 20}, "monthly": {"percent": 30}}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                return
+
+        with tempfile.TemporaryDirectory(dir=self.box.base) as tmp, \
+                socketserver.ThreadingTCPServer(("127.0.0.1", 0), UsageHandler) as srv:
+            srv.daemon_threads = True
+            srv_thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            srv_thread.start()
+            try:
+                wd = Path(tmp)
+                (wd / "sota").mkdir()
+                log = wd / "opencode-calls.json"
+                export_log = wd / "opencode-exports.json"
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nimport json, os, sys\n"
+                    "if '--version' in sys.argv: print('opencode v2.0.31'); sys.exit(0)\n"
+                    "for bad in ('OPENCODE_API_KEY', 'QUOTA_OPENCODE_API_KEY', 'OPENCODE_BALANCE_FILE', "
+                    "'OPENCODE_STATUS_FILE', 'OPENCODE_USAGE_FILE'):\n"
+                    "    assert bad not in os.environ, bad\n"
+                    "if 'auth' in sys.argv and 'export' in sys.argv:\n"
+                    f"    open({str(export_log)!r}, 'a').write(json.dumps(sys.argv) + '\\n')\n"
+                    "    print(json.dumps({'connections': [{'type': 'stored', 'active': True, "
+                    "'value': {'key': 'ACTIVE_CLI_KEY_ONLY'}}]}))\n"
+                    "    sys.exit(0)\n"
+                    f"open({str(log)!r}, 'a').write(json.dumps(sys.argv) + '\\n')\n"
+                    "print(json.dumps({'type': 'text', 'part': {'text': 'MODEL_OK'}}))\n", encoding="utf-8")
+                cli.chmod(0o755)
+                wrapper_mq = wd / "model_query.py"
+                usage_url = f"http://127.0.0.1:{srv.server_address[1]}/zen/go/v1/usage"
+                wrapper_mq.write_text(
+                    f"import sys\nsys.path.insert(0, {str(Path(worker.MODEL_QUERY).parent)!r})\n"
+                    "import model_capabilities as mc\n"
+                    f"mc.USAGE_PROVIDERS['opencode-go']['url'] = {usage_url!r}\n"
+                    "sys.exit(mc.main())\n", encoding="utf-8")
+                balance_file = wd / "balance.json"
+                balance_file.write_text('{"status":"ok","usage":{"rolling":{"percent":99}}}', encoding="utf-8")
+                status_file = wd / "status.json"
+                status_file.write_text('{"status":"ok","provider":"opencode"}', encoding="utf-8")
+                usage_file = wd / "usage.json"
+                usage_file.write_text('{"status":"ok","provider":"opencode"}', encoding="utf-8")
+                env = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}", "HOME": str(wd),
+                       "OPENCODE_API_KEY": "synthetic", "QUOTA_OPENCODE_API_KEY": "synthetic",
+                       "OPENCODE_BALANCE_FILE": str(balance_file),
+                       "OPENCODE_STATUS_FILE": str(status_file), "OPENCODE_USAGE_FILE": str(usage_file)}
+                w = worker.Worker()
+                w.model_config = v2_cfg
+                w.seats_file = seats_file
+                with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
+                        patch.object(worker, "HOME_FD", None), patch.object(worker, "AGENT_USER", ""), \
+                        patch.object(worker, "MODEL_QUERY", wrapper_mq), \
+                        patch.object(worker, "PREFLIGHT_SCOPED", True), \
+                        patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled):
+                    w.run_preflight(wd, "draft")
+            finally:
+                srv.shutdown()
+                srv_thread.join(timeout=1)
+            self.assertEqual(http_reqs, [("/zen/go/v1/usage", "Bearer ACTIVE_CLI_KEY_ONLY")],
+                             "只应经 CLI active 导出路径发起一次只读用量 GET")
+            exports = [json.loads(line) for line in export_log.read_text(encoding="utf-8").splitlines() if line]
+            self.assertEqual(len(exports), 1)
             calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
             self.assertEqual(len(calls), 1, "仅主脚本结构门槛后的一次原生短请求")
             argv = calls[0]
             self.assertIn("opencode-go/glm-5.3#high", argv)
             self.assertEqual(w.preflight["code"], 0, w.preflight)
             self.assertEqual(w.preflight["providers"]["OpenCode"]["level"], 0)
+            self.assertTrue(any("OpenCode Go｜5 小时剩 90%；周剩 80%；月剩 70%" in line
+                                for line in w.preflight["providers"]["OpenCode"]["lines"]), w.preflight)
+
+    def test_native_sanitizer_real_locked_script_diagnostics(self):
+        # 真实锁定脚本的失败尾行经模型侧清洗器投影：未确认回复与自由文本不得伪造 [1308]，
+        # 认可四位业务码才保留数字码，且敏感哨兵文本不得泄漏到共用判定或快照。
+        self.box.prepare(None)
+        binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+                   "upstreamProviderId": "opencode-go", "routeId": "native", "routeRevision": "1",
+                   "originVendor": "zhipu", "modelFamily": "glm"}
+        cases = (
+            ("unconfirmed-reply", 0, json.dumps({"type": "status", "text": "quota [1308] SECRET_SENTINEL"}), "",
+             2, "transient", "探测失败或额度未知（未确认回复）", False),
+            ("generic-crash", 1, "", "quota-preflight crashed SECRET_SENTINEL",
+             2, "transient", "探测执行失败（未匹配业务分类）", False),
+            ("english-rate-limit", 1, "", "usage limit reached SECRET_SENTINEL",
+             2, "quota", "探测执行失败：额度不足或限流", False),
+            ("explicit-1308", 1, "", "[1308] 已达到5小时的使用上限。SECRET_SENTINEL",
+             2, "quota", "[1308][已达到5小时的使用上限。]", True),
+        )
+        for name, rc, stdout_line, stderr_line, exp_level, exp_cat, exp_substr, expect_1308 in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
+                wd = Path(tmp)
+                cli = wd / "opencode"
+                cli.write_text(
+                    "#!/usr/bin/env python3\nimport sys\n"
+                    "if '--version' in sys.argv: print('opencode v2.0.31', file=sys.stderr); sys.exit(0)\n"
+                    f"if {stdout_line!r}: print({stdout_line!r})\n"
+                    f"if {stderr_line!r}: print({stderr_line!r}, file=sys.stderr)\n"
+                    f"sys.exit({rc})\n", encoding="utf-8")
+                cli.chmod(0o755)
+                child = {**self.box.env, "PATH": f"{wd}{os.pathsep}{self.box.env['PATH']}", "HOME": str(wd)}
+                w = worker.Worker()
+                manual = {"deadline": time.monotonic() + 30, "cancelled": lambda: False, "return_raw": True}
+                with patch.dict(os.environ, child, clear=True), patch.object(worker, "HOME", self.box.root), \
+                        patch.object(worker, "AGENT_USER", ""), patch.object(worker, "quota_child_env", return_value=child), \
+                        patch.object(w, "_native_usage", return_value={"provider": "opencode-go", "status": "unsupported", "windows": []}):
+                    shot = w.run_interpretation_preflight(wd, binding, manual=manual)
+                detail = shot["parsed"]["details"]["OpenCode"]
+                joined = "\n".join(detail["lines"])
+                self.assertNotIn("SECRET_SENTINEL", joined)
+                self.assertEqual(detail["level"], exp_level, detail)
+                self.assertEqual(detail.get("_category"), exp_cat, detail)
+                self.assertIn(exp_substr, joined)
+                if expect_1308:
+                    self.assertIn("[1308]", joined)
+                else:
+                    self.assertNotIn("[1308]", joined)
 
     def test_manual_discussion_separates_opencode_seats_from_the_compat_route_balance(self):
         # 锁定脚本在 Claude 兼容路由和原生 OpenCode 席位共用余额入口：带上兼容路由的余额时，
@@ -897,7 +990,7 @@ class LiveDiscussionGroup(unittest.TestCase):
             probed = ["本轮 OpenCode 席位机型：zhipuai-coding-plan/glm-5.4",
                       "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]
 
-            def main_pass(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None):
+            def main_pass(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None, deadline=None):
                 target = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE=")))
                 target.write_text(json.dumps({"quota_level": 0, "config_level": 0, "seat_level": 0, "overall": 0,
                                               "providers": ["claude"], "details": {

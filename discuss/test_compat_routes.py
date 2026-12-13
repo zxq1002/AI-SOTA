@@ -1552,7 +1552,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
                         ("primary-chair", "chair"), ("skeptic", "skeptic"), ("verifier", "verifier"), ("secondary-chair", "chair"))
                         ] + [{"id": "advisor", "role": "advisor", "bindingRef": "seat"}]}}
 
-                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None):
+                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None, deadline=None):
                     main_calls.append(cmd)
                     # 主脚本按实际 --providers 请求范围写判定；scoped 原生补测时主检查只请求 Claude，
                     # 不能沿用测试声明的完整 providers 列表，否则会被范围校验判为未完成。
@@ -1566,10 +1566,11 @@ class DeepSeekBalanceTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, main_code, f"结论：{conclusion}\n", "")
 
                 def snooze(until):
-                    # 主预检结构性失败时可能尚未生成 OpenCode 项，等待原因只来自主检查。
-                    seen.update(w.preflight.get("providers", {}).get("OpenCode") or {})
-                    seen["code"] = w.preflight.get("code")
-                    seen["conclusion"] = w.preflight.get("conclusion")
+                    # 主预检结构性失败或末席未完成时可能尚未更新 OpenCode 项，保留旧快照语义。
+                    if w.preflight:
+                        seen.update(w.preflight.get("providers", {}).get("OpenCode") or {})
+                        seen["code"] = w.preflight.get("code")
+                        seen["conclusion"] = w.preflight.get("conclusion")
                     if stop_on_wait:
                         raise worker.Cancelled()
 
@@ -1602,17 +1603,21 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertEqual((r.w.preflight["code"], r.w.preflight["stage"], entry["level"]), (0, "r1", 0))
         self.assertEqual(entry["lines"], [passed_line], "兼容路由的余额明细不得混入原生账户摘要")
 
-        # 2. 额度不足与预检未完成等待复查，等待原因只含探测明细
-        for name, first, expected, reason_hint in (("quota", quota, "使用上限", "额度不可用"),
-                                                   ("timeout", {"code": 5, "incomplete": True, "parsed": None}, "未完成", "未完成")):
-            with self.subTest(name=name):
-                r = run(glm, [route], compat, [first, passed])
-                self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
-                self.assertEqual(r.seen["level"], 2)
-                self.assertTrue(any(expected in line for line in r.seen["lines"]))
-                self.assertFalse(any("官方 API" in line for line in r.seen["lines"]), "不把兼容路由账户的余额混进等待原因")
-                reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
-                self.assertIn(reason_hint, reason)
+        # 2. 额度不足等待复查，等待原因只含探测明细
+        r = run(glm, [route], compat, [quota, passed])
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+        self.assertEqual(r.seen["level"], 2)
+        self.assertTrue(any("使用上限" in line for line in r.seen["lines"]))
+        self.assertFalse(any("官方 API" in line for line in r.seen["lines"]), "不把兼容路由账户的余额混进等待原因")
+        reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
+        self.assertIn("额度不可用", reason)
+
+        # 2a. 预检未完成（code 5）：等待复查且不覆盖上次有效快照
+        r = run(glm, [route], compat, [{"code": 5, "incomplete": True, "parsed": None}, passed])
+        self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
+        self.assertEqual(r.seen, {})
+        reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
+        self.assertIn("未完成", reason)
 
         # 2b. 认证失效、套餐到期、1311 套餐不含该模型与结构性错误属于环境维护，不能伪装成额度等待
         for name, first, expected in (("auth", RuntimeError("OpenCode 定向预检失败：上游认证失败或未登录：invalid api key"), "上游认证失败"),
@@ -1801,7 +1806,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
                     "council": {"seats": [{"id": role, "role": kind, "bindingRef": refs.get(role, "host")}
                                           for role, kind in roles.items()]}}
 
-                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None):
+                def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None, cleanup_timeout=None, deadline=None):
                     requested = cmd[cmd.index("--providers") + 1].split(",") if "--providers" in cmd else []
                     if main_code != 5:
                         target = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE=")))
