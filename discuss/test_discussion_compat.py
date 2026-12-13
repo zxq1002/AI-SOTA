@@ -869,7 +869,7 @@ class LiveDiscussionGroup(unittest.TestCase):
         balance = {"currency": "USD", "total_balance": "20.00"}
         exhausted = "[1308][已达到5小时的使用上限。]"
         # 智谱用量接口本期未适配：短请求通过时仍按“余量未知”记风险，耗尽时按额度不可用。
-        for reply, level in (("OK", 1), (exhausted, 2)):
+        for reply, level, risk_only in (("OK", 1, True), (exhausted, 2, False)):
             with self.subTest(reply=reply), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
                 wd = Path(tmp)
                 cli = wd / "opencode"
@@ -905,7 +905,10 @@ class LiveDiscussionGroup(unittest.TestCase):
                 self.assertEqual(result["parsed"]["providers"]["Claude"]["level"], 0, "兼容路由按自己的余额判定")
                 entry = result["parsed"]["providers"]["OpenCode"]
                 self.assertEqual(entry["level"], level, entry["lines"])
-                if level:
+                if risk_only:
+                    self.assertTrue(any("余量未知" in line for line in entry["lines"]), entry["lines"])
+                    self.assertFalse(any(exhausted in line for line in entry["lines"]), entry["lines"])
+                else:
                     self.assertTrue(any(exhausted in line for line in entry["lines"]), entry["lines"])
                 argv = json.loads((wd / "probe.json").read_text(encoding="utf-8"))
                 self.assertEqual(argv[argv.index("--model") + 1], "zhipuai-coding-plan/glm-5.4")

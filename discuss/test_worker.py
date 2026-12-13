@@ -142,7 +142,7 @@ class NativeProviderUsage(unittest.TestCase):
         good = {"provider": "opencode-go", "status": "ok", "reason": "",
                 "windows": [{"id": "rolling", "usedPercent": 12.5, "resetsAt": 1765000000, "limited": False}]}
         self.assertEqual(worker.sanitize_native_usage(good, "opencode-go")["windows"][0]["usedPercent"], 12.5)
-        for bad in ({"provider": "zhipuai-coding-plan", **good}, {"provider": "opencode-go", "status": "weird"},
+        for bad in ({**good, "provider": "zhipuai-coding-plan"}, {"provider": "opencode-go", "status": "weird"},
                     {"provider": "opencode-go", "status": "ok", "windows": [{"id": "rolling", "usedPercent": True}]},
                     {"provider": "opencode-go", "status": "ok", "windows": [{"id": "monthly", "usedPercent": -1}]}):
             with self.subTest(bad=bad):
