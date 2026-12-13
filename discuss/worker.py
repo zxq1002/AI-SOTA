@@ -2854,6 +2854,10 @@ def opencode_seat_result(model, provider, usage, script_level, script_lines, now
     if not deduped:
         deduped = [f"机型 {model}：检查未完成"]
     primary = failure_lines[0] if failure_lines else (view["block"] if not short_env else "")
+    if not primary and risk_lines:
+        # 短请求未确认（等级 1 但无成功证据）时，暂态诊断本身就是失败原因，
+        # 不能被 Provider 摘要挤到 merge_preflight_snapshot() 的行数预算之外。
+        primary = risk_lines[0]
     result = {"model": model, "level": level, "label": LABEL[level], "lines": deduped,
               "_provider": provider, "_summary": view["summary"], "_block": "" if short_env else view["block"],
               "_failure_line": primary, "_short_passed": short_passed,
@@ -2884,7 +2888,7 @@ def opencode_blocked_reset(results):
             known.append(int(fallback))
     if unknown:
         return None, True
-    return (max(known) if known else None), bool(known)
+    return (max(known) if known else None), False
 
 
 def opencode_probe_lines(results, base_lines=()):
@@ -3754,9 +3758,14 @@ def build_interpretation_seats_config(runner, defaults, registered_route=None):
         "upstreamProviderId": binding.get("upstreamProviderId"),
         "routeId": binding.get("routeId") or "native", "routeRevision": str(binding.get("routeRevision") or "1"),
         "originVendor": origin_vendor, "modelFamily": model_family,
-        "canonicalOriginKey": binding.get("canonicalOriginKey") or f"{origin_vendor or 'unknown'}:{model_family}",
         "originAssurance": binding.get("originAssurance") or "approved-route",
     }
+    # canonicalOriginKey 必须在补齐 originVendor 后计算：旧分栏绑定可能只有
+    # upstreamProviderId，若在此处先写成 unknown:<family>，后续 configured_seats()
+    # 不会再覆盖，锁定脚本的席位计划校验会拒绝放行。
+    if binding.get("canonicalOriginKey") or origin_vendor:
+        seat_binding["canonicalOriginKey"] = (binding.get("canonicalOriginKey")
+                                               or f"{origin_vendor}:{model_family}")
     cfg = {
         "protocol": 2, "id": "interp-preflight", "configId": "interp-preflight",
         "bindings": {ref: seat_binding},

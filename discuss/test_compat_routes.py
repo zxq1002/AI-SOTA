@@ -1554,12 +1554,20 @@ class DeepSeekBalanceTests(unittest.TestCase):
 
                 def run_agent(cmd, timeout, cwd=None, cancelled=None, env=None):
                     main_calls.append(cmd)
+                    # 主脚本按实际 --providers 请求范围写判定；scoped 原生补测时主检查只请求 Claude，
+                    # 不能沿用测试声明的完整 providers 列表，否则会被范围校验判为未完成。
+                    requested = ([item.strip() for item in cmd[cmd.index("--providers") + 1].split(",")
+                                  if item.strip()] if "--providers" in cmd else list(providers))
+                    selected = {worker.PREFLIGHT_PROVIDERS[name]: details[worker.PREFLIGHT_PROVIDERS[name]]
+                                for name in requested
+                                if worker.PREFLIGHT_PROVIDERS.get(name) in details}
                     (wd / "sota" / "preflight.json").write_text(json.dumps(
-                        {**verdict_levels, "providers": list(providers), "details": details}))
+                        {**verdict_levels, "providers": requested, "details": selected or details}))
                     return subprocess.CompletedProcess(cmd, main_code, f"结论：{conclusion}\n", "")
 
                 def snooze(until):
-                    seen.update(w.preflight["providers"]["OpenCode"])
+                    # 主预检结构性失败时可能尚未生成 OpenCode 项，等待原因只来自主检查。
+                    seen.update(w.preflight.get("providers", {}).get("OpenCode") or {})
                     seen["code"] = w.preflight.get("code")
                     seen["conclusion"] = w.preflight.get("conclusion")
                     if stop_on_wait:
@@ -1656,7 +1664,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
         other_blocked = {"level": 2, "lines": ["⛔ 5 小时窗口已用 100%，12-13 18:00 重置"]}
         r = run(glm, [route], compat, [passed], main_code=2, main_levels={
             "quota_level": 2, "config_level": 0, "seat_level": 0, "overall": 2},
-            main_details={"Claude": other_blocked, "OpenCode": go_balance})
+            main_details={"Claude": other_blocked, "OpenCode": go_balance}, stop_on_wait=True)
         self.assertEqual(r.probe.call_count, 1)
         self.assertEqual(r.w.preflight["providers"]["OpenCode"]["level"], 0)
         self.assertEqual(r.seen.get("code"), 2)

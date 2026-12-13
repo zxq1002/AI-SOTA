@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
-import { bindingKeyFor, resolveInterpretationRunners, defaultsV1, KEY_V1 } from '../src/services/discussion-models.js';
+import { bindingKeyFor, createDiscussionModels, resolveInterpretationRunners, defaultsV1, defaultsV2, KEY_V1, KEY_V2 } from '../src/services/discussion-models.js';
 import { createWorkerPreflight, compactWorkerPreflight, mergeWorkerPreflight } from '../src/services/worker-preflight.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'worker-preflight-'));
@@ -248,6 +248,35 @@ function expectedRunnerOptions(worker) {
   });
 }
 
+// 让 v2 执行图真实包含一个原生 OpenCode 顾问席，供手工刷新端点生成可认领任务。
+function installOpencodeRunner(db) {
+  const cfg = defaultsV2();
+  cfg.id = 'worker-preflight-opencode';
+  cfg.configId = cfg.id;
+  cfg.createdAt = new Date().toISOString();
+  cfg.bindings['binding-advisor'] = {
+    ...cfg.bindings['binding-advisor'],
+    runnerType: 'opencode',
+    connectionId: 'conn-opencode',
+    connectionRevision: '1',
+    credentialRef: 'cred-opencode',
+    modelId: 'opencode-go/glm-5.3',
+    effort: 'high',
+    upstreamProviderId: 'opencode-go',
+    originVendor: 'zhipu',
+    modelFamily: 'glm',
+    originAssurance: 'approved-route',
+    capabilityProfile: 'v2',
+    safetyProfile: 'v2',
+    quotaScopeId: 'quota-opencode',
+    routeId: 'native',
+    routeRevision: '1',
+    canonicalOriginKey: 'zhipu:glm',
+    votingPolicy: 'ordinary_optional',
+  };
+  db.setMeta(KEY_V2, JSON.stringify({ changeId: cfg.id, active: cfg, pending: null, inventory: null, refresh: null }));
+}
+
 async function queueAndClaim(app, db, body = { mode: 'discussion', stage: 'council' }, claimOver = {}) {
   const { cookie, csrf } = await adminCookie(app);
   const queued = await postJson(app, '/admin/worker/preflight/refresh', body, cookie, csrf);
@@ -312,11 +341,14 @@ test('单 Runner 刷新闭环使用真实绑定标识，换绑提交返回 409',
 
 test('OpenCode 混合失败回执在 4 行预算内保留失败原因与两条 Provider 摘要', async () => {
   const { app, db } = await makeApp();
+  installOpencodeRunner(db);
   const agents = { claude: '2.1', codex: '0.99', agy: '1.2', opencode: '2.5' };
   const worker = onlineWorker(db, { agents });
   const { cookie, csrf } = await adminCookie(app);
-  const opencode = expectedRunnerOptions(worker).find((option) => option.runnerType === 'opencode');
-  assert.ok(opencode, 'OpenCode Runner 必须可选');
+  const models = createDiscussionModels(db, { audit: () => {} });
+  const opencode = resolveInterpretationRunners({ discussionModels: models, worker })
+    .find((option) => option.runnerType === 'opencode');
+  assert.equal(opencode?.enabled, true, opencode?.reason);
   const queued = await postJson(app, '/admin/worker/preflight/refresh', {
     mode: 'runner', runner: 'opencode', bindingKey: opencode.bindingKey,
   }, cookie, csrf);
