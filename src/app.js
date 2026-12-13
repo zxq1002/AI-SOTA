@@ -754,6 +754,11 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   app.get('/robots.txt', async (req, reply) => reply.type('text/plain; charset=utf-8').header('Cache-Control', 'public, max-age=600')
     .send(robotsTxt({ origin: trustedSiteOrigin(config.publicUrl) })));
 
+  // 微信域名校验文件：平台要求必须位于站点根路径，内容精确比对；禁止缓存，避免代理保留旧值
+  app.get('/57b81101cfaf6b39824afbd257ca6711.txt', async (req, reply) =>
+    reply.type('text/plain; charset=utf-8').header('Cache-Control', 'no-store')
+      .send(readFileSync(join(PUBLIC_DIR, '57b81101cfaf6b39824afbd257ca6711.txt'), 'utf8')));
+
   // 健康检查不暴露版本信息
   app.get('/healthz', async () => {
     db.get('SELECT 1 AS ok');
