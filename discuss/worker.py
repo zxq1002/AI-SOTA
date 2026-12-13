@@ -8736,7 +8736,7 @@ class Worker:
         if manual and manual.get("deadline"):
             remaining = self._manual_remaining(manual.get("deadline"))
             if remaining <= 0.5:
-                if report_incomplete and not cancel_check():
+                if (auto_budget or (report_incomplete and remaining > 0)) and not cancel_check():
                     return {"code": 5, "target": target_detail,
                             "incomplete": True, "parsed": None}
                 raise Cancelled()
@@ -8888,7 +8888,7 @@ class Worker:
                     if manual:
                         remaining = self._manual_remaining(manual.get("deadline"))
                         if remaining <= 0.5:
-                            if report_incomplete and not cancel_check():
+                            if (auto_budget or (report_incomplete and remaining > 0)) and not cancel_check():
                                 return {"code": 5, "target": target_detail,
                                         "incomplete": True, "parsed": None}
                             raise Cancelled()
