@@ -138,6 +138,102 @@ class NativeProviderUsage(unittest.TestCase):
         self.assertEqual([b["modelId"] for b in w.get_opencode_seats_outside_route("final")],
                          ["opencode-go/glm-5.3", "zhipuai-coding-plan/glm-5.4"])
 
+    def test_sanitize_native_usage_keeps_limited_window_reset_without_percent(self):
+        usage = {"provider": "opencode-go", "status": "rate_limited", "reason": "limit", "windows": [
+            {"id": "rolling", "usedPercent": None, "resetsAt": 1765000000, "limited": True},
+            {"id": "monthly", "usedPercent": 100, "resetsAt": 1767225600, "limited": False}]}
+        clean = worker.sanitize_native_usage(usage, "opencode-go")
+        self.assertEqual(clean["windows"][0], {"id": "rolling", "usedPercent": None,
+                                               "resetsAt": 1765000000, "limited": True})
+        self.assertFalse(clean["windows"][1]["limited"])
+
+    def test_provider_usage_missing_windows_stays_risk_and_only_limited_windows_block(self):
+        partial = {"provider": "opencode-go", "status": "ok", "windows": [
+            {"id": "rolling", "usedPercent": 20, "resetsAt": 1765000000, "limited": False}]}
+        view = worker.provider_usage_view("opencode-go", partial, True)
+        self.assertEqual(view["level"], 1, "窗口不完整时不得显示可用")
+        self.assertIn("余量未知", view["summary"])
+        limited = {"provider": "opencode-go", "status": "rate_limited", "windows": [
+            {"id": "rolling", "usedPercent": None, "resetsAt": 1765000000, "limited": True},
+            {"id": "monthly", "usedPercent": 100, "resetsAt": 1767225600, "limited": False}]}
+        view = worker.provider_usage_view("opencode-go", limited, True)
+        self.assertEqual(view["level"], 2)
+        self.assertEqual(view["reset"], 1765000000, "非阻塞窗口的重置时间不得作为恢复时间")
+        no_reset = {"provider": "opencode-go", "status": "rate_limited", "windows": [
+            {"id": "rolling", "usedPercent": None, "resetsAt": None, "limited": True},
+            {"id": "monthly", "usedPercent": 100, "resetsAt": 1767225600, "limited": False}]}
+        view = worker.provider_usage_view("opencode-go", no_reset, True)
+        self.assertIsNone(view["reset"], "阻塞窗口没有重置时间时必须走周期复查")
+
+    def test_unverified_short_request_is_transient_not_available(self):
+        usage = {"provider": "opencode-go", "status": "ok", "windows": [
+            {"id": "rolling", "usedPercent": 10, "resetsAt": None, "limited": False},
+            {"id": "weekly", "usedPercent": 20, "resetsAt": None, "limited": False},
+            {"id": "monthly", "usedPercent": 100, "resetsAt": 1767225600, "limited": False}]}
+        result = worker.opencode_seat_result(
+            "opencode-go/glm-5.3", "opencode-go", usage, 1,
+            ["机型 opencode-go/glm-5.3：探测执行失败：超时"])
+        self.assertEqual(result["level"], 2)
+        self.assertEqual(result["_category"], "transient")
+        self.assertFalse(result["_short_passed"])
+        self.assertNotIn("Extra Usage", result["_summary"])
+        lines = worker.opencode_probe_lines([result])
+        self.assertFalse(any(line.startswith("短请求可用：") for line in lines))
+        self.assertTrue(any("超时" in line for line in lines))
+
+    def test_short_request_env_failure_keeps_env_priority_over_usage_quota(self):
+        usage = {"provider": "opencode-go", "status": "rate_limited", "windows": [
+            {"id": "rolling", "usedPercent": 100, "resetsAt": 1765000000, "limited": True}]}
+        result = worker.opencode_seat_result(
+            "opencode-go/glm-5.3", "opencode-go", usage, 2,
+            ["机型 opencode-go/glm-5.3：探测执行失败：上游认证失败或未登录：401"])
+        self.assertEqual(result["level"], 2)
+        self.assertEqual(result["_category"], "env")
+        self.assertNotIn("_blocking_reset", result)
+        self.assertEqual(result["_block"], "")
+        self.assertIn("上游认证失败", result["lines"][0])
+        self.assertEqual(worker.preflight_resume_at({"providers": {"OpenCode": result}}), None)
+
+    def test_risk_lines_are_not_duplicated_in_probe_lines(self):
+        usage = {"provider": "opencode-go", "status": "ok", "windows": [
+            {"id": "rolling", "usedPercent": 10, "resetsAt": None, "limited": False},
+            {"id": "weekly", "usedPercent": 10, "resetsAt": None, "limited": False},
+            {"id": "monthly", "usedPercent": 10, "resetsAt": None, "limited": False}]}
+        result = worker.opencode_seat_result(
+            "opencode-go/glm-5.3", "opencode-go", usage, 1,
+            ["机型 opencode-go/glm-5.3：短请求探测成功"])
+        lines = worker.opencode_probe_lines([result])
+        self.assertEqual(sum(line.startswith("机型 ") and "短请求探测成功" in line for line in lines), 0,
+                         "成功明细只能出现在合并的可用席位行")
+        self.assertEqual(sum(line.startswith("短请求可用：") for line in lines), 1)
+
+    def test_probe_lines_merge_extra_failures_without_dropping_compat_reason(self):
+        usage = {"provider": "opencode-go", "status": "ok", "windows": [
+            {"id": "rolling", "usedPercent": 10, "resetsAt": None, "limited": False},
+            {"id": "weekly", "usedPercent": 10, "resetsAt": None, "limited": False},
+            {"id": "monthly", "usedPercent": 10, "resetsAt": None, "limited": False}]}
+        go = worker.opencode_seat_result("opencode-go/glm-5.3", "opencode-go", usage, 2,
+                                         ["机型 opencode-go/glm-5.3：探测执行失败：[1308] 已达到使用上限"])
+        zhipu = worker.opencode_seat_result(
+            "zhipuai-coding-plan/glm-5.4", "zhipuai-coding-plan",
+            {"provider": "zhipuai-coding-plan", "status": "unsupported", "windows": []}, 2,
+            ["机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1309] 套餐已到期"])
+        lines = worker.opencode_probe_lines([go, zhipu], base_lines=["兼容路由（OpenCode）：⛔ 额度耗尽"])
+        text = "\n".join(lines)
+        self.assertIn("兼容路由（OpenCode）", text, "兼容账户的失败原因不能被静默裁掉")
+        self.assertIn("[1308]", text)
+        self.assertIn("[1309]", text)
+        self.assertLessEqual(len(lines), 8)
+        self.assertEqual(sum(line.startswith("OpenCode Go｜") for line in lines), 1)
+        self.assertEqual(sum(line.startswith("智谱 GLM Coding Plan｜") for line in lines), 1)
+
+    def test_old_text_fallback_ignores_non_blocking_provider_summary(self):
+        lines = ["OpenCode Go｜用量接口认证失败，余量未知",
+                 "⛔ 智谱 GLM Coding Plan 额度耗尽，12-13 20:00 重置"]
+        self.assertEqual(worker.preflight_failure_category("OpenCode", lines), "quota")
+        self.assertEqual(worker.preflight_failure_category(
+            "OpenCode", ["OpenCode Go｜用量接口认证失败，余量未知"]), "transient")
+
     def test_sanitize_native_usage_rejects_unbounded_or_wrong_provider(self):
         good = {"provider": "opencode-go", "status": "ok", "reason": "",
                 "windows": [{"id": "rolling", "usedPercent": 12.5, "resetsAt": 1765000000, "limited": False}]}
@@ -149,6 +245,27 @@ class NativeProviderUsage(unittest.TestCase):
                 sanitized = worker.sanitize_native_usage(bad, "opencode-go")
                 if sanitized is not None:
                     self.assertEqual(sanitized["status"], "unknown")
+
+    def test_opencode_blocked_reset_uses_short_request_reset_only_when_present(self):
+        fell_back = {"kind": "quota", "level": 2, "lines": [
+            "⛔ 机型 opencode-go/glm-5.3：探测执行失败：[1308] 已达到使用上限，12-13 18:00 重置"]}
+        reset, unknown = worker.opencode_blocked_reset([fell_back])
+        self.assertFalse(unknown)
+        self.assertIsNotNone(reset)
+        no_time = {"kind": "quota", "level": 2, "lines": ["机型 opencode-go/glm-5.3：探测执行失败：[1308] 额度耗尽"]}
+        self.assertEqual(worker.opencode_blocked_reset([no_time]), (None, True))
+
+    def test_probe_opencode_seat_does_not_invent_missing_blocking_reset(self):
+        w = worker.Worker()
+        shot = {"code": 2, "parsed": {"details": {"OpenCode": {
+            "level": 2, "lines": ["机型 opencode-go/glm-5.3：探测执行失败：[1308] 已达到使用上限"],
+            "_category": "quota", "_short_passed": False}}}}
+        with patch.object(w, "run_interpretation_preflight", return_value=shot):
+            result = w.probe_opencode_seat(Path("/tmp"), {"modelId": "opencode-go/glm-5.3"}, {})
+        self.assertNotIn("_blocking_reset", result, "缺失的用量重置时间不得写成 None 冒充结构化记录")
+        reset, unknown = worker.opencode_blocked_reset([result])
+        self.assertTrue(unknown)
+        self.assertIsNone(reset)
 
     def test_query_native_usage_sends_only_provider_and_sanitizes_reply(self):
         proc = subprocess.CompletedProcess([], 0, json.dumps({"usage": {
@@ -163,6 +280,30 @@ class NativeProviderUsage(unittest.TestCase):
         with patch.object(worker, "run_agent") as run:
             self.assertEqual(worker.query_native_usage("zhipuai-coding-plan")["status"], "unsupported")
             run.assert_not_called()
+
+    def test_query_native_usage_cancel_deadline_and_timeout(self):
+        sentinel = "QUERY-LEAK-SENTINEL-0123456789"
+        with patch.object(worker, "run_agent", side_effect=subprocess.TimeoutExpired(["python3"], 9)):
+            self.assertEqual(worker.query_native_usage("opencode-go")["reason"], "timeout")
+        with patch.object(worker, "run_agent") as run:
+            with self.assertRaises(worker.Cancelled):
+                worker.query_native_usage("opencode-go", cancelled=lambda: True)
+            run.assert_not_called()
+            with self.assertRaises(worker.Cancelled):
+                worker.query_native_usage("opencode-go", deadline=lambda: 0)
+            run.assert_not_called()
+        # 临近总截止时子进程超时必须留下回收余量。
+        clock = [100.0]
+        with patch.object(worker.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(worker, "run_agent", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            worker.query_native_usage("opencode-go", deadline=lambda: 105.0)
+        self.assertLessEqual(run.call_args.kwargs["timeout"], 4.0)
+        # 上游回显哨兵或格式异常时只返回固定原因。
+        with patch.object(worker.time, "monotonic", return_value=clock[0]), \
+             patch.object(worker, "run_agent", return_value=subprocess.CompletedProcess([], 0, sentinel, "")):
+            result = worker.query_native_usage("opencode-go")
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotIn(sentinel, json.dumps(result, ensure_ascii=False))
 
     def test_seat_result_thresholds_blocking_and_structured_fatal(self):
         usage = {"provider": "opencode-go", "status": "ok", "reason": "", "windows": [

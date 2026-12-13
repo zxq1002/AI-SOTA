@@ -1158,8 +1158,10 @@ class InterpretationPreflightTest(unittest.TestCase):
         return {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
                 "upstreamProviderId": "opencode-go", "routeId": "native"}
 
-    def run_native_usage_case(self, usage, wait=False):
+    def run_native_usage_case(self, usage, wait=False, runner=None, snapshot_code=0):
         calls = []
+        runner = runner or self.native_runner()
+        normalized = worker.opencode_model_provider(runner)[1] or runner.get("modelId")
 
         def fake_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, cancelled=None):
             if cmd and cmd[-1].startswith("command -v "):
@@ -1168,32 +1170,32 @@ class InterpretationPreflightTest(unittest.TestCase):
             target = next(a.split("=", 1)[1] for a in cmd if a.startswith("QUOTA_RESULT_FILE="))
             Path(target).write_text(json.dumps({
                 "providers": ["opencode"], "seat_level": 0, "quota_level": 0, "config_level": 0, "overall": 0,
-                "opencode_specs": ["opencode-go/glm-5.3"],
+                "opencode_specs": [normalized],
                 "details": {"OpenCode": {"level": 0, "lines": [
-                    "本轮 OpenCode 席位机型：opencode-go/glm-5.3",
-                    "机型 opencode-go/glm-5.3：短请求探测成功（仅验证可用性，无法得知剩余量）"]}},
+                    f"本轮 OpenCode 席位机型：{normalized}",
+                    f"机型 {normalized}：短请求探测成功（仅验证可用性，无法得知剩余量）"]}},
             }), encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, snapshot_code, "", "")
 
         w = worker.Worker()
         w.proxy = mock.MagicMock()
         with mock.patch.object(worker, "HOME", self.home), \
              mock.patch.object(worker, "query_native_usage", return_value=usage) as query, \
-             mock.patch.object(worker, "build_interpretation_seats_config", return_value=({"version": 1, "seats": []}, [])), \
+             mock.patch.object(worker, "build_interpretation_seats_config", return_value=({"version": 1, "seats": []}, [])) as seats_builder, \
              mock.patch.object(worker, "run_agent", side_effect=fake_agent), \
              mock.patch.object(w, "sleep_until", side_effect=worker.Cancelled) as sleep, \
              mock.patch.object(w, "report"):
             if wait:
                 with self.assertRaises(worker.Cancelled):
-                    w.run_interpretation_preflight(self.wd, self.native_runner())
+                    w.run_interpretation_preflight(self.wd, runner)
             else:
-                w.run_interpretation_preflight(self.wd, self.native_runner())
-        return w, calls, sleep, query
+                w.run_interpretation_preflight(self.wd, runner)
+        return w, calls, sleep, query, seats_builder
 
     def test_native_usage_high_percent_still_runs_short_request_and_stays_risk(self):
         usage = {"provider": "opencode-go", "status": "ok", "windows": [
             {"id": "monthly", "usedPercent": 100, "resetsAt": 1767225600, "limited": False}]}
-        w, calls, sleep, query = self.run_native_usage_case(usage)
+        w, calls, sleep, query, _ = self.run_native_usage_case(usage)
         self.assertEqual(len(calls), 1, "纯高百分比不得跳过短请求")
         sleep.assert_not_called()
         query.assert_called_once()
@@ -1206,7 +1208,7 @@ class InterpretationPreflightTest(unittest.TestCase):
     def test_native_usage_explicit_limit_blocks_and_keeps_reset(self):
         usage = {"provider": "opencode-go", "status": "rate_limited", "reason": "http_429", "windows": [
             {"id": "weekly", "usedPercent": 100, "resetsAt": 1767225600, "limited": True}]}
-        w, calls, sleep, _ = self.run_native_usage_case(usage, wait=True)
+        w, calls, sleep, _, _ = self.run_native_usage_case(usage, wait=True)
         self.assertEqual(len(calls), 1)
         self.assertEqual(w.preflight["providers"]["OpenCode"]["level"], 2)
         lines = w.preflight["providers"]["OpenCode"]["lines"]
@@ -1217,13 +1219,28 @@ class InterpretationPreflightTest(unittest.TestCase):
 
     def test_native_usage_auth_failure_does_not_skip_short_request(self):
         usage = {"provider": "opencode-go", "status": "auth", "reason": "http_403", "windows": []}
-        w, calls, sleep, _ = self.run_native_usage_case(usage)
+        w, calls, sleep, _, _ = self.run_native_usage_case(usage)
         self.assertEqual(len(calls), 1)
         sleep.assert_not_called()
         entry = w.preflight["providers"]["OpenCode"]
         self.assertEqual(entry["level"], 1)
         self.assertIn("认证失败", "\n".join(entry["lines"]))
         self.assertIn("短请求探测成功", "\n".join(entry["lines"]))
+
+    def test_native_usage_normalizes_legacy_split_binding_and_syncs_conclusion(self):
+        legacy = {"runnerType": "opencode", "modelId": "glm-5.3", "effort": "high",
+                  "upstreamProviderId": "opencode-go", "routeId": "native"}
+        usage = {"provider": "opencode-go", "status": "rate_limited", "windows": [
+            {"id": "weekly", "usedPercent": 100, "resetsAt": 1767225600, "limited": True}]}
+        w, calls, sleep, _, seats_builder = self.run_native_usage_case(usage, wait=True, runner=legacy)
+        self.assertIn("opencode-go/glm-5.3", " ".join(calls[0]))
+        self.assertIn("opencode-go/glm-5.3#high", " ".join(calls[0]),
+                      "规范化模型与冻结档位必须进入锁定脚本的实际短请求")
+        self.assertEqual(seats_builder.call_args.args[0]["modelId"], "opencode-go/glm-5.3")
+        entry = w.preflight["providers"]["OpenCode"]
+        self.assertEqual(entry["level"], 2)
+        self.assertEqual(w.preflight["conclusion"], "不建议开始")
+        self.assertEqual(w.preflight["code"], 2)
 
     def test_exhausted_balance_merges_snapshot_before_waiting(self):
         route = CompatRouteGuardTest().route()

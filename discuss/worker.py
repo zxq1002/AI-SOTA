@@ -1101,6 +1101,191 @@ with tempfile.TemporaryDirectory(prefix="opencode-preflight-", dir=env.get("TMPD
 """
 
 
+_PREFLIGHT_SANITIZE_EXEC = r"""
+import json, os, re, shutil, subprocess, sys, tempfile
+
+safe_path, command = sys.argv[1], sys.argv[2:]
+work = tempfile.mkdtemp(prefix="sota-preflight-")
+raw_path = os.path.join(work, "result.json")
+env = dict(os.environ)
+env["QUOTA_RESULT_FILE"] = raw_path
+code = 3
+try:
+    proc = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    code = proc.returncode
+except Exception:
+    code = 3
+
+
+def spec(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/#-]{0,79}", value) else ""
+
+
+def reset_text(text):
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})", text)
+    if m:
+        return f"{m.group(2)}-{m.group(3)} {m.group(4)}:{m.group(5)} 重置"
+    m = re.search(r"\d{2}-\d{2} \d{2}:\d{2} 重置", text)
+    if m:
+        return m.group(0)
+    m = re.search(r"Resets in\s*(?:\d+h)?\s*(?:\d+m)?", text, re.I)
+    if m and re.search(r"\d", m.group(0)):
+        return m.group(0)
+    return ""
+
+
+CODE_TEXT = {
+    1113: ("探测执行失败：", "[1113][额度不足]"), 1302: ("探测执行失败：", "[1302][额度不足]"),
+    1305: ("探测执行失败：", "[1305][该模型当前访问量过大，请您稍后再试]"),
+    1308: ("探测执行失败：", "[1308][已达到5小时的使用上限。]"),
+    1309: ("探测返回错误：", "[1309][套餐已到期。]"),
+    1310: ("探测执行失败：", "[1310][额度不足]"),
+    1311: ("探测返回错误：", "[1311][当前套餐不支持该模型]"),
+    1313: ("探测执行失败：", "[1313][额度不足]"), 1316: ("探测执行失败：", "[1316][额度不足]"),
+    1317: ("探测执行失败：", "[1317][额度不足]"), 1318: ("探测执行失败：", "[1318][额度不足]"),
+    1319: ("探测执行失败：", "[1319][额度不足]"), 1320: ("探测执行失败：", "[1320][额度不足]"),
+    1321: ("探测执行失败：", "[1321][额度不足]"),
+}
+
+
+def detail_text(rest):
+    reset = reset_text(rest)
+    suffix = f" {reset}" if reset else ""
+    if "短请求探测成功" in rest:
+        return "短请求探测成功（仅验证可用性，无法得知剩余量）"
+    if "未检查" in rest or "跳过检查" in rest:
+        return "未检查"
+    for raw_code in re.findall(r"\[(\d{4})\]", rest):
+        found = CODE_TEXT.get(int(raw_code))
+        if found:
+            return found[0] + found[1] + suffix
+    low = rest.lower()
+    if "上游认证失败" in rest or "未登录" in rest or "api key" in low or "unauthorized" in low or "not logged" in low:
+        return "探测执行失败：上游认证失败或未登录" + suffix
+    if "套餐已到期" in rest or "套餐到期" in rest or "plan expired" in low or "subscription expired" in low:
+        return "探测返回错误：[1309][套餐已到期。]" + suffix
+    if "不支持该模型" in rest or "不包含该模型" in rest or "未包含该模型" in rest:
+        return "探测返回错误：[1311][当前套餐不支持该模型]" + suffix
+    if any(token in rest for token in ("访问量过大", "稍后再试", "过载", "繁忙")) or "overloaded" in low:
+        return "探测执行失败：[1305][该模型当前访问量过大，请您稍后再试]" + suffix
+    if any(token in rest for token in ("使用上限", "额度", "限流", "耗尽", "余额不足")) or \
+            any(token in low for token in ("usage limit", "rate limit", "quota", "exhaust")):
+        return "探测执行失败：[1308][已达到5小时的使用上限。]" + suffix
+    if "未找到 opencode" in rest or "缺少命令" in rest:
+        return "未找到 opencode"
+    return "探测执行失败（未匹配业务分类）" + suffix
+
+
+def balance_text(text):
+    if text.startswith("数据来源："):
+        if "OpenCode" in text:
+            return "数据来源：OpenCode 官方 API（实时，不消耗额度）"
+        if "DeepSeek" in text:
+            return "数据来源：DeepSeek 官方余额 API（实时，不消耗额度）"
+        return ""
+    m = re.match(r"^(5 小时滚动用量|每周用量|每月用量)：已用 (\d+(?:\.\d+)?)%", text)
+    if m:
+        return f"{m.group(1)}：已用 {m.group(2)}%"
+    m = re.match(r"^账户余额（([A-Z¥$€]{1,4})(\d+(?:\.\d+)?)）", text)
+    if m:
+        return f"账户余额（{m.group(1)}{m.group(2)}）"
+    if text.startswith("可用状态："):
+        return "可用状态：✅ 可用" if "可用" in text else ""
+    if text.startswith("兼容路由（"):
+        return text[:80]
+    return ""
+
+
+def line_text(line):
+    text = str(line).strip()
+    text = re.sub(r"^[-*]\s+", "", text)
+    if not text:
+        return ""
+    m = re.match(r"^(本轮 OpenCode 席位机型：)([A-Za-z0-9][A-Za-z0-9._/#-]{0,79})$", text)
+    if m:
+        return m.group(1) + m.group(2)
+    m = re.match(r"^机型 ([A-Za-z0-9][A-Za-z0-9._/#-]{0,79})：(.*)$", text)
+    if m:
+        return f"机型 {m.group(1)}：{detail_text(m.group(2))}"
+    found = balance_text(text)
+    if found:
+        return found
+    if text[:1] in ("✅", "⚠️", "⛔") and len(text) <= 40:
+        return text
+    return ""
+
+
+def clean_verdict(value):
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    for key in ("quota_level", "config_level", "seat_level", "overall", "exit_code"):
+        item = value.get(key)
+        if type(item) is int and 0 <= item <= 2:
+            out[key] = item
+    for key in ("status", "stage"):
+        item = value.get(key)
+        if isinstance(item, str) and len(item) <= 40:
+            out[key] = item
+    if value.get("incomplete") is True:
+        out["incomplete"] = True
+    if isinstance(value.get("providers"), list):
+        out["providers"] = [x for x in value["providers"][:8] if isinstance(x, str) and x in
+                            ("claude", "codex", "agy", "opencode")]
+    for key in ("opencode_specs", "claude_models", "agy_models"):
+        if isinstance(value.get(key), list):
+            out[key] = [spec(x) for x in value[key][:40] if spec(x)]
+    details = {}
+    raw_details = value.get("details") if isinstance(value.get("details"), dict) else {}
+    for name, item in list(raw_details.items())[:12]:
+        if not isinstance(item, dict) or type(item.get("level")) is not int or not 0 <= item["level"] <= 2:
+            continue
+        raw_lines = item.get("lines") if isinstance(item.get("lines"), list) else []
+        if str(name) == "OpenCode":
+            lines = [line_text(x) for x in raw_lines[:20]]
+            lines = [x for x in lines if x][:8]
+        else:
+            lines = [str(x)[:300] for x in raw_lines[:20]]
+        details[str(name)[:40]] = {"level": item["level"], "lines": lines}
+    out["details"] = details
+    return out
+
+
+def render(value, exit_code):
+    if not isinstance(value, dict) or not isinstance(value.get("details"), dict):
+        return "额度检查脚本未返回有效判定\n"
+    lines = []
+    labels = {0: "✅ 可用", 1: "⚠️ 有风险", 2: "⛔ 不可用"}
+    for name, item in value["details"].items():
+        lines.append(f"{name}：{labels[item['level']]}")
+        for detail in item.get("lines") or []:
+            lines.append(f"  - {detail}")
+    overall = value.get("overall")
+    if type(overall) is int and overall in labels:
+        lines.append("结论：" + {0: "可以开始", 1: "有风险，建议确认后再开始", 2: "不建议开始"}[overall])
+    return "\n".join(lines) + "\n" if lines else "额度检查脚本未返回有效判定\n"
+
+
+try:
+    raw = b""
+    if os.path.getsize(raw_path) <= 2 * 1024 * 1024:
+        with open(raw_path, "rb") as handle:
+            raw = handle.read(2 * 1024 * 1024)
+    value = clean_verdict(json.loads(raw.decode("utf-8"))) if raw else None
+    if value is None and code == 0:
+        code = 3
+    with open(safe_path, "w", encoding="utf-8") as handle:
+        json.dump(value or {"incomplete": True, "status": "invalid", "details": {}}, handle, ensure_ascii=False)
+    sys.stdout.write(render(value, code))
+except Exception:
+    code = 3
+    sys.stdout.write("额度检查脚本结果无法安全投影\n")
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+sys.exit(code)
+"""
+
+
 def interpretation_agent_command(cmd, assignments=(), *, standalone_opencode=False):
     # -I 在读取 agent.env 的启动器之后生效，防止 Python 启动配置改变白名单过滤过程。
     return [sys.executable, "-I", "-c", _INTERPRETATION_EXEC, ",".join(_INTERPRETATION_ENV_KEYS),
@@ -2369,6 +2554,11 @@ def preflight_line_category(line, allow_codes=True):
     """单条明细内先看明确业务码，再按 env > quota > transient 文案；信息行返回 None。"""
     text = str(line)
     lowered = text.lower()
+    # Provider 摘要行只是辅助展示（例如“用量接口认证失败，余量未知”）：不能把风险提示
+    # 当成实际阻塞原因，否则另一个 Provider 的 quota 等待会被误判成 env 暂停。
+    if "｜" in text and not BLOCK_LINE_RE.search(text) and not any(
+            hint in text for hint in ("探测执行失败", "探测返回错误")):
+        return None
     codes = preflight_line_codes(text) if allow_codes else set()
     if codes & PREFLIGHT_ENV_CODES:
         return "env"
@@ -2462,20 +2652,27 @@ def sanitize_native_usage(value, provider):
         for item in raw_windows[:6]:
             if not isinstance(item, dict) or item.get("id") not in PROVIDER_USAGE_WINDOWS:
                 continue
+            limited = item.get("limited") is True
             used = item.get("usedPercent")
-            if isinstance(used, bool) or not isinstance(used, (int, float)):
-                continue
-            used = float(used)
-            if not math.isfinite(used) or used < 0:
-                continue
             reset = item.get("resetsAt")
             if isinstance(reset, bool) or not isinstance(reset, (int, float)) or not math.isfinite(float(reset)):
                 reset = None
             elif reset <= 0:
                 reset = None
+            if used is None and limited:
+                # 明确限流但缺百分比的窗口仍需保留重置时间，供阻塞恢复时间使用。
+                windows.append({"id": item["id"], "usedPercent": None,
+                                "resetsAt": int(reset) if reset is not None else None,
+                                "limited": True})
+                continue
+            if isinstance(used, bool) or not isinstance(used, (int, float)):
+                continue
+            used = float(used)
+            if not math.isfinite(used) or used < 0:
+                continue
             windows.append({"id": item["id"], "usedPercent": used,
                             "resetsAt": int(reset) if reset is not None else None,
-                            "limited": item.get("limited") is True})
+                            "limited": limited})
     if status == "ok" and not windows:
         status = "unknown"
     return _native_usage_result(provider, status, value.get("reason"), windows)
@@ -2492,7 +2689,10 @@ def query_native_usage(provider, deadline=None, cancelled=None):
     if remaining is not None:
         if remaining <= 0:
             raise Cancelled()
-        timeout = min(timeout, remaining)
+        # 子进程收到 SIGTERM 后仍需时间回收；不要把总预算的最后一段全部交给它。
+        timeout = min(timeout, max(0.1, remaining - 1.0))
+    if cancelled is not None and cancelled():
+        raise Cancelled()
     try:
         proc = run_agent(
             interpretation_agent_command(["python3", str(MODEL_QUERY)]),
@@ -2564,9 +2764,8 @@ def provider_usage_view(provider, usage, short_passed, now=None):
                         and not isinstance(w.get("usedPercent"), bool) and w["usedPercent"] >= 100 for w in windows)
         reason = "额度耗尽" if exhausted else "额度限流"
         block = f"⛔ {label} {reason}"
-        blocking = [w for w in windows if w.get("limited") or
-                    (isinstance(w.get("usedPercent"), (int, float))
-                     and not isinstance(w.get("usedPercent"), bool) and w["usedPercent"] >= 100)]
+        # 只有明确限流的窗口才是阻塞记录；普通高百分比窗口重置时间不得用于恢复。
+        blocking = [w for w in windows if w.get("limited") is True]
         resets = [int(w["resetsAt"]) for w in blocking
                   if isinstance(w.get("resetsAt"), (int, float)) and not isinstance(w.get("resetsAt"), bool)]
         if blocking and len(resets) == len(blocking):
@@ -2585,11 +2784,13 @@ def provider_usage_view(provider, usage, short_passed, now=None):
         used_values = [float(w["usedPercent"]) for w in windows
                        if isinstance(w.get("usedPercent"), (int, float)) and not isinstance(w.get("usedPercent"), bool)]
         highest = max(used_values) if used_values else 0.0
-        level = 1 if highest >= 80 else 0
+        level = 1 if highest >= 80 or len(windows) < len(PROVIDER_USAGE_WINDOWS) else 0
         if highest >= 95 and short_passed:
             summary += "；额度接近/已达上限，短请求可用（可能走 Extra Usage）"
         elif highest >= 80:
             summary += "；订阅余量偏低"
+        elif len(windows) < len(PROVIDER_USAGE_WINDOWS):
+            summary += "；窗口不完整，余量未知"
     return {"level": level, "summary": summary, "block": block, "reset": reset,
             "category": category, "status": status}
 
@@ -2598,40 +2799,60 @@ def opencode_seat_result(model, provider, usage, script_level, script_lines, now
     """合并短请求明细与 Provider 余量；失败原因优先，摘要其次，可用席位最后。"""
     details = [str(line) for line in (script_lines or [])
                if not str(line).startswith(OPENCODE_SEAT_HEADER)]
+    effective_level = script_level if isinstance(script_level, int) else 2
     if not usage:
-        return {"model": model, "level": script_level if isinstance(script_level, int) else 2,
-                "label": LABEL[script_level if isinstance(script_level, int) else 2],
+        return {"model": model, "level": effective_level,
+                "label": LABEL[effective_level],
                 "lines": details or [f"机型 {model}：检查未完成"], "provider": provider}
-    short_passed = (script_level if isinstance(script_level, int) else 2) < 2
+    # 只有脚本明确成功的短请求才可作为“可用”依据；等级 1 也可能是探测无响应。
+    short_passed = effective_level == 0 or (
+        effective_level == 1 and any("短请求探测成功" in line for line in details))
     view = provider_usage_view(provider, usage, short_passed, now=now)
-    level = 2 if view["level"] == 2 else max(script_level if isinstance(script_level, int) else 2, view["level"])
-    script_category = preflight_failure_category("OpenCode", details) if script_level == 2 else ""
+    script_category = preflight_failure_category("OpenCode", details) if effective_level == 2 else ""
+    short_env = script_category == "env"
+    level = 2 if view["level"] == 2 else max(effective_level, view["level"])
+    if effective_level == 1 and not short_passed:
+        # 用量只是风险、短请求尚未确认可用：保留暂态复查，不能当成可用席位。
+        level = 2
     category = ""
     if level == 2:
-        category = "quota" if view["level"] == 2 else (script_category or view.get("category") or "transient")
+        if short_env:
+            category = "env"
+        elif view["level"] == 2:
+            category = "quota"
+        elif effective_level == 2:
+            category = script_category or "transient"
+        else:
+            category = "transient"
+    failure_lines = details if effective_level == 2 else []
+    if level == 2 and category == "quota" and failure_lines and "⛔" not in failure_lines[0]:
+        failure_lines = ["⛔ " + failure_lines[0], *failure_lines[1:]]
+    # 等级 1 只保留真正的风险/未确认诊断；短请求成功信息统一由可用席位合并行展示，避免重复。
+    risk_lines = [line for line in details
+                  if effective_level == 1 and "短请求探测成功" not in line]
     lines = []
-    failure_lines = details if script_level == 2 else []
-    risk_lines = details if script_level == 1 else []
     if failure_lines:
         lines.extend(failure_lines)
-    if view["block"]:
+    if view["block"] and not short_env:
         lines.append(view["block"])
     lines.append(view["summary"])
     lines.extend(risk_lines)
-    if script_level == 0:
-        lines.extend(details)
+    if short_passed and level < 2:
+        success = next((line for line in details if "短请求探测成功" in line),
+                       f"机型 {model}：短请求探测成功")
+        lines.append(success)
     deduped = []
     for line in lines:
         if line not in deduped:
             deduped.append(line)
     if not deduped:
         deduped = [f"机型 {model}：检查未完成"]
-    primary = view["block"] or (failure_lines[0] if failure_lines else "")
+    primary = failure_lines[0] if failure_lines else (view["block"] if not short_env else "")
     result = {"model": model, "level": level, "label": LABEL[level], "lines": deduped,
-              "_provider": provider, "_summary": view["summary"], "_block": view["block"],
+              "_provider": provider, "_summary": view["summary"], "_block": "" if short_env else view["block"],
               "_failure_line": primary, "_short_passed": short_passed,
-              "_category": category, "_usage": usage}
-    if view["level"] == 2:
+              "_risk_lines": risk_lines, "_category": category, "_usage": usage}
+    if level == 2 and category == "quota" and view["level"] == 2:
         result["_blocking_reset"] = view["reset"]
     return result
 
@@ -2720,22 +2941,25 @@ def opencode_probe_lines(results, base_lines=()):
             PREFLIGHT_KIND_ORDER.get(item[1].get("kind"), 3),
             item[0]))
     failures, summaries, extra, available, seen_models = [], [], [], [], []
-    seen_failure, seen_extra, failure_providers = set(), set(), set()
+    seen_failure, seen_extra = set(), set()
+
+    def base_failure(line):
+        text = str(line)
+        return bool(BLOCK_LINE_RE.search(text)) or preflight_line_category(
+            text, allow_codes=True) in ("env", "quota", "transient")
+
+    base_fail = [line for line in base if base_failure(line)]
+    base_rest = [line for line in base if line not in base_fail]
     summary_slots = {}
-    base_fail = [line for line in base if BLOCK_LINE_RE.search(line)]
-    base_rest = [line for line in base if not BLOCK_LINE_RE.search(line)]
     for _, result in ordered:
         level = result.get("level") if isinstance(result.get("level"), int) else 2
         provider = str(result.get("_provider") or result.get("model") or "")
         summary = result.get("_summary") if isinstance(result.get("_summary"), str) else ""
         if level == 2:
-            primary = result.get("_block") or result.get("_failure_line")
-            if not primary:
-                primary = next((str(line) for line in (result.get("lines") or []) if str(line).strip()), "")
-            if primary and provider not in failure_providers and primary not in seen_failure:
-                failure_providers.add(provider)
-                seen_failure.add(primary)
-                failures.append(primary)
+            for primary in (result.get("_failure_line"), result.get("_block")):
+                if primary and primary not in seen_failure:
+                    seen_failure.add(primary)
+                    failures.append(primary)
         if summary:
             slot = summary_slots.get(provider)
             if slot is None:
@@ -2744,7 +2968,7 @@ def opencode_probe_lines(results, base_lines=()):
             elif "Extra Usage" in summary and "Extra Usage" not in summaries[slot]:
                 summaries[slot] = summary
         if level == 1:
-            for line in result.get("lines") or []:
+            for line in result.get("_risk_lines") or []:
                 if str(line) == summary or str(line) in seen_extra:
                     continue
                 seen_extra.add(str(line))
@@ -2763,8 +2987,13 @@ def opencode_probe_lines(results, base_lines=()):
         if line not in seen_failure:
             seen_failure.add(line)
             failures.append(line)
+    # 失败原因优先保留；超过两条时把其余账户/类别合并成一条，避免兼容账户原因被静默裁掉。
+    compact_failures = list(failures[:2])
+    if len(failures) > 2:
+        rest = "；".join(failures[1:])
+        compact_failures = [failures[0], ("其他失败：" + rest)[:300]]
     lines = []
-    for line in failures[:2] + summaries[:2] + extra[:2] + base_rest:
+    for line in compact_failures + summaries[:2] + extra[:2] + base_rest:
         if line not in lines:
             lines.append(line)
     if available:
@@ -7997,7 +8226,7 @@ class Worker:
             timeout = 30.0
             cancelled = None
             if deadline is not None:
-                timeout = min(30.0, self._manual_remaining(deadline))
+                timeout = min(30.0, max(0.1, self._manual_remaining(deadline) - 1.0))
                 if timeout <= 0.5:
                     return "手工额度检查剩余时间不足"
                 cancelled = lambda: self._manual_cancelled(deadline)
@@ -8214,6 +8443,14 @@ class Worker:
         runner_type = runner.get("runnerType")
         if runner_type not in ("claude", "codex", "agy", "opencode"):
             raise RuntimeError("翻译解读执行器无效")
+        # 旧分栏快照可能只有短模型 ID + upstreamProviderId：在席位计划、用量路由、
+        # OPENCODE_SPECS 与实际短请求中统一使用同一份规范化完整派发 ID。
+        if runner_type == "opencode":
+            provider, normalized_model = opencode_model_provider(runner)
+            if normalized_model and normalized_model != runner.get("modelId"):
+                runner = {**runner, "modelId": normalized_model}
+        else:
+            provider = ""
         # 手工任务只观察本轮关联的议题取消信号（由调用方打包进 cancelled），不得沿用上一议题残留的 self.cancel。
         cancel_check = (manual.get("cancelled") or (lambda: False)) if manual else self.cancel.is_set
         script = HOME / "scripts" / "quota-preflight.sh"
@@ -8229,9 +8466,13 @@ class Worker:
             remaining = self._manual_remaining(manual.get("deadline"))
             if remaining <= 0.5:
                 raise Cancelled()
-            probe_timeout = min(30.0, remaining)
+            probe_timeout = min(30.0, max(0.1, remaining - 1.0))
+        probe_cmd = f"command -v {shlex.quote(binary)} >/dev/null"
+        if runner_type == "opencode":
+            # 同时探测版本：v2 的模型档位随 #effort 进入短请求，v1 保持模型 ID。
+            probe_cmd += " && opencode --version"
         try:
-            probe = run_agent(interpretation_agent_command(["sh", "-c", f"command -v {shlex.quote(binary)} >/dev/null"]),
+            probe = run_agent(interpretation_agent_command(["sh", "-c", probe_cmd]),
                               timeout=probe_timeout, env=child, cancelled=cancel_check)
         except (OSError, subprocess.SubprocessError) as exc:
             if cancel_check():
@@ -8239,6 +8480,11 @@ class Worker:
             raise RuntimeError(f"无法在模型用户环境检查 {binary}：{exc}") from None
         if probe.returncode:
             raise RuntimeError(f"缺少命令：{binary}（模型用户环境未找到），请重新部署以安装")
+        opencode_major = 2
+        if runner_type == "opencode":
+            match = re.search(_OPENCODE_VERSION_PATTERN, (probe.stdout or "") + "\n" + (probe.stderr or ""), re.I)
+            if match:
+                opencode_major = int(match.group(1))
         compat = runner_type == "claude" and runner.get("routeId") not in (None, "native", "route-anthropic-native")
         route = self._interpretation_compat_route(runner) if compat else None
         defaults = json.loads(MODEL_DEFAULTS.read_text())
@@ -8249,6 +8495,8 @@ class Worker:
         result_file = wd / "sota" / "interp-preflight.json"
         target_detail = PREFLIGHT_PROVIDERS[runner_type]
         while True:
+            # 每次自动尝试共享一个绝对截止：用量查询与随后的短请求都受同一预算约束。
+            round_deadline = manual.get("deadline") if manual else time.monotonic() + PREFLIGHT_TIMEOUT_SEC
             # 手工多席位共享调用方缓存；自动等待醒来后重新导出凭据重查。
             round_cache = usage_cache if usage_cache is not None else {}
             balance_args = []
@@ -8256,14 +8504,13 @@ class Worker:
             balance_kind = None
             balance_payload = None
             balance_exhausted, balance_reason = False, ""
-            provider = ""
             usage = None
             try:
                 if cancel_check():
                     raise Cancelled()
                 if runner_type == "opencode":
-                    provider, _ = opencode_model_provider(runner)
-                    usage = self._native_usage(provider, manual, round_cache)
+                    usage_context = manual or {"deadline": round_deadline, "cancelled": self.cancel.is_set}
+                    usage = self._native_usage(provider, usage_context, round_cache)
                 if compat:
                     balance_kind, balance_payload = self._interpretation_balance_payload(
                         route, deadline=(manual or {}).get("deadline"), cancelled=cancel_check)
@@ -8314,7 +8561,12 @@ class Worker:
                         extra_env += ["QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1", f"QUOTA_EXTRA_CLAUDE_MODELS={model}"]
                         extra_args += ["--extra-claude-models", model]
                 if runner_type == "opencode":
-                    extra_env.append(f"OPENCODE_SPECS={runner.get('modelId') or ''}")
+                    spec = runner.get("modelId") or ""
+                    effort = runner.get("effort")
+                    if effort and opencode_major >= 2:
+                        # v2 短请求用 model#effort 固化冻结档位；v1 由锁定脚本按其契约处理。
+                        spec = f"{spec}#{effort}"
+                    extra_env.append(f"OPENCODE_SPECS={spec}")
                 assignments = [f"QUOTA_RESULT_FILE={result_file}", f"QUOTA_SEATS_FILE={wd / 'sota' / 'interp-plan.json'}",
                                *balance_args, *extra_env]
                 if manual and manual.get("tmpdir"):
@@ -8324,9 +8576,14 @@ class Worker:
                 if manual and manual.get("opencode_wrapper"):
                     # 调度器持有的包装器：经启动器重设 PATH 后，在模型侧把任务 bin 前置。
                     assignments.append(f"SOTA_OPENCODE_WRAPPER={manual['opencode_wrapper']}")
+                script_cmd = ["bash", str(script), "--seats-config", str(wd / "sota" / "interp-seats.json"),
+                              "--providers", runner_type, *extra_args]
+                if runner_type == "opencode":
+                    # 锁定脚本的原始诊断只在模型 UID 私有临时目录生成，同一 UID 内清洗后才写共享判定。
+                    script_cmd = [sys.executable, "-I", "-c", _PREFLIGHT_SANITIZE_EXEC,
+                                  str(result_file), *script_cmd]
                 args = interpretation_agent_command(
-                    ["bash", str(script), "--seats-config", str(wd / "sota" / "interp-seats.json"),
-                     "--providers", runner_type, *extra_args], assignments, standalone_opencode=runner_type == "opencode")
+                    script_cmd, assignments, standalone_opencode=runner_type == "opencode")
                 if cancel_check():
                     raise Cancelled()
                 try:
@@ -8335,7 +8592,11 @@ class Worker:
                         remaining = self._manual_remaining(manual.get("deadline"))
                         if remaining <= 0.5:
                             raise Cancelled()
-                        run_timeout = min(PREFLIGHT_TIMEOUT_SEC, remaining)
+                        # 为终止和回收子进程留出余量，慢响应不得吃掉总截止的最后一段。
+                        run_timeout = min(PREFLIGHT_TIMEOUT_SEC, max(0.1, remaining - 1.0))
+                    else:
+                        run_timeout = min(PREFLIGHT_TIMEOUT_SEC,
+                                          max(0.1, round_deadline - time.monotonic()))
                     proc = run_agent(args, timeout=run_timeout, cwd=str(HOME), env=child, cancelled=cancel_check)
                     if cancel_check():
                         raise Cancelled()
@@ -8366,6 +8627,15 @@ class Worker:
                             runner.get("modelId") or "OpenCode 席位", provider, usage,
                             probe_detail["level"], probe_detail.get("lines") or [])
                         attrs["details"][target_detail] = merged_detail
+                        # 合并后的额度项可能高于脚本原始等级：同步机器等级与结论，避免快照仍显示“可以开始”。
+                        levels = attrs.get("levels") if isinstance(attrs.get("levels"), dict) else {}
+                        for key in ("quota_level", "config_level", "seat_level", "overall"):
+                            if type(levels.get(key)) is not int or not 0 <= levels[key] <= 2:
+                                levels[key] = 0
+                        levels["quota_level"] = max(levels["quota_level"], merged_detail["level"])
+                        levels["overall"] = max(levels["overall"], levels["quota_level"],
+                                                levels["config_level"], levels["seat_level"])
+                        attrs["levels"] = levels
                         snapshot_code = max(code, merged_detail["level"])
                 snapshot_parsed = parse_preflight(out, attrs if isinstance(attrs, dict) and not attrs.get("scope_error") else None)
                 round_snapshot = merge_preflight_snapshot(None, snapshot_parsed,
@@ -8404,7 +8674,8 @@ class Worker:
                     if runner.get("modelId") and runner.get("modelId") not in models:
                         raise RuntimeError("定向额度预检未覆盖冻结的 Antigravity 模型，拒绝放行")
                 elif runner_type == "opencode":
-                    specs = raw_obj.get("opencode_specs") or []
+                    # v2 短请求把冻结档位编码为 model#effort；结构校验仍按模型 ID 核对。
+                    specs = [str(item).split("#", 1)[0] for item in (raw_obj.get("opencode_specs") or [])]
                     if specs != [runner["modelId"]]:
                         raise RuntimeError("定向额度预检未覆盖冻结的 OpenCode 模型，拒绝放行")
                 if parsed is None or parsed.get("scope_error"):
@@ -8433,7 +8704,7 @@ class Worker:
                             raise RuntimeError("兼容 Claude 定向预检的周期用量或钱包余额与冻结账户不一致，拒绝放行")
                 if manual:
                     # 手工检查只回报本轮结果：认证/套餐失败也作为不可用明细提交，不丢弃整次手工刷新。
-                    return {"code": code, "snapshot": round_snapshot, "target": target_detail,
+                    return {"code": snapshot_code, "snapshot": round_snapshot, "target": target_detail,
                             "parsed": parsed, "usage": usage}
                 effective_level = max(level, parsed["levels"]["quota_level"])
                 if effective_level >= 2:
@@ -8547,6 +8818,10 @@ class Worker:
                 raise_runner_failure("Antigravity", proc)
             return parse_agy_output(proc.stdout)
         if runner_type == "opencode":
+            # 与预检共用同一份规范化完整派发 ID（旧分栏快照可能只有短 ID + upstreamProviderId）。
+            _, normalized = opencode_model_provider(runner)
+            if normalized:
+                model = normalized
             try:
                 ver = run_agent(interpretation_agent_command(["opencode", "--version"]),
                                 timeout=30, env=quota_child_env(), cancelled=self.cancel.is_set)
@@ -8844,7 +9119,7 @@ class Worker:
         timeout = self._manual_remaining(deadline)
         if self._manual_cancelled(deadline):
             raise Cancelled()
-        return run_agent(interpretation_agent_command(args), timeout=min(30.0, timeout),
+        return run_agent(interpretation_agent_command(args), timeout=min(30.0, max(0.1, timeout - 1.0)),
                          env=quota_child_env(), cancelled=lambda: self._manual_cancelled(deadline))
 
     def _manual_prepare_root(self, run_id):
@@ -9296,8 +9571,9 @@ class Worker:
                       "_provider": detail.get("_provider"), "_summary": detail.get("_summary"),
                       "_block": detail.get("_block"), "_failure_line": detail.get("_failure_line"),
                       "_short_passed": detail.get("_short_passed") is True,
-                      "_blocking_reset": detail.get("_blocking_reset"),
                       "_category": detail.get("_category"), "_usage": detail.get("_usage")}
+            if "_blocking_reset" in detail:
+                result["_blocking_reset"] = detail.get("_blocking_reset")
             if level < 2:
                 return {**result, "kind": "ok"}
             return {**result, "kind": detail.get("_category")
@@ -9311,24 +9587,34 @@ class Worker:
             for name in ("interp-seats.json", "interp-plan.json", "interp-preflight.json"):
                 safe_unlink(wd, "sota", name)
 
-    def check_opencode_seats_outside_route(self, wd, stage, parsed, code):
+    def _native_preflight_launch(self, args, result_file):
+        """把锁定脚本包进模型侧清洗器：原始判定留在模型 UID 私有临时目录。"""
+        launch = list(args)
+        try:
+            index = launch.index("bash")
+        except ValueError:
+            return launch
+        return launch[:index] + [sys.executable, "-I", "-c", _PREFLIGHT_SANITIZE_EXEC,
+                                 str(result_file)] + launch[index:]
+
+    def check_opencode_seats_outside_route(self, wd, stage, parsed, code, deadline=None):
         """对每个原生 OpenCode 席位查询一次 Provider 余量并做定向短请求。
-        每个 Provider 每轮最多查询一次；某一 Provider 失败只影响自己的席位。"""
+        每个 Provider 每轮最多查询一次；某一 Provider 失败只影响自己的席位。
+        主预检的 OpenCode 占位或兼容路由余额不参与原生账户判定。"""
         seats = self.get_opencode_seats_outside_route(stage)
         if not seats:
             return {"status": "ok", "code": code}
-        base = dict((parsed.get("providers") or {}).get("OpenCode") or {})
-        base_lines = [str(x) for x in base.get("lines") or [] if not str(x).startswith(OPENCODE_SEAT_HEADER)]
         usage_cache = {}
         results = [self.probe_opencode_seat(wd, binding, {
-            "cancelled": self.cancel.is_set, "deadline": time.monotonic() + PREFLIGHT_TIMEOUT_SEC},
+            "cancelled": self.cancel.is_set,
+            "deadline": deadline or (time.monotonic() + PREFLIGHT_TIMEOUT_SEC)},
             usage_cache=usage_cache) for binding in seats]
 
         failed = [r for r in results if r["kind"] != "ok"]
         env_failed = [r for r in failed if r["kind"] == "env"]
         quota_failed = [r for r in failed if r["kind"] == "quota"]
-        level = max([base.get("level") if isinstance(base.get("level"), int) else 0]
-                    + [r["level"] for r in results])
+        # 原生账户只取定向结果；主脚本的兼容账户/占位额度不得混入本条目等级。
+        level = max([r["level"] for r in results] or [0])
         category = ""
         blocking_reset = None
         reset_unknown = False
@@ -9341,7 +9627,7 @@ class Worker:
         elif failed:
             level, category = 2, "transient"
         entry = {"level": level, "label": LABEL[level],
-                 "lines": opencode_probe_lines(results, () if failed else base_lines)}
+                 "lines": opencode_probe_lines(results)}
         if category:
             entry["_category"] = category
         if category == "quota" and (reset_unknown or blocking_reset is not None):
@@ -9360,7 +9646,7 @@ class Worker:
             self._record_preflight_supplement(wd, stage, code, parsed, results, snapshot_code)
             return {"status": "env", "code": 2}
         risk = level >= 1 or code >= 1
-        snapshot_code = 2 if failed else (1 if risk else 0)
+        snapshot_code = 2 if failed else max(1 if risk else 0, min(2, code if isinstance(code, int) else 0))
         self.preflight = merge_preflight_snapshot(
             self.preflight, {"providers": {"OpenCode": entry}, "conclusion": parsed.get("conclusion", "")},
             checked_providers=["OpenCode"], at=now_iso(), stage=stage, code=snapshot_code)
@@ -9430,8 +9716,17 @@ class Worker:
         result_file = wd / "sota" / "preflight.json"
         # 手工刷新按站点冻结的目标范围执行，不依赖 PREFLIGHT_SCOPED 的自动阶段语义。
         scope = tuple(manual.get("providers") or []) if manual else preflight_scope(stage, self.model_config)
-        # 按范围检查时 OpenCode 席位逐个查询 Provider 余量并短请求；未指定范围时不改原状。
-        native_opencode = not manual and "opencode" in (scope or ())
+        opencode_seats = self.get_opencode_seats_outside_route(stage) if scope and "opencode" in scope else []
+        # 自动路径把原生 OpenCode 与主脚本范围分开：主脚本只做真实配置/席位门槛，
+        # 原生账户由定向查询与短请求负责，避免兼容余额被显示成原生结果。
+        native_opencode = not manual and "opencode" in (scope or ()) and bool(opencode_seats)
+        script_scope = scope
+        native_only_opencode = False
+        if native_opencode:
+            if len(scope) > 1:
+                script_scope = tuple(p for p in scope if p != "opencode")
+            else:
+                native_only_opencode = True
         extra_claude_models = set()
         if self.model_config:
             proto = self.model_config.get("protocol")
@@ -9469,7 +9764,6 @@ class Worker:
                 args.append("QUOTA_STAGE_ONLY_NATIVE_CLAUDE=1")
         ds_route = self.get_active_deepseek_route(stage=stage)
         oc_route = self.get_active_opencode_route(stage=stage)
-        opencode_seats = self.get_opencode_seats_outside_route(stage) if scope and "opencode" in scope else []
         if manual and opencode_seats:
             # 锁定脚本在 Claude 兼容路由和原生 OpenCode 席位共用余额入口，无法证明账户归属：
             # 本阶段有 OpenCode 席位时拆成两段，兼容路由与原生席位各按自己的账户检查。
@@ -9481,10 +9775,16 @@ class Worker:
             args += ["--seats-config", str(self.seats_file)]
         if extra_claude_models:
             args += ["--extra-claude-models", ",".join(sorted(extra_claude_models))]
-        if scope:
-            args += ["--providers", ",".join(scope)]
+        if script_scope:
+            args += ["--providers", ",".join(script_scope)]
+        if native_only_opencode:
+            # 仅 OpenCode 阶段：锁定脚本只核验配置、席位与范围，不消耗短请求；
+            # 其占位额度在原生定向结果中显式排除。
+            args.append("--no-probe")
         env_reported = None  # 同一环境问题只在后台动态记录一次，复查时不重复刷屏
         while True:
+            # 每次自动尝试共享一个绝对截止：主脚本、用量查询与所有逐席短请求都受同一预算约束。
+            attempt_deadline = time.monotonic() + PREFLIGHT_TIMEOUT_SEC
             # 每次预检与等待后复查前，先使旧余额文件失效，避免沿用历史快照
             try:
                 safe_unlink(wd, "sota", "deepseek-balance.json")
@@ -9519,13 +9819,15 @@ class Worker:
             if ds_route:
                 secret = load_route_secret(ds_route.get("credentialRef", ""), ds_route.get("id", ""))
                 if secret:
-                    remaining = self._manual_remaining(manual.get("deadline")) if manual and manual.get("deadline") else None
+                    deadline = (manual or {}).get("deadline") if manual else attempt_deadline
+                    remaining = (_deadline_remaining(deadline) if manual
+                                 else max(0.0, attempt_deadline - time.monotonic()))
                     if remaining is not None and remaining <= 0.5:
                         raise Cancelled()
                     bal_timeout = min(10.0, remaining) if remaining is not None else 10.0
                     bal_data, bal_err = fetch_deepseek_balance(secret, endpoint=ds_route.get("endpoint", "https://api.deepseek.com"),
                                                                timeout=bal_timeout,
-                                                               deadline=(manual or {}).get("deadline"),
+                                                               deadline=deadline,
                                                                cancelled=(manual or {}).get("cancelled"))
                     if bal_data:
                         payload = {"status": "ok", "balance": sanitize_balance_snapshot(bal_data) if manual else bal_data}
@@ -9556,13 +9858,15 @@ class Worker:
             if oc_route:
                 secret = load_route_secret(oc_route.get("credentialRef", ""), oc_route.get("id", ""))
                 if secret:
-                    remaining = self._manual_remaining(manual.get("deadline")) if manual and manual.get("deadline") else None
+                    deadline = (manual or {}).get("deadline") if manual else attempt_deadline
+                    remaining = (_deadline_remaining(deadline) if manual
+                                 else max(0.0, attempt_deadline - time.monotonic()))
                     if remaining is not None and remaining <= 0.5:
                         raise Cancelled()
                     bal_timeout = min(10.0, remaining) if remaining is not None else 10.0
                     bal_data, bal_err = fetch_opencode_balance(secret, endpoint=oc_route.get("endpoint", "https://opencode.ai"),
                                                                timeout=bal_timeout,
-                                                               deadline=(manual or {}).get("deadline"),
+                                                               deadline=deadline,
                                                                cancelled=(manual or {}).get("cancelled"))
                     if bal_data:
                         payload = {"status": "ok", "balance": sanitize_balance_snapshot(bal_data) if manual else bal_data}
@@ -9603,17 +9907,37 @@ class Worker:
                 round_args.insert(1, f"OPENCODE_BALANCE_FILE={round_oc_file}")
 
             round_passed = False
+
+            def commit_round():
+                """只有最终放行/有风险继续时才保留本轮临时余额文件与快照。"""
+                nonlocal round_passed
+                round_passed = True
+                if not manual:
+                    self.active_balance_file = round_ds_file if round_ds_written else None
+                    self.active_opencode_balance_file = round_oc_file if round_oc_written else None
+                if verified_payload:
+                    try:
+                        safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
+                    except OSError:
+                        pass
+                if verified_oc_payload:
+                    try:
+                        safe_write(wd, "sota", "opencode-balance.json", data=verified_oc_payload)
+                    except OSError:
+                        pass
+
             try:
                 failure = ""
                 try:
                     if manual and manual.get("cancelled") and manual["cancelled"]():
                         raise Cancelled()
-                    timeout_sec = PREFLIGHT_TIMEOUT_SEC
+                    timeout_sec = min(PREFLIGHT_TIMEOUT_SEC,
+                                      max(0.1, attempt_deadline - time.monotonic()))
                     if manual and manual.get("deadline"):
                         remaining = self._manual_remaining(manual.get("deadline"))
                         if remaining <= 0.5:
                             raise Cancelled()
-                        timeout_sec = min(timeout_sec, remaining)
+                        timeout_sec = min(timeout_sec, max(0.1, remaining - 1.0))
                     child = quota_child_env() if manual else child_env()
                     # 启动器经 sudo/setpriv 重置环境：TMPDIR 必须作为命令参数或解释器白名单赋值穿透 UID 边界，
                     # 让脚本的 mktemp -d 落在本轮任务产物区，强杀后可由调度器定点回收。
@@ -9626,7 +9950,11 @@ class Worker:
                             assignments.append(f"SOTA_OPENCODE_WRAPPER={manual['opencode_wrapper']}")
                         if manual.get("tmpdir"):
                             assignments.append(f"TMPDIR={manual['tmpdir']}")
+                        launch = self._native_preflight_launch(launch, result_file)
                         launch = interpretation_agent_command(launch, assignments, standalone_opencode=True)
+                    elif "opencode" in (script_scope or ()):
+                        # 原生 OpenCode 诊断只在模型 UID 内生成/清洗；共享判定文件只写安全投影。
+                        launch = self._native_preflight_launch(launch, result_file)
                     r = run_agent(launch, timeout=timeout_sec, cwd=str(HOME), env=child,
                                   cancelled=(manual.get("cancelled") if manual else None))
                     if manual and manual.get("cancelled") and manual["cancelled"]():
@@ -9650,47 +9978,59 @@ class Worker:
                     if not manual:
                         self.report("info", f"额度检查结果写入讨论目录失败：{e}", stage=stage, internal=True)
                 try:
-                    verdict = parse_preflight_verdict(safe_read(wd, "sota", "preflight.json"), scope)
+                    verdict = parse_preflight_verdict(safe_read(wd, "sota", "preflight.json"), script_scope)
                 except OSError:
                     verdict = None
-                if scope and code != 5 and (verdict is None or verdict.get("scope_error")):
+                if script_scope and code != 5 and (verdict is None or verdict.get("scope_error")):
                     # 指定了检查范围却拿不到相符的判定：不能按文本或旧格式放行（旧版脚本把未知参数当作退出 2），按环境问题暂停
                     failure = (verdict or {}).get("scope_error") or "按阶段检查额度时没有得到有效的判定文件（讨论组版本可能不支持 --providers）"
                     code, verdict = 3, None
                 parsed = parse_preflight(out, verdict)
                 checked = [PREFLIGHT_PROVIDERS[k] for k in (scope or [])] or list(parsed.get("providers", {}).keys())
+                if native_only_opencode and code in (0, 1, 2):
+                    # --no-probe 的占位额度不进入最终等级；只保留配置/席位结构结论，原生结果稍后合并。
+                    parsed.setdefault("providers", {}).pop("OpenCode", None)
+                    levels = parsed.get("levels") if isinstance(parsed.get("levels"), dict) else {}
+                    for key in ("quota_level", "config_level", "seat_level", "overall"):
+                        if type(levels.get(key)) is not int or not 0 <= levels[key] <= 2:
+                            levels[key] = 0
+                    levels["quota_level"] = 0
+                    levels["overall"] = max(levels["config_level"], levels["seat_level"])
+                    parsed["levels"] = levels
+                    parsed["conclusion"] = PREFLIGHT_CONCLUSION[levels["overall"]]
+                    code = levels["overall"]
                 if not manual:
                     self.preflight = merge_preflight_snapshot(self.preflight, parsed, checked_providers=checked,
                                                              at=now_iso(), stage=stage, code=code)
                     self.preflight_out = out
+                # 主脚本因其他 Provider 阻塞退出 2 时，仍要给原生 OpenCode 一个独立查询机会；
+                # 只有真实的配置/席位结构故障才保持原样阻断。
+                if native_opencode and code == 2 and not (verdict and verdict.get("incomplete")):
+                    levels = parsed.get("levels") or {}
+                    if levels.get("config_level") != 2 and levels.get("seat_level") != 2:
+                        outcome = self.check_opencode_seats_outside_route(
+                            wd, stage, parsed, code, deadline=attempt_deadline)
+                        if outcome["status"] in ("env", "quota", "transient"):
+                            code = 2
                 if code == 0:
-                    round_passed = True
-                    if not manual:
-                        self.active_balance_file = round_ds_file if round_ds_written else None
-                        self.active_opencode_balance_file = round_oc_file if round_oc_written else None
-                    if verified_payload:
-                        try:
-                            safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
-                        except OSError:
-                            pass
-                    if verified_oc_payload:
-                        try:
-                            safe_write(wd, "sota", "opencode-balance.json", data=verified_oc_payload)
-                        except OSError:
-                            pass
                     if manual:
+                        commit_round()
                         return {"code": 0, "parsed": parsed, "checked": checked}
-                    if not native_opencode or not self.get_opencode_seats_outside_route(stage):
+                    if not native_opencode:
+                        commit_round()
                         return
-                    outcome = self.check_opencode_seats_outside_route(wd, stage, parsed, code)
+                    outcome = self.check_opencode_seats_outside_route(
+                        wd, stage, parsed, code, deadline=attempt_deadline)
                     if outcome["status"] == "ok":
+                        commit_round()
                         return
                     if outcome["status"] == "risk":
+                        commit_round()
                         risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
                         self.report("info", f"额度检查结论“{parsed['conclusion'] or '有风险'}”，无人值守模式下继续讨论。{risky}"[:1500],
                                     stage=stage, internal=True)
                         return
-                    # 补测未通过（额度或环境）：进入下方统一等待；环境错误由 config_level=2 走维护暂停
+                    # 补测未通过（额度或环境）：进入下方统一等待；本轮临时余额文件随 finally 清理。
                     code = outcome["code"]
                 if code == 5 or (verdict and verdict.get("incomplete")):
                     if manual:
@@ -9714,27 +10054,18 @@ class Worker:
                     if manual:
                         raise RuntimeError(f"讨论组额度检查异常退出（退出码 {code}）")
                 elif code == 1:
-                    round_passed = True
-                    if not manual:
-                        self.active_balance_file = round_ds_file if round_ds_written else None
-                        self.active_opencode_balance_file = round_oc_file if round_oc_written else None
-                    if verified_payload:
-                        try:
-                            safe_write(wd, "sota", "deepseek-balance.json", data=verified_payload)
-                        except OSError:
-                            pass
-                    if verified_oc_payload:
-                        try:
-                            safe_write(wd, "sota", "opencode-balance.json", data=verified_oc_payload)
-                        except OSError:
-                            pass
                     if manual:
+                        commit_round()
                         return {"code": 1, "parsed": parsed, "checked": checked}
                     if native_opencode:
-                        outcome = self.check_opencode_seats_outside_route(wd, stage, parsed, code)
+                        outcome = self.check_opencode_seats_outside_route(
+                            wd, stage, parsed, code, deadline=attempt_deadline)
                         if outcome["status"] in ("env", "quota", "transient"):
                             code = outcome["code"]
+                        elif outcome["status"] == "risk":
+                            code = 1
                     if code == 1:
+                        commit_round()
                         risky = "；".join(f"{n}：{'；'.join(p['lines'][:2])}" for n, p in parsed["providers"].items() if p["level"] >= 1)
                         self.report("info", f"额度检查结论“{parsed['conclusion'] or '有风险'}”，无人值守模式下继续讨论。{risky}"[:1500],
                                     stage=stage, internal=True)

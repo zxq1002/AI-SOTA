@@ -1592,7 +1592,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertTrue(any(a.startswith("OPENCODE_BALANCE_FILE=") for a in r.main[0]), "兼容路由的余额检查保持不变")
         entry = r.w.preflight["providers"]["OpenCode"]
         self.assertEqual((r.w.preflight["code"], r.w.preflight["stage"], entry["level"]), (0, "r1", 0))
-        self.assertEqual(entry["lines"], [passed_line] + go_balance["lines"])
+        self.assertEqual(entry["lines"], [passed_line], "兼容路由的余额明细不得混入原生账户摘要")
 
         # 2. 额度不足与预检未完成等待复查，等待原因只含探测明细
         for name, first, expected, reason_hint in (("quota", quota, "使用上限", "额度不可用"),
@@ -1635,24 +1635,34 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertTrue(any("暂未通过" in msg for msg in wait_messages), wait_messages)
         self.assertFalse(any("额度恢复" in msg for msg in wait_messages), wait_messages)
 
-        # 2h. 无 Go 兼容路由时，主预检直接返回套餐到期/认证失败也按环境维护，而不是等待额度
+        # 2h. 主预检自身是配置/席位结构故障时保持原样阻断，不用原生查询冒充可用
         native_host = {"runnerType": "claude", "modelId": "claude-sonnet-5-5", "effort": "high",
                        "routeId": "native", "routeRevision": "1", "originVendor": "anthropic", "modelFamily": "claude"}
-        blocked_levels = {"quota_level": 2, "config_level": 0, "seat_level": 0, "overall": 2}
-        for name, detail, expected in (("expired-main", expired_main, "套餐已到期"),
-                                       ("auth-main", auth_main, "上游认证失败"),
-                                       ("mixed-main", {"level": 2, "lines": [
-                                           mixed_auth,
-                                           "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]},
-                                        "上游认证失败")):
+        structural_levels = {"quota_level": 0, "config_level": 2, "seat_level": 0, "overall": 2}
+        for name, detail in (("expired-main", expired_main), ("auth-main", auth_main),
+                             ("mixed-main", {"level": 2, "lines": [
+                                 mixed_auth,
+                                 "机型 zhipuai-coding-plan/glm-5.4：探测执行失败：[1308][已达到5小时的使用上限。]"]})):
             with self.subTest(name=name):
-                r = run(glm, [], native_host, [passed], main_code=2, main_levels=blocked_levels,
+                r = run(glm, [], native_host, [passed], main_code=2, main_levels=structural_levels,
                         main_details={"Claude": claude_ok, "OpenCode": detail}, stop_on_wait=True)
                 self.assertEqual((r.probe.call_count, r.sleep.call_count), (0, 1))
                 wait = next(call.kwargs["progress"]["waiting"] for call in r.report.call_args_list if call.args[0] == "wait")
                 self.assertEqual(wait.get("kind"), "env")
                 errors = [call.args[1] for call in r.report.call_args_list if call.args[0] == "error"]
-                self.assertTrue(any("环境检查未通过" in msg and expected in msg for msg in errors), errors)
+                self.assertTrue(any("环境检查未通过" in msg for msg in errors), errors)
+
+        # 2h2. 兼容/其他 Runner 阻塞但原生 OpenCode 正常：仍查询一次原生账户并显示结果，整体按既有阻塞等待
+        other_blocked = {"level": 2, "lines": ["⛔ 5 小时窗口已用 100%，12-13 18:00 重置"]}
+        r = run(glm, [route], compat, [passed], main_code=2, main_levels={
+            "quota_level": 2, "config_level": 0, "seat_level": 0, "overall": 2},
+            main_details={"Claude": other_blocked, "OpenCode": go_balance})
+        self.assertEqual(r.probe.call_count, 1)
+        self.assertEqual(r.w.preflight["providers"]["OpenCode"]["level"], 0)
+        self.assertEqual(r.seen.get("code"), 2)
+        wait = next(call.kwargs["progress"]["waiting"] for call in r.report.call_args_list if call.args[0] == "wait")
+        self.assertNotEqual(wait.get("kind"), "env")
+        self.assertIn("Claude", wait["reason"])
 
         # 2i. 补测明细与最终合并判定写入阶段归档，原始脚本判定保持不变
         r = run(glm, [route], compat, [passed])
@@ -1708,7 +1718,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
         self.assertEqual(r.probe.call_args.args[1]["modelId"], "opencode-go/glm-5.3")
         r.sleep.assert_not_called()
         self.assertEqual(r.w.preflight["providers"]["OpenCode"]["lines"],
-                         ["机型 opencode-go/glm-5.3：短请求探测成功（仅验证可用性，无法得知剩余量）"] + go_balance["lines"])
+                         ["机型 opencode-go/glm-5.3：短请求探测成功（仅验证可用性，无法得知剩余量）"])
         r = run(go, [route], compat, [quota, passed])
         self.assertEqual((r.probe.call_count, r.sleep.call_count), (2, 1))
         self.assertEqual(r.seen["level"], 2)

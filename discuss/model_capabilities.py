@@ -350,8 +350,14 @@ def _usage_percent(value):
     return number
 
 
+USAGE_STORED_TYPES = frozenset({'credential', 'oauth', 'api', 'key', 'apikey', 'api_key', 'token', 'stored'})
+
+
 def _usage_active_token(data):
-    """从 auth export 结果中选择唯一 active 连接，返回 value.key 或 value.access。"""
+    """从 auth export 结果中选择唯一 active 存储连接，只返回 value.key 或 value.access。
+
+    只接受可核验的存储连接：显式排除 env/字符串 value、相互矛盾的 active 标记、
+    超过上限的连接列表以及多个活动候选；任何歧义都不查询，回退短请求。"""
     if not isinstance(data, (dict, list)):
         return ''
     hint = None
@@ -370,42 +376,75 @@ def _usage_active_token(data):
             else:
                 # Record<id, AuthInfo> 映射
                 connections = [dict(v, id=k) for k, v in data.items() if isinstance(v, dict)]
-    items = [c for c in connections if isinstance(c, dict)][:50]
+    if not isinstance(connections, list) or len(connections) > 50:
+        return ''
+    if not all(isinstance(c, dict) for c in connections):
+        return ''
+    items = connections
 
     if isinstance(hint, dict):
         hint = hint.get('id') or hint.get('name')
+
+    def ident(conn):
+        return str(conn.get('id') or conn.get('name') or '')
+
+    def is_env(conn):
+        return str(conn.get('type') or '').strip().lower() == 'env'
+
+    def is_type_known(conn):
+        kind = str(conn.get('type') or '').strip().lower()
+        return not kind or kind in USAGE_STORED_TYPES
+
+    def choose(conn):
+        # 只有显式 active=true 或无 active 字段的连接可作为活动候选项。
+        if conn.get('active') is False:
+            return None
+        if any(c is not conn and c.get('active') is True for c in items):
+            return None
+        if not is_type_known(conn) or is_env(conn):
+            return None
+        value = conn.get('value')
+        if not isinstance(value, dict):
+            return None
+        token = value.get('key') or value.get('access') or ''
+        if not isinstance(token, str):
+            return None
+        token = token.strip()
+        # Authorization 头只接受无空白/控制字符的有界凭据。
+        if not token or len(token) > 4096 or re.search(r'[\s\x00-\x1f\x7f]', token):
+            return None
+        return token
+
     active = []
     if isinstance(hint, str) and hint:
-        active = [c for c in items if str(c.get('id') or c.get('name') or '') == hint]
+        active = [c for c in items if ident(c) == hint]
     elif isinstance(hint, int) and not isinstance(hint, bool):
         if 0 <= hint < len(items):
             active = [items[hint]]
     elif hint is True:
         active = [c for c in items if c.get('active') is True]
-        if not active and len(items) == 1:
-            active = items
     elif hint is False:
         return ''
-    if not active:
-        active = [c for c in items if c.get('active') is True]
-    if len(active) != 1:
+    if hint is not None and not isinstance(hint, (str, int, bool)):
         return ''
-    conn = active[0]
-    value = conn.get('value')
-    token = ''
-    if isinstance(value, str):
-        token = value
-    elif isinstance(value, dict):
-        token = value.get('key') or value.get('access') or ''
-    if not token:
-        token = conn.get('key') or conn.get('access') or ''
-    if not isinstance(token, str):
+    if isinstance(hint, str) and hint and not active:
         return ''
-    token = token.strip()
-    # Authorization 头只接受无空白/控制字符的有界凭据。
-    if not token or len(token) > 4096 or re.search(r'[\s\x00-\x1f\x7f]', token):
+    if isinstance(hint, int) and not isinstance(hint, bool) and not active:
         return ''
-    return token
+    if active:
+        if len(active) != 1:
+            return ''
+        return choose(active[0]) or ''
+    # 没有可用提示：仅接受唯一显式 active 连接；无 active 标记时只允许单连接结构。
+    flagged = [c for c in items if 'active' in c]
+    if flagged:
+        candidates = [c for c in items if c.get('active') is True]
+        if len(candidates) != 1:
+            return ''
+        return choose(candidates[0]) or ''
+    if len(items) != 1:
+        return ''
+    return choose(items[0]) or ''
 
 
 def _opencode_major(cwd, deadline):
@@ -526,19 +565,25 @@ def _go_usage(data):
         limited = window.get('limit_reached') is True
         if isinstance(status, str) and status.strip().lower() in USAGE_RATE_LIMIT_STATUSES:
             limited = True
-        if used is None:
-            if limited:
-                rate_limited = True
-            continue
         reset = _usage_epoch(window.get('resetsAt') or window.get('resets_at') or
                              window.get('resetAt') or window.get('reset_at'))
+        if used is None:
+            # 明确限流的窗口即使缺少百分比也必须保留重置时间，供阻塞恢复时间使用。
+            if limited:
+                windows.append({'id': name, 'usedPercent': None, 'resetsAt': reset, 'limited': True})
+                rate_limited = True
+            continue
         windows.append({'id': name, 'usedPercent': used, 'resetsAt': reset, 'limited': limited})
         rate_limited = rate_limited or limited
-    if usage.get('limit_reached') is True:
-        rate_limited = True
-    top_status = usage.get('status')
-    if isinstance(top_status, str) and top_status.strip().lower() in USAGE_RATE_LIMIT_STATUSES:
-        rate_limited = True
+    # 明确限流信号可能位于信封顶层（data）或 usage 对象内，两处都要检查。
+    for source in (usage, data):
+        if not isinstance(source, dict):
+            continue
+        if source.get('limit_reached') is True:
+            rate_limited = True
+        top_status = source.get('status')
+        if isinstance(top_status, str) and top_status.strip().lower() in USAGE_RATE_LIMIT_STATUSES:
+            rate_limited = True
     if rate_limited:
         return {'status': 'rate_limited', 'reason': 'limit', 'windows': windows}
     if not windows:

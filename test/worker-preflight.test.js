@@ -310,6 +310,48 @@ test('单 Runner 刷新闭环使用真实绑定标识，换绑提交返回 409',
   assert.equal(data.preflight.providers.Claude.bindingKey, claude.bindingKey);
 });
 
+test('OpenCode 混合失败回执在 4 行预算内保留失败原因与两条 Provider 摘要', async () => {
+  const { app, db } = await makeApp();
+  const agents = { claude: '2.1', codex: '0.99', agy: '1.2', opencode: '2.5' };
+  const worker = onlineWorker(db, { agents });
+  const { cookie, csrf } = await adminCookie(app);
+  const opencode = expectedRunnerOptions(worker).find((option) => option.runnerType === 'opencode');
+  assert.ok(opencode, 'OpenCode Runner 必须可选');
+  const queued = await postJson(app, '/admin/worker/preflight/refresh', {
+    mode: 'runner', runner: 'opencode', bindingKey: opencode.bindingKey,
+  }, cookie, csrf);
+  assert.equal(queued.statusCode, 202, queued.body);
+  const claim = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/claim', headers: workerHeaders,
+    payload: JSON.stringify({ protocol: 1, bootId: 'boot-oc-runner', workerState: 'idle', skipTopicPriority: true }),
+  });
+  const job = JSON.parse(claim.body).job;
+  const checkedAt = new Date().toISOString();
+  const lines = [
+    '⛔ OpenCode Go 额度限流，12-13 18:00 重置',
+    'OpenCode Go｜5 小时剩 0% 12-13 18:00 重置；周剩 20%；月剩 10%',
+    '智谱 GLM Coding Plan｜5 小时剩 30%；周余量未知',
+    '短请求可用：opencode-go/glm-5.3（短请求探测成功）',
+    '机型 opencode-go/glm-5.3：探测执行失败：[1308] 已达到使用上限',
+  ];
+  const submitted = await app.inject({
+    method: 'POST', url: '/internal/worker/preflight/result', headers: workerHeaders,
+    payload: JSON.stringify({
+      id: job.id, token: job.token, generation: job.generation, status: 'completed',
+      providers: { OpenCode: { level: 2, label: '⛔ 不可用', lines, checkedAt,
+        bindingKey: job.bindingKey, scopeKind: 'runner' } },
+    }),
+  });
+  assert.equal(submitted.statusCode, 200, submitted.body);
+  const result = JSON.parse(submitted.body).preflight.providers.OpenCode;
+  assert.equal(result.lines.length, 4);
+  assert.match(result.lines[0], /⛔/);
+  assert.match(result.lines[1], /OpenCode Go｜/);
+  assert.match(result.lines[2], /智谱 GLM Coding Plan｜/);
+  assert.match(result.lines[3], /短请求可用/);
+  assert.ok(Buffer.byteLength(JSON.stringify(result), 'utf8') <= 1500);
+});
+
 test('维护代际在待领、已领取与结果提交时均阻断且不泄露快照', async () => {
   const { app, db } = await makeApp();
   onlineWorker(db);

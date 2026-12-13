@@ -774,6 +774,31 @@ class ProviderUsageTest(unittest.TestCase):
         self.assertEqual(cap._usage_active_token({'connections': [
             {'id': 'a', 'active': True, 'value': {'key': 'BAD KEY'}}]}), '')
 
+    def test_active_credential_rejects_ambiguous_env_and_oversized_exports(self):
+        # 顶层 active=true 与唯一连接的显式 active=false 冲突：不得把该连接当作活动凭据。
+        self.assertEqual(cap._usage_active_token({'active': True, 'connections': [
+            {'id': 'only', 'type': 'credential', 'active': False, 'value': {'key': 'SENTINEL'}}]}), '')
+        # 活动 env 连接（dict 或字符串 value）不得发用量请求。
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'env', 'type': 'env', 'active': True, 'value': {'key': 'SENTINEL'}}]}), '')
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'env', 'type': 'env', 'active': True, 'value': 'OPENCODE_API_KEY'}]}), '')
+        self.assertEqual(cap._usage_active_token({'active': 'env', 'connections': [
+            {'id': 'env', 'type': 'env', 'value': 'OPENCODE_API_KEY'}]}), '')
+        # 超过上限的连接列表和第二个活动候选都在发请求前拒绝。
+        too_many = [{'id': f'c{i}', 'value': {'key': f'K{i}'}} for i in range(51)]
+        self.assertEqual(cap._usage_active_token({'connections': too_many}), '')
+        hidden_second = [{'id': f'c{i}', 'type': 'credential', 'value': {'key': f'K{i}'}} for i in range(51)]
+        hidden_second[-1]['active'] = True
+        self.assertEqual(cap._usage_active_token({'connections': hidden_second}), '')
+        # 多个无标记连接、未知类型和字符串 value 同样视为格式不明。
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'a', 'value': {'key': 'A'}}, {'id': 'b', 'value': {'key': 'B'}}]}), '')
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'a', 'type': 'mystery', 'active': True, 'value': {'key': 'A'}}]}), '')
+        self.assertEqual(cap._usage_active_token({'connections': [
+            {'id': 'a', 'type': 'credential', 'active': True, 'value': 'A'}]}), '')
+
     def test_export_command_uses_standalone_only_for_v2_and_never_reads_env(self):
         export = json.dumps({'connections': [{'id': 'go', 'active': True, 'value': {'key': 'K'}}]})
         with patch.object(cap, 'command', side_effect=[(0, 'opencode v2.0.31'), (0, export)]) as command, \
@@ -822,6 +847,24 @@ class ProviderUsageTest(unittest.TestCase):
                  patch.object(cap, '_usage_http_json', return_value={'status': expected, 'reason': f'http_{http_status}'}):
                 self.assertEqual(cap.provider_usage({'provider': 'opencode-go'}, '/')['status'], expected)
 
+    def test_go_usage_reads_top_level_limit_and_keeps_limited_reset_without_percent(self):
+        # 明确限流信号在 data 顶层，窗口在 data.usage；限流窗口缺百分比但保留重置时间。
+        payload = {'status': 'rate-limited', 'usage': {
+            'rolling': {'resetsAt': '2026-12-13T12:00:00Z', 'limit_reached': True},
+            'monthly': {'percent': 100, 'resetsAt': '2026-12-20T12:00:00Z'}}}
+        result = cap._go_usage(payload)
+        self.assertEqual(result['status'], 'rate_limited')
+        limited = [w for w in result['windows'] if w['limited']]
+        self.assertEqual([w['id'] for w in limited], ['rolling'])
+        self.assertIsNone(limited[0]['usedPercent'])
+        self.assertTrue(limited[0]['resetsAt'] > 1765000000)
+        # 仅顶层 limit_reached=true 也必须判为明确限流。
+        self.assertEqual(cap._go_usage({'limit_reached': True, 'usage': {'rolling': {'percent': 20}}})['status'],
+                         'rate_limited')
+        # 顶部 status 为 rate-limited 而窗口全部正常时仍以明确限流为准。
+        self.assertEqual(cap._go_usage({'status': 'rate-limited', 'usage': {
+            'rolling': {'percent': 20}}})['status'], 'rate_limited')
+
     def test_unsupported_provider_and_no_active_credential_make_no_http_call(self):
         with patch.object(cap, '_usage_http_json') as http:
             result = cap.provider_usage({'provider': 'zhipuai-coding-plan'}, '/')
@@ -833,6 +876,50 @@ class ProviderUsageTest(unittest.TestCase):
         self.assertEqual(result['status'], 'unknown')
         self.assertEqual(result['reason'], 'no_active_credential')
         http.assert_not_called()
+        exports = (
+            {'active': True, 'connections': [
+                {'id': 'only', 'type': 'credential', 'active': False, 'value': {'key': 'SENTINEL'}}]},
+            {'connections': [{'id': 'env', 'type': 'env', 'active': True, 'value': {'key': 'SENTINEL'}}]},
+            {'connections': [{'id': 'env', 'type': 'env', 'active': True, 'value': 'OPENCODE_API_KEY'}]},
+        )
+        for export in exports:
+            with self.subTest(export=export), patch.object(
+                    cap, 'command', side_effect=[(0, 'opencode v2.0.31'), (0, json.dumps(export))]), \
+                    patch.object(cap, '_usage_http_json') as http:
+                result = cap.provider_usage({'provider': 'opencode-go'}, '/')
+                self.assertEqual(result['reason'], 'no_active_credential')
+                http.assert_not_called()
+
+    def test_usage_http_errors_do_not_echo_response_bodies(self):
+        sentinel = 'HTTP-LEAK-SENTINEL-0123456789'
+
+        class Unauthorized(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(401)
+                self.send_header('Content-Type', 'text/plain')
+                self.end_headers()
+                self.wfile.write(sentinel.encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Unauthorized)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}/usage'
+            result = cap._usage_http_json(url, 'K', time.monotonic() + 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(result, {'status': 'auth', 'reason': 'http_401'})
+        self.assertNotIn(sentinel, json.dumps(result))
+        with patch.object(cap, 'opencode_usage_token', return_value='K'), \
+             patch.object(cap, '_usage_http_json', side_effect=RuntimeError(sentinel)):
+            result = cap.provider_usage({'provider': 'opencode-go'}, '/')
+        self.assertEqual(result['status'], 'unknown')
+        self.assertEqual(result['reason'], 'exception')
+        self.assertNotIn(sentinel, json.dumps(result, ensure_ascii=False))
 
     def test_usage_dispatch_runs_before_inventory(self):
         request = json.dumps({'usage': {'provider': 'opencode-go'}})
