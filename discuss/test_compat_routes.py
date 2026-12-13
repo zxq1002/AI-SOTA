@@ -1715,12 +1715,13 @@ class DeepSeekBalanceTests(unittest.TestCase):
         reason = next(call.kwargs["progress"]["waiting"]["reason"] for call in r.report.call_args_list if call.args[0] == "wait")
         self.assertIn("OpenCode 额度不可用", reason)
 
-        # 4. Claude 席位走 DeepSeek 兼容路由：OpenCode 席位由锁定脚本自行探测
+        # 4. Claude 席位走 DeepSeek 兼容路由：原生 OpenCode 仍按自己的账户查询并短请求
         ds_route = copy.deepcopy(next(x for x in worker.load_registered_routes() if x.get("id") == "route-deepseek-compat"))
         ds_host = {"runnerType": "claude", "modelId": "deepseek-flash", "effort": "high", "routeId": "route-deepseek-compat",
                    "routeRevision": str(ds_route.get("version", "1")), "originVendor": "deepseek", "modelFamily": "deepseek"}
         r = run(glm, [ds_route], ds_host, [passed])
-        r.probe.assert_not_called()
+        self.assertEqual(r.probe.call_count, 1)
+        self.assertEqual(r.probe.call_args.args[1]["modelId"], "zhipuai-coding-plan/glm-5.4")
         r.sleep.assert_not_called()
 
         # 5. 未按范围检查，或本阶段不调用 OpenCode 席位：维持原状
@@ -1874,7 +1875,6 @@ class DeepSeekBalanceTests(unittest.TestCase):
         five = {"primary-chair": glm, "skeptic": go, "advisor": glm, "verifier": go,
                 "secondary-chair": {**glm, "modelId": "zhipuai-coding-plan/glm-5.3"}}
         r = run(five, [ok("zhipuai-coding-plan/glm-5.4"), ok("opencode-go/glm-5.3"),
-                       ok("zhipuai-coding-plan/glm-5.4"), ok("opencode-go/glm-5.3"),
                        exhausted("zhipuai-coding-plan/glm-5.3")])
         entry = r.result["parsed"]["providers"]["OpenCode"]
         self.assertEqual(entry["level"], 2)
@@ -1884,15 +1884,21 @@ class DeepSeekBalanceTests(unittest.TestCase):
                          "重复的机型总览标题不占用明细预算")
         self.assertEqual(sum(line.startswith("可用席位：") for line in entry["lines"]), 1)
 
-        # 7. 不拆分的情形：本阶段没有 OpenCode 席位，或 Claude 席位走的是 DeepSeek 兼容路由
-        for seats, via in (({}, "opencode"), ({"advisor": glm}, "deepseek")):
-            with self.subTest(via=via, seats=list(seats)):
-                r = run(seats, [], via=via)
-                cmd = r.main.call_args.args[0]
-                self.assertEqual(cmd[cmd.index("--providers") + 1], "claude,opencode")
-                r.probe.assert_not_called()
-                entry = r.result["parsed"]["providers"]["OpenCode"]
-                self.assertEqual((entry["level"], entry["lines"]), (0, go_balance["lines"]))
+        # 7. 本阶段没有 OpenCode 席位时不拆分；有原生席位时即使 Claude 走 DeepSeek 兼容路由也拆分
+        r = run({}, [], via="opencode")
+        cmd = r.main.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--providers") + 1], "claude,opencode")
+        r.probe.assert_not_called()
+        entry = r.result["parsed"]["providers"]["OpenCode"]
+        self.assertEqual((entry["level"], entry["lines"]), (0, go_balance["lines"]))
+        r = run({"advisor": glm}, [], via="deepseek")
+        cmd = r.main.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--providers") + 1], "claude")
+        self.assertEqual(r.probe.call_count, 1)
+        self.assertEqual(r.probe.call_args.args[1]["modelId"], "zhipuai-coding-plan/glm-5.4")
+        entry = r.result["parsed"]["providers"]["OpenCode"]
+        self.assertLess(entry["level"], 2)
+        self.assertIn("短请求探测成功", "\n".join(entry["lines"]))
 
         # 8. 探测途中取消：原样抛出
         with self.assertRaises(worker.Cancelled):

@@ -102,6 +102,159 @@ class Preflight(unittest.TestCase):
         self.assertIsNone(worker.preflight_resume_at(worker.parse_preflight(out)))
 
 
+class NativeProviderUsage(unittest.TestCase):
+    def test_provider_routing_and_one_query_per_provider(self):
+        binding = {"runnerType": "opencode", "modelId": "opencode-go/deepseek-v4.1-flash",
+                   "upstreamProviderId": "opencode-go"}
+        self.assertEqual(worker.opencode_model_provider(binding), ("opencode-go", "opencode-go/deepseek-v4.1-flash"))
+        self.assertEqual(worker.opencode_model_provider({"modelId": "glm-5.4", "upstreamProviderId": "zhipuai-coding-plan"}),
+                         ("zhipuai-coding-plan", "zhipuai-coding-plan/glm-5.4"))
+        self.assertEqual(worker.opencode_model_provider({"modelId": "opencode-go/x", "upstreamProviderId": "zhipuai-coding-plan"}),
+                         ("", "opencode-go/x"))
+        w = worker.Worker()
+        cache = {}
+        with patch.object(worker, "query_native_usage", return_value={
+                "provider": "opencode-go", "status": "ok", "reason": "", "windows": []}) as query:
+            w._native_usage("opencode-go", None, cache)
+            w._native_usage("opencode-go", None, cache)
+            self.assertEqual(query.call_count, 1)
+            w._native_usage("zhipuai-coding-plan", None, cache)
+            self.assertEqual(query.call_count, 2)
+
+    def test_stage_bindings_cover_host_and_final_review_without_duplicates(self):
+        w = worker.Worker()
+        go = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "effort": "high",
+              "upstreamProviderId": "opencode-go"}
+        zhipu = {"runnerType": "opencode", "modelId": "glm-5.4", "effort": None,
+                 "upstreamProviderId": "zhipuai-coding-plan"}
+        w.model_config = {"protocol": 2,
+                          "bindings": {"host": go, "go2": dict(go), "final": zhipu, "claude": {"runnerType": "claude", "modelId": "m"}},
+                          "host": {"bindingRef": "host"}, "finalReview": {"bindingRef": "final"},
+                          "council": {"seats": [{"id": "advisor", "bindingRef": "go2"}]}}
+        self.assertEqual([b["modelId"] for b in w.get_opencode_seats_outside_route("draft")],
+                         ["opencode-go/glm-5.3"])
+        self.assertEqual([b["modelId"] for b in w.get_opencode_seats_outside_route("r1")],
+                         ["opencode-go/glm-5.3"])
+        self.assertEqual([b["modelId"] for b in w.get_opencode_seats_outside_route("final")],
+                         ["opencode-go/glm-5.3", "zhipuai-coding-plan/glm-5.4"])
+
+    def test_sanitize_native_usage_rejects_unbounded_or_wrong_provider(self):
+        good = {"provider": "opencode-go", "status": "ok", "reason": "",
+                "windows": [{"id": "rolling", "usedPercent": 12.5, "resetsAt": 1765000000, "limited": False}]}
+        self.assertEqual(worker.sanitize_native_usage(good, "opencode-go")["windows"][0]["usedPercent"], 12.5)
+        for bad in ({"provider": "zhipuai-coding-plan", **good}, {"provider": "opencode-go", "status": "weird"},
+                    {"provider": "opencode-go", "status": "ok", "windows": [{"id": "rolling", "usedPercent": True}]},
+                    {"provider": "opencode-go", "status": "ok", "windows": [{"id": "monthly", "usedPercent": -1}]}):
+            with self.subTest(bad=bad):
+                sanitized = worker.sanitize_native_usage(bad, "opencode-go")
+                if sanitized is not None:
+                    self.assertEqual(sanitized["status"], "unknown")
+
+    def test_query_native_usage_sends_only_provider_and_sanitizes_reply(self):
+        proc = subprocess.CompletedProcess([], 0, json.dumps({"usage": {
+            "provider": "opencode-go", "status": "ok", "reason": "",
+            "windows": [{"id": "rolling", "usedPercent": 40, "resetsAt": 1765000000, "limited": False}]}}), "")
+        with patch.object(worker, "run_agent", return_value=proc) as run:
+            result = worker.query_native_usage("opencode-go")
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("model_capabilities.py", run.call_args.args[0][-1])
+        self.assertEqual(json.loads(run.call_args.kwargs["input_text"]), {"usage": {"provider": "opencode-go"}})
+        self.assertNotIn("Bearer", json.dumps(run.call_args.args[0]))
+        with patch.object(worker, "run_agent") as run:
+            self.assertEqual(worker.query_native_usage("zhipuai-coding-plan")["status"], "unsupported")
+            run.assert_not_called()
+
+    def test_seat_result_thresholds_blocking_and_structured_fatal(self):
+        usage = {"provider": "opencode-go", "status": "ok", "reason": "", "windows": [
+            {"id": "rolling", "usedPercent": 20, "resetsAt": 1765000000, "limited": False},
+            {"id": "weekly", "usedPercent": 85, "resetsAt": 1765100000, "limited": False},
+            {"id": "monthly", "usedPercent": 96, "resetsAt": 1765200000, "limited": False}]}
+        result = worker.opencode_seat_result(
+            "opencode-go/glm-5.3", "opencode-go", usage, 0,
+            ["机型 opencode-go/glm-5.3：短请求探测成功（仅验证可用性，无法得知剩余量）"])
+        self.assertEqual(result["level"], 1)
+        self.assertIn("5 小时剩 80%", result["_summary"])
+        self.assertIn("Extra Usage", result["_summary"])
+        self.assertFalse(worker.BLOCK_LINE_RE.search(result["_summary"]), "摘要不得携带阻塞标记")
+        lines = worker.opencode_probe_lines([result])
+        self.assertEqual(lines[0], result["_summary"])
+        self.assertTrue(lines[-1].startswith("短请求可用："))
+
+        limited = {"provider": "opencode-go", "status": "rate_limited", "reason": "http_429", "windows": [
+            {"id": "rolling", "usedPercent": 100, "resetsAt": 1765000000, "limited": True}]}
+        blocked = worker.opencode_seat_result(
+            "opencode-go/glm-5.3", "opencode-go", limited, 0,
+            ["机型 opencode-go/glm-5.3：短请求探测成功（仅验证可用性，无法得知剩余量）"])
+        self.assertEqual(blocked["level"], 2)
+        self.assertTrue(blocked["lines"][0].startswith("⛔"))
+        self.assertIn("额度耗尽", blocked["lines"][0])
+        self.assertEqual(worker.preflight_resume_at({"providers": {"OpenCode": blocked}}), 1765000000)
+        self.assertIsNone(worker.opencode_preflight_fatal(blocked["lines"], category=blocked["_category"]))
+        self.assertFalse(worker.BLOCK_LINE_RE.search(blocked["_summary"]))
+
+        auth = {"provider": "opencode-go", "status": "auth", "reason": "http_401", "windows": []}
+        risky = worker.opencode_seat_result("opencode-go/glm-5.3", "opencode-go", auth, 0,
+                                            ["机型 opencode-go/glm-5.3：短请求探测成功"])
+        self.assertEqual(risky["level"], 1)
+        self.assertIn("认证失败", risky["lines"][0])
+        self.assertEqual(risky["_category"], "")
+        env_fail = worker.opencode_seat_result(
+            "opencode-go/glm-5.3", "opencode-go", auth, 2,
+            ["机型 opencode-go/glm-5.3：探测执行失败：上游认证失败或未登录：401"])
+        self.assertEqual(env_fail["_category"], "env")
+        self.assertIn("上游认证失败", worker.opencode_preflight_fatal(env_fail["lines"], category="env"))
+        self.assertIsNone(worker.preflight_resume_at({"providers": {"OpenCode": env_fail}}))
+
+        unknown = worker.opencode_seat_result("opencode-go/glm-5.3", "opencode-go",
+                                              {"provider": "opencode-go", "status": "unknown", "windows": []}, 0,
+                                              ["机型 opencode-go/glm-5.3：短请求探测成功"])
+        self.assertEqual(unknown["level"], 1)
+        self.assertIn("余量未知", unknown["_summary"])
+        self.assertEqual(worker.preflight_failure_category(
+            "OpenCode", ["用量接口认证失败，余量未知"], category="quota"), "quota",
+            "结构化分类优先于另一 Provider 的风险文案")
+
+    def test_resume_uses_structured_block_and_ignores_high_usage_windows(self):
+        parsed = {"providers": {"OpenCode": {
+            "level": 2, "label": "⛔ 不可用",
+            "lines": ["⛔ OpenCode Go 额度限流，12-13 18:00 重置",
+                      "OpenCode Go｜月剩 0% 01-01 08:00 重置"],
+            "_blocking_reset": 1765000000,
+            "_category": "quota"}}}
+        self.assertEqual(worker.preflight_resume_at(parsed), 1765000000)
+        high = {"providers": {"OpenCode": {
+            "level": 1, "label": "⚠️ 有风险",
+            "lines": ["OpenCode Go｜5 小时剩 2% 12-13 18:00 重置"]}}}
+        self.assertIsNone(worker.preflight_resume_at(high))
+        unknown = {"providers": {"OpenCode": {
+            "level": 2, "label": "⛔ 不可用", "lines": ["⛔ 额度限流"],
+            "_blocking_reset": None, "_category": "quota"},
+            "Claude": {"level": 2, "label": "⛔ 不可用",
+                       "lines": ["5 小时窗口：已用 97% ⛔，12-13 20:00 重置"]}}}
+        self.assertIsNone(worker.preflight_resume_at(unknown), "任一阻塞方时间未知时不能伪造恢复时间")
+
+    def test_probe_lines_put_failures_before_summaries_and_base_lines(self):
+        usage = {"provider": "opencode-go", "status": "ok", "windows": [
+            {"id": "rolling", "usedPercent": 10, "resetsAt": None, "limited": False}]}
+        failed = worker.opencode_seat_result(
+            "opencode-go/glm-5.3", "opencode-go", usage, 2,
+            ["机型 opencode-go/glm-5.3：探测执行失败：[1308] 已达到使用上限"])
+        zhipu = worker.opencode_seat_result(
+            "zhipuai-coding-plan/glm-5.4", "zhipuai-coding-plan",
+            {"provider": "zhipuai-coding-plan", "status": "unsupported", "windows": []}, 0,
+            ["机型 zhipuai-coding-plan/glm-5.4：短请求探测成功"])
+        same_provider = worker.opencode_seat_result(
+            "opencode-go/deepseek-v4.1-flash", "opencode-go", usage, 0,
+            ["机型 opencode-go/deepseek-v4.1-flash：短请求探测成功"])
+        lines = worker.opencode_probe_lines([zhipu, same_provider, failed],
+                                            base_lines=["兼容路由（OpenCode）：✅ 可用"])
+        self.assertIn("[1308]", lines[0])
+        self.assertEqual(sum(line.startswith("OpenCode Go｜") for line in lines), 1)
+        self.assertEqual(sum(line.startswith("智谱 GLM Coding Plan｜") for line in lines), 1)
+        self.assertIn("兼容路由（OpenCode）", lines)
+        self.assertTrue(lines[-1].startswith("短请求可用："))
+
+
 class PreflightLaunchFailures(unittest.TestCase):
     """额度检查被强制超时或无法启动时，不能当作“可以开始”继续讨论"""
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """以模型用户读取目录与账号；只有目录不足时才发有界短请求。标准输出只含白名单 JSON。"""
 import contextlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+from datetime import datetime
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 RUNNER_TYPES = ('claude', 'codex', 'agy', 'opencode')
@@ -293,6 +297,273 @@ def opencode_account(cwd, major=2):
         plans.append('GLM Coding Plan 订阅（等级未提供）')
     return (clean('、'.join(dict.fromkeys(names))), clean('、'.join(dict.fromkeys(methods))),
             clean('、'.join(plans)))
+
+
+USAGE_TIMEOUT_SEC = 9.0
+USAGE_LIMIT = 1024 * 1024
+USAGE_WINDOW_IDS = ('rolling', 'weekly', 'monthly')
+USAGE_RATE_LIMIT_STATUSES = frozenset({'rate-limited', 'rate_limited', 'ratelimited', 'rate limited'})
+USAGE_PROVIDERS = {
+    'opencode-go': {
+        'label': 'OpenCode Go',
+        'url': 'https://opencode.ai/zen/go/v1/usage',
+    },
+}
+
+
+def _usage_epoch(value):
+    """把上游重置时间归一为 Unix 秒；只接受有限数值或 ISO/数字字符串。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text or len(text) > 80:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+            except ValueError:
+                return None
+            number = parsed.timestamp()
+    else:
+        return None
+    if number != number or number in (float('inf'), float('-inf')) or number <= 0:
+        return None
+    if number > 10 ** 12:  # 毫秒时间戳
+        number /= 1000.0
+    if not 946684800 <= number <= time.time() + 10 * 365 * 86400:
+        return None
+    return int(number)
+
+
+def _usage_percent(value):
+    """已用百分比只接受可验证的非负有限数值；布尔、字符串等一律视为不可用。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if number != number or number in (float('inf'), float('-inf')) or number < 0:
+        return None
+    return number
+
+
+def _usage_active_token(data):
+    """从 auth export 结果中选择唯一 active 连接，返回 value.key 或 value.access。"""
+    if not isinstance(data, (dict, list)):
+        return ''
+    hint = None
+    if isinstance(data, list):
+        connections = data
+    elif isinstance(data, dict):
+        hint = data.get('active')
+        connections = None
+        for key in ('connections', 'entries', 'providers', 'data', 'items'):
+            if isinstance(data.get(key), list):
+                connections = data[key]
+                break
+        if connections is None:
+            if any(key in data for key in ('value', 'key', 'access', 'type')):
+                connections = [data]
+            else:
+                # Record<id, AuthInfo> 映射
+                connections = [dict(v, id=k) for k, v in data.items() if isinstance(v, dict)]
+    items = [c for c in connections if isinstance(c, dict)][:50]
+
+    if isinstance(hint, dict):
+        hint = hint.get('id') or hint.get('name')
+    active = []
+    if isinstance(hint, str) and hint:
+        active = [c for c in items if str(c.get('id') or c.get('name') or '') == hint]
+    elif isinstance(hint, int) and not isinstance(hint, bool):
+        if 0 <= hint < len(items):
+            active = [items[hint]]
+    elif hint is True:
+        active = [c for c in items if c.get('active') is True]
+        if not active and len(items) == 1:
+            active = items
+    elif hint is False:
+        return ''
+    if not active:
+        active = [c for c in items if c.get('active') is True]
+    if len(active) != 1:
+        return ''
+    conn = active[0]
+    value = conn.get('value')
+    token = ''
+    if isinstance(value, str):
+        token = value
+    elif isinstance(value, dict):
+        token = value.get('key') or value.get('access') or ''
+    if not token:
+        token = conn.get('key') or conn.get('access') or ''
+    if not isinstance(token, str):
+        return ''
+    token = token.strip()
+    # Authorization 头只接受无空白/控制字符的有界凭据。
+    if not token or len(token) > 4096 or re.search(r'[\s\x00-\x1f\x7f]', token):
+        return ''
+    return token
+
+
+def _opencode_major(cwd, deadline):
+    remaining = max(0.1, deadline - time.monotonic())
+    try:
+        code, raw = command(['opencode', '--version'], cwd, timeout=min(5.0, remaining))
+    except (OSError, ValueError, QueryFailed, subprocess.SubprocessError):
+        return None
+    if code:
+        return None
+    match = re.search(r'(?<![0-9.])v?(\d+)\.\d+', raw)
+    return int(match.group(1)) if match else None
+
+
+def opencode_usage_token(provider, cwd, deadline):
+    """只读目标 Provider 的 active 导出凭据；导出内容与异常文本不离开本进程。"""
+    major = _opencode_major(cwd, deadline)
+    if major not in (1, 2):
+        return ''
+    remaining = max(0.1, deadline - time.monotonic())
+    cmd = ['opencode'] + (['--standalone'] if major >= 2 else []) + ['auth', 'export', provider]
+    try:
+        code, raw = command(cmd, cwd, timeout=min(8.0, remaining))
+    except (OSError, ValueError, QueryFailed, subprocess.SubprocessError):
+        return ''
+    if code or len(raw) > 64 * 1024:
+        return ''
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return ''
+    return _usage_active_token(data)
+
+
+class _UsageNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _usage_read_timeout(response, seconds):
+    """把剩余预算同步到响应套接字，避免慢响应头或滴流正文超出绝对截止。"""
+    candidates = []
+    try:
+        candidates.append(response.fp.raw._sock)
+    except (AttributeError, TypeError):
+        pass
+    try:
+        candidates.append(response.fp.raw._fp.fp.raw._sock)
+    except (AttributeError, TypeError):
+        pass
+    for sock in candidates:
+        try:
+            sock.settimeout(max(0.05, seconds))
+            return
+        except (AttributeError, OSError):
+            continue
+
+
+def _usage_http_json(url, token, deadline):
+    """固定地址只读 GET；拒绝重定向，响应头与正文共用一个绝对截止。"""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise QueryFailed('timeout')
+    request = urllib.request.Request(url, headers={
+        'Authorization': f'Bearer {token}',
+        'Accept': 'application/json',
+        'User-Agent': 'ai-sota-worker/1.0',
+    })
+    opener = urllib.request.build_opener(_UsageNoRedirect)
+    try:
+        with opener.open(request, timeout=remaining) as response:
+            data = bytearray()
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise QueryFailed('timeout')
+                _usage_read_timeout(response, left)
+                chunk = response.read(8192)
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if len(data) > USAGE_LIMIT:
+                    raise QueryFailed('oversized')
+            body = bytes(data).decode('utf-8', errors='replace')
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if code in (402, 429):
+            return {'status': 'rate_limited', 'reason': f'http_{code}'}
+        if code in (401, 403):
+            return {'status': 'auth', 'reason': f'http_{code}'}
+        return {'status': 'unknown', 'reason': f'http_{code}'}
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+        return {'status': 'unknown', 'reason': 'network'}
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeError):
+        return {'status': 'unknown', 'reason': 'invalid_json'}
+    if not isinstance(data, dict):
+        return {'status': 'unknown', 'reason': 'invalid_json'}
+    return {'status': 'ok', 'data': data}
+
+
+def _go_usage(data):
+    usage = data.get('usage') if isinstance(data.get('usage'), dict) else data
+    windows = []
+    rate_limited = False
+    for name in USAGE_WINDOW_IDS:
+        window = usage.get(name) if isinstance(usage, dict) else None
+        if not isinstance(window, dict):
+            continue
+        used = _usage_percent(window.get('percent'))
+        if used is None:
+            used = _usage_percent(window.get('used_percent'))
+        status = window.get('status')
+        limited = window.get('limit_reached') is True
+        if isinstance(status, str) and status.strip().lower() in USAGE_RATE_LIMIT_STATUSES:
+            limited = True
+        if used is None:
+            if limited:
+                rate_limited = True
+            continue
+        reset = _usage_epoch(window.get('resetsAt') or window.get('resets_at') or
+                             window.get('resetAt') or window.get('reset_at'))
+        windows.append({'id': name, 'usedPercent': used, 'resetsAt': reset, 'limited': limited})
+        rate_limited = rate_limited or limited
+    if usage.get('limit_reached') is True:
+        rate_limited = True
+    top_status = usage.get('status')
+    if isinstance(top_status, str) and top_status.strip().lower() in USAGE_RATE_LIMIT_STATUSES:
+        rate_limited = True
+    if rate_limited:
+        return {'status': 'rate_limited', 'reason': 'limit', 'windows': windows}
+    if not windows:
+        return {'status': 'unknown', 'reason': 'empty', 'windows': []}
+    return {'status': 'ok', 'reason': '', 'windows': windows}
+
+
+def provider_usage(request, cwd):
+    """按 Provider 查询订阅余量；只回传状态、窗口数值与解析后的重置时间。"""
+    provider = request.get('provider') if isinstance(request, dict) else None
+    result = {'provider': provider if isinstance(provider, str) else ''}
+    adapter = USAGE_PROVIDERS.get(provider) if isinstance(provider, str) else None
+    if not adapter:
+        return {**result, 'status': 'unsupported', 'reason': 'unsupported', 'windows': []}
+    try:
+        deadline = time.monotonic() + USAGE_TIMEOUT_SEC
+        token = opencode_usage_token(provider, cwd, deadline)
+        if not token:
+            return {**result, 'status': 'unknown', 'reason': 'no_active_credential', 'windows': []}
+        response = _usage_http_json(adapter['url'], token, deadline)
+        if response.get('status') != 'ok':
+            return {**result, 'status': response.get('status', 'unknown'),
+                    'reason': response.get('reason', 'unknown'), 'windows': []}
+        return {**result, **_go_usage(response['data'])}
+    except Exception:
+        # 导出、HTTP 与解析异常都收敛成固定原因，避免 traceback 或上游文本进入 stderr。
+        return {**result, 'status': 'unknown', 'reason': 'exception', 'windows': []}
 
 
 def opencode_config_model(cwd='', major=2):
@@ -796,6 +1067,10 @@ def main():
         raise ValueError('配置过大')
     request = json.loads(raw)
     with tempfile.TemporaryDirectory(prefix='sota-model-check-') as cwd:
+        # 专用只读用量操作先于登录盘点分派，避免触发模型目录、验证或短请求。
+        if isinstance(request, dict) and isinstance(request.get('usage'), dict):
+            print(json.dumps({'usage': provider_usage(request['usage'], cwd)}, ensure_ascii=False))
+            return
         info = inventory(cwd)
         results = validate(request['config'], info, cwd) if request.get('config') else []
         print(json.dumps({'inventory': info, 'results': results}, ensure_ascii=False))
@@ -804,6 +1079,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except Exception:
+        # 未知异常不得回显 traceback、上游正文或凭据片段。
         print(json.dumps({'error': '模型查询或配置无效'}))
         sys.exit(2)

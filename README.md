@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.63.5 |
+| 版本 | v1.64.0 |
 | 更新日期 | 2026-12-13 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -36,6 +36,7 @@
 | 敏感信息过滤 | 13 条内置标准规则（IP 地址自动遮罩后三段），4 条默认机构名关键词规则，另可自定义关键词或正则、维护白名单；命中须人工确认的内容时拦截发布，转入审核 |
 | 数据备份 | 后台设置备份周期、最多保留份数、最长保留天数、备份总量上限；显示现有备份、占用、磁盘可用空间与下次备份时间；可手动备份、下载、删除 |
 | 一键部署 | `deploy/deploy.sh`：本机构建 arm64 镜像，经 SSH 传到服务器，首次部署自动初始化；升级前自动备份，健康检查失败时自动回滚；启用讨论执行器时同步安装执行器与三家 CLI。也可在 GitHub Actions 手动触发同样的部署，见[部署与运维 §6](docs/deployment.md#6-通过-github-actions-部署) |
+| OpenCode 原生席位余量 | 执行器按实际模型 ID 的 Provider 命名空间查询 OpenCode Go 的 5 小时/周/月余量与重置时间，同一 Provider 每轮最多一次只读查询；手工阶段刷新、翻译解读单 Runner 预检与 `PREFLIGHT_SCOPED=1` 的阶段预检共用该结果。只用 `opencode auth export` 的 active 存储凭据，不读取 `agent.env`；凭据留在模型 UID，站点只接收清洗后的百分比与时间。智谱 Coding Plan 实测门禁通过前继续短请求并显示「余量未知」。见[讨论执行器](docs/discussion-worker.md) |
 | 三工具自动化研发 | 面向维护者的五环节流水线：需求 Issue → 方案 Design PR（默认 Antigravity）→ 代码 Code PR（默认 OpenCode Go）→ CI 与双审门禁 → 按变更分类关单。需部署的改动独立核验 `/healthz`、执行器健康与合并提交包含性。阶段可配置自动接力，默认在方案合并后启动编码，生产自动部署默认关闭。设计和开发各最多自动修订 2 次。提示词内联规则并按需查阅文档，Actions 逐家记录耗时和退出码。PR 正文持久纳管标记与 Actions Artifact 审核回执解耦，`ci`、`tri-agent-gate` 固定 Commit Status，仅使用三家官方订阅凭据。见[三工具自动化研发工作流](docs/tri-agent-dev-workflow.md) |
 | 分享卡片 | 每个公开页面输出 Open Graph 与 Twitter 卡片元信息（标题、摘要、链接、分享图），供微信、Telegram、X 等平台生成带标题、摘要与缩略图的链接卡片（各平台的读取规则以实际为准）；分享图为品牌刻度盘（1200×630，不含文字），绝对地址取自 `PUBLIC_URL`，见[架构与流程 §4](docs/architecture.md#4-品牌与视觉) |
 | 项目入口与联系 | 全站页脚（`src/views/layout.js`）的「了解」列提供 GitHub 项目入口（新窗口打开并带 `noopener noreferrer`）与 `mailto:` 联系邮箱，页面直接显示完整邮箱地址；窄屏自动换行，不横向溢出 |
@@ -182,14 +183,14 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目版本当前为 v1.63.5（2026-12-13）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 [CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。`docs/` 下文档头部记录其最近一次内容修改时的**项目版本基线**：未修改文档保留原值，不要求跟随每次站点版本升级；文档内容修改时，将该文档头部的项目版本更新为当前 `package.json` 版本。文档自身的「文档版本/手册版本」可独立维护，由合并前自检校验项目版本头格式与变更文档的项目版本。
+项目版本当前为 v1.64.0（2026-12-13）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 [CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。`docs/` 下文档头部记录其最近一次内容修改时的**项目版本基线**：未修改文档保留原值，不要求跟随每次站点版本升级；文档内容修改时，将该文档头部的项目版本更新为当前 `package.json` 版本。文档自身的「文档版本/手册版本」可独立维护，由合并前自检校验项目版本头格式与变更文档的项目版本。
 
 版本号严格遵循 `x.y.z` 三位版本规范：
 - `x`（Major）：重大架构变动（底层协议重构或破坏性升级）；
 - `y`（Minor）：功能性升级（向下兼容的功能新增）；
 - `z`（Patch）：缺陷修复或文档/界面等微小改动。
 
-讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.16.3`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），核验本仓讨论组锁定与契约样本一致（外部讨论组有新提交时仅提示、不阻断）、三位版本合规及代码文档协同。
+讨论执行器 `discuss/worker.py` 拥有独立的 `VERSION`（当前为 `1.17.0`），同样严格遵循 `x.y.z` 规则，随心跳上报并显示在后台“议题”页；在涉及执行器代码改动时需同步更新并在 [CHANGELOG.md](CHANGELOG.md) 最新条目中明确声明。每次 PR 合并前必须执行全量自检（`npm run check:pre-merge`），核验本仓讨论组锁定与契约样本一致（外部讨论组有新提交时仅提示、不阻断）、三位版本合规及代码文档协同。
 
 后台模型与终审配置：见 [讨论组模型设置](docs/discussion-model-settings.md)。
 

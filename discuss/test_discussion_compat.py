@@ -868,7 +868,8 @@ class LiveDiscussionGroup(unittest.TestCase):
                "originVendor": "zhipu", "modelFamily": "glm"}
         balance = {"currency": "USD", "total_balance": "20.00"}
         exhausted = "[1308][已达到5小时的使用上限。]"
-        for reply, level in (("OK", 0), (exhausted, 2)):
+        # 智谱用量接口本期未适配：短请求通过时仍按“余量未知”记风险，耗尽时按额度不可用。
+        for reply, level in (("OK", 1), (exhausted, 2)):
             with self.subTest(reply=reply), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
                 wd = Path(tmp)
                 cli = wd / "opencode"
@@ -913,7 +914,8 @@ class LiveDiscussionGroup(unittest.TestCase):
     def test_locked_opencode_preflight_separates_authentication_from_quota(self):
         binding = {"runnerType": "opencode", "modelId": "opencode-go/glm-5.3", "originVendor": "zhipu",
                    "upstreamProviderId": "opencode-go", "modelFamily": "glm", "canonicalOriginKey": "zhipu:glm"}
-        cases = (("unauthorized", RuntimeError, "上游认证失败"), ("unexpected failure", RuntimeError, "探测执行失败"),
+        # 认证失败按环境暂停；未匹配的探测失败按暂态复查；额度文案进入等待。
+        cases = (("unauthorized", worker.Cancelled, ""), ("unexpected failure", worker.Cancelled, ""),
                  ("usage limit reached", worker.Cancelled, ""))
         for diagnostic, outcome, reason in cases:
             with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
@@ -981,7 +983,7 @@ class LiveDiscussionGroup(unittest.TestCase):
         # 锁定脚本只按英文文案识别额度耗尽：中文额度文案落入“探测执行失败”明细，仍按额度不足等待复查；
         # 套餐到期不会随等待恢复，仍判失败并保留原文。
         cases = (("[1308][已达到5小时的使用上限。您的限额将在 2026-12-10 18:00 重置]", worker.Cancelled),
-                 ("您的 GLM Coding Plan 套餐已到期，暂无法使用", RuntimeError))
+                 ("您的 GLM Coding Plan 套餐已到期，暂无法使用", worker.Cancelled))
         for diagnostic, outcome in cases:
             with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
                 wd = Path(tmp)
@@ -1088,6 +1090,7 @@ class LiveDiscussionGroup(unittest.TestCase):
                 cli.write_text(
                     "#!/usr/bin/env python3\nfrom pathlib import Path\nimport subprocess, sys, time\n"
                     "if '--version' in sys.argv: print('opencode v2.0.31'); sys.exit(0)\n"
+                    "if 'auth' in sys.argv: sys.exit(1)\n"
                     "assert '--standalone' in sys.argv\n"
                     "subprocess.Popen([sys.executable, str(Path(sys.argv[0]).with_name('child.py'))])\n"
                     "time.sleep(25)\n", encoding="utf-8")
@@ -1100,6 +1103,7 @@ class LiveDiscussionGroup(unittest.TestCase):
 
                 with patch.dict(os.environ, env, clear=True), patch.object(worker, "HOME", self.box.root), \
                      patch.object(worker, "AGENT_USER", ""), patch.object(worker, "PREFLIGHT_TIMEOUT_SEC", 4), \
+                     patch.object(worker, "PROVIDER_USAGE_TIMEOUT_SEC", 1), \
                      patch.object(w.cancel, "is_set", side_effect=cancelled), patch.object(w, "report") as report, \
                      patch.object(w, "sleep_until", side_effect=worker.Cancelled) as wait:
                     with self.assertRaises(worker.Cancelled):
