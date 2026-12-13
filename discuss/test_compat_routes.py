@@ -1891,7 +1891,7 @@ class DeepSeekBalanceTests(unittest.TestCase):
         r.probe.assert_not_called()
         entry = r.result["parsed"]["providers"]["OpenCode"]
         self.assertEqual((entry["level"], entry["lines"]), (0, go_balance["lines"]))
-        r = run({"advisor": glm}, [], via="deepseek")
+        r = run({"advisor": glm}, [ok("zhipuai-coding-plan/glm-5.4")], via="deepseek")
         cmd = r.main.call_args.args[0]
         self.assertEqual(cmd[cmd.index("--providers") + 1], "claude")
         self.assertEqual(r.probe.call_count, 1)

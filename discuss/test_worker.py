@@ -251,7 +251,7 @@ class NativeProviderUsage(unittest.TestCase):
         self.assertIn("[1308]", lines[0])
         self.assertEqual(sum(line.startswith("OpenCode Go｜") for line in lines), 1)
         self.assertEqual(sum(line.startswith("智谱 GLM Coding Plan｜") for line in lines), 1)
-        self.assertIn("兼容路由（OpenCode）", lines)
+        self.assertIn("兼容路由（OpenCode）：✅ 可用", lines)
         self.assertTrue(lines[-1].startswith("短请求可用："))
 
 
