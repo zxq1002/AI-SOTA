@@ -1863,17 +1863,20 @@ class DeepSeekBalanceTests(unittest.TestCase):
         r = run({"advisor": glm}, [shot("zhipuai-coding-plan/glm-5.4", "限流，稍后可能不可用", 1)])
         self.assertEqual((r.result["code"], r.result["parsed"]["providers"]["OpenCode"]["level"]), (1, 1))
 
-        # 4. 认证失败、套餐到期与预检未完成记为不可用并保留原因，不让整次手工检查失败
+        # 4. 已完成的认证失败和套餐到期保留原因；任一席未完成则放弃整轮结果。
         for name, first, expected in (
                 ("auth-raw", shot("zhipuai-coding-plan/glm-5.4", "探测执行失败：上游认证失败或未登录：invalid api key", 2), "上游认证失败"),
                 ("auth-raised", RuntimeError("OpenCode 定向预检失败：上游认证失败或未登录：invalid api key"), "上游认证失败"),
-                ("expired", shot("zhipuai-coding-plan/glm-5.4", "探测返回错误：[1309][套餐已到期。]", 2), "套餐已到期"),
-                ("timeout", {"code": 5, "incomplete": True, "parsed": None}, "未完成")):
+                ("expired", shot("zhipuai-coding-plan/glm-5.4", "探测返回错误：[1309][套餐已到期。]", 2), "套餐已到期")):
             with self.subTest(name=name):
                 r = run({"advisor": glm}, [first])
                 entry = r.result["parsed"]["providers"]["OpenCode"]
                 self.assertEqual(entry["level"], 2)
                 self.assertTrue(any(expected in line for line in entry["lines"]))
+
+        r = run({"advisor": glm}, [{"code": 5, "incomplete": True, "parsed": None}])
+        r.main.assert_called_once()
+        self.assertEqual(r.result, {"code": 5, "incomplete": True})
 
         # 5. 只查 OpenCode：不跑主预检，也不取兼容路由的余额
         r = run({"advisor": glm}, [ok("zhipuai-coding-plan/glm-5.4")], providers=("opencode",))
