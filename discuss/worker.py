@@ -1212,7 +1212,7 @@ def line_text(line):
     found = balance_text(text)
     if found:
         return found
-    if text[:1] in ("✅", "⚠️", "⛔") and len(text) <= 40:
+    if re.fullmatch(r"(?:✅ 可用|⚠️ 有风险|⛔ 不可用|⛔ 额度(?:不足|耗尽|限流))", text):
         return text
     return ""
 
@@ -1246,6 +1246,10 @@ def clean_verdict(value):
         if str(name) == "OpenCode":
             lines = [line_text(x) for x in raw_lines[:20]]
             lines = [x for x in lines if x][:8]
+            # 上游诊断可能不含任何可安全投影的关键词；失败项仍要保留一条固定类别，
+            # 避免单 Runner 路径把“失败的探测”误判成缺少判定结构而直接报错。
+            if raw_lines and not lines and item["level"] >= 1:
+                lines = ["探测执行失败（未匹配业务分类）"]
         else:
             lines = [str(x)[:300] for x in raw_lines[:20]]
         details[str(name)[:40]] = {"level": item["level"], "lines": lines}
@@ -8617,7 +8621,9 @@ class Worker:
                         and not attrs.get("scope_error") and not attrs.get("incomplete")):
                     probe_detail = (attrs.get("details") or {}).get(target_detail)
                     if (isinstance(probe_detail, dict) and isinstance(probe_detail.get("level"), int)
-                            and probe_detail.get("lines")):
+                            and (probe_detail.get("lines") or probe_detail["level"] >= 1)):
+                        # 失败项即使清洗后没有可展示明细，也要合并 Provider 摘要与分类；
+                        # 只有“成功但无明细”仍按结构错误 fail-closed。
                         merged_detail = opencode_seat_result(
                             runner.get("modelId") or "OpenCode 席位", provider, usage,
                             probe_detail["level"], probe_detail.get("lines") or [])

@@ -1045,7 +1045,8 @@ class LiveDiscussionGroup(unittest.TestCase):
                  patch.object(w, "report"), patch.object(w, "sleep_until", side_effect=worker.Cancelled):
                 with self.assertRaises(worker.Cancelled):
                     w.run_interpretation_preflight(wd, binding)
-            files = [p for p in wd.rglob("*") if p.is_file()]
+            # 替身 CLI 源码本身含有哨兵（用于模拟上游回显），不属于待检查的共享产物。
+            files = [p for p in wd.rglob("*") if p.is_file() and p != cli]
             self.assertTrue(files, "预检应留下快照或审计文件")
             for path in files:
                 self.assertNotIn(sentinel, path.read_text(encoding="utf-8", errors="replace"), path)

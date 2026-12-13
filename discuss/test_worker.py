@@ -201,6 +201,19 @@ class NativeProviderUsage(unittest.TestCase):
         self.assertFalse(any(line.startswith("短请求可用：") for line in lines))
         self.assertTrue(any("超时" in line for line in lines))
 
+    def test_failed_probe_without_safe_detail_still_keeps_provider_summary(self):
+        # 原始诊断清洗后没有可投影明细时，仍要合并 Provider 摘要并按暂态复查；
+        # 不能让单 Runner 路径把失败的探测误判成“缺少判定结构”而直接报错。
+        usage = {"provider": "opencode-go", "status": "ok", "windows": [
+            {"id": "rolling", "usedPercent": 10, "resetsAt": None, "limited": False},
+            {"id": "weekly", "usedPercent": 10, "resetsAt": None, "limited": False},
+            {"id": "monthly", "usedPercent": 10, "resetsAt": None, "limited": False}]}
+        result = worker.opencode_seat_result("opencode-go/glm-5.3", "opencode-go", usage, 2, [])
+        self.assertEqual((result["level"], result["_category"]), (2, "transient"))
+        lines = worker.opencode_probe_lines([result])
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("OpenCode Go｜"))
+
     def test_short_request_env_failure_keeps_env_priority_over_usage_quota(self):
         usage = {"provider": "opencode-go", "status": "rate_limited", "windows": [
             {"id": "rolling", "usedPercent": 100, "resetsAt": 1765000000, "limited": True}]}
