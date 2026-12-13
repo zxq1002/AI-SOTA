@@ -1796,15 +1796,17 @@ def run_agent(cmd, timeout, cwd=None, input_text=None, env=None, user=None, canc
             cleanup_end = time.monotonic() + cleanup
             cleanup_started = True
             out, err = "", ""
+            contained = False
             try:
                 if scope:
                     scope.close(cleanup, deadline=cleanup_deadline)
                 else:
                     force_kill(p)
+                contained = True
             finally:
                 # 在短步长间重新读取截止，避免管道回收等待已被巡检缩短的旧租约。
                 try:
-                    while (left := _deadline_remaining(cleanup_deadline)) > 0:
+                    while contained and (left := _deadline_remaining(cleanup_deadline)) > 0:
                         try:
                             out, err = p.communicate(timeout=min(0.05, left))
                             break
@@ -8705,6 +8707,7 @@ class Worker:
         runner_type = runner.get("runnerType")
         if runner_type not in ("claude", "codex", "agy", "opencode"):
             raise RuntimeError("翻译解读执行器无效")
+        target_detail = PREFLIGHT_PROVIDERS[runner_type]
         # 旧分栏快照可能只有短模型 ID + upstreamProviderId：在席位计划、用量路由、
         # OPENCODE_SPECS 与实际短请求中统一使用同一份规范化完整派发 ID。
         if runner_type == "opencode":
@@ -8718,6 +8721,7 @@ class Worker:
         # 自动 scoped 阶段的 attempt_deadline 也会以 manual 形式传入；预算耗尽不是管理员取消，
         # 必须返回未完成让外层按 RECHECK_SEC 复查，不能冒泡 Cancelled 结束议题。
         auto_budget = bool(manual and manual.get("auto"))
+        report_incomplete = auto_budget or (manual is not None and runner_type == "opencode")
         script = HOME / "scripts" / "quota-preflight.sh"
         if not script.is_file():
             raise RuntimeError("讨论组项目缺少 scripts/quota-preflight.sh，无法执行定向额度预检")
@@ -8732,8 +8736,8 @@ class Worker:
         if manual and manual.get("deadline"):
             remaining = self._manual_remaining(manual.get("deadline"))
             if remaining <= 0.5:
-                if auto_budget and not cancel_check():
-                    return {"code": 5, "target": PREFLIGHT_PROVIDERS[runner_type],
+                if report_incomplete and not cancel_check():
+                    return {"code": 5, "target": target_detail,
                             "incomplete": True, "parsed": None}
                 raise Cancelled()
             run_part, probe_cleanup = _probe_budget(remaining)
@@ -8749,8 +8753,8 @@ class Worker:
         except subprocess.TimeoutExpired as exc:
             if cancel_check():
                 raise Cancelled() from exc
-            if auto_budget:
-                return {"code": 5, "target": PREFLIGHT_PROVIDERS[runner_type],
+            if report_incomplete:
+                return {"code": 5, "target": target_detail,
                         "incomplete": True, "parsed": None}
             raise RuntimeError(f"无法在模型用户环境检查 {binary}：超时") from None
         except (OSError, subprocess.SubprocessError) as exc:
@@ -8767,7 +8771,6 @@ class Worker:
         safe_write(wd, "sota", "interp-seats.json", data=json.dumps(seats_doc, ensure_ascii=False))
         safe_write(wd, "sota", "interp-plan.json", data=json.dumps(plan, ensure_ascii=False))
         result_file = wd / "sota" / "interp-preflight.json"
-        target_detail = PREFLIGHT_PROVIDERS[runner_type]
 
         def publish_snapshot():
             """范围、席位与机型校验通过后，再按目标最终等级发布一次自动快照。"""
@@ -8885,7 +8888,7 @@ class Worker:
                     if manual:
                         remaining = self._manual_remaining(manual.get("deadline"))
                         if remaining <= 0.5:
-                            if auto_budget and not cancel_check():
+                            if report_incomplete and not cancel_check():
                                 return {"code": 5, "target": target_detail,
                                         "incomplete": True, "parsed": None}
                             raise Cancelled()
@@ -8944,6 +8947,12 @@ class Worker:
                         and not attrs.get("incomplete")):
                     # stdout 可能含锁定脚本对合成计划的「不建议开始」；结论以目标最终等级为准。
                     snapshot_parsed["conclusion"] = PREFLIGHT_CONCLUSION[snapshot_code]
+                    detail = (attrs.get("details") or {}).get(target_detail)
+                    if detail and detail.get("_category") == "quota":
+                        # 单席快照也用完整额度证据生成文案，结构化字段移除后仍能区分未知恢复时间。
+                        snapshot_parsed["providers"] = {**snapshot_parsed["providers"], target_detail: {
+                            **detail, "lines": opencode_probe_lines([detail]),
+                        }}
                 round_snapshot = merge_preflight_snapshot(None, snapshot_parsed,
                                                           checked_providers=[target_detail],
                                                           at=now_iso(), stage="interpret", code=snapshot_code)

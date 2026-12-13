@@ -1161,7 +1161,7 @@ class InterpretationPreflightTest(unittest.TestCase):
                 "upstreamProviderId": "opencode-go", "routeId": "native"}
 
     def run_native_usage_case(self, usage, wait=False, runner=None, snapshot_code=0,
-                              config_level=0, stdout="结论：可以开始\n"):
+                              config_level=0, stdout="结论：可以开始\n", short_line=None, manual=None):
         calls = []
         runner = runner or self.native_runner()
         normalized = worker.opencode_model_provider(runner)[1] or runner.get("modelId")
@@ -1176,9 +1176,9 @@ class InterpretationPreflightTest(unittest.TestCase):
                 "providers": ["opencode"], "seat_level": 0, "quota_level": 0,
                 "config_level": config_level, "overall": max(config_level, 0),
                 "opencode_specs": [normalized],
-                "details": {"OpenCode": {"level": 0, "lines": [
+                "details": {"OpenCode": {"level": 2 if short_line else 0, "lines": [
                     f"本轮 OpenCode 席位机型：{normalized}",
-                    f"机型 {normalized}：短请求探测成功（仅验证可用性，无法得知剩余量）"]}},
+                    f"机型 {normalized}：" + (short_line or "短请求探测成功（仅验证可用性，无法得知剩余量）")]}},
             }), encoding="utf-8")
             return subprocess.CompletedProcess(cmd, snapshot_code, stdout, "")
 
@@ -1194,7 +1194,9 @@ class InterpretationPreflightTest(unittest.TestCase):
                 with self.assertRaises(worker.Cancelled):
                     w.run_interpretation_preflight(self.wd, runner)
             else:
-                w.run_interpretation_preflight(self.wd, runner)
+                result = w.run_interpretation_preflight(self.wd, runner, manual=manual)
+                if manual:
+                    return result["snapshot"]
         return w, calls, sleep, query, seats_builder
 
     def test_native_usage_high_percent_still_runs_short_request_and_stays_risk(self):
@@ -1221,6 +1223,23 @@ class InterpretationPreflightTest(unittest.TestCase):
         self.assertIn("额度耗尽", lines[0])
         self.assertIn("重置", lines[0])
         self.assertNotIn("⛔", lines[1], "Provider 摘要不得携带阻塞标记")
+
+    def test_native_single_runner_snapshot_preserves_complete_quota_evidence(self):
+        now = int(time.time() // 60 * 60)
+        early, late = now + 3600, now + 7200
+        short_line = "探测执行失败：[1308] 已达到使用上限，" + worker.format_usage_reset(late)
+        for go_reset, expected in ((None, None), (early, late)):
+            usage = {"status": "rate_limited", "reason": "http_429", "limitResets": [go_reset], "windows": []}
+            for manual in (None, {"deadline": time.monotonic() + 120}):
+                with self.subTest(go_reset=go_reset, manual=bool(manual)):
+                    result = self.run_native_usage_case(usage, wait=not manual, snapshot_code=2,
+                                                        short_line=short_line, manual=manual)
+                    snapshot = result if manual else result[0].preflight
+                    entry = snapshot["providers"]["OpenCode"]
+                    self.assertNotIn("_blocking_reset", entry)
+                    self.assertEqual(worker.preflight_resume_at(snapshot, now=now), expected)
+                    self.assertIn(worker.format_usage_reset(late) if expected else "恢复时间未知", entry["lines"][0])
+                    self.assertNotIn(worker.format_usage_reset(early), entry["lines"][0])
 
     def test_native_usage_recomputes_snapshot_conclusion_despite_synthetic_script_output(self):
         # 合成席位计划的插件配置项会让锁定脚本退出 2 并输出「不建议开始/有风险」；
