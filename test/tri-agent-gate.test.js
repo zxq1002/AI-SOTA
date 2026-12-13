@@ -5359,6 +5359,67 @@ test('tri-agent-notify 与工作流接线：design_handoff_failed 无 PushPlus �
   assert.match(notifyStep.run, /notify design_handoff_failed "\$stage"/);
 });
 
+test('tri-agent-notify：未配置 PushPlus 时 CI 硬停仍写 PR 评论并按 SHA 去重', async (t) => {
+  const savedToken = process.env.TRI_AGENT_PUSHPLUS_TOKEN;
+  delete process.env.TRI_AGENT_PUSHPLUS_TOKEN;
+  t.after(() => {
+    if (savedToken === undefined) delete process.env.TRI_AGENT_PUSHPLUS_TOKEN;
+    else process.env.TRI_AGENT_PUSHPLUS_TOKEN = savedToken;
+  });
+  const repo = 'zxq1002/AI-SOTA';
+  const runId = '4242';
+  const runUrl = `https://github.com/${repo}/actions/runs/${runId}`;
+  const comments = [];
+  const api = {
+    repo,
+    async listIssueComments() {
+      return comments;
+    },
+    async commentIssue(target, body) {
+      comments.push({ id: comments.length + 1, user: { type: 'Bot', login: 'github-actions[bot]' }, body, target });
+    },
+  };
+  const cases = [
+    ['ci_wait_failed', 'CI 等待未取得通过结论（Fail-Closed）'],
+    ['ci_sensitive_failed', 'CI 敏感信息扫描失败（硬停）'],
+    ['ci_non_fixable_failed', 'CI 基础设施或未知失败（硬停）'],
+    ['ci_fix_exhausted', '本轮连续 CI 自动修复已达上限（2/2）'],
+  ];
+  for (const [index, [kind, title]] of cases.entries()) {
+    const first = await notifyAutomation({
+      api, kind, phase: 'code', stage: 'build', pr: 231, sha: SHA, runId, notifier: null,
+    });
+    assert.equal(first, true, `${kind} 应在无 PushPlus 时仍写评论`);
+    assert.equal(comments.length, index + 1);
+    const comment = comments.at(-1);
+    assert.equal(comment.target, 231, `${kind} 应评论在 PR 上`);
+    const body = comment.body;
+    assert.ok(body.startsWith(`<!-- tri-agent-alert:${kind}:${SHA} -->`), body);
+    assert.ok(body.includes(title), body);
+    assert.ok(body.includes(`[运行记录](${runUrl})`), body);
+    assert.ok(!body.includes('undefined'), body);
+    const second = await notifyAutomation({
+      api, kind, phase: 'code', stage: 'build', pr: 231, sha: SHA, runId, notifier: null,
+    });
+    assert.equal(second, false, `${kind} 同一 SHA 不得重复评论`);
+  }
+  // 未显式传入 notifier 时使用默认通知器：未设置 token 仍应退回评论登记。
+  const defaultRunId = '4343';
+  const defaultResult = await notifyAutomation({
+    api, kind: 'ci_fix_exhausted', phase: 'code', stage: 'build', pr: 231, sha: 'c'.repeat(40), runId: defaultRunId,
+  });
+  assert.equal(defaultResult, true, '默认通知器在无 token 时也应写评论');
+  assert.equal(comments.length, cases.length + 1);
+  assert.equal(comments.at(-1).target, 231);
+  assert.ok(comments.at(-1).body.includes(`[运行记录](https://github.com/${repo}/actions/runs/${defaultRunId})`));
+  // 非 CI 硬停类别沿用原策略：没有 PushPlus 时不写评论。
+  const ignored = await notifyAutomation({
+    api, kind: 'login_required', phase: 'code', stage: 'build', pr: 231, sha: SHA, runId, notifier: null,
+  });
+  assert.equal(ignored, false);
+  assert.equal(comments.length, cases.length + 1);
+});
+
 test('PR #178 复审回归 1：普通双审通过 Design PR 先读回执并直接交接 suggestions，不受评论接口 503 阻塞', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-handoff-comments503-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
