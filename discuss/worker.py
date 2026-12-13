@@ -1089,7 +1089,11 @@ if standalone != "1":
 cli = shutil.which("opencode", path=env.get("PATH"))
 if not cli:
     sys.exit("缺少 OpenCode 命令")
-version = subprocess.run([cli, "--version"], env=env, capture_output=True, text=True, timeout=20)
+try:
+    version = subprocess.run([cli, "--version"], env=env, capture_output=True, text=True, timeout=20)
+except subprocess.TimeoutExpired:
+    # 锁定脚本尚未启动，外层按退出码 5 识别整次预检未完成。
+    sys.exit(5)
 major = re.search(pattern, version.stdout + "\n" + version.stderr, re.I)
 if version.returncode or not major:
     sys.exit("无法核验 OpenCode 版本，拒绝启动定向探测")

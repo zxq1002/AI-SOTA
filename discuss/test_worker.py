@@ -1115,7 +1115,7 @@ class ManualPreflight(unittest.TestCase):
             job = {"id": "oc", "token": "t", "generation": "g", "mode": "discussion", "stage": "council",
                    "discussionConfigKey": "cfg", "targetProviders": ["opencode"],
                    "modelConfig": {"protocol": 2}, "leaseRemainingSec": 100}
-            for level in (0, 2):
+            for level, source in ((0, "outer"), (2, "outer"), (0, "wrapper"), (2, "wrapper")):
                 w = self.make_worker()
                 old = w.preflight = {"providers": {"OpenCode": {"level": 0, "lines": ["上次有效"]}}}
                 version_calls = []
@@ -1123,10 +1123,24 @@ class ManualPreflight(unittest.TestCase):
                 def agent(cmd, timeout, **kwargs):
                     if cmd[-1].startswith("command -v "):
                         version_calls.append(cmd)
-                        if len(version_calls) == 2:
+                        if len(version_calls) == 2 and source == "outer":
                             self.assertFalse(kwargs["cancelled"](), "版本探测超时期间租约仍有效")
                             raise subprocess.TimeoutExpired(cmd, timeout)
                         return subprocess.CompletedProcess(cmd, 0, "2.5.1\n", "")
+                    if len(version_calls) == 2:
+                        # 运行实际模型侧入口，用子进程替身瞬时触发内部的 --version 超时。
+                        self.assertFalse(kwargs["cancelled"](), "包装器超时时租约仍有效")
+                        timeout_version = """
+import subprocess, sys
+from unittest.mock import patch
+
+source = sys.argv.pop(1)
+with patch("shutil.which", return_value="/fixture/opencode"), patch(
+        "subprocess.run", side_effect=subprocess.TimeoutExpired(["opencode", "--version"], 20)):
+    exec(source, {})
+"""
+                        return subprocess.run([sys.executable, "-I", "-c", timeout_version, *cmd[3:]],
+                                              env=kwargs["env"], capture_output=True, text=True, timeout=5)
                     path = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("QUOTA_RESULT_FILE="))
                     line = "⛔ 额度限流" if level == 2 else "短请求探测成功"
                     Path(path).write_text(json.dumps({
@@ -1136,7 +1150,7 @@ class ManualPreflight(unittest.TestCase):
                     }))
                     return subprocess.CompletedProcess(cmd, level, "", "")
 
-                with self.subTest(first_level=level), patch.object(w, "_manual_lease_active", return_value=True), \
+                with self.subTest(first_level=level, version_probe=source), patch.object(w, "_manual_lease_active", return_value=True), \
                         patch.object(w, "check_shared_ready", return_value=None), \
                         patch.object(w, "_manual_prepare_opencode", return_value=None), \
                         patch.object(worker, "configured_seats", return_value={}), \
