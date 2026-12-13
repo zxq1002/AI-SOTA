@@ -2708,8 +2708,6 @@ def opencode_probe_lines(results, base_lines=()):
             for line in details:
                 if line not in lines:
                     lines.append(line)
-        if not lines and ok_models:
-            lines.append("可用席位：" + "、".join(ok_models))
         for line in base:
             if line not in lines:
                 lines.append(line)

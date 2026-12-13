@@ -483,7 +483,9 @@ def _usage_http_json(url, token, deadline):
                 if left <= 0:
                     raise QueryFailed('timeout')
                 _usage_read_timeout(response, left)
-                chunk = response.read(8192)
+                # read1 每次至多触发一次底层读取，避免慢速滴流让缓冲读取一直等到
+                # 请求的字节数或连接关闭，从而绕过上面的绝对截止。
+                chunk = response.read1(8192)
                 if not chunk:
                     break
                 data.extend(chunk)
