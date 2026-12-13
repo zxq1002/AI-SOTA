@@ -808,6 +808,7 @@ class LiveDiscussionGroup(unittest.TestCase):
         seats_file.write_text(json.dumps(seats_doc, ensure_ascii=False), encoding="utf-8")
         with tempfile.TemporaryDirectory(dir=self.box.base) as tmp:
             wd = Path(tmp)
+            (wd / "sota").mkdir()
             log = wd / "opencode-calls.json"
             cli = wd / "opencode"
             cli.write_text(

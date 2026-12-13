@@ -1058,6 +1058,19 @@ _INTERPRETATION_ENV_KEYS = (
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",
 )
+# 锁定脚本生成/核对席位计划所需的非敏感控制变量。它们不属于模型登录凭据，
+# 但必须穿过切换 UID 后的环境白名单，否则仅 OpenCode 阶段会在席位计划生成时报
+# COUNCIL_ORCH/QUOTA_GLOBAL_CONFIG 缺失，被误判为环境故障。
+_PREFLIGHT_CONTROL_ENV_KEYS = (
+    "COUNCIL_ORCH", "COUNCIL_DRYRUN_TIMEOUT", "COUNCIL_PREFLIGHT_TIMEOUT", "COUNCIL_RUN_TIMEOUT",
+    "QUOTA_GLOBAL_CONFIG", "CODEX_SESSIONS_DIR",
+)
+
+
+def preflight_control_assignments():
+    return [f"{key}={os.environ[key]}" for key in _PREFLIGHT_CONTROL_ENV_KEYS if os.environ.get(key)]
+
+
 _OPENCODE_VERSION_PATTERN = r"(?<![0-9.])v?(\d+)\.\d+"
 _INTERPRETATION_EXEC = r"""
 import os, re, shlex, shutil, subprocess, sys, tempfile
@@ -2984,10 +2997,9 @@ def _opencode_failure_text(result):
         if preflight_line_category(line, allow_codes=True) in ("env", "quota", "transient") \
                 or BLOCK_LINE_RE.search(line) or "失败" in line or "未完成" in line or "超时" in line:
             return line if model in line else f"机型 {model}：{line}"[:300]
-    if lines:
-        line = lines[0]
-        return line if model in line else f"机型 {model}：{line}"[:300]
-    return f"机型 {model}：检查未通过"
+    # 只有 Provider 摘要等非失败明细时不得凭空生成失败原因，否则摘要会被重复成
+    # “机型 x：<摘要> + <摘要>”，挤占失败原因与行数预算。
+    return ""
 
 
 def opencode_probe_lines(results, base_lines=()):
@@ -8725,7 +8737,8 @@ class Worker:
                     script_cmd = [sys.executable, "-I", "-c", _PREFLIGHT_SANITIZE_EXEC,
                                   str(result_file), *script_cmd]
                 args = interpretation_agent_command(
-                    script_cmd, assignments, standalone_opencode=runner_type == "opencode")
+                    script_cmd, assignments + preflight_control_assignments(),
+                    standalone_opencode=runner_type == "opencode")
                 if cancel_check():
                     raise Cancelled()
                 try:
@@ -10141,7 +10154,7 @@ class Worker:
                     if manual and manual.get("tmpdir"):
                         launch.insert(1, f"TMPDIR={manual['tmpdir']}")
                     if manual and "opencode" in manual.get("providers", ()):
-                        assignments = ["SOTA_PREFLIGHT_MANUAL=1"]
+                        assignments = ["SOTA_PREFLIGHT_MANUAL=1", *preflight_control_assignments()]
                         if manual.get("opencode_wrapper"):
                             assignments.append(f"SOTA_OPENCODE_WRAPPER={manual['opencode_wrapper']}")
                         if manual.get("tmpdir"):
@@ -10153,8 +10166,10 @@ class Worker:
                         launch = self._native_preflight_launch(launch, result_file)
                         # 自动 scoped 的仅 OpenCode 结构检查同样必须经切换 UID 后的环境白名单：
                         # agent.env 的 OPENCODE_API_KEY、QUOTA_OPENCODE_API_KEY 或余额文件不能触发
-                        # 锁定脚本自己的用量 GET，也不能把其他账户快照带进本轮。
-                        launch = interpretation_agent_command(launch, [], standalone_opencode=True)
+                        # 锁定脚本自己的用量 GET，也不能把其他账户快照带进本轮；席位计划所需的
+                        # 非敏感控制变量单独列入白名单。
+                        launch = interpretation_agent_command(
+                            launch, preflight_control_assignments(), standalone_opencode=True)
                     r = run_agent(launch, timeout=timeout_sec, cwd=str(HOME), env=child,
                                   cancelled=(manual.get("cancelled") if manual else None),
                                   cleanup_timeout=cleanup_timeout)

@@ -130,13 +130,15 @@ class Preflight(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, "-I", "-c", worker._PREFLIGHT_SANITIZE_EXEC, str(out), "bash", str(script)],
                 capture_output=True, text=True, timeout=30)
-            return proc, out
+            # 临时目录在返回后即删除，必须在 with 内读取判定内容。
+            content = out.read_text(encoding="utf-8") if out.is_file() else None
+            return proc, content
 
     def test_sanitizer_missing_raw_result_on_timeout_stays_incomplete(self):
         # 锁定脚本超时退出 5 且未写 result.json：不能因 FileNotFoundError 改写成 3（环境故障）。
-        proc, out = self.run_sanitizer("true", 5)
+        proc, content = self.run_sanitizer("true", 5)
         self.assertEqual(proc.returncode, 5, proc.stderr)
-        value = json.loads(out.read_text(encoding="utf-8"))
+        value = json.loads(content)
         self.assertEqual((value.get("exit_code"), value.get("status"), value.get("incomplete")),
                          (5, "interrupted", True))
         self.assertIsNotNone(worker.parse_preflight_verdict(json.dumps(value)))
@@ -151,10 +153,10 @@ class Preflight(unittest.TestCase):
                 "机型 opencode-go/glm-5.3：探测失败或额度未知：额度",
             ]}},
         })
-        proc, out = self.run_sanitizer(
+        proc, content = self.run_sanitizer(
             "cat > \"$QUOTA_RESULT_FILE\" <<'JSON'\n" + payload + "\nJSON", 5)
         self.assertEqual(proc.returncode, 5, proc.stderr)
-        value = json.loads(out.read_text(encoding="utf-8"))
+        value = json.loads(content)
         self.assertEqual(value["exit_code"], 5)
         self.assertEqual(value["status"], "timeout")
         self.assertIs(value["incomplete"], True)
