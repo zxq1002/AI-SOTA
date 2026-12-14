@@ -1,0 +1,442 @@
+// 测试镜像指纹、锁文件校验、受控工作流契约与隔离容器入口回归测试
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { load as parseYaml, CORE_SCHEMA } from 'js-yaml';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const FINGERPRINT_SCRIPT = join(ROOT, 'scripts', 'builder-test', 'fingerprint.py');
+const DOCKERFILE_PATH = join(ROOT, 'scripts', 'builder-test', 'Dockerfile');
+const WORKFLOW_PATH = join(ROOT, '.github', 'workflows', 'test-image.yml');
+
+function runPy(args, { cwd = ROOT } = {}) {
+  return spawnSync('python3', ['-I', FINGERPRINT_SCRIPT, ...args], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+}
+
+function copyFingerprintInputs(targetDir) {
+  for (const rel of [
+    'package.json',
+    'package-lock.json',
+    'scripts/vendor.mjs',
+    'scripts/builder-test/Dockerfile',
+    'scripts/builder-test/fingerprint.py',
+  ]) {
+    const dst = join(targetDir, rel);
+    mkdirSync(dirname(dst), { recursive: true });
+    cpSync(join(ROOT, rel), dst);
+  }
+}
+
+function extractEmbeddedContainerRun() {
+  const dockerfile = readFileSync(DOCKERFILE_PATH, 'utf8');
+  const m = dockerfile.match(/COPY <<'PY' \/usr\/local\/lib\/ai-sota-test\/container-run\.py\n([\s\S]*?)\nPY\n/);
+  assert.ok(m, 'Dockerfile 必须内嵌 /usr/local/lib/ai-sota-test/container-run.py');
+  return m[1] + '\n';
+}
+
+test('指纹计算：仅递增项目版本保持不变，逐项变更依赖与构建输入必变', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ai-sota-fp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  copyFingerprintInputs(dir);
+
+  const baseRes = runPy(['compute', '--root', dir]);
+  assert.equal(baseRes.status, 0, baseRes.stderr);
+  const baseHash = baseRes.stdout.trim();
+  assert.match(baseHash, /^[0-9a-f]{64}$/);
+
+  // 1. 纯版本递增（package.json、package-lock.json 顶层和 packages[''].version 同步）不改变指纹
+  const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+  pkg.version = '9.9.9';
+  lock.version = '9.9.9';
+  lock.packages[''].version = '9.9.9';
+  writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
+  writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock, null, 2) + '\n');
+
+  const bumpedRes = runPy(['compute', '--root', dir]);
+  assert.equal(bumpedRes.status, 0, bumpedRes.stderr);
+  assert.equal(bumpedRes.stdout.trim(), baseHash, '仅递增项目自身版本应命中同一指纹');
+
+  // 2. 逐项修改构建输入均必须产生新指纹
+  const mutateAndExpectChanged = (label, mutate) => {
+    const work = mkdtempSync(join(tmpdir(), 'ai-sota-fp-mut-'));
+    t.after(() => rmSync(work, { recursive: true, force: true }));
+    copyFingerprintInputs(work);
+    mutate(work);
+    const res = runPy(['compute', '--root', work]);
+    assert.equal(res.status, 0, `${label} 应正常计算指纹: ${res.stderr}`);
+    assert.notEqual(res.stdout.trim(), baseHash, `${label} 变化时必须改变指纹`);
+  };
+
+  mutateAndExpectChanged('dependencies 版本', (w) => {
+    const p = JSON.parse(readFileSync(join(w, 'package.json'), 'utf8'));
+    p.dependencies.fastify = '^5.99.0';
+    writeFileSync(join(w, 'package.json'), JSON.stringify(p, null, 2) + '\n');
+  });
+
+  mutateAndExpectChanged('package-lock integrity', (w) => {
+    const l = JSON.parse(readFileSync(join(w, 'package-lock.json'), 'utf8'));
+    const firstPkgKey = Object.keys(l.packages).find((k) => k && l.packages[k]?.integrity);
+    assert.ok(firstPkgKey);
+    l.packages[firstPkgKey].integrity = 'sha512-changed-integrity-probe==';
+    writeFileSync(join(w, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
+  });
+
+  mutateAndExpectChanged('overrides 配置', (w) => {
+    const p = JSON.parse(readFileSync(join(w, 'package.json'), 'utf8'));
+    p.overrides = { ...(p.overrides || {}), 'lodash-es': '^4.99.0' };
+    writeFileSync(join(w, 'package.json'), JSON.stringify(p, null, 2) + '\n');
+  });
+
+  mutateAndExpectChanged('package.json scripts', (w) => {
+    const p = JSON.parse(readFileSync(join(w, 'package.json'), 'utf8'));
+    p.scripts.postinstall = 'node scripts/vendor.mjs && echo probe';
+    writeFileSync(join(w, 'package.json'), JSON.stringify(p, null, 2) + '\n');
+  });
+
+  mutateAndExpectChanged('scripts/vendor.mjs', (w) => {
+    writeFileSync(join(w, 'scripts/vendor.mjs'), readFileSync(join(w, 'scripts/vendor.mjs'), 'utf8') + '\n// bump\n');
+  });
+
+  mutateAndExpectChanged('scripts/builder-test/Dockerfile', (w) => {
+    writeFileSync(
+      join(w, 'scripts/builder-test/Dockerfile'),
+      readFileSync(join(w, 'scripts/builder-test/Dockerfile'), 'utf8') + '\n# bump\n',
+    );
+  });
+
+  mutateAndExpectChanged('scripts/builder-test/fingerprint.py', (w) => {
+    writeFileSync(
+      join(w, 'scripts/builder-test/fingerprint.py'),
+      readFileSync(join(w, 'scripts/builder-test/fingerprint.py'), 'utf8') + '\n# bump\n',
+    );
+  });
+
+  mutateAndExpectChanged('安全 .npmrc 配置', (w) => {
+    writeFileSync(join(w, '.npmrc'), 'fund=false\npackage-lock=true\nregistry=https://registry.npmjs.org/\n');
+  });
+});
+
+test('指纹拒绝非法 JSON、版本不一致、缺失文件、符号链接及不安全 .npmrc', (t) => {
+  const expectRejected = (label, setup) => {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-sota-fp-bad-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    copyFingerprintInputs(dir);
+    setup(dir);
+    const res = runPy(['compute', '--root', dir]);
+    assert.notEqual(res.status, 0, `${label} 必须被拒绝`);
+  };
+
+  expectRejected('根版本与锁文件不一致', (dir) => {
+    const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    pkg.version = '2.0.0';
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
+  });
+
+  expectRejected('packages[""].version 不一致', (dir) => {
+    const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+    lock.packages[''].version = '2.0.0';
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock, null, 2) + '\n');
+  });
+
+  expectRejected('JSON 重复键', (dir) => {
+    writeFileSync(join(dir, 'package.json'), '{"name":"ai-sota","version":"1.0.0","version":"1.0.0"}\n');
+  });
+
+  expectRejected('JSON NaN 常量', (dir) => {
+    writeFileSync(join(dir, 'package.json'), '{"name":"ai-sota","version":"1.0.0","bad":NaN}\n');
+  });
+
+  expectRejected('缺少 scripts/vendor.mjs', (dir) => {
+    rmSync(join(dir, 'scripts/vendor.mjs'));
+  });
+
+  expectRejected('输入文件符号链接', (dir) => {
+    rmSync(join(dir, 'scripts/vendor.mjs'));
+    symlinkSync('/etc/passwd', join(dir, 'scripts/vendor.mjs'));
+  });
+
+  for (const [label, line] of [
+    ['私有认证令牌', '//registry.npmjs.org/:_authToken=dummy-value\n'],
+    ['私有源地址', 'registry=https://private.registry.invalid/\n'],
+    ['自定义 script-shell', 'script-shell=/bin/sh\n'],
+    ['环境变量展开', 'save-exact=${NPM_ENV_VAR}\n'],
+    ['CA 证书覆盖', 'ca=/etc/ssl/custom.pem\n'],
+  ]) {
+    expectRejected(`不安全 .npmrc (${label})`, (dir) => {
+      writeFileSync(join(dir, '.npmrc'), line);
+    });
+  }
+});
+
+test('锁文件格式校验与三方一致性比较（含防假绿场景）', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ai-sota-lock-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const hashA = 'a'.repeat(64);
+  const hashB = 'b'.repeat(64);
+  const hashC = 'c'.repeat(64);
+  const validLock = `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test@sha256:${hashA}\nDEPS_HASH=${hashA}\n`;
+  const lockFile = join(dir, 'test-image.lock');
+  writeFileSync(lockFile, validLock);
+
+  const matchRes = runPy(['check-lock', '--lock-file', lockFile, '--frozen-hash', hashA, '--main-hash', hashA]);
+  assert.equal(matchRes.status, 0, matchRes.stderr);
+  assert.equal(JSON.parse(matchRes.stdout).status, 'MATCH');
+
+  const unmergedRes = runPy(['check-lock', '--lock-file', lockFile, '--frozen-hash', hashB, '--main-hash', hashA]);
+  assert.equal(unmergedRes.status, 2);
+  assert.deepEqual(
+    { status: JSON.parse(unmergedRes.stdout).status, reason: JSON.parse(unmergedRes.stdout).reason },
+    { status: 'DEPENDENCY_MISMATCH', reason: 'unmerged_dependency_change' },
+  );
+
+  const behindRes = runPy(['check-lock', '--lock-file', lockFile, '--frozen-hash', hashB, '--main-hash', hashB]);
+  assert.equal(behindRes.status, 2);
+  assert.deepEqual(
+    { status: JSON.parse(behindRes.stdout).status, reason: JSON.parse(behindRes.stdout).reason },
+    { status: 'DEPENDENCY_MISMATCH', reason: 'lock_behind_main' },
+  );
+
+  // 关键防假绿：旧分支（frozen == lock）遇上已更新的 main（main != lock）不得报告通过
+  const staleRes = runPy(['check-lock', '--lock-file', lockFile, '--frozen-hash', hashA, '--main-hash', hashC]);
+  assert.equal(staleRes.status, 2);
+  assert.deepEqual(
+    { status: JSON.parse(staleRes.stdout).status, reason: JSON.parse(staleRes.stdout).reason },
+    { status: 'DEPENDENCY_MISMATCH', reason: 'stale_branch_against_main' },
+  );
+
+  const badLocks = [
+    ['tag 引用', `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test:latest\nDEPS_HASH=${hashA}\n`],
+    ['错误仓库名', `IMAGE_DIGEST=ghcr.io/other/ai-sota-test@sha256:${hashA}\nDEPS_HASH=${hashA}\n`],
+    ['大写十六进制', `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test@sha256:${'A'.repeat(64)}\nDEPS_HASH=${hashA}\n`],
+    ['多余键', `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test@sha256:${hashA}\nDEPS_HASH=${hashA}\nEXTRA=1\n`],
+    ['重复键', `DEPS_HASH=${hashA}\nDEPS_HASH=${hashA}\n`],
+    ['shell 命令注入', `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test@sha256:${hashA}\nDEPS_HASH=$(id)\n`],
+    ['引号或 export', `export IMAGE_DIGEST="ghcr.io/zxq1002/ai-sota-test@sha256:${hashA}"\nDEPS_HASH=${hashA}\n`],
+  ];
+  for (const [label, content] of badLocks) {
+    const badPath = join(dir, 'bad.lock');
+    writeFileSync(badPath, content);
+    const badRes = runPy(['check-lock', '--lock-file', badPath, '--frozen-hash', hashA, '--main-hash', hashA]);
+    assert.equal(badRes.status, 3, `非法锁 (${label}) 必须返回 LOCK_UNAVAILABLE`);
+    assert.equal(JSON.parse(badRes.stdout).status, 'LOCK_UNAVAILABLE');
+  }
+
+  const missingRes = runPy(['check-lock', '--lock-file', join(dir, 'missing.lock'), '--frozen-hash', hashA, '--main-hash', hashA]);
+  assert.equal(missingRes.status, 3);
+  assert.equal(JSON.parse(missingRes.stdout).status, 'LOCK_UNAVAILABLE');
+});
+
+test('workflow 触发路径与 fingerprint 输入集合严格相等且遵循受控构建约束', () => {
+  const manifestRes = runPy(['manifest']);
+  assert.equal(manifestRes.status, 0, manifestRes.stderr);
+  const manifest = JSON.parse(manifestRes.stdout);
+
+  const workflowRaw = readFileSync(WORKFLOW_PATH, 'utf8');
+  const wf = parseYaml(workflowRaw, { schema: CORE_SCHEMA });
+
+  assert.deepEqual(wf.on.push.branches, ['main']);
+  const wfPaths = [...wf.on.push.paths].sort();
+  const fpPaths = [...manifest.all].sort();
+  assert.deepEqual(wfPaths, fpPaths, 'workflow 触发路径集合必须与 fingerprint 输入集合完全一致');
+  assert.ok(!wfPaths.includes('.github/test-image.lock'), '单改锁文件不得触发再次构建');
+
+  assert.deepEqual(wf.permissions, { contents: 'read', packages: 'write' });
+  assert.equal(wf.concurrency.cancel_in_progress ?? wf.concurrency['cancel-in-progress'], false);
+
+  for (const match of workflowRaw.matchAll(/uses:\s*([^\s#]+)/g)) {
+    assert.match(match[1], /@[0-9a-f]{40}$/, `Action ${match[1]} 必须固定到 40 位提交 SHA`);
+  }
+  assert.ok(!workflowRaw.includes('--build-arg'), '不得使用隐式 --build-arg');
+  assert.match(workflowRaw, /refs\/heads\/main/);
+  assert.match(workflowRaw, /构建输入尚未齐备/);
+  assert.match(workflowRaw, /git ls-remote/);
+  assert.match(workflowRaw, /test-all/);
+
+  const dockerfileRaw = readFileSync(DOCKERFILE_PATH, 'utf8');
+  assert.ok(!/^\s*ARG\b/im.test(dockerfileRaw), '测试 Dockerfile 禁止 ARG 构建参数');
+  const fromLines = dockerfileRaw.match(/^FROM\s+.+$/gm) || [];
+  assert.equal(fromLines.length, 2);
+  for (const line of fromLines) {
+    assert.match(line, /^FROM --platform=linux\/amd64 node@sha256:[0-9a-f]{64}(\s+AS\s+\w+)?$/);
+  }
+  assert.match(dockerfileRaw, /npm ci --ignore-scripts/);
+  assert.match(dockerfileRaw, /scripts\/vendor\.mjs/);
+  assert.match(dockerfileRaw, /mermaid\.min\.js/);
+  assert.match(dockerfileRaw, /^USER node$/m);
+});
+
+test('容器内执行入口：路径白名单、全量测试枚举、ESM 语法检查与无 Git 夹具语义', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ai-sota-crun-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const scriptPath = join(dir, 'container_run.py');
+  writeFileSync(scriptPath, extractEmbeddedContainerRun(), 'utf8');
+  const compile = spawnSync('python3', ['-I', '-m', 'py_compile', scriptPath], { encoding: 'utf8' });
+  assert.equal(compile.status, 0, compile.stderr);
+
+  // 1. 路径校验正反例 + test-all 文件枚举与 package.json 一致
+  const pkgScriptsTest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).scripts.test;
+  assert.equal(pkgScriptsTest, 'node --test test/*.test.js');
+  const expectedTestFiles = readdirSync(join(ROOT, 'test'))
+    .filter((f) => !f.startsWith('.') && f.endsWith('.test.js'))
+    .sort()
+    .map((f) => `test/${f}`);
+
+  const validateProbe = `
+import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+for op, p in [("js-check", "scripts/vendor.mjs"), ("py-check", "scripts/builder-test/fingerprint.py"), ("test-file", "test/version.test.js")]:
+    assert mod.validate_rel_path(op, p) == p
+assert mod.validate_rel_path("test-all", None) is None
+for op, bad in [
+    ("js-check", "/etc/passwd"),
+    ("js-check", "../secret.js"),
+    ("js-check", "src/../app.js"),
+    ("js-check", "-e.js"),
+    ("js-check", "a;id.js"),
+    ("js-check", "a*.js"),
+    ("js-check", "src\\\\app.js"),
+    ("js-check", "src/a\\x01.js"),
+    ("js-check", "src/app.py"),
+    ("py-check", "src/app.js"),
+    ("test-file", "test/sub/a.test.js"),
+    ("test-file", "test/.hidden.test.js"),
+    ("test-file", "src/a.test.js"),
+    ("test-all", "test/version.test.js"),
+]:
+    try:
+        mod.validate_rel_path(op, bad)
+    except mod.ContainerRunError:
+        pass
+    else:
+        raise AssertionError(f"应当拒绝非法输入: {(op, bad)}")
+files = mod._enumerate_test_files(Path(sys.argv[2]))
+print(json.dumps(files))
+`;
+  const valRes = spawnSync('python3', ['-I', '-c', validateProbe, scriptPath, ROOT], { encoding: 'utf8' });
+  assert.equal(valRes.status, 0, valRes.stderr);
+  assert.deepEqual(JSON.parse(valRes.stdout), expectedTestFiles);
+
+  // 2. js-check / py-check 行为与只读快照不变量
+  const snap = join(dir, 'snap');
+  const work = join(dir, 'work');
+  const tmpWork = join(dir, 'tmp');
+  mkdirSync(join(snap, 'src'), { recursive: true });
+  writeFileSync(join(snap, 'package.json'), JSON.stringify({ name: 'probe', version: '1.0.0', type: 'module' }) + '\n');
+  writeFileSync(join(snap, 'src/ok.js'), 'import { join } from "node:path";\nexport const p = join("a", "b");\n');
+  writeFileSync(join(snap, 'src/bad.js'), 'export const broken = (\n');
+  writeFileSync(join(snap, 'src/ok.py'), 'x = 1 + 2\n');
+  writeFileSync(join(snap, 'src/bad.py'), 'def broken(:\n');
+  symlinkSync('/etc/passwd', join(snap, 'src/link.js'));
+
+  const runOpProbe = `
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+op = sys.argv[2]
+rel = None if sys.argv[3] == "-" else sys.argv[3]
+node_bin = sys.argv[7]
+rc = mod.run_operation(
+    op,
+    rel,
+    snapshot_dir=Path(sys.argv[4]),
+    work_dir=Path(sys.argv[5]),
+    tmp_dir=Path(sys.argv[6]),
+    attach_dependencies=False,
+    node_bin=node_bin,
+    path_env=f"{os.path.dirname(node_bin)}:/usr/local/bin:/usr/bin:/bin",
+)
+sys.exit(rc)
+`;
+  const execOp = (op, rel = '-') =>
+    spawnSync('python3', ['-I', '-c', runOpProbe, scriptPath, op, rel, snap, work, tmpWork, process.execPath], { encoding: 'utf8' });
+
+  assert.equal(execOp('js-check', 'src/ok.js').status, 0, 'ESM js-check 携带 package.json 时应通过');
+  assert.notEqual(execOp('js-check', 'src/bad.js').status, 0, '语法错误的 JS 必须返回非零');
+  assert.equal(execOp('py-check', 'src/ok.py').status, 0);
+  assert.notEqual(execOp('py-check', 'src/bad.py').status, 0);
+  assert.notEqual(execOp('js-check', 'src/link.js').status, 0, '快照符号链接必须被拒绝');
+
+  // 3. 无 Git 快照下运行 test/check-sensitive.test.js 与 check-pre-merge 负向差量断言
+  const cleanSnap = join(dir, 'clean-snap');
+  const cleanWork = join(dir, 'clean-work');
+  for (const rel of [
+    'package.json',
+    'package-lock.json',
+    'README.md',
+    'CHANGELOG.md',
+    '.gitignore',
+    'scripts/check-sensitive.mjs',
+    'scripts/check-pre-merge.mjs',
+    'src/lib/rules-builtin.js',
+    'discuss/discussion-group.lock',
+    'discuss/worker.py',
+    'test/check-sensitive.test.js',
+  ]) {
+    const dst = join(cleanSnap, rel);
+    mkdirSync(dirname(dst), { recursive: true });
+    cpSync(join(ROOT, rel), dst);
+  }
+  mkdirSync(join(cleanSnap, 'docs'), { recursive: true });
+  for (const docFile of readdirSync(join(ROOT, 'docs')).filter((f) => f.endsWith('.md'))) {
+    cpSync(join(ROOT, 'docs', docFile), join(cleanSnap, 'docs', docFile));
+  }
+  chmodSync(join(cleanSnap, 'scripts/check-pre-merge.mjs'), 0o755);
+
+  const sensRes = spawnSync(
+    'python3',
+    ['-I', '-c', runOpProbe, scriptPath, 'test-file', 'test/check-sensitive.test.js', cleanSnap, cleanWork, tmpWork, process.execPath],
+    { encoding: 'utf8' },
+  );
+  assert.equal(sensRes.status, 0, `无 Git 快照夹具中 check-sensitive.test.js 必须通过:\n${sensRes.stdout}\n${sensRes.stderr}`);
+  assert.match(sensRes.stdout, /(?:^|[^0-9a-zA-Z])skipped 0$/m, 'check-sensitive.test.js 不得产生跳过用例');
+
+  // 验证夹具 Git 隔离属性：无远端、hooksPath=/dev/null、存在 origin/main、主干未变
+  const cleanGitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  delete cleanGitEnv.GIT_DIR;
+  delete cleanGitEnv.GIT_WORK_TREE;
+  const remoteOut = execFileSync('git', ['-C', cleanWork, 'remote'], { env: cleanGitEnv, encoding: 'utf8' }).trim();
+  assert.equal(remoteOut, '', '夹具 Git 仓库不得配置任何远端');
+  const hooksOut = execFileSync('git', ['-C', cleanWork, 'config', '--get', 'core.hooksPath'], { env: cleanGitEnv, encoding: 'utf8' }).trim();
+  assert.equal(hooksOut, '/dev/null');
+  const originMainSha = execFileSync('git', ['-C', cleanWork, 'rev-parse', '--verify', 'refs/remotes/origin/main'], { env: cleanGitEnv, encoding: 'utf8' }).trim();
+  assert.match(originMainSha, /^[0-9a-f]{40}$/);
+
+  // 负向断言：往工作区注入未跟踪核心代码改动，check-pre-merge --strict 必须失败（证明未弱化 diff 检查）
+  // macOS 上 tmpdir() 可能经过 /var -> /private/var 符号链接，需解析 realpath 以匹配 check-pre-merge.mjs 的入口判断
+  const cleanWorkReal = realpathSync(cleanWork);
+  writeFileSync(join(cleanWorkReal, 'src', '__fixture_probe__.js'), 'export const probe = 1;\n');
+  const preMergeFail = spawnSync(process.execPath, [join(cleanWorkReal, 'scripts/check-pre-merge.mjs'), '--strict'], {
+    cwd: cleanWorkReal,
+    env: { ...cleanGitEnv, DISCUSSION_GROUP_DIR: join(cleanWorkReal, 'missing-discuss') },
+    encoding: 'utf8',
+  });
+  assert.equal(preMergeFail.status, 1, '夹具新增未同步文档的核心代码时，check-pre-merge --strict 必须拦截');
+  assert.match(`${preMergeFail.stdout}${preMergeFail.stderr}`, /检测到核心代码发生改动/);
+});
