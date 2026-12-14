@@ -239,18 +239,24 @@ test('CLI 只核对专用目录，缺失或版本漂移时安装锁定版本', (
     mkdirSync(dir, { recursive: true });
   }
   executable(join(home, 'actions-runner/config.sh'), 'exit 0');
-  executable(join(home, '.local/bin/agy'), 'echo 1.5.19');
+  executable(join(home, '.local/bin/agy'), `if [ "\${1:-}" = update ]; then
+  printf 'update\\n' >> "$FIXTURE/agy-updates"
+  printf '1.5.30\\n' > "$FIXTURE/agy-version"
+  exit 0
+fi
+cat "$FIXTURE/agy-version" 2>/dev/null || echo 1.5.19`);
   executable(join(nodeBin, 'node'), 'echo v26.13.1');
   for (const name of ['codex', 'opencode']) {
     executable(join(root, 'system-bin', name), `echo 'unexpected system CLI' >&2; exit 77`);
   }
-  executable(join(root, 'pinned/codex'), "echo 'codex-cli 0.172.0'");
-  executable(join(root, 'pinned/opencode'), "echo 'opencode v2.3.0'");
+  executable(join(root, 'pinned/codex'), "echo 'codex-cli 0.177.4'");
+  executable(join(root, 'pinned/opencode'), "echo 'opencode v2.5.1'");
   executable(join(nodeBin, 'npm'), `printf '%s\\n' "$*" >> "$FIXTURE/npm-calls"
 cp -p "$FIXTURE/pinned/"* "$HOME/.local/tri-agent/agents/node_modules/.bin/"`);
 
   assert.match(run(['_check-cli']).stderr, /请重跑 install/);
-  assert.match(ok(['_toolchain', 'x64']), /codex-cli 0\.172\.0\n1\.5\.19\nopencode v2\.3\.0/);
+  assert.match(ok(['_toolchain', 'x64']), /codex-cli 0\.177\.4\n1\.5\.30\nopencode v2\.5\.1/);
+  assert.equal(readFileSync(join(root, 'agy-updates'), 'utf8'), 'update\n');
   ok(['_check-cli']);
   executable(join(bin, 'codex'), "echo 'codex-cli 0.100.0'");
   assert.match(run(['_check-cli']).stderr, /请重跑 install/);
@@ -258,7 +264,47 @@ cp -p "$FIXTURE/pinned/"* "$HOME/.local/tri-agent/agents/node_modules/.bin/"`);
   ok(['_toolchain', 'x64']);
   const calls = readFileSync(join(root, 'npm-calls'), 'utf8').trim().split('\n');
   assert.equal(calls.length, 2);
-  assert.ok(calls.every((call) => /--save-exact .*@openai\/codex@0\.172\.0 @opencode\/cli@2\.3\.0$/.test(call)));
+  assert.ok(calls.every((call) => /--save-exact .*@openai\/codex@0\.177\.4 @opencode\/cli@2\.5\.1$/.test(call)));
+  assert.equal(readFileSync(join(root, 'agy-updates'), 'utf8'), 'update\nupdate\nupdate\n');
+
+  // 旧版 Antigravity 的 update 不可用或失败时，回退官方安装脚本的暂存目录安装最新版。
+  executable(join(home, '.local/bin/agy'), `if [ "\${1:-}" = update ]; then exit 1; fi
+echo 1.5.19`);
+  writeFileSync(join(root, 'agy-install.sh'), `#!/bin/sh
+dir=
+while [ $# -gt 0 ]; do
+  case "$1" in --dir) dir="$2"; shift ;; esac
+  shift
+done
+mkdir -p "$dir"
+printf '#!/bin/sh\\necho 1.5.30\\n' > "$dir/agy"
+chmod +x "$dir/agy"
+printf 'export PATH="%s:$PATH"\\n' "$dir" >> "$HOME/.bashrc"
+printf 'export PATH="%s:$PATH"\\n' "$dir" >> "$HOME/.profile"
+`);
+  executable(join(root, 'system-bin/curl'), `#!/bin/sh
+dest=
+prev=
+for arg in "$@"; do
+  if [ "$prev" = -o ]; then dest="$arg"; fi
+  prev="$arg"
+done
+case "$*" in
+  *antigravity.google/cli/install.sh*) cp "$FIXTURE/agy-install.sh" "$dest" ;;
+  *) echo "unexpected curl: $*" >&2; exit 1 ;;
+esac`);
+  assert.match(ok(['_toolchain', 'x64']), /1\.5\.30/);
+  assert.equal(ok(['_check-cli']), '');
+  // 官方安装脚本的 HOME 必须隔离到临时目录，不能在 Runner 真实 HOME 留下 profile。
+  assert.equal(existsSync(join(home, '.bashrc')), false);
+  assert.equal(existsSync(join(home, '.profile')), false);
+
+  // 冷安装路径：agy 缺失时直接走官方安装脚本，仍保持 HOME 隔离。
+  rmSync(join(home, '.local/bin/agy'));
+  assert.match(ok(['_toolchain', 'x64']), /1\.5\.30/);
+  assert.equal(ok(['_check-cli']), '');
+  assert.equal(existsSync(join(home, '.bashrc')), false);
+  assert.equal(existsSync(join(home, '.profile')), false);
 
   executable(join(root, 'system-bwrap'), 'exit 1');
   const failedProbe = run(['_preflight']);
