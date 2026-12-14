@@ -99,7 +99,7 @@ sudo bash scripts/ci/install-runner.sh install \
 ```
 
 - `--swap-gib 0` 不创建文件或改动 `fstab`，Runner 不会使用系统现有 Swap。设置正数时，有足够活动 Swap 就复用，否则在 ext4/XFS 根分区创建并登记脚本自己的文件。已有脚本 Swap 文件大小不同会退出，先停 Runner、检查主机内存是否足以承受 `swapoff`，再由管理员处理本文件及对应的 `fstab` 条目。
-- 重装同一仓库可更新资源参数，既有注册和订阅登录保留。先确认目标 Runner 空闲并执行 `sudo ai-sota-runner stop`，在 checkout 用相同仓库和名称重跑安装，再执行 `start`。未传的参数沿用已保存值。只改模型时使用 `models`。仓库更新 `scripts/ci/run-agent.sh`、`scripts/ci/runner-model-catalog.py`、`package.json` 或 `package-lock.json` 后，也用这一步同步 `/usr/local/libexec/ai-sota-runner/` 中的副本。Actions 从仓库检出这些文件。重装还会把 Codex/OpenCode 升级到安装器固定版本：Codex `0.177.4`、OpenCode `2.5.1`；已有 Antigravity 安装通过 `agy update` 升级到官方最新版（本次核对为 `1.5.30`），自更新不可用时回退官方安装脚本的暂存目录安装。
+- 重装同一仓库可更新资源参数，既有注册和订阅登录保留。先确认目标 Runner 空闲并执行 `sudo ai-sota-runner stop`，在 checkout 用相同仓库和名称重跑安装，再执行 `start`。未传的参数沿用已保存值。只改模型时使用 `models`。仓库更新 `scripts/ci/run-agent.sh`、`scripts/ci/runner-model-catalog.py`、`package.json` 或 `package-lock.json` 后，也用这一步同步 `/usr/local/libexec/ai-sota-runner/` 中的副本。Actions 从仓库检出这些文件。重装还会把 Codex/OpenCode 升级到安装器固定版本：Codex `0.177.4`、OpenCode `2.5.1`；已有 Antigravity 安装通过 `agy update` 升级到官方最新版（本次核对为 `1.5.30`），自更新不可用时回退官方安装脚本的暂存目录安装（隔离临时 HOME，避免写入 Runner 真实 profile）。
 - 共用生产主机时只运行自己控制的可信私有仓库、工作流及分支。Runner 和生产服务使用不同 UID，不给 Runner 加 Docker、sudo 或生产服务组。预检和 Runner 服务均限制文件写入范围，并屏蔽其他家目录、常见生产目录、讨论组环境文件、兼容路由登记及长期凭据文件、容器管理套接字。文件系统保护不隔离本机网络服务，生产 API 仍需独立鉴权。 [GitHub 自托管 Runner 信任边界](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [systemd 文件系统保护](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
 - 同机启用前按本机实际路径核对生产数据、备份和凭据不可被 Runner 账号访问。用 `sudo systemctl edit ai-sota-runner.service` 增加实际需要屏蔽的 `InaccessiblePaths=`，保留原有限额。登录和注册 CLI 本身以独立 UID 运行，仍要检查生产文件的操作系统权限。脚本遇到已有同名但未由它创建的用户或服务会退出，ora2 的手工环境继续保留。可在新主机（或经计划注销并迁移旧 Runner 后）使用脚本。
 
@@ -155,6 +155,7 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.2.4 | 2026-12-14 | 升级 Runner 默认 Codex/OpenCode 版本，安装时同步更新 Antigravity；Codex 目录包含 GPT-6.3 Astra。 |
 | v1.2.3 | 2026-12-06 | 支持配置 Codex 思考等级，并查询模型目录的默认及支持档位。 |
 | v1.2.2 | 2026-11-29 | `models --list`/`--interactive` 识别并标记变体档位；按序号选择同名模型时保留当前档位；支持目录返回带档位的 Go 模型。 |
 | v1.2.1 | 2026-11-29 | 支持安装和运维时指定 OpenCode Go 思考档位，预检和 Actions 共用完整模型设置。 |

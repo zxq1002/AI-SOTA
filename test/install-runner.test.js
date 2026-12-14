@@ -279,6 +279,8 @@ done
 mkdir -p "$dir"
 printf '#!/bin/sh\\necho 1.5.30\\n' > "$dir/agy"
 chmod +x "$dir/agy"
+printf 'export PATH="%s:$PATH"\\n' "$dir" >> "$HOME/.bashrc"
+printf 'export PATH="%s:$PATH"\\n' "$dir" >> "$HOME/.profile"
 `);
   executable(join(root, 'system-bin/curl'), `#!/bin/sh
 dest=
@@ -293,6 +295,16 @@ case "$*" in
 esac`);
   assert.match(ok(['_toolchain', 'x64']), /1\.5\.30/);
   assert.equal(ok(['_check-cli']), '');
+  // 官方安装脚本的 HOME 必须隔离到临时目录，不能在 Runner 真实 HOME 留下 profile。
+  assert.equal(existsSync(join(home, '.bashrc')), false);
+  assert.equal(existsSync(join(home, '.profile')), false);
+
+  // 冷安装路径：agy 缺失时直接走官方安装脚本，仍保持 HOME 隔离。
+  rmSync(join(home, '.local/bin/agy'));
+  assert.match(ok(['_toolchain', 'x64']), /1\.5\.30/);
+  assert.equal(ok(['_check-cli']), '');
+  assert.equal(existsSync(join(home, '.bashrc')), false);
+  assert.equal(existsSync(join(home, '.profile')), false);
 
   executable(join(root, 'system-bwrap'), 'exit 1');
   const failedProbe = run(['_preflight']);

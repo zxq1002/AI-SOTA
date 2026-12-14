@@ -87,11 +87,12 @@ install_antigravity() {
   if [[ -x "$agy_bin" ]] && "$agy_bin" update; then
     return 0
   fi
-  mkdir -p "$stage"
+  mkdir -p "$stage/home"
   download https://antigravity.google/cli/install.sh -o "$stage/install.sh"
-  bash "$stage/install.sh" --dir "$stage"
+  HOME="$stage/home" bash "$stage/install.sh" --dir "$stage"
   mkdir -p "$(dirname "$agy_bin")"
-  install -m 0755 "$stage/agy" "$agy_bin"
+  chmod 0755 "$stage/agy"
+  mv -f -- "$stage/agy" "$agy_bin"
 }
 
 toolchain() {
