@@ -7,6 +7,13 @@ import { createPushNotifier } from '../../src/lib/pushplus.js';
 import { BUILTIN_RULES } from '../../src/lib/rules-builtin.js';
 import { GitHubApi, parseArgs, truncate } from './tri-agent-lib.mjs';
 
+// CI 硬停类告警必须在 GitHub 留下可见登记：流水线已停止自动修复并跳过双审，
+// 若仅在缺少 PushPlus 时写 Actions 日志，维护者无法从 PR 侧发现中断。
+const COMMENT_WITHOUT_PUSH = new Set([
+  'no_changes', 'design_handoff_failed',
+  'ci_wait_failed', 'ci_sensitive_failed', 'ci_non_fixable_failed', 'ci_fix_exhausted',
+]);
+
 const messages = {
   merge_conflict: ['设计 PR 合并冲突', '人工解决冲突后重新核对新提交的 CI 与双审。'],
   code_merge_conflict: ['代码 PR 合并冲突', '人工解决冲突后重新核对新提交的 CI 与双审。'],
@@ -72,7 +79,7 @@ export async function notifyAutomation({
   } }),
 }) {
   if (!Object.hasOwn(messages, kind)) return false;
-  if (!notifier && kind !== 'no_changes' && kind !== 'design_handoff_failed') {
+  if (!notifier && !COMMENT_WITHOUT_PUSH.has(kind)) {
     console.log('研发通知未配置 PushPlus');
     return false;
   }

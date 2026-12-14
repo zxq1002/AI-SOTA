@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.63.5 · 更新日期 2026-12-13 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-13；上行为项目版本日期。
+> 版本 v1.64.2 · 更新日期 2026-12-14 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-14；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -82,7 +82,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 设计自动合并通过受信任的 Actions 令牌执行 squash，提交标题用 `[Design] #议题号` 标明阶段，核对实际合并提交后显式派发开发。GitHub 尚未算出可合并性时，每次检查最多等待 3 次、每次 2 秒，超时仍未确认时保持 PR 打开，可手动重跑检查。GitHub 明确拒绝派发时可重跑合并检查；请求结果不明时先查 Actions 是否已启动，确认后从手动入口恢复。两类重跑都会复用对同一来源 PR 的登记。自动化未接手的 PR 可沿用人工合并通道。
 
-在仓库 Actions secrets 中配置 `TRI_AGENT_PUSHPLUS_TOKEN`，即可接收合并冲突、设计接力失败、设计到代码交接阻塞、修订用尽、订阅登录失效和额度不足通知。仅可信托管 Job 读取该凭据。可通过 Actions 变量 `TRI_AGENT_PUSHPLUS_CHANNEL` 选择 `cmcc` 或 `wechat`，留空沿用 `cmcc`。配额和登录故障采用原 CLI 错误分类，区别提示恢复步骤。通知以 PR/HEAD 与故障类别去重（`runner_queue_timeout`、`no_changes` 与 `design_handoff_failed` 按每次运行去重），尚无 PR 或 HEAD 时按 Issue、设计/开发阶段和执行环节去重。未配置密钥时仅记录 Actions 日志，除 `no_changes` 与 `design_handoff_failed` 外不写通知登记评论。发送失败单独记录，原研发状态照常保留。
+在仓库 Actions secrets 中配置 `TRI_AGENT_PUSHPLUS_TOKEN`，即可接收合并冲突、设计接力失败、设计到代码交接阻塞、修订用尽、订阅登录失效、额度不足和 CI 硬停通知。仅可信托管 Job 读取该凭据。可通过 Actions 变量 `TRI_AGENT_PUSHPLUS_CHANNEL` 选择 `cmcc` 或 `wechat`，留空沿用 `cmcc`。配额和登录故障采用原 CLI 错误分类，区别提示恢复步骤。通知以 PR/HEAD 与故障类别去重（`runner_queue_timeout`、`no_changes` 与 `design_handoff_failed` 按每次运行去重），尚无 PR 或 HEAD 时按 Issue、设计/开发阶段和执行环节去重。未配置密钥时仅记录 Actions 日志，除 `no_changes`、`design_handoff_failed` 与四类 CI 硬停告警（`ci_wait_failed`、`ci_sensitive_failed`、`ci_non_fixable_failed`、`ci_fix_exhausted`）外不写通知登记评论；CI 硬停会使流水线跳过双审并停止自动修复，必须在 PR 上留下可见登记，不能只写 Actions 日志。发送失败单独记录，原研发状态照常保留。
 
 ### 1.3 代码自动合并与人工开发
 
