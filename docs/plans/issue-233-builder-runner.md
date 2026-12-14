@@ -29,7 +29,7 @@ Relates to #233
 ### 3.1 谁会进入 ora2
 
 1. `.github/workflows/tri-agent-auto.yml` 的托管 dispatch 处理 Issue opened 或加启动标签。脚本重新读取开放需求、当前 `tri-agent:start`、作者白名单（当前 zxq1002）、重复方案和纳管 PR。常规先派设计，叠加 `tri-agent:lite` 且路径规则有效可直派代码。Issue 评论授权走合并检查，不直接启动 Builder。
-2. 同一 workflow 的 `pull_request_target` 仅处理合入 main 的 closed 事件，不检出 PR。重新核对同仓 head/base、纳管身份、合并者、需求、原 head 双绿和主干方案后，设计合并可派代码。代码合并另走交付分类。人工也能直接派发。发布修订或 CI 自修后，`dispatchReview` 可再派 `review_pr`，后续 archive 仍可能请求 revise。
+2. 同一 workflow 的 `pull_request_target` 仅处理合入 main 的 closed 事件，不检出 PR。重新核对同仓 head/base、纳管身份、合并者、需求、原 head 双绿和主干方案后，设计合并可派代码。另有已启用的 design_auto_merge，mergeApprovedPull 校验授权并 squash，确认机器人合并记录后直接调用 dispatchDesign，已合并重入也能恢复接力。代码合并另走交付分类。人工也能直接派发。发布修订或 CI 自修后，`dispatchReview` 可再派 `review_pr`，后续 archive 仍可能请求 revise。
 3. `.github/workflows/tri-agent-dev.yml` 只收 `workflow_dispatch`。托管 prepare 检查 main，解析 action、PR、方案交接和角色。build 在 main 基础上可复用工作分支，review_pr 跳过 build。revise 由 archive 输出驱动，检出 publish 或 prepare 给出的 head。两处与 review、ci-fix 共用 `[self-hosted, ai-sota-agent]`，标签不唯一标识 ora2。模型 Job 为 contents 只读且不持久化 checkout 凭据。
 4. **现有校验不能直接当作新权限的证明。** 普通 implement_code 分支检查 Issue 类型和状态，未见与设计补修相同的双 actor 校验。review_pr 的 `classifyManagement` 解析分支与标记，单靠它不能证明同仓。main 引用检查不能证明调用人，也不能约束其他使用相同标签的 workflow。须按 4.2 补齐新能力准入，并以实际派发记录复核。
 
@@ -51,8 +51,8 @@ ora2 是无生产数据和服务的专用 Linux x86_64 主机，cgroup v2。服�
 
 | 仓库相对路径及归属 | 关键入口 | 对应测试路径 |
 | --- | --- | --- |
-| 已有只读 `.github/workflows/tri-agent-auto.yml`、`.github/tri-agent.json`、`scripts/ci/tri-agent-auto.mjs` | dispatch、dispatchOnce、dispatchDesign、closeWithoutDeploy | `test/tri-agent-auto.test.js` |
-| 已有维护者 `.github/workflows/tri-agent-dev.yml`、`scripts/ci/tri-agent-control.mjs`，只读 `scripts/ci/tri-agent-lib.mjs` | prepare、classifyManagement、build、archive、revise、dispatchReview、validateChanges | `test/tri-agent-gate.test.js`、`test/tri-agent-convergence.test.js`、`test/tri-agent-ci-deps.test.js` |
+| 已有只读 `.github/workflows/tri-agent-auto.yml`、`.github/tri-agent.json`、`scripts/ci/tri-agent-auto.mjs` | dispatch、mergeApprovedPull、mergeAuthorized、dispatchOnce、dispatchDesign、closeWithoutDeploy | `test/tri-agent-auto.test.js` |
+| 已有维护者 `.github/workflows/tri-agent-dev.yml`、`scripts/ci/tri-agent-control.mjs`，只读 `scripts/ci/tri-agent-lib.mjs` | prepare、readDesignHandoff、classifyManagement、build、archive、revise、publish_ci_fix、publish_revision、dispatchReview、commentIssue、validateChanges | `test/tri-agent-gate.test.js`、`test/tri-agent-convergence.test.js`、`test/tri-agent-ci-deps.test.js` |
 | 已有维护者 `scripts/ci/run-agent.sh`、`.github/prompts/dev.md` | run_opencode、run_codex、run_agy、renderPrompt | `test/run-agent.test.js`、`test/tri-agent-gate.test.js` |
 | 已有只读 `scripts/ci/install-runner.sh`、`scripts/ci/tri-agent-delivery.mjs` | 服务配置与 verify、withoutVersion、isVersionOnlyChange | `test/install-runner.test.js`、`test/tri-agent-auto.test.js` |
 | 已有只读 `.github/workflows/ci.yml`、`package.json`、`package-lock.json`、`scripts/vendor.mjs` | test、vendor、正式自检与兼容任务 | `test/worker.test.js`、`test/check-sensitive.test.js`、`test/version.test.js` |
@@ -66,13 +66,28 @@ ora2 是无生产数据和服务的专用 Linux x86_64 主机，cgroup v2。服�
 
 **托管侧。** 维护者在 prepare 读取主干策略后、启动自托管任务前核对固定仓库、main、事件、原 actor 和重跑 triggering_actor。人工只认现有授权维护者集合。机器人只承认已核实的本仓接力身份与对应来源，不能仅匹配显示名。核查所有有 actions 写权限的派发点，若无法证明机器人来源则不开放该路径。具体复用以下业务事实。
 
-- 轻量入口复查开放需求、允许作者及当前双标签、有效范围规则。标准自动入口复查同仓已合并的纳管设计、主干方案、授权合并者及原 head 双绿。人工标准开发保留主干方案和交接要求。续做核对本仓目标分支和已有纳管信息，禁止从输入传入远端地址。记录预计起点，检出不符时在安装前停止。
-- 复审及再派发须查实时 PR，限定本仓 head/base、main 目标、开放状态、合法纳管分支与标记、Builder 及关联需求。自动再派发核对上游 publish-revision 或 publish-ci-fix 对应的运行与发布 SHA。维护者为 dispatchReview 增加仅用于自动接力的可选上游 run ID、attempt 和 head 输入，旧人工调用无需填写。托管侧用 API 复核同仓 main 上游运行、对应发布成功、目标 PR 与实际 head，不能单信输入。先上线发送端并排空在途旧派发再启用准入。archive 请求修订时在托管侧再对当前 head，漂移停止，不能沿用旧批准。对同次 build 发布后的 revise 同样执行。保留现有轮数、交接和门禁判断。
-- 非法派发、fork、来源不明、未授权重跑在托管侧停止，不先 checkout 到 ora2 或安装宿主依赖。检查仓库 Runner 分配和工作流写权限，确认外部 PR 不能通过改 workflow 自选该机。若平台设置不能保证这一点，先暂停启用。设备故障与授权失败分开处理。
+- 轻量入口复查开放需求、允许作者及当前双标签、有效范围规则。人工标准开发保留主干方案和交接要求。续做核对本仓目标分支和已有纳管信息，禁止从输入传入远端地址。记录预计起点，检出不符时在安装前停止。
+- 标准自动 implement_code 按 readDesignHandoff 定位的设计 PR 与原 head 复核同仓纳管、已合入 main、关联开放需求、登记方案在合并提交和主干存在、原 head 双绿、design_merge_to_code 已启用及该 PR 上 dispatchOnce 的机器人接力登记。维持人工开发选择和 Builder 规则。合并来源按下表分流，不能把派发 actor 当作合并者。
 
-**本机侧。** build 已在步骤名带 Builder 和 phase，维护者让 revise 也使用来自 prepare 的同类字段。包装程序按两组固定格式精确匹配 code 及已接入的席位，限定 ora2 注册身份，其他阶段没有该步骤名称或工具配置。避免改动已有 Job 名对队列巡检的影响。系统套接字放在 root 持有的 /run 子目录，root:ai-sota-runner 0660，核对内核对端 UID。仅 UID 无法区分同机 review 和 build。首次连接只收正整数 run ID、attempt，包装程序通过固定本仓的公开 GitHub Actions API 独立读取运行及[该次尝试的 Job](https://docs.github.com/en/rest/actions/workflow-jobs)，核对仓库、workflow 路径、事件、main、授权身份、最新 attempt、prepare 成功、唯一进行中的 ora2 runner ID、Job 与专用执行步骤。只接受已上线上述检查的可信 main workflow 版本，管理员启用时核对 workflow 文件摘要并固定，按运行的 head SHA 从固定仓库读取定义比对，同时记录启用时间，拒绝更早创建的 run，定义变化需重核。无法核验、状态滞后经短暂有界复查仍不一致、匿名限流均拒绝执行，报准入不可用。不得向包装器传 GitHub token。
+| 合并来源 | prepare 需要的额外证据 |
+| --- | --- |
+| 人工合并后 closed 接力 | PR 的 merged_by 为 design_merge_to_code.allowed_mergers 中的维护者 |
+| mergeApprovedPull 直接接力或已合并重入 | design_auto_merge 已启用，merged_by 经 isActionsBot 核实为 github-actions[bot]，实际 merge_commit_sha 有效，设计 PR 上有同一机器人写的 `<!-- tri-agent-auto:design_auto_merge:<head_sha> -->`（填原 head 全值）。按 mergeAuthorized 语义完整读取需求评论，allowed_approvers 中用户按评论 ID 最新的有效指令须为独立整条 `/tri-agent auto-merge-design`。后续 `/tri-agent hold-design`、登记错 SHA、分页不完整或无法证明授权均停止自动开发，不撤销已有合并 |
 
-准入绑定当前连接及该步骤，每次请求复查仍在同一活动步骤，结束、断连或超时即撤销。单机限一活跃验证，其他请求返回忙，不并行复用工作树。实测 API 的步骤可见性、调用预算与延迟，不能验证时保持关闭。环境变量、模板、路径、客户端自述角色均无授权效力。只有已获信任的 Job 遇到工具不可用才可回到原 CI 路径。
+**复审及再派发。** 对 review_pr 先查实时 PR，限定本仓 head/base、main 目标、开放状态、合法纳管分支与标记、Builder 及关联需求。以下校验先于全量复审的 pending 派发和任何自托管任务。
+
+1. 维护者为 tri-agent-dev.yml 增加一个可选字符串输入 `upstream_comment_id`。人工复审留空且不用内部 ci_recheck，机器人复审必填正整数并禁 full_review。dispatchReview 复用派发前已有的 PR 评论，追加唯一结构化标记，固定字段为上游 run_id、run_attempt、来源（revision 或 ci-fix）、pr_number、完整 head_sha。运行身份取自托管 Job，PR 和 SHA 只取 published 的真实步骤输出。commentIssue 成功返回评论 ID 后才连同原参数派发。先兼容接收、再启用发送、排空旧派发后强制校验。
+2. prepare 用托管 Job 自有权限按 ID 读回本仓该 PR 评论，核实机器人身份、归属、唯一合法标记及先后时间。按标记查同仓 main 上受信 tri-agent-dev.yml 的 workflow_dispatch、授权身份、最新 attempt、prepare 成功及对应发布证据。revision 要求 publish revision Job 成功（其后独立 dispatch-review），ci-fix 要求 publish CI fix 中「校验反作弊红线、推送 CI 自修并刷新 CI」步骤已完成且结论为 success，允许该 Job 在后续派发步骤仍为 in_progress。按受审定义中的 Job 和步骤显示名唯一匹配，状态传播延迟仅有界重读。已知取消、失败或证据缺失均停止。无需等上游整次运行结束。
+3. 标记 PR 须等于输入 PR，标记 SHA 须等于实时 head，核对发布提交的 tri-agent[bot] 作者和邮箱作为一致性检查。信任依据为受信发布路径与机器人登记的联合证据，不能靠提交署名、运行标题（首次建 PR 时 pr=0）或假定 runs/jobs API 提供 outputs。ci-fix 和代码修订保留 ci_recheck，设计修订沿用普通重审。archive 请求修订时在托管侧再对当前 head，漂移停止，同次 build 发布后的 revise 也对照 publish 输出。保留现有轮数、交接和门禁判断。
+4. 发布后登记失败不再派发，派发失败或响应未知保留评论与已推送提交，记录卡点，维护者先查实际运行再决定恢复。登记本身不触发任务。旧 attempt、错 PR、过期 head 均不能凭旧评论进入新修订。
+
+非法派发、fork、来源不明、未授权重跑在托管侧停止，不先 checkout 到 ora2 或安装宿主依赖。检查仓库 Runner 分配和工作流写权限，确认外部 PR 不能通过改 workflow 自选该机。若平台设置不能保证这一点，先暂停启用。设备故障与授权失败分开处理。
+
+**本机侧。** build 已在步骤名带 Builder 和 phase，维护者让 revise 也使用来自 prepare 的同类字段。包装程序按两组固定格式精确匹配 code 及已接入的席位，限定 ora2 注册身份，其他阶段没有该步骤名称或工具配置。避免改动已有 Job 名对队列巡检的影响。系统套接字放在 root 持有的 /run 子目录，root:ai-sota-runner 0660，核对内核对端 UID。仅 UID 无法区分同机 review 和 build。由可信启动层在专用步骤内为一次 CLI 会话建立唯一连接。握手只收正整数 run ID、attempt，包装程序通过固定本仓的公开 GitHub Actions API 独立读取运行及[该次尝试的 Job](https://docs.github.com/en/rest/actions/workflow-jobs)，核对仓库、workflow 路径、事件、main、授权身份、最新 attempt、prepare 成功、唯一进行中的 ora2 runner ID、Job 与专用执行步骤。只接受已上线上述检查的可信 main workflow 版本，管理员启用时核对 workflow 文件摘要并固定，按运行的 head SHA 走 4.4 的固定 raw 地址读取 workflow 定义比对，同时记录启用时间，拒绝更早创建的 run，定义变化需重核。无法核验、状态滞后经短暂有界复查仍不一致、匿名限流均拒绝执行，报准入不可用。不得向包装器传 GitHub token。
+
+**匿名预算与会话撤销。** 仅握手访问 Actions REST。每次先读当前 run，再读指定 attempt 的 Jobs（单页 100，要求完整），步骤尚未可见时允许延迟复读 Jobs 最多两次，最后回读 run 确认仍活动且 attempt 未变。含失败重试最多 5 次，握手总限 30 秒。按[匿名 REST 每出口 IP 每小时 60 次](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)计，六次闭环最多 30 次，其余留给共享出口流量。记录请求数、剩余额度与重置时间，不假设匿名 304 免费。额度不足或限流即停止握手，不轮询、不自动重连。托管侧的接力核验使用现有 Job 令牌，不占 ora2 匿名预算。
+
+准入只绑定该 Unix 连接、内核对端进程（以 pidfd 监测退出，无法可靠绑定则拒绝）、run/attempt、Job、步骤与席位。启动层独占连接，随 CLI 及步骤结束关闭，禁止子进程继承。每次 builder_test 在本地检查绑定与单调时钟期限，不再查 Actions。执行中也监视断连、对端退出、取消及会话总超时，任一发生即撤销并按 4.3 回收，不转移会话或复用旧授权。远端取消到本机收到信号有延迟，以实测 Runner 终止传播和硬时限兜底。单机限一活跃验证，其他请求返回忙。环境变量、模板、路径、客户端自述角色均无授权效力。只有已获信任的 Job 遇到工具不可用才可回到原 CI 路径。
 
 ### 4.3 固定入口、快照与隔离执行
 
@@ -82,7 +97,7 @@ ora2 是无生产数据和服务的专用 Linux x86_64 主机，cgroup v2。服�
 2. **内容。** 按仓库现有项目根文件、源码、测试、文档、脚本、部署模板和控制面公开文本确定采集范围，包含未跟踪的新源码和删除结果。先排除任何层级的 .git、.tri-agent、.tri-agent-artifacts、node_modules、public/vendor、缓存、dist、外仓、数据/备份/报告、数据库及侧文件、日志、真实站点配置、.env 系列、.deploy.env、.sensitive-words、密钥证书、CLI 配置与登录态。文档和模板按项目公开清单放行，未知根路径及疑似凭据拒绝或明确报告未覆盖，不默默给出完整通过。安装配置如新增 .npmrc 须先审核可公开内容，未支持时判依赖不匹配，不能复制本机认证信息。
 3. **身份。** 对排序后的相对路径、长度、可执行位和内容做无歧义分帧 SHA-256，哈希实际送测字节。依赖指纹另算。每次调用重新采集，不读索引代替磁盘。运行返回时及 Builder 退出、导出前按相同规则复核最终内容，变化、失败或无法重核将此前结果标为过期。导出前复核仅作观测，可由可信启动层用同一采集逻辑完成，无需再次运行测试。核对 digest、依赖、操作和目标后才可引用成功。版本变化也要换快照。
 4. **启动。** 先比对可信依赖和镜像，再用系统 Docker 创建唯一命名的容器。只读挂载冻结快照，容器内复制到有上限的独立可写临时目录，保留执行位。把镜像内预装的 node_modules、public/vendor 在该副本的对应位置接入，验证模块解析、静态文件读取与测试复制行为。只读根文件系统，独立无特权 UID/GID，丢弃 capabilities，禁止提权，保留默认安全过滤。无家目录、工作区、管理套接字、凭据、宿主命名空间或可写宿主挂载。网络 none，允许自身回环。只传固定 PATH、临时 HOME、临时目录及必要测试环境，不传外仓位置。临时区允许既有测试执行自建的假 CLI，禁止设备和 setuid。
-5. **资源。** 初试单容器 2 CPU、2 GiB 内存、禁额外 swap、256 PID，工作区和 /tmp 分别限 512 MiB、256 MiB，均计入内存。采集上限初定 1 万文件、单文件 32 MiB、合计 256 MiB。拉取限 120 秒，语法 30 秒、单测文件 180 秒、全量 600 秒，另设会话总上限小于 120 分钟 Job 并留导出时间。Docker 的 cgroup 独立于 Runner，先查两者与系统余量，空间不足直接返回资源不足。用真实全量峰值校准，不能解除上限。持续排空并限量保留输出，禁无界容器日志。
+5. **资源。** 初试单容器 2 CPU、2 GiB 内存、禁额外 swap、256 PID，工作区和 /tmp 分别限 512 MiB、256 MiB，均计入内存。采集上限初定 1 万文件、单文件 32 MiB、合计 256 MiB。拉取限 120 秒，语法 30 秒、单测文件 180 秒、全量 600 秒，会话截止取握手起 100 分钟和 Job 启动后 110 分钟的较早者，为 120 分钟 Job 留出导出时间。Docker 的 cgroup 独立于 Runner，先查两者与系统余量，空间不足直接返回资源不足。用真实全量峰值校准，不能解除上限。持续排空并限量保留输出，禁无界容器日志。
 6. **回收。** root 私有任务账本在首次创建目录和容器前登记随机任务 ID、专属前缀和标签，记录容器 ID，覆盖创建成功未写回 ID 的窗口。串行锁内执行，正常结束、创建失败、超时、客户端断开、取消都先停删本任务容器，再清目录和账本。容器禁自动重启，内部也有固定时限。模板服务停止后由同一入口的固定系统清理模式兜底，启动套接字前和下一次受理前同样在锁内对账，处理 SIGKILL、重启和 Docker 暂不可用。清理模式只允许系统单元调用，不向请求开放。按账本、名称、标签及 ID 交叉验证，身份不明或清理失败保留证据并暂停新任务。无专用持久卷、无全局 prune，不动其他容器、镜像、卷或工作区。
 
 ### 4.4 镜像、指纹与可信锁
@@ -93,7 +108,9 @@ ora2 是无生产数据和服务的专用 Linux x86_64 主机，cgroup v2。服�
 
 推送固定包 `ghcr.io/zxq1002/ai-sota-test`，以实际推送的 manifest digest 和本次指纹生成两行锁候选供维护者审入。首次先合入构建输入，再用真实产物提交锁，不能预填虚构值。维护者核实公开包设置及匿名冷拉，检查候选源提交、当前 main 指纹、镜像内指纹标记与拉取结果。锁经既有受审 PR 合入，单独的锁维护不附带其他构建输入变化。依赖可独立验收时优先依赖先行 PR，然后构建、锁合入、再开发消费方。
 
-**主干同步。** 由包装入口按独立核实的本仓 main 提交同步锁和当前主干输入指纹到 Runner 不可写的 root 配置目录，核对提交、固定路径与普通文件后原子替换。不得从模型 checkout、origin/main、任务环境或候选 artifact 直接启用。每次执行前由系统侧查固定仓库最新 main SHA，只有匹配的可信快照可用；主干前移时由受信同步步骤先更新主干输入与锁，即使锁还旧也要同步。同一包装入口在 SHA 改变时按固定 HTTPS 仓库和已核实 SHA 只取上述公开数据文件，禁重定向到任意源、限大小，不执行下载内容。只保留一份当前可信副本。读取失败、版本无法确认报锁不可用，不用旧值兜底。
+**主干同步不走 REST。** 每次执行前包装入口在 root 控制的空目录以固定系统 Git 经 HTTPS 对 `https://github.com/zxq1002/AI-SOTA.git` 做 git ls-remote，精确查询 refs/heads/main，只接受唯一完整提交 SHA。禁用系统和用户 Git 配置、凭据助手、交互、代理及重定向，隔离工作树和 Git 环境。不得使用 Builder checkout、origin/main、任务环境或候选 artifact。查询失败、超时或结果不唯一报锁不可用。
+
+同 SHA 复用 root 私有可信副本。变化时仅从 `https://raw.githubusercontent.com/zxq1002/AI-SOTA/<sha>/<path>` 按固定路径取锁和全部指纹输入，4.2 另按运行提交取固定 workflow。校验 TLS，禁止重定向，限制响应大小和时间，仅作数据读取。可选安装配置也要探测，仅明确缺失按约定处理。整组校验后再查 main，仍为该 SHA 才原子替换唯一副本。输入更新而锁仍旧也须纳入比较。漂移、必要文件缺失或同步失败报锁不可用，不用旧值兜底。Git 与 raw 均不回退到 REST。
 
 - 锁只接受各一次的 `IMAGE_DIGEST` 和 `DEPS_HASH`。前者必须为上述完整仓库名紧接 `@sha256:` 与 64 位小写十六进制，后者为 64 位小写十六进制。拒绝 tag、其他仓库、额外键、重复项、空值及 shell 语法，绝不 source。缺锁或格式错误为锁不可用。
 - 冻结输入、可信 main 输入、锁内 DEPS_HASH 三者相同才可使用。未合并依赖、旧分支、依赖已合入但锁未跟上均返回 `DEPENDENCY_MISMATCH`，先于拉取或执行，不能算自测通过，不阻止提交。比较主干输入可防止旧分支与旧锁同时匹配的假绿。
@@ -128,7 +145,7 @@ ora2 是无生产数据和服务的专用 Linux x86_64 主机，cgroup v2。服�
 | Codex | exec、workspace-write、原工作目录及输出文件 | 进程级 MCP 配置启动同一 stdio 工具，保留 shell 沙箱和原审批边界。验证无 TTY 调用与回执可读，若请求交互或沙箱阻断则限时结束该调用 |
 | Antigravity | agy 的 print、stream-json 输入输出、accept-edits、sandbox | 用安装版本支持的会话级 MCP 配置仅授权该工具，复核流式解析仍提取最终答复。若不加载配置、交互卡住或工具结果混入最终输出则该席未验收 |
 
-逐家先实测安装版本及配置优先级。若 CLI 子进程无法直接访问专用套接字，由可信启动层在同一 Job 预开连接、只经私有管道转发同一工具消息；不得为此放宽 CLI 沙箱。若版本根本不支持受限无头工具，保留关闭并记录阻塞，交维护者评估受支持版本，无通用 shell 回退、无跳过全部权限参数。缺工具时保持原编码路径和正式 CI，CLI 自身崩溃仍按原退出逻辑处理。
+逐家先实测安装版本及配置优先级。三家统一由可信启动层按 4.2 预开连接，MCP 只经会话私有管道转发工具消息；不得为此放宽 CLI 沙箱。若版本根本不支持受限无头工具，保留关闭并记录阻塞，交维护者评估受支持版本，无通用 shell 回退、无跳过全部权限参数。缺工具时保持原编码路径和正式 CI，CLI 自身崩溃仍按原退出逻辑处理。
 
 维护者同步修订 dev 模板的执行限制和总结要求。宿主仍禁止直接运行仓库命令；仅在具有工具的代码首次实现、评审修订要求先跑相关检查，见失败修复复跑，最后列执行项、当前快照、结果与正式 CI 待验项。无能力场景沿用 CI 说明。修订沿用原 blocking 范围，ci-fix 继续专注外部 CI；不改 design、review 模板。自动化测试覆盖两种控制目录布局和旧部署缺少入口的情形。
 
@@ -147,6 +164,9 @@ ora2 是无生产数据和服务的专用 Linux x86_64 主机，cgroup v2。服�
 | 验收维度 | 入口与确定性断言 |
 | --- | --- |
 | 派发 | tri-agent-auto、tri-agent-gate、tri-agent-convergence 测试从事件、prepare、archive 到再派发。合法手工、双标签、设计合并、已有 PR 修订可到目标步骤。伪标记 fork、非 main、非授权双 actor、错误上游 SHA、失效 attempt、设计与 review 不产生验证调用。保留默认两轮及同 SHA 双审，控制面补丁仍被拒 |
+| 设计接力 | tri-agent-auto、tri-agent-gate 覆盖白名单人工合并、授权机器人 squash 及已合并重入。伪 bot、非授权人、最新 hold、错 head 登记、开关关闭或不完整评论均不进入自动 build |
+| 发布接力 | tri-agent-gate、tri-agent-convergence 从 published 输出到评论、派发、prepare、archive，覆盖 pr=0 起跑、revision 独立派发、ci-fix 步骤已绿而 Job 仍运行、状态短暂滞后及人工空输入。未发布或评论写失败零派发，缺登记、伪作者、错 PR、旧 attempt、失败步骤、取消和 head 漂移不启动下游修订。验证自动参数组合及失败后不重复推送 |
+| 匿名预算 | builder-runner 模拟六连接各调用 30 次，含步骤延迟共至多 30 次 REST，逐次仅走 Git 与按需 raw 同步。超额、分页不全、attempt 变化、摘要不符拒绝握手。对端退出、步骤取消、超时后旧管道不可用，运行中容器回收。模拟 Git 配置污染、raw 重定向、超限、同步中断和 main 再变，不能以旧副本启动 |
 | 镜像 | builder-image 以现有两个包文件做向量，项目版本递增不变，依赖、integrity、安装选项、vendor、Dockerfile 逐项变化必变。模拟旧锁、新主干旧分支、工作区伪锁、错误仓库、坏摘要与并发过期候选。断言不匹配时 Docker 零调用，正常冷拉一次后热跑零拉取，锁单改零构建 |
 | 权限及内容 | builder-runner 通过连接协议进入真实校验与采集，检查新增、修改、删除、执行位、同长度改写、Git 配置陷阱及忽略文件。仓库内链接指向 /etc/passwd 和模拟订阅目录，另测目录替换、硬链接、FIFO、越界、超限、命令拼接、选项与危险字段。拒绝路径无启动，副本和日志无哨兵，原树与导出补丁无测试副作用 |
 | 执行与回收 | 四项映射逐一比对 argv、挂载和权限，真实 Node/Python 正反例在托管测试镜像执行。比较全量文件集合，核查 Git 夹具、Python 驱动、vendor、假 CLI、回环与跳过计数。注入拉取失败、创建后中断、超时、OOM、断连、回收失败、并发和重启，断言无假绿、失败可重入、无关资源保留 |
@@ -157,8 +177,8 @@ ora2 是无生产数据和服务的专用 Linux x86_64 主机，cgroup v2。服�
 
 仅维护者在授权后的 ora2 以真实服务环境核验。按片在对应实现评审前把脱敏证据回填到需求的「维护者预核验」。记录主干和候选提交、CLI 版本及实际无头参数（提示词、目录和身份数据脱敏）、run/attempt、镜像和回执，禁止粘贴订阅文件、令牌或原始日志。真实云业务凭据、Headless Chrome 多视口和超大数据量基准均不涉及；这里只需要原订阅、系统隔离和实际仓库派发证据。
 
-1. **准入与最小权限。** 列出 ora2 注册 ID、分配范围、可命中标签的工作流、允许维护者、实际机器人和重跑身份。追踪人工、Issue、设计合并、修订再派发各一条，核实活动步骤与 API 结果。用受控拒绝样本验证外部 PR、fork、伪造纳管、未经授权派发均不能进入有能力的 Job。用非目标 Job 直连、复用过期编号、错机连接确认包装器也拒绝。核验 systemctl cat/show、进程实际组、NoNewPrivs、挂载、网络、服务资源、入口各级权限与 sudo 清单。在服务身份内对包装程序及其他命令的非交互 sudo 均应失败，直接 Docker API 仍拒绝，只有合法会话的专用请求成功。
-2. **六次闭环。** 用可撤销的测试需求和受控错误断言，每家分别经 build 和一次真实 archive 驱动的 revise，无 TTY、无人工代跑。在每个会话内工具首次返回用例名、断言差异、非零退出及哈希 A，模型编辑后同项在 B 退出零，A 与 B 不同。对齐相同依赖下的 digest 与四项操作，验证全量和两种语法检查。再改源码验证旧回执无效。首个接入片提供 OpenCode，末片补齐其余两家并回归 OpenCode。仅 CLI 启动或假工具成功不计。
+1. **准入与最小权限。** 列出 ora2 注册 ID、分配范围、可命中标签的工作流、允许维护者、实际机器人和重跑身份。追踪人工、Issue、人工与机器人设计合并、修订及 CI 自修再派发各一条，核对原 head、授权与登记、评论 ID、上游 attempt、发布步骤时间及下游实际 head。核实握手时活动步骤、对端进程绑定和取消传播时间。用受控拒绝样本验证外部 PR、fork、伪造纳管、未经授权派发均不能进入有能力的 Job。用非目标 Job 直连、复用过期编号、错机连接确认包装器也拒绝。核验 systemctl cat/show、进程实际组、NoNewPrivs、挂载、网络、服务资源、入口各级权限与 sudo 清单。在服务身份内对包装程序及其他命令的非交互 sudo 均应失败，直接 Docker API 仍拒绝，只有合法会话的专用请求成功。
+2. **六次闭环。** 用可撤销的测试需求和受控错误断言，每家分别经 build 和一次真实 archive 驱动的 revise，无 TTY、无人工代跑。在每个会话内工具首次返回用例名、断言差异、非零退出及哈希 A，模型编辑后同项在 B 退出零，A 与 B 不同。对齐相同依赖下的 digest 与四项操作，验证全量和两种语法检查。再改源码验证旧回执无效。首个接入片提供 OpenCode，末片补齐其余两家并回归 OpenCode。六会话分列握手延迟、匿名请求数和出口剩余额度，确认复跑不增加 REST 调用，主干查询、raw 下载另计。仅 CLI 启动或假工具成功不计。
 3. **权限、网络和写入。** 发送额外 Docker 参数、镜像名、宿主路径、选项、拼接、越界和两种指定链接，检查拒绝先于容器创建。用测试夹具探测虚假凭据哨兵、套接字、出站及回环，检查非 root、无特权、外联失败、回环成功。比对运行前后工作区和发布 diff，只有模型预期编辑，临时文件、Git 夹具、缓存和日志均未进入补丁。
 4. **资源和恢复。** 记录空闲、Builder 单跑、Builder 与全量并行时 Runner 及容器各自 cgroup 的 memory.peak、CPU 限流、PID 峰值、OOM 事件和任务盘、Docker 数据盘剩余空间，注明采样窗口与单位。在删除容器前采样。受控触发超时、内存和进程上限、取消 Job、杀客户端、强杀包装进程及服务重启。检查下一次调用或启动完成后无旧容器、目录或专用卷，预置无关容器不受影响。Docker 不可用时应拒绝新验证，恢复后先清理。
 5. **镜像更新。** 用一次正常受审的依赖升级记录合入 SHA、受控构建日志、公开包匿名拉取、锁 PR 与新 digest。未合入、合入未换锁两段均核对不匹配，锁生效后冷拉一次、三家热跑复用。仅升项目版本验证无重建，改 vendor 或 Dockerfile 验证指纹变化。分列宿主安装、拉取、采集和执行耗时，执行 4.7 的对照实验。真实主干合入才能观察的结果在相应合入后补录，作为后续启用及最终验收前置，不能用模拟数据提前签收。
@@ -168,6 +188,7 @@ ora2 是无生产数据和服务的专用 Linux x86_64 主机，cgroup v2。服�
 以三家均通过的生效提交和时间为起点，按创建顺序选连续三个新建纳管标准代码 PR，排除在途、设计、轻量、普通维护和依赖更新。逐 PR 记 Builder、阶段、head、命中用例与失败类别、调用及复跑次数、各段耗时、发布后 CI 自修次数、评审修订次数、CI/双审/合并结果。分列 DEPENDENCY_MISMATCH、超时、工具未执行、场景未触发及过期状态，均不计通过，不能换样本补绿。三家闭环证据单列，试行不要求恰好覆盖三家。
 
 - 正常反查从授权 implement_code 到 prepare、检出、宿主安装、Builder 调用。准入通过后可先刷新可信锁副本，首次任务写入为受控账本和快照，校验成功后才可能拉取和启动。断言失败清理后可再次采集，成功回执只对应最后内容。HEAD 校验及导出后由托管 publish、正式 CI 和双审决定结果。revise 更换为 archive 指定的基线，重新准入，旧会话失效。
+- 接力反查从机器人授权合并到 dispatchDesign 登记、派发、prepare 复验。首次建 PR 后若 CI 自修，先有新提交与 CI 派发，再由 publish_ci_fix 输出驱动评论写入和 review_pr。即使发布 Job 尚未结束，成功步骤和匹配登记即可放行。若评论写入后 head 已变，下游 prepare 在派 pending 或调度 Runner 前拒绝，保留上游提交、CI 与评论供核查。独立修订派发同验，另要求发布 Job 成功。
 - 阻塞反查从外仓 PR 携伪造纳管标记触发 review_pr 开始。同仓检查在托管 prepare 失败，无自托管 checkout、安装、会话或补丁。合法任务但依赖已合入、锁仍旧时允许产生采集记录，三方比较失败后清理，零拉取、零测试，Builder 收到明确原因，发布仍走原路。若宿主 npm 安装已先失败，则无会话，不能把它统计成上述不匹配。
 
 ## 6. 风险与回滚
@@ -179,12 +200,12 @@ ora2 是无生产数据和服务的专用 Linux x86_64 主机，cgroup v2。服�
 | 候选测试卡死、磁盘压力、入口异常 | 终止所属任务，锁内对账，余量恢复前停止接收。清理失败人工核对账本与 Docker 元数据，禁止清整个 Docker 或 Runner 工作目录 |
 | CLI 配置失效、权限意外扩大或凭据疑似暴露 | 立即停用入口并暂停相关任务，按现有安全流程核查和撤销受影响授权。独立回退对应受审接入，恢复原模板与 CI 说明，不能以开放 shell 保持可用 |
 
-**ora2 撤销顺序。** 管理员先暂停派发，停止并禁用 ai-sota-test.socket，枚举并停止对应模板服务实例。核对账本、容器身份及临时目录，执行受限清理并确认无剩余任务。移除本次安装的两个单元、专用 socket、包装程序及配套模块和可信锁副本，重载 systemd，保留已脱敏审计证据。核对原 Runner 服务无新增 drop-in、sudoers 或附加组，运行原安装器 verify，复测 Docker 拒绝、路径隔离、订阅和原 Builder 路径。专用镜像仅在确认无人使用后按 digest 个别清理。主干按反序撤销工具注入与模板、停止镜像发布，保留正常 CI 和已有门禁。无需回滚数据库、站点生产镜像或其他主机。
+**ora2 撤销顺序。** 管理员先暂停派发，停止并禁用 ai-sota-test.socket，枚举并停止对应模板服务实例。核对账本、容器身份及临时目录，执行受限清理并确认无剩余任务。移除本次安装的两个单元、专用 socket、包装程序及配套模块和可信锁副本，重载 systemd，保留已脱敏审计证据。核对原 Runner 服务无新增 drop-in、sudoers 或附加组，运行原安装器 verify，复测 Docker 拒绝、路径隔离、订阅和原 Builder 路径。专用镜像仅在确认无人使用后按 digest 个别清理。主干按反序撤销工具注入与模板、停止镜像发布。恢复旧接力时先停派并排空在途任务，在验证能力已关闭后撤回强制校验，再停发评论 ID，最后移除可选输入，保留历史评论、正常 CI 和已有门禁。无需回滚数据库、站点生产镜像或其他主机。
 
 ### 6.1 需维护者确认的假设与决策点
 
 - 确认 ora2 继续专用、可使用系统按连接激活、Runner 注册和仓库分配可核验，接受零 sudo 路线。若要求改用 sudo，必须先解决挂载隔离与整服务授权冲突并重新评审，不能直接落地 drop-in。
-- 确认允许的人工与自动派发身份、主干同步来源、公开 GHCR 包及资源余量。未核实的 CLI 无头能力和 GitHub 活动步骤可见性均为启用条件。
+- 确认允许的人工与自动派发身份、复用机器人评论的接力证据、共享出口匿名预算与连接期本地撤销边界、Git 和 raw 主干同步来源、公开 GHCR 包及资源余量。未核实的 CLI 无头能力和 GitHub 活动步骤可见性均为启用条件。
 - 明确授权开发、主机试装与维护者受保护路径的审入责任，首片合并前书面确认关单安排。方案通过本身不授权主机操作。
 
 ## 7. 实施顺序
