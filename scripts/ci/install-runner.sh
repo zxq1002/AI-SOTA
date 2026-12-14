@@ -19,8 +19,8 @@ keyring=ai-sota-runner-keyring.service
 runtime=/run/ai-sota-runner-keyring
 swapfile=/swap-ai-sota-runner
 node_version=26.13.1
-codex_version=0.172.0
-opencode_version=2.3.0
+codex_version=0.177.4
+opencode_version=2.5.1
 node_home="$runner_home/.local/tri-agent/node"
 agent_home="$runner_home/.local/tri-agent/agents"
 agent_bin="$agent_home/node_modules/.bin"
@@ -80,6 +80,20 @@ check_managed_cli() {
   [[ -x "$agy_bin" ]] || die "专用 Antigravity CLI 缺失，请重跑 install"
 }
 
+# Antigravity 不锁精确版本，安装时用官方自更新检查最新版；旧版本缺少 update 或自更新失败时，
+# 回退到官方安装脚本的暂存目录安装，避免受“目标已存在即退出”限制，并保留官方校验和验证。
+install_antigravity() {
+  local stage="$1/agy-stage"
+  if [[ -x "$agy_bin" ]] && "$agy_bin" update; then
+    return 0
+  fi
+  mkdir -p "$stage"
+  download https://antigravity.google/cli/install.sh -o "$stage/install.sh"
+  bash "$stage/install.sh" --dir "$stage"
+  mkdir -p "$(dirname "$agy_bin")"
+  install -m 0755 "$stage/agy" "$agy_bin"
+}
+
 toolchain() {
   local arch="$1" tmp archive release tag asset checksum
   export PATH="$tool_path"
@@ -100,10 +114,7 @@ toolchain() {
     npm install --prefix "$agent_home" --save-exact --no-fund --no-audit \
       "@openai/codex@$codex_version" "@opencode/cli@$opencode_version"
   fi
-  if [[ ! -x "$agy_bin" ]]; then
-    download https://antigravity.google/cli/install.sh -o "$tmp/agy-install.sh"
-    bash "$tmp/agy-install.sh"
-  fi
+  install_antigravity "$tmp"
   check_managed_cli
   "$agent_bin/opencode" service set disabled true
   node --version

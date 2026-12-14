@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
-> 适用项目版本 v1.55.2 · 更新日期 2026-12-06 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.2.3 · 修订日期 2026-12-06
+> 适用项目版本 v1.64.1 · 更新日期 2026-12-14 · 见 [研发工作流](tri-agent-dev-workflow.md)
+> 手册版本 v1.2.4 · 修订日期 2026-12-14
 
 ## 1. 准备主机和仓库
 
@@ -75,7 +75,7 @@ sudo ai-sota-runner start
 ```
 
 - `models` 显示 Runner 保存的 Codex 思考等级。显示 `CLI 默认` 表示档位由 Codex CLI 决定。`models --list codex` 额外显示订阅目录中的默认模型、各模型建议的默认档位及支持档位。目录默认档位可能与本地 Codex 配置不同。交互选择三家模型后可设置 Codex 档位，回车保留当前档位，输入 `default` 恢复 CLI 默认行为。显式设置的档位同时传给 Codex 的 Builder、Reviewer 和预检短调用。切换模型时档位独立保留，可同时用 `--codex-effort default` 恢复默认。 [Codex 档位配置](https://developers.openai.com/codex/config-reference/) · [Codex 模型目录](https://developers.openai.com/codex/app-server/)
-- `--list` 会在与预检相同的 systemd 文件与资源隔离边界下调用专用用户目录中的三家 CLI（Codex 通过 `codex app-server` 的 `model/list` 查询并默认排除隐藏模型；Antigravity 调用 `agy models`，解析按 `agy 1.5.18` 的制表符分隔格式验证，若上游输出格式变更则降级为 `[不可用]`；OpenCode 调用 `opencode --standalone models` 并仅展示 `opencode-go/` 模型），不修改配置。Runner 运行中执行 `--list` 为尽力查询（best-effort），不抢占安装锁，但若查询目标全部失败则返回非零退出码；与当前已保存配置的模型完全匹配的目录项末尾标 `*`；若目录只有基础模型、而当前配置带档位，则在基础模型行标 `* (#VARIANT)`（未配置时标题显示 `CLI 默认` 且不标 `*`，已保存模型不在当前目录时也不标 `*`）。
+- `--list` 会在与预检相同的 systemd 文件与资源隔离边界下调用专用用户目录中的三家 CLI（Codex 通过 `codex app-server` 的 `model/list` 查询并默认排除隐藏模型；Antigravity 调用 `agy models`，解析按 `agy 1.5.30` 的制表符分隔格式验证，若上游输出格式变更则降级为 `[不可用]`；OpenCode 调用 `opencode --standalone models` 并仅展示 `opencode-go/` 模型），不修改配置。Runner 运行中执行 `--list` 为尽力查询（best-effort），不抢占安装锁，但若查询目标全部失败则返回非零退出码；与当前已保存配置的模型完全匹配的目录项末尾标 `*`；若目录只有基础模型、而当前配置带档位，则在基础模型行标 `* (#VARIANT)`（未配置时标题显示 `CLI 默认` 且不标 `*`，已保存模型不在当前目录时也不标 `*`）。
 - `--interactive`（简写 `-i`）仅在交互终端且 Runner 已停止时运行。每家支持按序号选择、输入 `0`/回车保持当前、输入 `d` 恢复默认、输入 `m` 手工录入模型 ID。指定 OpenCode 思考档位时，用 `m` 输入完整的 `opencode-go/MODEL#VARIANT`，模型和档位合计最多 128 字符；按序号选择同名模型时会保留当前档位，如需去掉档位，用 `m` 输入不带 `#VARIANT` 的完整 ID，或按 `d` 恢复默认。`#VARIANT` 的合法取值以 OpenCode 及模型提供方文档为准（例如 `high`）。Codex 和 Antigravity 的手工 ID 同样最多 128 字符，`default` 和 `auto` 为保留字。单家目录暂不可用时仍可选择其他家或手工输入。确认 `y` 后原子写入 `/etc/ai-sota-runner/models.env`，输入其他内容或按 `Ctrl+C` 可取消。
 - 命令行修改时，未传的选项保留原值，`default` 可单独恢复某家默认值，无需重新注册或登录已有订阅。systemd 从 root 管理的 `/etc/ai-sota-runner/models.env` 给预检和 Runner 服务传入同一组模型，Actions 的 Builder 和 Reviewer 继承 Runner 的设置。需要固定模型时，请填写明确的模型 ID。`start` 会用保存的设置重跑短调用，验证账号和模型实际可用后才启动 Runner。若预检失败，可以用 `models` 改回可用模型，再运行 `start`。 [systemd 环境文件](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#EnvironmentFile=)
 
@@ -99,7 +99,7 @@ sudo bash scripts/ci/install-runner.sh install \
 ```
 
 - `--swap-gib 0` 不创建文件或改动 `fstab`，Runner 不会使用系统现有 Swap。设置正数时，有足够活动 Swap 就复用，否则在 ext4/XFS 根分区创建并登记脚本自己的文件。已有脚本 Swap 文件大小不同会退出，先停 Runner、检查主机内存是否足以承受 `swapoff`，再由管理员处理本文件及对应的 `fstab` 条目。
-- 重装同一仓库可更新资源参数，既有注册和订阅登录保留。先确认目标 Runner 空闲并执行 `sudo ai-sota-runner stop`，在 checkout 用相同仓库和名称重跑安装，再执行 `start`。未传的参数沿用已保存值。只改模型时使用 `models`。仓库更新 `scripts/ci/run-agent.sh`、`scripts/ci/runner-model-catalog.py`、`package.json` 或 `package-lock.json` 后，也用这一步同步 `/usr/local/libexec/ai-sota-runner/` 中的副本。Actions 从仓库检出这些文件。
+- 重装同一仓库可更新资源参数，既有注册和订阅登录保留。先确认目标 Runner 空闲并执行 `sudo ai-sota-runner stop`，在 checkout 用相同仓库和名称重跑安装，再执行 `start`。未传的参数沿用已保存值。只改模型时使用 `models`。仓库更新 `scripts/ci/run-agent.sh`、`scripts/ci/runner-model-catalog.py`、`package.json` 或 `package-lock.json` 后，也用这一步同步 `/usr/local/libexec/ai-sota-runner/` 中的副本。Actions 从仓库检出这些文件。重装还会把 Codex/OpenCode 升级到安装器固定版本：Codex `0.177.4`、OpenCode `2.5.1`；已有 Antigravity 安装通过 `agy update` 升级到官方最新版（本次核对为 `1.5.30`），自更新不可用时回退官方安装脚本的暂存目录安装。
 - 共用生产主机时只运行自己控制的可信私有仓库、工作流及分支。Runner 和生产服务使用不同 UID，不给 Runner 加 Docker、sudo 或生产服务组。预检和 Runner 服务均限制文件写入范围，并屏蔽其他家目录、常见生产目录、讨论组环境文件、兼容路由登记及长期凭据文件、容器管理套接字。文件系统保护不隔离本机网络服务，生产 API 仍需独立鉴权。 [GitHub 自托管 Runner 信任边界](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [systemd 文件系统保护](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
 - 同机启用前按本机实际路径核对生产数据、备份和凭据不可被 Runner 账号访问。用 `sudo systemctl edit ai-sota-runner.service` 增加实际需要屏蔽的 `InaccessiblePaths=`，保留原有限额。登录和注册 CLI 本身以独立 UID 运行，仍要检查生产文件的操作系统权限。脚本遇到已有同名但未由它创建的用户或服务会退出，ora2 的手工环境继续保留。可在新主机（或经计划注销并迁移旧 Runner 后）使用脚本。
 
