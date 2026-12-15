@@ -1326,6 +1326,7 @@ def reconcile_ledgers(config: HostConfig, docker: Any) -> list[str]:
                     [
                         "ps",
                         "-aq",
+                        "--no-trunc",
                         "--filter",
                         "label=ai-sota-test.managed=1",
                         "--filter",
@@ -1348,7 +1349,12 @@ def reconcile_ledgers(config: HostConfig, docker: Any) -> list[str]:
                 try:
                     insp = docker.run(["inspect", "--format", "{{json .Config.Labels}}", ref], timeout=10.0)
                     if insp.returncode != 0:
-                        if b"No such object" in insp.stderr or b"No such container" in insp.stderr:
+                        # 同一容器按 ID 删除后再按名称对账。Docker 29 的缺失提示为小写。
+                        missing = re.fullmatch(
+                            rb"(?:error(?: response from daemon)?: )?no such (?:object|container): "
+                            + re.escape(ref.encode()), insp.stderr.strip(), re.IGNORECASE,
+                        )
+                        if missing:
                             continue
                         raise WrapperError("CLEANUP_FAILED", "无法核实容器身份")
                     labels = json.loads(insp.stdout.decode("utf-8", errors="replace").strip() or "{}")

@@ -551,7 +551,8 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
                 if "Labels" in fmt:
                     c = self.containers.get(ref)
                     if not c:
-                        return subprocess.CompletedProcess(args, 1, b"", b"No such object")
+                        msg = getattr(self, "missing", "error: no such object: {ref}")
+                        return subprocess.CompletedProcess(args, 1, b"", msg.format(ref=ref).encode())
                     return subprocess.CompletedProcess(args, 0, (json.dumps(c["labels"]) + "\\n").encode("utf-8"), b"")
                 if getattr(self, "override", None):
                     return subprocess.CompletedProcess(args, *self.override, b"")
@@ -676,6 +677,15 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
         assert not list((state_dir / "tasks").iterdir()) and not list((state_dir / "ledger").iterdir())
         assert list(docker.containers) == ["unrelated-prod"]
     docker.run = normal_run
+
+    # 仅精确对应当前引用的已删除提示可放行，其他诊断须保留账本。
+    for docker.missing in ("permission denied", "error: no such object: unrelated"):
+        failed = eng._execute_run(admission=adm, seq=5, req={"type":"run","request_id":"inspect","op":"test-all"}, peer=peer, cancel_event=cancel_ev)
+        assert failed["category"] == "CLEANUP_FAILED" and not failed["ok"]
+        assert list((state_dir / "ledger").glob("*.json"))
+        docker.missing = "Error: No such object: {ref}"
+        assert mod.run_cleanup_mode(cfg, docker=docker) == 0
+    docker.missing = "Error response from daemon: No such container: {ref}"
 
     # 2) OOM 分类
     docker.next_oom = True
