@@ -215,6 +215,12 @@ test('test-image.yml 静态契约：仅 main push 触发、精确 SHA 检出、�
   const smokeRun = byName.get('无 Git 快照全量冒烟测试').run;
   assert.match(smokeRun, /timeout --kill-after=10/);
   assert.match(smokeRun, /docker rm -f "\$cname"/);
+  assert.match(smokeRun, /--pids-limit=512/);
+  assert.match(smokeRun, /--memory=512m/);
+  assert.match(smokeRun, /--memory-swap=1024m/);
+  assert.match(smokeRun, /--cpus=1\.5/);
+  assert.match(smokeRun, /\/work:rw,exec,nosuid,nodev,size=192m/);
+  assert.match(smokeRun, /\/tmp:rw,exec,nosuid,nodev,size=128m/);
   assert.ok(byName.has('复用远端已发布镜像并核验指纹'), '必须支持跳过构建时核验远端镜像并重产候选');
 });
 

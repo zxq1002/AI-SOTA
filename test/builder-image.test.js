@@ -384,6 +384,37 @@ test('指纹拒绝非法 JSON、版本不一致、缺失文件、符号链接及
   const validLegacyRes = runPy(['compute', '--root', validLegacyDir]);
   assert.equal(validLegacyRes.status, 0, validLegacyRes.stderr);
   assert.match(validLegacyRes.stdout.trim(), /^[0-9a-f]{64}$/);
+
+  // 嵌套 overrides 边界：合法多层覆盖可计算指纹，嵌套外部来源被拒绝，普通 dependencies 对象值被拒绝
+  const nestedOverridesDir = mkdtempSync(join(tmpdir(), 'ai-sota-fp-nested-ovr-'));
+  t.after(() => rmSync(nestedOverridesDir, { recursive: true, force: true }));
+  copyFingerprintInputs(nestedOverridesDir);
+  const nestedPkg = JSON.parse(readFileSync(join(nestedOverridesDir, 'package.json'), 'utf8'));
+  nestedPkg.overrides = { ...(nestedPkg.overrides || {}), parent: { child: '^1.2.3' } };
+  writeFileSync(join(nestedOverridesDir, 'package.json'), JSON.stringify(nestedPkg, null, 2) + '\n');
+  const nestedRes = runPy(['compute', '--root', nestedOverridesDir]);
+  assert.equal(nestedRes.status, 0, nestedRes.stderr);
+  assert.match(nestedRes.stdout.trim(), /^[0-9a-f]{64}$/);
+
+  expectRejectedWithReason(
+    '嵌套 overrides 包含外部 tarball 来源',
+    (dir) => {
+      const p = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+      p.overrides = { ...(p.overrides || {}), parent: { child: 'https://evil.example/child.tgz' } };
+      writeFileSync(join(dir, 'package.json'), JSON.stringify(p, null, 2) + '\n');
+    },
+    ['使用了受禁的非公开 npm 依赖说明符', 'package.json.overrides.parent.child'],
+  );
+
+  expectRejectedWithReason(
+    '普通 dependencies 不允许嵌套对象值',
+    (dir) => {
+      const p = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+      p.dependencies.badobj = { nested: '^1.0.0' };
+      writeFileSync(join(dir, 'package.json'), JSON.stringify(p, null, 2) + '\n');
+    },
+    ['依赖声明类型非法', 'package.json.dependencies.badobj'],
+  );
 });
 
 test('锁文件格式校验与三方一致性比较（含防假绿场景）', (t) => {
@@ -459,6 +490,8 @@ test('workflow 触发路径与 fingerprint 输入集合严格相等且遵循受�
   }
   assert.match(dockerfileRaw, /npm ci --ignore-scripts[^\n]*--registry=https:\/\/registry\.npmjs\.org\//);
   assert.match(dockerfileRaw, /tzdata/);
+  assert.match(dockerfileRaw, /--max-old-space-size=384/);
+  assert.match(dockerfileRaw, /--test-concurrency=1/);
   assert.match(dockerfileRaw, /scripts\/vendor\.mjs/);
   assert.match(dockerfileRaw, /mermaid\.min\.js/);
   assert.match(dockerfileRaw, /^USER node$/m);
