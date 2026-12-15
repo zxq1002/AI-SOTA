@@ -222,9 +222,24 @@ def _build_clean_env(tmp_dir: Path, *, path_env: str = DEFAULT_PATH) -> dict[str
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "NODE_ENV": "test",
+        "NODE_OPTIONS": "--max-old-space-size=384",
         "CI": "1",
         "TZ": "Asia/Shanghai",
     }
+
+
+def _log_cgroup_peaks() -> None:
+    """尽最大努力读取当前容器 cgroup v2 资源峰值，便于校准 2C/1G 主机上限。"""
+    metrics = []
+    for name in ("memory.peak", "memory.swap.peak", "pids.peak"):
+        p = Path("/sys/fs/cgroup") / name
+        try:
+            if p.is_file():
+                metrics.append(f"{name}={p.read_text(encoding='utf-8').strip()}")
+        except OSError:
+            pass
+    if metrics:
+        print(f"[builder-test] cgroup {' '.join(metrics)}", file=sys.stderr)
 
 
 def _run_checked(argv: list[str], cwd: Path, env: dict[str, str]) -> None:
@@ -316,7 +331,7 @@ def run_operation(
         init_git_fixture(work_dir, clean_env)
         if attach_dependencies:
             attach_deps(work_dir, deps_dir)
-        argv = [node_bin, "--test", *test_files]
+        argv = [node_bin, "--test", "--test-concurrency=1", *test_files]
 
     proc = subprocess.Popen(
         argv,
@@ -340,8 +355,12 @@ def run_operation(
             except ProcessLookupError:
                 pass
             proc.wait()
+        if op == "test-all":
+            _log_cgroup_peaks()
         print(f"CONTAINER_RUN_ERROR: {op} 执行超过内部硬时限 {effective_timeout}s 已按进程组终止", file=sys.stderr)
         return 124
+    if op == "test-all":
+        _log_cgroup_peaks()
     if rc < 0:
         return 128 + abs(rc)
     return rc
