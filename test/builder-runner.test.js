@@ -34,7 +34,8 @@ test('systemd 单元契约与生产 CLI 零越权边界', () => {
   for (const option of ['NoNewPrivileges', 'ProtectKernelTunables', 'ProtectKernelModules', 'ProtectControlGroups', 'RestrictRealtime', 'LockPersonality']) {
     assert.ok(serviceUnit.split('\n').includes(option + '=yes'));
   }
-  assert.match(serviceUnit, /User=root/);
+  assert.doesNotMatch(serviceUnit, /^\s*User\s*=/m);
+  assert.match(serviceUnit, /^Group=root$/m);
   assert.match(serviceUnit, /StandardInput=socket/);
   assert.match(serviceUnit, /StandardOutput=socket/);
   assert.match(serviceUnit, /DOCKER_HOST=unix:\/\/\/run\/docker\.sock/);

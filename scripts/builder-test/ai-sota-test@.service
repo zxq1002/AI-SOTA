@@ -5,7 +5,7 @@ After=docker.service
 
 [Service]
 Type=simple
-User=root
+# 使用系统服务默认身份，避免显式指定用户时丢失降权采集所需的 CAP_SETUID。
 Group=root
 StandardInput=socket
 StandardOutput=socket
