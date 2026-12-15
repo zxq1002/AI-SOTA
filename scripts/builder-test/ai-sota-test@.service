@@ -1,0 +1,34 @@
+[Unit]
+Description=AI-SOTA Builder Isolated Test Session (%i)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+WorkingDirectory=/var/lib/ai-sota-test
+StateDirectory=ai-sota-test
+StateDirectoryMode=0700
+RuntimeDirectory=ai-sota-test
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0750
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+Environment=LANG=C.UTF-8
+Environment=DOCKER_HOST=unix:///run/docker.sock
+Environment=DOCKER_CONFIG=/run/ai-sota-test/docker-empty
+Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root /run/ai-sota-test/docker-empty
+ExecStartPre=/usr/bin/python3 -I /usr/local/bin/ai-sota-test --cleanup
+ExecStart=/usr/bin/python3 -I /usr/local/bin/ai-sota-test
+ExecStopPost=/usr/bin/python3 -I /usr/local/bin/ai-sota-test --cleanup
+Restart=no
+TimeoutStopSec=30s
+KillMode=control-group
+UMask=0077
+ProtectHome=read-only
+PrivateTmp=yes

@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
-> 适用项目版本 v1.64.1 · 更新日期 2026-12-14 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.2.4 · 修订日期 2026-12-14
+> 适用项目版本 v1.66.0 · 更新日期 2026-12-15 · 见 [研发工作流](tri-agent-dev-workflow.md)
+> 手册版本 v1.3.0 · 修订日期 2026-12-15
 
 ## 1. 准备主机和仓库
 
@@ -151,10 +151,19 @@ sudo journalctl -u ai-sota-runner.service -u ai-sota-runner-keyring.service -n 8
 
 ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水线峰值约 641 MiB 内存和 310 MiB Swap，0 OOM。PR #116 同步后的新 Issue 也在 ora2 完成了 Antigravity 构建和自动修订，两次无命令确认。该测试的设计 PR 在同一 SHA 上 CI 通过、双审门禁因方案内容异议阻断。 [资源验收](https://github.com/zxq1002/AI-SOTA/pull/114#issuecomment-7234733292) · [真机 Actions](https://github.com/zxq1002/ai-sota-pr114-actions-acceptance/actions/runs/46164156766) · [设计 PR #14](https://github.com/zxq1002/ai-sota-pr114-actions-acceptance/pull/14)
 
+## 6. 受控 Builder 隔离自测入口（ai-sota-test）
+
+仅当维护者完成审批与实机前置核验后，方可在专用非生产主机（如 `ora2`）安装隔离自测入口；生产同机 Runner 严禁接入。该入口保留原 Runner 服务 `NoNewPrivileges=yes` 与零 `sudo` 边界，通过 systemd `Accept=yes` 按连接激活 root 模板服务，仅由包装器隔离调用系统 Docker。
+
+1. **安装核验前固定文件**：从审定的主干提交核算并安装 `root:root` 且不可由 `ai-sota-runner` 写入的副本（`/usr/local/bin/ai-sota-test` `0755`、`/usr/local/lib/ai-sota-test/{fingerprint.py,mcp.py}` `0755`、`ai-sota-test.socket` 与 `ai-sota-test@.service` 到 `/etc/systemd/system/`），同时创建 `0600` `/etc/ai-sota-test/config.json`（固定 `repo`、`runner_id`、`runner_name`、`checkout_root`、`allowed_maintainers`、`enabled_seats`、`allowed_workflow_sha256`、`enabled_at`），逐级核实父目录均为 `root:root` 独占写入。
+2. **启用与状态核验**：`sudo systemctl daemon-reload && sudo systemctl enable --now ai-sota-test.socket`，确认 `/run/ai-sota-test/control.sock` 属主为 `root:ai-sota-runner` 且权限为 `0660`；确认原 `ai-sota-runner.service` 无新增 drop-in、无 sudoers、无附加组且继续拦截 direct Docker API，随后以实际 `workflow_dispatch` 任务（OpenCode code build/revise）核对握手、容器 cgroup 峰值与零遗留回收。
+3. **撤销顺序**：维护者先暂停新派发，停止并禁用 `ai-sota-test.socket`，枚举并停止全部 `ai-sota-test@*.service` 实例；运行 `sudo python3 -I /usr/local/bin/ai-sota-test --cleanup` 核对账本与残余容器清零（保留无关容器），移除两份 unit、socket、`/usr/local/bin/ai-sota-test`、`/usr/local/lib/ai-sota-test/` 与 `/etc/ai-sota-test/config.json`，执行 `sudo systemctl daemon-reload` 并重跑 `sudo ai-sota-runner verify` 确认原有隔离与订阅无退化。
+
 ## 更新历史
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.3.0 | 2026-12-15 | 新增第 6 节 `ai-sota-test` 受控 Builder 隔离自测入口的安装核验、配置锚定与撤销顺序说明。 |
 | v1.2.4 | 2026-12-14 | 升级 Runner 默认 Codex/OpenCode 版本，安装时同步更新 Antigravity；Codex 目录包含 GPT-6.3 Astra。 |
 | v1.2.3 | 2026-12-06 | 支持配置 Codex 思考等级，并查询模型目录的默认及支持档位。 |
 | v1.2.2 | 2026-11-29 | `models --list`/`--interactive` 识别并标记变体档位；按序号选择同名模型时保留当前档位；支持目录返回带档位的 Go 模型。 |

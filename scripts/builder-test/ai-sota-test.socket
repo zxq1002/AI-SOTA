@@ -1,0 +1,19 @@
+[Unit]
+Description=AI-SOTA Builder Isolated Test Control Socket
+Requires=docker.service
+After=docker.service
+
+[Socket]
+ListenStream=/run/ai-sota-test/control.sock
+Accept=yes
+MaxConnections=4
+SocketUser=root
+SocketGroup=ai-sota-runner
+SocketMode=0660
+DirectoryMode=0750
+RuntimeDirectory=ai-sota-test
+RuntimeDirectoryMode=0750
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

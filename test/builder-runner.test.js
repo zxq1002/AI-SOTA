@@ -1,0 +1,690 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+
+const WRAPPER_PATH = fileURLToPath(new URL('../scripts/builder-test/ai-sota-test', import.meta.url));
+const SOCKET_UNIT_PATH = fileURLToPath(new URL('../scripts/builder-test/ai-sota-test.socket', import.meta.url));
+const SERVICE_UNIT_PATH = fileURLToPath(new URL('../scripts/builder-test/ai-sota-test@.service', import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+function runPy(code, args = []) {
+  const res = spawnSync('python3', ['-I', '-c', code, WRAPPER_PATH, ...args], {
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+  assert.equal(res.status, 0, `Python 断言失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
+  return res;
+}
+
+test('systemd 单元契约与生产 CLI 零越权边界', () => {
+  const socketUnit = readFileSync(SOCKET_UNIT_PATH, 'utf8');
+  const serviceUnit = readFileSync(SERVICE_UNIT_PATH, 'utf8');
+
+  assert.match(socketUnit, /ListenStream=\/run\/ai-sota-test\/control\.sock/);
+  assert.match(socketUnit, /Accept=yes/);
+  assert.match(socketUnit, /SocketUser=root/);
+  assert.match(socketUnit, /SocketGroup=ai-sota-runner/);
+  assert.match(socketUnit, /SocketMode=0660/);
+  assert.match(socketUnit, /RemoveOnStop=yes/);
+
+  assert.match(serviceUnit, /User=root/);
+  assert.match(serviceUnit, /StandardInput=socket/);
+  assert.match(serviceUnit, /StandardOutput=socket/);
+  assert.match(serviceUnit, /DOCKER_HOST=unix:\/\/\/run\/docker\.sock/);
+  assert.match(serviceUnit, /DOCKER_CONFIG=\/run\/ai-sota-test\/docker-empty/);
+  assert.match(serviceUnit, /ExecStart=\/usr\/bin\/python3 -I \/usr\/local\/bin\/ai-sota-test\b/);
+  assert.match(serviceUnit, /ExecStopPost=\/usr\/bin\/python3 -I \/usr\/local\/bin\/ai-sota-test --cleanup/);
+  assert.match(serviceUnit, /Restart=no/);
+  assert.doesNotMatch(serviceUnit, /sudo/i);
+
+  // 生产 CLI 拒绝未知参数及非 root 上下文
+  const badArg = spawnSync('python3', ['-I', WRAPPER_PATH, '--fake-arg'], { encoding: 'utf8' });
+  assert.equal(badArg.status, 2);
+  assert.match(badArg.stderr, /不接受命令行参数/);
+
+  const nonRoot = spawnSync('python3', ['-I', WRAPPER_PATH], {
+    encoding: 'utf8',
+    env: { ...process.env, AI_SOTA_TEST_CONFIG: '/tmp/evil.json', DOCKER_HOST: 'tcp://127.0.0.1:2375' },
+  });
+  assert.equal(nonRoot.status, 1);
+  assert.match(nonRoot.stderr, /systemd root/);
+
+  const cleanupNonRoot = spawnSync('python3', ['-I', WRAPPER_PATH, '--cleanup'], { encoding: 'utf8' });
+  assert.equal(cleanupNonRoot.status, 1);
+});
+
+test('§4.2 握手准入、匿名 REST 预算（6×5=30 且复跑零调用）与步骤滞后容忍', () => {
+  const py = `
+import hashlib, importlib.machinery, importlib.util, io, json, sys, tempfile
+from pathlib import Path
+from datetime import datetime, timezone
+
+loader = importlib.machinery.SourceFileLoader("ast_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("ast_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["ast_mod"] = mod
+loader.exec_module(mod)
+
+wf_bytes = b"name: tri-agent-dev\\n# trusted workflow\\n"
+wf_sha = hashlib.sha256(wf_bytes).hexdigest()
+head_sha = "a" * 40
+enabled_at = "2026-12-15T01:00:00Z"
+
+with tempfile.TemporaryDirectory(prefix="ast-adm-") as tmp:
+    tpath = Path(tmp)
+    checkout = tpath / "repo"
+    (checkout / "src").mkdir(parents=True)
+    (checkout / "src" / "app.js").write_text("console.log('ok');\\n", encoding="utf-8")
+    state_dir = tpath / "state"
+
+    cfg = mod.HostConfig(
+        repo="zxq1002/AI-SOTA",
+        runner_id=77,
+        runner_name="ora2",
+        checkout_root=checkout,
+        allowed_maintainers=frozenset({"zxq1002"}),
+        enabled_seats=frozenset({"opencode"}),
+        allowed_workflow_sha256=wf_sha,
+        enabled_at=enabled_at,
+        allowed_uid=1002,
+        state_dir=state_dir,
+        step_poll_retries=2,
+        step_poll_delay_sec=0.0,
+    )
+
+    state = {"scenario": "ok_with_lag", "rest_calls": 0, "jobs_poll": 0, "remaining": 60}
+
+    def fake_http(url, *, accept="", timeout=10.0, max_bytes=1024):
+        sc = state["scenario"]
+        if url.startswith("https://raw.githubusercontent.com/"):
+            if sc == "wf_mismatch":
+                return mod.HttpResponse(200, {}, b"tampered workflow")
+            return mod.HttpResponse(200, {}, wf_bytes)
+
+        state["rest_calls"] += 1
+        state["remaining"] -= 1
+        hdrs = {"x-ratelimit-remaining": str(state["remaining"]), "x-ratelimit-reset": "1797336000"}
+        if sc == "rate_limit_429":
+            return mod.HttpResponse(429, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1797336000"}, b"{}")
+
+        if "/attempts/" in url:
+            state["jobs_poll"] += 1
+            if sc == "bad_pagination":
+                return mod.HttpResponse(200, {"link": '<https://api.github.com/next>; rel="next"', **hdrs}, json.dumps({"total_count": 2, "jobs": []}).encode())
+            if sc == "missing_prepare":
+                jobs = [{"name": "build (opencode)", "status": "in_progress", "runner_id": 77, "runner_name": "ora2", "steps": []}]
+                return mod.HttpResponse(200, hdrs, json.dumps({"total_count": 1, "jobs": jobs}).encode())
+            if sc == "wrong_seat":
+                jobs = [
+                    {"name": "prepare", "status": "completed", "conclusion": "success"},
+                    {"name": "build (codex)", "status": "in_progress", "runner_id": 77, "runner_name": "ora2", "started_at": "2026-12-15T01:05:00Z", "steps": [{"name": "运行 Builder（codex，code）", "status": "in_progress"}]},
+                ]
+                return mod.HttpResponse(200, hdrs, json.dumps({"total_count": 2, "jobs": jobs}).encode())
+            step_status = "queued" if (sc == "ok_with_lag" and state["jobs_poll"] < 3) else "in_progress"
+            jobs = [
+                {"name": "prepare", "status": "completed", "conclusion": "success"},
+                {
+                    "name": "build (opencode)",
+                    "status": "in_progress",
+                    "runner_id": 77,
+                    "runner_name": "ora2",
+                    "started_at": "2026-12-15T01:05:00Z",
+                    "steps": [{"name": "运行 Builder（opencode，code）", "status": step_status}],
+                },
+            ]
+            return mod.HttpResponse(200, hdrs, json.dumps({"total_count": 2, "jobs": jobs}).encode())
+
+        # run endpoint
+        is_second = state["rest_calls"] >= 2
+        run_obj = {
+            "id": 9001,
+            "repository": {"full_name": "evil/fork" if sc == "wrong_repo" else "zxq1002/AI-SOTA"},
+            "path": ".github/workflows/other.yml" if sc == "wrong_wf" else ".github/workflows/tri-agent-dev.yml",
+            "event": "pull_request" if sc == "wrong_event" else "workflow_dispatch",
+            "head_branch": "feature" if sc == "wrong_branch" else "main",
+            "run_attempt": 2 if (sc == "attempt_drift" and is_second) else 1,
+            "status": "in_progress",
+            "conclusion": None,
+            "created_at": "2026-12-15T00:59:59Z" if sc == "too_old" else "2026-12-15T01:02:00Z",
+            "head_sha": head_sha,
+            "actor": {"login": "intruder" if sc == "bad_actor" else "zxq1002"},
+            "triggering_actor": {"login": "zxq1002"},
+        }
+        return mod.HttpResponse(200, hdrs, json.dumps(run_obj).encode())
+
+    # 模拟 6 个连续合法会话，每次最多 5 次 REST，合计 <= 30 次，且第 1 次含两次步骤传播重试
+    total_rest = 0
+    for session_idx in range(6):
+        state.update({"scenario": "ok_with_lag" if session_idx == 0 else "ok", "rest_calls": 0, "jobs_poll": 0})
+        adm = mod.verify_handshake_admission(
+            {"type": "handshake", "run_id": 9001, "run_attempt": 1},
+            cfg,
+            http_get=fake_http,
+            wall_now=lambda: datetime(2026, 12, 15, 1, 6, 0, tzinfo=timezone.utc),
+        )
+        assert adm.builder == "opencode"
+        assert adm.stage == "build"
+        assert adm.rest_calls <= 5
+        total_rest += adm.rest_calls
+    assert total_rest <= 30, f"6 次握手超出 30 REST 预算: {total_rest}"
+
+    # 会话内后续 30 次 run 与 verify_snapshot 不得再发出任何 REST 调用
+    rest_before = state["rest_calls"]
+    class DummyDocker:
+        def run(self, args, timeout=10.0):
+            return mod.subprocess.CompletedProcess(args, 0, b"27.0\\n", b"")
+    state.update({"scenario": "ok", "rest_calls": 0, "jobs_poll": 0})
+    eng = mod.BuilderTestEngine(cfg, http_get=fake_http, git_runner=lambda *a, **k: mod.subprocess.CompletedProcess(a, 1, "", ""), docker=DummyDocker())
+    adm = mod.verify_handshake_admission(
+        {"type": "handshake", "run_id": 9001, "run_attempt": 1},
+        cfg,
+        http_get=fake_http,
+        wall_now=lambda: datetime(2026, 12, 15, 1, 6, 0, tzinfo=timezone.utc),
+    )
+    rest_after_hs = state["rest_calls"]
+    peer = mod.PeerBinding(uid=1002, pid=12345, alive_fn=lambda: True)
+    lock_ev = mod.threading.Event()
+    lock_mtx = mod.threading.Lock()
+    active = {"request_id": None}
+    for i in range(30):
+        # 即使主干锁同步失败也不应触发任何 REST 请求
+        r = eng._execute_run(admission=adm, seq=i+1, req={"type": "run", "request_id": f"r{i}", "op": "js-check", "path": "src/app.js"}, peer=peer, cancel_event=lock_ev, active_lock=lock_mtx, active_state=active)
+        assert r["started"] is False
+    assert state["rest_calls"] == rest_after_hs, "会话内 run 触发了额外 REST 调用"
+
+    # 逐一验证负向准入拒绝
+    neg_cases = [
+        ({"type": "handshake", "run_id": True, "run_attempt": 1}, "ok", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1, "role": "builder"}, "ok", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "wrong_repo", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "wrong_wf", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "wrong_event", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "wrong_branch", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "too_old", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "bad_actor", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "wf_mismatch", "WORKFLOW_DIGEST_MISMATCH"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "bad_pagination", "ADMISSION_UNAVAILABLE"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "missing_prepare", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "wrong_seat", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "attempt_drift", "ADMISSION_DENIED"),
+        ({"type": "handshake", "run_id": 9001, "run_attempt": 1}, "rate_limit_429", "RATE_LIMITED"),
+    ]
+    for hs, sc, expected_cat in neg_cases:
+        state.update({"scenario": sc, "rest_calls": 0, "jobs_poll": 0, "remaining": 60})
+        try:
+            mod.verify_handshake_admission(hs, cfg, http_get=fake_http, wall_now=lambda: datetime(2026, 12, 15, 1, 6, 0, tzinfo=timezone.utc))
+            raise AssertionError(f"期望 {sc} 被拒绝")
+        except mod.WrapperError as exc:
+            assert exc.category == expected_cat, f"{sc}: {exc.category} != {expected_cat}"
+print("ADMISSION_OK")
+`;
+  const res = runPy(py);
+  assert.match(res.stdout, /ADMISSION_OK/);
+});
+
+test('§4.3 权限及内容安全边界：符号链接/硬链接/FIFO/未知根/越界命令拒收且零哨兵泄漏与零原树改动', () => {
+  const py = `
+import importlib.machinery, importlib.util, os, sys, tempfile
+from pathlib import Path
+
+loader = importlib.machinery.SourceFileLoader("ast_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("ast_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["ast_mod"] = mod
+loader.exec_module(mod)
+
+with tempfile.TemporaryDirectory(prefix="ast-snap-") as tmp:
+    t = Path(tmp)
+    checkout = t / "checkout"
+    fake_auth = t / "opencode-auth.json"
+    fake_auth.write_text("SECRET_SUBSCRIPTION_TOKEN_999", encoding="utf-8")
+
+    # 构建基础合法仓库结构，含需排除敏感文件与允许模板 deploy/deploy.env.example
+    for d in ("src", "test", "deploy", ".git", "node_modules/pkg", "public/vendor"):
+        (checkout / d).mkdir(parents=True, exist_ok=True)
+    (checkout / "package.json").write_text('{"name":"x","version":"1.66.0"}', encoding="utf-8")
+    (checkout / "src" / "a.js").write_text("const a = 1;\\n", encoding="utf-8")
+    (checkout / "test" / "a.test.js").write_text("test('a', ()=>{});\\n", encoding="utf-8")
+    (checkout / "deploy" / "deploy.env.example").write_text("PORT=3000\\n", encoding="utf-8")
+    (checkout / "deploy" / "deploy.env").write_text("SECRET_DEPLOY_999=1\\n", encoding="utf-8")
+    (checkout / "deploy" / "site.local.json").write_text('{"secret":"LOCAL_SENTINEL"}', encoding="utf-8")
+    (checkout / ".sensitive-words").write_text("SENSITIVE_SENTINEL\\n", encoding="utf-8")
+    (checkout / ".env").write_text("DOTENV_SENTINEL=1\\n", encoding="utf-8")
+    (checkout / ".git" / "config").write_text("GIT_SENTINEL", encoding="utf-8")
+    (checkout / "node_modules" / "pkg" / "index.js").write_text("NM_SENTINEL", encoding="utf-8")
+    (checkout / "public" / "vendor" / "mermaid.min.js").write_text("VENDOR_SENTINEL", encoding="utf-8")
+
+    snap1 = t / "snap1"
+    sha1 = mod.collect_snapshot(checkout, snap1)
+    assert (snap1 / "deploy" / "deploy.env.example").is_file()
+    for hidden in (".git", "node_modules", "public/vendor", "deploy/deploy.env", "deploy/site.local.json", ".sensitive-words", ".env"):
+        assert not (snap1 / hidden).exists(), f"未排除敏感或构建路径: {hidden}"
+
+    # 新增、同长度改写、执行位变化、删除均改变快照 SHA-256
+    (checkout / "src" / "a.js").write_text("const b = 1;\\n", encoding="utf-8")
+    sha2 = mod.collect_snapshot(checkout, None)
+    assert sha2 != sha1
+
+    os.chmod(checkout / "src" / "a.js", 0o755)
+    sha3 = mod.collect_snapshot(checkout, None)
+    assert sha3 != sha2
+    os.chmod(checkout / "src" / "a.js", 0o644)
+
+    (checkout / "src" / "new.js").write_text("export {};\\n", encoding="utf-8")
+    sha4 = mod.collect_snapshot(checkout, None)
+    assert sha4 != sha2
+    (checkout / "src" / "new.js").unlink()
+    assert mod.collect_snapshot(checkout, None) == sha2
+
+    # 1) 符号链接指向 /etc/passwd 或模拟订阅文件 -> 拒绝
+    os.symlink("/etc/passwd", checkout / "src" / "passwd_link.js")
+    try:
+        mod.collect_snapshot(checkout, None)
+        raise AssertionError("必须拒绝指向 /etc/passwd 的符号链接")
+    except mod.WrapperError as exc:
+        assert exc.category == "SNAPSHOT_REJECTED"
+    (checkout / "src" / "passwd_link.js").unlink()
+
+    os.symlink(str(fake_auth), checkout / "auth_link.json")
+    try:
+        mod.collect_snapshot(checkout, None)
+        raise AssertionError("必须拒绝指向外部订阅目录的符号链接")
+    except mod.WrapperError as exc:
+        assert exc.category == "SNAPSHOT_REJECTED"
+    (checkout / "auth_link.json").unlink()
+
+    # 2) 中间目录符号链接 -> 拒绝
+    real_dir = t / "outside_dir"
+    real_dir.mkdir()
+    (real_dir / "x.js").write_text("1", encoding="utf-8")
+    os.symlink(str(real_dir), checkout / "src" / "linkdir")
+    try:
+        mod.collect_snapshot(checkout, None)
+        raise AssertionError("必须拒绝中间目录符号链接")
+    except mod.WrapperError as exc:
+        assert exc.category == "SNAPSHOT_REJECTED"
+    (checkout / "src" / "linkdir").unlink()
+
+    # 3) 硬链接 (st_nlink > 1) -> 拒绝
+    os.link(str(fake_auth), str(checkout / "src" / "hard.js"))
+    try:
+        mod.collect_snapshot(checkout, None)
+        raise AssertionError("必须拒绝硬链接")
+    except mod.WrapperError as exc:
+        assert exc.category == "SNAPSHOT_REJECTED"
+    (checkout / "src" / "hard.js").unlink()
+
+    # 4) FIFO 管道特殊文件 -> 拒绝
+    os.mkfifo(str(checkout / "src" / "pipe.js"))
+    try:
+        mod.collect_snapshot(checkout, None)
+        raise AssertionError("必须拒绝 FIFO")
+    except mod.WrapperError as exc:
+        assert exc.category == "SNAPSHOT_REJECTED"
+    (checkout / "src" / "pipe.js").unlink()
+
+    # 5) 未知根文件/未知根目录 -> 拒绝（绝不默默放行）
+    (checkout / "evil_root.txt").write_text("secret", encoding="utf-8")
+    try:
+        mod.collect_snapshot(checkout, None)
+        raise AssertionError("必须拒绝未知根目录文件")
+    except mod.WrapperError as exc:
+        assert exc.category == "SNAPSHOT_REJECTED"
+    (checkout / "evil_root.txt").unlink()
+
+    # 6) 数量与体积超限 -> 拒绝
+    try:
+        mod.collect_snapshot(checkout, None, max_files=1)
+        raise AssertionError("必须拒绝超文件数上限")
+    except mod.WrapperError as exc:
+        assert exc.category == "SNAPSHOT_REJECTED"
+
+    # 7) 命令参数注入与越界校验
+    bad_ops = [
+        ("bash", "src/a.js"),
+        ("test-all", "test/a.test.js"),
+        ("test-file", None),
+        ("test-file", "../a.test.js"),
+        ("test-file", "test/.hidden.test.js"),
+        ("test-file", "test/sub/a.test.js"),
+        ("js-check", "/etc/passwd"),
+        ("js-check", "--option.js"),
+        ("js-check", "src/a.js;id"),
+        ("js-check", "src/*.js"),
+        ("py-check", "src/a.js"),
+    ]
+    for op, target in bad_ops:
+        try:
+            mod.validate_run_op(op, target, snapshot_dir=snap1)
+            raise AssertionError(f"必须拒绝非法请求 {(op, target)}")
+        except mod.WrapperError as exc:
+            assert exc.category == "INVALID_REQUEST"
+print("SNAPSHOT_AND_VALIDATION_OK")
+`;
+  const res = runPy(py);
+  assert.match(res.stdout, /SNAPSHOT_AND_VALIDATION_OK/);
+});
+
+test('§4.3–§4.5 容器执行、校准限额、主干无 REST 同步、账本回收、并发 BUSY 与输出脱敏', () => {
+  const py = `
+import hashlib, importlib.machinery, importlib.util, io, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+loader = importlib.machinery.SourceFileLoader("ast_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("ast_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["ast_mod"] = mod
+loader.exec_module(mod)
+
+repo_root = Path(sys.argv[2])
+lock_text = (repo_root / ".github" / "test-image.lock").read_text(encoding="utf-8")
+parsed_lock = mod.fingerprint.parse_lockfile(lock_text)
+expected_digest = parsed_lock["IMAGE_DIGEST"]
+expected_deps = parsed_lock["DEPS_HASH"]
+main_sha = "1" * 40
+drifted_sha = "2" * 40
+
+raw_inputs = {
+    ".github/test-image.lock": lock_text.encode("utf-8"),
+    "package.json": (repo_root / "package.json").read_bytes(),
+    "package-lock.json": (repo_root / "package-lock.json").read_bytes(),
+    "scripts/vendor.mjs": (repo_root / "scripts" / "vendor.mjs").read_bytes(),
+    "scripts/builder-test/Dockerfile": (repo_root / "scripts" / "builder-test" / "Dockerfile").read_bytes(),
+    "scripts/builder-test/fingerprint.py": (repo_root / "scripts" / "builder-test" / "fingerprint.py").read_bytes(),
+}
+
+with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
+    t = Path(tmp)
+    checkout = t / "work"
+    state_dir = t / "state"
+    for rel in ("package.json", "package-lock.json", "scripts/vendor.mjs", "scripts/builder-test/Dockerfile", "scripts/builder-test/fingerprint.py"):
+        dst = checkout / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo_root / rel, dst)
+    (checkout / "src").mkdir(exist_ok=True)
+    (checkout / "test").mkdir(exist_ok=True)
+    (checkout / "src" / "ok.js").write_text("export const x = 1;\\n", encoding="utf-8")
+    (checkout / "scripts" / "tool.py").write_text("x = 1\\n", encoding="utf-8")
+    (checkout / "test" / "sample.test.js").write_text("import test from 'node:test'; test('ok', ()=>{});\\n", encoding="utf-8")
+
+    cfg = mod.HostConfig(
+        repo="zxq1002/AI-SOTA",
+        runner_id=77,
+        runner_name="ora2",
+        checkout_root=checkout,
+        allowed_maintainers=frozenset({"zxq1002"}),
+        enabled_seats=frozenset({"opencode"}),
+        allowed_workflow_sha256="a" * 64,
+        enabled_at="2026-12-15T00:00:00Z",
+        state_dir=state_dir,
+    )
+
+    git_state = {"mode": "ok", "calls": 0}
+    def fake_git(args, cwd, timeout=15.0):
+        git_state["calls"] += 1
+        m = git_state["mode"]
+        if m == "polluted":
+            return subprocess.CompletedProcess(args, 0, f"{main_sha}\\trefs/heads/main\\n{drifted_sha}\\trefs/heads/main\\n", "")
+        if m == "drift_mid" and git_state["calls"] >= 2:
+            return subprocess.CompletedProcess(args, 0, f"{drifted_sha}\\trefs/heads/main\\n", "")
+        return subprocess.CompletedProcess(args, 0, f"{main_sha}\\trefs/heads/main\\n", "")
+
+    http_state = {"mode": "ok"}
+    def fake_http(url, *, accept="", timeout=10.0, max_bytes=1024):
+        m = http_state["mode"]
+        if m == "redirect":
+            raise mod.RedirectBlockedError("LOCK_UNAVAILABLE", "拒绝重定向")
+        for rel, body in raw_inputs.items():
+            if url.endswith("/" + rel):
+                return mod.HttpResponse(200, {}, body)
+        if url.endswith("/.npmrc"):
+            return mod.HttpResponse(404, {}, b"not found")
+        return mod.HttpResponse(404, {}, b"not found")
+
+    # 验证主干同步失败均报 LOCK_UNAVAILABLE，且不回退旧缓存
+    git_state["mode"] = "polluted"
+    try:
+        mod.sync_main_trusted_bundle(cfg, http_get=fake_http, git_runner=fake_git)
+        raise AssertionError("必须拒绝不唯一的 ls-remote")
+    except mod.WrapperError as exc:
+        assert exc.category == "LOCK_UNAVAILABLE"
+
+    git_state.update({"mode": "ok", "calls": 0})
+    http_state["mode"] = "redirect"
+    try:
+        mod.sync_main_trusted_bundle(cfg, http_get=fake_http, git_runner=fake_git)
+        raise AssertionError("必须拒绝 raw 重定向")
+    except mod.WrapperError as exc:
+        assert exc.category == "LOCK_UNAVAILABLE"
+
+    http_state["mode"] = "ok"
+    git_state.update({"mode": "drift_mid", "calls": 0})
+    try:
+        mod.sync_main_trusted_bundle(cfg, http_get=fake_http, git_runner=fake_git)
+        raise AssertionError("必须拒绝同步期 main 漂移")
+    except mod.WrapperError as exc:
+        assert exc.category == "LOCK_UNAVAILABLE"
+    git_state.update({"mode": "ok", "calls": 0})
+
+    # 假 Docker：记录每次调用参数，支持 cold pull -> warm reuse、失败、OOM、耗时取消、泄漏清理
+    class FakeDocker:
+        def __init__(self):
+            self.image_present = False
+            self.pulls = 0
+            self.creates = []
+            self.containers = {"unrelated-prod": {"managed": None, "task_id": None}}
+            self.next_rc = 0
+            self.next_oom = False
+            self.next_stdout = b"\\x1b[31mOK\\x1b[0m\\n::error::fake\\n" + b"ghp_1234567890abcdef\\n"
+            self.block_event = None
+            self.rm_fail = False
+            self.seq = 0
+
+        def run(self, args, timeout=10.0):
+            cmd = args[0]
+            if cmd == "info":
+                return subprocess.CompletedProcess(args, 0, b"27.1.0\\n", b"")
+            if cmd == "image" and len(args) > 1 and args[1] == "inspect":
+                if not self.image_present:
+                    return subprocess.CompletedProcess(args, 1, b"", b"No such image")
+                out = f'linux/amd64 {expected_deps} ["{expected_digest}"]\\n'.encode("utf-8")
+                return subprocess.CompletedProcess(args, 0, out, b"")
+            if cmd == "pull":
+                self.pulls += 1
+                self.image_present = True
+                return subprocess.CompletedProcess(args, 0, b"Pulled\\n", b"")
+            if cmd == "create":
+                self.creates.append(args)
+                self.seq += 1
+                cid = f"cid-{self.seq}"
+                name = args[args.index("--name") + 1]
+                labels = {}
+                for i, tok in enumerate(args):
+                    if tok == "--label" and i + 1 < len(args) and "=" in args[i + 1]:
+                        k, v = args[i + 1].split("=", 1)
+                        labels[k] = v
+                self.containers[cid] = {"name": name, "labels": labels, "managed": labels.get("ai-sota-test.managed"), "task_id": labels.get("ai-sota-test.task-id")}
+                self.containers[name] = self.containers[cid]
+                return subprocess.CompletedProcess(args, 0, (cid + "\\n").encode("utf-8"), b"")
+            if cmd == "ps":
+                task_filter = None
+                for i, tok in enumerate(args):
+                    if tok == "--filter" and i + 1 < len(args) and args[i + 1].startswith("label=ai-sota-test.task-id="):
+                        task_filter = args[i + 1].split("=", 1)[1]
+                ids = [k for k, v in self.containers.items() if k.startswith("cid-") and v.get("managed") == "1" and (task_filter is None or v.get("task_id") == task_filter)]
+                return subprocess.CompletedProcess(args, 0, ("\\n".join(ids) + "\\n").encode("utf-8"), b"")
+            if cmd == "inspect":
+                fmt = args[args.index("--format") + 1]
+                ref = args[-1]
+                if "Labels" in fmt:
+                    c = self.containers.get(ref)
+                    if not c:
+                        return subprocess.CompletedProcess(args, 1, b"", b"No such object")
+                    return subprocess.CompletedProcess(args, 0, (json.dumps(c["labels"]) + "\\n").encode("utf-8"), b"")
+                oom_s = "true" if self.next_oom else "false"
+                rc = 137 if self.next_oom else self.next_rc
+                return subprocess.CompletedProcess(args, 0, f"{oom_s} {rc}\\n".encode("utf-8"), b"")
+            if cmd == "kill":
+                if self.block_event is not None:
+                    self.block_event.set()
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            if cmd == "rm":
+                if self.rm_fail:
+                    return subprocess.CompletedProcess(args, 1, b"", b"rm blocked")
+                ref = args[-1]
+                c = self.containers.pop(ref, None)
+                if c and c.get("name") in self.containers:
+                    self.containers.pop(c["name"], None)
+                for k in [k for k, v in list(self.containers.items()) if v is c]:
+                    self.containers.pop(k, None)
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+
+        def popen(self, args):
+            class FakeProc:
+                def __init__(self, d):
+                    self.d = d
+                    self.stdout = io.BytesIO(d.next_stdout if d.block_event is None else b"running...\\n")
+                    self.stderr = io.BytesIO(b"")
+                    self.returncode = None
+                    self._t0 = time.monotonic()
+                def poll(self):
+                    if self.d.block_event is not None:
+                        if self.d.block_event.is_set():
+                            self.returncode = 137
+                            return 137
+                        return None
+                    self.returncode = 137 if self.d.next_oom else self.d.next_rc
+                    return self.returncode
+                def wait(self, timeout=None):
+                    if self.d.block_event is not None:
+                        self.d.block_event.wait(timeout=timeout)
+                    self.returncode = 137 if self.d.next_oom else self.d.next_rc
+                    return self.returncode
+                def kill(self):
+                    if self.d.block_event is not None:
+                        self.d.block_event.set()
+                    self.returncode = 137
+            return FakeProc(self)
+
+    docker = FakeDocker()
+    eng = mod.BuilderTestEngine(cfg, http_get=fake_http, git_runner=fake_git, docker=docker)
+    adm = mod.SessionAdmission(run_id=501, run_attempt=1, builder="opencode", stage="build", head_sha=main_sha, session_deadline_mono=time.monotonic() + 3600, rest_calls=3, rate_remaining=55, rate_reset=1797336000)
+    peer = mod.PeerBinding(uid=1002, pid=111, alive_fn=lambda: True)
+    cancel_ev = threading.Event()
+    active_mtx = threading.Lock()
+    active_state = {"request_id": None}
+
+    # 1) 测试 4 种 op，验证冷拉 1 次后热复用 0 次 pull，验证容器限额/挂载与输出脱敏
+    for idx, (op, path) in enumerate([("js-check", "src/ok.js"), ("py-check", "scripts/tool.py"), ("test-file", "test/sample.test.js"), ("test-all", None)], start=1):
+        rec = eng._execute_run(admission=adm, seq=idx, req={"type": "run", "request_id": f"op-{idx}", "op": op, **({"path": path} if path else {})}, peer=peer, cancel_event=cancel_ev, active_lock=active_mtx, active_state=active_state)
+        assert rec["ok"] is True and rec["category"] == "PASS" and rec["exit_code"] == 0, rec
+        assert "[:][: ]error" in rec["summary"]
+        assert "ghp_1234567890abcdef" not in rec["summary"]
+        assert "[已脱敏:GitHub令牌]" in rec["summary"]
+    assert docker.pulls == 1, f"期望只冷拉一次，实际 {docker.pulls}"
+    assert len(docker.creates) == 4
+    c0 = docker.creates[0]
+    assert "--read-only" in c0 and "--network=none" in c0 and "--cap-drop=ALL" in c0
+    assert "--security-opt=no-new-privileges:true" in c0 and "--restart=no" in c0 and "--log-driver=none" in c0
+    assert c0[c0.index("--cpus") + 1] == "1.5"
+    assert c0[c0.index("--memory") + 1] == "512m"
+    assert c0[c0.index("--memory-swap") + 1] == "1024m"
+    assert c0[c0.index("--pids-limit") + 1] == "512"
+    assert any(a.endswith(",size=192m,uid=1000,gid=1000") and a.startswith("/work:") for a in c0)
+    assert any(a.endswith(",size=128m,uid=1000,gid=1000") and a.startswith("/tmp:") for a in c0)
+    assert c0[-2:] == ["js-check", "src/ok.js"]
+    assert docker.creates[3][-1] == "test-all"
+    assert "unrelated-prod" in docker.containers
+
+    # 2) OOM 分类
+    docker.next_oom = True
+    rec_oom = eng._execute_run(admission=adm, seq=5, req={"type": "run", "request_id": "oom", "op": "test-all"}, peer=peer, cancel_event=cancel_ev, active_lock=active_mtx, active_state=active_state)
+    assert rec_oom["ok"] is False and rec_oom["category"] == "OOM" and rec_oom["exit_code"] == 137
+    docker.next_oom = False
+
+    # 3) 依赖不匹配 -> 零 Docker 调用
+    creates_before = len(docker.creates)
+    pkg_orig = (checkout / "package.json").read_bytes()
+    pkg_mod = json.loads(pkg_orig.decode("utf-8"))
+    pkg_mod["dependencies"] = {"fake-new": "1.0.0"}
+    (checkout / "package.json").write_text(json.dumps(pkg_mod), encoding="utf-8")
+    rec_dep = eng._execute_run(admission=adm, seq=6, req={"type": "run", "request_id": "dep", "op": "test-all"}, peer=peer, cancel_event=cancel_ev, active_lock=active_mtx, active_state=active_state)
+    assert rec_dep["ok"] is False and rec_dep["category"] == "DEPENDENCY_MISMATCH" and rec_dep["started"] is False
+    assert len(docker.creates) == creates_before
+    (checkout / "package.json").write_bytes(pkg_orig)
+
+    # 4) 清理失败保留账本且后续请求拒绝，--cleanup 对账回收后恢复并保留无关容器
+    docker.rm_fail = True
+    rec_cf = eng._execute_run(admission=adm, seq=7, req={"type": "run", "request_id": "cf", "op": "js-check", "path": "src/ok.js"}, peer=peer, cancel_event=cancel_ev, active_lock=active_mtx, active_state=active_state)
+    assert rec_cf["ok"] is False and rec_cf["category"] == "CLEANUP_FAILED"
+    rec_blocked = eng._execute_run(admission=adm, seq=8, req={"type": "run", "request_id": "blk", "op": "js-check", "path": "src/ok.js"}, peer=peer, cancel_event=cancel_ev, active_lock=active_mtx, active_state=active_state)
+    assert rec_blocked["ok"] is False and rec_blocked["category"] == "CLEANUP_FAILED" and rec_blocked["started"] is False
+
+    docker.rm_fail = False
+    assert mod.run_cleanup_mode(cfg, docker=docker) == 0
+    assert "unrelated-prod" in docker.containers
+    assert list((state_dir / "ledger").glob("*.json")) == []
+
+    # 5) 并发连接 -> 第 2 个 run 返回 BUSY，且支持取消正在运行的容器
+    docker.block_event = threading.Event()
+    srv_inp_r, srv_inp_w = os.pipe()
+    srv_out_r, srv_out_w = os.pipe()
+    peer_stop = {"alive": True}
+    # 在同一连接测 handshake -> run1 (阻塞) -> run2 (BUSY) -> cancel run1 -> verify_snapshot
+    def client_driver():
+        with os.fdopen(srv_inp_w, "wb") as cw, os.fdopen(srv_out_r, "rb") as cr:
+            cw.write((json.dumps({"type": "handshake", "run_id": 501, "run_attempt": 1}) + "\\n").encode())
+            cw.flush()
+            hs_res = json.loads(cr.readline().decode())
+            assert hs_res["ok"] is True
+            cw.write((json.dumps({"type": "run", "request_id": "long1", "op": "test-all"}) + "\\n").encode())
+            cw.flush()
+            time.sleep(0.15)
+            cw.write((json.dumps({"type": "run", "request_id": "long2", "op": "js-check", "path": "src/ok.js"}) + "\\n").encode())
+            cw.flush()
+            res2 = json.loads(cr.readline().decode())
+            assert res2["category"] == "BUSY" and res2["started"] is False
+            cw.write((json.dumps({"type": "cancel", "request_id": "long1"}) + "\\n").encode())
+            cw.flush()
+            c_res = json.loads(cr.readline().decode())
+            assert c_res["category"] == "CANCELLED"
+            r1 = json.loads(cr.readline().decode())
+            assert r1["request_id"] == "long1" and r1["category"] == "CANCELLED"
+            cw.write((json.dumps({"type": "verify_snapshot"}) + "\\n").encode())
+            cw.flush()
+            v_res = json.loads(cr.readline().decode())
+            assert v_res["status"] == "MATCH"
+
+    # 用真实 verify_handshake_admission 给连接供数
+    wf_b = b"trusted"
+    cfg_live = dataclasses_cfg = mod.HostConfig(
+        repo="zxq1002/AI-SOTA", runner_id=77, runner_name="ora2", checkout_root=checkout,
+        allowed_maintainers=frozenset({"zxq1002"}), enabled_seats=frozenset({"opencode"}),
+        allowed_workflow_sha256=hashlib.sha256(wf_b).hexdigest(), enabled_at="2026-12-15T00:00:00Z",
+        state_dir=state_dir, step_poll_retries=0, step_poll_delay_sec=0.0,
+    )
+    def live_http(url, *, accept="", timeout=10.0, max_bytes=1024):
+        if url.endswith(mod.WORKFLOW_REL_PATH):
+            return mod.HttpResponse(200, {}, wf_b)
+        if "/attempts/" in url:
+            return mod.HttpResponse(200, {}, json.dumps({"total_count": 2, "jobs": [{"name": "prepare", "status": "completed", "conclusion": "success"}, {"name": "build", "status": "in_progress", "runner_id": 77, "runner_name": "ora2", "started_at": "2026-12-15T01:05:00Z", "steps": [{"name": "运行 Builder（opencode，code）", "status": "in_progress"}]}]}).encode())
+        if "/actions/runs/" in url:
+            return mod.HttpResponse(200, {"x-ratelimit-remaining": "55", "x-ratelimit-reset": "1797336000"}, json.dumps({"id": 501, "repository": {"full_name": "zxq1002/AI-SOTA"}, "path": mod.WORKFLOW_REL_PATH, "event": "workflow_dispatch", "head_branch": "main", "run_attempt": 1, "status": "in_progress", "conclusion": None, "created_at": "2026-12-15T01:02:00Z", "head_sha": main_sha, "actor": {"login": "zxq1002"}, "triggering_actor": {"login": "zxq1002"}}).encode())
+        return fake_http(url, accept=accept, timeout=timeout, max_bytes=max_bytes)
+
+    eng_live = mod.BuilderTestEngine(cfg_live, http_get=live_http, git_runner=fake_git, docker=docker)
+    cd = threading.Thread(target=client_driver)
+    cd.start()
+    with os.fdopen(srv_inp_r, "rb") as si, os.fdopen(srv_out_w, "wb") as so:
+        eng_live.serve_connection(si, so, mod.PeerBinding(uid=1002, pid=222, alive_fn=lambda: peer_stop["alive"]))
+    cd.join(timeout=15)
+    assert not cd.is_alive()
+
+print("EXECUTION_AND_LEDGER_OK")
+`;
+  const res = runPy(py, [REPO_ROOT]);
+  assert.match(res.stdout, /EXECUTION_AND_LEDGER_OK/);
+});
