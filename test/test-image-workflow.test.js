@@ -24,7 +24,6 @@ function createFakeBin(dir) {
   mkdirSync(binDir, { recursive: true });
   const logFile = join(dir, 'docker.log');
 
-  // 最小 timeout 替身（macOS 无 GNU timeout 时也能驱动真实工作流脚本，并保留 --kill-after=10 语义验证）
   const timeoutScript = `#!/usr/bin/env bash
 set -e
 while [[ "$1" == -* ]]; do
@@ -62,7 +61,7 @@ case "$sub" in
       fi
     fi
     ;;
-  build)
+  build|pull)
     exit 0
     ;;
   image)
@@ -72,11 +71,19 @@ case "$sub" in
     fi
     ;;
   history)
+    if [[ "\${FAKE_HISTORY_MODE:-clean}" == "fail" ]]; then
+      echo "docker history failed" >&2
+      exit 1
+    elif [[ "\${FAKE_HISTORY_MODE:-clean}" == "early_leak_large" ]]; then
+      echo "sha256:badlayer  RUN echo ghp_fakeleak1234567890"
+      python3 -c 'for i in range(4000): print(f"sha256:clean{i:04d}  RUN echo clean line {i} padding-padding-padding")'
+      exit 0
+    fi
     echo "sha256:cleanlayer  RUN npm ci"
     exit 0
     ;;
   inspect)
-    echo "ghcr.io/zxq1002/ai-sota-test@sha256:$(printf 'a%.0s' {1..64})"
+    echo "ghcr.io/zxq1002/ai-sota-test@sha256:\${FAKE_DIGEST_HEX:-$(printf 'a%.0s' {1..64})}"
     exit 0
     ;;
   run)
@@ -105,15 +112,13 @@ exit 0
   writeFileSync(dockerPath, dockerScript, 'utf8');
   chmodSync(dockerPath, 0o755);
 
-  // macOS 可能缺少 xargs -r；提供轻量 GNU xargs -r 兼容包装
   const xargsScript = `#!/usr/bin/env python3
-import os, subprocess, sys
+import subprocess, sys
 args = [a for a in sys.argv[1:] if a != "-r"]
 data = sys.stdin.read().split()
 if not data:
     sys.exit(0)
-rc = subprocess.call(args + data)
-sys.exit(rc)
+sys.exit(subprocess.call(args + data))
 `;
   const xargsPath = join(binDir, 'xargs');
   writeFileSync(xargsPath, xargsScript, 'utf8');
@@ -155,7 +160,7 @@ function initGitRepo(tmpDir) {
 }
 
 const STUB_FINGERPRINT_PY = `#!/usr/bin/env python3
-import hashlib, json, sys
+import hashlib, json, os, sys
 from pathlib import Path
 
 cmd = sys.argv[1]
@@ -166,7 +171,15 @@ if cmd == "compute":
     raw = json.dumps(deps, sort_keys=True).encode()
     print(hashlib.sha256(raw).hexdigest())
 elif cmd == "validate-lock":
-    sys.exit(0)
+    if os.environ.get("FAKE_VALIDATE_LOCK_FAIL") == "1":
+        print("simulated lock validation error", file=sys.stderr)
+        sys.exit(3)
+    lf = Path(sys.argv[sys.argv.index("--lock-file") + 1])
+    data = {}
+    for line in lf.read_text().splitlines():
+        k, v = line.split("=", 1)
+        data[k] = v
+    print(json.dumps({"image_digest": data["IMAGE_DIGEST"], "deps_hash": data["DEPS_HASH"]}))
 `;
 
 function parseOutputs(filePath) {
@@ -194,19 +207,29 @@ test('test-image.yml 静态契约：仅 main push 触发、精确 SHA 检出、�
   }
   assert.equal(byName.get('检出精确触发提交')?.with?.ref, '${{ github.sha }}');
   assert.ok(!raw.includes('--build-arg'));
-  assert.match(byName.get('校验镜像平台、指纹标记与层清洁性').run, /--user 0/);
-  assert.match(byName.get('无 Git 快照全量冒烟测试').run, /timeout --kill-after=10/);
-  assert.match(byName.get('无 Git 快照全量冒烟测试').run, /docker rm -f "\$cname"/);
+
+  const hygieneRun = byName.get('校验镜像平台、指纹标记与层清洁性').run;
+  assert.match(hygieneRun, /--user 0/);
+  assert.doesNotMatch(hygieneRun, /docker history[^\n]*\|/, 'docker history 禁止直接通过管道喂给 grep');
+
+  const smokeRun = byName.get('无 Git 快照全量冒烟测试').run;
+  assert.match(smokeRun, /timeout --kill-after=10/);
+  assert.match(smokeRun, /docker rm -f "\$cname"/);
+  assert.ok(byName.has('复用远端已发布镜像并核验指纹'), '必须支持跳过构建时核验远端镜像并重产候选');
 });
 
-test('test-image.yml 动态步骤：覆盖未初始化跳过、版本跳过/缺包补建、主干漂移丢弃与冒烟失败清理', (t) => {
+test('test-image.yml 动态步骤：未初始化跳过、版本跳过/候选恢复、历史失败与大输出命中、漂移与冒烟清理', (t) => {
   const tmp = mkdtempSync(join(tmpdir(), 'ai-sota-wf-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
 
   const { byName } = loadWorkflowSteps();
   const planScript = byName.get('检查初始化状态与依赖指纹变化').run;
+  const hygieneScript = byName.get('校验镜像平台、指纹标记与层清洁性').run;
   const smokeScript = byName.get('无 Git 快照全量冒烟测试').run;
   const freshScript = byName.get('推送前核对主干最新指纹').run;
+  const pushScript = byName.get('推送测试镜像').run;
+  const reuseScript = byName.get('复用远端已发布镜像并核验指纹').run;
+  const candidateScript = byName.get('生成并校验锁文件候选').run;
 
   const { binDir, logFile } = createFakeBin(tmp);
   const { bareDir, workDir, gitEnv, commitFiles } = initGitRepo(tmp);
@@ -215,7 +238,9 @@ test('test-image.yml 动态步骤：覆盖未初始化跳过、版本跳过/缺�
 
   const runStep = (script, extraEnv = {}) => {
     const ghOutput = join(runnerTemp, `out-${Math.random().toString(36).slice(2)}.txt`);
+    const ghSummary = join(runnerTemp, `sum-${Math.random().toString(36).slice(2)}.md`);
     writeFileSync(ghOutput, '');
+    writeFileSync(ghSummary, '');
     const res = spawnSync('bash', ['-c', script], {
       cwd: workDir,
       env: {
@@ -223,6 +248,7 @@ test('test-image.yml 动态步骤：覆盖未初始化跳过、版本跳过/缺�
         PATH: `${binDir}:${process.env.PATH}`,
         RUNNER_TEMP: runnerTemp,
         GITHUB_OUTPUT: ghOutput,
+        GITHUB_STEP_SUMMARY: ghSummary,
         GITHUB_REPOSITORY: 'zxq1002/AI-SOTA',
         GITHUB_ACTOR: 'github-actions[bot]',
         GITHUB_RUN_ID: '9901',
@@ -232,7 +258,7 @@ test('test-image.yml 动态步骤：覆盖未初始化跳过、版本跳过/缺�
       },
       encoding: 'utf8',
     });
-    return { res, outputs: parseOutputs(ghOutput) };
+    return { res, outputs: parseOutputs(ghOutput), summary: readFileSync(ghSummary, 'utf8') };
   };
 
   // 1. 构建输入尚未齐备：跳过，零 docker 调用
@@ -240,8 +266,9 @@ test('test-image.yml 动态步骤：覆盖未初始化跳过、版本跳过/缺�
   const uninit = runStep(planScript, { BEFORE: '0'.repeat(40), GITHUB_SHA: shaUninit });
   assert.equal(uninit.res.status, 0, uninit.res.stderr);
   assert.equal(uninit.outputs.should_build, 'false');
+  assert.equal(uninit.outputs.emit_candidate, 'false');
 
-  // 2. 首次完整输入进入 main：触发构建
+  // 2. 首次完整输入进入 main：触发构建并生成候选
   const shaInit = commitFiles({
     'package.json': JSON.stringify({ version: '1.0.0', dependencies: { a: '1.0.0' } }),
     'package-lock.json': '{}',
@@ -252,27 +279,105 @@ test('test-image.yml 动态步骤：覆盖未初始化跳过、版本跳过/缺�
   const first = runStep(planScript, { BEFORE: shaUninit, GITHUB_SHA: shaInit });
   assert.equal(first.res.status, 0, first.res.stderr);
   assert.equal(first.outputs.should_build, 'true');
-  assert.equal(first.outputs.source_sha, shaInit);
+  assert.equal(first.outputs.reuse_remote, 'false');
+  assert.equal(first.outputs.emit_candidate, 'true');
   const hashInit = first.outputs.deps_hash;
   assert.match(hashInit, /^[0-9a-f]{64}$/);
 
-  // 3. 仅升项目版本 + 远端镜像已存在：跳过构建
-  const shaVer = commitFiles({
+  // 3. P2 #1：历史扫描异常路径（docker history 失败、早期命中 + >128KB 输出、正常放行）
+  const histFail = runStep(hygieneScript, {
+    DEPS_HASH: hashInit,
+    FAKE_INSPECT_HASH: hashInit,
+    FAKE_HISTORY_MODE: 'fail',
+  });
+  assert.notEqual(histFail.res.status, 0, 'docker history 失败不得被忽略');
+
+  const histLeak = runStep(hygieneScript, {
+    DEPS_HASH: hashInit,
+    FAKE_INSPECT_HASH: hashInit,
+    FAKE_HISTORY_MODE: 'early_leak_large',
+  });
+  assert.notEqual(histLeak.res.status, 0, '早期命中凭据且后续超 128KB 输出时必须稳定拦截，不可被 SIGPIPE 掩盖');
+  assert.match(histLeak.res.stderr, /镜像历史层发现疑似凭据痕迹/);
+
+  const histClean = runStep(hygieneScript, {
+    DEPS_HASH: hashInit,
+    FAKE_INSPECT_HASH: hashInit,
+    FAKE_HISTORY_MODE: 'clean',
+  });
+  assert.equal(histClean.res.status, 0, histClean.res.stderr);
+
+  // 4. P2 #2：先因缺包触发补建并推送成功，但在候选交付阶段失败（主干锁仍缺失）；随后同前后提交重试，tag 已存在 -> 跳过构建但复用远端镜像并重产候选
+  const shaVerMissingLock = commitFiles({
     'package.json': JSON.stringify({ version: '1.0.1', dependencies: { a: '1.0.0' } }),
-  }, 'version bump');
-  const verSkip = runStep(planScript, { BEFORE: shaInit, GITHUB_SHA: shaVer, FAKE_MANIFEST_RESULT: 'exists' });
-  assert.equal(verSkip.res.status, 0, verSkip.res.stderr);
-  assert.equal(verSkip.outputs.should_build, 'false');
+  }, 'version bump without lock');
+  const recoverPlan1 = runStep(planScript, { BEFORE: shaInit, GITHUB_SHA: shaVerMissingLock, FAKE_MANIFEST_RESULT: 'missing' });
+  assert.equal(recoverPlan1.res.status, 0, recoverPlan1.res.stderr);
+  assert.equal(recoverPlan1.outputs.should_build, 'true');
+  assert.equal(recoverPlan1.outputs.emit_candidate, 'true');
 
-  // 4. 仅升项目版本但远端镜像缺失（前序排队构建被取消）：不得跳过
-  const verMissing = runStep(planScript, { BEFORE: shaInit, GITHUB_SHA: shaVer, FAKE_MANIFEST_RESULT: 'missing' });
-  assert.equal(verMissing.res.status, 0, verMissing.res.stderr);
-  assert.equal(verMissing.outputs.should_build, 'true');
+  const pushOk = runStep(pushScript, {
+    DEPS_HASH: hashInit,
+    FAKE_DIGEST_HEX: 'b'.repeat(64),
+  });
+  assert.equal(pushOk.res.status, 0, pushOk.res.stderr);
+  const candFail = runStep(candidateScript, {
+    DIGEST: pushOk.outputs.digest,
+    DEPS_HASH: hashInit,
+    REUSE_REMOTE: 'false',
+    GITHUB_SHA: shaVerMissingLock,
+    FAKE_VALIDATE_LOCK_FAIL: '1',
+  });
+  assert.notEqual(candFail.res.status, 0, '候选校验失败应中止首轮交付');
 
-  // 5. 冒烟失败必须返回非零且清理对应容器，绝不静默成功
+  // 重试同一次运行（同一 BEFORE / GITHUB_SHA，此时远端 manifest 已存在，且主干尚无 .github/test-image.lock）
+  writeFileSync(logFile, '');
+  const recoverPlan2 = runStep(planScript, { BEFORE: shaInit, GITHUB_SHA: shaVerMissingLock, FAKE_MANIFEST_RESULT: 'exists' });
+  assert.equal(recoverPlan2.res.status, 0, recoverPlan2.res.stderr);
+  assert.equal(recoverPlan2.outputs.should_build, 'false', '镜像已推送时重试不得重复构建');
+  assert.equal(recoverPlan2.outputs.reuse_remote, 'true');
+  assert.equal(recoverPlan2.outputs.emit_candidate, 'true', '主干锁未覆盖时必须继续恢复产出锁候选');
+
+  const reuseOk = runStep(reuseScript, {
+    DEPS_HASH: recoverPlan2.outputs.deps_hash,
+    FAKE_INSPECT_HASH: hashInit,
+    FAKE_DIGEST_HEX: 'b'.repeat(64),
+  });
+  assert.equal(reuseOk.res.status, 0, reuseOk.res.stderr);
+  assert.equal(reuseOk.outputs.digest, `ghcr.io/zxq1002/ai-sota-test@sha256:${'b'.repeat(64)}`);
+
+  const candRecovered = runStep(candidateScript, {
+    DIGEST: reuseOk.outputs.digest,
+    DEPS_HASH: recoverPlan2.outputs.deps_hash,
+    REUSE_REMOTE: recoverPlan2.outputs.reuse_remote,
+    GITHUB_SHA: shaVerMissingLock,
+  });
+  assert.equal(candRecovered.res.status, 0, candRecovered.res.stderr);
+  assert.match(candRecovered.summary, /复用远端已发布镜像重产候选/);
+  const reuseLog = readFileSync(logFile, 'utf8');
+  assert.doesNotMatch(reuseLog, /DOCKER:build/);
+  assert.doesNotMatch(reuseLog, /DOCKER:push/);
+  assert.match(reuseLog, /DOCKER:pull/);
+  assert.equal(
+    readFileSync(join(workDir, '.tri-agent-artifacts', 'test-image.lock.candidate'), 'utf8'),
+    `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test@sha256:${'b'.repeat(64)}\nDEPS_HASH=${hashInit}\n`,
+  );
+
+  // 5. 当主干 .github/test-image.lock 已覆盖当前指纹且远端镜像存在时，纯版本变更才完全跳过
+  const shaVerWithLock = commitFiles({
+    'package.json': JSON.stringify({ version: '1.0.2', dependencies: { a: '1.0.0' } }),
+    '.github/test-image.lock': `IMAGE_DIGEST=ghcr.io/zxq1002/ai-sota-test@sha256:${'b'.repeat(64)}\nDEPS_HASH=${hashInit}\n`,
+  }, 'version bump with matching lock');
+  const fullSkip = runStep(planScript, { BEFORE: shaVerMissingLock, GITHUB_SHA: shaVerWithLock, FAKE_MANIFEST_RESULT: 'exists' });
+  assert.equal(fullSkip.res.status, 0, fullSkip.res.stderr);
+  assert.equal(fullSkip.outputs.should_build, 'false');
+  assert.equal(fullSkip.outputs.reuse_remote, 'false');
+  assert.equal(fullSkip.outputs.emit_candidate, 'false');
+
+  // 6. 冒烟失败必须返回非零且清理对应容器
   writeFileSync(logFile, '');
   const smokeFail = runStep(smokeScript, {
-    GITHUB_SHA: shaVer,
+    GITHUB_SHA: shaVerWithLock,
     DEPS_HASH: hashInit,
     FAKE_SMOKE_FAIL_ON: 'test-all',
   });
@@ -284,13 +389,13 @@ test('test-image.yml 动态步骤：覆盖未初始化跳过、版本跳过/缺�
   assert.match(dockerLog, /DOCKER:rm -f ai-sota-smoke-9901-test-all/);
   assert.doesNotMatch(dockerLog, /DOCKER:push/);
 
-  // 6. 排队期间主干推进且依赖指纹变化：fresh 检查必须标为 stale=true 丢弃过期候选
+  // 7. 排队期间主干推进且依赖指纹变化：fresh 检查必须标为 stale=true 丢弃过期候选
   const shaDrifted = commitFiles({
-    'package.json': JSON.stringify({ version: '1.0.2', dependencies: { a: '2.0.0' } }),
+    'package.json': JSON.stringify({ version: '1.0.3', dependencies: { a: '2.0.0' } }),
   }, 'dep drift');
-  assert.notEqual(shaDrifted, shaVer);
+  assert.notEqual(shaDrifted, shaVerWithLock);
   const freshDrift = runStep(freshScript, {
-    GITHUB_SHA: shaVer,
+    GITHUB_SHA: shaVerWithLock,
     DEPS_HASH: hashInit,
     GIT_CONFIG_COUNT: '1',
     GIT_CONFIG_KEY_0: `url.file://${bareDir}.insteadOf`,

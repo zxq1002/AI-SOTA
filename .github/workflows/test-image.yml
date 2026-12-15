@@ -60,7 +60,11 @@ jobs:
           for f in "${required[@]}"; do
             if [ ! -f "$f" ]; then
               echo "构建输入尚未齐备（未初始化），跳过构建与推送（缺少: ${f}）"
-              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              {
+                echo "should_build=false"
+                echo "reuse_remote=false"
+                echo "emit_candidate=false"
+              } >> "$GITHUB_OUTPUT"
               exit 0
             fi
           done
@@ -68,6 +72,16 @@ jobs:
           head_sha=$(git rev-parse HEAD)
           test "$head_sha" = "$GITHUB_SHA"
           after_hash=$(python3 -I scripts/builder-test/fingerprint.py compute --root .)
+
+          lock_covered=false
+          if [ -f .github/test-image.lock ]; then
+            if lock_json=$(python3 -I scripts/builder-test/fingerprint.py validate-lock --lock-file .github/test-image.lock 2>/dev/null); then
+              lock_hash=$(printf '%s' "$lock_json" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["deps_hash"])')
+              if [ "$lock_hash" = "$after_hash" ]; then
+                lock_covered=true
+              fi
+            fi
+          fi
 
           if [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE" ] && ! printf '%s' "$BEFORE" | grep -Eq '^0+$'; then
             if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
@@ -88,8 +102,23 @@ jobs:
                   printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
                   manifest_err="$RUNNER_TEMP/manifest.err"
                   if docker manifest inspect "ghcr.io/zxq1002/ai-sota-test:deps-${after_hash}" >/dev/null 2>"$manifest_err"; then
-                    echo "依赖指纹未变化且对应镜像已发布（${after_hash}），跳过构建与推送"
-                    echo "should_build=false" >> "$GITHUB_OUTPUT"
+                    if [ "$lock_covered" = "true" ]; then
+                      echo "依赖指纹未变化、远端镜像与主干锁均已覆盖（${after_hash}），跳过构建与候选输出"
+                      {
+                        echo "should_build=false"
+                        echo "reuse_remote=false"
+                        echo "emit_candidate=false"
+                      } >> "$GITHUB_OUTPUT"
+                      exit 0
+                    fi
+                    echo "依赖指纹未变化且远端镜像已存在，但主干 .github/test-image.lock 尚未覆盖 ${after_hash}，跳过重复构建并恢复生成锁候选"
+                    {
+                      echo "should_build=false"
+                      echo "reuse_remote=true"
+                      echo "emit_candidate=true"
+                      echo "deps_hash=${after_hash}"
+                      echo "source_sha=${GITHUB_SHA}"
+                    } >> "$GITHUB_OUTPUT"
                     exit 0
                   fi
                   if grep -Eiq 'manifest unknown|not found|name unknown' "$manifest_err"; then
@@ -107,6 +136,8 @@ jobs:
           echo "准备构建测试镜像，deps_hash=${after_hash}，source_sha=${GITHUB_SHA}"
           {
             echo "should_build=true"
+            echo "reuse_remote=false"
+            echo "emit_candidate=true"
             echo "deps_hash=${after_hash}"
             echo "source_sha=${GITHUB_SHA}"
           } >> "$GITHUB_OUTPUT"
@@ -152,10 +183,21 @@ jobs:
           meta=$(docker image inspect "$img" --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "io.ai-sota.deps-hash"}}')
           echo "镜像元数据: $meta"
           test "$meta" = "linux/amd64 ${DEPS_HASH}"
-          if docker history --no-trunc "$img" | grep -Eq 'ghp_|github_pat_|_authToken'; then
+
+          history_out="$RUNNER_TEMP/docker-history.txt"
+          docker history --no-trunc "$img" > "$history_out"
+          set +e
+          grep -Eq 'ghp_|github_pat_|_authToken' "$history_out"
+          grep_rc=$?
+          set -e
+          if [ "$grep_rc" -eq 0 ]; then
             echo "镜像历史层发现疑似凭据痕迹" >&2
             exit 1
+          elif [ "$grep_rc" -ne 1 ]; then
+            echo "镜像历史层扫描异常（grep 退出码 ${grep_rc}）" >&2
+            exit 1
           fi
+
           docker run --rm --user 0 --read-only --network=none --entrypoint /bin/sh "$img" -ec '
             test "$(cat /opt/ai-sota-deps/deps-hash.txt)" = "'"$DEPS_HASH"'"
             test -s /opt/ai-sota-deps/public/vendor/mermaid.min.js
@@ -237,7 +279,7 @@ jobs:
 
       - name: 推送前核对主干最新指纹
         id: fresh
-        if: steps.plan.outputs.should_build == 'true'
+        if: steps.plan.outputs.emit_candidate == 'true'
         env:
           DEPS_HASH: ${{ steps.plan.outputs.deps_hash }}
         run: |
@@ -270,7 +312,8 @@ jobs:
           fi
           echo "stale=false" >> "$GITHUB_OUTPUT"
 
-      - name: 推送测试镜像并生成锁文件候选
+      - name: 推送测试镜像
+        id: push
         if: steps.plan.outputs.should_build == 'true' && steps.fresh.outputs.stale != 'true'
         env:
           GHCR_TOKEN: ${{ github.token }}
@@ -282,12 +325,49 @@ jobs:
           docker push "$img"
           digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$img" | grep -E '^ghcr\.io/zxq1002/ai-sota-test@sha256:[0-9a-f]{64}$' | head -n 1)
           test -n "$digest"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: 复用远端已发布镜像并核验指纹
+        id: reuse
+        if: steps.plan.outputs.reuse_remote == 'true' && steps.fresh.outputs.stale != 'true'
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          DEPS_HASH: ${{ steps.plan.outputs.deps_hash }}
+        run: |
+          set -euo pipefail
+          img="ghcr.io/zxq1002/ai-sota-test:deps-${DEPS_HASH}"
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$img"
+          meta=$(docker image inspect "$img" --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "io.ai-sota.deps-hash"}}')
+          echo "远端镜像元数据: $meta"
+          test "$meta" = "linux/amd64 ${DEPS_HASH}"
+          docker run --rm --user 0 --read-only --network=none --entrypoint /bin/sh "$img" -ec '
+            test "$(cat /opt/ai-sota-deps/deps-hash.txt)" = "'"$DEPS_HASH"'"
+            test -s /opt/ai-sota-deps/public/vendor/mermaid.min.js
+          '
+          digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$img" | grep -E '^ghcr\.io/zxq1002/ai-sota-test@sha256:[0-9a-f]{64}$' | head -n 1)
+          test -n "$digest"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: 生成并校验锁文件候选
+        if: steps.plan.outputs.emit_candidate == 'true' && steps.fresh.outputs.stale != 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest || steps.reuse.outputs.digest }}
+          DEPS_HASH: ${{ steps.plan.outputs.deps_hash }}
+          REUSE_REMOTE: ${{ steps.plan.outputs.reuse_remote }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
           mkdir -p .tri-agent-artifacts
           candidate=".tri-agent-artifacts/test-image.lock.candidate"
-          printf 'IMAGE_DIGEST=%s\nDEPS_HASH=%s\n' "$digest" "$DEPS_HASH" > "$candidate"
+          printf 'IMAGE_DIGEST=%s\nDEPS_HASH=%s\n' "$DIGEST" "$DEPS_HASH" > "$candidate"
           python3 -I scripts/builder-test/fingerprint.py validate-lock --lock-file "$candidate"
+          mode="全新构建推送"
+          if [ "$REUSE_REMOTE" = "true" ]; then
+            mode="复用远端已发布镜像重产候选"
+          fi
           {
-            echo "### 测试镜像构建完成"
+            echo "### 测试镜像候选生成完成（${mode}）"
             echo ""
             echo "- 源提交：\`${GITHUB_SHA}\`"
             echo ""
@@ -295,11 +375,11 @@ jobs:
             cat "$candidate"
             echo '```'
             echo ""
-            echo "匿名冷拉核验命令：\`docker pull ${digest}\`"
+            echo "匿名冷拉核验命令：\`docker pull ${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传锁文件候选产物
-        if: steps.plan.outputs.should_build == 'true' && steps.fresh.outputs.stale != 'true'
+        if: steps.plan.outputs.emit_candidate == 'true' && steps.fresh.outputs.stale != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-image-lock-candidate
