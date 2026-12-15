@@ -5,6 +5,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -97,7 +98,7 @@ test('指纹计算：仅递增项目版本保持不变，逐项变更依赖与�
     const l = JSON.parse(readFileSync(join(w, 'package-lock.json'), 'utf8'));
     const firstPkgKey = Object.keys(l.packages).find((k) => k && l.packages[k]?.integrity);
     assert.ok(firstPkgKey);
-    l.packages[firstPkgKey].integrity = 'sha512-changed-integrity-probe==';
+    l.packages[firstPkgKey].integrity = 'sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==';
     writeFileSync(join(w, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
   });
 
@@ -132,7 +133,7 @@ test('指纹计算：仅递增项目版本保持不变，逐项变更依赖与�
   });
 
   mutateAndExpectChanged('安全 .npmrc 配置', (w) => {
-    writeFileSync(join(w, '.npmrc'), 'fund=false\npackage-lock=true\nregistry=https://registry.npmjs.org/\n');
+    writeFileSync(join(w, '.npmrc'), 'fund=false\naudit=false\nregistry=https://registry.npmjs.org/\n');
   });
 });
 
@@ -181,10 +182,80 @@ test('指纹拒绝非法 JSON、版本不一致、缺失文件、符号链接及
     ['自定义 script-shell', 'script-shell=/bin/sh\n'],
     ['环境变量展开', 'save-exact=${NPM_ENV_VAR}\n'],
     ['CA 证书覆盖', 'ca=/etc/ssl/custom.pem\n'],
+    ['关闭 TLS 校验', 'strict-ssl=false\n'],
+    ['关闭锁文件', 'package-lock=false\n'],
+    ['忽略 dev 依赖', 'omit=dev\n'],
+    ['强制安装', 'force=true\n'],
+    ['启用生命周期脚本', 'ignore-scripts=false\n'],
+    ['非法 fund 取值', 'fund=true\n'],
   ]) {
     expectRejected(`不安全 .npmrc (${label})`, (dir) => {
       writeFileSync(join(dir, '.npmrc'), line);
     });
+  }
+
+  for (const [label, mutate] of [
+    [
+      '非公开 resolved 地址',
+      (dir) => {
+        const l = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+        const k = Object.keys(l.packages).find((p) => p && l.packages[p]?.resolved);
+        l.packages[k].resolved = 'https://private.registry.invalid/pkg/-/pkg-1.0.0.tgz';
+        writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
+      },
+    ],
+    [
+      'resolved URL 含认证凭据',
+      (dir) => {
+        const l = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+        const k = Object.keys(l.packages).find((p) => p && l.packages[p]?.resolved);
+        l.packages[k].resolved = 'https://user:pass@registry.npmjs.org/pkg/-/pkg-1.0.0.tgz';
+        writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
+      },
+    ],
+    [
+      '锁文件 link:true 本地链接包',
+      (dir) => {
+        const l = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+        l.packages['node_modules/local-link'] = { link: true, resolved: 'packages/local' };
+        writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
+      },
+    ],
+    [
+      '锁文件缺少 integrity',
+      (dir) => {
+        const l = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+        const k = Object.keys(l.packages).find((p) => p && l.packages[p]?.integrity);
+        delete l.packages[k].integrity;
+        writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
+      },
+    ],
+    [
+      'package.json git+https 依赖',
+      (dir) => {
+        const p = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+        p.dependencies['evil-git'] = 'git+https://github.com/example/repo.git#main';
+        writeFileSync(join(dir, 'package.json'), JSON.stringify(p, null, 2) + '\n');
+      },
+    ],
+    [
+      'package.json file: 本地依赖',
+      (dir) => {
+        const p = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+        p.dependencies['evil-file'] = 'file:../other-repo';
+        writeFileSync(join(dir, 'package.json'), JSON.stringify(p, null, 2) + '\n');
+      },
+    ],
+    [
+      'package.json 非公开 publishConfig.registry',
+      (dir) => {
+        const p = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+        p.publishConfig = { registry: 'https://private.registry.invalid/' };
+        writeFileSync(join(dir, 'package.json'), JSON.stringify(p, null, 2) + '\n');
+      },
+    ],
+  ]) {
+    expectRejected(`非公开依赖来源 (${label})`, mutate);
   }
 });
 
@@ -252,10 +323,25 @@ test('workflow 触发路径与 fingerprint 输入集合严格相等且遵循受�
   assert.equal(manifestRes.status, 0, manifestRes.stderr);
   const manifest = JSON.parse(manifestRes.stdout);
 
+  const dockerfileRaw = readFileSync(DOCKERFILE_PATH, 'utf8');
+  assert.ok(!/^\s*ARG\b/im.test(dockerfileRaw), '测试 Dockerfile 禁止 ARG 构建参数');
+  const fromLines = dockerfileRaw.match(/^FROM\s+.+$/gm) || [];
+  assert.equal(fromLines.length, 2);
+  for (const line of fromLines) {
+    assert.match(line, /^FROM --platform=linux\/amd64 node@sha256:[0-9a-f]{64}(\s+AS\s+\w+)?$/);
+  }
+  assert.match(dockerfileRaw, /npm ci --ignore-scripts[^\n]*--registry=https:\/\/registry\.npmjs\.org\//);
+  assert.match(dockerfileRaw, /tzdata/);
+  assert.match(dockerfileRaw, /scripts\/vendor\.mjs/);
+  assert.match(dockerfileRaw, /mermaid\.min\.js/);
+  assert.match(dockerfileRaw, /^USER node$/m);
+
+  assert.ok(existsSync(WORKFLOW_PATH), '需先合入维护者前置工作流 .github/workflows/test-image.yml');
   const workflowRaw = readFileSync(WORKFLOW_PATH, 'utf8');
   const wf = parseYaml(workflowRaw, { schema: CORE_SCHEMA });
 
   assert.deepEqual(wf.on.push.branches, ['main']);
+  assert.equal(wf.on.workflow_dispatch, undefined, '不得保留绕过 push 差量检查的 workflow_dispatch');
   const wfPaths = [...wf.on.push.paths].sort();
   const fpPaths = [...manifest.all].sort();
   assert.deepEqual(wfPaths, fpPaths, 'workflow 触发路径集合必须与 fingerprint 输入集合完全一致');
@@ -268,22 +354,12 @@ test('workflow 触发路径与 fingerprint 输入集合严格相等且遵循受�
     assert.match(match[1], /@[0-9a-f]{40}$/, `Action ${match[1]} 必须固定到 40 位提交 SHA`);
   }
   assert.ok(!workflowRaw.includes('--build-arg'), '不得使用隐式 --build-arg');
-  assert.match(workflowRaw, /refs\/heads\/main/);
+  assert.match(workflowRaw, /ref:\s*\$\{\{\s*github\.sha\s*\}\}/);
+  assert.match(workflowRaw, /--user 0/);
+  assert.match(workflowRaw, /timeout --kill-after=10/);
   assert.match(workflowRaw, /构建输入尚未齐备/);
   assert.match(workflowRaw, /git ls-remote/);
   assert.match(workflowRaw, /test-all/);
-
-  const dockerfileRaw = readFileSync(DOCKERFILE_PATH, 'utf8');
-  assert.ok(!/^\s*ARG\b/im.test(dockerfileRaw), '测试 Dockerfile 禁止 ARG 构建参数');
-  const fromLines = dockerfileRaw.match(/^FROM\s+.+$/gm) || [];
-  assert.equal(fromLines.length, 2);
-  for (const line of fromLines) {
-    assert.match(line, /^FROM --platform=linux\/amd64 node@sha256:[0-9a-f]{64}(\s+AS\s+\w+)?$/);
-  }
-  assert.match(dockerfileRaw, /npm ci --ignore-scripts/);
-  assert.match(dockerfileRaw, /scripts\/vendor\.mjs/);
-  assert.match(dockerfileRaw, /mermaid\.min\.js/);
-  assert.match(dockerfileRaw, /^USER node$/m);
 });
 
 test('容器内执行入口：路径白名单、全量测试枚举、ESM 语法检查与无 Git 夹具语义', (t) => {
@@ -439,4 +515,84 @@ sys.exit(rc)
   });
   assert.equal(preMergeFail.status, 1, '夹具新增未同步文档的核心代码时，check-pre-merge --strict 必须拦截');
   assert.match(`${preMergeFail.stdout}${preMergeFail.stderr}`, /检测到核心代码发生改动/);
+
+  // 4. test-all 复用 validate_rel_path('test-file', ...)：命中不安全文件名必须直接失败
+  for (const badTestName of ['-probe.test.js', 'a;probe.test.js', 'a*.test.js', '.hidden.test.js', 'a\x01.test.js']) {
+    const badAllSnap = mkdtempSync(join(tmpdir(), 'ai-sota-badall-'));
+    t.after(() => rmSync(badAllSnap, { recursive: true, force: true }));
+    mkdirSync(join(badAllSnap, 'test'), { recursive: true });
+    writeFileSync(join(badAllSnap, 'test', 'ok.test.js'), 'import test from "node:test"; test("ok", () => {});\n');
+    writeFileSync(join(badAllSnap, 'test', badTestName), 'import test from "node:test"; test("bad", () => {});\n');
+    const enumProbe = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    mod._enumerate_test_files(Path(sys.argv[2]))
+except mod.ContainerRunError:
+    sys.exit(0)
+sys.exit(1)
+`;
+    const badAllRes = spawnSync('python3', ['-I', '-c', enumProbe, scriptPath, badAllSnap], { encoding: 'utf8' });
+    assert.equal(badAllRes.status, 0, `test-all 必须拒绝不安全测试文件名: ${JSON.stringify(badTestName)}`);
+  }
+
+  // 5. os.walk onerror：不可读子目录必须抛出 ContainerRunError，不可静默忽略
+  const unreadableSnap = join(dir, 'unreadable-snap');
+  const unreadableSub = join(unreadableSnap, 'secret-dir');
+  mkdirSync(unreadableSub, { recursive: true });
+  writeFileSync(join(unreadableSub, 'a.js'), 'export const a = 1;\n');
+  chmodSync(unreadableSub, 0o000);
+  try {
+    const walkProbe = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    mod._copy_snapshot_tree(Path(sys.argv[2]), Path(sys.argv[3]))
+except mod.ContainerRunError:
+    sys.exit(0)
+sys.exit(1)
+`;
+    const walkRes = spawnSync('python3', ['-I', '-c', walkProbe, scriptPath, unreadableSnap, join(dir, 'unreadable-work')], { encoding: 'utf8' });
+    assert.equal(walkRes.status, 0, '不可读子目录必须导致快照复制报错中止');
+  } finally {
+    chmodSync(unreadableSub, 0o755);
+  }
+
+  // 6. 内部硬超时按进程组终止（返回 124）
+  const timeoutSnap = join(dir, 'timeout-snap');
+  mkdirSync(join(timeoutSnap, 'test'), { recursive: true });
+  writeFileSync(join(timeoutSnap, 'package.json'), JSON.stringify({ name: 'timeout-probe', version: '1.0.0', type: 'module' }) + '\n');
+  writeFileSync(join(timeoutSnap, 'test', 'slow.test.js'), 'import { setTimeout as delay } from "node:timers/promises"; await delay(30000);\n');
+  const timeoutProbe = `
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("crun", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+node_bin = sys.argv[5]
+rc = mod.run_operation(
+    "test-file",
+    "test/slow.test.js",
+    snapshot_dir=Path(sys.argv[2]),
+    work_dir=Path(sys.argv[3]),
+    tmp_dir=Path(sys.argv[4]),
+    attach_dependencies=False,
+    node_bin=node_bin,
+    path_env=f"{os.path.dirname(node_bin)}:/usr/local/bin:/usr/bin:/bin",
+    timeout_sec=0.5,
+)
+sys.exit(0 if rc == 124 else 1)
+`;
+  const timeoutRes = spawnSync(
+    'python3',
+    ['-I', '-c', timeoutProbe, scriptPath, timeoutSnap, join(dir, 'timeout-work'), tmpWork, process.execPath],
+    { encoding: 'utf8', timeout: 10000 },
+  );
+  assert.equal(timeoutRes.status, 0, `内部超时必须终止子进程组并返回 124: ${timeoutRes.stderr}`);
 });

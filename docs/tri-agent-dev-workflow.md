@@ -168,7 +168,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 | `tri-agent-auto / merge-approved` | GitHub-hosted | `contents: write`、`issues: write`、`pull-requests: write`、`statuses: read`、`actions: write` |
 | `tri-agent-dev / notify-stalled` | GitHub-hosted | `contents: read`、`issues: write`、`pull-requests: write` |
 | `tri-agent-runner-queue / check-queue` | GitHub-hosted | `contents: read`、`actions: read`、`issues: write`、`pull-requests: write` |
-| `test-image / build-and-publish` | GitHub-hosted | `contents: read`、`packages: write`（仅 `main` 分支按指纹输入变更触发，产出 `ghcr.io/zxq1002/ai-sota-test` 与锁候选；Slice 1/3 基础就绪，ora2 Runner 接入与 `.github/test-image.lock` 启用前不开放即时自测） |
+| `test-image / build-and-publish` | GitHub-hosted | `contents: read`、`packages: write`（仅 `main` 分支按指纹输入变更 `push` 触发、由维护者独立审入，精确 `github.sha` 检出并核对远端镜像存在性，产出 `ghcr.io/zxq1002/ai-sota-test` 与锁候选；Slice 1/3 基础就绪，ora2 Runner 接入与 `.github/test-image.lock` 启用前不开放即时自测） |
 
 可信发布 Job 只从 `main` 加载控制脚本，不执行 PR 代码、不 `npm install` 待审仓库。模型 Job 在 `review` / `revise` 阶段从 `main` 取提示词与校验脚本，避免被待审分支篡改。
 

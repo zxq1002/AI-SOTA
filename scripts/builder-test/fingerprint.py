@@ -14,6 +14,7 @@ import stat
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 FORMAT_VERSION = "ai-sota-builder-test-fingerprint-v1"
 IMAGE_REPO = "ghcr.io/zxq1002/ai-sota-test"
@@ -33,27 +34,37 @@ MAX_INPUT_BYTES = 32 * 1024 * 1024
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 IMAGE_DIGEST_RE = re.compile(r"^ghcr\.io/zxq1002/ai-sota-test@sha256:[0-9a-f]{64}$")
-
-FORBIDDEN_NPMRC_SUBSTRINGS = (
-    "_auth",
-    "password",
-    "token",
-    "cert",
-    "key",
-    "cafile",
-    "username",
-    "email",
-    "proxy",
-    "script-shell",
-    "onload-script",
-    "ignore-scripts",
-    "before",
-    "cache",
-    "prefix",
-    "userconfig",
-    "globalconfig",
+INTEGRITY_RE = re.compile(r"^sha(?:256|384|512)-[A-Za-z0-9+/]+=*$")
+FORBIDDEN_SPEC_PREFIXES = (
+    "git:",
+    "git+",
+    "file:",
+    "link:",
+    "github:",
+    "gitlab:",
+    "bitbucket:",
+    "workspace:",
+    "npm:",
+    "http:",
+    "https:",
+    "ssh:",
 )
 ALLOWED_REGISTRIES = frozenset({"https://registry.npmjs.org", "https://registry.npmjs.org/"})
+ALLOWED_NPMRC_KEYS = frozenset(
+    {
+        "registry",
+        "fund",
+        "audit",
+        "loglevel",
+        "progress",
+        "fetch-retries",
+        "fetch-retry-mintimeout",
+        "fetch-retry-maxtimeout",
+        "fetch-timeout",
+        "prefer-offline",
+    }
+)
+ALLOWED_NPMRC_LOGLEVELS = frozenset({"silent", "error", "warn", "notice", "http", "info"})
 SHELL_METACHARS_RE = re.compile(r"""[$`|&;"'<>\\]|\bexport\s+""")
 
 
@@ -182,6 +193,96 @@ def _canonical_json_bytes(obj: dict[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+def _validate_public_tarball_url(url: str, label: str) -> None:
+    if not isinstance(url, str) or not url:
+        raise FingerprintError(f"{label} 缺少有效的 resolved 下载地址")
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "registry.npmjs.org"
+        or parsed.port is not None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query != ""
+        or parsed.fragment != ""
+        or not parsed.path.startswith("/")
+        or not parsed.path.endswith(".tgz")
+        or ".." in parsed.path
+        or "\\" in parsed.path
+    ):
+        raise FingerprintError(f"{label} 使用了未授权的依赖来源: {url!r}")
+
+
+def _validate_pkg_specifiers(node: Any, label: str) -> None:
+    if isinstance(node, dict):
+        for key, val in node.items():
+            _validate_pkg_specifiers(val, f"{label}.{key}")
+        return
+    if not isinstance(node, str):
+        raise FingerprintError(f"{label} 依赖声明类型非法")
+    spec = node.strip()
+    lower = spec.lower()
+    if (
+        "://" in spec
+        or "#" in spec
+        or lower.startswith(FORBIDDEN_SPEC_PREFIXES)
+        or ("/" in spec and not spec.startswith("@"))
+    ):
+        raise FingerprintError(f"{label} 使用了受禁的非公开 npm 依赖说明符: {spec!r}")
+
+
+def _validate_legacy_lock_deps(deps: Any, label: str) -> None:
+    if not isinstance(deps, dict):
+        raise FingerprintError(f"{label} 必须是 JSON 对象")
+    for name, entry in deps.items():
+        if not isinstance(entry, dict):
+            raise FingerprintError(f"{label}.{name} 必须是 JSON 对象")
+        if "resolved" in entry:
+            _validate_public_tarball_url(entry["resolved"], f"{label}.{name}")
+        if "dependencies" in entry:
+            _validate_legacy_lock_deps(entry["dependencies"], f"{label}.{name}.dependencies")
+
+
+def validate_dependency_sources(pkg: dict[str, Any], lock: dict[str, Any]) -> None:
+    """校验包清单与锁文件仅包含官方公开 npm 源及受完整性校验的 tarball。"""
+    pub_cfg = pkg.get("publishConfig")
+    if isinstance(pub_cfg, dict) and "registry" in pub_cfg:
+        reg = str(pub_cfg["registry"]).strip()
+        if reg not in ALLOWED_REGISTRIES:
+            raise FingerprintError(f"package.json publishConfig.registry 不被允许: {reg!r}")
+
+    for field in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides"):
+        if field in pkg:
+            if not isinstance(pkg[field], dict):
+                raise FingerprintError(f"package.json {field} 必须是对象")
+            _validate_pkg_specifiers(pkg[field], f"package.json.{field}")
+
+    if "bundledDependencies" in pkg or "bundleDependencies" in pkg:
+        raise FingerprintError("测试镜像禁止打包依赖字段 (bundledDependencies)")
+
+    lock_ver = lock.get("lockfileVersion")
+    if isinstance(lock_ver, bool) or lock_ver not in (2, 3):
+        raise FingerprintError(f"不支持的 package-lock.json lockfileVersion: {lock_ver!r}")
+
+    packages = lock.get("packages") or {}
+    for pkg_path, entry in packages.items():
+        if pkg_path == "":
+            continue
+        if not isinstance(pkg_path, str) or not pkg_path.startswith("node_modules/") or ".." in pkg_path or "\\" in pkg_path:
+            raise FingerprintError(f"package-lock.json 包含非法包路径: {pkg_path!r}")
+        if not isinstance(entry, dict):
+            raise FingerprintError(f"package-lock.json packages[{pkg_path!r}] 必须是对象")
+        if entry.get("link") is True:
+            raise FingerprintError(f"package-lock.json 禁止工作区/本地链接包: {pkg_path!r}")
+        _validate_public_tarball_url(entry.get("resolved", ""), f"packages[{pkg_path!r}]")
+        integrity = entry.get("integrity")
+        if not isinstance(integrity, str) or not INTEGRITY_RE.fullmatch(integrity):
+            raise FingerprintError(f"packages[{pkg_path!r}] 缺少合法的 integrity 校验摘要")
+
+    if "dependencies" in lock:
+        _validate_legacy_lock_deps(lock["dependencies"], "package-lock.json.dependencies")
+
+
 def normalize_package_pair(pkg_bytes: bytes, lock_bytes: bytes) -> tuple[bytes, bytes]:
     """校验并剥离包清单与锁文件中的项目自身版本字段，返回规范化 UTF-8 字节。"""
     pkg = _strict_json_loads(pkg_bytes, "package.json")
@@ -207,6 +308,8 @@ def normalize_package_pair(pkg_bytes: bytes, lock_bytes: bytes) -> tuple[bytes, 
             f"根版本号不一致: package.json={pkg_ver}, package-lock.json={lock_ver}, packages['']={root_ver}"
         )
 
+    validate_dependency_sources(pkg, lock)
+
     pkg_norm = {k: v for k, v in pkg.items() if k != "version"}
     root_norm = {k: v for k, v in root_pkg.items() if k != "version"}
     packages_norm = {k: (root_norm if k == "" else v) for k, v in packages.items()}
@@ -216,7 +319,7 @@ def normalize_package_pair(pkg_bytes: bytes, lock_bytes: bytes) -> tuple[bytes, 
 
 
 def validate_npmrc(raw_bytes: bytes) -> bytes:
-    """校验 .npmrc 只包含安全公开配置，拒绝私有源、认证凭据、代理和生命周期选项。"""
+    """按严格白名单校验 .npmrc，拒绝私有源、凭据、关闭校验或修改安装语义的选项。"""
     if b"\x00" in raw_bytes:
         raise FingerprintError(".npmrc 包含空字节")
     try:
@@ -236,15 +339,23 @@ def validate_npmrc(raw_bytes: bytes) -> bytes:
         key, value = line.split("=", 1)
         key_clean = key.strip().lower()
         val_clean = value.strip().strip('"').strip("'")
-        if not key_clean:
-            raise FingerprintError(f".npmrc 第 {lineno} 行键名为空")
-        if key_clean.startswith("//"):
-            raise FingerprintError(f".npmrc 第 {lineno} 行包含域级认证配置 {key_clean!r}")
-        if key_clean == "ca" or any(bad in key_clean for bad in FORBIDDEN_NPMRC_SUBSTRINGS):
-            raise FingerprintError(f".npmrc 第 {lineno} 行包含受禁配置键 {key_clean!r}")
-        if key_clean == "registry" or key_clean.endswith(":registry"):
+        if key_clean not in ALLOWED_NPMRC_KEYS:
+            raise FingerprintError(f".npmrc 第 {lineno} 行包含未在安全白名单内的配置键: {key_clean!r}")
+        if key_clean == "registry":
             if val_clean not in ALLOWED_REGISTRIES:
                 raise FingerprintError(f".npmrc 第 {lineno} 行只允许官方公开 npm 源: {val_clean!r}")
+        elif key_clean in ("fund", "audit"):
+            if val_clean.lower() != "false":
+                raise FingerprintError(f".npmrc 第 {lineno} 行 {key_clean} 只允许为 false")
+        elif key_clean in ("progress", "prefer-offline"):
+            if val_clean.lower() not in ("true", "false"):
+                raise FingerprintError(f".npmrc 第 {lineno} 行 {key_clean} 必须为布尔值")
+        elif key_clean == "loglevel":
+            if val_clean.lower() not in ALLOWED_NPMRC_LOGLEVELS:
+                raise FingerprintError(f".npmrc 第 {lineno} 行 loglevel 取值不被允许: {val_clean!r}")
+        elif key_clean.startswith("fetch-"):
+            if not val_clean.isdigit():
+                raise FingerprintError(f".npmrc 第 {lineno} 行 {key_clean} 必须为非负整数")
 
     return raw_bytes
 

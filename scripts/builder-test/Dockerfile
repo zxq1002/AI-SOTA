@@ -19,7 +19,7 @@ RUN set -eu; \
   mkdir -p /opt/ai-sota-deps; \
   python3 -I /build/scripts/builder-test/fingerprint.py compute --root /build --output /opt/ai-sota-deps/deps-hash.txt; \
   grep -Eq '^[0-9a-f]{64}$' /opt/ai-sota-deps/deps-hash.txt; \
-  npm ci --ignore-scripts --no-audit --no-fund; \
+  npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/; \
   node /build/scripts/vendor.mjs; \
   test -s /build/public/vendor/mermaid.min.js; \
   cp -a /build/node_modules /opt/ai-sota-deps/node_modules; \
@@ -33,8 +33,8 @@ FROM --platform=linux/amd64 node@sha256:da84d761a68a1237f1305159c7230fb84b9b8f9c
 LABEL org.opencontainers.image.source="https://github.com/zxq1002/AI-SOTA" \
       org.opencontainers.image.description="AI-SOTA isolated builder test image"
 
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 git ca-certificates jq curl \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 git ca-certificates jq curl tzdata \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /opt/ai-sota-deps /usr/local/lib/ai-sota-test /snapshot /work \
   && chown node:node /work
@@ -53,6 +53,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -66,6 +67,7 @@ DEFAULT_NODE_BIN = "/usr/local/bin/node"
 DEFAULT_PYTHON_BIN = sys.executable
 
 ALLOWED_OPS = frozenset({"js-check", "py-check", "test-file", "test-all"})
+INTERNAL_TIMEOUTS = {"js-check": 30, "py-check": 30, "test-file": 180, "test-all": 600}
 SHELL_BAD_RE = re.compile(r"""[*?\[\]{}|;&$><`'"]""")
 TEST_FILE_RE = re.compile(r"^test/([^/]+\.test\.js)$")
 
@@ -141,12 +143,21 @@ def _copy_regular_file(src: Path, dst: Path) -> None:
     os.chmod(dst, mode)
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise ContainerRunError(f"快照目录扫描失败: {exc}") from exc
+
+
 def _copy_snapshot_tree(snapshot_dir: Path, work_dir: Path) -> None:
     snap_st = os.lstat(snapshot_dir)
     if stat.S_ISLNK(snap_st.st_mode) or not stat.S_ISDIR(snap_st.st_mode):
         raise ContainerRunError("快照根目录必须是真实目录")
 
-    for dirpath, dirnames, filenames in os.walk(snapshot_dir, topdown=True, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(
+        snapshot_dir,
+        topdown=True,
+        followlinks=False,
+        onerror=_raise_walk_error,
+    ):
         dp = Path(dirpath)
         rel_dir = dp.relative_to(snapshot_dir)
         # 按名称排序并校验每一级子目录非符号链接且非特殊文件
@@ -174,13 +185,15 @@ def _enumerate_test_files(snapshot_dir: Path) -> list[str]:
 
     files: list[str] = []
     for entry in sorted(os.listdir(test_dir)):
-        if entry.startswith(".") or not entry.endswith(".test.js"):
+        if not entry.endswith(".test.js"):
             continue
+        rel = validate_rel_path("test-file", f"test/{entry}")
+        assert rel is not None
         p = test_dir / entry
         est = os.lstat(p)
         if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
-            raise ContainerRunError(f"test/{entry} 包含符号链接或非普通文件")
-        files.append(f"test/{entry}")
+            raise ContainerRunError(f"{rel} 包含符号链接或非普通文件")
+        files.append(rel)
     if not files:
         raise ContainerRunError("test/ 目录下未找到 *.test.js 测试文件")
     return files
@@ -270,9 +283,11 @@ def run_operation(
     node_bin: str = DEFAULT_NODE_BIN,
     python_bin: str = DEFAULT_PYTHON_BIN,
     path_env: str = DEFAULT_PATH,
+    timeout_sec: float | None = None,
 ) -> int:
-    """准备隔离工作区并执行对应白名单操作，返回子进程退出码。"""
+    """准备隔离工作区并执行对应白名单操作，施加内部硬超时并按进程组回收，返回子进程退出码。"""
     validated = validate_rel_path(op, rel_path)
+    effective_timeout = INTERNAL_TIMEOUTS[op] if timeout_sec is None else timeout_sec
     _clean_work_dir(work_dir)
     clean_env = _build_clean_env(tmp_dir, path_env=path_env)
 
@@ -303,10 +318,33 @@ def run_operation(
             attach_deps(work_dir, deps_dir)
         argv = [node_bin, "--test", *test_files]
 
-    proc = subprocess.run(argv, cwd=str(work_dir), env=clean_env, shell=False)
-    if proc.returncode < 0:
-        return 128 + abs(proc.returncode)
-    return proc.returncode
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(work_dir),
+        env=clean_env,
+        shell=False,
+        start_new_session=True,
+    )
+    try:
+        rc = proc.wait(timeout=effective_timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        print(f"CONTAINER_RUN_ERROR: {op} 执行超过内部硬时限 {effective_timeout}s 已按进程组终止", file=sys.stderr)
+        return 124
+    if rc < 0:
+        return 128 + abs(rc)
+    return rc
 
 
 def main(argv: list[str] | None = None) -> int:
