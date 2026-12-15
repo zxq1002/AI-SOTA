@@ -257,6 +257,133 @@ test('指纹拒绝非法 JSON、版本不一致、缺失文件、符号链接及
   ]) {
     expectRejected(`非公开依赖来源 (${label})`, mutate);
   }
+
+  // 传递依赖来源校验：父包 resolved 合法、子依赖声明非法且缺少对应锁条目时必须在安装前拒绝
+  const expectRejectedWithReason = (label, setup, expectedSubstrings) => {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-sota-fp-transitive-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    copyFingerprintInputs(dir);
+    setup(dir);
+    const res = runPy(['compute', '--root', dir]);
+    assert.equal(res.status, 1, `${label} 必须以退出码 1 拒绝`);
+    assert.match(res.stderr, /FINGERPRINT_ERROR:/);
+    for (const sub of expectedSubstrings) {
+      assert.ok(res.stderr.includes(sub), `${label} 错误输出应包含 ${sub}，实际为: ${res.stderr}`);
+    }
+  };
+
+  expectRejectedWithReason(
+    'lock.packages[k].dependencies 外部 tarball 且无子包锁条目',
+    (dir) => {
+      const l = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+      const k = Object.keys(l.packages).find((p) => p && l.packages[p]?.resolved && l.packages[p]?.integrity);
+      assert.ok(k);
+      assert.equal(l.packages['node_modules/unpinned-evil-tarball'], undefined);
+      l.packages[k].dependencies = {
+        ...(l.packages[k].dependencies || {}),
+        'unpinned-evil-tarball': 'https://evil.example/sub-1.0.0.tgz',
+      };
+      writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
+    },
+    ['使用了受禁的非公开 npm 依赖说明符', '.dependencies.unpinned-evil-tarball'],
+  );
+
+  expectRejectedWithReason(
+    'lock.packages[k].optionalDependencies Git 来源且无子包锁条目',
+    (dir) => {
+      const l = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+      const k = Object.keys(l.packages).find((p) => p && l.packages[p]?.resolved && l.packages[p]?.integrity);
+      assert.ok(k);
+      assert.equal(l.packages['node_modules/unpinned-evil-git'], undefined);
+      l.packages[k].optionalDependencies = {
+        ...(l.packages[k].optionalDependencies || {}),
+        'unpinned-evil-git': 'git+https://github.com/example/sub.git#main',
+      };
+      writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
+    },
+    ['使用了受禁的非公开 npm 依赖说明符', '.optionalDependencies.unpinned-evil-git'],
+  );
+
+  expectRejectedWithReason(
+    'lock.packages[""].dependencies 非法 file: 来源',
+    (dir) => {
+      const l = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+      l.packages[''].dependencies = {
+        ...(l.packages[''].dependencies || {}),
+        'unpinned-root-evil': 'file:../other-repo',
+      };
+      writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
+    },
+    ['使用了受禁的非公开 npm 依赖说明符', "packages[''].dependencies.unpinned-root-evil"],
+  );
+
+  expectRejectedWithReason(
+    'lockfileVersion 2 兼容格式 dependencies.*.requires 外部 tarball 且无子包锁条目',
+    (dir) => {
+      const l = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+      l.lockfileVersion = 2;
+      l.dependencies = {
+        'safe-parent': {
+          version: '1.0.0',
+          resolved: 'https://registry.npmjs.org/safe-parent/-/safe-parent-1.0.0.tgz',
+          integrity: 'sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+          requires: {
+            'unpinned-legacy-evil': 'https://evil.example/legacy-sub.tgz',
+          },
+        },
+      };
+      writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
+    },
+    ['使用了受禁的非公开 npm 依赖说明符', 'package-lock.json.dependencies.safe-parent.requires.unpinned-legacy-evil'],
+  );
+
+  expectRejectedWithReason(
+    'lockfileVersion 2 嵌套 dependencies.*.requires Git 来源且无子包锁条目',
+    (dir) => {
+      const l = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+      l.lockfileVersion = 2;
+      l.dependencies = {
+        'safe-parent': {
+          version: '1.0.0',
+          resolved: 'https://registry.npmjs.org/safe-parent/-/safe-parent-1.0.0.tgz',
+          integrity: 'sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+          dependencies: {
+            'safe-child': {
+              version: '1.0.0',
+              resolved: 'https://registry.npmjs.org/safe-child/-/safe-child-1.0.0.tgz',
+              integrity: 'sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+              requires: {
+                'unpinned-nested-git': 'git+https://github.com/example/nested.git#main',
+              },
+            },
+          },
+        },
+      };
+      writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(l, null, 2) + '\n');
+    },
+    ['使用了受禁的非公开 npm 依赖说明符', 'package-lock.json.dependencies.safe-parent.dependencies.safe-child.requires.unpinned-nested-git'],
+  );
+
+  // 保护原有合法行为：lockfileVersion 2 合法 dependencies + semver requires 正常通过
+  const validLegacyDir = mkdtempSync(join(tmpdir(), 'ai-sota-fp-legacy-ok-'));
+  t.after(() => rmSync(validLegacyDir, { recursive: true, force: true }));
+  copyFingerprintInputs(validLegacyDir);
+  const validLegacyLock = JSON.parse(readFileSync(join(validLegacyDir, 'package-lock.json'), 'utf8'));
+  validLegacyLock.lockfileVersion = 2;
+  validLegacyLock.dependencies = {
+    'safe-parent': {
+      version: '1.0.0',
+      resolved: 'https://registry.npmjs.org/safe-parent/-/safe-parent-1.0.0.tgz',
+      integrity: 'sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+      requires: {
+        'safe-child': '^1.0.0',
+      },
+    },
+  };
+  writeFileSync(join(validLegacyDir, 'package-lock.json'), JSON.stringify(validLegacyLock, null, 2) + '\n');
+  const validLegacyRes = runPy(['compute', '--root', validLegacyDir]);
+  assert.equal(validLegacyRes.status, 0, validLegacyRes.stderr);
+  assert.match(validLegacyRes.stdout.trim(), /^[0-9a-f]{64}$/);
 });
 
 test('锁文件格式校验与三方一致性比较（含防假绿场景）', (t) => {

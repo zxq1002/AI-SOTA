@@ -49,6 +49,13 @@ FORBIDDEN_SPEC_PREFIXES = (
     "https:",
     "ssh:",
 )
+DEPENDENCY_SPEC_FIELDS = (
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+    "overrides",
+)
 ALLOWED_REGISTRIES = frozenset({"https://registry.npmjs.org", "https://registry.npmjs.org/"})
 ALLOWED_NPMRC_KEYS = frozenset(
     {
@@ -213,22 +220,44 @@ def _validate_public_tarball_url(url: str, label: str) -> None:
         raise FingerprintError(f"{label} 使用了未授权的依赖来源: {url!r}")
 
 
-def _validate_pkg_specifiers(node: Any, label: str) -> None:
-    if isinstance(node, dict):
-        for key, val in node.items():
-            _validate_pkg_specifiers(val, f"{label}.{key}")
-        return
-    if not isinstance(node, str):
+def _validate_pkg_specifier_str(value: Any, label: str) -> None:
+    if not isinstance(value, str):
         raise FingerprintError(f"{label} 依赖声明类型非法")
-    spec = node.strip()
+    spec = value.strip()
     lower = spec.lower()
     if (
         "://" in spec
         or "#" in spec
+        or "\\" in spec
         or lower.startswith(FORBIDDEN_SPEC_PREFIXES)
         or ("/" in spec and not spec.startswith("@"))
     ):
         raise FingerprintError(f"{label} 使用了受禁的非公开 npm 依赖说明符: {spec!r}")
+
+
+def _validate_pkg_specifiers(node: Any, label: str, *, allow_nested: bool = False) -> None:
+    if isinstance(node, dict):
+        for key, val in node.items():
+            if isinstance(val, dict):
+                if not allow_nested:
+                    raise FingerprintError(f"{label}.{key} 依赖声明类型非法")
+                _validate_pkg_specifiers(val, f"{label}.{key}", allow_nested=True)
+            else:
+                _validate_pkg_specifier_str(val, f"{label}.{key}")
+        return
+    _validate_pkg_specifier_str(node, label)
+
+
+def _validate_dependency_fields(obj: dict[str, Any], label: str) -> None:
+    for field in DEPENDENCY_SPEC_FIELDS:
+        if field in obj:
+            if not isinstance(obj[field], dict):
+                raise FingerprintError(f"{label}.{field} 必须是对象")
+            _validate_pkg_specifiers(
+                obj[field],
+                f"{label}.{field}",
+                allow_nested=(field == "overrides"),
+            )
 
 
 def _validate_legacy_lock_deps(deps: Any, label: str) -> None:
@@ -237,8 +266,14 @@ def _validate_legacy_lock_deps(deps: Any, label: str) -> None:
     for name, entry in deps.items():
         if not isinstance(entry, dict):
             raise FingerprintError(f"{label}.{name} 必须是 JSON 对象")
+        if "version" in entry:
+            _validate_pkg_specifier_str(entry["version"], f"{label}.{name}.version")
         if "resolved" in entry:
             _validate_public_tarball_url(entry["resolved"], f"{label}.{name}")
+        if "requires" in entry:
+            if not isinstance(entry["requires"], dict):
+                raise FingerprintError(f"{label}.{name}.requires 必须是对象")
+            _validate_pkg_specifiers(entry["requires"], f"{label}.{name}.requires")
         if "dependencies" in entry:
             _validate_legacy_lock_deps(entry["dependencies"], f"{label}.{name}.dependencies")
 
@@ -251,11 +286,7 @@ def validate_dependency_sources(pkg: dict[str, Any], lock: dict[str, Any]) -> No
         if reg not in ALLOWED_REGISTRIES:
             raise FingerprintError(f"package.json publishConfig.registry 不被允许: {reg!r}")
 
-    for field in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides"):
-        if field in pkg:
-            if not isinstance(pkg[field], dict):
-                raise FingerprintError(f"package.json {field} 必须是对象")
-            _validate_pkg_specifiers(pkg[field], f"package.json.{field}")
+    _validate_dependency_fields(pkg, "package.json")
 
     if "bundledDependencies" in pkg or "bundleDependencies" in pkg:
         raise FingerprintError("测试镜像禁止打包依赖字段 (bundledDependencies)")
@@ -265,19 +296,31 @@ def validate_dependency_sources(pkg: dict[str, Any], lock: dict[str, Any]) -> No
         raise FingerprintError(f"不支持的 package-lock.json lockfileVersion: {lock_ver!r}")
 
     packages = lock.get("packages") or {}
+    if not isinstance(packages, dict):
+        raise FingerprintError("package-lock.json packages 必须是对象")
     for pkg_path, entry in packages.items():
         if pkg_path == "":
+            if not isinstance(entry, dict):
+                raise FingerprintError("package-lock.json packages[''] 必须是对象")
+            if entry.get("link"):
+                raise FingerprintError("package-lock.json 禁止工作区/本地链接包: ''")
+            if "bundledDependencies" in entry or "bundleDependencies" in entry:
+                raise FingerprintError("测试镜像禁止打包依赖字段 (bundledDependencies)")
+            if "resolved" in entry:
+                _validate_public_tarball_url(entry["resolved"], "packages['']")
+            _validate_dependency_fields(entry, "packages['']")
             continue
         if not isinstance(pkg_path, str) or not pkg_path.startswith("node_modules/") or ".." in pkg_path or "\\" in pkg_path:
             raise FingerprintError(f"package-lock.json 包含非法包路径: {pkg_path!r}")
         if not isinstance(entry, dict):
             raise FingerprintError(f"package-lock.json packages[{pkg_path!r}] 必须是对象")
-        if entry.get("link") is True:
+        if entry.get("link"):
             raise FingerprintError(f"package-lock.json 禁止工作区/本地链接包: {pkg_path!r}")
         _validate_public_tarball_url(entry.get("resolved", ""), f"packages[{pkg_path!r}]")
         integrity = entry.get("integrity")
         if not isinstance(integrity, str) or not INTEGRITY_RE.fullmatch(integrity):
             raise FingerprintError(f"packages[{pkg_path!r}] 缺少合法的 integrity 校验摘要")
+        _validate_dependency_fields(entry, f"packages[{pkg_path!r}]")
 
     if "dependencies" in lock:
         _validate_legacy_lock_deps(lock["dependencies"], "package-lock.json.dependencies")
