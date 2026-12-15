@@ -398,6 +398,7 @@ class HttpResponse:
 def default_https_get(url: str, *, accept: str = "application/json", timeout: float = 10.0, max_bytes: int = MAX_REST_BODY_BYTES) -> HttpResponse:
     ctx = ssl.create_default_context()
     opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=ctx),
         _NoRedirectHandler(),
     )
@@ -740,8 +741,6 @@ def _is_allowed_rel_path(rel_path: str) -> bool:
     parts = rel_path.split("/")
     for part in parts:
         if _is_excluded_name(part):
-            if rel_path == "deploy/deploy.env.example":
-                return True
             return False
     if len(parts) == 1:
         return parts[0] in ALLOWED_ROOT_FILES
@@ -808,6 +807,8 @@ def _scan_checkout_records(
             if stat.S_ISDIR(st.st_mode):
                 if name in EXCLUDED_DIR_NAMES:
                     continue
+                if _is_excluded_name(name):
+                    raise WrapperError("SNAPSHOT_REJECTED", f"目录名命中快照排除规则: {rel}")
                 if not prefix and name not in ALLOWED_ROOT_DIRS:
                     raise WrapperError("SNAPSHOT_REJECTED", f"未授权的根目录条目: {rel}")
                 try:
@@ -827,7 +828,7 @@ def _scan_checkout_records(
                 # FIFO、设备、套接字等特殊文件，哪怕放在白名单之外也坚决在进入容器前拒收（仅排除 .git 等已知目录本身）
                 raise WrapperError("SNAPSHOT_REJECTED", f"拒绝特殊文件（FIFO/设备/套接字）: {rel}")
 
-            if _is_excluded_name(name) and rel != "deploy/deploy.env.example":
+            if _is_excluded_name(name):
                 continue
             if not _is_allowed_rel_path(rel):
                 raise WrapperError("SNAPSHOT_REJECTED", f"未在受控白名单内的根目录文件: {rel}")
@@ -1076,7 +1077,7 @@ def _ls_remote_main_sha(config: HostConfig, empty_dir: Path, git_runner: Callabl
     try:
         proc = git_runner([config.git_bin, "ls-remote", "--refs", url, "refs/heads/main"], cwd=empty_dir, timeout=15.0)
     except Exception as exc:
-        raise WrapperError("LOCK_UNAVAILABLE", f"git ls-remote 执行失败: {exc}") from exc
+        raise WrapperError("LOCK_UNAVAILABLE", f"git ls-remote 执行失败: {_operation_error(exc)}") from exc
     if proc.returncode != 0:
         raise WrapperError("LOCK_UNAVAILABLE", f"git ls-remote 返回非零 ({proc.returncode})")
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
@@ -1106,6 +1107,10 @@ def sync_main_trusted_bundle(
     cache_root.mkdir(parents=True, exist_ok=True)
     probe_dir.mkdir(parents=True, exist_ok=True)
 
+    # 在 exec.lock 内清理被强杀留下的暂存目录，缓存命中时也执行。
+    for old in cache_root.glob("main-*"):
+        if re.fullmatch(r"main-[0-9a-f]{8}-[a-z0-9_]+", old.name) and old.is_dir() and not old.is_symlink():
+            shutil.rmtree(old)
     main_sha = _ls_remote_main_sha(config, probe_dir, git_runner)
     sha_dir = cache_root / main_sha
     marker_file = sha_dir / ".verified.json"
@@ -1150,16 +1155,16 @@ def sync_main_trusted_bundle(
         stage_dir.rename(sha_dir)
 
         for old in cache_root.iterdir():
-            if old.name != main_sha and not old.name.startswith("main-"):
+            if old.name != main_sha and HEX40_RE.fullmatch(old.name):
                 shutil.rmtree(old, ignore_errors=True)
 
         return TrustedMainState(main_sha=main_sha, main_deps_hash=main_deps_hash, lock_text=lock_text)
-    except WrapperError:
+    except WrapperError as exc:
         shutil.rmtree(stage_dir, ignore_errors=True)
-        raise
+        raise WrapperError("LOCK_UNAVAILABLE", exc.message) from exc
     except Exception as exc:
         shutil.rmtree(stage_dir, ignore_errors=True)
-        raise WrapperError("LOCK_UNAVAILABLE", f"主干可信锁同步失败: {exc}") from exc
+        raise WrapperError("LOCK_UNAVAILABLE", f"主干可信锁同步失败: {_operation_error(exc)}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1385,6 +1390,13 @@ def reconcile_ledgers(config: HostConfig, docker: Any) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _operation_error(exc: Exception) -> str:
+    # 异常正文可能含命令参数或输出，仅报告超时上限或异常类型。
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"操作超时（{exc.timeout} 秒）"
+    return f"操作失败（{type(exc).__name__}）"
+
+
 class BuilderTestEngine:
     def __init__(
         self,
@@ -1585,22 +1597,23 @@ class BuilderTestEngine:
             }
             _write_ledger(ledger_file, ledger_data)
 
+            failure_category = "SNAPSHOT_REJECTED"
             try:
                 check_active()
                 task_dir.mkdir(parents=True, exist_ok=True)
                 snap_sha = self._collect(snap_dir)
                 validate_run_op(op, path, snapshot_dir=snap_dir)
-                frozen_deps_hash = fingerprint.compute_fingerprint(snap_dir)
+                deps_hash = fingerprint.compute_fingerprint(snap_dir)
+                failure_category = "LOCK_UNAVAILABLE"
                 check_active()
                 main_state = sync_main_trusted_bundle(self.config, http_get=self.http_get, git_runner=self.git_runner)
                 match = fingerprint.match_dependency_state(
-                    frozen_deps_hash,
+                    deps_hash,
                     main_state.main_deps_hash,
                     lock_text=main_state.lock_text,
                 )
                 image_digest = match.get("image_digest")
                 if match["status"] != "MATCH":
-                    deps_hash = frozen_deps_hash
                     return base_receipt(
                         ok=False,
                         category=match["status"],
@@ -1612,7 +1625,13 @@ class BuilderTestEngine:
                 deps_hash = match["deps_hash"]
                 assert isinstance(image_digest, str)
                 check_active()
+                failure_category = "IMAGE_UNAVAILABLE"
                 self._ensure_image_ready(image_digest, deps_hash)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return base_receipt(
+                    ok=False, category=failure_category, snapshot_sha256=snap_sha,
+                    deps_hash=deps_hash, image_digest=image_digest, summary=_operation_error(exc),
+                )
             except WrapperError as exc:
                 return base_receipt(
                     ok=False,
@@ -1797,6 +1816,9 @@ class BuilderTestEngine:
             except WrapperError as exc:
                 category = exc.category
                 raw_output = exc.message.encode("utf-8")
+            except (OSError, subprocess.SubprocessError) as exc:
+                category = "CONTAINER_ERROR"
+                raw_output = _operation_error(exc).encode("utf-8")
             finally:
                 leftover = reconcile_ledgers(self.config, self.docker)
                 ledger_file = None
@@ -1872,6 +1894,7 @@ class BuilderTestEngine:
                 raise WrapperError("ADMISSION_UNAVAILABLE", "握手超时")
             send(
                 {
+                    "type": "handshake",
                     "ok": True,
                     "run_id": admission.run_id,
                     "run_attempt": admission.run_attempt,
@@ -1883,10 +1906,10 @@ class BuilderTestEngine:
                 }
             )
         except WrapperError as exc:
-            send({"ok": False, "category": exc.category, "error": exc.message})
+            send({"type": "handshake", "ok": False, "category": exc.category, "error": exc.message})
             return 1
         except Exception as exc:
-            send({"ok": False, "category": "ADMISSION_UNAVAILABLE", "error": f"握手异常: {type(exc).__name__}"})
+            send({"type": "handshake", "ok": False, "category": "ADMISSION_UNAVAILABLE", "error": f"握手异常: {type(exc).__name__}"})
             return 1
 
         cancel_event = threading.Event()
@@ -1931,14 +1954,14 @@ class BuilderTestEngine:
                     req = reader.receive(MAX_REQUEST_BYTES, admission.session_deadline_mono)
                 except WrapperError as exc:
                     cancel_event.set()
-                    send({"ok": False, "category": exc.category, "error": exc.message})
+                    send({"type": "error", "ok": False, "category": exc.category, "error": exc.message})
                     break
                 if req is None:
                     cancel_event.set()
                     break
                 if not peer.is_alive() or self.clock() >= admission.session_deadline_mono:
                     cancel_event.set()
-                    send({"ok": False, "category": "SESSION_EXPIRED", "error": "会话已失效或对端已退出"})
+                    send({"type": "error", "ok": False, "category": "SESSION_EXPIRED", "error": "会话已失效或对端已退出"})
                     break
 
                 msg_type = req.get("type")
@@ -1946,7 +1969,7 @@ class BuilderTestEngine:
 
                 if msg_type == "cancel":
                     if not isinstance(req_id, str) or not req_id:
-                        send({"ok": False, "category": "INVALID_REQUEST", "error": "cancel 缺少 request_id"})
+                        send({"type": "error", "ok": False, "category": "INVALID_REQUEST", "error": "cancel 缺少 request_id"})
                         continue
                     matched = False
                     with active_lock:
@@ -1967,17 +1990,17 @@ class BuilderTestEngine:
                     try:
                         cur_sha = self._collect(None)
                     except WrapperError as exc:
-                        send({"status": "ERROR", "category": exc.category, "error": exc.message})
+                        send({"type": "verify_snapshot", "status": "ERROR", "category": exc.category, "error": exc.message})
                         continue
                     if tested_sha is None:
-                        send({"status": "NO_TEST", "snapshot_sha256": cur_sha})
+                        send({"type": "verify_snapshot", "status": "NO_TEST", "snapshot_sha256": cur_sha})
                     elif cur_sha == tested_sha:
-                        send({"status": "MATCH", "snapshot_sha256": cur_sha})
+                        send({"type": "verify_snapshot", "status": "MATCH", "snapshot_sha256": cur_sha})
                     else:
-                        send({"status": "MISMATCH", "snapshot_sha256": cur_sha, "tested_snapshot_sha256": tested_sha})
+                        send({"type": "verify_snapshot", "status": "MISMATCH", "snapshot_sha256": cur_sha, "tested_snapshot_sha256": tested_sha})
                 elif msg_type == "run":
                     if not isinstance(req_id, str) or not req_id or len(req_id) > 128:
-                        send({"ok": False, "category": "INVALID_REQUEST", "error": "缺少有效 request_id"})
+                        send({"type": "error", "ok": False, "category": "INVALID_REQUEST", "error": "缺少有效 request_id"})
                         continue
                     with active_lock:
                         already_active = active_state["request_id"] is not None
@@ -2000,7 +2023,7 @@ class BuilderTestEngine:
                     worker = threading.Thread(target=run_worker, args=(req, seq), daemon=True)
                     worker.start()
                 else:
-                    send({"ok": False, "category": "INVALID_REQUEST", "error": f"未知消息类型: {msg_type!r}"})
+                    send({"type": "error", "ok": False, "category": "INVALID_REQUEST", "error": f"未知消息类型: {msg_type!r}"})
         finally:
             cancel_event.set()
             if worker is not None:
@@ -2055,7 +2078,7 @@ def main(argv: list[str] | None = None) -> int:
         peer = inspect_unix_peer(0, config.allowed_uid)
     except WrapperError as exc:
         try:
-            err = (json.dumps({"ok": False, "category": exc.category, "error": exc.message}, ensure_ascii=False) + "\n").encode("utf-8")
+            err = (json.dumps({"type": "handshake", "ok": False, "category": exc.category, "error": exc.message}, ensure_ascii=False) + "\n").encode("utf-8")
             os.write(1, err)
         except OSError:
             pass

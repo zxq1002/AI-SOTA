@@ -57,16 +57,17 @@ with tempfile.TemporaryDirectory(prefix="amcp-", dir="/tmp") as tmp:
                     recorded.append(msg)
                     mt = msg.get("type")
                     if mt == "handshake":
-                        conn.sendall(b'{"ok":true}\n')
+                        conn.sendall(b'{"type":"handshake","ok":true}\n')
                     elif mt == "run":
                         run_cnt += 1
                         if run_cnt == 1:
                             resp = {"ok": False, "request_id": msg["request_id"], "run_id": 100, "run_attempt": 1, "seq": 1, "builder": "opencode", "stage": "build", "snapshot_sha256": "a" * 64, "deps_hash": "d" * 64, "image_digest": "ghcr.io/zxq1002/ai-sota-test@sha256:" + "d"*64, "op": msg["op"], "path": msg.get("path"), "started": True, "exit_code": 1, "signal": None, "category": "TEST_FAILED", "duration_ms": 12, "truncated": False, "summary": "AssertionError: expected 2"}
                         else:
                             resp = {"ok": True, "request_id": msg["request_id"], "run_id": 100, "run_attempt": 1, "seq": 2, "builder": "opencode", "stage": "build", "snapshot_sha256": "b" * 64, "deps_hash": "d" * 64, "image_digest": "ghcr.io/zxq1002/ai-sota-test@sha256:" + "d"*64, "op": msg["op"], "path": msg.get("path"), "started": True, "exit_code": 0, "signal": None, "category": "PASS", "duration_ms": 10, "truncated": False, "summary": "ok"}
+                        resp["type"] = mt
                         conn.sendall((json.dumps(resp) + "\n").encode())
                     elif mt == "verify_snapshot":
-                        conn.sendall((json.dumps({"status": "MISMATCH", "snapshot_sha256": "e" * 64}) + "\n").encode())
+                        conn.sendall((json.dumps({"type": "verify_snapshot", "status": "MISMATCH", "snapshot_sha256": "e" * 64}) + "\n").encode())
 
     th = threading.Thread(target=serve, daemon=True)
     th.start()

@@ -233,8 +233,9 @@ class _ControlClient:
                     self._fail_all("控制响应必须是 JSON 对象")
                     return
                 rid = msg.get("request_id", "")
-                kind = msg.get("type", "verify_snapshot" if not rid else "run")
-                if not isinstance(rid, str) or not isinstance(kind, str):
+                kind = msg.get("type")
+                if (not isinstance(rid, str) or kind not in ("run", "cancel", "verify_snapshot")
+                        or (kind == "verify_snapshot") != (rid == "")):
                     self._fail_all("控制响应标识无效")
                     return
                 with self._state_lock:
@@ -349,7 +350,8 @@ def run_opencode_with_session(
         print(f"[builder-test] 控制握手不可用（{type(exc).__name__}），降级为原 CI 路径", file=sys.stderr)
         return _run_plain_opencode(opencode_cmd, workdir, out_file, log_file, build_opencode_base_config())
 
-    if not isinstance(handshake_resp, dict) or handshake_resp.get("ok") is not True:
+    if (not isinstance(handshake_resp, dict) or handshake_resp.get("type") != "handshake"
+            or handshake_resp.get("ok") is not True):
         try:
             ctrl_sock.close()
         except OSError:

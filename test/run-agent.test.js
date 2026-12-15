@@ -584,6 +584,7 @@ sys.stdout.write(json.dumps({"bridge_dir": os.path.dirname(bridge), "status": "d
                             resp = {"ok": False, "category": "ADMISSION_DENIED"}
                         else:
                             resp = {"ok": True}
+                        resp["type"] = t
                         conn.sendall((json.dumps(resp) + "\\n").encode("utf-8"))
                         if not resp["ok"]:
                             break
@@ -620,16 +621,19 @@ sys.stdout.write(json.dumps({"bridge_dir": os.path.dirname(bridge), "status": "d
                                 "category": "TEST_FAILED",
                                 "snapshot_sha256": "a" * 64,
                             }
+                        resp["type"] = t
                         conn.sendall((json.dumps(resp) + "\\n").encode("utf-8"))
                     elif t == "cancel":
                         assert set(msg.keys()) == {"type", "request_id"}
-                        resp = {"type": "cancel", "ok": True, "request_id": msg["request_id"], "category": "CANCELLED"}
+                        resp = {"ok": True, "request_id": msg["request_id"], "category": "CANCELLED"}
+                        resp["type"] = t
                         conn.sendall((json.dumps(resp) + "\\n").encode("utf-8"))
                     elif t == "verify_snapshot":
                         if srv_mode["value"] == "mismatch":
                             vresp = {"status": "MISMATCH", "snapshot_sha256": "b" * 64}
                         else:
                             vresp = {"status": "MATCH", "snapshot_sha256": "a" * 64}
+                        vresp["type"] = t
                         conn.sendall((json.dumps(vresp) + "\\n").encode("utf-8"))
 
     t = threading.Thread(target=serve, daemon=True)

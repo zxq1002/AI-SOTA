@@ -31,6 +31,9 @@ test('systemd 单元契约与生产 CLI 零越权边界', () => {
   assert.match(socketUnit, /SocketMode=0660/);
   assert.match(socketUnit, /RemoveOnStop=yes/);
 
+  for (const option of ['NoNewPrivileges', 'ProtectKernelTunables', 'ProtectKernelModules', 'ProtectControlGroups', 'RestrictRealtime', 'LockPersonality']) {
+    assert.ok(serviceUnit.split('\n').includes(option + '=yes'));
+  }
   assert.match(serviceUnit, /User=root/);
   assert.match(serviceUnit, /StandardInput=socket/);
   assert.match(serviceUnit, /StandardOutput=socket/);
@@ -288,6 +291,14 @@ with tempfile.TemporaryDirectory(prefix="ast-snap-") as tmp:
     assert mod.collect_snapshot(checkout, None) == sha2
 
     # 1) 符号链接指向 /etc/passwd 或模拟订阅文件 -> 拒绝
+    excluded_dir = checkout / "src" / "debug.log"
+    excluded_dir.mkdir()
+    try:
+        mod.collect_snapshot(checkout, None)
+        raise AssertionError("排除目录未被拒绝")
+    except mod.WrapperError as exc:
+        assert exc.category == "SNAPSHOT_REJECTED" and "目录名" in exc.message
+    excluded_dir.rmdir()
     os.symlink("/etc/passwd", checkout / "src" / "passwd_link.js")
     try:
         mod.collect_snapshot(checkout, None)
@@ -451,6 +462,15 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
         if url.endswith("/.npmrc"):
             return mod.HttpResponse(404, {}, b"not found")
         return mod.HttpResponse(404, {}, b"not found")
+
+    from unittest.mock import patch
+    with patch.object(mod.urllib.request, "build_opener") as build:
+        build.return_value.open.side_effect = OSError("offline")
+        try:
+            mod.default_https_get("https://example.invalid/")
+        except mod.WrapperError:
+            pass
+        assert any(isinstance(h, mod.urllib.request.ProxyHandler) and h.proxies == {} for h in build.call_args.args)
 
     # 验证主干同步失败均报 LOCK_UNAVAILABLE，且不回退旧缓存
     git_state["mode"] = "polluted"
@@ -628,6 +648,34 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
         assert not result["ok"] and result["category"] in ("CONTAINER_ERROR", "TEST_FAILED"), result
     docker.override = None
 
+    stale = state_dir / "trusted-main" / "main-1234abcd-leftover"
+    stale.mkdir()
+    mod.sync_main_trusted_bundle(cfg, http_get=fake_http, git_runner=fake_git)
+    assert not stale.exists() and (state_dir / "trusted-main" / main_sha / ".verified.json").exists()
+    git_state["mode"] = "polluted"
+    unavailable = eng._execute_run(admission=adm, seq=5, req={"type":"run","request_id":"lock","op":"test-all"}, peer=peer, cancel_event=cancel_ev)
+    assert unavailable["category"] == "LOCK_UNAVAILABLE" and unavailable["deps_hash"] == expected_deps
+    assert unavailable["snapshot_sha256"] == rec["snapshot_sha256"] and unavailable["image_digest"] is None
+    git_state["mode"] = "ok"
+
+    # 准备失败必须保留已核实的快照、依赖和镜像，不能把 CLI 异常参数写进回执。
+    normal_run = docker.run
+    for step, category in [("pull","IMAGE_UNAVAILABLE"), ("image","IMAGE_UNAVAILABLE"), ("create","CONTAINER_ERROR"), ("inspect","CONTAINER_ERROR")]:
+        docker.image_present = step != "pull"
+        def fail_step(args, timeout=10.0):
+            if args[0] == step and (step != "inspect" or "Labels" not in args[2]):
+                raise subprocess.TimeoutExpired(["private-sentinel"], timeout)
+            return normal_run(args, timeout)
+        docker.run = fail_step
+        failed = eng._execute_run(admission=adm, seq=5, req={"type":"run","request_id":step,"op":"test-all"}, peer=peer, cancel_event=cancel_ev)
+        assert failed["category"] == category and not failed["ok"], failed
+        assert failed["started"] == (step == "inspect"), failed
+        assert failed["snapshot_sha256"] == rec["snapshot_sha256"] and failed["deps_hash"] == expected_deps and failed["image_digest"] == expected_digest, failed
+        assert "超时" in failed["summary"] and "private-sentinel" not in str(failed)
+        assert not list((state_dir / "tasks").iterdir()) and not list((state_dir / "ledger").iterdir())
+        assert list(docker.containers) == ["unrelated-prod"]
+    docker.run = normal_run
+
     # 2) OOM 分类
     docker.next_oom = True
     rec_oom = eng._execute_run(admission=adm, seq=5, req={"type": "run", "request_id": "oom", "op": "test-all"}, peer=peer, cancel_event=cancel_ev)
@@ -679,7 +727,7 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
             cw.write((json.dumps({"type": "handshake", "run_id": 501, "run_attempt": 1}) + "\\n").encode())
             cw.flush()
             hs_res = json.loads(cr.readline().decode())
-            assert hs_res["ok"] is True, hs_res
+            assert hs_res["type"] == "handshake" and hs_res["ok"] is True, hs_res
             count = len(docker.creates)
             cw.write(b'{"type":"run","request_id":"early","op":"test-all"}' + bytes([10]))
             cw.flush()
@@ -709,7 +757,7 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
             cw.write((json.dumps({"type": "verify_snapshot"}) + "\\n").encode())
             cw.flush()
             v_res = json.loads(cr.readline().decode())
-            assert v_res["status"] == "MATCH"
+            assert v_res["type"] == "verify_snapshot" and v_res["status"] == "MATCH"
 
     # 用真实 verify_handshake_admission 给连接供数
     wf_b = b"trusted"
