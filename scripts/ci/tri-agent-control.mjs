@@ -1148,27 +1148,32 @@ async function verifyUpstreamReviewDispatch({
     if (!run || Number(run.id) !== marker.upstream_run_id) {
       throw new Error(`未找到上游运行 #${marker.upstream_run_id}`);
     }
-    if (run.repository?.full_name && run.repository.full_name !== repo) {
-      throw new Error(`上游运行 #${marker.upstream_run_id} 不属于本仓库 ${repo}`);
+    const runRepo = String(run.repository?.full_name || '').trim();
+    if (!runRepo || runRepo !== repo) {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 缺少或不匹配所属仓库 ${repo}`);
     }
     if (run.path !== '.github/workflows/tri-agent-dev.yml'
         || run.event !== 'workflow_dispatch'
         || run.head_branch !== 'main') {
       throw new Error(`上游运行 #${marker.upstream_run_id} 不是 main 上的受信 tri-agent-dev workflow_dispatch`);
     }
-    if (Number(run.run_attempt || 1) !== marker.upstream_run_attempt) {
+    if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0) {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 缺少有效的 run_attempt`);
+    }
+    if (run.run_attempt !== marker.upstream_run_attempt) {
       throw new Error(`上游运行 #${marker.upstream_run_id} 尝试号已变更为 ${run.run_attempt}，拒绝旧 attempt #${marker.upstream_run_attempt} 的登记`);
     }
     const runActor = String(run.actor?.login || '').trim().toLowerCase();
     const runTrig = String(run.triggering_actor?.login || '').trim().toLowerCase();
-    if (runActor) {
-      if (runActor === 'github-actions[bot]') {
-        if (runTrig && runTrig !== 'github-actions[bot]' && !maintainers.has(runTrig)) {
-          throw new Error(`上游运行 #${marker.upstream_run_id} 重跑触发者未获授权：${run.triggering_actor.login}`);
-        }
-      } else if (!maintainers.has(runActor) || (runTrig && !maintainers.has(runTrig))) {
-        throw new Error(`上游运行 #${marker.upstream_run_id} 触发身份未获授权`);
+    if (!runActor || !runTrig) {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 缺少 actor 或 triggering_actor 身份字段`);
+    }
+    if (runActor === 'github-actions[bot]') {
+      if (runTrig !== 'github-actions[bot]' && !maintainers.has(runTrig)) {
+        throw new Error(`上游运行 #${marker.upstream_run_id} 重跑触发者未获授权：${run.triggering_actor.login}`);
       }
+    } else if (!maintainers.has(runActor) || !maintainers.has(runTrig)) {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 触发身份未获授权`);
     }
     if (UPSTREAM_FAIL_CONCLUSIONS.has(run.conclusion)) {
       throw new Error(`上游运行 #${marker.upstream_run_id} 已以 ${run.conclusion} 结束`);
@@ -1300,6 +1305,50 @@ async function designSupplementRequest({ api, config, pr, headSha, contract }) {
     blocking: revisableBlocking,
     previousReview: { sha: headSha, sources, blocking, verdicts },
   };
+}
+
+const BOT_COMMIT_AUTHOR_NAME = 'tri-agent[bot]';
+const BOT_COMMIT_AUTHOR_EMAIL = 'tri-agent[bot]@users.noreply.github.com';
+
+function extractUniqueTrailer(lines, key) {
+  const prefix = `${key}:`;
+  const matched = lines
+    .filter((line) => line.startsWith(prefix))
+    .map((line) => line.slice(prefix.length).trim());
+  if (matched.length !== 1 || !matched[0]) return null;
+  return matched[0];
+}
+
+function verifyResumableBranchCommit({ commit, branch, phase, issueNumber, lite }) {
+  const branchInfo = parsePipelineBranch(branch);
+  if (!branchInfo
+      || branchInfo.phase !== phase
+      || branchInfo.issue_number !== issueNumber
+      || (branchInfo.mode === 'lite') !== Boolean(lite)) {
+    throw new Error(`分支 ${branch} 不符合当前阶段与通道的流水线命名规范，拒绝复用`);
+  }
+  const author = commit?.commit?.author;
+  const committer = commit?.commit?.committer;
+  if (author?.name !== BOT_COMMIT_AUTHOR_NAME
+      || author?.email !== BOT_COMMIT_AUTHOR_EMAIL
+      || committer?.name !== BOT_COMMIT_AUTHOR_NAME
+      || committer?.email !== BOT_COMMIT_AUTHOR_EMAIL) {
+    throw new Error(`已有分支 ${branch} 的尖端提交不是 ${BOT_COMMIT_AUTHOR_NAME} 所提交，拒绝续做`);
+  }
+  const lines = String(commit?.commit?.message || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.includes(`Relates to #${issueNumber}`)) {
+    throw new Error(`已有分支 ${branch} 缺少 Relates to #${issueNumber} 关联标记，拒绝续做`);
+  }
+  const recordedPhase = extractUniqueTrailer(lines, 'Tri-Agent-Phase');
+  const recordedIssue = extractUniqueTrailer(lines, 'Tri-Agent-Issue');
+  const recordedBuilder = normalizeAgent(extractUniqueTrailer(lines, 'Tri-Agent-Builder') || '');
+  if (recordedPhase !== phase || recordedIssue !== String(issueNumber) || !recordedBuilder) {
+    throw new Error(`已有分支 ${branch} 缺少有效或匹配的 Tri-Agent-* 归属标记，拒绝续做`);
+  }
+  return { builder: recordedBuilder };
 }
 
 export async function prepare(args, options = {}) {
@@ -1810,6 +1859,39 @@ export async function prepare(args, options = {}) {
         console.log(`ℹ️ 检测到 PR #${existingPr.number} 的 ${revisableBlocking.length} 条可修订阻塞${manualCount > 0 ? `（${manualCount} 条人工核验项不交给 Builder）` : ''}，准备续做第 ${revisionsUsed + 1} 次自动修订`);
       } else {
         throw new Error(`分支 ${context.branch} 已被不兼容或非法的 PR #${existingPr.number} 占用，拒绝续做`);
+      }
+    } else if (typeof api.getBranchHead === 'function') {
+      // PR 创建前失败的断点续做：识别远端已有流水线分支，核验 bot 归属与 trailers 后将起点锁定为该分支头 SHA。
+      let existingBranchSha = null;
+      try {
+        existingBranchSha = await api.getBranchHead(context.branch);
+      } catch (error) {
+        if (error?.status !== 404) throw error;
+      }
+      if (existingBranchSha && existingBranchSha !== baseSha) {
+        if (typeof api.getCommit !== 'function') {
+          throw new Error(`无法核验已有分支 ${context.branch}（${existingBranchSha.slice(0, 7)}）的提交归属，拒绝续做`);
+        }
+        const tipCommit = await api.getCommit(existingBranchSha);
+        const { builder: recordedBuilder } = verifyResumableBranchCommit({
+          commit: tipCommit,
+          branch: context.branch,
+          phase,
+          issueNumber,
+          lite,
+        });
+        if (requestedBuilder && recordedBuilder !== builder) {
+          throw new Error(`已有待恢复分支 ${context.branch} 的 Builder 为 ${recordedBuilder}，与本次 ${builder} 不一致；请使用原 Builder 续做`);
+        }
+        builder = recordedBuilder;
+        const reviewers = legalReviewers(builder);
+        Object.assign(context, {
+          builder,
+          reviewers,
+          expected_start_sha: existingBranchSha,
+          resume_branch_sha: existingBranchSha,
+        });
+        console.log(`ℹ️ 检测到 PR 尚未创建的已有工作分支 ${context.branch}（${existingBranchSha.slice(0, 7)}），已锁定断点恢复起点与 Builder ${builder}`);
       }
     }
     if (phase === 'code' && !lite) {

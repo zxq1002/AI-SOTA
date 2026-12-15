@@ -6,10 +6,10 @@ OpenCode 代码 Builder 的受控自测会话桥接层（纯 Python 3 标准库�
 1. 在受控 build/revise 专用步骤内，独占连接主机可信测试入口 Unix 套接字；
 2. 仅发送正整数 run_id 与 run_attempt 进行会话握手（拒绝凭据/角色等自述字段）；
 3. 握手成功时在工作区外创建 0700 临时目录与会话级 bridge socket / 随机令牌，
-   在保留原有 4 条 deny 权限（含 shell deny）的前提下，将受控本地 MCP 工具合入
-   OPENCODE_CONFIG_CONTENT 启动 OpenCode；
-4. 转发允许列表内（run/cancel）工具请求并屏蔽底层套接字与令牌细节，OpenCode 退出后
-   触发一次快照复核（verify_snapshot）、打印单行脱敏摘要并清理临时资源；
+   在保留原有 4 条 deny 权限（含 shell deny）的前提下，按 OpenCode v2.5.1 规范合入
+   `mcp.servers.ai-sota-test`、`policies` (`mcp.use`) 与 `<server>_<tool>` 权限规则后启动 OpenCode；
+4. 转发允许列表内（run/cancel）工具请求并屏蔽底层套接字与令牌细节；每次 `run` 覆盖完整结果元组，
+   OpenCode 退出后单独执行一次快照复核（verify_snapshot）并在脱敏摘要中将上次自测哈希与最终工作树哈希分开记录；
 5. 主机入口不可用、握手失败或异常时安全降级回原始 OpenCode 配置，不放宽任何沙箱边界。
 """
 from __future__ import annotations
@@ -63,21 +63,32 @@ def build_opencode_mcp_config(
     token_file: str,
     python_bin: str = "/usr/bin/python3",
 ) -> dict[str, Any]:
-    """在保留原有 4 条 deny 规则的前提下，合入唯一受控本地 MCP 服务器与 MCP 权限白名单。"""
+    """在保留原有 4 条 deny 规则的前提下，按 OpenCode v2.5.1 契约合入唯一受控本地 MCP 服务器与权限白名单。"""
     cfg = build_opencode_base_config()
+    # OpenCode v2 对 MCP 工具校验规范化的 <server>_<tool>（resource 为 *），并对 Code Mode 校验 execute。
+    # 内置 read/edit/glob/grep/todowrite/question 均不含下划线；用 *_* 收紧为只放行 ai-sota-test_builder_test。
     cfg["permissions"].extend([
-        {"action": "mcp", "resource": "*", "effect": "deny"},
-        {"action": "mcp", "resource": "ai-sota-test:*", "effect": "allow"},
+        {"action": "execute", "resource": "*", "effect": "deny"},
+        {"action": "*_*", "resource": "*", "effect": "deny"},
+        {"action": "ai-sota-test_*", "resource": "*", "effect": "deny"},
+        {"action": "ai-sota-test_builder_test", "resource": "*", "effect": "allow"},
     ])
+    cfg["policies"] = [
+        {"action": "mcp.use", "resource": "*", "effect": "deny"},
+        {"action": "mcp.use", "resource": "ai-sota-test", "effect": "allow"},
+    ]
     cfg["mcp"] = {
-        "ai-sota-test": {
-            "type": "local",
-            "command": [python_bin, "-I", mcp_script],
-            "environment": {
-                "AI_SOTA_TEST_BRIDGE": bridge_sock,
-                "AI_SOTA_TEST_TOKEN_FILE": token_file,
-            },
-            "enabled": True,
+        "servers": {
+            "ai-sota-test": {
+                "type": "local",
+                "command": [python_bin, "-I", mcp_script],
+                "environment": {
+                    "AI_SOTA_TEST_BRIDGE": bridge_sock,
+                    "AI_SOTA_TEST_TOKEN_FILE": token_file,
+                },
+                "disabled": False,
+                "codemode": False,
+            }
         }
     }
     return cfg
@@ -364,7 +375,7 @@ def run_opencode_with_session(
         "last_op": "-",
         "last_category": "-",
         "last_exit": "-",
-        "last_snapshot_sha256": "-",
+        "last_test_snapshot_sha256": "-",
     }
     stop_event = threading.Event()
     proc: subprocess.Popen[str] | None = None
@@ -422,10 +433,13 @@ def run_opencode_with_session(
                     stats["last_op"] = _sanitize_field(forwarded["op"])
                     stats["last_category"] = _sanitize_field(resp.get("category"))
                     exit_code = resp.get("exit_code")
-                    stats["last_exit"] = str(exit_code) if isinstance(exit_code, int) else "-"
+                    stats["last_exit"] = (
+                        str(exit_code) if (isinstance(exit_code, int) and not isinstance(exit_code, bool)) else "-"
+                    )
                     snap_sha = resp.get("snapshot_sha256")
-                    if isinstance(snap_sha, str) and HEX64_RE.match(snap_sha):
-                        stats["last_snapshot_sha256"] = snap_sha
+                    stats["last_test_snapshot_sha256"] = (
+                        snap_sha if (isinstance(snap_sha, str) and HEX64_RE.match(snap_sha)) else "-"
+                    )
             _send_json_line(conn, resp)
         except Exception as exc:
             try:
@@ -493,20 +507,20 @@ def run_opencode_with_session(
         accept_thread.join(timeout=2.0)
 
         verify_status = "SKIPPED"
+        final_snapshot_sha256 = "-"
         if not client._closed:
             vresp = client.request({"type": "verify_snapshot"}, timeout=VERIFY_TIMEOUT_SEC)
             verify_status = _sanitize_field(vresp.get("status") or vresp.get("category"), "ERROR")
             vsha = vresp.get("snapshot_sha256")
-            with stats_lock:
-                if isinstance(vsha, str) and HEX64_RE.match(vsha):
-                    stats["last_snapshot_sha256"] = vsha
+            if isinstance(vsha, str) and HEX64_RE.match(vsha):
+                final_snapshot_sha256 = vsha
 
         with stats_lock:
             print(
                 f"[builder-test] session stage={_sanitize_field(stage)} calls={stats['calls']} "
                 f"last_op={stats['last_op']} last_category={stats['last_category']} "
-                f"last_exit={stats['last_exit']} verify_snapshot={verify_status} "
-                f"snapshot_sha256={stats['last_snapshot_sha256']}",
+                f"last_exit={stats['last_exit']} last_test_snapshot_sha256={stats['last_test_snapshot_sha256']} "
+                f"verify_snapshot={verify_status} final_snapshot_sha256={final_snapshot_sha256}",
                 file=sys.stderr,
             )
         return exit_code

@@ -9,6 +9,7 @@ import {
   archive,
   dispatchReview,
   prepare,
+  publish,
   renderPrompt,
 } from '../scripts/ci/tri-agent-control.mjs';
 import {
@@ -574,6 +575,26 @@ test('§4.2 上游发布接力：dispatchReview 先写评论后派发、ci-fix �
     }),
     /旧 attempt/,
   );
+  for (const [label, override] of [
+    ['repository.full_name', { repository: undefined }],
+    ['run_attempt', { run_attempt: undefined }],
+    ['actor.login', { actor: undefined }],
+    ['triggering_actor.login', { triggering_actor: undefined }],
+  ]) {
+    await assert.rejects(
+      () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, {
+        api: {
+          ...makeUpstreamApi(),
+          async getWorkflowRunFresh() {
+            const base = await makeUpstreamApi().getWorkflowRunFresh();
+            return { ...base, ...override };
+          },
+        },
+      }),
+      /缺少/,
+      `缺少 ${label} 时必须 Fail-Closed 拒绝`,
+    );
+  }
   await assert.rejects(
     () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, {
       api: makeUpstreamApi({ commitAuthor: { name: 'someone', email: 'someone@example.invalid' } }),
@@ -691,4 +712,236 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.doesNotMatch(disabledText, /builder_test/);
   assert.match(enabledText, /builder_test/);
   assert.match(enabledText, /严禁.*直接运行/);
+});
+
+test('GitHubApi.getBranchHead 分段编码斜杠并恢复推送后未建 PR 的分支起点', async (t) => {
+  // 1) GitHubApi.getBranchHead 保留分支斜杠，不得把 / 编成 %2F
+  let requestedPath = '';
+  const ghApi = new GitHubApi({
+    repo: REPO,
+    token: 'tok',
+    fetchImpl: async (url) => {
+      requestedPath = new URL(url).pathname;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        async text() {
+          return JSON.stringify({ ref: 'refs/heads/feat/issue-88-demo', object: { type: 'commit', sha: SHA_A } });
+        },
+      };
+    },
+  });
+  const gotSha = await ghApi.getBranchHead('feat/issue-88-demo');
+  assert.equal(gotSha, SHA_A);
+  assert.equal(requestedPath, `/repos/${REPO}/git/ref/heads/feat/issue-88-demo`);
+
+  // 2) publish 推分支后 createPull 失败 -> 重跑 prepare 固定 expected_start_sha -> 空补丁 publish 恢复建 PR
+  const root = mkdtempSync(join(tmpdir(), 'tri-resume-branch-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bareOrigin = join(root, 'origin.git');
+  const work = join(root, 'work');
+  const cloneBuild = join(root, 'build-checkout');
+  execFileSync('git', ['init', '--bare', '-q', bareOrigin]);
+
+  const planPath = 'docs/plans/issue-233-demo.md';
+  mkdirSync(join(work, '.github'), { recursive: true });
+  mkdirSync(join(work, 'docs/plans'), { recursive: true });
+  mkdirSync(join(work, 'src'), { recursive: true });
+  writeFileSync(join(work, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(work, planPath), '# Plan 233\n');
+  writeFileSync(join(work, 'package.json'), JSON.stringify({ version: '1.65.2' }));
+  writeFileSync(join(work, 'CHANGELOG.md'), '| v1.65.2 | 2026-12-15 | init |\n');
+  writeFileSync(join(work, 'src/demo.js'), 'export const v = 1;\n');
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: work });
+  execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: work });
+  execFileSync('git', ['config', 'user.email', 'tester@example.invalid'], { cwd: work });
+  execFileSync('git', ['add', '.'], { cwd: work });
+  execFileSync('git', ['commit', '-qm', 'base commit'], { cwd: work });
+  execFileSync('git', ['remote', 'add', 'origin', bareOrigin], { cwd: work });
+  execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: work });
+  const mainSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: work, encoding: 'utf8' }).trim();
+
+  const branch = 'feat/issue-233-demo';
+  const patchFile = join(root, 'fix.patch');
+  writeFileSync(
+    patchFile,
+    [
+      'diff --git a/src/demo.js b/src/demo.js',
+      '--- a/src/demo.js',
+      '+++ b/src/demo.js',
+      '@@ -1 +1 @@',
+      '-export const v = 1;',
+      '+export const v = 2;',
+      '',
+    ].join('\n'),
+  );
+  const ctxFile = join(root, 'context.json');
+  writeFileSync(ctxFile, JSON.stringify({
+    phase: 'code',
+    builder: 'opencode',
+    issue_number: 233,
+    issue_title: 'Demo',
+    branch,
+    plan_path: planPath,
+  }));
+
+  withEnv(t, {
+    GITHUB_WORKSPACE: work,
+    GITHUB_REPOSITORY: REPO,
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITHUB_REF: 'refs/heads/main',
+    GITHUB_ACTOR: 'zxq1002',
+    GITHUB_TRIGGERING_ACTOR: 'zxq1002',
+    GITHUB_OUTPUT: join(root, 'gha.out'),
+  });
+
+  // 2a) publish 成功推分支但 createPull 失败
+  await assert.rejects(
+    () => publish({
+      context: ctxFile,
+      phase: 'code',
+      issue: '233',
+      builder: 'opencode',
+      branch,
+      patch: patchFile,
+    }, {
+      api: {
+        async findOpenPullByHead() { return null; },
+        async createPull() { throw new Error('simulated createPull outage'); },
+      },
+    }),
+    /simulated createPull outage/,
+  );
+
+  const pushedSha = execFileSync('git', ['rev-parse', `refs/heads/${branch}`], { cwd: bareOrigin, encoding: 'utf8' }).trim();
+  assert.notEqual(pushedSha, mainSha);
+  const pushedMessage = execFileSync('git', ['log', '-1', '--format=%B', pushedSha], { cwd: bareOrigin, encoding: 'utf8' });
+
+  // 切回干净 main 模拟下一次托管 prepare
+  execFileSync('git', ['checkout', '-q', 'main'], { cwd: work });
+  execFileSync('git', ['branch', '-D', branch], { cwd: work });
+
+  const designPr = makePull({
+    number: 238,
+    state: 'closed',
+    phase: 'design',
+    builder: 'antigravity',
+    issueNumber: 233,
+    branch: 'design/issue-233-demo',
+    planPath,
+    sha: SHA_B,
+    mergedAt: '2026-12-15T00:00:00Z',
+    mergedBy: { type: 'User', login: 'zxq1002' },
+    mergeCommitSha: mainSha,
+  });
+
+  const makeResumeApi = ({
+    branchSha = pushedSha,
+    branchErr = null,
+    tipAuthor = { name: 'tri-agent[bot]', email: 'tri-agent[bot]@users.noreply.github.com' },
+    tipCommitter = { name: 'tri-agent[bot]', email: 'tri-agent[bot]@users.noreply.github.com' },
+    tipMessage = pushedMessage,
+  } = {}) => ({
+    async getIssue() { return { number: 233, title: 'Demo', state: 'open', body: 'ok', user: { login: 'zxq1002' }, labels: [{ name: 'tri-agent:start' }] }; },
+    async findOpenPullByHead() { return null; },
+    async getBranchHead() {
+      if (branchErr) throw branchErr;
+      return branchSha;
+    },
+    async getCommit() {
+      return {
+        sha: branchSha,
+        commit: { author: tipAuthor, committer: tipCommitter, message: tipMessage },
+      };
+    },
+    async listPullsForCommit() { return [designPr]; },
+    async listClosedPulls() { return [designPr]; },
+    async getPull(n) { return n === 238 ? designPr : null; },
+    async hasNormalFile(p, sha) { return p === planPath && sha === mainSha; },
+    async findReceipt({ reviewer }) {
+      return {
+        ok: true,
+        receipt: {
+          schema: 2, pr_number: 238, issue_number: 233, phase: 'design',
+          checked_out_sha: SHA_B, builder: 'antigravity', reviewer, verdict: 'APPROVE',
+          blocking: [], suggestions: [], run_id: 1,
+        },
+        artifact: { id: 1, created_at: '2026-12-15T00:00:00Z' },
+      };
+    },
+  });
+
+  // 2b) 负向用例：伪造作者、缺少 trailer、Builder 冲突、getBranchHead 500 均拒绝
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi({ tipAuthor: { name: 'outsider', email: 'outsider@example.invalid' } }),
+    }),
+    /tri-agent\[bot\]/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi({ tipMessage: 'feat(#233): missing trailers' }),
+    }),
+    /缺少 Relates to #233/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', builder: 'codex', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi(),
+    }),
+    /Builder 为 opencode，与本次 codex 不一致/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi({ branchErr: Object.assign(new Error('HTTP 500'), { status: 500 }) }),
+    }),
+    /HTTP 500/,
+  );
+
+  // 2c) 正向恢复：prepare 锁定原 Builder 与 expected_start_sha=pushedSha，build 检出校验通过
+  await prepare({ action: 'implement_code', issue: '233', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+    api: makeResumeApi(),
+  });
+  const recovered = JSON.parse(readFileSync(ctxFile, 'utf8'));
+  assert.equal(recovered.expected_start_sha, pushedSha);
+  assert.equal(recovered.resume_branch_sha, pushedSha);
+  assert.equal(recovered.builder, 'opencode');
+  assert.equal(recovered.retry_sha, undefined);
+
+  // 模拟 build Job 检出 origin/$BRANCH 并在 npm ci 前做精确 SHA 断言
+  execFileSync('git', ['clone', '-q', '--branch', 'main', bareOrigin, cloneBuild]);
+  execFileSync('git', ['fetch', '-q', 'origin', branch], { cwd: cloneBuild });
+  execFileSync('git', ['checkout', '-qB', branch, 'FETCH_HEAD'], { cwd: cloneBuild });
+  const buildStartSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: cloneBuild, encoding: 'utf8' }).trim();
+  assert.equal(buildStartSha, recovered.expected_start_sha);
+
+  // 2d) 模型空补丁退出后，publish 复用已有推送提交成功创建 PR 并接力 CI
+  const emptyPatch = join(root, 'empty.patch');
+  writeFileSync(emptyPatch, '');
+  let createdPrInput = null;
+  const dispatchedWfs = [];
+  await publish({
+    context: ctxFile,
+    phase: 'code',
+    issue: '233',
+    builder: 'opencode',
+    branch,
+    patch: emptyPatch,
+  }, {
+    api: {
+      async findOpenPullByHead() { return null; },
+      async createPull(payload) {
+        createdPrInput = payload;
+        return { number: 301, head: { sha: pushedSha } };
+      },
+      async updatePull() {},
+      async dispatchWorkflow(wf, ref, inputs) { dispatchedWfs.push({ wf, ref, inputs }); },
+    },
+  });
+  assert.equal(createdPrInput.head, branch);
+  assert.deepEqual(dispatchedWfs, [{
+    wf: 'ci.yml',
+    ref: 'main',
+    inputs: { pr_number: '301', head_sha: pushedSha },
+  }]);
 });

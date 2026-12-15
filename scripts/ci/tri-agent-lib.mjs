@@ -750,7 +750,8 @@ export class GitHubApi {
   }
 
   async getBranchHead(branch) {
-    const ref = await this.request('GET', `/repos/${this.repo}/git/ref/heads/${encodeURIComponent(branch)}`);
+    const encoded = String(branch || '').split('/').map(encodeURIComponent).join('/');
+    const ref = await this.request('GET', `/repos/${this.repo}/git/ref/heads/${encoded}`);
     return ref?.ref === `refs/heads/${branch}` && ref.object?.type === 'commit'
       && /^[0-9a-f]{40}$/.test(ref.object.sha || '') ? ref.object.sha : null;
   }
