@@ -41,6 +41,10 @@ on:
         description: 维护者确认所有剩余阻塞所属的同一条契约（仅 supplement_design）
         required: false
         type: string
+      resume_head_sha:
+        description: PR 创建前已有分支断点续做时，维护者核准的完整 40 位分支头 SHA（仅 draft_design / implement_code，禁止机器人传入）
+        required: false
+        type: string
       builder:
         description: 临时覆盖 Builder（codex / antigravity / opencode；留空使用 .github/tri-agent.json 默认值）
         required: false
@@ -133,6 +137,7 @@ jobs:
           SKIP_DESIGN: ${{ inputs.skip_design }}
           SUPPLEMENT_HEAD_SHA: ${{ inputs.supplement_head_sha }}
           SUPPLEMENT_CONTRACT: ${{ inputs.supplement_contract }}
+          RESUME_HEAD_SHA: ${{ inputs.resume_head_sha }}
         run: |
           set -euo pipefail
           args=(prepare --action "$ACTION" --context-out ".tri-agent/context.json" --existing-dir ".tri-agent/existing")
@@ -142,6 +147,7 @@ jobs:
           [ "$FULL_REVIEW" = "true" ] && args+=(--full-review)
           [ "$CI_RECHECK" = "true" ] && args+=(--ci-recheck true)
           [ -n "$UPSTREAM_COMMENT_ID" ] && args+=(--upstream-comment-id "$UPSTREAM_COMMENT_ID")
+          [ -n "$RESUME_HEAD_SHA" ] && args+=(--resume-head-sha "$RESUME_HEAD_SHA")
           [ "$ACTION" = "implement_code" ] && [ "$SKIP_DESIGN" = "true" ] && args+=(--skip-design)
           if [ "$ACTION" = "supplement_design" ]; then
             args+=("--head-sha=$SUPPLEMENT_HEAD_SHA" "--contract=$SUPPLEMENT_CONTRACT")

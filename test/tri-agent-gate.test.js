@@ -3171,6 +3171,11 @@ test('轻量通道：发布、续做、修订与复审走同一纳管分支，�
   git('commit', '-qam', 'unsafe retained commit');
   git('push', '-q', 'origin', branch);
   const unsafeHead = remoteHead();
+  writeFileSync(context, JSON.stringify({
+    ...readContext(),
+    expected_start_sha: unsafeHead,
+    resume_branch_sha: unsafeHead,
+  }));
   const writeCount = writes.length;
   const dispatchCount = dispatches.length;
   await assert.rejects(() => publish(submit, { api }), /高风险路径.*\.github\/tri-agent\.json.*src\/db\.js/);

@@ -667,6 +667,8 @@ test('archive：head 漂移或 published-sha 不符时停止自动修订并拒�
 test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入契约核验', (t) => {
   const workflow = readFileSync(new URL('../.github/workflows/tri-agent-dev.yml', import.meta.url), 'utf8');
   assert.match(workflow, /upstream_comment_id:/);
+  assert.match(workflow, /resume_head_sha:/);
+  assert.match(workflow, /--resume-head-sha/);
   assert.match(workflow, /expected_start_sha: \$\{\{ steps\.prepare\.outputs\.expected_start_sha \}\}/);
   assert.match(workflow, /EXPECTED_START_SHA: \$\{\{ needs\.prepare\.outputs\.expected_start_sha \}\}/);
   assert.match(workflow, /运行 Builder 原地修订（\$\{\{ needs\.prepare\.outputs\.builder \}\}，\$\{\{ needs\.prepare\.outputs\.phase \}\}）/);
@@ -872,34 +874,79 @@ test('GitHubApi.getBranchHead 分段编码斜杠并恢复推送后未建 PR 的�
     },
   });
 
-  // 2b) 负向用例：伪造作者、缺少 trailer、Builder 冲突、getBranchHead 500 均拒绝
+  // 2b) 负向用例：缺少或错误 resume-head-sha、机器人自动续做、非建 PR 入口传参、伪造作者、缺少 trailer、Builder 冲突、getBranchHead 500 均拒绝
   await assert.rejects(
     () => prepare({ action: 'implement_code', issue: '233', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi(),
+    }),
+    /仅凭提交元数据不能证明推送来源/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'resume-head-sha': 'badsha', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi(),
+    }),
+    /40 位完整小写十六进制/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'resume-head-sha': SHA_A, 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi(),
+    }),
+    /不一致/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'resume-head-sha': SHA_A, 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi({ branchSha: null }),
+    }),
+    /不存在或未领先 main/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: '1', 'resume-head-sha': pushedSha, 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi(),
+    }),
+    /禁止传入 resume_head_sha/,
+  );
+  withEnv(t, { GITHUB_ACTOR: 'github-actions[bot]', GITHUB_TRIGGERING_ACTOR: 'github-actions[bot]' });
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi(),
+    }),
+    /机器人自动派发缺少独立托管发布凭据/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'resume-head-sha': pushedSha, 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+      api: makeResumeApi(),
+    }),
+    /机器人自动派发禁止传入 resume_head_sha/,
+  );
+  withEnv(t, { GITHUB_ACTOR: 'zxq1002', GITHUB_TRIGGERING_ACTOR: 'zxq1002' });
+
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'resume-head-sha': pushedSha, 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
       api: makeResumeApi({ tipAuthor: { name: 'outsider', email: 'outsider@example.invalid' } }),
     }),
     /tri-agent\[bot\]/,
   );
   await assert.rejects(
-    () => prepare({ action: 'implement_code', issue: '233', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+    () => prepare({ action: 'implement_code', issue: '233', 'resume-head-sha': pushedSha, 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
       api: makeResumeApi({ tipMessage: 'feat(#233): missing trailers' }),
     }),
     /缺少 Relates to #233/,
   );
   await assert.rejects(
-    () => prepare({ action: 'implement_code', issue: '233', builder: 'codex', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+    () => prepare({ action: 'implement_code', issue: '233', builder: 'codex', 'resume-head-sha': pushedSha, 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
       api: makeResumeApi(),
     }),
     /Builder 为 opencode，与本次 codex 不一致/,
   );
   await assert.rejects(
-    () => prepare({ action: 'implement_code', issue: '233', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+    () => prepare({ action: 'implement_code', issue: '233', 'resume-head-sha': pushedSha, 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
       api: makeResumeApi({ branchErr: Object.assign(new Error('HTTP 500'), { status: 500 }) }),
     }),
     /HTTP 500/,
   );
 
-  // 2c) 正向恢复：prepare 锁定原 Builder 与 expected_start_sha=pushedSha，build 检出校验通过
-  await prepare({ action: 'implement_code', issue: '233', 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
+  // 2c) 正向恢复：维护者传入完整 resume-head-sha 后，prepare 锁定原 Builder 与 expected_start_sha=pushedSha，build 检出校验通过
+  await prepare({ action: 'implement_code', issue: '233', 'resume-head-sha': pushedSha, 'context-out': ctxFile, 'existing-dir': join(root, 'ex') }, {
     api: makeResumeApi(),
   });
   const recovered = JSON.parse(readFileSync(ctxFile, 'utf8'));
@@ -915,7 +962,7 @@ test('GitHubApi.getBranchHead 分段编码斜杠并恢复推送后未建 PR 的�
   const buildStartSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: cloneBuild, encoding: 'utf8' }).trim();
   assert.equal(buildStartSha, recovered.expected_start_sha);
 
-  // 2d) 模型空补丁退出后，publish 复用已有推送提交成功创建 PR 并接力 CI
+  // 2d) 模型空补丁退出后，头仍在 A 时 publish 复用已有推送提交成功创建 PR 并接力 CI
   const emptyPatch = join(root, 'empty.patch');
   writeFileSync(emptyPatch, '');
   let createdPrInput = null;
@@ -944,4 +991,48 @@ test('GitHubApi.getBranchHead 分段编码斜杠并恢复推送后未建 PR 的�
     ref: 'main',
     inputs: { pr_number: '301', head_sha: pushedSha },
   }]);
+
+  // 2e) A 构建完成后远端分支推进到 B，publish 必须在应用补丁或创建 PR 前停止
+  const driftWork = join(root, 'drift-pusher');
+  execFileSync('git', ['clone', '-q', '--branch', branch, bareOrigin, driftWork]);
+  execFileSync('git', ['config', 'user.name', 'tri-agent[bot]'], { cwd: driftWork });
+  execFileSync('git', ['config', 'user.email', 'tri-agent[bot]@users.noreply.github.com'], { cwd: driftWork });
+  writeFileSync(join(driftWork, 'src/demo.js'), 'export const v = 99;\n');
+  execFileSync('git', ['add', 'src/demo.js'], { cwd: driftWork });
+  execFileSync('git', ['commit', '-qm', 'advance branch to B'], { cwd: driftWork });
+  execFileSync('git', ['push', '-q', 'origin', branch], { cwd: driftWork });
+  const driftedShaB = execFileSync('git', ['rev-parse', `refs/heads/${branch}`], { cwd: bareOrigin, encoding: 'utf8' }).trim();
+  assert.notEqual(driftedShaB, pushedSha);
+
+  const followPatch = join(root, 'follow.patch');
+  writeFileSync(
+    followPatch,
+    [
+      'diff --git a/src/demo.js b/src/demo.js',
+      '--- a/src/demo.js',
+      '+++ b/src/demo.js',
+      '@@ -1 +1 @@',
+      '-export const v = 2;',
+      '+export const v = 3;',
+      '',
+    ].join('\n'),
+  );
+  let driftCreateCalls = 0;
+  const driftApi = {
+    async findOpenPullByHead() { return null; },
+    async createPull() {
+      driftCreateCalls += 1;
+      return { number: 302, head: { sha: driftedShaB } };
+    },
+  };
+  await assert.rejects(
+    () => publish({ context: ctxFile, phase: 'code', issue: '233', builder: 'opencode', branch, patch: followPatch }, { api: driftApi }),
+    /已偏离锁定基线/,
+  );
+  await assert.rejects(
+    () => publish({ context: ctxFile, phase: 'code', issue: '233', builder: 'opencode', branch, patch: emptyPatch }, { api: driftApi }),
+    /已偏离锁定基线/,
+  );
+  assert.equal(driftCreateCalls, 0);
+  assert.equal(execFileSync('git', ['rev-parse', `refs/heads/${branch}`], { cwd: bareOrigin, encoding: 'utf8' }).trim(), driftedShaB);
 });

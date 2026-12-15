@@ -1358,6 +1358,18 @@ export async function prepare(args, options = {}) {
     throw new Error(`action 无效：${action}`);
   }
   const dispatchAuth = authorizeDispatchActor(config, { allowBot: action !== DESIGN_SUPPLEMENT });
+  const resumeHeadSha = String(args['resume-head-sha'] || '').trim();
+  if (resumeHeadSha) {
+    if (dispatchAuth.isBot) {
+      throw new Error('机器人自动派发禁止传入 resume_head_sha；PR 创建前断点恢复必须由白名单维护者人工核准完整 SHA');
+    }
+    if (action !== 'draft_design' && action !== 'implement_code') {
+      throw new Error(`${action} 禁止传入 resume_head_sha（仅 draft_design / implement_code 支持断点恢复）`);
+    }
+    if (!/^[0-9a-f]{40}$/.test(resumeHeadSha)) {
+      throw new Error('resume_head_sha 必须是 40 位完整小写十六进制提交 SHA');
+    }
+  }
   const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
   const expectedRepo = api?.repo || String(process.env.GITHUB_REPOSITORY || '').trim();
   const rawPollAttempts = options.pollAttempts ?? Number(process.env.TRI_AGENT_PENDING_POLL_ATTEMPTS || 20);
@@ -1795,6 +1807,9 @@ export async function prepare(args, options = {}) {
     // 避免维护者在额度恢复后重跑原入口时丢失上一轮的审查上下文。
     const existingPr = await api.findOpenPullByHead(context.branch);
     if (existingPr) {
+      if (resumeHeadSha) {
+        throw new Error(`分支 ${context.branch} 已存在开放 PR #${existingPr.number}，禁止使用 resume_head_sha；请直接重跑原入口或 review_pr`);
+      }
       if (existingPr.base?.ref !== 'main'
           || existingPr.base?.repo?.full_name !== expectedRepo
           || existingPr.head?.repo?.full_name !== expectedRepo) {
@@ -1861,7 +1876,8 @@ export async function prepare(args, options = {}) {
         throw new Error(`分支 ${context.branch} 已被不兼容或非法的 PR #${existingPr.number} 占用，拒绝续做`);
       }
     } else if (typeof api.getBranchHead === 'function') {
-      // PR 创建前失败的断点续做：识别远端已有流水线分支，核验 bot 归属与 trailers 后将起点锁定为该分支头 SHA。
+      // PR 创建前失败的断点续做：仅凭 Git 提交元数据不足以证明推送来源，
+      // 须由白名单维护者人工核对完整 SHA 后经 resume_head_sha 显式放行，再复核提交归属与原 Builder。
       let existingBranchSha = null;
       try {
         existingBranchSha = await api.getBranchHead(context.branch);
@@ -1869,6 +1885,15 @@ export async function prepare(args, options = {}) {
         if (error?.status !== 404) throw error;
       }
       if (existingBranchSha && existingBranchSha !== baseSha) {
+        if (dispatchAuth.isBot) {
+          throw new Error(`分支 ${context.branch} 已存在（${existingBranchSha.slice(0, 7)}）且无开放 PR，机器人自动派发缺少独立托管发布凭据，拒绝续做；请由维护者核验后手动传入 resume_head_sha=${existingBranchSha} 或清理旧分支`);
+        }
+        if (!resumeHeadSha) {
+          throw new Error(`分支 ${context.branch} 已存在（${existingBranchSha.slice(0, 7)}）且无开放 PR，仅凭提交元数据不能证明推送来源；请维护者核验该提交后传入 resume_head_sha=${existingBranchSha}（或清理旧分支）`);
+        }
+        if (resumeHeadSha !== existingBranchSha) {
+          throw new Error(`传入的 resume_head_sha（${resumeHeadSha}）与远端分支 ${context.branch} 当前头（${existingBranchSha}）不一致，拒绝续做`);
+        }
         if (typeof api.getCommit !== 'function') {
           throw new Error(`无法核验已有分支 ${context.branch}（${existingBranchSha.slice(0, 7)}）的提交归属，拒绝续做`);
         }
@@ -1891,8 +1916,12 @@ export async function prepare(args, options = {}) {
           expected_start_sha: existingBranchSha,
           resume_branch_sha: existingBranchSha,
         });
-        console.log(`ℹ️ 检测到 PR 尚未创建的已有工作分支 ${context.branch}（${existingBranchSha.slice(0, 7)}），已锁定断点恢复起点与 Builder ${builder}`);
+        console.log(`ℹ️ 检测到 PR 尚未创建的已有工作分支 ${context.branch}（${existingBranchSha.slice(0, 7)}），已按维护者核准 SHA 锁定断点恢复起点与 Builder ${builder}`);
+      } else if (resumeHeadSha) {
+        throw new Error(`远端分支 ${context.branch} 不存在或未领先 main，拒绝使用 resume_head_sha=${resumeHeadSha}`);
       }
+    } else if (resumeHeadSha) {
+      throw new Error('当前上下文缺少分支查询能力，无法核验 resume_head_sha');
     }
     if (phase === 'code' && !lite) {
       const rawHandoff = await runHandoff({
@@ -2155,8 +2184,20 @@ export async function publish(args, options = {}) {
         throw new Error(`PR #${pr.number} 已无自动修订额度（${revisionsUsed}/${maxRevisions}），请维护者处理阻塞意见并运行 review_pr`);
       }
     }
+  } else if (context.resume_branch_sha) {
+    if (!/^[0-9a-f]{40}$/.test(context.resume_branch_sha)) {
+      throw new Error(`恢复基线 resume_branch_sha 格式无效：${context.resume_branch_sha}`);
+    }
+    if (pr) {
+      throw new Error(`分支 ${branch} 已存在 PR #${pr.number}，无法按 PR 创建前恢复路径发布，请对当前提交运行 review_pr`);
+    }
+    if (!remoteHead || remoteHead !== context.resume_branch_sha) {
+      throw new Error(`待恢复分支 ${branch} 远端提交已偏离锁定基线 ${context.resume_branch_sha}（当前为 ${remoteHead || '不存在'}），已停止发布`);
+    }
   } else if (pr && patchBytes > 0) {
     throw new Error(`分支已有 PR #${pr.number}，旧构建不能覆盖其提交，请对当前提交运行 review_pr`);
+  } else if (!pr && remoteHead && context.expected_start_sha && remoteHead !== context.expected_start_sha) {
+    throw new Error(`分支 ${branch} 在发布前已出现未核准远端提交 ${remoteHead}（预期起点 ${context.expected_start_sha}），已停止发布`);
   }
   runGit(['checkout', '-B', branch, remoteHead || `origin/${baseBranch}`], { cwd: WORKSPACE() });
 
