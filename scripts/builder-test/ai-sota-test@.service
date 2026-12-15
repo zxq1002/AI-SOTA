@@ -13,9 +13,6 @@ StandardError=journal
 WorkingDirectory=/var/lib/ai-sota-test
 StateDirectory=ai-sota-test
 StateDirectoryMode=0700
-RuntimeDirectory=ai-sota-test
-RuntimeDirectoryPreserve=yes
-RuntimeDirectoryMode=0750
 Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 Environment=LANG=C.UTF-8
 Environment=DOCKER_HOST=unix:///run/docker.sock

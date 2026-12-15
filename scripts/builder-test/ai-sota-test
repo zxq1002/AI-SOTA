@@ -327,15 +327,35 @@ def _strict_json_loads(raw: bytes, max_bytes: int, *, label: str = "JSON") -> di
     return parsed
 
 
-def _recv_json_line(read_line: Callable[[], bytes], max_bytes: int) -> dict[str, Any] | None:
-    raw = read_line()
-    if not raw:
-        return None
-    if len(raw) > max_bytes + 1:
-        raise WrapperError("INVALID_REQUEST", "单行请求超过上限")
-    if not raw.endswith(b"\n"):
-        raise WrapperError("INVALID_REQUEST", "请求未以换行结束")
-    return _strict_json_loads(raw[:-1], max_bytes, label="请求")
+class RequestReader:
+    """按绝对期限读取一帧，保留同一次读取中的后续帧。"""
+
+    def __init__(self, inp: Any, clock: Callable[[], float], peer: "PeerBinding") -> None:
+        self.fd = inp.fileno()
+        self.clock = clock
+        self.peer = peer
+        self.buffer = bytearray()
+
+    def receive(self, limit: int, deadline: float) -> dict[str, Any] | None:
+        while True:
+            remaining = deadline - self.clock()
+            if remaining <= 0 or not self.peer.is_alive():
+                raise WrapperError("SESSION_EXPIRED", "读取超时或对端已退出")
+            end = self.buffer.find(b"\n")
+            if end > limit or (end < 0 and len(self.buffer) >= limit + 1):
+                raise WrapperError("INVALID_REQUEST", "单行请求超过上限")
+            if end >= 0:
+                line = bytes(self.buffer[:end])
+                del self.buffer[:end + 1]
+                return _strict_json_loads(line, limit, label="请求")
+            if not select.select([self.fd], [], [], min(remaining, 1.0))[0]:
+                continue
+            chunk = os.read(self.fd, min(8192, limit + 1 - len(self.buffer)))
+            if not chunk:
+                if self.buffer:
+                    raise WrapperError("INVALID_REQUEST", "请求未以换行结束")
+                return None
+            self.buffer.extend(chunk)
 
 
 def _parse_iso8601_utc(value: str) -> datetime:
@@ -564,6 +584,7 @@ def verify_handshake_admission(
     clock: Callable[[], float] = time.monotonic,
     wall_now: Callable[[], datetime] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    handshake_start: float | None = None,
 ) -> SessionAdmission:
     if set(handshake.keys()) != {"type", "run_id", "run_attempt"} or handshake.get("type") != "handshake":
         raise WrapperError("ADMISSION_DENIED", "握手字段必须仅包含 type='handshake'、正整数 run_id 与 run_attempt")
@@ -572,8 +593,9 @@ def verify_handshake_admission(
     if not _is_positive_int(run_id) or not _is_positive_int(run_attempt):
         raise WrapperError("ADMISSION_DENIED", "run_id 与 run_attempt 必须是正整数")
 
-    start_mono = clock()
+    start_mono = clock() if handshake_start is None else handshake_start
     now_utc = wall_now() if wall_now else datetime.now(timezone.utc)
+    now_mono = clock()
     budget = RestBudget(max_requests=HANDSHAKE_REST_MAX_CALLS, deadline_mono=start_mono + HANDSHAKE_TIMEOUT_SEC, clock=clock)
     enabled_dt = _parse_iso8601_utc(config.enabled_at)
 
@@ -684,7 +706,7 @@ def verify_handshake_admission(
     job_started_dt = _parse_iso8601_utc(job_started_str)
     elapsed_since_job = max(0.0, (now_utc - job_started_dt).total_seconds())
     remaining_job_window = max(0.0, JOB_MAX_OFFSET_SEC - elapsed_since_job)
-    session_deadline_mono = min(start_mono + SESSION_MAX_DURATION_SEC, clock() + remaining_job_window)
+    session_deadline_mono = min(start_mono + SESSION_MAX_DURATION_SEC, now_mono + remaining_job_window)
 
     return SessionAdmission(
         run_id=run_id,
@@ -1007,13 +1029,20 @@ def collect_snapshot(
     if dest_snapshot_dir is not None:
         dest_snapshot_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(dest_snapshot_dir, 0o755)
+        # 仅放开只读挂载树内的读取权限，宿主的状态目录和账本仍然私有。
         for rel, exec_bit, content in records:
             target = dest_snapshot_dir / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
+            parent = dest_snapshot_dir
+            for part in Path(rel).parts[:-1]:
+                parent = parent / part
+                if not parent.exists():
+                    parent.mkdir()
+                    parent.chmod(0o755)
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755 if exec_bit else 0o644)
             try:
                 with os.fdopen(fd, "wb") as out:
                     out.write(content)
+                    os.fchmod(out.fileno(), 0o755 if exec_bit else 0o644)
             except Exception:
                 try:
                     target.unlink()
@@ -1254,6 +1283,12 @@ def _tasks_dir(state_dir: Path) -> Path:
     return d
 
 
+def _write_ledger(path: Path, data: dict[str, Any]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.replace(path)
+
+
 def reconcile_ledgers(config: HostConfig, docker: Any) -> list[str]:
     """在 exec.lock 持锁期内对账所有未关闭任务账本：仅按双标签+task_id 精确清理，不碰无关容器。"""
     errors: list[str] = []
@@ -1272,56 +1307,60 @@ def reconcile_ledgers(config: HostConfig, docker: Any) -> list[str]:
             errors.append(f"{entry_path.name}: 非法 task_id")
             continue
 
-        targets: list[str] = []
-        if isinstance(cid, str) and cid:
-            targets.append(cid)
-        if cname and cname.startswith("ai-sota-test-"):
-            targets.append(cname)
+        # 只有进入 creating 后才可能存在容器，准备失败无需依赖 Docker 回收快照。
+        if entry.get("state") != "preparing" or cid:
+            targets: list[str] = []
+            if isinstance(cid, str) and cid:
+                targets.append(cid)
+            if cname and cname.startswith("ai-sota-test-"):
+                targets.append(cname)
 
-        # 通过 docker ps -a 按专用标签反查漏记 container_id（例如 create 后未及写回）
-        try:
-            ps = docker.run(
-                [
-                    "ps",
-                    "-aq",
-                    "--filter",
-                    "label=ai-sota-test.managed=1",
-                    "--filter",
-                    f"label=ai-sota-test.task-id={task_id}",
-                ],
-                timeout=10.0,
-            )
-            if ps.returncode != 0:
-                errors.append(f"{task_id}: docker ps 失败")
-                continue
-            for found_id in ps.stdout.decode("utf-8", errors="replace").split():
-                if found_id and found_id not in targets:
-                    targets.append(found_id)
-        except Exception as exc:
-            errors.append(f"{task_id}: docker 不可用 ({exc})")
-            continue
-
-        rm_failed = False
-        for ref in dict.fromkeys(targets):
+            # 通过 docker ps -a 按专用标签反查漏记 container_id（例如 create 后未及写回）
             try:
-                insp = docker.run(["inspect", "--format", "{{json .Config.Labels}}", ref], timeout=10.0)
-                if insp.returncode != 0:
+                ps = docker.run(
+                    [
+                        "ps",
+                        "-aq",
+                        "--filter",
+                        "label=ai-sota-test.managed=1",
+                        "--filter",
+                        f"label=ai-sota-test.task-id={task_id}",
+                    ],
+                    timeout=10.0,
+                )
+                if ps.returncode != 0:
+                    errors.append(f"{task_id}: docker ps 失败")
                     continue
-                labels = json.loads(insp.stdout.decode("utf-8", errors="replace").strip() or "{}")
-                if not isinstance(labels, dict) or labels.get("ai-sota-test.managed") != "1" or labels.get("ai-sota-test.task-id") != task_id:
-                    errors.append(f"{task_id}: 容器 {ref} 标签与账本不符，拒绝盲删")
-                    rm_failed = True
-                    continue
-                rm_proc = docker.run(["rm", "-f", ref], timeout=15.0)
-                if rm_proc.returncode != 0:
-                    errors.append(f"{task_id}: docker rm 失败 ({rm_proc.stderr.decode('utf-8', errors='replace').strip()})")
-                    rm_failed = True
+                for found_id in ps.stdout.decode("utf-8", errors="replace").split():
+                    if found_id and found_id not in targets:
+                        targets.append(found_id)
             except Exception as exc:
-                errors.append(f"{task_id}: 容器核查清理异常 ({exc})")
-                rm_failed = True
+                errors.append(f"{task_id}: docker 不可用 ({exc})")
+                continue
 
-        if rm_failed:
-            continue
+            rm_failed = False
+            for ref in dict.fromkeys(targets):
+                try:
+                    insp = docker.run(["inspect", "--format", "{{json .Config.Labels}}", ref], timeout=10.0)
+                    if insp.returncode != 0:
+                        if b"No such object" in insp.stderr or b"No such container" in insp.stderr:
+                            continue
+                        raise WrapperError("CLEANUP_FAILED", "无法核实容器身份")
+                    labels = json.loads(insp.stdout.decode("utf-8", errors="replace").strip() or "{}")
+                    if not isinstance(labels, dict) or labels.get("ai-sota-test.managed") != "1" or labels.get("ai-sota-test.task-id") != task_id:
+                        errors.append(f"{task_id}: 容器 {ref} 标签与账本不符，拒绝盲删")
+                        rm_failed = True
+                        continue
+                    rm_proc = docker.run(["rm", "-f", ref], timeout=15.0)
+                    if rm_proc.returncode != 0:
+                        errors.append(f"{task_id}: docker rm 失败 ({rm_proc.stderr.decode('utf-8', errors='replace').strip()})")
+                        rm_failed = True
+                except Exception as exc:
+                    errors.append(f"{task_id}: 容器核查清理异常 ({exc})")
+                    rm_failed = True
+
+            if rm_failed:
+                continue
 
         if isinstance(task_dir, str) and task_dir:
             try:
@@ -1334,6 +1373,7 @@ def reconcile_ledgers(config: HostConfig, docker: Any) -> list[str]:
                 continue
 
         try:
+            entry_path.with_suffix(".tmp").unlink(missing_ok=True)
             entry_path.unlink(missing_ok=True)
         except OSError as exc:
             errors.append(f"{task_id}: 账本删除失败 ({exc})")
@@ -1427,8 +1467,6 @@ class BuilderTestEngine:
         req: dict[str, Any],
         peer: PeerBinding,
         cancel_event: threading.Event,
-        active_lock: threading.Lock,
-        active_state: dict[str, str | None],
     ) -> dict[str, Any]:
         req_id = req["request_id"]
         op = req.get("op")
@@ -1473,8 +1511,17 @@ class BuilderTestEngine:
                 "cleanup_error": cleanup_error,
             }
 
+        def check_active() -> None:
+            if cancel_event.is_set():
+                raise WrapperError("CANCELLED", "任务已取消")
+            if not peer.is_alive():
+                raise WrapperError("PEER_EXITED", "对端已退出")
+            if self.clock() >= admission.session_deadline_mono:
+                raise WrapperError("SESSION_EXPIRED", "会话已超时")
+
         # 基本参数白名单预检
         try:
+            check_active()
             allowed_keys = {"type", "request_id", "op", "path"}
             if set(req.keys()) - allowed_keys:
                 raise WrapperError("INVALID_REQUEST", f"存在未知请求字段: {sorted(set(req.keys()) - allowed_keys)}")
@@ -1484,6 +1531,7 @@ class BuilderTestEngine:
 
         self.config.state_dir.mkdir(parents=True, exist_ok=True)
         lock_path = self.config.state_dir / "exec.lock"
+        ledger_file = None
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             try:
@@ -1523,12 +1571,27 @@ class BuilderTestEngine:
             deps_hash: str | None = None
             image_digest: str | None = None
 
+            # 先登记任务，再创建快照，进程被强杀时也能对账
+            cname = f"ai-sota-test-{task_id}"
+            ledger_file = _ledger_dir(self.config.state_dir) / f"{task_id}.json"
+            ledger_data: dict[str, Any] = {
+                "task_id": task_id,
+                "container_name": cname,
+                "container_id": None,
+                "task_dir": str(task_dir),
+                "run_id": admission.run_id,
+                "run_attempt": admission.run_attempt,
+                "state": "preparing",
+            }
+            _write_ledger(ledger_file, ledger_data)
+
             try:
+                check_active()
                 task_dir.mkdir(parents=True, exist_ok=True)
-                os.chmod(task_dir, 0o755)
                 snap_sha = self._collect(snap_dir)
                 validate_run_op(op, path, snapshot_dir=snap_dir)
                 frozen_deps_hash = fingerprint.compute_fingerprint(snap_dir)
+                check_active()
                 main_state = sync_main_trusted_bundle(self.config, http_get=self.http_get, git_runner=self.git_runner)
                 match = fingerprint.match_dependency_state(
                     frozen_deps_hash,
@@ -1548,9 +1611,9 @@ class BuilderTestEngine:
                     )
                 deps_hash = match["deps_hash"]
                 assert isinstance(image_digest, str)
+                check_active()
                 self._ensure_image_ready(image_digest, deps_hash)
             except WrapperError as exc:
-                shutil.rmtree(task_dir, ignore_errors=True)
                 return base_receipt(
                     ok=False,
                     category=exc.category,
@@ -1560,7 +1623,6 @@ class BuilderTestEngine:
                     summary=exc.message,
                 )
             except fingerprint.FingerprintError as exc:
-                shutil.rmtree(task_dir, ignore_errors=True)
                 return base_receipt(
                     ok=False,
                     category="DEPENDENCY_MISMATCH",
@@ -1571,7 +1633,6 @@ class BuilderTestEngine:
             # 计算本次操作超时：取内部 op 时限与会话总限截止余量的较小者
             remaining_session = admission.session_deadline_mono - self.clock()
             if remaining_session <= 1.0:
-                shutil.rmtree(task_dir, ignore_errors=True)
                 return base_receipt(
                     ok=False,
                     category="SESSION_EXPIRED",
@@ -1581,20 +1642,6 @@ class BuilderTestEngine:
                     summary="会话已超出单调时钟总时长上限",
                 )
             op_timeout = min(INTERNAL_OP_TIMEOUTS[op], remaining_session)
-
-            # 先写任务账本，再 docker create
-            cname = f"ai-sota-test-{task_id}"
-            ledger_file = _ledger_dir(self.config.state_dir) / f"{task_id}.json"
-            ledger_data: dict[str, Any] = {
-                "task_id": task_id,
-                "container_name": cname,
-                "container_id": None,
-                "task_dir": str(task_dir),
-                "run_id": admission.run_id,
-                "run_attempt": admission.run_attempt,
-                "state": "creating",
-            }
-            ledger_file.write_text(json.dumps(ledger_data), encoding="utf-8")
 
             container_id: str | None = None
             started = False
@@ -1645,6 +1692,9 @@ class BuilderTestEngine:
                 if path is not None:
                     create_args.append(path)
 
+                check_active()
+                ledger_data["state"] = "creating"
+                _write_ledger(ledger_file, ledger_data)
                 cproc = self.docker.run(create_args, timeout=20.0)
                 if cproc.returncode != 0:
                     raise WrapperError(
@@ -1654,12 +1704,9 @@ class BuilderTestEngine:
                 container_id = cproc.stdout.decode("utf-8", errors="replace").strip().splitlines()[0].strip()
                 ledger_data["container_id"] = container_id
                 ledger_data["state"] = "running"
-                ledger_file.write_text(json.dumps(ledger_data), encoding="utf-8")
+                _write_ledger(ledger_file, ledger_data)
 
-                with active_lock:
-                    active_state["request_id"] = req_id
-                cancel_event.clear()
-
+                check_active()
                 sproc = self.docker.popen(["start", "-a", container_id])
                 started = True
                 out_chunks: list[bytes] = []
@@ -1693,12 +1740,9 @@ class BuilderTestEngine:
                 t_out.start()
                 t_err.start()
 
-                op_deadline = self.clock() + op_timeout
+                op_deadline = min(self.clock() + op_timeout, admission.session_deadline_mono)
                 aborted_reason: str | None = None
                 while True:
-                    rc = sproc.poll()
-                    if rc is not None:
-                        break
                     if cancel_event.is_set():
                         aborted_reason = "CANCELLED"
                         break
@@ -1707,6 +1751,8 @@ class BuilderTestEngine:
                         break
                     if self.clock() >= op_deadline:
                         aborted_reason = "TIMEOUT"
+                        break
+                    if sproc.poll() is not None:
                         break
                     self.sleep_fn(0.05)
 
@@ -1734,34 +1780,26 @@ class BuilderTestEngine:
                 else:
                     # 从容器检查真实退出状态与 OOMKilled
                     insp_state = self.docker.run(
-                        ["inspect", "--format", "{{.State.OOMKilled}} {{.State.ExitCode}}", container_id],
+                        ["inspect", "--format", "{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}}", container_id],
                         timeout=10.0,
                     )
-                    oom_killed = False
-                    if insp_state.returncode == 0:
-                        tokens = insp_state.stdout.decode("utf-8", errors="replace").strip().split()
-                        if len(tokens) == 2:
-                            oom_killed = tokens[0].lower() == "true"
-                            try:
-                                exit_code = int(tokens[1])
-                            except ValueError:
-                                exit_code = sproc.returncode
-                    if exit_code is None:
-                        exit_code = sproc.returncode
-                    if oom_killed or exit_code == 137:
+                    state = re.fullmatch(rb"exited (true|false) ([0-9]{1,3})", insp_state.stdout.strip())
+                    if insp_state.returncode or state is None or int(state[2]) > 255:
+                        raise WrapperError("CONTAINER_ERROR", "容器终态无法核实")
+                    exit_code = int(state[2])
+                    if state[1] == b"true":
                         category = "OOM"
                         sig_name = "SIGKILL"
                     elif exit_code == 0:
-                        category = "PASS"
+                        category = "PASS" if sproc.returncode == 0 else "CONTAINER_ERROR"
                     else:
                         category = "TEST_FAILED"
             except WrapperError as exc:
                 category = exc.category
                 raw_output = exc.message.encode("utf-8")
             finally:
-                with active_lock:
-                    active_state["request_id"] = None
                 leftover = reconcile_ledgers(self.config, self.docker)
+                ledger_file = None
                 if leftover:
                     cleanup_err = "; ".join(leftover)
 
@@ -1794,12 +1832,16 @@ class BuilderTestEngine:
                 truncated=truncated,
                 cleanup_error=cleanup_err,
             )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return base_receipt(ok=False, category="CONTAINER_ERROR", summary=type(exc).__name__)
         finally:
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(lock_fd)
+                if ledger_file is not None:
+                    errors = reconcile_ledgers(self.config, self.docker)
+                    if errors:
+                        print("[ai-sota-test] 预备阶段回收失败，保留账本", file=sys.stderr)
+            finally:
+                os.close(lock_fd)
 
     def serve_connection(self, inp: Any, out: Any, peer: PeerBinding) -> int:
         """在单一连接上处理握手、并发请求读取（以支持 run 中取消）、verify_snapshot 与退出回收。"""
@@ -1812,7 +1854,9 @@ class BuilderTestEngine:
                 out.flush()
 
         try:
-            handshake = _recv_json_line(inp.readline, MAX_HANDSHAKE_BYTES)
+            start = self.clock()
+            reader = RequestReader(inp, self.clock, peer)
+            handshake = reader.receive(MAX_HANDSHAKE_BYTES, start + HANDSHAKE_TIMEOUT_SEC)
             if handshake is None:
                 return 1
             admission = verify_handshake_admission(
@@ -1822,7 +1866,10 @@ class BuilderTestEngine:
                 clock=self.clock,
                 wall_now=self.wall_now,
                 sleep_fn=self.sleep_fn,
+                handshake_start=start,
             )
+            if self.clock() >= start + HANDSHAKE_TIMEOUT_SEC:
+                raise WrapperError("ADMISSION_UNAVAILABLE", "握手超时")
             send(
                 {
                     "ok": True,
@@ -1848,26 +1895,32 @@ class BuilderTestEngine:
         seq = 0
         last_tested_sha: str | None = None
         last_lock = threading.Lock()
-        workers: list[threading.Thread] = []
+        worker: threading.Thread | None = None
 
         def run_worker(req_obj: dict[str, Any], my_seq: int) -> None:
             nonlocal last_tested_sha
-            receipt = self._execute_run(
-                admission=admission,
-                seq=my_seq,
-                req=req_obj,
-                peer=peer,
-                cancel_event=cancel_event,
-                active_lock=active_lock,
-                active_state=active_state,
-            )
+            try:
+                receipt = self._execute_run(
+                    admission=admission,
+                    seq=my_seq,
+                    req=req_obj,
+                    peer=peer,
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:
+                receipt = {
+                    "type": "run", "request_id": req_obj["request_id"], "ok": False,
+                    "category": "CONTAINER_ERROR", "summary": type(exc).__name__,
+                }
             if receipt.get("started") and isinstance(receipt.get("snapshot_sha256"), str):
                 with last_lock:
                     last_tested_sha = receipt["snapshot_sha256"]
-            try:
-                send(receipt)
-            except OSError:
-                cancel_event.set()
+            with active_lock:
+                active_state["request_id"] = None
+                try:
+                    send(receipt)
+                except OSError:
+                    cancel_event.set()
 
         try:
             while True:
@@ -1875,10 +1928,11 @@ class BuilderTestEngine:
                     cancel_event.set()
                     break
                 try:
-                    req = _recv_json_line(inp.readline, MAX_REQUEST_BYTES)
+                    req = reader.receive(MAX_REQUEST_BYTES, admission.session_deadline_mono)
                 except WrapperError as exc:
+                    cancel_event.set()
                     send({"ok": False, "category": exc.category, "error": exc.message})
-                    continue
+                    break
                 if req is None:
                     cancel_event.set()
                     break
@@ -1927,9 +1981,13 @@ class BuilderTestEngine:
                         continue
                     with active_lock:
                         already_active = active_state["request_id"] is not None
+                        if not already_active:
+                            cancel_event.clear()
+                            active_state["request_id"] = req_id
                     if already_active:
                         send(
                             {
+                                "type": "run",
                                 "ok": False,
                                 "request_id": req_id,
                                 "started": False,
@@ -1939,15 +1997,14 @@ class BuilderTestEngine:
                         )
                         continue
                     seq += 1
-                    t = threading.Thread(target=run_worker, args=(req, seq), daemon=True)
-                    workers.append(t)
-                    t.start()
+                    worker = threading.Thread(target=run_worker, args=(req, seq), daemon=True)
+                    worker.start()
                 else:
                     send({"ok": False, "category": "INVALID_REQUEST", "error": f"未知消息类型: {msg_type!r}"})
         finally:
             cancel_event.set()
-            for t in workers:
-                t.join(timeout=15.0)
+            if worker is not None:
+                worker.join(timeout=15.0)
             peer.close()
         return 0
 

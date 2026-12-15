@@ -11,8 +11,7 @@ SocketUser=root
 SocketGroup=ai-sota-runner
 SocketMode=0660
 DirectoryMode=0750
-RuntimeDirectory=ai-sota-test
-RuntimeDirectoryMode=0750
+ExecStartPre=/usr/bin/install -d -m 0750 -o root -g ai-sota-runner /run/ai-sota-test
 RemoveOnStop=yes
 
 [Install]

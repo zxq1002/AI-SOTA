@@ -425,6 +425,23 @@ spec = importlib.util.spec_from_file_location("bts", sys.argv[1])
 bts = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bts)
 
+# 同一 request_id 两个并发请求，先回取消再回执行结果。
+from concurrent.futures import ThreadPoolExecutor
+local, remote = socket.socketpair()
+remote.settimeout(3)
+client = bts._ControlClient(local)
+with remote, remote.makefile("rb") as stream, ThreadPoolExecutor(2) as pool:
+    pending = {}
+    for kind in ("run", "cancel"):
+        payload = {"type":kind, "request_id":"same"}
+        pending[kind] = pool.submit(client.request, payload, timeout=3)
+        assert json.loads(stream.readline()) == payload
+    for kind in ("cancel", "run"):
+        remote.sendall(json.dumps({"type":kind, "request_id":"same", "ok":True}).encode()+bytes([10]))
+    for kind, future in pending.items():
+        assert future.result(timeout=4)["type"] == kind
+client.close()
+
 with tempfile.TemporaryDirectory() as tmp:
     work = os.path.join(tmp, "work")
     runner_temp = os.path.join(tmp, "rtemp")
@@ -606,7 +623,7 @@ sys.stdout.write(json.dumps({"bridge_dir": os.path.dirname(bridge), "status": "d
                         conn.sendall((json.dumps(resp) + "\\n").encode("utf-8"))
                     elif t == "cancel":
                         assert set(msg.keys()) == {"type", "request_id"}
-                        resp = {"ok": True, "request_id": msg["request_id"], "category": "CANCELLED"}
+                        resp = {"type": "cancel", "ok": True, "request_id": msg["request_id"], "category": "CANCELLED"}
                         conn.sendall((json.dumps(resp) + "\\n").encode("utf-8"))
                     elif t == "verify_snapshot":
                         if srv_mode["value"] == "mismatch":

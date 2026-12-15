@@ -24,6 +24,8 @@ test('systemd 单元契约与生产 CLI 零越权边界', () => {
 
   assert.match(socketUnit, /ListenStream=\/run\/ai-sota-test\/control\.sock/);
   assert.match(socketUnit, /Accept=yes/);
+  assert.ok(socketUnit.includes('ExecStartPre=/usr/bin/install -d -m 0750 -o root -g ai-sota-runner /run/ai-sota-test'));
+  assert.doesNotMatch(serviceUnit, /^RuntimeDirectory=ai-sota-test$/m);
   assert.match(socketUnit, /SocketUser=root/);
   assert.match(socketUnit, /SocketGroup=ai-sota-runner/);
   assert.match(socketUnit, /SocketMode=0660/);
@@ -190,7 +192,7 @@ with tempfile.TemporaryDirectory(prefix="ast-adm-") as tmp:
     active = {"request_id": None}
     for i in range(30):
         # 即使主干锁同步失败也不应触发任何 REST 请求
-        r = eng._execute_run(admission=adm, seq=i+1, req={"type": "run", "request_id": f"r{i}", "op": "js-check", "path": "src/app.js"}, peer=peer, cancel_event=lock_ev, active_lock=lock_mtx, active_state=active)
+        r = eng._execute_run(admission=adm, seq=i+1, req={"type": "run", "request_id": f"r{i}", "op": "js-check", "path": "src/app.js"}, peer=peer, cancel_event=lock_ev)
         assert r["started"] is False
     assert state["rest_calls"] == rest_after_hs, "会话内 run 触发了额外 REST 调用"
 
@@ -257,7 +259,14 @@ with tempfile.TemporaryDirectory(prefix="ast-snap-") as tmp:
     (checkout / "public" / "vendor" / "mermaid.min.js").write_text("VENDOR_SENTINEL", encoding="utf-8")
 
     snap1 = t / "snap1"
-    sha1 = mod.collect_snapshot(checkout, snap1)
+    old_mask = os.umask(0o077)
+    try:
+        sha1 = mod.collect_snapshot(checkout, snap1)
+    finally:
+        os.umask(old_mask)
+    for folder in (snap1, snap1 / "test"):
+        assert folder.stat().st_mode & 0o777 == 0o755
+    assert (snap1 / "test" / "a.test.js").stat().st_mode & 0o777 == 0o644
     assert (snap1 / "deploy" / "deploy.env.example").is_file()
     for hidden in (".git", "node_modules", "public/vendor", "deploy/deploy.env", "deploy/site.local.json", ".sensitive-words", ".env"):
         assert not (snap1 / hidden).exists(), f"未排除敏感或构建路径: {hidden}"
@@ -523,9 +532,11 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
                     if not c:
                         return subprocess.CompletedProcess(args, 1, b"", b"No such object")
                     return subprocess.CompletedProcess(args, 0, (json.dumps(c["labels"]) + "\\n").encode("utf-8"), b"")
+                if getattr(self, "override", None):
+                    return subprocess.CompletedProcess(args, *self.override, b"")
                 oom_s = "true" if self.next_oom else "false"
                 rc = 137 if self.next_oom else self.next_rc
-                return subprocess.CompletedProcess(args, 0, f"{oom_s} {rc}\\n".encode("utf-8"), b"")
+                return subprocess.CompletedProcess(args, 0, f"exited {oom_s} {rc}\\n".encode("utf-8"), b"")
             if cmd == "kill":
                 if self.block_event is not None:
                     self.block_event.set()
@@ -543,6 +554,8 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
             return subprocess.CompletedProcess(args, 0, b"", b"")
 
         def popen(self, args):
+            if self.block_event is not None:
+                started_event.set()
             class FakeProc:
                 def __init__(self, d):
                     self.d = d
@@ -574,12 +587,23 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
     adm = mod.SessionAdmission(run_id=501, run_attempt=1, builder="opencode", stage="build", head_sha=main_sha, session_deadline_mono=time.monotonic() + 3600, rest_calls=3, rate_remaining=55, rate_reset=1797336000)
     peer = mod.PeerBinding(uid=1002, pid=111, alive_fn=lambda: True)
     cancel_ev = threading.Event()
-    active_mtx = threading.Lock()
-    active_state = {"request_id": None}
+    for payload, category in [(b"{", "SESSION_EXPIRED"), (b"x"*17, "INVALID_REQUEST")]:
+        r, w = os.pipe()
+        with os.fdopen(r, "rb") as inp, os.fdopen(w, "wb") as out:
+            reader = mod.RequestReader(inp, time.monotonic, peer)
+            out.write(bytes([123,125,10])*2 + payload)
+            out.flush()
+            for _ in range(2):
+                assert reader.receive(16, time.monotonic()+1) == {}
+            try:
+                reader.receive(16, time.monotonic()+0.05)
+                raise AssertionError("非法帧未拒绝")
+            except mod.WrapperError as exc:
+                assert exc.category == category
 
     # 1) 测试 4 种 op，验证冷拉 1 次后热复用 0 次 pull，验证容器限额/挂载与输出脱敏
     for idx, (op, path) in enumerate([("js-check", "src/ok.js"), ("py-check", "scripts/tool.py"), ("test-file", "test/sample.test.js"), ("test-all", None)], start=1):
-        rec = eng._execute_run(admission=adm, seq=idx, req={"type": "run", "request_id": f"op-{idx}", "op": op, **({"path": path} if path else {})}, peer=peer, cancel_event=cancel_ev, active_lock=active_mtx, active_state=active_state)
+        rec = eng._execute_run(admission=adm, seq=idx, req={"type": "run", "request_id": f"op-{idx}", "op": op, **({"path": path} if path else {})}, peer=peer, cancel_event=cancel_ev)
         assert rec["ok"] is True and rec["category"] == "PASS" and rec["exit_code"] == 0, rec
         assert "[:][: ]error" in rec["summary"]
         assert "ghp_1234567890abcdef" not in rec["summary"]
@@ -599,28 +623,35 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
     assert docker.creates[3][-1] == "test-all"
     assert "unrelated-prod" in docker.containers
 
+    for docker.override in [(1,b"exited false 0"), (0,b"running false 0"), (0,b"?"), (0,b"exited false 1")]:
+        result = eng._execute_run(admission=adm, seq=5, req={"type":"run", "request_id":"state", "op":"test-all"}, peer=peer, cancel_event=cancel_ev)
+        assert not result["ok"] and result["category"] in ("CONTAINER_ERROR", "TEST_FAILED"), result
+    docker.override = None
+
     # 2) OOM 分类
     docker.next_oom = True
-    rec_oom = eng._execute_run(admission=adm, seq=5, req={"type": "run", "request_id": "oom", "op": "test-all"}, peer=peer, cancel_event=cancel_ev, active_lock=active_mtx, active_state=active_state)
+    rec_oom = eng._execute_run(admission=adm, seq=5, req={"type": "run", "request_id": "oom", "op": "test-all"}, peer=peer, cancel_event=cancel_ev)
     assert rec_oom["ok"] is False and rec_oom["category"] == "OOM" and rec_oom["exit_code"] == 137
     docker.next_oom = False
 
-    # 3) 依赖不匹配 -> 零 Docker 调用
+    # 3) 依赖不匹配 -> 不拉取、不创建、无遗留
     creates_before = len(docker.creates)
-    pkg_orig = (checkout / "package.json").read_bytes()
-    pkg_mod = json.loads(pkg_orig.decode("utf-8"))
-    pkg_mod["dependencies"] = {"fake-new": "1.0.0"}
-    (checkout / "package.json").write_text(json.dumps(pkg_mod), encoding="utf-8")
-    rec_dep = eng._execute_run(admission=adm, seq=6, req={"type": "run", "request_id": "dep", "op": "test-all"}, peer=peer, cancel_event=cancel_ev, active_lock=active_mtx, active_state=active_state)
+    vendor = checkout / "scripts" / "vendor.mjs"
+    original = vendor.read_bytes()
+    vendor.write_bytes(original + b" // changed")
+    rec_dep = eng._execute_run(admission=adm, seq=6, req={"type": "run", "request_id": "dep", "op": "test-all"}, peer=peer, cancel_event=cancel_ev)
     assert rec_dep["ok"] is False and rec_dep["category"] == "DEPENDENCY_MISMATCH" and rec_dep["started"] is False
     assert len(docker.creates) == creates_before
-    (checkout / "package.json").write_bytes(pkg_orig)
+    vendor.write_bytes(original)
+    assert rec_dep["deps_hash"] and docker.pulls == 1
 
+    assert not list((state_dir / "tasks").iterdir())
+    assert not list((state_dir / "ledger").iterdir())
     # 4) 清理失败保留账本且后续请求拒绝，--cleanup 对账回收后恢复并保留无关容器
     docker.rm_fail = True
-    rec_cf = eng._execute_run(admission=adm, seq=7, req={"type": "run", "request_id": "cf", "op": "js-check", "path": "src/ok.js"}, peer=peer, cancel_event=cancel_ev, active_lock=active_mtx, active_state=active_state)
+    rec_cf = eng._execute_run(admission=adm, seq=7, req={"type": "run", "request_id": "cf", "op": "js-check", "path": "src/ok.js"}, peer=peer, cancel_event=cancel_ev)
     assert rec_cf["ok"] is False and rec_cf["category"] == "CLEANUP_FAILED"
-    rec_blocked = eng._execute_run(admission=adm, seq=8, req={"type": "run", "request_id": "blk", "op": "js-check", "path": "src/ok.js"}, peer=peer, cancel_event=cancel_ev, active_lock=active_mtx, active_state=active_state)
+    rec_blocked = eng._execute_run(admission=adm, seq=8, req={"type": "run", "request_id": "blk", "op": "js-check", "path": "src/ok.js"}, peer=peer, cancel_event=cancel_ev)
     assert rec_blocked["ok"] is False and rec_blocked["category"] == "CLEANUP_FAILED" and rec_blocked["started"] is False
 
     docker.rm_fail = False
@@ -629,6 +660,15 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
     assert list((state_dir / "ledger").glob("*.json")) == []
 
     # 5) 并发连接 -> 第 2 个 run 返回 BUSY，且支持取消正在运行的容器
+    started_event = threading.Event()
+    collecting = threading.Event()
+    resume = threading.Event()
+    def pause_first_collect(*args, **kwargs):
+        result = mod.collect_snapshot(*args, **kwargs)
+        if not collecting.is_set():
+            collecting.set()
+            assert resume.wait(5)
+        return result
     docker.block_event = threading.Event()
     srv_inp_r, srv_inp_w = os.pipe()
     srv_out_r, srv_out_w = os.pipe()
@@ -639,20 +679,33 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
             cw.write((json.dumps({"type": "handshake", "run_id": 501, "run_attempt": 1}) + "\\n").encode())
             cw.flush()
             hs_res = json.loads(cr.readline().decode())
-            assert hs_res["ok"] is True
+            assert hs_res["ok"] is True, hs_res
+            count = len(docker.creates)
+            cw.write(b'{"type":"run","request_id":"early","op":"test-all"}' + bytes([10]))
+            cw.flush()
+            assert collecting.wait(5)
+            cw.write(b'{"type":"cancel","request_id":"early"}' + bytes([10]))
+            cw.flush()
+            ack = json.loads(cr.readline())
+            assert ack["type"] == "cancel" and ack["category"] == "CANCELLED"
+            resume.set()
+            early = json.loads(cr.readline())
+            assert early["type"] == "run" and early["category"] == "CANCELLED" and not early["started"], early
+            assert len(docker.creates) == count
+            assert not list((state_dir / "tasks").iterdir())
+            assert not list((state_dir / "ledger").iterdir())
             cw.write((json.dumps({"type": "run", "request_id": "long1", "op": "test-all"}) + "\\n").encode())
             cw.flush()
-            time.sleep(0.15)
+            assert started_event.wait(5)
             cw.write((json.dumps({"type": "run", "request_id": "long2", "op": "js-check", "path": "src/ok.js"}) + "\\n").encode())
             cw.flush()
             res2 = json.loads(cr.readline().decode())
             assert res2["category"] == "BUSY" and res2["started"] is False
             cw.write((json.dumps({"type": "cancel", "request_id": "long1"}) + "\\n").encode())
             cw.flush()
-            c_res = json.loads(cr.readline().decode())
-            assert c_res["category"] == "CANCELLED"
-            r1 = json.loads(cr.readline().decode())
-            assert r1["request_id"] == "long1" and r1["category"] == "CANCELLED"
+            replies = [json.loads(cr.readline()) for _ in range(2)]
+            assert {r["type"] for r in replies} == {"cancel", "run"}
+            assert all(r["request_id"] == "long1" and r["category"] == "CANCELLED" for r in replies)
             cw.write((json.dumps({"type": "verify_snapshot"}) + "\\n").encode())
             cw.flush()
             v_res = json.loads(cr.readline().decode())
@@ -675,13 +728,15 @@ with tempfile.TemporaryDirectory(prefix="ast-exec-", dir="/tmp") as tmp:
             return mod.HttpResponse(200, {"x-ratelimit-remaining": "55", "x-ratelimit-reset": "1797336000"}, json.dumps({"id": 501, "repository": {"full_name": "zxq1002/AI-SOTA"}, "path": mod.WORKFLOW_REL_PATH, "event": "workflow_dispatch", "head_branch": "main", "run_attempt": 1, "status": "in_progress", "conclusion": None, "created_at": "2026-12-15T01:02:00Z", "head_sha": main_sha, "actor": {"login": "zxq1002"}, "triggering_actor": {"login": "zxq1002"}}).encode())
         return fake_http(url, accept=accept, timeout=timeout, max_bytes=max_bytes)
 
-    eng_live = mod.BuilderTestEngine(cfg_live, http_get=live_http, git_runner=fake_git, docker=docker)
+    eng_live = mod.BuilderTestEngine(cfg_live, collector_fn=pause_first_collect, wall_now=lambda: mod._parse_iso8601_utc("2026-12-15T01:06:00Z"), http_get=live_http, git_runner=fake_git, docker=docker)
+    errors = []
+    threading.excepthook = lambda args: errors.append(args.exc_value)
     cd = threading.Thread(target=client_driver)
     cd.start()
     with os.fdopen(srv_inp_r, "rb") as si, os.fdopen(srv_out_w, "wb") as so:
         eng_live.serve_connection(si, so, mod.PeerBinding(uid=1002, pid=222, alive_fn=lambda: peer_stop["alive"]))
     cd.join(timeout=15)
-    assert not cd.is_alive()
+    assert not cd.is_alive() and not errors, errors
 
 print("EXECUTION_AND_LEDGER_OK")
 `;
