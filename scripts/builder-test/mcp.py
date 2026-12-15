@@ -24,7 +24,7 @@ from typing import Any
 
 
 MAX_MCP_MESSAGE_BYTES = 65536
-BRIDGE_CALL_TIMEOUT_SEC = 720.0
+BRIDGE_CALL_TIMEOUT_SEC = 1500.0
 BRIDGE_CANCEL_TIMEOUT_SEC = 10.0
 
 ALLOWED_OPS = ("js-check", "py-check", "test-file", "test-all")

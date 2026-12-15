@@ -2030,10 +2030,10 @@ export function renderPrompt(args) {
   vars.WORKFLOW_MODE = lite ? '轻量通道' : '标准通道';
   vars.PROJECT_RULES = PROJECT_RULES;
   vars.SELF_CHECK_INSTRUCTIONS = builderTestMode === 'enabled'
-    ? '宿主 Runner 仍**严禁**直接运行 `npm test`、`npm run check:*`、`node`、`python3` 或任何仓库命令；请使用本次会话注入的受控本地 MCP 工具 `builder_test`（仅开放 `js-check`、`py-check`、`test-file`、`test-all`）在隔离测试容器内验证未提交改动。已知失败须先定位并修改源码后在同会话复跑同项通过，再按需扩大覆盖；`js-check`/`py-check` 语法通过不可替代 `test-file`/`test-all`。禁止用缺工具、空结果或未复跑旧快照结果冒充通过；外仓契约与最终裁决仍由正式 `ci.yml` 给出。'
+    ? '宿主 Runner 仍**严禁**直接运行 `npm test`、`npm run check:*`、`node`、`python3` 或任何仓库命令；请使用本次会话注入的受控本地 MCP 工具 `builder_test`（仅开放 `js-check`、`py-check`、`test-file`、`test-all`）在隔离测试容器内验证未提交改动。串行调用，优先做相关语法检查和 `test-file`，仅在影响跨模块或验收明确要求时按需运行 `test-all`。断言失败先定位并修改源码，再在同会话复跑同项。对同一快照，全量测试超时后禁止原样重跑，记录超时与哈希，交正式 CI 核验。`js-check`/`py-check` 语法通过不可替代 `test-file`/`test-all`。禁止用缺工具、空结果或未复跑旧快照结果冒充通过；外仓契约与最终裁决仍由正式 `ci.yml` 给出。'
     : '提交前的单元测试、敏感扫描与合并前自检由 GitHub Actions 的 `ci.yml` 在隔离环境执行；**不要**在 Builder 环境运行 `npm test`、`npm run check:*` 等会执行仓库代码的命令。最终总结中说明“测试由 CI 执行”即可。';
   vars.FINAL_SUMMARY_TEST_LINE = builderTestMode === 'enabled'
-    ? '本地受控自测明细（逐项列出 `builder_test` 执行的 op 与目标、最终快照 SHA-256、退出码及仍待正式 CI 核验项；未完整运行或失败须如实注明，不得虚报通过）；'
+    ? '本地受控自测明细（逐次简记 `builder_test` 的 op 与目标、快照 SHA-256、结果类别、退出码和耗时，注明仍待正式 CI 核验项；未完整运行或失败须如实注明，不得虚报通过）；'
     : '新增/更新的测试与静态核对结果（声明“测试由 CI 执行”，不得声称已运行旧新版本）；';
   vars.PLAN_PATH = planPath || '（无）';
   vars.PLAN_CONTENT = planPath ? readText(join(WORKSPACE(), planPath)) : '（无）';

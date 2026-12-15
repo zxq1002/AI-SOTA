@@ -713,6 +713,10 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.match(disabledText, /最终总结中说明“测试由 CI 执行”即可/);
   assert.doesNotMatch(disabledText, /builder_test/);
   assert.match(enabledText, /builder_test/);
+  assert.match(enabledText, /优先.*test-file.*按需.*test-all/);
+  assert.match(enabledText, /同一快照.*超时.*禁止.*重跑/);
+  assert.match(enabledText, /串行.*正式 CI/);
+  assert.doesNotMatch(disabledText, /同一快照|test-all/);
   assert.match(enabledText, /严禁.*直接运行/);
 });
 

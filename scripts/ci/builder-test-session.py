@@ -36,6 +36,7 @@ MCP_SCRIPT = "/usr/local/lib/ai-sota-test/mcp.py"
 
 HANDSHAKE_TIMEOUT_SEC = 35.0
 BRIDGE_IO_TIMEOUT_SEC = 10.0
+BRIDGE_CALL_TIMEOUT_SEC = 1500.0
 VERIFY_TIMEOUT_SEC = 15.0
 MAX_HANDSHAKE_BYTES = 65536
 MAX_BRIDGE_REQ_BYTES = 65536
@@ -424,7 +425,7 @@ def run_opencode_with_session(
             else:
                 forwarded = {"type": "cancel", "request_id": request_id}
 
-            resp = client.request(forwarded, timeout=10 if msg_type == "cancel" else 720)
+            resp = client.request(forwarded, timeout=10 if msg_type == "cancel" else BRIDGE_CALL_TIMEOUT_SEC)
             if msg_type == "run":
                 with stats_lock:
                     stats["calls"] += 1

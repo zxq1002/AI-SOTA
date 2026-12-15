@@ -78,7 +78,7 @@ INTERNAL_OP_TIMEOUTS = {
     "js-check": 30.0,
     "py-check": 30.0,
     "test-file": 180.0,
-    "test-all": 600.0,
+    "test-all": 1200.0,
 }
 
 # 按 PR #242 2C/1G 实测校准后的单容器与快照上限

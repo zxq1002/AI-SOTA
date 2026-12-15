@@ -20,6 +20,15 @@ import importlib.util
 spec = importlib.util.spec_from_file_location("bts", session_path)
 bts = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bts)
+import runpy
+mcp = runpy.run_path(mcp_path)
+assert mcp["BRIDGE_CALL_TIMEOUT_SEC"] == 1500 and mcp["BRIDGE_CANCEL_TIMEOUT_SEC"] == 10
+timeouts = []
+original_request = bts._ControlClient.request
+def tracked_request(self, payload, *, timeout=None):
+    timeouts.append((payload["type"], timeout))
+    return original_request(self, payload, timeout=timeout)
+bts._ControlClient.request = tracked_request
 
 with tempfile.TemporaryDirectory(prefix="amcp-", dir="/tmp") as tmp:
     t = Path(tmp)
@@ -153,6 +162,7 @@ print("MCP_DRIVER_OK")
     assert rc == 0, open(log_file).read()
     assert "MCP_DRIVER_OK" in open(out_file, encoding="utf-8").read()
     assert recorded[-1] == {"type": "verify_snapshot"}
+    assert timeouts == [("run", 1500), ("run", 1500), ("verify_snapshot", 15)], timeouts
 
     stop_srv.set()
     srv.close()
