@@ -1031,7 +1031,11 @@ function createPrepareFixture({
   },
   receiptPayloads = {},
 } = {}) {
-  const currentPr = pr({ body: initialBody, head: { ref: 'feat/issue-88-demo', sha: headSha } });
+  const currentPr = pr({
+    body: initialBody,
+    head: { ref: 'feat/issue-88-demo', sha: headSha, repo: { full_name: 'o/r' } },
+    base: { ref: 'main', sha: BASE, repo: { full_name: 'o/r' } },
+  });
   const statusHistory = [...initialStatuses];
   const dispatched = [];
   const deletedArtifacts = [];
@@ -1194,6 +1198,10 @@ async function runFullReviewPrepare(fixture, { runId = '500', runAttempt = '1', 
     GITHUB_RUN_ATTEMPT: process.env.GITHUB_RUN_ATTEMPT,
     GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
     GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+    GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME,
+    GITHUB_REF: process.env.GITHUB_REF,
+    GITHUB_ACTOR: process.env.GITHUB_ACTOR,
+    GITHUB_TRIGGERING_ACTOR: process.env.GITHUB_TRIGGERING_ACTOR,
   };
   let nowMs = 1_700_000_000_000;
   const now = clock ? clock.now : () => nowMs;
@@ -1204,6 +1212,7 @@ async function runFullReviewPrepare(fixture, { runId = '500', runAttempt = '1', 
       agents: ['codex', 'antigravity', 'opencode'],
       defaults: { design_builder: 'codex', code_builder: 'codex' },
       max_auto_revisions: 1,
+      gate: { design_maintainer_override: { enabled: true, allowed_approvers: ['zxq1002'] } },
     }));
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '1.45.0' }));
     writeFileSync(join(dir, 'CHANGELOG.md'), '| v1.45.0 | 2026-11-26 | 初始 |\n');
@@ -1212,6 +1221,10 @@ async function runFullReviewPrepare(fixture, { runId = '500', runAttempt = '1', 
     process.env.GITHUB_RUN_ID = runId;
     process.env.GITHUB_RUN_ATTEMPT = runAttempt;
     process.env.GITHUB_WORKSPACE = dir;
+    process.env.GITHUB_EVENT_NAME = 'workflow_dispatch';
+    process.env.GITHUB_REF = 'refs/heads/main';
+    process.env.GITHUB_ACTOR = 'zxq1002';
+    process.env.GITHUB_TRIGGERING_ACTOR = 'zxq1002';
     delete process.env.GITHUB_OUTPUT;
 
     await prepare(
@@ -1461,6 +1474,10 @@ test('prepare：新开发默认 OpenCode，断点续做保留原 Builder、复�
     GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
     GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
     GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+    GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME,
+    GITHUB_REF: process.env.GITHUB_REF,
+    GITHUB_ACTOR: process.env.GITHUB_ACTOR,
+    GITHUB_TRIGGERING_ACTOR: process.env.GITHUB_TRIGGERING_ACTOR,
   };
   const branch = 'design/issue-88-plan';
   const receiptCalls = [];
@@ -1473,10 +1490,17 @@ test('prepare：新开发默认 OpenCode，断点续做保留原 Builder、复�
       phase: 'design', branch, builder: 'codex', plan_path: 'docs/plans/issue-88-plan.md',
       review_min_run_id: 600, review_min_run_attempt: 2,
     }),
-    head: { ref: branch, sha: SHA },
+    head: { ref: branch, sha: SHA, repo: { full_name: 'o/r' } },
+    base: { ref: 'main', sha: BASE, repo: { full_name: 'o/r' } },
   });
   const api = {
-    async getIssue() { return { number: 88, title: '示例需求', state: 'open', body: '内容' }; },
+    async getIssue() {
+      return {
+        number: 88, title: '示例需求', state: 'open', body: '内容',
+        user: { login: 'zxq1002' },
+        labels: [{ name: 'tri-agent:start' }, { name: 'tri-agent:lite' }],
+      };
+    },
     async findOpenPullByHead() { return existing; },
     async listPullCommits() { return commits; },
     async findReceipt(args) {
@@ -1506,6 +1530,10 @@ test('prepare：新开发默认 OpenCode，断点续做保留原 Builder、复�
     execFileSync('git', ['commit', '-qm', 'init'], { cwd: dir });
     process.env.GITHUB_REPOSITORY = 'o/r';
     process.env.GITHUB_WORKSPACE = dir;
+    process.env.GITHUB_EVENT_NAME = 'workflow_dispatch';
+    process.env.GITHUB_REF = 'refs/heads/main';
+    process.env.GITHUB_ACTOR = 'zxq1002';
+    process.env.GITHUB_TRIGGERING_ACTOR = 'zxq1002';
     delete process.env.GITHUB_OUTPUT;
 
     const baseArgs = {
@@ -1829,7 +1857,7 @@ test('设计补修只对维护者确认的当前双审提交开放，成功发�
   const patch = join(work, '.tri-agent/change.patch');
   const repo = 'o/r';
   const env = { GITHUB_WORKSPACE: work, GITHUB_REPOSITORY: repo, GITHUB_EVENT_NAME: 'workflow_dispatch',
-    GITHUB_ACTOR: 'maintainer', GITHUB_TRIGGERING_ACTOR: 'maintainer', GITHUB_OUTPUT: undefined };
+    GITHUB_REF: 'refs/heads/main', GITHUB_ACTOR: 'maintainer', GITHUB_TRIGGERING_ACTOR: 'maintainer', GITHUB_OUTPUT: undefined };
   for (const [key, value] of Object.entries(env)) {
     const previous = process.env[key];
     t.after(() => {
@@ -1876,7 +1904,7 @@ test('设计补修只对维护者确认的当前双审提交开放，成功发�
       branch: phase === 'design' ? branch : 'feat/issue-88-demo', plan_path: plan, revision_base_sha: revisionBaseSha,
     }),
     head: { ref: phase === 'design' ? branch : 'feat/issue-88-demo', sha: remoteHead(), repo: { full_name: repo } },
-    base: { ref: 'main', sha: baseSha },
+    base: { ref: 'main', sha: baseSha, repo: { full_name: repo } },
   });
   let missingReceipt = false;
   let approvals = 1;
@@ -1969,7 +1997,7 @@ test('设计补修按自动修订与补修分开计数，混合历史不放行',
   const plan = 'docs/plans/issue-89-demo.md';
   const repo = 'o/r';
   const env = { GITHUB_WORKSPACE: work, GITHUB_REPOSITORY: repo, GITHUB_EVENT_NAME: 'workflow_dispatch',
-    GITHUB_ACTOR: 'maintainer', GITHUB_TRIGGERING_ACTOR: 'maintainer', GITHUB_OUTPUT: undefined };
+    GITHUB_REF: 'refs/heads/main', GITHUB_ACTOR: 'maintainer', GITHUB_TRIGGERING_ACTOR: 'maintainer', GITHUB_OUTPUT: undefined };
   for (const [key, value] of Object.entries(env)) {
     const previous = process.env[key];
     t.after(() => {
@@ -2016,7 +2044,7 @@ test('设计补修按自动修订与补修分开计数，混合历史不放行',
     number: 113,
     body,
     head: { ref: branch, sha: head, repo: { full_name: repo } },
-    base: { ref: 'main', sha: baseSha },
+    base: { ref: 'main', sha: baseSha, repo: { full_name: repo } },
   });
   const api = {
     async getPull() { return getPr(); },
@@ -2053,7 +2081,7 @@ test('publish / prepare：同一 PR 重开保留次数，复用旧分支开新 P
   };
   const dispatches = [];
   let currentPr;
-  const getPr = () => ({ ...currentPr, head: { sha: head(), ref: branch } });
+  const getPr = () => ({ ...currentPr, head: { sha: head(), ref: branch, repo: { full_name: 'o/r' } }, base: { ref: 'main', sha: BASE, repo: { full_name: 'o/r' } } });
   const api = {
     async findOpenPullByHead() {
       return currentPr.state === 'open' ? getPr() : null;
@@ -2074,7 +2102,15 @@ test('publish / prepare：同一 PR 重开保留次数，复用旧分支开新 P
       dispatches.push({ workflow, ref, inputs });
     },
   };
-  const saved = { GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE, GITHUB_OUTPUT: process.env.GITHUB_OUTPUT };
+  const saved = {
+    GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
+    GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+    GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME,
+    GITHUB_REF: process.env.GITHUB_REF,
+    GITHUB_ACTOR: process.env.GITHUB_ACTOR,
+    GITHUB_TRIGGERING_ACTOR: process.env.GITHUB_TRIGGERING_ACTOR,
+  };
   try {
     mkdirSync(work);
     git('init', '--bare', '-q', origin);
@@ -2097,6 +2133,11 @@ test('publish / prepare：同一 PR 重开保留次数，复用旧分支开新 P
 
     process.env.GITHUB_WORKSPACE = work;
     process.env.GITHUB_OUTPUT = output;
+    process.env.GITHUB_REPOSITORY = 'o/r';
+    process.env.GITHUB_EVENT_NAME = 'workflow_dispatch';
+    process.env.GITHUB_REF = 'refs/heads/main';
+    process.env.GITHUB_ACTOR = 'zxq1002';
+    process.env.GITHUB_TRIGGERING_ACTOR = 'zxq1002';
     const original = head();
     currentPr = pr({ body: managedBody({ builder: 'opencode', revision_base_sha: original }) });
     const input = {
@@ -2984,9 +3025,14 @@ test('轻量通道：发布、续做、修订与复审走同一纳管分支，�
   const dispatches = [];
   const writes = [];
   const receiptCalls = [];
-  const getPr = () => ({ ...openPr, head: { ref: branch, sha: remoteHead() } });
+  const getPr = () => ({ ...openPr, head: { ref: branch, sha: remoteHead(), repo: { full_name: 'o/r' } }, base: { ref: 'main', sha: BASE, repo: { full_name: 'o/r' } } });
   const api = {
-    async getIssue() { return { number: 88, title: 'Demo', state: 'open', body: '唯一验收基线：修复显示。' }; },
+    async getIssue() {
+      return {
+        number: 88, title: 'Demo', state: 'open', body: '唯一验收基线：修复显示。',
+        user: { login: 'zxq1002' }, labels: [{ name: 'tri-agent:start' }, { name: 'tri-agent:lite' }],
+      };
+    },
     async getPull() { return getPr(); },
     async findOpenPullByHead(head) {
       assert.equal(head, branch);
@@ -3031,6 +3077,10 @@ test('轻量通道：发布、续做、修订与复审走同一纳管分支，�
     GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
     GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
     GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+    GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME,
+    GITHUB_REF: process.env.GITHUB_REF,
+    GITHUB_ACTOR: process.env.GITHUB_ACTOR,
+    GITHUB_TRIGGERING_ACTOR: process.env.GITHUB_TRIGGERING_ACTOR,
   };
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) {
@@ -3040,6 +3090,10 @@ test('轻量通道：发布、续做、修订与复审走同一纳管分支，�
   });
   process.env.GITHUB_REPOSITORY = 'o/r';
   process.env.GITHUB_WORKSPACE = work;
+  process.env.GITHUB_EVENT_NAME = 'workflow_dispatch';
+  process.env.GITHUB_REF = 'refs/heads/main';
+  process.env.GITHUB_ACTOR = 'zxq1002';
+  process.env.GITHUB_TRIGGERING_ACTOR = 'zxq1002';
   delete process.env.GITHUB_OUTPUT;
 
   await prepare(start, { api });
@@ -3206,7 +3260,10 @@ test('设计自动修订复审带入父提交的有效阻塞，评审名单仍�
   writeFileSync(join(dir, path), '本轮方案\n');
   commit('-am', 'Address review', '-m', 'Tri-Agent-Revision: 1');
   const revised = git('rev-parse', 'HEAD');
-  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const env = {
+    GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_ACTOR: 'zxq1002', GITHUB_TRIGGERING_ACTOR: 'zxq1002',
+  };
   const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
   const applyEnv = (values) => {
     for (const [name, value] of Object.entries(values)) {
@@ -3223,7 +3280,8 @@ test('设计自动修订复审带入父提交的有效阻塞，评审名单仍�
         body: managedBody({
           branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: initial,
         }),
-        head: { ref: branch, sha: revised },
+        head: { ref: branch, sha: revised, repo: { full_name: 'demo/repo' } },
+        base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
       });
     },
     async getIssue() { return { title: '重新审查', body: '核对方案契约' }; },
@@ -3270,7 +3328,10 @@ test('维护者手动修复（无 Auto-Revision 且跨越未审提交）同样�
   writeFileSync(join(dir, path), '人工最终修复版\n');
   commit('-am', 'fix design manually without auto-revision footer');
   const manual = git('rev-parse', 'HEAD');
-  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const env = {
+    GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_ACTOR: 'zxq1002', GITHUB_TRIGGERING_ACTOR: 'zxq1002',
+  };
   const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
   const applyEnv = (values) => {
     for (const [name, value] of Object.entries(values)) {
@@ -3287,7 +3348,8 @@ test('维护者手动修复（无 Auto-Revision 且跨越未审提交）同样�
         body: managedBody({
           branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: initial,
         }),
-        head: { ref: branch, sha: manual },
+        head: { ref: branch, sha: manual, repo: { full_name: 'demo/repo' } },
+        base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
       });
     },
     async getIssue() { return { title: '手动修复复审', body: '验证手动修复不失忆' }; },
@@ -3326,7 +3388,10 @@ test('首轮提交不回查父提交回执，本地缺少提交历史时通过 l
   mkdirSync(join(dir, 'docs/plans'), { recursive: true });
   writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
   writeFileSync(join(dir, path), '方案\n');
-  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const env = {
+    GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_ACTOR: 'zxq1002', GITHUB_TRIGGERING_ACTOR: 'zxq1002',
+  };
   const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
   const applyEnv = (values) => {
     for (const [name, value] of Object.entries(values)) {
@@ -3347,7 +3412,8 @@ test('首轮提交不回查父提交回执，本地缺少提交历史时通过 l
           body: managedBody({
             branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: SHA,
           }),
-          head: { ref: branch, sha: SHA },
+          head: { ref: branch, sha: SHA, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '首轮', body: '首轮审查' }; },
@@ -3370,7 +3436,8 @@ test('首轮提交不回查父提交回执，本地缺少提交历史时通过 l
           body: managedBody({
             branch, phase: 'design', builder: 'antigravity', plan_path: path,
           }),
-          head: { ref: branch, sha: remoteFix },
+          head: { ref: branch, sha: remoteFix, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '远端回退', body: '回退' }; },
@@ -3421,7 +3488,10 @@ test('按 Reviewer 分别追溯最近有效回执：单家批准不截断另一�
   commit('-am', 'C');
   const shaC = git('rev-parse', 'HEAD');
 
-  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const env = {
+    GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_ACTOR: 'zxq1002', GITHUB_TRIGGERING_ACTOR: 'zxq1002',
+  };
   const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
   const applyEnv = (values) => {
     for (const [name, value] of Object.entries(values)) {
@@ -3439,7 +3509,8 @@ test('按 Reviewer 分别追溯最近有效回执：单家批准不截断另一�
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
-          head: { ref: branch, sha: shaC },
+          head: { ref: branch, sha: shaC, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '按席位回溯', body: '验证不遗漏缺席方阻塞' }; },
@@ -3476,7 +3547,8 @@ test('按 Reviewer 分别追溯最近有效回执：单家批准不截断另一�
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
-          head: { ref: branch, sha: shaC },
+          head: { ref: branch, sha: shaC, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '双家批准基准', body: '验证保留对比 SHA' }; },
@@ -3532,7 +3604,10 @@ test('现行带 revision_base_sha 标记在本地缺少 head 时自动补取并�
   const shaB = run(author, 'rev-parse', 'HEAD');
   run(author, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
 
-  const env = { GITHUB_WORKSPACE: runner, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const env = {
+    GITHUB_WORKSPACE: runner, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_ACTOR: 'zxq1002', GITHUB_TRIGGERING_ACTOR: 'zxq1002',
+  };
   const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
   const applyEnv = (values) => {
     for (const [name, value] of Object.entries(values)) {
@@ -3549,7 +3624,8 @@ test('现行带 revision_base_sha 标记在本地缺少 head 时自动补取并�
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
-          head: { ref: branch, sha: shaB },
+          head: { ref: branch, sha: shaB, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '补取固定head', body: '验证fetch' }; },
@@ -3588,7 +3664,8 @@ test('现行带 revision_base_sha 标记在本地缺少 head 时自动补取并�
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: remoteA }),
-          head: { ref: branch, sha: remoteB },
+          head: { ref: branch, sha: remoteB, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '离线现行标记回退', body: '第一父链' }; },
@@ -3623,7 +3700,8 @@ test('现行带 revision_base_sha 标记在本地缺少 head 时自动补取并�
         async getPull() {
           return pr({
             body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
-            head: { ref: branch, sha: 'f'.repeat(40) },
+            head: { ref: branch, sha: 'f'.repeat(40), repo: { full_name: 'demo/repo' } },
+            base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
           });
         },
         async getIssue() { return { title: '缺失拒绝', body: '无法追溯' }; },
@@ -3645,7 +3723,10 @@ test('远端列表缺少固定 head 或存在合并旁支时，跳过错位回�
   mkdirSync(join(dir, 'docs/plans'), { recursive: true });
   writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
   writeFileSync(join(dir, path), '方案\n');
-  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const env = {
+    GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_ACTOR: 'zxq1002', GITHUB_TRIGGERING_ACTOR: 'zxq1002',
+  };
   const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
   const applyEnv = (values) => {
     for (const [name, value] of Object.entries(values)) {
@@ -3668,7 +3749,8 @@ test('远端列表缺少固定 head 或存在合并旁支时，跳过错位回�
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path }),
-          head: { ref: branch, sha: shaB },
+          head: { ref: branch, sha: shaB, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '缺失head跳过', body: '不认C' }; },
@@ -3695,7 +3777,8 @@ test('远端列表缺少固定 head 或存在合并旁支时，跳过错位回�
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path }),
-          head: { ref: branch, sha: shaM },
+          head: { ref: branch, sha: shaM, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '合并分支第一父链', body: '排除旁支' }; },
@@ -3806,7 +3889,10 @@ test('单家历史批准时始终记录 sources：缺席方在方案与代码提
   commit('-am', 'C');
   const shaC = git('rev-parse', 'HEAD');
 
-  const env = { GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo' };
+  const env = {
+    GITHUB_WORKSPACE: dir, GITHUB_OUTPUT: undefined, GITHUB_REPOSITORY: 'demo/repo',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', GITHUB_ACTOR: 'zxq1002', GITHUB_TRIGGERING_ACTOR: 'zxq1002',
+  };
   const previousEnv = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
   const applyEnv = (values) => {
     for (const [name, value] of Object.entries(values)) {
@@ -3826,7 +3912,8 @@ test('单家历史批准时始终记录 sources：缺席方在方案与代码提
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
-          head: { ref: branch, sha: shaC },
+          head: { ref: branch, sha: shaC, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '单家批准不收窄缺席方', body: '核验完整独立审核' }; },
@@ -3864,7 +3951,8 @@ test('单家历史批准时始终记录 sources：缺席方在方案与代码提
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
-          head: { ref: branch, sha: shaC },
+          head: { ref: branch, sha: shaC, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '跨SHA各用本人来源', body: '核验本人SHA' }; },
@@ -3890,7 +3978,8 @@ test('单家历史批准时始终记录 sources：缺席方在方案与代码提
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: path, revision_base_sha: shaA }),
-          head: { ref: branch, sha: shaC },
+          head: { ref: branch, sha: shaC, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '双方均批准', body: '聚焦复审' }; },
@@ -4697,6 +4786,10 @@ test('PR #141 历史回放：converge 放行在首次开发、断点续做、独
     GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
     GITHUB_RUN_ID: process.env.GITHUB_RUN_ID,
     GITHUB_RUN_ATTEMPT: process.env.GITHUB_RUN_ATTEMPT,
+    GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME,
+    GITHUB_REF: process.env.GITHUB_REF,
+    GITHUB_ACTOR: process.env.GITHUB_ACTOR,
+    GITHUB_TRIGGERING_ACTOR: process.env.GITHUB_TRIGGERING_ACTOR,
   };
   t.after(() => {
     for (const [k, v] of Object.entries(saved)) {
@@ -4723,6 +4816,10 @@ test('PR #141 历史回放：converge 放行在首次开发、断点续做、独
   process.env.GITHUB_WORKSPACE = dir;
   process.env.GITHUB_RUN_ID = '9001';
   process.env.GITHUB_RUN_ATTEMPT = '1';
+  process.env.GITHUB_EVENT_NAME = 'workflow_dispatch';
+  process.env.GITHUB_REF = 'refs/heads/main';
+  process.env.GITHUB_ACTOR = 'zxq1002';
+  process.env.GITHUB_TRIGGERING_ACTOR = 'zxq1002';
 
   const designSha141 = '2d51115ea194aa0ebeb2329ef46474b707345c7f';
   const codeSha145 = 'e'.repeat(40);
@@ -4731,8 +4828,8 @@ test('PR #141 历史回放：converge 放行在首次开发、断点续做、独
     state: 'closed',
     merged_at: '2026-12-02T11:12:36Z',
     merge_commit_sha: mergeCommitSha,
-    base: { ref: 'main', sha: BASE },
-    head: { ref: 'design/issue-140-plan', sha: designSha141 },
+    base: { ref: 'main', sha: BASE, repo: { full_name: 'zxq1002/AI-SOTA' } },
+    head: { ref: 'design/issue-140-plan', sha: designSha141, repo: { full_name: 'zxq1002/AI-SOTA' } },
     body: `${renderManagedMarker({
       schema: 1,
       pr_number: 141,
@@ -4746,8 +4843,8 @@ test('PR #141 历史回放：converge 放行在首次开发、断点续做、独
   const codePr145 = {
     number: 145,
     state: 'open',
-    base: { ref: 'main', sha: mergeCommitSha },
-    head: { ref: 'feat/issue-140-bilingual', sha: codeSha145 },
+    base: { ref: 'main', sha: mergeCommitSha, repo: { full_name: 'zxq1002/AI-SOTA' } },
+    head: { ref: 'feat/issue-140-bilingual', sha: codeSha145, repo: { full_name: 'zxq1002/AI-SOTA' } },
     body: `${renderManagedMarker({
       schema: 1,
       pr_number: 145,
@@ -5493,6 +5590,10 @@ test('PR #178 复审回归 2：优先沿方案引入提交定位来源 PR（>10 
     GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
     GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
     GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+    GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME,
+    GITHUB_REF: process.env.GITHUB_REF,
+    GITHUB_ACTOR: process.env.GITHUB_ACTOR,
+    GITHUB_TRIGGERING_ACTOR: process.env.GITHUB_TRIGGERING_ACTOR,
   };
   t.after(() => {
     for (const [k, v] of Object.entries(saved)) {
@@ -5525,6 +5626,10 @@ test('PR #178 复审回归 2：优先沿方案引入提交定位来源 PR（>10 
 
   process.env.GITHUB_WORKSPACE = dir;
   process.env.GITHUB_REPOSITORY = 'zxq1002/AI-SOTA';
+  process.env.GITHUB_EVENT_NAME = 'workflow_dispatch';
+  process.env.GITHUB_REF = 'refs/heads/main';
+  process.env.GITHUB_ACTOR = 'zxq1002';
+  process.env.GITHUB_TRIGGERING_ACTOR = 'zxq1002';
 
   const designSha202 = 'c'.repeat(40);
   const designPr202 = {
@@ -5780,6 +5885,10 @@ test('复审历史回溯窗口：超过 10 个中间提交（本地与远端回�
     GITHUB_WORKSPACE: process.env.GITHUB_WORKSPACE,
     GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
     GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME,
+    GITHUB_REF: process.env.GITHUB_REF,
+    GITHUB_ACTOR: process.env.GITHUB_ACTOR,
+    GITHUB_TRIGGERING_ACTOR: process.env.GITHUB_TRIGGERING_ACTOR,
   };
   t.after(() => {
     for (const [k, v] of Object.entries(prevEnv)) {
@@ -5814,6 +5923,10 @@ test('复审历史回溯窗口：超过 10 个中间提交（本地与远端回�
   process.env.GITHUB_WORKSPACE = dir;
   delete process.env.GITHUB_OUTPUT;
   process.env.GITHUB_REPOSITORY = 'demo/repo';
+  process.env.GITHUB_EVENT_NAME = 'workflow_dispatch';
+  process.env.GITHUB_REF = 'refs/heads/main';
+  process.env.GITHUB_ACTOR = 'zxq1002';
+  process.env.GITHUB_TRIGGERING_ACTOR = 'zxq1002';
   const ctxPath = join(dir, 'context.json');
   const outPrompt = join(dir, 'prompt.md');
 
@@ -5823,7 +5936,8 @@ test('复审历史回溯窗口：超过 10 个中间提交（本地与远端回�
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: planPath, revision_base_sha: sha0 }),
-          head: { ref: branch, sha: headSha },
+          head: { ref: branch, sha: headSha, repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '长历史复审', body: '验证不退化为首审' }; },
@@ -5861,7 +5975,8 @@ test('复审历史回溯窗口：超过 10 个中间提交（本地与远端回�
       async getPull() {
         return pr({
           body: managedBody({ branch, phase: 'design', builder: 'antigravity', plan_path: planPath, revision_base_sha: remoteShas[0] }),
-          head: { ref: branch, sha: remoteShas[15] },
+          head: { ref: branch, sha: remoteShas[15], repo: { full_name: 'demo/repo' } },
+          base: { ref: 'main', sha: BASE, repo: { full_name: 'demo/repo' } },
         });
       },
       async getIssue() { return { title: '远端长历史复审', body: '验证远端回退' }; },

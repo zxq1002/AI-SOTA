@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -338,4 +338,269 @@ test('run-agent.sh：antigravity reviewer 注入只读命令白名单，builder 
       rmSync(fixture.dir, { recursive: true, force: true });
     }
   }
+});
+
+test('run-agent.sh：支持平铺与子目录控制布局及旧部署缺少会话桥接时安全回退', () => {
+  const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  for (const layout of ['flat', 'nested', 'missing']) {
+    const dir = mkdtempSync(join(tmpdir(), `tri-run-agent-${layout}-`));
+    try {
+      const binDir = join(dir, '.local', 'bin');
+      const controlDir = join(dir, 'control');
+      const workDir = join(dir, 'work');
+      const prompt = join(dir, 'prompt.md');
+      const out = join(dir, 'out.txt');
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(controlDir, { recursive: true });
+      mkdirSync(workDir, { recursive: true });
+      writeFileSync(prompt, 'implement feature');
+      const fakeOpencode = join(binDir, 'opencode');
+      writeFileSync(fakeOpencode, `#!/bin/sh
+printf '%s\\n' "$OPENCODE_CONFIG_CONTENT" > "$PWD/captured-config.json"
+printf '%s\\n' "$*" > "$PWD/captured-args.txt"
+printf 'ok\\n'
+`);
+      chmodSync(fakeOpencode, 0o755);
+      const runAgentCopy = join(controlDir, 'run-agent.sh');
+      copyFileSync(SCRIPT, runAgentCopy);
+      chmodSync(runAgentCopy, 0o755);
+      if (layout === 'flat') {
+        copyFileSync(SESSION_SCRIPT, join(controlDir, 'builder-test-session.py'));
+      } else if (layout === 'nested') {
+        mkdirSync(join(controlDir, 'scripts/ci'), { recursive: true });
+        copyFileSync(SESSION_SCRIPT, join(controlDir, 'scripts/ci/builder-test-session.py'));
+      }
+
+      const result = spawnSync('bash', [
+        runAgentCopy, 'opencode', 'builder', prompt, workDir, out,
+        '--builder-test-stage', 'build',
+        '--builder-test-phase', 'code',
+        '--builder-test-run-id', '1234',
+        '--builder-test-run-attempt', '1',
+      ], {
+        env: { HOME: dir, PATH: '/usr/bin:/bin', LANG: 'C', TRI_AGENT_TIMEOUT_SECONDS: '10' },
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+      assert.equal(result.status, 0, `${layout}: ${result.stderr}`);
+      const cfg = JSON.parse(readFileSync(join(workDir, 'captured-config.json'), 'utf8'));
+      assert.equal(cfg.mcp, undefined);
+      assert.ok(cfg.permissions.some((p) => p.action === 'shell' && p.effect === 'deny'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 非法自测参数与未知参数返回退出码 2
+  const fixture = setupAgent('exit 0', 'opencode');
+  try {
+    const badArg = spawnSync('bash', [SCRIPT, 'opencode', 'builder', fixture.prompt, fixture.work, fixture.out, '--unknown-flag'], {
+      env: { HOME: fixture.dir, PATH: '/usr/bin:/bin', LANG: 'C' },
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    assert.equal(badArg.status, 2);
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test('builder-test-session.py：真实 Unix 套接字握手、权限合入、令牌拦截、转发与退出清理及故障降级', () => {
+  const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  const sessionSource = readFileSync(SESSION_SCRIPT, 'utf8');
+  assert.doesNotMatch(sessionSource, /os\.environ\.get\(\s*["']AI_SOTA_TEST_CONTROL/);
+  assert.doesNotMatch(sessionSource, /os\.environ\.get\(\s*["']AI_SOTA_TEST_MCP/);
+
+  const pyTest = `
+import importlib.util
+import json
+import os
+import socket
+import stat
+import sys
+import tempfile
+import threading
+
+spec = importlib.util.spec_from_file_location("bts", sys.argv[1])
+bts = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bts)
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = os.path.join(tmp, "work")
+    runner_temp = os.path.join(tmp, "rtemp")
+    os.makedirs(work)
+    os.makedirs(runner_temp)
+    ctrl_sock_path = os.path.join(tmp, "control.sock")
+    fake_mcp = os.path.join(tmp, "fake_mcp.py")
+    with open(fake_mcp, "w", encoding="utf-8") as fh:
+        fh.write("print('mcp')\\n")
+
+    fake_oc = os.path.join(tmp, "fake_opencode.py")
+    bridge_seen = {}
+    with open(fake_oc, "w", encoding="utf-8") as fh:
+        fh.write('''#!/usr/bin/env python3
+import json, os, socket, sys
+
+mode = os.environ.get("TEST_OC_MODE", "ok")
+if mode == "quota":
+    sys.stderr.write("429 too many requests\\\\n")
+    sys.exit(1)
+
+cfg = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+perms = {(p["action"], p["resource"]): p["effect"] for p in cfg["permissions"]}
+assert perms[("shell", "*")] == "deny"
+assert perms[("external_directory", "*")] == "deny"
+assert perms[("webfetch", "*")] == "deny"
+assert perms[("websearch", "*")] == "deny"
+assert perms[("mcp", "*")] == "deny"
+assert perms[("mcp", "ai-sota-test:*")] == "allow"
+assert not any(p["action"] == "shell" and p["effect"] == "allow" for p in cfg["permissions"])
+
+mcp_entry = cfg["mcp"]["ai-sota-test"]
+assert mcp_entry["type"] == "local"
+assert mcp_entry["enabled"] is True
+bridge = mcp_entry["environment"]["AI_SOTA_TEST_BRIDGE"]
+tok_file = mcp_entry["environment"]["AI_SOTA_TEST_TOKEN_FILE"]
+assert not os.path.realpath(bridge).startswith(os.path.realpath(os.getcwd()) + os.sep)
+
+with open(tok_file, encoding="utf-8") as tf:
+    tok = tf.read().strip()
+
+def rpc(payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(bridge)
+        s.sendall((json.dumps(payload) + "\\\\n").encode("utf-8"))
+        return json.loads(s.makefile("r", encoding="utf-8").readline())
+
+bad_tok = rpc({"type": "run", "token": "wrong", "request_id": "r0", "op": "test-all"})
+assert bad_tok["category"] == "UNAUTHORIZED"
+
+bad_type = rpc({"type": "handshake", "token": tok, "request_id": "r1"})
+assert bad_type["category"] == "INVALID_REQUEST"
+
+ok_run = rpc({"type": "run", "token": tok, "request_id": "r2", "op": "test-file", "path": "test/app.test.js", "extra_evil": "drop"})
+assert ok_run["ok"] is True
+assert ok_run["exit_code"] == 1
+
+ok_cancel = rpc({"type": "cancel", "token": tok, "request_id": "r2", "extra_evil": "drop"})
+assert ok_cancel["ok"] is True
+
+sys.stdout.write(json.dumps({"bridge_dir": os.path.dirname(bridge), "status": "done"}))
+''')
+    os.chmod(fake_oc, 0o755)
+
+    recorded = []
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(ctrl_sock_path)
+    srv.listen(4)
+    stop_srv = threading.Event()
+
+    def serve():
+        srv.settimeout(0.2)
+        while not stop_srv.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            with conn:
+                f = conn.makefile("r", encoding="utf-8")
+                while True:
+                    line = f.readline()
+                    if not line:
+                        break
+                    msg = json.loads(line)
+                    recorded.append(msg)
+                    t = msg.get("type")
+                    if t == "handshake":
+                        if msg.get("run_id") == 999:
+                            resp = {"ok": False, "category": "ADMISSION_DENIED"}
+                        else:
+                            resp = {"ok": True}
+                        conn.sendall((json.dumps(resp) + "\\n").encode("utf-8"))
+                        if not resp["ok"]:
+                            break
+                    elif t == "run":
+                        assert set(msg.keys()) == {"type", "request_id", "op", "path"}
+                        resp = {
+                            "ok": True,
+                            "request_id": msg["request_id"],
+                            "exit_code": 1,
+                            "category": "TEST_FAILED",
+                            "snapshot_sha256": "a" * 64,
+                        }
+                        conn.sendall((json.dumps(resp) + "\\n").encode("utf-8"))
+                    elif t == "cancel":
+                        assert set(msg.keys()) == {"type", "request_id"}
+                        resp = {"ok": True, "request_id": msg["request_id"], "category": "CANCELLED"}
+                        conn.sendall((json.dumps(resp) + "\\n").encode("utf-8"))
+                    elif t == "verify_snapshot":
+                        conn.sendall((json.dumps({"status": "MATCH", "snapshot_sha256": "a" * 64}) + "\\n").encode("utf-8"))
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+
+    out_f = os.path.join(tmp, "oc.out")
+    log_f = os.path.join(tmp, "oc.log")
+    rc = bts.run_opencode_with_session(
+        stage="build",
+        phase="code",
+        run_id=888,
+        run_attempt=1,
+        workdir=work,
+        out_file=out_f,
+        log_file=log_f,
+        opencode_cmd=[sys.executable, fake_oc],
+        runner_temp=runner_temp,
+        control_socket=ctrl_sock_path,
+        mcp_script=fake_mcp,
+        python_bin=sys.executable,
+    )
+    assert rc == 0, open(log_f).read()
+    oc_res = json.loads(open(out_f, encoding="utf-8").read())
+    assert not os.path.exists(oc_res["bridge_dir"]), "bridge 临时目录退出后必须回收"
+    assert recorded[0] == {"type": "handshake", "run_id": 888, "run_attempt": 1}
+    assert recorded[-1] == {"type": "verify_snapshot"}
+
+    # 握手被拒时安全回退无 mcp 原配置，不阻塞执行
+    recorded.clear()
+    fake_plain_oc = os.path.join(tmp, "fake_plain_oc.py")
+    with open(fake_plain_oc, "w", encoding="utf-8") as fh:
+        fh.write('''#!/usr/bin/env python3
+import json, os, sys
+cfg = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+assert "mcp" not in cfg
+assert any(p["action"] == "shell" and p["effect"] == "deny" for p in cfg["permissions"])
+sys.stdout.write("fallback-ok")
+''')
+    os.chmod(fake_plain_oc, 0o755)
+    rc2 = bts.run_opencode_with_session(
+        stage="revise",
+        phase="code",
+        run_id=999,
+        run_attempt=2,
+        workdir=work,
+        out_file=out_f,
+        log_file=log_f,
+        opencode_cmd=[sys.executable, fake_plain_oc],
+        runner_temp=runner_temp,
+        control_socket=ctrl_sock_path,
+        mcp_script=fake_mcp,
+        python_bin=sys.executable,
+    )
+    assert rc2 == 0
+    assert open(out_f, encoding="utf-8").read() == "fallback-ok"
+
+    stop_srv.set()
+    srv.close()
+`;
+
+  const pyRes = spawnSync('python3', ['-I', '-c', pyTest, SESSION_SCRIPT], {
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+  assert.equal(pyRes.status, 0, pyRes.stderr);
+  assert.match(pyRes.stderr, /\[builder-test\] session stage=build calls=1 last_op=test-file last_category=TEST_FAILED last_exit=1 verify_snapshot=MATCH/);
+  assert.match(pyRes.stderr, /category=ADMISSION_DENIED.*降级/);
 });

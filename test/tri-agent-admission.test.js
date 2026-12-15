@@ -1,0 +1,694 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import {
+  archive,
+  dispatchReview,
+  prepare,
+  renderPrompt,
+} from '../scripts/ci/tri-agent-control.mjs';
+import {
+  GitHubApi,
+  parseUpstreamDispatchMarkers,
+  renderManagedMarker,
+  renderUpstreamDispatchMarker,
+} from '../scripts/ci/tri-agent-lib.mjs';
+
+const SHA_A = 'a'.repeat(40);
+const SHA_B = 'b'.repeat(40);
+const SHA_C = 'c'.repeat(40);
+const BASE_SHA = '0'.repeat(40);
+const REPO = 'zxq1002/AI-SOTA';
+
+function setupWorkspace(t, { withPlan = true, planIssue = 233, planPath = 'docs/plans/issue-233-demo.md' } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-admission-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  mkdirSync(join(dir, 'discuss'), { recursive: true });
+  mkdirSync(join(dir, 'deploy'), { recursive: true });
+  mkdirSync(join(dir, 'scripts/ci'), { recursive: true });
+  mkdirSync(join(dir, 'src/db'), { recursive: true });
+  writeFileSync(join(dir, '.github/tri-agent.json'), readFileSync(new URL('../.github/tri-agent.json', import.meta.url)));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '1.65.1' }));
+  writeFileSync(join(dir, 'CHANGELOG.md'), '| v1.65.1 | 2026-12-15 | init |\n');
+  writeFileSync(join(dir, 'src/db.js'), '// db\n');
+  writeFileSync(join(dir, 'src/db/init.js'), '// init\n');
+  if (withPlan) {
+    mkdirSync(join(dir, 'docs/plans'), { recursive: true });
+    writeFileSync(join(dir, planPath), `# Plan ${planIssue}\n`);
+  }
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'tester@example.invalid'], { cwd: dir });
+  execFileSync('git', ['add', '.'], { cwd: dir });
+  execFileSync('git', ['commit', '-qm', 'base commit'], { cwd: dir });
+  const baseCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+  return { dir, baseCommit, contextOut: join(dir, '.tri-agent/context.json'), existingDir: join(dir, '.tri-agent/existing') };
+}
+
+function withEnv(t, overrides) {
+  const keys = Object.keys(overrides);
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const [k, v] of Object.entries(overrides)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+}
+
+function makePull({
+  number = 244,
+  state = 'open',
+  phase = 'code',
+  builder = 'opencode',
+  issueNumber = 233,
+  branch = 'feat/issue-233-demo',
+  planPath = 'docs/plans/issue-233-demo.md',
+  sha = SHA_A,
+  baseSha = BASE_SHA,
+  headRepo = REPO,
+  baseRepo = REPO,
+  baseRef = 'main',
+  mergedAt = null,
+  mergedBy = null,
+  mergeCommitSha = null,
+} = {}) {
+  return {
+    number,
+    state,
+    merged_at: mergedAt,
+    merged_by: mergedBy,
+    merge_commit_sha: mergeCommitSha,
+    base: { ref: baseRef, sha: baseSha, repo: { full_name: baseRepo } },
+    head: { ref: branch, sha, repo: { full_name: headRepo } },
+    body: renderManagedMarker({
+      schema: 1,
+      pr_number: number,
+      issue_number: issueNumber,
+      phase,
+      builder,
+      branch,
+      plan_path: planPath,
+      revision_base_sha: SHA_A,
+    }),
+  };
+}
+
+test('§4.2 派发身份准入：拦截非 main、非 workflow_dispatch、非法 actor 与非法重跑 triggering_actor', async (t) => {
+  const { dir, contextOut, existingDir } = setupWorkspace(t);
+  const api = {
+    async getPull() {
+      return makePull({ number: 244 });
+    },
+    async getIssue() {
+      return { number: 233, title: 'Demo', state: 'open', body: 'ok', user: { login: 'zxq1002' }, labels: [{ name: 'tri-agent:start' }] };
+    },
+    async listPullCommits() { return []; },
+    async listPullsForCommit() { return []; },
+    async listClosedPulls() { return []; },
+    async findReceipt() { return { ok: false }; },
+    async dispatchWorkflow() { throw new Error('准入失败前不应派发'); },
+  };
+
+  const baseEnv = {
+    GITHUB_WORKSPACE: dir,
+    GITHUB_REPOSITORY: REPO,
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITHUB_REF: 'refs/heads/main',
+    GITHUB_ACTOR: 'zxq1002',
+    GITHUB_TRIGGERING_ACTOR: 'zxq1002',
+    GITHUB_RUN_ID: '100',
+    GITHUB_RUN_ATTEMPT: '1',
+    GITHUB_OUTPUT: undefined,
+  };
+
+  for (const [badEnv, pattern] of [
+    [{ ...baseEnv, GITHUB_EVENT_NAME: 'pull_request' }, /workflow_dispatch/],
+    [{ ...baseEnv, GITHUB_REF: 'refs/heads/feat/evil' }, /main 分支/],
+    [{ ...baseEnv, GITHUB_ACTOR: 'outsider' }, /白名单维护者/],
+    [{ ...baseEnv, GITHUB_ACTOR: 'zxq1002', GITHUB_TRIGGERING_ACTOR: 'outsider' }, /白名单维护者/],
+    [{ ...baseEnv, GITHUB_ACTOR: 'github-actions[bot]', GITHUB_TRIGGERING_ACTOR: 'outsider' }, /未授权的重跑触发身份/],
+    [{ ...baseEnv, GITHUB_ACTOR: '', GITHUB_TRIGGERING_ACTOR: 'zxq1002' }, /缺少触发身份/],
+  ]) {
+    withEnv(t, badEnv);
+    await assert.rejects(
+      () => prepare({ action: 'review_pr', pr: '244', 'full-review': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, { api }),
+      pattern,
+    );
+  }
+
+  // Fork PR 或错 base PR 在派发 full_review 前即被拦截（零 dispatchWorkflow 调用）
+  withEnv(t, baseEnv);
+  await assert.rejects(
+    () => prepare(
+      { action: 'review_pr', pr: '244', 'full-review': 'true', 'context-out': contextOut, 'existing-dir': existingDir },
+      { api: { ...api, async getPull() { return makePull({ headRepo: 'evil/AI-SOTA' }); } } },
+    ),
+    /同仓 PR/,
+  );
+  await assert.rejects(
+    () => prepare(
+      { action: 'review_pr', pr: '244', 'full-review': 'true', 'context-out': contextOut, 'existing-dir': existingDir },
+      { api: { ...api, async getPull() { return makePull({ baseRef: 'dev' }); } } },
+    ),
+    /main 为目标/,
+  );
+});
+
+test('§4.2 轻量通道与 draft_design 准入：核对开放需求、作者白名单、双标签、路径契约与机器人登记', async (t) => {
+  const { dir, baseCommit, contextOut, existingDir } = setupWorkspace(t, { withPlan: false });
+  withEnv(t, {
+    GITHUB_WORKSPACE: dir,
+    GITHUB_REPOSITORY: REPO,
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITHUB_REF: 'refs/heads/main',
+    GITHUB_ACTOR: 'github-actions[bot]',
+    GITHUB_TRIGGERING_ACTOR: 'zxq1002',
+    GITHUB_OUTPUT: undefined,
+  });
+
+  let issueState = {
+    number: 233,
+    title: 'Lite Fix',
+    state: 'open',
+    body: 'lite',
+    user: { login: 'zxq1002' },
+    labels: [{ name: 'tri-agent:start' }, { name: 'tri-agent:lite' }],
+  };
+  let issueComments = [{ id: 1, user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- tri-agent-auto:issue_to_design -->\n已登记' }];
+
+  const api = {
+    async getIssue() { return issueState; },
+    async findOpenPullByHead() { return null; },
+    async listIssueComments() { return issueComments; },
+  };
+
+  // 合法轻量机器人派发通过，并输出 expected_start_sha
+  const outFile = join(dir, 'gha.out');
+  process.env.GITHUB_OUTPUT = outFile;
+  await prepare({ action: 'implement_code', issue: '233', 'skip-design': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, { api });
+  const ctx = JSON.parse(readFileSync(contextOut, 'utf8'));
+  assert.equal(ctx.expected_start_sha, baseCommit);
+  assert.match(readFileSync(outFile, 'utf8'), new RegExp(`expected_start_sha<<[^\\n]+\\n${baseCommit}\\n`));
+
+  // 缺 tri-agent:lite 标签拒绝
+  issueState = { ...issueState, labels: [{ name: 'tri-agent:start' }] };
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'skip-design': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, { api }),
+    /tri-agent:lite/,
+  );
+
+  // draft_design 带有 tri-agent:lite 标签拒绝
+  await assert.rejects(
+    () => prepare({ action: 'draft_design', issue: '233', 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: { ...api, async getIssue() { return { ...issueState, labels: [{ name: 'tri-agent:start' }, { name: 'tri-agent:lite' }] }; } },
+    }),
+    /禁止进入标准方案接力/,
+  );
+
+  // 非白名单作者拒绝
+  issueState = { ...issueState, user: { login: 'stranger' }, labels: [{ name: 'tri-agent:start' }, { name: 'tri-agent:lite' }] };
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'skip-design': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, { api }),
+    /allowed_authors 白名单/,
+  );
+
+  // 机器人派发缺少登记拒绝
+  issueState = { ...issueState, user: { login: 'zxq1002' }, labels: [{ name: 'tri-agent:start' }, { name: 'tri-agent:lite' }] };
+  issueComments = [];
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: '233', 'skip-design': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, { api }),
+    /缺少机器人自动接力登记/,
+  );
+});
+
+test('§4.2 机器人标准 implement_code 接力：白名单人工合并与授权自动 squash 合并分流核验', async (t) => {
+  const planPath = 'docs/plans/issue-233-demo.md';
+  const { dir, baseCommit, contextOut, existingDir } = setupWorkspace(t, { withPlan: true, planPath });
+  withEnv(t, {
+    GITHUB_WORKSPACE: dir,
+    GITHUB_REPOSITORY: REPO,
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITHUB_REF: 'refs/heads/main',
+    GITHUB_ACTOR: 'github-actions[bot]',
+    GITHUB_TRIGGERING_ACTOR: 'github-actions[bot]',
+    GITHUB_OUTPUT: undefined,
+  });
+
+  const designSha = SHA_B;
+  const issueNumber = 233;
+  const designPrNumber = 238;
+
+  const buildApi = ({
+    mergedBy = { type: 'User', login: 'zxq1002' },
+    designComments = [{ id: 10, user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- tri-agent-auto:design_merge_to_code -->\nrelayed' }],
+    issueComments = [],
+    statuses = [{ context: 'ci', state: 'success' }, { context: 'tri-agent-gate', state: 'success' }],
+    hasNormalFile = true,
+    requireCompleteFail = false,
+  } = {}) => {
+    const dPr = makePull({
+      number: designPrNumber,
+      state: 'closed',
+      phase: 'design',
+      builder: 'antigravity',
+      issueNumber,
+      branch: 'design/issue-233-demo',
+      planPath,
+      sha: designSha,
+      mergedAt: '2026-12-15T01:00:00Z',
+      mergedBy,
+      mergeCommitSha: baseCommit,
+    });
+    return {
+      async getIssue() {
+        return { number: issueNumber, title: 'Demo', state: 'open', body: 'ok', user: { login: 'zxq1002' }, labels: [{ name: 'tri-agent:start' }] };
+      },
+      async findOpenPullByHead() { return null; },
+      async listPullsForCommit() { return [dPr]; },
+      async listClosedPulls() { return [dPr]; },
+      async getPull(n) { return n === designPrNumber ? dPr : null; },
+      async hasNormalFile(path, sha) { return path === planPath && sha === baseCommit && hasNormalFile; },
+      async getCombinedStatus(sha) { return { sha, statuses }; },
+      async listIssueComments(num, opts) {
+        if (requireCompleteFail && opts?.requireComplete && num === issueNumber) {
+          throw new Error('无法在分页上限内确认当前授权');
+        }
+        return num === designPrNumber ? designComments : issueComments;
+      },
+      async findReceipt({ reviewer }) {
+        return {
+          ok: true,
+          receipt: {
+            schema: 2, pr_number: designPrNumber, issue_number: issueNumber, phase: 'design',
+            checked_out_sha: designSha, builder: 'antigravity', reviewer, verdict: 'APPROVE',
+            blocking: [], suggestions: [], run_id: 1,
+          },
+          artifact: { id: 1, created_at: '2026-12-15T00:30:00Z' },
+        };
+      },
+    };
+  };
+
+  // 1) 白名单人工合并通过
+  await prepare({ action: 'implement_code', issue: String(issueNumber), 'context-out': contextOut, 'existing-dir': existingDir }, { api: buildApi() });
+
+  // 2) 非授权人工合并拒绝
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: String(issueNumber), 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: buildApi({ mergedBy: { type: 'User', login: 'outsider' } }),
+    }),
+    /合并者未获授权/,
+  );
+
+  // 3) 机器人 auto-merge 合并 + 正确 head 标记 + 最新 /tri-agent auto-merge-design 通过
+  const botMergeApi = buildApi({
+    mergedBy: { type: 'Bot', login: 'github-actions[bot]' },
+    designComments: [
+      { id: 10, user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- tri-agent-auto:design_merge_to_code -->\nrelayed' },
+      { id: 11, user: { type: 'Bot', login: 'github-actions[bot]' }, body: `<!-- tri-agent-auto:design_auto_merge:${designSha} -->\nmerged` },
+    ],
+    issueComments: [
+      { id: 20, user: { type: 'User', login: 'zxq1002' }, body: '/tri-agent hold-design' },
+      { id: 21, user: { type: 'User', login: 'zxq1002' }, body: '/tri-agent auto-merge-design' },
+    ],
+  });
+  await prepare({ action: 'implement_code', issue: String(issueNumber), 'context-out': contextOut, 'existing-dir': existingDir }, { api: botMergeApi });
+
+  // 4) 后续 hold-design 撤回、错 SHA 标记、伪 bot 或不完整分页均拒绝
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: String(issueNumber), 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: buildApi({
+        mergedBy: { type: 'Bot', login: 'github-actions[bot]' },
+        designComments: [
+          { id: 10, user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- tri-agent-auto:design_merge_to_code -->\nrelayed' },
+          { id: 11, user: { type: 'Bot', login: 'github-actions[bot]' }, body: `<!-- tri-agent-auto:design_auto_merge:${designSha} -->\nmerged` },
+        ],
+        issueComments: [
+          { id: 21, user: { type: 'User', login: 'zxq1002' }, body: '/tri-agent auto-merge-design' },
+          { id: 22, user: { type: 'User', login: 'zxq1002' }, body: '/tri-agent hold-design' },
+        ],
+      }),
+    }),
+    /hold-design/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: String(issueNumber), 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: buildApi({
+        mergedBy: { type: 'Bot', login: 'github-actions[bot]' },
+        designComments: [
+          { id: 10, user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- tri-agent-auto:design_merge_to_code -->\nrelayed' },
+          { id: 11, user: { type: 'Bot', login: 'github-actions[bot]' }, body: `<!-- tri-agent-auto:design_auto_merge:${SHA_C} -->\nwrong` },
+        ],
+        issueComments: [{ id: 21, user: { type: 'User', login: 'zxq1002' }, body: '/tri-agent auto-merge-design' }],
+      }),
+    }),
+    /缺少与原 head 匹配的机器人合并登记/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: String(issueNumber), 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: buildApi({
+        mergedBy: { type: 'User', login: 'github-actions[bot]' }, // 伪装 type: User 的同名用户
+      }),
+    }),
+    /合并者未获授权/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'implement_code', issue: String(issueNumber), 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: buildApi({
+        mergedBy: { type: 'Bot', login: 'github-actions[bot]' },
+        designComments: [
+          { id: 10, user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- tri-agent-auto:design_merge_to_code -->\nrelayed' },
+          { id: 11, user: { type: 'Bot', login: 'github-actions[bot]' }, body: `<!-- tri-agent-auto:design_auto_merge:${designSha} -->\nmerged` },
+        ],
+        requireCompleteFail: true,
+      }),
+    }),
+    /无法在分页上限内确认当前授权/,
+  );
+});
+
+test('§4.2 上游发布接力：dispatchReview 先写评论后派发、ci-fix 进行中步绿放行、滞后重试与伪标记拒绝', async (t) => {
+  const planPath = 'docs/plans/issue-233-demo.md';
+  const { dir, contextOut, existingDir } = setupWorkspace(t, { withPlan: true, planPath });
+  const prNumber = 244;
+  const headSha = SHA_A;
+
+  // 1) dispatchReview: 评论失败零派发；成功后写唯一结构化标记并传 upstream_comment_id
+  const postedComments = [];
+  const dispatched = [];
+  const failingApi = {
+    async commentIssue() { throw new Error('GitHub 评论失败'); },
+    async dispatchWorkflow() { throw new Error('评论失败后不应触发 review_pr'); },
+  };
+  await assert.rejects(
+    () => dispatchReview({ pr: String(prNumber), sha: headSha, issue: '233', 'run-id': '701', 'run-attempt': '1', 'ci-fix': true, 'ci-recheck': true }, { api: failingApi }),
+    /GitHub 评论失败/,
+  );
+
+  const okDispatchApi = {
+    async commentIssue(target, body) {
+      const id = 888001 + postedComments.length;
+      postedComments.push({ id, target, body });
+      return { id };
+    },
+    async dispatchWorkflow(wf, ref, inputs) {
+      dispatched.push({ wf, ref, inputs });
+    },
+  };
+  await dispatchReview({ pr: String(prNumber), sha: headSha, issue: '233', 'run-id': '701', 'run-attempt': '2', 'ci-fix': true, 'ci-recheck': true }, { api: okDispatchApi });
+  assert.equal(postedComments.length, 1);
+  assert.equal(dispatched.length, 1);
+  assert.deepEqual(dispatched[0].inputs, {
+    action: 'review_pr',
+    pr_number: String(prNumber),
+    upstream_comment_id: '888001',
+    ci_recheck: 'true',
+  });
+  const parsedMarker = parseUpstreamDispatchMarkers(postedComments[0].body);
+  assert.equal(parsedMarker.invalidCount, 0);
+  assert.deepEqual(parsedMarker.markers, [{
+    upstream_run_id: 701,
+    upstream_run_attempt: 2,
+    source: 'ci-fix',
+    pr_number: prNumber,
+    head_sha: headSha,
+  }]);
+
+  // 2) prepare(review_pr) 核验上游状态（含 ci-fix Job 仍 in_progress、步骤传播短暂滞后与各种伪造/漂移拒绝）
+  withEnv(t, {
+    GITHUB_WORKSPACE: dir,
+    GITHUB_REPOSITORY: REPO,
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITHUB_REF: 'refs/heads/main',
+    GITHUB_ACTOR: 'github-actions[bot]',
+    GITHUB_TRIGGERING_ACTOR: 'github-actions[bot]',
+    GITHUB_OUTPUT: undefined,
+  });
+
+  let jobPolls = 0;
+  const designPr = makePull({
+    number: 238,
+    state: 'closed',
+    phase: 'design',
+    builder: 'antigravity',
+    issueNumber: 233,
+    branch: 'design/issue-233-demo',
+    planPath,
+    sha: SHA_B,
+    mergedAt: '2026-12-15T00:00:00Z',
+    mergeCommitSha: SHA_C,
+  });
+  const makeUpstreamApi = ({
+    commentUser = { type: 'Bot', login: 'github-actions[bot]' },
+    commentIssueUrl = `https://api.github.com/repos/${REPO}/issues/${prNumber}`,
+    commentCreatedAt = '2026-12-15T02:01:00Z',
+    commentBody = postedComments[0].body,
+    commitAuthor = { name: 'tri-agent[bot]', email: 'tri-agent[bot]@users.noreply.github.com' },
+    runAttempt = 2,
+    runPath = '.github/workflows/tri-agent-dev.yml',
+    runCreatedAt = '2026-12-15T02:00:00Z',
+    runConclusion = null,
+    jobsFn = null,
+  } = {}) => ({
+    async getPull(n) { return n === 238 ? designPr : makePull({ number: prNumber, sha: headSha, planPath }); },
+    async getIssue() { return { number: 233, title: 'Demo', state: 'open', body: 'ok' }; },
+    async getIssueComment() {
+      return { id: 888001, user: commentUser, issue_url: commentIssueUrl, created_at: commentCreatedAt, body: commentBody };
+    },
+    async getCommit() { return { sha: headSha, commit: { author: commitAuthor } }; },
+    async getWorkflowRunFresh() {
+      return {
+        id: 701,
+        run_attempt: runAttempt,
+        path: runPath,
+        event: 'workflow_dispatch',
+        head_branch: 'main',
+        repository: { full_name: REPO },
+        actor: { login: 'zxq1002' },
+        triggering_actor: { login: 'zxq1002' },
+        conclusion: runConclusion,
+        created_at: runCreatedAt,
+      };
+    },
+    async listWorkflowRunAttemptJobs() {
+      if (jobsFn) return jobsFn();
+      jobPolls += 1;
+      if (jobPolls === 1) {
+        // 模拟首次读取时步骤状态尚在 propagation 中
+        return [
+          { name: 'prepare', status: 'completed', conclusion: 'success' },
+          { name: 'publish CI fix', status: 'in_progress', conclusion: null, steps: [{ name: '校验反作弊红线、推送 CI 自修并刷新 CI', status: 'in_progress', conclusion: null }] },
+        ];
+      }
+      return [
+        { name: 'prepare', status: 'completed', conclusion: 'success' },
+        {
+          name: 'publish CI fix',
+          status: 'in_progress', // 允许在后续派发步骤仍为 in_progress
+          conclusion: null,
+          steps: [{ name: '校验反作弊红线、推送 CI 自修并刷新 CI', status: 'completed', conclusion: 'success' }],
+        },
+      ];
+    },
+    async listPullCommits() { return []; },
+    async listPullsForCommit() { return [designPr]; },
+    async listClosedPulls() { return [designPr]; },
+    async findReceipt({ phase, reviewer }) {
+      if (phase === 'design') {
+        return {
+          ok: true,
+          receipt: {
+            schema: 2, pr_number: 238, issue_number: 233, phase: 'design',
+            checked_out_sha: SHA_B, builder: 'antigravity', reviewer, verdict: 'APPROVE',
+            blocking: [], suggestions: [], run_id: 1,
+          },
+          artifact: { id: 1, created_at: '2026-12-15T00:00:00Z' },
+        };
+      }
+      return { ok: false };
+    },
+  });
+
+  // ci-fix：第 1 次查步骤未落盘，第 2 次步绿 + Job in_progress 放行
+  await prepare(
+    { action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir },
+    { api: makeUpstreamApi(), upstreamRetryAttempts: 3, upstreamRetryMs: 0 },
+  );
+  assert.equal(jobPolls, 2);
+
+  // revision：publish revision completed + success 放行（code 需带 ci_recheck=true）
+  const revMarkerBody = `rev\n\n${renderUpstreamDispatchMarker({ upstream_run_id: 701, upstream_run_attempt: 2, source: 'revision', pr_number: prNumber, head_sha: headSha })}`;
+  await prepare(
+    { action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir },
+    {
+      api: makeUpstreamApi({
+        commentBody: revMarkerBody,
+        jobsFn: () => [
+          { name: 'prepare', status: 'completed', conclusion: 'success' },
+          { name: 'publish revision', status: 'completed', conclusion: 'success' },
+        ],
+      }),
+    },
+  );
+
+  // 负向用例逐一拒绝
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'context-out': contextOut, 'existing-dir': existingDir }, { api: makeUpstreamApi() }),
+    /必须提供正整数 upstream_comment_id/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'full-review': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, { api: makeUpstreamApi() }),
+    /禁止启用 full_review/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: makeUpstreamApi({ commentUser: { type: 'User', login: 'zxq1002' } }),
+    }),
+    /不是 github-actions\[bot\] 所写/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: makeUpstreamApi({ commentIssueUrl: `https://api.github.com/repos/${REPO}/issues/999` }),
+    }),
+    /不属于本仓 PR/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: makeUpstreamApi({ commentBody: `${postedComments[0].body}\n${renderUpstreamDispatchMarker({ upstream_run_id: 702, upstream_run_attempt: 1, source: 'ci-fix', pr_number: prNumber, head_sha: headSha })}` }),
+    }),
+    /唯一合法/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: makeUpstreamApi({ runAttempt: 3 }),
+    }),
+    /旧 attempt/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: makeUpstreamApi({ commitAuthor: { name: 'someone', email: 'someone@example.invalid' } }),
+    }),
+    /tri-agent\[bot\]/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: makeUpstreamApi({ commentCreatedAt: '2026-12-15T01:59:59Z' }),
+    }),
+    /时间顺序不合法/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, {
+      api: makeUpstreamApi({
+        jobsFn: () => [
+          { name: 'prepare', status: 'completed', conclusion: 'success' },
+          { name: 'publish CI fix', status: 'completed', conclusion: 'failure', steps: [{ name: '校验反作弊红线、推送 CI 自修并刷新 CI', status: 'completed', conclusion: 'failure' }] },
+        ],
+      }),
+    }),
+    /conclusion|failure/i,
+  );
+
+  // 人工触发 review_pr 禁止传入 upstream_comment_id 或 ci_recheck
+  withEnv(t, { GITHUB_ACTOR: 'zxq1002', GITHUB_TRIGGERING_ACTOR: 'zxq1002' });
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'upstream-comment-id': '888001', 'context-out': contextOut, 'existing-dir': existingDir }, { api: makeUpstreamApi() }),
+    /禁止传入 upstream_comment_id/,
+  );
+  await assert.rejects(
+    () => prepare({ action: 'review_pr', pr: String(prNumber), 'ci-recheck': 'true', 'context-out': contextOut, 'existing-dir': existingDir }, { api: makeUpstreamApi() }),
+    /禁止启用 ci_recheck/,
+  );
+});
+
+test('archive：head 漂移或 published-sha 不符时停止自动修订并拒绝生成 revision-request.json', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tri-archive-drift-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  withEnv(t, { GITHUB_RUN_ID: '12345', GITHUB_OUTPUT: join(dir, 'gha.out') });
+  const raw = join(dir, 'raw');
+  const existing = join(dir, 'existing');
+  mkdirSync(raw, { recursive: true });
+  mkdirSync(existing, { recursive: true });
+  const base = { schema: 2, pr_number: 244, issue_number: 233, phase: 'code', checked_out_sha: SHA_A, builder: 'opencode', run_id: 12345, run_attempt: 1, suggestions: [] };
+  writeFileSync(join(raw, 'review-codex.json'), JSON.stringify({ ...base, reviewer: 'codex', verdict: 'REQUEST_CHANGES', blocking: [{ location: 'src/a.js:1', detail: 'fix' }] }));
+  writeFileSync(join(raw, 'review-antigravity.json'), JSON.stringify({ ...base, reviewer: 'antigravity', verdict: 'APPROVE', blocking: [] }));
+
+  const args = {
+    action: 'implement_code', phase: 'code', builder: 'opencode', pr: '244', sha: SHA_A, issue: '233', round: '1',
+    'review-run-attempt': '1', 'raw-dir': raw, 'existing-dir': existing, 'out-dir': join(dir, 'out'),
+    'comment-out': join(dir, 'comment.md'), 'summary-out': join(dir, 'summary.json'),
+    'revision-out': join(dir, 'revision.json'), 'max-revisions': '2', 'revisions-used': '0', 'run-url': 'https://x',
+  };
+
+  archive({ ...args, 'published-sha': SHA_B }, { livePr: { state: 'open', head: { sha: SHA_A } } });
+  let summary = JSON.parse(readFileSync(args['summary-out'], 'utf8'));
+  assert.equal(summary.revise, false);
+  assert.equal(summary.head_drifted, true);
+  assert.equal(existsSync(args['revision-out']), false);
+  assert.match(readFileSync(args['comment-out'], 'utf8'), /HEAD 漂移/);
+
+  archive(args, { livePr: { state: 'open', head: { sha: SHA_C } } });
+  summary = JSON.parse(readFileSync(args['summary-out'], 'utf8'));
+  assert.equal(summary.revise, false);
+  assert.equal(summary.head_drifted, true);
+  assert.equal(existsSync(args['revision-out']), false);
+});
+
+test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入契约核验', (t) => {
+  const workflow = readFileSync(new URL('../.github/workflows/tri-agent-dev.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /upstream_comment_id:/);
+  assert.match(workflow, /expected_start_sha: \$\{\{ steps\.prepare\.outputs\.expected_start_sha \}\}/);
+  assert.match(workflow, /EXPECTED_START_SHA: \$\{\{ needs\.prepare\.outputs\.expected_start_sha \}\}/);
+  assert.match(workflow, /运行 Builder 原地修订（\$\{\{ needs\.prepare\.outputs\.builder \}\}，\$\{\{ needs\.prepare\.outputs\.phase \}\}）/);
+  assert.match(workflow, /scripts\/ci\/builder-test-session\.py/);
+  assert.match(workflow, /git show "\$ref:scripts\/ci\/builder-test-session\.py" > "\$RUNNER_TEMP\/control\/builder-test-session\.py"/);
+  assert.match(workflow, /--builder-test-stage build/);
+  assert.match(workflow, /--builder-test-stage revise/);
+  assert.match(workflow, /--verify-head/);
+
+  // ci-fix 与 review 不得开启本地测试注入
+  const ciFixJob = workflow.slice(workflow.indexOf('\n  ci-fix:'), workflow.indexOf('\n  publish-ci-fix:'));
+  const reviewJob = workflow.slice(workflow.indexOf('\n  review:'), workflow.indexOf('\n  archive:'));
+  assert.doesNotMatch(ciFixJob, /--builder-test-stage/);
+  assert.doesNotMatch(reviewJob, /--builder-test-stage/);
+
+  // 提示词渲染：disabled vs enabled 无残留占位符且规则互斥
+  const dir = mkdtempSync(join(tmpdir(), 'tri-dev-prompt-mode-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ctxFile = join(dir, 'context.json');
+  writeFileSync(ctxFile, JSON.stringify({
+    repo: REPO,
+    issue_number: 233,
+    issue_title: 'Test Prompt',
+    issue_body: 'body',
+    phase: 'code',
+    builder: 'opencode',
+    branch: 'feat/issue-233-test',
+    plan_path: null,
+    project_version: '1.65.2',
+    today: '2026-12-15',
+  }));
+  const tpl = new URL('../.github/prompts/dev.md', import.meta.url);
+  const outDisabled = join(dir, 'disabled.md');
+  const outEnabled = join(dir, 'enabled.md');
+  renderPrompt({ template: tpl, context: ctxFile, out: outDisabled, 'builder-test-mode': 'disabled' });
+  renderPrompt({ template: tpl, context: ctxFile, out: outEnabled, 'builder-test-mode': 'enabled' });
+
+  const disabledText = readFileSync(outDisabled, 'utf8');
+  const enabledText = readFileSync(outEnabled, 'utf8');
+  assert.doesNotMatch(disabledText, /\{\{[A-Z0-9_]+\}\}/);
+  assert.doesNotMatch(enabledText, /\{\{[A-Z0-9_]+\}\}/);
+  assert.match(disabledText, /最终总结中说明“测试由 CI 执行”即可/);
+  assert.doesNotMatch(disabledText, /builder_test/);
+  assert.match(enabledText, /builder_test/);
+  assert.match(enabledText, /严禁.*直接运行/);
+});

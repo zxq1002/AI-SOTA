@@ -183,6 +183,70 @@ export function hasDesignConvergeCandidate({ comments, headSha, approvers }) {
   });
 }
 
+export function isActionsBot(user) {
+  return Boolean(user && user.type === 'Bot' && user.login === 'github-actions[bot]');
+}
+
+export const UPSTREAM_DISPATCH_PREFIX = '<!-- tri-agent-dispatch-review:';
+const UPSTREAM_DISPATCH_MARKER_RE = /<!-- tri-agent-dispatch-review:([^\n]*?) -->/g;
+const UPSTREAM_DISPATCH_KEYS = ['upstream_run_id', 'upstream_run_attempt', 'source', 'pr_number', 'head_sha'];
+
+function isValidUpstreamDispatchPayload(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const keys = Object.keys(obj);
+  if (keys.length !== UPSTREAM_DISPATCH_KEYS.length || !UPSTREAM_DISPATCH_KEYS.every((key) => Object.hasOwn(obj, key))) {
+    return false;
+  }
+  return Number.isSafeInteger(obj.upstream_run_id) && obj.upstream_run_id > 0
+    && Number.isSafeInteger(obj.upstream_run_attempt) && obj.upstream_run_attempt > 0
+    && (obj.source === 'revision' || obj.source === 'ci-fix')
+    && Number.isSafeInteger(obj.pr_number) && obj.pr_number > 0
+    && typeof obj.head_sha === 'string' && COMMIT_SHA_RE.test(obj.head_sha);
+}
+
+/** 渲染上游发布触发 review_pr 的唯一结构化登记标记。 */
+export function renderUpstreamDispatchMarker(payload) {
+  if (!isValidUpstreamDispatchPayload(payload)) {
+    throw new Error('上游接力登记标记字段无效');
+  }
+  const ordered = {
+    upstream_run_id: payload.upstream_run_id,
+    upstream_run_attempt: payload.upstream_run_attempt,
+    source: payload.source,
+    pr_number: payload.pr_number,
+    head_sha: payload.head_sha,
+  };
+  return `${UPSTREAM_DISPATCH_PREFIX}${JSON.stringify(ordered)} -->`;
+}
+
+/** 解析评论正文中的上游发布接力登记标记，区分合法标记与损坏标记数量。 */
+export function parseUpstreamDispatchMarkers(body) {
+  const text = String(body || '');
+  const markers = [];
+  let invalidCount = 0;
+  let matchedCount = 0;
+  for (const match of text.matchAll(UPSTREAM_DISPATCH_MARKER_RE)) {
+    matchedCount += 1;
+    let parsed;
+    try {
+      parsed = JSON.parse(match[1].trim());
+    } catch {
+      invalidCount += 1;
+      continue;
+    }
+    if (!isValidUpstreamDispatchPayload(parsed)) {
+      invalidCount += 1;
+      continue;
+    }
+    markers.push(parsed);
+  }
+  const prefixCount = text.split(UPSTREAM_DISPATCH_PREFIX).length - 1;
+  if (prefixCount > matchedCount) {
+    invalidCount += prefixCount - matchedCount;
+  }
+  return { markers, invalidCount };
+}
+
 export function renderManagedMarker(marker) {
   const ordered = {
     schema: MANAGED_SCHEMA,
@@ -699,8 +763,22 @@ export class GitHubApi {
     return run;
   }
 
+  async getWorkflowRunFresh(id) {
+    const run = await this.request('GET', `/repos/${this.repo}/actions/runs/${id}`);
+    this.workflowRunCache.set(String(id), run);
+    return run;
+  }
+
   async getIssue(number) {
     return this.request('GET', `/repos/${this.repo}/issues/${number}`);
+  }
+
+  async getIssueComment(commentId) {
+    return this.request('GET', `/repos/${this.repo}/issues/comments/${commentId}`);
+  }
+
+  async getCommit(sha) {
+    return this.request('GET', `/repos/${this.repo}/commits/${sha}`);
   }
 
   async listCommitStatuses(sha) {
@@ -875,9 +953,25 @@ export class GitHubApi {
       const data = await this.request('GET', `/repos/${this.repo}/actions/runs/${runId}/jobs?per_page=100&page=${page}`);
       const rows = Array.isArray(data?.jobs) ? data.jobs : [];
       out.push(...rows);
-      if (rows.length < 100) break;
+      if (rows.length < 100) return out;
     }
-    return out;
+    throw new Error(`工作流运行 ${runId} 的 Job 列表超出分页上限`);
+  }
+
+  async listWorkflowRunAttemptJobs(runId, attempt) {
+    const out = [];
+    for (let page = 1; page <= 5; page++) {
+      const data = await this.request('GET', `/repos/${this.repo}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
+      const rows = Array.isArray(data?.jobs) ? data.jobs : [];
+      out.push(...rows);
+      if (rows.length < 100) {
+        if (Number.isInteger(data?.total_count) && data.total_count > out.length) {
+          throw new Error(`工作流运行 ${runId}#${attempt} 的 Job 列表不完整`);
+        }
+        return out;
+      }
+    }
+    throw new Error(`工作流运行 ${runId}#${attempt} 的 Job 列表超出分页上限`);
   }
 
   async downloadJobLogs(jobId) {
