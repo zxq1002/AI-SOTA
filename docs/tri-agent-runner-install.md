@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
 > 适用项目版本 v1.66.0 · 更新日期 2026-12-16 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.3.1 · 修订日期 2026-12-16
+> 手册版本 v1.3.2 · 修订日期 2026-12-16
 
 ## 1. 准备主机和仓库
 
@@ -157,7 +157,19 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 自测串行执行，优先检查语法（30 秒）和相关单文件（180 秒），按需运行全量（1,200 秒）。同一快照全量超时后记录结果并交正式 CI，不原样重跑。MCP 与桥接调用上限为 1,500 秒，取消仍限 10 秒，会话期限不变。Dockerfile 变动后，须待主干构建并审入与新指纹匹配的镜像锁再启用，禁止将旧 digest 配上新指纹。
 
-1. **安装核验前固定文件**：经管理员授权后，从审定的候选提交核对文件 SHA-256 并安装 `root:root` 且不可由 `ai-sota-runner` 写入的副本（`/usr/local/bin/ai-sota-test` `0755`、`/usr/local/lib/ai-sota-test/{fingerprint.py,mcp.py}` `0755`、`ai-sota-test.socket` 与 `ai-sota-test@.service` 到 `/etc/systemd/system/`），同时创建 `0600` `/etc/ai-sota-test/config.json`（固定 `repo`、`runner_id`、`runner_name`、`checkout_root`、`allowed_maintainers`、`enabled_seats`、`allowed_workflow_sha256`、`enabled_at`），逐级核实父目录均为 `root:root` 独占写入。
+启动 socket 前，systemd 创建权限为 `0700` 的状态目录和 Docker 客户端配置目录，再执行阻塞式 `--cleanup`。对账失败时禁止开始监听。每个连接的服务启动前与停止后使用 `--cleanup-if-idle`，仅当其他任务持锁时跳过本次清理。实际执行仍须取得独占锁并对账，锁忙返回 `BUSY`，清理失败保留账本。
+
+管理员可在主机配置中按正整数字节数调整以下初始阈值。创建任务前和创建容器前各查一次，余量低于阈值或无法读取时返回 `RESOURCE_UNAVAILABLE`。试装时按实测并发峰值复核这些值。
+
+| 配置键 | 默认值 | 观测位置 |
+|---|---|---|
+| `min_free_bytes` | 512 MiB | 状态目录与 `docker info` 返回的 DockerRootDir 所在文件系统，各自检查 |
+| `min_available_bytes` | 256 MiB | 宿主 `/proc/meminfo` 的 MemAvailable |
+| `min_runner_free_bytes` | 64 MiB | `/sys/fs/cgroup/system.slice/ai-sota-runner.service` 的 memory.max 减 memory.current，要求有限上限 |
+
+管理员在受限 journal 中核对 `handshake`、`run`、`cleanup` 三类 JSON 记录。按 run_id、run_attempt 和 seq 关联握手匿名额度、各项测试退出状态、耗时、快照与镜像摘要。核对限流、取消、清理失败及忙时跳过记录，确认日志无测试正文和凭据。当前 Job 日志仅保留原有会话汇总。
+
+1. **安装核验前固定文件**：经管理员授权后，从审定的候选提交核对文件 SHA-256 并安装 `root:root` 且不可由 `ai-sota-runner` 写入的副本（`/usr/local/bin/ai-sota-test` `0755`、`/usr/local/lib/ai-sota-test/{fingerprint.py,diagnostics.py,mcp.py}` `0755`、`ai-sota-test.socket` 与 `ai-sota-test@.service` 到 `/etc/systemd/system/`），同时创建 `0600` `/etc/ai-sota-test/config.json`（固定 `repo`、`runner_id`、`runner_name`、`checkout_root`、`allowed_maintainers`、`enabled_seats`、`allowed_workflow_sha256`、`enabled_at`），逐级核实父目录均为 `root:root` 独占写入。
 2. **启用与状态核验**：`sudo systemctl daemon-reload && sudo systemctl enable --now ai-sota-test.socket`，确认 `/run/ai-sota-test` 为 `root:ai-sota-runner`、权限 `0750`，首个连接退出后 Runner 仍可重新连接。确认 `/run/ai-sota-test/control.sock` 属主为 `root:ai-sota-runner` 且权限为 `0660`；确认原 `ai-sota-runner.service` 无新增 drop-in、无 sudoers、无附加组且继续拦截 direct Docker API，随后以实际 `workflow_dispatch` 任务（OpenCode code build/revise）核对握手、容器 UID 1000 能读取只读快照、容器 cgroup 峰值，以及准备阶段取消、依赖失配和异常退出后的任务目录、容器与账本均已清理。模板使用系统服务默认 root 身份，避免在 ora2 的 systemd 259 下显式指定用户导致 CAP_SETUID 缺失。须确认子进程可清空附加组并切换至 Runner UID/GID，禁止回退为 root 读取工作区。模板服务启用 NoNewPrivileges、内核参数与模块保护、控制组只读、实时调度和执行域限制。试装时确认降权采集、无代理 HTTPS 和 Docker CLI 正常，镜像拉取超时回执保留快照、依赖及镜像摘要。核查按 ID 回收后按名称复查时 Docker 29 的小写缺失提示能正确清账，其他查询错误仍保留账本。按方案 §7 在本片验收前记录这些实机证据。
 3. **撤销顺序**：维护者先暂停新派发，停止并禁用 `ai-sota-test.socket`，枚举并停止全部 `ai-sota-test@*.service` 实例；运行 `sudo python3 -I /usr/local/bin/ai-sota-test --cleanup` 核对账本与残余容器清零（保留无关容器），移除两份 unit、socket、`/usr/local/bin/ai-sota-test`、`/usr/local/lib/ai-sota-test/` 与 `/etc/ai-sota-test/config.json`，执行 `sudo systemctl daemon-reload` 并重跑 `sudo ai-sota-runner verify` 确认原有隔离与订阅无退化。
 

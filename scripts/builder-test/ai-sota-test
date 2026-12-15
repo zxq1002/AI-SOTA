@@ -4,7 +4,7 @@ AI-SOTA 自托管 Runner 受控隔离测试包装入口（纯 Python 3 标准库
 
 安全与架构约定：
 1. 由 systemd socket 激活（Accept=yes，StandardInput/Output=socket），以 root 运行并独占访问系统 Docker；
-2. 严禁从环境变量或 CLI 参数读取伪造路径/配置覆盖；生产入口只认固定系统路径与 --cleanup；
+2. 严禁从环境变量或 CLI 参数读取伪造路径/配置覆盖；生产入口只认固定系统路径与两种清理模式；
 3. 握手仅接收正整数 run_id 与 run_attempt，校验对端 UID 与 pidfd，用匿名 REST 有界复核 GitHub Actions
    运行/workflow 摘要/进行中任务及步骤，并绑定本机连接与单调时钟期限；
 4. 采集阶段若以 root 运行则降权至非特权固定 UID/GID 只读子进程逐级 O_NOFOLLOW 读取快照，父进程强制数量与体积上限；
@@ -92,9 +92,11 @@ CONTAINER_TMP_TMPFS = "/tmp:rw,exec,nosuid,nodev,size=128m,uid=1000,gid=1000"
 MAX_SNAPSHOT_FILES = 10_000
 MAX_SNAPSHOT_FILE_BYTES = 32 * 1024 * 1024
 MAX_SNAPSHOT_TOTAL_BYTES = 256 * 1024 * 1024
-MAX_CAPTURED_OUTPUT_BYTES = 64 * 1024
-MAX_SUMMARY_CHARS = 12 * 1024
 MIN_DISK_FREE_BYTES = 512 * 1024 * 1024
+MIN_AVAILABLE_BYTES = 256 * 1024 * 1024
+MIN_RUNNER_FREE_BYTES = 64 * 1024 * 1024
+MEMINFO = Path("/proc/meminfo")
+RUNNER_CGROUP = Path("/sys/fs/cgroup/system.slice/ai-sota-runner.service")
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -143,42 +145,46 @@ EXCLUDED_DIR_NAMES = frozenset(
         ".gemini",
         ".config",
         ".ssh",
+        ".idea",
+        ".vscode",
     }
 )
 EXCLUDED_FILE_NAMES = frozenset(
-    {".DS_Store", ".sensitive-words", ".deploy.env", "site.local.json"}
+    {".DS_Store", ".sensitive-words", ".deploy.env", "deploy.env", "site.local.json"}
 )
 EXCLUDED_REL_PATHS = frozenset({"public/vendor", "deploy/deploy.env", "deploy/site.local.json"})
-EXCLUDED_SUFFIXES = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".log", ".pem", ".key", ".p12", ".pfx")
+EXCLUDED_SUFFIXES = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".log", ".pem", ".key", ".p12", ".pfx",
+                     ".htm", ".html", ".pdf", ".doc", ".docx", ".pptx", ".xlsx", ".swp")
 
-ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
-SECRET_PATTERNS = (
-    (re.compile(r"(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,})"), "[已脱敏:GitHub令牌]"),
-    (re.compile(r"\b(sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,})\b"), "[已脱敏:API密钥]"),
-    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE), r"\1[已脱敏]"),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----"), "[已脱敏:私钥]"),
+# 与 scripts/check-sensitive.mjs 的 isProjectDoc 保持一致，不加载工作区脚本。
+PUBLIC_DOC = re.compile(
+    r"(?:(?:README|CHANGELOG|SECURITY|CONTRIBUTING|public/fonts/README|src/content/report-format-spec)"
+    r"|(?:docs|docs/plans|\.github/prompts)/[^/]+)\.md"
 )
 
 # Linux SO_PEERCRED 常量
 SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 
 
-def _load_fingerprint_module() -> Any:
-    candidates = [
-        Path(__file__).resolve().parent / "fingerprint.py",
-        PROD_MODULE_DIR / "fingerprint.py",
-    ]
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("ai_sota_builder_fingerprint", path)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-    raise RuntimeError("未找到受控 fingerprint.py 模块")
+def _load_module(name: str) -> Any:
+    here = Path(__file__).resolve().parent
+    # 安装后只从专用模块目录加载，不搜索 /usr/local/bin 下的其他程序。
+    directory = PROD_MODULE_DIR if here == Path("/usr/local/bin") else here
+    path = directory / f"{name}.py"
+    if path.is_file():
+        spec = importlib.util.spec_from_file_location(f"ai_sota_builder_{name}", path)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise RuntimeError(f"未找到受控 {name}.py 模块")
 
 
-fingerprint = _load_fingerprint_module()
+fingerprint = _load_module("fingerprint")
+diagnostics = _load_module("diagnostics")
+MAX_CAPTURED_OUTPUT_BYTES = diagnostics.MAX_CAPTURED_OUTPUT_BYTES
+MAX_SUMMARY_CHARS = diagnostics.MAX_SUMMARY_CHARS
+sanitize_test_output = diagnostics.sanitize_test_output
 
 
 # ---------------------------------------------------------------------------
@@ -220,6 +226,8 @@ class HostConfig:
     docker_host: str = PROD_DOCKER_HOST
     docker_config: Path = Path(PROD_DOCKER_CONFIG)
     min_free_bytes: int = MIN_DISK_FREE_BYTES
+    min_available_bytes: int = MIN_AVAILABLE_BYTES
+    min_runner_free_bytes: int = MIN_RUNNER_FREE_BYTES
     step_poll_retries: int = STEP_POLL_MAX_RETRIES
     step_poll_delay_sec: float = STEP_POLL_DELAY_SEC
 
@@ -269,7 +277,17 @@ class HostConfig:
             or allowed_gid < 0
         ):
             raise WrapperError("CONFIG_INVALID", "配置 allowed_uid/allowed_gid 无效")
+
+        def threshold(key: str, default: int) -> int:
+            value = raw.get(key, default)
+            if not _is_positive_int(value):
+                raise WrapperError("CONFIG_INVALID", f"{key} 必须为正整数字节数")
+            return value
+
         return cls(
+            min_free_bytes=threshold("min_free_bytes", MIN_DISK_FREE_BYTES),
+            min_available_bytes=threshold("min_available_bytes", MIN_AVAILABLE_BYTES),
+            min_runner_free_bytes=threshold("min_runner_free_bytes", MIN_RUNNER_FREE_BYTES),
             repo=repo,
             runner_id=runner_id,
             runner_name=runner_name,
@@ -586,6 +604,7 @@ def verify_handshake_admission(
     wall_now: Callable[[], datetime] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     handshake_start: float | None = None,
+    budget: RestBudget | None = None,
 ) -> SessionAdmission:
     if set(handshake.keys()) != {"type", "run_id", "run_attempt"} or handshake.get("type") != "handshake":
         raise WrapperError("ADMISSION_DENIED", "握手字段必须仅包含 type='handshake'、正整数 run_id 与 run_attempt")
@@ -597,7 +616,7 @@ def verify_handshake_admission(
     start_mono = clock() if handshake_start is None else handshake_start
     now_utc = wall_now() if wall_now else datetime.now(timezone.utc)
     now_mono = clock()
-    budget = RestBudget(max_requests=HANDSHAKE_REST_MAX_CALLS, deadline_mono=start_mono + HANDSHAKE_TIMEOUT_SEC, clock=clock)
+    budget = budget or RestBudget(max_requests=HANDSHAKE_REST_MAX_CALLS, deadline_mono=start_mono + HANDSHAKE_TIMEOUT_SEC, clock=clock)
     enabled_dt = _parse_iso8601_utc(config.enabled_at)
 
     # 1) 读取 run 元数据
@@ -730,17 +749,22 @@ def verify_handshake_admission(
 def _is_excluded_name(name: str) -> bool:
     if name in EXCLUDED_FILE_NAMES or name in EXCLUDED_DIR_NAMES:
         return True
-    if name == ".env" or name.startswith(".env."):
+    if name == ".env" or name.startswith((".env.", ".api-key.", "id_rsa", "id_ed25519")):
         return True
     return name.lower().endswith(EXCLUDED_SUFFIXES)
 
 
+def _is_private_file(rel: str) -> bool:
+    return (rel in EXCLUDED_REL_PATHS or rel.endswith("/.npmrc")
+            or (rel.lower().endswith(".md") and not PUBLIC_DOC.fullmatch(rel)))
+
+
 def _is_allowed_rel_path(rel_path: str) -> bool:
-    if rel_path in EXCLUDED_REL_PATHS:
+    if _is_private_file(rel_path) or rel_path.startswith("public/vendor/"):
         return False
     parts = rel_path.split("/")
     for part in parts:
-        if _is_excluded_name(part):
+        if part in ("", ".", "..") or _is_excluded_name(part):
             return False
     if len(parts) == 1:
         return parts[0] in ALLOWED_ROOT_FILES
@@ -828,7 +852,7 @@ def _scan_checkout_records(
                 # FIFO、设备、套接字等特殊文件，哪怕放在白名单之外也坚决在进入容器前拒收（仅排除 .git 等已知目录本身）
                 raise WrapperError("SNAPSHOT_REJECTED", f"拒绝特殊文件（FIFO/设备/套接字）: {rel}")
 
-            if _is_excluded_name(name):
+            if _is_excluded_name(name) or _is_private_file(rel):
                 continue
             if not _is_allowed_rel_path(rel):
                 raise WrapperError("SNAPSHOT_REJECTED", f"未在受控白名单内的根目录文件: {rel}")
@@ -1227,22 +1251,6 @@ def validate_run_op(op: str, path: Any, snapshot_dir: Path | None = None) -> str
     return path
 
 
-def sanitize_test_output(raw_bytes: bytes, *, max_chars: int = MAX_SUMMARY_CHARS) -> tuple[str, bool]:
-    """清洗测试容器输出：去 ANSI/控制符、中和 GitHub Actions 指令、遮罩疑似密钥与限长截断。"""
-    truncated = len(raw_bytes) > MAX_CAPTURED_OUTPUT_BYTES
-    text = raw_bytes[:MAX_CAPTURED_OUTPUT_BYTES].decode("utf-8", errors="replace")
-    text = ANSI_RE.sub("", text)
-    text = "".join(ch for ch in text if ch in ("\n", "\t") or (ord(ch) >= 0x20 and ord(ch) != 0x7F))
-    for pat, repl in SECRET_PATTERNS:
-        text = pat.sub(repl, text)
-    # 中和任何可能伪造 Actions workflow command 的行首/行内 ::token::
-    text = re.sub(r"(^|\s)::(?=[a-zA-Z0-9_-]+)", r"\1[:][: ]", text)
-    if len(text) > max_chars:
-        text = text[-max_chars:]
-        truncated = True
-    return text.strip(), truncated
-
-
 class DefaultDockerRunner:
     """实际调用 /usr/bin/docker（固定隔离环境），与测试替身共享同签名。"""
 
@@ -1294,7 +1302,29 @@ def _write_ledger(path: Path, data: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-def reconcile_ledgers(config: HostConfig, docker: Any) -> list[str]:
+def run_target(req: dict[str, Any]) -> dict[str, str | None]:
+    op, path = req.get("op"), req.get("path")
+    try:
+        validate_run_op(op, path)
+    except WrapperError:
+        return {"op": op if isinstance(op, str) and op in SAFE_OP_SET else None, "path": None}
+    return {"op": op, "path": diagnostics.clean_text(path, 1024)[0] if path else None}
+
+
+def audit(event: str, **fields: Any) -> None:
+    # 只传固定字段，不记录诊断正文、请求 ID 或原始请求。
+    line = json.dumps({"event": event, **fields}, separators=(",", ":"))
+    try:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+    except OSError:
+        # 日志通道故障不能打断任务回收或改变已核实的退出状态。
+        pass
+
+
+def reconcile_ledgers(
+    config: HostConfig, docker: Any, *, admission: SessionAdmission | None = None, seq: int | None = None,
+) -> list[str]:
     """在 exec.lock 持锁期内对账所有未关闭任务账本：仅按双标签+task_id 精确清理，不碰无关容器。"""
     errors: list[str] = []
     ldir = _ledger_dir(config.state_dir)
@@ -1388,6 +1418,9 @@ def reconcile_ledgers(config: HostConfig, docker: Any) -> list[str]:
             entry_path.unlink(missing_ok=True)
         except OSError as exc:
             errors.append(f"{task_id}: 账本删除失败 ({exc})")
+    audit("cleanup", category="CLEANUP_FAILED" if errors else "OK", errors=len(errors),
+          run_id=admission.run_id if admission else None,
+          run_attempt=admission.run_attempt if admission else None, seq=seq)
     return errors
 
 
@@ -1437,6 +1470,21 @@ class BuilderTestEngine:
             max_file_bytes=MAX_SNAPSHOT_FILE_BYTES,
             max_total_bytes=MAX_SNAPSHOT_TOTAL_BYTES,
         )
+
+    def _check_resources(self, docker_root: Path) -> None:
+        try:
+            for path, label in ((self.config.state_dir, "任务盘"), (docker_root, "Docker 数据盘")):
+                if not path.is_absolute() or self.disk_free_fn(path) < self.config.min_free_bytes:
+                    raise WrapperError("RESOURCE_UNAVAILABLE", f"{label}不可用或空间不足")
+            mem = re.search(r"^MemAvailable:\s+(\d+) kB$", MEMINFO.read_text(), re.M)
+            if not mem or int(mem[1]) * 1024 < self.config.min_available_bytes:
+                raise WrapperError("RESOURCE_UNAVAILABLE", "宿主可用内存不足或未知")
+            maximum = int((RUNNER_CGROUP / "memory.max").read_text())
+            used = int((RUNNER_CGROUP / "memory.current").read_text())
+            if used < 0 or maximum - used < self.config.min_runner_free_bytes:
+                raise WrapperError("RESOURCE_UNAVAILABLE", "Runner 内存余量不足")
+        except (ValueError, OSError) as exc:
+            raise WrapperError("RESOURCE_UNAVAILABLE", "无法核实磁盘或内存余量") from exc
 
     def _ensure_image_ready(self, image_digest: str, expected_deps_hash: str) -> None:
         def inspect_img() -> subprocess.CompletedProcess[bytes]:
@@ -1505,6 +1553,8 @@ class BuilderTestEngine:
             truncated: bool = False,
             cleanup_error: str | None = None,
         ) -> dict[str, Any]:
+            summary, cut = diagnostics.clean_text(summary)
+            cleanup, cut_cleanup = diagnostics.clean_text(cleanup_error or "", diagnostics.MAX_CLEANUP_CHARS)
             return {
                 "type": "run",
                 "ok": ok,
@@ -1517,16 +1567,15 @@ class BuilderTestEngine:
                 "snapshot_sha256": snapshot_sha256,
                 "deps_hash": deps_hash,
                 "image_digest": image_digest,
-                "op": op if isinstance(op, str) else None,
-                "path": path if isinstance(path, str) else None,
+                **run_target(req),
                 "started": started,
                 "exit_code": exit_code,
                 "signal": sig_name,
                 "category": category,
                 "duration_ms": int((self.clock() - t0) * 1000),
-                "truncated": truncated,
+                "truncated": truncated or cut or cut_cleanup,
                 "summary": summary,
-                "cleanup_error": cleanup_error,
+                "cleanup_error": cleanup or None,
             }
 
         def check_active() -> None:
@@ -1559,7 +1608,7 @@ class BuilderTestEngine:
 
             # 先核对 Docker 可用性与历史账本回收
             try:
-                ping = self.docker.run(["info", "--format", "{{.ServerVersion}}"], timeout=10.0)
+                ping = self.docker.run(["info", "--format", "{{.DockerRootDir}}"], timeout=10.0)
                 if ping.returncode != 0:
                     raise WrapperError("DOCKER_UNAVAILABLE", "系统 Docker 服务未就绪")
             except WrapperError as exc:
@@ -1567,7 +1616,7 @@ class BuilderTestEngine:
             except Exception as exc:
                 return base_receipt(ok=False, category="DOCKER_UNAVAILABLE", summary=f"系统 Docker 检查失败: {exc}")
 
-            reconcile_errs = reconcile_ledgers(self.config, self.docker)
+            reconcile_errs = reconcile_ledgers(self.config, self.docker, admission=admission, seq=seq)
             if reconcile_errs:
                 return base_receipt(
                     ok=False,
@@ -1576,11 +1625,10 @@ class BuilderTestEngine:
                 )
 
             try:
-                free_bytes = self.disk_free_fn(self.config.state_dir)
-            except OSError as exc:
-                return base_receipt(ok=False, category="RESOURCE_UNAVAILABLE", summary=f"磁盘余量检查失败: {exc}")
-            if free_bytes < self.config.min_free_bytes:
-                return base_receipt(ok=False, category="RESOURCE_UNAVAILABLE", summary="宿主机可用磁盘空间不足，拒绝启动测试")
+                docker_root = Path(os.fsdecode(ping.stdout.strip()))
+                self._check_resources(docker_root)
+            except WrapperError as exc:
+                return base_receipt(ok=False, category=exc.category, summary=exc.message)
 
             task_id = secrets.token_hex(12)
             task_dir = _tasks_dir(self.config.state_dir) / task_id
@@ -1673,7 +1721,8 @@ class BuilderTestEngine:
             exit_code: int | None = None
             sig_name: str | None = None
             category = "CONTAINER_ERROR"
-            raw_output = b""
+            summary_text = ""
+            truncated = False
             cleanup_err: str | None = None
 
             try:
@@ -1718,6 +1767,8 @@ class BuilderTestEngine:
                     create_args.append(path)
 
                 check_active()
+                # 采集、主干同步及冷拉期间余量可能变化。
+                self._check_resources(docker_root)
                 ledger_data["state"] = "creating"
                 _write_ledger(ledger_file, ledger_data)
                 cproc = self.docker.run(create_args, timeout=20.0)
@@ -1734,34 +1785,26 @@ class BuilderTestEngine:
                 check_active()
                 sproc = self.docker.popen(["start", "-a", container_id])
                 started = True
-                out_chunks: list[bytes] = []
-                err_chunks: list[bytes] = []
-                out_len = 0
-                out_lock = threading.Lock()
+                stdout_tail, stderr_tail = bytearray(), bytearray()
+                dropped = threading.Event()
 
-                def drain(stream: Any, target: list[bytes]) -> None:
-                    nonlocal out_len
+                def drain(stream: Any, target: bytearray) -> None:
                     if stream is None:
                         return
                     try:
-                        while True:
-                            chunk = stream.read(4096)
-                            if not chunk:
-                                break
-                            with out_lock:
-                                room = MAX_CAPTURED_OUTPUT_BYTES * 2 - out_len
-                                if room > 0:
-                                    piece = chunk[:room]
-                                    target.append(piece)
-                                    out_len += len(piece)
+                        while chunk := stream.read(4096):
+                            target.extend(chunk)
+                            if len(target) > MAX_CAPTURED_OUTPUT_BYTES:
+                                del target[:-MAX_CAPTURED_OUTPUT_BYTES]
+                                dropped.set()
                     finally:
                         try:
                             stream.close()
                         except OSError:
                             pass
 
-                t_out = threading.Thread(target=drain, args=(sproc.stdout, out_chunks), daemon=True)
-                t_err = threading.Thread(target=drain, args=(sproc.stderr, err_chunks), daemon=True)
+                t_out = threading.Thread(target=drain, args=(sproc.stdout, stdout_tail), daemon=True)
+                t_err = threading.Thread(target=drain, args=(sproc.stderr, stderr_tail), daemon=True)
                 t_out.start()
                 t_err.start()
 
@@ -1796,7 +1839,11 @@ class BuilderTestEngine:
 
                 t_out.join(timeout=2.0)
                 t_err.join(timeout=2.0)
-                raw_output = b"".join(out_chunks) + (b"\n" + b"".join(err_chunks) if err_chunks else b"")
+                # 预留 stderr 诊断空间，空闲部分留给 stdout 的末尾断言。
+                err, cut_err = sanitize_test_output(bytes(stderr_tail), max_chars=MAX_SUMMARY_CHARS // 3)
+                out, cut_out = sanitize_test_output(bytes(stdout_tail), max_chars=MAX_SUMMARY_CHARS - len(err) - 1)
+                summary_text = "\n".join(filter(None, (out, err)))
+                truncated = dropped.is_set() or cut_out or cut_err or t_out.is_alive() or t_err.is_alive()
 
                 if aborted_reason is not None:
                     category = aborted_reason
@@ -1821,12 +1868,12 @@ class BuilderTestEngine:
                         category = "TEST_FAILED"
             except WrapperError as exc:
                 category = exc.category
-                raw_output = exc.message.encode("utf-8")
+                summary_text = exc.message
             except (OSError, subprocess.SubprocessError) as exc:
                 category = "CONTAINER_ERROR"
-                raw_output = _operation_error(exc).encode("utf-8")
+                summary_text = _operation_error(exc)
             finally:
-                leftover = reconcile_ledgers(self.config, self.docker)
+                leftover = reconcile_ledgers(self.config, self.docker, admission=admission, seq=seq)
                 ledger_file = None
                 if leftover:
                     cleanup_err = "; ".join(leftover)
@@ -1846,7 +1893,6 @@ class BuilderTestEngine:
                 category = "CLEANUP_FAILED"
                 ok = False
 
-            summary_text, truncated = sanitize_test_output(raw_output)
             return base_receipt(
                 ok=ok,
                 category=category,
@@ -1865,31 +1911,51 @@ class BuilderTestEngine:
         finally:
             try:
                 if ledger_file is not None:
-                    errors = reconcile_ledgers(self.config, self.docker)
-                    if errors:
-                        print("[ai-sota-test] 预备阶段回收失败，保留账本", file=sys.stderr)
+                    reconcile_ledgers(self.config, self.docker, admission=admission, seq=seq)
             finally:
                 os.close(lock_fd)
 
     def serve_connection(self, inp: Any, out: Any, peer: PeerBinding) -> int:
         """在单一连接上处理握手、并发请求读取（以支持 run 中取消）、verify_snapshot 与退出回收。"""
         write_lock = threading.Lock()
+        start = self.clock()
+        budget = RestBudget(HANDSHAKE_REST_MAX_CALLS, start + HANDSHAKE_TIMEOUT_SEC, self.clock)
+        handshake: dict[str, Any] = {}
 
         def send(obj: dict[str, Any]) -> None:
+            if obj["type"] == "handshake":
+                audit("handshake", ok=obj["ok"], category=obj.get("category", "OK"),
+                      run_id=handshake.get("run_id") if _is_positive_int(handshake.get("run_id")) else None,
+                      run_attempt=handshake.get("run_attempt") if _is_positive_int(handshake.get("run_attempt")) else None,
+                      builder=obj.get("builder"), stage=obj.get("stage"), rest_calls=budget.used,
+                      rate_remaining=budget.remaining, rate_reset=budget.reset_epoch,
+                      duration_ms=int((self.clock() - start) * 1000))
+            elif obj["type"] == "run":
+                fields = {key: obj.get(key) for key in (
+                    "seq", "ok", "snapshot_sha256", "deps_hash", "image_digest", "started",
+                    "exit_code", "signal", "category", "duration_ms", "truncated",
+                )}
+                audit("run", run_id=admission.run_id, run_attempt=admission.run_attempt,
+                      builder=admission.builder, stage=admission.stage, op=obj.get("op"),
+                      path=obj.get("path"), cleanup_failed=bool(obj.get("cleanup_error")), **fields)
+            if "error" in obj:
+                obj["error"], obj["truncated"] = diagnostics.clean_text(obj["error"])
             raw = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             with write_lock:
                 out.write(raw)
                 out.flush()
 
         try:
-            start = self.clock()
             reader = RequestReader(inp, self.clock, peer)
-            handshake = reader.receive(MAX_HANDSHAKE_BYTES, start + HANDSHAKE_TIMEOUT_SEC)
-            if handshake is None:
+            incoming = reader.receive(MAX_HANDSHAKE_BYTES, budget.deadline_mono)
+            if incoming is None:
+                audit("handshake", ok=False, category="PEER_EXITED", rest_calls=0)
                 return 1
+            handshake = incoming
             admission = verify_handshake_admission(
                 handshake,
                 self.config,
+                budget=budget,
                 http_get=self.http_get,
                 clock=self.clock,
                 wall_now=self.wall_now,
@@ -1939,7 +2005,7 @@ class BuilderTestEngine:
             except Exception as exc:
                 receipt = {
                     "type": "run", "request_id": req_obj["request_id"], "ok": False,
-                    "category": "CONTAINER_ERROR", "summary": type(exc).__name__,
+                    **run_target(req_obj), "category": "CONTAINER_ERROR", "seq": my_seq, "summary": type(exc).__name__,
                 }
             if receipt.get("started") and isinstance(receipt.get("snapshot_sha256"), str):
                 with last_lock:
@@ -2013,6 +2079,7 @@ class BuilderTestEngine:
                         if not already_active:
                             cancel_event.clear()
                             active_state["request_id"] = req_id
+                    seq += 1
                     if already_active:
                         send(
                             {
@@ -2021,11 +2088,13 @@ class BuilderTestEngine:
                                 "request_id": req_id,
                                 "started": False,
                                 "category": "BUSY",
+                                "seq": seq,
+                                **run_target(req),
+                                "duration_ms": 0, "truncated": False,
                                 "summary": "当前会话已有测试正在运行",
                             }
                         )
                         continue
-                    seq += 1
                     worker = threading.Thread(target=run_worker, args=(req, seq), daemon=True)
                     worker.start()
                 else:
@@ -2038,19 +2107,22 @@ class BuilderTestEngine:
         return 0
 
 
-def run_cleanup_mode(config: HostConfig | None = None, *, docker: Any | None = None) -> int:
+def run_cleanup_mode(config: HostConfig | None = None, *, docker: Any | None = None, if_idle: bool = False) -> int:
     cfg = config or HostConfig.production()
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     lock_path = cfg.state_dir / "exec.lock"
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if if_idle else 0))
+        except BlockingIOError:
+            if not if_idle:
+                raise
+            audit("cleanup", category="BUSY")
+            return 0
         d = docker or DefaultDockerRunner(cfg.docker_bin, cfg.docker_host, cfg.docker_config)
         errs = reconcile_ledgers(cfg, d)
-        if errs:
-            print(f"[ai-sota-test] cleanup failed: {'; '.join(errs)}", file=sys.stderr)
-            return 1
-        return 0
+        return 1 if errs else 0
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -2061,14 +2133,14 @@ def run_cleanup_mode(config: HostConfig | None = None, *, docker: Any | None = N
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if args == ["--cleanup"]:
+    if args in (["--cleanup"], ["--cleanup-if-idle"]):
         if os.geteuid() != 0:
             print("[ai-sota-test] --cleanup 仅允许在 systemd root 服务上下文调用", file=sys.stderr)
             return 1
         try:
-            return run_cleanup_mode()
+            return run_cleanup_mode(if_idle=args == ["--cleanup-if-idle"])
         except Exception as exc:
-            print(f"[ai-sota-test] cleanup error: {exc}", file=sys.stderr)
+            audit("cleanup", category="CLEANUP_FAILED", reason=type(exc).__name__)
             return 1
 
     if args:
@@ -2084,11 +2156,11 @@ def main(argv: list[str] | None = None) -> int:
         peer = inspect_unix_peer(0, config.allowed_uid)
     except WrapperError as exc:
         try:
-            err = (json.dumps({"type": "handshake", "ok": False, "category": exc.category, "error": exc.message}, ensure_ascii=False) + "\n").encode("utf-8")
+            err = (json.dumps({"type": "handshake", "ok": False, "category": exc.category, "error": diagnostics.clean_text(exc.message)[0]}, ensure_ascii=False) + "\n").encode("utf-8")
             os.write(1, err)
         except OSError:
             pass
-        print(f"[ai-sota-test] admission setup failed ({exc.category}): {exc.message}", file=sys.stderr)
+        audit("handshake", ok=False, category=exc.category, rest_calls=0)
         return 1
 
     engine = BuilderTestEngine(config)

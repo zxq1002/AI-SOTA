@@ -20,9 +20,9 @@ Environment=DOCKER_CONFIG=/run/ai-sota-test/docker-empty
 Environment=PYTHONNOUSERSITE=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root /run/ai-sota-test/docker-empty
-ExecStartPre=/usr/bin/python3 -I /usr/local/bin/ai-sota-test --cleanup
+ExecStartPre=/usr/bin/python3 -I /usr/local/bin/ai-sota-test --cleanup-if-idle
 ExecStart=/usr/bin/python3 -I /usr/local/bin/ai-sota-test
-ExecStopPost=/usr/bin/python3 -I /usr/local/bin/ai-sota-test --cleanup
+ExecStopPost=/usr/bin/python3 -I /usr/local/bin/ai-sota-test --cleanup-if-idle
 Restart=no
 TimeoutStopSec=30s
 KillMode=control-group
