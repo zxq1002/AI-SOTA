@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   AGENTS,
+  CI_CONTEXT,
   DEFAULT_PATCH_CONFIRM_GRACE_MS,
   GATE_CONTEXT,
   GitHubApi,
@@ -29,6 +30,7 @@ import {
   findValidDesignConvergeComment,
   formatReviewEpoch,
   hasDesignConvergeCandidate,
+  isActionsBot,
   isExpectedAcceptedStatus,
   isStatusVisibleBefore,
   isExpectedPendingStatus,
@@ -36,8 +38,10 @@ import {
   normalizeAgent,
   parseArgs,
   parsePipelineBranch,
+  parseUpstreamDispatchMarkers,
   readJson,
   renderManagedMarker,
+  renderUpstreamDispatchMarker,
   runGit,
   slugifyTitle,
   stripManagedMarker,
@@ -528,6 +532,7 @@ export async function readDesignHandoff({
   config = undefined,
   handoffDir = null,
   retryOptions = {},
+  includeDesignPr = false,
 } = {}) {
   if (!issueNumber || !planPath) {
     return { status: 'none', mode: 'none', reason: '无标准方案文档', converge_blocking: [], suggestions: [] };
@@ -591,7 +596,9 @@ export async function readDesignHandoff({
     );
   }
 
-  if ((!designPr.body || !designPr.head?.sha) && typeof api.getPull === 'function') {
+  if ((!designPr.body || !designPr.head?.sha
+      || (includeDesignPr && (!designPr.merged_by || !designPr.merge_commit_sha)))
+      && typeof api.getPull === 'function') {
     try {
       designPr = await withTransientRetry(() => api.getPull(designPr.number), retryOptions);
     } catch (error) {
@@ -666,6 +673,7 @@ export async function readDesignHandoff({
       design_sha: designSha,
       converge_blocking: [],
       suggestions: suggestionItems,
+      ...(includeDesignPr ? { design_pr_detail: designPr } : {}),
     };
   }
 
@@ -722,6 +730,7 @@ export async function readDesignHandoff({
       reason: failureReasons.join('；'),
       converge_blocking: [],
       suggestions: [],
+      ...(includeDesignPr ? { design_pr_detail: designPr } : {}),
     };
   }
 
@@ -771,6 +780,7 @@ export async function readDesignHandoff({
     ...(handoffDir ? {} : { converge_blocking: blockingItems }),
     suggestions: suggestionItems,
     full_list_path: fullListPath,
+    ...(includeDesignPr ? { design_pr_detail: designPr } : {}),
   };
 }
 
@@ -927,14 +937,319 @@ export function formatSuggestionsCommentSection(
   return out;
 }
 
-function authorizeDesignSupplement(config) {
-  const allowlist = config.gate?.design_maintainer_override?.allowed_approvers ?? [];
-  const allowed = new Set(allowlist.map((login) => String(login).toLowerCase()));
-  if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch'
-      || !allowed.has(String(process.env.GITHUB_ACTOR || '').toLowerCase())
-      || !allowed.has(String(process.env.GITHUB_TRIGGERING_ACTOR || '').toLowerCase())) {
-    throw new Error('设计补修只能由白名单维护者手动触发');
+function allowedMaintainers(config) {
+  const allowlist = config?.gate?.design_maintainer_override?.allowed_approvers ?? [];
+  return new Set(
+    (Array.isArray(allowlist) ? allowlist : [])
+      .filter((login) => typeof login === 'string' && login.trim())
+      .map((login) => login.trim().toLowerCase()),
+  );
+}
+
+function isAllowedLogin(list, login) {
+  const normalized = typeof login === 'string' ? login.trim().toLowerCase() : '';
+  return Boolean(normalized && Array.isArray(list)
+    && list.some((name) => typeof name === 'string' && name.trim().toLowerCase() === normalized));
+}
+
+function workspacePathType(relPath) {
+  try {
+    const stat = statSync(join(WORKSPACE(), relPath));
+    return stat.isDirectory() ? 'dir' : stat.isFile() ? 'file' : null;
+  } catch {
+    return null;
   }
+}
+
+function authorizeDispatchActor(config, { allowBot = true } = {}) {
+  const allowed = allowedMaintainers(config);
+  if (!allowed.size) {
+    throw new Error('缺少白名单维护者配置，拒绝派发三工具流水线');
+  }
+  if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' || process.env.GITHUB_REF !== 'refs/heads/main') {
+    throw new Error('仅允许从 main 分支通过 workflow_dispatch 启动三工具流水线');
+  }
+  const repo = String(process.env.GITHUB_REPOSITORY || '').trim();
+  if (!/^[^/]+\/[^/]+$/.test(repo)) {
+    throw new Error('缺少有效的 GITHUB_REPOSITORY，无法核验托管准入');
+  }
+  const actor = String(process.env.GITHUB_ACTOR || '').trim();
+  const triggering = String(process.env.GITHUB_TRIGGERING_ACTOR || '').trim();
+  if (!actor || !triggering) {
+    throw new Error('缺少触发身份，只允许白名单维护者或合法机器人派发');
+  }
+  if (actor.toLowerCase() === 'github-actions[bot]') {
+    if (!allowBot) {
+      throw new Error('设计补修只能由白名单维护者手动触发');
+    }
+    if (triggering.toLowerCase() !== 'github-actions[bot]' && !allowed.has(triggering.toLowerCase())) {
+      throw new Error(`未授权的重跑触发身份：${triggering}`);
+    }
+    return { isBot: true, actor, triggering };
+  }
+  if (!allowed.has(actor.toLowerCase()) || !allowed.has(triggering.toLowerCase())) {
+    throw new Error('触发或重跑身份不在白名单维护者列表内');
+  }
+  return { isBot: false, actor, triggering };
+}
+
+function authorizeDesignSupplement(config) {
+  return authorizeDispatchActor(config, { allowBot: false });
+}
+
+async function hasBotCommentReceipt(api, number, markerPrefix) {
+  if (typeof api?.listIssueComments !== 'function') {
+    throw new Error(`API 客户端缺少 listIssueComments，无法核验机器人登记 ${markerPrefix}`);
+  }
+  const comments = await api.listIssueComments(number, { requireComplete: true });
+  return comments.some((row) => isActionsBot(row?.user)
+    && String(row?.body || '').startsWith(`${markerPrefix}\n`));
+}
+
+async function hasGreenRepoChecks(api, sha) {
+  if (typeof api?.getCombinedStatus !== 'function') {
+    throw new Error('API 客户端缺少 getCombinedStatus，无法核验原提交 CI 与门禁双绿');
+  }
+  const combined = await api.getCombinedStatus(sha);
+  const statuses = Array.isArray(combined?.statuses) ? combined.statuses : [];
+  return [CI_CONTEXT, GATE_CONTEXT].every((ctx) => statuses.find((row) => row?.context === ctx)?.state === 'success');
+}
+
+function ensureIssueStartLabels(issue, { requireLite = false, forbidLite = false } = {}) {
+  if (!Array.isArray(issue?.labels) || issue.labels.some((item) => !item || typeof item.name !== 'string')) {
+    throw new Error(`Issue #${issue?.number || '?'} 标签列表无效，已停止准入`);
+  }
+  const hasStart = issue.labels.some((item) => item.name === 'tri-agent:start');
+  const hasLite = issue.labels.some((item) => item.name === 'tri-agent:lite');
+  if (!hasStart) {
+    throw new Error(`Issue #${issue.number} 缺少 tri-agent:start 标签`);
+  }
+  if (requireLite && !hasLite) {
+    throw new Error(`Issue #${issue.number} 缺少 tri-agent:lite 轻量通道标签`);
+  }
+  if (forbidLite && hasLite) {
+    throw new Error(`Issue #${issue.number} 带有 tri-agent:lite 标签，禁止进入标准方案接力`);
+  }
+}
+
+async function authorizeBotStandardCode({ api, config, issueNumber, planPath, designPr, expectedRepo }) {
+  const repo = expectedRepo || api?.repo || String(process.env.GITHUB_REPOSITORY || '').trim();
+  const handoffRule = config.automation?.design_merge_to_code;
+  if (handoffRule?.enabled !== true) {
+    throw new Error('design_merge_to_code 未启用，拒绝机器人自动开发接力');
+  }
+  if (!designPr || !designPr.number) {
+    throw new Error(`未找到 Issue #${issueNumber} 对应的已合并同仓 Design PR`);
+  }
+  if (designPr.base?.ref !== 'main'
+      || designPr.base?.repo?.full_name !== repo
+      || designPr.head?.repo?.full_name !== repo
+      || !designPr.merged_at
+      || !/^[0-9a-f]{40}$/.test(designPr.merge_commit_sha || '')
+      || !/^[0-9a-f]{40}$/.test(designPr.head?.sha || '')) {
+    throw new Error(`Design PR #${designPr.number} 不满足本仓 main 合并身份条件`);
+  }
+  if (typeof api.hasNormalFile !== 'function' || !await api.hasNormalFile(planPath, designPr.merge_commit_sha)) {
+    throw new Error(`Design PR #${designPr.number} 合并提交缺少方案普通文件 ${planPath}`);
+  }
+  if (!existsSync(join(WORKSPACE(), planPath))) {
+    throw new Error(`当前 main 缺少登记方案文件 ${planPath}`);
+  }
+  if (!await hasGreenRepoChecks(api, designPr.head.sha)) {
+    throw new Error(`Design PR #${designPr.number} 原 head ${designPr.head.sha.slice(0, 7)} 未取得 CI 与门禁双绿`);
+  }
+  if (!await hasBotCommentReceipt(api, designPr.number, '<!-- tri-agent-auto:design_merge_to_code -->')) {
+    throw new Error(`Design PR #${designPr.number} 缺少机器人自动开发接力登记`);
+  }
+  const merger = designPr.merged_by;
+  if (merger?.type === 'User' && isAllowedLogin(handoffRule.allowed_mergers, merger.login)) {
+    return;
+  }
+  if (!isActionsBot(merger)) {
+    throw new Error(`Design PR #${designPr.number} 合并者未获授权：${merger?.login || '未知'}`);
+  }
+  const autoMerge = config.automation?.design_auto_merge;
+  if (autoMerge?.enabled !== true) {
+    throw new Error(`Design PR #${designPr.number} 为机器人合并，但 design_auto_merge 未启用`);
+  }
+  const autoMergeMarker = `<!-- tri-agent-auto:design_auto_merge:${designPr.head.sha} -->`;
+  if (!await hasBotCommentReceipt(api, designPr.number, autoMergeMarker)) {
+    throw new Error(`Design PR #${designPr.number} 缺少与原 head 匹配的机器人合并登记`);
+  }
+  const comments = await api.listIssueComments(issueNumber, { requireComplete: true });
+  const mergeCommands = ['/tri-agent auto-merge-design', '/tri-agent hold-design'];
+  const latest = comments
+    .filter((comment) => comment?.user?.type === 'User'
+      && isAllowedLogin(autoMerge.allowed_approvers, comment.user.login)
+      && Number.isSafeInteger(comment.id) && comment.id > 0
+      && mergeCommands.includes(String(comment.body || '').trim()))
+    .sort((a, b) => b.id - a.id)[0];
+  if (!latest || String(latest.body || '').trim() !== '/tri-agent auto-merge-design') {
+    throw new Error(`Issue #${issueNumber} 缺少有效的最新 /tri-agent auto-merge-design 授权（或已被 hold-design 撤回）`);
+  }
+}
+
+const UPSTREAM_FAIL_CONCLUSIONS = new Set(['cancelled', 'failure', 'timed_out', 'action_required', 'startup_failure']);
+const CI_FIX_PUBLISH_STEP_NAME = '校验反作弊红线、推送 CI 自修并刷新 CI';
+
+async function verifyUpstreamReviewDispatch({
+  api,
+  config,
+  pr,
+  classification,
+  commentId,
+  ciRecheck,
+  expectedRepo,
+  retryAttempts = 3,
+  retryDelayMs = 2000,
+  sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms)),
+}) {
+  const repo = expectedRepo || api?.repo || String(process.env.GITHUB_REPOSITORY || '').trim();
+  const comment = await api.getIssueComment(commentId);
+  if (!comment || !isActionsBot(comment.user)) {
+    throw new Error(`上游接力评论 #${commentId} 不是 github-actions[bot] 所写`);
+  }
+  const expectedIssueSuffix = `/repos/${repo.toLowerCase()}/issues/${pr.number}`;
+  const issueUrl = String(comment.issue_url || '').toLowerCase();
+  if (!issueUrl.endsWith(expectedIssueSuffix)) {
+    throw new Error(`上游接力评论 #${commentId} 不属于本仓 PR #${pr.number}`);
+  }
+  const { markers, invalidCount } = parseUpstreamDispatchMarkers(comment.body);
+  if (invalidCount > 0 || markers.length !== 1) {
+    throw new Error(`上游接力评论 #${commentId} 未包含唯一合法的接力标记`);
+  }
+  const marker = markers[0];
+  if (marker.pr_number !== pr.number || marker.head_sha !== pr.head.sha) {
+    throw new Error(`上游接力评论 #${commentId} 登记的 PR/head_sha 与当前 PR #${pr.number} 不一致`);
+  }
+  if (marker.source === 'ci-fix') {
+    if (classification.phase !== 'code' || !ciRecheck) {
+      throw new Error('ci-fix 上游接力必须对应代码阶段且启用 ci_recheck');
+    }
+  } else if (ciRecheck !== (classification.phase === 'code')) {
+    throw new Error(`revision 上游接力的 ci_recheck 状态与阶段 ${classification.phase} 不一致`);
+  }
+
+  const commit = await api.getCommit(pr.head.sha);
+  if (commit?.commit?.author?.name !== 'tri-agent[bot]'
+      || commit?.commit?.author?.email !== 'tri-agent[bot]@users.noreply.github.com') {
+    throw new Error(`PR #${pr.number} 当前提交 ${pr.head.sha.slice(0, 7)} 的作者不是 tri-agent[bot]`);
+  }
+
+  const maintainers = allowedMaintainers(config);
+  const attempts = Number.isInteger(retryAttempts) && retryAttempts > 0 ? retryAttempts : 3;
+  const delayMs = Number.isFinite(retryDelayMs) && retryDelayMs >= 0 ? retryDelayMs : 2000;
+  let lastDelayReason = '上游发布步骤状态尚未完成传播';
+
+  for (let i = 0; i < attempts; i++) {
+    const run = await (typeof api.getWorkflowRunFresh === 'function'
+      ? api.getWorkflowRunFresh(marker.upstream_run_id)
+      : api.getWorkflowRun(marker.upstream_run_id));
+    if (!run || Number(run.id) !== marker.upstream_run_id) {
+      throw new Error(`未找到上游运行 #${marker.upstream_run_id}`);
+    }
+    const runRepo = String(run.repository?.full_name || '').trim();
+    if (!runRepo || runRepo !== repo) {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 缺少或不匹配所属仓库 ${repo}`);
+    }
+    if (run.path !== '.github/workflows/tri-agent-dev.yml'
+        || run.event !== 'workflow_dispatch'
+        || run.head_branch !== 'main') {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 不是 main 上的受信 tri-agent-dev workflow_dispatch`);
+    }
+    if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0) {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 缺少有效的 run_attempt`);
+    }
+    if (run.run_attempt !== marker.upstream_run_attempt) {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 尝试号已变更为 ${run.run_attempt}，拒绝旧 attempt #${marker.upstream_run_attempt} 的登记`);
+    }
+    const runActor = String(run.actor?.login || '').trim().toLowerCase();
+    const runTrig = String(run.triggering_actor?.login || '').trim().toLowerCase();
+    if (!runActor || !runTrig) {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 缺少 actor 或 triggering_actor 身份字段`);
+    }
+    if (runActor === 'github-actions[bot]') {
+      if (runTrig !== 'github-actions[bot]' && !maintainers.has(runTrig)) {
+        throw new Error(`上游运行 #${marker.upstream_run_id} 重跑触发者未获授权：${run.triggering_actor.login}`);
+      }
+    } else if (!maintainers.has(runActor) || !maintainers.has(runTrig)) {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 触发身份未获授权`);
+    }
+    if (UPSTREAM_FAIL_CONCLUSIONS.has(run.conclusion)) {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 已以 ${run.conclusion} 结束`);
+    }
+    const commentMs = Date.parse(comment.created_at || '');
+    const runMs = Date.parse(run.created_at || '');
+    if (!Number.isFinite(commentMs) || !Number.isFinite(runMs) || commentMs < runMs) {
+      throw new Error(`上游接力评论 #${commentId} 与运行 #${marker.upstream_run_id} 时间顺序不合法`);
+    }
+
+    const jobs = await api.listWorkflowRunAttemptJobs(marker.upstream_run_id, marker.upstream_run_attempt);
+    const prepareJobs = jobs.filter((job) => job?.name === 'prepare');
+    if (prepareJobs.length > 1) throw new Error(`上游运行 #${marker.upstream_run_id} 存在重复 prepare Job`);
+    if (prepareJobs.length === 1 && prepareJobs[0].status === 'completed' && prepareJobs[0].conclusion !== 'success') {
+      throw new Error(`上游运行 #${marker.upstream_run_id} 的 prepare 结论为 ${prepareJobs[0].conclusion}`);
+    }
+    const prepareReady = prepareJobs.length === 1 && prepareJobs[0].status === 'completed' && prepareJobs[0].conclusion === 'success';
+
+    const targetJobName = marker.source === 'revision' ? 'publish revision' : 'publish CI fix';
+    const targetJobs = jobs.filter((job) => job?.name === targetJobName);
+    if (targetJobs.length > 1) throw new Error(`上游运行 #${marker.upstream_run_id} 存在重复 ${targetJobName} Job`);
+
+    let targetReady = false;
+    if (targetJobs.length === 0) {
+      lastDelayReason = `尚未查询到上游 ${targetJobName} Job`;
+    } else {
+      const targetJob = targetJobs[0];
+      if (UPSTREAM_FAIL_CONCLUSIONS.has(targetJob.conclusion)) {
+        throw new Error(`上游 ${targetJobName} 结论为 ${targetJob.conclusion}`);
+      }
+      if (marker.source === 'revision') {
+        if (targetJob.status === 'completed') {
+          if (targetJob.conclusion !== 'success') {
+            throw new Error(`上游 publish revision 结论为 ${targetJob.conclusion}`);
+          }
+          targetReady = true;
+        } else {
+          lastDelayReason = `上游 publish revision 当前状态为 ${targetJob.status || '未知'}`;
+        }
+      } else {
+        const steps = Array.isArray(targetJob.steps)
+          ? targetJob.steps.filter((step) => step?.name === CI_FIX_PUBLISH_STEP_NAME)
+          : [];
+        if (steps.length > 1) throw new Error(`上游 publish CI fix 存在重复发布步骤`);
+        if (steps.length === 0) {
+          if (targetJob.status === 'completed') {
+            throw new Error(`上游 publish CI fix 已结束但缺少「${CI_FIX_PUBLISH_STEP_NAME}」步骤`);
+          }
+          lastDelayReason = `尚未查询到「${CI_FIX_PUBLISH_STEP_NAME}」步骤`;
+        } else {
+          const step = steps[0];
+          if (UPSTREAM_FAIL_CONCLUSIONS.has(step.conclusion)) {
+            throw new Error(`上游 CI 自修发布步骤结论为 ${step.conclusion}`);
+          }
+          if (step.status === 'completed') {
+            if (step.conclusion !== 'success') {
+              throw new Error(`上游 CI 自修发布步骤结论为 ${step.conclusion}`);
+            }
+            targetReady = true;
+          } else if (targetJob.status === 'completed') {
+            throw new Error(`上游 publish CI fix 已结束但目标步骤未完成`);
+          } else {
+            lastDelayReason = `上游 CI 自修发布步骤状态为 ${step.status || '未知'}`;
+          }
+        }
+      }
+    }
+
+    if (prepareReady && targetReady) return;
+    if (!prepareJobs.length) lastDelayReason = `尚未查询到上游 prepare Job`;
+    else if (!prepareReady) lastDelayReason = `上游 prepare 状态为 ${prepareJobs[0].status || '未知'}`;
+    if (i + 1 < attempts && delayMs > 0) {
+      await sleep(delayMs);
+    }
+  }
+  throw new Error(`上游运行 #${marker.upstream_run_id}#${marker.upstream_run_attempt} 未通过接力状态核验：${lastDelayReason}`);
 }
 
 async function designSupplementRequest({ api, config, pr, headSha, contract }) {
@@ -992,13 +1307,71 @@ async function designSupplementRequest({ api, config, pr, headSha, contract }) {
   };
 }
 
+const BOT_COMMIT_AUTHOR_NAME = 'tri-agent[bot]';
+const BOT_COMMIT_AUTHOR_EMAIL = 'tri-agent[bot]@users.noreply.github.com';
+
+function extractUniqueTrailer(lines, key) {
+  const prefix = `${key}:`;
+  const matched = lines
+    .filter((line) => line.startsWith(prefix))
+    .map((line) => line.slice(prefix.length).trim());
+  if (matched.length !== 1 || !matched[0]) return null;
+  return matched[0];
+}
+
+function verifyResumableBranchCommit({ commit, branch, phase, issueNumber, lite }) {
+  const branchInfo = parsePipelineBranch(branch);
+  if (!branchInfo
+      || branchInfo.phase !== phase
+      || branchInfo.issue_number !== issueNumber
+      || (branchInfo.mode === 'lite') !== Boolean(lite)) {
+    throw new Error(`分支 ${branch} 不符合当前阶段与通道的流水线命名规范，拒绝复用`);
+  }
+  const author = commit?.commit?.author;
+  const committer = commit?.commit?.committer;
+  if (author?.name !== BOT_COMMIT_AUTHOR_NAME
+      || author?.email !== BOT_COMMIT_AUTHOR_EMAIL
+      || committer?.name !== BOT_COMMIT_AUTHOR_NAME
+      || committer?.email !== BOT_COMMIT_AUTHOR_EMAIL) {
+    throw new Error(`已有分支 ${branch} 的尖端提交不是 ${BOT_COMMIT_AUTHOR_NAME} 所提交，拒绝续做`);
+  }
+  const lines = String(commit?.commit?.message || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.includes(`Relates to #${issueNumber}`)) {
+    throw new Error(`已有分支 ${branch} 缺少 Relates to #${issueNumber} 关联标记，拒绝续做`);
+  }
+  const recordedPhase = extractUniqueTrailer(lines, 'Tri-Agent-Phase');
+  const recordedIssue = extractUniqueTrailer(lines, 'Tri-Agent-Issue');
+  const recordedBuilder = normalizeAgent(extractUniqueTrailer(lines, 'Tri-Agent-Builder') || '');
+  if (recordedPhase !== phase || recordedIssue !== String(issueNumber) || !recordedBuilder) {
+    throw new Error(`已有分支 ${branch} 缺少有效或匹配的 Tri-Agent-* 归属标记，拒绝续做`);
+  }
+  return { builder: recordedBuilder };
+}
+
 export async function prepare(args, options = {}) {
   const config = loadConfig();
   const action = args.action;
   if (!['draft_design', 'implement_code', 'review_pr', DESIGN_SUPPLEMENT].includes(action)) {
     throw new Error(`action 无效：${action}`);
   }
+  const dispatchAuth = authorizeDispatchActor(config, { allowBot: action !== DESIGN_SUPPLEMENT });
+  const resumeHeadSha = String(args['resume-head-sha'] || '').trim();
+  if (resumeHeadSha) {
+    if (dispatchAuth.isBot) {
+      throw new Error('机器人自动派发禁止传入 resume_head_sha；PR 创建前断点恢复必须由白名单维护者人工核准完整 SHA');
+    }
+    if (action !== 'draft_design' && action !== 'implement_code') {
+      throw new Error(`${action} 禁止传入 resume_head_sha（仅 draft_design / implement_code 支持断点恢复）`);
+    }
+    if (!/^[0-9a-f]{40}$/.test(resumeHeadSha)) {
+      throw new Error('resume_head_sha 必须是 40 位完整小写十六进制提交 SHA');
+    }
+  }
   const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
+  const expectedRepo = api?.repo || String(process.env.GITHUB_REPOSITORY || '').trim();
   const rawPollAttempts = options.pollAttempts ?? Number(process.env.TRI_AGENT_PENDING_POLL_ATTEMPTS || 20);
   const rawPollInterval = options.pollIntervalMs ?? Number(process.env.TRI_AGENT_PENDING_POLL_MS || 3000);
   const pollAttempts = Number.isInteger(rawPollAttempts) && rawPollAttempts > 0 ? rawPollAttempts : 20;
@@ -1022,7 +1395,7 @@ export async function prepare(args, options = {}) {
   };
   const contextOut = args['context-out'] || join(WORKSPACE(), '.tri-agent/context.json');
   const handoffDir = join(dirname(contextOut), 'design-handoff');
-  const runHandoff = async ({ issueNumber, planPath, phase, prNumber = null, headSha = '', branch = '' }) => {
+  const runHandoff = async ({ issueNumber, planPath, phase, prNumber = null, headSha = '', branch = '', includeDesignPr = false }) => {
     try {
       return await readDesignHandoff({
         api,
@@ -1031,6 +1404,7 @@ export async function prepare(args, options = {}) {
         config,
         handoffDir,
         retryOptions: options.handoffRetryOptions,
+        includeDesignPr,
       });
     } catch (error) {
       if (error instanceof DesignHandoffError) {
@@ -1095,14 +1469,45 @@ export async function prepare(args, options = {}) {
     if (!Number.isInteger(prNumber) || prNumber <= 0) throw new Error('review_pr 缺少 --pr');
     const pr = await api.getPull(prNumber);
     if (pr.state !== 'open') throw new Error('review_pr 只支持打开状态的 PR');
+    if (pr.base?.ref !== 'main' || pr.base?.repo?.full_name !== expectedRepo || pr.head?.repo?.full_name !== expectedRepo) {
+      throw new Error(`review_pr 只支持本仓以 main 为目标的同仓 PR（PR #${prNumber}）`);
+    }
     const classification = classifyManagement(pr);
     if (!classification.managed) throw new Error('该 PR 不是三工具纳管 PR，拒绝 review_pr');
     if (classification.error) throw new Error(classification.error);
+    if (!classification.branch_rule || !Number.isInteger(classification.issue_number) || classification.issue_number <= 0) {
+      throw new Error('PR 纳管分支规则或关联议题无效，拒绝 review_pr');
+    }
     if (!classification.builder) throw new Error('纳管标记缺少有效 Builder');
+    const rawUpstreamCommentId = args['upstream-comment-id'];
+    if (rawUpstreamCommentId === true) throw new Error('upstream_comment_id 不能为空标记');
+    const upstreamCommentId = String(rawUpstreamCommentId ?? '').trim();
+    const ciRecheck = String(args['ci-recheck'] ?? '') === 'true';
+    const fullReview = String(args['full-review'] ?? '') === 'true';
+    if (!dispatchAuth.isBot) {
+      if (upstreamCommentId) throw new Error('人工触发 review_pr 时禁止传入 upstream_comment_id');
+      if (ciRecheck) throw new Error('人工触发 review_pr 时禁止启用 ci_recheck');
+    } else {
+      if (fullReview) throw new Error('自动化机器人触发 review_pr 禁止启用 full_review');
+      if (!/^[1-9][0-9]*$/.test(upstreamCommentId)) {
+        throw new Error('自动化机器人触发 review_pr 必须提供正整数 upstream_comment_id');
+      }
+      await verifyUpstreamReviewDispatch({
+        api,
+        config,
+        pr,
+        classification,
+        commentId: Number(upstreamCommentId),
+        ciRecheck,
+        expectedRepo,
+        retryAttempts: options.upstreamRetryAttempts,
+        retryDelayMs: options.upstreamRetryMs,
+        sleep,
+      });
+    }
     const commitCache = { loaded: false, rows: null };
     const revisionsUsed = await countPullRevisions(api, pr, classification.marker, commitCache);
     const reviewers = legalReviewers(classification.builder);
-    const fullReview = String(args['full-review'] || '') === 'true';
     const toRun = [];
     if (fullReview) {
       if (!Number.isInteger(context.run_id) || context.run_id <= 0) {
@@ -1335,6 +1740,36 @@ export async function prepare(args, options = {}) {
     if (issue.state !== 'open') throw new Error(`Issue #${issueNumber} 不是打开状态`);
     const phase = action === 'draft_design' ? 'design' : 'code';
     const lite = action === 'implement_code' && String(args['skip-design']) === 'true';
+    if (phase === 'design' && dispatchAuth.isBot) {
+      const issueRule = config.automation?.issue_to_design;
+      if (issueRule?.enabled !== true) {
+        throw new Error('issue_to_design 未启用，拒绝机器人自动方案派发');
+      }
+      if (!isAllowedLogin(issueRule.allowed_authors, issue.user?.login)) {
+        throw new Error(`Issue #${issueNumber} 作者 ${issue.user?.login || '未知'} 不在 allowed_authors 白名单`);
+      }
+      ensureIssueStartLabels(issue, { forbidLite: true });
+      if (!await hasBotCommentReceipt(api, issueNumber, '<!-- tri-agent-auto:issue_to_design -->')) {
+        throw new Error(`Issue #${issueNumber} 缺少机器人自动接力登记`);
+      }
+    } else if (lite) {
+      const issueRule = config.automation?.issue_to_design;
+      if (!isAllowedLogin(issueRule?.allowed_authors, issue.user?.login)) {
+        throw new Error(`轻量通道 Issue #${issueNumber} 作者 ${issue.user?.login || '未知'} 不在 allowed_authors 白名单`);
+      }
+      ensureIssueStartLabels(issue, { requireLite: true });
+      if (!isValidRequireDesignPaths(config.require_design_paths, { getPathType: workspacePathType })) {
+        throw new Error('main 的 tri-agent.json 缺少有效的 require_design_paths，已停止轻量通道准入');
+      }
+      if (dispatchAuth.isBot) {
+        if (issueRule?.enabled !== true) {
+          throw new Error('issue_to_design 未启用，拒绝机器人轻量通道派发');
+        }
+        if (!await hasBotCommentReceipt(api, issueNumber, '<!-- tri-agent-auto:issue_to_design -->')) {
+          throw new Error(`Issue #${issueNumber} 缺少机器人自动接力登记`);
+        }
+      }
+    }
     const requestedBuilder = String(args.builder || '').trim();
     let builder = requestedBuilder
       ? normalizeAgent(requestedBuilder)
@@ -1350,6 +1785,7 @@ export async function prepare(args, options = {}) {
       planPath = findPlanFile(issueNumber);
       if (!planPath) throw new Error(`未找到 Issue #${issueNumber} 已合并的方案文档 docs/plans/issue-${issueNumber}-*.md`);
     }
+    const baseSha = runGit(['rev-parse', 'HEAD'], { cwd: WORKSPACE() });
     Object.assign(context, {
       phase,
       builder,
@@ -1358,7 +1794,8 @@ export async function prepare(args, options = {}) {
       issue_body: String(issue.body || ''),
       pr_number: null,
       head_sha: null,
-      base_sha: runGit(['rev-parse', 'HEAD'], { cwd: WORKSPACE() }),
+      base_sha: baseSha,
+      expected_start_sha: baseSha,
       branch: `${phase === 'design' ? 'design' : lite ? 'fix' : 'feat'}/issue-${issueNumber}-${slug}`,
       plan_path: planPath,
       reviewers: legalReviewers(builder),
@@ -1370,6 +1807,14 @@ export async function prepare(args, options = {}) {
     // 避免维护者在额度恢复后重跑原入口时丢失上一轮的审查上下文。
     const existingPr = await api.findOpenPullByHead(context.branch);
     if (existingPr) {
+      if (resumeHeadSha) {
+        throw new Error(`分支 ${context.branch} 已存在开放 PR #${existingPr.number}，禁止使用 resume_head_sha；请直接重跑原入口或 review_pr`);
+      }
+      if (existingPr.base?.ref !== 'main'
+          || existingPr.base?.repo?.full_name !== expectedRepo
+          || existingPr.head?.repo?.full_name !== expectedRepo) {
+        throw new Error(`分支 ${context.branch} 上的既有 PR #${existingPr.number} 不属于本仓 main 目标分支，拒绝续做`);
+      }
       const classification = classifyManagement(existingPr);
       if (classification.managed && !classification.error
           && classification.issue_number === issueNumber && classification.phase === phase) {
@@ -1411,6 +1856,7 @@ export async function prepare(args, options = {}) {
         Object.assign(context, {
           builder, reviewers, revisions_used: revisionsUsed,
           retry_pr_number: existingPr.number, retry_sha: existingPr.head.sha,
+          expected_start_sha: existingPr.head.sha,
         });
         ensureDir(join(WORKSPACE(), '.tri-agent'));
         writeFileSync(
@@ -1426,17 +1872,82 @@ export async function prepare(args, options = {}) {
           }, null, 2)}\n`,
         );
         console.log(`ℹ️ 检测到 PR #${existingPr.number} 的 ${revisableBlocking.length} 条可修订阻塞${manualCount > 0 ? `（${manualCount} 条人工核验项不交给 Builder）` : ''}，准备续做第 ${revisionsUsed + 1} 次自动修订`);
+      } else {
+        throw new Error(`分支 ${context.branch} 已被不兼容或非法的 PR #${existingPr.number} 占用，拒绝续做`);
       }
+    } else if (typeof api.getBranchHead === 'function') {
+      // PR 创建前失败的断点续做：仅凭 Git 提交元数据不足以证明推送来源，
+      // 须由白名单维护者人工核对完整 SHA 后经 resume_head_sha 显式放行，再复核提交归属与原 Builder。
+      let existingBranchSha = null;
+      try {
+        existingBranchSha = await api.getBranchHead(context.branch);
+      } catch (error) {
+        if (error?.status !== 404) throw error;
+      }
+      if (existingBranchSha && existingBranchSha !== baseSha) {
+        if (dispatchAuth.isBot) {
+          throw new Error(`分支 ${context.branch} 已存在（${existingBranchSha.slice(0, 7)}）且无开放 PR，机器人自动派发缺少独立托管发布凭据，拒绝续做；请由维护者核验后手动传入 resume_head_sha=${existingBranchSha} 或清理旧分支`);
+        }
+        if (!resumeHeadSha) {
+          throw new Error(`分支 ${context.branch} 已存在（${existingBranchSha.slice(0, 7)}）且无开放 PR，仅凭提交元数据不能证明推送来源；请维护者核验该提交后传入 resume_head_sha=${existingBranchSha}（或清理旧分支）`);
+        }
+        if (resumeHeadSha !== existingBranchSha) {
+          throw new Error(`传入的 resume_head_sha（${resumeHeadSha}）与远端分支 ${context.branch} 当前头（${existingBranchSha}）不一致，拒绝续做`);
+        }
+        if (typeof api.getCommit !== 'function') {
+          throw new Error(`无法核验已有分支 ${context.branch}（${existingBranchSha.slice(0, 7)}）的提交归属，拒绝续做`);
+        }
+        const tipCommit = await api.getCommit(existingBranchSha);
+        const { builder: recordedBuilder } = verifyResumableBranchCommit({
+          commit: tipCommit,
+          branch: context.branch,
+          phase,
+          issueNumber,
+          lite,
+        });
+        if (requestedBuilder && recordedBuilder !== builder) {
+          throw new Error(`已有待恢复分支 ${context.branch} 的 Builder 为 ${recordedBuilder}，与本次 ${builder} 不一致；请使用原 Builder 续做`);
+        }
+        builder = recordedBuilder;
+        const reviewers = legalReviewers(builder);
+        Object.assign(context, {
+          builder,
+          reviewers,
+          expected_start_sha: existingBranchSha,
+          resume_branch_sha: existingBranchSha,
+        });
+        console.log(`ℹ️ 检测到 PR 尚未创建的已有工作分支 ${context.branch}（${existingBranchSha.slice(0, 7)}），已按维护者核准 SHA 锁定断点恢复起点与 Builder ${builder}`);
+      } else if (resumeHeadSha) {
+        throw new Error(`远端分支 ${context.branch} 不存在或未领先 main，拒绝使用 resume_head_sha=${resumeHeadSha}`);
+      }
+    } else if (resumeHeadSha) {
+      throw new Error('当前上下文缺少分支查询能力，无法核验 resume_head_sha');
     }
     if (phase === 'code' && !lite) {
-      context.design_handoff = await runHandoff({
+      const rawHandoff = await runHandoff({
         issueNumber,
         planPath,
         phase,
         prNumber: context.retry_pr_number || null,
         headSha: context.retry_sha || '',
         branch: context.branch,
+        includeDesignPr: dispatchAuth.isBot,
       });
+      const designPrDetail = rawHandoff?.design_pr_detail || null;
+      if (rawHandoff && Object.hasOwn(rawHandoff, 'design_pr_detail')) {
+        delete rawHandoff.design_pr_detail;
+      }
+      if (dispatchAuth.isBot) {
+        await authorizeBotStandardCode({
+          api,
+          config,
+          issueNumber,
+          planPath,
+          designPr: designPrDetail,
+          expectedRepo,
+        });
+      }
+      context.design_handoff = rawHandoff;
     }
   }
 
@@ -1450,6 +1961,7 @@ export async function prepare(args, options = {}) {
     issue_number: String(context.issue_number),
     pr_number: context.pr_number ? String(context.pr_number) : '',
     head_sha: context.head_sha || '',
+    expected_start_sha: context.expected_start_sha || '',
     branch: context.branch,
     plan_path: context.plan_path || '',
     max_auto_revisions: String(context.max_auto_revisions),
@@ -1509,9 +2021,20 @@ export function renderPrompt(args) {
     }
   }
   const lite = parsePipelineBranch(context.branch)?.mode === 'lite';
+  const rawBuilderTestMode = args['builder-test-mode'];
+  const builderTestMode = rawBuilderTestMode === undefined ? 'disabled' : String(rawBuilderTestMode).trim();
+  if (builderTestMode !== 'disabled' && builderTestMode !== 'enabled') {
+    throw new Error(`render-prompt 的 --builder-test-mode 无效：${rawBuilderTestMode}`);
+  }
   const planPath = lite ? '' : (vars.PLAN_PATH || context.plan_path || '');
   vars.WORKFLOW_MODE = lite ? '轻量通道' : '标准通道';
   vars.PROJECT_RULES = PROJECT_RULES;
+  vars.SELF_CHECK_INSTRUCTIONS = builderTestMode === 'enabled'
+    ? '宿主 Runner 仍**严禁**直接运行 `npm test`、`npm run check:*`、`node`、`python3` 或任何仓库命令；请使用本次会话注入的受控本地 MCP 工具 `builder_test`（仅开放 `js-check`、`py-check`、`test-file`、`test-all`）在隔离测试容器内验证未提交改动。已知失败须先定位并修改源码后在同会话复跑同项通过，再按需扩大覆盖；`js-check`/`py-check` 语法通过不可替代 `test-file`/`test-all`。禁止用缺工具、空结果或未复跑旧快照结果冒充通过；外仓契约与最终裁决仍由正式 `ci.yml` 给出。'
+    : '提交前的单元测试、敏感扫描与合并前自检由 GitHub Actions 的 `ci.yml` 在隔离环境执行；**不要**在 Builder 环境运行 `npm test`、`npm run check:*` 等会执行仓库代码的命令。最终总结中说明“测试由 CI 执行”即可。';
+  vars.FINAL_SUMMARY_TEST_LINE = builderTestMode === 'enabled'
+    ? '本地受控自测明细（逐项列出 `builder_test` 执行的 op 与目标、最终快照 SHA-256、退出码及仍待正式 CI 核验项；未完整运行或失败须如实注明，不得虚报通过）；'
+    : '新增/更新的测试与静态核对结果（声明“测试由 CI 执行”，不得声称已运行旧新版本）；';
   vars.PLAN_PATH = planPath || '（无）';
   vars.PLAN_CONTENT = planPath ? readText(join(WORKSPACE(), planPath)) : '（无）';
   const reviewer = args.reviewer ? String(args.reviewer) : '';
@@ -1661,8 +2184,20 @@ export async function publish(args, options = {}) {
         throw new Error(`PR #${pr.number} 已无自动修订额度（${revisionsUsed}/${maxRevisions}），请维护者处理阻塞意见并运行 review_pr`);
       }
     }
+  } else if (context.resume_branch_sha) {
+    if (!/^[0-9a-f]{40}$/.test(context.resume_branch_sha)) {
+      throw new Error(`恢复基线 resume_branch_sha 格式无效：${context.resume_branch_sha}`);
+    }
+    if (pr) {
+      throw new Error(`分支 ${branch} 已存在 PR #${pr.number}，无法按 PR 创建前恢复路径发布，请对当前提交运行 review_pr`);
+    }
+    if (!remoteHead || remoteHead !== context.resume_branch_sha) {
+      throw new Error(`待恢复分支 ${branch} 远端提交已偏离锁定基线 ${context.resume_branch_sha}（当前为 ${remoteHead || '不存在'}），已停止发布`);
+    }
   } else if (pr && patchBytes > 0) {
     throw new Error(`分支已有 PR #${pr.number}，旧构建不能覆盖其提交，请对当前提交运行 review_pr`);
+  } else if (!pr && remoteHead && context.expected_start_sha && remoteHead !== context.expected_start_sha) {
+    throw new Error(`分支 ${branch} 在发布前已出现未核准远端提交 ${remoteHead}（预期起点 ${context.expected_start_sha}），已停止发布`);
   }
   runGit(['checkout', '-B', branch, remoteHead || `origin/${baseBranch}`], { cwd: WORKSPACE() });
 
@@ -1994,8 +2529,34 @@ export function archive(args, options = {}) {
   const paused = valid.length < reviewers.length;
   const maxRevisions = args['max-revisions'] === undefined ? 1 : Number(args['max-revisions']);
   const manualOnly = !paused && !approved && manualBlockingTotal > 0 && codeBlockingTotal === 0;
-  const canRevise = !paused && !approved && revisionsUsed < maxRevisions && codeBlockingTotal > 0;
-  const escalated = !paused && !approved && !canRevise;
+  let canRevise = !paused && !approved && revisionsUsed < maxRevisions && codeBlockingTotal > 0;
+  let escalated = !paused && !approved && !canRevise;
+  const publishedSha = typeof args['published-sha'] === 'string' ? args['published-sha'].trim() : '';
+  const livePr = options.livePr || null;
+  const livePrError = options.livePrError || null;
+  let headDrifted = false;
+  let headDriftReason = '';
+  if (canRevise) {
+    if (publishedSha && publishedSha !== sha) {
+      headDrifted = true;
+      headDriftReason = `归档提交（${sha}）与本次 publish 输出（${publishedSha}）不一致`;
+    } else if (livePrError) {
+      headDrifted = true;
+      headDriftReason = `无法读取 PR #${prNumber} 实时状态（${livePrError.message || livePrError}）`;
+    } else if (livePr) {
+      if (livePr.state !== 'open') {
+        headDrifted = true;
+        headDriftReason = `PR #${prNumber} 当前状态为 ${livePr.state || '未知'}（非 open）`;
+      } else if (livePr.head?.sha !== sha) {
+        headDrifted = true;
+        headDriftReason = `PR #${prNumber} 实时 head 已漂移为 ${livePr.head?.sha || '未知'}`;
+      }
+    }
+    if (headDrifted) {
+      canRevise = false;
+      escalated = false;
+    }
+  }
   const summary = {
     schema: 1,
     action,
@@ -2016,6 +2577,7 @@ export function archive(args, options = {}) {
     paused,
     revise: canRevise,
     escalated,
+    ...(headDrifted ? { head_drifted: true } : {}),
   };
   writeFileSync(args['summary-out'] || join(WORKSPACE(), '.tri-agent/summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
 
@@ -2053,6 +2615,8 @@ export function archive(args, options = {}) {
     footerLines.push('**暂停**：尚未收齐两位法定 Reviewer 的有效回执，本次不消耗自动修订额度。恢复后执行 `review_pr` 仅补跑缺席或失败方。');
   } else if (manualOnly) {
     footerLines.push('**待维护者核验**：剩余阻塞均为人工核验项，已停止自动修订。请完成核验并把命令、环境与结果补充到 Issue 正文的「维护者预核验」段，再执行 `review_pr`。门禁保持阻塞，不会因停止自动修订而放宽。');
+  } else if (headDrifted) {
+    footerLines.push(`**已停止自动修订（HEAD 漂移）**：${headDriftReason}，已跳过向旧基线派发自动修订并拒绝生成 \`revision-request.json\`。请核对 PR 当前提交后运行 \`review_pr\`。`);
   } else if (canRevise) {
     footerLines.push(`**自动修订**：存在阻塞意见，将进行第 ${round} 次自动修订。成功推送后计数，并触发新提交的 CI 和两家重新审核。`);
   } else {
@@ -2112,38 +2676,61 @@ export function archive(args, options = {}) {
     revise: String(canRevise),
     escalated: String(escalated),
     manual_only: String(manualOnly),
+    head_drifted: String(headDrifted),
     valid_count: String(valid.length),
     blocking_count: String(blockingTotal),
   });
   console.log(comment);
 }
 
-async function dispatchReview(args) {
+export async function dispatchReview(args, options = {}) {
   const prNumber = Number(args.pr);
-  const sha = args.sha;
-  if (!Number.isInteger(prNumber) || !sha) throw new Error('dispatch-review 缺少 --pr / --sha');
+  const sha = String(args.sha || '').trim();
+  if (!Number.isInteger(prNumber) || prNumber <= 0 || !/^[0-9a-f]{40}$/.test(sha)) {
+    throw new Error('dispatch-review 缺少有效的 --pr / --sha');
+  }
+  const runId = Number(args['run-id'] || process.env.GITHUB_RUN_ID || 0);
+  const runAttempt = Number(args['run-attempt'] || process.env.GITHUB_RUN_ATTEMPT || 1);
+  if (!Number.isSafeInteger(runId) || runId <= 0 || !Number.isSafeInteger(runAttempt) || runAttempt <= 0) {
+    throw new Error('dispatch-review 缺少有效的 run_id / run_attempt');
+  }
   const ciRecheck = Boolean(args['ci-recheck']);
   const isCiFix = Boolean(args['ci-fix']);
-  const api = new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
+  const source = isCiFix ? 'ci-fix' : 'revision';
+  const marker = renderUpstreamDispatchMarker({
+    upstream_run_id: runId,
+    upstream_run_attempt: runAttempt,
+    source,
+    pr_number: prNumber,
+    head_sha: sha,
+  });
+  const api = options.api || new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
   const intro = isCiFix
     ? `已推送 CI 自动修复提交（\`${sha}\`），正在重新等待精确 head_sha 的外部 CI 结论。`
     : `已推送第 ${args['revision-number'] || 1} 次自动修订（\`${sha}\`）。`;
   const detail = isCiFix
     ? 'CI 转绿后将自动进入两家独立双审；若仍红且仍有本轮额度将继续自修，用尽后硬停交人工。'
     : '正在显式触发两家 Reviewer 对新的 head_sha 重新审核；旧提交上的批准已自动失效。';
-  await api.commentIssue(prNumber, [
+  const comment = await api.commentIssue(prNumber, [
     intro,
     '',
     detail,
     '',
     `Relates to #${args.issue || ''}`.trim(),
+    '',
+    marker,
   ].join('\n'));
+  const commentId = Number(comment?.id);
+  if (!Number.isSafeInteger(commentId) || commentId <= 0) {
+    throw new Error(`PR #${prNumber} 接力评论未返回有效 comment_id，已取消触发 review_pr`);
+  }
   await api.dispatchWorkflow('tri-agent-dev.yml', 'main', {
     action: 'review_pr',
     pr_number: String(prNumber),
+    upstream_comment_id: String(commentId),
     ...(ciRecheck ? { ci_recheck: 'true' } : {}),
   });
-  console.log(`已触发 tri-agent-dev review_pr（PR #${prNumber} @ ${sha}${ciRecheck ? '，ci_recheck=true' : ''}）`);
+  console.log(`已触发 tri-agent-dev review_pr（PR #${prNumber} @ ${sha}，comment_id=${commentId}${ciRecheck ? '，ci_recheck=true' : ''}）`);
 }
 
 async function main() {
@@ -2156,7 +2743,19 @@ async function main() {
   if (command === 'prepare') return prepare(args);
   if (command === 'render-prompt') return renderPrompt(args);
   if (command === 'publish') return publish(args);
-  if (command === 'archive') return archive(args);
+  if (command === 'archive') {
+    let livePr = null;
+    let livePrError = null;
+    if (args['verify-head']) {
+      try {
+        const api = new GitHubApi({ repo: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN });
+        livePr = await api.getPull(Number(args.pr));
+      } catch (error) {
+        livePrError = error;
+      }
+    }
+    return archive(args, { livePr, livePrError });
+  }
   if (command === 'dispatch-review') return dispatchReview(args);
   throw new Error(`未知子命令：${command}`);
 }

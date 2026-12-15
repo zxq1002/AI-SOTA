@@ -22,11 +22,45 @@ ROLE="${2:-}"
 PROMPT="${3:-}"
 WORKDIR="${4:-}"
 OUT="${5:-}"
+ORIG_ARGS=("$@")
+BUILDER_TEST_STAGE=""
+BUILDER_TEST_PHASE=""
+BUILDER_TEST_RUN_ID=""
+BUILDER_TEST_RUN_ATTEMPT=""
 
 if [ -z "$AGENT" ] || [ -z "$ROLE" ] || [ -z "$PROMPT" ] || [ -z "$WORKDIR" ] || [ -z "$OUT" ]; then
-  echo "用法：run-agent.sh <codex|antigravity|opencode> <builder|reviewer> <prompt_file> <workdir> <output_file>" >&2
+  echo "用法：run-agent.sh <codex|antigravity|opencode> <builder|reviewer> <prompt_file> <workdir> <output_file> [可选自测会话参数]" >&2
   exit 2
 fi
+shift 5
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --builder-test-stage)
+      [ "$#" -ge 2 ] || { echo "缺少参数值：${1}" >&2; exit 2; }
+      BUILDER_TEST_STAGE="$2"
+      shift 2
+      ;;
+    --builder-test-phase)
+      [ "$#" -ge 2 ] || { echo "缺少参数值：${1}" >&2; exit 2; }
+      BUILDER_TEST_PHASE="$2"
+      shift 2
+      ;;
+    --builder-test-run-id)
+      [ "$#" -ge 2 ] || { echo "缺少参数值：${1}" >&2; exit 2; }
+      BUILDER_TEST_RUN_ID="$2"
+      shift 2
+      ;;
+    --builder-test-run-attempt)
+      [ "$#" -ge 2 ] || { echo "缺少参数值：${1}" >&2; exit 2; }
+      BUILDER_TEST_RUN_ATTEMPT="$2"
+      shift 2
+      ;;
+    *)
+      echo "未知参数：${1}" >&2
+      exit 2
+      ;;
+  esac
+done
 case "$AGENT" in codex|antigravity|opencode) ;; *) echo "未知 Agent：${AGENT}" >&2; exit 2 ;; esac
 case "$ROLE" in builder|reviewer) ;; *) echo "未知角色：${ROLE}" >&2; exit 2 ;; esac
 [ -f "$PROMPT" ] || { echo "提示词不存在：$PROMPT" >&2; exit 2; }
@@ -67,7 +101,7 @@ except subprocess.TimeoutExpired:
     except Exception:
         pass
     sys.exit(124)
-' "$0" "$@"
+' "$0" "${ORIG_ARGS[@]}"
 fi
 
 # 仅允许订阅凭据：清除按量 API 与 GitHub 令牌，避免 CLI 静默回退到按量计费或越权写入。
@@ -184,8 +218,37 @@ run_opencode() {
   cmd+=("$prompt_text")
   local config
   if [ "$ROLE" = "builder" ]; then
-    # Builder 彻底关闭 shell（仓库测试/自检由隔离 CI 执行），仅使用内置文件工具编辑受外部目录限制的工作副本。
+    # Builder 彻底关闭 shell（仓库测试/自检由隔离 CI 或受控本地 MCP 执行），仅使用内置文件工具编辑受外部目录限制的工作副本。
     config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"}]}'
+    local script_dir session_script=""
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [ -f "${script_dir}/builder-test-session.py" ]; then
+      session_script="${script_dir}/builder-test-session.py"
+    elif [ -f "${script_dir}/scripts/ci/builder-test-session.py" ]; then
+      session_script="${script_dir}/scripts/ci/builder-test-session.py"
+    fi
+    if [ "$BUILDER_TEST_PHASE" = "code" ] \
+       && { [ "$BUILDER_TEST_STAGE" = "build" ] || [ "$BUILDER_TEST_STAGE" = "revise" ]; } \
+       && [[ "$BUILDER_TEST_RUN_ID" =~ ^[1-9][0-9]*$ ]] \
+       && [[ "$BUILDER_TEST_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] \
+       && [ -n "$session_script" ] \
+       && [ -S "/run/ai-sota-test/control.sock" ] \
+       && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ] \
+       && command -v python3 >/dev/null 2>&1; then
+      (
+        cd "$WORKDIR" && python3 -I "$session_script" \
+          --stage "$BUILDER_TEST_STAGE" \
+          --phase "$BUILDER_TEST_PHASE" \
+          --run-id "$BUILDER_TEST_RUN_ID" \
+          --run-attempt "$BUILDER_TEST_RUN_ATTEMPT" \
+          --workdir "$WORKDIR" \
+          --out "$OUT" \
+          --log "$LOG" \
+          --runner-temp "${RUNNER_TEMP:-}" \
+          -- "${cmd[@]}"
+      )
+      return $?
+    fi
   else
     # Reviewer 禁止编辑与外部目录，只允许只读 git/rg 命令。
     config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"edit","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"},{"action":"shell","resource":"git diff *","effect":"allow"},{"action":"shell","resource":"git status *","effect":"allow"},{"action":"shell","resource":"git log *","effect":"allow"},{"action":"shell","resource":"git show *","effect":"allow"},{"action":"shell","resource":"rg *","effect":"allow"}]}'

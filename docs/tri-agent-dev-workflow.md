@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.65.0 · 更新日期 2026-12-14 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-14；上行为项目版本日期。
+> 版本 v1.65.2 · 更新日期 2026-12-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-15；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -236,7 +236,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 
 中断后的恢复入口取决于修订提交是否已推送。
 
-1. **PR 创建前失败**：恢复后按同一 `issue_number` 重跑 `draft_design` 或 `implement_code`，复用已有分支。轻量通道重跑开发时仍需传 `skip_design=true`，复审时从 PR 分支识别。
+1. **PR 创建前失败**：若目标分支尚未推送或已清理，恢复后按同一 `issue_number` 重跑 `draft_design` 或 `implement_code` 即可；若已有分支先于 PR 创建推送，**禁止自动续做或仅凭提交元数据放行**，须由白名单维护者人工核对远端分支提交与内容后，显式传入完整 40 位 `resume_head_sha` 重跑 `draft_design` / `implement_code`（或先清理旧分支）。轻量通道重跑开发时仍需传 `skip_design=true`，复审时从 PR 分支识别。
 2. **自动修订推送前失败**：恢复后可重跑原入口。当前 SHA 仍须具备两家有效回执、至少一条阻塞意见和剩余修订次数。任一家回执缺失时，先运行 `review_pr`。
 3. **修订已推送，复审缺失或未完成**：对原 PR 运行 `review_pr`，补齐当前 SHA 的回执。CI 接力中断时，对该 SHA 重新触发 CI。
 4. **双审已通过，CI 失败**：偶发执行异常只需重跑同一 SHA 的 CI。需要改代码时，由维护者在原 PR 分支修正并推送新提交，再运行 `review_pr`，核对新 SHA 的两项检查。
@@ -326,7 +326,8 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 ## 8. 安全边界与订阅计费
 
 - `run-agent.sh` 启动任何 CLI 前强制 `unset`：`OPENAI_API_KEY`、`OPENAI_API_BASE`、`OPENAI_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_APPLICATION_CREDENTIALS`、`OPENROUTER_API_KEY`、`GITHUB_TOKEN`、`GH_TOKEN`；
-- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`，并通过 `--settings` 仅授予 `git diff/status/log/show/rev-parse` 与 `rg` 只读命令，避免无头模式因命令权限无法交互确认而缺失回执；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
+- 托管准入与条件本地自测桥接：`prepare` 在进入自托管 Runner 之前强制校验 main 上 `workflow_dispatch` 的白名单维护者或合法机器人接力身份、设计合并授权、轻量双标签与上游发布登记（`dispatch-review` 先写唯一结构化评论标记并传递 `upstream_comment_id`）；若 PR 创建前已有远端分支，拒绝机器人自动续做与未核准复用，仅在白名单维护者显式传入完整 40 位 `resume_head_sha` 并复核分支提交归属后才锁定恢复起点（`resume_branch_sha`）与原 Builder；`build`/`revise` 仅在收到匹配的 `expected_start_sha` 时执行后续安装，`publish` 在打补丁与开 PR 前复核远端头未偏离 `resume_branch_sha`（或未被外部抢先推送）。当 `phase=code`、`builder=opencode` 且自托管机已安装 `/run/ai-sota-test/control.sock` 与 `/usr/local/lib/ai-sota-test/mcp.py` 时，`run-agent.sh` 通过 `scripts/ci/builder-test-session.py` 与受控宿主入口建立仅传整数 `run_id`/`run_attempt` 的会话握手，并按 OpenCode v2.5.1 契约以 `--builder-test-mode enabled` 合入 `mcp.servers.ai-sota-test`、`policies`（`mcp.use` 仅放行 `ai-sota-test`）与 `<server>_<tool>` 权限规则（仅允许 `ai-sota-test_builder_test`）；退出后单独将 `last_test_snapshot_sha256` 与 `verify_snapshot` / `final_snapshot_sha256` 分列记账；未就绪或握手被拒时自动回退原链，`ci-fix` 与 `review` 保持关闭；
+- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`，并通过 `--settings` 仅授予 `git diff/status/log/show/rev-parse` 与 `rg` 只读命令，避免无头模式因命令权限无法交互确认而缺失回执；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；未接入本地自测入口时 Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
 - Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
 - Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`.tri-agent/`、`.tri-agent-artifacts/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
 - Builder 可以提交带占位值的普通文件 `deploy/deploy.env.example`。实际配置 `deploy/deploy.env` 及其他同前缀路径继续受保护，模板仍须通过敏感信息扫描。
@@ -358,9 +359,11 @@ scripts/ci/
   check-design-docs.mjs          方案文档专项检查
   tri-agent-notify.mjs           研发卡点、CI 自修硬停与交接阻塞通知；静态 import 零 npm 依赖——tri-agent-auto/runner-queue/gate 全部 Job 与 dev 的 prepare、publish、publish-ci-fix、archive、publish-revision、dispatch-review、wait-ci、卡点通知 Job 都不执行 `npm ci` 直接运行 scripts/ci 入口（涉及 tri-agent-control.mjs 与 tri-agent-ci-gate.mjs），站点侧 npm 依赖（如 scanner.js 的 markdown-it）只能在使用处动态加载并提供失败降级，`test/tri-agent-ci-deps.test.js` 守护该约束。长期取舍：通知 Job 无依赖运行，`no_changes` 的 Builder 理由在无依赖环境显示「理由未完成脱敏扫描」降级文案（恢复理由需将 scanner 对 inline-images 的依赖惰性化）
   verify-deploy-issues.mjs       部署后健康核验与精准关单
+  builder-test-session.py        OpenCode 代码阶段受控本地自测会话桥接（无专用入口时自动回退原链）
   run-agent.sh                   三家订阅 CLI 无头适配（退出码 0/10/11）
 test/
   tri-agent-gate.test.js
+  tri-agent-admission.test.js
   tri-agent-auto.test.js
   tri-agent-convergence.test.js
   tri-agent-ci-deps.test.js
@@ -371,7 +374,7 @@ test/
 常用本地校验：
 
 ```bash
-node --test test/tri-agent-gate.test.js test/tri-agent-auto.test.js test/tri-agent-convergence.test.js test/tri-agent-ci-deps.test.js test/verify-deploy-issues.test.js test/run-agent.test.js
+node --test test/tri-agent-gate.test.js test/tri-agent-admission.test.js test/tri-agent-auto.test.js test/tri-agent-convergence.test.js test/tri-agent-ci-deps.test.js test/verify-deploy-issues.test.js test/run-agent.test.js
 node scripts/ci/check-tri-agent-gate.mjs --pr 456 --sha <40位SHA> --no-post
 node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 ```

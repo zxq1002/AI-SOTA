@@ -41,6 +41,10 @@ on:
         description: 维护者确认所有剩余阻塞所属的同一条契约（仅 supplement_design）
         required: false
         type: string
+      resume_head_sha:
+        description: PR 创建前已有分支断点续做时，维护者核准的完整 40 位分支头 SHA（仅 draft_design / implement_code，禁止机器人传入）
+        required: false
+        type: string
       builder:
         description: 临时覆盖 Builder（codex / antigravity / opencode；留空使用 .github/tri-agent.json 默认值）
         required: false
@@ -60,6 +64,10 @@ on:
         required: false
         type: boolean
         default: false
+      upstream_comment_id:
+        description: 内部自动接力专用，禁止手工填写（由 publish-revision / publish-ci-fix 自动传入登记评论 ID）
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -92,6 +100,7 @@ jobs:
       issue_number: ${{ steps.prepare.outputs.issue_number }}
       pr_number: ${{ steps.prepare.outputs.pr_number }}
       head_sha: ${{ steps.prepare.outputs.head_sha }}
+      expected_start_sha: ${{ steps.prepare.outputs.expected_start_sha }}
       branch: ${{ steps.prepare.outputs.branch }}
       plan_path: ${{ steps.prepare.outputs.plan_path }}
       max_auto_revisions: ${{ steps.prepare.outputs.max_auto_revisions }}
@@ -123,9 +132,12 @@ jobs:
           PR: ${{ inputs.pr_number }}
           BUILDER: ${{ inputs.builder }}
           FULL_REVIEW: ${{ inputs.full_review }}
+          CI_RECHECK: ${{ inputs.ci_recheck }}
+          UPSTREAM_COMMENT_ID: ${{ inputs.upstream_comment_id }}
           SKIP_DESIGN: ${{ inputs.skip_design }}
           SUPPLEMENT_HEAD_SHA: ${{ inputs.supplement_head_sha }}
           SUPPLEMENT_CONTRACT: ${{ inputs.supplement_contract }}
+          RESUME_HEAD_SHA: ${{ inputs.resume_head_sha }}
         run: |
           set -euo pipefail
           args=(prepare --action "$ACTION" --context-out ".tri-agent/context.json" --existing-dir ".tri-agent/existing")
@@ -133,6 +145,9 @@ jobs:
           [ -n "$PR" ] && args+=(--pr "$PR")
           [ -n "$BUILDER" ] && args+=(--builder "$BUILDER")
           [ "$FULL_REVIEW" = "true" ] && args+=(--full-review)
+          [ "$CI_RECHECK" = "true" ] && args+=(--ci-recheck true)
+          [ -n "$UPSTREAM_COMMENT_ID" ] && args+=(--upstream-comment-id "$UPSTREAM_COMMENT_ID")
+          [ -n "$RESUME_HEAD_SHA" ] && args+=(--resume-head-sha "$RESUME_HEAD_SHA")
           [ "$ACTION" = "implement_code" ] && [ "$SKIP_DESIGN" = "true" ] && args+=(--skip-design)
           if [ "$ACTION" = "supplement_design" ]; then
             args+=("--head-sha=$SUPPLEMENT_HEAD_SHA" "--contract=$SUPPLEMENT_CONTRACT")
@@ -188,9 +203,14 @@ jobs:
         env:
           ACTION: ${{ needs.prepare.outputs.action }}
           HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          EXPECTED_START_SHA: ${{ needs.prepare.outputs.expected_start_sha }}
         run: |
           set -euo pipefail
           start_sha=$(git rev-parse HEAD)
+          if [ -n "$EXPECTED_START_SHA" ] && [ "$start_sha" != "$EXPECTED_START_SHA" ]; then
+            echo "检出提交 ${start_sha} 与 prepare 预期起点 ${EXPECTED_START_SHA} 不一致，已停止" >&2
+            exit 1
+          fi
           if [ "$ACTION" = "supplement_design" ] && [ "$start_sha" != "$HEAD_SHA" ]; then
             echo "设计补修基线已变化，请核对当前提交后重新发起" >&2
             exit 1
@@ -213,7 +233,7 @@ jobs:
             ref=FETCH_HEAD
           fi
           mkdir -p "$RUNNER_TEMP/control"
-          for file in scripts/ci/tri-agent-control.mjs scripts/ci/tri-agent-lib.mjs scripts/ci/tri-agent-ci-gate.mjs .github/prompts/design.md .github/prompts/dev.md; do
+          for file in scripts/ci/tri-agent-control.mjs scripts/ci/tri-agent-lib.mjs scripts/ci/tri-agent-ci-gate.mjs scripts/ci/builder-test-session.py .github/prompts/design.md .github/prompts/dev.md; do
             mkdir -p "$RUNNER_TEMP/control/$(dirname "$file")"
             git show "$ref:$file" > "$RUNNER_TEMP/control/$file"
           done
@@ -231,15 +251,22 @@ jobs:
       - name: 渲染方案/开发提示词
         env:
           PHASE: ${{ needs.prepare.outputs.phase }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
         run: |
           set -euo pipefail
           template="$RUNNER_TEMP/control/.github/prompts/design.md"
           [ "$PHASE" = "code" ] && template="$RUNNER_TEMP/control/.github/prompts/dev.md"
           extra=()
           [ -f ".tri-agent/revision-request.json" ] && extra+=(--revision ".tri-agent/revision-request.json")
+          test_mode="disabled"
+          if [ "$PHASE" = "code" ] && [ "$BUILDER" = "opencode" ] \
+             && [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
+            test_mode="enabled"
+          fi
           node "$RUNNER_TEMP/control/scripts/ci/tri-agent-control.mjs" render-prompt \
             --template "$template" \
             --context ".tri-agent/context.json" \
+            --builder-test-mode "$test_mode" \
             ${extra[@]+"${extra[@]}"} \
             --out ".tri-agent/prompt.md"
 
@@ -247,10 +274,15 @@ jobs:
         id: agent
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
+          PHASE: ${{ needs.prepare.outputs.phase }}
         run: |
           started=$SECONDS
           code=0
-          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/builder.out" || code=$?
+          extra_args=()
+          if [ "$PHASE" = "code" ] && [ "$BUILDER" = "opencode" ]; then
+            extra_args+=(--builder-test-stage build --builder-test-phase "$PHASE" --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "${GITHUB_RUN_ATTEMPT:-1}")
+          fi
+          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/builder.out" ${extra_args[@]+"${extra_args[@]}"} || code=$?
           printf 'Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
           if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
           if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
@@ -608,6 +640,8 @@ jobs:
             --pr "$PR" \
             --sha "$SHA" \
             --issue "$ISSUE" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT:-1}" \
             --ci-fix \
             --ci-recheck
 
@@ -812,10 +846,12 @@ jobs:
       - name: 校验回执并生成汇总结论
         id: archive
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           ACTION: ${{ needs.prepare.outputs.action }}
           PHASE: ${{ needs.prepare.outputs.phase }}
           BUILDER: ${{ needs.prepare.outputs.builder }}
           ISSUE: ${{ needs.prepare.outputs.issue_number }}
+          PUBLISHED_SHA: ${{ needs.publish.outputs.head_sha }}
           MAX_REVISIONS: ${{ needs.prepare.outputs.max_auto_revisions }}
           REVISIONS_USED: ${{ needs.publish.outputs.revisions_used || needs.prepare.outputs.revisions_used }}
           RAW_REVIEW_RUN_ID: ${{ needs.review.outputs.review_run_id }}
@@ -823,6 +859,8 @@ jobs:
           REVIEW_MIN_RUN_ID: ${{ needs.prepare.outputs.review_min_run_id }}
           REVIEW_MIN_RUN_ATTEMPT: ${{ needs.prepare.outputs.review_min_run_attempt }}
         run: |
+          extra_archive=()
+          [ -n "${PUBLISHED_SHA:-}" ] && extra_archive+=(--published-sha "$PUBLISHED_SHA")
           node scripts/ci/tri-agent-control.mjs archive \
             --action "$ACTION" \
             --phase "$PHASE" \
@@ -841,7 +879,9 @@ jobs:
             --review-run-id "${RAW_REVIEW_RUN_ID:-$GITHUB_RUN_ID}" \
             --review-run-attempt "${RAW_REVIEW_RUN_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}" \
             --review-min-run-id "${REVIEW_MIN_RUN_ID:-}" \
-            --review-min-run-attempt "${REVIEW_MIN_RUN_ATTEMPT:-}"
+            --review-min-run-attempt "${REVIEW_MIN_RUN_ATTEMPT:-}" \
+            --verify-head \
+            ${extra_archive[@]+"${extra_archive[@]}"}
 
       - name: 归档 codex 权威回执
         if: hashFiles('.tri-agent/receipts/codex/receipt.json') != ''
@@ -951,6 +991,7 @@ jobs:
           git show "$ref:scripts/ci/tri-agent-control.mjs" > "$RUNNER_TEMP/control/tri-agent-control.mjs"
           git show "$ref:scripts/ci/tri-agent-lib.mjs" > "$RUNNER_TEMP/control/tri-agent-lib.mjs"
           git show "$ref:scripts/ci/tri-agent-ci-gate.mjs" > "$RUNNER_TEMP/control/tri-agent-ci-gate.mjs"
+          git show "$ref:scripts/ci/builder-test-session.py" > "$RUNNER_TEMP/control/builder-test-session.py"
           git show "$ref:scripts/ci/run-agent.sh" > "$RUNNER_TEMP/control/run-agent.sh"
           chmod +x "$RUNNER_TEMP/control/run-agent.sh"
           git show "$ref:.github/prompts/design.md" > "$RUNNER_TEMP/control/design.md"
@@ -969,26 +1010,38 @@ jobs:
       - name: 渲染修订提示词
         env:
           PHASE: ${{ needs.prepare.outputs.phase }}
+          BUILDER: ${{ needs.prepare.outputs.builder }}
           PLAN_PATH: ${{ needs.publish.outputs.plan_path || needs.prepare.outputs.plan_path }}
         run: |
           set -euo pipefail
           template="$RUNNER_TEMP/control/design.md"
           [ "$PHASE" = "code" ] && template="$RUNNER_TEMP/control/dev.md"
+          test_mode="disabled"
+          if [ "$PHASE" = "code" ] && [ "$BUILDER" = "opencode" ] \
+             && [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
+            test_mode="enabled"
+          fi
           node "$RUNNER_TEMP/control/tri-agent-control.mjs" render-prompt \
             --template "$template" \
             --context ".tri-agent/context.json" \
             --revision ".tri-agent/revision-request.json" \
+            --builder-test-mode "$test_mode" \
             --extra "PLAN_PATH=${PLAN_PATH}" \
             --out ".tri-agent/prompt.md"
 
-      - name: 运行 Builder 原地修订
+      - name: 运行 Builder 原地修订（${{ needs.prepare.outputs.builder }}，${{ needs.prepare.outputs.phase }}）
         id: agent
         env:
           BUILDER: ${{ needs.prepare.outputs.builder }}
+          PHASE: ${{ needs.prepare.outputs.phase }}
         run: |
           started=$SECONDS
           code=0
-          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/revise.out" || code=$?
+          extra_args=()
+          if [ "$PHASE" = "code" ] && [ "$BUILDER" = "opencode" ]; then
+            extra_args+=(--builder-test-stage revise --builder-test-phase "$PHASE" --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "${GITHUB_RUN_ATTEMPT:-1}")
+          fi
+          bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/revise.out" ${extra_args[@]+"${extra_args[@]}"} || code=$?
           printf 'Revise Builder %s 耗时：%ss（退出码 %s）\n' "$BUILDER" "$((SECONDS - started))" "$code"
           if [ "$code" -eq 10 ]; then echo "login=true" >> "$GITHUB_OUTPUT"; fi
           if [ "$code" -eq 11 ]; then echo "quota=true" >> "$GITHUB_OUTPUT"; fi
@@ -1123,6 +1176,8 @@ jobs:
             --pr "$PR" \
             --sha "$SHA" \
             --issue "$ISSUE" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT:-1}" \
             --revision-number "$REVISION_NUMBER" \
             ${extra[@]+"${extra[@]}"}
 
