@@ -844,6 +844,12 @@ if os.environ.get("TEST_CODEX_PLAIN") == "1":
     with open(argv[argv.index("-o") + 1], "w", encoding="utf-8") as fh:
         fh.write("fallback-codex-ok")
     sys.exit(0)
+if os.environ.get("TEST_CODEX_FAIL") == "login":
+    sys.stderr.write("Not logged in\\n")
+    sys.exit(7)
+if os.environ.get("TEST_CODEX_FAIL") == "quota":
+    sys.stderr.write("429 rate limit exceeded\\n")
+    sys.exit(1)
 assert argv.count("--ignore-user-config") == 1
 assert "--sandbox" in argv and argv[argv.index("--sandbox") + 1] == "workspace-write"
 assert "-m" in argv and argv[argv.index("-m") + 1] == "codex-test"
@@ -860,6 +866,8 @@ while index < len(argv):
 prefix = "mcp_servers.ai-sota-test."
 keys = {key[len(prefix):] for key in overrides if key.startswith(prefix)}
 assert keys == {"command", "args", "env", "startup_timeout_sec", "tool_timeout_sec"}, keys
+assert set(overrides) == {"model_reasoning_effort"} | {prefix + key for key in keys}, overrides.keys()
+assert overrides["model_reasoning_effort"] == '"high"'
 assert json.loads(overrides[prefix + "command"]) == sys.executable
 assert json.loads(overrides[prefix + "args"]) == ["-I", os.environ["TEST_CODEX_MCP"]]
 assert overrides[prefix + "startup_timeout_sec"] == "10"
@@ -994,7 +1002,7 @@ os.environ.update({
     "TEST_CODEX_PROMPT": prompt_text,
     "TEST_CODEX_BRIDGE_LOG": bridge_log,
 })
-cmd = [fake_codex, "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "--color", "never", "-C", work, "-m", "codex-test", "-o", out_f, "-"]
+cmd = [fake_codex, "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "--color", "never", "-C", work, "-m", "codex-test", "-c", 'model_reasoning_effort="high"', "-o", out_f, "-"]
 rc = bts.run_codex_with_session(
     stage="build",
     phase="code",
@@ -1037,6 +1045,45 @@ rc2 = bts.run_codex_with_session(
 assert rc2 == 0
 assert open(out_f, encoding="utf-8").read() == "fallback-codex-ok"
 assert recorded[0] == {"type": "handshake", "run_id": 999, "run_attempt": 2}
+
+# 会话路径下 Codex 的认证/限流错误写入同一 $LOG，供 run-agent.sh 既有失败分类映射 10/11
+os.environ.pop("TEST_CODEX_PLAIN", None)
+os.environ["TEST_CODEX_FAIL"] = "login"
+rc3 = bts.run_codex_with_session(
+    stage="revise",
+    phase="code",
+    run_id=890,
+    run_attempt=1,
+    workdir=work,
+    out_file=out_f,
+    log_file=log_f,
+    prompt_file=prompt,
+    codex_cmd=cmd,
+    runner_temp=rtemp,
+    control_socket=ctrl_path,
+    mcp_script=mcp_path,
+    python_bin=sys.executable,
+)
+assert rc3 == 7
+assert "Not logged in" in open(log_f, encoding="utf-8").read()
+os.environ["TEST_CODEX_FAIL"] = "quota"
+rc4 = bts.run_codex_with_session(
+    stage="revise",
+    phase="code",
+    run_id=891,
+    run_attempt=1,
+    workdir=work,
+    out_file=out_f,
+    log_file=log_f,
+    prompt_file=prompt,
+    codex_cmd=cmd,
+    runner_temp=rtemp,
+    control_socket=ctrl_path,
+    mcp_script=mcp_path,
+    python_bin=sys.executable,
+)
+assert rc4 == 1
+assert "rate limit" in open(log_f, encoding="utf-8").read()
 
 stop_srv.set()
 srv.close()

@@ -734,6 +734,7 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.match(enabledText, /同一快照.*超时.*禁止.*重跑/);
   assert.match(enabledText, /串行.*正式 CI/);
   assert.match(enabledText, /最终总结逐项列出执行项、当前快照、结果及仍待正式 CI 核验项/);
+  assert.match(enabledText, /未实际挂载 `builder_test`（例如宿主准入未放行而降级），严禁改在宿主直接运行仓库命令，沿用 CI 路径并在最终总结如实注明/);
   assert.doesNotMatch(disabledText, /同一快照|test-all/);
   assert.match(enabledText, /严禁.*直接运行/);
 });

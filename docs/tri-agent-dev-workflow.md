@@ -149,7 +149,7 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 - 使用安装器时，通过安装参数或 `sudo ai-sota-runner models` 管理三家默认模型，预检与 Actions 共用同一份配置。见[配置与调整默认模型](tri-agent-runner-install.md#3-配置与调整默认模型)；
 - 手工配置的 Runner 可用 `TRI_AGENT_CODEX_MODEL`、`TRI_AGENT_AGY_MODEL`、`TRI_AGENT_OPENCODE_MODEL` 指定模型。OpenCode 只接收 `opencode-go/` 前缀，可附加档位（如 `opencode-go/deepseek-v4.1-flash#high`），未指定时调用脚本默认使用 `opencode-go/kimi-k3`。调用脚本也支持用 `TRI_AGENT_AGY_EFFORT` 单独设置 Antigravity 思考强度；
 - 模型任务串行：`ai-sota-agent` Runner 一次只执行一个模型 Job；workflow 内按 `github.run_id` 分组，Reviewer 在单个 Job 内顺序运行，避免全局并发组替换待运行任务。
-- 代码阶段受控本地自测按席位开放：OpenCode 与 Codex 在宿主 `ai-sota-test` 入口就绪时通过 `scripts/ci/builder-test-session.py` 建立唯一的整数握手桥接，Codex 在 `exec` 参数中追加 `--ignore-user-config` 与仅含 `ai-sota-test` 的 `-c mcp_servers.ai-sota-test.*` 覆盖，保留原 `workspace-write` 沙箱与输出参数。Antigravity CLI 1.5.30 的 `--settings` 不接受 `mcpServers`，MCP 只能来自全局 `~/.gemini/config/mcp_config.json` 或可被 Builder 写入的工作区 `.agents/mcp_config.json`/插件，不满足会话级生效与工作区配置隔离约束；按方案 §4.6 保持关闭并记录阻塞，继续走原无工具路径与正式 CI，不放宽沙箱，也不以通用 shell 或其他全局配置回退。
+- 代码阶段受控本地自测按席位开放：OpenCode 与 Codex 在宿主 `ai-sota-test` 入口就绪时通过 `scripts/ci/builder-test-session.py` 建立唯一的整数握手桥接，Codex 在 `exec` 参数中追加 `--ignore-user-config` 与仅含 `ai-sota-test` 的 `-c mcp_servers.ai-sota-test.*` 覆盖，保留原 `workspace-write` 沙箱与输出参数。Antigravity 的 `agy --print` 模式（含 `--settings`）不支持会话级 MCP 注入，MCP 只能来自全局 `~/.gemini/config/mcp_config.json` 或可被 Builder 写入的工作区 `.agents/mcp_config.json`/插件，不满足会话级生效与工作区配置隔离约束；虽然 `agy` 已内置 `agy acp` 协议支持会话级 `mcpServers` 注入与程序化权限审批，但偏离方案 §4.6 当前约定的 `--print`/`stream-json` 形态，本片保持关闭并记录为待维护者评估是否改走 `agy acp` 路径，继续走原无工具路径与正式 CI，不放宽沙箱，也不以通用 shell 或其他全局配置回退。
 - 宿主依赖安装首期保持 `build`、`revise` 与 `ci-fix` 的 `npm ci --ignore-scripts`，测试容器内不重复安装依赖。宿主对照按方案 §4.7 在独立干净工作副本固定提交、CLI、任务与 npm 缓存初态，做有无该步骤的配对并交换顺序，三家各覆盖 `build` 与 `revise`，记录安装、首个工具可用、容器冷拉与热跑耗时，并实际核对依赖 API 签名/源码读取、提示词渲染、测试回执、HEAD 断言与补丁内容；只有可重复收益且能事先判定任务需要类型/源码时才由维护者按受审流程决定按需安装，证据不足保持现状。
 
 ### 2.2 Job 权限
@@ -361,7 +361,7 @@ scripts/ci/
   check-design-docs.mjs          方案文档专项检查
   tri-agent-notify.mjs           研发卡点、CI 自修硬停与交接阻塞通知；静态 import 零 npm 依赖——tri-agent-auto/runner-queue/gate 全部 Job 与 dev 的 prepare、publish、publish-ci-fix、archive、publish-revision、dispatch-review、wait-ci、卡点通知 Job 都不执行 `npm ci` 直接运行 scripts/ci 入口（涉及 tri-agent-control.mjs 与 tri-agent-ci-gate.mjs），站点侧 npm 依赖（如 scanner.js 的 markdown-it）只能在使用处动态加载并提供失败降级，`test/tri-agent-ci-deps.test.js` 守护该约束。长期取舍：通知 Job 无依赖运行，`no_changes` 的 Builder 理由在无依赖环境显示「理由未完成脱敏扫描」降级文案（恢复理由需将 scanner 对 inline-images 的依赖惰性化）
   verify-deploy-issues.mjs       部署后健康核验与精准关单
-  builder-test-session.py        OpenCode / Codex 代码阶段受控本地自测会话桥接（无专用入口或握手被拒时自动回退原链；Antigravity 1.5.30 不支持会话级 MCP 配置保持关闭）
+  builder-test-session.py        OpenCode / Codex 代码阶段受控本地自测会话桥接（无专用入口或握手被拒时自动回退原链；Antigravity 的 agy --print 不支持会话级 MCP 注入、内置 agy acp 偏离当前方案约定而保持关闭）
   run-agent.sh                   三家订阅 CLI 无头适配（退出码 0/10/11）
 test/
   tri-agent-gate.test.js

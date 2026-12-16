@@ -141,9 +141,9 @@ with tempfile.TemporaryDirectory(prefix="ast-adm-") as tmp:
                     {"name": "build (codex)", "status": "in_progress", "runner_id": 77, "runner_name": "ora2", "started_at": "2026-12-15T01:05:00Z", "steps": [{"name": "运行 Builder（codex，code）", "status": "in_progress"}]},
                 ]
                 return mod.HttpResponse(200, hdrs, json.dumps({"total_count": 2, "jobs": jobs}).encode())
-            if sc in ("codex_build", "codex_revise", "antigravity_build"):
+            if sc in ("codex_build", "codex_revise", "antigravity_build", "antigravity_revise"):
                 builder = sc.split("_")[0]
-                step_name = "运行 Builder 原地修订（codex，code）" if sc == "codex_revise" else f"运行 Builder（{builder}，code）"
+                step_name = f"运行 Builder 原地修订（{builder}，code）" if sc.endswith("_revise") else f"运行 Builder（{builder}，code）"
                 jobs = [
                     {"name": "prepare", "status": "completed", "conclusion": "success"},
                     {
@@ -259,6 +259,7 @@ with tempfile.TemporaryDirectory(prefix="ast-adm-") as tmp:
         ("codex_build", {"opencode", "codex"}, "codex", "build"),
         ("codex_revise", {"opencode", "codex"}, "codex", "revise"),
         ("antigravity_build", {"opencode", "antigravity"}, "antigravity", "build"),
+        ("antigravity_revise", {"opencode", "antigravity"}, "antigravity", "revise"),
     ]:
         cfg2 = dataclasses.replace(cfg, enabled_seats=frozenset(seats))
         state.update({"scenario": scenario, "rest_calls": 0, "jobs_poll": 0, "remaining": 60})

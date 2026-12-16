@@ -183,10 +183,11 @@ run_codex() {
 }
 
 run_agy() {
-  # Antigravity 1.5.30 的 --settings 不支持 mcpServers，MCP 仅能来自全局
+  # Antigravity 的 agy --print 模式（含 --settings）不支持会话级 MCP 注入，MCP 仅能来自全局
   # ~/.gemini/config/mcp_config.json 或工作区 .agents/mcp_config.json/插件；后者可由 Builder
-  # 写入，违反会话级隔离与“工作区配置不能添加服务器”要求。按方案 §4.6 保持关闭并记录阻塞，
-  # 不注入工具、不改 shell/sandbox 边界；待维护者评估受支持版本后再接入。
+  # 写入，违反会话级隔离与“工作区配置不能添加服务器”要求。agy 内置 agy acp 协议已支持会话级
+  # mcpServers 注入与程序化权限审批，但偏离方案 §4.6 当前的 --print/stream-json 约定。本片保持关闭，
+  # 不注入工具、不改 shell/sandbox 边界；待维护者评估是否改走 agy acp 路径后再接入。
   local mode="plan"
   [ "$ROLE" = "builder" ] && mode="accept-edits"
   # agy 的 -p/--print 接收单个参数；大提示词会触发 Linux 单参数上限（MAX_ARG_STRLEN）。

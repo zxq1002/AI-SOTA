@@ -11,8 +11,10 @@
    - Codex：在 `exec` 参数中追加 `--ignore-user-config` 与仅含 `ai-sota-test` 的
      `-c mcp_servers.ai-sota-test.*` 覆盖，保留原 workspace-write 沙箱与输出参数，并屏蔽
      用户配置及未受信任工作区配置；
-   Antigravity 1.5.30 无会话级 MCP 配置入口且工作区 `.agents/mcp_config.json` 可被 Builder 写入，
-   按方案 §4.6 保持关闭，由 run-agent.sh 走原路径，不从全局或工作区配置注入；
+   Antigravity 的 agy --print 模式（含 --settings）无会话级 MCP 配置入口且工作区
+   `.agents/mcp_config.json` 可被 Builder 写入；agy 内置 agy acp 虽支持会话级 mcpServers 注入，
+   但偏离方案 §4.6 当前的 --print/stream-json 约定，本片保持关闭，由 run-agent.sh 走原路径，
+   不从全局或工作区配置注入；
 4. 转发允许列表内（run/cancel）工具请求并屏蔽底层套接字与令牌细节；每次 `run` 覆盖完整结果元组，
    CLI 退出后单独执行一次快照复核（verify_snapshot）并在脱敏摘要中将上次自测哈希与最终工作树哈希分开记录；
 5. 主机入口不可用、握手失败或异常时安全降级回原始 CLI 路径，不放宽任何沙箱边界。
