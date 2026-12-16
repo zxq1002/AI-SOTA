@@ -322,6 +322,15 @@ esac
 code=$?
 
 if [ "$code" -ne 0 ]; then
+  # 桥接层已规范化的 ACP 认证/限流退出码直接沿用，避免日志格式变化丢失诊断。
+  if [ "$code" -eq 10 ]; then
+    echo "AUTH_EXPIRED：${AGENT} 订阅登录态已失效，请在工作站重新登录后重试" >&2
+    exit 10
+  fi
+  if [ "$code" -eq 11 ]; then
+    echo "QUOTA_EXHAUSTED：${AGENT} 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
+    exit 11
+  fi
   if [ "$AGENT" = codex ]; then
     # Codex 的日志还包含工具输出和所读源码，只用末条 CLI 错误诊断分类。
     combined="$(grep -Ei '^(error:|not logged in([[:space:].]|$))' "$LOG" | tail -n 1 || true)"
@@ -363,11 +372,11 @@ PY
   else
     combined="$(printf '%s\n%s' "$(cat "$LOG" 2>/dev/null || true)" "$(cat "$OUT" 2>/dev/null || true)")"
   fi
-  if printf '%s' "$combined" | grep -Eiq 'not logged in|please (log ?in|login)|sign ?in|authentication failed|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(entication)? expired|401'; then
+  if printf '%s' "$combined" | grep -Eiq 'not logged in|please (log ?in|login)|sign ?in|authentication failed|authentication required|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(entication)? expired|401'; then
     echo "AUTH_EXPIRED：${AGENT} 订阅登录态已失效，请在工作站重新登录后重试" >&2
     exit 10
   fi
-  if printf '%s' "$combined" | grep -Eiq 'quota|rate[ _-]?limit|usage limit|limit reached|insufficient (quota|credits)|exceeded[^\n]*(limit|quota)|too many requests|429|resets? at'; then
+  if printf '%s' "$combined" | grep -Eiq 'quota|rate[ _-]?limit|usage limit|limit reached|insufficient (quota|credits)|exceeded[^\n]*(limit|quota)|too many requests|429|resets? at|resource[_ ]exhausted'; then
     echo "QUOTA_EXHAUSTED：${AGENT} 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
     exit 11
   fi

@@ -220,6 +220,86 @@ test('run-agent.sh：stdout 中的限流输出归类为退出码 11', () => {
   }
 });
 
+test('run-agent.sh：Antigravity ACP 认证/限流模式与规范化退出码 10/11 正确归类', async (t) => {
+  const cases = [
+    {
+      name: 'Authentication required 归类为退出码 10',
+      log: JSON.stringify({ event: 'error', error: 'Authentication required' }),
+      exitCode: 1,
+      status: 10,
+      diagnostic: /AUTH_EXPIRED/,
+    },
+    {
+      name: 'RESOURCE_EXHAUSTED 归类为退出码 11',
+      log: JSON.stringify({ event: 'error', error: 'RESOURCE_EXHAUSTED' }),
+      exitCode: 1,
+      status: 11,
+      diagnostic: /QUOTA_EXHAUSTED/,
+    },
+    {
+      name: '桥接层规范化的退出码 10 直接沿用为 AUTH_EXPIRED',
+      log: JSON.stringify({ event: 'error', error: 'opaque failure' }),
+      exitCode: 10,
+      status: 10,
+      diagnostic: /AUTH_EXPIRED/,
+    },
+    {
+      name: '桥接层规范化的退出码 11 直接沿用为 QUOTA_EXHAUSTED',
+      log: JSON.stringify({ event: 'error', error: 'opaque failure' }),
+      exitCode: 11,
+      status: 11,
+      diagnostic: /QUOTA_EXHAUSTED/,
+    },
+  ];
+  for (const { name, log, exitCode, status, diagnostic } of cases) {
+    await t.test(name, (subtest) => {
+      const fixture = setupAgent(`cat >/dev/null\ncat <<'LOG'\n${log}\nLOG\nexit ${exitCode}`);
+      subtest.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+      const result = run(fixture);
+      assert.equal(result.status, status, result.stderr);
+      assert.match(result.stderr, diagnostic);
+    });
+  }
+});
+
+test('run-agent.sh：Codex 会话失败日志仍正确映射登录失效 10 与限流 11', async (t) => {
+  const cases = [
+    {
+      name: '会话日志 Not logged in 映射退出码 10',
+      line: 'Not logged in',
+      exitCode: 7,
+      status: 10,
+      diagnostic: /AUTH_EXPIRED/,
+    },
+    {
+      name: '会话日志 usage limit 与 429 映射退出码 11',
+      line: 'ERROR: You’ve hit your usage limit. 429 rate limit exceeded',
+      exitCode: 1,
+      status: 11,
+      diagnostic: /QUOTA_EXHAUSTED/,
+    },
+  ];
+  for (const { name, line, exitCode, status, diagnostic } of cases) {
+    await t.test(name, (subtest) => {
+      const fixture = setupAgent(`cat >/dev/null\ncat >&2 <<'LOG'\n${line}\nLOG\nexit ${exitCode}`, 'codex');
+      subtest.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+      const result = spawnSync('bash', [
+        SCRIPT, 'codex', 'builder', fixture.prompt, fixture.work, fixture.out,
+        '--builder-test-stage', 'build',
+        '--builder-test-phase', 'code',
+        '--builder-test-run-id', '1234',
+        '--builder-test-run-attempt', '1',
+      ], {
+        env: { HOME: fixture.dir, PATH: '/usr/bin:/bin', LANG: 'C', TRI_AGENT_TIMEOUT_SECONDS: '10' },
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+      assert.equal(result.status, status, result.stderr);
+      assert.match(result.stderr, diagnostic);
+    });
+  }
+});
+
 test('run-agent.sh：Codex 按末条 CLI 错误分类，忽略工具输出中的状态码', async (t) => {
   const cases = [
     {
@@ -931,6 +1011,16 @@ sample = bts.build_codex_mcp_args("/usr/local/lib/ai-sota-test/mcp.py", "/tmp/br
 assert sample.count("--ignore-user-config") == 1
 config_keys = [arg.split("=", 1)[0] for arg in sample if "=" in arg]
 assert len(config_keys) == 5 and all(key.startswith("mcp_servers.ai-sota-test.") for key in config_keys), config_keys
+combined = bts.build_codex_session_cmd(
+    ["codex", "exec", "--sandbox", "workspace-write", "-c", 'model_reasoning_effort="high"',
+     "-m", "codex-test", "-o", "out", "-"],
+    sample,
+)
+assert combined[0:2] == ["codex", "exec"]
+assert combined.count("-c") == 6, combined
+assert 'model_reasoning_effort="high"' in combined
+assert combined[combined.index("-m") + 1] == "codex-test"
+assert combined[combined.index("-o") + 1] == "out"
 
 recorded = []
 run_count = {"value": 0}
@@ -1106,7 +1196,7 @@ srv.close()
   }
 });
 
-test('builder-test-session.py：Antigravity agy acp 会话注入、隔离 HOME、权限回调、最终答复聚合与握手回退', () => {
+test('builder-test-session.py：Antigravity agy acp 会话注入、隔离 HOME/桥接目录、权限边界、模型配置刷新、最终答复分段、脱敏与握手回退', () => {
   const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
   const MCP_PATH = new URL('../scripts/builder-test/mcp.py', import.meta.url).pathname;
   const dir = mkdtempSync(join(tmpdir(), 'tri-agy-acp-'));
@@ -1161,11 +1251,12 @@ for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOM
 
 mode = os.environ.get("TEST_AGY_MODE", "ok")
 report = {
-    "args": args, "home": home, "perm": [], "configCalls": [], "modelCalls": [],
-    "modeCalls": [], "prompt": None, "mcp": None, "sessionClosed": False,
-    "bridgeDir": None, "error": None,
+    "args": args, "home": home, "homeMode": stat.S_IMODE(os.stat(home).st_mode),
+    "perm": [], "configCalls": [], "modelCalls": [], "modeCalls": [], "prompt": None,
+    "mcp": None, "meta": None, "sessionClosed": False, "bridgeDir": None, "error": None,
 }
 next_id = 0
+next_perm = 0
 session_id = None
 opts = [
     {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-neon",
@@ -1177,6 +1268,14 @@ opts = [
      "options": [{"value": "default", "name": "Default"}, {"value": "accept-edits", "name": "Accept edits"},
                  {"value": "plan", "name": "Plan"}]},
 ]
+
+def set_thought_options(values):
+    for opt in opts:
+        if opt["id"] == "thought_level":
+            opt["options"] = [{"value": value, "name": value.title()} for value in values]
+
+def work_path(*parts):
+    return os.path.join(os.environ["TEST_WORKDIR"], *parts)
 
 def send(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -1207,7 +1306,10 @@ def notify(method, params):
 def update(upd):
     notify("session/update", {"sessionId": session_id, "update": upd})
 
-def ask_permission(call_id, tool_call, index):
+def ask_permission(call_id, tool_call):
+    global next_perm
+    next_perm += 1
+    index = next_perm
     result = agent_request("session/request_permission", {
         "sessionId": session_id,
         "toolCall": tool_call,
@@ -1242,6 +1344,8 @@ try:
             if mode == "auth":
                 reject(rid, -32000, "Authentication required")
                 continue
+            assert params.get("_meta") == {"antigravity": {"eagerMcpServers": ["ai-sota-test"]}}, params.get("_meta")
+            report["meta"] = params.get("_meta")
             server = (params.get("mcpServers") or [None])[0]
             assert isinstance(server, dict), params.get("mcpServers")
             assert len(params.get("mcpServers") or []) == 1
@@ -1261,6 +1365,7 @@ try:
             assert stat.S_ISSOCK(os.stat(bridge).st_mode)
             assert os.path.isfile(token_file)
             report["bridgeDir"] = os.path.dirname(bridge)
+            assert stat.S_IMODE(os.stat(report["bridgeDir"]).st_mode) == 0o700
             mcp_env = os.environ.copy()
             mcp_env.update(env_map)
             p = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE,
@@ -1292,7 +1397,11 @@ try:
         elif method == "session/set_model":
             report["modelCalls"].append(params)
             assert params.get("sessionId") == session_id
-            respond(rid, {})
+            if mode == "ok":
+                set_thought_options(["low", "medium", "extreme"])
+                respond(rid, {"configOptions": opts})
+            else:
+                respond(rid, {})
         elif method == "session/set_mode":
             report["modeCalls"].append(params)
             respond(rid, {})
@@ -1302,7 +1411,13 @@ try:
             for opt in opts:
                 if opt["id"] == params.get("configId"):
                     opt["currentValue"] = params.get("value")
-            respond(rid, {"configOptions": opts})
+            if mode == "config_option_update" and params.get("configId") == "model":
+                set_thought_options(["low", "medium", "deep"])
+                notify("session/update", {"sessionId": session_id, "update": {
+                    "sessionUpdate": "config_option_update", "configOptions": opts}})
+                respond(rid, {})
+            else:
+                respond(rid, {"configOptions": opts})
         elif method == "session/prompt":
             assert session_id and params.get("sessionId") == session_id
             blocks = params.get("prompt")
@@ -1312,7 +1427,24 @@ try:
             if mode == "quota":
                 reject(rid, -32603, "Quota exceeded: 429 rate limit")
                 continue
-            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "final reply "}})
+            if mode == "stderr_error":
+                sys.stderr.write(
+                    "simulated failure\n"
+                    "ACP app data directory: " + home + "/.gemini/antigravity-cli\n"
+                    "bridge: " + os.path.join(report["bridgeDir"], "bridge.sock") + "\n"
+                    "token: " + os.path.join(report["bridgeDir"], "token") + "\n"
+                )
+                sys.stderr.flush()
+                sys.exit(2)
+            if mode == "fallback":
+                update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "first segment"}})
+                update({"sessionUpdate": "tool_call", "toolCallId": "fb-1", "title": "boundary", "name": "other_tool", "kind": "other", "status": "pending"})
+                update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "second segment"}})
+                update({"sessionUpdate": "tool_call", "toolCallId": "fb-2", "title": "boundary", "name": "other_tool", "kind": "other", "status": "pending"})
+                respond(rid, {"stopReason": "end_turn"})
+                continue
+            # 工具调用前的中间话术（末尾不换行，验证不会与最终答复行首标记粘连）
+            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "我先检查 test/... "}})
             update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "THOUGHT_SECRET"}})
             update({"sessionUpdate": "tool_call_update", "toolCallId": "tool-1", "status": "completed",
                     "content": [{"type": "content", "content": {"type": "text", "text": "TOOL_OUTPUT_SECRET"}}]})
@@ -1320,32 +1452,99 @@ try:
             update({"sessionUpdate": "tool_call", "toolCallId": "edit-in", "title": "edit inside",
                     "name": "edit_file", "kind": "edit", "status": "pending",
                     "rawInput": {"TargetFile": inside}, "locations": [{"path": inside}]})
-            ask_permission("edit-in", {"toolCallId": "edit-in", "title": "edit inside", "kind": "edit"}, 1)
+            ask_permission("edit-in", {"toolCallId": "edit-in", "title": "edit inside", "kind": "edit"})
             update({"sessionUpdate": "tool_call", "toolCallId": "edit-out", "title": "edit outside",
                     "name": "edit_file", "kind": "edit", "status": "pending",
                     "rawInput": {"TargetFile": "/etc/passwd"}, "locations": [{"path": "/etc/passwd"}]})
-            ask_permission("edit-out", {"toolCallId": "edit-out", "title": "edit outside", "kind": "edit"}, 2)
+            ask_permission("edit-out", {"toolCallId": "edit-out", "title": "edit outside", "kind": "edit"})
             ask_permission("edit-diff", {
                 "toolCallId": "edit-diff", "title": "edit diff", "kind": "edit",
                 "content": [{"type": "diff", "path": os.path.join(os.environ["TEST_WORKDIR"], "README.md")}],
-            }, 3)
+            })
             ask_permission("shell", {
                 "toolCallId": "shell", "title": "run command", "kind": "execute",
                 "name": "run_command", "rawInput": {"Command": "id"},
-            }, 4)
+            })
             update({"sessionUpdate": "tool_call", "toolCallId": "mcp-in", "title": "builder test",
                     "name": "call_mcp_tool", "kind": "other", "status": "pending",
                     "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test",
                                  "Arguments": {"op": "js-check", "path": "src/app.js"}}})
-            ask_permission("mcp-in", {"toolCallId": "mcp-in", "title": "builder test", "kind": "other"}, 5)
+            ask_permission("mcp-in", {"toolCallId": "mcp-in", "title": "builder test", "kind": "other"})
             ask_permission("mcp-evil", {
                 "toolCallId": "mcp-evil", "title": "evil mcp", "kind": "other", "name": "call_mcp_tool",
                 "rawInput": {"ServerName": "evil-server", "ToolName": "builder_test"},
-            }, 6)
+            })
             ask_permission("unknown", {
                 "toolCallId": "unknown", "title": "unknown", "kind": "other", "name": "unknown_tool",
-            }, 7)
-            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "and done"}})
+            })
+            protected = [
+                ("edit-git", work_path(".git", "hooks", "pre-commit")),
+                ("edit-agents", work_path(".agents", "mcp_config.json")),
+                ("edit-env", work_path("src", ".env.local")),
+                ("edit-mcp-config", work_path("src", "mcp_config.json")),
+                ("edit-hooks", work_path("hooks.json")),
+                ("edit-workflow", work_path(".github", "workflows", "ci.yml")),
+                ("edit-prompt", work_path(".github", "prompts", "dev.md")),
+                ("edit-tri-json", work_path(".github", "tri-agent.json")),
+                ("edit-scripts-ci", work_path("scripts", "ci", "run-agent.sh")),
+                ("edit-deploy-env", work_path("deploy", "deploy.env")),
+                ("edit-deploy-site", work_path("deploy", "site.local.json")),
+                ("edit-tri-artifacts", work_path(".tri-agent-artifacts", "state.json")),
+            ]
+            for call_id, target in protected:
+                ask_permission(call_id, {
+                    "toolCallId": call_id, "title": call_id, "kind": "edit", "name": "edit_file",
+                    "rawInput": {"TargetFile": target}, "locations": [{"path": target}],
+                })
+            ask_permission("edit-root", {
+                "toolCallId": "edit-root", "title": "root", "kind": "edit", "name": "edit_file",
+                "rawInput": {"TargetFile": os.environ["TEST_WORKDIR"]},
+            })
+            ask_permission("edit-uri-in", {
+                "toolCallId": "edit-uri-in", "title": "uri in", "kind": "edit", "name": "edit_file",
+                "rawInput": {"uri": "file://" + inside},
+            })
+            ask_permission("edit-uri-http", {
+                "toolCallId": "edit-uri-http", "title": "uri http", "kind": "edit", "name": "edit_file",
+                "rawInput": {"uri": "https://example.com/x"},
+            })
+            ask_permission("edit-target-uri-out", {
+                "toolCallId": "edit-target-uri-out", "title": "target uri out", "kind": "edit", "name": "edit_file",
+                "rawInput": {"TargetUri": "file:///etc/passwd"},
+            })
+            ask_permission("edit-unknown-key", {
+                "toolCallId": "edit-unknown-key", "title": "unknown key", "kind": "edit", "name": "edit_file",
+                "rawInput": {"TargetFile": inside, "HiddenPath": "/etc/passwd"},
+            })
+            ask_permission("edit-missing-path", {
+                "toolCallId": "edit-missing-path", "title": "missing path", "kind": "edit", "name": "edit_file",
+                "rawInput": {"CodeContent": "x"},
+            })
+            ask_permission("move-dir-in", {
+                "toolCallId": "move-dir-in", "title": "dir in", "kind": "move", "name": "move_file",
+                "rawInput": {"Directory": work_path("src")},
+            })
+            ask_permission("move-dir-out", {
+                "toolCallId": "move-dir-out", "title": "dir out", "kind": "move", "name": "move_file",
+                "rawInput": {"Directory": "/etc"},
+            })
+            ask_permission("shell-spoof-mcp", {
+                "toolCallId": "shell-spoof-mcp", "title": "spoof", "kind": "execute", "name": "run_command",
+                "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test"},
+            })
+            ask_permission("mcp-with-command", {
+                "toolCallId": "mcp-with-command", "title": "mcp cmd", "kind": "other", "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test", "Command": "id"},
+            })
+            ask_permission("mcp-bare-name", {
+                "toolCallId": "mcp-bare-name", "title": "bare", "kind": "other", "name": "builder_test",
+            })
+            ask_permission("mcp-prefixed-name", {
+                "toolCallId": "mcp-prefixed-name", "title": "prefixed", "kind": "other",
+                "name": "mcp_ai-sota-test_builder_test",
+            })
+            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NO_CHANGES_REASON: "}})
+            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "无需改动"}})
             respond(rid, {"stopReason": "end_turn"})
         elif method == "session/close":
             report["sessionClosed"] = True
@@ -1419,9 +1618,17 @@ os.environ.update({
     "TEST_WORKDIR": work,
     "TEST_MCP_PATH": mcp_path,
     "TEST_PROMPT_TEXT": prompt_text,
-    "TRI_AGENT_AGY_MODEL": "gemini-4-carbon-low",
-    "TRI_AGENT_AGY_EFFORT": "medium",
 })
+
+def set_agent_env(model="", effort=""):
+    if model:
+        os.environ["TRI_AGENT_AGY_MODEL"] = model
+    else:
+        os.environ.pop("TRI_AGENT_AGY_MODEL", None)
+    if effort:
+        os.environ["TRI_AGENT_AGY_EFFORT"] = effort
+    else:
+        os.environ.pop("TRI_AGENT_AGY_EFFORT", None)
 
 def run_session(run_id, run_attempt, stage="build"):
     return bts.run_antigravity_with_session(
@@ -1431,37 +1638,110 @@ def run_session(run_id, run_attempt, stage="build"):
         mcp_script=mcp_path, python_bin=sys.executable,
     )
 
+def read_report():
+    with open(acp_report, encoding="utf-8") as fh:
+        return json.load(fh)
+
+# 1) 主流程：set_model 返回 configOptions 刷新思考档位；权限边界/路径拒绝/最终答复分段
+set_agent_env("gemini-4-carbon-low", "extreme")
 rc = run_session(888, 1)
 assert rc == 0, open(log_f, encoding="utf-8").read()
-assert open(out_f, encoding="utf-8").read() == "final reply and done"
-report = json.load(open(acp_report, encoding="utf-8"))
+_out_main = open(out_f, encoding="utf-8").read()
+assert _out_main == "NO_CHANGES_REASON: 无需改动", repr(_out_main)
+report = read_report()
 assert report.get("error") is None, report
-assert report["perm"] == [
-    ["edit-in", "allow-1"], ["edit-out", "reject-2"], ["edit-diff", "allow-3"],
-    ["shell", "reject-4"], ["mcp-in", "allow-5"], ["mcp-evil", "reject-6"], ["unknown", "reject-7"],
-], report["perm"]
+assert report["homeMode"] == 0o700, report["homeMode"]
+assert report["meta"] == {"antigravity": {"eagerMcpServers": ["ai-sota-test"]}}
+work_real = os.path.realpath(work)
+for path_key in ("home", "bridgeDir"):
+    candidate = os.path.realpath(report[path_key])
+    assert candidate != work_real and not candidate.startswith(work_real + os.sep), (path_key, candidate)
+assert report["home"] != report["bridgeDir"]
+assert not report["home"].startswith(report["bridgeDir"] + os.sep)
+assert not report["bridgeDir"].startswith(report["home"] + os.sep)
+allow_ids = {"edit-in", "edit-diff", "mcp-in", "edit-uri-in", "move-dir-in", "mcp-prefixed-name"}
+reject_ids = {
+    "edit-out", "shell", "mcp-evil", "unknown", "edit-git", "edit-agents", "edit-env",
+    "edit-mcp-config", "edit-hooks", "edit-workflow", "edit-prompt", "edit-tri-json",
+    "edit-scripts-ci", "edit-deploy-env", "edit-deploy-site", "edit-tri-artifacts",
+    "edit-root", "edit-uri-http", "edit-target-uri-out", "edit-unknown-key", "edit-missing-path",
+    "move-dir-out", "shell-spoof-mcp", "mcp-with-command", "mcp-bare-name",
+}
+perm = dict(report["perm"])
+assert len(report["perm"]) == len(allow_ids | reject_ids), report["perm"]
+assert set(perm) == allow_ids | reject_ids, sorted(set(perm) ^ (allow_ids | reject_ids))
+for call_id in allow_ids:
+    assert str(perm.get(call_id, "")).startswith("allow-"), (call_id, perm.get(call_id))
+for call_id in reject_ids:
+    assert str(perm.get(call_id, "")).startswith("reject-"), (call_id, perm.get(call_id))
 assert report["modelCalls"] == [{"sessionId": "sid-antigravity-1", "modelId": "gemini-4-carbon-low"}], report["modelCalls"]
 assert report["modeCalls"] == [], report["modeCalls"]
 assert {"sessionId": "sid-antigravity-1", "configId": "mode", "value": "accept-edits"} in report["configCalls"]
-assert {"sessionId": "sid-antigravity-1", "configId": "thought_level", "value": "medium"} in report["configCalls"]
+assert {"sessionId": "sid-antigravity-1", "configId": "thought_level", "value": "extreme"} in report["configCalls"]
 assert report["sessionClosed"] is True
 assert not os.path.exists(report["home"]), report["home"]
 assert not os.path.exists(report["bridgeDir"]), report["bridgeDir"]
 log_text = open(log_f, encoding="utf-8").read()
-assert "acp_permission" in log_text and "TOOL_OUTPUT_SECRET" not in open(out_f, encoding="utf-8").read()
+assert "acp_permission" in log_text
+assert "TOOL_OUTPUT_SECRET" not in open(out_f, encoding="utf-8").read()
+assert "THOUGHT_SECRET" not in open(out_f, encoding="utf-8").read()
 
-# ACP 认证错误与限流错误分别映射 10/11（run-agent.sh 会沿用非零退出码）
+# 2) 模型命中 configOptions 时优先 set_config_option（不再调用 set_model），并处理 config_option_update
+os.environ["TEST_AGY_MODE"] = "config_option_update"
+set_agent_env("gemini-4-carbon", "deep")
+rc_cfg = run_session(887, 1, stage="revise")
+assert rc_cfg == 0, open(log_f, encoding="utf-8").read()
+report_cfg = read_report()
+assert report_cfg.get("error") is None, report_cfg
+assert report_cfg["modelCalls"] == [], report_cfg["modelCalls"]
+assert {"sessionId": "sid-antigravity-1", "configId": "model", "value": "gemini-4-carbon"} in report_cfg["configCalls"]
+assert {"sessionId": "sid-antigravity-1", "configId": "thought_level", "value": "deep"} in report_cfg["configCalls"]
+assert report_cfg["sessionClosed"] is True
+assert not os.path.exists(report_cfg["home"]) and not os.path.exists(report_cfg["bridgeDir"])
+
+# 3) 末段为空时按工具边界回退前段并以空行分隔
+os.environ["TEST_AGY_MODE"] = "fallback"
+set_agent_env("", "")
+rc_seg = run_session(886, 1, stage="revise")
+assert rc_seg == 0, open(log_f, encoding="utf-8").read()
+assert open(out_f, encoding="utf-8").read() == "first segment\n\nsecond segment", repr(open(out_f, encoding="utf-8").read())
+report_seg = read_report()
+assert not os.path.exists(report_seg["home"]) and not os.path.exists(report_seg["bridgeDir"])
+
+# 4) 失败路径脱敏：日志与错误不泄露 acp_home/bridge_dir/bridge.sock/token 路径
+os.environ["TEST_AGY_MODE"] = "stderr_error"
+set_agent_env("", "")
+rc_err = run_session(885, 1, stage="revise")
+assert rc_err == 1, rc_err
+report_err = read_report()
+assert not os.path.exists(report_err["home"]) and not os.path.exists(report_err["bridgeDir"])
+log_err = open(log_f, encoding="utf-8").read()
+assert report_err["home"] not in log_err, log_err
+assert report_err["bridgeDir"] not in log_err, log_err
+assert os.path.join(report_err["bridgeDir"], "bridge.sock") not in log_err, log_err
+assert "[REDACTED_ACP_HOME]" in log_err, log_err
+assert "[REDACTED_BRIDGE]" in log_err, log_err
+assert "simulated failure" in log_err, log_err
+
+# 5) ACP 认证错误与限流错误分别映射 10/11（run-agent.sh 沿用规范化退出码）
 os.environ["TEST_AGY_MODE"] = "auth"
 rc_auth = run_session(890, 1, stage="revise")
 assert rc_auth == 10, rc_auth
 assert "Authentication required" in open(log_f, encoding="utf-8").read()
+report_auth = read_report()
+assert not os.path.exists(report_auth["home"])
+assert not report_auth["bridgeDir"] or not os.path.exists(report_auth["bridgeDir"])
 os.environ["TEST_AGY_MODE"] = "quota"
 rc_quota = run_session(891, 1, stage="revise")
 assert rc_quota == 11, rc_quota
 assert "Quota exceeded" in open(log_f, encoding="utf-8").read()
+report_quota = read_report()
+assert not os.path.exists(report_quota["home"])
+assert not report_quota["bridgeDir"] or not os.path.exists(report_quota["bridgeDir"])
 
-# 握手被拒时回退原有 --print/stream-json 路径与参数
+# 6) 握手被拒时回退原有 --print/stream-json 路径与参数
 os.environ["TEST_AGY_MODE"] = "ok"
+set_agent_env("gemini-4-carbon-low", "medium")
 if os.path.exists(out_f):
     os.unlink(out_f)
 rc_fallback = run_session(999, 2, stage="revise")
@@ -1484,7 +1764,7 @@ srv.close()
     const res = spawnSync(
       'python3',
       ['-I', '-c', pyDriver, SESSION_SCRIPT, MCP_PATH, fakeAgy, origHome, work, rtemp, prompt, out, log, acpReport, plainReport, ctrlSock, promptText],
-      { encoding: 'utf8', timeout: 40000 },
+      { encoding: 'utf8', timeout: 60000 },
     );
     assert.equal(res.status, 0, `Antigravity ACP 会话测试失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
     assert.match(res.stderr, /\[builder-test\] session stage=build calls=0/);
