@@ -1,6 +1,6 @@
 # 三个代码 Builder 在 ora2 同会话编译与自测
 
-> 版本 v1.64.3 · 更新日期 2026-12-14 · 状态：待实施
+> 版本 v1.67.0 · 更新日期 2026-12-16 · 状态：实施中
 
 Relates to #233
 
@@ -143,9 +143,9 @@ ora2 是无生产数据和服务的专用 Linux x86_64 主机，cgroup v2。服�
 | --- | --- | --- |
 | OpenCode | run、原 opencode-go 订阅模型、build Agent、自动编辑；shell、外部目录及 web 继续 deny | 在现有 OPENCODE_CONFIG_CONTENT 合入本次本地 MCP，只准该工具。验证自动编辑不覆盖 shell 禁令。合并配置失效、工具不可见或等待确认时记未执行 |
 | Codex | exec、workspace-write、原工作目录及输出文件 | 进程级 MCP 配置启动同一 stdio 工具，保留 shell 沙箱和原审批边界。验证无 TTY 调用与回执可读，若请求交互或沙箱阻断则限时结束该调用 |
-| Antigravity | agy 的 print、stream-json 输入输出、accept-edits、sandbox | 用安装版本支持的会话级 MCP 配置仅授权该工具，复核流式解析仍提取最终答复。若不加载配置、交互卡住或工具结果混入最终输出则该席未验收 |
+| Antigravity | agy acp --stdio --sandbox --include-default-customizations=false 会话模式、accept-edits 与沙箱；原 agy --print/stream-json 保留为入口未就绪或握手被拒的回退路径 | 启动层以隔离临时 HOME（仅继承订阅令牌文件或密钥环，不加载全局配置/插件）创建会话，通过 session/new 的 mcpServers 仅注入 ai-sota-test 与本次桥接环境；由 session/set_config_option / session/set_model 应用 mode=accept-edits、模型与思考档位；session/request_permission 仅放行工作区编辑与 ai-sota-test/builder_test，拒绝 shell 与其他未知 MCP；仅聚合 agent_message_chunk 文本为最终答复，退出关闭会话并清理临时目录。若无法隔离全局/工作区配置、权限回调未覆盖、交互卡住或工具结果混入最终答复则该席未验收，回退原 --print 路径与正式 CI |
 
-逐家先实测安装版本及配置优先级。三家统一由可信启动层按 4.2 预开连接，MCP 只经会话私有管道转发工具消息；不得为此放宽 CLI 沙箱。若版本根本不支持受限无头工具，保留关闭并记录阻塞，交维护者评估受支持版本，无通用 shell 回退、无跳过全部权限参数。缺工具时保持原编码路径和正式 CI，CLI 自身崩溃仍按原退出逻辑处理。
+逐家先实测安装版本及配置优先级。三家统一由可信启动层按 4.2 预开连接，MCP 只经会话私有管道转发工具消息；不得为此放宽 CLI 沙箱。若版本根本不支持受限无头工具，保留关闭并记录阻塞，交维护者评估受支持版本，无通用 shell 回退、无跳过全部权限参数。缺工具时保持原编码路径和正式 CI，CLI 自身崩溃仍按原退出逻辑处理。Antigravity 的旧 `agy --print` 模式（含 `--settings`）不支持会话级 MCP 注入，仅作为回退路径，不在其内主动加载全局或工作区 MCP 配置；会话级注入必须使用 `agy acp` 的 `session/new` 与 `session/request_permission`，不得以改写全局/工作区 `mcp_config.json`、放宽 shell/sandbox 或 `--dangerously-skip-permissions` 替代。
 
 维护者同步修订 dev 模板的执行限制和总结要求。宿主仍禁止直接运行仓库命令；仅在具有工具的代码首次实现、评审修订要求先跑相关检查，见失败修复复跑，最后列执行项、当前快照、结果与正式 CI 待验项。无能力场景沿用 CI 说明。修订沿用原 blocking 范围，ci-fix 继续专注外部 CI；不改 design、review 模板。自动化测试覆盖两种控制目录布局和旧部署缺少入口的情形。
 

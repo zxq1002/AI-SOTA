@@ -169,7 +169,9 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 管理员在受限 journal 中核对 `handshake`、`run`、`cleanup` 三类 JSON 记录。按 run_id、run_attempt 和 seq 关联握手匿名额度、各项测试退出状态、耗时、快照与镜像摘要。核对限流、取消、清理失败及忙时跳过记录，确认日志无测试正文和凭据。当前 Job 日志仅保留原有会话汇总。
 
-`config.json` 的 `enabled_seats` 按已验收席位列出；当前可启用 `opencode` 与 `codex`，未列入的席位即使步骤名匹配也在握手阶段拒绝。**本片修改了 `.github/workflows/tri-agent-dev.yml`：合入后须同步重算并更新 `ora2` `/etc/ai-sota-test/config.json` 的 `allowed_workflow_sha256`，并按验收节奏把 `"codex"` 加入 `enabled_seats`；否则包装器会因 workflow 摘要不符拒绝握手，连既有 OpenCode 会话也会降级为原 CI 路径。** Antigravity 的 `agy --print` 模式（含 `--settings`）只接受 `settings.json` 已知键，不包含 `mcpServers`，其 MCP 仅能来自全局 `~/.gemini/config/mcp_config.json` 或可被 Builder 写入的工作区 `.agents/mcp_config.json`/插件；后者违反方案 §4.6 的会话级隔离与“工作区配置不能添加服务器”约束。虽然 `agy` 已内置 `agy acp` 协议支持会话级 `mcpServers` 注入与 `session/request_permission` 程序化审批，但偏离方案 §4.6 当前约定的 `--print`/`stream-json` 形态，本片保持关闭并沿用原无工具路径与正式 CI，待维护者评估是否改走 `agy acp` 路径并完成方案轻量增补后再按受审流程接入。不得以改写全局配置、放宽 shell/sandbox 或执行工作区脚本替代。宿主 `build`、`revise` 与 `ci-fix` 首期继续执行 `npm ci --ignore-scripts`，容器测试复用镜像依赖；方案 §4.7 的有无宿主安装配对实验作为验收证据单独记录，证据不足保持现状。
+`config.json` 的 `enabled_seats` 按已验收席位列出；当前可启用 `opencode`、`codex` 与 `antigravity`，未列入的席位即使步骤名匹配也在握手阶段拒绝。**本片修改了 `.github/workflows/tri-agent-dev.yml`：合入后须同步重算并更新 `ora2` `/etc/ai-sota-test/config.json` 的 `allowed_workflow_sha256`，并按验收节奏把对应 Builder 席位加入 `enabled_seats`；否则包装器会因 workflow 摘要不符拒绝握手，连既有 OpenCode 会话也会降级为原 CI 路径。** Antigravity 的 `agy --print` 模式（含 `--settings`）不支持会话级 MCP 注入，代码阶段受控自测改走 `agy acp --stdio --sandbox --include-default-customizations=false`：启动层以隔离临时 HOME（仅继承订阅令牌文件或系统密钥环，不加载用户全局配置与插件）创建会话，经 `session/new` 的 `mcpServers` 仅注入 `ai-sota-test`，以 `session/set_config_option`/`session/set_model` 应用 `accept-edits`、模型与思考档位，并在 `session/request_permission` 仅放行工作区编辑与 `ai-sota-test/builder_test`、拒绝 shell 与其他未知 MCP；最终答复仅聚合 `agent_message_chunk` 文本，退出关闭会话并清除临时目录。入口未就绪或握手被拒时回退原 `agy --print`/stream-json 路径与正式 CI，不得改写全局/工作区 `mcp_config.json`、放宽 shell/sandbox 或使用 `--dangerously-skip-permissions`。宿主 `build`、`revise` 与 `ci-fix` 首期继续执行 `npm ci --ignore-scripts`，容器测试复用镜像依赖；方案 §4.7 的有无宿主安装配对实验作为验收证据单独记录，证据不足保持现状。
+
+启用 Antigravity 席位前须在 `ora2` 实测 `agy acp --stdio --sandbox --include-default-customizations=false`：确认隔离临时 HOME 仍能复用现有订阅登录态（令牌文件或专用密钥环）、不加载全局或工作区 `.agents/mcp_config.json`/插件、`accept-edits` 与模型/思考档位经 `session/set_config_option`/`session/set_model` 实际生效、最终答复仅含 `agent_message_chunk` 且工具输出不混入、登录与限流错误映射 10/11，并确认进程退出后临时 HOME 与桥接目录均被清理。
 
 启用 Codex 席位前须在 `ora2` 用锁定版本（Codex `0.177.4`）实测无头 `codex exec`：确认 `--ignore-user-config` 位于 `exec` 之后生效、跳过 `~/.codex/config.toml` 时 `ai-sota-runner-keyring.service` 订阅登录态仍有效、带 `readOnlyHint`/`idempotentHint` 的 `builder_test` 在默认 `approval_policy=never` 下自动放行而不被取消（必要时再评估是否补充 `enabled_tools` 等白名单配置）；并在失败场景核查 `run-agent.sh` 输出的 `$LOG` 尾部不会由 Codex 原样打印 `-c` 传入的桥接套接字与令牌文件路径。
 
@@ -181,7 +183,7 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
-| v1.3.3 | 2026-12-16 | 记录 Codex 受控自测接入、`enabled_seats` 开放范围、Antigravity `agy --print` 无会话级 MCP 注入而 `agy acp` 偏离当前方案约定的评估边界、工作流摘要同步要求、Codex 0.177.4 启用前核验项与宿主安装对照口径。 |
+| v1.3.3 | 2026-12-16 | 记录 Codex 与 Antigravity ACP 受控自测接入、`enabled_seats` 开放范围、方案 §4.6 增补后的会话级隔离/权限回调要求、工作流摘要同步要求、Codex 0.177.4 与 Antigravity ACP 启用前核验项及宿主安装对照口径。 |
 | v1.3.2 | 2026-12-16 | 补充 Slice 2/3 主入口配置、超时与启用前提说明。 |
 | v1.3.1 | 2026-12-16 | 同步全量与 MCP 超时、按需调用和镜像换锁要求。 |
 | v1.3.0 | 2026-12-15 | 新增第 6 节 `ai-sota-test` 受控 Builder 隔离自测入口的安装核验、配置锚定与撤销顺序说明。 |

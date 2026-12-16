@@ -11,10 +11,11 @@
    - Codex：在 `exec` 参数中追加 `--ignore-user-config` 与仅含 `ai-sota-test` 的
      `-c mcp_servers.ai-sota-test.*` 覆盖，保留原 workspace-write 沙箱与输出参数，并屏蔽
      用户配置及未受信任工作区配置；
-   Antigravity 的 agy --print 模式（含 --settings）无会话级 MCP 配置入口且工作区
-   `.agents/mcp_config.json` 可被 Builder 写入；agy 内置 agy acp 虽支持会话级 mcpServers 注入，
-   但偏离方案 §4.6 当前的 --print/stream-json 约定，本片保持关闭，由 run-agent.sh 走原路径，
-   不从全局或工作区配置注入；
+   - Antigravity：按方案 §4.6 增补走 `agy acp --stdio --sandbox --include-default-customizations=false`，
+     通过 `session/new` 的 `mcpServers` 仅注入本次 `ai-sota-test` 工具，临时隔离 HOME 屏蔽全局
+     配置/插件，由 `session/request_permission` 仅放行工作区编辑与 `ai-sota-test/builder_test`、
+     拒绝 shell 与其他未知 MCP；仅聚合 `agent_message_chunk` 文本为最终答复。入口未就绪或握手被拒时
+     回退原 `agy --print`/stream-json 路径；
 4. 转发允许列表内（run/cancel）工具请求并屏蔽底层套接字与令牌细节；每次 `run` 覆盖完整结果元组，
    CLI 退出后单独执行一次快照复核（verify_snapshot）并在脱敏摘要中将上次自测哈希与最终工作树哈希分开记录；
 5. 主机入口不可用、握手失败或异常时安全降级回原始 CLI 路径，不放宽任何沙箱边界。
@@ -22,10 +23,12 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -33,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Callable
 
 # 生产固定路径常量：严禁通过环境变量或参数覆写。
@@ -368,9 +372,667 @@ def _run_plain_codex(
         return proc.wait()
 
 
+def _run_plain_antigravity(
+    agy_bin: str,
+    workdir: str,
+    prompt_file: str,
+    out_file: str,
+    log_file: str,
+) -> int:
+    """回退到原有 agy --print/stream-json 路径，保持命令参数与输出解析语义。"""
+    mode = "accept-edits"
+    cmd = [
+        agy_bin,
+        "--print=",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--mode", mode,
+        "--sandbox",
+    ]
+    model = os.environ.get("TRI_AGENT_AGY_MODEL", "").strip()
+    effort = os.environ.get("TRI_AGENT_AGY_EFFORT", "").strip()
+    if model:
+        cmd.extend(["--model", model])
+    if effort:
+        cmd.extend(["--effort", effort])
+    with open(prompt_file, encoding="utf-8") as fh:
+        prompt = fh.read()
+    response: Any = None
+    status: Any = None
+    error = ""
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdin_fh:
+        stdin_fh.write(json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n")
+        stdin_fh.flush()
+        stdin_fh.seek(0)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=workdir,
+            stdin=stdin_fh,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            close_fds=True,
+        )
+        with open(log_file, "w", encoding="utf-8") as log:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                log.write(line)
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict) or event.get("event") != "result":
+                    continue
+                result = event.get("result")
+                if not isinstance(result, dict):
+                    continue
+                status = result.get("status")
+                response = result.get("response")
+                err = result.get("error")
+                error = err if isinstance(err, str) else (json.dumps(err, ensure_ascii=False) if err else "")
+        code = proc.wait()
+    if code == 0 and status == "SUCCESS" and isinstance(response, str):
+        with open(out_file, "w", encoding="utf-8") as fh:
+            fh.write(response)
+        return 0
+    if error:
+        print(error, file=sys.stderr)
+    return code if code else 1
+
+
 # build_launch(bridge_sock, token_file, python_exec) ->
 #   (launch_cmd, launch_env, stdin_file_or_none, stdout_to_out_file)
 LaunchBuilder = Callable[[str, str, str], tuple[list[str], dict[str, str], str | None, bool]]
+CustomSessionRunner = Callable[[str, str, str, Callable[[subprocess.Popen[Any]], None]], int]
+
+
+# ---------------------------------------------------------------------------
+# Antigravity ACP 客户端适配（会话级 mcpServers、权限回调与最终答复聚合）
+# ---------------------------------------------------------------------------
+
+ACP_PROTOCOL_VERSION = 1
+ACP_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+ACP_AUTH_PATTERN = re.compile(
+    r"not logged in|please (log ?in|login)|sign ?in|authentication failed|authentication required|"
+    r"unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(entication)? expired|401",
+    re.IGNORECASE,
+)
+ACP_QUOTA_PATTERN = re.compile(
+    r"quota|rate[ _-]?limit|usage limit|limit reached|insufficient (quota|credits)|"
+    r"exceeded[^\n]*(limit|quota)|too many requests|429|resets? at|resource[_ ]exhausted",
+    re.IGNORECASE,
+)
+_PERMISSION_PATH_KEYS = frozenset({
+    "path", "file", "filepath", "target", "targetfile", "source", "sourcefile",
+    "destination", "destinationfile", "oldpath", "newpath", "oldfile", "newfile",
+})
+
+
+class _AcpError(Exception):
+    def __init__(self, message: str, *, code: int | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+class _AcpRpcError(_AcpError):
+    pass
+
+
+def _acp_error_exit_code(message: str, code: int | None = None) -> int:
+    if ACP_AUTH_PATTERN.search(message) or code == -32000:
+        return 10
+    if ACP_QUOTA_PATTERN.search(message):
+        return 11
+    return 1
+
+
+def _clean_acp_diagnostic(value: Any, limit: int = 4096) -> str:
+    text = str(value or "")
+    text = "".join(ch for ch in text if ch in "\t\n" or ord(ch) >= 0x20)
+    return text[:limit]
+
+
+def _log_acp_event(log_fh: Any, payload: dict[str, Any]) -> None:
+    try:
+        log_fh.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+        log_fh.flush()
+    except OSError:
+        pass
+
+
+def _is_path_within_workspace(raw_path: Any, workspace: str) -> bool:
+    if not isinstance(raw_path, str):
+        return False
+    path = raw_path.strip()
+    if not path or len(path) > 4096 or "\x00" in path or any(ord(ch) < 0x20 for ch in path):
+        return False
+    try:
+        root = os.path.realpath(workspace)
+        candidate = path if os.path.isabs(path) else os.path.join(root, path)
+        resolved = os.path.realpath(candidate)
+        return resolved != root and os.path.commonpath([root, resolved]) == root
+    except (OSError, ValueError):
+        return False
+
+
+def _collect_tool_paths(tool_call: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, str):
+            if value.strip():
+                paths.append(value.strip())
+        elif isinstance(value, list):
+            for item in value:
+                add(item)
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                norm = str(key).replace("_", "").replace("-", "").lower()
+                if norm in _PERMISSION_PATH_KEYS:
+                    add(item)
+                elif isinstance(item, (dict, list)):
+                    walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, (dict, list)):
+                    walk(item)
+
+    for loc in tool_call.get("locations") or []:
+        if isinstance(loc, dict):
+            add(loc.get("path"))
+    for item in tool_call.get("content") or []:
+        if isinstance(item, dict) and item.get("type") == "diff":
+            add(item.get("path"))
+    raw_input = tool_call.get("rawInput")
+    if isinstance(raw_input, (dict, list)):
+        walk(raw_input)
+    return list(dict.fromkeys(paths))
+
+
+def _is_builder_test_tool_call(tool_call: dict[str, Any]) -> bool:
+    raw_input = tool_call.get("rawInput")
+    if isinstance(raw_input, dict):
+        server = tool = ""
+        for key, value in raw_input.items():
+            norm = str(key).replace("_", "").replace("-", "").lower()
+            if isinstance(value, str):
+                if norm in ("servername", "mcpservername", "server"):
+                    server = value.strip()
+                elif norm in ("toolname", "mcptoolname", "tool"):
+                    tool = value.strip()
+        if server and tool:
+            return server == "ai-sota-test" and tool == "builder_test"
+    raw_name = str(tool_call.get("name") or "")
+    normalized = re.sub(r"[^a-z0-9]", "", raw_name.lower())
+    return normalized in {
+        "mcpaisotatestbuildertest",
+        "aisotatestbuildertest",
+        "buildertest",
+    }
+
+
+def _agy_permission_allowed(tool_call: dict[str, Any], workspace: str) -> bool:
+    if not isinstance(tool_call, dict):
+        return False
+    if _is_builder_test_tool_call(tool_call):
+        return True
+    kind = str(tool_call.get("kind") or "").strip().lower()
+    if kind in ("edit", "delete", "move"):
+        paths = _collect_tool_paths(tool_call)
+        return bool(paths) and all(_is_path_within_workspace(path, workspace) for path in paths)
+    return False
+
+
+def _select_permission_option(options: Any, *, allow: bool) -> str | None:
+    if not isinstance(options, list):
+        return None
+    order = ("allow_once", "allow_always") if allow else ("reject_once", "reject_always")
+    for kind in order:
+        for option in options:
+            if (isinstance(option, dict) and option.get("kind") == kind
+                    and isinstance(option.get("optionId"), str) and option["optionId"]):
+                return option["optionId"]
+    return None
+
+
+def _build_agy_acp_env(acp_home: str) -> dict[str, str]:
+    source_home = os.environ.get("HOME", "")
+    cli_dir = os.path.join(acp_home, ".gemini", "antigravity-cli")
+    os.makedirs(cli_dir, mode=0o700, exist_ok=True)
+    os.chmod(acp_home, 0o700)
+    # 只继承订阅登录态中的令牌文件（只读符号链接，不复制凭据、不加载用户配置/插件）。
+    source_token = os.path.join(source_home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+    if os.path.isfile(source_token):
+        os.symlink(source_token, os.path.join(cli_dir, "antigravity-oauth-token"))
+    for sub in (".config", ".local/share", ".local/state", ".cache"):
+        os.makedirs(os.path.join(acp_home, sub), mode=0o700, exist_ok=True)
+    env = os.environ.copy()
+    env["HOME"] = acp_home
+    env["XDG_CONFIG_HOME"] = os.path.join(acp_home, ".config")
+    env["XDG_DATA_HOME"] = os.path.join(acp_home, ".local", "share")
+    env["XDG_STATE_HOME"] = os.path.join(acp_home, ".local", "state")
+    env["XDG_CACHE_HOME"] = os.path.join(acp_home, ".cache")
+    return env
+
+
+class _AcpSession:
+    def __init__(self, proc: subprocess.Popen[Any], log_fh: Any, workdir: str) -> None:
+        self.proc = proc
+        self.log_fh = log_fh
+        self.workdir = workdir
+        self.next_id = 0
+        self.buffer = bytearray()
+        self.session_id: str | None = None
+        self.collect_messages = False
+        self.message_chunks: list[str] = []
+        self.tool_calls: dict[str, dict[str, Any]] = {}
+        self.can_close = False
+        self.closed = False
+        self.config_options: dict[str, dict[str, Any]] = {}
+        self.available_models: set[str] = set()
+
+    def _read_line(self, timeout: float | None = None) -> bytes | None:
+        fd = self.proc.stdout.fileno()  # type: ignore[union-attr]
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            nl = self.buffer.find(b"\n")
+            if nl != -1:
+                line = bytes(self.buffer[:nl])
+                del self.buffer[: nl + 1]
+                return line
+            if len(self.buffer) > ACP_MAX_MESSAGE_BYTES:
+                raise _AcpError("Antigravity ACP 单行消息超过上限")
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _AcpError("等待 Antigravity ACP 响应超时")
+                ready, _, _ = select.select([fd], [], [], min(0.2, remaining))
+                if not ready:
+                    continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                if self.buffer:
+                    raise _AcpError("Antigravity ACP 连接在换行前中断")
+                return None
+            self.buffer.extend(chunk)
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        if self.proc.stdin is None:
+            raise _AcpError("Antigravity ACP 标准输入不可用")
+        try:
+            self.proc.stdin.write((json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            raise _AcpError("Antigravity ACP 进程已退出，无法写入请求") from exc
+
+    def _read_message(self, timeout: float | None = None) -> dict[str, Any] | None:
+        line = self._read_line(timeout)
+        if line is None:
+            return None
+        try:
+            parsed = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _AcpError("Antigravity ACP 返回了无效 JSON") from exc
+        if not isinstance(parsed, dict):
+            raise _AcpError("Antigravity ACP 消息必须是 JSON 对象")
+        return parsed
+
+    def _handle_tool_call_update(self, update: dict[str, Any]) -> None:
+        tool_call_id = update.get("toolCallId")
+        if not isinstance(tool_call_id, str) or not tool_call_id:
+            return
+        if len(self.tool_calls) > 512 and tool_call_id not in self.tool_calls:
+            return
+        merged = dict(self.tool_calls.get(tool_call_id, {}))
+        for key, value in update.items():
+            if key in ("locations", "content") and value is None:
+                continue
+            if key == "rawInput" and value is None:
+                continue
+            merged[key] = value
+        self.tool_calls[tool_call_id] = merged
+
+    def _merge_tool_call(self, tool_call: dict[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(tool_call, dict):
+            return {}
+        tool_call_id = tool_call.get("toolCallId")
+        if isinstance(tool_call_id, str) and tool_call_id:
+            merged = dict(self.tool_calls.get(tool_call_id, {}))
+            merged.update({key: value for key, value in tool_call.items() if value is not None})
+            self.tool_calls[tool_call_id] = merged
+            return merged
+        return dict(tool_call)
+
+    def _handle_permission_request(self, msg: dict[str, Any]) -> None:
+        params = msg.get("params")
+        params = params if isinstance(params, dict) else {}
+        tool_call = self._merge_tool_call(params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {})
+        session_ok = not self.session_id or params.get("sessionId") in (None, self.session_id)
+        allowed = session_ok and _agy_permission_allowed(tool_call, self.workdir)
+        option_id = _select_permission_option(params.get("options"), allow=allowed)
+        if option_id is None:
+            result: dict[str, Any] = {"outcome": {"outcome": "cancelled"}}
+            decision = "cancelled"
+        else:
+            result = {"outcome": {"outcome": "selected", "optionId": option_id}}
+            decision = "allow" if allowed else "deny"
+        self._send({"jsonrpc": "2.0", "id": msg.get("id"), "result": result})
+        _log_acp_event(self.log_fh, {
+            "event": "acp_permission",
+            "decision": decision,
+            "kind": _sanitize_field(tool_call.get("kind")),
+            "name": _sanitize_field(tool_call.get("name")),
+        })
+
+    def _handle_update(self, msg: dict[str, Any]) -> None:
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return
+        if self.session_id and params.get("sessionId") not in (None, self.session_id):
+            return
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        kind = update.get("sessionUpdate")
+        if kind in ("tool_call", "tool_call_update"):
+            self._handle_tool_call_update(update)
+            return
+        if kind == "agent_message_chunk" and self.collect_messages:
+            content = update.get("content")
+            if isinstance(content, dict) and content.get("type") == "text" and isinstance(content.get("text"), str):
+                self.message_chunks.append(content["text"])
+
+    def _respond_agent_request(self, msg: dict[str, Any]) -> None:
+        if msg.get("method") == "session/request_permission":
+            self._handle_permission_request(msg)
+            return
+        self._send({
+            "jsonrpc": "2.0",
+            "id": msg.get("id"),
+            "error": {"code": -32601, "message": "客户端不支持该方法"},
+        })
+
+    def request(self, method: str, params: dict[str, Any] | None = None, *, timeout: float | None = None) -> Any:
+        self.next_id += 1
+        rpc_id = self.next_id
+        message: dict[str, Any] = {"jsonrpc": "2.0", "id": rpc_id, "method": method}
+        if params is not None:
+            message["params"] = params
+        self._send(message)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if remaining is not None and remaining <= 0:
+                raise _AcpError("等待 Antigravity ACP 响应超时")
+            msg = self._read_message(remaining)
+            if msg is None:
+                raise _AcpError("Antigravity ACP 进程提前退出")
+            if "method" in msg and "id" in msg:
+                self._respond_agent_request(msg)
+                continue
+            if msg.get("method") == "session/update":
+                self._handle_update(msg)
+                continue
+            if "id" in msg and ("result" in msg or "error" in msg):
+                if msg.get("id") != rpc_id:
+                    continue
+                if "error" in msg:
+                    err = msg.get("error")
+                    if isinstance(err, dict):
+                        message_text = str(err.get("message") or "未知错误")
+                        code = err.get("code")
+                        code_int = code if isinstance(code, int) and not isinstance(code, bool) else None
+                        raise _AcpRpcError(message_text, code=code_int)
+                    raise _AcpRpcError(str(err))
+                return msg.get("result")
+
+    def apply_config_updates(self, result: Any) -> None:
+        if isinstance(result, dict) and isinstance(result.get("configOptions"), list):
+            options = {
+                str(item.get("id")): item
+                for item in result["configOptions"]
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            }
+            if options:
+                self.config_options.update(options)
+
+    def set_mode(self, mode_id: str) -> None:
+        mode_opt = self.config_options.get("mode")
+        if isinstance(mode_opt, dict):
+            values = []
+            for option in mode_opt.get("options") or []:
+                if isinstance(option, dict) and isinstance(option.get("value"), str):
+                    values.append(option["value"])
+            if mode_id in values:
+                result = self.request(
+                    "session/set_config_option",
+                    {"sessionId": self.session_id, "configId": "mode", "value": mode_id},
+                    timeout=30,
+                )
+                self.apply_config_updates(result)
+                current = self.config_options.get("mode", {}).get("currentValue")
+                if current == mode_id:
+                    return
+        self.request("session/set_mode", {"sessionId": self.session_id, "modeId": mode_id}, timeout=30)
+
+    def apply_model_effort(self, model: str, effort: str) -> None:
+        if model:
+            if model in self.available_models:
+                self.request("session/set_model", {"sessionId": self.session_id, "modelId": model}, timeout=30)
+            else:
+                model_opt = self.config_options.get("model")
+                model_values = {
+                    option["value"]
+                    for option in ((model_opt or {}).get("options") or [])
+                    if isinstance(option, dict) and isinstance(option.get("value"), str)
+                } if isinstance(model_opt, dict) else set()
+                if model in model_values:
+                    result = self.request(
+                        "session/set_config_option",
+                        {"sessionId": self.session_id, "configId": "model", "value": model},
+                        timeout=30,
+                    )
+                    self.apply_config_updates(result)
+                    if self.config_options.get("model", {}).get("currentValue") != model:
+                        raise _AcpError(f"Antigravity 未能应用模型配置: {model}")
+                else:
+                    # 交由服务端给出明确的未知模型错误。
+                    self.request("session/set_model", {"sessionId": self.session_id, "modelId": model}, timeout=30)
+        if effort:
+            thought = self.config_options.get("thought_level")
+            thought_values = {
+                option["value"]
+                for option in ((thought or {}).get("options") or [])
+                if isinstance(option, dict) and isinstance(option.get("value"), str)
+            } if isinstance(thought, dict) else set()
+            matched = next((value for value in thought_values if value.lower() == effort.lower()), None)
+            if matched is None:
+                raise _AcpError(f"不支持的 Antigravity 思考档位: {effort}")
+            result = self.request(
+                "session/set_config_option",
+                {"sessionId": self.session_id, "configId": "thought_level", "value": matched},
+                timeout=30,
+            )
+            self.apply_config_updates(result)
+            if self.config_options.get("thought_level", {}).get("currentValue") != matched:
+                raise _AcpError(f"Antigravity 未能应用思考档位: {effort}")
+
+    def close_session(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if not self.session_id:
+            return
+        try:
+            if self.can_close:
+                self.request("session/close", {"sessionId": self.session_id}, timeout=5)
+        except Exception:
+            pass
+
+
+def _terminate_acp_process(proc: subprocess.Popen[Any] | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except OSError:
+        pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+
+
+def _run_antigravity_acp_turn(
+    *,
+    agy_bin: str,
+    bridge_sock: str,
+    token_file: str,
+    py_exec: str,
+    mcp_script: str,
+    workdir: str,
+    prompt_file: str,
+    out_file: str,
+    log_file: str,
+    bridge_dir: str,
+    set_proc: Callable[[subprocess.Popen[Any]], None],
+) -> int:
+    acp_home = os.path.join(bridge_dir, "agy-home")
+    os.makedirs(acp_home, mode=0o700, exist_ok=True)
+    env = _build_agy_acp_env(acp_home)
+    cmd = [agy_bin, "acp", "--stdio", "--sandbox", "--include-default-customizations=false"]
+    proc: subprocess.Popen[Any] | None = None
+    session: _AcpSession | None = None
+    stderr_tail: collections.deque[str] = collections.deque()
+    stderr_size = [0]
+    stderr_thread: threading.Thread | None = None
+    log_fh = open(log_file, "w", encoding="utf-8")
+
+    def read_stderr() -> None:
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    return
+                text = chunk.decode("utf-8", errors="replace")
+                stderr_tail.append(text)
+                stderr_size[0] += len(text)
+                while stderr_size[0] > 32768 and len(stderr_tail) > 1:
+                    stderr_size[0] -= len(stderr_tail.popleft())
+        except Exception:
+            return
+
+    def error_tail() -> str:
+        return "".join(stderr_tail)[-8192:]
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=workdir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            bufsize=0,
+            close_fds=True,
+        )
+        set_proc(proc)
+        stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+        stderr_thread.start()
+        session = _AcpSession(proc, log_fh, workdir)
+        init = session.request("initialize", {
+            "protocolVersion": ACP_PROTOCOL_VERSION,
+            "clientCapabilities": {},
+            "clientInfo": {"name": "ai-sota-builder-test", "version": "1.0.0"},
+        }, timeout=30)
+        if not isinstance(init, dict) or init.get("protocolVersion") != ACP_PROTOCOL_VERSION:
+            raise _AcpError("Antigravity ACP initialize 协议版本不受支持")
+        capabilities = init.get("agentCapabilities")
+        capabilities = capabilities if isinstance(capabilities, dict) else {}
+        session_caps = capabilities.get("sessionCapabilities")
+        session.can_close = isinstance(session_caps, dict) and "close" in session_caps
+        new_result = session.request("session/new", {
+            "cwd": os.path.abspath(workdir),
+            "mcpServers": [{
+                "name": "ai-sota-test",
+                "command": py_exec,
+                "args": ["-I", mcp_script],
+                "env": [
+                    {"name": "AI_SOTA_TEST_BRIDGE", "value": bridge_sock},
+                    {"name": "AI_SOTA_TEST_TOKEN_FILE", "value": token_file},
+                ],
+            }],
+        }, timeout=60)
+        if not isinstance(new_result, dict) or not isinstance(new_result.get("sessionId"), str) or not new_result["sessionId"]:
+            raise _AcpError("Antigravity ACP session/new 未返回有效 sessionId")
+        session.session_id = new_result["sessionId"]
+        session.apply_config_updates(new_result)
+        models = new_result.get("models")
+        if isinstance(models, dict):
+            available = models.get("availableModels")
+            if isinstance(available, list):
+                session.available_models = {
+                    item["modelId"]
+                    for item in available
+                    if isinstance(item, dict) and isinstance(item.get("modelId"), str)
+                }
+        session.set_mode("accept-edits")
+        session.apply_model_effort(
+            os.environ.get("TRI_AGENT_AGY_MODEL", "").strip(),
+            os.environ.get("TRI_AGENT_AGY_EFFORT", "").strip(),
+        )
+        with open(prompt_file, encoding="utf-8") as prompt_fh:
+            prompt_text = prompt_fh.read()
+        session.collect_messages = True
+        prompt_result = session.request("session/prompt", {
+            "sessionId": session.session_id,
+            "prompt": [{"type": "text", "text": prompt_text}],
+        }, timeout=None)
+        session.collect_messages = False
+        stop_reason = prompt_result.get("stopReason") if isinstance(prompt_result, dict) else None
+        if stop_reason != "end_turn":
+            raise _AcpError(f"Antigravity ACP 结束原因异常: {stop_reason}")
+        final_text = "".join(session.message_chunks)
+        with open(out_file, "w", encoding="utf-8") as out_fh:
+            out_fh.write(final_text)
+        return 0
+    except _AcpError as exc:
+        message = exc.message
+        tail = error_tail().strip()
+        if tail and tail not in message:
+            message = f"{message}\n{tail}"
+        message = _clean_acp_diagnostic(message)
+        _log_acp_event(log_fh, {"event": "error", "error": message})
+        return _acp_error_exit_code(message, exc.code if isinstance(exc, _AcpRpcError) else None)
+    except Exception as exc:
+        tail = error_tail().strip()
+        message = f"{type(exc).__name__}: {exc}" + (f"\n{tail}" if tail else "")
+        _log_acp_event(log_fh, {"event": "error", "error": _clean_acp_diagnostic(message)})
+        return 1
+    finally:
+        if session is not None:
+            session.close_session()
+        _terminate_acp_process(proc)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=1.0)
+        log_fh.close()
 
 
 def _run_with_session(
@@ -387,7 +1049,8 @@ def _run_with_session(
     mcp_script: str,
     python_bin: str | None,
     plain_run: Callable[[], int],
-    build_launch: LaunchBuilder,
+    build_launch: LaunchBuilder | None = None,
+    custom_run: CustomSessionRunner | None = None,
 ) -> int:
     """建立独占控制会话与私有桥接套接字，按 CLI 适配器启动进程并在退出后复核快照。"""
     ctrl_sock: socket.socket | None = None
@@ -432,7 +1095,7 @@ def _run_with_session(
         "last_test_snapshot_sha256": "-",
     }
     stop_event = threading.Event()
-    proc: subprocess.Popen[Any] | None = None
+    proc_state: dict[str, Any] = {"proc": None}
 
     is_main_thread = threading.current_thread() is threading.main_thread()
     old_sigterm = signal.getsignal(signal.SIGTERM) if is_main_thread else None
@@ -440,12 +1103,16 @@ def _run_with_session(
 
     def _on_signal(signum: int, _frame: Any) -> None:
         stop_event.set()
-        if proc is not None and proc.poll() is None:
+        prog = proc_state.get("proc")
+        if prog is not None and prog.poll() is None:
             try:
-                proc.send_signal(signum)
+                prog.send_signal(signum)
             except OSError:
                 pass
         client.close()
+
+    def _set_proc(prog: subprocess.Popen[Any]) -> None:
+        proc_state["proc"] = prog
 
     def _handle_bridge_conn(conn: socket.socket) -> None:
         try:
@@ -533,36 +1200,43 @@ def _run_with_session(
             signal.signal(signal.SIGTERM, _on_signal)
             signal.signal(signal.SIGINT, _on_signal)
 
-        launch_cmd, launch_env, stdin_file, stdout_to_out = build_launch(bridge_sock_path, token_file, py_exec)
-        with open(log_file, "w", encoding="utf-8") as log_fh:
-            out_fh = open(out_file, "w", encoding="utf-8") if stdout_to_out else log_fh
-            try:
-                if stdin_file:
-                    with open(stdin_file, "rb") as prompt_fh:
+        if custom_run is not None:
+            exit_code = custom_run(bridge_sock_path, token_file, py_exec, _set_proc)
+        else:
+            if build_launch is None:
+                raise RuntimeError("缺少会话启动适配器")
+            launch_cmd, launch_env, stdin_file, stdout_to_out = build_launch(bridge_sock_path, token_file, py_exec)
+            with open(log_file, "w", encoding="utf-8") as log_fh:
+                out_fh = open(out_file, "w", encoding="utf-8") if stdout_to_out else log_fh
+                try:
+                    if stdin_file:
+                        with open(stdin_file, "rb") as prompt_fh:
+                            proc = subprocess.Popen(
+                                launch_cmd,
+                                cwd=workdir,
+                                stdin=prompt_fh,
+                                stdout=out_fh,
+                                stderr=log_fh,
+                                env=launch_env,
+                                close_fds=True,
+                            )
+                            _set_proc(proc)
+                            exit_code = proc.wait()
+                    else:
                         proc = subprocess.Popen(
                             launch_cmd,
                             cwd=workdir,
-                            stdin=prompt_fh,
+                            stdin=subprocess.DEVNULL,
                             stdout=out_fh,
                             stderr=log_fh,
                             env=launch_env,
                             close_fds=True,
                         )
+                        _set_proc(proc)
                         exit_code = proc.wait()
-                else:
-                    proc = subprocess.Popen(
-                        launch_cmd,
-                        cwd=workdir,
-                        stdin=subprocess.DEVNULL,
-                        stdout=out_fh,
-                        stderr=log_fh,
-                        env=launch_env,
-                        close_fds=True,
-                    )
-                    exit_code = proc.wait()
-            finally:
-                if stdout_to_out:
-                    out_fh.close()
+                finally:
+                    if stdout_to_out:
+                        out_fh.close()
 
         stop_event.set()
         try:
@@ -714,9 +1388,78 @@ def run_codex_with_session(
     )
 
 
+def run_antigravity_with_session(
+    *,
+    stage: str,
+    phase: str,
+    run_id: int,
+    run_attempt: int,
+    workdir: str,
+    out_file: str,
+    log_file: str,
+    prompt_file: str,
+    agy_bin: str,
+    runner_temp: str | None = None,
+    control_socket: str = CONTROL_SOCKET,
+    mcp_script: str = MCP_SCRIPT,
+    python_bin: str | None = None,
+) -> int:
+    """运行受控 Antigravity ACP 会话；入口未就绪或握手被拒时回退原 --print 路径。"""
+    def plain_run() -> int:
+        return _run_plain_antigravity(agy_bin, workdir, prompt_file, out_file, log_file)
+
+    if stage not in ("build", "revise") or phase != "code" or run_id <= 0 or run_attempt <= 0:
+        print("[builder-test] 非目标阶段或运行参数，保持无本地工具原路径", file=sys.stderr)
+        return plain_run()
+
+    if not os.path.isfile(mcp_script):
+        print("[builder-test] 未检测到本地 MCP 程序，保持原路径", file=sys.stderr)
+        return plain_run()
+
+    if not agy_bin:
+        print("[builder-test] 缺少 Antigravity CLI 路径，保持原路径", file=sys.stderr)
+        return 2
+
+    def custom_run(
+        bridge_sock: str,
+        token_file: str,
+        py_exec: str,
+        set_proc: Callable[[subprocess.Popen[Any]], None],
+    ) -> int:
+        return _run_antigravity_acp_turn(
+            agy_bin=agy_bin,
+            bridge_sock=bridge_sock,
+            token_file=token_file,
+            py_exec=py_exec,
+            mcp_script=mcp_script,
+            workdir=workdir,
+            prompt_file=prompt_file,
+            out_file=out_file,
+            log_file=log_file,
+            bridge_dir=os.path.dirname(bridge_sock),
+            set_proc=set_proc,
+        )
+
+    return _run_with_session(
+        stage=stage,
+        phase=phase,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        workdir=workdir,
+        out_file=out_file,
+        log_file=log_file,
+        runner_temp=runner_temp,
+        control_socket=control_socket,
+        mcp_script=mcp_script,
+        python_bin=python_bin,
+        plain_run=plain_run,
+        custom_run=custom_run,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="代码 Builder 受控自测会话桥接层")
-    parser.add_argument("--cli", choices=["opencode", "codex"], default="opencode")
+    parser.add_argument("--cli", choices=["opencode", "codex", "antigravity"], default="opencode")
     parser.add_argument("--stage", required=True, choices=["build", "revise"])
     parser.add_argument("--phase", required=True)
     parser.add_argument("--run-id", required=True, type=int)
@@ -749,6 +1492,27 @@ def main(argv: list[str] | None = None) -> int:
             log_file=args.log,
             prompt_file=args.stdin_file,
             codex_cmd=cmd,
+            runner_temp=args.runner_temp or None,
+            control_socket=CONTROL_SOCKET,
+            mcp_script=MCP_SCRIPT,
+        )
+    if args.cli == "antigravity":
+        if not args.stdin_file or not os.path.isfile(args.stdin_file):
+            print("Antigravity 受控会话缺少有效提示词文件", file=sys.stderr)
+            return 2
+        if len(cmd) != 1:
+            print("Antigravity 受控会话只接受单个 CLI 路径参数", file=sys.stderr)
+            return 2
+        return run_antigravity_with_session(
+            stage=args.stage,
+            phase=args.phase,
+            run_id=args.run_id,
+            run_attempt=args.run_attempt,
+            workdir=args.workdir,
+            out_file=args.out,
+            log_file=args.log,
+            prompt_file=args.stdin_file,
+            agy_bin=cmd[0],
             runner_temp=args.runner_temp or None,
             control_socket=CONTROL_SOCKET,
             mcp_script=MCP_SCRIPT,

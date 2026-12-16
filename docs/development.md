@@ -71,7 +71,7 @@ scripts/                 vendor.mjs（拷贝 mermaid）、check-sensitive.mjs（
                          builder-test/（Dockerfile、fingerprint.py、ai-sota-test、ai-sota-test.socket、ai-sota-test@.service、diagnostics.py、mcp.py：Builder 隔离自测共享测试镜像、宿主受控入口与 stdio MCP）
 test/                    node:test 测试；worker.test.js 驱动执行器全流程；discuss-isolation.sh 为 UID 隔离集成测试；
                          check-sensitive.test.js 校验项目文档白名单与 .gitignore 一致；
-                         builder-image.test.js、builder-runner.test.js、builder-mcp.test.js 与 run-agent.test.js 校验测试镜像指纹、宿主准入/隔离回收、MCP 协议边界及 OpenCode/Codex 会话桥接与 Antigravity 关闭回退
+                         builder-image.test.js、builder-runner.test.js、builder-mcp.test.js 与 run-agent.test.js 校验测试镜像指纹、宿主准入/隔离回收、MCP 协议边界及 OpenCode/Codex/Antigravity ACP 会话桥接与回退
 docs/                    项目文档（入口与导航见根目录 README.md，更新历史见 CHANGELOG.md）
 .githooks/               pre-commit、pre-push：调用 check-sensitive.mjs
 .github/workflows/       ci.yml、deploy.yml、test-image.yml（受控主干测试镜像构建）等工作流

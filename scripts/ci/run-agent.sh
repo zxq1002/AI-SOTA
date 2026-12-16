@@ -183,11 +183,29 @@ run_codex() {
 }
 
 run_agy() {
-  # Antigravity 的 agy --print 模式（含 --settings）不支持会话级 MCP 注入，MCP 仅能来自全局
-  # ~/.gemini/config/mcp_config.json 或工作区 .agents/mcp_config.json/插件；后者可由 Builder
-  # 写入，违反会话级隔离与“工作区配置不能添加服务器”要求。agy 内置 agy acp 协议已支持会话级
-  # mcpServers 注入与程序化权限审批，但偏离方案 §4.6 当前的 --print/stream-json 约定。本片保持关闭，
-  # 不注入工具、不改 shell/sandbox 边界；待维护者评估是否改走 agy acp 路径后再接入。
+  # 代码阶段 Builder 在受控入口就绪时改走 agy acp 会话路径（会话级 mcpServers 与程序化权限审批，
+  # 由 builder-test-session.py 以隔离临时 HOME 启动并仅放行工作区编辑与 ai-sota-test/builder_test）；
+  # 其余角色、非代码阶段或入口未就绪/握手被拒时回退原 --print/stream-json 路径。
+  if [ "$ROLE" = "builder" ]; then
+    local session_script
+    session_script="$(resolve_builder_test_session_script)"
+    if [ -n "$session_script" ] && builder_test_session_ready; then
+      (
+        cd "$WORKDIR" && python3 -I "$session_script" --cli antigravity \
+          --stage "$BUILDER_TEST_STAGE" \
+          --phase "$BUILDER_TEST_PHASE" \
+          --run-id "$BUILDER_TEST_RUN_ID" \
+          --run-attempt "$BUILDER_TEST_RUN_ATTEMPT" \
+          --workdir "$WORKDIR" \
+          --out "$OUT" \
+          --log "$LOG" \
+          --runner-temp "${RUNNER_TEMP:-}" \
+          --stdin-file "$PROMPT" \
+          -- "$BIN"
+      )
+      return $?
+    fi
+  fi
   local mode="plan"
   [ "$ROLE" = "builder" ] && mode="accept-edits"
   # agy 的 -p/--print 接收单个参数；大提示词会触发 Linux 单参数上限（MAX_ARG_STRLEN）。

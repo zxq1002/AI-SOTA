@@ -678,14 +678,13 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.match(workflow, /--builder-test-stage revise/);
   assert.match(workflow, /--verify-head/);
 
-  // build / revise 仅在 code 阶段对 OpenCode 与 Codex 开启受控自测；Antigravity 1.5.30 无会话级 MCP 配置保持关闭
+  // build / revise 在 code 阶段对三家 Builder 开启受控自测；入口未就绪或握手被拒时由 run-agent.sh 回退原路径
   const buildJob = workflow.slice(workflow.indexOf('\n  build:'), workflow.indexOf('\n  publish:'));
   const reviseJob = workflow.slice(workflow.indexOf('\n  revise:'), workflow.indexOf('\n  publish-revision:'));
   for (const [label, job, stage] of [['build', buildJob, 'build'], ['revise', reviseJob, 'revise']]) {
     assert.match(job, new RegExp(`--builder-test-stage ${stage}`), label);
     assert.match(job, /--builder-test-mode "\$test_mode"/, label);
-    assert.match(job, /\[ "\$BUILDER" = "opencode" \] \|\| \[ "\$BUILDER" = "codex" \]/, label);
-    assert.doesNotMatch(job, /\[ "\$BUILDER" = "antigravity" \]/, label);
+    assert.match(job, /\[ "\$BUILDER" = "opencode" \] \|\| \[ "\$BUILDER" = "codex" \] \|\| \[ "\$BUILDER" = "antigravity" \]/, label);
   }
 
   // ci-fix 与 review 不得开启本地测试注入

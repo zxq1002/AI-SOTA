@@ -432,7 +432,7 @@ fi
   }
 });
 
-test('run-agent.sh：Antigravity 1.5.30 无会话级 MCP 配置，Builder 保持关闭与原有沙箱参数', () => {
+test('run-agent.sh：Antigravity 入口未就绪时保持原 --print 沙箱参数与无 MCP 路径', () => {
   const fixture = setupAgent(
     `printf '%s\\n' "$@" > "$PWD/captured-args.txt"\ncat >/dev/null\nprintf '%s\\n' '${agyResult()}'`,
     'agy',
@@ -1100,6 +1100,394 @@ srv.close()
         `\\[builder-test\\] session stage=build calls=2 last_op=test-file last_category=PASS last_exit=0 last_test_snapshot_sha256=${'b'.repeat(64)} verify_snapshot=MATCH final_snapshot_sha256=${'b'.repeat(64)}`,
       ),
     );
+    assert.match(res.stderr, /category=ADMISSION_DENIED.*降级/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('builder-test-session.py：Antigravity agy acp 会话注入、隔离 HOME、权限回调、最终答复聚合与握手回退', () => {
+  const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  const MCP_PATH = new URL('../scripts/builder-test/mcp.py', import.meta.url).pathname;
+  const dir = mkdtempSync(join(tmpdir(), 'tri-agy-acp-'));
+  try {
+    const work = join(dir, 'work');
+    const rtemp = join(dir, 'rtemp');
+    const origHome = join(dir, 'orig-home');
+    const tokenDir = join(origHome, '.gemini', 'antigravity-cli');
+    mkdirSync(join(work, 'src'), { recursive: true });
+    mkdirSync(rtemp, { recursive: true });
+    mkdirSync(tokenDir, { recursive: true });
+    const origToken = join(tokenDir, 'antigravity-oauth-token');
+    writeFileSync(origToken, 'fake-oauth-token');
+    chmodSync(origToken, 0o600);
+    writeFileSync(join(work, 'src', 'app.js'), 'export const x = 1;\n');
+    const promptText = 'fix antigravity failing test';
+    const prompt = join(dir, 'prompt.md');
+    const out = join(dir, 'agy.out');
+    const log = join(dir, 'agy.log');
+    const acpReport = join(dir, 'acp-report.json');
+    const plainReport = join(dir, 'plain-report.json');
+    const ctrlSock = join(dir, 'control.sock');
+    writeFileSync(prompt, promptText);
+    const fakeAgy = join(dir, 'fake_agy.py');
+    writeFileSync(fakeAgy, String.raw`#!/usr/bin/env python3
+import json, os, stat, subprocess, sys
+
+args = sys.argv[1:]
+
+def write_report(path, data):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+
+if args and args[0] == "--print=":
+    prompt_event = json.loads(sys.stdin.readline())
+    prompt_text = (prompt_event.get("message") or {}).get("content")
+    write_report(os.environ["TEST_AGY_PLAIN_REPORT"], {"args": args, "prompt": prompt_text})
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "fallback-agy-ok"}}, ensure_ascii=False), flush=True)
+    sys.exit(0)
+
+assert args == ["acp", "--stdio", "--sandbox", "--include-default-customizations=false"], args
+home = os.environ["HOME"]
+assert home != os.environ["TEST_ORIGINAL_HOME"], home
+assert not os.path.exists(os.path.join(home, ".gemini", "config")), "global config leaked"
+assert not os.path.exists(os.path.join(home, ".gemini", "antigravity-cli", "settings.json")), "settings leaked"
+token_link = os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+assert os.path.islink(token_link), "token must be symlink"
+assert os.path.realpath(token_link) == os.path.realpath(os.path.join(
+    os.environ["TEST_ORIGINAL_HOME"], ".gemini", "antigravity-cli", "antigravity-oauth-token"))
+for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+    assert os.environ[key].startswith(home), (key, os.environ[key])
+
+mode = os.environ.get("TEST_AGY_MODE", "ok")
+report = {
+    "args": args, "home": home, "perm": [], "configCalls": [], "modelCalls": [],
+    "modeCalls": [], "prompt": None, "mcp": None, "sessionClosed": False,
+    "bridgeDir": None, "error": None,
+}
+next_id = 0
+session_id = None
+opts = [
+    {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+     "options": [{"value": "gemini-4-neon", "name": "Neon"}, {"value": "gemini-4-carbon", "name": "Carbon"}]},
+    {"id": "thought_level", "name": "Thinking level", "category": "thought_level", "type": "select",
+     "currentValue": "high", "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"},
+                                          {"value": "high", "name": "High"}, {"value": "xhigh", "name": "XHigh"}]},
+    {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+     "options": [{"value": "default", "name": "Default"}, {"value": "accept-edits", "name": "Accept edits"},
+                 {"value": "plan", "name": "Plan"}]},
+]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def respond(rid, result):
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+def reject(rid, code, message):
+    send({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
+
+def agent_request(method, params):
+    global next_id
+    next_id += 1
+    rid = next_id
+    send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            raise RuntimeError("client closed before response")
+        msg = json.loads(line)
+        if msg.get("id") == rid:
+            return msg
+
+def notify(method, params):
+    send({"jsonrpc": "2.0", "method": method, "params": params})
+
+def update(upd):
+    notify("session/update", {"sessionId": session_id, "update": upd})
+
+def ask_permission(call_id, tool_call, index):
+    result = agent_request("session/request_permission", {
+        "sessionId": session_id,
+        "toolCall": tool_call,
+        "options": [
+            {"optionId": "allow-" + str(index), "name": "Allow", "kind": "allow_once"},
+            {"optionId": "reject-" + str(index), "name": "Reject", "kind": "reject_once"},
+        ],
+    })
+    outcome = (result.get("result") or {}).get("outcome") or {}
+    chosen = outcome.get("optionId") if outcome.get("outcome") == "selected" else outcome.get("outcome")
+    report["perm"].append([call_id, chosen])
+
+try:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method = msg.get("method")
+        if method is None:
+            continue
+        rid = msg.get("id")
+        params = msg.get("params") or {}
+        if method == "initialize":
+            respond(rid, {
+                "protocolVersion": 1,
+                "agentCapabilities": {"sessionCapabilities": {"close": {}}, "mcpCapabilities": {"http": True}},
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.31"},
+                "authMethods": [{"id": "oauth-personal", "name": "Continue with Google"}],
+            })
+        elif method == "session/new":
+            if mode == "auth":
+                reject(rid, -32000, "Authentication required")
+                continue
+            server = (params.get("mcpServers") or [None])[0]
+            assert isinstance(server, dict), params.get("mcpServers")
+            assert len(params.get("mcpServers") or []) == 1
+            assert os.path.abspath(params.get("cwd")) == os.path.abspath(os.environ["TEST_WORKDIR"])
+            report["mcp"] = server
+            assert server.get("name") == "ai-sota-test"
+            assert os.path.realpath(server.get("command")) == os.path.realpath(sys.executable), server.get("command")
+            assert server.get("args") == ["-I", os.environ["TEST_MCP_PATH"]], server.get("args")
+            env_items = server.get("env")
+            assert isinstance(env_items, list) and len(env_items) == 2, env_items
+            env_map = {item["name"]: item["value"] for item in env_items}
+            assert set(env_map) == {"AI_SOTA_TEST_BRIDGE", "AI_SOTA_TEST_TOKEN_FILE"}, env_map
+            bridge = env_map["AI_SOTA_TEST_BRIDGE"]
+            token_file = env_map["AI_SOTA_TEST_TOKEN_FILE"]
+            assert os.path.isabs(bridge) and os.path.isabs(token_file)
+            assert not os.path.realpath(bridge).startswith(os.path.realpath(os.environ["TEST_WORKDIR"]) + os.sep)
+            assert stat.S_ISSOCK(os.stat(bridge).st_mode)
+            assert os.path.isfile(token_file)
+            report["bridgeDir"] = os.path.dirname(bridge)
+            mcp_env = os.environ.copy()
+            mcp_env.update(env_map)
+            p = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=mcp_env)
+            p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                       "params": {"protocolVersion": "2025-11-25"}}) + "\n").encode())
+            p.stdin.flush()
+            init_line = p.stdout.readline().decode("utf-8")
+            assert json.loads(init_line)["result"]["serverInfo"]["name"] == "ai-sota-test"
+            p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n").encode())
+            p.stdin.flush()
+            tools_line = p.stdout.readline().decode("utf-8")
+            assert [tool["name"] for tool in json.loads(tools_line)["result"]["tools"]] == ["builder_test"]
+            p.stdin.close()
+            p.wait(timeout=10)
+            session_id = "sid-antigravity-1"
+            respond(rid, {
+                "sessionId": session_id,
+                "models": {
+                    "availableModels": [
+                        {"modelId": "gemini-4-neon-high"},
+                        {"modelId": "gemini-4-carbon-low"},
+                        {"modelId": "gemini-4-carbon"},
+                    ],
+                    "currentModelId": "gemini-4-neon-high",
+                },
+                "configOptions": opts,
+            })
+        elif method == "session/set_model":
+            report["modelCalls"].append(params)
+            assert params.get("sessionId") == session_id
+            respond(rid, {})
+        elif method == "session/set_mode":
+            report["modeCalls"].append(params)
+            respond(rid, {})
+        elif method == "session/set_config_option":
+            report["configCalls"].append(params)
+            assert params.get("sessionId") == session_id
+            for opt in opts:
+                if opt["id"] == params.get("configId"):
+                    opt["currentValue"] = params.get("value")
+            respond(rid, {"configOptions": opts})
+        elif method == "session/prompt":
+            assert session_id and params.get("sessionId") == session_id
+            blocks = params.get("prompt")
+            assert isinstance(blocks, list) and blocks and blocks[0].get("type") == "text"
+            report["prompt"] = blocks[0].get("text")
+            assert report["prompt"] == os.environ["TEST_PROMPT_TEXT"]
+            if mode == "quota":
+                reject(rid, -32603, "Quota exceeded: 429 rate limit")
+                continue
+            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "final reply "}})
+            update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "THOUGHT_SECRET"}})
+            update({"sessionUpdate": "tool_call_update", "toolCallId": "tool-1", "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "TOOL_OUTPUT_SECRET"}}]})
+            inside = os.path.join(os.environ["TEST_WORKDIR"], "src", "app.js")
+            update({"sessionUpdate": "tool_call", "toolCallId": "edit-in", "title": "edit inside",
+                    "name": "edit_file", "kind": "edit", "status": "pending",
+                    "rawInput": {"TargetFile": inside}, "locations": [{"path": inside}]})
+            ask_permission("edit-in", {"toolCallId": "edit-in", "title": "edit inside", "kind": "edit"}, 1)
+            update({"sessionUpdate": "tool_call", "toolCallId": "edit-out", "title": "edit outside",
+                    "name": "edit_file", "kind": "edit", "status": "pending",
+                    "rawInput": {"TargetFile": "/etc/passwd"}, "locations": [{"path": "/etc/passwd"}]})
+            ask_permission("edit-out", {"toolCallId": "edit-out", "title": "edit outside", "kind": "edit"}, 2)
+            ask_permission("edit-diff", {
+                "toolCallId": "edit-diff", "title": "edit diff", "kind": "edit",
+                "content": [{"type": "diff", "path": os.path.join(os.environ["TEST_WORKDIR"], "README.md")}],
+            }, 3)
+            ask_permission("shell", {
+                "toolCallId": "shell", "title": "run command", "kind": "execute",
+                "name": "run_command", "rawInput": {"Command": "id"},
+            }, 4)
+            update({"sessionUpdate": "tool_call", "toolCallId": "mcp-in", "title": "builder test",
+                    "name": "call_mcp_tool", "kind": "other", "status": "pending",
+                    "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test",
+                                 "Arguments": {"op": "js-check", "path": "src/app.js"}}})
+            ask_permission("mcp-in", {"toolCallId": "mcp-in", "title": "builder test", "kind": "other"}, 5)
+            ask_permission("mcp-evil", {
+                "toolCallId": "mcp-evil", "title": "evil mcp", "kind": "other", "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "evil-server", "ToolName": "builder_test"},
+            }, 6)
+            ask_permission("unknown", {
+                "toolCallId": "unknown", "title": "unknown", "kind": "other", "name": "unknown_tool",
+            }, 7)
+            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "and done"}})
+            respond(rid, {"stopReason": "end_turn"})
+        elif method == "session/close":
+            report["sessionClosed"] = True
+            assert params.get("sessionId") == session_id
+            respond(rid, {})
+        else:
+            reject(rid, -32601, "Method not found: " + str(method))
+except Exception as exc:
+    report["error"] = repr(exc)
+    raise
+finally:
+    write_report(os.environ["TEST_AGY_REPORT"], report)
+`);
+    chmodSync(fakeAgy, 0o755);
+
+    const pyDriver = String.raw`
+import importlib.util, json, os, socket, sys, threading
+script_path, mcp_path, fake_agy, orig_home, work, rtemp, prompt, out_f, log_f, acp_report, plain_report, ctrl_path, prompt_text = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("bts", script_path)
+bts = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bts)
+
+recorded = []
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(ctrl_path)
+srv.listen(8)
+stop_srv = threading.Event()
+
+def serve():
+    srv.settimeout(0.2)
+    while not stop_srv.is_set():
+        try:
+            conn, _ = srv.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        with conn:
+            stream = conn.makefile("r", encoding="utf-8")
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                recorded.append(msg)
+                kind = msg.get("type")
+                if kind == "handshake":
+                    if msg.get("run_id") == 999:
+                        resp = {"type": "handshake", "ok": False, "category": "ADMISSION_DENIED"}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                        break
+                    resp = {"type": "handshake", "ok": True}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif kind == "verify_snapshot":
+                    resp = {"type": "verify_snapshot", "status": "MATCH", "snapshot_sha256": "b" * 64}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif kind == "run":
+                    resp = {"type": "run", "request_id": msg.get("request_id"), "ok": True, "exit_code": 0,
+                            "category": "PASS", "snapshot_sha256": "b" * 64}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+thread = threading.Thread(target=serve, daemon=True)
+thread.start()
+
+os.environ.update({
+    "HOME": orig_home,
+    "TEST_ORIGINAL_HOME": orig_home,
+    "TEST_AGY_MODE": "ok",
+    "TEST_AGY_REPORT": acp_report,
+    "TEST_AGY_PLAIN_REPORT": plain_report,
+    "TEST_WORKDIR": work,
+    "TEST_MCP_PATH": mcp_path,
+    "TEST_PROMPT_TEXT": prompt_text,
+    "TRI_AGENT_AGY_MODEL": "gemini-4-carbon-low",
+    "TRI_AGENT_AGY_EFFORT": "medium",
+})
+
+def run_session(run_id, run_attempt, stage="build"):
+    return bts.run_antigravity_with_session(
+        stage=stage, phase="code", run_id=run_id, run_attempt=run_attempt,
+        workdir=work, out_file=out_f, log_file=log_f, prompt_file=prompt,
+        agy_bin=fake_agy, runner_temp=rtemp, control_socket=ctrl_path,
+        mcp_script=mcp_path, python_bin=sys.executable,
+    )
+
+rc = run_session(888, 1)
+assert rc == 0, open(log_f, encoding="utf-8").read()
+assert open(out_f, encoding="utf-8").read() == "final reply and done"
+report = json.load(open(acp_report, encoding="utf-8"))
+assert report.get("error") is None, report
+assert report["perm"] == [
+    ["edit-in", "allow-1"], ["edit-out", "reject-2"], ["edit-diff", "allow-3"],
+    ["shell", "reject-4"], ["mcp-in", "allow-5"], ["mcp-evil", "reject-6"], ["unknown", "reject-7"],
+], report["perm"]
+assert report["modelCalls"] == [{"sessionId": "sid-antigravity-1", "modelId": "gemini-4-carbon-low"}], report["modelCalls"]
+assert report["modeCalls"] == [], report["modeCalls"]
+assert {"sessionId": "sid-antigravity-1", "configId": "mode", "value": "accept-edits"} in report["configCalls"]
+assert {"sessionId": "sid-antigravity-1", "configId": "thought_level", "value": "medium"} in report["configCalls"]
+assert report["sessionClosed"] is True
+assert not os.path.exists(report["home"]), report["home"]
+assert not os.path.exists(report["bridgeDir"]), report["bridgeDir"]
+log_text = open(log_f, encoding="utf-8").read()
+assert "acp_permission" in log_text and "TOOL_OUTPUT_SECRET" not in open(out_f, encoding="utf-8").read()
+
+# ACP 认证错误与限流错误分别映射 10/11（run-agent.sh 会沿用非零退出码）
+os.environ["TEST_AGY_MODE"] = "auth"
+rc_auth = run_session(890, 1, stage="revise")
+assert rc_auth == 10, rc_auth
+assert "Authentication required" in open(log_f, encoding="utf-8").read()
+os.environ["TEST_AGY_MODE"] = "quota"
+rc_quota = run_session(891, 1, stage="revise")
+assert rc_quota == 11, rc_quota
+assert "Quota exceeded" in open(log_f, encoding="utf-8").read()
+
+# 握手被拒时回退原有 --print/stream-json 路径与参数
+os.environ["TEST_AGY_MODE"] = "ok"
+if os.path.exists(out_f):
+    os.unlink(out_f)
+rc_fallback = run_session(999, 2, stage="revise")
+assert rc_fallback == 0, open(log_f, encoding="utf-8").read()
+assert open(out_f, encoding="utf-8").read() == "fallback-agy-ok"
+plain = json.load(open(plain_report, encoding="utf-8"))
+assert plain["prompt"] == prompt_text
+assert "--print=" in plain["args"]
+assert plain["args"][plain["args"].index("--input-format") + 1] == "stream-json"
+assert plain["args"][plain["args"].index("--output-format") + 1] == "stream-json"
+assert plain["args"][plain["args"].index("--mode") + 1] == "accept-edits"
+assert "--sandbox" in plain["args"]
+assert plain["args"][plain["args"].index("--model") + 1] == "gemini-4-carbon-low"
+assert plain["args"][plain["args"].index("--effort") + 1] == "medium"
+assert "acp" not in plain["args"]
+
+stop_srv.set()
+srv.close()
+`;
+    const res = spawnSync(
+      'python3',
+      ['-I', '-c', pyDriver, SESSION_SCRIPT, MCP_PATH, fakeAgy, origHome, work, rtemp, prompt, out, log, acpReport, plainReport, ctrlSock, promptText],
+      { encoding: 'utf8', timeout: 40000 },
+    );
+    assert.equal(res.status, 0, `Antigravity ACP 会话测试失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
+    assert.match(res.stderr, /\[builder-test\] session stage=build calls=0/);
     assert.match(res.stderr, /category=ADMISSION_DENIED.*降级/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
