@@ -488,24 +488,35 @@ ACP_QUOTA_PATTERN = re.compile(
     r"exceeded[^\n]*(limit|quota)|too many requests|429|resets? at|resource[_ ]exhausted",
     re.IGNORECASE,
 )
-_PERMISSION_PATH_KEYS = frozenset({
+_EDIT_PATH_KEYS = frozenset({
     "path", "paths", "file", "filepath", "relativepath", "absolutepath",
-    "uri", "targeturi", "target", "targetfile", "source", "sourcefile",
-    "destination", "destinationfile", "oldpath", "newpath", "oldfile", "newfile",
+    "uri", "targeturi", "targetfile", "targetpath",
+    "sourcefile", "sourcepath", "destination", "destinationfile", "destinationpath",
+    "oldpath", "newpath", "oldfile", "newfile",
     "directory", "dir", "folder",
 })
+_MOVE_PATH_KEYS = _EDIT_PATH_KEYS | frozenset({"target", "source"})
 _COMMAND_KEYS = frozenset({"command", "cmd", "commandline"})
-_PROTECTED_WORKSPACE_NAMES = frozenset({
-    ".git", ".agents", ".agent", "_agents", "_agent",
-    ".tri-agent", ".tri-agent-artifacts", "mcp_config.json", "hooks.json",
+_BUILDER_TEST_TOOL_NAMES = frozenset({
+    "ai-sota-test_builder_test",
+    "mcp_ai-sota-test_builder_test",
+    "ai-sota-test/builder_test",
 })
-_PROTECTED_WORKSPACE_PAIRS = frozenset({
-    (".github", "workflows"),
-    (".github", "prompts"),
-    (".github", "tri-agent.json"),
-    ("scripts", "ci"),
-    ("deploy", "deploy.env"),
-    ("deploy", "site.local.json"),
+_MCP_WRAPPER_TOOL_NAMES = frozenset({"call_mcp_tool"})
+_MCP_SERVER_KEYS = frozenset({"servername", "mcpservername", "server", "mcpserver"})
+_MCP_TOOL_KEYS = frozenset({"toolname", "mcptoolname", "tool"})
+_PROTECTED_WORKSPACE_NAMES = frozenset({
+    ".git", ".github", ".githooks", ".gemini",
+    ".agents", ".agent", "_agents", "_agent",
+    ".tri-agent", ".tri-agent-artifacts",
+    ".sensitive-words", "site.local.json",
+    "mcp_config.json", "hooks.json", "node_modules",
+})
+_PROTECTED_WORKSPACE_ROOT_PREFIXES = (
+    "node_modules/", "public/vendor/", "dist/", "data/", "backups/", "reports/",
+)
+_PROTECTED_MOVE_TARGETS = frozenset({
+    "scripts", "deploy", "public", "node_modules", "dist", "data", "backups", "reports",
 })
 
 
@@ -526,6 +537,16 @@ def _acp_error_exit_code(message: str, code: int | None = None) -> int:
     if ACP_QUOTA_PATTERN.search(message):
         return 11
     return 1
+
+
+def _acp_exception_exit_code(exc: "_AcpError", tail: str) -> int:
+    """结构化 RPC 错误码/消息优先；仅缺少 RPC 诊断时才结合 stderr 尾部。"""
+    if isinstance(exc, _AcpRpcError):
+        if exc.code == -32000:
+            return 10
+        return _acp_error_exit_code(exc.message or tail, exc.code)
+    combined = f"{exc.message}\n{tail}" if tail else exc.message
+    return _acp_error_exit_code(combined, exc.code)
 
 
 def _clean_acp_diagnostic(value: Any, limit: int = 4096) -> str:
@@ -564,22 +585,33 @@ def _parse_permission_path(raw_path: Any) -> str | None:
     return text
 
 
-def _is_protected_workspace_path(relative: str) -> bool:
-    """拒绝受保护/控制面/敏感相对路径（任意层级保护目录与敏感文件名，以及控制面路径前缀）。"""
+def _is_protected_workspace_path(relative: str, *, kind: str = "") -> bool:
+    """拒绝与发布校验对齐的控制面/敏感路径，并拒绝移删受保护目录本身。"""
     parts = [part.lower() for part in relative.replace("\\", "/").split("/") if part and part != "."]
     if not parts or ".." in parts:
         return True
+    rel = "/".join(parts)
     for name in parts:
-        if (name in _PROTECTED_WORKSPACE_NAMES or name.startswith(".tri-agent")
-                or name == ".env" or name.startswith(".env.")):
+        if (name in _PROTECTED_WORKSPACE_NAMES
+                or name.startswith(".tri-agent")
+                or name == ".env" or name.startswith(".env.")
+                or name.startswith(".sensitive-words")):
             return True
-    for index, first in enumerate(parts[:-1]):
-        if (first, parts[index + 1]) in _PROTECTED_WORKSPACE_PAIRS:
-            return True
+    if rel.startswith(_PROTECTED_WORKSPACE_ROOT_PREFIXES):
+        return True
+    if (rel == "scripts/ci" or rel.startswith("scripts/ci/")
+            or rel.startswith("deploy/site.local.json")
+            or rel.startswith("site.local.json")):
+        return True
+    # 对齐 FORBIDDEN_CODE_PATHS：deploy/deploy.env 前缀全部拒绝，仅放行显式模板例外。
+    if rel.startswith("deploy/deploy.env") and rel != "deploy/deploy.env.example":
+        return True
+    if kind in ("delete", "move") and len(parts) == 1 and parts[0] in _PROTECTED_MOVE_TARGETS:
+        return True
     return False
 
 
-def _is_path_within_workspace(raw_path: Any, workspace: str) -> bool:
+def _is_path_within_workspace(raw_path: Any, workspace: str, *, kind: str = "") -> bool:
     path = _parse_permission_path(raw_path)
     if path is None:
         return False
@@ -589,21 +621,22 @@ def _is_path_within_workspace(raw_path: Any, workspace: str) -> bool:
         resolved = os.path.realpath(candidate)
         if resolved == root or os.path.commonpath([root, resolved]) != root:
             return False
-        return not _is_protected_workspace_path(os.path.relpath(resolved, root))
+        return not _is_protected_workspace_path(os.path.relpath(resolved, root), kind=kind)
     except (OSError, ValueError):
         return False
 
 
-def _is_unrecognized_path_key(norm: str) -> bool:
-    if norm in _PERMISSION_PATH_KEYS:
+def _is_unrecognized_path_key(norm: str, allowed_keys: frozenset[str]) -> bool:
+    if norm in allowed_keys:
         return False
     if any(token in norm for token in ("path", "file", "uri", "folder")):
         return True
     return norm == "directory" or norm == "dir" or norm.endswith(("dir", "directory"))
 
 
-def _collect_tool_paths(tool_call: dict[str, Any]) -> tuple[list[str], bool]:
-    """收集权限载荷内的全部路径并标记未知路径形态键；未知键按 fail-closed 处理。"""
+def _collect_tool_paths(tool_call: dict[str, Any], kind: str = "edit") -> tuple[list[str], bool]:
+    """按操作类型收集路径并标记未知路径形态键；edit 的 Target/Edits[].Target 是源码文本而非路径。"""
+    allowed_keys = _MOVE_PATH_KEYS if kind == "move" else _EDIT_PATH_KEYS
     paths: list[str] = []
     unrecognized = False
 
@@ -627,10 +660,10 @@ def _collect_tool_paths(tool_call: dict[str, Any]) -> tuple[list[str], bool]:
         if isinstance(value, dict):
             for key, item in value.items():
                 norm = _normalize_permission_key(key)
-                if norm in _PERMISSION_PATH_KEYS:
+                if norm in allowed_keys:
                     add(item)
                 else:
-                    if _is_unrecognized_path_key(norm):
+                    if _is_unrecognized_path_key(norm, allowed_keys):
                         unrecognized = True
                     if isinstance(item, (dict, list)):
                         walk(item)
@@ -677,27 +710,48 @@ def _has_command_field(tool_call: dict[str, Any]) -> bool:
     return found
 
 
-def _is_builder_test_tool_call(tool_call: dict[str, Any]) -> bool:
+def _extract_mcp_identity(raw_input: Any) -> tuple[bool, str, str]:
+    if not isinstance(raw_input, dict):
+        return False, "", ""
+    server = tool = ""
+    server_found = tool_found = False
+    for key, value in raw_input.items():
+        norm = _normalize_permission_key(key)
+        if norm in _MCP_SERVER_KEYS:
+            server_found = True
+            server = value.strip() if isinstance(value, str) else ""
+        elif norm in _MCP_TOOL_KEYS:
+            tool_found = True
+            tool = value.strip() if isinstance(value, str) else ""
+    return server_found or tool_found, server, tool
+
+
+def _looks_like_mcp_tool_name(raw_name: str) -> bool:
+    lower = raw_name.lower()
+    return (lower in _BUILDER_TEST_TOOL_NAMES or lower in _MCP_WRAPPER_TOOL_NAMES
+            or "mcp" in lower or "builder_test" in lower
+            or "builder-test" in lower or "buildertest" in lower)
+
+
+def _classify_builder_test_tool_call(tool_call: dict[str, Any], kind: str) -> str:
+    """返回 allow / deny / none；MCP 身份仅接受精确结构化字段或已核实完整工具名。"""
     raw_input = tool_call.get("rawInput")
-    if isinstance(raw_input, dict):
-        server = tool = ""
-        server_found = tool_found = False
-        for key, value in raw_input.items():
-            norm = _normalize_permission_key(key)
-            if norm in ("servername", "mcpservername", "server", "mcpserver"):
-                server_found = True
-                server = value.strip() if isinstance(value, str) else ""
-            elif norm in ("toolname", "mcptoolname", "tool"):
-                tool_found = True
-                tool = value.strip() if isinstance(value, str) else ""
-        if server_found or tool_found:
-            return server_found and tool_found and server == "ai-sota-test" and tool == "builder_test"
-    raw_name = str(tool_call.get("name") or "")
-    normalized = re.sub(r"[^a-z0-9]", "", raw_name.lower())
-    return normalized in {
-        "mcpaisotatestbuildertest",
-        "aisotatestbuildertest",
-    }
+    raw_name = str(tool_call.get("name") or "").strip()
+    structured, server, tool = _extract_mcp_identity(raw_input)
+    mcp_like_name = _looks_like_mcp_tool_name(raw_name)
+    mcp_request = structured or mcp_like_name
+    if kind not in ("", "other", "read"):
+        return "deny" if mcp_request else "none"
+    if structured:
+        matched = server == "ai-sota-test" and tool == "builder_test"
+        if raw_name and raw_name not in _BUILDER_TEST_TOOL_NAMES and raw_name not in _MCP_WRAPPER_TOOL_NAMES:
+            return "deny"
+        return "allow" if matched else "deny"
+    if raw_name in _BUILDER_TEST_TOOL_NAMES:
+        return "allow"
+    if mcp_like_name:
+        return "deny"
+    return "none"
 
 
 def _agy_permission_allowed(tool_call: dict[str, Any], workspace: str) -> bool:
@@ -707,20 +761,24 @@ def _agy_permission_allowed(tool_call: dict[str, Any], workspace: str) -> bool:
     # 先拒绝 shell/命令类调用，避免 rawInput 中附带 server/tool 字段绕过 kind 隔离。
     if kind in ("execute", "shell", "terminal") or _has_command_field(tool_call):
         return False
-    if _is_builder_test_tool_call(tool_call):
+    mcp_decision = _classify_builder_test_tool_call(tool_call, kind)
+    if mcp_decision == "allow":
         return True
+    if mcp_decision == "deny":
+        return False
     if kind in ("edit", "delete", "move"):
-        paths, unrecognized = _collect_tool_paths(tool_call)
+        paths, unrecognized = _collect_tool_paths(tool_call, kind)
         if unrecognized or not paths:
             return False
-        return all(_is_path_within_workspace(path, workspace) for path in paths)
+        return all(_is_path_within_workspace(path, workspace, kind=kind) for path in paths)
     return False
 
 
 def _select_permission_option(options: Any, *, allow: bool) -> str | None:
     if not isinstance(options, list):
         return None
-    order = ("allow_once", "allow_always") if allow else ("reject_once", "reject_always")
+    # 永远只申请单次授权；allow_always 会让后续操作跳过逐项路径与工具校验。
+    order = ("allow_once",) if allow else ("reject_once", "reject_always")
     for kind in order:
         for option in options:
             if (isinstance(option, dict) and option.get("kind") == kind
@@ -736,9 +794,10 @@ def _build_agy_acp_env(acp_home: str) -> dict[str, str]:
     os.chmod(acp_home, 0o700)
     # 仅软链接订阅登录态中的令牌文件并隔离配置目录（不复制凭据、不加载用户配置/插件；
     # 若宿主机改用专用密钥环则沿用会话 D-Bus 环境，不额外创建令牌文件）。
-    source_token = os.path.join(source_home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
-    if os.path.isfile(source_token):
-        os.symlink(source_token, os.path.join(cli_dir, "antigravity-oauth-token"))
+    if source_home and os.path.isabs(source_home):
+        source_token = os.path.join(source_home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+        if os.path.isfile(source_token):
+            os.symlink(source_token, os.path.join(cli_dir, "antigravity-oauth-token"))
     for sub in (".config", ".local/share", ".local/state", ".cache"):
         os.makedirs(os.path.join(acp_home, sub), mode=0o700, exist_ok=True)
     env = os.environ.copy()
@@ -748,6 +807,23 @@ def _build_agy_acp_env(acp_home: str) -> dict[str, str]:
     env["XDG_STATE_HOME"] = os.path.join(acp_home, ".local", "state")
     env["XDG_CACHE_HOME"] = os.path.join(acp_home, ".cache")
     return env
+
+
+def _config_option_values(option: Any) -> list[str]:
+    """展开 configOptions[].options，兼容扁平项与分组 options 嵌套。"""
+    values: list[str] = []
+    if not isinstance(option, dict) or not isinstance(option.get("options"), list):
+        return values
+    for item in option["options"]:
+        if not isinstance(item, dict):
+            continue
+        value = item.get("value")
+        if isinstance(value, str):
+            values.append(value)
+        nested = item.get("options")
+        if isinstance(nested, list):
+            values.extend(_config_option_values({"options": nested}))
+    return list(dict.fromkeys(values))
 
 
 class _AcpSession:
@@ -813,20 +889,33 @@ class _AcpSession:
             raise _AcpError("Antigravity ACP 消息必须是 JSON 对象")
         return parsed
 
+    def _store_tool_call(self, tool_call_id: str, merged: dict[str, Any]) -> None:
+        if tool_call_id in self.tool_calls:
+            self.tool_calls.pop(tool_call_id, None)
+        elif len(self.tool_calls) >= 512:
+            oldest = next(iter(self.tool_calls), None)
+            if oldest is not None:
+                self.tool_calls.pop(oldest, None)
+        self.tool_calls[tool_call_id] = merged
+
+    @staticmethod
+    def _should_replace_cached(key: str, value: Any, old: Any) -> bool:
+        if value is None:
+            return False
+        if (key in ("locations", "content", "rawInput") and old
+                and isinstance(value, (list, dict)) and len(value) == 0):
+            return False
+        return True
+
     def _handle_tool_call_update(self, update: dict[str, Any]) -> None:
         tool_call_id = update.get("toolCallId")
         if not isinstance(tool_call_id, str) or not tool_call_id:
             return
-        if len(self.tool_calls) > 512 and tool_call_id not in self.tool_calls:
-            return
         merged = dict(self.tool_calls.get(tool_call_id, {}))
         for key, value in update.items():
-            if key in ("locations", "content") and value is None:
-                continue
-            if key == "rawInput" and value is None:
-                continue
-            merged[key] = value
-        self.tool_calls[tool_call_id] = merged
+            if self._should_replace_cached(key, value, merged.get(key)):
+                merged[key] = value
+        self._store_tool_call(tool_call_id, merged)
 
     def _merge_tool_call(self, tool_call: dict[str, Any] | None) -> dict[str, Any]:
         if not isinstance(tool_call, dict):
@@ -834,8 +923,10 @@ class _AcpSession:
         tool_call_id = tool_call.get("toolCallId")
         if isinstance(tool_call_id, str) and tool_call_id:
             merged = dict(self.tool_calls.get(tool_call_id, {}))
-            merged.update({key: value for key, value in tool_call.items() if value is not None})
-            self.tool_calls[tool_call_id] = merged
+            for key, value in tool_call.items():
+                if self._should_replace_cached(key, value, merged.get(key)):
+                    merged[key] = value
+            self._store_tool_call(tool_call_id, merged)
             return merged
         return dict(tool_call)
 
@@ -958,31 +1049,21 @@ class _AcpSession:
 
     def set_mode(self, mode_id: str) -> None:
         mode_opt = self.config_options.get("mode")
-        if isinstance(mode_opt, dict):
-            values = []
-            for option in mode_opt.get("options") or []:
-                if isinstance(option, dict) and isinstance(option.get("value"), str):
-                    values.append(option["value"])
-            if mode_id in values:
-                result = self.request(
-                    "session/set_config_option",
-                    {"sessionId": self.session_id, "configId": "mode", "value": mode_id},
-                    timeout=30,
-                )
-                self.apply_config_updates(result)
-                current = self.config_options.get("mode", {}).get("currentValue")
-                if current == mode_id:
-                    return
+        if mode_id in _config_option_values(mode_opt):
+            result = self.request(
+                "session/set_config_option",
+                {"sessionId": self.session_id, "configId": "mode", "value": mode_id},
+                timeout=30,
+            )
+            self.apply_config_updates(result)
+            current = self.config_options.get("mode", {}).get("currentValue")
+            if current == mode_id:
+                return
         self.request("session/set_mode", {"sessionId": self.session_id, "modeId": mode_id}, timeout=30)
 
     def apply_model_effort(self, model: str, effort: str) -> None:
         if model:
-            model_opt = self.config_options.get("model")
-            model_values = {
-                option["value"]
-                for option in ((model_opt or {}).get("options") or [])
-                if isinstance(option, dict) and isinstance(option.get("value"), str)
-            } if isinstance(model_opt, dict) else set()
+            model_values = set(_config_option_values(self.config_options.get("model")))
             if model in model_values:
                 result = self.request(
                     "session/set_config_option",
@@ -992,16 +1073,8 @@ class _AcpSession:
                 self.apply_config_updates(result)
                 if self.config_options.get("model", {}).get("currentValue") != model:
                     raise _AcpError(f"Antigravity 未能应用模型配置: {model}")
-            elif model in self.available_models:
-                result = self.request(
-                    "session/set_model",
-                    {"sessionId": self.session_id, "modelId": model},
-                    timeout=30,
-                )
-                # 消费 set_model 返回的 configOptions（如有），确保随后档位校验基于新模型。
-                self.apply_config_updates(result)
             else:
-                # 交由服务端给出明确的未知模型错误。
+                # 已核实可用模型与未知模型均交由服务端裁决并消费返回的 configOptions（如有）。
                 result = self.request(
                     "session/set_model",
                     {"sessionId": self.session_id, "modelId": model},
@@ -1009,12 +1082,7 @@ class _AcpSession:
                 )
                 self.apply_config_updates(result)
         if effort:
-            thought = self.config_options.get("thought_level")
-            thought_values = {
-                option["value"]
-                for option in ((thought or {}).get("options") or [])
-                if isinstance(option, dict) and isinstance(option.get("value"), str)
-            } if isinstance(thought, dict) else set()
+            thought_values = _config_option_values(self.config_options.get("thought_level"))
             matched = next((value for value in thought_values if value.lower() == effort.lower()), None)
             if matched is None:
                 raise _AcpError(f"不支持的 Antigravity 思考档位: {effort}")
@@ -1214,11 +1282,12 @@ def _run_antigravity_acp_turn(
     except _AcpError as exc:
         message = exc.message
         tail = collect_error_tail().strip()
+        exit_code = _acp_exception_exit_code(exc, tail)
         if tail and tail not in message:
             message = f"{message}\n{tail}"
         message = _clean_acp_diagnostic(redact(message))
         _log_acp_event(log_fh, {"event": "error", "error": message})
-        return _acp_error_exit_code(message, exc.code if isinstance(exc, _AcpRpcError) else None)
+        return exit_code
     except Exception as exc:
         tail = collect_error_tail().strip()
         message = f"{type(exc).__name__}: {exc}" + (f"\n{tail}" if tail else "")
