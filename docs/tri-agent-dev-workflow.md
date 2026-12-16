@@ -1,7 +1,7 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.65.2 · 更新日期 2026-12-15 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-15；上行为项目版本日期。
+> 版本 v1.66.1 · 更新日期 2026-12-16 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-16；上行为项目版本日期。
 
 面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
@@ -149,6 +149,8 @@ Actions 在 `build`、`review`、`revise` 的模型调用返回后分别打印�
 - 使用安装器时，通过安装参数或 `sudo ai-sota-runner models` 管理三家默认模型，预检与 Actions 共用同一份配置。见[配置与调整默认模型](tri-agent-runner-install.md#3-配置与调整默认模型)；
 - 手工配置的 Runner 可用 `TRI_AGENT_CODEX_MODEL`、`TRI_AGENT_AGY_MODEL`、`TRI_AGENT_OPENCODE_MODEL` 指定模型。OpenCode 只接收 `opencode-go/` 前缀，可附加档位（如 `opencode-go/deepseek-v4.1-flash#high`），未指定时调用脚本默认使用 `opencode-go/kimi-k3`。调用脚本也支持用 `TRI_AGENT_AGY_EFFORT` 单独设置 Antigravity 思考强度；
 - 模型任务串行：`ai-sota-agent` Runner 一次只执行一个模型 Job；workflow 内按 `github.run_id` 分组，Reviewer 在单个 Job 内顺序运行，避免全局并发组替换待运行任务。
+- 代码阶段受控本地自测按席位开放：OpenCode、Codex 与 Antigravity 在宿主 `ai-sota-test` 入口就绪时通过 `scripts/ci/builder-test-session.py` 建立唯一的整数握手桥接。OpenCode 保持原权限 deny 与 `shell` 关闭并合入唯一 `ai-sota-test` MCP；Codex 在 `exec` 参数中追加 `--ignore-user-config` 与仅含 `ai-sota-test` 的 `-c mcp_servers.ai-sota-test.*` 覆盖，保留原 `workspace-write` 沙箱与输出参数。Antigravity 按方案 §4.6 增补使用 `agy acp --stdio --sandbox --include-default-customizations=false` 会话模式，以独立隔离临时 HOME（仅软链接订阅令牌文件并隔离配置目录，不加载全局/工作区配置与插件；或沿用专用密钥环 D-Bus）并与独立桥接目录分置创建会话，通过 `session/new` 的 `mcpServers` 仅注入 `ai-sota-test` 并请求 eager 加载，用 `session/set_config_option` / `session/set_model` 应用 `accept-edits`、模型与思考档位（消费返回的 `configOptions` 并处理 `config_option_update`），`session/request_permission` 每次仅申请单次授权（`allow_once`，缺失则取消），先拒绝 shell 与命令字段；edit 仅从 `Path`/`TargetFile` 等明确路径键取路径（`Target`/`Edits[].Target` 是源码文本），仅放行工作区内非受保护/控制面/敏感路径（与 `FORBIDDEN_CODE_PATHS` 对齐，拒绝 `.github`/`.githooks`/`.gemini`/`.git`/`.agents*`、任意层级 `.env`/`.env.*`、`.sensitive-words`、`site.local.json`、`mcp_config.json`、`hooks.json`、`.tri-agent*`、`scripts/ci`、`deploy/deploy.env*`（`deploy/deploy.env.example` 例外）、`deploy/site.local.json*`、`node_modules`、`public/vendor`、`dist`/`data`/`backups`/`reports` 与工作区根自身，移删拒绝 `scripts`/`deploy`/`public` 等受保护目录）编辑并精确匹配结构化身份或已核实完整工具名的 `ai-sota-test/builder_test`、拒绝近似名称/未知 MCP/伪造 `rawInput`；最终答复优先取最后一次工具调用后的 `agent_message_chunk` 段（末段为空时前段以空行分隔回退），工具输出与中间话术不混入，失败日志对临时 HOME 与桥接路径脱敏。入口未就绪或握手被拒时三家均回退原路径（Antigravity 为原 `agy --print`/stream-json 路径）与正式 CI，不放宽沙箱，也不以通用 shell 或其他全局配置回退。
+- 宿主依赖安装首期保持 `build`、`revise` 与 `ci-fix` 的 `npm ci --ignore-scripts`，测试容器内不重复安装依赖。宿主对照按方案 §4.7 在独立干净工作副本固定提交、CLI、任务与 npm 缓存初态，做有无该步骤的配对并交换顺序，三家各覆盖 `build` 与 `revise`，记录安装、首个工具可用、容器冷拉与热跑耗时，并实际核对依赖 API 签名/源码读取、提示词渲染、测试回执、HEAD 断言与补丁内容；只有可重复收益且能事先判定任务需要类型/源码时才由维护者按受审流程决定按需安装，证据不足保持现状。
 
 ### 2.2 Job 权限
 
@@ -326,8 +328,8 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 ## 8. 安全边界与订阅计费
 
 - `run-agent.sh` 启动任何 CLI 前强制 `unset`：`OPENAI_API_KEY`、`OPENAI_API_BASE`、`OPENAI_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_APPLICATION_CREDENTIALS`、`OPENROUTER_API_KEY`、`GITHUB_TOKEN`、`GH_TOKEN`；
-- 托管准入与条件本地自测桥接：`prepare` 在进入自托管 Runner 之前强制校验 main 上 `workflow_dispatch` 的白名单维护者或合法机器人接力身份、设计合并授权、轻量双标签与上游发布登记（`dispatch-review` 先写唯一结构化评论标记并传递 `upstream_comment_id`）；若 PR 创建前已有远端分支，拒绝机器人自动续做与未核准复用，仅在白名单维护者显式传入完整 40 位 `resume_head_sha` 并复核分支提交归属后才锁定恢复起点（`resume_branch_sha`）与原 Builder；`build`/`revise` 仅在收到匹配的 `expected_start_sha` 时执行后续安装，`publish` 在打补丁与开 PR 前复核远端头未偏离 `resume_branch_sha`（或未被外部抢先推送）。当 `phase=code`、`builder=opencode` 且自托管机已安装 `/run/ai-sota-test/control.sock` 与 `/usr/local/lib/ai-sota-test/mcp.py` 时，`run-agent.sh` 通过 `scripts/ci/builder-test-session.py` 与受控宿主入口建立仅传整数 `run_id`/`run_attempt` 的会话握手，并按 OpenCode v2.5.1 契约以 `--builder-test-mode enabled` 合入 `mcp.servers.ai-sota-test`、`policies`（`mcp.use` 仅放行 `ai-sota-test`）与 `<server>_<tool>` 权限规则（仅允许 `ai-sota-test_builder_test`）；退出后单独将 `last_test_snapshot_sha256` 与 `verify_snapshot` / `final_snapshot_sha256` 分列记账；未就绪或握手被拒时自动回退原链，`ci-fix` 与 `review` 保持关闭；
-- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`，并通过 `--settings` 仅授予 `git diff/status/log/show/rev-parse` 与 `rg` 只读命令，避免无头模式因命令权限无法交互确认而缺失回执；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；未接入本地自测入口时 Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
+- 托管准入与条件本地自测桥接：`prepare` 在进入自托管 Runner 之前强制校验 main 上 `workflow_dispatch` 的白名单维护者或合法机器人接力身份、设计合并授权、轻量双标签与上游发布登记（`dispatch-review` 先写唯一结构化评论标记并传递 `upstream_comment_id`）；若 PR 创建前已有远端分支，拒绝机器人自动续做与未核准复用，仅在白名单维护者显式传入完整 40 位 `resume_head_sha` 并复核分支提交归属后才锁定恢复起点（`resume_branch_sha`）与原 Builder；`build`/`revise` 仅在收到匹配的 `expected_start_sha` 时执行后续安装，`publish` 在打补丁与开 PR 前复核远端头未偏离 `resume_branch_sha`（或未被外部抢先推送）。当 `phase=code`、`builder` 为 `opencode`/`codex`/`antigravity` 且自托管机已安装 `/run/ai-sota-test/control.sock` 与 `/usr/local/lib/ai-sota-test/mcp.py` 时，`tri-agent-dev.yml` 以 `--builder-test-mode enabled` 渲染自检说明，`run-agent.sh` 通过 `scripts/ci/builder-test-session.py` 与受控宿主入口建立仅传整数 `run_id`/`run_attempt` 的会话握手：OpenCode 按 v2.5.1 契约合入 `mcp.servers.ai-sota-test`、`policies`（`mcp.use` 仅放行 `ai-sota-test`）与 `<server>_<tool>` 权限规则（仅允许 `ai-sota-test_builder_test`）；Codex 使用 `--ignore-user-config` 与仅声明 `ai-sota-test` 的 `-c mcp_servers.ai-sota-test.{command,args,env,startup_timeout_sec,tool_timeout_sec}`，保留原 `exec` 沙箱、模型和输出参数，工作区未受信任配置继续不加载；Antigravity 使用独立隔离临时 HOME（仅软链接订阅令牌文件并隔离配置目录；或沿用专用密钥环 D-Bus）与独立桥接目录启动 `agy acp --stdio --sandbox --include-default-customizations=false`，经 `session/new` 会话级 `mcpServers` 仅注入 `ai-sota-test` 并请求 eager 加载，经 `session/set_config_option`/`session/set_model` 应用 `accept-edits`、模型与思考档位（消费返回的 `configOptions` 并处理 `config_option_update`），并在 `session/request_permission` 每次仅申请单次授权、先拒绝 shell 与命令字段，仅放行工作区内与 `FORBIDDEN_CODE_PATHS` 对齐的非受保护路径编辑（`Target`/`Edits[].Target` 不计为路径）与精确结构化/完整工具名的 `ai-sota-test/builder_test`、拒绝近似名称/未知 MCP/伪造 `rawInput`，最终答复优先取最后一次工具调用后的 `agent_message_chunk` 段（末段为空时前段以空行分隔回退），失败日志对临时 HOME 与桥接路径脱敏、结构化 RPC 错误优先于 stderr 分类；退出后单独将 `last_test_snapshot_sha256` 与 `verify_snapshot` / `final_snapshot_sha256` 分列记账；入口未就绪或握手被拒时自动回退原链，`ci-fix`、`review` 与设计阶段保持关闭；
+- Codex 使用 `--sandbox read-only`（Reviewer）/ `workspace-write`（Builder）；Antigravity --print 回退路径 Builder 使用 `--sandbox --mode accept-edits` 且**不**启用 `--dangerously-skip-permissions`，Reviewer 使用 `--sandbox --mode plan`，并通过 `--settings` 仅授予 `git diff/status/log/show/rev-parse` 与 `rg` 只读命令，避免无头模式因命令权限无法交互确认而缺失回执；OpenCode Builder 使用 `build` + `--auto` 且彻底关闭 `shell`（仅保留内置文件工具并禁止 `external_directory`），Reviewer 使用 `plan` Agent 且不加 `--auto`；两者均通过 `OPENCODE_CONFIG_CONTENT` 禁止外部目录/联网，Reviewer 额外禁止编辑并只允许只读 git/rg shell；未接入本地自测入口时 Builder 不执行仓库测试/自检，相关命令统一交给隔离 CI；
 - Reviewer 运行后断言工作区 `git status --porcelain` 为空，否则拒绝其回执；
 - Builder 补丁禁止修改控制面与敏感路径：`.github/workflows/`、`.github/tri-agent.json`、`.github/prompts/`、`scripts/ci/`、`.tri-agent/`、`.tri-agent-artifacts/`、`deploy/deploy.env`、`deploy/site.local.json`、`.env*`、数据库与备份目录；拒绝符号链接；
 - Builder 可以提交带占位值的普通文件 `deploy/deploy.env.example`。实际配置 `deploy/deploy.env` 及其他同前缀路径继续受保护，模板仍须通过敏感信息扫描。
@@ -359,7 +361,7 @@ scripts/ci/
   check-design-docs.mjs          方案文档专项检查
   tri-agent-notify.mjs           研发卡点、CI 自修硬停与交接阻塞通知；静态 import 零 npm 依赖——tri-agent-auto/runner-queue/gate 全部 Job 与 dev 的 prepare、publish、publish-ci-fix、archive、publish-revision、dispatch-review、wait-ci、卡点通知 Job 都不执行 `npm ci` 直接运行 scripts/ci 入口（涉及 tri-agent-control.mjs 与 tri-agent-ci-gate.mjs），站点侧 npm 依赖（如 scanner.js 的 markdown-it）只能在使用处动态加载并提供失败降级，`test/tri-agent-ci-deps.test.js` 守护该约束。长期取舍：通知 Job 无依赖运行，`no_changes` 的 Builder 理由在无依赖环境显示「理由未完成脱敏扫描」降级文案（恢复理由需将 scanner 对 inline-images 的依赖惰性化）
   verify-deploy-issues.mjs       部署后健康核验与精准关单
-  builder-test-session.py        OpenCode 代码阶段受控本地自测会话桥接（无专用入口时自动回退原链）
+  builder-test-session.py        OpenCode / Codex / Antigravity 代码阶段受控本地自测会话桥接（Antigravity 使用 agy acp 会话级 MCP、eager 加载、受保护路径权限边界、最终答复分段与路径脱敏；无专用入口或握手被拒时自动回退原链）
   run-agent.sh                   三家订阅 CLI 无头适配（退出码 0/10/11）
 test/
   tri-agent-gate.test.js
@@ -369,12 +371,13 @@ test/
   tri-agent-ci-deps.test.js
   verify-deploy-issues.test.js
   run-agent.test.js
+  builder-image.test.js / builder-runner.test.js / builder-mcp.test.js
 ```
 
 常用本地校验：
 
 ```bash
-node --test test/tri-agent-gate.test.js test/tri-agent-admission.test.js test/tri-agent-auto.test.js test/tri-agent-convergence.test.js test/tri-agent-ci-deps.test.js test/verify-deploy-issues.test.js test/run-agent.test.js
+node --test test/tri-agent-gate.test.js test/tri-agent-admission.test.js test/tri-agent-auto.test.js test/tri-agent-convergence.test.js test/tri-agent-ci-deps.test.js test/verify-deploy-issues.test.js test/run-agent.test.js test/builder-image.test.js test/builder-runner.test.js test/builder-mcp.test.js
 node scripts/ci/check-tri-agent-gate.mjs --pr 456 --sha <40位SHA> --no-post
 node scripts/ci/check-design-docs.mjs docs/plans/issue-88-demo.md
 ```
