@@ -678,11 +678,24 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.match(workflow, /--builder-test-stage revise/);
   assert.match(workflow, /--verify-head/);
 
+  // build / revise 仅在 code 阶段对 OpenCode 与 Codex 开启受控自测；Antigravity 1.5.30 无会话级 MCP 配置保持关闭
+  const buildJob = workflow.slice(workflow.indexOf('\n  build:'), workflow.indexOf('\n  publish:'));
+  const reviseJob = workflow.slice(workflow.indexOf('\n  revise:'), workflow.indexOf('\n  publish-revision:'));
+  for (const [label, job, stage] of [['build', buildJob, 'build'], ['revise', reviseJob, 'revise']]) {
+    assert.match(job, new RegExp(`--builder-test-stage ${stage}`), label);
+    assert.match(job, /--builder-test-mode "\$test_mode"/, label);
+    assert.match(job, /\[ "\$BUILDER" = "opencode" \] \|\| \[ "\$BUILDER" = "codex" \]/, label);
+    assert.doesNotMatch(job, /\[ "\$BUILDER" = "antigravity" \]/, label);
+  }
+
   // ci-fix 与 review 不得开启本地测试注入
   const ciFixJob = workflow.slice(workflow.indexOf('\n  ci-fix:'), workflow.indexOf('\n  publish-ci-fix:'));
   const reviewJob = workflow.slice(workflow.indexOf('\n  review:'), workflow.indexOf('\n  archive:'));
   assert.doesNotMatch(ciFixJob, /--builder-test-stage/);
   assert.doesNotMatch(reviewJob, /--builder-test-stage/);
+
+  // 首期保留 build / revise / ci-fix 三处宿主依赖安装（跳过生命周期脚本），容器自测只复用镜像内依赖
+  assert.equal((workflow.match(/run: npm ci --ignore-scripts/g) || []).length, 3);
 
   // 提示词渲染：disabled vs enabled 无残留占位符且规则互斥
   const dir = mkdtempSync(join(tmpdir(), 'tri-dev-prompt-mode-'));
@@ -711,11 +724,16 @@ test('tri-agent-dev.yml 与 dev.md：条件工具提示词渲染及受控接入�
   assert.doesNotMatch(disabledText, /\{\{[A-Z0-9_]+\}\}/);
   assert.doesNotMatch(enabledText, /\{\{[A-Z0-9_]+\}\}/);
   assert.match(disabledText, /最终总结中说明“测试由 CI 执行”即可/);
+  assert.match(disabledText, /无本地受控工具或入口未就绪时沿用 CI 路径/);
   assert.doesNotMatch(disabledText, /builder_test/);
   assert.match(enabledText, /builder_test/);
+  assert.match(enabledText, /客户端可能显示 MCP 服务器前缀/);
+  assert.match(enabledText, /首次实现与评审修订/);
+  assert.match(enabledText, /先对相关改动运行检查/);
   assert.match(enabledText, /优先.*test-file.*按需.*test-all/);
   assert.match(enabledText, /同一快照.*超时.*禁止.*重跑/);
   assert.match(enabledText, /串行.*正式 CI/);
+  assert.match(enabledText, /最终总结逐项列出执行项、当前快照、结果及仍待正式 CI 核验项/);
   assert.doesNotMatch(disabledText, /同一快照|test-all/);
   assert.match(enabledText, /严禁.*直接运行/);
 });

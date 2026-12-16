@@ -117,6 +117,33 @@ LOG="${OUT}.log"
 mkdir -p "$(dirname "$OUT")"
 : > "$LOG"
 
+resolve_builder_test_session_script() {
+  local script_dir session_script=""
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -f "${script_dir}/builder-test-session.py" ]; then
+    session_script="${script_dir}/builder-test-session.py"
+  elif [ -f "${script_dir}/scripts/ci/builder-test-session.py" ]; then
+    session_script="${script_dir}/scripts/ci/builder-test-session.py"
+  fi
+  if [ -n "$session_script" ]; then
+    printf '%s' "$session_script"
+    return 0
+  fi
+  return 1
+}
+
+builder_test_session_ready() {
+  [ "$ROLE" = "builder" ] || return 1
+  [ "$BUILDER_TEST_PHASE" = "code" ] || return 1
+  [ "$BUILDER_TEST_STAGE" = "build" ] || [ "$BUILDER_TEST_STAGE" = "revise" ] || return 1
+  [[ "$BUILDER_TEST_RUN_ID" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$BUILDER_TEST_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || return 1
+  [ -S "/run/ai-sota-test/control.sock" ] || return 1
+  [ -f "/usr/local/lib/ai-sota-test/mcp.py" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  return 0
+}
+
 run_codex() {
   local sandbox="read-only"
   [ "$ROLE" = "builder" ] && sandbox="workspace-write"
@@ -132,10 +159,34 @@ run_codex() {
     cmd+=(-c "model_reasoning_effort=\"${TRI_AGENT_CODEX_EFFORT}\"")
   fi
   cmd+=(-o "$OUT" -)
+  if [ "$ROLE" = "builder" ]; then
+    local session_script
+    session_script="$(resolve_builder_test_session_script)"
+    if [ -n "$session_script" ] && builder_test_session_ready; then
+      (
+        cd "$WORKDIR" && python3 -I "$session_script" --cli codex \
+          --stage "$BUILDER_TEST_STAGE" \
+          --phase "$BUILDER_TEST_PHASE" \
+          --run-id "$BUILDER_TEST_RUN_ID" \
+          --run-attempt "$BUILDER_TEST_RUN_ATTEMPT" \
+          --workdir "$WORKDIR" \
+          --out "$OUT" \
+          --log "$LOG" \
+          --runner-temp "${RUNNER_TEMP:-}" \
+          --stdin-file "$PROMPT" \
+          -- "${cmd[@]}"
+      )
+      return $?
+    fi
+  fi
   ( cd "$WORKDIR" && "${cmd[@]}" < "$PROMPT" > "$LOG" 2>&1 )
 }
 
 run_agy() {
+  # Antigravity 1.5.30 的 --settings 不支持 mcpServers，MCP 仅能来自全局
+  # ~/.gemini/config/mcp_config.json 或工作区 .agents/mcp_config.json/插件；后者可由 Builder
+  # 写入，违反会话级隔离与“工作区配置不能添加服务器”要求。按方案 §4.6 保持关闭并记录阻塞，
+  # 不注入工具、不改 shell/sandbox 边界；待维护者评估受支持版本后再接入。
   local mode="plan"
   [ "$ROLE" = "builder" ] && mode="accept-edits"
   # agy 的 -p/--print 接收单个参数；大提示词会触发 Linux 单参数上限（MAX_ARG_STRLEN）。
@@ -220,23 +271,11 @@ run_opencode() {
   if [ "$ROLE" = "builder" ]; then
     # Builder 彻底关闭 shell（仓库测试/自检由隔离 CI 或受控本地 MCP 执行），仅使用内置文件工具编辑受外部目录限制的工作副本。
     config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"}]}'
-    local script_dir session_script=""
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [ -f "${script_dir}/builder-test-session.py" ]; then
-      session_script="${script_dir}/builder-test-session.py"
-    elif [ -f "${script_dir}/scripts/ci/builder-test-session.py" ]; then
-      session_script="${script_dir}/scripts/ci/builder-test-session.py"
-    fi
-    if [ "$BUILDER_TEST_PHASE" = "code" ] \
-       && { [ "$BUILDER_TEST_STAGE" = "build" ] || [ "$BUILDER_TEST_STAGE" = "revise" ]; } \
-       && [[ "$BUILDER_TEST_RUN_ID" =~ ^[1-9][0-9]*$ ]] \
-       && [[ "$BUILDER_TEST_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] \
-       && [ -n "$session_script" ] \
-       && [ -S "/run/ai-sota-test/control.sock" ] \
-       && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ] \
-       && command -v python3 >/dev/null 2>&1; then
+    local session_script
+    session_script="$(resolve_builder_test_session_script)"
+    if [ -n "$session_script" ] && builder_test_session_ready; then
       (
-        cd "$WORKDIR" && python3 -I "$session_script" \
+        cd "$WORKDIR" && python3 -I "$session_script" --cli opencode \
           --stage "$BUILDER_TEST_STAGE" \
           --phase "$BUILDER_TEST_PHASE" \
           --run-id "$BUILDER_TEST_RUN_ID" \

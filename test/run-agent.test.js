@@ -343,51 +343,78 @@ test('run-agent.sh：antigravity reviewer 注入只读命令白名单，builder 
 test('run-agent.sh：支持平铺与子目录控制布局及旧部署缺少会话桥接时安全回退', () => {
   const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
   for (const layout of ['flat', 'nested', 'missing']) {
-    const dir = mkdtempSync(join(tmpdir(), `tri-run-agent-${layout}-`));
-    try {
-      const binDir = join(dir, '.local', 'bin');
-      const controlDir = join(dir, 'control');
-      const workDir = join(dir, 'work');
-      const prompt = join(dir, 'prompt.md');
-      const out = join(dir, 'out.txt');
-      mkdirSync(binDir, { recursive: true });
-      mkdirSync(controlDir, { recursive: true });
-      mkdirSync(workDir, { recursive: true });
-      writeFileSync(prompt, 'implement feature');
-      const fakeOpencode = join(binDir, 'opencode');
-      writeFileSync(fakeOpencode, `#!/bin/sh
+    for (const provider of ['opencode', 'codex']) {
+      const dir = mkdtempSync(join(tmpdir(), `tri-run-agent-${layout}-${provider}-`));
+      try {
+        const binDir = join(dir, '.local', 'bin');
+        const controlDir = join(dir, 'control');
+        const workDir = join(dir, 'work');
+        const prompt = join(dir, 'prompt.md');
+        const out = join(dir, 'out.txt');
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(controlDir, { recursive: true });
+        mkdirSync(workDir, { recursive: true });
+        writeFileSync(prompt, 'implement feature');
+        if (provider === 'opencode') {
+          const fakeOpencode = join(binDir, 'opencode');
+          writeFileSync(fakeOpencode, `#!/bin/sh
 printf '%s\\n' "$OPENCODE_CONFIG_CONTENT" > "$PWD/captured-config.json"
 printf '%s\\n' "$*" > "$PWD/captured-args.txt"
 printf 'ok\\n'
 `);
-      chmodSync(fakeOpencode, 0o755);
-      const runAgentCopy = join(controlDir, 'run-agent.sh');
-      copyFileSync(SCRIPT, runAgentCopy);
-      chmodSync(runAgentCopy, 0o755);
-      if (layout === 'flat') {
-        copyFileSync(SESSION_SCRIPT, join(controlDir, 'builder-test-session.py'));
-      } else if (layout === 'nested') {
-        mkdirSync(join(controlDir, 'scripts/ci'), { recursive: true });
-        copyFileSync(SESSION_SCRIPT, join(controlDir, 'scripts/ci/builder-test-session.py'));
-      }
+          chmodSync(fakeOpencode, 0o755);
+        } else {
+          const fakeCodex = join(binDir, 'codex');
+          writeFileSync(fakeCodex, `#!/bin/sh
+if [ "$1" = "exec" ]; then
+  printf '%s\\n' "$@" > "$PWD/captured-args.txt"
+  cat > "$PWD/captured-stdin.txt"
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-o" ]; then printf 'codex-ok\\n' > "$2"; shift 2; continue; fi
+    shift
+  done
+fi
+`);
+          chmodSync(fakeCodex, 0o755);
+        }
+        const runAgentCopy = join(controlDir, 'run-agent.sh');
+        copyFileSync(SCRIPT, runAgentCopy);
+        chmodSync(runAgentCopy, 0o755);
+        if (layout === 'flat') {
+          copyFileSync(SESSION_SCRIPT, join(controlDir, 'builder-test-session.py'));
+        } else if (layout === 'nested') {
+          mkdirSync(join(controlDir, 'scripts/ci'), { recursive: true });
+          copyFileSync(SESSION_SCRIPT, join(controlDir, 'scripts/ci/builder-test-session.py'));
+        }
 
-      const result = spawnSync('bash', [
-        runAgentCopy, 'opencode', 'builder', prompt, workDir, out,
-        '--builder-test-stage', 'build',
-        '--builder-test-phase', 'code',
-        '--builder-test-run-id', '1234',
-        '--builder-test-run-attempt', '1',
-      ], {
-        env: { HOME: dir, PATH: '/usr/bin:/bin', LANG: 'C', TRI_AGENT_TIMEOUT_SECONDS: '10' },
-        encoding: 'utf8',
-        timeout: 20000,
-      });
-      assert.equal(result.status, 0, `${layout}: ${result.stderr}`);
-      const cfg = JSON.parse(readFileSync(join(workDir, 'captured-config.json'), 'utf8'));
-      assert.equal(cfg.mcp, undefined);
-      assert.ok(cfg.permissions.some((p) => p.action === 'shell' && p.effect === 'deny'));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+        const result = spawnSync('bash', [
+          runAgentCopy, provider, 'builder', prompt, workDir, out,
+          '--builder-test-stage', 'build',
+          '--builder-test-phase', 'code',
+          '--builder-test-run-id', '1234',
+          '--builder-test-run-attempt', '1',
+        ], {
+          env: { HOME: dir, PATH: '/usr/bin:/bin', LANG: 'C', TRI_AGENT_TIMEOUT_SECONDS: '10' },
+          encoding: 'utf8',
+          timeout: 20000,
+        });
+        assert.equal(result.status, 0, `${layout}/${provider}: ${result.stderr}`);
+        if (provider === 'opencode') {
+          const cfg = JSON.parse(readFileSync(join(workDir, 'captured-config.json'), 'utf8'));
+          assert.equal(cfg.mcp, undefined);
+          assert.ok(cfg.permissions.some((p) => p.action === 'shell' && p.effect === 'deny'));
+        } else {
+          const args = readFileSync(join(workDir, 'captured-args.txt'), 'utf8').trim().split('\n');
+          assert.equal(args[0], 'exec');
+          assert.equal(args[args.indexOf('--sandbox') + 1], 'workspace-write');
+          assert.equal(args.includes('--ignore-user-config'), false);
+          assert.equal(args.some((arg) => arg.includes('mcp_servers')), false);
+          assert.equal(readFileSync(join(workDir, 'captured-stdin.txt'), 'utf8'), 'implement feature');
+          assert.equal(readFileSync(out, 'utf8'), 'codex-ok\n');
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   }
 
@@ -400,6 +427,35 @@ printf 'ok\\n'
       timeout: 10000,
     });
     assert.equal(badArg.status, 2);
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test('run-agent.sh：Antigravity 1.5.30 无会话级 MCP 配置，Builder 保持关闭与原有沙箱参数', () => {
+  const fixture = setupAgent(
+    `printf '%s\\n' "$@" > "$PWD/captured-args.txt"\ncat >/dev/null\nprintf '%s\\n' '${agyResult()}'`,
+    'agy',
+  );
+  try {
+    const result = spawnSync('bash', [
+      SCRIPT, 'antigravity', 'builder', fixture.prompt, fixture.work, fixture.out,
+      '--builder-test-stage', 'build',
+      '--builder-test-phase', 'code',
+      '--builder-test-run-id', '1234',
+      '--builder-test-run-attempt', '1',
+    ], {
+      env: { HOME: fixture.dir, PATH: '/usr/bin:/bin', LANG: 'C', TRI_AGENT_TIMEOUT_SECONDS: '10' },
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const args = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8').trim().split('\n');
+    assert.equal(args[args.indexOf('--mode') + 1], 'accept-edits');
+    assert.ok(args.includes('--sandbox'));
+    assert.equal(args.includes('--dangerously-skip-permissions'), false);
+    assert.equal(args.includes('--settings'), false);
+    assert.equal(args.some((arg) => arg.includes('mcp')), false);
   } finally {
     rmSync(fixture.dir, { recursive: true, force: true });
   }
@@ -758,4 +814,247 @@ sys.stdout.write("fallback-ok")
     ),
   );
   assert.match(pyRes.stderr, /category=ADMISSION_DENIED.*降级/);
+});
+
+test('builder-test-session.py：Codex exec 注入唯一受控 MCP 配置、真实 MCP 闭环、快照复核与握手拒绝回退', () => {
+  const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  const MCP_PATH = new URL('../scripts/builder-test/mcp.py', import.meta.url).pathname;
+  const dir = mkdtempSync(join(tmpdir(), 'tri-codex-session-'));
+  try {
+    const work = join(dir, 'work');
+    const rtemp = join(dir, 'rtemp');
+    mkdirSync(work);
+    mkdirSync(rtemp);
+    const promptText = 'fix the failing test';
+    const prompt = join(dir, 'prompt.md');
+    const out = join(dir, 'codex.out');
+    const log = join(dir, 'codex.log');
+    const bridgeLog = join(dir, 'bridge-dir.txt');
+    const ctrlSock = join(dir, 'control.sock');
+    writeFileSync(prompt, promptText);
+    const fakeCodex = join(dir, 'fake_codex.py');
+    writeFileSync(fakeCodex, `#!/usr/bin/env python3
+import json, os, subprocess, sys
+argv = sys.argv[1:]
+assert argv[0] == "exec", argv
+if os.environ.get("TEST_CODEX_PLAIN") == "1":
+    assert "--ignore-user-config" not in argv
+    assert not any("mcp_servers" in arg for arg in argv)
+    assert sys.stdin.buffer.read().decode("utf-8") == os.environ["TEST_CODEX_PROMPT"]
+    with open(argv[argv.index("-o") + 1], "w", encoding="utf-8") as fh:
+        fh.write("fallback-codex-ok")
+    sys.exit(0)
+assert argv.count("--ignore-user-config") == 1
+assert "--sandbox" in argv and argv[argv.index("--sandbox") + 1] == "workspace-write"
+assert "-m" in argv and argv[argv.index("-m") + 1] == "codex-test"
+overrides = {}
+index = 0
+while index < len(argv):
+    if argv[index] == "-c":
+        key, value = argv[index + 1].split("=", 1)
+        assert key not in overrides
+        overrides[key] = value
+        index += 2
+    else:
+        index += 1
+prefix = "mcp_servers.ai-sota-test."
+keys = {key[len(prefix):] for key in overrides if key.startswith(prefix)}
+assert keys == {"command", "args", "env", "startup_timeout_sec", "tool_timeout_sec"}, keys
+assert json.loads(overrides[prefix + "command"]) == sys.executable
+assert json.loads(overrides[prefix + "args"]) == ["-I", os.environ["TEST_CODEX_MCP"]]
+assert overrides[prefix + "startup_timeout_sec"] == "10"
+assert overrides[prefix + "tool_timeout_sec"] == "1500"
+env_val = overrides[prefix + "env"]
+def extract_env(key, text):
+    marker = key + "="
+    offset = text.index(marker) + len(marker)
+    value, _ = json.JSONDecoder().raw_decode(text[offset:])
+    return value
+bridge = extract_env("AI_SOTA_TEST_BRIDGE", env_val)
+token_file = extract_env("AI_SOTA_TEST_TOKEN_FILE", env_val)
+assert bridge.startswith("/") and token_file.startswith("/")
+assert not os.path.realpath(bridge).startswith(os.path.realpath(os.getcwd()) + os.sep)
+assert sys.stdin.buffer.read().decode("utf-8") == os.environ["TEST_CODEX_PROMPT"]
+with open(os.environ["TEST_CODEX_BRIDGE_LOG"], "w", encoding="utf-8") as fh:
+    fh.write(os.path.dirname(bridge))
+server_env = os.environ.copy()
+server_env["AI_SOTA_TEST_BRIDGE"] = bridge
+server_env["AI_SOTA_TEST_TOKEN_FILE"] = token_file
+p = subprocess.Popen([sys.executable, "-I", os.environ["TEST_CODEX_MCP"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=server_env)
+def rpc(obj):
+    p.stdin.write((json.dumps(obj) + "\\n").encode("utf-8"))
+    p.stdin.flush()
+    line = p.stdout.readline()
+    assert line, p.stderr.read().decode("utf-8", "replace")
+    return json.loads(line.decode("utf-8"))
+init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+assert init["result"]["serverInfo"]["name"] == "ai-sota-test"
+p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\\n')
+p.stdin.flush()
+tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+assert [tool["name"] for tool in tools["result"]["tools"]] == ["builder_test"]
+r_fail = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "builder_test", "arguments": {"op": "test-file", "path": "test/a.test.js"}}})
+assert r_fail["result"]["isError"] is True
+assert r_fail["result"]["structuredContent"]["category"] == "TEST_FAILED"
+r_pass = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "builder_test", "arguments": {"op": "test-file", "path": "test/a.test.js"}}})
+assert r_pass["result"]["isError"] is False
+assert r_pass["result"]["structuredContent"]["category"] == "PASS"
+assert bridge not in r_pass["result"]["content"][0]["text"]
+p.stdin.close()
+assert p.wait(timeout=10) == 0
+with open(argv[argv.index("-o") + 1], "w", encoding="utf-8") as fh:
+    fh.write("codex-session-ok")
+`);
+    chmodSync(fakeCodex, 0o755);
+
+    const pyDriver = String.raw`
+import importlib.util, json, os, socket, sys, threading
+script_path, mcp_path, fake_codex, work, rtemp, prompt, out_f, log_f, bridge_log, ctrl_path, prompt_text = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("bts", script_path)
+bts = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bts)
+
+try:
+    bts.build_codex_session_cmd(["codex", "review"], [])
+    raise AssertionError("非 exec 子命令必须拒绝")
+except ValueError:
+    pass
+sample = bts.build_codex_mcp_args("/usr/local/lib/ai-sota-test/mcp.py", "/tmp/bridge.sock", "/tmp/token", "/usr/bin/python3")
+assert sample.count("--ignore-user-config") == 1
+config_keys = [arg.split("=", 1)[0] for arg in sample if "=" in arg]
+assert len(config_keys) == 5 and all(key.startswith("mcp_servers.ai-sota-test.") for key in config_keys), config_keys
+
+recorded = []
+run_count = {"value": 0}
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(ctrl_path)
+srv.listen(4)
+stop_srv = threading.Event()
+
+def serve():
+    srv.settimeout(0.2)
+    while not stop_srv.is_set():
+        try:
+            conn, _ = srv.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        with conn:
+            stream = conn.makefile("r", encoding="utf-8")
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                recorded.append(msg)
+                kind = msg.get("type")
+                if kind == "handshake":
+                    if msg.get("run_id") == 999:
+                        resp = {"type": "handshake", "ok": False, "category": "ADMISSION_DENIED"}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                        break
+                    resp = {"type": "handshake", "ok": True}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif kind == "run":
+                    run_count["value"] += 1
+                    passed = run_count["value"] >= 2
+                    resp = {
+                        "type": "run",
+                        "ok": passed,
+                        "request_id": msg.get("request_id"),
+                        "run_id": 888,
+                        "run_attempt": 1,
+                        "seq": run_count["value"],
+                        "builder": "codex",
+                        "stage": "build",
+                        "snapshot_sha256": ("b" if passed else "a") * 64,
+                        "deps_hash": "d" * 64,
+                        "image_digest": "ghcr.io/zxq1002/ai-sota-test@sha256:" + "e" * 64,
+                        "op": msg.get("op"),
+                        "path": msg.get("path"),
+                        "started": True,
+                        "exit_code": 0 if passed else 1,
+                        "signal": None,
+                        "category": "PASS" if passed else "TEST_FAILED",
+                        "duration_ms": 10,
+                        "truncated": False,
+                        "summary": "ok" if passed else "AssertionError: expected 2",
+                    }
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif kind == "verify_snapshot":
+                    resp = {"type": "verify_snapshot", "status": "MATCH", "snapshot_sha256": "b" * 64}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+thread = threading.Thread(target=serve, daemon=True)
+thread.start()
+
+os.environ.update({
+    "TEST_CODEX_MCP": mcp_path,
+    "TEST_CODEX_PROMPT": prompt_text,
+    "TEST_CODEX_BRIDGE_LOG": bridge_log,
+})
+cmd = [fake_codex, "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "--color", "never", "-C", work, "-m", "codex-test", "-o", out_f, "-"]
+rc = bts.run_codex_with_session(
+    stage="build",
+    phase="code",
+    run_id=888,
+    run_attempt=1,
+    workdir=work,
+    out_file=out_f,
+    log_file=log_f,
+    prompt_file=prompt,
+    codex_cmd=cmd,
+    runner_temp=rtemp,
+    control_socket=ctrl_path,
+    mcp_script=mcp_path,
+    python_bin=sys.executable,
+)
+assert rc == 0, open(log_f, encoding="utf-8").read()
+assert open(out_f, encoding="utf-8").read() == "codex-session-ok"
+bridge_dir = open(bridge_log, encoding="utf-8").read()
+assert bridge_dir and not os.path.exists(bridge_dir), bridge_dir
+assert recorded[0] == {"type": "handshake", "run_id": 888, "run_attempt": 1}
+assert recorded[-1] == {"type": "verify_snapshot"}
+
+recorded.clear()
+os.environ["TEST_CODEX_PLAIN"] = "1"
+rc2 = bts.run_codex_with_session(
+    stage="revise",
+    phase="code",
+    run_id=999,
+    run_attempt=2,
+    workdir=work,
+    out_file=out_f,
+    log_file=log_f,
+    prompt_file=prompt,
+    codex_cmd=cmd,
+    runner_temp=rtemp,
+    control_socket=ctrl_path,
+    mcp_script=mcp_path,
+    python_bin=sys.executable,
+)
+assert rc2 == 0
+assert open(out_f, encoding="utf-8").read() == "fallback-codex-ok"
+assert recorded[0] == {"type": "handshake", "run_id": 999, "run_attempt": 2}
+
+stop_srv.set()
+srv.close()
+`;
+    const res = spawnSync(
+      'python3',
+      ['-I', '-c', pyDriver, SESSION_SCRIPT, MCP_PATH, fakeCodex, work, rtemp, prompt, out, log, bridgeLog, ctrlSock, promptText],
+      { encoding: 'utf8', timeout: 30000 },
+    );
+    assert.equal(res.status, 0, `Codex 会话测试失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
+    assert.match(
+      res.stderr,
+      new RegExp(
+        `\\[builder-test\\] session stage=build calls=2 last_op=test-file last_category=PASS last_exit=0 last_test_snapshot_sha256=${'b'.repeat(64)} verify_snapshot=MATCH final_snapshot_sha256=${'b'.repeat(64)}`,
+      ),
+    );
+    assert.match(res.stderr, /category=ADMISSION_DENIED.*降级/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

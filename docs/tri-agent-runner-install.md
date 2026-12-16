@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
-> 适用项目版本 v1.66.0 · 更新日期 2026-12-16 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.3.2 · 修订日期 2026-12-16
+> 适用项目版本 v1.67.0 · 更新日期 2026-12-16 · 见 [研发工作流](tri-agent-dev-workflow.md)
+> 手册版本 v1.3.3 · 修订日期 2026-12-16
 
 ## 1. 准备主机和仓库
 
@@ -169,14 +169,18 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 管理员在受限 journal 中核对 `handshake`、`run`、`cleanup` 三类 JSON 记录。按 run_id、run_attempt 和 seq 关联握手匿名额度、各项测试退出状态、耗时、快照与镜像摘要。核对限流、取消、清理失败及忙时跳过记录，确认日志无测试正文和凭据。当前 Job 日志仅保留原有会话汇总。
 
+`config.json` 的 `enabled_seats` 按已验收席位列出；当前可启用 `opencode` 与 `codex`，未列入的席位即使步骤名匹配也在握手阶段拒绝。Antigravity CLI 1.5.30 的 `--settings` 只接受 `settings.json` 已知键，不包含 `mcpServers`，其 MCP 仅能来自全局 `~/.gemini/config/mcp_config.json` 或可被 Builder 写入的工作区 `.agents/mcp_config.json`/插件；后者违反方案 §4.6 的会话级隔离与“工作区配置不能添加服务器”约束，因此 Antigravity 席位保持关闭并沿用原无工具路径与正式 CI。不得以改写全局配置、放宽 shell/sandbox 或执行工作区脚本替代；待维护者评估支持会话级 MCP 配置的版本后，按相同受审流程重新核对候选、`enabled_seats` 与 `allowed_workflow_sha256` 再启用。宿主 `build`、`revise` 与 `ci-fix` 首期继续执行 `npm ci --ignore-scripts`，容器测试复用镜像依赖；方案 §4.7 的有无宿主安装配对实验作为验收证据单独记录，证据不足保持现状。
+
 1. **安装核验前固定文件**：经管理员授权后，从审定的候选提交核对文件 SHA-256 并安装 `root:root` 且不可由 `ai-sota-runner` 写入的副本（`/usr/local/bin/ai-sota-test` `0755`、`/usr/local/lib/ai-sota-test/{fingerprint.py,diagnostics.py,mcp.py}` `0755`、`ai-sota-test.socket` 与 `ai-sota-test@.service` 到 `/etc/systemd/system/`），同时创建 `0600` `/etc/ai-sota-test/config.json`（固定 `repo`、`runner_id`、`runner_name`、`checkout_root`、`allowed_maintainers`、`enabled_seats`、`allowed_workflow_sha256`、`enabled_at`），逐级核实父目录均为 `root:root` 独占写入。
-2. **启用与状态核验**：`sudo systemctl daemon-reload && sudo systemctl enable --now ai-sota-test.socket`，确认 `/run/ai-sota-test` 为 `root:ai-sota-runner`、权限 `0750`，首个连接退出后 Runner 仍可重新连接。确认 `/run/ai-sota-test/control.sock` 属主为 `root:ai-sota-runner` 且权限为 `0660`；确认原 `ai-sota-runner.service` 无新增 drop-in、无 sudoers、无附加组且继续拦截 direct Docker API，随后以实际 `workflow_dispatch` 任务（OpenCode code build/revise）核对握手、容器 UID 1000 能读取只读快照、容器 cgroup 峰值，以及准备阶段取消、依赖失配和异常退出后的任务目录、容器与账本均已清理。模板使用系统服务默认 root 身份，避免在 ora2 的 systemd 259 下显式指定用户导致 CAP_SETUID 缺失。须确认子进程可清空附加组并切换至 Runner UID/GID，禁止回退为 root 读取工作区。模板服务启用 NoNewPrivileges、内核参数与模块保护、控制组只读、实时调度和执行域限制。试装时确认降权采集、无代理 HTTPS 和 Docker CLI 正常，镜像拉取超时回执保留快照、依赖及镜像摘要。核查按 ID 回收后按名称复查时 Docker 29 的小写缺失提示能正确清账，其他查询错误仍保留账本。按方案 §7 在本片验收前记录这些实机证据。
+2. **启用与状态核验**：`sudo systemctl daemon-reload && sudo systemctl enable --now ai-sota-test.socket`，确认 `/run/ai-sota-test` 为 `root:ai-sota-runner`、权限 `0750`，首个连接退出后 Runner 仍可重新连接。确认 `/run/ai-sota-test/control.sock` 属主为 `root:ai-sota-runner` 且权限为 `0660`；确认原 `ai-sota-runner.service` 无新增 drop-in、无 sudoers、无附加组且继续拦截 direct Docker API，随后以实际 `workflow_dispatch` 任务（OpenCode 与 Codex code build/revise）核对握手、容器 UID 1000 能读取只读快照、容器 cgroup 峰值，以及准备阶段取消、依赖失配和异常退出后的任务目录、容器与账本均已清理。模板使用系统服务默认 root 身份，避免在 ora2 的 systemd 259 下显式指定用户导致 CAP_SETUID 缺失。须确认子进程可清空附加组并切换至 Runner UID/GID，禁止回退为 root 读取工作区。模板服务启用 NoNewPrivileges、内核参数与模块保护、控制组只读、实时调度和执行域限制。试装时确认降权采集、无代理 HTTPS 和 Docker CLI 正常，镜像拉取超时回执保留快照、依赖及镜像摘要。核查按 ID 回收后按名称复查时 Docker 29 的小写缺失提示能正确清账，其他查询错误仍保留账本。按方案 §7 在本片验收前记录这些实机证据。
 3. **撤销顺序**：维护者先暂停新派发，停止并禁用 `ai-sota-test.socket`，枚举并停止全部 `ai-sota-test@*.service` 实例；运行 `sudo python3 -I /usr/local/bin/ai-sota-test --cleanup` 核对账本与残余容器清零（保留无关容器），移除两份 unit、socket、`/usr/local/bin/ai-sota-test`、`/usr/local/lib/ai-sota-test/` 与 `/etc/ai-sota-test/config.json`，执行 `sudo systemctl daemon-reload` 并重跑 `sudo ai-sota-runner verify` 确认原有隔离与订阅无退化。
 
 ## 更新历史
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.3.3 | 2026-12-16 | 记录 Codex 受控自测接入、`enabled_seats` 开放范围、Antigravity 1.5.30 会话级 MCP 配置阻塞与宿主安装对照边界。 |
+| v1.3.2 | 2026-12-16 | 补充 Slice 2/3 主入口配置、超时与启用前提说明。 |
 | v1.3.1 | 2026-12-16 | 同步全量与 MCP 超时、按需调用和镜像换锁要求。 |
 | v1.3.0 | 2026-12-15 | 新增第 6 节 `ai-sota-test` 受控 Builder 隔离自测入口的安装核验、配置锚定与撤销顺序说明。 |
 | v1.2.4 | 2026-12-14 | 升级 Runner 默认 Codex/OpenCode 版本，安装时同步更新 Antigravity；Codex 目录包含 GPT-6.3 Astra。 |
