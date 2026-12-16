@@ -1,7 +1,7 @@
 # AI-SOTA 自托管 Runner 安装与操作手册
 
 > 适用项目版本 v1.67.0 · 更新日期 2026-12-16 · 见 [研发工作流](tri-agent-dev-workflow.md)
-> 手册版本 v1.3.6 · 修订日期 2026-12-16
+> 手册版本 v1.3.7 · 修订日期 2026-12-16
 
 ## 1. 准备主机和仓库
 
@@ -173,6 +173,8 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 启用 Antigravity 席位前须在 `ora2` 实测 `agy acp --stdio --sandbox --include-default-customizations=false`：确认隔离临时 HOME 仍能复用现有订阅登录态（核对 ora2 实际使用令牌文件还是 `ai-sota-runner-keyring.service` 的 D-Bus 密钥环，验证仅软链接令牌文件或沿用密钥环时可静默登录且令牌刷新后仍有效）、不加载全局或工作区 `.agents/mcp_config.json`/插件、`session/new` 的 `_meta.antigravity.eagerMcpServers` 确实生效并稳定暴露 `builder_test`、核实真实 `session/request_permission` 载荷字段并确认 shell/命令字段与受保护/敏感路径均被拒绝、`accept-edits` 与模型/思考档位经 `session/set_config_option`/`session/set_model` 实际生效（含模型切换后刷新档位与 `config_option_update`）、最终答复仅含最后一次工具调用后的 `agent_message_chunk` 段且工具输出与中间话术不混入、登录与限流错误映射 10/11，并确认失败日志不泄露临时 HOME 与桥接路径、进程退出后两处临时目录均被清理。
 
+Antigravity ACP 1.5.32 的单次工具调用限时 180 秒。同步安装新版 `mcp.py` 后，首次调用 `test-all` 不传 wait。若 120 秒内没有终态，收到 `RUNNING` 后立即用 `{"op":"test-all","wait":true}` 继续等待，直到取得最终回执。期间不得改动源码或启动其他测试。续等只读取本次会话中的同一任务，不重置容器或桥接期限。只有最终 PASS 且快照匹配才能记为通过。未取到终态按未完成记录。
+
 启用 Codex 席位前须在 `ora2` 用锁定版本（Codex `0.177.4`）实测无头 `codex exec`：确认 `--ignore-user-config` 位于 `exec` 之后生效、跳过 `~/.codex/config.toml` 时 `ai-sota-runner-keyring.service` 订阅登录态仍有效、带 `readOnlyHint`/`idempotentHint` 的 `builder_test` 在默认 `approval_policy=never` 下自动放行而不被取消（必要时再评估是否补充 `enabled_tools` 等白名单配置）；并在失败场景核查 `run-agent.sh` 输出的 `$LOG` 尾部不会由 Codex 原样打印 `-c` 传入的桥接套接字与令牌文件路径。
 
 1. **安装核验前固定文件**：经管理员授权后，从审定的候选提交核对文件 SHA-256 并安装 `root:root` 且不可由 `ai-sota-runner` 写入的副本（`/usr/local/bin/ai-sota-test` `0755`、`/usr/local/lib/ai-sota-test/{fingerprint.py,diagnostics.py,mcp.py}` `0755`、`ai-sota-test.socket` 与 `ai-sota-test@.service` 到 `/etc/systemd/system/`），同时创建 `0600` `/etc/ai-sota-test/config.json`（固定 `repo`、`runner_id`、`runner_name`、`checkout_root`、`allowed_maintainers`、`enabled_seats`、`allowed_workflow_sha256`、`enabled_at`），逐级核实父目录均为 `root:root` 独占写入。
@@ -183,6 +185,7 @@ ora2 的真实试跑中，冷安装和三家订阅短调用通过；实际流水
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |
+| v1.3.7 | 2026-12-16 | 说明 Antigravity 全量续等与终态回执核验。 |
 | v1.3.6 | 2026-12-16 | 二轮双审修复：受保护前缀精确同名/子路径与数据库文件全量拦截、重复 MCP 身份别名冲突拒绝、ACP 普通失败以独立 `acp_error` 事件记录避免 `run-agent.sh` 误判 10/11，并补充 `run-agent.sh` 混合错误端到端回归。 |
 | v1.3.5 | 2026-12-16 | 对齐双审意见：Antigravity 权限路径与 `FORBIDDEN_CODE_PATHS` 一致、真实 `edit_file` 的 `Target`/`Edits` 视为源码文本、单次授权、近似 MCP 名称与伪造身份拒绝、受保护目录移删拒绝、结构化 RPC 错误优先分类与真实 MCP 闭环替身回归。 |
 | v1.3.4 | 2026-12-16 | 同步复审修复后的 Antigravity ACP 边界：独立临时 HOME 与桥接目录分置、仅软链接令牌文件或沿用密钥环的实机核验、eager MCP、受保护/敏感路径与精确工具匹配、模型配置刷新、最终答复分段、失败路径脱敏，并补齐三家 code build/revise 验收步骤。 |

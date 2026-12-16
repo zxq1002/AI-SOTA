@@ -271,3 +271,39 @@ print("MCP_SUITE_OK")
   const pkg = JSON.parse(readFileSync(PKG_PATH, 'utf8'));
   assert.match(pkg.scripts.test, /node --test .*test\/\*\.test\.js/);
 });
+
+test('Antigravity 全量分段等待只提交一次，未完成不报绿，等待不能启动任务或复用旧回执', () => {
+  const result = spawnSync('python3', ['-I', '-c', String.raw`
+import runpy, sys, io, threading, queue, json
+m=runpy.run_path(sys.argv[1])
+server=m["StdioMcpServer"](io.BytesIO(), io.BytesIO(), "unused", "dummy")
+g=server.serve.__globals__
+gate=threading.Event()
+seen=[]
+def bridge(sock, payload, *, timeout):
+    seen.append(payload)
+    assert gate.wait(3)
+    return dict(ok=True, category="PASS", snapshot_sha256="a"*64, exit_code=0)
+g.update(_bridge_rpc=bridge, ACP_WAIT_SECONDS=0.05)
+q=queue.Queue()
+server._send=lambda obj, **kw:q.put(obj)
+def call(i,**args):
+    server._handle_tools_call(i, {"name":"builder_test","arguments":args},framed=False)
+    return q.get(timeout=2)
+assert "error" in call(0,op="test-all",wait=True)
+server._antigravity=True
+assert "error" in call(1,op="test-all",wait=True)
+assert "error" in call(2,op="test-all",wait="true")
+assert "error" in call(3,op="js-check",path="src/x.js",wait=True)
+assert not seen
+r=call(4,op="test-all")["result"]
+assert "RUNNING" in r["content"][0]["text"] and "PASS" not in str(r)
+assert "error" in call(5,op="test-all")
+assert "RUNNING" in str(call(6,op="test-all",wait=True))
+gate.set()
+assert call(7,op="test-all",wait=True)["result"]["structuredContent"]["category"]=="PASS"
+assert "error" in call(8,op="test-all",wait=True)
+assert len(seen)==1 and set(seen[0])=={"type","token","request_id","op"}
+`, MCP_PATH], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(result.status, 0, result.stderr);
+});

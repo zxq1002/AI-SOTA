@@ -3,7 +3,7 @@
 AI-SOTA 受控本地 stdio MCP 服务器（纯 Python 3 标准库）。
 
 契约（§4.5）：
-1. 仅暴露唯一工具 `builder_test(op, path?)`，`additionalProperties: false`；
+1. 仅暴露唯一工具 `builder_test(op, path?)`（Antigravity 全量可用 wait 续等），`additionalProperties: false`；
 2. 拒绝任何多余/未知字段、重复键、超限消息、非允许 op 或不安全参数，
    模型不得自行指定 run_id、镜像、环境变量、路径根、超时、挂载或附加参数；
 3. 会话级桥接套接字 `AI_SOTA_TEST_BRIDGE` 与随机令牌文件 `AI_SOTA_TEST_TOKEN_FILE` 在启动时读取，
@@ -14,6 +14,7 @@ AI-SOTA 受控本地 stdio MCP 服务器（纯 Python 3 标准库）。
 """
 from __future__ import annotations
 
+from concurrent.futures import Future, TimeoutError as WaitTimeout
 import json
 import os
 import runpy
@@ -31,6 +32,7 @@ clean_text = runpy.run_path(str(Path(__file__).resolve().with_name("diagnostics.
 MAX_MCP_MESSAGE_BYTES = 65536
 BRIDGE_CALL_TIMEOUT_SEC = 1500.0
 BRIDGE_CANCEL_TIMEOUT_SEC = 10.0
+ACP_WAIT_SECONDS = 120.0  # agy ACP 每次工具调用限 180 秒，预留启动和响应时间。
 
 ALLOWED_OPS = ("js-check", "py-check", "test-file", "test-all")
 SUPPORTED_PROTOCOL_VERSION = "2025-11-25"
@@ -207,6 +209,8 @@ class StdioMcpServer:
         self._write_lock = threading.Lock()
         self._inflight_lock = threading.Lock()
         self._inflight: dict[str, str] = {}  # jsonrpc_id_key -> bridge request_id
+        self._antigravity = False
+        self._full_run: tuple[str, Future] | None = None
         self._workers: list[threading.Thread] = []
 
     def _send(self, payload: dict[str, Any], *, framed: bool) -> None:
@@ -278,15 +282,39 @@ class StdioMcpServer:
             self._send_error(rpc_id, -32602, f"未知工具: {params.get('name')!r}", framed=framed)
             return
         try:
-            op, path = validate_tool_arguments(params.get("arguments"))
+            args = params.get("arguments")
+            resume = False
+            if self._antigravity and isinstance(args, dict) and "wait" in args:
+                if args.get("op") != "test-all" or not isinstance(args["wait"], bool):
+                    raise McpProtocolError(-32602, "wait 仅限 test-all 布尔值")
+                args = args.copy()
+                resume = args.pop("wait")
+            op, path = validate_tool_arguments(args)
         except McpProtocolError as exc:
             self._send_error(rpc_id, exc.code, exc.message, framed=framed)
             return
 
         bridge_req_id = f"mcp-{secrets.token_hex(12)}"
         rpc_key = json.dumps(rpc_id, sort_keys=True) if rpc_id is not None else None
-        if rpc_key is not None:
-            with self._inflight_lock:
+        # 一个进程只保留一份全量结果。等待请求不进入宿主协议，不创建新任务。
+        segmented = self._antigravity and op == "test-all"
+        with self._inflight_lock:
+            if rpc_key in self._inflight or (segmented and rpc_key is None):
+                self._send_error(rpc_id, -32602, "请求 ID 必须存在且不能与进行中的调用重复", framed=framed)
+                return
+            if self._full_run is not None and not resume:
+                self._send_error(rpc_id, -32602, "已有全量任务，请用 test-all 和 wait=true 取回执", framed=framed)
+                return
+            if segmented:
+                if resume:
+                    if self._full_run is None or self._full_run[0] in self._inflight.values():
+                        self._send_error(rpc_id, -32602, "没有可继续等待的全量任务", framed=framed)
+                        return
+                    bridge_req_id, result = self._full_run
+                else:
+                    result = Future()
+                    self._full_run = bridge_req_id, result
+            if rpc_key is not None:
                 self._inflight[rpc_key] = bridge_req_id
 
         payload: dict[str, Any] = {
@@ -298,16 +326,29 @@ class StdioMcpServer:
         if path is not None:
             payload["path"] = path
 
-        def work() -> None:
+        def run() -> dict[str, Any]:
             try:
-                resp = _bridge_rpc(self._bridge_sock, payload, timeout=BRIDGE_CALL_TIMEOUT_SEC)
+                return _bridge_rpc(self._bridge_sock, payload, timeout=BRIDGE_CALL_TIMEOUT_SEC)
             except Exception as exc:
-                resp = {"ok": False, "category": "BRIDGE_UNAVAILABLE", "error": f"本地测试桥接不可用: {type(exc).__name__}"}
-            finally:
-                if rpc_key is not None:
-                    with self._inflight_lock:
-                        self._inflight.pop(rpc_key, None)
-            self._send({"jsonrpc": "2.0", "id": rpc_id, "result": format_receipt_for_model(resp)}, framed=framed)
+                return {"ok": False, "category": "BRIDGE_UNAVAILABLE", "error": f"本地测试桥接不可用: {type(exc).__name__}"}
+
+        def work() -> None:
+            if segmented and not resume:
+                threading.Thread(target=lambda: result.set_result(run()), daemon=True).start()
+            complete = False
+            try:
+                resp = result.result(timeout=ACP_WAIT_SECONDS) if segmented else run()
+                reply = format_receipt_for_model(resp)
+                complete = True
+            except WaitTimeout:
+                reply = {"content": [{"type": "text", "text":
+                    'RUNNING: not a test result. Call builder_test with {"op":"test-all","wait":true} '
+                    'now and repeat while RUNNING. Do not edit files or start another test.'}]}
+            with self._inflight_lock:
+                self._inflight.pop(rpc_key, None)
+                if segmented and complete:
+                    self._full_run = None
+            self._send({"jsonrpc": "2.0", "id": rpc_id, "result": reply}, framed=framed)
 
         t = threading.Thread(target=work, daemon=True)
         self._workers.append(t)
@@ -351,6 +392,8 @@ class StdioMcpServer:
                 if "id" not in msg:
                     continue
                 if method == "initialize":
+                    client = params.get("clientInfo") if isinstance(params, dict) else None
+                    self._antigravity = isinstance(client, dict) and client.get("name") == "antigravity-client"
                     req_proto = params.get("protocolVersion") if isinstance(params, dict) else None
                     proto = req_proto if isinstance(req_proto, str) and req_proto else SUPPORTED_PROTOCOL_VERSION
                     self._send(
@@ -368,7 +411,13 @@ class StdioMcpServer:
                 elif method == "ping":
                     self._send({"jsonrpc": "2.0", "id": rpc_id, "result": {}}, framed=framed)
                 elif method == "tools/list":
-                    self._send({"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": [TOOL_DEFINITION]}}, framed=framed)
+                    tool = TOOL_DEFINITION
+                    if self._antigravity:
+                        schema = tool["inputSchema"]
+                        props = {**schema["properties"], "wait": {"type": "boolean",
+                            "description": "Only for test-all. After RUNNING use true to await the same test until final receipt."}}
+                        tool = {**tool, "inputSchema": {**schema, "properties": props}}
+                    self._send({"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": [tool]}}, framed=framed)
                 elif method == "tools/call":
                     self._handle_tools_call(rpc_id, params, framed=framed)
                 else:

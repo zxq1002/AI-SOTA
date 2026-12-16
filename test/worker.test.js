@@ -622,7 +622,7 @@ test('端到端：定稿阶段不满足通过门槛或缺少 passed，均中断�
   }
 });
 
-test('端到端：目录优先与短请求兜底校验后激活，议题和终审采用冻结模型', { skip: !hasPython && '未安装 python3', timeout: 30000 }, async () => {
+test('端到端：目录优先与短请求兜底校验后激活，议题和终审采用冻结模型', { skip: !hasPython && '未安装 python3', timeout: 60000 }, async () => {
   const s = await setup('dynamic-models');
   writeFileSync(join(s.bin, 'codex'), `#!/usr/bin/env python3
 import sys,json
@@ -648,7 +648,8 @@ else:print('1.0.0')
   const cfg = models.save({ ...fields, revision: 'default', 'skeptic_model': 'gpt-6-sol', 'skeptic_effort': 'medium',
     'final-review_model': 'gpt-6-sol', 'final-review_effort': 'medium' }, 'test');
   const w = startWorker(s);
-  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id=:id AND status='completed'", { id: s.topicId }));
+  // 目录探测后还要跑完三轮修订和终审，给退出清理预留 15 秒。
+  const done = await waitFor(() => s.db.get("SELECT * FROM topics WHERE id=:id AND status='completed'", { id: s.topicId }), 45000);
   assert.ok(done, w.output());
   assert.equal(models.active().id, cfg.id);
   const state = models.info();
