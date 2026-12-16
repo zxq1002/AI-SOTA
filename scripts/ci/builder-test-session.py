@@ -36,6 +36,7 @@ MCP_SCRIPT = "/usr/local/lib/ai-sota-test/mcp.py"
 
 HANDSHAKE_TIMEOUT_SEC = 35.0
 BRIDGE_IO_TIMEOUT_SEC = 10.0
+BRIDGE_CALL_TIMEOUT_SEC = 1500.0
 VERIFY_TIMEOUT_SEC = 15.0
 MAX_HANDSHAKE_BYTES = 65536
 MAX_BRIDGE_REQ_BYTES = 65536
@@ -175,15 +176,14 @@ def _sanitize_field(value: Any, fallback: str = "-") -> str:
 
 
 class _ControlClient:
-    """在单条独占控制连接上串行发送、按 request_id 多路复用等待响应的线程安全客户端。"""
+    """在单条独占控制连接上串行发送、按消息类型和 request_id 多路复用等待响应的线程安全客户端。"""
 
     def __init__(self, sock: socket.socket) -> None:
         self._sock = sock
         self._sock.settimeout(None)
         self._send_lock = threading.Lock()
         self._state_lock = threading.Lock()
-        self._waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
-        self._fifo_counter = 0
+        self._waiters: dict[tuple[str, str], tuple[threading.Event, dict[str, Any]]] = {}
         self._closed = False
         self._buf = bytearray()
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
@@ -233,14 +233,14 @@ class _ControlClient:
                 if not isinstance(msg, dict):
                     self._fail_all("控制响应必须是 JSON 对象")
                     return
-                rid = msg.get("request_id")
-                target: tuple[threading.Event, dict[str, Any]] | None = None
+                rid = msg.get("request_id", "")
+                kind = msg.get("type")
+                if (not isinstance(rid, str) or kind not in ("run", "cancel", "verify_snapshot")
+                        or (kind == "verify_snapshot") != (rid == "")):
+                    self._fail_all("控制响应标识无效")
+                    return
                 with self._state_lock:
-                    if isinstance(rid, str) and rid in self._waiters:
-                        target = self._waiters.pop(rid)
-                    elif len(self._waiters) == 1:
-                        key = next(iter(self._waiters))
-                        target = self._waiters.pop(key)
+                    target = self._waiters.pop((kind, rid), None)
                 if target is not None:
                     ev, box = target
                     box["resp"] = msg
@@ -253,11 +253,9 @@ class _ControlClient:
         with self._state_lock:
             if self._closed:
                 return {"ok": False, "category": "SESSION_CLOSED", "error": "控制连接已关闭"}
-            if isinstance(rid, str) and rid:
-                key = rid
-            else:
-                self._fifo_counter += 1
-                key = f"__internal_{self._fifo_counter}"
+            key = (payload["type"], rid or "")
+            if key in self._waiters:
+                return {"ok": False, "category": "BUSY", "error": "重复的请求标识"}
             ev = threading.Event()
             box: dict[str, Any] = {}
             self._waiters[key] = (ev, box)
@@ -353,7 +351,8 @@ def run_opencode_with_session(
         print(f"[builder-test] 控制握手不可用（{type(exc).__name__}），降级为原 CI 路径", file=sys.stderr)
         return _run_plain_opencode(opencode_cmd, workdir, out_file, log_file, build_opencode_base_config())
 
-    if not isinstance(handshake_resp, dict) or handshake_resp.get("ok") is not True:
+    if (not isinstance(handshake_resp, dict) or handshake_resp.get("type") != "handshake"
+            or handshake_resp.get("ok") is not True):
         try:
             ctrl_sock.close()
         except OSError:
@@ -426,7 +425,7 @@ def run_opencode_with_session(
             else:
                 forwarded = {"type": "cancel", "request_id": request_id}
 
-            resp = client.request(forwarded)
+            resp = client.request(forwarded, timeout=10 if msg_type == "cancel" else BRIDGE_CALL_TIMEOUT_SEC)
             if msg_type == "run":
                 with stats_lock:
                     stats["calls"] += 1

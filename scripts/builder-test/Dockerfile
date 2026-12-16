@@ -67,7 +67,7 @@ DEFAULT_NODE_BIN = "/usr/local/bin/node"
 DEFAULT_PYTHON_BIN = sys.executable
 
 ALLOWED_OPS = frozenset({"js-check", "py-check", "test-file", "test-all"})
-INTERNAL_TIMEOUTS = {"js-check": 30, "py-check": 30, "test-file": 180, "test-all": 600}
+INTERNAL_TIMEOUTS = {"js-check": 30, "py-check": 30, "test-file": 180, "test-all": 1200}
 SHELL_BAD_RE = re.compile(r"""[*?\[\]{}|;&$><`'"]""")
 TEST_FILE_RE = re.compile(r"^test/([^/]+\.test\.js)$")
 

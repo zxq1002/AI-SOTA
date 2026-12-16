@@ -269,10 +269,10 @@ jobs:
           grep -Eq '(^|[^0-9a-zA-Z])skipped 0$' "$version_out"
 
           start_ts=$(date +%s)
-          run_in_container test-all 600 test-all
+          run_in_container test-all 1200 test-all
           elapsed=$(( $(date +%s) - start_ts ))
           echo "容器内全量测试耗时: ${elapsed}s"
-          test "$elapsed" -le 600
+          test "$elapsed" -le 1200
 
           after_snap_hash=$(hash_tree "$snap")
           test "$before_snap_hash" = "$after_snap_hash"

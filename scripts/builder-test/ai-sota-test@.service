@@ -1,0 +1,37 @@
+[Unit]
+Description=AI-SOTA Builder Isolated Test Session (%i)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+# 使用系统服务默认身份，避免显式指定用户时丢失降权采集所需的 CAP_SETUID。
+Group=root
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+WorkingDirectory=/var/lib/ai-sota-test
+StateDirectory=ai-sota-test
+StateDirectoryMode=0700
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+Environment=LANG=C.UTF-8
+Environment=DOCKER_HOST=unix:///run/docker.sock
+Environment=DOCKER_CONFIG=/run/ai-sota-test/docker-empty
+Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root /run/ai-sota-test/docker-empty
+ExecStartPre=/usr/bin/python3 -I /usr/local/bin/ai-sota-test --cleanup-if-idle
+ExecStart=/usr/bin/python3 -I /usr/local/bin/ai-sota-test
+ExecStopPost=/usr/bin/python3 -I /usr/local/bin/ai-sota-test --cleanup-if-idle
+Restart=no
+TimeoutStopSec=30s
+KillMode=control-group
+UMask=0077
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes

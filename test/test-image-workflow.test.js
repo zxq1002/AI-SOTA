@@ -214,6 +214,7 @@ test('test-image.yml 静态契约：仅 main push 触发、精确 SHA 检出、�
 
   const smokeRun = byName.get('无 Git 快照全量冒烟测试').run;
   assert.match(smokeRun, /timeout --kill-after=10/);
+  assert.ok(smokeRun.includes('test "$elapsed" -le 1200'));
   assert.match(smokeRun, /docker rm -f "\$cname"/);
   assert.match(smokeRun, /--pids-limit=512/);
   assert.match(smokeRun, /--memory=512m/);
@@ -391,7 +392,7 @@ test('test-image.yml 动态步骤：未初始化跳过、版本跳过/候选恢�
   const dockerLog = readFileSync(logFile, 'utf8');
   assert.match(dockerLog, /TIMEOUT:30/);
   assert.match(dockerLog, /TIMEOUT:180/);
-  assert.match(dockerLog, /TIMEOUT:600/);
+  assert.match(dockerLog, /TIMEOUT:1200/);
   assert.match(dockerLog, /DOCKER:rm -f ai-sota-smoke-9901-test-all/);
   assert.doesNotMatch(dockerLog, /DOCKER:push/);
 

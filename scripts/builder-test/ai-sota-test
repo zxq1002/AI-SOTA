@@ -1,0 +1,2172 @@
+#!/usr/bin/env python3
+"""
+AI-SOTA 自托管 Runner 受控隔离测试包装入口（纯 Python 3 标准库）。
+
+安全与架构约定：
+1. 由 systemd socket 激活（Accept=yes，StandardInput/Output=socket），以 root 运行并独占访问系统 Docker；
+2. 严禁从环境变量或 CLI 参数读取伪造路径/配置覆盖；生产入口只认固定系统路径与两种清理模式；
+3. 握手仅接收正整数 run_id 与 run_attempt，校验对端 UID 与 pidfd，用匿名 REST 有界复核 GitHub Actions
+   运行/workflow 摘要/进行中任务及步骤，并绑定本机连接与单调时钟期限；
+4. 采集阶段若以 root 运行则降权至非特权固定 UID/GID 只读子进程逐级 O_NOFOLLOW 读取快照，父进程强制数量与体积上限；
+5. 主干镜像与依赖锁通过隔离 Git ls-remote + raw HTTPS（禁重定向）同步，三方指纹一致且磁盘余量充足才拉取/创建离线只读容器；
+6. 每次运行全程账本追踪，超时/断连/取消/退出立即停删本任务容器并核对后置快照与清理结果，绝不影响无关容器或工作区。
+"""
+from __future__ import annotations
+
+import dataclasses
+import errno
+import fcntl
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import re
+import secrets
+import select
+import shutil
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+
+# ---------------------------------------------------------------------------
+# 生产固定路径、配额与协议常量（禁止生产环境通过环境变量覆盖）
+# ---------------------------------------------------------------------------
+
+PROD_CONFIG_PATH = Path("/etc/ai-sota-test/config.json")
+PROD_STATE_DIR = Path("/var/lib/ai-sota-test")
+PROD_MODULE_DIR = Path("/usr/local/lib/ai-sota-test")
+PROD_DOCKER_BIN = "/usr/bin/docker"
+PROD_GIT_BIN = "/usr/bin/git"
+PROD_DOCKER_HOST = "unix:///run/docker.sock"
+PROD_DOCKER_CONFIG = "/run/ai-sota-test/docker-empty"
+PROD_REPO = "zxq1002/AI-SOTA"
+PROD_ALLOWED_UID = 1002
+PROD_ALLOWED_GID = 1002
+
+WORKFLOW_REL_PATH = ".github/workflows/tri-agent-dev.yml"
+LOCK_REL_PATH = ".github/test-image.lock"
+
+MAX_HANDSHAKE_BYTES = 16 * 1024
+MAX_REQUEST_BYTES = 64 * 1024
+MAX_REST_BODY_BYTES = 2 * 1024 * 1024
+MAX_RAW_WORKFLOW_BYTES = 512 * 1024
+MAX_RAW_INPUT_BYTES = 32 * 1024 * 1024
+
+HANDSHAKE_REST_MAX_CALLS = 5
+HANDSHAKE_TIMEOUT_SEC = 30.0
+STEP_POLL_MAX_RETRIES = 2
+STEP_POLL_DELAY_SEC = 1.5
+SESSION_MAX_DURATION_SEC = 100 * 60.0
+JOB_MAX_OFFSET_SEC = 110 * 60.0
+
+PULL_TIMEOUT_SEC = 120.0
+VERIFY_TIMEOUT_SEC = 15.0
+INTERNAL_OP_TIMEOUTS = {
+    "js-check": 30.0,
+    "py-check": 30.0,
+    "test-file": 180.0,
+    "test-all": 1200.0,
+}
+
+# 按 PR #242 2C/1G 实测校准后的单容器与快照上限
+CONTAINER_CPUS = "1.5"
+CONTAINER_MEMORY = "512m"
+CONTAINER_MEMORY_SWAP = "1024m"
+CONTAINER_PIDS_LIMIT = "512"
+CONTAINER_WORK_TMPFS = "/work:rw,exec,nosuid,nodev,size=192m,uid=1000,gid=1000"
+CONTAINER_TMP_TMPFS = "/tmp:rw,exec,nosuid,nodev,size=128m,uid=1000,gid=1000"
+
+MAX_SNAPSHOT_FILES = 10_000
+MAX_SNAPSHOT_FILE_BYTES = 32 * 1024 * 1024
+MAX_SNAPSHOT_TOTAL_BYTES = 256 * 1024 * 1024
+MIN_DISK_FREE_BYTES = 512 * 1024 * 1024
+MIN_AVAILABLE_BYTES = 256 * 1024 * 1024
+MIN_RUNNER_FREE_BYTES = 64 * 1024 * 1024
+MEMINFO = Path("/proc/meminfo")
+RUNNER_CGROUP = Path("/sys/fs/cgroup/system.slice/ai-sota-runner.service")
+
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+SAFE_OP_SET = frozenset({"js-check", "py-check", "test-file", "test-all"})
+TEST_FILE_RE = re.compile(r"^test/([^/]+\.test\.js)$")
+SHELL_BAD_RE = re.compile(r"""[*?\[\]{}|;&$><`'"]""")
+STEP_BUILD_RE = re.compile(r"^运行 Builder（([a-z0-9_-]+)，code）$")
+STEP_REVISE_RE = re.compile(r"^运行 Builder 原地修订（([a-z0-9_-]+)，code）$")
+
+# 快照采集范围与硬排除清单（§4.3.2）
+ALLOWED_ROOT_DIRS = frozenset(
+    {"src", "test", "public", "scripts", "docs", "cli", "deploy", "discuss", ".github", ".githooks"}
+)
+ALLOWED_ROOT_FILES = frozenset(
+    {
+        "package.json",
+        "package-lock.json",
+        "README.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "LICENSE",
+        ".gitignore",
+        ".dockerignore",
+        "Dockerfile",
+        ".npmrc",
+    }
+)
+EXCLUDED_DIR_NAMES = frozenset(
+    {
+        ".git",
+        ".tri-agent",
+        ".tri-agent-artifacts",
+        "node_modules",
+        "dist",
+        "data",
+        "backups",
+        "reports",
+        ".cache",
+        "__pycache__",
+        ".pytest_cache",
+        ".workbuddy",
+        ".opencode",
+        ".codex",
+        ".claude",
+        ".gemini",
+        ".config",
+        ".ssh",
+        ".idea",
+        ".vscode",
+    }
+)
+EXCLUDED_FILE_NAMES = frozenset(
+    {".DS_Store", ".sensitive-words", ".deploy.env", "deploy.env", "site.local.json"}
+)
+EXCLUDED_REL_PATHS = frozenset({"public/vendor", "deploy/deploy.env", "deploy/site.local.json"})
+EXCLUDED_SUFFIXES = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".log", ".pem", ".key", ".p12", ".pfx",
+                     ".htm", ".html", ".pdf", ".doc", ".docx", ".pptx", ".xlsx", ".swp")
+
+# 与 scripts/check-sensitive.mjs 的 isProjectDoc 保持一致，不加载工作区脚本。
+PUBLIC_DOC = re.compile(
+    r"(?:(?:README|CHANGELOG|SECURITY|CONTRIBUTING|public/fonts/README|src/content/report-format-spec)"
+    r"|(?:docs|docs/plans|\.github/prompts)/[^/]+)\.md"
+)
+
+# Linux SO_PEERCRED 常量
+SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+
+
+def _load_module(name: str) -> Any:
+    here = Path(__file__).resolve().parent
+    # 安装后只从专用模块目录加载，不搜索 /usr/local/bin 下的其他程序。
+    directory = PROD_MODULE_DIR if here == Path("/usr/local/bin") else here
+    path = directory / f"{name}.py"
+    if path.is_file():
+        spec = importlib.util.spec_from_file_location(f"ai_sota_builder_{name}", path)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise RuntimeError(f"未找到受控 {name}.py 模块")
+
+
+fingerprint = _load_module("fingerprint")
+diagnostics = _load_module("diagnostics")
+MAX_CAPTURED_OUTPUT_BYTES = diagnostics.MAX_CAPTURED_OUTPUT_BYTES
+MAX_SUMMARY_CHARS = diagnostics.MAX_SUMMARY_CHARS
+sanitize_test_output = diagnostics.sanitize_test_output
+
+
+# ---------------------------------------------------------------------------
+# 异常与基础数据结构
+# ---------------------------------------------------------------------------
+
+
+class WrapperError(Exception):
+    def __init__(self, category: str, message: str) -> None:
+        super().__init__(message)
+        self.category = category
+        self.message = message
+
+
+class RedirectBlockedError(WrapperError):
+    pass
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise RedirectBlockedError("LOCK_UNAVAILABLE", f"拒绝外部 HTTP 重定向 ({code})")
+
+
+@dataclasses.dataclass(frozen=True)
+class HostConfig:
+    repo: str
+    runner_id: int
+    runner_name: str
+    checkout_root: Path
+    allowed_maintainers: frozenset[str]
+    enabled_seats: frozenset[str]
+    allowed_workflow_sha256: str
+    enabled_at: str
+    allowed_uid: int = PROD_ALLOWED_UID
+    allowed_gid: int = PROD_ALLOWED_GID
+    state_dir: Path = PROD_STATE_DIR
+    docker_bin: str = PROD_DOCKER_BIN
+    git_bin: str = PROD_GIT_BIN
+    docker_host: str = PROD_DOCKER_HOST
+    docker_config: Path = Path(PROD_DOCKER_CONFIG)
+    min_free_bytes: int = MIN_DISK_FREE_BYTES
+    min_available_bytes: int = MIN_AVAILABLE_BYTES
+    min_runner_free_bytes: int = MIN_RUNNER_FREE_BYTES
+    step_poll_retries: int = STEP_POLL_MAX_RETRIES
+    step_poll_delay_sec: float = STEP_POLL_DELAY_SEC
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any], *, state_dir: Path = PROD_STATE_DIR) -> "HostConfig":
+        repo = str(raw.get("repo") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            raise WrapperError("CONFIG_INVALID", f"配置 repo 非法: {repo!r}")
+        runner_id = raw.get("runner_id")
+        if not isinstance(runner_id, int) or isinstance(runner_id, bool) or runner_id <= 0:
+            raise WrapperError("CONFIG_INVALID", "配置 runner_id 必须为正整数")
+        runner_name = str(raw.get("runner_name") or "").strip()
+        checkout_root = str(raw.get("checkout_root") or "").strip()
+        if not checkout_root or not checkout_root.startswith("/"):
+            raise WrapperError("CONFIG_INVALID", "配置 checkout_root 必须是绝对路径")
+        maintainers_raw = raw.get("allowed_maintainers")
+        if not isinstance(maintainers_raw, list) or not maintainers_raw:
+            raise WrapperError("CONFIG_INVALID", "配置 allowed_maintainers 必须是非空数组")
+        allowed_maintainers = frozenset(
+            str(m).strip().lower() for m in maintainers_raw if isinstance(m, str) and m.strip()
+        )
+        if not allowed_maintainers:
+            raise WrapperError("CONFIG_INVALID", "配置 allowed_maintainers 不能为空")
+        seats_raw = raw.get("enabled_seats", ["opencode"])
+        if not isinstance(seats_raw, list) or not seats_raw:
+            raise WrapperError("CONFIG_INVALID", "配置 enabled_seats 必须是非空数组")
+        enabled_seats = frozenset(
+            str(s).strip().lower()
+            for s in seats_raw
+            if isinstance(s, str) and s.strip().lower() in ("opencode", "codex", "antigravity")
+        )
+        if not enabled_seats:
+            raise WrapperError("CONFIG_INVALID", "配置 enabled_seats 不含合法席位")
+        wf_sha = str(raw.get("allowed_workflow_sha256") or "").strip()
+        if not HEX64_RE.fullmatch(wf_sha):
+            raise WrapperError("CONFIG_INVALID", "配置 allowed_workflow_sha256 必须为 64 位小写十六进制")
+        enabled_at = str(raw.get("enabled_at") or "").strip()
+        _parse_iso8601_utc(enabled_at)
+        allowed_uid = raw.get("allowed_uid", PROD_ALLOWED_UID)
+        allowed_gid = raw.get("allowed_gid", PROD_ALLOWED_GID)
+        if (
+            not isinstance(allowed_uid, int)
+            or isinstance(allowed_uid, bool)
+            or allowed_uid < 0
+            or not isinstance(allowed_gid, int)
+            or isinstance(allowed_gid, bool)
+            or allowed_gid < 0
+        ):
+            raise WrapperError("CONFIG_INVALID", "配置 allowed_uid/allowed_gid 无效")
+
+        def threshold(key: str, default: int) -> int:
+            value = raw.get(key, default)
+            if not _is_positive_int(value):
+                raise WrapperError("CONFIG_INVALID", f"{key} 必须为正整数字节数")
+            return value
+
+        return cls(
+            min_free_bytes=threshold("min_free_bytes", MIN_DISK_FREE_BYTES),
+            min_available_bytes=threshold("min_available_bytes", MIN_AVAILABLE_BYTES),
+            min_runner_free_bytes=threshold("min_runner_free_bytes", MIN_RUNNER_FREE_BYTES),
+            repo=repo,
+            runner_id=runner_id,
+            runner_name=runner_name,
+            checkout_root=Path(checkout_root),
+            allowed_maintainers=allowed_maintainers,
+            enabled_seats=enabled_seats,
+            allowed_workflow_sha256=wf_sha,
+            enabled_at=enabled_at,
+            allowed_uid=allowed_uid,
+            allowed_gid=allowed_gid,
+            state_dir=state_dir,
+        )
+
+    @classmethod
+    def production(cls) -> "HostConfig":
+        _verify_root_owned_file(PROD_CONFIG_PATH)
+        raw_bytes = PROD_CONFIG_PATH.read_bytes()
+        parsed = _strict_json_loads(raw_bytes, MAX_HANDSHAKE_BYTES, label="主机配置")
+        return cls.from_dict(parsed, state_dir=PROD_STATE_DIR)
+
+
+# ---------------------------------------------------------------------------
+# 严格解析、时间、HTTP 与内核对端绑定
+# ---------------------------------------------------------------------------
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise WrapperError("INVALID_REQUEST", f"JSON 包含重复键: {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _reject_constant(token: str) -> Any:
+    raise WrapperError("INVALID_REQUEST", f"JSON 包含非法数值常量: {token}")
+
+
+def _strict_json_loads(raw: bytes, max_bytes: int, *, label: str = "JSON") -> dict[str, Any]:
+    if len(raw) > max_bytes:
+        raise WrapperError("INVALID_REQUEST", f"{label} 超出大小上限")
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise WrapperError("INVALID_REQUEST", f"{label} 不是有效 UTF-8: {exc}") from exc
+    try:
+        parsed = json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_reject_constant)
+    except WrapperError:
+        raise
+    except Exception as exc:
+        raise WrapperError("INVALID_REQUEST", f"{label} 解析失败: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise WrapperError("INVALID_REQUEST", f"{label} 顶层必须是 JSON 对象")
+    return parsed
+
+
+class RequestReader:
+    """按绝对期限读取一帧，保留同一次读取中的后续帧。"""
+
+    def __init__(self, inp: Any, clock: Callable[[], float], peer: "PeerBinding") -> None:
+        self.fd = inp.fileno()
+        self.clock = clock
+        self.peer = peer
+        self.buffer = bytearray()
+
+    def receive(self, limit: int, deadline: float) -> dict[str, Any] | None:
+        while True:
+            remaining = deadline - self.clock()
+            if remaining <= 0 or not self.peer.is_alive():
+                raise WrapperError("SESSION_EXPIRED", "读取超时或对端已退出")
+            end = self.buffer.find(b"\n")
+            if end > limit or (end < 0 and len(self.buffer) >= limit + 1):
+                raise WrapperError("INVALID_REQUEST", "单行请求超过上限")
+            if end >= 0:
+                line = bytes(self.buffer[:end])
+                del self.buffer[:end + 1]
+                return _strict_json_loads(line, limit, label="请求")
+            if not select.select([self.fd], [], [], min(remaining, 1.0))[0]:
+                continue
+            chunk = os.read(self.fd, min(8192, limit + 1 - len(self.buffer)))
+            if not chunk:
+                if self.buffer:
+                    raise WrapperError("INVALID_REQUEST", "请求未以换行结束")
+                return None
+            self.buffer.extend(chunk)
+
+
+def _parse_iso8601_utc(value: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise WrapperError("CONFIG_INVALID", "时间戳不能为空")
+    norm = value.strip()
+    if norm.endswith("Z"):
+        norm = norm[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError as exc:
+        raise WrapperError("ADMISSION_UNAVAILABLE", f"时间戳格式无效: {value!r}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _verify_root_owned_file(path: Path) -> None:
+    cur = Path("/")
+    for part in path.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            raise WrapperError("CONFIG_INVALID", f"无法读取固定路径 {cur}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise WrapperError("CONFIG_INVALID", f"固定路径禁止符号链接: {cur}")
+        if os.geteuid() == 0:
+            if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+                raise WrapperError("CONFIG_INVALID", f"固定路径必须由 root 独占写入: {cur}")
+
+
+@dataclasses.dataclass
+class HttpResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+
+def default_https_get(url: str, *, accept: str = "application/json", timeout: float = 10.0, max_bytes: int = MAX_REST_BODY_BYTES) -> HttpResponse:
+    ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx),
+        _NoRedirectHandler(),
+    )
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "User-Agent": "ai-sota-test/1",
+            "Accept": accept,
+        },
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise WrapperError("ADMISSION_UNAVAILABLE", f"响应超过大小上限: {url}")
+                chunks.append(chunk)
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return HttpResponse(status=int(resp.status), headers=hdrs, body=b"".join(chunks))
+    except RedirectBlockedError:
+        raise
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+        body = exc.read(65536) if hasattr(exc, "read") else b""
+        return HttpResponse(status=int(exc.code), headers=hdrs, body=body)
+    except Exception as exc:
+        raise WrapperError("ADMISSION_UNAVAILABLE", f"HTTPS 请求失败: {type(exc).__name__}") from exc
+
+
+class PeerBinding:
+    """内核级 Unix 套接字对端身份与存活绑定。"""
+
+    def __init__(self, *, uid: int, pid: int, pidfd: int | None = None, alive_fn: Callable[[], bool] | None = None) -> None:
+        self.uid = uid
+        self.pid = pid
+        self._pidfd = pidfd
+        self._alive_fn = alive_fn
+
+    def is_alive(self) -> bool:
+        if self._alive_fn is not None:
+            return self._alive_fn()
+        if self._pidfd is None:
+            return True
+        try:
+            rlist, _, _ = select.select([self._pidfd], [], [], 0)
+            return len(rlist) == 0
+        except OSError:
+            return False
+
+    def close(self) -> None:
+        if self._pidfd is not None:
+            try:
+                os.close(self._pidfd)
+            except OSError:
+                pass
+            self._pidfd = None
+
+
+def inspect_unix_peer(sock_fd: int, allowed_uid: int) -> PeerBinding:
+    """在 Linux 上强制通过 SO_PEERCRED + os.pidfd_open 绑定对端 UID 与进程生命周期。"""
+    if not sys.platform.startswith("linux"):
+        raise WrapperError("ADMISSION_UNAVAILABLE", "生产内核对端绑定仅支持 Linux SO_PEERCRED + pidfd")
+    try:
+        sock = socket.fromfd(sock_fd, socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError as exc:
+        raise WrapperError("ADMISSION_DENIED", f"输入描述符不是有效的 Unix 流套接字: {exc}") from exc
+    try:
+        creds = sock.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize("3i"))
+        pid, uid, _gid = struct.unpack("3i", creds)
+    except OSError as exc:
+        raise WrapperError("ADMISSION_DENIED", f"无法读取 SO_PEERCRED: {exc}") from exc
+    finally:
+        sock.close()
+
+    if uid != allowed_uid or pid <= 0:
+        raise WrapperError("ADMISSION_DENIED", f"未授权的对端 UID={uid} / PID={pid}")
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is None:
+        raise WrapperError("ADMISSION_UNAVAILABLE", "当前内核或 Python 缺少 os.pidfd_open，拒绝继续")
+    try:
+        pidfd = pidfd_open(pid, 0)
+    except OSError as exc:
+        raise WrapperError("ADMISSION_DENIED", f"无法绑定对端进程 pidfd (PID={pid}): {exc}") from exc
+    return PeerBinding(uid=uid, pid=pid, pidfd=pidfd)
+
+
+# ---------------------------------------------------------------------------
+# 匿名 GitHub REST 预算与会前准入（§4.2）
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class RestBudget:
+    max_requests: int
+    deadline_mono: float
+    clock: Callable[[], float]
+    used: int = 0
+    remaining: int | None = None
+    reset_epoch: int | None = None
+
+    def remaining_timeout(self) -> float:
+        left = self.deadline_mono - self.clock()
+        if left <= 0:
+            raise WrapperError("ADMISSION_UNAVAILABLE", "握手超过 30 秒预算上限")
+        return left
+
+    def acquire(self) -> float:
+        timeout = self.remaining_timeout()
+        if self.remaining is not None and self.remaining <= 0:
+            raise WrapperError("RATE_LIMITED", f"匿名 GitHub REST 额度已耗尽 (reset={self.reset_epoch})")
+        if self.used >= self.max_requests:
+            raise WrapperError("ADMISSION_UNAVAILABLE", f"单次握手 REST 请求次数超出上限 ({self.max_requests})")
+        self.used += 1
+        return min(timeout, 10.0)
+
+    def record_headers(self, headers: dict[str, str], status: int) -> None:
+        rem = headers.get("x-ratelimit-remaining")
+        rst = headers.get("x-ratelimit-reset")
+        if rem is not None and rem.isdigit():
+            self.remaining = int(rem)
+        if rst is not None and rst.isdigit():
+            self.reset_epoch = int(rst)
+        if status in (403, 429) or (self.remaining is not None and self.remaining == 0 and status >= 400):
+            raise WrapperError("RATE_LIMITED", f"触发匿名 GitHub REST 限流 (HTTP {status}, reset={self.reset_epoch})")
+
+
+def _has_next_link(headers: dict[str, str]) -> bool:
+    link = headers.get("link") or ""
+    return 'rel="next"' in link or "rel='next'" in link
+
+
+def _rest_json(
+    url: str,
+    budget: RestBudget,
+    http_get: Callable[..., HttpResponse],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    timeout = budget.acquire()
+    resp = http_get(url, accept="application/vnd.github+json", timeout=timeout, max_bytes=MAX_REST_BODY_BYTES)
+    budget.record_headers(resp.headers, resp.status)
+    if resp.status != 200:
+        raise WrapperError("ADMISSION_UNAVAILABLE", f"GitHub Actions REST 返回 HTTP {resp.status}")
+    data = _strict_json_loads(resp.body, MAX_REST_BODY_BYTES, label="GitHub REST 响应")
+    return data, resp.headers
+
+
+def _is_positive_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _match_step_name(name: str, enabled_seats: frozenset[str]) -> tuple[str, str] | None:
+    m = STEP_BUILD_RE.fullmatch(name)
+    if m and m.group(1) in enabled_seats:
+        return "build", m.group(1)
+    m = STEP_REVISE_RE.fullmatch(name)
+    if m and m.group(1) in enabled_seats:
+        return "revise", m.group(1)
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class SessionAdmission:
+    run_id: int
+    run_attempt: int
+    builder: str
+    stage: str
+    head_sha: str
+    session_deadline_mono: float
+    rest_calls: int
+    rate_remaining: int | None
+    rate_reset: int | None
+
+
+def verify_handshake_admission(
+    handshake: dict[str, Any],
+    config: HostConfig,
+    *,
+    http_get: Callable[..., HttpResponse] = default_https_get,
+    clock: Callable[[], float] = time.monotonic,
+    wall_now: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    handshake_start: float | None = None,
+    budget: RestBudget | None = None,
+) -> SessionAdmission:
+    if set(handshake.keys()) != {"type", "run_id", "run_attempt"} or handshake.get("type") != "handshake":
+        raise WrapperError("ADMISSION_DENIED", "握手字段必须仅包含 type='handshake'、正整数 run_id 与 run_attempt")
+    run_id = handshake.get("run_id")
+    run_attempt = handshake.get("run_attempt")
+    if not _is_positive_int(run_id) or not _is_positive_int(run_attempt):
+        raise WrapperError("ADMISSION_DENIED", "run_id 与 run_attempt 必须是正整数")
+
+    start_mono = clock() if handshake_start is None else handshake_start
+    now_utc = wall_now() if wall_now else datetime.now(timezone.utc)
+    now_mono = clock()
+    budget = budget or RestBudget(max_requests=HANDSHAKE_REST_MAX_CALLS, deadline_mono=start_mono + HANDSHAKE_TIMEOUT_SEC, clock=clock)
+    enabled_dt = _parse_iso8601_utc(config.enabled_at)
+
+    # 1) 读取 run 元数据
+    run_url = f"https://api.github.com/repos/{config.repo}/actions/runs/{run_id}"
+    run, _ = _rest_json(run_url, budget, http_get)
+
+    if run.get("id") != run_id:
+        raise WrapperError("ADMISSION_DENIED", "Actions run ID 不匹配")
+    repo_full = (run.get("repository") or {}).get("full_name") if isinstance(run.get("repository"), dict) else None
+    if repo_full != config.repo:
+        raise WrapperError("ADMISSION_DENIED", f"仓库不匹配: {repo_full!r}")
+    if run.get("path") != WORKFLOW_REL_PATH or run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main":
+        raise WrapperError("ADMISSION_DENIED", "仅允许 main 分支上 tri-agent-dev.yml 的 workflow_dispatch")
+    if run.get("run_attempt") != run_attempt:
+        raise WrapperError("ADMISSION_DENIED", f"run_attempt 不一致: {run.get('run_attempt')} != {run_attempt}")
+    if run.get("status") not in ("in_progress", "queued") or run.get("conclusion") is not None:
+        raise WrapperError("ADMISSION_DENIED", f"Actions run 不处于活动状态: status={run.get('status')!r}")
+
+    created_dt = _parse_iso8601_utc(str(run.get("created_at") or ""))
+    if created_dt < enabled_dt:
+        raise WrapperError("ADMISSION_DENIED", "Actions run 创建时间早于主机启用时间，拒绝放行")
+
+    head_sha = str(run.get("head_sha") or "").strip()
+    if not HEX40_RE.fullmatch(head_sha):
+        raise WrapperError("ADMISSION_DENIED", "Actions run head_sha 非法")
+
+    actor_login = str((run.get("actor") or {}).get("login") or "").strip().lower() if isinstance(run.get("actor"), dict) else ""
+    trig_login = str((run.get("triggering_actor") or {}).get("login") or "").strip().lower() if isinstance(run.get("triggering_actor"), dict) else ""
+    if not actor_login or not trig_login:
+        raise WrapperError("ADMISSION_DENIED", "Actions run 缺少 actor 或 triggering_actor")
+    if actor_login == "github-actions[bot]":
+        if trig_login != "github-actions[bot]" and trig_login not in config.allowed_maintainers:
+            raise WrapperError("ADMISSION_DENIED", f"机器人运行重跑触发者未获授权: {trig_login}")
+    elif actor_login not in config.allowed_maintainers or trig_login not in config.allowed_maintainers:
+        raise WrapperError("ADMISSION_DENIED", f"运行身份未在允许维护者列表内: {actor_login}/{trig_login}")
+
+    # 2) 按运行提交 SHA 走固定 raw 地址核对 workflow 摘要（不计入 REST 预算）
+    wf_url = f"https://raw.githubusercontent.com/{config.repo}/{head_sha}/{WORKFLOW_REL_PATH}"
+    wf_resp = http_get(wf_url, accept="text/plain", timeout=min(budget.remaining_timeout(), 10.0), max_bytes=MAX_RAW_WORKFLOW_BYTES)
+    if wf_resp.status != 200:
+        raise WrapperError("ADMISSION_UNAVAILABLE", f"无法从 raw 获取可信 workflow 定义 (HTTP {wf_resp.status})")
+    wf_sha = hashlib.sha256(wf_resp.body).hexdigest()
+    if not hmac.compare_digest(wf_sha, config.allowed_workflow_sha256):
+        raise WrapperError("WORKFLOW_DIGEST_MISMATCH", f"tri-agent-dev.yml 摘要与宿主固定摘要不匹配: {wf_sha}")
+
+    # 3) 读取指定 attempt 的 Jobs（单页 100 完整分页），最多允许两次延迟复读
+    jobs_url = f"https://api.github.com/repos/{config.repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs?per_page=100"
+    matched_stage: str | None = None
+    matched_builder: str | None = None
+    matched_job: dict[str, Any] | None = None
+
+    for attempt_idx in range(config.step_poll_retries + 1):
+        if attempt_idx > 0:
+            left = budget.remaining_timeout()
+            delay = min(config.step_poll_delay_sec, max(0.0, left - 0.1))
+            if delay > 0:
+                sleep_fn(delay)
+        jobs_payload, jobs_hdrs = _rest_json(jobs_url, budget, http_get)
+        jobs = jobs_payload.get("jobs")
+        total_count = jobs_payload.get("total_count")
+        if not isinstance(jobs, list) or not isinstance(total_count, int) or _has_next_link(jobs_hdrs) or total_count > len(jobs):
+            raise WrapperError("ADMISSION_UNAVAILABLE", "Jobs 分页不完整或超出一页上限，拒绝准入")
+
+        prepare_jobs = [j for j in jobs if isinstance(j, dict) and j.get("name") == "prepare"]
+        if len(prepare_jobs) != 1 or prepare_jobs[0].get("status") != "completed" or prepare_jobs[0].get("conclusion") != "success":
+            raise WrapperError("ADMISSION_DENIED", "prepare Job 尚未成功完成或存在冲突记录")
+
+        active_jobs = [
+            j
+            for j in jobs
+            if isinstance(j, dict)
+            and j.get("status") == "in_progress"
+            and j.get("runner_id") == config.runner_id
+            and (not config.runner_name or j.get("runner_name") == config.runner_name)
+        ]
+        if len(active_jobs) > 1:
+            raise WrapperError("ADMISSION_DENIED", "本机存在多个同时处于 in_progress 的候选 Job，拒绝歧义放行")
+        if len(active_jobs) == 1:
+            candidate_job = active_jobs[0]
+            steps = candidate_job.get("steps")
+            if isinstance(steps, list):
+                matches: list[tuple[str, str]] = []
+                for step in steps:
+                    if not isinstance(step, dict) or step.get("status") != "in_progress":
+                        continue
+                    parsed_step = _match_step_name(str(step.get("name") or ""), config.enabled_seats)
+                    if parsed_step is not None:
+                        matches.append(parsed_step)
+                if len(matches) > 1:
+                    raise WrapperError("ADMISSION_DENIED", "存在多个活动 Builder 自测步骤，拒绝歧义放行")
+                if len(matches) == 1:
+                    matched_stage, matched_builder = matches[0]
+                    matched_job = candidate_job
+                    break
+
+    if matched_job is None or matched_stage is None or matched_builder is None:
+        raise WrapperError("ADMISSION_DENIED", "未在本机活动 Job 中发现已开放席位的可信代码 Builder/Revise 执行步骤")
+
+    # 4) 末次回读 run 确认仍活动且 attempt 未变
+    run_again, _ = _rest_json(run_url, budget, http_get)
+    if run_again.get("id") != run_id or run_again.get("run_attempt") != run_attempt:
+        raise WrapperError("ADMISSION_DENIED", "二次复核时 Actions run_attempt 已变化")
+    if run_again.get("status") != "in_progress" or run_again.get("conclusion") is not None:
+        raise WrapperError("ADMISSION_DENIED", f"二次复核时 Actions run 不再处于活动运行状态: {run_again.get('status')!r}")
+
+    job_started_str = str(matched_job.get("started_at") or run_again.get("run_started_at") or run_again.get("created_at") or "")
+    job_started_dt = _parse_iso8601_utc(job_started_str)
+    elapsed_since_job = max(0.0, (now_utc - job_started_dt).total_seconds())
+    remaining_job_window = max(0.0, JOB_MAX_OFFSET_SEC - elapsed_since_job)
+    session_deadline_mono = min(start_mono + SESSION_MAX_DURATION_SEC, now_mono + remaining_job_window)
+
+    return SessionAdmission(
+        run_id=run_id,
+        run_attempt=run_attempt,
+        builder=matched_builder,
+        stage=matched_stage,
+        head_sha=head_sha,
+        session_deadline_mono=session_deadline_mono,
+        rest_calls=budget.used,
+        rate_remaining=budget.remaining,
+        rate_reset=budget.reset_epoch,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 只读快照采集、白名单筛选、防替换与确定性分帧哈希（§4.3.1–4.3.3）
+# ---------------------------------------------------------------------------
+
+
+def _is_excluded_name(name: str) -> bool:
+    if name in EXCLUDED_FILE_NAMES or name in EXCLUDED_DIR_NAMES:
+        return True
+    if name == ".env" or name.startswith((".env.", ".api-key.", "id_rsa", "id_ed25519")):
+        return True
+    return name.lower().endswith(EXCLUDED_SUFFIXES)
+
+
+def _is_private_file(rel: str) -> bool:
+    return (rel in EXCLUDED_REL_PATHS or rel.endswith("/.npmrc")
+            or (rel.lower().endswith(".md") and not PUBLIC_DOC.fullmatch(rel)))
+
+
+def _is_allowed_rel_path(rel_path: str) -> bool:
+    if _is_private_file(rel_path) or rel_path.startswith("public/vendor/"):
+        return False
+    parts = rel_path.split("/")
+    for part in parts:
+        if part in ("", ".", "..") or _is_excluded_name(part):
+            return False
+    if len(parts) == 1:
+        return parts[0] in ALLOWED_ROOT_FILES
+    return parts[0] in ALLOWED_ROOT_DIRS
+
+
+def _stat_tuple(st: os.stat_result) -> tuple[int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+
+
+def _scan_checkout_records(
+    checkout_root: Path,
+    *,
+    max_files: int = MAX_SNAPSHOT_FILES,
+    max_file_bytes: int = MAX_SNAPSHOT_FILE_BYTES,
+    max_total_bytes: int = MAX_SNAPSHOT_TOTAL_BYTES,
+) -> list[tuple[str, int, bytes]]:
+    """逐级以 O_NOFOLLOW 打开目录和文件，严格校验普通文件/目录、跨挂载、硬链接与竞态变化。"""
+    open_dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    open_file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+
+    try:
+        root_st = os.lstat(checkout_root)
+    except OSError as exc:
+        raise WrapperError("SNAPSHOT_REJECTED", f"无法访问 checkout 根目录: {exc}") from exc
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise WrapperError("SNAPSHOT_REJECTED", "checkout 根目录必须是真实目录")
+    root_dev = root_st.st_dev
+
+    try:
+        root_fd = os.open(checkout_root, open_dir_flags)
+    except OSError as exc:
+        raise WrapperError("SNAPSHOT_REJECTED", f"无法安全打开 checkout 根目录: {exc}") from exc
+
+    records: list[tuple[str, int, bytes]] = []
+    total_bytes = 0
+
+    def walk_dir(dir_fd: int, prefix: str) -> None:
+        nonlocal total_bytes
+        entries = sorted(os.listdir(dir_fd))
+        for name in entries:
+            if not name or name in (".", "..") or "\x00" in name:
+                continue
+            rel = f"{prefix}/{name}" if prefix else name
+            if rel in EXCLUDED_REL_PATHS:
+                continue
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError as exc:
+                raise WrapperError("SNAPSHOT_CONFLICT", f"采集期间路径消失: {rel}") from exc
+            except OSError as exc:
+                raise WrapperError("SNAPSHOT_REJECTED", f"无法读取属性 {rel}: {exc}") from exc
+
+            if st.st_dev != root_dev:
+                raise WrapperError("SNAPSHOT_REJECTED", f"拒绝跨挂载路径: {rel}")
+            if stat.S_ISLNK(st.st_mode):
+                # 即便是排除目录下的显式恶意符号链接，只要在根作用域前需核验；排除子树直接跳过避免扫描 node_modules/.git
+                if not prefix and name not in EXCLUDED_DIR_NAMES and name not in EXCLUDED_FILE_NAMES:
+                    raise WrapperError("SNAPSHOT_REJECTED", f"拒绝工作区符号链接: {rel}")
+                if prefix:
+                    raise WrapperError("SNAPSHOT_REJECTED", f"拒绝工作区符号链接: {rel}")
+                continue
+
+            if stat.S_ISDIR(st.st_mode):
+                if name in EXCLUDED_DIR_NAMES:
+                    continue
+                if _is_excluded_name(name):
+                    raise WrapperError("SNAPSHOT_REJECTED", f"目录名命中快照排除规则: {rel}")
+                if not prefix and name not in ALLOWED_ROOT_DIRS:
+                    raise WrapperError("SNAPSHOT_REJECTED", f"未授权的根目录条目: {rel}")
+                try:
+                    child_fd = os.open(name, open_dir_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise WrapperError("SNAPSHOT_CONFLICT" if exc.errno in (errno.ENOENT, errno.ENOTDIR) else "SNAPSHOT_REJECTED", f"无法打开目录 {rel}: {exc}") from exc
+                try:
+                    fst = os.fstat(child_fd)
+                    if not stat.S_ISDIR(fst.st_mode) or fst.st_dev != st.st_dev or fst.st_ino != st.st_ino:
+                        raise WrapperError("SNAPSHOT_CONFLICT", f"采集期间目录被替换: {rel}")
+                    walk_dir(child_fd, rel)
+                finally:
+                    os.close(child_fd)
+                continue
+
+            if not stat.S_ISREG(st.st_mode):
+                # FIFO、设备、套接字等特殊文件，哪怕放在白名单之外也坚决在进入容器前拒收（仅排除 .git 等已知目录本身）
+                raise WrapperError("SNAPSHOT_REJECTED", f"拒绝特殊文件（FIFO/设备/套接字）: {rel}")
+
+            if _is_excluded_name(name) or _is_private_file(rel):
+                continue
+            if not _is_allowed_rel_path(rel):
+                raise WrapperError("SNAPSHOT_REJECTED", f"未在受控白名单内的根目录文件: {rel}")
+            if st.st_nlink > 1:
+                raise WrapperError("SNAPSHOT_REJECTED", f"拒绝硬链接文件 (nlink={st.st_nlink}): {rel}")
+            if len(records) >= max_files:
+                raise WrapperError("SNAPSHOT_REJECTED", f"采集文件数量超出上限 ({max_files})")
+            if st.st_size > max_file_bytes:
+                raise WrapperError("SNAPSHOT_REJECTED", f"文件超过单文件体积上限: {rel}")
+
+            try:
+                file_fd = os.open(name, open_file_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                raise WrapperError("SNAPSHOT_CONFLICT" if exc.errno in (errno.ENOENT, errno.ELOOP) else "SNAPSHOT_REJECTED", f"无法打开文件 {rel}: {exc}") from exc
+            try:
+                fst = os.fstat(file_fd)
+                if not stat.S_ISREG(fst.st_mode) or _stat_tuple(fst) != _stat_tuple(st):
+                    raise WrapperError("SNAPSHOT_CONFLICT", f"打开后文件状态变化: {rel}")
+                chunks: list[bytes] = []
+                fsize = 0
+                while True:
+                    chunk = os.read(file_fd, 65536)
+                    if not chunk:
+                        break
+                    fsize += len(chunk)
+                    if fsize > max_file_bytes:
+                        raise WrapperError("SNAPSHOT_REJECTED", f"读取时超过单文件上限: {rel}")
+                    total_bytes += len(chunk)
+                    if total_bytes > max_total_bytes:
+                        raise WrapperError("SNAPSHOT_REJECTED", f"采集总字节数超出上限 ({max_total_bytes})")
+                    chunks.append(chunk)
+                content = b"".join(chunks)
+                after_st = os.lstat(name, dir_fd=dir_fd)
+                if _stat_tuple(after_st) != _stat_tuple(fst):
+                    raise WrapperError("SNAPSHOT_CONFLICT", f"读取完成前后文件发生变化: {rel}")
+            finally:
+                os.close(file_fd)
+
+            if rel == ".npmrc":
+                try:
+                    fingerprint.validate_npmrc(content)
+                except fingerprint.FingerprintError as exc:
+                    raise WrapperError("DEPENDENCY_MISMATCH", f".npmrc 未通过公开配置核验: {exc}") from exc
+
+            exec_bit = 1 if (fst.st_mode & stat.S_IXUSR) else 0
+            records.append((rel, exec_bit, content))
+
+    try:
+        walk_dir(root_fd, "")
+    finally:
+        os.close(root_fd)
+    records.sort(key=lambda item: item[0])
+    return records
+
+
+def _compute_records_sha256(records: list[tuple[str, int, bytes]]) -> str:
+    h = hashlib.sha256()
+    h.update(b"ai-sota-snapshot-v1\n")
+    for rel, exec_bit, content in records:
+        rel_b = rel.encode("utf-8")
+        h.update(f"{len(rel_b)}:".encode("ascii") + rel_b + f":{exec_bit}:{len(content)}:".encode("ascii"))
+        h.update(content)
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _stream_records_via_unprivileged_child(
+    checkout_root: Path,
+    drop_uid: int,
+    drop_gid: int,
+    *,
+    max_files: int,
+    max_file_bytes: int,
+    max_total_bytes: int,
+) -> list[tuple[str, int, bytes]]:
+    """当父进程为 root 时，在降权无附加组的只读子进程内采集并通过管道单向传回受限帧流。"""
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(r_fd)
+            # 关闭除标准错误和 w_fd 外的管理描述符（例如 Docker 锁或其它套接字）
+            try:
+                max_fd = os.sysconf("SC_OPEN_MAX")
+            except (ValueError, OSError):
+                max_fd = 1024
+            os.closerange(3, w_fd)
+            if w_fd + 1 < max_fd:
+                os.closerange(w_fd + 1, max_fd)
+            os.setgroups([])
+            os.setgid(drop_gid)
+            os.setuid(drop_uid)
+            recs = _scan_checkout_records(
+                checkout_root,
+                max_files=max_files,
+                max_file_bytes=max_file_bytes,
+                max_total_bytes=max_total_bytes,
+            )
+            with os.fdopen(w_fd, "wb") as out:
+                out.write(struct.pack("!BI", 0, len(recs)))
+                for rel, exec_bit, data in recs:
+                    rel_b = rel.encode("utf-8")
+                    out.write(struct.pack("!IBI", len(rel_b), exec_bit, len(data)))
+                    out.write(rel_b)
+                    out.write(data)
+            os._exit(0)
+        except WrapperError as exc:
+            try:
+                msg_b = f"{exc.category}\n{exc.message}".encode("utf-8", errors="replace")[:4096]
+                with os.fdopen(w_fd, "wb") as out:
+                    out.write(struct.pack("!BI", 1, len(msg_b)))
+                    out.write(msg_b)
+            except Exception:
+                pass
+            os._exit(2)
+        except Exception as exc:
+            try:
+                msg_b = f"SNAPSHOT_REJECTED\n采集子进程异常: {exc}".encode("utf-8", errors="replace")[:4096]
+                with os.fdopen(w_fd, "wb") as out:
+                    out.write(struct.pack("!BI", 1, len(msg_b)))
+                    out.write(msg_b)
+            except Exception:
+                pass
+            os._exit(2)
+
+    os.close(w_fd)
+    records: list[tuple[str, int, bytes]] = []
+    total_bytes = 0
+    try:
+        with os.fdopen(r_fd, "rb") as inp:
+            hdr = _read_exact(inp, 5)
+            status, count_or_len = struct.unpack("!BI", hdr)
+            if status != 0:
+                err_raw = _read_exact(inp, min(count_or_len, 8192)).decode("utf-8", errors="replace")
+                cat, _, msg = err_raw.partition("\n")
+                raise WrapperError(cat or "SNAPSHOT_REJECTED", msg or "只读采集子进程拒绝快照")
+            if count_or_len > max_files:
+                raise WrapperError("SNAPSHOT_REJECTED", f"采集文件数量超限 ({count_or_len} > {max_files})")
+            for _ in range(count_or_len):
+                rec_hdr = _read_exact(inp, 9)
+                rel_len, exec_bit, data_len = struct.unpack("!IBI", rec_hdr)
+                if rel_len <= 0 or rel_len > 4096 or data_len > max_file_bytes:
+                    raise WrapperError("SNAPSHOT_REJECTED", "采集流字段超限")
+                total_bytes += data_len
+                if total_bytes > max_total_bytes:
+                    raise WrapperError("SNAPSHOT_REJECTED", "采集流总字节数超限")
+                rel_b = _read_exact(inp, rel_len)
+                data = _read_exact(inp, data_len)
+                rel = rel_b.decode("utf-8", errors="strict")
+                if not _is_allowed_rel_path(rel):
+                    raise WrapperError("SNAPSHOT_REJECTED", f"父进程二次核验拒绝未授权路径: {rel}")
+                records.append((rel, 1 if exec_bit else 0, data))
+    finally:
+        _, wait_st = os.waitpid(pid, 0)
+    if not records and os.WIFEXITED(wait_st) and os.WEXITSTATUS(wait_st) != 0:
+        raise WrapperError("SNAPSHOT_REJECTED", "只读采集子进程非零退出")
+    return records
+
+
+def _read_exact(fh: Any, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = fh.read(n - len(buf))
+        if not chunk:
+            raise WrapperError("SNAPSHOT_CONFLICT", "采集数据流提前中断")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def collect_snapshot(
+    checkout_root: Path,
+    dest_snapshot_dir: Path | None,
+    *,
+    drop_uid: int | None = None,
+    drop_gid: int | None = None,
+    max_files: int = MAX_SNAPSHOT_FILES,
+    max_file_bytes: int = MAX_SNAPSHOT_FILE_BYTES,
+    max_total_bytes: int = MAX_SNAPSHOT_TOTAL_BYTES,
+) -> str:
+    """采集工作区受控文件；dest_snapshot_dir 非空时写入受限普通文件并赋予干净权限位，返回快照 SHA-256。"""
+    if os.geteuid() == 0 and drop_uid is not None and drop_gid is not None:
+        records = _stream_records_via_unprivileged_child(
+            checkout_root,
+            drop_uid,
+            drop_gid,
+            max_files=max_files,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=max_total_bytes,
+        )
+    else:
+        records = _scan_checkout_records(
+            checkout_root,
+            max_files=max_files,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=max_total_bytes,
+        )
+
+    snap_sha = _compute_records_sha256(records)
+    if dest_snapshot_dir is not None:
+        dest_snapshot_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(dest_snapshot_dir, 0o755)
+        # 仅放开只读挂载树内的读取权限，宿主的状态目录和账本仍然私有。
+        for rel, exec_bit, content in records:
+            target = dest_snapshot_dir / rel
+            parent = dest_snapshot_dir
+            for part in Path(rel).parts[:-1]:
+                parent = parent / part
+                if not parent.exists():
+                    parent.mkdir()
+                    parent.chmod(0o755)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755 if exec_bit else 0o644)
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    out.write(content)
+                    os.fchmod(out.fileno(), 0o755 if exec_bit else 0o644)
+            except Exception:
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+                raise
+    return snap_sha
+
+
+# ---------------------------------------------------------------------------
+# 不走 REST 的可信主干同步（§4.4）
+# ---------------------------------------------------------------------------
+
+
+def default_isolated_git(args: list[str], cwd: Path, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+    clean_env = {
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/nonexistent",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_HTTP_FOLLOW_REDIRECTS": "false",
+        "LANG": "C.UTF-8",
+    }
+    cmd = [args[0], "-c", "http.followRedirects=false", "-c", "credential.helper=", *args[1:]]
+    return subprocess.run(cmd, cwd=str(cwd), env=clean_env, shell=False, capture_output=True, text=True, timeout=timeout)
+
+
+def _ls_remote_main_sha(config: HostConfig, empty_dir: Path, git_runner: Callable[..., subprocess.CompletedProcess[str]]) -> str:
+    url = f"https://github.com/{config.repo}.git"
+    try:
+        proc = git_runner([config.git_bin, "ls-remote", "--refs", url, "refs/heads/main"], cwd=empty_dir, timeout=15.0)
+    except Exception as exc:
+        raise WrapperError("LOCK_UNAVAILABLE", f"git ls-remote 执行失败: {_operation_error(exc)}") from exc
+    if proc.returncode != 0:
+        raise WrapperError("LOCK_UNAVAILABLE", f"git ls-remote 返回非零 ({proc.returncode})")
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        raise WrapperError("LOCK_UNAVAILABLE", f"git ls-remote refs/heads/main 结果不唯一 ({len(lines)} 行)")
+    parts = lines[0].split()
+    if len(parts) != 2 or parts[1] != "refs/heads/main" or not HEX40_RE.fullmatch(parts[0]):
+        raise WrapperError("LOCK_UNAVAILABLE", f"git ls-remote 输出格式被污染或无效: {lines[0]!r}")
+    return parts[0]
+
+
+@dataclasses.dataclass(frozen=True)
+class TrustedMainState:
+    main_sha: str
+    main_deps_hash: str
+    lock_text: str
+
+
+def sync_main_trusted_bundle(
+    config: HostConfig,
+    *,
+    http_get: Callable[..., HttpResponse] = default_https_get,
+    git_runner: Callable[..., subprocess.CompletedProcess[str]] = default_isolated_git,
+) -> TrustedMainState:
+    cache_root = config.state_dir / "trusted-main"
+    probe_dir = config.state_dir / "git-probe"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    probe_dir.mkdir(parents=True, exist_ok=True)
+
+    # 在 exec.lock 内清理被强杀留下的暂存目录，缓存命中时也执行。
+    for old in cache_root.glob("main-*"):
+        if re.fullmatch(r"main-[0-9a-f]{8}-[a-z0-9_]+", old.name) and old.is_dir() and not old.is_symlink():
+            shutil.rmtree(old)
+    main_sha = _ls_remote_main_sha(config, probe_dir, git_runner)
+    sha_dir = cache_root / main_sha
+    marker_file = sha_dir / ".verified.json"
+
+    if marker_file.is_file():
+        try:
+            cached_lock = (sha_dir / LOCK_REL_PATH).read_text(encoding="utf-8")
+            fingerprint.parse_lockfile(cached_lock)
+            cached_deps = fingerprint.compute_fingerprint(sha_dir)
+            return TrustedMainState(main_sha=main_sha, main_deps_hash=cached_deps, lock_text=cached_lock)
+        except Exception:
+            shutil.rmtree(sha_dir, ignore_errors=True)
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=f"main-{main_sha[:8]}-", dir=str(cache_root)))
+    try:
+        fetch_paths = (LOCK_REL_PATH, *fingerprint.REQUIRED_INPUT_PATHS, *fingerprint.OPTIONAL_INPUT_PATHS)
+        for rel_path in fetch_paths:
+            raw_url = f"https://raw.githubusercontent.com/{config.repo}/{main_sha}/{rel_path}"
+            resp = http_get(raw_url, accept="application/octet-stream", timeout=15.0, max_bytes=MAX_RAW_INPUT_BYTES)
+            if rel_path in fingerprint.OPTIONAL_INPUT_PATHS and resp.status == 404:
+                continue
+            if resp.status != 200:
+                raise WrapperError("LOCK_UNAVAILABLE", f"同步主干文件失败 ({rel_path}: HTTP {resp.status})")
+            dst = stage_dir / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(resp.body)
+
+        lock_text = (stage_dir / LOCK_REL_PATH).read_text(encoding="utf-8", errors="strict")
+        fingerprint.parse_lockfile(lock_text)
+        main_deps_hash = fingerprint.compute_fingerprint(stage_dir)
+
+        # 整组校验后再次核查 main 是否漂移
+        confirm_sha = _ls_remote_main_sha(config, probe_dir, git_runner)
+        if confirm_sha != main_sha:
+            raise WrapperError("LOCK_UNAVAILABLE", f"同步主干期间 main 已推进 ({main_sha[:7]} -> {confirm_sha[:7]})")
+
+        (stage_dir / ".verified.json").write_text(
+            json.dumps({"main_sha": main_sha, "deps_hash": main_deps_hash}), encoding="utf-8"
+        )
+        if sha_dir.exists():
+            shutil.rmtree(sha_dir, ignore_errors=True)
+        stage_dir.rename(sha_dir)
+
+        for old in cache_root.iterdir():
+            if old.name != main_sha and HEX40_RE.fullmatch(old.name):
+                shutil.rmtree(old, ignore_errors=True)
+
+        return TrustedMainState(main_sha=main_sha, main_deps_hash=main_deps_hash, lock_text=lock_text)
+    except WrapperError as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise WrapperError("LOCK_UNAVAILABLE", exc.message) from exc
+    except Exception as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise WrapperError("LOCK_UNAVAILABLE", f"主干可信锁同步失败: {_operation_error(exc)}") from exc
+
+
+# ---------------------------------------------------------------------------
+# 参数白名单、输出脱敏、账本与 Docker 隔离运行（§4.3.4–4.3.6, §4.5）
+# ---------------------------------------------------------------------------
+
+
+def validate_run_op(op: str, path: Any, snapshot_dir: Path | None = None) -> str | None:
+    if not isinstance(op, str) or op not in SAFE_OP_SET:
+        raise WrapperError("INVALID_REQUEST", f"不支持的操作 op={op!r}")
+    if op == "test-all":
+        if path is not None:
+            raise WrapperError("INVALID_REQUEST", "test-all 禁止传入 path 参数")
+        if snapshot_dir is not None:
+            test_dir = snapshot_dir / "test"
+            if not test_dir.is_dir():
+                raise WrapperError("INVALID_REQUEST", "快照缺少 test/ 目录")
+            hits = [p for p in sorted(test_dir.iterdir()) if p.name.endswith(".test.js")]
+            if not hits:
+                raise WrapperError("INVALID_REQUEST", "test/ 下不存在 *.test.js 文件")
+            for p in hits:
+                validate_run_op("test-file", f"test/{p.name}", snapshot_dir=snapshot_dir)
+        return None
+
+    if not isinstance(path, str) or not path:
+        raise WrapperError("INVALID_REQUEST", f"{op} 需要提供非空相对 path")
+    if path.startswith("/") or "\\" in path or SHELL_BAD_RE.search(path):
+        raise WrapperError("INVALID_REQUEST", f"非法路径字符: {path!r}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        raise WrapperError("INVALID_REQUEST", f"路径包含控制字符: {path!r}")
+    parts = path.split("/")
+    for part in parts:
+        if not part or part in (".", "..") or part.startswith("-"):
+            raise WrapperError("INVALID_REQUEST", f"非法路径段: {path!r}")
+
+    if op == "js-check" and not path.endswith((".js", ".mjs", ".cjs")):
+        raise WrapperError("INVALID_REQUEST", f"js-check 仅允许 .js/.mjs/.cjs: {path!r}")
+    if op == "py-check" and not path.endswith(".py"):
+        raise WrapperError("INVALID_REQUEST", f"py-check 仅允许 .py: {path!r}")
+    if op == "test-file":
+        m = TEST_FILE_RE.fullmatch(path)
+        if not m or m.group(1).startswith("."):
+            raise WrapperError("INVALID_REQUEST", f"test-file 仅允许 test/ 直属非隐藏 *.test.js: {path!r}")
+
+    if snapshot_dir is not None:
+        cur = snapshot_dir
+        for idx, part in enumerate(parts):
+            cur = cur / part
+            is_last = idx == len(parts) - 1
+            try:
+                st = os.lstat(cur)
+            except OSError as exc:
+                raise WrapperError("INVALID_REQUEST", f"目标路径不存在: {path!r}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise WrapperError("INVALID_REQUEST", f"拒绝目标符号链接: {path!r}")
+            if is_last and not stat.S_ISREG(st.st_mode):
+                raise WrapperError("INVALID_REQUEST", f"目标路径不是普通文件: {path!r}")
+            if not is_last and not stat.S_ISDIR(st.st_mode):
+                raise WrapperError("INVALID_REQUEST", f"中间路径不是目录: {path!r}")
+    return path
+
+
+class DefaultDockerRunner:
+    """实际调用 /usr/bin/docker（固定隔离环境），与测试替身共享同签名。"""
+
+    def __init__(self, docker_bin: str, docker_host: str, docker_config: Path) -> None:
+        self._bin = docker_bin
+        self._env = {
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "DOCKER_HOST": docker_host,
+            "DOCKER_CONFIG": str(docker_config),
+            "LANG": "C.UTF-8",
+        }
+
+    def run(self, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [self._bin, *args],
+            env=self._env,
+            shell=False,
+            capture_output=True,
+            timeout=timeout,
+        )
+
+    def popen(self, args: list[str]) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            [self._bin, *args],
+            env=self._env,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+
+
+def _ledger_dir(state_dir: Path) -> Path:
+    d = state_dir / "ledger"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _tasks_dir(state_dir: Path) -> Path:
+    d = state_dir / "tasks"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _write_ledger(path: Path, data: dict[str, Any]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.replace(path)
+
+
+def run_target(req: dict[str, Any]) -> dict[str, str | None]:
+    op, path = req.get("op"), req.get("path")
+    try:
+        validate_run_op(op, path)
+    except WrapperError:
+        return {"op": op if isinstance(op, str) and op in SAFE_OP_SET else None, "path": None}
+    return {"op": op, "path": diagnostics.clean_text(path, 1024)[0] if path else None}
+
+
+def audit(event: str, **fields: Any) -> None:
+    # 只传固定字段，不记录诊断正文、请求 ID 或原始请求。
+    line = json.dumps({"event": event, **fields}, separators=(",", ":"))
+    try:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+    except OSError:
+        # 日志通道故障不能打断任务回收或改变已核实的退出状态。
+        pass
+
+
+def reconcile_ledgers(
+    config: HostConfig, docker: Any, *, admission: SessionAdmission | None = None, seq: int | None = None,
+) -> list[str]:
+    """在 exec.lock 持锁期内对账所有未关闭任务账本：仅按双标签+task_id 精确清理，不碰无关容器。"""
+    errors: list[str] = []
+    ldir = _ledger_dir(config.state_dir)
+    for entry_path in sorted(ldir.glob("*.json")):
+        try:
+            entry = _strict_json_loads(entry_path.read_bytes(), 65536, label="任务账本")
+        except Exception as exc:
+            errors.append(f"{entry_path.name}: 账本损坏 ({exc})")
+            continue
+        task_id = str(entry.get("task_id") or "")
+        cname = str(entry.get("container_name") or "")
+        cid = entry.get("container_id")
+        task_dir = entry.get("task_dir")
+        if not re.fullmatch(r"[0-9a-f]{16,32}", task_id):
+            errors.append(f"{entry_path.name}: 非法 task_id")
+            continue
+
+        # 只有进入 creating 后才可能存在容器，准备失败无需依赖 Docker 回收快照。
+        if entry.get("state") != "preparing" or cid:
+            targets: list[str] = []
+            if isinstance(cid, str) and cid:
+                targets.append(cid)
+            if cname and cname.startswith("ai-sota-test-"):
+                targets.append(cname)
+
+            # 通过 docker ps -a 按专用标签反查漏记 container_id（例如 create 后未及写回）
+            try:
+                ps = docker.run(
+                    [
+                        "ps",
+                        "-aq",
+                        "--no-trunc",
+                        "--filter",
+                        "label=ai-sota-test.managed=1",
+                        "--filter",
+                        f"label=ai-sota-test.task-id={task_id}",
+                    ],
+                    timeout=10.0,
+                )
+                if ps.returncode != 0:
+                    errors.append(f"{task_id}: docker ps 失败")
+                    continue
+                for found_id in ps.stdout.decode("utf-8", errors="replace").split():
+                    if found_id and found_id not in targets:
+                        targets.append(found_id)
+            except Exception as exc:
+                errors.append(f"{task_id}: docker 不可用 ({exc})")
+                continue
+
+            rm_failed = False
+            for ref in dict.fromkeys(targets):
+                try:
+                    insp = docker.run(["inspect", "--format", "{{json .Config.Labels}}", ref], timeout=10.0)
+                    if insp.returncode != 0:
+                        # 同一容器按 ID 删除后再按名称对账。Docker 29 的缺失提示为小写。
+                        missing = re.fullmatch(
+                            rb"(?:error(?: response from daemon)?: )?no such (?:object|container): "
+                            + re.escape(ref.encode()), insp.stderr.strip(), re.IGNORECASE,
+                        )
+                        if missing:
+                            continue
+                        raise WrapperError("CLEANUP_FAILED", "无法核实容器身份")
+                    labels = json.loads(insp.stdout.decode("utf-8", errors="replace").strip() or "{}")
+                    if not isinstance(labels, dict) or labels.get("ai-sota-test.managed") != "1" or labels.get("ai-sota-test.task-id") != task_id:
+                        errors.append(f"{task_id}: 容器 {ref} 标签与账本不符，拒绝盲删")
+                        rm_failed = True
+                        continue
+                    rm_proc = docker.run(["rm", "-f", ref], timeout=15.0)
+                    if rm_proc.returncode != 0:
+                        errors.append(f"{task_id}: docker rm 失败 ({rm_proc.stderr.decode('utf-8', errors='replace').strip()})")
+                        rm_failed = True
+                except Exception as exc:
+                    errors.append(f"{task_id}: 容器核查清理异常 ({exc})")
+                    rm_failed = True
+
+            if rm_failed:
+                continue
+
+        if isinstance(task_dir, str) and task_dir:
+            try:
+                tpath = Path(task_dir).resolve()
+                root_tasks = _tasks_dir(config.state_dir).resolve()
+                if str(tpath).startswith(str(root_tasks) + os.sep) and tpath.exists():
+                    shutil.rmtree(tpath)
+            except Exception as exc:
+                errors.append(f"{task_id}: 临时目录删除失败 ({exc})")
+                continue
+
+        try:
+            entry_path.with_suffix(".tmp").unlink(missing_ok=True)
+            entry_path.unlink(missing_ok=True)
+        except OSError as exc:
+            errors.append(f"{task_id}: 账本删除失败 ({exc})")
+    audit("cleanup", category="CLEANUP_FAILED" if errors else "OK", errors=len(errors),
+          run_id=admission.run_id if admission else None,
+          run_attempt=admission.run_attempt if admission else None, seq=seq)
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# 会话引擎（串联握手 -> 多次 run / cancel / verify_snapshot -> 回收）
+# ---------------------------------------------------------------------------
+
+
+def _operation_error(exc: Exception) -> str:
+    # 异常正文可能含命令参数或输出，仅报告超时上限或异常类型。
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"操作超时（{exc.timeout} 秒）"
+    return f"操作失败（{type(exc).__name__}）"
+
+
+class BuilderTestEngine:
+    def __init__(
+        self,
+        config: HostConfig,
+        *,
+        http_get: Callable[..., HttpResponse] = default_https_get,
+        git_runner: Callable[..., subprocess.CompletedProcess[str]] = default_isolated_git,
+        docker: Any | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall_now: Callable[[], datetime] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        collector_fn: Callable[..., str] = collect_snapshot,
+        disk_free_fn: Callable[[Path], int] | None = None,
+    ) -> None:
+        self.config = config
+        self.http_get = http_get
+        self.git_runner = git_runner
+        self.docker = docker or DefaultDockerRunner(config.docker_bin, config.docker_host, config.docker_config)
+        self.clock = clock
+        self.wall_now = wall_now
+        self.sleep_fn = sleep_fn
+        self.collector_fn = collector_fn
+        self.disk_free_fn = disk_free_fn or (lambda p: shutil.disk_usage(p).free)
+
+    def _collect(self, dest_snapshot_dir: Path | None) -> str:
+        return self.collector_fn(
+            self.config.checkout_root,
+            dest_snapshot_dir,
+            drop_uid=self.config.allowed_uid,
+            drop_gid=self.config.allowed_gid,
+            max_files=MAX_SNAPSHOT_FILES,
+            max_file_bytes=MAX_SNAPSHOT_FILE_BYTES,
+            max_total_bytes=MAX_SNAPSHOT_TOTAL_BYTES,
+        )
+
+    def _check_resources(self, docker_root: Path) -> None:
+        try:
+            for path, label in ((self.config.state_dir, "任务盘"), (docker_root, "Docker 数据盘")):
+                if not path.is_absolute() or self.disk_free_fn(path) < self.config.min_free_bytes:
+                    raise WrapperError("RESOURCE_UNAVAILABLE", f"{label}不可用或空间不足")
+            mem = re.search(r"^MemAvailable:\s+(\d+) kB$", MEMINFO.read_text(), re.M)
+            if not mem or int(mem[1]) * 1024 < self.config.min_available_bytes:
+                raise WrapperError("RESOURCE_UNAVAILABLE", "宿主可用内存不足或未知")
+            maximum = int((RUNNER_CGROUP / "memory.max").read_text())
+            used = int((RUNNER_CGROUP / "memory.current").read_text())
+            if used < 0 or maximum - used < self.config.min_runner_free_bytes:
+                raise WrapperError("RESOURCE_UNAVAILABLE", "Runner 内存余量不足")
+        except (ValueError, OSError) as exc:
+            raise WrapperError("RESOURCE_UNAVAILABLE", "无法核实磁盘或内存余量") from exc
+
+    def _ensure_image_ready(self, image_digest: str, expected_deps_hash: str) -> None:
+        def inspect_img() -> subprocess.CompletedProcess[bytes]:
+            return self.docker.run(
+                [
+                    "image",
+                    "inspect",
+                    "--format",
+                    '{{.Os}}/{{.Architecture}} {{index .Config.Labels "io.ai-sota.deps-hash"}} {{json .RepoDigests}}',
+                    image_digest,
+                ],
+                timeout=15.0,
+            )
+
+        insp = inspect_img()
+        if insp.returncode != 0:
+            pull = self.docker.run(["pull", image_digest], timeout=PULL_TIMEOUT_SEC)
+            if pull.returncode != 0:
+                msg = pull.stderr.decode("utf-8", errors="replace").strip() or f"exit {pull.returncode}"
+                raise WrapperError("IMAGE_UNAVAILABLE", f"匿名拉取锁定镜像失败: {msg}")
+            insp = inspect_img()
+            if insp.returncode != 0:
+                raise WrapperError("IMAGE_UNAVAILABLE", "拉取后仍无法读取锁定镜像元数据")
+
+        out = insp.stdout.decode("utf-8", errors="replace").strip()
+        parts = out.split(" ", 2)
+        if len(parts) != 3:
+            raise WrapperError("IMAGE_UNAVAILABLE", f"镜像元数据格式异常: {out!r}")
+        platform_str, label_hash, repo_digests_raw = parts
+        if platform_str != "linux/amd64":
+            raise WrapperError("IMAGE_UNAVAILABLE", f"镜像平台不符: {platform_str!r}")
+        if label_hash != expected_deps_hash:
+            raise WrapperError("IMAGE_UNAVAILABLE", f"镜像指纹标记与锁不一致: {label_hash!r} != {expected_deps_hash}")
+        try:
+            digests = json.loads(repo_digests_raw)
+        except Exception as exc:
+            raise WrapperError("IMAGE_UNAVAILABLE", f"镜像 RepoDigests 解析失败: {exc}") from exc
+        if not isinstance(digests, list) or image_digest not in digests:
+            raise WrapperError("IMAGE_UNAVAILABLE", f"镜像 RepoDigests 未命中精确摘要: {image_digest}")
+
+    def _execute_run(
+        self,
+        *,
+        admission: SessionAdmission,
+        seq: int,
+        req: dict[str, Any],
+        peer: PeerBinding,
+        cancel_event: threading.Event,
+    ) -> dict[str, Any]:
+        req_id = req["request_id"]
+        op = req.get("op")
+        path = req.get("path")
+        t0 = self.clock()
+
+        def base_receipt(
+            *,
+            ok: bool,
+            category: str,
+            started: bool = False,
+            exit_code: int | None = None,
+            sig_name: str | None = None,
+            snapshot_sha256: str | None = None,
+            deps_hash: str | None = None,
+            image_digest: str | None = None,
+            summary: str = "",
+            truncated: bool = False,
+            cleanup_error: str | None = None,
+        ) -> dict[str, Any]:
+            summary, cut = diagnostics.clean_text(summary)
+            cleanup, cut_cleanup = diagnostics.clean_text(cleanup_error or "", diagnostics.MAX_CLEANUP_CHARS)
+            return {
+                "type": "run",
+                "ok": ok,
+                "request_id": req_id,
+                "run_id": admission.run_id,
+                "run_attempt": admission.run_attempt,
+                "seq": seq,
+                "builder": admission.builder,
+                "stage": admission.stage,
+                "snapshot_sha256": snapshot_sha256,
+                "deps_hash": deps_hash,
+                "image_digest": image_digest,
+                **run_target(req),
+                "started": started,
+                "exit_code": exit_code,
+                "signal": sig_name,
+                "category": category,
+                "duration_ms": int((self.clock() - t0) * 1000),
+                "truncated": truncated or cut or cut_cleanup,
+                "summary": summary,
+                "cleanup_error": cleanup or None,
+            }
+
+        def check_active() -> None:
+            if cancel_event.is_set():
+                raise WrapperError("CANCELLED", "任务已取消")
+            if not peer.is_alive():
+                raise WrapperError("PEER_EXITED", "对端已退出")
+            if self.clock() >= admission.session_deadline_mono:
+                raise WrapperError("SESSION_EXPIRED", "会话已超时")
+
+        # 基本参数白名单预检
+        try:
+            check_active()
+            allowed_keys = {"type", "request_id", "op", "path"}
+            if set(req.keys()) - allowed_keys:
+                raise WrapperError("INVALID_REQUEST", f"存在未知请求字段: {sorted(set(req.keys()) - allowed_keys)}")
+            validate_run_op(op, path, snapshot_dir=None)
+        except WrapperError as exc:
+            return base_receipt(ok=False, category=exc.category, summary=exc.message)
+
+        self.config.state_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self.config.state_dir / "exec.lock"
+        ledger_file = None
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return base_receipt(ok=False, category="BUSY", summary="当前主机已有另一个活跃测试任务在执行")
+
+            # 先核对 Docker 可用性与历史账本回收
+            try:
+                ping = self.docker.run(["info", "--format", "{{.DockerRootDir}}"], timeout=10.0)
+                if ping.returncode != 0:
+                    raise WrapperError("DOCKER_UNAVAILABLE", "系统 Docker 服务未就绪")
+            except WrapperError as exc:
+                return base_receipt(ok=False, category=exc.category, summary=exc.message)
+            except Exception as exc:
+                return base_receipt(ok=False, category="DOCKER_UNAVAILABLE", summary=f"系统 Docker 检查失败: {exc}")
+
+            reconcile_errs = reconcile_ledgers(self.config, self.docker, admission=admission, seq=seq)
+            if reconcile_errs:
+                return base_receipt(
+                    ok=False,
+                    category="CLEANUP_FAILED",
+                    summary=f"历史遗留任务对账清理失败，暂停止接收新验证: {'; '.join(reconcile_errs)}",
+                )
+
+            try:
+                docker_root = Path(os.fsdecode(ping.stdout.strip()))
+                self._check_resources(docker_root)
+            except WrapperError as exc:
+                return base_receipt(ok=False, category=exc.category, summary=exc.message)
+
+            task_id = secrets.token_hex(12)
+            task_dir = _tasks_dir(self.config.state_dir) / task_id
+            snap_dir = task_dir / "snapshot"
+            snap_sha: str | None = None
+            deps_hash: str | None = None
+            image_digest: str | None = None
+
+            # 先登记任务，再创建快照，进程被强杀时也能对账
+            cname = f"ai-sota-test-{task_id}"
+            ledger_file = _ledger_dir(self.config.state_dir) / f"{task_id}.json"
+            ledger_data: dict[str, Any] = {
+                "task_id": task_id,
+                "container_name": cname,
+                "container_id": None,
+                "task_dir": str(task_dir),
+                "run_id": admission.run_id,
+                "run_attempt": admission.run_attempt,
+                "state": "preparing",
+            }
+            _write_ledger(ledger_file, ledger_data)
+
+            failure_category = "SNAPSHOT_REJECTED"
+            try:
+                check_active()
+                task_dir.mkdir(parents=True, exist_ok=True)
+                snap_sha = self._collect(snap_dir)
+                validate_run_op(op, path, snapshot_dir=snap_dir)
+                deps_hash = fingerprint.compute_fingerprint(snap_dir)
+                failure_category = "LOCK_UNAVAILABLE"
+                check_active()
+                main_state = sync_main_trusted_bundle(self.config, http_get=self.http_get, git_runner=self.git_runner)
+                match = fingerprint.match_dependency_state(
+                    deps_hash,
+                    main_state.main_deps_hash,
+                    lock_text=main_state.lock_text,
+                )
+                image_digest = match.get("image_digest")
+                if match["status"] != "MATCH":
+                    return base_receipt(
+                        ok=False,
+                        category=match["status"],
+                        snapshot_sha256=snap_sha,
+                        deps_hash=deps_hash,
+                        image_digest=image_digest,
+                        summary=f"依赖与可信主干锁不一致 ({match['status']}: {match['reason']})",
+                    )
+                deps_hash = match["deps_hash"]
+                assert isinstance(image_digest, str)
+                check_active()
+                failure_category = "IMAGE_UNAVAILABLE"
+                self._ensure_image_ready(image_digest, deps_hash)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return base_receipt(
+                    ok=False, category=failure_category, snapshot_sha256=snap_sha,
+                    deps_hash=deps_hash, image_digest=image_digest, summary=_operation_error(exc),
+                )
+            except WrapperError as exc:
+                return base_receipt(
+                    ok=False,
+                    category=exc.category,
+                    snapshot_sha256=snap_sha,
+                    deps_hash=deps_hash,
+                    image_digest=image_digest,
+                    summary=exc.message,
+                )
+            except fingerprint.FingerprintError as exc:
+                return base_receipt(
+                    ok=False,
+                    category="DEPENDENCY_MISMATCH",
+                    snapshot_sha256=snap_sha,
+                    summary=f"冻结快照依赖校验失败: {exc}",
+                )
+
+            # 计算本次操作超时：取内部 op 时限与会话总限截止余量的较小者
+            remaining_session = admission.session_deadline_mono - self.clock()
+            if remaining_session <= 1.0:
+                return base_receipt(
+                    ok=False,
+                    category="SESSION_EXPIRED",
+                    snapshot_sha256=snap_sha,
+                    deps_hash=deps_hash,
+                    image_digest=image_digest,
+                    summary="会话已超出单调时钟总时长上限",
+                )
+            op_timeout = min(INTERNAL_OP_TIMEOUTS[op], remaining_session)
+
+            container_id: str | None = None
+            started = False
+            exit_code: int | None = None
+            sig_name: str | None = None
+            category = "CONTAINER_ERROR"
+            summary_text = ""
+            truncated = False
+            cleanup_err: str | None = None
+
+            try:
+                create_args = [
+                    "create",
+                    "--name",
+                    cname,
+                    "--label",
+                    "ai-sota-test.managed=1",
+                    "--label",
+                    f"ai-sota-test.task-id={task_id}",
+                    "--label",
+                    f"ai-sota-test.run-id={admission.run_id}",
+                    "--label",
+                    f"ai-sota-test.run-attempt={admission.run_attempt}",
+                    "--read-only",
+                    "--user",
+                    "1000:1000",
+                    "--network=none",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges:true",
+                    "--restart=no",
+                    "--log-driver=none",
+                    "--cpus",
+                    CONTAINER_CPUS,
+                    "--memory",
+                    CONTAINER_MEMORY,
+                    "--memory-swap",
+                    CONTAINER_MEMORY_SWAP,
+                    "--pids-limit",
+                    CONTAINER_PIDS_LIMIT,
+                    "--mount",
+                    f"type=bind,src={snap_dir},dst=/snapshot,readonly",
+                    "--tmpfs",
+                    CONTAINER_WORK_TMPFS,
+                    "--tmpfs",
+                    CONTAINER_TMP_TMPFS,
+                    image_digest,
+                    op,
+                ]
+                if path is not None:
+                    create_args.append(path)
+
+                check_active()
+                # 采集、主干同步及冷拉期间余量可能变化。
+                self._check_resources(docker_root)
+                ledger_data["state"] = "creating"
+                _write_ledger(ledger_file, ledger_data)
+                cproc = self.docker.run(create_args, timeout=20.0)
+                if cproc.returncode != 0:
+                    raise WrapperError(
+                        "CONTAINER_ERROR",
+                        f"docker create 失败: {cproc.stderr.decode('utf-8', errors='replace').strip()}",
+                    )
+                container_id = cproc.stdout.decode("utf-8", errors="replace").strip().splitlines()[0].strip()
+                ledger_data["container_id"] = container_id
+                ledger_data["state"] = "running"
+                _write_ledger(ledger_file, ledger_data)
+
+                check_active()
+                sproc = self.docker.popen(["start", "-a", container_id])
+                started = True
+                stdout_tail, stderr_tail = bytearray(), bytearray()
+                dropped = threading.Event()
+
+                def drain(stream: Any, target: bytearray) -> None:
+                    if stream is None:
+                        return
+                    try:
+                        while chunk := stream.read(4096):
+                            target.extend(chunk)
+                            if len(target) > MAX_CAPTURED_OUTPUT_BYTES:
+                                del target[:-MAX_CAPTURED_OUTPUT_BYTES]
+                                dropped.set()
+                    finally:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+
+                t_out = threading.Thread(target=drain, args=(sproc.stdout, stdout_tail), daemon=True)
+                t_err = threading.Thread(target=drain, args=(sproc.stderr, stderr_tail), daemon=True)
+                t_out.start()
+                t_err.start()
+
+                op_deadline = min(self.clock() + op_timeout, admission.session_deadline_mono)
+                aborted_reason: str | None = None
+                while True:
+                    if cancel_event.is_set():
+                        aborted_reason = "CANCELLED"
+                        break
+                    if not peer.is_alive():
+                        aborted_reason = "PEER_EXITED"
+                        break
+                    if self.clock() >= op_deadline:
+                        aborted_reason = "TIMEOUT"
+                        break
+                    if sproc.poll() is not None:
+                        break
+                    self.sleep_fn(0.05)
+
+                if aborted_reason is not None:
+                    try:
+                        self.docker.run(["kill", container_id], timeout=10.0)
+                    except Exception:
+                        pass
+                    try:
+                        sproc.kill()
+                    except OSError:
+                        pass
+                    sproc.wait(timeout=5)
+                else:
+                    sproc.wait()
+
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                # 预留 stderr 诊断空间，空闲部分留给 stdout 的末尾断言。
+                err, cut_err = sanitize_test_output(bytes(stderr_tail), max_chars=MAX_SUMMARY_CHARS // 3)
+                out, cut_out = sanitize_test_output(bytes(stdout_tail), max_chars=MAX_SUMMARY_CHARS - len(err) - 1)
+                summary_text = "\n".join(filter(None, (out, err)))
+                truncated = dropped.is_set() or cut_out or cut_err or t_out.is_alive() or t_err.is_alive()
+
+                if aborted_reason is not None:
+                    category = aborted_reason
+                    exit_code = None
+                    sig_name = "SIGKILL"
+                else:
+                    # 从容器检查真实退出状态与 OOMKilled
+                    insp_state = self.docker.run(
+                        ["inspect", "--format", "{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}}", container_id],
+                        timeout=10.0,
+                    )
+                    state = re.fullmatch(rb"exited (true|false) ([0-9]{1,3})", insp_state.stdout.strip())
+                    if insp_state.returncode or state is None or int(state[2]) > 255:
+                        raise WrapperError("CONTAINER_ERROR", "容器终态无法核实")
+                    exit_code = int(state[2])
+                    if state[1] == b"true":
+                        category = "OOM"
+                        sig_name = "SIGKILL"
+                    elif exit_code == 0:
+                        category = "PASS" if sproc.returncode == 0 else "CONTAINER_ERROR"
+                    else:
+                        category = "TEST_FAILED"
+            except WrapperError as exc:
+                category = exc.category
+                summary_text = exc.message
+            except (OSError, subprocess.SubprocessError) as exc:
+                category = "CONTAINER_ERROR"
+                summary_text = _operation_error(exc)
+            finally:
+                leftover = reconcile_ledgers(self.config, self.docker, admission=admission, seq=seq)
+                ledger_file = None
+                if leftover:
+                    cleanup_err = "; ".join(leftover)
+
+            # 执行结束后复核工作区哈希是否已在执行期间发生变化
+            ok = category == "PASS" and cleanup_err is None
+            if category == "PASS":
+                try:
+                    after_sha = self._collect(None)
+                    if after_sha != snap_sha:
+                        category = "SNAPSHOT_STALE"
+                        ok = False
+                except WrapperError as exc:
+                    category = exc.category
+                    ok = False
+            if cleanup_err is not None and category == "PASS":
+                category = "CLEANUP_FAILED"
+                ok = False
+
+            return base_receipt(
+                ok=ok,
+                category=category,
+                started=started,
+                exit_code=exit_code,
+                sig_name=sig_name,
+                snapshot_sha256=snap_sha,
+                deps_hash=deps_hash,
+                image_digest=image_digest,
+                summary=summary_text,
+                truncated=truncated,
+                cleanup_error=cleanup_err,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return base_receipt(ok=False, category="CONTAINER_ERROR", summary=type(exc).__name__)
+        finally:
+            try:
+                if ledger_file is not None:
+                    reconcile_ledgers(self.config, self.docker, admission=admission, seq=seq)
+            finally:
+                os.close(lock_fd)
+
+    def serve_connection(self, inp: Any, out: Any, peer: PeerBinding) -> int:
+        """在单一连接上处理握手、并发请求读取（以支持 run 中取消）、verify_snapshot 与退出回收。"""
+        write_lock = threading.Lock()
+        start = self.clock()
+        budget = RestBudget(HANDSHAKE_REST_MAX_CALLS, start + HANDSHAKE_TIMEOUT_SEC, self.clock)
+        handshake: dict[str, Any] = {}
+
+        def send(obj: dict[str, Any]) -> None:
+            if obj["type"] == "handshake":
+                audit("handshake", ok=obj["ok"], category=obj.get("category", "OK"),
+                      run_id=handshake.get("run_id") if _is_positive_int(handshake.get("run_id")) else None,
+                      run_attempt=handshake.get("run_attempt") if _is_positive_int(handshake.get("run_attempt")) else None,
+                      builder=obj.get("builder"), stage=obj.get("stage"), rest_calls=budget.used,
+                      rate_remaining=budget.remaining, rate_reset=budget.reset_epoch,
+                      duration_ms=int((self.clock() - start) * 1000))
+            elif obj["type"] == "run":
+                fields = {key: obj.get(key) for key in (
+                    "seq", "ok", "snapshot_sha256", "deps_hash", "image_digest", "started",
+                    "exit_code", "signal", "category", "duration_ms", "truncated",
+                )}
+                audit("run", run_id=admission.run_id, run_attempt=admission.run_attempt,
+                      builder=admission.builder, stage=admission.stage, op=obj.get("op"),
+                      path=obj.get("path"), cleanup_failed=bool(obj.get("cleanup_error")), **fields)
+            if "error" in obj:
+                obj["error"], obj["truncated"] = diagnostics.clean_text(obj["error"])
+            raw = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            with write_lock:
+                out.write(raw)
+                out.flush()
+
+        try:
+            reader = RequestReader(inp, self.clock, peer)
+            incoming = reader.receive(MAX_HANDSHAKE_BYTES, budget.deadline_mono)
+            if incoming is None:
+                audit("handshake", ok=False, category="PEER_EXITED", rest_calls=0)
+                return 1
+            handshake = incoming
+            admission = verify_handshake_admission(
+                handshake,
+                self.config,
+                budget=budget,
+                http_get=self.http_get,
+                clock=self.clock,
+                wall_now=self.wall_now,
+                sleep_fn=self.sleep_fn,
+                handshake_start=start,
+            )
+            if self.clock() >= start + HANDSHAKE_TIMEOUT_SEC:
+                raise WrapperError("ADMISSION_UNAVAILABLE", "握手超时")
+            send(
+                {
+                    "type": "handshake",
+                    "ok": True,
+                    "run_id": admission.run_id,
+                    "run_attempt": admission.run_attempt,
+                    "builder": admission.builder,
+                    "stage": admission.stage,
+                    "rest_calls": admission.rest_calls,
+                    "rate_remaining": admission.rate_remaining,
+                    "rate_reset": admission.rate_reset,
+                }
+            )
+        except WrapperError as exc:
+            send({"type": "handshake", "ok": False, "category": exc.category, "error": exc.message})
+            return 1
+        except Exception as exc:
+            send({"type": "handshake", "ok": False, "category": "ADMISSION_UNAVAILABLE", "error": f"握手异常: {type(exc).__name__}"})
+            return 1
+
+        cancel_event = threading.Event()
+        active_lock = threading.Lock()
+        active_state: dict[str, str | None] = {"request_id": None}
+        seq = 0
+        last_tested_sha: str | None = None
+        last_lock = threading.Lock()
+        worker: threading.Thread | None = None
+
+        def run_worker(req_obj: dict[str, Any], my_seq: int) -> None:
+            nonlocal last_tested_sha
+            try:
+                receipt = self._execute_run(
+                    admission=admission,
+                    seq=my_seq,
+                    req=req_obj,
+                    peer=peer,
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:
+                receipt = {
+                    "type": "run", "request_id": req_obj["request_id"], "ok": False,
+                    **run_target(req_obj), "category": "CONTAINER_ERROR", "seq": my_seq, "summary": type(exc).__name__,
+                }
+            if receipt.get("started") and isinstance(receipt.get("snapshot_sha256"), str):
+                with last_lock:
+                    last_tested_sha = receipt["snapshot_sha256"]
+            with active_lock:
+                active_state["request_id"] = None
+                try:
+                    send(receipt)
+                except OSError:
+                    cancel_event.set()
+
+        try:
+            while True:
+                if not peer.is_alive():
+                    cancel_event.set()
+                    break
+                try:
+                    req = reader.receive(MAX_REQUEST_BYTES, admission.session_deadline_mono)
+                except WrapperError as exc:
+                    cancel_event.set()
+                    send({"type": "error", "ok": False, "category": exc.category, "error": exc.message})
+                    break
+                if req is None:
+                    cancel_event.set()
+                    break
+                if not peer.is_alive() or self.clock() >= admission.session_deadline_mono:
+                    cancel_event.set()
+                    send({"type": "error", "ok": False, "category": "SESSION_EXPIRED", "error": "会话已失效或对端已退出"})
+                    break
+
+                msg_type = req.get("type")
+                req_id = req.get("request_id")
+
+                if msg_type == "cancel":
+                    if not isinstance(req_id, str) or not req_id:
+                        send({"type": "error", "ok": False, "category": "INVALID_REQUEST", "error": "cancel 缺少 request_id"})
+                        continue
+                    matched = False
+                    with active_lock:
+                        if active_state["request_id"] == req_id:
+                            cancel_event.set()
+                            matched = True
+                    send(
+                        {
+                            "type": "cancel",
+                            "ok": True,
+                            "request_id": req_id,
+                            "category": "CANCELLED" if matched else "NOT_ACTIVE",
+                        }
+                    )
+                elif msg_type == "verify_snapshot":
+                    with last_lock:
+                        tested_sha = last_tested_sha
+                    try:
+                        cur_sha = self._collect(None)
+                    except WrapperError as exc:
+                        send({"type": "verify_snapshot", "status": "ERROR", "category": exc.category, "error": exc.message})
+                        continue
+                    if tested_sha is None:
+                        send({"type": "verify_snapshot", "status": "NO_TEST", "snapshot_sha256": cur_sha})
+                    elif cur_sha == tested_sha:
+                        send({"type": "verify_snapshot", "status": "MATCH", "snapshot_sha256": cur_sha})
+                    else:
+                        send({"type": "verify_snapshot", "status": "MISMATCH", "snapshot_sha256": cur_sha, "tested_snapshot_sha256": tested_sha})
+                elif msg_type == "run":
+                    if not isinstance(req_id, str) or not req_id or len(req_id) > 128:
+                        send({"type": "error", "ok": False, "category": "INVALID_REQUEST", "error": "缺少有效 request_id"})
+                        continue
+                    with active_lock:
+                        already_active = active_state["request_id"] is not None
+                        if not already_active:
+                            cancel_event.clear()
+                            active_state["request_id"] = req_id
+                    seq += 1
+                    if already_active:
+                        send(
+                            {
+                                "type": "run",
+                                "ok": False,
+                                "request_id": req_id,
+                                "started": False,
+                                "category": "BUSY",
+                                "seq": seq,
+                                **run_target(req),
+                                "duration_ms": 0, "truncated": False,
+                                "summary": "当前会话已有测试正在运行",
+                            }
+                        )
+                        continue
+                    worker = threading.Thread(target=run_worker, args=(req, seq), daemon=True)
+                    worker.start()
+                else:
+                    send({"type": "error", "ok": False, "category": "INVALID_REQUEST", "error": f"未知消息类型: {msg_type!r}"})
+        finally:
+            cancel_event.set()
+            if worker is not None:
+                worker.join(timeout=15.0)
+            peer.close()
+        return 0
+
+
+def run_cleanup_mode(config: HostConfig | None = None, *, docker: Any | None = None, if_idle: bool = False) -> int:
+    cfg = config or HostConfig.production()
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cfg.state_dir / "exec.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if if_idle else 0))
+        except BlockingIOError:
+            if not if_idle:
+                raise
+            audit("cleanup", category="BUSY")
+            return 0
+        d = docker or DefaultDockerRunner(cfg.docker_bin, cfg.docker_host, cfg.docker_config)
+        errs = reconcile_ledgers(cfg, d)
+        return 1 if errs else 0
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args in (["--cleanup"], ["--cleanup-if-idle"]):
+        if os.geteuid() != 0:
+            print("[ai-sota-test] --cleanup 仅允许在 systemd root 服务上下文调用", file=sys.stderr)
+            return 1
+        try:
+            return run_cleanup_mode(if_idle=args == ["--cleanup-if-idle"])
+        except Exception as exc:
+            audit("cleanup", category="CLEANUP_FAILED", reason=type(exc).__name__)
+            return 1
+
+    if args:
+        print("[ai-sota-test] 生产入口不接受命令行参数", file=sys.stderr)
+        return 2
+
+    if os.geteuid() != 0:
+        print("[ai-sota-test] 生产入口必须由 systemd root 模板服务激活", file=sys.stderr)
+        return 1
+
+    try:
+        config = HostConfig.production()
+        peer = inspect_unix_peer(0, config.allowed_uid)
+    except WrapperError as exc:
+        try:
+            err = (json.dumps({"type": "handshake", "ok": False, "category": exc.category, "error": diagnostics.clean_text(exc.message)[0]}, ensure_ascii=False) + "\n").encode("utf-8")
+            os.write(1, err)
+        except OSError:
+            pass
+        audit("handshake", ok=False, category=exc.category, rest_calls=0)
+        return 1
+
+    engine = BuilderTestEngine(config)
+    with os.fdopen(0, "rb", closefd=False) as inp, os.fdopen(1, "wb", closefd=False) as out:
+        return engine.serve_connection(inp, out, peer)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
