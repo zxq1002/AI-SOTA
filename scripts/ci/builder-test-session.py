@@ -39,7 +39,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 # 生产固定路径常量：严禁通过环境变量或参数覆写。
 CONTROL_SOCKET = "/run/ai-sota-test/control.sock"
@@ -468,7 +468,7 @@ def _run_plain_antigravity(
 
 # build_launch(bridge_sock, token_file, python_exec) ->
 #   (launch_cmd, launch_env, stdin_file_or_none, stdout_to_out_file)
-LaunchBuilder = Callable[[str, str, str], tuple[list[str], dict[str, str], str | None, bool]]
+LaunchBuilder = Callable[[str, str, str], tuple[list[str], dict[str, str], Optional[str], bool]]
 CustomSessionRunner = Callable[[str, str, str, Callable[[subprocess.Popen[Any]], None]], int]
 
 
@@ -512,12 +512,13 @@ _PROTECTED_WORKSPACE_NAMES = frozenset({
     ".sensitive-words", "site.local.json",
     "mcp_config.json", "hooks.json", "node_modules",
 })
-_PROTECTED_WORKSPACE_ROOT_PREFIXES = (
-    "node_modules/", "public/vendor/", "dist/", "data/", "backups/", "reports/",
+_PROTECTED_WORKSPACE_PREFIXES = (
+    ".github/", ".githooks/", ".gemini/", ".git/", "scripts/ci/",
+    "deploy/deploy.env", "deploy/site.local.json", "site.local.json", ".sensitive-words",
+    ".tri-agent/", ".tri-agent-artifacts/", "node_modules/",
+    "public/vendor/", "dist/", "data/", "backups/", "reports/",
 )
-_PROTECTED_MOVE_TARGETS = frozenset({
-    "scripts", "deploy", "public", "node_modules", "dist", "data", "backups", "reports",
-})
+_PROTECTED_MOVE_TARGETS = frozenset({"scripts", "deploy", "public"})
 
 
 class _AcpError(Exception):
@@ -586,25 +587,24 @@ def _parse_permission_path(raw_path: Any) -> str | None:
 
 
 def _is_protected_workspace_path(relative: str, *, kind: str = "") -> bool:
-    """拒绝与发布校验对齐的控制面/敏感路径，并拒绝移删受保护目录本身。"""
+    """按发布校验 FORBIDDEN_CODE_PATHS 口径拒绝控制面/敏感路径，精确路径与子路径均拦截。"""
     parts = [part.lower() for part in relative.replace("\\", "/").split("/") if part and part != "."]
     if not parts or ".." in parts:
         return True
     rel = "/".join(parts)
+    if rel == "deploy/deploy.env.example":
+        return False
     for name in parts:
         if (name in _PROTECTED_WORKSPACE_NAMES
                 or name.startswith(".tri-agent")
                 or name == ".env" or name.startswith(".env.")
                 or name.startswith(".sensitive-words")):
             return True
-    if rel.startswith(_PROTECTED_WORKSPACE_ROOT_PREFIXES):
-        return True
-    if (rel == "scripts/ci" or rel.startswith("scripts/ci/")
-            or rel.startswith("deploy/site.local.json")
-            or rel.startswith("site.local.json")):
-        return True
-    # 对齐 FORBIDDEN_CODE_PATHS：deploy/deploy.env 前缀全部拒绝，仅放行显式模板例外。
-    if rel.startswith("deploy/deploy.env") and rel != "deploy/deploy.env.example":
+    for prefix in _PROTECTED_WORKSPACE_PREFIXES:
+        bare = prefix.rstrip("/")
+        if rel == prefix or rel == bare or rel.startswith(prefix):
+            return True
+    if re.search(r"\.(db|db-wal|db-shm|sqlite3?)$", rel, re.IGNORECASE):
         return True
     if kind in ("delete", "move") and len(parts) == 1 and parts[0] in _PROTECTED_MOVE_TARGETS:
         return True
@@ -710,20 +710,21 @@ def _has_command_field(tool_call: dict[str, Any]) -> bool:
     return found
 
 
-def _extract_mcp_identity(raw_input: Any) -> tuple[bool, str, str]:
+def _extract_mcp_identity(raw_input: Any) -> tuple[bool, str, str, bool]:
     if not isinstance(raw_input, dict):
-        return False, "", ""
-    server = tool = ""
-    server_found = tool_found = False
+        return False, "", "", False
+    servers: list[str] = []
+    tools: list[str] = []
     for key, value in raw_input.items():
         norm = _normalize_permission_key(key)
         if norm in _MCP_SERVER_KEYS:
-            server_found = True
-            server = value.strip() if isinstance(value, str) else ""
+            servers.append(value.strip() if isinstance(value, str) else "")
         elif norm in _MCP_TOOL_KEYS:
-            tool_found = True
-            tool = value.strip() if isinstance(value, str) else ""
-    return server_found or tool_found, server, tool
+            tools.append(value.strip() if isinstance(value, str) else "")
+    server = servers[-1] if servers else ""
+    tool = tools[-1] if tools else ""
+    conflict = len(set(servers)) > 1 or len(set(tools)) > 1
+    return bool(servers or tools), server, tool, conflict
 
 
 def _looks_like_mcp_tool_name(raw_name: str) -> bool:
@@ -737,12 +738,14 @@ def _classify_builder_test_tool_call(tool_call: dict[str, Any], kind: str) -> st
     """返回 allow / deny / none；MCP 身份仅接受精确结构化字段或已核实完整工具名。"""
     raw_input = tool_call.get("rawInput")
     raw_name = str(tool_call.get("name") or "").strip()
-    structured, server, tool = _extract_mcp_identity(raw_input)
+    structured, server, tool, conflict = _extract_mcp_identity(raw_input)
     mcp_like_name = _looks_like_mcp_tool_name(raw_name)
     mcp_request = structured or mcp_like_name
     if kind not in ("", "other", "read"):
         return "deny" if mcp_request else "none"
     if structured:
+        if conflict:
+            return "deny"
         matched = server == "ai-sota-test" and tool == "builder_test"
         if raw_name and raw_name not in _BUILDER_TEST_TOOL_NAMES and raw_name not in _MCP_WRAPPER_TOOL_NAMES:
             return "deny"
@@ -1280,19 +1283,25 @@ def _run_antigravity_acp_turn(
             out_fh.write(final_text)
         return 0
     except _AcpError as exc:
-        message = exc.message
         tail = collect_error_tail().strip()
         exit_code = _acp_exception_exit_code(exc, tail)
-        if tail and tail not in message:
-            message = f"{message}\n{tail}"
-        message = _clean_acp_diagnostic(redact(message))
-        _log_acp_event(log_fh, {"event": "error", "error": message})
+        error_text = _clean_acp_diagnostic(redact(exc.message))
+        event: dict[str, Any] = {"event": "acp_error", "exit_code": exit_code, "error": error_text}
+        if tail:
+            stderr_text = _clean_acp_diagnostic(redact(tail))
+            if stderr_text and stderr_text not in error_text:
+                event["stderr"] = stderr_text
+        _log_acp_event(log_fh, event)
         return exit_code
     except Exception as exc:
         tail = collect_error_tail().strip()
-        message = f"{type(exc).__name__}: {exc}" + (f"\n{tail}" if tail else "")
-        message = _clean_acp_diagnostic(redact(message))
-        _log_acp_event(log_fh, {"event": "error", "error": message})
+        error_text = _clean_acp_diagnostic(redact(f"{type(exc).__name__}: {exc}"))
+        event = {"event": "acp_error", "exit_code": 1, "error": error_text}
+        if tail:
+            stderr_text = _clean_acp_diagnostic(redact(tail))
+            if stderr_text and stderr_text not in error_text:
+                event["stderr"] = stderr_text
+        _log_acp_event(log_fh, event)
         return 1
     finally:
         if session is not None:

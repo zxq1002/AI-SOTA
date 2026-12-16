@@ -262,6 +262,135 @@ test('run-agent.sh：Antigravity ACP 认证/限流模式与规范化退出码 10
   }
 });
 
+test('run-agent.sh：Antigravity ACP 混合错误日志经外层分类后保持退出码 1', () => {
+  const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  const dir = mkdtempSync(join(tmpdir(), 'tri-mix-'));
+  try {
+    const control = join(dir, 'control');
+    const work = join(dir, 'work');
+    const prompt = join(dir, 'prompt.md');
+    const out = join(dir, 'out.txt');
+    const binDir = join(dir, '.local', 'bin');
+    const ctrlSock = join(dir, 'control.sock');
+    const mcpFile = join(dir, 'mcp.py');
+    mkdirSync(control, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(prompt, 'fix mixed error');
+    writeFileSync(mcpFile, '# mock mcp\n');
+    // 仅将测试夹具中的固定宿主路径重定向到临时目录，保留真实 run-agent.sh 全流程。
+    const sessionSource = readFileSync(SESSION_SCRIPT, 'utf8')
+      .replaceAll('"/run/ai-sota-test/control.sock"', JSON.stringify(ctrlSock))
+      .replaceAll('"/usr/local/lib/ai-sota-test/mcp.py"', JSON.stringify(mcpFile));
+    writeFileSync(join(control, 'builder-test-session.py'), sessionSource);
+    const runAgentSource = readFileSync(SCRIPT, 'utf8')
+      .replaceAll('/run/ai-sota-test/control.sock', ctrlSock)
+      .replaceAll('/usr/local/lib/ai-sota-test/mcp.py', mcpFile);
+    const runAgentCopy = join(control, 'run-agent.sh');
+    writeFileSync(runAgentCopy, runAgentSource);
+    chmodSync(runAgentCopy, 0o755);
+    const fakeAgy = join(binDir, 'agy');
+    writeFileSync(fakeAgy, String.raw`#!/usr/bin/env python3
+import json, sys, time
+assert sys.argv[1:] == ["acp", "--stdio", "--sandbox", "--include-default-customizations=false"], sys.argv
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+session_id = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method is None:
+        continue
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1,
+              "agentCapabilities": {"sessionCapabilities": {"close": {}}}}})
+    elif method == "session/new":
+        assert any(server.get("name") == "ai-sota-test" for server in params.get("mcpServers") or [])
+        session_id = "sid-mixed"
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": session_id,
+            "configOptions": [{"id": "mode", "category": "mode", "type": "select", "currentValue": "accept-edits",
+                               "options": [{"value": "accept-edits"}]}],
+        }})
+    elif method in ("session/set_config_option", "session/set_mode"):
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sys.stderr.write("Authentication required\n429 rate limit exceeded\n")
+        sys.stderr.flush()
+        time.sleep(0.1)
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "opaque RPC failure"}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}})
+`);
+    chmodSync(fakeAgy, 0o755);
+    const pyDriver = String.raw`
+import json, os, socket, subprocess, sys, threading
+run_agent, fake_agy, work, prompt, out, ctrl_path, home_dir, mcp_path = sys.argv[1:]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(ctrl_path)
+srv.listen(4)
+stop = threading.Event()
+def serve():
+    srv.settimeout(0.2)
+    while not stop.is_set():
+        try:
+            conn, _ = srv.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        with conn:
+            stream = conn.makefile("r", encoding="utf-8")
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                kind = msg.get("type")
+                if kind == "handshake":
+                    conn.sendall((json.dumps({"type": "handshake", "ok": True}) + "\n").encode())
+                elif kind == "verify_snapshot":
+                    conn.sendall((json.dumps({"type": "verify_snapshot", "status": "MATCH", "snapshot_sha256": "b" * 64}) + "\n").encode())
+thread = threading.Thread(target=serve, daemon=True)
+thread.start()
+env = {"HOME": home_dir, "PATH": "/usr/bin:/bin", "LANG": "C", "TRI_AGENT_TIMEOUT_SECONDS": "20"}
+proc = subprocess.run([
+    "bash", run_agent, "antigravity", "builder", prompt, work, out,
+    "--builder-test-stage", "build", "--builder-test-phase", "code",
+    "--builder-test-run-id", "1234", "--builder-test-run-attempt", "1",
+], env=env, capture_output=True, text=True, timeout=30)
+stop.set()
+srv.close()
+assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+assert "AUTH_EXPIRED" not in proc.stderr, proc.stderr
+assert "QUOTA_EXHAUSTED" not in proc.stderr, proc.stderr
+assert "退出码 1" in proc.stderr, proc.stderr
+log_text = open(out + ".log", encoding="utf-8").read()
+events = [json.loads(line) for line in log_text.splitlines() if line.startswith("{")]
+assert any(item.get("event") == "acp_error" and item.get("exit_code") == 1 and item.get("stderr")
+           for item in events), (events, log_text[:2000], proc.stderr)
+assert not any(item.get("event") == "error" for item in events), events
+print("MIXED_RUN_AGENT_OK")
+`;
+    const res = spawnSync('python3', ['-I', '-c', pyDriver, runAgentCopy, fakeAgy, work, prompt, out, ctrlSock, dir, mcpFile], {
+      encoding: 'utf8',
+      timeout: 45000,
+    });
+    assert.equal(res.status, 0, `run-agent.sh 混合错误端到端测试失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
+    assert.match(res.stdout, /MIXED_RUN_AGENT_OK/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('run-agent.sh：Codex 会话失败日志仍正确映射登录失效 10 与限流 11', async (t) => {
   const cases = [
     {
@@ -1340,7 +1469,7 @@ test('builder-test-session.py：Antigravity agy acp 会话注入、隔离 HOME/�
     writeFileSync(prompt, promptText);
     const fakeAgy = join(dir, 'fake_agy.py');
     writeFileSync(fakeAgy, String.raw`#!/usr/bin/env python3
-import json, os, stat, subprocess, sys
+import json, os, stat, subprocess, sys, time
 
 args = sys.argv[1:]
 
@@ -1575,6 +1704,7 @@ try:
             if mode == "mixed_error":
                 sys.stderr.write("Authentication required\n429 rate limit exceeded\n")
                 sys.stderr.flush()
+                time.sleep(0.1)
                 reject(rid, -32603, "opaque RPC failure")
                 continue
             if mode == "stderr_error":
@@ -1720,6 +1850,25 @@ try:
                 "toolCallId": "move-public-dir", "title": "move public", "kind": "move", "name": "move_file",
                 "rawInput": {"Source": work_path("public")},
             })
+            ask_permission("delete-public-vendor-dir", {
+                "toolCallId": "delete-public-vendor-dir", "title": "delete vendor", "kind": "delete", "name": "delete_file",
+                "rawInput": {"Path": work_path("public", "vendor")},
+            })
+            ask_permission("move-public-vendor-dir", {
+                "toolCallId": "move-public-vendor-dir", "title": "move vendor", "kind": "move", "name": "move_file",
+                "rawInput": {"Target": work_path("public", "vendor")},
+            })
+            for call_id, target in [
+                ("edit-dist-exact", work_path("dist")),
+                ("edit-data-exact", work_path("data")),
+                ("edit-backups-exact", work_path("backups")),
+                ("edit-reports-exact", work_path("reports")),
+                ("edit-db-file", work_path("src", "cache.db")),
+            ]:
+                ask_permission(call_id, {
+                    "toolCallId": call_id, "title": call_id, "kind": "edit", "name": "edit_file",
+                    "rawInput": {"TargetFile": target},
+                })
             ask_permission("edit-template-env", {
                 "toolCallId": "edit-template-env", "title": "template env", "kind": "edit", "name": "edit_file",
                 "rawInput": {"TargetFile": work_path("deploy", "deploy.env.example")},
@@ -1768,6 +1917,14 @@ try:
             ask_permission("fetch-spoof-mcp", {
                 "toolCallId": "fetch-spoof-mcp", "title": "fetch mcp", "kind": "fetch", "name": "call_mcp_tool",
                 "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test"},
+            })
+            ask_permission("mcp-conflict-a", {
+                "toolCallId": "mcp-conflict-a", "title": "conflict a", "kind": "other", "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "ai-sota-test", "server": "evil-server", "ToolName": "builder_test"},
+            })
+            ask_permission("mcp-conflict-b", {
+                "toolCallId": "mcp-conflict-b", "title": "conflict b", "kind": "other", "name": "call_mcp_tool",
+                "rawInput": {"server": "evil-server", "ServerName": "ai-sota-test", "ToolName": "builder_test"},
             })
             ask_permission("mcp-prefixed-name", {
                 "toolCallId": "mcp-prefixed-name", "title": "prefixed", "kind": "other",
@@ -2015,9 +2172,11 @@ reject_ids = {
     "edit-deploy-site", "edit-deploy-site-bak", "edit-gemini", "edit-tri-artifacts",
     "edit-scripts-ci", "edit-node-modules", "edit-public-vendor", "edit-root",
     "move-dir-out", "delete-scripts-dir", "move-deploy-dir", "move-public-dir",
+    "delete-public-vendor-dir", "move-public-vendor-dir",
+    "edit-dist-exact", "edit-data-exact", "edit-backups-exact", "edit-reports-exact", "edit-db-file",
     "shell-spoof-mcp", "mcp-with-command", "mcp-bare-name", "mcp-near-name",
     "mcp-structured-wrong-name", "edit-spoof-mcp-valid", "edit-unknown-mcp-path",
-    "edit-mcp-evil-path", "fetch-spoof-mcp",
+    "edit-mcp-evil-path", "fetch-spoof-mcp", "mcp-conflict-a", "mcp-conflict-b",
 }
 perm = dict(report["perm"])
 expected_ids = allow_ids | cancel_ids | reject_ids
@@ -2094,6 +2253,10 @@ rc_mixed = run_session(884, 1, stage="revise")
 assert rc_mixed == 1, rc_mixed
 log_mixed = open(log_f, encoding="utf-8").read()
 assert "opaque RPC failure" in log_mixed and "Authentication required" in log_mixed
+mixed_events = [json.loads(line) for line in log_mixed.splitlines() if line.startswith("{")]
+assert any(item.get("event") == "acp_error" and item.get("exit_code") == 1
+           and item.get("stderr") for item in mixed_events), mixed_events
+assert not any(item.get("event") == "error" for item in mixed_events), mixed_events
 
 # 5) 失败路径脱敏：日志与错误不泄露 acp_home/bridge_dir/bridge.sock/token 路径
 os.environ["TEST_AGY_MODE"] = "stderr_error"

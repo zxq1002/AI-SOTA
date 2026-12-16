@@ -335,7 +335,8 @@ if [ "$code" -ne 0 ]; then
     # Codex 的日志还包含工具输出和所读源码，只用末条 CLI 错误诊断分类。
     combined="$(grep -Ei '^(error:|not logged in([[:space:].]|$))' "$LOG" | tail -n 1 || true)"
   elif [ "$AGENT" = antigravity ]; then
-    # Antigravity 的 stream-json 日志包含工具输出与所读源码，只提取 result/error 事件及非 JSON 诊断行。
+    # Antigravity 的 stream-json 日志包含工具输出与所读源码，只提取 result/error 事件及非 JSON 诊断行；
+    # ACP 会话桥接的 acp_error 事件已按退出码 10/11/1 规范化，不在此二次按 stderr 内容改写分类。
     combined="$(python3 - "$LOG" <<'PY'
 import json
 import sys
