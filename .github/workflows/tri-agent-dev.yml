@@ -259,7 +259,10 @@ jobs:
           extra=()
           [ -f ".tri-agent/revision-request.json" ] && extra+=(--revision ".tri-agent/revision-request.json")
           test_mode="disabled"
-          if [ "$PHASE" = "code" ] && [ "$BUILDER" = "opencode" ] \
+          # 三家 Builder 均支持会话级受控 MCP 注入（Antigravity 按方案 §4.6 增补走 agy acp 会话路径，
+          # 入口未就绪或握手被拒时由 run-agent.sh 回退原 --print 路径）；ci-fix/review/设计阶段保持关闭。
+          if [ "$PHASE" = "code" ] \
+             && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; } \
              && [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
             test_mode="enabled"
           fi
@@ -279,7 +282,7 @@ jobs:
           started=$SECONDS
           code=0
           extra_args=()
-          if [ "$PHASE" = "code" ] && [ "$BUILDER" = "opencode" ]; then
+          if [ "$PHASE" = "code" ] && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; }; then
             extra_args+=(--builder-test-stage build --builder-test-phase "$PHASE" --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "${GITHUB_RUN_ATTEMPT:-1}")
           fi
           bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/builder.out" ${extra_args[@]+"${extra_args[@]}"} || code=$?
@@ -1017,7 +1020,10 @@ jobs:
           template="$RUNNER_TEMP/control/design.md"
           [ "$PHASE" = "code" ] && template="$RUNNER_TEMP/control/dev.md"
           test_mode="disabled"
-          if [ "$PHASE" = "code" ] && [ "$BUILDER" = "opencode" ] \
+          # 三家 Builder 均支持会话级受控 MCP 注入（Antigravity 按方案 §4.6 增补走 agy acp 会话路径，
+          # 入口未就绪或握手被拒时由 run-agent.sh 回退原 --print 路径）；ci-fix/review/设计阶段保持关闭。
+          if [ "$PHASE" = "code" ] \
+             && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; } \
              && [ -S "/run/ai-sota-test/control.sock" ] && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ]; then
             test_mode="enabled"
           fi
@@ -1038,7 +1044,7 @@ jobs:
           started=$SECONDS
           code=0
           extra_args=()
-          if [ "$PHASE" = "code" ] && [ "$BUILDER" = "opencode" ]; then
+          if [ "$PHASE" = "code" ] && { [ "$BUILDER" = "opencode" ] || [ "$BUILDER" = "codex" ] || [ "$BUILDER" = "antigravity" ]; }; then
             extra_args+=(--builder-test-stage revise --builder-test-phase "$PHASE" --builder-test-run-id "$GITHUB_RUN_ID" --builder-test-run-attempt "${GITHUB_RUN_ATTEMPT:-1}")
           fi
           bash "$RUNNER_TEMP/control/run-agent.sh" "$BUILDER" builder ".tri-agent/prompt.md" "$GITHUB_WORKSPACE" ".tri-agent/revise.out" ${extra_args[@]+"${extra_args[@]}"} || code=$?

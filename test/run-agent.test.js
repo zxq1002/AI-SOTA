@@ -220,6 +220,215 @@ test('run-agent.sh：stdout 中的限流输出归类为退出码 11', () => {
   }
 });
 
+test('run-agent.sh：Antigravity ACP 认证/限流模式与规范化退出码 10/11 正确归类', async (t) => {
+  const cases = [
+    {
+      name: 'Authentication required 归类为退出码 10',
+      log: JSON.stringify({ event: 'error', error: 'Authentication required' }),
+      exitCode: 1,
+      status: 10,
+      diagnostic: /AUTH_EXPIRED/,
+    },
+    {
+      name: 'RESOURCE_EXHAUSTED 归类为退出码 11',
+      log: JSON.stringify({ event: 'error', error: 'RESOURCE_EXHAUSTED' }),
+      exitCode: 1,
+      status: 11,
+      diagnostic: /QUOTA_EXHAUSTED/,
+    },
+    {
+      name: '桥接层规范化的退出码 10 直接沿用为 AUTH_EXPIRED',
+      log: JSON.stringify({ event: 'error', error: 'opaque failure' }),
+      exitCode: 10,
+      status: 10,
+      diagnostic: /AUTH_EXPIRED/,
+    },
+    {
+      name: '桥接层规范化的退出码 11 直接沿用为 QUOTA_EXHAUSTED',
+      log: JSON.stringify({ event: 'error', error: 'opaque failure' }),
+      exitCode: 11,
+      status: 11,
+      diagnostic: /QUOTA_EXHAUSTED/,
+    },
+  ];
+  for (const { name, log, exitCode, status, diagnostic } of cases) {
+    await t.test(name, (subtest) => {
+      const fixture = setupAgent(`cat >/dev/null\ncat <<'LOG'\n${log}\nLOG\nexit ${exitCode}`);
+      subtest.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+      const result = run(fixture);
+      assert.equal(result.status, status, result.stderr);
+      assert.match(result.stderr, diagnostic);
+    });
+  }
+});
+
+test('run-agent.sh：Antigravity ACP 混合错误日志经外层分类后保持退出码 1', () => {
+  const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  const dir = mkdtempSync(join(tmpdir(), 'tri-mix-'));
+  try {
+    const control = join(dir, 'control');
+    const work = join(dir, 'work');
+    const prompt = join(dir, 'prompt.md');
+    const out = join(dir, 'out.txt');
+    const binDir = join(dir, '.local', 'bin');
+    const ctrlSock = join(dir, 'control.sock');
+    const mcpFile = join(dir, 'mcp.py');
+    mkdirSync(control, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(prompt, 'fix mixed error');
+    writeFileSync(mcpFile, '# mock mcp\n');
+    // 仅将测试夹具中的固定宿主路径重定向到临时目录，保留真实 run-agent.sh 全流程。
+    const sessionSource = readFileSync(SESSION_SCRIPT, 'utf8')
+      .replaceAll('"/run/ai-sota-test/control.sock"', JSON.stringify(ctrlSock))
+      .replaceAll('"/usr/local/lib/ai-sota-test/mcp.py"', JSON.stringify(mcpFile));
+    writeFileSync(join(control, 'builder-test-session.py'), sessionSource);
+    const runAgentSource = readFileSync(SCRIPT, 'utf8')
+      .replaceAll('/run/ai-sota-test/control.sock', ctrlSock)
+      .replaceAll('/usr/local/lib/ai-sota-test/mcp.py', mcpFile);
+    const runAgentCopy = join(control, 'run-agent.sh');
+    writeFileSync(runAgentCopy, runAgentSource);
+    chmodSync(runAgentCopy, 0o755);
+    const fakeAgy = join(binDir, 'agy');
+    writeFileSync(fakeAgy, String.raw`#!/usr/bin/env python3
+import json, sys, time
+assert sys.argv[1:] == ["acp", "--stdio", "--sandbox", "--include-default-customizations=false"], sys.argv
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+session_id = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method is None:
+        continue
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1,
+              "agentCapabilities": {"sessionCapabilities": {"close": {}}}}})
+    elif method == "session/new":
+        assert any(server.get("name") == "ai-sota-test" for server in params.get("mcpServers") or [])
+        session_id = "sid-mixed"
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": session_id,
+            "configOptions": [{"id": "mode", "category": "mode", "type": "select", "currentValue": "accept-edits",
+                               "options": [{"value": "accept-edits"}]}],
+        }})
+    elif method in ("session/set_config_option", "session/set_mode"):
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sys.stderr.write("Authentication required\n429 rate limit exceeded\n")
+        sys.stderr.flush()
+        time.sleep(0.1)
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "opaque RPC failure"}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}})
+`);
+    chmodSync(fakeAgy, 0o755);
+    const pyDriver = String.raw`
+import json, os, socket, subprocess, sys, threading
+run_agent, fake_agy, work, prompt, out, ctrl_path, home_dir, mcp_path = sys.argv[1:]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(ctrl_path)
+srv.listen(4)
+stop = threading.Event()
+def serve():
+    srv.settimeout(0.2)
+    while not stop.is_set():
+        try:
+            conn, _ = srv.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        with conn:
+            stream = conn.makefile("r", encoding="utf-8")
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                kind = msg.get("type")
+                if kind == "handshake":
+                    conn.sendall((json.dumps({"type": "handshake", "ok": True}) + "\n").encode())
+                elif kind == "verify_snapshot":
+                    conn.sendall((json.dumps({"type": "verify_snapshot", "status": "MATCH", "snapshot_sha256": "b" * 64}) + "\n").encode())
+thread = threading.Thread(target=serve, daemon=True)
+thread.start()
+env = {"HOME": home_dir, "PATH": "/usr/bin:/bin", "LANG": "C", "TRI_AGENT_TIMEOUT_SECONDS": "20"}
+proc = subprocess.run([
+    "bash", run_agent, "antigravity", "builder", prompt, work, out,
+    "--builder-test-stage", "build", "--builder-test-phase", "code",
+    "--builder-test-run-id", "1234", "--builder-test-run-attempt", "1",
+], env=env, capture_output=True, text=True, timeout=30)
+stop.set()
+srv.close()
+assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+assert "AUTH_EXPIRED" not in proc.stderr, proc.stderr
+assert "QUOTA_EXHAUSTED" not in proc.stderr, proc.stderr
+assert "退出码 1" in proc.stderr, proc.stderr
+log_text = open(out + ".log", encoding="utf-8").read()
+events = [json.loads(line) for line in log_text.splitlines() if line.startswith("{")]
+assert any(item.get("event") == "acp_error" and item.get("exit_code") == 1 and item.get("stderr")
+           for item in events), (events, log_text[:2000], proc.stderr)
+assert not any(item.get("event") == "error" for item in events), events
+print("MIXED_RUN_AGENT_OK")
+`;
+    const res = spawnSync('python3', ['-I', '-c', pyDriver, runAgentCopy, fakeAgy, work, prompt, out, ctrlSock, dir, mcpFile], {
+      encoding: 'utf8',
+      timeout: 45000,
+    });
+    assert.equal(res.status, 0, `run-agent.sh 混合错误端到端测试失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
+    assert.match(res.stdout, /MIXED_RUN_AGENT_OK/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('run-agent.sh：Codex 会话失败日志仍正确映射登录失效 10 与限流 11', async (t) => {
+  const cases = [
+    {
+      name: '会话日志 Not logged in 映射退出码 10',
+      line: 'Not logged in',
+      exitCode: 7,
+      status: 10,
+      diagnostic: /AUTH_EXPIRED/,
+    },
+    {
+      name: '会话日志 usage limit 与 429 映射退出码 11',
+      line: 'ERROR: You’ve hit your usage limit. 429 rate limit exceeded',
+      exitCode: 1,
+      status: 11,
+      diagnostic: /QUOTA_EXHAUSTED/,
+    },
+  ];
+  for (const { name, line, exitCode, status, diagnostic } of cases) {
+    await t.test(name, (subtest) => {
+      const fixture = setupAgent(`cat >/dev/null\ncat >&2 <<'LOG'\n${line}\nLOG\nexit ${exitCode}`, 'codex');
+      subtest.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+      const result = spawnSync('bash', [
+        SCRIPT, 'codex', 'builder', fixture.prompt, fixture.work, fixture.out,
+        '--builder-test-stage', 'build',
+        '--builder-test-phase', 'code',
+        '--builder-test-run-id', '1234',
+        '--builder-test-run-attempt', '1',
+      ], {
+        env: { HOME: fixture.dir, PATH: '/usr/bin:/bin', LANG: 'C', TRI_AGENT_TIMEOUT_SECONDS: '10' },
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+      assert.equal(result.status, status, result.stderr);
+      assert.match(result.stderr, diagnostic);
+    });
+  }
+});
+
 test('run-agent.sh：Codex 按末条 CLI 错误分类，忽略工具输出中的状态码', async (t) => {
   const cases = [
     {
@@ -343,51 +552,97 @@ test('run-agent.sh：antigravity reviewer 注入只读命令白名单，builder 
 test('run-agent.sh：支持平铺与子目录控制布局及旧部署缺少会话桥接时安全回退', () => {
   const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
   for (const layout of ['flat', 'nested', 'missing']) {
-    const dir = mkdtempSync(join(tmpdir(), `tri-run-agent-${layout}-`));
-    try {
-      const binDir = join(dir, '.local', 'bin');
-      const controlDir = join(dir, 'control');
-      const workDir = join(dir, 'work');
-      const prompt = join(dir, 'prompt.md');
-      const out = join(dir, 'out.txt');
-      mkdirSync(binDir, { recursive: true });
-      mkdirSync(controlDir, { recursive: true });
-      mkdirSync(workDir, { recursive: true });
-      writeFileSync(prompt, 'implement feature');
-      const fakeOpencode = join(binDir, 'opencode');
-      writeFileSync(fakeOpencode, `#!/bin/sh
+    for (const provider of ['opencode', 'codex', 'antigravity']) {
+      const dir = mkdtempSync(join(tmpdir(), `tri-run-agent-${layout}-${provider}-`));
+      try {
+        const binDir = join(dir, '.local', 'bin');
+        const controlDir = join(dir, 'control');
+        const workDir = join(dir, 'work');
+        const prompt = join(dir, 'prompt.md');
+        const out = join(dir, 'out.txt');
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(controlDir, { recursive: true });
+        mkdirSync(workDir, { recursive: true });
+        writeFileSync(prompt, 'implement feature');
+        if (provider === 'opencode') {
+          const fakeOpencode = join(binDir, 'opencode');
+          writeFileSync(fakeOpencode, `#!/bin/sh
 printf '%s\\n' "$OPENCODE_CONFIG_CONTENT" > "$PWD/captured-config.json"
 printf '%s\\n' "$*" > "$PWD/captured-args.txt"
 printf 'ok\\n'
 `);
-      chmodSync(fakeOpencode, 0o755);
-      const runAgentCopy = join(controlDir, 'run-agent.sh');
-      copyFileSync(SCRIPT, runAgentCopy);
-      chmodSync(runAgentCopy, 0o755);
-      if (layout === 'flat') {
-        copyFileSync(SESSION_SCRIPT, join(controlDir, 'builder-test-session.py'));
-      } else if (layout === 'nested') {
-        mkdirSync(join(controlDir, 'scripts/ci'), { recursive: true });
-        copyFileSync(SESSION_SCRIPT, join(controlDir, 'scripts/ci/builder-test-session.py'));
-      }
+          chmodSync(fakeOpencode, 0o755);
+        } else if (provider === 'codex') {
+          const fakeCodex = join(binDir, 'codex');
+          writeFileSync(fakeCodex, `#!/bin/sh
+if [ "$1" = "exec" ]; then
+  printf '%s\\n' "$@" > "$PWD/captured-args.txt"
+  cat > "$PWD/captured-stdin.txt"
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-o" ]; then printf 'codex-ok\\n' > "$2"; shift 2; continue; fi
+    shift
+  done
+fi
+`);
+          chmodSync(fakeCodex, 0o755);
+        } else {
+          const fakeAgy = join(binDir, 'agy');
+          writeFileSync(fakeAgy, `#!/bin/sh
+printf '%s\\n' "$@" > "$PWD/captured-args.txt"
+cat >/dev/null
+printf '%s\\n' '${agyResult()}' | tee "$PWD/captured-agy-result.json"
+`);
+          chmodSync(fakeAgy, 0o755);
+        }
+        const runAgentCopy = join(controlDir, 'run-agent.sh');
+        copyFileSync(SCRIPT, runAgentCopy);
+        chmodSync(runAgentCopy, 0o755);
+        if (layout === 'flat') {
+          copyFileSync(SESSION_SCRIPT, join(controlDir, 'builder-test-session.py'));
+        } else if (layout === 'nested') {
+          mkdirSync(join(controlDir, 'scripts/ci'), { recursive: true });
+          copyFileSync(SESSION_SCRIPT, join(controlDir, 'scripts/ci/builder-test-session.py'));
+        }
 
-      const result = spawnSync('bash', [
-        runAgentCopy, 'opencode', 'builder', prompt, workDir, out,
-        '--builder-test-stage', 'build',
-        '--builder-test-phase', 'code',
-        '--builder-test-run-id', '1234',
-        '--builder-test-run-attempt', '1',
-      ], {
-        env: { HOME: dir, PATH: '/usr/bin:/bin', LANG: 'C', TRI_AGENT_TIMEOUT_SECONDS: '10' },
-        encoding: 'utf8',
-        timeout: 20000,
-      });
-      assert.equal(result.status, 0, `${layout}: ${result.stderr}`);
-      const cfg = JSON.parse(readFileSync(join(workDir, 'captured-config.json'), 'utf8'));
-      assert.equal(cfg.mcp, undefined);
-      assert.ok(cfg.permissions.some((p) => p.action === 'shell' && p.effect === 'deny'));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+        const result = spawnSync('bash', [
+          runAgentCopy, provider, 'builder', prompt, workDir, out,
+          '--builder-test-stage', 'build',
+          '--builder-test-phase', 'code',
+          '--builder-test-run-id', '1234',
+          '--builder-test-run-attempt', '1',
+        ], {
+          env: { HOME: dir, PATH: '/usr/bin:/bin', LANG: 'C', TRI_AGENT_TIMEOUT_SECONDS: '10' },
+          encoding: 'utf8',
+          timeout: 20000,
+        });
+        assert.equal(result.status, 0, `${layout}/${provider}: ${result.stderr}`);
+        if (provider === 'opencode') {
+          const cfg = JSON.parse(readFileSync(join(workDir, 'captured-config.json'), 'utf8'));
+          assert.equal(cfg.mcp, undefined);
+          assert.ok(cfg.permissions.some((p) => p.action === 'shell' && p.effect === 'deny'));
+        } else if (provider === 'codex') {
+          const args = readFileSync(join(workDir, 'captured-args.txt'), 'utf8').trim().split('\n');
+          assert.equal(args[0], 'exec');
+          assert.equal(args[args.indexOf('--sandbox') + 1], 'workspace-write');
+          assert.equal(args.includes('--ignore-user-config'), false);
+          assert.equal(args.some((arg) => arg.includes('mcp_servers')), false);
+          assert.equal(readFileSync(join(workDir, 'captured-stdin.txt'), 'utf8'), 'implement feature');
+          assert.equal(readFileSync(out, 'utf8'), 'codex-ok\n');
+        } else {
+          const agyArgs = readFileSync(join(workDir, 'captured-args.txt'), 'utf8').trim().split('\n');
+          assert.ok(agyArgs.includes('--print='));
+          assert.equal(agyArgs.includes('acp'), false);
+          assert.equal(agyArgs[agyArgs.indexOf('--mode') + 1], 'accept-edits');
+          assert.ok(agyArgs.includes('--sandbox'));
+          assert.equal(agyArgs.includes('--dangerously-skip-permissions'), false);
+          assert.equal(agyArgs.some((arg) => arg.includes('mcp')), false);
+          const resultLine = JSON.parse(readFileSync(join(workDir, 'captured-agy-result.json'), 'utf8'));
+          assert.equal(resultLine.result.response, 'ready');
+          assert.equal(readFileSync(out, 'utf8'), 'ready');
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   }
 
@@ -400,6 +655,35 @@ printf 'ok\\n'
       timeout: 10000,
     });
     assert.equal(badArg.status, 2);
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test('run-agent.sh：Antigravity 入口未就绪时保持原 --print 沙箱参数与无 MCP 路径', () => {
+  const fixture = setupAgent(
+    `printf '%s\\n' "$@" > "$PWD/captured-args.txt"\ncat >/dev/null\nprintf '%s\\n' '${agyResult()}'`,
+    'agy',
+  );
+  try {
+    const result = spawnSync('bash', [
+      SCRIPT, 'antigravity', 'builder', fixture.prompt, fixture.work, fixture.out,
+      '--builder-test-stage', 'build',
+      '--builder-test-phase', 'code',
+      '--builder-test-run-id', '1234',
+      '--builder-test-run-attempt', '1',
+    ], {
+      env: { HOME: fixture.dir, PATH: '/usr/bin:/bin', LANG: 'C', TRI_AGENT_TIMEOUT_SECONDS: '10' },
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const args = readFileSync(join(fixture.work, 'captured-args.txt'), 'utf8').trim().split('\n');
+    assert.equal(args[args.indexOf('--mode') + 1], 'accept-edits');
+    assert.ok(args.includes('--sandbox'));
+    assert.equal(args.includes('--dangerously-skip-permissions'), false);
+    assert.equal(args.includes('--settings'), false);
+    assert.equal(args.some((arg) => arg.includes('mcp')), false);
   } finally {
     rmSync(fixture.dir, { recursive: true, force: true });
   }
@@ -758,4 +1042,1293 @@ sys.stdout.write("fallback-ok")
     ),
   );
   assert.match(pyRes.stderr, /category=ADMISSION_DENIED.*降级/);
+});
+
+test('builder-test-session.py：Codex exec 注入唯一受控 MCP 配置、真实编辑复跑、旧回执失效与握手拒绝回退', () => {
+  const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  const MCP_PATH = new URL('../scripts/builder-test/mcp.py', import.meta.url).pathname;
+  const dir = mkdtempSync(join(tmpdir(), 'tri-codex-session-'));
+  try {
+    const work = join(dir, 'work');
+    const rtemp = join(dir, 'rtemp');
+    mkdirSync(join(work, 'src'), { recursive: true });
+    mkdirSync(rtemp, { recursive: true });
+    const initialSource = 'export const value = 1;\n';
+    writeFileSync(join(work, 'src', 'app.js'), initialSource);
+    const promptText = 'fix the failing test';
+    const prompt = join(dir, 'prompt.md');
+    const out = join(dir, 'codex.out');
+    const log = join(dir, 'codex.log');
+    const bridgeLog = join(dir, 'bridge-dir.txt');
+    const ctrlSock = join(dir, 'control.sock');
+    writeFileSync(prompt, promptText);
+    const fakeCodex = join(dir, 'fake_codex.py');
+    writeFileSync(fakeCodex, String.raw`#!/usr/bin/env python3
+import json, os, subprocess, sys
+argv = sys.argv[1:]
+assert argv[0] == "exec", argv
+if os.environ.get("TEST_CODEX_PLAIN") == "1":
+    assert "--ignore-user-config" not in argv
+    assert not any("mcp_servers" in arg for arg in argv)
+    assert sys.stdin.buffer.read().decode("utf-8") == os.environ["TEST_CODEX_PROMPT"]
+    with open(argv[argv.index("-o") + 1], "w", encoding="utf-8") as fh:
+        fh.write("fallback-codex-ok")
+    sys.exit(0)
+if os.environ.get("TEST_CODEX_FAIL") == "login":
+    sys.stderr.write("Not logged in\n")
+    sys.exit(7)
+if os.environ.get("TEST_CODEX_FAIL") == "quota":
+    sys.stderr.write("429 rate limit exceeded\n")
+    sys.exit(1)
+assert argv.count("--ignore-user-config") == 1
+assert "--sandbox" in argv and argv[argv.index("--sandbox") + 1] == "workspace-write"
+assert "-m" in argv and argv[argv.index("-m") + 1] == "codex-test"
+overrides = {}
+index = 0
+while index < len(argv):
+    if argv[index] == "-c":
+        key, value = argv[index + 1].split("=", 1)
+        assert key not in overrides
+        overrides[key] = value
+        index += 2
+    else:
+        index += 1
+prefix = "mcp_servers.ai-sota-test."
+keys = {key[len(prefix):] for key in overrides if key.startswith(prefix)}
+assert keys == {"command", "args", "env", "startup_timeout_sec", "tool_timeout_sec"}, keys
+assert set(overrides) == {"model_reasoning_effort"} | {prefix + key for key in keys}, overrides.keys()
+assert overrides["model_reasoning_effort"] == '"high"'
+assert json.loads(overrides[prefix + "command"]) == sys.executable
+assert json.loads(overrides[prefix + "args"]) == ["-I", os.environ["TEST_CODEX_MCP"]]
+assert overrides[prefix + "startup_timeout_sec"] == "10"
+assert overrides[prefix + "tool_timeout_sec"] == "1500"
+env_val = overrides[prefix + "env"]
+def extract_env(key, text):
+    marker = key + "="
+    offset = text.index(marker) + len(marker)
+    value, _ = json.JSONDecoder().raw_decode(text[offset:])
+    return value
+bridge = extract_env("AI_SOTA_TEST_BRIDGE", env_val)
+token_file = extract_env("AI_SOTA_TEST_TOKEN_FILE", env_val)
+assert bridge.startswith("/") and token_file.startswith("/")
+assert not os.path.realpath(bridge).startswith(os.path.realpath(os.getcwd()) + os.sep)
+assert sys.stdin.buffer.read().decode("utf-8") == os.environ["TEST_CODEX_PROMPT"]
+with open(os.environ["TEST_CODEX_BRIDGE_LOG"], "w", encoding="utf-8") as fh:
+    fh.write(os.path.dirname(bridge))
+server_env = os.environ.copy()
+server_env["AI_SOTA_TEST_BRIDGE"] = bridge
+server_env["AI_SOTA_TEST_TOKEN_FILE"] = token_file
+p = subprocess.Popen([sys.executable, "-I", os.environ["TEST_CODEX_MCP"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=server_env)
+def rpc(obj):
+    p.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+    p.stdin.flush()
+    line = p.stdout.readline()
+    assert line, p.stderr.read().decode("utf-8", "replace")
+    return json.loads(line.decode("utf-8"))
+init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+assert init["result"]["serverInfo"]["name"] == "ai-sota-test"
+p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+p.stdin.flush()
+tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+assert [tool["name"] for tool in tools["result"]["tools"]] == ["builder_test"]
+test_args = {"op": "test-file", "path": "test/a.test.js"}
+source_path = os.path.join(os.environ["TEST_WORKDIR"], "src", "app.js")
+r_fail = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "builder_test", "arguments": test_args}})
+assert r_fail["result"]["isError"] is True
+fail_receipt = r_fail["result"]["structuredContent"]
+assert fail_receipt["category"] == "TEST_FAILED"
+snap_fail = fail_receipt["snapshot_sha256"]
+assert isinstance(snap_fail, str) and len(snap_fail) == 64
+with open(source_path, "w", encoding="utf-8") as fh:
+    fh.write("export const value = 2; // FIXED\n")
+r_pass = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "builder_test", "arguments": test_args}})
+assert r_pass["result"]["isError"] is False
+pass_receipt = r_pass["result"]["structuredContent"]
+assert pass_receipt["category"] == "PASS"
+snap_pass = pass_receipt["snapshot_sha256"]
+assert isinstance(snap_pass, str) and len(snap_pass) == 64 and snap_pass != snap_fail
+assert bridge not in r_pass["result"]["content"][0]["text"]
+if os.environ.get("TEST_CODEX_STALE_EDIT") == "1":
+    with open(source_path, "w", encoding="utf-8") as fh:
+        fh.write("export const value = 3; // FIXED again\n")
+p.stdin.close()
+assert p.wait(timeout=10) == 0
+with open(argv[argv.index("-o") + 1], "w", encoding="utf-8") as fh:
+    fh.write("codex-session-ok\n")
+`);
+    chmodSync(fakeCodex, 0o755);
+
+    const pyDriver = String.raw`
+import hashlib, importlib.util, json, os, socket, sys, threading
+script_path, mcp_path, fake_codex, work, rtemp, prompt, out_f, log_f, bridge_log, ctrl_path, prompt_text = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("bts", script_path)
+bts = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bts)
+
+try:
+    bts.build_codex_session_cmd(["codex", "review"], [])
+    raise AssertionError("非 exec 子命令必须拒绝")
+except ValueError:
+    pass
+sample = bts.build_codex_mcp_args("/usr/local/lib/ai-sota-test/mcp.py", "/tmp/bridge.sock", "/tmp/token", "/usr/bin/python3")
+assert sample.count("--ignore-user-config") == 1
+config_keys = [arg.split("=", 1)[0] for arg in sample if "=" in arg]
+assert len(config_keys) == 5 and all(key.startswith("mcp_servers.ai-sota-test.") for key in config_keys), config_keys
+combined = bts.build_codex_session_cmd(
+    ["codex", "exec", "--sandbox", "workspace-write", "-c", 'model_reasoning_effort="high"',
+     "-m", "codex-test", "-o", "out", "-"],
+    sample,
+)
+assert combined[0:2] == ["codex", "exec"]
+assert combined.count("-c") == 6, combined
+assert 'model_reasoning_effort="high"' in combined
+assert combined[combined.index("-m") + 1] == "codex-test"
+assert combined[combined.index("-o") + 1] == "out"
+
+def workspace_sha(root):
+    digest = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            digest.update(rel.encode("utf-8") + b"\0")
+            with open(path, "rb") as fh:
+                digest.update(fh.read())
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+def write_source(text):
+    with open(os.path.join(work, "src", "app.js"), "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+initial_source = "export const value = 1;\n"
+recorded = []
+outcomes = []
+last_run = {"sha": None}
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(ctrl_path)
+srv.listen(4)
+stop_srv = threading.Event()
+
+def serve():
+    srv.settimeout(0.2)
+    while not stop_srv.is_set():
+        try:
+            conn, _ = srv.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        with conn:
+            stream = conn.makefile("r", encoding="utf-8")
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                recorded.append(msg)
+                kind = msg.get("type")
+                if kind == "handshake":
+                    if msg.get("run_id") == 999:
+                        resp = {"type": "handshake", "ok": False, "category": "ADMISSION_DENIED"}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                        break
+                    last_run["sha"] = None
+                    resp = {"type": "handshake", "ok": True}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif kind == "run":
+                    sha = workspace_sha(work)
+                    with open(os.path.join(work, "src", "app.js"), encoding="utf-8") as fh:
+                        content = fh.read()
+                    passed = "FIXED" in content
+                    last_run["sha"] = sha
+                    category = "PASS" if passed else "TEST_FAILED"
+                    outcomes.append(("run", passed, sha, category))
+                    resp = {
+                        "type": "run",
+                        "ok": passed,
+                        "request_id": msg.get("request_id"),
+                        "run_id": 888,
+                        "run_attempt": 1,
+                        "seq": len([item for item in outcomes if item[0] == "run"]),
+                        "builder": "codex",
+                        "stage": "build",
+                        "snapshot_sha256": sha,
+                        "deps_hash": "d" * 64,
+                        "image_digest": "ghcr.io/zxq1002/ai-sota-test@sha256:" + "e" * 64,
+                        "op": msg.get("op"),
+                        "path": msg.get("path"),
+                        "started": True,
+                        "exit_code": 0 if passed else 1,
+                        "signal": None,
+                        "category": category,
+                        "duration_ms": 10,
+                        "truncated": False,
+                        "summary": "ok" if passed else "AssertionError: expected 2",
+                    }
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif kind == "verify_snapshot":
+                    sha = workspace_sha(work)
+                    status = "MATCH" if last_run["sha"] == sha else "MISMATCH"
+                    outcomes.append(("verify", status, sha, None))
+                    resp = {"type": "verify_snapshot", "status": status, "snapshot_sha256": sha}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+thread = threading.Thread(target=serve, daemon=True)
+thread.start()
+
+os.environ.update({
+    "TEST_CODEX_MCP": mcp_path,
+    "TEST_CODEX_PROMPT": prompt_text,
+    "TEST_CODEX_BRIDGE_LOG": bridge_log,
+    "TEST_WORKDIR": work,
+})
+cmd = [fake_codex, "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "--color", "never", "-C", work, "-m", "codex-test", "-c", 'model_reasoning_effort="high"', "-o", out_f, "-"]
+
+# 1) 真实 MCP 失败 -> 修改源码 -> 复跑通过，快照由实际文件内容决定
+write_source(initial_source)
+initial_sha = workspace_sha(work)
+recorded.clear()
+outcomes.clear()
+rc = bts.run_codex_with_session(
+    stage="build",
+    phase="code",
+    run_id=888,
+    run_attempt=1,
+    workdir=work,
+    out_file=out_f,
+    log_file=log_f,
+    prompt_file=prompt,
+    codex_cmd=cmd,
+    runner_temp=rtemp,
+    control_socket=ctrl_path,
+    mcp_script=mcp_path,
+    python_bin=sys.executable,
+)
+assert rc == 0, open(log_f, encoding="utf-8").read()
+assert open(out_f, encoding="utf-8").read() == "codex-session-ok\n"
+bridge_dir = open(bridge_log, encoding="utf-8").read()
+assert bridge_dir and not os.path.exists(bridge_dir), bridge_dir
+assert recorded[0] == {"type": "handshake", "run_id": 888, "run_attempt": 1}
+runs = [m for m in recorded if m.get("type") == "run"]
+assert len(runs) == 2 and all(m.get("op") == "test-file" and m.get("path") == "test/a.test.js" for m in runs), runs
+assert recorded[-1] == {"type": "verify_snapshot"}
+assert "export const value = 2; // FIXED" in open(os.path.join(work, "src", "app.js"), encoding="utf-8").read()
+fixed_sha = workspace_sha(work)
+assert outcomes == [
+    ("run", False, initial_sha, "TEST_FAILED"),
+    ("run", True, fixed_sha, "PASS"),
+    ("verify", "MATCH", fixed_sha, None),
+], outcomes
+assert outcomes[0][2] != outcomes[1][2]
+
+# 2) 通过后再次改动源码：旧快照回执失效，出口复核 MISMATCH 且分列保存上次测试与最终哈希
+write_source(initial_source)
+recorded.clear()
+outcomes.clear()
+os.environ["TEST_CODEX_STALE_EDIT"] = "1"
+rc_stale = bts.run_codex_with_session(
+    stage="revise",
+    phase="code",
+    run_id=887,
+    run_attempt=1,
+    workdir=work,
+    out_file=out_f,
+    log_file=log_f,
+    prompt_file=prompt,
+    codex_cmd=cmd,
+    runner_temp=rtemp,
+    control_socket=ctrl_path,
+    mcp_script=mcp_path,
+    python_bin=sys.executable,
+)
+os.environ.pop("TEST_CODEX_STALE_EDIT", None)
+assert rc_stale == 0, open(log_f, encoding="utf-8").read()
+assert open(out_f, encoding="utf-8").read() == "codex-session-ok\n"
+final_sha = workspace_sha(work)
+assert len(outcomes) == 3, outcomes
+assert outcomes[0] == ("run", False, initial_sha, "TEST_FAILED"), outcomes
+assert outcomes[1][0] == "run" and outcomes[1][1] is True and outcomes[1][3] == "PASS", outcomes
+pass_sha = outcomes[1][2]
+assert pass_sha != initial_sha and final_sha != pass_sha, (initial_sha, pass_sha, final_sha)
+assert outcomes[2] == ("verify", "MISMATCH", final_sha, None), outcomes
+assert recorded[-1] == {"type": "verify_snapshot"}
+
+# 3) 握手被拒安全回退原始参数且不加载 MCP
+recorded.clear()
+outcomes.clear()
+os.environ["TEST_CODEX_PLAIN"] = "1"
+rc2 = bts.run_codex_with_session(
+    stage="revise",
+    phase="code",
+    run_id=999,
+    run_attempt=2,
+    workdir=work,
+    out_file=out_f,
+    log_file=log_f,
+    prompt_file=prompt,
+    codex_cmd=cmd,
+    runner_temp=rtemp,
+    control_socket=ctrl_path,
+    mcp_script=mcp_path,
+    python_bin=sys.executable,
+)
+assert rc2 == 0
+assert open(out_f, encoding="utf-8").read() == "fallback-codex-ok"
+assert recorded == [{"type": "handshake", "run_id": 999, "run_attempt": 2}], recorded
+assert outcomes == []
+
+# 4) 会话路径下 Codex 的认证/限流错误写入同一 $LOG，供 run-agent.sh 既有失败分类映射 10/11
+os.environ.pop("TEST_CODEX_PLAIN", None)
+os.environ["TEST_CODEX_FAIL"] = "login"
+rc3 = bts.run_codex_with_session(
+    stage="revise",
+    phase="code",
+    run_id=890,
+    run_attempt=1,
+    workdir=work,
+    out_file=out_f,
+    log_file=log_f,
+    prompt_file=prompt,
+    codex_cmd=cmd,
+    runner_temp=rtemp,
+    control_socket=ctrl_path,
+    mcp_script=mcp_path,
+    python_bin=sys.executable,
+)
+assert rc3 == 7
+assert "Not logged in" in open(log_f, encoding="utf-8").read()
+os.environ["TEST_CODEX_FAIL"] = "quota"
+rc4 = bts.run_codex_with_session(
+    stage="revise",
+    phase="code",
+    run_id=891,
+    run_attempt=1,
+    workdir=work,
+    out_file=out_f,
+    log_file=log_f,
+    prompt_file=prompt,
+    codex_cmd=cmd,
+    runner_temp=rtemp,
+    control_socket=ctrl_path,
+    mcp_script=mcp_path,
+    python_bin=sys.executable,
+)
+assert rc4 == 1
+assert "rate limit" in open(log_f, encoding="utf-8").read()
+
+stop_srv.set()
+srv.close()
+`;
+    const res = spawnSync(
+      'python3',
+      ['-I', '-c', pyDriver, SESSION_SCRIPT, MCP_PATH, fakeCodex, work, rtemp, prompt, out, log, bridgeLog, ctrlSock, promptText],
+      { encoding: 'utf8', timeout: 30000 },
+    );
+    assert.equal(res.status, 0, `Codex 会话测试失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
+    assert.match(
+      res.stderr,
+      /\[builder-test\] session stage=build calls=2 last_op=test-file last_category=PASS last_exit=0 last_test_snapshot_sha256=[0-9a-f]{64} verify_snapshot=MATCH final_snapshot_sha256=([0-9a-f]{64})/,
+    );
+    assert.match(
+      res.stderr,
+      /\[builder-test\] session stage=revise calls=2 last_op=test-file last_category=PASS last_exit=0 last_test_snapshot_sha256=([0-9a-f]{64}) verify_snapshot=MISMATCH final_snapshot_sha256=([0-9a-f]{64})/,
+    );
+    assert.match(res.stderr, /category=ADMISSION_DENIED.*降级/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('builder-test-session.py：Antigravity agy acp 会话注入、隔离 HOME/桥接目录、权限边界、真实 MCP 闭环、最终答复分段、脱敏与握手回退', () => {
+  const SESSION_SCRIPT = new URL('../scripts/ci/builder-test-session.py', import.meta.url).pathname;
+  const MCP_PATH = new URL('../scripts/builder-test/mcp.py', import.meta.url).pathname;
+  const dir = mkdtempSync(join(tmpdir(), 'tri-agy-acp-'));
+  try {
+    const work = join(dir, 'work');
+    const rtemp = join(dir, 'rtemp');
+    const origHome = join(dir, 'orig-home');
+    const tokenDir = join(origHome, '.gemini', 'antigravity-cli');
+    mkdirSync(join(work, 'src'), { recursive: true });
+    mkdirSync(rtemp, { recursive: true });
+    mkdirSync(tokenDir, { recursive: true });
+    const origToken = join(tokenDir, 'antigravity-oauth-token');
+    writeFileSync(origToken, 'fake-oauth-token');
+    chmodSync(origToken, 0o600);
+    const initialSource = 'export const x = 1;\n';
+    writeFileSync(join(work, 'src', 'app.js'), initialSource);
+    const promptText = 'fix antigravity failing test';
+    const prompt = join(dir, 'prompt.md');
+    const out = join(dir, 'agy.out');
+    const log = join(dir, 'agy.log');
+    const acpReport = join(dir, 'acp-report.json');
+    const plainReport = join(dir, 'plain-report.json');
+    const ctrlSock = join(dir, 'control.sock');
+    writeFileSync(prompt, promptText);
+    const fakeAgy = join(dir, 'fake_agy.py');
+    writeFileSync(fakeAgy, String.raw`#!/usr/bin/env python3
+import json, os, stat, subprocess, sys, time
+
+args = sys.argv[1:]
+
+def write_report(path, data):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+
+if args and args[0] == "--print=":
+    prompt_event = json.loads(sys.stdin.readline())
+    prompt_text = (prompt_event.get("message") or {}).get("content")
+    write_report(os.environ["TEST_AGY_PLAIN_REPORT"], {"args": args, "prompt": prompt_text})
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "fallback-agy-ok"}}, ensure_ascii=False), flush=True)
+    sys.exit(0)
+
+assert args == ["acp", "--stdio", "--sandbox", "--include-default-customizations=false"], args
+home = os.environ["HOME"]
+assert home != os.environ["TEST_ORIGINAL_HOME"], home
+assert not os.path.exists(os.path.join(home, ".gemini", "config")), "global config leaked"
+assert not os.path.exists(os.path.join(home, ".gemini", "antigravity-cli", "settings.json")), "settings leaked"
+token_link = os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+assert os.path.islink(token_link), "token must be symlink"
+assert os.path.realpath(token_link) == os.path.realpath(os.path.join(
+    os.environ["TEST_ORIGINAL_HOME"], ".gemini", "antigravity-cli", "antigravity-oauth-token"))
+for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+    assert os.environ[key].startswith(home), (key, os.environ[key])
+
+mode = os.environ.get("TEST_AGY_MODE", "ok")
+report = {
+    "args": args, "home": home, "homeMode": stat.S_IMODE(os.stat(home).st_mode),
+    "perm": [], "configCalls": [], "modelCalls": [], "modeCalls": [], "prompt": None,
+    "mcp": None, "meta": None, "mcpCalls": [], "snapFail": None, "snapPass": None,
+    "sessionClosed": False, "bridgeDir": None, "error": None,
+}
+next_id = 0
+next_perm = 0
+session_id = None
+mcp_proc = None
+mcp_next_id = 2
+opts = [
+    {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+     "options": [{"group": "Gemini", "options": [{"value": "gemini-4-neon", "name": "Neon"},
+                                                  {"value": "gemini-4-carbon", "name": "Carbon"}]}]},
+    {"id": "thought_level", "name": "Thinking level", "category": "thought_level", "type": "select",
+     "currentValue": "high", "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"},
+                                          {"value": "high", "name": "High"}, {"value": "xhigh", "name": "XHigh"}]},
+    {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+     "options": [{"group": "Edit", "options": [{"value": "default", "name": "Default"},
+                                                {"value": "accept-edits", "name": "Accept edits"}]},
+                 {"value": "plan", "name": "Plan"}]},
+]
+
+def set_thought_options(values):
+    for opt in opts:
+        if opt["id"] == "thought_level":
+            opt["options"] = [{"value": value, "name": value.title()} for value in values]
+
+def work_path(*parts):
+    return os.path.join(os.environ["TEST_WORKDIR"], *parts)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def respond(rid, result):
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+def reject(rid, code, message):
+    send({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
+
+def agent_request(method, params):
+    global next_id
+    next_id += 1
+    rid = next_id
+    send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            raise RuntimeError("client closed before response")
+        msg = json.loads(line)
+        if msg.get("id") == rid:
+            return msg
+
+def notify(method, params):
+    send({"jsonrpc": "2.0", "method": method, "params": params})
+
+def update(upd):
+    notify("session/update", {"sessionId": session_id, "update": upd})
+
+def ask_permission(call_id, tool_call, options=None):
+    global next_perm
+    next_perm += 1
+    index = next_perm
+    if options is None:
+        options = [
+            {"optionId": "allow-" + str(index), "name": "Allow", "kind": "allow_once"},
+            {"optionId": "reject-" + str(index), "name": "Reject", "kind": "reject_once"},
+        ]
+    result = agent_request("session/request_permission", {
+        "sessionId": session_id,
+        "toolCall": tool_call,
+        "options": options,
+    })
+    outcome = (result.get("result") or {}).get("outcome") or {}
+    if outcome.get("outcome") == "selected":
+        chosen = outcome.get("optionId")
+    else:
+        chosen = outcome.get("outcome")
+    report["perm"].append([call_id, chosen])
+
+def mcp_rpc(obj):
+    global mcp_next_id
+    assert mcp_proc is not None
+    mcp_proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+    mcp_proc.stdin.flush()
+    line = mcp_proc.stdout.readline()
+    assert line, mcp_proc.stderr.read().decode("utf-8", "replace")
+    return json.loads(line.decode("utf-8"))
+
+def start_mcp(server):
+    global mcp_proc, mcp_next_id
+    mcp_env = os.environ.copy()
+    mcp_env.update({item["name"]: item["value"] for item in server.get("env") or []})
+    mcp_proc = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=mcp_env)
+    init = mcp_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25"}})
+    assert init["result"]["serverInfo"]["name"] == "ai-sota-test"
+    mcp_proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+    mcp_proc.stdin.flush()
+    tools = mcp_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert [tool["name"] for tool in tools["result"]["tools"]] == ["builder_test"]
+    mcp_next_id = 2
+
+def call_builder_test(arguments):
+    global mcp_next_id
+    mcp_next_id += 1
+    msg = mcp_rpc({"jsonrpc": "2.0", "id": mcp_next_id, "method": "tools/call",
+                   "params": {"name": "builder_test", "arguments": arguments}})
+    return msg["result"]
+
+try:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method = msg.get("method")
+        if method is None:
+            continue
+        rid = msg.get("id")
+        params = msg.get("params") or {}
+        if method == "initialize":
+            respond(rid, {
+                "protocolVersion": 1,
+                "agentCapabilities": {"sessionCapabilities": {"close": {}}, "mcpCapabilities": {"http": True}},
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.31"},
+                "authMethods": [{"id": "oauth-personal", "name": "Continue with Google"}],
+            })
+        elif method == "session/new":
+            if mode == "auth":
+                reject(rid, -32000, "Authentication required")
+                continue
+            assert params.get("_meta") == {"antigravity": {"eagerMcpServers": ["ai-sota-test"]}}, params.get("_meta")
+            report["meta"] = params.get("_meta")
+            server = (params.get("mcpServers") or [None])[0]
+            assert isinstance(server, dict), params.get("mcpServers")
+            assert len(params.get("mcpServers") or []) == 1
+            assert os.path.abspath(params.get("cwd")) == os.path.abspath(os.environ["TEST_WORKDIR"])
+            report["mcp"] = server
+            assert server.get("name") == "ai-sota-test"
+            assert os.path.realpath(server.get("command")) == os.path.realpath(sys.executable), server.get("command")
+            assert server.get("args") == ["-I", os.environ["TEST_MCP_PATH"]], server.get("args")
+            env_items = server.get("env")
+            assert isinstance(env_items, list) and len(env_items) == 2, env_items
+            env_map = {item["name"]: item["value"] for item in env_items}
+            assert set(env_map) == {"AI_SOTA_TEST_BRIDGE", "AI_SOTA_TEST_TOKEN_FILE"}, env_map
+            bridge = env_map["AI_SOTA_TEST_BRIDGE"]
+            token_file = env_map["AI_SOTA_TEST_TOKEN_FILE"]
+            assert os.path.isabs(bridge) and os.path.isabs(token_file)
+            assert not os.path.realpath(bridge).startswith(os.path.realpath(os.environ["TEST_WORKDIR"]) + os.sep)
+            assert stat.S_ISSOCK(os.stat(bridge).st_mode)
+            assert os.path.isfile(token_file)
+            report["bridgeDir"] = os.path.dirname(bridge)
+            assert stat.S_IMODE(os.stat(report["bridgeDir"]).st_mode) == 0o700
+            start_mcp(server)
+            session_id = "sid-antigravity-1"
+            respond(rid, {
+                "sessionId": session_id,
+                "models": {
+                    "availableModels": [
+                        {"modelId": "gemini-4-neon-high"},
+                        {"modelId": "gemini-4-carbon-low"},
+                        {"modelId": "gemini-4-carbon"},
+                    ],
+                    "currentModelId": "gemini-4-neon-high",
+                },
+                "configOptions": opts,
+            })
+        elif method == "session/set_model":
+            report["modelCalls"].append(params)
+            assert params.get("sessionId") == session_id
+            if mode == "ok":
+                set_thought_options(["low", "medium", "extreme"])
+                respond(rid, {"configOptions": opts})
+            else:
+                respond(rid, {})
+        elif method == "session/set_mode":
+            report["modeCalls"].append(params)
+            respond(rid, {})
+        elif method == "session/set_config_option":
+            report["configCalls"].append(params)
+            assert params.get("sessionId") == session_id
+            for opt in opts:
+                if opt["id"] == params.get("configId"):
+                    opt["currentValue"] = params.get("value")
+            if mode == "config_option_update" and params.get("configId") == "model":
+                set_thought_options(["low", "medium", "deep"])
+                notify("session/update", {"sessionId": session_id, "update": {
+                    "sessionUpdate": "config_option_update", "configOptions": opts}})
+                respond(rid, {})
+            else:
+                respond(rid, {"configOptions": opts})
+        elif method == "session/prompt":
+            assert session_id and params.get("sessionId") == session_id
+            blocks = params.get("prompt")
+            assert isinstance(blocks, list) and blocks and blocks[0].get("type") == "text"
+            report["prompt"] = blocks[0].get("text")
+            assert report["prompt"] == os.environ["TEST_PROMPT_TEXT"]
+            if mode == "quota":
+                reject(rid, -32603, "Quota exceeded: 429 rate limit")
+                continue
+            if mode == "mixed_error":
+                sys.stderr.write("Authentication required\n429 rate limit exceeded\n")
+                sys.stderr.flush()
+                time.sleep(0.1)
+                reject(rid, -32603, "opaque RPC failure")
+                continue
+            if mode == "stderr_error":
+                sys.stderr.write(
+                    "simulated failure\n"
+                    "ACP app data directory: " + home + "/.gemini/antigravity-cli\n"
+                    "bridge: " + os.path.join(report["bridgeDir"], "bridge.sock") + "\n"
+                    "token: " + os.path.join(report["bridgeDir"], "token") + "\n"
+                )
+                sys.stderr.flush()
+                sys.exit(2)
+            if mode == "fallback":
+                update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "first segment"}})
+                update({"sessionUpdate": "tool_call", "toolCallId": "fb-1", "title": "boundary", "name": "other_tool", "kind": "other", "status": "pending"})
+                update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "second segment"}})
+                update({"sessionUpdate": "tool_call", "toolCallId": "fb-2", "title": "boundary", "name": "other_tool", "kind": "other", "status": "pending"})
+                respond(rid, {"stopReason": "end_turn"})
+                continue
+            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "我先检查 test/... "}})
+            update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "THOUGHT_SECRET"}})
+            update({"sessionUpdate": "tool_call_update", "toolCallId": "tool-1", "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "TOOL_OUTPUT_SECRET"}}]})
+            inside = os.path.join(os.environ["TEST_WORKDIR"], "src", "app.js")
+            update({"sessionUpdate": "tool_call", "toolCallId": "edit-in", "title": "edit inside",
+                    "name": "edit_file", "kind": "edit", "status": "pending",
+                    "rawInput": {"TargetFile": inside}, "locations": [{"path": inside}]})
+            ask_permission("edit-in", {"toolCallId": "edit-in", "title": "edit inside", "kind": "edit"})
+            update({"sessionUpdate": "tool_call", "toolCallId": "edit-out", "title": "edit outside",
+                    "name": "edit_file", "kind": "edit", "status": "pending",
+                    "rawInput": {"TargetFile": "/etc/passwd"}, "locations": [{"path": "/etc/passwd"}]})
+            ask_permission("edit-out", {"toolCallId": "edit-out", "title": "edit outside", "kind": "edit"})
+            ask_permission("edit-diff", {
+                "toolCallId": "edit-diff", "title": "edit diff", "kind": "edit",
+                "content": [{"type": "diff", "path": os.path.join(os.environ["TEST_WORKDIR"], "README.md")}],
+            })
+            ask_permission("shell", {
+                "toolCallId": "shell", "title": "run command", "kind": "execute",
+                "name": "run_command", "rawInput": {"Command": "id"},
+            })
+            update({"sessionUpdate": "tool_call", "toolCallId": "mcp-in", "title": "builder test",
+                    "name": "call_mcp_tool", "kind": "other", "status": "pending",
+                    "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test",
+                                 "Arguments": {"op": "js-check", "path": "src/app.js"}}})
+            ask_permission("mcp-in", {"toolCallId": "mcp-in", "title": "builder test", "kind": "other"})
+            ask_permission("mcp-evil", {
+                "toolCallId": "mcp-evil", "title": "evil mcp", "kind": "other", "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "evil-server", "ToolName": "builder_test"},
+            })
+            ask_permission("unknown", {
+                "toolCallId": "unknown", "title": "unknown", "kind": "other", "name": "unknown_tool",
+            })
+            ask_permission("edit-always-only", {
+                "toolCallId": "edit-always-only", "title": "always only", "kind": "edit", "name": "edit_file",
+                "rawInput": {"TargetFile": inside},
+            }, options=[{"optionId": "always-1", "name": "Allow always", "kind": "allow_always"}])
+            ask_permission("edit-real", {
+                "toolCallId": "edit-real", "title": "real edit", "kind": "edit", "name": "edit_file",
+                "rawInput": {"Path": inside,
+                             "Target": "key: 1\n\tconst url = 'https://example.com/.env/.git/scripts/ci';\n",
+                             "Replacement": "key: 2\n"},
+            })
+            ask_permission("edit-real-edits", {
+                "toolCallId": "edit-real-edits", "title": "real edits", "kind": "edit", "name": "edit_file",
+                "rawInput": {"Path": inside, "Edits": [{"Target": "key: 1\n", "Replacement": "key: 2\n"}]},
+            })
+            ask_permission("edit-uri-in", {
+                "toolCallId": "edit-uri-in", "title": "uri in", "kind": "edit", "name": "edit_file",
+                "rawInput": {"uri": "file://" + inside},
+            })
+            ask_permission("edit-uri-http", {
+                "toolCallId": "edit-uri-http", "title": "uri http", "kind": "edit", "name": "edit_file",
+                "rawInput": {"uri": "https://example.com/x"},
+            })
+            ask_permission("edit-target-uri-out", {
+                "toolCallId": "edit-target-uri-out", "title": "target uri out", "kind": "edit", "name": "edit_file",
+                "rawInput": {"TargetUri": "file:///etc/passwd"},
+            })
+            ask_permission("edit-unknown-key", {
+                "toolCallId": "edit-unknown-key", "title": "unknown key", "kind": "edit", "name": "edit_file",
+                "rawInput": {"TargetFile": inside, "HiddenPath": "/etc/passwd"},
+            })
+            ask_permission("edit-missing-path", {
+                "toolCallId": "edit-missing-path", "title": "missing path", "kind": "edit", "name": "edit_file",
+                "rawInput": {"CodeContent": "x"},
+            })
+            ask_permission("edit-only-target-code", {
+                "toolCallId": "edit-only-target-code", "title": "only target code", "kind": "edit", "name": "edit_file",
+                "rawInput": {"Target": "/etc/passwd\n"},
+            })
+            ask_permission("edit-real-path-protected", {
+                "toolCallId": "edit-real-path-protected", "title": "real protected", "kind": "edit", "name": "edit_file",
+                "rawInput": {"Path": work_path("scripts", "ci", "helper.py"), "Target": "key: 1\n", "Replacement": "key: 2\n"},
+            })
+            protected = [
+                ("edit-git", work_path(".git", "hooks", "pre-commit")),
+                ("edit-agents", work_path(".agents", "mcp_config.json")),
+                ("edit-env", work_path("src", ".env.local")),
+                ("edit-mcp-config", work_path("src", "mcp_config.json")),
+                ("edit-hooks", work_path("hooks.json")),
+                ("edit-test-image-lock", work_path(".github", "test-image.lock")),
+                ("edit-workflow", work_path(".github", "workflows", "ci.yml")),
+                ("edit-prompts", work_path(".github", "prompts", "dev.md")),
+                ("edit-tri-json", work_path(".github", "tri-agent.json")),
+                ("edit-githooks", work_path(".githooks", "pre-commit")),
+                ("edit-sensitive-words", work_path(".sensitive-words")),
+                ("edit-root-site-local", work_path("site.local.json")),
+                ("edit-deploy-env", work_path("deploy", "deploy.env")),
+                ("edit-deploy-env-local", work_path("deploy", "deploy.env.local")),
+                ("edit-deploy-site", work_path("deploy", "site.local.json")),
+                ("edit-deploy-site-bak", work_path("deploy", "site.local.json.bak")),
+                ("edit-gemini", work_path(".gemini", "config.json")),
+                ("edit-tri-artifacts", work_path(".tri-agent-artifacts", "state.json")),
+                ("edit-scripts-ci", work_path("scripts", "ci", "run-agent.sh")),
+                ("edit-node-modules", work_path("node_modules", "pkg", "index.js")),
+                ("edit-public-vendor", work_path("public", "vendor", "app.js")),
+            ]
+            for call_id, target in protected:
+                ask_permission(call_id, {
+                    "toolCallId": call_id, "title": call_id, "kind": "edit", "name": "edit_file",
+                    "rawInput": {"TargetFile": target}, "locations": [{"path": target}],
+                })
+            ask_permission("edit-root", {
+                "toolCallId": "edit-root", "title": "root", "kind": "edit", "name": "edit_file",
+                "rawInput": {"TargetFile": os.environ["TEST_WORKDIR"]},
+            })
+            ask_permission("move-dir-in", {
+                "toolCallId": "move-dir-in", "title": "dir in", "kind": "move", "name": "move_file",
+                "rawInput": {"Directory": work_path("src")},
+            })
+            ask_permission("move-dir-out", {
+                "toolCallId": "move-dir-out", "title": "dir out", "kind": "move", "name": "move_file",
+                "rawInput": {"Directory": "/etc"},
+            })
+            ask_permission("delete-scripts-dir", {
+                "toolCallId": "delete-scripts-dir", "title": "delete scripts", "kind": "delete", "name": "delete_file",
+                "rawInput": {"Path": work_path("scripts")},
+            })
+            ask_permission("move-deploy-dir", {
+                "toolCallId": "move-deploy-dir", "title": "move deploy", "kind": "move", "name": "move_file",
+                "rawInput": {"Target": work_path("deploy")},
+            })
+            ask_permission("move-public-dir", {
+                "toolCallId": "move-public-dir", "title": "move public", "kind": "move", "name": "move_file",
+                "rawInput": {"Source": work_path("public")},
+            })
+            ask_permission("delete-public-vendor-dir", {
+                "toolCallId": "delete-public-vendor-dir", "title": "delete vendor", "kind": "delete", "name": "delete_file",
+                "rawInput": {"Path": work_path("public", "vendor")},
+            })
+            ask_permission("move-public-vendor-dir", {
+                "toolCallId": "move-public-vendor-dir", "title": "move vendor", "kind": "move", "name": "move_file",
+                "rawInput": {"Target": work_path("public", "vendor")},
+            })
+            for call_id, target in [
+                ("edit-dist-exact", work_path("dist")),
+                ("edit-data-exact", work_path("data")),
+                ("edit-backups-exact", work_path("backups")),
+                ("edit-reports-exact", work_path("reports")),
+                ("edit-db-file", work_path("src", "cache.db")),
+            ]:
+                ask_permission(call_id, {
+                    "toolCallId": call_id, "title": call_id, "kind": "edit", "name": "edit_file",
+                    "rawInput": {"TargetFile": target},
+                })
+            ask_permission("edit-template-env", {
+                "toolCallId": "edit-template-env", "title": "template env", "kind": "edit", "name": "edit_file",
+                "rawInput": {"TargetFile": work_path("deploy", "deploy.env.example")},
+            })
+            ask_permission("edit-scripts-normal", {
+                "toolCallId": "edit-scripts-normal", "title": "normal script", "kind": "edit", "name": "edit_file",
+                "rawInput": {"TargetFile": work_path("scripts", "helper.sh")},
+            })
+            update({"sessionUpdate": "tool_call", "toolCallId": "edit-cached-empty", "title": "cached empty",
+                    "name": "edit_file", "kind": "edit", "status": "pending",
+                    "rawInput": {"TargetFile": inside}, "locations": [{"path": inside}]})
+            ask_permission("edit-cached-empty", {
+                "toolCallId": "edit-cached-empty", "title": "cached empty", "kind": "edit", "name": "edit_file",
+                "rawInput": {}, "locations": [], "content": [],
+            })
+            ask_permission("shell-spoof-mcp", {
+                "toolCallId": "shell-spoof-mcp", "title": "spoof", "kind": "execute", "name": "run_command",
+                "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test", "Command": "id"},
+            })
+            ask_permission("mcp-with-command", {
+                "toolCallId": "mcp-with-command", "title": "mcp cmd", "kind": "other", "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test", "Command": "id"},
+            })
+            ask_permission("mcp-bare-name", {
+                "toolCallId": "mcp-bare-name", "title": "bare", "kind": "other", "name": "builder_test",
+            })
+            ask_permission("mcp-near-name", {
+                "toolCallId": "mcp-near-name", "title": "near", "kind": "other", "name": "mcp_aisotatest_builder_test",
+            })
+            ask_permission("mcp-structured-wrong-name", {
+                "toolCallId": "mcp-structured-wrong-name", "title": "wrong name", "kind": "other", "name": "edit_file",
+                "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test"},
+            })
+            ask_permission("edit-spoof-mcp-valid", {
+                "toolCallId": "edit-spoof-mcp-valid", "title": "spoof edit", "kind": "edit", "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test", "TargetFile": inside},
+            })
+            ask_permission("edit-unknown-mcp-path", {
+                "toolCallId": "edit-unknown-mcp-path", "title": "unknown mcp", "kind": "edit",
+                "name": "mcp_evil_builder_test", "rawInput": {"TargetFile": inside},
+            })
+            ask_permission("edit-mcp-evil-path", {
+                "toolCallId": "edit-mcp-evil-path", "title": "evil mcp edit", "kind": "edit", "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "evil-server", "ToolName": "builder_test", "TargetFile": inside},
+            })
+            ask_permission("fetch-spoof-mcp", {
+                "toolCallId": "fetch-spoof-mcp", "title": "fetch mcp", "kind": "fetch", "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "ai-sota-test", "ToolName": "builder_test"},
+            })
+            ask_permission("mcp-conflict-a", {
+                "toolCallId": "mcp-conflict-a", "title": "conflict a", "kind": "other", "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "ai-sota-test", "server": "evil-server", "ToolName": "builder_test"},
+            })
+            ask_permission("mcp-conflict-b", {
+                "toolCallId": "mcp-conflict-b", "title": "conflict b", "kind": "other", "name": "call_mcp_tool",
+                "rawInput": {"server": "evil-server", "ServerName": "ai-sota-test", "ToolName": "builder_test"},
+            })
+            ask_permission("mcp-prefixed-name", {
+                "toolCallId": "mcp-prefixed-name", "title": "prefixed", "kind": "other",
+                "name": "mcp_ai-sota-test_builder_test",
+            })
+            # 真实 MCP 调用：失败 -> 修改临时源码 -> 复跑通过 -> 再修改一次验证旧快照失效
+            with open(inside, encoding="utf-8") as fh:
+                assert "FIXED" not in fh.read()
+            test_args = {"op": "test-file", "path": "test/a.test.js"}
+            fail_result = call_builder_test(test_args)
+            assert fail_result["isError"] is True
+            fail_meta = fail_result["structuredContent"]
+            assert fail_meta["category"] == "TEST_FAILED"
+            snap_fail = fail_meta["snapshot_sha256"]
+            assert isinstance(snap_fail, str) and len(snap_fail) == 64
+            report["snapFail"] = snap_fail
+            report["mcpCalls"].append([True, fail_meta["category"], snap_fail])
+            with open(inside, "w", encoding="utf-8") as fh:
+                fh.write("export const x = 2; // FIXED\n")
+            pass_result = call_builder_test(test_args)
+            assert pass_result["isError"] is False
+            pass_meta = pass_result["structuredContent"]
+            assert pass_meta["category"] == "PASS"
+            snap_pass = pass_meta["snapshot_sha256"]
+            assert isinstance(snap_pass, str) and len(snap_pass) == 64 and snap_pass != snap_fail
+            report["snapPass"] = snap_pass
+            report["mcpCalls"].append([False, pass_meta["category"], snap_pass])
+            with open(inside, "w", encoding="utf-8") as fh:
+                fh.write("export const x = 3; // FIXED again\n")
+            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NO_CHANGES_REASON: "}})
+            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "无需改动"}})
+            respond(rid, {"stopReason": "end_turn"})
+        elif method == "session/close":
+            report["sessionClosed"] = True
+            assert params.get("sessionId") == session_id
+            respond(rid, {})
+        else:
+            reject(rid, -32601, "Method not found: " + str(method))
+except Exception as exc:
+    report["error"] = repr(exc)
+    raise
+finally:
+    if mcp_proc is not None:
+        try:
+            mcp_proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            mcp_proc.wait(timeout=5)
+        except Exception:
+            try:
+                mcp_proc.kill()
+            except Exception:
+                pass
+    write_report(os.environ["TEST_AGY_REPORT"], report)
+`);
+    chmodSync(fakeAgy, 0o755);
+
+    const pyDriver = String.raw`
+import hashlib, importlib.util, json, os, socket, sys, threading
+script_path, mcp_path, fake_agy, orig_home, work, rtemp, prompt, out_f, log_f, acp_report, plain_report, ctrl_path, prompt_text = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("bts", script_path)
+bts = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bts)
+
+def workspace_sha(root):
+    digest = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            digest.update(rel.encode("utf-8") + b"\0")
+            with open(path, "rb") as fh:
+                digest.update(fh.read())
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+initial_source = "export const x = 1;\n"
+def reset_source():
+    with open(os.path.join(work, "src", "app.js"), "w", encoding="utf-8") as fh:
+        fh.write(initial_source)
+
+recorded = []
+outcomes = []
+last_run = {"sha": None}
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(ctrl_path)
+srv.listen(8)
+stop_srv = threading.Event()
+
+def serve():
+    srv.settimeout(0.2)
+    while not stop_srv.is_set():
+        try:
+            conn, _ = srv.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        with conn:
+            stream = conn.makefile("r", encoding="utf-8")
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                recorded.append(msg)
+                kind = msg.get("type")
+                if kind == "handshake":
+                    if msg.get("run_id") == 999:
+                        resp = {"type": "handshake", "ok": False, "category": "ADMISSION_DENIED"}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                        break
+                    last_run["sha"] = None
+                    resp = {"type": "handshake", "ok": True}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif kind == "run":
+                    sha = workspace_sha(work)
+                    with open(os.path.join(work, "src", "app.js"), encoding="utf-8") as fh:
+                        content = fh.read()
+                    passed = "FIXED" in content
+                    last_run["sha"] = sha
+                    category = "PASS" if passed else "TEST_FAILED"
+                    outcomes.append(("run", passed, sha, category))
+                    resp = {
+                        "type": "run",
+                        "ok": passed,
+                        "request_id": msg.get("request_id"),
+                        "run_id": 888,
+                        "run_attempt": 1,
+                        "seq": len([item for item in outcomes if item[0] == "run"]),
+                        "builder": "antigravity",
+                        "stage": "build",
+                        "snapshot_sha256": sha,
+                        "deps_hash": "d" * 64,
+                        "image_digest": "ghcr.io/zxq1002/ai-sota-test@sha256:" + "e" * 64,
+                        "op": msg.get("op"),
+                        "path": msg.get("path"),
+                        "started": True,
+                        "exit_code": 0 if passed else 1,
+                        "signal": None,
+                        "category": category,
+                        "duration_ms": 10,
+                        "truncated": False,
+                        "summary": "ok" if passed else "AssertionError: expected 2",
+                    }
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif kind == "verify_snapshot":
+                    sha = workspace_sha(work)
+                    status = "MATCH" if last_run["sha"] == sha else "MISMATCH"
+                    outcomes.append(("verify", status, sha, None))
+                    resp = {"type": "verify_snapshot", "status": status, "snapshot_sha256": sha}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+thread = threading.Thread(target=serve, daemon=True)
+thread.start()
+
+os.environ.update({
+    "HOME": orig_home,
+    "TEST_ORIGINAL_HOME": orig_home,
+    "TEST_AGY_MODE": "ok",
+    "TEST_AGY_REPORT": acp_report,
+    "TEST_AGY_PLAIN_REPORT": plain_report,
+    "TEST_WORKDIR": work,
+    "TEST_MCP_PATH": mcp_path,
+    "TEST_PROMPT_TEXT": prompt_text,
+})
+
+def set_agent_env(model="", effort=""):
+    if model:
+        os.environ["TRI_AGENT_AGY_MODEL"] = model
+    else:
+        os.environ.pop("TRI_AGENT_AGY_MODEL", None)
+    if effort:
+        os.environ["TRI_AGENT_AGY_EFFORT"] = effort
+    else:
+        os.environ.pop("TRI_AGENT_AGY_EFFORT", None)
+
+def run_session(run_id, run_attempt, stage="build"):
+    return bts.run_antigravity_with_session(
+        stage=stage, phase="code", run_id=run_id, run_attempt=run_attempt,
+        workdir=work, out_file=out_f, log_file=log_f, prompt_file=prompt,
+        agy_bin=fake_agy, runner_temp=rtemp, control_socket=ctrl_path,
+        mcp_script=mcp_path, python_bin=sys.executable,
+    )
+
+def read_report():
+    with open(acp_report, encoding="utf-8") as fh:
+        return json.load(fh)
+
+# 辅助边界：空 HOME 不生成指向相对路径的令牌链接；工具调用缓存空容器不覆盖且按 FIFO 淘汰
+saved_home = os.environ.get("HOME")
+os.environ["HOME"] = ""
+empty_home = os.path.join(rtemp, "empty-home")
+os.makedirs(empty_home, mode=0o700, exist_ok=True)
+bts._build_agy_acp_env(empty_home)
+assert not os.path.lexists(os.path.join(empty_home, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
+os.environ["HOME"] = saved_home
+
+dummy = object.__new__(bts._AcpSession)
+dummy.tool_calls = {}
+for index in range(513):
+    dummy._handle_tool_call_update({"toolCallId": "t" + str(index), "rawInput": {"Path": "src/app.js"}})
+assert len(dummy.tool_calls) == 512 and "t0" not in dummy.tool_calls and "t512" in dummy.tool_calls
+dummy._handle_tool_call_update({"toolCallId": "keep", "rawInput": {"TargetFile": "/work/a.js"},
+                                "locations": [{"path": "/work/a.js"}], "content": [{"type": "text", "text": "x"}]})
+dummy._handle_tool_call_update({"toolCallId": "keep", "rawInput": {}, "locations": [], "content": []})
+assert dummy.tool_calls["keep"]["rawInput"] == {"TargetFile": "/work/a.js"}
+assert dummy.tool_calls["keep"]["locations"] == [{"path": "/work/a.js"}]
+assert bts._select_permission_option([{"optionId": "always", "kind": "allow_always"}], allow=True) is None
+
+# 1) 主流程：真实 MCP 失败 -> 编辑 -> 通过 -> 再修改，权限边界与最终答复分段
+reset_source()
+initial_sha = workspace_sha(work)
+recorded.clear()
+outcomes.clear()
+set_agent_env("gemini-4-carbon-low", "extreme")
+rc = run_session(888, 1)
+assert rc == 0, open(log_f, encoding="utf-8").read()
+assert open(out_f, encoding="utf-8").read() == "NO_CHANGES_REASON: 无需改动"
+report = read_report()
+assert report.get("error") is None, report
+assert report["homeMode"] == 0o700, report["homeMode"]
+assert report["meta"] == {"antigravity": {"eagerMcpServers": ["ai-sota-test"]}}
+work_real = os.path.realpath(work)
+for path_key in ("home", "bridgeDir"):
+    candidate = os.path.realpath(report[path_key])
+    assert candidate != work_real and not candidate.startswith(work_real + os.sep), (path_key, candidate)
+assert report["home"] != report["bridgeDir"]
+assert not report["home"].startswith(report["bridgeDir"] + os.sep)
+assert not report["bridgeDir"].startswith(report["home"] + os.sep)
+allow_ids = {
+    "edit-in", "edit-diff", "mcp-in", "mcp-prefixed-name", "edit-uri-in", "move-dir-in",
+    "edit-real", "edit-real-edits", "edit-template-env", "edit-scripts-normal", "edit-cached-empty",
+}
+cancel_ids = {"edit-always-only"}
+reject_ids = {
+    "edit-out", "shell", "mcp-evil", "unknown", "edit-uri-http", "edit-target-uri-out",
+    "edit-unknown-key", "edit-missing-path", "edit-only-target-code", "edit-real-path-protected",
+    "edit-git", "edit-agents", "edit-env", "edit-mcp-config", "edit-hooks",
+    "edit-test-image-lock", "edit-workflow", "edit-prompts", "edit-tri-json", "edit-githooks",
+    "edit-sensitive-words", "edit-root-site-local", "edit-deploy-env", "edit-deploy-env-local",
+    "edit-deploy-site", "edit-deploy-site-bak", "edit-gemini", "edit-tri-artifacts",
+    "edit-scripts-ci", "edit-node-modules", "edit-public-vendor", "edit-root",
+    "move-dir-out", "delete-scripts-dir", "move-deploy-dir", "move-public-dir",
+    "delete-public-vendor-dir", "move-public-vendor-dir",
+    "edit-dist-exact", "edit-data-exact", "edit-backups-exact", "edit-reports-exact", "edit-db-file",
+    "shell-spoof-mcp", "mcp-with-command", "mcp-bare-name", "mcp-near-name",
+    "mcp-structured-wrong-name", "edit-spoof-mcp-valid", "edit-unknown-mcp-path",
+    "edit-mcp-evil-path", "fetch-spoof-mcp", "mcp-conflict-a", "mcp-conflict-b",
+}
+perm = dict(report["perm"])
+expected_ids = allow_ids | cancel_ids | reject_ids
+assert len(report["perm"]) == len(expected_ids), len(report["perm"])
+assert set(perm) == expected_ids, sorted(set(perm) ^ expected_ids)
+for call_id in allow_ids:
+    assert str(perm.get(call_id, "")).startswith("allow-"), (call_id, perm.get(call_id))
+assert perm["edit-always-only"] == "cancelled", perm["edit-always-only"]
+for call_id in reject_ids:
+    assert str(perm.get(call_id, "")).startswith("reject-"), (call_id, perm.get(call_id))
+assert report["modelCalls"] == [{"sessionId": "sid-antigravity-1", "modelId": "gemini-4-carbon-low"}], report["modelCalls"]
+assert report["modeCalls"] == [], report["modeCalls"]
+assert {"sessionId": "sid-antigravity-1", "configId": "mode", "value": "accept-edits"} in report["configCalls"]
+assert {"sessionId": "sid-antigravity-1", "configId": "thought_level", "value": "extreme"} in report["configCalls"]
+assert report["sessionClosed"] is True
+assert not os.path.exists(report["home"]), report["home"]
+assert not os.path.exists(report["bridgeDir"]), report["bridgeDir"]
+log_text = open(log_f, encoding="utf-8").read()
+assert "acp_permission" in log_text
+assert "TOOL_OUTPUT_SECRET" not in open(out_f, encoding="utf-8").read()
+assert "THOUGHT_SECRET" not in open(out_f, encoding="utf-8").read()
+runs = [m for m in recorded if m.get("type") == "run"]
+assert len(runs) == 2 and all(m.get("op") == "test-file" and m.get("path") == "test/a.test.js" for m in runs), runs
+assert recorded[0] == {"type": "handshake", "run_id": 888, "run_attempt": 1}
+assert recorded[-1] == {"type": "verify_snapshot"}
+assert report["mcpCalls"] == [
+    [True, "TEST_FAILED", initial_sha],
+    [False, "PASS", report["snapPass"]],
+], report["mcpCalls"]
+assert report["mcpCalls"][1][2] != report["mcpCalls"][0][2]
+final_sha = workspace_sha(work)
+assert "FIXED again" in open(os.path.join(work, "src", "app.js"), encoding="utf-8").read()
+assert outcomes == [
+    ("run", False, initial_sha, "TEST_FAILED"),
+    ("run", True, report["snapPass"], "PASS"),
+    ("verify", "MISMATCH", final_sha, None),
+], outcomes
+assert final_sha != report["snapPass"]
+
+# 2) 模型命中 configOptions 时优先 set_config_option，并处理 config_option_update
+reset_source()
+recorded.clear()
+outcomes.clear()
+os.environ["TEST_AGY_MODE"] = "config_option_update"
+set_agent_env("gemini-4-carbon", "deep")
+rc_cfg = run_session(887, 1, stage="revise")
+assert rc_cfg == 0, open(log_f, encoding="utf-8").read()
+report_cfg = read_report()
+assert report_cfg.get("error") is None, report_cfg
+assert report_cfg["modelCalls"] == [], report_cfg["modelCalls"]
+assert {"sessionId": "sid-antigravity-1", "configId": "model", "value": "gemini-4-carbon"} in report_cfg["configCalls"]
+assert {"sessionId": "sid-antigravity-1", "configId": "thought_level", "value": "deep"} in report_cfg["configCalls"]
+assert len(report_cfg["mcpCalls"]) == 2 and report_cfg["mcpCalls"][1][1] == "PASS"
+assert report_cfg["sessionClosed"] is True
+assert not os.path.exists(report_cfg["home"]) and not os.path.exists(report_cfg["bridgeDir"])
+
+# 3) 末段为空时按工具边界回退前段并以空行分隔
+os.environ["TEST_AGY_MODE"] = "fallback"
+set_agent_env("", "")
+recorded.clear()
+outcomes.clear()
+rc_seg = run_session(886, 1, stage="revise")
+assert rc_seg == 0, open(log_f, encoding="utf-8").read()
+assert open(out_f, encoding="utf-8").read() == "first segment\n\nsecond segment", repr(open(out_f, encoding="utf-8").read())
+report_seg = read_report()
+assert not os.path.exists(report_seg["home"]) and not os.path.exists(report_seg["bridgeDir"])
+
+# 4) 结构化 RPC 错误优先于 stderr 中的 401/429 诊断，不被改写为认证/限流
+os.environ["TEST_AGY_MODE"] = "mixed_error"
+set_agent_env("", "")
+recorded.clear()
+outcomes.clear()
+rc_mixed = run_session(884, 1, stage="revise")
+assert rc_mixed == 1, rc_mixed
+log_mixed = open(log_f, encoding="utf-8").read()
+assert "opaque RPC failure" in log_mixed and "Authentication required" in log_mixed
+mixed_events = [json.loads(line) for line in log_mixed.splitlines() if line.startswith("{")]
+assert any(item.get("event") == "acp_error" and item.get("exit_code") == 1
+           and item.get("stderr") for item in mixed_events), mixed_events
+assert not any(item.get("event") == "error" for item in mixed_events), mixed_events
+
+# 5) 失败路径脱敏：日志与错误不泄露 acp_home/bridge_dir/bridge.sock/token 路径
+os.environ["TEST_AGY_MODE"] = "stderr_error"
+set_agent_env("", "")
+rc_err = run_session(885, 1, stage="revise")
+assert rc_err == 1, rc_err
+report_err = read_report()
+assert not os.path.exists(report_err["home"]) and not os.path.exists(report_err["bridgeDir"])
+log_err = open(log_f, encoding="utf-8").read()
+assert report_err["home"] not in log_err, log_err
+assert report_err["bridgeDir"] not in log_err, log_err
+assert os.path.join(report_err["bridgeDir"], "bridge.sock") not in log_err, log_err
+assert "[REDACTED_ACP_HOME]" in log_err, log_err
+assert "[REDACTED_BRIDGE]" in log_err, log_err
+assert "simulated failure" in log_err, log_err
+
+# 6) ACP 认证错误与限流错误分别映射 10/11（run-agent.sh 沿用规范化退出码）
+os.environ["TEST_AGY_MODE"] = "auth"
+rc_auth = run_session(890, 1, stage="revise")
+assert rc_auth == 10, rc_auth
+assert "Authentication required" in open(log_f, encoding="utf-8").read()
+report_auth = read_report()
+assert not os.path.exists(report_auth["home"])
+assert not report_auth["bridgeDir"] or not os.path.exists(report_auth["bridgeDir"])
+os.environ["TEST_AGY_MODE"] = "quota"
+rc_quota = run_session(891, 1, stage="revise")
+assert rc_quota == 11, rc_quota
+assert "Quota exceeded" in open(log_f, encoding="utf-8").read()
+report_quota = read_report()
+assert not os.path.exists(report_quota["home"])
+assert not report_quota["bridgeDir"] or not os.path.exists(report_quota["bridgeDir"])
+
+# 7) 握手被拒时回退原有 --print/stream-json 路径与参数
+os.environ["TEST_AGY_MODE"] = "ok"
+set_agent_env("gemini-4-carbon-low", "medium")
+reset_source()
+recorded.clear()
+outcomes.clear()
+if os.path.exists(out_f):
+    os.unlink(out_f)
+rc_fallback = run_session(999, 2, stage="revise")
+assert rc_fallback == 0, open(log_f, encoding="utf-8").read()
+assert open(out_f, encoding="utf-8").read() == "fallback-agy-ok"
+assert recorded == [{"type": "handshake", "run_id": 999, "run_attempt": 2}], recorded
+assert outcomes == []
+plain = json.load(open(plain_report, encoding="utf-8"))
+assert plain["prompt"] == prompt_text
+assert "--print=" in plain["args"]
+assert plain["args"][plain["args"].index("--input-format") + 1] == "stream-json"
+assert plain["args"][plain["args"].index("--output-format") + 1] == "stream-json"
+assert plain["args"][plain["args"].index("--mode") + 1] == "accept-edits"
+assert "--sandbox" in plain["args"]
+assert plain["args"][plain["args"].index("--model") + 1] == "gemini-4-carbon-low"
+assert plain["args"][plain["args"].index("--effort") + 1] == "medium"
+assert "acp" not in plain["args"]
+
+stop_srv.set()
+srv.close()
+`;
+    const res = spawnSync(
+      'python3',
+      ['-I', '-c', pyDriver, SESSION_SCRIPT, MCP_PATH, fakeAgy, origHome, work, rtemp, prompt, out, log, acpReport, plainReport, ctrlSock, promptText],
+      { encoding: 'utf8', timeout: 60000 },
+    );
+    assert.equal(res.status, 0, `Antigravity ACP 会话测试失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
+    assert.match(
+      res.stderr,
+      /\[builder-test\] session stage=build calls=2 last_op=test-file last_category=PASS last_exit=0 last_test_snapshot_sha256=[0-9a-f]{64} verify_snapshot=MISMATCH final_snapshot_sha256=[0-9a-f]{64}/,
+    );
+    assert.match(res.stderr, /\[builder-test\] session stage=revise calls=2 .*verify_snapshot=MISMATCH/);
+    assert.match(res.stderr, /category=ADMISSION_DENIED.*降级/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

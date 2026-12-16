@@ -117,6 +117,33 @@ LOG="${OUT}.log"
 mkdir -p "$(dirname "$OUT")"
 : > "$LOG"
 
+resolve_builder_test_session_script() {
+  local script_dir session_script=""
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -f "${script_dir}/builder-test-session.py" ]; then
+    session_script="${script_dir}/builder-test-session.py"
+  elif [ -f "${script_dir}/scripts/ci/builder-test-session.py" ]; then
+    session_script="${script_dir}/scripts/ci/builder-test-session.py"
+  fi
+  if [ -n "$session_script" ]; then
+    printf '%s' "$session_script"
+    return 0
+  fi
+  return 1
+}
+
+builder_test_session_ready() {
+  [ "$ROLE" = "builder" ] || return 1
+  [ "$BUILDER_TEST_PHASE" = "code" ] || return 1
+  [ "$BUILDER_TEST_STAGE" = "build" ] || [ "$BUILDER_TEST_STAGE" = "revise" ] || return 1
+  [[ "$BUILDER_TEST_RUN_ID" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$BUILDER_TEST_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || return 1
+  [ -S "/run/ai-sota-test/control.sock" ] || return 1
+  [ -f "/usr/local/lib/ai-sota-test/mcp.py" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  return 0
+}
+
 run_codex() {
   local sandbox="read-only"
   [ "$ROLE" = "builder" ] && sandbox="workspace-write"
@@ -132,10 +159,53 @@ run_codex() {
     cmd+=(-c "model_reasoning_effort=\"${TRI_AGENT_CODEX_EFFORT}\"")
   fi
   cmd+=(-o "$OUT" -)
+  if [ "$ROLE" = "builder" ]; then
+    local session_script
+    session_script="$(resolve_builder_test_session_script)"
+    if [ -n "$session_script" ] && builder_test_session_ready; then
+      (
+        cd "$WORKDIR" && python3 -I "$session_script" --cli codex \
+          --stage "$BUILDER_TEST_STAGE" \
+          --phase "$BUILDER_TEST_PHASE" \
+          --run-id "$BUILDER_TEST_RUN_ID" \
+          --run-attempt "$BUILDER_TEST_RUN_ATTEMPT" \
+          --workdir "$WORKDIR" \
+          --out "$OUT" \
+          --log "$LOG" \
+          --runner-temp "${RUNNER_TEMP:-}" \
+          --stdin-file "$PROMPT" \
+          -- "${cmd[@]}"
+      )
+      return $?
+    fi
+  fi
   ( cd "$WORKDIR" && "${cmd[@]}" < "$PROMPT" > "$LOG" 2>&1 )
 }
 
 run_agy() {
+  # 代码阶段 Builder 在受控入口就绪时改走 agy acp 会话路径（会话级 mcpServers 与程序化权限审批，
+  # 由 builder-test-session.py 以隔离临时 HOME 启动并仅放行工作区编辑与 ai-sota-test/builder_test）；
+  # 其余角色、非代码阶段或入口未就绪/握手被拒时回退原 --print/stream-json 路径。
+  if [ "$ROLE" = "builder" ]; then
+    local session_script
+    session_script="$(resolve_builder_test_session_script)"
+    if [ -n "$session_script" ] && builder_test_session_ready; then
+      (
+        cd "$WORKDIR" && python3 -I "$session_script" --cli antigravity \
+          --stage "$BUILDER_TEST_STAGE" \
+          --phase "$BUILDER_TEST_PHASE" \
+          --run-id "$BUILDER_TEST_RUN_ID" \
+          --run-attempt "$BUILDER_TEST_RUN_ATTEMPT" \
+          --workdir "$WORKDIR" \
+          --out "$OUT" \
+          --log "$LOG" \
+          --runner-temp "${RUNNER_TEMP:-}" \
+          --stdin-file "$PROMPT" \
+          -- "$BIN"
+      )
+      return $?
+    fi
+  fi
   local mode="plan"
   [ "$ROLE" = "builder" ] && mode="accept-edits"
   # agy 的 -p/--print 接收单个参数；大提示词会触发 Linux 单参数上限（MAX_ARG_STRLEN）。
@@ -220,23 +290,11 @@ run_opencode() {
   if [ "$ROLE" = "builder" ]; then
     # Builder 彻底关闭 shell（仓库测试/自检由隔离 CI 或受控本地 MCP 执行），仅使用内置文件工具编辑受外部目录限制的工作副本。
     config='{"$schema":"https://opencode.ai/config.json","permissions":[{"action":"external_directory","resource":"*","effect":"deny"},{"action":"webfetch","resource":"*","effect":"deny"},{"action":"websearch","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"}]}'
-    local script_dir session_script=""
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [ -f "${script_dir}/builder-test-session.py" ]; then
-      session_script="${script_dir}/builder-test-session.py"
-    elif [ -f "${script_dir}/scripts/ci/builder-test-session.py" ]; then
-      session_script="${script_dir}/scripts/ci/builder-test-session.py"
-    fi
-    if [ "$BUILDER_TEST_PHASE" = "code" ] \
-       && { [ "$BUILDER_TEST_STAGE" = "build" ] || [ "$BUILDER_TEST_STAGE" = "revise" ]; } \
-       && [[ "$BUILDER_TEST_RUN_ID" =~ ^[1-9][0-9]*$ ]] \
-       && [[ "$BUILDER_TEST_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] \
-       && [ -n "$session_script" ] \
-       && [ -S "/run/ai-sota-test/control.sock" ] \
-       && [ -f "/usr/local/lib/ai-sota-test/mcp.py" ] \
-       && command -v python3 >/dev/null 2>&1; then
+    local session_script
+    session_script="$(resolve_builder_test_session_script)"
+    if [ -n "$session_script" ] && builder_test_session_ready; then
       (
-        cd "$WORKDIR" && python3 -I "$session_script" \
+        cd "$WORKDIR" && python3 -I "$session_script" --cli opencode \
           --stage "$BUILDER_TEST_STAGE" \
           --phase "$BUILDER_TEST_PHASE" \
           --run-id "$BUILDER_TEST_RUN_ID" \
@@ -264,11 +322,21 @@ esac
 code=$?
 
 if [ "$code" -ne 0 ]; then
+  # 桥接层已规范化的 ACP 认证/限流退出码直接沿用，避免日志格式变化丢失诊断。
+  if [ "$code" -eq 10 ]; then
+    echo "AUTH_EXPIRED：${AGENT} 订阅登录态已失效，请在工作站重新登录后重试" >&2
+    exit 10
+  fi
+  if [ "$code" -eq 11 ]; then
+    echo "QUOTA_EXHAUSTED：${AGENT} 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
+    exit 11
+  fi
   if [ "$AGENT" = codex ]; then
     # Codex 的日志还包含工具输出和所读源码，只用末条 CLI 错误诊断分类。
     combined="$(grep -Ei '^(error:|not logged in([[:space:].]|$))' "$LOG" | tail -n 1 || true)"
   elif [ "$AGENT" = antigravity ]; then
-    # Antigravity 的 stream-json 日志包含工具输出与所读源码，只提取 result/error 事件及非 JSON 诊断行。
+    # Antigravity 的 stream-json 日志包含工具输出与所读源码，只提取 result/error 事件及非 JSON 诊断行；
+    # ACP 会话桥接的 acp_error 事件已按退出码 10/11/1 规范化，不在此二次按 stderr 内容改写分类。
     combined="$(python3 - "$LOG" <<'PY'
 import json
 import sys
@@ -305,11 +373,11 @@ PY
   else
     combined="$(printf '%s\n%s' "$(cat "$LOG" 2>/dev/null || true)" "$(cat "$OUT" 2>/dev/null || true)")"
   fi
-  if printf '%s' "$combined" | grep -Eiq 'not logged in|please (log ?in|login)|sign ?in|authentication failed|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(entication)? expired|401'; then
+  if printf '%s' "$combined" | grep -Eiq 'not logged in|please (log ?in|login)|sign ?in|authentication failed|authentication required|unauthorized|invalid credentials|token[^\n]*expired|expired[^\n]*token|auth(entication)? expired|401'; then
     echo "AUTH_EXPIRED：${AGENT} 订阅登录态已失效，请在工作站重新登录后重试" >&2
     exit 10
   fi
-  if printf '%s' "$combined" | grep -Eiq 'quota|rate[ _-]?limit|usage limit|limit reached|insufficient (quota|credits)|exceeded[^\n]*(limit|quota)|too many requests|429|resets? at'; then
+  if printf '%s' "$combined" | grep -Eiq 'quota|rate[ _-]?limit|usage limit|limit reached|insufficient (quota|credits)|exceeded[^\n]*(limit|quota)|too many requests|429|resets? at|resource[_ ]exhausted'; then
     echo "QUOTA_EXHAUSTED：${AGENT} 订阅窗口限流或额度耗尽，请等待恢复后重试" >&2
     exit 11
   fi
