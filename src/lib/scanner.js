@@ -11,21 +11,105 @@ function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// 线性扫描正则结构，识别嵌套量词、重复可选分支与反向引用。
+// 不使用正则去解析正则，避免对用户提交的 500 字符表达式产生多项式回溯。
+function regexStructureIssue(pattern) {
+  const groups = [];
+  let inClass = false;
+  let escaped = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    const top = groups[groups.length - 1];
+    if (escaped) {
+      if (!inClass && ch >= '1' && ch <= '9') return 'backref';
+      if (top) {
+        top.content += '\\' + ch;
+        top.branches[top.branches.length - 1] += '\\' + ch;
+      }
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (inClass) {
+      if (top) {
+        top.content += ch;
+        top.branches[top.branches.length - 1] += ch;
+      }
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      if (top) {
+        top.content += ch;
+        top.branches[top.branches.length - 1] += ch;
+      }
+      continue;
+    }
+    if (ch === '(') {
+      if (top) {
+        top.content += ch;
+        top.branches[top.branches.length - 1] += ch;
+      }
+      groups.push({ hasQuantifier: false, content: '', branches: [''] });
+      continue;
+    }
+    if (ch === ')') {
+      const group = groups.pop();
+      if (!group) continue;
+      let j = i + 1;
+      while (j < pattern.length && /\s/.test(pattern[j])) j++;
+      const quantified = pattern[j] === '+' || pattern[j] === '*' || pattern[j] === '{';
+      if (quantified && group.hasQuantifier) return 'nested';
+      if (quantified) {
+        const nonempty = group.branches.filter((branch) => branch.length > 0);
+        if (nonempty.length >= 2 && new Set(nonempty).size < nonempty.length) return 'duplicate';
+      }
+      const parent = groups[groups.length - 1];
+      if (parent) {
+        parent.content += group.content + (quantified ? pattern.slice(j, j + 1) : '') + ')';
+        parent.branches[parent.branches.length - 1] += '(' + group.content + (quantified ? pattern.slice(j, j + 1) : '') + ')';
+        if (quantified) parent.hasQuantifier = true;
+      }
+      continue;
+    }
+    if (ch === '|') {
+      if (top) top.branches.push('');
+      continue;
+    }
+    if (ch === '+' || ch === '*' || ch === '}') {
+      if (top) top.hasQuantifier = true;
+    }
+    if (top) {
+      top.content += ch;
+      top.branches[top.branches.length - 1] += ch;
+    }
+  }
+  return null;
+}
+
 // 校验自定义正则，返回错误信息或 null
 export function validatePattern(kind, pattern) {
   if (!pattern || !String(pattern).trim()) return '规则内容不能为空';
   if (String(pattern).length > 500) return '规则内容不能超过 500 个字符';
   if (kind === 'regex') {
+    let re;
     try {
-      const re = new RegExp(pattern, 'g');
-      if (re.test('')) return '正则会匹配空字符串，请收紧表达式';
+      // 自定义正则由已认证管理员维护；此处先校验语法与空匹配，再由线性结构扫描拒绝高风险写法。
+      // codeql[js/regex-injection]
+      re = new RegExp(pattern, 'g');
     } catch (e) {
       return '正则语法错误：' + e.message;
     }
+    if (re.test('')) return '正则会匹配空字符串，请收紧表达式';
     // 拒绝可能引发灾难性回溯的写法（嵌套量词、带量词的重复分支）：Node 正则没有超时，一旦卡住会拖垮整个站点
-    if (/\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*[+*{]/.test(pattern)) return '正则含有嵌套量词（如 (a+)+），可能导致服务卡死，请改写';
-    if (/\(([^()|]+)\|\1\)\s*[+*{]/.test(pattern)) return '正则含有重复的可选分支（如 (a|a)*），可能导致服务卡死，请改写';
-    if (/\\[1-9]/.test(pattern)) return '不支持反向引用';
+    const issue = regexStructureIssue(pattern);
+    if (issue === 'nested') return '正则含有嵌套量词（如 (a+)+），可能导致服务卡死，请改写';
+    if (issue === 'duplicate') return '正则含有重复的可选分支（如 (a|a)*），可能导致服务卡死，请改写';
+    if (issue === 'backref') return '不支持反向引用';
   }
   return null;
 }

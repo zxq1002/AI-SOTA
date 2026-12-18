@@ -378,7 +378,7 @@ test('inspect / strip / protect：同段前置字面 ![ 与链接标题不抢占
     `![未定义] ![图](${png})`,
     `[参考](https://example.com '<img src="${png}">') <img src="${png}">`,
   ];
-  for (const doc of docs) {
+  for (const [index, doc] of docs.entries()) {
     const info = inspectMarkdownInlineImages(doc);
     assert.equal(info.hasImages, true, doc);
     const ranges = inlineImageProtectedRanges(doc);
@@ -386,7 +386,7 @@ test('inspect / strip / protect：同段前置字面 ![ 与链接标题不抢占
     assert.equal(doc.slice(...ranges[0]).replace(/\s+/g, ''), png.split(',')[1], doc);
     const { content, stripped } = stripInlineImages(doc);
     assert.equal(stripped, 1, doc);
-    if (!doc.includes('example.com')) assert.ok(!content.includes(';base64,'), doc);
+    if (index !== 2) assert.ok(!content.includes(';base64,'), doc);
   }
   // 链接标题里的形似标签必须原样保留，只剥离其后的真实图片。
   const titleDoc = docs[2];

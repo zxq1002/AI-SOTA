@@ -169,7 +169,7 @@ test('设置页面只读展示与 GCP 入口，路由受登录/CSRF/内部令牌
     const page = await app.inject({ url: '/admin/settings', cookies });
     assert.equal(page.statusCode, 200);
     assert.match(page.body, /主主持.*只读/); assert.match(page.body, /宿主会话（只读）/);
-    assert.match(page.body, /console.cloud.google.com\/billing/); assert.match(page.body, /赠金余额暂不支持自动查询/);
+    assert.match(page.body, /console\.cloud\.google\.com\/billing/); assert.match(page.body, /赠金余额暂不支持自动查询/);
     assert.equal((await app.inject({ method: 'POST', url: '/admin/settings/discussion-models', cookies, payload: {} })).statusCode, 403);
     const csrf = page.body.match(/name="_csrf" value="([^"]+)"/)[1];
     await app.inject({ method: 'POST', url: '/internal/worker/heartbeat', headers: { authorization: 'Bearer model-worker-token' }, payload: { modelConfig: { protocol: 1 } } });

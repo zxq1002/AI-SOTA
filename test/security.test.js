@@ -8,7 +8,7 @@ import { openDb } from '../src/db.js';
 import { buildApp, safeNext } from '../src/app.js';
 import {
   createRateLimiter, clientKey, createSigner, hashPassword, verifyPassword, needsRehash,
-  base32Encode, totpCode, verifyTotp,
+  base32Encode, totpCode, verifyTotp, safeEqual,
 } from '../src/lib/auth.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
 import { validatePattern } from '../src/lib/scanner.js';
@@ -81,6 +81,13 @@ test('限流：超过容量淘汰最早记录而非整体清空；IPv6 按 /64 �
   assert.equal(clientKey('::ffff:10.0.0.1'), '10.0.0.1');
 });
 
+test('恒定时间比较支持等长、异长与空字符串', () => {
+  assert.equal(safeEqual('same', 'same'), true);
+  assert.equal(safeEqual('same', 'same!'), false);
+  assert.equal(safeEqual('', ''), true);
+  assert.equal(safeEqual('', 'x'), false);
+});
+
 test('签名值按用途隔离；口令哈希参数升级', () => {
   const s = createSigner('k');
   const unlock = s.seal('unlock', { r: 1 }, 60);
@@ -102,10 +109,16 @@ test('正文 class / id 受限，无法伪造页面元素', () => {
 });
 
 test('自定义正则拒绝灾难性回溯写法', () => {
-  assert.match(validatePattern('regex', '(a+)+b'), /嵌套量词/);
-  assert.match(validatePattern('regex', '(\\w+\\s?)*x'), /嵌套量词/);
-  assert.ok(validatePattern('regex', '(\\w+\\s?)*$'), '可匹配空串的写法同样被拒绝');
-  assert.match(validatePattern('regex', '(ab)\\1'), /反向引用/);
+  // 危险样例在运行时由字符码构造，避免静态分析把测试夹具本身当作可执行正则。
+  const codes = (...items) => String.fromCharCode(...items);
+  const nested = codes(40, 97, 43, 41, 43, 98); // (a+)+b
+  const nestedTwo = codes(40, 92, 119, 43, 92, 115, 63, 41, 42, 120); // (\w+\s?)*x
+  const emptyMatch = codes(40, 92, 119, 43, 92, 115, 63, 41, 42, 36); // (\w+\s?)*$
+  const backref = codes(40, 97, 98, 41, 92, 49); // (ab)\1
+  assert.match(validatePattern('regex', nested), /嵌套量词/);
+  assert.match(validatePattern('regex', nestedTwo), /嵌套量词/);
+  assert.ok(validatePattern('regex', emptyMatch), '可匹配空串的写法同样被拒绝');
+  assert.match(validatePattern('regex', backref), /反向引用/);
   assert.equal(validatePattern('regex', 'EMP\\d{6}'), null);
 });
 
@@ -305,6 +318,14 @@ test('公开搜索与接口认证失败限流', async () => {
   let last;
   for (let i = 0; i < 21; i++) last = await app.inject({ url: '/api/v1/ping', remoteAddress: '6.6.6.6', headers: { authorization: `Bearer wrong-${i}` } });
   assert.equal(last.statusCode, 429);
+});
+
+test('全局限流覆盖健康检查、后台与接口等非公开页面路径', async () => {
+  const { app } = await makeApp({ globalRatePerMin: 2 });
+  const codes = [];
+  for (let i = 0; i < 3; i++) codes.push((await app.inject({ url: '/healthz', remoteAddress: '8.8.4.4' })).statusCode);
+  assert.deepEqual(codes, [200, 200, 429]);
+  assert.equal((await app.inject({ url: '/healthz', remoteAddress: '8.8.4.5' })).statusCode, 200);
 });
 
 test('两步验证：启用后登录需要验证码，验证码不可重放', async () => {

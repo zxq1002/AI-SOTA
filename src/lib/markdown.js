@@ -20,11 +20,27 @@ export const RENDER_REV = 11;
 // 页面自身使用的元素 ID，正文标题不得占用（否则会干扰页面脚本）
 const RESERVED_IDS = new Set(['main', 'toc-panel', 'ver-select', 'q', 'reports', 'hero-dial', 'band-dial', 'about-dial', 'pw', 'mermaid']);
 
+// 线性移除 HTML 标签：跳过每个 <...> 区间，避免用正则清洗多字符标签绕过或回溯。
+// 未闭合的 '<' 按普通字符保留，随后会被下方字符白名单过滤。
+function stripHtmlTags(s) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === '<') {
+      const end = s.indexOf('>', i + 1);
+      if (end > i + 1) {
+        i = end + 1;
+        continue;
+      }
+    }
+    out += s[i];
+    i++;
+  }
+  return out;
+}
+
 function headingSlug(s) {
-  const slug = String(s)
-    .trim()
-    .toLowerCase()
-    .replace(/<[^>]+>/g, '')
+  const slug = stripHtmlTags(String(s).trim().toLowerCase())
     .replace(/[\s]+/g, '-')
     .replace(/[^\p{L}\p{N}\-_]/gu, '')
     .replace(/-{2,}/g, '-')

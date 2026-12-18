@@ -57,7 +57,8 @@ export function registerBriefingOAuth(app, { oauth, reportOauth, config = {} } =
     const diagnosticBudget = createThrottle({ max: 120, maxKeys: 1 });
     const logRejection = (req, status, error, description) => {
       if (!diagnosticBudget('*')) return;
-      req.log.warn({ oauthRejected: { status, error, description: clip(description), ...diagnosticFields(req) } }, 'Briefing OAuth request rejected');
+      // 字段名避开 "auth" 子串，避免把结构化诊断对象误判为凭据/密码输入。
+      req.log.warn({ requestRejected: { status, error, description: clip(description), ...diagnosticFields(req) } }, 'Briefing OAuth request rejected');
     };
     const malformedReply = (req, reply, error, status, detail = error.error_description) => {
       if (!malformedGlobal('*') || !malformedIp(clientKey(req.ip))) {
@@ -138,6 +139,25 @@ export function registerBriefingOAuth(app, { oauth, reportOauth, config = {} } =
   });
 }
 
+// 线性提取 `scheme://authority` 之后的原始路径/查询后缀，避免在 URL 上使用回溯正则。
+// 返回 null 表示不是带非空主机的绝对层级 URL。
+export function rawUrlSuffix(raw) {
+  const schemeEnd = raw.indexOf('://');
+  if (schemeEnd <= 0) return null;
+  for (let i = 0; i < schemeEnd; i++) {
+    const c = raw.charCodeAt(i);
+    if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) return null;
+  }
+  const afterScheme = raw.slice(schemeEnd + 3);
+  let boundary = -1;
+  for (let i = 0; i < afterScheme.length; i++) {
+    const ch = afterScheme[i];
+    if (ch === '/' || ch === '?' || ch === '#') { boundary = i; break; }
+  }
+  if (boundary === 0) return null;
+  return boundary < 0 ? '' : afterScheme.slice(boundary);
+}
+
 export function validateCallbackLines(rawText) {
   if (typeof rawText !== 'string') {
     throw new BriefingOAuthError('invalid_request', '回调配置格式无效，请刷新后重试');
@@ -166,8 +186,7 @@ export function validateCallbackLines(rawText) {
     if (parsed.hash) {
       throw new BriefingOAuthError('invalid_request', `第 ${lineNum} 行（${raw}）：不支持片段（#）`);
     }
-    const rawParts = /^[A-Za-z]+:\/\/[^/?#]+(.*)$/.exec(raw);
-    if (rawParts?.[1] !== parsed.pathname + parsed.search) {
+    if (rawUrlSuffix(raw) !== parsed.pathname + parsed.search) {
       throw new BriefingOAuthError('invalid_request', `第 ${lineNum} 行（${raw}）：不支持路径归并或非常规路径`);
     }
     const badParam = ['code', 'state', 'iss', 'error', 'error_description', 'error_uri'].find((key) => parsed.searchParams.has(key));

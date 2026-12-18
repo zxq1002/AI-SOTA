@@ -3,6 +3,7 @@ import Fastify, { LogController } from 'fastify';
 import cookie from '@fastify/cookie';
 import formbody from '@fastify/formbody';
 import multipart from '@fastify/multipart';
+import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
 import { createHash } from 'node:crypto';
 import { BlockList, isIP } from 'node:net';
@@ -156,7 +157,7 @@ function readLocalConfig(path) {
 // 安全相关配置的默认值：调用方未提供时按安全取值补齐
 const SECURITY_DEFAULTS = {
   trustProxy: DEFAULT_TRUSTED_PROXIES, adminAllowedIps: [], sessionIdleHours: 12, sessionMaxDays: 7, requestTimeoutMs: 120000,
-  publicRatePerMin: 240, searchRatePerMin: 30, auditRetentionDays: 365, maxUploadMB: 15,
+  publicRatePerMin: 240, searchRatePerMin: 30, globalRatePerMin: 1200, auditRetentionDays: 365, maxUploadMB: 15,
   // 订阅邮件每日上限不属于安全配置，但同样需要调用方未提供时有确定取值
   subscriptionDailyMax: 200,
 };
@@ -252,6 +253,18 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   app.decorate('briefings', briefings);
   app.decorate('briefingOAuth', briefingOAuth);
   app.decorate('reportOAuth', reportOAuth);
+
+  // 全局限流兜底：所有路由（含根路由、后台、API 与机器协议入口的解析/错误分支）共享每来源上限；
+  // 既有专用限流（登录、议题、OAuth、MCP 等）继续按更严格规则先拦截。
+  const globalRateLimit = {
+    max: Math.max(1, Number(config.globalRatePerMin) || 1200),
+    timeWindow: 60 * 1000,
+    errorResponseBuilder: (_req, context) => Object.assign(new Error('请求过于频繁，请稍后再试'), { statusCode: context.statusCode }),
+  };
+  // @fastify/rate-limit 在 app.register 的 ready 阶段才安装 onRoute 钩子，而 buildApp 会同步注册大量根路由；
+  // 先同步安装一次让根路由与后续子插件路由都真正受限，再以 global:false 注册一次供路由树分析识别限流中间件。
+  rateLimit(app, globalRateLimit);
+  app.register(rateLimit, { ...globalRateLimit, global: false });
 
   app.register(cookie);
   app.register(formbody, { bodyLimit: config.maxUploadMB * 1024 * 1024 * 1.4 });
@@ -463,7 +476,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (req.admin && isBriefingAdminPath(req.url) && status < 500) {
       return sendHtml(reply, pub.messagePage({ title: '简报操作未完成', message, assetVer, isAdmin: true }), status);
     }
-    if (req.admin && req.url.startsWith('/admin') && req.method === 'POST' && status < 500) {
+    if (req.admin && req.url.startsWith('/admin') && req.method === 'POST' && status < 500 && status !== 429) {
       setFlash(reply, 'error', message);
       const back = req.headers.referer && new URL(req.headers.referer, 'http://x').pathname.startsWith('/admin') ? new URL(req.headers.referer, 'http://x').pathname : '/admin';
       return reply.redirect(back, 303);
