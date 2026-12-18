@@ -72,7 +72,8 @@ function regexStructureIssue(pattern) {
       if (parent) {
         parent.content += group.content + (quantified ? pattern.slice(j, j + 1) : '') + ')';
         parent.branches[parent.branches.length - 1] += '(' + group.content + (quantified ? pattern.slice(j, j + 1) : '') + ')';
-        if (quantified) parent.hasQuantifier = true;
+        // 子组内部的量词同样属于父组内容：((a+))+$ 外层加量词仍会嵌套回溯。
+        if (quantified || group.hasQuantifier) parent.hasQuantifier = true;
       }
       continue;
     }
@@ -104,7 +105,8 @@ export function validatePattern(kind, pattern) {
   if (kind === 'regex') {
     let re;
     try {
-      re = new RegExp(sanitizeRegex(pattern), 'g');
+      // 与 compileRules 的 'gu' 编译标志保持一致，提前拦下仅 u 模式报错的转义写法（如 [\1]）。
+      re = new RegExp(sanitizeRegex(pattern), 'gu');
     } catch (e) {
       return '正则语法错误：' + e.message;
     }
@@ -136,6 +138,8 @@ export function compileRules(rows) {
       continue;
     }
     if (validatePattern(row.kind, row.pattern)) continue;
+    // 数据库行可能来自旧版本或恢复备份；编译前独立复检结构风险，不依赖写入路径的历史约定。
+    if (row.kind === 'regex' && regexStructureIssue(String(row.pattern))) continue;
     const flags = 'g' + (row.ignore_case ? 'i' : '') + 'u';
     let re;
     try {

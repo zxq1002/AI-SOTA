@@ -187,16 +187,15 @@ test('关于页按锁定规约展示固定五席、强度与有效复审门槛�
   assert.match(page, /质疑席或核验席缺席的轮次不作为通过依据；顾问席或第二主持单席临时缺席时，本轮照常采纳/);
   assert.match(page, /执行器发起 Codex 终审，复核终稿全文与自第 2 轮送审版以来的全部修订/);
   assert.match(page, /终审后终稿若有改动，须重新复核/);
-  const linkedPrivateRepo = [...page.matchAll(/href="([^"]+)"/g)].some((match) => {
+  const linkedPrivateRepo = [...page.matchAll(/https?:\/\/[^\s"'<>]+/g)].map((match) => {
     try {
-      const url = new URL(match[1], 'https://reports.test');
-      return url.hostname === 'github.com'
-        && (url.pathname === '/zxq1002/AI-Discussion-Group' || url.pathname.startsWith('/zxq1002/AI-Discussion-Group/'));
+      return new URL(match[0]);
     } catch {
-      return false;
+      return null;
     }
-  });
-  assert.ok(!linkedPrivateRepo, '公开页面不链接私有仓库');
+  }).filter(Boolean).some((url) => url.hostname.toLowerCase() === 'github.com'
+    && (url.pathname === '/zxq1002/AI-Discussion-Group' || url.pathname.startsWith('/zxq1002/AI-Discussion-Group/')));
+  assert.ok(!linkedPrivateRepo, '公开页面不展示或链接私有仓库地址');
   for (const old of ['主持席 ×2', '试点', '旗舰模型', '≥ 11.9.2', '--members', '--max-cost']) assert.ok(!page.includes(old), old);
   // 读者视角：名称与站点一致，不出现英文表决词；引用由主持人核实（规范“质量要求”），定稿细则折叠
   assert.match(page, /<h1>AI <span>讨论组<\/span><\/h1>/);

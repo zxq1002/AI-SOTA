@@ -146,9 +146,14 @@ test('转义引用标签的跨行定义：扫描与脱敏不破坏图片字节',
 });
 
 test('正则校验', () => {
+  const codes = (...items) => String.fromCharCode(...items);
   assert.match(validatePattern('regex', '('), /正则语法错误/);
   assert.match(validatePattern('regex', 'a*'), /空字符串/);
   assert.equal(validatePattern('keyword', 'abc'), null);
+  assert.match(validatePattern('regex', codes(40, 40, 97, 43, 41, 41, 43, 36)), /嵌套量词/); // ((a+))+$
+  assert.match(validatePattern('regex', codes(91, 92, 49, 93)), /正则语法错误/); // [\1] 仅在非 u 模式可编译
+  const unvalidated = compileRules([{ id: 902, kind: 'regex', name: '旧规则', pattern: codes(40, 40, 97, 43, 41, 41, 43, 36), ignore_case: 0, action: 'mask', replacement: '', enabled: 1 }]);
+  assert.deepEqual(unvalidated, [], 'compileRules 也不编译含结构风险的数据库旧规则');
 });
 
 test('内联 data 图片载荷不参与扫描与替换，图片两侧命中保持正确行列', () => {

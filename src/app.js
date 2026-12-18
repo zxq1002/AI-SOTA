@@ -264,6 +264,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   // @fastify/rate-limit 在 app.register 的 ready 阶段才安装 onRoute 钩子，而 buildApp 会同步注册大量根路由；
   // 先同步安装一次让根路由与后续子插件路由都真正受限，再以 global:false 注册一次供路由树分析识别限流中间件。
   rateLimit(app, globalRateLimit);
+  // Fastify 的 404 处理器直接挂在底层 router 上，不经过 onRoute 钩子，需在处理器内手动套用同一限流器。
+  const notFoundRateLimit = app.rateLimit();
   app.register(rateLimit, { ...globalRateLimit, global: false });
 
   app.register(cookie);
@@ -484,7 +486,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return sendHtml(reply, pub.messagePage({ title: status >= 500 ? '出错了' : '请求无法完成', message, assetVer, isAdmin: !!req.admin }), status);
   });
 
-  app.setNotFoundHandler((req, reply) => {
+  app.setNotFoundHandler(async (req, reply) => {
+    await notFoundRateLimit(req, reply);
     if (req.url.startsWith('/api/') || req.url.startsWith('/internal/') || isBriefingProtocolPath(req.url)) return reply.header('Cache-Control', 'no-store').code(404).send({ error: '接口不存在' });
     // 多带尾斜杠的页面地址（如 /r/slug/）永久跳转到不带斜杠的规范地址，查询参数原样保留。
     // 只在没有路由匹配时处理，不影响已有路由；去掉斜杠后以 // 或 /\ 开头的地址不跳转，避免被当作外站地址

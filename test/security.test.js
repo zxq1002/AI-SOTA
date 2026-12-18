@@ -1,6 +1,7 @@
 // 安全相关测试：每条对应安全审查中的一项修复
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -320,12 +321,74 @@ test('公开搜索与接口认证失败限流', async () => {
   assert.equal(last.statusCode, 429);
 });
 
-test('全局限流覆盖健康检查、后台与接口等非公开页面路径', async () => {
+test('全局限流覆盖健康检查、未匹配路由与后台/接口路径', async () => {
   const { app } = await makeApp({ globalRatePerMin: 2 });
   const codes = [];
   for (let i = 0; i < 3; i++) codes.push((await app.inject({ url: '/healthz', remoteAddress: '8.8.4.4' })).statusCode);
   assert.deepEqual(codes, [200, 200, 429]);
   assert.equal((await app.inject({ url: '/healthz', remoteAddress: '8.8.4.5' })).statusCode, 200);
+  const api404 = [];
+  for (let i = 0; i < 3; i++) api404.push((await app.inject({ url: '/api/no-such-path', remoteAddress: '8.8.4.6' })).statusCode);
+  assert.deepEqual(api404, [404, 404, 429], '未匹配的 API 路径也受全局限流保护');
+  const healthPost = [];
+  for (let i = 0; i < 3; i++) healthPost.push((await app.inject({ method: 'POST', url: '/healthz', remoteAddress: '8.8.4.7' })).statusCode);
+  assert.deepEqual(healthPost, [404, 404, 429], '方法未匹配的路径也受全局限流保护');
+});
+
+test('全局限流命中机器入口时保留各协议既有 429 错误码与 Retry-After', async () => {
+  const { app } = await makeApp({ globalRatePerMin: 1 });
+  const hostHeaders = { host: 'reports.test', 'x-forwarded-proto': 'https' };
+  const hitTwice = async (request) => {
+    const first = await app.inject(request);
+    const limited = await app.inject(request);
+    assert.notEqual(first.statusCode, 429, `首请求不应被限流: ${first.statusCode} ${first.body}`);
+    assert.equal(limited.statusCode, 429);
+    assert.ok(limited.headers['retry-after'], '429 必须保留 Retry-After');
+    return limited;
+  };
+  const token = await hitTwice({
+    method: 'POST', url: '/oauth/token', remoteAddress: '10.10.0.1',
+    headers: { ...hostHeaders, 'content-type': 'application/x-www-form-urlencoded' }, payload: 'grant_type=authorization_code',
+  });
+  assert.deepEqual(token.json(), { error: 'temporarily_unavailable', error_description: 'Request rate exceeded' });
+  const metadata = await hitTwice({ url: '/.well-known/oauth-authorization-server', remoteAddress: '10.10.0.2', headers: hostHeaders });
+  assert.deepEqual(metadata.json(), { error: 'temporarily_unavailable', error_description: 'Request rate exceeded' });
+
+  const feed = app.briefings.createFeed({ channel_key: 'muse', name: '限流测试', publish_policy: 'auto_first' }, 'admin');
+  const fixed = app.briefings.createToken({
+    name: 'fixed', channel_key: 'muse', feed_ids: [feed.id], scopes: ['briefings:submit'], transports: ['http', 'mcp'],
+  }, 'admin');
+  const ingest = await hitTwice({
+    method: 'POST', url: '/briefings-api/v1/briefings', remoteAddress: '10.10.0.3',
+    headers: { ...hostHeaders, authorization: `Bearer ${fixed.token}`, 'content-type': 'application/json' }, payload: '{}',
+  });
+  assert.equal(ingest.json().error, 'request_rate_limit');
+  assert.equal(ingest.json().message, 'Request rate exceeded');
+
+  const verifier = 'v'.repeat(43);
+  const redirectUri = 'https://chatgpt.com/connector_platform_oauth_redirect';
+  const resource = 'https://reports.test/mcp/reports';
+  app.reportOAuth.openRegistration();
+  const client = app.reportOAuth.register({
+    client_name: '限流测试客户端', redirect_uris: [redirectUri], token_endpoint_auth_method: 'none',
+  }, { ip: '127.0.0.1' });
+  const pending = app.reportOAuth.authorize({
+    client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code', resource,
+    scope: 'reports:read', code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
+  }, { ip: '127.0.0.1' });
+  app.reportOAuth.requestForSession(pending.id, 's');
+  const approved = app.reportOAuth.consent(pending.id, { sessionId: 's', approve: true, scopes: ['reports:read'], offlineAccess: false, totpVerified: true });
+  const oauthToken = app.reportOAuth.token({
+    grant_type: 'authorization_code', client_id: client.client_id, resource, redirect_uri: redirectUri,
+    code: new URL(approved.redirect).searchParams.get('code'), code_verifier: verifier,
+  }, { ip: '127.0.0.1' });
+  const mcp = await hitTwice({
+    method: 'POST', url: '/mcp/reports', remoteAddress: '10.10.0.4',
+    headers: { ...hostHeaders, authorization: `Bearer ${oauthToken.access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, payload: '{}',
+  });
+  const body = mcp.json();
+  assert.equal(body.error.code, -32000);
+  assert.equal(body.error.message, 'Request rate exceeded');
 });
 
 test('两步验证：启用后登录需要验证码，验证码不可重放', async () => {

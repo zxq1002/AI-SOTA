@@ -87,6 +87,13 @@ export function registerBriefingOAuth(app, { oauth, reportOauth, config = {} } =
     });
     machine.setErrorHandler((error, req, reply) => {
       const status = error.status || error.statusCode || 500;
+      // 全局限流抛出的是通用 Error，不是业务 OAuth 错误：必须先按 OAuth 429 约定返回，
+      // 不能落入畸形请求分支，也不消耗 malformedIp 配额。
+      if (!(error instanceof BriefingOAuthError) && status === 429) {
+        logRejection(req, 429, 'temporarily_unavailable', 'Request rate exceeded');
+        if (!reply.getHeader('retry-after')) reply.header('Retry-After', '60');
+        return reply.code(429).send({ error: 'temporarily_unavailable', error_description: 'Request rate exceeded' });
+      }
       if (!(error instanceof BriefingOAuthError) && status < 500 && req.method === 'POST') {
         // 解析器报错可能含请求片段，日志只记录错误代码。
         return malformedReply(req, reply, status === 413 ? { error: 'invalid_request', error_description: 'Request exceeds OAuth limit' } : { error: 'invalid_request', error_description: 'Malformed OAuth request' }, status, error.code || 'Malformed OAuth request');
