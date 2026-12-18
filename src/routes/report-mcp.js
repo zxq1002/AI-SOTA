@@ -126,16 +126,7 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
         filename: args.filename, slug: args.slug, title: args.title, note: args.note,
         tags: args.tags, notify: args.notify, draft: args.draft,
         origin: 'mcp', actor: identity.clientId,
-        mcp: {
-          clientId: identity.clientId,
-          reason: (() => {
-            const explicitDraft = args.draft === true;
-            const switchOn = store.reportMcpAutoPublish();
-            const preScan = store.scanText(typeof args.content === 'string' ? args.content : '');
-            const blocked = (preScan.summary.byAction?.block || 0) > 0 || preScan.truncated;
-            return explicitDraft || !switchOn ? 'manual-only' : blocked ? 'needs-review' : undefined;
-          })(),
-        },
+        mcp: { clientId: identity.clientId },
       },
     );
   }

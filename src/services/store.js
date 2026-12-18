@@ -4,7 +4,7 @@ import { mkdirSync, readdirSync, rmSync, statSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
 import { now } from '../db.js';
 import { BUILTIN_RULES } from '../lib/rules-builtin.js';
-import { compileRules, scan, applyDecisions, summarize, validatePattern, ACTIONS } from '../lib/scanner.js';
+import { compileRulesDetailed, scan, applyDecisions, summarize, validatePattern, ACTIONS } from '../lib/scanner.js';
 import { extractMeta, slugify, suggestTags } from '../lib/meta.js';
 import { renderMarkdown, RENDER_REV } from '../lib/markdown.js';
 import { parseTerms } from '../lib/doc-history.js';
@@ -586,15 +586,27 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
 
   function ruleContext() {
     if (!compiledCache) {
+      const compiled = compileRulesDetailed(listRules());
       compiledCache = {
-        rules: compileRules(listRules()),
+        rules: compiled.rules,
+        errors: compiled.errors,
         whitelist: listWhitelist().map((w) => w.value),
       };
     }
     return compiledCache;
   }
 
+  function assertRulesCompiled() {
+    const { errors } = ruleContext();
+    if (!errors.length) return;
+    const labels = errors.map((e) => e.id != null
+      ? `#${e.id}${e.name ? `（${e.name}）` : ''}`
+      : (e.name || '未命名规则'));
+    throw new UserError(`已启用的脱敏规则无法编译：${labels.join('、')}；请先在后台“规则”页修正或停用后再发布`, 409);
+  }
+
   function scanText(text) {
+    assertRulesCompiled();
     const { rules, whitelist } = ruleContext();
     const r = scan(text, rules, whitelist);
     return { ...r, summary: summarize(r.hits) };

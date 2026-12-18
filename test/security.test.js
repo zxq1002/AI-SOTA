@@ -414,3 +414,25 @@ test('两步验证：启用后登录需要验证码，验证码不可重放', as
   assert.equal(ok.res.statusCode, 303);
   assert.ok((await app.inject('/admin/login')).body.includes('name="code"'));
 });
+
+test('已启用的脱敏规则无法编译时阻断报告发布并提示规则 ID', async () => {
+  const db = openDb(':memory:');
+  const t = new Date().toISOString();
+  const ruleId = Number(db.run(`INSERT INTO rules(kind,name,pattern,ignore_case,action,replacement,enabled,note,created_at,updated_at)
+    VALUES('regex','损坏规则','(',0,'mask','',1,'',:t,:t)`, { t }).lastInsertRowid);
+  const app = buildApp({ config: { ...base }, db });
+  await app.ready();
+  try {
+    const res = await app.inject({
+      method: 'POST', url: '/api/v1/publish', headers: { authorization: 'Bearer env-token-xyz', 'content-type': 'application/json' },
+      payload: JSON.stringify({ filename: '阻断测试.md', content: '# 阻断测试\n\n正文内容。' }),
+    });
+    assert.equal(res.statusCode, 409);
+    assert.match(res.json().error, new RegExp(`#${ruleId}`));
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 0, '规则无法编译时不得创建待审稿');
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM reports').n, 0, '规则无法编译时不得发布报告');
+  } finally {
+    await app.close();
+    db.close();
+  }
+});

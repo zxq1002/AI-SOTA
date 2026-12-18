@@ -156,6 +156,17 @@ test('正则校验', () => {
   assert.deepEqual(unvalidated, [], 'compileRules 也不编译含结构风险的数据库旧规则');
 });
 
+test('固定长度固定次数的存量规则升级后仍可编译并完成脱敏', () => {
+  const pattern = '((\\d{4})-){3}\\d{4}';
+  assert.equal(validatePattern('regex', pattern), null);
+  const rules = compileRules([{ id: 903, kind: 'regex', name: '固定编号', pattern, ignore_case: 0, action: 'mask', replacement: '[已脱敏]', enabled: 1 }]);
+  assert.equal(rules.length, 1);
+  const text = '业务编号 1234-5678-9012-3456';
+  const result = scan(text, rules);
+  assert.equal(result.hits.length, 1);
+  assert.equal(applyDecisions(text, result.hits, {}).content, '业务编号 [已脱敏]');
+});
+
 test('内联 data 图片载荷不参与扫描与替换，图片两侧命中保持正确行列', () => {
   const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
   const text = `电话 13812345678\n![图](${png})\n邮箱 zhangsan@corp.cn`;

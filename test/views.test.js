@@ -194,7 +194,7 @@ test('关于页按锁定规约展示固定五席、强度与有效复审门槛�
       return null;
     }
   }).filter(Boolean).some((url) => url.hostname.toLowerCase() === 'github.com'
-    && (url.pathname === '/zxq1002/AI-Discussion-Group' || url.pathname.startsWith('/zxq1002/AI-Discussion-Group/')));
+    && url.pathname.startsWith('/zxq1002/AI-Discussion-Group'));
   assert.ok(!linkedPrivateRepo, '公开页面不展示或链接私有仓库地址');
   for (const old of ['主持席 ×2', '试点', '旗舰模型', '≥ 11.9.2', '--members', '--max-cost']) assert.ok(!page.includes(old), old);
   // 读者视角：名称与站点一致，不出现英文表决词；引用由主持人核实（规范“质量要求”），定稿细则折叠
