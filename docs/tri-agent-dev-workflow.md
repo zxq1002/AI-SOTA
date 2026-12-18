@@ -319,7 +319,7 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 运行时变更由维护者手动发起 `deploy.yml`。确认当前 `main` 的 `target_sha`，必要时填写 `site_url`。可填写 `issue_numbers`（逗号分隔）限定关单范围，或勾选 `skip_issue_close` 本次只发布。合并到 `main` 不触发生产部署。
 
 1. **部署前人工核验检查点（独立 `precheck` Job）**：在任何 `npm ci`、镜像构建、建立维护、备份与镜像切换前，以只读方式定位本次发布关联的 Issue：`issue_numbers` 手工指定优先；留空时通过 Actions API 只读查询最近一次 `deploy` Job 成功的 `deploy.yml` 运行 `head_sha` 作为当前已验收提交，再复用 `verify-deploy-issues.mjs` 的提交范围与关联 Issue 发现逻辑（不读取生产凭据、不执行额外生产操作）。仅识别每个关联 Issue「维护者预核验」段落中的 Markdown 复选框：存在未勾选 `- [ ]` 时默认阻断部署，并在运行摘要列出待核验项与关联 Issue；无该段、段落内无复选框或自由文本写“无”时不阻断常规发布。自动基线无法确认、API 异常或手工编号无效时按 Fail-Closed 阻断，该正常拦截不触发 `report-deploy-failure` 生产部署故障告警。
-   - **显式强制跳过与审计**：`workflow_dispatch` 输入 `skip_manual_verification` 默认关闭，仅维护者显式启用时跳过上述人工核验检查点（可另填 `skip_manual_verification_reason`），并在运行摘要/日志及存在未确认项的关联 Issue 留言审计记录（触发者、UTC 时间、运行链接、目标提交、原因与待核验项；摘要列出全部关联 Issue，按 `run_id` 去重）；不跳过 `target_sha` 核对、测试、健康检查、回滚与关单核验，也不能被机器人、PR 内容或自动接力启用。`skip_issue_close` 不跳过该检查点；手工 `issue_numbers` 无效仍 Fail-Closed，自动基线定位失败仅在显式强制跳过时记录定位失败并继续。
+   - **显式强制跳过与审计**：`workflow_dispatch` 输入 `skip_manual_verification` 默认关闭，仅维护者显式启用时跳过上述人工核验检查点（可另填 `skip_manual_verification_reason`），并在运行摘要/日志及存在未确认项的关联 Issue 留言审计记录（触发者、UTC 时间、运行链接、目标提交、原因与待核验项；摘要列出全部关联 Issue，按 `run_id` 去重）；不跳过 `target_sha` 核对、测试、健康检查、回滚与关单核验，也不能被机器人、PR 内容或自动接力启用。`skip_issue_close` 不跳过该检查点；手工 `issue_numbers` 无效仍 Fail-Closed，自动基线定位失败仅在显式强制跳过时记录定位失败并继续；基线确定后的关联 Issue 发现、读取、身份校验或提交范围确认失败即使启用强制跳过仍阻断。
 2. 工作流串行执行，核对实时 `main`。数据库用同一个写事务检查零在途并建立运行专属维护；忙碌或已有维护时保留状态，告警后等待人工重新发起。
 3. 核验数据库与组件备份后切换，校验实际镜像提交、站点健康、启用时的执行器新心跳与锁定版本。终审自检已与部署解耦，按需在 Codex 额度可用时独立运行，不阻断发布。失败保留维护与恢复证据。仅归属和代次仍匹配时解除本次维护。
 4. 独立 `verify-issues` Job 使用验收的实际提交，通过 SSH 和外部访问再次核对当前版本、受控发布记录及健康。任何项无法确认或被后续发布取代，均保留 Issue。

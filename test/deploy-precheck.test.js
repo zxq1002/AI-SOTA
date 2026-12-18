@@ -366,6 +366,34 @@ test('部署前置检查：基线不明或手工编号无效时 Fail-Closed，�
   }), /是 PR，不是需求 Issue/, '手工编号指向 PR 时强制跳过仍须 Fail-Closed');
 });
 
+test('强制跳过仅容忍自动基线定位失败，基线确定后的 Issue 读取或范围确认失败仍阻断', async (t) => {
+  const { dir, previous, target } = gitFixture(t);
+  const api = mockApi({
+    runs: [{ id: 600, path: '.github/workflows/deploy.yml', event: 'workflow_dispatch', head_branch: 'main', status: 'completed', head_sha: previous }],
+    jobsByRun: { 600: [{ name: 'deploy', conclusion: 'success' }] },
+    pulls: [listedPr(300, target, 261), listedPr(301, target, 262)],
+    issues: { 261: PENDING_ISSUE },
+  });
+  await assert.rejects(() => runDeployPrecheck({
+    api, repo: 'o/r', cwd: dir,
+    env: baseEnv({
+      TARGET_SHA: target, GITHUB_SHA: target, SKIP_MANUAL_VERIFICATION: 'true',
+    }),
+  }), /读取 Issue #262 失败/, '基线确定后单个 Issue 读取失败必须阻断，不得清空已识别项或报告为无');
+  assert.equal(api.posted.length, 0, 'Issue 读取失败时不得写出部分审计评论');
+
+  const badRangeApi = mockApi({
+    runs: [{ id: 601, path: '.github/workflows/deploy.yml', event: 'workflow_dispatch', head_branch: 'main', status: 'completed', head_sha: 'f'.repeat(40) }],
+    jobsByRun: { 601: [{ name: 'deploy', conclusion: 'success' }] },
+  });
+  await assert.rejects(() => runDeployPrecheck({
+    api: badRangeApi, repo: 'o/r', cwd: dir,
+    env: baseEnv({
+      TARGET_SHA: target, GITHUB_SHA: target, SKIP_MANUAL_VERIFICATION: 'true',
+    }),
+  }), /无法确认部署提交范围/, '基线确定后提交范围无法确认仍须阻断');
+});
+
 test('强制跳过默认关闭；显式启用时在摘要与关联 Issue 留下完整审计并按 run_id 去重', async () => {
   const comments = new Map([[261, [{
     id: 1, user: { type: 'User', login: 'forger' },

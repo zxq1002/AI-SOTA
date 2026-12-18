@@ -301,7 +301,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 - **Claude 兼容路由**：部署登录检查会识别 `/etc/ai-sota-routes.json` 中已登记的兼容路由；Claude 官方未登录但存在兼容路由时，输出已登记路由并跳过官方登录告警。执行器按冻结模型配置校验路由登记与凭据，只有官方直连绑定要求 `claude` 登录。
 - **只能手动触发**：合并到 main 不会自动上线。同一时间只运行一个部署，后触发的排队等待。
 - **部署前人工核验检查点**：`deploy.yml` 先运行独立只读 `precheck` Job，在 `npm ci` 与镜像构建前检查关联 Issue 的「维护者预核验」段：每项写成 `- [ ]`，维护者完成后改为 `- [x]`；仍有未勾选项时默认阻断部署并在运行摘要列出关联 Issue 与待核验内容，该拦截不会触发 `report-deploy-failure` 生产部署故障告警。无该段、无复选框或自由文本写“无”时不阻断。`issue_numbers` 手工指定优先；留空通过只读 Actions API 查找上次 `deploy` Job 成功的 `deploy.yml` 运行提交作为已验收基线（不读取生产凭据），基线无法确认时按 Fail-Closed 阻断，需填写 `issue_numbers` 或显式强制跳过。
-- **强制跳过人工核验**：工作流输入 `skip_manual_verification` 默认关闭（`false`），仅维护者显式启用时可填写可选 `skip_manual_verification_reason`；启用仅在运行摘要/日志（并仅向存在未确认项的关联 Issue）留下含触发者、UTC 时间、运行链接、原因与未确认项的审计记录（按 `run_id` 去重；摘要列出全部关联 Issue），不跳过 `target_sha` 核对、测试、健康检查、回滚与关单核验；`skip_issue_close` 不跳过人工核验检查点；手工 `issue_numbers` 无效仍阻断。若显式强制跳过时自动基线未能定位，摘要记录定位失败并继续。
+- **强制跳过人工核验**：工作流输入 `skip_manual_verification` 默认关闭（`false`），仅维护者显式启用时可填写可选 `skip_manual_verification_reason`；启用仅在运行摘要/日志（并仅向存在未确认项的关联 Issue）留下含触发者、UTC 时间、运行链接、原因与未确认项的审计记录（按 `run_id` 去重；摘要列出全部关联 Issue），不跳过 `target_sha` 核对、测试、健康检查、回滚与关单核验；`skip_issue_close` 不跳过人工核验检查点；手工 `issue_numbers` 无效仍阻断。若显式强制跳过时自动基线未能定位，摘要记录定位失败并继续；基线确定后的关联 Issue 发现/读取/身份校验或提交范围确认失败仍阻断。
 - **仓库 Secrets**（Settings → Secrets and variables → Actions）：
 
 | Secret | 内容 |

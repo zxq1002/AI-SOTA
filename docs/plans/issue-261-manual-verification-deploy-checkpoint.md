@@ -74,7 +74,7 @@ Relates to #261
 
 - `workflow_dispatch` 新增 `skip_manual_verification`（boolean，默认 `false`）与可选 `skip_manual_verification_reason`（string，默认空），仅传给 `precheck` Job；不在 `deploy` 或自动接力链中读取。
 - 启用时记录 UTC 时间、触发者（`GITHUB_ACTOR`）、运行链接、目标提交、定位方式、清理后的原因（单行、最多 500 字符）及被跳过的未确认项，写入 `GITHUB_STEP_SUMMARY`、日志，并通过 `issues: write` 仅向存在未确认项的关联 Issue 写入带 `<!-- tri-agent-deploy:manual-verification-skip:<run_id> -->` 标记的评论（运行摘要仍列出全部定位到的关联 Issue）；同一运行内重跑/重试先读评论去重并按 `run_id` 幂等；缺少运行链接/触发者或评论写入失败时仍阻断，避免静默跳过。
-- 若自动基线无法定位但维护者显式启用强制跳过，审计摘要记录定位失败并继续；手工 `issue_numbers` 写错、为 PR 或读取失败时即使启用强制跳过也必须 Fail-Closed 阻断；不会伪装为已确认。
+- 若自动基线无法定位但维护者显式启用强制跳过，审计摘要记录定位失败并继续；手工 `issue_numbers` 写错、为 PR 或读取失败时即使启用强制跳过也必须 Fail-Closed 阻断；基线确定后的关联 Issue 发现、读取或身份校验失败以及提交范围无法确认时同样阻断，不会将未知状态报告为“无”；不会伪装为已确认。
 - 强制跳过不改动 `deploy` Job 的 `target_sha` 实时 `main` 核对、测试、维护/备份/切换、健康核验与回滚流程；`verify-issues` 仍执行原有健康与包含性/关单核验。
 
 ### 4.6 免部署 Issue 闭环

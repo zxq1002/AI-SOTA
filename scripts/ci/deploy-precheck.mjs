@@ -118,21 +118,9 @@ async function fetchPrecheckIssues({ api, numbers, manual = false }) {
   return { issues, skipped };
 }
 
-export async function locateAssociatedIssues({
-  api, repo, targetSha, issueInput = '', cwd = process.cwd(), currentRunId = 0, maxPages = 10,
-}) {
-  const raw = String(issueInput || '').trim();
-  if (raw) {
-    const numbers = parseIssueNumbers(raw);
-    if (!numbers.length) throw new Error('手工指定的 Issue 编号无效');
-    const { issues, skipped } = await fetchPrecheckIssues({ api, numbers, manual: true });
-    return { mode: 'manual', issues, skipped, previousSha: null, issueNumbers: numbers };
-  }
+async function locateIssuesFromBaseline({ api, repo, targetSha, previousSha, cwd = process.cwd() }) {
   if (!SHA.test(targetSha || '')) throw new Error('部署目标提交 SHA 无效，无法自动识别关联 Issue');
-  const previousSha = await findPreviousAcceptedSha({ api, repo, currentRunId, maxPages });
-  if (!previousSha) {
-    throw new Error('未找到上次成功的 deploy 工作流记录，无法只读确认当前已验收提交；请填写 issue_numbers，或由维护者显式启用强制跳过并记录原因');
-  }
+  if (!SHA.test(previousSha || '')) throw new Error('缺少有效的已验收提交基线');
   let commits;
   try {
     commits = releaseCommits(previousSha, targetSha, cwd);
@@ -149,6 +137,24 @@ export async function locateAssociatedIssues({
   const numbers = [...discovered.keys()].sort((a, b) => a - b);
   const { issues, skipped } = await fetchPrecheckIssues({ api, numbers, manual: false });
   return { mode: 'discover', issues, skipped, previousSha, issueNumbers: numbers };
+}
+
+export async function locateAssociatedIssues({
+  api, repo, targetSha, issueInput = '', cwd = process.cwd(), currentRunId = 0, maxPages = 10,
+}) {
+  const raw = String(issueInput || '').trim();
+  if (raw) {
+    const numbers = parseIssueNumbers(raw);
+    if (!numbers.length) throw new Error('手工指定的 Issue 编号无效');
+    const { issues, skipped } = await fetchPrecheckIssues({ api, numbers, manual: true });
+    return { mode: 'manual', issues, skipped, previousSha: null, issueNumbers: numbers };
+  }
+  if (!SHA.test(targetSha || '')) throw new Error('部署目标提交 SHA 无效，无法自动识别关联 Issue');
+  const previousSha = await findPreviousAcceptedSha({ api, repo, currentRunId, maxPages });
+  if (!previousSha) {
+    throw new Error('未找到上次成功的 deploy 工作流记录，无法只读确认当前已验收提交；请填写 issue_numbers，或由维护者显式启用强制跳过并记录原因');
+  }
+  return locateIssuesFromBaseline({ api, repo, targetSha, previousSha, cwd });
 }
 
 function modeLabel(located, targetSha) {
@@ -182,15 +188,31 @@ export async function runDeployPrecheck({
   let located;
   let locationError = null;
   const manualInput = Boolean(String(env.ISSUE_NUMBERS || '').trim());
-  try {
+  if (manualInput) {
+    // 手工 issue_numbers 写错、指向 PR 或读取失败必须 Fail-Closed，不因强制跳过而放行。
     located = await locateAssociatedIssues({
       api, repo, targetSha, issueInput: env.ISSUE_NUMBERS, cwd, currentRunId, maxPages,
     });
-  } catch (error) {
-    // 仅自动范围基线定位失败允许维护者显式强制跳过；手工 issue_numbers 写错或读取失败必须 Fail-Closed。
-    if (!forceSkip || manualInput) throw error;
-    locationError = error;
-    located = { mode: 'discover', issues: [], skipped: [], issueNumbers: [], previousSha: null };
+  } else if (forceSkip) {
+    // 仅自动基线定位阶段允许在显式强制跳过时降级；基线确定后的 Issue 发现/读取/身份校验失败仍阻断。
+    let baseline = null;
+    try {
+      baseline = await findPreviousAcceptedSha({ api, repo, currentRunId, maxPages });
+    } catch (error) {
+      locationError = error;
+    }
+    if (!locationError && !baseline) {
+      locationError = new Error('未找到上次成功的 deploy 工作流记录，无法只读确认当前已验收提交；请填写 issue_numbers，或由维护者显式启用强制跳过并记录原因');
+    }
+    if (locationError) {
+      located = { mode: 'discover', issues: [], skipped: [], issueNumbers: [], previousSha: null };
+    } else {
+      located = await locateIssuesFromBaseline({ api, repo, targetSha, previousSha: baseline, cwd });
+    }
+  } else {
+    located = await locateAssociatedIssues({
+      api, repo, targetSha, issueInput: env.ISSUE_NUMBERS, cwd, currentRunId, maxPages,
+    });
   }
   const verified = located.issues.map((issue) => ({
     number: issue.number,
