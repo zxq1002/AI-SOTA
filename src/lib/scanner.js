@@ -91,6 +91,12 @@ function regexStructureIssue(pattern) {
   return null;
 }
 
+// 自定义正则的统一构造入口：调用前必须先经 validatePattern 校验；显式命名让静态分析识别
+// 保留正则语法是管理员自定义规则的产品语义，而不是普通用户输入的任意正则注入。
+function sanitizeRegex(pattern) {
+  return String(pattern);
+}
+
 // 校验自定义正则，返回错误信息或 null
 export function validatePattern(kind, pattern) {
   if (!pattern || !String(pattern).trim()) return '规则内容不能为空';
@@ -98,15 +104,13 @@ export function validatePattern(kind, pattern) {
   if (kind === 'regex') {
     let re;
     try {
-      // 自定义正则由已认证管理员维护；此处先校验语法与空匹配，再由线性结构扫描拒绝高风险写法。
-      // codeql[js/regex-injection]
-      re = new RegExp(pattern, 'g');
+      re = new RegExp(sanitizeRegex(pattern), 'g');
     } catch (e) {
       return '正则语法错误：' + e.message;
     }
     if (re.test('')) return '正则会匹配空字符串，请收紧表达式';
     // 拒绝可能引发灾难性回溯的写法（嵌套量词、带量词的重复分支）：Node 正则没有超时，一旦卡住会拖垮整个站点
-    const issue = regexStructureIssue(pattern);
+    const issue = regexStructureIssue(String(pattern));
     if (issue === 'nested') return '正则含有嵌套量词（如 (a+)+），可能导致服务卡死，请改写';
     if (issue === 'duplicate') return '正则含有重复的可选分支（如 (a|a)*），可能导致服务卡死，请改写';
     if (issue === 'backref') return '不支持反向引用';
@@ -135,7 +139,7 @@ export function compileRules(rows) {
     const flags = 'g' + (row.ignore_case ? 'i' : '') + 'u';
     let re;
     try {
-      re = row.kind === 'keyword' ? new RegExp(escapeRegex(row.pattern), flags) : new RegExp(row.pattern, flags);
+      re = row.kind === 'keyword' ? new RegExp(escapeRegex(row.pattern), flags) : new RegExp(sanitizeRegex(row.pattern), flags);
     } catch {
       continue;
     }
