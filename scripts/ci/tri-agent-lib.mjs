@@ -24,12 +24,37 @@ export const REQUIRE_DEPLOY_LABEL = 'tri-agent:require-deploy';
 export const MANUAL_VERIFICATION_HEADING = '维护者预核验';
 const MANUAL_VERIFICATION_HEADING_RE = new RegExp(`^${MANUAL_VERIFICATION_HEADING}(?:$|[（(:：\\s])`);
 
+function leadingIndentWidth(line) {
+  let width = 0;
+  for (const char of line) {
+    if (char === ' ') width += 1;
+    else if (char === '\t') width += 4 - (width % 4);
+    else break;
+  }
+  return width;
+}
+
+/**
+ * 判断一行缩进 ≥4 的内容是否属于缩进代码块。
+ * 列表项下的嵌套复选框（上一行是父项/正文）仍应计数；仅缩进块前为空行（或同一缩进块延续）时视为代码块示例。
+ */
+function isIndentedCodeLine(lines, index) {
+  if (leadingIndentWidth(lines[index]) < 4) return false;
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const previous = lines[cursor];
+    if (/^\s*$/.test(previous)) return true;
+    if (leadingIndentWidth(previous) >= 4) continue;
+    return false;
+  }
+  return true;
+}
+
 /**
  * 解析 Issue「维护者预核验」段落中的 Markdown 复选框。
  *
  * 唯一结构化确认信号：段落内存在未勾选 `- [ ]` 即视为存在待人工核验项；
  * 无该段、段落内无复选框或自由文本“无”均视为无待人工核验项（不解析自由文本）。
- * 忽略围栏代码块、HTML 注释与其他段落（例如验收条件清单）中的复选框。
+ * 忽略围栏代码块、缩进代码块、HTML 注释与其他段落（例如验收条件清单）中的复选框。
  */
 export function parseManualVerification(body) {
   const lines = String(typeof body === 'string' ? body : '').replace(/\r\n?/g, '\n').split('\n');
@@ -74,21 +99,17 @@ export function parseManualVerification(body) {
       }
       continue;
     }
-    // 独立加粗标题“**维护者预核验**”按最低级标题识别，支持手工撰写的 Issue。
-    const boldHeading = /^\s{0,3}\*\*(维护者预核验(?:[（(：:][^*]*)?)\*\*\s*$/.exec(line);
+    // 独立加粗标题“**维护者预核验**”按最低级标题识别，支持手工撰写的 Issue（允许标题与括号间有空格）。
+    const boldHeading = /^\s{0,3}\*\*([^*]+)\*\*\s*$/.exec(line);
     if (boldHeading && MANUAL_VERIFICATION_HEADING_RE.test(boldHeading[1].trim())) {
       sectionFound = true;
       sectionLevel = 6;
       continue;
     }
     if (sectionLevel === null) continue;
-    // 水平分割线与 Setext 标题下划线结束当前段落，避免其后的普通清单被误算为待核验项。
-    if (/^\s{0,3}(?:={3,}|-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
-      sectionLevel = null;
-      continue;
-    }
-    // 仅识别 0–3 空格缩进的 Markdown 任务列表项；4 空格缩进代码块中的示例不参与判定。
-    const item = /^ {0,3}[-*+][ \t]+\[([ xX])\](?:[ \t]+(.*))?$/.exec(line);
+    if (isIndentedCodeLine(lines, index)) continue;
+    // 任意缩进（含列表子项与 Tab）均计数；缩进代码块已由 isIndentedCodeLine 排除。
+    const item = /^\s*[-*+][ \t]+\[([ xX])\](?:[ \t]+(.*))?$/.exec(line);
     if (!item) continue;
     const detail = String(item[2] || '').trim();
     if (item[1] === ' ') pendingItems.push(detail);

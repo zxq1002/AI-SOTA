@@ -146,6 +146,7 @@ test('parseManualVerification：仅识别维护者预核验段的 Markdown 复�
     '```md',
     '- [ ] 代码块中的示例',
     '```',
+    '',
     '    - [ ] 四空格缩进代码块示例',
     '<!-- - [ ] 注释中的示例',
     '- [ ] 注释第二行 -->',
@@ -158,13 +159,22 @@ test('parseManualVerification：仅识别维护者预核验段的 Markdown 复�
   assert.equal(mixed.pending, true);
   assert.deepEqual(mixed.pendingItems, ['待确认', '']);
 
-  assert.equal(parseManualVerification('### 维护者预核验\n---\n- [ ] 分割线后的普通清单\n').pending, false);
-  assert.equal(parseManualVerification('### 维护者预核验\n正文\n===\n- [ ] Setext 标题后的普通清单\n').pending, false);
-  const bold = parseManualVerification('**维护者预核验**\n- [ ] 加粗标题下的待确认项\n');
+  const divided = parseManualVerification('### 维护者预核验\n- [x] 第一组\n---\n- [ ] 第二组\n');
+  assert.equal(divided.pending, true, '段内水平分割线不得让后续清单漏报');
+  assert.deepEqual(divided.pendingItems, ['第二组']);
+  const nested = parseManualVerification([
+    '### 维护者预核验',
+    '1. 页面',
+    '    - [ ] 四空格子项',
+    '- 父项',
+    '\t- [ ] Tab 子项',
+  ].join('\n'));
+  assert.deepEqual(nested.pendingItems, ['四空格子项', 'Tab 子项'], '列表子项任意缩进与 Tab 均应计数');
+  const bold = parseManualVerification('**维护者预核验 （仅无法由 CI 完成的项目）**\n- [ ] 加粗标题下的待确认项\n');
   assert.equal(bold.sectionFound, true);
   assert.equal(bold.pending, true);
   assert.deepEqual(bold.pendingItems, ['加粗标题下的待确认项']);
-  const indentedMixed = parseManualVerification('### 维护者预核验\n    - [ ] 代码示例\n- [ ] 真实待确认项\n');
+  const indentedMixed = parseManualVerification('### 维护者预核验\n\n    - [ ] 代码示例\n- [ ] 真实待确认项\n');
   assert.deepEqual(indentedMixed.pendingItems, ['真实待确认项']);
   const unclosedComment = parseManualVerification('### 维护者预核验\n<!-- 未闭合注释\n- [ ] 后续仍应识别的待确认项\n');
   assert.equal(unclosedComment.pending, true);
@@ -413,7 +423,7 @@ test('强制跳过仅向待核验 Issue 评论，摘要列出全部关联 Issue�
   assert.deepEqual(api.posted.map((entry) => entry.number), [261], '无待核验项的 Issue 不写跳过评论');
   assert.match(result.summary, /关联 Issue：#261、#262/);
   assert.match(result.summary, /已回写审计评论的待核验关联 Issue：#261/);
-  assert.match(result.summary, /被跳过的未确认项：无|被跳过的未确认项/);
+  assert.match(result.summary, /被跳过的未确认项：\n  - Issue #261/);
 
   const noneApi = mockApi({ issues: { 262: CONFIRMED_ISSUE } });
   const none = await runDeployPrecheck({
