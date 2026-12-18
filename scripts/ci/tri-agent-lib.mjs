@@ -21,6 +21,67 @@ import { inflateRawSync } from 'node:zlib';
 export const AGENTS = ['codex', 'antigravity', 'opencode'];
 export const PHASES = ['design', 'code'];
 export const REQUIRE_DEPLOY_LABEL = 'tri-agent:require-deploy';
+export const MANUAL_VERIFICATION_HEADING = '维护者预核验';
+const MANUAL_VERIFICATION_HEADING_RE = new RegExp(`^${MANUAL_VERIFICATION_HEADING}(?:$|[（(:：\\s])`);
+
+/**
+ * 解析 Issue「维护者预核验」段落中的 Markdown 复选框。
+ *
+ * 唯一结构化确认信号：段落内存在未勾选 `- [ ]` 即视为存在待人工核验项；
+ * 无该段、段落内无复选框或自由文本“无”均视为无待人工核验项（不解析自由文本）。
+ * 忽略围栏代码块、HTML 注释与其他段落（例如验收条件清单）中的复选框。
+ */
+export function parseManualVerification(body) {
+  const lines = String(typeof body === 'string' ? body : '').replace(/\r\n?/g, '\n').split('\n');
+  let sectionLevel = null;
+  let sectionFound = false;
+  let fence = null;
+  let inComment = false;
+  const pendingItems = [];
+  const confirmedItems = [];
+  for (const line of lines) {
+    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceMatch) {
+      const char = fenceMatch[1][0];
+      if (!fence) {
+        fence = { char, len: fenceMatch[1].length };
+        continue;
+      }
+      if (char === fence.char && fenceMatch[1].length >= fence.len && fenceMatch[2].trim() === '') {
+        fence = null;
+        continue;
+      }
+      continue;
+    }
+    if (fence) continue;
+    if (inComment) {
+      if (line.includes('-->')) inComment = false;
+      continue;
+    }
+    if (/^\s*<!--/.test(line) && !line.includes('-->')) {
+      inComment = true;
+      continue;
+    }
+    const heading = /^\s{0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/.exec(line);
+    if (heading) {
+      if (sectionLevel !== null && heading[1].length <= sectionLevel) sectionLevel = null;
+      const text = heading[2].trim();
+      if (MANUAL_VERIFICATION_HEADING_RE.test(text)) {
+        sectionFound = true;
+        sectionLevel = heading[1].length;
+      }
+      continue;
+    }
+    if (sectionLevel === null) continue;
+    const item = /^\s*[-*+][ \t]+\[([ xX])\](?:[ \t]+(.*))?$/.exec(line);
+    if (!item) continue;
+    const detail = String(item[2] || '').trim();
+    if (item[1] === ' ') pendingItems.push(detail);
+    else confirmedItems.push(detail);
+  }
+  return { sectionFound, pending: pendingItems.length > 0, pendingItems, confirmedItems };
+}
+
 export const GATE_CONTEXT = 'tri-agent-gate';
 export const CI_CONTEXT = 'ci';
 export const MANAGED_SCHEMA = 1;

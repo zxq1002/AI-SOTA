@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { evaluateGate } from './check-tri-agent-gate.mjs';
 import { notifyAutomation } from './tri-agent-notify.mjs';
 import { findPlanFile, isValidRequireDesignPaths } from './tri-agent-control.mjs';
-import { classifyManagement, GATE_CONTEXT, GitHubApi, GitHubApiError, parsePipelineBranch, REQUIRE_DEPLOY_LABEL, runGit } from './tri-agent-lib.mjs';
+import { classifyManagement, GATE_CONTEXT, GitHubApi, GitHubApiError, parseManualVerification, parsePipelineBranch, REQUIRE_DEPLOY_LABEL, runGit } from './tri-agent-lib.mjs';
 import {
   classifyPath, classifyPull, codeAutoMergeScope, deployRules, isDesignDeliveryPr, isRelatedIssuePr, listDeliveryPages, requireDeployLabel,
 } from './tri-agent-delivery.mjs';
@@ -171,6 +171,12 @@ async function closeWithoutDeploy(api, issueNumber, pr, rules) {
     await commentOnce(api, issueNumber, `<!-- tri-agent-auto:no-deploy-deferred:${pr.number} -->`, `PR #${pr.number} ${reason}。`);
     return skipped(reason);
   };
+  const holdForManualVerification = async (state) => {
+    const items = state.pendingItems.map((item) => `- ${String(item || '（未填写核验项）').replace(/[\r\n]+/g, ' ').replace(/[`<>@]/g, ' ').trim().slice(0, 200) || '（未填写核验项）'}`).join('\n');
+    await commentOnce(api, issueNumber, `<!-- tri-agent-auto:manual-verification-pending:${pr.number} -->`,
+      `PR #${pr.number}（合并提交 ${pr.merge_commit_sha}）属于免部署变更，但关联 Issue #${issueNumber} 的「维护者预核验」段仍有未确认项，保持打开：\n${items}\n请完成核验并将对应 \`- [ ]\` 改为 \`- [x]\` 后按手册人工关闭本 Issue；自动关单不会绕过部署前人工核验。`);
+    return skipped('关联 Issue 存在未确认人工核验项，保持打开待维护者核验');
+  };
   const blocked = await scanBlockingPrs(api, issueNumber, pr, rules);
   if (blocked.length) return defer(blocked);
 
@@ -178,6 +184,8 @@ async function closeWithoutDeploy(api, issueNumber, pr, rules) {
   if (!await findBotReceipt(api, issueNumber, marker)) {
     const issue = await eligibleIssue(api, issueNumber);
     if (!issue) return skipped('关联 Issue 已关闭或不再符合关单条件');
+    const manual = parseManualVerification(issue.body);
+    if (manual.pending) return holdForManualVerification(manual);
     if (requireDeployLabel(issue)) return remindManualDeploy(api, issueNumber, pr, `关联 Issue 带有 ${REQUIRE_DEPLOY_LABEL} 标签`);
     await api.commentIssue(issueNumber,
       `${marker}
@@ -188,6 +196,8 @@ PR #${pr.number}（合并提交 ${pr.merge_commit_sha}）只修改非运行时�
   if (finalBlocked.length) return defer(finalBlocked);
   const latest = await eligibleIssue(api, issueNumber);
   if (!latest) return skipped('关联 Issue 已关闭或不再符合关单条件');
+  const latestManual = parseManualVerification(latest.body);
+  if (latestManual.pending) return holdForManualVerification(latestManual);
   if (requireDeployLabel(latest)) return remindManualDeploy(api, issueNumber, pr, `关联 Issue 带有 ${REQUIRE_DEPLOY_LABEL} 标签`);
   const current = await api.getPull(pr.number);
   if (!current || current.merged !== true || current.merge_commit_sha !== pr.merge_commit_sha

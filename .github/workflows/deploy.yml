@@ -41,6 +41,14 @@ on:
         description: 手工指定要核验的 Issue 编号（逗号分隔；留空按两次成功部署之间的差异识别）
         type: string
         default: ''
+      skip_manual_verification:
+        description: 强制跳过部署前人工核验检查点（仅维护者显式启用并写入审计记录）
+        type: boolean
+        default: false
+      skip_manual_verification_reason:
+        description: 强制跳过部署前人工核验检查点的原因（可选，写入运行摘要与关联 Issue 审计）
+        type: string
+        default: ''
       skip_issue_close:
         description: 本次只发布，跳过关单核验
         type: boolean
@@ -58,7 +66,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 轻量只读前置检查：在 npm ci、镜像构建、建立维护与任何生产变更前执行人工核验检查点。
+  # 仅本 Job 持 issues: write（强制跳过审计回写），高危 deploy Job 仍保持最小权限。
+  precheck:
+    name: precheck manual verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      actions: read
+    steps:
+      - name: 仅允许从 main 触发
+        run: |
+          test "$GITHUB_REF" = "refs/heads/main" || { echo "部署只允许从 main 触发（当前 ${GITHUB_REF}）" >&2; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      - name: 部署前人工核验检查点
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.target_sha || github.sha }}
+          ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
+          SKIP_MANUAL_VERIFICATION: ${{ inputs.skip_manual_verification }}
+          SKIP_MANUAL_VERIFICATION_REASON: ${{ inputs.skip_manual_verification_reason }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/ci/deploy-precheck.mjs
+
   deploy:
+    needs: precheck
     outputs:
       accepted_sha: ${{ steps.release.outputs.accepted_sha }}
       previous_accepted_sha: ${{ steps.release.outputs.previous_accepted_sha }}
@@ -222,6 +267,7 @@ jobs:
         if: always()
         run: rm -f ~/.ssh/id_ed25519 ~/.ssh/known_hosts ~/.ssh/config deploy/deploy.env
 
+  # 仅在 deploy 或 verify-issues 失败时告警；precheck 正常拦截时 deploy 为 skipped，不会触发生产故障告警。
   report-deploy-failure:
     needs: [deploy, verify-issues]
     if: ${{ always() && !cancelled() && (needs.deploy.result == 'failure' || needs.verify-issues.result == 'failure') && github.ref == 'refs/heads/main' }}

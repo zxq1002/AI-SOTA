@@ -56,10 +56,12 @@ body:
     id: manual_verification
     attributes:
       label: 维护者预核验（仅无法由 CI 完成的项目）
-      description: 真实云凭据、多视口、生产环境等无法在 CI 完成的核验，请写明命令/环境/预期结果；评审前由维护者执行并把结果补充到本段。准备阶段只读取 Issue 正文，评论不会自动下发给 Reviewer。不要重复 CI 已执行的 npm test、check:sensitive、check:pre-merge。
+      description: 每项写成 Markdown 复选框（未完成 `- [ ]`，完成后改为 `- [x]`），并写明命令、环境与预期结果；部署前检查点默认在存在未勾选项时阻断部署，无此类项目请写“无”（不解析自由文本说明）。评审阶段不因缺少此类实机证据开阻塞，会归入非阻塞建议；普通代码缺陷、自动化测试缺失或安全/权限问题仍按阻塞处理。
       placeholder: |
-        例如：在 320px/720px 视口核对页脚两列可点击、邮箱完整可读、无横向溢出。
+        - [ ] 在 320px/720px 视口核对页脚两列可点击、邮箱完整可读、无横向溢出
+        - [ ] 启用执行器时在真实生产环境核对一次心跳与锁定提交
         若本 Issue 本身修改自检脚本，写清 `npm run check:pre-merge -- --strict` 的预期结果与执行环境。
+        没有需要部署前人工核验的项目时写“无”。
     validations:
       required: false
   - type: textarea
