@@ -39,7 +39,8 @@ export function parseManualVerification(body) {
   let inComment = false;
   const pendingItems = [];
   const confirmedItems = [];
-  for (const line of lines) {
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
     const fenceMatch = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fenceMatch) {
       const char = fenceMatch[1][0];
@@ -59,7 +60,8 @@ export function parseManualVerification(body) {
       continue;
     }
     if (/^\s*<!--/.test(line) && !line.includes('-->')) {
-      inComment = true;
+      // 未闭合注释只忽略标记行本身，不吞掉其后可能存在的段落与复选框（Fail-Safe）。
+      if (lines.slice(index + 1).some((rest) => rest.includes('-->'))) inComment = true;
       continue;
     }
     const heading = /^\s{0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/.exec(line);
@@ -72,8 +74,21 @@ export function parseManualVerification(body) {
       }
       continue;
     }
+    // 独立加粗标题“**维护者预核验**”按最低级标题识别，支持手工撰写的 Issue。
+    const boldHeading = /^\s{0,3}\*\*(维护者预核验(?:[（(：:][^*]*)?)\*\*\s*$/.exec(line);
+    if (boldHeading && MANUAL_VERIFICATION_HEADING_RE.test(boldHeading[1].trim())) {
+      sectionFound = true;
+      sectionLevel = 6;
+      continue;
+    }
     if (sectionLevel === null) continue;
-    const item = /^\s*[-*+][ \t]+\[([ xX])\](?:[ \t]+(.*))?$/.exec(line);
+    // 水平分割线与 Setext 标题下划线结束当前段落，避免其后的普通清单被误算为待核验项。
+    if (/^\s{0,3}(?:={3,}|-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      sectionLevel = null;
+      continue;
+    }
+    // 仅识别 0–3 空格缩进的 Markdown 任务列表项；4 空格缩进代码块中的示例不参与判定。
+    const item = /^ {0,3}[-*+][ \t]+\[([ xX])\](?:[ \t]+(.*))?$/.exec(line);
     if (!item) continue;
     const detail = String(item[2] || '').trim();
     if (item[1] === ' ') pendingItems.push(detail);

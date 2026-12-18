@@ -146,6 +146,7 @@ test('parseManualVerification：仅识别维护者预核验段的 Markdown 复�
     '```md',
     '- [ ] 代码块中的示例',
     '```',
+    '    - [ ] 四空格缩进代码块示例',
     '<!-- - [ ] 注释中的示例',
     '- [ ] 注释第二行 -->',
     '- [X] 已确认项',
@@ -156,6 +157,18 @@ test('parseManualVerification：仅识别维护者预核验段的 Markdown 复�
   const mixed = parseManualVerification('### 维护者预核验\n* [x] 已完成\n+ [ ] 待确认\n- [ ]\n');
   assert.equal(mixed.pending, true);
   assert.deepEqual(mixed.pendingItems, ['待确认', '']);
+
+  assert.equal(parseManualVerification('### 维护者预核验\n---\n- [ ] 分割线后的普通清单\n').pending, false);
+  assert.equal(parseManualVerification('### 维护者预核验\n正文\n===\n- [ ] Setext 标题后的普通清单\n').pending, false);
+  const bold = parseManualVerification('**维护者预核验**\n- [ ] 加粗标题下的待确认项\n');
+  assert.equal(bold.sectionFound, true);
+  assert.equal(bold.pending, true);
+  assert.deepEqual(bold.pendingItems, ['加粗标题下的待确认项']);
+  const indentedMixed = parseManualVerification('### 维护者预核验\n    - [ ] 代码示例\n- [ ] 真实待确认项\n');
+  assert.deepEqual(indentedMixed.pendingItems, ['真实待确认项']);
+  const unclosedComment = parseManualVerification('### 维护者预核验\n<!-- 未闭合注释\n- [ ] 后续仍应识别的待确认项\n');
+  assert.equal(unclosedComment.pending, true);
+  assert.deepEqual(unclosedComment.pendingItems, ['后续仍应识别的待确认项']);
 });
 
 test('findPreviousAcceptedSha：只读选择最近一次 deploy Job 成功的 main 部署运行', async () => {
@@ -189,6 +202,42 @@ test('findPreviousAcceptedSha：无成功部署记录返回 null，响应不完�
   assert.equal(await findPreviousAcceptedSha({ api: none, repo: 'o/r' }), null);
   const broken = mockApi({ runs: [{ id: 2, path: '.github/workflows/deploy.yml', event: 'workflow_dispatch', head_branch: 'main', status: 'completed', head_sha: 'wrong' }] });
   await assert.rejects(() => findPreviousAcceptedSha({ api: broken, repo: 'o/r' }), /head_sha/);
+
+  const many = {
+    async request() {
+      return {
+        workflow_runs: Array.from({ length: 100 }, (_, index) => ({
+          id: index + 1, path: '.github/workflows/ci.yml', event: 'workflow_dispatch', head_branch: 'main',
+          status: 'completed', head_sha: 'a'.repeat(40),
+        })),
+      };
+    },
+  };
+  await assert.rejects(() => findPreviousAcceptedSha({ api: many, repo: 'o/r', maxPages: 1 }), /超过 1 页/);
+
+  const partialJobs = {
+    async request(_method, path) {
+      if (path.includes('/actions/workflows/')) {
+        return {
+          workflow_runs: [{
+            id: 9, path: '.github/workflows/deploy.yml', event: 'workflow_dispatch', head_branch: 'main',
+            status: 'completed', head_sha: 'a'.repeat(40),
+          }],
+        };
+      }
+      if (path.includes('/jobs?')) return { jobs: [{ name: 'deploy', conclusion: 'success' }], total_count: 2 };
+      throw new Error(`unexpected ${path}`);
+    },
+  };
+  await assert.rejects(() => findPreviousAcceptedSha({ api: partialJobs, repo: 'o/r' }), /Job 列表不完整/);
+  const malformedJobs = {
+    async request(_method, path) {
+      if (path.includes('/actions/workflows/')) return partialJobs.request(_method, path);
+      if (path.includes('/jobs?')) return { jobs: 'invalid' };
+      throw new Error(`unexpected ${path}`);
+    },
+  };
+  await assert.rejects(() => findPreviousAcceptedSha({ api: malformedJobs, repo: 'o/r' }), /Job 列表响应不完整/);
 });
 
 test('locateAssociatedIssues：手工 issue_numbers 优先，自动范围依赖只读历史基线', async (t) => {
@@ -264,7 +313,7 @@ test('部署前置检查：已勾选或自由文本写“无”时放行，自�
   assert.match(auto.summary, new RegExp(`${previous.slice(0, 7)}..${target.slice(0, 7)}`));
 });
 
-test('部署前置检查：基线不明或手工编号无效时 Fail-Closed，强制跳过可显式绕开并记录定位失败', async () => {
+test('部署前置检查：基线不明或手工编号无效时 Fail-Closed，强制跳过仅容忍自动基线定位失败', async () => {
   const missing = mockApi({ runs: [] });
   await assert.rejects(() => runDeployPrecheck({
     api: missing,
@@ -279,23 +328,38 @@ test('部署前置检查：基线不明或手工编号无效时 Fail-Closed，�
     env: baseEnv({ ISSUE_NUMBERS: '261', TARGET_SHA: 'b'.repeat(40), GITHUB_SHA: 'a'.repeat(40) }),
   }), /与本次触发提交不一致/);
 
-  const forced = await runDeployPrecheck({
+  const forcedAuto = await runDeployPrecheck({
     api: mockApi({ runs: [] }),
     env: baseEnv({
       TARGET_SHA: 'a'.repeat(40), GITHUB_SHA: 'a'.repeat(40),
       SKIP_MANUAL_VERIFICATION: 'true', SKIP_MANUAL_VERIFICATION_REASON: '紧急窗口',
     }),
   });
-  assert.equal(forced.ok, true);
-  assert.equal(forced.outcome, 'forced-skip');
-  assert.match(forced.summary, /关联 Issue 定位未完成/);
-  assert.match(forced.summary, /紧急窗口/);
+  assert.equal(forcedAuto.ok, true);
+  assert.equal(forcedAuto.outcome, 'forced-skip');
+  assert.match(forcedAuto.summary, /关联 Issue 定位未完成/);
+  assert.match(forcedAuto.summary, /紧急窗口/);
+
+  await assert.rejects(() => runDeployPrecheck({
+    api: mockApi({ runs: [] }),
+    env: baseEnv({
+      ISSUE_NUMBERS: 'invalid', TARGET_SHA: 'a'.repeat(40), GITHUB_SHA: 'a'.repeat(40),
+      SKIP_MANUAL_VERIFICATION: 'true',
+    }),
+  }), /手工指定的 Issue 编号无效/, '手工编号写错时强制跳过仍须 Fail-Closed');
+  await assert.rejects(() => runDeployPrecheck({
+    api: mockApi({ issues: { 261: { ...PENDING_ISSUE, pull_request: { url: 'https://api.github.com/repos/o/r/pulls/261' } } } }),
+    env: baseEnv({
+      ISSUE_NUMBERS: '261', TARGET_SHA: 'a'.repeat(40), GITHUB_SHA: 'a'.repeat(40),
+      SKIP_MANUAL_VERIFICATION: 'true',
+    }),
+  }), /是 PR，不是需求 Issue/, '手工编号指向 PR 时强制跳过仍须 Fail-Closed');
 });
 
-test('强制跳过默认关闭；显式启用时在摘要与关联 Issue 留下完整审计并去重', async () => {
+test('强制跳过默认关闭；显式启用时在摘要与关联 Issue 留下完整审计并按 run_id 去重', async () => {
   const comments = new Map([[261, [{
     id: 1, user: { type: 'User', login: 'forger' },
-    body: '<!-- tri-agent-deploy:manual-verification-skip:700-1 -->\n伪造记录',
+    body: '<!-- tri-agent-deploy:manual-verification-skip:700 -->\n伪造记录',
   }]]]);
   const api = mockApi({ issues: { 261: PENDING_ISSUE }, comments });
   const env = baseEnv({
@@ -308,7 +372,7 @@ test('强制跳过默认关闭；显式启用时在摘要与关联 Issue 留下�
   assert.equal(result.reason, '生产回滚 窗口');
   assert.equal(api.posted.length, 1);
   const body = api.posted[0].body;
-  assert.match(body, /^<!-- tri-agent-deploy:manual-verification-skip:700-1 -->/);
+  assert.match(body, /^<!-- tri-agent-deploy:manual-verification-skip:700 -->/);
   assert.match(body, /触发者：`zxq1002`/);
   assert.match(body, /时间：`2026-12-18T01:02:03.000Z`/);
   assert.match(body, /https:\/\/github\.com\/o\/r\/actions\/runs\/700/);
@@ -320,9 +384,9 @@ test('强制跳过默认关闭；显式启用时在摘要与关联 Issue 留下�
   assert.match(result.summary, /生产回滚 窗口/);
   assert.match(result.summary, /#261/);
 
-  const second = await runDeployPrecheck({ api, env, now: () => '2026-12-18T01:02:04.000Z' });
+  const second = await runDeployPrecheck({ api, env: { ...env, GITHUB_RUN_ATTEMPT: '2' }, now: () => '2026-12-18T01:02:04.000Z' });
   assert.equal(second.outcome, 'forced-skip');
-  assert.equal(api.posted.length, 1, '同一运行尝试重跑不重复写审计评论');
+  assert.equal(api.posted.length, 1, '同一 run 的新尝试重跑按 run_id 去重，不重复写审计评论');
 
   const disabled = await runDeployPrecheck({
     api,
@@ -335,6 +399,106 @@ test('强制跳过默认关闭；显式启用时在摘要与关联 Issue 留下�
   assert.equal(disabled.outcome, 'blocked');
   assert.equal(api.posted.length, 1);
   assert.equal(normalizeSkipReason(' a\nb\t'.repeat(200)).length, 500);
+});
+
+test('强制跳过仅向待核验 Issue 评论，摘要列出全部关联 Issue，并校验触发者与运行链接', async () => {
+  const api = mockApi({ issues: { 261: PENDING_ISSUE, 262: CONFIRMED_ISSUE } });
+  const env = baseEnv({
+    ISSUE_NUMBERS: '261,262', TARGET_SHA: 'a'.repeat(40), GITHUB_SHA: 'a'.repeat(40),
+    SKIP_MANUAL_VERIFICATION: 'true',
+  });
+  const result = await runDeployPrecheck({ api, env });
+  assert.equal(result.outcome, 'forced-skip');
+  assert.deepEqual(result.issueNumbers, [261, 262]);
+  assert.deepEqual(api.posted.map((entry) => entry.number), [261], '无待核验项的 Issue 不写跳过评论');
+  assert.match(result.summary, /关联 Issue：#261、#262/);
+  assert.match(result.summary, /已回写审计评论的待核验关联 Issue：#261/);
+  assert.match(result.summary, /被跳过的未确认项：无|被跳过的未确认项/);
+
+  const noneApi = mockApi({ issues: { 262: CONFIRMED_ISSUE } });
+  const none = await runDeployPrecheck({
+    api: noneApi,
+    env: baseEnv({
+      ISSUE_NUMBERS: '262', TARGET_SHA: 'a'.repeat(40), GITHUB_SHA: 'a'.repeat(40),
+      SKIP_MANUAL_VERIFICATION: 'true',
+    }),
+  });
+  assert.equal(none.outcome, 'forced-skip');
+  assert.equal(noneApi.posted.length, 0, '关联 Issue 均无待核验项时不写 Issue 评论');
+  assert.match(none.summary, /无待核验项，不写入 Issue 评论/);
+
+  const baseSkip = baseEnv({
+    ISSUE_NUMBERS: '261', TARGET_SHA: 'a'.repeat(40), GITHUB_SHA: 'a'.repeat(40),
+    SKIP_MANUAL_VERIFICATION: 'true',
+  });
+  const noRunApi = mockApi({ issues: { 261: PENDING_ISSUE } });
+  await assert.rejects(() => runDeployPrecheck({
+    api: noRunApi,
+    env: { ...baseSkip, RUN_URL: '', GITHUB_RUN_ID: '' },
+  }), /缺少运行链接/);
+  await assert.rejects(() => runDeployPrecheck({
+    api: noRunApi,
+    env: { ...baseSkip, GITHUB_ACTOR: '' },
+  }), /缺少触发者/);
+  const failingComment = mockApi({ issues: { 261: PENDING_ISSUE } });
+  failingComment.commentIssue = async () => { throw new Error('评论写入失败'); };
+  await assert.rejects(() => runDeployPrecheck({ api: failingComment, env: baseSkip }), /评论写入失败/);
+});
+
+test('阻断与强制跳过摘要统一清洗 Issue 正文中的 Markdown 特殊字符', async () => {
+  const malicious = {
+    number: 261,
+    state: 'open',
+    body: '### 维护者预核验\n- [ ] 通知 @someone 查看 <img src=x onerror=alert(1)> `x`\n',
+  };
+  const blocked = await runDeployPrecheck({
+    api: mockApi({ issues: { 261: malicious } }),
+    env: baseEnv({ ISSUE_NUMBERS: '261', TARGET_SHA: 'a'.repeat(40), GITHUB_SHA: 'a'.repeat(40) }),
+  });
+  assert.equal(blocked.outcome, 'blocked');
+  assert.ok(!blocked.summary.includes('@someone'));
+  assert.ok(!blocked.summary.includes('<img'));
+  assert.match(blocked.summary, /通知/);
+
+  const forcedApi = mockApi({ issues: { 261: malicious } });
+  const forced = await runDeployPrecheck({
+    api: forcedApi,
+    env: baseEnv({
+      ISSUE_NUMBERS: '261', TARGET_SHA: 'a'.repeat(40), GITHUB_SHA: 'a'.repeat(40),
+      SKIP_MANUAL_VERIFICATION: 'true',
+    }),
+  });
+  assert.equal(forced.outcome, 'forced-skip');
+  assert.ok(!forced.summary.includes('@someone'));
+  assert.ok(!forced.summary.includes('<img'));
+  assert.ok(!forcedApi.posted[0].body.includes('@someone'));
+  assert.ok(!forcedApi.posted[0].body.includes('<img'));
+});
+
+test('部署前置检查：自动发现跳过已关闭 Issue 与 PR 身份条目，手工模式无效编号 Fail-Closed', async (t) => {
+  const { dir, previous, target } = gitFixture(t);
+  const closed = { number: 264, state: 'closed', body: '### 维护者预核验\n- [ ] 已关闭 Issue 的未勾选项\n' };
+  const prIdentity = { number: 265, state: 'open', pull_request: { url: 'https://api.github.com/repos/o/r/pulls/265' }, body: '### 维护者预核验\n- [ ] PR 关联文本\n' };
+  const api = mockApi({
+    runs: [{ id: 600, path: '.github/workflows/deploy.yml', event: 'workflow_dispatch', head_branch: 'main', status: 'completed', head_sha: previous }],
+    jobsByRun: { 600: [{ name: 'deploy', conclusion: 'success' }] },
+    pulls: [
+      listedPr(300, target, 261),
+      listedPr(301, target, 264),
+      listedPr(302, target, 265),
+    ],
+    issues: { 261: PENDING_ISSUE, 264: closed, 265: prIdentity },
+  });
+  const result = await runDeployPrecheck({
+    api, repo: 'o/r', cwd: dir,
+    env: baseEnv({ TARGET_SHA: target, GITHUB_SHA: target }),
+  });
+  assert.equal(result.outcome, 'blocked');
+  assert.deepEqual(result.issueNumbers, [261]);
+  assert.deepEqual(result.skipped.map((entry) => entry.number).sort((a, b) => a - b), [264, 265]);
+  assert.match(result.summary, /#261/);
+  assert.ok(!result.summary.includes('#264'), '已关闭 Issue 不进入待核验列表');
+  assert.ok(!result.summary.includes('#265'), 'PR 身份条目不进入待核验列表');
 });
 
 test('deploy.yml：独立 precheck 位于 npm ci/构建之前，权限隔离且正常拦截不触发故障告警', () => {
@@ -389,6 +553,7 @@ test('旧人工核验阻塞分流与提示词文案已清理', () => {
     const text = readFileSync(new URL(file, root), 'utf8');
     assert.match(text, /suggestions/);
     assert.match(text, /不得写入 `blocking`|不得把该类实机证据缺失写入 `blocking`/);
+    assert.match(text, /在途方案中沿用的旧称「合并前人工实机核验项」一律按部署前人工核验项处理/);
   }
   const template = loadYaml(readFileSync(new URL('.github/ISSUE_TEMPLATE/feature-request.yml', root), 'utf8'));
   const field = template.body.find((item) => item.id === 'manual_verification');

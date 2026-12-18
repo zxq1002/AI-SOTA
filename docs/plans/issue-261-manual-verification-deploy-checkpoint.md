@@ -72,8 +72,8 @@ Relates to #261
 ### 4.5 显式强制跳过与审计
 
 - `workflow_dispatch` 新增 `skip_manual_verification`（boolean，默认 `false`）与可选 `skip_manual_verification_reason`（string，默认空），仅传给 `precheck` Job；不在 `deploy` 或自动接力链中读取。
-- 启用时记录 UTC 时间、触发者（`GITHUB_ACTOR`）、运行链接、目标提交、定位方式、清理后的原因（单行、最多 500 字符）及被跳过的未确认项，写入 `GITHUB_STEP_SUMMARY`、日志，并通过 `issues: write` 在所有定位到的打开关联 Issue 写入带 `<!-- tri-agent-deploy:manual-verification-skip:<run_id>-<run_attempt> -->` 标记的评论；同一运行尝试重跑先读评论去重；缺少运行链接/触发者或评论写入失败时仍阻断，避免静默跳过。
-- 若自动基线无法定位但维护者显式启用强制跳过，审计摘要记录定位失败并继续；不会伪装为已确认。
+- 启用时记录 UTC 时间、触发者（`GITHUB_ACTOR`）、运行链接、目标提交、定位方式、清理后的原因（单行、最多 500 字符）及被跳过的未确认项，写入 `GITHUB_STEP_SUMMARY`、日志，并通过 `issues: write` 仅向存在未确认项的关联 Issue 写入带 `<!-- tri-agent-deploy:manual-verification-skip:<run_id> -->` 标记的评论（运行摘要仍列出全部定位到的关联 Issue）；同一运行内重跑/重试先读评论去重并按 `run_id` 幂等；缺少运行链接/触发者或评论写入失败时仍阻断，避免静默跳过。
+- 若自动基线无法定位但维护者显式启用强制跳过，审计摘要记录定位失败并继续；手工 `issue_numbers` 写错、为 PR 或读取失败时即使启用强制跳过也必须 Fail-Closed 阻断；不会伪装为已确认。
 - 强制跳过不改动 `deploy` Job 的 `target_sha` 实时 `main` 核对、测试、维护/备份/切换、健康核验与回滚流程；`verify-issues` 仍执行原有健康与包含性/关单核验。
 
 ### 4.6 免部署 Issue 闭环
@@ -90,7 +90,7 @@ Relates to #261
 
 ## 6. 风险与回滚
 
-- 若 Issue 在发布期间新增未勾选项，当前检查点不重复阻断，属于既有手动触发信任边界；后续部署会再次检查。
+- 若 Issue 在发布期间新增未勾选项，当前检查点不重复阻断，属于既有手动触发信任边界；被强制跳过或事后才补勾选项的 Issue 默认不会在后续部署被再次检查，需用 `issue_numbers` 手工指定复查。
 - 若维护者使用本机 `deploy.sh` 而非 `deploy.yml` 破坏 Actions 基线一致性，自动发现会 Fail-Closed，可填写 `issue_numbers` 或经维护者显式强制跳过并留审计。
 - 本改动可通过 `git revert` 回滚；无数据库迁移、数据库结构或生产运行态状态变更。已合并的旧运行按原脚本执行，新运行按新工作流执行。
 

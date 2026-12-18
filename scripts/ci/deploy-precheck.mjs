@@ -177,19 +177,20 @@ export async function runDeployPrecheck({
   const actor = String(env.GITHUB_ACTOR || env.GITHUB_TRIGGERING_ACTOR || '').trim();
   const runUrl = formatRunUrl(env);
   const currentRunId = Number(env.GITHUB_RUN_ID || 0);
-  const runAttempt = String(env.GITHUB_RUN_ATTEMPT || '1');
   const checkedAt = now();
 
   let located;
   let locationError = null;
+  const manualInput = Boolean(String(env.ISSUE_NUMBERS || '').trim());
   try {
     located = await locateAssociatedIssues({
       api, repo, targetSha, issueInput: env.ISSUE_NUMBERS, cwd, currentRunId, maxPages,
     });
   } catch (error) {
-    if (!forceSkip) throw error;
+    // 仅自动范围基线定位失败允许维护者显式强制跳过；手工 issue_numbers 写错或读取失败必须 Fail-Closed。
+    if (!forceSkip || manualInput) throw error;
     locationError = error;
-    located = { mode: String(env.ISSUE_NUMBERS || '').trim() ? 'manual' : 'discover', issues: [], skipped: [], issueNumbers: [], previousSha: null };
+    located = { mode: 'discover', issues: [], skipped: [], issueNumbers: [], previousSha: null };
   }
   const verified = located.issues.map((issue) => ({
     number: issue.number,
@@ -201,7 +202,7 @@ export async function runDeployPrecheck({
   if (forceSkip) {
     if (!runUrl) throw new Error('缺少运行链接，无法写入强制跳过审计');
     if (!actor) throw new Error('缺少触发者，无法写入强制跳过审计');
-    const marker = `<!-- tri-agent-deploy:manual-verification-skip:${currentRunId || 0}-${runAttempt} -->`;
+    const marker = `<!-- tri-agent-deploy:manual-verification-skip:${currentRunId || 0} -->`;
     const pendingText = pendingIssues.length
       ? pendingIssues.map((entry) => `- Issue #${entry.number}：${entry.pendingItems.map((item) => `\`${safeInline(item, 200) || '（未填写核验项）'}\``).join('、')}`).join('\n')
       : '- 无未确认人工核验项';
@@ -221,7 +222,7 @@ export async function runDeployPrecheck({
       '',
       '本次仅跳过部署前人工核验检查点；目标提交核对、测试、健康检查与既有回滚/关单逻辑仍按原流程执行。',
     ].join('\n');
-    const commentTargets = verified.map((entry) => entry.number);
+    const commentTargets = pendingIssues.map((entry) => entry.number);
     for (const number of commentTargets) {
       const existing = typeof api.listIssueComments === 'function' ? await api.listIssueComments(number) : [];
       const posted = Array.isArray(existing) && existing.some((row) => row?.user?.type === 'Bot'
@@ -229,6 +230,9 @@ export async function runDeployPrecheck({
         && String(row?.body || '').startsWith(`${marker}\n`));
       if (!posted) await api.commentIssue(number, body);
     }
+    const associatedText = verified.length
+      ? verified.map((entry) => `#${entry.number}`).join('、')
+      : (locationError ? '未能定位（见定位未完成说明）' : '无');
     const summary = [
       '## 部署前人工核验：强制跳过',
       `- 触发者：\`${safeInline(actor)}\``,
@@ -236,12 +240,15 @@ export async function runDeployPrecheck({
       `- 运行记录：${runUrl}`,
       `- 目标提交：\`${targetSha}\``,
       `- 定位方式：${label}`,
-      `- 跳过原因：${reason || '（未填写）'}`,
-      ...(locationError ? [`- 关联 Issue 定位未完成：${locationError.message}`] : []),
+      `- 关联 Issue：${associatedText}`,
+      `- 跳过原因：${safeInline(reason) || '（未填写）'}`,
+      ...(locationError ? [`- 关联 Issue 定位未完成：${safeInline(locationError.message)}`] : []),
       pendingIssues.length
-        ? `- 被跳过的未确认项：\n${pendingIssues.map((entry) => `  - Issue #${entry.number}：${entry.pendingItems.map((item) => item || '（未填写核验项）').join('；')}`).join('\n')}`
+        ? `- 被跳过的未确认项：\n${pendingIssues.map((entry) => `  - Issue #${entry.number}：${entry.pendingItems.map((item) => safeInline(item, 200) || '（未填写核验项）').join('；')}`).join('\n')}`
         : '- 被跳过的未确认项：无',
-      `- 已回写审计记录的关联 Issue：${commentTargets.length ? commentTargets.map((number) => `#${number}`).join('、') : '无（未定位到打开的关联 Issue）'}`,
+      `- 已回写审计评论的待核验关联 Issue：${commentTargets.length
+        ? commentTargets.map((number) => `#${number}`).join('、')
+        : (locationError ? '无（未定位到打开的关联 Issue，仅运行摘要/日志留痕）' : '无（无待核验项，不写入 Issue 评论）')}`,
     ].join('\n');
     return {
       ok: true, outcome: 'forced-skip', targetSha, mode: located.mode, previousSha: located.previousSha,
@@ -259,7 +266,7 @@ export async function runDeployPrecheck({
       `- 目标提交：\`${targetSha}\``,
       '',
       '### 待确认项',
-      ...pendingIssues.map((entry) => `- Issue #${entry.number}：\n${entry.pendingItems.map((item) => `  - ${item || '（未填写核验项）'}`).join('\n')}`),
+      ...pendingIssues.map((entry) => `- Issue #${entry.number}：\n${entry.pendingItems.map((item) => `  - ${safeInline(item, 200) || '（未填写核验项）'}`).join('\n')}`),
       '',
       '请在 Issue「维护者预核验」段完成核验并将对应 `- [ ]` 改为 `- [x]` 后重新触发部署；确需绕过时由维护者在工作流显式启用强制跳过并填写原因。此次正常拦截不触发生产部署故障告警。',
     ].join('\n');
@@ -297,7 +304,7 @@ async function main() {
       return;
     }
     console.log(result.outcome === 'forced-skip'
-      ? '⚠️ 已按维护者显式指示跳过部署前人工核验检查点，审计记录已写入运行摘要与关联 Issue。'
+      ? '⚠️ 已按维护者显式指示跳过部署前人工核验检查点，审计记录已写入运行摘要/日志（存在待核验项时同步写入关联 Issue）。'
       : '✅ 部署前人工核验检查通过。');
   } catch (error) {
     const summary = `## 部署前人工核验：检查失败\n\n- 错误：${safeInline(error.message, 500)}\n\n部署已阻断，未触发生产部署故障告警；请填写 \`issue_numbers\` 或由维护者显式启用强制跳过并记录原因后重试。`;
