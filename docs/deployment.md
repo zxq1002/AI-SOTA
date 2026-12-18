@@ -1,7 +1,7 @@
 # 部署与运维
 
-> 版本 v1.60.0 · 更新日期 2026-12-09 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-09；上行为项目版本日期。
+> 版本 v1.67.1 · 更新日期 2026-12-18 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-18；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -91,7 +91,7 @@ Caddyfile 以单文件挂载，内容变化不会触发容器重建，因此每�
 
 失败时检查 Actions 的阶段、归属、代次和对应备份，并保持关联 Issue 打开。备份存于 `data/backups/release-<归属>.db` 和 `release-backups/<归属>.tar.gz`，仅限运维账号访问；组件归档可能包含运行配置，勿上传到 Actions 或共享网盘。短期保留供回退，核对保留需求后由运维清理。切换前失败可核对原站点后由管理员解除残留维护；切换后失败先确认是否自动回滚，必要时恢复整包，人工核验后才解除维护或重开发布。取消、重跑或他人接管均不可自动解除前一次维护。配置 `TRI_AGENT_PUSHPLUS_TOKEN` 可接收失败状态，运行链接和阶段也会写入关联 Issue 评论。
 
-免部署关单是独立通道。`issue_numbers` 留空时，从上次成功验收且与切换前镜像一致的提交到本次验收提交识别新增代码 PR 及关联 Issue。显式填写编号时仅核验指定 Issue；勾选 `skip_issue_close` 时本次跳过关单。首次无可信基线、同一 SHA 或无法确认完整部署历史时，不自动关单，仍可在发布时手工指定。运行摘要列出范围、候选及核验结果。纯免部署变更沿用原合并后关单流程；带 `tri-agent:require-deploy` 的 Issue 须在实际部署通过且包含全部相关代码 PR 后关单。启用新流程前确认使用旧关单脚本的运行均已结束。[分类与启用顺序](tri-agent-dev-workflow.md#12-配置阶段自动接力)
+免部署关单是独立通道。`issue_numbers` 留空时，从上次成功验收且与切换前镜像一致的提交到本次验收提交识别新增代码 PR 及关联 Issue。显式填写编号时仅核验指定 Issue；勾选 `skip_issue_close` 时本次跳过关单。首次无可信基线、同一 SHA 或无法确认完整部署历史时，不自动关单，仍可在发布时手工指定。运行摘要列出范围、候选及核验结果。纯免部署变更沿用原合并后关单流程；关联 Issue「维护者预核验」段仍有未勾选项时保持打开并回写提示，由维护者完成核验后手动关单；带 `tri-agent:require-deploy` 的 Issue 须在实际部署通过且包含全部相关代码 PR 后关单。启用新流程前确认使用旧关单脚本的运行均已结束。[分类与启用顺序](tri-agent-dev-workflow.md#12-配置阶段自动接力)
 
 成功安装后，在部署目录 `discuss-releases/<站点版本>.sha256` 记录非敏感执行组件摘要，涵盖 worker、启动器、只读讨论脚本、默认配置、AppArmor 辅助脚本、sudoers、服务定义、路由登记和讨论组提交。长期凭据不写入记录，也不由回滚脚本恢复。`rollback` 在原数据库兼容检查之外，按远端是否安装执行器决定是否核对组件（与本地开关无关）；对照目标记录核对当前安装：记录缺失或不一致时拒绝仅回滚站点镜像。旧版本没有记录时同样需人工整包恢复。
 
@@ -280,7 +280,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `SESSION_IDLE_HOURS` / `SESSION_MAX_DAYS` | 12 / 7 | 后台会话空闲超时与最长有效期 |
 | `TRUST_PROXY` | `loopback,uniquelocal` | 可信反向代理的地址或网段（逗号分隔，支持 `loopback`、`uniquelocal` 等名称）：只采信来自这些地址的 `X-Forwarded-*`。应用端口只在容器网络内可达，默认值即信任 Caddy。Fastify 5.12 起纯跳数不再信任任何代理，填 `true` 或数字时按默认网段处理；填 `false` 则不信任任何代理 |
 | `CF_WEB_ANALYTICS` | false | 放行 Cloudflare Web Analytics 自动注入的统计脚本（`static.cloudflareinsights.com`），用于观察各地区访问性能；统计数据回传本站 `/cdn-cgi/rum`。需域名经 Cloudflare 代理并在其控制台开启 Web Analytics。也可在 `deploy/deploy.env` 中设置，部署时同步 |
-| `PUBLIC_RATE_PER_MIN` / `SEARCH_RATE_PER_MIN` | 240 / 30 | 公开页面与搜索每来源每分钟请求上限 |
+| `PUBLIC_RATE_PER_MIN` / `SEARCH_RATE_PER_MIN` / `GLOBAL_RATE_PER_MIN` | 240 / 30 / 1200 | 公开页面、搜索与全站兜底每来源每分钟请求上限（全局限流覆盖后台、API、机器入口、健康检查与未匹配 404 路由） |
 | `AUDIT_RETENTION_DAYS` | 365 | 操作记录保留天数 |
 | `REQUEST_TIMEOUT_MS` | 120000 | 单个请求的超时时间 |
 | `DATA_DIR` / `PORT` | `/data` / 3000 | 容器内数据目录与端口，一般无需修改 |
@@ -294,12 +294,14 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 ## 6. 通过 GitHub Actions 部署
 
-除了在本机执行 `./deploy/deploy.sh`，也可以在 GitHub 上手动触发工作流 `.github/workflows/deploy.yml` 完成同样的部署：Actions 页选择 **deploy** → **Run workflow**，或在本机执行 `gh workflow run deploy`。
+除了在本机执行 `./deploy/deploy.sh`，也可以在 GitHub 上手动触发工作流 `.github/workflows/deploy.yml` 完成同样的部署：Actions 页选择 **deploy** → **Run workflow**，或在本机执行 `gh workflow run deploy`。本机直接执行 `./deploy/deploy.sh` 不经过 GitHub Actions 的 `precheck` 人工核验检查点，需维护者自行核对关联 Issue 的「维护者预核验」复选框状态。
 
 - **执行过程**：在 GitHub 托管的 ARM64 运行器（`ubuntu-24.04-arm`）上安装依赖，由 Secrets 生成 `deploy/deploy.env` 与 `deploy/site.local.json`，再调用带目标 SHA 与维护归属的 `deploy.sh`。镜像在 ARM64 上原生构建；首次建站沿用本机初始化流程。
 - **席位清单一致性**：部署测试会比较执行器默认席位清单与随部署安装的讨论组默认清单；仅职责文案不一致时输出提示，不阻断部署。生产议题使用执行器生成的冻结快照，独立手工入口以讨论组默认清单为准。
 - **Claude 兼容路由**：部署登录检查会识别 `/etc/ai-sota-routes.json` 中已登记的兼容路由；Claude 官方未登录但存在兼容路由时，输出已登记路由并跳过官方登录告警。执行器按冻结模型配置校验路由登记与凭据，只有官方直连绑定要求 `claude` 登录。
 - **只能手动触发**：合并到 main 不会自动上线。同一时间只运行一个部署，后触发的排队等待。
+- **部署前人工核验检查点**：`deploy.yml` 先运行独立只读 `precheck` Job，在 `npm ci` 与镜像构建前检查关联 Issue 的「维护者预核验」段：每项写成 `- [ ]`，维护者完成后改为 `- [x]`；仍有未勾选项时默认阻断部署并在运行摘要列出关联 Issue 与待核验内容，该拦截不会触发 `report-deploy-failure` 生产部署故障告警。无该段、无复选框或自由文本写“无”时不阻断。`issue_numbers` 手工指定优先；留空通过只读 Actions API 查找上次 `deploy` Job 成功的 `deploy.yml` 运行提交作为已验收基线（不读取生产凭据），基线无法确认时按 Fail-Closed 阻断，需填写 `issue_numbers` 或显式强制跳过。
+- **强制跳过人工核验**：工作流输入 `skip_manual_verification` 默认关闭（`false`），仅维护者显式启用时可填写可选 `skip_manual_verification_reason`；启用仅在运行摘要/日志（并仅向存在未确认项的关联 Issue）留下含触发者、UTC 时间、运行链接、原因与未确认项的审计记录（按 `run_id` 去重；摘要列出全部关联 Issue），不跳过 `target_sha` 核对、测试、健康检查、回滚与关单核验；`skip_issue_close` 不跳过人工核验检查点；手工 `issue_numbers` 无效仍阻断。若显式强制跳过时自动基线未能定位，摘要记录定位失败并继续；基线确定后的关联 Issue 发现/读取/身份校验或提交范围确认失败仍阻断。
 - **仓库 Secrets**（Settings → Secrets and variables → Actions）：
 
 | Secret | 内容 |
@@ -311,7 +313,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `DISCUSS_REPO` | 可选，讨论组项目仓库（`所有者/仓库名`） |
 | `DISCUSS_REPO_KEY` | 可选，讨论组项目仓库的只读部署私钥（该仓库 Settings → Deploy keys 添加对应公钥）；与 `DISCUSS_REPO` 同时设置后，工作流按 `discuss/discussion-group.lock` 检出已验证的讨论组提交并同步规约到服务器，启用执行器时两项均须设置，缺少仓库则部署在站点切换前失败 |
 
-- **运行参数**：`target_sha` 用于确认本次发布的当前实时 `main` 完整 SHA（留空使用触发时的 `main`；不支持选择较早历史提交，目标漂移或与实时 `main` 不一致时拒绝执行）。`issue_numbers` 可手工指定 Issue，留空按部署差异识别，`skip_issue_close` 可跳过关单。`site_url` 可覆盖对外健康地址。`skip_agents` 可跳过 CLI 更新，`skip_tests` 仅用于紧急处置。受控发布拒绝强制重启、旧自动接力参数和非锁定讨论组版本。
+- **运行参数**：`target_sha` 用于确认本次发布的当前实时 `main` 完整 SHA（留空使用触发时的 `main`；不支持选择较早历史提交，目标漂移或与实时 `main` 不一致时拒绝执行）。`issue_numbers` 可手工指定 Issue，留空按部署差异识别；`skip_manual_verification` / `skip_manual_verification_reason` 仅用于维护者显式强制跳过人工核验检查点并留审计；`skip_issue_close` 可跳过关单核验。`site_url` 可覆盖对外健康地址。`skip_agents` 可跳过 CLI 更新，`skip_tests` 仅用于紧急处置。受控发布拒绝强制重启、旧自动接力参数和非锁定讨论组版本。
 - **配置变更**：修改本机 `deploy/deploy.env` 或 `site.local.json` 后，需同步更新对应 Secret，例如 `gh secret set DEPLOY_ENV < deploy/deploy.env`。
 - **撤销**：删除服务器 `~/.ssh/authorized_keys` 中注释为 `ai-sota-github-actions-deploy` 的一行，并删除仓库中的 `DEPLOY_SSH_KEY`，即可停用该通道，不影响本机部署。
 - **注意**：部署账号具备免密 sudo，持有部署私钥即可控制服务器；仓库写权限等同于部署权限，请只授予可信成员。运行器出口 IP 不固定，SSH 端口需对外开放。
@@ -334,6 +336,8 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 ## 本文更新历史
 
+- 2026-12-18 · v1.67.1：新增 `GLOBAL_RATE_PER_MIN`（默认 1200）全站兜底限流配置说明；CI 与三工具流水线关闭 GitHub Actions 缓存访问以防不可信 PR 缓存投毒。
+- 2026-12-18 · v1.67.0：部署前新增独立只读 `precheck` 人工核验检查点（Issue「维护者预核验」段 Markdown 复选框结构化确认、Actions API 只读基线定位、显式强制跳过与审计留痕）；免部署自动关单前同样识别未确认项并保持 Issue 打开。
 - 2026-12-05 · v1.55.0：新增数据库快照可选上传至 OCI Object Storage 的配置、凭据边界、对象名与生命周期过滤模式、运行停用及恢复步骤；补充按桶和 `request.permission` 收窄的无删除权限 IAM 策略、首次与强制分片上传验收、部署启用前的前缀校验，以及停用与失败回滚的状态核对。
 - 2026-12-03 · v1.49.3：区分免部署关单与生产部署关单，明确启用顺序与版本显示口径。
 - 2026-12-03 · v1.53.0：补充按两次成功部署差异识别关联 Issue 和手动覆盖。

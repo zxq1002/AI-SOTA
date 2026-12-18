@@ -108,6 +108,26 @@ function fakeApi({ pull = pr(), receipts = {}, error = null } = {}) {
   };
 }
 
+test('门禁：纳管 PR 的旧人工核验前缀写入 blocking 仍按普通阻塞失败', async () => {
+  const result = await evaluateGate({
+    api: fakeApi({
+      pull: pr({ body: managedBody(), head: { ref: 'feat/issue-88-demo', sha: SHA } }),
+      receipts: {
+        antigravity: receipt('antigravity', {
+          verdict: 'REQUEST_CHANGES',
+          blocking: [{ location: 'Issue 验收', detail: '【人工核验】在 320px/720px 视口核对页脚' }],
+        }),
+        opencode: receipt('opencode'),
+      },
+    }),
+    prNumber: 112,
+    expectedSha: SHA,
+    config: {},
+  });
+  assert.equal(result.state, 'failure');
+  assert.match(result.description, /双审阻塞/);
+});
+
 test('门禁：非流水线纳管 PR 豁免双审', async () => {
   const result = await evaluateGate({
     api: fakeApi({ pull: pr({ head: { ref: 'feat/tri-agent-docs', sha: SHA } }) }),
@@ -951,7 +971,7 @@ test('archive：两次自动修订用尽后停止，缺一家则暂停', () => {
   }
 });
 
-test('archive：仅人工核验阻塞时不触发自动修订，混合代码阻塞仍修订', () => {
+test('archive：旧人工核验前缀不再豁免阻塞，按普通阻塞触发自动修订与上限', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tri-archive-manual-'));
   const oldRun = process.env.GITHUB_RUN_ID;
   const oldOut = process.env.GITHUB_OUTPUT;
@@ -978,15 +998,16 @@ test('archive：仅人工核验阻塞时不触发自动修订，混合代码阻�
     writeReceipts([{ location: 'Issue 验收', detail: '【人工核验】在 320px/720px 视口核对页脚，无横向溢出' }]);
     archive(args);
     let summary = JSON.parse(readFileSync(args['summary-out'], 'utf8'));
-    assert.equal(summary.revise, false);
-    assert.equal(summary.escalated, true);
-    assert.equal(summary.manual_only, true);
-    assert.equal(summary.manual_blocking_count, 1);
-    assert.equal(summary.code_blocking_count, 0);
-    assert.equal(existsSync(args['revision-out']), false);
-    const manualComment = readFileSync(args['comment-out'], 'utf8');
-    assert.match(manualComment, /待维护者核验/);
-    assert.ok(!manualComment.includes('已达自动修订上限'), '人工核验阻塞不应提示修订用尽');
+    assert.equal(summary.revise, true, '旧前缀阻塞必须按普通阻塞触发自动修订');
+    assert.equal(summary.escalated, false);
+    assert.equal('manual_only' in summary, false);
+    assert.equal(summary.blocking_count, 1);
+    const revision = JSON.parse(readFileSync(args['revision-out'], 'utf8'));
+    assert.equal(revision.blocking.length, 1);
+    assert.equal(revision.blocking[0].detail, '【人工核验】在 320px/720px 视口核对页脚，无横向溢出');
+    const comment = readFileSync(args['comment-out'], 'utf8');
+    assert.match(comment, /自动修订/);
+    assert.ok(!comment.includes('待维护者核验'));
 
     writeReceipts([
       { location: 'Issue 验收', detail: '【人工核验】在 320px/720px 视口核对页脚，无横向溢出' },
@@ -995,12 +1016,15 @@ test('archive：仅人工核验阻塞时不触发自动修订，混合代码阻�
     archive(args);
     summary = JSON.parse(readFileSync(args['summary-out'], 'utf8'));
     assert.equal(summary.revise, true);
-    assert.equal(summary.manual_only, false);
-    assert.equal(summary.manual_blocking_count, 1);
-    assert.equal(summary.code_blocking_count, 1);
-    const revision = JSON.parse(readFileSync(args['revision-out'], 'utf8'));
-    assert.equal(revision.blocking.length, 1);
-    assert.equal(revision.blocking[0].detail, '需要修复');
+    assert.equal(summary.blocking_count, 2);
+    const mixed = JSON.parse(readFileSync(args['revision-out'], 'utf8'));
+    assert.equal(mixed.blocking.length, 2);
+
+    archive({ ...args, 'revisions-used': '2' });
+    summary = JSON.parse(readFileSync(args['summary-out'], 'utf8'));
+    assert.equal(summary.revise, false);
+    assert.equal(summary.escalated, true);
+    assert.match(readFileSync(args['comment-out'], 'utf8'), /已达自动修订上限/);
   } finally {
     if (oldRun === undefined) delete process.env.GITHUB_RUN_ID; else process.env.GITHUB_RUN_ID = oldRun;
     if (oldOut === undefined) delete process.env.GITHUB_OUTPUT; else process.env.GITHUB_OUTPUT = oldOut;
@@ -1598,13 +1622,16 @@ test('prepare：新开发默认 OpenCode，断点续做保留原 Builder、复�
     await assert.rejects(() => prepare(baseArgs, { api }), /没有待自动修订的阻塞意见.*review_pr/);
     receiptMode = 'manual';
     rmSync(join(dir, '.tri-agent', 'revision-request.json'), { force: true });
-    await assert.rejects(() => prepare(baseArgs, { api }), /仅剩人工核验阻塞.*review_pr/);
-    assert.equal(existsSync(join(dir, '.tri-agent', 'revision-request.json')), false);
+    await prepare(baseArgs, { api });
+    const legacyPrefixRevision = JSON.parse(readFileSync(join(dir, '.tri-agent', 'revision-request.json'), 'utf8'));
+    assert.equal(legacyPrefixRevision.blocking.length, 2, '旧人工核验前缀应按普通阻塞交给 Builder');
+    assert.ok(legacyPrefixRevision.blocking.every((item) => item.detail.startsWith('【人工核验】')));
     receiptMode = 'mixed';
     await prepare(baseArgs, { api });
     const mixedRevision = JSON.parse(readFileSync(join(dir, '.tri-agent', 'revision-request.json'), 'utf8'));
-    assert.equal(mixedRevision.blocking.length, 2);
-    assert.ok(mixedRevision.blocking.every((item) => !item.detail.startsWith('【人工核验】')));
+    assert.equal(mixedRevision.blocking.length, 3);
+    assert.ok(mixedRevision.blocking.some((item) => item.detail.startsWith('【人工核验】')));
+    assert.ok(mixedRevision.blocking.some((item) => item.detail === '需要修复'));
     receiptMode = 'missing';
     await assert.rejects(() => prepare(baseArgs, { api }), /尚缺.*有效回执.*review_pr/);
     commits.push({ sha: '2'.repeat(40), commit: { message: 'revise\n\nTri-Agent-Revision: 2\n' } });
@@ -1946,8 +1973,12 @@ test('设计补修只对维护者确认的当前双审提交开放，成功发�
   }
   approvals = 1;
   message = '【人工核验】在 320px/720px 视口核对方案页';
-  await assert.rejects(prepareSupplement, /仅剩人工核验阻塞.*review_pr/);
-  assert.equal(existsSync(join(work, '.tri-agent', 'revision-request.json')), false);
+  await prepareSupplement();
+  const legacyPrepared = JSON.parse(readFileSync(context, 'utf8'));
+  const legacyRevision = JSON.parse(readFileSync(join(work, '.tri-agent', 'revision-request.json'), 'utf8'));
+  assert.equal(legacyRevision.blocking.length, 1, '设计补修不得豁免旧人工核验前缀');
+  assert.equal(legacyRevision.blocking[0].detail, message);
+  assert.equal(legacyPrepared.previous_review.blocking.length, 1);
   message = '回收后的包装器仍残留';
   includeManual = true;
   await prepareSupplement();
@@ -1962,11 +1993,11 @@ test('设计补修只对维护者确认的当前双审提交开放，成功发�
   const revision = JSON.parse(readFileSync(join(work, '.tri-agent/revision-request.json'), 'utf8'));
   assert.equal(revision.maintainer_contract, request.contract);
   assert.equal(revision.revision_number, 3);
-  assert.equal(revision.blocking.length, 1);
+  assert.equal(revision.blocking.length, 2);
   assert.equal(revision.blocking[0].detail, '回收后的包装器仍残留');
+  assert.ok(revision.blocking.some((item) => item.detail.startsWith('【人工核验】')));
   assert.equal(prepared.previous_review.blocking.length, 2);
   assert.ok(prepared.previous_review.blocking.some((item) => item.detail.startsWith('【人工核验】')));
-  includeManual = false;
   const submit = () => publish({ context, patch }, { api });
   writeFileSync(patch, '');
   await submit();
@@ -5812,7 +5843,7 @@ test('PR #178 复审回归 3：13 条长阻塞与预算内建议叠加时仍完�
   assert.match(comment, /\*\*收敛止损提示\*\*/);
   assert.ok(comment.includes(`/tri-agent converge ${SHA.slice(0, 7)} <理由>`));
   assert.match(comment, /Relates to #203/);
-  assert.ok(comment.includes(runUrl));
+  assert.ok(comment.split('\n').some((line) => line === `- 运行：${runUrl}`));
   assert.match(comment, /#BLK_1#/);
   assert.match(comment, /#BLK_13#/);
 
@@ -5875,7 +5906,7 @@ test('PR #178 复审回归 3：13 条长阻塞与预算内建议叠加时仍完�
   assert.ok(extremeComment.length <= 60000, `极端场景主评论不得超出 60000 字符，实际 ${extremeComment.length}`);
   assert.match(extremeComment, /另有 \d+ 条阻塞意见因总长度预算已省略；完整回执见 Actions Artifact/);
   assert.match(extremeComment, /\*\*收敛止损提示\*\*/);
-  assert.ok(extremeComment.includes(runUrl));
+  assert.ok(extremeComment.split('\n').some((line) => line === `- 运行：${runUrl}`));
   const extLines = extremeComment.split('\n').filter((line) => line.startsWith('- **codex** · `src/modules/'));
   assert.ok(extLines.length >= 1);
   for (const line of extLines) {

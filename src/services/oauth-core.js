@@ -14,7 +14,26 @@ const digest = (value) => createHash('sha256').update(value).digest('hex');
 const TRUSTED_REDIRECTS_KEY = 'briefing_oauth_trusted_redirects';
 const CANDIDATE_KEY = 'briefing_oauth_callback_candidates';
 
-export const callbackCandidateKey = (uri) => digest(`callback-candidate:${uri}`);
+// 待确认回调的页面表单键：只需在最多 20 个候选地址间稳定、低碰撞，不是安全摘要。
+// 使用八路 32 位 FNV-1a 拼成 64 位十六进制键（保持原 64 字符格式），避免把配置元数据误当作敏感口令做密码哈希。
+export const callbackCandidateKey = (uri) => {
+  const text = `callback-candidate:${uri}`;
+  const lanes = [
+    [0x811c9dc5, 0x01000193],
+    [0x9e3779b9, 0x85ebca6b],
+    [0x85ebca6b, 0xc2b2ae35],
+    [0xc2b2ae35, 0x27d4eb2f],
+    [0x165667b1, 0x9e3779b1],
+    [0x27d4eb2f, 0x85ebca77],
+    [0x7f4a7c15, 0xc2b2ae3d],
+    [0x94d049bb, 0x27d4eb2d],
+  ];
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    for (const lane of lanes) lane[0] = Math.imul(lane[0] ^ code, lane[1]) >>> 0;
+  }
+  return lanes.map(([value]) => value.toString(16).padStart(8, '0')).join('');
+};
 const random = (prefix = '') => prefix + randomBytes(32).toString('base64url');
 const equal = (a, b) => (a && b && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b)));
 

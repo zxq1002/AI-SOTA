@@ -465,7 +465,7 @@ test('ChatGPT 固定回调 connector_platform_oauth_redirect 内置放行，变�
 test('OAuth 拒绝请求写入脱敏诊断日志：记录原因与请求形状，不含密钥、授权码、state 或 PKCE', async (t) => {
   const f = await routes(t);
   f.oauth.openRegistration();
-  const rejected = () => f.logs.map((line) => JSON.parse(line)).filter((entry) => entry.oauthRejected).map((entry) => entry.oauthRejected);
+  const rejected = () => f.logs.map((line) => JSON.parse(line)).filter((entry) => entry.requestRejected).map((entry) => entry.requestRejected);
   const json = { ...headers, 'content-type': 'application/json' };
 
   // 1. 来源头不被允许

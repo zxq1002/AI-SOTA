@@ -579,6 +579,58 @@ test('免部署关单的最终复核拦截运行中新增的标签、打开 PR �
   }
 });
 
+test('免部署关单：维护者预核验段存在未勾选项时保持打开并回写提示，无标记/已勾选/其他段复选框不阻断', async () => {
+  const pending = fixture();
+  pending.enable('code_merge_to_no_deploy_close');
+  pending.files = [{ filename: 'docs/new.md' }];
+  pending.issue.body = [
+    '## 验收条件',
+    '- [ ] 普通验收项（非人工核验段）',
+    '',
+    '### 维护者预核验（仅无法由 CI 完成的项目）',
+    '- [ ] 在生产环境核对 320px 页脚',
+    '- [x] 已完成项',
+  ].join('\n');
+  const held = await pending.run(close);
+  assert.equal(held.outcome, 'skipped');
+  assert.match(held.message, /未确认人工核验项/);
+  assert.deepEqual(pending.closed, []);
+  const holdComment = pending.comments.get(number);
+  assert.equal(holdComment.length, 1);
+  assert.match(holdComment[0].body, /manual-verification-pending/);
+  assert.match(holdComment[0].body, /在生产环境核对 320px 页脚/);
+  assert.ok(!holdComment[0].body.includes('no-deploy-close'));
+
+  for (const body of [
+    '### 维护者预核验（仅无法由 CI 完成的项目）\n- [x] 在生产环境核对 320px 页脚\n',
+    '### 维护者预核验（仅无法由 CI 完成的项目）\n无\n',
+    '## 验收条件\n- [ ] 普通验收项\n',
+  ]) {
+    const f = fixture();
+    f.enable('code_merge_to_no_deploy_close');
+    f.files = [{ filename: 'docs/new.md' }];
+    f.issue.body = body;
+    assert.equal((await f.run(close)).outcome, 'closed', body);
+    assert.deepEqual(f.closed, [number]);
+  }
+});
+
+test('免部署关单：首次评论后新增未确认人工核验项时最终复核保持打开', async () => {
+  const f = fixture();
+  f.enable('code_merge_to_no_deploy_close');
+  f.files = [{ filename: 'docs/new.md' }];
+  f.onComment = (body) => {
+    if (body.includes('no-deploy-close')) {
+      f.issue.body = '### 维护者预核验（仅无法由 CI 完成的项目）\n- [ ] 后补人工核验项\n';
+    }
+  };
+  const result = await f.run(close);
+  assert.equal(result.outcome, 'skipped');
+  assert.deepEqual(f.closed, []);
+  assert.match(f.comments.get(number).at(-1).body, /manual-verification-pending/);
+  assert.match(f.comments.get(number).at(-1).body, /后补人工核验项/);
+});
+
 test('免部署关单评论前复核覆盖标签，重复分页响应不会关单', async () => {
   const f = fixture();
   f.enable('code_merge_to_no_deploy_close');

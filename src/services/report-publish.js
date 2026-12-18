@@ -143,13 +143,20 @@ export function publishInterpretationReport(deps, input = {}) {
   const forceDraft = input.forceDraft === true;
   const switchOn = forceDraft ? false : store.reportMcpAutoPublish();
   const explicitDraft = input.draft === true;
-  const preScan = store.scanText(content);
+  let preScan;
+  try {
+    preScan = store.scanText(content);
+  } catch (error) {
+    if (error instanceof UserError) fail(error.status || 400, 'invalid_request', error.message);
+    throw error;
+  }
   const blocked = (preScan.summary.byAction?.block || 0) > 0 || preScan.truncated;
   const pending = forceDraft || explicitDraft || !switchOn || blocked;
   const reason = pending
     ? (forceDraft ? (blocked ? 'interpretation-needs-review' : 'interpretation-draft')
       : (explicitDraft || !switchOn ? 'manual-only' : 'needs-review'))
     : undefined;
+  const draftMcp = mcp ? { ...mcp, reason: mcp.reason ?? reason } : undefined;
 
   // 站内路径的任务冻结键是权威值；仅 MCP 路径从正文推断（无法唯一识别时省略）
   const sourceUrlNorm = topicMeta.interpretationSourceUrlNorm
@@ -171,7 +178,7 @@ export function publishInterpretationReport(deps, input = {}) {
         // 围栏配对检查结果随草稿保存，便于审核页直接展示
         formatCheck: analyzeFencePairs(content),
       },
-      ...(mcp ? { mcp } : {}),
+      ...(draftMcp ? { mcp: draftMcp } : {}),
     });
   } catch (error) {
     if (error instanceof UserError) fail(error.status || 400, 'invalid_request', error.message);

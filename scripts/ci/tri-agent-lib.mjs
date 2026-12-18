@@ -21,6 +21,103 @@ import { inflateRawSync } from 'node:zlib';
 export const AGENTS = ['codex', 'antigravity', 'opencode'];
 export const PHASES = ['design', 'code'];
 export const REQUIRE_DEPLOY_LABEL = 'tri-agent:require-deploy';
+export const MANUAL_VERIFICATION_HEADING = '维护者预核验';
+const MANUAL_VERIFICATION_HEADING_RE = new RegExp(`^${MANUAL_VERIFICATION_HEADING}(?:$|[（(:：\\s])`);
+
+function leadingIndentWidth(line) {
+  let width = 0;
+  for (const char of line) {
+    if (char === ' ') width += 1;
+    else if (char === '\t') width += 4 - (width % 4);
+    else break;
+  }
+  return width;
+}
+
+/**
+ * 判断一行缩进 ≥4 的内容是否属于缩进代码块。
+ * 列表项下的嵌套复选框（上一行是父项/正文）仍应计数；仅缩进块前为空行（或同一缩进块延续）时视为代码块示例。
+ */
+function isIndentedCodeLine(lines, index) {
+  if (leadingIndentWidth(lines[index]) < 4) return false;
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const previous = lines[cursor];
+    if (/^\s*$/.test(previous)) return true;
+    if (leadingIndentWidth(previous) >= 4) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 解析 Issue「维护者预核验」段落中的 Markdown 复选框。
+ *
+ * 唯一结构化确认信号：段落内存在未勾选 `- [ ]` 即视为存在待人工核验项；
+ * 无该段、段落内无复选框或自由文本“无”均视为无待人工核验项（不解析自由文本）。
+ * 忽略围栏代码块、缩进代码块、HTML 注释与其他段落（例如验收条件清单）中的复选框。
+ */
+export function parseManualVerification(body) {
+  const lines = String(typeof body === 'string' ? body : '').replace(/\r\n?/g, '\n').split('\n');
+  let sectionLevel = null;
+  let sectionFound = false;
+  let fence = null;
+  let inComment = false;
+  const pendingItems = [];
+  const confirmedItems = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceMatch) {
+      const char = fenceMatch[1][0];
+      if (!fence) {
+        fence = { char, len: fenceMatch[1].length };
+        continue;
+      }
+      if (char === fence.char && fenceMatch[1].length >= fence.len && fenceMatch[2].trim() === '') {
+        fence = null;
+        continue;
+      }
+      continue;
+    }
+    if (fence) continue;
+    if (inComment) {
+      if (line.includes('-->')) inComment = false;
+      continue;
+    }
+    if (/^\s*<!--/.test(line) && !line.includes('-->')) {
+      // 未闭合注释只忽略标记行本身，不吞掉其后可能存在的段落与复选框（Fail-Safe）。
+      if (lines.slice(index + 1).some((rest) => rest.includes('-->'))) inComment = true;
+      continue;
+    }
+    const heading = /^\s{0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/.exec(line);
+    if (heading) {
+      if (sectionLevel !== null && heading[1].length <= sectionLevel) sectionLevel = null;
+      const text = heading[2].trim();
+      if (MANUAL_VERIFICATION_HEADING_RE.test(text)) {
+        sectionFound = true;
+        sectionLevel = heading[1].length;
+      }
+      continue;
+    }
+    // 独立加粗标题“**维护者预核验**”按最低级标题识别，支持手工撰写的 Issue（允许标题与括号间有空格）。
+    const boldHeading = /^\s{0,3}\*\*([^*]+)\*\*\s*$/.exec(line);
+    if (boldHeading && MANUAL_VERIFICATION_HEADING_RE.test(boldHeading[1].trim())) {
+      sectionFound = true;
+      sectionLevel = 6;
+      continue;
+    }
+    if (sectionLevel === null) continue;
+    if (isIndentedCodeLine(lines, index)) continue;
+    // 任意缩进（含列表子项与 Tab）均计数；缩进代码块已由 isIndentedCodeLine 排除。
+    const item = /^\s*[-*+][ \t]+\[([ xX])\](?:[ \t]+(.*))?$/.exec(line);
+    if (!item) continue;
+    const detail = String(item[2] || '').trim();
+    if (item[1] === ' ') pendingItems.push(detail);
+    else confirmedItems.push(detail);
+  }
+  return { sectionFound, pending: pendingItems.length > 0, pendingItems, confirmedItems };
+}
+
 export const GATE_CONTEXT = 'tri-agent-gate';
 export const CI_CONTEXT = 'ci';
 export const MANAGED_SCHEMA = 1;

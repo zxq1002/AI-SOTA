@@ -148,6 +148,11 @@ export function checkProtocol(req) {
 export function publicFailure(error) {
   const known = error instanceof BriefingError || error instanceof BriefingOAuthError || error instanceof TransportError;
   const status = known ? error.status : error.statusCode || 500;
+  // 全局限流抛出通用 Error（无业务错误码）；统一映射为机器入口既有的限流错误码，
+  // 不伪装成 server_error 或畸形请求。
+  if (!known && status === 429) {
+    return { status: 429, code: 'request_rate_limit', message: 'Request rate exceeded', retryAfter: error.retryAfter };
+  }
   // 错误消息使用服务端固定模板，不序列化异常、请求头、
   // 请求正文、查询串、凭据或敏感扫描命中。
   const code = known ? error.code || error.error || 'invalid_request' : status === 413 ? 'payload_too_large' : status === 415 ? 'unsupported_media_type' : status === 400 ? 'invalid_json' : 'server_error';
@@ -259,7 +264,11 @@ export function registerBriefingIngest(app, { briefings, oauth, config = {}, log
   function sendError(req, reply, error) {
     const value = publicFailure(error);
     if (value.status === 401 || (value.status === 403 && value.code === 'insufficient_scope')) challenge(reply, value.status === 403 ? error.scope || req.briefingScope : undefined, value.status === 401 && req.briefingTokenPresented);
-    if (value.status === 429) reply.header('Retry-After', String(Math.max(1, Math.ceil(value.retryAfter || 60))));
+    if (value.status === 429) {
+      const existing = Number(reply.getHeader('retry-after'));
+      const retryAfter = value.retryAfter ?? (Number.isFinite(existing) && existing > 0 ? existing : 60);
+      reply.header('Retry-After', String(Math.max(1, Math.ceil(retryAfter))));
+    }
     if (value.status >= 500) log?.error?.({ path: req.routeOptions?.url || MCP_PATH, reason: 'briefing_request_failed' }, 'Briefing request failed');
     else if (value.status >= 400) logRejection(req, { ...value, rpcCode: error.rpcCode });
     const mcp = req.routeOptions?.url === MCP_PATH;

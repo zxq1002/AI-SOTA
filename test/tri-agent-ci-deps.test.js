@@ -29,6 +29,7 @@ const bareEntries = [
   'scripts/ci/tri-agent-ci-gate.mjs',      // tri-agent-dev.yml 的 wait-ci
   'scripts/ci/check-tri-agent-gate.mjs',   // tri-agent-gate.yml
   'scripts/ci/tri-agent-lib.mjs',          // tri-agent-gate.yml 多处直接调用
+  'scripts/ci/deploy-precheck.mjs',        // deploy.yml precheck（无 npm ci）
 ];
 
 function staticSpecifiers(source) {

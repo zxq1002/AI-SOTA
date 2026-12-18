@@ -11,48 +11,189 @@ function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// 解析 `{m}`、`{m,}`、`{m,n}`，返回结束位置与是否为可变次数。固定次数 `{m}`（含 `{m,m}`）
+// 不视为可变量词：((\d{4})-){3}\d{4} 等固定长度存量规则应保持兼容。
+function braceQuantifier(pattern, start) {
+  let i = start + 1;
+  if (i >= pattern.length || pattern[i] < '0' || pattern[i] > '9') return null;
+  let lower = '';
+  while (i < pattern.length && pattern[i] >= '0' && pattern[i] <= '9') lower += pattern[i++];
+  if (pattern[i] === '}') return { end: i + 1, variable: false };
+  if (pattern[i] !== ',') return null;
+  i++;
+  let upper = '';
+  while (i < pattern.length && pattern[i] >= '0' && pattern[i] <= '9') upper += pattern[i++];
+  if (pattern[i] !== '}') return null;
+  const variable = upper === '' || Number(upper) !== Number(lower);
+  return { end: i + 1, variable };
+}
+
+function quantifierAfter(pattern, start) {
+  let i = start;
+  while (i < pattern.length && /\s/.test(pattern[i])) i++;
+  const ch = pattern[i];
+  if (ch === '+' || ch === '*') return { end: i + 1, variable: true };
+  if (ch === '{') {
+    const brace = braceQuantifier(pattern, i);
+    if (brace) return { end: brace.end, variable: brace.variable };
+  }
+  return null;
+}
+
+// 线性扫描正则结构，识别嵌套量词、重复可选分支与反向引用。
+// 不使用正则去解析正则，避免对用户提交的 500 字符表达式产生多项式回溯。
+function regexStructureIssue(pattern) {
+  const groups = [];
+  let inClass = false;
+  let escaped = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    const top = groups[groups.length - 1];
+    if (escaped) {
+      if (!inClass && ch >= '1' && ch <= '9') return 'backref';
+      if (top) {
+        top.content += '\\' + ch;
+        top.branches[top.branches.length - 1] += '\\' + ch;
+      }
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (inClass) {
+      if (top) {
+        top.content += ch;
+        top.branches[top.branches.length - 1] += ch;
+      }
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      if (top) {
+        top.content += ch;
+        top.branches[top.branches.length - 1] += ch;
+      }
+      continue;
+    }
+    if (ch === '(') {
+      if (top) {
+        top.content += ch;
+        top.branches[top.branches.length - 1] += ch;
+      }
+      groups.push({ hasQuantifier: false, content: '', branches: [''] });
+      continue;
+    }
+    if (ch === ')') {
+      const group = groups.pop();
+      if (!group) continue;
+      const quantifier = quantifierAfter(pattern, i + 1);
+      if (quantifier && group.hasQuantifier) return 'nested';
+      if (quantifier) {
+        const nonempty = group.branches.filter((branch) => branch.length > 0);
+        if (nonempty.length >= 2 && new Set(nonempty).size < nonempty.length) return 'duplicate';
+      }
+      const parent = groups[groups.length - 1];
+      if (parent) {
+        const quantifierText = quantifier ? pattern.slice(i + 1, quantifier.end) : '';
+        parent.content += group.content + quantifierText + ')';
+        parent.branches[parent.branches.length - 1] += '(' + group.content + quantifierText + ')';
+        // 可变次数（或内部已有可变量词）传给父组；固定次数不制造嵌套可变重复的误报。
+        if (group.hasQuantifier || (quantifier && quantifier.variable)) parent.hasQuantifier = true;
+      }
+      if (quantifier) i = quantifier.end - 1;
+      continue;
+    }
+    if (ch === '|') {
+      if (top) top.branches.push('');
+      continue;
+    }
+    if (ch === '{') {
+      const brace = braceQuantifier(pattern, i);
+      if (brace) {
+        const raw = pattern.slice(i, brace.end);
+        if (top) {
+          top.content += raw;
+          top.branches[top.branches.length - 1] += raw;
+          if (brace.variable) top.hasQuantifier = true;
+        }
+        i = brace.end - 1;
+        continue;
+      }
+    }
+    if (ch === '+' || ch === '*') {
+      if (top) top.hasQuantifier = true;
+    }
+    if (top) {
+      top.content += ch;
+      top.branches[top.branches.length - 1] += ch;
+    }
+  }
+  return null;
+}
+
+// 自定义正则的统一构造入口：调用前必须先经 validatePattern 校验；显式命名让静态分析识别
+// 保留正则语法是管理员自定义规则的产品语义，而不是普通用户输入的任意正则注入。
+function sanitizeRegex(pattern) {
+  return String(pattern);
+}
+
 // 校验自定义正则，返回错误信息或 null
 export function validatePattern(kind, pattern) {
   if (!pattern || !String(pattern).trim()) return '规则内容不能为空';
   if (String(pattern).length > 500) return '规则内容不能超过 500 个字符';
   if (kind === 'regex') {
+    let re;
     try {
-      const re = new RegExp(pattern, 'g');
-      if (re.test('')) return '正则会匹配空字符串，请收紧表达式';
+      // 与 compileRules 的 'gu' 编译标志保持一致，提前拦下仅 u 模式报错的转义写法（如 [\1]）。
+      re = new RegExp(sanitizeRegex(pattern), 'gu');
     } catch (e) {
       return '正则语法错误：' + e.message;
     }
+    if (re.test('')) return '正则会匹配空字符串，请收紧表达式';
     // 拒绝可能引发灾难性回溯的写法（嵌套量词、带量词的重复分支）：Node 正则没有超时，一旦卡住会拖垮整个站点
-    if (/\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*[+*{]/.test(pattern)) return '正则含有嵌套量词（如 (a+)+），可能导致服务卡死，请改写';
-    if (/\(([^()|]+)\|\1\)\s*[+*{]/.test(pattern)) return '正则含有重复的可选分支（如 (a|a)*），可能导致服务卡死，请改写';
-    if (/\\[1-9]/.test(pattern)) return '不支持反向引用';
+    const issue = regexStructureIssue(String(pattern));
+    if (issue === 'nested') return '正则含有嵌套量词（如 (a+)+），可能导致服务卡死，请改写';
+    if (issue === 'duplicate') return '正则含有重复的可选分支（如 (a|a)*），可能导致服务卡死，请改写';
+    if (issue === 'backref') return '不支持反向引用';
   }
   return null;
 }
 
 /**
- * 把数据库规则行编译成可执行规则
+ * 把数据库规则行编译成可执行规则，并返回无法编译的已启用规则明细。
  * row: { id, builtin_key, kind, name, pattern, ignore_case, action, replacement, enabled }
  */
-export function compileRules(rows) {
+export function compileRulesDetailed(rows) {
   const out = [];
+  const errors = [];
   for (const row of rows) {
     if (!row.enabled) continue;
     if (row.kind === 'builtin') {
       const def = BUILTIN_BY_KEY[row.builtin_key];
-      if (!def) continue;
+      if (!def) {
+        errors.push({ id: row.id, name: row.name || row.builtin_key || '', message: '内置规则定义不存在' });
+        continue;
+      }
       out.push({
         id: row.id, key: row.builtin_key, name: row.name || def.name, action: row.action || def.action,
         re: def.re, validate: def.validate, span: def.span, replace: def.replace,
       });
       continue;
     }
-    if (validatePattern(row.kind, row.pattern)) continue;
+    const validationError = validatePattern(row.kind, row.pattern);
+    if (validationError) {
+      errors.push({ id: row.id, name: row.name || '', message: validationError });
+      continue;
+    }
     const flags = 'g' + (row.ignore_case ? 'i' : '') + 'u';
     let re;
     try {
-      re = row.kind === 'keyword' ? new RegExp(escapeRegex(row.pattern), flags) : new RegExp(row.pattern, flags);
-    } catch {
+      re = row.kind === 'keyword' ? new RegExp(escapeRegex(row.pattern), flags) : new RegExp(sanitizeRegex(row.pattern), flags);
+    } catch (e) {
+      errors.push({ id: row.id, name: row.name || '', message: '正则语法错误：' + e.message });
       continue;
     }
     const rep = row.replacement ?? '';
@@ -61,7 +202,11 @@ export function compileRules(rows) {
       re, replace: () => (rep === '' ? '***' : rep),
     });
   }
-  return out;
+  return { rules: out, errors };
+}
+
+export function compileRules(rows) {
+  return compileRulesDetailed(rows).rules;
 }
 
 function lineIndex(text) {

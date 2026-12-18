@@ -30,6 +30,9 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || inputs.pr_number }}-${{ github.event.pull_request.head.sha || inputs.head_sha }}
   cancel-in-progress: true
 
+# PR 代码在 workflow_dispatch 下仍属于默认分支缓存作用域；关闭缓存访问，防止不可信 PR 写入/污染主干缓存。
+cache-mode: none
+
 jobs:
   detect:
     name: detect
@@ -161,7 +164,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
-          cache: npm
 
       - name: 补齐 main 引用（只读 token，仅此步骤暴露）
         env:
@@ -275,7 +277,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
-          cache: npm
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.1.8
         with:

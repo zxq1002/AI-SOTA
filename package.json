@@ -1,6 +1,6 @@
 {
   "name": "ai-sota",
-  "version": "1.67.0",
+  "version": "1.68.0",
   "private": true,
   "license": "MIT",
   "description": "AI 讨论组共识报告发布站点",
@@ -22,6 +22,7 @@
     "@fastify/cookie": "^11.1.5",
     "@fastify/formbody": "^9.0.2",
     "@fastify/multipart": "^10.1.9",
+    "@fastify/rate-limit": "^11.3.0",
     "@fastify/static": "^11.0.0",
     "@modelcontextprotocol/server": "2.5.0",
     "diff": "^9.0.0",

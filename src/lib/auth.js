@@ -5,10 +5,18 @@ export function sha256(s) {
   return createHash('sha256').update(String(s)).digest('hex');
 }
 
+// 恒定时间字符串比较。直接按字节比较并补齐到相同长度，避免把口令、令牌等
+// 敏感输入送入通用哈希（SHA-256 不是口令存储算法，也无需为等值比较计算摘要）。
 export function safeEqual(a, b) {
-  const x = createHash('sha256').update(String(a)).digest();
-  const y = createHash('sha256').update(String(b)).digest();
-  return timingSafeEqual(x, y);
+  const x = Buffer.from(String(a));
+  const y = Buffer.from(String(b));
+  const len = Math.max(x.length, y.length, 1);
+  const xp = Buffer.alloc(len);
+  const yp = Buffer.alloc(len);
+  x.copy(xp);
+  y.copy(yp);
+  const equal = timingSafeEqual(xp, yp);
+  return equal && x.length === y.length;
 }
 
 // scrypt 口令哈希：scrypt$N$r$p$salt$hash
