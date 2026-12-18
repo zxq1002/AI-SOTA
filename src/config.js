@@ -69,6 +69,8 @@ export const config = {
   // 公开页面每个来源每分钟的请求上限；搜索单独限流
   publicRatePerMin: Number(env.PUBLIC_RATE_PER_MIN || 240),
   searchRatePerMin: Number(env.SEARCH_RATE_PER_MIN || 30),
+  // 全站每来源每分钟兜底上限（后台、API、机器入口与静态资源均受保护）
+  globalRatePerMin: Number(env.GLOBAL_RATE_PER_MIN || 1200),
   // 操作记录保留天数
   auditRetentionDays: Number(env.AUDIT_RETENTION_DAYS || 365),
   maxUploadMB: Number(env.MAX_UPLOAD_MB || 15),

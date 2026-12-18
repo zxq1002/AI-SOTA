@@ -120,11 +120,13 @@ test('资讯 sitemap 随采用、上架、下架与修订更新，URL 不使用�
 test('sitemap 随上架、下架实时更新，不缓存在进程内', async (t) => {
   const { app, seed, locs } = await setup(t);
   const r = seed('later', { publish: false });
-  assert.ok(!locs((await app.inject('/sitemap.xml')).body).includes('https://reports.test/r/later'));
+  const laterUrl = 'https://reports.test/r/later';
+  const hasLater = async () => locs((await app.inject('/sitemap.xml')).body).some((entry) => entry === laterUrl);
+  assert.equal(await hasLater(), false);
   app.store.setStatus(r.id, 'published', 'test');
-  assert.ok(locs((await app.inject('/sitemap.xml')).body).includes('https://reports.test/r/later'));
+  assert.equal(await hasLater(), true);
   app.store.setStatus(r.id, 'unpublished', 'test');
-  assert.ok(!locs((await app.inject('/sitemap.xml')).body).includes('https://reports.test/r/later'));
+  assert.equal(await hasLater(), false);
 });
 
 test('robots 声明内容信号并引用 sitemap；地址不随请求 Host 变化，未配置有效 PUBLIC_URL 时不提供 sitemap', async (t) => {

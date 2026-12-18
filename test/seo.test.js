@@ -23,7 +23,10 @@ const titleOf = (page) => (page.match(/<title>([^<]*)<\/title>/) || [])[1];
 const jsonLdOf = (page) => {
   const m = page.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g) || [];
   assert.ok(m.length <= 1, '每页至多一段 JSON-LD');
-  return m.length ? JSON.parse(m[0].replace(/^<script[^>]*>|<\/script>$/g, '')) : null;
+  if (!m.length) return null;
+  const openEnd = m[0].indexOf('>');
+  const closeStart = m[0].lastIndexOf('</script>');
+  return JSON.parse(m[0].slice(openEnd + 1, closeStart));
 };
 const node = (ld, type) => ld['@graph'].find((n) => n['@type'] === type);
 

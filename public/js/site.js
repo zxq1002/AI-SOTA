@@ -84,7 +84,17 @@
 
   // ---------- 版本切换 ----------
   var verSel = document.querySelector('[data-version-select]');
-  if (verSel) verSel.addEventListener('change', function () { location.href = verSel.value; });
+  if (verSel) verSel.addEventListener('change', function () {
+    var value = String(verSel.value || '');
+    // 版本选项只应是本站报告路径，禁止 javascript:/data: 或跨站跳转
+    if (!value.startsWith('/r/') || value.startsWith('//') || value.indexOf('\\') !== -1) return;
+    try {
+      var target = new URL(value, location.href);
+      if (target.origin === location.origin && (target.protocol === 'http:' || target.protocol === 'https:')) {
+        location.assign(target.href);
+      }
+    } catch (e) {}
+  });
 
   // ---------- 复制到剪贴板：非安全上下文（如 http 本地预览）回退到 execCommand ----------
   function copyText(text, btn, label) {

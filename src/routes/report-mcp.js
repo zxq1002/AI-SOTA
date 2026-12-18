@@ -49,7 +49,11 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
     const value = publicFailure(error);
     if (value.status === 401 || (value.status === 403 && value.code === 'insufficient_scope'))
       challenge(reply, value.status === 403 ? error.scope || req.reportScope : undefined, value.status === 401 && req.reportTokenPresented);
-    if (value.status === 429) reply.header('Retry-After', String(Math.max(1, Math.ceil(value.retryAfter || 60))));
+    if (value.status === 429) {
+      const existing = Number(reply.getHeader('retry-after'));
+      const retryAfter = value.retryAfter ?? (Number.isFinite(existing) && existing > 0 ? existing : 60);
+      reply.header('Retry-After', String(Math.max(1, Math.ceil(retryAfter))));
+    }
     if (value.status >= 500) log?.error?.({ path: MCP_PATH, reason: 'report_mcp_failed' }, 'Report MCP request failed');
     else if (value.status >= 400) logRejection(req, { ...value, rpcCode: error.rpcCode });
     return reply.code(value.status).type('application/json; charset=utf-8')
@@ -122,16 +126,7 @@ export function registerReportMcp(app, { oauth, store, config = {}, log = app.lo
         filename: args.filename, slug: args.slug, title: args.title, note: args.note,
         tags: args.tags, notify: args.notify, draft: args.draft,
         origin: 'mcp', actor: identity.clientId,
-        mcp: {
-          clientId: identity.clientId,
-          reason: (() => {
-            const explicitDraft = args.draft === true;
-            const switchOn = store.reportMcpAutoPublish();
-            const preScan = store.scanText(typeof args.content === 'string' ? args.content : '');
-            const blocked = (preScan.summary.byAction?.block || 0) > 0 || preScan.truncated;
-            return explicitDraft || !switchOn ? 'manual-only' : blocked ? 'needs-review' : undefined;
-          })(),
-        },
+        mcp: { clientId: identity.clientId },
       },
     );
   }

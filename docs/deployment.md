@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.67.0 · 更新日期 2026-12-18 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.67.1 · 更新日期 2026-12-18 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-18；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
@@ -280,7 +280,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `SESSION_IDLE_HOURS` / `SESSION_MAX_DAYS` | 12 / 7 | 后台会话空闲超时与最长有效期 |
 | `TRUST_PROXY` | `loopback,uniquelocal` | 可信反向代理的地址或网段（逗号分隔，支持 `loopback`、`uniquelocal` 等名称）：只采信来自这些地址的 `X-Forwarded-*`。应用端口只在容器网络内可达，默认值即信任 Caddy。Fastify 5.12 起纯跳数不再信任任何代理，填 `true` 或数字时按默认网段处理；填 `false` 则不信任任何代理 |
 | `CF_WEB_ANALYTICS` | false | 放行 Cloudflare Web Analytics 自动注入的统计脚本（`static.cloudflareinsights.com`），用于观察各地区访问性能；统计数据回传本站 `/cdn-cgi/rum`。需域名经 Cloudflare 代理并在其控制台开启 Web Analytics。也可在 `deploy/deploy.env` 中设置，部署时同步 |
-| `PUBLIC_RATE_PER_MIN` / `SEARCH_RATE_PER_MIN` | 240 / 30 | 公开页面与搜索每来源每分钟请求上限 |
+| `PUBLIC_RATE_PER_MIN` / `SEARCH_RATE_PER_MIN` / `GLOBAL_RATE_PER_MIN` | 240 / 30 / 1200 | 公开页面、搜索与全站兜底每来源每分钟请求上限（全局限流覆盖后台、API、机器入口、健康检查与未匹配 404 路由） |
 | `AUDIT_RETENTION_DAYS` | 365 | 操作记录保留天数 |
 | `REQUEST_TIMEOUT_MS` | 120000 | 单个请求的超时时间 |
 | `DATA_DIR` / `PORT` | `/data` / 3000 | 容器内数据目录与端口，一般无需修改 |
@@ -336,6 +336,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 ## 本文更新历史
 
+- 2026-12-18 · v1.67.1：新增 `GLOBAL_RATE_PER_MIN`（默认 1200）全站兜底限流配置说明；CI 与三工具流水线关闭 GitHub Actions 缓存访问以防不可信 PR 缓存投毒。
 - 2026-12-18 · v1.67.0：部署前新增独立只读 `precheck` 人工核验检查点（Issue「维护者预核验」段 Markdown 复选框结构化确认、Actions API 只读基线定位、显式强制跳过与审计留痕）；免部署自动关单前同样识别未确认项并保持 Issue 打开。
 - 2026-12-05 · v1.55.0：新增数据库快照可选上传至 OCI Object Storage 的配置、凭据边界、对象名与生命周期过滤模式、运行停用及恢复步骤；补充按桶和 `request.permission` 收窄的无删除权限 IAM 策略、首次与强制分片上传验收、部署启用前的前缀校验，以及停用与失败回滚的状态核对。
 - 2026-12-03 · v1.49.3：区分免部署关单与生产部署关单，明确启用顺序与版本显示口径。

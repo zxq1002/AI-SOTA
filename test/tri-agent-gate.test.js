@@ -5843,7 +5843,7 @@ test('PR #178 复审回归 3：13 条长阻塞与预算内建议叠加时仍完�
   assert.match(comment, /\*\*收敛止损提示\*\*/);
   assert.ok(comment.includes(`/tri-agent converge ${SHA.slice(0, 7)} <理由>`));
   assert.match(comment, /Relates to #203/);
-  assert.ok(comment.includes(runUrl));
+  assert.ok(comment.split('\n').some((line) => line === `- 运行：${runUrl}`));
   assert.match(comment, /#BLK_1#/);
   assert.match(comment, /#BLK_13#/);
 
@@ -5906,7 +5906,7 @@ test('PR #178 复审回归 3：13 条长阻塞与预算内建议叠加时仍完�
   assert.ok(extremeComment.length <= 60000, `极端场景主评论不得超出 60000 字符，实际 ${extremeComment.length}`);
   assert.match(extremeComment, /另有 \d+ 条阻塞意见因总长度预算已省略；完整回执见 Actions Artifact/);
   assert.match(extremeComment, /\*\*收敛止损提示\*\*/);
-  assert.ok(extremeComment.includes(runUrl));
+  assert.ok(extremeComment.split('\n').some((line) => line === `- 运行：${runUrl}`));
   const extLines = extremeComment.split('\n').filter((line) => line.startsWith('- **codex** · `src/modules/'));
   assert.ok(extLines.length >= 1);
   for (const line of extLines) {

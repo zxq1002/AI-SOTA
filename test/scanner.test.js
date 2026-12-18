@@ -146,9 +146,25 @@ test('转义引用标签的跨行定义：扫描与脱敏不破坏图片字节',
 });
 
 test('正则校验', () => {
+  const codes = (...items) => String.fromCharCode(...items);
   assert.match(validatePattern('regex', '('), /正则语法错误/);
   assert.match(validatePattern('regex', 'a*'), /空字符串/);
   assert.equal(validatePattern('keyword', 'abc'), null);
+  assert.match(validatePattern('regex', codes(40, 40, 97, 43, 41, 41, 43, 36)), /嵌套量词/); // ((a+))+$
+  assert.match(validatePattern('regex', codes(91, 92, 49, 93)), /正则语法错误/); // [\1] 仅在非 u 模式可编译
+  const unvalidated = compileRules([{ id: 902, kind: 'regex', name: '旧规则', pattern: codes(40, 40, 97, 43, 41, 41, 43, 36), ignore_case: 0, action: 'mask', replacement: '', enabled: 1 }]);
+  assert.deepEqual(unvalidated, [], 'compileRules 也不编译含结构风险的数据库旧规则');
+});
+
+test('固定长度固定次数的存量规则升级后仍可编译并完成脱敏', () => {
+  const pattern = '((\\d{4})-){3}\\d{4}';
+  assert.equal(validatePattern('regex', pattern), null);
+  const rules = compileRules([{ id: 903, kind: 'regex', name: '固定编号', pattern, ignore_case: 0, action: 'mask', replacement: '[已脱敏]', enabled: 1 }]);
+  assert.equal(rules.length, 1);
+  const text = '业务编号 1234-5678-9012-3456';
+  const result = scan(text, rules);
+  assert.equal(result.hits.length, 1);
+  assert.equal(applyDecisions(text, result.hits, {}).content, '业务编号 [已脱敏]');
 });
 
 test('内联 data 图片载荷不参与扫描与替换，图片两侧命中保持正确行列', () => {
