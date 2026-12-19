@@ -26,7 +26,8 @@ async function startupLogs(publicUrl) {
       child.stderr.on('data', collect);
       child.once('error', failed);
       child.once('exit', () => failed(new Error(`服务未正常启动：${logs}`)));
-      timer = setTimeout(() => failed(new Error(`等待启动超时：${logs}`)), 5000);
+      // 冷启动需加载生产依赖；监听就绪即返回，仅保留卡死上限。
+      timer = setTimeout(() => failed(new Error(`等待启动超时：${logs}`)), 20000);
     });
     return logs;
   } finally {

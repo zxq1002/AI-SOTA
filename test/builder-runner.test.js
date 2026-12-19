@@ -141,6 +141,22 @@ with tempfile.TemporaryDirectory(prefix="ast-adm-") as tmp:
                     {"name": "build (codex)", "status": "in_progress", "runner_id": 77, "runner_name": "ora2", "started_at": "2026-12-15T01:05:00Z", "steps": [{"name": "运行 Builder（codex，code）", "status": "in_progress"}]},
                 ]
                 return mod.HttpResponse(200, hdrs, json.dumps({"total_count": 2, "jobs": jobs}).encode())
+            if sc in ("codex_build", "codex_revise", "antigravity_build", "antigravity_revise"):
+                builder = sc.split("_")[0]
+                is_revise = sc.endswith("_revise")
+                step_name = f"运行 Builder 原地修订（{builder}，code）" if is_revise else f"运行 Builder（{builder}，code）"
+                jobs = [
+                    {"name": "prepare", "status": "completed", "conclusion": "success"},
+                    {
+                        "name": f"{'revise' if is_revise else 'build'} ({builder})",
+                        "status": "in_progress",
+                        "runner_id": 77,
+                        "runner_name": "ora2",
+                        "started_at": "2026-12-15T01:05:00Z",
+                        "steps": [{"name": step_name, "status": "in_progress"}],
+                    },
+                ]
+                return mod.HttpResponse(200, hdrs, json.dumps({"total_count": 2, "jobs": jobs}).encode())
             step_status = "queued" if (sc == "ok_with_lag" and state["jobs_poll"] < 3) else "in_progress"
             jobs = [
                 {"name": "prepare", "status": "completed", "conclusion": "success"},
@@ -237,6 +253,51 @@ with tempfile.TemporaryDirectory(prefix="ast-adm-") as tmp:
             raise AssertionError(f"期望 {sc} 被拒绝")
         except mod.WrapperError as exc:
             assert exc.category == expected_cat, f"{sc}: {exc.category} != {expected_cat}"
+
+    # Slice 3：按 enabled_seats 白名单匹配 Codex/Antigravity 席位步骤，未开放席位继续拒绝
+    import dataclasses
+    for scenario, allowed_seats, denied_seats, expected_builder, expected_stage in [
+        ("codex_build", {"opencode", "codex"}, {"opencode", "antigravity"}, "codex", "build"),
+        ("codex_revise", {"opencode", "codex"}, {"opencode", "antigravity"}, "codex", "revise"),
+        ("antigravity_build", {"opencode", "antigravity"}, {"opencode", "codex"}, "antigravity", "build"),
+        ("antigravity_revise", {"opencode", "antigravity"}, {"opencode", "codex"}, "antigravity", "revise"),
+    ]:
+        cfg2 = dataclasses.replace(cfg, enabled_seats=frozenset(allowed_seats))
+        state.update({"scenario": scenario, "rest_calls": 0, "jobs_poll": 0, "remaining": 60})
+        adm2 = mod.verify_handshake_admission(
+            {"type": "handshake", "run_id": 9001, "run_attempt": 1},
+            cfg2,
+            http_get=fake_http,
+            wall_now=lambda: datetime(2026, 12, 15, 1, 6, 0, tzinfo=timezone.utc),
+        )
+        assert (adm2.builder, adm2.stage) == (expected_builder, expected_stage), (scenario, adm2)
+        cfg3 = dataclasses.replace(cfg, enabled_seats=frozenset(denied_seats))
+        state.update({"scenario": scenario, "rest_calls": 0, "jobs_poll": 0, "remaining": 60})
+        try:
+            mod.verify_handshake_admission(
+                {"type": "handshake", "run_id": 9001, "run_attempt": 1},
+                cfg3,
+                http_get=fake_http,
+                wall_now=lambda: datetime(2026, 12, 15, 1, 6, 0, tzinfo=timezone.utc),
+            )
+            raise AssertionError(f"未开放 {expected_builder} 席位时 {scenario} 必须拒绝准入")
+        except mod.WrapperError as exc:
+            assert exc.category == "ADMISSION_DENIED", (scenario, exc.category)
+
+    parsed_cfg = mod.HostConfig.from_dict(
+        {
+            "repo": "zxq1002/AI-SOTA",
+            "runner_id": 77,
+            "runner_name": "ora2",
+            "checkout_root": str(checkout),
+            "allowed_maintainers": ["zxq1002"],
+            "enabled_seats": ["opencode", "codex"],
+            "allowed_workflow_sha256": wf_sha,
+            "enabled_at": enabled_at,
+        },
+        state_dir=state_dir,
+    )
+    assert parsed_cfg.enabled_seats == frozenset({"opencode", "codex"})
 print("ADMISSION_OK")
 `;
   const res = runPy(py);
