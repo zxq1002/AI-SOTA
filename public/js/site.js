@@ -46,22 +46,73 @@
   }
 
   // ---------- 分类说明提示：悬停/聚焦由 CSS 处理；触屏点按 ⓘ 切换；自动避开屏幕边缘 ----------
+  // 窄屏的分类行横向滚动，其中的说明卡片固定定位：跟在点按的图标下方，下方放不下时移到上方
+  function placeFixedTip(tip, btn) {
+    var b = btn.getBoundingClientRect();
+    var h = tip.offsetHeight;
+    var bar = document.querySelector('.topbar');
+    var min = bar ? bar.getBoundingClientRect().height + 8 : 12;
+    var top = b.bottom + 10 + h > window.innerHeight - 12 ? b.top - 10 - h : b.bottom + 10;
+    tip.style.setProperty('--tip-top', Math.round(Math.max(top, min)) + 'px');
+  }
   function placeTip(wrap) {
     var tip = wrap.querySelector('.tip');
     if (!tip) return;
     tip.style.setProperty('--dx', '0px');
+    var btn = wrap.querySelector('.tip-btn');
+    if (btn) {
+      // 记下图标此刻在视口里的位置：滚动后位置变了，说明就不再对着图标（见 tipMoved）
+      var b = btn.getBoundingClientRect();
+      wrap.tipAnchor = { top: b.top, left: b.left };
+      if (getComputedStyle(tip).position === 'fixed') placeFixedTip(tip, btn);
+    }
     var r = tip.getBoundingClientRect();
     var dx = 0;
     if (r.right > window.innerWidth - 12) dx = window.innerWidth - 12 - r.right;
     if (r.left + dx < 12) dx = 12 - r.left;
     tip.style.setProperty('--dx', Math.round(dx) + 'px');
   }
+  // 收起点开的说明：点按后按钮仍保有焦点（触屏上还留着悬停态），只移除 open 挡不住 :focus-within 与 :hover，
+  // 须一并标记 closed，并把说明里的焦点移走
+  function dismissTip(w) {
+    w.classList.remove('open');
+    w.classList.add('closed');
+    if (w.contains(document.activeElement)) document.activeElement.blur();
+  }
+  // 说明此刻是否显示着：点开的，或靠悬停、焦点显示且没有被收起（closed）的
+  function tipIsShown(w) {
+    if (w.classList.contains('open')) return true;
+    return !w.classList.contains('closed') && (w.matches(':hover') || w.matches(':focus-within'));
+  }
+  // 图标在视口里的位置变过了（页面或分类行滚动过），说明不再对着它
+  function tipMoved(w) {
+    var btn = w.querySelector('.tip-btn');
+    if (!btn || !w.tipAnchor) return true;
+    var b = btn.getBoundingClientRect();
+    return Math.abs(b.top - w.tipAnchor.top) > 0.5 || Math.abs(b.left - w.tipAnchor.left) > 0.5;
+  }
+  // 收起一条显示中的说明。Escape 与滚动对所有显示中的说明生效：点开的彻底收起；
+  // 只靠焦点或悬停显示的只标记 closed，焦点与指针留在原处，等它们再次进入（focusin、指针移开后移回）或点按时才重新显示
+  function hideTip(w) {
+    if (w.classList.contains('open')) dismissTip(w);
+    else w.classList.add('closed');
+  }
   function closeTips(except) {
-    document.querySelectorAll('.tip-wrap.open').forEach(function (w) { if (w !== except) w.classList.remove('open'); });
+    document.querySelectorAll('.tip-wrap.open').forEach(function (w) { if (w !== except) hideTip(w); });
   }
   document.querySelectorAll('.tip-wrap').forEach(function (w) {
     w.addEventListener('mouseenter', function () { placeTip(w); });
-    w.addEventListener('focusin', function () { placeTip(w); });
+    // 焦点移进来时清掉 closed：按 Escape 收起后，Tab 回来时说明随焦点重新显示。
+    // 浏览器会为了让刚获得焦点的按钮露出而滚动（Chromium 先滚动后派发 focusin，WebKit、Gecko 相反）：下一帧再对一次位，
+    // 位置和基准都按滚动后的算；在那之前到达的 scroll 事件不收起它（tipPlacing，见下面的滚动处理）
+    w.addEventListener('focusin', function () {
+      w.classList.remove('closed');
+      placeTip(w);
+      if (window.requestAnimationFrame) {
+        w.tipPlacing = true;
+        window.requestAnimationFrame(function () { w.tipPlacing = false; placeTip(w); });
+      }
+    });
   });
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('.tip-btn');
@@ -71,16 +122,28 @@
       w.classList.remove('closed');
       placeTip(w);
       w.classList.toggle('open');
-      if (!w.classList.contains('open')) { w.classList.add('closed'); btn.blur(); }
+      if (!w.classList.contains('open')) dismissTip(w);
       return;
     }
+    // 点页面其他位置：同样彻底收起，触屏上点别处不一定会移走按钮的焦点与悬停态
     if (!e.target.closest('.tip')) closeTips(null);
   });
   document.addEventListener('mouseover', function (e) {
     var w = e.target.closest && e.target.closest('.tip-wrap.closed');
-    if (!w) document.querySelectorAll('.tip-wrap.closed').forEach(function (x) { x.classList.remove('closed'); });
+    if (w) return;
+    // 焦点还在里面的不动：它靠焦点显示，清掉 closed 会立刻重新弹出
+    document.querySelectorAll('.tip-wrap.closed').forEach(function (x) { if (!x.contains(document.activeElement)) x.classList.remove('closed'); });
   });
-  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeTips(null); });
+  // Escape：显示中的说明全部收起，无论它是点开的、靠焦点显示的还是靠悬停显示的
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    document.querySelectorAll('.tip-wrap').forEach(function (w) { if (tipIsShown(w)) hideTip(w); });
+  });
+  // 页面或分类行滚动后，说明不再对着它的图标，随手收起。焦点刚进来时浏览器为露出按钮而滚动的那一次不算：
+  // 有的浏览器先派发 focusin 后滚动，这次滚动的 scroll 事件会赶在下一帧的对位之前到达
+  document.addEventListener('scroll', function () {
+    document.querySelectorAll('.tip-wrap').forEach(function (w) { if (tipIsShown(w) && tipMoved(w) && !w.tipPlacing) hideTip(w); });
+  }, true);
 
   // ---------- 版本切换 ----------
   var verSel = document.querySelector('[data-version-select]');
@@ -165,6 +228,21 @@
   var anchorNodes = Array.prototype.slice.call(prose.querySelectorAll('h1,h2,h3,h4,h5,p,tr,pre,figure'));
   function remember(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) {} }
   function stored(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  // 窄屏：文档头（含“打开目录”按钮）还在视口内时，不显示悬浮的目录按钮，首屏不遮挡正文；
+  // 滚过文档头后按钮才出现。样式只在窄屏生效；脚本接管（toc-ready）之前样式先不显示按钮，
+  // 慢网络下不会先闪现再消失。无法观察文档头（没有 IntersectionObserver）时按钮保持常显
+  if (fab) {
+    var docHead = document.querySelector('.doc-head');
+    document.body.classList.add('toc-ready');
+    if (docHead && 'IntersectionObserver' in window) {
+      var barHeight = topbar ? Math.round(topbar.getBoundingClientRect().height) : 64;
+      // 接管之初先按“文档头在视口内”处理，随后以观察结果为准
+      document.body.classList.add('doc-head-inview');
+      new IntersectionObserver(function (entries) {
+        document.body.classList.toggle('doc-head-inview', entries[entries.length - 1].isIntersecting);
+      }, { rootMargin: '-' + barHeight + 'px 0px 0px 0px' }).observe(docHead);
+    }
+  }
   function clampWidth(w) { return Math.max(200, Math.min(360, w)); }
   // 保留当前可见段落或表格行的位置，减少换行重排造成的阅读跳动。
   function preservePosition(change) {

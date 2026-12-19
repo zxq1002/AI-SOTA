@@ -6,9 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { html } from '../src/lib/html.js';
 import { config } from '../src/config.js';
+import { categories, setCategories } from '../src/lib/categories.js';
 import { headlineHtml, homePage, reportPage, aboutPage } from '../src/views/public.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
 import { topicsAdminPage, topicAdminPage, WORKER_STAGE_NAMES } from '../src/views/admin-topics.js';
+import { adminLayout } from '../src/views/admin.js';
 import { topicDetailPage } from '../src/views/topics.js';
 
 const render = (v) => String(html`${v}`);
@@ -260,6 +262,360 @@ test('全站页脚展示 GitHub 项目与联系邮箱，保留原有入口和脱
   // 窄屏两列布局下邮箱等长文本可在链接内换行，避免页脚横向溢出
   const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
   assert.match(css, /\.site-foot a \{[^}]*overflow-wrap: anywhere;/);
+});
+
+test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧，宽屏的基础规则不变', () => {
+  const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
+  // 取出某个断点下全部多行媒体查询块里的规则
+  const blocks = (max) => [...css.matchAll(new RegExp(`@media \\(max-width: ${max.replaceAll('.', '\\.')}\\) \\{\\n([\\s\\S]*?)\\n\\}`, 'g'))]
+    .map((m) => m[1]).join('\n');
+  const phone = blocks('640px');
+  assert.match(phone, /\.topbar \.wrap \{ height: 56px; gap: 8px; \}/, '手机顶栏收窄');
+  // 370px 以下前台顶栏放不下品牌名与三项导航（品牌名会压到“科技资讯”上）：只留标志。
+  // 规则按 body:not(.is-admin) 限定，后台顶栏没有主导航，不受影响
+  assert.match(css, /@media \(max-width: 369px\) \{ body:not\(\.is-admin\) \.topbar \.brand-text \{ display: none; \} \}/, '屏宽不足 370px 时前台顶栏只显示标志');
+  assert.match(phone, /\.hero-stats \{ display: grid; grid-template-columns: repeat\(3, minmax\(0, max-content\)\) minmax\(0, 1fr\);/, '首页统计并成一行');
+  assert.match(phone, /\.hero-actions \{ display: none; \}/, '首页三个入口与导航重复，手机上不显示');
+  assert.match(css, /@media \(max-width: 640px\) \{ \.page-intro \{ padding: 20px 0 14px; \} \}/);
+  assert.match(phone, /\.sort-note \{ display: none; \}/);
+  assert.match(blocks('380px'), /\.hero-stats div \{ padding-right: 5px; margin-right: 5px; \}/, '屏宽不足 380px 时统计行的间距与字号再收一档');
+  assert.match(blocks('380px'), /\.hero-stats dt \{ font-size: \.66rem; \}/);
+  // 屏宽不足 350px 时四项放不下“最近更新（年份）”：年份只在媒体查询里、且只在有特色卡片（has-feature，完整日期在屏幕上
+  // 别处看得到）时不显示；用视觉隐藏而不是 display:none，读屏照常读得到
+  const narrowStats = blocks('349px');
+  assert.match(narrowStats, /\.hero-stats\.has-feature \.stat-year \{ position: absolute; width: 1px; height: 1px;[^\n]*overflow: hidden; clip: rect\(0 0 0 0\); white-space: nowrap;[^\n]*\}/, '屏宽不足 350px 时统计标签不再显示年份');
+  assert.doesNotMatch(css, /\.stat-year \{ display: none; \}/, '年份不用 display:none 隐藏');
+  assert.equal((css.match(/\.stat-year \{/g) || []).length, 1, '年份不会在其余宽度被隐藏');
+  for (const rule of [
+    /\.doc-info-row \{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; \}/,
+    /\.doc-meta-row, \.doc-toolbar, \.doc-info-row > \.meta \{ width: 100%; \}/,
+    /\.doc-dates \{ display: block; margin-top: 0;/,
+    /\.doc-dates\[open\], \.doc-info-row > \.subscribe-box\[open\] \{ flex-basis: 100%; \}/,
+  ]) assert.match(phone, rule, '报告页文档头按“操作 → 标签 → 日期与订阅”成行');
+  // 各行的先后只由标记顺序决定，读屏与不套样式的环境看到的顺序相同
+  assert.doesNotMatch(phone, /\.doc-(?:info-row|meta-row|toolbar|dates)[^{]*\{[^}]*\border: \d/, '文档头不用 order 调整视觉顺序');
+  const tablet = blocks('720px');
+  assert.match(tablet, /\.seg \{ width: 100%; display: flex; flex-wrap: nowrap;[^\n]*overflow-x: auto;/, '分类行单行横向滚动');
+  assert.match(tablet, /\.seg \.tip-btn \{ width: 18px; height: 18px;/, '分类说明收成小图标');
+  assert.match(tablet, /\.seg \.tip, \.seg \.tip\.right \{ position: fixed;/, '说明卡片脱离横向滚动的分类行');
+  const small = blocks('700px');
+  assert.match(small, /\.briefing-index-heading \.eyebrow \{ display: none; \}/);
+  assert.match(small, /\.briefing-public \.briefing-filter-main > label:not\(\.briefing-filter-q\) \{ order: 2; \}/, '搜索框排在筛选按钮之前');
+  assert.match(css, /@media \(max-width: 832px\) \{ \[data-reading-wide\] \{ display: none; \} \}/, '阅读栏占满屏宽时不显示宽幅切换');
+  assert.match(blocks('1099.98px'), /body:not\(\.toc-ready\) \.toc-fab, body\.doc-head-inview \.toc-fab \{ display: none; \}/, '悬浮目录按钮只在窄屏随文档头进出视口切换，脚本接管前不显示');
+  // 宽屏的基础规则不受影响
+  for (const rule of [
+    /\.topbar \.wrap \{ display: flex; align-items: center; gap: 10px; height: 64px; \}/,
+    /\.seg \{ display: inline-flex; align-items: center; border: 1px solid var\(--line-strong\);/,
+    /\.doc-toolbar \.doc-actions \{ margin-left: auto; \}/,
+  ]) assert.match(css, rule);
+  // 仅靠样式按屏宽隐藏，页面标记照常输出，宽屏与搜索引擎看到的入口不变
+  const saved = categories();
+  const homeWith = (feature) => {
+    setCategories([
+      { key: 'discussion', name: '讨论组共识', description: '三家模型表决定稿', style: 'consensus' },
+      { key: 'external', name: '技术研究', description: '调研与方案', style: 'default' },
+    ]);
+    try {
+      return String(homePage({
+        list: { items: [], page: 1, pages: 1, reports: 8 }, tags: [], q: '', cat: '', tag: '', snippets: {},
+        counts: { all: 8, byCat: { discussion: 4, external: 4 }, lastUpdated: '2026-12-19T00:00:00Z' }, feature,
+      }));
+    } finally { setCategories(saved); }
+  };
+  const home = homeWith(null);
+  assert.match(home, /<div class="hero-actions">/);
+  assert.equal((home.match(/aria-label="[^"]+是什么">说明<\/button>/g) || []).length, 2, '分类说明按钮照常输出');
+  assert.match(home, /<dl class="hero-stats">/, '没有特色卡片时统计行不带 has-feature，窄屏照常显示年份');
+  assert.match(home, /<dt>最近更新<span class="stat-year">（2026 年）<\/span><\/dt><dd>\d{2}-\d{2}<\/dd>/, '统计标签照常输出年份，是否显示交给样式');
+  const featured = homeWith({ slug: 'consensus-report', title: '共识报告', cur_created_at: '2026-12-19T00:00:00Z' });
+  assert.match(featured, /<a class="feature" href="\/r\/consensus-report">/, '特色卡片照常输出');
+  assert.match(featured, /<dl class="hero-stats has-feature">/, '有特色卡片时统计行标记 has-feature，窄屏不再显示年份');
+  const page = readingPage('## 执行摘要\n\n正文');
+  assert.match(page, /<header class="topbar">\s*<div class="wrap">\s*<a class="brand" href="\/" aria-label="[^"]+">/, '前台顶栏的品牌链接带读屏文字');
+  assert.doesNotMatch(page, /<body class="[^"]*\bis-admin\b/, '前台页面的 body 不带 is-admin');
+  assert.match(String(adminLayout({ title: '后台', body: html`<p>正文</p>`, assetVer: '1' })), /<body class="is-admin">/, '后台页面的 body 带 is-admin');
+  assert.match(page, /data-toc-toggle/, '“打开目录”按钮照常输出');
+  assert.match(page, /data-reading-wide/);
+});
+
+test('报告页文档头的标记顺序与窄屏的视觉顺序一致：版本与篇幅 → 操作 → 标签 → 日期', () => {
+  const page = readingPage('正文', { report: { tags: '检索,RAG' } });
+  const start = page.indexOf('<div class="doc-info-row">');
+  const row = page.slice(start, page.indexOf('</header>', start));
+  const marks = ['<div class="doc-meta-row">', '<div class="doc-toolbar"', '<div class="meta">', '<details class="doc-dates">'];
+  const positions = marks.map((mark) => row.indexOf(mark));
+  assert.ok(positions.every((p) => p >= 0), '文档头的四个部分都输出');
+  assert.deepEqual(positions, [...positions].sort((x, y) => x - y), '标记顺序与窄屏上的排列顺序相同');
+});
+
+// ---------- 前台脚本片段的简化页面环境 ----------
+// 节点只实现类名、事件、按类选择器查找、悬停与焦点，够 public/js/site.js 里与窄屏相关的片段真实执行
+function fakeNode(doc, parent = null, classes = []) {
+  const names = new Set(classes);
+  const handlers = {};
+  const node = {
+    parent, children: [], offsetHeight: 0, handlers, hovered: false,
+    style: { props: {}, setProperty(name, value) { this.props[name] = value; } },
+    classList: {
+      add: (...list) => list.forEach((n) => names.add(n)),
+      remove: (...list) => list.forEach((n) => names.delete(n)),
+      contains: (n) => names.has(n),
+      toggle(n, force) { const on = force === undefined ? !names.has(n) : !!force; if (on) names.add(n); else names.delete(n); return on; },
+    },
+    // 只认 :hover、:focus-within 和以点开头的类选择器；指针是否悬停由测试通过 hovered 设定
+    matches(sel) {
+      if (sel === ':hover') return this.hovered;
+      if (sel === ':focus-within') return this.contains(doc.activeElement);
+      return matches(node, sel);
+    },
+    addEventListener: (type, fn) => { (handlers[type] ||= []).push(fn); },
+    // 触发节点上的监听，并像真实事件一样逐层冒泡（focusin、click 都冒泡），target 始终是起点节点
+    fire: (type) => { for (let e = node; e; e = e.parent) (e.handlers[type] || []).forEach((fn) => fn({ target: node })); },
+    getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0, height: 0 }),
+    querySelector: (sel) => descendants(node).find((e) => matches(e, sel)) || null,
+    querySelectorAll: (sel) => descendants(node).filter((e) => matches(e, sel)),
+    closest(sel) { for (let e = node; e; e = e.parent) if (matches(e, sel)) return e; return null; },
+    contains(el) { for (let e = el; e; e = e.parent) if (e === node) return true; return false; },
+    blur() { doc.activeElement = doc.body; },
+  };
+  if (parent) parent.children.push(node);
+  return node;
+}
+const descendants = (node) => [node, ...node.children.flatMap(descendants)];
+// 只认以点开头的类选择器，可连写（.tip-wrap.open）
+const matches = (node, sel) => sel.split('.').filter(Boolean).every((n) => node.classList.contains(n));
+function fakePage() {
+  const handlers = {};
+  const doc = { activeElement: null };
+  doc.body = fakeNode(doc);
+  doc.activeElement = doc.body;
+  doc.addEventListener = (type, fn) => { (handlers[type] ||= []).push(fn); };
+  // target 默认是说明以外的页面位置；props 是事件的其他字段（如 key）
+  doc.fire = (type, target = { closest: () => null }, props = {}) => (handlers[type] || []).forEach((fn) => fn({ target, ...props }));
+  doc.querySelector = (sel) => descendants(doc.body).find((e) => matches(e, sel)) || null;
+  doc.querySelectorAll = (sel) => descendants(doc.body).filter((e) => matches(e, sel));
+  return doc;
+}
+// 截取脚本里两个标记之间的代码；标记找不到时直接失败，避免截出空片段还通过
+function between(source, from, to) {
+  const start = source.indexOf(from);
+  const end = source.indexOf(to, start);
+  assert.ok(start >= 0 && end > start, `脚本里找不到片段：${from}`);
+  return source.slice(start, end);
+}
+const siteScript = () => readFileSync(new URL('../public/js/site.js', import.meta.url), 'utf8');
+const tipCode = (script) => between(script, '// ---------- 分类说明提示', '// ---------- 版本切换');
+// 滚动让图标在视口里挪了位置：脚本靠位置判断说明是否还对得上图标
+const moveIcon = (x, top = 40) => { x.btn.getBoundingClientRect = () => ({ top, bottom: top + 18, left: 0, right: 0, height: 0 }); };
+
+test('分类说明：点开后滚动或点页面其他位置即收起，连同点按留下的焦点一起解除；再点可重新展开', () => {
+  const doc = fakePage();
+  const [a, b] = [0, 1].map(() => {
+    const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+    return { wrap, tip: fakeNode(doc, wrap, ['tip']), btn: fakeNode(doc, wrap, ['tip-btn']) };
+  });
+  runInNewContext(tipCode(siteScript()), {
+    document: doc, window: { innerWidth: 390, innerHeight: 845 }, getComputedStyle: () => ({ position: 'static' }), console,
+  });
+  const open = (x) => x.wrap.classList.contains('open');
+  const closed = (x) => x.wrap.classList.contains('closed');
+  doc.fire('click', a.btn);
+  assert.ok(open(a) && !open(b), '点按 ⓘ 展开说明');
+  doc.fire('scroll');
+  assert.ok(open(a), '图标位置没变的滚动（页面上别处滚动）不收起');
+  // 点按后按钮保有焦点，触屏上还留着悬停态：样式里的 :focus-within 与 :hover 仍会让说明显示
+  moveIcon(a);
+  doc.activeElement = a.btn;
+  doc.fire('scroll');
+  assert.ok(!open(a) && closed(a), '滚动后收起并标记 closed，抵消焦点与悬停');
+  assert.equal(doc.activeElement, doc.body, '说明里的焦点一并移走');
+  moveIcon(b);
+  doc.fire('scroll');
+  assert.ok(!closed(b), '没点开也没显示的说明不受影响');
+  doc.fire('click', a.btn);
+  assert.ok(open(a) && !closed(a), '再点一次重新展开');
+  doc.fire('click', b.btn);
+  assert.ok(open(b) && !open(a), '同一时间只展开一个');
+  assert.ok(closed(a), '原先点开的说明也彻底收起');
+  // 点页面其他位置：焦点未必随之移走，同样要彻底收起
+  doc.activeElement = b.btn;
+  doc.fire('click');
+  assert.ok(!open(b) && closed(b), '点页面其他位置收起');
+  assert.equal(doc.activeElement, doc.body);
+});
+
+test('分类说明：键盘把焦点移到 ⓘ 时说明随焦点显示，Escape 收起后焦点再进来才恢复；点开的说明按 Escape 彻底收起', () => {
+  const doc = fakePage();
+  const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+  const btn = fakeNode(doc, wrap, ['tip-btn']);
+  fakeNode(doc, wrap, ['tip']);
+  runInNewContext(tipCode(siteScript()), {
+    document: doc, window: { innerWidth: 390, innerHeight: 845 }, getComputedStyle: () => ({ position: 'static' }), console,
+  });
+  const open = () => wrap.classList.contains('open');
+  const closed = () => wrap.classList.contains('closed');
+  // 焦点不在说明里：Escape 不留下任何标记
+  doc.fire('keydown', btn, { key: 'Escape' });
+  assert.ok(!closed() && !open(), '焦点不在说明里时按 Escape 不改动任何说明');
+  // 键盘 Tab 到 ⓘ：说明靠 :focus-within 显示（没有 open）。Escape 后标记 closed 让样式把它藏起来，焦点不移走
+  doc.activeElement = btn;
+  doc.fire('keydown', btn, { key: 'Enter' });
+  assert.ok(!closed(), '其他按键不影响');
+  doc.fire('keydown', btn, { key: 'Escape' });
+  assert.ok(closed() && !open(), 'Escape 后标记 closed');
+  assert.equal(doc.activeElement, btn, '焦点留在按钮上');
+  // 离开后再 Tab 回来：focusin 清掉 closed，说明重新随焦点显示
+  btn.fire('focusin');
+  assert.ok(!closed(), '焦点再次进入时清除 closed');
+  // 点开的说明：Escape 彻底收起（移除 open、标记 closed、焦点移走）
+  doc.fire('click', btn);
+  assert.ok(open() && !closed(), '点按展开');
+  doc.fire('keydown', btn, { key: 'Escape' });
+  assert.ok(!open() && closed(), '点开的说明按 Escape 后收起');
+  assert.equal(doc.activeElement, doc.body, '焦点一并移走');
+});
+
+test('窄屏分类说明卡片固定定位：跟在图标下方，下方放不下时移到上方，不压住顶栏', () => {
+  const code = tipCode(siteScript());
+  const place = ({ rect, tipHeight, topbar = 56, viewportHeight = 845 }) => {
+    const doc = fakePage();
+    const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+    const tip = fakeNode(doc, wrap, ['tip']);
+    const btn = fakeNode(doc, wrap, ['tip-btn']);
+    if (topbar) fakeNode(doc, doc.body, ['topbar']).getBoundingClientRect = () => ({ height: topbar });
+    btn.getBoundingClientRect = () => rect;
+    tip.offsetHeight = tipHeight;
+    runInNewContext(code, {
+      document: doc, window: { innerWidth: 390, innerHeight: viewportHeight }, getComputedStyle: () => ({ position: 'fixed' }), console,
+    });
+    doc.fire('click', btn);
+    return tip.style.props['--tip-top'];
+  };
+  assert.equal(place({ rect: { top: 300, bottom: 318 }, tipHeight: 120 }), '328px', '图标下方 10px');
+  assert.equal(place({ rect: { top: 760, bottom: 778 }, tipHeight: 120 }), '630px', '下方放不下时移到图标上方');
+  assert.equal(place({ rect: { top: 100, bottom: 118 }, tipHeight: 800 }), '64px', '上下都放不下时贴着顶栏下沿');
+  assert.equal(place({ rect: { top: 20, bottom: 38 }, tipHeight: 120, topbar: null }), '48px', '没有顶栏时不设顶栏下沿的限制');
+});
+
+test('分类说明的收起规则：Escape 与滚动对靠焦点、靠悬停显示的说明同样生效；焦点还在里面时鼠标移动不会让收起的说明重新弹出', () => {
+  const doc = fakePage();
+  const [a, b] = [0, 1].map(() => {
+    const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+    return { wrap, tip: fakeNode(doc, wrap, ['tip']), btn: fakeNode(doc, wrap, ['tip-btn']) };
+  });
+  runInNewContext(tipCode(siteScript()), {
+    document: doc, window: { innerWidth: 390, innerHeight: 845 }, getComputedStyle: () => ({ position: 'static' }), console,
+  });
+  const open = (x) => x.wrap.classList.contains('open');
+  const closed = (x) => x.wrap.classList.contains('closed');
+  const elsewhere = { closest: () => null };            // 指针下的元素不在任何说明里
+  const inside = (x) => ({ closest: () => x.wrap });    // 指针下的元素在 x 这条（已收起的）说明里
+
+  // 靠焦点显示的说明：Escape 收起后焦点还在按钮上。此时指针移到别处不能清掉 closed，否则它会立刻重新弹出
+  doc.activeElement = a.btn;
+  a.wrap.fire('focusin');
+  doc.fire('keydown', a.btn, { key: 'Escape' });
+  assert.ok(closed(a) && !open(a), '靠焦点显示的说明按 Escape 后收起');
+  doc.fire('mouseover', elsewhere);
+  assert.ok(closed(a), '焦点还在里面：指针移到别处也不清除 closed');
+  doc.activeElement = doc.body;                         // 焦点离开后，指针移动才会清掉 closed
+  doc.fire('mouseover', elsewhere);
+  assert.ok(!closed(a), '焦点离开后，指针移到别处即清除 closed');
+
+  // 靠悬停显示的说明（没有点开、没有焦点）：Escape 同样收起；指针离开后清除，再次移入即恢复显示
+  b.wrap.hovered = true;
+  doc.fire('keydown', b.btn, { key: 'Escape' });
+  assert.ok(closed(b) && !open(b), '靠悬停显示的说明按 Escape 后收起');
+  assert.equal(doc.activeElement, doc.body, '不改动焦点');
+  doc.fire('mouseover', inside(b));
+  assert.ok(closed(b), '指针还在说明里面时不清除 closed');
+  doc.fire('mouseover', elsewhere);
+  assert.ok(!closed(b), '指针移到别处后清除 closed');
+
+  // 滚动同样收起靠焦点、靠悬停显示的说明，焦点留在原处
+  doc.activeElement = a.btn;
+  a.wrap.fire('focusin');
+  b.wrap.hovered = true;
+  moveIcon(a);
+  moveIcon(b);
+  doc.fire('scroll');
+  assert.ok(closed(a) && !open(a) && closed(b) && !open(b), '滚动后靠焦点、靠悬停显示的说明都收起');
+  assert.equal(doc.activeElement, a.btn, '焦点留在按钮上');
+});
+
+test('分类说明：聚焦时浏览器为露出按钮而滚动，说明按滚动后的位置对位，这次滚动不会把它收起', () => {
+  // Chromium 先滚动、后派发 focusin；WebKit、Gecko 先派发 focusin、后滚动，这次滚动的 scroll 事件还会赶在下一帧的对位之前到达
+  for (const focusFirst of [false, true]) {
+    const doc = fakePage();
+    const frames = [];
+    const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+    const tip = fakeNode(doc, wrap, ['tip']);
+    const btn = fakeNode(doc, wrap, ['tip-btn']);
+    let top = 700;                                      // 聚焦前按钮在视口下方
+    btn.getBoundingClientRect = () => ({ top, bottom: top + 18, left: 0, right: 0, height: 0 });
+    runInNewContext(tipCode(siteScript()), {
+      document: doc, window: { innerWidth: 390, innerHeight: 845, requestAnimationFrame: (fn) => frames.push(fn) },
+      getComputedStyle: () => ({ position: 'fixed' }), console,
+    });
+    const closed = () => wrap.classList.contains('closed');
+    doc.activeElement = btn;
+    if (focusFirst) {
+      wrap.fire('focusin');
+      top = 500;                                        // 浏览器随后把按钮滚进视口
+    } else {
+      top = 500;                                        // 浏览器先把按钮滚进视口
+      wrap.fire('focusin');
+    }
+    doc.fire('scroll');                                 // 这次滚动的 scroll 事件到达，可能赶在下一帧之前
+    assert.ok(!closed(), '聚焦引起的滚动不收起');
+    frames.splice(0).forEach((fn) => fn());             // 下一帧按滚动后的位置对位
+    assert.equal(tip.style.props['--tip-top'], '528px', '按滚动后的按钮位置对位');
+    doc.fire('scroll');
+    assert.ok(!closed(), '图标位置没变：这次滚动迟到的 scroll 事件也不收起');
+    top = 460;                                          // 用户接着滚动
+    doc.fire('scroll');
+    assert.ok(closed(), '说明不再对着图标，收起');
+    assert.equal(doc.activeElement, btn, '焦点留在按钮上');
+  }
+});
+
+test('窄屏悬浮目录按钮：脚本接管前不显示，随文档头进出视口切换；无法观察文档头时保持常显', () => {
+  const code = between(siteScript(), 'if (fab) {\n    var docHead', 'function clampWidth');
+  const run = ({ fab = {}, observer = true } = {}) => {
+    const doc = fakePage();
+    const docHead = fakeNode(doc, doc.body, ['doc-head']);
+    const topbar = fakeNode(doc, doc.body, ['topbar']);
+    topbar.getBoundingClientRect = () => ({ height: 56 });
+    const observers = [];
+    const IntersectionObserver = observer ? class {
+      constructor(fn, options) { this.fn = fn; this.options = options; observers.push(this); }
+      observe(target) { this.target = target; }
+    } : undefined;
+    // 脚本先查 window 上有没有 IntersectionObserver，再按全局名调用
+    const context = IntersectionObserver ? { window: { IntersectionObserver }, IntersectionObserver } : { window: {} };
+    runInNewContext(code, { ...context, document: doc, fab, topbar, console });
+    return { doc, docHead, observers };
+  };
+  const bodyHas = (page, name) => page.doc.body.classList.contains(name);
+  const settle = (page, isIntersecting) => page.observers[0].fn([{ isIntersecting }]);
+
+  const page = run();
+  assert.ok(bodyHas(page, 'toc-ready'), '脚本接管后才允许显示按钮');
+  assert.ok(bodyHas(page, 'doc-head-inview'), '接管之初先按文档头在视口内处理');
+  assert.equal(page.observers.length, 1);
+  assert.equal(page.observers[0].target, page.docHead);
+  assert.equal(page.observers[0].options.rootMargin, '-56px 0px 0px 0px', '以顶栏下沿为视口上界');
+  settle(page, false);
+  assert.ok(!bodyHas(page, 'doc-head-inview'), '滚过文档头后显示按钮');
+  settle(page, true);
+  assert.ok(bodyHas(page, 'doc-head-inview'), '回到文档头后隐藏按钮');
+
+  const legacy = run({ observer: false });
+  assert.ok(bodyHas(legacy, 'toc-ready') && !bodyHas(legacy, 'doc-head-inview'), '不支持 IntersectionObserver 时按钮常显');
+
+  const bare = run({ fab: null });
+  assert.ok(!bodyHas(bare, 'toc-ready') && !bodyHas(bare, 'doc-head-inview'), '没有悬浮按钮的页面不加类');
 });
 
 const metaOf = (page, prop) => (page.match(new RegExp(`<meta (?:property|name)="${prop}" content="([^"]*)">`)) || [])[1];

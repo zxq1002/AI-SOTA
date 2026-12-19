@@ -42,6 +42,12 @@ test('简报筛选：关键词、来源、系列一行排开，日期与标签�
   assert.match(opened, /name="dateFrom" value="2026-10-01"/);
 });
 
+test('简报列表页刊头带 briefing-index-heading：手机上的刊头收紧只作用于列表页，文章页不受影响', () => {
+  const list = String(briefingsPage({ list: { items: [], page: 1, total: 0, limit: 20 }, feeds: [feed] }));
+  assert.match(list, /<header class="briefing-heading briefing-index-heading"><p class="eyebrow">每日技术动态<\/p>/);
+  assert.match(String(briefingPage({ briefing })), /<header class="briefing-heading">/);
+});
+
 test('公开简报只标明上架方式、不展示审核状态，来源外链安全，候选及运行编号不公开', () => {
   const b = { ...briefing, reviewed_at: null, published_at: '2026-10-12T11:00:00Z', received_at: '2026-10-13T12:00:00Z', current_version: { ...version, generated_at: '2026-10-12T08:00:00Z', received_at: '2026-10-12T09:00:00Z', reviewed_at: '2026-10-12T10:00:00Z', run_id: 'private-run-id', sources: [{ title: '<source>', url: 'https://example.com/?x=1&y=2' }, { title: '无效链接', url: 'javascript:alert(1)' }] }, pending: { title: '未发布候选标题', markdown: '候选秘密正文' } };
   const page = String(briefingPage({ briefing: b }));
