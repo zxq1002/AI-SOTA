@@ -146,7 +146,7 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
         </ul>
         ${counts.all ? html`<dl class="hero-stats">
           ${categories().filter((c) => counts.byCat[c.key]).slice(0, 3).map((c) => html`<div><dt>篇${c.name}</dt><dd>${counts.byCat[c.key]}</dd></div>`)}
-          ${counts.lastUpdated ? html`<div><dt>最近更新（${day(counts.lastUpdated).slice(0, 4)} 年）</dt><dd>${day(counts.lastUpdated).slice(5)}</dd></div>` : ''}
+          ${counts.lastUpdated ? html`<div><dt>最近更新<span class="stat-year">（${day(counts.lastUpdated).slice(0, 4)} 年）</span></dt><dd>${day(counts.lastUpdated).slice(5)}</dd></div>` : ''}
         </dl>` : ''}
         <div class="hero-actions">
           <a class="btn primary lg" href="#reports">浏览报告</a>

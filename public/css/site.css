@@ -1201,12 +1201,16 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 }
 
 /* 四项并排时“最近更新（年份）”最长：屏宽不足 380px 时字号与间距各收一档才放得下，
-   约 340px 起保持一行；更窄（如 320px）时均衡折成两行，不再压小字号 */
+   约 343px 起带年份也保持一行，不再压小字号 */
 @media (max-width: 380px) {
   .hero-stats div { padding-right: 5px; margin-right: 5px; }
   .hero-stats dd { font-size: 1.35rem; }
   .hero-stats dt { font-size: .66rem; }
 }
+
+/* 更窄（如 320px）时四项放不下“最近更新（年份）”：隐藏年份让标签保持一行，完整日期见下方的特色卡片。
+   阈值比实测的临界点（343px）留出余量，容纳不同设备的字体差异 */
+@media (max-width: 349px) { .stat-year { display: none; } }
 
 /* 独立科技资讯列表与阅读页 */
 .briefing-public { max-width: 1050px; padding-top: 44px; padding-bottom: 64px; }

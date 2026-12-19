@@ -276,6 +276,9 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
   assert.match(phone, /\.sort-note \{ display: none; \}/);
   assert.match(blocks('380px'), /\.hero-stats div \{ padding-right: 5px; margin-right: 5px; \}/, '屏宽不足 380px 时统计行的间距与字号再收一档');
   assert.match(blocks('380px'), /\.hero-stats dt \{ font-size: \.66rem; \}/);
+  // 屏宽不足 350px 时四项放不下“最近更新（年份）”：年份只在媒体查询里隐藏，其余宽度照常显示
+  assert.match(css, /@media \(max-width: 349px\) \{ \.stat-year \{ display: none; \} \}/, '屏宽不足 350px 时统计标签隐藏年份');
+  assert.equal((css.match(/\.stat-year \{ display: none; \}/g) || []).length, 1, '年份不会在其余宽度被隐藏');
   for (const rule of [
     /\.doc-info-row \{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; \}/,
     /\.doc-meta-row, \.doc-toolbar, \.doc-info-row > \.meta \{ width: 100%; \}/,
@@ -315,6 +318,7 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
   assert.match(home, /<div class="hero-actions">/);
   assert.equal((home.match(/aria-label="[^"]+是什么">说明<\/button>/g) || []).length, 2, '分类说明按钮照常输出');
   assert.match(home, /<dl class="hero-stats">/);
+  assert.match(home, /<dt>最近更新<span class="stat-year">（2026 年）<\/span><\/dt><dd>\d{2}-\d{2}<\/dd>/, '统计标签照常输出年份，是否显示交给样式');
   const page = readingPage('## 执行摘要\n\n正文');
   assert.match(page, /data-toc-toggle/, '“打开目录”按钮照常输出');
   assert.match(page, /data-reading-wide/);
