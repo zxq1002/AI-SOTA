@@ -280,9 +280,12 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
   assert.match(phone, /\.sort-note \{ display: none; \}/);
   assert.match(blocks('380px'), /\.hero-stats div \{ padding-right: 5px; margin-right: 5px; \}/, '屏宽不足 380px 时统计行的间距与字号再收一档');
   assert.match(blocks('380px'), /\.hero-stats dt \{ font-size: \.66rem; \}/);
-  // 屏宽不足 350px 时四项放不下“最近更新（年份）”：年份只在媒体查询里隐藏，其余宽度照常显示
-  assert.match(css, /@media \(max-width: 349px\) \{ \.stat-year \{ display: none; \} \}/, '屏宽不足 350px 时统计标签隐藏年份');
-  assert.equal((css.match(/\.stat-year \{ display: none; \}/g) || []).length, 1, '年份不会在其余宽度被隐藏');
+  // 屏宽不足 350px 时四项放不下“最近更新（年份）”：年份只在媒体查询里、且只在有特色卡片（has-feature，完整日期在屏幕上
+  // 别处看得到）时不显示；用视觉隐藏而不是 display:none，读屏照常读得到
+  const narrowStats = blocks('349px');
+  assert.match(narrowStats, /\.hero-stats\.has-feature \.stat-year \{ position: absolute; width: 1px; height: 1px;[^\n]*overflow: hidden; clip: rect\(0 0 0 0\); white-space: nowrap;[^\n]*\}/, '屏宽不足 350px 时统计标签不再显示年份');
+  assert.doesNotMatch(css, /\.stat-year \{ display: none; \}/, '年份不用 display:none 隐藏');
+  assert.equal((css.match(/\.stat-year \{/g) || []).length, 1, '年份不会在其余宽度被隐藏');
   for (const rule of [
     /\.doc-info-row \{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; \}/,
     /\.doc-meta-row, \.doc-toolbar, \.doc-info-row > \.meta \{ width: 100%; \}/,
@@ -308,21 +311,26 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
   ]) assert.match(css, rule);
   // 仅靠样式按屏宽隐藏，页面标记照常输出，宽屏与搜索引擎看到的入口不变
   const saved = categories();
-  setCategories([
-    { key: 'discussion', name: '讨论组共识', description: '三家模型表决定稿', style: 'consensus' },
-    { key: 'external', name: '技术研究', description: '调研与方案', style: 'default' },
-  ]);
-  let home = '';
-  try {
-    home = String(homePage({
-      list: { items: [], page: 1, pages: 1, reports: 8 }, tags: [], q: '', cat: '', tag: '', snippets: {},
-      counts: { all: 8, byCat: { discussion: 4, external: 4 }, lastUpdated: '2026-12-19T00:00:00Z' }, feature: null,
-    }));
-  } finally { setCategories(saved); }
+  const homeWith = (feature) => {
+    setCategories([
+      { key: 'discussion', name: '讨论组共识', description: '三家模型表决定稿', style: 'consensus' },
+      { key: 'external', name: '技术研究', description: '调研与方案', style: 'default' },
+    ]);
+    try {
+      return String(homePage({
+        list: { items: [], page: 1, pages: 1, reports: 8 }, tags: [], q: '', cat: '', tag: '', snippets: {},
+        counts: { all: 8, byCat: { discussion: 4, external: 4 }, lastUpdated: '2026-12-19T00:00:00Z' }, feature,
+      }));
+    } finally { setCategories(saved); }
+  };
+  const home = homeWith(null);
   assert.match(home, /<div class="hero-actions">/);
   assert.equal((home.match(/aria-label="[^"]+是什么">说明<\/button>/g) || []).length, 2, '分类说明按钮照常输出');
-  assert.match(home, /<dl class="hero-stats">/);
+  assert.match(home, /<dl class="hero-stats">/, '没有特色卡片时统计行不带 has-feature，窄屏照常显示年份');
   assert.match(home, /<dt>最近更新<span class="stat-year">（2026 年）<\/span><\/dt><dd>\d{2}-\d{2}<\/dd>/, '统计标签照常输出年份，是否显示交给样式');
+  const featured = homeWith({ slug: 'consensus-report', title: '共识报告', cur_created_at: '2026-12-19T00:00:00Z' });
+  assert.match(featured, /<a class="feature" href="\/r\/consensus-report">/, '特色卡片照常输出');
+  assert.match(featured, /<dl class="hero-stats has-feature">/, '有特色卡片时统计行标记 has-feature，窄屏不再显示年份');
   const page = readingPage('## 执行摘要\n\n正文');
   assert.match(page, /<header class="topbar">\s*<div class="wrap">\s*<a class="brand" href="\/" aria-label="[^"]+">/, '前台顶栏的品牌链接带读屏文字');
   assert.doesNotMatch(page, /<body class="[^"]*\bis-admin\b/, '前台页面的 body 不带 is-admin');
@@ -347,7 +355,7 @@ function fakeNode(doc, parent = null, classes = []) {
   const names = new Set(classes);
   const handlers = {};
   const node = {
-    parent, children: [], offsetHeight: 0,
+    parent, children: [], offsetHeight: 0, handlers,
     style: { props: {}, setProperty(name, value) { this.props[name] = value; } },
     classList: {
       add: (...list) => list.forEach((n) => names.add(n)),
@@ -356,6 +364,8 @@ function fakeNode(doc, parent = null, classes = []) {
       toggle(n, force) { const on = force === undefined ? !names.has(n) : !!force; if (on) names.add(n); else names.delete(n); return on; },
     },
     addEventListener: (type, fn) => { (handlers[type] ||= []).push(fn); },
+    // 触发节点上的监听，并像真实事件一样逐层冒泡（focusin、click 都冒泡），target 始终是起点节点
+    fire: (type) => { for (let e = node; e; e = e.parent) (e.handlers[type] || []).forEach((fn) => fn({ target: node })); },
     getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0, height: 0 }),
     querySelector: (sel) => descendants(node).find((e) => matches(e, sel)) || null,
     querySelectorAll: (sel) => descendants(node).filter((e) => matches(e, sel)),
@@ -375,8 +385,8 @@ function fakePage() {
   doc.body = fakeNode(doc);
   doc.activeElement = doc.body;
   doc.addEventListener = (type, fn) => { (handlers[type] ||= []).push(fn); };
-  // target 默认是说明以外的页面位置
-  doc.fire = (type, target = { closest: () => null }) => (handlers[type] || []).forEach((fn) => fn({ target }));
+  // target 默认是说明以外的页面位置；props 是事件的其他字段（如 key）
+  doc.fire = (type, target = { closest: () => null }, props = {}) => (handlers[type] || []).forEach((fn) => fn({ target, ...props }));
   doc.querySelector = (sel) => descendants(doc.body).find((e) => matches(e, sel)) || null;
   doc.querySelectorAll = (sel) => descendants(doc.body).filter((e) => matches(e, sel));
   return doc;
@@ -415,11 +425,43 @@ test('分类说明：点开后滚动或点页面其他位置即收起，连同�
   assert.ok(open(a) && !closed(a), '再点一次重新展开');
   doc.fire('click', b.btn);
   assert.ok(open(b) && !open(a), '同一时间只展开一个');
+  assert.ok(closed(a), '原先点开的说明也彻底收起');
   // 点页面其他位置：焦点未必随之移走，同样要彻底收起
   doc.activeElement = b.btn;
   doc.fire('click');
   assert.ok(!open(b) && closed(b), '点页面其他位置收起');
   assert.equal(doc.activeElement, doc.body);
+});
+
+test('分类说明：键盘把焦点移到 ⓘ 时说明随焦点显示，Escape 收起后焦点再进来才恢复；点开的说明按 Escape 彻底收起', () => {
+  const doc = fakePage();
+  const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+  const btn = fakeNode(doc, wrap, ['tip-btn']);
+  fakeNode(doc, wrap, ['tip']);
+  runInNewContext(tipCode(siteScript()), {
+    document: doc, window: { innerWidth: 390, innerHeight: 845 }, getComputedStyle: () => ({ position: 'static' }), console,
+  });
+  const open = () => wrap.classList.contains('open');
+  const closed = () => wrap.classList.contains('closed');
+  // 焦点不在说明里：Escape 不留下任何标记
+  doc.fire('keydown', btn, { key: 'Escape' });
+  assert.ok(!closed() && !open(), '焦点不在说明里时按 Escape 不改动任何说明');
+  // 键盘 Tab 到 ⓘ：说明靠 :focus-within 显示（没有 open）。Escape 后标记 closed 让样式把它藏起来，焦点不移走
+  doc.activeElement = btn;
+  doc.fire('keydown', btn, { key: 'Enter' });
+  assert.ok(!closed(), '其他按键不影响');
+  doc.fire('keydown', btn, { key: 'Escape' });
+  assert.ok(closed() && !open(), 'Escape 后标记 closed');
+  assert.equal(doc.activeElement, btn, '焦点留在按钮上');
+  // 离开后再 Tab 回来：focusin 清掉 closed，说明重新随焦点显示
+  btn.fire('focusin');
+  assert.ok(!closed(), '焦点再次进入时清除 closed');
+  // 点开的说明：Escape 彻底收起（移除 open、标记 closed、焦点移走）
+  doc.fire('click', btn);
+  assert.ok(open() && !closed(), '点按展开');
+  doc.fire('keydown', btn, { key: 'Escape' });
+  assert.ok(!open() && closed(), '点开的说明按 Escape 后收起');
+  assert.equal(doc.activeElement, doc.body, '焦点一并移走');
 });
 
 test('窄屏分类说明卡片固定定位：跟在图标下方，下方放不下时移到上方，不压住顶栏', () => {

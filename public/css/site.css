@@ -1211,9 +1211,13 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
   .hero-stats dt { font-size: .66rem; }
 }
 
-/* 更窄（如 320px）时四项放不下“最近更新（年份）”：隐藏年份让标签保持一行，完整日期见下方的特色卡片。
+/* 更窄（如 320px）时四项放不下“最近更新（年份）”：不再显示年份，让标签保持一行。
+   只在特色卡片（带完整日期，has-feature）存在时隐藏，屏幕上别处仍看得到年份；没有特色卡片时照常显示。
+   用视觉隐藏而不是 display:none（同 .visually-hidden），读屏照常读得到年份。
    阈值比实测的临界点（343px）留出余量，容纳不同设备的字体差异 */
-@media (max-width: 349px) { .stat-year { display: none; } }
+@media (max-width: 349px) {
+  .hero-stats.has-feature .stat-year { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+}
 
 /* 独立科技资讯列表与阅读页 */
 .briefing-public { max-width: 1050px; padding-top: 44px; padding-bottom: 64px; }

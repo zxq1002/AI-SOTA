@@ -68,18 +68,19 @@
     tip.style.setProperty('--dx', Math.round(dx) + 'px');
   }
   // 收起点开的说明：点按后按钮仍保有焦点（触屏上还留着悬停态），只移除 open 挡不住 :focus-within 与 :hover，
-  // 须一并标记 closed，并把说明里的焦点移走。滚动与点页面其他位置两条关闭路径都走这里
+  // 须一并标记 closed，并把说明里的焦点移走。滚动、Escape、点页面其他位置与切换到别的说明都走这里
   function dismissTip(w) {
     w.classList.remove('open');
     w.classList.add('closed');
     if (w.contains(document.activeElement)) document.activeElement.blur();
   }
   function closeTips(except) {
-    document.querySelectorAll('.tip-wrap.open').forEach(function (w) { if (w !== except) w.classList.remove('open'); });
+    document.querySelectorAll('.tip-wrap.open').forEach(function (w) { if (w !== except) dismissTip(w); });
   }
   document.querySelectorAll('.tip-wrap').forEach(function (w) {
     w.addEventListener('mouseenter', function () { placeTip(w); });
-    w.addEventListener('focusin', function () { placeTip(w); });
+    // 焦点移进来时清掉 closed：键盘用户按 Escape 收起后，Tab 回来时说明随焦点重新显示
+    w.addEventListener('focusin', function () { w.classList.remove('closed'); placeTip(w); });
   });
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('.tip-btn');
@@ -93,15 +94,22 @@
       return;
     }
     // 点页面其他位置：同样彻底收起，触屏上点别处不一定会移走按钮的焦点与悬停态
-    if (!e.target.closest('.tip')) document.querySelectorAll('.tip-wrap.open').forEach(dismissTip);
+    if (!e.target.closest('.tip')) closeTips(null);
   });
   document.addEventListener('mouseover', function (e) {
     var w = e.target.closest && e.target.closest('.tip-wrap.closed');
     if (!w) document.querySelectorAll('.tip-wrap.closed').forEach(function (x) { x.classList.remove('closed'); });
   });
-  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeTips(null); });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    closeTips(null);
+    // 只靠焦点显示的说明（键盘 Tab 到 ⓘ，没有 open）：Escape 后同样收起，焦点留在按钮上，再次进入时恢复
+    var focused = document.activeElement;
+    var w = focused && focused.closest && focused.closest('.tip-wrap');
+    if (w) w.classList.add('closed');
+  });
   // 页面或分类行滚动后，点开的说明不再对着它的图标，随手收起
-  document.addEventListener('scroll', function () { document.querySelectorAll('.tip-wrap.open').forEach(dismissTip); }, true);
+  document.addEventListener('scroll', function () { closeTips(null); }, true);
 
   // ---------- 版本切换 ----------
   var verSel = document.querySelector('[data-version-select]');

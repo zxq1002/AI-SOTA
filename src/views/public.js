@@ -135,6 +135,8 @@ function attachedBlock(it, { q, snippets }) {
 export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, view = 'group', isAdmin, assetVer }) {
   const filtered = !!(q || cat || tag);
   const showHero = !filtered && list.page === 1;
+  // 首屏展示“最近更新的讨论组共识”（特色卡片）：统计标签里的年份在它的完整日期里也看得到
+  const withFeature = showHero && !!feature;
 
   const hero = html`<section class="hero">
     <div class="wrap">
@@ -144,7 +146,7 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
         <ul class="legend" aria-label="讨论组的工作方式">
           ${GROUP.points.map((p) => html`<li style="--c:var(--${p.color})">${p.text} <b>${p.strong}</b></li>`)}
         </ul>
-        ${counts.all ? html`<dl class="hero-stats">
+        ${counts.all ? html`<dl class="hero-stats${withFeature ? ' has-feature' : ''}">
           ${categories().filter((c) => counts.byCat[c.key]).slice(0, 3).map((c) => html`<div><dt>篇${c.name}</dt><dd>${counts.byCat[c.key]}</dd></div>`)}
           ${counts.lastUpdated ? html`<div><dt>最近更新<span class="stat-year">（${day(counts.lastUpdated).slice(0, 4)} 年）</span></dt><dd>${day(counts.lastUpdated).slice(5)}</dd></div>` : ''}
         </dl>` : ''}
@@ -158,7 +160,7 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
     </div>
   </section>`;
 
-  const featureBlock = showHero && feature ? html`<a class="feature" href="/r/${encodeURIComponent(feature.slug)}">
+  const featureBlock = withFeature ? html`<a class="feature" href="/r/${encodeURIComponent(feature.slug)}">
     <div class="kicker">${triad()}<b>最近更新的讨论组共识</b><span>${day(feature.cur_created_at)}</span></div>
     <div>
       <h2>${feature.title}</h2>
