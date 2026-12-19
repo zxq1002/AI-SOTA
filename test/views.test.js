@@ -380,7 +380,7 @@ function between(source, from, to) {
 const siteScript = () => readFileSync(new URL('../public/js/site.js', import.meta.url), 'utf8');
 const tipCode = (script) => between(script, '// ---------- 分类说明提示', '// ---------- 版本切换');
 
-test('分类说明：点开后一滚动就收起，连同点按留下的焦点一起解除；再点可重新展开', () => {
+test('分类说明：点开后滚动或点页面其他位置即收起，连同点按留下的焦点一起解除；再点可重新展开', () => {
   const doc = fakePage();
   const [a, b] = [0, 1].map(() => {
     const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
@@ -404,8 +404,11 @@ test('分类说明：点开后一滚动就收起，连同点按留下的焦点�
   assert.ok(open(a) && !closed(a), '再点一次重新展开');
   doc.fire('click', b.btn);
   assert.ok(open(b) && !open(a), '同一时间只展开一个');
+  // 点页面其他位置：焦点未必随之移走，同样要彻底收起
+  doc.activeElement = b.btn;
   doc.fire('click');
-  assert.ok(!open(b), '点页面其他位置收起');
+  assert.ok(!open(b) && closed(b), '点页面其他位置收起');
+  assert.equal(doc.activeElement, doc.body);
 });
 
 test('窄屏分类说明卡片固定定位：跟在图标下方，下方放不下时移到上方，不压住顶栏', () => {

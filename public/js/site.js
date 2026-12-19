@@ -68,7 +68,7 @@
     tip.style.setProperty('--dx', Math.round(dx) + 'px');
   }
   // 收起点开的说明：点按后按钮仍保有焦点（触屏上还留着悬停态），只移除 open 挡不住 :focus-within 与 :hover，
-  // 须一并标记 closed，并把说明里的焦点移走
+  // 须一并标记 closed，并把说明里的焦点移走。滚动与点页面其他位置两条关闭路径都走这里
   function dismissTip(w) {
     w.classList.remove('open');
     w.classList.add('closed');
@@ -92,7 +92,8 @@
       if (!w.classList.contains('open')) dismissTip(w);
       return;
     }
-    if (!e.target.closest('.tip')) closeTips(null);
+    // 点页面其他位置：同样彻底收起，触屏上点别处不一定会移走按钮的焦点与悬停态
+    if (!e.target.closest('.tip')) document.querySelectorAll('.tip-wrap.open').forEach(dismissTip);
   });
   document.addEventListener('mouseover', function (e) {
     var w = e.target.closest && e.target.closest('.tip-wrap.closed');
