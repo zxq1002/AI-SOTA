@@ -732,16 +732,17 @@ body.is-doc #main { scroll-margin-top: var(--reading-top, 80px); }
   .spec div:first-child { border-right: 1px solid var(--line); }
   .spec div:last-child { border-right: 0; }
   .spec dd { white-space: normal; }
-  /* 文档头按行排布：标题 → 版本与篇幅 → 操作 → 标签 → 日期与订阅（并作一行），正文尽早进入首屏 */
+  /* 文档头按行排布：标题 → 版本与篇幅 → 操作 → 标签 → 日期与订阅（并作一行），标记顺序与此一致，正文尽早进入首屏 */
   .doc-info-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
-  .doc-meta-row { width: 100%; gap: 10px; }
-  .doc-toolbar { order: 1; gap: 8px; margin-top: 2px; }
+  .doc-meta-row, .doc-toolbar, .doc-info-row > .meta { width: 100%; }
+  .doc-meta-row { gap: 10px; }
+  .doc-toolbar { gap: 8px; margin-top: 2px; }
   .doc-toolbar .doc-actions { margin-left: 0; gap: 6px; }
   .doc-toolbar .btn { padding: 0 11px; }
-  .doc-info-row > .meta { order: 2; width: 100%; margin-top: 0; gap: 6px 8px; }
+  .doc-info-row > .meta { margin-top: 0; gap: 6px 8px; }
   .doc-info-row > .meta .chip { min-height: 30px; padding: 2px 11px; }
-  .doc-dates { order: 3; display: block; margin-top: 0; font-size: var(--fs-xs); color: var(--muted); }
-  .doc-info-row > .subscribe-box { order: 3; margin-top: 0; }
+  .doc-dates { display: block; margin-top: 0; font-size: var(--fs-xs); color: var(--muted); }
+  .doc-info-row > .subscribe-box { margin-top: 0; }
   /* 展开后的日期或订阅表单独占一行 */
   .doc-dates[open], .doc-info-row > .subscribe-box[open] { flex-basis: 100%; }
   .doc-dates summary { cursor: pointer; width: fit-content; }
@@ -751,8 +752,8 @@ body.is-doc #main { scroll-margin-top: var(--reading-top, 80px); }
   .group-nav { margin-top: 14px; padding-top: 12px; }
   .doc-band .band-art { width: 300px; right: -120px; top: -60px; opacity: .35; }
 }
-/* 阅读栏（48rem）已占满屏宽时，“宽幅阅读”切换没有效果，不再显示 */
-@media (max-width: 831.98px) { [data-reading-wide] { display: none; } }
+/* 阅读栏（48rem = 768px）加上两侧 32px 边距正好占满 832px：至此及以下“宽幅阅读”切换没有效果，不再显示 */
+@media (max-width: 832px) { [data-reading-wide] { display: none; } }
 
 .notice {
   margin: 16px 0 0; padding: 10px 14px; border-radius: var(--radius); font-size: var(--fs-sm);
@@ -808,8 +809,9 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
   .toc-inner { max-height: 100%; height: 100%; padding: 22px 20px 24px; }
   .toc-title { padding-right: 44px; }
   .toc-fab { display: inline-flex; }
-  /* 文档头（含“打开目录”按钮）还在视口内时不显示悬浮目录按钮：首屏不遮挡正文，滚过文档头后再出现 */
-  body.doc-head-inview .toc-fab { display: none; }
+  /* 文档头（含“打开目录”按钮）还在视口内时不显示悬浮目录按钮：首屏不遮挡正文，滚过文档头后再出现；
+     脚本接管（toc-ready）之前也先不显示，慢网络下不会先闪现再消失 */
+  body:not(.toc-ready) .toc-fab, body.doc-head-inview .toc-fab { display: none; }
   .toc-resize, [data-toc-reset], [data-toc-hide] { display: none; }
   .toc-tools button, .toc-branch { min-height: 44px; }
   .scrim { position: fixed; inset: 0; background: rgba(8, 12, 14, .38); backdrop-filter: blur(2px); z-index: 45; }
@@ -1193,12 +1195,17 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
   .prose a { color: inherit; }
 }
 
-/* 超窄屏（≤360px，如 iPhone SE 与部分安卓机）：收紧标题与统计数字 */
+/* 超窄屏（≤360px，如 iPhone SE 与部分安卓机）：收紧标题 */
 @media (max-width: 360px) {
   .hero h1 { font-size: 1.7rem; letter-spacing: 0; }
-  .hero-stats div { padding-right: 6px; margin-right: 6px; }
+}
+
+/* 四项并排时“最近更新（年份）”最长：屏宽不足 380px 时字号与间距各收一档才放得下，
+   340px 起保持一行；更窄（如 320px）时均衡折成两行，不再压小字号 */
+@media (max-width: 380px) {
+  .hero-stats div { padding-right: 5px; margin-right: 5px; }
   .hero-stats dd { font-size: 1.35rem; }
-  .hero-stats dt { font-size: .68rem; }
+  .hero-stats dt { font-size: .66rem; }
 }
 
 /* 独立科技资讯列表与阅读页 */

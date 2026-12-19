@@ -263,9 +263,8 @@ test('全站页脚展示 GitHub 项目与联系邮箱，保留原有入口和脱
   assert.match(css, /\.site-foot a \{[^}]*overflow-wrap: anywhere;/);
 });
 
-test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧，宽屏规则和页面标记不变', () => {
+test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧，宽屏的基础规则不变', () => {
   const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
-  const js = readFileSync(new URL('../public/js/site.js', import.meta.url), 'utf8');
   // 取出某个断点下全部多行媒体查询块里的规则
   const blocks = (max) => [...css.matchAll(new RegExp(`@media \\(max-width: ${max.replaceAll('.', '\\.')}\\) \\{\\n([\\s\\S]*?)\\n\\}`, 'g'))]
     .map((m) => m[1]).join('\n');
@@ -275,11 +274,16 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
   assert.match(phone, /\.hero-actions \{ display: none; \}/, '首页三个入口与导航重复，手机上不显示');
   assert.match(css, /@media \(max-width: 640px\) \{ \.page-intro \{ padding: 20px 0 14px; \} \}/);
   assert.match(phone, /\.sort-note \{ display: none; \}/);
+  assert.match(blocks('380px'), /\.hero-stats div \{ padding-right: 5px; margin-right: 5px; \}/, '屏宽不足 380px 时统计行的间距与字号再收一档');
+  assert.match(blocks('380px'), /\.hero-stats dt \{ font-size: \.66rem; \}/);
   for (const rule of [
     /\.doc-info-row \{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; \}/,
-    /\.doc-toolbar \{ order: 1;/, /\.doc-info-row > \.meta \{ order: 2; width: 100%;/, /\.doc-dates \{ order: 3;/,
+    /\.doc-meta-row, \.doc-toolbar, \.doc-info-row > \.meta \{ width: 100%; \}/,
+    /\.doc-dates \{ display: block; margin-top: 0;/,
     /\.doc-dates\[open\], \.doc-info-row > \.subscribe-box\[open\] \{ flex-basis: 100%; \}/,
   ]) assert.match(phone, rule, '报告页文档头按“操作 → 标签 → 日期与订阅”成行');
+  // 各行的先后只由标记顺序决定，读屏与不套样式的环境看到的顺序相同
+  assert.doesNotMatch(phone, /\.doc-(?:info-row|meta-row|toolbar|dates)[^{]*\{[^}]*\border: \d/, '文档头不用 order 调整视觉顺序');
   const tablet = blocks('720px');
   assert.match(tablet, /\.seg \{ width: 100%; display: flex; flex-wrap: nowrap;[^\n]*overflow-x: auto;/, '分类行单行横向滚动');
   assert.match(tablet, /\.seg \.tip-btn \{ width: 18px; height: 18px;/, '分类说明收成小图标');
@@ -287,17 +291,14 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
   const small = blocks('700px');
   assert.match(small, /\.briefing-index-heading \.eyebrow \{ display: none; \}/);
   assert.match(small, /\.briefing-public \.briefing-filter-main > label:not\(\.briefing-filter-q\) \{ order: 2; \}/, '搜索框排在筛选按钮之前');
-  assert.match(css, /@media \(max-width: 831\.98px\) \{ \[data-reading-wide\] \{ display: none; \} \}/, '阅读栏占满屏宽时不显示宽幅切换');
-  assert.match(blocks('1099.98px'), /body\.doc-head-inview \.toc-fab \{ display: none; \}/, '悬浮目录按钮只在窄屏随文档头进出视口切换');
+  assert.match(css, /@media \(max-width: 832px\) \{ \[data-reading-wide\] \{ display: none; \} \}/, '阅读栏占满屏宽时不显示宽幅切换');
+  assert.match(blocks('1099.98px'), /body:not\(\.toc-ready\) \.toc-fab, body\.doc-head-inview \.toc-fab \{ display: none; \}/, '悬浮目录按钮只在窄屏随文档头进出视口切换，脚本接管前不显示');
   // 宽屏的基础规则不受影响
   for (const rule of [
     /\.topbar \.wrap \{ display: flex; align-items: center; gap: 10px; height: 64px; \}/,
     /\.seg \{ display: inline-flex; align-items: center; border: 1px solid var\(--line-strong\);/,
     /\.doc-toolbar \.doc-actions \{ margin-left: auto; \}/,
   ]) assert.match(css, rule);
-  // 脚本：文档头进出视口时切换 body 类；固定定位的说明卡片按图标位置放置
-  assert.match(js, /classList\.toggle\('doc-head-inview', /);
-  assert.match(js, /setProperty\('--tip-top'/);
   // 仅靠样式按屏宽隐藏，页面标记照常输出，宽屏与搜索引擎看到的入口不变
   const saved = categories();
   setCategories([
@@ -317,6 +318,154 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
   const page = readingPage('## 执行摘要\n\n正文');
   assert.match(page, /data-toc-toggle/, '“打开目录”按钮照常输出');
   assert.match(page, /data-reading-wide/);
+});
+
+test('报告页文档头的标记顺序与窄屏的视觉顺序一致：版本与篇幅 → 操作 → 标签 → 日期', () => {
+  const page = readingPage('正文', { report: { tags: '检索,RAG' } });
+  const start = page.indexOf('<div class="doc-info-row">');
+  const row = page.slice(start, page.indexOf('</header>', start));
+  const marks = ['<div class="doc-meta-row">', '<div class="doc-toolbar"', '<div class="meta">', '<details class="doc-dates">'];
+  const positions = marks.map((mark) => row.indexOf(mark));
+  assert.ok(positions.every((p) => p >= 0), '文档头的四个部分都输出');
+  assert.deepEqual(positions, [...positions].sort((x, y) => x - y), '标记顺序与窄屏上的排列顺序相同');
+});
+
+// ---------- 前台脚本片段的简化页面环境 ----------
+// 节点只实现类名、事件、按类选择器查找与焦点，够 public/js/site.js 里与窄屏相关的片段真实执行
+function fakeNode(doc, parent = null, classes = []) {
+  const names = new Set(classes);
+  const handlers = {};
+  const node = {
+    parent, children: [], offsetHeight: 0,
+    style: { props: {}, setProperty(name, value) { this.props[name] = value; } },
+    classList: {
+      add: (...list) => list.forEach((n) => names.add(n)),
+      remove: (...list) => list.forEach((n) => names.delete(n)),
+      contains: (n) => names.has(n),
+      toggle(n, force) { const on = force === undefined ? !names.has(n) : !!force; if (on) names.add(n); else names.delete(n); return on; },
+    },
+    addEventListener: (type, fn) => { (handlers[type] ||= []).push(fn); },
+    getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0, height: 0 }),
+    querySelector: (sel) => descendants(node).find((e) => matches(e, sel)) || null,
+    querySelectorAll: (sel) => descendants(node).filter((e) => matches(e, sel)),
+    closest(sel) { for (let e = node; e; e = e.parent) if (matches(e, sel)) return e; return null; },
+    contains(el) { for (let e = el; e; e = e.parent) if (e === node) return true; return false; },
+    blur() { doc.activeElement = doc.body; },
+  };
+  if (parent) parent.children.push(node);
+  return node;
+}
+const descendants = (node) => [node, ...node.children.flatMap(descendants)];
+// 只认以点开头的类选择器，可连写（.tip-wrap.open）
+const matches = (node, sel) => sel.split('.').filter(Boolean).every((n) => node.classList.contains(n));
+function fakePage() {
+  const handlers = {};
+  const doc = { activeElement: null };
+  doc.body = fakeNode(doc);
+  doc.activeElement = doc.body;
+  doc.addEventListener = (type, fn) => { (handlers[type] ||= []).push(fn); };
+  // target 默认是说明以外的页面位置
+  doc.fire = (type, target = { closest: () => null }) => (handlers[type] || []).forEach((fn) => fn({ target }));
+  doc.querySelector = (sel) => descendants(doc.body).find((e) => matches(e, sel)) || null;
+  doc.querySelectorAll = (sel) => descendants(doc.body).filter((e) => matches(e, sel));
+  return doc;
+}
+// 截取脚本里两个标记之间的代码；标记找不到时直接失败，避免截出空片段还通过
+function between(source, from, to) {
+  const start = source.indexOf(from);
+  const end = source.indexOf(to, start);
+  assert.ok(start >= 0 && end > start, `脚本里找不到片段：${from}`);
+  return source.slice(start, end);
+}
+const siteScript = () => readFileSync(new URL('../public/js/site.js', import.meta.url), 'utf8');
+const tipCode = (script) => between(script, '// ---------- 分类说明提示', '// ---------- 版本切换');
+
+test('分类说明：点开后一滚动就收起，连同点按留下的焦点一起解除；再点可重新展开', () => {
+  const doc = fakePage();
+  const [a, b] = [0, 1].map(() => {
+    const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+    return { wrap, tip: fakeNode(doc, wrap, ['tip']), btn: fakeNode(doc, wrap, ['tip-btn']) };
+  });
+  runInNewContext(tipCode(siteScript()), {
+    document: doc, window: { innerWidth: 390, innerHeight: 845 }, getComputedStyle: () => ({ position: 'static' }), console,
+  });
+  const open = (x) => x.wrap.classList.contains('open');
+  const closed = (x) => x.wrap.classList.contains('closed');
+  doc.fire('click', a.btn);
+  assert.ok(open(a) && !open(b), '点按 ⓘ 展开说明');
+  // 点按后按钮保有焦点，触屏上还留着悬停态：样式里的 :focus-within 与 :hover 仍会让说明显示
+  doc.activeElement = a.btn;
+  doc.fire('scroll');
+  assert.ok(!open(a) && closed(a), '滚动后收起并标记 closed，抵消焦点与悬停');
+  assert.equal(doc.activeElement, doc.body, '说明里的焦点一并移走');
+  doc.fire('scroll');
+  assert.ok(!closed(b), '没点开的说明不受影响');
+  doc.fire('click', a.btn);
+  assert.ok(open(a) && !closed(a), '再点一次重新展开');
+  doc.fire('click', b.btn);
+  assert.ok(open(b) && !open(a), '同一时间只展开一个');
+  doc.fire('click');
+  assert.ok(!open(b), '点页面其他位置收起');
+});
+
+test('窄屏分类说明卡片固定定位：跟在图标下方，下方放不下时移到上方，不压住顶栏', () => {
+  const code = tipCode(siteScript());
+  const place = ({ rect, tipHeight, topbar = 56, viewportHeight = 845 }) => {
+    const doc = fakePage();
+    const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+    const tip = fakeNode(doc, wrap, ['tip']);
+    const btn = fakeNode(doc, wrap, ['tip-btn']);
+    if (topbar) fakeNode(doc, doc.body, ['topbar']).getBoundingClientRect = () => ({ height: topbar });
+    btn.getBoundingClientRect = () => rect;
+    tip.offsetHeight = tipHeight;
+    runInNewContext(code, {
+      document: doc, window: { innerWidth: 390, innerHeight: viewportHeight }, getComputedStyle: () => ({ position: 'fixed' }), console,
+    });
+    doc.fire('click', btn);
+    return tip.style.props['--tip-top'];
+  };
+  assert.equal(place({ rect: { top: 300, bottom: 318 }, tipHeight: 120 }), '328px', '图标下方 10px');
+  assert.equal(place({ rect: { top: 760, bottom: 778 }, tipHeight: 120 }), '630px', '下方放不下时移到图标上方');
+  assert.equal(place({ rect: { top: 100, bottom: 118 }, tipHeight: 800 }), '64px', '上下都放不下时贴着顶栏下沿');
+  assert.equal(place({ rect: { top: 20, bottom: 38 }, tipHeight: 120, topbar: null }), '48px', '没有顶栏时不设顶栏下沿的限制');
+});
+
+test('窄屏悬浮目录按钮：脚本接管前不显示，随文档头进出视口切换；无法观察文档头时保持常显', () => {
+  const code = between(siteScript(), 'if (fab) {\n    var docHead', 'function clampWidth');
+  const run = ({ fab = {}, observer = true } = {}) => {
+    const doc = fakePage();
+    const docHead = fakeNode(doc, doc.body, ['doc-head']);
+    const topbar = fakeNode(doc, doc.body, ['topbar']);
+    topbar.getBoundingClientRect = () => ({ height: 56 });
+    const observers = [];
+    const IntersectionObserver = observer ? class {
+      constructor(fn, options) { this.fn = fn; this.options = options; observers.push(this); }
+      observe(target) { this.target = target; }
+    } : undefined;
+    // 脚本先查 window 上有没有 IntersectionObserver，再按全局名调用
+    const context = IntersectionObserver ? { window: { IntersectionObserver }, IntersectionObserver } : { window: {} };
+    runInNewContext(code, { ...context, document: doc, fab, topbar, console });
+    return { doc, docHead, observers };
+  };
+  const bodyHas = (page, name) => page.doc.body.classList.contains(name);
+  const settle = (page, isIntersecting) => page.observers[0].fn([{ isIntersecting }]);
+
+  const page = run();
+  assert.ok(bodyHas(page, 'toc-ready'), '脚本接管后才允许显示按钮');
+  assert.ok(bodyHas(page, 'doc-head-inview'), '接管之初先按文档头在视口内处理');
+  assert.equal(page.observers.length, 1);
+  assert.equal(page.observers[0].target, page.docHead);
+  assert.equal(page.observers[0].options.rootMargin, '-56px 0px 0px 0px', '以顶栏下沿为视口上界');
+  settle(page, false);
+  assert.ok(!bodyHas(page, 'doc-head-inview'), '滚过文档头后显示按钮');
+  settle(page, true);
+  assert.ok(bodyHas(page, 'doc-head-inview'), '回到文档头后隐藏按钮');
+
+  const legacy = run({ observer: false });
+  assert.ok(bodyHas(legacy, 'toc-ready') && !bodyHas(legacy, 'doc-head-inview'), '不支持 IntersectionObserver 时按钮常显');
+
+  const bare = run({ fab: null });
+  assert.ok(!bodyHas(bare, 'toc-ready') && !bodyHas(bare, 'doc-head-inview'), '没有悬浮按钮的页面不加类');
 });
 
 const metaOf = (page, prop) => (page.match(new RegExp(`<meta (?:property|name)="${prop}" content="([^"]*)">`)) || [])[1];

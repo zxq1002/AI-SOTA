@@ -428,11 +428,6 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
             ${versions.map((v, i) => html`<option value="${i === 0 ? base : `${base}/v/${v.seq}`}" ${v.seq === version.seq ? raw('selected') : ''}>${i === 0 ? '当前版本' : '历史版本'} ${v.label || `r${v.seq}`}（${day(v.created_at)}）</option>`)}
           </select>` : ''}
       </div>
-      <details class="doc-dates">
-        <summary>文档日期与站内更新时间</summary>
-        <dl><div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div><div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div></dl>
-      </details>
-      ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
       <div class="doc-toolbar" role="group" aria-label="报告操作">
         <div class="reading-tools" hidden>
           ${toc.length ? html`<button type="button" class="btn" data-toc-toggle aria-controls="toc-panel" aria-expanded="true">收起目录</button>` : ''}
@@ -444,6 +439,11 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
           ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
         </div>` : ''}
       </div>
+      ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
+      <details class="doc-dates">
+        <summary>文档日期与站内更新时间</summary>
+        <dl><div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div><div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div></dl>
+      </details>
       ${subscribe ? subscribeBox({ report, adminOnly: subscribe.adminOnly }) : ''}
       </div>
       ${statusNote}${privateNote}${historyNote}${historyHiddenNote}

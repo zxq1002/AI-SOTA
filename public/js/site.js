@@ -67,6 +67,13 @@
     if (r.left + dx < 12) dx = 12 - r.left;
     tip.style.setProperty('--dx', Math.round(dx) + 'px');
   }
+  // 收起点开的说明：点按后按钮仍保有焦点（触屏上还留着悬停态），只移除 open 挡不住 :focus-within 与 :hover，
+  // 须一并标记 closed，并把说明里的焦点移走
+  function dismissTip(w) {
+    w.classList.remove('open');
+    w.classList.add('closed');
+    if (w.contains(document.activeElement)) document.activeElement.blur();
+  }
   function closeTips(except) {
     document.querySelectorAll('.tip-wrap.open').forEach(function (w) { if (w !== except) w.classList.remove('open'); });
   }
@@ -82,7 +89,7 @@
       w.classList.remove('closed');
       placeTip(w);
       w.classList.toggle('open');
-      if (!w.classList.contains('open')) { w.classList.add('closed'); btn.blur(); }
+      if (!w.classList.contains('open')) dismissTip(w);
       return;
     }
     if (!e.target.closest('.tip')) closeTips(null);
@@ -93,7 +100,7 @@
   });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeTips(null); });
   // 页面或分类行滚动后，点开的说明不再对着它的图标，随手收起
-  document.addEventListener('scroll', function () { closeTips(null); }, true);
+  document.addEventListener('scroll', function () { document.querySelectorAll('.tip-wrap.open').forEach(dismissTip); }, true);
 
   // ---------- 版本切换 ----------
   var verSel = document.querySelector('[data-version-select]');
@@ -179,11 +186,15 @@
   function remember(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) {} }
   function stored(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
   // 窄屏：文档头（含“打开目录”按钮）还在视口内时，不显示悬浮的目录按钮，首屏不遮挡正文；
-  // 滚过文档头后按钮才出现。样式只在窄屏生效，不支持 IntersectionObserver 时按钮保持常显
-  if (fab && 'IntersectionObserver' in window) {
+  // 滚过文档头后按钮才出现。样式只在窄屏生效；脚本接管（toc-ready）之前样式先不显示按钮，
+  // 慢网络下不会先闪现再消失。无法观察文档头（没有 IntersectionObserver）时按钮保持常显
+  if (fab) {
     var docHead = document.querySelector('.doc-head');
-    if (docHead) {
+    document.body.classList.add('toc-ready');
+    if (docHead && 'IntersectionObserver' in window) {
       var barHeight = topbar ? Math.round(topbar.getBoundingClientRect().height) : 64;
+      // 接管之初先按“文档头在视口内”处理，随后以观察结果为准
+      document.body.classList.add('doc-head-inview');
       new IntersectionObserver(function (entries) {
         document.body.classList.toggle('doc-head-inview', entries[entries.length - 1].isIntersecting);
       }, { rootMargin: '-' + barHeight + 'px 0px 0px 0px' }).observe(docHead);
