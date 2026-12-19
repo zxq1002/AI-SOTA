@@ -135,6 +135,8 @@ function attachedBlock(it, { q, snippets }) {
 export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, view = 'group', isAdmin, assetVer }) {
   const filtered = !!(q || cat || tag);
   const showHero = !filtered && list.page === 1;
+  // 首屏展示“最近更新的讨论组共识”（特色卡片）：统计标签里的年份在它的完整日期里也看得到
+  const withFeature = showHero && !!feature;
 
   const hero = html`<section class="hero">
     <div class="wrap">
@@ -144,9 +146,9 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
         <ul class="legend" aria-label="讨论组的工作方式">
           ${GROUP.points.map((p) => html`<li style="--c:var(--${p.color})">${p.text} <b>${p.strong}</b></li>`)}
         </ul>
-        ${counts.all ? html`<dl class="hero-stats">
+        ${counts.all ? html`<dl class="hero-stats${withFeature ? ' has-feature' : ''}">
           ${categories().filter((c) => counts.byCat[c.key]).slice(0, 3).map((c) => html`<div><dt>篇${c.name}</dt><dd>${counts.byCat[c.key]}</dd></div>`)}
-          ${counts.lastUpdated ? html`<div><dt>最近更新（${day(counts.lastUpdated).slice(0, 4)} 年）</dt><dd>${day(counts.lastUpdated).slice(5)}</dd></div>` : ''}
+          ${counts.lastUpdated ? html`<div><dt>最近更新<span class="stat-year">（${day(counts.lastUpdated).slice(0, 4)} 年）</span></dt><dd>${day(counts.lastUpdated).slice(5)}</dd></div>` : ''}
         </dl>` : ''}
         <div class="hero-actions">
           <a class="btn primary lg" href="#reports">浏览报告</a>
@@ -158,7 +160,7 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
     </div>
   </section>`;
 
-  const featureBlock = showHero && feature ? html`<a class="feature" href="/r/${encodeURIComponent(feature.slug)}">
+  const featureBlock = withFeature ? html`<a class="feature" href="/r/${encodeURIComponent(feature.slug)}">
     <div class="kicker">${triad()}<b>最近更新的讨论组共识</b><span>${day(feature.cur_created_at)}</span></div>
     <div>
       <h2>${feature.title}</h2>
@@ -428,11 +430,6 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
             ${versions.map((v, i) => html`<option value="${i === 0 ? base : `${base}/v/${v.seq}`}" ${v.seq === version.seq ? raw('selected') : ''}>${i === 0 ? '当前版本' : '历史版本'} ${v.label || `r${v.seq}`}（${day(v.created_at)}）</option>`)}
           </select>` : ''}
       </div>
-      <details class="doc-dates">
-        <summary>文档日期与站内更新时间</summary>
-        <dl><div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div><div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div></dl>
-      </details>
-      ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
       <div class="doc-toolbar" role="group" aria-label="报告操作">
         <div class="reading-tools" hidden>
           ${toc.length ? html`<button type="button" class="btn" data-toc-toggle aria-controls="toc-panel" aria-expanded="true">收起目录</button>` : ''}
@@ -444,6 +441,11 @@ export function reportPage({ report, version, versions, isAdmin, isHistory, canD
           ${isAdmin && report.id ? html`<a class="btn" href="/admin/reports/${report.id}">在后台管理</a>` : ''}
         </div>` : ''}
       </div>
+      ${report.tags ? html`<div class="meta">${report.tags.split(',').map((t) => html`<a class="chip" href="/?tag=${encodeURIComponent(t)}#reports">${t}</a>`)}</div>` : ''}
+      <details class="doc-dates">
+        <summary>文档日期与站内更新时间</summary>
+        <dl><div><dt>文档日期</dt><dd>${version.doc_date || '未标注'}</dd></div><div><dt>站内更新</dt><dd>${dateTime(version.created_at)}</dd></div></dl>
+      </details>
       ${subscribe ? subscribeBox({ report, adminOnly: subscribe.adminOnly }) : ''}
       </div>
       ${statusNote}${privateNote}${historyNote}${historyHiddenNote}
