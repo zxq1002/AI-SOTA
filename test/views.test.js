@@ -350,18 +350,24 @@ test('报告页文档头的标记顺序与窄屏的视觉顺序一致：版本�
 });
 
 // ---------- 前台脚本片段的简化页面环境 ----------
-// 节点只实现类名、事件、按类选择器查找与焦点，够 public/js/site.js 里与窄屏相关的片段真实执行
+// 节点只实现类名、事件、按类选择器查找、悬停与焦点，够 public/js/site.js 里与窄屏相关的片段真实执行
 function fakeNode(doc, parent = null, classes = []) {
   const names = new Set(classes);
   const handlers = {};
   const node = {
-    parent, children: [], offsetHeight: 0, handlers,
+    parent, children: [], offsetHeight: 0, handlers, hovered: false,
     style: { props: {}, setProperty(name, value) { this.props[name] = value; } },
     classList: {
       add: (...list) => list.forEach((n) => names.add(n)),
       remove: (...list) => list.forEach((n) => names.delete(n)),
       contains: (n) => names.has(n),
       toggle(n, force) { const on = force === undefined ? !names.has(n) : !!force; if (on) names.add(n); else names.delete(n); return on; },
+    },
+    // 只认 :hover、:focus-within 和以点开头的类选择器；指针是否悬停由测试通过 hovered 设定
+    matches(sel) {
+      if (sel === ':hover') return this.hovered;
+      if (sel === ':focus-within') return this.contains(doc.activeElement);
+      return matches(node, sel);
     },
     addEventListener: (type, fn) => { (handlers[type] ||= []).push(fn); },
     // 触发节点上的监听，并像真实事件一样逐层冒泡（focusin、click 都冒泡），target 始终是起点节点
@@ -400,6 +406,8 @@ function between(source, from, to) {
 }
 const siteScript = () => readFileSync(new URL('../public/js/site.js', import.meta.url), 'utf8');
 const tipCode = (script) => between(script, '// ---------- 分类说明提示', '// ---------- 版本切换');
+// 滚动让图标在视口里挪了位置：脚本靠位置判断说明是否还对得上图标
+const moveIcon = (x, top = 40) => { x.btn.getBoundingClientRect = () => ({ top, bottom: top + 18, left: 0, right: 0, height: 0 }); };
 
 test('分类说明：点开后滚动或点页面其他位置即收起，连同点按留下的焦点一起解除；再点可重新展开', () => {
   const doc = fakePage();
@@ -414,13 +422,17 @@ test('分类说明：点开后滚动或点页面其他位置即收起，连同�
   const closed = (x) => x.wrap.classList.contains('closed');
   doc.fire('click', a.btn);
   assert.ok(open(a) && !open(b), '点按 ⓘ 展开说明');
+  doc.fire('scroll');
+  assert.ok(open(a), '图标位置没变的滚动（页面上别处滚动）不收起');
   // 点按后按钮保有焦点，触屏上还留着悬停态：样式里的 :focus-within 与 :hover 仍会让说明显示
+  moveIcon(a);
   doc.activeElement = a.btn;
   doc.fire('scroll');
   assert.ok(!open(a) && closed(a), '滚动后收起并标记 closed，抵消焦点与悬停');
   assert.equal(doc.activeElement, doc.body, '说明里的焦点一并移走');
+  moveIcon(b);
   doc.fire('scroll');
-  assert.ok(!closed(b), '没点开的说明不受影响');
+  assert.ok(!closed(b), '没点开也没显示的说明不受影响');
   doc.fire('click', a.btn);
   assert.ok(open(a) && !closed(a), '再点一次重新展开');
   doc.fire('click', b.btn);
@@ -484,6 +496,88 @@ test('窄屏分类说明卡片固定定位：跟在图标下方，下方放不�
   assert.equal(place({ rect: { top: 760, bottom: 778 }, tipHeight: 120 }), '630px', '下方放不下时移到图标上方');
   assert.equal(place({ rect: { top: 100, bottom: 118 }, tipHeight: 800 }), '64px', '上下都放不下时贴着顶栏下沿');
   assert.equal(place({ rect: { top: 20, bottom: 38 }, tipHeight: 120, topbar: null }), '48px', '没有顶栏时不设顶栏下沿的限制');
+});
+
+test('分类说明的收起规则：Escape 与滚动对靠焦点、靠悬停显示的说明同样生效；焦点还在里面时鼠标移动不会让收起的说明重新弹出', () => {
+  const doc = fakePage();
+  const [a, b] = [0, 1].map(() => {
+    const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+    return { wrap, tip: fakeNode(doc, wrap, ['tip']), btn: fakeNode(doc, wrap, ['tip-btn']) };
+  });
+  runInNewContext(tipCode(siteScript()), {
+    document: doc, window: { innerWidth: 390, innerHeight: 845 }, getComputedStyle: () => ({ position: 'static' }), console,
+  });
+  const open = (x) => x.wrap.classList.contains('open');
+  const closed = (x) => x.wrap.classList.contains('closed');
+  const elsewhere = { closest: () => null };            // 指针下的元素不在任何说明里
+  const inside = (x) => ({ closest: () => x.wrap });    // 指针下的元素在 x 这条（已收起的）说明里
+
+  // 靠焦点显示的说明：Escape 收起后焦点还在按钮上。此时指针移到别处不能清掉 closed，否则它会立刻重新弹出
+  doc.activeElement = a.btn;
+  a.wrap.fire('focusin');
+  doc.fire('keydown', a.btn, { key: 'Escape' });
+  assert.ok(closed(a) && !open(a), '靠焦点显示的说明按 Escape 后收起');
+  doc.fire('mouseover', elsewhere);
+  assert.ok(closed(a), '焦点还在里面：指针移到别处也不清除 closed');
+  doc.activeElement = doc.body;                         // 焦点离开后，指针移动才会清掉 closed
+  doc.fire('mouseover', elsewhere);
+  assert.ok(!closed(a), '焦点离开后，指针移到别处即清除 closed');
+
+  // 靠悬停显示的说明（没有点开、没有焦点）：Escape 同样收起；指针离开后清除，再次移入即恢复显示
+  b.wrap.hovered = true;
+  doc.fire('keydown', b.btn, { key: 'Escape' });
+  assert.ok(closed(b) && !open(b), '靠悬停显示的说明按 Escape 后收起');
+  assert.equal(doc.activeElement, doc.body, '不改动焦点');
+  doc.fire('mouseover', inside(b));
+  assert.ok(closed(b), '指针还在说明里面时不清除 closed');
+  doc.fire('mouseover', elsewhere);
+  assert.ok(!closed(b), '指针移到别处后清除 closed');
+
+  // 滚动同样收起靠焦点、靠悬停显示的说明，焦点留在原处
+  doc.activeElement = a.btn;
+  a.wrap.fire('focusin');
+  b.wrap.hovered = true;
+  moveIcon(a);
+  moveIcon(b);
+  doc.fire('scroll');
+  assert.ok(closed(a) && !open(a) && closed(b) && !open(b), '滚动后靠焦点、靠悬停显示的说明都收起');
+  assert.equal(doc.activeElement, a.btn, '焦点留在按钮上');
+});
+
+test('分类说明：聚焦时浏览器为露出按钮而滚动，说明按滚动后的位置对位，这次滚动不会把它收起', () => {
+  // Chromium 先滚动、后派发 focusin；WebKit、Gecko 先派发 focusin、后滚动，这次滚动的 scroll 事件还会赶在下一帧的对位之前到达
+  for (const focusFirst of [false, true]) {
+    const doc = fakePage();
+    const frames = [];
+    const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+    const tip = fakeNode(doc, wrap, ['tip']);
+    const btn = fakeNode(doc, wrap, ['tip-btn']);
+    let top = 700;                                      // 聚焦前按钮在视口下方
+    btn.getBoundingClientRect = () => ({ top, bottom: top + 18, left: 0, right: 0, height: 0 });
+    runInNewContext(tipCode(siteScript()), {
+      document: doc, window: { innerWidth: 390, innerHeight: 845, requestAnimationFrame: (fn) => frames.push(fn) },
+      getComputedStyle: () => ({ position: 'fixed' }), console,
+    });
+    const closed = () => wrap.classList.contains('closed');
+    doc.activeElement = btn;
+    if (focusFirst) {
+      wrap.fire('focusin');
+      top = 500;                                        // 浏览器随后把按钮滚进视口
+    } else {
+      top = 500;                                        // 浏览器先把按钮滚进视口
+      wrap.fire('focusin');
+    }
+    doc.fire('scroll');                                 // 这次滚动的 scroll 事件到达，可能赶在下一帧之前
+    assert.ok(!closed(), '聚焦引起的滚动不收起');
+    frames.splice(0).forEach((fn) => fn());             // 下一帧按滚动后的位置对位
+    assert.equal(tip.style.props['--tip-top'], '528px', '按滚动后的按钮位置对位');
+    doc.fire('scroll');
+    assert.ok(!closed(), '图标位置没变：这次滚动迟到的 scroll 事件也不收起');
+    top = 460;                                          // 用户接着滚动
+    doc.fire('scroll');
+    assert.ok(closed(), '说明不再对着图标，收起');
+    assert.equal(doc.activeElement, btn, '焦点留在按钮上');
+  }
 });
 
 test('窄屏悬浮目录按钮：脚本接管前不显示，随文档头进出视口切换；无法观察文档头时保持常显', () => {

@@ -60,7 +60,12 @@
     if (!tip) return;
     tip.style.setProperty('--dx', '0px');
     var btn = wrap.querySelector('.tip-btn');
-    if (btn && getComputedStyle(tip).position === 'fixed') placeFixedTip(tip, btn);
+    if (btn) {
+      // 记下图标此刻在视口里的位置：滚动后位置变了，说明就不再对着图标（见 tipMoved）
+      var b = btn.getBoundingClientRect();
+      wrap.tipAnchor = { top: b.top, left: b.left };
+      if (getComputedStyle(tip).position === 'fixed') placeFixedTip(tip, btn);
+    }
     var r = tip.getBoundingClientRect();
     var dx = 0;
     if (r.right > window.innerWidth - 12) dx = window.innerWidth - 12 - r.right;
@@ -68,19 +73,46 @@
     tip.style.setProperty('--dx', Math.round(dx) + 'px');
   }
   // 收起点开的说明：点按后按钮仍保有焦点（触屏上还留着悬停态），只移除 open 挡不住 :focus-within 与 :hover，
-  // 须一并标记 closed，并把说明里的焦点移走。滚动、Escape、点页面其他位置与切换到别的说明都走这里
+  // 须一并标记 closed，并把说明里的焦点移走
   function dismissTip(w) {
     w.classList.remove('open');
     w.classList.add('closed');
     if (w.contains(document.activeElement)) document.activeElement.blur();
   }
+  // 说明此刻是否显示着：点开的，或靠悬停、焦点显示且没有被收起（closed）的
+  function tipIsShown(w) {
+    if (w.classList.contains('open')) return true;
+    return !w.classList.contains('closed') && (w.matches(':hover') || w.matches(':focus-within'));
+  }
+  // 图标在视口里的位置变过了（页面或分类行滚动过），说明不再对着它
+  function tipMoved(w) {
+    var btn = w.querySelector('.tip-btn');
+    if (!btn || !w.tipAnchor) return true;
+    var b = btn.getBoundingClientRect();
+    return Math.abs(b.top - w.tipAnchor.top) > 0.5 || Math.abs(b.left - w.tipAnchor.left) > 0.5;
+  }
+  // 收起一条显示中的说明。Escape 与滚动对所有显示中的说明生效：点开的彻底收起；
+  // 只靠焦点或悬停显示的只标记 closed，焦点与指针留在原处，等它们再次进入（focusin、指针移开后移回）或点按时才重新显示
+  function hideTip(w) {
+    if (w.classList.contains('open')) dismissTip(w);
+    else w.classList.add('closed');
+  }
   function closeTips(except) {
-    document.querySelectorAll('.tip-wrap.open').forEach(function (w) { if (w !== except) dismissTip(w); });
+    document.querySelectorAll('.tip-wrap.open').forEach(function (w) { if (w !== except) hideTip(w); });
   }
   document.querySelectorAll('.tip-wrap').forEach(function (w) {
     w.addEventListener('mouseenter', function () { placeTip(w); });
-    // 焦点移进来时清掉 closed：键盘用户按 Escape 收起后，Tab 回来时说明随焦点重新显示
-    w.addEventListener('focusin', function () { w.classList.remove('closed'); placeTip(w); });
+    // 焦点移进来时清掉 closed：按 Escape 收起后，Tab 回来时说明随焦点重新显示。
+    // 浏览器会为了让刚获得焦点的按钮露出而滚动（Chromium 先滚动后派发 focusin，WebKit、Gecko 相反）：下一帧再对一次位，
+    // 位置和基准都按滚动后的算；在那之前到达的 scroll 事件不收起它（tipPlacing，见下面的滚动处理）
+    w.addEventListener('focusin', function () {
+      w.classList.remove('closed');
+      placeTip(w);
+      if (window.requestAnimationFrame) {
+        w.tipPlacing = true;
+        window.requestAnimationFrame(function () { w.tipPlacing = false; placeTip(w); });
+      }
+    });
   });
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('.tip-btn');
@@ -98,18 +130,20 @@
   });
   document.addEventListener('mouseover', function (e) {
     var w = e.target.closest && e.target.closest('.tip-wrap.closed');
-    if (!w) document.querySelectorAll('.tip-wrap.closed').forEach(function (x) { x.classList.remove('closed'); });
+    if (w) return;
+    // 焦点还在里面的不动：它靠焦点显示，清掉 closed 会立刻重新弹出
+    document.querySelectorAll('.tip-wrap.closed').forEach(function (x) { if (!x.contains(document.activeElement)) x.classList.remove('closed'); });
   });
+  // Escape：显示中的说明全部收起，无论它是点开的、靠焦点显示的还是靠悬停显示的
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape') return;
-    closeTips(null);
-    // 只靠焦点显示的说明（键盘 Tab 到 ⓘ，没有 open）：Escape 后同样收起，焦点留在按钮上，再次进入时恢复
-    var focused = document.activeElement;
-    var w = focused && focused.closest && focused.closest('.tip-wrap');
-    if (w) w.classList.add('closed');
+    document.querySelectorAll('.tip-wrap').forEach(function (w) { if (tipIsShown(w)) hideTip(w); });
   });
-  // 页面或分类行滚动后，点开的说明不再对着它的图标，随手收起
-  document.addEventListener('scroll', function () { closeTips(null); }, true);
+  // 页面或分类行滚动后，说明不再对着它的图标，随手收起。焦点刚进来时浏览器为露出按钮而滚动的那一次不算：
+  // 有的浏览器先派发 focusin 后滚动，这次滚动的 scroll 事件会赶在下一帧的对位之前到达
+  document.addEventListener('scroll', function () {
+    document.querySelectorAll('.tip-wrap').forEach(function (w) { if (tipIsShown(w) && tipMoved(w) && !w.tipPlacing) hideTip(w); });
+  }, true);
 
   // ---------- 版本切换 ----------
   var verSel = document.querySelector('[data-version-select]');
