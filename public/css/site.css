@@ -1201,7 +1201,7 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 }
 
 /* 四项并排时“最近更新（年份）”最长：屏宽不足 380px 时字号与间距各收一档才放得下，
-   340px 起保持一行；更窄（如 320px）时均衡折成两行，不再压小字号 */
+   约 340px 起保持一行；更窄（如 320px）时均衡折成两行，不再压小字号 */
 @media (max-width: 380px) {
   .hero-stats div { padding-right: 5px; margin-right: 5px; }
   .hero-stats dd { font-size: 1.35rem; }
