@@ -46,10 +46,21 @@
   }
 
   // ---------- 分类说明提示：悬停/聚焦由 CSS 处理；触屏点按 ⓘ 切换；自动避开屏幕边缘 ----------
+  // 窄屏的分类行横向滚动，其中的说明卡片固定定位：跟在点按的图标下方，下方放不下时移到上方
+  function placeFixedTip(tip, btn) {
+    var b = btn.getBoundingClientRect();
+    var h = tip.offsetHeight;
+    var bar = document.querySelector('.topbar');
+    var min = bar ? bar.getBoundingClientRect().height + 8 : 12;
+    var top = b.bottom + 10 + h > window.innerHeight - 12 ? b.top - 10 - h : b.bottom + 10;
+    tip.style.setProperty('--tip-top', Math.round(Math.max(top, min)) + 'px');
+  }
   function placeTip(wrap) {
     var tip = wrap.querySelector('.tip');
     if (!tip) return;
     tip.style.setProperty('--dx', '0px');
+    var btn = wrap.querySelector('.tip-btn');
+    if (btn && getComputedStyle(tip).position === 'fixed') placeFixedTip(tip, btn);
     var r = tip.getBoundingClientRect();
     var dx = 0;
     if (r.right > window.innerWidth - 12) dx = window.innerWidth - 12 - r.right;
@@ -81,6 +92,8 @@
     if (!w) document.querySelectorAll('.tip-wrap.closed').forEach(function (x) { x.classList.remove('closed'); });
   });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeTips(null); });
+  // 页面或分类行滚动后，点开的说明不再对着它的图标，随手收起
+  document.addEventListener('scroll', function () { closeTips(null); }, true);
 
   // ---------- 版本切换 ----------
   var verSel = document.querySelector('[data-version-select]');
@@ -165,6 +178,17 @@
   var anchorNodes = Array.prototype.slice.call(prose.querySelectorAll('h1,h2,h3,h4,h5,p,tr,pre,figure'));
   function remember(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) {} }
   function stored(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  // 窄屏：文档头（含“打开目录”按钮）还在视口内时，不显示悬浮的目录按钮，首屏不遮挡正文；
+  // 滚过文档头后按钮才出现。样式只在窄屏生效，不支持 IntersectionObserver 时按钮保持常显
+  if (fab && 'IntersectionObserver' in window) {
+    var docHead = document.querySelector('.doc-head');
+    if (docHead) {
+      var barHeight = topbar ? Math.round(topbar.getBoundingClientRect().height) : 64;
+      new IntersectionObserver(function (entries) {
+        document.body.classList.toggle('doc-head-inview', entries[entries.length - 1].isIntersecting);
+      }, { rootMargin: '-' + barHeight + 'px 0px 0px 0px' }).observe(docHead);
+    }
+  }
   function clampWidth(w) { return Math.max(200, Math.min(360, w)); }
   // 保留当前可见段落或表格行的位置，减少换行重排造成的阅读跳动。
   function preservePosition(change) {

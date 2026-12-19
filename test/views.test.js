@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { html } from '../src/lib/html.js';
 import { config } from '../src/config.js';
+import { categories, setCategories } from '../src/lib/categories.js';
 import { headlineHtml, homePage, reportPage, aboutPage } from '../src/views/public.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
 import { topicsAdminPage, topicAdminPage, WORKER_STAGE_NAMES } from '../src/views/admin-topics.js';
@@ -260,6 +261,62 @@ test('全站页脚展示 GitHub 项目与联系邮箱，保留原有入口和脱
   // 窄屏两列布局下邮箱等长文本可在链接内换行，避免页脚横向溢出
   const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
   assert.match(css, /\.site-foot a \{[^}]*overflow-wrap: anywhere;/);
+});
+
+test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧，宽屏规则和页面标记不变', () => {
+  const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
+  const js = readFileSync(new URL('../public/js/site.js', import.meta.url), 'utf8');
+  // 取出某个断点下全部多行媒体查询块里的规则
+  const blocks = (max) => [...css.matchAll(new RegExp(`@media \\(max-width: ${max.replaceAll('.', '\\.')}\\) \\{\\n([\\s\\S]*?)\\n\\}`, 'g'))]
+    .map((m) => m[1]).join('\n');
+  const phone = blocks('640px');
+  assert.match(phone, /\.topbar \.wrap \{ height: 56px; gap: 8px; \}/, '手机顶栏收窄');
+  assert.match(phone, /\.hero-stats \{ display: grid; grid-template-columns: repeat\(3, minmax\(0, max-content\)\) minmax\(0, 1fr\);/, '首页统计并成一行');
+  assert.match(phone, /\.hero-actions \{ display: none; \}/, '首页三个入口与导航重复，手机上不显示');
+  assert.match(css, /@media \(max-width: 640px\) \{ \.page-intro \{ padding: 20px 0 14px; \} \}/);
+  assert.match(phone, /\.sort-note \{ display: none; \}/);
+  for (const rule of [
+    /\.doc-info-row \{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; \}/,
+    /\.doc-toolbar \{ order: 1;/, /\.doc-info-row > \.meta \{ order: 2; width: 100%;/, /\.doc-dates \{ order: 3;/,
+    /\.doc-dates\[open\], \.doc-info-row > \.subscribe-box\[open\] \{ flex-basis: 100%; \}/,
+  ]) assert.match(phone, rule, '报告页文档头按“操作 → 标签 → 日期与订阅”成行');
+  const tablet = blocks('720px');
+  assert.match(tablet, /\.seg \{ width: 100%; display: flex; flex-wrap: nowrap;[^\n]*overflow-x: auto;/, '分类行单行横向滚动');
+  assert.match(tablet, /\.seg \.tip-btn \{ width: 18px; height: 18px;/, '分类说明收成小图标');
+  assert.match(tablet, /\.seg \.tip, \.seg \.tip\.right \{ position: fixed;/, '说明卡片脱离横向滚动的分类行');
+  const small = blocks('700px');
+  assert.match(small, /\.briefing-index-heading \.eyebrow \{ display: none; \}/);
+  assert.match(small, /\.briefing-public \.briefing-filter-main > label:not\(\.briefing-filter-q\) \{ order: 2; \}/, '搜索框排在筛选按钮之前');
+  assert.match(css, /@media \(max-width: 831\.98px\) \{ \[data-reading-wide\] \{ display: none; \} \}/, '阅读栏占满屏宽时不显示宽幅切换');
+  assert.match(blocks('1099.98px'), /body\.doc-head-inview \.toc-fab \{ display: none; \}/, '悬浮目录按钮只在窄屏随文档头进出视口切换');
+  // 宽屏的基础规则不受影响
+  for (const rule of [
+    /\.topbar \.wrap \{ display: flex; align-items: center; gap: 10px; height: 64px; \}/,
+    /\.seg \{ display: inline-flex; align-items: center; border: 1px solid var\(--line-strong\);/,
+    /\.doc-toolbar \.doc-actions \{ margin-left: auto; \}/,
+  ]) assert.match(css, rule);
+  // 脚本：文档头进出视口时切换 body 类；固定定位的说明卡片按图标位置放置
+  assert.match(js, /classList\.toggle\('doc-head-inview', /);
+  assert.match(js, /setProperty\('--tip-top'/);
+  // 仅靠样式按屏宽隐藏，页面标记照常输出，宽屏与搜索引擎看到的入口不变
+  const saved = categories();
+  setCategories([
+    { key: 'discussion', name: '讨论组共识', description: '三家模型表决定稿', style: 'consensus' },
+    { key: 'external', name: '技术研究', description: '调研与方案', style: 'default' },
+  ]);
+  let home = '';
+  try {
+    home = String(homePage({
+      list: { items: [], page: 1, pages: 1, reports: 8 }, tags: [], q: '', cat: '', tag: '', snippets: {},
+      counts: { all: 8, byCat: { discussion: 4, external: 4 }, lastUpdated: '2026-12-19T00:00:00Z' }, feature: null,
+    }));
+  } finally { setCategories(saved); }
+  assert.match(home, /<div class="hero-actions">/);
+  assert.equal((home.match(/aria-label="[^"]+是什么">说明<\/button>/g) || []).length, 2, '分类说明按钮照常输出');
+  assert.match(home, /<dl class="hero-stats">/);
+  const page = readingPage('## 执行摘要\n\n正文');
+  assert.match(page, /data-toc-toggle/, '“打开目录”按钮照常输出');
+  assert.match(page, /data-reading-wide/);
 });
 
 const metaOf = (page, prop) => (page.match(new RegExp(`<meta (?:property|name)="${prop}" content="([^"]*)">`)) || [])[1];

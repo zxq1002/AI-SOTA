@@ -189,9 +189,13 @@ button, input, select, textarea { font: inherit; color: inherit; }
   background: linear-gradient(90deg, var(--claude), var(--codex) 55%, var(--agy));
   transform-origin: 0 50%; transform: scaleX(0);
 }
+/* 手机：顶栏常驻，收窄到 56px，把首屏让给内容 */
 @media (max-width: 640px) {
   .nav .hide-sm, .topbar .hide-sm { display: none; }
   .brand-sub { display: none; }
+  .topbar .wrap { height: 56px; gap: 8px; }
+  .topbar .brand { gap: 9px; }
+  .topbar .logo-mark { width: 30px; height: 30px; }
 }
 
 /* ============================================================
@@ -316,7 +320,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .hero-stats dd { font-size: 1.9rem; }
 }
 @media (max-width: 640px) {
-  .hero { padding: 22px 0 18px; overflow: hidden; }
+  .hero { padding: 20px 0 16px; overflow: hidden; }
   .hero .wrap { display: block; }
   .hero .wrap > div:first-child { position: relative; z-index: 1; }
   .hero-art { position: absolute; right: -54px; top: -32px; width: 210px; opacity: .12; pointer-events: none; }
@@ -324,11 +328,13 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .hero h1 { font-size: clamp(1.75rem, 1.25rem + 2.5vw, 2.1rem); max-width: 15em; }
   .hero .lead { margin-top: 12px; font-size: .95rem; line-height: 1.65; }
   .hero .legend { display: none; }
-  .hero-stats { margin-top: 16px; }
-  .hero-stats div { padding-right: 12px; margin-right: 12px; }
-  .hero-stats dd { font-size: 1.65rem; }
-  .hero-actions { margin-top: 18px; }
-  .hero-actions .btn.lg { height: 40px; padding: 0 16px; font-size: var(--fs-sm); }
+  /* 统计并成一行：三个分类按内容宽，最近更新占余下宽度，“（年份）”不再单独折到第二行 */
+  .hero-stats { display: grid; grid-template-columns: repeat(3, minmax(0, max-content)) minmax(0, 1fr); gap: 0; margin-top: 14px; }
+  .hero-stats div { padding-right: 8px; margin-right: 8px; }
+  .hero-stats dt { font-size: .7rem; line-height: 1.45; text-wrap: balance; }
+  .hero-stats dd { font-size: 1.45rem; }
+  /* 三个入口与顶栏导航、下方列表重复，手机上不再占首屏 */
+  .hero-actions { display: none; }
 }
 
 /* 刻度盘 */
@@ -388,6 +394,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 #reports { scroll-margin-top: 80px; }
 .list-end { height: 56px; }
 .page-intro { padding: 40px 0 26px; }
+/* 手机：议题、分类与分组页的导语区少留白，列表更早出现 */
+@media (max-width: 640px) { .page-intro { padding: 20px 0 14px; } }
 .page-intro h1 { display: flex; align-items: center; gap: 14px; margin: 0; font-family: var(--font-serif); font-weight: 900; font-size: clamp(1.8rem, 1.2rem + 2vw, 2.6rem); line-height: 1.25; }
 .page-intro p { margin: 12px 0 0; color: var(--ink-2); max-width: 44em; font-size: 1.05rem; }
 .page-intro:empty { padding: 20px 0 0; }
@@ -503,10 +511,20 @@ button, input, select, textarea { font: inherit; color: inherit; }
 @media (max-width: 720px) {
   .list-head { align-items: stretch; }
   .controls { width: 100%; }
-  .seg { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; border-radius: 16px; }
-  .seg > a, .seg .tip-wrap { justify-content: center; border-radius: 13px; }
-  .seg .tip-wrap > a, .seg > a { justify-content: center; padding: 6px 8px; border-radius: 13px; flex: 1; }
-  .seg .tip-wrap { display: flex; }
+  /* 分类行改成单行横向滚动：五个分类连同行内说明不再折成三行占满首屏 */
+  .seg { width: 100%; display: flex; flex-wrap: nowrap; gap: 2px; border-radius: 16px; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .seg::-webkit-scrollbar { display: none; }
+  .seg > a, .seg .tip-wrap { flex: none; }
+  .seg > a, .seg .tip-wrap > a { padding: 6px 12px; border-radius: 13px; }
+  .seg .tip-wrap { display: inline-flex; align-items: center; }
+  /* 行内的“说明”收成小图标；点击范围由伪元素向外扩出，仍便于点按 */
+  .seg .tip-btn { width: 18px; height: 18px; min-height: 0; padding: 0; margin: 0 9px 0 1px; font-size: 0; }
+  .seg .tip-btn::before { content: 'i'; font: italic 700 .74rem/1 var(--font-serif); }
+  .seg .tip-btn::after { inset: -10px -6px -10px -3px; }
+  /* 说明卡片固定在点按的图标下方：脱离横向滚动的分类行，不会被裁切（位置由 site.js 计算） */
+  .seg .tip, .seg .tip.right { position: fixed; top: var(--tip-top, 30vh); left: 16px; right: 16px; width: auto; z-index: 60; }
+  .seg .tip::before { display: none; }
+  .seg .tip-wrap:not(:hover):not(:focus-within):not(.open) .tip { max-width: none; overflow: visible; padding: 14px 16px; border-width: 1px; }
 }
 @media (max-width: 640px) {
   .entry::before { inset: 0 -12px; }
@@ -518,6 +536,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .view-toggle a { display: inline-flex; align-items: center; min-height: 44px; padding: 6px 11px; }
   .chip { min-height: 44px; padding: 5px 11px; }
   .seg a { min-height: 44px; }
+  /* 排序说明在手机上让位给列表本身 */
+  .sort-note { display: none; }
 }
 
 /* ============================================================
@@ -703,7 +723,7 @@ body.is-doc #main { scroll-margin-top: var(--reading-top, 80px); }
   .doc-info-row > .meta, .doc-info-row > .doc-dates { grid-column: 1 / -1; }
 }
 @media (max-width: 640px) {
-  .doc-head { padding: 20px 0 14px; }
+  .doc-head { padding: 18px 0 14px; }
   .doc-head h1 { margin-top: 12px; }
   .doc-summary { margin-top: 10px; font-size: .93rem; line-height: 1.6; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .spec { grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; margin-top: 14px; }
@@ -712,18 +732,27 @@ body.is-doc #main { scroll-margin-top: var(--reading-top, 80px); }
   .spec div:first-child { border-right: 1px solid var(--line); }
   .spec div:last-child { border-right: 0; }
   .spec dd { white-space: normal; }
-  .doc-dates { display: block; margin-top: 8px; font-size: var(--fs-xs); color: var(--muted); }
+  /* 文档头按行排布：标题 → 版本与篇幅 → 操作 → 标签 → 日期与订阅（并作一行），正文尽早进入首屏 */
+  .doc-info-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
+  .doc-meta-row { width: 100%; gap: 10px; }
+  .doc-toolbar { order: 1; gap: 8px; margin-top: 2px; }
+  .doc-toolbar .doc-actions { margin-left: 0; gap: 6px; }
+  .doc-toolbar .btn { padding: 0 11px; }
+  .doc-info-row > .meta { order: 2; width: 100%; margin-top: 0; gap: 6px 8px; }
+  .doc-info-row > .meta .chip { min-height: 30px; padding: 2px 11px; }
+  .doc-dates { order: 3; display: block; margin-top: 0; font-size: var(--fs-xs); color: var(--muted); }
+  .doc-info-row > .subscribe-box { order: 3; margin-top: 0; }
+  /* 展开后的日期或订阅表单独占一行 */
+  .doc-dates[open], .doc-info-row > .subscribe-box[open] { flex-basis: 100%; }
   .doc-dates summary { cursor: pointer; width: fit-content; }
   .doc-dates dl { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 6px 0 0; }
   .doc-dates dl div { display: flex; gap: 5px; }
   .doc-dates dd { margin: 0; color: var(--ink-2); }
-  .doc-head .meta { margin-top: 10px; }
-  .doc-info-row { margin-top: 14px; }
-  .doc-meta-row { gap: 10px; }
-  .doc-toolbar .doc-actions { margin-left: 0; width: 100%; }
   .group-nav { margin-top: 14px; padding-top: 12px; }
   .doc-band .band-art { width: 300px; right: -120px; top: -60px; opacity: .35; }
 }
+/* 阅读栏（48rem）已占满屏宽时，“宽幅阅读”切换没有效果，不再显示 */
+@media (max-width: 831.98px) { [data-reading-wide] { display: none; } }
 
 .notice {
   margin: 16px 0 0; padding: 10px 14px; border-radius: var(--radius); font-size: var(--fs-sm);
@@ -779,6 +808,8 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
   .toc-inner { max-height: 100%; height: 100%; padding: 22px 20px 24px; }
   .toc-title { padding-right: 44px; }
   .toc-fab { display: inline-flex; }
+  /* 文档头（含“打开目录”按钮）还在视口内时不显示悬浮目录按钮：首屏不遮挡正文，滚过文档头后再出现 */
+  body.doc-head-inview .toc-fab { display: none; }
   .toc-resize, [data-toc-reset], [data-toc-hide] { display: none; }
   .toc-tools button, .toc-branch { min-height: 44px; }
   .scrim { position: fixed; inset: 0; background: rgba(8, 12, 14, .38); backdrop-filter: blur(2px); z-index: 45; }
@@ -1165,10 +1196,9 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 /* 超窄屏（≤360px，如 iPhone SE 与部分安卓机）：收紧标题与统计数字 */
 @media (max-width: 360px) {
   .hero h1 { font-size: 1.7rem; letter-spacing: 0; }
-  .hero-stats { flex-wrap: nowrap; }
-  .hero-stats div { padding-right: 10px; margin-right: 10px; }
-  .hero-stats dd { font-size: 1.6rem; }
-  .hero-stats dt { font-size: .72rem; }
+  .hero-stats div { padding-right: 6px; margin-right: 6px; }
+  .hero-stats dd { font-size: 1.35rem; }
+  .hero-stats dt { font-size: .68rem; }
 }
 
 /* 独立科技资讯列表与阅读页 */
@@ -1230,6 +1260,22 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .briefing-card.has-items > .briefing-card-summary { margin: 12px 0 0; font-size: var(--fs-sm); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 .briefing-prose .briefing-item-topic { margin: -.3em 0 1em; font-size: var(--fs-sm); }
 .briefing-prose .briefing-item-topic a { color: var(--accent); }
-@media (max-width: 700px) { .briefing-filter-main > label { flex: 1 1 calc(50% - 4px); } .briefing-filter-main > .briefing-filter-q { flex-basis: 100%; } .briefing-filter-extra label { flex: 1 1 100%; } .briefing-public { padding-top: 30px; } .briefing-items a { font-size: var(--fs-md); }
+@media (max-width: 700px) {
+  /* 刊头收紧：去掉眉题，说明文字小一号，列表尽早进入首屏 */
+  .briefing-public { padding-top: 16px; }
+  .briefing-index-heading { margin-bottom: 14px; }
+  .briefing-index-heading .eyebrow { display: none; }
+  .briefing-index-heading h1 { font-size: 1.75rem; margin: 0 0 8px; }
+  .briefing-index-heading > p { font-size: .9rem; line-height: 1.65; }
+  /* 前台筛选：搜索框与“筛选 / 重置”同行，来源与系列同行，表单少占一行 */
+  .briefing-public .briefing-filter-main > .briefing-filter-q { flex: 1 1 140px; }
+  .briefing-public .briefing-filter-actions { order: 1; }
+  .briefing-public .briefing-filter-main > label:not(.briefing-filter-q) { order: 2; }
+  .briefing-filter-main > label { flex: 1 1 calc(50% - 4px); }
+  .briefing-filter-extra label { flex: 1 1 100%; }
+  .briefing-result-count { margin: 10px 0 6px; }
+  .briefing-card { padding: 18px 0; }
+  .briefing-items a { font-size: var(--fs-md); }
   /* 窄屏：标题独占一行，来源与标记换到下方小字行，来源名不被挤成省略号 */
-  .briefing-items li { flex-wrap: wrap; row-gap: 0; } .briefing-items a { flex: 1 1 calc(100% - 11px); } .briefing-items a + * { margin-left: 11px; } .briefing-item-source { max-width: calc(100% - 11px); } .briefing-item-source::before { content: none; } }
+  .briefing-items li { flex-wrap: wrap; row-gap: 0; } .briefing-items a { flex: 1 1 calc(100% - 11px); } .briefing-items a + * { margin-left: 11px; } .briefing-item-source { max-width: calc(100% - 11px); } .briefing-item-source::before { content: none; }
+}
