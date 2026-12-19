@@ -197,6 +197,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .topbar .brand { gap: 9px; }
   .topbar .logo-mark { width: 30px; height: 30px; }
 }
+/* 370px 以下放不下品牌名和三项导航（品牌名会压到“科技资讯”上，基线即如此）：
+   前台顶栏只留标志，链接的读屏文字不变；后台顶栏没有主导航，不受影响 */
+@media (max-width: 369px) { body:not(.is-admin) .topbar .brand-text { display: none; } }
 
 /* ============================================================
    按钮、标签、提示

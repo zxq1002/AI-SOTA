@@ -10,6 +10,7 @@ import { categories, setCategories } from '../src/lib/categories.js';
 import { headlineHtml, homePage, reportPage, aboutPage } from '../src/views/public.js';
 import { renderMarkdown } from '../src/lib/markdown.js';
 import { topicsAdminPage, topicAdminPage, WORKER_STAGE_NAMES } from '../src/views/admin-topics.js';
+import { adminLayout } from '../src/views/admin.js';
 import { topicDetailPage } from '../src/views/topics.js';
 
 const render = (v) => String(html`${v}`);
@@ -270,6 +271,9 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
     .map((m) => m[1]).join('\n');
   const phone = blocks('640px');
   assert.match(phone, /\.topbar \.wrap \{ height: 56px; gap: 8px; \}/, '手机顶栏收窄');
+  // 370px 以下前台顶栏放不下品牌名与三项导航（品牌名会压到“科技资讯”上）：只留标志。
+  // 规则按 body:not(.is-admin) 限定，后台顶栏没有主导航，不受影响
+  assert.match(css, /@media \(max-width: 369px\) \{ body:not\(\.is-admin\) \.topbar \.brand-text \{ display: none; \} \}/, '屏宽不足 370px 时前台顶栏只显示标志');
   assert.match(phone, /\.hero-stats \{ display: grid; grid-template-columns: repeat\(3, minmax\(0, max-content\)\) minmax\(0, 1fr\);/, '首页统计并成一行');
   assert.match(phone, /\.hero-actions \{ display: none; \}/, '首页三个入口与导航重复，手机上不显示');
   assert.match(css, /@media \(max-width: 640px\) \{ \.page-intro \{ padding: 20px 0 14px; \} \}/);
@@ -320,6 +324,9 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
   assert.match(home, /<dl class="hero-stats">/);
   assert.match(home, /<dt>最近更新<span class="stat-year">（2026 年）<\/span><\/dt><dd>\d{2}-\d{2}<\/dd>/, '统计标签照常输出年份，是否显示交给样式');
   const page = readingPage('## 执行摘要\n\n正文');
+  assert.match(page, /<header class="topbar">\s*<div class="wrap">\s*<a class="brand" href="\/" aria-label="[^"]+">/, '前台顶栏的品牌链接带读屏文字');
+  assert.doesNotMatch(page, /<body class="[^"]*\bis-admin\b/, '前台页面的 body 不带 is-admin');
+  assert.match(String(adminLayout({ title: '后台', body: html`<p>正文</p>`, assetVer: '1' })), /<body class="is-admin">/, '后台页面的 body 带 is-admin');
   assert.match(page, /data-toc-toggle/, '“打开目录”按钮照常输出');
   assert.match(page, /data-reading-wide/);
 });
