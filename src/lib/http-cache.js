@@ -9,7 +9,9 @@ export const NO_STORE = 'no-store';
 
 const MAX_IF_NONE_MATCH_LENGTH = 4096;
 const MAX_IF_NONE_MATCH_TAGS = 32;
-const QUOTED_TAG = /^"[^"]*"$/;
+// RFC 9110 §8.8.3：opaque-tag = DQUOTE *etagc DQUOTE，etagc = %x21 / %x23-7E / obs-text
+const OPAQUE_TAG = /^"[\x21\x23-\x7e\x80-\xff]*"$/;
+const ENTITY_TAG = /^(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"$/;
 
 const normalizeMediaType = (value) => String(value || '').split(';')[0].trim().toLowerCase();
 
@@ -53,15 +55,22 @@ export function matchesIfNoneMatch(ifNoneMatch, etag, method = 'GET') {
   if (!header || header.length > MAX_IF_NONE_MATCH_LENGTH) return false;
   let target = etag.trim();
   if (target.startsWith('W/')) target = target.slice(2);
-  if (!QUOTED_TAG.test(target)) return false;
+  if (!OPAQUE_TAG.test(target)) return false;
 
-  const tokens = parseIfNoneMatch(header);
-  if (!tokens) return false;
+  const trimmed = header.trim();
+  // 通配符只能单独出现（RFC 9110 §13.1.2），仅整字段等于 * 时生效
+  if (trimmed === '*') return true;
+
+  const tokens = parseIfNoneMatch(trimmed);
+  if (!tokens || tokens.length === 0) return false;
+  // 先校验列表内全部实体标签合法，任一异常（含通配符混入列表）即整体降级为不匹配
+  const tags = [];
   for (const raw of tokens) {
-    if (raw === '*') return true;
-    let token = raw;
-    if (token.startsWith('W/')) token = token.slice(2);
-    if (QUOTED_TAG.test(token) && token === target) return true;
+    if (!ENTITY_TAG.test(raw)) return false;
+    tags.push(raw.startsWith('W/') ? raw.slice(2) : raw);
+  }
+  for (const tag of tags) {
+    if (tag === target) return true;
   }
   return false;
 }

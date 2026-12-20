@@ -148,6 +148,14 @@ test('If-None-Match：GET/HEAD 弱比较、大小写敏感 W/、多标签、通�
   assert.equal(matchesIfNoneMatch(strong, etag), true);
   assert.equal(matchesIfNoneMatch(`"other", ${etag}`, etag), true);
   assert.equal(matchesIfNoneMatch('*', etag), true);
+  assert.equal(matchesIfNoneMatch('  *  ', etag), true, '通配符前后空白仍为单独通配符');
+  assert.equal(matchesIfNoneMatch('"old", *', etag), false, '通配符混入列表整体降级');
+  assert.equal(matchesIfNoneMatch(`*, ${etag}`, etag), false, '通配符与匹配标签混合降级');
+  assert.equal(matchesIfNoneMatch('*, *', etag), false, '重复通配符非法降级');
+  assert.equal(matchesIfNoneMatch(`not-a-tag, ${etag}`, etag), false, '非法标签与匹配标签混合整体降级');
+  assert.equal(matchesIfNoneMatch(`${etag}, not-a-tag`, etag), false, '匹配标签后接非法标签整体降级');
+  assert.equal(matchesIfNoneMatch(`"bad tag", ${etag}`, etag), false, 'opaque-tag 含空格非法降级');
+  assert.equal(matchesIfNoneMatch(`${etag}, "unterminated`, etag), false, '未闭合引号非法降级');
   assert.equal(matchesIfNoneMatch(etag, etag, 'HEAD'), true);
   assert.equal(matchesIfNoneMatch(etag, etag, 'POST'), false);
   assert.equal(matchesIfNoneMatch(`w/${strong}`, etag), false, 'W/ 前缀区分大小写');
@@ -243,9 +251,15 @@ test('公开报告 HTML/Markdown：短期公共缓存、确定性 ETag、304 与
   const head = await app.inject({ method: 'HEAD', url, headers: { 'if-none-match': etag } });
   assert.equal(head.statusCode, 304);
   assert.equal(head.body, '');
-  for (const value of [`w/${strong}`, `"${'a'.repeat(32)}"`, `*${' '.repeat(5000)}`]) {
+  for (const value of [
+    `w/${strong}`, `"${'a'.repeat(32)}"`, `*${' '.repeat(5000)}`,
+    '"old", *', `not-a-tag, ${etag}`, `${etag}, not-a-tag`, `*, ${etag}`,
+  ]) {
     const res = await app.inject({ url, headers: { 'if-none-match': value } });
     assert.equal(res.statusCode, 200, value.slice(0, 24));
+    assert.equal(res.body, html.body, value.slice(0, 24));
+    assert.equal(res.headers.etag, etag, value.slice(0, 24));
+    assert.equal(res.headers['cache-control'], PUBLIC_CC, value.slice(0, 24));
   }
 
   const md = await app.inject({ url, headers: { accept: 'text/markdown' } });
@@ -564,6 +578,12 @@ test('资讯内容页：公开短缓存、ETag 304、内容/议题开关失效�
   assert.match(notModified.headers.link, /rel="sitemap"/);
   for (const value of [page.headers.etag.slice(2), `"other", ${page.headers.etag}`, '*']) {
     assert.equal((await app.inject({ url, headers: { 'if-none-match': value } })).statusCode, 304, value);
+  }
+  for (const value of ['"old", *', `*, ${page.headers.etag}`, `not-a-tag, ${page.headers.etag}`]) {
+    const res = await app.inject({ url, headers: { 'if-none-match': value } });
+    assert.equal(res.statusCode, 200, value);
+    assert.equal(res.body, page.body, value);
+    assert.equal(res.headers.etag, page.headers.etag, value);
   }
 
   assetVersion = 'ver-2';
