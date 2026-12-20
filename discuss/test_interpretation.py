@@ -230,9 +230,10 @@ class DirectFetchWatchdogTest(unittest.TestCase):
                             if not chunk:
                                 return
                             request += chunk
+                        # 完整请求已读到，先通知观察方；发送响应时客户端可能先完成并断开。
+                        received.set()
                         if initial_data:
                             conn.sendall(initial_data)
-                        received.set()
                         stop.wait(2)
             except OSError:
                 return
