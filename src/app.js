@@ -169,7 +169,8 @@ const SECURITY_DEFAULTS = {
 
 // mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
 // assetVersion：测试时可注入固定值或取值函数；未传入时按静态资源内容计算（开发环境每次请求重算）
-export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride, cloudflareFetch, cloudflarePurgeTimeoutMs }) {
+// briefingClock：测试时可注入简报服务的固定时钟；未传入时使用系统时钟
+export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride, cloudflareFetch, cloudflarePurgeTimeoutMs, briefingClock }) {
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
   let cloudflareCache = null;
@@ -180,7 +181,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   const mailer = mailerOverride !== undefined ? mailerOverride : createMailer(config);
   const pusher = pusherOverride !== undefined ? pusherOverride : createPushNotifier(config);
   const briefings = createBriefingStore(db, {
-    store, publicUrl: config.publicUrl, draftTtlDays: config.draftTtlDays,
+    store, publicUrl: config.publicUrl, draftTtlDays: config.draftTtlDays, clock: briefingClock,
     onBriefingMutated: (event) => cloudflareCache?.purgeAutoBriefing(event),
   });
   // 晚绑定：撤销受信回调停用共享客户端时，扇出吊销报告侧授权（reportOAuth 在下方创建）
@@ -799,11 +800,11 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   app.get('/sitemap.xml', async (req, reply) => {
     const origin = trustedSiteOrigin(config.publicUrl);
     if (!origin) return notFound(reply, req);
-    const { reports, groups, categories } = store.sitemapEntries();
+    const { reports, groups } = store.sitemapEntries();
     // 分组页拒绝纯数字标识（与按编号查找冲突），这类分组不列入
     return reply.type('application/xml; charset=utf-8').header('Cache-Control', 'public, max-age=600').send(pub.sitemapXml({
       origin, lastUpdated: store.publicCounts().lastUpdated, reports, briefings: briefings.sitemapEntries(),
-      groups: groups.filter((g) => g.slug && !/^\d+$/.test(g.slug)), categories: categories.filter((c) => normCategory(c.key)),
+      groups: groups.filter((g) => g.slug && !/^\d+$/.test(g.slug)),
     }));
   });
 

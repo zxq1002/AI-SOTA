@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.73.0 |
+| 版本 | v1.73.1 |
 | 更新日期 | 2026-12-20 |
 | 运行环境 | Node.js 26（容器内）、SQLite（Node 内置 `node:sqlite`）、Caddy 2；讨论执行器为宿主机上的 Python 3（仅标准库）+ systemd 服务 |
 | 部署目标 | ARM64（aarch64）Linux，Docker Compose |
@@ -43,7 +43,7 @@
 | 报告更新订阅 | 读者在公开报告页凭邮件验证码订阅单篇报告，报告发布新的公开版本时收到纯文本邮件；发布时可选择本次不通知（审核页勾选框、`--no-notify`）；退订链接打开后点一次确认即可，另支持邮箱客户端的一键退订（RFC 8058）。订阅邮件统一受每日上限约束，公开入口默认关闭、验收后在后台开放。见[架构与流程 §2.4](docs/architecture.md#24-报告更新订阅) |
 | 私密报告 | 单篇报告可设为私密：凭口令访问，不出现在列表、搜索、RSS 与 sitemap 中 |
 | 搜索引擎优化 | 可索引的公开页面输出规范地址（canonical），公开报告当前版的 Markdown 下载用 HTTP Link 指向对应 HTML；公开报告标签页及资讯搜索、筛选页保留 noindex、允许跟踪链接。报告页输出 `TechArticle` 与面包屑结构化数据，首页输出 `WebSite` 与 `Organization`；首页标题可用 `SITE_HOME_TITLE` 配置领域词；多带尾斜杠的页面地址 301 跳转到规范地址。见[架构与流程 §4](docs/architecture.md#4-品牌与视觉) |
-| 站点地图 | `/sitemap.xml` 按 Sitemaps 协议实时列出首页、关于、议题列表、有公开报告的分类与分组，以及全部已上架的公开报告（`lastmod` 取当前版本时间）、资讯列表与全部已上架资讯正文；源站随上架、下架更新，沿用 10 分钟缓存；`robots.txt` 以 `Sitemap:` 引用它。绝对地址只取 `PUBLIC_URL`，未配置时不提供 |
+| 站点地图 | `/sitemap.xml` 按 Sitemaps 协议实时列出首页、关于、议题列表、有公开报告的公开分组，以及全部已上架的公开报告（`lastmod` 取当前版本时间）、资讯列表与全部已上架资讯正文（`lastmod` 取当前公开版本创建时间）；分类筛选页（`/?cat=…`）与首页、分类导航重复，不列入 sitemap，页面本身仍可访问、保留导航与自引用 canonical 且可索引；源站随上架、下架更新，沿用 10 分钟缓存；`robots.txt` 以 `Sitemap:` 引用它。绝对地址只取 `PUBLIC_URL`，未配置时不提供 |
 | AI 代理读取 | 首页、分组页、报告页与公开的历史版本支持内容协商：请求头 `Accept: text/markdown`（且不低于 HTML 偏好）时返回 Markdown，报告直接返回原文，首页与分组页返回带链接与摘要的报告目录；浏览器仍得到 HTML，响应带 `Vary: Accept`。公开页面的 `Link` 响应头声明 Markdown 表示、RSS 与 sitemap。访问控制与网页一致：私密报告须解锁，未上架报告不可见 |
 | AI 使用偏好 | `robots.txt` 按 [Content Signals Policy](https://contentsignals.org/) 声明 `search=yes, ai-input=yes, ai-train=no`：允许搜索索引与 AI 实时读取、引用，不允许用于训练或微调模型；政策正文以注释置于文件开头。信号只表达偏好与权利保留，不构成技术限制；取值在 `src/lib/robots.js` 的 `CONTENT_SIGNAL` 中修改 |
 | 缓存主动刷新 | 报告与科技资讯的新发、更新、上线、恢复/删除历史版本、上下架、删除、改 slug/可见性、分组/主报告调整、脱敏复查生效及资讯采用/恢复/更正归属日等变更落库后，按变更前后公开 URL 并集异步清理 Cloudflare 边缘缓存（Purge by URL，不做全站 purge，失败/超时/未配置不阻断主流程，记入审计与日志）；后台「设置 → Cloudflare 缓存刷新」提供默认开启的全局开关，报告与资讯详情页提供带 CSRF、同源校验与短冷却限流的手工刷新按钮（允许对刚下架/改私密/已删除资讯兜底清理）。凭据 `CLOUDFLARE_ZONE_ID`/`CLOUDFLARE_API_TOKEN` 仅在服务器环境变量配置，不展示/不可后台编辑。见[部署与运维](docs/deployment.md#公开内容页缓存与-cloudflare-规则)与[后台使用](docs/usage.md) |
@@ -184,7 +184,7 @@ vi deploy/deploy.env                              # 填写 DEPLOY_HOST、DOMAIN 
 
 ## 6. 版本说明
 
-项目版本当前为 v1.73.0（2026-12-20）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 [CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。`docs/` 下文档头部记录其最近一次内容修改时的**项目版本基线**：未修改文档保留原值，不要求跟随每次站点版本升级；文档内容修改时，将该文档头部的项目版本更新为当前 `package.json` 版本。文档自身的「文档版本/手册版本」可独立维护，由合并前自检校验项目版本头格式与变更文档的项目版本。
+项目版本当前为 v1.73.1（2026-12-20）：`package.json` 的 `version`（后台“设置”页与 `/api/v1/ping` 显示的版本）、本 README 与 [CHANGELOG.md](CHANGELOG.md) 的最新条目保持一致，由 `test/version.test.js` 与 `scripts/check-pre-merge.mjs` 校验。`docs/` 下文档头部记录其最近一次内容修改时的**项目版本基线**：未修改文档保留原值，不要求跟随每次站点版本升级；文档内容修改时，将该文档头部的项目版本更新为当前 `package.json` 版本。文档自身的「文档版本/手册版本」可独立维护，由合并前自检校验项目版本头格式与变更文档的项目版本。
 
 版本号严格遵循 `x.y.z` 三位版本规范：
 - `x`（Major）：重大架构变动（底层协议重构或破坏性升级）；

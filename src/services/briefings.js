@@ -2087,9 +2087,10 @@ export function createBriefingStore(
     };
   }
   // sitemap 只读规范地址，不走公开列表的分页或逐篇详情装配。
-  // updated_at 还会随待审候选与管理操作变化，不将它冒充正文 lastmod。
+  // lastmod 取当前公开版本的创建时间：updated_at 会随待审候选与管理操作变化，
+  // published_at 在每次重新上架时都会被覆盖，都不能代表公开正文的更新时间。
   function sitemapEntries() {
-    return db.all(`SELECT b.slug FROM briefings b
+    return db.all(`SELECT b.slug, v.created_at AS lastmod FROM briefings b
       JOIN briefing_versions v ON v.id=b.current_version_id AND v.briefing_id=b.id
       WHERE b.status='published' ORDER BY b.brief_date DESC, b.id DESC LIMIT 50000`);
   }

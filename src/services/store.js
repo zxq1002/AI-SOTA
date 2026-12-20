@@ -865,7 +865,7 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
   }
 
   // sitemap：只列读者无需口令即可访问的规范页面。lastmod 取公开报告当前版本的生成时间；
-  // 分组、分类取其中公开报告的最新时间。上限低于协议的 50 000 条，留出固定页面与分组、分类的余量
+  // 分组取其中公开报告的最新时间。上限低于协议的 50 000 条，留出固定页面与分组的余量
   function sitemapEntries() {
     const pub = "r.status = 'published' AND r.visibility = 'public'";
     const reports = db.all(`SELECT r.slug, v.created_at AS lastmod FROM reports r JOIN versions v ON v.id = r.current_version_id
@@ -873,9 +873,7 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
     const groups = db.all(`SELECT g.slug, MAX(v.created_at) AS lastmod FROM report_groups g
       JOIN reports r ON r.group_id = g.id JOIN versions v ON v.id = r.current_version_id
       WHERE ${pub} GROUP BY g.id ORDER BY lastmod DESC, g.id DESC`);
-    const categories = db.all(`SELECT r.category AS key, MAX(v.created_at) AS lastmod FROM reports r
-      JOIN versions v ON v.id = r.current_version_id WHERE ${pub} GROUP BY r.category ORDER BY r.category`);
-    return { reports, groups, categories };
+    return { reports, groups };
   }
 
   // 前台公开报告的分类计数
