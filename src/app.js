@@ -21,7 +21,7 @@ import { DEFAULT_TRUSTED_PROXIES } from './config.js';
 import { renderMarkdown } from './lib/markdown.js';
 import { inspectMarkdownInlineImages } from './lib/inline-images.js';
 import { auditHistory } from './lib/history-audit.js';
-import { extractMeta } from './lib/meta.js';
+import { extractMeta, plainText } from './lib/meta.js';
 import { lineDiff } from './lib/diff.js';
 import * as pub from './views/public.js';
 import * as adm from './views/admin.js';
@@ -730,6 +730,28 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return false;
   }
 
+  // Markdown 末尾的站点声明：只依赖可信站点配置与报告 slug，不含动态年份等每请求变化字段，保证缓存与 ETag 稳定
+  function markdownNotice(report) {
+    const source = canonicalUrl(config.publicUrl, `/r/${encodeURIComponent(report.slug)}`);
+    const siteName = plainText(config.siteTitle)
+      .replace(/[#`*_~[\]<>\\|]/g, ' ')
+      .replace(/\s+/g, ' ').trim().slice(0, 120) || '本站';
+    const lines = [];
+    if (source) lines.push(`> 来源：${source}`, '>');
+    lines.push(`> 版权声明：© ${siteName} 版权所有。`);
+    return lines.join('\n');
+  }
+
+  // 保留原始正文逐字节不变，仅在末尾按需补足换行后追加分隔线与声明：
+  // 分隔线前始终为空行，避免原文末行被 CommonMark 解析为 Setext 标题；声明不使用 Markdown 标题。
+  function withMarkdownNotice(content, report) {
+    const original = String(content ?? '');
+    const trailing = original.match(/(?:\r\n|\n|\r)*$/)?.[0] || '';
+    const breaks = trailing ? trailing.split(/\r\n|\n|\r/).length - 1 : 0;
+    const gap = breaks >= 2 ? '' : breaks === 1 ? '\n' : '\n\n';
+    return `${original}${gap}---\n\n${markdownNotice(report)}\n`;
+  }
+
   // 报告原文：下载接口作为附件，内容协商时内联返回。私密、未上架或管理员响应已由 resolveReport 设为 private, no-store，不得被覆盖
   function sendMarkdown(req, reply, report, version, { inline = false } = {}) {
     // 紧急禁图期间，包含内联图的历史/当前原文也不得经下载或内容协商绕过缓存禁图。
@@ -741,7 +763,10 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const name = `${report.slug}${version.label ? '-' + version.label : ''}.md`;
     reply.type('text/markdown; charset=utf-8');
     if (!inline) reply.header('Content-Disposition', `attachment; filename="report.md"; filename*=UTF-8''${encodeURIComponent(name)}`);
-    return sendPublicCacheable(reply, req, { contentType: 'text/markdown; charset=utf-8', body: version.content });
+    return sendPublicCacheable(reply, req, {
+      contentType: 'text/markdown; charset=utf-8',
+      body: withMarkdownNotice(version.content, report),
+    });
   }
 
   app.get('/r/:slug/raw.md', async (req, reply) => {
