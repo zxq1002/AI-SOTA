@@ -110,6 +110,10 @@ p1.stdin.flush()
 tools = rpc_line({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 assert [t["name"] for t in tools["result"]["tools"]] == ["builder_test"]
 assert tools["result"]["tools"][0]["inputSchema"]["additionalProperties"] is False
+description = tools["result"]["tools"][0]["description"]
+assert "one call at a time" in description and "BUSY" in description
+assert "test-file" in description and "acceptance" in description
+assert "test-all" in description and "CI" in description and "same snapshot" in description
 
 # 拒收未知工具、额外禁止字段、test-all 传 path、重复键、超长消息
 bad_tool = rpc_line({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "shell", "arguments": {"op": "test-all"}}})

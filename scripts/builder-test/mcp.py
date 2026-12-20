@@ -40,9 +40,12 @@ SUPPORTED_PROTOCOL_VERSION = "2025-11-25"
 TOOL_DEFINITION = {
     "name": "builder_test",
     "description": (
-        "Run an isolated read-only test or syntax check against the current workspace snapshot inside "
-        "the pre-warmed Linux container. Allowed ops: js-check, py-check, test-file (direct test/*.test.js), "
-        "test-all (all direct test/*.test.js, no path)."
+        "Run isolated checks on the current workspace snapshot, one call at a time. "
+        "BUSY means this call did not run. If RUNNING, follow the receipt to await the same job. "
+        "Prefer test-file (direct test/*.test.js) for core acceptance criteria and affected entry points. "
+        "Use js-check or py-check for syntax only. Do not repeat a pass on the same snapshot. "
+        "Leave routine full-suite verification to CI. For global changes or explicit local requirements, "
+        "run test-all once on the final snapshot instead of scanning peripheral files."
     ),
     "inputSchema": {
         "type": "object",
@@ -54,7 +57,7 @@ TOOL_DEFINITION = {
             },
             "path": {
                 "type": "string",
-                "description": "Optional relative file path for js-check, py-check, or test-file. Forbidden for test-all.",
+                "description": "Required relative file path for js-check, py-check, or test-file. Forbidden for test-all.",
             },
         },
         "required": ["op"],
