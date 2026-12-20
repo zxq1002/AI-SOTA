@@ -348,7 +348,8 @@ async function reportCodeBlocks(api, original, reasons) {
     }
     lines.push(`- ${reason}`);
   }
-  lines.push('', '请核对上述限制，修订后重新检查，或在双审与 CI 通过后由维护者人工合并。', link);
+  lines.push('', '请修订后重新检查，或由维护者核对上述限制后人工合并。');
+  if (link) lines.push('', link);
   await commentOnce(api, number, `<!-- tri-agent-auto:code-blocked:${headSha} -->`, lines.join('\n'));
   return skipped(reasons.join('\n'));
 }
@@ -438,15 +439,16 @@ export async function mergeApprovedPull({
         || !['added', 'modified'].includes(files[0].status) || !await api.hasNormalFile(plan, sha)) {
       return skipped('设计 PR 必须仅新增或修改登记的普通 Markdown 方案文件');
     }
-  } else {
-    const reasons = await codeAutoMergeScope(api, pr, files, config, mainSha);
-    if (await api.hasClosingIssueLinks(prNumber)) reasons.push(closingIssueBlock);
-    if (reasons.length) return reportCodeBlocks(api, original, reasons);
   }
   if (!await hasGreenChecks(api, sha)) return skipped('当前 HEAD 尚未取得双绿');
   const gate = await evaluateGate({ api, prNumber, expectedSha: sha, config });
   if (gate.state !== 'success' || !gate.managed || gate.overridden || gate.approved?.length !== 2
       || gate.review_epoch !== meta.review_epoch) return skipped('当前有效轮次没有两份真实批准');
+  if (!design) {
+    const reasons = await codeAutoMergeScope(api, pr, files, config, mainSha);
+    if (await api.hasClosingIssueLinks(prNumber)) reasons.push(closingIssueBlock);
+    if (reasons.length) return reportCodeBlocks(api, original, reasons);
+  }
   await commentOnce(api, prNumber, marker, `已核对自动合并资格：HEAD ${sha}，关联议题 #${issueNumber}。`);
   const current = await readMergeability(api, original, await api.getPull(prNumber), waitForRetry);
   if (!sameOpenPull(current, original) || !await hasGreenChecks(api, sha)) {

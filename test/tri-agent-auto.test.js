@@ -1071,6 +1071,31 @@ test('自动合并汇总路径、改名、包清单、文件类型及关单关�
   assert.equal(f.merges.length, 0);
 });
 
+test('等待双绿不消耗留言机会，通过后长清单只摘要一次并附运行链接', async (t) => {
+  const old = process.env.GITHUB_RUN_ID;
+  t.after(() => {
+    if (old === undefined) delete process.env.GITHUB_RUN_ID;
+    else process.env.GITHUB_RUN_ID = old;
+  });
+  process.env.GITHUB_RUN_ID = '123456';
+  const f = codeFixture();
+  f.files = Array.from({ length: 300 }, (_, i) => ({ filename: `other/${i}-${'a'.repeat(180)}`, status: 'added' }));
+  f.pr.changed_files = f.files.length;
+  f.statuses[0].state = 'pending';
+  await f.merge();
+  assert.ok(!f.comments.get(prNumber)?.length);
+  f.statuses[0].state = 'success';
+  const result = await f.merge();
+  await f.merge();
+  const rows = f.comments.get(prNumber);
+  assert.equal(rows.length, 1);
+  assert.match(rows[0].body, /另有 [1-9]\d* 项，请查看运行日志/);
+  assert.ok(rows[0].body.includes(`https://github.com/${repo}/actions/runs/123456`));
+  assert.ok(!rows[0].body.includes(f.files.at(-1).filename));
+  assert.ok(result.message.includes(f.files.at(-1).filename));
+  assert.equal(f.merges.length, 0);
+});
+
 test('阻塞留言失败不合并，旧提交、等待检查或未授权不发阻塞评论', async () => {
   const failed = codeFixture();
   failed.files[0].filename = 'src/lib/auth.js';
@@ -1079,11 +1104,15 @@ test('阻塞留言失败不合并，旧提交、等待检查或未授权不发�
   assert.equal(failed.merges.length, 0);
   for (const change of [
     (f) => { f.comments.delete(number); f.closingLink = true; },
+    (f) => { f.statuses[0].state = 'pending'; },
+    (f) => { f.statuses[0].state = 'failure'; },
     (f) => { f.statuses[1].state = 'pending'; },
     (f) => { f.missing = 'codex'; },
     (f) => { f.api.hasClosingIssueLinks = async () => { f.pr.head.sha = mergeSha; return true; }; },
   ]) {
     const f = codeFixture();
+    f.files[0].filename = 'src/lib/auth.js';
+    f.closingLink = true;
     change(f);
     await f.merge();
     assert.equal(f.merges.length, 0);

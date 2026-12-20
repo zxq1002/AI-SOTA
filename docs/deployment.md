@@ -403,8 +403,8 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 - 2026-12-20 · v1.71.0：发布前确认范围增加应用入口和 HTTP 缓存模块。
 - 2026-12-20 · v1.70.0：新增公开报告与资讯内容页缓存策略的 Cloudflare 配置与人工核验步骤（Browser Cache TTL、Always Online、路径受限 Cookie/Accept Bypass、300 秒最大陈旧窗口与验证命令）。
-- 2026-12-18 · v1.67.1：新增 `GLOBAL_RATE_PER_MIN`（默认 1200）全站兜底限流配置说明；CI 与三工具流水线关闭 GitHub Actions 缓存访问以防不可信 PR 缓存投毒。
 - 2026-12-20 · v1.69.0：业务目录变更复用 `target_sha` 显式确认，未填时核对线上基线。
+- 2026-12-18 · v1.67.1：新增 `GLOBAL_RATE_PER_MIN`（默认 1200）全站兜底限流配置说明；CI 与三工具流水线关闭 GitHub Actions 缓存访问以防不可信 PR 缓存投毒。
 - 2026-12-18 · v1.67.0：部署前新增独立只读 `precheck` 人工核验检查点（Issue「维护者预核验」段 Markdown 复选框结构化确认、Actions API 只读基线定位、显式强制跳过与审计留痕）；免部署自动关单前同样识别未确认项并保持 Issue 打开。
 - 2026-12-05 · v1.55.0：新增数据库快照可选上传至 OCI Object Storage 的配置、凭据边界、对象名与生命周期过滤模式、运行停用及恢复步骤；补充按桶和 `request.permission` 收窄的无删除权限 IAM 策略、首次与强制分片上传验收、部署启用前的前缀校验，以及停用与失败回滚的状态核对。
 - 2026-12-03 · v1.49.3：区分免部署关单与生产部署关单，明确启用顺序与版本显示口径。
