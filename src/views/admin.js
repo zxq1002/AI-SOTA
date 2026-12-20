@@ -595,8 +595,10 @@ function stagedPanel(report, versions, subscribers, csrf) {
   </section>`;
 }
 
-export function reportAdminPage({ report, review, versions, groups = [], group = null, subscribers = null, csrf, draftCount = 0, ...rest }) {
+export function reportAdminPage({ report, review, versions, groups = [], group = null, subscribers = null, csrf, draftCount = 0, cloudflare = null, ...rest }) {
   const base = `/r/${encodeURIComponent(report.slug)}`;
+  const cf = cloudflare || { enabled: true, configured: false };
+  const cfLabel = cf.enabled === false ? '刷新 Cloudflare 缓存（已关闭）' : cf.configured ? '刷新 Cloudflare 缓存' : '刷新 Cloudflare 缓存（未配置）';
   const body = html`
   ${reportTabs('list', draftCount)}
   <div class="page-head">
@@ -610,6 +612,7 @@ export function reportAdminPage({ report, review, versions, groups = [], group =
       ${report.status === 'published'
         ? postForm(`/admin/reports/${report.id}/status`, csrf, html`<input type="hidden" name="status" value="unpublished"><button class="btn" type="submit">下架</button>`)
         : postForm(`/admin/reports/${report.id}/status`, csrf, html`<input type="hidden" name="status" value="published"><button class="btn primary" type="submit">上架</button>`)}
+      ${postForm(`/admin/reports/${report.id}/purge-cache`, csrf, html`<button class="btn" type="submit">${cfLabel}</button>`)}
     </div>
   </div>
 
@@ -968,6 +971,7 @@ const AUDIT_LABEL = {
   'subscription.create': '新增订阅', 'subscription.delete': '读者退订', 'subscription.remove': '移除订阅者', 'settings.subscriptions': '修改订阅开关',
   'topic.approve': '通过议题', 'topic.reject': '拒绝议题', 'topic.cancel': '取消议题讨论', 'topic.requeue': '议题重新排队', 'topic.delete': '删除议题', 'topic.publish': '议题报告上架',
   'login.ok': '登录', 'login.fail.2fa': '验证码错误', 'logout': '退出登录', '2fa.enable': '启用两步验证', '2fa.disable': '停用两步验证', 'session.revoke': '退出会话', 'unlock.locked': '私密报告暂停解锁', 'login.fail': '登录失败', 'logout.all': '退出所有设备', 'password.change': '修改密码', 'password.change.fail': '修改密码失败', 'backup.create': '手动备份',
+  'settings.cloudflare': '修改 Cloudflare 缓存刷新开关', 'cloudflare.purge.auto': '自动刷新 Cloudflare 缓存', 'cloudflare.purge.manual': '手工刷新 Cloudflare 缓存',
 };
 
 const AUDIT_DETAIL_INLINE_MAX = 300;
@@ -1054,7 +1058,10 @@ const gb = (n) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
 const BACKUP_PAGE_SIZE = 10;
 
-export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, topics = null, info, security, adminUser = '', inlineImages = null, maxUploadMB = 0, backupPage = 1, ...rest }) {
+export function settingsPage({ csrf, backup, notify, subscriptions = null, discussionModels = null, topics = null, info, security, adminUser = '', inlineImages = null, maxUploadMB = 0, backupPage = 1, cloudflare = null, ...rest }) {
+  const cloudflareState = cloudflare || { enabled: true, configured: false, missing: [] };
+  const cfMissing = Array.isArray(cloudflareState.missing) ? cloudflareState.missing : [];
+  const cfMissingText = cfMissing.map((name) => name === 'PUBLIC_URL' ? 'PUBLIC_URL（未配置或无效）' : name).join('、');
   // 备份按时间倒序，每页 10 份；页码越界时取最后一页。
   const backupPages = Math.max(1, Math.ceil(backup.files.length / BACKUP_PAGE_SIZE));
   const backupCurrent = Math.min(Math.max(1, Math.trunc(Number(backupPage)) || 1), backupPages);
@@ -1064,7 +1071,7 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
   ${settingsTabs('general')}
   <div class="page-head"><div><h1>设置</h1></div></div>
   <nav class="settings-toc" aria-label="设置分区">
-    <a href="#account">账号与登录安全</a><a href="#notify">通知</a>${topics ? html`<a href="#topics">议题申请</a>` : ''}${subscriptions ? html`<a href="#subscriptions">报告订阅</a>` : ''}${discussionModels ? html`<a href="#discussion-models">讨论组模型</a>` : ''}${inlineImages ? html`<a href="#inline-images">报告内联图片</a>` : ''}<a href="#backup">数据备份</a><a href="#runtime">运行信息</a>
+    <a href="#account">账号与登录安全</a><a href="#notify">通知</a>${topics ? html`<a href="#topics">议题申请</a>` : ''}${subscriptions ? html`<a href="#subscriptions">报告订阅</a>` : ''}${discussionModels ? html`<a href="#discussion-models">讨论组模型</a>` : ''}${inlineImages ? html`<a href="#inline-images">报告内联图片</a>` : ''}<a href="#cloudflare">Cloudflare 缓存刷新</a><a href="#backup">数据备份</a><a href="#runtime">运行信息</a>
   </nav>
   <form class="panel" id="account" method="post" action="/admin/settings/password">
     ${csrfField(csrf)}
@@ -1171,6 +1178,24 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
     <div class="form-actions"><button class="btn primary" type="submit">保存限制</button>
       <span class="muted" style="font-size:var(--fs-sm)">保存后立即影响下一次上传、编辑、提交、上架与渲染，不会自动改写已有版本或重新启用已停用的图片。</span></div>
   </form>` : ''}
+
+  <section class="panel" id="cloudflare">
+    <h2>Cloudflare 缓存刷新</h2>
+    <p class="desc">站点经 Cloudflare 代理并缓存公开报告与科技资讯内容页时，发布、更新、下架、删除等操作落库后会按对象 URL 异步清理边缘缓存；报告与资讯详情页还提供手工刷新按钮。关闭此开关后，自动清理与手工刷新都不会调用 Cloudflare，并在操作结果中明确提示已关闭。</p>
+    <p>全局开关：<span class="badge ${cloudflareState.enabled ? 'ok' : 'warn'}">${cloudflareState.enabled ? '已开启' : '已关闭'}</span></p>
+    <form method="post" action="/admin/settings/cloudflare">
+      ${csrfField(csrf)}
+      <div class="form-actions">
+        <label class="check"><input type="checkbox" name="enabled" value="1" ${cloudflareState.enabled ? raw('checked') : ''}> 启用 Cloudflare 缓存刷新</label>
+        <button class="btn primary" type="submit">保存开关</button>
+      </div>
+    </form>
+    <h3 style="font-size:var(--fs-md);margin:18px 0 8px">凭据状态</h3>
+    <p>配置状态：<span class="badge ${cloudflareState.configured ? 'ok' : 'warn'}">${cloudflareState.configured ? '已配置' : '未配置'}</span></p>
+    ${cloudflareState.configured
+      ? html`<p class="hint">服务器环境变量已就绪。凭据仅在服务端读取，不会在后台展示或允许编辑。</p>`
+      : html`<p class="hint">请在服务器 <code class="inline">.env</code>（及部署配置）中补齐缺失项；API Token 仅授予目标站点 Zone → Cache Purge → Purge 权限（禁止使用 Global API Key），凭据仅在服务端读取，不会在后台展示或允许编辑。${cfMissingText ? `当前缺失或无效：<code class="inline">${cfMissingText}</code>。` : ''}</p>`}
+  </section>
 
   <section class="panel" id="backup">
     <h2>数据备份</h2>

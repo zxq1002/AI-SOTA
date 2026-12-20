@@ -77,6 +77,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     DEPLOY_HOST|DEPLOY_PORT|DEPLOY_DIR|SSH_KEY|DOMAIN|ACME_EMAIL|SITE_TITLE|SITE_TAGLINE|INSTALL_DOCKER|DOCKER_MIRROR|CHECK_URL|ADMIN_ALLOWED_IPS|CLOUDFLARE_PROXY|BRAND_NAME|BRAND_SUB|SITE_HEADLINE|SITE_HOME_TITLE|CF_WEB_ANALYTICS|ADMIN_USER) ;;
     SMTP_HOST|SMTP_PORT|SMTP_SECURE|SMTP_USER|SMTP_PASS|MAIL_FROM|SUBSCRIPTION_DAILY_MAX) ;;
     PUSHPLUS_TOKEN|PUSHPLUS_CHANNEL) ;;
+    CLOUDFLARE_ZONE_ID|CLOUDFLARE_API_TOKEN) ;;
     DISCUSS_ENABLED|DISCUSS_DIR|DISCUSS_USER|DISCUSS_WORKER_USER|DISCUSS_REPO_DIR|DISCUSS_REPO_REF|DISCUSS_AGENTS_UPDATE|DISCUSS_PLUGIN_UPDATE|DISCUSS_HOST_MODEL|DISCUSS_BWRAP_APPARMOR|PUBLIC_URL) ;;
     BACKUP_REMOTE_ENABLED|BACKUP_REMOTE_ENDPOINT|BACKUP_REMOTE_REGION|BACKUP_REMOTE_BUCKET|BACKUP_REMOTE_PREFIX|BACKUP_REMOTE_SCHEDULE) ;;
     *) warn "忽略未知配置项：$key"; continue ;;
@@ -87,6 +88,13 @@ while IFS= read -r line || [ -n "$line" ]; do
   # PUSHPLUS_TOKEN= 显式写成空值表示清除服务器上的令牌（未写该行则保持不变）
   if [ "$key" = "PUSHPLUS_TOKEN" ]; then
     if [ -z "$val" ]; then PUSHPLUS_TOKEN_CLEAR=true; else PUSHPLUS_TOKEN_CLEAR=false; fi
+  fi
+  # CLOUDFLARE_ZONE_ID= / CLOUDFLARE_API_TOKEN= 显式写成空值表示清除对应服务器配置（未写该行则保持不变）
+  if [ "$key" = "CLOUDFLARE_ZONE_ID" ]; then
+    if [ -z "$val" ]; then CLOUDFLARE_ZONE_ID_CLEAR=true; else CLOUDFLARE_ZONE_ID_CLEAR=false; fi
+  fi
+  if [ "$key" = "CLOUDFLARE_API_TOKEN" ]; then
+    if [ -z "$val" ]; then CLOUDFLARE_API_TOKEN_CLEAR=true; else CLOUDFLARE_API_TOKEN_CLEAR=false; fi
   fi
 done < "$CONFIG"
 : "${DEPLOY_HOST:?请在 $CONFIG 中设置 DEPLOY_HOST}"
@@ -122,6 +130,17 @@ if [ -n "$SUBSCRIPTION_DAILY_MAX" ] && ! [[ "$SUBSCRIPTION_DAILY_MAX" =~ ^[0-9]+
 fi
 # 管理员通知（PushPlus）
 PUSHPLUS_TOKEN="${PUSHPLUS_TOKEN:-}"; PUSHPLUS_CHANNEL="${PUSHPLUS_CHANNEL:-}"; PUSHPLUS_TOKEN_CLEAR="${PUSHPLUS_TOKEN_CLEAR:-false}"
+# Cloudflare 缓存主动清理凭据（仅服务端使用）：同步与清空语义同 PUSHPLUS_TOKEN
+CLOUDFLARE_ZONE_ID="${CLOUDFLARE_ZONE_ID:-}"; CLOUDFLARE_API_TOKEN="${CLOUDFLARE_API_TOKEN:-}"
+CLOUDFLARE_ZONE_ID_CLEAR="${CLOUDFLARE_ZONE_ID_CLEAR:-false}"; CLOUDFLARE_API_TOKEN_CLEAR="${CLOUDFLARE_API_TOKEN_CLEAR:-false}"
+if [ -n "$CLOUDFLARE_ZONE_ID" ] && ! [[ "$CLOUDFLARE_ZONE_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+  die "CLOUDFLARE_ZONE_ID 须为 1–64 位字母、数字、_ 或 -（不能包含空白、/ 或其他字符）"
+fi
+if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+  case "$CLOUDFLARE_API_TOKEN" in
+    *$'\n'*|*$'\r'*|*\'*) die "CLOUDFLARE_API_TOKEN 不能包含换行或单引号" ;;
+  esac
+fi
 # 讨论组执行器
 DISCUSS_ENABLED="${DISCUSS_ENABLED:-false}"
 DISCUSS_DIR="${DISCUSS_DIR:-}"
@@ -260,6 +279,23 @@ set_env() {
   local line
   if [ "${3:-}" = "quote" ]; then line="$1='$2'"; else line="$1=$2"; fi
   printf '%s\n' "$line" | rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -v '^$1=' .env; cat; } > .env.new && mv .env.new .env && chmod 600 .env"
+}
+
+# 同步 Cloudflare 缓存刷新凭据到服务器 .env：显式空值清除对应行；非空值以单引号按字面写入且不回显
+sync_cloudflare_env() {
+  local k v clear_var
+  for k in CLOUDFLARE_ZONE_ID CLOUDFLARE_API_TOKEN; do
+    clear_var="${k}_CLEAR"
+    [ "${!clear_var}" = "true" ] || continue
+    rsh "cd '$DEPLOY_DIR' && umask 077 && { grep -Ev '^[[:space:]]*${k}[[:space:]]*=' .env || true; } > .env.new && mv .env.new .env && chmod 600 .env"
+    ok "已清除服务器上的 ${k}"
+  done
+  for k in CLOUDFLARE_ZONE_ID CLOUDFLARE_API_TOKEN; do
+    v="${!k}"
+    [ -n "$v" ] || continue
+    set_env "$k" "$v" quote
+    ok "$k=（已同步，不显示）"
+  done
 }
 
 confirm() {
@@ -1115,6 +1151,8 @@ EOF
     if [ "$k" = "PUSHPLUS_TOKEN" ]; then set_env "$k" "$v" quote; ok "PUSHPLUS_TOKEN=（已同步，不显示）"
     else set_env "$k" "$v"; ok "$k=$v"; fi
   done
+  # Cloudflare 缓存刷新凭据：显式写空值则清除对应行；非空值按单引号字面同步且不回显明文
+  sync_cloudflare_env
   [ -n "$SMTP_HOST" ] || rsh "grep -q '^SMTP_HOST=.' '$DEPLOY_DIR/.env'" || warn "未配置 SMTP_HOST：议题申请入口关闭（需要发送校验邮件）"
 
   # 讨论执行器令牌：在服务器上生成并只保存在服务器（站点 .env 与执行器环境文件）

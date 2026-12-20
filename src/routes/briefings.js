@@ -4,6 +4,7 @@ import { safeEqual } from '../lib/auth.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { BRIEFING_FILTER_LIMITS } from '../lib/briefing-filters.js';
 import { PRIVATE_NO_STORE, sendPublicCacheable } from '../lib/http-cache.js';
+import { rejectMultipart } from '../lib/request-guards.js';
 import * as view from '../views/briefings.js';
 import { messagePage } from '../views/public.js';
 
@@ -84,7 +85,7 @@ function filters(query = {}, admin = false) {
   }
   return f;
 }
-export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, assetVer = () => '1', isAdmin = (req) => !!req.admin, topicsOpen = () => false, setFlash = () => {} }) {
+export function createBriefingRoutes({ briefings, config, ctx, sendHtml, cloudflareCache = null, actor, assetVer = () => '1', isAdmin = (req) => !!req.admin, topicsOpen = () => false, setFlash = () => {} }) {
   const get = (id) => {
     const b = briefings.get(id);
     if (!b) throw new UserError('简报不存在', 404);
@@ -237,6 +238,13 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
       await briefings.correctDate(req.params.id, text(b.brief_date, '归属日'), briefingCas(b), actor(req));
       setFlash(reply, 'ok', '归属日已更正');
       return go(reply, path(req.params.id));
+    });
+    admin.post('/admin/briefings/:id/purge-cache', { bodyLimit: 16384, preHandler: rejectMultipart }, async (req, reply) => {
+      const b = get(req.params.id);
+      if (!cloudflareCache) throw new UserError('Cloudflare 缓存刷新未启用', 503);
+      const res = await cloudflareCache.purgeManualBriefing(b, actor(req));
+      setFlash(reply, res.flashType || (res.ok ? 'ok' : 'error'), res.flashText || '');
+      return go(reply, path(b.id));
     });
     admin.get('/admin/briefings/:id/versions/:versionId', async (req, reply) => {
       const b = get(req.params.id);

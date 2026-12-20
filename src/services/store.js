@@ -18,6 +18,7 @@ import {
   INLINE_IMAGE_DEFAULTS, INLINE_IMAGE_LIMITS, inspectMarkdownInlineImages,
   validateInlineImagePolicy, stripInlineImages,
 } from '../lib/inline-images.js';
+import { reportPublicPaths } from './cloudflare-cache.js';
 
 export class UserError extends Error {
   constructor(message, status = 400) {
@@ -77,10 +78,18 @@ function pageInteger(value, fallback) {
  * @param {object} [opts]
  * @param {object} [opts.localConfig] 本地配置（不入库）：{ keywordRules: [{name, pattern, replacement, action}], tags: [{tag, pattern}] }
  */
-export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
+export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMutated = null } = {}) {
   const extraTags = Array.isArray(localConfig.tags) ? localConfig.tags : [];
   let compiledCache = null;
   const invalidateRules = () => { compiledCache = null; };
+  const notifyReportMutated = (event) => {
+    if (typeof onReportMutated !== 'function') return;
+    try { onReportMutated(event); } catch { /* 缓存刷新为落库后的非阻断副作用 */ }
+  };
+  const notifyReportChange = (reportId, slug, beforePaths, afterPaths, reason) => {
+    if (!(beforePaths?.length || afterPaths?.length)) return;
+    notifyReportMutated({ reportId, slug, beforePaths, afterPaths, reason });
+  };
 
   // ---------- 内联图片策略 ----------
   const INLINE_IMAGE_POLICY_KEY = 'inline_image_policy';
@@ -310,29 +319,73 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
     audit(actor, 'group.delete', g.slug, { title: g.title });
   }
 
-  // 设置报告所属分组；order 缺省时排到组内最后
-  function setReportGroup(reportId, groupId, order, actor) {
-    const r = db.get('SELECT id, slug, group_id FROM reports WHERE id = :id', { id: Number(reportId) });
+  // 事务内应用报告分组变更（不触发缓存刷新回调），返回是否实际改变了分组、顺序或主报告标记
+  function applyReportGroup(reportId, groupId, order, actor, opts = {}) {
+    const primary = typeof opts === 'boolean' ? opts : Boolean(opts?.primary);
+    const r = db.get('SELECT id, slug, group_id, group_order FROM reports WHERE id = :id', { id: Number(reportId) });
     if (!r) throw new UserError('报告不存在', 404);
-    if (r.group_id && Number(groupId || 0) !== r.group_id) {
-      db.run('UPDATE report_groups SET primary_report_id = NULL WHERE id = :g AND primary_report_id = :rid', { g: r.group_id, rid: r.id });
+    const targetGid = groupId ? Number(groupId) : null;
+    let g = null;
+    if (targetGid) {
+      g = getGroup(targetGid);
+      if (!g) throw new UserError('分组不存在', 404);
     }
-    if (!groupId) {
+    let changed = false;
+    if (r.group_id && targetGid !== r.group_id) {
+      const old = getGroup(r.group_id);
+      if (old && old.primary_report_id === r.id) {
+        db.run('UPDATE report_groups SET primary_report_id = NULL WHERE id = :g AND primary_report_id = :rid', { g: r.group_id, rid: r.id });
+        changed = true;
+      }
+    }
+    if (!targetGid) {
+      if (r.group_id != null || Number(r.group_order || 0) !== 0) changed = true;
       db.run('UPDATE reports SET group_id = NULL, group_order = 0 WHERE id = :id', { id: r.id });
       if (r.group_id) audit(actor, 'group.remove', r.slug);
-      return;
+      return changed;
     }
-    const g = getGroup(Number(groupId));
-    if (!g) throw new UserError('分组不存在', 404);
     let ord = Number(order);
     if (!Number.isFinite(ord) || ord <= 0) {
       ord = r.group_id === g.id
-        ? db.get('SELECT group_order AS o FROM reports WHERE id = :id', { id: r.id }).o
+        ? Number(r.group_order || 0)
         : (db.get('SELECT MAX(group_order) AS m FROM reports WHERE group_id = :g', { g: g.id }).m || 0) + 1;
     }
-    db.run('UPDATE reports SET group_id = :g, group_order = :o WHERE id = :id', { g: g.id, o: Math.trunc(ord), id: r.id });
+    ord = Math.trunc(ord);
+    if (r.group_id !== g.id || Number(r.group_order || 0) !== ord) changed = true;
+    db.run('UPDATE reports SET group_id = :g, group_order = :o WHERE id = :id', { g: g.id, o: ord, id: r.id });
     db.run('UPDATE report_groups SET updated_at = :t WHERE id = :g', { t: now(), g: g.id });
-    audit(actor, 'group.assign', r.slug, { group: g.slug, order: Math.trunc(ord) });
+    audit(actor, 'group.assign', r.slug, { group: g.slug, order: ord });
+    if (primary && g.primary_report_id !== r.id) {
+      db.run('UPDATE report_groups SET primary_report_id = :rid, updated_at = :t WHERE id = :g', { rid: r.id, t: now(), g: g.id });
+      audit(actor, 'group.primary', g.slug, { report: r.id });
+      changed = true;
+    }
+    return changed;
+  }
+
+  // 设置报告所属分组；order 缺省时排到组内最后；opts.primary 同时设为主报告（同一事务）
+  function setReportGroup(reportId, groupId, order, actor, opts = {}) {
+    const primaryOpts = typeof opts === 'boolean' ? { primary: opts } : (opts || {});
+    let mutation = null;
+    const result = db.tx(() => {
+      const before = reportPublicPaths(db, Number(reportId));
+      const changed = applyReportGroup(reportId, groupId, order, actor, primaryOpts);
+      if (!changed) return { changed: false };
+      const after = reportPublicPaths(db, Number(reportId));
+      if (before.length || after.length) {
+        const row = db.get('SELECT slug FROM reports WHERE id = :id', { id: Number(reportId) });
+        mutation = {
+          reportId: Number(reportId),
+          slug: row?.slug || '',
+          beforePaths: before,
+          afterPaths: after,
+          reason: 'report.group',
+        };
+      }
+      return { changed: true };
+    });
+    if (mutation) notifyReportMutated(mutation);
+    return result;
   }
 
   // 批量保存组内顺序：orders = { reportId: order }
@@ -1013,11 +1066,14 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
     if (!r) throw new UserError('报告不存在', 404);
     if (!['auto', 'keep'].includes(mode)) throw new UserError('隐藏方式无效');
     const terms = termsOrFail(hide, '本篇补充隐藏的章节标题');
+    const beforePaths = reportPublicPaths(db, r.id);
     db.run('UPDATE reports SET history_mode = :mode, history_hide = :hide, updated_at = :t WHERE id = :id', {
       mode, hide: JSON.stringify(terms), t: now(), id: r.id,
     });
     const n = rerenderReports(r.id);
+    const afterPaths = reportPublicPaths(db, r.id);
     audit(actor, 'report.history', r.slug, { mode, hide: terms.length, rerendered: n });
+    notifyReportChange(r.id, r.slug, beforePaths, afterPaths, 'report.history');
     return { mode, hide: terms, rerendered: n };
   }
   // 后台核对：各报告当前版本在前台隐藏的章节
@@ -1060,8 +1116,16 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
     if (visible && v.allow_data_images === 1) {
       checkInlineImages(v.content, true, { status: 409, label: `r${v.seq}` });
     }
-    db.run('UPDATE versions SET public_visible = :vis WHERE id = :id', { vis: visible ? 1 : 0, id: v.id });
+    const nextVisible = visible ? 1 : 0;
+    const changed = Number(v.public_visible || 0) !== nextVisible;
+    const beforePaths = changed ? reportPublicPaths(db, v.report_id) : [];
+    db.run('UPDATE versions SET public_visible = :vis WHERE id = :id', { vis: nextVisible, id: v.id });
     audit(actor, visible ? 'version.show' : 'version.hide', `report#${v.report_id} r${v.seq}`);
+    if (changed) {
+      const r = getReport(v.report_id);
+      const afterPaths = reportPublicPaths(db, v.report_id);
+      notifyReportChange(v.report_id, r?.slug || '', beforePaths, afterPaths, 'version.visibility');
+    }
   }
 
   function deleteVersion(versionId, actor) {
@@ -1069,9 +1133,15 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
     if (!v) throw new UserError('版本不存在', 404);
     const r = getReport(v.report_id);
     if (r.current_version_id === v.id) throw new UserError('当前版本不能删除；请先恢复其他版本或删除整篇报告');
+    const publicVersion = !v.staged && Number(v.public_visible) === 1;
+    const beforePaths = publicVersion ? reportPublicPaths(db, r.id) : [];
     db.run('UPDATE topics SET report_version_id = NULL WHERE report_version_id = :id', { id: v.id });
     db.run('DELETE FROM versions WHERE id = :id', { id: v.id });
     audit(actor, v.staged ? 'version.discard' : 'version.delete', `${r.slug} r${v.seq}`);
+    if (publicVersion) {
+      const afterPaths = reportPublicPaths(db, r.id);
+      notifyReportChange(r.id, r.slug, beforePaths, afterPaths, 'version.delete');
+    }
   }
 
   // 暂存版本上线：成为当前版本，并应用随它提交的报告信息。上线时间作为该版本的生成时间（页面修改时间、
@@ -1079,7 +1149,8 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
   // 暂存期间规则可能变化：上线前按最新规则复查，审核时明确保留的命中除外；有须人工确认的新命中时拒绝上线，
   // 其余新命中按默认处置补充脱敏
   function promoteVersion(versionId, { notify, publish = false } = {}, actor) {
-    return db.tx(() => {
+    let mutation = null;
+    const result = db.tx(() => {
       const v = getVersionById(versionId);
       if (!v) throw new UserError('版本不存在', 404);
       if (!v.staged) throw new UserError('该版本不是暂存版本，已上线的旧版本请使用“恢复”', 409);
@@ -1094,6 +1165,7 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
       const { content, masked } = fresh.length ? applyDecisions(v.content, scanned.hits, keep) : { content: v.content, masked: 0 };
       // 暂存版本上线前按当前最新策略复核最终正文（含补充脱敏后的结果）。
       checkInlineImages(content, Boolean(v.allow_data_images), { status: 409, label: '暂存版本正文' });
+      const beforePaths = reportPublicPaths(db, report.id);
       const t = now();
       db.run(`UPDATE reports SET title = :title, summary = :summary, category = :category, tags = :tags, updated_at = :t WHERE id = :id`, {
         title: maskText(String(meta.title || report.title).slice(0, 200)), summary: maskText(String(meta.summary ?? report.summary).slice(0, 400)),
@@ -1122,9 +1194,13 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
         assertVisibleHistory(report.id, { excludeVersionId: v.id, status: 409 });
         db.run("UPDATE reports SET status = 'published', published_at = COALESCE(published_at, :t) WHERE id = :id", { t, id: report.id });
       }
+      const afterPaths = reportPublicPaths(db, report.id);
+      mutation = { reportId: report.id, slug: updated.slug, beforePaths, afterPaths, reason: 'version.promote' };
       audit(actor, 'version.promote', updated.slug, { seq: seq === v.seq ? `r${seq}` : `r${v.seq} → r${seq}`, publish: published, masked: masked || undefined });
       return { report: getReport(report.id), version: { id: v.id, seq }, published, masked };
     });
+    if (mutation) notifyReportChange(mutation.reportId, mutation.slug, mutation.beforePaths, mutation.afterPaths, mutation.reason);
+    return result;
   }
 
   // 暂存版本随版本提交的报告信息（标题、摘要、分类、标签及审核时保留原文的命中）
@@ -1160,7 +1236,8 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
 
   // 恢复旧版本：以旧内容生成一个新版本，历史保持线性可追溯
   function restoreVersion(versionId, actor) {
-    return db.tx(() => {
+    let mutation = null;
+    const result = db.tx(() => {
       const v = getVersionById(versionId);
       if (!v) throw new UserError('版本不存在', 404);
       if (v.staged) throw new UserError('暂存版本请使用“上线”', 409);
@@ -1173,15 +1250,20 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
       let strippedImages = 0;
       if (!allowDataImages) ({ content, stripped: strippedImages } = stripInlineImages(content));
       checkInlineImages(content, allowDataImages, { status: 409, label: '恢复的版本正文' });
+      const beforePaths = reportPublicPaths(db, r.id);
       const nv = insertVersion(r, {
         content, label: v.label, docDate: v.doc_date, sourceName: v.source_name, sourceSha: v.source_sha256,
         redactions: v.redactions, scanSummary: JSON.parse(v.scan_summary || '{}'),
         note: `恢复自 r${v.seq}${strippedImages ? `，已剥离 ${strippedImages} 处内联图片` : ''}`,
         actor, notify: false, allowDataImages,
       });
+      const afterPaths = reportPublicPaths(db, r.id);
+      mutation = { reportId: r.id, slug: r.slug, beforePaths, afterPaths, reason: 'version.restore' };
       audit(actor, 'version.restore', r.slug, `r${v.seq} → r${nv.seq}${strippedImages ? `，剥离 ${strippedImages} 处内联图片` : ''}`);
       return { ...nv, strippedImages };
     });
+    if (mutation) notifyReportChange(mutation.reportId, mutation.slug, mutation.beforePaths, mutation.afterPaths, mutation.reason);
+    return result;
   }
 
   // ---------- 报告维护 ----------
@@ -1219,11 +1301,14 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
       next.password_hash = hashPassword(patch.password);
     }
     if (patch.clearPassword) next.password_hash = null;
+    const beforePaths = reportPublicPaths(db, r.id);
     db.run(`UPDATE reports SET title=:title, summary=:summary, category=:category, tags=:tags, visibility=:visibility,
       pinned=:pinned, slug=:slug, password_hash=:password_hash, updated_at=:t WHERE id=:id`, { ...next, t: now(), id: r.id });
+    const afterPaths = reportPublicPaths(db, r.id);
     audit(actor, 'report.update', next.slug, {
       fields: Object.keys(patch).filter((k) => k !== 'password'), password: patch.password ? 'changed' : undefined,
     });
+    notifyReportChange(r.id, next.slug, beforePaths, afterPaths, 'report.update');
     return getReport(r.id);
   }
 
@@ -1240,17 +1325,24 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
       }
       assertVisibleHistory(r.id, { status: 409 });
     }
+    const changed = r.status !== status;
+    const beforePaths = changed ? reportPublicPaths(db, r.id) : [];
     const t = now();
     db.run('UPDATE reports SET status = :status, published_at = COALESCE(published_at, :pub), updated_at = :t WHERE id = :id', {
       status, pub: status === 'published' ? t : null, t, id: r.id,
     });
     audit(actor, status === 'published' ? 'report.publish' : 'report.unpublish', r.slug);
+    if (changed) {
+      const afterPaths = reportPublicPaths(db, r.id);
+      notifyReportChange(r.id, r.slug, beforePaths, afterPaths, 'report.status');
+    }
     return getReport(r.id);
   }
 
   function deleteReport(id, actor) {
     const r = getReport(id);
     if (!r) throw new UserError('报告不存在', 404);
+    const beforePaths = reportPublicPaths(db, r.id);
     db.tx(() => {
       db.run('UPDATE reports SET current_version_id = NULL WHERE id = :id', { id: r.id });
       db.run('UPDATE topics SET report_version_id = NULL WHERE report_version_id IN (SELECT id FROM versions WHERE report_id = :id)', { id: r.id });
@@ -1258,6 +1350,7 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
       db.run('DELETE FROM reports WHERE id = :id', { id: r.id });
       db.run('UPDATE drafts SET target_report_id = NULL WHERE target_report_id = :id', { id: r.id });
     });
+    notifyReportChange(r.id, r.slug, beforePaths, [], 'report.delete');
     audit(actor, 'report.delete', r.slug, { title: r.title, versions: r.version_count });
   }
 
@@ -1403,7 +1496,8 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
    * stage 为真时生成暂存版本：当前版本、报告信息与上架状态均不变，publish 不生效；只能用于已有报告
    */
   function commitDraft(id, input = {}, actor) {
-    return db.tx(() => {
+    let mutation = null;
+    const res = db.tx(() => {
       const row = db.get('SELECT * FROM drafts WHERE id = :id', { id: String(id) });
       if (!row) throw new UserError('待审稿不存在或已处理', 404);
       const savedMeta = JSON.parse(row.meta);
@@ -1493,6 +1587,7 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
       let report = targetId ? getReport(targetId) : null;
       if (targetId && !report) throw new UserError('目标报告不存在', 404);
       if (stage && !report) throw new UserError('新报告不能暂存；提交时不勾选“提交后上架”即保持未上架', 409);
+      const beforePaths = report ? reportPublicPaths(db, report.id) : [];
 
       const t = now();
       let created = false;
@@ -1560,11 +1655,11 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
         if (report.status !== 'published') assertVisibleHistory(report.id, { excludeVersionId: version?.id, status: 409 });
         db.run("UPDATE reports SET status = 'published', published_at = COALESCE(published_at, :t), updated_at = :t WHERE id = :id", { t, id: report.id });
       }
+      let groupChanged = false;
       if (meta.group) {
         const g = db.get('SELECT id FROM report_groups WHERE slug = :slug OR title = :title', { slug: slugify(meta.group), title: meta.group });
         const gid = g ? g.id : saveGroup({ title: meta.group }, actor);
-        setReportGroup(report.id, gid, meta.groupOrder, actor);
-        if (meta.groupPrimary) setGroupPrimary(gid, report.id, actor);
+        groupChanged = applyReportGroup(report.id, gid, meta.groupOrder, actor, { primary: !!meta.groupPrimary });
       }
       // 来自讨论议题的终稿：关联议题与产出的具体版本，前台议题页据此显示上架后的报告，版本表据此精确溯源
       if (topic) db.run('UPDATE topics SET report_id = :rid, report_version_id = :vid, updated_at = :t WHERE id = :id AND public_id = :pid',
@@ -1582,8 +1677,21 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
       });
       // stagedSkipped：选择暂存，但正文与报告信息都与当前版本相同，没有可暂存的内容
       const stagedSkipped = stage && unchanged && !current.staged;
-      return { report: getReport(report.id), version, unchanged, created, masked, staged: stage && !stagedSkipped, stagedSkipped };
+      const outcome = { report: getReport(report.id), version, unchanged, created, masked, staged: stage && !stagedSkipped, stagedSkipped };
+      if ((!outcome.staged && !outcome.stagedSkipped) || groupChanged) {
+        const afterPaths = reportPublicPaths(db, report.id);
+        mutation = {
+          reportId: report.id,
+          slug: outcome.report.slug,
+          beforePaths,
+          afterPaths,
+          reason: 'report.commit',
+        };
+      }
+      return outcome;
     });
+    if (mutation) notifyReportChange(mutation.reportId, mutation.slug, mutation.beforePaths, mutation.afterPaths, mutation.reason);
+    return res;
   }
 
   // 为没有标签的报告按当前版本内容补充建议标签
@@ -1619,7 +1727,8 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
 
   // 对某报告当前版本按默认处置脱敏，生成新版本
   function applyRescan(reportId, actor) {
-    return db.tx(() => {
+    let mutation = null;
+    const result = db.tx(() => {
       const r = getReport(reportId);
       if (!r || !r.current_version_id) throw new UserError('报告不存在', 404);
       const v = getVersionById(r.current_version_id);
@@ -1629,13 +1738,20 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
       const masked = applied.masked;
       const title = maskText(r.title), summary = maskText(r.summary), tags = normTags(maskText(r.tags));
       const metaChanged = title !== r.title || summary !== r.summary || tags !== r.tags;
+      const beforePaths = reportPublicPaths(db, r.id);
       if (metaChanged) {
         db.run('UPDATE reports SET title = :title, summary = :summary, tags = :tags, updated_at = :t WHERE id = :id', { title, summary, tags, t: now(), id: r.id });
         audit(actor, 'report.update', r.slug, { fields: ['title', 'summary', 'tags'], reason: 'rescan' });
       }
       // 仅在正文确有脱敏替换、需要生成新版本时，才处理旧版本遗留的内联图片；
       // 只改元数据的复查不得仅因剥图而生成新版本。
-      if (!masked) return { masked: 0, metaChanged };
+      if (!masked) {
+        if (metaChanged) {
+          const afterPaths = reportPublicPaths(db, r.id);
+          mutation = { reportId: r.id, slug: r.slug, beforePaths, afterPaths, reason: 'report.rescan' };
+        }
+        return { masked: 0, metaChanged };
+      }
       let content = applied.content;
       let strippedImages = 0;
       if (!allowDataImages) ({ content, stripped: strippedImages } = stripInlineImages(content));
@@ -1647,9 +1763,13 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15 } = {}) {
         note: `按新规则补充脱敏 ${masked} 处${strippedImages ? `，已剥离 ${strippedImages} 处内联图片` : ''}`,
         actor, notify: false, allowDataImages,
       });
+      const afterPaths = reportPublicPaths(db, r.id);
+      mutation = { reportId: r.id, slug: r.slug, beforePaths, afterPaths, reason: 'report.rescan' };
       audit(actor, 'version.redact', r.slug, { seq: nv.seq, masked, strippedImages: strippedImages || undefined });
       return { masked, seq: nv.seq, metaChanged, strippedImages };
     });
+    if (mutation) notifyReportChange(mutation.reportId, mutation.slug, mutation.beforePaths, mutation.afterPaths, mutation.reason);
+    return result;
   }
 
   // ---------- 发布令牌 ----------
