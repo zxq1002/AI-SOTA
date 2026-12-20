@@ -21,7 +21,7 @@
 ### 1.2 可量化成功标准
 
 1. **协议与封装可靠**：服务端内置 Cloudflare Purge by URL 封装，不新增 npm 依赖；单批最多 30 条 URL 自动去重分批，单批超时 5 秒；仅 Cloudflare 响应 HTTP 2xx 且 JSON `success === true` 判定为成功；Token 与 `Authorization` 绝不出现在页面、审计、错误详情或服务日志中。
-2. **变更入口零遗漏与快照并集**：报告全部 10 类写操作（涵盖后台、CLI、议题上架、`/mcp/reports`）与科技资讯全部 6 类写操作（涵盖 MCP/HTTP 自动上架与后台操作）均在落库前采集公开 URL 快照，落库后与变更后快照取并集异步刷新；前后均未对外公开的操作 0 次调用 Cloudflare。
+2. **变更入口零遗漏与快照并集**：报告全部 11 类写操作（涵盖后台含单篇分组变更、CLI、议题上架、`/mcp/reports`）与科技资讯全部 6 类写操作（涵盖 MCP/HTTP 自动上架与后台操作）均在落库前采集公开 URL 快照，落库后与变更后快照取并集异步刷新；前后均未对外公开的操作 0 次调用 Cloudflare。
 3. **非阻断与可观测**：自动刷新在主业务落库后异步触发，Cloudflare 超时、429、5xx、无效 Token 或凭据缺失均不阻断或回滚主流程，且 100% 写入 `audit` 与服务日志；设置页与操作反馈明确区分“已关闭”“未配置”“已清理”“调用失败/超时”。
 4. **受控手工兜底**：`/admin/settings` 提供默认开启的全局开关；报告详情页与资讯详情页各提供带 CSRF、同源校验与短冷却限流的 POST 手工刷新按钮，服务端仅按对象 ID 派生规范 URL，支持对刚下架/改私密/删除对象执行兜底清理并同步通过 `flash` 返回明确结果。
 
@@ -45,7 +45,7 @@
 
 - 不修改 Cloudflare 控制台 Cache Rules、Always Online 或 SSL/TLS 配置本身。
 - 不清理用户浏览器本地缓存（浏览器侧时效仍由 #262 的 `max-age=300, must-revalidate` 与 `ETag` 决定）。
-- 不实现全站缓存清理（禁止调用 `{"purge_everything": true}`）；全站级批量操作（如全局历史词表 `saveHistoryRules`、批量 `autoTagReports`、分类/分组维护）不触发全站 purge，仅单篇对象变更纳入自动刷新范围。
+- 不实现全站缓存清理（禁止调用 `{"purge_everything": true}`）；全站级或分组级批量操作（如全局历史词表 `saveHistoryRules`、批量 `autoTagReports`、分类维护，以及分组批量操作 `saveGroup` / `reorderGroup` / `deleteGroup` 与同组其他成员的连带刷新）不触发全站或整组扇出 purge；单篇报告的分组归属/顺序变更（`setReportGroup`）属于单篇元数据变更，纳入自动刷新范围。
 - 不允许后台编辑、回显或入库 Token / Zone ID，不允许客户端提交任意待清理 URL，不引入 Zone 自动发现接口。
 - 不新增 npm 依赖，不新增数据库表或 schema 迁移（复用现有 `meta` 与 `audit` 表）。
 - 不改变报告/资讯正文、访问控制逻辑、`raw.md` 下载内容或既有公开缓存响应头。
@@ -58,9 +58,9 @@
 
 - **公开缓存路由**：`src/app.js` 中 `/r/:slug`、`/r/:slug/raw.md`、`/r/:slug/v/:seq`、`/r/:slug/v/:seq/raw.md` 与 `src/routes/briefings.js` 中 `/briefings/:slug` 通过 `src/lib/http-cache.js` 的 `sendPublicCacheable` 输出公共缓存头。特别注意：`src/app.js` 中 `GET /r/:slug/v/:seq/raw.md` 对**当前版本**（`version.id === r.current_version_id`，即便 `public_visible = 0`）同样返回匿名可公开缓存的 `200` 响应，因此当前版本的 `/r/<slug>/v/<cur_seq>/raw.md` 必须纳入公开 URL 快照，避免版本切换、下架或改私密后旧序号 `raw.md` 残留边缘缓存。
 - **URL 规范化**：`src/lib/site-url.js` 已提供 `trustedSiteOrigin(publicUrl)` 与 `canonicalUrl(publicUrl, path)`，严格拒绝含路径、查询、片段、凭据或非法协议的 `PUBLIC_URL`。报告与资讯路径中的 `slug` 均经 `encodeURIComponent(slug)` 编码（支持中文 slug）。
-- **报告写入口**：所有报告与版本变更最终汇入 `src/services/store.js` 的 10 个写方法：`commitDraft`（被后台审核提交、CLI `POST /api/v1/publish`、`publishInterpretationReport` / `/mcp/reports` 自动发布共用）、`promoteVersion`、`restoreVersion`、`deleteVersion`、`setVersionVisible`、`setReportHistory`、`applyRescan`、`setStatus`（被后台上下架、CLI `POST /api/v1/reports/:slug/status`、`src/routes/topics.js` 已关联议题上架共用）、`deleteReport`、`updateReport`。
+- **报告写入口**：所有报告与版本变更最终汇入 `src/services/store.js` 的 11 个写方法：`commitDraft`（被后台审核提交、CLI `POST /api/v1/publish`、`publishInterpretationReport` / `/mcp/reports` 自动发布共用）、`promoteVersion`、`restoreVersion`、`deleteVersion`、`setVersionVisible`、`setReportHistory`、`applyRescan`、`setStatus`（被后台上下架、CLI `POST /api/v1/reports/:slug/status`、`src/routes/topics.js` 已关联议题上架共用）、`deleteReport`、`updateReport`、`setReportGroup`（被后台报告分组设置 `POST /admin/reports/:id/group`、分组加入 `POST /admin/groups/:id/add` 与分组移出 `POST /admin/groups/:id/remove/:rid` 调用，且被 `commitDraft` 内部复用）。
 - **资讯写入口**：所有资讯变更均经 `src/services/briefings.js`：`intake`（供 `submit` 的 MCP/HTTP 双通道与 `submitAdmin` 共用，仅 `auto === true` 立即公开）、`adoptCandidate`、`publish`、`unpublish`、`restoreVersion`、`correctDate`、`deleteBriefing`。`edit`、`rejectCandidate`、`reviewVersion`（审核标记不暴露到公开视图）、`releaseSlot` 均不改变公开页。
-- **后台鉴权与通用机制**：`src/app.js` 的 `admin` 子插件 `preHandler` 统一校验会话 Cookie、同源 `Origin` 与会话绑定 `_csrf`；`src/lib/auth.js` 提供 `createThrottle`；`src/views/admin.js` 与 `src/views/briefings.js` 使用 `flash` Cookie 展示操作结果；`src/db.js` 提供 `meta` 键值存储与 `audit` 表；`deploy/docker-compose.yml` 通过 `env_file: .env` 自动向 `app` 容器注入服务器 `.env` 变量，无需修改 compose 模板。
+- **后台鉴权与通用机制**：`src/app.js` 的 `admin` 子插件 `preHandler` 统一校验会话 Cookie、同源 `Origin` 与会话绑定 `_csrf`；但当 `req.isMultipart()` 为真时会跳过 `_csrf` 校验（供文件上传路由解析分片后自行补验，如 `src/routes/briefings.js`），因此本次新增的 3 个纯 URL 编码表单 POST 入口须显式拒绝 `multipart` 请求，避免经 `multipart` 绕过 CSRF。`src/lib/auth.js` 提供 `createThrottle`；`src/views/admin.js` 与 `src/views/briefings.js` 使用 `flash` Cookie 展示操作结果；`src/db.js` 提供 `meta` 键值存储与 `audit` 表；`deploy/docker-compose.yml` 通过 `env_file: .env` 自动向 `app` 容器注入服务器 `.env` 变量，无需修改 compose 模板。
 
 ### 3.2 安全边界与部署约束
 
@@ -80,9 +80,9 @@
 | 拟新增 | `src/lib/cloudflare-purge.js` | `configStatus`、`buildCanonicalUrls`、`createCloudflarePurger`、`CLOUDFLARE_PURGE_BATCH_MAX`、`CLOUDFLARE_PURGE_TIMEOUT_MS` | `test/cloudflare-purge.test.js`（拟新增） |
 | 拟新增 | `src/services/cloudflare-cache.js` | `createCloudflareCache`、`reportPublicPaths`、`reportManualPaths`、`briefingPublicPaths`、`briefingManualPaths` | `test/cloudflare-cache.test.js`（拟新增） |
 | 已有 | `src/config.js` | `config.cloudflare`（`CLOUDFLARE_ZONE_ID`、`CLOUDFLARE_API_TOKEN`） | `test/cloudflare-purge.test.js`（拟新增） |
-| 已有 | `src/services/store.js` | `createStore`（新增 `onReportMutated` 回调）、10 个报告/版本写方法 | `test/cloudflare-cache.test.js`、`test/app.test.js` |
+| 已有 | `src/services/store.js` | `createStore`（新增 `onReportMutated` 回调）、11 个报告/版本写方法（含 `setReportGroup` 与内部 `applyReportGroup`） | `test/cloudflare-cache.test.js`、`test/app.test.js` |
 | 已有 | `src/services/briefings.js` | `createBriefingStore`（新增 `onBriefingMutated` 回调）、6 类资讯写方法 | `test/cloudflare-cache.test.js`、`test/briefings.test.js`、`test/briefing-ingest.test.js` |
-| 已有 | `src/app.js` | `buildApp`（装配 `cloudflareCache` 与可选测试注入 `cloudflareFetch`）、`POST /admin/settings/cloudflare`、`POST /admin/reports/:id/purge-cache`、`GET /admin/settings`、`GET /admin/reports/:id` | `test/cloudflare-cache.test.js`、`test/app.test.js`、`test/topics.test.js`、`test/report-mcp.test.js` |
+| 已有 | `src/app.js` | `buildApp`（装配 `cloudflareCache` 与可选测试注入 `cloudflareFetch`）、`POST /admin/settings/cloudflare`、`POST /admin/reports/:id/purge-cache`、`POST /admin/reports/:id/group`、`GET /admin/settings`、`GET /admin/reports/:id` | `test/cloudflare-cache.test.js`、`test/app.test.js`、`test/topics.test.js`、`test/report-mcp.test.js` |
 | 已有 | `src/routes/briefings.js` | `createBriefingRoutes`、`POST /admin/briefings/:id/purge-cache`、`GET /admin/briefings/:id` | `test/cloudflare-cache.test.js` |
 | 已有 | `src/views/admin.js` | `settingsPage`、`reportAdminPage`、`AUDIT_LABEL` | `test/cloudflare-cache.test.js`、`test/app.test.js` |
 | 已有 | `src/views/briefings.js` | `briefingAdminPage` | `test/cloudflare-cache.test.js` |
@@ -156,7 +156,7 @@
 
 | 入口路径 | 调用的 `store` 方法 | 触发条件与快照说明 |
 |---|---|---|
-| 后台审核提交 `POST /admin/drafts/:id/commit`、CLI `POST /api/v1/publish`、`/mcp/reports`（`publishInterpretationReport` 自动发布） | `commitDraft` | `res.staged` 或 `res.stagedSkipped` 时跳过；仅立即生效提交取目标报告变更前/后快照并集（CLI 转 202 待审与 MCP 转 `pending_review` 只调 `createDraft`，不触发） |
+| 后台审核提交 `POST /admin/drafts/:id/commit`、CLI `POST /api/v1/publish`、`/mcp/reports`（`publishInterpretationReport` 自动发布） | `commitDraft` | `commitDraft` 在 `db.tx` 内部改调不触发回调的内部辅助 `applyReportGroup`（返回 `groupChanged`），避免事务提交前提前触发或提交后与 `commitDraft` 重复刷新；事务提交成功后，仅当 `(!res.staged && !res.stagedSkipped) || groupChanged` 时统一触发一次变更前/后快照并集（事务回滚不触发；草稿/私密前后均空跳过；CLI 转 202 待审与 MCP 转 `pending_review` 只调 `createDraft`，不触发） |
 | 暂存版本上线 `POST /admin/versions/:id/promote` | `promoteVersion` | 事务内采变更前/后快照，提交后触发并集 |
 | 历史版本恢复 `POST /admin/versions/:id/restore` | `restoreVersion` | 事务内采变更前/后快照（覆盖原当前序号 `raw.md` 与新当前页），提交后触发并集 |
 | 历史版本删除 `POST /admin/versions/:id/delete` | `deleteVersion` | 仅当被删版本 `!v.staged && v.public_visible === 1` 时采变更前/后快照并集；丢弃暂存或删除未公开历史版本跳过 |
@@ -166,6 +166,7 @@
 | 后台上下架 `POST /admin/reports/:id/status`、CLI `POST /api/v1/reports/:slug/status`、议题已关联报告上架 `POST /admin/topics/:id/publish` | `setStatus` | 仅当 `status` 实际变化时采变更前/后快照并集（议题首次上架走创建待审稿，不触发，直到审核提交 `commitDraft`） |
 | 删除报告 `POST /admin/reports/:id/delete` | `deleteReport` | 事务前采集 `beforePaths`，提交后以 `afterPaths = []` 触发 |
 | 修改报告信息/slug/可见性 `POST /admin/reports/:id` | `updateReport` | 变更前/后快照并集（改 slug 清理新旧两套；公开↔私密清理原/新公开集合；私密内部调整前后均空跳过） |
+| 报告分组设置 `POST /admin/reports/:id/group`、分组加入 `POST /admin/groups/:id/add`、分组移出 `POST /admin/groups/:id/remove/:rid` | `setReportGroup` | 独立调用走 `db.tx`（内部共享 `applyReportGroup`）；先校验目标报告与目标分组存在再写入（`/admin/reports/:id/group` 勾选设为主报告时在同一事务内一并处理 `primary`），仅当 `group_id`、`group_order` 或主报告标记实际变化且变更前后存在公开路径时，在事务提交成功后触发该单篇报告的变更前/后快照并集（覆盖当前页、`/raw.md`、当前序号 `raw.md` 与公开历史页）；移出未分组报告、无实际变化、校验失败回滚或非公开（草稿/下架/私密）报告均跳过；不向同组其他成员扇出 purge |
 
 #### 资讯入口（收口于 `src/services/briefings.js`）
 
@@ -182,10 +183,16 @@
 
 ### 4.6 全局开关、异步自动刷新与手工刷新契约
 
+#### 新增后台 POST 请求类型与 CSRF 防护契约
+
+- 三个新增后台 POST 入口（`POST /admin/settings/cloudflare`、`POST /admin/reports/:id/purge-cache`、`POST /admin/briefings/:id/purge-cache`）均为纯标准 URL 编码表单（`application/x-www-form-urlencoded`），不接受文件上传；
+- 因 `src/app.js` 的 `admin` `preHandler` 在 `req.isMultipart()` 为真时跳过令牌检查，三个新增入口均在路由入口（或路由级 `preHandler`）显式拒绝 `req.isMultipart()`，直接返回 HTTP `415`（`text/plain; charset=utf-8`，不走 `UserError` 以免被后台错误处理器转为 303 重定向），在任何设置写入、限流扣减、审计记录或 Cloudflare 调用之前终止；
+- 非 `multipart` 请求全部由 `admin` 公共 `preHandler` 统一强制校验管理员会话（401）、同源 `Origin`（403）与会话绑定 `_csrf` / `x-csrf-token`（403）；不扩大修改到其他存量后台路由。
+
 #### 全局开关（`meta.cloudflare_purge_enabled`）
 
 - 读取语义：`db.getMeta('cloudflare_purge_enabled') !== '0'`，无记录时默认开启（`true`）。
-- 路由：`POST /admin/settings/cloudflare`（位于 `admin` 子插件内，自动继承管理员会话、同源校验与 CSRF）。
+- 路由：`POST /admin/settings/cloudflare`（位于 `admin` 子插件内，拒绝 `multipart` 返回 `415`，其余请求由公共 `preHandler` 强制校验管理员会话、同源校验与 CSRF）。
   - 保存 `'1'` 或 `'0'` 到 `meta`；
   - 写入审计 `audit(actor, 'settings.cloudflare', '', { enabled })`；
   - 设置 `flash` 并 303 重定向至 `/admin/settings#cloudflare`。
@@ -204,7 +211,7 @@
 
 #### 手工刷新按钮与路由
 
-- **路由**（均注册在受保护 `admin` 子插件内，自动校验登录态、同源 `Origin` 与 `_csrf`；不接受任何客户端 URL 参数）：
+- **路由**（均注册在受保护 `admin` 子插件内，显式拒绝 `multipart` 返回 `415`，其余请求由公共 `preHandler` 强制校验登录态、同源 `Origin` 与 `_csrf`；不接受任何客户端 URL 参数）：
   - `POST /admin/reports/:id/purge-cache` → 303 重定向至 `/admin/reports/:id`
   - `POST /admin/briefings/:id/purge-cache` → 303 重定向至 `/admin/briefings/:id`
 - **执行顺序与状态区分**：
@@ -231,10 +238,10 @@
 | Issue 验收条件 | 自动化测试文件与用例覆盖点 |
 |---|---|
 | **Purge 封装与协议契约** | `test/cloudflare-purge.test.js`：验证 `POST .../zones/<zoneId>/purge_cache`、`Authorization: Bearer`、`{"files":[...]}` 请求格式；仅基于 `trustedSiteOrigin(PUBLIC_URL)` 生成绝对 URL（拒绝非法 `PUBLIC_URL`、相对穿越路径、请求 `Host`）；去重与 31/65 条自动按 ≤30 分批；仅 `success === true` 判成功（覆盖 HTTP 200 + `success: false`、非 JSON、401/403/429/500、网络错误、超时中止）；验证异常摘要截断且绝不含 Token 与 `Authorization`；验证多批中途失败即止并如实报告 `purged/requested` |
-| **报告全路径与快照并集** | `test/cloudflare-cache.test.js`：通过 `buildApp` 端到端覆盖全部报告入口——后台 `drafts/:id/commit`（新发/更新生效 vs `stage` 暂存不触发）、`promote`、`restore`、`versions/:id/delete`（删公开历史触发 vs 删隐藏/暂存不触发）、`versions/:id/visibility`、`reports/:id/history`、`rescan/:id/apply`（有变更触发 vs 无变更不触发）、`reports/:id/status`、`reports/:id/delete`、`reports/:id`（改 slug 清理新旧两套、公开↔私密、改元数据）、CLI `/api/v1/publish`（直发触发 vs 202 待审不触发）、CLI `/api/v1/reports/:slug/status`、`POST /admin/topics/:id/publish`（已关联报告上架触发）、`/mcp/reports`（自动上架触发 vs 待审不触发）；验证 `/r/<slug>`、`/r/<slug>/raw.md`、当前序号 `/r/<slug>/v/<cur_seq>/raw.md` 及公开历史 `/r/<slug>/v/<seq>` 与对应 `raw.md` 均完整进入集合（含中文 slug 编码）；验证草稿与私密内部编辑前后均非公开时不触发 |
+| **报告全路径与快照并集** | `test/cloudflare-cache.test.js`：通过 `buildApp` 端到端覆盖全部报告入口——后台 `drafts/:id/commit`（新发/更新生效 vs `stage` 暂存不触发；携带 `meta.group` 时提交后仅触发 1 次去重刷新且回滚不触发）、`promote`、`restore`、`versions/:id/delete`（删公开历史触发 vs 删隐藏/暂存不触发）、`versions/:id/visibility`、`reports/:id/history`、`rescan/:id/apply`（有变更触发 vs 无变更不触发）、`reports/:id/status`、`reports/:id/delete`、`reports/:id`（改 slug 清理新旧两套、公开↔私密、改元数据）、单篇分组变更（`POST /admin/reports/:id/group` 加入/改序/设主报告/移出、`POST /admin/groups/:id/add`、`POST /admin/groups/:id/remove/:rid`：公开报告触发当前页、`/raw.md`、当前序号 `raw.md` 及公开历史页；草稿/下架/私密报告跳过；重复移出未分组报告或目标分组不存在回滚跳过）、CLI `/api/v1/publish`（直发触发 vs 202 待审不触发）、CLI `/api/v1/reports/:slug/status`、`POST /admin/topics/:id/publish`（已关联报告上架触发）、`/mcp/reports`（自动上架触发 vs 待审不触发）；验证 `/r/<slug>`、`/r/<slug>/raw.md`、当前序号 `/r/<slug>/v/<cur_seq>/raw.md` 及公开历史 `/r/<slug>/v/<seq>` 与对应 `raw.md` 均完整进入集合（含中文 slug 编码）；验证草稿与私密内部编辑前后均非公开时不触发 |
 | **资讯全路径覆盖** | `test/cloudflare-cache.test.js`：覆盖资讯手动 `publish`、MCP `/mcp/briefings` 与 HTTP `/briefings-api/v1/briefings` 自动上架、`adopt`（已上架替换或勾选上架触发 vs 未上架仅采用不触发）、`restoreVersion`（已上架触发 vs 未上架不触发）、`correctDate`（已上架触发 vs 未上架不触发）、`unpublish`、`delete`；验证未公开候选 `edit`/`reject`/待审接收/`reviewVersion` 不触发 |
-| **全局开关与状态区分** | `test/cloudflare-cache.test.js`：验证 `meta` 无记录时默认开启；`POST /admin/settings/cloudflare` 校验会话/同源/CSRF、切换开关并写审计；关闭后自动触发 0 次调用 `fetch`、手工按钮不调 `fetch` 且 `flash` 明确提示“已关闭”；凭据或 `PUBLIC_URL` 缺失时设置页显示“未配置”且不含凭据明文，自动与手工操作均明确记录/提示“未配置”且与“调用失败”区分，主业务均正常成功 |
-| **手工按钮与非阻断性** | `test/cloudflare-cache.test.js`：验证报告/资讯详情页手工路由校验未登录（401）、跨源 Origin（403）、缺失/错误 CSRF（403）、不存在 ID（404）；验证忽略客户端传入的任意 URL 字段；验证对刚下架/改私密报告与刚下架/删除资讯可兜底派生规范 URL 清理；验证连续点击触发 `createThrottle` 短冷却限流并返回提示；验证同步返回成功条数/失败/超时 `flash` 并写入 `audit`；验证自动触发在 Cloudflare 挂起超时/429/500/抛出异常时主业务 HTTP/CLI/MCP 立即成功且不回滚、记录 `audit` 与日志且不泄露 Token |
+| **全局开关与状态区分** | `test/cloudflare-cache.test.js`：验证 `meta` 无记录时默认开启；`POST /admin/settings/cloudflare` 校验会话/同源/CSRF、拒绝同源已登录 `multipart/form-data`（缺失或错误 `_csrf` 均返回 `415` 且 `meta.cloudflare_purge_enabled` 不变）、切换开关并写审计；关闭后自动触发 0 次调用 `fetch`、手工按钮不调 `fetch` 且 `flash` 明确提示“已关闭”；凭据或 `PUBLIC_URL` 缺失时设置页显示“未配置”且不含凭据明文，自动与手工操作均明确记录/提示“未配置”且与“调用失败”区分，主业务均正常成功 |
+| **手工按钮与非阻断性** | `test/cloudflare-cache.test.js`：验证报告/资讯详情页手工路由校验未登录（401）、跨源 Origin（403）、缺失/错误 CSRF（403）、不存在 ID（404），以及同源已登录 `multipart/form-data` 缺失或错误 `_csrf` 返回 `415`（不扣减限流、不调用 Cloudflare、不写成功审计）；验证忽略客户端传入的任意 URL 字段；验证对刚下架/改私密报告与刚下架/删除资讯可兜底派生规范 URL 清理；验证连续点击触发 `createThrottle` 短冷却限流并返回提示；验证同步返回成功条数/失败/超时 `flash` 并写入 `audit`；验证自动触发在 Cloudflare 挂起超时/429/500/抛出异常时主业务 HTTP/CLI/MCP 立即成功且不回滚、记录 `audit` 与日志且不泄露 Token |
 | **部署配置与文档回归** | `test/deploy.test.js`：沿用现有假 `ssh` / 函数抽测模式，验证 `deploy.sh` 解析 `CLOUDFLARE_ZONE_ID` 与 `CLOUDFLARE_API_TOKEN` 的三种语义（未写保留、非空 `set_env ... quote` 且 stdout/stderr 不回显明文、显式空值 `KEY=` 清除服务器 `.env` 对应行）与非法字符拦截；验证 `deploy/deploy.env.example` 仅含占位符；实施阶段运行 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge` 全部通过 |
 
 ### 5.2 部署前人工核验项（无法由 CI 替代）
@@ -270,7 +277,7 @@
 - **无需数据库回滚**：本需求不修改数据库 schema（仍为 v29），仅在 `meta` 表可选写入 `cloudflare_purge_enabled` 键。若需紧急停用而不回滚代码，管理员可直接在 `/admin/settings#cloudflare` 关闭开关（即时生效，零重启）。
 - **代码/部署回滚**：可直接使用 `./deploy/deploy.sh rollback` 回退到上一版本镜像，旧版本忽略多余的环境变量与 `meta` 键，完全无破坏性副作用；如需彻底清除服务器 `.env` 中的凭据，可在 `deploy/deploy.env` 显式写 `CLOUDFLARE_ZONE_ID=` 与 `CLOUDFLARE_API_TOKEN=` 后部署。
 - **需维护者确认的假设与决策点**：
-  1. **全站级批量操作不做自动全站 purge**：如「更新历史识别」全局保存（`saveHistoryRules`）与「一键补充标签」（`autoTagReports`）可能影响全站大量报告，遵循 Issue「只覆盖本次变更对象，不做全站 purge」约束，不触发自动 purge（最长 300 秒自然过期，或对重点文章使用详情页手工按钮）。
+  1. **全站级与分组级批量操作不做自动全站/整组 purge**：单篇报告分组变更（`setReportGroup`）已纳入自动刷新；仅「更新历史识别」全局保存（`saveHistoryRules`）、「一键补充标签」（`autoTagReports`）以及分组批量操作（`saveGroup`、`reorderGroup`、`deleteGroup` 与同组其他成员的导航连带刷新）可能影响大量报告，遵循 Issue「只覆盖本次变更对象，不做全站 purge」约束，不触发自动 purge（最长 300 秒自然过期，或对重点文章使用详情页手工按钮）。
   2. **当前版本 `/r/:slug/v/:cur_seq/raw.md` 一并纳入清理**：核查 `src/app.js` 确认该路径对匿名请求可返回 `200` 公开缓存，故纳入快照与手工派生集合以消除遗漏。
   3. **手工按钮限流响应形式**：管理页手工按钮属于标准 HTML POST 表单，命中短冷却限流时按站点后台既有交互返回 `303` 重定向加 `flash` 警告提示（而非裸 429 文本页），同时不调用 Cloudflare 并写入审计。
 
@@ -293,4 +300,5 @@
 - `src/services/cloudflare-cache.js` 手工限流的具体冷却窗口与管理员每分钟上限数值（如单对象 10 秒 1 次、单管理员每分钟 20 次）以及测试时钟/窗口注入方式。
 - `buildApp` 测试注入参数命名（如 `cloudflareFetch`）与异步在途任务 `drain()` 辅助方法的具体挂接形式。
 - 报告与资讯详情页「刷新 Cloudflare 缓存」按钮在「已关闭 / 未配置」状态下的具体按钮提示文案与图标/样式微调（需保持点击后服务端明确 `flash` 提示、不静默假装成功）。
-- `src/services/store.js` 中 `deleteVersion`、`setVersionVisible`、`setReportHistory` 等非事务单写方法采集快照的代码组织方式（保证仅在写操作未抛错后触发回调）。
+- `src/services/store.js` 中 `deleteVersion`、`setVersionVisible`、`setReportHistory` 等非事务单写方法采集快照的代码组织方式（保证仅在写操作未抛错后触发回调），以及 `applyReportGroup` / 可选 `primary` 参数的内部签名设计。
+- 三个新增后台 POST 入口拒绝 `multipart` 请求的共享守卫辅助（如 `rejectMultipart` 路由级 `preHandler` 或入口判定）命名与位置。
