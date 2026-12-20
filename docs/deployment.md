@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.69.0 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.70.0 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-20；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
@@ -260,6 +260,69 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 `ACME_EMAIL` 可选，用于 ACME 账号联系与账号找回；Let's Encrypt 已于 2025 年停止发送到期提醒邮件（来源：Let's Encrypt 官方博客公告），所以建议定期执行 `./deploy/deploy.sh status` 或 `cert` 查看剩余天数，剩余不足 14 天时脚本会告警（正常情况下不会出现）。
 
+### 公开内容页缓存与 Cloudflare 规则
+
+公开报告内容页 `/r/:slug`（HTML 与 `Accept: text/markdown`）、已公开历史版本 `/r/:slug/v/:seq`、公开原文 `/r/:slug/raw.md` 与 `/r/:slug/v/:seq/raw.md`，以及公开资讯内容页 `/briefings/:slug`，在匿名访问且内容已上架公开时由源站输出：
+
+- `Cache-Control: public, max-age=300, must-revalidate`（5 分钟严格有界缓存，不设置 `stale-while-revalidate` 或 `stale-if-error`）；
+- 基于最终响应体计算的弱 `ETag: W/"<32 位十六进制>"`，支持 `GET`/`HEAD` 的 `If-None-Match` 条件请求并返回 `304 Not Modified`；
+- `Vary: Cookie`（`/r/` 报告内容页协商路由为 `Vary: Accept, Cookie`），隔离同一浏览器匿名与管理员/解锁会话；
+- 私密、未上架、未公开历史版本、管理员会话访问公开/私密内容、解锁页及解锁后的私密 HTML/Markdown/`raw.md`，以及五条内容路由的未找到/不可见 `404` 一律返回 `Cache-Control: private, no-store`，不输出 `ETag`、不参与 `304`；当前版本 `/r/:slug/v/:seq` 的 `302` 重定向返回 `no-store`（已有私有标记时保留 `private, no-store`）；紧急禁图期间含内联图的 `503` 返回 `no-store`（已有私有标记时保留 `private, no-store`）。
+
+**最大陈旧窗口**：报告或资讯下架、删除、隐藏历史版本后，旧公开内容在 CDN 与浏览器缓存中的最长陈旧窗口严格为 **300 秒（5 分钟）**；改为私密后最长陈旧窗口同样为 300 秒，匿名随后看到的是正常口令页（`200` + `private, no-store`，不含正文），而下架/删除/隐藏历史版本后为 `404` + `private, no-store`。到期后若源站不可达或返回 `503`，不得继续返回旧正文。
+
+Cloudflare 控制台需按以下配置（与源站 `private, no-store`、`Vary: Cookie` 形成源站、浏览器与边缘三层防线）：
+
+1. **Browser Cache TTL 与过期回退**：在 `Caching → Configuration → Browser Cache TTL` 设为 **Respect Existing Headers**，严禁改为 4 小时等固定时长（避免覆盖源站 `no-cache`、`no-store` 与 300 秒短 TTL）。关闭 **Always Online**（`Caching → Configuration → Always Online`），并确认未启用任何在源站不可达或返回 `5xx` 时继续提供过期缓存的回退策略；否则会绕过 `must-revalidate`，在下架、改私密或紧急禁图后继续返回旧副本。
+2. **Cache Rules（按从上到下生效；建议将 Bypass 规则置于缓存规则之前，并在规则 1 中同时排除）**：
+   - **规则 1（公开内容页按源站头缓存）**：匹配 `URI Path` 以 `/r/` 或 `/briefings/` 开头（`/briefings/` 带斜杠，天然排除 `/briefings` 列表页及其他后台、API、协议路径），**且** `Cookie` 不包含 `__Host-rs_sess=`、`rs_sess=`、`rs_u`，**且**当 `URI Path` 以 `/r/` 开头时 `Accept` 请求头不包含 `text/markdown`（大小写不敏感）。动作：`Cache eligibility = Eligible for cache`；`Edge TTL = Use cache-control header if present, bypass cache if not`（**严禁**选择忽略源站 `Cache-Control` 并强制覆盖 Edge TTL）；`Browser TTL = Respect origin`。
+   - **规则 2（内容页会话与解锁 Cookie Bypass）**：匹配 `URI Path` 以 `/r/` 或 `/briefings/` 开头，**且** `Cookie` 包含 `__Host-rs_sess=`、`rs_sess=` 或 `rs_u`（`rs_u` 覆盖单篇解锁 Cookie `rs_u<report_id>`）。动作：`Cache eligibility = Bypass cache`。必须限定在内容页路径：`rs_u<id>` 有效期 30 天且 `Path=/`，管理员会话最长 7 天且 `Path=/`；若全局按 Cookie Bypass，会连带绕过 `/static/*`、`/feed.xml`、`/sitemap.xml`、`/robots.txt` 等范围外资源，放大回源流量。
+   - **规则 3（报告内容页 Markdown 协商 Bypass）**：匹配 `URI Path` 以 `/r/` 开头（仅报告内容路由支持 `Accept: text/markdown`，不波及 `/briefings/`、首页或分组页），**且** `Accept` 请求头包含 `text/markdown`（不区分大小写，可用通配符 `*text/markdown*` 匹配完整头值）。动作：`Cache eligibility = Bypass cache`。
+   - **`Vary: Cookie` 与边缘缓存**：Cloudflare 常规套餐忽略 `Vary: Cookie`（仅 `Vary: *` 触发强制 Bypass），因此源站 `Vary: Cookie` 不会减少匿名用户的边缘共享缓存命中；它负责浏览器私有缓存隔离，规则 2 负责 CDN 共享缓存隔离，两者缺一不可。
+3. **手动清除**：需要立即失效特定 URL 时，在 Cloudflare 控制台 `Caching → Configuration → Custom Purge` 按具体 URL 手动清除；站点不配置 Cloudflare API 凭据或主动 Purge 服务。
+
+**部署后核验（使用匿名 GET/HEAD 与占位符，不要把正常口令页误判为 404）**：
+
+```bash
+# 1. 公开报告与公开资讯连续两次：期望 public, max-age=300, must-revalidate、ETag、Vary、
+#    cf-cache-status 由 MISS/EXPIRED 转为 HIT 且 age 增长（规则 1）
+curl -sI https://aisota.win/r/<公开slug> | grep -iE '^(http/|cache-control|etag|vary|cf-cache-status|age|content-type):'
+curl -sI https://aisota.win/r/<公开slug> | grep -iE '^(http/|cache-control|etag|vary|cf-cache-status|age|content-type):'
+curl -sI https://aisota.win/briefings/<公开slug> | grep -iE '^(http/|cache-control|etag|vary|cf-cache-status|age|content-type):'
+curl -sI https://aisota.win/briefings/<公开slug> | grep -iE '^(http/|cache-control|etag|vary|cf-cache-status|age|content-type):'
+
+# 2. Markdown 内容协商：HTML 已命中缓存后，Accept: text/markdown 应边缘 Bypass 且返回 text/markdown（规则 3）
+curl -sI -H 'Accept: text/markdown' https://aisota.win/r/<公开slug> | grep -iE '^(http/|cache-control|etag|vary|cf-cache-status|content-type):'
+
+# 3. 管理员 Cookie Bypass：先匿名访问命中，再带管理员 Cookie GET；期望 BYPASS、private, no-store、含管理员入口
+curl -sD - -o /tmp/admin-view.html -H 'Cookie: __Host-rs_sess=<管理员会话值>' https://aisota.win/r/<公开slug> | grep -iE '^(http/|cache-control|etag|cf-cache-status):'
+grep -q 'href="/admin"' /tmp/admin-view.html
+
+# 4. 私密报告三态（未解锁 / 已解锁 / 管理员）HTML 与 raw.md：全部用 GET 检查
+#    三态均期望 private, no-store 且无 ETag；匿名 HTML/raw.md 是口令页（200，含“访问口令”，不含正文 data-prose）
+curl -sD - -o /tmp/private-anon.html https://aisota.win/r/<私密slug> | grep -iE '^(http/|cache-control|etag|cf-cache-status):'
+grep -q '访问口令' /tmp/private-anon.html
+! grep -q 'data-prose' /tmp/private-anon.html
+curl -sD - -o /tmp/private-anon-raw.html https://aisota.win/r/<私密slug>/raw.md | grep -iE '^(http/|cache-control|etag|cf-cache-status):'
+grep -q '访问口令' /tmp/private-anon-raw.html
+! grep -q 'data-prose' /tmp/private-anon-raw.html
+curl -sD - -o /tmp/private-unlocked.html -H 'Cookie: rs_u<报告id>=<解锁值>' https://aisota.win/r/<私密slug> | grep -iE '^(http/|cache-control|etag|cf-cache-status):'
+curl -sD - -o /tmp/private-unlocked-raw.md -H 'Cookie: rs_u<报告id>=<解锁值>' https://aisota.win/r/<私密slug>/raw.md | grep -iE '^(http/|cache-control|etag|cf-cache-status):'
+curl -sD - -o /tmp/private-admin.html -H 'Cookie: __Host-rs_sess=<管理员会话值>' https://aisota.win/r/<私密slug> | grep -iE '^(http/|cache-control|etag|cf-cache-status):'
+curl -sD - -o /tmp/private-admin-raw.md -H 'Cookie: __Host-rs_sess=<管理员会话值>' https://aisota.win/r/<私密slug>/raw.md | grep -iE '^(http/|cache-control|etag|cf-cache-status):'
+
+# 5. 范围外资源不被路径受限 Bypass 误伤：携带解锁/管理员 Cookie 请求静态资源与订阅仍按原有 CDN 缓存
+curl -sI -H 'Cookie: rs_u<报告id>=<解锁值>' https://aisota.win/static/css/site.css | grep -iE '^(http/|cache-control|cf-cache-status|age):'
+curl -sI -H 'Cookie: __Host-rs_sess=<管理员会话值>' https://aisota.win/feed.xml | grep -iE '^(http/|cache-control|cf-cache-status|age):'
+
+# 6. Browser Cache TTL 未改写源站头：首页仍为 no-cache，后台仍为 no-store
+curl -sI https://aisota.win/ | grep -iE '^(http/|cache-control):'
+curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
+```
+
+- **同一浏览器会话切换**：在同一浏览器窗口先匿名打开公开报告 `/r/<公开slug>` 与公开资讯 `/briefings/<公开slug>`（确认响应含 `Vary: Cookie`），随后立即登录管理员并在 300 秒内重访相同 URL，确认浏览器未复用匿名缓存、请求经 Cloudflare Bypass 直达源站并返回 `private, no-store` 与管理员入口。
+- **陈旧窗口与访问控制变化**：将测试报告/资讯下架、删除或隐藏历史版本后等待至少 300 秒再匿名 GET，期望返回 `404` + `private, no-store`；改为私密后等待至少 300 秒匿名 GET，期望返回 `200` 口令页 + `private, no-store` 且不含正文（不是 404，也不是缓存失效失败）。紧急禁图期间，含图当前/历史原文的 `raw.md` 与 `Accept: text/markdown` 应返回 `503` + `no-store`（私有/管理员响应保留 `private, no-store`）。
+
 ## 5. 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -338,6 +401,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 ## 本文更新历史
 
+- 2026-12-20 · v1.70.0：新增公开报告与资讯内容页缓存策略的 Cloudflare 配置与人工核验步骤（Browser Cache TTL、Always Online、路径受限 Cookie/Accept Bypass、300 秒最大陈旧窗口与验证命令）。
 - 2026-12-18 · v1.67.1：新增 `GLOBAL_RATE_PER_MIN`（默认 1200）全站兜底限流配置说明；CI 与三工具流水线关闭 GitHub Actions 缓存访问以防不可信 PR 缓存投毒。
 - 2026-12-20 · v1.69.0：业务目录变更复用 `target_sha` 显式确认，未填时核对线上基线。
 - 2026-12-18 · v1.67.0：部署前新增独立只读 `precheck` 人工核验检查点（Issue「维护者预核验」段 Markdown 复选框结构化确认、Actions API 只读基线定位、显式强制跳过与审计留痕）；免部署自动关单前同样识别未确认项并保持 Issue 打开。

@@ -3,6 +3,7 @@ import { UserError } from '../services/store.js';
 import { safeEqual } from '../lib/auth.js';
 import { trustedSiteOrigin } from '../lib/site-url.js';
 import { BRIEFING_FILTER_LIMITS } from '../lib/briefing-filters.js';
+import { PRIVATE_NO_STORE, sendPublicCacheable } from '../lib/http-cache.js';
 import * as view from '../views/briefings.js';
 import { messagePage } from '../views/public.js';
 
@@ -92,7 +93,10 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
   const path = (id) => `/admin/briefings/${encodeURIComponent(id)}`;
   const go = (reply, url) => reply.redirect(url, 303);
   const adminContext = (req, reply) => { reply.header('Cache-Control', 'no-store'); return ctx(req, reply); };
-  const notFound = (req, reply) => sendHtml(reply, messagePage({ title: '简报不存在', message: '简报可能尚未上架或已下架。', assetVer: assetVer(), isAdmin: isAdmin(req) }), 404);
+  const notFound = (req, reply) => {
+    reply.header('Cache-Control', PRIVATE_NO_STORE);
+    return sendHtml(reply, messagePage({ title: '简报不存在', message: '简报可能尚未上架或已下架。', assetVer: assetVer(), isAdmin: isAdmin(req) }), 404);
+  };
   const origin = trustedSiteOrigin(config.publicUrl);
   const httpsOrigin = origin && new URL(origin).protocol === 'https:' ? origin : '';
   function connections(req, reply, created) {
@@ -109,7 +113,10 @@ export function createBriefingRoutes({ briefings, config, ctx, sendHtml, actor, 
     app.get('/briefings/:slug', async (req, reply) => {
       const b = briefings.getBySlug(req.params.slug, { publicOnly: true });
       if (!b || b.status !== 'published' || !b.current_version) return notFound(req, reply);
-      return sendHtml(reply, view.briefingPage({ briefing: b, topicsOpen: topicsOpen(), assetVer: assetVer(), isAdmin: isAdmin(req) }));
+      return sendPublicCacheable(reply, req, {
+        contentType: 'text/html; charset=utf-8',
+        body: view.briefingPage({ briefing: b, topicsOpen: topicsOpen(), assetVer: assetVer(), isAdmin: isAdmin(req) }),
+      });
     });
   }
   function registerAdmin(admin) {

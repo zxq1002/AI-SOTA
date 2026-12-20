@@ -36,6 +36,9 @@ import { createSubscriptionRoutes } from './routes/subscriptions.js';
 import { trustedSiteOrigin, canonicalUrl } from './lib/site-url.js';
 import { robotsTxt } from './lib/robots.js';
 import { prefersMarkdown, linkHeader } from './lib/negotiate.js';
+import {
+  PRIVATE_NO_STORE, NO_STORE, appendVary, sendPublicCacheable,
+} from './lib/http-cache.js';
 import { createBriefingStore } from './services/briefings.js';
 import { createBriefingOAuth } from './services/briefing-oauth.js';
 import { createReportOAuth } from './services/report-oauth.js';
@@ -163,7 +166,8 @@ const SECURITY_DEFAULTS = {
 };
 
 // mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
-export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride }) {
+// assetVersion：测试时可注入固定值或取值函数；未传入时按静态资源内容计算（开发环境每次请求重算）
+export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride }) {
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
   const store = createStore(db, { localConfig: readLocalConfig(config.localConfigPath), maxUploadMB: config.maxUploadMB });
@@ -218,8 +222,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   const searchThrottle = createThrottle({ max: config.searchRatePerMin });
   const allowList = buildAllowList(config.adminAllowedIps);
   // 静态资源版本号：生产环境启动时计算一次；开发环境每次请求重新计算，改完样式刷新即生效
-  let assetVer = computeAssetVersion();
-  const devAssets = process.env.NODE_ENV !== 'production';
+  const injectedAssetVer = () => {
+    const value = typeof assetVersionOverride === 'function' ? assetVersionOverride() : assetVersionOverride;
+    return String(value ?? '1');
+  };
+  let assetVer = assetVersionOverride !== undefined ? injectedAssetVer() : computeAssetVersion();
+  const devAssets = assetVersionOverride === undefined && process.env.NODE_ENV !== 'production';
   const startedAt = new Date().toISOString();
 
   const CSP = buildCsp(config);
@@ -420,11 +428,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     if (privateArea) reply.header('Cache-Control', 'no-store');
     // 页面（HTML 与按 Accept 协商的 Markdown）默认每次重新验证；需要更严格的路由自行设置 private, no-store
     else if ((type.startsWith('text/html') || type.startsWith('text/markdown')) && !reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
-    // 按 Accept 协商的页面：缓存须区分 HTML 与 Markdown 两种表示
-    if (req.negotiated) {
-      const vary = String(reply.getHeader('Vary') || '');
-      if (!/(^|,)\s*accept\s*(,|$)/i.test(vary)) reply.header('Vary', vary ? `${vary}, Accept` : 'Accept');
-    }
+    // 按 Accept 协商的页面：缓存须区分 HTML 与 Markdown 两种表示（保留已写入的 Cookie）
+    if (req.negotiated) appendVary(reply, ['Accept']);
     // Link 响应头（RFC 8288）：公开页面声明 Markdown 表示、RSS 与 sitemap，代理无需解析 HTML 即可发现
     if (!privateArea && (type.startsWith('text/html') || type.startsWith('text/markdown'))) {
       const origin = trustedSiteOrigin(config.publicUrl);
@@ -432,7 +437,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
         req.alternate,
         { href: '/feed.xml', rel: 'alternate', type: 'application/rss+xml' },
         origin ? { href: '/sitemap.xml', rel: 'sitemap' } : null,
-        reply.statusCode === 200 ? req.canonical : null,
+        reply.statusCode === 200 || reply.statusCode === 304 ? req.canonical : null,
       ]));
     }
     return payload;
@@ -445,7 +450,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
   app.addHook('onRequest', async (req, reply) => {
     const url = req.url;
-    if (devAssets && !url.startsWith('/static/')) assetVer = computeAssetVersion();
+    if (assetVersionOverride !== undefined) assetVer = injectedAssetVer();
+    else if (devAssets && !url.startsWith('/static/')) assetVer = computeAssetVersion();
     const isAdminArea = url.startsWith('/admin') || url.startsWith('/api/');
     // 后台与发布接口的来源白名单：不在名单内一律按不存在处理
     if (isAdminArea && allowList && !allowList.check(req.ip)) {
@@ -586,12 +592,12 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     onPendingReview: reportPendingNotifier,
     onPublished: reportChanged });
 
-  // 访问控制：未上架仅管理员可见；私密需口令
+  // 访问控制：未上架仅管理员可见；私密需口令；管理员会话下的报告内容一律不进入共享缓存
   function resolveReport(req, reply) {
     const report = store.getReportBySlug(req.params.slug);
     if (!report || !report.current_version_id) return { stop: true };
     if (report.status !== 'published' && !req.admin) return { stop: true };
-    if (report.visibility === 'private' || report.status !== 'published') reply.header('Cache-Control', 'private, no-store');
+    if (req.admin || report.visibility === 'private' || report.status !== 'published') reply.header('Cache-Control', PRIVATE_NO_STORE);
     if (report.visibility === 'private' && !req.admin && !isUnlocked(req, report)) {
       sendHtml(reply, pub.unlockPage({ report, assetVer }));
       return { stop: true, handled: true };
@@ -601,6 +607,17 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
   function notFound(reply, req) {
     return sendHtml(reply, pub.messagePage({ title: '页面不存在', message: '链接可能已失效，或报告已下架。', assetVer, isAdmin: !!req.admin }), 404);
+  }
+
+  // 内容路由专用 404：不改变其他页面共用的 notFound，确保内容页的未找到/未公开分支不进入共享缓存
+  function contentNotFound(reply, req) {
+    reply.header('Cache-Control', PRIVATE_NO_STORE);
+    return notFound(reply, req);
+  }
+
+  function setNoStore(reply) {
+    const existing = String(reply.getHeader('Cache-Control') || '');
+    if (!/(?:^|,)\s*(?:private|no-store)\b/i.test(existing)) reply.header('Cache-Control', NO_STORE);
   }
 
   // 报告页的关联分组信息：组内只列读者可见的报告（管理员预览时列全部）
@@ -642,35 +659,44 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   app.get('/r/:slug', async (req, reply) => {
     const r = resolveReport(req, reply);
     if (r.handled) return reply;
-    if (r.stop) return notFound(reply, req);
+    if (r.stop) return contentNotFound(reply, req);
     const version = store.getVersionById(r.report.current_version_id);
     const md = `/r/${encodeURIComponent(r.report.slug)}/raw.md`;
-    if (negotiateReport(req, md)) return sendMarkdown(reply, r.report, version, { inline: true });
-    return sendHtml(reply, pub.reportPage({
-      report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
-      isHistory: false, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
-      hiddenSections: req.admin ? hiddenOf(version) : [], subscribe: subRoutes.boxState(req, r.report, false),
-    }));
+    if (negotiateReport(req, md)) return sendMarkdown(req, reply, r.report, version, { inline: true });
+    return sendPublicCacheable(reply, req, {
+      contentType: 'text/html; charset=utf-8',
+      body: pub.reportPage({
+        report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
+        isHistory: false, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
+        hiddenSections: req.admin ? hiddenOf(version) : [], subscribe: subRoutes.boxState(req, r.report, false),
+      }),
+    });
   });
 
   app.get('/r/:slug/v/:seq', async (req, reply) => {
     const r = resolveReport(req, reply);
     if (r.handled) return reply;
-    if (r.stop) return notFound(reply, req);
+    if (r.stop) return contentNotFound(reply, req);
     const version = store.getVersion(r.report.id, req.params.seq);
-    if (!version) return notFound(reply, req);
-    if (version.id === r.report.current_version_id) return reply.redirect(`/r/${encodeURIComponent(r.report.slug)}`);
-    if (!version.public_visible && !req.admin) return notFound(reply, req);
-    // 未向读者公开的历史版本只有管理员可见：不得进入任何共享缓存（no-cache 仍允许共享缓存存储）
-    if (!version.public_visible) reply.header('Cache-Control', 'private, no-store');
-    if (negotiateReport(req, `/r/${encodeURIComponent(r.report.slug)}/v/${version.seq}/raw.md`)) {
-      return sendMarkdown(reply, r.report, version, { inline: true });
+    if (!version) return contentNotFound(reply, req);
+    if (version.id === r.report.current_version_id) {
+      setNoStore(reply);
+      return reply.redirect(`/r/${encodeURIComponent(r.report.slug)}`);
     }
-    return sendHtml(reply, pub.reportPage({
-      report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
-      isHistory: true, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
-      hiddenSections: req.admin ? hiddenOf(version) : [],
-    }));
+    if (!version.public_visible && !req.admin) return contentNotFound(reply, req);
+    // 未向读者公开的历史版本只有管理员可见：不得进入任何共享缓存
+    if (!version.public_visible) reply.header('Cache-Control', PRIVATE_NO_STORE);
+    if (negotiateReport(req, `/r/${encodeURIComponent(r.report.slug)}/v/${version.seq}/raw.md`)) {
+      return sendMarkdown(req, reply, r.report, version, { inline: true });
+    }
+    return sendPublicCacheable(reply, req, {
+      contentType: 'text/html; charset=utf-8',
+      body: pub.reportPage({
+        report: r.report, version, versions: store.publicVersions(r.report.id), isAdmin: !!req.admin,
+        isHistory: true, canDownload: true, assetVer, ...groupContext(r.report, !!req.admin),
+        hiddenSections: req.admin ? hiddenOf(version) : [],
+      }),
+    });
   });
 
   // 版本记录的前台已隐藏章节（管理员提示用）
@@ -689,40 +715,41 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return false;
   }
 
-  // 报告原文：下载接口作为附件，内容协商时内联返回。私密或未上架报告已由 resolveReport 设为 private, no-store，不得被覆盖
-  function sendMarkdown(reply, report, version, { inline = false } = {}) {
+  // 报告原文：下载接口作为附件，内容协商时内联返回。私密、未上架或管理员响应已由 resolveReport 设为 private, no-store，不得被覆盖
+  function sendMarkdown(req, reply, report, version, { inline = false } = {}) {
     // 紧急禁图期间，包含内联图的历史/当前原文也不得经下载或内容协商绕过缓存禁图。
     const policy = store.inlineImagePolicy();
     if (!policy.enabled && inspectMarkdownInlineImages(version.content, { firstOnly: true }).hasImages) {
-      reply.header('Cache-Control', 'no-store');
+      setNoStore(reply);
       return reply.code(503).type('text/plain; charset=utf-8').send('内联图片功能已停用，含内联图片的原文暂不可下载');
     }
     const name = `${report.slug}${version.label ? '-' + version.label : ''}.md`;
     reply.type('text/markdown; charset=utf-8');
     if (!inline) reply.header('Content-Disposition', `attachment; filename="report.md"; filename*=UTF-8''${encodeURIComponent(name)}`);
-    if (!reply.getHeader('Cache-Control')) reply.header('Cache-Control', 'no-cache');
-    return reply.send(version.content);
+    return sendPublicCacheable(reply, req, { contentType: 'text/markdown; charset=utf-8', body: version.content });
   }
 
   app.get('/r/:slug/raw.md', async (req, reply) => {
     const r = resolveReport(req, reply);
     if (r.handled) return reply;
-    if (r.stop) return notFound(reply, req);
+    if (r.stop) return contentNotFound(reply, req);
     if (r.report.status === 'published' && r.report.visibility === 'public') {
       const href = canonicalUrl(config.publicUrl, `/r/${encodeURIComponent(r.report.slug)}`);
       if (href) req.canonical = { href, rel: 'canonical' };
     }
-    return sendMarkdown(reply, r.report, store.getVersionById(r.report.current_version_id));
+    return sendMarkdown(req, reply, r.report, store.getVersionById(r.report.current_version_id));
   });
 
   app.get('/r/:slug/v/:seq/raw.md', async (req, reply) => {
     const r = resolveReport(req, reply);
     if (r.handled) return reply;
-    if (r.stop) return notFound(reply, req);
+    if (r.stop) return contentNotFound(reply, req);
     const version = store.getVersion(r.report.id, req.params.seq);
-    if (!version || (!version.public_visible && !req.admin && version.id !== r.report.current_version_id)) return notFound(reply, req);
-    if (!version.public_visible && version.id !== r.report.current_version_id) reply.header('Cache-Control', 'private, no-store');
-    return sendMarkdown(reply, r.report, version);
+    if (!version || (!version.public_visible && !req.admin && version.id !== r.report.current_version_id)) {
+      return contentNotFound(reply, req);
+    }
+    if (!version.public_visible && version.id !== r.report.current_version_id) reply.header('Cache-Control', PRIVATE_NO_STORE);
+    return sendMarkdown(req, reply, r.report, version);
   });
 
   app.post('/r/:slug/unlock', async (req, reply) => {

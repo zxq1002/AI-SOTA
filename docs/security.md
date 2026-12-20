@@ -1,6 +1,6 @@
 # 安全与敏感信息
 
-> 版本 v1.68.0 · 更新日期 2026-12-19 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.70.0 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 面向互联网的安全设计、报告内容的敏感信息检测与脱敏，以及代码仓库的去敏约束。讨论执行器的隔离与边界见[议题申请与讨论执行器 §6](discussion-worker.md#6-安全边界)。
 
@@ -24,7 +24,7 @@ flowchart LR
 | 方面 | 措施 |
 |---|---|
 | 内容安全 | Markdown 服务端渲染后按标签、属性白名单过滤；`class` 只允许渲染器自身产生的取值，`id` 只允许脚注格式、标题锚点，以及 `<a>` 上含连字符的作者锚点（含连字符的名称无法作为 JS 标识符访问，不会覆盖页面脚本的全局对象；页面保留 ID 一律去掉），正文无法借用站点样式伪造页面元素；链接只允许 http、https、mailto，新窗口链接强制 `noopener`；仅 `versions.allow_data_images = 1` 且当前策略允许时对 `img[src]` 放行 `data:`，且只接受 PNG/JPEG/WebP/GIF、校验 base64 与文件魔数并受单张/文档预算约束，`a[href]` 永不放行 `data:`；Mermaid 以 `securityLevel: strict` 渲染 ；报告开头的 front matter 只按 YAML（js-yaml 默认 schema，不构造函数等自定义类型）或 JSON 解析，其他语言（如 `---js`）一律不解析、按正文处理，任何写法都不会执行代码 |
-| 响应头 | CSP 禁止内联与第三方脚本（唯一可选例外：`CF_WEB_ANALYTICS=true` 时放行 Cloudflare Web Analytics 统计脚本）、禁止加载外部图片（避免读者 IP 泄露给第三方）；`X-Frame-Options`、`frame-ancestors` 防嵌入；COOP、CORP、`Permissions-Policy`、`nosniff`；后台、接口与私密报告页 `Cache-Control: no-store` |
+| 响应头 | CSP 禁止内联与第三方脚本（唯一可选例外：`CF_WEB_ANALYTICS=true` 时放行 Cloudflare Web Analytics 统计脚本）、禁止加载外部图片（避免读者 IP 泄露给第三方）；`X-Frame-Options`、`frame-ancestors` 防嵌入；COOP、CORP、`Permissions-Policy`、`nosniff`。后台、接口使用 `Cache-Control: no-store`。公开报告/资讯内容页（`/r/:slug`、公开历史版本 `/r/:slug/v/:seq`、公开 `raw.md`、`/briefings/:slug`）匿名公开 `200` 响应使用 `public, max-age=300, must-revalidate` 与基于最终响应体的弱 `ETag`（支持 `If-None-Match` → `304`），并输出 `Vary: Cookie`（报告协商路由为 `Vary: Accept, Cookie`）；私密、未上架、未公开历史版本、解锁页及解锁后的私密 HTML/Markdown/`raw.md`、管理员会话访问任何公开/私密内容与 `raw.md`，以及五条内容路由的全部 `404` 一律 `private, no-store` 且不输出 `ETag`、不参与 `304`。当前版本 `302` 与紧急禁图 `503` 显式不缓存（已有私有标记时保留 `private, no-store`）。Cloudflare 规则限定内容页路径对 `__Host-rs_sess=`、`rs_sess=`、`rs_u` Cookie 与 `/r/` 下 `Accept: text/markdown` 请求 Bypass Cache，关闭 Always Online 与过期错误回退，形成源站头、浏览器 `Vary: Cookie` 与边缘 Bypass 三层防线；下架、改私密、删除、隐藏历史版本后的最大陈旧窗口为 300 秒 |
 | 后台会话 | 服务端会话：Cookie 中只有签名的随机会话 ID，数据库只存其摘要；空闲 12 小时失效、最长 7 天；退出登录、修改密码、启用两步验证、退出所有设备即作废对应会话；设置页可查看并单独退出各会话；HTTPS 下 Cookie 名带 `__Host-` 前缀（HttpOnly、SameSite=Lax、Secure） |
 | 登录 | 用户名与密码恒定时间比较；scrypt（N=2¹⁵）存储，旧参数哈希登录后自动升级；按来源限流（IPv6 按 /64 归并，15 分钟 10 次）；登录表单校验同源；登录后跳转只允许站内后台路径 |
 | 账号修改 | 修改密码须输入当前密码，新密码需输入两遍且不得与当前密码相同（浏览器即时提示，服务端同样校验），成功与失败均写入操作记录（含失败原因）；用户名由部署配置 `ADMIN_USER` 指定，部署脚本校验格式（3–32 位字母、数字与 `. _ -`） |
@@ -38,7 +38,7 @@ flowchart LR
 | 执行器内部接口 | `/internal/worker/*` 只在设置 `DISCUSS_WORKER_TOKEN` 时存在，Bearer 令牌恒定时间比较，认证失败每来源 15 分钟 20 次；应用端口只绑定宿主机回环 `127.0.0.1:3080`，Caddy 对外请求 `/internal/` 一律返回 404 |
 | 讨论执行器 | 调度器与模型使用不同 UID，模型经 root 所有的限定启动器启动（no-new-privileges、过滤站点凭据），每次运行一个独立 cgroup 并整组回收，讨论目录逐级 `O_NOFOLLOW` 读写；边界与局限见[议题申请与讨论执行器 §6](discussion-worker.md#6-安全边界) |
 | Builder 隔离自测 | 自托管 Builder 保留零 `sudo` 与 `NoNewPrivileges=yes`，仅在托管准入与匿名 Actions REST/workflow 摘要复核通过后按 `systemd.socket` 激活宿主包装器；非特权只读子进程按白名单与 `O_NOFOLLOW` 采集普通文件，逐层排除凭据、报告和编辑器配置，Markdown 仅放行项目文档。通过隔离 Git + 禁重定向 raw HTTPS 核对主干锁后在 `--network=none`、无凭据只读容器内执行检查。OpenCode 保留原权限 deny 与 `shell` 关闭并只合入受控 `ai-sota-test` MCP；Codex 仅在会话进程以 `--ignore-user-config` 加唯一 `ai-sota-test` 的 `-c mcp_servers` 覆盖启动，保留 `workspace-write` 沙箱且不信任工作区配置；其桥接路径经 `-c` 传入，须在实机失败日志尾部核对 Codex 不回显整条 `-c` 键值。Antigravity 以分置的独立 0700 临时 HOME（仅软链接订阅令牌文件并隔离配置目录，不加载全局配置/插件；或沿用专用密钥环 D-Bus）与独立桥接目录启动 `agy acp --stdio --sandbox --include-default-customizations=false`，以 `session/new` 会话级 `mcpServers` 仅注入 `ai-sota-test` 并请求 eager 加载；`session/request_permission` 每次仅申请单次授权（`allow_once`），先拒绝 shell 与命令字段，再仅放行工作区内与 `FORBIDDEN_CODE_PATHS` 对齐的非受保护/非敏感路径编辑（`Target`/`Edits[].Target` 为源码文本；拒绝 `.github`/`.githooks`/`.gemini`/`.git`/`.agents*`、任意层级 `.env`/`.env.*`、`.sensitive-words`、`site.local.json`、`mcp_config.json`、`hooks.json`、`.tri-agent*`、`scripts/ci`、`deploy/deploy.env*`（`deploy/deploy.env.example` 例外）、`deploy/site.local.json*`、`node_modules`/`public/vendor`/`dist`/`data`/`backups`/`reports` 与工作区根自身，移删拒绝 `scripts`/`deploy`/`public` 等受保护目录）与精确结构化/完整工具名的 `ai-sota-test/builder_test`（拒绝近似名称、未知 MCP 与伪造 `rawInput`）；最终答复优先取最后一次工具调用后的 `agent_message_chunk` 段（末段为空时前段以空行分隔回退），失败日志对临时 HOME、桥接目录、套接字与令牌文件路径统一脱敏，结构化 RPC 错误优先于 stderr 分类并以独立 `acp_error` 事件记录（stderr 独立字段，避免 `run-agent.sh` 二次改写退出码），退出关闭会话并清理两处临时目录；不得以改写全局/工作区 `mcp_config.json`、放宽 shell/sandbox 或跳过权限参数替代。MCP 与桥接对凭据/路径不回显，独立保留两路输出尾部，诊断和清理错误均限长、脱敏并中和外部数据边界标记，系统日志只记结构化观测字段 |
-| 私密报告 | 口令至少 8 位，scrypt 存储；每来源 15 分钟 20 次失败，另有单篇报告跨所有来源每小时 60 次失败上限（防分布式猜测，达到时写入操作记录）；口令页不显示报告标题；解锁凭证与口令绑定，改口令即失效；不进入列表、搜索、订阅，页面带 `noindex` |
+| 私密报告 | 口令至少 8 位，scrypt 存储；每来源 15 分钟 20 次失败，另有单篇报告跨所有来源每小时 60 次失败上限（防分布式猜测，达到时写入操作记录）；口令页不显示报告标题；解锁凭证与口令绑定，改口令即失效；不进入列表、搜索、订阅，页面带 `noindex`；口令页、已解锁私有 HTML/Markdown/`raw.md`、未公开历史版本与管理员访问一律 `private, no-store` 且不输出 `ETag`，不进入共享缓存或条件请求校验 |
 | 短链接 | 短码随机生成（6 位、约 3.1×10¹⁰ 种组合），不用可遍历的自增 id；未上架、已下架报告的短链接对读者返回 404，不经跳转暴露链接标识；私密报告跳转后仍须口令；跳转响应 `private, no-store`，不进入共享缓存；分享卡片二维码在服务端生成为内联 SVG，不经第三方服务 |
 | 发布令牌 | 数据库只存 SHA-256 摘要，明文只在创建时显示一次，可随时吊销；发布命令在非本机明文 HTTP 地址上会提示风险 |
 | 自定义规则 | 用线性结构扫描器拒绝可变量词的嵌套重复、重复分支、反向引用等可能导致灾难性回溯的正则（Node 正则没有超时，卡住会拖垮站点），保留固定长度/固定次数规则兼容；校验与编译统一使用 `gu` 标志；已启用规则无法编译时阻断报告发布并提示具体规则 ID；自定义正则仅允许已认证管理员配置，并通过校验封装 `sanitizeRegex` 后构造 |
@@ -55,7 +55,7 @@ flowchart LR
 - 单张按 base64 解码后的实际字节数计，默认 1 MB；含图文档按完整 Markdown（含 front matter）UTF-8 字节数默认 5 MB，并按图片实际出现次数约束引用展开后的累计 URI 体积。三项上限均可在后台「设置 → 报告内联图片」调整并即时生效。
 - 只有后台上传/粘贴入口（`origin = web`）可携带图片；命令行 `/api/v1/publish`、报告发布 MCP、执行器回传与议题终稿送审拒绝含图正文。`versions.allow_data_images`（v29）默认 0，历史与非后台来源版本不会因升级重渲染而解锁图片。
 - 渲染在构造 HTML 前按预算有界剥离超限/非法图片；原始 HTML 的 `<img>` 由最终 `sanitize-html` 解析后的实际 `src` 统一复核 MIME、魔数与预算（Markdown 自产图片用每次渲染随机 nonce 区分，静态属性不可伪造），`a[href]` 永不接受 `data:`。敏感扫描按合法图片载荷区间分段进行，不消耗规则命中额度，字数/摘要/检索片段跳过 base64 载荷，避免误报与乱码。
-- 紧急情况下可用 `node src/tasks.js rerender --disable-inline-images` 持久停用内联图并重渲染；停用期间含图原文的下载与内容协商返回 503，且设置页无法重新启用。
+- 紧急情况下可用 `node src/tasks.js rerender --disable-inline-images` 持久停用内联图并重渲染；停用期间含图原文的下载与内容协商返回 503（匿名 `Cache-Control: no-store`，已有私有标记时保留 `private, no-store`，不输出 `ETag`），且设置页无法重新启用。
 
 ## 2. 敏感信息检测
 

@@ -63,16 +63,15 @@ const triad = () => raw('<span class="triad" aria-hidden="true"><i></i><i></i><i
 const catLabel = (key, size = 16) => html`${catIcon(catIconKey(key), { size, cls: 'meta-ico' })}${catName(key)}`;
 const hangIcon = (key) => html`<span class="hang-ico" title="${catName(key)}">${catIcon(catIconKey(key), { size: 22 })}</span>`;
 
-let tipSeq = 0;
 /**
  * 分类说明悬浮提示：鼠标悬停或键盘聚焦触发，触屏可点按 ⓘ
  * @param {string} kind discussion | external
  * @param {*} trigger 触发元素（通常是分类链接）
- * @param {object} o { align: 'right' }
+ * @param {object} o { align: 'right', id: 确定性元素 ID }
  */
 export function categoryTip(kind, trigger, o = {}) {
   if (!catDesc(kind)) return trigger;
-  const id = `tip-${kind}-${++tipSeq}`;
+  const id = o.id || `tip-${kind}`;
   const cons = isConsensus(kind);
   return html`<span class="tip-wrap">${trigger}<button type="button" class="tip-btn" aria-describedby="${id}" aria-label="${catName(kind)}是什么">说明</button><span class="tip ${o.align === 'right' ? 'right' : ''}" role="tooltip" id="${id}">
     <strong>${cons ? triad() : ''}${catName(kind)}</strong>${catDesc(kind)}
