@@ -596,6 +596,98 @@ ${mode}`], {
   assert.match(check('check_auto_deploy_inputs').stderr, /干净的工作区/);
 });
 
+test('Cloudflare 凭据格式在连接服务器前校验，示例配置仅含注释占位符', () => {
+  const example = readFileSync('deploy/deploy.env.example', 'utf8');
+  assert.match(example, /^# CLOUDFLARE_ZONE_ID=\s*$/m);
+  assert.match(example, /^# CLOUDFLARE_API_TOKEN=\s*$/m);
+  assert.doesNotMatch(example, /^\s*CLOUDFLARE_ZONE_ID=\S/m);
+  assert.doesNotMatch(example, /^\s*CLOUDFLARE_API_TOKEN=\S/m);
+  for (const [line, pattern] of [
+    ['CLOUDFLARE_ZONE_ID=bad/zone', /CLOUDFLARE_ZONE_ID 须为/],
+    ['CLOUDFLARE_ZONE_ID=bad zone', /CLOUDFLARE_ZONE_ID 须为/],
+    ["CLOUDFLARE_API_TOKEN=bad'token", /CLOUDFLARE_API_TOKEN 不能包含换行或单引号/],
+  ]) {
+    const result = checkConfig(line);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, pattern);
+    assert.ok(!`${result.stdout}${result.stderr}`.includes('TEST_SSH_REACHED'), '非法凭据须在连接服务器前拦截');
+  }
+});
+
+test('Cloudflare 凭据同步：未写保留、空值清除、非空字面写入且不回显明文', () => {
+  const sourceDeploy = (configExtra, scriptBody, envOverrides = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cf-deploy-'));
+    try {
+      const config = join(dir, 'deploy.env');
+      writeFileSync(config, `DEPLOY_HOST=test-server\nDOMAIN=:80\n${configExtra}\n`);
+      const log = join(dir, 'rsh.log');
+      const written = join(dir, 'written.log');
+      writeFileSync(log, '');
+      writeFileSync(written, '');
+      const harness = `set -- --config ${shellQuote(config)} --yes
+source ${shellQuote(resolve('deploy/deploy.sh'))}
+LOG=${shellQuote(log)}
+WRITTEN=${shellQuote(written)}
+ok() { printf 'OK %s\\n' "$*"; }
+warn() { printf 'WARN %s\\n' "$*" >&2; }
+rsh() {
+  local cmd="$*"
+  printf '%s\\n' "$cmd" >> "$LOG"
+  if [[ "$cmd" == *".env.new"* && "$cmd" == *"grep -v"* ]]; then
+    cat >> "$WRITTEN"
+  fi
+}
+${scriptBody}`;
+      // 不继承测试进程可能存在的真实 Cloudflare 环境变量；仅使用用例显式构造的父进程变量。
+      const env = { ...process.env, PUBLIC_URL: '', CHECK_URL: '' };
+      for (const key of ['CLOUDFLARE_ZONE_ID', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ZONE_ID_CLEAR', 'CLOUDFLARE_API_TOKEN_CLEAR']) delete env[key];
+      Object.assign(env, envOverrides);
+      const res = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000, env });
+      return {
+        status: res.status, stdout: res.stdout, stderr: res.stderr,
+        log: readFileSync(log, 'utf8'), written: readFileSync(written, 'utf8'),
+      };
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  };
+
+  // 配置文件缺行时，即使父进程导出了同名凭据与 CLEAR 标志也必须完整保留服务器 .env 且不回显
+  const parentZone = 'parent-zone-sentinel';
+  const parentToken = 'parent-token-sentinel';
+  const preserved = sourceDeploy('', 'sync_cloudflare_env', {
+    CLOUDFLARE_ZONE_ID: parentZone,
+    CLOUDFLARE_API_TOKEN: parentToken,
+    CLOUDFLARE_ZONE_ID_CLEAR: 'true',
+    CLOUDFLARE_API_TOKEN_CLEAR: 'true',
+  });
+  assert.equal(preserved.status, 0, preserved.stderr);
+  assert.ok(!preserved.log.trim(), '未写该行时不触碰服务器 .env');
+  assert.ok(!preserved.written, '未写该行时不写入继承的父进程值');
+  assert.ok(!preserved.stdout.includes(parentZone));
+  assert.ok(!preserved.stdout.includes(parentToken));
+  assert.ok(!preserved.stdout.includes('已同步'));
+  assert.ok(!preserved.stdout.includes('已清除'));
+
+  const literalToken = 'tok-$HOME-#1';
+  const written = sourceDeploy(`CLOUDFLARE_ZONE_ID=zone_abc\nCLOUDFLARE_API_TOKEN='${literalToken}'`, 'sync_cloudflare_env');
+  assert.equal(written.status, 0, written.stderr);
+  assert.match(written.stdout, /CLOUDFLARE_ZONE_ID=（已同步，不显示）/);
+  assert.match(written.stdout, /CLOUDFLARE_API_TOKEN=（已同步，不显示）/);
+  assert.ok(!written.stdout.includes('zone_abc'));
+  assert.ok(!written.stdout.includes(literalToken));
+  assert.equal(written.written.trim(), `CLOUDFLARE_ZONE_ID='zone_abc'\nCLOUDFLARE_API_TOKEN='${literalToken}'`);
+  assert.match(written.log, /grep -v '\^CLOUDFLARE_ZONE_ID='/);
+  assert.match(written.log, /grep -v '\^CLOUDFLARE_API_TOKEN='/);
+
+  const cleared = sourceDeploy('CLOUDFLARE_ZONE_ID=\nCLOUDFLARE_API_TOKEN=clear-me-token', 'sync_cloudflare_env');
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.match(cleared.stdout, /已清除服务器上的 CLOUDFLARE_ZONE_ID/);
+  assert.match(cleared.stdout, /CLOUDFLARE_API_TOKEN=（已同步，不显示）/);
+  assert.ok(!cleared.stdout.includes('clear-me-token'));
+  assert.equal(cleared.written.trim(), "CLOUDFLARE_API_TOKEN='clear-me-token'");
+  assert.match(cleared.log, /grep -Ev '\^\[\[:space:\]\]\*CLOUDFLARE_ZONE_ID\[\[:space:\]\]\*='/);
+  assert.doesNotMatch(cleared.log, /grep -Ev '\^\[\[:space:\]\]\*CLOUDFLARE_API_TOKEN/);
+});
+
 test('自动部署从运行镜像读取已部署提交，目标已上线时跳过维护与重复切换', () => {
   const revision = 'a'.repeat(40);
   const probe = (imageRevision, range) => spawnSync('bash', ['-uc', `set -e

@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.71.0 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.72.0 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-20；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
@@ -269,7 +269,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 - `Vary: Cookie`（`/r/` 报告内容页协商路由为 `Vary: Accept, Cookie`），隔离同一浏览器匿名与管理员/解锁会话；
 - 私密、未上架、未公开历史版本、管理员会话访问公开/私密内容、解锁页及解锁后的私密 HTML/Markdown/`raw.md`，以及五条内容路由的未找到/不可见 `404` 一律返回 `Cache-Control: private, no-store`，不输出 `ETag`、不参与 `304`；当前版本 `/r/:slug/v/:seq` 的 `302` 重定向返回 `no-store`（已有私有标记时保留 `private, no-store`）；紧急禁图期间含内联图的 `503` 返回 `no-store`（已有私有标记时保留 `private, no-store`）。
 
-**最大陈旧窗口**：报告或资讯下架、删除、隐藏历史版本后，旧公开内容在 CDN 与浏览器缓存中的最长陈旧窗口严格为 **300 秒（5 分钟）**；改为私密后最长陈旧窗口同样为 300 秒，匿名随后看到的是正常口令页（`200` + `private, no-store`，不含正文），而下架/删除/隐藏历史版本后为 `404` + `private, no-store`。到期后若源站不可达或返回 `503`，不得继续返回旧正文。
+**最大陈旧窗口**：报告或资讯下架、删除、隐藏历史版本后，若主动 Cloudflare 缓存刷新未配置、已关闭或调用失败，旧公开内容在 CDN 与浏览器缓存中的最长陈旧窗口仍严格为 **300 秒（5 分钟）**；主动刷新成功时边缘旧副本会立即失效。改为私密后最长陈旧窗口同样为 300 秒，匿名随后看到的是正常口令页（`200` + `private, no-store`，不含正文），而下架/删除/隐藏历史版本后为 `404` + `private, no-store`。到期后若源站不可达或返回 `503`，不得继续返回旧正文。
 
 Cloudflare 控制台需按以下配置（与源站 `private, no-store`、`Vary: Cookie` 形成源站、浏览器与边缘三层防线）：
 
@@ -279,7 +279,13 @@ Cloudflare 控制台需按以下配置（与源站 `private, no-store`、`Vary: 
    - **规则 2（内容页会话与解锁 Cookie Bypass）**：匹配 `URI Path` 以 `/r/` 或 `/briefings/` 开头，**且** `Cookie` 包含 `__Host-rs_sess=`、`rs_sess=` 或 `rs_u`（`rs_u` 覆盖单篇解锁 Cookie `rs_u<report_id>`）。动作：`Cache eligibility = Bypass cache`。必须限定在内容页路径：`rs_u<id>` 有效期 30 天且 `Path=/`，管理员会话最长 7 天且 `Path=/`；若全局按 Cookie Bypass，会连带绕过 `/static/*`、`/feed.xml`、`/sitemap.xml`、`/robots.txt` 等范围外资源，放大回源流量。
    - **规则 3（报告内容页 Markdown 协商 Bypass）**：匹配 `URI Path` 以 `/r/` 开头（仅报告内容路由支持 `Accept: text/markdown`，不波及 `/briefings/`、首页或分组页），**且** `Accept` 请求头包含 `text/markdown`（不区分大小写，可用通配符 `*text/markdown*` 匹配完整头值）。动作：`Cache eligibility = Bypass cache`。
    - **`Vary: Cookie` 与边缘缓存**：Cloudflare 常规套餐忽略 `Vary: Cookie`（仅 `Vary: *` 触发强制 Bypass），因此源站 `Vary: Cookie` 不会减少匿名用户的边缘共享缓存命中；它负责浏览器私有缓存隔离，规则 2 负责 CDN 共享缓存隔离，两者缺一不可。
-3. **手动清除**：需要立即失效特定 URL 时，在 Cloudflare 控制台 `Caching → Configuration → Custom Purge` 按具体 URL 手动清除；站点不配置 Cloudflare API 凭据或主动 Purge 服务。
+**主动清理（可选，Purge by URL）**：发布、更新、暂存版本上线、恢复/删除公开历史版本、调整公开可见性、变更分组/顺序/主报告、全量脱敏复查生效、上下架、删除、改 slug/可见性或元数据，以及资讯自动/人工上架、采用新版本、恢复版本、更正归属日、下架与删除落库后，源站会按变更前后公开 URL 快照的并集异步调用 Cloudflare `POST /client/v4/zones/<ZONE_ID>/purge_cache`（Bearer API Token，`{"files":[...]}`，仅 `success === true` 视为成功，单批最多 30 条 URL、单批 5 秒超时）。报告清理范围为 `/r/<slug>`、`/r/<slug>/raw.md`、当前序号 `/r/<slug>/v/<cur_seq>/raw.md` 及所有公开历史版本的 `/v/<seq>` 与对应 `raw.md`；资讯清理 `/briefings/<slug>`。所有 URL 只由有效 `PUBLIC_URL` 与服务端对象派生，绝不采用请求 `Host`/`Referer` 或表单输入。
+
+1. **服务器配置**：在 Cloudflare 控制台为目标站点创建仅具 **Zone → Cache Purge → Purge** 权限的 API Token（禁止使用 Global API Key），将 `CLOUDFLARE_ZONE_ID` 与 `CLOUDFLARE_API_TOKEN` 写入服务器 `.env`（或本机 `deploy/deploy.env` 后重新部署同步）；令牌仅保存在服务器环境，不会入库、回显或出现在审计/日志中，也不允许在后台编辑。`deploy/deploy.env.example` 仅提供注释占位符；与 `PUSHPLUS_TOKEN` 相同，未写该行保留服务器现有值，显式写成 `CLOUDFLARE_ZONE_ID=` / `CLOUDFLARE_API_TOKEN=` 才清除，非空值以单引号按字面同步且终端不回显。
+2. **全局开关与手工刷新**：后台「设置 → Cloudflare 缓存刷新」提供默认开启的全局开关（数据库 `meta.cloudflare_purge_enabled` 无记录时视为开启），同时以只读徽章显示凭据“已配置/未配置”及缺失项。关闭后自动流程不调用 Cloudflare、手工按钮返回“已关闭”提示；凭据缺失或 `PUBLIC_URL` 无效时明确提示“未配置”，不发起网络请求。报告与资讯详情页各有「刷新 Cloudflare 缓存」POST 按钮（管理员会话、同源、CSRF 与短冷却限流），支持对刚下架、改为私密或已删除资讯按对象 ID 兜底清理；操作结果以 `flash` 明确展示成功条数、失败或超时原因，并写入审计 `cloudflare.purge.manual` 与服务日志（日志/审计永不包含 Token、`Authorization`）。
+3. **非阻断与剩余窗口**：自动刷新在主业务事务提交后异步执行并仅在全局开关开启时触发，Cloudflare 超时、429/5xx、无效 Token 或未配置均不阻断/回滚主发布、MCP、CLI 或后台操作，失败信息脱敏截断后记入审计 `cloudflare.purge.auto` 与服务日志。全站级/分组级批量维护（如全局历史词表、批量补标签、分组顺序与删除分组）不做全站或整组扇出清理，最长仍依赖 300 秒缓存过期。Cloudflare 控制台仍需按下述规则配置；Purge by URL 只清边缘缓存，不清理浏览器本地缓存，浏览器侧时效继续由 `Cache-Control`/`ETag` 决定。
+
+**部署后验证**：配置凭据并开启开关后，对一篇含公开历史版本与 `/raw.md` 的测试报告及一篇测试资讯命中边缘缓存（`cf-cache-status: HIT`），依次执行更新、下架、删除，确认对应 URL 的 `cf-cache-status` 与内容在数秒内刷新且旧内容不再命中；在设置页关闭开关后重复发布与手工按钮，确认不发起 purge 且明确提示“已关闭”；重新开启后点击详情页手工按钮，确认 `flash` 成功条数、短冷却限流与 `/admin/audit` 记录正常。
 
 **部署后核验（使用匿名 GET/HEAD 与占位符，不要把正常口令页误判为 404）**：
 
@@ -343,6 +349,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 | `SESSION_IDLE_HOURS` / `SESSION_MAX_DAYS` | 12 / 7 | 后台会话空闲超时与最长有效期 |
 | `TRUST_PROXY` | `loopback,uniquelocal` | 可信反向代理的地址或网段（逗号分隔，支持 `loopback`、`uniquelocal` 等名称）：只采信来自这些地址的 `X-Forwarded-*`。应用端口只在容器网络内可达，默认值即信任 Caddy。Fastify 5.12 起纯跳数不再信任任何代理，填 `true` 或数字时按默认网段处理；填 `false` 则不信任任何代理 |
 | `CF_WEB_ANALYTICS` | false | 放行 Cloudflare Web Analytics 自动注入的统计脚本（`static.cloudflareinsights.com`），用于观察各地区访问性能；统计数据回传本站 `/cdn-cgi/rum`。需域名经 Cloudflare 代理并在其控制台开启 Web Analytics。也可在 `deploy/deploy.env` 中设置，部署时同步 |
+| `CLOUDFLARE_ZONE_ID` / `CLOUDFLARE_API_TOKEN` | 空 | 主动清理 Cloudflare 边缘缓存的凭据（Purge by URL）：目标站点 Zone ID 与仅授予目标站点 `Zone → Cache Purge → Purge` 权限的 API Token（禁止 Global API Key；非空值不能包含换行或单引号）。两者与有效的 `PUBLIC_URL` 均就绪才调用 API；Token 仅从服务器环境变量读取，不入库、不回显、不出现在审计/日志，也不可在后台编辑；未配置时自动与手工刷新均明确提示“未配置”且不发起请求。可在 `deploy/deploy.env` 中设置并同步：未写保留服务器现有值，显式写成 `CLOUDFLARE_ZONE_ID=` / `CLOUDFLARE_API_TOKEN=` 清除，非空值以单引号按字面写入且不回显明文；后台「设置 → Cloudflare 缓存刷新」可随时关闭自动与手工刷新 |
 | `PUBLIC_RATE_PER_MIN` / `SEARCH_RATE_PER_MIN` / `GLOBAL_RATE_PER_MIN` | 240 / 30 / 1200 | 公开页面、搜索与全站兜底每来源每分钟请求上限（全局限流覆盖后台、API、机器入口、健康检查与未匹配 404 路由） |
 | `AUDIT_RETENTION_DAYS` | 365 | 操作记录保留天数 |
 | `REQUEST_TIMEOUT_MS` | 120000 | 单个请求的超时时间 |
@@ -401,6 +408,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 ## 本文更新历史
 
+- 2026-12-20 · v1.72.0：新增报告与科技资讯变更后主动清理 Cloudflare 边缘缓存（Purge by URL）与详情页手工刷新说明：`CLOUDFLARE_ZONE_ID`、`CLOUDFLARE_API_TOKEN` 最小权限配置与部署同步/清空语义、全局开关、变更前后公开 URL 快照并集、非阻断失败与审计日志边界。
 - 2026-12-20 · v1.71.0：发布前确认范围增加应用入口和 HTTP 缓存模块。
 - 2026-12-20 · v1.70.0：新增公开报告与资讯内容页缓存策略的 Cloudflare 配置与人工核验步骤（Browser Cache TTL、Always Online、路径受限 Cookie/Accept Bypass、300 秒最大陈旧窗口与验证命令）。
 - 2026-12-20 · v1.69.0：业务目录变更复用 `target_sha` 显式确认，未填时核对线上基线。

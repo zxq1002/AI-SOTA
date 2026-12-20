@@ -83,6 +83,11 @@ export const config = {
     user: env.SMTP_USER || '',
     pass: env.SMTP_PASS || '',
   },
+  // Cloudflare 缓存主动清理（仅 Purge by URL）：仅从服务器环境变量读取，绝不入库或回显
+  cloudflare: {
+    zoneId: (env.CLOUDFLARE_ZONE_ID || '').trim(),
+    apiToken: (env.CLOUDFLARE_API_TOKEN || '').trim(),
+  },
   // 管理员通知（PushPlus）：议题进入待审批时推送；未配置令牌则关闭。channel 默认 cmcc（新消息ClawBot），后台可改
   pushplus: { token: env.PUSHPLUS_TOKEN || '', channel: env.PUSHPLUS_CHANNEL || 'cmcc' },
   mailFrom: env.MAIL_FROM || env.SMTP_USER || '',

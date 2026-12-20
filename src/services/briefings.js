@@ -8,6 +8,7 @@ import { trustedSiteOrigin } from '../lib/site-url.js';
 import { readBriefingOAuthAccess } from './briefing-oauth-access.js';
 import { isItemFormat, ITEM_FORMAT_NONE, itemCheckSummary } from '../lib/briefing-items.js';
 import { internalCitationField } from '../lib/briefing-citations.js';
+import { briefingPublicPaths } from './cloudflare-cache.js';
 const SCOPES = ['briefings:submit', 'briefings:read-own'];
 const INPUT_KEYS = [
   'feed_id',
@@ -270,7 +271,7 @@ function canonicalOrigin(value) {
 /** 同步 SQLite 服务；每次机器写入均在事务内重新验证权限。 */
 export function createBriefingStore(
   db,
-  { store, publicUrl = '', draftTtlDays = 14, clock = () => new Date(), beforeCommit } = {},
+  { store, publicUrl = '', draftTtlDays = 14, clock = () => new Date(), beforeCommit, onBriefingMutated = null } = {},
 ) {
   const instant = () => {
     const d = new Date(clock());
@@ -291,6 +292,11 @@ export function createBriefingStore(
           target,
           detail: detail ? json(detail) : null,
         });
+  const notifyBriefingChange = (briefingId, slug, beforePaths, afterPaths, reason) => {
+    if (typeof onBriefingMutated !== 'function') return;
+    if (!(beforePaths?.length || afterPaths?.length)) return;
+    try { onBriefingMutated({ briefingId, slug, beforePaths, afterPaths, reason }); } catch { /* 缓存刷新为落库后的非阻断副作用 */ }
+  };
   const listChannels = () => db.all('SELECT * FROM briefing_channels ORDER BY builtin DESC,created_at,channel_key');
   const channels = () => Object.fromEntries(listChannels().map((row) => [row.channel_key, row.name]));
   const channelFormat = (key) =>
@@ -1157,8 +1163,9 @@ export function createBriefingStore(
         processed,
       });
     checkAbort(signal);
-    const write = (forcePending) =>
-      db.tx(() => {
+    const write = (forcePending) => {
+      let mutation = null;
+      const result = db.tx(() => {
         const t = instant();
         checkAbort(signal);
         const activeIdentity = machine
@@ -1231,6 +1238,7 @@ export function createBriefingStore(
                           : !processed.safe
                             ? 'redaction_validation_failed'
                             : null;
+        const beforePaths = auto ? briefingPublicPaths(db, row.id) : [];
         if (auto) {
           const version = createVersion(
             row,
@@ -1266,6 +1274,14 @@ export function createBriefingStore(
             feed: row.feed_id,
             scan_revision: snap.revision,
           });
+          const afterPaths = briefingPublicPaths(db, row.id);
+          mutation = {
+            briefingId: row.id,
+            slug: row.slug,
+            beforePaths,
+            afterPaths,
+            reason: 'briefing.auto_publish',
+          };
         } else {
           if (row.pending_state === 'pending' && row.pending_fingerprint && fps[row.pending_fingerprint])
             fps[row.pending_fingerprint].state = 'superseded';
@@ -1311,6 +1327,16 @@ export function createBriefingStore(
           });
         return receipt(raw(row.id), entry, false);
       });
+      if (mutation)
+        notifyBriefingChange(
+          mutation.briefingId,
+          mutation.slug,
+          mutation.beforePaths,
+          mutation.afterPaths,
+          mutation.reason,
+        );
+      return result;
+    };
     try {
       return write(false);
     } catch (e) {
@@ -1418,6 +1444,7 @@ export function createBriefingStore(
         input: normalized,
         processed,
       });
+    let mutation = null;
     const result = db.tx(() => {
       const current = activeRow(id);
       if (expireRow(current))
@@ -1431,6 +1458,9 @@ export function createBriefingStore(
       if (current.pending_state !== 'pending' || current.pending_raw == null)
         fail('候选已处理', 409, 'candidate_unavailable');
       if (snap.revision !== scanRevision()) fail('扫描配置已变更', 409, 'scan_config_changed');
+      const publish = input.publish === true && current.status !== 'unpublished';
+      const shouldTrigger = current.status === 'published' || publish;
+      const beforePaths = shouldTrigger ? briefingPublicPaths(db, current.id) : [];
       const t = now(),
         version = createVersion(current, normalized, processed, 'manual', actor, t, current.received_at);
       const fps = parse(current.fingerprints, {});
@@ -1448,7 +1478,6 @@ export function createBriefingStore(
           t,
         },
       );
-      const publish = input.publish === true && current.status !== 'unpublished';
       if (publish)
         db.run("UPDATE briefings SET status='published',publication_method='manual',published_at=:t WHERE id=:id", {
           id: current.id,
@@ -1458,12 +1487,30 @@ export function createBriefingStore(
         version: version.id,
         publish,
       });
+      if (shouldTrigger) {
+        const afterPaths = briefingPublicPaths(db, current.id);
+        mutation = {
+          briefingId: current.id,
+          slug: current.slug,
+          beforePaths,
+          afterPaths,
+          reason: 'briefing.adopt',
+        };
+      }
       return {
         briefing: view(raw(id)),
         version: getVersion(version.id),
       };
     });
     if (result.expired) fail('候选已到期并清理，请重新补录', 409, 'candidate_expired');
+    if (mutation)
+      notifyBriefingChange(
+        mutation.briefingId,
+        mutation.slug,
+        mutation.beforePaths,
+        mutation.afterPaths,
+        mutation.reason,
+      );
     return result;
   }
   function rejectCandidate(id, expected, actor = 'admin') {
@@ -1569,38 +1616,67 @@ export function createBriefingStore(
       return view(raw(id));
     });
   }
-  function stateChange(id, expected, actor, status) {
-    return db.tx(() => {
-      const row = activeRow(id);
-      cas(row, expected);
-      if (!row.current_version_id) fail('尚无可发布的脱敏版本', 409, 'version_unavailable');
-      const revision = row.metadata_revision + 1,
-        t = now();
-      db.run(
-        'UPDATE briefings SET status=:status,metadata_revision=:revision,updated_at=:t,publication_method=:method,published_at=:published WHERE id=:id',
-        {
-          id: row.id,
-          status,
-          revision,
-          t,
-          method: status === 'published' ? 'manual' : row.publication_method,
-          published: status === 'published' ? t : row.published_at,
-        },
-      );
-      // 仅切换上架状态：保留已有审核记录，不为未审核版本新增记录。
-      db.run(
-        'UPDATE briefing_versions SET reviewed_metadata_revision=:revision WHERE id=:id AND reviewed_at IS NOT NULL AND reviewed_metadata_revision=:previous',
-        {
-          id: row.current_version_id,
-          revision,
-          previous: row.metadata_revision,
-        },
-      );
-      audit(actor, 'briefing.' + (status === 'published' ? 'publish' : 'unpublish'), row.id, {
-        version: row.current_version_id,
-      });
-      return view(raw(id));
+  function applyStateChange(id, expected, actor, status) {
+    const row = activeRow(id);
+    cas(row, expected);
+    if (!row.current_version_id) fail('尚无可发布的脱敏版本', 409, 'version_unavailable');
+    const shouldTrigger = status === 'published' || row.status === 'published';
+    const beforePaths = shouldTrigger ? briefingPublicPaths(db, row.id) : [];
+    const revision = row.metadata_revision + 1,
+      t = now();
+    db.run(
+      'UPDATE briefings SET status=:status,metadata_revision=:revision,updated_at=:t,publication_method=:method,published_at=:published WHERE id=:id',
+      {
+        id: row.id,
+        status,
+        revision,
+        t,
+        method: status === 'published' ? 'manual' : row.publication_method,
+        published: status === 'published' ? t : row.published_at,
+      },
+    );
+    // 仅切换上架状态：保留已有审核记录，不为未审核版本新增记录。
+    db.run(
+      'UPDATE briefing_versions SET reviewed_metadata_revision=:revision WHERE id=:id AND reviewed_at IS NOT NULL AND reviewed_metadata_revision=:previous',
+      {
+        id: row.current_version_id,
+        revision,
+        previous: row.metadata_revision,
+      },
+    );
+    audit(actor, 'briefing.' + (status === 'published' ? 'publish' : 'unpublish'), row.id, {
+      version: row.current_version_id,
     });
+    const afterPaths = shouldTrigger ? briefingPublicPaths(db, row.id) : [];
+    return {
+      result: view(raw(id)),
+      mutation: shouldTrigger
+        ? {
+            briefingId: row.id,
+            slug: row.slug,
+            beforePaths,
+            afterPaths,
+            reason: status === 'published' ? 'briefing.publish' : 'briefing.unpublish',
+          }
+        : null,
+    };
+  }
+  function stateChange(id, expected, actor, status) {
+    let mutation = null;
+    const result = db.tx(() => {
+      const out = applyStateChange(id, expected, actor, status);
+      mutation = out.mutation;
+      return out.result;
+    });
+    if (mutation)
+      notifyBriefingChange(
+        mutation.briefingId,
+        mutation.slug,
+        mutation.beforePaths,
+        mutation.afterPaths,
+        mutation.reason,
+      );
+    return result;
   }
   function publish(id, expected, actor = 'admin') {
     const row = activeRow(id);
@@ -1618,22 +1694,37 @@ export function createBriefingStore(
         operation: 'publish',
         processed,
       });
-    return db.tx(() => {
+    let mutation = null;
+    const result = db.tx(() => {
       cas(activeRow(id), expected, {
         scan: true,
       });
       if (snap.revision !== scanRevision()) fail('扫描配置已变更', 409, 'scan_config_changed');
-      return stateChange(id, expected, actor, 'published');
+      const out = applyStateChange(id, expected, actor, 'published');
+      mutation = out.mutation;
+      return out.result;
     });
+    if (mutation)
+      notifyBriefingChange(
+        mutation.briefingId,
+        mutation.slug,
+        mutation.beforePaths,
+        mutation.afterPaths,
+        mutation.reason,
+      );
+    return result;
   }
   const unpublish = (id, expected, actor) => stateChange(id, expected, actor, 'unpublished');
   function deleteBriefing(id, expected, actor = 'admin') {
-    return db.tx(() => {
+    let mutation = null;
+    const result = db.tx(() => {
       const row = raw(id);
       if (!row) fail('简报不存在', 404, 'not_found');
       cas(row, expected, {
         pending: true,
       });
+      const publishedBefore = row.status === 'published';
+      const beforePaths = publishedBefore ? briefingPublicPaths(db, row.id) : [];
       const fps = parse(row.fingerprints, {});
       for (const value of Object.values(fps)) {
         value.state = 'deleted';
@@ -1653,8 +1744,25 @@ export function createBriefingStore(
         id: row.id,
       });
       audit(actor, 'briefing.delete', row.id);
+      if (publishedBefore)
+        mutation = {
+          briefingId: row.id,
+          slug: row.slug,
+          beforePaths,
+          afterPaths: [],
+          reason: 'briefing.delete',
+        };
       return view(raw(id));
     });
+    if (mutation)
+      notifyBriefingChange(
+        mutation.briefingId,
+        mutation.slug,
+        mutation.beforePaths,
+        mutation.afterPaths,
+        mutation.reason,
+      );
+    return result;
   }
   function releaseSlot(id, expected, actor = 'admin') {
     return db.tx(() => {
@@ -1683,13 +1791,16 @@ export function createBriefingStore(
   }
   function correctDate(id, date, expected, actor = 'admin') {
     if (!validBriefDate(date)) fail('归属日无效');
-    return db.tx(() => {
+    let mutation = null;
+    const result = db.tx(() => {
       const row = activeRow(id);
       cas(row, expected, {
         pending: true,
       });
       if (date === row.brief_date) fail('归属日未变更');
       if (slot(row.feed_id, date)) fail('目标归属日已有日期槽，不能覆盖', 409, 'date_slot_exists');
+      const published = row.status === 'published';
+      const beforePaths = published ? briefingPublicPaths(db, row.id) : [];
       const t = now(),
         meta = parse(row.pending_meta, null),
         fps = parse(row.fingerprints, {});
@@ -1730,8 +1841,27 @@ export function createBriefingStore(
         from: row.brief_date,
         to: date,
       });
+      if (published) {
+        const afterPaths = briefingPublicPaths(db, row.id);
+        mutation = {
+          briefingId: row.id,
+          slug: row.slug,
+          beforePaths,
+          afterPaths,
+          reason: 'briefing.date',
+        };
+      }
       return view(raw(id));
     });
+    if (mutation)
+      notifyBriefingChange(
+        mutation.briefingId,
+        mutation.slug,
+        mutation.beforePaths,
+        mutation.afterPaths,
+        mutation.reason,
+      );
+    return result;
   }
   function versionInput(row, version) {
     return {
@@ -1836,20 +1966,42 @@ export function createBriefingStore(
         operation: 'restore',
         processed,
       });
-    return db.tx(() => {
+    let mutation = null;
+    const result = db.tx(() => {
       const current = activeRow(id);
       cas(current, expected, {
         pending: true,
         scan: true,
       });
       if (snap.revision !== scanRevision()) fail('扫描配置已变更', 409, 'scan_config_changed');
+      const published = current.status === 'published';
+      const beforePaths = published ? briefingPublicPaths(db, current.id) : [];
       const v = createVersion(current, input, processed, 'manual', actor, now(), current.received_at);
       audit(actor, 'briefing.restore', id, {
         source_version: versionId,
         version: v.id,
       });
+      if (published) {
+        const afterPaths = briefingPublicPaths(db, current.id);
+        mutation = {
+          briefingId: current.id,
+          slug: current.slug,
+          beforePaths,
+          afterPaths,
+          reason: 'briefing.restore',
+        };
+      }
       return view(raw(id));
     });
+    if (mutation)
+      notifyBriefingChange(
+        mutation.briefingId,
+        mutation.slug,
+        mutation.beforePaths,
+        mutation.afterPaths,
+        mutation.reason,
+      );
+    return result;
   }
   function list({
     publicOnly = false,

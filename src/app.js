@@ -51,6 +51,8 @@ import { registerMcpAdmin } from './routes/mcp-admin.js';
 import { readNotifySettings } from './lib/admin-notify.js';
 import { createBriefingPendingNotifier } from './lib/briefing-notify.js';
 import { createReportMcpPendingNotifier } from './lib/report-mcp-notify.js';
+import { createCloudflareCache } from './services/cloudflare-cache.js';
+import { rejectMultipart } from './lib/request-guards.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = join(ROOT, 'public');
@@ -167,13 +169,20 @@ const SECURITY_DEFAULTS = {
 
 // mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
 // assetVersion：测试时可注入固定值或取值函数；未传入时按静态资源内容计算（开发环境每次请求重算）
-export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride }) {
+export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride, cloudflareFetch, cloudflarePurgeTimeoutMs }) {
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
-  const store = createStore(db, { localConfig: readLocalConfig(config.localConfigPath), maxUploadMB: config.maxUploadMB });
+  let cloudflareCache = null;
+  const store = createStore(db, {
+    localConfig: readLocalConfig(config.localConfigPath), maxUploadMB: config.maxUploadMB,
+    onReportMutated: (event) => cloudflareCache?.purgeAutoReport(event),
+  });
   const mailer = mailerOverride !== undefined ? mailerOverride : createMailer(config);
   const pusher = pusherOverride !== undefined ? pusherOverride : createPushNotifier(config);
-  const briefings = createBriefingStore(db, { store, publicUrl: config.publicUrl, draftTtlDays: config.draftTtlDays });
+  const briefings = createBriefingStore(db, {
+    store, publicUrl: config.publicUrl, draftTtlDays: config.draftTtlDays,
+    onBriefingMutated: (event) => cloudflareCache?.purgeAutoBriefing(event),
+  });
   // 晚绑定：撤销受信回调停用共享客户端时，扇出吊销报告侧授权（reportOAuth 在下方创建）
   let reportOAuthRef = null;
   const briefingOAuth = createBriefingOAuth(db, { briefings, store, publicUrl: config.publicUrl, clientDisabledHook: (id, actor) => reportOAuthRef?.setClientEnabled(id, false, actor), notify: async (notice) => {
@@ -255,6 +264,10 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     },
     logController: new LogController({ disableRequestLogging: true }),
   });
+  cloudflareCache = createCloudflareCache({
+    db, config, store, log: app.log, fetchImpl: cloudflareFetch, timeoutMs: cloudflarePurgeTimeoutMs,
+  });
+  app.decorate('cloudflareCache', cloudflareCache);
   app.decorate('store', store);
   app.decorate('topics', topics);
   app.decorate('subscriptions', subscriptions);
@@ -362,6 +375,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       draftCount: db.get('SELECT COUNT(*) AS n FROM drafts').n,
       topicCount: topics.pendingCount(),
       briefingCount: briefings.pendingCount(),
+      cloudflare: cloudflareCache.adminState(),
     };
   }
 
@@ -581,7 +595,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   // 报告版本或可见范围变化后调用：可见的新版本按规则为订阅者入队（失败由定时补查兜底）
   const reportChanged = (id) => subRoutes.onReportChanged(id);
 
-  const briefingRoutes = createBriefingRoutes({ briefings, config, ctx, sendHtml,
+  const briefingRoutes = createBriefingRoutes({ briefings, config, ctx, sendHtml, cloudflareCache,
     actor: (req) => req.admin.user, assetVer: () => assetVer, isAdmin: (req) => !!req.admin, topicsOpen: () => topicRoutes.submitOpen, setFlash });
   briefingRoutes.registerPublic(app);
   registerBriefingIngest(app, { briefings, oauth: briefingOAuth, config, log: app.log,
@@ -926,6 +940,14 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       return redirectBack(reply, `/admin/reports/${r.id}`);
     });
 
+    admin.post('/admin/reports/:id/purge-cache', { bodyLimit: 16384, preHandler: rejectMultipart }, async (req, reply) => {
+      const report = store.getReport(req.params.id);
+      if (!report) return notFound(reply, req);
+      const res = await cloudflareCache.purgeManualReport(report, actor(req));
+      setFlash(reply, res.flashType || (res.ok ? 'ok' : 'error'), res.flashText || '');
+      return redirectBack(reply, `/admin/reports/${report.id}`);
+    });
+
     admin.post('/admin/reports/auto-tag', async (req, reply) => {
       const r = store.autoTagReports(actor(req));
       const message = r.updated
@@ -948,8 +970,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
     admin.post('/admin/reports/:id/group', async (req, reply) => {
       const b = req.body || {};
-      store.setReportGroup(req.params.id, b.group_id ? Number(b.group_id) : null, b.group_order, actor(req));
-      if (b.group_id && b.primary === '1') store.setGroupPrimary(Number(b.group_id), Number(req.params.id), actor(req));
+      store.setReportGroup(req.params.id, b.group_id ? Number(b.group_id) : null, b.group_order, actor(req), { primary: b.primary === '1' });
       setFlash(reply, 'ok', b.group_id ? (b.primary === '1' ? '已加入分组并设为主报告' : '已保存分组设置') : '已移出分组');
       return redirectBack(reply, `/admin/reports/${req.params.id}`);
     });
@@ -1383,6 +1404,14 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       store.saveInlineImagePolicy({ maxImageKB: b.maxImageKB, maxDocKB: b.maxDocKB }, actor(req));
       setFlash(reply, 'ok', '内联图片限制已保存，立即生效');
       return redirectBack(reply, '/admin/settings#inline-images');
+    });
+
+    admin.post('/admin/settings/cloudflare', { bodyLimit: 16384, preHandler: rejectMultipart }, async (req, reply) => {
+      const b = req.body || {};
+      const requested = typeof b.enabled === 'boolean' ? b.enabled : ['1', 'true', 'on'].includes(String(b.enabled ?? '').toLowerCase());
+      const enabled = cloudflareCache.setEnabled(requested, actor(req));
+      setFlash(reply, 'ok', enabled ? 'Cloudflare 缓存刷新已开启' : 'Cloudflare 缓存刷新已关闭');
+      return redirectBack(reply, '/admin/settings#cloudflare');
     });
 
     admin.post('/admin/backups/:name/delete', async (req, reply) => {
