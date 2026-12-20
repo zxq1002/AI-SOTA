@@ -166,7 +166,8 @@ function modeLabel(located, targetSha) {
 }
 
 // 按两个发布树的净差异核对，禁用重命名折叠以同时覆盖移入和移出。
-const BUSINESS_PATHS = ['src/routes', 'src/services', 'src/views', 'public/js'];
+const BUSINESS_DIRS = ['src/routes', 'src/services', 'src/views', 'public/js'];
+const BUSINESS_FILES = ['src/app.js', 'src/lib/http-cache.js'];
 
 function confirmBusinessScope(located, targetSha, explicit, cwd) {
   const { previousSha } = located;
@@ -179,16 +180,17 @@ function confirmBusinessScope(located, targetSha, explicit, cwd) {
     // 自动定位 Issue 时已经校验过历史，手填编号时复用相同校验。
     if (located.mode === 'manual') releaseCommits(previousSha, targetSha, cwd);
     paths = execFileSync('git', [
-      'diff', '--no-renames', '--name-only', '-z', previousSha, targetSha, '--', ...BUSINESS_PATHS,
+      'diff', '--no-renames', '--name-only', '-z', previousSha, targetSha, '--', ...BUSINESS_DIRS, ...BUSINESS_FILES,
     ], { cwd, encoding: 'utf8', stdio: 'pipe' }).split('\0').filter(Boolean);
   } catch (cause) {
     const message = `无法核实部署历史或业务差异（${previousSha}..${targetSha}）`;
     if (located.mode === 'manual' && explicit) return message + '，已手填 Issue 并显式确认 target_sha';
     throw new Error(message + '，请核对线上版本、指定 issue_numbers 并显式填写 target_sha', { cause });
   }
-  const dirs = BUSINESS_PATHS.filter((dir) => paths.some((p) => p === dir || p.startsWith(dir + '/')));
-  const scope = `${previousSha.slice(0, 7)}..${targetSha.slice(0, 7)}（${dirs.join('、') || '四个业务目录无变更'}）`;
-  if (dirs.length && !explicit) {
+  const changed = BUSINESS_DIRS.filter((dir) => paths.some((p) => p === dir || p.startsWith(dir + '/')));
+  changed.push(...BUSINESS_FILES.filter((file) => paths.includes(file)));
+  const scope = `${previousSha.slice(0, 7)}..${targetSha.slice(0, 7)}（${changed.join('、') || '业务范围无变更'}）`;
+  if (changed.length && !explicit) {
     throw new Error(`${scope}。请核对上述差异，再显式填写 target_sha=${targetSha}`);
   }
   return `${scope}，${explicit ? '已显式确认 target_sha' : '无需填写 target_sha'}`;

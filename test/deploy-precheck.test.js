@@ -277,7 +277,7 @@ test('locateAssociatedIssues：手工 issue_numbers 优先，自动范围依赖�
   assert.equal(auto.previousSha, previous);
 });
 
-test('部署范围独立于 Issue，四目录新增和移出均需显式确认，确认仍受待办约束', async (t) => {
+test('部署范围独立于 Issue，四目录和两个精确文件新增及移出均需显式确认，确认仍受待办约束', async (t) => {
   const { dir, previous } = gitFixture(t);
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
   const check = (base, target, extra = {}) => runDeployPrecheck({
@@ -289,10 +289,17 @@ test('部署范围独立于 Issue，四目录新增和移出均需显式确认�
     cwd: dir, env: baseEnv({ GITHUB_SHA: target, ...extra }),
   });
   assert.equal((await check(previous, git('rev-parse', 'HEAD'))).ok, true);
-  for (const path of ['src/routes', 'src/services', 'src/views', 'public/js']) {
+  mkdirSync(join(dir, 'src/lib'), { recursive: true });
+  writeFileSync(join(dir, 'src/app.js.extra'), 'extra');
+  writeFileSync(join(dir, 'src/lib/http-cache.js.bak'), 'backup');
+  git('add', '.');
+  git('commit', '-qm', 'similar names');
+  assert.equal((await check(previous, git('rev-parse', 'HEAD'))).ok, true);
+  for (const path of ['src/routes', 'src/services', 'src/views', 'public/js', 'src/app.js', 'src/lib/http-cache.js']) {
     const start = git('rev-parse', 'HEAD');
-    mkdirSync(join(dir, path), { recursive: true });
-    writeFileSync(join(dir, path, 'a.js'), path);
+    const file = path.endsWith('.js') ? path : path + '/a.js';
+    mkdirSync(join(dir, file, '..'), { recursive: true });
+    writeFileSync(join(dir, file), path);
     git('add', '.');
     git('commit', '-qm', 'business change');
     const head = git('rev-parse', 'HEAD');
@@ -302,7 +309,7 @@ test('部署范围独立于 Issue，四目录新增和移出均需显式确认�
     const confirmed = await check(start, head, { TARGET_SHA: head, ISSUE_NUMBERS: '263' });
     assert.ok(confirmed.ok && confirmed.summary.includes(path));
     assert.equal((await check(start, head, { TARGET_SHA: head, ISSUE_NUMBERS: '261' })).outcome, 'blocked');
-    git('mv', path + '/a.js', head + '.js');
+    git('mv', file, head + '.js');
     git('commit', '-qm', 'move outside');
     const end = git('rev-parse', 'HEAD');
     await assert.rejects(check(head, end), /target_sha/);

@@ -27,6 +27,7 @@
         "docs/", "test/", "src/content/",
         "public/css/", "public/img/", "public/fonts/", "public/media/", "public/favicon.svg",
         "README.md", "CHANGELOG.md", "CONTRIBUTING.md",
+        "src/app.js", "src/lib/http-cache.js",
         "src/lib/bilingual-fences.js", "src/lib/briefing-filters.js", "src/lib/briefing-items.js",
         "src/lib/categories.js", "src/lib/diff.js", "src/lib/doc-history.js", "src/lib/meta.js",
         "src/lib/qr.js", "src/lib/report-format-check.js", "src/lib/report-length.js",
@@ -34,7 +35,7 @@
       ],
       "manual_paths": [
         ".githooks/", "SECURITY.md", "cli/",
-        "src/app.js", "src/config.js", "src/server.js", "src/tasks.js",
+        "src/config.js", "src/server.js", "src/tasks.js",
         "src/services/oauth-core.js",
         "src/lib/admin-notify.js", "src/lib/auth.js", "src/lib/briefing-citations.js",
         "src/lib/briefing-notify.js", "src/lib/discussion-maintenance.js",

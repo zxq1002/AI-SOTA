@@ -115,11 +115,11 @@ export function classifyFile(file, rules) {
   return file.previous_filename ? higherPriority(current, classifyPath(file.previous_filename, rules)) : current;
 }
 
-function completePullFiles(pr, files) {
+function completePullFiles(pr, files, { reportMissingRename = false } = {}) {
   return Array.isArray(files) && Number.isSafeInteger(pr.changed_files) && pr.changed_files > 0
     && files.length === pr.changed_files && new Set(files.map((file) => file?.filename)).size === files.length
     && files.every((file) => isRepoPath(file?.filename)
-      && ((file.previous_filename == null && file.status !== 'renamed') || isRepoPath(file.previous_filename)));
+      && ((file.previous_filename == null && (file.status !== 'renamed' || reportMissingRename)) || isRepoPath(file.previous_filename)));
 }
 
 const matchesLiteral = (path, rule) => rule.endsWith('/') ? path === rule.slice(0, -1) || path.startsWith(rule) : path === rule;
@@ -130,37 +130,40 @@ export async function codeAutoMergeScope(api, pr, files, config, mainSha) {
   if (![allow, deny, required].every((list) => isValidRequireDesignPaths(list))) {
     throw new Error('自动合并路径配置缺失或无效');
   }
-  if (!completePullFiles(pr, files)) throw new Error('无法取得完整代码 PR 文件清单');
+  if (!completePullFiles(pr, files, { reportMissingRename: true })) throw new Error('无法取得完整代码 PR 文件清单');
   const mode = new Set(['added', 'modified', 'removed', 'renamed']);
   const versions = [];
+  const blockers = [];
+  // 文件名来自 PR，不能让换行或反引号改变评论与 Actions 日志的结构。
+  const block = (reason, path) => blockers.push(`${reason} · \`${path.replace(/[\x00-\x1f\x7f`\u2028\u2029]/g, encodeURIComponent)}\``);
   for (const { filename, previous_filename: previous, status } of files) {
-    if (!mode.has(status)) return '改动类型未纳入代码自动合并范围';
+    if (!mode.has(status) || (Boolean(previous) !== (status === 'renamed'))) block('改动类型或改名信息异常', filename);
     for (const path of [filename, previous].filter(Boolean)) {
       if (DEPLOY_GUARD_MANUAL_PATHS.has(path) || [...required, ...deny].some((rule) => matchesLiteral(path, rule))) {
-        return '代码 PR 命中人工合并红线';
-      }
-      if (VERSION_FILES.includes(path)) {
-        if (status !== 'modified' || previous) return '包清单只允许就地递增版本';
-        versions.push(path);
+        block('代码 PR 命中人工合并红线', path);
+      } else if (VERSION_FILES.includes(path)) {
+        if (status !== 'modified' || previous) block('包清单只允许就地递增版本', path);
+        else versions.push(path);
       } else if (!allow.some((rule) => matchesLiteral(path, rule))) {
-        return '代码 PR 改动未命中自动合并白名单';
+        block('代码 PR 改动未命中自动合并白名单', path);
       }
     }
   }
   if (versions.length) {
     // PR 的 base.sha 可能是旧快照。版本调整须包含实际 main，再按其内容检查纯版本递增。
-    if (!SHA.test(mainSha || '') || await resolveMergeBase(api, mainSha, pr.head?.sha) !== mainSha) {
-      return '包含版本变更的 PR 未包含当前 main，请更新分支后重新核验';
-    }
+    const current = SHA.test(mainSha || '') && await resolveMergeBase(api, mainSha, pr.head?.sha) === mainSha;
     for (const path of versions) {
-      if (!await isVersionOnlyChange(api, path, mainSha, pr.head.sha, { increase: true })) {
-        return '包清单存在版本回退、非版本改动或证据缺失';
+      if (!current) block('包含版本变更的 PR 未包含当前 main，请更新分支后重新核验', path);
+      else if (!await isVersionOnlyChange(api, path, mainSha, pr.head.sha, { increase: true })) {
+        block('包清单存在版本回退、非版本改动或证据缺失', path);
       }
     }
   }
   const paths = files.filter((file) => file.status !== 'removed').map((file) => file.filename);
-  if (paths.length && !await api.hasOnlyNormalFiles(paths, pr.head.sha)) return '改动包含非普通文件或文件类型无法核实';
-  return null;
+  if (paths.length) {
+    for (const path of await api.nonNormalFiles(paths, pr.head.sha)) block('非普通文件或文件类型无法核实', path);
+  }
+  return [...new Set(blockers)];
 }
 
 export async function classifyPull(api, pr, files, rules) {
