@@ -3,13 +3,14 @@
  * 部署前人工核验检查点（纯 Node.js 零 npm 依赖）。
  *
  * 规则（与 docs/tri-agent-dev-workflow.md §7 一致）：
- * 1. 仅识别关联 Issue「维护者预核验」段落中的 Markdown 复选框；存在未勾选 `- [ ]` 即阻断部署。
+ * 1. 业务目录按发布差异独立确认 target_sha。Issue 核验仅识别关联 Issue「维护者预核验」段落中的 Markdown 复选框；存在未勾选 `- [ ]` 即阻断部署。
  * 2. 无该段、无复选框或自由文本“无”均视为无待人工核验项，避免误拦常规发布。
  * 3. 自动范围以只读 Actions API 查找最近一次 `deploy` Job 成功的 deploy.yml 运行 head_sha 作为
  *    当前已验收提交，不读取生产凭据、不执行额外生产操作；`issue_numbers` 手工指定时优先使用。
  * 4. 显式强制跳过默认关闭；启用时仅跳过人工核验检查点，并在运行摘要及关联 Issue 留下审计记录。
  * 5. 正常拦截与检查失败只使 precheck 失败，deploy 被跳过，不触发 report-deploy-failure 告警。
  */
+import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { GitHubApi, parseManualVerification } from './tri-agent-lib.mjs';
@@ -164,6 +165,25 @@ function modeLabel(located, targetSha) {
   return `自动范围（${located.previousSha ? `${located.previousSha.slice(0, 7)}..${targetSha.slice(0, 7)}` : '未确认基线'}）`;
 }
 
+// 按两个发布树的净差异核对，禁用重命名折叠以同时覆盖移入和移出。
+const BUSINESS_PATHS = ['src/routes', 'src/services', 'src/views', 'public/js'];
+
+function confirmBusinessScope(previousSha, targetSha, explicit, cwd) {
+  if (!previousSha) {
+    if (!explicit) throw new Error('无法确定业务变更范围，请核对线上版本并显式填写完整 target_sha');
+    return '业务范围基线未知，维护者已显式确认 target_sha';
+  }
+  const paths = execFileSync('git', [
+    'diff', '--no-renames', '--name-only', '-z', previousSha, targetSha, '--', ...BUSINESS_PATHS,
+  ], { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
+  const dirs = BUSINESS_PATHS.filter((dir) => paths.some((p) => p === dir || p.startsWith(dir + '/')));
+  const scope = `业务范围 ${previousSha}..${targetSha}（${dirs.join('、') || '四个业务目录无变更'}）`;
+  if (dirs.length && !explicit) {
+    throw new Error(`${scope}。请核对上述差异，再显式填写 target_sha=${targetSha}`);
+  }
+  return `${scope}，${explicit ? '已显式确认 target_sha' : '无需填写 target_sha'}`;
+}
+
 export async function runDeployPrecheck({
   env = process.env, api, repo = env.GITHUB_REPOSITORY, cwd = process.cwd(),
   now = () => new Date().toISOString(), maxPages = 10,
@@ -171,7 +191,7 @@ export async function runDeployPrecheck({
   if (!api) {
     api = new GitHubApi({ repo, token: env.GITHUB_TOKEN || env.GH_TOKEN });
   }
-  const targetInput = String(env.TARGET_SHA || '').trim();
+  const targetInput = String(env.TARGET_SHA || '');
   const triggerSha = String(env.GITHUB_SHA || '').trim();
   const targetSha = targetInput || triggerSha;
   if (!SHA.test(targetSha || '')) throw new Error('缺少有效的部署目标提交 SHA');
@@ -214,12 +234,21 @@ export async function runDeployPrecheck({
       api, repo, targetSha, issueInput: env.ISSUE_NUMBERS, cwd, currentRunId, maxPages,
     });
   }
+  // 手填编号仅缩小 Issue 检查范围，不能代替对整个发布范围的确认。
+  if (manualInput) {
+    try {
+      located.previousSha = await findPreviousAcceptedSha({ api, repo, currentRunId, maxPages });
+    } catch (error) {
+      if (!targetInput) throw new Error('无法查询部署基线，请核对线上版本并显式填写 target_sha', { cause: error });
+    }
+  }
+  const scope = confirmBusinessScope(located.previousSha, targetSha, Boolean(targetInput), cwd);
   const verified = located.issues.map((issue) => ({
     number: issue.number,
     ...parseManualVerification(issue.body),
   }));
   const pendingIssues = verified.filter((entry) => entry.pending);
-  const label = modeLabel(located, targetSha);
+  const label = modeLabel(located, targetSha) + `\n- ${scope}`;
 
   if (forceSkip) {
     if (!runUrl) throw new Error('缺少运行链接，无法写入强制跳过审计');
@@ -318,6 +347,9 @@ function writeSummary(text) {
 async function main() {
   try {
     const result = await runDeployPrecheck();
+    if (result.ok && result.previousSha && process.env.GITHUB_OUTPUT) {
+      appendFileSync(process.env.GITHUB_OUTPUT, `previous_sha=${result.previousSha}\n`);
+    }
     writeSummary(result.summary);
     console.log(result.summary);
     if (!result.ok) {
@@ -329,7 +361,7 @@ async function main() {
       ? '⚠️ 已按维护者显式指示跳过部署前人工核验检查点，审计记录已写入运行摘要/日志（存在待核验项时同步写入关联 Issue）。'
       : '✅ 部署前人工核验检查通过。');
   } catch (error) {
-    const summary = `## 部署前人工核验：检查失败\n\n- 错误：${safeInline(error.message, 500)}\n\n部署已阻断，未触发生产部署故障告警；请填写 \`issue_numbers\` 或由维护者显式启用强制跳过并记录原因后重试。`;
+    const summary = `## 部署前人工核验：检查失败\n\n- 错误：${safeInline(error.message, 500)}\n\n部署已阻断，未触发生产部署故障告警；请按上方原因核对发布范围和关联 Issue 后重试。`;
     writeSummary(summary);
     console.error(`❌ 部署前人工核验检查失败：${error.message}`);
     process.exitCode = 1;

@@ -1,9 +1,9 @@
 # 三工具自动化研发工作流
 
-> 版本 v1.68.0 · 更新日期 2026-12-19 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-19；上行为项目版本日期。
+> 版本 v1.69.0 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-20；上行为项目版本日期。
 
-面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与低风险代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
+面向个人维护场景，把 GitHub Issue 与 PR 串成「需求 → 方案 → 开发 → 验收 → 上线」五环节：每个阶段由 `{codex, antigravity, opencode}` 中的 **1 个工具产出**、**另外 2 个工具独立审核**同一 `head_sha`，双审通过后默认由维护者合并。符合条件的设计与白名单内的代码 PR 可按 Issue 授权自动合并。设计与取舍见 [三工具自动化研发工作流设计方案](tri-agent-dev-workflow-proposal.md)。
 
 > **启用状态**：隔离仓库验收已完成并归档，正式仓库三工具研发流水线已上线运行。因正式仓库为 GitHub 私有免费仓库，无法开启平台级 `main` 分支保护；合并 PR 前由维护者人工核对当前 `head_sha` 的 `ci` 与 `tri-agent-gate` 均为绿灯，阶段自动接力仍会自动校验原 `head_sha` 的双绿灯。
 
@@ -41,7 +41,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number=45
 gh workflow run tri-agent-dev.yml --ref main -f action=draft_design -f issue_number=88 -f builder=codex
 
 # 4. 上线（可选：回写并关闭已包含于本次部署的 Issue）
-gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://reports.example.com
+gh workflow run deploy.yml --ref main -f target_sha="$REVIEWED_SHA" -f issue_numbers=88 -f site_url=https://reports.example.com
 ```
 
 方案 PR 与代码 PR 正文一律使用 `Relates to #N` 普通引用，**禁止** `Closes` / `Fixes`，关单由免部署接力或部署验收负责。
@@ -63,7 +63,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 | `issue_to_design` | 开启 | Issue 创建或添加 `tri-agent:start` 时，当前仍打开且有该标签，作者在 `allowed_authors`，且没有已合并方案或打开的设计、代码 PR。首次合格运行读取实时标签：仅 `tri-agent:start` 派发 `draft_design`；同时有 `tri-agent:lite` 且 `require_design_paths` 字面契约有效时派发 `implement_code` + `skip_design=true`；仅 `tri-agent:lite` 不启动；正文提示不生效。`trigger_label` 必须精确等于 `tri-agent:start`。 |
 | `design_merge_to_code` | 开启 | 本仓纳管 Design PR 合并到 `main`，合并者在 `allowed_mergers`，原 head 的 `ci` 和 `tri-agent-gate` 均绿，已存在方案，且没有打开的标准或轻量 Code PR。 |
 | `design_auto_merge` | 开启 | 须同时开启 `design_merge_to_code`，然后由维护者在需求 Issue 授权。纳管 Design PR 仅修改该 Issue 对应的普通 Markdown 方案文件，且同一 HEAD 的 CI 和当次两家真实批准均有效时，可自动 squash 并显式接力编码。 |
-| `code_auto_merge` | 开启 | 维护者按 Issue 授权。仅本仓纳管、目标 main、当前 HEAD 的两家真实批准及 CI 双绿，且完整改动符合低风险范围的代码 PR 自动 squash。 |
+| `code_auto_merge` | 开启 | 维护者按 Issue 授权。仅本仓纳管、目标 main、当前 HEAD 的两家真实批准及 CI 双绿，且完整改动符合路径白名单的代码 PR 自动 squash。 |
 | `runner_queue_alert` | 关闭 | 托管巡检按自托管 Job 实际创建时间检查排队，默认超过 15 分钟提醒一次。 |
 | `code_merge_to_no_deploy_close` | 开启 | 本仓纳管 Code PR 合并到 `main`，合并者在本节点白名单、原 HEAD 双绿、关联 Issue 仍打开，且满足免部署条件时关单。 |
 | `code_merge_to_deploy` | 关闭 | 保留与免部署关单共用的 `no_deploy_paths`、`version_only_paths` 配置与路径分类；已移除向 `deploy.yml` 传入 `auto_merge_sha` 的自动派发分支，默认与免部署关单同关时直接快速跳过，仅在免部署关单开启时对需部署 PR 提示人工触发（误启用时只跳过并写人工部署提示）。 |
@@ -76,7 +76,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 改名需分别核对新旧路径，文件和 PR 都按 `manual` > `deploy` > `no-deploy` 取最高优先级。`no_deploy_paths` 仅接受精确文件和 `目录/**`，规则须落在明确的非运行时白名单内，其匹配优先于 `require_design_paths`。生产维护护栏 `scripts/ci/check-deploy-maintenance.mjs` 优先归为人工部署。生产使用的 `scripts/check-claude-hook.py` 和 `scripts/check-public-url.mjs` 仍需部署。版本特判以 PR 文件差异使用的两侧共同祖先与 PR head 比较，只有 `package.json` 或 `package-lock.json` 的项目自身版本字段变化才可免部署。依赖、启动脚本变化或无法确认共同祖先时需要部署。分类配置异常或文件清单不完整时停止接力。关联检查接受纳管标记、流水线分支以及正文 `Relates to #N` 或 `Relates to: #N`。打开 PR 限同仓分支，已合并 PR 按目标仓库和主干核对，包含来自 fork 的改动。
 
-设计与低风险代码自动合并及免部署关单已启用，两类自动合并仍须按 Issue 授权。生产发布继续通过手动触发 `deploy.yml` 完成。仅版本号变化还可归为免部署，因此生产 `/api/v1/ping` 显示上次部署的版本，直到下一次部署。
+设计与白名单内的代码自动合并及免部署关单已启用，两类自动合并仍须按 Issue 授权。生产发布继续通过手动触发 `deploy.yml` 完成。仅版本号变化还可归为免部署，因此生产 `/api/v1/ping` 显示上次部署的版本，直到下一次部署。
 
 已启用设计自动合并时，`allowed_approvers` 中的维护者在关联 Issue 留言 `/tri-agent auto-merge-design` 授权，留言 `/tri-agent hold-design` 暂停。授权按 Issue 持续有效，包括同一 Issue 后续的设计 PR，每个 PR 仍重新核对范围、当前 SHA 与有效双审。设计阶段的 CI 和门禁分别写入成功状态后显式请求复核；开关关闭时仍可能看到一次短检查，它直接退出。新建授权留言时，会为同一阶段唯一打开的纳管非草稿 PR 派发合并检查，绑定留言编号以及当前 HEAD。即使双绿早于留言也会检查。还没有对应 PR、无法唯一定位或需要重试接力时，可从 Actions 手动运行 `tri-agent-auto.yml`，填写 PR 编号及当前完整 HEAD SHA。合并检查与门禁共用 PR 串行组，核对当前轮次的两份真实批准。维护者例外放行继续手动合并。授权仅用于合并已有方案，启动设计仍有独立入口。
 
@@ -88,7 +88,7 @@ gh workflow run deploy.yml --ref main -f issue_numbers=88 -f site_url=https://re
 
 启用 `code_auto_merge` 后，`allowed_approvers` 中的维护者可在 Issue 下用 `/tri-agent auto-merge-code` 授权，以 `/tri-agent hold-code` 暂停。显式接力复用设计合并的同 SHA 核验及有界等待。正常人工合并仍可用。新建代码授权留言会触发同样的检查。暂停留言无需另行派发，队列中的检查会在提交 squash 请求前回读最新授权。原授权被暂停或替换时，原留言派发的检查不再有效。GitHub 已受理的合并请求不能靠暂停留言撤回。
 
-自动合并先核对完整文件清单和改名前后两个路径。`require_design_paths` 与 `manual_paths` 均为硬红线，优先于 `allowed_paths`。包清单是唯一的内容特判，只允许正式三位版本递增，且 PR HEAD 必须包含实时 `main` 并高于该提交记录的版本。合并前再次读取 `main` 引用，发生变化或读取失败时跳过，重新核验后再合并。锁文件自身版本须与根包条目一致。依赖、脚本等其他字段变化、符号链接和原生 GitHub 自动关单关联均留给人工。代码自动合并开关开启后，代码 CI 在通过与失败时都请求复核，以便提示纳管 PR 的已知冲突，包括未授权自动合并的 PR。自动合并仍要求显式授权和双绿。冲突由维护者处理，新 SHA 重新走 CI 和双审，冲突不消耗自动修订次数。白名单按精确低风险路径维护，未登记路径默认人工合并（Fail-Closed）：`docs/`、`test/`、`src/content/`、静态资源与显式列出的纯展示/纯逻辑模块可自动合并；数据库、执行器、控制面、部署、路由/服务，以及认证、Markdown 渲染与 HTML 消毒、邮件、抓源等安全边界，和 `src/views/briefings.js` 这类混含后台令牌逻辑的视图固定在 `manual_paths`。
+自动合并先核对完整文件清单和改名前后两个路径。`require_design_paths` 与 `manual_paths` 均为硬红线，优先于 `allowed_paths`。包清单是唯一的内容特判，只允许正式三位版本递增，且 PR HEAD 必须包含实时 `main` 并高于该提交记录的版本。合并前再次读取 `main` 引用，发生变化或读取失败时跳过，重新核验后再合并。锁文件自身版本须与根包条目一致。依赖、脚本等其他字段变化、符号链接和原生 GitHub 自动关单关联均留给人工。代码自动合并开关开启后，代码 CI 在通过与失败时都请求复核，以便提示纳管 PR 的已知冲突，包括未授权自动合并的 PR。自动合并仍要求显式授权和双绿。冲突由维护者处理，新 SHA 重新走 CI 和双审，冲突不消耗自动修订次数。白名单包括文档、测试、内容、静态资源、明确列出的模块及 `src/routes/`、`src/services/`、`src/views/`、`public/js/`。四个目录内仅 `src/services/oauth-core.js` 保留精确人工例外，改名前后任一侧命中均不自动合并。混入其他红线或未知路径也不自动合并。双审仍须阻塞实质缺陷和必要测试缺失。
 
 机器人合并后显式调用交付核验。满足免部署条件且独立关单开关开启时自动关单。独立关单开关关闭时在 PR 上留下一条人工关单提示。仍需部署时保留 Issue 打开并记录实际合并 SHA，PushPlus 已配置时发送人工发布提醒。生产发布由维护者发起。
 
@@ -125,7 +125,7 @@ gh workflow run tri-agent-dev.yml --ref main -f action=review_pr -f pr_number="$
 
 分发器在 GitHub 托管 Runner 上运行，PR 合并使用可信的 `pull_request_target: closed` 定义，只检出 `main`。它从 GitHub 读取当前 Issue/PR 记录，并使用来源 Issue 或 PR 上的 Actions 机器人登记避免重复派发。若登记后派发失败或运行缺失，先核对 Actions 和目标 PR，再使用对应手动入口恢复。正常接力开始后直接跟进其 Actions 运行。
 
-生产发布时间由维护者选定。低风险代码 PR 即使通过按需自动合并，若需要部署仍保留 Issue，按通知从 GitHub 发起[人工发布](deployment.md#6-通过-github-actions-部署)。
+生产发布时间由维护者选定。白名单内的代码 PR 即使通过按需自动合并，若需要部署仍保留 Issue，按通知从 GitHub 发起[人工发布](deployment.md#6-通过-github-actions-部署)。
 
 ### 1.3 提示词与执行耗时
 
@@ -316,7 +316,9 @@ CI 按信任边界拆分为 `detect`（只读判定）→ `test`（无 Token/无
 
 ## 7. 部署、健康核验与精准关单
 
-运行时变更由维护者手动发起 `deploy.yml`。确认当前 `main` 的 `target_sha`，必要时填写 `site_url`。可填写 `issue_numbers`（逗号分隔）限定关单范围，或勾选 `skip_issue_close` 本次只发布。合并到 `main` 不触发生产部署。
+运行时变更由维护者手动发起 `deploy.yml`。核对上次成功部署到本次目标的净差异。四个业务目录有变化时，检查路由鉴权、服务写入、视图敏感信息及浏览器脚本，显式填写当前 `main` 的完整 `target_sha`，必要时填写 `site_url`。可填写 `issue_numbers`（逗号分隔）限定关单范围，或勾选 `skip_issue_close` 本次只发布。合并到 `main` 不触发生产部署。
+
+业务范围检查与 Issue 确认相互独立。手填 Issue 编号、关闭 Issue、跳过关单或强制跳过人工核验均不能替代目标确认。无业务变化时可留空，此时建立维护前还须确认线上镜像版本与预检基线相同。详见[发布操作](deployment.md#6-通过-github-actions-部署)。
 
 1. **部署前人工核验检查点（独立 `precheck` Job）**：在任何 `npm ci`、镜像构建、建立维护、备份与镜像切换前，以只读方式定位本次发布关联的 Issue：`issue_numbers` 手工指定优先；留空时通过 Actions API 只读查询最近一次 `deploy` Job 成功的 `deploy.yml` 运行 `head_sha` 作为当前已验收提交，再复用 `verify-deploy-issues.mjs` 的提交范围与关联 Issue 发现逻辑（不读取生产凭据、不执行额外生产操作）。仅识别每个关联 Issue「维护者预核验」段落中的 Markdown 复选框：存在未勾选 `- [ ]` 时默认阻断部署，并在运行摘要列出待核验项与关联 Issue；无该段、段落内无复选框或自由文本写“无”时不阻断常规发布。自动基线无法确认、API 异常或手工编号无效时按 Fail-Closed 阻断，该正常拦截不触发 `report-deploy-failure` 生产部署故障告警。
    - **显式强制跳过与审计**：`workflow_dispatch` 输入 `skip_manual_verification` 默认关闭，仅维护者显式启用时跳过上述人工核验检查点（可另填 `skip_manual_verification_reason`），并在运行摘要/日志及存在未确认项的关联 Issue 留言审计记录（触发者、UTC 时间、运行链接、目标提交、原因与待核验项；摘要列出全部关联 Issue，按 `run_id` 去重）；不跳过 `target_sha` 核对、测试、健康检查、回滚与关单核验，也不能被机器人、PR 内容或自动接力启用。`skip_issue_close` 不跳过该检查点；手工 `issue_numbers` 无效仍 Fail-Closed，自动基线定位失败仅在显式强制跳过时记录定位失败并继续；基线确定后的关联 Issue 发现、读取、身份校验或提交范围确认失败即使启用强制跳过仍阻断。

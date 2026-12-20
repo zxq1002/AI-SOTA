@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -275,6 +275,48 @@ test('locateAssociatedIssues：手工 issue_numbers 优先，自动范围依赖�
   assert.equal(auto.mode, 'discover');
   assert.deepEqual(auto.issueNumbers, [261]);
   assert.equal(auto.previousSha, previous);
+});
+
+test('部署范围独立于 Issue，四目录新增和移出均需显式确认，确认仍受待办约束', async (t) => {
+  const { dir, previous } = gitFixture(t);
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  const check = (base, target, extra = {}) => runDeployPrecheck({
+    api: mockApi({
+      runs: [{ id: 600, path: '.github/workflows/deploy.yml', event: 'workflow_dispatch', head_branch: 'main', status: 'completed', head_sha: base }],
+      jobsByRun: { 600: [{ name: 'deploy', conclusion: 'success' }] },
+      issues: { 261: PENDING_ISSUE, 263: FREE_TEXT_ISSUE, 264: { number: 264, state: 'closed' } },
+    }),
+    cwd: dir, env: baseEnv({ GITHUB_SHA: target, ...extra }),
+  });
+  assert.equal((await check(previous, git('rev-parse', 'HEAD'))).ok, true);
+  for (const path of ['src/routes', 'src/services', 'src/views', 'public/js']) {
+    const start = git('rev-parse', 'HEAD');
+    mkdirSync(join(dir, path), { recursive: true });
+    writeFileSync(join(dir, path, 'a.js'), path);
+    git('add', '.');
+    git('commit', '-qm', 'business change');
+    const head = git('rev-parse', 'HEAD');
+    for (const extra of [{}, { ISSUE_NUMBERS: '263' }, { ISSUE_NUMBERS: '264' }, { SKIP_MANUAL_VERIFICATION: 'true' }]) {
+      await assert.rejects(check(start, head, extra), (e) => e.message.includes(path) && e.message.includes('target_sha=' + head));
+    }
+    const confirmed = await check(start, head, { TARGET_SHA: head, ISSUE_NUMBERS: '263' });
+    assert.ok(confirmed.ok && confirmed.summary.includes(path));
+    assert.equal((await check(start, head, { TARGET_SHA: head, ISSUE_NUMBERS: '261' })).outcome, 'blocked');
+    git('mv', path + '/a.js', head + '.js');
+    git('commit', '-qm', 'move outside');
+    const end = git('rev-parse', 'HEAD');
+    await assert.rejects(check(head, end), /target_sha/);
+    assert.equal((await check(start, end)).ok, true, '按净差异判断，不累加已撤回的变化');
+  }
+});
+
+test('未知基线不能通过指定 Issue 或强制跳过来省略 target_sha', async () => {
+  for (const extra of [{ ISSUE_NUMBERS: '263' }, { SKIP_MANUAL_VERIFICATION: 'true' }]) {
+    await assert.rejects(runDeployPrecheck({
+      api: mockApi({ issues: { 263: FREE_TEXT_ISSUE } }),
+      env: baseEnv({ GITHUB_SHA: 'a'.repeat(40), ...extra }),
+    }), /target_sha/);
+  }
 });
 
 test('部署前置检查：未确认项默认阻断并在摘要列出关联 Issue 与待核验内容', async () => {
@@ -560,7 +602,15 @@ test('deploy.yml：独立 precheck 位于 npm ci/构建之前，权限隔离且�
   assert.equal(checkout.with['persist-credentials'], false);
   const check = precheck.steps.find((step) => step.run?.includes('scripts/ci/deploy-precheck.mjs'));
   assert.ok(check, 'precheck 必须实际运行 deploy-precheck.mjs');
-  assert.equal(check.env.TARGET_SHA, '${{ inputs.target_sha || github.sha }}');
+  assert.equal(check.env.TARGET_SHA, '${{ inputs.target_sha }}');
+  assert.equal(precheck.outputs.previous_sha, '${{ steps.scope.outputs.previous_sha }}');
+  assert.equal(check.id, 'scope');
+  const release = workflow.jobs.deploy.steps.find((step) => step.id === 'release');
+  assert.equal(release.env.CONFIRMED_SHA, '${{ inputs.target_sha }}');
+  assert.equal(release.env.PRECHECK_BASE_SHA, '${{ needs.precheck.outputs.previous_sha }}');
+  assert.match(release.run, /export EXPECTED_RUNNING_SHA="\$PRECHECK_BASE_SHA"/);
+  const script = readFileSync('deploy/deploy.sh', 'utf8');
+  assert.match(script, /"\$previous_revision" != "\$EXPECTED_RUNNING_SHA"[\s\S]*?die .+[\s\S]*?begin_owned_release "\$previous_accepted_candidate"/);
   assert.equal(check.env.ISSUE_NUMBERS, '${{ inputs.issue_numbers }}');
   assert.equal(check.env.SKIP_MANUAL_VERIFICATION, '${{ inputs.skip_manual_verification }}');
   assert.equal(check.env.SKIP_MANUAL_VERIFICATION_REASON, '${{ inputs.skip_manual_verification_reason }}');

@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       target_sha:
-        description: 要发布的 main 完整 SHA（留空使用触发时的 main）
+        description: 确认发布范围的 main 完整 SHA（路由、服务、视图、浏览器脚本有变更时必填）
         type: string
         default: ''
       auto_merge_sha:
@@ -70,6 +70,8 @@ jobs:
   # 仅本 Job 持 issues: write（强制跳过审计回写），高危 deploy Job 仍保持最小权限。
   precheck:
     name: precheck manual verification
+    outputs:
+      previous_sha: ${{ steps.scope.outputs.previous_sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -93,9 +95,10 @@ jobs:
           node-version: '26'
 
       - name: 部署前人工核验检查点
+        id: scope
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          TARGET_SHA: ${{ inputs.target_sha || github.sha }}
+          TARGET_SHA: ${{ inputs.target_sha }}
           ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
           SKIP_MANUAL_VERIFICATION: ${{ inputs.skip_manual_verification }}
           SKIP_MANUAL_VERIFICATION_REASON: ${{ inputs.skip_manual_verification_reason }}
@@ -194,12 +197,18 @@ jobs:
       - name: 受控发布并验收
         id: release
         env:
+          CONFIRMED_SHA: ${{ inputs.target_sha }}
+          PRECHECK_BASE_SHA: ${{ needs.precheck.outputs.previous_sha }}
           TARGET_SHA: ${{ inputs.target_sha || github.sha }}
           SITE_URL: ${{ inputs.site_url }}
           SKIP_TESTS: ${{ inputs.skip_tests }}
           SKIP_AGENTS: ${{ inputs.skip_agents }}
         run: |
           set -euo pipefail
+          if [ -z "$CONFIRMED_SHA" ]; then
+            [[ "$PRECHECK_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "缺少预检基线，请核对并填写 target_sha" >&2; exit 1; }
+            export EXPECTED_RUNNING_SHA="$PRECHECK_BASE_SHA"
+          fi
           args=(--yes --release-sha "$TARGET_SHA" --release-owner "gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
           [ -z "$SITE_URL" ] || args+=(--site-url "$SITE_URL")
           [ "$SKIP_TESTS" != "true" ] || args+=(--skip-tests)
