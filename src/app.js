@@ -167,6 +167,32 @@ const SECURITY_DEFAULTS = {
   subscriptionDailyMax: 200,
 };
 
+// 计算 Markdown 声明前的分隔换行：线性检查末尾最多两个逻辑换行，避免回溯正则与全量切片；
+// 单独的回车符后接 \n 会合并成一个 CRLF，仍无法与 --- 之间形成空行，故需补两个 \n
+export function markdownGap(content) {
+  const value = String(content ?? '');
+  let i = value.length;
+  let breaks = 0;
+  let lastIsLoneCR = false;
+  while (i > 0 && breaks < 2) {
+    const ch = value[i - 1];
+    if (ch === '\n') {
+      i -= i >= 2 && value[i - 2] === '\r' ? 2 : 1;
+      breaks += 1;
+      lastIsLoneCR = false;
+    } else if (ch === '\r') {
+      i -= 1;
+      breaks += 1;
+      lastIsLoneCR = true;
+    } else {
+      break;
+    }
+  }
+  if (breaks >= 2) return '';
+  if (breaks === 0) return '\n\n';
+  return lastIsLoneCR ? '\n\n' : '\n';
+}
+
 // mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
 // assetVersion：测试时可注入固定值或取值函数；未传入时按静态资源内容计算（开发环境每次请求重算）
 // briefingClock：测试时可注入简报服务的固定时钟；未传入时使用系统时钟
@@ -746,10 +772,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   // 分隔线前始终为空行，避免原文末行被 CommonMark 解析为 Setext 标题；声明不使用 Markdown 标题。
   function withMarkdownNotice(content, report) {
     const original = String(content ?? '');
-    const trailing = original.match(/[\r\n]*$/)?.[0] || '';
-    const breaks = trailing ? trailing.split(/\r\n|\n|\r/).length - 1 : 0;
-    // 单独的回车符后接 \n 会合并成一个 CRLF，仍无法与 --- 之间形成空行，故需补两个 \n
-    const gap = breaks >= 2 ? '' : breaks === 1 ? (trailing.endsWith('\r') ? '\n\n' : '\n') : '\n\n';
+    const gap = markdownGap(original);
     return `${original}${gap}---\n\n${markdownNotice(report)}\n`;
   }
 

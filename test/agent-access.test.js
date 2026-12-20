@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.js';
-import { buildApp } from '../src/app.js';
+import { buildApp, markdownGap } from '../src/app.js';
 import { prefersMarkdown, linkHeader } from '../src/lib/negotiate.js';
 import { config as viewConfig } from '../src/config.js';
 
@@ -17,9 +17,7 @@ const declarationOf = (body) => {
   return body.slice(at);
 };
 const expectedMarkdown = (content, { source = '', site = DEFAULT_SITE } = {}) => {
-  const trailing = content.match(/(?:\r\n|[\r\n](?!\n))*$/)?.[0] || '';
-  const breaks = trailing ? trailing.split(/\r\n|\n|\r/).length - 1 : 0;
-  const gap = breaks >= 2 ? '' : breaks === 1 ? (trailing.endsWith('\r') ? '\n\n' : '\n') : '\n\n';
+  const gap = markdownGap(content);
   const notice = source
     ? `> 来源：${source}\n>\n> 版权声明：© ${site} 版权所有。`
     : `> 版权声明：© ${site} 版权所有。`;
@@ -42,6 +40,22 @@ async function setup(t, extra = {}) {
   };
   return { app, db, seed };
 }
+
+test('markdownGap：按逻辑换行计数并处理单独回车符', () => {
+  for (const [tail, gap] of [
+    ['', '\n\n'],
+    ['\n', '\n'],
+    ['\r', '\n\n'],
+    ['\r\n', '\n'],
+    ['\n\n', ''],
+    ['\n\n\n', ''],
+    ['\r\r', ''],
+    ['\r\n\r\n', ''],
+    ['\r\n\n', ''],
+    ['\n\n\r\n', ''],
+    ['\n\r\n', ''],
+  ]) assert.equal(markdownGap(`正文${tail}`), gap, JSON.stringify(tail));
+});
 
 test('协商规则：只有显式要求且不低于 HTML 偏好时才返回 Markdown', () => {
   for (const [accept, expected] of [
