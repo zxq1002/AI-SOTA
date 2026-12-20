@@ -746,7 +746,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
   // 分隔线前始终为空行，避免原文末行被 CommonMark 解析为 Setext 标题；声明不使用 Markdown 标题。
   function withMarkdownNotice(content, report) {
     const original = String(content ?? '');
-    const trailing = original.match(/(?:\r\n|\n|\r)*$/)?.[0] || '';
+    const trailing = original.match(/[\r\n]*$/)?.[0] || '';
     const breaks = trailing ? trailing.split(/\r\n|\n|\r/).length - 1 : 0;
     // 单独的回车符后接 \n 会合并成一个 CRLF，仍无法与 --- 之间形成空行，故需补两个 \n
     const gap = breaks >= 2 ? '' : breaks === 1 ? (trailing.endsWith('\r') ? '\n\n' : '\n') : '\n\n';
