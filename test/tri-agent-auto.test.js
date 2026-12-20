@@ -1009,13 +1009,13 @@ test('代码自动合并拒绝未知、红线和改名前的红线；不跟随�
   for (const change of [
     (f) => { f.files[0].filename = '.github/workflows/ci.yml'; },
     (f) => { f.files[0].filename = 'src/lib/auth.js'; },
-    (f) => { f.files[0].filename = 'src/views/layout.js'; },
-    (f) => { f.files[0].filename = 'public/js/site.js'; },
+    (f) => { f.files[0].filename = 'src/services/oauth-core.js'; },
+    (f) => { f.files[0].filename = 'public/json/site.js'; },
     (f) => { f.files[0].filename = 'scripts/unknown.js'; },
     (f) => { f.files[0].filename = 'src/internal-unknown.js'; },
     (f) => { f.files[0].filename = 'src/lib/mailer.js'; },
-    (f) => { f.files[0].filename = 'src/routes/unknown.js'; },
-    (f) => { f.files[0].filename = 'src/services/unknown.js'; },
+    (f) => { f.files[0].filename = 'src/routes-extra/unknown.js'; },
+    (f) => { f.files[0].filename = 'src/services-extra/unknown.js'; },
     (f) => { f.files[0].status = 'renamed'; f.files[0].previous_filename = 'src/db.js'; },
     (f) => { f.files[0].status = 'renamed'; },
     (f) => { f.invalidFile = true; },
@@ -1035,17 +1035,26 @@ test('代码自动合并拒绝未知、红线和改名前的红线；不跟随�
   }
 });
 
-test('代码 PR 仅修改含令牌管理的简报路由也须人工合并', async () => {
-  const f = codeFixture();
-  f.files = [{ filename: 'src/routes/briefings.js', status: 'modified' }];
-  const result = await f.merge();
-  assert.equal(result.outcome, 'skipped');
-  assert.match(result.message, /人工合并红线/);
-  assert.equal(f.merges.length, 0);
+test('业务改动混入 OAuth 核心或将其改名移出，仍需人工合并', async () => {
+  const core = 'src/services/oauth-core.js';
+  for (const file of [
+    { filename: core, status: 'modified' },
+    { filename: 'src/services/moved.js', previous_filename: core, status: 'renamed' },
+    { filename: core, previous_filename: 'src/views/topics.js', status: 'renamed' },
+  ]) {
+    const f = codeFixture();
+    f.files = [{ filename: 'src/views/admin-topics.js', status: 'modified' }, file];
+    f.pr.changed_files = f.files.length;
+    assert.match((await f.merge()).message, /人工合并红线/);
+    assert.equal(f.merges.length, 0);
+  }
 });
 
-test('精确白名单内可自动合并，核心与新增未知路径仍走人工红线', async () => {
+test('四个业务目录允许授权合并，精确例外和其他核心路径仍受保护', async () => {
   for (const filename of [
+    'src/routes/briefings.js', 'src/routes/topics.js', 'src/services/store.js',
+    'src/services/oauth-core.test.js', 'src/services/new/file.js', 'public/js/site.js',
+    'src/views/briefings.js', 'src/views/admin.js', 'src/views/topics.js', 'src/views/admin-topics.js',
     'src/views/report-type.js', 'src/lib/report-length.js',
     'src/lib/briefing-filters.js', 'src/content/briefing-format.js',
     'public/css/site.css', 'public/favicon.svg', 'CONTRIBUTING.md',
@@ -1057,11 +1066,10 @@ test('精确白名单内可自动合并，核心与新增未知路径仍走人�
   }
 
   for (const filename of [
-    'src/views/briefings.js', 'src/lib/markdown.js', 'src/lib/mailer.js',
+    'src/services/oauth-core.js', 'src/lib/markdown.js', 'src/lib/mailer.js',
     'src/lib/site-url.js', 'src/lib/short-code.js', 'src/lib/briefing-citations.js',
     'src/lib/version-state.js', 'src/lib/robots.js', 'src/lib/negotiate.js',
-    'src/routes/topics.js', 'src/services/store.js', 'src/views/admin.js',
-    'public/js/site.js',
+    'src/db.js', 'src/lib/auth.js', 'scripts/ci/tri-agent-auto.mjs',
   ]) {
     const f = codeFixture();
     f.files = [{ filename, status: 'modified' }];

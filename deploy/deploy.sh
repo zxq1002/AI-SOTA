@@ -959,6 +959,10 @@ cmd_deploy() {
       [ "$DISCUSS_COMMIT" = "$DISCUSS_PINNED" ] || die "受控发布必须部署讨论组锁定版本"
     fi
     previous_revision=$(running_image_revision) || die "无法识别当前运行的站点镜像"
+    # 未显式确认目标时，预检所用的已验收基线必须与实际运行版本相同。
+    if [ -n "${EXPECTED_RUNNING_SHA:-}" ] && [ "$previous_revision" != "$EXPECTED_RUNNING_SHA" ]; then
+      die "线上版本与预检基线不一致，请核对实际发布范围并填写 target_sha"
+    fi
     if [[ "$previous_revision" =~ ^[0-9a-f]{40}$ ]]; then
       git -C "$ROOT" merge-base --is-ancestor "$previous_revision" "$RELEASE_SHA" \
         || die "当前线上提交不在发布目标历史中，请人工核对，禁止旧运行回退站点"

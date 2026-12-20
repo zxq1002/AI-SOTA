@@ -30,12 +30,12 @@
         "src/lib/bilingual-fences.js", "src/lib/briefing-filters.js", "src/lib/briefing-items.js",
         "src/lib/categories.js", "src/lib/diff.js", "src/lib/doc-history.js", "src/lib/meta.js",
         "src/lib/qr.js", "src/lib/report-format-check.js", "src/lib/report-length.js",
-        "src/views/cat-icons.js", "src/views/mark.js", "src/views/report-length.js", "src/views/report-type.js"
+        "src/routes/", "src/services/", "src/views/", "public/js/"
       ],
       "manual_paths": [
         ".githooks/", "SECURITY.md", "cli/",
         "src/app.js", "src/config.js", "src/server.js", "src/tasks.js",
-        "src/routes/", "src/services/",
+        "src/services/oauth-core.js",
         "src/lib/admin-notify.js", "src/lib/auth.js", "src/lib/briefing-citations.js",
         "src/lib/briefing-notify.js", "src/lib/discussion-maintenance.js",
         "src/lib/front-matter.js", "src/lib/history-audit.js", "src/lib/html.js",
@@ -44,12 +44,7 @@
         "src/lib/robots.js", "src/lib/rules-builtin.js", "src/lib/scanner.js",
         "src/lib/short-code.js", "src/lib/site-url.js", "src/lib/source-url.js",
         "src/lib/subscription-mail.js", "src/lib/topic-mail.js", "src/lib/version-state.js",
-        "src/views/admin.js", "src/views/admin-topics.js", "src/views/briefing-oauth.js",
-        "src/views/briefings.js", "src/views/discussion-models.js", "src/views/layout.js",
-        "src/views/mcp.js", "src/views/public.js", "src/views/report-oauth.js",
-        "src/views/subscriptions.js", "src/views/topics.js",
-        "src/content/report-mcp-tools.js",
-        "public/js/"
+        "src/content/report-mcp-tools.js"
       ]
     },
     "runner_queue_alert": {

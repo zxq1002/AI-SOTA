@@ -1,7 +1,7 @@
 # 部署与运维
 
-> 版本 v1.67.1 · 更新日期 2026-12-18 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
-> 文档修订日期：2026-12-18；上行为项目版本日期。
+> 版本 v1.69.0 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 文档修订日期：2026-12-20；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
 
@@ -294,12 +294,14 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 
 ## 6. 通过 GitHub Actions 部署
 
-除了在本机执行 `./deploy/deploy.sh`，也可以在 GitHub 上手动触发工作流 `.github/workflows/deploy.yml` 完成同样的部署：Actions 页选择 **deploy** → **Run workflow**，或在本机执行 `gh workflow run deploy`。本机直接执行 `./deploy/deploy.sh` 不经过 GitHub Actions 的 `precheck` 人工核验检查点，需维护者自行核对关联 Issue 的「维护者预核验」复选框状态。
+除了在本机执行 `./deploy/deploy.sh`，也可以在 GitHub 上手动触发工作流 `.github/workflows/deploy.yml` 完成同样的部署：Actions 页选择 **deploy** → **Run workflow**，或在本机执行 `gh workflow run deploy`。本机直接执行 `./deploy/deploy.sh` 不经过 GitHub Actions 的 `precheck` 人工核验检查点，需维护者自行核对实际业务变更范围和关联 Issue 的「维护者预核验」复选框状态。
 
 - **执行过程**：在 GitHub 托管的 ARM64 运行器（`ubuntu-24.04-arm`）上安装依赖，由 Secrets 生成 `deploy/deploy.env` 与 `deploy/site.local.json`，再调用带目标 SHA 与维护归属的 `deploy.sh`。镜像在 ARM64 上原生构建；首次建站沿用本机初始化流程。
 - **席位清单一致性**：部署测试会比较执行器默认席位清单与随部署安装的讨论组默认清单；仅职责文案不一致时输出提示，不阻断部署。生产议题使用执行器生成的冻结快照，独立手工入口以讨论组默认清单为准。
 - **Claude 兼容路由**：部署登录检查会识别 `/etc/ai-sota-routes.json` 中已登记的兼容路由；Claude 官方未登录但存在兼容路由时，输出已登记路由并跳过官方登录告警。执行器按冻结模型配置校验路由登记与凭据，只有官方直连绑定要求 `claude` 登录。
 - **只能手动触发**：合并到 main 不会自动上线。同一时间只运行一个部署，后触发的排队等待。
+- **业务变更确认**。对比最近一次 `deploy` 作业成功的提交与本次触发的主干提交。可用 `git diff --no-renames "$PREVIOUS_SHA" "$REVIEWED_SHA" -- src/routes src/services src/views public/js` 查看净差异，包括删除和跨目录改名。分别核对接口鉴权、数据写入、敏感信息展示和浏览器脚本。命中时在 Actions 的 `target_sha` 填入已核对的 40 位提交号，或执行 `gh workflow run deploy.yml --ref main -f target_sha="$REVIEWED_SHA"`。不要在触发时自动取最新值替代人工确认。
+- **基线与例外**。无业务差异可留空，此时在建立维护前还会核对实际运行的镜像版本；与预检基线不一致时停止。若上次从本机直接部署，下次在 Actions 发布时请按线上实际版本复核差异并填写 `target_sha`，否则基线漂移会在 `deploy` 作业中触发发布失败告警。基线未知时先人工核对线上版本和实际范围，显式填写 `target_sha`，并按原规则指定关联 Issue 或显式审计跳过 Issue 核验。手填编号、已关闭 Issue、跳过人工核验或关单均不豁免业务确认。填写目标也不会自动勾选 Issue 待办。
 - **部署前人工核验检查点**：`deploy.yml` 先运行独立只读 `precheck` Job，在 `npm ci` 与镜像构建前检查关联 Issue 的「维护者预核验」段：每项写成 `- [ ]`，维护者完成后改为 `- [x]`；仍有未勾选项时默认阻断部署并在运行摘要列出关联 Issue 与待核验内容，该拦截不会触发 `report-deploy-failure` 生产部署故障告警。无该段、无复选框或自由文本写“无”时不阻断。`issue_numbers` 手工指定优先；留空通过只读 Actions API 查找上次 `deploy` Job 成功的 `deploy.yml` 运行提交作为已验收基线（不读取生产凭据），基线无法确认时按 Fail-Closed 阻断，需填写 `issue_numbers` 或显式强制跳过。
 - **强制跳过人工核验**：工作流输入 `skip_manual_verification` 默认关闭（`false`），仅维护者显式启用时可填写可选 `skip_manual_verification_reason`；启用仅在运行摘要/日志（并仅向存在未确认项的关联 Issue）留下含触发者、UTC 时间、运行链接、原因与未确认项的审计记录（按 `run_id` 去重；摘要列出全部关联 Issue），不跳过 `target_sha` 核对、测试、健康检查、回滚与关单核验；`skip_issue_close` 不跳过人工核验检查点；手工 `issue_numbers` 无效仍阻断。若显式强制跳过时自动基线未能定位，摘要记录定位失败并继续；基线确定后的关联 Issue 发现/读取/身份校验或提交范围确认失败仍阻断。
 - **仓库 Secrets**（Settings → Secrets and variables → Actions）：
@@ -313,7 +315,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 | `DISCUSS_REPO` | 可选，讨论组项目仓库（`所有者/仓库名`） |
 | `DISCUSS_REPO_KEY` | 可选，讨论组项目仓库的只读部署私钥（该仓库 Settings → Deploy keys 添加对应公钥）；与 `DISCUSS_REPO` 同时设置后，工作流按 `discuss/discussion-group.lock` 检出已验证的讨论组提交并同步规约到服务器，启用执行器时两项均须设置，缺少仓库则部署在站点切换前失败 |
 
-- **运行参数**：`target_sha` 用于确认本次发布的当前实时 `main` 完整 SHA（留空使用触发时的 `main`；不支持选择较早历史提交，目标漂移或与实时 `main` 不一致时拒绝执行）。`issue_numbers` 可手工指定 Issue，留空按部署差异识别；`skip_manual_verification` / `skip_manual_verification_reason` 仅用于维护者显式强制跳过人工核验检查点并留审计；`skip_issue_close` 可跳过关单核验。`site_url` 可覆盖对外健康地址。`skip_agents` 可跳过 CLI 更新，`skip_tests` 仅用于紧急处置。受控发布拒绝强制重启、旧自动接力参数和非锁定讨论组版本。
+- **运行参数**：`target_sha` 用于确认本次发布的当前实时 `main` 完整 SHA（仅在确认四个业务目录无变化时可留空使用触发时的 `main`；不支持选择较早历史提交，目标漂移或与实时 `main` 不一致时拒绝执行）。`issue_numbers` 可手工指定 Issue，留空按部署差异识别；`skip_manual_verification` / `skip_manual_verification_reason` 仅用于维护者显式强制跳过人工核验检查点并留审计；`skip_issue_close` 可跳过关单核验。`site_url` 可覆盖对外健康地址。`skip_agents` 可跳过 CLI 更新，`skip_tests` 仅用于紧急处置。受控发布拒绝强制重启、旧自动接力参数和非锁定讨论组版本。
 - **配置变更**：修改本机 `deploy/deploy.env` 或 `site.local.json` 后，需同步更新对应 Secret，例如 `gh secret set DEPLOY_ENV < deploy/deploy.env`。
 - **撤销**：删除服务器 `~/.ssh/authorized_keys` 中注释为 `ai-sota-github-actions-deploy` 的一行，并删除仓库中的 `DEPLOY_SSH_KEY`，即可停用该通道，不影响本机部署。
 - **注意**：部署账号具备免密 sudo，持有部署私钥即可控制服务器；仓库写权限等同于部署权限，请只授予可信成员。运行器出口 IP 不固定，SSH 端口需对外开放。
@@ -337,6 +339,7 @@ data/backups/        备份：按后台“设置 > 数据备份”的策略自�
 ## 本文更新历史
 
 - 2026-12-18 · v1.67.1：新增 `GLOBAL_RATE_PER_MIN`（默认 1200）全站兜底限流配置说明；CI 与三工具流水线关闭 GitHub Actions 缓存访问以防不可信 PR 缓存投毒。
+- 2026-12-20 · v1.69.0：业务目录变更复用 `target_sha` 显式确认，未填时核对线上基线。
 - 2026-12-18 · v1.67.0：部署前新增独立只读 `precheck` 人工核验检查点（Issue「维护者预核验」段 Markdown 复选框结构化确认、Actions API 只读基线定位、显式强制跳过与审计留痕）；免部署自动关单前同样识别未确认项并保持 Issue 打开。
 - 2026-12-05 · v1.55.0：新增数据库快照可选上传至 OCI Object Storage 的配置、凭据边界、对象名与生命周期过滤模式、运行停用及恢复步骤；补充按桶和 `request.permission` 收窄的无删除权限 IAM 策略、首次与强制分片上传验收、部署启用前的前缀校验，以及停用与失败回滚的状态核对。
 - 2026-12-03 · v1.49.3：区分免部署关单与生产部署关单，明确启用顺序与版本显示口径。
