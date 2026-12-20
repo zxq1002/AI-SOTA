@@ -1,6 +1,6 @@
 # 架构与流程
 
-> 版本 v1.73.1 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.74.0 · 更新日期 2026-12-21 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 
 站点的设计要点、报告发布流程、格式选择与视觉规范。总体结构图与组件职责见 [README §2 架构总览](../README.md#2-架构总览)。
 
@@ -201,7 +201,7 @@ flowchart TD
 - 分享卡片的绝对地址只取有效的 `PUBLIC_URL`，不按请求 Host 拼接，避免页面中出现伪造的主机名；未配置时省略 `og:url` 与 `og:image`，卡片只有文字（`twitter:card` 为 `summary`）。搜索与标签页的 `og:url` 带上筛选参数，与页面标题一致。HTTPS 部署时 `deploy.sh` 默认把 `PUBLIC_URL` 设为 `https://DOMAIN`。本站不接入微信 JS-SDK（需要公众号并绑定 JS 接口安全域名），微信对页面元信息的读取规则未公开，显示效果以实际为准；微信会缓存链接预览，修改后可能需要等待缓存过期。
 - 搜索引擎：可索引的公开页面输出 `<link rel="canonical">`，地址与 `og:url` 相同；首页的呈现方式参数（`view`）不进入规范地址，第 2 页起带页码并在标题中注明。历史版本、私密与未上架报告、搜索与标签页等 noindex 页面不输出规范地址，避免与“不索引”矛盾。报告页输出 JSON-LD 结构化数据 `TechArticle`（`datePublished` 取首次上架时间，`dateModified` 取当前版本时间且不早于上架时间，作者与发布方为站点机构）与 `BreadcrumbList`（全部报告 > 分类 > 报告），首页第 1 页输出 `WebSite` 与 `Organization`；序列化后转义 `< > &` 与 U+2028/U+2029，报告标题无法闭合脚本。规范地址与结构化数据同样只用 `PUBLIC_URL`，未配置时不输出。首页标题由 `SITE_HOME_TITLE` 配置。多带尾斜杠的页面地址（如 `/r/slug/`）在没有路由匹配时 301 跳转到不带斜杠的地址，接口、非 GET/HEAD 请求与去掉斜杠后以 `//` 或 `/\` 开头的地址不跳转。结构化数据只帮助搜索引擎理解页面，是否展示为富媒体结果由搜索引擎决定。
 - 站点地图：`/sitemap.xml` 保留报告与分组节点，另包含资讯列表 `/briefings` 与全部已上架资讯正文；分类筛选页（`/?cat=…`）与首页、分类导航重复，不再列入 sitemap，分类页面本身仍可访问、保留站内导航、自引用 canonical 且可索引。资讯地址用独立只读查询获取，不受列表分页限制；只列已采用的公开版本，不列待审、草稿、下架、已删除内容或定位、筛选、预填参数。资讯列表不填写 lastmod；已上架资讯正文的 `lastmod` 取当前公开版本的 `briefing_versions.created_at`，与报告 `lastmod` 口径一致，不使用会随候选接收、编辑、拒绝、改日期等管理操作变化的 `briefings.updated_at`，也不使用每次重新上架都会覆盖的 `briefings.published_at`。源站每次请求生成，沿用 10 分钟缓存与 50 000 条协议上限。
-- 索引边界：公开报告当前版的 `raw.md` 成功下载以 HTTP `Link: <对应 HTML 地址>; rel="canonical"` 表示格式归并，和 HTML 共用 `canonicalUrl`，保留原 RSS、sitemap Link；权限和下载内容不变。公开报告的标签筛选页保留 `noindex` 并允许跟踪链接，带搜索条件时仍为 `noindex, nofollow`；资讯搜索与标签、来源、系列、日期筛选页同样使用 `noindex`、允许跟踪链接，且不输出 canonical；不带有效筛选条件的资讯列表及正常分页保持可索引。路由校验与页面索引判断共用 `src/lib/briefing-filters.js` 的字段定义与长度限制。私密口令页、议题和其他流程页的原策略保持不变。
+- 索引边界：公开报告当前版的 `raw.md` 成功下载以 HTTP `Link: <对应 HTML 地址>; rel="canonical"` 表示格式归并，和 HTML 共用 `canonicalUrl`，保留原 RSS、sitemap Link；权限、访问控制、`robots.txt`、规范报告链接与 HTML 渲染不变。全部 Markdown 输出（`/r/:slug/raw.md`、公开历史版本 `/r/:slug/v/:seq/raw.md`，以及 `/r/:slug`、`/r/:slug/v/:seq` 的 `Accept: text/markdown` 协商）均在保持存储原文逐字节位于响应最前（不改写 front matter、结尾换行或行号）的前提下，在末尾按需补足空行后以 `---` 分隔并追加固定站点声明块（不使用 Markdown 标题）：有效 `PUBLIC_URL` 时来源链接指向当前规范报告地址 `<origin>/r/<slug>`（历史版本同样指向当前报告，不指向历史页面）；未配置或无效时省略来源链接行，仅保留基于 `SITE_TITLE` 单行纯文本规范化的静态版权声明（不含动态年份，保证响应确定性与 ETag/缓存稳定）；私密未解锁、未上架/未找到 404 与紧急禁图 503 不走声明拼接，已解锁私密报告保留 `private, no-store`。公开报告的标签筛选页保留 `noindex` 并允许跟踪链接，带搜索条件时仍为 `noindex, nofollow`；资讯搜索与标签、来源、系列、日期筛选页同样使用 `noindex`、允许跟踪链接，且不输出 canonical；不带有效筛选条件的资讯列表及正常分页保持可索引。路由校验与页面索引判断共用 `src/lib/briefing-filters.js` 的字段定义与长度限制。私密口令页、议题和其他流程页的原策略保持不变。
 - 讨论组介绍文字集中在 `src/content/group.js`，成员或规则调整时只需改这一个文件。
 
 ## 模型设置与议题快照

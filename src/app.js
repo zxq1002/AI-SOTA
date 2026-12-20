@@ -21,7 +21,7 @@ import { DEFAULT_TRUSTED_PROXIES } from './config.js';
 import { renderMarkdown } from './lib/markdown.js';
 import { inspectMarkdownInlineImages } from './lib/inline-images.js';
 import { auditHistory } from './lib/history-audit.js';
-import { extractMeta } from './lib/meta.js';
+import { extractMeta, plainText } from './lib/meta.js';
 import { lineDiff } from './lib/diff.js';
 import * as pub from './views/public.js';
 import * as adm from './views/admin.js';
@@ -166,6 +166,32 @@ const SECURITY_DEFAULTS = {
   // 订阅邮件每日上限不属于安全配置，但同样需要调用方未提供时有确定取值
   subscriptionDailyMax: 200,
 };
+
+// 计算 Markdown 声明前的分隔换行：线性检查末尾最多两个逻辑换行，避免回溯正则与全量切片；
+// 单独的回车符后接 \n 会合并成一个 CRLF，仍无法与 --- 之间形成空行，故需补两个 \n
+export function markdownGap(content) {
+  const value = String(content ?? '');
+  let i = value.length;
+  let breaks = 0;
+  let lastIsLoneCR = false;
+  while (i > 0 && breaks < 2) {
+    const ch = value[i - 1];
+    if (ch === '\n') {
+      i -= i >= 2 && value[i - 2] === '\r' ? 2 : 1;
+      breaks += 1;
+      lastIsLoneCR = false;
+    } else if (ch === '\r') {
+      i -= 1;
+      breaks += 1;
+      lastIsLoneCR = true;
+    } else {
+      break;
+    }
+  }
+  if (breaks >= 2) return '';
+  if (breaks === 0) return '\n\n';
+  return lastIsLoneCR ? '\n\n' : '\n';
+}
 
 // mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
 // assetVersion：测试时可注入固定值或取值函数；未传入时按静态资源内容计算（开发环境每次请求重算）
@@ -730,6 +756,26 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     return false;
   }
 
+  // Markdown 末尾的站点声明：只依赖可信站点配置与报告 slug，不含动态年份等每请求变化字段，保证缓存与 ETag 稳定
+  function markdownNotice(report) {
+    const source = canonicalUrl(config.publicUrl, `/r/${encodeURIComponent(report.slug)}`);
+    const siteName = plainText(config.siteTitle)
+      .replace(/[#`*_~[\]<>\\|]/g, ' ')
+      .replace(/\s+/g, ' ').trim().slice(0, 120) || '本站';
+    const lines = [];
+    if (source) lines.push(`> 来源：${source}`, '>');
+    lines.push(`> 版权声明：© ${siteName} 版权所有。`);
+    return lines.join('\n');
+  }
+
+  // 保留原始正文逐字节不变，仅在末尾按需补足换行后追加分隔线与声明：
+  // 分隔线前始终为空行，避免原文末行被 CommonMark 解析为 Setext 标题；声明不使用 Markdown 标题。
+  function withMarkdownNotice(content, report) {
+    const original = String(content ?? '');
+    const gap = markdownGap(original);
+    return `${original}${gap}---\n\n${markdownNotice(report)}\n`;
+  }
+
   // 报告原文：下载接口作为附件，内容协商时内联返回。私密、未上架或管理员响应已由 resolveReport 设为 private, no-store，不得被覆盖
   function sendMarkdown(req, reply, report, version, { inline = false } = {}) {
     // 紧急禁图期间，包含内联图的历史/当前原文也不得经下载或内容协商绕过缓存禁图。
@@ -741,7 +787,10 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const name = `${report.slug}${version.label ? '-' + version.label : ''}.md`;
     reply.type('text/markdown; charset=utf-8');
     if (!inline) reply.header('Content-Disposition', `attachment; filename="report.md"; filename*=UTF-8''${encodeURIComponent(name)}`);
-    return sendPublicCacheable(reply, req, { contentType: 'text/markdown; charset=utf-8', body: version.content });
+    return sendPublicCacheable(reply, req, {
+      contentType: 'text/markdown; charset=utf-8',
+      body: withMarkdownNotice(version.content, report),
+    });
   }
 
   app.get('/r/:slug/raw.md', async (req, reply) => {

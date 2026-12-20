@@ -14,6 +14,12 @@ import {
 const PUBLIC_CC = 'public, max-age=300, must-revalidate';
 const ETAG_RE = /^W\/"[0-9a-f]{32}"$/;
 
+// 公开 Markdown 响应 = 存储原文逐字节 + 末尾站点来源/版权声明
+function expectedMarkdown(content, slug) {
+  const gap = content.endsWith('\n\n') ? '' : content.endsWith('\n') ? '\n' : '\n\n';
+  return `${content}${gap}---\n\n> 来源：https://reports.test/r/${encodeURIComponent(slug)}\n>\n> 版权声明：© 测试站点 版权所有。\n`;
+}
+
 function fakeReply(initial = {}) {
   const headers = new Map(Object.entries(initial).map(([k, v]) => [k.toLowerCase(), v]));
   const reply = {
@@ -271,7 +277,7 @@ test('公开报告 HTML/Markdown：短期公共缓存、确定性 ETag、304 与
   assert.notEqual(md.headers.etag, etag, 'HTML 与 Markdown 表示 ETag 不同');
   assert.equal(md.headers['content-disposition'], undefined);
   assert.match(md.headers.link, /<\/r\/cache-report>; rel="alternate"; type="text\/html"/);
-  assert.equal(md.body, app.store.getVersionById(report.current_version_id).content);
+  assert.equal(md.body, expectedMarkdown(app.store.getVersionById(report.current_version_id).content, report.slug));
 
   const htmlEtagOnMd = await app.inject({ url, headers: { accept: 'text/markdown', 'if-none-match': etag } });
   assert.equal(htmlEtagOnMd.statusCode, 200, 'HTML 的 ETag 不得命中 Markdown 表示');
@@ -524,7 +530,7 @@ test('访问控制矩阵：私密、未上架、未公开历史、管理员与�
   assert.equal(histMd.headers.vary, 'Accept, Cookie');
   assert.match(histMd.headers.etag, ETAG_RE);
   assert.notEqual(histMd.headers.etag, histHtml.headers.etag);
-  assert.equal(histMd.body, app.store.getVersion(hist.id, 1).content);
+  assert.equal(histMd.body, expectedMarkdown(app.store.getVersion(hist.id, 1).content, hist.slug));
   const histRaw = await app.inject('/r/hist-report/v/1/raw.md');
   assert.equal(histRaw.statusCode, 200);
   assert.equal(histRaw.headers['cache-control'], PUBLIC_CC);
