@@ -310,6 +310,39 @@ test('部署范围独立于 Issue，四目录新增和移出均需显式确认�
   }
 });
 
+test('手填 Issue 遇到 API 故障、缺失提交或非祖先基线时要求显式确认，空白无效', async (t) => {
+  const { dir, previous, target } = gitFixture(t);
+  for (const base of [null, 'f'.repeat(40), target]) {
+    const api = mockApi({
+      issues: { 263: FREE_TEXT_ISSUE },
+      runs: [{ id: 600, path: '.github/workflows/deploy.yml', event: 'workflow_dispatch', head_branch: 'main', status: 'completed', head_sha: base }],
+      jobsByRun: { 600: [{ name: 'deploy', conclusion: 'success' }] },
+    });
+    if (!base) api.request = async () => { throw new Error('API unavailable'); };
+    const check = (TARGET_SHA) => runDeployPrecheck({
+      api, cwd: dir, env: baseEnv({ GITHUB_SHA: previous, TARGET_SHA, ISSUE_NUMBERS: '263' }),
+    });
+    await assert.rejects(check(''), /target_sha/);
+    await assert.rejects(check('   '), /缺少有效的部署目标/);
+    const result = await check(previous);
+    assert.equal(result.ok, true);
+    assert.match(result.summary, /业务范围：(?:基线未知|无法核实部署历史)/);
+  }
+});
+
+test('部署脚本在维护前核对隐式发布基线，已确认目标不受此限制', () => {
+  const script = readFileSync(new URL('../deploy/deploy.sh', import.meta.url), 'utf8');
+  const guard = script.match(/    if \[ -n "\$\{EXPECTED_RUNNING_SHA[^]*?\n    fi/);
+  assert.ok(guard);
+  const run = (expected, actual) => execFileSync('bash', ['-ec', 'die() { exit 17; }\n' + guard[0]], {
+    env: { ...process.env, EXPECTED_RUNNING_SHA: expected, previous_revision: actual },
+  });
+  const sha = 'a'.repeat(40);
+  run(sha, sha);
+  run('', 'b'.repeat(40));
+  for (const actual of ['', 'b'.repeat(40)]) assert.throws(() => run(sha, actual), { status: 17 });
+});
+
 test('未知基线不能通过指定 Issue 或强制跳过来省略 target_sha', async () => {
   for (const extra of [{ ISSUE_NUMBERS: '263' }, { SKIP_MANUAL_VERIFICATION: 'true' }]) {
     await assert.rejects(runDeployPrecheck({
@@ -654,6 +687,7 @@ test('旧人工核验阻塞分流与提示词文案已清理', () => {
 });
 
 test('CLI 真实入口：阻断退出非零且不写评论，强制跳过退出零并写入审计评论', async (t) => {
+  const { dir, previous, target } = gitFixture(t);
   const comments = [];
   let lastPost = null;
   const server = createServer((req, res) => {
@@ -666,6 +700,10 @@ test('CLI 真实入口：阻断退出非零且不写评论，强制跳过退出�
         res.end(JSON.stringify(data));
       };
       const pathname = new URL(req.url, 'http://localhost').pathname;
+      if (pathname.endsWith('/runs')) return send(200, { workflow_runs: [
+        { id: 600, path: '.github/workflows/deploy.yml', event: 'workflow_dispatch', head_branch: 'main', status: 'completed', head_sha: previous },
+      ] });
+      if (pathname.endsWith('/600/jobs')) return send(200, { jobs: [{ name: 'deploy', conclusion: 'success' }] });
       if (req.method === 'GET' && pathname === '/repos/o/r/issues/261') return send(200, PENDING_ISSUE);
       if (req.method === 'GET' && pathname === '/repos/o/r/issues/261/comments') return send(200, comments);
       if (req.method === 'POST' && pathname === '/repos/o/r/issues/261/comments') {
@@ -679,16 +717,17 @@ test('CLI 真实入口：阻断退出非零且不写评论，强制跳过退出�
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const apiBase = `http://127.0.0.1:${server.address().port}`;
-  const dir = mkdtempSync(join(tmpdir(), 'deploy-precheck-cli-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const output = join(dir, 'output');
+  writeFileSync(output, '');
   const summary = join(dir, 'summary.md');
   const base = {
     ...process.env,
     GITHUB_API_URL: apiBase,
     GITHUB_TOKEN: 'cli-token',
     GITHUB_REPOSITORY: 'o/r',
-    GITHUB_SHA: 'a'.repeat(40),
-    TARGET_SHA: 'a'.repeat(40),
+    GITHUB_SHA: target,
+    TARGET_SHA: '',
+    GITHUB_OUTPUT: output,
     ISSUE_NUMBERS: '261',
     GITHUB_ACTOR: 'zxq1002',
     GITHUB_RUN_ID: '900',
@@ -698,7 +737,7 @@ test('CLI 真实入口：阻断退出非零且不写评论，强制跳过退出�
   };
   const script = new URL('../scripts/ci/deploy-precheck.mjs', import.meta.url).pathname;
   const runCli = (env) => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [script], { env });
+    const child = spawn(process.execPath, [script], { env, cwd: dir });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => { stdout += chunk; });
@@ -712,6 +751,7 @@ test('CLI 真实入口：阻断退出非零且不写评论，强制跳过退出�
   assert.match(readFileSync(summary, 'utf8'), /阻断部署/);
   assert.match(readFileSync(summary, 'utf8'), /在 320px\/720px 视口核对页脚/);
   assert.equal(lastPost, null);
+  assert.equal(readFileSync(output, 'utf8'), '');
 
   writeFileSync(summary, '');
   const forced = await runCli({
@@ -720,6 +760,7 @@ test('CLI 真实入口：阻断退出非零且不写评论，强制跳过退出�
     SKIP_MANUAL_VERIFICATION_REASON: '受控窗口',
   });
   assert.equal(forced.status, 0, forced.stdout + forced.stderr);
+  assert.equal(readFileSync(output, 'utf8'), `previous_sha=${previous}\n`);
   assert.match(forced.stdout, /跳过部署前人工核验检查点/);
   assert.match(readFileSync(summary, 'utf8'), /强制跳过/);
   assert.match(readFileSync(summary, 'utf8'), /受控窗口/);

@@ -168,16 +168,26 @@ function modeLabel(located, targetSha) {
 // 按两个发布树的净差异核对，禁用重命名折叠以同时覆盖移入和移出。
 const BUSINESS_PATHS = ['src/routes', 'src/services', 'src/views', 'public/js'];
 
-function confirmBusinessScope(previousSha, targetSha, explicit, cwd) {
+function confirmBusinessScope(located, targetSha, explicit, cwd) {
+  const { previousSha } = located;
   if (!previousSha) {
     if (!explicit) throw new Error('无法确定业务变更范围，请核对线上版本并显式填写完整 target_sha');
-    return '业务范围基线未知，维护者已显式确认 target_sha';
+    return '基线未知，维护者已显式确认 target_sha';
   }
-  const paths = execFileSync('git', [
-    'diff', '--no-renames', '--name-only', '-z', previousSha, targetSha, '--', ...BUSINESS_PATHS,
-  ], { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
+  let paths;
+  try {
+    // 自动定位 Issue 时已经校验过历史，手填编号时复用相同校验。
+    if (located.mode === 'manual') releaseCommits(previousSha, targetSha, cwd);
+    paths = execFileSync('git', [
+      'diff', '--no-renames', '--name-only', '-z', previousSha, targetSha, '--', ...BUSINESS_PATHS,
+    ], { cwd, encoding: 'utf8', stdio: 'pipe' }).split('\0').filter(Boolean);
+  } catch (cause) {
+    const message = `无法核实部署历史或业务差异（${previousSha}..${targetSha}）`;
+    if (located.mode === 'manual' && explicit) return message + '，已手填 Issue 并显式确认 target_sha';
+    throw new Error(message + '，请核对线上版本、指定 issue_numbers 并显式填写 target_sha', { cause });
+  }
   const dirs = BUSINESS_PATHS.filter((dir) => paths.some((p) => p === dir || p.startsWith(dir + '/')));
-  const scope = `业务范围 ${previousSha}..${targetSha}（${dirs.join('、') || '四个业务目录无变更'}）`;
+  const scope = `${previousSha.slice(0, 7)}..${targetSha.slice(0, 7)}（${dirs.join('、') || '四个业务目录无变更'}）`;
   if (dirs.length && !explicit) {
     throw new Error(`${scope}。请核对上述差异，再显式填写 target_sha=${targetSha}`);
   }
@@ -242,13 +252,13 @@ export async function runDeployPrecheck({
       if (!targetInput) throw new Error('无法查询部署基线，请核对线上版本并显式填写 target_sha', { cause: error });
     }
   }
-  const scope = confirmBusinessScope(located.previousSha, targetSha, Boolean(targetInput), cwd);
+  const scope = confirmBusinessScope(located, targetSha, Boolean(targetInput), cwd);
   const verified = located.issues.map((issue) => ({
     number: issue.number,
     ...parseManualVerification(issue.body),
   }));
   const pendingIssues = verified.filter((entry) => entry.pending);
-  const label = modeLabel(located, targetSha) + `\n- ${scope}`;
+  const rangeLines = [`- 定位方式：${modeLabel(located, targetSha)}`, `- 业务范围：${scope}`];
 
   if (forceSkip) {
     if (!runUrl) throw new Error('缺少运行链接，无法写入强制跳过审计');
@@ -265,7 +275,7 @@ export async function runDeployPrecheck({
       `- 时间：\`${checkedAt}\``,
       `- 运行记录：[查看运行](${runUrl})`,
       `- 目标提交：\`${targetSha}\``,
-      `- 定位方式：${label}`,
+      ...rangeLines,
       `- 跳过原因：${reason ? safeInline(reason) : '（未填写）'}`,
       ...(locationError ? [`- 关联 Issue 定位未完成：${safeInline(locationError.message)}`] : []),
       '',
@@ -290,7 +300,7 @@ export async function runDeployPrecheck({
       `- 时间：\`${checkedAt}\``,
       `- 运行记录：${runUrl}`,
       `- 目标提交：\`${targetSha}\``,
-      `- 定位方式：${label}`,
+      ...rangeLines,
       `- 关联 Issue：${associatedText}`,
       `- 跳过原因：${safeInline(reason) || '（未填写）'}`,
       ...(locationError ? [`- 关联 Issue 定位未完成：${safeInline(locationError.message)}`] : []),
@@ -313,7 +323,7 @@ export async function runDeployPrecheck({
     const summary = [
       '## 部署前人工核验：阻断部署',
       `- 关联 Issue：${verified.map((entry) => `#${entry.number}`).join('、')}`,
-      `- 定位方式：${label}`,
+      ...rangeLines,
       `- 目标提交：\`${targetSha}\``,
       '',
       '### 待确认项',
@@ -330,7 +340,7 @@ export async function runDeployPrecheck({
   const summary = [
     '## 部署前人工核验：通过',
     `- 关联 Issue：${verified.length ? verified.map((entry) => `#${entry.number}`).join('、') : '无'}`,
-    `- 定位方式：${label}`,
+    ...rangeLines,
     `- 目标提交：\`${targetSha}\``,
     '- 结论：关联 Issue 均无未确认的人工核验项',
   ].join('\n');
