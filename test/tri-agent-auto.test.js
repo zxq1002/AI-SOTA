@@ -859,7 +859,7 @@ function codeFixture() {
   f.pr = pull('code', { state: 'open', draft: false, merged: false, mergeable: true, mergeable_state: 'clean' });
   f.approvals[0].body = '/tri-agent auto-merge-code';
   f.api.hasClosingIssueLinks = async () => Boolean(f.closingLink);
-  f.api.hasOnlyNormalFiles = async () => !f.invalidFile;
+  f.api.nonNormalFiles = async (paths) => f.invalidFile ? paths.slice(0, 1) : [];
   f.files = [{ filename: 'docs/example.md', status: 'added' }];
   f.merge = (overrides = {}) => mergeApprovedPull({
     api: f.api, config: f.config, prNumber, sha: headSha, alert: async (...args) => f.alerts.push(args), ...overrides,
@@ -1035,6 +1035,91 @@ test('代码自动合并拒绝未知、红线和改名前的红线；不跟随�
   }
 });
 
+test('文件类型检查定位链接和缺失路径，截断的树不能证明文件安全', async () => {
+  const api = new GitHubApi({ repo, token: 'fixture' });
+  const tree = { truncated: false, tree: [
+    { path: 'src/app.js', type: 'blob', mode: '100644' },
+    { path: 'src/lib/http-cache.js', type: 'blob', mode: '120000' },
+  ] };
+  api.request = async (_, url) => url.includes('/commits/') ? { tree: { sha: baseSha } } : tree;
+  const paths = ['src/app.js', 'src/lib/http-cache.js', 'test/missing.js'];
+  assert.deepEqual(await api.nonNormalFiles(paths, headSha), paths.slice(1));
+  assert.equal(await api.hasNormalFile(paths[0], headSha), true);
+  tree.truncated = true;
+  assert.deepEqual(await api.nonNormalFiles(paths, headSha), paths);
+  assert.equal(await api.hasNormalFile(paths[0], headSha), false);
+});
+
+test('自动合并汇总路径、改名、包清单、文件类型及关单关联，同一 HEAD 只留言一次', async () => {
+  const f = codeFixture();
+  f.files = [
+    { filename: 'src/app.js.extra', status: 'renamed', previous_filename: 'src/lib/auth.js' },
+    { filename: 'src/lib/http-cache.js.bak', status: 'added' },
+    { filename: 'package.json', status: 'modified' },
+    { filename: 'test/missing.js', status: 'renamed' },
+    { filename: 'new/`x\n## fake', status: 'added' },
+  ];
+  f.pr.changed_files = f.files.length;
+  f.invalidFile = f.closingLink = true;
+  for (let i = 0; i < 2; i++) assert.equal((await f.merge()).outcome, 'skipped');
+  const rows = f.comments.get(prNumber);
+  assert.equal(rows.length, 1);
+  const body = rows[0].body;
+  for (const text of [headSha, '人工合并红线', 'src/lib/auth.js', '白名单', 'src/app.js.extra',
+    'src/lib/http-cache.js.bak', '非普通文件', '改名信息异常', 'test/missing.js', '包清单', 'package.json',
+    'GitHub 自动关单', 'new/%60x%0A## fake']) assert.ok(body.includes(text), body);
+  assert.equal(f.merges.length, 0);
+});
+
+test('等待双绿不消耗留言机会，通过后长清单只摘要一次并附运行链接', async (t) => {
+  const old = process.env.GITHUB_RUN_ID;
+  t.after(() => {
+    if (old === undefined) delete process.env.GITHUB_RUN_ID;
+    else process.env.GITHUB_RUN_ID = old;
+  });
+  process.env.GITHUB_RUN_ID = '123456';
+  const f = codeFixture();
+  f.files = Array.from({ length: 300 }, (_, i) => ({ filename: `other/${i}-${'a'.repeat(180)}`, status: 'added' }));
+  f.pr.changed_files = f.files.length;
+  f.statuses[0].state = 'pending';
+  await f.merge();
+  assert.ok(!f.comments.get(prNumber)?.length);
+  f.statuses[0].state = 'success';
+  const result = await f.merge();
+  await f.merge();
+  const rows = f.comments.get(prNumber);
+  assert.equal(rows.length, 1);
+  assert.match(rows[0].body, /另有 [1-9]\d* 项，请查看运行日志/);
+  assert.ok(rows[0].body.includes(`https://github.com/${repo}/actions/runs/123456`));
+  assert.ok(!rows[0].body.includes(f.files.at(-1).filename));
+  assert.ok(result.message.includes(f.files.at(-1).filename));
+  assert.equal(f.merges.length, 0);
+});
+
+test('阻塞留言失败不合并，旧提交、等待检查或未授权不发阻塞评论', async () => {
+  const failed = codeFixture();
+  failed.files[0].filename = 'src/lib/auth.js';
+  failed.api.commentIssue = async () => { throw new Error('无法留言'); };
+  await assert.rejects(failed.merge(), /无法留言/);
+  assert.equal(failed.merges.length, 0);
+  for (const change of [
+    (f) => { f.comments.delete(number); f.closingLink = true; },
+    (f) => { f.statuses[0].state = 'pending'; },
+    (f) => { f.statuses[0].state = 'failure'; },
+    (f) => { f.statuses[1].state = 'pending'; },
+    (f) => { f.missing = 'codex'; },
+    (f) => { f.api.hasClosingIssueLinks = async () => { f.pr.head.sha = mergeSha; return true; }; },
+  ]) {
+    const f = codeFixture();
+    f.files[0].filename = 'src/lib/auth.js';
+    f.closingLink = true;
+    change(f);
+    await f.merge();
+    assert.equal(f.merges.length, 0);
+    assert.ok(!f.comments.get(prNumber)?.some((row) => row.body.includes('code-blocked:')));
+  }
+});
+
 test('业务改动混入 OAuth 核心或将其改名移出，仍需人工合并', async () => {
   const core = 'src/services/oauth-core.js';
   for (const file of [
@@ -1052,7 +1137,7 @@ test('业务改动混入 OAuth 核心或将其改名移出，仍需人工合并'
 
 test('四个业务目录允许授权合并，精确例外和其他核心路径仍受保护', async () => {
   for (const filename of [
-    'src/routes/briefings.js', 'src/routes/topics.js', 'src/services/store.js',
+    'src/app.js', 'src/lib/http-cache.js', 'src/routes/briefings.js', 'src/routes/topics.js', 'src/services/store.js',
     'src/services/oauth-core.test.js', 'src/services/new/file.js', 'public/js/site.js',
     'src/views/briefings.js', 'src/views/admin.js', 'src/views/topics.js', 'src/views/admin-topics.js',
     'src/views/report-type.js', 'src/lib/report-length.js',

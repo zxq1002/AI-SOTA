@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       target_sha:
-        description: 确认发布范围的 main 完整 SHA（路由、服务、视图、浏览器脚本有变更时必填）
+        description: 确认发布范围的 main 完整 SHA（路由、服务、视图、浏览器脚本、app.js 或 http-cache.js 有变更时必填）
         type: string
         default: ''
       auto_merge_sha:

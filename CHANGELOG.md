@@ -1,7 +1,8 @@
-> 当前版本 v1.70.0 · 更新日期 2026-12-20 · 返回 [README](README.md)
+> 当前版本 v1.71.0 · 更新日期 2026-12-20 · 返回 [README](README.md)
 
 | 版本 | 日期 | 概要 |
 |---|---|---|
+| v1.71.0 | 2026-12-20 | 将 `src/app.js` 与 `src/lib/http-cache.js` 精确纳入授权自动合并和部署前目标确认。自动合并复核在 PR 汇总阻塞原因，按提交去重。 |
 | v1.70.0 | 2026-12-20 | 优化公开报告与资讯内容页缓存策略（Issue #262，Relates to #262）：新增 `src/lib/http-cache.js`，公开已上架的 `/r/:slug`（HTML 与 `Accept: text/markdown`）、已公开历史版本 `/r/:slug/v/:seq`、公开 `raw.md` 与 `/briefings/:slug` 匿名 200 响应统一输出 `Cache-Control: public, max-age=300, must-revalidate`、基于最终响应体的弱 `ETag` 与 `Vary: Cookie`（报告协商路由 `Vary: Accept, Cookie`），支持 `If-None-Match` → `304`（保留缓存头、Link 与 canonical）；修复 `categoryTip()` 全局计数器导致的渲染非确定性；`resolveReport` 与简报路由对管理员访问、私密/未解锁/已解锁私密、未上架、未公开历史版本及内容路由 404 统一 `private, no-store` 且不输出 ETag/不参与 304，当前版本 302 与紧急禁图 503 防缓存并保留已有私有标记；`buildApp` 新增 `assetVersion` 测试注入参数且不改变生产默认；新增 `test/cache.test.js` 覆盖缓存头、304、ETag 各状态失效、内容协商、访问控制、历史版本、404、紧急禁图与范围外路由，更新 `test/agent-access.test.js`；同步 `docs/deployment.md`（Cloudflare Browser Cache TTL、关闭 Always Online、路径受限 Cookie/Accept Bypass、300 秒最大陈旧窗口与核验命令）、`docs/security.md`、README 与版本号；无数据库迁移、新依赖或外部凭据。 |
 | v1.69.0 | 2026-12-20 | 扩大经授权的代码自动合并范围，OAuth 核心仍需人工合并。部署前按实际业务目录差异核对 `target_sha`，保留 Issue 人工核验、双审、CI 与生产防回退检查。 |
 | v1.68.1 | 2026-12-20 | 修复关联报告下架后议题仍显示“已完成，待上架”（Issue #239，Relates to #239）：`src/views/topics.js` 的 `topicStatus()` 对已完成且关联报告为 `unpublished` 的议题返回 `unpublished` 状态与“已下架”文案，无关联报告或关联报告为 `draft` 草稿时保持“已完成，待上架”；前台详情按状态区分报告已下架提示。`src/views/admin-topics.js` 的议题徽章复用统一状态，关联报告横幅在已下架时显示“已下架”，保留现有“上架报告”重新上架入口。新增视图与路由回归测试覆盖已上架、已下架、无关联报告/待上架草稿及下架后重新上架；仅展示层改动，无数据库迁移、接口或依赖变更。同步 `docs/discussion-worker.md`、README 与版本号。 |

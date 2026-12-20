@@ -922,15 +922,16 @@ export class GitHubApi {
   }
 
   async hasNormalFile(path, commitSha) {
-    return this.hasOnlyNormalFiles([path], commitSha);
+    return (await this.nonNormalFiles([path], commitSha)).length === 0;
   }
 
-  async hasOnlyNormalFiles(paths, commitSha) {
+  async nonNormalFiles(paths, commitSha) {
     const commit = await this.request('GET', `/repos/${this.repo}/git/commits/${commitSha}`);
-    if (!/^[0-9a-f]{40}$/.test(commit?.tree?.sha || '')) return false;
+    if (!/^[0-9a-f]{40}$/.test(commit?.tree?.sha || '')) return paths;
     const tree = await this.request('GET', `/repos/${this.repo}/git/trees/${commit.tree.sha}?recursive=1`);
-    return tree?.truncated === false && Array.isArray(tree.tree)
-      && paths.every((path) => tree.tree.some((entry) => entry.path === path && entry.type === 'blob' && entry.mode === '100644'));
+    if (tree?.truncated !== false || !Array.isArray(tree.tree)) return paths;
+    const normal = new Set(tree.tree.filter((entry) => entry.type === 'blob' && entry.mode === '100644').map((entry) => entry.path));
+    return paths.filter((path) => !normal.has(path));
   }
 
   async hasClosingIssueLinks(number) {

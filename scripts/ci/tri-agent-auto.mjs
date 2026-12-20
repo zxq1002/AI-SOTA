@@ -331,6 +331,29 @@ async function readMergeability(api, original, current, waitForRetry) {
   return current;
 }
 
+const closingIssueBlock = '请移除 GitHub 自动关单关联并使用 Relates to 引用';
+
+async function reportCodeBlocks(api, original, reasons) {
+  const { number, headSha } = original;
+  if (!sameOpenPull(await api.getPull(number), original)) return skipped('PR 已变化，跳过阻塞留言');
+  const run = process.env.GITHUB_RUN_ID;
+  const link = /^\d+$/.test(run) ? `[查看 Actions 运行记录](https://github.com/${api.repo}/actions/runs/${run})` : '';
+  const lines = [`### 自动合并已暂停 · \`${headSha}\``, ''];
+  let length = 0;
+  for (const [i, reason] of reasons.entries()) {
+    length += reason.length + 3;
+    if (length > 50000) {
+      lines.push(`- 另有 ${reasons.length - i} 项，请查看运行日志。`);
+      break;
+    }
+    lines.push(`- ${reason}`);
+  }
+  lines.push('', '请修订后重新检查，或由维护者核对上述限制后人工合并。');
+  if (link) lines.push('', link);
+  await commentOnce(api, number, `<!-- tri-agent-auto:code-blocked:${headSha} -->`, lines.join('\n'));
+  return skipped(reasons.join('\n'));
+}
+
 async function mergeBlock(api, pr, alert, issueNumber, phase) {
   if (mergeabilityUnknown(pr)) return skipped('GitHub 尚未算出可合并性，等待后可重跑合并检查');
   if (pr.mergeable === false || pr.mergeable_state === 'dirty') {
@@ -416,21 +439,22 @@ export async function mergeApprovedPull({
         || !['added', 'modified'].includes(files[0].status) || !await api.hasNormalFile(plan, sha)) {
       return skipped('设计 PR 必须仅新增或修改登记的普通 Markdown 方案文件');
     }
-  } else {
-    const reason = await codeAutoMergeScope(api, pr, files, config, mainSha);
-    if (reason) return skipped(reason);
-    if (await api.hasClosingIssueLinks(prNumber)) return skipped('请移除 GitHub 自动关单关联并使用 Relates to 引用');
   }
   if (!await hasGreenChecks(api, sha)) return skipped('当前 HEAD 尚未取得双绿');
   const gate = await evaluateGate({ api, prNumber, expectedSha: sha, config });
   if (gate.state !== 'success' || !gate.managed || gate.overridden || gate.approved?.length !== 2
       || gate.review_epoch !== meta.review_epoch) return skipped('当前有效轮次没有两份真实批准');
+  if (!design) {
+    const reasons = await codeAutoMergeScope(api, pr, files, config, mainSha);
+    if (await api.hasClosingIssueLinks(prNumber)) reasons.push(closingIssueBlock);
+    if (reasons.length) return reportCodeBlocks(api, original, reasons);
+  }
   await commentOnce(api, prNumber, marker, `已核对自动合并资格：HEAD ${sha}，关联议题 #${issueNumber}。`);
   const current = await readMergeability(api, original, await api.getPull(prNumber), waitForRetry);
   if (!sameOpenPull(current, original) || !await hasGreenChecks(api, sha)) {
     return skipped(`${design ? '设计' : '代码'} PR 或检查状态已变化，跳过合并`);
   }
-  if (!design && await api.hasClosingIssueLinks(prNumber)) return skipped('PR 新增了 GitHub 自动关单关联');
+  if (!design && await api.hasClosingIssueLinks(prNumber)) return reportCodeBlocks(api, original, [closingIssueBlock]);
   const finalBlock = await mergeBlock(api, current, alert, issueNumber, phase);
   if (finalBlock) return finalBlock;
   if (await api.getBranchHead(BASE) !== mainSha) return skipped('当前 main 已变化，重新核验后再合并');
