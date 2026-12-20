@@ -65,7 +65,7 @@ test('报告页：Markdown 请求内联返回原文，浏览器仍得 HTML；两
   assert.match(md.headers['content-type'], /^text\/markdown; charset=utf-8/);
   assert.equal(md.body, app.store.getVersionById(app.store.getReportBySlug('report-a').current_version_id).content, '与下载原文一致');
   assert.equal(md.headers['content-disposition'], undefined, '内联返回，不触发下载');
-  assert.equal(md.headers['cache-control'], 'no-cache');
+  assert.equal(md.headers['cache-control'], 'public, max-age=300, must-revalidate');
   assert.match(md.headers.vary, /(^|, )Accept(,|$)/);
   assert.match(md.headers.link, /<\/r\/report-a>; rel="alternate"; type="text\/html"/);
   assert.match(md.headers.link, /<\/sitemap\.xml>; rel="sitemap"/);
@@ -157,10 +157,10 @@ test('历史版本：公开的历史版本可按 Markdown 读取，隐藏版本�
   const md = await app.inject({ url: '/r/report-h/v/1', headers: MD });
   assert.equal(md.statusCode, 200);
   assert.equal(md.body, v1.content);
-  assert.equal(md.headers['cache-control'], 'no-cache', '公开后恢复默认缓存头');
+  assert.equal(md.headers['cache-control'], 'public, max-age=300, must-revalidate', '公开后使用公开短缓存');
   const html = await app.inject({ url: '/r/report-h/v/1', headers: BROWSER });
   assert.match(html.headers.link, /<\/r\/report-h\/v\/1\/raw\.md>; rel="alternate"; type="text\/markdown"/);
-  assert.equal((await app.inject('/r/report-h/v/1/raw.md')).headers['cache-control'], 'no-cache');
+  assert.equal((await app.inject('/r/report-h/v/1/raw.md')).headers['cache-control'], 'public, max-age=300, must-revalidate');
 });
 
 test('访问控制：私密报告未解锁不返回原文，未上架报告 404；raw.md 保留私密报告的不缓存设置', async (t) => {
