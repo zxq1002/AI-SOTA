@@ -11,7 +11,7 @@ import { headlineHtml, homePage, reportPage, aboutPage } from '../src/views/publ
 import { renderMarkdown } from '../src/lib/markdown.js';
 import { topicsAdminPage, topicAdminPage, WORKER_STAGE_NAMES } from '../src/views/admin-topics.js';
 import { adminLayout } from '../src/views/admin.js';
-import { topicDetailPage } from '../src/views/topics.js';
+import { topicDetailPage, topicsPage, topicStatus } from '../src/views/topics.js';
 
 const render = (v) => String(html`${v}`);
 
@@ -149,6 +149,104 @@ test('后台议题列表按类型显示研讨议题、翻译解读标签，报�
   assert.doesNotMatch(rowOf('报告再审议'), /研讨议题|翻译解读/);
   // 类型标签与既有“已隐藏”标签并存，沿用同一 badge 样式
   assert.match(rowOf('隐藏议题'), /<span class="badge">研讨议题<\/span> <span class="badge off">已隐藏<\/span>/);
+});
+
+test('议题状态与关联报告一致：已上架、已下架与待上架在前后台统一展示', () => {
+  const makeTopic = (id, reportStatus) => ({
+    id, public_id: `p-${id}`, title: `状态议题 ${id}`, body: '议题说明', email: 'read@example.com',
+    created_at: '2026-12-01T00:00:00Z', finished_at: '2026-12-01T01:00:00Z', status: 'completed', kind: 'discussion',
+    report_id: reportStatus ? 100 + id : null,
+    report_slug: reportStatus ? `state-${id}` : null,
+    report_title: reportStatus ? `关联报告 ${id}` : null,
+    report_visibility: 'public',
+    report_status: reportStatus || null,
+  });
+  const published = makeTopic(1, 'published');
+  const unpublished = makeTopic(2, 'unpublished');
+  const draft = makeTopic(3, 'draft');
+  const none = makeTopic(4, null);
+  assert.deepEqual(topicStatus(published), { key: 'published', label: '已上架' });
+  assert.deepEqual(topicStatus(unpublished), { key: 'unpublished', label: '已下架' });
+  assert.deepEqual(topicStatus(draft), { key: 'completed', label: '已完成，待上架' });
+  assert.deepEqual(topicStatus(none), { key: 'completed', label: '已完成，待上架' });
+  assert.deepEqual(topicStatus({ status: 'discussing', report_status: null }), { key: 'discussing', label: '讨论中' });
+
+  const listHtml = String(topicsPage({
+    topics: [published, unpublished, draft, none], pending: 0, canSubmit: true, isAdmin: false, assetVer: 'v-test',
+  }));
+  const listItem = (title) => {
+    const at = listHtml.indexOf(`<h3>${title}</h3>`);
+    assert.ok(at >= 0, `前台列表应包含 ${title}`);
+    return listHtml.slice(listHtml.lastIndexOf('<li class="topic-item">', at), listHtml.indexOf('</li>', at));
+  };
+  const pubItem = listItem(published.title);
+  assert.match(pubItem, /<span class="topic-status st-published">已上架<\/span>/);
+  assert.ok(!pubItem.includes('已完成，待上架'));
+  assert.match(pubItem, /href="\/r\/state-1"/);
+  const unpubItem = listItem(unpublished.title);
+  assert.match(unpubItem, /<span class="topic-status st-unpublished">已下架<\/span>/);
+  assert.ok(!unpubItem.includes('已完成，待上架') && !unpubItem.includes('/r/state-2'));
+  for (const pending of [draft, none]) {
+    const item = listItem(pending.title);
+    assert.match(item, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+    assert.ok(!item.includes('st-unpublished') && !item.includes('/r/state-'));
+  }
+
+  const detailHtml = (topic) => String(topicDetailPage({
+    topic, events: [], resultHtml: '<h2>结论</h2><p>正文</p>',
+  }));
+  const pubDetail = detailHtml(published);
+  assert.match(pubDetail, /<span class="topic-status st-published">已上架<\/span>/);
+  assert.match(pubDetail, /<h2>报告已上架<\/h2>/);
+  assert.match(pubDetail, /href="\/r\/state-1"/);
+  assert.ok(!pubDetail.includes('报告尚未上架') && !pubDetail.includes('报告已下架'));
+  const unpubDetail = detailHtml(unpublished);
+  assert.match(unpubDetail, /<span class="topic-status st-unpublished">已下架<\/span>/);
+  assert.ok(!unpubDetail.includes('已完成，待上架') && !unpubDetail.includes('报告尚未上架'));
+  assert.match(unpubDetail, /报告已下架，以下内容仅对提交人可见/);
+  assert.ok(!unpubDetail.includes('<h2>报告已上架</h2>') && !unpubDetail.includes('/r/state-2'));
+  for (const pending of [draft, none]) {
+    const detail = detailHtml(pending);
+    assert.match(detail, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+    assert.match(detail, /报告尚未上架，以下内容仅对提交人可见/);
+    assert.ok(!detail.includes('<h2>报告已上架</h2>') && !detail.includes('/r/state-'));
+  }
+
+  const adminList = String(topicsAdminPage({
+    rows: [published, unpublished, draft, none], counts: {}, smtp: true, csrf: 'c', worker: null,
+  }));
+  const adminRow = (title, id) => {
+    const at = adminList.indexOf(`<a href="/admin/topics/${id}">${title}</a>`);
+    assert.ok(at >= 0, `后台列表应包含 ${title}`);
+    return adminList.slice(adminList.lastIndexOf('<tr>', at), adminList.indexOf('</tr>', at));
+  };
+  assert.match(adminRow(published.title, published.id), /<span class="badge ok">已上架<\/span>/);
+  const unpubRow = adminRow(unpublished.title, unpublished.id);
+  assert.match(unpubRow, /<span class="badge warn">已下架<\/span>/);
+  assert.ok(!unpubRow.includes('已完成，待上架'));
+  for (const pending of [draft, none]) {
+    const row = adminRow(pending.title, pending.id);
+    assert.match(row, /<span class="badge ok">已完成，待上架<\/span>/);
+    assert.ok(!row.includes('已下架') && !row.includes('>已上架<'));
+  }
+
+  const adminDetail = (topic) => String(topicAdminPage({ topic, events: [], csrf: 'c', worker: null }));
+  const pubAdmin = adminDetail(published);
+  assert.match(pubAdmin, /<span class="badge ok">已上架<\/span>/);
+  assert.match(pubAdmin, /已关联报告[\s\S]*已上架，/);
+  assert.match(pubAdmin, /href="\/r\/state-1"/);
+  const unpubAdmin = adminDetail(unpublished);
+  assert.match(unpubAdmin, /<span class="badge warn">已下架<\/span>/);
+  assert.ok(!unpubAdmin.includes('已完成，待上架') && !unpubAdmin.includes('尚未上架'));
+  assert.match(unpubAdmin, /已关联报告[\s\S]*已下架。/);
+  assert.match(unpubAdmin, /action="\/admin\/topics\/2\/publish"/);
+  assert.match(unpubAdmin, />上架报告<\/button>/);
+  const draftAdmin = adminDetail(draft);
+  assert.match(draftAdmin, /<span class="badge ok">已完成，待上架<\/span>/);
+  assert.match(draftAdmin, /已关联报告[\s\S]*尚未上架。/);
+  const noneAdmin = adminDetail(none);
+  assert.match(noneAdmin, /<span class="badge ok">已完成，待上架<\/span>/);
+  assert.ok(!noneAdmin.includes('已关联报告'));
 });
 
 test('关于页按锁定规约展示固定五席、强度与有效复审门槛，去除旧试点说明', () => {

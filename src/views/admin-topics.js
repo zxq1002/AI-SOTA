@@ -11,7 +11,7 @@ import { RUNNER_PREFLIGHT_NAME, PREFLIGHT_STAGES } from '../services/worker-pref
 export { RUNNER_PREFLIGHT_NAME };
 
 const BADGE = {
-  pending: 'warn', queued: 'ok', discussing: 'ok', completed: 'ok', published: 'ok', failed: 'danger', rejected: 'off', cancelled: 'off', unverified: 'off',
+  pending: 'warn', queued: 'ok', discussing: 'ok', completed: 'ok', published: 'ok', unpublished: 'warn', failed: 'danger', rejected: 'off', cancelled: 'off', unverified: 'off',
 };
 function badge(t) {
   if (t.kind === 'report_review' && t.status === 'completed') return html`<span class="badge ok">${t.report_id ? '已更新原报告' : '审议通过，待更新'}</span>`;
@@ -335,7 +335,9 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
     </form>
   </section>` : ''}
 
-  ${t.report_id && t.report_slug ? html`<div class="flash ${t.report_status === 'published' ? '' : 'warn'}">已关联报告 <a href="/admin/reports/${t.report_id}">${t.report_title || t.report_slug}</a>，${t.report_status === 'published' ? html`已上架，<a href="/r/${encodeURIComponent(t.report_slug)}" target="_blank" rel="noopener">查看公开页</a>。` : '尚未上架。'}</div>` : ''}
+  ${t.report_id && t.report_slug ? html`<div class="flash ${t.report_status === 'published' ? '' : 'warn'}">已关联报告 <a href="/admin/reports/${t.report_id}">${t.report_title || t.report_slug}</a>，${t.report_status === 'published'
+    ? html`已上架，<a href="/r/${encodeURIComponent(t.report_slug)}" target="_blank" rel="noopener">查看公开页</a>。`
+    : t.report_status === 'unpublished' ? '已下架。' : '尚未上架。'}</div>` : ''}
   ${draft ? html`<div class="flash warn">讨论终稿在待审核中：<a href="/admin/drafts/${draft.id}">${draft.meta.title}</a>。</div>` : ''}
 
   ${['failed', 'cancelled'].includes(t.status) ? html`<section class="panel">
