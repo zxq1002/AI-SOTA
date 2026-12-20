@@ -697,6 +697,156 @@ test('上架：终稿进入待审稿，提交上架后关联议题并通知提�
   assert.equal(sent.filter((m) => /已公开发布/.test(m.subject)).length, 1);
 });
 
+test('关联报告下架后议题显示已下架，重新上架恢复已上架；无报告与草稿保持待上架', async () => {
+  const { app, db, sent } = await makeApp();
+  const { cookie, csrf } = await adminCookie(app);
+  const adminCookies = { rs_sess: cookie };
+
+  const finishTopic = async (title, email) => {
+    const { pid, grant } = await submitVerified(app, sent, { title, email });
+    const id = db.get('SELECT id FROM topics WHERE public_id = :pid', { pid }).id;
+    let r = await post(app, `/admin/topics/${id}/approve`, { _csrf: csrf }, adminCookies);
+    assert.equal(r.statusCode, 303);
+    const claim = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+    assert.equal(claim.statusCode, 200);
+    const claimed = claim.json();
+    assert.equal(claimed.topic.id, id);
+    r = await app.inject({
+      method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker,
+      payload: {
+        markdown: `# ${title} 报告\n\n> 版本：v1.0 | 更新日期：2026-12-20\n\n## 结论\n\n${title} 正文。`,
+        title: `${title} 报告`, summary: '一句话摘要',
+        generation: claimed.maintenanceGeneration, leaseToken: claimed.leaseToken,
+      },
+    });
+    assert.equal(r.statusCode, 200);
+    return { pid, grant, id };
+  };
+
+  const a = await finishTopic('议题甲已发布', 'topic-a239@example.com');
+  let r = await post(app, `/admin/topics/${a.id}/publish`, { _csrf: csrf }, adminCookies);
+  assert.equal(r.statusCode, 303);
+  let draftId = r.headers.location.split('/').pop();
+  r = await post(app, `/admin/drafts/${draftId}/commit`, {
+    _csrf: csrf, title: '议题甲报告', category: 'discussion', target: 'new', slug: 'issue-239-published',
+    visibility: 'public', publish: '1', summary: '摘要', tags: '',
+  }, adminCookies);
+  assert.equal(r.statusCode, 303);
+  const report = db.get("SELECT id, status FROM reports WHERE slug = 'issue-239-published'");
+  assert.equal(report.status, 'published');
+
+  const b = await finishTopic('议题乙无报告', 'topic-b239@example.com');
+  const c = await finishTopic('议题丙草稿', 'topic-c239@example.com');
+  r = await post(app, `/admin/topics/${c.id}/publish`, { _csrf: csrf }, adminCookies);
+  assert.equal(r.statusCode, 303);
+  draftId = r.headers.location.split('/').pop();
+  r = await post(app, `/admin/drafts/${draftId}/commit`, {
+    _csrf: csrf, title: '议题丙报告', category: 'discussion', target: 'new', slug: 'issue-239-draft',
+    visibility: 'public', summary: '摘要', tags: '',
+  }, adminCookies);
+  assert.equal(r.statusCode, 303);
+  assert.equal(db.get("SELECT status FROM reports WHERE slug = 'issue-239-draft'").status, 'draft');
+
+  const frontList = async () => (await app.inject({ url: '/topics' })).body;
+  const frontDetail = async (topic) => (await app.inject({
+    url: `/topics/${topic.pid}`, cookies: { [topic.grant.name]: topic.grant.value },
+  })).body;
+  const adminList = async () => (await app.inject({ url: '/admin/topics', cookies: adminCookies })).body;
+  const adminDetail = async (id) => (await app.inject({ url: `/admin/topics/${id}`, cookies: adminCookies })).body;
+  const itemOf = (body, title) => {
+    const at = body.indexOf(`<h3>${title}</h3>`);
+    assert.ok(at >= 0, `前台列表应包含 ${title}`);
+    return body.slice(body.lastIndexOf('<li class="topic-item">', at), body.indexOf('</li>', at));
+  };
+  const adminRowOf = (body, id, title) => {
+    const at = body.indexOf(`<a href="/admin/topics/${id}">${title}</a>`);
+    assert.ok(at >= 0, `后台列表应包含 ${title}`);
+    return body.slice(body.lastIndexOf('<tr>', at), body.indexOf('</tr>', at));
+  };
+
+  // 已上架：前后台均显示“已上架”，前台列表与详情提供阅读入口
+  let list = await frontList();
+  let item = itemOf(list, '议题甲已发布');
+  assert.match(item, /<span class="topic-status st-published">已上架<\/span>/);
+  assert.ok(!item.includes('已完成，待上架') && !item.includes('已下架'));
+  assert.match(item, /href="\/r\/issue-239-published"/);
+  let detail = await frontDetail(a);
+  assert.match(detail, /<span class="topic-status st-published">已上架<\/span>/);
+  assert.match(detail, /<h2>报告已上架<\/h2>/);
+  assert.match(detail, /href="\/r\/issue-239-published"/);
+  assert.ok(!detail.includes('报告尚未上架') && !detail.includes('报告已下架'));
+  let adminListBody = await adminList();
+  let row = adminRowOf(adminListBody, a.id, '议题甲已发布');
+  assert.match(row, /<span class="badge ok">已上架<\/span>/);
+  assert.ok(!row.includes('已完成，待上架') && !row.includes('已下架'));
+  let adminDetailBody = await adminDetail(a.id);
+  assert.match(adminDetailBody, /<span class="badge ok">已上架<\/span>/);
+  assert.match(adminDetailBody, /已关联报告[\s\S]*已上架，/);
+  assert.match(adminDetailBody, /href="\/r\/issue-239-published"/);
+
+  // 下架：前后台列表与详情统一显示“已下架”，不再显示待上架或后台“尚未上架”
+  r = await post(app, `/admin/reports/${report.id}/status`, { _csrf: csrf, status: 'unpublished' }, adminCookies);
+  assert.equal(r.statusCode, 303);
+  list = await frontList();
+  item = itemOf(list, '议题甲已发布');
+  assert.match(item, /<span class="topic-status st-unpublished">已下架<\/span>/);
+  assert.ok(!item.includes('已完成，待上架') && !item.includes('/r/issue-239-published'));
+  detail = await frontDetail(a);
+  assert.match(detail, /<span class="topic-status st-unpublished">已下架<\/span>/);
+  assert.ok(!detail.includes('已完成，待上架') && !detail.includes('报告尚未上架'));
+  assert.match(detail, /报告已下架，以下内容仅对提交人可见/);
+  assert.ok(!detail.includes('<h2>报告已上架</h2>') && !detail.includes('/r/issue-239-published'));
+  adminListBody = await adminList();
+  row = adminRowOf(adminListBody, a.id, '议题甲已发布');
+  assert.match(row, /<span class="badge warn">已下架<\/span>/);
+  assert.ok(!row.includes('已完成，待上架'));
+  adminDetailBody = await adminDetail(a.id);
+  assert.match(adminDetailBody, /<span class="badge warn">已下架<\/span>/);
+  assert.ok(!adminDetailBody.includes('已完成，待上架') && !adminDetailBody.includes('尚未上架'));
+  assert.match(adminDetailBody, /已关联报告[\s\S]*已下架。/);
+  assert.match(adminDetailBody, new RegExp(`action="/admin/topics/${a.id}/publish"`));
+  assert.match(adminDetailBody, />上架报告<\/button>/);
+
+  // 无关联报告与待上架草稿：前后台仍显示“已完成，待上架”
+  for (const [topic, title] of [[b, '议题乙无报告'], [c, '议题丙草稿']]) {
+    item = itemOf(list, title);
+    assert.match(item, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+    assert.ok(!item.includes('st-unpublished') && !item.includes('st-published'));
+    detail = await frontDetail(topic);
+    assert.match(detail, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+    assert.match(detail, /报告尚未上架，以下内容仅对提交人可见/);
+    row = adminRowOf(adminListBody, topic.id, title);
+    assert.match(row, /<span class="badge ok">已完成，待上架<\/span>/);
+    assert.ok(!row.includes('已下架') && !row.includes('>已上架<'));
+  }
+  adminDetailBody = await adminDetail(b.id);
+  assert.match(adminDetailBody, /<span class="badge ok">已完成，待上架<\/span>/);
+  assert.ok(!adminDetailBody.includes('已关联报告'));
+  adminDetailBody = await adminDetail(c.id);
+  assert.match(adminDetailBody, /<span class="badge ok">已完成，待上架<\/span>/);
+  assert.match(adminDetailBody, /已关联报告[\s\S]*尚未上架。/);
+
+  // 通过现有“上架报告”入口重新上架：前后台恢复“已上架”与报告入口
+  r = await post(app, `/admin/topics/${a.id}/publish`, { _csrf: csrf }, adminCookies);
+  assert.equal(r.statusCode, 303);
+  assert.equal(db.get('SELECT status FROM reports WHERE id = :id', { id: report.id }).status, 'published');
+  item = itemOf(await frontList(), '议题甲已发布');
+  assert.match(item, /<span class="topic-status st-published">已上架<\/span>/);
+  assert.match(item, /href="\/r\/issue-239-published"/);
+  assert.ok(!item.includes('已下架') && !item.includes('已完成，待上架'));
+  detail = await frontDetail(a);
+  assert.match(detail, /<span class="topic-status st-published">已上架<\/span>/);
+  assert.match(detail, /<h2>报告已上架<\/h2>/);
+  assert.ok(!detail.includes('报告尚未上架') && !detail.includes('报告已下架'));
+  row = adminRowOf(await adminList(), a.id, '议题甲已发布');
+  assert.match(row, /<span class="badge ok">已上架<\/span>/);
+  assert.ok(!row.includes('已下架') && !row.includes('已完成，待上架'));
+  adminDetailBody = await adminDetail(a.id);
+  assert.match(adminDetailBody, /<span class="badge ok">已上架<\/span>/);
+  assert.match(adminDetailBody, /已关联报告[\s\S]*已上架，/);
+  assert.ok(!adminDetailBody.includes('尚未上架') && !adminDetailBody.includes('已下架'));
+});
+
 test('发信失败：提交时删除申请并提示；通知类邮件失败记入后台动态', async () => {
   let fail = true;
   const { app, db, sent } = await makeApp({ mailer: { send: async (m) => { if (fail) throw new Error('smtp down'); sent.push(m); } } });

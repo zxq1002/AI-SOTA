@@ -12,9 +12,11 @@ import { reportTypeLabel } from '../services/topics.js';
 const pidUrl = (t) => `/topics/${encodeURIComponent(t.public_id)}`;
 const queueScope = () => html`<p class="muted-line">排队位次包含后台报告审议任务；这些任务的详情不在前台展示。</p>`;
 
-// 议题状态（前台口径）：已完成且报告已上架的显示为“已上架”
+// 议题状态（前后台统一口径）：已完成且报告已上架显示“已上架”，已下架显示“已下架”，
+// 无关联报告或报告仍为待上架草稿显示“已完成，待上架”
 export function topicStatus(t) {
   if (t.status === 'completed' && t.report_status === 'published') return { key: 'published', label: '已上架' };
+  if (t.status === 'completed' && t.report_status === 'unpublished') return { key: 'unpublished', label: '已下架' };
   if (t.status === 'completed') return { key: 'completed', label: '已完成，待上架' };
   return { key: t.status, label: TOPIC_STATUS[t.status] || t.status };
 }
@@ -296,7 +298,9 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, e
       : html`<section class="topic-card"><h2>报告已上架</h2><p><a class="btn primary" href="/r/${encodeURIComponent(topic.report_slug)}">阅读公开报告</a></p></section>`) : ''}
     ${resultHtml ? html`<section class="topic-card topic-result">
       <h2>讨论结果${topic.result_title ? html`：${topic.result_title}` : ''}</h2>
-      ${s.key !== 'published' ? html`<p class="muted-line">报告尚未上架，以下内容仅对提交人可见；上架前管理员会按脱敏规则审核。</p>` : ''}
+      ${s.key === 'unpublished'
+        ? html`<p class="muted-line">报告已下架，以下内容仅对提交人可见；重新上架后才对读者公开。</p>`
+        : s.key !== 'published' ? html`<p class="muted-line">报告尚未上架，以下内容仅对提交人可见；上架前管理员会按脱敏规则审核。</p>` : ''}
       <article class="prose">${raw(resultHtml)}</article>
     </section>` : ''}
   </div>
