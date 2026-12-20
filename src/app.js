@@ -748,7 +748,8 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     const original = String(content ?? '');
     const trailing = original.match(/(?:\r\n|\n|\r)*$/)?.[0] || '';
     const breaks = trailing ? trailing.split(/\r\n|\n|\r/).length - 1 : 0;
-    const gap = breaks >= 2 ? '' : breaks === 1 ? '\n' : '\n\n';
+    // 单独的回车符后接 \n 会合并成一个 CRLF，仍无法与 --- 之间形成空行，故需补两个 \n
+    const gap = breaks >= 2 ? '' : breaks === 1 ? (trailing.endsWith('\r') ? '\n\n' : '\n') : '\n\n';
     return `${original}${gap}---\n\n${markdownNotice(report)}\n`;
   }
 

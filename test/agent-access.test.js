@@ -19,7 +19,7 @@ const declarationOf = (body) => {
 const expectedMarkdown = (content, { source = '', site = DEFAULT_SITE } = {}) => {
   const trailing = content.match(/(?:\r\n|\n|\r)*$/)?.[0] || '';
   const breaks = trailing ? trailing.split(/\r\n|\n|\r/).length - 1 : 0;
-  const gap = breaks >= 2 ? '' : breaks === 1 ? '\n' : '\n\n';
+  const gap = breaks >= 2 ? '' : breaks === 1 ? (trailing.endsWith('\r') ? '\n\n' : '\n') : '\n\n';
   const notice = source
     ? `> 来源：${source}\n>\n> 版权声明：© ${site} 版权所有。`
     : `> 版权声明：© ${site} 版权所有。`;
@@ -341,6 +341,34 @@ test('Markdown 声明：保留 front matter 与无尾换行原文，安全分隔
   assert.ok(!customDeclaration.includes('<script>'));
   assert.ok(!customDeclaration.includes('evil.example'));
   assert.ok(!customDeclaration.split('\n').some((line) => /^\s*#{1,6}\s/.test(line)));
+});
+
+test('Markdown 声明：原文以单独回车符结尾时补足空行，避免与分隔线合并为 Setext 标题', async (t) => {
+  const { app, seed } = await setup(t);
+  const v1Content = '# 单独回车\n\n最后一段\r';
+  const r = seed('cr-ending', v1Content);
+  const d2 = app.store.createDraft({ sourceName: 'cr-ending.md', raw: '# 单独回车\n\n第二版末段\r', actor: 'test',
+    overrides: { target: String(r.id) } });
+  app.store.commitDraft(d2.id, { publish: true }, 'test');
+  const v1 = app.store.getVersion(r.id, 1);
+  const v2 = app.store.getVersionById(app.store.getReportBySlug('cr-ending').current_version_id);
+  assert.equal(v1.content, v1Content, '存储正文保留单独回车符');
+  assert.equal(v2.content, '# 单独回车\n\n第二版末段\r', '存储正文保留单独回车符');
+  app.store.setVersionVisible(v1.id, true, 'test');
+  const source = canonicalSource('cr-ending');
+  for (const [url, headers, content, tail] of [
+    ['/r/cr-ending/raw.md', {}, v2.content, '第二版末段\r\n\n---'],
+    ['/r/cr-ending', MD, v2.content, '第二版末段\r\n\n---'],
+    ['/r/cr-ending/v/1/raw.md', {}, v1.content, '最后一段\r\n\n---'],
+    ['/r/cr-ending/v/1', MD, v1.content, '最后一段\r\n\n---'],
+  ]) {
+    const res = await app.inject({ url, headers });
+    assert.equal(res.statusCode, 200, url);
+    assert.ok(res.body.startsWith(content), `${url} 原文逐字节保留`);
+    assert.equal(res.body, expectedMarkdown(content, { source }), url);
+    assert.ok(res.body.includes(tail), `${url} 单独回车后补足空行再追加分隔线`);
+    assert.ok(!res.body.includes(`${content}\n---`), `${url} 不在单个 CRLF 后紧跟分隔线`);
+  }
 });
 
 test('四条 Markdown 路由声明一致：raw.md 与内容协商，历史版本来源指向当前规范地址', async (t) => {
