@@ -17,7 +17,7 @@ const declarationOf = (body) => {
   return body.slice(at);
 };
 const expectedMarkdown = (content, { source = '', site = DEFAULT_SITE } = {}) => {
-  const trailing = content.match(/(?:\r\n|[\r\n])*$/)?.[0] || '';
+  const trailing = content.match(/(?:\r\n|[\r\n](?!\n))*$/)?.[0] || '';
   const breaks = trailing ? trailing.split(/\r\n|\n|\r/).length - 1 : 0;
   const gap = breaks >= 2 ? '' : breaks === 1 ? (trailing.endsWith('\r') ? '\n\n' : '\n') : '\n\n';
   const notice = source
