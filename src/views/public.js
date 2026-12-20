@@ -719,19 +719,18 @@ function w3cTime(t) {
   return Number.isNaN(d.getTime()) ? '' : d.toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-export function sitemapXml({ origin, lastUpdated, reports, groups, categories, briefings = [] }) {
+export function sitemapXml({ origin, lastUpdated, reports, groups, briefings = [] }) {
   const url = (path, lastmod) => {
     const t = w3cTime(lastmod);
     return `<url><loc>${esc(origin + path)}</loc>${t ? `<lastmod>${t}</lastmod>` : ''}</url>`;
   };
   const urls = [
     url('/', lastUpdated), url('/about'), url('/topics'), url('/briefings'),
-    ...categories.map((c) => url(qs('/', { cat: c.key }), c.lastmod)),
     ...groups.map((g) => url(`/g/${encodeURIComponent(g.slug)}`, g.lastmod)),
     ...reports.map((r) => url(`/r/${encodeURIComponent(r.slug)}`, r.lastmod)),
-    ...briefings.map((b) => url(`/briefings/${encodeURIComponent(b.slug)}`)),
+    ...briefings.map((b) => url(`/briefings/${encodeURIComponent(b.slug)}`, b.lastmod)),
   ];
-  // 协议规定单个 sitemap 至多 50 000 条，对报告、分组、分类与资讯合计后的总数兜底。
+  // 协议规定单个 sitemap 至多 50 000 条，对报告、分组与资讯合计后的总数兜底。
   return `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 ${urls.slice(0, 50000).join('\n')}

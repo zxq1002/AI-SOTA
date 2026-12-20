@@ -5,9 +5,19 @@ import { openDb } from '../src/db.js';
 import { buildApp } from '../src/app.js';
 import { sitemapXml } from '../src/views/public.js';
 
+const W3C_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const w3c = (t) => new Date(t).toISOString().replace(/\.\d{3}Z$/, 'Z');
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const lastmodOf = (xml, url) => {
+  const match = xml.match(new RegExp(`<url><loc>${escapeRe(url)}</loc>(?:<lastmod>([^<]*)</lastmod>)?</url>`));
+  assert.ok(match, `缺少 sitemap 条目：${url}`);
+  return match[1] || null;
+};
+
 async function setup(t, extra = {}) {
   const db = openDb(':memory:');
-  const app = buildApp({ db, mailer: null, config: {
+  let now = new Date('2026-12-01T01:02:03.000Z');
+  const app = buildApp({ db, mailer: null, briefingClock: () => now, config: {
     siteTitle: '测试站点', publicUrl: 'https://reports.test', adminUser: 'admin', adminPassword: 'sitemap-pass',
     sessionSecret: 'test-secret', secureCookies: false, maxUploadMB: 5, localConfigPath: '/nonexistent/sitemap.json', ...extra,
   } });
@@ -34,10 +44,11 @@ async function setup(t, extra = {}) {
     return { pending_revision: b.pending_revision, current_version_id: b.current_version_id,
       metadata_revision: b.metadata_revision, scan_config_revision: b.scan_config_revision };
   };
-  return { app, db, seed, locs, feed, seedBriefing, cas };
+  const setNow = (value) => { now = new Date(value); };
+  return { app, db, seed, locs, feed, seedBriefing, cas, setNow };
 }
 
-test('sitemap 列出首页、关于、议题、分类、分组与公开报告，排除私密、未上架与无公开成员的分组', async (t) => {
+test('sitemap 列出首页、关于、议题、分组与公开报告，排除分类筛选页、私密、未上架与无公开成员的分组', async (t) => {
   const { app, seed, locs } = await setup(t);
   seed('public-a', { group: '公开分组', category: 'discussion' });
   seed('中文报告');
@@ -52,15 +63,17 @@ test('sitemap 列出首页、关于、议题、分类、分组与公开报告，
 
   const list = locs(res.body);
   const base = 'https://reports.test';
-  for (const loc of ['/', '/about', '/topics', '/briefings', '/?cat=discussion', '/?cat=external',
+  for (const loc of ['/', '/about', '/topics', '/briefings',
     `/g/${encodeURIComponent(app.store.getGroup(app.store.getReportBySlug('public-a').group_id).slug)}`,
     '/r/public-a', `/r/${encodeURIComponent('中文报告')}`]) {
     assert.ok(list.includes(base + loc), loc);
   }
   assert.equal(new Set(list).size, list.length, '不重复');
-  // 私密、未上架报告及只含私密报告的分组、只含未上架报告的分类都不列入
+  // 分类筛选页与首页、分类导航重复，不再列入 sitemap；分类页自身仍在站内导航中可访问
+  assert.ok(list.every((loc) => !loc.includes('?cat=')), '不包含分类筛选页');
+  // 私密、未上架报告及只含私密报告的分组都不列入
   const text = res.body;
-  for (const hidden of ['private-b', 'draft-c', 'cat=interpretation']) assert.ok(!text.includes(hidden), hidden);
+  for (const hidden of ['private-b', 'draft-c', '?cat=']) assert.ok(!text.includes(hidden), hidden);
   assert.equal(app.store.getReportBySlug('draft-c').category, 'interpretation', '未上架报告确实属于该分类');
   const privateGroup = app.store.getGroup(app.store.getReportBySlug('private-b').group_id);
   assert.ok(!list.includes(`${base}/g/${encodeURIComponent(privateGroup.slug)}`), '无公开成员的分组');
@@ -91,11 +104,13 @@ test('sitemap 包含超过一页的全部已上架资讯，保留原节点并排
   for (const b of published) {
     const url = `https://reports.test/briefings/${encodeURIComponent(b.slug)}`;
     assert.ok(urls.includes(url), b.brief_date);
-    assert.ok(response.body.includes(`<url><loc>${url}</loc></url>`), '未使用管理更新时间生成 lastmod');
+    const lastmod = lastmodOf(response.body, url);
+    assert.match(lastmod, W3C_RE);
+    assert.equal(lastmod, w3c(b.current_version.created_at), 'lastmod 取当前公开版本创建时间');
     assert.equal((await app.inject(`/briefings/${encodeURIComponent(b.slug)}`)).statusCode, 200);
   }
   for (const b of [pending, draft, hidden, deleted]) assert.ok(!urls.some((url) => url.includes(b.slug)));
-  assert.ok(urls.every((url) => !/[?#]/.test(url) || url.includes('/?cat=')), '没有资讯分页、筛选或条目定位参数');
+  assert.ok(urls.every((url) => !/[?#]/.test(url)), '没有查询参数、资讯分页、筛选或条目定位参数');
   assert.ok(!response.body.includes('raw.md'));
 });
 
@@ -115,6 +130,90 @@ test('资讯 sitemap 随采用、上架、下架与修订更新，URL 不使用�
   const response = await app.inject('/sitemap.xml?i=1&tag=技术');
   assert.equal(locs(response.body).filter((entry) => entry === url).length, 1);
   assert.ok(!response.body.includes('尚未采用'));
+});
+
+test('资讯 lastmod 取当前公开版本创建时间，不随候选操作、改日期与上下架变化，仅在新公开版本时更新', async (t) => {
+  const { app, seedBriefing, cas, setNow } = await setup(t);
+  const b = seedBriefing('2026-11-01');
+  const id = b.id;
+  const url = `https://reports.test/briefings/${encodeURIComponent(b.slug)}`;
+  const sitemapLastmod = async () => {
+    const match = (await app.inject('/sitemap.xml')).body.match(
+      new RegExp(`<url><loc>${escapeRe(url)}</loc>(?:<lastmod>([^<]*)</lastmod>)?</url>`));
+    return match ? match[1] || null : null;
+  };
+  const versionTime = (versionId) => w3c(app.briefings.getVersion(id, versionId).created_at);
+  const firstVersion = b.current_version_id;
+  const initial = await sitemapLastmod();
+  assert.match(initial, W3C_RE);
+  assert.equal(initial, versionTime(firstVersion));
+
+  // 待审候选接收、后台编辑候选、拒绝候选、改日期与未改变公开内容的上下架都不改变 lastmod
+  setNow('2026-12-01T01:03:03.000Z');
+  app.briefings.submitAdmin({ feed_id: b.feed_id, brief_date: b.brief_date, title: '待审候选',
+    generated_at: '2026-11-01T09:00:00+08:00', markdown: '# 待审候选\n\n尚未公开的正文。' }, 'test');
+  const received = app.briefings.get(id);
+  assert.notEqual(w3c(received.updated_at), initial, 'updated_at 已随后台编辑操作变化');
+  assert.equal(await sitemapLastmod(), initial);
+
+  setNow('2026-12-01T01:04:03.000Z');
+  app.briefings.edit(id, { feed_id: b.feed_id, brief_date: b.brief_date, title: '后台编辑候选',
+    generated_at: '2026-11-01T09:00:00+08:00', markdown: '# 后台编辑候选\n\n仍在待审的正文。' }, cas(id), 'test');
+  assert.equal(await sitemapLastmod(), initial);
+
+  setNow('2026-12-01T01:05:03.000Z');
+  app.briefings.rejectCandidate(id, cas(id), 'test');
+  assert.equal(await sitemapLastmod(), initial);
+
+  setNow('2026-12-01T01:06:03.000Z');
+  app.briefings.correctDate(id, '2026-11-02', cas(id), 'test');
+  assert.equal(await sitemapLastmod(), initial);
+
+  setNow('2026-12-01T01:07:03.000Z');
+  app.briefings.unpublish(id, cas(id), 'test');
+  assert.equal(await sitemapLastmod(), null, '下架期间不列入 sitemap');
+
+  setNow('2026-12-01T01:08:03.000Z');
+  app.briefings.publish(id, cas(id), 'test');
+  const republished = app.briefings.get(id);
+  assert.notEqual(w3c(republished.published_at), initial, 'published_at 已随重新上架变化');
+  assert.equal(await sitemapLastmod(), initial, '重新上架未产生新公开版本');
+
+  // 人工采用候选生成新公开版本：lastmod 更新为新版本创建时间
+  setNow('2026-12-01T01:09:03.000Z');
+  app.briefings.submitAdmin({ feed_id: b.feed_id, brief_date: '2026-11-02', title: '人工采用修订',
+    generated_at: '2026-11-02T09:00:00+08:00', markdown: '# 人工采用修订\n\n新的公开正文。' }, 'test');
+  const adopted = app.briefings.adoptCandidate(id, { ...app.briefings.previewCandidate(id), publish: true }, 'test');
+  const adoptedLastmod = await sitemapLastmod();
+  assert.equal(adoptedLastmod, w3c(adopted.version.created_at));
+  assert.notEqual(adoptedLastmod, initial);
+
+  // 恢复历史版本同样生成新公开版本，lastmod 随之更新
+  setNow('2026-12-01T01:10:03.000Z');
+  app.briefings.restoreVersion(id, firstVersion, cas(id), 'test');
+  const restored = app.briefings.get(id);
+  const restoredLastmod = await sitemapLastmod();
+  assert.equal(restoredLastmod, w3c(restored.current_version.created_at));
+  assert.notEqual(restoredLastmod, adoptedLastmod);
+  assert.equal(restored.current_version.seq, 3);
+});
+
+test('自动上架的资讯在 sitemap 中以自动创建版本的创建时间为 lastmod', async (t) => {
+  const { app, setNow } = await setup(t);
+  setNow('2026-12-01T02:00:00.000Z');
+  const autoFeed = app.briefings.createFeed({ channel_key: 'claude', name: '自动系列', publish_policy: 'auto_first' }, 'test');
+  const token = app.briefings.createToken({ name: '自动推送', channel_key: 'claude', feed_ids: [autoFeed.id],
+    scopes: ['briefings:submit', 'briefings:read-own'], transports: ['http'] }, 'test');
+  const identity = app.briefings.authenticate(token.token, 'http');
+  const receipt = app.briefings.submit({ feed_id: autoFeed.id, brief_date: '2026-12-01', title: '自动资讯',
+    generated_at: '2026-12-01T09:00:00+08:00', markdown: '# 自动资讯\n\n自动上架的公开正文。' }, identity, { transport: 'http' });
+  assert.equal(receipt.submission_status, 'adopted');
+  const published = app.briefings.get(receipt.briefing_id);
+  assert.equal(published.status, 'published');
+  const url = `https://reports.test/briefings/${encodeURIComponent(published.slug)}`;
+  const lastmod = lastmodOf((await app.inject('/sitemap.xml')).body, url);
+  assert.match(lastmod, W3C_RE);
+  assert.equal(lastmod, w3c(published.current_version.created_at));
 });
 
 test('sitemap 随上架、下架实时更新，不缓存在进程内', async (t) => {
@@ -168,7 +267,7 @@ test('robots 声明内容信号并引用 sitemap；地址不随请求 Host 变�
 test('sitemap 总条数不超过协议上限 50 000', () => {
   const groups = Array.from({ length: 2000 }, (_, i) => ({ slug: `g${i}`, lastmod: '2026-10-14T00:00:00Z' }));
   const reports = Array.from({ length: 49000 }, (_, i) => ({ slug: `r${i}`, lastmod: '2026-10-14T00:00:00Z' }));
-  const xml = sitemapXml({ origin: 'https://reports.test', lastUpdated: null, reports, groups, categories: [{ key: 'external' }] });
+  const xml = sitemapXml({ origin: 'https://reports.test', lastUpdated: null, reports, groups });
   assert.equal((xml.match(/<url>/g) || []).length, 50000);
   assert.ok(xml.includes('<loc>https://reports.test/</loc>'), '固定页面排在前面，不被截掉');
   assert.match(xml, /<\/urlset>\n$/);

@@ -69,6 +69,33 @@ test('规范地址：首页不含呈现方式，第 2 页起带页码；搜索�
   });
 });
 
+test('分类筛选页仍可访问、保留站内导航与自引用 canonical 且无 noindex，但不列入 sitemap', async (t) => {
+  const db = openDb(':memory:');
+  const app = buildApp({ db, mailer: null, config: {
+    siteTitle: '测试站点', publicUrl: ORIGIN, adminUser: 'admin', adminPassword: 'seo-pass',
+    sessionSecret: 'test-secret', secureCookies: false, localConfigPath: '/nonexistent/seo.json',
+  } });
+  await app.ready();
+  t.after(async () => { await app.close(); db.close(); });
+  const savedUrl = config.publicUrl;
+  config.publicUrl = ORIGIN;
+  t.after(() => { config.publicUrl = savedUrl; });
+  const draft = app.store.createDraft({ sourceName: 'cat.md', raw: '# 分类报告\n\n正文。', actor: 'test',
+    overrides: { target: 'new', category: 'discussion', slug: 'cat-report' } });
+  app.store.commitDraft(draft.id, { publish: true }, 'test');
+
+  const page = await app.inject('/?cat=discussion');
+  assert.equal(page.statusCode, 200);
+  assert.equal(canonicalOf(page.body), `${ORIGIN}/?cat=discussion`, '分类页规范地址自引用');
+  assert.deepEqual([...page.body.matchAll(/<meta name="robots" content="([^"]*)">/g)].map((m) => m[1]), [], '分类页未加 noindex');
+  assert.ok(page.body.includes('href="/?cat=discussion"'), '分类链接仍保留在站内导航中');
+
+  const sitemap = await app.inject('/sitemap.xml');
+  assert.equal(sitemap.statusCode, 200);
+  assert.ok(!sitemap.body.includes('?cat='), 'sitemap 不再包含分类筛选页');
+  assert.ok(sitemap.body.includes(`<loc>${ORIGIN}/r/cat-report</loc>`), '公开报告仍保留');
+});
+
 test('公开报告标签筛选页保留 noindex 并移除 nofollow，分类与布局组合一致', () => {
   const robotsOf = (page) => [...String(page).matchAll(/<meta name="robots" content="([^"]*)">/g)].map((match) => match[1]);
   for (const cat of ['', 'discussion', 'external']) {

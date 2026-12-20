@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本 v1.72.0 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
+> 版本 v1.73.1 · 更新日期 2026-12-20 · 更新历史见 [CHANGELOG](../CHANGELOG.md) · 返回 [README](../README.md)
 > 文档修订日期：2026-12-20；上行为项目版本日期。
 
 在 ARM64 Linux 服务器上用 Docker Compose 部署站点，以及日常运维、证书、环境变量与 GitHub Actions 部署。讨论执行器的部署与启用见 [议题申请与讨论执行器](discussion-worker.md)。
@@ -394,7 +394,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 上线后以匿名 GET 检查经过 CDN 的实际响应；应用内测试通过不等于线上缓存已更新或 Google 已收录。
 
-- `/sitemap.xml`：用 XML 解析器核对 loc 无重复，原报告、分类与分组节点保留，新增资讯列表和全部已上架资讯正文；不要只按列表第一页计数。定位参数、筛选、预填提交页与 raw.md 不列入。新增地址应返回 200、自引用 canonical、无 noindex，并允许 robots 抓取。草稿、下架等排除状态可在测试环境验证。
+- `/sitemap.xml`：用 XML 解析器核对 loc 无重复，原报告与分组节点保留，分类筛选页（`/?cat=…`）不再列入；新增资讯列表和全部已上架资讯正文，每条资讯正文带合法 W3C `<lastmod>` 且等于当前公开版本的 `briefing_versions.created_at`（不随待审候选接收／编辑／拒绝、改日期或未改变公开内容的上下架变化）；不要只按列表第一页计数。定位参数、筛选、预填提交页与 raw.md 不列入。新增地址应返回 200、自引用 canonical、无 noindex，并允许 robots 抓取；分类页虽不在 sitemap，仍应可访问、保留站内导航与自引用 canonical 且无 noindex。草稿、下架等排除状态可在测试环境验证。
 - 公开报告当前版 `/r/<slug>/raw.md`：正文与附件下载正常，唯一 HTTP canonical 指向对应 HTML，RSS 与 sitemap Link 仍存在；抽查中文 slug，不应出现二次编码。私密口令页、无权限和错误响应继续沿用原访问控制。
 - 公开报告标签 URL：`/?tag=…`、`/?cat=…&tag=…` 及 group/flat 布局仍为 noindex，但不再声明 nofollow；核对筛选报告集合不变。报告搜索页、私密口令页和议题流程页按原策略回归，布局 canonical 仍保留分类并忽略 view。
 - sitemap 沿用 10 分钟缓存；若边缘仍返回旧内容，等待既有缓存窗口或刷新对应缓存后再验，不通过修改 robots 来绕过缓存。
@@ -408,6 +408,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 ## 本文更新历史
 
+- 2026-12-20 · v1.73.1：sitemap 移除分类筛选页（`/?cat=…`）并清理相关查询与参数；已上架资讯补充 W3C `lastmod`，取当前公开版本的 `briefing_versions.created_at`，排除管理更新时间与重新上架时间；核验步骤同步分类页可访问性与资讯 `lastmod`。
 - 2026-12-20 · v1.72.0：新增报告与科技资讯变更后主动清理 Cloudflare 边缘缓存（Purge by URL）与详情页手工刷新说明：`CLOUDFLARE_ZONE_ID`、`CLOUDFLARE_API_TOKEN` 最小权限配置与部署同步/清空语义、全局开关、变更前后公开 URL 快照并集、非阻断失败与审计日志边界。
 - 2026-12-20 · v1.71.0：发布前确认范围增加应用入口和 HTTP 缓存模块。
 - 2026-12-20 · v1.70.0：新增公开报告与资讯内容页缓存策略的 Cloudflare 配置与人工核验步骤（Browser Cache TTL、Always Online、路径受限 Cookie/Accept Bypass、300 秒最大陈旧窗口与验证命令）。
