@@ -38,17 +38,22 @@ export function configStatus(config = {}) {
   };
 }
 
-/** 错误摘要脱敏并截断：剔除令牌字面量、Bearer/Authorization 片段，折叠控制字符与换行。 */
-export function sanitizeErrorMessage(value, apiToken = '') {
+function stripSecretLiteral(text, secret) {
+  const value = String(secret ?? '');
+  if (!value) return text;
+  let out = text.split(value).join('[已脱敏]');
+  try {
+    const encoded = encodeURIComponent(value);
+    if (encoded !== value) out = out.split(encoded).join('[已脱敏]');
+  } catch { /* 忽略编码异常，仍按原文脱敏 */ }
+  return out;
+}
+
+/** 错误摘要脱敏并截断：剔除令牌与 Zone ID 字面量、Bearer/Authorization 片段，折叠控制字符与换行。 */
+export function sanitizeErrorMessage(value, apiToken = '', zoneId = '') {
   let text = String(value ?? '');
-  const token = String(apiToken ?? '');
-  if (token) {
-    text = text.split(token).join('[已脱敏]');
-    try {
-      const encoded = encodeURIComponent(token);
-      if (encoded !== token) text = text.split(encoded).join('[已脱敏]');
-    } catch { /* 忽略编码异常，仍按原文脱敏 */ }
-  }
+  text = stripSecretLiteral(text, apiToken);
+  text = stripSecretLiteral(text, zoneId);
   text = text.replace(/authorization\s*[:=]\s*(?:bearer\s+)?[^\s,;]+/gi, '[已脱敏]');
   text = text.replace(/Bearer%20[^\s,;]+/gi, '[已脱敏]');
   text = text.replace(/Bearer\s+[^\s,;]+/gi, '[已脱敏]');
@@ -186,7 +191,7 @@ export function createCloudflarePurger(config = {}, fetchImpl = globalThis.fetch
         requested,
         purged: 0,
         batches: 0,
-        error: sanitizeErrorMessage('当前 Node 运行环境不支持 fetch', apiToken),
+        error: sanitizeErrorMessage('当前 Node 运行环境不支持 fetch', apiToken, zoneId),
       };
     }
 
@@ -204,6 +209,7 @@ export function createCloudflarePurger(config = {}, fetchImpl = globalThis.fetch
         const error = sanitizeErrorMessage(
           describeCloudflareFailure(out),
           apiToken,
+          zoneId,
         );
         return {
           ok: false,
@@ -226,7 +232,7 @@ export function createCloudflarePurger(config = {}, fetchImpl = globalThis.fetch
           requested,
           purged,
           batches,
-          error: sanitizeErrorMessage(summary, apiToken),
+          error: sanitizeErrorMessage(summary, apiToken, zoneId),
         };
       }
     }

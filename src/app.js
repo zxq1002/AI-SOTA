@@ -169,7 +169,7 @@ const SECURITY_DEFAULTS = {
 
 // mailer：测试时注入假的发信器；未传入时按 SMTP 配置创建（未配置则为 null，议题申请关闭）
 // assetVersion：测试时可注入固定值或取值函数；未传入时按静态资源内容计算（开发环境每次请求重算）
-export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride, cloudflareFetch }) {
+export function buildApp({ config: rawConfig, db, logger = false, mailer: mailerOverride, pusher: pusherOverride, assetVersion: assetVersionOverride, cloudflareFetch, cloudflarePurgeTimeoutMs }) {
   const config = { ...SECURITY_DEFAULTS };
   for (const [k, v] of Object.entries(rawConfig)) if (v !== undefined && !(typeof v === 'number' && Number.isNaN(v))) config[k] = v;
   let cloudflareCache = null;
@@ -265,7 +265,7 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     logController: new LogController({ disableRequestLogging: true }),
   });
   cloudflareCache = createCloudflareCache({
-    db, config, store, log: app.log, fetchImpl: cloudflareFetch,
+    db, config, store, log: app.log, fetchImpl: cloudflareFetch, timeoutMs: cloudflarePurgeTimeoutMs,
   });
   app.decorate('cloudflareCache', cloudflareCache);
   app.decorate('store', store);

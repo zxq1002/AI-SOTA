@@ -67,6 +67,11 @@ die()  { printf '%s  ✗ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
 
 # ---------- 配置 ----------
 [ -f "$CONFIG" ] || die "找不到配置文件 ${CONFIG}，请先执行：cp deploy/deploy.env.example deploy/deploy.env 并填写"
+# 仅以 deploy.env 中的声明为准：避免继承当前进程导出的同名 Cloudflare 凭据或清除标志
+CLOUDFLARE_ZONE_ID=""
+CLOUDFLARE_API_TOKEN=""
+CLOUDFLARE_ZONE_ID_CLEAR=false
+CLOUDFLARE_API_TOKEN_CLEAR=false
 # 逐行解析 KEY=VALUE（值可含空格，可用引号包裹），不执行任何命令
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in ''|\#*) continue ;; esac

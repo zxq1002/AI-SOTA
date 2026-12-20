@@ -1194,7 +1194,7 @@ export function settingsPage({ csrf, backup, notify, subscriptions = null, discu
     <p>配置状态：<span class="badge ${cloudflareState.configured ? 'ok' : 'warn'}">${cloudflareState.configured ? '已配置' : '未配置'}</span></p>
     ${cloudflareState.configured
       ? html`<p class="hint">服务器环境变量已就绪。凭据仅在服务端读取，不会在后台展示或允许编辑。</p>`
-      : html`<p class="hint">请在服务器 <code class="inline">.env</code>（及部署配置）中补齐缺失项；API Token 仅授予目标站点 Zone → Cache Purge → Purge 权限（禁止使用 Global API Key），凭据仅在服务端读取，不会在后台展示或允许编辑。${cfMissingText ? `当前缺失或无效：<code class="inline">${cfMissingText}</code>。` : ''}</p>`}
+      : html`<p class="hint">请在服务器 <code class="inline">.env</code>（及部署配置）中补齐缺失项；API Token 仅授予目标站点 Zone → Cache Purge → Purge 权限（禁止使用 Global API Key），凭据仅在服务端读取，不会在后台展示或允许编辑。${cfMissingText ? html`当前缺失或无效：<code class="inline">${cfMissingText}</code>。` : ''}</p>`}
   </section>
 
   <section class="panel" id="backup">

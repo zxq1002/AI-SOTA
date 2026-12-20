@@ -615,7 +615,7 @@ test('Cloudflare 凭据格式在连接服务器前校验，示例配置仅含注
 });
 
 test('Cloudflare 凭据同步：未写保留、空值清除、非空字面写入且不回显明文', () => {
-  const sourceDeploy = (configExtra, scriptBody) => {
+  const sourceDeploy = (configExtra, scriptBody, envOverrides = {}) => {
     const dir = mkdtempSync(join(tmpdir(), 'cf-deploy-'));
     try {
       const config = join(dir, 'deploy.env');
@@ -638,9 +638,11 @@ rsh() {
   fi
 }
 ${scriptBody}`;
-      const res = spawnSync('bash', ['-c', harness], {
-        encoding: 'utf8', timeout: 5000, env: { ...process.env, PUBLIC_URL: '', CHECK_URL: '' },
-      });
+      // 不继承测试进程可能存在的真实 Cloudflare 环境变量；仅使用用例显式构造的父进程变量。
+      const env = { ...process.env, PUBLIC_URL: '', CHECK_URL: '' };
+      for (const key of ['CLOUDFLARE_ZONE_ID', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ZONE_ID_CLEAR', 'CLOUDFLARE_API_TOKEN_CLEAR']) delete env[key];
+      Object.assign(env, envOverrides);
+      const res = spawnSync('bash', ['-c', harness], { encoding: 'utf8', timeout: 5000, env });
       return {
         status: res.status, stdout: res.stdout, stderr: res.stderr,
         log: readFileSync(log, 'utf8'), written: readFileSync(written, 'utf8'),
@@ -648,11 +650,22 @@ ${scriptBody}`;
     } finally { rmSync(dir, { recursive: true, force: true }); }
   };
 
-  const preserved = sourceDeploy('', `sync_cloudflare_env\nprintf 'Z=%s|T=%s|ZC=%s|TC=%s\\n' "\${CLOUDFLARE_ZONE_ID}" "\${CLOUDFLARE_API_TOKEN}" "\${CLOUDFLARE_ZONE_ID_CLEAR}" "\${CLOUDFLARE_API_TOKEN_CLEAR}"`);
+  // 配置文件缺行时，即使父进程导出了同名凭据与 CLEAR 标志也必须完整保留服务器 .env 且不回显
+  const parentZone = 'parent-zone-sentinel';
+  const parentToken = 'parent-token-sentinel';
+  const preserved = sourceDeploy('', 'sync_cloudflare_env', {
+    CLOUDFLARE_ZONE_ID: parentZone,
+    CLOUDFLARE_API_TOKEN: parentToken,
+    CLOUDFLARE_ZONE_ID_CLEAR: 'true',
+    CLOUDFLARE_API_TOKEN_CLEAR: 'true',
+  });
   assert.equal(preserved.status, 0, preserved.stderr);
-  assert.match(preserved.stdout, /Z=\|T=\|ZC=false\|TC=false/);
-  assert.equal(preserved.log.trim(), '', '未写该行时不触碰服务器 .env');
-  assert.equal(preserved.written.trim(), '');
+  assert.ok(!preserved.log.trim(), '未写该行时不触碰服务器 .env');
+  assert.ok(!preserved.written, '未写该行时不写入继承的父进程值');
+  assert.ok(!preserved.stdout.includes(parentZone));
+  assert.ok(!preserved.stdout.includes(parentToken));
+  assert.ok(!preserved.stdout.includes('已同步'));
+  assert.ok(!preserved.stdout.includes('已清除'));
 
   const literalToken = 'tok-$HOME-#1';
   const written = sourceDeploy(`CLOUDFLARE_ZONE_ID=zone_abc\nCLOUDFLARE_API_TOKEN='${literalToken}'`, 'sync_cloudflare_env');

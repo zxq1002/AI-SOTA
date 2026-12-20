@@ -146,7 +146,7 @@ test('Purge 严格成功判定、失败即止与脱敏截断', async () => {
     success: false,
     errors: [{
       code: 1000,
-      message: `invalid token cf-token-secret Authorization: Bearer cf-token-secret\n${'x'.repeat(400)}`,
+      message: `invalid token cf-token-secret zone zone_123 /zones/zone_123/purge_cache Authorization: Bearer cf-token-secret\n${'x'.repeat(400)}`,
     }],
   }));
   const purger = createCloudflarePurger(CONFIG, fetchImpl);
@@ -160,6 +160,7 @@ test('Purge 严格成功判定、失败即止与脱敏截断', async () => {
   assert.equal(seen.length, 1, '失败后停止后续批次');
   assert.match(first.error, /\[1000\]/);
   assert.ok(!first.error.includes('cf-token-secret'));
+  assert.ok(!first.error.includes('zone_123'), 'Zone ID 同样不得出现在错误摘要中');
   assert.ok(!/authorization|bearer/i.test(first.error));
   assert.ok(!first.error.includes('\n'));
   assert.ok(first.error.length <= 240);
@@ -187,11 +188,23 @@ test('Purge 严格成功判定、失败即止与脱敏截断', async () => {
   assert.equal(invalidJson.status, 'failed');
   assert.match(invalidJson.error, /JSON/);
 
-  scripted.push(() => { throw new Error('network failure Authorization: Bearer cf-token-secret'); });
+  scripted.push(jsonResponse(502, 'bad gateway https://api.cloudflare.com/client/v4/zones/zone_123/purge_cache Authorization: Bearer cf-token-secret'));
+  const nonJsonError = await purger.purgePaths(['/r/non-json-error']);
+  assert.equal(nonJsonError.ok, false);
+  assert.equal(nonJsonError.status, 'failed');
+  assert.equal(nonJsonError.httpStatus, 502);
+  assert.ok(!nonJsonError.error.includes('zone_123'));
+  assert.ok(!nonJsonError.error.includes('cf-token-secret'));
+  assert.ok(!/authorization|bearer/i.test(nonJsonError.error));
+
+  scripted.push(() => {
+    throw new Error('network failure POST https://api.cloudflare.com/client/v4/zones/zone_123/purge_cache Authorization: Bearer cf-token-secret');
+  });
   const network = await purger.purgePaths(['/r/three']);
   assert.equal(network.ok, false);
   assert.equal(network.status, 'failed');
   assert.ok(!network.error.includes('cf-token-secret'));
+  assert.ok(!network.error.includes('zone_123'));
   assert.ok(!/authorization|bearer/i.test(network.error));
 });
 
@@ -219,14 +232,28 @@ test('Purge 超时中止：AbortSignal 超时与拒绝 TimeoutError 均归类为
   const named = await rejected.purgePaths(['/r/named']);
   assert.equal(named.status, 'timeout');
   assert.ok(!named.error.includes('cf-token-secret'));
+
+  const slowBody = createCloudflarePurger(CONFIG, async () => ({
+    ok: true,
+    status: 200,
+    text() { return new Promise(() => {}); },
+  }), { timeoutMs: 25 });
+  const slow = await slowBody.purgePaths(['/r/slow-body']);
+  assert.equal(slow.ok, false);
+  assert.equal(slow.status, 'timeout');
+  assert.equal(slow.batches, 1);
+  assert.ok(!slow.error.includes('cf-token-secret'));
 });
 
-test('sanitizeErrorMessage 截断并剔除令牌与 Authorization/Bearer 片段', () => {
+test('sanitizeErrorMessage 截断并剔除令牌、Zone ID 与 Authorization/Bearer 片段', () => {
   const token = 'tok-abc_123';
-  const message = `Authorization: Bearer ${token} failed ${token} ${'z'.repeat(400)}`;
-  const clean = sanitizeErrorMessage(message, token);
+  const zone = 'zone-secret_456';
+  const message = `Authorization: Bearer ${token} zone ${zone} /zones/${zone}/purge_cache failed ${token} ${'z'.repeat(400)}`;
+  const clean = sanitizeErrorMessage(message, token, zone);
   assert.ok(clean.length <= 240);
   assert.ok(!clean.includes(token));
+  assert.ok(!clean.includes(zone));
   assert.ok(!/authorization|bearer/i.test(clean));
-  assert.equal(sanitizeErrorMessage('  \n  ', token), '未知错误');
+  assert.equal(sanitizeErrorMessage('  \n  ', token, zone), '未知错误');
+  assert.ok(sanitizeErrorMessage(`/zones/${encodeURIComponent(zone)}/purge_cache`, token, zone).indexOf(zone) < 0);
 });

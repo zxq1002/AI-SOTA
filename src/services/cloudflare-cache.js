@@ -99,10 +99,16 @@ export function createCloudflareCache({
     if (typeof logger.warn !== 'function') return;
     try { logger.warn(fields, msg); } catch { /* 日志异常不阻断业务 */ }
   };
+  const cloudflareConfig = () => (config && typeof config.cloudflare === 'object' && config.cloudflare ? config.cloudflare : config);
   const tokenValue = () => {
-    const cf = config && typeof config.cloudflare === 'object' && config.cloudflare ? config.cloudflare : config;
+    const cf = cloudflareConfig();
     return String(cf?.apiToken ?? cf?.CLOUDFLARE_API_TOKEN ?? '');
   };
+  const zoneValue = () => {
+    const cf = cloudflareConfig();
+    return String(cf?.zoneId ?? cf?.CLOUDFLARE_ZONE_ID ?? '');
+  };
+  const sanitize = (value) => sanitizeErrorMessage(value, tokenValue(), zoneValue());
   const rawAudit = (actor, action, target, detail) => {
     if (store && typeof store.audit === 'function') {
       store.audit(actor, action, target, detail);
@@ -124,7 +130,7 @@ export function createCloudflareCache({
       logWarn({
         code: 'CLOUDFLARE_PURGE_AUDIT_FAILED',
         target,
-        error: sanitizeErrorMessage(error?.message || error, tokenValue()),
+        error: sanitize(error?.message || error),
       }, 'Cloudflare 缓存刷新审计写入失败');
       return false;
     }
@@ -159,7 +165,7 @@ export function createCloudflareCache({
     const task = Promise.resolve().then(taskFn).catch((error) => {
       logWarn({
         code: 'CLOUDFLARE_PURGE_AUTO_ERROR',
-        error: sanitizeErrorMessage(error?.message || error, tokenValue()),
+        error: sanitize(error?.message || error),
       }, 'Cloudflare 自动缓存刷新任务异常');
     });
     inFlight.add(task);
@@ -193,12 +199,13 @@ export function createCloudflareCache({
           requested: paths.length,
           purged: 0,
           batches: 0,
-          error: sanitizeErrorMessage(error?.message || error, tokenValue()),
+          error: sanitize(error?.message || error),
         };
       }
       if (!result || typeof result !== 'object') {
         result = { ok: false, status: 'failed', requested: paths.length, purged: 0, batches: 0, error: 'Cloudflare 刷新返回无效结果' };
       }
+      const safeError = result.error ? sanitize(result.error) : '';
       const detail = {
         trigger: 'auto',
         reason,
@@ -208,7 +215,7 @@ export function createCloudflareCache({
         batches: Number.isFinite(result.batches) ? result.batches : 0,
         ...(Array.isArray(result.missing) && result.missing.length ? { missing: result.missing } : {}),
         ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
-        ...(result.error ? { error: result.error } : {}),
+        ...(safeError ? { error: safeError } : {}),
       };
       writeAudit('system', 'cloudflare.purge.auto', target, detail);
       const fields = {
@@ -221,7 +228,7 @@ export function createCloudflareCache({
         batches: detail.batches,
         ...(detail.httpStatus !== undefined ? { httpStatus: detail.httpStatus } : {}),
         ...(detail.missing ? { missing: detail.missing } : {}),
-        ...(detail.error ? { error: detail.error } : {}),
+        ...(safeError ? { error: safeError } : {}),
       };
       if (result.ok === true) logInfo(fields, 'Cloudflare 自动缓存刷新完成');
       else logWarn(fields, 'Cloudflare 自动缓存刷新未完成');
@@ -328,12 +335,13 @@ export function createCloudflareCache({
         requested: paths.length,
         purged: 0,
         batches: 0,
-        error: sanitizeErrorMessage(error?.message || error, tokenValue()),
+        error: sanitize(error?.message || error),
       };
     }
     if (!result || typeof result !== 'object') {
       result = { ok: false, status: 'failed', requested: paths.length, purged: 0, batches: 0, error: 'Cloudflare 刷新返回无效结果' };
     }
+    const safeError = result.error ? sanitize(result.error) : '';
     const requested = Number.isFinite(result.requested) ? result.requested : paths.length;
     const purged = Number.isFinite(result.purged) ? result.purged : 0;
     const batches = Number.isFinite(result.batches) ? result.batches : 0;
@@ -345,7 +353,7 @@ export function createCloudflareCache({
       batches,
       ...(Array.isArray(result.missing) && result.missing.length ? { missing: result.missing } : {}),
       ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
-      ...(result.error ? { error: result.error } : {}),
+      ...(safeError ? { error: safeError } : {}),
     };
     writeAudit(auditActor, 'cloudflare.purge.manual', target, detail);
     const fields = {
@@ -358,7 +366,7 @@ export function createCloudflareCache({
       batches,
       ...(detail.httpStatus !== undefined ? { httpStatus: detail.httpStatus } : {}),
       ...(detail.missing ? { missing: detail.missing } : {}),
-      ...(result.error ? { error: result.error } : {}),
+      ...(safeError ? { error: safeError } : {}),
     };
     if (result.ok === true) logInfo(fields, 'Cloudflare 手工缓存刷新完成');
     else logWarn(fields, 'Cloudflare 手工缓存刷新未完成');
@@ -380,7 +388,7 @@ export function createCloudflareCache({
       flashText = `刷新 Cloudflare 缓存超时（已成功 ${purged}/${requested} 个 URL）`;
     } else {
       flashType = 'error';
-      flashText = `刷新 Cloudflare 缓存失败（已成功 ${purged}/${requested} 个 URL）${result.error ? `：${result.error}` : ''}`;
+      flashText = `刷新 Cloudflare 缓存失败（已成功 ${purged}/${requested} 个 URL）${safeError ? `：${safeError}` : ''}`;
     }
     return { ...result, requested, purged, batches, flashType, flashText };
   }
