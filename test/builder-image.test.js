@@ -1,5 +1,5 @@
 // 测试镜像指纹、锁文件校验、受控工作流契约与隔离容器入口回归测试
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -19,11 +19,16 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { load as parseYaml, CORE_SCHEMA } from 'js-yaml';
+import { assertNoNewBytecodeCaches, snapshotBytecodeCaches } from './helpers/bytecode-cache.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FINGERPRINT_SCRIPT = join(ROOT, 'scripts', 'builder-test', 'fingerprint.py');
 const DOCKERFILE_PATH = join(ROOT, 'scripts', 'builder-test', 'Dockerfile');
 const WORKFLOW_PATH = join(ROOT, '.github', 'workflows', 'test-image.yml');
+
+let bytecodeCaches;
+before(() => { bytecodeCaches = snapshotBytecodeCaches(); });
+after(() => assertNoNewBytecodeCaches(bytecodeCaches));
 
 function runPy(args, { cwd = ROOT } = {}) {
   return spawnSync('python3', ['-I', '-B', FINGERPRINT_SCRIPT, ...args], {

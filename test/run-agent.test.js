@@ -3,9 +3,14 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
+import { assertNoNewBytecodeCaches, snapshotBytecodeCaches } from './helpers/bytecode-cache.js';
 
 const SCRIPT = new URL('../scripts/ci/run-agent.sh', import.meta.url).pathname;
+
+let bytecodeCaches;
+before(() => { bytecodeCaches = snapshotBytecodeCaches(); });
+after(() => assertNoNewBytecodeCaches(bytecodeCaches));
 
 function setupAgent(body, binName = 'agy') {
   const dir = mkdtempSync(join(tmpdir(), 'tri-run-agent-'));

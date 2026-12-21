@@ -2,12 +2,17 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
+import { assertNoNewBytecodeCaches, snapshotBytecodeCaches } from './helpers/bytecode-cache.js';
 
 const WRAPPER_PATH = fileURLToPath(new URL('../scripts/builder-test/ai-sota-test', import.meta.url));
 const SOCKET_UNIT_PATH = fileURLToPath(new URL('../scripts/builder-test/ai-sota-test.socket', import.meta.url));
 const SERVICE_UNIT_PATH = fileURLToPath(new URL('../scripts/builder-test/ai-sota-test@.service', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+let bytecodeCaches;
+before(() => { bytecodeCaches = snapshotBytecodeCaches(); });
+after(() => assertNoNewBytecodeCaches(bytecodeCaches));
 
 function runPy(code, args = []) {
   const res = spawnSync('python3', ['-I', '-B', '-c', code, WRAPPER_PATH, ...args], {

@@ -367,7 +367,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 除了在本机执行 `./deploy/deploy.sh`，也可以在 GitHub 上手动触发工作流 `.github/workflows/deploy.yml` 完成同样的部署：Actions 页选择 **deploy** → **Run workflow**，或在本机执行 `gh workflow run deploy`。本机直接执行 `./deploy/deploy.sh` 不经过 GitHub Actions 的 `precheck` 人工核验检查点，需维护者自行核对实际业务变更范围和关联 Issue 的「维护者预核验」复选框状态。
 
 - **执行过程**：在 GitHub 托管的 ARM64 运行器（`ubuntu-24.04-arm`）上安装依赖，由 Secrets 生成 `deploy/deploy.env` 与 `deploy/site.local.json`，再调用带目标 SHA 与维护归属的 `deploy.sh`。镜像在 ARM64 上原生构建；首次建站沿用本机初始化流程。
-- **字节码缓存与构建上下文**：`deploy.sh` 运行本地测试后清理 `src/`、`public/`、`scripts/` 下的 `__pycache__`，相关 Python 测试使用 `-B` 禁止写入字节码缓存；`.dockerignore` 同时排除 `**/__pycache__` 与 `**/*.pyc`，避免测试缓存触发干净工作区校验或进入镜像构建上下文。
+- **字节码缓存与构建上下文**：加载仓库 Python 脚本的相关测试使用 `-B` 禁止写入 `__pycache__`，`.dockerignore` 同时排除 `**/__pycache__` 与 `**/*.pyc`，避免测试缓存触发干净工作区校验或进入镜像构建上下文。
 - **席位清单一致性**：部署测试会比较执行器默认席位清单与随部署安装的讨论组默认清单；仅职责文案不一致时输出提示，不阻断部署。生产议题使用执行器生成的冻结快照，独立手工入口以讨论组默认清单为准。
 - **Claude 兼容路由**：部署登录检查会识别 `/etc/ai-sota-routes.json` 中已登记的兼容路由；Claude 官方未登录但存在兼容路由时，输出已登记路由并跳过官方登录告警。执行器按冻结模型配置校验路由登记与凭据，只有官方直连绑定要求 `claude` 登录。
 - **只能手动触发**：合并到 main 不会自动上线。同一时间只运行一个部署，后触发的排队等待。
@@ -409,7 +409,7 @@ curl -sI https://aisota.win/admin/login | grep -iE '^(http/|cache-control):'
 
 ## 本文更新历史
 
-- 2026-12-21 · v1.74.1：部署脚本在本地测试后清理 `__pycache__`，相关 Python 测试以 `-B` 运行，`.dockerignore` 排除 Python 字节码缓存，避免干净工作区校验误拦截构建。
+- 2026-12-21 · v1.74.1：相关 Python 测试以 `-B` 运行并增加不产生字节码缓存的回归校验，`.dockerignore` 排除 Python 字节码缓存，避免干净工作区校验误拦截构建。
 - 2026-12-21 · v1.74.0：公开报告 Markdown 输出（`raw.md`、公开历史版本与 `Accept: text/markdown` 内容协商）末尾追加固定来源与版权声明；更新 `raw.md` 下载验收说明与静态版权/缓存稳定性核验。
 - 2026-12-20 · v1.73.1：sitemap 移除分类筛选页（`/?cat=…`）并清理相关查询与参数；已上架资讯补充 W3C `lastmod`，取当前公开版本的 `briefing_versions.created_at`，排除管理更新时间与重新上架时间；核验步骤同步分类页可访问性与资讯 `lastmod`。
 - 2026-12-20 · v1.72.0：新增报告与科技资讯变更后主动清理 Cloudflare 边缘缓存（Purge by URL）与详情页手工刷新说明：`CLOUDFLARE_ZONE_ID`、`CLOUDFLARE_API_TOKEN` 最小权限配置与部署同步/清空语义、全局开关、变更前后公开 URL 快照并集、非阻断失败与审计日志边界。

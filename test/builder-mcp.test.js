@@ -2,11 +2,16 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
+import { assertNoNewBytecodeCaches, snapshotBytecodeCaches } from './helpers/bytecode-cache.js';
 
 const MCP_PATH = fileURLToPath(new URL('../scripts/builder-test/mcp.py', import.meta.url));
 const SESSION_PATH = fileURLToPath(new URL('../scripts/ci/builder-test-session.py', import.meta.url));
 const PKG_PATH = fileURLToPath(new URL('../package.json', import.meta.url));
+
+let bytecodeCaches;
+before(() => { bytecodeCaches = snapshotBytecodeCaches(); });
+after(() => assertNoNewBytecodeCaches(bytecodeCaches));
 
 test('builder-test/mcp.py：完整失败→修复→通过闭环、参数与重复键拦截、双帧并发取消与零凭据泄漏', () => {
   const py = String.raw`
