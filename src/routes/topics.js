@@ -1,6 +1,6 @@
 // 议题路由：前台申请与查看、后台审批与上架、讨论执行器内部接口
 import { UserError } from '../services/store.js';
-import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX, rejectDeadline, canResubmit, canWithdraw } from '../services/topics.js';
+import { TOPIC_STATUS, TOPIC_TITLE_MAX, TOPIC_BODY_MAX, PUBLIC_STATUSES, rejectDeadline, canResubmit, canWithdraw } from '../services/topics.js';
 import { createRateLimiter, createThrottle, clientKey, safeEqual, sha256 } from '../lib/auth.js';
 import { renderMarkdown } from '../lib/markdown.js';
 import * as tv from '../views/topics.js';
@@ -430,21 +430,24 @@ export function createTopicRoutes(d) {
       }
     });
 
+    // 匿名访问页统一口径：翻译解读仅审批通过（PUBLIC_STATUSES）且未隐藏时展示概要；
+    // 未审批或已隐藏时走通用隐藏入口，并防御性清空标题与邮箱。
+    function accessPage(req, t, extra = {}) {
+      const hidden = t.public_visible === 0
+        || (t.kind === 'interpretation' && !PUBLIC_STATUSES.includes(t.status));
+      const position = hidden ? 0 : topics.queuePosition(t);
+      const topic = hidden && t.kind === 'interpretation' ? { ...t, title: '', email: '' } : t;
+      return tv.topicAccessPage({ topic, position, hidden, ...extra, ...page(req) });
+    }
+
     app.get('/topics/:pid', async (req, reply) => {
       const t = withReport(topics.getByPublicId(req.params.pid));
       if (!t) return notFound(reply, req);
       if (t.status === 'unverified') return reply.redirect(`${pidPath(t)}/verify`);
       noStore(reply);
-      const hidden = t.public_visible === 0;
-      const position = hidden ? 0 : topics.queuePosition(t);
       if (!req.admin && !hasGrant(req, t)) {
-        // 翻译解读未授权时只显示不含标题/来源/报告信息的访问码入口，保障邮件中的访问码仍可使用
-        if (t.kind === 'interpretation') {
-          return sendHtml(reply, tv.topicAccessPage({
-            topic: { ...t, title: '', email: '' }, position: 0, hidden: true, ...page(req),
-          }));
-        }
-        return sendHtml(reply, tv.topicAccessPage({ topic: t, position, hidden, ...page(req) }));
+        // 未授权时只显示不含私密报告信息的访问码入口，保障邮件中的访问码仍可使用
+        return sendHtml(reply, accessPage(req, t));
       }
       return detailPage(req, reply, t, { notice: OK_NOTICE[req.query.ok] || null });
     });
@@ -492,9 +495,7 @@ export function createTopicRoutes(d) {
       const t = topics.getByPublicId(req.params.pid);
       if (!t || t.status === 'unverified') return notFound(reply, req);
       noStore(reply);
-      const hidden = t.public_visible === 0;
-      const position = hidden ? 0 : topics.queuePosition(t);
-      const again = (error, status) => sendHtml(reply, tv.topicAccessPage({ topic: withReport(t), position, hidden, error, ...page(req) }), status);
+      const again = (error, status) => sendHtml(reply, accessPage(req, withReport(t), { error }), status);
       if (!sameOrigin(req)) return again('来源校验失败，请刷新页面后重试。', 403);
       const key = `${clientKey(req.ip)}#${t.id}`;
       const tkey = `topic#${t.id}`;
@@ -513,9 +514,7 @@ export function createTopicRoutes(d) {
       const t = topics.getByPublicId(req.params.pid);
       if (!t || t.status === 'unverified') return notFound(reply, req);
       noStore(reply);
-      const hidden = t.public_visible === 0;
-      const position = hidden ? 0 : topics.queuePosition(t);
-      const again = (o, status = 200) => sendHtml(reply, tv.topicAccessPage({ topic: withReport(t), position, hidden, ...o, ...page(req) }), status);
+      const again = (o, status = 200) => sendHtml(reply, accessPage(req, withReport(t), o), status);
       if (mailUnavailable) return again({ error: mailUnavailable }, 503);
       if (!sameOrigin(req)) return again({ error: '来源校验失败，请刷新页面后重试。' }, 403);
       if (recovering.has(t.public_id)) return again({ error: '访问码邮件正在发送，请稍后再试。' }, 429);
