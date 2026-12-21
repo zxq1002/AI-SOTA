@@ -195,6 +195,30 @@
     }
   }
 
+  // ---------- 窄屏分类行横向滚动提示与当前项可见 ----------
+  var segBars = Array.prototype.slice.call(document.querySelectorAll('.seg'));
+  function syncSegFade(seg) {
+    var overflow = seg.scrollWidth > seg.clientWidth + 2;
+    if (overflow && seg.scrollLeft > 2) seg.setAttribute('data-fade-left', '');
+    else seg.removeAttribute('data-fade-left');
+    if (overflow && seg.scrollLeft + seg.clientWidth < seg.scrollWidth - 2) seg.setAttribute('data-fade-right', '');
+    else seg.removeAttribute('data-fade-right');
+  }
+  if (segBars.length) {
+    segBars.forEach(function (seg) {
+      seg.addEventListener('scroll', function () { syncSegFade(seg); }, { passive: true });
+      var active = seg.querySelector('a[aria-current="true"]');
+      if (active && seg.scrollWidth > seg.clientWidth + 2 && seg.getBoundingClientRect && active.getBoundingClientRect) {
+        var sr = seg.getBoundingClientRect();
+        var ar = active.getBoundingClientRect();
+        if (ar.right > sr.right - 4) seg.scrollLeft += Math.ceil(ar.right - sr.right + 12);
+        else if (ar.left < sr.left + 4) seg.scrollLeft -= Math.ceil(sr.left - ar.left + 12);
+      }
+      syncSegFade(seg);
+    });
+    window.addEventListener('resize', function () { segBars.forEach(syncSegFade); });
+  }
+
   var prose = document.querySelector('[data-prose]');
   if (!prose) return;
 
