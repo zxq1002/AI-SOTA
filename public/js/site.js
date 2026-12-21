@@ -46,9 +46,9 @@
   }
 
   // ---------- 分类说明提示：悬停/聚焦由 CSS 处理；触屏点按 ⓘ 切换；自动避开屏幕边缘 ----------
-  // 窄屏的分类行横向滚动，其中的说明卡片固定定位：跟在点按的图标下方，下方放不下时移到上方
-  function placeFixedTip(tip, btn) {
-    var b = btn.getBoundingClientRect();
+  // 窄屏的分类行横向滚动，其中的说明卡片固定定位：跟在触发项下方，下方放不下时移到上方
+  function placeFixedTip(tip, anchor) {
+    var b = anchor.getBoundingClientRect();
     var h = tip.offsetHeight;
     var bar = document.querySelector('.topbar');
     var min = bar ? bar.getBoundingClientRect().height + 8 : 12;
@@ -59,13 +59,12 @@
     var tip = wrap.querySelector('.tip');
     if (!tip) return;
     tip.style.setProperty('--dx', '0px');
-    var btn = wrap.querySelector('.tip-btn');
-    if (btn) {
-      // 记下图标此刻在视口里的位置：滚动后位置变了，说明就不再对着图标（见 tipMoved）
-      var b = btn.getBoundingClientRect();
-      wrap.tipAnchor = { top: b.top, left: b.left };
-      if (getComputedStyle(tip).position === 'fixed') placeFixedTip(tip, btn);
-    }
+    // 有“说明”按钮时以按钮为基准；首页分类项没有按钮，以分类项自身为基准
+    var anchor = wrap.querySelector('.tip-btn') || wrap;
+    // 记下触发项此刻在视口里的位置：滚动后位置变了，说明就不再对着它（见 tipMoved）
+    var b = anchor.getBoundingClientRect();
+    wrap.tipAnchor = { top: b.top, left: b.left };
+    if (getComputedStyle(tip).position === 'fixed') placeFixedTip(tip, anchor);
     var r = tip.getBoundingClientRect();
     var dx = 0;
     if (r.right > window.innerWidth - 12) dx = window.innerWidth - 12 - r.right;
@@ -84,11 +83,11 @@
     if (w.classList.contains('open')) return true;
     return !w.classList.contains('closed') && (w.matches(':hover') || w.matches(':focus-within'));
   }
-  // 图标在视口里的位置变过了（页面或分类行滚动过），说明不再对着它
+  // 触发项在视口里的位置变过了（页面或分类行滚动过），说明不再对着它
   function tipMoved(w) {
-    var btn = w.querySelector('.tip-btn');
-    if (!btn || !w.tipAnchor) return true;
-    var b = btn.getBoundingClientRect();
+    if (!w.tipAnchor) return true;
+    var anchor = w.querySelector('.tip-btn') || w;
+    var b = anchor.getBoundingClientRect();
     return Math.abs(b.top - w.tipAnchor.top) > 0.5 || Math.abs(b.left - w.tipAnchor.left) > 0.5;
   }
   // 收起一条显示中的说明。Escape 与滚动对所有显示中的说明生效：点开的彻底收起；

@@ -467,8 +467,6 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .seg a small { font-family: var(--font-latin); font-size: .95rem; color: var(--faint); }
 .seg a[aria-current="true"] { background: var(--ink); color: var(--bg); }
 .seg a[aria-current="true"] small { color: inherit; opacity: .65; }
-.seg .tip-wrap { gap: 0; }
-.seg .tip-btn { margin-right: 6px; }
 .search { display: flex; min-width: 0; flex: 1 1 220px; }
 .search input {
   width: 100%; min-width: 0; height: 40px; padding: 0 16px; border: 1px solid var(--line-strong); border-right: 0;
@@ -539,16 +537,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .seg::-webkit-scrollbar { display: none; }
   .seg > a, .seg .tip-wrap { flex: none; }
   .seg > a, .seg .tip-wrap > a { padding: 6px 9px; gap: 4px; border-radius: 13px; }
-  .seg .tip-wrap { display: inline-flex; align-items: center; }
-  /* 行内的“说明”收成小图标；点击范围由伪元素向外扩出，仍便于点按 */
-  .seg .tip-btn { width: 18px; height: 18px; min-height: 0; padding: 0; margin: 0 5px 0 0; font-size: 0; }
-  .seg .tip-btn::before { content: 'i'; font: italic 700 .74rem/1 var(--font-serif); }
-  .seg .tip-btn::after { inset: -10px -6px -10px -3px; }
   /* 仅用内阴影提示可横滑：不用 mask-image，避免创建包含块导致内部 fixed 提示框被裁切 */
   .seg[data-fade-right] { box-shadow: var(--shadow-sm), inset -18px 0 14px -14px color-mix(in srgb, var(--ink) 22%, transparent); }
   .seg[data-fade-left] { box-shadow: var(--shadow-sm), inset 18px 0 14px -14px color-mix(in srgb, var(--ink) 22%, transparent); }
   .seg[data-fade-left][data-fade-right] { box-shadow: var(--shadow-sm), inset 18px 0 14px -14px color-mix(in srgb, var(--ink) 22%, transparent), inset -18px 0 14px -14px color-mix(in srgb, var(--ink) 22%, transparent); }
-  /* 说明卡片固定在点按的图标下方：脱离横向滚动的分类行，不会被裁切（位置由 site.js 计算） */
+  /* 说明卡片固定在聚焦的分类项下方：脱离横向滚动的分类行，不会被裁切（位置由 site.js 计算） */
   .seg .tip, .seg .tip.right { position: fixed; top: var(--tip-top, 30vh); left: 16px; right: 16px; width: auto; z-index: 60; }
   .seg .tip::before { display: none; }
   .seg .tip-wrap:not(:hover):not(:focus-within):not(.open) .tip { max-width: none; overflow: visible; padding: 14px 16px; border-width: 1px; }
