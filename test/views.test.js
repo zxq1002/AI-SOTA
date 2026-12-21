@@ -464,9 +464,14 @@ test('移动端与平板端响应式：双栏刊头、横屏适配、安全区�
   assert.match(landscape, /\.hero-art svg, \.hero-art svg\.flow \{ max-width: 180px; \}/, '手机横屏缩小刻度盘');
 
   const phone = blocks('(max-width: 640px)');
-  assert.match(phone, /input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\), select, textarea \{ font-size: 16px; \}/, '移动端表单防 iOS 自动缩放');
+  assert.match(phone, /input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\),[\s\S]*?\.ver-select,[\s\S]*?\.share-url,[\s\S]*?\.subscribe-row input\[type="email"\],[\s\S]*?\.briefing-filters input,[\s\S]*?\.briefing-filters select \{ font-size: 16px; \}/, '移动端表单防 iOS 自动缩放覆盖高优先级组件选择器');
   assert.match(phone, /\.doc-end \{ grid-template-columns: 1fr;/, '窄屏文末卡片单列显示');
   assert.match(phone, /\.about-hero \.wrap \{ grid-template-columns: minmax\(0, 1fr\);/, '手机关于页单列显示');
+  assert.ok(css.indexOf('.prose figure.diagram { padding: 14px 12px; }') > css.indexOf('.prose figure.diagram {'), 'figure.diagram 窄屏覆盖须位于基础样式之后');
+  assert.ok(css.indexOf('.doc-end { grid-template-columns: 1fr;') > css.indexOf('.doc-end {'), '.doc-end 窄屏覆盖须位于基础样式之后');
+  assert.ok(css.indexOf('.narrow { margin: 28px auto 48px; }') > css.indexOf('.narrow {'), '.narrow 窄屏覆盖须位于基础样式之后');
+  assert.ok(css.indexOf('.card-form { padding: 20px 16px; }') > css.indexOf('.card-form {'), '.card-form 窄屏覆盖须位于基础样式之后');
+  assert.ok(css.indexOf('.briefing-filters select { font-size: 16px; }') > css.indexOf('.briefing-filters input, .briefing-filters select {'), '表单防缩放规则须位于组件基础样式之后');
 
   const navCompact = blocks('(max-width: 520px)');
   assert.match(navCompact, /\.nav-long \{ display: none; \}/, '中宽手机收起导航长字');
@@ -494,48 +499,66 @@ test('移动端与平板端响应式：双栏刊头、横屏适配、安全区�
   assert.match(css, /\.briefing-prose table \{[^}]*-webkit-overflow-scrolling: touch;/);
 });
 
-test('分类行横向滚动提示：根据滚动位置切换左右内阴影并把当前项滚入可视区', () => {
-  const attrs = new Map();
-  const listeners = {};
-  let scrolledIntoView = null;
-  const activeLink = {
-    scrollIntoView: (opts) => { scrolledIntoView = opts; },
-  };
-  const seg = {
-    scrollWidth: 500,
-    clientWidth: 320,
-    scrollLeft: 0,
-    setAttribute: (k, v) => attrs.set(k, v),
-    removeAttribute: (k) => attrs.delete(k),
-    addEventListener: (type, fn) => { listeners[type] = fn; },
-    querySelector: (sel) => (sel === 'a[aria-current="true"]' ? activeLink : null),
-  };
-  const winListeners = {};
+test('分类行横向滚动提示：根据滚动位置切换左右内阴影并仅在横向被遮挡时调整 scrollLeft', () => {
   const code = between(siteScript(), '// ---------- 窄屏分类行横向滚动提示与当前项可见 ----------', 'var prose = document.querySelector');
-  runInNewContext(code, {
-    document: { querySelectorAll: (sel) => (sel === '.seg' ? [seg] : []) },
-    window: { addEventListener: (type, fn) => { winListeners[type] = fn; } },
-    console,
-  });
+  assert.doesNotMatch(code, /scrollIntoView/, '不使用 scrollIntoView，避免页面纵向跳动');
 
-  assert.deepEqual({ ...scrolledIntoView }, { inline: 'nearest', block: 'nearest' }, '初始时将当前选中分类滚入可视区');
-  assert.equal(attrs.has('data-fade-left'), false, '位于最左端时不显示左侧阴影');
-  assert.equal(attrs.has('data-fade-right'), true, '右侧尚有溢出时显示右侧阴影');
+  const mount = (activeLeft, activeRight, initialScrollLeft = 0) => {
+    const attrs = new Map();
+    const listeners = {};
+    const seg = {
+      scrollWidth: 500,
+      clientWidth: 320,
+      scrollLeft: initialScrollLeft,
+      setAttribute: (k, v) => attrs.set(k, v),
+      removeAttribute: (k) => attrs.delete(k),
+      addEventListener: (type, fn) => { listeners[type] = fn; },
+      getBoundingClientRect: () => ({ left: 16, right: 336 }),
+      querySelector: (sel) => (sel === 'a[aria-current="true"]' ? {
+        getBoundingClientRect: () => ({ left: activeLeft - seg.scrollLeft, right: activeRight - seg.scrollLeft }),
+      } : null),
+    };
+    const win = { scrollY: 0, addEventListener: (type, fn) => { listeners[`win:${type}`] = fn; } };
+    runInNewContext(code, {
+      document: { querySelectorAll: (sel) => (sel === '.seg' ? [seg] : []) },
+      window: win,
+      console,
+    });
+    return { attrs, listeners, seg, win };
+  };
 
-  seg.scrollLeft = 80;
-  listeners.scroll();
-  assert.equal(attrs.has('data-fade-left'), true, '向右滚动后显示左侧阴影');
-  assert.equal(attrs.has('data-fade-right'), true, '未滚到底时保留右侧阴影');
+  // 场景 1：默认“全部”已在栏内可见，不滚动分类栏也不滚动页面
+  const def = mount(20, 96, 0);
+  assert.equal(def.seg.scrollLeft, 0, '默认选中项可见时不改变 scrollLeft');
+  assert.equal(def.win.scrollY, 0, '默认首页不触发页面纵向滚动');
+  assert.equal(def.attrs.has('data-fade-left'), false, '位于最左端时不显示左侧阴影');
+  assert.equal(def.attrs.has('data-fade-right'), true, '右侧尚有溢出时显示右侧阴影');
 
-  seg.scrollLeft = 180;
-  listeners.scroll();
-  assert.equal(attrs.has('data-fade-left'), true, '滚到最右端时保留左侧阴影');
-  assert.equal(attrs.has('data-fade-right'), false, '滚到最右端时隐藏右侧阴影');
+  def.seg.scrollLeft = 80;
+  def.listeners.scroll();
+  assert.equal(def.attrs.has('data-fade-left'), true, '向右滚动后显示左侧阴影');
+  assert.equal(def.attrs.has('data-fade-right'), true, '未滚到底时保留右侧阴影');
 
-  seg.clientWidth = 520;
-  winListeners.resize();
-  assert.equal(attrs.has('data-fade-left'), false, '视口变宽无溢出时隐藏左侧阴影');
-  assert.equal(attrs.has('data-fade-right'), false, '视口变宽无溢出时隐藏右侧阴影');
+  def.seg.scrollLeft = 180;
+  def.listeners.scroll();
+  assert.equal(def.attrs.has('data-fade-left'), true, '滚到最右端时保留左侧阴影');
+  assert.equal(def.attrs.has('data-fade-right'), false, '滚到最右端时隐藏右侧阴影');
+
+  def.seg.clientWidth = 520;
+  def.listeners['win:resize']();
+  assert.equal(def.attrs.has('data-fade-left'), false, '视口变宽无溢出时隐藏左侧阴影');
+  assert.equal(def.attrs.has('data-fade-right'), false, '视口变宽无溢出时隐藏右侧阴影');
+
+  // 场景 2：选中最右分类超出右边界时，仅向右调整 scrollLeft 使其完整露出
+  const rightClip = mount(400, 490, 0);
+  assert.equal(rightClip.seg.scrollLeft, Math.ceil(490 - 336 + 12), '选中项超出右边界时自动向右滚动露出');
+  assert.equal(rightClip.win.scrollY, 0, '不触发页面纵向滚动');
+  assert.equal(rightClip.attrs.has('data-fade-left'), true, '自动右移后显示左侧阴影');
+
+  // 场景 3：选中项在当前 scrollLeft 左侧被遮挡时，向左调整 scrollLeft
+  const leftClip = mount(20, 96, 120);
+  assert.equal(leftClip.seg.scrollLeft, 120 - Math.ceil(16 - (20 - 120) + 12), '选中项超出左边界时自动向左滚动露出');
+  assert.equal(leftClip.win.scrollY, 0, '不触发页面纵向滚动');
 });
 
 // ---------- 前台脚本片段的简化页面环境 ----------

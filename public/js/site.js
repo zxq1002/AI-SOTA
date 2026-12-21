@@ -208,8 +208,11 @@
     segBars.forEach(function (seg) {
       seg.addEventListener('scroll', function () { syncSegFade(seg); }, { passive: true });
       var active = seg.querySelector('a[aria-current="true"]');
-      if (active && seg.scrollWidth > seg.clientWidth + 2 && active.scrollIntoView) {
-        try { active.scrollIntoView({ inline: 'nearest', block: 'nearest' }); } catch (e) {}
+      if (active && seg.scrollWidth > seg.clientWidth + 2 && seg.getBoundingClientRect && active.getBoundingClientRect) {
+        var sr = seg.getBoundingClientRect();
+        var ar = active.getBoundingClientRect();
+        if (ar.right > sr.right - 4) seg.scrollLeft += Math.ceil(ar.right - sr.right + 12);
+        else if (ar.left < sr.left + 4) seg.scrollLeft -= Math.ceil(sr.left - ar.left + 12);
       }
       syncSegFade(seg);
     });

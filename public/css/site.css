@@ -938,13 +938,7 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
   .prose { font-size: 1rem; line-height: 1.85; }
   .prose th, .prose td { min-width: 6.5em; padding: 8px 12px; }
   .prose h2 { font-size: 1.4rem; }
-  /* 防止 iOS Safari 聚焦小于 16px 的输入框时自动放大页面 */
-  input:not([type="checkbox"]):not([type="radio"]), select, textarea { font-size: 16px; }
   .bi-switch button { min-height: 36px; padding: 6px 12px; }
-  .prose figure.diagram { padding: 14px 12px; }
-  .doc-end { grid-template-columns: 1fr; gap: 12px; padding: 18px 16px; margin-bottom: 48px; }
-  .narrow { margin: 28px auto 48px; }
-  .card-form { padding: 20px 16px; }
 }
 
 .prose figure.diagram {
@@ -969,6 +963,10 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .doc-end p { margin: 6px 0 0; color: var(--ink-2); font-size: .95rem; line-height: 1.75; }
 .doc-end .links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .doc-end.plain { grid-template-columns: 1fr; }
+@media (max-width: 640px) {
+  .prose figure.diagram { padding: 14px 12px; }
+  .doc-end { grid-template-columns: 1fr; gap: 12px; padding: 18px 16px; margin-bottom: 48px; }
+}
 
 /* 图表放大层 */
 .lightbox { position: fixed; inset: 0; z-index: 80; background: var(--bg); display: flex; flex-direction: column; }
@@ -1065,6 +1063,10 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .narrow h1 { font-family: var(--font-serif); font-weight: 900; font-size: var(--fs-2xl); margin: 18px 0 8px; line-height: 1.3; }
 .narrow p { color: var(--muted); margin: 0 0 20px; }
 .card-form { padding: 28px; border-radius: var(--radius-lg); background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-md); }
+@media (max-width: 640px) {
+  .narrow { margin: 28px auto 48px; }
+  .card-form { padding: 20px 16px; }
+}
 .field { display: grid; gap: 6px; margin-bottom: 16px; align-content: start; }
 .field label { font-size: var(--fs-sm); font-weight: 600; color: var(--ink-2); }
 .input, .field input, .field select, .field textarea {
@@ -1335,4 +1337,16 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
   .briefing-items a { font-size: var(--fs-md); }
   /* 窄屏：标题独占一行，来源与标记换到下方小字行，来源名不被挤成省略号 */
   .briefing-items li { flex-wrap: wrap; row-gap: 0; } .briefing-items a { flex: 1 1 calc(100% - 11px); } .briefing-items a + * { margin-left: 11px; } .briefing-item-source { max-width: calc(100% - 11px); } .briefing-item-source::before { content: none; }
+}
+
+/* 防止 iOS Safari 聚焦小于 16px 的输入控件时自动放大页面（置于各组件基础规则之后并匹配选择器优先级） */
+@media (max-width: 640px) {
+  input:not([type="checkbox"]):not([type="radio"]),
+  select,
+  textarea,
+  .ver-select,
+  .share-url,
+  .subscribe-row input[type="email"],
+  .briefing-filters input,
+  .briefing-filters select { font-size: 16px; }
 }
