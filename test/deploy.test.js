@@ -596,6 +596,14 @@ ${mode}`], {
   assert.match(check('check_auto_deploy_inputs').stderr, /干净的工作区/);
 });
 
+test('部署构建上下文排除 Python 字节码缓存，并在测试后清理 __pycache__', () => {
+  const dockerignore = readFileSync('.dockerignore', 'utf8').split('\n');
+  assert.ok(dockerignore.includes('**/__pycache__'));
+  assert.ok(dockerignore.includes('**/*.pyc'));
+  const deploy = readFileSync('deploy/deploy.sh', 'utf8');
+  assert.match(deploy, /find "\$ROOT\/src" "\$ROOT\/public" "\$ROOT\/scripts" -type d -name __pycache__ -prune -exec rm -rf \{\} \+/);
+});
+
 test('Cloudflare 凭据格式在连接服务器前校验，示例配置仅含注释占位符', () => {
   const example = readFileSync('deploy/deploy.env.example', 'utf8');
   assert.match(example, /^# CLOUDFLARE_ZONE_ID=\s*$/m);

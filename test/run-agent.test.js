@@ -380,7 +380,7 @@ assert any(item.get("event") == "acp_error" and item.get("exit_code") == 1 and i
 assert not any(item.get("event") == "error" for item in events), events
 print("MIXED_RUN_AGENT_OK")
 `;
-    const res = spawnSync('python3', ['-I', '-c', pyDriver, runAgentCopy, fakeAgy, work, prompt, out, ctrlSock, dir, mcpFile], {
+    const res = spawnSync('python3', ['-I', '-B', '-c', pyDriver, runAgentCopy, fakeAgy, work, prompt, out, ctrlSock, dir, mcpFile], {
       encoding: 'utf8',
       timeout: 45000,
     });
@@ -1018,7 +1018,7 @@ sys.stdout.write("fallback-ok")
     srv.close()
 `;
 
-  const pyRes = spawnSync('python3', ['-I', '-c', pyTest, SESSION_SCRIPT], {
+  const pyRes = spawnSync('python3', ['-I', '-B', '-c', pyTest, SESSION_SCRIPT], {
     encoding: 'utf8',
     timeout: 20000,
   });
@@ -1424,7 +1424,7 @@ srv.close()
 `;
     const res = spawnSync(
       'python3',
-      ['-I', '-c', pyDriver, SESSION_SCRIPT, MCP_PATH, fakeCodex, work, rtemp, prompt, out, log, bridgeLog, ctrlSock, promptText],
+      ['-I', '-B', '-c', pyDriver, SESSION_SCRIPT, MCP_PATH, fakeCodex, work, rtemp, prompt, out, log, bridgeLog, ctrlSock, promptText],
       { encoding: 'utf8', timeout: 30000 },
     );
     assert.equal(res.status, 0, `Codex 会话测试失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);
@@ -2318,7 +2318,7 @@ srv.close()
 `;
     const res = spawnSync(
       'python3',
-      ['-I', '-c', pyDriver, SESSION_SCRIPT, MCP_PATH, fakeAgy, origHome, work, rtemp, prompt, out, log, acpReport, plainReport, ctrlSock, promptText],
+      ['-I', '-B', '-c', pyDriver, SESSION_SCRIPT, MCP_PATH, fakeAgy, origHome, work, rtemp, prompt, out, log, acpReport, plainReport, ctrlSock, promptText],
       { encoding: 'utf8', timeout: 60000 },
     );
     assert.equal(res.status, 0, `Antigravity ACP 会话测试失败:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`);

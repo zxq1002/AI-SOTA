@@ -1021,6 +1021,8 @@ cmd_deploy() {
     # 同步讨论组项目时，兼容测试针对即将部署的讨论组版本运行（DISCUSSION_GROUP_DIR）
     (cd "$ROOT" && DISCUSSION_GROUP_DIR="$DISCUSS_EXPORT" npm test >/tmp/ai-report-site-test.log 2>&1) || { tail -30 /tmp/ai-report-site-test.log; die "测试未通过，已中止部署（跳过测试可加 --skip-tests）"; }
     ok "$(grep -E '^ℹ pass' /tmp/ai-report-site-test.log | sed 's/ℹ //')"
+    # 测试通过 importlib 加载 scripts 下 Python 脚本时可能生成 __pycache__，清理后再做干净工作区校验
+    find "$ROOT/src" "$ROOT/public" "$ROOT/scripts" -type d -name __pycache__ -prune -exec rm -rf {} +
   fi
 
   local tag revision
