@@ -261,9 +261,9 @@ test('Rejected MCP requests log their shape for diagnosis without values or cred
   assert.equal(fields.userAgent, 'gemini-test/1.0');
   const serialized = JSON.stringify(f.warnings);
   for (const hidden of [secret, f.token.token, f.feed.id]) assert.ok(!serialized.includes(hidden), hidden);
-  // SDK 自己拒绝的请求（这里是 JSON-RPC 错误回复）同样记录
+  // SDK 自己拒绝的请求（这里是 JSON-RPC 错误回复）同样记录；2.6.0 对非法 initialize 参数返回 InvalidParams (-32602)
   const sdk = await f.rpc('initialize', { ...initialized, capabilities: { roots: 'x' } }, { version: legacy, headers: { 'mcp-protocol-version': undefined } });
-  assert.equal(sdk.json().error.code, -32603);
+  assert.equal(sdk.json().error.code, -32602);
   assert.equal(f.warnings.length, 2);
   assert.equal(f.warnings[1][0].briefingRejected.code, 'sdk_rejected');
   assert.equal(f.warnings[1][0].briefingRejected.rpcMethod, 'initialize');
