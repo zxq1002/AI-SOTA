@@ -394,7 +394,7 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
   assert.doesNotMatch(phone, /\.doc-(?:info-row|meta-row|toolbar|dates)[^{]*\{[^}]*\border: \d/, '文档头不用 order 调整视觉顺序');
   const tablet = blocks('720px');
   assert.match(tablet, /\.seg \{ width: 100%; display: flex; flex-wrap: nowrap;[^\n]*overflow-x: auto;/, '分类行单行横向滚动');
-  assert.match(tablet, /\.seg \.tip-btn \{ width: 18px; height: 18px;/, '分类说明收成小图标');
+  assert.doesNotMatch(tablet, /\.seg \.tip-btn/, '首页分类项不再输出单独的说明按钮');
   assert.match(tablet, /\.seg \.tip, \.seg \.tip\.right \{ position: fixed;/, '说明卡片脱离横向滚动的分类行');
   const small = blocks('700px');
   assert.match(small, /\.briefing-index-heading \.eyebrow \{ display: none; \}/);
@@ -423,7 +423,16 @@ test('移动端首屏：窄屏下顶栏、刊头、分类行与文档头收紧�
   };
   const home = homeWith(null);
   assert.match(home, /<div class="hero-actions">/);
-  assert.equal((home.match(/aria-label="[^"]+是什么">说明<\/button>/g) || []).length, 2, '分类说明按钮照常输出');
+  assert.doesNotMatch(home, /class="tip-btn"/, '首页分类筛选不再逐项显示“说明”按钮');
+  assert.equal((home.match(/aria-describedby="tip-(?:discussion|external)"/g) || []).length, 2, '分类链接通过 aria-describedby 关联说明');
+  assert.match(home, /aria-describedby="tip-discussion">[\s\S]*?<\/a>/, '分类筛选链接仍保留，说明关联到自身');
+  assert.match(home, /id="tip-discussion"[\s\S]*?三家模型表决定稿/, '分类说明卡片照常输出');
+  assert.match(home, /id="tip-external"[\s\S]*?调研与方案/, '分类说明卡片照常输出');
+  const savedCats = categories();
+  setCategories([{ key: 'external', name: '技术研究', description: '调研与方案', style: 'default' }]);
+  try {
+    assert.match(readingPage('正文'), /<button type="button" class="tip-btn" aria-describedby="tip-external" aria-label="技术研究是什么">说明<\/button>/, '报告页分类标记保留点按“说明”按钮');
+  } finally { setCategories(savedCats); }
   assert.match(home, /<dl class="hero-stats">/, '没有特色卡片时统计行不带 has-feature，窄屏照常显示年份');
   assert.match(home, /<dt>最近更新<span class="stat-year">（2026 年）<\/span><\/dt><dd>\d{2}-\d{2}<\/dd>/, '统计标签照常输出年份，是否显示交给样式');
   const featured = homeWith({ slug: 'consensus-report', title: '共识报告', cur_created_at: '2026-12-19T00:00:00Z' });
@@ -686,6 +695,26 @@ test('分类说明：键盘把焦点移到 ⓘ 时说明随焦点显示，Escape
   doc.fire('keydown', btn, { key: 'Escape' });
   assert.ok(!open() && closed(), '点开的说明按 Escape 后收起');
   assert.equal(doc.activeElement, doc.body, '焦点一并移走');
+});
+
+test('窄屏分类说明：分类项没有独立说明按钮时，以分类项自身为定位与滚动判断基准', () => {
+  const doc = fakePage();
+  const wrap = fakeNode(doc, doc.body, ['tip-wrap']);
+  const trigger = fakeNode(doc, wrap);
+  const tip = fakeNode(doc, wrap, ['tip']);
+  let top = 300;
+  wrap.getBoundingClientRect = () => ({ top, bottom: top + 30, left: 100, right: 180, height: 30 });
+  tip.offsetHeight = 120;
+  runInNewContext(tipCode(siteScript()), {
+    document: doc, window: { innerWidth: 390, innerHeight: 845 }, getComputedStyle: () => ({ position: 'fixed' }), console,
+  });
+  doc.activeElement = trigger;
+  wrap.fire('focusin');
+  assert.equal(tip.style.props['--tip-top'], '340px', '固定在分类项下方 10px');
+  assert.ok(!wrap.classList.contains('closed'));
+  top = 260;
+  doc.fire('scroll');
+  assert.ok(wrap.classList.contains('closed'), '分类项位置变化后收起说明');
 });
 
 test('窄屏分类说明卡片固定定位：跟在图标下方，下方放不下时移到上方，不压住顶栏', () => {

@@ -67,16 +67,18 @@ const hangIcon = (key) => html`<span class="hang-ico" title="${catName(key)}">${
  * 分类说明悬浮提示：鼠标悬停或键盘聚焦触发，触屏可点按 ⓘ
  * @param {string} kind discussion | external
  * @param {*} trigger 触发元素（通常是分类链接）
- * @param {object} o { align: 'right', id: 确定性元素 ID }
+ * @param {object} o { align: 'right', id: 确定性元素 ID, button: false 不输出“说明”按钮（由触发元素自带 aria-describedby） }
  */
 export function categoryTip(kind, trigger, o = {}) {
   if (!catDesc(kind)) return trigger;
   const id = o.id || `tip-${kind}`;
   const cons = isConsensus(kind);
-  return html`<span class="tip-wrap">${trigger}<button type="button" class="tip-btn" aria-describedby="${id}" aria-label="${catName(kind)}是什么">说明</button><span class="tip ${o.align === 'right' ? 'right' : ''}" role="tooltip" id="${id}">
+  const tip = html`<span class="tip ${o.align === 'right' ? 'right' : ''}" role="tooltip" id="${id}">
     <strong>${cons ? triad() : ''}${catName(kind)}</strong>${catDesc(kind)}
     ${cons ? html`<br><a href="/about">了解 AI 讨论组的运行机制</a>` : ''}
-  </span></span>`;
+  </span>`;
+  if (o.button === false) return html`<span class="tip-wrap">${trigger}${tip}</span>`;
+  return html`<span class="tip-wrap">${trigger}<button type="button" class="tip-btn" aria-describedby="${id}" aria-label="${catName(kind)}是什么">说明</button>${tip}</span>`;
 }
 
 
@@ -175,8 +177,10 @@ export function homePage({ list, tags, q, cat, tag, snippets, counts, feature, v
   const heading = q ? `搜索“${q}”` : tag ? `标签：${tag}` : cat ? catName(cat) : '全部报告';
   const cats = categories().filter((c) => counts.byCat[c.key] || c.key === cat);
   const segItem = (k, label, n) => {
-    const a = html`<a href="${qs('/', { cat: k, q, tag })}#reports" aria-current="${(cat || '') === k ? 'true' : 'false'}">${label}<small>${n}</small></a>`;
-    return k ? categoryTip(k, a, { align: k === cats[cats.length - 1]?.key ? 'right' : '' }) : a;
+    // 分类筛选条不再逐项放“说明”按钮：悬停或键盘聚焦分类链接即显示说明，分类页也会展示完整说明
+    const described = k && catDesc(k) ? raw(` aria-describedby="${esc(`tip-${k}`)}"`) : '';
+    const a = html`<a href="${qs('/', { cat: k, q, tag })}#reports" aria-current="${(cat || '') === k ? 'true' : 'false'}"${described}>${label}<small>${n}</small></a>`;
+    return k ? categoryTip(k, a, { align: k === cats[cats.length - 1]?.key ? 'right' : '', button: false }) : a;
   };
 
   const body = html`
