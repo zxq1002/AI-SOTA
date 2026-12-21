@@ -9,6 +9,7 @@ import { validateInterpretationOutput, getInterpretationFormatSpec } from '../sr
 import { checkModelConfig, defaultsV2, resolveInterpretationRunners } from '../src/services/discussion-models.js';
 import { createTopicStore } from '../src/services/topics.js';
 import { buildApp } from '../src/app.js';
+import { maskEmail } from '../src/lib/mailer.js';
 import { execFile } from 'node:child_process';
 import { cp, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -604,5 +605,230 @@ worker.Worker().run_topic(claim["topic"], generation=claim["maintenanceGeneratio
     await app.close();
     db.close();
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('翻译解读匿名访问：未审批隐藏，审批通过展示概要，后台隐藏/恢复与公共列表一致', async () => {
+  const db = openDb(':memory:');
+  const sent = [];
+  const app = buildApp({ db, mailer: { send: async (msg) => sent.push(msg) }, config: {
+    adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret', secureCookies: false,
+    dbPath: ':memory:', workerToken: 'worker-token', publicUrl: 'https://reports.test',
+  } });
+  await app.ready();
+  const formHeaders = { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://reports.test' };
+  const postForm = (url, data = {}, cookies) => app.inject({
+    method: 'POST', url, headers: formHeaders, cookies,
+    payload: new URLSearchParams(data).toString(),
+  });
+  const fromMail = (msg, re) => (msg.text.match(re) || [])[1];
+  const hiddenNotice = '该议题未公开展示。提交人可输入访问码查看。';
+  try {
+    const created = app.topics.createInterpretation({
+      title: '匿名口径翻译解读', body: '仅提交人可见的关注点说明', email: 'reader@example.com',
+      sourceUrl: 'https://example.com/anon-check', sourceUrlNorm: 'https://example.com/anon-check',
+      sourceItemKey: 'brief#anon-check', sourceSnapshot: { briefingSlug: 'brief', itemId: 'anon-check' },
+    });
+    const id = created.topic.id;
+    const pid = created.topic.public_id;
+    app.topics.verifyByCode(pid, created.verifyCode);
+    const wrongCode = created.accessCode === 'AAAA-AAAA' ? 'BBBB-BBBB' : 'AAAA-AAAA';
+    const summaryChecks = (body, { title, statusLabel, position = false }) => {
+      assert.ok(body.includes(title), `${statusLabel}概要应展示标题`);
+      assert.ok(body.includes(statusLabel), `${statusLabel}概要应展示状态标签`);
+      assert.ok(body.includes(maskEmail('reader@example.com')), `${statusLabel}概要应展示脱敏邮箱`);
+      assert.match(body, /提交于 \d{4}-\d{2}-\d{2}/, `${statusLabel}概要应展示提交时间`);
+      assert.ok(!body.includes(hiddenNotice), `${statusLabel}不应误显示未公开展示`);
+      assert.ok(!body.includes('仅提交人可见的关注点说明'), '匿名概要不应展示议题说明');
+      if (position) assert.match(body, /排队第 1 位/);
+    };
+    const hiddenChecks = (body, label) => {
+      assert.ok(body.includes(hiddenNotice), `${label}应显示通用隐藏提示`);
+      for (const secret of ['匿名口径翻译解读', maskEmail('reader@example.com'), '仅提交人可见的关注点说明',
+        '仅后台审核可见的解读原稿标记']) {
+        assert.ok(!body.includes(secret), `${label}不应泄露 ${secret}`);
+      }
+      assert.ok(!/提交于 \d{4}-\d{2}-\d{2}/.test(body), `${label}不应回显提交时间`);
+    };
+
+    // 未审批（pending，默认 public_visible=1）：GET、输错访问码与找回访问码统一隐藏
+    let res = await app.inject({ url: `/topics/${pid}` });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.headers['cache-control'], 'private, no-store');
+    hiddenChecks(res.body, '待审批 GET');
+    assert.ok(!res.body.includes('待审批'), '隐藏页不应回显状态标签');
+    res = await postForm(`/topics/${pid}/access`, { code: wrongCode });
+    assert.equal(res.statusCode, 401);
+    hiddenChecks(res.body, '待审批访问码错误');
+    assert.ok(!res.body.includes('待审批'));
+    res = await postForm(`/topics/${pid}/recover`, {});
+    assert.equal(res.statusCode, 200);
+    hiddenChecks(res.body, '待审批找回访问码');
+    assert.match(res.body, /新访问码已发送到提交邮箱/);
+    assert.ok(!res.body.includes('待审批'));
+
+    // 审批通过进入待讨论队列（public_visible=1）：公共列表与匿名详情一致展示概要
+    const runnerOptions = [{
+      runnerType: 'opencode', enabled: true,
+      binding: { runnerType: 'opencode', modelId: 'opencode-go/glm-5.3', effort: 'high', routeId: 'native', routeRevision: '1' },
+    }];
+    const approved = app.topics.approve(id, 'admin', { runner: 'opencode', runnerOptions });
+    assert.equal(approved.status, 'queued');
+    let list = await app.inject({ url: '/topics' });
+    assert.match(list.body, /<h3>匿名口径翻译解读<\/h3>/);
+    assert.match(list.body, /<span class="topic-status st-queued">待讨论<\/span>/);
+    assert.match(list.body, /排队第 1 位/);
+    res = await app.inject({ url: `/topics/${pid}` });
+    assert.equal(res.statusCode, 200);
+    summaryChecks(res.body, { title: '匿名口径翻译解读', statusLabel: '待讨论', position: true });
+    res = await postForm(`/topics/${pid}/access`, { code: wrongCode });
+    assert.equal(res.statusCode, 401);
+    summaryChecks(res.body, { title: '匿名口径翻译解读', statusLabel: '待讨论', position: true });
+    assert.match(res.body, /访问码不正确/);
+    res = await postForm(`/topics/${pid}/recover`, {});
+    assert.equal(res.statusCode, 200);
+    summaryChecks(res.body, { title: '匿名口径翻译解读', statusLabel: '待讨论', position: true });
+    assert.match(res.body, /新访问码已发送到提交邮箱/);
+    const freshCode = fromMail(sent.at(-1), /访问码：([A-Z0-9-]+)/);
+    assert.ok(freshCode);
+
+    // 已完成待上架：匿名详情与列表口径一致，仍不展示结果原稿；持访问码详情也不渲染 result_md
+    db.run(`UPDATE topics SET status = 'completed', finished_at = :at, report_id = NULL,
+      result_md = :md, result_title = :rtitle WHERE id = :id`, {
+      id, at: new Date().toISOString(), md: '# 私密解读原稿\n\n仅后台审核可见的解读原稿标记', rtitle: '解读成稿',
+    });
+    list = await app.inject({ url: '/topics' });
+    assert.match(list.body, /<h3>匿名口径翻译解读<\/h3>/);
+    assert.match(list.body, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+    res = await app.inject({ url: `/topics/${pid}` });
+    summaryChecks(res.body, { title: '匿名口径翻译解读', statusLabel: '已完成，待上架' });
+    assert.ok(!res.body.includes('仅后台审核可见的解读原稿标记'));
+    res = await postForm(`/topics/${pid}/access`, { code: wrongCode });
+    assert.equal(res.statusCode, 401);
+    summaryChecks(res.body, { title: '匿名口径翻译解读', statusLabel: '已完成，待上架' });
+    const grantRes = await postForm(`/topics/${pid}/access`, { code: freshCode });
+    assert.equal(grantRes.statusCode, 303);
+    const grantCookie = grantRes.cookies.find((c) => c.name.startsWith('rs_t') && c.name !== 'rs_tnew');
+    assert.ok(grantCookie);
+    const owner = await app.inject({ url: `/topics/${pid}`, cookies: { [grantCookie.name]: grantCookie.value } });
+    assert.equal(owner.statusCode, 200);
+    assert.ok(owner.body.includes('匿名口径翻译解读'));
+    assert.ok(!owner.body.includes('仅后台审核可见的解读原稿标记'), '持访问码详情不得渲染翻译解读原稿');
+
+    // 后台隐藏：列表移除，匿名 GET/错误访问码/找回均恢复通用提示；提交人仍可查看
+    const login = await app.inject({ method: 'POST', url: '/admin/login', headers: formHeaders,
+      payload: 'username=admin&password=password-for-test' });
+    assert.equal(login.statusCode, 303);
+    const session = login.cookies.find((c) => c.name === 'rs_sess').value;
+    const adminPage = await app.inject({ url: '/admin', cookies: { rs_sess: session } });
+    const csrf = adminPage.body.match(/name="_csrf" value="([^"]+)"/)?.[1];
+    assert.ok(csrf);
+    const adminPost = (url, data = {}) => postForm(url, { _csrf: csrf, ...data }, { rs_sess: session });
+    let change = await adminPost(`/admin/topics/${id}/visibility`);
+    assert.equal(change.statusCode, 303);
+    assert.equal(db.get('SELECT public_visible FROM topics WHERE id = :id', { id }).public_visible, 0);
+    list = await app.inject({ url: '/topics' });
+    assert.ok(!list.body.includes('匿名口径翻译解读'), '隐藏后公共列表不再展示');
+    res = await app.inject({ url: `/topics/${pid}` });
+    hiddenChecks(res.body, '隐藏后 GET');
+    assert.ok(!res.body.includes('已完成，待上架'));
+    res = await postForm(`/topics/${pid}/access`, { code: wrongCode });
+    assert.equal(res.statusCode, 401);
+    hiddenChecks(res.body, '隐藏后访问码错误');
+    assert.ok(!res.body.includes('已完成，待上架'));
+    const ownerHidden = await app.inject({ url: `/topics/${pid}`, cookies: { [grantCookie.name]: grantCookie.value } });
+    assert.ok(ownerHidden.body.includes('匿名口径翻译解读'), '隐藏后提交人仍可查看');
+    assert.ok(!ownerHidden.body.includes('仅后台审核可见的解读原稿标记'));
+    res = await postForm(`/topics/${pid}/recover`, {});
+    assert.equal(res.statusCode, 200);
+    hiddenChecks(res.body, '隐藏后找回访问码');
+    assert.match(res.body, /新访问码已发送到提交邮箱/);
+    assert.ok(!res.body.includes('已完成，待上架'));
+
+    // 后台恢复显示：列表与匿名详情重新展示概要
+    change = await adminPost(`/admin/topics/${id}/visibility`, { visible: '1' });
+    assert.equal(change.statusCode, 303);
+    assert.equal(db.get('SELECT public_visible FROM topics WHERE id = :id', { id }).public_visible, 1);
+    list = await app.inject({ url: '/topics' });
+    assert.match(list.body, /<h3>匿名口径翻译解读<\/h3>/);
+    assert.match(list.body, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+    res = await app.inject({ url: `/topics/${pid}` });
+    summaryChecks(res.body, { title: '匿名口径翻译解读', statusLabel: '已完成，待上架' });
+  } finally {
+    await app.close();
+    db.close();
+  }
+});
+
+test('翻译解读非公共状态（待审批/已拒绝/已取消）：匿名 GET、访问码错误与找回均只显示通用隐藏入口', async () => {
+  const db = openDb(':memory:');
+  const sent = [];
+  const app = buildApp({ db, mailer: { send: async (msg) => sent.push(msg) }, config: {
+    adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret', secureCookies: false,
+    dbPath: ':memory:', workerToken: 'worker-token', publicUrl: 'https://reports.test',
+  } });
+  await app.ready();
+  const formHeaders = { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://reports.test' };
+  const postForm = (url, data = {}) => app.inject({
+    method: 'POST', url, headers: formHeaders,
+    payload: new URLSearchParams(data).toString(),
+  });
+  const hiddenNotice = '该议题未公开展示。提交人可输入访问码查看。';
+  const runnerOptions = [{
+    runnerType: 'opencode', enabled: true,
+    binding: { runnerType: 'opencode', modelId: 'opencode-go/glm-5.3', effort: 'high', routeId: 'native', routeRevision: '1' },
+  }];
+  try {
+    const makeVerified = (suffix, title, email) => {
+      const created = app.topics.createInterpretation({
+        title, body: `${title}的私密说明`, email,
+        sourceUrl: `https://example.com/${suffix}`, sourceUrlNorm: `https://example.com/${suffix}`,
+        sourceItemKey: `brief#${suffix}`, sourceSnapshot: { briefingSlug: 'brief', itemId: suffix },
+      });
+      app.topics.verifyByCode(created.topic.public_id, created.verifyCode);
+      return { ...created, pid: created.topic.public_id, id: created.topic.id };
+    };
+    const pending = makeVerified('pending', '待审批解读', 'pending@example.com');
+    const rejected = makeVerified('rejected', '已拒绝解读', 'rejected@example.com');
+    const cancelled = makeVerified('cancelled', '已取消解读', 'cancelled@example.com');
+    app.topics.reject(rejected.id, '与站点主题无关', 'admin');
+    app.topics.approve(cancelled.id, 'admin', { runner: 'opencode', runnerOptions });
+    app.topics.cancel(cancelled.id, 'admin');
+    for (const t of [pending, rejected, cancelled]) {
+      const row = db.get('SELECT status, public_visible FROM topics WHERE id = :id', { id: t.id });
+      assert.equal(row.public_visible, 1, '默认前台显示开关保持 1');
+    }
+    assert.equal(db.get('SELECT status FROM topics WHERE id = :id', { id: rejected.id }).status, 'rejected');
+    assert.equal(db.get('SELECT status FROM topics WHERE id = :id', { id: cancelled.id }).status, 'cancelled');
+    const list = await app.inject({ url: '/topics' });
+    const cases = [
+      { ...pending, title: '待审批解读', email: 'pending@example.com', statusLabel: '待审批' },
+      { ...rejected, title: '已拒绝解读', email: 'rejected@example.com', statusLabel: '未通过' },
+      { ...cancelled, title: '已取消解读', email: 'cancelled@example.com', statusLabel: '已取消' },
+    ];
+    for (const t of cases) {
+      assert.ok(!list.body.includes(t.title), `${t.statusLabel}不应出现在公共列表`);
+      const wrongCode = t.accessCode === 'AAAA-AAAA' ? 'BBBB-BBBB' : 'AAAA-AAAA';
+      const assertHidden = (body, label) => {
+        assert.ok(body.includes(hiddenNotice), `${label}应显示通用隐藏提示`);
+        for (const secret of [t.title, maskEmail(t.email), `${t.title}的私密说明`, t.statusLabel]) {
+          assert.ok(!body.includes(secret), `${label}不应泄露 ${secret}`);
+        }
+        assert.ok(!/提交于 \d{4}-\d{2}-\d{2}/.test(body), `${label}不应回显提交时间`);
+      };
+      let res = await app.inject({ url: `/topics/${t.pid}` });
+      assert.equal(res.statusCode, 200);
+      assertHidden(res.body, `${t.statusLabel} GET`);
+      res = await postForm(`/topics/${t.pid}/access`, { code: wrongCode });
+      assert.equal(res.statusCode, 401);
+      assertHidden(res.body, `${t.statusLabel}访问码错误`);
+      res = await postForm(`/topics/${t.pid}/recover`, {});
+      assert.equal(res.statusCode, 200);
+      assertHidden(res.body, `${t.statusLabel}找回访问码`);
+      assert.match(res.body, /新访问码已发送到提交邮箱/);
+    }
+  } finally {
+    await app.close();
+    db.close();
   }
 });
