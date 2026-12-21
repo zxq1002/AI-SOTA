@@ -1,5 +1,5 @@
 // 测试镜像指纹、锁文件校验、受控工作流契约与隔离容器入口回归测试
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -19,14 +19,19 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { load as parseYaml, CORE_SCHEMA } from 'js-yaml';
+import { assertNoNewBytecodeCaches, snapshotBytecodeCaches } from './helpers/bytecode-cache.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FINGERPRINT_SCRIPT = join(ROOT, 'scripts', 'builder-test', 'fingerprint.py');
 const DOCKERFILE_PATH = join(ROOT, 'scripts', 'builder-test', 'Dockerfile');
 const WORKFLOW_PATH = join(ROOT, '.github', 'workflows', 'test-image.yml');
 
+let bytecodeCaches;
+before(() => { bytecodeCaches = snapshotBytecodeCaches(); });
+after(() => assertNoNewBytecodeCaches(bytecodeCaches));
+
 function runPy(args, { cwd = ROOT } = {}) {
-  return spawnSync('python3', ['-I', FINGERPRINT_SCRIPT, ...args], {
+  return spawnSync('python3', ['-I', '-B', FINGERPRINT_SCRIPT, ...args], {
     cwd,
     encoding: 'utf8',
     timeout: 15000,
@@ -528,7 +533,7 @@ test('容器内执行入口：路径白名单、全量测试枚举、ESM 语法�
 
   const scriptPath = join(dir, 'container_run.py');
   writeFileSync(scriptPath, extractEmbeddedContainerRun(), 'utf8');
-  const compile = spawnSync('python3', ['-I', '-m', 'py_compile', scriptPath], { encoding: 'utf8' });
+  const compile = spawnSync('python3', ['-I', '-B', '-m', 'py_compile', scriptPath], { encoding: 'utf8' });
   assert.equal(compile.status, 0, compile.stderr);
 
   // 1. 路径校验正反例 + test-all 文件枚举与 package.json 一致
@@ -574,7 +579,7 @@ for op, bad in [
 files = mod._enumerate_test_files(Path(sys.argv[2]))
 print(json.dumps(files))
 `;
-  const valRes = spawnSync('python3', ['-I', '-c', validateProbe, scriptPath, ROOT], { encoding: 'utf8' });
+  const valRes = spawnSync('python3', ['-I', '-B', '-c', validateProbe, scriptPath, ROOT], { encoding: 'utf8' });
   assert.equal(valRes.status, 0, valRes.stderr);
   assert.deepEqual(JSON.parse(valRes.stdout), expectedTestFiles);
 
@@ -612,7 +617,7 @@ rc = mod.run_operation(
 sys.exit(rc)
 `;
   const execOp = (op, rel = '-') =>
-    spawnSync('python3', ['-I', '-c', runOpProbe, scriptPath, op, rel, snap, work, tmpWork, process.execPath], { encoding: 'utf8' });
+    spawnSync('python3', ['-I', '-B', '-c', runOpProbe, scriptPath, op, rel, snap, work, tmpWork, process.execPath], { encoding: 'utf8' });
 
   assert.equal(execOp('js-check', 'src/ok.js').status, 0, 'ESM js-check 携带 package.json 时应通过');
   assert.notEqual(execOp('js-check', 'src/bad.js').status, 0, '语法错误的 JS 必须返回非零');
@@ -696,7 +701,7 @@ except mod.ContainerRunError:
     sys.exit(0)
 sys.exit(1)
 `;
-    const badAllRes = spawnSync('python3', ['-I', '-c', enumProbe, scriptPath, badAllSnap], { encoding: 'utf8' });
+    const badAllRes = spawnSync('python3', ['-I', '-B', '-c', enumProbe, scriptPath, badAllSnap], { encoding: 'utf8' });
     assert.equal(badAllRes.status, 0, `test-all 必须拒绝不安全测试文件名: ${JSON.stringify(badTestName)}`);
   }
 
@@ -719,7 +724,7 @@ except mod.ContainerRunError:
     sys.exit(0)
 sys.exit(1)
 `;
-    const walkRes = spawnSync('python3', ['-I', '-c', walkProbe, scriptPath, unreadableSnap, join(dir, 'unreadable-work')], { encoding: 'utf8' });
+    const walkRes = spawnSync('python3', ['-I', '-B', '-c', walkProbe, scriptPath, unreadableSnap, join(dir, 'unreadable-work')], { encoding: 'utf8' });
     assert.equal(walkRes.status, 0, '不可读子目录必须导致快照复制报错中止');
   } finally {
     chmodSync(unreadableSub, 0o755);

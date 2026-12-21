@@ -8,3 +8,5 @@ deploy/deploy.env
 test
 cli
 _discuss
+**/__pycache__
+**/*.pyc

@@ -2,15 +2,20 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
+import { assertNoNewBytecodeCaches, snapshotBytecodeCaches } from './helpers/bytecode-cache.js';
 
 const WRAPPER_PATH = fileURLToPath(new URL('../scripts/builder-test/ai-sota-test', import.meta.url));
 const SOCKET_UNIT_PATH = fileURLToPath(new URL('../scripts/builder-test/ai-sota-test.socket', import.meta.url));
 const SERVICE_UNIT_PATH = fileURLToPath(new URL('../scripts/builder-test/ai-sota-test@.service', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
+let bytecodeCaches;
+before(() => { bytecodeCaches = snapshotBytecodeCaches(); });
+after(() => assertNoNewBytecodeCaches(bytecodeCaches));
+
 function runPy(code, args = []) {
-  const res = spawnSync('python3', ['-I', '-c', code, WRAPPER_PATH, ...args], {
+  const res = spawnSync('python3', ['-I', '-B', '-c', code, WRAPPER_PATH, ...args], {
     encoding: 'utf8',
     timeout: 60000,
   });
@@ -54,18 +59,18 @@ test('systemd 单元契约与生产 CLI 零越权边界', () => {
   assert.doesNotMatch(serviceUnit, /sudo/i);
 
   // 生产 CLI 拒绝未知参数及非 root 上下文
-  const badArg = spawnSync('python3', ['-I', WRAPPER_PATH, '--fake-arg'], { encoding: 'utf8' });
+  const badArg = spawnSync('python3', ['-I', '-B', WRAPPER_PATH, '--fake-arg'], { encoding: 'utf8' });
   assert.equal(badArg.status, 2);
   assert.match(badArg.stderr, /不接受命令行参数/);
 
-  const nonRoot = spawnSync('python3', ['-I', WRAPPER_PATH], {
+  const nonRoot = spawnSync('python3', ['-I', '-B', WRAPPER_PATH], {
     encoding: 'utf8',
     env: { ...process.env, AI_SOTA_TEST_CONFIG: '/tmp/evil.json', DOCKER_HOST: 'tcp://127.0.0.1:2375' },
   });
   assert.equal(nonRoot.status, 1);
   assert.match(nonRoot.stderr, /systemd root/);
 
-  const cleanupNonRoot = spawnSync('python3', ['-I', WRAPPER_PATH, '--cleanup'], { encoding: 'utf8' });
+  const cleanupNonRoot = spawnSync('python3', ['-I', '-B', WRAPPER_PATH, '--cleanup'], { encoding: 'utf8' });
   assert.equal(cleanupNonRoot.status, 1);
 });
 

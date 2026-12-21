@@ -2,11 +2,16 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
+import { assertNoNewBytecodeCaches, snapshotBytecodeCaches } from './helpers/bytecode-cache.js';
 
 const MCP_PATH = fileURLToPath(new URL('../scripts/builder-test/mcp.py', import.meta.url));
 const SESSION_PATH = fileURLToPath(new URL('../scripts/ci/builder-test-session.py', import.meta.url));
 const PKG_PATH = fileURLToPath(new URL('../package.json', import.meta.url));
+
+let bytecodeCaches;
+before(() => { bytecodeCaches = snapshotBytecodeCaches(); });
+after(() => assertNoNewBytecodeCaches(bytecodeCaches));
 
 test('builder-test/mcp.py：完整失败→修复→通过闭环、参数与重复键拦截、双帧并发取消与零凭据泄漏', () => {
   const py = String.raw`
@@ -219,7 +224,7 @@ print("MCP_DRIVER_OK")
     dth.start()
 
     denv = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "AI_SOTA_TEST_BRIDGE": direct_bridge_sock, "AI_SOTA_TEST_TOKEN_FILE": str(direct_tok_file)}
-    p2 = subprocess.Popen(["python3", "-I", mcp_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=denv)
+    p2 = subprocess.Popen(["python3", "-I", "-B", mcp_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=denv)
     def send_framed(obj):
         raw = json.dumps(obj).encode("utf-8")
         p2.stdin.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
@@ -253,12 +258,12 @@ print("MCP_DRIVER_OK")
     assert len(run_reqs) == 1 and cancel_reqs == run_reqs
 
     # 无效环境变量启动 mcp.py 时净退出并不得泄漏敏感信息
-    bad = subprocess.run(["python3", "-I", mcp_path], env={}, capture_output=True, text=True)
+    bad = subprocess.run(["python3", "-I", "-B", mcp_path], env={}, capture_output=True, text=True)
     assert bad.returncode == 1
 print("MCP_SUITE_OK")
 `;
 
-  const res = spawnSync('python3', ['-I', '-c', py, MCP_PATH, SESSION_PATH], {
+  const res = spawnSync('python3', ['-I', '-B', '-c', py, MCP_PATH, SESSION_PATH], {
     encoding: 'utf8',
     timeout: 30000,
   });
@@ -277,7 +282,7 @@ print("MCP_SUITE_OK")
 });
 
 test('Antigravity 全量分段等待只提交一次，未完成不报绿，等待不能启动任务或复用旧回执', () => {
-  const result = spawnSync('python3', ['-I', '-c', String.raw`
+  const result = spawnSync('python3', ['-I', '-B', '-c', String.raw`
 import runpy, sys, io, threading, queue, json
 m=runpy.run_path(sys.argv[1])
 server=m["StdioMcpServer"](io.BytesIO(), io.BytesIO(), "unused", "dummy")
