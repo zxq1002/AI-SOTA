@@ -447,6 +447,97 @@ test('报告页文档头的标记顺序与窄屏的视觉顺序一致：版本�
   assert.deepEqual(positions, [...positions].sort((x, y) => x - y), '标记顺序与窄屏上的排列顺序相同');
 });
 
+test('移动端与平板端响应式：双栏刊头、横屏适配、安全区、防缩放与分类行滚动提示', () => {
+  const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
+  const blocks = (query) => [...css.matchAll(new RegExp(`@media ${query.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{\\n([\\s\\S]*?)\\n\\}`, 'g'))]
+    .map((m) => m[1]).join('\n');
+
+  const tablet900 = blocks('(max-width: 900px)');
+  assert.match(tablet900, /\.hero \.wrap \{ grid-template-columns: minmax\(0, 1\.25fr\) minmax\(180px, \.75fr\);/, '平板保持左右双栏刊头');
+  assert.doesNotMatch(tablet900, /\.hero-art \{ order: -1; \}/, '平板不再把刻度盘提到标题上方');
+  assert.match(tablet900, /\.feature \.big-ver \{ font-size: clamp\(2\.2rem, 1\.4rem \+ 2\.5vw, 3\.2rem\); \}/, '平板缩小特色卡片版本号');
+  assert.match(tablet900, /\.about-hero \.wrap \{ grid-template-columns: minmax\(0, 1\.2fr\) minmax\(200px, \.8fr\);/, '关于页平板保持左右双栏');
+
+  const landscape = blocks('(min-width: 641px) and (max-height: 500px)');
+  assert.match(landscape, /\.topbar \.wrap \{ height: 52px; \}/, '手机横屏收紧顶栏');
+  assert.match(landscape, /\.hero \.legend \{ display: none; \}/, '手机横屏隐藏次要图例');
+  assert.match(landscape, /\.hero-art svg, \.hero-art svg\.flow \{ max-width: 180px; \}/, '手机横屏缩小刻度盘');
+
+  const phone = blocks('(max-width: 640px)');
+  assert.match(phone, /input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\), select, textarea \{ font-size: 16px; \}/, '移动端表单防 iOS 自动缩放');
+  assert.match(phone, /\.doc-end \{ grid-template-columns: 1fr;/, '窄屏文末卡片单列显示');
+  assert.match(phone, /\.about-hero \.wrap \{ grid-template-columns: minmax\(0, 1fr\);/, '手机关于页单列显示');
+
+  const navCompact = blocks('(max-width: 520px)');
+  assert.match(navCompact, /\.nav-long \{ display: none; \}/, '中宽手机收起导航长字');
+  assert.match(navCompact, /\.nav a \{ padding: 6px 8px; \}/);
+
+  // @media (max-width: 480px) 必须在 @media (max-width: 640px) 之后且不含被覆盖的 hero-stats 死规则
+  assert.ok(css.indexOf('@media (max-width: 480px)') > css.indexOf('@media (max-width: 640px)'));
+  assert.doesNotMatch(blocks('(max-width: 480px)'), /\.hero-stats/);
+
+  // 分类行仅用内阴影提示横滑，严禁在 .seg 上使用 mask-image 破坏内部 fixed 提示框
+  const seg720 = blocks('(max-width: 720px)');
+  assert.match(seg720, /\.seg\[data-fade-right\] \{ box-shadow: var\(--shadow-sm\), inset -/);
+  assert.match(seg720, /\.seg\[data-fade-left\] \{ box-shadow: var\(--shadow-sm\), inset /);
+  assert.doesNotMatch(seg720, /\.seg[^{]*\{[^}]*mask-image:/);
+
+  // 安全区与次级页面细节
+  assert.match(css, /\.wrap \{[^}]*env\(safe-area-inset-left\)[^}]*env\(safe-area-inset-right\)/);
+  assert.match(css, /\.doc-layout \{[\s\S]*?env\(safe-area-inset-left\)[\s\S]*?env\(safe-area-inset-right\)/);
+  assert.match(css, /\.toc-inner \{[^}]*env\(safe-area-inset-right\)[^}]*env\(safe-area-inset-bottom\)/);
+  assert.match(css, /\.site-foot \.wrap \{[^}]*env\(safe-area-inset-bottom\)/);
+  assert.match(css, /\.lightbox-bar \{[^}]*flex-wrap: wrap;[^}]*env\(safe-area-inset-top\)/);
+  assert.match(css, /\.ver-select \{ max-width: 100%;/);
+  assert.match(css, /\.sec-h \{[^}]*flex-wrap: wrap;/);
+  assert.match(css, /\.topic-intro > div:first-child \{[^}]*min-width: 0;/);
+  assert.match(css, /\.briefing-prose table \{[^}]*-webkit-overflow-scrolling: touch;/);
+});
+
+test('分类行横向滚动提示：根据滚动位置切换左右内阴影并把当前项滚入可视区', () => {
+  const attrs = new Map();
+  const listeners = {};
+  let scrolledIntoView = null;
+  const activeLink = {
+    scrollIntoView: (opts) => { scrolledIntoView = opts; },
+  };
+  const seg = {
+    scrollWidth: 500,
+    clientWidth: 320,
+    scrollLeft: 0,
+    setAttribute: (k, v) => attrs.set(k, v),
+    removeAttribute: (k) => attrs.delete(k),
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+    querySelector: (sel) => (sel === 'a[aria-current="true"]' ? activeLink : null),
+  };
+  const winListeners = {};
+  const code = between(siteScript(), '// ---------- 窄屏分类行横向滚动提示与当前项可见 ----------', 'var prose = document.querySelector');
+  runInNewContext(code, {
+    document: { querySelectorAll: (sel) => (sel === '.seg' ? [seg] : []) },
+    window: { addEventListener: (type, fn) => { winListeners[type] = fn; } },
+    console,
+  });
+
+  assert.deepEqual({ ...scrolledIntoView }, { inline: 'nearest', block: 'nearest' }, '初始时将当前选中分类滚入可视区');
+  assert.equal(attrs.has('data-fade-left'), false, '位于最左端时不显示左侧阴影');
+  assert.equal(attrs.has('data-fade-right'), true, '右侧尚有溢出时显示右侧阴影');
+
+  seg.scrollLeft = 80;
+  listeners.scroll();
+  assert.equal(attrs.has('data-fade-left'), true, '向右滚动后显示左侧阴影');
+  assert.equal(attrs.has('data-fade-right'), true, '未滚到底时保留右侧阴影');
+
+  seg.scrollLeft = 180;
+  listeners.scroll();
+  assert.equal(attrs.has('data-fade-left'), true, '滚到最右端时保留左侧阴影');
+  assert.equal(attrs.has('data-fade-right'), false, '滚到最右端时隐藏右侧阴影');
+
+  seg.clientWidth = 520;
+  winListeners.resize();
+  assert.equal(attrs.has('data-fade-left'), false, '视口变宽无溢出时隐藏左侧阴影');
+  assert.equal(attrs.has('data-fade-right'), false, '视口变宽无溢出时隐藏右侧阴影');
+});
+
 // ---------- 前台脚本片段的简化页面环境 ----------
 // 节点只实现类名、事件、按类选择器查找、悬停与焦点，够 public/js/site.js 里与窄屏相关的片段真实执行
 function fakeNode(doc, parent = null, classes = []) {

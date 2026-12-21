@@ -195,6 +195,27 @@
     }
   }
 
+  // ---------- 窄屏分类行横向滚动提示与当前项可见 ----------
+  var segBars = Array.prototype.slice.call(document.querySelectorAll('.seg'));
+  function syncSegFade(seg) {
+    var overflow = seg.scrollWidth > seg.clientWidth + 2;
+    if (overflow && seg.scrollLeft > 2) seg.setAttribute('data-fade-left', '');
+    else seg.removeAttribute('data-fade-left');
+    if (overflow && seg.scrollLeft + seg.clientWidth < seg.scrollWidth - 2) seg.setAttribute('data-fade-right', '');
+    else seg.removeAttribute('data-fade-right');
+  }
+  if (segBars.length) {
+    segBars.forEach(function (seg) {
+      seg.addEventListener('scroll', function () { syncSegFade(seg); }, { passive: true });
+      var active = seg.querySelector('a[aria-current="true"]');
+      if (active && seg.scrollWidth > seg.clientWidth + 2 && active.scrollIntoView) {
+        try { active.scrollIntoView({ inline: 'nearest', block: 'nearest' }); } catch (e) {}
+      }
+      syncSegFade(seg);
+    });
+    window.addEventListener('resize', function () { segBars.forEach(syncSegFade); });
+  }
+
   var prose = document.querySelector('[data-prose]');
   if (!prose) return;
 
