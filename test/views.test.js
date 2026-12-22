@@ -1019,12 +1019,22 @@ test('关于页按生效 v2 配置联动 Runner、投票策略与执行角色，
   assert.ok(cards[3].includes('普通票·必需交付'));
   assert.ok(!cards[3].includes('独立投票'));
   assert.ok(cards[3].includes('DeepSeek V4.1 Flash'));
-  assert.ok(cards[3].includes('必需交付'));
+  assert.ok(cards[3].includes('必须提交有效产物，缺席不能通过'));
+  assert.ok(cards[3].includes('其普通异议须逐项修复或有据驳回，并由终审核销'));
+  assert.ok(!cards[3].includes('普通异议与必需交付须逐项修复'));
   assert.ok(!cards[3].includes('阻塞项同样须修复'));
   assert.ok(cards[4].includes('不计票'));
   assert.ok(!page.includes('核验席或质疑席指出的阻塞项'));
+  assert.ok(!page.includes('必需交付席指出的阻塞项'));
   assert.match(page, /必需交付席位缺席/);
-  assert.match(page, /强表决席的阻塞项与普通票·必需交付席的必需交付全部闭环后/);
+  assert.ok(!page.includes('强表决席的阻塞项与普通票·必需交付席的必需交付全部闭环后'));
+  assert.match(page, /强表决席的阻塞项全部闭环、普通票·必需交付席已提交有效产物后/);
+  assert.match(page, /逐项对账核销普通异议及其处置/);
+  assert.match(page, /强表决席的阻塞项须逐条修复或有据驳回后才可定稿/);
+  assert.match(page, /普通票·必需交付席必须提交有效产物，缺席不能作为通过依据/);
+  assert.match(page, /普通异议须逐项修复或有据驳回，并由终审核销/);
+  assert.match(page, /若强表决阻塞项已闭环、必需交付达成且法定人数等条件满足（仅剩普通异议时由终审逐项对账核销），可跳过此轮/);
+  assert.match(page, /普通异议须逐项修复或有据驳回并由终审核销，普通票·必需交付席必须提交有效产物且缺席不能通过/);
   assert.ok(!page.includes('默认席位与提供方固定'));
   assert.ok(page.includes('每个议题开始时冻结版本'));
   const exec = page.match(/<section class="section" id="execution-roles">[\s\S]*?<\/section>/)?.[0];
@@ -1084,6 +1094,45 @@ test('关于页 changed 识别 Runner 变化，缺少 provider 不误判，顾�
   page = String(aboutPage({ counts: { byCat: {} }, modelConfig: { id: 'v2-no-bindings', protocol: 2, rows: rows() } }));
   assert.ok(!page.includes('id="execution-roles"'));
   assert.ok(!page.includes('class="exec-role"'));
+});
+
+test('关于页普通核验席文案区分强表决阻塞项、必需交付与普通异议，顾问席变更不混淆职责', async () => {
+  const { defaultsV2, attachRowsProjection } = await import('../src/services/discussion-models.js');
+  const active = defaultsV2();
+  const refOf = (id) => active.council.seats.find((s) => s.id === id).bindingRef;
+  Object.assign(active.bindings[refOf('verifier')], {
+    runnerType: 'opencode', modelId: 'opencode-go/deepseek-v4.1-flash', effort: null,
+  });
+  active.council.seats.find((s) => s.id === 'verifier').votingPolicy = 'ordinary_required';
+  Object.assign(active.bindings[refOf('advisor')], { modelId: 'gemini-3.8-flash-lite', effort: 'low' });
+  attachRowsProjection(active);
+  const page = String(aboutPage({ counts: { byCat: {} }, modelConfig: active }));
+  const cards = [...page.matchAll(/<article class="member"[\s\S]*?<\/article>/g)].map((m) => m[0]);
+  const verifier = cards[3];
+  assert.ok(verifier.includes('普通票·必需交付'));
+  assert.ok(verifier.includes('必须提交有效产物，缺席不能通过'));
+  assert.ok(verifier.includes('其普通异议须逐项修复或有据驳回，并由终审核销'));
+  assert.ok(!verifier.includes('普通异议与必需交付须逐项修复'));
+  assert.ok(!verifier.includes('阻塞项同样须修复'));
+  const advisor = cards[2];
+  assert.ok(advisor.includes('补充视角与方案素材'));
+  assert.ok(advisor.includes('不能抵消强表决席尚未闭环的阻塞项'));
+  assert.ok(advisor.includes('不能替代普通票·必需交付席须提交的有效产物'));
+  assert.ok(!advisor.includes('必需交付席尚未闭环的阻塞项'));
+  // 导语、R4、定稿与闭环规则分别表述强表决阻塞项、必需交付门槛与普通异议核销
+  for (const conflated of [
+    '强表决席与必需交付席指出的阻塞项或必需交付未被修复或有据驳回',
+    '强表决席的阻塞项与普通票·必需交付席的必需交付全部闭环',
+    '其普通异议与必需交付须逐项修复或有据驳回',
+    '强表决席的阻塞项与必需交付席的必需交付逐条修复或书面驳回',
+  ]) assert.ok(!page.includes(conflated), conflated);
+  assert.match(page, /强表决席的阻塞项须逐条修复或有据驳回后才可定稿/);
+  assert.match(page, /普通票·必需交付席必须提交有效产物，缺席不能作为通过依据/);
+  assert.match(page, /普通异议须逐项修复或有据驳回，并由终审核销/);
+  assert.match(page, /若强表决阻塞项已闭环、必需交付达成且法定人数等条件满足（仅剩普通异议时由终审逐项对账核销），可跳过此轮/);
+  assert.match(page, /强表决席的阻塞项全部闭环、普通票·必需交付席已提交有效产物后/);
+  assert.match(page, /逐项对账核销普通异议及其处置/);
+  assert.match(page, /普通异议须逐项修复或有据驳回并由终审核销，普通票·必需交付席必须提交有效产物且缺席不能通过/);
 });
 
 test('默认等价 v2 配置保留默认文案与友好模型名，OpenCode 配色在三处主题变量中均已定义', async () => {
