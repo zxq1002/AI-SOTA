@@ -740,6 +740,10 @@ test('SVG 资源、静态缓存与 computeAssetVersion 覆盖 public/img', async
     assert.ok(!body.includes('var('), 'SVG 不依赖页面 CSS 变量');
     assert.ok(!body.replace('http://www.w3.org/2000/svg', '').includes('http'), 'SVG 不引用外部 URL');
     for (const color of colorMarkers) assert.ok(body.includes(color), `${name} 缺少配色 ${color}`);
+    if (name === 'report-new.svg') {
+      assert.ok(body.includes('M26 5 H22.5 V13 H26 M22.5 9 H25.6'), 'NEW 字母 E 竖笔位于左侧，三横笔向右');
+      assert.ok(!body.includes('M22.5 5 H26 V13 H22.5'), 'NEW 字母 E 不得左右镜像');
+    }
   }
 
   // 列表页使用 computeAssetVersion() 生成的 ?v=
@@ -795,9 +799,11 @@ test('热点标记不触发 Cloudflare 刷新与订阅邮件，下一次请求�
   });
   const t0 = new Date().toISOString();
   s.db.run(`INSERT INTO report_subscriptions(public_id, report_id, email, status, since_seq, created_at, activated_at)
-    VALUES('sub-notify-1', :rid, 'reader@example.com', 'active', 1, :t, :t)`, { rid: id, t: t0 });
+    VALUES('sub-notify-1', :rid, 'reader@example.com', 'active', 0, :t, :t)`, { rid: id, t: t0 });
   const { cookie, csrf } = await login(s.app);
   const beforeOutbox = s.db.get('SELECT COUNT(*) AS n FROM mail_outbox').n;
+  assert.equal(beforeOutbox, 0);
+  assert.equal(s.db.get('SELECT notified_seq FROM reports WHERE id = :id', { id }).notified_seq, 0, '当前版本 seq=1、notify=1 且尚未通知');
 
   assert.ok(!(await s.app.inject({ url: '/' })).body.includes('report-hot.svg'));
   const mark = await postForm(s.app, cookie, csrf, `/admin/reports/${id}/hot`, { hot: '1', returnTo: '/admin' });
@@ -806,6 +812,7 @@ test('热点标记不触发 Cloudflare 刷新与订阅邮件，下一次请求�
   assert.equal(calls.length, 0, '不调用 Cloudflare purge');
   assert.equal(s.db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'cloudflare.purge.auto'").n, 0);
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM mail_outbox').n, beforeOutbox, '不新增订阅邮件');
+  assert.equal(s.db.get('SELECT notified_seq FROM reports WHERE id = :id', { id }).notified_seq, 0, '标记热点不推进 notified_seq');
   assert.equal(sent.length, 0);
   assert.ok((await s.app.inject({ url: '/' })).body.includes('/static/img/report-hot.svg?v=test-asset'), '前台下一次请求即生效');
   assert.ok((await s.app.inject({ url: '/admin', cookies: { rs_sess: cookie } })).body.includes('/static/img/report-hot.svg?v=test-asset'), '后台下一次请求即生效');
@@ -816,5 +823,6 @@ test('热点标记不触发 Cloudflare 刷新与订阅邮件，下一次请求�
   assert.equal(calls.length, 0);
   assert.equal(s.db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'cloudflare.purge.auto'").n, 0);
   assert.equal(s.db.get('SELECT COUNT(*) AS n FROM mail_outbox').n, beforeOutbox);
+  assert.equal(s.db.get('SELECT notified_seq FROM reports WHERE id = :id', { id }).notified_seq, 0, '取消热点不推进 notified_seq');
   assert.ok(!(await s.app.inject({ url: '/' })).body.includes('report-hot.svg'));
 });
