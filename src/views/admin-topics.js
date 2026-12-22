@@ -11,7 +11,7 @@ import { RUNNER_PREFLIGHT_NAME, PREFLIGHT_STAGES } from '../services/worker-pref
 export { RUNNER_PREFLIGHT_NAME };
 
 const BADGE = {
-  pending: 'warn', queued: 'ok', discussing: 'ok', completed: 'ok', published: 'ok', unpublished: 'warn', failed: 'danger', rejected: 'off', cancelled: 'off', unverified: 'off',
+  pending: 'warn', queued: 'ok', discussing: 'ok', completed: 'ok', published: 'ok', unpublished: 'warn', discarded: 'off', failed: 'danger', rejected: 'off', cancelled: 'off', unverified: 'off',
 };
 function badge(t) {
   if (t.kind === 'report_review' && t.status === 'completed') return html`<span class="badge ok">${t.report_id ? '已更新原报告' : '审议通过，待更新'}</span>`;
@@ -312,7 +312,7 @@ export function topicAdminPage({ topic: t, events, revisions = [], deadline = ''
       <p>${badge(t)}${!isReview && t.public_visible === 0 ? html` <span class="badge off">前台已隐藏</span>` : ''} ${position ? `排队第 ${position} 位，` : ''}${isReview ? '后台报告再审议（仅后台可见）' : `提交人 ${t.email}`}，${isInterpretation ? '科技资讯翻译解读' : `报告类型 ${reportTypeLabel(t)}`}，提交于 ${dateTime(t.created_at)}${t.submit_ip ? `（${t.submit_ip}）` : ''}${t.resubmits ? `，已修改重新提交 ${t.resubmits} 次` : ''}。
       ${isReview ? '' : html`<a href="/topics/${encodeURIComponent(t.public_id)}" target="_blank" rel="noopener">前台详情页</a>`}</p></div>
     <div class="actions">
-      ${t.status === 'completed' ? (isReview && t.report_id ? html`<a class="btn" href="/admin/reports/${t.report_id}">查看更新版本</a>` : postForm(`/admin/topics/${t.id}/publish`, csrf, html`<button class="btn primary" type="submit">${isReview ? (draft ? '继续审核终稿' : '更新版本（进入审核）') : t.report_id ? (t.report_status === 'published' ? '已上架' : '上架报告') : draft ? '继续审核终稿' : '上架（进入审核）'}</button>`)) : ''}
+      ${t.status === 'completed' ? (isReview && t.report_id ? html`<a class="btn" href="/admin/reports/${t.report_id}">查看更新版本</a>` : postForm(`/admin/topics/${t.id}/publish`, csrf, html`<button class="btn primary" type="submit">${isReview ? (draft ? '继续审核终稿' : '更新版本（进入审核）') : t.report_id ? (t.report_status === 'published' ? '已上架' : '上架报告') : draft ? '继续审核终稿' : topicStatus(t).key === 'discarded' ? '重新送审' : '上架（进入审核）'}</button>`)) : ''}
       ${['queued', 'discussing'].includes(t.status) || (isReview && t.status === 'completed' && !t.report_id) ? postForm(`/admin/topics/${t.id}/cancel`, csrf, confirmBtn(isReview ? '取消审议' : '取消讨论', '确认取消', 'btn danger')) : ''}
       ${t.status !== 'discussing' ? postForm(`/admin/topics/${t.id}/delete`, csrf, confirmBtn('删除', '确认删除', 'btn danger')) : ''}
     </div>

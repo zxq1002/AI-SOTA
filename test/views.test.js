@@ -249,6 +249,90 @@ test('议题状态与关联报告一致：已上架、已下架与待上架在�
   assert.ok(!noneAdmin.includes('已关联报告'));
 });
 
+test('议题废弃状态：固定优先级、前后台与结果区提示一致并具备最小样式', () => {
+  const ts = '2026-12-11T12:25:39.000Z';
+  const make = (id, title, over = {}) => ({
+    id, public_id: `p-discard-${id}`, title, body: '议题说明', email: 'read@example.com',
+    created_at: '2026-12-01T00:00:00Z', finished_at: '2026-12-01T01:00:00Z', status: 'completed', kind: 'discussion',
+    report_id: null, report_slug: null, report_title: null, report_visibility: 'public', report_status: null,
+    draft_discarded_at: null, ...over,
+  });
+  const published = make(1, '已上架废弃标记', { report_id: 101, report_status: 'published', report_slug: 'discard-1', report_title: '报告一', draft_discarded_at: ts });
+  const unpublished = make(2, '已下架废弃标记', { report_id: 102, report_status: 'unpublished', report_slug: 'discard-2', report_title: '报告二', draft_discarded_at: ts });
+  const draftReport = make(3, '待上架报告废弃标记', { report_id: 103, report_status: 'draft', report_slug: 'discard-3', report_title: '报告三', draft_discarded_at: ts });
+  const discarded = make(4, '已废弃议题', { draft_discarded_at: ts });
+  const completed = make(5, '待上架议题');
+
+  assert.deepEqual(topicStatus(published), { key: 'published', label: '已上架' });
+  assert.deepEqual(topicStatus(unpublished), { key: 'unpublished', label: '已下架' });
+  assert.deepEqual(topicStatus(draftReport), { key: 'completed', label: '已完成，待上架' });
+  assert.deepEqual(topicStatus({ status: 'completed', report_status: 'draft', draft_discarded_at: ts }), { key: 'completed', label: '已完成，待上架' });
+  assert.deepEqual(topicStatus(discarded), { key: 'discarded', label: '已废弃' });
+  assert.deepEqual(topicStatus(completed), { key: 'completed', label: '已完成，待上架' });
+  assert.deepEqual(topicStatus({ status: 'discussing', draft_discarded_at: ts }), { key: 'discussing', label: '讨论中' });
+
+  const listHtml = String(topicsPage({
+    topics: [published, unpublished, draftReport, discarded, completed], pending: 0, canSubmit: true, isAdmin: false, assetVer: 'v-test',
+  }));
+  const itemOf = (title) => {
+    const at = listHtml.indexOf(`<h3>${title}</h3>`);
+    assert.ok(at >= 0, `前台列表应包含 ${title}`);
+    return listHtml.slice(listHtml.lastIndexOf('<li class="topic-item">', at), listHtml.indexOf('</li>', at));
+  };
+  const discardItem = itemOf(discarded.title);
+  assert.match(discardItem, /<span class="topic-status st-discarded">已废弃<\/span>/);
+  assert.ok(!discardItem.includes('已完成，待上架') && !discardItem.includes('/r/'));
+  assert.match(itemOf(completed.title), /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+  for (const tied of [published, unpublished, draftReport]) {
+    const item = itemOf(tied.title);
+    assert.ok(!item.includes('已废弃') && !item.includes('st-discarded'), '关联报告优先于废弃标记');
+  }
+
+  const detail = String(topicDetailPage({ topic: discarded, events: [], resultHtml: '<h2>结论</h2><p>正文</p>' }));
+  assert.match(detail, /<span class="topic-status st-discarded">已废弃<\/span>/);
+  assert.match(detail, /待审稿已废弃，当前未上架，以下内容仅对提交人可见。/);
+  assert.ok(!detail.includes('上架前管理员会按脱敏规则审核'));
+  assert.ok(!detail.includes('已完成，待上架'));
+
+  const interpDiscarded = make(6, '废弃翻译解读', { kind: 'interpretation', draft_discarded_at: ts });
+  const interpDetail = String(topicDetailPage({ topic: interpDiscarded, events: [], resultHtml: '' }));
+  assert.match(interpDetail, /<span class="topic-status st-discarded">已废弃<\/span>/);
+  assert.match(interpDetail, /待审稿已废弃，当前未上架。/);
+  assert.ok(!interpDetail.includes('成稿提交后由管理员审核上架'), '已废弃翻译解读不显示审核上架提示');
+
+  const adminList = String(topicsAdminPage({
+    rows: [published, unpublished, draftReport, discarded, completed], counts: {}, smtp: true, csrf: 'c', worker: null,
+  }));
+  const adminRow = (title, id) => {
+    const at = adminList.indexOf(`<a href="/admin/topics/${id}">${title}</a>`);
+    assert.ok(at >= 0, `后台列表应包含 ${title}`);
+    return adminList.slice(adminList.lastIndexOf('<tr>', at), adminList.indexOf('</tr>', at));
+  };
+  const discRow = adminRow(discarded.title, discarded.id);
+  assert.match(discRow, /<span class="badge off">已废弃<\/span>/);
+  assert.ok(!discRow.includes('已完成，待上架'));
+  for (const tied of [published, unpublished, draftReport]) {
+    const row = adminRow(tied.title, tied.id);
+    assert.ok(!row.includes('已废弃'), '后台关联报告优先于废弃标记');
+  }
+
+  const adminDetail = String(topicAdminPage({ topic: discarded, events: [], csrf: 'c', worker: null }));
+  assert.match(adminDetail, /<span class="badge off">已废弃<\/span>/);
+  assert.ok(!adminDetail.includes('已完成，待上架') && !adminDetail.includes('讨论终稿在待审核中'));
+  assert.match(adminDetail, /action="\/admin\/topics\/4\/publish"/);
+  assert.match(adminDetail, />重新送审<\/button>/);
+  assert.match(String(topicAdminPage({ topic: completed, events: [], csrf: 'c', worker: null })), />上架（进入审核）<\/button>/);
+  assert.match(String(topicAdminPage({ topic: draftReport, events: [], csrf: 'c', worker: null })), />上架报告<\/button>/);
+  const withDraft = String(topicAdminPage({
+    topic: discarded, events: [], draft: { id: 'draft-1', meta: { title: '待审稿' } }, csrf: 'c', worker: null,
+  }));
+  assert.match(withDraft, />继续审核终稿<\/button>/);
+  assert.match(withDraft, /讨论终稿在待审核中/);
+
+  const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
+  assert.match(css, /\.topic-status\.st-discarded \{ background: var\(--surface-2\); color: var\(--muted\); \}/);
+});
+
 test('关于页按锁定规约展示固定五席、强度与有效复审门槛，去除旧试点说明', () => {
   const page = String(aboutPage({ counts: { byCat: { discussion: 1 } } }));
   // 清单顺序来自讨论组锁定提交的 .claude/council-seats.json。
