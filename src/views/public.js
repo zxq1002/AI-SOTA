@@ -10,6 +10,7 @@ import { plainText } from '../lib/meta.js';
 import { subscribeBox } from './subscriptions.js';
 import { qrSvg } from '../lib/qr.js';
 import { shortPath } from '../lib/short-code.js';
+import { reportBadges } from './report-badges.js';
 
 // 比较用的归一化：去掉 Markdown 标记、空白与标点，只保留文字
 const normForCompare = (s) => plainText(s).replace(/[\s>#*_`|~\-—…·，。、；：:,.;!?！？“”"'‘’()（）\[\]【】《》<>]/g, '').toLowerCase();
@@ -83,7 +84,7 @@ export function categoryTip(kind, trigger, o = {}) {
 
 
 // 报告行：分组呈现时主报告也用这一模板，同组其他报告以依附列表挂在行下
-function entryRow(r, { q, snippet, attach = null, group = null, snippets = {} }) {
+function entryRow(r, { q, snippet, attach = null, group = null, snippets = {}, assetVer }) {
   const isD = isConsensus(r.category);
   const date = r.cur_doc_date || day(r.published_at || r.created_at);
   const g = attach ? attach.group : group;
@@ -95,7 +96,7 @@ function entryRow(r, { q, snippet, attach = null, group = null, snippets = {} })
       </div>
       <div class="row-main">
         ${hangIcon(r.category)}
-        <h3>${q ? highlight(r.title, q) : r.title}</h3>
+        <h3>${q ? highlight(r.title, q) : r.title}${reportBadges(r, { assetVer })}</h3>
         ${r.summary ? html`<p class="summary">${q ? highlight(r.summary, q) : r.summary}</p>` : ''}
         ${snippet ? html`<p class="hit"><span class="hit-label">正文命中</span>${highlight(snippet, q)}</p>` : ''}
         <div class="meta">
@@ -109,12 +110,12 @@ function entryRow(r, { q, snippet, attach = null, group = null, snippets = {} })
         </div>
       </div>
     </a>
-    ${attach ? attachedBlock(attach, { q, snippets }) : ''}
+    ${attach ? attachedBlock(attach, { q, snippets, assetVer }) : ''}
   </li>`;
 }
 
 // 依附列表：同组其他报告，每篇一行，视觉上从属于主报告
-function attachedBlock(it, { q, snippets }) {
+function attachedBlock(it, { q, snippets, assetVer }) {
   const g = it.group;
   const hidden = it.total - 1 - it.attached.length;
   if (!it.attached.length && hidden <= 0) return '';
@@ -123,7 +124,7 @@ function attachedBlock(it, { q, snippets }) {
     ${it.attached.length ? html`<ol class="att-list">
       ${it.attached.map((m) => html`<li class="${isConsensus(m.category) ? 'is-discussion' : ''}">
         <a href="/r/${encodeURIComponent(m.slug)}">
-          <span class="t">${q ? highlight(m.title, q) : m.title}</span>
+          <span class="t">${q ? highlight(m.title, q) : m.title}${reportBadges(m, { assetVer, compact: true })}</span>
           <span class="c">${catIcon(catIconKey(m.category), { size: 14 })}${catName(m.category)}</span>
           ${m.cur_label ? html`<span class="v">${m.cur_label}</span>` : ''}
         </a>
@@ -229,8 +230,8 @@ ${showHero ? hero : ''}
   ${counts.all ? html`<p class="sort-note">置顶报告优先，其余按文档日期排序。${showHero && feature ? '上方展示最近更新的讨论组共识。' : ''}</p>` : ''}
 
   ${list.items.length ? html`<ol class="ledger">${list.items.map((it) => (it.type === 'group'
-    ? entryRow(it.main, { q, snippet: snippets[it.main.id], attach: it, snippets })
-    : entryRow(it.report, { q, snippet: snippets[it.report.id], group: it.group })))}</ol>`
+    ? entryRow(it.main, { q, snippet: snippets[it.main.id], attach: it, snippets, assetVer })
+    : entryRow(it.report, { q, snippet: snippets[it.report.id], group: it.group, assetVer })))}</ol>`
     : html`<div class="empty">
     ${filtered
       ? (cat && !q && !tag

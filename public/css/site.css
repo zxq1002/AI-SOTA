@@ -508,6 +508,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .folio time { display: block; margin-top: 8px; font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
 .entry h3 { margin: 0; font-family: var(--font-serif); font-size: 1.36rem; line-height: 1.4; font-weight: 700; color: var(--ink); }
 .entry > a.row:hover h3 { color: var(--accent); }
+/* 报告列表 NEW / HOT 图片标识：SVG 自包含配色，不依赖主题变量；窄屏随标题自然换行 */
+.report-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; margin-left: 8px; vertical-align: middle; }
+.report-badge { display: inline-block; width: auto; height: 18px; flex: none; vertical-align: middle; }
+.report-badges.is-compact { margin-left: 6px; gap: 3px; }
+.report-badges.is-compact .report-badge { height: 16px; }
 .entry .summary {
   margin: 8px 0 0; color: var(--ink-2);
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;

@@ -1326,7 +1326,8 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
     const changed = r.status !== status;
     const beforePaths = changed ? reportPublicPaths(db, r.id) : [];
     const t = now();
-    db.run('UPDATE reports SET status = :status, published_at = COALESCE(published_at, :pub), updated_at = :t WHERE id = :id', {
+    db.run(`UPDATE reports SET status = :status, published_at = COALESCE(published_at, :pub), updated_at = :t,
+      hot = CASE WHEN :status = 'published' AND status = 'published' THEN hot ELSE 0 END WHERE id = :id`, {
       status, pub: status === 'published' ? t : null, t, id: r.id,
     });
     audit(actor, status === 'published' ? 'report.publish' : 'report.unpublish', r.slug);
@@ -1335,6 +1336,24 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
       notifyReportChange(r.id, r.slug, beforePaths, afterPaths, 'report.status');
     }
     return getReport(r.id);
+  }
+
+  function setHot(id, hot, actor) {
+    if (!(typeof hot === 'boolean' || hot === 1 || hot === 0)) throw new UserError('无效的热点标记参数', 400);
+    const reportId = Number(id);
+    if (!Number.isSafeInteger(reportId) || reportId <= 0) throw new UserError('报告不存在', 404);
+    const nextHot = hot ? 1 : 0;
+    return db.tx(() => {
+      const r = getReport(reportId);
+      if (!r) throw new UserError('报告不存在', 404);
+      if (r.status !== 'published') throw new UserError('只有已上架的报告才能标记或取消热点', 409);
+      if (Number(r.hot) !== nextHot) {
+        // 仅更新 hot，不触碰 updated_at / published_at，避免改变后台列表排序与 NEW 首次上架口径
+        db.run('UPDATE reports SET hot = :hot WHERE id = :id', { hot: nextHot, id: r.id });
+        audit(actor, 'report.hot', r.slug, { hot: Boolean(nextHot) });
+      }
+      return getReport(r.id);
+    });
   }
 
   function deleteReport(id, actor) {
@@ -1937,7 +1956,7 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
     getReport, getReportBySlug, getReportByShortCode, assignShortCodes, listReports, listFolded, snippet, publicTags, publicCounts, sitemapEntries, stats,
     listVersions, getVersion, getVersionById, headVersionId, publicVersions, setVersionVisible, deleteVersion, restoreVersion,
     promoteVersion, draftFromStaged, stagedMeta,
-    updateReport, setStatus, deleteReport,
+    updateReport, setStatus, setHot, deleteReport,
     createDraft, getDraft, listDrafts, updateDraftContent, deleteDraft, commitDraft,
     rescanAll, applyRescan, autoTagReports,
     listTokens, createToken, deleteToken, verifyToken,
