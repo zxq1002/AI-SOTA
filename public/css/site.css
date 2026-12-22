@@ -1046,11 +1046,23 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .st .rule .tag { flex: none; font-size: .75rem; font-weight: 600; color: var(--c); border: 1.5px solid currentColor; border-radius: 5px; padding: 1px 7px; }
 .st .rule-fold { margin-top: 8px; }
 .st .rule-fold summary { padding-left: 4.4rem; width: fit-content; color: var(--accent); font-size: var(--fs-sm); cursor: pointer; }
+.content-types { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.content-card {
+  display: flex; flex-direction: column; gap: 10px; padding: 22px 20px;
+  border-radius: var(--radius-lg); background: var(--surface);
+  border: 1px solid var(--line); border-top: 3px solid var(--accent); box-shadow: var(--shadow-sm);
+  overflow-wrap: anywhere;
+}
+.content-card h3 { margin: 0; font-family: var(--font-serif); font-size: 1.25rem; font-weight: 900; letter-spacing: .03em; }
+.content-card p { margin: 0; color: var(--ink-2); font-size: .95rem; line-height: 1.75; }
+.content-card .content-card-note { color: var(--muted); font-size: var(--fs-sm); }
+.content-card .btn { margin-top: auto; align-self: flex-start; }
 .about-foot { margin: 40px 0 0; padding: 18px 0 72px; border-top: 1px solid var(--line); color: var(--muted); font-size: var(--fs-sm); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 24px; align-items: center; }
 @media (max-width: 900px) {
   .about-hero .wrap { grid-template-columns: minmax(0, 1.2fr) minmax(200px, .8fr); gap: 24px; }
   .about-hero .dial { max-width: 280px; }
   .members { grid-template-columns: 1fr; }
+  .content-types { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {
   .about-hero { padding: 28px 0 24px; }

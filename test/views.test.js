@@ -313,6 +313,49 @@ test('关于页按锁定规约展示固定五席、强度与有效复审门槛�
   assert.match(page, /短链接与二维码分享，读者还可以用邮箱订阅报告更新/);
 });
 
+test('关于页在从议题到报告之后展示站内更多内容：科技资讯与翻译解读报告', async () => {
+  const { GROUP } = await import('../src/content/group.js');
+  const page = String(aboutPage({ counts: { byCat: { discussion: 1 } } }));
+  const sec = page.match(/<section class="section" id="more-content">[\s\S]*?<\/section>/)?.[0];
+  assert.ok(sec, '关于页有站内更多内容区块');
+  const order = ['id="video"', '成员分工', '运行机制', '从议题到报告', 'id="more-content"', '<div class="about-foot">', '<footer class="site-foot">']
+    .map((mark) => page.indexOf(mark));
+  assert.ok(order.every((pos, i) => pos > 0 && (i === 0 || pos > order[i - 1])), `关于页分区顺序：${order}`);
+  assert.match(sec, /<h2>站内更多内容<\/h2>/);
+  const cards = [...sec.matchAll(/<article class="content-card">[\s\S]*?<\/article>/g)].map((m) => m[0]);
+  assert.equal(cards.length, 2);
+  assert.ok(!sec.includes('class="member"'), '新卡片不复用成员卡片类名');
+  const [briefings, interpretation] = cards;
+  assert.match(briefings, /<h3>科技资讯<\/h3>/);
+  assert.match(briefings, /href="\/briefings"[^>]*>浏览科技资讯<\/a>/);
+  for (const text of ['AI 智能体', '自动化服务', '来源、系列与归属日', '原文链接', '已识别', '公开 HTTPS',
+    '讨论议题', '翻译解读', 'AI 生成', '自动上架', '人工上架', '敏感检查不代表新闻事实核验', '请结合原始来源判断']) {
+    assert.ok(briefings.includes(text), `科技资讯说明包含：${text}`);
+  }
+  assert.match(interpretation, /<h3>翻译解读报告<\/h3>/);
+  assert.match(interpretation, /href="\/\?cat=interpretation#reports"[^>]*>阅读翻译解读报告<\/a>/);
+  for (const text of ['公开文章', '翻译与深度解读', '中英对照', '中文解读', '管理员审批', '成稿审核', '报告发布服务',
+    '格式校验', '敏感检查', '发布策略', '自动上架', '人工审核', '报告解读', '不同于讨论组的多模型共识报告']) {
+    assert.ok(interpretation.includes(text), `翻译解读说明包含：${text}`);
+  }
+  // 内容卡片文案来自静态配置并经模板转义
+  assert.equal(GROUP.contentTypes.length, 2);
+  const saved = GROUP.contentTypes;
+  try {
+    GROUP.contentTypes = [{ id: 'xss', title: '<img src=x>', desc: '<b>说明</b>', note: '<script>x</script>', href: '/x', cta: '<i>入口</i>' }];
+    const escaped = String(aboutPage({ counts: { byCat: {} } }));
+    assert.ok(!escaped.includes('<img src=x>') && escaped.includes('&lt;img src=x&gt;'));
+    assert.ok(!escaped.includes('<script>x</script>'));
+    assert.ok(!escaped.includes('<b>说明</b>'));
+  } finally {
+    GROUP.contentTypes = saved;
+  }
+  // 桌面两列、窄屏单列，卡片样式独立于成员布局
+  const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
+  assert.match(css, /\.content-types \{ display: grid; grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); gap: 18px; \}/);
+  assert.match(css, /@media \(max-width: 900px\) \{[\s\S]*?\.content-types \{ grid-template-columns: 1fr; \}/);
+});
+
 test('首页大标题：竖线强制换行，标点处分段，内容转义', () => {
   assert.equal(render(headlineHtml('值得长期查阅的|AI 技术报告')),
     '<span class="hl-line"><span class="hl-seg">值得长期查阅的</span></span><span class="hl-line"><span class="hl-seg">AI 技术报告</span></span>');

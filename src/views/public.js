@@ -778,6 +778,18 @@ export function aboutPage({ counts, isAdmin, assetVer, modelConfig = null, model
     </ol>
   </section>
 
+  <section class="section" id="more-content">
+    <div class="sec-h"><h2>站内更多内容</h2><p>科技资讯与翻译解读报告</p></div>
+    <div class="content-types">
+      ${g.contentTypes.map((item) => html`<article class="content-card">
+        <h3>${item.title}</h3>
+        <p>${item.desc}</p>
+        <p class="content-card-note">${item.note}</p>
+        <a class="btn" href="${item.href}">${item.cta}</a>
+      </article>`)}
+    </div>
+  </section>
+
   <div class="about-foot">
     <span>引擎 <a href="${g.engine.url}" target="_blank" rel="noopener noreferrer">${g.engine.name}</a> ${g.engine.version}，${g.footnote}</span>
     <span>${g.source}</span>
