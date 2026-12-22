@@ -26,7 +26,7 @@
 
 - 追加数据库迁移 v31：为 `reports` 表新增 `hot INTEGER NOT NULL DEFAULT 0 CHECK(hot IN (0, 1))`。
 - 存储层 `src/services/store.js` 新增 `setHot(id, hot, actor)`，并在 `setStatus` 下架路径自动清零 `hot`。
-- 后台新增 `POST /admin/reports/:id/hot` 路由，复用管理员鉴权、IP 白名单、同源校验、会话绑定 CSRF 与 `rejectMultipart`，成功和业务异常均经 `safeNext` 稳定返回原列表筛选、搜索、页码与每页条数。
+- 后台新增 `POST /admin/reports/:id/hot` 路由，复用管理员鉴权、IP 白名单、同源校验、会话绑定 CSRF 与 `rejectMultipart`，成功和业务异常均经专用有界列表回跳校验稳定返回原列表筛选、长中文搜索词、页码与每页条数。
 - 新增共用判定与渲染模块 `src/views/report-badges.js`（`NEW_WINDOW_MS`、`isNewReport`、`isHotReport`、`reportBadges`）。
 - 新增自包含 SVG 资源 `public/img/report-new.svg` 与 `public/img/report-hot.svg`。
 - 将 `public/img/` 纳入 `src/app.js` 的 `computeAssetVersion()` 哈希计算并导出供测试调用。
@@ -46,7 +46,7 @@
 
 ### 相关模块与数据流
 
-- **数据库迁移（`src/db.js`）**：当前 `MIGRATIONS` 已顺序追加至 v30（`topics.draft_discarded_at`），启动时由 `migrate(db)` 按 `meta.schema_version` 单事务推进；当数据库版本高于代码支持版本时拒绝启动。
+- **数据库迁移与逆迁移测试链（`src/db.js`、`test/helpers/undo-migrations.js`）**：当前 `MIGRATIONS` 已顺序追加至 v30（`topics.draft_discarded_at`），启动时由 `migrate(db)` 按 `meta.schema_version` 单事务推进；当数据库版本高于代码支持版本时拒绝启动。既有迁移回归通过 `test/helpers/undo-migrations.js` 中的链式逆迁移（`undoV17` → … → `undoV30`）从最新库回退构造历史起点并校验升级至最新版本（当前硬编码 `'30'`），追加 v31 须同步新增 `undoV31` 并接入 `undoV30`，同时将既有最新版本断言推进至 `'31'`。
 - **报告查询与排序（`src/services/store.js`）**：
   - `REPORT_COLS` 已使用 `r.*` 并联接当前版本与暂存信息，`getReport`、`getReportBySlug`、`getReportByShortCode`、`groupMembers`、`listReports` 与 `listFolded`（同时返回分组 `main` 与 `attached` 成员）均复用 `REPORT_COLS`，新增 `reports.hot` 后无需逐条改造 SELECT 字段清单。
   - `reportOrder(opts)` 的三条排序路径为：`opts.latest` 按 `v.created_at DESC, r.id DESC`；`opts.publicOnly`（前台 `/`）按 `r.pinned DESC, COALESCE(v.doc_date, substr(COALESCE(r.published_at, r.created_at), 1, 10)) DESC, r.created_at DESC, r.id DESC`；默认（后台 `/admin`）按 `r.updated_at DESC, r.id DESC`。
@@ -55,9 +55,10 @@
   - 全仓唯一写入 `status = 'unpublished'` 的位置是 `store.setStatus(id, status, actor)`，被后台 `POST /admin/reports/:id/status` 与 CLI 接口 `POST /api/v1/reports/:slug/status` 共用；在该方法下架分支同步清零 `hot` 可一次覆盖全部下架入口。
   - `store.updateReport(id, patch, actor)` 仅修改 `title`、`summary`、`category`、`tags`、`visibility`、`pinned`、`slug`、`password_hash`、`updated_at`，不会触碰 `hot`，因此公开↔私密切换天然保留 `hot` 状态。
   - `store.deleteReport(id, actor)` 在事务内物理删除 `reports` 行，热点状态随记录一并删除。
-- **后台错误回跳陷阱（`src/app.js`）**：
+- **后台错误回跳陷阱与查询串长度边界（`src/app.js`）**：
   - `app.setErrorHandler` 对后台 `POST` 产生的 `UserError` 重定向时，仅读取 `new URL(req.headers.referer, 'http://x').pathname`，既会丢失查询参数（`status`、`q`、`page`、`pageSize`），也不会读取表单隐藏字段 `returnTo`。
-  - 因此 `POST /admin/reports/:id/hot` 必须在路由 handler 内主动解析回跳地址并自行捕获业务 `UserError`（设置 `error` flash 后 303 重定向回原列表地址），避免落入全局错误处理器导致筛选与分页状态丢失。
+  - 同时，既有 `safeNext`（`src/app.js:141-146`）拒绝长度超过 `512` 的地址，但 `GET /admin` 允许最多 80 字符搜索词（`slice(0, 80)`）；经 `adminReportsUrl` 的 `URLSearchParams` 编码后，每个中文字符占 9 字符，仅 60 个中文字符就达 540 字符、80 个中文字符可达 720 字符（叠加 `status`/`pageSize`/`page` 最长约 775 字符），会触发 `safeNext` 的 512 上限而被静默降级为 `/admin`（`Referer` 回退亦同）。
+  - 因此 `POST /admin/reports/:id/hot` 必须在路由 handler 内自行捕获业务 `UserError`，并使用足以容纳合法编码查询串的专用有界列表回跳校验（`pathname + search` 上限 `1024` 字符，保留同源与 `/admin` 路径防护；`/admin/login` 继续维持 `safeNext` 默认 `512` 上限）。
 - **Multipart CSRF 边界（`src/app.js`、`src/lib/request-guards.js`）**：
   - 后台共享 `preHandler` 会跳过 `req.isMultipart()` 请求的会话绑定 CSRF 校验（供文件上传路由解析表单后补验）。
   - 与 `POST /admin/reports/:id/purge-cache` 和 `POST /admin/settings/cloudflare` 一致，新增的 `POST /admin/reports/:id/hot` 必须挂载 `{ bodyLimit: 16384, preHandler: rejectMultipart }`，在任何状态读取、写库或审计前直接返回 `415`。
@@ -68,7 +69,7 @@
   - `computeAssetVersion()` 当前仅扫描 `public/css`、`public/js` 与 `public/vendor/mermaid.min.js` 大小，尚未覆盖 `public/img/`；若不纳入 `public/img/`，后续替换图标时浏览器会因一年 `immutable` 缓存持续读取旧图。
   - `src/app.js` 的 `ctx(req, reply)` 已包含 `assetVer`，透传至后台 `dashboardPage` 仅需显式解构传入 `reportBadges`。
 - **部署与威胁模型**：
-  - 目标为个人单机自托管站点，按“前台只读公开、后台严格受控”设计；热点标记接口严格依赖管理员会话、IP 白名单、同源校验、CSRF、`rejectMultipart`、状态白名单与参数白名单。回跳地址统一经 `safeNext` 校验防开放重定向。`NEW` 判定仅依赖服务端既有时间字段与当前服务器时钟，渲染属性均经 `src/lib/html.js` 默认转义。
+  - 目标为个人单机自托管站点，按“前台只读公开、后台严格受控”设计；热点标记接口严格依赖管理员会话、IP 白名单、同源校验、CSRF、`rejectMultipart`、状态白名单与参数白名单。回跳地址经专用有界列表回跳校验（限定同源与 `/admin` 路径且长度有界）防开放重定向。`NEW` 判定仅依赖服务端既有时间字段与当前服务器时钟，渲染属性均经 `src/lib/html.js` 默认转义。
 
 ## 4. 方案设计
 
@@ -76,9 +77,10 @@
 
 | 状态 | 仓库相对路径 | 关键函数 / 路由 / 符号 | 对应测试文件 |
 |---|---|---|---|
-| 已有 | `src/db.js` | `MIGRATIONS`（追加 v31）、`openDb` | 拟新增 `test/report-badges.test.js` |
+| 已有 | `src/db.js` | `MIGRATIONS`（追加 v31）、`openDb` | 拟新增 `test/report-badges.test.js`、`test/deploy.test.js`、`test/topics.test.js`、`test/subscriptions.test.js`、`test/short-links.test.js`、`test/discussion-models.test.js`、`test/briefings.test.js` |
+| 已有 | `test/helpers/undo-migrations.js` | `undoV30`（接入调用 `undoV31`）、拟新增 `undoV31` | `test/report-badges.test.js`、`test/topics.test.js`、`test/subscriptions.test.js`、`test/short-links.test.js`、`test/discussion-models.test.js` |
 | 已有 | `src/services/store.js` | `createStore`、`REPORT_COLS`、`setStatus`、`updateReport`、拟新增 `setHot` | 拟新增 `test/report-badges.test.js`、`test/cloudflare-cache.test.js` |
-| 已有 | `src/app.js` | `computeAssetVersion`（导出并纳入 `img`）、`safeNext`、`GET /admin`、拟新增 `POST /admin/reports/:id/hot` | 拟新增 `test/report-badges.test.js`、`test/app.test.js` |
+| 已有 | `src/app.js` | `computeAssetVersion`（导出并纳入 `img`）、`safeNext`（保持登录默认 512 上限）、拟新增有界列表回跳校验、`GET /admin`、拟新增 `POST /admin/reports/:id/hot` | 拟新增 `test/report-badges.test.js`、`test/app.test.js`、`test/security.test.js` |
 | 已有 | `src/lib/request-guards.js` | `rejectMultipart`（复用） | 拟新增 `test/report-badges.test.js` |
 | 拟新增 | `src/views/report-badges.js` | `NEW_WINDOW_MS`、`isNewReport`、`isHotReport`、`reportBadges` | 拟新增 `test/report-badges.test.js`、`test/views.test.js` |
 | 已有 | `src/views/public.js` | `homePage`、`entryRow`、`attachedBlock`（不改 `reportPage`、`groupPage`、`featureBlock`、`homeMarkdown`、`rssFeed`、`sitemapXml`） | 拟新增 `test/report-badges.test.js`、`test/views.test.js` |
@@ -86,6 +88,8 @@
 | 拟新增 | `public/img/report-new.svg`、`public/img/report-hot.svg` | 自包含彩色矢量徽章图片资源 | 拟新增 `test/report-badges.test.js` |
 | 已有 | `public/css/site.css`、`public/css/admin.css` | `.report-badges`、`.report-badge`、紧凑态与窄屏换行样式 | `test/views.test.js` |
 | 已有（代码阶段同步） | `package.json`、`package-lock.json`、`README.md`、`CHANGELOG.md`、`docs/usage.md`、`docs/deployment.md`（按需含 `docs/development.md`） | 版本号 `v1.78.0`、后台使用与 v31 迁移回滚说明 | `test/version.test.js` |
+
+> 注：无头设计阶段未开放全仓搜索/目录枚举工具，上述 6 个固定断言 `schema_version === '30'` 的测试文件均已逐一读取核实；代码阶段仍须通过全量 `npm test` 与检索 `test/*.test.js` 核对是否存在其他未列出文件中的 `'30'` 断言。
 
 ### 4.2 数据模型与迁移契约（v31）
 
@@ -101,6 +105,10 @@ ALTER TABLE reports ADD COLUMN hot INTEGER NOT NULL DEFAULT 0
 - 存量报告自动取默认值 `0`，不回填。
 - `REPORT_COLS` 使用 `r.*`，后台列表、前台列表（平铺、分组主报告与分组附属报告）、详情、API 查询均自动携带 `hot` 字段，无需修改既有 SQL 投影。
 - `hot` 与 `status` 的业务一致性（仅已上架报告允许 `hot = 1`）由服务层事务与展示层双重保证；无需新增额外索引（热点不参与排序或筛选）。
+- **既有迁移测试逆迁移链与版本断言同步**：
+  - 在 `test/helpers/undo-migrations.js` 新增 `export function undoV31(db)` 执行 `ALTER TABLE reports DROP COLUMN hot;`（`hot` 无索引、触发器或外键引用，与既有 `undoV24`/`undoV29` 同构），并在 `undoV30(db)` 首行调用 `undoV31(db)`，使整条 `undoV17` → … → `undoV30` 逆迁移链均先移除 `reports.hot`，避免既有历史迁移用例重开数据库时因重复添加 `hot` 列失败。
+  - 新增 v31 迁移回归测试复用 `undoV31(db)` + `db.setMeta('schema_version', '30')` 构造 v30 存量库，验证升级至 v31 后的默认值与约束。
+  - 同步既有测试中表示“当前最新 schema 版本”的 `'30'` 断言至 `'31'`，同时完整保留各历史迁移测试的起点版本语义：已核实清单包括 `test/deploy.test.js`（`L239`、`L250`）、`test/topics.test.js`（v30 起点 v29 的 `L1244`/`L1254`、v6 起点 `L1399`、v7 起点 `L1545`）、`test/subscriptions.test.js`（v16 起点 `L654`）、`test/short-links.test.js`（v17 起点 `L146`）、`test/discussion-models.test.js`（v19 起点 `L343`）与 `test/briefings.test.js`（`L77`）。
 
 ### 4.3 服务层契约与不变量
 
@@ -128,9 +136,15 @@ ALTER TABLE reports ADD COLUMN hot INTEGER NOT NULL DEFAULT 0
 在 `src/app.js` 后台鉴权子插件内新增 `POST /admin/reports/:id/hot`，配置 `{ bodyLimit: 16384, preHandler: rejectMultipart }`：
 
 - **鉴权与防伪**：继承后台 `preHandler`（未登录 `401`、来源白名单 `404`、非同源 `403`、CSRF 无效 `403`），路由级 `rejectMultipart` 在写操作前拦截 multipart 请求返回 `415`。
-- **回跳地址解析（防开放重定向且稳定保留状态）**：
-  - 若请求体包含 `returnTo` 且为非空字符串，直接经 `safeNext(b.returnTo)` 校验；合法则跳转该 `/admin...` 地址（含完整查询串），非法（如外链、`//evil.com`、`/\evil.com`、控制字符、超长）直接回落 `/admin`，**不再回退 `Referer`**，避免篡改字段绕过校验。
-  - 若 `returnTo` 缺失或为空白，尝试解析 `req.headers.referer`（`try/catch` 中用 `new URL(ref, 'http://site.invalid')` 提取 `pathname + search`），再经 `safeNext(...)` 校验；无效时回落 `/admin`。
+- **回跳地址解析（有界校验、防开放重定向且完整保留长中文搜索状态）**：
+  - **上限依据与边界隔离**：保持 `safeNext(next)` 默认 `512` 字符上限不变（不影响 `/admin/login` 既有安全行为）。针对本路由引入专用有界列表回跳校验，将规范化后的 `pathname + search` 上限定为 **`1024` 字符**（`GET /admin` 允许 `q` 最长 80 字符；80 个 3 字节中文字符经 `URLSearchParams` 百分号编码后至多 `80 × 9 = 720` 字符，叠加 `/admin?status=unpublished&q=&pageSize=100&page=...` 总长约 775 字符，`< 1024` 且留有余量，同时保证重定向响应头有界），原始 `Referer` 预检上限定为 **`2048` 字符**。
+  - **`returnTo` 校验路径**：
+    - 仅当 `b.returnTo` 为 `undefined`/`null` 或空白字符串时视为缺失；若请求体携带非空 `returnTo`（含重复同名字段产生的数组等非字符串篡改值），必须走 `returnTo` 校验并在失败时直接回落 `/admin`，**严禁再回退 `Referer`**。
+    - 合法 `returnTo` 须为字符串、长度 `<= 1024`、以 `/admin` 开头、不含反斜杠或 ASCII 控制字符（`/[\\\x00-\x1f]/`），经 `new URL(value, 'http://site.invalid')` 解析后须满足 `u.origin === 'http://site.invalid'` 且 **`u.pathname === '/admin'`**（仅放行报告列表路径及其查询串，拒绝外链、`//evil.com`、`/\evil.com`、`/admin-evil` 及无关后台子路径），返回 `u.pathname + u.search`。
+  - **`Referer` 回退路径（仅 `returnTo` 缺失或空白时触发）**：
+    - 要求 `req.headers.referer` 为字符串、长度 `<= 2048` 且不含 ASCII 控制字符；经 `new URL(ref, 'http://site.invalid')` 解析。
+    - 若为绝对地址（`http:`/`https:`），须校验其 `host` 与 `siteHost(req)` 或 `req.host` 一致（拒绝跨源 `Referer`，保留同源防护）；若为相对路径，须禁止 `//` 前缀与反斜杠。
+    - 提取 `u.pathname + u.search` 后复用同一 `<= 1024` 且 `u.pathname === '/admin'` 校验，不合法时回落 `/admin`。
 - **参数校验**：仅接受 `b.hot === '1'` 或 `b.hot === '0'`；其他取值（含缺失、数组、非法字符）视为业务错误，写 `error` flash（`无效的热点标记参数`）并 `303` 回跳至已校验的列表地址。
 - **正常路径**：调用 `store.setHot(req.params.id, b.hot === '1', actor(req))`，写入 `ok` flash（`已标记热点：${r.title}` 或 `已取消热点：${r.title}`；若幂等未变化可同样提示当前状态或已生效），`303` 重定向回原列表地址。
 - **失败路径**：在路由内 `try/catch` 捕获 `UserError`（报告不存在 `404`、未上架/草稿 `409`、非法参数 `400`），写入 `error` flash（`e.message`）并 `303` 重定向回原列表地址，不落入只保留 `pathname` 的全局错误处理器；未预期系统异常继续向上抛出交由全局错误处理记录日志并返回 500。
@@ -194,11 +208,11 @@ ALTER TABLE reports ADD COLUMN hot INTEGER NOT NULL DEFAULT 0
 |---|---|---|---|
 | 1 | 后台 `/admin` NEW 展示与 24h 边界 | 单元 + 路由 | 固定 `nowMs` 覆盖 `diff = 0`、23:59:59.999、正好 24:00:00.000、24:00:00.001、未来时间、空值/非法时间、草稿/已下架；路由级验证下架后重新上架不刷新 `published_at`、超过 24 小时后不再显示 NEW |
 | 2 | 前台 `/` 列表、筛选、不继承与不改排序 | 视图 + 路由 | 覆盖默认分组呈现、平铺呈现、`?cat=`、`?tag=`、`?q=` 搜索列表；同组主报告与附属报告互不继承（主有附无、附有主无、双有）；标记热点前后对比 `reports.updated_at` 不变且前台 `/` 与后台 `/admin` 列表条目顺序完全一致 |
-| 3 | 后台 HOT 操作、状态约束、回跳与下架清零 | 服务 + 路由 + 安全 | 仅 `status = 'published'` 显示操作按钮；已上架私密报告可标记且公开↔私密切换保留 `hot`；草稿/已下架无入口且直接 POST 返回 303 + error flash、数据库未改、无新增 `report.hot` 审计；成功与失败均按 `returnTo` 稳定保留 `status`/`q`/`page`/`pageSize`；`returnTo` 缺失时回退 `Referer`（含查询串），篡改 `returnTo` 为外链/伪造地址时强制回退 `/admin`（不回退 `Referer`）；后台与 CLI `/api/v1/reports/:slug/status` 两条下架路径均清零 `hot` 且重上不恢复；未登录 401/302、跨源或无 CSRF 403、multipart 415、非法 `hot` 参数拦截；审计表写入 `report.hot` 且 `/admin/audit` 显示“热点标记”；同值重复提交幂等不写冗余审计 |
+| 3 | 后台 HOT 操作、状态约束、回跳与下架清零 | 服务 + 路由 + 安全 | 仅 `status = 'published'` 显示操作按钮；已上架私密报告可标记且公开↔私密切换保留 `hot`；草稿/已下架无入口且直接 POST 返回 303 + error flash、数据库未改、无新增 `report.hot` 审计；成功与业务失败（草稿/下架/非法 `hot`/不存在）均按 `returnTo` 稳定保留 `status`/`q`/`page`/`pageSize`，**重点覆盖 60–80 字长中文搜索词（编码后 > 512 且 ≤ 1024 字符）结合筛选与分页的成功、失败及 `Referer` 回退场景**；篡改 `returnTo` 为外链、`//evil.com`、`/\evil.com`、控制字符、非 `/admin` 路径、重复字段数组或超长（> 1024）时强制回退 `/admin`（不回退 `Referer`）；跨源 `Referer` 或超长 `Referer`（> 2048）回退 `/admin`；`/admin/login` 的 `safeNext` 默认 512 限制不变；后台与 CLI `/api/v1/reports/:slug/status` 两条下架路径均清零 `hot` 且重上不恢复；未登录 401/302、跨源或无 CSRF 403、multipart 415、非法 `hot` 参数拦截；审计表写入 `report.hot` 且 `/admin/audit` 显示“热点标记”；同值重复提交幂等不写冗余审计 |
 | 4 | 排除位置不展示 NEW/HOT | 视图 + 路由 | 请求或渲染 `/r/:slug`、`/r/:slug/v/:seq`（公开与管理员视图）、`/admin/reports/:id`、首页特色卡片 `.feature`、`/g/:slug`、`/feed.xml`、`/sitemap.xml`、首页 `Accept: text/markdown`，断言不含 `report-new.svg`、`report-hot.svg` 或 `report-badges` |
 | 5 | SVG 资源、并列顺序与资产版本哈希 | 资源 + 视图 + 单元 | 请求 `/static/img/report-new.svg` 与 `report-hot.svg` 返回 `200`、`image/svg+xml`、`immutable` 缓存头；内容不含 `<script>`、`var(` 或外链 URL；输出为 `<img>` 标签含 `alt="新发布"`/`alt="热门报告"`、明确宽高、`?v=${assetVer}` 且非纯文字/emoji；双标识同时满足时断言 `report-new.svg` 位置严格先于 `report-hot.svg`；临时目录调用 `computeAssetVersion()` 验证修改 `img/` 文件内容后哈希变化 |
 | 6 | 零缓存刷新、零订阅邮件与即时生效 | 集成 | 注入 mock `cloudflareFetch` 与活跃订阅者，标记/取消热点并 `await app.cloudflareCache.drain()` 后断言 0 次 Cloudflare purge 请求、0 条 `cloudflare.purge.auto` 审计、0 条新增 `mail_outbox` 记录；紧接的 `GET /` 与 `GET /admin` 立即反映最新标识 |
-| 7 | 数据库迁移 v31 兼容性 | 迁移 | 构造 v30 存量数据库（含存量已上架报告）后经 `openDb` 升级至 v31，断言 `meta.schema_version` 推进为 `31`、存量报告 `hot === 0`、直接写入 `hot = 2` 触发 CHECK 约束错误 |
+| 7 | 数据库迁移 v31 与既有迁移链兼容性 | 迁移 | 复用 `test/helpers/undo-migrations.js` 新增的 `undoV31(db)` + `schema_version = '30'` 构造 v30 存量数据库（含存量已上架/草稿/下架报告），经 `openDb` 升级至 v31 后断言 `meta.schema_version === '31'`、存量报告 `hot === 0`、写入 `hot = 2` 触发 CHECK 约束错误；验证 `undoV30` 调用 `undoV31` 后，既有 `test/topics.test.js`（v6/v7/v29 起点）、`test/subscriptions.test.js`（v16 起点）、`test/short-links.test.js`（v17 起点）、`test/discussion-models.test.js`（v19 起点）与 `test/deploy.test.js`、`test/briefings.test.js` 等全部最新版本断言同步至 `'31'` 且全量通过 |
 
 CI 全量验证命令（由代码阶段 CI 流水线执行）：`npm test`、`npm run check:sensitive`、`npm run check:pre-merge`。
 
@@ -216,7 +230,8 @@ CI 全量验证命令（由代码阶段 CI 流水线执行）：`npm test`、`np
 |---|---|
 | 并发下架与标记热点竞争导致已下架报告残留 `hot = 1` | `store.setHot` 与 `store.setStatus` 均在 `db.tx`（`BEGIN IMMEDIATE`）内串行校验并更新；展示层 `isHotReport` 再次要求 `status === 'published'` 双重兜底 |
 | 标热点误改 `updated_at` 造成后台列表重排 | `setHot` SQL 仅更新 `hot` 列，配合回归测试锁定 `updated_at` 与列表顺序不变 |
-| 失败回跳落入全局错误处理器丢失查询串 | `POST /admin/reports/:id/hot` 路由内显式捕获 `UserError`，按经 `safeNext` 校验的 `returnTo`（或回退 `Referer`/`/admin`）携带 flash 进行 303 重定向 |
+| 失败回跳丢失查询串或长中文搜索词被 512 上限截断 | `POST /admin/reports/:id/hot` 路由内显式捕获 `UserError`，采用 `1024` 字符上限（原始 `Referer` `2048` 字符）且限定同源与 `pathname === '/admin'` 的专用有界列表回跳校验，成功与失败均完整保留筛选、长中文搜索词与分页参数 |
+| v31 追加破坏既有历史迁移测试 | 在 `test/helpers/undo-migrations.js` 新增 `undoV31` 并接入 `undoV30` 逆迁移链，同步全仓最新版本断言至 `'31'` 且保留历史起点语义 |
 | 图标更新后因一年 `immutable` 缓存导致浏览器显示旧图 | `computeAssetVersion()` 纳入 `public/img/`，所有引用统一附带 `?v=${assetVer}` |
 | 外部 `<img>` SVG 在暗色背景融合或跨系统字体偏移 | SVG 使用自包含渐变底色、高对比描边与纯矢量路径字形，不依赖 CSS 变量或系统字体 |
 | 表单重复提交或 multipart 绕过 CSRF | 后台现有表单防连点脚本 + 路由级 `rejectMultipart`（415）+ `setHot` 幂等跳过同值写库与审计 |
@@ -240,15 +255,15 @@ CI 全量验证命令（由代码阶段 CI 流水线执行）：`npm test`、`np
 
 预计总改动约 600–900 行（含 SVG 资源、测试与文档），边界清晰、高度内聚，**单个 Code PR 即可完成交付**。建议按以下 5 个可独立核验的小步顺序提交：
 
-1. **数据迁移与服务层**：`src/db.js` 追加 v31 迁移；`src/services/store.js` 新增 `setHot` 并在 `setStatus` 下架分支清零 `hot`。
+1. **数据迁移、逆迁移测试链与服务层**：`src/db.js` 追加 v31 迁移；`test/helpers/undo-migrations.js` 新增 `undoV31` 并接入 `undoV30`；同步 `test/deploy.test.js`、`test/topics.test.js`、`test/subscriptions.test.js`、`test/short-links.test.js`、`test/discussion-models.test.js`、`test/briefings.test.js`（及代码阶段全量扫描确认的其他测试）中的最新 `schema_version` 断言至 `'31'`；`src/services/store.js` 新增 `setHot` 并在 `setStatus` 下架分支清零 `hot`。
 2. **SVG 图标与版本哈希**：新增 `public/img/report-new.svg` 与 `public/img/report-hot.svg`；`src/app.js` 导出 `computeAssetVersion(publicDir)` 并纳入 `public/img/`。
 3. **共用组件、视图与样式**：新增 `src/views/report-badges.js`；更新 `src/views/public.js`（`homePage`、`entryRow`、`attachedBlock`）、`src/views/admin.js`（`dashboardPage`、`AUDIT_LABEL`）、`public/css/site.css`、`public/css/admin.css`。
-4. **后台路由接入**：`src/app.js` 新增 `POST /admin/reports/:id/hot`（鉴权、CSRF、`rejectMultipart`、`returnTo` 校验与 `UserError` 路由内回跳）。
-5. **回归测试、文档与版本同步**：新增 `test/report-badges.test.js` 并补充既有视图/缓存测试；同步 `docs/usage.md`、`docs/deployment.md`（及按需 `docs/development.md`）、`README.md`、`CHANGELOG.md`、`package.json`、`package-lock.json` 至 `v1.78.0`，运行 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge`。
+4. **后台路由接入**：`src/app.js` 新增 `POST /admin/reports/:id/hot`（鉴权、CSRF、`rejectMultipart`、`1024`/`2048` 有界列表回跳校验、同源 `Referer` 回退与 `UserError` 路由内回跳）。
+5. **回归测试、文档与版本同步**：新增 `test/report-badges.test.js`（含复用 `undoV31` 的 v31 迁移用例与 60–80 字长中文搜索词成功/失败/`Referer` 回跳用例）并补充既有视图/缓存测试；同步 `docs/usage.md`、`docs/deployment.md`（及按需 `docs/development.md`）、`README.md`、`CHANGELOG.md`、`package.json`、`package-lock.json` 至 `v1.78.0`，运行 `npm test`、`npm run check:sensitive`、`npm run check:pre-merge`。
 
 ## 8. 留待代码阶段验证的实现决策（Deferred to Code）
 
 - **SVG 视觉细节**：两枚 SVG 的具体画布尺寸/viewBox 比例（如 46×18、48×18 或相近紧凑比例）、渐变色阶、内描边透明度与矢量路径坐标（须满足 16–18px 清晰可辨、亮暗双主题高对比、含图形与艺术字且无 `<text>` 系统字体依赖）。
 - **按钮视觉强调**：后台列表“取消热点”按钮是否沿用 `.btn.sm` 或增加轻微配色/边框区分，保持与现有行内操作按钮风格一致。
-- **局部辅助函数封装**：`POST /admin/reports/:id/hot` 的 `returnTo` 与 `Referer` 解析逻辑是否抽为模块内小型 helper（如 `resolveAdminListReturnTo`）以及非核心提示文案措辞。
+- **局部辅助函数封装**：`POST /admin/reports/:id/hot` 的有界列表回跳校验是抽为独立 helper（如 `safeAdminListReturnTo` / `resolveAdminListReturnTo`）还是为 `safeNext` 增加默认 `512` 的可选长度参数配合 `pathname === '/admin'` 约束，以及非核心提示文案措辞（须严格满足 §4.4 的 `1024`/`2048` 边界、同源与篡改不回退 `Referer` 契约）。
 - **测试文件组织**：回归测试全部集中于 `test/report-badges.test.js`，或将视图/缓存零副作用用例分摊至 `test/views.test.js` 与 `test/cloudflare-cache.test.js`。
