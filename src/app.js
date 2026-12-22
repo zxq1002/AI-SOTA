@@ -585,8 +585,15 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
 
   app.get('/about', async (req, reply) => {
     const { active, inventory } = discussionModels.info();
-    const modelNames = Object.fromEntries(active.rows.map((row) => [row.id,
-      inventory?.providers[row.provider]?.models.find((m) => m.id === row.model)?.name || '']));
+    const catalogName = (runner, model) => inventory?.providers?.[runner]?.models?.find((m) => m.id === model)?.name || '';
+    const modelNames = Object.fromEntries((active.rows || []).map((row) => [row.id,
+      catalogName(row.provider, row.model)]));
+    if (active.protocol === 2 && active.bindings) {
+      for (const [id, ref] of [['host', active.host?.bindingRef], ['final-review', active.finalReview?.bindingRef]]) {
+        const binding = ref ? active.bindings[ref] : null;
+        if (binding) modelNames[id] = catalogName(binding.runnerType, binding.modelId) || binding.modelId || '';
+      }
+    }
     return sendHtml(reply, pub.aboutPage({ counts: store.publicCounts(), isAdmin: !!req.admin, assetVer, modelConfig: active, modelNames }));
   });
 

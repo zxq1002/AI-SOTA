@@ -992,6 +992,121 @@ test('默认等价配置按内容展示，目录显示名转义且强度使用�
   assert.doesNotMatch(primary, /Claude Sonnet 5.5/, '未知新型号不能误用原默认显示名');
 });
 
+test('关于页按生效 v2 配置联动 Runner、投票策略与执行角色，空强度不渲染且文案不矛盾', async () => {
+  const { defaultsV2, attachRowsProjection } = await import('../src/services/discussion-models.js');
+  const active = defaultsV2();
+  const refOf = (id) => id === 'host' ? active.host.bindingRef
+    : id === 'final-review' ? active.finalReview.bindingRef
+    : active.council.seats.find((s) => s.id === id).bindingRef;
+  Object.assign(active.bindings[refOf('primary-chair')], { runnerType: 'opencode', modelId: 'opencode-go/glm-5.3', effort: null });
+  Object.assign(active.bindings[refOf('verifier')], { runnerType: 'opencode', modelId: 'opencode-go/deepseek-v4.1-flash', effort: null });
+  active.council.seats.find((s) => s.id === 'verifier').votingPolicy = 'ordinary_required';
+  Object.assign(active.bindings[refOf('host')], { effort: null });
+  attachRowsProjection(active);
+  const page = String(aboutPage({
+    counts: { byCat: {} }, modelConfig: active,
+    modelNames: { verifier: 'DeepSeek V4.1 Flash', host: '<Host Display>', 'final-review': 'Final Review Display' },
+  }));
+  const cards = [...page.matchAll(/<article class="member"[\s\S]*?<\/article>/g)].map((m) => m[0]);
+  assert.equal(cards.length, 5, '执行角色不混入五席成员卡片');
+  assert.match(cards[0], /<span class="name">OpenCode<\/span>/);
+  assert.ok(cards[0].includes('style="--c:var(--opencode)"'));
+  assert.ok(cards[0].includes('opencode-go/glm-5.3'));
+  assert.ok(!cards[0].includes('推理强度：'), 'effort 为空时省略推理强度行');
+  assert.ok(!cards[0].includes('null'));
+  assert.ok(cards[1].includes('强表决'));
+  assert.ok(cards[2].includes('普通票·可选'));
+  assert.ok(cards[3].includes('普通票·必需交付'));
+  assert.ok(!cards[3].includes('独立投票'));
+  assert.ok(cards[3].includes('DeepSeek V4.1 Flash'));
+  assert.ok(cards[3].includes('必需交付'));
+  assert.ok(!cards[3].includes('阻塞项同样须修复'));
+  assert.ok(cards[4].includes('不计票'));
+  assert.ok(!page.includes('核验席或质疑席指出的阻塞项'));
+  assert.match(page, /必需交付席位缺席/);
+  assert.match(page, /强表决席的阻塞项与普通票·必需交付席的必需交付全部闭环后/);
+  assert.ok(!page.includes('默认席位与提供方固定'));
+  assert.ok(page.includes('每个议题开始时冻结版本'));
+  const exec = page.match(/<section class="section" id="execution-roles">[\s\S]*?<\/section>/)?.[0];
+  assert.ok(exec, '展示独立执行角色区');
+  assert.ok(!exec.includes('class="member"'));
+  const execCards = [...exec.matchAll(/<article class="exec-role"[\s\S]*?<\/article>/g)].map((m) => m[0]);
+  assert.equal(execCards.length, 2);
+  assert.ok(execCards[0].includes('&lt;Host Display&gt;'));
+  assert.ok(!execCards[0].includes('<Host Display>'));
+  assert.ok(!execCards[0].includes('推理强度：'));
+  assert.ok(execCards[0].includes('阶段宿主'));
+  assert.ok(execCards[0].includes('不参与五席投票'));
+  assert.ok(execCards[1].includes('Final Review Display'));
+  assert.ok(execCards[1].includes('推理强度：高'));
+  assert.ok(execCards[1].includes('独立终审'));
+});
+
+test('关于页 changed 识别 Runner 变化，缺少 provider 不误判，顾问描述仅随自身变化替换', async () => {
+  const { MODEL_ROWS } = await import('../src/services/discussion-models.js');
+  const rows = () => MODEL_ROWS.map((r) => ({ ...r }));
+  const cardsOf = (page) => [...page.matchAll(/<article class="member"[\s\S]*?<\/article>/g)].map((m) => m[0]);
+
+  // 仅 Runner/提供方变化也应切换到通用文案并更新名称与配色
+  const runnerChange = { id: 'runner-change', rows: rows().map((r) => r.id === 'skeptic' ? { ...r, provider: 'opencode' } : r) };
+  let page = String(aboutPage({ counts: { byCat: {} }, modelConfig: runnerChange }));
+  let cards = cardsOf(page);
+  assert.match(cards[1], /<span class="name">OpenCode<\/span>/);
+  assert.ok(cards[1].includes('style="--c:var(--opencode)"'));
+  assert.doesNotMatch(page, /Three model families/);
+  assert.ok(!page.includes('默认席位与提供方固定'));
+
+  // 缺少 provider 的旧版/最小 fixture 不误判变更
+  const noProvider = { id: 'legacy', rows: rows().map(({ provider, ...r }) => ({ ...r })) };
+  page = String(aboutPage({ counts: { byCat: {} }, modelConfig: noProvider }));
+  assert.match(page, /Three model families/);
+  assert.ok(page.includes('默认席位与提供方固定'));
+
+  // 其他席位变化不替换顾问席默认描述
+  const skepticChange = { id: 'skeptic-change', rows: rows().map((r) => r.id === 'skeptic' ? { ...r, model: 'gpt-6-sol' } : r) };
+  page = String(aboutPage({ counts: { byCat: {} }, modelConfig: skepticChange }));
+  cards = cardsOf(page);
+  assert.ok(cards[2].includes('运行 Gemini'));
+  assert.doesNotMatch(page, /Three model families/);
+
+  // effort === null 不渲染空强度也不单独触发变更
+  const nullEffort = { id: 'null-effort', rows: rows().map((r) => r.id === 'primary-chair' ? { ...r, effort: null } : r) };
+  page = String(aboutPage({ counts: { byCat: {} }, modelConfig: nullEffort }));
+  cards = cardsOf(page);
+  assert.match(page, /Three model families/);
+  assert.ok(!cards[0].includes('推理强度：'));
+  assert.ok(!cards[0].includes('null'));
+
+  // v1 或缺少 bindings 时安全回退，不展示执行角色
+  page = String(aboutPage({ counts: { byCat: {} }, modelConfig: { id: 'v1', protocol: 1, rows: rows() } }));
+  assert.ok(!page.includes('id="execution-roles"'));
+  assert.ok(!page.includes('class="exec-role"'));
+  page = String(aboutPage({ counts: { byCat: {} }, modelConfig: { id: 'v2-no-bindings', protocol: 2, rows: rows() } }));
+  assert.ok(!page.includes('id="execution-roles"'));
+  assert.ok(!page.includes('class="exec-role"'));
+});
+
+test('默认等价 v2 配置保留默认文案与友好模型名，OpenCode 配色在三处主题变量中均已定义', async () => {
+  const { defaultsV2, attachRowsProjection } = await import('../src/services/discussion-models.js');
+  const active = defaultsV2();
+  attachRowsProjection(active);
+  const page = String(aboutPage({ counts: { byCat: {} }, modelConfig: active }));
+  assert.match(page, /Three model families/);
+  assert.ok(page.includes('默认席位与提供方固定'));
+  assert.ok(page.includes('Claude Sonnet 5.5'));
+  assert.ok(page.includes('GPT-6 Sol'));
+  assert.ok(page.includes('推理强度：中'));
+  assert.ok(page.includes('阶段宿主'));
+  assert.ok(page.includes('独立终审'));
+  const css = readFileSync(new URL('../public/css/site.css', import.meta.url), 'utf8');
+  const rootBlock = css.match(/:root \{([\s\S]*?)\n\}/)?.[1] || '';
+  const darkBlock = css.match(/:root\[data-theme="dark"\] \{([\s\S]*?)\n\}/)?.[1] || '';
+  const mediaBlock = css.match(/@media \(prefers-color-scheme: dark\) \{([\s\S]*?)\n  \}\n\}/)?.[1] || '';
+  for (const [name, block] of [[':root', rootBlock], ['手动暗色', darkBlock], ['系统暗色', mediaBlock]]) {
+    assert.match(block, /--opencode:\s*#[0-9a-fA-F]{3,8};/, `${name} 定义 --opencode`);
+  }
+});
+
 test('关于页视频介绍：点击才加载、带封面与文字稿，引用的文件存在于静态目录', async () => {
   const { GROUP } = await import('../src/content/group.js');
   const page = String(aboutPage({ counts: { byCat: {} } }));
