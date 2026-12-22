@@ -12,12 +12,16 @@ import { reportTypeLabel } from '../services/topics.js';
 const pidUrl = (t) => `/topics/${encodeURIComponent(t.public_id)}`;
 const queueScope = () => html`<p class="muted-line">排队位次包含后台报告审议任务；这些任务的详情不在前台展示。</p>`;
 
-// 议题状态（前后台统一口径）：已完成且报告已上架显示“已上架”，已下架显示“已下架”，
-// 无关联报告或报告仍为待上架草稿显示“已完成，待上架”
+// 议题状态（前后台统一口径）：已完成且报告已上架显示“已上架”，已下架显示“已下架”；
+// 关联报告（含待上架草稿）优先于废弃标记；无关联报告且管理员丢弃待审稿后显示“已废弃”，
+// 其余无关联报告显示“已完成，待上架”。
 export function topicStatus(t) {
   if (t.status === 'completed' && t.report_status === 'published') return { key: 'published', label: '已上架' };
   if (t.status === 'completed' && t.report_status === 'unpublished') return { key: 'unpublished', label: '已下架' };
-  if (t.status === 'completed') return { key: 'completed', label: '已完成，待上架' };
+  if (t.status === 'completed') {
+    if (!t.report_id && !t.report_status && t.draft_discarded_at) return { key: 'discarded', label: '已废弃' };
+    return { key: 'completed', label: '已完成，待上架' };
+  }
   return { key: t.status, label: TOPIC_STATUS[t.status] || t.status };
 }
 
@@ -287,7 +291,9 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, e
       <h2>议题说明</h2>
       <div class="topic-body">${topic.body}</div>
       ${topic.kind !== 'interpretation' && topic.report_body_max_words != null ? html`<p class="desc">报告正文最多 ${topic.report_body_max_words} 字（附录不计）。</p>` : ''}
-      ${topic.kind === 'interpretation' ? html`<p class="desc">成稿提交后由管理员审核上架；审核通过后此处提供正式阅读入口。</p>` : ''}
+      ${topic.kind === 'interpretation' ? html`<p class="desc">${s.key === 'discarded'
+        ? '待审稿已废弃，当前未上架。'
+        : '成稿提交后由管理员审核上架；审核通过后此处提供正式阅读入口。'}</p>` : ''}
     </section>
     ${rejectBlock(topic, deadline, canResubmit)}
     ${error && !canResubmit ? html`<div class="error-msg" role="alert">${error}</div>` : ''}
@@ -300,7 +306,9 @@ export function topicDetailPage({ topic, events, position, resultHtml, notice, e
       <h2>讨论结果${topic.result_title ? html`：${topic.result_title}` : ''}</h2>
       ${s.key === 'unpublished'
         ? html`<p class="muted-line">报告已下架，以下内容仅对提交人可见；重新上架后才对读者公开。</p>`
-        : s.key !== 'published' ? html`<p class="muted-line">报告尚未上架，以下内容仅对提交人可见；上架前管理员会按脱敏规则审核。</p>` : ''}
+        : s.key === 'discarded'
+          ? html`<p class="muted-line">待审稿已废弃，当前未上架，以下内容仅对提交人可见。</p>`
+          : s.key !== 'published' ? html`<p class="muted-line">报告尚未上架，以下内容仅对提交人可见；上架前管理员会按脱敏规则审核。</p>` : ''}
       <article class="prose">${raw(resultHtml)}</article>
     </section>` : ''}
   </div>

@@ -1353,6 +1353,23 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
   }
 
   // ---------- 待审稿 ----------
+  // 草稿 meta 中的议题关联身份：仅接受非再审议草稿，且同时具备有效正整数 topicId 与非空 topicPublicId；
+  // 存在 topicKind 时只允许 discussion / interpretation，缺失时由 SQL 的 kind 条件兜底，绝不猜测 report_review。
+  const DRAFT_TOPIC_KINDS = new Set(['discussion', 'interpretation']);
+  function draftTopicRef(meta) {
+    if (!meta || typeof meta !== 'object' || meta.reportReview) return null;
+    const rawId = meta.topicId;
+    const id = typeof rawId === 'number' ? rawId
+      : (typeof rawId === 'string' && /^\d+$/.test(rawId) ? Number(rawId) : NaN);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    if (typeof meta.topicPublicId !== 'string' || !meta.topicPublicId) return null;
+    if (meta.topicKind === undefined || meta.topicKind === null || meta.topicKind === '') {
+      return { id, pid: meta.topicPublicId, kind: null };
+    }
+    if (typeof meta.topicKind !== 'string' || !DRAFT_TOPIC_KINDS.has(meta.topicKind)) return null;
+    return { id, pid: meta.topicPublicId, kind: meta.topicKind };
+  }
+
   function draftView(row) {
     if (!row) return null;
     const meta = JSON.parse(row.meta);
@@ -1389,67 +1406,81 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
       const t2 = extractMeta(text, sourceName || '', { history: historyOptions(target) });
       m = { ...m, label: t2.label, docDate: t2.docDate, summary: t2.summary };
     }
-    const meta = {
-      title: maskText(overrides.title || m.title),
-      summary: maskText(overrides.summary || m.summary),
-      label: m.label,
-      docDate: m.docDate,
-      sourceKey: target ? target.source_key : m.sourceKey,
-      slug: target ? target.slug : (overrides.slug ? slugify(overrides.slug) : m.slug),
-      category: normCategory(overrides.category) || (target ? target.category : (normCategory(m.category) || fallbackCategory())),
-      // 标签优先级：上传时指定 > 已有报告的标签 > 正文 front matter > 按内容建议
-      tags: overrides.tags !== undefined ? normTags(overrides.tags)
-        : (target && target.tags ? target.tags : normTags(m.tags.length ? m.tags : suggestTags(m.title, text, { extra: extraTags }))),
-      visibility: ['public', 'private'].includes(overrides.visibility) ? overrides.visibility : (target ? target.visibility : 'public'),
-      sourceSha: sha256(text),
-      // 发布时指定的关联分组（名称或标识），提交时加入；没有则新建
-      group: overrides.group ? String(overrides.group).trim().slice(0, 80) : undefined,
-      groupOrder: overrides.groupOrder ? Number(overrides.groupOrder) : undefined,
-      groupPrimary: overrides.groupPrimary ? true : undefined,
-      topicId: overrides.topicId ? Number(overrides.topicId) : undefined,
-      reportReview: overrides.reportReview ? true : undefined,
-      topicPublicId: overrides.topicPublicId || undefined,
-      topicKind: overrides.topicKind ? String(overrides.topicKind).slice(0, 40) : undefined,
-      interpretationSourceUrlNorm: overrides.interpretationSourceUrlNorm
-        ? String(overrides.interpretationSourceUrlNorm).slice(0, 2048) : undefined,
-      formatCheck: overrides.formatCheck && typeof overrides.formatCheck === 'object' ? overrides.formatCheck : undefined,
-      // 命令行 --no-notify：转入审核时作为审核页“通知订阅者”勾选框的默认值
-      notify: overrides.notify === false ? false : undefined,
-      // 审核页“提交方式”默认选暂存；stageOf 为修改来源的暂存版本，提交时核对它仍是最新版本
-      stage: overrides.stage ? true : undefined,
-      stageOf: overrides.stageOf ? Number(overrides.stageOf) : undefined,
-      stageState: overrides.stageState || undefined,
-      // 内联图渲染资格：默认禁用；仅后台上传/粘贴经校验后显式授予，派生草稿按源版本继承。
-      allowDataImages: origin === 'web'
-        ? (deferInlineCheck ? overrides.allowDataImages === true : true)
-        : false,
-      // MCP 通道草稿：待审查重去重键与待审原因（PR3 的发布工具写入，终态记录于 report_mcp_draft_outcomes）
-      mcpClientId: mcp?.clientId ? String(mcp.clientId).slice(0, 256) : undefined,
-      mcpSourceSha: mcp ? sha256(text) : undefined,
-      mcpReason: mcp?.reason ? String(mcp.reason).slice(0, 40) : undefined,
-    };
-    const id = randomBytes(9).toString('base64url');
-    const t = now();
-    // 查重键与写入列同源：MCP 草稿的 created_by 固定为客户端标识（与 dedup 查询列一致，避免 PR3 传不同 actor 时查重失效）
-    const createdBy = mcp?.clientId ? String(mcp.clientId).slice(0, 256) : (actor || null);
-    // MCP 待审查重：同一客户端提交相同内容且仍有待审草稿时，返回原草稿（幂等回执，不重复建稿、不重复通知）
-    if (mcp?.clientId) {
-      for (const row of db.all(
-        "SELECT * FROM drafts WHERE origin = 'mcp' AND created_by = :client ORDER BY created_at DESC LIMIT 50",
-        { client: createdBy },
-      )) {
-        if (JSON.parse(row.meta).mcpSourceSha === meta.mcpSourceSha) {
-          const existing = draftView(row);
-          return { ...existing, duplicate: true, mcp_reason: JSON.parse(row.meta).mcpReason || null };
+    // 数据库写入阶段纳入事务：新草稿、关联议题清标与审计原子提交，任一步失败整体回滚。
+    return db.tx(() => {
+      const meta = {
+        title: maskText(overrides.title || m.title),
+        summary: maskText(overrides.summary || m.summary),
+        label: m.label,
+        docDate: m.docDate,
+        sourceKey: target ? target.source_key : m.sourceKey,
+        slug: target ? target.slug : (overrides.slug ? slugify(overrides.slug) : m.slug),
+        category: normCategory(overrides.category) || (target ? target.category : (normCategory(m.category) || fallbackCategory())),
+        // 标签优先级：上传时指定 > 已有报告的标签 > 正文 front matter > 按内容建议
+        tags: overrides.tags !== undefined ? normTags(overrides.tags)
+          : (target && target.tags ? target.tags : normTags(m.tags.length ? m.tags : suggestTags(m.title, text, { extra: extraTags }))),
+        visibility: ['public', 'private'].includes(overrides.visibility) ? overrides.visibility : (target ? target.visibility : 'public'),
+        sourceSha: sha256(text),
+        // 发布时指定的关联分组（名称或标识），提交时加入；没有则新建
+        group: overrides.group ? String(overrides.group).trim().slice(0, 80) : undefined,
+        groupOrder: overrides.groupOrder ? Number(overrides.groupOrder) : undefined,
+        groupPrimary: overrides.groupPrimary ? true : undefined,
+        topicId: overrides.topicId ? Number(overrides.topicId) : undefined,
+        reportReview: overrides.reportReview ? true : undefined,
+        topicPublicId: overrides.topicPublicId || undefined,
+        topicKind: overrides.topicKind ? String(overrides.topicKind).slice(0, 40) : undefined,
+        interpretationSourceUrlNorm: overrides.interpretationSourceUrlNorm
+          ? String(overrides.interpretationSourceUrlNorm).slice(0, 2048) : undefined,
+        formatCheck: overrides.formatCheck && typeof overrides.formatCheck === 'object' ? overrides.formatCheck : undefined,
+        // 命令行 --no-notify：转入审核时作为审核页“通知订阅者”勾选框的默认值
+        notify: overrides.notify === false ? false : undefined,
+        // 审核页“提交方式”默认选暂存；stageOf 为修改来源的暂存版本，提交时核对它仍是最新版本
+        stage: overrides.stage ? true : undefined,
+        stageOf: overrides.stageOf ? Number(overrides.stageOf) : undefined,
+        stageState: overrides.stageState || undefined,
+        // 内联图渲染资格：默认禁用；仅后台上传/粘贴经校验后显式授予，派生草稿按源版本继承。
+        allowDataImages: origin === 'web'
+          ? (deferInlineCheck ? overrides.allowDataImages === true : true)
+          : false,
+        // MCP 通道草稿：待审查重去重键与待审原因（PR3 的发布工具写入，终态记录于 report_mcp_draft_outcomes）
+        mcpClientId: mcp?.clientId ? String(mcp.clientId).slice(0, 256) : undefined,
+        mcpSourceSha: mcp ? sha256(text) : undefined,
+        mcpReason: mcp?.reason ? String(mcp.reason).slice(0, 40) : undefined,
+      };
+      const id = randomBytes(9).toString('base64url');
+      const t = now();
+      // 查重键与写入列同源：MCP 草稿的 created_by 固定为客户端标识（与 dedup 查询列一致，避免 PR3 传不同 actor 时查重失效）
+      const createdBy = mcp?.clientId ? String(mcp.clientId).slice(0, 256) : (actor || null);
+      // MCP 待审查重：同一客户端提交相同内容且仍有待审草稿时，返回原草稿（幂等回执，不重复建稿、不重复通知）
+      if (mcp?.clientId) {
+        for (const row of db.all(
+          "SELECT * FROM drafts WHERE origin = 'mcp' AND created_by = :client ORDER BY created_at DESC LIMIT 50",
+          { client: createdBy },
+        )) {
+          const rowMeta = JSON.parse(row.meta);
+          if (rowMeta.mcpSourceSha === meta.mcpSourceSha) {
+            const existing = draftView(row);
+            return { ...existing, duplicate: true, mcp_reason: rowMeta.mcpReason || null };
+          }
         }
       }
-    }
-    db.run(`INSERT INTO drafts(id, source_name, raw, meta, target_report_id, origin, created_at, updated_at, created_by)
-      VALUES(:id, :sourceName, :raw, :meta, :target, :origin, :t, :t, :actor)`, {
-      id, sourceName: sourceName || null, raw: text, meta: JSON.stringify(meta), target: target ? target.id : null, origin, t, actor: createdBy,
+      db.run(`INSERT INTO drafts(id, source_name, raw, meta, target_report_id, origin, created_at, updated_at, created_by)
+        VALUES(:id, :sourceName, :raw, :meta, :target, :origin, :t, :t, :actor)`, {
+        id, sourceName: sourceName || null, raw: text, meta: JSON.stringify(meta), target: target ? target.id : null, origin, t, actor: createdBy,
+      });
+      // 新建关联草稿（含管理员重新送审、执行器完成建稿等路径）清除该议题的待审稿废弃标记；
+      // 无关联议题、report_review 或身份/类型不匹配时不影响任何议题。
+      const ref = draftTopicRef(meta);
+      if (ref) {
+        db.run(`UPDATE topics SET draft_discarded_at = NULL, updated_at = :t
+          WHERE id = :id AND public_id = :pid
+            AND kind IN ('discussion', 'interpretation')
+            AND (:kind IS NULL OR kind = :kind)
+            AND draft_discarded_at IS NOT NULL`, { t, id: ref.id, pid: ref.pid, kind: ref.kind });
+      }
+      audit(actor, 'draft.create', sourceName || id, { origin, target: target ? target.slug : null });
+      return draftView(db.get('SELECT * FROM drafts WHERE id = :id', { id }));
     });
-    audit(actor, 'draft.create', sourceName || id, { origin, target: target ? target.slug : null });
-    return draftView(db.get('SELECT * FROM drafts WHERE id = :id', { id }));
   }
 
   function getDraft(id) {
@@ -1475,16 +1506,39 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
   }
 
   function deleteDraft(id, actor) {
-    const d = db.get('SELECT source_name, meta, origin FROM drafts WHERE id = :id', { id });    db.run('DELETE FROM drafts WHERE id = :id', { id });
-    if (d) {
+    // 读取、删除、审计、MCP 终态与议题废弃标记在同一事务内原子提交，任一步失败全部回滚。
+    db.tx(() => {
+      const d = db.get('SELECT source_name, meta, origin FROM drafts WHERE id = :id', { id });
+      if (!d) return;
+      db.run('DELETE FROM drafts WHERE id = :id', { id });
+      let meta = null;
+      let mcpClient = null;
+      try {
+        const parsed = JSON.parse(d.meta);
+        if (parsed && typeof parsed === 'object') meta = parsed;
+        mcpClient = d.origin === 'mcp' ? (meta?.mcpClientId || null) : null;
+      } catch { meta = null; mcpClient = null; }
       audit(actor, 'draft.discard', d.source_name || id);
       // MCP 待审草稿终态：丢弃与发布一样留痕，轮询方据此区分两种结局而不是 404
-      let mcpClient = null;
-      try { mcpClient = d.origin === 'mcp' ? JSON.parse(d.meta).mcpClientId : null; } catch { mcpClient = null; }
       if (mcpClient)
         db.run(`INSERT OR REPLACE INTO report_mcp_draft_outcomes(draft_id, state, report_id, slug, at, client)
           VALUES(:id, 'discarded', NULL, NULL, :t, :client)`, { id: String(id), t: now(), client: mcpClient });
-    }
+      const ref = draftTopicRef(meta);
+      if (!ref) return;
+      const t = now();
+      // 仅对满足身份（id + public_id）、类型、已完成且未关联报告的议题标记废弃；
+      // 剩余关联待审稿检查与 v30 历史回填口径一致，避免同一议题仍有多份草稿时误显示“已废弃”。
+      db.run(`UPDATE topics SET draft_discarded_at = :t, updated_at = :t
+        WHERE id = :id AND public_id = :pid
+          AND kind IN ('discussion', 'interpretation')
+          AND (:kind IS NULL OR kind = :kind)
+          AND status = 'completed' AND report_id IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM drafts r
+            WHERE CASE WHEN json_valid(r.meta) THEN CAST(json_extract(r.meta, '$.topicId') AS INTEGER) END = topics.id
+              AND CASE WHEN json_valid(r.meta) THEN json_extract(r.meta, '$.topicPublicId') END = topics.public_id
+          )`, { t, id: ref.id, pid: ref.pid, kind: ref.kind });
+    });
   }
 
   /**
@@ -1659,8 +1713,8 @@ export function createStore(db, { localConfig = {}, maxUploadMB = 15, onReportMu
         const gid = g ? g.id : saveGroup({ title: meta.group }, actor);
         groupChanged = applyReportGroup(report.id, gid, meta.groupOrder, actor, { primary: !!meta.groupPrimary });
       }
-      // 来自讨论议题的终稿：关联议题与产出的具体版本，前台议题页据此显示上架后的报告，版本表据此精确溯源
-      if (topic) db.run('UPDATE topics SET report_id = :rid, report_version_id = :vid, updated_at = :t WHERE id = :id AND public_id = :pid',
+      // 来自讨论议题的终稿：关联议题与产出的具体版本，并在同一事务内清除待审稿废弃标记
+      if (topic) db.run('UPDATE topics SET report_id = :rid, report_version_id = :vid, draft_discarded_at = NULL, updated_at = :t WHERE id = :id AND public_id = :pid',
         { rid: report.id, vid: version.id, t, id: topic.id, pid: savedMeta.topicPublicId });
       db.run('DELETE FROM drafts WHERE id = :id', { id: row.id });
       // MCP 待审草稿终态：审核结束后 drafts 行删除，凭 draft_id 轮询的 Agent 仍可查到归属。

@@ -1117,6 +1117,7 @@ body.toc-resizing { cursor: col-resize; user-select: none; }
 .topic-status.st-discussing { background: var(--accent-soft); color: var(--accent); }
 .topic-status.st-discussing::before { content: ""; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: currentColor; animation: topic-pulse 1.6s ease-in-out infinite; }
 .topic-status.st-completed, .topic-status.st-published { background: var(--accent-soft); color: var(--accent); }
+.topic-status.st-discarded { background: var(--surface-2); color: var(--muted); }
 .topic-status.st-failed, .topic-status.st-rejected { background: var(--danger-soft); color: var(--danger); }
 @keyframes topic-pulse { 50% { opacity: .3; } }
 @media (prefers-reduced-motion: reduce) { .topic-status.st-discussing::before { animation: none; } }

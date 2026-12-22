@@ -515,7 +515,8 @@ export function createTopicStore(db, { audit, discussionModels }) {
   // ---------- 前台列表 ----------
   function listPublic() {
     return db.all(`SELECT t.id, t.public_id, t.title, t.email, t.status, t.kind, t.created_at, t.queued_at, t.started_at, t.finished_at,
-        t.progress, r.slug AS report_slug, r.status AS report_status, r.visibility AS report_visibility
+        t.progress, t.report_id, t.draft_discarded_at,
+        r.slug AS report_slug, r.status AS report_status, r.visibility AS report_visibility
       FROM topics t LEFT JOIN reports r ON r.id = t.report_id
       WHERE t.kind IN ('discussion', 'interpretation') AND t.status IN ('queued', 'discussing', 'completed', 'failed')
         AND t.public_visible = 1

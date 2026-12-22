@@ -10,7 +10,7 @@ import { maskEmail, normEmail } from '../src/lib/mailer.js';
 import { newAccessCode } from '../src/services/topics.js';
 import { spawnSync } from 'node:child_process';
 import { trustedSiteOrigin } from '../src/lib/site-url.js';
-import { undoV17 } from './helpers/undo-migrations.js';
+import { undoV17, undoV30 } from './helpers/undo-migrations.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'report-topic-'));
 const base = {
@@ -847,6 +847,404 @@ test('关联报告下架后议题显示已下架，重新上架恢复已上架�
   assert.ok(!adminDetailBody.includes('尚未上架') && !adminDetailBody.includes('已下架'));
 });
 
+test('研讨议题待审稿丢弃后显示已废弃，重新送审恢复待上架并继续上架/下架', async () => {
+  const { app, db, sent } = await makeApp();
+  const { pid, grant } = await submitVerified(app, sent, { title: '待审稿废弃研讨', email: 'discard-topic@example.com' });
+  const id = topicRow(db, pid).id;
+  const { cookie, csrf } = await adminCookie(app);
+  const admin = { rs_sess: cookie };
+  const mine = { [grant.name]: grant.value };
+  let r = await post(app, `/admin/topics/${id}/approve`, { _csrf: csrf }, admin);
+  assert.equal(r.statusCode, 303);
+  const claim = await app.inject({ method: 'POST', url: '/internal/worker/claim', headers: worker });
+  assert.equal(claim.statusCode, 200);
+  assert.equal(claim.json().topic.id, id);
+  const completed = await app.inject({ method: 'POST', url: `/internal/worker/topics/${id}/complete`, headers: worker, payload: {
+    markdown: '# 讨论终稿\n\n> 版本：v1.0 | 更新日期：2026-12-22\n\n## 结论\n\n讨论正文。', title: '讨论终稿', summary: '摘要',
+    generation: claim.json().maintenanceGeneration, leaseToken: claim.json().leaseToken,
+  } });
+  assert.equal(completed.statusCode, 200, completed.body);
+  r = await post(app, `/admin/topics/${id}/publish`, { _csrf: csrf }, admin);
+  assert.equal(r.statusCode, 303);
+  const draftId = r.headers.location.split('/').pop();
+  assert.equal(topicRow(db, pid).draft_discarded_at, null);
+  await new Promise((ok) => setImmediate(ok));
+
+  // 管理员丢弃待审稿：同一事务写入废弃标记并保留 draft.discard 审计，不发通知邮件
+  const sentBefore = sent.length;
+  r = await post(app, `/admin/drafts/${draftId}/discard`, { _csrf: csrf }, admin);
+  assert.equal(r.statusCode, 303);
+  await new Promise((ok) => setImmediate(ok));
+  assert.equal(sent.length, sentBefore, '丢弃待审稿不发送通知邮件');
+  assert.equal(db.get('SELECT 1 AS x FROM drafts WHERE id = :id', { id: draftId }), undefined);
+  const t = topicRow(db, pid);
+  assert.ok(t.draft_discarded_at, '丢弃关联待审稿后写入 draft_discarded_at');
+  assert.equal(t.status, 'completed');
+  assert.equal(t.report_id, null);
+  assert.equal(t.public_visible, 1, '已废弃不改变前台显示开关');
+  assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'draft.discard' AND actor = 'admin'"));
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'draft.discard'").n, 1);
+
+  const frontList = async () => (await app.inject({ url: '/topics' })).body;
+  const frontOwner = async () => (await app.inject({ url: `/topics/${pid}`, cookies: mine })).body;
+  const adminList = async () => (await app.inject({ url: '/admin/topics', cookies: admin })).body;
+  const adminDetail = async () => (await app.inject({ url: `/admin/topics/${id}`, cookies: admin })).body;
+  const itemOf = (body) => {
+    const at = body.indexOf('<h3>待审稿废弃研讨</h3>');
+    assert.ok(at >= 0, '前台列表应包含议题');
+    return body.slice(body.lastIndexOf('<li class="topic-item">', at), body.indexOf('</li>', at));
+  };
+  const adminRowOf = (body) => {
+    const at = body.indexOf(`<a href="/admin/topics/${id}">待审稿废弃研讨</a>`);
+    assert.ok(at >= 0, '后台列表应包含议题');
+    return body.slice(body.lastIndexOf('<tr>', at), body.indexOf('</tr>', at));
+  };
+
+  // 前台列表/详情、匿名概要、后台列表/详情统一为“已废弃”
+  let item = itemOf(await frontList());
+  assert.match(item, /<span class="topic-status st-discarded">已废弃<\/span>/);
+  assert.ok(!item.includes('已完成，待上架') && !item.includes('st-completed'));
+  let detail = await frontOwner();
+  assert.match(detail, /<span class="topic-status st-discarded">已废弃<\/span>/);
+  assert.ok(!detail.includes('已完成，待上架'));
+  assert.match(detail, /待审稿已废弃，当前未上架，以下内容仅对提交人可见。/);
+  assert.ok(!detail.includes('上架前管理员会按脱敏规则审核'));
+  let anon = await app.inject({ url: `/topics/${pid}` });
+  assert.equal(anon.statusCode, 200);
+  assert.match(anon.body, /<span class="topic-status st-discarded">已废弃<\/span>/);
+  assert.ok(!anon.body.includes('已完成，待上架'));
+  const wrongCode = await post(app, `/topics/${pid}/access`, { code: 'AAAA-AAAA' });
+  assert.equal(wrongCode.statusCode, 401);
+  assert.match(wrongCode.body, /<span class="topic-status st-discarded">已废弃<\/span>/);
+  assert.ok(!wrongCode.body.includes('已完成，待上架'));
+  let adminRow = adminRowOf(await adminList());
+  assert.match(adminRow, /<span class="badge off">已废弃<\/span>/);
+  assert.ok(!adminRow.includes('已完成，待上架'));
+  let adminBody = await adminDetail();
+  assert.match(adminBody, /<span class="badge off">已废弃<\/span>/);
+  assert.ok(!adminBody.includes('已完成，待上架') && !adminBody.includes('讨论终稿在待审核中'));
+  assert.match(adminBody, new RegExp(`action="/admin/topics/${id}/publish"`));
+  assert.match(adminBody, />重新送审<\/button>/);
+
+  // 仍按“前台显示”开关控制公开；隐藏后通用提示，恢复后重新显示已废弃
+  r = await post(app, `/admin/topics/${id}/visibility`, { _csrf: csrf }, admin);
+  assert.equal(r.statusCode, 303);
+  assert.equal(topicRow(db, pid).public_visible, 0);
+  assert.ok(!(await frontList()).includes('待审稿废弃研讨'));
+  anon = await app.inject({ url: `/topics/${pid}` });
+  assert.match(anon.body, /该议题未公开展示/);
+  assert.ok(!anon.body.includes('已废弃') && !anon.body.includes('待审稿废弃研讨'));
+  r = await post(app, `/admin/topics/${id}/visibility`, { _csrf: csrf, visible: '1' }, admin);
+  assert.equal(r.statusCode, 303);
+  assert.match(itemOf(await frontList()), /<span class="topic-status st-discarded">已废弃<\/span>/);
+
+  // 重新送审：从 result_md 重建待审稿并清除废弃标记，重复点击复用同一草稿
+  r = await post(app, `/admin/topics/${id}/publish`, { _csrf: csrf }, admin);
+  assert.equal(r.statusCode, 303);
+  assert.match(r.headers.location, /^\/admin\/drafts\//);
+  const newDraftId = r.headers.location.split('/').pop();
+  assert.notEqual(newDraftId, draftId);
+  assert.equal(topicRow(db, pid).draft_discarded_at, null);
+  assert.ok(db.get('SELECT 1 AS x FROM drafts WHERE id = :id', { id: newDraftId }));
+  assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'topic.publish' AND detail LIKE '%\"draft\":%'"));
+  r = await post(app, `/admin/topics/${id}/publish`, { _csrf: csrf }, admin);
+  assert.equal(r.statusCode, 303);
+  assert.equal(r.headers.location, `/admin/drafts/${newDraftId}`);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM drafts').n, 1);
+  assert.match(itemOf(await frontList()), /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+  assert.match(await frontOwner(), /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+  const restoredAdmin = await adminDetail();
+  assert.match(restoredAdmin, /<span class="badge ok">已完成，待上架<\/span>/);
+  assert.match(restoredAdmin, />继续审核终稿<\/button>/);
+
+  // 再次丢弃重新回到已废弃，再送审恢复
+  r = await post(app, `/admin/drafts/${newDraftId}/discard`, { _csrf: csrf }, admin);
+  assert.equal(r.statusCode, 303);
+  assert.ok(topicRow(db, pid).draft_discarded_at);
+  assert.match(itemOf(await frontList()), /<span class="topic-status st-discarded">已废弃<\/span>/);
+  r = await post(app, `/admin/topics/${id}/publish`, { _csrf: csrf }, admin);
+  assert.equal(r.statusCode, 303);
+  const finalDraftId = r.headers.location.split('/').pop();
+  assert.equal(topicRow(db, pid).draft_discarded_at, null);
+
+  // 提交草稿关联报告时必须清除遗留废弃标记，并写回 report_id / report_version_id
+  db.run('UPDATE topics SET draft_discarded_at = :t WHERE id = :id', { t: new Date().toISOString(), id });
+  r = await post(app, `/admin/drafts/${finalDraftId}/commit`, {
+    _csrf: csrf, title: '讨论终稿', category: 'discussion', target: 'new', slug: 'discard-topic-report',
+    visibility: 'public', publish: '1', summary: '摘要', tags: '',
+  }, admin);
+  assert.equal(r.statusCode, 303);
+  const linked = topicRow(db, pid);
+  assert.ok(linked.report_id && linked.report_version_id);
+  assert.equal(linked.draft_discarded_at, null, '提交草稿关联报告时清除废弃标记');
+  const report = db.get("SELECT * FROM reports WHERE slug = 'discard-topic-report'");
+  assert.equal(report.status, 'published');
+  assert.match(itemOf(await frontList()), /<span class="topic-status st-published">已上架<\/span>/);
+
+  // 已关联报告优先级高于废弃标记：published > unpublished > draft：「已完成，待上架」
+  db.run('UPDATE topics SET draft_discarded_at = :t WHERE id = :id', { t: new Date().toISOString(), id });
+  assert.match(itemOf(await frontList()), /<span class="topic-status st-published">已上架<\/span>/);
+  r = await post(app, `/admin/reports/${report.id}/status`, { _csrf: csrf, status: 'unpublished' }, admin);
+  assert.equal(r.statusCode, 303);
+  assert.match(itemOf(await frontList()), /<span class="topic-status st-unpublished">已下架<\/span>/);
+  assert.match(await adminDetail(), /<span class="badge warn">已下架<\/span>/);
+  db.run('UPDATE reports SET status = :s WHERE id = :id', { s: 'draft', id: report.id });
+  item = itemOf(await frontList());
+  assert.match(item, /<span class="topic-status st-completed">已完成，待上架<\/span>/);
+  assert.ok(!item.includes('已废弃') && !item.includes('st-discarded'));
+});
+
+test('丢弃草稿议题联动边界：无关联、report_review、身份不匹配/复用、有报告、非完成态、损坏 meta 与剩余草稿', async () => {
+  const { app, db } = await makeApp();
+  const { cookie, csrf } = await adminCookie(app);
+  const admin = { rs_sess: cookie };
+  const discard = async (draftId) => {
+    const r = await post(app, `/admin/drafts/${draftId}/discard`, { _csrf: csrf }, admin);
+    assert.equal(r.statusCode, 303, r.body);
+  };
+  const makeTopic = (title, email, { completed = true } = {}) => {
+    const created = app.topics.create({ title, body: '说明', email });
+    app.topics.verifyByCode(created.topic.public_id, created.verifyCode);
+    if (completed) {
+      db.run("UPDATE topics SET status = 'completed', result_md = '# 终稿', finished_at = '2026-12-22T00:00:00.000Z' WHERE id = :id", { id: created.topic.id });
+    }
+    return created.topic;
+  };
+  const marker = (id) => db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id });
+  const newDraft = (tag, overrides = {}) => app.store.createDraft({
+    sourceName: `${tag}.md`, raw: `# ${tag}\n\n内容`, origin: 'topic', actor: 'admin', overrides: { target: 'new', ...overrides },
+  });
+
+  // 无关联议题的普通上传、API 与 MCP 草稿：删除留痕但不写任何议题
+  const plainTopic = makeTopic('未被关联的议题', 'plain-topic@example.com');
+  const webDraft = app.store.createDraft({ sourceName: 'plain.md', raw: '# plain\n\n内容', origin: 'web', actor: 'admin' });
+  const apiDraft = app.store.createDraft({ sourceName: 'api.md', raw: '# api\n\n内容', origin: 'api', actor: 'token' });
+  const mcpDraft = app.store.createDraft({
+    sourceName: 'mcp.md', raw: '# mcp\n\n内容', origin: 'mcp', actor: 'mcp-client',
+    mcp: { clientId: 'mcp-client', reason: 'manual-only' },
+  });
+  await discard(webDraft.id);
+  await discard(apiDraft.id);
+  await discard(mcpDraft.id);
+  assert.equal(marker(plainTopic.id).draft_discarded_at, null);
+  assert.equal(app.store.reportMcpDraftOutcome(mcpDraft.id).state, 'discarded', 'MCP 丢弃终态保持可用');
+  assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'draft.discard' AND target = 'plain.md'"));
+
+  // report_review 草稿丢弃不标记其审议议题（真实再审议流程）
+  const seedReportDraft = app.store.createDraft({ sourceName: 'seed.md', raw: '# 原报告\n\n> 版本：v1.0\n\n正文。', origin: 'web', actor: 'admin', overrides: { target: 'new', category: 'external' } });
+  const seedReport = app.store.commitDraft(seedReportDraft.id, { publish: true }, 'admin').report;
+  const review = app.topics.createReportReview({ reportId: seedReport.id, versionId: seedReport.current_version_id, reportBodyMaxWords: 1000 }, 'admin');
+  db.run("UPDATE topics SET status = 'completed', result_md = '# 审议终稿' WHERE id = :id", { id: review.id });
+  const reviewDraft = newDraft('review-draft', { target: seedReport.id, reportReview: true, topicId: review.id, topicPublicId: review.public_id });
+  await discard(reviewDraft.id);
+  assert.equal(marker(review.id).draft_discarded_at, null, 'report_review 议题不写废弃标记');
+  // 即使伪造 reportReview 标记指向普通已完成议题，也不误写
+  const spoofReviewDraft = newDraft('review-spoof', { topicId: plainTopic.id, topicPublicId: plainTopic.public_id, reportReview: true });
+  await discard(spoofReviewDraft.id);
+  assert.equal(marker(plainTopic.id).draft_discarded_at, null);
+
+  // topicPublicId 不匹配：不误写
+  const wrongPidTopic = makeTopic('公开标识不匹配', 'wrong-pid@example.com');
+  const wrongPidDraft = newDraft('wrong-pid', { topicId: wrongPidTopic.id, topicPublicId: 'other-public-id', topicKind: 'discussion' });
+  await discard(wrongPidDraft.id);
+  assert.equal(marker(wrongPidTopic.id).draft_discarded_at, null);
+
+  // 旧议题已删除且整数 ID 被新议题复用：旧草稿丢弃不误写新议题
+  const reusedOld = makeTopic('将被删除的旧议题', 'reuse-old@example.com');
+  const oldDraft = newDraft('reuse-draft', { topicId: reusedOld.id, topicPublicId: reusedOld.public_id, topicKind: 'discussion' });
+  app.topics.remove(reusedOld.id, 'admin');
+  const reusedNew = makeTopic('复用编号的新议题', 'reuse-new@example.com');
+  assert.equal(reusedNew.id, reusedOld.id, '新议题复用旧整数编号');
+  await discard(oldDraft.id);
+  assert.equal(marker(reusedNew.id).draft_discarded_at, null);
+
+  // 已关联报告的议题不标记
+  const linkedTopic = makeTopic('已关联报告议题', 'linked-topic@example.com');
+  db.run('UPDATE topics SET report_id = :rid WHERE id = :id', { rid: seedReport.id, id: linkedTopic.id });
+  const linkedDraft = newDraft('linked-draft', { topicId: linkedTopic.id, topicPublicId: linkedTopic.public_id, topicKind: 'discussion' });
+  await discard(linkedDraft.id);
+  assert.equal(marker(linkedTopic.id).draft_discarded_at, null);
+  // 关联报告删除后外键置空 report_id，但议题不应被误标为已废弃
+  app.store.deleteReport(seedReport.id, 'admin');
+  const afterDelete = db.get('SELECT report_id, draft_discarded_at FROM topics WHERE id = :id', { id: linkedTopic.id });
+  assert.equal(afterDelete.report_id, null);
+  assert.equal(afterDelete.draft_discarded_at, null);
+
+  // 非 completed 状态不标记
+  const pendingTopic = makeTopic('待审批不标记', 'pending-topic@example.com', { completed: false });
+  const pendingDraft = newDraft('pending-draft', { topicId: pendingTopic.id, topicPublicId: pendingTopic.public_id, topicKind: 'discussion' });
+  await discard(pendingDraft.id);
+  assert.equal(marker(pendingTopic.id).draft_discarded_at, null);
+
+  // 非法 topicKind 不标记
+  const badKindTopic = makeTopic('非法类型不标记', 'bad-kind@example.com');
+  const badKindDraft = newDraft('bad-kind-draft', { topicId: badKindTopic.id, topicPublicId: badKindTopic.public_id, topicKind: 'report_review' });
+  await discard(badKindDraft.id);
+  assert.equal(marker(badKindTopic.id).draft_discarded_at, null);
+
+  // 同一议题存在多份关联草稿：丢弃其中一份不标记，全部丢弃后才标记
+  const multiTopic = makeTopic('多草稿议题', 'multi-topic@example.com');
+  const firstDraft = newDraft('multi-1', { topicId: multiTopic.id, topicPublicId: multiTopic.public_id, topicKind: 'discussion' });
+  const secondDraft = newDraft('multi-2', { topicId: multiTopic.id, topicPublicId: multiTopic.public_id, topicKind: 'discussion' });
+  await discard(firstDraft.id);
+  assert.equal(marker(multiTopic.id).draft_discarded_at, null, '仍有剩余关联草稿时不标记已废弃');
+  await discard(secondDraft.id);
+  assert.ok(marker(multiTopic.id).draft_discarded_at, '全部关联草稿丢弃后标记已废弃');
+
+  // 损坏的草稿 meta JSON：删除与审计正常，不误写议题
+  const corruptTopic = makeTopic('损坏元数据议题', 'corrupt-meta@example.com');
+  db.run(`INSERT INTO drafts(id, source_name, raw, meta, target_report_id, origin, created_at, updated_at, created_by)
+    VALUES('corrupt-draft', 'corrupt.md', '# bad', '{broken-json', NULL, 'topic', '2026-12-22T00:00:00.000Z', '2026-12-22T00:00:00.000Z', 'admin')`);
+  await discard('corrupt-draft');
+  assert.equal(db.get("SELECT 1 AS x FROM drafts WHERE id = 'corrupt-draft'"), undefined);
+  assert.equal(marker(corruptTopic.id).draft_discarded_at, null);
+  assert.ok(db.get("SELECT 1 AS x FROM audit WHERE action = 'draft.discard' AND target = 'corrupt.md'"));
+
+  // 重复丢弃同一 ID 静默返回，不重复写审计
+  const beforeAudit = db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'draft.discard'").n;
+  await discard('corrupt-draft');
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'draft.discard'").n, beforeAudit);
+});
+
+test('purgeExpiredDrafts 定时清理过期草稿不写入议题废弃标记', async () => {
+  const { app, db } = await makeApp();
+  const created = app.topics.create({ title: '过期草稿关联议题', body: '说明', email: 'expire-draft@example.com' });
+  app.topics.verifyByCode(created.topic.public_id, created.verifyCode);
+  db.run("UPDATE topics SET status = 'completed', result_md = '# 终稿' WHERE id = :id", { id: created.topic.id });
+  const draft = app.store.createDraft({
+    sourceName: 'expired.md', raw: '# expired\n\n内容', origin: 'topic', actor: 'admin',
+    overrides: { target: 'new', topicId: created.topic.id, topicPublicId: created.topic.public_id, topicKind: 'discussion' },
+  });
+  db.run("UPDATE drafts SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = :id", { id: draft.id });
+  assert.equal(app.store.purgeExpiredDrafts(14), 1);
+  assert.equal(db.get('SELECT 1 AS x FROM drafts WHERE id = :id', { id: draft.id }), undefined);
+  assert.equal(db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id: created.topic.id }).draft_discarded_at, null);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'draft.discard'").n, 0);
+});
+
+test('丢弃与建稿事务中途失败时草稿、议题标记与审计一并回滚', async () => {
+  const { app, db } = await makeApp();
+  const seedTopic = (title, email) => {
+    const created = app.topics.create({ title, body: '说明', email });
+    app.topics.verifyByCode(created.topic.public_id, created.verifyCode);
+    db.run("UPDATE topics SET status = 'completed', result_md = '# 终稿' WHERE id = :id", { id: created.topic.id });
+    return created.topic;
+  };
+  const discardTopic = seedTopic('丢弃回滚议题', 'rollback-discard@example.com');
+  const discardDraft = app.store.createDraft({
+    sourceName: 'rollback-discard.md', raw: '# 内容\n\n正文', origin: 'topic', actor: 'admin',
+    overrides: { target: 'new', topicId: discardTopic.id, topicPublicId: discardTopic.public_id, topicKind: 'discussion' },
+  });
+  db.exec(`CREATE TRIGGER fail_draft_audit BEFORE INSERT ON audit
+    WHEN NEW.action IN ('draft.discard', 'draft.create')
+    BEGIN SELECT RAISE(ABORT, 'forced audit failure'); END;`);
+  try {
+    assert.throws(() => app.store.deleteDraft(discardDraft.id, 'admin'), /forced audit failure/);
+    assert.ok(db.get('SELECT 1 AS x FROM drafts WHERE id = :id', { id: discardDraft.id }), '审计失败时草稿删除回滚');
+    assert.equal(db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id: discardTopic.id }).draft_discarded_at, null);
+    assert.equal(db.get("SELECT COUNT(*) AS n FROM audit WHERE action = 'draft.discard'").n, 0);
+  } finally {
+    db.exec('DROP TRIGGER fail_draft_audit');
+  }
+  app.store.deleteDraft(discardDraft.id, 'admin');
+  assert.equal(db.get('SELECT 1 AS x FROM drafts WHERE id = :id', { id: discardDraft.id }), undefined);
+  assert.ok(db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id: discardTopic.id }).draft_discarded_at);
+
+  const createTopicRow = seedTopic('建稿回滚议题', 'rollback-create@example.com');
+  const preset = '2026-12-11T12:25:39.000Z';
+  db.run('UPDATE topics SET draft_discarded_at = :t WHERE id = :id', { t: preset, id: createTopicRow.id });
+  db.exec(`CREATE TRIGGER fail_draft_create_audit BEFORE INSERT ON audit
+    WHEN NEW.action = 'draft.create'
+    BEGIN SELECT RAISE(ABORT, 'forced create audit failure'); END;`);
+  const overrides = { target: 'new', category: 'discussion', topicId: createTopicRow.id, topicPublicId: createTopicRow.public_id, topicKind: 'discussion' };
+  try {
+    assert.throws(() => app.store.createDraft({ sourceName: 'rollback-create.md', raw: '# 新稿\n\n正文', origin: 'topic', actor: 'admin', overrides }), /forced create audit failure/);
+    assert.equal(db.get("SELECT COUNT(*) AS n FROM drafts WHERE source_name = 'rollback-create.md'").n, 0, '审计失败时新草稿一并回滚');
+    assert.equal(db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id: createTopicRow.id }).draft_discarded_at, preset, '建稿失败时废弃标记保持不变');
+  } finally {
+    db.exec('DROP TRIGGER fail_draft_create_audit');
+  }
+  app.store.createDraft({ sourceName: 'rollback-create.md', raw: '# 新稿\n\n正文', origin: 'topic', actor: 'admin', overrides });
+  assert.equal(db.get('SELECT draft_discarded_at FROM topics WHERE id = :id', { id: createTopicRow.id }).draft_discarded_at, null);
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM drafts WHERE source_name = 'rollback-create.md'").n, 1);
+});
+
+test('v30 迁移新增 draft_discarded_at 并保守回填历史翻译解读议题', () => {
+  const path = join(tmp, 'migration-v30.sqlite');
+  let db = openDb(path);
+  undoV30(db);
+  db.setMeta('schema_version', '29');
+  const at = (day) => `2026-12-${String(day).padStart(2, '0')}T00:00:00.000Z`;
+  db.run(`INSERT INTO reports(id, slug, source_key, title, status, created_at, updated_at)
+    VALUES(101, 'v30-report-draft', 'k101', '草稿报告', 'draft', :t, :t)`, { t: at(1) });
+  db.run(`INSERT INTO reports(id, slug, source_key, title, status, created_at, updated_at)
+    VALUES(102, 'v30-report-published', 'k102', '已上架报告', 'published', :t, :t)`, { t: at(1) });
+  db.run(`INSERT INTO reports(id, slug, source_key, title, status, created_at, updated_at)
+    VALUES(103, 'v30-report-unpublished', 'k103', '已下架报告', 'unpublished', :t, :t)`, { t: at(1) });
+  const insertTopic = (pid, opts = {}) => {
+    db.run(`INSERT INTO topics(public_id, title, body, email, status, access_hash, kind, result_md, report_id, public_visible,
+        finished_at, created_at, updated_at)
+      VALUES(:pid, :title, '说明', 'legacy@example.com', :status, 'hash', :kind, :result_md, :report_id, 1, :finished_at, :created_at, :updated_at)`, {
+      pid, title: `历史解读 ${pid}`, status: 'completed', kind: 'interpretation', report_id: null,
+      result_md: '# 成稿\n\n正文', finished_at: at(11), updated_at: at(12), created_at: at(1), ...opts,
+    });
+    return db.get('SELECT * FROM topics WHERE public_id = :pid', { pid });
+  };
+  const addEvent = (topicId) => {
+    db.run(`INSERT INTO topic_events(topic_id, at, kind, message, internal)
+      VALUES(:id, :t, 'info', '翻译解读成稿已进入待审核（草稿 old，围栏配对：0 对，未配对 0）', 1)`, { id: topicId, t: at(12) });
+  };
+  const addDraft = (id, meta) => {
+    db.run(`INSERT INTO drafts(id, source_name, raw, meta, target_report_id, origin, created_at, updated_at, created_by)
+      VALUES(:id, :id, '# draft', :meta, NULL, 'topic', :t, :t, 'admin')`,
+    { id, meta: typeof meta === 'string' ? meta : JSON.stringify(meta), t: at(12) });
+  };
+
+  const sample = insertTopic('_2PjPz-E-4vz', { title: '翻译解读样本', finished_at: '2026-12-11T12:25:39.000Z', updated_at: at(12) });
+  addEvent(sample.id);
+  const fallback = insertTopic('v30-fallback-finished', { finished_at: null, updated_at: '2026-12-09T08:00:00.000Z' });
+  addEvent(fallback.id);
+  const withDraft = insertTopic('v30-has-draft');
+  addEvent(withDraft.id);
+  addDraft('v30-draft-keep', { topicId: withDraft.id, topicPublicId: withDraft.public_id, topicKind: 'interpretation' });
+  const wrongPid = insertTopic('v30-wrong-pid');
+  addEvent(wrongPid.id);
+  addDraft('v30-draft-other-pid', { topicId: wrongPid.id, topicPublicId: 'some-other-topic' });
+  const linkedDraft = insertTopic('v30-linked-draft', { report_id: 101 });
+  addEvent(linkedDraft.id);
+  const linkedPublished = insertTopic('v30-linked-published', { report_id: 102 });
+  addEvent(linkedPublished.id);
+  const linkedUnpublished = insertTopic('v30-linked-unpublished', { report_id: 103 });
+  addEvent(linkedUnpublished.id);
+  const discussion = insertTopic('v30-discussion', { kind: 'discussion' });
+  addEvent(discussion.id);
+  insertTopic('v30-no-event');
+  const nonCompleted = insertTopic('v30-not-completed', { status: 'discussing' });
+  addEvent(nonCompleted.id);
+  const noResult = insertTopic('v30-no-result', { result_md: null });
+  addEvent(noResult.id);
+  addDraft('v30-corrupt-meta', '{broken-json');
+
+  db.close();
+  db = openDb(path);
+  try {
+    assert.equal(db.getMeta('schema_version'), '30');
+    const byPid = (pid) => db.get('SELECT * FROM topics WHERE public_id = :pid', { pid });
+    assert.equal(byPid('_2PjPz-E-4vz').draft_discarded_at, '2026-12-11T12:25:39.000Z');
+    assert.equal(byPid('v30-fallback-finished').draft_discarded_at, '2026-12-09T08:00:00.000Z');
+    assert.equal(byPid('v30-wrong-pid').draft_discarded_at, at(11));
+    for (const pid of ['v30-has-draft', 'v30-linked-draft', 'v30-linked-published', 'v30-linked-unpublished',
+      'v30-discussion', 'v30-no-event', 'v30-not-completed', 'v30-no-result']) {
+      assert.equal(byPid(pid).draft_discarded_at, null, `${pid} 不应被回填`);
+    }
+    const before = db.all('SELECT public_id, draft_discarded_at FROM topics ORDER BY id').map((row) => ({ ...row }));
+    db.close();
+    db = openDb(path);
+    assert.equal(db.getMeta('schema_version'), '30');
+    assert.deepEqual(db.all('SELECT public_id, draft_discarded_at FROM topics ORDER BY id').map((row) => ({ ...row })), before);
+  } finally { db.close(); }
+});
+
 test('发信失败：提交时删除申请并提示；通知类邮件失败记入后台动态', async () => {
   let fail = true;
   const { app, db, sent } = await makeApp({ mailer: { send: async (m) => { if (fail) throw new Error('smtp down'); sent.push(m); } } });
@@ -1008,7 +1406,7 @@ test('v6 数据库迁移保留历史议题和凭据，新增字段使用安全�
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '29');
+    assert.equal(db.getMeta('schema_version'), '30');
     const topic = db.get("SELECT * FROM topics WHERE public_id = 'legacy'");
     assert.equal(topic.title, '历史议题');
     assert.equal(topic.kind, 'discussion');
@@ -1235,7 +1633,7 @@ test('v7 数据库迁移保留议题凭据和成功发送次数', () => {
   db.close();
   db = openDb(path);
   try {
-    assert.equal(db.getMeta('schema_version'), '29');
+    assert.equal(db.getMeta('schema_version'), '30');
     const t = db.get("SELECT * FROM topics WHERE public_id='v7'");
     assert.equal(t.access_hash, 'old-hash');
     assert.equal(t.verify_sends, 4);
