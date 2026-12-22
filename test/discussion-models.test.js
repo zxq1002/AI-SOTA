@@ -193,6 +193,41 @@ test('设置页面只读展示与 GCP 入口，路由受登录/CSRF/内部令牌
   } finally { await app.close(); db.close(); }
 });
 
+test('/about 路由读取生效 v2 绑定为宿主与独立终审补充目录显示名', async () => {
+  const { db, models } = fixture();
+  const app = buildApp({ db, config: { adminUser: 'admin', adminPassword: 'password-for-test', sessionSecret: 'secret', secureCookies: false,
+    dbPath: ':memory:', workerToken: 'model-worker-token', publicUrl: 'https://reports.test' } });
+  await app.ready();
+  try {
+    db.setMeta('worker_status', JSON.stringify({ at: new Date().toISOString(), modelConfig: { protocol: 2 } }));
+    models.save({
+      protocol: 2, revision: models.info().changeId,
+      host_runner: 'claude', host_model: 'claude-sonnet-5-5', host_effort: 'high',
+      'primary-chair_runner': 'claude', 'primary-chair_model': 'claude-sonnet-5-5', 'primary-chair_effort': 'high',
+      skeptic_runner: 'codex', skeptic_model: 'gpt-6.1-sol', skeptic_effort: 'high',
+      advisor_runner: 'agy', advisor_model: 'gemini-3.8-flash-high', advisor_effort: 'high',
+      verifier_runner: 'opencode', verifier_model: 'opencode-go/deepseek-v4.1-flash', verifier_effort: '',
+      'secondary-chair_runner': 'codex', 'secondary-chair_model': 'gpt-6-sol', 'secondary-chair_effort': 'medium',
+      'final-review_runner': 'codex', 'final-review_model': 'gpt-6.1-sol', 'final-review_effort': 'high',
+    }, 'admin');
+    const job = models.claim({ protocol: 2 });
+    models.finish({ ...job, results: ROLES_V2.map((r) => ({ id: r.id, status: 'passed', method: 'list', reason: 'ok' })), inventory: { providers: {
+      claude: { status: 'ok', models: [{ id: 'claude-sonnet-5-5', name: 'Host Catalog Model', efforts: ['high'] }] },
+      codex: { status: 'ok', models: [{ id: 'gpt-6.1-sol', name: 'Final Catalog Model', efforts: ['high'] }] },
+      opencode: { status: 'ok', models: [{ id: 'opencode-go/deepseek-v4.1-flash', name: 'DeepSeek Catalog Model', efforts: [] }] },
+    } } });
+    const res = await app.inject('/about');
+    assert.equal(res.statusCode, 200);
+    assert.ok(res.body.includes('Host Catalog Model'));
+    assert.ok(res.body.includes('Final Catalog Model'));
+    assert.ok(res.body.includes('DeepSeek Catalog Model'));
+    assert.match(res.body, /OpenCode/);
+    assert.match(res.body, /普通票·必需交付/);
+    assert.ok(!res.body.includes('推理强度：\n'));
+    assert.ok(!res.body.includes('推理强度：<'));
+  } finally { await app.close(); db.close(); }
+});
+
 test('账号明确变化后须重验；查询缺失不冒称账号变化', () => {
   const { db, models, online } = fixture();
   try {

@@ -532,22 +532,177 @@ function ruleList(r) {
   return r.fold ? html`<details class="rule-fold"><summary>${r.fold}</summary>${rules}</details>` : rules;
 }
 
-export function aboutPage({ counts, isAdmin, assetVer, modelConfig = null, modelNames = {} }) {
-  const efforts = { low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' };
-  const changed = GROUP.members.some((m) => {
-    const row = modelConfig?.rows.find((r) => r.id === m.id);
-    return row && (row.model !== m.modelId || efforts[row.effort] !== m.effort);
+const EFFORT_LABELS = { low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' };
+const RUNNER_INFO = {
+  claude: { name: 'Claude', key: 'claude' },
+  codex: { name: 'Codex', key: 'codex' },
+  agy: { name: 'Antigravity', key: 'agy' },
+  opencode: { name: 'OpenCode', key: 'opencode' },
+};
+const VOTING_POLICY_LABELS = {
+  non_voting: '不计票',
+  strong: '强表决',
+  ordinary_optional: '普通票·可选',
+  ordinary_required: '普通票·必需交付',
+};
+const DEFAULT_VOTING_POLICIES = {
+  'primary-chair': 'non_voting',
+  skeptic: 'strong',
+  advisor: 'ordinary_optional',
+  verifier: 'strong',
+  'secondary-chair': 'non_voting',
+};
+
+function normalizeEffort(value) {
+  if (value === null || value === undefined || value === '' || value === 'null') return null;
+  return String(value).trim().toLowerCase();
+}
+
+function effortLabel(value) {
+  const effort = normalizeEffort(value);
+  if (!effort) return '';
+  return EFFORT_LABELS[effort] || effort;
+}
+
+function bindingForRole(modelConfig, roleId) {
+  if (modelConfig?.protocol !== 2 || !modelConfig.bindings || typeof modelConfig.bindings !== 'object') return null;
+  let ref;
+  if (roleId === 'host') ref = modelConfig.host?.bindingRef;
+  else if (roleId === 'final-review') ref = modelConfig.finalReview?.bindingRef;
+  else ref = modelConfig.council?.seats?.find((seat) => seat?.id === roleId)?.bindingRef;
+  return ref ? modelConfig.bindings[ref] || null : null;
+}
+
+function votingPolicyFor(modelConfig, roleId) {
+  if (!Array.isArray(modelConfig?.council?.seats)) return null;
+  const seat = modelConfig.council.seats.find((item) => item?.id === roleId);
+  return seat?.votingPolicy || null;
+}
+
+function seatLabelWithPolicy(seat, policy) {
+  const label = VOTING_POLICY_LABELS[policy];
+  if (!label) return seat;
+  return seat.includes('独立投票') ? seat.replace('独立投票', label) : `${seat} · ${label}`;
+}
+
+function roundsForPolicy(ordinaryRequired) {
+  if (!ordinaryRequired) return GROUP.rounds;
+  return GROUP.rounds.map((round) => {
+    if (round.k === 'R4') return { ...round, d: GROUP.configured.ordinaryR4 };
+    if (round.k === '定稿') {
+      return {
+        ...round,
+        d: GROUP.configured.ordinaryFinal,
+        rules: (round.rules || []).map(([tag, color, text]) => {
+          if (tag === '闭环') return [tag, color, GROUP.configured.ordinaryClosure];
+          if (tag === '出席') return [tag, color, GROUP.configured.ordinaryAttendance];
+          return [tag, color, text];
+        }),
+      };
+    }
+    return round;
   });
+}
+
+export function aboutPage({ counts, isAdmin, assetVer, modelConfig = null, modelNames = {} }) {
+  const rows = Array.isArray(modelConfig?.rows) ? modelConfig.rows : [];
+  const rowById = new Map(rows.filter(Boolean).map((row) => [row.id, row]));
+  const isV2 = modelConfig?.protocol === 2 && modelConfig.bindings && typeof modelConfig.bindings === 'object';
+
+  const pick = (rowValue, bindingValue, defaultValue) => {
+    const rv = rowValue === undefined || rowValue === null || rowValue === '' ? undefined : rowValue;
+    const bv = bindingValue === undefined || bindingValue === null || bindingValue === '' ? undefined : bindingValue;
+    if (rv !== undefined && bv !== undefined && rv !== bv) {
+      if (rv === defaultValue && bv !== defaultValue) return bv;
+      if (bv === defaultValue && rv !== defaultValue) return rv;
+      return bv;
+    }
+    return bv !== undefined ? bv : rv;
+  };
+  const resolvedMembers = GROUP.members.map((m) => {
+    const row = rowById.get(m.id) || null;
+    const binding = isV2 ? bindingForRole(modelConfig, m.id) : null;
+    const defaultEffort = normalizeEffort(Object.keys(EFFORT_LABELS).find((key) => EFFORT_LABELS[key] === m.effort));
+    const hasRowEffort = Boolean(row && Object.hasOwn(row, 'effort'));
+    const hasBindingEffort = Boolean(binding && Object.hasOwn(binding, 'effort'));
+    const runner = pick(row?.provider, binding?.runnerType, m.key) || '';
+    const modelId = pick(row?.model, binding?.modelId, m.modelId) || '';
+    let effortRaw;
+    if (hasRowEffort && hasBindingEffort) {
+      const rowEffort = normalizeEffort(row.effort);
+      const bindingEffort = normalizeEffort(binding.effort);
+      if (rowEffort === bindingEffort) effortRaw = row.effort;
+      else if (rowEffort === defaultEffort && bindingEffort !== defaultEffort) effortRaw = binding.effort;
+      else if (bindingEffort === defaultEffort && rowEffort !== defaultEffort) effortRaw = row.effort;
+      else effortRaw = binding.effort;
+    } else if (hasRowEffort) effortRaw = row.effort;
+    else if (hasBindingEffort) effortRaw = binding.effort;
+    const policy = votingPolicyFor(modelConfig, m.id);
+    return { m, row, binding, runner, modelId, effortRaw, policy, hasConfig: Boolean(row || binding) };
+  });
+
+  const memberChanged = (item) => {
+    if (!item.hasConfig) return false;
+    const modelChanged = Boolean(item.modelId) && item.modelId !== item.m.modelId;
+    const effortChanged = normalizeEffort(item.effortRaw) !== null && effortLabel(item.effortRaw) !== item.m.effort;
+    const providerChanged = Boolean(item.runner) && item.runner !== item.m.key;
+    return modelChanged || effortChanged || providerChanged;
+  };
+
+  const changed = resolvedMembers.some(memberChanged);
+  const policyChanged = resolvedMembers.some(({ m, policy }) => policy && DEFAULT_VOTING_POLICIES[m.id] && policy !== DEFAULT_VOTING_POLICIES[m.id]);
+  const configuredCopy = changed || policyChanged;
+  const ordinaryRequired = resolvedMembers.some(({ policy }) => policy === 'ordinary_required');
+  const knownModel = (modelId) => GROUP.members.find((member) => member.modelId === modelId)?.model || '';
+
+  const members = resolvedMembers.map((item) => {
+    const { m, runner, modelId, effortRaw, policy } = item;
+    if (!item.hasConfig) {
+      if (!policy) return m;
+      return {
+        ...m,
+        seat: seatLabelWithPolicy(m.seat, policy),
+        ...(m.id === 'verifier' && policy === 'ordinary_required' ? { desc: GROUP.configured.verifierDesc } : {}),
+      };
+    }
+    const runnerInfo = runner ? (RUNNER_INFO[runner] || { name: runner, key: m.key }) : { name: m.name, key: m.key };
+    const effort = effortRaw === undefined ? m.effort : effortLabel(effortRaw);
+    let desc = m.desc;
+    if (m.id === 'advisor' && memberChanged(item)) desc = GROUP.configured.advisorDesc;
+    if (m.id === 'verifier' && policy === 'ordinary_required') desc = GROUP.configured.verifierDesc;
+    return {
+      ...m,
+      name: runnerInfo.name,
+      key: runnerInfo.key,
+      model: modelNames[m.id] || knownModel(modelId) || modelId || m.model,
+      effort,
+      seat: seatLabelWithPolicy(m.seat, policy),
+      desc,
+    };
+  });
+
+  const executionRoles = isV2 ? GROUP.executionRoles.map((role) => {
+    const binding = bindingForRole(modelConfig, role.id);
+    if (!binding || typeof binding !== 'object') return null;
+    const runner = binding.runnerType || binding.runner || binding.provider || '';
+    if (!runner) return null;
+    const runnerInfo = RUNNER_INFO[runner] || { name: runner, key: 'ink' };
+    const modelId = binding.modelId || binding.model || '';
+    return {
+      ...role,
+      runnerName: runnerInfo.name,
+      key: runnerInfo.key,
+      model: modelNames[role.id] || knownModel(modelId) || modelId,
+      effort: effortLabel(binding.effort),
+    };
+  }).filter(Boolean) : [];
+
   const g = modelConfig ? { ...GROUP,
-    ...(changed ? { motto: GROUP.configured.motto, intro: GROUP.configured.intro } : {}),
-    points: GROUP.points.map((p, i) => changed && i === 0 ? { ...p, ...GROUP.configured.point } : p),
-    members: GROUP.members.map((m) => {
-      const row = modelConfig.rows.find((r) => r.id === m.id);
-      const known = GROUP.members.find((member) => member.modelId === row?.model);
-      return row ? { ...m, model: modelNames[m.id] || known?.model || row.model, effort: efforts[row.effort] || row.effort,
-        ...(changed && m.id === 'advisor' ? { desc: GROUP.configured.advisorDesc } : {}),
-      } : m;
-    }), footnote: '默认席位与提供方固定；模型、思考强度及已登记的兼容路由按已校验配置执行，每个议题开始时冻结版本，不自动换席或降级。',
+    ...(configuredCopy ? { motto: GROUP.configured.motto, intro: GROUP.configured.intro } : {}),
+    points: GROUP.points.map((p, i) => configuredCopy && i === 0 ? { ...p, ...GROUP.configured.point } : p),
+    members,
+    rounds: roundsForPolicy(ordinaryRequired),
+    footnote: configuredCopy ? GROUP.configured.footnote : GROUP.footnote,
   } : GROUP;
   const body = html`
 <section class="about-hero">
@@ -579,16 +734,28 @@ export function aboutPage({ counts, isAdmin, assetVer, modelConfig = null, model
   </section>` : ''}
 
   <section class="section">
-    <div class="sec-h"><h2>成员分工</h2><p>固定五席：两席主持，三席独立投票</p></div>
+    <div class="sec-h"><h2>成员分工</h2><p>${ordinaryRequired ? '固定五席：两席主持，三席投票（含普通票·必需交付席）' : '固定五席：两席主持，三席独立投票'}</p></div>
     <div class="members">
       ${g.members.map((m) => html`<article class="member" style="--c:var(--${m.key})">
         <div class="who"><span class="name">${m.name}</span><span class="model">${m.model}</span></div>
         <div class="seat">${m.seat}</div>
-        <p class="muted">推理强度：${m.effort}</p>
+        ${m.effort ? html`<p class="muted">推理强度：${m.effort}</p>` : ''}
         <p>${m.desc}</p>
       </article>`)}
     </div>
   </section>
+
+  ${executionRoles.length ? html`<section class="section" id="execution-roles">
+    <div class="sec-h"><h2>执行角色</h2><p>阶段宿主与独立终审不参与五席投票</p></div>
+    <div class="exec-roles">
+      ${executionRoles.map((r) => html`<article class="exec-role" style="--c:var(--${r.key})">
+        <div class="who"><span class="name">${r.runnerName}</span><span class="model">${r.model}</span></div>
+        <div class="seat">${r.label}</div>
+        ${r.effort ? html`<p class="muted">推理强度：${r.effort}</p>` : ''}
+        <p>${r.desc}</p>
+      </article>`)}
+    </div>
+  </section>` : ''}
 
   <section class="section">
     <div class="sec-h"><h2>运行机制</h2><p>默认三轮，第四轮为硬上限</p></div>
