@@ -14,6 +14,7 @@ import { TOPIC_STATUS } from '../services/topics.js';
 import { discussionModelsBlock } from './discussion-models.js';
 import { BUILTIN_PREFIX_TERMS, BUILTIN_EXACT_TERMS, FRONT_TABLE } from '../lib/doc-history.js';
 import { analyzeFencePairs } from '../lib/report-format-check.js';
+import { reportBadges, isHotReport } from './report-badges.js';
 
 // 短链接完整地址：只用显式配置的 PUBLIC_URL，未配置时给出站内路径
 const shortUrl = (code) => `${siteRefs()?.origin || ''}${shortPath(code)}`;
@@ -301,12 +302,13 @@ export function totpSetupPage({ secret, uri, error, csrf, ...rest }) {
 }
 
 // ---------- 报告列表 ----------
-export function dashboardPage({ list, stats, filter, q, csrf, draftCount = 0, ...rest }) {
+export function dashboardPage({ list, stats, filter, q, csrf, draftCount = 0, assetVer, ...rest }) {
   const tabs = [['', '全部'], ['published', '已上架'], ['unpublished', '已下架'], ['draft', '未上架']];
   const pendingDrafts = draftCount || stats?.drafts || 0;
   const pageSize = normalizeAdminReportPageSize(list.pageSize);
   const pageNumbers = list.pages > 1 ? reportPageNumbers(list.page, list.pages) : [];
   const hasActions = !!(stats?.taggable || stats?.untaggedUnmatched?.length);
+  const returnTo = adminReportsUrl({ status: filter, q, page: list.page, pageSize });
   const body = html`
   ${reportTabs('list', pendingDrafts)}
   <div class="page-head">
@@ -334,8 +336,10 @@ export function dashboardPage({ list, stats, filter, q, csrf, draftCount = 0, ..
   ${list.rows.length ? html`<div class="tbl-wrap"><table class="tbl">
     <thead><tr><th>报告</th><th>状态</th><th>分类</th><th class="num">文档版本</th><th class="num">站内版本</th><th>最近更新</th><th>操作</th></tr></thead>
     <tbody>
-    ${list.rows.map((r) => html`<tr>
-      <td class="title-cell"><a href="/admin/reports/${r.id}">${r.title}</a>
+    ${list.rows.map((r) => {
+      const hot = isHotReport(r);
+      return html`<tr>
+      <td class="title-cell"><a href="/admin/reports/${r.id}">${r.title}</a>${reportBadges(r, { assetVer, compact: true })}
         <span class="sub">/r/${r.slug}${r.short_code ? ` · 短链接 /s/${r.short_code}` : ''}${r.visibility === 'private' ? '（私密）' : ''}${r.pinned ? '（置顶）' : ''}</span></td>
       <td>${statusBadge(r.status)}${r.staged_seq ? html` <span class="badge warn" title="有未上线的暂存版本">暂存 r${r.staged_seq}</span>` : ''}${reviewStatusBadge(r.review)}</td>
       <td class="nowrap">${catName(r.category)}</td>
@@ -347,8 +351,12 @@ export function dashboardPage({ list, stats, filter, q, csrf, draftCount = 0, ..
         ${r.status === 'published'
           ? postForm(`/admin/reports/${r.id}/status`, csrf, html`<input type="hidden" name="status" value="unpublished"><button class="btn sm" type="submit">下架</button>`)
           : postForm(`/admin/reports/${r.id}/status`, csrf, html`<input type="hidden" name="status" value="published"><button class="btn sm primary" type="submit">上架</button>`)}
+        ${r.status === 'published'
+          ? postForm(`/admin/reports/${r.id}/hot`, csrf, html`<input type="hidden" name="hot" value="${hot ? '0' : '1'}"><input type="hidden" name="returnTo" value="${returnTo}"><button class="btn sm" type="submit">${hot ? '取消热点' : '标热点'}</button>`)
+          : ''}
       </div></td>
-    </tr>`)}
+    </tr>`;
+    })}
     </tbody></table></div>
     ${list.total > 0 ? html`<div class="admin-pager">
       <div class="page-size" role="group" aria-labelledby="report-page-size-label">
@@ -365,7 +373,7 @@ export function dashboardPage({ list, stats, filter, q, csrf, draftCount = 0, ..
       </nav>` : ''}
     </div>` : ''}`
     : html`<div class="panel empty"><strong>${q || filter ? '没有符合条件的报告' : '还没有报告'}</strong>${q || filter ? '' : html`<a href="/admin/upload">上传第一篇报告</a>，或用本地命令 <code class="inline">publish.sh</code> 发布。`}</div>`}`;
-  return adminLayout({ title: '报告', body, nav: 'reports', csrf, draftCount: pendingDrafts, ...rest });
+  return adminLayout({ title: '报告', body, nav: 'reports', csrf, draftCount: pendingDrafts, assetVer, ...rest });
 }
 
 // ---------- 上传 ----------
@@ -958,7 +966,7 @@ export function tokensPage({ tokens, created, csrf, baseUrl, envToken, ...rest }
 // ---------- 操作记录 ----------
 const AUDIT_LABEL = {
   'report.create': '新建报告', 'version.create': '新增版本', 'report.publish': '上架', 'report.unpublish': '下架',
-  'report.update': '修改报告信息', 'report.delete': '删除报告', 'version.show': '公开历史版本', 'version.hide': '隐藏历史版本',
+  'report.update': '修改报告信息', 'report.hot': '热点标记', 'report.delete': '删除报告', 'version.show': '公开历史版本', 'version.hide': '隐藏历史版本',
   'version.delete': '删除版本', 'version.restore': '恢复版本', 'version.redact': '补充脱敏', 'draft.create': '上传待审',
   'draft.edit': '编辑待审稿', 'draft.discard': '丢弃待审稿', 'rule.create': '新增规则', 'rule.update': '修改规则', 'rule.delete': '删除规则',
   'whitelist.add': '加入白名单', 'whitelist.remove': '移出白名单', 'token.create': '创建令牌', 'token.delete': '吊销令牌',

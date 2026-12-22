@@ -88,14 +88,19 @@ function isBriefingProtocolPath(url) {
 }
 
 // 静态资源版本号：按文件内容计算，变更后浏览器自动拉取新文件
-function computeAssetVersion() {
+export function computeAssetVersion(publicDir = PUBLIC_DIR) {
   const h = createHash('sha1');
-  for (const dir of ['css', 'js']) {
-    const p = join(PUBLIC_DIR, dir);
+  for (const dir of ['css', 'js', 'img']) {
+    const p = join(publicDir, dir);
     if (!existsSync(p)) continue;
-    for (const f of readdirSync(p).sort()) h.update(readFileSync(join(p, f)));
+    for (const f of readdirSync(p).sort()) {
+      const full = join(p, f);
+      if (!statSync(full).isFile()) continue;
+      h.update(`${dir}/${f}`);
+      h.update(readFileSync(full));
+    }
   }
-  const m = join(PUBLIC_DIR, 'vendor', 'mermaid.min.js');
+  const m = join(publicDir, 'vendor', 'mermaid.min.js');
   if (existsSync(m)) h.update(String(statSync(m).size));
   return h.digest('hex').slice(0, 10);
 }
@@ -351,6 +356,44 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
     // 此回落只用于表单来源校验，议题邮件仍只接受 trustedSiteOrigin 的非空结果。
     const origin = trustedSiteOrigin(config.publicUrl);
     return origin ? new URL(origin).host : req.host;
+  }
+
+  // 后台报告列表回跳地址：仅放行同源 /admin 列表路径，原始串与规范化结果均有界，
+  // 防止开放重定向、超长响应头与长中文搜索词（编码后 > 512）被截断丢失筛选/分页状态。
+  const ADMIN_LIST_RETURN_MAX = 1024;
+  const ADMIN_LIST_REFERER_MAX = 2048;
+
+  function safeAdminListPath(value) {
+    if (typeof value !== 'string' || !value.startsWith('/admin') || value.length > ADMIN_LIST_RETURN_MAX
+      || /[\\\x00-\x1f]/.test(value)) return null;
+    try {
+      const u = new URL(value, 'http://site.invalid');
+      if (u.origin !== 'http://site.invalid' || u.pathname !== '/admin') return null;
+      const out = u.pathname + u.search;
+      return out.length <= ADMIN_LIST_RETURN_MAX ? out : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveAdminListReturnTo(req, body) {
+    const raw = body ? body.returnTo : undefined;
+    // 非空 returnTo（含重复字段数组等篡改值）校验失败时直接回落 /admin，不再回退 Referer
+    const hasReturnTo = !(raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === ''));
+    if (hasReturnTo) return safeAdminListPath(raw) || '/admin';
+
+    const ref = req.headers.referer;
+    if (typeof ref !== 'string' || !ref || ref.length > ADMIN_LIST_REFERER_MAX || /[\x00-\x1f]/.test(ref)) return '/admin';
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ref)) {
+      let u;
+      try { u = new URL(ref); } catch { return '/admin'; }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '/admin';
+      const origin = trustedSiteOrigin(config.publicUrl);
+      const same = origin ? u.origin === origin : (u.host === siteHost(req) || u.host === req.host);
+      if (!same) return '/admin';
+      return safeAdminListPath(u.pathname + u.search) || '/admin';
+    }
+    return safeAdminListPath(ref) || '/admin';
   }
 
   // 同源校验：请求带 Origin 时必须与站点一致
@@ -1023,6 +1066,23 @@ export function buildApp({ config: rawConfig, db, logger = false, mailer: mailer
       setFlash(reply, 'ok', r.status === 'published' ? `已上架：${r.title}` : `已下架：${r.title}`);
       const ref = req.headers.referer ? new URL(req.headers.referer, 'http://x') : null;
       return redirectBack(reply, ref && ref.pathname.startsWith('/admin') ? ref.pathname + ref.search : '/admin');
+    });
+
+    admin.post('/admin/reports/:id/hot', { bodyLimit: 16384, preHandler: rejectMultipart }, async (req, reply) => {
+      const b = req.body || {};
+      const back = resolveAdminListReturnTo(req, b);
+      if (b.hot !== '1' && b.hot !== '0') {
+        setFlash(reply, 'error', '无效的热点标记参数');
+        return redirectBack(reply, back);
+      }
+      try {
+        const r = store.setHot(req.params.id, b.hot === '1', actor(req));
+        setFlash(reply, 'ok', b.hot === '1' ? `已标记热点：${r.title}` : `已取消热点：${r.title}`);
+      } catch (e) {
+        if (!(e instanceof UserError)) throw e;
+        setFlash(reply, 'error', e.message);
+      }
+      return redirectBack(reply, back);
     });
 
     admin.post('/admin/reports/:id/group', async (req, reply) => {

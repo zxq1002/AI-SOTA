@@ -502,6 +502,12 @@ export const MIGRATIONS = [
         AND e.message LIKE '翻译解读成稿已进入待审核%'
     );
   `,
+  // v31：报告人工热点标记（默认 0，不回填存量报告，不影响排序）。
+  // 回滚须恢复升级前 v30 快照；SQLite ≥ 3.35 维护窗口亦可评估 DROP COLUMN hot。
+  `
+  ALTER TABLE reports ADD COLUMN hot INTEGER NOT NULL DEFAULT 0
+    CHECK(hot IN (0, 1));
+  `,
 ];
 
 const SOURCE_BACKFILL_META = 'interpretation_source_backfill';

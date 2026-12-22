@@ -1,5 +1,11 @@
-// 迁移测试用：撤销 v30（议题待审稿废弃标记列）。
+// 迁移测试用：撤销 v31（报告人工热点标记列）。
+export function undoV31(db) {
+  db.exec('ALTER TABLE reports DROP COLUMN hot;');
+}
+
+// 迁移测试用：撤销 v30（议题待审稿废弃标记列）及之后的迁移。
 export function undoV30(db) {
+  undoV31(db);
   db.exec('ALTER TABLE topics DROP COLUMN draft_discarded_at;');
 }
 

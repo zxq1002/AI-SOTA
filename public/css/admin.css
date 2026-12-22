@@ -56,6 +56,8 @@
 .evt-msg { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); font-size: var(--fs-xs); line-height: 1.6; max-height: 420px; overflow: auto; }
 .tbl .title-cell a { color: var(--ink); font-weight: 600; text-decoration: none; }
 .tbl .title-cell a:hover { color: var(--accent); }
+.tbl .title-cell .report-badges { margin-left: 6px; vertical-align: middle; }
+.tbl .title-cell .report-badge { height: 16px; }
 .tbl .sub { display: block; color: var(--muted); font-size: var(--fs-xs); margin-top: 2px; word-break: break-all; }
 .tbl .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .tbl tr.is-current td { background: var(--accent-soft); }
